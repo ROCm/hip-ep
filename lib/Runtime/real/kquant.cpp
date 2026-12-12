@@ -605,6 +605,13 @@ int wrap_kquant_swiglu_q8_1(RuntimeState *state,
                                             upWeights, layout.upWeightBytes) &&
           !hipdnn_ep::kquant::rangesOverlap(mmqWorkspace, mmqWorkspaceBytes,
                                             scratch, scratchBytes)) {
+        // Both projections in one pass, the activation in its epilogue.
+        if (hip_kquant_mmq_glu_is_supported(layout.M, N, K, layout.batchCount,
+                                            mappedGateFormat))
+          return hip_kquant_mmq_glu_from_q8_1(
+              stream, quantizedActivation, mmqWorkspace, gateWeights, upWeights,
+              output, layout.M, N, K, layout.batchCount, mappedGateFormat,
+              static_cast<int>(activation));
         int status = hip_kquant_mmq_from_q8_1(
             stream, quantizedActivation, mmqWorkspace, gateWeights,
             static_cast<float *>(scratch), layout.M, N, K, layout.batchCount,

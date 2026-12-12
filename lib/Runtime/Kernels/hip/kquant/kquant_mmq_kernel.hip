@@ -154,10 +154,13 @@ __device__ float halfBitsToFloat(uint16_t bits) {
 int launchDense(void *stream, int formatId, const void *mmqActivation,
                 const void *packedWeights, float *output, int64_t M, int64_t N,
                 int64_t K, int64_t rowLength, int64_t batchCount,
-                int tileWidth = 0) {
+                int tileWidth = 0, const void *upWeights = nullptr,
+                int gluActivation = 0) {
   MmqProblem problem;
   problem.tileWidth = tileWidth;
   problem.weights = packedWeights;
+  problem.upWeights = upWeights;
+  problem.gluActivation = gluActivation;
   problem.activation = static_cast<const int *>(mmqActivation);
   problem.output = output;
   problem.rows = static_cast<int>(N);
@@ -298,6 +301,52 @@ __global__ void quantizeMmqQ8_1D4Kernel(const float *__restrict__ activation,
   }
 }
 
+/// quantizeMmqQ8_1D4Kernel for the formats that read the blocks' sums: each
+/// 32 values quantized as hip_quantize_q8_1 quantizes them (its scale, its
+/// rounding, its scaled sum), straight into the MMQ layout's ds4 pairs.
+__global__ void quantizeMmqQ8_1Ds4Kernel(const float *__restrict__ activation,
+                                         ActivationBlock *__restrict__ quantized,
+                                         int64_t M, int64_t K) {
+  const int64_t valueBase =
+      (static_cast<int64_t>(blockDim.x) * blockIdx.y + threadIdx.x) * 4;
+  if (valueBase >= K)
+    return;
+
+  const int64_t batch = blockIdx.z;
+  const int64_t row = blockIdx.x;
+  const float4 values = reinterpret_cast<const float4 *>(
+      activation + (batch * M + row) * K)[valueBase / 4];
+  float maximum = fmaxf(fmaxf(fabsf(values.x), fabsf(values.y)),
+                        fmaxf(fabsf(values.z), fabsf(values.w)));
+#pragma unroll
+  for (int offset = 4; offset > 0; offset >>= 1)
+    maximum = fmaxf(maximum, __shfl_xor(maximum, offset, 32));
+
+  const float scale = maximum / 127.0f;
+  const auto quantize = [&](float value) {
+    const int quant = scale == 0.0f ? 0 : static_cast<int>(roundf(value / scale));
+    return quant < -127 ? -127 : (quant > 127 ? 127 : quant);
+  };
+  const int qx = quantize(values.x), qy = quantize(values.y),
+            qz = quantize(values.z), qw = quantize(values.w);
+  int quantizedSum = qx + qy + qz + qw;
+#pragma unroll
+  for (int offset = 4; offset > 0; offset >>= 1)
+    quantizedSum += __shfl_xor(quantizedSum, offset, 32);
+
+  const int64_t block = valueBase / kActivationBlockValues;
+  const int quantIndex = static_cast<int>(valueBase % kActivationBlockValues);
+  ActivationBlock &destination =
+      quantized[(batch * (K / kActivationBlockValues) + block) * M + row];
+  reinterpret_cast<char4 *>(destination.qs)[quantIndex / 4] =
+      make_char4(static_cast<int8_t>(qx), static_cast<int8_t>(qy),
+                 static_cast<int8_t>(qz), static_cast<int8_t>(qw));
+  if (quantIndex % HIP_Q8_1_BLOCK_ELEMENTS == 0)
+    destination.ds4[quantIndex / HIP_Q8_1_BLOCK_ELEMENTS] = make_half2(
+        __float2half_rn(scale),
+        __float2half_rn(scale * static_cast<float>(quantizedSum)));
+}
+
 int launchFromF32(void *stream, int formatId, const float *activation,
                   void *q8Scratch, const void *packedWeights, float *output,
                   int64_t M, int64_t N, int64_t K, int64_t batchCount) {
@@ -312,7 +361,8 @@ int launchFromF32(void *stream, int formatId, const float *activation,
     return -1;
   }
   hipLaunchKernelGGL(
-      quantizeMmqQ8_1D4Kernel,
+      kquant_mmq::readsSums(formatId) ? quantizeMmqQ8_1Ds4Kernel
+                                      : quantizeMmqQ8_1D4Kernel,
       dim3(static_cast<unsigned>(M), static_cast<unsigned>(quantizeGridY),
            static_cast<unsigned>(batchCount)),
       dim3(quantizeThreads), 0, static_cast<hipStream_t>(stream), activation,
@@ -381,8 +431,7 @@ extern "C" size_t hip_kquant_mmq_scratch_bytes(int64_t rows, int64_t K) {
 }
 
 extern "C" int hip_kquant_mmq_reads_q8_1(int64_t K, int formatId) {
-  return isMmqFormat(formatId) &&
-         (kquant_mmq::readsSums(formatId) || !isWholeSteps(K));
+  return isMmqFormat(formatId) && !isWholeSteps(K);
 }
 
 extern "C" int hip_kquant_mmq_packed_q8_1_configured(
@@ -431,6 +480,51 @@ hip_kquant_mmq_from_q8_1(void *stream, const void *quantizedActivation,
                      N, K, K, batchCount);
 }
 
+extern "C" int hip_kquant_mmq_glu_is_supported(int64_t M, int64_t N,
+                                               int64_t K, int64_t batch_count,
+                                               int format_id) {
+  if (!hip_kquant_mmq_is_supported(M, N, K, batch_count, format_id) ||
+      mmqValues(K, format_id) != K)
+    return 0;
+  // The planned width (0 the bounded tile, which no gated product has) of a
+  // product of these dimensions: the resolver reads no pointer but whether
+  // there is an up projection.
+  MmqProblem problem;
+  problem.upWeights = &problem;
+  problem.rows = static_cast<int>(N);
+  problem.K = static_cast<int>(K);
+  problem.rowLength = static_cast<int>(K);
+  problem.columns = static_cast<int>(M);
+  return kquant_mmq::tileWidthOf(format_id, problem) > 0;
+}
+
+extern "C" int hip_kquant_mmq_glu_from_q8_1(
+    void *stream, const void *quantized_activation, void *mmq_scratch,
+    const void *gate_weights, const void *up_weights, float *output, int64_t M,
+    int64_t N, int64_t K, int64_t batch_count, int format_id, int activation) {
+  if (!quantized_activation || !up_weights ||
+      (activation != HIP_KQUANT_GLU_SILU &&
+       activation != HIP_KQUANT_GLU_GELU_TANH) ||
+      reinterpret_cast<uintptr_t>(quantized_activation) %
+              HIP_Q8_1_BLOCK_ALIGNMENT !=
+          0 ||
+      reinterpret_cast<uintptr_t>(up_weights) % blockAlignment(format_id) !=
+          0 ||
+      !hip_kquant_mmq_glu_is_supported(M, N, K, batch_count, format_id) ||
+      !hasValidPackedMmqArguments(mmq_scratch, gate_weights, output, M, N, K,
+                                  batch_count, format_id))
+    return -1;
+  const int status =
+      packMmqQ8_1(stream, kquant_mmq::readsSums(format_id),
+                  quantized_activation, mmq_scratch, /*sourceRows=*/nullptr, M,
+                  K, K, batch_count);
+  if (status != 0)
+    return status;
+  return launchDense(stream, format_id, mmq_scratch, gate_weights, output, M,
+                     N, K, K, batch_count, /*tileWidth=*/0, up_weights,
+                     activation);
+}
+
 extern "C" int hip_kquant_mmq_f32(void *stream, const float *activation,
                                         void *q8Scratch,
                                         const void *packedWeights,
@@ -438,7 +532,7 @@ extern "C" int hip_kquant_mmq_f32(void *stream, const float *activation,
                                         int64_t K, int64_t batchCount,
                                         int formatId) {
   if (!activation || !q8Scratch || !isMmqFormat(formatId) ||
-      kquant_mmq::readsSums(formatId) || !isWholeSteps(K) ||
+      !isWholeSteps(K) ||
       reinterpret_cast<uintptr_t>(activation) %
               HIP_KQUANT_MMQ_F32_ALIGNMENT !=
           0 ||

@@ -781,6 +781,190 @@ bool runMmqCase(int formatId, int64_t N, int64_t K, int64_t M,
   return true;
 }
 
+/// A gated product in one MMQ pass (hip_kquant_mmq_glu_from_q8_1) against
+/// the two products and the separate epilogue it replaces: bit for bit, as
+/// each output sums the same products in the same order.
+template <typename Block>
+bool runMmqGluCase(int formatId, int64_t N, int64_t K, int64_t M,
+                   int64_t batchCount, int activation, const char *name) {
+  constexpr size_t guardElements = 7;
+  const int64_t blocksPerWeightRow = K / kQkK;
+  const size_t outputElements = static_cast<size_t>(batchCount * M * N);
+  const std::vector<Q8_1Block> q8 =
+      quantizeQ8_1Reference(makeActivation(batchCount * M, K));
+  const std::vector<Block> gate =
+      makeKQuantWeights<Block>(N * blocksPerWeightRow, /*seedOffset=*/1);
+  const std::vector<Block> up =
+      makeKQuantWeights<Block>(N * blocksPerWeightRow, /*seedOffset=*/2);
+  if (!hip_kquant_mmq_glu_is_supported(M, N, K, batchCount, formatId)) {
+    std::fprintf(stderr, "ggml_k_quant_matvec_test: %s is not supported\n",
+                 name);
+    return false;
+  }
+
+  const size_t q8Bytes = q8.size() * sizeof(Q8_1Block);
+  const size_t mmqBytes = q8Bytes + HIP_KQUANT_MMQ_PADDING_BYTES;
+  const size_t outputBytes = (outputElements + guardElements) * sizeof(float);
+  const size_t weightBytes = gate.size() * sizeof(Block);
+  std::vector<float> fused(outputElements + guardElements, kGuard);
+  DeviceBuffer q8Device(mmqBytes);
+  DeviceBuffer mmqDevice(mmqBytes);
+  DeviceBuffer gateDevice(weightBytes);
+  DeviceBuffer upDevice(weightBytes);
+  DeviceBuffer gateOutput(outputBytes);
+  DeviceBuffer expectedOutput(outputBytes);
+  DeviceBuffer fusedOutput(outputBytes);
+  if (!q8Device.get() || !mmqDevice.get() || !gateDevice.get() ||
+      !upDevice.get() || !gateOutput.get() || !expectedOutput.get() ||
+      !fusedOutput.get() ||
+      !checkHip(
+          hipMemcpy(q8Device.get(), q8.data(), q8Bytes, hipMemcpyHostToDevice),
+          "MMQ GLU Q8_1 H2D") ||
+      !checkHip(hipMemcpy(gateDevice.get(), gate.data(), weightBytes,
+                          hipMemcpyHostToDevice),
+                "MMQ GLU gate H2D") ||
+      !checkHip(hipMemcpy(upDevice.get(), up.data(), weightBytes,
+                          hipMemcpyHostToDevice),
+                "MMQ GLU up H2D") ||
+      !checkHip(hipMemcpy(fusedOutput.get(), fused.data(), outputBytes,
+                          hipMemcpyHostToDevice),
+                "MMQ GLU output H2D")) {
+    return false;
+  }
+
+  auto *gateValues = static_cast<float *>(gateOutput.get());
+  auto *expectedValues = static_cast<float *>(expectedOutput.get());
+  if (hip_kquant_mmq_from_q8_1(nullptr, q8Device.get(), mmqDevice.get(),
+                               gateDevice.get(), gateValues, M, N, K,
+                               batchCount, formatId) != 0 ||
+      hip_kquant_mmq_from_q8_1(nullptr, q8Device.get(), mmqDevice.get(),
+                               upDevice.get(), expectedValues, M, N, K,
+                               batchCount, formatId) != 0 ||
+      hip_kquant_glu_f32(nullptr, gateValues, expectedValues, expectedValues,
+                         static_cast<int64_t>(outputElements),
+                         activation) != 0 ||
+      hip_kquant_mmq_glu_from_q8_1(
+          nullptr, q8Device.get(), mmqDevice.get(), gateDevice.get(),
+          upDevice.get(), static_cast<float *>(fusedOutput.get()), M, N, K,
+          batchCount, formatId, activation) != 0) {
+    std::fprintf(stderr, "ggml_k_quant_matvec_test: %s launch failed\n", name);
+    return false;
+  }
+  std::vector<float> expected(outputElements);
+  if (!checkHip(hipMemcpy(expected.data(), expectedValues,
+                          outputElements * sizeof(float),
+                          hipMemcpyDeviceToHost),
+                "MMQ GLU expected D2H") ||
+      !checkHip(hipMemcpy(fused.data(), fusedOutput.get(), outputBytes,
+                          hipMemcpyDeviceToHost),
+                "MMQ GLU output D2H")) {
+    return false;
+  }
+  for (size_t index = 0; index < outputElements; ++index) {
+    if (std::memcmp(&fused[index], &expected[index], sizeof(float)) != 0 ||
+        !std::isfinite(fused[index])) {
+      std::fprintf(stderr,
+                   "ggml_k_quant_matvec_test: %s output %zu mismatch: "
+                   "actual=%g expected=%g\n",
+                   name, index, static_cast<double>(fused[index]),
+                   static_cast<double>(expected[index]));
+      return false;
+    }
+  }
+  for (size_t index = outputElements; index < fused.size(); ++index) {
+    if (fused[index] != kGuard) {
+      std::fprintf(stderr,
+                   "ggml_k_quant_matvec_test: %s wrote output guard %zu\n",
+                   name, index - outputElements);
+      return false;
+    }
+  }
+  std::printf("%s batch=%lld M=%lld N=%lld K=%lld passed (bitwise)\n", name,
+              static_cast<long long>(batchCount), static_cast<long long>(M),
+              static_cast<long long>(N), static_cast<long long>(K));
+  return true;
+}
+
+/// A product of a format that reads the Q8_1 blocks' sums from F32
+/// activations quantized straight into the MMQ layout (hip_kquant_mmq_f32)
+/// against the same activations through standard Q8_1 rows: the same packed
+/// activations and the same products, bit for bit.
+template <typename Block>
+bool runMmqF32SumsCase(int formatId, int64_t N, int64_t K, int64_t M,
+                       int64_t batchCount, const char *name) {
+  const std::vector<float> activation = makeActivation(batchCount * M, K);
+  const std::vector<Block> weights =
+      makeKQuantWeights<Block>(N * (K / kQkK), /*seedOffset=*/1);
+  const size_t outputElements = static_cast<size_t>(batchCount * M * N);
+  const size_t q8Bytes = static_cast<size_t>(batchCount * M * K) /
+                         hip::kquant::kQ8_1BlockElements * sizeof(Q8_1Block);
+  const size_t mmqBytes = q8Bytes + HIP_KQUANT_MMQ_PADDING_BYTES;
+  DeviceBuffer activationDevice(activation.size() * sizeof(float));
+  DeviceBuffer q8Device(mmqBytes);
+  DeviceBuffer packedFromRows(mmqBytes);
+  DeviceBuffer packedDirect(mmqBytes);
+  DeviceBuffer weightsDevice(weights.size() * sizeof(Block));
+  DeviceBuffer fromRows(outputElements * sizeof(float));
+  DeviceBuffer direct(outputElements * sizeof(float));
+  if (!activationDevice.get() || !q8Device.get() || !packedFromRows.get() ||
+      !packedDirect.get() || !weightsDevice.get() || !fromRows.get() ||
+      !direct.get() ||
+      !checkHip(hipMemcpy(activationDevice.get(), activation.data(),
+                          activation.size() * sizeof(float),
+                          hipMemcpyHostToDevice),
+                "MMQ F32 activation H2D") ||
+      !checkHip(hipMemcpy(weightsDevice.get(), weights.data(),
+                          weights.size() * sizeof(Block),
+                          hipMemcpyHostToDevice),
+                "MMQ F32 weights H2D")) {
+    return false;
+  }
+  const auto *input = static_cast<const float *>(activationDevice.get());
+  if (hip_quantize_q8_1(nullptr, input, q8Device.get(), M, K, batchCount) !=
+          0 ||
+      hip_kquant_mmq_from_q8_1(nullptr, q8Device.get(), packedFromRows.get(),
+                               weightsDevice.get(),
+                               static_cast<float *>(fromRows.get()), M, N, K,
+                               batchCount, formatId) != 0 ||
+      hip_kquant_mmq_f32(nullptr, input, packedDirect.get(),
+                         weightsDevice.get(), static_cast<float *>(direct.get()),
+                         M, N, K, batchCount, formatId) != 0) {
+    std::fprintf(stderr, "ggml_k_quant_matvec_test: %s launch failed\n", name);
+    return false;
+  }
+  std::vector<uint8_t> rowsPacked(q8Bytes), directPacked(q8Bytes);
+  std::vector<float> rowsOutput(outputElements), directOutput(outputElements);
+  if (!checkHip(hipMemcpy(rowsPacked.data(), packedFromRows.get(), q8Bytes,
+                          hipMemcpyDeviceToHost),
+                "MMQ F32 packed D2H") ||
+      !checkHip(hipMemcpy(directPacked.data(), packedDirect.get(), q8Bytes,
+                          hipMemcpyDeviceToHost),
+                "MMQ F32 direct packed D2H") ||
+      !checkHip(hipMemcpy(rowsOutput.data(), fromRows.get(),
+                          outputElements * sizeof(float),
+                          hipMemcpyDeviceToHost),
+                "MMQ F32 output D2H") ||
+      !checkHip(hipMemcpy(directOutput.data(), direct.get(),
+                          outputElements * sizeof(float),
+                          hipMemcpyDeviceToHost),
+                "MMQ F32 direct output D2H")) {
+    return false;
+  }
+  if (rowsPacked != directPacked ||
+      std::memcmp(rowsOutput.data(), directOutput.data(),
+                  outputElements * sizeof(float)) != 0) {
+    std::fprintf(stderr,
+                 "ggml_k_quant_matvec_test: %s differs from the Q8_1 rows' "
+                 "product\n",
+                 name);
+    return false;
+  }
+  std::printf("%s batch=%lld M=%lld N=%lld K=%lld passed (bitwise)\n", name,
+              static_cast<long long>(batchCount), static_cast<long long>(M),
+              static_cast<long long>(N), static_cast<long long>(K));
+  return true;
+}
+
 } // namespace
 
 int main() {
@@ -820,8 +1004,17 @@ int main() {
   const bool q6Mmq = runMmqCase<Q6KBlock>(
       HIP_KQUANT_FORMAT_Q6_K, /*N=*/128, /*K=*/14336, /*M=*/40,
       /*batchCount=*/1, /*quantizeFromF32=*/true, "Q6_K MMQ prefill");
+  const bool q4Glu = runMmqGluCase<Q4KBlock>(
+      HIP_KQUANT_FORMAT_Q4_K, /*N=*/256, /*K=*/4096, /*M=*/40,
+      /*batchCount=*/2, HIP_KQUANT_GLU_SILU, "Q4_K MMQ SwiGLU prefill");
+  const bool q6Glu = runMmqGluCase<Q6KBlock>(
+      HIP_KQUANT_FORMAT_Q6_K, /*N=*/96, /*K=*/2048, /*M=*/130,
+      /*batchCount=*/1, HIP_KQUANT_GLU_GELU_TANH, "Q6_K MMQ GEGLU prefill");
+  const bool q4F32Sums = runMmqF32SumsCase<Q4KBlock>(
+      HIP_KQUANT_FORMAT_Q4_K, /*N=*/64, /*K=*/2048, /*M=*/37,
+      /*batchCount=*/2, "Q4_K MMQ from F32");
   return q4Gemv && q6Gemv && q4Parts && q6Parts && automatic && q4Mmq &&
-                 q6Mmq
+                 q6Mmq && q4Glu && q6Glu && q4F32Sums
              ? 0
              : 1;
 }
