@@ -1592,19 +1592,26 @@ struct GroupRun {
   int rc_self = -1, rc_copy = -1;
   Bytes self, copy;
 };
+// `scale_offset` bytes shift every segment's scales off their allocation's
+// alignment.
 static GroupRun runGroup(const void* dA, const std::vector<Segment>& segs, int K, int gs,
                          int epi, const void* copy_q = nullptr,
-                         const void* copy_s = nullptr) {
+                         const void* copy_s = nullptr, int scale_offset = 0) {
   const int nseg = static_cast<int>(segs.size());
   const void* B[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
   const void* S[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
   const void* Z[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
   void* O[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
+  void* S_alloc[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
   int64_t N[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
   const int outs = epi == HIP_MATMUL_GROUP_EPI_SILU_MUL ? 1 : nseg;
   for (int i = 0; i < nseg; ++i) {
     B[i] = upload(segs[i].B);
-    S[i] = upload(segs[i].scales);
+    const size_t sbytes = segs[i].scales.size() * sizeof(__half);
+    S_alloc[i] = alloc(sbytes + scale_offset);
+    S[i] = static_cast<char*>(S_alloc[i]) + scale_offset;
+    HIP_CHECK(hipMemcpy(const_cast<void*>(S[i]), segs[i].scales.data(), sbytes,
+                        hipMemcpyHostToDevice));
     Z[i] = segs[i].zp.empty() ? nullptr : upload(segs[i].zp);
     O[i] = i < outs ? alloc(segs[i].N * sizeof(__half)) : nullptr;
     N[i] = segs[i].N;
@@ -1637,7 +1644,7 @@ static GroupRun runGroup(const void* dA, const std::vector<Segment>& segs, int K
   r.copy = outputs();
   for (int i = 0; i < nseg; ++i) {
     HIP_CHECK(hipFree(const_cast<void*>(B[i])));
-    HIP_CHECK(hipFree(const_cast<void*>(S[i])));
+    HIP_CHECK(hipFree(S_alloc[i]));
     if (Z[i]) HIP_CHECK(hipFree(const_cast<void*>(Z[i])));
     if (O[i]) HIP_CHECK(hipFree(O[i]));
   }
@@ -1687,16 +1694,25 @@ static int refErrors(const Bytes& got, const std::vector<Segment>& segs, int epi
 }
 
 // Segment widths include ones that end mid-tile and a 4-segment group;
-// SiLU pairs are gate and up of equal width.
+// SiLU pairs are gate and up of equal width. Concat groups at K 2048/4096/8192
+// and gs 32 take the one-wave-per-row kernel (runs of 2, 4 and 8 blocks per
+// lane, one of them with a single-row segment); gs 128, the SiLU pair at
+// K 2048 and scales off their 4-byte alignment keep the tile kernel.
 static void dp4aGroup() {
-  struct Shape { int epi, K; std::vector<int> N; };
+  struct Shape { int epi, K; std::vector<int> N; int scale_offset; };
   const Shape shapes[] = {
-      {HIP_MATMUL_GROUP_EPI_CONCAT, 1024, {1024}},
-      {HIP_MATMUL_GROUP_EPI_CONCAT, 1024, {512, 128, 128}},
-      {HIP_MATMUL_GROUP_EPI_CONCAT, 2560, {640, 640}},
-      {HIP_MATMUL_GROUP_EPI_CONCAT, 1024, {512, 136, 136, 264}},
-      {HIP_MATMUL_GROUP_EPI_SILU_MUL, 1024, {640, 640}},
-      {HIP_MATMUL_GROUP_EPI_SILU_MUL, 2560, {1368, 1368}},
+      {HIP_MATMUL_GROUP_EPI_CONCAT, 1024, {1024}, 0},
+      {HIP_MATMUL_GROUP_EPI_CONCAT, 1024, {512, 128, 128}, 0},
+      {HIP_MATMUL_GROUP_EPI_CONCAT, 2560, {640, 640}, 0},
+      {HIP_MATMUL_GROUP_EPI_CONCAT, 1024, {512, 136, 136, 264}, 0},
+      {HIP_MATMUL_GROUP_EPI_CONCAT, 2048, {256, 512, 512, 1}, 0},
+      {HIP_MATMUL_GROUP_EPI_CONCAT, 2048, {5120, 640, 4096}, 0},
+      {HIP_MATMUL_GROUP_EPI_CONCAT, 4096, {300, 5}, 0},
+      {HIP_MATMUL_GROUP_EPI_CONCAT, 8192, {256, 4}, 0},
+      {HIP_MATMUL_GROUP_EPI_CONCAT, 2048, {256, 512, 512, 1}, 2},
+      {HIP_MATMUL_GROUP_EPI_SILU_MUL, 1024, {640, 640}, 0},
+      {HIP_MATMUL_GROUP_EPI_SILU_MUL, 2560, {1368, 1368}, 0},
+      {HIP_MATMUL_GROUP_EPI_SILU_MUL, 2048, {512, 512}, 0},
   };
   unsigned seed = 10000;
   for (const auto& sh : shapes)
@@ -1706,18 +1722,19 @@ static void dp4aGroup() {
         std::vector<Segment> segs;
         for (int n : sh.N) segs.push_back(makeSegment(n, sh.K, gs, zero, ++seed, A));
         void* dA = upload(A);
-        const GroupRun r = runGroup(dA, segs, sh.K, gs, sh.epi);
+        const GroupRun r =
+            runGroup(dA, segs, sh.K, gs, sh.epi, nullptr, nullptr, sh.scale_offset);
         double rel_l2 = 0.0;
         const int errors = r.rc_self == 0 ? refErrors(r.self, segs, sh.epi, rel_l2) : -1;
         std::string widths;
         for (int n : sh.N) widths += (widths.empty() ? "" : "+") + std::to_string(n);
         char what[192];
         std::snprintf(what, sizeof(what),
-                      "dp4a_group %s N=%s K=%d gs=%d zp=%d rc=%d/%d relL2=%.3e "
-                      "copy %s",
+                      "dp4a_group %s N=%s K=%d gs=%d zp=%d scale_off=%d rc=%d/%d "
+                      "relL2=%.3e copy %s",
                       sh.epi == HIP_MATMUL_GROUP_EPI_SILU_MUL ? "silu_mul" : "concat",
-                      widths.c_str(), sh.K, gs, zero, r.rc_self, r.rc_copy, rel_l2,
-                      r.self == r.copy ? "equal" : "DIFFERS");
+                      widths.c_str(), sh.K, gs, zero, sh.scale_offset, r.rc_self,
+                      r.rc_copy, rel_l2, r.self == r.copy ? "equal" : "DIFFERS");
         verdict(r.rc_self == 0 && r.rc_copy == 0 && errors == 0 && rel_l2 < 2e-2 &&
                     r.self == r.copy,
                 what);
