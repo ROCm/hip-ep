@@ -298,6 +298,66 @@ class TestConvIntegerRocMlir:
         compare_outputs(actual, expected, atol=0, rtol=0)
 
 
+class TestConvInteger1DZeroPoints:
+    """Rank-3 (NCL) ConvInteger, where the weight zero point is a constant.
+
+    A constant weight zero point at its rebase offset (128 for uint8, 0 for
+    int8) adds no correction convolution. One that only looks like an omitted
+    zero point must not be dropped early: a uint8 weight whose zero point is
+    128 would then be read as an omitted one, which is 0, and every output
+    would be off by 128 * sum(x).
+    """
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            # (x dtype, w dtype, x_zp, w_zp, products)
+            ("i8_x_u8_w_zp128_scalar", np.int8, np.uint8, None, 128, 1),
+            ("i8_x_u8_w_zp128_per_channel", np.int8, np.uint8, None, "128s", 1),
+            ("i8_x_i8_w_zp0_per_channel", np.int8, np.int8, None, "0s", 1),
+            ("u8_x_u8_w_zp128_with_x_zp", np.uint8, np.uint8, 97, "128s", 2),
+            # One channel off the offset: the correction has to run.
+            ("u8_x_u8_w_one_channel_off", np.uint8, np.uint8, 97, "127_in_128s", 4),
+            ("i8_x_u8_w_zp127_scalar", np.int8, np.uint8, None, 127, 2),
+        ],
+        ids=lambda case: case[0] if isinstance(case, tuple) else None,
+    )
+    def test_constant_weight_zero_point(self, model_runner, rocmlir_ir, case):
+        name, x_dtype, w_dtype, x_zp, w_zp_spec, products = case
+        rng = np.random.default_rng(12)
+        out_channels = 6
+        x = _random(rng, (1, 4, 10), x_dtype)
+        w = _random(rng, (out_channels, 4, 3), w_dtype)
+        offset = 128 if w_dtype == np.uint8 else 0
+        if w_zp_spec == "128s" or w_zp_spec == "0s":
+            w_zp = np.full(out_channels, offset, dtype=w_dtype)
+        elif w_zp_spec == "127_in_128s":
+            w_zp = np.full(out_channels, offset, dtype=w_dtype)
+            w_zp[2] = 127
+        else:
+            w_zp = np.asarray(w_zp_spec, dtype=w_dtype)
+        window = {"strides": [1], "pads": [1, 1]}
+        model = _conv_integer(x, w, x_zp=x_zp, w_zp=w_zp, **window)
+        reference = _conv_reference_f32(
+            x, w, 0 if x_zp is None else x_zp, w_zp, **window
+        )
+        actual, expected = model_runner.run_sample(
+            model, [x], reference="cpu", reference_model=reference
+        )
+        rocmlir_ir.assert_quantized("hip.quant_conv", products, "hip.conv")
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    def test_one_tap_uint8_weight_zero_point_128(self, model_runner, rocmlir_ir):
+        # The review's example: x = 2 (int8), w = 129 (uint8), w_zp = 128 is
+        # (2 - 0) * (129 - 128) = 2, not 258.
+        x = np.full((1, 1, 4), 2, dtype=np.int8)
+        w = np.full((1, 1, 1), 129, dtype=np.uint8)
+        model = _conv_integer(x, w, w_zp=np.uint8(128), strides=[1], pads=[0, 0])
+        actual, _ = model_runner.run_sample(model, [x])
+        assert np.all(actual[0] == 2), actual[0]
+        rocmlir_ir.assert_quantized("hip.quant_conv", 1, "hip.conv")
+
+
 class TestMatMulIntegerRocMlir:
     def test_per_column_zero_point(self, model_runner, rocmlir_ir):
         rng = np.random.default_rng(5)
