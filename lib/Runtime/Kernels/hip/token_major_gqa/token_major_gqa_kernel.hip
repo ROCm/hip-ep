@@ -3,8 +3,11 @@
  * Licensed under the MIT License.
  */
 
-// hip_token_major_gqa: its arguments checked, the call run on
-// llama.cpp's tile kernel (token_major_gqa_tile.hip).
+// hip_token_major_gqa: its arguments checked, the call run on the kernel
+// its plan names (token_major_gqa_plan.hip): the matrix-core kernel
+// (token_major_gqa_wmma.hip) or llama.cpp's tile kernel
+// (token_major_gqa_tile.hip); hip_token_major_gqa_configured runs it on
+// the kernel a caller names instead.
 
 #include "hip_custom_kernels.h"
 
@@ -58,14 +61,20 @@ extern "C" size_t hip_token_major_gqa_scratch_size(
   return token_major_gqa::tileAttentionScratchBytes(args);
 }
 
-extern "C" int hip_token_major_gqa(
-    void *stream, const float *query, const void *keyCache,
-    const void *valueCache, const void *mask, float *output,
-    int64_t batchCount, int64_t queryTokens, int64_t queryHeads,
-    int64_t kvHeads, int64_t cacheCapacity, const int64_t *writtenRows,
-    int64_t writtenRowCount, int64_t headDimension, int64_t valueDimension,
-    int64_t valueWidth, int64_t maskBatchCount, float scale,
-    const float *sinks, void *scratch, size_t scratchSize) {
+namespace {
+
+/// Checks the call's arguments and runs it on `config`'s kernel, or on the
+/// resolved one when `config` is null. -1 on invalid arguments, and on a
+/// `config` the call cannot run.
+int runAttention(void *stream, const float *query, const void *keyCache,
+                 const void *valueCache, const void *mask, float *output,
+                 int64_t batchCount, int64_t queryTokens, int64_t queryHeads,
+                 int64_t kvHeads, int64_t cacheCapacity,
+                 const int64_t *writtenRows, int64_t writtenRowCount,
+                 int64_t headDimension, int64_t valueDimension,
+                 int64_t valueWidth, int64_t maskBatchCount, float scale,
+                 const float *sinks, void *scratch, size_t scratchSize,
+                 const hipdnn_ep::TokenMajorGqaConfig *config) {
   if (!query || !keyCache || !valueCache || !mask || !output) {
     std::fprintf(stderr,
                  "[custom_kernels] hip_token_major_gqa: null tensor\n");
@@ -98,11 +107,71 @@ extern "C" int hip_token_major_gqa(
   args.sinks = sinks;
   args.scratch = scratch;
   args.scratchBytes = scratchSize;
-  const int status = token_major_gqa::launchTileAttention(args);
+  token_major_gqa::AttentionPlan plan;
+  if (config) {
+    const hipdnn_ep::TokenMajorGqaRequest request =
+        token_major_gqa::autotuneRequest(args);
+    if (!hip_token_major_gqa_autotune_config_valid(&request, config))
+      return -1;
+    plan = token_major_gqa::planOf(*config);
+  } else {
+    plan = token_major_gqa::planAttention(args);
+  }
+  int status = plan.kernel == token_major_gqa::AttentionKernel::Wmma
+                   ? token_major_gqa::launchWmmaAttention(args, plan.wmma)
+                   : token_major_gqa::kTileUnsupported;
+  if (status == token_major_gqa::kTileUnsupported && config &&
+      plan.kernel == token_major_gqa::AttentionKernel::Wmma)
+    return -1;
+  if (status == token_major_gqa::kTileUnsupported)
+    status = token_major_gqa::launchTileAttention(args);
   if (status == token_major_gqa::kTileUnsupported) {
     std::fprintf(stderr, "[custom_kernels] hip_token_major_gqa: no tile "
                          "kernel takes this call\n");
     return -1;
   }
   return status;
+}
+
+} // namespace
+
+extern "C" int hip_token_major_gqa(
+    void *stream, const float *query, const void *keyCache,
+    const void *valueCache, const void *mask, float *output,
+    int64_t batchCount, int64_t queryTokens, int64_t queryHeads,
+    int64_t kvHeads, int64_t cacheCapacity, const int64_t *writtenRows,
+    int64_t writtenRowCount, int64_t headDimension, int64_t valueDimension,
+    int64_t valueWidth, int64_t maskBatchCount, float scale,
+    const float *sinks, void *scratch, size_t scratchSize) {
+  return runAttention(stream, query, keyCache, valueCache, mask, output,
+                      batchCount, queryTokens, queryHeads, kvHeads,
+                      cacheCapacity, writtenRows, writtenRowCount,
+                      headDimension, valueDimension, valueWidth,
+                      maskBatchCount, scale, sinks, scratch, scratchSize,
+                      /*config=*/nullptr);
+}
+
+extern "C" int hip_token_major_gqa_configured(
+    void *stream, const float *query, const void *keyCache,
+    const void *valueCache, const void *mask, float *output,
+    int64_t batchCount, int64_t queryTokens, int64_t queryHeads,
+    int64_t kvHeads, int64_t cacheCapacity, const int64_t *writtenRows,
+    int64_t writtenRowCount, int64_t headDimension, int64_t valueDimension,
+    int64_t valueWidth, int64_t maskBatchCount, float scale,
+    const float *sinks, void *scratch, size_t scratchSize, int kernel,
+    int keyTile, int queryRows) {
+  if (kernel != HIP_TOKEN_MAJOR_GQA_KERNEL_TILE &&
+      kernel != HIP_TOKEN_MAJOR_GQA_KERNEL_WMMA)
+    return -1;
+  const hipdnn_ep::TokenMajorGqaConfig config{
+      kernel == HIP_TOKEN_MAJOR_GQA_KERNEL_WMMA
+          ? hipdnn_ep::TokenMajorGqaKernel::Wmma
+          : hipdnn_ep::TokenMajorGqaKernel::Tile,
+      keyTile, queryRows};
+  return runAttention(stream, query, keyCache, valueCache, mask, output,
+                      batchCount, queryTokens, queryHeads, kvHeads,
+                      cacheCapacity, writtenRows, writtenRowCount,
+                      headDimension, valueDimension, valueWidth,
+                      maskBatchCount, scale, sinks, scratch, scratchSize,
+                      &config);
 }

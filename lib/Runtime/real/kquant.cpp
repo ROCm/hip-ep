@@ -84,9 +84,24 @@ bool getMatmulBufferBytes(int64_t M, int64_t N, int64_t K, int64_t batchCount,
   return true;
 }
 
-bool getMmqWorkspaceBytes(int64_t rows, int64_t K, size_t &workspaceBytes) {
-  workspaceBytes = hip_kquant_mmq_scratch_bytes(rows, K);
+bool getMmqWorkspaceBytes(int64_t rows, int64_t N, int64_t K, int format,
+                          size_t &workspaceBytes) {
+  workspaceBytes = hip_kquant_mmq_scratch_bytes(rows, N, K, format);
   return workspaceBytes != 0;
+}
+
+/// The MMQ scratch parts of one activation share: the most any part takes,
+/// a narrower part being split over K into more sums than a wider one.
+bool getPartsMmqWorkspaceBytes(int64_t rows, const int64_t *Ns, int64_t parts,
+                               int64_t K, int format, size_t &workspaceBytes) {
+  workspaceBytes = 0;
+  for (int64_t p = 0; p < parts; ++p) {
+    size_t partBytes = 0;
+    if (!getMmqWorkspaceBytes(rows, Ns[p], K, format, partBytes))
+      return false;
+    workspaceBytes = std::max(workspaceBytes, partBytes);
+  }
+  return true;
 }
 
 void *getMmqWorkspace(RuntimeState *state, size_t bytes, const void *q8,
@@ -465,7 +480,8 @@ int wrap_kquant_matmul_q8_1(RuntimeState *state,
       size_t mmqWorkspaceBytes = 0;
       if (!getMatmulBufferBytes(M, N, K, batchCount, formatId, q8Bytes,
                                 packedWeightBytes, outputBytes) ||
-          !getMmqWorkspaceBytes(M * batchCount, K, mmqWorkspaceBytes)) {
+          !getMmqWorkspaceBytes(M * batchCount, N, K, mappedFormat,
+                                mmqWorkspaceBytes)) {
         std::fprintf(stderr, "error: wrap_kquant_matmul_q8_1: buffer size "
                              "overflow\n");
         return -1;
@@ -521,6 +537,41 @@ int wrap_kquant_matmul_q8_1_parts(
                            : hip_kquant_matmul_q8_1_parts(
                                  stream, quantized_activation, weights, outputs,
                                  Ns, static_cast<int>(parts), K, mappedFormat));
+  }
+  // A prompt's parts in MMQ over the activation packed once, where MMQ takes
+  // them all.
+  if (batch_count == 1 && state && quantized_activation) {
+    const int mappedFormat = kernelFormat(format_id);
+    void *stream = hipdnn_ep_state_get_stream(state);
+    bool mmq = mappedFormat >= 0 && stream;
+    for (int64_t p = 0; p < parts && mmq; ++p)
+      mmq = weights[p] && outputs[p] &&
+            hip_kquant_mmq_is_supported(M, Ns[p], K, 1, mappedFormat);
+    size_t q8Bytes = 0, weightBytes = 0, outputBytes = 0, workspaceBytes = 0;
+    void *workspace = nullptr;
+    if (mmq &&
+        getMatmulBufferBytes(M, Ns[0], K, 1, format_id, q8Bytes, weightBytes,
+                             outputBytes) &&
+        getPartsMmqWorkspaceBytes(M, Ns, parts, K, mappedFormat,
+                                  workspaceBytes))
+      workspace =
+          getMmqWorkspace(state, workspaceBytes, quantized_activation, q8Bytes,
+                          weights[0], weightBytes, outputs[0], outputBytes);
+    for (int64_t p = 1; p < parts && workspace; ++p) {
+      size_t partWeightBytes = 0, partOutputBytes = 0, ignored = 0;
+      if (!getMatmulBufferBytes(M, Ns[p], K, 1, format_id, ignored,
+                                partWeightBytes, partOutputBytes) ||
+          hipdnn_ep::kquant::rangesOverlap(workspace, workspaceBytes,
+                                           weights[p], partWeightBytes) ||
+          hipdnn_ep::kquant::rangesOverlap(workspace, workspaceBytes,
+                                           outputs[p], partOutputBytes))
+        workspace = nullptr;
+    }
+    if (workspace &&
+        hip_kquant_mmq_parts_from_q8_1(
+            stream, quantized_activation, workspace, weights, outputs, Ns,
+            static_cast<int>(parts), M, K, mappedFormat) == 0)
+      return 0;
   }
   for (int64_t p = 0; p < parts; ++p)
     if (int status = wrap_kquant_matmul_q8_1(
@@ -631,8 +682,8 @@ int wrap_kquant_swiglu_q8_1(RuntimeState *state,
         hip_kquant_mmq_is_supported(layout.M, N, K, layout.batchCount,
                                     mappedGateFormat)) {
       size_t mmqWorkspaceBytes = 0;
-      if (!getMmqWorkspaceBytes(layout.M * layout.batchCount, K,
-                                mmqWorkspaceBytes)) {
+      if (!getMmqWorkspaceBytes(layout.M * layout.batchCount, N, K,
+                                mappedGateFormat, mmqWorkspaceBytes)) {
         std::fprintf(stderr,
                      "error: wrap_kquant_swiglu_q8_1: MMQ workspace size "
                      "overflow\n");
@@ -646,6 +697,13 @@ int wrap_kquant_swiglu_q8_1(RuntimeState *state,
                                             upWeights, layout.upWeightBytes) &&
           !hipdnn_ep::kquant::rangesOverlap(mmqWorkspace, mmqWorkspaceBytes,
                                             scratch, scratchBytes)) {
+        // Both projections in one pass, the activation in its epilogue.
+        if (hip_kquant_mmq_glu_is_supported(layout.M, N, K, layout.batchCount,
+                                            mappedGateFormat))
+          return hip_kquant_mmq_glu_from_q8_1(
+              stream, quantizedActivation, mmqWorkspace, gateWeights, upWeights,
+              output, layout.M, N, K, layout.batchCount, mappedGateFormat,
+              static_cast<int>(activation));
         int status = hip_kquant_mmq_from_q8_1(
             stream, quantizedActivation, mmqWorkspace, gateWeights,
             static_cast<float *>(scratch), layout.M, N, K, layout.batchCount,
@@ -794,7 +852,8 @@ int wrap_kquant_matmul(RuntimeState *state, const float *activation,
     }
     size_t q8ScratchBytes = q8DataBytes;
     if (useMmq && !mmqFromQ8) {
-      if (!getMmqWorkspaceBytes(M * batchCount, K, q8ScratchBytes)) {
+      if (!getMmqWorkspaceBytes(M * batchCount, N, K, mappedFormat,
+                                q8ScratchBytes)) {
         std::fprintf(stderr, "error: wrap_kquant_matmul: MMQ scratch size "
                              "overflow\n");
         return -1;
@@ -830,7 +889,8 @@ int wrap_kquant_matmul(RuntimeState *state, const float *activation,
     }
     if (useMmq && mmqFromQ8) {
       size_t mmqWorkspaceBytes = 0;
-      if (!getMmqWorkspaceBytes(M * batchCount, K, mmqWorkspaceBytes)) {
+      if (!getMmqWorkspaceBytes(M * batchCount, N, K, mappedFormat,
+                                mmqWorkspaceBytes)) {
         std::fprintf(stderr, "error: wrap_kquant_matmul: MMQ workspace size "
                              "overflow\n");
         return -1;
@@ -1090,10 +1150,19 @@ int wrap_kquant_mul_mat_id_swiglu_q8_1(
                                  up_row_offset, static_cast<int>(gelu), alpha,
                                  beta, limit, flag);
       }
-      if (status == 0)
-        status = hip_kquant_mmq_moe_matmul(
-            stream, workspace, quantized_activations, gate_weights, scratch,
-            token_count, selected_experts, expert_count, N, K, gateFormat);
+      if (status != 0)
+        return status;
+      // A plain GLU: both products and the GLU in one pass, where a tile
+      // takes them.
+      if (!gate_bias && !up_bias && limit <= 0.0f &&
+          hip_kquant_mmq_moe_glu(
+              stream, workspace, gate_weights, up_weights, output, token_count,
+              selected_experts, expert_count, N, K, gateFormat,
+              gelu ? HIP_KQUANT_GLU_GELU_TANH : HIP_KQUANT_GLU_SILU) == 0)
+        return 0;
+      status = hip_kquant_mmq_moe_matmul(
+          stream, workspace, quantized_activations, gate_weights, scratch,
+          token_count, selected_experts, expert_count, N, K, gateFormat);
       if (status == 0)
         status = hip_kquant_mmq_moe_matmul(
             stream, workspace, quantized_activations, up_weights, output,

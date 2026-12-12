@@ -25,6 +25,8 @@ namespace {
 constexpr int kMaximumCachedDevices = 16;
 // Up to eight rows go to MMVQ (hip_kquant_matmul_q8_1), as in llama.cpp.
 constexpr int64_t kMinInputRows = 9;
+// hip_kquant_mmq_parts_from_q8_1's parts, as hip_kquant_matmul_q8_1_parts'.
+constexpr int kMaxMmqParts = 4;
 
 static_assert(HIP_KQUANT_MMQ_PADDING_BYTES ==
               kquant_mmq::kMaxTileWidth * sizeof(ActivationBlock));
@@ -149,13 +151,83 @@ __device__ float halfBitsToFloat(uint16_t bits) {
   return __half2float(__half(raw));
 }
 
+/// A dense product of one sample (whole 256-value steps, at least
+/// kSplitMinK of them) split over K into as many parts as keep its tiles at
+/// most kSplitTiles in all, each part at least kSplitMinSteps steps: a
+/// product of few row and column tiles leaves most of the GPU idle over a
+/// long reduction otherwise. 1: not split.
+constexpr int kMaxSplits = 8;
+constexpr int64_t kSplitTiles = 128;
+constexpr int64_t kSplitMinK = 4096;
+constexpr int64_t kSplitMinSteps = 4;
+
+int splitsOf(int formatId, int64_t M, int64_t N, int64_t K) {
+  if (K < kSplitMinK || !isWholeSteps(K) || !isMmqFormat(formatId) ||
+      M > std::numeric_limits<int>::max() ||
+      N > std::numeric_limits<int>::max() ||
+      K > std::numeric_limits<int>::max())
+    return 1;
+  MmqProblem problem;
+  problem.rows = static_cast<int>(N);
+  problem.K = static_cast<int>(K);
+  problem.rowLength = static_cast<int>(K);
+  problem.columns = static_cast<int>(M);
+  const int width = kquant_mmq::tileWidthOf(formatId, problem);
+  if (width < 0)
+    return 1;
+  // (0 is the bounded tile's width.)
+  const int J = width == 0 ? kquant_mmq::kBoundedTileWidth : width;
+  const int I = kquant_mmq::tileRows(formatId, J);
+  if (I <= 0)
+    return 1;
+  const int64_t tiles = ((N + I - 1) / I) * ((M + J - 1) / J);
+  const int64_t steps = K / kquant_mmq::kReductionStep;
+  int splits = 1;
+  while (splits < kMaxSplits && tiles * splits * 2 <= kSplitTiles &&
+         steps % (splits * 2) == 0 && steps / (splits * 2) >= kSplitMinSteps)
+    splits *= 2;
+  return splits;
+}
+
+/// Where a split product's parts' sums go in an MMQ scratch of `rows` rows
+/// of K: past the packed activations and their padding.
+int64_t splitSumsOffset(int64_t rows, int64_t K) {
+  const int64_t bytes = rows * (packedValues(K) / kActivationBlockValues) *
+                            int64_t{sizeof(ActivationBlock)} +
+                        HIP_KQUANT_MMQ_PADDING_BYTES;
+  return (bytes + 255) / 256 * 256;
+}
+
+/// Each output value: its split parts' sums [splits][count], in part order.
+template <int V>
+__global__ void sumSplitsKernel(const float *__restrict__ parts,
+                                float *__restrict__ output, int64_t count,
+                                int splits) {
+  using Vector = float __attribute__((ext_vector_type(V)));
+  const int64_t i =
+      (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * V;
+  if (i >= count)
+    return;
+  Vector sum = *reinterpret_cast<const Vector *>(parts + i);
+  for (int part = 1; part < splits; ++part)
+    sum += *reinterpret_cast<const Vector *>(parts + part * count + i);
+  *reinterpret_cast<Vector *>(output + i) = sum;
+}
+
 /// A dense product over K's packed values of rows `rowLength` long:
-/// one channel, weights shared across samples.
+/// one channel, weights shared across samples. With `inScratch` the packed
+/// activations start an MMQ scratch (hip_kquant_mmq_scratch_bytes) whose
+/// rest may hold the parts of a product split over K.
 int launchDense(void *stream, int formatId, const void *mmqActivation,
                 const void *packedWeights, float *output, int64_t M, int64_t N,
-                int64_t K, int64_t rowLength, int64_t batchCount) {
+                int64_t K, int64_t rowLength, int64_t batchCount,
+                int tileWidth = 0, const void *upWeights = nullptr,
+                int gluActivation = 0, bool inScratch = false) {
   MmqProblem problem;
+  problem.tileWidth = tileWidth;
   problem.weights = packedWeights;
+  problem.upWeights = upWeights;
+  problem.gluActivation = gluActivation;
   problem.activation = static_cast<const int *>(mmqActivation);
   problem.output = output;
   problem.rows = static_cast<int>(N);
@@ -166,13 +238,46 @@ int launchDense(void *stream, int formatId, const void *mmqActivation,
   problem.activationSampleStride =
       M * (K / kActivationBlockValues) * (sizeof(ActivationBlock) / sizeof(int));
   problem.outputSampleStride = M * N;
+  const int splits = inScratch && batchCount == 1 && !upWeights &&
+                             tileWidth == 0 && rowLength == K
+                         ? splitsOf(formatId, M, N, K)
+                         : 1;
+  float *parts = nullptr;
+  if (splits > 1) {
+    // Each part a sample: its share of K's steps of the activations and of
+    // the weights' rows, its sums into the scratch.
+    parts = reinterpret_cast<float *>(
+        static_cast<char *>(const_cast<void *>(mmqActivation)) +
+        splitSumsOffset(M, K));
+    const int64_t partK = K / splits;
+    problem.samples = splits;
+    problem.K = static_cast<int>(partK);
+    problem.activationSampleStride = M * (partK / kActivationBlockValues) *
+                                     (sizeof(ActivationBlock) / sizeof(int));
+    problem.weightSampleStride = partK / kquant_mmq::blockValues(formatId);
+    problem.output = parts;
+  }
   const int status =
       launchMmq(static_cast<hipStream_t>(stream), formatId, problem);
   if (status < 0)
     std::fprintf(stderr, "[custom_kernels] hip_kquant_mmq: no MMQ "
                          "kernel for format %d\n",
                  formatId);
-  return status;
+  if (status != 0 || splits == 1)
+    return status;
+  constexpr int threads = 256;
+  const int64_t count = M * N;
+  const auto sum = [&](auto kernel, int64_t perThread) {
+    const int64_t blocks = (count / perThread + threads - 1) / threads;
+    hipLaunchKernelGGL(kernel, dim3(static_cast<unsigned>(blocks)),
+                       dim3(threads), 0, static_cast<hipStream_t>(stream),
+                       parts, output, count, splits);
+  };
+  if (count % 4 == 0 && reinterpret_cast<uintptr_t>(output) % 16 == 0)
+    sum(sumSplitsKernel<4>, 4);
+  else
+    sum(sumSplitsKernel<1>, 1);
+  return static_cast<int>(hipGetLastError());
 }
 
 /// Copies the first `packedK` values (whole Q8_1 blocks) of standard Q8_1
@@ -296,6 +401,52 @@ __global__ void quantizeMmqQ8_1D4Kernel(const float *__restrict__ activation,
   }
 }
 
+/// quantizeMmqQ8_1D4Kernel for the formats that read the blocks' sums: each
+/// 32 values quantized as hip_quantize_q8_1 quantizes them (its scale, its
+/// rounding, its scaled sum), straight into the MMQ layout's ds4 pairs.
+__global__ void quantizeMmqQ8_1Ds4Kernel(const float *__restrict__ activation,
+                                         ActivationBlock *__restrict__ quantized,
+                                         int64_t M, int64_t K) {
+  const int64_t valueBase =
+      (static_cast<int64_t>(blockDim.x) * blockIdx.y + threadIdx.x) * 4;
+  if (valueBase >= K)
+    return;
+
+  const int64_t batch = blockIdx.z;
+  const int64_t row = blockIdx.x;
+  const float4 values = reinterpret_cast<const float4 *>(
+      activation + (batch * M + row) * K)[valueBase / 4];
+  float maximum = fmaxf(fmaxf(fabsf(values.x), fabsf(values.y)),
+                        fmaxf(fabsf(values.z), fabsf(values.w)));
+#pragma unroll
+  for (int offset = 4; offset > 0; offset >>= 1)
+    maximum = fmaxf(maximum, __shfl_xor(maximum, offset, 32));
+
+  const float scale = maximum / 127.0f;
+  const auto quantize = [&](float value) {
+    const int quant = scale == 0.0f ? 0 : static_cast<int>(roundf(value / scale));
+    return quant < -127 ? -127 : (quant > 127 ? 127 : quant);
+  };
+  const int qx = quantize(values.x), qy = quantize(values.y),
+            qz = quantize(values.z), qw = quantize(values.w);
+  int quantizedSum = qx + qy + qz + qw;
+#pragma unroll
+  for (int offset = 4; offset > 0; offset >>= 1)
+    quantizedSum += __shfl_xor(quantizedSum, offset, 32);
+
+  const int64_t block = valueBase / kActivationBlockValues;
+  const int quantIndex = static_cast<int>(valueBase % kActivationBlockValues);
+  ActivationBlock &destination =
+      quantized[(batch * (K / kActivationBlockValues) + block) * M + row];
+  reinterpret_cast<char4 *>(destination.qs)[quantIndex / 4] =
+      make_char4(static_cast<int8_t>(qx), static_cast<int8_t>(qy),
+                 static_cast<int8_t>(qz), static_cast<int8_t>(qw));
+  if (quantIndex % HIP_Q8_1_BLOCK_ELEMENTS == 0)
+    destination.ds4[quantIndex / HIP_Q8_1_BLOCK_ELEMENTS] = make_half2(
+        __float2half_rn(scale),
+        __float2half_rn(scale * static_cast<float>(quantizedSum)));
+}
+
 int launchFromF32(void *stream, int formatId, const float *activation,
                   void *q8Scratch, const void *packedWeights, float *output,
                   int64_t M, int64_t N, int64_t K, int64_t batchCount) {
@@ -310,7 +461,8 @@ int launchFromF32(void *stream, int formatId, const float *activation,
     return -1;
   }
   hipLaunchKernelGGL(
-      quantizeMmqQ8_1D4Kernel,
+      kquant_mmq::readsSums(formatId) ? quantizeMmqQ8_1Ds4Kernel
+                                      : quantizeMmqQ8_1D4Kernel,
       dim3(static_cast<unsigned>(M), static_cast<unsigned>(quantizeGridY),
            static_cast<unsigned>(batchCount)),
       dim3(quantizeThreads), 0, static_cast<hipStream_t>(stream), activation,
@@ -319,7 +471,8 @@ int launchFromF32(void *stream, int formatId, const float *activation,
   if (quantizeError != hipSuccess)
     return static_cast<int>(quantizeError);
   return launchDense(stream, formatId, q8Scratch, packedWeights, output, M, N,
-                     K, K, batchCount);
+                     K, K, batchCount, /*tileWidth=*/0, /*upWeights=*/nullptr,
+                     /*gluActivation=*/0, /*inScratch=*/true);
 }
 
 bool hasValidPackedMmqArguments(const void *mmqActivation,
@@ -364,23 +517,39 @@ extern "C" int hip_kquant_mmq_is_supported(int64_t M, int64_t N,
          currentDeviceSupportsMmq();
 }
 
-extern "C" size_t hip_kquant_mmq_scratch_bytes(int64_t rows, int64_t K) {
-  if (rows <= 0 || K <= 0)
+extern "C" size_t hip_kquant_mmq_scratch_bytes(int64_t rows, int64_t N,
+                                               int64_t K, int format_id) {
+  if (rows <= 0 || N <= 0 || K <= 0 ||
+      rows > std::numeric_limits<int>::max() ||
+      N > std::numeric_limits<int>::max() ||
+      K > std::numeric_limits<int>::max())
     return 0;
-  const uint64_t blocks = static_cast<uint64_t>(packedValues(K)) /
-                          kActivationBlockValues;
-  const uint64_t limit = (std::numeric_limits<size_t>::max() -
-                          HIP_KQUANT_MMQ_PADDING_BYTES) /
-                         sizeof(ActivationBlock);
-  if (blocks > limit / static_cast<uint64_t>(rows))
-    return 0;
-  return static_cast<size_t>(rows) * blocks * sizeof(ActivationBlock) +
-         HIP_KQUANT_MMQ_PADDING_BYTES;
+  // (At most 2^31 rows of at most 2^31 / 128 blocks: no overflow below.)
+  const int64_t splits = splitsOf(format_id, rows, N, K);
+  const int64_t bytes =
+      splits == 1 ? rows * (packedValues(K) / kActivationBlockValues) *
+                            int64_t{sizeof(ActivationBlock)} +
+                        HIP_KQUANT_MMQ_PADDING_BYTES
+                  : splitSumsOffset(rows, K) +
+                        splits * rows * N * int64_t{sizeof(float)};
+  return static_cast<size_t>(bytes);
 }
 
 extern "C" int hip_kquant_mmq_reads_q8_1(int64_t K, int formatId) {
-  return isMmqFormat(formatId) &&
-         (kquant_mmq::readsSums(formatId) || !isWholeSteps(K));
+  return isMmqFormat(formatId) && !isWholeSteps(K);
+}
+
+extern "C" int hip_kquant_mmq_packed_q8_1_configured(
+    void *stream, const void *mmqActivation, const void *packedWeights,
+    float *output, int64_t M, int64_t N, int64_t K, int64_t batchCount,
+    int formatId, int tileWidth) {
+  if (!isMmqFormat(formatId) || !isWholeSteps(K) || tileWidth < 0 ||
+      !hasValidPackedMmqArguments(mmqActivation, packedWeights, output, M, N, K,
+                                  batchCount, formatId)) {
+    return -1;
+  }
+  return launchDense(stream, formatId, mmqActivation, packedWeights, output, M,
+                     N, K, K, batchCount, tileWidth);
 }
 
 extern "C" int
@@ -388,13 +557,9 @@ hip_kquant_mmq_packed_q8_1(void *stream, const void *mmqActivation,
                                  const void *packedWeights, float *output,
                                  int64_t M, int64_t N, int64_t K,
                                  int64_t batchCount, int formatId) {
-  if (!isMmqFormat(formatId) || !isWholeSteps(K) ||
-      !hasValidPackedMmqArguments(mmqActivation, packedWeights, output, M, N, K,
-                                  batchCount, formatId)) {
-    return -1;
-  }
-  return launchDense(stream, formatId, mmqActivation, packedWeights, output, M,
-                     N, K, K, batchCount);
+  return hip_kquant_mmq_packed_q8_1_configured(
+      stream, mmqActivation, packedWeights, output, M, N, K, batchCount,
+      formatId, /*tileWidth=*/0);
 }
 
 extern "C" int
@@ -417,7 +582,82 @@ hip_kquant_mmq_from_q8_1(void *stream, const void *quantizedActivation,
   if (status != 0)
     return status;
   return launchDense(stream, formatId, mmqScratch, packedWeights, output, M,
-                     N, K, K, batchCount);
+                     N, K, K, batchCount, /*tileWidth=*/0, /*upWeights=*/nullptr,
+                     /*gluActivation=*/0, /*inScratch=*/true);
+}
+
+extern "C" int hip_kquant_mmq_glu_is_supported(int64_t M, int64_t N,
+                                               int64_t K, int64_t batch_count,
+                                               int format_id) {
+  if (!hip_kquant_mmq_is_supported(M, N, K, batch_count, format_id) ||
+      mmqValues(K, format_id) != K)
+    return 0;
+  // The planned width (0 the bounded tile, which no gated product has) of a
+  // product of these dimensions: the resolver reads no pointer but whether
+  // there is an up projection.
+  MmqProblem problem;
+  problem.upWeights = &problem;
+  problem.rows = static_cast<int>(N);
+  problem.K = static_cast<int>(K);
+  problem.rowLength = static_cast<int>(K);
+  problem.columns = static_cast<int>(M);
+  return kquant_mmq::tileWidthOf(format_id, problem) > 0;
+}
+
+extern "C" int hip_kquant_mmq_glu_from_q8_1(
+    void *stream, const void *quantized_activation, void *mmq_scratch,
+    const void *gate_weights, const void *up_weights, float *output, int64_t M,
+    int64_t N, int64_t K, int64_t batch_count, int format_id, int activation) {
+  if (!quantized_activation || !up_weights ||
+      (activation != HIP_KQUANT_GLU_SILU &&
+       activation != HIP_KQUANT_GLU_GELU_TANH) ||
+      reinterpret_cast<uintptr_t>(quantized_activation) %
+              HIP_Q8_1_BLOCK_ALIGNMENT !=
+          0 ||
+      reinterpret_cast<uintptr_t>(up_weights) % blockAlignment(format_id) !=
+          0 ||
+      !hip_kquant_mmq_glu_is_supported(M, N, K, batch_count, format_id) ||
+      !hasValidPackedMmqArguments(mmq_scratch, gate_weights, output, M, N, K,
+                                  batch_count, format_id))
+    return -1;
+  const int status =
+      packMmqQ8_1(stream, kquant_mmq::readsSums(format_id),
+                  quantized_activation, mmq_scratch, /*sourceRows=*/nullptr, M,
+                  K, K, batch_count);
+  if (status != 0)
+    return status;
+  return launchDense(stream, format_id, mmq_scratch, gate_weights, output, M,
+                     N, K, K, batch_count, /*tileWidth=*/0, up_weights,
+                     activation);
+}
+
+extern "C" int hip_kquant_mmq_parts_from_q8_1(
+    void *stream, const void *quantized_activation, void *mmq_scratch,
+    const void *const *weights, float *const *outputs, const int64_t *Ns,
+    int parts, int64_t M, int64_t K, int format_id) {
+  if (!quantized_activation || !weights || !outputs || !Ns || parts < 1 ||
+      parts > kMaxMmqParts ||
+      reinterpret_cast<uintptr_t>(quantized_activation) %
+              HIP_Q8_1_BLOCK_ALIGNMENT !=
+          0 ||
+      !isMmqFormat(format_id) || mmqValues(K, format_id) != K)
+    return -1;
+  for (int p = 0; p < parts; ++p)
+    if (!hasValidPackedMmqArguments(mmq_scratch, weights[p], outputs[p], M,
+                                    Ns[p], K, 1, format_id))
+      return -1;
+  int status =
+      packMmqQ8_1(stream, kquant_mmq::readsSums(format_id),
+                  quantized_activation, mmq_scratch, /*sourceRows=*/nullptr, M,
+                  K, K, /*batchCount=*/1);
+  // One launch per part, each in its own tiles: a launch of every part's
+  // tiles must bound each part's last one, which costs every tile registers.
+  for (int p = 0; status == 0 && p < parts; ++p)
+    status = launchDense(stream, format_id, mmq_scratch, weights[p],
+                         outputs[p], M, Ns[p], K, K, /*batchCount=*/1,
+                         /*tileWidth=*/0, /*upWeights=*/nullptr,
+                         /*gluActivation=*/0, /*inScratch=*/true);
+  return status;
 }
 
 extern "C" int hip_kquant_mmq_f32(void *stream, const float *activation,
@@ -427,7 +667,7 @@ extern "C" int hip_kquant_mmq_f32(void *stream, const float *activation,
                                         int64_t K, int64_t batchCount,
                                         int formatId) {
   if (!activation || !q8Scratch || !isMmqFormat(formatId) ||
-      kquant_mmq::readsSums(formatId) || !isWholeSteps(K) ||
+      !isWholeSteps(K) ||
       reinterpret_cast<uintptr_t>(activation) %
               HIP_KQUANT_MMQ_F32_ALIGNMENT !=
           0 ||
@@ -591,16 +831,13 @@ extern "C" int hip_kquant_mmq_moe_prepare(
                      K, mmqValues(K, format_id), /*batchCount=*/1);
 }
 
-extern "C" int hip_kquant_mmq_moe_matmul(
-    void *stream, const void *workspace, const void *quantized_activations,
-    const void *packed_weights, float *output, int64_t token_count,
-    int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
-    int format_id) {
-  if (!stream || !workspace || !quantized_activations || !packed_weights ||
-      !output ||
-      !hip_kquant_mmq_moe_is_supported(token_count, selected_experts,
-                                       expert_count, N, K, format_id))
-    return -1;
+namespace {
+
+/// A routed product's problem over the workspace _prepare filled.
+MmqProblem routedProblem(const void *workspace, const void *packed_weights,
+                         float *output, int64_t token_count,
+                         int64_t selected_experts, int64_t expert_count,
+                         int64_t N, int64_t K, int format_id) {
   const int64_t rows = token_count * selected_experts;
   const MoeWorkspaceLayout layout = moeWorkspaceLayout(rows, expert_count, K);
   const char *base = static_cast<const char *>(workspace);
@@ -616,13 +853,68 @@ extern "C" int hip_kquant_mmq_moe_matmul(
       reinterpret_cast<int32_t *>(const_cast<char *>(base) + layout.tiles);
   problem.output = output;
   problem.rows = static_cast<int>(N);
-  const int64_t packedK = mmqValues(K, format_id);
-  problem.K = static_cast<int>(packedK);
+  problem.K = static_cast<int>(mmqValues(K, format_id));
   problem.rowLength = static_cast<int>(K);
   problem.columns = static_cast<int>(rows);
   problem.channels = static_cast<int>(expert_count);
   problem.weightChannelStride = N * (K / kquant_mmq::blockValues(format_id));
   problem.columnsForTile = static_cast<int>(std::max<int64_t>(
       (rows + expert_count - 1) / expert_count, kMinInputRows));
+  return problem;
+}
+
+} // namespace
+
+extern "C" int hip_kquant_mmq_moe_glu(
+    void *stream, const void *workspace, const void *gate_weights,
+    const void *up_weights, float *output, int64_t token_count,
+    int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
+    int format_id, int activation) {
+  if (!stream || !workspace || !gate_weights || !up_weights || !output ||
+      (activation != HIP_KQUANT_GLU_SILU &&
+       activation != HIP_KQUANT_GLU_GELU_TANH) ||
+      reinterpret_cast<uintptr_t>(up_weights) % blockAlignment(format_id) !=
+          0 ||
+      !hip_kquant_mmq_moe_is_supported(token_count, selected_experts,
+                                       expert_count, N, K, format_id) ||
+      mmqValues(K, format_id) != K)
+    return -1;
+  MmqProblem problem =
+      routedProblem(workspace, gate_weights, output, token_count,
+                    selected_experts, expert_count, N, K, format_id);
+  problem.upWeights = up_weights;
+  problem.gluActivation = activation;
+  // A gated product has no bounded tile: none runs it where no tile divides
+  // the rows.
+  if (kquant_mmq::tileWidthOf(format_id, problem) <= 0)
+    return -1;
   return launchMmq(static_cast<hipStream_t>(stream), format_id, problem);
+}
+
+extern "C" int hip_kquant_mmq_moe_matmul_configured(
+    void *stream, const void *workspace, const void *quantized_activations,
+    const void *packed_weights, float *output, int64_t token_count,
+    int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
+    int format_id, int tile_width) {
+  if (!stream || !workspace || !quantized_activations || !packed_weights ||
+      !output || tile_width < 0 ||
+      !hip_kquant_mmq_moe_is_supported(token_count, selected_experts,
+                                       expert_count, N, K, format_id))
+    return -1;
+  MmqProblem problem =
+      routedProblem(workspace, packed_weights, output, token_count,
+                    selected_experts, expert_count, N, K, format_id);
+  problem.tileWidth = tile_width;
+  return launchMmq(static_cast<hipStream_t>(stream), format_id, problem);
+}
+
+extern "C" int hip_kquant_mmq_moe_matmul(
+    void *stream, const void *workspace, const void *quantized_activations,
+    const void *packed_weights, float *output, int64_t token_count,
+    int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
+    int format_id) {
+  return hip_kquant_mmq_moe_matmul_configured(
+      stream, workspace, quantized_activations, packed_weights, output,
+      token_count, selected_experts, expert_count, N, K, format_id,
+      /*tile_width=*/0);
 }
