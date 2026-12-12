@@ -762,8 +762,10 @@ __device__ void finishQ8(const Q8Out &q8, const float *values, int64_t first,
   if (!__shfl(last, 0, lanes))
     return;
   __threadfence();
-  // Each lane `perLane` adjacent values of the block.
-  constexpr int kMaxPerLane = kQ8BlockElements / 8;
+  // Each lane `perLane` adjacent values of the block: at most four in a
+  // group of eight lanes or more.
+  constexpr int kMaxPerLane =
+      kQ8BlockElements / (Lanes != 0 && Lanes < 8 ? Lanes : 8);
   const int perLane =
       lanes >= kQ8BlockElements ? 1 : kQ8BlockElements / lanes;
   float v[kMaxPerLane];
@@ -1685,6 +1687,19 @@ template <typename Launch> int withMulMatIdLanes(int lanes, Launch &&launch) {
   }
 }
 
+// withMulMatIdLanes, and for a routed product the narrower groups a row of
+// few Q8_1 groups keeps busy (kquant_mmvq autotune's routed lanes).
+template <typename Launch> int withRoutedLanes(int lanes, Launch &&launch) {
+  switch (lanes) {
+  case 2:
+    return launch(std::integral_constant<int, 2>{});
+  case 4:
+    return launch(std::integral_constant<int, 4>{});
+  default:
+    return withMulMatIdLanes(lanes, launch);
+  }
+}
+
 /// The grid of `taskCount` lane groups of `lanes` (0: a wave) in blocks of
 /// `threads`, or 0 when it does not fit.
 int64_t laneGroupGrid(int64_t taskCount, int threads, int lanes, int waveSize) {
@@ -2468,7 +2483,7 @@ int launchMulMatIdQ8(void *stream, const void *quantizedActivations,
   const int64_t grid = laneGroupGrid(taskCount, threads, lanes, device.waveSize);
   if (grid == 0)
     return -1;
-  return withMulMatIdLanes(lanes, [&](auto lanesConstant) {
+  return withRoutedLanes(lanes, [&](auto lanesConstant) {
     (void)hipGetLastError();
     hipLaunchKernelGGL(
         (kquantMulMatIdQ8Kernel<Block, Dot, decltype(lanesConstant)::value>),
@@ -2533,7 +2548,7 @@ int launchMulMatIdSwiGluQ8(void *stream, const void *quantizedActivations,
     return static_cast<int>(hipGetLastError());
   };
   if constexpr (TileN == 1)
-    return withMulMatIdLanes(lanes, launch);
+    return withRoutedLanes(lanes, launch);
   else
     return launch(std::integral_constant<int, 0>{});
 }
@@ -2579,7 +2594,7 @@ int launchMulMatIdWeightedSumQ8(void *stream, const void *quantizedActivations,
     return static_cast<int>(hipGetLastError());
   };
   if constexpr (TileN == 1)
-    return withMulMatIdLanes(lanes, launch);
+    return withRoutedLanes(lanes, launch);
   else
     return launch(std::integral_constant<int, 0>{});
 }

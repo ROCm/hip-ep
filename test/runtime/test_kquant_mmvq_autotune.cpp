@@ -93,10 +93,34 @@ int main() {
   hip_kquant_mmvq_autotune_heuristic(&wide, &heuristic);
   CHECK(heuristic.lanes == 0, "84 groups take a wave");
 
+  // A routed row of two groups (a latent attention's per-head products):
+  // two lanes, whatever the table measured for longer rows; a wave or a
+  // group of 8 idles most of its lanes there, and only routed products have
+  // the narrower groups.
+  KquantMmvqRequest twoGroups =
+      request(hipdnn_ep::kKquantMmvqRouted, kQ8_0, 256, 64, 32);
+  hip_kquant_mmvq_autotune_heuristic(&twoGroups, &heuristic);
+  CHECK(heuristic.lanes == 2, "2 groups take 2 lanes");
+  KquantMmvqResult r = resolve(twoGroups);
+  CHECK(r.config.lanes == 2 || r.config.lanes == 4,
+        "a routed row of 2 groups resolved to a wide lane group");
+  const KquantMmvqConfig waveWide{0, 32};
+  const KquantMmvqConfig eightLanes{8, 32};
+  const KquantMmvqConfig twoLanes{2, 32};
+  CHECK(hip_kquant_mmvq_autotune_config_valid(&twoGroups, &waveWide) == 0 &&
+            hip_kquant_mmvq_autotune_config_valid(&twoGroups, &eightLanes) ==
+                0,
+        "a lane group over twice a routed row's groups was accepted");
+  KquantMmvqRequest denseTwoGroups =
+      request(hipdnn_ep::kKquantMmvqDense, kQ8_0, 256, 64, 1);
+  CHECK(hip_kquant_mmvq_autotune_config_valid(&denseTwoGroups, &twoLanes) ==
+            0,
+        "a dense product accepted a group of 2 lanes");
+
   // A forced launch wins while it runs the product, and only then.
   const KquantMmvqConfig forced{16, 128};
   hip_kquant_mmvq_autotune_force(&forced);
-  KquantMmvqResult r = resolve(small);
+  r = resolve(small);
   CHECK(r.config.lanes == 16 && r.config.threads == 128,
         "the forced launch did not win");
   KquantMmvqRequest wave16 = small;

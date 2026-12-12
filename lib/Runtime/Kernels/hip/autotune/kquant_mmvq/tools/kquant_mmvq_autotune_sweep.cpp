@@ -245,7 +245,9 @@ void sweep(const Shape &s, float targetMs, int waveSize, int defaultThreads,
   hipdnn_ep::KquantMmvqConfig heuristic;
   hip_kquant_mmvq_autotune_heuristic(&request, &heuristic);
   std::vector<hipdnn_ep::KquantMmvqConfig> configs{heuristic};
-  for (const int lanes : {0, 8, 16})
+  // (The validator drops what the product cannot run: lanes wider than the
+  // wave, a dense product's groups of 2 or 4.)
+  for (const int lanes : {0, 2, 4, 8, 16})
     for (const int threads : {32, 64, 128, 256}) {
       const hipdnn_ep::KquantMmvqConfig c{lanes, threads};
       if ((c.lanes != heuristic.lanes || c.threads != heuristic.threads) &&
