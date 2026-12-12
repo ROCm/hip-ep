@@ -666,7 +666,7 @@ struct RepeatToHip final : OpRewritePattern<ggml::RepeatOp> {
     SmallVector<int64_t> repeats;
     SmallVector<Value> dynamicSizes, shape;
     std::optional<SymbolValues> symbols;
-    for (int64_t dimension = 0; dimension < 4; ++dimension) {
+    for (int64_t dimension : llvm::seq<int64_t>(4)) {
       const int64_t from = inputType.getDimSize(dimension);
       const int64_t to = resultType.getDimSize(dimension);
       if (ShapedType::isDynamic(to) && from == 1) {
