@@ -372,7 +372,8 @@ bool testRejectedArguments() {
                              static_cast<float *>(buffer.get()), /*B=*/1,
                              /*T=*/1, /*H=*/8, /*G=*/2, /*C=*/256, nullptr, 0,
                              /*D=*/320, /*Dv=*/256, /*W=*/320, /*maskB=*/1,
-                             1.0F, nullptr, buffer.get(), 1 << 16) != 0;
+                             1.0F, /*sinks=*/nullptr, buffer.get(),
+                             1 << 16) != 0;
 }
 
 } // namespace
