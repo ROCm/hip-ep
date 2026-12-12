@@ -356,6 +356,12 @@
 "_ZN12_GLOBAL__N_116bias_gelu_kernelIdEEvPKT_S3_PS1_xx":[15,0,0,16,420,0,0],
 "_ZN12_GLOBAL__N_116bias_gelu_kernelIfEEvPKT_S3_PS1_xx":[12,0,0,16,250,0,0]
 },
+"strided_gather_kernel":{
+"_ZN12_GLOBAL__N_119stridedGatherKernelIhEEvPT_PKS1_lllllllll":[18,0,0,16,563,0,0],
+"_ZN12_GLOBAL__N_119stridedGatherKernelIjEEvPT_PKS1_lllllllll":[19,0,0,16,575,0,0],
+"_ZN12_GLOBAL__N_119stridedGatherKernelImEEvPT_PKS1_lllllllll":[19,0,0,16,575,0,0],
+"_ZN12_GLOBAL__N_119stridedGatherKernelItEEvPT_PKS1_lllllllll":[19,0,0,16,575,0,0]
+},
 "token_major_gqa_tile":{
 "_ZN15token_major_gqa12_GLOBAL__N_117tileCombineKernelILi112EEEvPKfPK15HIP_vector_typeIfLj2EEPfNS0_9KeyExtentEiii":[35,0,0,16,540,8,76],
 "_ZN15token_major_gqa12_GLOBAL__N_117tileCombineKernelILi128EEEvPKfPK15HIP_vector_typeIfLj2EEPfNS0_9KeyExtentEiii":[35,0,0,16,532,8,76],

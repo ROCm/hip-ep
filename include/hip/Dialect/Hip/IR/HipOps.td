@@ -4932,15 +4932,83 @@ def Hip_PagedAttentionOp : Hip_DpsOp_AutoReify<"paged_attention",
   let hasVerifier = 1;
 }
 
-// ===== hipDNN Graph Outlining + Execution ====================================
+// ===== Attention over a key/value buffer =====================================
+
+def Hip_GqaCachedOp : Hip_DpsOp_AutoReifyInfer<"gqa_cached", "Output",
+    [OpStateOpInterface]> {
+  let summary = "Causal attention over a key/value buffer";
+  let description = [{
+    Causal scaled dot-product attention of `query` [B, S, num_heads * dk]
+    over `key` [B, kv_num_heads, T, dk] and `value` [B, kv_num_heads, T, dv]
+    (BNSH). Query head h reads key/value head h / (num_heads / kv_num_heads).
+    The op only reads key and value.
+
+    Without `kv_seqlen` all T rows are valid. With `kv_seqlen` ([B] int64)
+    the first Tv = kv_seqlen[b] rows of batch b are valid and the remaining
+    rows are not read; S <= Tv <= T. Query row i attends to rows
+    0 .. Tv - S + i, so the queries are the last S of the Tv valid positions.
+    A length outside [S, T] fails the run through the session's device error
+    flag; the attention then reads the length clamped into that range, so it
+    never reads past the buffer.
+    This is ONNX Attention with is_causal = 1 and nonpad_kv_seqlen.
+
+    The verifier compares dims that are static on both sides; the lowering
+    compares the others at runtime, and a mismatch fails the run.
+
+    Result per head: softmax(scale * Q_h K_h^T + causal mask) V_h.
+
+    Example:
+    ```mlir
+    hip.gqa_cached(%ctx) ins(%q, %k, %v : tensor<1x?x4096xf16>,
+        tensor<1x8x?x128xf16>, tensor<1x8x?x128xf16>)
+        kv_seqlen(%len : tensor<1xi64>)
+        outs(%out : tensor<1x?x4096xf16>)
+        {num_heads = 32 : i64, kv_num_heads = 8 : i64, scale = 0.088 : f32}
+    ```
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$query,              // [B, S, num_heads * dk]
+    Hip_TensorOrMemRef:$key,                // [B, kv_num_heads, T, dk]
+    Hip_TensorOrMemRef:$value,              // [B, kv_num_heads, T, dv]
+    Optional<Hip_TensorOrMemRef>:$kv_seqlen, // [B] i64
+    Hip_TensorOrMemRef:$output,             // [B, S, num_heads * dv]
+    I64Attr:$num_heads,
+    I64Attr:$kv_num_heads,
+    F32Attr:$scale
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $query `,` $key `,` $value `:`
+        type($query) `,` type($key) `,` type($value) `)`
+    (`kv_seqlen` `(` $kv_seqlen^ `:` type($kv_seqlen) `)`)?
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+
+  // OpStateOpInterface: a GqaState, whose GEMM descriptor cache serves the
+  // decomposed path taken where no fused kernel applies.
+  let extraClassDeclaration = [{
+    ::mlir::Value generateOpStateInit(::mlir::OpBuilder &builder,
+                                      ::mlir::Location loc,
+                                      ::mlir::Value statePtr, int32_t slot) {
+      return ::mlir::hip::emitOpStateConstruct(
+          builder, loc, statePtr, slot, "hipdnn_ep_op_state_construct_gqa", {});
+    }
+  }];
+
+  let hasVerifier = 1;
+}
+
+// ===== rocMLIR Elementwise Groups ============================================
 
 def Hip_YieldOp : Hip_Op<"yield", [Pure, Terminator,
-    ParentOneOf<["HipDNNGraphOutlineOp", "RocMlirElementwiseOp"]>]> {
+    HasParent<"RocMlirElementwiseOp">]> {
   let summary = "Yield results from an outline region";
   let description = [{
-    Terminates the body of a `hip.hipdnn_graph_outline` or
-    `hip.rocmlir_elementwise` operation, forwarding the computed results back
-    to the parent op.
+    Terminates the body of a `hip.rocmlir_elementwise` operation, forwarding
+    the computed results back to the parent op.
 
     Example:
     ```mlir
@@ -4957,44 +5025,6 @@ def Hip_YieldOp : Hip_Op<"yield", [Pure, Terminator,
   ];
 
   let assemblyFormat = "($values^ `:` type($values))? attr-dict";
-}
-
-def Hip_HipDNNGraphOutlineOp : Hip_Op<"hipdnn_graph_outline", [
-    SingleBlockImplicitTerminator<"YieldOp">,
-    IsolatedFromAbove
-]> {
-  let summary = "Outlined ONNX subgraph for hipDNN graph compilation";
-  let description = [{
-    Wraps one or more ONNX operations that are candidates for hipDNN graph
-    compilation. The region captures only tensor operands as block arguments
-    and is isolated from above.
-
-    Created by the OutlineOnnxToHipDNN pass (handle-free, CLI-testable).
-    Consumed by the CompileHipDNNGraphs pass, which either:
-    - Compiles the region via hipDNN and replaces this op with hip.hipdnn_graph
-    - Un-outlines (inlines the region back) on compilation failure
-
-    Example:
-    ```mlir
-    %0 = hip.hipdnn_graph_outline
-        ins(%x, %w : tensor<1x1x8x8xf32>, tensor<1x1x3x3xf32>)
-        -> tensor<1x1x8x8xf32> {
-      ^bb0(%arg0: tensor<1x1x8x8xf32>, %arg1: tensor<1x1x3x3xf32>):
-        %1 = "onnx.Conv"(%arg0, %arg1) {auto_pad = "NOTSET", group = 1 : si64,
-             kernel_shape = [3, 3], pads = [1, 1, 1, 1], strides = [1, 1]}
-             : (tensor<1x1x8x8xf32>, tensor<1x1x3x3xf32>) -> tensor<1x1x8x8xf32>
-        hip.yield %1 : tensor<1x1x8x8xf32>
-    }
-    ```
-  }];
-
-  let arguments = (ins Variadic<AnyRankedTensor>:$inputs);
-  let results = (outs Variadic<AnyRankedTensor>:$results);
-  let regions = (region SizedRegion<1>:$body);
-  let assemblyFormat = [{
-    `ins` `(` $inputs `:` type($inputs) `)` `->` type($results)
-    $body attr-dict
-  }];
 }
 
 def Hip_RocMlirElementwiseOp : Hip_Op<"rocmlir_elementwise", [
@@ -5039,50 +5069,6 @@ def Hip_RocMlirElementwiseOp : Hip_Op<"rocmlir_elementwise", [
     type($results) $body attr-dict
   }];
   let hasVerifier = 1;
-}
-
-// ===== hipDNN Graph Execution ================================================
-
-def Hip_HipDNNGraphOp : Hip_DpsOp_AutoReify<"hipdnn_graph", [
-    AttrSizedOperandSegments
-]> {
-  let summary = "Execute a pre-compiled hipDNN graph";
-  let description = [{
-    Dispatches to a pre-compiled hipDNN graph identified by graph_id.
-    The graph was compiled during the CompileHipDNNGraphs pass and stored
-    in the graph registry attached to RuntimeState.
-
-    At runtime, looks up the graph by ID and calls graph->Execute() with
-    a variant_pack built from the provided tensor UIDs and GPU pointers.
-
-    Tensor UIDs (input_uids, output_uids) are assigned during graph building
-    and baked into the IR as compile-time constants.
-
-    Example:
-    ```mlir
-    hip.hipdnn_graph(%ctx) graph_id(0)
-        ins(%input, %weights : tensor<1x3x224x224xf32>, tensor<64x3x7x7xf32>)
-        outs(%output : tensor<1x64x112x112xf32>)
-        {input_uids = [0 : i64, 1 : i64], output_uids = [2 : i64]}
-        : tensor<1x64x112x112xf32>
-    ```
-  }];
-
-  let arguments = (ins
-    Hip_ContextType:$ctx,
-    Variadic<Hip_TensorOrMemRef>:$inputs,
-    Variadic<Hip_TensorOrMemRef>:$outputs,
-    I32Attr:$graph_id,
-    I64ArrayAttr:$input_uids,
-    I64ArrayAttr:$output_uids
-  );
-
-  let assemblyFormat = [{
-    `(` $ctx `)` `graph_id` `(` $graph_id `)`
-    `ins` `(` $inputs `:` type($inputs) `)`
-    `outs` `(` $outputs `:` type($outputs) `)`
-    attr-dict (`:` type($result_tensors)^)?
-  }];
 }
 
 // ===== Multi-Head Attention =================================================
@@ -7780,6 +7766,38 @@ def Hip_GatedDeltaNetGgmlCacheOp
     `,` type($beta) `,` type($state) `)`
     (`cache` `(` $cache^ `:` type($cache) `)`)?
     `outs` `(` $outputs `:` type($outputs) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
+def Hip_StridedGatherOp : Hip_DpsOp_AutoReify<"strided_gather"> {
+  let summary = "A strided read of a buffer, made dense";
+  let description = [{
+    Element (i0, i1, i2, i3) of the rank-4 `output` is element
+    `offset + i0 * strides[0] + i1 * strides[1] + i2 * strides[2] +
+    i3 * strides[3]` of `source`, its elements counted from its first in
+    row-major order. A view of GGML's that no slice of its storage is
+    (windows that overlap, strides that do not nest) reads its storage
+    this way. Elements are moved whole, whatever their type.
+
+    ```mlir
+    hip.strided_gather(%ctx) ins(%rows : memref<1x1x2x6xf32>)
+        offset(%c1) strides(%c0, %c6, %c1, %c1)
+        outs(%windows : memref<1x2x2x3xf32>)
+    ```
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$source,
+    Index:$offset,
+    Variadic<Index>:$strides,
+    Hip_TensorOrMemRef:$output
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $source `:` type($source) `)`
+    `offset` `(` $offset `)` `strides` `(` $strides `)`
+    `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
   let hasVerifier = 1;
