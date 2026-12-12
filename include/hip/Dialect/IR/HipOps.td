@@ -8330,6 +8330,42 @@ def Hip_GatedDeltaNetGgmlPackedOp
   let hasVerifier = 1;
 }
 
+def Hip_SsmConvGgmlCacheOp : Hip_DpsOp_AutoReify<"ssm_conv_ggml_cache",
+                                                [AttrSizedOperandSegments]> {
+  let summary = "GGML's SSM_CONV of one sequence, its state kept in a cache";
+  let description = [{
+    A depthwise causal convolution over tokens of F32 `x` `[1, 1, T, C]`
+    (token-major), channel c's taps `weights` `[C, K]` (row-major) and its
+    carried K - 1 columns in `state` (`C * (K - 1)` F32 values, channel
+    after channel): with `sx[c]` the carried columns then the step's,
+    `outputs[0][t, c] = act(sum_k sx[c][t + k] * weights[c][k] + bias[c])`
+    (`bias`, optional F32 `[C]`, as GGML's ADD after the convolution;
+    `activation` "silu": `v / (1 + exp(-v))`, or "none"), and `outputs[1]`, the state's
+    new value (`state`'s shape), `sx[c]`'s last K - 1 columns. `outputs[1]`
+    may be `state`'s buffer: each channel's columns are read before they are
+    written, by the thread that writes them. GGML's concatenation, SSM_CONV
+    and copy of the new columns into the cache, in one.
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$x,
+    Hip_TensorOrMemRef:$weights,
+    Hip_TensorOrMemRef:$state,
+    Optional<Hip_TensorOrMemRef>:$bias,
+    Variadic<Hip_TensorOrMemRef>:$outputs,
+    I64Attr:$kernel_size,
+    DefaultValuedStrAttr<StrAttr, "none">:$activation
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $x `,` $weights `,` $state `:` type($x) `,`
+    type($weights) `,` type($state) `)`
+    (`bias` `(` $bias^ `:` type($bias) `)`)?
+    `outs` `(` $outputs `:` type($outputs) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
 def Hip_GatedDeltaNetGgmlCacheOp
     : Hip_DpsOp_AutoReify<"gated_delta_net_ggml_cache",
                           [AttrSizedOperandSegments]> {

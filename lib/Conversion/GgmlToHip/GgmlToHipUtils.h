@@ -701,6 +701,9 @@ void populateGgmlLayoutConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlComputeConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlMatmulConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlRecurrentConversionPatterns(RewritePatternSet &patterns);
+/// A recurrent state of one sequence read and written in its cache, before
+/// the conversion (its copy back may come before the op that computes it).
+void populateGgmlRecurrentFusionPatterns(RewritePatternSet &patterns);
 void populateGgmlHyperConnectionConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlSparseAttentionConversionPatterns(RewritePatternSet &patterns);
 /// A hyper-connection's post mix and the next mix's normalization in one

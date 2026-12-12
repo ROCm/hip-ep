@@ -529,6 +529,7 @@ if(NOT BUILD_MOCK_RUNTIME)
         compile_to_bitcode(real/gated_delta_net_ggml.cpp
                            runtime_gated_delta_net_ggml.bc)
         compile_to_bitcode(real/ssm_scan.cpp runtime_ssm_scan.bc)
+        compile_to_bitcode(real/ssm_conv_ggml.cpp runtime_ssm_conv_ggml.bc)
         compile_to_bitcode(real/strided_gather.cpp runtime_strided_gather.bc)
         compile_to_bitcode(real/moe_route.cpp runtime_moe_route.bc)
         compile_to_bitcode(real/sparse_attention.cpp
@@ -539,6 +540,7 @@ if(NOT BUILD_MOCK_RUNTIME)
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_token_major_gqa.bc
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_gated_delta_net_ggml.bc
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_ssm_scan.bc
+            ${CMAKE_CURRENT_BINARY_DIR}/runtime_ssm_conv_ggml.bc
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_strided_gather.bc
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_moe_route.bc)
     endif()

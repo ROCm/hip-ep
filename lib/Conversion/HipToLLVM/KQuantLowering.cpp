@@ -684,6 +684,29 @@ struct StridedGatherOpLowering
   }
 };
 
+/// The tokens are x's third extent, the channels its fourth.
+struct SsmConvGgmlCacheOpLowering
+    : public ConvertOpToLLVMPattern<SsmConvGgmlCacheOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(SsmConvGgmlCacheOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto xType = cast<MemRefType>(op.getX().getType());
+    return callWrapper(
+        op, kWrapSsmConvGgmlCache, adaptor.getCtx(),
+        {adaptor.getX(), adaptor.getWeights(), adaptor.getState(),
+         adaptor.getOutputs()[0], adaptor.getOutputs()[1]},
+        {getMemRefDimSize(xType, 2, adaptor.getX(), rewriter, loc),
+         createI64(rewriter, loc, xType.getDimSize(3)),
+         createI64(rewriter, loc, op.getKernelSize()),
+         createI64(rewriter, loc, op.getActivation() == "silu" ? 1 : 0),
+         optionalPointer(op.getBias(), adaptor.getBias(), rewriter, loc)},
+        rewriter);
+  }
+};
+
 /// The rows are the logits' leading extents folded; the experts their last.
 struct MoeRouteOpLowering : public ConvertOpToLLVMPattern<MoeRouteOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
@@ -949,7 +972,8 @@ void populateKQuantLoweringPatterns(const LLVMTypeConverter &converter,
       GatedDeltaNetGgmlPackedOpLowering, QuantizeQ8_1RowScaledOpLowering,
       GgmlDenseMatmulOpLowering, LightningIndexerOpLowering,
       SelectTopKOpLowering, TopKMaskOpLowering, KQuantMatmulQ8_1PartsOpLowering,
-      RmsNormQ8_1OpLowering, TokenMajorGqaOpLowering>(converter);
+      RmsNormQ8_1OpLowering, SsmConvGgmlCacheOpLowering,
+      TokenMajorGqaOpLowering>(converter);
 }
 
 } // namespace hip

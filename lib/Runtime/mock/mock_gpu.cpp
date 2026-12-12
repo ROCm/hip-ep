@@ -1171,6 +1171,20 @@ int wrap_ssm_scan(RuntimeState *state, const float *states, const float *dt,
   return 0;
 }
 
+int wrap_ssm_conv_ggml_cache(RuntimeState *state, const float *x,
+                             const float *weights, const float *conv_state,
+                             float *output, float *new_state, int64_t tokens,
+                             int64_t channels, int64_t kernel,
+                             int64_t activation, const float *bias) {
+  (void)activation, (void)bias;
+  if (!state || !x || !weights || !conv_state || !output || !new_state)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_ssm_conv_ggml_cache(tokens=%lld, channels=%lld, "
+             "kernel=%lld)\n",
+             (long long)tokens, (long long)channels, (long long)kernel);
+  return 0;
+}
+
 int wrap_moe_route(RuntimeState *state, const float *logits, float *weights,
                    int32_t *expert_ids, int64_t row_count, int64_t expert_count,
                    int64_t selected_count, int64_t gate,

@@ -292,6 +292,7 @@ DEFINE_DPS_METHODS(KQuantMulMatIdWeightedSumQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(GatedDeltaNetGgmlOp, getOutputMutable)
 DEFINE_DPS_METHODS(GatedDeltaNetGgmlCacheOp, getOutputsMutable)
 DEFINE_DPS_METHODS(SsmScanOp, getOutputsMutable)
+DEFINE_DPS_METHODS(SsmConvGgmlCacheOp, getOutputsMutable)
 DEFINE_DPS_METHODS(MoeRouteOp, getOutputsMutable)
 DEFINE_DPS_METHODS(GatedDeltaNetGgmlPackedOp, getOutputsMutable)
 DEFINE_DPS_METHODS(TokenMajorGqaOp, getOutputMutable)
@@ -1128,6 +1129,46 @@ LogicalResult GatedDeltaNetGgmlCacheOp::verify() {
   }
   return success();
 }
+LogicalResult SsmConvGgmlCacheOp::verify() {
+  if (getOutputs().size() != 2)
+    return emitOpError("requires two outputs: the convolution and the state");
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  for (Value output : getOutputs())
+    if (!hasIdentityMemRefLayout(output))
+      return emitOpError("requires identity-layout output memrefs");
+  auto xType = cast<ShapedType>(getX().getType());
+  auto weightsType = cast<ShapedType>(getWeights().getType());
+  auto stateType = cast<ShapedType>(getState().getType());
+  auto outType = cast<ShapedType>(getOutputs()[0].getType());
+  auto newStateType = cast<ShapedType>(getOutputs()[1].getType());
+  for (ShapedType type : {xType, weightsType, stateType, outType, newStateType})
+    if (!type.getElementType().isF32())
+      return emitOpError("requires f32 operands");
+  const int64_t k = getKernelSize();
+  if (xType.getRank() != 4 || xType.getDimSize(0) != 1 ||
+      xType.getDimSize(1) != 1 || xType.isDynamicDim(3) ||
+      failed(mlir::verifyCompatibleShape(outType.getShape(), xType.getShape())))
+    return emitOpError("requires x and the output [1, 1, T, C] of static C");
+  const int64_t channels = xType.getDimSize(3);
+  if (k < 2 || !weightsType.hasStaticShape() ||
+      weightsType.getNumElements() != channels * k)
+    return emitOpError("requires K >= 2 taps for each channel");
+  if (!stateType.hasStaticShape() || stateType != newStateType ||
+      stateType.getNumElements() != channels * (k - 1))
+    return emitOpError("requires a state of K - 1 columns a channel, "
+                       "written back as the same type");
+  if (getActivation() != "none" && getActivation() != "silu")
+    return emitOpError("requires activation \"none\" or \"silu\"");
+  if (Value bias = getBias()) {
+    auto biasType = cast<ShapedType>(bias.getType());
+    if (!biasType.getElementType().isF32() || !biasType.hasStaticShape() ||
+        biasType.getNumElements() != channels)
+      return emitOpError("requires an F32 bias of one value a channel");
+  }
+  return success();
+}
+
 LogicalResult SsmScanOp::verify() {
   if (getOutputs().empty() || getOutputs().size() > 2)
     return emitOpError("requires the packed output, and optionally the final "
