@@ -303,8 +303,6 @@ DEFINE_DPS_METHODS(TopKMaskOp, getOutputMutable)
 
 DEFINE_DPS_METHODS(SsmScanOp, getOutputsMutable)
 
-DEFINE_DPS_METHODS(SsmScanOp, getOutputsMutable)
-
 #undef DEFINE_DPS_METHODS
 
 LogicalResult QuantizeQ8_1Op::verify() {
