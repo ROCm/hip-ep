@@ -4,6 +4,7 @@
 // RUN: split-file %s %t
 // RUN: hip-mlir-opt %t/add-rms-q8.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=ADD-RMS
 // RUN: hip-mlir-opt %t/post-norm-add-rms-q8.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=POST-NORM
+// RUN: hip-mlir-opt %t/projection-parts.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=PARTS-MERGED
 // RUN: hip-mlir-opt %t/packed-swiglu.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=PACKED-SWIGLU
 // RUN: hip-mlir-opt %t/packed-swiglu-q8.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=SWIGLU-Q8
 // RUN: hip-mlir-opt %t/packed-swiglu-mixed.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=SWIGLU-MIXED
@@ -83,6 +84,38 @@ func.func @post_norm_add_rms_q8(
     outs(%q8_init : tensor<1x1x4x576xui8>)
     {K = 512 : i64} : tensor<1x1x4x576xui8>
   return %residual, %q8 : tensor<1x1x4x512xf32>, tensor<1x1x4x576xui8>
+}
+
+// Three projections of one Q8_1 activation - two weights of one format, one
+// of them read in two row ranges - and one of another format: the three of
+// one format are one product of parts.
+// PARTS-MERGED-LABEL: func.func @projection_parts(
+// PARTS-MERGED: hip.kquant_matmul_q8_1_parts
+// PARTS-MERGED-SAME: Ns = array<i64: 256, 128, 128>
+// PARTS-MERGED-SAME: row_offsets = array<i64: 0, 0, 128>
+// PARTS-MERGED: hip.kquant_matmul_q8_1(
+// PARTS-MERGED-SAME: format = "q6_k"
+// PARTS-MERGED-NOT: hip.kquant_matmul_q8_1
+
+//--- projection-parts.mlir
+func.func @projection_parts(
+    %ctx: !hip.context, %q8: tensor<1x1x4x288xui8>,
+    %wq: tensor<36864xui8>, %wkv: tensor<36864xui8>, %wo: tensor<26880xui8>)
+    -> (tensor<1x1x4x256xf32>, tensor<1x1x4x128xf32>, tensor<1x1x4x128xf32>,
+        tensor<1x1x4x128xf32>) {
+  %e0 = tensor.empty() : tensor<1x1x4x256xf32>
+  %q = hip.kquant_matmul_q8_1(%ctx) ins(%q8, %wq : tensor<1x1x4x288xui8>, tensor<36864xui8>)
+    outs(%e0 : tensor<1x1x4x256xf32>) {K = 256 : i64, N = 256 : i64, format = "q4_k"} : tensor<1x1x4x256xf32>
+  %e1 = tensor.empty() : tensor<1x1x4x128xf32>
+  %k = hip.kquant_matmul_q8_1(%ctx) ins(%q8, %wkv : tensor<1x1x4x288xui8>, tensor<36864xui8>)
+    outs(%e1 : tensor<1x1x4x128xf32>) {K = 256 : i64, N = 128 : i64, format = "q4_k"} : tensor<1x1x4x128xf32>
+  %e2 = tensor.empty() : tensor<1x1x4x128xf32>
+  %v = hip.kquant_matmul_q8_1(%ctx) ins(%q8, %wkv : tensor<1x1x4x288xui8>, tensor<36864xui8>)
+    outs(%e2 : tensor<1x1x4x128xf32>) {K = 256 : i64, N = 128 : i64, format = "q4_k", row_offset = 128 : i64} : tensor<1x1x4x128xf32>
+  %e3 = tensor.empty() : tensor<1x1x4x128xf32>
+  %o = hip.kquant_matmul_q8_1(%ctx) ins(%q8, %wo : tensor<1x1x4x288xui8>, tensor<26880xui8>)
+    outs(%e3 : tensor<1x1x4x128xf32>) {K = 256 : i64, N = 128 : i64, format = "q6_k"} : tensor<1x1x4x128xf32>
+  return %q, %k, %v, %o : tensor<1x1x4x256xf32>, tensor<1x1x4x128xf32>, tensor<1x1x4x128xf32>, tensor<1x1x4x128xf32>
 }
 
 // PACKED-SWIGLU-LABEL: func.func @packed_swiglu(
@@ -253,14 +286,12 @@ func.func @packed_geglu_erf(
 // PARTS-NOT: hip.kquant_matmul
 // PARTS-NOT: tensor.extract_slice
 // PARTS-NOT: hip.swiglu
+// The ranges' products, of one activation, are then one product of parts.
 // PARTS-LABEL: func.func @qkv(
-// PARTS: hip.kquant_matmul_q8_1
-// PARTS-SAME: N = 2 : i64
-// PARTS-NOT: row_offset
-// PARTS: %[[K:.*]] = hip.kquant_matmul_q8_1
-// PARTS-SAME: N = 1 : i64
-// PARTS-SAME: row_offset = 2 : i64
-// PARTS: tensor.collapse_shape %[[K]]
+// PARTS: %[[QK:.*]]:2 = hip.kquant_matmul_q8_1_parts
+// PARTS-SAME: Ns = array<i64: 2, 1>
+// PARTS-SAME: row_offsets = array<i64: 0, 2>
+// PARTS: tensor.collapse_shape %[[QK]]#1
 // PARTS-NOT: tensor.extract_slice
 
 //--- fused-projections.mlir
@@ -417,17 +448,15 @@ func.func @flash_cache_update(
 // A product scaled by a constant and read in column ranges (a hyper-
 // connection's down-and-inject projection): each range scaled is the range of
 // the product, scaled; the product is then read only in ranges, which become
-// projections of the weight's rows, read in place.
+// projections of the weight's rows, read in place - parts of one launch, as
+// they read one activation.
 // SCALED-SLICES-LABEL: func.func @scaled_slices(
-// SCALED-SLICES: %[[LO:.*]] = hip.kquant_matmul_q8_1
-// SCALED-SLICES-SAME: N = 32 : i64
-// SCALED-SLICES-NOT: row_offset
-// SCALED-SLICES: %[[SCALED:.*]] = hip.mul(%{{.*}}) ins(%[[LO]], %{{.*}} : tensor<1x1x4x32xf32>, tensor<1x1x1x1xf32>)
-// SCALED-SLICES: %[[HI:.*]] = hip.kquant_matmul_q8_1
-// SCALED-SLICES-SAME: N = 4 : i64
-// SCALED-SLICES-SAME: row_offset = 32 : i64
+// SCALED-SLICES: %[[SPLIT:.*]]:2 = hip.kquant_matmul_q8_1_parts
+// SCALED-SLICES-SAME: Ns = array<i64: 32, 4>
+// SCALED-SLICES-SAME: row_offsets = array<i64: 0, 32>
+// SCALED-SLICES: %[[SCALED:.*]] = hip.mul(%{{.*}}) ins(%[[SPLIT]]#0, %{{.*}} : tensor<1x1x4x32xf32>, tensor<1x1x1x1xf32>)
 // SCALED-SLICES-NOT: tensor.extract_slice
-// SCALED-SLICES: return %[[SCALED]], %[[HI]]
+// SCALED-SLICES: return %[[SCALED]], %[[SPLIT]]#1
 
 //--- scaled-slices.mlir
 func.func @scaled_slices(%ctx: !hip.context, %q8: tensor<1x1x4x288xui8>,
