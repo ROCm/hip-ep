@@ -126,7 +126,14 @@ bool supports(const hipep_backend_split_desc &desc) {
   // F32 only, as the lowerings take them.
   if ((op == "UNARY" || op == "FILL" || op == "SQR" || op == "SQRT" ||
        op == "LOG" || op == "POOL_1D") &&
-      hip::ggml::typeName(node.type).value_or("") != "f32")
+      hip::ggml::typeName(node.type).value_or("") != "f32"
+  // The functions hip-ep has: GGML_UNARY_OP_NEG, TANH, SIGMOID, SILU, EXP,
+  // SOFTPLUS and ABS.
+  // F32 only, as the lowerings take them (FILL F16 too: an attention mask).
+  const std::string nodeType = hip::ggml::typeName(node.type).value_or("");
+  if (op == "UNARY" && nodeType != "f32"
+    return false;
+  if (op == "FILL" && nodeType != "f32" && nodeType != "f16")
     return false;
   // The functions hip-ep has: GGML_UNARY_OP_ABS, SGN, NEG, TANH, RELU,
   // SIGMOID, GELU, SILU, EXP, SOFTPLUS, GELU_ERF, FLOOR and CEIL.
