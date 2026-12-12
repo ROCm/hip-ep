@@ -292,6 +292,7 @@ routing in `qmoe_kernel.hip`):
 | `hip.kquant_mul_mat_id_q8_1` | each route by its expert's matrix (MUL_MAT_ID; MMQ over expert-sorted rows for a prompt), with the expert's bias (ADD_ID) |
 | `hip.kquant_mul_mat_id_swiglu_q8_1` | the experts' gate and up projections, their biases and their SwiGLU, SWIGLU_OAI or GEGLU; the gate and up rows of one fused gate-up weight too |
 | `hip.kquant_mul_mat_id_weighted_sum_q8_1` | the experts' down projections and biases summed by the routes' weights, plus a shared expert's output - or its down projection (Q8_0), made here |
+| `hip.prefetch` | a projection's leading weights read into the last-level cache on a side stream while latency-bound work runs (memref form, `hip-ggml-weight-prefetch`) |
 | `hip.token_major_gqa` | grouped-query attention over a token-major F16 KV cache under an additive mask, with attention sinks, its values the cache's or the keys' first columns (llama.cpp's tile kernel) |
 | `hip.ssm_scan` | a Mamba-2 layer's selective state-space scan (GGML's SSM_SCAN, one decay a head): the outputs, then each sequence's final state |
 | `hip.rms_norm_q8_1` | an RMS norm of a row's groups (a weight a group, or one for all), its input optionally a SwiGLU's (Mamba-2's gated norm), in Q8_1 |
@@ -316,6 +317,13 @@ expert's down projection added to the routes' weighted sum is made by the
 weighted sum, and a per-expert output scale gathered by the routes' experts
 is applied by it too. The GLU of a fused gate-up weight's routed product's
 halves is one routed GLU of the weight's gate and up rows.
+
+On the pooled memref IR, `hip-ggml-weight-prefetch` reads the next dense
+projection's leading weights into the last-level cache on a side stream after
+each streaming op, as many as the latency-bound kernels before the projection
+should take to run (`hip.prefetch`; `HIPDNN_EP_PREFETCH_SCALE` scales the
+budgets, 0 turns them off); an attention in between passes the bytes its cache
+streams, and over 16 MB the prefetch is dropped.
 | `hip.lightning_indexer` | a sparse attention's indexer scores of one stream: each key's weighted ReLU'd dot products with a token's query heads, plus the mask (WMMA for a prompt's f16 keys) |
 | `hip.select_top_k` | each row's k largest, in no order (GGML's TOP_K of more picks than one pass of `hip.top_k` takes), by a radix selection |
 | `hip.top_k_mask` | the mask of the cells a sparse attention's picks keep - picks or picks of blocks, those of a score of minus infinity dropped, extra cells - minus infinity elsewhere |
