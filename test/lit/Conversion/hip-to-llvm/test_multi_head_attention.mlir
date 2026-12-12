@@ -29,7 +29,7 @@ module {
 }
 
 // CHECK-LABEL: llvm.func @test_multi_head_attention_lowering
-// CHECK: llvm.call @wrap_multi_head_attention
+// CHECK: llvm.call @wrap_multi_head_attention_v2
 // CHECK-SAME: -> i32
 
 // Verify signature:
@@ -39,9 +39,12 @@ module {
 //                output, present_key(NULL), present_value(NULL), qk(NULL)
 // - 4 attributes: num_heads=32, mask_filter_value=-10000.0, scale=0.0883883461,
 //                 unidirectional=0
-// - 8 shape params: batch_size=1, seq_len_q=128, seq_len_kv=128,
+// - 20 shape params: batch_size=1, seq_len_q=128, seq_len_kv=128,
 //                   query_hidden=4096, v_hidden=4096, head_size=0,
-//                   query_rank=3, element_size_bytes=2
+//                   query_rank=3, element_size_bytes=2, then the mask rank,
+//                   mask dims 0-2 and bias_len (all 0 here: no mask, no bias),
+//                   then key batch and hidden, value batch and sequence, and
+//                   output dims 0-2 (1, 4096, 1, 128, 1, 128, 4096)
 // - 1 i32: op_state_slot (per-instance MhaState; threaded by
 //          --assign-op-state-slots, replaces shared RuntimeState::mha_gemm_cache)
 
@@ -73,5 +76,37 @@ module {
 // CHECK: llvm.extractvalue {{.*}}[3, 0]
 // CHECK: llvm.extractvalue {{.*}}[3, 1]
 // CHECK: llvm.extractvalue {{.*}}[3, 2]
-// CHECK: llvm.call @wrap_multi_head_attention
+// CHECK: llvm.call @wrap_multi_head_attention_v2
 // CHECK-SAME: -> i32
+
+// =============================================================================
+// bias + 1-D key_padding_mask ([B] valid key lengths). The call carries twelve
+// trailing i64 args: the mask rank, mask dims 0-2 (extents past the rank are
+// 0), the bias length, the key batch and hidden, the value batch and
+// sequence, and the output dims 0-2.
+// =============================================================================
+module {
+  func.func @test_multi_head_attention_bias_padding_mask(
+      %ctx: !hip.context,
+      %query: memref<2x16x768xf16, 1>,
+      %key: memref<2x16x768xf16, 1>,
+      %value: memref<2x16x768xf16, 1>,
+      %bias: memref<2304xf16, 1>,
+      %mask: memref<2xi32, 1>,
+      %output: memref<2x16x768xf16, 1>) {
+    hip.multi_head_attention(%ctx)
+        ins(%query, %key, %value, %bias, %mask :
+            memref<2x16x768xf16, 1>, memref<2x16x768xf16, 1>,
+            memref<2x16x768xf16, 1>, memref<2304xf16, 1>, memref<2xi32, 1>)
+        outs(%output : memref<2x16x768xf16, 1>)
+        {num_heads = 12 : i64,
+         mask_filter_value = -3.40282347E+38 : f32,
+         scale = 0.000000e+00 : f32,
+         unidirectional = 0 : i64}
+    return
+  }
+}
+
+// CHECK-LABEL: llvm.func @test_multi_head_attention_bias_padding_mask
+// CHECK: llvm.call @wrap_multi_head_attention_v2
+// CHECK-SAME: f32, f32, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i32

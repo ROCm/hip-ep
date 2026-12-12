@@ -1603,6 +1603,25 @@ HIP_KERNEL_API int hip_mha_flash_prefill(
     void* stream, const void* Q, const void* Kcache, const void* Vcache,
     void* O, int B, int N, int sq, int skv, int d, int max_seq, float scale);
 
+/* hip_mha_add_bias: dst[r, c] = src[r, c] + bias[c] for a row-major fp16
+ * [rows, hidden] tensor (the MultiHeadAttention input-projection bias, one
+ * q / k / v slice per call). Returns 0 on success, -1 on launch failure. */
+HIP_KERNEL_API int hip_mha_add_bias(void *stream, const void *src,
+                                    const void *bias, void *dst, int64_t rows,
+                                    int hidden);
+
+/* hip_mha_key_padding_mask_f32: adds `fill` (the op's mask_filter_value, a
+ * penalty as in ORT) to the masked scores of the fp32 matrix S[B*N, sq, skv].
+ * int32 mask layouts:
+ *   mask_rank 1: [B] valid key length per batch; keys j >= len[b] are masked
+ *   mask_rank 2: [B, skv]     0 = masked key
+ *   mask_rank 3: [B, sq, skv] 0 = masked (query, key) pair
+ * Returns 0 on success, -1 on bad arguments or launch failure. */
+HIP_KERNEL_API int hip_mha_key_padding_mask_f32(void *stream, void *S,
+                                                const void *mask, int mask_rank,
+                                                int B, int N, int sq, int skv,
+                                                float fill);
+
 /* FA-2 split-K GQA decode (sq == 1, d in {64, 96, 128, 256},
  * HPG=H/G in {1,2,3,4,5,6,8,16}, and HPG=9 at d == 128):
  * GQA-aware kernel that loads K/V tiles into LDS once and reuses them

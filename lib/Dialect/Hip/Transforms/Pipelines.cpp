@@ -567,9 +567,21 @@ void mlir::hip::buildRocMlirPipeline(
     OpPassManager &pm, const mlir::hip::RocMlirPipelineOptions &options) {
   // rocMLIR has no transposed-convolution anchor, so split conv_transpose into
   // plain convolutions before anything tries to outline a kernel around it.
-  pm.addPass(mlir::hip::createDecomposeConvTransposePass());
+  // The pipeline is registered on builtin.module and these passes are anchored
+  // on func.func. Nest them here, the same way the compiler driver does.
+  // hip-mlir-opt's implicit nesting would paper over addPass, but the default
+  // PassManager rejects that anchor mismatch.
+  pm.addNestedPass<func::FuncOp>(mlir::hip::createDecomposeConvTransposePass());
+  // This pipeline hands the fusion an empty accel-types list, so the attention
+  // fusion merges no f16 pair. Splitting f16 attention here would leave f16
+  // scores in memory, where a large dot product overflows. Keep f16 on the
+  // runtime kernel; f32 still splits.
+  DecomposeMultiHeadAttentionPassOptions mhaOptions;
+  mhaOptions.decomposeF16 = false;
+  pm.addNestedPass<func::FuncOp>(
+      mlir::hip::createDecomposeMultiHeadAttentionPass(mhaOptions));
   addRocMlirFusionPasses(pm, FuseRocMlirAnchorPassOptions());
-  pm.addPass(mlir::hip::createConvertHipToTosaPass());
+  pm.addNestedPass<func::FuncOp>(mlir::hip::createConvertHipToTosaPass());
   pm.addPass(mlir::createCanonicalizerPass());
 }
 
@@ -583,7 +595,7 @@ void mlir::hip::addRocMlirFusionPasses(
   pm.addNestedPass<func::FuncOp>(createRocMlirPrepareQuantPass());
   pm.addNestedPass<func::FuncOp>(createFuseRocMlirElementwisePass());
   pm.addNestedPass<func::FuncOp>(createRocMlirPreFusionPass());
-  pm.addNestedPass<func::FuncOp>(createFuseRocMlirAnchorPass(fuseOptions));
+  pm.addPass(createFuseRocMlirAnchorPass(fuseOptions));
   pm.addPass(func::createDuplicateFunctionEliminationPass());
   if (!reportPath.empty()) {
     FuseROCMlirReportPassOptions reportOptions;
@@ -600,6 +612,8 @@ void mlir::hip::buildRocMlirFusionPipeline(
                                         options.gemmGemmAccelTypes.end());
   fuseOptions.standaloneElementwise = options.standaloneElementwise;
   fuseOptions.int4Weights = options.int4Weights;
+  fuseOptions.attention = options.attention;
+  fuseOptions.attentionF32MinScoreBytes = options.attentionF32MinScoreBytes;
   addRocMlirFusionPasses(pm, fuseOptions, options.report);
 }
 

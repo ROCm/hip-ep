@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from framework.model_runner import ModelRunner
 from framework.reference_cache import ReferenceCache
+from framework.rocmlir import RocMlirSession, rocmlir_build_available
 
 # ---------------------------------------------------------------------------
 # Backend registry (only user-selectable backends live here)
@@ -188,3 +189,22 @@ def model_runner(request, _model_runner_session):
     rep = getattr(request.node, "rep_call", None)
     if not keep and rep is not None and rep.passed:
         _model_runner_session.cleanup_last()
+
+
+@pytest.fixture
+def rocmlir_session(model_runner, monkeypatch, request, tmp_path):
+    """A ``RocMlirSession`` with the rocMLIR path on and attention merging on.
+
+    Skips when the EP was built without ENABLE_ROCMLIRTRITON, because such a
+    build ignores HIPDNN_EP_ROCMLIR and a test would pass on the HIP kernels.
+    ``session.run`` fails when the fusion report shows the fusion did not run.
+    """
+    if not rocmlir_build_available(request.config.getoption("--ep-dll")):
+        pytest.skip(
+            "EP was built without ENABLE_ROCMLIRTRITON; "
+            "HIPDNN_EP_ROCMLIR would not run the rocMLIR fusion"
+        )
+    monkeypatch.setenv("HIPDNN_EP_ROCMLIR", "1")
+    monkeypatch.delenv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", raising=False)
+    monkeypatch.delenv("HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES", raising=False)
+    return RocMlirSession(model_runner, monkeypatch, tmp_path)
