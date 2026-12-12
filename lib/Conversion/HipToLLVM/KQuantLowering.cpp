@@ -975,14 +975,14 @@ void populateKQuantLoweringPatterns(const LLVMTypeConverter &converter,
       QuantizeQ8_1OpLowering, SkipRmsNormQ8_1OpLowering, KQuantMatmulOpLowering,
       KQuantMatmulQ8_1OpLowering, KQuantSwigluQ8_1OpLowering,
       KQuantMulMatIdQ8_1OpLowering, KQuantMulMatIdSwigluQ8_1OpLowering,
-      KQuantMulMatIdWeightedSumQ8_1OpLowering, KQuantGetRowsOpLowering,
-      GatedDeltaNetGgmlOpLowering, GatedDeltaNetGgmlCacheOpLowering,
-      SsmScanOpLowering, StridedGatherOpLowering, MoeRouteOpLowering,
+      KQuantMulMatIdWeightedSumQ8_1OpLowering, GatedDeltaNetGgmlOpLowering,
+      GatedDeltaNetGgmlCacheOpLowering, StridedGatherOpLowering,
+      KQuantGetRowsOpLowering, SsmScanOpLowering,
       GatedDeltaNetGgmlPackedOpLowering, QuantizeQ8_1RowScaledOpLowering,
-      GgmlDenseMatmulOpLowering, LightningIndexerOpLowering,
-      SelectTopKOpLowering, TopKMaskOpLowering, KQuantMatmulQ8_1PartsOpLowering,
-      RmsNormQ8_1OpLowering, PrefetchOpLowering, TokenMajorGqaOpLowering>(
-      converter);
+      KQuantMatmulQ8_1PartsOpLowering, RmsNormQ8_1OpLowering,
+      LightningIndexerOpLowering, SelectTopKOpLowering, TopKMaskOpLowering,
+      MoeRouteOpLowering, GgmlDenseMatmulOpLowering, PrefetchOpLowering,
+      TokenMajorGqaOpLowering>(converter);
 }
 
 } // namespace hip
