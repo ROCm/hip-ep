@@ -14,6 +14,7 @@ add_library(GgmlToHip STATIC
   LayoutConversion.cpp
   MatmulConversion.cpp
   ProjectionMerging.cpp
+  QuantizePrologueFusion.cpp
   RmsNormScaleFusion.cpp)
 add_dependencies(GgmlToHip
   GgmlToHipPassIncGen

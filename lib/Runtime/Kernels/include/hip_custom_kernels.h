@@ -4905,6 +4905,16 @@ HIP_KERNEL_API int hip_quantize_q8_1(void *stream, const float *activation,
                                      void *quantized_activation, int64_t M,
                                      int64_t K, int64_t batch_count);
 
+/* hip_quantize_q8_1 of the value act(activation * input_scale)
+ * (input_activation a hip_kquant_quantize_input_t: SiLU x / (1 + exp(-x)), or
+ * max(x, 0) squared) times gate_act(gate[i]) when `gate` is not null
+ * (gate_activation a hip_kquant_quantize_gate_t: the sigmoid
+ * 1 / (1 + exp(-g))), each step an F32 operation. */
+HIP_KERNEL_API int hip_quantize_q8_1_prologue(
+    void *stream, const float *activation, void *quantized_activation,
+    int64_t M, int64_t K, int64_t batch_count, float input_scale,
+    int input_activation, const float *gate, int gate_activation);
+
 /* residual = lhs + rhs, then RMSNorm(residual) * scale into Q8_1, and into
  * `normalized` as F32 when it is not null. With `rhs_scale` the addend is
  * RMSNorm(rhs) * rhs_scale (epsilon `rhs_epsilon`) instead: a sandwich
@@ -4926,6 +4936,19 @@ HIP_KERNEL_API int hip_kquant_matmul_q8_1_parts(
     void *stream, const void *quantized_activation,
     const void *const *packed_weights, float *const *outputs,
     const int64_t *Ns, int parts, int64_t K, int format_id);
+
+/* Each `group_width` values of `rows` rows [K] (input * gate / (1 +
+ * exp(-gate)) when `gate` is not null) RMS-normalized (epsilon) and
+ * multiplied by `gamma` (its value at each row offset modulo
+ * `gamma_period`: group_width, or K for a weight a group), quantized into
+ * Q8_1 as hip_quantize_q8_1 quantizes `rows` rows. group_width is a multiple
+ * of 32 dividing K. */
+HIP_KERNEL_API int hip_rms_norm_q8_1(void *stream, const float *input,
+                                     const float *gate, const float *gamma,
+                                     int64_t gamma_period,
+                                     void *quantized_activation, int64_t rows,
+                                     int64_t K, int64_t group_width,
+                                     float epsilon);
 
 /* A strided read of `src` made dense: element (i0, i1, i2, i3) of `dst`
  * (extents[0..3], outermost first) is source element

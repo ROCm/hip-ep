@@ -7415,6 +7415,14 @@ def Hip_QuantizeQ8_1Op : Hip_DpsOp_AutoReifyInfer<"quantize_q8_1"> {
     projections read, so several projections of one activation quantize it
     once.
 
+    The value quantized may be made from the activation on the way, each step
+    an F32 operation as the elementwise ops it stands for: `x * input_scale`,
+    then `input_activation` ("silu": `v / (1 + exp(-v))` as `hip.swish`;
+    "relu_sqr": `max(v, 0)` squared, as `hip.leaky_relu` of alpha 0 then
+    `hip.mul` of the result by itself), then times the optional `gate` (F32,
+    the activation's shape) after `gate_activation` ("sigmoid":
+    `1 / (1 + exp(-g))`, or "none").
+
     Example:
     ```mlir
     hip.quantize_q8_1(%ctx) ins(%x : memref<1x1x4x3072xf32, 1>)
@@ -7424,11 +7432,74 @@ def Hip_QuantizeQ8_1Op : Hip_DpsOp_AutoReifyInfer<"quantize_q8_1"> {
   let arguments = (ins
     Hip_ContextType:$ctx,
     Hip_TensorOrMemRef:$activation,
+    Optional<Hip_TensorOrMemRef>:$gate,
     Hip_TensorOrMemRef:$output,
-    I64Attr:$K
+    I64Attr:$K,
+    DefaultValuedAttr<F32Attr, "1.0f">:$input_scale,
+    DefaultValuedStrAttr<StrAttr, "none">:$input_activation,
+    DefaultValuedStrAttr<StrAttr, "sigmoid">:$gate_activation
   );
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $activation `:` type($activation) `)`
+    (`gate` `(` $gate^ `:` type($gate) `)`)?
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let builders = [
+    // The plain quantization: no scale, activation or gate on the way.
+    OpBuilder<(ins "TypeRange":$resultTensors, "Value":$ctx,
+                   "Value":$activation, "Value":$output, "IntegerAttr":$K), [{
+      build($_builder, $_state, resultTensors, ctx, activation,
+            /*gate=*/Value(), output, K, $_builder.getF32FloatAttr(1.0f),
+            $_builder.getStringAttr("none"),
+            $_builder.getStringAttr("sigmoid"));
+    }]>,
+    OpBuilder<(ins "Value":$ctx, "Value":$activation, "Value":$output,
+                   "IntegerAttr":$K), [{
+      build($_builder, $_state, ctx, activation, /*gate=*/Value(), output, K,
+            $_builder.getF32FloatAttr(1.0f), $_builder.getStringAttr("none"),
+            $_builder.getStringAttr("sigmoid"));
+    }]>
+  ];
+  let hasVerifier = 1;
+}
+
+def Hip_RmsNormQ8_1Op : Hip_DpsOp_AutoReify<"rms_norm_q8_1"> {
+  let summary = "RMS normalization of groups into a Q8_1 activation";
+  let description = [{
+    F32 `input`, rows of `K` values (any shape of as many values as the
+    Q8_1 `output` `[..., (K / 32) * 36]` (`ui8`) has rows times K), each
+    group of `group_width` consecutive values of a row RMS-normalized
+    (`epsilon`) and multiplied by `gamma` (F32, `group_width` values, or K:
+    a weight a group), then quantized: hip.rms_norm then hip.quantize_q8_1.
+    With `gate` (F32, the input's shape) the value normalized is
+    `input * gate / (1 + exp(-gate))` (hip.swiglu of the gate and the input
+    first: Mamba-2's gated norm). `group_width` is a multiple of 32 that
+    divides K.
+
+    Example:
+    ```mlir
+    hip.rms_norm_q8_1(%ctx) ins(%y, %w : memref<1x1x4x4096xf32, 1>,
+                                         memref<8x512xf32, 1>)
+        gate(%z : memref<1x1x4x4096xf32, 1>)
+        outs(%q : memref<1x1x4x4608xui8, 1>)
+        {K = 4096 : i64, group_width = 512 : i64, epsilon = 1.0e-05 : f32}
+    ```
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$input,
+    Hip_TensorOrMemRef:$gamma,
+    Optional<Hip_TensorOrMemRef>:$gate,
+    Hip_TensorOrMemRef:$output,
+    I64Attr:$K,
+    I64Attr:$group_width,
+    F32Attr:$epsilon
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $input `,` $gamma `:` type($input) `,`
+    type($gamma) `)`
+    (`gate` `(` $gate^ `:` type($gate) `)`)?
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];

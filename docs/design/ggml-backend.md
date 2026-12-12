@@ -217,7 +217,7 @@ and lowered to the runtime (`lib/Runtime/real/kquant.cpp`,
 | op | |
 |---|---|
 | `hip.kquant_matmul` | an F32 activation times packed weights read in place |
-| `hip.quantize_q8_1` | an activation in Q8_1 blocks, for several projections to share |
+| `hip.quantize_q8_1` | an activation in Q8_1 blocks, for several projections to share; with the elementwise work that made it done on the way (a scaled SiLU, a squared ReLU, a sigmoid gate; `QuantizePrologueFusion.cpp`) |
 | `hip.skip_rms_norm_q8_1` | `hip.skip_rms_norm` whose normalized value projections read, in Q8_1, and in F32 too for its other readers; its addend optionally RMS-normalized first (a sandwich norm's post-norm) |
 | `hip.kquant_matmul_q8_1` | a projection of a Q8_1 activation (MMVQ, or llama.cpp's MMQ tiles), of rows from `row_offset` of its weight |
 | `hip.kquant_matmul_q8_1_parts` | two to four projections of one Q8_1 activation and format (a layer's Q, K and V; the parts of a fused projection), one launch for a decode step's row (`ProjectionMerging.cpp`) |
@@ -226,6 +226,7 @@ and lowered to the runtime (`lib/Runtime/real/kquant.cpp`,
 | `hip.kquant_mul_mat_id_swiglu_q8_1` | the experts' gate and up projections, their biases and their SwiGLU or SWIGLU_OAI |
 | `hip.kquant_mul_mat_id_weighted_sum_q8_1` | the experts' down projections and biases summed by the routes' weights |
 | `hip.token_major_gqa` | grouped-query attention over a token-major F16 KV cache under an additive mask, with attention sinks (llama.cpp's tile kernel) |
+| `hip.rms_norm_q8_1` | an RMS norm of a row's groups (a weight a group, or one for all), its input optionally a SwiGLU's (Mamba-2's gated norm), in Q8_1 |
 | `hip.strided_gather` | a strided read of a buffer made dense, offset and strides at run time: a view no slice of its storage is |
 
 The packed-weight kernels read the K-quants Q4_K, Q5_K and Q6_K with products

@@ -254,3 +254,40 @@ func.func @routed_routes(
       : tensor<1x4x3x3xf32>
   return %a : tensor<1x4x3x3xf32>
 }
+
+// -----
+
+func.func @quantize_unknown_activation(%ctx: !hip.context,
+                                       %x: tensor<1x4x64xf32>,
+                                       %q: tensor<1x4x72xui8>) {
+  // expected-error @+1 {{requires input_activation "none", "silu" or "relu_sqr"}}
+  %r = hip.quantize_q8_1(%ctx) ins(%x : tensor<1x4x64xf32>)
+      outs(%q : tensor<1x4x72xui8>) {K = 64 : i64, input_activation = "gelu"}
+      : tensor<1x4x72xui8>
+  return
+}
+
+// -----
+
+func.func @quantize_gate_shape(%ctx: !hip.context, %x: tensor<1x4x64xf32>,
+                               %g: tensor<1x2x64xf32>,
+                               %q: tensor<1x4x72xui8>) {
+  // expected-error @+1 {{requires an identity-layout f32 gate of the activation's shape}}
+  %r = hip.quantize_q8_1(%ctx) ins(%x : tensor<1x4x64xf32>)
+      gate(%g : tensor<1x2x64xf32>) outs(%q : tensor<1x4x72xui8>)
+      {K = 64 : i64} : tensor<1x4x72xui8>
+  return
+}
+
+// -----
+
+func.func @rms_norm_q8_1_group(%ctx: !hip.context, %x: tensor<1x4x256xf32>,
+                               %w: tensor<100xf32>,
+                               %q: tensor<1x4x288xui8>) {
+  // expected-error @+1 {{requires a group width of whole Q8_1 blocks that}}
+  %r = hip.rms_norm_q8_1(%ctx) ins(%x, %w : tensor<1x4x256xf32>, tensor<100xf32>)
+      outs(%q : tensor<1x4x288xui8>)
+      {K = 256 : i64, group_width = 100 : i64, epsilon = 1.0e-05 : f32}
+      : tensor<1x4x288xui8>
+  return
+}

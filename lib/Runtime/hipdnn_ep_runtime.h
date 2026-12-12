@@ -2186,9 +2186,26 @@ int wrap_gated_delta_net(RuntimeState *state, const void *qkv,
 // [batch_count, M, K]; packed weights [N, K].
 // Each returns non-zero, before any launch, when the extents disagree.
 
+// The value quantized is act(activation * input_scale) (input_activation a
+// hip_kquant_quantize_input_t) times gate_act(gate) when `gate` is not null
+// (gate_activation a hip_kquant_quantize_gate_t).
 int wrap_quantize_q8_1(RuntimeState *state, const float *activation,
                        void *quantized_activation, int64_t M, int64_t K,
-                       int64_t batch_count);
+                       int64_t batch_count, float input_scale,
+                       int64_t input_activation, const float *gate,
+                       int64_t gate_activation);
+
+// hip.rms_norm_q8_1 (hip_custom_kernels.h, hip_rms_norm_q8_1): rows of K
+// values (M a batch), each group of group_width values RMS-normalized and
+// multiplied by gamma (group_width or K values), into Q8_1. `gate`, when not
+// null, multiplies the input by its SiLU first. input_elements must be the
+// rows' values.
+int wrap_rms_norm_q8_1(RuntimeState *state, const float *input,
+                       const float *gamma, void *quantized_activation,
+                       int64_t M, int64_t batch_count, int64_t K,
+                       int64_t group_width, int64_t gamma_elements,
+                       int64_t input_elements, float epsilon,
+                       const float *gate);
 
 // The leading three extents of each operand, which must agree. `normalized`,
 // optional, receives the normalized value (the input's shape) as well.
