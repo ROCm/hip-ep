@@ -72,12 +72,16 @@ struct GatedDeltaNetOpLowering
         LLVM::ConstantOp::create(
             rewriter, loc, f32Type,
             rewriter.getF32FloatAttr(op.getScale().convertToFloat())),
-        createI64Const(qkvType.getElementType().getIntOrFloatBitWidth() / 8)};
+        createI64Const(qkvType.getElementType().getIntOrFloatBitWidth() / 8),
+        createI64Const(cast<MemRefType>(op.getDecay().getType())
+                           .getElementType()
+                           .getIntOrFloatBitWidth() /
+                       8)};
 
-    SmallVector<Type, 18> paramTypes(10, ptrType);
+    SmallVector<Type, 19> paramTypes(10, ptrType);
     paramTypes.append(6, i64Type);
     paramTypes.push_back(f32Type);
-    paramTypes.push_back(i64Type);
+    paramTypes.append(2, i64Type);
 
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
         rewriter, module, kWrapGatedDeltaNet, paramTypes, i32Type);
