@@ -106,10 +106,17 @@ struct QuantizeQ8_1OpLowering : public ConvertOpToLLVMPattern<QuantizeQ8_1Op> {
     auto [rows, batch] =
         getRowsAndBatch(cast<MemRefType>(op.getActivation().getType()),
                         adaptor.getActivation(), rewriter, loc);
-    return callWrapper(op, kWrapQuantizeQ8_1, adaptor.getCtx(),
-                       {adaptor.getActivation(), adaptor.getOutput()},
-                       {rows, createI64(rewriter, loc, op.getK()), batch},
-                       rewriter);
+    return callWrapper(
+        op, kWrapQuantizeQ8_1, adaptor.getCtx(),
+        {adaptor.getActivation(), adaptor.getOutput()},
+        {rows, createI64(rewriter, loc, op.getK()), batch,
+         f32Constant(op.getInputScaleAttr(), rewriter, loc),
+         createI64(rewriter, loc,
+                   *kquant::getQuantizeActivationId(op.getInputActivation())),
+         optionalPointer(op.getGate(), adaptor.getGate(), rewriter, loc),
+         createI64(rewriter, loc,
+                   *kquant::getQuantizeGateId(op.getGateActivation()))},
+        rewriter);
   }
 };
 

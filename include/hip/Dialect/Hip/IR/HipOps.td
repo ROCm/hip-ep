@@ -7343,6 +7343,14 @@ def Hip_QuantizeQ8_1Op : Hip_DpsOp_AutoReifyInfer<"quantize_q8_1"> {
     projections read, so several projections of one activation quantize it
     once.
 
+    The value quantized may be made from the activation on the way, each step
+    an F32 operation as the elementwise ops it stands for: `x * input_scale`,
+    then `input_activation` ("silu": `v / (1 + exp(-v))` as `hip.swish`;
+    "relu_sqr": `max(v, 0)` squared, as `hip.leaky_relu` of alpha 0 then
+    `hip.mul` of the result by itself), then times the optional `gate` (F32,
+    the activation's shape) after `gate_activation` ("sigmoid":
+    `1 / (1 + exp(-g))`, or "none").
+
     Example:
     ```mlir
     hip.quantize_q8_1(%ctx) ins(%x : memref<1x1x4x3072xf32, 1>)
@@ -7352,14 +7360,35 @@ def Hip_QuantizeQ8_1Op : Hip_DpsOp_AutoReifyInfer<"quantize_q8_1"> {
   let arguments = (ins
     Hip_ContextType:$ctx,
     Hip_TensorOrMemRef:$activation,
+    Optional<Hip_TensorOrMemRef>:$gate,
     Hip_TensorOrMemRef:$output,
-    I64Attr:$K
+    I64Attr:$K,
+    DefaultValuedAttr<F32Attr, "1.0f">:$input_scale,
+    DefaultValuedStrAttr<StrAttr, "none">:$input_activation,
+    DefaultValuedStrAttr<StrAttr, "sigmoid">:$gate_activation
   );
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $activation `:` type($activation) `)`
+    (`gate` `(` $gate^ `:` type($gate) `)`)?
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+  let builders = [
+    // The plain quantization: no scale, activation or gate on the way.
+    OpBuilder<(ins "TypeRange":$resultTensors, "Value":$ctx,
+                   "Value":$activation, "Value":$output, "IntegerAttr":$K), [{
+      build($_builder, $_state, resultTensors, ctx, activation,
+            /*gate=*/Value(), output, K, $_builder.getF32FloatAttr(1.0f),
+            $_builder.getStringAttr("none"),
+            $_builder.getStringAttr("sigmoid"));
+    }]>,
+    OpBuilder<(ins "Value":$ctx, "Value":$activation, "Value":$output,
+                   "IntegerAttr":$K), [{
+      build($_builder, $_state, ctx, activation, /*gate=*/Value(), output, K,
+            $_builder.getF32FloatAttr(1.0f), $_builder.getStringAttr("none"),
+            $_builder.getStringAttr("sigmoid"));
+    }]>
+  ];
   let hasVerifier = 1;
 }
 
