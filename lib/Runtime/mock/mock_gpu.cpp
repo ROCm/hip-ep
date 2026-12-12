@@ -1007,6 +1007,7 @@ int wrap_kquant_mul_mat_id_swiglu_q8_1(
     int64_t gelu, int64_t expert_rows, int64_t gate_row_offset,
     int64_t up_row_offset) {
   (void)quantized_output, (void)output_activation, (void)quantized_rows;
+  (void)gelu, (void)expert_rows, (void)gate_row_offset, (void)up_row_offset;
   (void)activation_routes, (void)expert_count, (void)gate_format_id;
   (void)up_format_id, (void)gate_bias, (void)up_bias, (void)alpha, (void)beta;
   (void)limit;
