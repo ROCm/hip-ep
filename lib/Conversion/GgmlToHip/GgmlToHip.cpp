@@ -490,6 +490,7 @@ struct ConvertGgmlToHipPass
     populateGgmlArgsortPrefixFusionPatterns(fusionPatterns);
     populateGgmlRmsNormScaleFusionPatterns(fusionPatterns);
     populateGgmlHyperConnectionFusionPatterns(fusionPatterns);
+    populateGgmlRecurrentFusionPatterns(fusionPatterns);
     if (failed(applyPatternsGreedily(module, std::move(fusionPatterns)))) {
       signalPassFailure();
       return;

@@ -4931,6 +4931,17 @@ HIP_KERNEL_API int hip_kquant_moe_bias_f32(void *stream, float *output,
                                            int64_t N, int64_t expert_count,
                                            void *device_error_flag);
 
+/* GGML's SSM_CONV of one sequence with its state in place: x [tokens,
+ * channels] token-major, weights [channels, kernel], state [channels,
+ * kernel - 1]; output[t, c] = act(sum_k sx[c][t + k] * weights[c][k] +
+ * bias[c]) with sx[c] the state's columns then the tokens', bias [channels]
+ * when not null, act SiLU when `activation` is 1; new_state (which may be
+ * `state`) gets sx[c]'s last kernel - 1 columns. */
+HIP_KERNEL_API int hip_ssm_conv_ggml_cache_f32(
+    void *stream, const float *x, const float *weights, const float *state,
+    float *output, float *new_state, int64_t tokens, int64_t channels,
+    int64_t kernel, int activation, const float *bias);
+
 /* A mixture of experts' routing, one row of router logits [experts] a token:
  * gate them (HIP_MOE_ROUTE_GATE_SOFTMAX: a softmax over the experts;
  * _SIGMOID: each logit's sigmoid, selected by the sigmoid plus `bias`

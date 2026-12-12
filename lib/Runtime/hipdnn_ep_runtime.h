@@ -2427,6 +2427,16 @@ int wrap_moe_route(RuntimeState *state, const float *logits, float *weights,
                    float denominator_floor, int64_t delayed_softmax,
                    float scale, int64_t additive_floor, const float *bias);
 
+// GGML's SSM_CONV of one sequence (hip_custom_kernels.h,
+// hip_ssm_conv_ggml_cache_f32): x [tokens, channels], weights [channels,
+// kernel], state and new_state [channels, kernel - 1] (may be one buffer),
+// output [tokens, channels]; activation 1 is SiLU.
+int wrap_ssm_conv_ggml_cache(RuntimeState *state, const float *x,
+                             const float *weights, const float *conv_state,
+                             float *output, float *new_state, int64_t tokens,
+                             int64_t channels, int64_t kernel,
+                             int64_t activation, const float *bias);
+
 // GGML's selective state-space scan (hip_custom_kernels.h,
 // hip_ssm_scan_strided_f32): output [B, T, H, D] of outputs and then the final
 // states [B, H, D, S] (in final_states when it is not null); x, b and c at

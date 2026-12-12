@@ -132,6 +132,7 @@ set(_ggml_kernel_sources
     hip/kquant/kquant_mmq_k_quant.hip
     hip/kquant/kquant_mmq_kernel.hip
     hip/kquant/kquant_mmq_small_block.hip
+    hip/ssm_conv/ssm_conv_ggml_kernel.hip
     hip/ssm_scan/ssm_scan_kernel.hip
     hip/strided_gather/strided_gather_kernel.hip
     hip/sparse_attention/sparse_attention_kernel.hip
