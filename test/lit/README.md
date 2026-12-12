@@ -12,10 +12,8 @@ This directory contains LLVM Integrated Tester (LIT) tests for MLIR passes in th
 test/lit/
 ├── Conversion/          # Dialect conversion passes
 │   ├── onnx-to-hip/     # ONNX → HIP lowering tests
-│   ├── onnx-to-hipsr/   # ONNX → HIPSR lowering tests (opt-in path)
 │   ├── hip-to-llvm/     # HIP → LLVM lowering tests
-│   ├── hip-to-tosa/     # HIP → TOSA lowering tests
-│   └── hipsr-to-llvm/   # HIPSR → LLVM lowering tests (opt-in path)
+│   └── hip-to-tosa/     # HIP → TOSA lowering tests
 ├── Dialect/             # Dialect verifiers, folders, shape inference
 ├── Transforms/          # MLIR transformation passes
 │   ├── AssignOpStateSlots/   # Op-state slot assignment
@@ -172,10 +170,9 @@ Chain passes on the RUN line, or use a registered pipeline such as
 
 Test dialect conversion passes that lower operations from one dialect to another.
 
-- **onnx-to-hip/**: ONNX op lowering into the HIP dialect (default path).
-- **onnx-to-hipsr/**: the opt-in HIPSR path (`HIPDNN_EP_HIPSR=1`).
-- **hip-to-llvm/**, **hipsr-to-llvm/**: lowering to the LLVM dialect
-  (HIP ops become `llvm.call @wrap_*` runtime calls).
+- **onnx-to-hip/**: ONNX op lowering into the HIP dialect.
+- **hip-to-llvm/**: lowering to the LLVM dialect (HIP ops become
+  `llvm.call @wrap_*` runtime calls).
 - **hip-to-tosa/**: HIP → TOSA lowering.
 
 ### Transform Tests (`Transforms/`)

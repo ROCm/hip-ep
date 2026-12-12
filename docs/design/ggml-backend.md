@@ -71,7 +71,8 @@ split by ggml-hip alone.
 It takes what a Llama-style dense decoder needs with `-fa on`: weights Q4_K,
 Q5_K or Q6_K, F16 KV caches, and the operations `lib/HipepBackend/Ops.cpp`
 lists - `ADD`, `MUL`, `RMS_NORM`, `MUL_MAT`, `ROPE`, `GLU` (SwiGLU), `GET_ROWS`
-(F32), `SET_ROWS` (F32 rows into an F16 cache), `FLASH_ATTN_EXT` (masked, head
+(F32), `SET_ROWS` (F32 rows into an F16 cache, or an F32 state),
+`FLASH_ATTN_EXT` (masked, head
 widths 40 to 128 and 256, on llama.cpp's tile kernel), the views (`VIEW`,
 `RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`
 (more than 32 a row of F32 by a radix selection, others by sorting each row
@@ -117,9 +118,9 @@ what it views, depth first), then the node -, and the library checks it;
    description without the names: equal splits are one) in this process or
    the cache (`<signature>/`), else code compiled with dynamic shapes for its
    *dynamic signature* - the signature without extents, strides and view
-   offsets but for the weights' and the written caches', nor a flash
-   attention's bound on the cells a sparse attention keeps, and with whether
-   a top-k takes its whole row - in
+   offsets but for the weights' and the written caches', with whether a top-k
+   takes its whole row, nor a flash attention's bound on the cells a sparse
+   attention keeps - in
    `d<dynamic signature>-<n>/`, its `n`th generation, when its shapes
    (`shapes.json`) fit and it hands out every node the split does. A dynamic
    signature keeps a code for each assignment of symbols it was compiled
@@ -150,13 +151,20 @@ what it views, depth first), then the node -, and the library checks it;
    and which outputs may be written into an input's memory (a cache updated
    in place, which `ProveStateDonation.cpp` proves from the graph).
 3. **Run**: the bitcode is JIT-loaded as the execution provider loads its
-   models (`LlvmIrJit`: the runtime's bitcode linked in, the kernel library
-   found beside `libhipep_backend.so`), and run
+   models, the kernel library found beside `libhipep_backend.so` - but the
+   runtime's bitcode compiled once in the process, and each code in a
+   JITDylib of its own linking against it
+   (`LlvmIrJit::createSharingRuntime`: a code's load is its own bitcode's
+   compile, not the runtime's again), and run
    through the artifact ABI (`inference_init`, `inference_compute`, the output
    allocator) on the split's tensors where ggml put them - inputs read in
    place, outputs written to their tensors' memory (first to a buffer of the
    library's when ggml put an output over one of the inputs). A cache updated
-   in place is handed its memory, and only its new rows are written. A packed
+   in place is handed its memory, and only its new rows are written. Rows
+   written by parts - each a column range of the same rows of one state, the
+   ranges side by side across it, nothing else reading the parts - are one
+   write of the parts joined (`ggml.concat`), as the state's whole; the
+   state's last write hands it on. A packed
    weight is a `u8` input of its blocks, which the K-quant kernels read
    where llama.cpp loaded them.
 
@@ -216,6 +224,7 @@ and lowered to the runtime (`lib/Runtime/real/kquant.cpp`,
 | `hip.lightning_indexer` | a sparse attention's indexer scores of one stream: each key's weighted ReLU'd dot products with a token's query heads, plus the mask (WMMA for a prompt's f16 keys) |
 | `hip.select_top_k` | each row's k largest, in no order (GGML's TOP_K of more picks than one pass of `hip.top_k` takes), by a radix selection |
 | `hip.top_k_mask` | the mask of the cells a sparse attention's picks keep - picks or picks of blocks, those of a score of minus infinity dropped, extra cells - minus infinity elsewhere |
+| `hip.strided_gather` | a strided read of a buffer made dense, offset and strides at run time: a view no slice of its storage is |
 | `hip.token_major_gqa` | grouped-query attention over a token-major F16 KV cache under an additive mask (llama.cpp's tile kernel) |
 
 ## Checking it
