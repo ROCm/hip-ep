@@ -8,6 +8,7 @@ add_library(GgmlDialectIR STATIC
   GgmlMetadata.cpp
   GgmlOps.cpp
   ops/Argsort.cpp
+  ops/Concat.cpp
   ops/Elementwise.cpp
   ops/FlashAttentionExt.cpp
   ops/GetRows.cpp
