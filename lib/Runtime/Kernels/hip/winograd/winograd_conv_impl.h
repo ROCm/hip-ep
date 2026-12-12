@@ -24,6 +24,7 @@
 
 #include <cstdlib>
 
+#include "debug_log.h"
 #include "winograd_conv.h"
 
 #if !HIP_WINOGRAD_DEVICE_ENABLED
@@ -41,7 +42,7 @@
 namespace hipdnn_ep::winograd {
 
 // T(v) for a scalar, element-wise for a vector.
-template <class T, class U> constexpr auto convert(U v) {
+template <class T, class U> __host__ __device__ constexpr auto convert(U v) {
   return vec_transform(v)([](auto x) -> T { return static_cast<T>(x); });
 }
 struct winograd_rt_shape {
