@@ -997,13 +997,6 @@ int wrap_kquant_matmul(RuntimeState *state, const float *activation,
   return 0;
 }
 
-int wrap_kquant_mul_mat_id_q8_1(
-    RuntimeState *state, const void *quantized_activations,
-    const void *packed_weights, const int32_t *expert_ids, float *output,
-    int64_t token_count, int64_t activation_routes, int64_t selected_experts,
-    int64_t expert_count, int64_t N, int64_t K, int64_t format_id,
-    const void *bias, void *quantized_output, int64_t output_activation,
-    int64_t quantized_rows) {
 int wrap_kquant_get_rows(RuntimeState *state, const void *table,
                          const int32_t *indices, float *output,
                          int64_t index_count, int64_t row_count, int64_t width,
@@ -1017,6 +1010,13 @@ int wrap_kquant_get_rows(RuntimeState *state, const void *table,
   return 0;
 }
 
+int wrap_kquant_mul_mat_id_q8_1(
+    RuntimeState *state, const void *quantized_activations,
+    const void *packed_weights, const int32_t *expert_ids, float *output,
+    int64_t token_count, int64_t activation_routes, int64_t selected_experts,
+    int64_t expert_count, int64_t N, int64_t K, int64_t format_id,
+    const void *bias, void *quantized_output, int64_t output_activation,
+    int64_t quantized_rows) {
   (void)activation_routes, (void)expert_count, (void)bias;
   (void)quantized_output, (void)output_activation, (void)quantized_rows;
   if (!state || !quantized_activations || !packed_weights || !expert_ids ||
