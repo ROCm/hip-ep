@@ -221,9 +221,6 @@ endif()
 target_link_libraries(LibHipCompiler PUBLIC
   HipConversion
   HipDialectIR
-  HipsrDialectIR
-  HipsrDialectTransforms
-  HipsrDialectPipelines
   HipDialectTransforms
   HipTargetLLVM
   MLIRIR
