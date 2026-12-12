@@ -28,6 +28,19 @@ typedef enum {
   HIP_KQUANT_FORMAT_Q6_K = 2,
 } hip_kquant_format_t;
 
+/* The elementwise work hip_quantize_q8_1_prologue does on its input before
+ * the quantization, and on its gate. */
+typedef enum {
+  HIP_KQUANT_QUANTIZE_INPUT_NONE = 0,
+  HIP_KQUANT_QUANTIZE_INPUT_SILU = 1,
+  HIP_KQUANT_QUANTIZE_INPUT_RELU_SQR = 2,
+} hip_kquant_quantize_input_t;
+
+typedef enum {
+  HIP_KQUANT_QUANTIZE_GATE_NONE = 0,
+  HIP_KQUANT_QUANTIZE_GATE_SIGMOID = 1,
+} hip_kquant_quantize_gate_t;
+
 #define HIP_KQUANT_BLOCK_ELEMENTS 256
 #define HIP_KQUANT_Q4_K_SCALE_BYTES 12
 #define HIP_KQUANT_Q4_K_BLOCK_SIZE 144

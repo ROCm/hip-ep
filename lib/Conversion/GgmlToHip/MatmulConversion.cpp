@@ -51,8 +51,8 @@ static Value findQ8Activation(Value activation, int64_t k, Value context,
   DominanceInfo dominance(consumer->getParentOfType<func::FuncOp>());
   for (Operation *user : activation.getUsers()) {
     auto quantize = dyn_cast<QuantizeQ8_1Op>(user);
-    if (!quantize || quantize.getCtx() != context ||
-        quantize.getKAttr().getInt() != k ||
+    if (!quantize || !isPlainQuantize(quantize) ||
+        quantize.getCtx() != context || quantize.getKAttr().getInt() != k ||
         quantize.getResultTensors().size() != 1)
       continue;
     auto resultType = dyn_cast<RankedTensorType>(
