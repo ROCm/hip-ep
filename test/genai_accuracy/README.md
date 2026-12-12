@@ -78,8 +78,10 @@ would fall back to the CPU EP. A passing run therefore measured the GPU path.
    below) does not fail the step.
 2. On pull requests and merge groups, each model's perplexity may rise by at
    most 5% over its `<model>/result.json` in the same runner's results
-   artifact of the latest successful `Windows Build` push run on `main` that
-   has one. Lower perplexity is better. A model's baseline is used only when its
+   artifact of the newest `main` commit's `Windows Build` run that has one:
+   the merge-group run that tested the commit, or a successful push run for a
+   commit pushed without the merge queue. Push runs of commits the queue
+   already tested skip the GPU suites. Lower perplexity is better. A model's baseline is used only when its
    model revision, framework commit, and test parameters match this run. Pushes
    report the delta without gating. A model with no comparable baseline is not
    gated.
