@@ -6,8 +6,8 @@
 // Runtime wrapper of hip.token_major_gqa.
 
 #include "../hipdnn_ep_runtime.h"
-#include "hip_custom_kernels.h"
 #include "hip/token_major_gqa_abi.h"
+#include "hip_custom_kernels.h"
 
 #include <cmath>
 #include <cstddef>
