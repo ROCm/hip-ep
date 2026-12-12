@@ -13,6 +13,8 @@
 
 #include <morphizen-foundation/file_io.hpp>
 
+#include "hip/Compiler/RocMlir/RocMlirArtifactTarget.h"
+
 namespace hipdnn::level1pass {
 
 // Per-model artifact format, selected by the `artifact_format` provider
@@ -40,6 +42,10 @@ struct CompilationConfig {
   ArtifactFormat artifactFormat;
   int optLevel;
   bool skipConstantData = true;
+  // The session's rocMLIR selection (provider options rocmlir and
+  // rocmlir_autotune over the env vars), sent to the compiler as
+  // CompilationOptions.rocmlir and recorded in the artifact metadata.
+  hip::compiler::RocMlirSettings rocMlir;
 };
 
 // Compiled artifact (bytes + metadata)
