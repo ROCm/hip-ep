@@ -1354,6 +1354,56 @@ static FailureOr<RotationConstants> rotationConstants(ggml::RopeOp rotation) {
   return constants;
 }
 
+/// Attributes tagging the ops that make a rotation's cosines and sines with
+/// the rotation's key (rotationAnglesKey).
+constexpr StringLiteral kRopeCosinesAttr = "ggml.rope_cosines";
+constexpr StringLiteral kRopeSinesAttr = "ggml.rope_sines";
+
+/// What a rotation's cosines and sines depend on: its positions, its
+/// frequency factors and its parameters (its attributes but GGML's own).
+static std::string rotationAnglesKey(ggml::RopeOp op) {
+  std::string key;
+  llvm::raw_string_ostream stream(key);
+  stream << op.getPositions().getAsOpaquePointer() << '|'
+         << (op.getFrequencyFactors()
+                 ? op.getFrequencyFactors().getAsOpaquePointer()
+                 : nullptr);
+  for (NamedAttribute attribute : op->getAttrs()) {
+    if (attribute.getName().getValue().starts_with("ggml."))
+      continue;
+    stream << '|' << attribute.getName().getValue() << '=';
+    attribute.getValue().print(stream);
+  }
+  return key;
+}
+
+/// The cosines and sines an earlier rotation of the same key made, where they
+/// dominate `op`: rotations by the same positions and parameters share them,
+/// made once a step whatever CSE merges later. The conversion goes in order,
+/// so the first rotation's dominate the later ones.
+static std::optional<std::pair<Value, Value>>
+findSharedRotationAngles(ggml::RopeOp op, StringRef key) {
+  auto function = op->getParentOfType<func::FuncOp>();
+  if (!function)
+    return std::nullopt;
+  DominanceInfo dominance(function);
+  Value cosines, sines;
+  function.walk([&](Operation *candidate) {
+    const auto tagged = [&](StringRef name) {
+      auto tag = candidate->getAttrOfType<StringAttr>(name);
+      return tag && tag.getValue() == key &&
+             dominance.properlyDominates(candidate, op);
+    };
+    if (tagged(kRopeCosinesAttr))
+      cosines = candidate->getResult(0);
+    if (tagged(kRopeSinesAttr))
+      sines = candidate->getResult(0);
+  });
+  if (!cosines || !sines)
+    return std::nullopt;
+  return std::make_pair(cosines, sines);
+}
+
 /// The cosines and sines a rotation turns this step's rows by, [1, rows,
 /// pairs] f32, computed in the step as llama.cpp's GPU RoPE computes them, in
 /// the same float operations (rotationConstants): each pair's angle is its
@@ -1698,9 +1748,19 @@ struct RopeToHip final : OpRewritePattern<ggml::RopeOp> {
       return failure();
     }
 
-    // One position a row. Every extent below comes from the positions alone,
-    // so every rotation by the same positions makes the same cosines and
-    // sines, which CSE then computes once a step.
+    const std::string key = rotationAnglesKey(op);
+    if (std::optional<std::pair<Value, Value>> shared =
+            findSharedRotationAngles(op, key)) {
+      FailureOr<Value> rotated =
+          rotateRows(rewriter, op, *context, shared->first, shared->second,
+                     /*interleaved=*/op.getMode() == ggml::RopeMode::Normal);
+      if (failed(rotated))
+        return failure();
+      rewriter.replaceOp(op, *rotated);
+      return success();
+    }
+
+    // One position a row. Every extent below comes from the positions alone.
     Value positions;
     if (multiSection) {
       FailureOr<Value> sectioned =
@@ -1722,6 +1782,10 @@ struct RopeToHip final : OpRewritePattern<ggml::RopeOp> {
         rotationAngles(rewriter, op, *context, positions);
     if (failed(angles))
       return failure();
+    if (Operation *producer = angles->first.getDefiningOp())
+      producer->setAttr(kRopeCosinesAttr, rewriter.getStringAttr(key));
+    if (Operation *producer = angles->second.getDefiningOp())
+      producer->setAttr(kRopeSinesAttr, rewriter.getStringAttr(key));
     FailureOr<Value> rotated =
         rotateRows(rewriter, op, *context, angles->first, angles->second,
                    /*interleaved=*/op.getMode() == ggml::RopeMode::Normal);
