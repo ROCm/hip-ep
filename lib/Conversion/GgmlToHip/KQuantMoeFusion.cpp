@@ -26,8 +26,6 @@ namespace mlir {
 namespace hip {
 namespace {
 
-constexpr int64_t kMaximumSelectedExperts = 16;
-
 static bool hasOnlySemanticUseBy(Value value, Operation *consumer) {
   bool foundConsumer = false;
   for (OpOperand &use : value.getUses()) {
@@ -224,7 +222,6 @@ struct FuseKQuantMoeWeightedSum final : OpRewritePattern<AddOp> {
     SmallVector<AddOp> adds;
     FailureOr<SmallVector<Value>> leaves = collectOrderedAddLeaves(root, adds);
     if (failed(leaves) || leaves->size() < 2 ||
-        static_cast<int64_t>(leaves->size()) > kMaximumSelectedExperts ||
         adds.size() != leaves->size() - 1)
       return failure();
     const int64_t selectedExperts = static_cast<int64_t>(leaves->size());
