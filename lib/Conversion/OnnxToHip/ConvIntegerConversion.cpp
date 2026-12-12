@@ -325,6 +325,11 @@ static mlir::LogicalResult tryLowerQuantConv(
     };
     input = expand(input);
     weight = expand(weight);
+    // A constant weight zero point at its rebase offset adds nothing. Drop
+    // it now: the expand_shape below would hide the constant from
+    // rebasedZeroPointIsZero and cost a full correction convolution.
+    if (wZp && rebasedZeroPointIsZero(wZp))
+      wZp = {};
     // A full-rank weight zero point, such as [M, 1, 1] over [M, C, K], has
     // to gain the same inserted 1. Left at rank 3, alignZeroPoint sees a
     // rank mismatch with the rank-4 weight and reshapes it to a scalar.
