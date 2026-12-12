@@ -243,7 +243,7 @@ static void printUsage(llvm::raw_ostream &os, const char *prog) {
      << "                       that off. Default: "
         "HIPDNN_EP_ROCMLIR_ATTENTION_\n"
      << "                       F32_MIN_SCORE_BYTES, else the L2 size of "
-        "device 0\n"
+        "the current device\n"
      << "                       when it is the target arch, else 0. Pass "
         "the\n"
      << "                       EP's value when compiling for another GPU.\n"

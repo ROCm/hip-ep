@@ -108,7 +108,7 @@ void testArtifactTarget() {
   setEnv("HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES", nullptr);
   setEnv("HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES", nullptr);
   // The f16 prefill threshold defaults to 0, which records no -mha=.
-  const std::string attn = "+attention";
+  const std::string attn = "+mha-split+attention";
 
   setEnv("HIPDNN_EP_ROCMLIR_AUTOTUNE", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR_SPLITK", nullptr);
@@ -141,25 +141,29 @@ void testArtifactTarget() {
   expectEq(rocMlirArtifactTargetFor(&twentyCU), "gfx9999+cu=20" + attn,
            "an untuned artifact still records the count");
 
-  // Attention suffix: +attention, then -f32=<bytes>, then -mha=<scores>.
+  // +mha-split marks the static attention split, whatever the merge does. The
+  // attention suffix follows it: +attention, then -f32=<bytes>, then
+  // -mha=<scores>.
   setEnv("HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES", "4096");
   expectEq(rocMlirArtifactTargetFor(&twentyCU),
-           "gfx9999+cu=20+attention-mha=4096",
+           "gfx9999+cu=20+mha-split+attention-mha=4096",
            "the prefill threshold env var is recorded as -mha=");
   setEnv("HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES", "0");
-  expectEq(rocMlirArtifactTargetFor(&twentyCU), "gfx9999+cu=20+attention",
+  expectEq(rocMlirArtifactTargetFor(&twentyCU),
+           "gfx9999+cu=20+mha-split+attention",
            "a zero prefill threshold records +attention alone");
   setEnv("HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES", "1048576");
   expectEq(rocMlirArtifactTargetFor(&twentyCU),
-           "gfx9999+cu=20+attention-f32=1048576",
+           "gfx9999+cu=20+mha-split+attention-f32=1048576",
            "the f32 score threshold is recorded as -f32=");
   setEnv("HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES", "4096");
   expectEq(rocMlirArtifactTargetFor(&twentyCU),
-           "gfx9999+cu=20+attention-f32=1048576-mha=4096",
+           "gfx9999+cu=20+mha-split+attention-f32=1048576-mha=4096",
            "-mha= follows -f32=");
   setEnv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", "1");
-  expectEq(rocMlirArtifactTargetFor(&twentyCU), "gfx9999+cu=20",
-           "NO_ATTENTION drops the attention suffix whatever the thresholds");
+  expectEq(rocMlirArtifactTargetFor(&twentyCU), "gfx9999+cu=20+mha-split",
+           "NO_ATTENTION drops the attention suffix whatever the thresholds, "
+           "but not +mha-split");
   setEnv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES", nullptr);
   setEnv("HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES", nullptr);
@@ -189,7 +193,7 @@ void testArtifactTargetFromOptions() {
   setEnv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES", nullptr);
   setEnv("HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES", nullptr);
-  const std::string attn = "+attention";
+  const std::string attn = "+mha-split+attention";
 
   expectEq(rocMlirArtifactTargetFor(
                resolveRocMlirSettings(std::nullopt, std::nullopt), &twentyCU),

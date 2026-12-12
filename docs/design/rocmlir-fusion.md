@@ -525,9 +525,12 @@ from f32, so the merged attention's softmax (rocMLIR reads the casts as its
 softmax type) and every other rocMLIR softmax accumulate the exp and the row
 sum in f32; long score rows lose accuracy in f16.
 
-The f32 cutoff is the L2 size that the HIP runtime reports for device 0,
-used only when device 0 is the target chip (target features such as
-`:xnack-` are ignored). On a chip with a larger last-level cache behind L2,
+The f32 cutoff is the L2 size that the HIP runtime reports for the calling
+thread's current device (device 0 only when the runtime cannot report one, as
+on a single-GPU host), used only when that device is the target chip (target
+features such as `:xnack-` are ignored). On a multi-GPU host the cutoff therefore follows that thread's device; pin it
+with `HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES`. The `-f32=` artifact
+suffix records the value that was resolved. On a chip with a larger last-level cache behind L2,
 scores between the two sizes stay on chip unfused as well, so the L2 size is
 a lower bound and not a tuned threshold.
 A target that accelerates f32 lists it in `gemm-gemm-accel-types` and never
@@ -584,7 +587,7 @@ fusion switches.
 | `standalone-elementwise=<bool>` | `true`; `false` with `HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE=1` | Outlines a module that no anchor takes as an elementwise kernel. |
 | `int4-weights=<bool>` | on when rocMLIR autotuning is on | Takes packed-int4 weight dequantizes into the kernel. |
 | `attention=<bool>` | on, off with `HIPDNN_EP_ROCMLIR_NO_ATTENTION=1` | Merges gemm -> softmax -> gemm into one attention kernel. |
-| `attention-f32-min-score-bytes=<n>` | `HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES`, else the L2 cache size of device 0 when it is the target arch, else 0 | When `gemm-gemm-accel-types` lacks f32, f32 attention merges only when its score matrix is strictly larger than `n` bytes, and `n = 0` keeps it apart. An f32 listed there merges at any size, like f16. |
+| `attention-f32-min-score-bytes=<n>` | `HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES`, else the L2 cache size of the current HIP device when it is the target arch, else 0 | When `gemm-gemm-accel-types` lacks f32, f32 attention merges only when its score matrix is strictly larger than `n` bytes, and `n = 0` keeps it apart. An f32 listed there merges at any size, like f16. |
 
 ## Tests and tools
 

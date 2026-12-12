@@ -245,6 +245,13 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
     if (!target.empty() &&
         hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE"))
       target += "+no-standalone-ew";
+    // A static f32 attention is split into matmuls and a softmax in every
+    // rocMLIR session, with or without the attention merge, because the
+    // runtime kernel is fp16-only. Artifacts from before the split call that
+    // kernel for f32 and fail, so the split has its own marker, independent
+    // of the attention suffix below.
+    if (!target.empty())
+      target += "+mha-split";
     // Whether attention was fused, and above which f32 score size, is baked
     // into the kernels the same way. Artifacts from before the attention
     // merge carry neither suffix, like a NO_ATTENTION session.

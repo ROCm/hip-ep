@@ -123,13 +123,20 @@ is, including its split-K entries. A split-K candidate is timed with
 the zero fill of its output, as at inference.
 `HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE` adds a `+no-standalone-ew` suffix
 after that, because it changes which ops run as rocMLIR kernels
-(`gfx1151+autotune=quick+cu=20+no-standalone-ew`). A `+attention` suffix
-follows when attention merges (the default), as `+attention-f32=<bytes>` when
-f32 attention merges above that score size
-(`resolveRocMlirAttentionF32MinScoreBytes`). Whether and where attention was
-fused is baked into the code objects the same way.
-`HIPDNN_EP_ROCMLIR_NO_ATTENTION` drops the suffix, so artifacts built before
-the attention merge, which have unfused attention, match only such a session.
+(`gfx1151+autotune=quick+cu=20+no-standalone-ew`). A `+mha-split` suffix
+follows in every rocMLIR session: a static f32 `hip.multi_head_attention` is
+split into matmuls and a softmax whether or not attention merges, because the
+runtime kernel is fp16-only, so an artifact from before the split (which calls
+that kernel for f32 and fails) never matches. A `+attention` suffix then
+follows when attention merges (the default), as `+attention[-f32=<bytes>][-mha=<scores>]`:
+`-f32=` when f32 attention merges above that score size
+(`resolveRocMlirAttentionF32MinScoreBytes`), then `-mha=` with the f16
+prefill threshold (`HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES`). A zero
+value omits its part, so the default records `+attention` alone. Whether and
+where attention was fused is baked into the code objects the same way.
+`HIPDNN_EP_ROCMLIR_NO_ATTENTION` drops the `+attention` part but keeps
+`+mha-split`, so artifacts built before the attention merge, which have unfused
+attention, match only such a session.
 
 The model cache / EPContext identity is derived from the graph alone, so the EP
 refuses to load an artifact whose recorded value differs from the current one;

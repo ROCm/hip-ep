@@ -55,6 +55,37 @@ struct MultiHeadAttentionOpLowering
                << name << " must be rank-3 [B, S, hidden], got rank " << rank;
     }
 
+    // The runtime is told one element size, and its kernels read every float
+    // buffer as fp16. A key, value, bias, past, present or output buffer of
+    // another element type would be read at the wrong width and overrun, so
+    // each must match an f16 query. (f32 attention is split before this
+    // lowering; one that reaches it, such as a dynamic or packed one, could
+    // only fail in the runtime.)
+    Type queryElementType =
+        cast<MemRefType>(op.getQuery().getType()).getElementType();
+    if (!queryElementType.isF16())
+      return op.emitOpError("only f16 is supported by the runtime kernel, "
+                            "query has element type ")
+             << queryElementType;
+    std::array<std::pair<Value, StringRef>, 9> sameTypeOperands = {
+        {{op.getKey(), "key"},
+         {op.getValue(), "value"},
+         {op.getBias(), "bias"},
+         {op.getAttentionBias(), "attention_bias"},
+         {op.getPastKey(), "past_key"},
+         {op.getPastValue(), "past_value"},
+         {op.getOutput(), "output"},
+         {op.getPresentKey(), "present_key"},
+         {op.getPresentValue(), "present_value"}}};
+    for (auto [operand, name] : sameTypeOperands) {
+      if (!operand)
+        continue;
+      Type elementType = cast<MemRefType>(operand.getType()).getElementType();
+      if (elementType != queryElementType)
+        return op.emitOpError() << name << " has element type " << elementType
+                                << " but the query has " << queryElementType;
+    }
+
     Location loc = op.getLoc();
     ModuleOp module = op->getParentOfType<ModuleOp>();
     Type ptrType = getPtrType();
