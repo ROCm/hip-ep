@@ -312,7 +312,10 @@ The packed-weight kernels read the K-quants Q4_K, Q5_K and Q6_K with products
 of their own and every other format through one decoder of 32 values
 (`kquant_group_view.h`); MMQ takes every format but IQ1_M, and a K of 32-value
 blocks that is no whole number of its 256-value steps with its last step
-shifted back to end with the rows. An ADD_ID of an expert product's bias is
+shifted back to end with the rows. A dense product of few tiles over a long K is
+split over K: each part a sample of the launch, its sums in the MMQ scratch,
+added after in part order (the scratch sized for them too). An ADD_ID of an
+expert product's bias is
 converted to a gather and an add, which `KQuantMoeFusion.cpp` folds into the
 product; the fusions carry it from there. A projection read only in column
 ranges - a fused QKV or gate-up weight's parts, as views or a one-operand GLU's
@@ -342,15 +345,26 @@ should take to run (`hip.prefetch`; `HIPDNN_EP_PREFETCH_SCALE` scales the
 budgets, 0 turns them off); an attention in between passes the bytes its cache
 streams, and over 16 MB the prefetch is dropped.
 
-Two kernel choices follow the shape: the kernel of a `hip.token_major_gqa`
-call (the matrix-core kernel in one of its instantiations, or llama.cpp's
-tile kernel) and the tile width of an MMQ product. Each comes from a measured
-per-arch table embedded in `custom_kernels_<arch>`, resolved as GQA's and
-MatMulNBits' tables are - nearest measured point in weighted log2 space, a
-validator that skips configs the call cannot run, a compiled-in heuristic
-where the table has no usable point (`lib/Runtime/Kernels/hip/autotune/
-token_major_gqa` and `kquant_mmq`, whose READMEs describe the sweeps that
-measure a new shape or arch into the table).
+For a prompt, a `hip.kquant_swiglu_q8_1`'s gate and up projections are one MMQ
+pass where a tile divides their rows (`hip_kquant_mmq_glu_from_q8_1`, and for
+the routed experts' `hip_kquant_mmq_moe_glu`): a tile's first half of rows are
+the gate's, the second the same rows of up's, and the tile writes their GLU, so
+neither product is stored. The parts of `hip.kquant_matmul_q8_1_parts` share
+one packing of their activation and run as one MMQ launch. A projection's F32
+activation is quantized straight into MMQ's layout - for a format that reads
+the Q8_1 blocks' sums, as `hip_quantize_q8_1` quantizes it - unless K has
+values past its 256-value steps, which are packed from standard Q8_1 rows.
+
+Three kernel choices follow the shape: the kernel of a `hip.token_major_gqa`
+call (the matrix-core kernel in one of its instantiations, or llama.cpp's tile
+kernel), the tile width of an MMQ product, and the launch of an MMVQ (decode)
+product - the lanes an output column takes and the threads a workgroup holds.
+Each comes from a measured per-arch table embedded in `custom_kernels_<arch>`,
+resolved as GQA's and MatMulNBits' tables are - nearest measured point in
+weighted log2 space, a validator that skips configs the call cannot run, a
+compiled-in heuristic where the table has no usable point (`token_major_gqa`,
+`kquant_mmq` and `kquant_mmvq` under `lib/Runtime/Kernels/hip/autotune`, whose
+READMEs describe the sweeps that measure a new shape or arch into the table).
 | `hip.lightning_indexer` | a sparse attention's indexer scores of one stream: each key's weighted ReLU'd dot products with a token's query heads, plus the mask (WMMA for a prompt's f16 keys) |
 | `hip.select_top_k` | each row's k largest, in no order (GGML's TOP_K of more picks than one pass of `hip.top_k` takes), by a radix selection |
 | `hip.top_k_mask` | the mask of the cells a sparse attention's picks keep - picks or picks of blocks, those of a score of minus infinity dropped, extra cells - minus infinity elsewhere |

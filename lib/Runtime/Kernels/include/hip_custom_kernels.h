@@ -5242,6 +5242,15 @@ HIP_KERNEL_API int hip_kquant_mmq_moe_matmul_configured(
     const void *packed_weights, float *output, int64_t token_count,
     int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
     int format_id, int tile_width);
+/* The gated routed product act(gate) * up (`activation` a hip_kquant_glu_t)
+ * in one MMQ pass over each expert's gate and up matrices (N rows each, one
+ * format) after _prepare, into output [T, S, N]: K whole 256-value steps and
+ * a tile dividing the rows, else -1 (nothing run). */
+HIP_KERNEL_API int hip_kquant_mmq_moe_glu(
+    void *stream, const void *workspace, const void *gate_weights,
+    const void *up_weights, float *output, int64_t token_count,
+    int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
+    int format_id, int activation);
 
 /* projected [T, S, N], plus each route's expert's `bias` row [E, N] when not
  * null, times route_weights [T, S], added in route order; then `addend` and
@@ -5324,23 +5333,27 @@ HIP_KERNEL_API int hip_kquant_matmul(
  * a multiple of 32 (a last part of 256 values run as a step shifted back
  * into the rows). MMQ-layout activations hold a row in whole 128-value
  * blocks and need HIP_KQUANT_MMQ_PADDING_BYTES of addressable padding past
- * the last input tile (a tile of 128 rows of four Q8_1 blocks):
- * hip_kquant_mmq_scratch_bytes of them for `rows` rows of K (0 on overflow),
- * the size of an `mmq_scratch` below. hip_kquant_mmq_f32's F32 activations
- * need HIP_KQUANT_MMQ_F32_ALIGNMENT alignment. */
+ * the last input tile (a tile of 128 rows of four Q8_1 blocks). An
+ * `mmq_scratch` (or hip_kquant_mmq_f32's `q8_scratch`) below holds them and,
+ * past them, the partial sums of a product of few tiles split over a long K:
+ * hip_kquant_mmq_scratch_bytes for `rows` rows of K by N rows of the format
+ * (0 on overflow). hip_kquant_mmq_f32's F32 activations need
+ * HIP_KQUANT_MMQ_F32_ALIGNMENT alignment. */
 #define HIP_KQUANT_MMQ_PADDING_BYTES (128 * 4 * 36)
 #define HIP_KQUANT_MMQ_F32_ALIGNMENT 16
-HIP_KERNEL_API size_t hip_kquant_mmq_scratch_bytes(int64_t rows, int64_t K);
+HIP_KERNEL_API size_t hip_kquant_mmq_scratch_bytes(int64_t rows, int64_t N,
+                                                   int64_t K, int format_id);
 
 HIP_KERNEL_API int hip_kquant_mmq_is_supported(int64_t M, int64_t N, int64_t K,
                                                int64_t batch_count,
                                                int format_id);
 
 /* Whether the product must start from standard Q8_1 blocks
- * (hip_kquant_mmq_from_q8_1): the format reads their sums, or K has values
- * past its whole 256-value steps; otherwise F32 activations may be quantized
- * straight into the MMQ layout. hip_kquant_mmq_packed_q8_1 runs only where
- * K is whole steps. */
+ * (hip_kquant_mmq_from_q8_1): K has values past its whole 256-value steps;
+ * otherwise F32 activations may be quantized straight into the MMQ layout
+ * (hip_kquant_mmq_f32: as hip_quantize_q8_1 quantizes them for a format that
+ * reads the blocks' sums). hip_kquant_mmq_packed_q8_1 runs only where K is
+ * whole steps. */
 HIP_KERNEL_API int hip_kquant_mmq_reads_q8_1(int64_t K, int format_id);
 
 HIP_KERNEL_API int hip_kquant_mmq_packed_q8_1(void *stream,
@@ -5359,6 +5372,28 @@ HIP_KERNEL_API int hip_kquant_mmq_from_q8_1(
     void *stream, const void *quantized_activation, void *mmq_scratch,
     const void *packed_weights, float *output, int64_t M, int64_t N, int64_t K,
     int64_t batch_count, int format_id);
+
+/* A gated product act(gate) * up (`activation` a hip_kquant_glu_t) in one
+ * MMQ pass over both weight matrices (N rows each, one format), from
+ * standard Q8_1 rows packed into `mmq_scratch`. Supported where K is whole
+ * 256-value steps and a tile divides the rows. */
+HIP_KERNEL_API int hip_kquant_mmq_glu_is_supported(int64_t M, int64_t N,
+                                                   int64_t K,
+                                                   int64_t batch_count,
+                                                   int format_id);
+HIP_KERNEL_API int hip_kquant_mmq_glu_from_q8_1(
+    void *stream, const void *quantized_activation, void *mmq_scratch,
+    const void *gate_weights, const void *up_weights, float *output, int64_t M,
+    int64_t N, int64_t K, int64_t batch_count, int format_id, int activation);
+
+/* Up to four products of one standard-Q8_1 activation (one format, K whole
+ * 256-value steps, one sample) packed once for every part's MMQ, part p
+ * `Ns[p]` rows of `weights[p]` into `outputs[p]`. -1 when a part is not
+ * MMQ's: the caller runs them one by one. */
+HIP_KERNEL_API int hip_kquant_mmq_parts_from_q8_1(
+    void *stream, const void *quantized_activation, void *mmq_scratch,
+    const void *const *weights, float *const *outputs, const int64_t *Ns,
+    int parts, int64_t M, int64_t K, int format_id);
 
 HIP_KERNEL_API int hip_kquant_mmq_f32(void *stream, const float *activation,
                                       void *q8_scratch,
