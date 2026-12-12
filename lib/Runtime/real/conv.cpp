@@ -95,25 +95,26 @@ int wrap_conv(RuntimeState *state, int32_t op_state_slot, const void *input,
       state);
 
   if (!state || !input || !weights || !output) {
-    fprintf(stderr, "[REAL] wrap_conv: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_conv: null argument\n");
     return -1;
   }
   if (spatial_rank < 1 || spatial_rank > 3) {
-    fprintf(stderr, "[REAL] wrap_conv: unsupported spatial_rank %lld\n",
+    fprintf(stderr, "error: [REAL] wrap_conv: unsupported spatial_rank %lld\n",
             (long long)spatial_rank);
     return -1;
   }
   if (group < 1 || Cin % group != 0 || Cout % group != 0) {
-    fprintf(stderr,
-            "[REAL] wrap_conv: group %lld does not divide Cin %lld / Cout "
-            "%lld\n",
-            (long long)group, (long long)Cin, (long long)Cout);
+    fprintf(
+        stderr,
+        "error: [REAL] wrap_conv: group %lld does not divide Cin %lld / Cout "
+        "%lld\n",
+        (long long)group, (long long)Cin, (long long)Cout);
     return -1;
   }
 
   int hip_dtype = hipdnn_ep_to_hip_dtype(data_type);
   if (hip_dtype < 0) {
-    fprintf(stderr, "[REAL] wrap_conv: unsupported data_type %lld\n",
+    fprintf(stderr, "error: [REAL] wrap_conv: unsupported data_type %lld\n",
             (long long)data_type);
     return -1;
   }
@@ -141,7 +142,7 @@ int wrap_conv(RuntimeState *state, int32_t op_state_slot, const void *input,
                     out0, out1, out2, k0, k1, k2, s0, s1, s2, p0, p1, p2, dil0,
                     dil1, dil2, group);
   if (rc != 0) {
-    fprintf(stderr, "[REAL] wrap_conv: kernel launch failed (%d)\n", rc);
+    fprintf(stderr, "error: [REAL] wrap_conv: kernel launch failed (%d)\n", rc);
     return -1;
   }
 

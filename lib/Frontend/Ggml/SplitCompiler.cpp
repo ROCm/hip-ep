@@ -39,6 +39,7 @@
 #include "mlir/Parser/Parser.h"
 #include "mlir/Pass/PassManager.h"
 
+#include "llvm/ADT/Sequence.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/JSON.h"
 
@@ -426,7 +427,7 @@ int64_t viewBound(const capture::SplitDescription &description, int32_t t,
       static_cast<int64_t>(storage.nb[3]) * storage.ne[3] -
       static_cast<int64_t>(x.viewOffs) -
       hip::ggml::typeLayout(x.type).value_or(hip::ggml::TypeLayout{}).typeSize;
-  for (int e = 0; e < 4; ++e)
+  for (int e : llvm::seq<int>(4))
     if (e != d)
       room -= (x.ne[e] - 1) * static_cast<int64_t>(x.nb[e]);
   if (x.nb[d] == 0 || room < 0)
@@ -454,13 +455,13 @@ bool isCandidate(const capture::SplitDescription &description,
   // the request makes it.
   if (from.op != "NONE" && !from.weight) {
     int64_t bytes = static_cast<int64_t>(x.nb[0]);
-    for (int e = 0; e < 4; ++e)
+    for (int e : llvm::seq<int>(4))
       bytes += (x.ne[e] - 1) * static_cast<int64_t>(x.nb[e]);
     int64_t fromBytes = static_cast<int64_t>(from.nb[0]);
-    for (int e = 0; e < 4; ++e)
+    for (int e : llvm::seq<int>(4))
       fromBytes += (from.ne[e] - 1) * static_cast<int64_t>(from.nb[e]);
     int64_t varying = 0;
-    for (int e = 0; e < 4; ++e)
+    for (int e : llvm::seq<int>(4))
       varying += x.ne[e] != 1;
     if (varying == 1 && x.ne[d] > 1 && x.nb[d] == from.nb[0] &&
         x.ne[d] < from.ne[0] &&
@@ -469,7 +470,7 @@ bool isCandidate(const capture::SplitDescription &description,
     // Or the first steps of a dimension it has room for more of (the step's
     // states a gated delta rule keeps, after its rows): as many as the
     // request makes, its outermost.
-    for (int e = d + 1; e < 4; ++e)
+    for (int e : llvm::seq<int>(d + 1, 4))
       if (x.ne[e] != 1)
         return false;
     return x.ne[d] > 1 && viewBound(description, t, d) > x.ne[d];
@@ -589,7 +590,7 @@ capture::SymbolSpec deriveSymbols(const capture::SplitDescription &description,
       // A tail moves its start with its length: at most all of its source.
       int64_t bytes = static_cast<int64_t>(viewed.nb[0]);
       int64_t fromBytes = static_cast<int64_t>(from.nb[0]);
-      for (int e = 0; e < 4; ++e) {
+      for (int e : llvm::seq<int>(4)) {
         bytes += (viewed.ne[e] - 1) * static_cast<int64_t>(viewed.nb[e]);
         fromBytes += (from.ne[e] - 1) * static_cast<int64_t>(from.nb[e]);
       }
