@@ -16,7 +16,6 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/DialectRegistry.h"
 #include "mlir/IR/Verifier.h"
-#include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
 #include "llvm/Support/raw_ostream.h"
@@ -883,14 +882,14 @@ mlir::ModuleOp emitModule(mlir::MLIRContext &context,
 
     if (const auto merged = rowWrites.storageOfWrite.find(outputId);
         merged != rowWrites.storageOfWrite.end()) {
-    if (inert.count(outputId) != 0) {
-      const int64_t storageId = valueDescriptors.at(outputId)->storageId;
-      storageRoots.emplace(outputId, storageId);
-      // A write of nothing leaves its state what it was.
-      if (node.writeSlot && mutableStorage.count(storageId))
-        stateOfWrite.emplace(outputId, currentState.at(storageId));
-      continue;
-    }
+      if (inert.count(outputId) != 0) {
+        const int64_t storageId = valueDescriptors.at(outputId)->storageId;
+        storageRoots.emplace(outputId, storageId);
+        // A write of nothing leaves its state what it was.
+        if (node.writeSlot && mutableStorage.count(storageId))
+          stateOfWrite.emplace(outputId, currentState.at(storageId));
+        continue;
+      }
 
       const int64_t storageId = merged->second;
       storageRoots.emplace(outputId, storageId);
