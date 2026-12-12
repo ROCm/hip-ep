@@ -5,6 +5,7 @@
 // RUN: hip-mlir-opt %t/add-rms-q8.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=ADD-RMS
 // RUN: hip-mlir-opt %t/post-norm-add-rms-q8.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=POST-NORM
 // RUN: hip-mlir-opt %t/projection-parts.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=PARTS-MERGED
+// RUN: hip-mlir-opt %t/row-program.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=ROW-PROGRAM
 // RUN: hip-mlir-opt %t/packed-swiglu.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=PACKED-SWIGLU
 // RUN: hip-mlir-opt %t/packed-swiglu-q8.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=SWIGLU-Q8
 // RUN: hip-mlir-opt %t/packed-swiglu-mixed.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=SWIGLU-MIXED
@@ -119,6 +120,42 @@ func.func @projection_parts(
   %o = hip.kquant_matmul_q8_1(%ctx) ins(%q8, %wo : tensor<1x1x4x288xui8>, tensor<26880xui8>)
     outs(%e3 : tensor<1x1x4x128xf32>) {K = 256 : i64, N = 128 : i64, format = "q6_k"} : tensor<1x1x4x128xf32>
   return %q, %k, %v, %o : tensor<1x1x4x256xf32>, tensor<1x1x4x128xf32>, tensor<1x1x4x128xf32>, tensor<1x1x4x128xf32>
+}
+
+// A sandwich norm's chain between projections - two post-norms, their sum,
+// its norm, the residual add, a layer scale and the next norm's Q8_1 - one
+// row program: the scaled residual and the Q8_1 rows its outputs.
+// ROW-PROGRAM-LABEL: func.func @row_program(
+// ROW-PROGRAM: %[[P:.*]]:2 = hip.row_program(%{{.*}}) ins(%arg1, %arg2, %arg6
+// ROW-PROGRAM-SAME: vectors(
+// ROW-PROGRAM-SAME: outs(
+// ROW-PROGRAM-SAME: K = 256 : i64
+// ROW-PROGRAM-NOT: hip.rms_norm
+// ROW-PROGRAM-NOT: hip.add
+// ROW-PROGRAM-NOT: hip.mul
+// ROW-PROGRAM: return %[[P]]#{{[01]}}, %[[P]]#{{[01]}}
+
+//--- row-program.mlir
+func.func @row_program(
+    %ctx: !hip.context, %a: tensor<1x1x2x256xf32>, %b: tensor<1x1x2x256xf32>,
+    %w1: tensor<256xf32>, %w2: tensor<256xf32>, %w3: tensor<256xf32>,
+    %resid: tensor<1x1x2x256xf32>, %scale: tensor<1x1x1x1xf32>,
+    %w4: tensor<256xf32>) -> (tensor<1x1x2x256xf32>, tensor<1x1x2x288xui8>) {
+  %e0 = tensor.empty() : tensor<1x1x2x256xf32>
+  %n0 = hip.rms_norm(%ctx) ins(%a, %w1 : tensor<1x1x2x256xf32>, tensor<256xf32>) outs(%e0 : tensor<1x1x2x256xf32>) {axis = -1 : i64, epsilon = 1.0e-06 : f32, stash_type = 1 : i64} : tensor<1x1x2x256xf32>
+  %e1 = tensor.empty() : tensor<1x1x2x256xf32>
+  %n1 = hip.rms_norm(%ctx) ins(%b, %w2 : tensor<1x1x2x256xf32>, tensor<256xf32>) outs(%e1 : tensor<1x1x2x256xf32>) {axis = -1 : i64, epsilon = 1.0e-06 : f32, stash_type = 1 : i64} : tensor<1x1x2x256xf32>
+  %e2 = tensor.empty() : tensor<1x1x2x256xf32>
+  %s = hip.add(%ctx) ins(%n0, %n1 : tensor<1x1x2x256xf32>, tensor<1x1x2x256xf32>) outs(%e2 : tensor<1x1x2x256xf32>) -> tensor<1x1x2x256xf32>
+  %e3 = tensor.empty() : tensor<1x1x2x256xf32>
+  %n2 = hip.rms_norm(%ctx) ins(%s, %w3 : tensor<1x1x2x256xf32>, tensor<256xf32>) outs(%e3 : tensor<1x1x2x256xf32>) {axis = -1 : i64, epsilon = 1.0e-06 : f32, stash_type = 1 : i64} : tensor<1x1x2x256xf32>
+  %e4 = tensor.empty() : tensor<1x1x2x256xf32>
+  %r = hip.add(%ctx) ins(%n2, %resid : tensor<1x1x2x256xf32>, tensor<1x1x2x256xf32>) outs(%e4 : tensor<1x1x2x256xf32>) -> tensor<1x1x2x256xf32>
+  %e5 = tensor.empty() : tensor<1x1x2x256xf32>
+  %m = hip.mul(%ctx) ins(%r, %scale : tensor<1x1x2x256xf32>, tensor<1x1x1x1xf32>) outs(%e5 : tensor<1x1x2x256xf32>) -> tensor<1x1x2x256xf32>
+  %e6 = tensor.empty() : tensor<1x1x2x288xui8>
+  %q = hip.rms_norm_q8_1(%ctx) ins(%m, %w4 : tensor<1x1x2x256xf32>, tensor<256xf32>) outs(%e6 : tensor<1x1x2x288xui8>) {K = 256 : i64, epsilon = 1.0e-06 : f32, group_width = 256 : i64} : tensor<1x1x2x288xui8>
+  return %m, %q : tensor<1x1x2x256xf32>, tensor<1x1x2x288xui8>
 }
 
 // PACKED-SWIGLU-LABEL: func.func @packed_swiglu(

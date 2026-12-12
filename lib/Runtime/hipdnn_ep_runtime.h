@@ -402,6 +402,12 @@ int hipdnn_ep_state_ensure_qlpnormalization_scratch(RuntimeState *state,
 // as conv_scratch; lazily allocated on first call, freed in cleanup.
 void *hipdnn_ep_state_get_qsigmoid_scratch(RuntimeState *state);
 
+// Reads `bytes` of `data` on a side stream after the work the state's stream
+// has so far, nothing waiting on it: weights a later projection reads land in
+// the last-level cache while the work in between leaves the memory idle.
+int hipdnn_ep_state_prefetch(RuntimeState *state, const void *data,
+                             size_t bytes);
+
 // At least `count` zero counters for the K-quant products that quantize
 // their own outputs (hip_kquant_*_q8out), which leave them zero; null on
 // failure. Grows, never shrinks; freed in cleanup.
@@ -2223,6 +2229,23 @@ int wrap_quantize_q8_1(RuntimeState *state, const float *activation,
                        int64_t batch_count, float input_scale,
                        int64_t input_activation, const float *gate,
                        int64_t gate_activation);
+
+// hip.row_program (hip_custom_kernels.h, hip_row_program): the rows', the
+// vectors' and the outputs' pointers as arrays, `instructions` instructions
+// of 4 int32 at `code`, on `rows_count` rows of K values.
+int wrap_row_program(RuntimeState *state, const float *const *rows,
+                     const float *const *vectors, void *const *outputs,
+                     const int32_t *code, int64_t row_inputs,
+                     int64_t vector_count, int64_t output_count,
+                     int64_t instructions, int64_t registers,
+                     int64_t rows_count, int64_t K);
+
+// hip.prefetch: `bytes` of `data` (at most `limit`) read on a side stream
+// into the last-level cache (hipdnn_ep_state_prefetch), unless the work it
+// overlaps streams `competing_bytes` more than the cache holds or the
+// projection's activation has more than a decode step's few `rows`.
+int wrap_prefetch(RuntimeState *state, const void *data, int64_t bytes,
+                  int64_t limit, int64_t competing_bytes, int64_t rows);
 
 // hip.quantize_q8_1_row_scaled: `rows` rows [K], each divided by its divisor
 // (hip_custom_kernels.h, hip_quantize_q8_1_row_scaled) into Q8_1, and the

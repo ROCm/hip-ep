@@ -18,8 +18,10 @@ add_library(GgmlToHip STATIC
   ProjectionMerging.cpp
   QuantizePrologueFusion.cpp
   RmsNormScaleFusion.cpp
+  RowProgramFusion.cpp
   SparseAttentionConversion.cpp
-  MoeRoutingFusion.cpp)
+  MoeRoutingFusion.cpp
+  WeightPrefetch.cpp)
 add_dependencies(GgmlToHip
   GgmlToHipPassIncGen
   HipDialectIncGen
@@ -33,6 +35,7 @@ target_link_libraries(GgmlToHip PUBLIC
   MLIRBufferizationDialect
   MLIRFuncDialect
   MLIRIR
+  MLIRMemRefDialect
   MLIRPass
   MLIRSCFDialect
   MLIRSupport
