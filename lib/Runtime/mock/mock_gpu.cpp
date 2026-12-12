@@ -110,6 +110,11 @@ extern "C" hipError_t hipEventSynchronize(hipEvent_t event) {
   return hipSuccess;
 }
 
+extern "C" hipError_t hipEventQuery(hipEvent_t event) {
+  (void)event;
+  return hipSuccess;
+}
+
 extern "C" hipError_t hipEventElapsedTime(float *ms, hipEvent_t start,
                                           hipEvent_t stop) {
   (void)start;
