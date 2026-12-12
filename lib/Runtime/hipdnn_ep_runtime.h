@@ -1765,6 +1765,19 @@ int wrap_hyper_connection_pre_mix(
     int64_t stream_num_elements, int64_t branches, int64_t hidden,
     int64_t feature_gate, int64_t gate_sigmoid, int64_t element_size_bytes,
     float reduction_scale, void *a_quant, void *a_scale);
+// hip.hyper_connection_up_pre_mix (fp16): wrap_swish into silu_out,
+// wrap_matmul_nbits into gate, then wrap_hyper_connection_pre_mix with a
+// feature gate. Up to 4 rows with symmetric int4 weights run as one kernel
+// and leave silu_out and gate unwritten. data_type is wrap_swish's.
+int wrap_hyper_connection_up_pre_mix(
+    RuntimeState *state, int op_state_slot, void *x, void *weights,
+    void *scales, void *zero_points, void *bias, void *streams, void *silu_out,
+    void *gate, void *output, void *a_quant, void *a_scale, int64_t M,
+    int64_t batch_count, int64_t K, int64_t N, int64_t bits, int64_t block_size,
+    int64_t zp_elem_size, int64_t scale_elem_size, int64_t data_type,
+    double silu_alpha, double silu_scale, int64_t stream_num_elements,
+    int64_t branches, int64_t hidden, int64_t gate_sigmoid,
+    float reduction_scale);
 
 // com.microsoft HyperConnectionPostMix. stream_mix may be null (identity).
 int wrap_hyper_connection_post_mix(RuntimeState *state, void *streams,

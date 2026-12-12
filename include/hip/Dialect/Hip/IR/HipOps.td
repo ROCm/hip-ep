@@ -1914,6 +1914,99 @@ def Hip_HyperConnectionPreMixOp :
   }];
 }
 
+def Hip_HyperConnectionUpPreMixOp : Hip_DpsOp_AutoReify<
+    "hyper_connection_up_pre_mix", [AttrSizedOperandSegments,
+                                    OpStateOpInterface]> {
+  let summary = "hip.swish -> hip.matmul_nbits -> hip.hyper_connection_pre_mix";
+  let description = [{
+    The hyper-connection up projection and pre-mix, fused by
+    hip-fusion-transform:
+
+      silu_out = swish(x) with `silu_alpha` and `silu_scale` (hip.swish's
+                 alpha and input_scale)
+      gate     = matmul_nbits(silu_out, B, scales, zero_points, bias)
+      output   = hyper_connection_pre_mix(streams, gate) with a feature gate
+                 and flattened streams
+
+    with each step rounding as the op it replaces. The attributes are those
+    of the three ops. fp16 only.
+
+    `silu_out` and `gate` are the destinations of the two intermediates. Up
+    to 4 rows (decode or a speculative verify call) with symmetric int4
+    weights run as one kernel and leave them unwritten; other shapes run the
+    three ops in turn through them.
+
+    Optional quantized copy of `output` (0 or 2 buffers in `quant_outputs`),
+    with the layout and contract of hip.hyper_connection_pre_mix's.
+
+    Example:
+    ```mlir
+    hip.hyper_connection_up_pre_mix(%ctx)
+        ins(%x, %B, %scales, %streams : memref<1x1x320xf16, 1>,
+            memref<10240x10x16xui8, 1>, memref<10240x10xf16, 1>,
+            memref<1x1x10240xf16, 1>)
+        outs(%silu, %gate, %out : memref<1x1x320xf16, 1>,
+             memref<1x1x10240xf16, 1>, memref<1x1x2560xf16, 1>)
+        {K = 320, N = 10240, bits = 4, block_size = 32, accuracy_level = 4,
+         zp_elem_size = 0, silu_scale = 2.0 : f64, branches = 4,
+         hidden = 2560, reduction_scale = 2.500000e-01 : f32,
+         gate_sigmoid = 1}
+    ```
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$x,
+    Hip_TensorOrMemRef:$B,
+    Hip_TensorOrMemRef:$scales,
+    Optional<Hip_TensorOrMemRef>:$zero_points,
+    Optional<Hip_TensorOrMemRef>:$bias,
+    Hip_TensorOrMemRef:$streams,
+    Hip_TensorOrMemRef:$silu_out,
+    Hip_TensorOrMemRef:$gate,
+    Hip_TensorOrMemRef:$output,
+    // Optional quantized output: [] or [a_quant, a_scale]
+    Variadic<Hip_TensorOrMemRef>:$quant_outputs,
+    I64Attr:$K,
+    I64Attr:$N,
+    I64Attr:$bits,
+    I64Attr:$block_size,
+    I64Attr:$accuracy_level,
+    I64Attr:$zp_elem_size,
+    DefaultValuedAttr<I64Attr, "2">:$scale_elem_size,
+    DefaultValuedAttr<F64Attr, "1.0">:$silu_alpha,
+    DefaultValuedAttr<F64Attr, "1.0">:$silu_scale,
+    I64Attr:$branches,
+    I64Attr:$hidden,
+    F32Attr:$reduction_scale,
+    DefaultValuedAttr<I64Attr, "0">:$gate_sigmoid,
+    DefaultValuedAttr<I64Attr, "0">:$quant_block_size
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $x `,` $B `,` $scales `,` $streams `:`
+        type($x) `,` type($B) `,` type($scales) `,` type($streams) `)`
+    (`zero_points` `(` $zero_points^ `:` type($zero_points) `)`)?
+    (`bias` `(` $bias^ `:` type($bias) `)`)?
+    `outs` `(` $silu_out `,` $gate `,` $output `:`
+        type($silu_out) `,` type($gate) `,` type($output) `)`
+    (`quant_outs` `(` $quant_outputs^ `:` type($quant_outputs) `)`)?
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+
+  // OpStateOpInterface: the matmul_nbits state of the unfused path.
+  let extraClassDeclaration = [{
+    ::mlir::Value generateOpStateInit(::mlir::OpBuilder &builder,
+                                      ::mlir::Location loc,
+                                      ::mlir::Value statePtr, int32_t slot) {
+      return ::mlir::hip::emitOpStateConstruct(
+          builder, loc, statePtr, slot,
+          "hipdnn_ep_op_state_construct_matmul_nbits", {});
+    }
+  }];
+}
+
 def Hip_HyperConnectionPostMixOp :
     Hip_DpsOp_AutoReifyInfer<"hyper_connection_post_mix"> {
   let summary = "com.microsoft HyperConnectionPostMix";
