@@ -75,10 +75,12 @@ int wrap_cumsum(RuntimeState *state, void *x, void *axis, void *y,
 
   // ONNX CumSum-14: axis is a 0-D scalar (single element) of int32 or
   // int64. The MLIR pipeline doesn't fold this constant for us, so we
-  // synchronously D2H-read it. This adds one stall per CumSum call --
-  // acceptable because the op typically occurs once or twice per graph.
+  // synchronously D2H-read it. That drains the stream, so skip it when the
+  // rank leaves only one valid axis (rank 1: axis 0 or -1).
   int64_t axis_value = 0;
-  if (axis_dtype == HIPDNN_EP_DATATYPE_INT32) {
+  if (data_rank == 1) {
+    axis_value = 0;
+  } else if (axis_dtype == HIPDNN_EP_DATATYPE_INT32) {
     int32_t a32 = 0;
     hipError_t err = hipMemcpyAsync(&a32, axis, sizeof(int32_t),
                                     hipMemcpyDeviceToHost, hip_stream);

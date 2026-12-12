@@ -3246,9 +3246,11 @@ struct RmsNormConverter final : public OpConversionPattern<RmsNormOp> {
     auto resultTy = dyn_cast<RankedTensorType>(op.getResult(0).getType());
     if (!resultTy || !resultTy.hasStaticShape())
       return rewriter.notifyMatchFailure(op, "expected a static ranked tensor");
-    if (adaptor.getInput().getType() != resultTy)
-      return rewriter.notifyMatchFailure(op,
-                                         "RMS input/result types must match");
+    if (adaptor.getInput().getType() != resultTy ||
+        getElementTypeOrSelf(adaptor.getScale().getType()) !=
+            resultTy.getElementType())
+      return rewriter.notifyMatchFailure(
+          op, "RMS input/scale/result element types must match");
     FailureOr<Value> y =
         emitRmsNorm(adaptor.getInput(), adaptor.getScale(), op.getAxis(),
                     op.getEpsilon().convertToFloat(), op.getStashType() != 0,

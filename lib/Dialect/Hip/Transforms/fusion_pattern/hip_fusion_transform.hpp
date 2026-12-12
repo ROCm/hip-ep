@@ -34,7 +34,9 @@
 #include "fusion_utils.hpp"
 #include "geglu_fusion.hpp"
 #include "gelu_fusion.hpp"
+#include "linear_attention_cast_fold.hpp"
 #include "linear_attention_group_fold.hpp"
+#include "matmul_group.hpp"
 #include "matmul_nbits_group.hpp"
 #include "patch_embed_conv_to_gemm.hpp"
 #include "scaled_masked_softmax_fusion.hpp"
@@ -332,7 +334,9 @@ isHipL2EquivalentRmsNorm(mlir::PatternRewriter &, mlir::PDLResultList &,
 
   auto inputType =
       mlir::dyn_cast<mlir::RankedTensorType>(rms.getInput().getType());
-  if (!inputType || inputType.getRank() == 0)
+  if (!inputType || inputType.getRank() == 0 ||
+      inputType.getElementType() !=
+          mlir::getElementTypeOrSelf(rms.getOutput().getType()))
     return mlir::failure();
   int64_t rank = inputType.getRank();
 
@@ -863,8 +867,10 @@ constexpr unsigned kGeluFusionBenefit = 2;
 /// divide.
 constexpr unsigned kBatchNormFusionBenefit = 2;
 
-/// The only pattern rooted at `hip.linear_attention`.
+/// Patterns rooted at `hip.linear_attention` rewrite disjoint operands and
+/// compose in either order.
 constexpr unsigned kLinearAttentionGroupFoldBenefit = 1;
+constexpr unsigned kLinearAttentionCastFoldBenefit = 1;
 
 /// The only pattern rooted at `hip.miopen.softmax`.
 constexpr unsigned kScaledMaskedSoftmaxFusionBenefit = 1;
@@ -894,6 +900,8 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
                                  mlir::PatternBenefit(kBatchNormFusionBenefit));
   populateLinearAttentionGroupFoldPattern(
       patterns, mlir::PatternBenefit(kLinearAttentionGroupFoldBenefit));
+  populateLinearAttentionCastFoldPattern(
+      patterns, mlir::PatternBenefit(kLinearAttentionCastFoldBenefit));
   populateScaledMaskedSoftmaxFusionPattern(
       patterns, mlir::PatternBenefit(kScaledMaskedSoftmaxFusionBenefit));
 
@@ -919,11 +927,18 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
   // per function.
   mlir::FrozenRewritePatternSet frozen(std::move(patterns));
 
+  // Grouping hip.matmul siblings would hide them from the patterns above, so
+  // it runs once they have settled.
+  mlir::RewritePatternSet latePatterns(ctx);
+  populateMatmulGroupPattern(latePatterns, mlir::PatternBenefit(1));
+  mlir::FrozenRewritePatternSet frozenLate(std::move(latePatterns));
+
   mlir::LogicalResult result = mlir::success();
   module.walk([&](mlir::func::FuncOp funcOp) {
     if (funcOp.isDeclaration())
       return;
-    if (mlir::failed(mlir::applyPatternsGreedily(funcOp, frozen)))
+    if (mlir::failed(mlir::applyPatternsGreedily(funcOp, frozen)) ||
+        mlir::failed(mlir::applyPatternsGreedily(funcOp, frozenLate)))
       result = mlir::failure();
   });
   return result;

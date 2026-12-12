@@ -65,10 +65,12 @@ inline constexpr const char *kWrapConcat = "wrap_concat";
 inline constexpr const char *kWrapConv = "wrap_conv";
 inline constexpr const char *kWrapConvTranspose = "wrap_conv_transpose";
 inline constexpr const char *kWrapHipblasltMatmul = "wrap_hipblasLtMatmul";
+inline constexpr const char *kWrapMatmulGroup = "wrap_matmul_group";
 inline constexpr const char *kWrapMatmulI32 = "wrap_matmul_i32";
 inline constexpr const char *kWrapRocMlir = "wrap_rocmlir";
 inline constexpr const char *kWrapRocMlirPrefill = "wrap_rocmlir_prefill";
 inline constexpr const char *kWrapRmsNorm = "wrap_rms_norm";
+inline constexpr const char *kWrapRmsNormMixed = "wrap_rms_norm_mixed";
 inline constexpr const char *kWrapSkipSimplifiedLayerNorm =
     "wrap_skip_simplified_layer_norm";
 inline constexpr const char *kWrapSkipSimplifiedLayerNormMixed =
@@ -82,6 +84,8 @@ inline constexpr const char *kWrapBatchNormalization =
     "wrap_batch_normalization";
 inline constexpr const char *kWrapGroupNorm = "wrap_group_norm";
 inline constexpr const char *kWrapGatedRmsNorm = "wrap_gated_rms_norm";
+inline constexpr const char *kWrapGatedRmsNormMixed =
+    "wrap_gated_rms_norm_mixed";
 inline constexpr const char *kWrapEngramGate = "wrap_engram_gate";
 inline constexpr const char *kWrapHyperConnectionPreMix =
     "wrap_hyper_connection_pre_mix";
@@ -153,6 +157,10 @@ inline constexpr const char *kWrapQuantizeLinear = "wrap_quantize_linear";
 inline constexpr const char *kWrapDequantizeLinear = "wrap_dequantize_linear";
 inline constexpr const char *kWrapGemm = "wrap_gemm";
 inline constexpr const char *kWrapLinearAttention = "wrap_linear_attention";
+inline constexpr const char *kWrapLinearAttentionMixed =
+    "wrap_linear_attention_mixed";
+inline constexpr const char *kWrapLinearAttentionGated =
+    "wrap_linear_attention_gated";
 inline constexpr const char *kWrapGatedDeltaNet = "wrap_gated_delta_net";
 inline constexpr const char *kWrapQuantizeQ8_1 = "wrap_quantize_q8_1";
 inline constexpr const char *kWrapSkipRmsNormQ8_1 = "wrap_skip_rms_norm_q8_1";

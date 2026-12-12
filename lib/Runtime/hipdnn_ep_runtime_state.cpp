@@ -555,6 +555,12 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->paged_attention_info_device = nullptr;
   state->gqa_fp32_adapter_scratch = nullptr;
   state->gqa_fp32_adapter_scratch_size = 0;
+  state->la_mixed_scratch = nullptr;
+  state->la_mixed_scratch_size = 0;
+  state->la_gate_scratch = nullptr;
+  state->la_gate_scratch_size = 0;
+  state->dense_group_scratch = nullptr;
+  state->dense_group_scratch_size = 0;
   state->kv_seqlens = nullptr;
   state->kv_seqlens_cap = 0;
   state->zp_unpack_cache = nullptr;
@@ -562,9 +568,13 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->gqa_autotune_policy = nullptr;
   state->provider_options = nullptr;
   state->device_error_flag = nullptr;
+  state->host_error_flag = nullptr;
   state->seqlens_k_cached_valid = false;
   state->seqlens_k_cached_val = 0;
   state->seqlens_k_cached_ptr = nullptr;
+  state->seqlens_k_hint_valid = false;
+  state->seqlens_k_hint_advanced = false;
+  state->seqlens_k_hint = 0;
   state->sai_past_len_cached_valid = false;
   state->sai_past_len_cached_val = 0;
   state->sai_past_len_cached_ptr = nullptr;
@@ -614,9 +624,11 @@ static int initialize_state_handles(RuntimeState **out_state) {
 
   // Allocate device-side error flag used by kernels for runtime error
   // propagation (e.g., Range delta==0).
-  if (hipMalloc((void **)&state->device_error_flag, sizeof(int)) !=
+  if (hipHostMalloc((void **)&state->host_error_flag, sizeof(int),
+                    hipHostMallocMapped | hipHostMallocCoherent) !=
       hipSuccess) {
     fprintf(stderr, "Failed to allocate device error flag\n");
+    state->host_error_flag = nullptr;
     if (state->hipblas_handle)
       hipblasLtDestroy(state->hipblas_handle);
     if (state->stream)
@@ -624,10 +636,12 @@ static int initialize_state_handles(RuntimeState **out_state) {
     free(state);
     return 10;
   }
-  if (hipMemsetAsync(state->device_error_flag, 0, sizeof(int), state->stream) !=
-      hipSuccess) {
-    fprintf(stderr, "Failed to initialize device error flag\n");
-    HIP_CLEANUP(hipFree(state->device_error_flag));
+  *state->host_error_flag = 0;
+  if (hipHostGetDevicePointer((void **)&state->device_error_flag,
+                              state->host_error_flag, 0) != hipSuccess) {
+    fprintf(stderr, "Failed to map device error flag\n");
+    HIP_CLEANUP(hipHostFree(state->host_error_flag));
+    state->host_error_flag = nullptr;
     state->device_error_flag = nullptr;
     if (state->hipblas_handle)
       hipblasLtDestroy(state->hipblas_handle);
@@ -1187,6 +1201,18 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
         hipdnn_ep_state_device_free(state, state->gqa_fp32_adapter_scratch));
   }
 
+  if (state->la_mixed_scratch) {
+    HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->la_mixed_scratch));
+  }
+
+  if (state->la_gate_scratch) {
+    HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->la_gate_scratch));
+  }
+
+  if (state->dense_group_scratch) {
+    HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->dense_group_scratch));
+  }
+
   if (state->kv_seqlens) {
     HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->kv_seqlens));
   }
@@ -1222,8 +1248,8 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
     HIP_CLEANUP(hipHostFree(state->loop_cond_host));
   }
 
-  if (state->device_error_flag) {
-    HIP_CLEANUP(hipFree(state->device_error_flag));
+  if (state->host_error_flag) {
+    HIP_CLEANUP(hipHostFree(state->host_error_flag));
   }
 
   // Free host-mapped scratch buffer (if allocated)
@@ -1471,6 +1497,7 @@ extern "C"
   }
   state->seqlens_k_cached_valid = false;
   state->seqlens_k_cached_ptr = nullptr;
+  state->seqlens_k_hint_advanced = false;
   state->sai_past_len_cached_valid = false;
   state->sai_past_len_cached_ptr = nullptr;
   // Publish the session stream for ABI-fixed helpers (memrefCopy) that run
@@ -2467,26 +2494,21 @@ int hipdnn_ep_state_set_error_flag(RuntimeState *state, int code) {
 }
 
 int hipdnn_ep_state_read_and_clear_error_flag(RuntimeState *state) {
-  if (!state || !state->device_error_flag || !state->stream) {
+  if (!state || !state->host_error_flag || !state->stream) {
     fprintf(stderr,
             "hipdnn_ep_state_read_and_clear_error_flag: invalid state\n");
     return -1;
   }
 
-  int host_error = 0;
-  hipError_t err =
-      hipMemcpyAsync(&host_error, state->device_error_flag, sizeof(int),
-                     hipMemcpyDeviceToHost, state->stream);
-  if (err != hipSuccess)
+  // Generated code calls this right after hipdnn_ep_stream_sync, so this
+  // synchronize normally finds the stream idle and returns immediately.
+  if (hipStreamSynchronize(state->stream) != hipSuccess)
     return -1;
-  err = hipStreamSynchronize(state->stream);
-  if (err != hipSuccess)
-    return -1;
-  if (host_error != 0)
-    return host_error;
-
-  err = hipMemsetAsync(state->device_error_flag, 0, sizeof(int), state->stream);
-  return (err == hipSuccess) ? 0 : -1;
+  // Every writer has completed, so the host may clear the flag directly.
+  volatile int *flag = state->host_error_flag;
+  int host_error = *flag;
+  *flag = 0;
+  return host_error;
 }
 
 } // extern "C"
