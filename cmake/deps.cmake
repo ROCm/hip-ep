@@ -170,7 +170,7 @@ if(NOT BUILD_MOCK_RUNTIME)
     endif()
     if(NOT EXISTS "${_therock_root}/bin")
       if(WIN32)
-        set(_therock_windows_archs gfx1150 gfx1151 gfx1152 gfx1153 gfx11-generic gfx1170 gfx11-7-generic)
+        set(_therock_windows_archs gfx1150 gfx1151 gfx1152 gfx1153 gfx11-generic gfx1170 gfx11-7-generic gfx12-generic)
         foreach(_arch IN LISTS HIP_ARCHITECTURES)
           if(NOT _arch IN_LIST _therock_windows_archs)
             message(FATAL_ERROR
