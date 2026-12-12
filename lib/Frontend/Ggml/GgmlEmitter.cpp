@@ -799,7 +799,7 @@ mlir::ModuleOp emitModule(mlir::MLIRContext &context,
   std::unordered_map<int64_t, ColumnWrite> columnWrites;
   for (const capture::Node &node : graph.nodes) {
     if (node.operation != "SET_ROWS" || !node.writeSlot ||
-        mergedWrites.count(node.id) != 0)
+        rowWrites.storageOfWrite.count(node.id) != 0)
       continue;
     const capture::Value &part = *valueDescriptors.at(node.id);
     if (!mutableStorage.count(part.storageId) || writesNothing(part) ||
