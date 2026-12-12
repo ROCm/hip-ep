@@ -44,8 +44,9 @@ namespace hipdnn_ep {
 // measured point sits at distance 0, i.e. this shape was measured. Fallback is
 // the table's per-(phase, head_dim) last resort, used when the group has no
 // usable point. Heuristic means no table loaded at all (arch/schema/abi
-// mismatch, or an empty embed) and the config came from gqa_autotune.cpp -- a
-// runnable config so the op never fails for lack of a table.
+// mismatch, or an empty embed), or a head_dim the table has no class for (such
+// as 320), and the config came from gqa_autotune.cpp -- a runnable config so
+// the op never fails for lack of a table.
 enum class GqaTuneSource : uint8_t {
   Exact = 0,
   Nearest = 1,
@@ -89,6 +90,29 @@ struct GqaDecodeResult {
   // answer was extrapolated -- the signal for "add this shape to the sweep".
   float distance;
 };
+
+// Split count of the 320-wide decode (gqa_flash_decode_wide_kernel, H == 32 *
+// G at head_dim 320). The table has no rows for it, so the resolver returns
+// this, and the kernel starts its online tuning from it. A wide block holds all
+// heads of a KV group, so B*G*splits blocks are all the parallelism there is.
+// Measured on the 40-CU gfx1151 (V from K, B=1): one split per 32 keys, at
+// least 4, and at most ~32 blocks in total; 32 and 40 splits tie at 8K keys, 48
+// (ragged over 40 CUs) and 64 (reduce traffic) are slower.
+inline int gqa_wide_decode_default_splits(int batch, int kv_num_heads,
+                                          int effective_len, int cap) {
+  constexpr int kMaxBlocks = 32;
+  int splits = (effective_len + 31) / 32;
+  if (splits < 4)
+    splits = 4;
+  const int blocks_per_split = batch * kv_num_heads;
+  const int max_splits =
+      blocks_per_split > 0 ? kMaxBlocks / blocks_per_split : 1;
+  if (splits > max_splits)
+    splits = max_splits;
+  if (splits > cap)
+    splits = cap;
+  return splits < 1 ? 1 : splits;
+}
 
 // The prefill kernel, chosen by head_dim: v6x at d64 / d128, v8x at d256.
 enum class GqaPrefillVariant : uint8_t {

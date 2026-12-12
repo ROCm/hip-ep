@@ -163,7 +163,8 @@ int check_quant_bits(const char *name, int64_t bits, int hip_dtype,
   if (bits == 4) {
     if (hip_dtype != HIP_DTYPE_INT8 && hip_dtype != HIP_DTYPE_UINT8) {
       fprintf(stderr,
-              "[REAL] %s: a 4-bit quantized side needs an 8-bit dtype for its "
+              "error: [REAL] %s: a 4-bit quantized side needs an 8-bit dtype "
+              "for its "
               "signedness, got %s\n",
               name, hipdnn_ep_datatype_name(hipdnn_dtype));
       return -1;
@@ -172,7 +173,8 @@ int check_quant_bits(const char *name, int64_t bits, int hip_dtype,
   }
   if (bits != 8 && bits != 16 && !(allow_32 && bits == 32)) {
     fprintf(stderr,
-            "[REAL] %s: unsupported quantized bit width %lld; expected 4, 8, "
+            "error: [REAL] %s: unsupported quantized bit width %lld; expected "
+            "4, 8, "
             "%s\n",
             name, (long long)bits, allow_32 ? "16, or 32" : "or 16");
     return -1;
