@@ -9,12 +9,14 @@ add_library(GgmlDialectIR STATIC
   GgmlOps.cpp
   ops/AddId.cpp
   ops/Argsort.cpp
+  ops/Concat.cpp
   ops/Elementwise.cpp
   ops/FlashAttentionExt.cpp
   ops/GetRows.cpp
   ops/Glu.cpp
   ops/MulMat.cpp
   ops/MulMatId.cpp
+  ops/Pad.cpp
   ops/Permute.cpp
   ops/Reshape.cpp
   ops/Rope.cpp

@@ -4,7 +4,7 @@
  */
 
 #include "HipToLLVMUtils.h"
-#include "hip/Dialect/Transforms/BufferUtils.h"
+#include "hip/Dialect/Hip/Transforms/BufferUtils.h"
 
 #include "llvm/ADT/DenseSet.h"
 
