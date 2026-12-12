@@ -16,6 +16,7 @@
 
 #include "hip/Conversion/HipConversionUtils.h"
 #include "hip/Conversion/OnnxToHip/Passes.h"
+#include "hip/Dialect/Hip/IR/HipConstantData.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/IR/HipShapeUtils.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
@@ -71,6 +72,42 @@ inline mlir::Value createEmptyTensor(mlir::OpBuilder &builder,
   }
   return mlir::tensor::EmptyOp::create(builder, loc, resultType.getShape(),
                                        resultType.getElementType(), dynSizes);
+}
+
+/// FuseRocMlirAnchorPass outlines anchors only from @main_graph's entry
+/// block. A hip.quant_conv or hip.quant_matmul left in any other function,
+/// including an outlined Loop, Scan, or If body, has no lowering.
+inline bool inMainGraphEntry(mlir::Operation *op) {
+  auto func = op->getParentOfType<mlir::func::FuncOp>();
+  return func && func.getSymName() == "main_graph" && !func.getBody().empty() &&
+         op->getBlock() == &func.getBody().front();
+}
+
+/// True when every element of a constant 8-bit zero point is the rebase
+/// offset (128 for ui8, 0 for i8), so its correction term is the zero tensor.
+/// The payload may be inline or file-backed, as for any importer-externalized
+/// initializer. A non-constant zero point, or one whose data cannot be read
+/// (including a memory-backed one), is not known to be zero.
+inline bool rebasedZeroPointIsZero(mlir::Value zp) {
+  auto cst = zp.getDefiningOp<mlir::hip::ConstantOp>();
+  auto type = mlir::dyn_cast<mlir::RankedTensorType>(zp.getType());
+  if (!cst || !type || !type.hasStaticShape())
+    return false;
+  const mlir::Type elem = type.getElementType();
+  const bool ui8 = elem.isUnsignedInteger(8);
+  if (!ui8 && !elem.isSignlessInteger(8))
+    return false;
+  mlir::FailureOr<mlir::DenseElementsAttr> attr =
+      mlir::hip::readConstantData(cst, type);
+  if (mlir::failed(attr))
+    return false;
+  for (const llvm::APInt &value : attr->getValues<llvm::APInt>()) {
+    const int64_t n =
+        ui8 ? static_cast<int64_t>(value.getZExtValue()) : value.getSExtValue();
+    if (n != (ui8 ? 128 : 0))
+      return false;
+  }
+  return true;
 }
 
 /// Resolve the ranked result type of an ONNX reduction op (ReduceMax / Sum /
@@ -623,9 +660,11 @@ void populateQdqConversionPatterns(RewritePatternSet &patterns,
 void populateDynamicQuantizeLinearConversionPatterns(
     RewritePatternSet &patterns, MLIRContext *ctx);
 void populateConvIntegerConversionPatterns(RewritePatternSet &patterns,
-                                           MLIRContext *ctx);
+                                           MLIRContext *ctx,
+                                           bool quantConv = false);
 void populateMatMulIntegerConversionPatterns(RewritePatternSet &patterns,
-                                             MLIRContext *ctx);
+                                             MLIRContext *ctx,
+                                             bool quantMatmul = false);
 
 /// Canonicalize com.microsoft QuantizeLinear / DequantizeLinear represented as
 /// onnx.Custom into native ONNX QDQ ops. Must run before QDQ conversion, which
