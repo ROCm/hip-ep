@@ -13,8 +13,8 @@
 // A rotation's angles are computed in the step from its positions, as
 // llama.cpp's GPU RoPE computes them: the position times powf(theta_scale,
 // pair), with theta_scale = powf(base, -2 / dimension); the amplitude is the
-// attention factor. hip.rope reads the cosines and sines by row (no
-// position_ids). Nothing says how far the positions reach, because nothing
+// attention factor. The rotation (hip.head_norm_rope) reads the cosines and
+// sines by row. Nothing says how far the positions reach, because nothing
 // has to.
 // LOWERED-LABEL: func.func @single
 // LOWERED: %[[POWERS:.*]] = hip.constant {source_name = "ggml.rope.powers", value = dense<{{\[\[\[}}1.000000e+00, 0.00999999977]]]> : tensor<1x1x2xf32>}
@@ -24,7 +24,7 @@
 // LOWERED: %[[COS:.*]] = hip.cos(%{{.*}}) ins(%[[ANGLES]]
 // LOWERED: %[[SIN:.*]] = hip.sin(%{{.*}}) ins(%[[ANGLES]]
 // LOWERED-NOT: position_ids
-// LOWERED: hip.rope(%{{.*}}) ins(%{{.*}}, %[[COS]], %[[SIN]] : tensor<1x2x4xf32>, tensor<1x2x2xf32>, tensor<1x2x2xf32>) outs
+// LOWERED: hip.head_norm_rope(%{{.*}}) ins(%{{.*}} : tensor<2x4xf32>) cos(%[[COS]] : tensor<1x2x2xf32>) sin(%[[SIN]] : tensor<1x2x2xf32>) outs
 // LOWERED-SAME: interleaved = 1 : i64
 // LOWERED-NOT: ggml.rope
 
@@ -34,9 +34,9 @@
 // SHARED: %[[COS:.*]] = hip.cos
 // SHARED: %[[SIN:.*]] = hip.sin
 // SHARED-NOT: hip.cos
-// SHARED: hip.rope(%{{.*}}) ins(%{{.*}}, %[[COS]], %[[SIN]] :
+// SHARED: hip.head_norm_rope({{.*}} cos(%[[COS]] : {{.*}}) sin(%[[SIN]] :
 // SHARED-NOT: hip.cos
-// SHARED: hip.rope(%{{.*}}) ins(%{{.*}}, %[[COS]], %[[SIN]] :
+// SHARED: hip.head_norm_rope({{.*}} cos(%[[COS]] : {{.*}}) sin(%[[SIN]] :
 
 // Rotations by other parameters (here the base) make their own.
 // UNSHARED-LABEL: func.func @unshared
@@ -47,8 +47,8 @@
 // PARTIAL-LABEL: func.func @partial
 // PARTIAL: tensor.extract_slice %{{.*}}[0, 0, 0] [1, 1, 2] [1, 1, 1] : tensor<1x1x4xf32> to tensor<1x1x2xf32>
 // PARTIAL: hip.div
-// PARTIAL: hip.rope
-// PARTIAL-SAME: rotary_embedding_dim = 4 : i64
+// PARTIAL: hip.head_norm_rope
+// PARTIAL-SAME: rotary_dim = 4 : i64
 // PARTIAL-NOT: ggml.rope
 
 //--- partial.mlir
@@ -144,7 +144,7 @@ module {
 // YARN-DAG: hip.constant {source_name = "ggml.rope.amplitude", value = dense<1.13862944> : tensor<1x1x1xf32>}
 // YARN: hip.add
 // YARN: hip.cos
-// YARN: hip.rope
+// YARN: hip.head_norm_rope
 // YARN-NOT: ggml.rope
 
 //--- yarn.mlir
@@ -171,8 +171,8 @@ module {
 // IMROPE: hip.constant {value = dense<{{\[\[\[}}1.000000e+00, 0.000000e+00, 0.000000e+00, 1.000000e+00]]]> : tensor<1x1x4xf32>}
 // IMROPE: hip.constant {value = dense<{{\[\[\[}}0.000000e+00, 1.000000e+00, 0.000000e+00, 0.000000e+00]]]> : tensor<1x1x4xf32>}
 // IMROPE: hip.constant {value = dense<{{\[\[\[}}0.000000e+00, 0.000000e+00, 1.000000e+00, 0.000000e+00]]]> : tensor<1x1x4xf32>}
-// IMROPE: hip.rope
-// IMROPE-SAME: interleaved = 0 : i64
+// IMROPE: hip.head_norm_rope
+// IMROPE-NOT: interleaved = 1
 // IMROPE-NOT: ggml.rope
 
 //--- imrope.mlir

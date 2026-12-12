@@ -302,6 +302,8 @@ routing in `qmoe_kernel.hip`):
 | `hip.row_program` | a chain of row-wise ops - RMS norms, products by weight vectors and scalars, sums of rows, F32 and Q8_1 stores - in one launch, the rows in registers throughout |
 | `hip.prefetch` | a projection's leading weights read into the last-level cache on a side stream while latency-bound work runs (memref form, `hip-ggml-weight-prefetch`) |
 | `hip.token_major_gqa` | grouped-query attention over a token-major F16 KV cache under an additive mask, with attention sinks, its values the cache's or the keys' first columns (llama.cpp's tile kernel) |
+| `hip.set_rows` | rows written into a cache or state at row indices, rounded to its type as they are written, and rotated first when a RoPE's only reader is the write (a key cache's update); a state written twice in one step is written in place, and rows gathered from a range of its columns are gathered whole, so no step copies a state |
+| `hip.head_norm_rope` | each attention head of a row RMS-normalized, rotated as `hip.rope` rotates it and scaled, in one pass (a query's preparation for attention) |
 | `hip.ssm_scan` | a Mamba-2 layer's selective state-space scan (GGML's SSM_SCAN, one decay a head): the outputs, then each sequence's final state (or the states over the cache they were read from), with D x and dt's bias added on the way |
 | `hip.rms_norm_q8_1` | an RMS norm of a row's groups (a weight a group, or one for all), its input optionally a SwiGLU's (Mamba-2's gated norm), in Q8_1 |
 

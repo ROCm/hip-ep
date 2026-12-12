@@ -677,6 +677,11 @@ void populateGgmlMoeRoutingFusionPatterns(RewritePatternSet &patterns);
 void populateGgmlRmsNormScaleFusionPatterns(RewritePatternSet &patterns);
 void populateGgmlRmsNormConversionPatterns(RewritePatternSet &patterns);
 void populateHipAddRmsNormQ8FusionPatterns(RewritePatternSet &patterns);
+/// Attention heads made ready in one pass: a rotation and the RMS norm of
+/// its heads before it as hip.head_norm_rope, rows a hip.set_rows alone
+/// writes made ready by the write, a query's constant scale folded into the
+/// attention's.
+void populateHipHeadRowsFusionPatterns(RewritePatternSet &patterns);
 /// Up to four hip.kquant_matmul_q8_1 of one activation, format and K as one
 /// hip.kquant_matmul_q8_1_parts.
 void populateHipProjectionMergingPatterns(RewritePatternSet &patterns);
@@ -690,6 +695,9 @@ void populateHipSharedExpertFoldPatterns(RewritePatternSet &patterns);
 /// The row-wise chains between projections (RMS norms, products by vectors,
 /// sums of rows, quantizations) as hip.row_program launches.
 void fuseHipRowPrograms(ModuleOp module);
+/// Identity transposes (CONT's copies) of values a HIP operation made
+/// dense: the values themselves.
+void populateHipCopyFoldingPatterns(RewritePatternSet &patterns);
 /// One quantization of rows that several quantize, reshaped or not.
 void populateHipShareQuantizedRowsPatterns(RewritePatternSet &patterns);
 void populateHipKQuantSwiGluFusionPatterns(RewritePatternSet &patterns);

@@ -537,10 +537,12 @@ if(NOT BUILD_MOCK_RUNTIME)
         compile_to_bitcode(real/ssm_conv_ggml.cpp runtime_ssm_conv_ggml.bc)
         compile_to_bitcode(real/sparse_attention.cpp
                            runtime_sparse_attention.bc)
+        compile_to_bitcode(real/set_rows.cpp runtime_set_rows.bc)
         compile_to_bitcode(real/moe_route.cpp runtime_moe_route.bc)
         compile_to_bitcode(real/strided_gather.cpp runtime_strided_gather.bc)
         list(APPEND RUNTIME_BC_MODULES
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_sparse_attention.bc
+            ${CMAKE_CURRENT_BINARY_DIR}/runtime_set_rows.bc
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_kquant.bc
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_token_major_gqa.bc
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_gated_delta_net_ggml.bc
