@@ -125,19 +125,14 @@ func.func @top_k_whole(%input: tensor<1x1x4x8xf32>) -> tensor<1x1x4x8xi32> {
   return %top : tensor<1x1x4x8xi32>
 }
 
-// More than hip.top_k selects in one pass, from a row too short for two: the
-// row sorted whole, its first k indices gathered.
+// More than hip.top_k selects in one pass, from a row too short for two (a
+// sparse attention's picks among its blocks): hip.select_top_k, a selection
+// in no order as GGML's.
 
 // TOP-K-SORT-LABEL: func.func @top_k_sort(
-// TOP-K-SORT: %[[SORTED:.*]]:2 = hip.top_k
-// TOP-K-SORT-SAME: tensor<1x1x4x48xf32>, tensor<1x1x4x48xi64>
-// TOP-K-SORT: %[[COLUMNS:.*]] = hip.range
-// TOP-K-SORT-SAME: : tensor<40xi64>
-// TOP-K-SORT: %[[FIRST:.*]] = hip.gather(%{{.*}}) ins(%[[SORTED]]#1, %[[COLUMNS]] : tensor<1x1x4x48xi64>, tensor<40xi64>)
-// TOP-K-SORT-SAME: {axis = 3 : i64}
-// TOP-K-SORT-NOT: tensor.extract_slice
-// TOP-K-SORT: hip.cast
-// TOP-K-SORT-SAME: ins(%[[FIRST]] : tensor<1x1x4x40xi64>)
+// TOP-K-SORT: hip.select_top_k
+// TOP-K-SORT-SAME: ins(%{{.*}} : tensor<1x1x4x48xf32>) outs(%{{.*}} : tensor<1x1x4x40xi32>)
+// TOP-K-SORT-NOT: hip.top_k
 // TOP-K-SORT-NOT: ggml.
 
 //--- top-k-sort.mlir
