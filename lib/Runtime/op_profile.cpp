@@ -210,7 +210,8 @@ void op_profile_resolve_and_print(OpProfileState *ps) {
       float start = 0.0f;
       if (ev.startMarkerIndex < 0 ||
           hipEventElapsedTime(&start, ps->epoch,
-                              ps->markerPool[ev.startMarkerIndex]) != hipSuccess)
+                              ps->markerPool[ev.startMarkerIndex]) !=
+              hipSuccess)
         start = static_cast<float>(previousEnd);
       start = std::clamp(start, 0.0f, std::max(end, 0.0f));
       timings[index].start = start;
@@ -222,10 +223,10 @@ void op_profile_resolve_and_print(OpProfileState *ps) {
       }
     }
   }
-  std::sort(markers.begin(), markers.end(), [](const Marker &lhs,
-                                              const Marker &rhs) {
-    return lhs.elapsed < rhs.elapsed;
-  });
+  std::sort(markers.begin(), markers.end(),
+            [](const Marker &lhs, const Marker &rhs) {
+              return lhs.elapsed < rhs.elapsed;
+            });
   double gapMs = 0.0;
   int64_t gapCount = 0;
   double previous = 0.0;
@@ -256,11 +257,12 @@ void op_profile_resolve_and_print(OpProfileState *ps) {
       // wrapper-entry time. Both already share the steady_clock trace axis, so
       // no per-track/per-inference re-basing is needed.
       double gTsUs = (timing.start >= 0.0)
-             ? ps->gpuEpochAbsUs + timing.start * 1000.0
+                         ? ps->gpuEpochAbsUs + timing.start * 1000.0
                          : ev.cpuStartUs;
-      const double span = std::max(0.0, timing.end - std::max(0.0, timing.start));
+      const double span =
+          std::max(0.0, timing.end - std::max(0.0, timing.start));
       ps->trace.addOp(ev.name, ev.shape, gTsUs, span * 1000.0, ev.cpuStartUs,
-              ev.cpuMs * 1000.0, ev.bytes);
+                      ev.cpuMs * 1000.0, ev.bytes);
     }
     auto &op = ps->profile[ev.name];
     if (op.name.empty())

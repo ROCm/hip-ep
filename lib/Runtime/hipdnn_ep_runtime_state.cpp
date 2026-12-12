@@ -432,8 +432,9 @@ int hipdnn_ep_state_init_with_fs(RuntimeState **out_state, void *fs,
 // RuntimeState ready for constants_blob allocation; no constant memory has
 // been touched yet.
 // Places the error flag in host-mapped coherent memory (see
-// RuntimeState::mapped_error_flag). Returns false and leaves the state untouched
-// when that is unavailable, so the caller can fall back to device memory.
+// RuntimeState::mapped_error_flag). Returns false and leaves the state
+// untouched when that is unavailable, so the caller can fall back to device
+// memory.
 static bool allocate_host_mapped_error_flag(RuntimeState *state) {
   int *host_flag = nullptr;
   if (hipHostMalloc((void **)&host_flag, sizeof(int),
@@ -2386,7 +2387,8 @@ int hipdnn_ep_state_read_and_clear_error_flag(RuntimeState *state) {
     hipError_t err =
         hipMemcpyAsync(&device_error, state->device_error_flag, sizeof(int),
                        hipMemcpyDeviceToHost, state->stream);
-    if (err != hipSuccess || hipStreamSynchronize(state->stream) != hipSuccess) {
+    if (err != hipSuccess ||
+        hipStreamSynchronize(state->stream) != hipSuccess) {
       state->execution_status = HIPDNN_EP_ERR_DEVICE_EXECUTION_FAILED;
       return state->execution_status;
     }

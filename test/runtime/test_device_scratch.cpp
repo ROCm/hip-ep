@@ -324,7 +324,7 @@ extern "C" hipError_t hipFree(void *pointer) {
 }
 
 extern "C" hipError_t hipHostMalloc(void **pointer, size_t bytes,
-                                     unsigned int) {
+                                    unsigned int) {
   return hipMalloc(pointer, bytes);
 }
 
