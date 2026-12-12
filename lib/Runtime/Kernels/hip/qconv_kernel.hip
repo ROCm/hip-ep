@@ -590,7 +590,10 @@ constexpr int kWFragM = 2;
 constexpr int kWFragN = 2;
 constexpr int kWWavesM = kTileCo / (kWFragM * kWmmaDim); // 2
 constexpr int kWWavesN = kTileP / (kWFragN * kWmmaDim);  // 2
-constexpr int kWmmaBlock = kWWavesM * kWWavesN * HIPDNN_WAVE_SIZE;
+// The kernel runs only on gfx11 (device_has_gfx11_wmma), whose waves are 32
+// lanes, so it is sized for 32 even when compiled for a wave64 target.
+constexpr int kWmmaWave = 32;
+constexpr int kWmmaBlock = kWWavesM * kWWavesN * kWmmaWave;
 
 // Row stride of every staged tile, in dwords.
 //
@@ -673,10 +676,10 @@ __global__ __launch_bounds__(kWmmaBlock) void qconv_tiled_wmma_kernel(
   const uint32_t co_base = blockIdx.y * kTileCo;
 
   const int tid = threadIdx.x;
-  const int lane = tid % HIPDNN_WAVE_SIZE;
+  const int lane = tid % kWmmaWave;
   const int lane16 = lane % kWmmaDim;
   const int pair = lane / kWmmaDim;
-  const int wave = tid / HIPDNN_WAVE_SIZE;
+  const int wave = tid / kWmmaWave;
   const int co_frag0 = (wave % kWWavesM) * kWFragM * kWmmaDim;
   const int p_frag0 = (wave / kWWavesM) * kWFragN * kWmmaDim;
 
