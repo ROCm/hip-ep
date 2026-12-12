@@ -52,7 +52,7 @@ int wrap_reduce_mean(RuntimeState *state, void *data, void *axes, void *output,
       },
       state);
   if (!state || !data || !output) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_reduce_mean: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_reduce_mean: null argument\n");
     return -1;
   }
 
@@ -62,10 +62,11 @@ int wrap_reduce_mean(RuntimeState *state, void *data, void *axes, void *output,
     void *stream = hipdnn_ep_state_get_stream(state);
     int64_t element_size_bytes = hipdnn_ep_datatype_size(data_type);
     if (element_size_bytes < 0) {
-      fprintf(stderr,
-              "[REAL] wrap_reduce_mean: unsupported data_type=%lld for noop "
-              "memcpy\n",
-              (long long)data_type);
+      fprintf(
+          stderr,
+          "error: [REAL] wrap_reduce_mean: unsupported data_type=%lld for noop "
+          "memcpy\n",
+          (long long)data_type);
       return -1;
     }
     int64_t total_bytes = data_num_elements * element_size_bytes;
@@ -83,7 +84,7 @@ int wrap_reduce_mean(RuntimeState *state, void *data, void *axes, void *output,
   int hip_dtype = hipdnn_to_hip_dtype_mean(data_type);
   if (hip_dtype < 0) {
     fprintf(stderr,
-            "[REAL] wrap_reduce_mean: unsupported data_type=%s(%lld) "
+            "error: [REAL] wrap_reduce_mean: unsupported data_type=%s(%lld) "
             "(supported: f16, f32)\n",
             hipdnn_ep_datatype_name(data_type), (long long)data_type);
     return -1;
