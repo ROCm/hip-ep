@@ -5040,6 +5040,15 @@ HIP_KERNEL_API int hip_kquant_mmq_glu_from_q8_1(
     const void *gate_weights, const void *up_weights, float *output, int64_t M,
     int64_t N, int64_t K, int64_t batch_count, int format_id, int activation);
 
+/* Up to four products of one standard-Q8_1 activation (one format, K whole
+ * 256-value steps, one sample) packed once for every part's MMQ, part p
+ * `Ns[p]` rows of `weights[p]` into `outputs[p]`. -1 when a part is not
+ * MMQ's: the caller runs them one by one. */
+HIP_KERNEL_API int hip_kquant_mmq_parts_from_q8_1(
+    void *stream, const void *quantized_activation, void *mmq_scratch,
+    const void *const *weights, float *const *outputs, const int64_t *Ns,
+    int parts, int64_t M, int64_t K, int format_id);
+
 HIP_KERNEL_API int hip_kquant_mmq_f32(void *stream, const float *activation,
                                       void *q8_scratch,
                                       const void *packed_weights,
