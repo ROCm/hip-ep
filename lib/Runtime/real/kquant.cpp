@@ -286,11 +286,12 @@ int wrap_kquant_swiglu_q8_1(RuntimeState *state,
     }
     if (!hipdnn_ep::kquant::isKQuantSwiGluFormatPair(gateFormatId,
                                                      upFormatId)) {
-      std::fprintf(stderr,
-                   "error: wrap_kquant_swiglu_q8_1: no fused kernel for formats "
-                   "%lld and %lld\n",
-                   static_cast<long long>(gateFormatId),
-                   static_cast<long long>(upFormatId));
+      std::fprintf(
+          stderr,
+          "error: wrap_kquant_swiglu_q8_1: no fused kernel for formats "
+          "%lld and %lld\n",
+          static_cast<long long>(gateFormatId),
+          static_cast<long long>(upFormatId));
       return -1;
     }
     hipdnn_ep::kquant::KQuantSwiGluQ8Layout layout{};
@@ -356,8 +357,9 @@ int wrap_kquant_swiglu_q8_1(RuntimeState *state,
       size_t mmqWorkspaceBytes = 0;
       if (!getMmqWorkspaceBytes(layout.M * layout.batchCount, K,
                                 mmqWorkspaceBytes)) {
-        std::fprintf(stderr, "error: wrap_kquant_swiglu_q8_1: MMQ workspace size "
-                             "overflow\n");
+        std::fprintf(stderr,
+                     "error: wrap_kquant_swiglu_q8_1: MMQ workspace size "
+                     "overflow\n");
         return -1;
       }
       void *mmqWorkspace = getMmqWorkspace(
