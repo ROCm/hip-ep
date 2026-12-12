@@ -26,7 +26,8 @@ int wrap_token_major_gqa(RuntimeState *state, const float *query,
                          const void *mask, float *output, int64_t batchCount,
                          int64_t queryTokens, int64_t queryHeads,
                          int64_t kvHeads, int64_t cacheCapacity,
-                         int64_t headDimension, int64_t maskBatchCount,
+                         int64_t headDimension, int64_t valueDimension,
+                         int64_t valueWidth, int64_t maskBatchCount,
                          int64_t maskQueryTokens, int64_t outputQueryTokens,
                          float scale, const void *writtenRows,
                          int64_t writtenRowCount) {
@@ -39,8 +40,8 @@ int wrap_token_major_gqa(RuntimeState *state, const float *query,
     }
     if (batchCount <= 0 || queryTokens <= 0 || queryHeads <= 0 ||
         kvHeads <= 0 || cacheCapacity <= 0 ||
-        !hip_token_major_gqa_head_dimension_valid(headDimension) ||
-        queryHeads % kvHeads != 0 ||
+        !hip_token_major_gqa_dimensions_valid(headDimension, valueDimension) ||
+        valueWidth < valueDimension || queryHeads % kvHeads != 0 ||
         (maskBatchCount != 1 && maskBatchCount != batchCount) ||
         !std::isfinite(scale) || scale <= 0.0f) {
       std::fprintf(stderr,
@@ -66,9 +67,9 @@ int wrap_token_major_gqa(RuntimeState *state, const float *query,
 
     // Scratch sized by the kernel library for this shape: the tile kernel's
     // parallel-block partials.
-    const size_t scratchBytes =
-        hip_token_major_gqa_scratch_size(batchCount, queryTokens, queryHeads,
-                                         kvHeads, cacheCapacity, headDimension);
+    const size_t scratchBytes = hip_token_major_gqa_scratch_size(
+        batchCount, queryTokens, queryHeads, kvHeads, cacheCapacity,
+        headDimension, valueDimension);
     void *scratch = nullptr;
     if (scratchBytes > 0) {
       if (hipdnn_ep_state_ensure_workspace(state, scratchBytes) != 0) {
@@ -93,6 +94,7 @@ int wrap_token_major_gqa(RuntimeState *state, const float *query,
         stream, query, keyCache, valueCache, mask, output, batchCount,
         queryTokens, queryHeads, kvHeads, cacheCapacity,
         static_cast<const int64_t *>(writtenRows), writtenRowCount,
-        headDimension, maskBatchCount, scale, scratch, scratchBytes);
+        headDimension, valueDimension, valueWidth, maskBatchCount, scale,
+        scratch, scratchBytes);
   }());
 }

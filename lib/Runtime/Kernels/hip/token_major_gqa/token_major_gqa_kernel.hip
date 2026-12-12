@@ -22,6 +22,7 @@ namespace {
 token_major_gqa::TileAttentionArgs
 tileArguments(int64_t batchCount, int64_t queryTokens, int64_t queryHeads,
               int64_t kvHeads, int64_t cacheCapacity, int64_t headDimension,
+              int64_t valueDimension, int64_t valueWidth,
               int64_t maskBatchCount) {
   token_major_gqa::TileAttentionArgs args{};
   args.batchCount = batchCount;
@@ -31,6 +32,8 @@ tileArguments(int64_t batchCount, int64_t queryTokens, int64_t queryHeads,
   args.cacheCapacity = cacheCapacity;
   args.liveKeys = cacheCapacity;
   args.headDimension = headDimension;
+  args.valueDimension = valueDimension;
+  args.valueWidth = valueWidth;
   args.maskBatchCount = maskBatchCount;
   return args;
 }
@@ -39,14 +42,16 @@ tileArguments(int64_t batchCount, int64_t queryTokens, int64_t queryHeads,
 
 extern "C" size_t hip_token_major_gqa_scratch_size(
     int64_t batchCount, int64_t queryTokens, int64_t queryHeads,
-    int64_t kvHeads, int64_t cacheCapacity, int64_t headDimension) {
+    int64_t kvHeads, int64_t cacheCapacity, int64_t headDimension,
+    int64_t valueDimension) {
   if (batchCount <= 0 || queryTokens <= 0 || queryHeads <= 0 || kvHeads <= 0 ||
       cacheCapacity <= 0 || queryHeads % kvHeads != 0 ||
-      !hip_token_major_gqa_head_dimension_valid(headDimension))
+      !hip_token_major_gqa_dimensions_valid(headDimension, valueDimension))
     return 0;
-  token_major_gqa::TileAttentionArgs args =
-      tileArguments(batchCount, queryTokens, queryHeads, kvHeads,
-                    cacheCapacity, headDimension, /*maskBatchCount=*/1);
+  // (The value cache's row width moves no scratch.)
+  token_major_gqa::TileAttentionArgs args = tileArguments(
+      batchCount, queryTokens, queryHeads, kvHeads, cacheCapacity,
+      headDimension, valueDimension, headDimension, /*maskBatchCount=*/1);
   // Only the shape matters for the plan; a non-null pointer stands for the
   // mask.
   args.mask = reinterpret_cast<const __half *>(&args);
@@ -58,8 +63,9 @@ extern "C" int hip_token_major_gqa(
     const void *valueCache, const void *mask, float *output,
     int64_t batchCount, int64_t queryTokens, int64_t queryHeads,
     int64_t kvHeads, int64_t cacheCapacity, const int64_t *writtenRows,
-    int64_t writtenRowCount, int64_t headDimension, int64_t maskBatchCount,
-    float scale, void *scratch, size_t scratchSize) {
+    int64_t writtenRowCount, int64_t headDimension, int64_t valueDimension,
+    int64_t valueWidth, int64_t maskBatchCount, float scale, void *scratch,
+    size_t scratchSize) {
   if (!query || !keyCache || !valueCache || !mask || !output) {
     std::fprintf(stderr,
                  "[custom_kernels] hip_token_major_gqa: null tensor\n");
@@ -68,8 +74,8 @@ extern "C" int hip_token_major_gqa(
   if (batchCount <= 0 || queryTokens <= 0 || queryHeads <= 0 || kvHeads <= 0 ||
       cacheCapacity <= 0 || writtenRowCount < 0 ||
       (writtenRows == nullptr) != (writtenRowCount == 0) ||
-      !hip_token_major_gqa_head_dimension_valid(headDimension) ||
-      queryHeads % kvHeads != 0 ||
+      !hip_token_major_gqa_dimensions_valid(headDimension, valueDimension) ||
+      valueWidth < valueDimension || queryHeads % kvHeads != 0 ||
       (maskBatchCount != 1 && maskBatchCount != batchCount) ||
       !std::isfinite(scale) || scale <= 0.0f) {
     std::fprintf(stderr,
@@ -77,9 +83,9 @@ extern "C" int hip_token_major_gqa(
                  "scale\n");
     return -1;
   }
-  token_major_gqa::TileAttentionArgs args =
-      tileArguments(batchCount, queryTokens, queryHeads, kvHeads,
-                    cacheCapacity, headDimension, maskBatchCount);
+  token_major_gqa::TileAttentionArgs args = tileArguments(
+      batchCount, queryTokens, queryHeads, kvHeads, cacheCapacity,
+      headDimension, valueDimension, valueWidth, maskBatchCount);
   args.stream = static_cast<hipStream_t>(stream);
   args.query = query;
   args.keyCache = static_cast<const __half *>(keyCache);
