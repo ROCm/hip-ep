@@ -438,6 +438,48 @@ def DecomposeConvTransposePass
   ];
 }
 
+def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
+  let summary = "Run eligible fp16 3x3 convs as fused Winograd F(2x2, 3x3) kernels";
+  let description = [{
+    Rewrites a `hip.conv` into a `hip.winograd_conv` when it is fp16, NCHW,
+    rank 4 with static shapes, a 3x3 filter that is a model constant, stride
+    1, dilation 1, padding 1 on every side and group 1, and when the gate
+    (isProfitable) says the Winograd kernel is faster: a channel/spatial-size
+    heuristic without the band of large channel counts at small spatial
+    sizes, where the tuned rocMLIR conv wins. A conv that reads an upsample,
+    transpose, reshape or slice is left alone: a rocMLIR conv reads those as
+    views.
+
+    Only convs in the function's entry block are rewritten: the kernel reads
+    a few bytes around its input, which must therefore be pooled
+    (`hip-winograd-guard-inputs`), and `hip-pool-allocs` only pools the
+    entry block.
+
+    A `hip.leaky_relu`, or a `hip.max` with a zero constant (ReLU), that is the
+    only user of the conv result moves into the op as its `activation`.
+    With `fuse-residual`, so does the chain
+    `[act] -> [hip.mul by a splat constant] -> hip.add(r) -> [act]` when the
+    conv has a bias and its shape is in the residual instances' class
+    (`WinogradConvOp::isResidualClass`: even H and W, K a multiple of 8) and
+    `r` has the result's type: `r` becomes
+    the op's `residual`, the constant its `post_scale` and the last activation
+    its `post_activation`. Every value in the chain must have one reader.
+    A conv whose every reader is a `tensor.extract_slice` (a merged sibling
+    group) stays on rocMLIR.
+
+    The op leaves this pass without a configuration (`waves` 0): the
+    compiler later picks the compiled instance by the shape rule
+    (pickWinogradInstance). The pass runs first in the rocMLIR fusion passes
+    when Winograd is on.
+  }];
+  let options = [
+    Option<"fuseResidual", "fuse-residual", "bool", /*default=*/"true",
+           "Take a residual add (with an optional scale before it and an "
+           "activation after it) into the op">
+  ];
+  let dependentDialects = ["mlir::hip::HipDialect"];
+}
+
 def FoldBatchNormPass
     : Pass<"hip-fold-batchnorm", "mlir::func::FuncOp"> {
   let summary = "Fold constant-parameter hip.batch_norm into hip.conv weights";
@@ -581,6 +623,49 @@ def PromoteStridedHipOperandsPass
 
     This placement ensures the new transient allocations are routed through
     the HIP memory pool instead of producing extra hipMalloc calls.
+  }];
+  let dependentDialects = [
+    "mlir::memref::MemRefDialect"
+  ];
+}
+
+def WinogradGuardInputsPass
+    : Pass<"hip-winograd-guard-inputs", "mlir::func::FuncOp"> {
+  let summary = "Copy hip.winograd_conv inputs that no memory pool backs into "
+                "a pooled buffer";
+  let description = [{
+    The Winograd kernel reads up to `input_guard_bytes` before and after its
+    input (its buffer descriptor is widened so the edge tiles' vector loads
+    stay in range). The runtime allocates every memory pool with slack at
+    both ends, so any pooled buffer can be read that far out; memory the
+    compiler does not own (func arguments such as graph inputs and loop-body
+    arguments, `hip.alloc_output` graph outputs, globals, host scratch) may
+    not be.
+
+    For each `hip.winograd_conv` with `input_guard_bytes > 0`, the pass
+    follows the input through view-like ops to the buffer that owns it. If
+    that is not a `memref.alloc` in the function's entry block (or a
+    `hip.get_pool`), it inserts before the op:
+
+    ```mlir
+    %tmp = memref.alloc() : memref<...identity...>
+    memref.copy %x, %tmp
+    // hip.winograd_conv now reads %tmp
+    memref.dealloc %tmp
+    ```
+
+    Convs that read the same input value share one copy (made before the
+    first, freed after the last) unless an op between them may write that
+    buffer, in which case the later conv gets its own copy.
+
+    A guarded conv outside the entry block is an error (hip-pool-allocs only
+    pools the entry block); the pass checks all convs before rewriting any.
+    Ops with `input_guard_bytes = 0` are untouched.
+
+    Pipeline position: after `hip-promote-strided-operands` and before the
+    pool-allocs shape preconditions and `hip-pool-allocs`, so the copies are
+    pooled. The HIP-to-LLVM lowering rejects a guarded input that is not a
+    view of `hip.get_pool`.
   }];
   let dependentDialects = [
     "mlir::memref::MemRefDialect"
