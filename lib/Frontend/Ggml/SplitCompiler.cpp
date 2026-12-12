@@ -21,6 +21,7 @@
 
 #include "hip/Dialect/Ggml/IR/GgmlDialect.h"
 #include "hip/Dialect/Ggml/IR/GgmlLayout.h"
+#include "hip/Dialect/Ggml/IR/GgmlOps.h"
 #include "hip/Dialect/Ggml/IR/GgmlShapeExpr.h"
 #include "hip/Dialect/Ggml/IR/GgmlStatePairs.h"
 #include "hip/Dialect/Ggml/Transforms/Passes.h"
@@ -300,13 +301,59 @@ callerSymbols(const std::vector<Seed> &seeds,
 /// for one it fixed at a number.
 using InferredClasses = std::map<std::string, std::optional<std::string>>;
 
+/// The least value of each symbol at which every view of `module` lies inside
+/// the storage it views. A view at a fixed offset into storage as long as a
+/// symbol (one row of a step's logits) is in bounds only from some length on,
+/// which the code is then compiled - and its guard checks - for.
+std::map<std::string, int64_t> viewMinimums(mlir::ModuleOp module) {
+  std::map<std::string, int64_t> minimums;
+  module.walk([&](mlir::ggml::ViewOp view) {
+    mlir::Value result = view.getResult();
+    mlir::ggml::LayoutAttr arrangement = mlir::ggml::getGgmlLayout(result);
+    std::optional<mlir::ggml::BlockLayout> layout =
+        mlir::ggml::getStorageLayout(result);
+    if (!arrangement || !layout)
+      return;
+    std::optional<mlir::ggml::ShapeExprView> length =
+        mlir::ggml::getShapeExprView(
+            mlir::ggml::deriveStorageByteLength(result));
+    std::optional<mlir::ggml::ShapeExprView> offset =
+        mlir::ggml::getShapeExprView(arrangement.getOffset());
+    std::optional<mlir::ggml::ShapeExprView> span =
+        mlir::ggml::getShapeExprView(mlir::ggml::deriveByteSpan(
+            module.getContext(), arrangement, *layout, view));
+    if (!length || !offset || !span)
+      return;
+    // length - offset - span = slack, which must not be negative.
+    std::map<std::string, int64_t> slack;
+    for (const auto &[symbol, coefficient] : length->terms)
+      slack[symbol.str()] += coefficient;
+    for (const mlir::ggml::ShapeExprView *end : {&*offset, &*span})
+      for (const auto &[symbol, coefficient] : end->terms)
+        slack[symbol.str()] -= coefficient;
+    for (auto it = slack.begin(); it != slack.end();)
+      it = it->second == 0 ? slack.erase(it) : std::next(it);
+    const int64_t constant = length->offset - offset->offset - span->offset;
+    if (slack.size() != 1 || constant >= 0)
+      return;
+    const auto &[symbol, coefficient] = *slack.begin();
+    if (coefficient <= 0)
+      return;
+    int64_t &minimum = minimums.emplace(symbol, 1).first->second;
+    minimum = std::max(minimum, (-constant + coefficient - 1) / coefficient);
+  });
+  return minimums;
+}
+
 /// ggml-symbolize-shapes on the split with `seeds`: whether every extent
 /// follows from them (fails as the pass does), or, inferring, which of them
-/// are one size.
+/// are one size. Not inferring, `minimums` takes the least value of each
+/// symbol its views stay in bounds at.
 InferredClasses symbolize(const capture::CapturedGraph &graph,
                           const std::vector<Seed> &seeds,
                           const std::map<std::string, int64_t> &bounds,
-                          bool infer) {
+                          bool infer,
+                          std::map<std::string, int64_t> *minimums = nullptr) {
   hip::ggml::emit::Options options;
   options.callerSymbols = callerSymbols(seeds, bounds, /*products=*/!infer);
   mlir::DialectRegistry registry;
@@ -331,6 +378,8 @@ InferredClasses symbolize(const capture::CapturedGraph &graph,
   manager.addPass(mlir::ggml::createGgmlSymbolizeShapesPass());
   if (mlir::failed(manager.run(*module)))
     fail("the extents do not follow: ", diagnostics);
+  if (minimums)
+    *minimums = viewMinimums(*module);
   InferredClasses inferred;
   if (auto inferredAttr =
           (*module)->getAttrOfType<mlir::DictionaryAttr>("ggml.inferred"))
@@ -463,12 +512,15 @@ capture::SymbolSpec deriveSymbols(const capture::SplitDescription &description,
   }
   if (seeds.empty())
     return {};
-  symbolize(graph, seeds, bounds, /*infer=*/false);
+  std::map<std::string, int64_t> minimums;
+  symbolize(graph, seeds, bounds, /*infer=*/false, &minimums);
 
   std::map<std::string, capture::SymbolSpec::Symbol> symbols;
   for (const Seed &seed : seeds) {
     capture::SymbolSpec::Symbol &symbol = symbols[seed.symbol];
     symbol.name = seed.symbol;
+    if (auto found = minimums.find(seed.symbol); found != minimums.end())
+      symbol.minimum = found->second;
     symbol.maximum = bounds.at(seed.symbol);
     symbol.places.push_back({seed.tensor, seed.dimension, 1});
   }
