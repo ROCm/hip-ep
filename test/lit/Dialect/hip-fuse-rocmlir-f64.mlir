@@ -4,6 +4,14 @@
 // rocMLIR's blockwise load rejects f64, so an f64 dot stays on hipBLASLt and
 // an f64 cast stays a HIP cast. The second hip-mlir-opt re-verifies the
 // outlined kernels.
+//
+// These cases pin that behavior. They do not isolate the f64 gates in
+// FuseRocMlirAnchor.cpp and RocMlirFusionPredicates.h: with both gates
+// disabled, each shape below still stays out of the kernel, because the
+// anchor and elementwise planners reject f64 on their own. The cast gate
+// covers isFusablePointwise (gemm-gemm, hoisting, sibling merge, Winograd
+// readers), not the elementwise grouping: an f16 -> f64 -> f16 cast chain in
+// front of an f16 matmul still joins its kernel.
 
 // RUN: hip-mlir-opt --split-input-file --hip-rocmlir-prepare-quant \
 // RUN:   --hip-fuse-rocmlir-elementwise --hip-fuse-rocmlir-anchor %s \
