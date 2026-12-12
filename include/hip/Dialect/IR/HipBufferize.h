@@ -14,6 +14,51 @@
 namespace mlir {
 namespace hip {
 
+/// A destination-style HIP op's bufferization: each tensor operand its buffer,
+/// each result its init's.
+inline LogicalResult bufferizeHipDestinationStyleOp(
+    Operation *op, RewriterBase &rewriter,
+    const bufferization::BufferizationOptions &options,
+    bufferization::BufferizationState &state) {
+  auto dstOp = cast<DestinationStyleOpInterface>(op);
+
+  SmallVector<Value> newOperands;
+  for (OpOperand &operand : op->getOpOperands()) {
+    if (isa<TensorType>(operand.get().getType())) {
+      FailureOr<Value> buffer =
+          getBuffer(rewriter, operand.get(), options, state);
+      if (failed(buffer))
+        return failure();
+      newOperands.push_back(*buffer);
+    } else {
+      newOperands.push_back(operand.get());
+    }
+  }
+
+  OperationState newState(op->getLoc(), op->getName().getStringRef());
+  newState.addOperands(newOperands);
+  newState.addAttributes(op->getAttrs());
+  newState.propertiesAttr = op->getPropertiesAsAttribute();
+  rewriter.create(newState);
+
+  SmallVector<Value> replacements;
+  for (OpResult result : op->getResults()) {
+    if (!isa<TensorType>(result.getType())) {
+      replacements.push_back(result);
+      continue;
+    }
+    OpOperand *initOperand = dstOp.getTiedOpOperand(result);
+    FailureOr<Value> initBuffer =
+        getBuffer(rewriter, initOperand->get(), options, state);
+    if (failed(initBuffer))
+      return failure();
+    replacements.push_back(*initBuffer);
+  }
+
+  bufferization::replaceOpWithBufferizedValues(rewriter, op, replacements);
+  return success();
+}
+
 template <typename OpTy>
 struct HipDstBufferizableModel
     : public bufferization::DstBufferizableOpInterfaceExternalModel<
@@ -21,43 +66,31 @@ struct HipDstBufferizableModel
   LogicalResult bufferize(Operation *op, RewriterBase &rewriter,
                           const bufferization::BufferizationOptions &options,
                           bufferization::BufferizationState &state) const {
-    auto dstOp = cast<DestinationStyleOpInterface>(op);
+    return bufferizeHipDestinationStyleOp(op, rewriter, options, state);
+  }
+};
 
-    SmallVector<Value> newOperands;
-    for (OpOperand &operand : op->getOpOperands()) {
-      if (isa<TensorType>(operand.get().getType())) {
-        FailureOr<Value> buffer =
-            getBuffer(rewriter, operand.get(), options, state);
-        if (failed(buffer))
-          return failure();
-        newOperands.push_back(*buffer);
-      } else {
-        newOperands.push_back(operand.get());
-      }
-    }
+// hip.set_rows reads its destination and writes its output, the destination
+// with rows written: when they are one buffer the kernel only writes the
+// rows. Its own read of the destination so never conflicts with its own write
+// of the output, and a write into a state the graph already wrote is done in
+// place.
+struct SetRowsBufferizableModel
+    : public bufferization::DstBufferizableOpInterfaceExternalModel<
+          SetRowsBufferizableModel, SetRowsOp> {
+  LogicalResult bufferize(Operation *op, RewriterBase &rewriter,
+                          const bufferization::BufferizationOptions &options,
+                          bufferization::BufferizationState &state) const {
+    return bufferizeHipDestinationStyleOp(op, rewriter, options, state);
+  }
 
-    OperationState newState(op->getLoc(), op->getName().getStringRef());
-    newState.addOperands(newOperands);
-    newState.addAttributes(op->getAttrs());
-    newState.propertiesAttr = op->getPropertiesAsAttribute();
-    rewriter.create(newState);
-
-    SmallVector<Value> replacements;
-    for (OpResult result : op->getResults()) {
-      if (!isa<TensorType>(result.getType())) {
-        replacements.push_back(result);
-        continue;
-      }
-      OpOperand *initOperand = dstOp.getTiedOpOperand(result);
-      FailureOr<Value> initBuffer =
-          getBuffer(rewriter, initOperand->get(), options, state);
-      if (failed(initBuffer))
-        return failure();
-      replacements.push_back(*initBuffer);
-    }
-
-    bufferization::replaceOpWithBufferizedValues(rewriter, op, replacements);
-    return success();
+  bool isNotConflicting(Operation *op, OpOperand *uRead,
+                        OpOperand *uConflictingWrite,
+                        const bufferization::AnalysisState &) const {
+    auto setRows = cast<SetRowsOp>(op);
+    return uRead->getOwner() == op && uConflictingWrite->getOwner() == op &&
+           uRead == &setRows.getDestinationMutable() &&
+           uConflictingWrite == &setRows.getOutputMutable();
   }
 };
 
@@ -191,6 +224,9 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     SsmScanOp::attachInterface<HipDstBufferizableModel<SsmScanOp>>(*ctx);
     SsmConvGgmlCacheOp::attachInterface<
         HipDstBufferizableModel<SsmConvGgmlCacheOp>>(*ctx);
+    SetRowsOp::attachInterface<SetRowsBufferizableModel>(*ctx);
+    HeadNormRopeOp::attachInterface<HipDstBufferizableModel<HeadNormRopeOp>>(
+        *ctx);
     StridedGatherOp::attachInterface<HipDstBufferizableModel<StridedGatherOp>>(
         *ctx);
     MoeRouteOp::attachInterface<HipDstBufferizableModel<MoeRouteOp>>(*ctx);

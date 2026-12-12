@@ -2605,6 +2605,35 @@ HIP_KERNEL_API int hip_hyper_connection_post_mix_norm_quant(
     void* a_quant,
     void* a_scale);
 
+/* Attention heads' rows made ready in one pass. Each row of F32 `rows`
+ * [tokens, width] is taken head by head: with `norm` (F32 [norm_width]) the
+ * head of norm_width values is RMS-normalized (epsilon) and multiplied by it;
+ * with `cos` and `sin` [tokens, rotary_dim / 2] each of `rope_heads` heads is
+ * rotated as hip_rope_forward rotates - its first rotary_dim values paired,
+ * adjacent when `interleaved`, rotary_dim / 2 apart otherwise (a rotated
+ * head is the normalized one). hip_ggml_set_rows (GGML's SET_ROWS) writes
+ * row t into row indices[t] (i32 or i64 by `index_bytes`) of the f16 or f32
+ * (`state_bytes`) state `output` [capacity, width], an index out of
+ * [0, capacity) writing nothing; hip_ggml_head_norm_rope writes F32 rows
+ * [tokens, width] times `scale`. */
+HIP_KERNEL_API int hip_ggml_set_rows(void *stream, const float *rows,
+                                     const void *indices, int index_bytes,
+                                     const float *cos, const float *sin,
+                                     const float *norm, int64_t norm_width,
+                                     float epsilon, void *output,
+                                     int state_bytes, int64_t tokens,
+                                     int64_t width, int64_t capacity,
+                                     int interleaved, int64_t rope_heads,
+                                     int64_t rotary_dim);
+HIP_KERNEL_API int hip_ggml_head_norm_rope(void *stream, const float *rows,
+                                           const float *cos, const float *sin,
+                                           const float *norm,
+                                           int64_t norm_width, float epsilon,
+                                           float scale, float *output,
+                                           int64_t tokens, int64_t width,
+                                           int interleaved, int64_t rope_heads,
+                                           int64_t rotary_dim);
+
 /* The F32 pre-mix and post-mix-norm (llama.cpp's ggml path) that also write
  * `output` / `normed` as Q8_1 blocks into `quantized`, as hip_quantize_q8_1
  * writes them with K a multiple of 32 dividing the row (hidden % 32 == 0):
