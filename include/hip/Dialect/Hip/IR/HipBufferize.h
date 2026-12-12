@@ -190,6 +190,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
         HipDstBufferizableModel<GatedDeltaNetGgmlCacheOp>>(*ctx);
     KQuantGetRowsOp::attachInterface<HipDstBufferizableModel<KQuantGetRowsOp>>(
         *ctx);
+    SsmConvGgmlCacheOp::attachInterface<
+        HipDstBufferizableModel<SsmConvGgmlCacheOp>>(*ctx);
     SsmScanOp::attachInterface<HipDstBufferizableModel<SsmScanOp>>(*ctx);
     GatedDeltaNetGgmlPackedOp::attachInterface<
         HipDstBufferizableModel<GatedDeltaNetGgmlPackedOp>>(*ctx);

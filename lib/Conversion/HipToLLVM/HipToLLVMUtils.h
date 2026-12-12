@@ -186,6 +186,7 @@ inline constexpr const char *kWrapKQuantGetRows = "wrap_kquant_get_rows";
 inline constexpr const char *kWrapSsmScan = "wrap_ssm_scan";
 inline constexpr const char *kWrapGatedDeltaNetGgmlPacked =
     "wrap_gated_delta_net_ggml_packed";
+inline constexpr const char *kWrapSsmConvGgmlCache = "wrap_ssm_conv_ggml_cache";
 inline constexpr const char *kWrapMoeRoute = "wrap_moe_route";
 inline constexpr const char *kWrapStridedGather = "wrap_strided_gather";
 inline constexpr const char *kWrapTokenMajorGqa = "wrap_token_major_gqa";

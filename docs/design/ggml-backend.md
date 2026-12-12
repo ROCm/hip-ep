@@ -201,7 +201,14 @@ what it views, depth first), then the node -, and the library checks it;
    copied into a recurrent state's slots (llama.cpp's speculative decoding
    keeps one per token it may roll back), are written there by the rule
    itself (`hip.gated_delta_net_ggml_cache`) rather than after its attention
-   and then copied. A packed
+   and then copied; a one-slot cache's (one sequence, no rollback) is read
+   and written in place, and one sequence's rule over the packed rows of
+   its convolution (q, k and v heads of one row, the gate and beta of their
+   projections' columns) is `hip.gated_delta_net_ggml_packed`. A
+   convolution of one sequence (`SSM_CONV`) with its state carried in a
+   cache is `hip.ssm_conv_ggml_cache`, which reads the state's columns and
+   a projection's columns (Mamba-2's xBC, with its bias) in place and writes
+   the next state back; the scan reads xBC as the convolution left it. A packed
    weight is a `u8` input of its blocks, which the K-quant kernels read
    where llama.cpp loaded them.
 
@@ -293,7 +300,7 @@ routing in `qmoe_kernel.hip`):
 | `hip.kquant_mul_mat_id_swiglu_q8_1` | the experts' gate and up projections, their biases and their SwiGLU, SWIGLU_OAI or GEGLU; the gate and up rows of one fused gate-up weight too |
 | `hip.kquant_mul_mat_id_weighted_sum_q8_1` | the experts' down projections and biases summed by the routes' weights, plus a shared expert's output - or its down projection (Q8_0), made here |
 | `hip.token_major_gqa` | grouped-query attention over a token-major F16 KV cache under an additive mask, with attention sinks, its values the cache's or the keys' first columns (llama.cpp's tile kernel) |
-| `hip.ssm_scan` | a Mamba-2 layer's selective state-space scan (GGML's SSM_SCAN, one decay a head): the outputs, then each sequence's final state |
+| `hip.ssm_scan` | a Mamba-2 layer's selective state-space scan (GGML's SSM_SCAN, one decay a head): the outputs, then each sequence's final state (or the states over the cache they were read from), with D x and dt's bias added on the way |
 | `hip.rms_norm_q8_1` | an RMS norm of a row's groups (a weight a group, or one for all), its input optionally a SwiGLU's (Mamba-2's gated norm), in Q8_1 |
 
 The packed-weight kernels read the K-quants Q4_K, Q5_K and Q6_K with products
