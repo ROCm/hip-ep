@@ -15,6 +15,7 @@
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
+#include "llvm/ADT/Sequence.h"
 
 namespace mlir {
 namespace hip {
@@ -234,7 +235,7 @@ struct FuseKQuantMoeWeightedSum final : OpRewritePattern<AddOp> {
         weightedType.getDimSize(2) != selectedExperts ||
         weightedType.getDimSize(3) != outputType.getDimSize(3))
       return failure();
-    for (int64_t route = 0; route < selectedExperts; ++route) {
+    for (int64_t route : llvm::seq<int64_t>(selectedExperts)) {
       if (!isCanonicalRouteSlice((*leaves)[route], weighted, route, outputType))
         return failure();
     }
@@ -292,7 +293,7 @@ struct FuseKQuantMoeWeightedSum final : OpRewritePattern<AddOp> {
     // Destination-style operations retain write effects even after their
     // tensor results become dead. The match above proves this complete region,
     // so erase its consumers before its producers instead of relying on DCE.
-    for (size_t index = 1; index < adds.size(); ++index) {
+    for (size_t index : llvm::seq<size_t>(1, adds.size())) {
       replaceShapeOnlyUses(rewriter, adds[index].getResultTensors().front(),
                            quantizedActivation);
       rewriter.eraseOp(adds[index]);

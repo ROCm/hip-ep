@@ -11,7 +11,7 @@
 
 #include "HipToLLVMUtils.h"
 
-#include "hip/Dialect/IR/HipKQuant.h"
+#include "hip/Dialect/Hip/IR/HipKQuant.h"
 
 namespace mlir {
 namespace hip {
@@ -322,6 +322,31 @@ struct KQuantGetRowsOpLowering
   }
 };
 
+/// The output's extents, the offset and strides, and the elements' bytes.
+struct StridedGatherOpLowering
+    : public ConvertOpToLLVMPattern<StridedGatherOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(StridedGatherOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto outputType = cast<MemRefType>(op.getOutput().getType());
+    SmallVector<Value> scalars{
+        createI64(rewriter, loc,
+                  outputType.getElementType().getIntOrFloatBitWidth() / 8)};
+    for (Value extent :
+         getDimensions(outputType, adaptor.getOutput(), rewriter, loc))
+      scalars.push_back(extent);
+    scalars.push_back(adaptor.getOffset());
+    for (Value stride : adaptor.getStrides())
+      scalars.push_back(stride);
+    return callWrapper(op, kWrapStridedGather, adaptor.getCtx(),
+                       {adaptor.getSource(), adaptor.getOutput()}, scalars,
+                       rewriter);
+  }
+};
+
 // The cache shape gives C, G and D; the query B, S and H; the mask's batch is
 // 1 or B. The mask's and the output's S go along for the wrapper to check
 // against the query's.
@@ -375,12 +400,7 @@ struct TokenMajorGqaOpLowering
 
 void populateKQuantLoweringPatterns(const LLVMTypeConverter &converter,
                                     RewritePatternSet &patterns) {
-  patterns.add<QuantizeQ8_1OpLowering, SkipRmsNormQ8_1OpLowering,
-               KQuantMatmulOpLowering, KQuantMatmulQ8_1OpLowering,
-               KQuantSwigluQ8_1OpLowering, KQuantMulMatIdQ8_1OpLowering,
-               KQuantMulMatIdSwigluQ8_1OpLowering,
-               KQuantMulMatIdWeightedSumQ8_1OpLowering, KQuantGetRowsOpLowering,
-               TokenMajorGqaOpLowering>(converter);
+  patterns.add<QuantizeQ8_1OpLowering, SkipRmsNormQ8_1OpLowering, KQuantMatmulOpLowering, KQuantMatmulQ8_1OpLowering, KQuantSwigluQ8_1OpLowering, KQuantMulMatIdQ8_1OpLowering, KQuantMulMatIdSwigluQ8_1OpLowering, KQuantMulMatIdWeightedSumQ8_1OpLowering, KQuantGetRowsOpLowering, StridedGatherOpLowering, TokenMajorGqaOpLowering>(converter);
 }
 
 } // namespace hip

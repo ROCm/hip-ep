@@ -9,6 +9,7 @@
 #include "ut_rank_input.h"
 #include "ut_gpu_frequency.h"
 #include "ut_case_input.h"
+#include "ut_gqa_input_binding.h"
 
 #include <cassert>
 #include <iostream>
@@ -33,6 +34,21 @@ void checkTotals(const Result& r) {
 }  // namespace
 
 int main() {
+  // COPY custom inputs must be rejected before any host KV indexing.
+  for (int hpg : {4, 5, 6, 8})
+    assert(!gqaCopyInputError(1, hpg * 2, 2, 128, 16, 2, 0, 0, 64));
+  assert(!gqaCopyInputError(1, 8, 2, 128, 16, 16, 0, 64, 64));
+  for (int total : {-1, 0, 1, 17})
+    assert(gqaCopyInputError(1, 8, 2, 128, 16, total, 0, 0, 64));
+  assert(gqaCopyInputError(2, 8, 2, 128, 16, 2, 0, 0, 64));
+  assert(gqaCopyInputError(1, 8, 0, 128, 16, 2, 0, 0, 64));
+  assert(gqaCopyInputError(1, 0, 2, 128, 16, 2, 0, 0, 64));
+  assert(gqaCopyInputError(1, 9, 2, 128, 16, 2, 0, 0, 64));
+  assert(gqaCopyInputError(1, 6, 2, 128, 16, 2, 0, 0, 64));
+  assert(gqaCopyInputError(1, 8, 2, 64, 16, 2, 0, 0, 64));
+  assert(gqaCopyInputError(1, 8, 2, 128, 16, 2, 1, 0, 64));
+  for (int splits : {-1, 65})
+    assert(gqaCopyInputError(1, 8, 2, 128, 16, 2, 0, splits, 64));
   {
     using namespace hipdnn_ep_test::input;
     int m = 0, k = 0, n = 0;
@@ -428,6 +444,36 @@ int main() {
     try { emitCsvBinding("shape", "cfg", "PASS", 0.0, 0.5); assert(false); }
     catch (const std::runtime_error&) {}
     assert(jsonString("\"a\\b\n") == "\"\\\"a\\\\b\\n\"");
+  }
+  assert(completedRecords.empty() && currentCase.leaf.empty());
+  {
+    CaseScope scope("test/leaf", "shape", "complete_entry");
+    ResultCapture capture;
+    auto intended = rememberResult(0.5);
+    const auto captured = capture.recordId(0.5);
+    assert(captured == intended);
+    auto other = rememberResult(0.5);
+    // Equal medians still reject implicit binding; explicit identity selects
+    // the intended invocation even after another implementation is timed.
+    try { emitCsvBinding("shape", "cfg", "PASS", 0.0, 0.5); assert(false); }
+    catch (const std::runtime_error&) {}
+    emitCsvBinding("shape", "cfg", "PASS", 0.0, 0.5, captured);
+    assert(completedRecords[0].bound && !completedRecords[1].bound);
+    try { emitCsvBinding("shape", "cfg", "PASS", 0.0, 0.5, captured); assert(false); }
+    catch (const std::runtime_error&) {}
+    try { emitCsvBinding("shape", "cfg", "PASS", 0.0, 0.25, other); assert(false); }
+    catch (const std::runtime_error&) {}
+    try { emitCsvBinding("foreign", "cfg", "PASS", 0.0, 0.5, other); assert(false); }
+    catch (const std::runtime_error&) {}
+    try { emitCsvBinding("shape", "cfg", "PASS", 0.0, 0.5, nextRecordId); assert(false); }
+    catch (const std::runtime_error&) {}
+    try { (void)capture.recordId(0.5); assert(false); }
+    catch (const std::runtime_error&) {}
+    ResultCapture empty;
+    try { (void)empty.recordId(0.5); assert(false); }
+    catch (const std::runtime_error&) {}
+    emitCsvBinding("shape", "cfg", "PASS", 0.0, 0.5, other);
+    assert(completedRecords[1].bound);
   }
   assert(completedRecords.empty() && currentCase.leaf.empty());
   std::cout << "UT adaptive timing policy: PASS\n";
