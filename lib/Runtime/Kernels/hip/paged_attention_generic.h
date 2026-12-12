@@ -237,9 +237,12 @@ inline int launch(void *stream_ptr, const hip_paged_attention_f16_desc &d,
       static_cast<__half*>(d.k_pool),static_cast<__half*>(d.v_pool),meta,
       d.tokens,d.batch,d.kv_num_heads,d.head_dim,d.page_size,d.table_columns,slots,status);
   if(hipGetLastError()!=hipSuccess)return HIP_PAGED_ATTENTION_HIP_ERROR;
+  int device=0;
   int wave=32;
-  if(hipDeviceGetAttribute(&wave,hipDeviceAttributeWarpSize,0)!=hipSuccess)
+  if(hipGetDevice(&device)!=hipSuccess||
+     hipDeviceGetAttribute(&wave,hipDeviceAttributeWarpSize,device)!=hipSuccess){
     return HIP_PAGED_ATTENTION_HIP_ERROR;
+  }
   const int waves=kAttentionThreads/wave;
   const size_t shared=(2*size_t(waves)+size_t(waves)*d.head_dim)*sizeof(float);
   const float scale=d.scale==0?1.0f/std::sqrt(float(d.head_dim)):d.scale;
