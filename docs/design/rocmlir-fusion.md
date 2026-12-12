@@ -17,6 +17,7 @@ fusion for the EP, `hip-rocmlir-compiler`, `rocmlir-pipeline` and the
 `hip-rocmlir-fusion` pipeline of `hip-mlir-opt`:
 
 ```
+func.func(hip-merge-sibling-matmuls)
 func.func(hip-hoist-pointwise-over-views)
 func.func(hip-rocmlir-prepare-quant)
 func.func(hip-fuse-rocmlir-elementwise)
@@ -28,6 +29,48 @@ hip-rocmlir-fusion-report        (only with a report file)
 
 The passes change only `main_graph`. `hip-decompose-conv-transpose` runs
 before the fusion, because rocMLIR has no transposed-convolution anchor.
+
+## hip-merge-sibling-matmuls
+
+Matmuls, gemms (with or without `transB`), 4-bit matmul_nbits ops and ungrouped
+convolutions that apply constant weights to one activation become one op over
+the weights concatenated along N (a convolution's output channels), and each
+result becomes a `tensor.extract_slice` of the merged result (a channel slice
+for a convolution). Convolutions must have equal kernel shape, strides, pads and
+dilations. The slices are strided views, so the merge pays only when the
+readers take them in place. A sibling therefore joins only in the entry block of
+`main_graph`, and only when its one reader is an anchor, through fusable views
+and pointwise ops that each have one reader. Each pointwise op lowers inside a
+kernel (a floating-point mod does not) and takes the slice as an input; its other
+tensor inputs (a bias, say) must be static, since the prologue module takes them
+as kernel inputs. Their full-size loads, repeated on each reload of the anchor
+operand, must fit the same budget the anchor planner applies to a prologue
+((its prologue load budget), applied per prologue module: a broadcast or a slice
+ends one module and starts the next, and an expand to a run-time shape stays
+outside. A pointwise op with a second tensor input must start from a
+`tensor.empty`, and every tensor on the path must be a kernel I/O type (not
+f64). Otherwise the planner leaves the op outside the kernel and the slice is
+copied. The anchor reads the slice as data
+(a filter, bias or gemm C does not count) and has only static operands. The anchor pass then
+takes the slice as a view of the anchor operand or inside a prologue module. A
+graph output, a reader in a nested region, or a HIP-op reader would copy it.
+
+The pointwise ops that follow every member of a group in the same way, such as
+a Relu after each convolution, run once on the merged result, before the slices.
+The kernel of the wide op then takes them as its epilogue, and the readers take
+plain slices that carry no pointwise work of their own. Only the leading ops
+that all members share move, and each member's remaining ops stay on its slice.
+An epilogue op must map one tensor operand element by element, take only inline
+scalar constants besides it, keep the type, lower inside a kernel, and be the
+only reader of the op before it. An op is cloned before the first member, so any
+other operand it keeps (a context, say) must be defined before that member;
+otherwise the op and the ops after it stay on the slices. A float matmul or
+gemm that the merge widens to at most 64 columns over a reduction at least 16
+times as deep relies on split-K (see the anchor planning below), so only the
+leading ops it keeps under split-K move.
+
+The pass runs first so that `hip-rocmlir-prepare-quant` splits a merged
+matmul_nbits like any other.
 
 The fusion has two steps. The first step groups the pointwise ops into
 `hip.rocmlir_elementwise` modules without any anchor. The second step plans
@@ -186,6 +229,22 @@ and a `hip.qlinear_matmul` that can become integer anchors, and a `hip.conv`
 of dequantizes. An anchor has static shapes and no i32 input. The pass makes
 a plan for every anchor first, and then outlines the plans.
 
+### Input views
+
+Before any epilogue, each anchor claims the views that only it reads, back from
+each of its operands: transposes, static reshapes, slices and expands, through
+the same chain that the outline later absorbs. The anchor reads such a view
+through its input transform maps at no cost, so the anchor that produces the
+value keeps its natural layout. No epilogue takes a claimed view. Without the
+claim, the epilogue of the producer would take a transpose that feeds another
+anchor and store through the inverted view, a strided write, for a read that
+the consumer does at no cost. A K projection that feeds an attention matmul
+through a reshape and a transpose is the typical case.
+
+Only views are claimed this early. A pointwise module between two anchors still
+goes to the epilogue of the first one, which computes it once, and not to the
+prologue of the second, which recomputes it on every reload.
+
 ### Epilogue
 
 The pass plans the epilogues of all anchors in block order. Thus a module
@@ -212,8 +271,9 @@ kernel when these conditions are true:
   configurations.
 
 A transpose or a static reshape outside any module that reads the kernel is
-also an epilogue op. So is a chain of single-use reshapes without an init
-that leads from a kernel value to such a view or to a module. The kernel
+also an epilogue op, unless another anchor claimed it as an input view. So is a
+chain of single-use reshapes without an init that leads from a kernel value to
+such a view or to a module. The kernel
 cannot store such a reshape, so it goes in only with the op at the end of the
 chain.
 
@@ -450,8 +510,8 @@ the A operand of the second gemm through pointwise ops and row-only reshapes
 
 ## Options
 
-`arch` and `gemm-gemm-accel-types` describe the target. `standalone-elementwise`
-and `int4-weights` are the fusion switches.
+`arch` and `gemm-gemm-accel-types` describe the target.
+`standalone-elementwise` and `int4-weights` are the fusion switches.
 
 | Option | EP value | Effect |
 |---|---|---|

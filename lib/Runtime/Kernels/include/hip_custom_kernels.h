@@ -47,6 +47,204 @@
 extern "C" {
 #endif
 
+/* FP16 paged causal self-attention. The descriptor is host resident; every
+ * tensor, metadata and workspace pointer is device accessible on stream.
+ * Q/O: [T,Hq,D], new K/V: [T,Hkv,D], pools: [P,S,Hkv,D], table: [B,M].
+ * cum[B+1] starts at zero and ends at T; past[B] is the length BEFORE append.
+ * All inputs and metadata are readonly. K/V pools are updated in place.
+ * Prefill and decode are separate calls selected explicitly by phase. Decode
+ * accepts zero or one new token per request; empty requests produce no rows.
+ *
+ * Caller owns page allocation/COW: each appended physical slot has one writer
+ * and cannot alias another request's historical read region. Readonly prefix
+ * sharing is allowed. No allocator, reference counts or full-history gather.
+ * O/workspace/pools are mutually disjoint and cannot overlap readonly inputs.
+ * Readonly inputs may alias each other. Keep all storage and metadata stable
+ * until stream completion; workspace reuse requires completion of its last call.
+ *
+ * Rotary is optional split-half full-D only (rotary_dim == D, interleaved=0).
+ * cos/sin: [max_position,D/2], FP16, indexed by past[b]+local query position.
+ * Only Q and NEW K rotate, with FP16 storage rounding; V and old K do not.
+ * local_window_size <= 0 means full causal history, W>0 includes current token.
+ * scale=0 selects 1/sqrt(D); finite positive scale is used unchanged.
+ * softcap=0 only. Prefill D256 with positive window is unsupported.
+ * D: 64/96/128/256. Decode Hq/Hkv: 1/2/3/4/5/6/8/16, plus 9 at D128.
+ * Prefill accepts positive integer Hq/Hkv. The public entry uses a geometry
+ * heuristic; decode adapts splits on device to the effective length/window (up to 64).
+ * Explicit preparation below permits online tuning outside hot submissions.
+ *
+ * Workspace query is CPU-only, independent of metadata values/pointers. Align
+ * Q/new K/new V/pools/O need 16-byte alignment, int32 metadata needs 4-byte
+ * alignment, and cos/sin need 2-byte alignment. Sizes and launch-grid products
+ * must fit size_t and the internal signed 32-bit grid index. Align
+ * workspace to 256 bytes. On a successful nonempty submission its first int32
+ * is device status (hip_paged_attention_device_status_t). Read it by D2H AFTER
+ * stream completion. Zero host return means launches submitted, not valid O.
+ * Metadata is validated on device before append; error suppresses all writes
+ * to O/pools. HIP execution failures still require the usual stream error check.
+ * T=0 is a no-launch no-op after geometry/options validation; null storage is
+ * permitted, required workspace=0, and no device-status word is written.
+ */
+typedef enum hip_paged_attention_phase_t {
+  HIP_PAGED_ATTENTION_PREFILL = 0,
+  HIP_PAGED_ATTENTION_DECODE = 1
+} hip_paged_attention_phase_t;
+
+typedef enum hip_paged_attention_status_t {
+  HIP_PAGED_ATTENTION_SUCCESS = 0,
+  HIP_PAGED_ATTENTION_INVALID_ARGUMENT = -1,
+  HIP_PAGED_ATTENTION_UNSUPPORTED = -2,
+  HIP_PAGED_ATTENTION_WORKSPACE_TOO_SMALL = -3,
+  HIP_PAGED_ATTENTION_HIP_ERROR = -4
+} hip_paged_attention_status_t;
+
+typedef enum hip_paged_attention_device_status_t {
+  HIP_PAGED_ATTENTION_DEVICE_SUCCESS = 0,
+  HIP_PAGED_ATTENTION_BAD_CUM = 1,
+  HIP_PAGED_ATTENTION_BAD_PAST = 2,
+  HIP_PAGED_ATTENTION_BAD_DECODE_LENGTH = 3,
+  HIP_PAGED_ATTENTION_POST_OVERFLOW = 4,
+  HIP_PAGED_ATTENTION_TABLE_TOO_SMALL = 5,
+  HIP_PAGED_ATTENTION_BAD_PAGE = 6,
+  HIP_PAGED_ATTENTION_BAD_POSITION = 7,
+  HIP_PAGED_ATTENTION_WRITE_CONFLICT = 8
+} hip_paged_attention_device_status_t;
+
+typedef struct hip_paged_attention_f16_desc {
+  const void *q, *k_new, *v_new;
+  void *k_pool, *v_pool, *o;
+  const int32_t *block_table, *cum, *past_seqlens;
+  const void *cos_cache, *sin_cache;
+  int32_t batch, tokens, num_heads, kv_num_heads, head_dim;
+  int32_t num_pages, page_size, table_columns, max_position;
+  hip_paged_attention_phase_t phase;
+  int32_t do_rotary, rotary_interleaved, rotary_dim;
+  int32_t local_window_size;
+  float scale, softcap;
+} hip_paged_attention_f16_desc;
+
+/* Legacy Page geometry. Decode: bkv=0, explicit power-of-two splits 1..64. Prefill:
+ * splits=0, bkv=16/32/64 (D<=128), 16/32 (D256 without window).
+ * Table/native IDs are never passed to the configured entry. */
+typedef struct hip_paged_attention_f16_config {
+    int splits;
+    int bkv;
+} hip_paged_attention_f16_config;
+HIP_KERNEL_API int hip_paged_attention_f16_configured(
+    void* stream, const hip_paged_attention_f16_desc* desc,
+    void* workspace, size_t workspace_bytes,
+    const hip_paged_attention_f16_config* config);
+
+/* Versioned geometry. Decode splits=0 selects device-length adaptive dispatch;
+ * positive splits retain explicit power-of-two geometry. Decode hb=0 retains
+ * scalar GQA; D256 hb=1/2/3 groups that many heads and must divide Hq/Hkv.
+ * Other decode geometry fields remain zero. D128 full-history Page uses the
+ * shared ND2/ND4 geometry (qw=0, mt=1, bkv=16/32); D256 keeps that layout.
+ * The original two-int configured ABI above
+ * keeps its fixed legacy layout. Size is checked before reading this config.
+ * An all-zero config selects the retained upstream generic fallback when the
+ * descriptor is outside the optimized geometry. It has no tunable choices. */
+typedef struct hip_paged_attention_f16_config_v2 {
+    int splits, bkv, hb, qw, mt, nd;
+} hip_paged_attention_f16_config_v2;
+HIP_KERNEL_API int hip_paged_attention_f16_configured_v2(
+    void* stream, const hip_paged_attention_f16_desc* desc,
+    void* workspace, size_t workspace_bytes,
+    const hip_paged_attention_f16_config_v2* config, size_t config_size);
+
+/* Explicit online preparation. Size-checks config before reading/writing it.
+ * Runs the validated append once, then tunes shared GQA attention launches on
+ * these actual buffers. This call synchronizes and must stay outside hot calls
+ * and graph capture. It may write valid O/pools; invalid metadata retains the
+ * usual device-status/no-visible-writes contract and returns a safe default.
+ * No implicit cache, metadata readback, or tuning occurs in configured_v2.
+ * Caller owns the returned config and its shape/device applicability. */
+HIP_KERNEL_API int hip_paged_attention_f16_prepare_v2(
+    void* stream,const hip_paged_attention_f16_desc* desc,
+    void* workspace,size_t workspace_bytes,
+    hip_paged_attention_f16_config_v2* config,size_t config_size);
+
+/* Read back the last successfully selected launch on this host thread. */
+HIP_KERNEL_API int hip_paged_attention_f16_last_config_v2(
+    hip_paged_attention_f16_config_v2* config, size_t config_size);
+
+HIP_KERNEL_API int hip_paged_attention_f16_workspace_size(
+    const hip_paged_attention_f16_desc *desc, size_t *bytes);
+HIP_KERNEL_API int hip_paged_attention_f16(
+    void *stream, const hip_paged_attention_f16_desc *desc,
+    void *workspace, size_t workspace_bytes);
+
+/* Compiler/runtime bridge. Metadata values are read every invocation; only
+ * measured geometry is cached. The optional host/device information pair is
+ * coherent mapped storage owned by RuntimeState. A null pair uses a synchronous
+ * readback of the scratch information instead. No tensor data is host-mapped.
+ * The session status is sticky: prior failure suppresses cache/output writes,
+ * and device validation reports to the existing inference completion check.
+ * Host return 0 submits work; the consumer must complete the stream and check
+ * the session status, as for other asynchronous runtime operators. */
+typedef struct hip_paged_attention_runtime_info {
+  int32_t status, max_queries, max_kv, min_kv;
+} hip_paged_attention_runtime_info;
+HIP_KERNEL_API int hip_paged_attention_f16_runtime(
+    void *stream, const hip_paged_attention_f16_desc *desc,
+    void *workspace, size_t workspace_bytes,
+    hip_paged_attention_runtime_info *host_info,
+    hip_paged_attention_runtime_info *device_info, int32_t *session_status,
+    const void *key_cache_source, const void *value_cache_source);
+HIP_KERNEL_API int hip_paged_attention_copy_cache_checked(
+    void *stream, const void *key, const void *value, void *key_out,
+    void *value_out, size_t bytes, int32_t *status);
+/* The current thread's last successful runtime key; valid until the next
+ * runtime call on that thread. Read only for operator profiling. */
+HIP_KERNEL_API const char *hip_paged_attention_runtime_last_key(void);
+HIP_KERNEL_API const char *hip_paged_attention_runtime_last_source(void);
+HIP_KERNEL_API int hip_paged_attention_latch_status(
+    void *stream, int32_t *session_status, int code);
+
+/* Fused packed MRoPE -> FP16 Page. The attention math/config ABI is unchanged.
+ * page supplies V, pools, output, request/page metadata and attention options;
+ * page.do_rotary must be 0. Its q/k_new/cos_cache/sin_cache are unused.
+ * q/k_new: FP32 [T,Hq*D]/[T,Hkv*D]; cos/sin: FP32 [max_position,R/2].
+ * position_ids is contiguous i64 [3,1,T] (or the same flattened [3,T]).
+ * It is independent of past_seqlens: cache append uses past+local token,
+ * whereas each rotary frequency uses its explicit temporal/height/width id.
+ * R=rotary_dim is positive/even and <=D; sections sum to R/2. Layout 0/1
+ * matches hip_mrope_forward. Out-of-cache positions retain its unrotated-copy
+ * semantics. FP32 rotation completes before a single FP16 rounding boundary.
+ * Only new K is rotated; history and V are never rotated. Q preparation and
+ * rotary/cast/paged-KV append share one kernel before the existing attention.
+ * All ordinary Page storage/status/window restrictions still apply. */
+typedef struct hip_paged_attention_mrope_f16_desc {
+  hip_paged_attention_f16_desc page;
+  const float *q, *k_new, *cos_cache, *sin_cache;
+  const int64_t *position_ids;
+  int32_t rotary_dim, max_position;
+  int32_t section_t, section_h, section_w, mrope_layout;
+  float rotary_scale;
+} hip_paged_attention_mrope_f16_desc;
+/* Compiled fused entry: all compute operands are device-accessible. The
+ * shared session status guards writes and is consumed at graph completion. */
+HIP_KERNEL_API int hip_paged_attention_mrope_f16_runtime_workspace_size(
+    const hip_paged_attention_mrope_f16_desc *desc, size_t *bytes);
+HIP_KERNEL_API int hip_paged_attention_mrope_f16_runtime(
+    void *stream, const hip_paged_attention_mrope_f16_desc *desc,
+    void *workspace, size_t workspace_bytes,
+    hip_paged_attention_runtime_info *host_info,
+    hip_paged_attention_runtime_info *device_info, int32_t *session_status,
+    const void *key_cache_source, const void *value_cache_source);
+HIP_KERNEL_API int hip_paged_attention_mrope_f16_workspace_size(
+    const hip_paged_attention_mrope_f16_desc *desc, size_t *bytes);
+HIP_KERNEL_API int hip_paged_attention_mrope_f16_configured_v1(
+    void *stream, const hip_paged_attention_mrope_f16_desc *desc,
+    void *workspace, size_t workspace_bytes,
+    const hip_paged_attention_f16_config_v2 *config, size_t config_size);
+/* Explicit untimed preparation; the same ownership/synchronization contract
+ * as hip_paged_attention_f16_prepare_v2. No tuning in configured_v1. */
+HIP_KERNEL_API int hip_paged_attention_mrope_f16_prepare_v1(
+    void *stream, const hip_paged_attention_mrope_f16_desc *desc,
+    void *workspace, size_t workspace_bytes,
+    hip_paged_attention_f16_config_v2 *config, size_t config_size);
+
 // tq4_mse_qr_v1: B1/Hq24/G4/D256, BSHD FP16 inputs, packed BNSD cache.
 // Each row is 33 u32 words: FP32 norm then 32 words of centroid indices.
 HIP_KERNEL_API size_t hip_tq4_decode_workspace(int valid_length);
@@ -4160,6 +4358,17 @@ HIP_KERNEL_API int hip_tensor_scatter(void *stream, void *output,
                                       int64_t update_len, int64_t row_bytes,
                                       int circular, int *device_error_flag);
 
+// seqlens_k[i] = lengths[i] - 1 on the device: int64 valid-row counts to the
+// int32 "total length - 1" form the GQA decode kernels read. A count outside
+// [min_len, min(max_len, INT32_MAX)] is clamped into it and sets
+// *device_error_flag (if not null) to -1. Returns -1 without launching when
+// min_len < 1 or the range is empty.
+HIP_KERNEL_API int hip_lengths_to_seqlens_k(void *stream,
+                                            const int64_t *lengths,
+                                            int32_t *seqlens_k, int64_t n,
+                                            int64_t min_len, int64_t max_len,
+                                            int *device_error_flag);
+
 /* =========================================================================
  * Causal Depthwise 1D Conv -- single-step "decode" path
  * =========================================================================
@@ -4633,6 +4842,55 @@ HIP_KERNEL_API int hip_gemv_f32_nk(void* stream, const void* a, const void* B,
 HIP_KERNEL_API int hip_gemm_wmma_fp16(void* stream, const void* A, const void* B,
                        void* C, int M, int K, int N);
 
+/* ==================================================================
+ * KV-Pareto KV-cache codecs (hip/kv_pareto/). Experimental: compiled by
+ * default (HIP_EP_ENABLE_KV_PARETO=ON), inference opt-in through
+ * HIPDNN_EP_USE_KV_PARETO=1. Implemented: per-token k8v8_g32_planar_v1.
+ * =========================================================================
+ *
+ * The codec lives inside the GQA cache tensors: each [1, 4, C, 140] FP16
+ * carrier tensor holds 4*C*280 bytes as a planar block of INT8 payload
+ * [4][C][256], BF16 scales [4][C][8] and INT8 zero points [4][C][8] (asymmetric
+ * per token, KV head and 32-channel group). Geometry: batch 1, 4 KV heads,
+ * head dimension 256, 16 or 24 query heads, FP16 activations, causal,
+ * C <= 262272 (a 256K prompt plus 128 generated tokens), at most 262144 new
+ * tokens per call. Return 0 on success and -1 on invalid arguments, an
+ * unsupported device or a launch failure. */
+#define HIP_EP_KV_PARETO_K8V8_WIDTH 140 /* FP16 carriers per token and head */
+/* Validated bounds, the same as Ring attention's (hip-ep PR #1366). */
+#define HIP_EP_KV_PARETO_MAX_CAPACITY 262272
+#define HIP_EP_KV_PARETO_MAX_NEW_TOKENS 262144
+/* 1 when this kernel library carries KV-Pareto device code and the current
+ * device is a validated target (gfx1151). */
+HIP_KERNEL_API int hip_kv_pareto_device_supported(void);
+HIP_KERNEL_API int hip_kv_pareto_k8v8_supported(int num_heads, int kv_num_heads,
+                                                int head_dim);
+/* Workspace bytes hip_kv_pareto_k8v8_gqa needs for this call (0 = unsupported). */
+HIP_KERNEL_API size_t hip_kv_pareto_k8v8_workspace(int num_heads, int seq_q,
+                                                   int past);
+/* Quantize `count` BSHD FP16 K/V tokens into cache rows [start, start+count). */
+HIP_KERNEL_API int hip_kv_pareto_k8v8_encode(void* stream, const void* key,
+                                             const void* value, void* k_cache,
+                                             void* v_cache, int start,
+                                             int count, int capacity);
+/* One GQA call over a K8V8 KV-Pareto cache; picks the phase itself.
+ * Q/K/V/output are BSHD FP16 with seq_q rows; `past` packed rows are already
+ * in the cache.
+ *   seq_q == 1 && past > 0: decode over packed history + direct current K/V;
+ *                           writes packed row `past`.
+ *   otherwise:              prefill over [dequantized history | direct new
+ *                           K/V]; writes packed rows [past, past + seq_q).
+ * prefill_config: optional {hb, qw, mt, bkv, nd} for the v8x flash prefill
+ * (hip_gqa_flash_prefill_v3_configured); NULL self-tunes online. */
+HIP_KERNEL_API int hip_kv_pareto_k8v8_gqa(void* stream, const void* query,
+                                          const void* key, const void* value,
+                                          void* k_cache, void* v_cache,
+                                          void* output, int num_heads,
+                                          int seq_q, int past, int capacity,
+                                          float scale, void* workspace,
+                                          size_t bytes,
+                                          const int* prefill_config);
+
 /* ===================================================================
  * K-quant projections and token-major GQA (hip/kquant, hip/token_major_gqa)
  *
@@ -4654,6 +4912,15 @@ HIP_KERNEL_API int hip_skip_rms_norm_q8_1(void *stream, const float *lhs,
                                           void *quantized_activation,
                                           int64_t row_count, int64_t K,
                                           float epsilon);
+
+/* A strided read of `src` made dense: element (i0, i1, i2, i3) of `dst`
+ * (extents[0..3], outermost first) is source element
+ * offset + sum(i_d * strides[d]); elements are moved as words of
+ * element_bytes (1, 2, 4 or 8). extents and strides are host arrays. */
+HIP_KERNEL_API int hip_strided_gather(void *stream, void *dst, const void *src,
+                                      int64_t element_bytes,
+                                      const int64_t *extents, int64_t offset,
+                                      const int64_t *strides);
 
 /* Two to eight rows run llama.cpp's MMVQ over several columns, whose
  * Q4_K/Q5_K minimums take the quants' integer sums as llama.cpp's do. */
@@ -4785,6 +5052,7 @@ HIP_KERNEL_API int hip_paged_attention(
     int64_t num_heads, int64_t kv_num_heads, int64_t num_tokens,
     int64_t head_size, int64_t batch, int64_t num_blocks, int64_t block_size,
     int64_t max_blocks, float scale, void *scratch, size_t scratch_bytes);
+
 
 #ifdef __cplusplus
 }
