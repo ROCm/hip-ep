@@ -181,11 +181,12 @@ static LogicalResult packedMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
 }
 
 /// `op` by a dense f32 or f16 weight (a router's gate, a model kept in
-/// f16): hip.matmul against the weight's rows, the weight widened to the
-/// activation's f32 first as GGML's f32 product computes it. hip.matmul
-/// pairs the weight's matrices with the input's batches one to one, or
-/// repeats a single matrix across all of them; GGML's repeat along one batch
-/// dimension but not the other is neither.
+/// f16): one static matrix as hip.ggml_dense_matmul, which reads it as it is
+/// stored for a decode step's few rows; otherwise hip.matmul against the
+/// weight's rows, the weight widened to the activation's f32 first as GGML's
+/// f32 product computes it. hip.matmul pairs the weight's matrices with the
+/// input's batches one to one, or repeats a single matrix across all of them;
+/// GGML's repeat along one batch dimension but not the other is neither.
 static LogicalResult denseMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
                                  Value context, Value input,
                                  Value weightOperand) {
@@ -204,6 +205,25 @@ static LogicalResult denseMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
              << "cannot lower GGML repeated matrix batch dimension "
              << dimension << " to HIP broadcasting";
     }
+  }
+  if (oneMatrix && weightType.hasStaticShape() &&
+      inputType.getElementType().isF32()) {
+    Value init =
+        createGgmlEmptyTensor(rewriter, op.getLoc(), resultType, input);
+    if (!init)
+      return failure();
+    SmallVector<Value> outputs{init};
+    if (!weightType.getElementType().isF32())
+      outputs.push_back(tensor::EmptyOp::create(
+          rewriter, op.getLoc(), weightType.getShape(), rewriter.getF32Type()));
+    SmallVector<Type> resultTypes;
+    for (Value output : outputs)
+      resultTypes.push_back(output.getType());
+    auto matmul =
+        hip::GgmlDenseMatmulOp::create(rewriter, op.getLoc(), resultTypes,
+                                       context, input, weightOperand, outputs);
+    rewriter.replaceOp(op, matmul.getResultTensors().front());
+    return success();
   }
   Value weight = castTensor(rewriter, op.getLoc(), context, weightOperand,
                             inputType.getElementType());
