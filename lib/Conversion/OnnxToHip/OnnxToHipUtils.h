@@ -16,6 +16,7 @@
 
 #include "hip/Conversion/HipConversionUtils.h"
 #include "hip/Conversion/OnnxToHip/Passes.h"
+#include "hip/Dialect/Hip/IR/HipConstantData.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/IR/HipShapeUtils.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
@@ -84,19 +85,23 @@ inline bool inMainGraphEntry(mlir::Operation *op) {
 
 /// True when every element of a constant 8-bit zero point is the rebase
 /// offset (128 for ui8, 0 for i8), so its correction term is the zero tensor.
-/// A non-constant zero point is not known to be zero.
+/// The payload may be inline or file-backed, as for any importer-externalized
+/// initializer. A non-constant zero point, or one whose data cannot be read
+/// (including a memory-backed one), is not known to be zero.
 inline bool rebasedZeroPointIsZero(mlir::Value zp) {
   auto cst = zp.getDefiningOp<mlir::hip::ConstantOp>();
-  if (!cst || !cst.getValue())
+  auto type = mlir::dyn_cast<mlir::RankedTensorType>(zp.getType());
+  if (!cst || !type || !type.hasStaticShape())
     return false;
-  auto attr = mlir::dyn_cast<mlir::DenseIntElementsAttr>(*cst.getValue());
-  if (!attr)
-    return false;
-  auto elem = mlir::cast<mlir::RankedTensorType>(zp.getType()).getElementType();
+  const mlir::Type elem = type.getElementType();
   const bool ui8 = elem.isUnsignedInteger(8);
   if (!ui8 && !elem.isSignlessInteger(8))
     return false;
-  for (const llvm::APInt &value : attr) {
+  mlir::FailureOr<mlir::DenseElementsAttr> attr =
+      mlir::hip::readConstantData(cst, type);
+  if (mlir::failed(attr))
+    return false;
+  for (const llvm::APInt &value : attr->getValues<llvm::APInt>()) {
     const int64_t n =
         ui8 ? static_cast<int64_t>(value.getZExtValue()) : value.getSExtValue();
     if (n != (ui8 ? 128 : 0))
