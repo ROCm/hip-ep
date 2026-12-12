@@ -561,7 +561,7 @@ static int launch_top_k_full_sort(hipStream_t stream, const T *data, T *values,
   if (err != hipSuccess) {
     fprintf(stderr, "[custom_kernels] full-sort top_k launch failed: %s\n",
             hipGetErrorString(err));
-    return static_cast<int>(err);
+    return hipdnn_device_execution_status(static_cast<int>(err));
   }
   return 0;
 }
@@ -597,7 +597,7 @@ static int launch_top_k_two_pass(hipStream_t stream, const T *data, T *values,
   if (err != hipSuccess) {
     fprintf(stderr, "[custom_kernels] two-pass top_k launch failed: %s\n",
             hipGetErrorString(err));
-    return static_cast<int>(err);
+    return hipdnn_device_execution_status(static_cast<int>(err));
   }
   return 0;
 }
@@ -643,7 +643,7 @@ static int launch_top_k(void *stream, const void *data, void *values,
       fprintf(stderr,
               "[custom_kernels] topk_small_last_axis_kernel launch failed: %s\n",
               hipGetErrorString(err));
-      return static_cast<int>(err);
+      return hipdnn_device_execution_status(static_cast<int>(err));
     }
     return 0;
   }
@@ -659,7 +659,7 @@ static int launch_top_k(void *stream, const void *data, void *values,
     if (err != hipSuccess) {
       fprintf(stderr, "[custom_kernels] top1_last_axis_kernel launch failed: %s\n",
               hipGetErrorString(err));
-      return static_cast<int>(err);
+      return hipdnn_device_execution_status(static_cast<int>(err));
     }
     return 0;
   }
@@ -677,7 +677,7 @@ static int launch_top_k(void *stream, const void *data, void *values,
   if (err != hipSuccess) {
     fprintf(stderr, "[custom_kernels] top_k_kernel launch failed: %s\n",
             hipGetErrorString(err));
-    return static_cast<int>(err);
+    return hipdnn_device_execution_status(static_cast<int>(err));
   }
   return 0;
 }

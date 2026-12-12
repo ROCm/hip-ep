@@ -189,6 +189,7 @@ def test_existing_op_state_alias_and_failed_drain(request, tmp_path):
 
 
 def run_allocation_failure(library, path, provider, ep_options, hook):
+    os.environ["HIPDNN_EP_MATMUL_DP4A"] = "0"
     ort.register_execution_provider_library(provider, str(Path(library).resolve()))
     devices = [device for device in ort.get_ep_devices() if device.ep_name == provider]
     assert len(devices) == 1
@@ -236,11 +237,12 @@ def run_allocation_failure(library, path, provider, ep_options, hook):
         print("FP16 expansion scratch is wave64-only; allocation injection skipped")
         return
     hook.arm_scratch_allocation_failure()
+    activation = np.ones((17, 32), np.float16)
     with pytest.raises(Exception, match="inference_compute"):
-        session.run(None, {"X": np.ones((16, 32), np.float16)})
+        session.run(None, {"X": activation})
     np.testing.assert_array_equal(
-        session.run(None, {"X": np.ones((16, 32), np.float16)})[0],
-        np.full((16, 8), 32, np.float16),
+        session.run(None, {"X": activation})[0],
+        np.full((17, 8), 32, np.float16),
     )
 
 

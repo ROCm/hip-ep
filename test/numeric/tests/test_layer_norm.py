@@ -42,8 +42,7 @@ _TENSOR_PROTO = {
 }
 
 
-@pytest.mark.parametrize("operation", ["LayerNormalization", "Softmax"])
-def test_bfloat16_untyped_arithmetic_rejected(request, tmp_path, operation):
+def test_bfloat16_untyped_arithmetic_rejected(request, tmp_path):
     library = request.config.getoption("--ep-dll")
     if not library:
         pytest.skip("--ep-dll is required")
@@ -51,8 +50,8 @@ def test_bfloat16_untyped_arithmetic_rejected(request, tmp_path, operation):
         helper.make_node("Cast", ["X"], ["bf_X"], to=TensorProto.BFLOAT16),
         helper.make_node("Cast", ["scale"], ["bf_scale"], to=TensorProto.BFLOAT16),
         helper.make_node(
-            operation,
-            ["bf_X", "bf_scale"] if operation == "LayerNormalization" else ["bf_X"],
+            "LayerNormalization",
+            ["bf_X", "bf_scale"],
             ["bf_Y"],
             axis=-1,
         ),
@@ -74,7 +73,7 @@ def test_bfloat16_untyped_arithmetic_rejected(request, tmp_path, operation):
     onnx.checker.check_model(model)
     path = tmp_path / "unsupported.onnx"
     onnx.save(model, path)
-    message = f"BF16 {'standalone ' if operation == 'Softmax' else ''}{operation} is not supported"
+    message = "BF16 LayerNormalization is not supported"
     # Strict compilation terminates on unsupported graphs; isolate the
     # expected rejection so it cannot abort the positive numeric suite.
     script = """

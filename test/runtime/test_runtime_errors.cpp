@@ -105,7 +105,10 @@ int main() {
   hipdnn_ep_state_record_execution_status(&state, -1);
   state.host_error_flag = -7;
   CHECK(hipdnn_ep_state_read_and_clear_error_flag(&state) == -7);
-  CHECK(hipdnn_ep_state_get_execution_status(&state) == -1);
+  CHECK(hipdnn_ep_state_get_execution_status(&state) == 0);
+  CHECK(hipdnn_ep_state_read_and_clear_error_flag(&state) == 0);
+  hipdnn_ep_state_record_execution_status(&state, -1);
+  CHECK(hipdnn_ep_state_read_and_clear_error_flag(&state) == -1);
   CHECK(hipdnn_ep_state_read_and_clear_error_flag(&state) == 0);
   CHECK(hipdnn_ep_state_reset_error_flag(&state) == 0);
 

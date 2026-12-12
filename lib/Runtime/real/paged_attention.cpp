@@ -610,7 +610,7 @@ int wrap_paged_attention_generic(
     fprintf(stderr, "error: [REAL] wrap_paged_attention: status=%d\n", code);
     if (stream && status)
       (void)hip_paged_attention_latch_status(stream, status, code);
-    return code;
+    return execution_status.Finish(code);
   };
   if (!state || !stream || !status || batch < 1 || batch > INT32_MAX ||
       num_tokens < 0 || num_tokens > INT32_MAX || num_heads < 1 ||
@@ -660,7 +660,7 @@ int wrap_paged_attention_generic(
     const int rc = hip_paged_attention_copy_cache_checked(
         stream, key_cache, value_cache, key_target, value_target, cache_bytes,
         status);
-    return rc ? fail(rc) : 0;
+    return rc ? fail(rc) : execution_status.Finish(0);
   }
   const size_t bytes = hip_paged_attention_scratch_bytes(
       num_heads, kv_num_heads, num_tokens, head_size, batch, block_size,
@@ -699,5 +699,5 @@ int wrap_paged_attention_generic(
   if (!rc && _opProf)
     if (const char *key = hip_paged_attention_runtime_last_key())
       _opProf->shape = key;
-  return rc ? fail(rc) : 0;
+  return rc ? fail(rc) : execution_status.Finish(0);
 }

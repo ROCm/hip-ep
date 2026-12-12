@@ -249,6 +249,8 @@ const void *hipdnn_ep_dequant_matmul_nbits_fp16(
   if (status != hipSuccess) {
     fprintf(stderr, "matmul_nbits: dequantizing fp16 scratch failed: %s\n",
             hipGetErrorString(status));
+    hipdnn_ep_state_record_execution_status(
+        state, HIPDNN_EP_ERR_DEVICE_EXECUTION_FAILED);
     state->host_error_flag = -1;
     return nullptr;
   }

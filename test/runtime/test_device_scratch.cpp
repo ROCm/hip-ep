@@ -156,6 +156,7 @@ void test_launch_failure_and_independent_buffers() {
   device.failure = Failure::Launch;
   CHECK(dequantize(state) == nullptr);
   CHECK(state.host_error_flag == -1);
+  CHECK(device.recorded_status == HIPDNN_EP_ERR_DEVICE_EXECUTION_FAILED);
   CHECK(state.matmul_nbits_fp16_scratch != nullptr);
   CHECK(state.workspace == workspace && state.workspace_size == 128);
   device.failure = Failure::None;
@@ -321,6 +322,20 @@ extern "C" hipError_t hipFree(void *pointer) {
   std::free(pointer);
   return hipSuccess;
 }
+
+extern "C" hipError_t hipHostMalloc(void **pointer, size_t bytes,
+                                     unsigned int) {
+  return hipMalloc(pointer, bytes);
+}
+
+extern "C" hipError_t hipHostGetDevicePointer(void **device_pointer,
+                                              void *host_pointer,
+                                              unsigned int) {
+  *device_pointer = host_pointer;
+  return hipSuccess;
+}
+
+extern "C" hipError_t hipHostFree(void *pointer) { return hipFree(pointer); }
 
 extern "C" hipError_t hipStreamSynchronize(hipStream_t stream) {
   device.calls.emplace_back("drain");

@@ -2402,7 +2402,11 @@ int hipdnn_ep_state_read_and_clear_error_flag(RuntimeState *state) {
   }
   const int host_error = state->host_error_flag;
   state->host_error_flag = 0;
-  return host_error != 0 ? host_error : device_error;
+  const int execution_status = state->execution_status;
+  state->execution_status = 0;
+  if (host_error != 0)
+    return host_error;
+  return device_error != 0 ? device_error : execution_status;
 }
 
 } // extern "C"

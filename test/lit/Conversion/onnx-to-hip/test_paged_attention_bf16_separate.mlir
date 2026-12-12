@@ -43,3 +43,5 @@ module {
 // LLVM-LABEL: llvm.func private @main_graph
 // LLVM: llvm.call @wrap_paged_attention_bf16_separate
 // ROTARY: requires grouped heads, supported causal/window policy and supported RoPE layout
+// ROTARY: module attributes
+// ROTARY: "onnx.Custom"{{.*}}do_rotary = 0

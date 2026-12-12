@@ -397,10 +397,11 @@ wrappers also retain rejected contracts and launch failures in the session
 error flag; unsupported operations must not return an apparently successful
 graph with untouched outputs.
 Legacy byte-width arithmetic ABIs do not distinguish BF16 from FP16.
-LayerNormalization (including SkipLayerNormalization), standalone Softmax/RoPE, GQA,
+LayerNormalization (including SkipLayerNormalization), standalone RoPE, GQA,
 MultiHeadAttention, CausalConvWithState and QMoE therefore reject BF16 at
 lowering rather than reinterpret its bits. The explicitly typed RMS and
 windowed paged-attention operations below are separate supported contracts.
+Standalone Softmax supports BF16 through its dtype-coded ABI.
 ScatterElements permits BF16 bitwise assignment but rejects BF16 arithmetic
 reductions on its byte-width ABI.
 TopK retains upstream's typed ABI, but rejects BF16 because neither its

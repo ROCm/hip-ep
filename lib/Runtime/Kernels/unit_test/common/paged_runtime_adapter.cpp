@@ -65,7 +65,7 @@ int utPagedRuntimeStatus(UtPagedRuntime *p) {
 }
 static int enqueueRuntime(UtPagedRuntime *p, const hip_paged_attention_f16_desc &d,
                        void *key_output, void *value_output) {
-  const int rc = wrap_paged_attention(
+  const int rc = wrap_paged_attention_generic(
       reinterpret_cast<RuntimeState *>(p), const_cast<void *>(d.q),
       const_cast<void *>(d.k_new), const_cast<void *>(d.v_new), d.k_pool, d.v_pool,
       const_cast<int32_t *>(d.cum), const_cast<int32_t *>(d.past_seqlens),
@@ -127,6 +127,14 @@ extern "C" void *hipdnn_ep_state_get_paged_attention_scratch(RuntimeState *p) {
   return context(p)->scratch;
 }
 
+extern "C" void *hipdnn_ep_state_reserve_paged_attention_scratch(
+    RuntimeState *p, size_t bytes) {
+  return hipdnn_ep_state_ensure_paged_attention_scratch(p, bytes)
+             ? nullptr
+             : context(p)->scratch;
+}
+
+extern "C" void hipdnn_ep_state_record_execution_status(RuntimeState *, int) {}
 
 extern "C" void *hipdnn_ep_state_get_op_profile(RuntimeState *) { return nullptr; }
 extern "C" int hipdnn_ep_roctx_enabled() { return 0; }
@@ -137,7 +145,8 @@ int op_profile_acquire_marker(OpProfileState *) { return 0; }
 hipEvent_t op_profile_get_marker_event(OpProfileState *, int) { return nullptr; }
 bool op_profile_is_active(OpProfileState *) { return false; }
 void op_profile_add_pending(OpProfileState *, const std::string &,
-                            const std::string &, int, double, int64_t, double) {}
+                            const std::string &, int, double, int64_t, double,
+                            int) {}
 
 namespace {
 template <typename Call>

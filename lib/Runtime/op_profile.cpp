@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -185,54 +186,81 @@ void op_profile_resolve_and_print(OpProfileState *ps) {
   if (!ps)
     return;
 
-  // Timeline mode: each op's GPU time is its end marker minus
-  // max(its start marker, previous op's end marker) on the in-order stream.
-  // The gap between the previous end and this op's start (uninstrumented
-  // kernels or idle stream) is accumulated under "[unattributed]" instead of
-  // being charged to the op. Nested scopes resolve inner-first, so taking the
-  // max keeps the outer scope's time exclusive.
   const bool traceOn = hipdnn_ep_trace_enabled();
-  double tlPrevMs = 0.0;
+  struct Timing {
+    double start = -1.0;
+    double end = 0.0;
+    double exclusive = 0.0;
+  };
+  struct Marker {
+    double elapsed;
+    size_t index;
+    bool start;
+  };
+  std::vector<Timing> timings(ps->pending.size());
+  std::vector<Marker> markers;
+  double previousEnd = 0.0;
+  if (ps->epoch) {
+    for (size_t index = 0; index < ps->pending.size(); ++index) {
+      const auto &ev = ps->pending[index];
+      float end = 0.0f;
+      if (hipEventElapsedTime(&end, ps->epoch,
+                              ps->markerPool[ev.markerIndex]) != hipSuccess)
+        continue;
+      float start = 0.0f;
+      if (ev.startMarkerIndex < 0 ||
+          hipEventElapsedTime(&start, ps->epoch,
+                              ps->markerPool[ev.startMarkerIndex]) != hipSuccess)
+        start = static_cast<float>(previousEnd);
+      start = std::clamp(start, 0.0f, std::max(end, 0.0f));
+      timings[index].start = start;
+      timings[index].end = end;
+      previousEnd = std::max(previousEnd, static_cast<double>(end));
+      if (end > start) {
+        markers.push_back({start, index, true});
+        markers.push_back({end, index, false});
+      }
+    }
+  }
+  std::sort(markers.begin(), markers.end(), [](const Marker &lhs,
+                                              const Marker &rhs) {
+    return lhs.elapsed < rhs.elapsed;
+  });
   double gapMs = 0.0;
   int64_t gapCount = 0;
-  for (auto &ev : ps->pending) {
-    float gpuMs = 0.0f;
-    double gpuStartMs = -1.0; // epoch-relative start (for trace placement)
-    if (ps->epoch) {
-      float cumMs = 0.0f;
-      hipError_t elErr = hipEventElapsedTime(&cumMs, ps->epoch,
-                                             ps->markerPool[ev.markerIndex]);
-      if (elErr != hipSuccess)
-        cumMs = (float)tlPrevMs;
-      double startMs = tlPrevMs;
-      if (ev.startMarkerIndex >= 0) {
-        float s = 0.0f;
-        if (hipEventElapsedTime(&s, ps->epoch,
-                                ps->markerPool[ev.startMarkerIndex]) ==
-                hipSuccess &&
-            s > tlPrevMs) {
-          gapMs += s - tlPrevMs;
-          gapCount++;
-          startMs = s;
-        }
+  double previous = 0.0;
+  std::set<size_t> active;
+  for (const auto &marker : markers) {
+    if (marker.elapsed > previous) {
+      const double elapsed = marker.elapsed - previous;
+      if (active.empty()) {
+        gapMs += elapsed;
+        ++gapCount;
+      } else {
+        timings[*active.begin()].exclusive += elapsed;
       }
-      gpuMs = (float)(cumMs - startMs);
-      if (gpuMs < 0.0f)
-        gpuMs = 0.0f; // guard against event resolution jitter
-      gpuStartMs = startMs;
-      if (cumMs > tlPrevMs)
-        tlPrevMs = cumMs;
+      previous = marker.elapsed;
     }
+    if (marker.start)
+      active.insert(marker.index);
+    else
+      active.erase(marker.index);
+  }
+  for (size_t index = 0; index < ps->pending.size(); ++index) {
+    const auto &ev = ps->pending[index];
+    const auto &timing = timings[index];
+    const double gpuMs = timing.exclusive;
     if (traceOn) {
       // Absolute timestamps on the shared axis. GPU start = inference's GPU
       // epoch (absolute) + this op's GPU-elapsed offset; CPU start = absolute
       // wrapper-entry time. Both already share the steady_clock trace axis, so
       // no per-track/per-inference re-basing is needed.
-      double gTsUs = (gpuStartMs >= 0.0)
-                         ? ps->gpuEpochAbsUs + gpuStartMs * 1000.0
+      double gTsUs = (timing.start >= 0.0)
+             ? ps->gpuEpochAbsUs + timing.start * 1000.0
                          : ev.cpuStartUs;
-      ps->trace.addOp(ev.name, ev.shape, gTsUs, gpuMs * 1000.0, ev.cpuStartUs,
-                      ev.cpuMs * 1000.0, ev.bytes);
+      const double span = std::max(0.0, timing.end - std::max(0.0, timing.start));
+      ps->trace.addOp(ev.name, ev.shape, gTsUs, span * 1000.0, ev.cpuStartUs,
+              ev.cpuMs * 1000.0, ev.bytes);
     }
     auto &op = ps->profile[ev.name];
     if (op.name.empty())
