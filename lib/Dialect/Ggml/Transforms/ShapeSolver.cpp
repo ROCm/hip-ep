@@ -16,6 +16,7 @@
 #include "hip/Dialect/Ggml/Transforms/ShapeSolver.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Sequence.h"
 #include "llvm/Support/MathExtras.h"
 
 #include <cstdlib>
@@ -260,7 +261,7 @@ void ShapeSolver::retryPending() {
   bool progress = true;
   while (progress) {
     progress = false;
-    for (size_t i = 0; i < pending.size(); ++i) {
+    for (size_t i : llvm::seq<size_t>(pending.size())) {
       std::optional<Expr> l = linearize(pending[i].lhs),
                           r = linearize(pending[i].rhs);
       if (!l || !r)

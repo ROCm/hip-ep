@@ -4,10 +4,10 @@
  */
 
 // GPU-free tests for the rocMLIR autotune candidate selection
-// (lib/Compiler/AdaptiveBenchmark.cpp). A fake timer stands in for the GPU and
-// records every measurement the selection asks for.
+// (lib/Compiler/RocMlir/AdaptiveBenchmark.cpp). A fake timer stands in for the
+// GPU and records every measurement the selection asks for.
 
-#include "hip/Compiler/AdaptiveBenchmark.h"
+#include "hip/Compiler/RocMlir/AdaptiveBenchmark.h"
 
 #include <cstdio>
 #include <optional>
