@@ -21,6 +21,13 @@ bool hipdnn_ep_read_past_sequence_length(RuntimeState *state, void *stream,
     *out = state->sai_past_len_cached_val;
     return true;
   }
+  // The EP copied this input from the host and passed the value along.
+  for (int i = 0; i < state->input_hint_count; ++i) {
+    if (state->input_hint_ptr[i] == ptr) {
+      *out = state->input_hint_val[i];
+      return true;
+    }
+  }
   int32_t value = 0;
   auto s = static_cast<hipStream_t>(stream);
   if (hipMemcpyAsync(&value, ptr, sizeof(value), hipMemcpyDeviceToHost, s) !=

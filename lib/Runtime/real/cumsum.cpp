@@ -8,9 +8,10 @@
 //
 // Source: onnxruntime/core/providers/cuda/math/cumsum_impl.cu @ v1.22.2.
 //
-// The axis input is a GPU scalar; we D2H-read it once per call. The lowering
-// already passes data_shape as a host int64 array, so the outer/axis/inner
-// decomposition is done on the host without inspecting GPU tensors.
+// wrap_cumsum reads a GPU axis scalar once per call; wrap_cumsum_static_axis
+// takes the axis the compiler folded from a constant. The lowering passes
+// data_shape as a host int64 array, so the outer/axis/inner decomposition is
+// done on the host without inspecting GPU tensors.
 #include "../debug_log.h"
 #include "../hipdnn_ep_runtime.h"
 #include "../op_profile.h"
@@ -34,27 +35,19 @@ static int cumsum_hipdnn_to_hip_dtype(int64_t hipdnn_type) {
   }
 }
 
-int wrap_cumsum(RuntimeState *state, void *x, void *axis, void *y,
-                const int64_t *data_shape, int64_t data_rank,
-                int64_t num_elements, int64_t data_type, int64_t axis_dtype,
-                int64_t exclusive, int64_t reverse) {
-  OP_PROFILE(
-      "cumsum",
-      [&] {
-        char b[64];
-        snprintf(b, sizeof(b), "r%lld:%s%s%s", (long long)data_rank,
-                 hipdnn_ep_datatype_name(data_type), exclusive ? ":excl" : "",
-                 reverse ? ":rev" : "");
-        return std::string(b);
-      },
-      state);
+static std::string cumsum_profile_shape(int64_t data_rank, int64_t data_type,
+                                        int64_t exclusive, int64_t reverse) {
+  char b[64];
+  snprintf(b, sizeof(b), "r%lld:%s%s%s", (long long)data_rank,
+           hipdnn_ep_datatype_name(data_type), exclusive ? ":excl" : "",
+           reverse ? ":rev" : "");
+  return std::string(b);
+}
 
-  (void)num_elements;
-
-  if (!state || !x || !axis || !y || !data_shape) {
-    fprintf(stderr, "error: [REAL] wrap_cumsum: null argument\n");
-    return -1;
-  }
+static int run_cumsum(RuntimeState *state, void *x, void *y,
+                      const int64_t *data_shape, int64_t data_rank,
+                      int64_t data_type, int64_t axis_value, int64_t exclusive,
+                      int64_t reverse) {
   if (data_rank <= 0) {
     fprintf(stderr, "error: [REAL] wrap_cumsum: invalid data_rank=%lld\n",
             (long long)data_rank);
@@ -70,13 +63,59 @@ int wrap_cumsum(RuntimeState *state, void *x, void *axis, void *y,
     return -1;
   }
 
-  void *stream = hipdnn_ep_state_get_stream(state);
-  hipStream_t hip_stream = static_cast<hipStream_t>(stream);
+  // Normalize negative axis (idx in [-rank, rank)).
+  if (axis_value < 0)
+    axis_value += data_rank;
+  if (axis_value < 0 || axis_value >= data_rank) {
+    fprintf(stderr,
+            "error: [REAL] wrap_cumsum: axis=%lld out of range [0, %lld)\n",
+            (long long)axis_value, (long long)data_rank);
+    return -1;
+  }
 
-  // ONNX CumSum-14: axis is a 0-D scalar (single element) of int32 or
-  // int64. The MLIR pipeline doesn't fold this constant for us, so we
-  // synchronously D2H-read it. This adds one stall per CumSum call --
-  // acceptable because the op typically occurs once or twice per graph.
+  int64_t outer = 1;
+  for (int64_t d = 0; d < axis_value; ++d)
+    outer *= data_shape[d];
+  int64_t axis_size = data_shape[axis_value];
+  int64_t inner = 1;
+  for (int64_t d = axis_value + 1; d < data_rank; ++d)
+    inner *= data_shape[d];
+
+  RUNTIME_DEBUG_LOG(
+      "[REAL] wrap_cumsum: axis=%lld, outer=%lld, axis_size=%lld, "
+      "inner=%lld, data_type=%s, excl=%lld, rev=%lld -> hip_cumsum\n",
+      (long long)axis_value, (long long)outer, (long long)axis_size,
+      (long long)inner, hipdnn_ep_datatype_name(data_type),
+      (long long)exclusive, (long long)reverse);
+
+  return hip_cumsum(hipdnn_ep_state_get_stream(state), x, y, outer, axis_size,
+                    inner, hip_dtype, exclusive ? 1 : 0, reverse ? 1 : 0);
+}
+
+int wrap_cumsum(RuntimeState *state, void *x, void *axis, void *y,
+                const int64_t *data_shape, int64_t data_rank,
+                int64_t num_elements, int64_t data_type, int64_t axis_dtype,
+                int64_t exclusive, int64_t reverse) {
+  OP_PROFILE(
+      "cumsum",
+      [&] {
+        return cumsum_profile_shape(data_rank, data_type, exclusive, reverse);
+      },
+      state);
+
+  (void)num_elements;
+
+  if (!state || !x || !axis || !y || !data_shape) {
+    fprintf(stderr, "error: [REAL] wrap_cumsum: null argument\n");
+    return -1;
+  }
+
+  hipStream_t hip_stream =
+      static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state));
+
+  // ONNX CumSum-14: axis is a 0-D scalar (single element) of int32 or int64.
+  // A constant axis takes wrap_cumsum_static_axis; this one synchronously
+  // D2H-reads a computed axis, one stall per call.
   int64_t axis_value = 0;
   if (axis_dtype == HIPDNN_EP_DATATYPE_INT32) {
     int32_t a32 = 0;
@@ -122,31 +161,27 @@ int wrap_cumsum(RuntimeState *state, void *x, void *axis, void *y,
     return -1;
   }
 
-  // Normalize negative axis (idx in [-rank, rank)).
-  if (axis_value < 0)
-    axis_value += data_rank;
-  if (axis_value < 0 || axis_value >= data_rank) {
-    fprintf(stderr,
-            "error: [REAL] wrap_cumsum: axis=%lld out of range [0, %lld)\n",
-            (long long)axis_value, (long long)data_rank);
+  return run_cumsum(state, x, y, data_shape, data_rank, data_type, axis_value,
+                    exclusive, reverse);
+}
+
+int wrap_cumsum_static_axis(RuntimeState *state, void *x, void *y,
+                            const int64_t *data_shape, int64_t data_rank,
+                            int64_t num_elements, int64_t data_type,
+                            int64_t axis, int64_t exclusive, int64_t reverse) {
+  OP_PROFILE(
+      "cumsum",
+      [&] {
+        return cumsum_profile_shape(data_rank, data_type, exclusive, reverse);
+      },
+      state);
+
+  (void)num_elements;
+
+  if (!state || !x || !y || !data_shape) {
+    fprintf(stderr, "error: [REAL] wrap_cumsum_static_axis: null argument\n");
     return -1;
   }
-
-  int64_t outer = 1;
-  for (int64_t d = 0; d < axis_value; ++d)
-    outer *= data_shape[d];
-  int64_t axis_size = data_shape[axis_value];
-  int64_t inner = 1;
-  for (int64_t d = axis_value + 1; d < data_rank; ++d)
-    inner *= data_shape[d];
-
-  RUNTIME_DEBUG_LOG(
-      "[REAL] wrap_cumsum: axis=%lld, outer=%lld, axis_size=%lld, "
-      "inner=%lld, data_type=%s, excl=%lld, rev=%lld -> hip_cumsum\n",
-      (long long)axis_value, (long long)outer, (long long)axis_size,
-      (long long)inner, hipdnn_ep_datatype_name(data_type),
-      (long long)exclusive, (long long)reverse);
-
-  return hip_cumsum(stream, x, y, outer, axis_size, inner, hip_dtype,
-                    exclusive ? 1 : 0, reverse ? 1 : 0);
+  return run_cumsum(state, x, y, data_shape, data_rank, data_type, axis,
+                    exclusive, reverse);
 }

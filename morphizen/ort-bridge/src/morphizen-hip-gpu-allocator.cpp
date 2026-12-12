@@ -12,6 +12,7 @@
 
 #include "./ort-api-version.hpp"
 #include "morphizen-utils/morphizen_plugin.hpp"
+#include "morphizen/host_scalar_shadow.hpp"
 #include <glog/logging.h>
 #include <hip/hip_runtime.h>
 
@@ -589,6 +590,7 @@ OrtStatus *HipDataTransferImpl::CopyTensorsImpl(OrtDataTransferImpl *this_ptr,
 
     if (dst_is_gpu_default) {
       if (src_is_gpu_default) {
+        morphizen::host_scalar_shadow::forget(dst_data, bytes);
         if (dst_data != src_data) {
           if (hip_stream) {
             err = hipMemcpyAsync(dst_data, src_data, bytes,
@@ -612,6 +614,14 @@ OrtStatus *HipDataTransferImpl::CopyTensorsImpl(OrtDataTransferImpl *this_ptr,
             need_stream_sync = true;
           }
         }
+        // Only a pageable source is final when read here: work still queued
+        // on the stream may write a host-accessible one (see the
+        // CPU <-> CPU branch below).
+        if (err == hipSuccess &&
+            src_mem_type != OrtDeviceMemoryType_HOST_ACCESSIBLE)
+          morphizen::host_scalar_shadow::record(dst_data, src_data, bytes);
+        else
+          morphizen::host_scalar_shadow::forget(dst_data, bytes);
       }
     } else if (src_is_gpu_default) {
       // GPU -> CPU (always blocking)

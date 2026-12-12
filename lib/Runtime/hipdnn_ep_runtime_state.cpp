@@ -568,6 +568,7 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->sai_past_len_cached_valid = false;
   state->sai_past_len_cached_val = 0;
   state->sai_past_len_cached_ptr = nullptr;
+  state->input_hint_count = 0;
   state->loop_iter_cpu_buf = nullptr;
   state->loop_iter_capacity = 0;
   state->loop_iter_dev = nullptr;
@@ -1476,6 +1477,41 @@ extern "C"
   // Publish the session stream for ABI-fixed helpers (memrefCopy) that run
   // before/within main_graph and otherwise default to stream 0.
   hipdnn_ep_set_current_stream(static_cast<void *>(state->stream));
+}
+
+// Host value of a tiny device input of the next inference_compute, known to
+// the EP because it copied it from the host (see
+// morphizen/host_scalar_shadow.hpp). An int32 is kept, by device pointer, as
+// an input hint that hipdnn_ep_read_past_sequence_length uses instead of a
+// read-back; a null `ptr` clears them once inference_compute returns. Other
+// sizes, and int32 inputs past the table size, are ignored.
+extern "C"
+#ifdef _WIN32
+    __declspec(dllexport)
+#endif
+        void hipdnn_ep_runtime_note_input_value(RuntimeState *state,
+                                                const void *ptr,
+                                                const void *value,
+                                                int64_t bytes) {
+  if (!state) {
+    return;
+  }
+  if (!ptr) {
+    state->input_hint_count = 0;
+    return;
+  }
+  if (!value || bytes != sizeof(int32_t)) {
+    return;
+  }
+  int i = 0;
+  while (i < state->input_hint_count && state->input_hint_ptr[i] != ptr)
+    ++i;
+  if (i == RuntimeState::kMaxInputHints)
+    return;
+  std::memcpy(&state->input_hint_val[i], value, sizeof(int32_t));
+  state->input_hint_ptr[i] = ptr;
+  if (i == state->input_hint_count)
+    ++state->input_hint_count;
 }
 
 // Per-op profile flush hook. Moved out of hipdnn_ep_stream_sync (which is on
