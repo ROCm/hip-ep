@@ -2371,7 +2371,8 @@ static GemvMCandidates gemvMCandidates(const GemvMConfig* table, int n,
          * threads=512 tile_n=16 exceeds the register file (see the comment on
          * those rows), and any rule that ranks by outstanding loads picks
          * exactly those -- measured at 1.6x-2.1x worse at M=2..7. */
-        const int want_tile_n = (table[cid].tile_m == 4 && N > 1024) ? 4 : 2;
+        const int want_tile_n =
+            ((table[cid].tile_m == 4 || table[cid].tile_m == 3) && N > 1024) ? 4 : 2;
         constexpr int kWantThreads = 64;
         const int d_tile_n = table[cid].tile_n > want_tile_n
                                  ? table[cid].tile_n - want_tile_n
@@ -2963,6 +2964,10 @@ static constexpr GemvMConfig kGemvMDp4aConfigs[] = {
     { 512,  4, 4}, { 512,  8, 4}, { 512,  2, 8}, { 512,  4, 8},
     {  64, 16, 4}, { 128, 16, 4}, { 256, 16, 4}, { 512, 16, 4},
     {  64,  8, 8}, { 128,  8, 8}, { 256,  8, 8}, { 512,  8, 8},
+    {  64,  2, 6}, {  64,  4, 6}, { 128,  2, 6}, { 128,  4, 6},
+    { 256,  2, 6}, { 256,  4, 6},
+    {  64,  2, 3}, {  64,  4, 3}, { 128,  2, 3}, { 128,  4, 3},
+    { 256,  2, 3}, { 256,  4, 3},
 };
 static constexpr int kNumGemvMDp4aConfigs =
     static_cast<int>(sizeof(kGemvMDp4aConfigs) / sizeof(kGemvMDp4aConfigs[0]));
@@ -3004,6 +3009,12 @@ static void launchDp4aMConfig(
         DP4A_M_CASE(34,  256, 16, 4); DP4A_M_CASE(35,  512, 16, 4);
         DP4A_M_CASE(36,   64,  8, 8); DP4A_M_CASE(37,  128,  8, 8);
         DP4A_M_CASE(38,  256,  8, 8); DP4A_M_CASE(39,  512,  8, 8);
+        DP4A_M_CASE(40,   64,  2, 6); DP4A_M_CASE(41,   64,  4, 6);
+        DP4A_M_CASE(42,  128,  2, 6); DP4A_M_CASE(43,  128,  4, 6);
+        DP4A_M_CASE(44,  256,  2, 6); DP4A_M_CASE(45,  256,  4, 6);
+        DP4A_M_CASE(46,   64,  2, 3); DP4A_M_CASE(47,   64,  4, 3);
+        DP4A_M_CASE(48,  128,  2, 3); DP4A_M_CASE(49,  128,  4, 3);
+        DP4A_M_CASE(50,  256,  2, 3); DP4A_M_CASE(51,  256,  4, 3);
         default: break;
     }
 #undef DP4A_M_BLOCK
@@ -3092,7 +3103,12 @@ static int tuneDp4aMConfig(
 static int dp4aRowThreads(int64_t M, int64_t K) {
     static const int forced = dp4aEnvInt("HIPDNN_EP_MATMUL_DP4A_M_THREADS", 0);
     if (forced == 64 || forced == 128 || forced == 256) return forced;
-    if (M > 4) return 64;
+    // The 6-row tile takes the same rule (dense matmuls of a 5-row verify call
+    // of a hidden-2048 MoE model: 11.38 ms at 64 threads -> 10.68 ms); the
+    // 8-row tile keeps 64. HIPDNN_EP_MATMUL_DP4A_M_THREADS_MAX_M=4 is the A/B
+    // control.
+    static const int max_m = dp4aEnvInt("HIPDNN_EP_MATMUL_DP4A_M_THREADS_MAX_M", 6);
+    if (M > max_m) return 64;
     const int64_t chunks = K / 32;
     return chunks >= 256 ? 256 : (chunks >= 128 ? 128 : 64);
 }
@@ -3121,6 +3137,10 @@ static int getOrTuneDp4aMConfig(
         // twice at 5..8 rows.
         int cid = cand.heuristic >= 0 ? cand.heuristic
                                       : (M <= 2 ? 2 : M <= 4 ? 4 : 6);
+        // HIPDNN_EP_MATMUL_DP4A_TILE3=0: 3 rows in the 4-row tile, the A/B
+        // control of the 3-row tile (also in launchDp4aGroupRowsTile).
+        static const bool tile3 = dp4aEnvInt("HIPDNN_EP_MATMUL_DP4A_TILE3", 1) != 0;
+        if (!tile3 && (cid == 46 || cid == 47)) cid = 4;
         // The shared heuristic keeps tile_n = 2 under tile_m = 8 because
         // partial[8][4] spills in the fp kernel. The integer-dot kernel holds
         // it, and for wide outputs at 5..8 rows {64, 4, 8} is the faster of the
@@ -3131,11 +3151,16 @@ static int getOrTuneDp4aMConfig(
         // At N = 7168 it loses (89 / 89 / 91 -> 104 / 111 / 96), as at every
         // narrower shape measured, hence the threshold.
         if (cid == 6 && N >= 15360) cid = 7;
-        // The heuristic's tiles are the 64-thread ones (ids 2..7); the same
-        // tile at 128 and 256 threads is 8 and 16 entries on.
+        if (cid == 40 && N >= 15360) cid = 41;
+        // The heuristic's tiles are the 64-thread ones (ids 2..7, 40..41); the
+        // same tile at 128 and 256 threads is 8 and 16 entries on (2 and 4 for
+        // the 6-row tiles).
         if (cid < 8) {
             const int threads = dp4aRowThreads(M, K);
             cid += threads == 256 ? 16 : (threads == 128 ? 8 : 0);
+        } else if (cid == 40 || cid == 41 || cid == 46 || cid == 47) {
+            const int threads = dp4aRowThreads(M, K);
+            cid += threads == 256 ? 4 : (threads == 128 ? 2 : 0);
         }
         return cid;
     }
@@ -4185,10 +4210,15 @@ static void launchDp4aGroupRowsTile(hipStream_t stream, const int8_t* a_qb,
                                     const float* a_sc, const Dp4aGroupArgs& g,
                                     int M, int64_t K, int64_t bs)
 {
+    static const bool tile3 = dp4aEnvInt("HIPDNN_EP_MATMUL_DP4A_TILE3", 1) != 0;
     if (M <= 2)
         launchDp4aGroupRowsKernel<BS, 2, 2>(stream, a_qb, a_sc, g, M, K, bs);
+    else if (M == 3 && tile3)
+        launchDp4aGroupRowsKernel<BS, 2, 3>(stream, a_qb, a_sc, g, M, K, bs);
     else if (M <= 4)
         launchDp4aGroupRowsKernel<BS, 2, 4>(stream, a_qb, a_sc, g, M, K, bs);
+    else if (M <= 6)
+        launchDp4aGroupRowsKernel<BS, 2, 6>(stream, a_qb, a_sc, g, M, K, bs);
     else
         launchDp4aGroupRowsKernel<BS, 2, 8>(stream, a_qb, a_sc, g, M, K, bs);
 }
