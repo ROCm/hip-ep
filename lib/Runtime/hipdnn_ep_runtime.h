@@ -2455,6 +2455,15 @@ int wrap_strided_gather(RuntimeState *state, const void *source, void *output,
                         int64_t element_bytes, int64_t n0, int64_t n1,
                         int64_t n2, int64_t n3, int64_t offset, int64_t s0,
                         int64_t s1, int64_t s2, int64_t s3);
+// GGML's SSM_CONV of one sequence (hip_custom_kernels.h,
+// hip_ssm_conv_ggml_cache_f32): x [tokens, channels], weights [channels,
+// kernel], state and new_state [channels, kernel - 1] (may be one buffer),
+// output [tokens, channels]; activation 1 is SiLU.
+int wrap_ssm_conv_ggml_cache(RuntimeState *state, const float *x,
+                             const float *weights, const float *conv_state,
+                             float *output, float *new_state, int64_t tokens,
+                             int64_t channels, int64_t kernel,
+                             int64_t activation, const float *bias);
 
 // query [B, S, H, D] and output [B, S, H, Dv] f32; key cache [B, C, G, D]
 // and value cache [B, C, G, value_width] f16, the values its first Dv
