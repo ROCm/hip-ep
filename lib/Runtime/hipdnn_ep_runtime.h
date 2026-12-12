@@ -2469,7 +2469,6 @@ int wrap_ssm_conv_ggml_cache(RuntimeState *state, const float *x,
                              int64_t channels, int64_t kernel,
                              int64_t activation, const float *bias);
 
-
 // query [B, S, H, D] and output [B, S, H, Dv] f32; key cache [B, C, G, D]
 // and value cache [B, C, G, value_width] f16, the values its first Dv
 // (value_dimension) columns; mask [1|B, 1, S, C] f16. written_rows (nullable)
