@@ -3,5 +3,6 @@
 # ** Licensed under the MIT License.
 ##
 
+add_subdirectory(Compiler)
 add_subdirectory(Conversion)
 add_subdirectory(Dialect)
