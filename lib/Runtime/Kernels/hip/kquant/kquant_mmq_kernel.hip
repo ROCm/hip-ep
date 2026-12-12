@@ -153,8 +153,10 @@ __device__ float halfBitsToFloat(uint16_t bits) {
 /// one channel, weights shared across samples.
 int launchDense(void *stream, int formatId, const void *mmqActivation,
                 const void *packedWeights, float *output, int64_t M, int64_t N,
-                int64_t K, int64_t rowLength, int64_t batchCount) {
+                int64_t K, int64_t rowLength, int64_t batchCount,
+                int tileWidth = 0) {
   MmqProblem problem;
+  problem.tileWidth = tileWidth;
   problem.weights = packedWeights;
   problem.activation = static_cast<const int *>(mmqActivation);
   problem.output = output;
@@ -383,18 +385,27 @@ extern "C" int hip_kquant_mmq_reads_q8_1(int64_t K, int formatId) {
          (kquant_mmq::readsSums(formatId) || !isWholeSteps(K));
 }
 
-extern "C" int
-hip_kquant_mmq_packed_q8_1(void *stream, const void *mmqActivation,
-                                 const void *packedWeights, float *output,
-                                 int64_t M, int64_t N, int64_t K,
-                                 int64_t batchCount, int formatId) {
-  if (!isMmqFormat(formatId) || !isWholeSteps(K) ||
+extern "C" int hip_kquant_mmq_packed_q8_1_configured(
+    void *stream, const void *mmqActivation, const void *packedWeights,
+    float *output, int64_t M, int64_t N, int64_t K, int64_t batchCount,
+    int formatId, int tileWidth) {
+  if (!isMmqFormat(formatId) || !isWholeSteps(K) || tileWidth < 0 ||
       !hasValidPackedMmqArguments(mmqActivation, packedWeights, output, M, N, K,
                                   batchCount, formatId)) {
     return -1;
   }
   return launchDense(stream, formatId, mmqActivation, packedWeights, output, M,
-                     N, K, K, batchCount);
+                     N, K, K, batchCount, tileWidth);
+}
+
+extern "C" int
+hip_kquant_mmq_packed_q8_1(void *stream, const void *mmqActivation,
+                                 const void *packedWeights, float *output,
+                                 int64_t M, int64_t N, int64_t K,
+                                 int64_t batchCount, int formatId) {
+  return hip_kquant_mmq_packed_q8_1_configured(
+      stream, mmqActivation, packedWeights, output, M, N, K, batchCount,
+      formatId, /*tileWidth=*/0);
 }
 
 extern "C" int
@@ -591,13 +602,13 @@ extern "C" int hip_kquant_mmq_moe_prepare(
                      K, mmqValues(K, format_id), /*batchCount=*/1);
 }
 
-extern "C" int hip_kquant_mmq_moe_matmul(
+extern "C" int hip_kquant_mmq_moe_matmul_configured(
     void *stream, const void *workspace, const void *quantized_activations,
     const void *packed_weights, float *output, int64_t token_count,
     int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
-    int format_id) {
+    int format_id, int tile_width) {
   if (!stream || !workspace || !quantized_activations || !packed_weights ||
-      !output ||
+      !output || tile_width < 0 ||
       !hip_kquant_mmq_moe_is_supported(token_count, selected_experts,
                                        expert_count, N, K, format_id))
     return -1;
@@ -624,5 +635,17 @@ extern "C" int hip_kquant_mmq_moe_matmul(
   problem.weightChannelStride = N * (K / kquant_mmq::blockValues(format_id));
   problem.columnsForTile = static_cast<int>(std::max<int64_t>(
       (rows + expert_count - 1) / expert_count, kMinInputRows));
+  problem.tileWidth = tile_width;
   return launchMmq(static_cast<hipStream_t>(stream), format_id, problem);
+}
+
+extern "C" int hip_kquant_mmq_moe_matmul(
+    void *stream, const void *workspace, const void *quantized_activations,
+    const void *packed_weights, float *output, int64_t token_count,
+    int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
+    int format_id) {
+  return hip_kquant_mmq_moe_matmul_configured(
+      stream, workspace, quantized_activations, packed_weights, output,
+      token_count, selected_experts, expert_count, N, K, format_id,
+      /*tile_width=*/0);
 }

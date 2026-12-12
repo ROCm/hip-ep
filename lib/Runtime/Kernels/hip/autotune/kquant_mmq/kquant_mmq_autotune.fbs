@@ -1,0 +1,47 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// K-quant MMQ (GGML's quantized matrix products) offline autotune lookup
+// table: the tile width (activation columns a tile) per measured product.
+//
+// gqa_autotune.fbs's layout without the config pool: a config is one width,
+// as small as an index into a pool would be. A lookup matches the weight
+// format and whether the product is routed exactly (a format is its own
+// kernel instantiation, routing changes the grid), and takes the nearest
+// measured point over the numeric dims; see README.md.
+
+namespace hipdnn_ep.kquant_mmq_autotune.fbs;
+
+struct KquantMmqTunePoint {
+  // Exact-match key: hip_kquant_format_t (hip/kquant_abi.h), and 1 for a
+  // mixture of experts' routed product.
+  format: ubyte;
+  routed: ubyte;
+  // The measured winner: 16, 32, ..., 128.
+  tile_width: ubyte;
+  // The columns the tile is chosen for: a dense product's activation rows,
+  // a routed one's rows an expert sees on average.
+  columns: uint16;
+  experts: uint16; // 1 unrouted
+  rows: uint32;    // N, output features
+  k: uint32;       // reduction length
+}
+
+table KquantMmqAutotuneLut {
+  schema_version: uint32 = 1;
+  gpu_arch: string;    // must equal the running device, e.g. "gfx1151"
+  rocm_version: int32; // advisory
+  kernel_abi: string;  // "kquant-mmq-v1"
+  model_key: string;   // provenance label for logging
+
+  //   d = sqrt( sum (w_dim * log2(query_dim / point_dim))^2 )
+  weight_columns: float = 1.0;
+  weight_rows: float = 1.0;
+  weight_k: float = 1.0;
+  weight_experts: float = 1.0;
+
+  points: [KquantMmqTunePoint];
+}
+
+root_type KquantMmqAutotuneLut;
+file_identifier "KMQL";

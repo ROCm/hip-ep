@@ -338,7 +338,8 @@ bool weightedSum(hipStream_t stream, int format, int64_t tokens,
 /// expert's tile products, against the host's dot products.
 template <typename Block>
 bool mmqMulMatId(hipStream_t stream, int format, int64_t tokens, int64_t routes,
-                 const char *name, bool duplicateIds = false) {
+                 const char *name, bool duplicateIds = false,
+                 int tileWidth = 0) {
   constexpr int64_t kMmqN = 128;
   if (!hip_kquant_mmq_moe_is_supported(tokens, kSelected, kExperts, kMmqN, kK,
                                        format)) {
@@ -369,11 +370,10 @@ bool mmqMulMatId(hipStream_t stream, int format, int64_t tokens, int64_t routes,
                                  tokens, routes, kSelected, kExperts, kK,
                                  format, workspace.get(),
                                  flag.device.get()) != 0 ||
-      hip_kquant_mmq_moe_matmul(stream, workspace.get(),
-                                activations.device.get(), weightDevice.get(),
-                                static_cast<float *>(outputDevice.get()),
-                                tokens, kSelected, kExperts, kMmqN, kK,
-                                format) != 0 ||
+      hip_kquant_mmq_moe_matmul_configured(
+          stream, workspace.get(), activations.device.get(),
+          weightDevice.get(), static_cast<float *>(outputDevice.get()), tokens,
+          kSelected, kExperts, kMmqN, kK, format, tileWidth) != 0 ||
       !checkHip(hipStreamSynchronize(stream), "mmq moe") ||
       !download(actual, outputDevice) || flag.read() != 0) {
     std::fprintf(stderr, "%s: %s did not run\n", kTestName, name);
@@ -420,6 +420,24 @@ bool mmqMulMatId(hipStream_t stream, int format, int64_t tokens, int64_t routes,
     return false;
   }
   return true;
+}
+
+/// A tile width MMQ does not have is refused before anything runs.
+bool refusedTileWidth(hipStream_t stream, int width) {
+  DeviceBuffer buffer(1 << 20);
+  if (!buffer.get() || !hip_kquant_mmq_moe_is_supported(
+                           130, kSelected, kExperts, 128, kK,
+                           HIP_KQUANT_FORMAT_Q4_K))
+    return buffer.get() != nullptr;
+  const bool refused =
+      hip_kquant_mmq_moe_matmul_configured(
+          stream, buffer.get(), buffer.get(), buffer.get(),
+          static_cast<float *>(buffer.get()), 130, kSelected, kExperts, 128,
+          kK, HIP_KQUANT_FORMAT_Q4_K, width) == -1;
+  if (!refused)
+    std::fprintf(stderr, "%s: tile width %d was not refused\n", kTestName,
+                 width);
+  return refused;
 }
 
 /// An expert id the model does not have: the flag set, NaN written.
@@ -511,6 +529,17 @@ int main() {
   passed &= mmqMulMatId<Q4KBlock>(stream, HIP_KQUANT_FORMAT_Q4_K, 130, 1,
                                   "MMQ Q4_K, duplicate expert ids",
                                   /*duplicateIds=*/true);
+  // Every tile width that runs the product gives the same products; one
+  // whose row tile does not divide its rows, or no width at all, is refused.
+  for (const int width : {16, 32, 48, 64, 80, 96, 112, 128}) {
+    const int tileRows = hip_kquant_mmq_tile_rows(HIP_KQUANT_FORMAT_Q4_K, width);
+    char name[64];
+    std::snprintf(name, sizeof(name), "MMQ Q4_K, tile width %d", width);
+    if (tileRows > 0 && 128 % tileRows == 0)
+      passed &= mmqMulMatId<Q4KBlock>(stream, HIP_KQUANT_FORMAT_Q4_K, 130,
+                                      kSelected, name, false, width);
+  }
+  passed &= refusedTileWidth(stream, 40) && refusedTileWidth(stream, 7);
   passed &= outOfRange(stream);
   (void)hipStreamDestroy(stream);
   std::printf("%s: %s\n", kTestName, passed ? "passed" : "FAILED");

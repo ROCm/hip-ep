@@ -4880,6 +4880,16 @@ HIP_KERNEL_API int hip_kquant_mul_mat_id_q8_1_q8out(
     void *device_error_flag, void *q8_output, int output_activation,
     unsigned *block_counters);
 
+/* MMQ runs a product in the tile width (activation columns a tile) its
+ * autotune table resolves for the product's shape (autotune/kquant_mmq;
+ * HIPDNN_KQUANT_MMQ_LUT_LOG=1 logs each shape's width once). The _configured
+ * entries below run it in `tile_width` instead (16, 32, ..., 128; 0 resolves
+ * it), for the table's sweep and for tests: -1 when that width does not run
+ * the product. A width runs it when the format's row tile at that width,
+ * hip_kquant_mmq_tile_rows (0: no tile), divides N. */
+HIP_KERNEL_API int hip_kquant_mmq_tile_rows(int format_id, int tile_width);
+
+
 /* A mixture of experts' products by MMQ (gfx1151, many tokens): the routed
  * rows sorted by expert into `workspace` (hip_kquant_mmq_moe_workspace_bytes
  * of it) with their activations packed for MMQ by _prepare, then each
@@ -4904,6 +4914,11 @@ HIP_KERNEL_API int hip_kquant_mmq_moe_matmul(
     const void *packed_weights, float *output, int64_t token_count,
     int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
     int format_id);
+HIP_KERNEL_API int hip_kquant_mmq_moe_matmul_configured(
+    void *stream, const void *workspace, const void *quantized_activations,
+    const void *packed_weights, float *output, int64_t token_count,
+    int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
+    int format_id, int tile_width);
 
 /* projected [T, S, N], plus each route's expert's `bias` row [E, N] when not
  * null, times route_weights [T, S], added in route order; then `addend` and
@@ -5001,6 +5016,10 @@ HIP_KERNEL_API int hip_kquant_mmq_packed_q8_1(void *stream,
                                               int64_t N, int64_t K,
                                               int64_t batch_count,
                                               int format_id);
+HIP_KERNEL_API int hip_kquant_mmq_packed_q8_1_configured(
+    void *stream, const void *mmq_activation, const void *packed_weights,
+    float *output, int64_t M, int64_t N, int64_t K, int64_t batch_count,
+    int format_id, int tile_width);
 
 HIP_KERNEL_API int hip_kquant_mmq_from_q8_1(
     void *stream, const void *quantized_activation, void *mmq_scratch,
@@ -5101,7 +5120,10 @@ hip_top_k_mask(void *stream, const void *mask, const int32_t *top_k,
 
 /* Attention of F32 `query` [B, T, H, D] over a token-major F16 cache
  * [B, capacity, G, D] under an additive F16 `mask` [1|B, T, capacity], into
- * F32 `output` [B, T, H, Dv], on llama.cpp's tile kernel. The values are the
+ * F32 `output` [B, T, H, Dv], on the kernel its autotune table resolves for
+ * the shape (autotune/token_major_gqa: the matrix-core kernel on gfx11, or
+ * llama.cpp's tile kernel; HIPDNN_TOKEN_MAJOR_GQA_LUT_LOG=1 logs each
+ * shape's choice once). The values are the
  * first Dv (`value_dim`) columns of `value_cache` [B, capacity, G,
  * `value_width`]: D itself, or a latent attention's narrower values read from
  * its keys' cache. `written_rows`, when
@@ -5119,6 +5141,23 @@ HIP_KERNEL_API int hip_token_major_gqa(
     int64_t written_row_count, int64_t head_dim, int64_t value_dim,
     int64_t value_width, int64_t mask_batch_count, float scale,
     const float *sinks, void *scratch, size_t scratch_size);
+
+/* hip_token_major_gqa on the kernel a caller names rather than the one its
+ * autotune table resolves (autotune/token_major_gqa): llama.cpp's tile
+ * kernel, or the matrix-core one with `key_tile` keys a step (32 or 64) and
+ * `query_rows` query rows a block (32 or 64). For the table's sweep and for
+ * tests; -1 when the call cannot run there. */
+#define HIP_TOKEN_MAJOR_GQA_KERNEL_TILE 0
+#define HIP_TOKEN_MAJOR_GQA_KERNEL_WMMA 1
+HIP_KERNEL_API int hip_token_major_gqa_configured(
+    void *stream, const float *query, const void *key_cache,
+    const void *value_cache, const void *mask, float *output,
+    int64_t batch_count, int64_t query_tokens, int64_t query_heads,
+    int64_t kv_heads, int64_t cache_capacity, const int64_t *written_rows,
+    int64_t written_row_count, int64_t head_dim, int64_t value_dim,
+    int64_t value_width, int64_t mask_batch_count, float scale,
+    const float *sinks, void *scratch, size_t scratch_size, int kernel,
+    int key_tile, int query_rows);
 
 /* Head dimensions hip_token_major_gqa has a tile kernel for. */
 static inline int hip_token_major_gqa_head_dimension_valid(int64_t head_dim) {
