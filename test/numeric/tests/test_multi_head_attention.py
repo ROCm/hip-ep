@@ -576,6 +576,48 @@ class TestMultiHeadAttentionBiasAndMask:
         with pytest.raises(Exception):
             model_runner.backend.run(str(path), feeds)
 
+    @pytest.mark.parametrize("masking", ["key_padding_mask", "causal"])
+    def test_oversized_score_plane_rejected(self, model_runner, capfd, masking):
+        """A score plane past 32-bit strides must fail instead of narrowing.
+
+        B=1, N=2, Sq=Skv=46341 makes Sq * Skv exceed INT32_MAX by 4634, so the
+        decomposed path's softmax and mask strides would wrap and the second
+        head would read outside the score buffer. The inputs are a few MB; the
+        runtime has to refuse the shape before it sizes a workspace. A small
+        twin of the same model runs first, so the failure comes from the
+        extent and not from the model or the setup.
+        """
+        num_heads, head_dim = 2, 16
+        hidden = num_heads * head_dim
+
+        def build(seq):
+            mask = _mask_input("1d", 1, seq, seq) if masking == "key_padding_mask" else None
+            model = _make_mha_model(
+                1,
+                seq,
+                seq,
+                num_heads,
+                head_dim,
+                unidirectional=1 if masking == "causal" else 0,
+                mask_shape=None if mask is None else list(mask.shape),
+            )
+            q, k, v = _qkv_inputs(1, seq, seq, num_heads, head_dim)
+            feeds = [q, k, v] + ([] if mask is None else [mask])
+            return model, feeds
+
+        model, feeds = build(16)
+        actual, expected = model_runner.run_sample(model, feeds, name=f"{masking}_ok")
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
+        model, feeds = build(46341)
+        assert feeds[0].shape == (1, 46341, hidden)
+        sub = model_runner._next_subdir(f"{masking}_oversized")
+        path = sub / "model.onnx"
+        path.write_bytes(model.SerializeToString())
+        capfd.readouterr()
+        with pytest.raises(Exception):
+            model_runner.backend.run(str(path), feeds)
+        assert "score matrix is too large" in capfd.readouterr().err
 
 def _f16_merges(session) -> bool:
     """Whether the target runs f16 gemms on matrix cores (the merge's gate)."""

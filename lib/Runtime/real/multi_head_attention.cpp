@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <unordered_map>
 
 #define HIP_CHECK(cmd) HIP_CHECK_GOTO(cmd, cleanup)
@@ -515,6 +516,27 @@ static int multi_head_attention_impl(
     return -1;
   }
 
+  // The transposes, masks, softmax and flash kernel take 32-bit extents, and
+  // the transposes index one batch of Seq * N * H elements with an int. A
+  // wider extent would narrow silently and address the wrong memory, so
+  // reject it here, before any workspace is sized or any kernel is launched.
+  {
+    constexpr int64_t kMaxInt32 = std::numeric_limits<int32_t>::max();
+    // True when a * b fits in 32 bits (a, b >= 1).
+    auto fits32 = [&](int64_t a, int64_t b) {
+      return a <= kMaxInt32 && b <= kMaxInt32 && a <= kMaxInt32 / b;
+    };
+    if (B > kMaxInt32 || N > kMaxInt32 || Sq > kMaxInt32 || Skv > kMaxInt32 ||
+        H > kMaxInt32 || hidden > kMaxInt32 || !fits32(Sq, hidden) ||
+        !fits32(Skv, hidden)) {
+      fprintf(stderr,
+              "error: [multi_head_attention] extents exceed 32-bit indexing "
+              "(B=%lld N=%lld Sq=%lld Skv=%lld H=%lld)\n",
+              (long long)B, (long long)N, (long long)Sq, (long long)Skv,
+              (long long)H);
+      return -1;
+    }
+  }
   // ONNX spec default: scale = 1/sqrt(head_size) when not supplied. Compiler
   // lowers a missing attribute to 0.0f (sentinel meaning "auto-compute at
   // runtime", same convention as GQA).
@@ -649,6 +671,26 @@ static int multi_head_attention_impl(
     return 0;
   }
 
+  // ---- Score-plane limits of the decomposed path ----
+  // The shared softmax and causal-mask kernels take the score-plane stride
+  // (Sq * Skv) and the row count (B * N * Sq) as 32-bit ints. Past that, a
+  // later head reads outside the score buffer and writes before the
+  // probability buffer, so refuse the shape rather than narrow. The size
+  // bound keeps the byte counts below from wrapping.
+  {
+    constexpr int64_t kMaxInt32 = std::numeric_limits<int32_t>::max();
+    constexpr int64_t kMaxScoreElems = int64_t{1} << 58;
+    const bool stride_ok = Sq <= kMaxInt32 / Skv;
+    const bool rows_ok = stride_ok && B * N <= kMaxInt32 / Sq;
+    if (!stride_ok || !rows_ok || B * N * Sq * Skv > kMaxScoreElems) {
+      fprintf(stderr,
+              "error: [multi_head_attention] the attention score matrix is too "
+              "large for the decomposed path (B=%lld N=%lld Sq=%lld "
+              "Skv=%lld); Sq*Skv and B*N*Sq must each fit in 32 bits\n",
+              (long long)B, (long long)N, (long long)Sq, (long long)Skv);
+      return -1;
+    }
+  }
   // ---- Scratch layout (all backed by the shared workspace buffer) ----
   // 64-byte aligned sub-buffers in a single contiguous allocation:
   //   [ biased Q, K, V (fp16, BSNH)     -- only when bias is present
