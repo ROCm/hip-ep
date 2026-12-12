@@ -153,3 +153,17 @@ func.func @rms_norm_q8_1(%ctx: !hip.context, %y: memref<1x?x4x64xf32, 1>,
       {K = 256 : i64, group_width = 128 : i64, epsilon = 1.0e-05 : f32}
   return
 }
+
+// A strided read made dense: the element bytes, the output's extents, the
+// offset and the strides.
+// CHECK-LABEL: llvm.func @strided_gather
+// CHECK: %[[BYTES:.*]] = llvm.mlir.constant(4 : i64) : i64
+// CHECK: llvm.call @wrap_strided_gather(%arg0, %{{.*}}, %{{.*}}, %[[BYTES]], {{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i32
+func.func @strided_gather(%ctx: !hip.context, %rows: memref<1x1x2x8xf32, 1>,
+                          %windows: memref<1x3x2x4xf32, 1>, %offset: index,
+                          %s0: index, %s1: index, %s2: index, %s3: index) {
+  hip.strided_gather(%ctx) ins(%rows : memref<1x1x2x8xf32, 1>)
+    offset(%offset) strides(%s0, %s1, %s2, %s3)
+    outs(%windows : memref<1x3x2x4xf32, 1>)
+  return
+}

@@ -75,15 +75,16 @@ weights in any of GGML's block formats but the ternary ones
 the I-quants IQ1_S to IQ4_XS, and Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL and
 MXFP4) or dense F32/F16, F16 KV caches, and the operations
 `lib/HipepBackend/Ops.cpp` lists - `ADD`, `MUL`, `RMS_NORM`, `MUL_MAT`, `ROPE`
-(normal and NEOX, with YaRN), `GLU` (SwiGLU, SWIGLU_OAI, GEGLU and GEGLU_ERF,
-of two operands or the halves of one), `GET_ROWS` (F32), `SET_ROWS` (F32 rows
-into an F16 cache), `FLASH_ATTN_EXT` (masked, with or without attention sinks,
-head widths 40 to 128 and 256, on llama.cpp's tile kernel), the views (`VIEW`,
-`RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`,
-`SUM_ROWS`, `SUB`, `DIV`, `SCALE` and `CLAMP`, and the experts' `MUL_MAT_ID`
-and their biases' `ADD_ID`. Several sequences are taken over one KV cache
-(`-kvu`); a cache of a stream per sequence is refused. Whatever it does not
-compile, ggml-hip runs (`HIPEP_BACKEND_OPS` narrows what it compiles, as a
+(normal and NEOX, with YaRN), `GLU` (SwiGLU, SWIGLU_OAI, GEGLU and GEGLU_ERF, of
+two operands or the halves of one), `GET_ROWS` (F32), `SET_ROWS` (F32 rows into
+an F16 cache, or an F32 state), `FLASH_ATTN_EXT` (masked, with or without
+attention sinks, head widths 40 to 128 and 256, on llama.cpp's tile kernel), the
+views (`VIEW`, `RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`,
+`ARGSORT`, `TOP_K`, `SUM_ROWS`, `SUB`, `DIV`, `SCALE`, `CLAMP` and `PAD` (zeros;
+llama.cpp's backend sampling pads the logits by a row), and the experts'
+`MUL_MAT_ID` and their biases' `ADD_ID`. Several sequences are taken over one KV
+cache (`-kvu`); a cache of a stream per sequence is refused. Whatever it does
+not compile, ggml-hip runs (`HIPEP_BACKEND_OPS` narrows what it compiles, as a
 model it takes in part).
 
 ## The library
@@ -150,13 +151,20 @@ what it views, depth first), then the node -, and the library checks it;
    and which outputs may be written into an input's memory (a cache updated
    in place, which `ProveStateDonation.cpp` proves from the graph).
 3. **Run**: the bitcode is JIT-loaded as the execution provider loads its
-   models (`LlvmIrJit`: the runtime's bitcode linked in, the kernel library
-   found beside `libhipep_backend.so`), and run
+   models, the kernel library found beside `libhipep_backend.so` - but the
+   runtime's bitcode compiled once in the process, and each code in a
+   JITDylib of its own linking against it
+   (`LlvmIrJit::createSharingRuntime`: a code's load is its own bitcode's
+   compile, not the runtime's again), and run
    through the artifact ABI (`inference_init`, `inference_compute`, the output
    allocator) on the split's tensors where ggml put them - inputs read in
    place, outputs written to their tensors' memory (first to a buffer of the
    library's when ggml put an output over one of the inputs). A cache updated
-   in place is handed its memory, and only its new rows are written. A packed
+   in place is handed its memory, and only its new rows are written. Rows
+   written by parts - each a column range of the same rows of one state, the
+   ranges side by side across it, nothing else reading the parts - are one
+   write of the parts joined (`ggml.concat`), as the state's whole; the
+   state's last write hands it on. A packed
    weight is a `u8` input of its blocks, which the K-quant kernels read
    where llama.cpp loaded them.
 
@@ -191,7 +199,7 @@ Built with `HIPDNN_EP_BUILD_GGML`, where hip-ep keeps the like of it:
 | | |
 |---|---|
 | `include/hip/Dialect/Ggml`, `lib/Dialect/Ggml`, `tools/ggml-tblgen` | the `ggml` dialect and its transforms (shape symbolization, the state donation proof) |
-| `include/hip/Conversion/GgmlToHip`, `lib/Conversion/GgmlToHip` | `convert-ggml-to-hip`; the `ggml-to-hip-pipeline` is in `lib/Dialect/Transforms/Pipelines.cpp` |
+| `include/hip/Conversion/GgmlToHip`, `lib/Conversion/GgmlToHip` | `convert-ggml-to-hip`; the `ggml-to-hip-pipeline` is in `lib/Dialect/Hip/Transforms/Pipelines.cpp` |
 | `include/hip/Frontend/Ggml`, `lib/Frontend/Ggml` | the split frontend: a split's tensors (`GgmlTensor.h`) captured and emitted, compiled in-process |
 | `lib/HipepBackend` | `libhipep_backend` |
 | `test/lit/{Dialect/Ggml,Conversion/ggml-to-hip,Pipeline/ggml}`, `test/lib/Dialect/Ggml`, `test/unit/hipep_backend` | its tests |
@@ -201,7 +209,7 @@ Built with `HIPDNN_EP_BUILD_GGML`, where hip-ep keeps the like of it:
 `convert-ggml-to-hip` emits `hip` IR only. Besides hip-ep's element-wise,
 `rms_norm`, `rope`, `gather`, `cast`, `swiglu`, `matmul`, `top_k` and
 `scatter_nd` (a cache's new rows), the ggml splits use these, defined with the
-rest of the dialect (`include/hip/Dialect/IR/HipOps.td`, `HipKQuantOps.cpp`)
+rest of the dialect (`include/hip/Dialect/Hip/IR/HipOps.td`, `HipKQuantOps.cpp`)
 and lowered to the runtime (`lib/Runtime/real/kquant.cpp`,
 `token_major_gqa.cpp`) and its kernels (`lib/Runtime/Kernels/hip/kquant`,
 `token_major_gqa`):
@@ -211,7 +219,6 @@ and lowered to the runtime (`lib/Runtime/real/kquant.cpp`,
 | `hip.kquant_matmul` | an F32 activation times packed weights read in place |
 | `hip.quantize_q8_1` | an activation in Q8_1 blocks, for several projections to share; with the elementwise work that made it done on the way (a scaled SiLU, a squared ReLU, a sigmoid gate; `QuantizePrologueFusion.cpp`) |
 | `hip.skip_rms_norm_q8_1` | `hip.skip_rms_norm` whose normalized value projections read, in Q8_1, and in F32 too for its other readers; its addend optionally RMS-normalized first (a sandwich norm's post-norm) |
-| `hip.rms_norm_q8_1` | an RMS norm of a row's groups (a weight a group, or one for all), its input optionally a SwiGLU's (Mamba-2's gated norm), in Q8_1 |
 | `hip.kquant_matmul_q8_1` | a projection of a Q8_1 activation (MMVQ, or llama.cpp's MMQ tiles), of rows from `row_offset` of its weight |
 | `hip.kquant_matmul_q8_1_parts` | two to four projections of one Q8_1 activation and format (a layer's Q, K and V; the parts of a fused projection), one launch for a decode step's row (`ProjectionMerging.cpp`) |
 | `hip.kquant_swiglu_q8_1` | the gate and up projections of a Q8_1 activation and their SwiGLU or GEGLU |
@@ -219,6 +226,8 @@ and lowered to the runtime (`lib/Runtime/real/kquant.cpp`,
 | `hip.kquant_mul_mat_id_swiglu_q8_1` | the experts' gate and up projections, their biases and their SwiGLU, SWIGLU_OAI or GEGLU; the gate and up rows of one fused gate-up weight too |
 | `hip.kquant_mul_mat_id_weighted_sum_q8_1` | the experts' down projections and biases summed by the routes' weights, plus a shared expert's output - or its down projection (Q8_0), made here |
 | `hip.token_major_gqa` | grouped-query attention over a token-major F16 KV cache under an additive mask, with attention sinks (llama.cpp's tile kernel) |
+| `hip.rms_norm_q8_1` | an RMS norm of a row's groups (a weight a group, or one for all), its input optionally a SwiGLU's (Mamba-2's gated norm), in Q8_1 |
+| `hip.strided_gather` | a strided read of a buffer made dense, offset and strides at run time: a view no slice of its storage is |
 
 The packed-weight kernels read the K-quants Q4_K, Q5_K and Q6_K with products
 of their own and every other format through one decoder of 32 values
