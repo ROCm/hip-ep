@@ -64,6 +64,9 @@ const std::set<std::string> &supportedOps() {
         // Its experts' products, and their biases.
         "MUL_MAT_ID",
         "ADD_ID",
+        // DeepSeek-V4's and Qwen3.8's hyper-connections.
+        "DSV4_HC_PRE",
+        "DSV4_HC_POST",
         // Logits padded by a row (llama.cpp's backend sampling).
         "PAD",
         // Recurrent layers (Qwen3.5's gated delta rule) and their states.

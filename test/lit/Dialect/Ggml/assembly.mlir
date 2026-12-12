@@ -175,3 +175,24 @@ func.func @recurrent(%x: tensor<1x1x2x8xf32>, %state: tensor<1x1x4x8xf32>,
     : () -> tensor<1x1x1x4xf32>
   return
 }
+
+// Hyper-connections: the mix, an optional operand, says itself by keyword.
+
+// CUSTOM-LABEL: func.func @hyper_connections
+// CUSTOM: ggml.dsv4_hc_pre %{{.*}}, %{{.*}} {gated = true, scale = 2.500000e-01 : f32}
+// CUSTOM: ggml.dsv4_hc_post %{{.*}}, %{{.*}}, %{{.*}} comb %{{.*}} :
+// CUSTOM: ggml.dsv4_hc_post %{{.*}}, %{{.*}}, %{{.*}} :
+// GENERIC: "ggml.dsv4_hc_post"
+func.func @hyper_connections(%streams: tensor<1x2x4x8xf32>,
+                             %post: tensor<1x1x2x4xf32>,
+                             %comb: tensor<1x2x4x4xf32>) {
+  %mixed = ggml.dsv4_hc_pre %streams, %streams {gated = true, scale = 0.25 : f32}
+    : (tensor<1x2x4x8xf32>, tensor<1x2x4x8xf32>) -> tensor<1x1x2x8xf32>
+  %back = ggml.dsv4_hc_post %mixed, %streams, %post comb %comb
+    : (tensor<1x1x2x8xf32>, tensor<1x2x4x8xf32>, tensor<1x1x2x4xf32>,
+       tensor<1x2x4x4xf32>) -> tensor<1x2x4x8xf32>
+  %kept = ggml.dsv4_hc_post %mixed, %streams, %post
+    : (tensor<1x1x2x8xf32>, tensor<1x2x4x8xf32>, tensor<1x1x2x4xf32>)
+      -> tensor<1x2x4x8xf32>
+  return
+}
