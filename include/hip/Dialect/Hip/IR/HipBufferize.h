@@ -164,6 +164,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     GegluOp::attachInterface<HipDstBufferizableModel<GegluOp>>(*ctx);
     QuantizeQ8_1Op::attachInterface<HipDstBufferizableModel<QuantizeQ8_1Op>>(
         *ctx);
+    QuantizeQ8_1RowScaledOp::attachInterface<
+        HipDstBufferizableModel<QuantizeQ8_1RowScaledOp>>(*ctx);
     SkipRmsNormQ8_1Op::attachInterface<
         HipDstBufferizableModel<SkipRmsNormQ8_1Op>>(*ctx);
     KQuantMatmulOp::attachInterface<HipDstBufferizableModel<KQuantMatmulOp>>(
