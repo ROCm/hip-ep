@@ -7714,8 +7714,6 @@ def Hip_KQuantMulMatIdWeightedSumQ8_1Op :
   let hasVerifier = 1;
 }
 
-def Hip_TokenMajorGqaOp : Hip_DpsOp_AutoReifyInfer<"token_major_gqa", "Output",
-                                                   [AttrSizedOperandSegments]> {
 def Hip_StridedGatherOp : Hip_DpsOp_AutoReify<"strided_gather"> {
   let summary = "A strided read of a buffer, made dense";
   let description = [{
@@ -7748,6 +7746,8 @@ def Hip_StridedGatherOp : Hip_DpsOp_AutoReify<"strided_gather"> {
   let hasVerifier = 1;
 }
 
+def Hip_TokenMajorGqaOp : Hip_DpsOp_AutoReifyInfer<"token_major_gqa", "Output",
+                                                   [AttrSizedOperandSegments]> {
   let summary = "Grouped-query attention over a cached token-major KV state";
   let description = [{
     Attention of F32 `query` `[B, S, H, D]` over F16 `key_cache` and
