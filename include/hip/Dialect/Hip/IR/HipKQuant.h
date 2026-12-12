@@ -80,7 +80,7 @@ inline constexpr int64_t getKernelFormatId(Format format) {
 inline constexpr bool isTokenMajorGqaHeadDimension(int64_t headDimension) {
   return headDimension == 40 || headDimension == 64 || headDimension == 72 ||
          headDimension == 80 || headDimension == 96 || headDimension == 112 ||
-         headDimension == 128 || headDimension == 256;
+         headDimension == 128 || headDimension == 256 || headDimension == 512;
 }
 
 } // namespace mlir::hip
