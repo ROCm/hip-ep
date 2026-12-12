@@ -2462,6 +2462,19 @@ __global__ void kquantMulMatIdWeightedSumQ8Kernel(
 }
 
 
+/// The grid of `taskCount` lane groups of `lanes` (0: a wave) in blocks of
+/// `threads`, or 0 (reported for `name`) when it does not fit.
+int64_t laneGroupGrid(const char *name, int64_t taskCount, int threads,
+                      int lanes, int waveSize) {
+  const int tasksPerBlock = threads / (lanes ? lanes : waveSize);
+  const int64_t grid =
+      taskCount / tasksPerBlock + (taskCount % tasksPerBlock != 0);
+  if (grid > static_cast<int64_t>(std::numeric_limits<unsigned>::max())) {
+    std::fprintf(stderr, "[custom_kernels] %s: grid overflow\n", name);
+    return 0;
+  }
+  return grid;
+}
 
 template <typename Block,
           float (*Dot)(const Block &, int, const int *, float, float)>
@@ -2480,7 +2493,8 @@ int launchMulMatIdQ8(void *stream, const void *quantizedActivations,
     return -1;
   const int lanes = config.lanes;
   const int64_t taskCount = tokenCount * selectedExperts * N;
-  const int64_t grid = laneGroupGrid(taskCount, threads, lanes, device.waveSize);
+  const int64_t grid = laneGroupGrid("hip_kquant_mul_mat_id_q8_1", taskCount,
+                                     threads, lanes, device.waveSize);
   if (grid == 0)
     return -1;
   return withRoutedLanes(lanes, [&](auto lanesConstant) {
@@ -2530,7 +2544,9 @@ int launchMulMatIdSwiGluQ8(void *stream, const void *quantizedActivations,
   const int lanes = config.lanes;
   const int64_t outputTileCount = N / TileN + (N % TileN != 0);
   const int64_t taskCount = tokenCount * selectedExperts * outputTileCount;
-  const int64_t grid = laneGroupGrid(taskCount, threads, lanes, device.waveSize);
+  const int64_t grid =
+      laneGroupGrid("hip_kquant_mul_mat_id_swiglu_q8_1", taskCount, threads,
+                    lanes, device.waveSize);
   if (grid == 0)
     return -1;
   const auto launch = [&](auto lanesConstant) {
@@ -2577,7 +2593,9 @@ int launchMulMatIdWeightedSumQ8(void *stream, const void *quantizedActivations,
   const int lanes = config.lanes;
   const int64_t outputTileCount = N / TileN + (N % TileN != 0);
   const int64_t taskCount = tokenCount * outputTileCount;
-  const int64_t grid = laneGroupGrid(taskCount, threads, lanes, device.waveSize);
+  const int64_t grid =
+      laneGroupGrid("hip_kquant_mul_mat_id_weighted_sum_q8_1", taskCount,
+                    threads, lanes, device.waveSize);
   if (grid == 0)
     return -1;
   const auto launch = [&](auto lanesConstant) {
@@ -3382,8 +3400,11 @@ int kquantMulMatIdQ8_1(void *stream, const void *quantized_activations,
     return -1;
   }
   DeviceLaunchInfo device{};
-  if (!getDeviceLaunchInfo(device))
+  if (!getDeviceLaunchInfo(device)) {
+    std::fprintf(stderr, "[custom_kernels] hip_kquant_mul_mat_id_q8_1: cannot "
+                         "determine device properties\n");
     return -1;
+  }
   const bool integerSum = token_count * activation_routes == 1;
   int *flag = static_cast<int *>(device_error_flag);
   const int status = visitWeightFormat(formatId, integerSum, [&](auto format) {
@@ -3427,12 +3448,13 @@ int kquantMulMatIdSwigluQ8_1(
     float alpha, float beta, float limit, void *device_error_flag, Q8Out q8,
     int gelu = 0, int64_t expert_rows = 0, int64_t gate_row_offset = 0,
     int64_t up_row_offset = 0) {
+  const int64_t upBlockElements = formatBlockElements(up_format_id);
   if (!quantized_activations || !gate_weights || !up_weights || !expert_ids ||
       !output || !device_error_flag ||
       !validRoutedShape(token_count, activation_routes, selected_experts,
                         expert_count, N, K,
                         formatBlockElements(gate_format_id)) ||
-      K % formatBlockElements(up_format_id) != 0 ||
+      upBlockElements <= 0 || K % upBlockElements != 0 ||
       !alignedRoutedTensors(quantized_activations, expert_ids, output,
                             device_error_flag) ||
       !alignedForFormat(gate_weights, gate_format_id) ||
@@ -3443,11 +3465,14 @@ int kquantMulMatIdSwigluQ8_1(
     return -1;
   }
   DeviceLaunchInfo device{};
-  if (!getDeviceLaunchInfo(device))
+  if (!getDeviceLaunchInfo(device)) {
+    std::fprintf(stderr, "[custom_kernels] hip_kquant_mul_mat_id_swiglu_q8_1: "
+                         "cannot determine device properties\n");
     return -1;
   // A tile of two columns writes them within one Q8_1 block.
   const bool wide = useWideExpertOutputTile(token_count, N, device) &&
                     (!q8.blocks || N % 2 == 0);
+  }
   const bool integerSum = token_count * activation_routes == 1;
   int *flag = static_cast<int *>(device_error_flag);
   RoutedGlu glu{gate_bias, up_bias, alpha, beta, limit};
@@ -3627,8 +3652,12 @@ int kquantMulMatIdWeightedSumQ8_1(
     return -1;
   }
   DeviceLaunchInfo device{};
-  if (!getDeviceLaunchInfo(device))
+  if (!getDeviceLaunchInfo(device)) {
+    std::fprintf(stderr,
+                 "[custom_kernels] hip_kquant_mul_mat_id_weighted_sum_q8_1: "
+                 "cannot determine device properties\n");
     return -1;
+  }
   const bool integerSum = token_count * selected_experts == 1;
   int *flag = static_cast<int *>(device_error_flag);
   const auto launch = [&](auto tileN) {
