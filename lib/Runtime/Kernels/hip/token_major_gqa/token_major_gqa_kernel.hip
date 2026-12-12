@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 
 namespace {
 
@@ -98,7 +99,15 @@ extern "C" int hip_token_major_gqa(
   args.sinks = sinks;
   args.scratch = scratch;
   args.scratchBytes = scratchSize;
-  const int status = token_major_gqa::launchTileAttention(args);
+  // TMP (A/B): HIPEP_FA_WMMA=0 keeps every call on the tile kernel.
+  static const bool wmma = [] {
+    const char *value = std::getenv("HIPEP_FA_WMMA");
+    return !value || value[0] != '0';
+  }();
+  int status = wmma ? token_major_gqa::launchWmmaAttention(args)
+                    : token_major_gqa::kTileUnsupported;
+  if (status == token_major_gqa::kTileUnsupported)
+    status = token_major_gqa::launchTileAttention(args);
   if (status == token_major_gqa::kTileUnsupported) {
     std::fprintf(stderr, "[custom_kernels] hip_token_major_gqa: no tile "
                          "kernel takes this call\n");

@@ -51,6 +51,11 @@ struct TileAttentionArgs {
 constexpr int kTileUnsupported = -2;
 int launchTileAttention(const TileAttentionArgs &args);
 
+// Runs a step of many query tokens on RDNA3's matrix cores
+// (token_major_gqa_wmma.hip): kTileUnsupported when the call or the device
+// is not one it takes. It needs no scratch.
+int launchWmmaAttention(const TileAttentionArgs &args);
+
 // The scratch launchTileAttention wants for the call (it runs with less, down
 // to two parallel blocks), or 0 when it does not take the call.
 size_t tileAttentionScratchBytes(const TileAttentionArgs &args);

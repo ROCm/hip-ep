@@ -482,6 +482,32 @@ iterateKeys(const __half2 *const queryTile, const __half2 *__restrict__ keys,
   }
 }
 
+// Whether any of the block's ncols1 query tokens sees a key of the tile
+// [key0, key0 + nbatchFa) (a mask entry above minus infinity): a tile every
+// query's mask removes adds nothing to the softmax, and is skipped - a
+// sparse attention's mask keeps only its picked cells. Block-uniform.
+template <int ncols1, int nbatchFa, int nthreads>
+__device__ __forceinline__ bool keyTileSeen(const __half *__restrict__ mask,
+                                            int maskStride,
+                                            const uint3 queryTokens,
+                                            int queryColumn0, int key0,
+                                            int keyLimit) {
+  constexpr uint16_t kMinusInfinity = 0xFC00;
+  const int thread = threadIdx.y * kWarpSize + threadIdx.x;
+  bool seen = false;
+#pragma unroll
+  for (int index = thread; index < ncols1 * nbatchFa; index += nthreads) {
+    const int j = index / nbatchFa;
+    const int i = index % nbatchFa;
+    if (i < keyLimit) {
+      const int row = fastModulo(queryColumn0 + j, queryTokens);
+      const __half value = mask[row * maskStride + key0 + i];
+      seen |= __half_as_ushort(value) != kMinusInfinity;
+    }
+  }
+  return __syncthreads_or(seen);
+}
+
 // Where a block finds the live key extent of its (sequence, query tile):
 // tileKvExtentKernel's output when it ran, or else the rows the cache update
 // wrote, which bound what any query can see, the same way that kernel derives
@@ -649,17 +675,23 @@ __launch_bounds__(tileConfig(kDeviceRdna, DKQ, ncols1 *ncols2).nthreads,
     // Ungrouped heads check every key against keyEnd.
     int key0 = blockIdx.y * nbatchFa;
     while (key0 < keyEnd - nbatchFa) {
-      iterateKeys<nwarps, ncols1, ncols2, DKQ, DV, nbatchFa, nbatchK, false>(
-          queryTile, keys, values, mask, queryTokens, kqTile, kvTile, keyStride,
-          valueStride, maskStride, kqMax, kqSum, vkq, key0, keyEnd,
-          queryColumn0);
+      if (!mask || keyTileSeen<ncols1, nbatchFa, config.nthreads>(
+                       mask, maskStride, queryTokens, queryColumn0, key0,
+                       keyEnd - key0))
+        iterateKeys<nwarps, ncols1, ncols2, DKQ, DV, nbatchFa, nbatchK, false>(
+            queryTile, keys, values, mask, queryTokens, kqTile, kvTile, keyStride,
+            valueStride, maskStride, kqMax, kqSum, vkq, key0, keyEnd,
+            queryColumn0);
       key0 += gridDim.y * nbatchFa;
     }
     if (key0 < keyEnd)
-      iterateKeys<nwarps, ncols1, ncols2, DKQ, DV, nbatchFa, nbatchK, true>(
-          queryTile, keys, values, mask, queryTokens, kqTile, kvTile, keyStride,
-          valueStride, maskStride, kqMax, kqSum, vkq, key0, keyEnd,
-          queryColumn0);
+      if (!mask || keyTileSeen<ncols1, nbatchFa, config.nthreads>(
+                       mask, maskStride, queryTokens, queryColumn0, key0,
+                       keyEnd - key0))
+        iterateKeys<nwarps, ncols1, ncols2, DKQ, DV, nbatchFa, nbatchK, true>(
+            queryTile, keys, values, mask, queryTokens, kqTile, kvTile, keyStride,
+            valueStride, maskStride, kqMax, kqSum, vkq, key0, keyEnd,
+            queryColumn0);
   } else if constexpr (DKQ == DV) {
     // Grouped heads read whole tiles; the mask rejects keys past the extent,
     // which is whole tiles: the cache is whole kKqStride tiles (visitShape)
@@ -667,27 +699,36 @@ __launch_bounds__(tileConfig(kDeviceRdna, DKQ, ncols1 *ncols2).nthreads,
     // kernel keeps llama.cpp's registers - one costs it two waves a SIMD.
     for (int key0 = blockIdx.y * nbatchFa; key0 < keyEnd;
          key0 += gridDim.y * nbatchFa)
-      iterateKeys<nwarps, ncols1, ncols2, DKQ, DV, nbatchFa, nbatchK, false>(
-          queryTile, keys, values, mask, queryTokens, kqTile, kvTile, keyStride,
-          valueStride, maskStride, kqMax, kqSum, vkq, key0, keyEnd,
-          queryColumn0);
+      if (!mask || keyTileSeen<ncols1, nbatchFa, config.nthreads>(
+                       mask, maskStride, queryTokens, queryColumn0, key0,
+                       keyEnd - key0))
+        iterateKeys<nwarps, ncols1, ncols2, DKQ, DV, nbatchFa, nbatchK, false>(
+            queryTile, keys, values, mask, queryTokens, kqTile, kvTile, keyStride,
+            valueStride, maskStride, kqMax, kqSum, vkq, key0, keyEnd,
+            queryColumn0);
   } else {
     // The compressed-key shape groups heads over a cache of any capacity
     // (visitCompressedShape) and checks the last tile of one that is not
     // whole tiles.
     int key0 = blockIdx.y * nbatchFa;
     while (key0 + nbatchFa <= keyEnd) {
-      iterateKeys<nwarps, ncols1, ncols2, DKQ, DV, nbatchFa, nbatchK, false>(
-          queryTile, keys, values, mask, queryTokens, kqTile, kvTile, keyStride,
-          valueStride, maskStride, kqMax, kqSum, vkq, key0, keyEnd,
-          queryColumn0);
+      if (!mask || keyTileSeen<ncols1, nbatchFa, config.nthreads>(
+                       mask, maskStride, queryTokens, queryColumn0, key0,
+                       keyEnd - key0))
+        iterateKeys<nwarps, ncols1, ncols2, DKQ, DV, nbatchFa, nbatchK, false>(
+            queryTile, keys, values, mask, queryTokens, kqTile, kvTile, keyStride,
+            valueStride, maskStride, kqMax, kqSum, vkq, key0, keyEnd,
+            queryColumn0);
       key0 += gridDim.y * nbatchFa;
     }
     if (key0 < keyEnd)
-      iterateKeys<nwarps, ncols1, ncols2, DKQ, DV, nbatchFa, nbatchK, true>(
-          queryTile, keys, values, mask, queryTokens, kqTile, kvTile, keyStride,
-          valueStride, maskStride, kqMax, kqSum, vkq, key0, keyEnd,
-          queryColumn0);
+      if (!mask || keyTileSeen<ncols1, nbatchFa, config.nthreads>(
+                       mask, maskStride, queryTokens, queryColumn0, key0,
+                       keyEnd - key0))
+        iterateKeys<nwarps, ncols1, ncols2, DKQ, DV, nbatchFa, nbatchK, true>(
+            queryTile, keys, values, mask, queryTokens, kqTile, kvTile, keyStride,
+            valueStride, maskStride, kqMax, kqSum, vkq, key0, keyEnd,
+            queryColumn0);
   }
 
 #pragma unroll
