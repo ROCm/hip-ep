@@ -919,6 +919,19 @@ int wrap_kquant_matmul(RuntimeState *state, const float *activation,
   return 0;
 }
 
+int wrap_kquant_get_rows(RuntimeState *state, const void *table,
+                         const int32_t *indices, float *output,
+                         int64_t index_count, int64_t row_count, int64_t width,
+                         int64_t format_id) {
+  if (!state || !table || !indices || !output)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_kquant_get_rows(rows=%lld of %lld, K=%lld, "
+             "format=%lld)\n",
+             (long long)index_count, (long long)row_count, (long long)width,
+             (long long)format_id);
+  return 0;
+}
+
 int wrap_kquant_mul_mat_id_q8_1(RuntimeState *state,
                                 const void *quantized_activations,
                                 const void *packed_weights,

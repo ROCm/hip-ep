@@ -252,6 +252,7 @@ DEFINE_DPS_METHODS(KQuantMulMatIdQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(KQuantMulMatIdSwigluQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(KQuantMulMatIdWeightedSumQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(TokenMajorGqaOp, getOutputMutable)
+DEFINE_DPS_METHODS(KQuantGetRowsOp, getOutputMutable)
 
 #undef DEFINE_DPS_METHODS
 
@@ -550,4 +551,23 @@ LogicalResult KQuantMulMatIdWeightedSumQ8_1Op::verify() {
                                  rows, getK(), getFormat(), "packed_weights")))
     return failure();
   return success();
+}
+
+LogicalResult KQuantGetRowsOp::verify() {
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  if (!hasIdentityMemRefLayout(getOutput()))
+    return emitOpError("requires an identity-layout output memref");
+  auto indicesType = cast<ShapedType>(getIndices().getType());
+  auto outputType = cast<ShapedType>(getOutput().getType());
+  if (!indicesType.getElementType().isInteger(32) ||
+      !outputType.getElementType().isF32() || outputType.getRank() < 1)
+    return emitOpError("requires i32 indices and an f32 output of rows");
+  if (outputType.getShape().back() != getK())
+    return emitOpError("requires the output's innermost dimension to be K");
+  if (indicesType.hasStaticShape() && outputType.hasStaticShape() &&
+      indicesType.getNumElements() * getK() != outputType.getNumElements())
+    return emitOpError("requires a row of the output per index");
+  return verifyPackedWeights(*this, cast<ShapedType>(getTable().getType()),
+                             getN(), getK(), getFormat(), "table");
 }

@@ -753,3 +753,27 @@ int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
         K, format, flag);
   }());
 }
+
+int wrap_kquant_get_rows(RuntimeState *state, const void *table,
+                         const int32_t *indices, float *output,
+                         int64_t index_count, int64_t row_count, int64_t width,
+                         int64_t format_id) {
+  return flagFailure(state, [&]() -> int {
+    if (!state || !table || !indices || !output) {
+      std::fprintf(stderr, "wrap_kquant_get_rows: null required argument\n");
+      return -1;
+    }
+    const int format = kernelFormat(format_id);
+    if (format < 0 || index_count < 0 || row_count <= 0 || width <= 0) {
+      std::fprintf(stderr, "wrap_kquant_get_rows: invalid format or extents\n");
+      return -1;
+    }
+    void *stream = hipdnn_ep_state_get_stream(state);
+    void *flag = hipdnn_ep_state_get_error_flag_device_ptr(state);
+    if (!stream || !flag)
+      return -1;
+    return hip_kquant_get_rows(stream, table, indices, output, index_count,
+                               row_count, width, format,
+                               static_cast<int *>(flag));
+  }());
+}
