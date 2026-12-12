@@ -94,7 +94,8 @@ ReLU, GELU, floor, ceil), `CONT`, `CPY`, `FILL` (F32 or F16), `CONCAT` and
 (windows that tile a row: attention temperature tuning, a squared ReLU); and hyper-connections' `DSV4_HC_PRE` and `DSV4_HC_POST` (the
 streams mixed into a block's input and its output back into them, as
 `hip.hyper_connection_pre_mix` and `hip.hyper_connection_post_mix`; a mixed
-value a packed projection reads written in Q8_1 as well). Several
+value a packed projection reads written in Q8_1 as well; a post mix and the
+next mix's normalization as one `hip.hyper_connection_post_mix_norm`). Several
 sequences are
 taken over one KV cache (`-kvu`); a cache of a stream per sequence is refused.
 With them it takes DFlash speculative decoding (`--spec-type draft-dflash`):
