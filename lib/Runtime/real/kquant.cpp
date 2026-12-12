@@ -163,6 +163,62 @@ int wrap_quantize_q8_1(RuntimeState *state, const float *activation,
   }());
 }
 
+int wrap_hyper_connection_pre_mix_q8_1(
+    RuntimeState *state, const float *streams, const float *pre_mix,
+    float *output, void *quantized, int64_t stream_num_elements,
+    int64_t branches, int64_t hidden, int64_t feature_gate,
+    int64_t gate_sigmoid, float reduction_scale) {
+  return flagFailure(state, [&]() -> int {
+    const int64_t span = branches * hidden;
+    if (!state || !streams || !pre_mix || !output || !quantized ||
+        branches <= 0 || hidden <= 0 || stream_num_elements < 0 ||
+        stream_num_elements % span != 0 || hidden % HIP_Q8_1_BLOCK_ELEMENTS ||
+        !hipdnn_ep::kquant::hasQ8Alignment(quantized)) {
+      std::fprintf(stderr, "error: wrap_hyper_connection_pre_mix_q8_1: invalid "
+                           "arguments\n");
+      return -1;
+    }
+    void *stream = hipdnn_ep_state_get_stream(state);
+    if (!stream)
+      return -1;
+    const int64_t rows = stream_num_elements / span;
+    return hip_hyper_connection_pre_mix_q8_1(
+        stream, streams, pre_mix, output, quantized, rows, branches, hidden,
+        static_cast<int>(feature_gate), static_cast<int>(gate_sigmoid),
+        reduction_scale, rows == 1);
+  }());
+}
+
+int wrap_hyper_connection_post_mix_norm_q8_1(
+    RuntimeState *state, const float *streams, const float *block_output,
+    const float *gate, const float *stream_mix, const float *norm_scale,
+    float *residual, float *normed, void *quantized,
+    int64_t stream_num_elements, int64_t branches, int64_t hidden,
+    int64_t feature_gate, int64_t gate_activation, float epsilon) {
+  return flagFailure(state, [&]() -> int {
+    const int64_t span = branches * hidden;
+    if (!state || !streams || !block_output || !gate || !norm_scale ||
+        !residual || !normed || !quantized || branches <= 0 || hidden <= 0 ||
+        stream_num_elements < 0 || stream_num_elements % span != 0 ||
+        hidden % HIP_Q8_1_BLOCK_ELEMENTS ||
+        !hipdnn_ep::kquant::hasQ8Alignment(quantized)) {
+      std::fprintf(stderr,
+                   "error: wrap_hyper_connection_post_mix_norm_q8_1: invalid "
+                   "arguments\n");
+      return -1;
+    }
+    void *stream = hipdnn_ep_state_get_stream(state);
+    if (!stream)
+      return -1;
+    const int64_t rows = stream_num_elements / span;
+    return hip_hyper_connection_post_mix_norm_q8_1(
+        stream, streams, block_output, gate, stream_mix, norm_scale, residual,
+        normed, quantized, rows, branches, hidden,
+        static_cast<int>(feature_gate), static_cast<int>(gate_activation),
+        epsilon, rows == 1);
+  }());
+}
+
 int wrap_skip_rms_norm_q8_1(
     RuntimeState *state, const float *lhs, const float *rhs, const float *scale,
     float *residual, void *quantizedActivation, int64_t lhsDim0,

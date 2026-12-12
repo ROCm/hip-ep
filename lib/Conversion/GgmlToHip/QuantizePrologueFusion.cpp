@@ -9,7 +9,8 @@
 // input_activation and gate): a SiLU of a scaled value (a hyper-connection's
 // low-rank mix), a squared ReLU (a feed-forward's activation), or a value
 // times the sigmoid of a gate (an attention's or a gated delta net's output
-// gate).
+// gate). And the quantization of a hyper-connection's pre-mix or
+// post-mix-norm value, done where it is written.
 //
 //===----------------------------------------------------------------------===//
 
@@ -310,11 +311,204 @@ struct FuseKQuantMatmulPrologue final : OpRewritePattern<KQuantMatmulOp> {
   }
 };
 
+/// A hyper-connection's pre-mix output or post-mix-norm `normed`, as a
+/// quantization of `k`-value rows reads it (through reshapes): the
+/// operation, its result and that result's init.
+struct HyperConnectionValue {
+  Operation *op = nullptr;
+  Value value;
+  Value init;
+};
+
+static std::optional<HyperConnectionValue>
+matchHyperConnectionValue(Value activation, int64_t k) {
+  HyperConnectionValue source;
+  Value value = activation;
+  // The value stays for its other readers (a reshape is pure): only the
+  // quantization moves.
+  while (auto reshape = value.getDefiningOp<tensor::ReshapeOp>())
+    value = reshape.getSource();
+  int64_t rowWidth = 0;
+  if (auto pre = value.getDefiningOp<HyperConnectionPreMixOp>()) {
+    if (!pre.getQuantOutputs().empty() || pre.getResultTensors().size() != 1)
+      return std::nullopt;
+    source.op = pre;
+    source.init = pre.getOutput();
+    rowWidth = pre.getHidden();
+  } else if (auto post = value.getDefiningOp<HyperConnectionPostMixNormOp>()) {
+    if (!post.getQuantOutputs().empty() ||
+        post.getResultTensors().size() != 2 ||
+        value != post.getResultTensors()[1])
+      return std::nullopt;
+    source.op = post;
+    source.init = post.getOutputs()[1];
+    rowWidth = post.getBranches() * post.getHidden();
+  } else {
+    return std::nullopt;
+  }
+  // Rows of `k` values, the operation's rows: one token's sums are integers
+  // when there is one row (wrap_hyper_connection_*_q8_1).
+  auto type = dyn_cast<RankedTensorType>(value.getType());
+  if (!type || !type.getElementType().isF32() || rowWidth != k ||
+      k % kquant::kQ8_1BlockElements != 0 || source.init.getType() != type)
+    return std::nullopt;
+  source.value = value;
+  return source;
+}
+
+/// The extents other than one dynamic extent, multiplied: the dynamic
+/// extent's position, or -1 when all are static.
+static std::optional<std::pair<int64_t, int64_t>>
+staticProduct(RankedTensorType type) {
+  int64_t product = 1;
+  int64_t dynamicIndex = -1;
+  for (auto [index, extent] : llvm::enumerate(type.getShape())) {
+    if (ShapedType::isDynamic(extent)) {
+      if (dynamicIndex >= 0)
+        return std::nullopt;
+      dynamicIndex = static_cast<int64_t>(index);
+      continue;
+    }
+    product *= extent;
+  }
+  return std::make_pair(product, dynamicIndex);
+}
+
+/// The hyper-connection operation of `source` again, with a Q8_1 copy of
+/// its value, of `q8Type` (the quantization's: `activationType`'s rows): the
+/// copy, or null.
+static Value attachQ8_1(PatternRewriter &rewriter,
+                        const HyperConnectionValue &source,
+                        RankedTensorType activationType,
+                        RankedTensorType q8Type) {
+  auto valueType = cast<RankedTensorType>(source.value.getType());
+  std::optional<std::pair<int64_t, int64_t>> valueExtents =
+      staticProduct(valueType);
+  std::optional<std::pair<int64_t, int64_t>> activationExtents =
+      staticProduct(activationType);
+  std::optional<std::pair<int64_t, int64_t>> q8Extents = staticProduct(q8Type);
+  // The same values in the same order: the static extents agree, so the
+  // one dynamic extent of each (the tokens) does too.
+  if (!valueExtents || !activationExtents || !q8Extents ||
+      valueExtents->first != activationExtents->first ||
+      (valueExtents->second < 0) != (q8Extents->second < 0) ||
+      (activationExtents->second < 0) != (q8Extents->second < 0) ||
+      q8Type.getRank() != activationType.getRank())
+    return {};
+  for (int64_t index : llvm::seq<int64_t>(q8Type.getRank() - 1))
+    if (q8Type.getDimSize(index) != activationType.getDimSize(index))
+      return {};
+  OpBuilder::InsertionGuard guard(rewriter);
+  rewriter.setInsertionPoint(source.op);
+  Location loc = source.op->getLoc();
+  SmallVector<Value> dynamicSizes;
+  if (q8Extents->second >= 0)
+    dynamicSizes.push_back(tensor::DimOp::create(rewriter, loc, source.init,
+                                                 valueExtents->second));
+  Value q8Init = tensor::EmptyOp::create(rewriter, loc, q8Type.getShape(),
+                                         q8Type.getElementType(), dynamicSizes);
+  SmallVector<Type> resultTypes(source.op->getResultTypes());
+  resultTypes.push_back(q8Type);
+  SmallVector<Value> quant{q8Init};
+  IntegerAttr block = rewriter.getI64IntegerAttr(kquant::kQ8_1BlockElements);
+  Operation *rebuilt = nullptr;
+  if (auto pre = dyn_cast<HyperConnectionPreMixOp>(source.op))
+    rebuilt = HyperConnectionPreMixOp::create(
+        rewriter, loc, resultTypes, pre.getCtx(), pre.getStreams(),
+        pre.getPreMix(), pre.getOutput(), quant, pre.getBranchesAttr(),
+        pre.getHiddenAttr(), pre.getFlattenedAttr(), pre.getGateLayoutAttr(),
+        pre.getReductionScaleAttr(), pre.getGateSigmoidAttr(), block);
+  else {
+    auto post = cast<HyperConnectionPostMixNormOp>(source.op);
+    rebuilt = HyperConnectionPostMixNormOp::create(
+        rewriter, loc, resultTypes, post.getCtx(), post.getStreams(),
+        post.getBlockOutput(), post.getGate(), post.getNormScale(),
+        post.getStreamMix(), post.getOutputs(), quant, post.getBranchesAttr(),
+        post.getHiddenAttr(), post.getFlattenedAttr(), post.getGateLayoutAttr(),
+        post.getGateActivationAttr(), post.getEpsilonAttr(), block);
+  }
+  for (NamedAttribute attribute : source.op->getAttrs())
+    if (attribute.getName().getValue().starts_with("ggml."))
+      rebuilt->setAttr(attribute.getName(), attribute.getValue());
+  rewriter.replaceOp(source.op, rebuilt->getResults().drop_back(1));
+  return rebuilt->getResults().back();
+}
+
+/// A plain quantization of a hyper-connection's pre-mix output or
+/// post-mix-norm `normed`, done by the hyper-connection as it writes them.
+struct FuseHyperConnectionQuantize final : OpRewritePattern<QuantizeQ8_1Op> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(QuantizeQ8_1Op quantize,
+                                PatternRewriter &rewriter) const override {
+    if (quantize.getResultTensors().size() != 1 || !isPlainQuantize(quantize))
+      return failure();
+    Value activation = quantize.getActivation();
+    std::optional<HyperConnectionValue> source =
+        matchHyperConnectionValue(activation, quantize.getK());
+    if (!source)
+      return failure();
+    auto q8Type =
+        cast<RankedTensorType>(quantize.getResultTensors().front().getType());
+    Value quantized =
+        attachQ8_1(rewriter, *source,
+                   cast<RankedTensorType>(activation.getType()), q8Type);
+    if (!quantized)
+      return failure();
+    // The reshapes, read only by shape queries now, are pure and left to
+    // fold away.
+    rewriter.replaceOp(quantize, quantized);
+    return success();
+  }
+};
+
+/// A packed projection of a hyper-connection's pre-mix output or
+/// post-mix-norm `normed`: the quantization it does inside, done by the
+/// hyper-connection.
+struct FuseHyperConnectionKQuantMatmul final
+    : OpRewritePattern<KQuantMatmulOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(KQuantMatmulOp matmul,
+                                PatternRewriter &rewriter) const override {
+    // As FuseKQuantMatmulPrologue: Q5_K reads sums a prepared row lacks.
+    if (matmul.getResultTensors().size() != 1 || matmul.getFormat() == "q5_k")
+      return failure();
+    Value activation = matmul.getActivation();
+    auto activationType = dyn_cast<RankedTensorType>(activation.getType());
+    const int64_t k = matmul.getK();
+    if (!activationType || activationType.getShape().back() != k)
+      return failure();
+    std::optional<HyperConnectionValue> source =
+        matchHyperConnectionValue(activation, k);
+    if (!source)
+      return failure();
+    SmallVector<int64_t> q8Shape(activationType.getShape());
+    q8Shape.back() = k / kquant::kQ8_1BlockElements * kquant::kQ8_1BlockBytes;
+    auto q8Type = RankedTensorType::get(
+        q8Shape, rewriter.getIntegerType(8, /*isSigned=*/false));
+    Value quantized = attachQ8_1(rewriter, *source, activationType, q8Type);
+    if (!quantized)
+      return failure();
+    rewriter.setInsertionPoint(matmul);
+    auto prepared = KQuantMatmulQ8_1Op::create(
+        rewriter, matmul.getLoc(), matmul.getCtx(), quantized,
+        matmul.getPackedWeights(), matmul.getOutput(), matmul.getKAttr(),
+        matmul.getNAttr(), matmul.getFormatAttr());
+    for (NamedAttribute attribute : matmul->getAttrs())
+      if (attribute.getName().getValue().starts_with("ggml."))
+        prepared->setAttr(attribute.getName(), attribute.getValue());
+    rewriter.replaceOp(matmul, prepared.getResultTensors());
+    return success();
+  }
+};
+
 } // namespace
 
 void populateHipQuantizePrologueFusionPatterns(RewritePatternSet &patterns) {
   patterns.add<FuseQuantizePrologue, FoldQuantizeInputScale,
-               FuseKQuantMatmulPrologue>(patterns.getContext());
+               FuseKQuantMatmulPrologue, FuseHyperConnectionQuantize,
+               FuseHyperConnectionKQuantMatmul>(patterns.getContext());
 }
 
 } // namespace hip
