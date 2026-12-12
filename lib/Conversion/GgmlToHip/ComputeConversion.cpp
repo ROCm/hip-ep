@@ -513,6 +513,43 @@ struct TopKToHip final : OpRewritePattern<ggml::TopKOp> {
     }
     const bool twoPass = !ShapedType::isDynamic(count) && count > 2 * 4096 &&
                          k <= 256 && (count + 4095) / 4096 * k <= 256 * 32;
+    // More picks of F32 rows (a sparse attention's among its blocks):
+    // hip.select_top_k, a selection with no order, as GGML's.
+    if (!ShapedType::isDynamic(k) && k > 32 && !twoPass &&
+        inputType.getElementType().isF32() &&
+        resultType.getElementType().isInteger(32)) {
+      FailureOr<Value> context = getHipContext(op, rewriter);
+      if (failed(context))
+        return failure();
+      const Location loc = op.getLoc();
+      SmallVector<OpFoldResult> sizes;
+      for (int64_t dimension : llvm::seq<int64_t>(axis))
+        sizes.push_back(
+            tensor::getMixedSize(rewriter, loc, op.getInput(), dimension));
+      sizes.push_back(rewriter.getIndexAttr(k));
+      Value init =
+          tensor::EmptyOp::create(rewriter, loc, sizes, rewriter.getI32Type());
+      Value input = op.getInput();
+      auto plainInput = RankedTensorType::get(inputType.getShape(),
+                                              inputType.getElementType());
+      if (input.getType() != plainInput) {
+        SmallVector<OpFoldResult> inputSizes;
+        for (int64_t dimension : llvm::seq<int64_t>(inputType.getRank()))
+          inputSizes.push_back(
+              tensor::getMixedSize(rewriter, loc, input, dimension));
+        input = reshapeTensor(rewriter, loc, input, plainInput, inputSizes);
+      }
+      Value picks =
+          hip::SelectTopKOp::create(rewriter, loc, TypeRange{init.getType()},
+                                    *context, input, init)
+              .getResultTensors()
+              .front();
+      if (picks.getType() != resultType) {
+        picks = reshapeTensor(rewriter, loc, picks, resultType, sizes);
+      }
+      rewriter.replaceOp(op, picks);
+      return success();
+    }
     if (k > 32 && !twoPass)
       return lowerBySort(op, rewriter, axis, k);
     FailureOr<Value> context = getHipContext(op, rewriter);

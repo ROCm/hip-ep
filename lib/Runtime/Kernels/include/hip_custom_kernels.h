@@ -4742,6 +4742,38 @@ HIP_KERNEL_API int hip_kquant_mmq_f32(void *stream, const float *activation,
                                       int64_t K, int64_t batch_count,
                                       int format_id);
 
+/* Sparse attention's indexer scores of one stream (llama.cpp's ggml path):
+ * output[t, n] = sum_h weights[t, h] * max(q[t, h, :] . k[n, :], 0) +
+ * mask[t or 0, n], q [tokens, heads, width] and weights F32, k [keys, width]
+ * of k_bytes (2: f16, 4: f32), mask [mask_rows, keys] of mask_bytes. */
+HIP_KERNEL_API int hip_lightning_indexer(void *stream, const float *q,
+                                         const void *k, const float *weights,
+                                         const void *mask, float *output,
+                                         int64_t tokens, int64_t heads,
+                                         int64_t width, int64_t keys,
+                                         int64_t mask_rows, int k_bytes,
+                                         int mask_bytes);
+
+/* Per row of `rows` F32 rows of n, the I32 indices of its k largest (k <= n),
+ * in no order (GGML's TOP_K; llama.cpp's ggml path). */
+HIP_KERNEL_API int hip_select_top_k(void *stream, const float *input,
+                                    int32_t *output, int64_t rows, int64_t n,
+                                    int64_t k);
+
+/* GGML's TOP_K_MASK: output [rows, cells] (element_bytes 2: f16, 4: f32) is
+ * minus infinity but at the kept cells, which take mask's value (mask
+ * [mask_rows, cells], mask_rows 1 or rows): the cells of each pick p =
+ * top_k[r, j] in [0, Q) whose score[r, p] (when given) is above minus
+ * infinity - p, or with blocks [Q, members] its block's members - and
+ * extra [r, 0..extra_width) (when given). Q is block_count with blocks,
+ * else score_width with scores, else cells. */
+HIP_KERNEL_API int
+hip_top_k_mask(void *stream, const void *mask, const int32_t *top_k,
+               void *output, int64_t rows, int64_t cells, int64_t mask_rows,
+               int64_t picks, const float *score, int64_t score_width,
+               const int32_t *blocks, int64_t block_count, int64_t members,
+               const int32_t *extra, int64_t extra_width, int element_bytes);
+
 /* Attention of F32 `query` [B, T, H, D] over a token-major F16 cache
  * [B, capacity, G, D] under an additive F16 `mask` [1|B, T, capacity], into
  * F32 `output` [B, T, H, D], on llama.cpp's tile kernel. `written_rows`, when
