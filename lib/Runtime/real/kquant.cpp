@@ -172,39 +172,38 @@ int wrap_quantize_q8_1(RuntimeState *state, const float *activation,
   }());
 }
 
-int wrap_quantize_q8_1_row_scaled(RuntimeState *state, const float *activation,
-                                  void *quantizedActivation, float *scales,
-                                  int64_t rows, int64_t K, float amaxScale,
-                                  float logScale, float exponentMin,
-                                  float exponentMax, float expScale,
-                                  const float *multipliers) {
+int wrap_rms_norm_q8_1(RuntimeState *state, const float *input,
+                       const float *gamma, void *quantizedActivation, int64_t M,
+                       int64_t batchCount, int64_t K, int64_t groupWidth,
+                       int64_t gammaElements, int64_t inputElements,
+                       float epsilon, const float *gate) {
   return flagFailure(state, [&]() -> int {
-    if (!state || !activation || !quantizedActivation || !scales) {
-      std::fprintf(stderr, "error: wrap_quantize_q8_1_row_scaled: null "
-                           "required argument\n");
+    if (!state || !input || !gamma || !quantizedActivation) {
+      std::fprintf(stderr,
+                   "error: wrap_rms_norm_q8_1: null required argument\n");
       return -1;
     }
-    if (!hasPositiveRows(rows, 1) || K <= 0 ||
-        K % HIP_Q8_1_BLOCK_ELEMENTS != 0) {
-      std::fprintf(stderr,
-                   "error: wrap_quantize_q8_1_row_scaled: dimensions must be "
-                   "positive and K must be divisible by 32\n");
+    int64_t rows = 0;
+    if (!hasPositiveRows(M, batchCount) ||
+        __builtin_mul_overflow(M, batchCount, &rows) || K <= 0 ||
+        inputElements / K != rows || inputElements % K != 0 ||
+        (gammaElements != groupWidth && gammaElements != K)) {
+      std::fprintf(stderr, "error: wrap_rms_norm_q8_1: inconsistent "
+                           "dimensions\n");
       return -1;
     }
     if (!hipdnn_ep::kquant::hasQ8Alignment(quantizedActivation)) {
-      std::fprintf(stderr, "error: wrap_quantize_q8_1_row_scaled: output has "
-                           "invalid alignment\n");
+      std::fprintf(stderr,
+                   "error: wrap_rms_norm_q8_1: output has invalid alignment\n");
       return -1;
     }
     void *stream = hipdnn_ep_state_get_stream(state);
     if (!stream) {
-      std::fprintf(stderr,
-                   "error: wrap_quantize_q8_1_row_scaled: null HIP stream\n");
+      std::fprintf(stderr, "error: wrap_rms_norm_q8_1: null HIP stream\n");
       return -1;
     }
-    return hip_quantize_q8_1_row_scaled(
-        stream, activation, quantizedActivation, scales, rows, K, amaxScale,
-        logScale, exponentMin, exponentMax, expScale, multipliers);
+    return hip_rms_norm_q8_1(stream, input, gate, gamma, gammaElements,
+                             quantizedActivation, rows, K, groupWidth, epsilon);
   }());
 }
 
@@ -264,38 +263,39 @@ int wrap_hyper_connection_post_mix_norm_q8_1(
   }());
 }
 
-int wrap_rms_norm_q8_1(RuntimeState *state, const float *input,
-                       const float *gamma, void *quantizedActivation, int64_t M,
-                       int64_t batchCount, int64_t K, int64_t groupWidth,
-                       int64_t gammaElements, int64_t inputElements,
-                       float epsilon, const float *gate) {
+int wrap_quantize_q8_1_row_scaled(RuntimeState *state, const float *activation,
+                                  void *quantizedActivation, float *scales,
+                                  int64_t rows, int64_t K, float amaxScale,
+                                  float logScale, float exponentMin,
+                                  float exponentMax, float expScale,
+                                  const float *multipliers) {
   return flagFailure(state, [&]() -> int {
-    if (!state || !input || !gamma || !quantizedActivation) {
-      std::fprintf(stderr,
-                   "error: wrap_rms_norm_q8_1: null required argument\n");
+    if (!state || !activation || !quantizedActivation || !scales) {
+      std::fprintf(stderr, "error: wrap_quantize_q8_1_row_scaled: null "
+                           "required argument\n");
       return -1;
     }
-    int64_t rows = 0;
-    if (!hasPositiveRows(M, batchCount) ||
-        __builtin_mul_overflow(M, batchCount, &rows) || K <= 0 ||
-        inputElements / K != rows || inputElements % K != 0 ||
-        (gammaElements != groupWidth && gammaElements != K)) {
-      std::fprintf(stderr, "error: wrap_rms_norm_q8_1: inconsistent "
-                           "dimensions\n");
+    if (!hasPositiveRows(rows, 1) || K <= 0 ||
+        K % HIP_Q8_1_BLOCK_ELEMENTS != 0) {
+      std::fprintf(stderr,
+                   "error: wrap_quantize_q8_1_row_scaled: dimensions must be "
+                   "positive and K must be divisible by 32\n");
       return -1;
     }
     if (!hipdnn_ep::kquant::hasQ8Alignment(quantizedActivation)) {
-      std::fprintf(stderr,
-                   "error: wrap_rms_norm_q8_1: output has invalid alignment\n");
+      std::fprintf(stderr, "error: wrap_quantize_q8_1_row_scaled: output has "
+                           "invalid alignment\n");
       return -1;
     }
     void *stream = hipdnn_ep_state_get_stream(state);
     if (!stream) {
-      std::fprintf(stderr, "error: wrap_rms_norm_q8_1: null HIP stream\n");
+      std::fprintf(stderr,
+                   "error: wrap_quantize_q8_1_row_scaled: null HIP stream\n");
       return -1;
     }
-    return hip_rms_norm_q8_1(stream, input, gate, gamma, gammaElements,
-                             quantizedActivation, rows, K, groupWidth, epsilon);
+    return hip_quantize_q8_1_row_scaled(
+        stream, activation, quantizedActivation, scales, rows, K, amaxScale,
+        logScale, exponentMin, exponentMax, expScale, multipliers);
   }());
 }
 
@@ -565,8 +565,7 @@ int wrap_kquant_swiglu_q8_1(RuntimeState *state,
     }
     if (activation != HIP_KQUANT_GLU_SILU &&
         activation != HIP_KQUANT_GLU_GELU_TANH) {
-      std::fprintf(stderr,
-                   "error: wrap_kquant_swiglu_q8_1: unknown activation %lld\n",
+      std::fprintf(stderr, "wrap_kquant_swiglu_q8_1: unknown activation %lld\n",
                    static_cast<long long>(activation));
       return -1;
     }
