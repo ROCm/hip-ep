@@ -29,15 +29,15 @@ LUT_DIR = HERE.parent / 'lut'
 FBS_FILE = HERE.parent / 'token_major_gqa_autotune.fbs'
 
 # Must match token_major_gqa_autotune.cpp.
-SCHEMA_VERSION = 1
-KERNEL_ABI = 'token-major-gqa-v1'
+SCHEMA_VERSION = 2
+KERNEL_ABI = 'token-major-gqa-v2'
 
 
-def config_of(kernel, key_tile, query_rows):
+def config_of(kernel):
     if kernel == 'tile':
-        return ('Tile', 0, 0)
+        return 'Tile'
     if kernel == 'wmma':
-        return ('Wmma', int(key_tile), int(query_rows))
+        return 'Wmma'
     raise ValueError(f'unknown kernel {kernel!r}')
 
 
@@ -47,11 +47,8 @@ def build(args):
     replaced = 0
     with open(args.best, newline='') as f:
         for row in csv.DictReader(f):
-            config = config_of(row['kernel'], row['key_tile'],
-                               row['query_rows'])
-            heuristic = config_of(row['heuristic_kernel'],
-                                  row['heuristic_key_tile'],
-                                  row['heuristic_query_rows'])
+            config = config_of(row['kernel'])
+            heuristic = config_of(row['heuristic_kernel'])
             ms, heuristic_ms = float(row['ms']), float(row['heuristic_ms'])
             if (config != heuristic and heuristic_ms > 0 and
                     ms > heuristic_ms * (1.0 - args.margin)):
@@ -87,8 +84,7 @@ def build(args):
         lines.append(f'  {json.dumps(key)}: {json.dumps(value)},')
     lines.append('  "configs": [')
     lines.append(',\n'.join(
-        '    ' + json.dumps({'kernel': c[0], 'key_tile': c[1],
-                             'query_rows': c[2]}) for c in configs))
+        '    ' + json.dumps({'kernel': c}) for c in configs))
     lines.append('  ],')
     lines.append('  "points": [')
     lines.append(',\n'.join('    ' + json.dumps(p) for p in points))

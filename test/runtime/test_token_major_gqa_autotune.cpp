@@ -116,9 +116,11 @@ int main() {
     CHECK(c.kernel == TokenMajorGqaKernel::Wmma, "heuristic prompt not WMMA");
     CHECK(hip_token_major_gqa_autotune_config_valid(&prompt, &c) == 1,
           "the heuristic named an unrunnable config");
-    const TokenMajorGqaConfig knobs{TokenMajorGqaKernel::Wmma, 48, 64};
-    CHECK(hip_token_major_gqa_autotune_config_valid(&prompt, &knobs) == 0,
-          "an uninstantiated WMMA config was accepted");
+    TokenMajorGqaRequest unavailable = prompt;
+    unavailable.wmma_available = 0;
+    const TokenMajorGqaConfig wmma{TokenMajorGqaKernel::Wmma};
+    CHECK(hip_token_major_gqa_autotune_config_valid(&unavailable, &wmma) == 0,
+          "WMMA accepted for a call the kernel does not take");
   }
 
   if (failures)
