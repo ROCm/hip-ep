@@ -274,6 +274,7 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
                 -o ${CMAKE_CURRENT_BINARY_DIR}/${OUTPUT_BC}
         DEPENDS ${SOURCE_FILE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/hipdnn_ep_runtime.h
+                ${CMAKE_SOURCE_DIR}/include/hip/artifact_abi.h
                 ${CMAKE_SOURCE_DIR}/include/hip/datatype_abi.h
                 ${CMAKE_SOURCE_DIR}/include/hip/init_config_abi.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/runtime_state_internal.h
@@ -400,6 +401,7 @@ if(NOT BUILD_MOCK_RUNTIME)
     compile_to_bitcode(real/size.cpp runtime_size.bc)
     compile_to_bitcode(real/pool.cpp runtime_pool.bc)
     compile_to_bitcode(real/conv.cpp runtime_conv.bc)
+    compile_to_bitcode(real/winograd_conv.cpp runtime_winograd_conv.bc)
     compile_to_bitcode(real/conv_transpose.cpp runtime_conv_transpose.bc)
     compile_to_bitcode(real/resize.cpp runtime_resize.bc)
     compile_to_bitcode(real/grid_sample.cpp runtime_grid_sample.bc)
@@ -509,6 +511,7 @@ if(NOT BUILD_MOCK_RUNTIME)
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_size.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_pool.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_conv.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_winograd_conv.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_conv_transpose.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_resize.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_grid_sample.bc

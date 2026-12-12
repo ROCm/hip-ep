@@ -1,0 +1,23 @@
+/*
+ * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+ * Licensed under the MIT License.
+ */
+// AOT Winograd conv instances with 8 waves per group (see
+// winograd_conv_impl.h): 8,1,0 general, and shape class and residual for
+// C a multiple of 16 only (the configuration of many channels; another C runs
+// the general instance, or the 4-wave residual instance).
+#include "winograd_conv_impl.h"
+
+namespace {
+using Kind = HipWinogradKind;
+constexpr HipWinogradInstance kInstances[] = {
+    {true, false, Kind::General, hip_winograd_launch_instance<8, true, false>},
+    {true, false, Kind::ClassC16,
+     hip_winograd_launch_instance<8, true, false, true, true>},
+    {true, false, Kind::ResC16, hip_winograd_launch_res<8, true, false, true>},
+};
+} // namespace
+
+HipWinogradTable hip_winograd_table_nw8() {
+  return {kInstances, sizeof(kInstances) / sizeof(kInstances[0])};
+}

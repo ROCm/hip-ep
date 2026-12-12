@@ -117,6 +117,9 @@ set(_kernel_sources
     hip/gather_block_quantized_kernel.hip
     hip/qdq_kernel.hip
     hip/softmax_kernel.hip
+    hip/winograd_weight_kernel.hip
+    # Winograd F(2x2, 3x3) conv entry; the instances are added per arch below.
+    hip/winograd/winograd_conv_kernel.hip
     hip/scaled_masked_softmax_kernel.hip
     hip/nonzero_kernel.hip
     hip/strided_copy_kernel.hip
@@ -124,6 +127,17 @@ set(_kernel_sources
     hip/tensor_scatter_kernel.hip
     hip/kv_seqlen_kernel.hip
 )
+# Winograd F(2x2, 3x3) conv instances (hip/winograd/winograd_f23_wmma.h).
+# They build at -O3, as the measurements behind the instance list do; their
+# register allocation sits at the 256-VGPR limit. The template needs C++17
+# (hipcc defaults to C++14 here).
+set(_winograd_instance_sources
+    hip/winograd/winograd_conv_nw4.hip
+    hip/winograd/winograd_conv_nw8.hip
+)
+set_source_files_properties(${_winograd_instance_sources}
+    PROPERTIES COMPILE_OPTIONS "-O3;-std=c++17")
+set(_winograd_include_dirs ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The kernels of llama.cpp's ggml path, built with it (HIPDNN_EP_BUILD_GGML).
 set(_ggml_kernel_sources
     hip/kquant/kquant_matmul_kernel.hip
@@ -303,6 +317,46 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
             -DHIP_EP_KV_PARETO_DEVICE_ENABLED=${_kv_pareto_device_enabled})
     endif()
     set(_compile_options ${_ring_compile_options})
+    # Winograd conv instances. In the gfx11 series the compiler emits Winograd
+    # for gfx1151 only (winogradKernelSupportsArch), so the slices a gfx1151
+    # loads (gfx1151, gfx11-generic) link the instances compiled for gfx1151
+    # alone (custom_kernels_winograd_gfx1151 below): what was measured, with no
+    # gfx11-generic spills. The other kernels of the slice keep its arch; the
+    # HIP runtime picks the code object per translation unit. gfx12 slices
+    # build the instances for their own arch (opt-in). Every other slice builds
+    # the entry point without instances (it returns -2), and the compiler
+    # never emits Winograd for it.
+    set(_winograd_link_gfx1151 OFF)
+    set(_arch_kernel_sources ${_kernel_sources})
+    if(_arch STREQUAL "gfx1151" OR _arch STREQUAL "gfx11-generic")
+        set(_winograd_link_gfx1151 ON)
+    elseif(_arch MATCHES "^gfx12-generic$|^gfx120[01]$")
+        list(APPEND _arch_kernel_sources ${_winograd_instance_sources})
+        list(APPEND _compile_options
+            -DHIP_WINOGRAD_DEVICE_ENABLED=1
+            -DHIP_WINOGRAD_DEVICE_GFX11=0)
+    else()
+        list(APPEND _compile_options -DHIP_WINOGRAD_NO_INSTANCES=1)
+    endif()
+    if(_winograd_link_gfx1151 AND NOT TARGET custom_kernels_winograd_gfx1151)
+        set(_winograd_compile_options
+            -DHIP_WINOGRAD_DEVICE_ENABLED=1
+            -DHIP_WINOGRAD_DEVICE_GFX11=1)
+        hip_add_library(custom_kernels_winograd_gfx1151 STATIC
+                ${_winograd_instance_sources}
+            INCLUDE_DIRECTORIES ${_winograd_include_dirs}
+            COMPILE_OPTIONS ${_winograd_compile_options}
+            OFFLOAD_ARCHS gfx1151
+        )
+        if(NOT WIN32)
+            target_compile_options(custom_kernels_winograd_gfx1151 PRIVATE
+                ${_winograd_compile_options})
+        endif()
+        set_target_properties(custom_kernels_winograd_gfx1151 PROPERTIES
+            POSITION_INDEPENDENT_CODE ON
+            FOLDER "custom_kernels"
+        )
+    endif()
     if(HIPDNN_EP_BUILD_GGML)
         # MMQ runs on gfx1151 only, from either slice a gfx1151 loads: its own
         # or the gfx11-generic release one. kquant_mmq_device.h generates the
@@ -319,7 +373,7 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
     _matmul_nbits_lut_data_source(${_arch} _matmul_lut_src)
     _gqa_lut_data_source(${_arch} _gqa_lut_src)
     _emit_lut_registry(${_arch} ${_paged_attention_autotune_dir} kPagedAttentionLut _paged_lut_src)
-    hip_add_library(${_target} SHARED ${_kernel_sources}
+    hip_add_library(${_target} SHARED ${_arch_kernel_sources}
             ${_matmul_nbits_autotune_dir}/matmul_nbits_autotune.cpp
             ${_matmul_lut_src}
             ${_gqa_autotune_dir}/gqa_autotune.cpp
@@ -345,6 +399,9 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
     endif()
     if(HIP_EP_KV_PARETO_ENABLED AND NOT WIN32)
         target_compile_options(${_target} PRIVATE ${_kv_pareto_compile_options})
+    endif()
+    if(_winograd_link_gfx1151)
+        target_link_libraries(${_target} PRIVATE custom_kernels_winograd_gfx1151)
     endif()
     set_target_properties(${_target} PROPERTIES
         OUTPUT_NAME custom_kernels_${_arch}
