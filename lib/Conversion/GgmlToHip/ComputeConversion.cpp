@@ -7,11 +7,13 @@
 
 #include "GgmlToHipUtils.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Dominance.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/MathExtras.h"
 
@@ -384,6 +386,74 @@ struct ArgsortToHip final : OpRewritePattern<ggml::ArgsortOp> {
 struct TopKToHip final : OpRewritePattern<ggml::TopKOp> {
   using OpRewritePattern::OpRewritePattern;
 
+  /// More than hip.top_k's one-pass selection from a row too short for its
+  /// two passes (a sparse attention's picks among its blocks): each row
+  /// sorted whole, its first k kept.
+  static LogicalResult lowerBySort(ggml::TopKOp op, PatternRewriter &rewriter,
+                                   int64_t axis, int64_t k) {
+    FailureOr<Value> context = getHipContext(op, rewriter);
+    if (failed(context))
+      return failure();
+    const Location loc = op.getLoc();
+    auto inputType = cast<RankedTensorType>(op.getInput().getType());
+    auto resultType = cast<RankedTensorType>(op.getResult().getType());
+    Value length = tensor::DimOp::create(rewriter, loc, op.getInput(), axis);
+    Value kTensor = tensor::FromElementsOp::create(
+        rewriter, loc, RankedTensorType::get({}, rewriter.getI64Type()),
+        ValueRange{arith::IndexCastOp::create(rewriter, loc,
+                                              rewriter.getI64Type(), length)});
+    auto indicesType =
+        RankedTensorType::get(inputType.getShape(), rewriter.getI64Type());
+    Value valuesInit =
+        createGgmlEmptyTensor(rewriter, loc, inputType, op.getInput());
+    Value indicesInit =
+        createGgmlEmptyTensor(rewriter, loc, indicesType, op.getInput());
+    if (!valuesInit || !indicesInit)
+      return failure();
+    auto sorted = hip::TopKOp::create(
+        rewriter, loc, TypeRange{inputType, indicesType}, *context,
+        op.getInput(), kTensor, valuesInit, indicesInit,
+        rewriter.getI64IntegerAttr(axis), rewriter.getBoolAttr(true),
+        rewriter.getBoolAttr(true));
+    // The first k of each sorted row, gathered (a slice of the rows would be
+    // strided, which copies only from rows of a known length).
+    const auto scalar = [&](int64_t value) -> Value {
+      return tensor::FromElementsOp::create(
+          rewriter, loc, RankedTensorType::get({}, rewriter.getI64Type()),
+          ValueRange{arith::ConstantIntOp::create(
+              rewriter, loc, rewriter.getI64Type(), value)});
+    };
+    auto rangeType = RankedTensorType::get({k}, rewriter.getI64Type());
+    Value columns =
+        hip::RangeOp::create(
+            rewriter, loc, TypeRange{rangeType}, *context, scalar(0), scalar(k),
+            scalar(1),
+            tensor::EmptyOp::create(rewriter, loc, {k}, rewriter.getI64Type()))
+            ->getResult(0);
+    SmallVector<OpFoldResult> sizes;
+    for (int64_t dimension : llvm::seq<int64_t>(inputType.getRank()))
+      sizes.push_back(
+          dimension == axis
+              ? OpFoldResult(rewriter.getIndexAttr(k))
+              : tensor::getMixedSize(rewriter, loc, op.getInput(), dimension));
+    Value first =
+        hip::GatherOp::create(rewriter, loc, *context,
+                              sorted.getResultTensors()[1], columns,
+                              tensor::EmptyOp::create(rewriter, loc, sizes,
+                                                      rewriter.getI64Type()),
+                              rewriter.getI64IntegerAttr(axis))
+            .getResultTensors()
+            .front();
+    Value castInit = createGgmlEmptyTensor(rewriter, loc, resultType, first);
+    if (!castInit)
+      return failure();
+    rewriter.replaceOp(op, hip::CastOp::create(rewriter, loc, *context, first,
+                                               castInit,
+                                               rewriter.getI64IntegerAttr(6))
+                               .getResultTensors());
+    return success();
+  }
+
   LogicalResult matchAndRewrite(ggml::TopKOp op,
                                 PatternRewriter &rewriter) const override {
     auto inputType = cast<RankedTensorType>(op.getInput().getType());
@@ -395,11 +465,56 @@ struct TopKToHip final : OpRewritePattern<ggml::TopKOp> {
     // chunks whose candidates fit one block; any other selection takes one
     // thread per row, far slower than what it would replace.
     const int64_t count = inputType.getDimSize(axis);
+    // Every element of a row is its top k when k is the row's length, in any
+    // order (GGML's top-k is unordered): each row's indices in order.
+    if (haveEquivalentGgmlDimensionExtent(op.getInput(), axis, op.getResult(),
+                                          axis)) {
+      FailureOr<Value> context = getHipContext(op, rewriter);
+      if (failed(context))
+        return failure();
+      const Location loc = op.getLoc();
+      const auto scalar = [&](Value index) -> Value {
+        Value value = arith::IndexCastOp::create(rewriter, loc,
+                                                 rewriter.getI64Type(), index);
+        return tensor::FromElementsOp::create(
+            rewriter, loc, RankedTensorType::get({}, rewriter.getI64Type()),
+            ValueRange{value});
+      };
+      Value length = getValueOrCreateConstantIndexOp(
+          rewriter, loc,
+          tensor::getMixedSize(rewriter, loc, op.getInput(), axis));
+      auto rangeType = RankedTensorType::get({count}, rewriter.getI64Type());
+      Value rangeInit = tensor::EmptyOp::create(
+          rewriter, loc, rangeType.getShape(), rewriter.getI64Type(),
+          rangeType.isDynamicDim(0) ? ValueRange{length} : ValueRange{});
+      Value range =
+          hip::RangeOp::create(
+              rewriter, loc, TypeRange{rangeType}, *context,
+              scalar(arith::ConstantIndexOp::create(rewriter, loc, 0)),
+              scalar(length),
+              scalar(arith::ConstantIndexOp::create(rewriter, loc, 1)),
+              rangeInit)
+              ->getResult(0);
+      Value indices = castTensor(rewriter, loc, *context, range,
+                                 resultType.getElementType());
+      SmallVector<OpFoldResult> sizes;
+      for (int64_t dimension : llvm::seq<int64_t>(resultType.getRank()))
+        sizes.push_back(
+            tensor::getMixedSize(rewriter, loc, op.getInput(), dimension));
+      Value init =
+          createGgmlEmptyTensor(rewriter, loc, resultType, op.getInput());
+      if (!init)
+        return failure();
+      rewriter.replaceOp(
+          op, hip::ExpandOp::create(rewriter, loc, *context, indices,
+                                    shapeTensor(rewriter, loc, sizes), init)
+                  ->getResult(0));
+      return success();
+    }
     const bool twoPass = !ShapedType::isDynamic(count) && count > 2 * 4096 &&
                          k <= 256 && (count + 4095) / 4096 * k <= 256 * 32;
     if (k > 32 && !twoPass)
-      return op.emitOpError(
-          "HIP top-k selects more than 32 per row only from long rows");
+      return lowerBySort(op, rewriter, axis, k);
     FailureOr<Value> context = getHipContext(op, rewriter);
     if (failed(context))
       return failure();

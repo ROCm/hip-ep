@@ -279,6 +279,13 @@ std::string dynamicSignature(const SplitDescription &description) {
     // its buffers by, which the code does not read.
     if (t.op == "FLASH_ATTN_EXT")
       t.opParams[4] = 0;
+    // A top-k of a whole row (llama.cpp's min(blocks, budget) while the
+    // blocks are fewer) is other code than one of a part of it: what the
+    // sizes keep is which.
+    if (t.op == "TOP_K" && t.src[0] >= 0)
+      t.opParams[0] =
+          description.tensors[static_cast<size_t>(t.src[0])].ne[0] ==
+          description.tensors[i].ne[0];
   }
   return signature(withoutSizes);
 }
