@@ -2237,6 +2237,16 @@ int wrap_quantize_q8_1(RuntimeState *state, const float *activation,
 int wrap_prefetch(RuntimeState *state, const void *data, int64_t bytes,
                   int64_t limit, int64_t competing_bytes, int64_t rows);
 
+// hip.quantize_q8_1_row_scaled: `rows` rows [K], each divided by its divisor
+// (hip_custom_kernels.h, hip_quantize_q8_1_row_scaled) into Q8_1, and the
+// divisors [rows].
+int wrap_quantize_q8_1_row_scaled(RuntimeState *state, const float *activation,
+                                  void *quantized_activation, float *scales,
+                                  int64_t rows, int64_t K, float amax_scale,
+                                  float log_scale, float exponent_min,
+                                  float exponent_max, float exp_scale,
+                                  const float *multipliers);
+
 // hip.rms_norm_q8_1 (hip_custom_kernels.h, hip_rms_norm_q8_1): rows of K
 // values (M a batch), each group of group_width values RMS-normalized and
 // multiplied by gamma (group_width or K values), into Q8_1. `gate`, when not
@@ -2251,16 +2261,6 @@ int wrap_rms_norm_q8_1(RuntimeState *state, const float *input,
 
 // The leading three extents of each operand, which must agree. `normalized`,
 // optional, receives the normalized value (the input's shape) as well.
-// hip.quantize_q8_1_row_scaled: `rows` rows [K], each divided by its divisor
-// (hip_custom_kernels.h, hip_quantize_q8_1_row_scaled) into Q8_1, and the
-// divisors [rows].
-int wrap_quantize_q8_1_row_scaled(RuntimeState *state, const float *activation,
-                                  void *quantized_activation, float *scales,
-                                  int64_t rows, int64_t K, float amax_scale,
-                                  float log_scale, float exponent_min,
-                                  float exponent_max, float exp_scale,
-                                  const float *multipliers);
-
 int wrap_skip_rms_norm_q8_1(RuntimeState *state, const float *input,
                             const float *skip, const float *gamma, float *sum,
                             void *quantized_activation, int64_t input_dim0,
@@ -2357,6 +2357,16 @@ int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
     const void *shared_weights, int64_t shared_K, int64_t shared_format_id,
     const float *expert_scale);
 
+// hip.ggml_dense_matmul: `rows` F32 rows of K by `weight` [N, K] (data type
+// `weight_type`: HIPDNN_EP_DATATYPE_FLOAT, _HALF or _BFLOAT16) into output
+// [rows, N]; a few
+// rows, or a weight of few outputs, read the weight as it is, more widen it
+// into `widened` (null for an f32 weight) for hipBLASLt.
+int wrap_ggml_dense_matmul(RuntimeState *state, const float *input,
+                           const void *weight, float *output, float *widened,
+                           int64_t rows, int64_t N, int64_t K,
+                           int64_t weight_type, int32_t op_state_slot);
+
 // GGML's gated delta rule (hip_custom_kernels.h, hip_gated_delta_net_ggml):
 // query and key [B, T, Hk, D], value [B, T, Hv, D], gate and beta
 // [B, T, Hv], initial_state [B, Hv, D, D]; output the attention [B, T, Hv, D]
@@ -2450,20 +2460,6 @@ int wrap_moe_route(RuntimeState *state, const float *logits, float *weights,
                    int64_t selected_count, int64_t gate,
                    float denominator_floor, int64_t delayed_softmax,
                    float scale, int64_t additive_floor, const float *bias);
-
-// query [B, S, H, D] and output [B, S, H, Dv] f32; key cache [B, C, G, D]
-// and value cache [B, C, G, value_width] f16, the values its first Dv
-// (value_dimension) columns; mask [1|B, 1, S, C] f16. written_rows (nullable)
-// holds written_row_count i64 cache rows.
-// hip.ggml_dense_matmul: `rows` F32 rows of K by `weight` [N, K] (data type
-// `weight_type`: HIPDNN_EP_DATATYPE_FLOAT, _HALF or _BFLOAT16) into output
-// [rows, N]; a few
-// rows, or a weight of few outputs, read the weight as it is, more widen it
-// into `widened` (null for an f32 weight) for hipBLASLt.
-int wrap_ggml_dense_matmul(RuntimeState *state, const float *input,
-                           const void *weight, float *output, float *widened,
-                           int64_t rows, int64_t N, int64_t K,
-                           int64_t weight_type, int32_t op_state_slot);
 
 // A strided read made dense (hip_custom_kernels.h, hip_strided_gather):
 // output [n0, n1, n2, n3], element i of it source element
