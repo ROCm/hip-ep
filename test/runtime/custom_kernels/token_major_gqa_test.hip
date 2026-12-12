@@ -147,7 +147,8 @@ bool runCase(int64_t batchCount, int64_t queryTokens, int64_t queryHeads,
              int64_t kvHeads, int64_t cacheCapacity, int64_t headDimension,
              int64_t maskBatchCount, bool includeFullyMaskedRow,
              const char *name, std::vector<int64_t> writtenRows = {},
-             bool withSinks = false, int64_t latentValueDimension = 0) {
+             bool withSinks = false, int64_t latentValueDimension = 0,
+             bool sparse = false) {
   // A latent attention reads its values from the keys' first columns.
   const bool latent = latentValueDimension > 0;
   const int64_t valueDimension = latent ? latentValueDimension : headDimension;
@@ -209,7 +210,11 @@ bool runCase(int64_t batchCount, int64_t queryTokens, int64_t queryHeads,
       const int64_t visibleThrough =
           std::min<int64_t>(cacheCapacity - 1, 3 + batch + 2 * token);
       for (int64_t cacheToken = 0; cacheToken < cacheCapacity; ++cacheToken) {
-        float maskValue = fullyMasked || cacheToken > visibleThrough
+        // A sparse attention's mask: of every three 32-key tiles, one kept
+        // for each run of 8 tokens, and of its 4-key pools every other.
+        const bool dropped = sparse && (((cacheToken / 32) + token / 8) % 3 != 0 ||
+                                        (cacheToken / 4 + token) % 2 != 0);
+        float maskValue = fullyMasked || dropped || cacheToken > visibleThrough
                               ? -std::numeric_limits<float>::infinity()
                               : (cacheToken == 1 ? -0.25F : 0.0F);
         const size_t index = static_cast<size_t>(
@@ -455,12 +460,31 @@ int main() {
               /*maskB=*/1, /*fullyMasked=*/true, "latent prefill",
               /*writtenRows=*/{}, /*withSinks=*/false,
               /*latentValueDimension=*/256);
+  // Prompts on the matrix cores (16 tokens or more): every head width they
+  // take, twelve query heads a key head, a sparse mask whose dead tiles are
+  // skipped, two mask batches with a fully masked row, written rows.
+  const bool wmmaSparse =
+      runCase(/*B=*/1, /*T=*/40, /*H=*/24, /*G=*/2, /*C=*/512, /*D=*/256,
+              /*maskB=*/1, /*fullyMasked=*/false, "WMMA D=256 sparse prefill",
+              /*writtenRows=*/{}, /*withSinks=*/false,
+              /*latentValueDimension=*/0, /*sparse=*/true);
+  const bool wmmaBatches =
+      runCase(/*B=*/2, /*T=*/17, /*H=*/8, /*G=*/1, /*C=*/96, /*D=*/128,
+              /*maskB=*/2, /*fullyMasked=*/true, "WMMA D=128 two batches");
+  std::vector<int64_t> lastRows;
+  for (int64_t row = 40; row < 60; ++row)
+    lastRows.push_back(row);
+  const bool wmmaWritten =
+      runCase(/*B=*/1, /*T=*/20, /*H=*/8, /*G=*/2, /*C=*/64, /*D=*/64,
+              /*maskB=*/1, /*fullyMasked=*/false, "WMMA D=64 written rows",
+              lastRows);
   const bool rejected = testRejectedArguments();
   return decode && fullyMaskedDecode && prefill && tiledHeads && llamaDecode &&
                  llamaPrefill && paddedGroupDecode && paddedWideGroupDecode &&
                  wideDecode && widestDecode && widestPrefill &&
                  writtenRowsDecode && writtenRowsPrefill && sinksDecode &&
-                 sinksPrefill && latentDecode && latentPrefill && rejected
+                 sinksPrefill && latentDecode && latentPrefill && wmmaSparse &&
+                 wmmaBatches && wmmaWritten && rejected
              ? 0
              : 1;
 }
