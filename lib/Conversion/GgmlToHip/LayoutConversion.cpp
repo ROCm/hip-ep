@@ -894,10 +894,12 @@ static bool haveEquivalentByteStride(Attribute lhs, Attribute rhs) {
 /// GGML collapses view-of-view chains: `byte_offset` and
 /// `ggml.storage_offset` are absolute offsets from the storage root, while the
 /// SSA operand is the immediate graph input. Therefore the slice origin must
-/// be computed from the difference between the result and input storage
+/// be computed from the difference between the result and `source` storage
 /// offsets. Using `byte_offset` directly would miscompile a nested view.
+/// `source` is the GGML value the view reads, its operand or a value of the
+/// operand's view chain, and `input` its converted value.
 static LogicalResult
-lowerStaticRectangularView(mlir::ggml::ViewOp op, Value input,
+lowerStaticRectangularView(mlir::ggml::ViewOp op, Value source, Value input,
                            ConversionPatternRewriter &rewriter) {
   auto inputType = dyn_cast<RankedTensorType>(input.getType());
   auto resultType = dyn_cast<RankedTensorType>(op.getResult().getType());
@@ -910,8 +912,7 @@ lowerStaticRectangularView(mlir::ggml::ViewOp op, Value input,
     return op.emitOpError(
         "rectangular HIP view lowering requires matching element types");
   }
-  if (!haveEquivalentGgmlDynamicExtent(op, op.getInput(), inputType,
-                                       resultType)) {
+  if (!haveEquivalentGgmlDynamicExtent(op, source, inputType, resultType)) {
     return op.emitOpError("rectangular HIP view lowering requires equivalent "
                           "input and result dynamic shape expressions");
   }
@@ -934,11 +935,11 @@ lowerStaticRectangularView(mlir::ggml::ViewOp op, Value input,
     return op.emitOpError(
         "HIP lowering does not support symbolic GGML view byte offsets");
   }
-  Attribute inputOffset = getConvertedGgmlOffset(op.getInput());
+  Attribute inputOffset = getConvertedGgmlOffset(source);
   // Legacy modules omitted the redundant zero storage offset on allocation
   // roots. Do not make the same assumption for a view whose own provenance
   // was dropped: a nested view needs its explicit absolute offset.
-  if (!inputOffset && !op.getInput().getDefiningOp<mlir::ggml::ViewOp>())
+  if (!inputOffset && !source.getDefiningOp<mlir::ggml::ViewOp>())
     inputOffset = rewriter.getI64IntegerAttr(0);
   std::optional<int64_t> inputStorageOffset =
       mlir::ggml::getShapeExprConstant(inputOffset);
@@ -974,8 +975,8 @@ lowerStaticRectangularView(mlir::ggml::ViewOp op, Value input,
         "relative storage offset is not aligned to the element byte width");
   }
 
-  ArrayRef<Attribute> inputByteStrides = getConvertedGgmlStrides(op.getInput());
-  if (!hasDenseInputEvidence(op.getInput()) ||
+  ArrayRef<Attribute> inputByteStrides = getConvertedGgmlStrides(source);
+  if (!hasDenseInputEvidence(source) ||
       !hasDenseByteStrides(inputByteStrides, inputType)) {
     return op.emitOpError(
         "rectangular HIP view lowering requires a proven dense input "
@@ -1051,25 +1052,19 @@ lowerStaticRectangularView(mlir::ggml::ViewOp op, Value input,
   // captured byte stride, preserving dimension order. Unmatched source
   // dimensions are fixed at one element; a smaller matched extent is a prefix
   // slice. This covers both a mixture of experts' planes and a sort's prefix
-  // without encoding either model or operation names.
-  SmallVector<int64_t> sliceShape(kGgmlRank, 1);
-  SmallVector<int64_t> significantResultDimensions;
-  int64_t nextInputDimension = 0;
-  for (int64_t resultDimension = 0; resultDimension < kGgmlRank;
-       ++resultDimension) {
-    const int64_t resultExtent = resultType.getDimSize(resultDimension);
-    if (resultExtent == 0) {
-      return op.emitOpError(
-          "rectangular HIP view lowering does not support empty results");
-    }
-    if (resultExtent == 1) {
-      continue;
-    }
-
-    const Attribute resultStride = getConvertedGgmlStrides(
-        op.getResult())[kGgmlRank - 1 - resultDimension];
-    int64_t matchedInputDimension = -1;
-    for (int64_t inputDimension = nextInputDimension;
+  // without encoding either model or operation names. Static result
+  // dimensions that each step by the next one's whole span read one source
+  // dimension together (heads of a fused projection's row), and match it as
+  // one.
+  ArrayRef<Attribute> resultByteStrides =
+      getConvertedGgmlStrides(op.getResult());
+  const auto resultStrideOf = [&](int64_t resultDimension) {
+    return resultByteStrides[kGgmlRank - 1 - resultDimension];
+  };
+  const auto matchInputDimension = [&](int64_t resultExtent,
+                                       Attribute resultStride,
+                                       int64_t firstInputDimension) {
+    for (int64_t inputDimension = firstInputDimension;
          inputDimension < kGgmlRank; ++inputDimension) {
       const int64_t inputExtent = inputType.getDimSize(inputDimension);
       if (inputExtent == 1 ||
@@ -1096,18 +1091,67 @@ lowerStaticRectangularView(mlir::ggml::ViewOp op, Value input,
            end > inputExtent)) {
         continue;
       }
-      matchedInputDimension = inputDimension;
-      break;
+      return inputDimension;
     }
-    if (matchedInputDimension < 0) {
+    return int64_t{-1};
+  };
+
+  SmallVector<int64_t> varyingResultDimensions;
+  for (int64_t resultDimension = 0; resultDimension < kGgmlRank;
+       ++resultDimension) {
+    const int64_t resultExtent = resultType.getDimSize(resultDimension);
+    if (resultExtent == 0) {
+      return op.emitOpError(
+          "rectangular HIP view lowering does not support empty results");
+    }
+    if (resultExtent != 1) {
+      varyingResultDimensions.push_back(resultDimension);
+    }
+  }
+
+  // Each matched group of result dimensions: its first and last dimension and
+  // the extent of the source dimension it reads.
+  struct MatchedGroup {
+    int64_t first;
+    int64_t last;
+    int64_t extent;
+  };
+  SmallVector<MatchedGroup> matchedGroups;
+  SmallVector<int64_t> sliceShape(kGgmlRank, 1);
+  int64_t nextInputDimension = 0;
+  for (size_t index = 0; index < varyingResultDimensions.size(); ++index) {
+    const int64_t first = varyingResultDimensions[index];
+    int64_t extent = resultType.getDimSize(first);
+    int64_t matched =
+        matchInputDimension(extent, resultStrideOf(first), nextInputDimension);
+    size_t last = index;
+    while (matched < 0 && last + 1 < varyingResultDimensions.size()) {
+      const int64_t outer = varyingResultDimensions[last];
+      const int64_t inner = varyingResultDimensions[last + 1];
+      auto outerStride = dyn_cast<IntegerAttr>(resultStrideOf(outer));
+      auto innerStride = dyn_cast<IntegerAttr>(resultStrideOf(inner));
+      const int64_t innerExtent = resultType.getDimSize(inner);
+      int64_t span = 0;
+      if (ShapedType::isDynamic(extent) || ShapedType::isDynamic(innerExtent) ||
+          !outerStride || !innerStride ||
+          !checkedMultiply(innerStride.getInt(), innerExtent, span) ||
+          span != outerStride.getInt() ||
+          !checkedMultiply(extent, innerExtent, extent)) {
+        break;
+      }
+      ++last;
+      matched = matchInputDimension(extent, innerStride, nextInputDimension);
+    }
+    if (matched < 0) {
       return op.emitOpError(
           "view strides do not describe an order-preserving rectangular "
           "slice of the input");
     }
 
-    sliceShape[matchedInputDimension] = resultExtent;
-    significantResultDimensions.push_back(resultDimension);
-    nextInputDimension = matchedInputDimension + 1;
+    sliceShape[matched] = extent;
+    matchedGroups.push_back({first, varyingResultDimensions[last], extent});
+    nextInputDimension = matched + 1;
+    index = last;
   }
 
   // Check every fixed and varying source dimension. A dynamic source
@@ -1152,17 +1196,17 @@ lowerStaticRectangularView(mlir::ggml::ViewOp op, Value input,
   // Rank-reduce all fixed unit dimensions directly in extract_slice. This
   // avoids collapsing a potentially strided plane after extraction. Expand
   // the logical dimensions back to GGML's rank-4 result using groups that each
-  // contain exactly one non-unit (or dynamic) extent.
-  if (significantResultDimensions.empty()) {
+  // contain exactly one matched group of dimensions.
+  if (matchedGroups.empty()) {
     rewriter.replaceOpWithNewOp<tensor::ExtractSliceOp>(
         op, resultType, input, offsets, sizes, strides);
     return success();
   }
 
   SmallVector<int64_t> reducedShape;
-  reducedShape.reserve(significantResultDimensions.size());
-  for (int64_t dimension : significantResultDimensions) {
-    reducedShape.push_back(resultType.getDimSize(dimension));
+  reducedShape.reserve(matchedGroups.size());
+  for (const MatchedGroup &group : matchedGroups) {
+    reducedShape.push_back(group.extent);
   }
   auto reducedType =
       RankedTensorType::get(reducedShape, resultType.getElementType());
@@ -1174,37 +1218,28 @@ lowerStaticRectangularView(mlir::ggml::ViewOp op, Value input,
   }
 
   SmallVector<ReassociationIndices> reassociation;
-  reassociation.reserve(significantResultDimensions.size());
+  reassociation.reserve(matchedGroups.size());
+  SmallVector<OpFoldResult> outputShape(kGgmlRank);
   int64_t groupStart = 0;
-  for (size_t index : llvm::seq<size_t>(significantResultDimensions.size())) {
-    const int64_t groupEnd = index + 1 < significantResultDimensions.size()
-                                 ? significantResultDimensions[index + 1] - 1
+  for (size_t index : llvm::seq<size_t>(matchedGroups.size())) {
+    const int64_t groupEnd = index + 1 < matchedGroups.size()
+                                 ? matchedGroups[index + 1].first - 1
                                  : kGgmlRank - 1;
     ReassociationIndices group;
     for (int64_t dimension :
          llvm::seq_inclusive<int64_t>(groupStart, groupEnd)) {
       group.push_back(dimension);
+      // A dynamic dimension is a group of its own: its extent is the slice's.
+      outputShape[dimension] =
+          resultType.isDynamicDim(dimension)
+              ? OpFoldResult(
+                    tensor::DimOp::create(rewriter, op.getLoc(), slice, index)
+                        .getResult())
+              : OpFoldResult(
+                    rewriter.getIndexAttr(resultType.getDimSize(dimension)));
     }
     reassociation.push_back(std::move(group));
     groupStart = groupEnd + 1;
-  }
-
-  SmallVector<OpFoldResult> outputShape;
-  outputShape.reserve(kGgmlRank);
-  int64_t reducedDimension = 0;
-  for (int64_t dimension : llvm::seq<int64_t>(kGgmlRank)) {
-    if (resultType.isDynamicDim(dimension)) {
-      outputShape.push_back(
-          tensor::DimOp::create(rewriter, op.getLoc(), slice, reducedDimension)
-              .getResult());
-      ++reducedDimension;
-    } else {
-      outputShape.push_back(
-          rewriter.getIndexAttr(resultType.getDimSize(dimension)));
-      if (resultType.getDimSize(dimension) != 1) {
-        ++reducedDimension;
-      }
-    }
   }
 
   Value expanded = tensor::ExpandShapeOp::create(
@@ -1315,7 +1350,21 @@ struct ViewConversion final : OpConversionPattern<mlir::ggml::ViewOp> {
         resultType.hasStaticShape() &&
         inputType.getNumElements() != resultType.getNumElements();
     if (byteOffset.getInt() != 0 || !hasDenseOutputEvidence(op) || window) {
-      return lowerStaticRectangularView(op, adaptor.getInput(), rewriter);
+      // A view of a strided view reads the bytes the chain's root holds,
+      // where GGML measures both from: it is a rectangle of the nearest
+      // dense value of the chain (a row's slice of a fused projection's).
+      Value source = op.getInput();
+      Value input = adaptor.getInput();
+      while (!hasDenseInputEvidence(source)) {
+        auto inner = source.getDefiningOp<mlir::ggml::ViewOp>();
+        Value remapped =
+            inner ? rewriter.getRemappedValue(inner.getInput()) : Value();
+        if (!remapped)
+          break;
+        source = inner.getInput();
+        input = remapped;
+      }
+      return lowerStaticRectangularView(op, source, input, rewriter);
     }
     return lowerDenseReshape(op, adaptor.getInput(),
                              getConvertedGgmlStrides(op.getResult()), rewriter);
