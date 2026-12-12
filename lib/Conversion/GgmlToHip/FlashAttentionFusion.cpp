@@ -167,7 +167,8 @@ struct FuseFlashAttentionLayout final
         // A session's capacity is checked when it runs.
         (!sessionCapacity &&
          !isTokenMajorGqaCapacity(headDimension, cacheCapacity)) ||
-        queryHeads % kvHeads != 0 || keyType.getDimSize(0) != batch ||
+        queryHeads % kvHeads != 0 ||
+        keyType.getDimSize(0) != batch ||
         keyType.getDimSize(3) != headDimension ||
         (maskType.getDimSize(0) != 1 && maskType.getDimSize(0) != batch) ||
         maskType.getDimSize(1) != 1 ||
