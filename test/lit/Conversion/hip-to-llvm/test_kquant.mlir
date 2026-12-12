@@ -4,7 +4,9 @@
 // The K-quant projections and token-major GQA call their runtime wrappers with
 // bare pointers, the rows (dimension -2) and the folded leading dimensions,
 // and formats as the kernels' ids, the projections then their quantized
-// output (null here) and its activation.
+// output (null here) and its activation; the routing with the logits' leading
+// dimensions folded into rows, the experts, k, the gate's id and the weights'
+// attributes.
 //
 // REQUIRES: hip_ggml
 // RUN: hip-mlir-opt --convert-hip-to-llvm %s | FileCheck %s
@@ -168,6 +170,33 @@ func.func @rms_norm_q8_1(%ctx: !hip.context, %y: memref<1x?x4x64xf32, 1>,
       gate(%z : memref<1x?x4x64xf32, 1>)
       outs(%q : memref<1x1x?x288xui8, 1>)
       {K = 256 : i64, group_width = 128 : i64, epsilon = 1.0e-05 : f32}
+  return
+}
+
+// CHECK-LABEL: llvm.func @routing
+// CHECK-DAG: %[[EXPERTS:.*]] = llvm.mlir.constant(128 : i64) : i64
+// CHECK-DAG: %[[K:.*]] = llvm.mlir.constant(8 : i64) : i64
+// CHECK-DAG: %[[FLOOR:.*]] = llvm.mlir.constant({{.*}}e-05 : f32) : f32
+// CHECK-DAG: %[[SCALE:.*]] = llvm.mlir.constant(2.500000e+00 : f32) : f32
+// CHECK: llvm.call @wrap_moe_route({{.*}}, %[[EXPERTS]], %[[K]], %{{.*}}, %[[FLOOR]], %{{.*}}, %[[SCALE]], %{{.*}}, %{{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, f32, i64, f32, i64, !llvm.ptr) -> i32
+func.func @routing(%ctx: !hip.context, %logits: memref<1x1x?x128xf32, 1>,
+                   %w: memref<1x1x?x8xf32, 1>, %ids: memref<1x1x?x8xi32, 1>) {
+  hip.moe_route(%ctx) ins(%logits : memref<1x1x?x128xf32, 1>)
+    outs(%w, %ids : memref<1x1x?x8xf32, 1>, memref<1x1x?x8xi32, 1>)
+    {k = 8 : i64, gate = "softmax", denominator_floor = 6.1e-05 : f32,
+     scale = 2.5 : f32, additive_floor = true}
+  return
+}
+
+// CHECK-LABEL: llvm.func @sigmoid_routing
+func.func @sigmoid_routing(%ctx: !hip.context, %logits: memref<1x1x?x256xf32, 1>,
+                           %bias: memref<1x1x1x256xf32, 1>,
+                           %w: memref<1x1x?x8xf32, 1>, %ids: memref<1x1x?x8xi32, 1>) {
+  hip.moe_route(%ctx) ins(%logits : memref<1x1x?x256xf32, 1>)
+    bias(%bias : memref<1x1x1x256xf32, 1>)
+    outs(%w, %ids : memref<1x1x?x8xf32, 1>, memref<1x1x?x8xi32, 1>)
+    {k = 8 : i64, gate = "sigmoid", denominator_floor = 6.1e-05 : f32,
+     scale = 2.5 : f32}
   return
 }
 

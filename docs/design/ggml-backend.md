@@ -274,10 +274,11 @@ Built with `HIPDNN_EP_BUILD_GGML`, where hip-ep keeps the like of it:
 `convert-ggml-to-hip` emits `hip` IR only. Besides hip-ep's element-wise,
 `rms_norm`, `rope`, `gather`, `cast`, `swiglu`, `matmul`, `top_k` and
 `scatter_nd` (a cache's new rows), the ggml splits use these, defined with the
-rest of the dialect (`include/hip/Dialect/IR/HipOps.td`, `HipKQuantOps.cpp`)
-and lowered to the runtime (`lib/Runtime/real/kquant.cpp`,
+rest of the dialect (`include/hip/Dialect/Hip/IR/HipOps.td`, `HipKQuantOps.cpp`)
+and lowered to the runtime (`lib/Runtime/real/kquant.cpp`, `moe_route.cpp`,
 `token_major_gqa.cpp`, `ssm_scan.cpp`) and its kernels
-(`lib/Runtime/Kernels/hip/kquant`, `token_major_gqa`, `ssm_scan`):
+(`lib/Runtime/Kernels/hip/kquant`, `token_major_gqa`, `ssm_scan`, and QMoE's
+routing in `qmoe_kernel.hip`):
 
 | op | |
 |---|---|
@@ -318,6 +319,7 @@ halves is one routed GLU of the weight's gate and up rows.
 | `hip.lightning_indexer` | a sparse attention's indexer scores of one stream: each key's weighted ReLU'd dot products with a token's query heads, plus the mask (WMMA for a prompt's f16 keys) |
 | `hip.select_top_k` | each row's k largest, in no order (GGML's TOP_K of more picks than one pass of `hip.top_k` takes), by a radix selection |
 | `hip.top_k_mask` | the mask of the cells a sparse attention's picks keep - picks or picks of blocks, those of a score of minus infinity dropped, extra cells - minus infinity elsewhere |
+| `hip.moe_route` | a mixture of experts' routing - a softmax or a biased sigmoid gate, top-k and weights - in one kernel (QMoE's routing, in llama.cpp's forms) |
 | `hip.strided_gather` | a strided read of a buffer made dense, offset and strides at run time: a view no slice of its storage is |
 
 A view is a strided read of the nearest dense value of its chain, which GGML
@@ -337,7 +339,7 @@ off the input that carries its symbol.
 |---|---|
 | `MorphizenMLIRLitTests` (lit feature `hip_ggml`) | the `ggml` dialect, `convert-ggml-to-hip` and the `ggml-to-hip-pipeline` |
 | `HipepBackendUnitTest` | `hipep-backend-test`: descriptions of CPU-built graphs, the sizes their operations make one, dynamic signatures and fits |
-| `ctest -L custom-kernels-gpu` (`test/runtime/custom_kernels`) | the packed-weight, Q8_1, token-major GQA and selective scan kernels on a gfx1151 GPU (built with hip-ep, without `HIPDNN_EP_BUILD_GGML`) |
+| `ctest -L custom-kernels-gpu` (`test/runtime/custom_kernels`) | the packed-weight, Q8_1, token-major GQA, selective scan and routing kernels on a gfx1151 GPU (built with hip-ep, without `HIPDNN_EP_BUILD_GGML`) |
 | `test-backend-ops -b ROCm0 -o MUL_MAT` (llama.cpp, `HIPEP_BACKEND_WAIT=1`) | an operation against ggml's CPU backend, every case compiled |
 
 End to end, against ggml-hip in the same llama.cpp build: the same greedy

@@ -19,6 +19,7 @@ add_library(GgmlToHip STATIC
   RecurrentConversion.cpp
   ProjectionMerging.cpp
   QuantizePrologueFusion.cpp
+  MoeRoutingFusion.cpp
 add_dependencies(GgmlToHip
   GgmlToHipPassIncGen
   HipDialectIncGen

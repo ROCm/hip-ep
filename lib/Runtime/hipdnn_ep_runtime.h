@@ -2421,6 +2421,16 @@ int wrap_top_k_mask(RuntimeState *state, const void *mask, const int32_t *top_k,
                     int64_t block_count, int64_t members, const int32_t *extra,
                     int64_t extra_width, int64_t element_bytes);
 
+// A mixture of experts' routing (hip/Kernels/include/hip_custom_kernels.h,
+// hip_moe_route): logits [rows, expert_count] into weights and expert_ids
+// [rows, selected_count]. `bias` [expert_count] is the sigmoid gate's
+// selection bias, null for the other gates.
+int wrap_moe_route(RuntimeState *state, const float *logits, float *weights,
+                   int32_t *expert_ids, int64_t row_count, int64_t expert_count,
+                   int64_t selected_count, int64_t gate,
+                   float denominator_floor, int64_t delayed_softmax,
+                   float scale, int64_t additive_floor, const float *bias);
+
 // A strided read made dense (hip_custom_kernels.h, hip_strided_gather):
 // output [n0, n1, n2, n3], element i of it source element
 // offset + sum(i_d * s_d).

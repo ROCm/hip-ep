@@ -197,6 +197,7 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
         HipDstBufferizableModel<LightningIndexerOp>>(*ctx);
     SelectTopKOp::attachInterface<HipDstBufferizableModel<SelectTopKOp>>(*ctx);
     TopKMaskOp::attachInterface<HipDstBufferizableModel<TopKMaskOp>>(*ctx);
+    MoeRouteOp::attachInterface<HipDstBufferizableModel<MoeRouteOp>>(*ctx);
     StridedGatherOp::attachInterface<HipDstBufferizableModel<StridedGatherOp>>(
         *ctx);
     TokenMajorGqaOp::attachInterface<HipDstBufferizableModel<TokenMajorGqaOp>>(

@@ -6,12 +6,14 @@
 // hip.quantize_q8_1, hip.skip_rms_norm_q8_1, hip.kquant_matmul,
 // hip.kquant_matmul_q8_1, hip.kquant_swiglu_q8_1 and the routed
 // hip.kquant_mul_mat_id_* to their runtime wrappers
-// (lib/Runtime/real/kquant.cpp). Row-major operands go as bare pointers; the
-// leading dimensions are folded into a batch count.
+// (lib/Runtime/real/kquant.cpp), hip.moe_route to moe_route.cpp's and
+// hip.token_major_gqa to token_major_gqa.cpp's. Row-major operands go as bare
+// pointers; the leading dimensions are folded into a batch count.
 
 #include "HipToLLVMUtils.h"
 
 #include "hip/Dialect/Hip/IR/HipKQuant.h"
+#include "hip/moe_route_abi.h"
 
 namespace mlir {
 namespace hip {
@@ -782,6 +784,47 @@ struct TopKMaskOpLowering : public ConvertOpToLLVMPattern<TopKMaskOp> {
   }
 };
 
+/// The rows are the logits' leading extents folded; the experts their last.
+struct MoeRouteOpLowering : public ConvertOpToLLVMPattern<MoeRouteOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(MoeRouteOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto logitsType = cast<MemRefType>(op.getLogits().getType());
+    const int64_t rank = logitsType.getRank();
+    Value rows = createI64(rewriter, loc, 1);
+    for (int64_t dimension : llvm::seq<int64_t>(rank - 1))
+      rows = LLVM::MulOp::create(rewriter, loc, rows,
+                                 getMemRefDimSize(logitsType, dimension,
+                                                  adaptor.getLogits(), rewriter,
+                                                  loc));
+    auto f32 = [&](FloatAttr value) -> Value {
+      return LLVM::ConstantOp::create(rewriter, loc, rewriter.getF32Type(),
+                                      value);
+    };
+    return callWrapper(
+        op, kWrapMoeRoute, adaptor.getCtx(),
+        {adaptor.getLogits(), adaptor.getOutputs()[0], adaptor.getOutputs()[1]},
+        {rows, createI64(rewriter, loc, logitsType.getDimSize(rank - 1)),
+         createI64(rewriter, loc, op.getK()),
+         createI64(rewriter, loc,
+                   op.getGate() == "softmax"   ? HIP_MOE_ROUTE_GATE_SOFTMAX
+                   : op.getGate() == "sigmoid" ? HIP_MOE_ROUTE_GATE_SIGMOID
+                                               : HIP_MOE_ROUTE_GATE_NONE),
+         f32(op.getDenominatorFloorAttr()),
+         createI64(rewriter, loc, op.getDelayedSoftmax() ? 1 : 0),
+         f32(op.getScaleAttr()),
+         createI64(rewriter, loc, op.getAdditiveFloor() ? 1 : 0),
+         // (The bias is the sigmoid gate's only.)
+         op.getBias()
+             ? extractContiguousMemRefPtr(adaptor.getBias(), rewriter, loc)
+             : LLVM::ZeroOp::create(rewriter, loc, getPtrType()).getResult()},
+        rewriter);
+  }
+};
+
 /// The output's extents, the offset and strides, and the elements' bytes.
 struct StridedGatherOpLowering
     : public ConvertOpToLLVMPattern<StridedGatherOp> {
@@ -864,7 +907,7 @@ struct TokenMajorGqaOpLowering
 
 void populateKQuantLoweringPatterns(const LLVMTypeConverter &converter,
                                     RewritePatternSet &patterns) {
-  patterns.add<QuantizeQ8_1OpLowering, SkipRmsNormQ8_1OpLowering, KQuantMatmulOpLowering, KQuantMatmulQ8_1OpLowering, KQuantSwigluQ8_1OpLowering, KQuantMulMatIdQ8_1OpLowering, KQuantMulMatIdSwigluQ8_1OpLowering, KQuantMulMatIdWeightedSumQ8_1OpLowering, GatedDeltaNetGgmlOpLowering, GatedDeltaNetGgmlCacheOpLowering, StridedGatherOpLowering, KQuantGetRowsOpLowering, SsmScanOpLowering, GatedDeltaNetGgmlPackedOpLowering, QuantizeQ8_1RowScaledOpLowering, KQuantMatmulQ8_1PartsOpLowering, RmsNormQ8_1OpLowering, LightningIndexerOpLowering, SelectTopKOpLowering, TopKMaskOpLowering, TokenMajorGqaOpLowering>(converter);
+  patterns.add<QuantizeQ8_1OpLowering, SkipRmsNormQ8_1OpLowering, KQuantMatmulOpLowering, KQuantMatmulQ8_1OpLowering, KQuantSwigluQ8_1OpLowering, KQuantMulMatIdQ8_1OpLowering, KQuantMulMatIdSwigluQ8_1OpLowering, KQuantMulMatIdWeightedSumQ8_1OpLowering, GatedDeltaNetGgmlOpLowering, GatedDeltaNetGgmlCacheOpLowering, StridedGatherOpLowering, KQuantGetRowsOpLowering, SsmScanOpLowering, GatedDeltaNetGgmlPackedOpLowering, QuantizeQ8_1RowScaledOpLowering, KQuantMatmulQ8_1PartsOpLowering, RmsNormQ8_1OpLowering, LightningIndexerOpLowering, SelectTopKOpLowering, TopKMaskOpLowering, MoeRouteOpLowering, TokenMajorGqaOpLowering>(converter);
 }
 
 } // namespace hip

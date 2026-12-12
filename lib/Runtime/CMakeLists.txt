@@ -245,6 +245,7 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
             ${CMAKE_CURRENT_SOURCE_DIR}/real/zp_unpack_cache.h
             ${CMAKE_CURRENT_SOURCE_DIR}/real/kquant_contract.h
             ${CMAKE_SOURCE_DIR}/include/hip/kquant_abi.h
+            ${CMAKE_SOURCE_DIR}/include/hip/moe_route_abi.h
             ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/include/hip_custom_kernels.h)
     else()
         list(APPEND COMPILE_FLAGS "-I" "${CMAKE_CURRENT_SOURCE_DIR}/mock")
@@ -534,6 +535,7 @@ if(NOT BUILD_MOCK_RUNTIME)
         compile_to_bitcode(real/ssm_scan.cpp runtime_ssm_scan.bc)
         compile_to_bitcode(real/sparse_attention.cpp
                            runtime_sparse_attention.bc)
+        compile_to_bitcode(real/moe_route.cpp runtime_moe_route.bc)
         compile_to_bitcode(real/strided_gather.cpp runtime_strided_gather.bc)
         list(APPEND RUNTIME_BC_MODULES
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_sparse_attention.bc
@@ -541,6 +543,7 @@ if(NOT BUILD_MOCK_RUNTIME)
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_token_major_gqa.bc
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_gated_delta_net_ggml.bc
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_ssm_scan.bc
+            ${CMAKE_CURRENT_BINARY_DIR}/runtime_moe_route.bc
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_strided_gather.bc)
     endif()
     # Vendor-symbol stubs (see the compile_to_bitcode above) join runtime.bc only

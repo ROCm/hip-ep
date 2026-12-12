@@ -5,12 +5,13 @@
 
 // hip.quantize_q8_1, hip.skip_rms_norm_q8_1, hip.kquant_matmul,
 // hip.kquant_matmul_q8_1, hip.kquant_swiglu_q8_1, the routed
-// hip.kquant_mul_mat_id_* and hip.token_major_gqa: their destinations, memory
-// effects and verifiers.
+// hip.kquant_mul_mat_id_*, hip.moe_route and hip.token_major_gqa: their
+// destinations, memory effects and verifiers.
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/IR/HipKQuant.h"
 #include "mlir/IR/TypeUtilities.h"
+#include "hip/moe_route_abi.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
@@ -1222,6 +1223,63 @@ LogicalResult SsmScanOp::verify() {
         biasType.getNumElements() != heads)
       return emitOpError("requires an F32 dt bias of one value a head");
   }
+  return success();
+}
+
+LogicalResult MoeRouteOp::verify() {
+  if (getOutputs().size() != 2)
+    return emitOpError("requires two outputs: the weights and the expert ids");
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  for (Value output : getOutputs())
+    if (!hasIdentityMemRefLayout(output))
+      return emitOpError("requires identity-layout output memrefs");
+  auto logitsType = cast<ShapedType>(getLogits().getType());
+  auto weightsType = cast<ShapedType>(getOutputs()[0].getType());
+  auto idsType = cast<ShapedType>(getOutputs()[1].getType());
+  if (!logitsType.getElementType().isF32() ||
+      !weightsType.getElementType().isF32() ||
+      !idsType.getElementType().isInteger(32))
+    return emitOpError("requires f32 logits and weights and i32 expert ids");
+  const int64_t rank = logitsType.getRank();
+  if (rank < 1 || weightsType.getRank() != rank || idsType.getRank() != rank)
+    return emitOpError("requires equal-rank logits and outputs");
+  const int64_t experts = logitsType.getDimSize(rank - 1);
+  const int64_t k = getK();
+  if (ShapedType::isDynamic(experts) || experts <= 0 ||
+      experts > HIP_MOE_ROUTE_MAX_EXPERTS)
+    return emitOpError("requires a static count of at most ")
+           << HIP_MOE_ROUTE_MAX_EXPERTS << " experts";
+  if (k <= 0 || k > HIP_MOE_ROUTE_MAX_SELECTED || k > experts)
+    return emitOpError("requires k in [1, min(")
+           << HIP_MOE_ROUTE_MAX_SELECTED << ", experts)]";
+  if (weightsType.getDimSize(rank - 1) != k ||
+      idsType.getDimSize(rank - 1) != k)
+    return emitOpError("requires k weights and expert ids per row");
+  for (int64_t dimension : llvm::seq<int64_t>(rank - 1)) {
+    const int64_t rows = logitsType.getDimSize(dimension);
+    if (!areCompatibleDimensions(rows, weightsType.getDimSize(dimension)) ||
+        !areCompatibleDimensions(rows, idsType.getDimSize(dimension)))
+      return emitOpError("requires the outputs' rows to be the logits'");
+  }
+  if (getGate() != "softmax" && getGate() != "sigmoid" && getGate() != "none")
+    return emitOpError("requires gate \"softmax\", \"sigmoid\" or \"none\"");
+  if ((getGate() == "sigmoid") != static_cast<bool>(getBias()))
+    return emitOpError("requires a bias exactly with gate \"sigmoid\"");
+  if (Value bias = getBias()) {
+    auto biasType = cast<ShapedType>(bias.getType());
+    if (!biasType.getElementType().isF32() || !biasType.hasStaticShape() ||
+        biasType.getNumElements() != experts)
+      return emitOpError("requires an F32 bias of one value an expert");
+  }
+  const llvm::APFloat &floor = getDenominatorFloorAttr().getValue();
+  if (!floor.isFinite() || floor.isNegative() ||
+      !getScaleAttr().getValue().isFinite())
+    return emitOpError(
+        "requires a finite non-negative floor and a finite scale");
+  if (getDelayedSoftmax() && (getGate() != "none" || !floor.isZero()))
+    return emitOpError(
+        "requires gate \"none\" and no floor for a softmax over the selection");
   return success();
 }
 
