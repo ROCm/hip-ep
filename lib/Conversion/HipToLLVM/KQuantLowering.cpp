@@ -66,16 +66,6 @@ std::pair<Value, Value> getRowsAndBatch(MemRefType type, Value descriptor,
   return {rows, batch};
 }
 
-/// An optional operand's data pointer, or null.
-Value optionalPointer(Value operand, Value converted,
-                      ConversionPatternRewriter &rewriter, Location loc) {
-  if (operand)
-    return extractContiguousMemRefPtr(converted, rewriter, loc);
-  return LLVM::ZeroOp::create(rewriter, loc,
-                              LLVM::LLVMPointerType::get(rewriter.getContext()))
-      .getResult();
-}
-
 Value f32Constant(FloatAttr value, ConversionPatternRewriter &rewriter,
                   Location loc) {
   return LLVM::ConstantOp::create(rewriter, loc, rewriter.getF32Type(), value);

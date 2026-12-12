@@ -14,16 +14,13 @@ add_library(GgmlToHip STATIC
   KQuantSwiGluFusion.cpp
   LayoutConversion.cpp
   MatmulConversion.cpp
-  RmsNormScaleFusion.cpp
-  SparseAttentionConversion.cpp
   RecurrentConversion.cpp
   ProjectionMerging.cpp
   QuantizePrologueFusion.cpp
-  RecurrentConversion.cpp
-  MoeRoutingFusion.cpp
   RmsNormScaleFusion.cpp
   RowProgramFusion.cpp
   SparseAttentionConversion.cpp
+  MoeRoutingFusion.cpp
   WeightPrefetch.cpp)
 add_dependencies(GgmlToHip
   GgmlToHipPassIncGen
