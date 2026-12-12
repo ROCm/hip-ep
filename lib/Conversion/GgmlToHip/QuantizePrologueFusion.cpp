@@ -340,7 +340,7 @@ struct FuseKQuantMatmulPrologue final : OpRewritePattern<KQuantMatmulOp> {
   }
 };
 
-      /// An RMS norm of groups of a row of `k` values, as a quantization of the
+/// An RMS norm of groups of a row of `k` values, as a quantization of the
 /// rows reads it (through reshapes): its input - an input and a gate when a
 /// SwiGLU made it - and its weight.
 struct NormSource {
