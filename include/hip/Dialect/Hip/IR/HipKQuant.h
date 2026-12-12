@@ -132,6 +132,13 @@ inline std::optional<int64_t> getGluActivationId(llvm::StringRef activation) {
   return std::nullopt;
 }
 
+/// The rows up to which a product's quantized output that only projections
+/// with its F32 values read is written (`quantized_rows`), and past which
+/// those projections read the values instead (`activation_values`): a decode
+/// step's few rows take the decode kernels, a prompt's MMQ's, which quantize
+/// F32 rows themselves.
+inline constexpr int64_t kQuantizedOutputRows = 8;
+
 /// The kernels' identifier (hip_kquant_quantize_input_t) of
 /// hip.quantize_q8_1's input_activation: "none", "silu" or "relu_sqr".
 inline std::optional<int64_t>

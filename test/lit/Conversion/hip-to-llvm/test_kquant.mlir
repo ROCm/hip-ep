@@ -3,7 +3,8 @@
 
 // The K-quant projections and token-major GQA call their runtime wrappers with
 // bare pointers, the rows (dimension -2) and the folded leading dimensions,
-// and formats as the kernels' ids.
+// and formats as the kernels' ids, the projections then their quantized
+// output (null here) and its activation.
 //
 // REQUIRES: hip_ggml
 // RUN: hip-mlir-opt --convert-hip-to-llvm %s | FileCheck %s
@@ -11,13 +12,13 @@
 // CHECK-LABEL: llvm.func @projections
 // CHECK: llvm.call @wrap_quantize_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, f32, i64, !llvm.ptr, i64) -> i32
 // CHECK: llvm.call @wrap_skip_rms_norm_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, f32, !llvm.ptr, !llvm.ptr, f32) -> i32
-// CHECK: llvm.call @wrap_kquant_matmul_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64) -> i32
+// CHECK: llvm.call @wrap_kquant_matmul_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, !llvm.ptr, i64, i64, !llvm.ptr, i64) -> i32
 // CHECK: llvm.mlir.constant(512 : i64)
 // CHECK-NEXT: llvm.mlir.constant(3 : i64)
 // CHECK-NEXT: llvm.mlir.constant(0 : i64)
 // CHECK-NEXT: llvm.mlir.constant(2 : i64)
 // CHECK-NEXT: %[[GELU:.*]] = llvm.mlir.constant(1 : i64) : i64
-// CHECK: llvm.call @wrap_kquant_swiglu_q8_1({{.*}}, %[[GELU]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i32
+// CHECK: llvm.call @wrap_kquant_swiglu_q8_1({{.*}}, %[[GELU]], {{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, !llvm.ptr, i64, i64) -> i32
 // CHECK: llvm.call @wrap_kquant_matmul({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64) -> i32
 func.func @projections(
     %ctx: !hip.context, %x: memref<1x1x?x512xf32, 1>,
@@ -92,8 +93,8 @@ func.func @format_id_mxfp4(%ctx: !hip.context, %x: memref<4x96xf32, 1>,
 // activation, the selected routes from the expert ids, and the experts, N, K
 // and the formats from the operation.
 // CHECK-LABEL: llvm.func @routed
-// CHECK: llvm.call @wrap_kquant_mul_mat_id_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, !llvm.ptr) -> i32
-// CHECK: llvm.call @wrap_kquant_mul_mat_id_swiglu_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, !llvm.ptr, !llvm.ptr, f32, f32, f32) -> i32
+// CHECK: llvm.call @wrap_kquant_mul_mat_id_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, !llvm.ptr, !llvm.ptr, i64, i64) -> i32
+// CHECK: llvm.call @wrap_kquant_mul_mat_id_swiglu_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, !llvm.ptr, !llvm.ptr, f32, f32, f32, !llvm.ptr, i64, i64) -> i32
 // CHECK: llvm.call @wrap_kquant_mul_mat_id_weighted_sum_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, !llvm.ptr) -> i32
 func.func @routed(
     %ctx: !hip.context, %q: memref<1x?x1x576xui8, 1>,
