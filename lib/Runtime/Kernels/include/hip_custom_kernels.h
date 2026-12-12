@@ -4905,13 +4905,18 @@ HIP_KERNEL_API int hip_quantize_q8_1(void *stream, const float *activation,
                                      void *quantized_activation, int64_t M,
                                      int64_t K, int64_t batch_count);
 
-/* residual = lhs + rhs, then RMSNorm(residual) * scale into Q8_1. */
+/* residual = lhs + rhs, then RMSNorm(residual) * scale into Q8_1, and into
+ * `normalized` as F32 when it is not null. With `rhs_scale` the addend is
+ * RMSNorm(rhs) * rhs_scale (epsilon `rhs_epsilon`) instead: a sandwich
+ * norm's post-norm of the block's output, added to the residual stream. */
 HIP_KERNEL_API int hip_skip_rms_norm_q8_1(void *stream, const float *lhs,
                                           const float *rhs, const float *scale,
                                           float *residual,
                                           void *quantized_activation,
                                           int64_t row_count, int64_t K,
-                                          float epsilon);
+                                          float epsilon, float *normalized,
+                                          const float *rhs_scale,
+                                          float rhs_epsilon);
 
 /* A strided read of `src` made dense: element (i0, i1, i2, i3) of `dst`
  * (extents[0..3], outermost first) is source element

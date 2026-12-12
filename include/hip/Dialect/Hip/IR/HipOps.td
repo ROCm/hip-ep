@@ -7432,14 +7432,19 @@ def Hip_QuantizeQ8_1Op : Hip_DpsOp_AutoReifyInfer<"quantize_q8_1"> {
   let hasVerifier = 1;
 }
 
-def Hip_SkipRmsNormQ8_1Op : Hip_DpsOp_AutoReify<"skip_rms_norm_q8_1"> {
+def Hip_SkipRmsNormQ8_1Op : Hip_DpsOp_AutoReify<"skip_rms_norm_q8_1",
+                                                [AttrSizedOperandSegments]> {
   let summary = "Residual add and RMS normalization into a Q8_1 activation";
   let description = [{
     `outputs[0] = input + skip` (F32, rank 4, trailing extent `K`), then
     `RMSNorm(outputs[0]) * gamma` quantized into Q8_1 as `outputs[1]`
     (`[D0, D1, D2, (K / 32) * 36]` `ui8`): `hip.skip_rms_norm` whose
-    normalized value is only read by K-quant projections. `K` is a multiple of
-    256.
+    normalized value packed-weight projections read. An optional
+    `outputs[2]` (F32, the input's shape) receives the normalized value too,
+    for its other readers. `K` is a multiple of 32. With `skip_gamma`
+    (F32 `[K]`) the skip is RMS-normalized first (`skip_epsilon`) and
+    multiplied by it: a sandwich norm's post-norm of a block's output, added
+    to the residual stream.
 
     Example:
     ```mlir
@@ -7455,13 +7460,16 @@ def Hip_SkipRmsNormQ8_1Op : Hip_DpsOp_AutoReify<"skip_rms_norm_q8_1"> {
     Hip_TensorOrMemRef:$input,
     Hip_TensorOrMemRef:$skip,
     Hip_TensorOrMemRef:$gamma,
+    Optional<Hip_TensorOrMemRef>:$skip_gamma,
     Variadic<Hip_TensorOrMemRef>:$outputs,
     I64Attr:$K,
-    F32Attr:$epsilon
+    F32Attr:$epsilon,
+    DefaultValuedAttr<F32Attr, "0.0f">:$skip_epsilon
   );
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $input `,` $skip `,` $gamma `:`
     type($input) `,` type($skip) `,` type($gamma) `)`
+    (`skip_norm` `(` $skip_gamma^ `:` type($skip_gamma) `)`)?
     `outs` `(` $outputs `:` type($outputs) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];

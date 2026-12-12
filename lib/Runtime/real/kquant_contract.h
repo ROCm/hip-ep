@@ -105,7 +105,7 @@ inline bool validateAddRmsNormQ8Layout(PrefixShape lhs, PrefixShape rhs,
                                        PrefixShape residual, PrefixShape q8,
                                        int64_t K, AddRmsNormQ8Layout &layout) {
   if (!(lhs == rhs) || !(lhs == residual) || !(lhs == q8) || lhs.dim0 <= 0 ||
-      lhs.dim1 <= 0 || lhs.dim2 <= 0 || K <= 0 || K % kKQuantBlockElements != 0)
+      lhs.dim1 <= 0 || lhs.dim2 <= 0 || K <= 0 || K % kQ8BlockElements != 0)
     return false;
 
   int64_t rows01 = 0;
