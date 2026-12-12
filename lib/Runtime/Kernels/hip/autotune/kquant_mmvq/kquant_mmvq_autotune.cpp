@@ -53,12 +53,25 @@ bool routedKind(int kind) {
          kind == kKquantMmvqRoutedSum;
 }
 
+// The lane groups a product runs in besides a wave: 8 or 16 lanes, and for a
+// routed product's row of few Q8_1 groups also 2 or 4.
+bool instantiatedLanes(int kind, int lanes) {
+  return lanes == 0 || lanes == 8 || lanes == 16 ||
+         (routedKind(kind) && (lanes == 2 || lanes == 4));
+}
+
 bool validConfig(const KquantMmvqRequest &request,
                  const KquantMmvqConfig &config) {
   const int wave = request.wave_size;
-  if (wave <= 0 ||
-      (config.lanes != 0 && config.lanes != 8 && config.lanes != 16) ||
+  if (wave <= 0 || !instantiatedLanes(request.kind, config.lanes) ||
       (config.lanes != 0 && config.lanes >= wave))
+    return false;
+  // A routed row's lanes split its Q8_1 groups: a group of more than twice
+  // as many lanes idles over half of them on every row, whatever a point
+  // measured for longer rows.
+  const int64_t groups = request.k / kQ8GroupValues;
+  if (routedKind(request.kind) &&
+      (config.lanes ? config.lanes : wave) > 2 * groups)
     return false;
   return config.threads >= wave && config.threads <= 1024 &&
          config.threads % wave == 0;
@@ -79,7 +92,7 @@ KquantMmvqConfig heuristicConfig(const KquantMmvqRequest &request) {
     return (groups + lanes - 1) / lanes * lanes;
   };
   int64_t bestSlots = slots(wave);
-  for (const int lanes : {16, 8}) {
+  for (const int lanes : {16, 8, 4, 2}) {
     if (lanes < wave && slots(lanes) < bestSlots) {
       config.lanes = lanes;
       bestSlots = slots(lanes);
@@ -159,7 +172,7 @@ void loadBuffer(Table &t, const unsigned char *data, size_t size) {
   std::copy(std::begin(weights), std::end(weights), t.weights);
   for (const fbs::KquantMmvqTunePoint *p : *lut->points()) {
     if (p->kind() > kKquantMmvqRoutedSum ||
-        (p->lanes() != 0 && p->lanes() != 8 && p->lanes() != 16) ||
+        !instantiatedLanes(p->kind(), p->lanes()) ||
         p->threads() == 0 || p->threads() > 1024 || p->routes() == 0 ||
         p->rows() == 0 || p->k() == 0 ||
         (!routedKind(p->kind()) && p->routes() != 1)) {

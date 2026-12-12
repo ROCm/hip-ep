@@ -17,8 +17,8 @@ struct KquantMmvqTunePoint {
   // hip_kquant_format_t (hip/kquant_abi.h; a GLU's gate format).
   kind: ubyte;
   format: ubyte;
-  // The measured winner: lanes an output column (0: a wave, 8, 16) and
-  // threads a workgroup.
+  // The measured winner: lanes an output column (0: a wave, 8, 16; 2, 4 for
+  // a routed product) and threads a workgroup.
   lanes: ubyte;
   threads: uint16;
   routes: uint16; // the routes of a token (selected experts); 1 unrouted
