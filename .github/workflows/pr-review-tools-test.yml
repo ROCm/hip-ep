@@ -1,0 +1,102 @@
+##
+## Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+## Licensed under the MIT License.
+##
+
+# Tests the PR-review tooling on the pull request that changes it.
+#
+# pr-merge-facts.yml is triggered by the privileged "target" variant of the pull request
+# event, so GitHub runs the copy on the default branch. A pull request that adds or edits that workflow or tools/pr-review therefore
+# never exercises its own change. This workflow closes that gap: it uses the plain
+# pull_request event, which runs the pull request's own files, and it only runs when
+# those files change.
+#
+# The `test` job runs the unit tests and a dry run of preflight.py against this pull
+# request. The facts go to the job summary and nothing is posted. Its token is
+# read-only, so running pull request code there is safe.
+#
+# The `facts-selftest` job calls pr-merge-facts.yml itself, as it exists in this pull
+# request, and posts a real comment under a separate marker. That is the only way to
+# exercise the posting step before the workflow reaches the default branch. It runs
+# the pull request's own scripts with a write-scoped token, so it is limited to pull
+# requests from this repository; a fork never gets it.
+
+name: PR review tools test
+
+on:
+  pull_request:
+    paths:
+      - tools/pr-review/**
+      - .github/workflows/pr-merge-facts.yml
+      - .github/workflows/pr-review-tools-test.yml
+      - .github/copilot-instructions.md
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  checks: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          submodules: false
+          fetch-depth: 0
+
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Run the unit tests
+        run: |
+          python -m pip install --quiet pytest pyyaml
+          python -m pytest tools/pr-review/tests -q
+
+      - name: Dry-run the merge-state facts on this pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          # Same inputs the facts workflow collects: check runs on the PR head and on
+          # the default branch, as one JSON array each.
+          collect() {
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/$1/check-runs?per_page=100" \
+              --jq '.check_runs[]' | jq -s .
+          }
+          main_sha="$(git rev-parse "origin/${DEFAULT_BRANCH}")"
+          collect "$HEAD_SHA" > "$RUNNER_TEMP/head-checks.json"
+          collect "$main_sha" > "$RUNNER_TEMP/main-checks.json"
+          python3 tools/pr-review/preflight.py \
+            --base-ref "origin/${DEFAULT_BRANCH}" \
+            --diff-base-ref "origin/${BASE_REF}" \
+            --head-ref "$HEAD_SHA" \
+            --checks-json "$RUNNER_TEMP/head-checks.json" \
+            --main-checks-json "$RUNNER_TEMP/main-checks.json" \
+            --ignore-run-id "$GITHUB_RUN_ID" \
+            --md-out "$RUNNER_TEMP/facts.md"
+          {
+            echo "### Merge-state facts (dry run, not posted)"
+            echo
+            cat "$RUNNER_TEMP/facts.md"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  facts-selftest:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      checks: read
+    uses: ./.github/workflows/pr-merge-facts.yml
+    with:
+      scripts_ref: ${{ github.sha }}
+      comment_marker: "<!-- hip-ep-merge-facts-selftest -->"
