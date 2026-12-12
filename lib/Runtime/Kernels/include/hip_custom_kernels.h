@@ -4670,6 +4670,19 @@ HIP_KERNEL_API int hip_skip_rms_norm_q8_1(void *stream, const float *lhs,
                                           const float *rhs_scale,
                                           float rhs_epsilon);
 
+/* Each `group_width` values of `rows` rows [K] (input * gate / (1 +
+ * exp(-gate)) when `gate` is not null) RMS-normalized (epsilon) and
+ * multiplied by `gamma` (its value at each row offset modulo
+ * `gamma_period`: group_width, or K for a weight a group), quantized into
+ * Q8_1 as hip_quantize_q8_1 quantizes `rows` rows. group_width is a multiple
+ * of 32 dividing K. */
+HIP_KERNEL_API int hip_rms_norm_q8_1(void *stream, const float *input,
+                                     const float *gate, const float *gamma,
+                                     int64_t gamma_period,
+                                     void *quantized_activation, int64_t rows,
+                                     int64_t K, int64_t group_width,
+                                     float epsilon);
+
 /* Two to eight rows run llama.cpp's MMVQ over several columns, whose
  * Q4_K/Q5_K minimums take the quants' integer sums as llama.cpp's do. */
 HIP_KERNEL_API int hip_kquant_matmul_q8_1(void *stream,
