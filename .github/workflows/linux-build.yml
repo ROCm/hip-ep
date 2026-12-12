@@ -17,12 +17,21 @@ permissions:
   contents: read
   actions: read
 
-# A merge-queue run's ref is its queue branch, which GitHub names per group.
-# The run is cancelled when its group is destroyed (removal, or a rebuild that
-# replaces it). The destroyed event shares the key and its build is skipped
-# below. Merge queue runs are not baselines: later runs read only push runs.
+# Same keys as the Windows Build workflow. A new commit on a pull request
+# cancels that pull request's older run. A merge-queue group is keyed on its
+# queue branch, which GitHub names per group, so the run for a group is
+# cancelled when that group is destroyed (removal, or a rebuild that replaces
+# it); the destroyed event shares the key and its build is skipped below.
+# Push runs get a group per run: a group holds one running and one pending
+# run, so several main pushes sharing refs/heads/main would cancel each
+# other's pending runs.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: >-
+    ${{ github.event_name == 'merge_group'
+    && format('{0}-queue-{1}', github.workflow, github.event.merge_group.head_ref)
+    || github.event_name == 'pull_request'
+    && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number)
+    || format('{0}-run-{1}', github.workflow, github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
 
 env:
