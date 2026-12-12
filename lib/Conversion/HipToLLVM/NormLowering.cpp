@@ -902,6 +902,70 @@ struct HyperConnectionPreMixOpLowering
   }
 };
 
+// hip.hyper_connection_up_pre_mix -> wrap_hyper_connection_up_pre_mix
+struct HyperConnectionUpPreMixOpLowering
+    : public ConvertOpToLLVMPattern<HyperConnectionUpPreMixOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(HyperConnectionUpPreMixOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    ModuleOp module = op->getParentOfType<ModuleOp>();
+    Type ptrType = getPtrType();
+    Type i64Type = rewriter.getI64Type();
+    Type f32Type = rewriter.getF32Type();
+    auto streamsType = cast<MemRefType>(op.getStreams().getType());
+    auto i64Const = [&](int64_t v) {
+      return LLVM::ConstantOp::create(rewriter, loc, i64Type,
+                                      rewriter.getI64IntegerAttr(v));
+    };
+    auto f32Const = [&](double v) {
+      return LLVM::ConstantOp::create(rewriter, loc, f32Type,
+                                      rewriter.getF32FloatAttr(v));
+    };
+
+    SmallVector<Type> paramTypes = {ptrType, rewriter.getI32Type(),
+                                    ptrType, ptrType,
+                                    ptrType, ptrType,
+                                    ptrType, i64Type,
+                                    i64Type, i64Type,
+                                    i64Type, i64Type,
+                                    f32Type, f32Type,
+                                    f32Type, ptrType,
+                                    ptrType};
+    FailureOr<LLVM::LLVMFuncOp> funcOp =
+        LLVM::lookupOrCreateFn(rewriter, module, kWrapHyperConnectionUpPreMix,
+                               paramTypes, rewriter.getI32Type());
+    if (failed(funcOp))
+      return failure();
+    ValueRange quant = adaptor.getQuantOutputs();
+    SmallVector<Value> args = {
+        adaptor.getCtx(),
+        getOpStateSlotValue(op, rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getStreams(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getX(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getWeight(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getScales(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getOutput(), rewriter, loc),
+        computeNumElements(streamsType, adaptor.getStreams(), rewriter, loc),
+        i64Const(op.getBranches()),
+        i64Const(op.getHidden()),
+        i64Const(op.getK()),
+        i64Const(op.getBlockSize()),
+        f32Const(op.getAlpha().convertToDouble()),
+        f32Const(op.getInputScale().convertToDouble()),
+        LLVM::ConstantOp::create(rewriter, loc, f32Type,
+                                 op.getReductionScaleAttr()),
+        getNullableMemRefPtr(quant.empty() ? Value() : quant[0], rewriter, loc),
+        getNullableMemRefPtr(quant.empty() ? Value() : quant[1], rewriter,
+                             loc)};
+    LLVM::CallOp::create(rewriter, loc, *funcOp, args);
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 // hip.hyper_connection_post_mix -> wrap_hyper_connection_post_mix
 struct HyperConnectionPostMixOpLowering
     : public ConvertOpToLLVMPattern<HyperConnectionPostMixOp> {
@@ -1011,7 +1075,8 @@ void populateNormLoweringPatterns(const LLVMTypeConverter &converter,
       .add<RmsNormOpLowering, SkipRmsNormOpLowering, LayerNormOpLowering,
            SkipLayerNormOpLowering, InstanceNormOpLowering, BatchNormOpLowering,
            GroupNormOpLowering, GatedRmsNormOpLowering, EngramGateOpLowering,
-           HyperConnectionPreMixOpLowering, HyperConnectionPostMixOpLowering,
+           HyperConnectionPreMixOpLowering, HyperConnectionUpPreMixOpLowering,
+           HyperConnectionPostMixOpLowering,
            HyperConnectionPostMixNormOpLowering>(converter);
 }
 

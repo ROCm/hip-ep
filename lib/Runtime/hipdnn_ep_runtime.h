@@ -1767,6 +1767,22 @@ int wrap_hyper_connection_post_mix_norm(
     int64_t feature_gate, int64_t gate_activation, int64_t element_size_bytes,
     float epsilon, void *a_quant, void *a_scale);
 
+// hip.hyper_connection_up_pre_mix (fp16): pre-mix of flattened `streams`
+// gated by sigmoid(x' @ dequant(weight)^T), x' = ScaledSiLU(x). x is
+// [rows, k]; weight/scales are a symmetric int4 MatMulNBits weight of
+// branches * hidden rows. Decode and verify rows take one fused kernel;
+// other calls run swish, MatMulNBits and pre-mix in row chunks.
+// op_state_slot is the MatMulNBits state the fallback projection uses.
+// a_quant/a_scale (nullable): as for wrap_hyper_connection_pre_mix.
+int wrap_hyper_connection_up_pre_mix(RuntimeState *state, int op_state_slot,
+                                     void *streams, void *x, void *weight,
+                                     void *scales, void *output,
+                                     int64_t stream_num_elements,
+                                     int64_t branches, int64_t hidden,
+                                     int64_t k, int64_t block_size, float alpha,
+                                     float input_scale, float reduction_scale,
+                                     void *a_quant, void *a_scale);
+
 // SkipSimplifiedLayerNormalization operation wrapper (Full MS spec)
 // Computes: input_skip_bias_sum = input + skip [+ bias]
 //           output = RMSNorm(input_skip_bias_sum) * gamma

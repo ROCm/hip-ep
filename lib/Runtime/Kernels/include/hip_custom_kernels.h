@@ -2612,6 +2612,47 @@ HIP_KERNEL_API int hip_hyper_connection_post_mix_norm_quant(
     void* a_quant,
     void* a_scale);
 
+/*
+ * fp16 pre-mix whose feature gate is sigmoid(up(scaled_silu(x))):
+ *   act  = swish(x) with input_scale and alpha, as hip.swish
+ *   gate = sigmoid(act @ dequant(weight)^T), weight int4 [branches * hidden,
+ *          k / 32, 16] with fp16 scales [branches * hidden, k / 32], zero
+ *          point 8
+ *   out  = reduction_scale * sum_c streams[c * hidden + h] * gate[c * hidden + h]
+ * x is [rows, k], streams [rows, branches * hidden], out [rows, hidden].
+ * Every intermediate rounds to fp16 as the unfused ops store it; the
+ * projection accumulates in fp32 over the fp16 activation. a_quant/a_scale
+ * (both or neither) also receive `out` quantized as hip_hyper_connection_
+ * pre_mix_quant writes it, and require hip_norm_quant_supported(rows,
+ * hidden, 32). Shapes outside hip_hyper_connection_up_pre_mix_supported()
+ * return hipErrorInvalidValue.
+ */
+HIP_KERNEL_API int hip_hyper_connection_up_pre_mix_supported(
+    int64_t rows,
+    int64_t branches,
+    int64_t hidden,
+    int64_t k,
+    int64_t block_size,
+    const void* weight);
+
+HIP_KERNEL_API int hip_hyper_connection_up_pre_mix(
+    void* stream,
+    const void* streams,
+    const void* x,
+    const void* weight,
+    const void* scales,
+    void* output,
+    int64_t rows,
+    int64_t branches,
+    int64_t hidden,
+    int64_t k,
+    int64_t block_size,
+    float alpha,
+    float input_scale,
+    float reduction_scale,
+    void* a_quant,
+    void* a_scale);
+
 /* =========================================================================
  * Skip RMS Normalization (com.microsoft SkipSimplifiedLayerNormalization)
  * =========================================================================

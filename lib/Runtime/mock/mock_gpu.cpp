@@ -2160,6 +2160,35 @@ int wrap_hyper_connection_post_mix_norm(
   return 0;
 }
 
+int wrap_hyper_connection_up_pre_mix(RuntimeState *state, int op_state_slot,
+                                     void *streams, void *x, void *weight,
+                                     void *scales, void *output,
+                                     int64_t stream_num_elements,
+                                     int64_t branches, int64_t hidden,
+                                     int64_t k, int64_t block_size, float alpha,
+                                     float input_scale, float reduction_scale,
+                                     void *a_quant, void *a_scale) {
+  (void)op_state_slot;
+  (void)streams;
+  (void)x;
+  (void)weight;
+  (void)scales;
+  (void)output;
+  (void)a_scale;
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_hyper_connection_up_pre_mix\n");
+    return -1;
+  }
+  MOCK_PRINT("[MOCK] wrap_hyper_connection_up_pre_mix(elements=%lld, "
+             "branches=%lld, hidden=%lld, k=%lld, block_size=%lld, "
+             "alpha=%f, input_scale=%f, reduction_scale=%f, quant=%s)\n",
+             (long long)stream_num_elements, (long long)branches,
+             (long long)hidden, (long long)k, (long long)block_size,
+             (double)alpha, (double)input_scale, (double)reduction_scale,
+             a_quant ? "yes" : "no");
+  return 0;
+}
+
 int wrap_skip_simplified_layer_norm(
     RuntimeState *state, void *input, void *skip, void *gamma, void *bias,
     void *output, void *input_skip_bias_sum, int64_t input_num_elements,

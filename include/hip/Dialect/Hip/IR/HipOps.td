@@ -1914,6 +1914,109 @@ def Hip_HyperConnectionPreMixOp :
   }];
 }
 
+def Hip_HyperConnectionUpPreMixOp :
+    Hip_DpsOp<"hyper_connection_up_pre_mix", [
+        DeclareOpInterfaceMethods<InferTypeOpInterface, ["inferReturnTypes"]>,
+        OpStateOpInterface
+    ]> {
+  let summary = "Hyper-connection pre-mix gated by its own up projection";
+  let description = [{
+    hip.hyper_connection_pre_mix (flattened, feature gate, gate_sigmoid 1)
+    whose gate is a symmetric int4 hip.matmul_nbits of a hip.swish:
+
+      act  = swish(x, alpha, input_scale)                 // (..., K)
+      gate = matmul_nbits(act, weight, scales)            // (..., C * H)
+      Y[row, h] = reduction_scale *
+                  sum_c streams[row, c * H + h] * sigmoid(gate[row, c * H + h])
+
+    `weight` is (C * H, K / block_size, block_size / 2) ui8 and `scales`
+    (C * H, K / block_size) f16, with the MatMulNBits nibble order and zero
+    point 8. Every intermediate rounds to f16 as the separate ops store it.
+    f16 only. Formed by hip-fusion-transform so the activation, projection
+    and gate stay on chip for decode-sized calls; the op state is the
+    MatMulNBits state of the projection the runtime runs for other calls.
+
+    Optional quantized copy of `output` (0 or 2 buffers in `quant_outputs`)
+    as for hip.hyper_connection_pre_mix.
+
+    Example:
+    ```mlir
+    hip.hyper_connection_up_pre_mix(%ctx)
+        ins(%streams, %x, %w, %s : memref<1x1x8192xf16, 1>,
+            memref<1x1x256xf16, 1>, memref<8192x8x16xui8, 1>,
+            memref<8192x8xf16, 1>)
+        outs(%output : memref<1x1x2048xf16, 1>)
+        {K = 256 : i64, alpha = 1.0 : f64, block_size = 32 : i64,
+         branches = 4 : i64, hidden = 2048 : i64, input_scale = 0.25 : f64,
+         reduction_scale = 2.500000e-01 : f32}
+    ```
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$streams,
+    Hip_TensorOrMemRef:$x,
+    Hip_TensorOrMemRef:$weight,
+    Hip_TensorOrMemRef:$scales,
+    Hip_TensorOrMemRef:$output,
+    // Optional quantized output: [] or [a_quant, a_scale]
+    Variadic<Hip_TensorOrMemRef>:$quant_outputs,
+    I64Attr:$branches,
+    I64Attr:$hidden,
+    I64Attr:$K,
+    I64Attr:$block_size,
+    F64Attr:$alpha,
+    F64Attr:$input_scale,
+    F32Attr:$reduction_scale,
+    DefaultValuedAttr<I64Attr, "0">:$quant_block_size
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(`
+        $streams `,` $x `,` $weight `,` $scales `:` type($streams) `,`
+        type($x) `,` type($weight) `,` type($scales)
+    `)`
+    `outs` `(` $output `:` type($output) `)`
+    (`quant_outs` `(` $quant_outputs^ `:` type($quant_outputs) `)`)?
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+
+  let extraClassDeclaration = [{
+    ::mlir::Value generateOpStateInit(::mlir::OpBuilder &builder,
+                                      ::mlir::Location loc,
+                                      ::mlir::Value statePtr, int32_t slot) {
+      return ::mlir::hip::emitOpStateConstruct(
+          builder, loc, statePtr, slot,
+          "hipdnn_ep_op_state_construct_matmul_nbits", {});
+    }
+  }];
+
+  // Results follow the inits: output, then the quantized copy if present.
+  let extraClassDefinition = [{
+    ::mlir::LogicalResult $cppClass::reifyResultShapes(
+        ::mlir::OpBuilder &b,
+        ::mlir::ReifiedRankedShapedTypeDims &reified) {
+      return ::llvm::cast<::mlir::hip::HipDpsOp>(getOperation())
+          .reifyResultShapes(b, reified);
+    }
+    ::llvm::LogicalResult $cppClass::inferReturnTypes(
+        ::mlir::MLIRContext *, ::std::optional<::mlir::Location>,
+        ::mlir::ValueRange operands, ::mlir::DictionaryAttr attrs,
+        ::mlir::PropertyRef props, ::mlir::RegionRange regions,
+        ::llvm::SmallVectorImpl<::mlir::Type> &results) {
+      $cppClass::Adaptor adaptor(operands, attrs, props, regions);
+      if (auto t = ::llvm::dyn_cast<::mlir::RankedTensorType>(
+              adaptor.getOutput().getType()))
+        results.push_back(t);
+      for (::mlir::Value q : adaptor.getQuantOutputs())
+        if (auto t = ::llvm::dyn_cast<::mlir::RankedTensorType>(q.getType()))
+          results.push_back(t);
+      return ::mlir::success();
+    }
+  }];
+}
+
 def Hip_HyperConnectionPostMixOp :
     Hip_DpsOp_AutoReifyInfer<"hyper_connection_post_mix"> {
   let summary = "com.microsoft HyperConnectionPostMix";
