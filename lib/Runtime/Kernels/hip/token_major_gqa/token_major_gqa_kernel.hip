@@ -10,6 +10,7 @@
 // the kernel a caller names instead.
 
 #include "hip_custom_kernels.h"
+#include "hip/token_major_gqa_abi.h"
 
 #include "token_major_gqa_tile.h"
 
@@ -49,7 +50,7 @@ extern "C" size_t hip_token_major_gqa_scratch_size(
     int64_t valueDimension) {
   if (batchCount <= 0 || queryTokens <= 0 || queryHeads <= 0 || kvHeads <= 0 ||
       cacheCapacity <= 0 || queryHeads % kvHeads != 0 ||
-      !hip_token_major_gqa_dimensions_valid(headDimension, valueDimension))
+      !hip_token_major_gqa_widths_valid(headDimension, valueDimension))
     return 0;
   // (The value cache's row width moves no scratch.)
   token_major_gqa::TileAttentionArgs args = tileArguments(
@@ -83,7 +84,7 @@ int runAttention(void *stream, const float *query, const void *keyCache,
   if (batchCount <= 0 || queryTokens <= 0 || queryHeads <= 0 || kvHeads <= 0 ||
       cacheCapacity <= 0 || writtenRowCount < 0 ||
       (writtenRows == nullptr) != (writtenRowCount == 0) ||
-      !hip_token_major_gqa_dimensions_valid(headDimension, valueDimension) ||
+      !hip_token_major_gqa_widths_valid(headDimension, valueDimension) ||
       valueWidth < valueDimension || queryHeads % kvHeads != 0 ||
       (maskBatchCount != 1 && maskBatchCount != batchCount) ||
       !std::isfinite(scale) || scale <= 0.0f) {
