@@ -1,0 +1,59 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// hip_token_major_gqa (GGML's flash attention) offline autotune lookup table.
+//
+// The layout of gqa_autotune.fbs: de-duplicated launch configs, measured
+// points referencing them by a 1-byte index, and the weights of the log2
+// distance. A lookup matches head_dim exactly (each head width is its own
+// kernel instantiation) and takes the nearest measured point over the
+// numeric dims; see README.md.
+
+namespace hipdnn_ep.token_major_gqa_autotune.fbs;
+
+// Any = 0, so a memset field reads as unclassified and is rejected at load.
+enum TokenMajorGqaKernel : ubyte {
+  Any = 0,
+  Tile = 1, // llama.cpp's tile kernel (no knobs)
+  Wmma = 2  // the matrix-core kernel, in key_tile x query_rows
+}
+
+struct TokenMajorGqaTuneConfig {
+  kernel: TokenMajorGqaKernel;
+  key_tile: ubyte;   // Wmma: keys a step, 32 or 64; 0 on Tile
+  query_rows: ubyte; // Wmma: query rows a block, 32 or 64; 0 on Tile
+}
+
+// One measured winner. The numeric dims are literal values, not buckets.
+struct TokenMajorGqaTunePoint {
+  head_dim: uint16; // exact-match key
+  config: ubyte;    // index into configs
+  num_heads: ubyte;
+  kv_num_heads: ubyte;
+  batch: ubyte;
+  seq_q: uint16;    // query tokens of the step
+  seq_kv: uint32;   // key rows the step attends over (the cache view)
+}
+
+table TokenMajorGqaAutotuneLut {
+  schema_version: uint32 = 1;
+  gpu_arch: string;   // must equal the running device, e.g. "gfx1151"
+  rocm_version: int32; // advisory
+  // Bumped when a config's meaning or the kernels it names change in a way
+  // that invalidates measured winners: a stale table is rejected, not misread.
+  kernel_abi: string; // "token-major-gqa-v1"
+  model_key: string;  // provenance label for logging
+
+  //   d = sqrt( sum (w_dim * log2(query_dim / point_dim))^2 )
+  weight_num_heads: float = 1.0;
+  weight_kv_num_heads: float = 1.0;
+  weight_batch: float = 1.0;
+  weight_seq_q: float = 1.0;
+  weight_seq_kv: float = 1.0;
+
+  configs: [TokenMajorGqaTuneConfig]; // at most 256
+  points: [TokenMajorGqaTunePoint];
+}
+
+root_type TokenMajorGqaAutotuneLut;
+file_identifier "TMGL";
