@@ -1418,16 +1418,17 @@ int wrap_group_query_attention(
       state);
 
   if (!state) {
-    fprintf(stderr, "wrap_group_query_attention: null state\n");
+    fprintf(stderr, "error: wrap_group_query_attention: null state\n");
     return -1;
   }
   if (!query || !output) {
-    fprintf(stderr, "wrap_group_query_attention: null required argument\n");
+    fprintf(stderr,
+            "error: wrap_group_query_attention: null required argument\n");
     return -1;
   }
   if (num_heads % kv_num_heads != 0) {
     fprintf(stderr,
-            "wrap_group_query_attention: num_heads (%lld) must be "
+            "error: wrap_group_query_attention: num_heads (%lld) must be "
             "divisible by kv_num_heads (%lld)\n",
             (long long)num_heads, (long long)kv_num_heads);
     return -1;
@@ -1443,7 +1444,7 @@ int wrap_group_query_attention(
   // not yet supported.
   if (element_size_bytes != 2 && element_size_bytes != 4) {
     fprintf(stderr,
-            "wrap_group_query_attention: hipBLASLt pipeline requires "
+            "error: wrap_group_query_attention: hipBLASLt pipeline requires "
             "FP16 (elem_size=2) or FP32 (elem_size=4), got %lld\n",
             (long long)element_size_bytes);
     return -1;
@@ -1454,46 +1455,48 @@ int wrap_group_query_attention(
   hipblasLtHandle_t ltHandle =
       static_cast<hipblasLtHandle_t>(hipdnn_ep_state_get_hipblas_handle(state));
   if (!stream || !ltHandle) {
-    fprintf(stderr, "wrap_group_query_attention: null stream or hipblas "
+    fprintf(stderr, "error: wrap_group_query_attention: null stream or hipblas "
                     "handle\n");
     return -1;
   }
 
   // Reject features not yet implemented
   if (position_ids != nullptr) {
-    fprintf(stderr,
-            "wrap_group_query_attention: position_ids not yet implemented\n");
-    return -1;
-  }
-  if (attention_bias != nullptr) {
-    fprintf(stderr,
-            "wrap_group_query_attention: attention_bias not yet implemented\n");
-    return -1;
-  }
-  if (k_scale != nullptr || v_scale != nullptr) {
-    fprintf(stderr, "wrap_group_query_attention: KV cache quantization not yet "
+    fprintf(stderr, "error: wrap_group_query_attention: position_ids not yet "
                     "implemented\n");
     return -1;
   }
-  if (output_qk != nullptr) {
+  if (attention_bias != nullptr) {
+    fprintf(stderr, "error: wrap_group_query_attention: attention_bias not yet "
+                    "implemented\n");
+    return -1;
+  }
+  if (k_scale != nullptr || v_scale != nullptr) {
     fprintf(stderr,
-            "wrap_group_query_attention: output_qk not yet implemented\n");
+            "error: wrap_group_query_attention: KV cache quantization not yet "
+            "implemented\n");
+    return -1;
+  }
+  if (output_qk != nullptr) {
+    fprintf(
+        stderr,
+        "error: wrap_group_query_attention: output_qk not yet implemented\n");
     return -1;
   }
   if (qk_output != 0) {
-    fprintf(stderr,
-            "wrap_group_query_attention: qk_output not yet implemented\n");
+    fprintf(
+        stderr,
+        "error: wrap_group_query_attention: qk_output not yet implemented\n");
     return -1;
   }
   if (k_quant_type != 0 || v_quant_type != 0) {
-    fprintf(
-        stderr,
-        "wrap_group_query_attention: quantization types not yet implemented\n");
+    fprintf(stderr, "error: wrap_group_query_attention: quantization types not "
+                    "yet implemented\n");
     return -1;
   }
   if (kv_cache_bit_width != 8) {
-    fprintf(stderr,
-            "wrap_group_query_attention: non-8bit cache not yet implemented\n");
+    fprintf(stderr, "error: wrap_group_query_attention: non-8bit cache not yet "
+                    "implemented\n");
     return -1;
   }
 

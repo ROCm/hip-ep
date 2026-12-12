@@ -19,8 +19,8 @@
 #include "hip/Dialect/Ggml/IR/GgmlOps.h"
 #include "hip/Dialect/Ggml/IR/GgmlProvenance.h"
 #include "hip/Dialect/Ggml/IR/GgmlShapeExpr.h"
-#include "hip/Dialect/IR/HipDialect.h"
-#include "hip/Dialect/IR/HipKQuant.h"
+#include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/IR/HipKQuant.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -387,6 +387,45 @@ inline bool haveEquivalentGgmlDimensionExtent(Value lhs, int64_t lhsDimension,
   Attribute rhsExpression =
       getGgmlDimensionExpression(rhs, rhsDimension, rhsType.getRank());
   return lhsExpression && rhsExpression && lhsExpression == rhsExpression;
+}
+
+/// Prove that `result == input + constant` for one tensor dimension: GGML's
+/// CONCAT where exactly one operand contributes a dynamic extent.
+inline bool haveGgmlDimensionExtentWithOffset(Value input,
+                                              int64_t inputDimension,
+                                              Value result,
+                                              int64_t resultDimension,
+                                              int64_t constant) {
+  auto inputType = dyn_cast<RankedTensorType>(input.getType());
+  auto resultType = dyn_cast<RankedTensorType>(result.getType());
+  if (!inputType || !resultType || inputDimension < 0 || resultDimension < 0 ||
+      inputDimension >= inputType.getRank() ||
+      resultDimension >= resultType.getRank() || constant < 0) {
+    return false;
+  }
+  const int64_t inputExtent = inputType.getDimSize(inputDimension);
+  const int64_t resultExtent = resultType.getDimSize(resultDimension);
+  const bool inputDynamic = ShapedType::isDynamic(inputExtent);
+  const bool resultDynamic = ShapedType::isDynamic(resultExtent);
+  if (!inputDynamic && !resultDynamic) {
+    return inputExtent <= std::numeric_limits<int64_t>::max() - constant &&
+           inputExtent + constant == resultExtent;
+  }
+  if (!inputDynamic || !resultDynamic)
+    return false;
+  std::optional<mlir::ggml::ShapeExprView> inputView =
+      mlir::ggml::getShapeExprView(getGgmlDimensionExpression(
+          input, inputDimension, inputType.getRank()));
+  std::optional<mlir::ggml::ShapeExprView> resultView =
+      mlir::ggml::getShapeExprView(getGgmlDimensionExpression(
+          result, resultDimension, resultType.getRank()));
+  if (!inputView || !resultView)
+    return false;
+  // The two extents differ by `constant` exactly when they vary with the
+  // request identically and their offsets differ by it.
+  return inputView->hasSameTerms(*resultView) &&
+         inputView->offset <= std::numeric_limits<int64_t>::max() - constant &&
+         inputView->offset + constant == resultView->offset;
 }
 
 /// Prove that the sole dynamic input/result dimensions carry the same
