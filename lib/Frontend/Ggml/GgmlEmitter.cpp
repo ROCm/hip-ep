@@ -880,17 +880,17 @@ mlir::ModuleOp emitModule(mlir::MLIRContext &context,
   for (auto [executionIndex, node] : llvm::enumerate(graph.nodes)) {
     const int64_t outputId = node.id;
 
+    if (inert.count(outputId) != 0) {
+      const int64_t storageId = valueDescriptors.at(outputId)->storageId;
+      storageRoots.emplace(outputId, storageId);
+      // A write of nothing leaves its state what it was.
+      if (node.writeSlot && mutableStorage.count(storageId))
+        stateOfWrite.emplace(outputId, currentState.at(storageId));
+      continue;
+    }
+
     if (const auto merged = rowWrites.storageOfWrite.find(outputId);
         merged != rowWrites.storageOfWrite.end()) {
-      if (inert.count(outputId) != 0) {
-        const int64_t storageId = valueDescriptors.at(outputId)->storageId;
-        storageRoots.emplace(outputId, storageId);
-        // A write of nothing leaves its state what it was.
-        if (node.writeSlot && mutableStorage.count(storageId))
-          stateOfWrite.emplace(outputId, currentState.at(storageId));
-        continue;
-      }
-
       const int64_t storageId = merged->second;
       storageRoots.emplace(outputId, storageId);
       const auto group = rowWrites.byLastWrite.find(outputId);
