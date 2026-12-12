@@ -510,6 +510,15 @@ struct ConvertGgmlToHipPass
       return;
     }
 
+    // A rescaled row's quantization takes its rescaling before the fusions
+    // below fold the rescaling's divisors into the routing weights.
+    RewritePatternSet rowScalePatterns(&context);
+    populateHipRowScaledQuantizeFusionPatterns(rowScalePatterns);
+    if (failed(applyPatternsGreedily(module, std::move(rowScalePatterns)))) {
+      signalPassFailure();
+      return;
+    }
+
     RewritePatternSet hipFusionPatterns(&context);
     populateHipAddRmsNormQ8FusionPatterns(hipFusionPatterns);
     populateHipKQuantSwiGluFusionPatterns(hipFusionPatterns);
