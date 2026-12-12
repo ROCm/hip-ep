@@ -414,6 +414,10 @@ bool CompilerDriver::compileImpl(mlir::ModuleOp module,
     //                                          a plain literal here rather than
     //                                          an artifact_abi.h constant (same
     //                                          as test_hip_from_dll below).
+    //   hipdnn_ep_runtime_note_input_value   — EP hands the host value of a
+    //                                          tiny input it copied from the
+    //                                          host, so the runtime need not
+    //                                          read it back.
     std::vector<std::string> export_symbols = {
         hipdnn::abi::kInferenceInit,
         hipdnn::abi::kInferenceCompute,
@@ -423,6 +427,7 @@ bool CompilerDriver::compileImpl(mlir::ModuleOp module,
         hipdnn::abi::kRuntimeBeginCompute,
         hipdnn::abi::kSetOutputAllocator,
         hipdnn::abi::kRuntimeFlushOpProfile,
+        hipdnn::abi::kRuntimeNoteInputValue,
         "hipdnn_ep_runtime_add_cpu_profile"};
     std::vector<std::string> libraries;
     std::vector<std::string> library_paths;

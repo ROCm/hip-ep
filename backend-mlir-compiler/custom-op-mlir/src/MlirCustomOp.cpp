@@ -6,6 +6,7 @@
 
 // CRITICAL: morphizen.hpp must be included before other morphizen headers
 #include "morphizen/env_config.hpp"
+#include "morphizen/host_scalar_shadow.hpp"
 #include "morphizen/morphizen.hpp"
 #include "morphizen/onnxruntime_api.hpp"
 #include <glog/logging.h>
@@ -777,6 +778,22 @@ void MlirCustomOp::compute_with_output_allocator(
 #endif
 
   auto inputs = marshal_input_tensors(context, input_index_map_);
+  // Device inputs this EP just copied from the host: give the runtime their
+  // host values so it need not read them back.
+  for (const tensor_t &t : inputs.tensors) {
+    if (t.memory_type != TENSOR_MEMORY_GPU || !t.data)
+      continue;
+    int64_t bytes = static_cast<int64_t>(t.element_size);
+    for (size_t d = 0; d < t.rank; ++d)
+      bytes *= t.shape[d];
+    if (bytes <= 0 ||
+        bytes > static_cast<int64_t>(morphizen::host_scalar_shadow::kMaxBytes))
+      continue;
+    unsigned char value[morphizen::host_scalar_shadow::kMaxBytes];
+    if (morphizen::host_scalar_shadow::take(t.data, static_cast<size_t>(bytes),
+                                            value))
+      inference_state_->note_input_value(t.data, value, bytes);
+  }
 #ifdef HIPDNN_EP_LINK_HIP_HOST
   if (perf)
     t_after_in = EpPerfTimer::clock::now();
@@ -801,6 +818,9 @@ void MlirCustomOp::compute_with_output_allocator(
 #endif
 
   int ret = inference_state_->compute(&inputs.span);
+  // A record and the value handed over are only valid for this Compute.
+  morphizen::host_scalar_shadow::clear();
+  inference_state_->note_input_value(nullptr, nullptr, 0);
 
 #ifdef HIPDNN_EP_LINK_HIP_HOST
   if (perf)

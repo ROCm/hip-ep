@@ -366,7 +366,8 @@ struct MatMulNBitsGroup final
 
 /// A group whose activation is the output of a producer that can also write
 /// it quantized (hip.skip_rms_norm's output, hip.hyper_connection_pre_mix's
-/// output, flattened hip.hyper_connection_post_mix_norm's normed) reads that
+/// and hip.hyper_connection_up_pre_mix's output, flattened
+/// hip.hyper_connection_post_mix_norm's normed) reads that
 /// quantized copy instead of quantizing the row itself. The group's
 /// block_size has to be the 32 the producer kernels quantize with.
 struct MatMulNBitsGroupReadsNormQuant final
@@ -408,6 +409,8 @@ struct MatMulNBitsGroupReadsNormQuant final
                  : nullptr;
     if (auto pre = mlir::dyn_cast<mlir::hip::HyperConnectionPreMixOp>(op))
       return pre.getQuantOutputs().empty() && idx == 0 ? op : nullptr;
+    if (auto up = mlir::dyn_cast<mlir::hip::HyperConnectionUpPreMixOp>(op))
+      return up.getQuantOutputs().empty() && idx == 2 ? op : nullptr;
     if (auto post = mlir::dyn_cast<mlir::hip::HyperConnectionPostMixNormOp>(op))
       return post.getQuantOutputs().empty() && post.getFlattened() == 1 &&
                      idx == 1
@@ -438,6 +441,17 @@ struct MatMulNBitsGroupReadsNormQuant final
           pre.getPreMix(), pre.getOutput(), quant, pre.getBranchesAttr(),
           pre.getHiddenAttr(), pre.getFlattenedAttr(), pre.getGateLayoutAttr(),
           pre.getReductionScaleAttr(), pre.getGateSigmoidAttr(), block);
+    if (auto up =
+            mlir::dyn_cast<mlir::hip::HyperConnectionUpPreMixOp>(producer))
+      return mlir::hip::HyperConnectionUpPreMixOp::create(
+          rewriter, loc, resultTypes, up.getCtx(), up.getX(), up.getB(),
+          up.getScales(), up.getZeroPoints(), up.getBias(), up.getStreams(),
+          up.getSiluOut(), up.getGate(), up.getOutput(), quant, up.getKAttr(),
+          up.getNAttr(), up.getBitsAttr(), up.getBlockSizeAttr(),
+          up.getAccuracyLevelAttr(), up.getZpElemSizeAttr(),
+          up.getScaleElemSizeAttr(), up.getSiluAlphaAttr(),
+          up.getSiluScaleAttr(), up.getBranchesAttr(), up.getHiddenAttr(),
+          up.getReductionScaleAttr(), up.getGateSigmoidAttr(), block);
     auto post = mlir::cast<mlir::hip::HyperConnectionPostMixNormOp>(producer);
     return mlir::hip::HyperConnectionPostMixNormOp::create(
         rewriter, loc, resultTypes, post.getCtx(), post.getStreams(),

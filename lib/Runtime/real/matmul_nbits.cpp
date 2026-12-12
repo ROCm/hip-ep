@@ -725,6 +725,16 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
 
   int result = 0;
 
+  // A single row with short K skips the activation quantization below; the
+  // kernel library declines shapes it does not serve.
+  if (M == 1 && batch_count == 1 && bits == 4 && elem_size == 2 &&
+      (!zero_points || (zp_elem_size == 1 && pre_zp_u8)) &&
+      hip_matmul_nbits_m1_smallk(stream, A, B, scales, pre_zp_u8, bias, output,
+                                 N, K, block_size) == 0) {
+    result = 0;
+    goto cleanup;
+  }
+
   // Opt-in W4A8 dp4a fast path for narrow GEMV. Eligibility:
   //   - HIPDNN_EP_MATMUL_DP4A=1
   //   - 1 <= M <= HIPDNN_EP_MATMUL_DP4A_MAX_M && batch_count==1
@@ -873,8 +883,8 @@ cleanup:
 // activation, either all symmetric or all with packed uint8 zero points. A
 // single decode row takes the grouped dp4a kernel, which quantizes the row
 // once and runs every segment in one launch. The 2..8 rows of a speculative
-// verify call do the same for a concat group (hip_matmul_nbits_dp4a_group_rows,
-// up to hipdnn_ep_matmul_group_max_m rows). Anything else runs each segment
+// verify call do the same (hip_matmul_nbits_dp4a_group_rows, up to
+// hipdnn_ep_matmul_group_max_m rows). Anything else runs each segment
 // through the ordinary MatMulNBits path, so prefill keeps the kernels it had
 // before the grouping.
 int wrap_matmul_nbits_group(
@@ -941,10 +951,9 @@ int wrap_matmul_nbits_group(
       block_size >= 32 && (block_size & (block_size - 1)) == 0 &&
       (K % block_size == 0) && elem_size == 2 && scale_elem_size == 2;
   const bool grouped_kernel = dp4a_shape && M == 1;
-  // The rows of a verify call. The producer's int8 copy (a_quant) holds one
-  // row only, so the rows are quantized here.
+  // The rows of a verify call.
   const bool rows_kernel =
-      dp4a_shape && !silu && M >= 2 && M <= hipdnn_ep_matmul_group_max_m() &&
+      dp4a_shape && M >= 2 && M <= hipdnn_ep_matmul_group_max_m() &&
       M <= hipdnn_ep_matmul_dp4a_max_m() &&
       hip_matmul_nbits_dp4a_group_rows_supported(M, K, block_size);
   if ((grouped_kernel || rows_kernel) && has_zp) {
@@ -990,6 +999,17 @@ int wrap_matmul_nbits_group(
       }
     }
   }
+  if (rows_kernel && zp_ready && a_quant && a_scale &&
+      hip_norm_quant_supported(M, K, block_size)) {
+    int rc = hip_matmul_nbits_dp4a_group_rows(
+        stream, A, M, static_cast<int>(nseg), Bs, Ss, has_zp ? zp_u8 : nullptr,
+        Os, Ns, K, block_size, static_cast<int>(epilogue), /*quantize_a=*/0,
+        const_cast<void *>(a_quant), const_cast<void *>(a_scale));
+    if (rc == 0)
+      return 0;
+    RUNTIME_DEBUG_LOG(
+        "[REAL] matmul_nbits_group dp4a rows rc=%d, quantizing here\n", rc);
+  }
   if (rows_kernel && zp_ready) {
     // Same scratch layout as run_matmul_nbits: a_qb at offset 0 (M*K bytes),
     // a_scale after a 64-byte-rounded gap.
@@ -1004,7 +1024,8 @@ int wrap_matmul_nbits_group(
       if (base) {
         int rc = hip_matmul_nbits_dp4a_group_rows(
             stream, A, M, static_cast<int>(nseg), Bs, Ss,
-            has_zp ? zp_u8 : nullptr, Os, Ns, K, block_size, base,
+            has_zp ? zp_u8 : nullptr, Os, Ns, K, block_size,
+            static_cast<int>(epilogue), /*quantize_a=*/1, base,
             base + scale_off);
         if (rc == 0)
           return 0;

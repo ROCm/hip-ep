@@ -12,26 +12,24 @@
 #include <cstdio>
 #include <string>
 
-int wrap_gated_delta_net(RuntimeState *state, const void *qkv,
-                         const float *decay, const float *beta,
-                         const void *cumulative_sequence_length,
-                         const float *initial_state, const float *a_log,
-                         const float *dt_bias, void *output, float *final_state,
-                         int64_t total_tokens, int64_t batch,
-                         int64_t num_heads_qk, int64_t num_heads_v,
-                         int64_t head_size_qk, int64_t head_size_v, float scale,
-                         int64_t element_size_bytes) {
+int wrap_gated_delta_net(
+    RuntimeState *state, const void *qkv, const void *decay, const void *beta,
+    const void *cumulative_sequence_length, const float *initial_state,
+    const float *a_log, const float *dt_bias, void *output, float *final_state,
+    int64_t total_tokens, int64_t batch, int64_t num_heads_qk,
+    int64_t num_heads_v, int64_t head_size_qk, int64_t head_size_v, float scale,
+    int64_t element_size_bytes, int64_t gate_element_size_bytes) {
   if (!state || !qkv || !decay || !beta || !initial_state || !a_log ||
       !dt_bias || !output || !final_state) {
     fprintf(stderr, "error: wrap_gated_delta_net: null required argument\n");
     return -1;
   }
-  if (element_size_bytes != 2 && element_size_bytes != 4) {
-    fprintf(
-        stderr,
-        "error: wrap_gated_delta_net: unsupported element_size %lld (expect 2 "
-        "for fp16 or 4 for fp32)\n",
-        (long long)element_size_bytes);
+  if ((element_size_bytes != 2 && element_size_bytes != 4) ||
+      (gate_element_size_bytes != 2 && gate_element_size_bytes != 4)) {
+    fprintf(stderr,
+            "error: wrap_gated_delta_net: unsupported element_size %lld / gate "
+            "element_size %lld (expect 2 for fp16 or 4 for fp32)\n",
+            (long long)element_size_bytes, (long long)gate_element_size_bytes);
     return -1;
   }
   if (batch < 1 || total_tokens < 1 || head_size_qk < 1) {
@@ -75,7 +73,8 @@ int wrap_gated_delta_net(RuntimeState *state, const void *qkv,
       stream, qkv, decay, beta, cumulative_sequence_length, initial_state,
       a_log, dt_bias, output, final_state, total_tokens, batch, num_heads_qk,
       num_heads_v, head_size_qk, head_size_v, scale,
-      static_cast<int>(element_size_bytes));
+      static_cast<int>(element_size_bytes),
+      static_cast<int>(gate_element_size_bytes));
   if (rc != 0) {
     fprintf(stderr,
             "error: wrap_gated_delta_net: hip_gated_delta_net failed (%d)\n",

@@ -483,6 +483,13 @@ int hipdnn_ep_state_read_and_clear_error_flag(RuntimeState *state);
 // hipdnn_ep_runtime_begin_compute" -- greppable across logs and code.
 void hipdnn_ep_runtime_begin_compute(RuntimeState *state);
 
+// Host value of a tiny device input of the current Compute (the EP copied it
+// from the host). Called after hipdnn_ep_runtime_begin_compute; an int32 is
+// taken as the past_sequence_length read by the sparse-attention ops, so they
+// need no read-back. Optional: absent on older model.dlls.
+void hipdnn_ep_runtime_note_input_value(RuntimeState *state, const void *ptr,
+                                        const void *value, int64_t bytes);
+
 // Resolve and print the per-op profile table (HIPDNN_EP_PERF).
 //
 // Contract: the EP must invoke this AFTER the Compute() wall-clock window
@@ -1765,6 +1772,19 @@ int wrap_hyper_connection_pre_mix(
     int64_t stream_num_elements, int64_t branches, int64_t hidden,
     int64_t feature_gate, int64_t gate_sigmoid, int64_t element_size_bytes,
     float reduction_scale, void *a_quant, void *a_scale);
+// hip.hyper_connection_up_pre_mix (fp16): wrap_swish into silu_out,
+// wrap_matmul_nbits into gate, then wrap_hyper_connection_pre_mix with a
+// feature gate. Up to 4 rows with symmetric int4 weights run as one kernel
+// and leave silu_out and gate unwritten. data_type is wrap_swish's.
+int wrap_hyper_connection_up_pre_mix(
+    RuntimeState *state, int op_state_slot, void *x, void *weights,
+    void *scales, void *zero_points, void *bias, void *streams, void *silu_out,
+    void *gate, void *output, void *a_quant, void *a_scale, int64_t M,
+    int64_t batch_count, int64_t K, int64_t N, int64_t bits, int64_t block_size,
+    int64_t zp_elem_size, int64_t scale_elem_size, int64_t data_type,
+    double silu_alpha, double silu_scale, int64_t stream_num_elements,
+    int64_t branches, int64_t hidden, int64_t gate_sigmoid,
+    float reduction_scale);
 
 // com.microsoft HyperConnectionPostMix. stream_mix may be null (identity).
 int wrap_hyper_connection_post_mix(RuntimeState *state, void *streams,
@@ -2166,16 +2186,15 @@ int wrap_linear_attention(
 // scale == 0 means 1 / sqrt(head_size_qk). qkv, decay, beta and output are
 // packed over total_tokens. With cumulative_sequence_length, request b owns
 // tokens [cu[b], cu[b+1]) and its own state slice; without it every request has
-// total_tokens / batch tokens.
-int wrap_gated_delta_net(RuntimeState *state, const void *qkv,
-                         const float *decay, const float *beta,
-                         const void *cumulative_sequence_length,
-                         const float *initial_state, const float *a_log,
-                         const float *dt_bias, void *output, float *final_state,
-                         int64_t total_tokens, int64_t batch,
-                         int64_t num_heads_qk, int64_t num_heads_v,
-                         int64_t head_size_qk, int64_t head_size_v, float scale,
-                         int64_t element_size_bytes);
+// total_tokens / batch tokens. decay and beta are fp32 or both fp16
+// (gate_element_size_bytes).
+int wrap_gated_delta_net(
+    RuntimeState *state, const void *qkv, const void *decay, const void *beta,
+    const void *cumulative_sequence_length, const float *initial_state,
+    const float *a_log, const float *dt_bias, void *output, float *final_state,
+    int64_t total_tokens, int64_t batch, int64_t num_heads_qk,
+    int64_t num_heads_v, int64_t head_size_qk, int64_t head_size_v, float scale,
+    int64_t element_size_bytes, int64_t gate_element_size_bytes);
 
 //===----------------------------------------------------------------------===//
 // K-quant projections and token-major GQA (hip.quantize_q8_1,
@@ -2492,6 +2511,14 @@ int wrap_cumsum(RuntimeState *state, void *x, void *axis, void *y,
                 const int64_t *data_shape, int64_t data_rank,
                 int64_t num_elements, int64_t data_type, int64_t axis_dtype,
                 int64_t exclusive, int64_t reverse);
+
+// wrap_cumsum for an axis the compiler folded from a constant (hip.cumsum
+// static_axis): `axis` is the value itself, in [-data_rank, data_rank), so
+// no device scalar is read.
+int wrap_cumsum_static_axis(RuntimeState *state, void *x, void *y,
+                            const int64_t *data_shape, int64_t data_rank,
+                            int64_t num_elements, int64_t data_type,
+                            int64_t axis, int64_t exclusive, int64_t reverse);
 
 // Pad operation wrapper (constant / reflect / edge / wrap modes).
 // pads:           int64 1-D tensor [2 * num_axes]

@@ -26,6 +26,7 @@
 #include "runtime_types.h"
 
 #include <cstdio>
+#include <cstdlib>
 
 int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
                   int64_t input_num_elements, int64_t scale_num_elements,
@@ -283,6 +284,63 @@ int wrap_hyper_connection_pre_mix(
       hipdnn_ep_state_get_stream(state), streams, pre_mix, output, rows,
       branches, hidden, static_cast<int>(feature_gate),
       static_cast<int>(gate_sigmoid), reduction_scale, hip_dtype);
+}
+
+int wrap_hyper_connection_up_pre_mix(
+    RuntimeState *state, int op_state_slot, void *x, void *weights,
+    void *scales, void *zero_points, void *bias, void *streams, void *silu_out,
+    void *gate, void *output, void *a_quant, void *a_scale, int64_t M,
+    int64_t batch_count, int64_t K, int64_t N, int64_t bits, int64_t block_size,
+    int64_t zp_elem_size, int64_t scale_elem_size, int64_t data_type,
+    double silu_alpha, double silu_scale, int64_t stream_num_elements,
+    int64_t branches, int64_t hidden, int64_t gate_sigmoid,
+    float reduction_scale) {
+  if (!state || !x || !weights || !scales || !streams || !silu_out || !gate ||
+      !output) {
+    fprintf(stderr,
+            "error: Invalid arguments to wrap_hyper_connection_up_pre_mix\n");
+    return -1;
+  }
+  // The fused kernel takes a decode row and the rows of a verify call.
+  // HIPDNN_EP_HC_UP_PRE_MIX=0 runs the three unfused ops at every row count,
+  // =1 fuses a single row only.
+  static const int64_t fused_max_rows = [] {
+    const char *v = std::getenv("HIPDNN_EP_HC_UP_PRE_MIX");
+    return v && v[0] == '0' ? int64_t{0} : v && v[0] == '1' ? int64_t{1} : 4;
+  }();
+  const int64_t rows = M * batch_count;
+  if (rows >= 1 && rows <= fused_max_rows && bits == 4 && !zero_points &&
+      scale_elem_size == 2 && N == branches * hidden &&
+      stream_num_elements == rows * N) {
+    OP_PROFILE(
+        "hyper_connection",
+        [&] {
+          char b[64];
+          snprintf(b, sizeof(b), "up_pre %lldx%lld,k=%lld", (long long)branches,
+                   (long long)hidden, (long long)K);
+          return std::string(b);
+        },
+        state);
+    void *q = hip_norm_quant_supported(rows, hidden, 32) ? a_quant : nullptr;
+    if (hip_hyper_connection_up_pre_mix(
+            hipdnn_ep_state_get_stream(state), x, weights, scales, bias,
+            streams, output, q, q ? a_scale : nullptr, rows, K, branches,
+            hidden, block_size, silu_alpha, silu_scale,
+            static_cast<int>(gate_sigmoid), reduction_scale) == 0)
+      return 0;
+  }
+  if (wrap_swish(state, x, silu_out, M * batch_count * K, data_type, silu_alpha,
+                 silu_scale) != 0)
+    return -1;
+  if (wrap_matmul_nbits(state, op_state_slot, silu_out, weights, scales,
+                        zero_points, /*g_idx=*/nullptr, bias, gate, M, N, K,
+                        batch_count, bits, block_size, /*elem_size=*/2,
+                        zp_elem_size, scale_elem_size) != 0)
+    return -1;
+  return wrap_hyper_connection_pre_mix(
+      state, streams, gate, output, stream_num_elements, branches, hidden,
+      /*feature_gate=*/1, gate_sigmoid, /*element_size_bytes=*/2,
+      reduction_scale, a_quant, a_scale);
 }
 
 int wrap_hyper_connection_post_mix(RuntimeState *state, void *streams,

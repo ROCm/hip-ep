@@ -11,6 +11,7 @@
 #include "./morphizen-hip-gpu-allocator.hpp"
 
 #include "./ort-api-version.hpp"
+#include "morphizen/host_scalar_shadow.hpp"
 #include <glog/logging.h>
 #include <hip/hip_runtime.h>
 
@@ -549,6 +550,7 @@ OrtStatus *HipDataTransferImpl::CopyTensorsImpl(OrtDataTransferImpl *this_ptr,
 
     if (dst_is_gpu_default) {
       if (src_is_gpu_default) {
+        morphizen::host_scalar_shadow::forget(dst_data, bytes);
         if (dst_data != src_data) {
           if (hip_stream) {
             err = hipMemcpyAsync(dst_data, src_data, bytes,
@@ -561,6 +563,7 @@ OrtStatus *HipDataTransferImpl::CopyTensorsImpl(OrtDataTransferImpl *this_ptr,
         }
       } else {
         // CPU (pinned or pageable) -> GPU
+        morphizen::host_scalar_shadow::record(dst_data, src_data, bytes);
         if (hip_stream) {
           err = hipMemcpyAsync(dst_data, src_data, bytes, hipMemcpyHostToDevice,
                                hip_stream);

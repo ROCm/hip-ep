@@ -4,10 +4,25 @@
  */
 
 #include "OnnxToHipUtils.h"
+#include "ReadbackScalar.h"
 
 namespace mlir {
 namespace hip {
 namespace {
+
+/// Value of a single-element integer constant (an inline hip.constant
+/// carrier, arith.constant or onnx.Constant), or nullopt.
+std::optional<int64_t> constantScalarInt(mlir::Value v) {
+  mlir::DenseElementsAttr dense = getConstantDense(v);
+  if (!dense)
+    if (auto carrier = v.getDefiningOp<mlir::hip::ConstantOp>())
+      dense = mlir::dyn_cast_or_null<mlir::DenseElementsAttr>(
+          carrier.getValueAttr());
+  if (!dense || dense.getNumElements() != 1 ||
+      !mlir::isa<mlir::IntegerType>(dense.getElementType()))
+    return std::nullopt;
+  return (*dense.getValues<llvm::APInt>().begin()).getSExtValue();
+}
 
 /// onnx.CumSum -> hip.cumsum
 struct CumSumToHip : public mlir::RewritePattern {
@@ -38,10 +53,15 @@ struct CumSumToHip : public mlir::RewritePattern {
     if (auto attr = op->getAttrOfType<mlir::IntegerAttr>("reverse"))
       reverse = attr.getValue().getSExtValue();
 
-    auto hipOp =
-        mlir::hip::CumSumOp::create(rewriter, loc, context, x, axis, init,
-                                    rewriter.getI64IntegerAttr(exclusive),
-                                    rewriter.getI64IntegerAttr(reverse));
+    // A constant axis spares the runtime a synchronizing D2H read per call.
+    mlir::IntegerAttr staticAxis;
+    if (std::optional<int64_t> value = constantScalarInt(axis))
+      staticAxis = rewriter.getI64IntegerAttr(*value);
+
+    auto hipOp = mlir::hip::CumSumOp::create(
+        rewriter, loc, context, x, axis, init,
+        rewriter.getI64IntegerAttr(exclusive),
+        rewriter.getI64IntegerAttr(reverse), staticAxis);
     rewriter.replaceOp(op, hipOp->getResult(0));
     return mlir::success();
   }

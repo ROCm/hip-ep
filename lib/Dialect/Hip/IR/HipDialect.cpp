@@ -2104,6 +2104,63 @@ LogicalResult HyperConnectionPreMixOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
+// HyperConnectionUpPreMixOp: ins(x, B, scales, [zero_points], [bias], streams)
+//                            outs(silu_out, gate, output, [quant_outputs])
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange HyperConnectionUpPreMixOp::getDpsInitsMutable() {
+  // silu_out, gate, output and quant_outputs are adjacent; together they are
+  // the inits.
+  return MutableOperandRange(getOperation(),
+                             getSiluOutMutable().getOperandNumber(),
+                             3 + getQuantOutputs().size());
+}
+
+void HyperConnectionUpPreMixOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult HyperConnectionUpPreMixOp::verify() {
+  if (failed(verifyQuantOutputs(*this, getOutput())))
+    return failure();
+  SmallVector<Value> dataOperands{getX(), getB(), getScales()};
+  if (Value zp = getZeroPoints())
+    dataOperands.push_back(zp);
+  if (Value bias = getBias())
+    dataOperands.push_back(bias);
+  llvm::append_range(dataOperands, ValueRange{getStreams(), getSiluOut(),
+                                              getGate(), getOutput()});
+  llvm::append_range(dataOperands, getQuantOutputs());
+  if (failed(verifyDpsComputeOp(*this, dataOperands,
+                                /*numInits=*/3 + getQuantOutputs().size())))
+    return failure();
+
+  int64_t k = getK(), n = getN(), branches = getBranches(),
+          hidden = getHidden();
+  if (k <= 0 || branches <= 0 || hidden <= 0 || n != branches * hidden)
+    return emitOpError("expected positive K, branches and hidden with "
+                       "N == branches * hidden");
+  if (getGateSigmoid() != 0 && getGateSigmoid() != 1)
+    return emitOpError("gate_sigmoid must be 0 or 1");
+  auto lastDimIs = [](Value v, int64_t expected) {
+    auto type = cast<ShapedType>(v.getType());
+    if (!type.hasRank() || type.getRank() < 1 || !type.getElementType().isF16())
+      return false;
+    int64_t d = type.getDimSize(type.getRank() - 1);
+    return ShapedType::isDynamic(d) || d == expected;
+  };
+  if (!lastDimIs(getX(), k) || !lastDimIs(getSiluOut(), k))
+    return emitOpError("x and silu_out must be f16 ending in K");
+  if (!lastDimIs(getGate(), n) || !lastDimIs(getStreams(), n))
+    return emitOpError("gate and streams must be f16 ending in N");
+  if (!lastDimIs(getOutput(), hidden))
+    return emitOpError("output must be f16 ending in hidden");
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // HyperConnectionPostMixOp: ins(streams, block_output, post_mix, [stream_mix])
 //                           outs(output)
 //===----------------------------------------------------------------------===//
@@ -4214,10 +4271,14 @@ LogicalResult GatedDeltaNetOp::verify() {
   gateShape.append({seq, numHeadsV});
   outputShape.append({seq, numHeadsV, headSizeV});
 
+  Type gateElem = cast<ShapedType>(getDecay().getType()).getElementType();
+  if (!gateElem.isF16() && !gateElem.isF32()) {
+    return emitOpError("decay must be f16 or f32, got ") << gateElem;
+  }
   if (failed(check(getInitialState(), "initial_state", f32,
                    {batch, numHeadsV, headSizeV, headSizeQk})) ||
-      failed(check(getDecay(), "decay", f32, gateShape)) ||
-      failed(check(getBeta(), "beta", f32, gateShape)) ||
+      failed(check(getDecay(), "decay", gateElem, gateShape)) ||
+      failed(check(getBeta(), "beta", gateElem, gateShape)) ||
       failed(check(getALog(), "a_log", f32, {numHeadsV})) ||
       failed(check(getDtBias(), "dt_bias", f32, {numHeadsV})) ||
       failed(check(getOutput(), "output", elem, outputShape)) ||
