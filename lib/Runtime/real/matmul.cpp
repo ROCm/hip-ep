@@ -542,7 +542,27 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
 
   MatmulCacheKey key{M,      N,     K, batch_count, elem_size, b_batch_stride,
                      transA, transB};
-  MatmulCacheEntry *cached = queryOrCreateMatmul(*ms->table, handle, key);
+  MatmulCacheEntry *cached = nullptr;
+  // One-row batches against a shared, untransposed B ([batch, 1, K] @ [K, N])
+  // are the dense [batch, K] @ [K, N]: A's batch stride is K and the output's
+  // is N, so batch b is row b of both. Run them as one M = batch GEMM. On
+  // gfx1151 a MiniCPM-V decode step (lm_head N=248094 K=1024) goes from 24.8
+  // to 17.9 ms at 4 rows and from 42.0 to 26.1 ms at 8. The batched call stays
+  // for the dense shapes hipBLASLt has no algorithm for.
+  if (M == 1 && batch_count > 1 && b_batch_stride == 0 && !transA && !transB &&
+      hipdnn_ep_matmul_fold_batch_rows_enabled()) {
+    MatmulCacheKey dense = key;
+    dense.M = batch_count;
+    dense.batch_count = 1;
+    MatmulCacheEntry *folded = queryOrCreateMatmul(*ms->table, handle, dense);
+    if (folded && !folded->use_default_algo) {
+      key = dense;
+      cached = folded;
+      OP_ROCTX_MARK("hip_ep.op.matmul.batch_rows_folded");
+    }
+  }
+  if (!cached)
+    cached = queryOrCreateMatmul(*ms->table, handle, key);
   if (!cached) {
     fprintf(stderr,
             "error: wrap_hipblasLtMatmul: failed to create/find cached "
