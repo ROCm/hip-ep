@@ -71,6 +71,26 @@ Value f32Constant(FloatAttr value, ConversionPatternRewriter &rewriter,
 
 /// Calls `name`, which takes the runtime state, `pointers` operands' data and
 /// then `scalars`; a failure leaves the graph when the module asks for it.
+/// The bytes of `rows` rows of K values in `format`.
+int64_t packedRowBytes(StringRef format, int64_t k, int64_t rows) {
+  return *kquant::getPackedBytes(*kquant::parseFormat(format), rows, k);
+}
+
+/// The first byte of the packed weights' row `rowOffset` (a part's rows of a
+/// fused projection's weight).
+Value packedWeightPointer(Value descriptor, StringRef format, int64_t k,
+                          int64_t rowOffset,
+                          ConversionPatternRewriter &rewriter, Location loc) {
+  Value pointer = extractContiguousMemRefPtr(descriptor, rewriter, loc);
+  if (rowOffset == 0)
+    return pointer;
+  return LLVM::GEPOp::create(
+      rewriter, loc, pointer.getType(), rewriter.getI8Type(), pointer,
+      ArrayRef<LLVM::GEPArg>{packedRowBytes(format, k, rowOffset)});
+}
+
+/// Calls `name`(ctx, pointers..., scalars...): memref descriptors pass their
+/// first element, pointers themselves.
 LogicalResult callWrapper(Operation *op, StringRef name, Value ctx,
                           ValueRange pointers, ValueRange scalars,
                           ConversionPatternRewriter &rewriter) {
@@ -80,7 +100,10 @@ LogicalResult callWrapper(Operation *op, StringRef name, Value ctx,
   SmallVector<Value> arguments = {ctx};
   SmallVector<Type> parameterTypes = {ptrType};
   for (Value pointer : pointers) {
-    arguments.push_back(extractContiguousMemRefPtr(pointer, rewriter, loc));
+    arguments.push_back(
+        isa<LLVM::LLVMPointerType>(pointer.getType())
+            ? pointer
+            : extractContiguousMemRefPtr(pointer, rewriter, loc));
     parameterTypes.push_back(ptrType);
   }
   for (Value scalar : scalars) {
@@ -178,13 +201,16 @@ struct KQuantMatmulQ8_1OpLowering
     auto [rows, batch] =
         getRowsAndBatch(cast<MemRefType>(op.getQuantizedActivation().getType()),
                         adaptor.getQuantizedActivation(), rewriter, loc);
-    return callWrapper(op, kWrapKQuantMatmulQ8_1, adaptor.getCtx(),
-                       {adaptor.getQuantizedActivation(),
-                        adaptor.getPackedWeights(), adaptor.getOutput()},
-                       {rows, createI64(rewriter, loc, op.getN()),
-                        createI64(rewriter, loc, op.getK()), batch,
-                        createFormatId(rewriter, loc, op.getFormat())},
-                       rewriter);
+    return callWrapper(
+        op, kWrapKQuantMatmulQ8_1, adaptor.getCtx(),
+        {adaptor.getQuantizedActivation(),
+         packedWeightPointer(adaptor.getPackedWeights(), op.getFormat(),
+                             op.getK(), op.getRowOffset(), rewriter, loc),
+         adaptor.getOutput()},
+        {rows, createI64(rewriter, loc, op.getN()),
+         createI64(rewriter, loc, op.getK()), batch,
+         createFormatId(rewriter, loc, op.getFormat())},
+        rewriter);
   }
 };
 
@@ -203,22 +229,28 @@ struct KQuantSwigluQ8_1OpLowering
         getDimensions(cast<MemRefType>(op.getOutput().getType()),
                       adaptor.getOutput(), rewriter, loc);
     SmallVector<Value> scalars(q8Dimensions.begin(), q8Dimensions.begin() + 3);
+    // The bytes each projection reads: its rows of its weight.
     scalars.push_back(
-        getMemRefDimSize(cast<MemRefType>(op.getGateWeights().getType()), 0,
-                         adaptor.getGateWeights(), rewriter, loc));
-    scalars.push_back(
-        getMemRefDimSize(cast<MemRefType>(op.getUpWeights().getType()), 0,
-                         adaptor.getUpWeights(), rewriter, loc));
+        createI64(rewriter, loc,
+                  packedRowBytes(op.getGateFormat(), op.getK(), op.getN())));
+    scalars.push_back(createI64(
+        rewriter, loc, packedRowBytes(op.getUpFormat(), op.getK(), op.getN())));
     scalars.append(outputDimensions.begin(), outputDimensions.begin() + 3);
     scalars.push_back(createI64(rewriter, loc, op.getK()));
     scalars.push_back(createI64(rewriter, loc, op.getN()));
     scalars.push_back(createFormatId(rewriter, loc, op.getGateFormat()));
     scalars.push_back(createFormatId(rewriter, loc, op.getUpFormat()));
-    return callWrapper(op, kWrapKQuantSwigluQ8_1, adaptor.getCtx(),
-                       {adaptor.getQuantizedActivation(),
-                        adaptor.getGateWeights(), adaptor.getUpWeights(),
-                        adaptor.getOutput()},
-                       scalars, rewriter);
+    scalars.push_back(createI64(
+        rewriter, loc, *kquant::getGluActivationId(op.getActivation())));
+    return callWrapper(
+        op, kWrapKQuantSwigluQ8_1, adaptor.getCtx(),
+        {adaptor.getQuantizedActivation(),
+         packedWeightPointer(adaptor.getGateWeights(), op.getGateFormat(),
+                             op.getK(), op.getGateRowOffset(), rewriter, loc),
+         packedWeightPointer(adaptor.getUpWeights(), op.getUpFormat(),
+                             op.getK(), op.getUpRowOffset(), rewriter, loc),
+         adaptor.getOutput()},
+        scalars, rewriter);
   }
 };
 

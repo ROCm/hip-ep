@@ -6,6 +6,9 @@
 // RUN: hip-mlir-opt %t/packed-swiglu.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=PACKED-SWIGLU
 // RUN: hip-mlir-opt %t/packed-swiglu-q8.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=SWIGLU-Q8
 // RUN: hip-mlir-opt %t/packed-swiglu-mixed.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=SWIGLU-MIXED
+// RUN: hip-mlir-opt %t/packed-geglu.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=GEGLU
+// RUN: hip-mlir-opt %t/fused-projections.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=PARTS
+// RUN: hip-mlir-opt %t/scaled-slices.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=SCALED-SLICES
 // RUN: hip-mlir-opt %t/flash.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FLASH
 // RUN: hip-mlir-opt %t/flash-sinks.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FLASH-SINKS
 // RUN: hip-mlir-opt %t/flash-cache-update.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FLASH-UPDATE
@@ -134,6 +137,128 @@ func.func @packed_swiglu_mixed(
 }
 
 
+// GEGLU, the gate's tanh GELU times up, fuses as SwiGLU does; the exact GELU
+// has no fused kernel.
+// GEGLU-LABEL: func.func @packed_geglu(
+// GEGLU: hip.kquant_swiglu_q8_1
+// GEGLU-SAME: activation = "gelu_tanh"
+// GEGLU-NOT: hip.gelu
+// GEGLU-NOT: hip.mul
+// GEGLU-LABEL: func.func @packed_geglu_erf(
+// GEGLU-NOT: hip.kquant_swiglu_q8_1
+// GEGLU: hip.gelu
+// GEGLU: hip.mul
+
+//--- packed-geglu.mlir
+
+
+func.func @packed_geglu(
+    %ctx: !hip.context, %q8: tensor<1x1x1x576xui8>,
+    %gate_weight: tensor<864xui8>, %up_weight: tensor<1260xui8>,
+    %gate_init: tensor<1x1x1x3xf32>, %up_init: tensor<1x1x1x3xf32>,
+    %gelu_init: tensor<1x1x1x3xf32>,
+    %output_init: tensor<1x1x1x3xf32>) -> tensor<1x1x1x3xf32> {
+  %gate = hip.kquant_matmul_q8_1(%ctx)
+    ins(%q8, %gate_weight : tensor<1x1x1x576xui8>, tensor<864xui8>)
+    outs(%gate_init : tensor<1x1x1x3xf32>)
+    {K = 512 : i64, N = 3 : i64, format = "q4_k"}
+      : tensor<1x1x1x3xf32>
+  %up = hip.kquant_matmul_q8_1(%ctx)
+    ins(%q8, %up_weight : tensor<1x1x1x576xui8>, tensor<1260xui8>)
+    outs(%up_init : tensor<1x1x1x3xf32>)
+    {K = 512 : i64, N = 3 : i64, format = "q6_k"}
+      : tensor<1x1x1x3xf32>
+  %activated = hip.gelu(%ctx) ins(%gate : tensor<1x1x1x3xf32>)
+    outs(%gelu_init : tensor<1x1x1x3xf32>) {approximate = "tanh"}
+      : tensor<1x1x1x3xf32>
+  %result = hip.mul(%ctx)
+    ins(%activated, %up : tensor<1x1x1x3xf32>, tensor<1x1x1x3xf32>)
+    outs(%output_init : tensor<1x1x1x3xf32>) -> tensor<1x1x1x3xf32>
+  return %result : tensor<1x1x1x3xf32>
+}
+
+func.func @packed_geglu_erf(
+    %ctx: !hip.context, %q8: tensor<1x1x1x576xui8>,
+    %gate_weight: tensor<864xui8>, %up_weight: tensor<864xui8>,
+    %gate_init: tensor<1x1x1x3xf32>, %up_init: tensor<1x1x1x3xf32>,
+    %gelu_init: tensor<1x1x1x3xf32>,
+    %output_init: tensor<1x1x1x3xf32>) -> tensor<1x1x1x3xf32> {
+  %gate = hip.kquant_matmul_q8_1(%ctx)
+    ins(%q8, %gate_weight : tensor<1x1x1x576xui8>, tensor<864xui8>)
+    outs(%gate_init : tensor<1x1x1x3xf32>)
+    {K = 512 : i64, N = 3 : i64, format = "q4_k"}
+      : tensor<1x1x1x3xf32>
+  %up = hip.kquant_matmul_q8_1(%ctx)
+    ins(%q8, %up_weight : tensor<1x1x1x576xui8>, tensor<864xui8>)
+    outs(%up_init : tensor<1x1x1x3xf32>)
+    {K = 512 : i64, N = 3 : i64, format = "q4_k"}
+      : tensor<1x1x1x3xf32>
+  %activated = hip.gelu(%ctx) ins(%gate : tensor<1x1x1x3xf32>)
+    outs(%gelu_init : tensor<1x1x1x3xf32>)
+      : tensor<1x1x1x3xf32>
+  %result = hip.mul(%ctx)
+    ins(%activated, %up : tensor<1x1x1x3xf32>, tensor<1x1x1x3xf32>)
+    outs(%output_init : tensor<1x1x1x3xf32>) -> tensor<1x1x1x3xf32>
+  return %result : tensor<1x1x1x3xf32>
+}
+
+// A projection read in column ranges (a fused gate-up or QKV weight) is a
+// projection of each range's rows of the weight, read in place: the halves
+// of a gate-up product then fuse with their SwiGLU, and the F32 activation is
+// put in Q8_1 once for the parts.
+// PARTS-LABEL: func.func @gate_up(
+// PARTS: hip.quantize_q8_1
+// PARTS: hip.kquant_swiglu_q8_1
+// PARTS-SAME: up_row_offset = 3
+// PARTS-NOT: hip.kquant_matmul
+// PARTS-NOT: tensor.extract_slice
+// PARTS-NOT: hip.swiglu
+// PARTS-LABEL: func.func @qkv(
+// PARTS: hip.kquant_matmul_q8_1
+// PARTS-SAME: N = 2 : i64
+// PARTS-NOT: row_offset
+// PARTS: %[[K:.*]] = hip.kquant_matmul_q8_1
+// PARTS-SAME: N = 1 : i64
+// PARTS-SAME: row_offset = 2 : i64
+// PARTS: tensor.collapse_shape %[[K]]
+// PARTS-NOT: tensor.extract_slice
+
+//--- fused-projections.mlir
+
+
+func.func @gate_up(
+    %ctx: !hip.context, %x: tensor<1x1x1x512xf32>, %weight: tensor<1728xui8>,
+    %init: tensor<1x1x1x6xf32>, %output_init: tensor<1x1x1x3xf32>)
+    -> tensor<1x1x1x3xf32> {
+  %product = hip.kquant_matmul(%ctx)
+    ins(%x, %weight : tensor<1x1x1x512xf32>, tensor<1728xui8>)
+    outs(%init : tensor<1x1x1x6xf32>)
+    {K = 512 : i64, N = 6 : i64, format = "q4_k"} : tensor<1x1x1x6xf32>
+  %gate = tensor.extract_slice %product[0, 0, 0, 0] [1, 1, 1, 3] [1, 1, 1, 1]
+      : tensor<1x1x1x6xf32> to tensor<1x1x1x3xf32>
+  %up = tensor.extract_slice %product[0, 0, 0, 3] [1, 1, 1, 3] [1, 1, 1, 1]
+      : tensor<1x1x1x6xf32> to tensor<1x1x1x3xf32>
+  %result = hip.swiglu(%ctx)
+    ins(%gate, %up : tensor<1x1x1x3xf32>, tensor<1x1x1x3xf32>)
+    outs(%output_init : tensor<1x1x1x3xf32>) : tensor<1x1x1x3xf32>
+  return %result : tensor<1x1x1x3xf32>
+}
+
+func.func @qkv(
+    %ctx: !hip.context, %q8: tensor<1x1x4x576xui8>, %weight: tensor<1728xui8>,
+    %init: tensor<1x1x4x6xf32>)
+    -> (tensor<1x1x4x2xf32>, tensor<4x1xf32>) {
+  %product = hip.kquant_matmul_q8_1(%ctx)
+    ins(%q8, %weight : tensor<1x1x4x576xui8>, tensor<1728xui8>)
+    outs(%init : tensor<1x1x4x6xf32>)
+    {K = 512 : i64, N = 6 : i64, format = "q4_k"} : tensor<1x1x4x6xf32>
+  %q = tensor.extract_slice %product[0, 0, 0, 0] [1, 1, 4, 2] [1, 1, 1, 1]
+      : tensor<1x1x4x6xf32> to tensor<1x1x4x2xf32>
+  %k = tensor.extract_slice %product[0, 0, 0, 2] [1, 1, 4, 1] [1, 1, 1, 1]
+      : tensor<1x1x4x6xf32> to tensor<4x1xf32>
+  return %q, %k : tensor<1x1x4x2xf32>, tensor<4x1xf32>
+}
+
 // FLASH-LABEL: func.func @flash(
 // FLASH: hip.token_major_gqa
 // FLASH-NOT: hip.transpose
@@ -247,4 +372,37 @@ func.func @flash_cache_update(
      tensor<1x2x16x64xf16>, tensor<1x1x3x16xf16>)
       -> tensor<1x3x4x64xf32>
   return %result : tensor<1x3x4x64xf32>
+}
+
+// A product scaled by a constant and read in column ranges (a hyper-
+// connection's down-and-inject projection): each range scaled is the range of
+// the product, scaled; the product is then read only in ranges, which become
+// projections of the weight's rows, read in place.
+// SCALED-SLICES-LABEL: func.func @scaled_slices(
+// SCALED-SLICES: %[[LO:.*]] = hip.kquant_matmul_q8_1
+// SCALED-SLICES-SAME: N = 32 : i64
+// SCALED-SLICES-NOT: row_offset
+// SCALED-SLICES: %[[SCALED:.*]] = hip.mul(%{{.*}}) ins(%[[LO]], %{{.*}} : tensor<1x1x4x32xf32>, tensor<1x1x1x1xf32>)
+// SCALED-SLICES: %[[HI:.*]] = hip.kquant_matmul_q8_1
+// SCALED-SLICES-SAME: N = 4 : i64
+// SCALED-SLICES-SAME: row_offset = 32 : i64
+// SCALED-SLICES-NOT: tensor.extract_slice
+// SCALED-SLICES: return %[[SCALED]], %[[HI]]
+
+//--- scaled-slices.mlir
+func.func @scaled_slices(%ctx: !hip.context, %q8: tensor<1x1x4x288xui8>,
+                         %w: tensor<9792xui8>)
+    -> (tensor<1x1x4x32xf32>, tensor<1x1x4x4xf32>) {
+  %e0 = tensor.empty() : tensor<1x1x4x36xf32>
+  %p = hip.kquant_matmul_q8_1(%ctx) ins(%q8, %w : tensor<1x1x4x288xui8>, tensor<9792xui8>)
+    outs(%e0 : tensor<1x1x4x36xf32>) {K = 256 : i64, N = 36 : i64, format = "q8_0"} : tensor<1x1x4x36xf32>
+  %c = hip.constant {value = dense<2.500000e-01> : tensor<1x1x1x1xf32>} : tensor<1x1x1x1xf32>
+  %e1 = tensor.empty() : tensor<1x1x4x36xf32>
+  %m = hip.mul(%ctx) ins(%p, %c : tensor<1x1x4x36xf32>, tensor<1x1x1x1xf32>)
+    outs(%e1 : tensor<1x1x4x36xf32>) -> tensor<1x1x4x36xf32>
+  %lo = tensor.extract_slice %m[0, 0, 0, 0] [1, 1, 4, 32] [1, 1, 1, 1]
+    : tensor<1x1x4x36xf32> to tensor<1x1x4x32xf32>
+  %inject = tensor.extract_slice %p[0, 0, 0, 32] [1, 1, 4, 4] [1, 1, 1, 1]
+    : tensor<1x1x4x36xf32> to tensor<1x1x4x4xf32>
+  return %lo, %inject : tensor<1x1x4x32xf32>, tensor<1x1x4x4xf32>
 }

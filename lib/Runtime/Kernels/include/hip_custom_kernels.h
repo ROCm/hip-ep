@@ -4651,13 +4651,20 @@ HIP_KERNEL_API int hip_kquant_matmul_q8_1(void *stream,
                                           int64_t K, int64_t batch_count,
                                           int format_id);
 
-/* SiLU(activation * gate^T) * (activation * up^T). Several rows need
- * `output_scratch` of M * N floats for the gate projection. */
+/* act(activation * gate^T) * (activation * up^T), act a hip_kquant_glu_t
+ * (SiLU or GELU's tanh approximation). Several rows need `output_scratch` of
+ * M * N floats for the gate projection. */
 HIP_KERNEL_API int hip_kquant_swiglu_q8_1(
     void *stream, const void *quantized_activation, const void *gate_weights,
     const void *up_weights, float *output, int64_t M, int64_t N, int64_t K,
-    int64_t batch_count, int gate_format_id, int up_format_id,
+    int64_t batch_count, int gate_format_id, int up_format_id, int activation,
     void *output_scratch, size_t output_scratch_size);
+
+/* act(gate) * up over `count` floats (`output` may be `up`), act a
+ * hip_kquant_glu_t: a gated product's epilogue. */
+HIP_KERNEL_API int hip_kquant_glu_f32(void *stream, const float *gate,
+                                      const float *up, float *output,
+                                      int64_t count, int activation);
 
 /* A mixture of experts' products (GGML's MUL_MAT_ID). Packed weights are
  * [E, N, K]: expert_count matrices one after another. expert_ids [T, S] chose

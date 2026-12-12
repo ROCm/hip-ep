@@ -2192,6 +2192,8 @@ int wrap_kquant_matmul_q8_1(RuntimeState *state,
                             int64_t M, int64_t N, int64_t K,
                             int64_t batch_count, int64_t format_id);
 
+// activation(gate) * up of two packed projections; activation is a
+// hip_kquant_glu_t (SiLU or GELU's tanh approximation).
 int wrap_kquant_swiglu_q8_1(RuntimeState *state,
                             const void *quantized_activation,
                             const void *gate_weights, const void *up_weights,
@@ -2200,7 +2202,7 @@ int wrap_kquant_swiglu_q8_1(RuntimeState *state,
                             int64_t up_weight_bytes, int64_t output_dim0,
                             int64_t output_dim1, int64_t output_dim2, int64_t K,
                             int64_t N, int64_t gate_format_id,
-                            int64_t up_format_id);
+                            int64_t up_format_id, int64_t activation);
 
 // A mixture of experts' products. Packed weights are [expert_count, N, K];
 // expert_ids [T, S] i32 choose an expert per route; route s of token t reads

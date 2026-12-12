@@ -875,7 +875,8 @@ __global__ void kquantMmvqSwiGluKernel(const Q8_1Block *activation,
                                            const GateBlock *gateWeights,
                                            const UpBlock *upWeights,
                                            float *output, int64_t N, int64_t K,
-                                           int64_t taskCount) {
+                                           int64_t taskCount,
+                                           int gluActivation) {
   const int lane = threadIdx.x % warpSize;
   const int waveInBlock = threadIdx.x / warpSize;
   const int wavesPerBlock = blockDim.x / warpSize;
@@ -917,7 +918,7 @@ __global__ void kquantMmvqSwiGluKernel(const Q8_1Block *activation,
   upSum = waveReduceSum(upSum);
   if (lane == 0)
     output[activationRow * N + outputColumn] =
-        kquant_swiglu_value(gateSum, upSum);
+        kquant_gated_value(gateSum, upSum, gluActivation);
 }
 
 template <typename Block, int TileM>
@@ -1264,7 +1265,7 @@ template <typename GateBlock, typename UpBlock,
 int launchMmvqSwiGlu(void *stream, const void *quantizedActivation,
                      const void *gateWeights, const void *upWeights,
                      float *output, int64_t N, int64_t K, int64_t batchCount,
-                     int waveSize, int defaultThreads) {
+                     int activation, int waveSize, int defaultThreads) {
   constexpr int64_t gateBlockElements = kWeightBlockElements<GateBlock>;
   constexpr int64_t upBlockElements = kWeightBlockElements<UpBlock>;
   const int threads = validatedMmvqThreads(waveSize, defaultThreads);
@@ -1292,7 +1293,8 @@ int launchMmvqSwiGlu(void *stream, const void *quantizedActivation,
       static_cast<hipStream_t>(stream),
       static_cast<const Q8_1Block *>(quantizedActivation),
       static_cast<const GateBlock *>(gateWeights),
-      static_cast<const UpBlock *>(upWeights), output, N, K, taskCount);
+      static_cast<const UpBlock *>(upWeights), output, N, K, taskCount,
+      activation);
   return static_cast<int>(hipGetLastError());
 }
 
@@ -2054,6 +2056,16 @@ __global__ void moeGluKernel(const float *__restrict__ gate, const float *up,
       kquant_glu_value(gateValue, upValue, glu.alpha, glu.beta, glu.limit);
 }
 
+/// GEGLU over `count` floats: a gated product's epilogue (SwiGLU's is
+/// hip_swiglu's).
+__global__ void gegluKernel(const float *__restrict__ gate, const float *up,
+                            float *output, int64_t count) {
+  const int64_t index =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index < count)
+    output[index] = kquant_geglu_value(gate[index], up[index]);
+}
+
 /// Each routed row [rows, N] plus its expert's bias row: the epilogue of a
 /// routed MMQ product with a bias.
 __global__ void moeBiasKernel(float *__restrict__ output,
@@ -2228,8 +2240,8 @@ extern "C" int hip_kquant_matmul_q8_1(
 extern "C" int hip_kquant_swiglu_q8_1(
     void *stream, const void *quantizedActivation, const void *gateWeights,
     const void *upWeights, float *output, int64_t M, int64_t N, int64_t K,
-    int64_t batchCount, int gateFormatId, int upFormatId, void *outputScratch,
-    size_t outputScratchSize) {
+    int64_t batchCount, int gateFormatId, int upFormatId, int activation,
+    void *outputScratch, size_t outputScratchSize) {
   if (!quantizedActivation || !gateWeights || !upWeights || !output) {
     std::fprintf(stderr, "[custom_kernels] hip_kquant_swiglu_q8_1: null "
                          "required tensor\n");
@@ -2240,6 +2252,14 @@ extern "C" int hip_kquant_swiglu_q8_1(
     std::fprintf(stderr,
                  "[custom_kernels] hip_kquant_swiglu_q8_1: dimensions "
                  "must be positive\n");
+    return -1;
+  }
+  if (activation != HIP_KQUANT_GLU_SILU &&
+      activation != HIP_KQUANT_GLU_GELU_TANH) {
+    std::fprintf(stderr,
+                 "[custom_kernels] hip_kquant_swiglu_q8_1: unknown "
+                 "activation %d\n",
+                 activation);
     return -1;
   }
   if (reinterpret_cast<uintptr_t>(output) % alignof(float) != 0) {
@@ -2291,7 +2311,7 @@ extern "C" int hip_kquant_swiglu_q8_1(
           return launchMmvqSwiGlu<typename Gate::Block, typename Up::Block,
                                   Gate::Dot, Up::Dot>(
               stream, quantizedActivation, gateWeights, upWeights, output, N,
-              K, batchCount, deviceInfo.waveSize,
+              K, batchCount, activation, deviceInfo.waveSize,
               deviceInfo.defaultMmvqThreads);
         });
     if (status != kUnsupportedFormat)
@@ -2330,8 +2350,8 @@ extern "C" int hip_kquant_swiglu_q8_1(
                                         upFormatId);
   if (status != 0)
     return status;
-  return hip_swiglu(stream, gateOutput, output, output,
-                    static_cast<int64_t>(outputElements), HIP_DTYPE_FLOAT32);
+  return hip_kquant_glu_f32(stream, gateOutput, output, output,
+                            static_cast<int64_t>(outputElements), activation);
 }
 
 extern "C" int hip_kquant_matmul(void *stream, const float *activation,
@@ -2535,5 +2555,68 @@ extern "C" int hip_kquant_moe_weighted_sum_f32(
       dim3(threads), 0, static_cast<hipStream_t>(stream), projected,
       expert_ids, route_weights, bias, output, tokens, selected_experts, N,
       expert_count, static_cast<int *>(device_error_flag));
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hip_kquant_moe_glu_f32(void *stream, const float *gate,
+                                      const float *up, float *output,
+                                      const int32_t *expert_ids,
+                                      const float *gate_bias,
+                                      const float *up_bias, int64_t rows,
+                                      int64_t N, int64_t expert_count,
+                                      float alpha, float beta, float limit,
+                                      void *device_error_flag) {
+  if (!stream || !gate || !up || !output || !expert_ids ||
+      !device_error_flag || rows <= 0 || N <= 0 || expert_count <= 0 ||
+      !positiveProductFits(rows, N) || !std::isfinite(alpha) ||
+      !std::isfinite(beta) || !std::isfinite(limit))
+    return -1;
+  constexpr int threads = 256;
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(
+      moeGluKernel,
+      dim3(static_cast<unsigned>((rows * N + threads - 1) / threads)),
+      dim3(threads), 0, static_cast<hipStream_t>(stream), gate, up, output,
+      expert_ids, RoutedGlu{gate_bias, up_bias, alpha, beta, limit}, rows, N,
+      expert_count, static_cast<int *>(device_error_flag));
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hip_kquant_glu_f32(void *stream, const float *gate,
+                                  const float *up, float *output,
+                                  int64_t count, int activation) {
+  if (!gate || !up || !output || count <= 0)
+    return -1;
+  if (activation == HIP_KQUANT_GLU_SILU)
+    return hip_swiglu(stream, gate, up, output, count, HIP_DTYPE_FLOAT32);
+  if (activation != HIP_KQUANT_GLU_GELU_TANH)
+    return -1;
+  constexpr int threads = 256;
+  const int64_t blocks = (count + threads - 1) / threads;
+  if (blocks > static_cast<int64_t>(std::numeric_limits<unsigned>::max()))
+    return -1;
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(gegluKernel, dim3(static_cast<unsigned>(blocks)),
+                     dim3(threads), 0, static_cast<hipStream_t>(stream), gate,
+                     up, output, count);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hip_kquant_moe_bias_f32(void *stream, float *output,
+                                       const int32_t *expert_ids,
+                                       const float *bias, int64_t rows,
+                                       int64_t N, int64_t expert_count,
+                                       void *device_error_flag) {
+  if (!stream || !output || !expert_ids || !bias || !device_error_flag ||
+      rows <= 0 || N <= 0 || expert_count <= 0 ||
+      !positiveProductFits(rows, N))
+    return -1;
+  constexpr int threads = 256;
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(
+      moeBiasKernel,
+      dim3(static_cast<unsigned>((rows * N + threads - 1) / threads)),
+      dim3(threads), 0, static_cast<hipStream_t>(stream), output, expert_ids,
+      bias, rows, N, expert_count, static_cast<int *>(device_error_flag));
   return static_cast<int>(hipGetLastError());
 }
