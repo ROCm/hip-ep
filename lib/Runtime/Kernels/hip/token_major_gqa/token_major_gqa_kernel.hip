@@ -59,7 +59,7 @@ extern "C" int hip_token_major_gqa(
     int64_t batchCount, int64_t queryTokens, int64_t queryHeads,
     int64_t kvHeads, int64_t cacheCapacity, const int64_t *writtenRows,
     int64_t writtenRowCount, int64_t headDimension, int64_t maskBatchCount,
-    float scale, void *scratch, size_t scratchSize) {
+    float scale, const float *sinks, void *scratch, size_t scratchSize) {
   if (!query || !keyCache || !valueCache || !mask || !output) {
     std::fprintf(stderr,
                  "[custom_kernels] hip_token_major_gqa: null tensor\n");
@@ -89,6 +89,7 @@ extern "C" int hip_token_major_gqa(
   args.writtenRows = writtenRows;
   args.writtenRowCount = writtenRowCount;
   args.scale = scale;
+  args.sinks = sinks;
   args.scratch = scratch;
   args.scratchBytes = scratchSize;
   const int status = token_major_gqa::launchTileAttention(args);

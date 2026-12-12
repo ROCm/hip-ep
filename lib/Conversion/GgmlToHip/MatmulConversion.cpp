@@ -383,9 +383,9 @@ struct MulMatIdToHip final : OpRewritePattern<ggml::MulMatIdOp> {
     if (!init)
       return failure();
     auto projected = KQuantMulMatIdQ8_1Op::create(
-        rewriter, loc, *context, quantized, packed, op.getExpertIds(), init,
-        rewriter.getI64IntegerAttr(k), rewriter.getI64IntegerAttr(n),
-        rewriter.getI64IntegerAttr(expertCount),
+        rewriter, loc, *context, quantized, packed, op.getExpertIds(),
+        /*bias=*/Value(), init, rewriter.getI64IntegerAttr(k),
+        rewriter.getI64IntegerAttr(n), rewriter.getI64IntegerAttr(expertCount),
         rewriter.getStringAttr(kquant::getFormatName(packedFormat->format)));
     rewriter.replaceOp(op, projected.getResultTensors());
     if (cast->use_empty())

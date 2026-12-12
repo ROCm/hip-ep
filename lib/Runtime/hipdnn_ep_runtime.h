@@ -2204,35 +2204,40 @@ int wrap_kquant_swiglu_q8_1(RuntimeState *state,
 
 // A mixture of experts' products. Packed weights are [expert_count, N, K];
 // expert_ids [T, S] i32 choose an expert per route; route s of token t reads
-// Q8_1 activation row (t, s % R) of [T, R, K].
+// Q8_1 activation row (t, s % R) of [T, R, K]. bias (nullable) holds an f32
+// row [expert_count, N] per expert added to its products.
 int wrap_kquant_mul_mat_id_q8_1(RuntimeState *state,
                                 const void *quantized_activations,
                                 const void *packed_weights,
                                 const int32_t *expert_ids, float *output,
                                 int64_t token_count, int64_t activation_routes,
                                 int64_t selected_experts, int64_t expert_count,
-                                int64_t N, int64_t K, int64_t format_id);
+                                int64_t N, int64_t K, int64_t format_id,
+                                const void *bias);
 
-// SiLU(gate projection) * up projection of each route, [T, S, N].
+// The GLU of each route's gate and up projections, [T, S, N], each with its
+// expert's bias row when not null: SiLU(gate) * up, or with a positive limit
+// hip.swiglu's clamped form (alpha, beta, limit).
 int wrap_kquant_mul_mat_id_swiglu_q8_1(
     RuntimeState *state, const void *quantized_activations,
     const void *gate_weights, const void *up_weights, const int32_t *expert_ids,
     float *output, int64_t token_count, int64_t activation_routes,
     int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
-    int64_t gate_format_id, int64_t up_format_id);
+    int64_t gate_format_id, int64_t up_format_id, const void *gate_bias,
+    const void *up_bias, float alpha, float beta, float limit);
 
-// Activations [T, S, K] by their routes' experts, times route_weights [T, S],
-// added in route order: [T, N].
+// Activations [T, S, K] by their routes' experts, plus the expert's bias row
+// when not null, times route_weights [T, S], added in route order: [T, N].
 int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
     RuntimeState *state, const void *quantized_activations,
     const void *packed_weights, const int32_t *expert_ids,
     const float *route_weights, float *output, int64_t token_count,
     int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
-    int64_t format_id);
+    int64_t format_id, const void *bias);
 
 // query and output [B, S, H, D] f32; caches [B, C, G, D] f16; mask
 // [1|B, 1, S, C] f16. written_rows (nullable) holds written_row_count i64
-// cache rows.
+// cache rows; sinks (nullable) one f32 logit per query head.
 int wrap_token_major_gqa(RuntimeState *state, const float *query,
                          const void *key_cache, const void *value_cache,
                          const void *mask, float *output, int64_t batch_count,
@@ -2241,7 +2246,7 @@ int wrap_token_major_gqa(RuntimeState *state, const float *query,
                          int64_t head_dimension, int64_t mask_batch_count,
                          int64_t mask_query_tokens, int64_t output_query_tokens,
                          float scale, const void *written_rows,
-                         int64_t written_row_count);
+                         int64_t written_row_count, const void *sinks);
 
 // fp16 only. past_* may alias present_*. head_size is query width / num_heads
 // (/ (num_heads + 2 * kv_num_heads) for a packed query, when key and value
