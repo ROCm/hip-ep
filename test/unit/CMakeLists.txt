@@ -108,6 +108,25 @@ set_target_properties(test-qlpnormalization-ref PROPERTIES
   FOLDER "mlir/Test/Unit"
 )
 
+# GPU-free tests for the order in which the JIT loads the ROCm libraries the
+# runtime calls into. LibrarySearch.h is header-only, with no HIP, LLVM or MLIR
+# dependency.
+add_executable(test-library-search test_library_search.cpp)
+
+target_compile_features(test-library-search PRIVATE cxx_std_17)
+
+target_include_directories(test-library-search PRIVATE
+  ${CMAKE_SOURCE_DIR}/backend-mlir-compiler/custom-op-mlir/src
+)
+
+add_test(NAME LibrarySearchUnit
+  COMMAND test-library-search
+)
+
+set_target_properties(test-library-search PROPERTIES
+  FOLDER "mlir/Test/Runtime"
+)
+
 # GPU-free tests for the rocMLIR autotune candidate selection. The selection
 # file has no HIP or MLIR dependency, so it compiles here directly.
 add_executable(test-adaptive-benchmark

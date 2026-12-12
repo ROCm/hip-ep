@@ -3,6 +3,7 @@
  * Licensed under the MIT License.
  */
 #include "LlvmIrJit.h"
+#include "LibrarySearch.h"
 
 // HIP host API must precede the LLVM ORC headers: an ORC header pulls in
 // <intrin.h> on MSVC, which otherwise breaks HIP's vector-type headers.
@@ -466,10 +467,17 @@ bool installSearchGenerators(llvm::orc::LLJIT &jit) {
 #endif
 
   std::string last_load_error;
-  auto loadFirst = [&](llvm::ArrayRef<const char *> names) {
-    for (const char *lib : names) {
-      auto gen =
-          llvm::orc::DynamicLibrarySearchGenerator::Load(lib, global_prefix);
+#ifdef _WIN32
+  const char dir_sep = '\\';
+#else
+  const char dir_sep = '/';
+#endif
+  const std::string ep_dir = thisModuleDirectory();
+  auto loadFirst = [&](const std::vector<std::string> &aliases) {
+    for (const std::string &candidate :
+         libraryCandidates(ep_dir, aliases, dir_sep)) {
+      auto gen = llvm::orc::DynamicLibrarySearchGenerator::Load(
+          candidate.c_str(), global_prefix);
       if (!gen) {
         last_load_error = llvm::toString(gen.takeError());
         continue;
@@ -480,20 +488,12 @@ bool installSearchGenerators(llvm::orc::LLJIT &jit) {
     return false;
   };
 
-  // ROCm libs the runtime calls into (the EP only imports amdhip64 directly).
   // A missing lib is tolerated: a model that never touches it still JITs.
-  const std::vector<std::vector<const char *>> rocm_libs = {
-#ifdef _WIN32
-      {"hipblaslt.dll", "libhipblaslt.dll"},
-#else
-      {"libhipblaslt.so"},
-#endif
-  };
-  for (const std::vector<const char *> &names : rocm_libs) {
+  for (const std::vector<std::string> &names : rocmLibraryAliases()) {
     if (loadFirst(names))
       continue;
     std::string tried;
-    for (const char *lib : names) {
+    for (const std::string &lib : names) {
       if (!tried.empty())
         tried += ", ";
       tried += lib;
