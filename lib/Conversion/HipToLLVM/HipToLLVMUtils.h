@@ -83,6 +83,10 @@ inline constexpr const char *kWrapBatchNormalization =
 inline constexpr const char *kWrapGroupNorm = "wrap_group_norm";
 inline constexpr const char *kWrapGatedRmsNorm = "wrap_gated_rms_norm";
 inline constexpr const char *kWrapEngramGate = "wrap_engram_gate";
+inline constexpr const char *kWrapHyperConnectionPreMixQ8_1 =
+    "wrap_hyper_connection_pre_mix_q8_1";
+inline constexpr const char *kWrapHyperConnectionPostMixNormQ8_1 =
+    "wrap_hyper_connection_post_mix_norm_q8_1";
 inline constexpr const char *kWrapHyperConnectionPreMix =
     "wrap_hyper_connection_pre_mix";
 inline constexpr const char *kWrapHyperConnectionPostMix =

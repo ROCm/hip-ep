@@ -91,7 +91,10 @@ hybrid models' recurrent layers (Qwen3.5/3.6, Mamba-2): `SSM_CONV`,
 of up to 256), `UNARY` (SiLU, sigmoid, softplus, exp, neg, tanh, abs, sign,
 ReLU, GELU, floor, ceil), `CONT`, `CPY`, `FILL` (F32 or F16), `CONCAT` and
 `ARANGE`, their states updated in place; and `SQR`, `SQRT`, `LOG` and `POOL_1D`
-(windows that tile a row: attention temperature tuning, a squared ReLU). Several
+(windows that tile a row: attention temperature tuning, a squared ReLU); and hyper-connections' `DSV4_HC_PRE` and `DSV4_HC_POST` (the
+streams mixed into a block's input and its output back into them, as
+`hip.hyper_connection_pre_mix` and `hip.hyper_connection_post_mix`; a mixed
+value a packed projection reads written in Q8_1 as well). Several
 sequences are
 taken over one KV cache (`-kvu`); a cache of a stream per sequence is refused.
 With them it takes DFlash speculative decoding (`--spec-type draft-dflash`):

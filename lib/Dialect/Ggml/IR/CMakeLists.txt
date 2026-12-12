@@ -19,6 +19,7 @@ add_library(GgmlDialectIR STATIC
   ops/GatedDeltaNet.cpp
   ops/GetRows.cpp
   ops/Glu.cpp
+  ops/HyperConnection.cpp
   ops/MulMat.cpp
   ops/Math.cpp
   ops/MulMatId.cpp
