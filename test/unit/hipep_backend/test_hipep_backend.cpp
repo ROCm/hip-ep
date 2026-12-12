@@ -1027,15 +1027,6 @@ void testSupportedOps() {
   check(!supported(
             c.getRows(c.tensor(kQ4K, {256, 8, 2}), c.tensor(kI32, {3, 2}))),
         "no rows of a packed table per batch row");
-  check(!supported(c.getRows(c.tensor(kF16, {256, 8}), ids)),
-        "no f16 rows (the lowering has none)");
-  check(supported(c.cast(ids, kF32)), "i32 ids as f32 (ggml_cast)");
-  check(supported(c.fillInPlace(c.viewOf(b), 0.0f)), "a state's cell zeroed");
-  check(supported(c.fillInPlace(c.viewOf(c.tensor(kF16, {256, 4})), 0.0f)),
-        "an f16 fill (an attention mask)");
-  check(!supported(c.fillInPlace(c.viewOf(c.tensor(kI32, {256, 4})), 0.0f)),
-        "no i32 fill (the lowering has none)");
-  Tensor *ids = c.tensor(kI32, {3});
   check(supported(c.getRows(b, ids)), "f32 rows");
   check(supported(c.getRows(c.tensor(kF16, {256, 8}), ids)),
         "f16 rows (a cache's), as f32");
@@ -1044,6 +1035,12 @@ void testSupportedOps() {
   check(
       !supported(c.getRows(c.tensor(kI32, {1, 8, 2}), c.tensor(kI32, {3, 2}))),
       "no i32 rows per batch row");
+  check(supported(c.cast(ids, kF32)), "i32 ids as f32 (ggml_cast)");
+  check(supported(c.fillInPlace(c.viewOf(b), 0.0f)), "a state's cell zeroed");
+  check(supported(c.fillInPlace(c.viewOf(c.tensor(kF16, {256, 4})), 0.0f)),
+        "an f16 fill (an attention mask)");
+  check(!supported(c.fillInPlace(c.viewOf(c.tensor(kI32, {256, 4})), 0.0f)),
+        "no i32 fill (the lowering has none)");
 }
 
 /// ggml's type numbers (GgmlTensor.h) name types the dialect has a block
