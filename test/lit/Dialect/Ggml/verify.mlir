@@ -291,28 +291,6 @@ func.func @pad_circular(%input: tensor<1x1x3x6xf32>) {
 
 // -----
 
-// Ungated, a weight a stream and token.
-
-func.func @hc_pre_weights(%x: tensor<1x2x4x8xf32>, %w: tensor<1x1x2x3xf32>) {
-  // expected-error @below {{requires streams [E, C, T] and weights [C, T], or [E, C, T] gated}}
-  %0 = ggml.dsv4_hc_pre %x, %w {gated = false, scale = 1.0 : f32}
-    : (tensor<1x2x4x8xf32>, tensor<1x1x2x3xf32>) -> tensor<1x1x2x8xf32>
-  return
-}
-
-// -----
-
-func.func @hc_post_streams(%x: tensor<1x1x2x8xf32>, %res: tensor<1x2x4x8xf32>,
-                           %post: tensor<1x1x2x3xf32>) {
-  // expected-error @below {{requires x [E, T], residual [E, C, T], post [C, T] and the residual's shape as the result's}}
-  %0 = ggml.dsv4_hc_post %x, %res, %post
-    : (tensor<1x1x2x8xf32>, tensor<1x2x4x8xf32>, tensor<1x1x2x3xf32>)
-      -> tensor<1x2x4x8xf32>
-  return
-}
-
-// -----
-
 // The mask is a key's for each token.
 
 func.func @indexer_mask(%q: tensor<1x3x2x4xf32>, %k: tensor<1x5x1x4xf32>,
@@ -331,6 +309,28 @@ func.func @top_k_mask_cells(%mask: tensor<1x1x1x8xf16>,
   // expected-error @below {{requires a row of the mask's cells}}
   %0 = ggml.top_k_mask %mask, %picks
     : (tensor<1x1x1x8xf16>, tensor<1x1x2x3xi32>) -> tensor<1x1x2x9xf16>
+  return
+}
+
+// -----
+
+// Ungated, a weight a stream and token.
+
+func.func @hc_pre_weights(%x: tensor<1x2x4x8xf32>, %w: tensor<1x1x2x3xf32>) {
+  // expected-error @below {{requires streams [E, C, T] and weights [C, T], or [E, C, T] gated}}
+  %0 = ggml.dsv4_hc_pre %x, %w {gated = false, scale = 1.0 : f32}
+    : (tensor<1x2x4x8xf32>, tensor<1x1x2x3xf32>) -> tensor<1x1x2x8xf32>
+  return
+}
+
+// -----
+
+func.func @hc_post_streams(%x: tensor<1x1x2x8xf32>, %res: tensor<1x2x4x8xf32>,
+                           %post: tensor<1x1x2x3xf32>) {
+  // expected-error @below {{requires x [E, T], residual [E, C, T], post [C, T] and the residual's shape as the result's}}
+  %0 = ggml.dsv4_hc_post %x, %res, %post
+    : (tensor<1x1x2x8xf32>, tensor<1x2x4x8xf32>, tensor<1x1x2x3xf32>)
+      -> tensor<1x2x4x8xf32>
   return
 }
 
