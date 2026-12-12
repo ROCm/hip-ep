@@ -1,0 +1,69 @@
+//===- QReduceFusion.pdll -------------------------------------------------===//
+//
+// HIP-to-HIP fusion of a dequantize / reduce_sum, reduce_mean or average
+// global_pool / quantize chain into hip.qreduce.
+//
+// Included by HipFusionTransformPatterns.pdll, which declares the native
+// helpers used below. Not compilable on its own.
+//
+// A sum or a mean computes new values, so unlike the eliminations of
+// QdqRoundTrip.pdll the two ends may carry different parameters, and the
+// fused op keeps all four as attributes. Its kernel adds the codes as
+// integers and converts once, instead of writing the dequantized tensor,
+// reducing it and quantizing the result in three launches.
+//===----------------------------------------------------------------------===//
+
+Pattern HipQReduce with benefit(10) {
+  let dq = op<hip.dequantize_linear>(ctx: Value, input: Value,
+                                     input_scale: Value,
+                                     input_tail: ValueRange);
+  // Unnamed: CanFuseHipQReduce takes hip.reduce_sum and hip.reduce_mean, which
+  // share the operand list (ctx, data, axes, init).
+  let reduce = op<>(ctx, dq.0, axes: Value, reduce_init: Value);
+  let q = op<hip.quantize_linear>(ctx, reduce.0, output_scale: Value,
+                                  output_tail: ValueRange)
+      -> (output_type: Type);
+
+  CanFuseHipQReduce(dq, reduce, q);
+  // hip.qreduce carries the four coefficients as scalar attributes.
+  IsHipSplatScale(input_scale);
+  IsHipSplatScale(output_scale);
+  HasExtractableQdqZeropoint(dq);
+  HasExtractableQdqZeropoint(q);
+  CanBuildInit(output_type, reduce_init);
+  // A second consumer of the float result would keep the dequantize / reduce
+  // chain alive beside hip.qreduce.
+  HasSingleUseResult(reduce);
+
+  rewrite q with {
+    let fused = CreateHipQReduce(dq, reduce, q);
+    replace q with fused;
+  };
+}
+
+// An average hip.global_pool is the mean over the spatial dims. The default
+// flow reaches this pass with the op as converted (the canonicalization to
+// hip.reduce_mean has not run), so it is matched here and fused to the same
+// hip.qreduce.
+Pattern HipQGlobalAveragePool with benefit(10) {
+  let dq = op<hip.dequantize_linear>(ctx: Value, input: Value,
+                                     input_scale: Value,
+                                     input_tail: ValueRange);
+  let pool = op<hip.global_pool>(ctx, dq.0, pool_init: Value);
+  let q = op<hip.quantize_linear>(ctx, pool.0, output_scale: Value,
+                                  output_tail: ValueRange)
+      -> (output_type: Type);
+
+  CanFuseHipQReduce(dq, pool, q);
+  IsHipSplatScale(input_scale);
+  IsHipSplatScale(output_scale);
+  HasExtractableQdqZeropoint(dq);
+  HasExtractableQdqZeropoint(q);
+  CanBuildInit(output_type, pool_init);
+  HasSingleUseResult(pool);
+
+  rewrite q with {
+    let fused = CreateHipQReduce(dq, pool, q);
+    replace q with fused;
+  };
+}

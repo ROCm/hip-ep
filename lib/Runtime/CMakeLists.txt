@@ -343,6 +343,7 @@ if(NOT BUILD_MOCK_RUNTIME)
     compile_to_bitcode(real/ngram_hash_mapping.cpp runtime_ngram_hash_mapping.bc)
     compile_to_bitcode(real/reduce_sum.cpp runtime_reduce_sum.bc)
     compile_to_bitcode(real/reduce_mean.cpp runtime_reduce_mean.bc)
+    compile_to_bitcode(real/qreduce.cpp runtime_qreduce.bc)
     compile_to_bitcode(real/reduce_l2.cpp runtime_reduce_l2.bc)
     compile_to_bitcode(real/reduce_max.cpp runtime_reduce_max.bc)
     compile_to_bitcode(real/reduce_min.cpp runtime_reduce_min.bc)
@@ -456,6 +457,7 @@ if(NOT BUILD_MOCK_RUNTIME)
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_ngram_hash_mapping.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_reduce_sum.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_reduce_mean.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_qreduce.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_reduce_l2.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_reduce_max.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_reduce_min.bc

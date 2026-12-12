@@ -1978,6 +1978,37 @@ HIP_KERNEL_API int hip_reduce_mean(
     int hip_dtype);
 
 /* =========================================================================
+ * Quantized ReduceSum / ReduceMean
+ * =========================================================================
+ *
+ * output = Q(reduce(DQ(data))) for per-tensor quantization, one kernel. The
+ * codes of each slice are added as 64-bit integers (exact) and converted
+ * once:
+ *   sum:  round(M * (SUM - n * input_zp)) + output_zp
+ *   mean: round(M * (SUM / n - input_zp)) + output_zp
+ * with M = input_scale / output_scale and n the slice length, saturated to
+ * the storage type. `mean` is 0 for the sum and 1 for the mean. The slice
+ * layout (num_input_elements, num_output_elements, inner_size) is that of
+ * hip_reduce_mean.
+ *
+ * Supported types: HIP_DTYPE_INT8, UINT8, INT16, UINT16. Others return -1.
+ * Returns: 0 on success, non-zero on failure
+ */
+HIP_KERNEL_API int hip_qreduce(
+    void* stream,
+    const void* data,
+    void* output,
+    int64_t num_input_elements,
+    int64_t num_output_elements,
+    int64_t inner_size,
+    int hip_dtype,
+    int mean,
+    float input_scale,
+    int64_t input_zp,
+    float output_scale,
+    int64_t output_zp);
+
+/* =========================================================================
  * ReduceL2 (Parallel L2 Norm Reduction)
  * =========================================================================
  *

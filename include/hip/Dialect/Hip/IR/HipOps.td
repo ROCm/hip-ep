@@ -7361,6 +7361,58 @@ def Hip_QLpNormalizationOp : Hip_DpsOp_AutoReifyInfer<"qlpnormalization"> {
   }];
 }
 
+def Hip_QReduceOp : Hip_DpsOp_Reduction<"qreduce"> {
+  let summary = "Quantized ReduceSum / ReduceMean with integrated QDQ";
+  let description = [{
+    The sum or the mean of a quantized tensor along `axes`, written as a
+    quantized tensor: the fusion of a per-tensor `hip.dequantize_linear`, a
+    `hip.reduce_sum` or `hip.reduce_mean` and a per-tensor
+    `hip.quantize_linear`. `data` and `output` have one integer element type
+    of 8 or 16 bits.
+
+    The kernel adds the codes of a slice as integers, so the sum is exact, and
+    converts once:
+
+      sum:  OUT = saturate(round(M * (SUM(data) - n * input_zp)) + output_zp)
+      mean: OUT = saturate(round(M * (SUM(data) / n - input_zp)) + output_zp)
+      M    = input_scale / output_scale,  n = elements per slice
+
+    `reduce_mode` is 0 for the sum and 1 for the mean. `axes`, `keepdims`,
+    `noop_with_empty_axes` and `reduced_axes` are those of `hip.reduce_mean`;
+    the fusion does not create the op with empty axes.
+
+    Example:
+    ```mlir
+    hip.qreduce(%ctx) ins(%data, %axes : memref<1x64x8x8xui8, 1>, memref<2xi64, 1>)
+                      outs(%output : memref<1x64x1x1xui8, 1>)
+                      {reduce_mode = 1 : i64, input_scale = 2.000000e-02 : f32,
+                       input_zp = 128 : i64, output_scale = 3.500000e-02 : f32,
+                       output_zp = 110 : i64}
+    ```
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$data,
+    Hip_TensorOrMemRef:$axes,
+    Hip_TensorOrMemRef:$output,
+    I64Attr:$reduce_mode,
+    DefaultValuedAttr<I64Attr, "1">:$keepdims,
+    DefaultValuedAttr<I64Attr, "0">:$noop_with_empty_axes,
+    OptionalAttr<DenseI64ArrayAttr>:$reduced_axes,
+    F32Attr:$input_scale,
+    I64Attr:$input_zp,
+    F32Attr:$output_scale,
+    I64Attr:$output_zp
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $data `,` $axes `:` type($data) `,` type($axes) `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+}
+
 def Hip_QSigmoidOp : Hip_DpsOp_AutoReifyInfer<"qsigmoid"> {
   let summary = "Quantized Sigmoid with integrated QDQ";
   let description = [{

@@ -4,6 +4,7 @@
  */
 
 #include "HipToLLVMUtils.h"
+#include <type_traits>
 
 #include "mlir/IR/SymbolTable.h"
 
@@ -235,21 +236,43 @@ struct ReduceOpLowering : public ConvertOpToLLVMPattern<OpTy> {
       innerSizeVal = innerSizeAfter(axis);
     }
 
-    SmallVector<Type, 11> paramTypes = {ptrType, ptrType, ptrType, ptrType,
+    SmallVector<Type, 16> paramTypes = {ptrType, ptrType, ptrType, ptrType,
                                         i64Type, i64Type, i64Type, i64Type,
                                         i64Type, i64Type, i64Type};
+    // hip.qreduce passes the reduction and the quantization parameters behind
+    // the arguments every reduction has.
+    SmallVector<Value, 5> quantArgs;
+    if constexpr (std::is_same_v<OpTy, QReduceOp>) {
+      auto storage = dyn_cast<IntegerType>(dataType.getElementType());
+      if (!storage || (storage.getWidth() != 8 && storage.getWidth() != 16) ||
+          outputType.getElementType() != dataType.getElementType())
+        return rewriter.notifyMatchFailure(
+            op, "qreduce: one 8- or 16-bit integer element type");
+      Type f32Type = rewriter.getF32Type();
+      auto createF32Const = [&](float value) -> Value {
+        return LLVM::ConstantOp::create(rewriter, loc, f32Type,
+                                        rewriter.getF32FloatAttr(value));
+      };
+      quantArgs = {createI64Const(op.getReduceMode()),
+                   createF32Const(op.getInputScale().convertToFloat()),
+                   createI64Const(op.getInputZp()),
+                   createF32Const(op.getOutputScale().convertToFloat()),
+                   createI64Const(op.getOutputZp())};
+      paramTypes.append({i64Type, f32Type, i64Type, f32Type, i64Type});
+    }
 
     FailureOr<LLVM::LLVMFuncOp> funcOp =
         LLVM::lookupOrCreateFn(rewriter, module, funcName, paramTypes, i32Type);
     if (failed(funcOp))
       return failure();
 
-    SmallVector<Value, 11> args = {statePtr,        dataPtr,
+    SmallVector<Value, 16> args = {statePtr,        dataPtr,
                                    axesPtr,         outputPtr,
                                    dataNumElements, outputNumElements,
                                    axesNumElements, dataTypeVal,
                                    keepdimsVal,     noopWithEmptyAxesVal,
                                    innerSizeVal};
+    args.append(quantArgs.begin(), quantArgs.end());
 
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
@@ -265,6 +288,8 @@ void populateReduceLoweringPatterns(const LLVMTypeConverter &converter,
                                                  "reduce_sum");
   patterns.insert<ReduceOpLowering<ReduceMeanOp>>(converter, kWrapReduceMean,
                                                   "reduce_mean");
+  patterns.insert<ReduceOpLowering<QReduceOp>>(converter, kWrapQReduce,
+                                               "qreduce");
   patterns.insert<ReduceOpLowering<ReduceL2Op>>(converter, kWrapReduceL2,
                                                 "reduce_l2");
   patterns.insert<ReduceOpLowering<ReduceMaxOp>>(converter, kWrapReduceMax,
