@@ -1174,6 +1174,36 @@ int main(int argc, char **argv) {
             c.routing = pattern;
             cases.push_back(c);
           }
+      // Single-token top-8 at inter < 512, whose FC2 gives each slot a
+      // 16-lane segment.
+      for (int64_t inter : {128, 256})
+        for (int zp : {0, 1}) {
+          Case c;
+          c.h = 256;
+          c.inter = inter;
+          c.experts = 16;
+          c.topk = 8;
+          c.zp = zp;
+          c.fc2_bias = zp;
+          cases.push_back(c);
+        }
+      // Single-token rows of 64/128 groups (FC1) and 16/32 groups (FC2),
+      // which take the row- and slot-major kernels. k=3 leaves the second
+      // slot group of the FC2 block a shorter walk than the first.
+      const int64_t slot_major[][4] = {
+          {2048, 512, 16, 8}, {4096, 1024, 8, 4}, {2048, 512, 8, 3}};
+      for (const auto &g : slot_major)
+        for (int zp : {0, 1}) {
+          Case c;
+          c.h = g[0];
+          c.inter = g[1];
+          c.experts = g[2];
+          c.topk = g[3];
+          c.zp = zp;
+          c.fc1_bias = zp;
+          c.fc2_bias = 1 - zp;
+          cases.push_back(c);
+        }
     }
     for (const Case &c : cases)
       validate(c);
