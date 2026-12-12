@@ -81,20 +81,21 @@ and multi-section, with YaRN), `GLU` (SwiGLU, SWIGLU_OAI, GEGLU and GEGLU_ERF,
 of two operands or the halves of one), `GET_ROWS` (F32 or I32, F16 by one vector
 of indices, or the rows of one packed table, decoded), `SET_ROWS` (F32 rows into
 an F16 cache, or an F32 state), `FLASH_ATTN_EXT` (masked, with or without
-attention sinks, head widths 40 to 128, 256 and, grouped, 512, and a latent attention's
-320-wide keys whose first 256 columns are its values, 32 query heads a key
-head, on llama.cpp's tile kernel), the views (`VIEW`, `RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's
-`SOFT_MAX`, `ARGSORT`, `TOP_K` (more than 32 a row of F32 by a radix selection,
-others by sorting each row whole; as many as the row, each row's indices),
-`SUM_ROWS`, `SUB`, `DIV`, `SCALE` and `CLAMP`, the experts' `MUL_MAT_ID` and
-their biases' `ADD_ID`, `PAD` (zeros; llama.cpp's backend sampling pads the
-logits by a row) and `REPEAT` (also of one to the step's rows); and hybrid
-models' recurrent layers (Qwen3.5/3.6, Mamba-2): `SSM_CONV`, `GATED_DELTA_NET`
-(a gate per value head), `SSM_SCAN` (one decay a head, states of up to 256),
-`UNARY` (SiLU, sigmoid, softplus, exp, neg, tanh, abs, sign, ReLU, GELU, floor,
-ceil), `CONT`, `CPY`, `FILL` (F32 or F16), `CONCAT` and `ARANGE`, their states
-updated in place; and `SQR`, `SQRT`, `LOG` and `POOL_1D` (windows that tile a
-row: attention temperature tuning, a squared ReLU); and hyper-connections'
+attention sinks, the key and value widths of llama.cpp's tile kernel,
+`hip/token_major_gqa_abi.h`: alike from 40 to 512, or a latent attention's keys
+whose first columns are its values, with any number of query heads a key head),
+the views (`VIEW`, `RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`,
+`ARGSORT`, `TOP_K` (more than 32 a row of F32 by a radix selection, others by
+sorting each row whole; as many as the row, each row's indices), `SUM_ROWS`,
+`SUB`, `DIV`, `SCALE` and `CLAMP`, the experts' `MUL_MAT_ID` and their biases'
+`ADD_ID`, `PAD` (zeros; llama.cpp's backend sampling pads the logits by a row)
+and `REPEAT` (also of one to the step's rows); and hybrid models' recurrent
+layers (Qwen3.5/3.6, Mamba-2): `SSM_CONV`, `GATED_DELTA_NET` (a gate per value
+head), `SSM_SCAN` (one decay a head, states of up to 256), `UNARY` (SiLU,
+sigmoid, softplus, exp, neg, tanh, abs, sign, ReLU, GELU, floor, ceil), `CONT`,
+`CPY`, `FILL` (F32 or F16), `CONCAT` and `ARANGE`, their states updated in
+place; and `SQR`, `SQRT`, `LOG` and `POOL_1D` (windows that tile a row:
+attention temperature tuning, a squared ReLU); and hyper-connections'
 `DSV4_HC_PRE` and `DSV4_HC_POST` (the streams mixed into a block's input and its
 output back into them, as `hip.hyper_connection_pre_mix` and
 `hip.hyper_connection_post_mix`; a mixed value a packed projection reads written

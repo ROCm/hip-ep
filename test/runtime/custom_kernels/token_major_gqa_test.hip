@@ -389,12 +389,11 @@ bool testRejectedArguments() {
          invoke(/*H=*/8, /*G=*/2, /*D=*/64, 1.0F, 1 << 16, mask, nullptr, 1) !=
              0 &&
          invoke(/*H=*/8, /*G=*/2, /*D=*/64, 1.0F, 1 << 16, mask, &row, 0) != 0 &&
-         // Latent attention's widths with fewer than 32 query heads a key
-         // head.
+         // Key and value widths no kernel has.
          hip_token_major_gqa(nullptr, f32, buffer.get(), buffer.get(), mask,
                              static_cast<float *>(buffer.get()), /*B=*/1,
                              /*T=*/1, /*H=*/8, /*G=*/2, /*C=*/256, nullptr, 0,
-                             /*D=*/320, /*Dv=*/256, /*W=*/320, /*maskB=*/1,
+                             /*D=*/320, /*Dv=*/128, /*W=*/320, /*maskB=*/1,
                              1.0F, nullptr, buffer.get(), 1 << 16) != 0 &&
          // A named kernel the call cannot run: WMMA without an instantiation
          // for the head width, or no kernel at all.
@@ -492,6 +491,38 @@ int main() {
               /*maskB=*/1, /*fullyMasked=*/true, "latent prefill",
               /*writtenRows=*/{}, /*withSinks=*/false,
               /*latentValueDimension=*/256);
+  // Every other latent width pair, with query groups the widest grouping
+  // does not divide: 576-wide keys and 512-wide values twenty query heads a
+  // key head (groups of four), 192 and 128 three a key head over a cache of
+  // no whole tiles (one at a time), 320 and 256 sixteen a key head.
+  bool latentWidths = true;
+  struct LatentCase {
+    int64_t tokens, queryHeads, kvHeads, capacity, keys, values;
+    const char *name;
+  };
+  const LatentCase latentCases[] = {
+      {1, 20, 1, 512, 576, 512, "latent 576/512, 20 heads decode"},
+      {21, 40, 2, 256, 576, 512, "latent 576/512, 20 heads prefill"},
+      {3, 16, 1, 512, 576, 512, "latent 576/512, 16 heads"},
+      {1, 48, 16, 100, 192, 128, "latent 192/128, 3 heads decode"},
+      {12, 48, 16, 100, 192, 128, "latent 192/128, 3 heads prefill"},
+      {5, 32, 2, 256, 192, 128, "latent 192/128, 16 heads"},
+      {1, 16, 1, 256, 320, 256, "latent 320/256, 16 heads decode"},
+      {9, 16, 1, 256, 320, 256, "latent 320/256, 16 heads prefill"},
+  };
+  for (const LatentCase &c : latentCases)
+    latentWidths &=
+        runCase(/*B=*/1, c.tokens, c.queryHeads, c.kvHeads, c.capacity, c.keys,
+                /*maskB=*/1, /*fullyMasked=*/false, c.name,
+                /*writtenRows=*/{}, /*withSinks=*/false,
+                /*latentValueDimension=*/c.values);
+  // 512-wide heads without a group that divides them, padded to one at any
+  // step's length: one query head a key head, and three.
+  const bool widestPadded =
+      runCase(/*B=*/1, /*T=*/12, /*H=*/2, /*G=*/2, /*C=*/256, /*D=*/512,
+              /*maskB=*/1, /*fullyMasked=*/false, "D=512 one head a group") &&
+      runCase(/*B=*/1, /*T=*/12, /*H=*/6, /*G=*/2, /*C=*/256, /*D=*/512,
+              /*maskB=*/1, /*fullyMasked=*/false, "D=512 three heads a group");
   // Prompts on the matrix cores (16 tokens or more): every head width they
   // take, twelve query heads a key head, a sparse mask whose dead tiles are
   // skipped, two mask batches with a fully masked row, written rows.
@@ -541,7 +572,8 @@ int main() {
                  llamaPrefill && paddedGroupDecode && paddedWideGroupDecode &&
                  wideDecode && widestDecode && widestPrefill &&
                  writtenRowsDecode && writtenRowsPrefill && sinksDecode &&
-                 sinksPrefill && latentDecode && latentPrefill && wmmaSparse &&
+                 sinksPrefill && latentDecode && latentPrefill && latentWidths &&
+                 widestPadded && wmmaSparse &&
                  wmmaBatches && wmmaWritten && named && rejected
              ? 0
              : 1;
