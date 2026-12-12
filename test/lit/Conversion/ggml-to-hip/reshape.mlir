@@ -1,0 +1,48 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// RUN: hip-mlir-opt %s --split-input-file --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s
+
+// A run of rows, four a block, split into the blocks (a sparse attention's
+// keys pooled): the blocks are the rows over four.
+
+#rows = #ggml.layout<ne = [8, 4*s0, 1, 1], nb = [4, 32, 128*s0, 128*s0], offset = 0>
+#blocks = #ggml.layout<ne = [8, 4, 1*s0, 1], nb = [4, 32, 128, 128*s0], offset = 0>
+
+module attributes {ggml.symbols = [{inputs = [{dimension = 1 : i64, input = "rows", scale = 4 : i64}], maximum = 64 : i64, minimum = 1 : i64, name = "s0", type = "index"}]} {
+// CHECK-LABEL: func.func @rows_in_blocks(
+// CHECK-SAME: %[[ROWS:[^:]+]]: tensor<1x1x?x8xf32>
+// CHECK-DAG: %[[C2:.*]] = arith.constant 2 : index
+// CHECK-DAG: %[[C4:.*]] = arith.constant 4 : index
+// CHECK: %[[EXTENT:.*]] = tensor.dim %[[ROWS]], %[[C2]]
+// CHECK: arith.divui %[[EXTENT]], %[[C4]]
+// CHECK: tensor.reshape %[[ROWS]]
+// CHECK-SAME: -> tensor<1x?x4x8xf32>
+// CHECK-NOT: ggml.
+func.func @rows_in_blocks(%rows: tensor<1x1x?x8xf32, #rows> {ggml.source_name = "rows"})
+    -> tensor<1x?x4x8xf32, #blocks> {
+  %blocks = ggml.reshape %rows
+    : (tensor<1x1x?x8xf32, #rows>) -> tensor<1x?x4x8xf32, #blocks>
+  return %blocks : tensor<1x?x4x8xf32, #blocks>
+}
+}
+
+// -----
+
+// The same two varying extents (a mask of the cells by the step's rows): the
+// same elements.
+
+#mask = #ggml.layout<ne = [1*s0, 1*s1, 1, 1], nb = [2, 2*s0, 2*s0_s1, 2*s0_s1], offset = 0>
+
+module attributes {ggml.symbols = [{inputs = [{dimension = 0 : i64, input = "mask", scale = 1 : i64}], maximum = 64 : i64, minimum = 1 : i64, name = "s0", type = "index"}, {inputs = [{dimension = 1 : i64, input = "mask", scale = 1 : i64}], maximum = 64 : i64, minimum = 1 : i64, name = "s1", type = "index"}, {maximum = 4096 : i64, minimum = 1 : i64, name = "s0_s1", product = ["s0", "s1"], type = "index"}]} {
+// CHECK-LABEL: func.func @same_extents(
+// CHECK-SAME: %[[MASK:[^:]+]]: tensor<1x1x?x?xf16>
+// CHECK-NOT: tensor.reshape
+// CHECK: return %[[MASK]]
+func.func @same_extents(%mask: tensor<1x1x?x?xf16, #mask> {ggml.source_name = "mask"})
+    -> tensor<1x1x?x?xf16, #mask> {
+  %r = ggml.reshape %mask
+    : (tensor<1x1x?x?xf16, #mask>) -> tensor<1x1x?x?xf16, #mask>
+  return %r : tensor<1x1x?x?xf16, #mask>
+}
+}
