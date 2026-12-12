@@ -6588,8 +6588,10 @@ static bool wmmaConfigSupported(const WmmaConfig& c, int N, int K, int gs) {
 // (N=128256). Cached once so LUT validation and the online tuner share it.
 static int dequantMaxGridY() {
     static const int y = [] {
+        int dev = 0;
         hipDeviceProp_t p{};
-        if (hipGetDeviceProperties(&p, 0) != hipSuccess || p.maxGridSize[1] <= 0)
+        if (hipGetDevice(&dev) != hipSuccess ||
+            hipGetDeviceProperties(&p, dev) != hipSuccess || p.maxGridSize[1] <= 0)
             return 65536;
         return p.maxGridSize[1];
     }();
