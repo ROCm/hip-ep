@@ -7417,6 +7417,55 @@ def Hip_QuantizeQ8_1Op : Hip_DpsOp_AutoReifyInfer<"quantize_q8_1"> {
   let hasVerifier = 1;
 }
 
+def Hip_QuantizeQ8_1RowScaledOp :
+    Hip_DpsOp_AutoReify<"quantize_q8_1_row_scaled",
+                        [AttrSizedOperandSegments]> {
+  let summary = "Quantize rows divided by a power of two of their magnitude";
+  let description = [{
+    Each row `[K]` of F32 `activation` `[..., K]` (`K` a multiple of 32) is
+    divided by its divisor
+    `exp(exp_scale * clamp(ceil(log_scale * log(amax_scale * max|row|)),
+    exponent_min, exponent_max))`, each step one F32 operation, and quantized
+    into Q8_1 `outputs[0]` `[..., (K / 32) * 36]` (`ui8`) as
+    `hip.quantize_q8_1` does; the divisors go to F32 `outputs[1]`
+    `[..., 1]`, each times its row's value of the optional F32
+    `multipliers` (`outputs[1]`'s shape) when given: a product the
+    divisor is multiplied back into later, folded in. With `exp_scale` =
+    ln 2 the divisor is a power of two that
+    keeps a row's values, and so its Q8_1 block sums, within a bound
+    (llama.cpp's rescaling of an expert's activation before its down
+    projection, whose product it multiplies back).
+
+    Example:
+    ```mlir
+    hip.quantize_q8_1_row_scaled(%ctx) ins(%x : memref<1x1x8x512xf32, 1>)
+        outs(%q, %s : memref<1x1x8x576xui8, 1>, memref<1x1x8x1xf32, 1>)
+        {K = 512 : i64, amax_scale = 9.765625e-04 : f32,
+         log_scale = 1.44269502 : f32, exponent_min = 0.0 : f32,
+         exponent_max = 127.0 : f32, exp_scale = 0.693147182 : f32}
+    ```
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$activation,
+    Optional<Hip_TensorOrMemRef>:$multipliers,
+    Variadic<Hip_TensorOrMemRef>:$outputs,
+    I64Attr:$K,
+    F32Attr:$amax_scale,
+    F32Attr:$log_scale,
+    F32Attr:$exponent_min,
+    F32Attr:$exponent_max,
+    F32Attr:$exp_scale
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $activation `:` type($activation) `)`
+    (`multipliers` `(` $multipliers^ `:` type($multipliers) `)`)?
+    `outs` `(` $outputs `:` type($outputs) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
 def Hip_SkipRmsNormQ8_1Op : Hip_DpsOp_AutoReify<"skip_rms_norm_q8_1"> {
   let summary = "Residual add and RMS normalization into a Q8_1 activation";
   let description = [{

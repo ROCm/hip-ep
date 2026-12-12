@@ -7,7 +7,9 @@
 // A mixture of experts' down projections, each route times its routing
 // weight, and the routes added in order, as hip.kquant_mul_mat_id_weighted_
 // sum_q8_1: one call instead of a projection, a product and a chain of sums
-// over planes of it; and the experts' biases joined to their products.
+// over planes of it; the experts' biases joined to their products; and a
+// row's rescaling by a power of two of its magnitude before its quantization
+// as hip.quantize_q8_1_row_scaled.
 //
 //===----------------------------------------------------------------------===//
 
@@ -15,6 +17,8 @@
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
+#include "mlir/IR/Dominance.h"
+#include "mlir/IR/Matchers.h"
 
 namespace mlir {
 namespace hip {
@@ -187,6 +191,16 @@ static Value routeWeightsOf(PatternRewriter &rewriter, Value reshaped,
       SmallVector<ReassociationIndices>{{0, 1, 2}, {3}}, shape);
 }
 
+/// An expert-indexed product, or one scaled by a factor (see
+/// FuseKQuantMoeWeightedSum).
+static bool isProjection(Value value) {
+  if (value.getDefiningOp<KQuantMulMatIdQ8_1Op>())
+    return true;
+  auto scaling = value.getDefiningOp<MulOp>();
+  return scaling && (scaling.getLhs().getDefiningOp<KQuantMulMatIdQ8_1Op>() ||
+                     scaling.getRhs().getDefiningOp<KQuantMulMatIdQ8_1Op>());
+}
+
 /// Recognize the left-associated reduction over the selected experts emitted
 /// by the captured GGML graph. The fused target keeps the same slot ordering;
 /// it is not a reassociative reduction.
@@ -245,19 +259,39 @@ struct FuseKQuantMoeWeightedSum final : OpRewritePattern<AddOp> {
         !hasNonShapeUseCount(weighted, selectedExperts))
       return failure();
     // One factor is the experts' projection, the other the routing weights
-    // [1, T, S, 1].
+    // [1, T, S, 1]. The projection may itself be scaled per route first
+    // (hip.quantize_q8_1_row_scaled's divisors multiplied back): those scales
+    // then join the routing weights.
     Value projected = multiply.getLhs();
     Value reshapedWeights = multiply.getRhs();
-    if (!projected.getDefiningOp<KQuantMulMatIdQ8_1Op>())
+    if (!isProjection(projected))
       std::swap(projected, reshapedWeights);
+    MulOp scaling;
+    Value routeScales;
+    if (auto inner = projected.getDefiningOp<MulOp>()) {
+      Value product = inner.getLhs();
+      Value scales = inner.getRhs();
+      if (!product.getDefiningOp<KQuantMulMatIdQ8_1Op>())
+        std::swap(product, scales);
+      if (inner.getCtx() != root.getCtx() ||
+          inner.getResultTensors().size() != 1 ||
+          inner.getResultTensors().front().getType() != weightedType ||
+          scales.getType() != reshapedWeights.getType() ||
+          !hasOnlySemanticUseBy(projected, multiply))
+        return failure();
+      scaling = inner;
+      routeScales = scales;
+      projected = product;
+    }
     auto down = projected.getDefiningOp<KQuantMulMatIdQ8_1Op>();
     auto reshapedWeightsType =
         dyn_cast<RankedTensorType>(reshapedWeights.getType());
     if (!down || down.getCtx() != root.getCtx() ||
         down.getResultTensors().size() != 1 ||
         down.getResultTensors().front().getType() != weightedType ||
-        !hasOnlySemanticUseBy(projected, multiply) || !reshapedWeightsType ||
-        reshapedWeightsType.getRank() != 4 ||
+        !hasOnlySemanticUseBy(projected, scaling ? scaling.getOperation()
+                                                 : multiply.getOperation()) ||
+        !reshapedWeightsType || reshapedWeightsType.getRank() != 4 ||
         !reshapedWeightsType.getElementType().isF32() ||
         reshapedWeightsType.getDimSize(0) != 1 ||
         reshapedWeightsType.getDimSize(1) != outputType.getDimSize(2) ||
@@ -277,6 +311,33 @@ struct FuseKQuantMoeWeightedSum final : OpRewritePattern<AddOp> {
       return failure();
 
     Value quantizedActivation = down.getQuantizedActivation();
+    if (scaling) {
+      // A power of two times a weight is exact, so scaling the weights
+      // instead of the products changes no product. The divisors' producer
+      // multiplies them when it can read the weights.
+      auto divisors = routeScales.getDefiningOp<QuantizeQ8_1RowScaledOp>();
+      auto function = root->getParentOfType<func::FuncOp>();
+      if (divisors && !divisors.getMultipliers() &&
+          routeScales == divisors.getResultTensors()[1] &&
+          hasSingleNonShapeUse(routeScales) && function &&
+          DominanceInfo(function).properlyDominates(reshapedWeights,
+                                                    divisors)) {
+        rewriter.modifyOpInPlace(divisors, [&] {
+          divisors.getMultipliersMutable().assign(reshapedWeights);
+        });
+        reshapedWeights = routeScales;
+      } else {
+        Value init = createGgmlEmptyTensor(
+            rewriter, scaling.getLoc(), reshapedWeightsType, reshapedWeights);
+        if (!init)
+          return failure();
+        reshapedWeights =
+            MulOp::create(rewriter, scaling.getLoc(), root.getCtx(),
+                          routeScales, reshapedWeights, init)
+                .getResultTensors()
+                .front();
+      }
+    }
     Value routeWeights = routeWeightsOf(rewriter, reshapedWeights, idsType);
     // The experts' bias, when the projection carries one, goes along: it is
     // added before the routing weights.
@@ -310,9 +371,179 @@ struct FuseKQuantMoeWeightedSum final : OpRewritePattern<AddOp> {
     replaceShapeOnlyUses(rewriter, multiply.getResultTensors().front(),
                          quantizedActivation);
     rewriter.eraseOp(multiply);
+    if (scaling) {
+      replaceShapeOnlyUses(rewriter, scaling.getResultTensors().front(),
+                           quantizedActivation);
+      rewriter.eraseOp(scaling);
+    }
     replaceShapeOnlyUses(rewriter, down.getResultTensors().front(),
                          quantizedActivation);
     rewriter.eraseOp(down);
+    return success();
+  }
+};
+
+/// The single F32 value of a splat constant.
+static std::optional<float> splatValue(Value value) {
+  auto constant = value.getDefiningOp<ConstantOp>();
+  if (!constant || !constant.getValue())
+    return std::nullopt;
+  auto elements = dyn_cast<DenseFPElementsAttr>(*constant.getValue());
+  if (!elements || !elements.isSplat() || !elements.getElementType().isF32())
+    return std::nullopt;
+  return elements.getSplatValue<APFloat>().convertToFloat();
+}
+
+/// `value` = hip.mul(input, constant) in either order: the input and the
+/// constant.
+static std::optional<std::pair<Value, float>> scaledBy(Value value) {
+  auto multiply = value.getDefiningOp<MulOp>();
+  if (!multiply || multiply.getResultTensors().size() != 1 ||
+      !hasSingleNonShapeUse(multiply.getResultTensors().front()))
+    return std::nullopt;
+  if (std::optional<float> factor = splatValue(multiply.getRhs()))
+    return std::make_pair(multiply.getLhs(), *factor);
+  if (std::optional<float> factor = splatValue(multiply.getLhs()))
+    return std::make_pair(multiply.getRhs(), *factor);
+  return std::nullopt;
+}
+
+/// llama.cpp's rescaling of an activation by a power of two of each row's
+/// largest magnitude (build_amax_src1_f16), divided before the quantization:
+///
+///   %e = exp(c5 * max(min(ceil(c2 * log(c1 * reduce_max(abs(%h)))), c3), c4))
+///   %q = hip.quantize_q8_1(hip.div(%h, %e))
+///
+/// as one hip.quantize_q8_1_row_scaled(%h) -> (%q, %e): the row's magnitude,
+/// its divisor and its Q8_1 blocks in one kernel. What else reads %e (the
+/// product multiplied back) reads the divisors.
+struct FuseRowScaledQuantize final : OpRewritePattern<QuantizeQ8_1Op> {
+  explicit FuseRowScaledQuantize(MLIRContext *context)
+      : OpRewritePattern<QuantizeQ8_1Op>(context, PatternBenefit(3)) {}
+
+  LogicalResult matchAndRewrite(QuantizeQ8_1Op quantize,
+                                PatternRewriter &rewriter) const override {
+    if (quantize.getResultTensors().size() != 1)
+      return failure();
+    auto division = quantize.getActivation().getDefiningOp<DivOp>();
+    if (!division || division.getResultTensors().size() != 1 ||
+        !hasSingleNonShapeUse(division.getResultTensors().front()))
+      return failure();
+    Value rows = division.getLhs();
+    Value divisors = division.getRhs();
+    auto rowsType = dyn_cast<RankedTensorType>(rows.getType());
+    auto divisorsType = dyn_cast<RankedTensorType>(divisors.getType());
+    if (!rowsType || !divisorsType || rowsType.getRank() < 2 ||
+        divisorsType.getRank() != rowsType.getRank() ||
+        !rowsType.getElementType().isF32() ||
+        divisors.getType() !=
+            RankedTensorType::get(
+                [&] {
+                  SmallVector<int64_t> shape(rowsType.getShape());
+                  shape.back() = 1;
+                  return shape;
+                }(),
+                rowsType.getElementType()) ||
+        division.getResultTensors().front().getType() != rowsType)
+      return failure();
+    // Shape-only reads of what is erased are rebuilt from the tokens, the
+    // one extent that may vary.
+    for (int64_t dimension : llvm::seq<int64_t>(rowsType.getRank()))
+      if (dimension != 1 && rowsType.isDynamicDim(dimension))
+        return failure();
+
+    // %e = exp(c5 * clamp(ceil(c2 * log(c1 * amax)), c4, c3))
+    auto exp = divisors.getDefiningOp<ExpOp>();
+    if (!exp || exp.getResultTensors().size() != 1)
+      return failure();
+    auto exponent = scaledBy(exp.getX());
+    if (!exponent)
+      return failure();
+    auto lower = exponent->first.getDefiningOp<MaxOp>();
+    if (!lower || !hasSingleNonShapeUse(lower.getResultTensors().front()))
+      return failure();
+    std::optional<float> exponentMin = splatValue(lower.getRhs());
+    auto upper = lower.getLhs().getDefiningOp<MinOp>();
+    if (!exponentMin || !upper ||
+        !hasSingleNonShapeUse(upper.getResultTensors().front()))
+      return failure();
+    std::optional<float> exponentMax = splatValue(upper.getRhs());
+    auto ceil = upper.getLhs().getDefiningOp<CeilOp>();
+    if (!exponentMax || !ceil ||
+        !hasSingleNonShapeUse(ceil.getResultTensors().front()) ||
+        *exponentMin > *exponentMax)
+      return failure();
+    auto logarithm = scaledBy(ceil.getX());
+    if (!logarithm)
+      return failure();
+    auto log = logarithm->first.getDefiningOp<LogOp>();
+    if (!log || !hasSingleNonShapeUse(log.getResultTensors().front()))
+      return failure();
+    auto magnitude = scaledBy(log.getX());
+    if (!magnitude)
+      return failure();
+    auto maximum = magnitude->first.getDefiningOp<ReduceMaxOp>();
+    if (!maximum || !hasSingleNonShapeUse(maximum.getResultTensors().front()) ||
+        maximum.getKeepdims() != 0)
+      return failure();
+    // The maximum over each row: abs(%h) [..., K] expanded to [..., 1, K],
+    // reduced over its last axis.
+    auto expand = maximum.getData().getDefiningOp<tensor::ExpandShapeOp>();
+    DenseIntElementsAttr axes;
+    if (!expand || !hasSingleNonShapeUse(expand.getResult()) ||
+        !matchPattern(maximum.getAxes(), m_Constant(&axes)) ||
+        axes.getNumElements() != 1)
+      return failure();
+    const int64_t expandedRank = expand.getResultType().getRank();
+    const int64_t axis = (*axes.getValues<APInt>().begin()).getSExtValue();
+    if (expandedRank != rowsType.getRank() + 1 ||
+        (axis != expandedRank - 1 && axis != -1) ||
+        expand.getResultType().getDimSize(expandedRank - 2) != 1 ||
+        expand.getResultType().getDimSize(expandedRank - 1) !=
+            rowsType.getShape().back() ||
+        maximum.getResultTensors().front().getType() != divisorsType)
+      return failure();
+    auto abs = expand.getSrc().getDefiningOp<AbsOp>();
+    if (!abs || abs.getX() != rows ||
+        !hasSingleNonShapeUse(abs.getResultTensors().front()))
+      return failure();
+    for (Operation *op :
+         {exp.getOperation(), lower.getOperation(), upper.getOperation(),
+          ceil.getOperation(), log.getOperation(), maximum.getOperation(),
+          abs.getOperation()})
+      if (op->getOperand(0) != quantize.getCtx())
+        return failure();
+
+    auto fused = QuantizeQ8_1RowScaledOp::create(
+        rewriter, quantize.getLoc(),
+        TypeRange{quantize.getResultTensors().front().getType(), divisorsType},
+        quantize.getCtx(), rows, /*multipliers=*/Value(),
+        ValueRange{quantize.getOutput(), exp.getY()}, quantize.getKAttr(),
+        rewriter.getF32FloatAttr(magnitude->second),
+        rewriter.getF32FloatAttr(logarithm->second),
+        rewriter.getF32FloatAttr(*exponentMin),
+        rewriter.getF32FloatAttr(*exponentMax),
+        rewriter.getF32FloatAttr(exponent->second));
+    for (NamedAttribute attribute : quantize->getAttrs())
+      if (attribute.getName().getValue().starts_with("ggml."))
+        fused->setAttr(attribute.getName(), attribute.getValue());
+    rewriter.replaceOp(quantize, fused.getResultTensors()[0]);
+    rewriter.replaceAllUsesWith(exp.getResultTensors().front(),
+                                fused.getResultTensors()[1]);
+    // Destination-style operations keep their write effects when their
+    // results are dead: erase the chain, users first.
+    Operation *exponentScale = exp.getX().getDefiningOp();
+    Operation *logScale = ceil.getX().getDefiningOp();
+    Operation *magnitudeScale = log.getX().getDefiningOp();
+    for (Operation *op :
+         {division.getOperation(), exp.getOperation(), exponentScale,
+          lower.getOperation(), upper.getOperation(), ceil.getOperation(),
+          logScale, log.getOperation(), magnitudeScale, maximum.getOperation(),
+          expand.getOperation(), abs.getOperation()}) {
+      for (Value result : op->getResults())
+        replaceShapeOnlyUses(rewriter, result, rows);
+      rewriter.eraseOp(op);
+    }
     return success();
   }
 };
@@ -378,6 +609,10 @@ struct FoldKQuantExpertBias final : OpRewritePattern<AddOp> {
 void populateHipKQuantMoeFusionPatterns(RewritePatternSet &patterns) {
   patterns.add<FoldKQuantExpertBias, FuseKQuantMoeWeightedSum>(
       patterns.getContext());
+}
+
+void populateHipRowScaledQuantizeFusionPatterns(RewritePatternSet &patterns) {
+  patterns.add<FuseRowScaledQuantize>(patterns.getContext());
 }
 
 } // namespace hip

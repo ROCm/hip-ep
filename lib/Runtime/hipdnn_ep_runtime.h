@@ -2169,6 +2169,16 @@ int wrap_quantize_q8_1(RuntimeState *state, const float *activation,
                        void *quantized_activation, int64_t M, int64_t K,
                        int64_t batch_count);
 
+// hip.quantize_q8_1_row_scaled: `rows` rows [K], each divided by its divisor
+// (hip_custom_kernels.h, hip_quantize_q8_1_row_scaled) into Q8_1, and the
+// divisors [rows].
+int wrap_quantize_q8_1_row_scaled(RuntimeState *state, const float *activation,
+                                  void *quantized_activation, float *scales,
+                                  int64_t rows, int64_t K, float amax_scale,
+                                  float log_scale, float exponent_min,
+                                  float exponent_max, float exp_scale,
+                                  const float *multipliers);
+
 // The leading three extents of each operand, which must agree.
 int wrap_skip_rms_norm_q8_1(RuntimeState *state, const float *input,
                             const float *skip, const float *gamma, float *sum,

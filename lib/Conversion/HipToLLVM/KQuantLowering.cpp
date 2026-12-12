@@ -113,6 +113,35 @@ struct QuantizeQ8_1OpLowering : public ConvertOpToLLVMPattern<QuantizeQ8_1Op> {
   }
 };
 
+/// Every row of the activation, its leading extents folded.
+struct QuantizeQ8_1RowScaledOpLowering
+    : public ConvertOpToLLVMPattern<QuantizeQ8_1RowScaledOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(QuantizeQ8_1RowScaledOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto [rows, batch] =
+        getRowsAndBatch(cast<MemRefType>(op.getActivation().getType()),
+                        adaptor.getActivation(), rewriter, loc);
+    Value allRows = LLVM::MulOp::create(rewriter, loc, rows, batch);
+    return callWrapper(
+        op, kWrapQuantizeQ8_1RowScaled, adaptor.getCtx(),
+        {adaptor.getActivation(), adaptor.getOutputs()[0],
+         adaptor.getOutputs()[1]},
+        {allRows, createI64(rewriter, loc, op.getK()),
+         f32Constant(op.getAmaxScaleAttr(), rewriter, loc),
+         f32Constant(op.getLogScaleAttr(), rewriter, loc),
+         f32Constant(op.getExponentMinAttr(), rewriter, loc),
+         f32Constant(op.getExponentMaxAttr(), rewriter, loc),
+         f32Constant(op.getExpScaleAttr(), rewriter, loc),
+         optionalPointer(op.getMultipliers(), adaptor.getMultipliers(),
+                         rewriter, loc)},
+        rewriter);
+  }
+};
+
 struct SkipRmsNormQ8_1OpLowering
     : public ConvertOpToLLVMPattern<SkipRmsNormQ8_1Op> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
@@ -380,12 +409,13 @@ struct TokenMajorGqaOpLowering
 
 void populateKQuantLoweringPatterns(const LLVMTypeConverter &converter,
                                     RewritePatternSet &patterns) {
-  patterns.add<
-      QuantizeQ8_1OpLowering, SkipRmsNormQ8_1OpLowering, KQuantMatmulOpLowering,
-      KQuantMatmulQ8_1OpLowering, KQuantSwigluQ8_1OpLowering,
-      KQuantMulMatIdQ8_1OpLowering, KQuantMulMatIdSwigluQ8_1OpLowering,
-      KQuantMulMatIdWeightedSumQ8_1OpLowering, TokenMajorGqaOpLowering>(
-      converter);
+  patterns
+      .add<QuantizeQ8_1OpLowering, QuantizeQ8_1RowScaledOpLowering,
+           SkipRmsNormQ8_1OpLowering, KQuantMatmulOpLowering,
+           KQuantMatmulQ8_1OpLowering, KQuantSwigluQ8_1OpLowering,
+           KQuantMulMatIdQ8_1OpLowering, KQuantMulMatIdSwigluQ8_1OpLowering,
+           KQuantMulMatIdWeightedSumQ8_1OpLowering, TokenMajorGqaOpLowering>(
+          converter);
 }
 
 } // namespace hip
