@@ -67,7 +67,7 @@ struct HyperConnectionUpPreMix final
     int64_t k = mm.getK();
     if (mm.getBits() != 4 || mm.getZeroPoints() || mm.getGIdx() ||
         mm.getScaleElemSize() != 2 || !isPowerOfTwo(mm.getBlockSize()) ||
-        mm.getBlockSize() < 32 || k % 32 != 0 || k > kMaxK ||
+        mm.getBlockSize() < 32 || k % mm.getBlockSize() != 0 || k > kMaxK ||
         branches * k > kMaxBranchesTimesK || mm.getN() != branches * hidden)
       return rewriter.notifyMatchFailure(pre, "matmul shape not served");
 
