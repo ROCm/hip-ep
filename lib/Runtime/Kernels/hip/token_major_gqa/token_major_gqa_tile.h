@@ -54,19 +54,11 @@ constexpr int kTileUnsupported = -2;
 int launchTileAttention(const TileAttentionArgs &args);
 
 // The matrix-core (WMMA, RDNA3) kernel's instantiations
-// (token_major_gqa_wmma.hip): keys a step, 32 or 64, and query rows a block,
-// 32 or 64 (16 a pair of waves).
-struct WmmaConfig {
-  int keyTile = 32;
-  int rowWaves = 4;
-};
 
 // Whether the WMMA kernel takes the call in `config`, and runs it there:
 // kTileUnsupported when it does not. It needs no scratch.
-bool wmmaAttentionTakes(const TileAttentionArgs &args,
-                        const WmmaConfig &config);
-int launchWmmaAttention(const TileAttentionArgs &args,
-                        const WmmaConfig &config);
+bool wmmaAttentionTakes(const TileAttentionArgs &args);
+int launchWmmaAttention(const TileAttentionArgs &args);
 
 // Which kernel runs a call (token_major_gqa_plan.hip): the autotune
 // resolver's choice (autotune/token_major_gqa), from the measured table for
@@ -75,7 +67,6 @@ int launchWmmaAttention(const TileAttentionArgs &args,
 enum class AttentionKernel { Tile, Wmma };
 struct AttentionPlan {
   AttentionKernel kernel = AttentionKernel::Tile;
-  WmmaConfig wmma;
 };
 AttentionPlan planAttention(const TileAttentionArgs &args);
 // The call's autotune request, and the plan of an autotune config.

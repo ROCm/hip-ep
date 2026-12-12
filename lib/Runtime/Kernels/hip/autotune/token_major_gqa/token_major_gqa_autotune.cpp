@@ -42,9 +42,9 @@ namespace {
 
 namespace fbs = hipdnn_ep::token_major_gqa_autotune::fbs;
 
-constexpr uint32_t kSchemaVersion = 1;
+constexpr uint32_t kSchemaVersion = 2;
 // Bump with a change to what a config means or to the kernels it names.
-constexpr const char kKernelAbi[] = "token-major-gqa-v1";
+constexpr const char kKernelAbi[] = "token-major-gqa-v2";
 constexpr const char kLogVariable[] = "HIPDNN_TOKEN_MAJOR_GQA_LUT_LOG";
 constexpr const char kGpuFreeArchVariable[] = "HIPDNN_EP_TOKEN_MAJOR_GQA_ARCH";
 
@@ -62,43 +62,24 @@ void logLine(const char *line) {
     std::fprintf(stderr, "%s\n", line);
 }
 
-// ---------------------------------------------------------------------------
-// Kernel facts (token_major_gqa_wmma.hip's instantiations)
-// ---------------------------------------------------------------------------
-
-bool wmmaKnobs(int keyTile, int queryRows) {
-  return (keyTile == 32 || keyTile == 64) &&
-         (queryRows == 32 || queryRows == 64);
-}
-
-bool wmmaInstantiated(int headDim, int keyTile, int queryRows) {
-  return (headDim == 64 || headDim == 128 || headDim == 256) &&
-         wmmaKnobs(keyTile, queryRows);
+// The head widths token_major_gqa_wmma.hip instantiates.
+bool wmmaInstantiated(int headDim) {
+  return headDim == 64 || headDim == 128 || headDim == 256 || headDim == 512;
 }
 
 bool validConfig(const TokenMajorGqaRequest &request,
                  const TokenMajorGqaConfig &config) {
-  if (config.kernel == TokenMajorGqaKernel::Tile)
-    return true;
-  return request.wmma_available &&
-         wmmaInstantiated(request.head_dim, config.key_tile,
-                          config.query_rows);
+  return config.kernel == TokenMajorGqaKernel::Tile ||
+         (request.wmma_available && wmmaInstantiated(request.head_dim));
 }
 
-// The matrix-core kernel for steps of 16 tokens or more, in the
-// instantiation each head width ran best in on gfx1151 over a 512-token step
-// against a 16K cache: wider heads want fewer keys a step (the values'
-// accumulators fill the registers), narrower ones more. llama.cpp's tile
+// The matrix-core kernel for steps of 16 tokens or more, llama.cpp's tile
 // kernel otherwise.
 TokenMajorGqaConfig heuristic(const TokenMajorGqaRequest &request) {
-  TokenMajorGqaConfig config{TokenMajorGqaKernel::Wmma, 32, 64};
-  if (request.head_dim <= 64)
-    config = {TokenMajorGqaKernel::Wmma, 64, 32};
-  else if (request.head_dim <= 128)
-    config = {TokenMajorGqaKernel::Wmma, 64, 64};
-  if (request.seq_q < kWmmaMinTokens || !validConfig(request, config))
-    return {TokenMajorGqaKernel::Tile, 0, 0};
-  return config;
+  const TokenMajorGqaConfig wmma{TokenMajorGqaKernel::Wmma};
+  if (request.seq_q < kWmmaMinTokens || !validConfig(request, wmma))
+    return {TokenMajorGqaKernel::Tile};
+  return wmma;
 }
 
 // ---------------------------------------------------------------------------
@@ -157,12 +138,10 @@ bool compatible(const fbs::TokenMajorGqaAutotuneLut *lut) {
   return true;
 }
 
-// A config names a kernel, and a matrix-core config an instantiation's knobs.
+// A config names a kernel.
 bool configConsistent(const fbs::TokenMajorGqaTuneConfig &c) {
-  if (c.kernel() == fbs::TokenMajorGqaKernel::Tile)
-    return c.key_tile() == 0 && c.query_rows() == 0;
-  return c.kernel() == fbs::TokenMajorGqaKernel::Wmma &&
-         wmmaKnobs(c.key_tile(), c.query_rows());
+  return c.kernel() == fbs::TokenMajorGqaKernel::Tile ||
+         c.kernel() == fbs::TokenMajorGqaKernel::Wmma;
 }
 
 void loadBuffer(Table &t, const unsigned char *data, size_t size) {
@@ -196,8 +175,7 @@ void loadBuffer(Table &t, const unsigned char *data, size_t size) {
     t.pool.push_back(TokenMajorGqaConfig{
         c->kernel() == fbs::TokenMajorGqaKernel::Wmma
             ? TokenMajorGqaKernel::Wmma
-            : TokenMajorGqaKernel::Tile,
-        c->key_tile(), c->query_rows()});
+            : TokenMajorGqaKernel::Tile});
   }
   for (const fbs::TokenMajorGqaTunePoint *p : *lut->points()) {
     const unsigned index = p->config();
@@ -264,11 +242,9 @@ void describe(char *buffer, size_t size, const char *how,
       r.head_dim, r.batch, r.num_heads, r.kv_num_heads, r.seq_q, r.seq_kv);
   if (written < 0 || static_cast<size_t>(written) >= size)
     return;
-  if (out.config.kernel == TokenMajorGqaKernel::Tile)
-    std::snprintf(buffer + written, size - written, "tile");
-  else
-    std::snprintf(buffer + written, size - written, "wmma(keys=%d,rows=%d)",
-                  out.config.key_tile, out.config.query_rows);
+  std::snprintf(buffer + written, size - written, "%s",
+                out.config.kernel == TokenMajorGqaKernel::Tile ? "tile"
+                                                               : "wmma");
   if (out.source == autotune::TuneSource::Nearest) {
     const size_t used = std::strlen(buffer);
     std::snprintf(buffer + used, size - used, " d=%.3f", out.distance);
