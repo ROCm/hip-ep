@@ -502,7 +502,9 @@ bool invalidFormat(hipStream_t stream) {
           stream, buffer.get(), buffer.get(), buffer.get(),
           static_cast<const int32_t *>(buffer.get()),
           static_cast<float *>(buffer.get()), 1, 1, kSelected, kExperts, kN, kK,
-          HIP_KQUANT_FORMAT_Q4_K, -1, flag.device.get()) != -1) {
+          HIP_KQUANT_FORMAT_Q4_K, -1, /*gate_bias=*/nullptr,
+          /*up_bias=*/nullptr, /*alpha=*/0.0f, /*beta=*/0.0f, /*limit=*/0.0f,
+          flag.device.get()) != -1) {
     std::fprintf(stderr, "%s: an unknown up format was accepted\n", kTestName);
     return false;
   }
