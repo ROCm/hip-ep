@@ -245,6 +245,11 @@ void PromoteStridedHipOperandsPass::runOnOperation() {
         continue;
       if (concat && isContiguousView(type))
         continue;
+      // The Winograd conv reads its residual through pointer + offset, so a
+      // contiguous view (a packed concat slot) needs no copy.
+      if (auto wg = dyn_cast<WinogradConvOp>(consumer);
+          wg && input->get() == wg.getResidual() && isContiguousView(type))
+        continue;
       temporaries.push_back(materializeIdentityLayoutCopy(*input, consumer));
     }
 
