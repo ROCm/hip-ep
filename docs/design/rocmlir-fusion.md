@@ -425,6 +425,31 @@ as HIP transposes when the input innermost dimension has at least 8 elements
 (`peel-min-output-elements`). These limits are where peeling starts to win in a
 sweep of 2 to 256 elements on gfx1151; the crossover was the same for f16, f32
 and i8.
+
+The input limit depends on what the transpose reads. When the transpose reads
+a module input, the ops after it fuse into the kernel and save their passes
+over the tensor, so the kernel beats a separate transpose until the input
+innermost dimension is large. When it reads a value that the module's
+elementwise ops compute, the kernel only saves the transpose's own pass, and
+the strided side costs more than that from a smaller input innermost
+dimension. Such a transpose leaves the kernel at `peel-min-computed-input-elements`
+(3) instead. A sweep of the input innermost dimension of 2 to 7 on a multiply
+followed by a transpose, at 1152x1344 and 2304x2688 in f16 and f32, found the
+kernel slower than the multiply and a HIP transpose from 3 elements up, by a
+margin that grows with the dimension. At 2 elements the kernel was faster.
+A 4x pixel unshuffle reads an innermost dimension of 4 and falls on the
+peeled side; a 2x unshuffle reads 2 and stays in the kernel, where the two
+forms tie.
+
+A transpose that reads, through static reshapes, the result of another
+transpose that moves the innermost dimension skips the input limit: in one
+kernel the two strided sides compound, and the HIP transpose reads the buffer
+that the first transpose writes. Only a transpose at the edge of the module is
+peeled, so the first transpose of such a chain leaves the kernel only when it
+also reads a module input and meets both limits. When it sits between the
+module's elementwise ops and the second transpose, it stays in the kernel and
+only the second one runs as a HIP transpose.
+
 The peeled transposes are:
 
 - a result transpose, with the static reshapes around it, that only module

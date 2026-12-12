@@ -329,7 +329,13 @@ def FuseRocMlirAnchorPass
            /*default=*/"8",
            "A transpose at the edge of a standalone elementwise module leaves "
            "the kernel only when its input innermost dimension has at least "
-           "this many elements.">,
+           "this many elements, unless it reads another transpose that moves "
+           "the innermost dimension.">,
+    Option<"peelMinComputedInputElements", "peel-min-computed-input-elements",
+           "int64_t", /*default=*/"3",
+           "The limit that replaces peel-min-input-elements for a transpose "
+           "that reads a value the module computes, so that it follows the "
+           "module's elementwise ops, instead of reading a module input.">,
     Option<"peelMinOutputElements", "peel-min-output-elements", "int64_t",
            /*default=*/"32",
            "A transpose at the edge of a standalone elementwise module leaves "

@@ -1539,11 +1539,39 @@ private:
       int64_t size = cast<ShapedType>(value.getType()).getShape().back();
       return !ShapedType::isDynamic(size) && size >= elements;
     };
-    auto movesInnermost = [&](TransposeOp transpose) {
+    auto permMovesInnermost = [](TransposeOp transpose) {
       ArrayAttr perm = transpose.getPerm();
       int64_t last = static_cast<int64_t>(perm.size()) - 1;
-      if (last <= 0 || cast<IntegerAttr>(perm[last]).getInt() == last)
+      return last > 0 && cast<IntegerAttr>(perm[last]).getInt() != last;
+    };
+    // Two innermost-moving transposes in one kernel compound their strides,
+    // so a transpose that reads another one (through reshapes) is peeled
+    // however small its input's innermost dimension is: the HIP transpose then
+    // reads the buffer that the first one writes.
+    auto readsInnermostMove = [&](Value value) {
+      while (Operation *def = value.getDefiningOp()) {
+        if (auto producer = dyn_cast<TransposeOp>(def))
+          return permMovesInnermost(producer);
+        if (!isTosaLowerableReshape(def))
+          return false;
+        value = def->getOperand(0);
+      }
+      return false;
+    };
+    // A transpose that reads what the module computes follows the module's
+    // elementwise ops, as opposed to one that reads a module input.
+    auto readsComputedValue = [](Value value) {
+      while (Operation *def = value.getDefiningOp()) {
+        if (!isTosaLowerableReshape(def))
+          return true;
+        value = def->getOperand(0);
+      }
+      return !isa<BlockArgument>(value);
+    };
+    auto movesInnermost = [&](TransposeOp transpose) {
+      if (!permMovesInnermost(transpose))
         return false;
+      ArrayAttr perm = transpose.getPerm();
       // hip_transpose handles at most eight dimensions; a longer permutation
       // stays in the kernel.
       if (static_cast<int64_t>(perm.size()) > 8)
@@ -1553,7 +1581,15 @@ private:
       if (getElementTypeOrSelf(transpose.getInput().getType())
               .getIntOrFloatBitWidth() < 8)
         return false;
-      return innermostAtLeast(transpose.getInput(), peelMinInputElements) &&
+      // When the elementwise ops feed the transpose, the fused kernel loses
+      // to the separate transpose from a smaller input innermost dimension
+      // than when the transpose reads a module input, where fusing the ops
+      // after it saves their passes over the tensor.
+      int64_t minInput = readsComputedValue(transpose.getInput())
+                             ? peelMinComputedInputElements
+                             : peelMinInputElements;
+      return (innermostAtLeast(transpose.getInput(), minInput) ||
+              readsInnermostMove(transpose.getInput())) &&
              innermostAtLeast(transpose->getResult(0), peelMinOutputElements);
     };
     auto storable = [&](Value value) {
