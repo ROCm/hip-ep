@@ -75,44 +75,43 @@ weights in any of GGML's block formats but the ternary ones
 the I-quants IQ1_S to IQ4_XS, and Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL and
 MXFP4) or dense F32/F16, F16 KV caches, and the operations
 `lib/HipepBackend/Ops.cpp` lists - `ADD`, `MUL`, `RMS_NORM`, `MUL_MAT` (by
-packed, F32, F16 or BF16 weights; a packed weight of a matrix per head, a
-latent attention's, decoded each run for a dense batched product), `ROPE` (normal, NEOX and multi-section,
-with YaRN), `GLU` (SwiGLU, SWIGLU_OAI, GEGLU and GEGLU_ERF,
-of two operands or the halves of one), `GET_ROWS` (F32 or I32, F16 by one
-vector of indices, or the rows of one packed table, decoded), `SET_ROWS` (F32 rows
-into an F16 cache, or an F32 state), `FLASH_ATTN_EXT` (masked, with or without attention sinks,
-head widths 40 to 128 and 256, on llama.cpp's tile kernel), the views (`VIEW`,
-`RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K` (more
-than 32 a row of F32 by a radix selection, others by sorting each row whole; as
-many as the row, each row's indices),
-`SUM_ROWS`, `SUB`, `DIV`, `SCALE` and `CLAMP`, the experts' `MUL_MAT_ID`
-and their biases' `ADD_ID`, `PAD` (zeros; llama.cpp's backend sampling
-pads the logits by a row) and `REPEAT` (also of one to the step's rows); and
-hybrid models' recurrent layers (Qwen3.5/3.6, Mamba-2): `SSM_CONV`,
-`GATED_DELTA_NET` (a gate per value head), `SSM_SCAN` (one decay a head, states
-of up to 256), `UNARY` (SiLU, sigmoid, softplus, exp, neg, tanh, abs, sign,
-ReLU, GELU, floor, ceil), `CONT`, `CPY`, `FILL` (F32 or F16), `CONCAT` and
-`ARANGE`, their states updated in place; and `SQR`, `SQRT`, `LOG` and `POOL_1D`
-(windows that tile a row: attention temperature tuning, a squared ReLU); and hyper-connections' `DSV4_HC_PRE` and `DSV4_HC_POST` (the
-streams mixed into a block's input and its output back into them, as
-`hip.hyper_connection_pre_mix` and `hip.hyper_connection_post_mix`; a mixed
-value a packed projection reads written in Q8_1 as well; a post mix and the
-next mix's normalization as one `hip.hyper_connection_post_mix_norm`); and
-sparse attention's `LIGHTNING_INDEXER` (the indexer's scores: two products
-around a ReLU, plus the mask; one stream's as `hip.lightning_indexer`, one
-kernel) and `TOP_K_MASK` (a mask that keeps the picked blocks' cells,
-`hip.top_k_mask`). Several
-sequences are
-taken over one KV cache (`-kvu`); a cache of a stream per sequence is refused.
-With them it takes DFlash speculative decoding (`--spec-type draft-dflash`):
-the target's verifying step, which writes the layers' inputs the draft reads
-into column ranges of one F32 state, and the draft's steps; multi-token
-prediction (`draft-mtp`, the target's own next-token layer); and DFlash2's
-(`draft-dflash2`), whose draft adds token-wise convolutions (`REPEAT`,
+packed, F32, F16 or BF16 weights; a packed weight of a matrix per head, a latent
+attention's, decoded each run for a dense batched product), `ROPE` (normal, NEOX
+and multi-section, with YaRN), `GLU` (SwiGLU, SWIGLU_OAI, GEGLU and GEGLU_ERF,
+of two operands or the halves of one), `GET_ROWS` (F32 or I32, F16 by one vector
+of indices, or the rows of one packed table, decoded), `SET_ROWS` (F32 rows into
+an F16 cache, or an F32 state), `FLASH_ATTN_EXT` (masked, with or without
+attention sinks, head widths 40 to 128, 256 and, grouped, 512, on llama.cpp's
+tile kernel), the views (`VIEW`, `RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's
+`SOFT_MAX`, `ARGSORT`, `TOP_K` (more than 32 a row of F32 by a radix selection,
+others by sorting each row whole; as many as the row, each row's indices),
+`SUM_ROWS`, `SUB`, `DIV`, `SCALE` and `CLAMP`, the experts' `MUL_MAT_ID` and
+their biases' `ADD_ID`, `PAD` (zeros; llama.cpp's backend sampling pads the
+logits by a row) and `REPEAT` (also of one to the step's rows); and hybrid
+models' recurrent layers (Qwen3.5/3.6, Mamba-2): `SSM_CONV`, `GATED_DELTA_NET`
+(a gate per value head), `SSM_SCAN` (one decay a head, states of up to 256),
+`UNARY` (SiLU, sigmoid, softplus, exp, neg, tanh, abs, sign, ReLU, GELU, floor,
+ceil), `CONT`, `CPY`, `FILL` (F32 or F16), `CONCAT` and `ARANGE`, their states
+updated in place; and `SQR`, `SQRT`, `LOG` and `POOL_1D` (windows that tile a
+row: attention temperature tuning, a squared ReLU); and hyper-connections'
+`DSV4_HC_PRE` and `DSV4_HC_POST` (the streams mixed into a block's input and its
+output back into them, as `hip.hyper_connection_pre_mix` and
+`hip.hyper_connection_post_mix`; a mixed value a packed projection reads written
+in Q8_1 as well; a post mix and the next mix's normalization as one
+`hip.hyper_connection_post_mix_norm`); and sparse attention's
+`LIGHTNING_INDEXER` (the indexer's scores: two products around a ReLU, plus the
+mask; one stream's as `hip.lightning_indexer`, one kernel) and `TOP_K_MASK` (a
+mask that keeps the picked blocks' cells, `hip.top_k_mask`). Several sequences
+are taken over one KV cache (`-kvu`); a cache of a stream per sequence is
+refused. With them it takes DFlash speculative decoding (`--spec-type
+draft-dflash`): the target's verifying step, which writes the layers' inputs the
+draft reads into column ranges of one F32 state, and the draft's steps;
+multi-token prediction (`draft-mtp`, the target's own next-token layer); and
+DFlash2's (`draft-dflash2`), whose draft adds token-wise convolutions (`REPEAT`,
 left-padded views) and a selector over the top candidates (rows of packed
-selector embeddings, a batched product). Whatever it does not
-compile, ggml-hip runs (`HIPEP_BACKEND_OPS` narrows what it compiles, as a
-model it takes in part).
+selector embeddings, a batched product). Whatever it does not compile, ggml-hip
+runs (`HIPEP_BACKEND_OPS` narrows what it compiles, as a model it takes in
+part).
 
 ## The library
 
