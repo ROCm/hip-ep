@@ -18,6 +18,7 @@ add_library(GgmlToHip STATIC
   ProjectionMerging.cpp
   QuantizePrologueFusion.cpp
   RmsNormScaleFusion.cpp
+  RowProgramFusion.cpp
   SparseAttentionConversion.cpp
   MoeRoutingFusion.cpp
   WeightPrefetch.cpp)

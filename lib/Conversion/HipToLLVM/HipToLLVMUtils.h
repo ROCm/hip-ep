@@ -164,6 +164,7 @@ inline constexpr const char *kWrapQuantizeQ8_1RowScaled =
 inline constexpr const char *kWrapSkipRmsNormQ8_1 = "wrap_skip_rms_norm_q8_1";
 inline constexpr const char *kWrapRmsNormQ8_1 = "wrap_rms_norm_q8_1";
 inline constexpr const char *kWrapPrefetch = "wrap_prefetch";
+inline constexpr const char *kWrapRowProgram = "wrap_row_program";
 inline constexpr const char *kWrapKQuantMatmul = "wrap_kquant_matmul";
 inline constexpr const char *kWrapTopKMask = "wrap_top_k_mask";
 inline constexpr const char *kWrapLightningIndexer = "wrap_lightning_indexer";
