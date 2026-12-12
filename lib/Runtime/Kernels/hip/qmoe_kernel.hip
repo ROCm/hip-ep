@@ -2381,6 +2381,12 @@ __device__ __forceinline__ float qmoe_dp4a_row_lane(
 // bandwidth. Requires block_size == 32 and hidden % (32 * G) == 0. The gate
 // row 2p and linear row 2p+1 are adjacent lane groups of one wave, so SwiGLU
 // pairs them with a shuffle.
+//
+// With mid_counters, the kernel also quantizes the slot activations for FC2,
+// replacing a qmoe_quant_act_i8_kernel launch with the same bytes. A 32-wide
+// group of activations spans several blocks; each block counts itself in on
+// the group's counter after its writes, and the last one quantizes the group
+// and puts the counter back to zero for the next call.
 constexpr int kFc1RowLanes = 16;
 
 template <int BS, int G>
@@ -2393,12 +2399,16 @@ __global__ void __launch_bounds__(BS) qmoe_decode_fc1_dp4a_rows_kernel(
     const uint8_t* __restrict__ fc1_zp_packed,   // [E, fusion_inter, ceil/2] or null
     const __half*  __restrict__ fc1_b,           // [E, fusion_inter] or null
     float*         __restrict__ act_out,         // [T*k, inter]
+    int8_t*        __restrict__ a_qb_mid,        // [T*k, inter] or null
+    float*         __restrict__ a_scale_mid,     // [T*k, inter / 32] or null
+    uint32_t*      __restrict__ mid_counters,    // [T*k, inter / 32] or null
     int hidden, int fusion_inter, int n_blk_in,
     float swiglu_alpha, float swiglu_beta, float swiglu_limit,
     int k_per_tok) {
   constexpr int TPR = kFc1RowLanes;
   constexpr int RPB = BS / TPR;
   static_assert(BS % (2 * TPR) == 0, "gate/linear rows share a wave");
+  static_assert(32 % (RPB / 2) == 0, "a block's outputs stay in one group");
   const int slot = blockIdx.y;
   const int tid = threadIdx.x;
   const int r = tid / TPR;
@@ -2433,6 +2443,46 @@ __global__ void __launch_bounds__(BS) qmoe_decode_fc1_dp4a_rows_kernel(
     act_out[static_cast<size_t>(slot) * (fusion_inter / 2) + n / 2] =
         swiglu_value(g, lv, swiglu_alpha, swiglu_beta, swiglu_limit);
   }
+  if (!mid_counters)
+    return;
+
+  constexpr int kBlocksPerGroup = 32 / (RPB / 2);
+  const int inter = fusion_inter / 2;
+  const int n_blk_mid = inter / 32;
+  const int grp = blockIdx.x / kBlocksPerGroup;
+  __shared__ bool last;
+  __threadfence();
+  __syncthreads();
+  if (tid == 0) {
+    uint32_t* cnt = mid_counters + static_cast<size_t>(slot) * n_blk_mid + grp;
+    last = __hip_atomic_fetch_add(cnt, 1u, __ATOMIC_ACQ_REL,
+                                  __HIP_MEMORY_SCOPE_AGENT) ==
+           kBlocksPerGroup - 1;
+    if (last)
+      __hip_atomic_store(cnt, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+  }
+  __syncthreads();
+  if (!last || tid >= 32)
+    return;
+  // Agent-scope loads read the other blocks' outputs from L2.
+  const int e = grp * 32 + tid;
+  const float v = __hip_atomic_load(
+      act_out + static_cast<size_t>(slot) * inter + e, __ATOMIC_RELAXED,
+      __HIP_MEMORY_SCOPE_AGENT);
+  float gmax = fabsf(v);
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1)
+    gmax = fmaxf(gmax, __shfl_xor(gmax, off, 32));
+  const float scale = gmax > 0.0f ? gmax * (1.0f / 127.0f) : 1.0f;
+  const float inv_scale = gmax > 0.0f ? 127.0f / gmax : 0.0f;
+  int q = __float2int_rn(v * inv_scale);
+  q = max(-127, min(127, q));
+  const int c = e >> 3;
+  const int p = e & 7;
+  const int off = (p & 1) ? (c * 8 + 4 + (p >> 1)) : (c * 8 + (p >> 1));
+  a_qb_mid[static_cast<size_t>(slot) * inter + off] = static_cast<int8_t>(q);
+  if (tid == 0)
+    a_scale_mid[static_cast<size_t>(slot) * n_blk_mid + grp] = scale;
 }
 
 // FC2, dp4a. a_qb/a_scale are the quantized [k, inter] slot activations
@@ -2798,8 +2848,9 @@ static hipError_t launch_qmoe_fc1_dp4a_rows(
     hipStream_t s, int slots, int fusion_inter, const void* a_qb,
     const void* a_scale, const void* expert_indices, const void* fc1_weights,
     const void* fc1_scales, const void* fc1_zero_points, const void* fc1_bias,
-    void* act_out, int hidden_size, int n_blk_in, float swiglu_alpha,
-    float swiglu_beta, float swiglu_limit, int k_per_tok) {
+    void* act_out, void* a_qb_mid, void* a_scale_mid, void* mid_counters,
+    int hidden_size, int n_blk_in, float swiglu_alpha, float swiglu_beta,
+    float swiglu_limit, int k_per_tok) {
   constexpr int RPB = BS / kFc1RowLanes;
   dim3 grid(static_cast<unsigned>((fusion_inter + RPB - 1) / RPB),
             static_cast<unsigned>(slots));
@@ -2812,9 +2863,12 @@ static hipError_t launch_qmoe_fc1_dp4a_rows(
                      static_cast<const __half*>(fc1_scales),
                      static_cast<const uint8_t*>(fc1_zero_points),
                      static_cast<const __half*>(fc1_bias),
-                     static_cast<float*>(act_out), hidden_size, fusion_inter,
-                     n_blk_in, swiglu_alpha, swiglu_beta, swiglu_limit,
-                     k_per_tok);
+                     static_cast<float*>(act_out),
+                     static_cast<int8_t*>(a_qb_mid),
+                     static_cast<float*>(a_scale_mid),
+                     static_cast<uint32_t*>(mid_counters), hidden_size,
+                     fusion_inter, n_blk_in, swiglu_alpha, swiglu_beta,
+                     swiglu_limit, k_per_tok);
   return hipGetLastError();
 }
 
@@ -2949,6 +3003,7 @@ extern "C" int hip_qmoe_decode_fused_dp4a(
     void* output,
     void* a_qb_in, void* a_scale_in,    // scratch: quantized [hidden] input
     void* a_qb_mid, void* a_scale_mid,  // scratch: quantized [k, inter] acts
+    void* mid_counters, int input_quantized,
     int64_t hidden_size, int64_t inter_size,
     int64_t k, int64_t block_size,
     float swiglu_alpha, float swiglu_beta, float swiglu_limit,
@@ -2977,6 +3032,12 @@ extern "C" int hip_qmoe_decode_fused_dp4a(
             (long long)hidden_size, (long long)inter_size, (long long)k);
     return -1;
   }
+  if (input_quantized && block_size != 32) {
+    fprintf(stderr, "[custom_kernels] hip_qmoe_decode_fused_dp4a: a "
+                    "quantized input needs block_size 32 (got %lld)\n",
+            (long long)block_size);
+    return -1;
+  }
 
   hipStream_t s = static_cast<hipStream_t>(stream);
   const int fusion_inter = static_cast<int>(2 * inter_size);
@@ -2989,7 +3050,7 @@ extern "C" int hip_qmoe_decode_fused_dp4a(
   const uint64_t burst_key = static_cast<uint64_t>(T - 1) << 58;
 
   // Quantize each token's [hidden] input once (grid = n_blk_in groups x T rows).
-  {
+  if (!input_quantized) {
     dim3 grid(static_cast<unsigned>(n_blk_in), static_cast<unsigned>(T));
     hipLaunchKernelGGL(HIP_KERNEL_NAME(qmoe_quant_act_i8_kernel<128, __half>),
                        grid, dim3(128), 0, s, static_cast<const __half*>(input),
@@ -3037,6 +3098,11 @@ extern "C" int hip_qmoe_decode_fused_dp4a(
                         : n_blk_in == 64  ? &launch_qmoe_fc1_dp4a_rows<128, 4>
                         : n_blk_in == 128 ? &launch_qmoe_fc1_dp4a_rows<128, 8>
                                           : nullptr;
+  // The row kernel quantizes the slot activations itself when it has room
+  // for one counter per (slot, group).
+  const bool quant_in_fc1 =
+      fc1_rows && mid_counters &&
+      static_cast<int64_t>(slots) * n_blk_mid <= HIP_QMOE_MID_COUNTERS;
   {
     hipEvent_t me0 = nullptr, me1 = nullptr;
     if (s1 >= 0) { hipEventCreate(&me0); hipEventCreate(&me1); hipEventRecord(me0, s); }
@@ -3045,6 +3111,9 @@ extern "C" int hip_qmoe_decode_fused_dp4a(
             ? fc1_rows(s, slots, fusion_inter, a_qb_in, a_scale_in,
                        expert_indices, fc1_weights, fc1_scales,
                        fc1_zero_points, fc1_bias, act_out,
+                       quant_in_fc1 ? a_qb_mid : nullptr,
+                       quant_in_fc1 ? a_scale_mid : nullptr,
+                       quant_in_fc1 ? mid_counters : nullptr,
                        static_cast<int>(hidden_size), n_blk_in, swiglu_alpha,
                        swiglu_beta, swiglu_limit, static_cast<int>(k))
             : dispatch_qmoe_fc1_dp4a(
@@ -3069,7 +3138,7 @@ extern "C" int hip_qmoe_decode_fused_dp4a(
   }
 
   // Quantize the T*k [inter] expert-slot activations (grid = n_blk_mid x slots).
-  {
+  if (!quant_in_fc1) {
     dim3 grid(static_cast<unsigned>(n_blk_mid), static_cast<unsigned>(slots));
     hipLaunchKernelGGL(HIP_KERNEL_NAME(qmoe_quant_act_i8_kernel<128, float>),
                        grid, dim3(128), 0, s, static_cast<const float*>(act_out),

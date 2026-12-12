@@ -339,7 +339,12 @@ The runtime runs every other call (prefill, unsupported shapes) through `wrap_sw
 - At block_size 32, FC2 takes `qmoe_decode_fc2_reduce_dp4a_slots_kernel` when inter is 512 or 1024 (16 or 32 groups). Each 32-lane group takes one expert slot and 16 or 8 consecutive output rows, so its loads are contiguous runs of one expert. The general kernels give each slot a segment of lanes within the group. Each load instruction then spans k experts in pieces of a few dozen bytes.
 - Both kernels are sized so that a lane covers its part of a row in one run. A lane that loops over a second run serializes its loads and is slower than the general kernels, so other shapes keep the general kernels.
 
-Multi-token calls keep the online-tuned general kernels. The `Xfp16_Wu4_Yfp16` QMoE kernel unit test covers both kernels, with and without zero points and biases, including a k that leaves one slot group of the FC2 block a shorter walk than the other. Its cold timing rotates copies of whole expert tensors. When the routing is fixed and only the selected experts are read, the bytes actually read can fit in the last-level cache, which understates the cold cost.
+Each of the small launches between FC1 and FC2 costs about as much as it computes, so two of them are folded away:
+
+- When FC1 takes the row kernel, it quantizes the k slot activations itself. A block that finishes its outputs bumps a counter per 32-wide group. The block that completes a group quantizes it from L2 and resets the counter. The counters sit at the front of the QMoE scratch, which is zeroed when it is allocated, and every call leaves them at zero.
+- When `hip.qmoe` shares its input with a `hip.matmul_nbits_group` whose producer writes an int8 copy (see producer-written activation copies above), the fusion transform hands the copy to the QMoE as well (`quantized(...)`). The runtime reads it instead of quantizing the input under the producer's own `hip_norm_quant_supported` test, so a shape the producer skipped never reads a stale copy.
+
+Multi-token calls keep the online-tuned general kernels. The `Xfp16_Wu4_Yfp16` QMoE kernel unit test covers both kernels, with and without zero points and biases, including a k that leaves one slot group of the FC2 block a shorter walk than the other. It checks that the counters end at zero, and that reading a producer copy gives the same output bits as quantizing the input in the call. Its cold timing rotates copies of whole expert tensors. When the routing is fixed and only the selected experts are read, the bytes actually read can fit in the last-level cache, which understates the cold cost.
 
 ## Key Design Decisions
 

@@ -335,6 +335,57 @@ func.func @pre_mix_feeds_group(%ctx: !hip.context, %x: tensor<1x1x64xf16>,
 
 // -----
 
+// A hip.qmoe reading the same activation as the group takes the copy too.
+// CHECK-LABEL: func.func @pre_mix_feeds_group_and_qmoe
+// CHECK:         %[[P:.*]]:3 = hip.hyper_connection_pre_mix
+// CHECK:         hip.matmul_nbits_group
+// CHECK-SAME:      quantized(%[[P]]#1, %[[P]]#2 : tensor<1x1x32xi8>, tensor<1x1x1xf32>)
+// CHECK:         hip.qmoe(%{{.*}}) ins(%[[P]]#0,
+// CHECK-SAME:      quantized(%[[P]]#1, %[[P]]#2 : tensor<1x1x32xi8>, tensor<1x1x1xf32>)
+func.func @pre_mix_feeds_group_and_qmoe(%ctx: !hip.context,
+    %x: tensor<1x1x64xf16>, %g: tensor<1x1x64xf16>,
+    %bq: tensor<64x1x16xui8>, %sq: tensor<64x1xf16>,
+    %bk: tensor<32x1x16xui8>, %sk: tensor<32x1xf16>,
+    %router: tensor<1x2xf16>,
+    %fc1w: tensor<2x32x16xui8>, %fc1s: tensor<2x32x1xf16>,
+    %fc2w: tensor<2x32x8xui8>, %fc2s: tensor<2x32x1xf16>)
+    -> (tensor<1x1x64xf16>, tensor<1x1x32xf16>, tensor<1x1x32xf16>) {
+  %ey = tensor.empty() : tensor<1x1x32xf16>
+  %y = hip.hyper_connection_pre_mix(%ctx)
+      ins(%x, %g : tensor<1x1x64xf16>, tensor<1x1x64xf16>)
+      outs(%ey : tensor<1x1x32xf16>)
+      {branches = 2 : i64, flattened = 1 : i64, gate_layout = "feature",
+       hidden = 32 : i64, reduction_scale = 5.000000e-01 : f32}
+      : tensor<1x1x32xf16>
+  %eq = tensor.empty() : tensor<1x1x64xf16>
+  %q = hip.matmul_nbits(%ctx) ins(%y, %bq, %sq :
+      tensor<1x1x32xf16>, tensor<64x1x16xui8>, tensor<64x1xf16>)
+      outs(%eq : tensor<1x1x64xf16>)
+      {K = 32 : i64, N = 64 : i64, bits = 4 : i64, block_size = 32 : i64,
+       accuracy_level = 4 : i64, zp_elem_size = 0 : i64} : tensor<1x1x64xf16>
+  %ek = tensor.empty() : tensor<1x1x32xf16>
+  %k = hip.matmul_nbits(%ctx) ins(%y, %bk, %sk :
+      tensor<1x1x32xf16>, tensor<32x1x16xui8>, tensor<32x1xf16>)
+      outs(%ek : tensor<1x1x32xf16>)
+      {K = 32 : i64, N = 32 : i64, bits = 4 : i64, block_size = 32 : i64,
+       accuracy_level = 4 : i64, zp_elem_size = 0 : i64} : tensor<1x1x32xf16>
+  %em = tensor.empty() : tensor<1x1x32xf16>
+  %m = hip.qmoe(%ctx) ins(%y, %router, %fc1w, %fc1s, %fc2w, %fc2s :
+        tensor<1x1x32xf16>, tensor<1x2xf16>,
+        tensor<2x32x16xui8>, tensor<2x32x1xf16>,
+        tensor<2x32x8xui8>, tensor<2x32x1xf16>)
+      outs(%em : tensor<1x1x32xf16>)
+      {expert_weight_bits = 4 : i64, k = 1 : i64, block_size = 32 : i64,
+       normalize_routing_weights = 0 : i64, swiglu_fusion = 1 : i64,
+       use_sparse_mixer = 0 : i64,
+       activation_alpha = 1.000000e+00 : f32, activation_beta = 0.000000e+00 : f32,
+       swiglu_limit = 7.000000e+00 : f32, activation_type = "swiglu"}
+      : tensor<1x1x32xf16>
+  return %q, %k, %m : tensor<1x1x64xf16>, tensor<1x1x32xf16>, tensor<1x1x32xf16>
+}
+
+// -----
+
 // The flattened normed output of hip.hyper_connection_post_mix_norm (result
 // 1, one row of branches * hidden) feeding a group is quantized in-kernel;
 // the residual keeps result 0.

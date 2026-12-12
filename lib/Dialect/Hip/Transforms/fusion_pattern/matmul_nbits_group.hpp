@@ -20,6 +20,8 @@
 // hip.hyper_connection_pre_mix, hip.hyper_connection_up_pre_mix or flattened
 // hip.hyper_connection_post_mix_norm, that kernel also emits the quantized
 // row and the group reads it, removing the group's own quantization launch.
+// An int4 hip.qmoe at block_size 32 on the same activation reads that row as
+// well instead of quantizing its input.
 //
 // A projection (or concat group member) whose output is only read through
 // last-axis slices that tile it -- an exported model's fused projection split
