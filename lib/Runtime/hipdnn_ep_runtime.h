@@ -2190,7 +2190,8 @@ int wrap_quantize_q8_1(RuntimeState *state, const float *activation,
                        void *quantized_activation, int64_t M, int64_t K,
                        int64_t batch_count);
 
-// The leading three extents of each operand, which must agree.
+// The leading three extents of each operand, which must agree. `normalized`,
+// optional, receives the normalized value (the input's shape) as well.
 int wrap_skip_rms_norm_q8_1(RuntimeState *state, const float *input,
                             const float *skip, const float *gamma, float *sum,
                             void *quantized_activation, int64_t input_dim0,
@@ -2200,7 +2201,8 @@ int wrap_skip_rms_norm_q8_1(RuntimeState *state, const float *input,
                             int64_t sum_dim0, int64_t sum_dim1,
                             int64_t sum_dim2, int64_t quantized_dim0,
                             int64_t quantized_dim1, int64_t quantized_dim2,
-                            int64_t K, float epsilon);
+                            int64_t K, float epsilon, float *normalized,
+                            const float *skip_gamma, float skip_epsilon);
 
 int wrap_kquant_matmul(RuntimeState *state, const float *activation,
                        const void *packed_weights, float *output, int64_t M,
