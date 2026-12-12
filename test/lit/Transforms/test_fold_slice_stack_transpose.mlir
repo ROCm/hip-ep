@@ -9,7 +9,7 @@
 // hip-fold-slice-stack-transpose: a hip.transpose of an insert_slice stack of
 // unit-expanded chunks of one source becomes one hip.transpose of the source,
 // with the chunk axis split into {count, chunk} and the permutation composed.
-// See lib/Dialect/Transforms/FoldSliceStackTranspose.cpp.
+// See lib/Dialect/Hip/Transforms/FoldSliceStackTranspose.cpp.
 
 module {
   // --------------------------------------------------------------------------

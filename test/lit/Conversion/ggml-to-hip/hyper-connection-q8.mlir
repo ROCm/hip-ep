@@ -16,7 +16,7 @@
 // CHECK: return %[[MIX]]#0
 func.func @pre_mix(
     %ctx: !hip.context, %x: tensor<1x?x4x2560xf32>, %g: tensor<1x?x4x2560xf32>,
-    %w: tensor<2720xui8>) -> (tensor<1x?x2560xf32>, tensor<1x?x1xf32>) {
+    %w: tensor<1440xui8>) -> (tensor<1x?x2560xf32>, tensor<1x?x1xf32>) {
   %c1 = arith.constant 1 : index
   %t = tensor.dim %x, %c1 : tensor<1x?x4x2560xf32>
   %e0 = tensor.empty(%t) : tensor<1x?x2560xf32>
@@ -30,8 +30,8 @@ func.func @pre_mix(
   %q = hip.quantize_q8_1(%ctx) ins(%m : tensor<1x?x2560xf32>)
       outs(%e1 : tensor<1x?x2880xui8>) {K = 2560 : i64} : tensor<1x?x2880xui8>
   %e2 = tensor.empty(%t) : tensor<1x?x1xf32>
-  %p = hip.kquant_matmul_q8_1(%ctx) ins(%q, %w : tensor<1x?x2880xui8>, tensor<2720xui8>)
-      outs(%e2 : tensor<1x?x1xf32>) {K = 2560 : i64, N = 1 : i64, format = "q8_0"}
+  %p = hip.kquant_matmul_q8_1(%ctx) ins(%q, %w : tensor<1x?x2880xui8>, tensor<1440xui8>)
+      outs(%e2 : tensor<1x?x1xf32>) {K = 2560 : i64, N = 1 : i64, format = "q4_k"}
       : tensor<1x?x1xf32>
   return %m, %p : tensor<1x?x2560xf32>, tensor<1x?x1xf32>
 }
@@ -48,7 +48,7 @@ func.func @pre_mix(
 // CHECK: hip.matmul
 func.func @post_mix_norm(
     %ctx: !hip.context, %x: tensor<1x?x4x2560xf32>, %b: tensor<1x?x2560xf32>,
-    %g: tensor<1x?x4xf32>, %s: tensor<10240xf32>, %w: tensor<10880xui8>,
+    %g: tensor<1x?x4xf32>, %s: tensor<10240xf32>, %w: tensor<5760xui8>,
     %inject: tensor<1x1x4x10240xf32>)
     -> (tensor<1x?x4x2560xf32>, tensor<1x?x4x2560xf32>, tensor<1x1x?x1xf32>,
         tensor<1x1x?x4xf32>) {
@@ -69,8 +69,8 @@ func.func @post_mix_norm(
   %shape = tensor.from_elements %one, %one, %ti, %k : tensor<4xi64>
   %flat = tensor.reshape %r#1(%shape) : (tensor<1x?x4x2560xf32>, tensor<4xi64>) -> tensor<1x1x?x10240xf32>
   %e2 = tensor.empty(%t) : tensor<1x1x?x1xf32>
-  %p = hip.kquant_matmul(%ctx) ins(%flat, %w : tensor<1x1x?x10240xf32>, tensor<10880xui8>)
-      outs(%e2 : tensor<1x1x?x1xf32>) {K = 10240 : i64, N = 1 : i64, format = "q8_0"}
+  %p = hip.kquant_matmul(%ctx) ins(%flat, %w : tensor<1x1x?x10240xf32>, tensor<5760xui8>)
+      outs(%e2 : tensor<1x1x?x1xf32>) {K = 10240 : i64, N = 1 : i64, format = "q4_k"}
       : tensor<1x1x?x1xf32>
   // The flattened rows read by an F32 product too (the next combine's
   // injection weights) stay.

@@ -170,6 +170,9 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
     if(HIP_EP_RING_ENABLED)
         list(APPEND COMPILE_FLAGS "-DHIP_EP_RING_ENABLED=${HIP_EP_RING_ENABLED}")
     endif()
+    if(HIP_EP_KV_PARETO_ENABLED)
+        list(APPEND COMPILE_FLAGS "-DHIP_EP_KV_PARETO_ENABLED=${HIP_EP_KV_PARETO_ENABLED}")
+    endif()
 
     # PIC is required when this bitcode is later linked into the per-model
     # shared library on Linux (ELF .so). Without -fPIC the IR omits dso_local
@@ -237,6 +240,7 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
         list(APPEND IMPL_DEPS
             ${CMAKE_CURRENT_SOURCE_DIR}/real/runtime_types.h
             ${CMAKE_CURRENT_SOURCE_DIR}/real/cache_utils.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/real/gqa_fused.h
             ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/gqa/gqa_autotune.h
             ${CMAKE_CURRENT_SOURCE_DIR}/real/zp_unpack_cache.h
             ${CMAKE_CURRENT_SOURCE_DIR}/real/kquant_contract.h
@@ -530,19 +534,19 @@ if(NOT BUILD_MOCK_RUNTIME)
                            runtime_gated_delta_net_ggml.bc)
         compile_to_bitcode(real/ssm_scan.cpp runtime_ssm_scan.bc)
         compile_to_bitcode(real/ssm_conv_ggml.cpp runtime_ssm_conv_ggml.bc)
-        compile_to_bitcode(real/strided_gather.cpp runtime_strided_gather.bc)
-        compile_to_bitcode(real/moe_route.cpp runtime_moe_route.bc)
         compile_to_bitcode(real/sparse_attention.cpp
                            runtime_sparse_attention.bc)
+        compile_to_bitcode(real/moe_route.cpp runtime_moe_route.bc)
+        compile_to_bitcode(real/strided_gather.cpp runtime_strided_gather.bc)
         list(APPEND RUNTIME_BC_MODULES
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_sparse_attention.bc
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_kquant.bc
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_token_major_gqa.bc
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_gated_delta_net_ggml.bc
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_ssm_scan.bc
-            ${CMAKE_CURRENT_BINARY_DIR}/runtime_ssm_conv_ggml.bc
+            ${CMAKE_CURRENT_BINARY_DIR}/runtime_moe_route.bc
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_strided_gather.bc
-            ${CMAKE_CURRENT_BINARY_DIR}/runtime_moe_route.bc)
+            ${CMAKE_CURRENT_BINARY_DIR}/runtime_ssm_conv_ggml.bc)
     endif()
     # Vendor-symbol stubs (see the compile_to_bitcode above) join runtime.bc only
     # when the vendor BLAS/DNN backends are disabled.
