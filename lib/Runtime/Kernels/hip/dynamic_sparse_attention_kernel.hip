@@ -292,6 +292,19 @@ dsa_gate_rows_kernel(const vec16_t *__restrict__ gate,
   output[at] = dsa_gate_run(output[at], gate[at]);
 }
 
+// The ballot of a 32-lane wave: bit i is lane i's predicate. The attention
+// kernel runs on wave32 WMMA targets only (elsewhere DSA_WMMA traps), but it is
+// built for every target, and __builtin_amdgcn_ballot_w32 needs the
+// wavefrontsize32 feature: a wave64 target (gfx90a, gfx942, gfx950) takes the
+// portable ballot, whose low 32 bits are the same lanes.
+__device__ __forceinline__ unsigned ballot32(bool predicate) {
+#if HIPDNN_WAVE_SIZE == 32
+  return __builtin_amdgcn_ballot_w32(predicate);
+#else
+  return static_cast<unsigned>(__ballot(predicate));
+#endif
+}
+
 // Exchanges a value with lane ^ 16 on the VALU. The inline-asm copy keeps the
 // compiler from dual-issuing the copy of x into the tied "old" operand, which
 // can lose its interlock on gfx11 (see v6_swap_halves in gqa_kernel.hip).
@@ -569,7 +582,7 @@ dsa_attention_kernel(const _Float16 *__restrict__ query,
       __syncthreads();
     }
 
-    const unsigned vmask = __builtin_amdgcn_ballot_w32(idx_cur >= 0);
+    const unsigned vmask = ballot32(idx_cur >= 0);
     float tmax = -INFINITY;
 #pragma unroll
     for (int sj = 0; sj < N_TILES; ++sj) {
@@ -584,7 +597,7 @@ dsa_attention_kernel(const _Float16 *__restrict__ query,
     tmax = fmaxf(tmax, swap_halves(tmax)) * sc;
     // Every lane of all ND waves sees the same scores, so the decision is
     // uniform across the block.
-    if (__builtin_amdgcn_ballot_w32(tmax > m_run + kRescaleSlack) != 0) {
+    if (ballot32(tmax > m_run + kRescaleSlack) != 0) {
       const float m_new = fmaxf(m_run, tmax);
       // Exponent <= 0: the raw v_exp_f32 needs none of exp2f's denormal
       // fixup (see the GQA core).
