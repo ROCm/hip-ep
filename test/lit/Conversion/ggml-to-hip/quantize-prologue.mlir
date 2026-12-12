@@ -8,6 +8,7 @@
 // RUN: hip-mlir-opt %t/fold-scale.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=FOLD-SCALE
 // RUN: hip-mlir-opt %t/shared.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=SHARED
 // RUN: hip-mlir-opt %t/read-elsewhere.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=ELSEWHERE
+// RUN: hip-mlir-opt %t/gated-norm-q8.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=GATED-NORM
 
 // A SiLU of a value scaled by a constant (a hyper-connection's low-rank mix):
 // the quantization's input_scale and input_activation.
@@ -62,6 +63,18 @@
 // ELSEWHERE: %[[S:.*]] = hip.swish
 // ELSEWHERE: hip.quantize_q8_1(%{{.*}}) ins(%[[S]] : tensor<1x1x4x256xf32>)
 // ELSEWHERE-NOT: input_activation = "silu"
+
+// Mamba-2's gated norm of groups (the gate's SiLU times the input, each
+// group RMS-normalized by its weight) read by a packed projection: the norm
+// quantizes it.
+// GATED-NORM-LABEL: func.func @gated_norm_q8(
+// GATED-NORM: %[[Q:.*]] = hip.rms_norm_q8_1(%{{.*}}) ins(%{{.*}}, %{{.*}} : tensor<1x2x4x64xf32>, tensor<2x128xf32>)
+// GATED-NORM-SAME: gate(
+// GATED-NORM-SAME: K = 256 : i64
+// GATED-NORM-SAME: group_width = 128 : i64
+// GATED-NORM: hip.kquant_matmul_q8_1(%{{.*}}) ins(%[[Q]],
+// GATED-NORM-NOT: hip.swiglu
+// GATED-NORM-NOT: hip.rms_norm(
 
 //--- silu.mlir
 func.func @silu(%ctx: !hip.context, %x: tensor<1x1x4x256xf32>)
@@ -159,4 +172,24 @@ func.func @read_elsewhere(%ctx: !hip.context, %x: tensor<1x1x4x256xf32>)
   %q = hip.quantize_q8_1(%ctx) ins(%silu : tensor<1x1x4x256xf32>)
     outs(%e1 : tensor<1x1x4x288xui8>) {K = 256 : i64} : tensor<1x1x4x288xui8>
   return %q, %silu : tensor<1x1x4x288xui8>, tensor<1x1x4x256xf32>
+}
+
+//--- gated-norm-q8.mlir
+func.func @gated_norm_q8(
+    %ctx: !hip.context, %z: tensor<1x2x4x64xf32>, %y: tensor<1x2x4x64xf32>,
+    %norm: tensor<2x128xf32>, %w: tensor<36864xui8>) -> tensor<1x1x2x256xf32> {
+  %e0 = tensor.empty() : tensor<1x2x4x64xf32>
+  %g = hip.swiglu(%ctx) ins(%z, %y : tensor<1x2x4x64xf32>, tensor<1x2x4x64xf32>)
+    outs(%e0 : tensor<1x2x4x64xf32>) : tensor<1x2x4x64xf32>
+  %s0 = arith.constant dense<[1, 2, 2, 128]> : tensor<4xi64>
+  %groups = tensor.reshape %g(%s0) : (tensor<1x2x4x64xf32>, tensor<4xi64>) -> tensor<1x2x2x128xf32>
+  %e1 = tensor.empty() : tensor<1x2x2x128xf32>
+  %n = hip.rms_norm(%ctx) ins(%groups, %norm : tensor<1x2x2x128xf32>, tensor<2x128xf32>)
+    outs(%e1 : tensor<1x2x2x128xf32>) {axis = -1 : i64, epsilon = 1.0e-05 : f32, stash_type = 1 : i64} : tensor<1x2x2x128xf32>
+  %s1 = arith.constant dense<[1, 1, 2, 256]> : tensor<4xi64>
+  %rows = tensor.reshape %n(%s1) : (tensor<1x2x2x128xf32>, tensor<4xi64>) -> tensor<1x1x2x256xf32>
+  %e2 = tensor.empty() : tensor<1x1x2x256xf32>
+  %out = hip.kquant_matmul(%ctx) ins(%rows, %w : tensor<1x1x2x256xf32>, tensor<36864xui8>)
+    outs(%e2 : tensor<1x1x2x256xf32>) {K = 256 : i64, N = 256 : i64, format = "q4_k"} : tensor<1x1x2x256xf32>
+  return %out : tensor<1x1x2x256xf32>
 }

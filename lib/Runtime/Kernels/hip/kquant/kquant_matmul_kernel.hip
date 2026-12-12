@@ -278,6 +278,105 @@ __global__ void quantizeQ8_1PrologueKernel(const float *__restrict__ activation,
   }
 }
 
+// The values a thread of hip_rms_norm_q8_1's kernel keeps in registers
+// between the norm's sum and the quantization; a group wider than that many
+// steps of the workgroup reads its values again.
+constexpr int kNormKeptSteps = 16;
+constexpr int kMaxNormThreads = 1024;
+
+// A group of `groupWidth` values per workgroup (the groups of a row, and the
+// rows, one after another in memory), each thread's values its columns
+// threadIdx.x + i * blockDim.x: their sum of squares, then each value
+// normalized, times gamma and quantized - 32 lanes' values a Q8 block,
+// blockDim.x a multiple of 32. With `gate` each value is input times the
+// gate's SiLU.
+__global__ void __launch_bounds__(kMaxNormThreads)
+    rmsNormQuantizeQ8_1Kernel(const float *__restrict__ input,
+                              const float *__restrict__ gate,
+                              const float *__restrict__ gamma,
+                              int64_t gammaPeriod,
+                              Q8_1Block *__restrict__ quantized,
+                              int64_t groupWidth, float epsilon, int sumMode) {
+  __shared__ float reduction[kMaxNormThreads / 32];
+  __shared__ float inverseRms;
+  const int64_t start = static_cast<int64_t>(blockIdx.x) * groupWidth;
+  const float *weights = gamma + start % gammaPeriod;
+  const int64_t steps = groupWidth / blockDim.x;
+  const bool kept = steps <= kNormKeptSteps;
+  const auto load = [&](int64_t index) {
+    float value = input[index];
+    if (gate) {
+      const float g = gate[index];
+      value *= g / (1.0f + expf(-g));
+    }
+    return value;
+  };
+
+  float values[kNormKeptSteps];
+  float squares = 0.0f;
+  for (int64_t step = 0; step < steps; ++step) {
+    const float value = load(start + step * blockDim.x + threadIdx.x);
+    squares += value * value;
+    if (kept) {
+#pragma unroll
+      for (int i = 0; i < kNormKeptSteps; ++i)
+        if (i == step)
+          values[i] = value;
+    }
+  }
+  const int lane = threadIdx.x % warpSize;
+  const int wave = threadIdx.x / warpSize;
+  squares = waveReduceSum(squares);
+  if (lane == 0)
+    reduction[wave] = squares;
+  __syncthreads();
+  if (wave == 0) {
+    const float total = waveReduceSum(
+        lane < static_cast<int>(blockDim.x / warpSize) ? reduction[lane] : 0.0f);
+    if (lane == 0)
+      inverseRms = rsqrtf(total / static_cast<float>(groupWidth) + epsilon);
+  }
+  __syncthreads();
+
+  const int blockLane = threadIdx.x % kQ8BlockElements;
+  for (int64_t step = 0; step < steps; ++step) {
+    const int64_t column = step * blockDim.x + threadIdx.x;
+    float value = 0.0f;
+    if (kept) {
+#pragma unroll
+      for (int i = 0; i < kNormKeptSteps; ++i)
+        if (i == step)
+          value = values[i];
+    } else {
+      value = load(start + column);
+    }
+    value *= inverseRms * weights[column];
+    // The block's 32 lanes: shuffles of width 32 keep a wave of 64 to its
+    // halves.
+    float maximum = fabsf(value);
+    for (int offset = kQ8BlockElements / 2; offset > 0; offset /= 2)
+      maximum = fmaxf(maximum,
+                      __shfl_xor(maximum, offset, kQ8BlockElements));
+    const float scale = maximum / 127.0f;
+    int quant = scale == 0.0f ? 0 : static_cast<int>(roundf(value / scale));
+    quant = quant < -127 ? -127 : (quant > 127 ? 127 : quant);
+    int quantizedSum = quant;
+    for (int offset = kQ8BlockElements / 2; offset > 0; offset /= 2)
+      quantizedSum += __shfl_xor(quantizedSum, offset, kQ8BlockElements);
+    Q8_1Block &out = quantized[(start + column) / kQ8BlockElements];
+    out.qs[blockLane] = static_cast<int8_t>(quant);
+    if (blockLane == 0) {
+      out.d = floatToHalfBits(scale);
+      if (sumMode == kSumIntegerForOneRow) {
+        const int16_t signedSum = static_cast<int16_t>(quantizedSum);
+        __builtin_memcpy(&out.s, &signedSum, sizeof(signedSum));
+      } else {
+        out.s = floatToHalfBits(scale * static_cast<float>(quantizedSum));
+      }
+    }
+  }
+}
+
 // A row per workgroup of Threads: as many waves as there are, each Q8 block
 // of the row one wave's, so each wave quantizes K / 32 / waves of them one
 // after another.
@@ -2231,6 +2330,45 @@ extern "C" int hip_skip_rms_norm_q8_1(
                  hipGetErrorString(error));
   }
   return static_cast<int>(error);
+}
+
+extern "C" int hip_rms_norm_q8_1(void *stream, const float *input,
+                                 const float *gate, const float *gamma,
+                                 int64_t gamma_period,
+                                 void *quantized_activation, int64_t rows,
+                                 int64_t K, int64_t group_width,
+                                 float epsilon) {
+  int64_t groups = 0;
+  if (!input || !gamma || !quantized_activation || rows <= 0 ||
+      group_width <= 0 || group_width % kQ8BlockElements != 0 || K <= 0 ||
+      K % group_width != 0 ||
+      (gamma_period != group_width && gamma_period != K) ||
+      !std::isfinite(epsilon) || epsilon < 0.0f ||
+      __builtin_mul_overflow(rows, K / group_width, &groups) ||
+      groups > static_cast<int64_t>(std::numeric_limits<unsigned>::max()) ||
+      reinterpret_cast<uintptr_t>(quantized_activation) % alignof(Q8_1Block) !=
+          0) {
+    std::fprintf(stderr,
+                 "[custom_kernels] hip_rms_norm_q8_1: invalid arguments\n");
+    return -1;
+  }
+  // The most threads, whole Q8 blocks of them, that divide a group: each
+  // step of the workgroup covers it exactly.
+  int threads = kQ8BlockElements;
+  for (int64_t candidate = kMaxNormThreads; candidate > kQ8BlockElements;
+       candidate -= kQ8BlockElements)
+    if (group_width % candidate == 0) {
+      threads = static_cast<int>(candidate);
+      break;
+    }
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(rmsNormQuantizeQ8_1Kernel,
+                     dim3(static_cast<unsigned>(groups)), dim3(threads), 0,
+                     static_cast<hipStream_t>(stream), input, gate, gamma,
+                     gamma_period, static_cast<Q8_1Block *>(quantized_activation),
+                     group_width, epsilon,
+                     resolveQ8SumMode(kSumIntegerForOneRow, rows));
+  return static_cast<int>(hipGetLastError());
 }
 
 extern "C" int hip_kquant_matmul_q8_1(

@@ -4928,6 +4928,19 @@ HIP_KERNEL_API int hip_skip_rms_norm_q8_1(void *stream, const float *lhs,
                                           const float *rhs_scale,
                                           float rhs_epsilon);
 
+/* Each `group_width` values of `rows` rows [K] (input * gate / (1 +
+ * exp(-gate)) when `gate` is not null) RMS-normalized (epsilon) and
+ * multiplied by `gamma` (its value at each row offset modulo
+ * `gamma_period`: group_width, or K for a weight a group), quantized into
+ * Q8_1 as hip_quantize_q8_1 quantizes `rows` rows. group_width is a multiple
+ * of 32 dividing K. */
+HIP_KERNEL_API int hip_rms_norm_q8_1(void *stream, const float *input,
+                                     const float *gate, const float *gamma,
+                                     int64_t gamma_period,
+                                     void *quantized_activation, int64_t rows,
+                                     int64_t K, int64_t group_width,
+                                     float epsilon);
+
 /* A strided read of `src` made dense: element (i0, i1, i2, i3) of `dst`
  * (extents[0..3], outermost first) is source element
  * offset + sum(i_d * strides[d]); elements are moved as words of

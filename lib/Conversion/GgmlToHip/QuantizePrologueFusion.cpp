@@ -9,7 +9,8 @@
 // input_activation and gate): a SiLU of a scaled value (a hyper-connection's
 // low-rank mix), a squared ReLU (a feed-forward's activation), or a value
 // times the sigmoid of a gate (an attention's or a gated delta net's output
-// gate).
+// gate). And the quantization of an RMS norm's groups (a gated one's too),
+// done by the norm.
 //
 //===----------------------------------------------------------------------===//
 
@@ -21,6 +22,19 @@ namespace mlir {
 namespace hip {
 namespace {
 
+/// Whether `use` only reads `value`'s shape: a constant-index tensor.dim, or
+/// a reshape whose own uses do (left by a rewrite, not yet folded away).
+static bool isShapeOnlyUse(OpOperand &use) {
+  Operation *owner = use.getOwner();
+  if (auto dim = dyn_cast<tensor::DimOp>(owner))
+    return dim.getSource() == use.get() && getConstantIntValue(dim.getIndex());
+  if (!isa<tensor::ReshapeOp, tensor::ExpandShapeOp, tensor::CollapseShapeOp>(
+          owner) ||
+      use.getOperandNumber() != 0)
+    return false;
+  return llvm::all_of(owner->getResult(0).getUses(), isShapeOnlyUse);
+}
+
 static bool hasSingleNonShapeUse(Value value) {
   unsigned count = 0;
   for (OpOperand &use : value.getUses()) {
@@ -30,6 +44,14 @@ static bool hasSingleNonShapeUse(Value value) {
     ++count;
   }
   return count == 1;
+}
+
+/// As hasSingleNonShapeUse, a reshape read only for its shape no reader:
+/// for a value left in place for its dead readers to go.
+static bool hasSingleReader(Value value) {
+  return llvm::count_if(value.getUses(), [](OpOperand &use) {
+           return !isShapeOnlyUse(use);
+         }) == 1;
 }
 
 /// The single F32 value of a splat hip.constant.
@@ -310,11 +332,162 @@ struct FuseKQuantMatmulPrologue final : OpRewritePattern<KQuantMatmulOp> {
   }
 };
 
+/// An RMS norm of groups of a row of `k` values, as a quantization of the
+/// rows reads it (through reshapes): its input - an input and a gate when a
+/// SwiGLU made it - and its weight.
+struct NormSource {
+  Value input;
+  Value gate;
+  Value scale;
+  FloatAttr epsilon;
+  int64_t groupWidth = 0;
+};
+
+/// `value`'s source through reshapes read only here.
+static Value throughSingleUseReshapes(Value value) {
+  while (isa_and_nonnull<tensor::ReshapeOp, tensor::ExpandShapeOp,
+                         tensor::CollapseShapeOp>(value.getDefiningOp()) &&
+         hasSingleNonShapeUse(value))
+    value = value.getDefiningOp()->getOperand(0);
+  return value;
+}
+
+static std::optional<NormSource> matchNormSource(Value activation, int64_t k,
+                                                 bool onlyReader = true) {
+  Value value = throughSingleUseReshapes(activation);
+  auto norm = value.getDefiningOp<RmsNormOp>();
+  if (!norm || norm.getResultTensors().size() != 1 ||
+      (onlyReader && !hasSingleReader(value)))
+    return std::nullopt;
+  auto inputType = dyn_cast<RankedTensorType>(norm.getInput().getType());
+  auto scaleType = dyn_cast<RankedTensorType>(norm.getScale().getType());
+  if (!inputType || !scaleType || !inputType.getElementType().isF32() ||
+      !scaleType.getElementType().isF32() || !scaleType.hasStaticShape() ||
+      scaleType.getRank() > inputType.getRank())
+    return std::nullopt;
+  // The norm's groups: the extents from its axis on.
+  const int64_t rank = inputType.getRank();
+  // The attribute is a signless 64-bit integer: -1 reads as 2^64 - 1.
+  const int64_t signedAxis = static_cast<int64_t>(norm.getAxis());
+  const int64_t axis = signedAxis < 0 ? signedAxis + rank : signedAxis;
+  if (axis < 0 || axis >= rank)
+    return std::nullopt;
+  int64_t width = 1;
+  for (int64_t extent : inputType.getShape().drop_front(axis)) {
+    if (ShapedType::isDynamic(extent))
+      return std::nullopt;
+    width *= extent;
+  }
+  // A weight of the group's values, or of the row's (a weight a group): the
+  // input's trailing extents.
+  if (width % kquant::kQ8_1BlockElements != 0 || k % width != 0 ||
+      (scaleType.getNumElements() != width &&
+       scaleType.getNumElements() != k) ||
+      scaleType.getShape() !=
+          inputType.getShape().take_back(scaleType.getRank()))
+    return std::nullopt;
+  NormSource source{norm.getInput(), Value(), norm.getScale(),
+                    norm.getEpsilonAttr(), width};
+  // The values in order are all the norm needs: a SwiGLU's operands are its
+  // input through reshapes.
+  Value made = throughSingleUseReshapes(source.input);
+  if (auto swiglu = made.getDefiningOp<SwigluOp>();
+      swiglu && hasSingleNonShapeUse(made) && !swiglu.getPromoteActivation() &&
+      swiglu.getActivationAlpha().convertToDouble() == 1.0 &&
+      swiglu.getActivationBeta().convertToDouble() == 0.0 &&
+      swiglu.getSwigluLimit().convertToDouble() == 0.0 &&
+      swiglu.getGate().getType() == made.getType() &&
+      swiglu.getUp().getType() == made.getType()) {
+    source.input = swiglu.getUp();
+    source.gate = swiglu.getGate();
+  }
+  return source;
+}
+
+static Value createNormQuantize(PatternRewriter &rewriter, Location loc,
+                                Value context, const NormSource &source,
+                                RankedTensorType q8Type, Value init,
+                                int64_t k) {
+  return RmsNormQ8_1Op::create(
+             rewriter, loc, TypeRange{q8Type}, context, source.input,
+             source.scale, source.gate, init, rewriter.getI64IntegerAttr(k),
+             rewriter.getI64IntegerAttr(source.groupWidth), source.epsilon)
+      .getResultTensors()
+      .front();
+}
+
+/// A plain quantization of an RMS norm's groups: the norm quantizes them.
+/// The norm and what made its input, read only here, are left dead.
+struct FuseRmsNormQuantize final : OpRewritePattern<QuantizeQ8_1Op> {
+  // After FuseAddRmsNormQ8, which also takes a residual's addition.
+  FuseRmsNormQuantize(MLIRContext *context)
+      : OpRewritePattern(context, /*benefit=*/0) {}
+
+  LogicalResult matchAndRewrite(QuantizeQ8_1Op quantize,
+                                PatternRewriter &rewriter) const override {
+    if (quantize.getResultTensors().size() != 1 || !isPlainQuantize(quantize))
+      return failure();
+    std::optional<NormSource> source =
+        matchNormSource(quantize.getActivation(), quantize.getK());
+    if (!source)
+      return failure();
+    auto q8Type =
+        cast<RankedTensorType>(quantize.getResultTensors().front().getType());
+    Value quantized = createNormQuantize(rewriter, quantize.getLoc(),
+                                         quantize.getCtx(), *source, q8Type,
+                                         quantize.getOutput(), quantize.getK());
+    rewriter.replaceOp(quantize, quantized);
+    return success();
+  }
+};
+
+/// A packed projection of an RMS norm's groups: the quantization it does
+/// inside made explicit, for the norm (or a residual's addition and the norm,
+/// which may write the normalized value for its other readers too) to take.
+struct QuantizeRmsNormForKQuantMatmul final : OpRewritePattern<KQuantMatmulOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(KQuantMatmulOp matmul,
+                                PatternRewriter &rewriter) const override {
+    // As FuseKQuantMatmulPrologue: Q5_K reads sums a prepared row lacks.
+    if (matmul.getResultTensors().size() != 1 || matmul.getFormat() == "q5_k")
+      return failure();
+    Value activation = matmul.getActivation();
+    auto activationType = dyn_cast<RankedTensorType>(activation.getType());
+    const int64_t k = matmul.getK();
+    if (!activationType || activationType.getShape().back() != k ||
+        !matchNormSource(activation, k, /*onlyReader=*/false))
+      return failure();
+    SmallVector<int64_t> q8Shape(activationType.getShape());
+    q8Shape.back() = k / kquant::kQ8_1BlockElements * kquant::kQ8_1BlockBytes;
+    auto q8Type = RankedTensorType::get(
+        q8Shape, rewriter.getIntegerType(8, /*isSigned=*/false));
+    Value init =
+        createGgmlEmptyTensor(rewriter, matmul.getLoc(), q8Type, activation);
+    if (!init)
+      return failure();
+    Value quantized = QuantizeQ8_1Op::create(
+                          rewriter, matmul.getLoc(), TypeRange{q8Type},
+                          matmul.getCtx(), activation, init, matmul.getKAttr())
+                          .getResultTensors()[0];
+    auto prepared = KQuantMatmulQ8_1Op::create(
+        rewriter, matmul.getLoc(), matmul.getCtx(), quantized,
+        matmul.getPackedWeights(), matmul.getOutput(), matmul.getKAttr(),
+        matmul.getNAttr(), matmul.getFormatAttr());
+    for (NamedAttribute attribute : matmul->getAttrs())
+      if (attribute.getName().getValue().starts_with("ggml."))
+        prepared->setAttr(attribute.getName(), attribute.getValue());
+    rewriter.replaceOp(matmul, prepared.getResultTensors());
+    return success();
+  }
+};
+
 } // namespace
 
 void populateHipQuantizePrologueFusionPatterns(RewritePatternSet &patterns) {
   patterns.add<FuseQuantizePrologue, FoldQuantizeInputScale,
-               FuseKQuantMatmulPrologue>(patterns.getContext());
+               FuseKQuantMatmulPrologue, FuseRmsNormQuantize,
+               QuantizeRmsNormForKQuantMatmul>(patterns.getContext());
 }
 
 } // namespace hip
