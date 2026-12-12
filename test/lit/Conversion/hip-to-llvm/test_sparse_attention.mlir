@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 // RUN: hip-mlir-opt --convert-hip-to-llvm %s | FileCheck %s
+// REQUIRES: hip_ggml
 
 // The indexer's operands, then the tokens, heads, width, keys, the mask's
 // rows and the key's and mask's element bytes.

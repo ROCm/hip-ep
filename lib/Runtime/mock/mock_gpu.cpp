@@ -628,6 +628,26 @@ int wrap_group_query_attention_host_length(
   return 0;
 }
 
+int wrap_gqa_cached(RuntimeState *state, int op_state_slot, void *query,
+                    void *key, void *value, void *kv_seqlen, void *output,
+                    int64_t num_heads, int64_t kv_num_heads, float scale,
+                    int64_t batch, int64_t seq_len_q, int64_t kv_rows,
+                    int64_t key_dim, int64_t value_dim,
+                    int64_t shape_mismatch) {
+  if (!state || !query || !key || !value || !output) {
+    fprintf(stderr, "Invalid argument in wrap_gqa_cached\n");
+    return -1;
+  }
+  MOCK_PRINT("[MOCK] wrap_gqa_cached(num_heads=%lld, kv_num_heads=%lld, "
+             "scale=%f, batch=%lld, seq_q=%lld, kv_rows=%lld, key_dim=%lld, "
+             "value_dim=%lld, kv_seqlen=%p, shape_mismatch=%lld)\n",
+             (long long)num_heads, (long long)kv_num_heads, (double)scale,
+             (long long)batch, (long long)seq_len_q, (long long)kv_rows,
+             (long long)key_dim, (long long)value_dim, kv_seqlen,
+             (long long)shape_mismatch);
+  return 0;
+}
+
 int wrap_group_query_attention_ring_f16(
     RuntimeState *state, int op_state_slot,
     // Inputs 1-7 (core GQA)
@@ -1195,21 +1215,6 @@ int wrap_ssm_scan(RuntimeState *state, const float *states, const float *dt,
   return 0;
 }
 
-int wrap_moe_route(RuntimeState *state, const float *logits, float *weights,
-                   int32_t *expert_ids, int64_t row_count, int64_t expert_count,
-                   int64_t selected_count, int64_t gate,
-                   float denominator_floor, int64_t delayed_softmax,
-                   float scale, int64_t additive_floor, const float *bias) {
-  (void)gate, (void)denominator_floor, (void)delayed_softmax, (void)scale;
-  (void)additive_floor, (void)bias;
-  if (!state || !logits || !weights || !expert_ids)
-    return -1;
-  MOCK_PRINT("[MOCK] wrap_moe_route(rows=%lld, experts=%lld, k=%lld)\n",
-             (long long)row_count, (long long)expert_count,
-             (long long)selected_count);
-  return 0;
-}
-
 int wrap_gated_delta_net_ggml_packed(RuntimeState *state, const float *qkv,
                                      const float *alpha, const float *beta,
                                      const float *dt_bias, const float *a,
@@ -1225,20 +1230,6 @@ int wrap_gated_delta_net_ggml_packed(RuntimeState *state, const float *qkv,
              (long long)tokens, (long long)heads_v);
   return 0;
 }
-int wrap_ggml_dense_matmul(RuntimeState *state, const float *input,
-                           const void *weight, float *output, float *widened,
-                           int64_t rows, int64_t N, int64_t K,
-                           int64_t weight_type, int32_t op_state_slot) {
-  (void)widened, (void)op_state_slot;
-  if (!state || !input || !weight || !output)
-    return -1;
-  MOCK_PRINT("[MOCK] wrap_ggml_dense_matmul(rows=%lld, N=%lld, K=%lld, "
-             "type=%lld)\n",
-             (long long)rows, (long long)N, (long long)K,
-             (long long)weight_type);
-  return 0;
-}
-
 int wrap_lightning_indexer(RuntimeState *state, const float *q, const void *k,
                            const float *weights, const void *mask,
                            float *output, int64_t tokens, int64_t heads,
@@ -1276,6 +1267,35 @@ int wrap_top_k_mask(RuntimeState *state, const void *mask, const int32_t *top_k,
     return -1;
   MOCK_PRINT("[MOCK] wrap_top_k_mask(rows=%lld, cells=%lld)\n", (long long)rows,
              (long long)cells);
+  return 0;
+}
+
+int wrap_moe_route(RuntimeState *state, const float *logits, float *weights,
+                   int32_t *expert_ids, int64_t row_count, int64_t expert_count,
+                   int64_t selected_count, int64_t gate,
+                   float denominator_floor, int64_t delayed_softmax,
+                   float scale, int64_t additive_floor, const float *bias) {
+  (void)gate, (void)denominator_floor, (void)delayed_softmax, (void)scale;
+  (void)additive_floor, (void)bias;
+  if (!state || !logits || !weights || !expert_ids)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_moe_route(rows=%lld, experts=%lld, k=%lld)\n",
+             (long long)row_count, (long long)expert_count,
+             (long long)selected_count);
+  return 0;
+}
+
+int wrap_ggml_dense_matmul(RuntimeState *state, const float *input,
+                           const void *weight, float *output, float *widened,
+                           int64_t rows, int64_t N, int64_t K,
+                           int64_t weight_type, int32_t op_state_slot) {
+  (void)widened, (void)op_state_slot;
+  if (!state || !input || !weight || !output)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_ggml_dense_matmul(rows=%lld, N=%lld, K=%lld, "
+             "type=%lld)\n",
+             (long long)rows, (long long)N, (long long)K,
+             (long long)weight_type);
   return 0;
 }
 
@@ -2187,6 +2207,25 @@ int wrap_swiglu(RuntimeState *state, void *gate, void *up, void *output,
   MOCK_PRINT("[MOCK] wrap_swiglu(num_elements=%lld, data_type=%s(%lld))\n",
              (long long)num_elements, hipdnn_ep_datatype_name(data_type),
              (long long)data_type);
+  return 0;
+}
+
+int wrap_geglu(RuntimeState *state, void *input, void *output, int64_t rows,
+               int64_t half_cols, int64_t data_type) {
+  if (!state) {
+    fprintf(stderr, "Invalid argument in wrap_geglu\n");
+    return -1;
+  }
+  if (rows <= 0 || half_cols <= 0)
+    return 0;
+  if (!input || !output) {
+    fprintf(stderr, "Invalid argument in wrap_geglu\n");
+    return -1;
+  }
+  MOCK_PRINT(
+      "[MOCK] wrap_geglu(rows=%lld, half_cols=%lld, data_type=%s(%lld))\n",
+      (long long)rows, (long long)half_cols, hipdnn_ep_datatype_name(data_type),
+      (long long)data_type);
   return 0;
 }
 
@@ -3385,19 +3424,6 @@ void hipdnn_ep_readback_scalar(RuntimeState *state, void *host_dst,
   if (!host_dst || !device_scalar || num_bytes <= 0)
     return;
   memcpy(host_dst, device_scalar, static_cast<size_t>(num_bytes));
-}
-
-int wrap_copy_d2h(RuntimeState *state, void *dst_ptr, const void *src_ptr,
-                  int64_t size_bytes) {
-  (void)state;
-  if (!dst_ptr || !src_ptr || size_bytes < 0) {
-    fprintf(stderr, "Invalid argument in wrap_copy_d2h\n");
-    return -1;
-  }
-  MOCK_PRINT("[MOCK] wrap_copy_d2h(size_bytes=%lld)\n", (long long)size_bytes);
-  // Mock "device" memory is host memory, so a plain memcpy is the transfer.
-  memcpy(dst_ptr, src_ptr, static_cast<size_t>(size_bytes));
-  return 0;
 }
 
 int wrap_cos(RuntimeState *state, void *input, void *output,
