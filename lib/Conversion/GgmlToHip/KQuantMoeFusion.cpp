@@ -9,8 +9,8 @@
 // sum_q8_1: one call instead of a projection, a product and a chain of sums
 // over planes of it; the experts' biases joined to their products; a row's
 // rescaling by a power of two of its magnitude before its quantization as
-// hip.quantize_q8_1_row_scaled; and a shared expert's gated output added
-// where the routed sum is written.
+// hip.quantize_q8_1_row_scaled; and a shared expert's gated output added where
+// the routed sum is written.
 //
 //===----------------------------------------------------------------------===//
 
@@ -21,6 +21,7 @@
 #include "mlir/IR/Dominance.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/TypeUtilities.h"
+#include "llvm/ADT/Sequence.h"
 
 namespace mlir {
 namespace hip {
@@ -250,7 +251,7 @@ struct FuseKQuantMoeWeightedSum final : OpRewritePattern<AddOp> {
         weightedType.getDimSize(2) != selectedExperts ||
         weightedType.getDimSize(3) != outputType.getDimSize(3))
       return failure();
-    for (int64_t route = 0; route < selectedExperts; ++route) {
+    for (int64_t route : llvm::seq<int64_t>(selectedExperts)) {
       if (!isCanonicalRouteSlice((*leaves)[route], weighted, route, outputType))
         return failure();
     }
@@ -359,7 +360,7 @@ struct FuseKQuantMoeWeightedSum final : OpRewritePattern<AddOp> {
     // Destination-style operations retain write effects even after their
     // tensor results become dead. The match above proves this complete region,
     // so erase its consumers before its producers instead of relying on DCE.
-    for (size_t index = 1; index < adds.size(); ++index) {
+    for (size_t index : llvm::seq<size_t>(1, adds.size())) {
       replaceShapeOnlyUses(rewriter, adds[index].getResultTensors().front(),
                            quantizedActivation);
       rewriter.eraseOp(adds[index]);

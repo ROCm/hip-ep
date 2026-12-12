@@ -64,6 +64,12 @@ const std::set<std::string> &supportedOps() {
         // Its experts' products, and their biases.
         "MUL_MAT_ID",
         "ADD_ID",
+        // DeepSeek-V4's and Qwen3.8's hyper-connections.
+        "DSV4_HC_PRE",
+        "DSV4_HC_POST",
+        // Sparse attention's indexer and mask (Qwen3.8, DeepSeek-V4).
+        "LIGHTNING_INDEXER",
+        "TOP_K_MASK",
         // Logits padded by a row (llama.cpp's backend sampling).
         "PAD",
         // Recurrent layers (Qwen3.5's gated delta rule) and their states.
@@ -77,6 +83,8 @@ const std::set<std::string> &supportedOps() {
         "GATED_DELTA_NET",
         // A recurrent state's snapshot slots, in order (speculative decoding).
         "ARANGE",
+        // A Mamba-2 layer's scan.
+        "SSM_SCAN",
         // Elementwise functions GGML spells as operations of their own, and
         // the pooling of whole rows (attention temperature tuning, a Mamba
         // block's squared ReLU).
@@ -84,14 +92,6 @@ const std::set<std::string> &supportedOps() {
         "SQRT",
         "LOG",
         "POOL_1D",
-        // A Mamba-2 layer's scan.
-        "SSM_SCAN",
-        // DeepSeek-V4's and Qwen3.8's hyper-connections and sparse attention's
-        // indexer and mask.
-        "DSV4_HC_PRE",
-        "DSV4_HC_POST",
-        "LIGHTNING_INDEXER",
-        "TOP_K_MASK",
     };
     const char *filter = std::getenv("HIPEP_BACKEND_OPS");
     if (filter == nullptr || *filter == 0)
@@ -126,22 +126,40 @@ bool supports(const hipep_backend_split_desc &desc) {
     return false;
   if (!isDenseType(node.type))
     return false;
-  // Only GGML's zero padding: the circular one wraps around.
-  if (op == "PAD" && node.op_params[8] != 0)
-    return false;
-  // F32 only, as the lowerings take them (FILL F16 too: an attention mask).
-  const std::string nodeType = hip::ggml::typeName(node.type).value_or("");
-  if ((op == "UNARY" || op == "SQR" || op == "SQRT" || op == "LOG" ||
-       op == "POOL_1D") &&
-      nodeType != "f32")
-    return false;
-  if (op == "FILL" && nodeType != "f32" && nodeType != "f16")
-    return false;
+  // F32 rows, or I32 or F16 ones by one vector of indices (GET_ROWS lowers no
+  // other dense type).
+  if (op == "GET_ROWS" && node.src[0] >= 0 && node.src[1] >= 0) {
+    const hipep_backend_tensor_desc &table =
+        tensorAt(desc, static_cast<size_t>(node.src[0]));
+    const hipep_backend_tensor_desc &indices =
+        tensorAt(desc, static_cast<size_t>(node.src[1]));
+    const std::string tableType = hip::ggml::typeName(table.type).value_or("");
+    if (tableType != "f32" &&
+        ((tableType != "i32" && tableType != "f16") || table.ne[2] != 1 ||
+         table.ne[3] != 1 || indices.ne[1] != 1 || indices.ne[2] != 1 ||
+         indices.ne[3] != 1))
+      return false;
+  }
   // One plane of picks' rows, and of a mask row or one a row.
   if (op == "TOP_K_MASK" && node.src[0] >= 0 &&
       (node.ne[2] != 1 || node.ne[3] != 1 ||
        (tensorAt(desc, static_cast<size_t>(node.src[0])).ne[1] != 1 &&
         tensorAt(desc, static_cast<size_t>(node.src[0])).ne[1] != node.ne[1])))
+    return false;
+  // Only GGML's zero padding: the circular one wraps around.
+  if (op == "PAD" && node.op_params[8] != 0)
+    return false;
+  // F32 only, as the lowerings take them.
+  if ((op == "UNARY" || op == "FILL" || op == "SQR" || op == "SQRT" ||
+       op == "LOG" || op == "POOL_1D") &&
+      hip::ggml::typeName(node.type).value_or("") != "f32"
+  // The functions hip-ep has: GGML_UNARY_OP_NEG, TANH, SIGMOID, SILU, EXP,
+  // SOFTPLUS and ABS.
+  // F32 only, as the lowerings take them (FILL F16 too: an attention mask).
+  const std::string nodeType = hip::ggml::typeName(node.type).value_or("");
+  if (op == "UNARY" && nodeType != "f32"
+    return false;
+  if (op == "FILL" && nodeType != "f32" && nodeType != "f16")
     return false;
   // The functions hip-ep has: GGML_UNARY_OP_ABS, SGN, NEG, TANH, RELU,
   // SIGMOID, GELU, SILU, EXP, SOFTPLUS, GELU_ERF, FLOOR and CEIL.
@@ -177,13 +195,9 @@ bool supports(const hipep_backend_split_desc &desc) {
         tensorAt(desc, static_cast<size_t>(node.src[0]));
     const hipep_backend_tensor_desc &indices =
         tensorAt(desc, static_cast<size_t>(node.src[1]));
-    // Otherwise F32 rows, or I32 or F16 ones by one vector of indices
-    // (GET_ROWS lowers no other dense type).
-    const std::string tableType = hip::ggml::typeName(table.type).value_or("");
-    if (!isKQuantType(table.type) && tableType != "f32" &&
-        ((tableType != "i32" && tableType != "f16") || table.ne[2] != 1 ||
-         table.ne[3] != 1 || indices.ne[1] != 1 || indices.ne[2] != 1 ||
-         indices.ne[3] != 1))
+    // Otherwise F32 rows (GET_ROWS lowers no other dense type).
+    if (!isKQuantType(table.type) &&
+        hip::ggml::typeName(table.type).value_or("") != "f32")
       return false;
     if (isKQuantType(table.type) &&
         (std::string(table.op ? table.op : "") != "NONE" ||

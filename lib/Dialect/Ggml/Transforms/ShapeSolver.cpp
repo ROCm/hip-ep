@@ -16,6 +16,7 @@
 #include "hip/Dialect/Ggml/Transforms/ShapeSolver.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Sequence.h"
 #include "llvm/Support/MathExtras.h"
 
 #include <cstdlib>
