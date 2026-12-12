@@ -3454,10 +3454,10 @@ int kquantMulMatIdSwigluQ8_1(
     std::fprintf(stderr, "[custom_kernels] hip_kquant_mul_mat_id_swiglu_q8_1: "
                          "cannot determine device properties\n");
     return -1;
+  }
   // A tile of two columns writes them within one Q8_1 block.
   const bool wide = useWideExpertOutputTile(token_count, N, device) &&
                     (!q8.blocks || N % 2 == 0);
-  }
   const bool integerSum = token_count * activation_routes == 1;
   int *flag = static_cast<int *>(device_error_flag);
   RoutedGlu glu{gate_bias, up_bias, alpha, beta, limit};
