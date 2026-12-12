@@ -3,12 +3,7 @@
  * Licensed under the MIT License.
  */
 #include "LlvmIrJit.h"
-
-// HIP host API must precede the LLVM ORC headers: an ORC header pulls in
-// <intrin.h> on MSVC, which otherwise breaks HIP's vector-type headers.
-#ifdef HIPDNN_EP_LINK_HIP_HOST
-#include <hip/hip_runtime_api.h>
-#endif
+#include "HipDevice.h"
 
 #include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/SmallString.h>
@@ -364,27 +359,6 @@ std::string thisModuleDirectory() {
 }
 
 #ifdef HIPDNN_EP_LINK_HIP_HOST
-// Active GPU ISA name, e.g. "gfx1100" (the ":<feature>" suffix stripped).
-// Falls back to gfx1151 on any failure (incl. the empty gcnArchName seen on
-// some Windows TheRock builds).
-std::string detectCustomKernelArch() {
-  hipDeviceProp_t prop{};
-  if (hipGetDeviceProperties(&prop, 0) != hipSuccess) {
-    LOG(WARNING) << "LlvmIrJit::detectCustomKernelArch: "
-                    "hipGetDeviceProperties failed; defaulting to gfx1151";
-    return "gfx1151";
-  }
-  std::string arch = prop.gcnArchName;
-  if (arch.empty()) {
-    LOG(WARNING) << "LlvmIrJit::detectCustomKernelArch: gcnArchName empty; "
-                    "defaulting to gfx1151";
-    return "gfx1151";
-  }
-  if (auto colon = arch.find(':'); colon != std::string::npos)
-    arch.resize(colon); // "gfx1100:sramecc+:xnack-" -> "gfx1100"
-  return arch;
-}
-
 std::string genericTargetFor(llvm::StringRef arch) {
   return llvm::StringSwitch<std::string>(arch)
       .Cases({"gfx900", "gfx902", "gfx904", "gfx906", "gfx909", "gfx90c"},
@@ -507,37 +481,18 @@ bool installSearchGenerators(llvm::orc::LLJIT &jit) {
 
 #ifdef HIPDNN_EP_LOAD_KERNEL_DLLS
   {
-    const std::string arch = detectCustomKernelArch();
-    std::vector<std::string> archs{arch};
-    if (std::string generic = genericTargetFor(arch); !generic.empty()) {
-      archs.push_back(std::move(generic));
-    }
-
-    const std::string dir = thisModuleDirectory();
+    const std::string arch = selectedHipDeviceArch();
     std::string tried;
     bool loaded = false;
-    for (const std::string &candidate_arch : archs) {
-#ifdef _WIN32
-      const std::string basename = "custom_kernels_" + candidate_arch + ".dll";
-      const char sep = '\\';
-#else
-      const std::string basename =
-          "libcustom_kernels_" + candidate_arch + ".so";
-      const char sep = '/';
-#endif
-      std::string kernel_lib = dir;
-      if (!kernel_lib.empty()) {
-        kernel_lib.push_back(sep);
-      }
-      kernel_lib += basename;
-
+    for (const std::string &kernel_lib : customKernelLibraryCandidates(arch)) {
       auto gen = llvm::orc::DynamicLibrarySearchGenerator::Load(
           kernel_lib.c_str(), global_prefix);
       if (!gen) {
         if (!tried.empty()) {
           tried += ", ";
         }
-        tried += basename + " (" + llvm::toString(gen.takeError()) + ")";
+        tried += llvm::sys::path::filename(kernel_lib).str() + " (" +
+                 llvm::toString(gen.takeError()) + ")";
         continue;
       }
       jd.addGenerator(std::move(*gen));
@@ -546,7 +501,8 @@ bool installSearchGenerators(llvm::orc::LLJIT &jit) {
     }
     if (!loaded) {
       LOG(ERROR) << "LlvmIrJit: no custom kernel library loadable for arch="
-                 << arch << " in " << dir << "; tried " << tried;
+                 << arch << " in " << thisModuleDirectory() << "; tried "
+                 << tried;
       return false;
     }
   }
@@ -628,18 +584,173 @@ bool installSearchGenerators(llvm::orc::LLJIT &jit) {
   return true;
 }
 
+// The JIT createSharingRuntime's modules share: runtime.bc and plugin bitcode
+// in its main JITDylib, initialized once. Never destroyed - the runtime's
+// static state outlives every module - and used under its mutex.
+struct SharedRuntimeJit {
+  std::unique_ptr<llvm::orc::LLJIT> jit;
+  std::vector<AtexitEntry> atexit_dtors;
+  std::mutex mutex;
+  unsigned next_dylib = 0;
+};
+
+// Parses a .bc blob into `ctx` and stamps the JIT's host triple/datalayout
+// onto it. The per-model module is emitted with both stripped (see
+// LLVMBackend::emitLlvmIr); without the stamp IRCompileLayer rejects it.
+std::unique_ptr<llvm::Module> parseAndStamp(llvm::orc::LLJIT &jit,
+                                            llvm::LLVMContext &ctx,
+                                            llvm::StringRef bytes,
+                                            const std::string &name) {
+  auto buf = llvm::MemoryBuffer::getMemBufferCopy(bytes, name);
+  auto mod_or_err = llvm::parseBitcodeFile(buf->getMemBufferRef(), ctx);
+  if (!mod_or_err) {
+    LOG(ERROR) << "LlvmIrJit: parse " << name
+               << " failed: " << llvm::toString(mod_or_err.takeError());
+    return nullptr;
+  }
+  auto mod = std::move(*mod_or_err);
+  mod->setSourceFileName(name);
+  mod->setDataLayout(jit.getDataLayout());
+  mod->setTargetTriple(jit.getTargetTriple());
+  return mod;
+}
+
+// The shared JIT, made on first use; null when it cannot be.
+SharedRuntimeJit *sharedRuntimeJit() {
+  static SharedRuntimeJit *shared = []() -> SharedRuntimeJit * {
+    ensureLLVMNativeTargetInitialized();
+    auto jit_or_err = makeLLJITBuilder().create();
+    if (!jit_or_err) {
+      LOG(ERROR) << "LlvmIrJit: LLJITBuilder failed: "
+                 << llvm::toString(jit_or_err.takeError());
+      return nullptr;
+    }
+    auto jit = std::move(*jit_or_err);
+    if (auto err = installPlatformSymbolShims(*jit)) {
+      LOG(ERROR) << "LlvmIrJit: platform symbol shims failed: "
+                 << llvm::toString(std::move(err));
+      return nullptr;
+    }
+    installAtexitShims(*jit);
+    if (auto err = installRuntimeNativeShims(*jit)) {
+      LOG(ERROR) << "LlvmIrJit: runtime native shims failed: "
+                 << llvm::toString(std::move(err));
+      return nullptr;
+    }
+    if (!installSearchGenerators(*jit))
+      return nullptr;
+    if (runtime_bc_data_size == 0) {
+      LOG(ERROR) << "LlvmIrJit: embedded runtime.bc is empty";
+      return nullptr;
+    }
+
+    // runtime.bc and plugin bitcode share one LLVMContext, as create() has it.
+    auto context = std::make_unique<llvm::LLVMContext>();
+    std::vector<std::unique_ptr<llvm::Module>> modules;
+    modules.push_back(parseAndStamp(
+        *jit, *context,
+        llvm::StringRef(reinterpret_cast<const char *>(runtime_bc_data),
+                        runtime_bc_data_size),
+        "runtime.bc"));
+    unsigned idx = 0;
+    for (const auto &buf : ::hip::compiler::pluginBitcodeBuffers())
+      modules.push_back(parseAndStamp(
+          *jit, *context,
+          llvm::StringRef(static_cast<const char *>(buf.data), buf.sizeBytes),
+          "plugin." + std::to_string(idx++) + ".bc"));
+    auto tsc = llvm::orc::ThreadSafeContext(std::move(context));
+    for (auto &module : modules) {
+      if (!module)
+        return nullptr;
+      if (auto err = jit->addIRModule(
+              llvm::orc::ThreadSafeModule(std::move(module), tsc))) {
+        LOG(ERROR) << "LlvmIrJit: addIRModule(runtime) failed: "
+                   << llvm::toString(std::move(err));
+        return nullptr;
+      }
+    }
+
+    auto *result = new SharedRuntimeJit();
+    auto *prev_atexit_list = tls_current_atexit_list;
+    tls_current_atexit_list = &result->atexit_dtors;
+    auto init_err = jit->initialize(jit->getMainJITDylib());
+    tls_current_atexit_list = prev_atexit_list;
+    if (init_err) {
+      LOG(ERROR) << "LlvmIrJit: initialize (runtime global_ctors) failed: "
+                 << llvm::toString(std::move(init_err));
+      delete result;
+      return nullptr;
+    }
+    result->jit = std::move(jit);
+    return result;
+  }();
+  return shared;
+}
+
 } // namespace
+
+#ifdef HIPDNN_EP_LINK_HIP_HOST
+std::vector<std::string>
+customKernelLibraryCandidates(const std::string &arch) {
+  std::vector<std::string> archs{arch};
+  if (std::string generic = genericTargetFor(arch); !generic.empty()) {
+    archs.push_back(std::move(generic));
+  }
+
+  const std::string dir = thisModuleDirectory();
+  std::vector<std::string> paths;
+  for (const std::string &candidate_arch : archs) {
+#ifdef _WIN32
+    const std::string basename = "custom_kernels_" + candidate_arch + ".dll";
+    const char sep = '\\';
+#else
+    const std::string basename = "libcustom_kernels_" + candidate_arch + ".so";
+    const char sep = '/';
+#endif
+    std::string kernel_lib = dir;
+    if (!kernel_lib.empty()) {
+      kernel_lib.push_back(sep);
+    }
+    paths.push_back(kernel_lib + basename);
+  }
+  return paths;
+}
+#endif // HIPDNN_EP_LINK_HIP_HOST
 
 // PImpl keeps the LLVM ORC headers out of LlvmIrJit.h.
 struct LlvmIrJit::Impl {
   std::unique_ptr<llvm::orc::LLJIT> jit;
   std::vector<AtexitEntry> atexit_dtors;
   bool initialized = false;
+  // createSharingRuntime: the module's own JITDylib in the shared JIT.
+  SharedRuntimeJit *shared = nullptr;
+  llvm::orc::JITDylib *dylib = nullptr;
 };
 
 LlvmIrJit::LlvmIrJit() : impl_(std::make_unique<Impl>()) {}
 
 LlvmIrJit::~LlvmIrJit() {
+  if (impl_ && impl_->shared && impl_->dylib) {
+    // The module's own dtors, then its JITDylib; the runtime stays.
+    for (auto it = impl_->atexit_dtors.rbegin();
+         it != impl_->atexit_dtors.rend(); ++it) {
+      if (!it->fn)
+        continue;
+      if (it->has_arg) {
+        reinterpret_cast<void (*)(void *)>(it->fn)(it->arg);
+      } else {
+        reinterpret_cast<void (*)(void)>(it->fn)();
+      }
+    }
+    impl_->atexit_dtors.clear();
+    std::lock_guard<std::mutex> lock(impl_->shared->mutex);
+    if (auto err = impl_->shared->jit->getExecutionSession().removeJITDylib(
+            *impl_->dylib)) {
+      LOG(WARNING) << "LlvmIrJit::~LlvmIrJit: removeJITDylib failed: "
+                   << llvm::toString(std::move(err));
+    }
+    return;
+  }
   if (impl_ && impl_->jit && impl_->initialized) {
     // LIFO-drain JIT'd dtors before the slab unmaps in LLJIT teardown.
     for (auto it = impl_->atexit_dtors.rbegin();
@@ -809,7 +920,74 @@ LlvmIrJit::create(const std::vector<uint8_t> &bitcode,
   return result;
 }
 
+std::unique_ptr<LlvmIrJit>
+LlvmIrJit::createSharingRuntime(const std::vector<uint8_t> &bitcode,
+                                const std::string &module_name) {
+  SharedRuntimeJit *shared = sharedRuntimeJit();
+  if (!shared)
+    return nullptr;
+  std::lock_guard<std::mutex> lock(shared->mutex);
+  llvm::orc::LLJIT &jit = *shared->jit;
+
+  auto context = std::make_unique<llvm::LLVMContext>();
+  auto module = parseAndStamp(
+      jit, *context,
+      llvm::StringRef(reinterpret_cast<const char *>(bitcode.data()),
+                      bitcode.size()),
+      module_name);
+  if (!module)
+    return nullptr;
+
+  // Its own symbols first, then the runtime's and what the main JITDylib's
+  // generators find.
+  auto dylib = jit.createJITDylib(module_name + "." +
+                                  std::to_string(shared->next_dylib++));
+  if (!dylib) {
+    LOG(ERROR) << "LlvmIrJit::createSharingRuntime: createJITDylib failed: "
+               << llvm::toString(dylib.takeError());
+    return nullptr;
+  }
+  dylib->addToLinkOrder(jit.getMainJITDylib());
+  if (auto err = jit.addIRModule(
+          *dylib,
+          llvm::orc::ThreadSafeModule(std::move(module), std::move(context)))) {
+    LOG(ERROR) << "LlvmIrJit::createSharingRuntime: addIRModule failed: "
+               << llvm::toString(std::move(err));
+    llvm::consumeError(jit.getExecutionSession().removeJITDylib(*dylib));
+    return nullptr;
+  }
+
+  std::unique_ptr<LlvmIrJit> result(new LlvmIrJit());
+  auto *prev_atexit_list = tls_current_atexit_list;
+  tls_current_atexit_list = &result->impl_->atexit_dtors;
+  auto init_err = jit.initialize(*dylib);
+  tls_current_atexit_list = prev_atexit_list;
+  if (init_err) {
+    LOG(ERROR) << "LlvmIrJit::createSharingRuntime: initialize failed: "
+               << llvm::toString(std::move(init_err));
+    llvm::consumeError(jit.getExecutionSession().removeJITDylib(*dylib));
+    return nullptr;
+  }
+  result->impl_->shared = shared;
+  result->impl_->dylib = &*dylib;
+  return result;
+}
+
 void *LlvmIrJit::lookup_raw(const char *name) const {
+  if (impl_ && impl_->shared && impl_->dylib && name) {
+    // The module's symbols, then the runtime's (entry points it defines).
+    std::lock_guard<std::mutex> lock(impl_->shared->mutex);
+    llvm::orc::LLJIT &jit = *impl_->shared->jit;
+    auto sym_or_err = jit.getExecutionSession().lookup(
+        llvm::orc::makeJITDylibSearchOrder(
+            {impl_->dylib, &jit.getMainJITDylib()}),
+        jit.mangleAndIntern(name));
+    if (!sym_or_err) {
+      llvm::consumeError(sym_or_err.takeError());
+      return nullptr;
+    }
+    return sym_or_err->getAddress().toPtr<void *>();
+  }
   if (!impl_ || !impl_->jit || !name)
     return nullptr;
 

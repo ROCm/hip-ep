@@ -38,6 +38,15 @@ public:
   static std::unique_ptr<LlvmIrJit> create(const std::vector<uint8_t> &bitcode,
                                            const std::string &module_name);
 
+  // The same, for a process that loads many modules: `runtime.bc` (and plugin
+  // bitcode) is compiled and initialized once, in a JIT every module made
+  // this way shares, and each module gets a JITDylib of its own that links
+  // against it. The runtime's static state is shared by them, and lives until
+  // the process exits.
+  static std::unique_ptr<LlvmIrJit>
+  createSharingRuntime(const std::vector<uint8_t> &bitcode,
+                       const std::string &module_name);
+
   // Returns nullptr when the symbol is absent (callers use this to probe
   // optional hooks like `hipdnn_ep_runtime_begin_compute`).
   void *lookup_raw(const char *name) const;
@@ -53,6 +62,9 @@ private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
+
+// Custom kernel library paths LlvmIrJit tries for `arch`, most specific first.
+std::vector<std::string> customKernelLibraryCandidates(const std::string &arch);
 
 } // namespace mlir_compilation::customop
 

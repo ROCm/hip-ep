@@ -11,6 +11,29 @@
 
 include("${PROJECT_SOURCE_DIR}/lib/Runtime/Kernels/cmake/hip_utils.cmake")
 
+# The tests convert fp16 <-> fp32 on the host, which clang lowers to
+# compiler-rt calls (__extendhfsf2 / __truncsfhf2). On Windows the link is
+# MSVC's, so ask hipcc for clang_rt.builtins as lib/Runtime/Kernels/unit_test
+# does.
+set(_custom_kernels_test_clang_rt "")
+if(WIN32)
+  execute_process(
+    COMMAND ${CMAKE_COMMAND} -E env HIPCC_VERBOSE=0 ${HIPCC_ENV}
+            ${HIPCC_EXECUTABLE} -print-libgcc-file-name --rtlib=compiler-rt
+    OUTPUT_VARIABLE _custom_kernels_test_clang_rt
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    RESULT_VARIABLE _custom_kernels_test_clang_rt_result
+  )
+  file(TO_CMAKE_PATH "${_custom_kernels_test_clang_rt}"
+       _custom_kernels_test_clang_rt)
+  if(NOT _custom_kernels_test_clang_rt_result EQUAL 0
+     OR NOT EXISTS "${_custom_kernels_test_clang_rt}")
+    message(FATAL_ERROR
+      "Custom-kernel GPU tests need clang_rt.builtins, but ${HIPCC_EXECUTABLE} "
+      "-print-libgcc-file-name returned '${_custom_kernels_test_clang_rt}'")
+  endif()
+endif()
+
 foreach(arch IN ITEMS gfx1151 gfx11-generic)
   if(NOT "${arch}" IN_LIST HIP_ARCHITECTURES OR NOT TARGET custom_kernels_${arch})
     continue()
@@ -21,16 +44,21 @@ foreach(arch IN ITEMS gfx1151 gfx11-generic)
       kquant_mul_mat_id_test.hip
       kquant_swiglu_test.hip
       skip_rms_norm_q8_1_test.hip
+      strided_gather_test.hip
       token_major_gqa_test.hip)
     get_filename_component(name "${source}" NAME_WE)
     set(target "${name}-${arch}")
+    # hipcc defaults to C++14 on Windows, where MSVC's STL then hides the
+    # C++17 library (std::clamp, ...) these tests use.
     hip_add_executable(${target} ${source} KQuantReference.cpp
       INCLUDE_DIRECTORIES
         "${CMAKE_CURRENT_SOURCE_DIR}"
         "${PROJECT_SOURCE_DIR}/lib/Runtime/Kernels/include"
         "${PROJECT_SOURCE_DIR}/include"
+      COMPILE_OPTIONS -std=c++17
       LINK_LIBRARIES
         custom_kernels_${arch}
+        ${_custom_kernels_test_clang_rt}
       OFFLOAD_ARCHS ${arch})
     add_test(NAME ${target} COMMAND ${target})
     set_tests_properties(${target} PROPERTIES

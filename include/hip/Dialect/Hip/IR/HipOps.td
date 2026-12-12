@@ -5047,6 +5047,75 @@ def Hip_PagedAttentionOp : Hip_DpsOp_AutoReify<"paged_attention",
   let hasVerifier = 1;
 }
 
+// ===== Attention over a key/value buffer =====================================
+
+def Hip_GqaCachedOp : Hip_DpsOp_AutoReifyInfer<"gqa_cached", "Output",
+    [OpStateOpInterface]> {
+  let summary = "Causal attention over a key/value buffer";
+  let description = [{
+    Causal scaled dot-product attention of `query` [B, S, num_heads * dk]
+    over `key` [B, kv_num_heads, T, dk] and `value` [B, kv_num_heads, T, dv]
+    (BNSH). Query head h reads key/value head h / (num_heads / kv_num_heads).
+    The op only reads key and value.
+
+    Without `kv_seqlen` all T rows are valid. With `kv_seqlen` ([B] int64)
+    the first Tv = kv_seqlen[b] rows of batch b are valid and the remaining
+    rows are not read; S <= Tv <= T. Query row i attends to rows
+    0 .. Tv - S + i, so the queries are the last S of the Tv valid positions.
+    A length outside [S, T] fails the run through the session's device error
+    flag; the attention then reads the length clamped into that range, so it
+    never reads past the buffer.
+    This is ONNX Attention with is_causal = 1 and nonpad_kv_seqlen.
+
+    The verifier compares dims that are static on both sides; the lowering
+    compares the others at runtime, and a mismatch fails the run.
+
+    Result per head: softmax(scale * Q_h K_h^T + causal mask) V_h.
+
+    Example:
+    ```mlir
+    hip.gqa_cached(%ctx) ins(%q, %k, %v : tensor<1x?x4096xf16>,
+        tensor<1x8x?x128xf16>, tensor<1x8x?x128xf16>)
+        kv_seqlen(%len : tensor<1xi64>)
+        outs(%out : tensor<1x?x4096xf16>)
+        {num_heads = 32 : i64, kv_num_heads = 8 : i64, scale = 0.088 : f32}
+    ```
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$query,              // [B, S, num_heads * dk]
+    Hip_TensorOrMemRef:$key,                // [B, kv_num_heads, T, dk]
+    Hip_TensorOrMemRef:$value,              // [B, kv_num_heads, T, dv]
+    Optional<Hip_TensorOrMemRef>:$kv_seqlen, // [B] i64
+    Hip_TensorOrMemRef:$output,             // [B, S, num_heads * dv]
+    I64Attr:$num_heads,
+    I64Attr:$kv_num_heads,
+    F32Attr:$scale
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $query `,` $key `,` $value `:`
+        type($query) `,` type($key) `,` type($value) `)`
+    (`kv_seqlen` `(` $kv_seqlen^ `:` type($kv_seqlen) `)`)?
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+
+  // OpStateOpInterface: a GqaState, whose GEMM descriptor cache serves the
+  // decomposed path taken where no fused kernel applies.
+  let extraClassDeclaration = [{
+    ::mlir::Value generateOpStateInit(::mlir::OpBuilder &builder,
+                                      ::mlir::Location loc,
+                                      ::mlir::Value statePtr, int32_t slot) {
+      return ::mlir::hip::emitOpStateConstruct(
+          builder, loc, statePtr, slot, "hipdnn_ep_op_state_construct_gqa", {});
+    }
+  }];
+
+  let hasVerifier = 1;
+}
+
 // ===== rocMLIR Elementwise Groups ============================================
 
 def Hip_YieldOp : Hip_Op<"yield", [Pure, Terminator,
@@ -7737,6 +7806,38 @@ def Hip_KQuantMulMatIdWeightedSumQ8_1Op :
     `(` $ctx `)` `ins` `(` $quantized_activation `,` $packed_weights `,`
     $expert_ids `,` $route_weights `:` type($quantized_activation) `,`
     type($packed_weights) `,` type($expert_ids) `,` type($route_weights) `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
+def Hip_StridedGatherOp : Hip_DpsOp_AutoReify<"strided_gather"> {
+  let summary = "A strided read of a buffer, made dense";
+  let description = [{
+    Element (i0, i1, i2, i3) of the rank-4 `output` is element
+    `offset + i0 * strides[0] + i1 * strides[1] + i2 * strides[2] +
+    i3 * strides[3]` of `source`, its elements counted from its first in
+    row-major order. A view of GGML's that no slice of its storage is
+    (windows that overlap, strides that do not nest) reads its storage
+    this way. Elements are moved whole, whatever their type.
+
+    ```mlir
+    hip.strided_gather(%ctx) ins(%rows : memref<1x1x2x6xf32>)
+        offset(%c1) strides(%c0, %c6, %c1, %c1)
+        outs(%windows : memref<1x2x2x3xf32>)
+    ```
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$source,
+    Index:$offset,
+    Variadic<Index>:$strides,
+    Hip_TensorOrMemRef:$output
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $source `:` type($source) `)`
+    `offset` `(` $offset `)` `strides` `(` $strides `)`
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];

@@ -173,39 +173,6 @@ SmallVector<std::pair<Value, bool>> getPrologueRoots(Operation *anchor,
   return getInputRoots(anchor);
 }
 
-// About how many times the anchor loads each activation element: once for
-// each filter tap that covers it, and once for each tile of output columns.
-// The tile width is a typical rocMLIR value; the estimate only ranks anchors.
-int64_t estimateActivationReloads(Operation *anchor) {
-  constexpr int64_t kColumnTile = 128;
-  auto getI64s = [](ArrayAttr attr) {
-    return llvm::map_to_vector(
-        attr, [](Attribute a) { return cast<IntegerAttr>(a).getInt(); });
-  };
-  SmallVector<int64_t> kernel, strides;
-  Value weights;
-  if (auto conv = dyn_cast<ConvOp>(anchor)) {
-    weights = conv.getWeights();
-    strides = getI64s(conv.getStrides());
-  } else if (auto conv = dyn_cast<QLinearConvOp>(anchor)) {
-    weights = conv.getWeights();
-    strides = getI64s(conv.getStrides());
-  }
-  if (weights)
-    kernel = llvm::to_vector(
-        cast<ShapedType>(weights.getType()).getShape().drop_front(2));
-  auto result = cast<ShapedType>(anchor->getResult(0).getType());
-  int64_t columns = weights ? result.getDimSize(1) : result.getShape().back();
-  int64_t reloads = llvm::divideCeil(columns, kColumnTile);
-  for (auto [i, size] : llvm::enumerate(kernel))
-    reloads *= llvm::divideCeil(size, i < strides.size() ? strides[i] : 1);
-  return std::max<int64_t>(reloads, 1);
-}
-
-// The most full-size prologue loads, times the anchor's activation reloads,
-// that a prologue may cost before a separate kernel computing it once wins.
-constexpr int64_t kMaxPrologueLoads = 9;
-
 // Whether every op of `module` keeps an unsigned value's meaning when
 // HipToTosa relabels the kernel to signless. Otherwise rocMLIR rejects the
 // kernel; an elementwise kernel then runs as HIP ops, but a conv or gemm
@@ -490,12 +457,17 @@ void KernelRegion::absorbInt4Weights() {
 // Pulls the producers of kernel inputs into the kernel: the prologue modules
 // of the plan, any input view, and on a root that permits it a unary
 // pointwise op. A producer is absorbed only when the kernel is its only
-// reader; one that keeps running for another reader saves nothing.
+// reader; one that keeps running for another reader saves nothing. The
+// decomposition of a convolution of dequantizes leaves its dequantizes behind,
+// dead until the pass erases them. They still read the integer input, but they
+// never run, so an input view does not count them as readers.
 void KernelRegion::absorbInputProducers(
     ArrayRef<std::pair<Value, bool>> roots) {
   auto onlyReadInKernel = [&](Operation *op) {
-    return llvm::all_of(op->getUsers(),
-                        [&](Operation *user) { return ops.contains(user); });
+    bool view = allowsInputView(op);
+    return llvm::all_of(op->getUsers(), [&](Operation *user) {
+      return ops.contains(user) || (view && isOpTriviallyDead(user));
+    });
   };
   SmallVector<Value> original(operands.begin(), operands.end());
   DenseMap<Value, SmallVector<Value>> replacedBy;
@@ -872,6 +844,8 @@ public:
       if (std::optional<Decomposition> kind = getAnchorKind(&op, int4Weights))
         plans.push_back({&op, *kind, {}, {}});
     for (KernelPlan &plan : plans)
+      claimInputViews(plan);
+    for (KernelPlan &plan : plans)
       planEpilogue(plan);
     for (KernelPlan &plan : plans)
       planPrologue(plan);
@@ -965,7 +939,8 @@ private:
            op->hasOneUse()) {
       path.push_back(op);
       op = *op->user_begin();
-      if (op->getBlock() != &block || taken.contains(op))
+      if (op->getBlock() != &block || taken.contains(op) ||
+          inputViews.contains(op))
         return nullptr;
     }
     return op;
@@ -989,9 +964,66 @@ private:
     return inputs && llvm::all_of(*inputs, fromKernel);
   }
 
+  // The views that only this anchor reads, back from each of its operands.
+  // rocMLIR reads every kernel input through transform maps, so the anchor
+  // takes such a view as an index remap, and the anchor that produces the
+  // value keeps its natural layout. The epilogue planning runs after this
+  // claim and leaves these views alone: taken there, a transpose between two
+  // anchors would make the first store through the inverted view, a strided
+  // write, for a read that the second does at no cost. Only views are claimed
+  // here. A module between two anchors still goes to the epilogue of the
+  // first, which computes it once, and not to the prologue of the second,
+  // which recomputes it on every reload (planPrologue).
+  //
+  // A convolution of dequantizes reads the integer inputs of the dequantizes
+  // once it is decomposed. A dequantize that only this convolution reads is
+  // then dead, so it counts as one of the anchor's readers; one that another
+  // op reads keeps running, and so keeps reading the view.
+  void claimInputViews(const KernelPlan &plan) {
+    DenseSet<Operation *> readers = {plan.anchor};
+    if (plan.kind == Decomposition::DequantizedConv) {
+      auto conv = cast<ConvOp>(plan.anchor);
+      for (Value operand : {conv.getInput(), conv.getWeights()})
+        if (auto dequantize = operand.getDefiningOp<DequantizeLinearOp>();
+            dequantize && dequantize->hasOneUse())
+          readers.insert(dequantize);
+    }
+    SmallVector<Value> worklist;
+    for (auto [root, allowPointwise] : getPrologueRoots(plan.anchor, plan.kind))
+      worklist.push_back(root);
+    while (!worklist.empty()) {
+      Operation *view = worklist.pop_back_val().getDefiningOp();
+      if (!view || view->getBlock() != &block || view->getNumResults() != 1 ||
+          !allowsInputView(view) || inputViews.contains(view))
+        continue;
+      Value result = view->getResult(0);
+      if (!isStaticTensor(result) || !isKernelIOValue(result) ||
+          !isSignlessSafeUnderUnsigned(view) ||
+          !llvm::all_of(view->getUsers(), [&](Operation *user) {
+            return readers.contains(user);
+          }))
+        continue;
+      // absorbInputProducers takes a view only when each data input that is
+      // not an inline scalar is a static, kernel-typed tensor. A view it would
+      // refuse must not be claimed: the transpose behind it would then be left
+      // outside with no epilogue to take it. The context is not data.
+      std::optional<SmallVector<Value>> inputs = getDataInputs(view, Value());
+      if (!inputs || !llvm::all_of(*inputs, [](Value input) {
+            return isa<ContextType>(input.getType()) ||
+                   isInlineScalarConstant(input) ||
+                   (isStaticTensor(input) && isKernelIOValue(input));
+          }))
+        continue;
+      inputViews.insert(view);
+      readers.insert(view);
+      llvm::append_range(worklist, *inputs);
+    }
+  }
+
   // Producer anchors first: a module that one anchor takes is not available
   // to the next. A quantized anchor continues through the modules that read
-  // the modules it took, past each quantize and dequantize.
+  // the modules it took, past each quantize and dequantize. The views that
+  // another anchor reads stay out of it (claimInputViews).
   void planEpilogue(KernelPlan &plan) {
     SetVector<Operation *> kernel;
     kernel.insert(plan.anchor);
@@ -1003,7 +1035,7 @@ private:
       for (Operation *op : kernel)
         for (Operation *user : op->getUsers())
           if (user->getBlock() == &block && !kernel.contains(user) &&
-              !taken.contains(user))
+              !taken.contains(user) && !inputViews.contains(user))
             candidates.push_back(user);
       sortByBlockOrder(candidates);
       candidates.erase(llvm::unique(candidates), candidates.end());
@@ -1072,11 +1104,8 @@ private:
             for (Type type : module->getResultTypes())
               resultSize =
                   std::max(resultSize, cast<ShapedType>(type).getNumElements());
-            int64_t moduleLoads = llvm::count_if(inputs, [&](Value v) {
-              return cast<ShapedType>(v.getType()).getNumElements() >=
-                     resultSize;
-            });
-            if ((fullLoads + moduleLoads - 1) * reloads > kMaxPrologueLoads)
+            int64_t moduleLoads = countFullSizeLoads(inputs, resultSize);
+            if (!fitsPrologueLoadBudget(fullLoads, moduleLoads, reloads))
               continue;
             fullLoads += moduleLoads - 1;
           } else if (reloads > kMaxPrologueLoads && holdsQdq(module)) {
@@ -1099,6 +1128,9 @@ private:
   Block &block;
   bool int4Weights;
   DenseSet<Operation *> taken;
+  // The views that an anchor reads as its input, which no epilogue takes. They
+  // are not in `taken`: the outline absorbs them like any input view.
+  DenseSet<Operation *> inputViews;
 };
 
 // The chain of `plan` on the current IR: the anchor, then its epilogue

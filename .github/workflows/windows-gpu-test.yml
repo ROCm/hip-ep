@@ -38,7 +38,55 @@ permissions:
   actions: read
 
 jobs:
+  # Candidate main baseline runs for the DLL size, TTFT / TPS and GenAI
+  # accuracy comparisons, newest main commit first. A merge-queue run tests
+  # exactly the commit that the queue then fast-forwards main to, so the
+  # merge_group run of each merged entry is that main commit's baseline;
+  # push runs of commits already tested by the queue skip the GPU suites
+  # (see windows-build.yml). Successful push runs still count, for commits
+  # pushed to main without the queue. Runs without the needed artifact are
+  # skipped by each consumer. Always runs (cheap, hosted) and never fails, so
+  # it cannot keep the required gpu_test / test from reporting.
+  main_baselines:
+    runs-on: ubuntu-latest
+    outputs:
+      runs: ${{ steps.find.outputs.runs }}
+    steps:
+      - name: Find main baseline runs
+        id: find
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CURRENT_RUN: ${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          runs='[]'
+          fields='{databaseId: .id, headSha: .head_sha, url: .html_url}'
+          if shas=$(gh api "repos/$REPO/commits?sha=main&per_page=100" --jq '[.[].sha]') &&
+             mq=$(gh api "repos/$REPO/actions/workflows/windows-build.yml/runs?event=merge_group&per_page=100" \
+                    --jq "[.workflow_runs[] | select(.conclusion != \"cancelled\") | $fields]") &&
+             push=$(gh api "repos/$REPO/actions/workflows/windows-build.yml/runs?event=push&branch=main&status=success&per_page=50" \
+                    --jq "[.workflow_runs[] | $fields]"); then
+            # Keep runs whose commit is on main (drops merge-group runs of
+            # entries that left the queue), newest main commit first.
+            runs=$(jq -cn --argjson shas "$shas" --argjson mq "$mq" --argjson push "$push" --arg cur "$CURRENT_RUN" '
+              [($mq + $push)[]
+               | select((.databaseId | tostring) != $cur)
+               | .headSha as $s | . + {pos: ($shas | index($s))}
+               | select(.pos != null)]
+              | sort_by(.pos, -.databaseId) | map(del(.pos)) | .[:30]') || runs='[]'
+          else
+            echo "::warning::Could not list main baseline runs"
+          fi
+          echo "Baseline candidates: $(jq length <<<"$runs")"
+          echo "runs=$runs" >> "$GITHUB_OUTPUT"
+
   test:
+    needs: main_baselines
+    # Run even if main_baselines somehow failed: the gates then just have no
+    # baseline, while gpu_test / test must still report.
+    if: ${{ !cancelled() }}
     runs-on: ${{ inputs.docs_only && 'ubuntu-latest' || (github.event_name == 'merge_group' && 'StrixHalo-MQ' || 'StrixHalo') }}
     # Queue newer runs of the same ref behind an in-progress GPU run instead
     # of cancelling it from here. A superseded pull-request run is cancelled
@@ -632,6 +680,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          BASELINE_RUNS: ${{ needs.main_baselines.outputs.runs }}
         run: |
           $ErrorActionPreference = "Continue"
           $repo = "${{ github.repository }}"
@@ -681,9 +730,9 @@ jobs:
             Remove-Item -LiteralPath $baselineDir -Recurse -Force
           }
 
-          $runsJson = gh run list -R $repo --workflow "Windows Build" --branch main --status success --limit 20 --json databaseId,headSha,url 2>$null
-          if ($LASTEXITCODE -ne 0 -or -not $runsJson) {
-            Write-Host "WARNING: gh run list failed, skipping size gate"
+          $runsJson = $env:BASELINE_RUNS
+          if (-not $runsJson -or $runsJson -eq "[]") {
+            Write-Host "WARNING: no main baseline runs, skipping size gate"
           } else {
             foreach ($run in @($runsJson | ConvertFrom-Json)) {
               if ("$($run.databaseId)" -eq $currentRun) {
@@ -829,7 +878,6 @@ jobs:
         shell: cmd
         run: |
           if exist gpu-test-package rd /s /q gpu-test-package
-          if exist wheelpkg rd /s /q wheelpkg
           if exist vlm-venv rd /s /q vlm-venv
           if exist vlm-results rd /s /q vlm-results
 
@@ -838,12 +886,6 @@ jobs:
         with:
           name: gpu-test-package
           path: gpu-test-package
-
-      - name: Download Python wheel package
-        uses: actions/download-artifact@v4
-        with:
-          name: hip-python-package
-          path: wheelpkg
 
       # The venv needs Python 3.14 (the package wheels are cp314).
       - name: Setup Python 3.14
@@ -864,7 +906,9 @@ jobs:
           if (-not (Test-Path $vlmImage)) { Write-Host "[SKIP] VLM image not found: $vlmImage"; exit 0 }
 
           $bin = "$PWD\gpu-test-package\bin"
-          $script = "$PWD\wheelpkg\vlm_benchmark.py"
+          # windows-build-real.yml stages vlm_benchmark.py (VLM_BENCHMARK_REF)
+          # into gpu-test-package/bin, so this job needs no hip-python-package.
+          $script = "$bin\vlm_benchmark.py"
           if (-not (Test-Path $script)) { Write-Host "[SKIP] vlm_benchmark.py not found: $script"; exit 0 }
 
           $venv = "$PWD\vlm-venv"
@@ -934,7 +978,7 @@ jobs:
   # name; the shortest matching directory wins. Directories that match no
   # name are still reported.
   perf_summary:
-    needs: [test, vlm_benchmark]
+    needs: [main_baselines, test, vlm_benchmark]
     if: ${{ !inputs.docs_only && !cancelled() }}
     runs-on: ubuntu-latest
 
@@ -984,6 +1028,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          BASELINE_RUNS: ${{ needs.main_baselines.outputs.runs }}
         run: |
           $ErrorActionPreference = "Continue"
           $repo = "${{ github.repository }}"
@@ -1011,9 +1056,9 @@ jobs:
             return $true
           }
 
-          $runsJson = gh run list -R $repo --workflow "Windows Build" --branch main --event push --status success --limit 20 --json databaseId,headSha,url 2>$null
-          if ($LASTEXITCODE -ne 0 -or -not $runsJson) {
-            Write-Host "WARNING: gh run list failed, no main perf baseline"
+          $runsJson = $env:BASELINE_RUNS
+          if (-not $runsJson -or $runsJson -eq "[]") {
+            Write-Host "WARNING: no main baseline runs, no main perf baseline"
             exit 0
           }
           foreach ($run in @($runsJson | ConvertFrom-Json)) {
@@ -1304,7 +1349,8 @@ jobs:
   # label used instead of runner for merge-queue runs.
   # See test/genai_accuracy/README.md.
   genai_accuracy:
-    if: ${{ !inputs.docs_only }}
+    needs: main_baselines
+    if: ${{ !inputs.docs_only && !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -1432,8 +1478,8 @@ jobs:
           path: genai-accuracy-results/
           if-no-files-found: ignore
 
-      # Baseline: the newest successful main push run that uploaded this
-      # runner's artifact. Each model is compared against its own
+      # Baseline: the run of the newest main commit (merge-group or push run,
+      # see main_baselines) that uploaded this runner's artifact. Each model is compared against its own
       # <model>/result.json there. PRs and merge groups fail when perplexity
       # rises more than the tolerance; pushes only report.
       - name: Publish and gate GenAI accuracy results
@@ -1441,6 +1487,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          BASELINE_RUNS: ${{ needs.main_baselines.outputs.runs }}
         run: |
           $ErrorActionPreference = "Continue"
           $repo = "${{ github.repository }}"
@@ -1454,8 +1501,8 @@ jobs:
           }
 
           $baselineNote = ""
-          $runsJson = gh run list -R $repo --workflow "Windows Build" --branch main --event push --status success --limit 20 --json databaseId,headSha,url 2>$null
-          if ($LASTEXITCODE -eq 0 -and $runsJson) {
+          $runsJson = $env:BASELINE_RUNS
+          if ($runsJson -and $runsJson -ne "[]") {
             foreach ($run in @($runsJson | ConvertFrom-Json)) {
               if ("$($run.databaseId)" -eq "${{ github.run_id }}") { continue }
               $artsJson = gh api "repos/$repo/actions/runs/$($run.databaseId)/artifacts" 2>$null
@@ -1473,7 +1520,7 @@ jobs:
               Remove-Item -LiteralPath $baselineDir -Recurse -Force -ErrorAction SilentlyContinue
             }
           } else {
-            Write-Host "WARNING: gh run list failed, no GenAI accuracy baseline"
+            Write-Host "WARNING: no main baseline runs, no GenAI accuracy baseline"
           }
           if (-not $baselineNote) { $baselineNote = "none found" }
 

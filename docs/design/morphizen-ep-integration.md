@@ -19,6 +19,7 @@ Licensed under the MIT License.
 - [FileSystem: The Common Thread](#filesystem-the-common-thread)
 - [Boundary Contracts](#boundary-contracts)
 - [Two-Channel Metadata Architecture](#two-channel-metadata-architecture)
+- [Device Selection](#device-selection)
 - [Related Documents](#related-documents)
 
 ---
@@ -298,6 +299,74 @@ The DLL sizes each dynamic output **in-graph at runtime**: the EP's
 in `model.dll`, which is loaded into the inferencing process and must
 stay minimal. The ProtoBuf version stays in-process where the
 compile-time machinery is already loaded.
+
+---
+
+## Device Selection
+
+The EP runs on one HIP device per process (`HipDevice.{h,cpp}`,
+`HipDeviceSelection.{h,cpp}` in `backend-mlir-compiler/custom-op-mlir`). The
+first `CreateEp` fixes it; the allocator, data transfer, kernel-library lookup
+and every session use that device from then on.
+
+**Automatic selection.** `CreateEp` receives the devices ORT selected for the
+EP and matches them to HIP devices by LUID, or by `hip_device_id` for devices
+ORT synthesizes without a LUID. With exactly one selected device that HIP
+lists, that device is used regardless of architecture. Otherwise, among the
+selected devices (or all HIP devices when none of them is listed), the EP takes
+the one with a loadable `custom_kernels_<arch>` or generic kernel library and
+the most total memory; ties go to the lower HIP ordinal. When no device
+qualifies, the first selected device is used, else device 0.
+
+**`device_id` provider option.** A HIP ordinal. It takes precedence over the
+selected devices and is used regardless of architecture. Session creation
+fails when:
+
+- the value is not an integer or HIP has no such device;
+- the process already runs on another device, either fixed by an earlier
+  session or used by the allocator or data transfer before any device was
+  fixed;
+- the host registers no `hip_device` plugin.
+
+The mock build does not read `device_id`.
+
+**Choosing the GPU from OGA.** Two ways in `genai_config.json`:
+
+- `"AMDGPU": { "profile": "hip", "device_id": "1" }`. OGA passes it as the
+  session config `ep.amdgpuexecutionprovider.device_id`; the AMD GPU umbrella
+  routes by this ordinal and forwards every `ep.amdgpuexecutionprovider.*` key
+  except `profile` to the hip backend. With `hipgpu.dll` registered directly
+  the key is `ep.hipgpu.device_id`. The ordinal follows HIP's order, which can
+  differ from DXGI's. An ordinal beyond HIP's device count makes the umbrella
+  route to MIGraphX before forwarding, so that error comes from the umbrella.
+- `"device_filtering_options": { "hardware_device_id": <PCI device id> }` in
+  `"AMDGPU"` (`hardware_vendor_id` and `hardware_device_type` also work). OGA
+  hands only the matching devices to the EP. Cards of the same model share the
+  PCI device id and need `device_id`.
+
+**Why not per session.** The device is fixed at the factory before any session
+exists. ORT creates the shared allocators and data transfer through the
+factory's `CreateAllocator` / `CreateDataTransfer` when the EP library is
+registered, and allocates every session's inputs, outputs and initializers
+from them; they are keyed only by `OrtMemoryInfo`. A session's `device_id` is
+first visible in `CreateEp`. `LlvmIrJit` also loads the kernel library for the
+device's architecture, and the GQA / MatMulNBits autotune tables are cached per
+architecture in statics. Per-session devices would need:
+
+- one set of memory infos and allocators per HIP device in the factory (the
+  umbrella numbers memory infos by DXGI adapter, so they would have to be
+  mapped to HIP ordinals by LUID);
+- the EP reporting its own device's memory info, so ORT allocates that
+  session's tensors from the matching allocator;
+- data transfer taking the device from the source and destination
+  `OrtMemoryDevice` and copying GPU to GPU, since tensors handed between
+  sessions would live on different cards;
+- `MlirCustomOp` / `InferenceState` keeping their device and switching to it on
+  each `Compute`;
+- kernel libraries and autotune caches kept per device.
+
+The MIGraphX backend of the umbrella selects its device per session and keeps
+allocators per device id.
 
 ---
 
