@@ -2396,6 +2396,31 @@ int wrap_gated_delta_net_ggml_packed(RuntimeState *state, const float *qkv,
                                      int64_t heads_qk, int64_t heads_v,
                                      int64_t head_size, float norm_epsilon);
 
+// hip.lightning_indexer: scores [tokens, keys] of q [tokens, heads, width]
+// against k [keys, width] (k_bytes 2: f16, 4: f32), weighted by weights
+// [tokens, heads], plus mask [mask_rows (1 or tokens), keys] (mask_bytes).
+int wrap_lightning_indexer(RuntimeState *state, const float *q, const void *k,
+                           const float *weights, const void *mask,
+                           float *output, int64_t tokens, int64_t heads,
+                           int64_t width, int64_t keys, int64_t mask_rows,
+                           int64_t k_bytes, int64_t mask_bytes);
+
+// hip.select_top_k: per row of `rows` F32 rows of n, the I32 indices of its
+// k largest, in no order.
+int wrap_select_top_k(RuntimeState *state, const float *input, int32_t *output,
+                      int64_t rows, int64_t n, int64_t k);
+
+// GGML's TOP_K_MASK (hip_custom_kernels.h, hip_top_k_mask): output [rows,
+// cells] of element_bytes 2 (f16) or 4 (f32), mask [mask_rows, cells], picks
+// [rows, picks]; score [rows, score_width], blocks [block_count, members] and
+// extra [rows, extra_width] optional (null).
+int wrap_top_k_mask(RuntimeState *state, const void *mask, const int32_t *top_k,
+                    void *output, int64_t rows, int64_t cells,
+                    int64_t mask_rows, int64_t picks, const float *score,
+                    int64_t score_width, const int32_t *blocks,
+                    int64_t block_count, int64_t members, const int32_t *extra,
+                    int64_t extra_width, int64_t element_bytes);
+
 // A strided read made dense (hip_custom_kernels.h, hip_strided_gather):
 // output [n0, n1, n2, n3], element i of it source element
 // offset + sum(i_d * s_d).

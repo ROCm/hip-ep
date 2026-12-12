@@ -193,6 +193,10 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
         HipDstBufferizableModel<GatedDeltaNetGgmlPackedOp>>(*ctx);
     KQuantMatmulQ8_1PartsOp::attachInterface<
         HipDstBufferizableModel<KQuantMatmulQ8_1PartsOp>>(*ctx);
+    LightningIndexerOp::attachInterface<
+        HipDstBufferizableModel<LightningIndexerOp>>(*ctx);
+    SelectTopKOp::attachInterface<HipDstBufferizableModel<SelectTopKOp>>(*ctx);
+    TopKMaskOp::attachInterface<HipDstBufferizableModel<TopKMaskOp>>(*ctx);
     StridedGatherOp::attachInterface<HipDstBufferizableModel<StridedGatherOp>>(
         *ctx);
     TokenMajorGqaOp::attachInterface<HipDstBufferizableModel<TokenMajorGqaOp>>(

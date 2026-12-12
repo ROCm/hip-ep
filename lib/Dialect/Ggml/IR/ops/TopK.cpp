@@ -15,13 +15,20 @@ using namespace mlir;
 using namespace mlir::ggml;
 using namespace mlir::ggml::shared;
 
-/// Each row becomes its k indices, k fixed by the graph.
+/// Each row becomes its k indices, k fixed by the graph - or, where the
+/// capture saw k the row's length, the row's length: a selection of at most
+/// so many (llama.cpp's min(blocks, budget)) keeps every element of a row as
+/// long as the row is no longer.
 LogicalResult TopKOp::deriveResultShape(ShapeDerivation &derivation) {
   if (!derivation.hasOperand(0))
     return emitOpError() << "expects an operand";
   const Shape &input = derivation.operandShape(0);
-  derivation.setResultShape(
-      {derivation.chosenExtent(0), input[1], input[2], input[3]});
+  const int64_t innermost = getInput().getType().getRank() - 1;
+  const int64_t row = getInput().getType().getDimSize(innermost);
+  const bool whole = !ShapedType::isDynamic(row) && row > 1 &&
+                     derivation.observedResultExtents()[0] == row;
+  derivation.setResultShape({whole ? input[0] : derivation.chosenExtent(0),
+                             input[1], input[2], input[3]});
   return success();
 }
 
@@ -37,9 +44,12 @@ LogicalResult TopKOp::verify() {
   const int64_t innermost = result.getRank() - 1;
   const int64_t k = result.getDimSize(innermost);
   const int64_t count = input.getDimSize(innermost);
-  if (ShapedType::isDynamic(k) || k <= 0 ||
-      (!ShapedType::isDynamic(count) && k > count))
-    return emitOpError("requires a static k of at most the row's length");
+  // (A k that varies is the row's length.)
+  if ((ShapedType::isDynamic(k) && !ShapedType::isDynamic(count)) ||
+      (!ShapedType::isDynamic(k) &&
+       (k <= 0 || (!ShapedType::isDynamic(count) && k > count))))
+    return emitOpError("requires a static k of at most the row's length, or "
+                       "the row's length");
   for (int64_t dimension = 0; dimension < innermost; ++dimension)
     if (input.getDimSize(dimension) != result.getDimSize(dimension))
       return emitOpError("requires the other dimensions to match the input");

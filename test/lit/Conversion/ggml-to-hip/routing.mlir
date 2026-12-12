@@ -5,6 +5,8 @@
 // RUN: hip-mlir-opt %t/route.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=ROUTE
 // RUN: hip-mlir-opt %t/scale-clamp.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=SCALE-CLAMP
 // RUN: hip-mlir-opt %t/top-k.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=TOP-K
+// RUN: hip-mlir-opt %t/top-k-whole.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=TOP-K-WHOLE
+// RUN: hip-mlir-opt %t/top-k-sort.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=TOP-K-SORT
 // RUN: hip-mlir-opt %t/sub.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=SUB
 // RUN: hip-mlir-opt %t/gate.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=GATE
 // RUN: not hip-mlir-opt %t/partial-repeat.mlir --hip-add-context-arg --convert-ggml-to-hip 2>&1 | FileCheck %s --check-prefix=PARTIAL-REPEAT
@@ -101,6 +103,44 @@ func.func @top_k(%input: tensor<1x1x4x8xf32>) -> tensor<1x1x4x3xi32> {
     ggml.contiguous = true, ggml.nb = [4, 12, 48, 48], ggml.ne = [3, 4, 1, 1]
   } : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x3xi32>
   return %top : tensor<1x1x4x3xi32>
+}
+
+// A row's top k when k is the row's length is the whole row, in any order:
+// each row's indices, with nothing to compare.
+
+// TOP-K-WHOLE-LABEL: func.func @top_k_whole(
+// TOP-K-WHOLE-NOT: hip.top_k
+// TOP-K-WHOLE: hip.range
+// TOP-K-WHOLE: hip.cast
+// TOP-K-WHOLE-SAME: tensor<8xi64>
+// TOP-K-WHOLE: hip.expand
+// TOP-K-WHOLE-SAME: outs(%{{.*}} : tensor<1x1x4x8xi32>)
+// TOP-K-WHOLE-NOT: ggml.
+
+//--- top-k-whole.mlir
+func.func @top_k_whole(%input: tensor<1x1x4x8xf32>) -> tensor<1x1x4x8xi32> {
+  %top = "ggml.top_k"(%input) {
+    ggml.contiguous = true, ggml.nb = [4, 32, 128, 128], ggml.ne = [8, 4, 1, 1]
+  } : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x8xi32>
+  return %top : tensor<1x1x4x8xi32>
+}
+
+// More than hip.top_k selects in one pass, from a row too short for two (a
+// sparse attention's picks among its blocks): hip.select_top_k, a selection
+// in no order as GGML's.
+
+// TOP-K-SORT-LABEL: func.func @top_k_sort(
+// TOP-K-SORT: hip.select_top_k
+// TOP-K-SORT-SAME: ins(%{{.*}} : tensor<1x1x4x48xf32>) outs(%{{.*}} : tensor<1x1x4x40xi32>)
+// TOP-K-SORT-NOT: hip.top_k
+// TOP-K-SORT-NOT: ggml.
+
+//--- top-k-sort.mlir
+func.func @top_k_sort(%input: tensor<1x1x4x48xf32>) -> tensor<1x1x4x40xi32> {
+  %top = "ggml.top_k"(%input) {
+    ggml.contiguous = true, ggml.nb = [4, 160, 640, 640], ggml.ne = [40, 4, 1, 1]
+  } : (tensor<1x1x4x48xf32>) -> tensor<1x1x4x40xi32>
+  return %top : tensor<1x1x4x40xi32>
 }
 
 // SUB-LABEL: func.func @sub(

@@ -18,6 +18,7 @@
 // RUN: hip-mlir-opt %t/reshape-two.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=RESHAPE-TWO
 // RUN: hip-mlir-opt %t/rows-in-blocks.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=ROWS-IN-BLOCKS
 // RUN: hip-mlir-opt %t/one-block.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=ONE-BLOCK
+// RUN: hip-mlir-opt %t/top-k-whole.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=TOP-K-WHOLE
 
 //--- derive.mlir
 // The capture ran four tokens through a two-wide embedding of eight rows and
@@ -630,5 +631,31 @@ func.func @main_graph(%rows: tensor<1x1x4x4xf32, #rows> {
   } : (tensor<1x1x1x4xf32, #dense>, tensor<1x1x1x4xf32, #first>)
     -> tensor<1x1x1x4xf32, #dense>
   return %sum : tensor<1x1x1x4xf32, #dense>
+}
+}
+
+//--- top-k-whole.mlir
+// A top-k captured as long as its row (llama.cpp's min(blocks, budget), the
+// blocks fewer than the budget) keeps the whole row at any length the graph is
+// reused for: its k is the row's, not the eight the capture saw.
+
+// TOP-K-WHOLE: #[[PICKS:layout[0-9]*]] = #ggml.layout<ne = [1*blocks, 2, 1, 1], nb = [4, 4*blocks, 8*blocks, 8*blocks], offset = 0>
+// TOP-K-WHOLE-LABEL: func.func @main_graph(
+// TOP-K-WHOLE: ggml.top_k
+// TOP-K-WHOLE-SAME: -> tensor<1x1x2x?xi32, #[[PICKS]]>
+
+#scores = #ggml.layout<ne = [8, 2, 1, 1], nb = [4, 32, 64, 64], offset = 0>
+#picks = #ggml.layout<ne = [8, 2, 1, 1], nb = [4, 32, 64, 64], offset = 0>
+
+module attributes {ggml.symbols = [{name = "blocks", type = "index",
+    minimum = 1 : i64, maximum = 8 : i64,
+    inputs = [{input = "scores", dimension = 0 : i64, scale = 1 : i64}]}]} {
+func.func @main_graph(
+    %scores: tensor<1x1x2x8xf32, #scores> {ggml.source_name = "scores", ggml.value_id = 0 : i64})
+    -> tensor<1x1x2x8xi32, #picks> {
+  %picks = "ggml.top_k"(%scores) {
+    ggml.value_id = 1 : i64
+  } : (tensor<1x1x2x8xf32, #scores>) -> tensor<1x1x2x8xi32, #picks>
+  return %picks : tensor<1x1x2x8xi32, #picks>
 }
 }

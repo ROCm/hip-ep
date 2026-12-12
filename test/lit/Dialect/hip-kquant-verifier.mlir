@@ -336,3 +336,13 @@ func.func @rms_norm_q8_1_group(%ctx: !hip.context, %x: tensor<1x4x256xf32>,
       : tensor<1x4x288xui8>
   return
 }
+
+// -----
+
+func.func @select_top_k_too_many(%ctx: !hip.context, %x: tensor<4x16xf32>,
+                                 %picks: tensor<4x32xi32>) {
+  // expected-error @+1 {{requires k at most the row's length}}
+  %r = hip.select_top_k(%ctx) ins(%x : tensor<4x16xf32>)
+      outs(%picks : tensor<4x32xi32>) : tensor<4x32xi32>
+  return
+}

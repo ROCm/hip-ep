@@ -704,6 +704,7 @@ void populateGgmlHyperConnectionConversionPatterns(RewritePatternSet &patterns);
 /// A hyper-connection's post mix and the next mix's normalization in one
 /// (hip.hyper_connection_post_mix_norm).
 void populateGgmlHyperConnectionFusionPatterns(RewritePatternSet &patterns);
+void populateGgmlSparseAttentionConversionPatterns(RewritePatternSet &patterns);
 
 /// A rank-1 i64 shape tensor of `dimensions`, static or not.
 inline Value shapeTensor(PatternRewriter &rewriter, Location loc,

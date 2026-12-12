@@ -67,6 +67,9 @@ const std::set<std::string> &supportedOps() {
         // DeepSeek-V4's and Qwen3.8's hyper-connections.
         "DSV4_HC_PRE",
         "DSV4_HC_POST",
+        // Sparse attention's indexer and mask (Qwen3.8, DeepSeek-V4).
+        "LIGHTNING_INDEXER",
+        "TOP_K_MASK",
         // Logits padded by a row (llama.cpp's backend sampling).
         "PAD",
         // Recurrent layers (Qwen3.5's gated delta rule) and their states.
@@ -137,6 +140,12 @@ bool supports(const hipep_backend_split_desc &desc) {
          indices.ne[3] != 1))
       return false;
   }
+  // One plane of picks' rows, and of a mask row or one a row.
+  if (op == "TOP_K_MASK" && node.src[0] >= 0 &&
+      (node.ne[2] != 1 || node.ne[3] != 1 ||
+       (tensorAt(desc, static_cast<size_t>(node.src[0])).ne[1] != 1 &&
+        tensorAt(desc, static_cast<size_t>(node.src[0])).ne[1] != node.ne[1])))
+    return false;
   // Only GGML's zero padding: the circular one wraps around.
   if (op == "PAD" && node.op_params[8] != 0)
     return false;

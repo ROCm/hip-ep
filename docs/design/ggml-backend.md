@@ -82,7 +82,9 @@ of two operands or the halves of one), `GET_ROWS` (F32 or I32, F16 by one
 vector of indices, or the rows of one packed table, decoded), `SET_ROWS` (F32 rows
 into an F16 cache, or an F32 state), `FLASH_ATTN_EXT` (masked, with or without attention sinks,
 head widths 40 to 128 and 256, on llama.cpp's tile kernel), the views (`VIEW`,
-`RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`,
+`RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K` (more
+than 32 a row of F32 by a radix selection, others by sorting each row whole; as
+many as the row, each row's indices),
 `SUM_ROWS`, `SUB`, `DIV`, `SCALE` and `CLAMP`, the experts' `MUL_MAT_ID`
 and their biases' `ADD_ID`, `PAD` (zeros; llama.cpp's backend sampling
 pads the logits by a row) and `REPEAT` (also of one to the step's rows); and
@@ -95,7 +97,11 @@ ReLU, GELU, floor, ceil), `CONT`, `CPY`, `FILL` (F32 or F16), `CONCAT` and
 streams mixed into a block's input and its output back into them, as
 `hip.hyper_connection_pre_mix` and `hip.hyper_connection_post_mix`; a mixed
 value a packed projection reads written in Q8_1 as well; a post mix and the
-next mix's normalization as one `hip.hyper_connection_post_mix_norm`). Several
+next mix's normalization as one `hip.hyper_connection_post_mix_norm`); and
+sparse attention's `LIGHTNING_INDEXER` (the indexer's scores: two products
+around a ReLU, plus the mask; one stream's as `hip.lightning_indexer`, one
+kernel) and `TOP_K_MASK` (a mask that keeps the picked blocks' cells,
+`hip.top_k_mask`). Several
 sequences are
 taken over one KV cache (`-kvu`); a cache of a stream per sequence is refused.
 With them it takes DFlash speculative decoding (`--spec-type draft-dflash`):
@@ -141,7 +147,9 @@ what it views, depth first), then the node -, and the library checks it;
    description without the names: equal splits are one) in this process or
    the cache (`<signature>/`), else code compiled with dynamic shapes for its
    *dynamic signature* - the signature without extents, strides and view
-   offsets but for the weights' and the written caches' - in
+   offsets but for the weights' and the written caches', with whether a top-k
+   takes its whole row, nor a flash attention's bound on the cells a sparse
+   attention keeps - in
    `d<dynamic signature>-<n>/`, its `n`th generation, when its shapes
    (`shapes.json`) fit and it hands out every node the split does. A dynamic
    signature keeps a code for each assignment of symbols it was compiled
@@ -307,6 +315,9 @@ expert's down projection added to the routes' weighted sum is made by the
 weighted sum, and a per-expert output scale gathered by the routes' experts
 is applied by it too. The GLU of a fused gate-up weight's routed product's
 halves is one routed GLU of the weight's gate and up rows.
+| `hip.lightning_indexer` | a sparse attention's indexer scores of one stream: each key's weighted ReLU'd dot products with a token's query heads, plus the mask (WMMA for a prompt's f16 keys) |
+| `hip.select_top_k` | each row's k largest, in no order (GGML's TOP_K of more picks than one pass of `hip.top_k` takes), by a radix selection |
+| `hip.top_k_mask` | the mask of the cells a sparse attention's picks keep - picks or picks of blocks, those of a score of minus infinity dropped, extra cells - minus infinity elsewhere |
 | `hip.strided_gather` | a strided read of a buffer made dense, offset and strides at run time: a view no slice of its storage is |
 
 A view is a strided read of the nearest dense value of its chain, which GGML
