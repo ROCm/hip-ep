@@ -2166,6 +2166,38 @@ int wrap_hyper_connection_post_mix_norm(
   return 0;
 }
 
+int wrap_hyper_connection_pre_mix_q8_1(
+    RuntimeState *state, const float *streams, const float *pre_mix,
+    float *output, void *quantized, int64_t stream_num_elements,
+    int64_t branches, int64_t hidden, int64_t feature_gate,
+    int64_t gate_sigmoid, float reduction_scale) {
+  (void)feature_gate, (void)gate_sigmoid, (void)reduction_scale;
+  if (!state || !streams || !pre_mix || !output || !quantized)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_hyper_connection_pre_mix_q8_1(elements=%lld, "
+             "branches=%lld, hidden=%lld)\n",
+             (long long)stream_num_elements, (long long)branches,
+             (long long)hidden);
+  return 0;
+}
+
+int wrap_hyper_connection_post_mix_norm_q8_1(
+    RuntimeState *state, const float *streams, const float *block_output,
+    const float *gate, const float *stream_mix, const float *norm_scale,
+    float *residual, float *normed, void *quantized,
+    int64_t stream_num_elements, int64_t branches, int64_t hidden,
+    int64_t feature_gate, int64_t gate_activation, float epsilon) {
+  (void)stream_mix, (void)feature_gate, (void)gate_activation, (void)epsilon;
+  if (!state || !streams || !block_output || !gate || !norm_scale ||
+      !residual || !normed || !quantized)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_hyper_connection_post_mix_norm_q8_1(elements=%lld, "
+             "branches=%lld, hidden=%lld)\n",
+             (long long)stream_num_elements, (long long)branches,
+             (long long)hidden);
+  return 0;
+}
+
 int wrap_skip_simplified_layer_norm(
     RuntimeState *state, void *input, void *skip, void *gamma, void *bias,
     void *output, void *input_skip_bias_sum, int64_t input_num_elements,
