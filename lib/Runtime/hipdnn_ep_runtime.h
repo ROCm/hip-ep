@@ -2233,6 +2233,27 @@ int wrap_rms_norm_q8_1(RuntimeState *state, const float *input,
                        int64_t input_elements, float epsilon,
                        const float *gate);
 
+// hip.set_rows: F32 rows [tokens, width] into rows indices[t] (index_bytes 4:
+// i32, 8: i64) of the state [capacity, width] (state_bytes 2: f16, 4: f32),
+// `output` `destination` with them written; each made ready first as
+// hip.head_norm_rope makes it (cos, sin and norm null when not asked for).
+int wrap_set_rows(RuntimeState *state, const float *rows, const void *indices,
+                  const void *destination, void *output, int64_t tokens,
+                  int64_t width, int64_t capacity, int64_t state_bytes,
+                  int64_t index_bytes, const float *cos, const float *sin,
+                  const float *norm, int64_t norm_width, float epsilon,
+                  int64_t interleaved, int64_t rope_heads, int64_t rotary_dim);
+
+// hip.head_norm_rope: F32 rows [tokens, width] head by head: RMS-normalized
+// by `norm` [norm_width] (epsilon) when not null, rotated by cos and sin
+// [tokens, rotary_dim / 2] (rope_heads heads, adjacent pairs when
+// interleaved) when not null, times `scale`, into `output`.
+int wrap_head_norm_rope(RuntimeState *state, const float *rows, float *output,
+                        int64_t tokens, int64_t width, const float *cos,
+                        const float *sin, const float *norm, int64_t norm_width,
+                        float epsilon, float scale, int64_t interleaved,
+                        int64_t rope_heads, int64_t rotary_dim);
+
 // The leading three extents of each operand, which must agree. `normalized`,
 // optional, receives the normalized value (the input's shape) as well.
 int wrap_skip_rms_norm_q8_1(RuntimeState *state, const float *input,

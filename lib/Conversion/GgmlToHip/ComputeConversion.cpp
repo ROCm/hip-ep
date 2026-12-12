@@ -1579,27 +1579,14 @@ struct SetRowsToHip final : OpRewritePattern<ggml::SetRowsOp> {
         reshapeTensor(rewriter, op.getLoc(), op.getDestination(),
                       destination2Type, {slots, rewriter.getIndexAttr(width)});
 
-    // hip.scatter_nd takes i64 indices; GGML's may be i32.
-    Value indices = op.getIndices();
-    if (!indicesType.getElementType().isInteger(64)) {
-      indices = castTensor(rewriter, op.getLoc(), *context, indices,
-                           rewriter.getI64Type());
-      if (!indices)
-        return failure();
-    }
     auto indices1Type = RankedTensorType::get({indicesType.getDimSize(3)},
-                                              rewriter.getI64Type());
-    Value indices1 = reshapeTensor(rewriter, op.getLoc(), indices, indices1Type,
-                                   {OpFoldResult(tokens)});
-    auto indices2Type = RankedTensorType::get({indicesType.getDimSize(3), 1},
-                                              rewriter.getI64Type());
-    Value indices2 =
-        reshapeTensor(rewriter, op.getLoc(), indices1, indices2Type,
-                      {OpFoldResult(tokens), rewriter.getIndexAttr(1)});
+                                              indicesType.getElementType());
+    Value indices1 = reshapeTensor(rewriter, op.getLoc(), op.getIndices(),
+                                   indices1Type, {OpFoldResult(tokens)});
 
     // Keep the allocation root at the public rank-4 state type. The output
     // allocator recognizes that root directly; allocating rank 2 here and
-    // reshaping only after ScatterND would expose the wrong ABI rank.
+    // reshaping only after the write would expose the wrong ABI rank.
     SmallVector<Value> dynamicSizes;
     if (ShapedType::isDynamic(capacity))
       dynamicSizes.push_back(cast<Value>(slots));
@@ -1609,19 +1596,18 @@ struct SetRowsToHip final : OpRewritePattern<ggml::SetRowsOp> {
         reshapeTensor(rewriter, op.getLoc(), resultInit, destination2Type,
                       {slots, rewriter.getIndexAttr(width)});
 
-    // The rows rounded to the cache's type, then written: a state updated in
-    // place (its output donated the input's buffer) is not copied, as
-    // hip.scatter_nd does not copy data onto itself.
-    Value rows = castTensor(rewriter, op.getLoc(), *context, updates2,
-                            destinationType.getElementType());
-    if (!rows)
-      return failure();
-    Value written =
-        hip::ScatterNDOp::create(
-            rewriter, op.getLoc(), TypeRange{destination2Type}, *context,
-            destination2, indices2, rows, init, rewriter.getStringAttr("none"))
-            .getResultTensors()
-            .front();
+    // The rows rounded to the state's type as they are written: a state
+    // updated in place (its output donated the input's buffer) is not
+    // copied.
+    Value written = hip::SetRowsOp::create(
+                        rewriter, op.getLoc(), TypeRange{destination2Type},
+                        *context, updates2, indices1, destination2,
+                        /*cos=*/Value(), /*sin=*/Value(),
+                        /*norm=*/Value(), init, /*interleaved=*/0,
+                        /*rope_heads=*/1, /*rotary_dim=*/0,
+                        /*epsilon=*/APFloat(0.0f))
+                        .getResultTensors()
+                        .front();
     rewriter.replaceOp(
         op,
         reshapeTensor(rewriter, op.getLoc(), written, resultType,
