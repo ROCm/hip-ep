@@ -60,6 +60,21 @@ inline bool hipdnn_ep_qmoe_burst_enabled() {
   return enabled;
 }
 
+// Expert-major kernels for a 4-bit dp4a burst
+// (hip_qmoe_decode_fused_dp4a_experts): 0 = slot-major (one pass over an
+// expert's weights per token routed to it), 1 = expert-major FC1, 2 =
+// expert-major FC1 and FC2 (default). Clamped to [0, 2]; 0 is the A/B control.
+inline int hipdnn_ep_qmoe_expert_major() {
+  static const int m = [] {
+    const std::string v = hipdnn_ep::env_string("HIPDNN_EP_QMOE_EXPERT_MAJOR");
+    if (v.empty())
+      return 2;
+    const int parsed = atoi(v.c_str());
+    return parsed < 0 ? 0 : (parsed > 2 ? 2 : parsed);
+  }();
+  return m;
+}
+
 // 2-bit QMoE experts on the W2A8 dp4a fused decode (needs the dp4a path on
 // too).
 inline bool hipdnn_ep_qmoe_dp4a_u2_enabled() {
