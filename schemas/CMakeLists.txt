@@ -36,6 +36,7 @@ if(HIPDNN_EP_BUILD_GGML)
     list(APPEND FBS_SCHEMAS
         ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/token_major_gqa/token_major_gqa_autotune.fbs
         ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/kquant_mmq/kquant_mmq_autotune.fbs
+        ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/kquant_mmvq/kquant_mmvq_autotune.fbs
     )
 endif()
 

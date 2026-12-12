@@ -177,6 +177,9 @@ if(HIPDNN_EP_BUILD_GGML)
       HIPDNN_EP_TOKEN_MAJOR_GQA_ARCH)
   _ggml_autotune_test(kquant-mmq-autotune KquantMmqAutotuneUnitTest kquant_mmq
       kquant_mmq_autotune kKquantMmqLut HIPDNN_EP_KQUANT_MMQ_ARCH)
+  _ggml_autotune_test(kquant-mmvq-autotune KquantMmvqAutotuneUnitTest
+      kquant_mmvq kquant_mmvq_autotune kKquantMmvqLut
+      HIPDNN_EP_KQUANT_MMVQ_ARCH)
 endif()
 
 # The K-quant, Q8_1 and token-major GQA custom kernels, on a GPU.

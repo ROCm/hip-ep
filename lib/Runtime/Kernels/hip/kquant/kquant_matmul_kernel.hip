@@ -16,6 +16,7 @@
 #include "kquant_dot.h"
 #include "kquant_group_view.h"
 #include "kquant_swiglu_device.h"
+#include "../autotune/kquant_mmvq/kquant_mmvq_autotune.h"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -31,6 +32,10 @@
 #include <utility>
 
 namespace {
+
+using hipdnn_ep::KquantMmvqConfig;
+using hipdnn_ep::KquantMmvqRequest;
+using hipdnn_ep::KquantMmvqResult;
 
 constexpr int64_t kBlockElements = HIP_KQUANT_BLOCK_ELEMENTS;
 constexpr int64_t kQ8BlockElements = HIP_Q8_1_BLOCK_ELEMENTS;
@@ -717,6 +722,14 @@ __device__ __forceinline__ uint16_t decodeQ8SumBits(float payload) {
   return static_cast<uint16_t>(__float_as_uint(payload));
 }
 
+/// A sum over `Lanes` lanes (0: the whole wave).
+template <int Lanes> __device__ __forceinline__ float laneGroupSum(float value) {
+  const int lanes = Lanes ? Lanes : warpSize;
+  for (int offset = lanes / 2; offset > 0; offset >>= 1)
+    value += __shfl_xor(value, offset, lanes);
+  return value;
+}
+
 /// A product's values quantized as they are written (the `_q8out` entry
 /// points): the F32 values are written as ever, and the lane group that
 /// writes the last of a Q8 block's 32 values - counted in `counters`, which
@@ -1065,18 +1078,19 @@ __device__ void accumulateQ8Tile(const Q6KBlock &weight, int group,
   }
 }
 
-// One wave per output column of one activation row.
+// One lane group of `Lanes` (0: a wave) per output column of one activation
+// row.
 template <typename Block,
-          float (*Dot)(const Block &, int, const int *, float, float)>
+          float (*Dot)(const Block &, int, const int *, float, float),
+          int Lanes>
 __global__ void kquantMmvqKernel(const Q8_1Block *__restrict__ activation,
                                      const Block *__restrict__ packedWeights,
                                      float *__restrict__ output, int64_t N,
                                      int64_t K, int64_t taskCount, Q8Out q8) {
-  const int lane = threadIdx.x % warpSize;
-  const int waveInBlock = threadIdx.x / warpSize;
-  const int wavesPerBlock = blockDim.x / warpSize;
-  const int64_t task =
-      static_cast<int64_t>(blockIdx.x) * wavesPerBlock + waveInBlock;
+  const int lanes = Lanes ? Lanes : warpSize;
+  const int lane = threadIdx.x % lanes;
+  const int64_t task = static_cast<int64_t>(blockIdx.x) * (blockDim.x / lanes) +
+                       threadIdx.x / lanes;
   if (task >= taskCount) {
     return;
   }
@@ -1091,8 +1105,7 @@ __global__ void kquantMmvqKernel(const Q8_1Block *__restrict__ activation,
   const Block *weightData = packedWeights + outputColumn * weightBlocksPerRow;
 
   float sum = 0.0f;
-  for (int64_t group = lane; group < activationBlocksPerRow;
-       group += warpSize) {
+  for (int64_t group = lane; group < activationBlocksPerRow; group += lanes) {
     int activationWords[8];
     float activationScale;
     float activationSum;
@@ -1102,12 +1115,12 @@ __global__ void kquantMmvqKernel(const Q8_1Block *__restrict__ activation,
                group % groupsPerWeightBlock, activationWords, activationScale,
                activationSum);
   }
-  sum = waveReduceSum(sum);
+  sum = laneGroupSum<Lanes>(sum);
   if (lane == 0) {
     output[activationRow * N + outputColumn] = sum;
   }
   if (q8.blocks)
-    finishQ8<0>(q8, output, activationRow * N + outputColumn, 1, lane);
+    finishQ8<Lanes>(q8, output, activationRow * N + outputColumn, 1, lane);
 }
 
 /// The projections of one activation row a single MMVQ launch runs: part p's
@@ -1123,13 +1136,15 @@ struct MmvqParts {
 // kquantMmvqKernel over several projections of the same row: one wave per
 // output column of whichever part the task falls in.
 template <typename Block,
-          float (*Dot)(const Block &, int, const int *, float, float)>
+          float (*Dot)(const Block &, int, const int *, float, float),
+          int Lanes>
 __global__ void kquantMmvqPartsKernel(const Q8_1Block *__restrict__ activation,
                                       MmvqParts parts, int64_t K) {
-  const int lane = threadIdx.x % warpSize;
+  const int lanes = Lanes ? Lanes : warpSize;
+  const int lane = threadIdx.x % lanes;
   const int64_t task = static_cast<int64_t>(blockIdx.x) *
-                           (blockDim.x / warpSize) +
-                       threadIdx.x / warpSize;
+                           (blockDim.x / lanes) +
+                       threadIdx.x / lanes;
   if (task >= parts.first[parts.count])
     return;
   int part = 0;
@@ -1141,8 +1156,7 @@ __global__ void kquantMmvqPartsKernel(const Q8_1Block *__restrict__ activation,
   const Block *weightData = static_cast<const Block *>(parts.weights[part]) +
                             outputColumn * (K / kWeightBlockElements<Block>);
   float sum = 0.0f;
-  for (int64_t group = lane; group < activationBlocksPerRow;
-       group += warpSize) {
+  for (int64_t group = lane; group < activationBlocksPerRow; group += lanes) {
     int activationWords[8];
     float activationScale;
     float activationSum;
@@ -1152,7 +1166,7 @@ __global__ void kquantMmvqPartsKernel(const Q8_1Block *__restrict__ activation,
                group % groupsPerWeightBlock, activationWords, activationScale,
                activationSum);
   }
-  sum = waveReduceSum(sum);
+  sum = laneGroupSum<Lanes>(sum);
   if (lane == 0)
     parts.outputs[part][outputColumn] = sum;
 }
@@ -1375,18 +1389,18 @@ int launchMmvqColumns(void *stream, const Q8_1Block *activation,
 
 template <typename GateBlock, typename UpBlock,
           float (*GateDot)(const GateBlock &, int, const int *, float, float),
-          float (*UpDot)(const UpBlock &, int, const int *, float, float)>
+          float (*UpDot)(const UpBlock &, int, const int *, float, float),
+          int Lanes>
 __global__ void kquantMmvqSwiGluKernel(const Q8_1Block *activation,
                                            const GateBlock *gateWeights,
                                            const UpBlock *upWeights,
                                            float *output, int64_t N, int64_t K,
                                            int64_t taskCount,
                                            int gluActivation, Q8Out q8) {
-  const int lane = threadIdx.x % warpSize;
-  const int waveInBlock = threadIdx.x / warpSize;
-  const int wavesPerBlock = blockDim.x / warpSize;
-  const int64_t task =
-      static_cast<int64_t>(blockIdx.x) * wavesPerBlock + waveInBlock;
+  const int lanes = Lanes ? Lanes : warpSize;
+  const int lane = threadIdx.x % lanes;
+  const int64_t task = static_cast<int64_t>(blockIdx.x) * (blockDim.x / lanes) +
+                       threadIdx.x / lanes;
   if (task >= taskCount)
     return;
 
@@ -1405,8 +1419,7 @@ __global__ void kquantMmvqSwiGluKernel(const Q8_1Block *activation,
 
   float gateSum = 0.0f;
   float upSum = 0.0f;
-  for (int64_t group = lane; group < activationBlocksPerRow;
-       group += warpSize) {
+  for (int64_t group = lane; group < activationBlocksPerRow; group += lanes) {
     const Q8_1Block &activationBlock = activationData[group];
     int activationWords[8];
     float activationScale;
@@ -1419,13 +1432,13 @@ __global__ void kquantMmvqSwiGluKernel(const Q8_1Block *activation,
         UpDot(upWeightData[group / upGroupsPerBlock], group % upGroupsPerBlock,
               activationWords, activationScale, activationSum);
   }
-  gateSum = waveReduceSum(gateSum);
-  upSum = waveReduceSum(upSum);
+  gateSum = laneGroupSum<Lanes>(gateSum);
+  upSum = laneGroupSum<Lanes>(upSum);
   if (lane == 0)
     output[activationRow * N + outputColumn] =
         kquant_gated_value(gateSum, upSum, gluActivation);
   if (q8.blocks)
-    finishQ8<0>(q8, output, activationRow * N + outputColumn, 1, lane);
+    finishQ8<Lanes>(q8, output, activationRow * N + outputColumn, 1, lane);
 }
 
 template <typename Block, int TileM>
@@ -1660,6 +1673,52 @@ int validatedMmvqThreads(int waveSize, int threads) {
   return threads;
 }
 
+// Runs Launch with the Lanes template argument for `lanes`.
+template <typename Launch> int withMulMatIdLanes(int lanes, Launch &&launch) {
+  switch (lanes) {
+  case 8:
+    return launch(std::integral_constant<int, 8>{});
+  case 16:
+    return launch(std::integral_constant<int, 16>{});
+  default:
+    return launch(std::integral_constant<int, 0>{});
+  }
+}
+
+/// The grid of `taskCount` lane groups of `lanes` (0: a wave) in blocks of
+/// `threads`, or 0 when it does not fit.
+int64_t laneGroupGrid(int64_t taskCount, int threads, int lanes, int waveSize) {
+  const int tasksPerBlock = threads / (lanes ? lanes : waveSize);
+  const int64_t grid =
+      taskCount / tasksPerBlock + (taskCount % tasksPerBlock != 0);
+  return grid > static_cast<int64_t>(std::numeric_limits<unsigned>::max())
+             ? 0
+             : grid;
+}
+
+/// The lanes an output column takes and the threads a workgroup holds for a
+/// decode product (autotune/kquant_mmvq: its table, else the heuristic); the
+/// heuristic alone without a format.
+KquantMmvqConfig mmvqLaunch(int kind, int formatId, int64_t N, int64_t K,
+                            int64_t routes, const DeviceLaunchInfo &device) {
+  const KquantMmvqRequest request{kind,
+                                  formatId,
+                                  static_cast<int>(N),
+                                  static_cast<int>(K),
+                                  static_cast<int>(routes),
+                                  device.waveSize,
+                                  device.defaultMmvqThreads};
+  KquantMmvqConfig config{};
+  if (formatId < 0 || N > std::numeric_limits<int>::max() ||
+      K > std::numeric_limits<int>::max()) {
+    hip_kquant_mmvq_autotune_heuristic(&request, &config);
+    return config;
+  }
+  KquantMmvqResult result{};
+  hip_kquant_mmvq_autotune_resolve(&request, &result);
+  return result.config;
+}
+
 bool q8ScratchSize(int64_t M, int64_t K, int64_t batchCount, size_t &bytes) {
   const int64_t blocksPerRow = K / kQ8BlockElements;
   if (!positiveProductFits(M, K) || !positiveProductFits(M * K, batchCount) ||
@@ -1739,8 +1798,8 @@ template <typename Block,
           float (*Dot)(const Block &, int, const int *, float, float)>
 int launchMmvq(void *stream, const void *packedWeights, float *output,
                int64_t N, int64_t K, int64_t batchCount,
-               const Q8_1Block *quantizedActivation, int waveSize,
-               int threads, Q8Out q8 = {}) {
+               const Q8_1Block *quantizedActivation,
+               const DeviceLaunchInfo &device, int formatId, Q8Out q8 = {}) {
   constexpr int64_t blockElements = kWeightBlockElements<Block>;
   if (!positiveProductFits(batchCount, N) ||
       !positiveProductFits(N, K / blockElements)) {
@@ -1749,21 +1808,26 @@ int launchMmvq(void *stream, const void *packedWeights, float *output,
                  "overflow\n");
     return -1;
   }
-  const int wavesPerBlock = threads / waveSize;
+  const KquantMmvqConfig config =
+      mmvqLaunch(hipdnn_ep::kKquantMmvqDense, formatId, N, K, 1, device);
   const int64_t taskCount = batchCount * N;
-  const int64_t matmulGrid =
-      taskCount / wavesPerBlock + (taskCount % wavesPerBlock != 0);
-  if (matmulGrid > static_cast<int64_t>(std::numeric_limits<unsigned>::max())) {
+  const int64_t grid =
+      laneGroupGrid(taskCount, config.threads, config.lanes, device.waveSize);
+  if (grid == 0 || validatedMmvqThreads(device.waveSize, config.threads) <= 0) {
     std::fprintf(stderr, "[custom_kernels] hip_kquant_matmul: MMVQ grid "
                          "overflow\n");
     return -1;
   }
-  hipLaunchKernelGGL((kquantMmvqKernel<Block, Dot>),
-                     dim3(static_cast<unsigned>(matmulGrid)), dim3(threads), 0,
-                     static_cast<hipStream_t>(stream), quantizedActivation,
-                     static_cast<const Block *>(packedWeights), output, N, K,
-                     taskCount, q8);
-  return static_cast<int>(hipGetLastError());
+  return withMulMatIdLanes(config.lanes, [&](auto lanesConstant) {
+    (void)hipGetLastError();
+    hipLaunchKernelGGL(
+        (kquantMmvqKernel<Block, Dot, decltype(lanesConstant)::value>),
+        dim3(static_cast<unsigned>(grid)), dim3(config.threads), 0,
+        static_cast<hipStream_t>(stream), quantizedActivation,
+        static_cast<const Block *>(packedWeights), output, N, K, taskCount,
+        q8);
+    return static_cast<int>(hipGetLastError());
+  });
 }
 
 template <typename GateBlock, typename UpBlock,
@@ -1772,12 +1836,15 @@ template <typename GateBlock, typename UpBlock,
 int launchMmvqSwiGlu(void *stream, const void *quantizedActivation,
                      const void *gateWeights, const void *upWeights,
                      float *output, int64_t N, int64_t K, int64_t batchCount,
-                     int activation, int waveSize, int defaultThreads,
-                     Q8Out q8 = {}) {
+                     int activation, const DeviceLaunchInfo &device,
+                     int gateFormatId, Q8Out q8 = {}) {
   constexpr int64_t gateBlockElements = kWeightBlockElements<GateBlock>;
   constexpr int64_t upBlockElements = kWeightBlockElements<UpBlock>;
-  const int threads = validatedMmvqThreads(waveSize, defaultThreads);
-  if (threads <= 0 || !positiveProductFits(batchCount, N) || K <= 0 ||
+  const KquantMmvqConfig config = mmvqLaunch(
+      hipdnn_ep::kKquantMmvqDenseGlu, gateFormatId, N, K, 1, device);
+  const int64_t taskCount = batchCount * N;
+  if (validatedMmvqThreads(device.waveSize, config.threads) <= 0 ||
+      !positiveProductFits(batchCount, N) || K <= 0 ||
       K % gateBlockElements != 0 || K % upBlockElements != 0 ||
       !positiveProductFits(N, K / gateBlockElements) ||
       !positiveProductFits(N, K / upBlockElements)) {
@@ -1786,24 +1853,26 @@ int launchMmvqSwiGlu(void *stream, const void *quantizedActivation,
                  "launch geometry\n");
     return -1;
   }
-  const int wavesPerBlock = threads / waveSize;
-  const int64_t taskCount = batchCount * N;
   const int64_t grid =
-      taskCount / wavesPerBlock + (taskCount % wavesPerBlock != 0);
-  if (grid > static_cast<int64_t>(std::numeric_limits<unsigned>::max())) {
+      laneGroupGrid(taskCount, config.threads, config.lanes, device.waveSize);
+  if (grid == 0) {
     std::fprintf(stderr, "[custom_kernels] hip_kquant_swiglu_q8_1: grid "
                          "overflow\n");
     return -1;
   }
-  hipLaunchKernelGGL(
-      (kquantMmvqSwiGluKernel<GateBlock, UpBlock, GateDot, UpDot>),
-      dim3(static_cast<unsigned>(grid)), dim3(threads), 0,
-      static_cast<hipStream_t>(stream),
-      static_cast<const Q8_1Block *>(quantizedActivation),
-      static_cast<const GateBlock *>(gateWeights),
-      static_cast<const UpBlock *>(upWeights), output, N, K, taskCount,
-      activation, q8);
-  return static_cast<int>(hipGetLastError());
+  return withMulMatIdLanes(config.lanes, [&](auto lanesConstant) {
+    (void)hipGetLastError();
+    hipLaunchKernelGGL((kquantMmvqSwiGluKernel<GateBlock, UpBlock, GateDot,
+                                               UpDot,
+                                               decltype(lanesConstant)::value>),
+                       dim3(static_cast<unsigned>(grid)), dim3(config.threads),
+                       0, static_cast<hipStream_t>(stream),
+                       static_cast<const Q8_1Block *>(quantizedActivation),
+                       static_cast<const GateBlock *>(gateWeights),
+                       static_cast<const UpBlock *>(upWeights), output, N, K,
+                       taskCount, activation, q8);
+    return static_cast<int>(hipGetLastError());
+  });
 }
 
 template <typename Block, int TileM>
@@ -1868,15 +1937,15 @@ template <typename Block,
 int launchPreparedQ8(void *stream, const Q8_1Block *quantizedActivation,
                      const void *packedWeights, float *output, int64_t M,
                      int64_t N, int64_t K, int64_t batchCount, int waveSize,
-                     int defaultMmvqThreads, Q8Out q8 = {}) {
+                     int defaultMmvqThreads, Q8Out q8 = {},
+                     int formatId = -1) {
   if (M == 1) {
-    // One wave per output column.
-    const int threads = validatedMmvqThreads(waveSize, defaultMmvqThreads);
-    if (threads <= 0)
-      return -1;
+    // A lane group per output column (autotune/kquant_mmvq).
     return launchMmvq<Block, Dot>(stream, packedWeights, output, N, K,
-                                  batchCount, quantizedActivation, waveSize,
-                                  threads, q8);
+                                  batchCount, quantizedActivation,
+                                  DeviceLaunchInfo{waveSize,
+                                                   defaultMmvqThreads},
+                                  formatId, q8);
   }
 
   // Up to eight rows as llama.cpp's MMVQ reads them.
@@ -1962,7 +2031,8 @@ template <typename Block,
           float (*Dot)(const Block &, int, const int *, float, float)>
 int launchPrepared(void *stream, const void *quantizedActivation,
                    const void *packedWeights, float *output, int64_t M,
-                   int64_t N, int64_t K, int64_t batchCount, Q8Out q8 = {}) {
+                   int64_t N, int64_t K, int64_t batchCount, Q8Out q8 = {},
+                   int formatId = -1) {
   if (reinterpret_cast<uintptr_t>(quantizedActivation) % alignof(Q8_1Block) !=
       0) {
     std::fprintf(stderr,
@@ -2008,7 +2078,7 @@ int launchPrepared(void *stream, const void *quantizedActivation,
   return launchPreparedQ8<Block, Dot>(
       stream, static_cast<const Q8_1Block *>(quantizedActivation),
       packedWeights, output, M, N, K, batchCount, waveSize,
-      deviceInfo.defaultMmvqThreads, q8);
+      deviceInfo.defaultMmvqThreads, q8, formatId);
 }
 
 //===----------------------------------------------------------------------===//
@@ -2016,14 +2086,6 @@ int launchPrepared(void *stream, const void *quantizedActivation,
 // token by the matrix of the expert its route chose, one output column a lane
 // group. Expert ids out of range set the device error flag and a NaN output.
 //===----------------------------------------------------------------------===//
-
-/// A sum over `Lanes` lanes (0: the whole wave).
-template <int Lanes> __device__ __forceinline__ float laneGroupSum(float value) {
-  const int lanes = Lanes ? Lanes : warpSize;
-  for (int offset = lanes / 2; offset > 0; offset >>= 1)
-    value += __shfl_xor(value, offset, lanes);
-  return value;
-}
 
 /// The epilogue of the routed gate and up products: each expert's bias
 /// [E, N] (GGML's ADD_ID; null when none), and the GLU (kquant_glu_value).
@@ -2384,47 +2446,7 @@ __global__ void kquantMulMatIdWeightedSumQ8Kernel(
   }
 }
 
-// Lanes per output column for routed rows: the whole wave (0), 16 or 8,
-// whichever leaves the fewest lane slots idle over K's Q8_1 groups, preferring
-// the wider split. It depends on K alone, so the routed kernels agree.
-int mulMatIdLanes(int64_t K, int waveSize) {
-  const int64_t groups = K / kQ8BlockElements;
-  const auto slots = [groups](int64_t lanes) {
-    return (groups + lanes - 1) / lanes * lanes;
-  };
-  int best = 0;
-  int64_t bestSlots = slots(waveSize);
-  for (int lanes : {16, 8}) {
-    if (lanes < waveSize && slots(lanes) < bestSlots) {
-      best = lanes;
-      bestSlots = slots(lanes);
-    }
-  }
-  return best;
-}
 
-// Runs Launch with the Lanes template argument for `lanes`.
-template <typename Launch> int withMulMatIdLanes(int lanes, Launch &&launch) {
-  switch (lanes) {
-  case 8:
-    return launch(std::integral_constant<int, 8>{});
-  case 16:
-    return launch(std::integral_constant<int, 16>{});
-  default:
-    return launch(std::integral_constant<int, 0>{});
-  }
-}
-
-/// The grid of `taskCount` lane groups of `lanes` (0: a wave) in blocks of
-/// `threads`, or 0 when it does not fit.
-int64_t laneGroupGrid(int64_t taskCount, int threads, int lanes, int waveSize) {
-  const int tasksPerBlock = threads / (lanes ? lanes : waveSize);
-  const int64_t grid =
-      taskCount / tasksPerBlock + (taskCount % tasksPerBlock != 0);
-  return grid > static_cast<int64_t>(std::numeric_limits<unsigned>::max())
-             ? 0
-             : grid;
-}
 
 template <typename Block,
           float (*Dot)(const Block &, int, const int *, float, float)>
@@ -2434,12 +2456,14 @@ int launchMulMatIdQ8(void *stream, const void *quantizedActivations,
                      int64_t activationRoutes, int64_t selectedExperts,
                      int64_t expertCount, int64_t N, int64_t K,
                      int *deviceErrorFlag, const DeviceLaunchInfo &device,
-                     Q8Out q8 = {}) {
-  const int threads =
-      validatedMmvqThreads(device.waveSize, device.defaultMmvqThreads);
+                     int formatId, Q8Out q8 = {}) {
+  const KquantMmvqConfig config =
+      mmvqLaunch(hipdnn_ep::kKquantMmvqRouted, formatId, N, K,
+                 selectedExperts, device);
+  const int threads = validatedMmvqThreads(device.waveSize, config.threads);
   if (threads <= 0)
     return -1;
-  const int lanes = mulMatIdLanes(K, device.waveSize);
+  const int lanes = config.lanes;
   const int64_t taskCount = tokenCount * selectedExperts * N;
   const int64_t grid = laneGroupGrid(taskCount, threads, lanes, device.waveSize);
   if (grid == 0)
@@ -2477,13 +2501,18 @@ int launchMulMatIdSwiGluQ8(void *stream, const void *quantizedActivations,
                            int64_t activationRoutes,
                            int64_t selectedExperts, int64_t expertCount,
                            int64_t N, int64_t K, int *deviceErrorFlag,
-                           const DeviceLaunchInfo &device, Q8Out q8 = {}) {
-  const int threads =
-      validatedMmvqThreads(device.waveSize, device.defaultMmvqThreads);
+                           const DeviceLaunchInfo &device, int gateFormatId,
+                           Q8Out q8 = {}) {
+  // Wide output tiles keep whole waves and the default threads; single
+  // columns split them (autotune/kquant_mmvq).
+  const KquantMmvqConfig config =
+      TileN == 1 ? mmvqLaunch(hipdnn_ep::kKquantMmvqRoutedGlu, gateFormatId,
+                              N, K, selectedExperts, device)
+                 : KquantMmvqConfig{0, device.defaultMmvqThreads};
+  const int threads = validatedMmvqThreads(device.waveSize, config.threads);
   if (threads <= 0)
     return -1;
-  // Wide output tiles keep whole waves; single columns split them.
-  const int lanes = TileN == 1 ? mulMatIdLanes(K, device.waveSize) : 0;
+  const int lanes = config.lanes;
   const int64_t outputTileCount = N / TileN + (N % TileN != 0);
   const int64_t taskCount = tokenCount * selectedExperts * outputTileCount;
   const int64_t grid = laneGroupGrid(taskCount, threads, lanes, device.waveSize);
@@ -2521,12 +2550,16 @@ int launchMulMatIdWeightedSumQ8(void *stream, const void *quantizedActivations,
                                 int64_t selectedExperts,
                                 int64_t expertCount, int64_t N, int64_t K,
                                 int *deviceErrorFlag,
-                                const DeviceLaunchInfo &device) {
-  const int threads =
-      validatedMmvqThreads(device.waveSize, device.defaultMmvqThreads);
+                                const DeviceLaunchInfo &device,
+                                int formatId) {
+  const KquantMmvqConfig config =
+      TileN == 1 ? mmvqLaunch(hipdnn_ep::kKquantMmvqRoutedSum, formatId, N, K,
+                              selectedExperts, device)
+                 : KquantMmvqConfig{0, device.defaultMmvqThreads};
+  const int threads = validatedMmvqThreads(device.waveSize, config.threads);
   if (threads <= 0)
     return -1;
-  const int lanes = TileN == 1 ? mulMatIdLanes(K, device.waveSize) : 0;
+  const int lanes = config.lanes;
   const int64_t outputTileCount = N / TileN + (N % TileN != 0);
   const int64_t taskCount = tokenCount * outputTileCount;
   const int64_t grid = laneGroupGrid(taskCount, threads, lanes, device.waveSize);
@@ -2991,13 +3024,16 @@ extern "C" int hip_kquant_matmul_q8_1_parts(
   DeviceLaunchInfo deviceInfo{};
   if (!getDeviceLaunchInfo(deviceInfo))
     return -1;
-  const int threads =
-      validatedMmvqThreads(deviceInfo.waveSize, deviceInfo.defaultMmvqThreads);
-  if (threads <= 0)
+  // The parts as one product of all their rows.
+  const KquantMmvqConfig config =
+      mmvqLaunch(hipdnn_ep::kKquantMmvqDense, formatId, table.first[parts], K,
+                 1, deviceInfo);
+  if (validatedMmvqThreads(deviceInfo.waveSize, config.threads) <= 0)
     return -1;
-  const int64_t wavesPerBlock = threads / deviceInfo.waveSize;
-  const int64_t grid =
-      (table.first[parts] + wavesPerBlock - 1) / wavesPerBlock;
+  const int64_t grid = laneGroupGrid(table.first[parts], config.threads,
+                                     config.lanes, deviceInfo.waveSize);
+  if (grid == 0)
+    return -1;
   // One row: its Q8_1 sums are integers (hip/kquant_abi.h).
   const int status = visitWeightFormat(formatId, true, [&](auto format) {
     using Format = decltype(format);
@@ -3005,13 +3041,17 @@ extern "C" int hip_kquant_matmul_q8_1_parts(
     for (int p = 0; p < parts; ++p)
       if (reinterpret_cast<uintptr_t>(packedWeights[p]) % alignof(Block) != 0)
         return -1;
-    (void)hipGetLastError();
-    hipLaunchKernelGGL((kquantMmvqPartsKernel<Block, Format::Dot>),
-                       dim3(static_cast<unsigned>(grid)), dim3(threads), 0,
-                       static_cast<hipStream_t>(stream),
-                       static_cast<const Q8_1Block *>(quantizedActivation),
-                       table, K);
-    return static_cast<int>(hipGetLastError());
+    return withMulMatIdLanes(config.lanes, [&](auto lanesConstant) {
+      (void)hipGetLastError();
+      hipLaunchKernelGGL((kquantMmvqPartsKernel<Block, Format::Dot,
+                                                decltype(lanesConstant)::value>),
+                         dim3(static_cast<unsigned>(grid)),
+                         dim3(config.threads), 0,
+                         static_cast<hipStream_t>(stream),
+                         static_cast<const Q8_1Block *>(quantizedActivation),
+                         table, K);
+      return static_cast<int>(hipGetLastError());
+    });
   });
   if (status == kUnsupportedFormat) {
     std::fprintf(stderr, "[custom_kernels] hip_kquant_matmul_q8_1_parts: "
@@ -3089,7 +3129,7 @@ int kquantMatmulQ8_1(void *stream, const void *quantizedActivation,
         using Format = decltype(format);
         return launchPrepared<typename Format::Block, Format::Dot>(
             stream, quantizedActivation, packedWeights, output, M, N, K,
-            batchCount, q8);
+            batchCount, q8, formatId);
       });
   if (status != kUnsupportedFormat)
     return status;
@@ -3187,8 +3227,7 @@ int kquantSwigluQ8_1(void *stream, const void *quantizedActivation,
           return launchMmvqSwiGlu<typename Gate::Block, typename Up::Block,
                                   Gate::Dot, Up::Dot>(
               stream, quantizedActivation, gateWeights, upWeights, output, N,
-              K, batchCount, activation, deviceInfo.waveSize,
-              deviceInfo.defaultMmvqThreads, q8);
+              K, batchCount, activation, deviceInfo, gateFormatId, q8);
         });
     if (status != kUnsupportedFormat)
       return status;
@@ -3316,7 +3355,7 @@ int kquantMulMatIdQ8_1(void *stream, const void *quantized_activations,
     return launchMulMatIdQ8<typename Format::Block, Format::Dot>(
         stream, quantized_activations, packed_weights, expert_ids, bias,
         output, token_count, activation_routes, selected_experts, expert_count,
-        N, K, flag, device, q8);
+        N, K, flag, device, formatId, q8);
   });
   if (status != kUnsupportedFormat)
     return status;
@@ -3397,12 +3436,14 @@ int kquantMulMatIdSwigluQ8_1(
                                         2>(
               stream, quantized_activations, gate_weights, up_weights,
               expert_ids, output, glu, token_count, activation_routes,
-              selected_experts, expert_count, N, K, flag, device, q8);
+              selected_experts, expert_count, N, K, flag, device,
+              gate_format_id, q8);
         return launchMulMatIdSwiGluQ8<typename Gate::Block, typename Up::Block,
                                       Gate::Dot, Up::Dot, 1>(
             stream, quantized_activations, gate_weights, up_weights,
             expert_ids, output, glu, token_count, activation_routes,
-            selected_experts, expert_count, N, K, flag, device, q8);
+            selected_experts, expert_count, N, K, flag, device,
+            gate_format_id, q8);
       });
   if (status != kUnsupportedFormat)
     return status;
@@ -3562,7 +3603,7 @@ int kquantMulMatIdWeightedSumQ8_1(
                                          TileN>(
           stream, quantized_activations, packed_weights, expert_ids,
           route_weights, bias, addend, output, token_count,
-          selected_experts, expert_count, N, K, flag, device);
+          selected_experts, expert_count, N, K, flag, device, formatId);
     });
   };
   const int status = useWideExpertOutputTile(token_count, N, device)
