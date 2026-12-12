@@ -311,13 +311,14 @@ struct RuntimeState {
   int32_t sai_past_len_cached_val;
   const void *sai_past_len_cached_ptr;
 
-  // Host value of an int32 input of the current Compute, set and cleared by
-  // the EP through hipdnn_ep_runtime_note_input_value around
-  // inference_compute. Not reset by begin_compute, which inference_compute
-  // itself calls on entry.
-  bool input_hint_valid;
-  int32_t input_hint_val;
-  const void *input_hint_ptr;
+  // Host values of the int32 inputs of the current Compute, keyed by device
+  // pointer, set and cleared by the EP through
+  // hipdnn_ep_runtime_note_input_value around inference_compute. Not reset
+  // by begin_compute, which inference_compute itself calls on entry.
+  static constexpr int kMaxInputHints = 8;
+  int input_hint_count;
+  int32_t input_hint_val[kMaxInputHints];
+  const void *input_hint_ptr[kMaxInputHints];
 
   // ONNX Loop driver state. Lazily allocated by hipdnn_ep_run_counted_loop /
   // hipdnn_ep_run_loop on first call; freed in hipdnn_ep_state_cleanup.

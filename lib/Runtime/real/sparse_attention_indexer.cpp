@@ -22,9 +22,11 @@ bool hipdnn_ep_read_past_sequence_length(RuntimeState *state, void *stream,
     return true;
   }
   // The EP copied this input from the host and passed the value along.
-  if (state->input_hint_valid && state->input_hint_ptr == ptr) {
-    *out = state->input_hint_val;
-    return true;
+  for (int i = 0; i < state->input_hint_count; ++i) {
+    if (state->input_hint_ptr[i] == ptr) {
+      *out = state->input_hint_val[i];
+      return true;
+    }
   }
   int32_t value = 0;
   auto s = static_cast<hipStream_t>(stream);

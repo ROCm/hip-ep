@@ -603,7 +603,6 @@ OrtStatus *HipDataTransferImpl::CopyTensorsImpl(OrtDataTransferImpl *this_ptr,
         }
       } else {
         // CPU (pinned or pageable) -> GPU
-        morphizen::host_scalar_shadow::record(dst_data, src_data, bytes);
         if (hip_stream) {
           err = hipMemcpyAsync(dst_data, src_data, bytes, hipMemcpyHostToDevice,
                                hip_stream);
@@ -615,6 +614,14 @@ OrtStatus *HipDataTransferImpl::CopyTensorsImpl(OrtDataTransferImpl *this_ptr,
             need_stream_sync = true;
           }
         }
+        // Only a pageable source is final when read here: work still queued
+        // on the stream may write a host-accessible one (see the
+        // CPU <-> CPU branch below).
+        if (err == hipSuccess &&
+            src_mem_type != OrtDeviceMemoryType_HOST_ACCESSIBLE)
+          morphizen::host_scalar_shadow::record(dst_data, src_data, bytes);
+        else
+          morphizen::host_scalar_shadow::forget(dst_data, bytes);
       }
     } else if (src_is_gpu_default) {
       // GPU -> CPU (always blocking)
