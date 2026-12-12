@@ -9,8 +9,10 @@
 // the experts' biases and SWIGLU_OAI (gpt-oss's). One token and one route
 // (integer Q8_1 sums), a few tokens, and a prompt's 130 (two output columns a
 // lane group, and the expert-sorted MMQ path, also with duplicate expert ids:
-// one expert taking more rows than there are tokens); an expert id out of
-// range sets the error flag.
+// one expert taking more rows than there are tokens, and its gate and up
+// products and their GLU in one pass), and the MMQ path's weighted sum of the
+// projected rows; an expert id out of range sets the
+// error flag.
 
 #include "KQuantTestSupport.h"
 #include "HipTestSupport.h"
@@ -422,6 +424,73 @@ bool mmqMulMatId(hipStream_t stream, int format, int64_t tokens, int64_t routes,
   return true;
 }
 
+/// The gated routed product in one MMQ pass (hip_kquant_mmq_moe_glu) is the
+/// gate's and up's routed products and their GLU, bit for bit.
+template <typename Block>
+bool mmqGlu(hipStream_t stream, int format, int64_t tokens, bool gelu,
+            const char *name) {
+  constexpr int64_t kMmqN = 128;
+  if (!hip_kquant_mmq_moe_is_supported(tokens, kSelected, kExperts, kMmqN, kK,
+                                       format)) {
+    std::printf("%s: %s: MMQ not supported here, skipped\n", kTestName, name);
+    return true;
+  }
+  const std::vector<Block> gate =
+      makeKQuantWeights<Block>(kExperts * kMmqN * kBlocksPerRow, 31);
+  const std::vector<Block> up =
+      makeKQuantWeights<Block>(kExperts * kMmqN * kBlocksPerRow, 47);
+  Activations activations(stream, tokens);
+  const std::vector<int32_t> ids = makeExpertIds(tokens);
+  const size_t outputs = static_cast<size_t>(tokens * kSelected * kMmqN);
+  DeviceBuffer gateDevice(gate.size() * sizeof(Block));
+  DeviceBuffer upDevice(up.size() * sizeof(Block));
+  DeviceBuffer idDevice(ids.size() * sizeof(int32_t));
+  DeviceBuffer gated(outputs * sizeof(float)), gateOut(outputs * sizeof(float)),
+      upOut(outputs * sizeof(float));
+  DeviceBuffer workspace(
+      hip_kquant_mmq_moe_workspace_bytes(tokens, kSelected, kExperts, kK));
+  ErrorFlag flag;
+  if (activations.host.empty() || !upload(gateDevice, gate) ||
+      !upload(upDevice, up) || !upload(idDevice, ids) || !gated.get() ||
+      !gateOut.get() || !upOut.get() || !workspace.get() || !flag.clear())
+    return false;
+  auto *gatedOut = static_cast<float *>(gated.get());
+  auto *g = static_cast<float *>(gateOut.get());
+  auto *u = static_cast<float *>(upOut.get());
+  const int activation = gelu ? HIP_KQUANT_GLU_GELU_TANH : HIP_KQUANT_GLU_SILU;
+  if (hip_kquant_mmq_moe_prepare(stream, activations.device.get(),
+                                 static_cast<const int32_t *>(idDevice.get()),
+                                 tokens, 1, kSelected, kExperts, kK, format,
+                                 workspace.get(), flag.device.get()) != 0 ||
+      hip_kquant_mmq_moe_glu(stream, workspace.get(), gateDevice.get(),
+                             upDevice.get(), gatedOut, tokens, kSelected,
+                             kExperts, kMmqN, kK, format, activation) != 0 ||
+      hip_kquant_mmq_moe_matmul(stream, workspace.get(),
+                                activations.device.get(), gateDevice.get(), g,
+                                tokens, kSelected, kExperts, kMmqN, kK,
+                                format) != 0 ||
+      hip_kquant_mmq_moe_matmul(stream, workspace.get(),
+                                activations.device.get(), upDevice.get(), u,
+                                tokens, kSelected, kExperts, kMmqN, kK,
+                                format) != 0 ||
+      hip_kquant_glu_f32(stream, g, u, u, static_cast<int64_t>(outputs),
+                         activation) != 0 ||
+      !checkHip(hipStreamSynchronize(stream), "mmq moe glu") ||
+      flag.read() != 0) {
+    std::fprintf(stderr, "%s: %s did not run\n", kTestName, name);
+    return false;
+  }
+  std::vector<float> actual(outputs), expected(outputs);
+  if (!download(actual, gated) || !download(expected, upOut))
+    return false;
+  size_t differing = 0;
+  for (size_t i = 0; i < outputs; ++i)
+    differing += actual[i] != expected[i];
+  std::printf("%s: %s %s (%zu of %zu outputs differ)\n", kTestName, name,
+              differing == 0 ? "passed" : "FAILED", differing, outputs);
+  return differing == 0;
+}
+
 /// A tile width MMQ does not have is refused before anything runs.
 bool refusedTileWidth(hipStream_t stream, int width) {
   DeviceBuffer buffer(1 << 20);
@@ -438,6 +507,102 @@ bool refusedTileWidth(hipStream_t stream, int width) {
     std::fprintf(stderr, "%s: tile width %d was not refused\n", kTestName,
                  width);
   return refused;
+}
+
+/// The routed MMQ down projection's epilogue (hip_kquant_moe_weighted_sum_f32):
+/// projected rows [T, S, N], plus their experts' bias rows, times their
+/// weights (by an expert's scale), added in route order, then an addend by
+/// its sigmoid gate; four columns a thread where N allows, one else.
+bool projectedWeightedSum(hipStream_t stream, int64_t tokens, int64_t N,
+                          bool withBias, bool withAddend, bool withScale,
+                          const char *name) {
+  const int64_t rows = tokens * kSelected;
+  std::vector<float> projected(static_cast<size_t>(rows * N));
+  std::vector<float> bias(static_cast<size_t>(kExperts * N));
+  std::vector<float> weights(static_cast<size_t>(rows));
+  std::vector<float> scales(static_cast<size_t>(kExperts));
+  std::vector<float> addend(static_cast<size_t>(tokens * N));
+  std::vector<float> gate(static_cast<size_t>(tokens));
+  std::vector<int32_t> ids(static_cast<size_t>(rows));
+  for (size_t i = 0; i < projected.size(); ++i)
+    projected[i] = std::sin(0.013f * static_cast<float>(i)) * 1.5f;
+  for (size_t i = 0; i < bias.size(); ++i)
+    bias[i] = 0.05f * std::cos(0.7f * static_cast<float>(i));
+  for (size_t i = 0; i < weights.size(); ++i) {
+    weights[i] = 0.2f + 0.1f * static_cast<float>(i % 5);
+    ids[i] = static_cast<int32_t>((i * 5 + i / kSelected) % kExperts);
+  }
+  for (size_t i = 0; i < scales.size(); ++i)
+    scales[i] = 0.5f + 0.25f * static_cast<float>(i);
+  for (size_t i = 0; i < addend.size(); ++i)
+    addend[i] = std::cos(0.029f * static_cast<float>(i));
+  for (size_t i = 0; i < gate.size(); ++i)
+    gate[i] = 0.3f * static_cast<float>(static_cast<int>(i % 7) - 3);
+
+  std::vector<float> expected(static_cast<size_t>(tokens * N));
+  for (int64_t t = 0; t < tokens; ++t)
+    for (int64_t n = 0; n < N; ++n) {
+      float sum = 0.0f;
+      for (int64_t r = 0; r < kSelected; ++r) {
+        const int64_t row = t * kSelected + r;
+        const int expert = ids[static_cast<size_t>(row)];
+        float value = projected[static_cast<size_t>(row * N + n)];
+        if (withBias)
+          value += bias[static_cast<size_t>(expert * N + n)];
+        float weight = weights[static_cast<size_t>(row)];
+        if (withScale)
+          weight = scales[static_cast<size_t>(expert)] * weight;
+        const float weighted = value * weight;
+        sum = r == 0 ? weighted : sum + weighted;
+      }
+      if (withAddend) {
+        const float g = 1.0f / (1.0f + std::exp(-gate[static_cast<size_t>(t)]));
+        const float value = addend[static_cast<size_t>(t * N + n)] * g;
+        sum += value;
+      }
+      expected[static_cast<size_t>(t * N + n)] = sum;
+    }
+
+  DeviceBuffer dProjected(projected.size() * 4), dBias(bias.size() * 4),
+      dWeights(weights.size() * 4), dScales(scales.size() * 4),
+      dAddend(addend.size() * 4), dGate(gate.size() * 4),
+      dIds(ids.size() * 4), dOutput(expected.size() * 4), dFlag(sizeof(int));
+  if (!upload(dProjected, projected) || !upload(dBias, bias) ||
+      !upload(dWeights, weights) || !upload(dScales, scales) ||
+      !upload(dAddend, addend) || !upload(dGate, gate) || !upload(dIds, ids) ||
+      !dOutput.get() || !dFlag.get() ||
+      !checkHip(hipMemset(dFlag.get(), 0, sizeof(int)), "memset"))
+    return false;
+  const auto f = [](const DeviceBuffer &b) {
+    return static_cast<const float *>(b.get());
+  };
+  if (hip_kquant_moe_weighted_sum_f32(
+          stream, f(dProjected), static_cast<const int32_t *>(dIds.get()),
+          f(dWeights), withBias ? f(dBias) : nullptr,
+          static_cast<float *>(dOutput.get()), tokens, kSelected, N, kExperts,
+          dFlag.get(), withAddend ? f(dAddend) : nullptr,
+          withAddend ? f(dGate) : nullptr,
+          withScale ? f(dScales) : nullptr) != 0 ||
+      !checkHip(hipStreamSynchronize(stream), "weighted sum"))
+    return false;
+  std::vector<float> output(expected.size());
+  int flag = 0;
+  if (!download(output, dOutput) ||
+      !checkHip(hipMemcpy(&flag, dFlag.get(), sizeof(int),
+                          hipMemcpyDeviceToHost),
+                "D2H"))
+    return false;
+  double maxError = 0.0;
+  for (size_t i = 0; i < output.size(); ++i)
+    maxError = std::max(maxError,
+                        static_cast<double>(std::fabs(output[i] - expected[i])));
+  // A product and its sum may be fused (either side), the gate's exponential
+  // differ by an ulp: a few ulps of the sums' magnitude.
+  const bool passed = flag == 0 && maxError <= 1e-6;
+  std::printf("%s: %s T=%lld N=%lld %s (max error %.3g)\n", kTestName, name,
+              static_cast<long long>(tokens), static_cast<long long>(N),
+              passed ? "passed" : "FAILED", maxError);
+  return passed;
 }
 
 /// An expert id the model does not have: the flag set, NaN written.
@@ -539,6 +704,16 @@ int main() {
       passed &= mmqMulMatId<Q4KBlock>(stream, HIP_KQUANT_FORMAT_Q4_K, 130,
                                       kSelected, name, false, width);
   }
+  passed &= mmqGlu<Q4KBlock>(stream, HIP_KQUANT_FORMAT_Q4_K, 130, false,
+                             "MMQ SwiGLU Q4_K in one pass");
+  passed &= mmqGlu<Q6KBlock>(stream, HIP_KQUANT_FORMAT_Q6_K, 77, true,
+                             "MMQ GEGLU Q6_K in one pass");
+  passed &= projectedWeightedSum(stream, 130, 2048, false, false, false,
+                                 "projected weighted sum");
+  passed &= projectedWeightedSum(stream, 37, 2048, true, true, true,
+                                 "projected weighted sum, bias, scale, addend");
+  passed &= projectedWeightedSum(stream, 9, 30, true, false, true,
+                                 "projected weighted sum, a column a thread");
   passed &= refusedTileWidth(stream, 40) && refusedTileWidth(stream, 7);
   passed &= outOfRange(stream);
   (void)hipStreamDestroy(stream);

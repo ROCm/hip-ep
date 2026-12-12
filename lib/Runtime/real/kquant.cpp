@@ -1090,10 +1090,19 @@ int wrap_kquant_mul_mat_id_swiglu_q8_1(
                                  up_row_offset, static_cast<int>(gelu), alpha,
                                  beta, limit, flag);
       }
-      if (status == 0)
-        status = hip_kquant_mmq_moe_matmul(
-            stream, workspace, quantized_activations, gate_weights, scratch,
-            token_count, selected_experts, expert_count, N, K, gateFormat);
+      if (status != 0)
+        return status;
+      // A plain GLU: both products and the GLU in one pass, where a tile
+      // takes them.
+      if (!gate_bias && !up_bias && limit <= 0.0f &&
+          hip_kquant_mmq_moe_glu(
+              stream, workspace, gate_weights, up_weights, output, token_count,
+              selected_experts, expert_count, N, K, gateFormat,
+              gelu ? HIP_KQUANT_GLU_GELU_TANH : HIP_KQUANT_GLU_SILU) == 0)
+        return 0;
+      status = hip_kquant_mmq_moe_matmul(
+          stream, workspace, quantized_activations, gate_weights, scratch,
+          token_count, selected_experts, expert_count, N, K, gateFormat);
       if (status == 0)
         status = hip_kquant_mmq_moe_matmul(
             stream, workspace, quantized_activations, up_weights, output,

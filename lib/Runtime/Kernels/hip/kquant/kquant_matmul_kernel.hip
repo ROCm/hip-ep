@@ -2627,7 +2627,10 @@ bool alignedRoutedTensors(const void *quantizedActivations,
 
 /// Each token's routes [T, S, N], plus their experts' bias rows when there
 /// are, times their routing weights, added in route order (GGML's): the
-/// epilogue of the routed MMQ down projection.
+/// epilogue of the routed MMQ down projection. A thread takes V columns (N a
+/// multiple of V, the rows aligned to V floats), its routes' reads issued
+/// together.
+template <int V>
 __global__ void moeWeightedSumKernel(const float *__restrict__ projected,
                                      const int32_t *__restrict__ expertIds,
                                      const float *__restrict__ routeWeights,
@@ -2637,30 +2640,48 @@ __global__ void moeWeightedSumKernel(const float *__restrict__ projected,
                                      int64_t selectedExperts, int64_t N,
                                      int64_t expertCount,
                                      int *deviceErrorFlag) {
+  using Vector = float __attribute__((ext_vector_type(V)));
   const int64_t index =
-      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+      (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * V;
   if (index >= tokens * N)
     return;
   const int64_t token = index / N;
   const int64_t column = index % N;
-  float weightedSum = 0.0f;
+  for (int64_t route = 0; route < selectedExperts; ++route) {
+    const int expert = expertIds[token * selectedExperts + route];
+    if (expert < 0 || expert >= expertCount) {
+      atomicCAS(deviceErrorFlag, 0, -1);
+#pragma unroll
+      for (int v = 0; v < V; ++v)
+        output[index + v] = __int_as_float(0x7fc00000);
+      return;
+    }
+  }
+  Vector weightedSum = {};
+#pragma unroll 4
   for (int64_t route = 0; route < selectedExperts; ++route) {
     const int64_t row = token * selectedExperts + route;
     const int expert = expertIds[row];
-    if (expert < 0 || expert >= expertCount) {
-      atomicCAS(deviceErrorFlag, 0, -1);
-      output[index] = __int_as_float(0x7fc00000);
-      return;
+    const Vector read =
+        *reinterpret_cast<const Vector *>(projected + row * N + column);
+    Vector biasRead = {};
+    if (bias)
+      biasRead = *reinterpret_cast<const Vector *>(
+          bias + static_cast<int64_t>(expert) * N + column);
+    const float weight = addend.weight(routeWeights, row, expert);
+#pragma unroll
+    for (int v = 0; v < V; ++v) {
+      const float value = bias ? __fadd_rn(read[v], biasRead[v]) : read[v];
+      const float weighted = __fmul_rn(value, weight);
+      weightedSum[v] =
+          route == 0 ? weighted : __fadd_rn(weightedSum[v], weighted);
     }
-    const float value =
-        bias ? __fadd_rn(projected[row * N + column],
-                         bias[static_cast<int64_t>(expert) * N + column])
-             : projected[row * N + column];
-    const float weighted =
-        __fmul_rn(value, addend.weight(routeWeights, row, expert));
-    weightedSum = route == 0 ? weighted : __fadd_rn(weightedSum, weighted);
   }
-  output[index] = addend.addTo(weightedSum, token, N, column);
+  Vector result;
+#pragma unroll
+  for (int v = 0; v < V; ++v)
+    result[v] = addend.addTo(weightedSum[v], token, N, column + v);
+  *reinterpret_cast<Vector *>(output + index) = result;
 }
 
 /// The routed GLU of separately computed gate and up rows [rows, N], with
@@ -3665,18 +3686,27 @@ extern "C" int hip_kquant_moe_weighted_sum_f32(
       !positiveProductFits(tokens, N) || (addend_gate && !addend))
     return -1;
   constexpr int threads = 256;
+  RoutedAddend routed{addend, addend_gate};
+  routed.expertScale = expert_scale;
+  const auto launch = [&](auto kernel, int64_t columnsPerThread) {
+    const int64_t work = tokens * N / columnsPerThread;
+    hipLaunchKernelGGL(kernel,
+                       dim3(static_cast<unsigned>((work + threads - 1) /
+                                                  threads)),
+                       dim3(threads), 0, static_cast<hipStream_t>(stream),
+                       projected, expert_ids, route_weights, bias, routed,
+                       output, tokens, selected_experts, N, expert_count,
+                       static_cast<int *>(device_error_flag));
+  };
+  const auto aligned = [](const float *p) {
+    return reinterpret_cast<uintptr_t>(p) % (4 * sizeof(float)) == 0;
+  };
   (void)hipGetLastError();
-  hipLaunchKernelGGL(
-      moeWeightedSumKernel,
-      dim3(static_cast<unsigned>((tokens * N + threads - 1) / threads)),
-      dim3(threads), 0, static_cast<hipStream_t>(stream), projected,
-      expert_ids, route_weights, bias, [&] {
-        RoutedAddend routed{addend, addend_gate};
-        routed.expertScale = expert_scale;
-        return routed;
-      }(),
-      output, tokens, selected_experts, N, expert_count,
-      static_cast<int *>(device_error_flag));
+  if (N % 4 == 0 && aligned(projected) && aligned(output) &&
+      (!bias || aligned(bias)))
+    launch(moeWeightedSumKernel<4>, 4);
+  else
+    launch(moeWeightedSumKernel<1>, 1);
   return static_cast<int>(hipGetLastError());
 }
 
