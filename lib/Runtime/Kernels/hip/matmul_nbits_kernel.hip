@@ -3472,7 +3472,9 @@ extern "C" int hip_matmul_nbits_dp4a(
  * template parameter so the symmetric instantiation keeps zero-point indexing
  * out of its inner loop.
  *
- * The launch config is timed on the grouped kernel itself, per group shape
+ * Concat groups at block_size 32 and K = 2048/4096/8192 run on
+ * matmul_nbits_gemv_dp4a_group_wave_kernel below, which has no config. For the
+ * rest the launch config is timed on the grouped kernel itself, per group shape
  * (getOrTuneDp4aGroupConfig). Borrowing a segment's single-weight config is
  * not safe: the SiLU form of a wide config computes columns of both weights
  * per block and can run slower than the two separate GEMVs it replaces.
@@ -3718,6 +3720,142 @@ static void launchDp4aGroup(int config_id, int epilogue, hipStream_t stream,
             config_id, stream, a_qb, a_sc, g, K, bs);
 }
 
+/* Concat groups at block_size 32 and K = 2048, 4096 or 8192: one 32-lane
+ * block per output row, each lane reading one run of G = K / 1024 consecutive
+ * 32-wide blocks (G * 16 weight bytes, its G scales in one vector load) in a
+ * single pass.
+ *
+ * At decode the weights come from DRAM, and the tile kernel above reads them
+ * 16 bytes per lane per row with 2-byte scale loads, from 64 to 128 threads
+ * per row; cold, it ran 4-8% short of a pure read of the same bytes on a
+ * 12k-row group and about 2x slow on a 260-row group at K = 8192, where 260
+ * blocks of looping lanes left most of DRAM idle. One run per lane keeps every
+ * load of the row in flight at once. */
+constexpr int kDp4aGroupWaveLanes = 32;
+
+// G elements of T at p (G * sizeof(T) bytes, aligned to that size up to 16)
+// in as few vector loads as that allows.
+template <typename T, int G>
+__device__ __forceinline__ void dp4aGroupWaveLoad(const T* p, T (&out)[G])
+{
+    constexpr int kBytes = G * static_cast<int>(sizeof(T));
+    if constexpr (kBytes >= 16) {
+        static_assert(kBytes % 16 == 0, "run must be whole 16-byte loads");
+#pragma unroll
+        for (int i = 0; i < kBytes / 16; i++) {
+            const uint4 v = reinterpret_cast<const uint4*>(p)[i];
+            __builtin_memcpy(reinterpret_cast<char*>(out) + 16 * i, &v, 16);
+        }
+    } else if constexpr (kBytes == 8) {
+        const uint2 v = *reinterpret_cast<const uint2*>(p);
+        __builtin_memcpy(out, &v, 8);
+    } else if constexpr (kBytes == 4) {
+        const unsigned v = *reinterpret_cast<const unsigned*>(p);
+        __builtin_memcpy(out, &v, 4);
+    } else {
+        static_assert(kBytes == 2, "unsupported run");
+        const unsigned short v = *reinterpret_cast<const unsigned short*>(p);
+        __builtin_memcpy(out, &v, 2);
+    }
+}
+
+template <int G, bool HAS_ZP>
+__global__ __launch_bounds__(kDp4aGroupWaveLanes)
+void matmul_nbits_gemv_dp4a_group_wave_kernel(
+    const int8_t* __restrict__ a_qb,
+    const float*  __restrict__ a_scale,
+    Dp4aGroupArgs g, int64_t K)
+{
+    int64_t n = blockIdx.x;
+    int seg = 0;
+    while (seg + 1 < g.nseg && n >= dp4aGroupPick(g.tile_end, seg))
+        seg++;
+    if (seg > 0)
+        n -= dp4aGroupPick(g.tile_end, seg - 1);
+    const int64_t k_blocks = K / 32;
+    const int g0 = static_cast<int>(threadIdx.x) * G;
+
+    uint4 w[G];
+    const uint4* b = reinterpret_cast<const uint4*>(
+        dp4aGroupPick(g.B, seg) + n * (K / 2)) + g0;
+#pragma unroll
+    for (int q = 0; q < G; q++)
+        w[q] = b[q];
+    __half sh[G];
+    dp4aGroupWaveLoad(dp4aGroupPick(g.scales, seg) + n * k_blocks + g0, sh);
+    [[maybe_unused]] uint8_t zp[G];
+    if constexpr (HAS_ZP)
+        dp4aGroupWaveLoad(dp4aGroupPick(g.zp, seg) + n * k_blocks + g0, zp);
+    float asc[G];
+    dp4aGroupWaveLoad(a_scale + g0, asc);
+
+    float part = 0.0f;
+#pragma unroll
+    for (int q = 0; q < G; q++) {
+        // The quantized row stores each 8-element run as its even then its
+        // odd elements, matching the low and high nibbles of a weight word.
+        const int4* ap = reinterpret_cast<const int4*>(a_qb) + 2 * (g0 + q);
+        const int4 x0 = ap[0], x1 = ap[1];
+        const int a_lo[4] = {x0.x, x0.z, x1.x, x1.z};
+        const int a_hi[4] = {x0.y, x0.w, x1.y, x1.w};
+        const unsigned comp[4] = {w[q].x, w[q].y, w[q].z, w[q].w};
+        int dot = 0, a_sum = 0;
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            dot = hipdnn_sudot4(a_lo[j], static_cast<int>(comp[j] & 0x0F0F0F0Fu), dot);
+            dot = hipdnn_sudot4(a_hi[j], static_cast<int>((comp[j] >> 4) & 0x0F0F0F0Fu), dot);
+            a_sum = hipdnn_sudot4(a_lo[j], 0x01010101, a_sum);
+            a_sum = hipdnn_sudot4(a_hi[j], 0x01010101, a_sum);
+        }
+        const int zv = HAS_ZP ? static_cast<int>(zp[q]) : 8;
+        part += asc[q] * __half2float(sh[q]) * static_cast<float>(dot - a_sum * zv);
+    }
+#pragma unroll
+    for (int offset = kDp4aGroupWaveLanes / 2; offset > 0; offset >>= 1)
+        part += __shfl_xor(part, offset, kDp4aGroupWaveLanes);
+    if (threadIdx.x == 0)
+        dp4aGroupPick(g.out, seg)[n] = static_cast<__half>(part);
+}
+
+// Runs the group on the wave kernel when its shape and pointers allow; false
+// leaves it to the tile kernel.
+static bool launchDp4aGroupWave(hipStream_t stream, const int8_t* a_qb,
+                                const float* a_sc, Dp4aGroupArgs g, int64_t K,
+                                int64_t bs, int epilogue)
+{
+    const int64_t G = K / (32 * kDp4aGroupWaveLanes);
+    if (epilogue != HIP_MATMUL_GROUP_EPI_CONCAT || bs != 32 ||
+        K != 32 * kDp4aGroupWaveLanes * G || (G != 2 && G != 4 && G != 8))
+        return false;
+    auto aligned = [](const void* p, int64_t a) {
+        return reinterpret_cast<uintptr_t>(p) % static_cast<uintptr_t>(a) == 0;
+    };
+    const bool has_zp = g.zp[0] != nullptr;
+    bool ok = aligned(a_qb, 16) && aligned(a_sc, G * 4 < 16 ? G * 4 : 16);
+    int rows = 0;
+    for (int s = 0; s < g.nseg; s++) {
+        ok = ok && aligned(g.B[s], 16) && aligned(g.scales[s], 2 * G) &&
+             (!has_zp || aligned(g.zp[s], G));
+        rows += static_cast<int>(g.N[s]);
+        g.tile_end[s] = rows;
+    }
+    if (!ok)
+        return false;
+    const dim3 grid(static_cast<unsigned>(rows)), block(kDp4aGroupWaveLanes);
+#define DP4A_GROUP_WAVE(GV, ZP)                                                \
+    hipLaunchKernelGGL(                                                        \
+        HIP_KERNEL_NAME(matmul_nbits_gemv_dp4a_group_wave_kernel<GV, ZP>),     \
+        grid, block, 0, stream, a_qb, a_sc, g, K)
+    if (G == 2 && has_zp)       DP4A_GROUP_WAVE(2, true);
+    else if (G == 2)            DP4A_GROUP_WAVE(2, false);
+    else if (G == 4 && has_zp)  DP4A_GROUP_WAVE(4, true);
+    else if (G == 4)            DP4A_GROUP_WAVE(4, false);
+    else if (has_zp)            DP4A_GROUP_WAVE(8, true);
+    else                        DP4A_GROUP_WAVE(8, false);
+#undef DP4A_GROUP_WAVE
+    return true;
+}
+
 // {epilogue, has_zp, N0, N1, N2, N3 (0 when absent), K, block_size}. A model
 // has a few group shapes, and the lookup runs on every grouped launch, so this
 // is a linear scan over trivially comparable keys rather than a string-keyed
@@ -3957,6 +4095,12 @@ extern "C" int hip_matmul_nbits_dp4a_group(
             return hipErrorInvalidValue;
     }
 
+    // A pinned config (HIPDNN_EP_MATMUL_DP4A_CFG) keeps the tile kernel.
+    if (dp4aConfigOverride() < 0) {
+        (void)hipGetLastError();
+        if (launchDp4aGroupWave(stream, a_qb, a_sc, g, K, block_size, epilogue))
+            return hipGetLastError();
+    }
     const int cfg =
         getOrTuneDp4aGroupConfig(stream, a_qb, a_sc, g, K, block_size, epilogue);
     (void)hipGetLastError();
