@@ -34,6 +34,7 @@
 #include "fusion_utils.hpp"
 #include "geglu_fusion.hpp"
 #include "gelu_fusion.hpp"
+#include "gemm_to_matmul.hpp"
 #include "linear_attention_group_fold.hpp"
 #include "matmul_nbits_group.hpp"
 #include "patch_embed_conv_to_gemm.hpp"
@@ -297,6 +298,75 @@ hasSameHipQdqElementType(mlir::PatternRewriter &, mlir::PDLResultList &,
   // and the output, so a mixed chain such as a uint16 activation plus an int8
   // constant would read the narrower operand at the wider width.
   return mlir::success();
+}
+
+/// lhs and rhs are ranked tensors of the same shape
+inline mlir::LogicalResult hasSameShape(mlir::PatternRewriter &,
+                                        mlir::PDLResultList &,
+                                        llvm::ArrayRef<mlir::PDLValue> args) {
+  if (args.size() != 2)
+    return mlir::failure();
+  auto lhs = mlir::dyn_cast<mlir::RankedTensorType>(
+      args[0].cast<mlir::Value>().getType());
+  auto rhs = mlir::dyn_cast<mlir::RankedTensorType>(
+      args[1].cast<mlir::Value>().getType());
+  return mlir::success(lhs && rhs && lhs.getShape() == rhs.getShape());
+}
+
+/// bias broadcasts over every row of an [..., N] result: static, N along its
+/// last dim and 1 everywhere else
+inline mlir::LogicalResult isRowBias(mlir::PatternRewriter &,
+                                     mlir::PDLResultList &,
+                                     llvm::ArrayRef<mlir::PDLValue> args) {
+  if (args.size() != 2)
+    return mlir::failure();
+  auto bias = mlir::dyn_cast<mlir::RankedTensorType>(
+      args[0].cast<mlir::Value>().getType());
+  auto result = mlir::dyn_cast<mlir::RankedTensorType>(
+      args[1].cast<mlir::Value>().getType());
+  if (!bias || !result || result.getRank() == 0)
+    return mlir::failure();
+  int64_t n = result.getShape().back();
+  return mlir::success(bias.hasStaticShape() && bias.getRank() >= 1 &&
+                       bias.getRank() <= result.getRank() &&
+                       bias.getShape().back() == n &&
+                       llvm::all_of(bias.getShape().drop_back(),
+                                    [](int64_t dim) { return dim == 1; }));
+}
+
+/// matmul meets hip.matmul's bias rules: rank-2 B, rank >= 2 A, and transA = 0
+/// when A has rank > 2
+inline mlir::LogicalResult
+canTakeMatmulBias(mlir::PatternRewriter &, mlir::PDLResultList &,
+                  llvm::ArrayRef<mlir::PDLValue> args) {
+  if (args.size() != 1)
+    return mlir::failure();
+  auto matmul = mlir::dyn_cast_or_null<mlir::hip::MatmulOp>(
+      args[0].cast<mlir::Operation *>());
+  if (!matmul)
+    return mlir::failure();
+  auto a = mlir::dyn_cast<mlir::RankedTensorType>(matmul.getA().getType());
+  auto b = mlir::dyn_cast<mlir::RankedTensorType>(matmul.getB().getType());
+  return mlir::success(a && b && b.getRank() == 2 && a.getRank() >= 2 &&
+                       (a.getRank() == 2 || matmul.getTransA() == 0));
+}
+
+/// all values share one element type, and GemmLowering accepts it (a bias of
+/// another precision has no single meaning on the fused op, and an integer
+/// matmul cannot be lowered with a bias)
+inline mlir::LogicalResult
+hasOneGemmElementType(mlir::PatternRewriter &, mlir::PDLResultList &,
+                      llvm::ArrayRef<mlir::PDLValue> args) {
+  if (args.empty())
+    return mlir::failure();
+  mlir::Type first =
+      mlir::getElementTypeOrSelf(args.front().cast<mlir::Value>().getType());
+  if (!isGemmLoweringElementType(first))
+    return mlir::failure();
+  return mlir::success(llvm::all_of(args, [&](const mlir::PDLValue &arg) {
+    return mlir::getElementTypeOrSelf(arg.cast<mlir::Value>().getType()) ==
+           first;
+  }));
 }
 
 /// rms computes an L2 normalization over the trailing axis
@@ -659,6 +729,23 @@ inline mlir::LogicalResult buildInit(mlir::PatternRewriter &rewriter,
   return mlir::success();
 }
 
+/// bias as the rank-1 [N] row hip.matmul takes: unchanged, or [1, ..., 1, N]
+/// collapsed
+inline mlir::LogicalResult toRowBias(mlir::PatternRewriter &rewriter,
+                                     mlir::PDLResultList &results,
+                                     llvm::ArrayRef<mlir::PDLValue> args) {
+  // Guarded by IsRowBias, so the cast holds.
+  mlir::Value bias = args[0].cast<mlir::Value>();
+  auto type = mlir::cast<mlir::RankedTensorType>(bias.getType());
+  if (type.getRank() > 1)
+    bias = mlir::tensor::CollapseShapeOp::create(
+        rewriter, bias.getLoc(), bias,
+        llvm::SmallVector<mlir::ReassociationIndices>{
+            llvm::to_vector(llvm::seq<int64_t>(0, type.getRank()))});
+  results.push_back(bias);
+  return mlir::success();
+}
+
 /// a copy of layout reading dq's quantized input and producing q's result type
 inline mlir::LogicalResult
 createRequantizedLayoutOp(mlir::PatternRewriter &rewriter,
@@ -813,6 +900,13 @@ inline void registerNativeHelpers(mlir::PDLPatternModule &pdlPatterns) {
                                          isHipQdqUnsignedQuantized);
   pdlPatterns.registerConstraintFunction("HasSameHipQdqElementType",
                                          hasSameHipQdqElementType);
+  pdlPatterns.registerConstraintFunction("HasSameShape", hasSameShape);
+  pdlPatterns.registerConstraintFunction("IsRowBias", isRowBias);
+  pdlPatterns.registerConstraintFunction("CanTakeMatmulBias",
+                                         canTakeMatmulBias);
+  pdlPatterns.registerConstraintFunction("HasOneGemmElementType",
+                                         hasOneGemmElementType);
+  pdlPatterns.registerRewriteFunction("ToRowBias", toRowBias);
   pdlPatterns.registerConstraintFunction("IsHipFusableQConvGeometry",
                                          isHipFusableQConvGeometry);
   pdlPatterns.registerConstraintFunction("IsHipPerAxisQuantizedWeight",
@@ -859,6 +953,11 @@ constexpr unsigned kSwigluFusionBenefit = 2;
 constexpr unsigned kGegluFusionBenefit = 2;
 constexpr unsigned kGeluFusionBenefit = 2;
 
+/// The only pattern rooted at `hip.gemm`. The per-channel and packed 4-bit
+/// QGemm patterns it must not pre-empt are excluded by its own check, not by
+/// benefit (they root at `hip.quantize_linear`).
+constexpr unsigned kGemmToMatmulBenefit = 1;
+
 /// Rooted at the last op of the chain: the bias add, else the last multiply or
 /// divide.
 constexpr unsigned kBatchNormFusionBenefit = 2;
@@ -882,6 +981,8 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
   // add c++ patterns here
   populatePatchEmbedConvToGemmPattern(
       patterns, mlir::PatternBenefit(kPatchEmbedConvToGemmBenefit));
+  populateGemmToMatmulPattern(patterns,
+                              mlir::PatternBenefit(kGemmToMatmulBenefit));
   populateMatMulNBitsGroupPattern(
       patterns, mlir::PatternBenefit(kMatMulNBitsGroupBenefit));
   populateSwigluFusionPattern(patterns,

@@ -31,6 +31,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | Swish | Custom HIP kernel; `com.microsoft` QuickGelu is this formula with alpha default 1.702 |
 | ScaledSiLU (`com.microsoft`) | Constant `alpha`: one Swish kernel (alpha 1, `input_scale` = `alpha`), any rank. `scale` tensor input: Mul + Swish, rank <= 4. f16/f32 |
 | GatedAdd (`com.microsoft`) | Decomposed to Mul + Add. f16/f32, rank 1-4 |
+| MatMul + bias Add (`hip.matmul` followed by a row-bias `hip.add`) | Fused by `hip-fusion-transform` into `hip.matmul` with a `bias` operand when A, B, bias and result share one f16/bf16/f32/f64 element type, B is rank 2, and a rank > 2 A has transA = 0. Runs through hipBLASLt (`wrap_gemm`, bias epilogue). ONNX Gemm (f16/f32) with alpha = 1 and no C, or beta = 1 with a row C, becomes the same op; a bf16 or f64 Gemm stays `hip.gemm` until the runtime matmul passes its real dtype (#1479). |
 | Elementwise BatchNormalization (`hip.sub`, `hip.mul`, `hip.mul`, `hip.add`) | Fused by `hip-fusion-transform` into `hip.batch_norm`; the scale and the bias are optional |
 | SwiGLU (`hip.sigmoid` followed by two `hip.mul`) | Fused by `hip-fusion-transform` into one custom HIP kernel when the tensors are identical f16/f32/bf16/f64, each dynamic axis traces to the same runtime extent, and the intermediates have no other value uses |
 | GEGLU (two last-axis halves + exact GELU + Mul) | Fused by `hip-fusion-transform` into one custom HIP kernel. f16/f32; static last axis |
