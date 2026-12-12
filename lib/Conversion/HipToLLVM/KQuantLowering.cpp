@@ -245,6 +245,39 @@ struct SkipRmsNormQ8_1OpLowering
   }
 };
 
+/// The first byte (`offset` on), the budget, the bytes to the source's end
+/// and the competing bytes (0 without them).
+struct PrefetchOpLowering : public ConvertOpToLLVMPattern<PrefetchOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(PrefetchOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto sourceType = cast<MemRefType>(op.getSource().getType());
+    if (!sourceType.hasStaticShape() ||
+        !sourceType.getElementType().isIntOrFloat())
+      return rewriter.notifyMatchFailure(op, "requires a static source");
+    const int64_t total =
+        sourceType.getNumElements() * sourceType.getElementTypeBitWidth() / 8;
+    const int64_t offset = std::min<int64_t>(op.getOffset(), total);
+    Value pointer =
+        extractContiguousMemRefPtr(adaptor.getSource(), rewriter, loc);
+    if (offset > 0)
+      pointer = LLVM::GEPOp::create(rewriter, loc, pointer.getType(),
+                                    rewriter.getI8Type(), pointer,
+                                    ArrayRef<LLVM::GEPArg>{offset});
+    return callWrapper(
+        op, kWrapPrefetch, adaptor.getCtx(), {pointer},
+        {createI64(rewriter, loc, op.getBytes()),
+         createI64(rewriter, loc, total - offset),
+         adaptor.getCompetingBytes() ? adaptor.getCompetingBytes()
+                                     : createI64(rewriter, loc, 0),
+         adaptor.getRows() ? adaptor.getRows() : createI64(rewriter, loc, 1)},
+        rewriter);
+  }
+};
+
 struct KQuantMatmulOpLowering : public ConvertOpToLLVMPattern<KQuantMatmulOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
 
@@ -949,7 +982,8 @@ void populateKQuantLoweringPatterns(const LLVMTypeConverter &converter,
       GatedDeltaNetGgmlPackedOpLowering, QuantizeQ8_1RowScaledOpLowering,
       GgmlDenseMatmulOpLowering, LightningIndexerOpLowering,
       SelectTopKOpLowering, TopKMaskOpLowering, KQuantMatmulQ8_1PartsOpLowering,
-      RmsNormQ8_1OpLowering, TokenMajorGqaOpLowering>(converter);
+      RmsNormQ8_1OpLowering, PrefetchOpLowering, TokenMajorGqaOpLowering>(
+      converter);
 }
 
 } // namespace hip
