@@ -96,7 +96,7 @@ See [test/numeric/README.md](numeric/) for backends, CLI options, and the "Bring
 See [test/genai_accuracy/README.md](genai_accuracy/README.md) for pins, pass criteria, and local runs.
 
 ### Kernel compile-time guards (`test/kernel_guards/`)
-- **GPU-free checks on device-kernel source**: `LdsBarrierArchGate` compiles the `HIPDNN_LDS_BARRIER` gate in `lib/Runtime/Kernels/include/hip_arch_compat.h` for gfx9 to gfx12 and checks the barrier each architecture emits.
+- **GPU-free checks on device-kernel source**: `LdsBarrierArchGate` compiles the `HIPDNN_LDS_BARRIER` gate in `lib/Runtime/Kernels/include/hip_arch_compat.h` for gfx9 to gfx12 and checks the barrier each architecture emits. `WmmaArchGate` compiles the WMMA gates of `hip_arch_compat.h` and `qgemm_kernel.hip` for gfx9, gfx11 and gfx12 and checks the encoding each architecture gets.
 
 The per-op kernel unit tests, which need a GPU, live in [lib/Runtime/Kernels/unit_test/](../lib/Runtime/Kernels/unit_test/README.md).
 

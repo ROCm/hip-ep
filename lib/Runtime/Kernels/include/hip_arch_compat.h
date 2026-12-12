@@ -65,14 +65,21 @@
 #  define HIPDNN_WAVE_SIZE 32
 #endif
 
+/* The gfx12-style encoding wins on gfx12 even when the gfx11 builtin also
+ * reports present: ROCm 7.2's clang (LLVM 22) answers __has_builtin for the
+ * gfx11 builtin on gfx1200/gfx1201 too, which then fails to select ("Cannot
+ * select: intrinsic %llvm.amdgcn.wmma.f32.16x16x16.f16"). Newer clang reports
+ * only the builtin the target implements, which is what gfx1170 relies on. */
 #if defined(__HIP_DEVICE_COMPILE__) &&                                        \
+    __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12) &&        \
+    (defined(__GFX12__) ||                                                    \
+     !__has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_f16_w32))
+#  define HIPDNN_HAS_WMMA 1
+#  define HIPDNN_WMMA_GFX12 1
+#elif defined(__HIP_DEVICE_COMPILE__) &&                                      \
     __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_f16_w32)
 #  define HIPDNN_HAS_WMMA 1
 #  define HIPDNN_WMMA_GFX12 0
-#elif defined(__HIP_DEVICE_COMPILE__) &&                                      \
-    __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12)
-#  define HIPDNN_HAS_WMMA 1
-#  define HIPDNN_WMMA_GFX12 1
 #else
 #  define HIPDNN_HAS_WMMA 0
 #  define HIPDNN_WMMA_GFX12 0
