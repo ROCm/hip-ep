@@ -7616,6 +7616,77 @@ def Hip_SkipRmsNormQ8_1Op : Hip_DpsOp_AutoReify<"skip_rms_norm_q8_1",
   let hasVerifier = 1;
 }
 
+def Hip_RowProgramOp : Hip_DpsOp_AutoReify<"row_program",
+                                           [AttrSizedOperandSegments]> {
+  let summary = "A chain of row-wise operations, one launch";
+  let description = [{
+    Runs `code` (hip_row_program's instructions, 4 i32 each: an opcode, a
+    destination and two operands; hip_custom_kernels.h) on each row of K
+    values: F32 `rows` (each `[..., K]`, the same rows) loaded into
+    `registers` row registers, RMS norms into scalar slots, products and
+    sums with F32 `vectors` (K values, or one), and stores into `outputs` -
+    F32 rows `[..., K]`, or Q8_1 rows `[..., (K / 32) * 36]` (`ui8`). A
+    sandwich norm's chain of norms, adds and scales and the next norm's
+    quantization, which `convert-ggml-to-hip` gathers from the ops that
+    compute them.
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Variadic<Hip_TensorOrMemRef>:$rows,
+    Variadic<Hip_TensorOrMemRef>:$vectors,
+    Variadic<Hip_TensorOrMemRef>:$outputs,
+    I64Attr:$K,
+    I64Attr:$registers,
+    DenseI32ArrayAttr:$code
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $rows `:` type($rows) `)`
+    (`vectors` `(` $vectors^ `:` type($vectors) `)`)?
+    `outs` `(` $outputs `:` type($outputs) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
+def Hip_PrefetchOp : Hip_Op<"prefetch",
+    [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,
+     AttrSizedOperandSegments]> {
+  let summary = "A buffer's bytes read into the last-level cache, aside";
+  let description = [{
+    Reads `bytes` bytes of `source` from byte `offset` (at most to its end)
+    on a side stream, after the work before it and with nothing waiting on
+    it: a projection's weights brought into the last-level cache while the
+    work before the projection leaves the memory idle. `competing_bytes`,
+    when given, is what that work streams itself (an attention's cache):
+    more than the cache holds and the prefetch is dropped, as the stream
+    would evict it. `rows`, when given, is the projection's activation rows:
+    more than a decode step's few and the prefetch is dropped (a prompt's
+    work in between is not latency-bound). A ggml graph's decode step's
+    (`hip-ggml-weight-prefetch`);
+    memref form only. Its effects keep it in place: it reads `source` and
+    writes nothing a result shows.
+
+    Example:
+    ```mlir
+    hip.prefetch(%ctx) %w : memref<9437184xui8, 1>
+        competing(%kv) {bytes = 4194304 : i64}
+    ```
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    AnyMemRef:$source,
+    Optional<I64>:$competing_bytes,
+    Optional<I64>:$rows,
+    I64Attr:$bytes,
+    DefaultValuedAttr<I64Attr, "0">:$offset
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` $source `:` type($source)
+    (`competing` `(` $competing_bytes^ `)`)? (`rows` `(` $rows^ `)`)?
+    attr-dict
+  }];
+}
+
 def Hip_KQuantMatmulOp : Hip_DpsOp_AutoReifyInfer<"kquant_matmul"> {
   let summary = "Matrix multiplication by packed weights";
   let description = [{

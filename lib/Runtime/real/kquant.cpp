@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <initializer_list>
 #include <limits>
 
@@ -339,6 +340,46 @@ int wrap_skip_rms_norm_q8_1(
                                   quantizedActivation, layout.rowCount, K,
                                   epsilon, normalized, skipGamma, skipEpsilon);
   }());
+}
+
+int wrap_prefetch(RuntimeState *state, const void *data, int64_t bytes,
+                  int64_t limit, int64_t competing_bytes, int64_t rows) {
+  // HIPDNN_EP_PREFETCH_SCALE scales every budget (0: no prefetches).
+  static const double scale = [] {
+    const char *value = std::getenv("HIPDNN_EP_PREFETCH_SCALE");
+    return value ? std::atof(value) : 1.0;
+  }();
+  // Attention streaming more than the last-level cache holds would evict
+  // what this reads before the projection reads it.
+  constexpr int64_t kMaxCompetingBytes = int64_t{16} << 20;
+  // A prompt's work in between keeps the device busy.
+  constexpr int64_t kMaxRows = 4;
+  if (!state || !data || scale <= 0.0 || bytes <= 0 ||
+      competing_bytes > kMaxCompetingBytes || rows > kMaxRows)
+    return 0;
+  const int64_t scaled = std::min<int64_t>(
+      limit, static_cast<int64_t>(static_cast<double>(bytes) * scale));
+  // A prefetch only speeds what follows: its failure is not the run's.
+  (void)hipdnn_ep_state_prefetch(state, data, static_cast<size_t>(scaled));
+  return 0;
+}
+
+int wrap_row_program(RuntimeState *state, const float *const *rows,
+                     const float *const *vectors, void *const *outputs,
+                     const int32_t *code, int64_t row_inputs,
+                     int64_t vector_count, int64_t output_count,
+                     int64_t instructions, int64_t registers,
+                     int64_t rows_count, int64_t K) {
+  void *stream = state ? hipdnn_ep_state_get_stream(state) : nullptr;
+  return flagFailure(
+      state, !stream ? -1
+                     : hip_row_program(stream, rows,
+                                       static_cast<int>(row_inputs), vectors,
+                                       static_cast<int>(vector_count), outputs,
+                                       static_cast<int>(output_count), code,
+                                       static_cast<int>(instructions),
+                                       static_cast<int>(registers), rows_count,
+                                       K));
 }
 
 namespace {

@@ -12,6 +12,7 @@ namespace mlir {
 namespace hip {
 
 #define GEN_PASS_DECL_CONVERTGGMLTOHIPPASS
+#define GEN_PASS_DECL_HIPGGMLWEIGHTPREFETCHPASS
 #include "hip/Conversion/GgmlToHip/Passes.h.inc"
 
 #define GEN_PASS_REGISTRATION

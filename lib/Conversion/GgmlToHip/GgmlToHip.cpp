@@ -572,6 +572,7 @@ struct ConvertGgmlToHipPass
       signalPassFailure();
       return;
     }
+    fuseHipRowPrograms(module);
     // Extents read from what the fusions left dead, read from where they come
     // from (a destination-style op's init, a reshape's shape) instead, so that
     // nothing keeps those ops and they go.

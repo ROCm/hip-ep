@@ -544,6 +544,10 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->qsigmoid_scratch_size = 0;
   state->q8_block_counters = nullptr;
   state->q8_block_counters_size = 0;
+  state->prefetch_stream = nullptr;
+  for (hipEvent_t &event : state->prefetch_events)
+    event = nullptr;
+  state->prefetch_event_next = 0;
   state->matmul_dp4a_scratch = nullptr;
   state->matmul_dp4a_scratch_size = 0;
   state->matmul_group_scratch = nullptr;
@@ -1168,6 +1172,17 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
   if (state->q8_block_counters) {
     HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->q8_block_counters));
   }
+
+#if defined(HIPDNN_EP_REAL_RUNTIME)
+  if (state->prefetch_stream) {
+    HIP_CLEANUP(hipStreamSynchronize(state->prefetch_stream));
+    for (hipEvent_t &event : state->prefetch_events)
+      if (event)
+        HIP_CLEANUP(hipEventDestroy(event));
+    HIP_CLEANUP(hipStreamDestroy(state->prefetch_stream));
+    state->prefetch_stream = nullptr;
+  }
+#endif
 
   // Free the W4A8 dp4a matmul_nbits scratch (if allocated).
   if (state->matmul_dp4a_scratch) {
@@ -2175,6 +2190,47 @@ int hipdnn_ep_state_ensure_qsigmoid_scratch(RuntimeState *state,
   }
   state->qsigmoid_scratch_size = alloc_size;
   return 0;
+}
+
+int hipdnn_ep_state_prefetch(RuntimeState *state, const void *data,
+                             size_t bytes) {
+#if !defined(HIPDNN_EP_REAL_RUNTIME)
+  (void)state, (void)data, (void)bytes;
+  return 0;
+#else
+  if (!state || !state->stream || !data || bytes == 0)
+    return 0;
+  if (!state->prefetch_stream) {
+    if (hipStreamCreateWithFlags(&state->prefetch_stream,
+                                 hipStreamNonBlocking) != hipSuccess) {
+      state->prefetch_stream = nullptr;
+      return -1;
+    }
+    for (hipEvent_t &event : state->prefetch_events)
+      if (hipEventCreateWithFlags(&event, hipEventDisableTiming) != hipSuccess)
+        return -1;
+  }
+  // After everything before it on the state's stream; nothing waits on it.
+  hipEvent_t event = state->prefetch_events[state->prefetch_event_next];
+  state->prefetch_event_next =
+      (state->prefetch_event_next + 1) %
+      static_cast<int>(std::size(state->prefetch_events));
+  if (hipEventRecord(event, state->stream) != hipSuccess ||
+      hipStreamWaitEvent(state->prefetch_stream, event, 0) != hipSuccess)
+    return -1;
+  // A workgroup a compute unit (an arbitrary count if the device's is not
+  // known: the prefetch reads the same bytes either way).
+  constexpr int kDefaultWorkgroups = 40;
+  static const int workgroups = [] {
+    hipDeviceProp_t props;
+    int device = 0;
+    return hipGetDevice(&device) == hipSuccess &&
+                   hipGetDeviceProperties(&props, device) == hipSuccess
+               ? props.multiProcessorCount
+               : kDefaultWorkgroups;
+  }();
+  return hip_prefetch_bytes(state->prefetch_stream, data, bytes, workgroups);
+#endif
 }
 
 unsigned *hipdnn_ep_state_get_q8_block_counters(RuntimeState *state,

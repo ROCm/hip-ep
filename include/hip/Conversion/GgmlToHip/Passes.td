@@ -33,4 +33,22 @@ def ConvertGgmlToHipPass
   ];
 }
 
+def HipGgmlWeightPrefetchPass
+    : Pass<"hip-ggml-weight-prefetch", "mlir::func::FuncOp"> {
+  let summary = "Read projections' weights ahead while the memory idles";
+  let description = [{
+    On a ggml graph's bufferized HIP IR: after each op that streams memory (a
+    projection, routed or not), reads the leading weights of the next dense
+    projection into the last-level cache on a side stream (`hip.prefetch`),
+    as many as the latency-bound kernels in between should take to run; an
+    attention in between passes the bytes it streams, so that a long cache
+    drops the prefetch.
+  }];
+  let dependentDialects = [
+    "::mlir::arith::ArithDialect",
+    "::mlir::memref::MemRefDialect",
+    "::mlir::hip::HipDialect"
+  ];
+}
+
 #endif // HIP_CONVERSION_GGMLTOHIP_PASSES_TD

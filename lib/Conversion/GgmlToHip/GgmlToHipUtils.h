@@ -695,6 +695,9 @@ void populateHipSharedExpertFoldPatterns(RewritePatternSet &patterns);
 /// Identity transposes (CONT's copies) of values a HIP operation made
 /// dense: the values themselves.
 void populateHipCopyFoldingPatterns(RewritePatternSet &patterns);
+/// The row-wise chains between projections (RMS norms, products by vectors,
+/// sums of rows, quantizations) as hip.row_program launches.
+void fuseHipRowPrograms(ModuleOp module);
 /// One quantization of rows that several quantize, reshaped or not.
 void populateHipShareQuantizedRowsPatterns(RewritePatternSet &patterns);
 void populateHipKQuantSwiGluFusionPatterns(RewritePatternSet &patterns);
