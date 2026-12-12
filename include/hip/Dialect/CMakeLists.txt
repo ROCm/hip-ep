@@ -3,10 +3,7 @@
 # ** Licensed under the MIT License.
 ##
 
-add_subdirectory(IR)
-add_subdirectory(Transforms)
-add_subdirectory(Hipsr)
-add_subdirectory(Onnx)
+add_subdirectory(Hip)
 if(HIPDNN_EP_BUILD_GGML)
   add_subdirectory(Ggml)
 endif()

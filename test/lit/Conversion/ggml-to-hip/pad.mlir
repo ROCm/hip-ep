@@ -40,6 +40,44 @@ func.func @pad_both_sides(%input: tensor<1x1x2x2xf32, #input>)
 
 // -----
 
+// Any element type: the zeros are of the input's, and hip.expand copies them.
+
+#half = #ggml.layout<ne = [6, 3, 1, 1], nb = [2, 12, 36, 36], offset = 0>
+#half_padded = #ggml.layout<ne = [6, 4, 1, 1], nb = [2, 12, 48, 48], offset = 0>
+
+// CHECK-LABEL: func.func @pad_f16(
+// CHECK: %[[ZERO:.*]] = hip.constant {value = dense<0.000000e+00> : tensor<1x1x1x1xf16>}
+// CHECK: hip.expand
+// CHECK-SAME: ins(%[[ZERO]],
+// CHECK-SAME: outs(%{{.*}} : tensor<1x1x4x6xf16>)
+// CHECK: tensor.insert_slice %{{.*}} into %{{.*}}[0, 0, 0, 0] [1, 1, 3, 6] [1, 1, 1, 1]
+func.func @pad_f16(%input: tensor<1x1x3x6xf16, #half>)
+    -> tensor<1x1x4x6xf16, #half_padded> {
+  %padded = ggml.pad %input {padding = [0, 0, 0, 1, 0, 0, 0, 0]}
+    : (tensor<1x1x3x6xf16, #half>) -> tensor<1x1x4x6xf16, #half_padded>
+  return %padded : tensor<1x1x4x6xf16, #half_padded>
+}
+
+// -----
+
+#ids = #ggml.layout<ne = [2, 2, 1, 1], nb = [4, 8, 16, 16], offset = 0>
+#ids_padded = #ggml.layout<ne = [3, 2, 1, 1], nb = [4, 12, 24, 24], offset = 0>
+
+// CHECK-LABEL: func.func @pad_i32(
+// CHECK: %[[ZERO:.*]] = hip.constant {value = dense<0> : tensor<1x1x1x1xi32>}
+// CHECK: hip.expand
+// CHECK-SAME: ins(%[[ZERO]],
+// CHECK-SAME: outs(%{{.*}} : tensor<1x1x2x3xi32>)
+// CHECK: tensor.insert_slice %{{.*}} into %{{.*}}[0, 0, 0, 1] [1, 1, 2, 2] [1, 1, 1, 1]
+func.func @pad_i32(%input: tensor<1x1x2x2xi32, #ids>)
+    -> tensor<1x1x2x3xi32, #ids_padded> {
+  %padded = ggml.pad %input {padding = [1, 0, 0, 0, 0, 0, 0, 0]}
+    : (tensor<1x1x2x2xi32, #ids>) -> tensor<1x1x2x3xi32, #ids_padded>
+  return %padded : tensor<1x1x2x3xi32, #ids_padded>
+}
+
+// -----
+
 // As many rows as the step has, and one more.
 
 #logits = #ggml.layout<ne = [6, 1*s0, 1, 1], nb = [4, 24, 24*s0, 24*s0], offset = 0>
