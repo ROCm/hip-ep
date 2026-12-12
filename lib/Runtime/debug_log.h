@@ -132,6 +132,34 @@ inline int hipdnn_ep_matmul_gemv_max_m() {
   return m;
 }
 
+// Run a MatMul whose batches are single rows against one shared weight
+// ([batch, 1, K] @ [K, N]) as one dense [batch, K] @ [K, N] GEMM instead of a
+// batch of one-row GEMMs (see wrap_hipblasLtMatmul). Default on;
+// HIPDNN_EP_MATMUL_FOLD_BATCH_ROWS=0 keeps the batched call, which is the A/B
+// control.
+inline bool hipdnn_ep_matmul_fold_batch_rows_enabled() {
+  static const bool enabled =
+      hipdnn_ep::env_enabled_default_on("HIPDNN_EP_MATMUL_FOLD_BATCH_ROWS");
+  return enabled;
+}
+
+// Largest ratio between a Gemm's M and the M an algo was benchmarked at for
+// which wrap_gemm takes that algo over instead of benchmarking again (same N,
+// K, transposes, type and bias epilogue; see reuseFamilyAlgo in gemm.cpp).
+// HIPDNN_EP_GEMM_FAMILY_REUSE_MAX_RATIO=1 benchmarks every M, which is the A/B
+// control. Clamped to [1, 64].
+inline int hipdnn_ep_gemm_family_reuse_max_ratio() {
+  static const int ratio = [] {
+    const std::string v =
+        hipdnn_ep::env_string("HIPDNN_EP_GEMM_FAMILY_REUSE_MAX_RATIO");
+    if (v.empty())
+      return 4;
+    const int parsed = atoi(v.c_str());
+    return parsed < 1 ? 1 : (parsed > 64 ? 64 : parsed);
+  }();
+  return ratio;
+}
+
 inline bool hipdnn_ep_perf_enabled() {
   // PERF intentionally does NOT inherit from HIPDNN_EP_DEBUG: enabling PERF
   // forces a hipStreamSynchronize on every inference (so hipEventElapsedTime

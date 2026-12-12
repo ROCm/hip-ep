@@ -3,8 +3,7 @@
  * Licensed under the MIT License.
  */
 
-//===- ProjectionMerging.cpp - Projections of one input, one launch -*- C++
-//-*-===//
+//===- ProjectionMerging.cpp - Projections of one input, one launch -------===//
 //
 // A layer projects one input several times - query, key and value, or the
 // parts of a fused projection's weight (row ranges) - each a

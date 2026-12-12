@@ -20,8 +20,8 @@
 #include "hip/Dialect/Ggml/IR/GgmlProvenance.h"
 #include "hip/Dialect/Ggml/IR/GgmlShapeExpr.h"
 #include "hip/Dialect/Ggml/IR/GgmlSymbols.h"
-#include "hip/Dialect/IR/HipDialect.h"
-#include "hip/Dialect/IR/HipKQuant.h"
+#include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/IR/HipKQuant.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -710,10 +710,10 @@ void populateGgmlComputeConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlMatmulConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlRecurrentConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlHyperConnectionConversionPatterns(RewritePatternSet &patterns);
-void populateGgmlSparseAttentionConversionPatterns(RewritePatternSet &patterns);
 /// A hyper-connection's post mix and the next mix's normalization in one
 /// (hip.hyper_connection_post_mix_norm).
 void populateGgmlHyperConnectionFusionPatterns(RewritePatternSet &patterns);
+void populateGgmlSparseAttentionConversionPatterns(RewritePatternSet &patterns);
 
 /// A rank-1 i64 shape tensor of `dimensions`, static or not.
 inline Value shapeTensor(PatternRewriter &rewriter, Location loc,

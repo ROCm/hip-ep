@@ -7,7 +7,6 @@
 #define HIP_COMPILER_COMPILER_DRIVER_H
 
 #include "compilation_options_generated.h"
-#include "hip/Conversion/OnnxToHipDNN/Passes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "llvm/ADT/StringRef.h"
 #include <memory>
@@ -51,17 +50,6 @@ public:
   /// When set, onnx.Constant data is written to "constants.bin" via fs
   /// instead of being embedded in the DLL. Must be called before compile().
   void setFileSystem(morphizen::FileSystem *fs) { fileSystem_ = fs; }
-
-  /// Set hipDNN handle for graph compilation support.
-  /// When set, the ConvertOnnxToHipDNN pass is inserted into the pipeline
-  /// to compile supported ONNX ops into hipDNN graphs. Must be called
-  /// before compile().
-  void setHipdnnHandle(void *handle) { hipdnnHandle_ = handle; }
-
-  /// Retrieve compiled hipDNN graphs after compile() returns.
-  /// The returned map contains graphs compiled by the ConvertOnnxToHipDNN
-  /// pass. Caller should store them in a registry for runtime execution.
-  mlir::hip::CompiledGraphMap getCompiledGraphs() { return compiledGraphs_; }
 
   /// Compile MLIR string to output file.
   bool compile(llvm::StringRef input_mlir, const std::string &output_path,
@@ -116,8 +104,8 @@ private:
   /// variable plus libraries contributed by statically-linked plugins.
   /// Plugin contributions are appended after the in-tree libraries
   /// so command-line link order keeps in-tree symbols winning.
-  /// Covers the per-arch custom-kernels import lib and the hipDNN graph
-  /// runtime as well as the core THEROCK_DIST libraries.
+  /// Covers the per-arch custom-kernels import lib as well as the core
+  /// THEROCK_DIST libraries.
   void discoverLibraries(std::vector<std::string> &libraries,
                          std::vector<std::string> &library_paths);
 
@@ -132,8 +120,6 @@ private:
   void cleanupIntermediates(const std::string &basePath);
 
   morphizen::FileSystem *fileSystem_ = nullptr;
-  void *hipdnnHandle_ = nullptr;
-  mlir::hip::CompiledGraphMap compiledGraphs_;
 };
 
 } // namespace hip::compiler
