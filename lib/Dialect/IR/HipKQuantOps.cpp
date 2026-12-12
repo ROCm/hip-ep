@@ -836,10 +836,20 @@ LogicalResult TokenMajorGqaOp::verify() {
   if (ShapedType::isDynamic(valueShape[3]) ||
       ShapedType::isDynamic(valueDimension) || valueShape[3] < valueDimension)
     return emitOpError("requires the output's D to be at most value_cache's");
-  if (!isTokenMajorGqaDimensions(queryShape[3], valueDimension))
-    return emitOpError("requires D to be 40, 64, 72, 80, 96, 112, 128, 256 or "
-                       "512 and the output's alike, or D 320 and the "
-                       "output's 256");
+  if (!isTokenMajorGqaDimensions(queryShape[3], valueDimension)) {
+    InFlightDiagnostic diagnostic = emitOpError(
+        "requires D and the output's D to be a pair the kernel has, one of");
+#define HIP_TOKEN_MAJOR_GQA_WIDTHS_PRINT(KEY, VALUE, GROUP)                    \
+  diagnostic << " " #KEY "/" #VALUE;
+    HIP_TOKEN_MAJOR_GQA_WIDTHS(HIP_TOKEN_MAJOR_GQA_WIDTHS_PRINT)
+#undef HIP_TOKEN_MAJOR_GQA_WIDTHS_PRINT
+    return diagnostic;
+  }
+  if (!ShapedType::isDynamic(cacheCapacity) &&
+      !isTokenMajorGqaCapacity(queryShape[3], cacheCapacity))
+    return emitOpError("requires a cache of whole ")
+           << HIP_TOKEN_MAJOR_GQA_KEY_TILE << "-row tiles for " << queryShape[3]
+           << "-wide keys";
   if (queryShape[2] % keyShape[2] != 0)
     return emitOpError("requires query H to be a multiple of the caches' G");
   if (ShapedType::isDynamic(maskShape[0]) ||
