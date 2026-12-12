@@ -17,6 +17,10 @@
 // RUN: hip-mlir-opt %t/flash-latent.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FLASH-LATENT
 // RUN: not hip-mlir-opt %t/flash-wide-ungrouped.mlir --hip-add-context-arg --convert-ggml-to-hip 2>&1 | FileCheck %s --check-prefix=FLASH-WIDE-UNGROUPED
 // RUN: hip-mlir-opt %t/flash-cache-update.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FLASH-UPDATE
+// RUN: hip-mlir-opt %t/rope-set-rows.mlir --hip-add-context-arg --convert-ggml-to-hip --canonicalize | FileCheck %s --check-prefix=ROPE-SET-ROWS
+// RUN: hip-mlir-opt %t/head-norm-rope.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=HEAD-NORM-ROPE
+// RUN: hip-mlir-opt %t/norm-set-rows.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=NORM-SET-ROWS
+// RUN: hip-mlir-opt %t/flash-query-scale.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FLASH-SCALE
 
 // ADD-RMS-LABEL: func.func @add_rms_q8(
 // ADD-RMS: %[[FUSED:.*]]:2 = hip.skip_rms_norm_q8_1
@@ -342,7 +346,7 @@ func.func @qkv(
 // destination rows: llama.cpp reuses freed cells, so the rows a step writes
 // do not bound the rows its queries see. The mask does.
 // FLASH-UPDATE-LABEL: func.func @flash_cache_update(
-// FLASH-UPDATE: hip.scatter_nd
+// FLASH-UPDATE: hip.set_rows
 // FLASH-UPDATE: hip.token_major_gqa
 // FLASH-UPDATE-NOT: rows(
 // FLASH-UPDATE-SAME: outs(
@@ -560,4 +564,130 @@ func.func @scaled_slices(%ctx: !hip.context, %q8: tensor<1x1x4x288xui8>,
   %inject = tensor.extract_slice %p[0, 0, 0, 32] [1, 1, 4, 4] [1, 1, 1, 1]
     : tensor<1x1x4x36xf32> to tensor<1x1x4x4xf32>
   return %lo, %inject : tensor<1x1x4x32xf32>, tensor<1x1x4x4xf32>
+}
+
+// Keys rotated, then written into their cache: the write rotates them, by
+// the rotation's angles, and no rotation of its own is left.
+// ROPE-SET-ROWS-LABEL: func.func @rope_set_rows(
+// ROPE-SET-ROWS-NOT: hip.rope
+// ROPE-SET-ROWS: hip.set_rows
+// ROPE-SET-ROWS-SAME: tensor<2x8xf32>, tensor<2xi64>, tensor<16x8xf16>
+// ROPE-SET-ROWS-SAME: cos(
+// ROPE-SET-ROWS-SAME: sin(
+// ROPE-SET-ROWS-SAME: rope_heads = 2 : i64, rotary_dim = 4 : i64
+// ROPE-SET-ROWS-NOT: hip.rope
+// ROPE-SET-ROWS-NOT: ggml.
+
+//--- rope-set-rows.mlir
+func.func @rope_set_rows(
+    %key: tensor<1x2x2x4xf32> {ggml.contiguous = true},
+    %positions: tensor<1x1x1x2xi32>,
+    %indices: tensor<1x1x1x2xi64> {ggml.contiguous = true},
+    %cache: tensor<1x1x16x8xf16> {ggml.contiguous = true}
+  ) -> tensor<1x1x16x8xf16> {
+  %rotated = "ggml.rope"(%key, %positions) <{
+    attention_factor = 1.0 : f32, beta_fast = 32.0 : f32,
+    beta_slow = 1.0 : f32, dimensions = 4 : i64,
+    extension_factor = 0.0 : f32, frequency_base = 10000.0 : f32,
+    frequency_scale = 1.0 : f32, mode = #ggml.rope_mode<neox>,
+    original_context = 8 : i64
+  }> {ggml.contiguous = true} : (tensor<1x2x2x4xf32>, tensor<1x1x1x2xi32>)
+    -> tensor<1x2x2x4xf32>
+  %rows = "ggml.reshape"(%rotated) {
+    ggml.contiguous = true, ggml.nb = [4, 32, 64, 64],
+    ggml.ne = [8, 2, 1, 1]
+  } : (tensor<1x2x2x4xf32>) -> tensor<1x1x2x8xf32>
+  %updated = "ggml.set_rows"(%rows, %indices, %cache) {
+    ggml.contiguous = true
+  } : (tensor<1x1x2x8xf32>, tensor<1x1x1x2xi64>, tensor<1x1x16x8xf16>)
+      -> tensor<1x1x16x8xf16>
+  return %updated : tensor<1x1x16x8xf16>
+}
+
+// A query's heads RMS-normalized by a weight, then rotated: one pass, the
+// norm's weight and epsilon the pass's.
+// HEAD-NORM-ROPE-LABEL: func.func @head_norm_rope(
+// HEAD-NORM-ROPE-NOT: hip.rms_norm
+// HEAD-NORM-ROPE-NOT: hip.rope
+// HEAD-NORM-ROPE: hip.head_norm_rope
+// HEAD-NORM-ROPE-SAME: tensor<3x16xf32>
+// HEAD-NORM-ROPE-SAME: norm(%{{.*}} : tensor<8xf32>)
+// HEAD-NORM-ROPE-SAME: epsilon = 9.99999997E-7 : f32, rope_heads = 2 : i64, rotary_dim = 8 : i64
+// HEAD-NORM-ROPE-NOT: hip.rms_norm
+
+//--- head-norm-rope.mlir
+func.func @head_norm_rope(%q: tensor<1x1x3x16xf32> {ggml.contiguous = true},
+                          %w: tensor<1x1x1x8xf32> {ggml.contiguous = true},
+                          %positions: tensor<1x1x1x3xi32>)
+    -> tensor<1x3x2x8xf32> {
+  %heads = "ggml.reshape"(%q) {ggml.contiguous = true, ggml.nb = [4, 32, 64, 192], ggml.ne = [8, 2, 3, 1]} : (tensor<1x1x3x16xf32>) -> tensor<1x3x2x8xf32>
+  %n = "ggml.rms_norm"(%heads) <{epsilon = 1.0e-6 : f32}> {ggml.contiguous = true} : (tensor<1x3x2x8xf32>) -> tensor<1x3x2x8xf32>
+  %m = "ggml.mul"(%n, %w) {ggml.contiguous = true} : (tensor<1x3x2x8xf32>, tensor<1x1x1x8xf32>) -> tensor<1x3x2x8xf32>
+  %r = "ggml.rope"(%m, %positions) <{
+    attention_factor = 1.0 : f32, beta_fast = 32.0 : f32,
+    beta_slow = 1.0 : f32, dimensions = 8 : i64,
+    extension_factor = 0.0 : f32, frequency_base = 10000.0 : f32,
+    frequency_scale = 1.0 : f32, mode = #ggml.rope_mode<neox>,
+    original_context = 8 : i64
+  }> {ggml.contiguous = true} : (tensor<1x3x2x8xf32>, tensor<1x1x1x3xi32>) -> tensor<1x3x2x8xf32>
+  return %r : tensor<1x3x2x8xf32>
+}
+
+// Keys' heads normalized (a rotation-free key, or a value): the cache's
+// write normalizes them.
+// NORM-SET-ROWS-LABEL: func.func @norm_set_rows(
+// NORM-SET-ROWS-NOT: hip.rms_norm
+// NORM-SET-ROWS: hip.set_rows
+// NORM-SET-ROWS-SAME: tensor<3x16xf32>, tensor<3xi64>, tensor<8x16xf16>
+// NORM-SET-ROWS-SAME: norm(%{{.*}} : tensor<8xf32>)
+// NORM-SET-ROWS-NOT: cos(
+// NORM-SET-ROWS-NOT: hip.rms_norm
+
+//--- norm-set-rows.mlir
+func.func @norm_set_rows(%k: tensor<1x1x3x16xf32> {ggml.contiguous = true},
+                         %w: tensor<1x1x1x8xf32> {ggml.contiguous = true},
+                         %indices: tensor<1x1x1x3xi64> {ggml.contiguous = true},
+                         %cache: tensor<1x1x8x16xf16> {ggml.contiguous = true})
+    -> tensor<1x1x8x16xf16> {
+  %heads = "ggml.reshape"(%k) {ggml.contiguous = true, ggml.nb = [4, 32, 64, 192], ggml.ne = [8, 2, 3, 1]} : (tensor<1x1x3x16xf32>) -> tensor<1x3x2x8xf32>
+  %n = "ggml.rms_norm"(%heads) <{epsilon = 1.0e-6 : f32}> {ggml.contiguous = true} : (tensor<1x3x2x8xf32>) -> tensor<1x3x2x8xf32>
+  %m = "ggml.mul"(%n, %w) {ggml.contiguous = true} : (tensor<1x3x2x8xf32>, tensor<1x1x1x8xf32>) -> tensor<1x3x2x8xf32>
+  %rows = "ggml.reshape"(%m) {ggml.contiguous = true, ggml.nb = [4, 64, 192, 192], ggml.ne = [16, 3, 1, 1]} : (tensor<1x3x2x8xf32>) -> tensor<1x1x3x16xf32>
+  %updated = "ggml.set_rows"(%rows, %indices, %cache) {ggml.contiguous = true} : (tensor<1x1x3x16xf32>, tensor<1x1x1x3xi64>, tensor<1x1x8x16xf16>) -> tensor<1x1x8x16xf16>
+  return %updated : tensor<1x1x8x16xf16>
+}
+
+// A query scaled by a constant before attention: the attention's scale
+// takes the constant.
+// FLASH-SCALE-LABEL: func.func @flash_query_scale(
+// FLASH-SCALE-NOT: hip.mul
+// FLASH-SCALE: hip.token_major_gqa
+// FLASH-SCALE-SAME: scale = 6.250000e-02 : f32
+
+//--- flash-query-scale.mlir
+func.func @flash_query_scale(
+    %query: tensor<1x3x4x64xf32> {ggml.contiguous = true},
+    %key: tensor<1x16x2x64xf16> {ggml.contiguous = true},
+    %value: tensor<1x16x2x64xf16> {ggml.contiguous = true},
+    %mask: tensor<1x1x3x16xf16>) -> tensor<1x3x4x64xf32> {
+  %scaled = "ggml.scale"(%query) {ggml.contiguous = true, scale = 0.5 : f32, bias = 0.0 : f32} : (tensor<1x3x4x64xf32>) -> tensor<1x3x4x64xf32>
+  %query_h = "ggml.permute"(%scaled) <{axes = [0, 2, 1, 3]}> {
+    ggml.contiguous = false
+  } : (tensor<1x3x4x64xf32>) -> tensor<1x4x3x64xf32>
+  %key_h = "ggml.permute"(%key) <{axes = [0, 2, 1, 3]}> {
+    ggml.contiguous = false
+  } : (tensor<1x16x2x64xf16>) -> tensor<1x2x16x64xf16>
+  %value_h = "ggml.permute"(%value) <{axes = [0, 2, 1, 3]}> {
+    ggml.contiguous = false
+  } : (tensor<1x16x2x64xf16>) -> tensor<1x2x16x64xf16>
+  %result = "ggml.flash_attention_ext"(%query_h, %key_h, %value_h, %mask) <{
+    operandSegmentSizes = array<i32: 1, 1, 1, 1, 0>,
+    scale = 0.125 : f32, max_bias = 0.0 : f32,
+    logit_softcap = 0.0 : f32,
+    precision = #ggml.compute_precision<f32>
+  }> {ggml.contiguous = true} :
+    (tensor<1x4x3x64xf32>, tensor<1x2x16x64xf16>,
+     tensor<1x2x16x64xf16>, tensor<1x1x3x16xf16>)
+      -> tensor<1x3x4x64xf32>
+  return %result : tensor<1x3x4x64xf32>
 }
