@@ -94,7 +94,7 @@ def _conv_integer(
     return make_model_from_nodes([node], inputs, [y_info], initializers=inits, opset=13)
 
 
-def _conv_reference_f32(x, w, x_zp, w_zp, *, strides, pads):
+def _conv_reference_f32(x, w, x_zp, w_zp, *, strides, pads, group=1):
     """The ConvInteger as an f32 Conv for references the CPU EP lacks.
 
     ORT's CPU ConvInteger rejects a per-channel w_zero_point. Every partial
@@ -117,6 +117,7 @@ def _conv_reference_f32(x, w, x_zp, w_zp, *, strides, pads):
             kernel_shape=list(w.shape[2:]),
             strides=strides,
             pads=pads,
+            group=group,
         ),
         helper.make_node("Cast", ["yf"], ["y"], to=TensorProto.INT32),
     ]
@@ -298,6 +299,137 @@ class TestConvIntegerRocMlir:
         compare_outputs(actual, expected, atol=0, rtol=0)
 
 
+def _extremes(rng, shape, dtype):
+    """Values at the top of the type's range, so accumulations run large.
+
+    An unsigned type also gets 0 and 1. A signed type stays positive: values at
+    both ends would cancel, and the sums would stay small enough for f32.
+    """
+    info = np.iinfo(dtype)
+    pool = [info.max - 1, info.max]
+    if info.min == 0:
+        pool += [0, 1]
+    pool = np.array(pool, dtype=dtype)
+    return pool[rng.integers(0, len(pool), shape)]
+
+
+class TestConvIntegerCoverage:
+    """Shapes the first cases do not reach: grouped, rank-3, and long sums.
+
+    Each runs the quantized lowering with both zero points away from the
+    rebase offset, so all four products are needed, and is compared exactly.
+    """
+
+    @pytest.mark.parametrize(
+        "group,channels",
+        [(2, 8), (4, 8), (8, 8)],
+        ids=["group2", "group4", "depthwise"],
+    )
+    def test_grouped_scalar_zero_points(
+        self, model_runner, rocmlir_ir, group, channels
+    ):
+        # Each group reads its own slice of x and w, so a correction built from
+        # the whole weight (or a wrong group count on it) shows up here.
+        rng = np.random.default_rng(20 + group)
+        x = _random(rng, (2, channels, 7, 7), np.uint8)
+        w = _random(rng, (16, channels // group, 3, 3), np.int8)
+        model = _conv_integer(
+            x,
+            w,
+            x_zp=np.uint8(93),
+            w_zp=np.int8(-9),
+            strides=[1, 1],
+            pads=[1, 1, 1, 1],
+            group=group,
+        )
+        actual, expected = model_runner.run_sample(model, [x])
+        rocmlir_ir.assert_quantized("hip.quant_conv", _CONV_PRODUCTS, "hip.conv")
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    @pytest.mark.parametrize("group", [2, 8], ids=["group2", "depthwise"])
+    def test_grouped_per_channel_weight_zero_point(
+        self, model_runner, rocmlir_ir, group
+    ):
+        # A per-output-channel zero point lines up with the group that owns
+        # the channel, not with channel 0 of every group.
+        rng = np.random.default_rng(30 + group)
+        x = _random(rng, (1, 8, 6, 6), np.uint8)
+        w = _random(rng, (16, 8 // group, 3, 3), np.uint8)
+        w_zp = _random(rng, (16,), np.uint8)
+        x_zp = np.uint8(77)
+        window = {"strides": [1, 1], "pads": [1, 1, 1, 1], "group": group}
+        model = _conv_integer(x, w, x_zp=x_zp, w_zp=w_zp, **window)
+        reference = _conv_reference_f32(x, w, x_zp, w_zp, **window)
+        actual, expected = model_runner.run_sample(
+            model, [x], reference="cpu", reference_model=reference
+        )
+        rocmlir_ir.assert_quantized("hip.quant_conv", _CONV_PRODUCTS, "hip.conv")
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    def test_rank3_runtime_zero_point_padded_strided(self, model_runner, rocmlir_ir):
+        # The rank-3 counterpart of the runtime-zero-point case: a graph-input
+        # x zero point, asymmetric pads, stride 2, mixed types. The 1D
+        # lowering widens everything to rank 4 and must undo it on the way out.
+        rng = np.random.default_rng(40)
+        x = _random(rng, (2, 8, 17), np.uint8)
+        w = _random(rng, (6, 8, 3), np.int8)
+        model = _conv_integer(
+            x,
+            w,
+            x_zp=np.uint8(0),
+            w_zp=np.int8(-5),
+            runtime_x_zp=True,
+            strides=[2],
+            pads=[2, 1],
+        )
+        x_zp = np.asarray(61, dtype=np.uint8)
+        actual, expected = model_runner.run_sample(model, [x, x_zp])
+        rocmlir_ir.assert_quantized("hip.quant_conv", _CONV_PRODUCTS, "hip.conv")
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    def test_rank3_grouped_per_channel_weight_zero_point(
+        self, model_runner, rocmlir_ir
+    ):
+        rng = np.random.default_rng(41)
+        x = _random(rng, (1, 8, 12), np.uint8)
+        w = _random(rng, (8, 4, 3), np.uint8)
+        w_zp = _random(rng, (8,), np.uint8)
+        x_zp = np.uint8(33)
+        window = {"strides": [1], "pads": [1, 1], "group": 2}
+        model = _conv_integer(x, w, x_zp=x_zp, w_zp=w_zp, **window)
+        reference = _conv_reference_f32(x, w, x_zp, w_zp, **window)
+        actual, expected = model_runner.run_sample(
+            model, [x], reference="cpu", reference_model=reference
+        )
+        rocmlir_ir.assert_quantized("hip.quant_conv", _CONV_PRODUCTS, "hip.conv")
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    @pytest.mark.parametrize(
+        "x_dtype,w_dtype",
+        [(np.uint8, np.int8), (np.uint8, np.uint8)],
+        ids=["u8_i8", "u8_u8"],
+    )
+    def test_long_accumulation(self, model_runner, rocmlir_ir, x_dtype, w_dtype):
+        # 1024 channels * 3 * 3 = 9216 terms at the ends of the range sum to
+        # about 6e8, far past the 2**24 an f32 accumulator keeps exactly, so
+        # this only matches the CPU result if the products accumulate in i32.
+        rng = np.random.default_rng(50)
+        x = _extremes(rng, (1, 1024, 4, 4), x_dtype)
+        w = _extremes(rng, (4, 1024, 3, 3), w_dtype)
+        model = _conv_integer(
+            x,
+            w,
+            x_zp=np.uint8(3),
+            w_zp=w_dtype(-7 if w_dtype == np.int8 else 11),
+            strides=[1, 1],
+            pads=[1, 1, 1, 1],
+        )
+        actual, expected = model_runner.run_sample(model, [x])
+        assert np.abs(expected[0]).max() > 2**24, "sums stay f32-exact"
+        rocmlir_ir.assert_quantized("hip.quant_conv", _CONV_PRODUCTS, "hip.conv")
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+
 class TestConvInteger1DZeroPoints:
     """Rank-3 (NCL) ConvInteger, where the weight zero point is a constant.
 
@@ -386,5 +518,28 @@ class TestMatMulIntegerRocMlir:
         b = _random(rng, (64, 32), np.uint8)
         model = _matmul_integer(a, b)
         actual, expected = model_runner.run_sample(model, [a])
+        rocmlir_ir.assert_quantized("hip.quant_matmul", _MATMUL_PRODUCTS, "hip.matmul")
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    def test_long_accumulation(self, model_runner, rocmlir_ir):
+        # 16384 terms at the ends of the range sum to about 5e8, past the 2**24
+        # an f32 accumulator keeps exactly, so only an i32 accumulation matches.
+        rng = np.random.default_rng(60)
+        a = _extremes(rng, (4, 16384), np.uint8)
+        b = _extremes(rng, (16384, 8), np.int8)
+        model = _matmul_integer(a, b, a_zp=np.uint8(200), b_zp=np.int8(-3))
+        actual, expected = model_runner.run_sample(model, [a])
+        assert np.abs(expected[0]).max() > 2**24, "sums stay f32-exact"
+        rocmlir_ir.assert_quantized("hip.quant_matmul", _MATMUL_PRODUCTS, "hip.matmul")
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    def test_per_column_zero_point_long_accumulation(self, model_runner, rocmlir_ir):
+        rng = np.random.default_rng(61)
+        a = _extremes(rng, (2, 8192), np.uint8)
+        b = _extremes(rng, (8192, 16), np.uint8)
+        b_zp = _random(rng, (16,), np.uint8)
+        model = _matmul_integer(a, b, a_zp=np.uint8(9), b_zp=b_zp)
+        actual, expected = model_runner.run_sample(model, [a])
+        assert np.abs(expected[0]).max() > 2**24, "sums stay f32-exact"
         rocmlir_ir.assert_quantized("hip.quant_matmul", _MATMUL_PRODUCTS, "hip.matmul")
         compare_outputs(actual, expected, atol=0, rtol=0)
