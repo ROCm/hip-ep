@@ -24,7 +24,7 @@ LogicalResult PadOp::deriveResultShape(ShapeDerivation &derivation) {
     return emitOpError("requires two paddings for each of four dimensions");
   const Shape &input = derivation.operandShape(0);
   Shape result;
-  for (unsigned axis = 0; axis < kShapeRank; ++axis) {
+  for (unsigned axis : llvm::seq(kShapeRank)) {
     const int64_t before = cast<IntegerAttr>(padding[2 * axis]).getInt();
     const int64_t after = cast<IntegerAttr>(padding[2 * axis + 1]).getInt();
     result.push_back(derivation.arithmetic().add(
@@ -50,7 +50,7 @@ LogicalResult PadOp::verify() {
     return emitOpError("requires zeroes: a circular pad is not supported");
   // In GGML's order dimension zero is the fastest-varying, and the shape is
   // that reversed.
-  for (unsigned axis = 0; axis < kShapeRank; ++axis) {
+  for (unsigned axis : llvm::seq(kShapeRank)) {
     const int64_t before = cast<IntegerAttr>(padding[2 * axis]).getInt();
     const int64_t after = cast<IntegerAttr>(padding[2 * axis + 1]).getInt();
     if (before < 0 || after < 0)

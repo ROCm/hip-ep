@@ -5,6 +5,7 @@
 
 #include "Graph.h"
 
+#include "llvm/ADT/Sequence.h"
 #include <algorithm>
 #include <cstring>
 #include <map>
@@ -153,10 +154,10 @@ Graph::Graph(const hipep_backend_split_desc &desc) {
     }
     if (insidePadded) {
       size_t reach = x->viewOffs + x->nb[0];
-      for (int d = 0; d < 4; ++d)
+      for (int d : llvm::seq<int>(4))
         reach += static_cast<size_t>(x->ne[d] - 1) * x->nb[d];
       size_t room = x->viewSrc->nb[0];
-      for (int d = 0; d < 4; ++d)
+      for (int d : llvm::seq<int>(4))
         room += static_cast<size_t>(x->viewSrc->ne[d] - 1) * x->viewSrc->nb[d];
       if (reach > room)
         throw std::runtime_error("a view of no elements outside the row its "
