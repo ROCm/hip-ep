@@ -169,6 +169,8 @@ inline constexpr const char *kWrapGatedDeltaNetGgml =
     "wrap_gated_delta_net_ggml";
 inline constexpr const char *kWrapGatedDeltaNetGgmlCache =
     "wrap_gated_delta_net_ggml_cache";
+inline constexpr const char *kWrapGatedDeltaNetGgmlPacked =
+    "wrap_gated_delta_net_ggml_packed";
 inline constexpr const char *kWrapStridedGather = "wrap_strided_gather";
 inline constexpr const char *kWrapTokenMajorGqa = "wrap_token_major_gqa";
 inline constexpr const char *kWrapDynamicSparseAttention =
