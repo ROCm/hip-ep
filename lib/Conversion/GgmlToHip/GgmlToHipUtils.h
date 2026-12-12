@@ -431,6 +431,10 @@ void populateHipProjectionMergingPatterns(RewritePatternSet &patterns);
 /// A quantization of a K-quant product's output (and its squared ReLU) done
 /// by the product as it writes it (its quantized output).
 void populateHipQuantizedOutputPatterns(RewritePatternSet &patterns);
+/// A shared expert's down projection added to the routes' weighted sum, made
+/// by the weighted sum (before the quantized outputs: it reads its
+/// activation's Q8_1 rows for any number of rows).
+void populateHipSharedExpertFoldPatterns(RewritePatternSet &patterns);
 /// One quantization of rows that several quantize, reshaped or not.
 void populateHipShareQuantizedRowsPatterns(RewritePatternSet &patterns);
 void populateHipKQuantSwiGluFusionPatterns(RewritePatternSet &patterns);

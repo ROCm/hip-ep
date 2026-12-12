@@ -7,7 +7,8 @@
 // A mixture of experts' down projections, each route times its routing
 // weight, and the routes added in order, as hip.kquant_mul_mat_id_weighted_
 // sum_q8_1: one call instead of a projection, a product and a chain of sums
-// over planes of it; and the experts' biases joined to their products.
+// over planes of it; the experts' biases joined to their products; and a
+// shared expert's gated output added where the routed sum is written.
 //
 //===----------------------------------------------------------------------===//
 
@@ -15,6 +16,7 @@
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
+#include "mlir/IR/TypeUtilities.h"
 
 namespace mlir {
 namespace hip {
@@ -283,8 +285,10 @@ struct FuseKQuantMoeWeightedSum final : OpRewritePattern<AddOp> {
     auto fused = KQuantMulMatIdWeightedSumQ8_1Op::create(
         rewriter, root.getLoc(), root.getCtx(), quantizedActivation,
         down.getPackedWeights(), down.getExpertIds(), routeWeights,
-        down.getBias(), root.getOutput(), down.getKAttr(), down.getNAttr(),
-        down.getExpertCountAttr(), down.getFormatAttr());
+        down.getBias(), Value(), Value(), /*shared_activation=*/Value(),
+        /*shared_weights=*/Value(), /*expert_scale=*/Value(), root.getOutput(),
+        down.getKAttr(), down.getNAttr(), down.getExpertCountAttr(),
+        down.getFormatAttr());
     for (NamedAttribute attribute : root->getAttrs()) {
       if (attribute.getName().getValue().starts_with("ggml."))
         fused->setAttr(attribute.getName(), attribute.getValue());
@@ -373,11 +377,175 @@ struct FoldKQuantExpertBias final : OpRewritePattern<AddOp> {
   }
 };
 
+/// A value added to the routed experts' weighted sum - a shared expert's
+/// output, times the sigmoid of its gate when it has one - as the sum's
+/// addend: added where the sum is written instead of by two or three more
+/// calls.
+///
+/// Before: %m = hip.kquant_mul_mat_id_weighted_sum_q8_1(...)
+///         %r = hip.add(%m, hip.mul(%shared, hip.sigmoid(%g)))
+/// After:  %r = hip.kquant_mul_mat_id_weighted_sum_q8_1(...)
+///              addend(%shared) addend_gate(%g)
+struct FoldMoeSharedExpert final : OpRewritePattern<AddOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(AddOp add,
+                                PatternRewriter &rewriter) const override {
+    if (add.getResultTensors().size() != 1)
+      return failure();
+    Value result = add.getResultTensors().front();
+    auto resultType = dyn_cast<RankedTensorType>(result.getType());
+    if (!resultType || resultType.getRank() != 4)
+      return failure();
+    for (bool swapped : {false, true}) {
+      Value sumValue = swapped ? add.getRhs() : add.getLhs();
+      Value other = swapped ? add.getLhs() : add.getRhs();
+      auto sum = sumValue.getDefiningOp<KQuantMulMatIdWeightedSumQ8_1Op>();
+      if (!sum || sum.getAddend() || sum.getResultTensors().size() != 1 ||
+          sumValue.getType() != resultType ||
+          !hasOnlySemanticUseBy(sumValue, add) || other == sumValue)
+        continue;
+      Value addend = other;
+      Value gate;
+      auto multiply = other.getDefiningOp<MulOp>();
+      SigmoidOp sigmoid;
+      if (multiply && multiply.getResultTensors().size() == 1 &&
+          hasOnlySemanticUseBy(other, add)) {
+        for (bool factorsSwapped : {false, true}) {
+          Value values = factorsSwapped ? multiply.getRhs() : multiply.getLhs();
+          Value factor = factorsSwapped ? multiply.getLhs() : multiply.getRhs();
+          auto candidate = factor.getDefiningOp<SigmoidOp>();
+          if (!candidate || candidate.getResultTensors().size() != 1 ||
+              values.getType() != resultType ||
+              !hasOnlySemanticUseBy(factor, multiply))
+            continue;
+          auto gateType =
+              dyn_cast<RankedTensorType>(candidate.getX().getType());
+          if (!gateType || !gateType.getElementType().isF32() ||
+              gateType.getRank() != 4 || gateType.getDimSize(3) != 1 ||
+              failed(mlir::verifyCompatibleShape(
+                  gateType.getShape().drop_back(),
+                  resultType.getShape().drop_back())))
+            continue;
+          sigmoid = candidate;
+          addend = values;
+          gate = candidate.getX();
+          break;
+        }
+      }
+      if (!sigmoid) {
+        multiply = {};
+        if (addend.getType() != resultType)
+          continue;
+      }
+      auto fused = KQuantMulMatIdWeightedSumQ8_1Op::create(
+          rewriter, add.getLoc(), sum.getCtx(), sum.getQuantizedActivation(),
+          sum.getPackedWeights(), sum.getExpertIds(), sum.getRouteWeights(),
+          sum.getBias(), addend, gate, /*shared_activation=*/Value(),
+          /*shared_weights=*/Value(), sum.getExpertScale(), sum.getOutput(),
+          sum.getKAttr(), sum.getNAttr(), sum.getExpertCountAttr(),
+          sum.getFormatAttr());
+      for (NamedAttribute attribute : add->getAttrs())
+        if (attribute.getName().getValue().starts_with("ggml."))
+          fused->setAttr(attribute.getName(), attribute.getValue());
+      rewriter.replaceOp(add, fused.getResultTensors());
+      // Destination-style operations keep their write effects when their
+      // results are dead: erase the sum and the gating explicitly.
+      Value tokens = sum.getQuantizedActivation();
+      replaceShapeOnlyUses(rewriter, sumValue, tokens);
+      rewriter.eraseOp(sum);
+      if (multiply) {
+        replaceShapeOnlyUses(rewriter, multiply.getResultTensors().front(),
+                             tokens);
+        rewriter.eraseOp(multiply);
+        replaceShapeOnlyUses(rewriter, sigmoid.getResultTensors().front(),
+                             tokens);
+        rewriter.eraseOp(sigmoid);
+      }
+      return success();
+    }
+    return failure();
+  }
+};
+
+/// `value` through reshapes, which keep its values in order.
+static Value throughValueReshapes(Value value) {
+  while (Operation *definer = value.getDefiningOp()) {
+    if (!isa<tensor::ReshapeOp, tensor::ExpandShapeOp, tensor::CollapseShapeOp>(
+            definer))
+      break;
+    value = definer->getOperand(0);
+  }
+  return value;
+}
+
+/// A weighted sum whose route weights are an expert scale gathered by the
+/// routes' experts times the weights (GGML's MUL of GET_ROWS of a per-expert
+/// scale): the scale applied by the sum.
+struct FoldExpertScale final
+    : OpRewritePattern<KQuantMulMatIdWeightedSumQ8_1Op> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(KQuantMulMatIdWeightedSumQ8_1Op sum,
+                                PatternRewriter &rewriter) const override {
+    if (sum.getExpertScale() || sum->getNumResults() != 1)
+      return failure();
+    auto mul =
+        throughValueReshapes(sum.getRouteWeights()).getDefiningOp<MulOp>();
+    if (!mul || mul->getNumResults() != 1 ||
+        mul.getLhs().getType() != mul.getRhs().getType())
+      return failure();
+    Value ids = throughValueReshapes(sum.getExpertIds());
+    auto weightsType = cast<RankedTensorType>(sum.getRouteWeights().getType());
+    for (auto [gathered, weights] : {std::pair{mul.getLhs(), mul.getRhs()},
+                                     std::pair{mul.getRhs(), mul.getLhs()}}) {
+      auto gather = gathered.getDefiningOp<GatherElementsOp>();
+      auto dataType =
+          gather ? dyn_cast<RankedTensorType>(gather.getData().getType())
+                 : RankedTensorType{};
+      if (!gather || throughValueReshapes(gather.getIndices()) != ids ||
+          !dataType || gather.getAxis() < 0 ||
+          gather.getAxis() >= dataType.getRank() ||
+          dataType.getDimSize(gather.getAxis()) != sum.getExpertCount() ||
+          gather.getIndices().getType() !=
+              RankedTensorType::get(
+                  cast<RankedTensorType>(gathered.getType()).getShape(),
+                  rewriter.getI32Type()))
+        continue;
+      // The scale: E values broadcast along the tokens (hip.expand of them).
+      Value table = gather.getData();
+      if (auto expand = table.getDefiningOp<ExpandOp>())
+        table = expand.getInput();
+      table = throughValueReshapes(table);
+      auto tableType = dyn_cast<RankedTensorType>(table.getType());
+      Value plain = throughValueReshapes(weights);
+      if (!tableType || !tableType.hasStaticShape() ||
+          !tableType.getElementType().isF32() ||
+          tableType.getNumElements() != sum.getExpertCount() ||
+          plain.getType() != weightsType)
+        continue;
+      Value scale =
+          reshapeTensor(rewriter, sum.getLoc(), table,
+                        RankedTensorType::get({tableType.getNumElements()},
+                                              rewriter.getF32Type()),
+                        {rewriter.getIndexAttr(tableType.getNumElements())});
+      rewriter.modifyOpInPlace(sum, [&] {
+        sum.getRouteWeightsMutable().assign(plain);
+        sum.getExpertScaleMutable().assign(scale);
+      });
+      return success();
+    }
+    return failure();
+  }
+};
+
 } // namespace
 
 void populateHipKQuantMoeFusionPatterns(RewritePatternSet &patterns) {
-  patterns.add<FoldKQuantExpertBias, FuseKQuantMoeWeightedSum>(
-      patterns.getContext());
+  patterns.add<FoldExpertScale>(patterns.getContext());
+  patterns
+      .add<FoldKQuantExpertBias, FuseKQuantMoeWeightedSum, FoldMoeSharedExpert>(
+          patterns.getContext());
 }
 
 } // namespace hip

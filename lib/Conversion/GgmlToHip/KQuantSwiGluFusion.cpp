@@ -563,12 +563,147 @@ struct FuseKQuantMulMatIdSwiGlu final : OpRewritePattern<SwigluOp> {
   }
 };
 
+/// A routed product's columns [offset, offset + size) of every row, as
+/// `value` reads them: through the reshapes and the slice GGML's view of a
+/// fused gate-up product's half makes - [1, T, S, size] of [1, T, S, N].
+struct RoutedColumns {
+  KQuantMulMatIdQ8_1Op product;
+  int64_t offset = 0;
+  int64_t size = 0;
+};
+
+static std::optional<RoutedColumns> routedColumns(Value value) {
+  auto valueType = dyn_cast<RankedTensorType>(value.getType());
+  if (!valueType || valueType.getRank() != 4)
+    return std::nullopt;
+  auto expand = value.getDefiningOp<tensor::ExpandShapeOp>();
+  auto slice = expand ? expand.getSrc().getDefiningOp<tensor::ExtractSliceOp>()
+                      : tensor::ExtractSliceOp{};
+  if (!slice || slice.getSourceType().getRank() != 2 ||
+      !slice.hasUnitStride() || slice.getType().getRank() != 2)
+    return std::nullopt;
+  auto rows = slice.getSource().getDefiningOp<tensor::ExpandShapeOp>();
+  auto flat = rows ? rows.getSrc().getDefiningOp<tensor::CollapseShapeOp>()
+                   : tensor::CollapseShapeOp{};
+  auto product = flat ? flat.getSrc().getDefiningOp<KQuantMulMatIdQ8_1Op>()
+                      : KQuantMulMatIdQ8_1Op{};
+  if (!product || product->getNumResults() != 1 ||
+      product.getQuantizedOutput() || product.getBias())
+    return std::nullopt;
+  auto productType = cast<RankedTensorType>(product->getResult(0).getType());
+  const int64_t n = product.getN();
+  // Every row ([T * S, N] of the product's values in order), the columns
+  // static.
+  std::optional<int64_t> rowOffset =
+      getConstantIntValue(slice.getMixedOffsets()[0]);
+  std::optional<int64_t> offset =
+      getConstantIntValue(slice.getMixedOffsets()[1]);
+  std::optional<int64_t> size = getConstantIntValue(slice.getMixedSizes()[1]);
+  if (productType.getRank() != 4 || rows.getResultType().getRank() != 2 ||
+      rows.getResultType().getDimSize(1) != n || rowOffset != 0 || !offset ||
+      !size || *size <= 0 || *offset < 0 || *offset + *size > n ||
+      valueType.getDimSize(3) != *size ||
+      valueType.getDimSize(2) != productType.getDimSize(2) ||
+      valueType.getDimSize(0) != 1 || productType.getDimSize(0) != 1)
+    return std::nullopt;
+  // The slice spans the rows: the same extent as the reshaped rows.
+  OpFoldResult sliceRows = slice.getMixedSizes()[0];
+  auto sliceRowsValue = dyn_cast<Value>(sliceRows);
+  SmallVector<OpFoldResult> rowSizes = rows.getMixedOutputShape();
+  auto rowSizesValue = dyn_cast<Value>(rowSizes[0]);
+  const bool spans =
+      (getConstantIntValue(sliceRows) &&
+       getConstantIntValue(sliceRows) == getConstantIntValue(rowSizes[0])) ||
+      (sliceRowsValue && rowSizesValue &&
+       (sliceRowsValue == rowSizesValue ||
+        OperationEquivalence::isEquivalentTo(
+            sliceRowsValue.getDefiningOp(), rowSizesValue.getDefiningOp(),
+            OperationEquivalence::exactValueMatch, nullptr,
+            OperationEquivalence::IgnoreLocations)));
+  if (!spans)
+    return std::nullopt;
+  return RoutedColumns{product, *offset, *size};
+}
+
+/// The GLU of a fused gate-up weight's routed product's halves (GGML's view
+/// of each half of a GATE_UP_EXPS product): one routed GLU whose gate and up
+/// rows are the weight's at their offsets.
+static LogicalResult fuseRoutedHalves(PatternRewriter &rewriter,
+                                      Operation *root, Value context,
+                                      Value gateHalf, Value upHalf,
+                                      Value output, StringRef activation,
+                                      FloatAttr alpha, FloatAttr beta,
+                                      FloatAttr limit) {
+  std::optional<RoutedColumns> gate = routedColumns(gateHalf);
+  std::optional<RoutedColumns> up = routedColumns(upHalf);
+  if (!gate || !up || gate->product != up->product || gate->size != up->size ||
+      gate->product.getCtx() != context ||
+      output.getType() != root->getResult(0).getType())
+    return rewriter.notifyMatchFailure(root, "requires a fused routed "
+                                             "product's two halves");
+  KQuantMulMatIdQ8_1Op product = gate->product;
+  auto fused = KQuantMulMatIdSwigluQ8_1Op::create(
+      rewriter, root->getLoc(), context, product.getQuantizedActivation(),
+      product.getPackedWeights(), product.getPackedWeights(),
+      product.getExpertIds(), /*gate_bias=*/Value(), /*up_bias=*/Value(),
+      output, /*quantized_output=*/Value(), product.getKAttr(),
+      rewriter.getI64IntegerAttr(gate->size), product.getExpertCountAttr(),
+      product.getFormatAttr(), product.getFormatAttr(), alpha, beta, limit,
+      /*quantized_rows=*/rewriter.getI64IntegerAttr(0),
+      rewriter.getStringAttr(activation), product.getNAttr(),
+      rewriter.getI64IntegerAttr(gate->offset),
+      rewriter.getI64IntegerAttr(up->offset));
+  for (NamedAttribute attribute : root->getAttrs())
+    if (attribute.getName().getValue().starts_with("ggml."))
+      fused->setAttr(attribute.getName(), attribute.getValue());
+  // The product and its views, read by nothing else now, are left dead.
+  rewriter.replaceOp(root, fused.getResultTensors());
+  return success();
+}
+
+/// SwiGLU of a fused routed product's halves.
+struct FuseKQuantMulMatIdFusedSwiGlu final : OpRewritePattern<SwigluOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(SwigluOp swiglu,
+                                PatternRewriter &rewriter) const override {
+    if (swiglu.getResultTensors().size() != 1 || swiglu.getPromoteActivation())
+      return failure();
+    return fuseRoutedHalves(
+        rewriter, swiglu, swiglu.getCtx(), swiglu.getGate(), swiglu.getUp(),
+        swiglu.getOutput(), "silu", swiglu.getActivationAlphaAttr(),
+        swiglu.getActivationBetaAttr(), swiglu.getSwigluLimitAttr());
+  }
+};
+
+/// GEGLU (GELU's tanh form of the gate, times up) of a fused routed
+/// product's halves.
+struct FuseKQuantMulMatIdFusedGeGlu final : OpRewritePattern<hip::MulOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(hip::MulOp mul,
+                                PatternRewriter &rewriter) const override {
+    auto gelu = mul.getLhs().getDefiningOp<GeluOp>();
+    if (mul.getResultTensors().size() != 1 || !gelu ||
+        gelu.getResultTensors().size() != 1 ||
+        gelu.getApproximate() != "tanh" || !mul.getLhs().hasOneUse() ||
+        mul.getLhs().getType() != mul.getRhs().getType())
+      return failure();
+    Builder b(mul.getContext());
+    return fuseRoutedHalves(rewriter, mul, mul.getCtx(), gelu.getInput(),
+                            mul.getRhs(), mul.getOutput(), "gelu_tanh",
+                            b.getF32FloatAttr(1.0f), b.getF32FloatAttr(0.0f),
+                            b.getF32FloatAttr(0.0f));
+  }
+};
+
 } // namespace
 
 void populateHipKQuantSwiGluFusionPatterns(RewritePatternSet &patterns) {
   patterns.add<PrepareSlicedKQuantProjection, SliceScaledProjection,
                SliceKQuantProjection, FuseKQuantSwiGlu, FuseKQuantGeGlu,
-               FuseKQuantMulMatIdSwiGlu>(patterns.getContext());
+               FuseKQuantMulMatIdSwiGlu, FuseKQuantMulMatIdFusedSwiGlu,
+               FuseKQuantMulMatIdFusedGeGlu>(patterns.getContext());
 }
 
 } // namespace hip

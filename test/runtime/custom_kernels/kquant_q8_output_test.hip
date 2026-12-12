@@ -8,7 +8,9 @@
 // GLU, the routed projection and GLU, each's Q8_1 blocks byte for byte those
 // hip_quantize_q8_1(_prologue) makes of its F32 output, for one row (the
 // decode kernels, integer sums) and a few (quantized after), twice over the
-// same counters (left zero).
+// same counters (left zero). And the routes' weighted sum that makes a
+// shared expert's down projection itself, against the projection made apart
+// and added.
 
 #include "KQuantTestSupport.h"
 #include "HipTestSupport.h"
@@ -17,6 +19,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -158,14 +161,143 @@ int main() {
                     });
     passed &= check(stream, "routed GLU", rows, 0,
                     [&](float *out, void *q, unsigned *c) {
-                      return hip_kquant_mul_mat_id_swiglu_q8_1_q8out(
+                      return hip_kquant_mul_mat_id_glu_q8_1(
                           stream, q8.get(), gateDevice.get(), upDevice.get(),
                           static_cast<const int32_t *>(idDevice.get()), out,
                           tokens, kSelected, kSelected, kExperts, kN, kK,
                           HIP_KQUANT_FORMAT_Q4_K, HIP_KQUANT_FORMAT_Q6_K,
-                          nullptr, nullptr, 1.0f, 0.0f, 0.0f, flag.get(), q,
-                          c);
+                          nullptr, nullptr, 1.0f, 0.0f, 0.0f, /*gelu=*/0,
+                          /*expert_rows=*/0, 0, 0, flag.get(), q, c);
                     });
+  }
+  // A shared expert: Q8_0 weights [kN, kK], its Q8_1 activation the tokens'
+  // rows, gated.
+  {
+    constexpr int64_t kTokens = 2;
+    std::vector<uint8_t> shared(kN * kK / 32 * 34);
+    for (size_t i = 0; i < shared.size(); ++i)
+      shared[i] = static_cast<uint8_t>((i * 37 + 11) % 251);
+    for (size_t block = 0; block < shared.size() / 34; ++block) {
+      shared[block * 34] = 0x66; // d: a small half
+      shared[block * 34 + 1] = 0x1e;
+    }
+    std::vector<float> routeWeights(kTokens * kSelected), gates(kTokens);
+    for (size_t i = 0; i < routeWeights.size(); ++i)
+      routeWeights[i] = 0.2f + 0.1f * static_cast<float>(i);
+    gates[0] = -0.7f;
+    gates[1] = 1.3f;
+    DeviceBuffer sharedDevice(shared.size()), weightDevice(routeWeights.size() * 4),
+        gateDevice2(gates.size() * 4), addend(kTokens * kN * 4),
+        apart(kTokens * kN * 4), fused(kTokens * kN * 4);
+    if (!upload(sharedDevice, shared) || !upload(weightDevice, routeWeights) ||
+        !upload(gateDevice2, gates))
+      return 1;
+    const auto *ids = static_cast<const int32_t *>(idDevice.get());
+    const auto *weights = static_cast<const float *>(weightDevice.get());
+    const auto *gate = static_cast<const float *>(gateDevice2.get());
+    const bool ran =
+        hip_kquant_matmul_q8_1(stream, q8.get(), sharedDevice.get(),
+                               static_cast<float *>(addend.get()), kTokens, kN,
+                               kK, 1, HIP_KQUANT_FORMAT_Q8_0) == 0 &&
+        hip_kquant_mul_mat_id_weighted_sum_q8_1(
+            stream, q8.get(), gateDevice.get(), ids, weights, nullptr,
+            static_cast<float *>(apart.get()), kTokens, kSelected, kExperts,
+            kN, kK, HIP_KQUANT_FORMAT_Q4_K, flag.get(),
+            static_cast<const float *>(addend.get()), gate, nullptr, nullptr,
+            0, 0, nullptr) == 0 &&
+        hip_kquant_mul_mat_id_weighted_sum_q8_1(
+            stream, q8.get(), gateDevice.get(), ids, weights, nullptr,
+            static_cast<float *>(fused.get()), kTokens, kSelected, kExperts,
+            kN, kK, HIP_KQUANT_FORMAT_Q4_K, flag.get(), nullptr, gate,
+            q8.get(), sharedDevice.get(), kK, HIP_KQUANT_FORMAT_Q8_0,
+            nullptr) == 0 &&
+        checkHip(hipStreamSynchronize(stream), "sync");
+    const auto want = download<float>(apart, kTokens * kN);
+    const auto got = download<float>(fused, kTokens * kN);
+    double worst = 0.0;
+    for (size_t i = 0; i < want.size(); ++i)
+      worst = std::max(worst, std::fabs(double(got[i]) - want[i]) /
+                                  std::max(1.0, std::fabs(double(want[i]))));
+    const bool ok = ran && worst < 1e-5;
+    std::printf("  %s routes' weighted sum making the shared expert's down "
+                "projection (worst %.2e)\n",
+                ok ? "ok  " : "FAIL", worst);
+    passed &= ok;
+  }
+  // A fused gate-up weight (each expert's gate rows, then its up rows) as
+  // one routed GEGLU, against the GLU of the product's halves; and the
+  // routes' expert scale, against weights scaled before.
+  {
+    constexpr int64_t kTokens = 2;
+    const int64_t rows = kTokens * kSelected;
+    // The fused weight: kExperts matrices of 2 * kN rows; gate rows of an
+    // expert from `gate`, up rows from `up` (both Q4_K here).
+    const auto fusedHost = makeKQuantWeights<Q4KBlock>(kExperts * 2 * kN * kK / 256, 11);
+    DeviceBuffer fusedDevice(fusedHost.size() * sizeof(Q4KBlock)),
+        full(rows * 2 * kN * 4), glu(rows * kN * 4), expected(rows * kN * 4);
+    if (!upload(fusedDevice, fusedHost))
+      return 1;
+    const auto *idPointer = static_cast<const int32_t *>(idDevice.get());
+    const bool ran =
+        hip_kquant_mul_mat_id_q8_1(stream, q8.get(), fusedDevice.get(), idPointer,
+                                   nullptr, static_cast<float *>(full.get()),
+                                   kTokens, 1, kSelected, kExperts, 2 * kN, kK,
+                                   HIP_KQUANT_FORMAT_Q4_K, flag.get()) == 0 &&
+        hip_kquant_moe_glu_fused_f32(
+            stream, static_cast<const float *>(full.get()),
+            static_cast<float *>(expected.get()), idPointer, rows, kN, kExperts,
+            2 * kN, 0, kN, /*gelu=*/1, 1.0f, 0.0f, 0.0f, flag.get()) == 0 &&
+        hip_kquant_mul_mat_id_glu_q8_1(
+            stream, q8.get(), fusedDevice.get(), fusedDevice.get(), idPointer,
+            static_cast<float *>(glu.get()), kTokens, 1, kSelected, kExperts,
+            kN, kK, HIP_KQUANT_FORMAT_Q4_K, HIP_KQUANT_FORMAT_Q4_K, nullptr,
+            nullptr, 1.0f, 0.0f, 0.0f, /*gelu=*/1, 2 * kN, 0, kN, flag.get(),
+            nullptr, nullptr) == 0 &&
+        checkHip(hipStreamSynchronize(stream), "sync");
+    const auto want = download<float>(expected, rows * kN);
+    const auto got = download<float>(glu, rows * kN);
+    double worst = 0.0;
+    for (size_t i = 0; i < want.size(); ++i)
+      worst = std::max(worst, std::fabs(double(got[i]) - want[i]) /
+                                  std::max(1.0, std::fabs(double(want[i]))));
+    const bool ok = ran && worst < 1e-4;
+    std::printf("  %s routed GEGLU of a fused gate-up weight (worst %.2e)\n",
+                ok ? "ok  " : "FAIL", worst);
+    passed &= ok;
+
+    std::vector<float> scale(kExperts), weights(rows), scaled(rows);
+    std::vector<int32_t> idHost(ids.begin(), ids.begin() + rows);
+    for (int64_t e = 0; e < kExperts; ++e)
+      scale[e] = 0.5f + 0.25f * static_cast<float>(e);
+    for (int64_t i = 0; i < rows; ++i) {
+      weights[i] = 0.3f + 0.05f * static_cast<float>(i);
+      scaled[i] = scale[idHost[i]] * weights[i];
+    }
+    DeviceBuffer dScale(kExperts * 4), dWeights(rows * 4), dScaled(rows * 4),
+        withScale(kTokens * kN * 4), prescaled(kTokens * kN * 4);
+    if (!upload(dScale, scale) || !upload(dWeights, weights) ||
+        !upload(dScaled, scaled))
+      return 1;
+    const bool sumRan =
+        hip_kquant_mul_mat_id_weighted_sum_q8_1(
+            stream, q8.get(), gateDevice.get(), idPointer,
+            static_cast<const float *>(dWeights.get()), nullptr,
+            static_cast<float *>(withScale.get()), kTokens, kSelected,
+            kExperts, kN, kK, HIP_KQUANT_FORMAT_Q4_K, flag.get(), nullptr,
+            nullptr, nullptr, nullptr, 0, 0,
+            static_cast<const float *>(dScale.get())) == 0 &&
+        hip_kquant_mul_mat_id_weighted_sum_q8_1(
+            stream, q8.get(), gateDevice.get(), idPointer,
+            static_cast<const float *>(dScaled.get()), nullptr,
+            static_cast<float *>(prescaled.get()), kTokens, kSelected,
+            kExperts, kN, kK, HIP_KQUANT_FORMAT_Q4_K, flag.get(), nullptr,
+            nullptr, nullptr, nullptr, 0, 0, nullptr) == 0 &&
+        checkHip(hipStreamSynchronize(stream), "sync");
+    const bool same = download<float>(withScale, kTokens * kN) ==
+                      download<float>(prescaled, kTokens * kN);
+    std::printf("  %s routes' weighted sum with an expert scale\n",
+                sumRan && same ? "ok  " : "FAIL");
+    passed &= sumRan && same;
   }
   int raised = 0;
   hipMemcpy(&raised, flag.get(), 4, hipMemcpyDeviceToHost);

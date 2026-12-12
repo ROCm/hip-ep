@@ -833,17 +833,23 @@ int wrap_kquant_mul_mat_id_swiglu_q8_1(
     int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
     int64_t gate_format_id, int64_t up_format_id, const void *gate_bias,
     const void *up_bias, float alpha, float beta, float limit,
-    void *quantized_output, int64_t output_activation, int64_t quantized_rows) {
+    void *quantized_output, int64_t output_activation, int64_t quantized_rows,
+    int64_t gelu, int64_t expert_rows, int64_t gate_row_offset,
+    int64_t up_row_offset) {
   (void)output_activation; // A GLU's output is quantized as it is.
   if (quantized_rows > 0 && token_count * selected_experts > quantized_rows)
     quantized_output = nullptr;
+  // A fused gate-up weight: each expert's matrix of expert_rows rows.
+  const bool fused = expert_rows != 0;
+  const int64_t matrixRows = fused ? expert_rows : N;
   bool quantized = false;
   const int status = [&]() -> int {
     if (!quantized_activations || !gate_weights || !up_weights || !expert_ids ||
         !output ||
         !validRoutedCall("wrap_kquant_mul_mat_id_swiglu_q8_1", state,
                          token_count, activation_routes, selected_experts,
-                         expert_count, N, K, {gate_format_id, up_format_id}))
+                         expert_count, matrixRows, K,
+                         {gate_format_id, up_format_id}))
       return -1;
     void *stream = hipdnn_ep_state_get_stream(state);
     void *flag = hipdnn_ep_state_get_error_flag_device_ptr(state);
@@ -851,25 +857,43 @@ int wrap_kquant_mul_mat_id_swiglu_q8_1(
       return -1;
     const int gateFormat = kernelFormat(gate_format_id);
     const int upFormat = kernelFormat(up_format_id);
-    const int64_t outputFloats = token_count * selected_experts * N;
+    const int64_t rows = token_count * selected_experts;
+    const int64_t outputFloats = rows * N;
     RoutedBytes bytes;
     void *workspace = nullptr;
     float *scratch = nullptr;
-    // Gate and up of one format share the prepared activations.
+    // A prompt: MMQ. Gate and up of one format share the prepared
+    // activations; a fused weight's product is made whole, then its halves
+    // gated.
     if (gateFormat == upFormat &&
         hip_kquant_mmq_moe_is_supported(token_count, selected_experts,
-                                        expert_count, N, K, gateFormat) &&
-        getRoutedBytes(token_count, activation_routes, expert_count, N, K,
-                       std::max(gate_format_id, up_format_id), outputFloats,
+                                        expert_count, matrixRows, K,
+                                        gateFormat) &&
+        getRoutedBytes(token_count, activation_routes, expert_count, matrixRows,
+                       K, std::max(gate_format_id, up_format_id), outputFloats,
                        bytes) &&
         getRoutedMmqBuffers(state, token_count, selected_experts, expert_count,
-                            K, quantized_activations, gate_weights, up_weights,
-                            output, bytes, static_cast<size_t>(outputFloats),
-                            workspace, scratch)) {
+                            K, quantized_activations, gate_weights,
+                            fused ? nullptr : up_weights, output, bytes,
+                            static_cast<size_t>(rows * matrixRows), workspace,
+                            scratch)) {
       int status = hip_kquant_mmq_moe_prepare(
           stream, quantized_activations, expert_ids, token_count,
           activation_routes, selected_experts, expert_count, K, gateFormat,
           workspace, flag);
+      if (fused) {
+        if (status == 0)
+          status = hip_kquant_mmq_moe_matmul(
+              stream, workspace, quantized_activations, gate_weights, scratch,
+              token_count, selected_experts, expert_count, matrixRows, K,
+              gateFormat);
+        return status != 0 ? status
+                           : hip_kquant_moe_glu_fused_f32(
+                                 stream, scratch, output, expert_ids, rows, N,
+                                 expert_count, expert_rows, gate_row_offset,
+                                 up_row_offset, static_cast<int>(gelu), alpha,
+                                 beta, limit, flag);
+      }
       if (status == 0)
         status = hip_kquant_mmq_moe_matmul(
             stream, workspace, quantized_activations, gate_weights, scratch,
@@ -880,34 +904,31 @@ int wrap_kquant_mul_mat_id_swiglu_q8_1(
             token_count, selected_experts, expert_count, N, K, upFormat);
       if (status != 0)
         return status;
-      if (!gate_bias && !up_bias && limit <= 0.0f)
+      if (!gelu && !gate_bias && !up_bias && limit <= 0.0f)
         return hip_swiglu(stream, scratch, output, output, outputFloats,
                           HIP_DTYPE_FLOAT32);
+      if (gelu && !gate_bias && !up_bias)
+        return hip_kquant_glu_f32(stream, scratch, output, output, outputFloats,
+                                  HIP_KQUANT_GLU_GELU_TANH);
       return hip_kquant_moe_glu_f32(stream, scratch, output, output, expert_ids,
                                     static_cast<const float *>(gate_bias),
-                                    static_cast<const float *>(up_bias),
-                                    token_count * selected_experts, N,
-                                    expert_count, alpha, beta, limit, flag);
+                                    static_cast<const float *>(up_bias), rows,
+                                    N, expert_count, alpha, beta, limit, flag);
     }
+    unsigned *counters = nullptr;
     if (quantized_output) {
-      unsigned *counters =
-          q8BlockCounters(state, token_count * selected_experts, N);
+      counters = q8BlockCounters(state, rows, N);
       if (!counters)
         return -1;
       quantized = true;
-      return hip_kquant_mul_mat_id_swiglu_q8_1_q8out(
-          stream, quantized_activations, gate_weights, up_weights, expert_ids,
-          output, token_count, activation_routes, selected_experts,
-          expert_count, N, K, gateFormat, upFormat,
-          static_cast<const float *>(gate_bias),
-          static_cast<const float *>(up_bias), alpha, beta, limit, flag,
-          quantized_output, counters);
     }
-    return hip_kquant_mul_mat_id_swiglu_q8_1(
+    return hip_kquant_mul_mat_id_glu_q8_1(
         stream, quantized_activations, gate_weights, up_weights, expert_ids,
         output, token_count, activation_routes, selected_experts, expert_count,
         N, K, gateFormat, upFormat, static_cast<const float *>(gate_bias),
-        static_cast<const float *>(up_bias), alpha, beta, limit, flag);
+        static_cast<const float *>(up_bias), alpha, beta, limit,
+        static_cast<int>(gelu), expert_rows, gate_row_offset, up_row_offset,
+        flag, quantized ? quantized_output : nullptr, counters);
   }();
   return flagFailure(
       state, quantizeAfter(state, status, quantized, output, quantized_output,
@@ -919,10 +940,14 @@ int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
     const void *packed_weights, const int32_t *expert_ids,
     const float *route_weights, float *output, int64_t token_count,
     int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
-    int64_t format_id, const void *bias) {
+    int64_t format_id, const void *bias, const float *addend,
+    const float *addend_gate, const void *shared_activation,
+    const void *shared_weights, int64_t shared_K, int64_t shared_format_id,
+    const float *expert_scale) {
   return flagFailure(state, [&]() -> int {
     if (!quantized_activations || !packed_weights || !expert_ids ||
         !route_weights || !output ||
+        (addend_gate && !addend && !shared_activation) ||
         !validRoutedCall("wrap_kquant_mul_mat_id_weighted_sum_q8_1", state,
                          token_count, selected_experts, selected_experts,
                          expert_count, N, K, {format_id}))
@@ -933,11 +958,26 @@ int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
       return -1;
     const int format = kernelFormat(format_id);
     const int64_t projectedFloats = token_count * selected_experts * N;
+    // A shared expert's down projection: made by the decode kernel when its
+    // weights are Q8_0, else made into the output first and added from
+    // there (each element read before it is written).
+    const bool mmq = hip_kquant_mmq_moe_is_supported(
+        token_count, selected_experts, expert_count, N, K, format);
+    const bool sharedInKernel =
+        shared_activation && !mmq &&
+        kernelFormat(shared_format_id) == HIP_KQUANT_FORMAT_Q8_0;
+    if (shared_activation && !sharedInKernel) {
+      if (int status = wrap_kquant_matmul_q8_1(
+              state, shared_activation, shared_weights, output, token_count, N,
+              shared_K, 1, shared_format_id, /*quantizedOutput=*/nullptr, 0, 0,
+              /*values=*/nullptr, 0))
+        return status;
+      addend = output;
+    }
     RoutedBytes bytes;
     void *workspace = nullptr;
     float *scratch = nullptr;
-    if (hip_kquant_mmq_moe_is_supported(token_count, selected_experts,
-                                        expert_count, N, K, format) &&
+    if (mmq &&
         getRoutedBytes(token_count, selected_experts, expert_count, N, K,
                        format_id, token_count * N, bytes) &&
         getRoutedMmqBuffers(state, token_count, selected_experts, expert_count,
@@ -957,11 +997,15 @@ int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
       return hip_kquant_moe_weighted_sum_f32(
           stream, scratch, expert_ids, route_weights,
           static_cast<const float *>(bias), output, token_count,
-          selected_experts, N, expert_count, flag);
+          selected_experts, N, expert_count, flag, addend, addend_gate,
+          expert_scale);
     }
     return hip_kquant_mul_mat_id_weighted_sum_q8_1(
         stream, quantized_activations, packed_weights, expert_ids,
         route_weights, static_cast<const float *>(bias), output, token_count,
-        selected_experts, expert_count, N, K, format, flag);
+        selected_experts, expert_count, N, K, format, flag,
+        sharedInKernel ? nullptr : addend, addend_gate,
+        sharedInKernel ? shared_activation : nullptr, shared_weights, shared_K,
+        kernelFormat(shared_format_id), expert_scale);
   }());
 }
