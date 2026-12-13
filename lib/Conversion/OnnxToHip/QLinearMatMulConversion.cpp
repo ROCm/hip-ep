@@ -89,10 +89,13 @@ struct QLinearMatMulToHip : public RewritePattern {
         bType.getRank() != 2 || resultType.getRank() != 2)
       return rewriter.notifyMatchFailure(
           op, "onnx.QLinearMatMul lowering expects rank-2 a, b, and result");
-    if (!aType.hasStaticShape() || !bType.hasStaticShape() ||
-        !resultType.hasStaticShape())
+    // b is the weight and must be static: N and the contracting K come from
+    // it. A's M and K and the result's M may be dynamic. The lowering reads
+    // them from the memref at runtime, and the init buffer takes the result's
+    // M from a.
+    if (!bType.hasStaticShape())
       return rewriter.notifyMatchFailure(
-          op, "onnx.QLinearMatMul lowering expects static shapes");
+          op, "onnx.QLinearMatMul lowering expects a static b shape");
 
     if (!isEightBit(aType.getElementType()) ||
         !isEightBit(bType.getElementType()) ||
@@ -100,14 +103,22 @@ struct QLinearMatMulToHip : public RewritePattern {
       return rewriter.notifyMatchFailure(
           op, "onnx.QLinearMatMul a, b, and result must be 8-bit");
 
-    int64_t m = aType.getDimSize(0);
-    int64_t k = aType.getDimSize(1);
+    // Only static extents are compared. A dynamic M or K is ordered by the
+    // runtime. The result's N must be static: it comes from b, and the init
+    // buffer takes its dynamic dims from a.
+    int64_t k = bType.getDimSize(0);
     int64_t n = bType.getDimSize(1);
-    if (m < 1 || k < 1 || n < 1)
-      return rewriter.notifyMatchFailure(op, "M, K, and N must be positive");
-    if (bType.getDimSize(0) != k)
+    if (k < 1 || n < 1)
+      return rewriter.notifyMatchFailure(op, "K and N must be positive");
+    if (!aType.isDynamicDim(0) && aType.getDimSize(0) < 1)
+      return rewriter.notifyMatchFailure(op, "M must be positive");
+    if (!aType.isDynamicDim(1) && aType.getDimSize(1) != k)
       return rewriter.notifyMatchFailure(op, "b rows must equal a columns");
-    if (resultType.getDimSize(0) != m || resultType.getDimSize(1) != n)
+    if (resultType.getDimSize(1) != n)
+      return rewriter.notifyMatchFailure(
+          op, "result shape must be [M, N] from a [M, K] and b [K, N]");
+    if (!aType.isDynamicDim(0) && !resultType.isDynamicDim(0) &&
+        aType.getDimSize(0) != resultType.getDimSize(0))
       return rewriter.notifyMatchFailure(
           op, "result shape must be [M, N] from a [M, K] and b [K, N]");
 

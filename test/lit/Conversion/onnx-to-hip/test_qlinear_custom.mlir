@@ -291,4 +291,23 @@ module {
     // CHECK: hip.quantize_linear
     return %y : tensor<1x8xi8>
   }
+
+  // com.microsoft QLinearSigmoid, 5 operands: X, x_scale, x_zp, y_scale, y_zp.
+  // Decomposed to DequantizeLinear, Sigmoid, QuantizeLinear, as LeakyRelu is.
+  func.func @qlinear_sigmoid(%x: tensor<1x768xui8>) -> tensor<1x768xui8> {
+    // CHECK-LABEL: func.func @qlinear_sigmoid
+    %x_scale = "onnx.Constant"() {value = dense<0.5> : tensor<f32>} : () -> tensor<f32>
+    %x_zp = "onnx.Constant"() {value = dense<128> : tensor<ui8>} : () -> tensor<ui8>
+    %y_scale = "onnx.Constant"() {value = dense<0.00390625> : tensor<f32>} : () -> tensor<f32>
+    %y_zp = "onnx.Constant"() {value = dense<0> : tensor<ui8>} : () -> tensor<ui8>
+    %y = "onnx.Custom"(%x, %x_scale, %x_zp, %y_scale, %y_zp) {
+      domain_name = "com.microsoft", function_name = "QLinearSigmoid"
+    } : (tensor<1x768xui8>, tensor<f32>, tensor<ui8>, tensor<f32>, tensor<ui8>) -> tensor<1x768xui8>
+
+    // CHECK-NOT: onnx.Custom
+    // CHECK: hip.dequantize_linear
+    // CHECK: hip.sigmoid
+    // CHECK: hip.quantize_linear
+    return %y : tensor<1x768xui8>
+  }
 }

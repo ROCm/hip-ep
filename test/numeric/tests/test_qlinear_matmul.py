@@ -268,6 +268,40 @@ def _make_requant_matmul(
     return model, a
 
 
+def _set_dim(value_info, index: int, name: str) -> None:
+    """Make one static dim of a graph value symbolic, so the model accepts any
+    size there at runtime."""
+    dim = value_info.type.tensor_type.shape.dim[index]
+    dim.ClearField("dim_value")
+    dim.dim_param = name
+
+
+class TestQLinearMatMulDynamicShape:
+    """A dynamic M, and M with K, on a and the output, as a detector's box head
+    produces. b stays static, so N and K are known."""
+
+    @pytest.mark.parametrize("m", [1, 7])
+    def test_dynamic_m(self, model_runner, m):
+        model = _make_qlinear_matmul(3, 4, 5, 0)
+        _set_dim(model.graph.input[0], 0, "M")
+        _set_dim(model.graph.output[0], 0, "M")
+
+        x = np.random.default_rng(23).integers(0, 5, size=(m, 4), dtype=np.uint8)
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    def test_dynamic_m_and_k(self, model_runner):
+        """K on a is symbolic too. At runtime it must still equal b's 4 rows."""
+        model = _make_qlinear_matmul(3, 4, 5, 0)
+        _set_dim(model.graph.input[0], 0, "M")
+        _set_dim(model.graph.input[0], 1, "K")
+        _set_dim(model.graph.output[0], 0, "M")
+
+        x = np.random.default_rng(29).integers(0, 5, size=(5, 4), dtype=np.uint8)
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+
 class TestQLinearMatMulRequantize:
     """Full-range activations and zero points with an f32 requantize.
 

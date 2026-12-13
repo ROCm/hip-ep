@@ -1,10 +1,11 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
-// hip.qlinear_matmul accepts static rank-2 shapes with a matching contracting
-// dimension. A's and Y's scale and zero point are one element. B's may be one
-// element or one value per column. A mismatch is rejected before lowering,
-// where the runtime call would read or write the wrong extent.
+// hip.qlinear_matmul accepts rank-2 shapes with a matching contracting
+// dimension. b must be static, since N and K come from it. a's M and K and the
+// output's M may be dynamic. A's and Y's scale and zero point are one element.
+// B's may be one element or one value per column. A mismatch is rejected before
+// lowering, where the runtime call would read or write the wrong extent.
 //
 // RUN: hip-mlir-opt --split-input-file --verify-diagnostics %s | FileCheck %s
 
@@ -72,23 +73,68 @@ func.func @qlinear_matmul_output_mismatch(%ctx: !hip.context,
 
 // -----
 
-func.func @qlinear_matmul_dynamic_shape(%ctx: !hip.context,
-                                        %a: tensor<?x4xui8>,
-                                        %as: tensor<f32>,
-                                        %az: tensor<ui8>,
-                                        %b: tensor<4x3xi8>,
-                                        %bs: tensor<f32>,
-                                        %bz: tensor<i8>,
-                                        %ys: tensor<f32>,
-                                        %yz: tensor<ui8>,
-                                        %y: tensor<?x3xui8>) -> tensor<?x3xui8> {
-  // expected-error @below {{a, b, and output must have static shapes}}
+// A dynamic M (the rows of a and of the output) is accepted: the runtime reads
+// it from the memref. b stays static, so K and N are known.
+func.func @qlinear_matmul_dynamic_m(%ctx: !hip.context,
+                                    %a: tensor<?x4xui8>,
+                                    %as: tensor<f32>,
+                                    %az: tensor<ui8>,
+                                    %b: tensor<4x3xi8>,
+                                    %bs: tensor<f32>,
+                                    %bz: tensor<i8>,
+                                    %ys: tensor<f32>,
+                                    %yz: tensor<ui8>,
+                                    %y: tensor<?x3xui8>) -> tensor<?x3xui8> {
   %r = hip.qlinear_matmul(%ctx) ins(%a, %as, %az, %b, %bs, %bz, %ys, %yz :
       tensor<?x4xui8>, tensor<f32>, tensor<ui8>,
       tensor<4x3xi8>, tensor<f32>, tensor<i8>,
       tensor<f32>, tensor<ui8>)
     outs(%y : tensor<?x3xui8>) : tensor<?x3xui8>
   return %r : tensor<?x3xui8>
+}
+
+// -----
+
+// b is the weight: its shape sets N and K, so it must be static.
+func.func @qlinear_matmul_dynamic_b(%ctx: !hip.context,
+                                    %a: tensor<2x4xui8>,
+                                    %as: tensor<f32>,
+                                    %az: tensor<ui8>,
+                                    %b: tensor<?x3xi8>,
+                                    %bs: tensor<f32>,
+                                    %bz: tensor<i8>,
+                                    %ys: tensor<f32>,
+                                    %yz: tensor<ui8>,
+                                    %y: tensor<2x3xui8>) -> tensor<2x3xui8> {
+  // expected-error @below {{b must have a static shape}}
+  %r = hip.qlinear_matmul(%ctx) ins(%a, %as, %az, %b, %bs, %bz, %ys, %yz :
+      tensor<2x4xui8>, tensor<f32>, tensor<ui8>,
+      tensor<?x3xi8>, tensor<f32>, tensor<i8>,
+      tensor<f32>, tensor<ui8>)
+    outs(%y : tensor<2x3xui8>) : tensor<2x3xui8>
+  return %r : tensor<2x3xui8>
+}
+
+// -----
+
+// The output's N comes from b, so a dynamic N is rejected.
+func.func @qlinear_matmul_dynamic_n(%ctx: !hip.context,
+                                    %a: tensor<2x4xui8>,
+                                    %as: tensor<f32>,
+                                    %az: tensor<ui8>,
+                                    %b: tensor<4x3xi8>,
+                                    %bs: tensor<f32>,
+                                    %bz: tensor<i8>,
+                                    %ys: tensor<f32>,
+                                    %yz: tensor<ui8>,
+                                    %y: tensor<2x?xui8>) -> tensor<2x?xui8> {
+  // expected-error @below {{output shape must be [M, N]}}
+  %r = hip.qlinear_matmul(%ctx) ins(%a, %as, %az, %b, %bs, %bz, %ys, %yz :
+      tensor<2x4xui8>, tensor<f32>, tensor<ui8>,
+      tensor<4x3xi8>, tensor<f32>, tensor<i8>,
+      tensor<f32>, tensor<ui8>)
+    outs(%y : tensor<2x?xui8>) : tensor<2x?xui8>
+  return %r : tensor<2x?xui8>
 }
 
 // -----

@@ -273,6 +273,41 @@ def _make_requant_conv(
     return model, _random_q(rng, x_dtype, x_shape)
 
 
+def _set_dim(value_info, index: int, name: str) -> None:
+    """Make one static dim of a graph value symbolic, so the model accepts any
+    size there at runtime."""
+    dim = value_info.type.tensor_type.shape.dim[index]
+    dim.ClearField("dim_value")
+    dim.dim_param = name
+
+
+class TestQLinearConvDynamicSpatial:
+    """Dynamic H and W on the input and output. The output's spatial extent
+    follows the convolution formula, not the input's, so the init buffer must
+    be sized from it."""
+
+    @pytest.mark.parametrize("hw", [(8, 8), (5, 9)])
+    def test_stride2_with_bias(self, model_runner, hw):
+        model = _make_qlinear_conv(
+            [1, 3, 8, 8],
+            [4, 3, 3, 3],
+            group=1,
+            stride=2,
+            pad=1,
+            bias=True,
+            per_channel=False,
+        )
+        _set_dim(model.graph.input[0], 2, "H")
+        _set_dim(model.graph.input[0], 3, "W")
+        _set_dim(model.graph.output[0], 2, "Ho")
+        _set_dim(model.graph.output[0], 3, "Wo")
+
+        h, w = hw
+        x = np.random.default_rng(31).integers(0, 5, size=(1, 3, h, w), dtype=np.uint8)
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+
 class TestQLinearConvRequantize:
     """Full-range activations and zero points with an f32 requantize.
 
