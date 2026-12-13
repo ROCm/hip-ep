@@ -282,6 +282,13 @@ tryLowerQuantMatmul(mlir::PatternRewriter &rewriter, mlir::Operation *op,
       !resultType.hasStaticShape() || bType.getRank() != 2 ||
       !resultType.getElementType().isSignlessInteger(32))
     return mlir::failure();
+  // A zero extent, such as an empty M or K, gives zero-sized tensors that the
+  // TOSA lowering of hip.quant_matmul cannot represent. The cast/sub/hip.matmul
+  // path has nothing to launch for an empty result and handles it.
+  for (mlir::RankedTensorType type : {aType, bType, resultType}) {
+    if (llvm::is_contained(type.getShape(), 0))
+      return mlir::failure();
+  }
   // Retyping si8 to signless i8 needs a tensor.bitcast, which rocMLIR leaves
   // outside the kernel and One-Shot Bufferize cannot handle.
   if (aType.getElementType().isSignedInteger(8) ||

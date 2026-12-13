@@ -278,6 +278,13 @@ static mlir::LogicalResult tryLowerQuantConv(
     llvm::ArrayRef<int64_t> padsIn, int64_t group) {
   if (!inMainGraphEntry(op) || inputType.isDynamicDim(0))
     return mlir::failure();
+  // A zero extent, such as an empty batch, gives zero-sized tensors that the
+  // TOSA lowering of hip.quant_conv cannot represent. The cast/sub/hip.conv
+  // path has nothing to launch for an empty result and handles it.
+  for (mlir::RankedTensorType type : {inputType, weightType, resultType}) {
+    if (llvm::is_contained(type.getShape(), 0))
+      return mlir::failure();
+  }
   // hip.quant_conv verifies a signless i32 accumulator. An explicitly signed
   // si32 result is the same bits, and the cast/sub/hip.conv path already
   // casts back to that type.
@@ -356,12 +363,23 @@ static mlir::LogicalResult tryLowerQuantConv(
     xZp = {};
   if (wZp && rebasedZeroPointIsZero(wZp))
     wZp = {};
+  // x_zero_point is one value for every image, so the terms built from it
+  // alone are the same for each image. They are computed for a single image
+  // and the add/sub broadcasts them over the batch, which avoids a zero-point
+  // buffer and a correction convolution per image.
+  auto oneImage = [](mlir::RankedTensorType type) {
+    llvm::SmallVector<int64_t> shape(type.getShape());
+    shape[0] = 1;
+    return mlir::RankedTensorType::get(shape, type.getElementType());
+  };
+  const mlir::RankedTensorType xZpInputType = oneImage(inputType);
+  const mlir::RankedTensorType xZpResultType = oneImage(resultType);
   // hip.quant_conv rebases a uint8 input by 128 itself. A uint8 x_zero_point
   // broadcast to the input shape gets the same rebase in its correction
   // convolution, so neither needs a cast here.
   if (xZp) {
     xZp = alignZeroPoint(rewriter, loc, xZp, inputType, /*perChannel=*/false);
-    xZp = broadcastTo(rewriter, loc, context, xZp, inputType);
+    xZp = broadcastTo(rewriter, loc, context, xZp, xZpInputType);
   }
   if (wZp) {
     wZp = toSigned8(rewriter, loc, context, wZp);
@@ -371,15 +389,16 @@ static mlir::LogicalResult tryLowerQuantConv(
     wZp = broadcastTo(rewriter, loc, context, wZp, weightType);
   }
 
-  auto quant = [&](mlir::Value lhs, mlir::Value rhs) {
-    mlir::Value init = createEmptyTensor(rewriter, loc, resultType, lhs);
-    return mlir::hip::QuantConvOp::create(
-               rewriter, loc, mlir::TypeRange{resultType}, context, lhs, rhs,
-               init, rewriter.getI64ArrayAttr(kernelShape),
-               rewriter.getI64ArrayAttr(strides),
-               rewriter.getI64ArrayAttr(pads),
-               rewriter.getI64ArrayAttr(dilations),
-               rewriter.getI64IntegerAttr(group))
+  auto quant = [&](mlir::Value lhs, mlir::Value rhs,
+                   mlir::RankedTensorType type) {
+    mlir::Value init = createEmptyTensor(rewriter, loc, type, lhs);
+    return mlir::hip::QuantConvOp::create(rewriter, loc, mlir::TypeRange{type},
+                                          context, lhs, rhs, init,
+                                          rewriter.getI64ArrayAttr(kernelShape),
+                                          rewriter.getI64ArrayAttr(strides),
+                                          rewriter.getI64ArrayAttr(pads),
+                                          rewriter.getI64ArrayAttr(dilations),
+                                          rewriter.getI64IntegerAttr(group))
         .getResult(0);
   };
   auto combine = [&](bool add, mlir::Value lhs, mlir::Value rhs) {
@@ -391,13 +410,13 @@ static mlir::LogicalResult tryLowerQuantConv(
         ->getResult(0);
   };
 
-  mlir::Value acc = quant(input, weight);
+  mlir::Value acc = quant(input, weight, resultType);
   if (xZp)
-    acc = combine(/*add=*/false, acc, quant(xZp, weight));
+    acc = combine(/*add=*/false, acc, quant(xZp, weight, xZpResultType));
   if (wZp)
-    acc = combine(/*add=*/false, acc, quant(input, wZp));
+    acc = combine(/*add=*/false, acc, quant(input, wZp, resultType));
   if (xZp && wZp)
-    acc = combine(/*add=*/true, acc, quant(xZp, wZp));
+    acc = combine(/*add=*/true, acc, quant(xZp, wZp, xZpResultType));
 
   if (is1D) {
     llvm::SmallVector<int64_t> collapsed(

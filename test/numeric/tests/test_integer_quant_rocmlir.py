@@ -53,7 +53,16 @@ def _onnx_type(array: np.ndarray) -> int:
 
 
 def _conv_integer(
-    x, w, *, x_zp=None, w_zp=None, runtime_x_zp=False, strides, pads, group=1
+    x,
+    w,
+    *,
+    x_zp=None,
+    w_zp=None,
+    runtime_x_zp=False,
+    strides,
+    pads,
+    group=1,
+    dilations=None,
 ):
     """ConvInteger with w and the zero points as initializers.
 
@@ -61,10 +70,12 @@ def _conv_integer(
     a graph input instead, so its correction cannot fold to a constant.
     """
     spatial = x.ndim - 2
+    dilations = dilations or [1] * spatial
     out = [x.shape[0], w.shape[0]]
     for i in range(spatial):
         padded = x.shape[2 + i] + pads[i] + pads[spatial + i]
-        out.append((padded - w.shape[2 + i]) // strides[i] + 1)
+        span = dilations[i] * (w.shape[2 + i] - 1) + 1
+        out.append((padded - span) // strides[i] + 1)
     inputs = [helper.make_tensor_value_info("x", _onnx_type(x), list(x.shape))]
     inits = [numpy_helper.from_array(w, "w")]
     names = ["x", "w"]
@@ -87,7 +98,7 @@ def _conv_integer(
         kernel_shape=list(w.shape[2:]),
         strides=strides,
         pads=pads,
-        dilations=[1] * spatial,
+        dilations=dilations,
         group=group,
     )
     y_info = helper.make_tensor_value_info("y", TensorProto.INT32, out)
@@ -426,6 +437,74 @@ class TestConvIntegerCoverage:
         )
         actual, expected = model_runner.run_sample(model, [x])
         assert np.abs(expected[0]).max() > 2**24, "sums stay f32-exact"
+        rocmlir_ir.assert_quantized("hip.quant_conv", _CONV_PRODUCTS, "hip.conv")
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    def test_batched_runtime_zero_point(self, model_runner, rocmlir_ir):
+        # x_zero_point is one value for every image, so the terms built from it
+        # alone are computed for a single image and broadcast over the batch.
+        # Three different images, a graph-input zero point, and padding in the
+        # window catch a correction that reaches only the first image or is
+        # computed from the wrong window.
+        rng = np.random.default_rng(70)
+        x = _random(rng, (3, 8, 7, 7), np.uint8)
+        w = _random(rng, (8, 8, 3, 3), np.int8)
+        model = _conv_integer(
+            x,
+            w,
+            x_zp=np.uint8(0),
+            w_zp=np.int8(-5),
+            runtime_x_zp=True,
+            strides=[2, 2],
+            pads=[1, 2, 0, 1],
+        )
+        x_zp = np.asarray(113, dtype=np.uint8)
+        actual, expected = model_runner.run_sample(model, [x, x_zp])
+        rocmlir_ir.assert_quantized("hip.quant_conv", _CONV_PRODUCTS, "hip.conv")
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    def test_batched_grouped_per_channel_zero_point(self, model_runner, rocmlir_ir):
+        # Batch above one with a per-channel w zero point: only the x terms are
+        # computed per image, the w terms still see the whole batch.
+        rng = np.random.default_rng(71)
+        x = _random(rng, (3, 8, 6, 6), np.uint8)
+        w = _random(rng, (8, 4, 3, 3), np.uint8)
+        w_zp = _random(rng, (8,), np.uint8)
+        x_zp = np.uint8(59)
+        window = {"strides": [1, 1], "pads": [1, 1, 1, 1], "group": 2}
+        model = _conv_integer(x, w, x_zp=x_zp, w_zp=w_zp, **window)
+        reference = _conv_reference_f32(x, w, x_zp, w_zp, **window)
+        actual, expected = model_runner.run_sample(
+            model, [x], reference="cpu", reference_model=reference
+        )
+        rocmlir_ir.assert_quantized("hip.quant_conv", _CONV_PRODUCTS, "hip.conv")
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    @pytest.mark.parametrize(
+        "dilations,pads,strides",
+        [
+            ([2, 2], [2, 2, 2, 2], [1, 1]),
+            ([2, 3], [2, 3, 1, 0], [2, 1]),
+            ([3, 1], [0, 0, 0, 0], [1, 1]),
+        ],
+        ids=["dilation2_same", "dilation_2x3_strided_asymmetric", "dilation3_valid"],
+    )
+    def test_dilated(self, model_runner, rocmlir_ir, dilations, pads, strides):
+        # A dilated window spreads the taps, so the padding-aware correction
+        # convolutions of the zero points must use the same dilation.
+        rng = np.random.default_rng(72)
+        x = _random(rng, (2, 8, 11, 10), np.uint8)
+        w = _random(rng, (8, 8, 3, 3), np.int8)
+        model = _conv_integer(
+            x,
+            w,
+            x_zp=np.uint8(97),
+            w_zp=np.int8(-5),
+            strides=strides,
+            pads=pads,
+            dilations=dilations,
+        )
+        actual, expected = model_runner.run_sample(model, [x])
         rocmlir_ir.assert_quantized("hip.quant_conv", _CONV_PRODUCTS, "hip.conv")
         compare_outputs(actual, expected, atol=0, rtol=0)
 
