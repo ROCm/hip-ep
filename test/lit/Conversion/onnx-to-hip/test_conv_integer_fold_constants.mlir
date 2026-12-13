@@ -153,3 +153,29 @@ module {
 // CHECK: hip.add
 // CHECK: tensor.collapse_shape
 // CHECK-NOT: hip.quant_conv
+// -----
+
+// A correction past the folding limit stays at run time. The result image
+// here is 128 * 1024 * 1024 elements, above kMaxFoldedIntegerElements
+// (2^26), so x_zero_point's term is a correction convolution and no i32
+// constant is built for it, even though the weight and x_zero_point are
+// constant. The weight is small and still folds.
+module {
+  func.func @main_graph(%x: tensor<1x1x1024x1024xi8>)
+      -> tensor<1x128x1024x1024xi32> {
+    %w = hip.constant {value = dense<1> : tensor<128x1x1x1xi8>} : tensor<128x1x1x1xi8>
+    %xzp = hip.constant {value = dense<3> : tensor<i8>} : tensor<i8>
+    %y = "onnx.ConvInteger"(%x, %w, %xzp) {
+      kernel_shape = [1, 1], strides = [1, 1], dilations = [1, 1],
+      pads = [0, 0, 0, 0], group = 1 : i64, auto_pad = "NOTSET"
+    } : (tensor<1x1x1024x1024xi8>, tensor<128x1x1x1xi8>, tensor<i8>)
+        -> tensor<1x128x1024x1024xi32>
+    return %y : tensor<1x128x1024x1024xi32>
+  }
+}
+
+// CHECK-LABEL: func.func @main_graph
+// CHECK: hip.quant_conv
+// CHECK: hip.quant_conv
+// CHECK: hip.sub
+// CHECK-NOT: tensor<1x128x1024x1024xi32>}

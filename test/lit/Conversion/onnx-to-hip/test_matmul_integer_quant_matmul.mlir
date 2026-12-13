@@ -311,3 +311,26 @@ module {
 // CHECK-LABEL: func.func @not_main
 // CHECK-NOT: hip.quant_matmul
 // CHECK: hip.matmul
+// -----
+
+// N past the folding limit keeps the zero-point terms at run time: B is
+// 1 x (2^26 + 1), so neither the column sums nor the za * zb * K bias is
+// built as an N-element constant, even though both zero points are constant.
+module {
+  func.func @main_graph(%a: tensor<1x1xi8>) -> tensor<1x67108865xi32> {
+    %b = hip.constant {value = dense<1> : tensor<1x67108865xi8>} : tensor<1x67108865xi8>
+    %azp = hip.constant {value = dense<2> : tensor<i8>} : tensor<i8>
+    %bzp = hip.constant {value = dense<3> : tensor<i8>} : tensor<i8>
+    %y = "onnx.MatMulInteger"(%a, %b, %azp, %bzp) : (
+        tensor<1x1xi8>, tensor<1x67108865xi8>, tensor<i8>, tensor<i8>)
+        -> tensor<1x67108865xi32>
+    return %y : tensor<1x67108865xi32>
+  }
+}
+
+// CHECK-LABEL: func.func @main_graph
+// CHECK: hip.quant_matmul
+// CHECK: hip.quant_matmul
+// CHECK: hip.quant_matmul
+// CHECK-NOT: hip.constant {{.*}}tensor<1x67108865xi32>}
+// CHECK: hip.add

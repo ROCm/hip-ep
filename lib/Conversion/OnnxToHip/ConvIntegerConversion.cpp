@@ -284,9 +284,13 @@ static std::optional<llvm::SmallVector<int16_t>>
 broadcastWeightZeroPoint(llvm::ArrayRef<int16_t> zp,
                          mlir::RankedTensorType zpType,
                          llvm::ArrayRef<int64_t> weightShape, int64_t offset) {
+  // A broadcast past the folding limit is never used, so do not allocate it.
   int64_t total = 1;
-  for (int64_t dim : weightShape)
+  for (int64_t dim : weightShape) {
+    if (dim > 0 && total > kMaxFoldedIntegerElements / dim)
+      return std::nullopt;
     total *= dim;
+  }
   llvm::SmallVector<int16_t> out(total);
   if (zp.size() == 1) {
     std::fill(out.begin(), out.end(), static_cast<int16_t>(zp[0] - offset));
@@ -588,8 +592,19 @@ static mlir::LogicalResult tryLowerQuantConv(
   // correction convolution at runtime.
   const llvm::ArrayRef<int64_t> resultShape = resultType.getShape();
   const int64_t imageSize = resultShape[1] * resultShape[2] * resultShape[3];
-  llvm::SmallVector<int32_t> foldedCorrection(imageSize, 0);
+  // The folded constant holds one image of the result, and each of its
+  // elements sums kh*kw taps. Both are bounded like the weight is, so the
+  // compiler's scratch and work stay limited; above the limit the terms stay
+  // runtime corrections. The correction buffer is allocated on first use.
+  const bool canFoldCorrection =
+      canFold && imageSize <= kMaxFoldedIntegerElements &&
+      (weight4Shape[2] * weight4Shape[3] == 0 ||
+       imageSize <=
+           kMaxFoldedIntegerElements / (weight4Shape[2] * weight4Shape[3]));
+  llvm::SmallVector<int32_t> foldedCorrection;
   auto foldConstantTerm = [&](llvm::ArrayRef<int16_t> weightData, bool add) {
+    if (foldedCorrection.empty())
+      foldedCorrection.assign(imageSize, 0);
     llvm::SmallVector<int32_t> term =
         constantInputConv(*xZpRebased, weightData, weight4Shape, resultShape,
                           inputType.getDimSize(2), inputType.getDimSize(3),
@@ -605,7 +620,7 @@ static mlir::LogicalResult tryLowerQuantConv(
   if (wZp)
     acc = combine(/*add=*/false, acc, quant(input, wZp, resultType));
   if (xZp) {
-    if (xZpRebased && weightVals && canFold) {
+    if (xZpRebased && weightVals && canFoldCorrection) {
       foldConstantTerm(*weightVals, /*add=*/false);
     } else {
       acc = combine(/*add=*/false, acc,
@@ -613,7 +628,7 @@ static mlir::LogicalResult tryLowerQuantConv(
     }
   }
   if (xZp && wZp) {
-    if (xZpRebased && wZpRebased && canFold) {
+    if (xZpRebased && wZpRebased && canFoldCorrection) {
       foldConstantTerm(*wZpRebased, /*add=*/true);
     } else {
       acc = combine(/*add=*/true, acc,
@@ -621,6 +636,7 @@ static mlir::LogicalResult tryLowerQuantConv(
     }
   }
   if (llvm::any_of(foldedCorrection, [](int32_t v) { return v != 0; })) {
+    // Only reached when a term folded, so canFoldCorrection held.
     llvm::SmallVector<int64_t> shape(resultShape);
     shape[0] = 1;
     auto correctionType =

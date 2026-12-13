@@ -375,8 +375,11 @@ tryLowerQuantMatmul(mlir::PatternRewriter &rewriter, mlir::Operation *op,
       value = static_cast<int16_t>(value - offB);
   }
   // B's column sums, which only the a_zero_point term needs.
+  // The bias and the column sums hold N values, so N is bounded like B is;
+  // above the limit the terms stay runtime expressions.
+  const bool canFoldBias = n <= kMaxFoldedIntegerElements;
   llvm::SmallVector<int64_t> colsumVals;
-  if (needsA && bVals) {
+  if (needsA && bVals && canFoldBias) {
     colsumVals.assign(n, 0);
     for (int64_t row : llvm::seq<int64_t>(k))
       for (int64_t col : llvm::seq<int64_t>(n))
@@ -437,8 +440,14 @@ tryLowerQuantMatmul(mlir::PatternRewriter &rewriter, mlir::Operation *op,
 
   // Terms that depend only on constants are summed into one [1, N] i32 bias.
   // The int32 sums wrap, as the accumulator does.
-  llvm::SmallVector<int32_t> bias(n, 0);
+  // The bias is allocated by the first term that folds into it.
+  llvm::SmallVector<int32_t> bias;
   bool hasBias = false;
+  auto ensureBias = [&]() {
+    if (!hasBias)
+      bias.assign(n, 0);
+    hasBias = true;
+  };
   auto wrapAdd = [](int32_t lhs, int64_t rhs) {
     return static_cast<int32_t>(static_cast<uint32_t>(lhs) +
                                 static_cast<uint32_t>(rhs));
@@ -448,9 +457,9 @@ tryLowerQuantMatmul(mlir::PatternRewriter &rewriter, mlir::Operation *op,
   if (za) {
     if (zaVals && !colsumVals.empty()) {
       // za * colsum(b'), with both known.
+      ensureBias();
       for (int64_t col : llvm::seq<int64_t>(n))
         bias[col] = wrapAdd(bias[col], -(*zaVals)[0] * colsumVals[col]);
-      hasBias = true;
     } else {
       mlir::Value colsum;
       if (!colsumVals.empty()) {
@@ -481,13 +490,13 @@ tryLowerQuantMatmul(mlir::PatternRewriter &rewriter, mlir::Operation *op,
                                                 term);
   }
   if (za && zb) {
-    if (zaVals && zbVals) {
+    if (zaVals && zbVals && canFoldBias) {
       // za * zb * K, with both known: a scalar or a per-column row.
+      ensureBias();
       for (int64_t col : llvm::seq<int64_t>(n)) {
         const int64_t zbCol = (*zbVals)[zbVals->size() == 1 ? 0 : col];
         bias[col] = wrapAdd(bias[col], (*zaVals)[0] * zbCol * k);
       }
-      hasBias = true;
     } else {
       mlir::Value kConst =
           splatConstant(rewriter, loc, mlir::RankedTensorType::get({}, i32), k);
