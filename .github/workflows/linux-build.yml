@@ -9,6 +9,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   merge_group:
+    types: [checks_requested, destroyed]
   push:
     branches: [main, "release/**", "gpuep/releases/**"]
 
@@ -16,9 +17,13 @@ permissions:
   contents: read
   actions: read
 
+# A merge-queue run's ref is its queue branch, which GitHub names per group.
+# The run is cancelled when its group is destroyed (removal, or a rebuild that
+# replaces it). The destroyed event shares the key and its build is skipped
+# below. Merge queue runs are not baselines: later runs read only push runs.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
 
 env:
   # Pins (kept in lockstep with cmake/deps.txt).
@@ -28,11 +33,11 @@ env:
   # ORT is still built from source either way). Part of the ort-install cache
   # key. Remove a PR once its fix lands in the pinned ONNX Runtime release.
   ONNXRUNTIME_PR_PATCHES: ""
-  OGA_VERSION: "0.19.0"
+  OGA_VERSION: "0.20.0"
   # Space-separated microsoft/onnxruntime-genai PR numbers fetched from
   # pull/<n>.diff and applied on top of v<OGA_VERSION>. Part of the OGA cache
   # key. Remove a PR once it lands in the pinned OGA release.
-  OGA_PR_PATCHES: "2875"
+  OGA_PR_PATCHES: ""
   # The GPU arch the artifact targets. CI runners have no GPU, so it is passed
   # explicitly (build.py auto-detects from /sys on a real GPU host).
   HIP_ARCHITECTURES: gfx11-generic
@@ -40,6 +45,9 @@ env:
 
 jobs:
   build_required:
+    # A destroyed merge group has nothing to build. Its run only exists to
+    # cancel the run of the group it replaces (see concurrency).
+    if: github.event.action != 'destroyed'
     uses: ./.github/workflows/build-required.yml
 
   llvm:
