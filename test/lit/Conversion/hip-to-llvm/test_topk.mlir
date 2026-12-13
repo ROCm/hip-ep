@@ -17,7 +17,7 @@ module {
         outs(%values, %indices : memref<3x2xf32, 1>, memref<3x2xi64, 1>)
         {axis = 1 : i64, largest = true, sorted = true}
 
-    // CHECK: llvm.call @wrap_top_k({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, !llvm.ptr, i64, i64) -> i32
+    // CHECK: llvm.call @wrap_top_k({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, !llvm.ptr, i64, i64, i64) -> i32
     return
   }
 
@@ -37,7 +37,7 @@ module {
     // CHECK: llvm.extractvalue %{{.*}}[3, 0]
     // CHECK: llvm.extractvalue %{{.*}}[3, 1]
     // CHECK: llvm.mul
-    // CHECK: llvm.call @wrap_top_k({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, !llvm.ptr, i64, i64) -> i32
+    // CHECK: llvm.call @wrap_top_k({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, !llvm.ptr, i64, i64, i64) -> i32
     return
   }
 
@@ -57,7 +57,27 @@ module {
     // HIPDNN_EP_DATATYPE_BFLOAT16 = 2. The runtime rejects dtypes the kernel
     // does not implement.
     // CHECK: [[DT:%[0-9]+]] = llvm.mlir.constant(2 : i64) : i64
-    // CHECK-NEXT: llvm.call @wrap_top_k({{.*}}, [[DT]]) :
+    // CHECK-NEXT: [[SK:%[0-9]+]] = llvm.mlir.constant(-1 : i64) : i64
+    // CHECK-NEXT: llvm.call @wrap_top_k({{.*}}, [[DT]], [[SK]]) :
+    return
+  }
+
+  func.func @topk_constant_k(
+      %ctx: !hip.context,
+      %x: memref<1x8xf16, 1>,
+      %k: memref<1xi64, 1>,
+      %values: memref<1x3xf16, 1>,
+      %indices: memref<1x3xi64, 1>) {
+    // CHECK-LABEL: llvm.func @topk_constant_k
+
+    hip.top_k(%ctx)
+        ins(%x, %k : memref<1x8xf16, 1>, memref<1xi64, 1>)
+        outs(%values, %indices : memref<1x3xf16, 1>, memref<1x3xi64, 1>)
+        {axis = 1 : i64, largest = true, sorted = true, static_k = 3 : i64}
+
+    // A compile-time K is passed by value, so the runtime skips the read-back.
+    // CHECK: [[SK:%[0-9]+]] = llvm.mlir.constant(3 : i64) : i64
+    // CHECK-NEXT: llvm.call @wrap_top_k({{.*}}, [[SK]]) :
     return
   }
 }

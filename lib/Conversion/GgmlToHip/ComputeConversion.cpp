@@ -107,7 +107,7 @@ static hip::TopKOp createStaticTopK(OpBuilder &builder, Location loc,
   return hip::TopKOp::create(
       builder, loc, results, context, input, kTensor, valuesInit, indicesInit,
       builder.getI64IntegerAttr(axis), builder.getBoolAttr(largest),
-      builder.getBoolAttr(true));
+      builder.getBoolAttr(true), builder.getI64IntegerAttr(k));
 }
 
 struct SumRowsToHip final : OpRewritePattern<ggml::SumRowsOp> {

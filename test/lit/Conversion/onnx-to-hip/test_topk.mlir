@@ -64,4 +64,16 @@ module {
 
   // CHECK-LABEL: func.func @topk_smallest_unsorted
   // CHECK: hip.top_k(%{{.*}}) ins({{.*}}) outs({{.*}}) {axis = 1 : i64, largest = false, sorted = false}
+
+  // A constant K is carried as static_k.
+  func.func @topk_constant_k(
+      %x: tensor<1x8xf16>) -> (tensor<1x1xf16>, tensor<1x1xi64>) {
+    %k = "onnx.Constant"() {value = dense<1> : tensor<1xi64>} : () -> tensor<1xi64>
+    %values, %indices = "onnx.TopK"(%x, %k) {axis = -1 : si64}
+        : (tensor<1x8xf16>, tensor<1xi64>) -> (tensor<1x1xf16>, tensor<1x1xi64>)
+    return %values, %indices : tensor<1x1xf16>, tensor<1x1xi64>
+  }
+
+  // CHECK-LABEL: func.func @topk_constant_k
+  // CHECK: hip.top_k(%{{.*}}) ins({{.*}}) outs({{.*}}) {axis = 1 : i64, static_k = 1 : i64}
 }

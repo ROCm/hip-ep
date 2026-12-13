@@ -3149,6 +3149,9 @@ def Hip_TopKOp : Hip_DpsOp<"top_k"> {
       values - same element type as x
       indices - int64
 
+    `static_k`, when present, is K as a compile-time constant; the runtime
+    then does not read `k` back from the device.
+
     Example:
     ```mlir
     hip.top_k(%ctx)
@@ -3165,7 +3168,8 @@ def Hip_TopKOp : Hip_DpsOp<"top_k"> {
     Hip_TensorOrMemRef:$indices,
     DefaultValuedAttr<I64Attr, "-1">:$axis,
     DefaultValuedAttr<BoolAttr, "true">:$largest,
-    DefaultValuedAttr<BoolAttr, "true">:$sorted
+    DefaultValuedAttr<BoolAttr, "true">:$sorted,
+    OptionalAttr<I64Attr>:$static_k
   );
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $x `,` $k `:` type($x) `,` type($k) `)`

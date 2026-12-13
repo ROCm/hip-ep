@@ -34,7 +34,8 @@ static Value buildShapeArray(MemRefType type, Value memref, Location loc,
 
 // hip.top_k(ctx, x, k, values, indices, axis, largest, sorted)
 //   -> wrap_top_k(state, x, k, values, indices, axis, largest, sorted, rank,
-//                 x_shape_ptr, num_elements, data_type)
+//                 x_shape_ptr, num_elements, data_type, static_k)
+// static_k is the op's static_k attribute, or -1 when K is only on the device.
 struct TopKOpLowering : public ConvertOpToLLVMPattern<TopKOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
 
@@ -80,11 +81,14 @@ struct TopKOpLowering : public ConvertOpToLLVMPattern<TopKOp> {
 
     Value dataTypeVal =
         createI64Const(getHipdnnDataType(xType.getElementType()));
+    std::optional<int64_t> staticK = op.getStaticK();
+    Value staticKVal = createI64Const(staticK && *staticK >= 0 ? *staticK : -1);
 
-    SmallVector<Type, 12> paramTypes = {
+    SmallVector<Type, 13> paramTypes = {
         ptrType, ptrType, ptrType, ptrType, ptrType, // state, x, k, values, idx
         i64Type, i64Type, i64Type,                   // axis, largest, sorted
-        i64Type, ptrType, i64Type, i64Type};         // rank, shape, num, dtype
+        i64Type, ptrType, i64Type, i64Type,          // rank, shape, num, dtype
+        i64Type};                                    // static_k
 
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
         rewriter, module, kWrapTopK, paramTypes, i32Type);
@@ -93,7 +97,8 @@ struct TopKOpLowering : public ConvertOpToLLVMPattern<TopKOp> {
 
     SmallVector<Value> args = {statePtr,   xPtr,      kPtr,        valuesPtr,
                                indicesPtr, axisVal,   largestVal,  sortedVal,
-                               rankVal,    xShapeArr, numElements, dataTypeVal};
+                               rankVal,    xShapeArr, numElements, dataTypeVal,
+                               staticKVal};
 
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);

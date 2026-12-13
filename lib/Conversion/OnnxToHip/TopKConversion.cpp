@@ -152,12 +152,23 @@ TopKToHip::matchAndRewrite(mlir::Operation *op,
   if (!indicesInit)
     return rewriter.notifyMatchFailure(op, "failed to build indices init");
 
+  mlir::DenseElementsAttr kDense = getConstantDense(k);
+  if (!kDense)
+    if (auto cst = k.getDefiningOp<mlir::hip::ConstantOp>())
+      if (auto value = cst.getValueAttr())
+        kDense = mlir::dyn_cast<mlir::DenseElementsAttr>(value);
+  mlir::IntegerAttr staticK;
+  if (kDense && kDense.getNumElements() == 1 &&
+      mlir::isa<mlir::IntegerType>(kDense.getElementType()))
+    staticK = rewriter.getI64IntegerAttr(
+        (*kDense.getValues<llvm::APInt>().begin()).getSExtValue());
+
   // hip.top_k is multi-result and does not use the single-result inference
   // family, so pass explicit result types.
   auto hipOp = mlir::hip::TopKOp::create(
       rewriter, loc, mlir::TypeRange{valuesType, indicesType}, context, x, k,
       valuesInit, indicesInit, rewriter.getI64IntegerAttr(axis),
-      rewriter.getBoolAttr(largest), rewriter.getBoolAttr(sorted));
+      rewriter.getBoolAttr(largest), rewriter.getBoolAttr(sorted), staticK);
 
   rewriter.replaceOp(op, hipOp->getResults());
   return mlir::success();
