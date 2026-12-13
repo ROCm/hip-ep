@@ -310,4 +310,24 @@ module {
     // CHECK: hip.quantize_linear
     return %y : tensor<1x768xui8>
   }
+
+  // Dynamic input with an unranked result, as MaskRCNN-12-int8 produces.
+  // Sigmoid keeps the input shape, so the decomposition must not depend on
+  // the result being ranked.
+  func.func @qlinear_sigmoid_dynamic_unranked(%x: tensor<?x?xui8>) -> tensor<*xui8> {
+    // CHECK-LABEL: func.func @qlinear_sigmoid_dynamic_unranked
+    %x_scale = "onnx.Constant"() {value = dense<0.5> : tensor<f32>} : () -> tensor<f32>
+    %x_zp = "onnx.Constant"() {value = dense<128> : tensor<ui8>} : () -> tensor<ui8>
+    %y_scale = "onnx.Constant"() {value = dense<0.00390625> : tensor<f32>} : () -> tensor<f32>
+    %y_zp = "onnx.Constant"() {value = dense<0> : tensor<ui8>} : () -> tensor<ui8>
+    %y = "onnx.Custom"(%x, %x_scale, %x_zp, %y_scale, %y_zp) {
+      domain_name = "com.microsoft", function_name = "QLinearSigmoid"
+    } : (tensor<?x?xui8>, tensor<f32>, tensor<ui8>, tensor<f32>, tensor<ui8>) -> tensor<*xui8>
+
+    // CHECK-NOT: onnx.Custom
+    // CHECK: hip.dequantize_linear
+    // CHECK: hip.sigmoid
+    // CHECK: hip.quantize_linear
+    return %y : tensor<*xui8>
+  }
 }

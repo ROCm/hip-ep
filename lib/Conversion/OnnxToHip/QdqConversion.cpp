@@ -784,19 +784,28 @@ struct QLinearSigmoidToQdq : public mlir::RewritePattern {
     if (!x || !xScale || !yScale)
       return rewriter.notifyMatchFailure(op, "missing data or scale operand");
 
+    // Sigmoid keeps the shape, so the float intermediate takes the input's
+    // shape. The result may be unranked (MaskRCNN's QLinearSigmoid on a
+    // dynamic input), so it is not required to be ranked.
     auto inputType = mlir::dyn_cast<mlir::RankedTensorType>(x.getType());
+    if (!inputType)
+      return rewriter.notifyMatchFailure(op, "expected a ranked input");
     auto resultType =
-        mlir::dyn_cast<mlir::RankedTensorType>(op->getResult(0).getType());
-    if (!inputType || !resultType)
-      return rewriter.notifyMatchFailure(op, "expected ranked tensors");
-    if (inputType.getRank() != resultType.getRank())
-      return rewriter.notifyMatchFailure(op, "input and result rank differ");
-    for (int64_t i = 0; i < inputType.getRank(); ++i) {
-      int64_t inDim = inputType.getDimSize(i);
-      int64_t outDim = resultType.getDimSize(i);
-      if (inDim != mlir::ShapedType::kDynamic &&
-          outDim != mlir::ShapedType::kDynamic && inDim != outDim)
-        return rewriter.notifyMatchFailure(op, "input and result shape differ");
+        mlir::dyn_cast<mlir::ShapedType>(op->getResult(0).getType());
+    if (!resultType)
+      return rewriter.notifyMatchFailure(op, "expected a shaped result");
+    if (auto rankedResult =
+            mlir::dyn_cast<mlir::RankedTensorType>(resultType)) {
+      if (inputType.getRank() != rankedResult.getRank())
+        return rewriter.notifyMatchFailure(op, "input and result rank differ");
+      for (int64_t i = 0; i < inputType.getRank(); ++i) {
+        int64_t inDim = inputType.getDimSize(i);
+        int64_t outDim = rankedResult.getDimSize(i);
+        if (inDim != mlir::ShapedType::kDynamic &&
+            outDim != mlir::ShapedType::kDynamic && inDim != outDim)
+          return rewriter.notifyMatchFailure(op,
+                                             "input and result shape differ");
+      }
     }
     if (!isInt8Element(inputType.getElementType()) ||
         !isInt8Element(resultType.getElementType()))
@@ -806,9 +815,9 @@ struct QLinearSigmoidToQdq : public mlir::RewritePattern {
     mlir::Value dequantized =
         emitDequantize(rewriter, loc, x, xScale, xZp, f32TypeOf(inputType));
     mlir::Value activated = emitOnnxOp(rewriter, loc, "onnx.Sigmoid",
-                                       dequantized, f32TypeOf(resultType));
-    mlir::Value quantized =
-        emitQuantize(rewriter, loc, activated, yScale, yZp, resultType);
+                                       dequantized, f32TypeOf(inputType));
+    mlir::Value quantized = emitQuantize(rewriter, loc, activated, yScale, yZp,
+                                         op->getResult(0).getType());
     rewriter.replaceOp(op, quantized);
     return mlir::success();
   }
