@@ -15,12 +15,10 @@
 #define HIP_COMPILER_WINOGRADKERNEL_H
 
 #include <mlir/IR/BuiltinOps.h>
-#include <mlir/Support/LogicalResult.h>
 
 #include <llvm/Support/raw_ostream.h>
 
 #include <cstdint>
-#include <string>
 
 namespace mlir::hip {
 
@@ -47,25 +45,12 @@ struct WinogradConfig {
 WinogradConfig pickWinogradInstance(int64_t n, int64_t c, int64_t k, int64_t h,
                                     int64_t w);
 
-/// Parse "waves,fold_at_end,full_transform" (the HIPDNN_EP_WINOGRAD_CONFIG
-/// override, e.g. "8,1,0"). full_transform 1 is rejected: no raw-filter
-/// instance is compiled. Whether another configuration was compiled is
-/// checked at run time, not here.
-bool parseWinogradConfig(llvm::StringRef text, WinogradConfig &config);
-
-struct WinogradAssignOptions {
-  /// Run every conv with this runtime-shape instance; null: the rule's.
-  const WinogradConfig *forced = nullptr;
-  /// Allow the shape-class instances (`shape_class`).
-  bool shapeClass = true;
-};
-
 /// Record the configuration and the input guard of every hip.winograd_conv in
-/// `module`: `forced` when given, else the configuration already on the op
-/// (waves != 0), else pickWinogradInstance. With `log`, one
+/// `module`: the configuration already on the op (waves != 0), else
+/// pickWinogradInstance; a residual conv takes a residual instance. Every op
+/// may run its shape-class instance (`shape_class`). With `log`, one
 /// "[winograd] config" line per distinct conv (shape and epilogue).
-LogicalResult assignWinogradConfigs(ModuleOp module, llvm::raw_ostream *log,
-                                    const WinogradAssignOptions &options);
+void assignWinogradConfigs(ModuleOp module, llvm::raw_ostream *log);
 
 } // namespace mlir::hip
 

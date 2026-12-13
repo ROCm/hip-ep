@@ -22,9 +22,6 @@
 #include <hip/hip_runtime.h>
 #include <hip/math_functions.h>
 
-#include <cstdlib>
-
-#include "debug_log.h"
 #include "winograd_conv.h"
 
 #if !HIP_WINOGRAD_DEVICE_ENABLED
@@ -247,27 +244,9 @@ void hip_winograd_f23_conv_res_kernel(
 
 } // namespace hipdnn_ep::winograd
 
-// The largest y of the launch grid: 65535 (the hardware limit), or for tests
-// HIPDNN_EP_WINOGRAD_GRID_MAX_Y in [1, 65535], so that a small shape
-// continues in z. Read at each launch (not cached): a test sets it per session.
-static inline uint64_t hip_winograd_grid_max_y() {
-#ifdef _WIN32
-  // Static-CRT DLLs cannot see the host process environment through getenv;
-  // go to Win32 directly (as elementwise_binary_kernel.hip).
-  char buf[16];
-  const unsigned long len = GetEnvironmentVariableA(
-      "HIPDNN_EP_WINOGRAD_GRID_MAX_Y", buf, sizeof(buf));
-  const char *env = len > 0 && len < sizeof(buf) ? buf : nullptr;
-#else
-  const char *env = std::getenv("HIPDNN_EP_WINOGRAD_GRID_MAX_Y");
-#endif
-  const long v = env ? std::strtol(env, nullptr, 10) : 0;
-  return v >= 1 && v <= 65535 ? static_cast<uint64_t>(v) : uint64_t{65535};
-}
-
 // The launch grid of an NW-wave instance: x = K blocks of 16 output
-// channels, y = groups of 16 * NW output tiles, continued in z past
-// hip_winograd_grid_max_y() groups (the kernel takes t_block = y + grid_y *
+// channels, y = groups of 16 * NW output tiles, continued in z past 65535
+// groups, the largest y of a grid (the kernel takes t_block = y + grid_y *
 // z). False when it is empty or too large.
 template <unsigned NW>
 static bool hip_winograd_grid(const HipWinogradArgs &a, dim3 &grid) {
@@ -276,7 +255,7 @@ static bool hip_winograd_grid(const HipWinogradArgs &a, dim3 &grid) {
       static_cast<uint64_t>(a.n) * ((a.h + 1) / 2) * ((a.w + 1) / 2);
   const uint64_t kBlocks = (a.k + 15) / 16;
   const uint64_t tBlocks = (tiles + groupTiles - 1) / groupTiles;
-  const uint64_t kMaxY = hip_winograd_grid_max_y();
+  constexpr uint64_t kMaxY = 65535;
   const uint64_t zBlocks = (tBlocks + kMaxY - 1) / kMaxY;
   if (kBlocks == 0 || tBlocks == 0 || kBlocks * tBlocks > 0x7fffffffu ||
       zBlocks > 65535)

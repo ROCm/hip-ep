@@ -164,8 +164,7 @@ void buildHipdnnPipeline(OpPassManager &pm,
 void addRocMlirFusionPasses(OpPassManager &pm,
                             const FuseRocMlirAnchorPassOptions &fuseOptions,
                             llvm::StringRef reportPath = "",
-                            bool winograd = false,
-                            bool winogradFuseResidual = true);
+                            bool winograd = false);
 
 struct RocMlirFusionPipelineOptions
     : PassPipelineOptions<RocMlirFusionPipelineOptions> {
