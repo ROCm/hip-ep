@@ -38,9 +38,9 @@ env:
   # pull/<n>.diff and applied on top of v<OGA_VERSION>. Part of the OGA cache
   # key. Remove a PR once it lands in the pinned OGA release.
   OGA_PR_PATCHES: ""
-  # The GPU arch the artifact targets. CI runners have no GPU, so it is passed
+  # The GPU archs the artifact targets. CI runners have no GPU, so they are passed
   # explicitly (build.py auto-detects from /sys on a real GPU host).
-  HIP_ARCHITECTURES: gfx11-generic
+  HIP_ARCHITECTURES: "gfx11-generic;gfx12-generic"
   SCCACHE_CACHE_SIZE: "200M"
 
 jobs:
@@ -664,13 +664,16 @@ jobs:
 
           # Smoke: per-arch kernel SO must sit next to libhipgpu.so (the EP, named
           # via morphizen_OUTPUT_NAME); the EP anchors dlopen via dladdr() + RPATH=$ORIGIN.
-          KERNEL_SO="staging/lib/libcustom_kernels_${{ env.HIP_ARCHITECTURES }}.so"
-          if [ ! -f "$KERNEL_SO" ]; then
-            echo "ERROR: $KERNEL_SO missing from install (HIP_ARCHITECTURES=${{ env.HIP_ARCHITECTURES }})"
-            ls -1 staging/lib/ | head -40
-            exit 1
-          fi
-          echo "OK: $(basename "$KERNEL_SO") present"
+          IFS=';' read -ra HIP_ARCHS <<< "${{ env.HIP_ARCHITECTURES }}"
+          for arch in "${HIP_ARCHS[@]}"; do
+            KERNEL_SO="staging/lib/libcustom_kernels_${arch}.so"
+            if [ ! -f "$KERNEL_SO" ]; then
+              echo "ERROR: $KERNEL_SO missing from install (HIP_ARCHITECTURES=${{ env.HIP_ARCHITECTURES }})"
+              ls -1 staging/lib/ | head -40
+              exit 1
+            fi
+            echo "OK: $(basename "$KERNEL_SO") present"
+          done
 
           rm -f staging/lib/libHipCInterface.a \
                 staging/lib/libcpptrace.a \
