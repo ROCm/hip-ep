@@ -17,6 +17,8 @@
 
 #include "OnnxToHipUtils.h"
 
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
+
 namespace mlir {
 namespace hip {
 namespace {
@@ -816,8 +818,15 @@ struct QLinearSigmoidToQdq : public mlir::RewritePattern {
         emitDequantize(rewriter, loc, x, xScale, xZp, f32TypeOf(inputType));
     mlir::Value activated = emitOnnxOp(rewriter, loc, "onnx.Sigmoid",
                                        dequantized, f32TypeOf(inputType));
-    mlir::Value quantized = emitQuantize(rewriter, loc, activated, yScale, yZp,
-                                         op->getResult(0).getType());
+    // QuantizeLinear lowering needs a ranked result, so quantize into the
+    // input's shape and cast back to the op's result type when they differ.
+    auto quantType = mlir::RankedTensorType::get(inputType.getShape(),
+                                                 resultType.getElementType());
+    mlir::Value quantized =
+        emitQuantize(rewriter, loc, activated, yScale, yZp, quantType);
+    if (mlir::Type(quantType) != resultType)
+      quantized =
+          mlir::tensor::CastOp::create(rewriter, loc, resultType, quantized);
     rewriter.replaceOp(op, quantized);
     return mlir::success();
   }
