@@ -3,9 +3,10 @@
 # Licensed under the MIT License.
 #
 
-"""Tests for the logical/comparison ops Or and Greater.
+"""Tests for the logical/comparison ops Or, Xor and Greater.
 
 Or      : bool inputs, bool output (element-wise logical OR).
+Xor     : bool inputs, bool output. Decomposed to Not(Equal(a, b)).
 Greater : numeric inputs, bool output. The converter decomposes Greater(a, b)
           into Less(b, a) (operand swap), so this also guards that the swap is
           wired correctly. Both float and integer inputs are covered.
@@ -54,6 +55,36 @@ class TestOr:
         rng = np.random.default_rng(1002)
         a = rng.integers(0, 2, shape).astype(np.bool_)
         b = rng.integers(0, 2, shape).astype(np.bool_)
+        actual, expected = model_runner.run_sample(model, [a, b])
+        compare_outputs(actual, expected, atol=0)
+
+
+class TestXor:
+    """Xor decomposes to Not(Equal(a, b)) on 0/1 booleans, including a
+    broadcast operand (the bodypose_decode `Xor(less(...), false)` shape)."""
+
+    @pytest.mark.parametrize("shape", [[4, 8], [3, 5, 7]])
+    def test_xor(self, model_runner, shape):
+        model = _make_binary_model("Xor", np.bool_, np.bool_, shape)
+        rng = np.random.default_rng(1005)
+        a = rng.integers(0, 2, shape).astype(np.bool_)
+        b = rng.integers(0, 2, shape).astype(np.bool_)
+        actual, expected = model_runner.run_sample(model, [a, b])
+        compare_outputs(actual, expected, atol=0)
+
+    @pytest.mark.parametrize("scalar", [False, True])
+    def test_xor_scalar_operand(self, model_runner, scalar):
+        shape = [1, 6]
+        bool_t = np_to_onnx_type(np.bool_)
+        A = helper.make_tensor_value_info("A", bool_t, shape)
+        B = helper.make_tensor_value_info("B", bool_t, [])
+        Y = helper.make_tensor_value_info("Y", bool_t, shape)
+        model = make_model_from_nodes(
+            [helper.make_node("Xor", ["A", "B"], ["Y"])], [A, B], [Y]
+        )
+        rng = np.random.default_rng(1006)
+        a = rng.integers(0, 2, shape).astype(np.bool_)
+        b = np.array(scalar, dtype=np.bool_)
         actual, expected = model_runner.run_sample(model, [a, b])
         compare_outputs(actual, expected, atol=0)
 

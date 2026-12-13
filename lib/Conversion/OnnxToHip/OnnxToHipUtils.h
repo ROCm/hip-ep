@@ -569,6 +569,8 @@ void populateOrConversionPatterns(RewritePatternSet &patterns,
                                   MLIRContext *ctx);
 void populateAndConversionPatterns(RewritePatternSet &patterns,
                                    MLIRContext *ctx);
+void populateXorConversionPatterns(RewritePatternSet &patterns,
+                                   MLIRContext *ctx);
 void populateAbsConversionPatterns(RewritePatternSet &patterns,
                                    MLIRContext *ctx);
 void populateSizeConversionPatterns(RewritePatternSet &patterns,

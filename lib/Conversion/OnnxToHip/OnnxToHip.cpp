@@ -339,6 +339,7 @@ static mlir::LogicalResult convertComputeOps(mlir::func::FuncOp funcOp,
   populateIdentityConversionPatterns(patterns, ctx);
   populateOrConversionPatterns(patterns, ctx);
   populateAndConversionPatterns(patterns, ctx);
+  populateXorConversionPatterns(patterns, ctx);
   populateAbsConversionPatterns(patterns, ctx);
   populateSizeConversionPatterns(patterns, ctx);
   populateNonZeroConversionPatterns(patterns, ctx);

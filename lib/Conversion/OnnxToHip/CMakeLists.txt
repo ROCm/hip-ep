@@ -115,6 +115,7 @@ add_library(OnnxToHip STATIC
   IdentityConversion.cpp
   OrConversion.cpp
   AndConversion.cpp
+  XorConversion.cpp
   AbsConversion.cpp
   SizeConversion.cpp
   NonZeroConversion.cpp

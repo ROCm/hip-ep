@@ -53,6 +53,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | IsNaN | Custom HIP kernel |
 | And | Custom HIP kernel |
 | Or | Custom HIP kernel |
+| Xor | Decomposed to `Not(Equal(A, B))` on boolean operands |
 | Abs | Custom HIP kernel |
 | Cos | Custom HIP kernel |
 | Erf | Custom HIP kernel |
