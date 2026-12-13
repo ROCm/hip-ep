@@ -298,18 +298,17 @@ public:
     bool widen = elementType.isF16();
     Type softmaxElementType = widen ? rewriter.getF32Type() : elementType;
 
-    // The runtime adds the filter in fp32. Narrowing it can change which key
-    // wins the softmax, so leave masked ops with inexact filters on that path.
-    // The mask itself joins the scores after an f16 split has widened them to
-    // f32 (see below), so it is built in the score type.
-    APFloat filter(op.getMaskFilterValue().convertToFloat());
-    APFloat narrowFilter = filter;
+    // The runtime adds the filter in fp32, and so does the split: the mask
+    // joins the f32 scores after the cast, so the f32 filter attribute is
+    // used as is. A non-finite filter would turn a fully padded row into NaN
+    // here, so leave such masked ops on the runtime kernel.
+    APFloat filter(op.getMaskFilterValue());
     bool losesInfo = false;
-    narrowFilter.convert(cast<FloatType>(elementType).getFloatSemantics(),
-                         APFloat::rmNearestTiesToEven, &losesInfo);
-    if (mask && (losesInfo || !narrowFilter.isFinite()))
+    filter.convert(cast<FloatType>(softmaxElementType).getFloatSemantics(),
+                   APFloat::rmNearestTiesToEven, &losesInfo);
+    if (mask && (losesInfo || !filter.isFinite()))
       return rewriter.notifyMatchFailure(
-          op, "mask filter is not exactly representable in the element type");
+          op, "mask filter is not a finite value of the score type");
 
     Location loc = op.getLoc();
     Value ctx = op.getCtx();

@@ -467,8 +467,10 @@ int64_t resolveRocMlirMhaPrefillMinScores() {
 }
 
 bool rocMlirMhaDecomposesF16(ArrayRef<std::string> accelTypes) {
-  // Only the attention merge keeps f16 scores on chip in fp32. It needs the
-  // merge on and an f16 target that accelerates the gemms.
+  // Only the attention merge keeps f16 scores on chip. They stay in f32
+  // there because the split casts them to f32 right after the first matmul
+  // and rocMLIR folds its own narrowing of the accumulator against that cast.
+  // It needs the merge on and an f16 target that accelerates the gemms.
   return !hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_ATTENTION") &&
          llvm::is_contained(accelTypes, "f16");
 }
