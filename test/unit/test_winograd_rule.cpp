@@ -5,9 +5,8 @@
 
 // GPU-free check of the Winograd shape rule (pickWinogradInstance): the
 // instance a conv takes, for one shape per branch and both sides of the
-// eight-wave threshold, and the HIPDNN_EP_WINOGRAD_CONFIG parse. Every pick
-// must be a compiled configuration (waves,fold_at_end,full_transform 4,1,0
-// or 8,1,0).
+// eight-wave threshold. Every pick must be a compiled configuration
+// (waves,fold_at_end,full_transform 4,1,0 or 8,1,0).
 
 #include "hip/Compiler/WinogradKernel.h"
 
@@ -40,20 +39,6 @@ void expectPick(int64_t n, int64_t c, int64_t h, int64_t w, int64_t k,
   ++g_failures;
 }
 
-void expectParse(const std::string &input, bool ok) {
-  mlir::hip::WinogradConfig config;
-  const bool got =
-      mlir::hip::parseWinogradConfig(input, config) && text(config) == input;
-  const std::string what =
-      llvm::formatv("parse \"{0}\": {1}", input, ok ? "ok" : "rejected").str();
-  if (got == ok) {
-    llvm::outs() << "[ OK ] " << what << "\n";
-    return;
-  }
-  llvm::errs() << "[FAIL] " << what << "\n";
-  ++g_failures;
-}
-
 } // namespace
 
 int main() {
@@ -71,12 +56,6 @@ int main() {
   expectPick(16, 640, 90, 160, 320, "8,1,0");
   expectPick(1, 1280, 8, 8, 1280, "8,1,0");
   expectPick(4, 640, 16, 16, 640, "8,1,0");
-  // The override takes the compiled form; no raw-filter configuration.
-  expectParse("4,1,0", true);
-  expectParse("8,1,0", true);
-  expectParse("8,0,1", false);
-  expectParse("4,1,1,1,0", false);
-  expectParse("0,1,0", false);
   if (g_failures) {
     llvm::errs() << g_failures << " check(s) failed\n";
     return 1;

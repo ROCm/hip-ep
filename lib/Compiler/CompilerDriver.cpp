@@ -208,20 +208,6 @@ bool winogradRequested(llvm::StringRef arch) {
   return hip_env_is_on("HIPDNN_EP_WINOGRAD");
 }
 
-// HIPDNN_EP_WINOGRAD_FUSE=0 leaves the residual adds after the Winograd
-// convs as separate ops (the residual instances off), to measure them.
-bool winogradFuseResidual() {
-  const std::string value = hip_get_env("HIPDNN_EP_WINOGRAD_FUSE");
-  return value.empty() || hip_value_is_on(value);
-}
-
-// HIPDNN_EP_WINOGRAD_CLASS=0 keeps the convs off the shape-class instances
-// (general runtime-shape instances only), to measure them.
-bool winogradShapeClass() {
-  const std::string value = hip_get_env("HIPDNN_EP_WINOGRAD_CLASS");
-  return value.empty() || hip_value_is_on(value);
-}
-
 #endif
 } // namespace
 
@@ -273,16 +259,8 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
       target += "+no-standalone-ew";
     // Winograd changes which convs run as rocMLIR kernels, so it is a
     // different artifact.
-    if (const std::string arch = mlir::hip::resolveRocMlirArch();
-        !target.empty() && winogradRequested(arch)) {
-      target += "+winograd:rule";
-      if (!winogradShapeClass())
-        target += ":nocls";
-      target += winogradFuseResidual() ? ":res" : ":nores";
-      if (std::string forced = hip_get_env("HIPDNN_EP_WINOGRAD_CONFIG");
-          !forced.empty())
-        target += "=" + forced;
-    }
+    if (!target.empty() && winogradRequested(mlir::hip::resolveRocMlirArch()))
+      target += "+winograd";
     return target;
   }
 #else
@@ -622,38 +600,17 @@ bool CompilerDriver::runMLIRPasses(
       const bool winograd = winogradRequested(fuseOpts.arch);
       mlir::hip::addRocMlirFusionPasses(
           fusePm, fuseOpts, hip_get_env("HIPDNN_EP_ROCMLIR_FUSION_REPORT"),
-          winograd, winogradFuseResidual());
+          winograd);
       if (mlir::failed(fusePm.run(module))) {
         error_message = "rocMLIR fusion passes failed";
         return false;
       }
-      if (winograd) {
-        // HIPDNN_EP_WINOGRAD_CONFIG="nw,fe,ft" runs every Winograd conv with
-        // that runtime-shape instance instead of the rule's (tests and
-        // offline sweeps).
-        const std::string forcedText = hip_get_env("HIPDNN_EP_WINOGRAD_CONFIG");
-        mlir::hip::WinogradConfig forced;
-        if (!forcedText.empty() &&
-            !mlir::hip::parseWinogradConfig(forcedText, forced)) {
-          error_message = "HIPDNN_EP_WINOGRAD_CONFIG must be "
-                          "\"waves,fold_at_end,0\", got \"" +
-                          forcedText + "\"";
-          return false;
-        }
-        // The rule picks each conv's instance; the pick is part of the
-        // artifact (its key carries +winograd:rule).
-        mlir::hip::WinogradAssignOptions assign;
-        assign.forced = forcedText.empty() ? nullptr : &forced;
-        assign.shapeClass = winogradShapeClass();
-        if (mlir::failed(mlir::hip::assignWinogradConfigs(
-                module,
-                hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE") ? &llvm::errs()
-                                                           : nullptr,
-                assign))) {
-          error_message = "Winograd configuration failed";
-          return false;
-        }
-      }
+      // The rule picks each conv's instance; the pick is part of the
+      // artifact (its key carries +winograd).
+      if (winograd)
+        mlir::hip::assignWinogradConfigs(
+            module, hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE") ? &llvm::errs()
+                                                               : nullptr);
       // HIPDNN_EP_ROCMLIR_DUMP_IR=hip: the hip MLIR after the ONNX->HIP head
       // and the rocMLIR fusion, as --dump-hip writes it.
       if (dump.kind == RocMlirDump::Kind::Hip)

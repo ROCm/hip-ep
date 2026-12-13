@@ -173,15 +173,25 @@ picks the instance of each admitted conv by shape alone: `4,1,0` by default,
 | Variable | Effect |
 |---|---|
 | `HIPDNN_EP_WINOGRAD` | unset: on for gfx1151; `0`: off; otherwise on wherever the kernels exist (gfx12 opt-in) |
-| `HIPDNN_EP_WINOGRAD_CONFIG="waves,fold_at_end,0"` | run every Winograd conv with that configuration (tests, sweeps); the gate is unchanged, and a configuration that was not compiled fails at run time with -2 |
-| `HIPDNN_EP_WINOGRAD_CLASS=0` | general instances only |
-| `HIPDNN_EP_WINOGRAD_FUSE=0` | leave the residual tails as separate ops |
-| `HIPDNN_EP_WINOGRAD_GRID_MAX_Y` | tests only: lowers the grid's y limit so a small shape exercises the z continuation |
 
 Winograd changes which convolutions run as rocMLIR kernels, so the artifact
-target gets a `+winograd:rule` suffix, with `:nocls` for
-`HIPDNN_EP_WINOGRAD_CLASS=0`, `:res` / `:nores` for `HIPDNN_EP_WINOGRAD_FUSE`
-and `=<config>` for `HIPDNN_EP_WINOGRAD_CONFIG`.
+target gets a `+winograd` suffix.
+
+## Tests
+
+No switch forces an instance; the tests reach each one through the shape.
+
+- Numeric (`test/numeric/tests/test_conv_winograd.py`): N * C * K below 1.5M
+  runs `4,1,0`, at or above it `8,1,0`. A shape in the class (bias, even H and
+  W, K a multiple of 8) runs the shape-class instance, with the C16 flag when
+  C is a multiple of 16; any other shape runs the general one. A residual tail
+  runs the residual instance. One shape with more than 65535 tile groups
+  continues the launch grid in z. Each case asserts the configuration in the
+  compiled IR.
+- LIT: `--hip-winograd-conv=fuse-residual=false` leaves the residual tail as
+  separate ops (`test/lit/Transforms/test_winograd_residual.mlir`); the
+  lowering test writes the configuration and `shape_class` on the op
+  (`test/lit/Conversion/hip-to-llvm/test_winograd_conv.mlir`).
 
 ## Not covered
 

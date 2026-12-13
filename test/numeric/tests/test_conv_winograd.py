@@ -184,7 +184,7 @@ def _winograd_config(attrs):
 
 
 def _run_expecting_one_winograd(
-    model_runner, monkeypatch, tmp_path, model, x, attrs=None
+    model_runner, monkeypatch, tmp_path, model, x, attrs=None, reference="cache"
 ):
     """Run the sample with the compiled IR dumped, assert that exactly one
     conv was configured as a Winograd kernel and return its config. With
@@ -196,7 +196,7 @@ def _run_expecting_one_winograd(
     monkeypatch.setenv("HIPDNN_EP_IR_DUMP_PATH", str(dump_dir / "ir.mlir"))
     monkeypatch.setenv("HIPDNN_EP_IR_DUMP_AFTER_ONLY", "1")
     inputs = x if isinstance(x, list) else [x]
-    actual, expected = model_runner.run_sample(model, inputs)
+    actual, expected = model_runner.run_sample(model, inputs, reference=reference)
     dumps = sorted(dump_dir.glob("*.mlir"))
     assert dumps, "HIPDNN_EP_IR_DUMP_PATH produced no IR"
     ir = dumps[0].read_text(encoding="utf-8", errors="replace")
@@ -283,33 +283,41 @@ class TestConvWinogradPooledInput:
         _check_corner_tiles(actual[0], expected[0], n, h, w)
 
 
-# Every configuration compiled into custom_kernels_<arch>
-# (lib/Runtime/Kernels/hip/winograd/winograd_conv_nw<waves>.hip), forced with
-# HIPDNN_EP_WINOGRAD_CONFIG: "waves,fold_at_end,full_transform". Each also has
-# shape-class and residual instances.
-_INSTANCES = ["4,1,0", "8,1,0"]
+# No switch forces an instance: the shape picks it, and each case asserts the
+# pick from the compiled IR. The rule (pickWinogradInstance,
+# lib/Compiler/WinogradKernel.cpp) runs 4,1,0 (waves, fold_at_end,
+# full_transform) below N * C * K = 1.5M and 8,1,0 from there on; the gate
+# keeps C * K under 700000, so the 8-wave shapes have a batch. A residual conv
+# runs 8,1,0 only for C a multiple of 16, else 4,1,0. At run time a shape in
+# the class (bias, even H and W, K a multiple of 8) takes the shape-class
+# instance of its configuration (with the C16 flag for C a multiple of 16; the
+# only one 8,1,0 has), any other shape the general one.
+def _assert_waves(config, waves):
+    assert config == f"nw={waves} fe=1 ft=0", config
 
 
 class TestConvWinogradInstances:
     # Odd sizes and C, K that are not multiples of 16 reach every edge path of
     # each instance; the pooled input also exercises the guard bytes.
-    @pytest.mark.parametrize("config", _INSTANCES)
     @pytest.mark.parametrize(
-        "n,in_c,out_c,h,w,pre",
-        [(1, 24, 40, 17, 19, "relu"), (2, 64, 96, 20, 22, "add")],
+        "waves,n,in_c,out_c,h,w,pre",
+        [
+            (4, 1, 24, 40, 17, 19, "relu"),
+            (4, 2, 64, 96, 20, 22, "add"),
+            (8, 13, 120, 1000, 17, 19, "relu"),
+            (8, 16, 200, 472, 20, 22, "add"),
+        ],
     )
     def test_instance(
-        self, model_runner, monkeypatch, tmp_path, config, n, in_c, out_c, h, w, pre
+        self, model_runner, monkeypatch, tmp_path, waves, n, in_c, out_c, h, w, pre
     ):
-        monkeypatch.setenv("HIPDNN_EP_WINOGRAD_CONFIG", config)
         model = _make_pooled_model(n, in_c, out_c, h, w, pre)
         rng = np.random.default_rng(987)
         x = rng.uniform(-1.0, 1.0, [n, in_c, h, w]).astype(np.float16)
         actual, expected, used = _run_expecting_one_winograd(
             model_runner, monkeypatch, tmp_path, model, x
         )
-        nw, fe, ft = config.split(",")
-        assert used == f"nw={nw} fe={fe} ft={ft}"
+        _assert_waves(used, waves)
         compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
         _check_corner_tiles(actual[0], expected[0], n, h, w)
 
@@ -372,7 +380,7 @@ class TestConvWinogradRounding:
 
 def _make_class_model(c, k, h, w, activation, seed=13, n=1, bias_fill=None):
     """Relu -> fp16 Conv 3x3 + bias (+ activation): a pooled input and a shape
-    in the class of the shape-class instances when K is a multiple of 16 and
+    in the class of the shape-class instances when K is a multiple of 8 and
     H, W even. `bias_fill` ({channel: value}) overrides bias entries."""
     rng = np.random.default_rng(seed)
     scale = 1.0 / np.sqrt(9.0 * c)
@@ -407,93 +415,90 @@ def _make_class_model(c, k, h, w, activation, seed=13, n=1, bias_fill=None):
     )
 
 
-def _run_class_vs_general(model_runner, monkeypatch, tmp_path, config, model, x):
-    """Run `model` with the shape-class instance of `config`, then with the
-    general one (HIPDNN_EP_WINOGRAD_CLASS=0); check both against the CPU EP
-    and against each other, bit for bit."""
+def _run_class(model_runner, monkeypatch, tmp_path, waves, model, x):
+    """Run `model`, whose conv is in the shape class, and check it against the
+    CPU EP; the op must allow the shape-class instance of `waves`."""
     n, _, h, w = x.shape
-    monkeypatch.setenv("HIPDNN_EP_WINOGRAD_CONFIG", config)
     attrs = {}
-    cls_out, expected, _ = _run_expecting_one_winograd(
+    actual, expected, used = _run_expecting_one_winograd(
         model_runner, monkeypatch, tmp_path, model, x, attrs
     )
+    _assert_waves(used, waves)
     assert attrs.get("shape_class") == "true", attrs
-    compare_outputs(cls_out, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
-    _check_corner_tiles(cls_out[0], expected[0], n, h, w)
-    monkeypatch.setenv("HIPDNN_EP_WINOGRAD_CLASS", "0")
-    attrs = {}
-    gen_out, _, _ = _run_expecting_one_winograd(
-        model_runner, monkeypatch, tmp_path, model, x, attrs
-    )
-    monkeypatch.delenv("HIPDNN_EP_WINOGRAD_CLASS")
-    assert attrs.get("shape_class", "false") == "false", attrs
-    assert np.array_equal(
-        np.asarray(cls_out[0]).view(np.uint16),
-        np.asarray(gen_out[0]).view(np.uint16),
-    ), "shape-class and general instances differ"
+    compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
+    _check_corner_tiles(actual[0], expected[0], n, h, w)
 
 
 class TestConvWinogradShapeClass:
     """A conv in the shape class (bias, even H and W, K a multiple of 8)
-    runs the shape-class instance of its configuration (with the C16 flag for
-    C a multiple of 16, without it for another C), whose output is
-    bit-identical to the general instance (HIPDNN_EP_WINOGRAD_CLASS=0)."""
+    runs the shape-class instance of its configuration: with the C16 flag for
+    C a multiple of 16, without it for another C (4,1,0; 8,1,0 then runs its
+    general instance)."""
 
-    @pytest.mark.parametrize("config", _INSTANCES)
     @pytest.mark.parametrize("activation", ["none", "relu", "leaky_relu"])
-    @pytest.mark.parametrize("c", [32, 24])
+    @pytest.mark.parametrize(
+        "waves,n,c,k,h,w",
+        [
+            (4, 1, 32, 48, 20, 24),
+            (4, 1, 24, 48, 20, 24),
+            (8, 16, 2000, 48, 8, 10),
+            (8, 32, 1000, 48, 8, 10),
+        ],
+    )
     def test_class_instance(
-        self, model_runner, monkeypatch, tmp_path, config, activation, c
+        self, model_runner, monkeypatch, tmp_path, activation, waves, n, c, k, h, w
     ):
-        if config == "8,1,0" and c % 16:
-            pytest.skip("8,1,0 has no shape-class instance for C % 16 != 0")
-        k, h, w = 48, 20, 24
-        model = _make_class_model(c, k, h, w, activation)
-        x = np.random.default_rng(97).uniform(-1.0, 1.0, [1, c, h, w])
-        _run_class_vs_general(
-            model_runner, monkeypatch, tmp_path, config, model, x.astype(np.float16)
+        model = _make_class_model(c, k, h, w, activation, n=n)
+        x = np.random.default_rng(97).uniform(-1.0, 1.0, [n, c, h, w])
+        _run_class(
+            model_runner, monkeypatch, tmp_path, waves, model, x.astype(np.float16)
         )
 
-    # A batch of two (tile groups that span images), K = 16 (a single K
-    # block) and K % 16 == 8 (a half last K block), with C a multiple of 16
-    # and not.
-    @pytest.mark.parametrize("config", _INSTANCES)
+    # A batch (tile groups that span images), K = 16 (a single K block) and
+    # K % 16 == 8 (a half last K block), with C a multiple of 16 and not.
     @pytest.mark.parametrize(
-        "n,c,k",
-        [(2, 32, 48), (2, 24, 32), (1, 32, 16), (3, 24, 16), (1, 32, 24), (2, 24, 40)],
+        "waves,n,c,k,h,w",
+        [
+            (4, 2, 32, 48, 18, 22),
+            (4, 2, 24, 32, 18, 22),
+            (4, 1, 32, 16, 18, 22),
+            (4, 3, 24, 16, 18, 22),
+            (4, 1, 32, 24, 18, 22),
+            (4, 2, 24, 40, 18, 22),
+            (8, 47, 2000, 16, 8, 10),
+            (8, 32, 2000, 24, 8, 10),
+        ],
     )
     def test_class_instance_batch_and_k16(
-        self, model_runner, monkeypatch, tmp_path, config, n, c, k
+        self, model_runner, monkeypatch, tmp_path, waves, n, c, k, h, w
     ):
-        if config == "8,1,0" and c % 16:
-            pytest.skip("8,1,0 has no shape-class instance for C % 16 != 0")
-        h, w = 18, 22
         model = _make_class_model(c, k, h, w, "leaky_relu", n=n)
         x = np.random.default_rng(131).uniform(-1.0, 1.0, [n, c, h, w])
-        _run_class_vs_general(
-            model_runner, monkeypatch, tmp_path, config, model, x.astype(np.float16)
+        _run_class(
+            model_runner, monkeypatch, tmp_path, waves, model, x.astype(np.float16)
         )
 
 
 class TestConvWinogradNonFinite:
     """The epilogue's activation is IEEE maxNum(s, s * alpha): ReLU of +inf
     (here an infinite bias) is +inf, as ONNX, and a NaN stays NaN, in the
-    shape-class and the general instances. (ReLU of -inf gives -inf where
-    ONNX gives 0; not checked.)"""
+    shape-class instances (even H) and the general ones (odd H). (ReLU of
+    -inf gives -inf where ONNX gives 0; not checked.)"""
 
-    @pytest.mark.parametrize("config", _INSTANCES)
-    @pytest.mark.parametrize("cls", ["1", "0"])
+    @pytest.mark.parametrize("waves,n,c", [(4, 1, 32), (8, 47, 2000)])
+    @pytest.mark.parametrize("h", [8, 9])
     def test_relu_of_inf_and_nan(
-        self, model_runner, monkeypatch, tmp_path, config, cls
+        self, model_runner, monkeypatch, tmp_path, waves, n, c, h
     ):
-        c, k, h, w = 32, 16, 8, 10
-        model = _make_class_model(c, k, h, w, "relu", bias_fill={3: np.inf, 5: np.nan})
-        x = np.random.default_rng(71).uniform(-1.0, 1.0, [1, c, h, w])
-        monkeypatch.setenv("HIPDNN_EP_WINOGRAD_CONFIG", config)
-        monkeypatch.setenv("HIPDNN_EP_WINOGRAD_CLASS", cls)
-        actual, expected, _ = _run_expecting_one_winograd(
+        k, w = 16, 10
+        model = _make_class_model(
+            c, k, h, w, "relu", n=n, bias_fill={3: np.inf, 5: np.nan}
+        )
+        x = np.random.default_rng(71).uniform(-1.0, 1.0, [n, c, h, w])
+        actual, expected, used = _run_expecting_one_winograd(
             model_runner, monkeypatch, tmp_path, model, x.astype(np.float16)
         )
+        _assert_waves(used, waves)
         got = np.asarray(actual[0]).astype(np.float32)
         ref = np.asarray(expected[0]).astype(np.float32)
         assert np.all(np.isposinf(ref[:, 3])) and np.all(np.isposinf(got[:, 3]))
@@ -503,60 +508,26 @@ class TestConvWinogradNonFinite:
 
 
 class TestConvWinogradGridZ:
-    """Tile groups past the grid's y limit continue in z. With the limit
-    lowered to 3 (HIPDNN_EP_WINOGRAD_GRID_MAX_Y, tests only) a small shape
-    takes several z slices, and the z rounding adds surplus work groups that
-    have no tiles. The output must equal the default launch bit for bit."""
+    """Tile groups past the grid's y limit (65535) continue in z. A
+    4096 x 4104 image has 2048 * 2052 tiles, 65664 groups of 64 (4 waves): two
+    z slices, the second with surplus work groups that have no tiles."""
 
-    @pytest.mark.parametrize("config", _INSTANCES)
-    @pytest.mark.parametrize("cls", ["1", "0"])
-    def test_grid_z_continuation(
-        self, model_runner, monkeypatch, tmp_path, config, cls
-    ):
-        # 2 x 20 x 22 = 880 tiles: 14 groups of 64 tiles (4 waves) as 3 x 5,
-        # 7 groups of 128 (8 waves) as 3 x 3.
-        n, c, k, h, w = 2, 32, 48, 40, 44
+    def test_grid_z_continuation(self, model_runner, monkeypatch, tmp_path):
+        n, c, k, h, w = 1, 8, 8, 4096, 4104
         model = _make_class_model(c, k, h, w, "leaky_relu", n=n)
         x = np.random.default_rng(211).uniform(-1.0, 1.0, [n, c, h, w])
-        x = x.astype(np.float16)
-        monkeypatch.setenv("HIPDNN_EP_WINOGRAD_CONFIG", config)
-        monkeypatch.setenv("HIPDNN_EP_WINOGRAD_CLASS", cls)
-        ref_out, expected, _ = _run_expecting_one_winograd(
-            model_runner, monkeypatch, tmp_path, model, x
+        # The CPU reference is not cached: the tensors are 270 MB each.
+        actual, expected, used = _run_expecting_one_winograd(
+            model_runner,
+            monkeypatch,
+            tmp_path,
+            model,
+            x.astype(np.float16),
+            reference="cpu",
         )
-        monkeypatch.setenv("HIPDNN_EP_WINOGRAD_GRID_MAX_Y", "3")
-        z_out, _, _ = _run_expecting_one_winograd(
-            model_runner, monkeypatch, tmp_path, model, x
-        )
-        compare_outputs(z_out, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
-        _check_corner_tiles(z_out[0], expected[0], n, h, w)
-        assert np.array_equal(
-            np.asarray(z_out[0]).view(np.uint16),
-            np.asarray(ref_out[0]).view(np.uint16),
-        ), "the z-continued grid differs from the default launch"
-
-
-def _config_text(config):
-    """A config as "nw=4 fe=1 ft=0" -> "4,1,0" (HIPDNN_EP_WINOGRAD_CONFIG)."""
-    return ",".join(item.partition("=")[2] for item in config.split())
-
-
-class TestConvWinogradRule:
-    """Without HIPDNN_EP_WINOGRAD_CONFIG a conv takes the shape rule's
-    instance (pickWinogradInstance: 4,1,0 below N * C * K = 1.5M), and
-    the result matches."""
-
-    def test_rule_pick(self, model_runner, monkeypatch, tmp_path):
-        c, k, h, w = 32, 48, 20, 24
-        model = _make_class_model(c, k, h, w, "relu")
-        x = np.random.default_rng(101).uniform(-1.0, 1.0, [1, c, h, w])
-        x = x.astype(np.float16)
-        actual, expected, config = _run_expecting_one_winograd(
-            model_runner, monkeypatch, tmp_path, model, x
-        )
-        assert _config_text(config) == "4,1,0", config
+        _assert_waves(used, 4)
         compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
-        _check_corner_tiles(actual[0], expected[0], 1, h, w)
+        _check_corner_tiles(actual[0], expected[0], n, h, w)
 
 
 # The residual tails that hip-winograd-conv takes into the op, as
@@ -630,78 +601,79 @@ def _ulp16(values):
 
 class TestConvWinogradResidual:
     """conv + bias -> [act] -> [* scale] -> + r -> [act] runs as one residual
-    instance (HIPDNN_EP_WINOGRAD_FUSE, on by default): r = 0 without a scale
-    or activations matches the unfused ops exactly, any r stays within the
-    rounding of the unfused intermediate, and the result matches the CPU EP."""
+    instance: r = 0 without a scale or activations matches the unfused ops
+    exactly, any r stays within the rounding of the unfused intermediate, and
+    the result matches the CPU EP."""
 
-    @pytest.mark.parametrize("config", _INSTANCES)
+    @pytest.mark.parametrize(
+        "waves,n,c,k,h,w", [(4, 2, 32, 48, 20, 24), (8, 16, 2000, 48, 8, 10)]
+    )
     @pytest.mark.parametrize("tail", sorted(_RESIDUAL_TAILS))
-    def test_residual_instance(self, model_runner, monkeypatch, tmp_path, config, tail):
+    def test_residual_instance(
+        self, model_runner, monkeypatch, tmp_path, tail, waves, n, c, k, h, w
+    ):
         self._check_residual(
-            model_runner, monkeypatch, tmp_path, config, tail, 2, 32, 48, 20, 24
+            model_runner, monkeypatch, tmp_path, waves, tail, n, c, k, h, w
         )
 
+    @pytest.mark.parametrize("n,c,k,h,w", [(1, 40, 32, 12, 14), (47, 1000, 32, 8, 10)])
     @pytest.mark.parametrize("tail", ["add", "add_leaky", "rrdb"])
-    def test_residual_c_not_16(self, model_runner, monkeypatch, tmp_path, tail):
-        """C % 16 == 8 (like 216) runs the 4,1,0 residual instance
-        without the C16 flag, also when the rule or a forced configuration
-        picks another one."""
-        for config in ("4,1,0", "8,1,0"):
-            attrs = self._check_residual(
-                model_runner, monkeypatch, tmp_path, config, tail, 1, 40, 32, 12, 14
-            )
-            assert attrs.get("waves") == "4", attrs
+    def test_residual_c_not_16(
+        self, model_runner, monkeypatch, tmp_path, tail, n, c, k, h, w
+    ):
+        """C % 16 == 8 (like 216) runs the 4,1,0 residual instance without
+        the C16 flag, also when the rule picks 8,1,0 (the second shape)."""
+        self._check_residual(
+            model_runner, monkeypatch, tmp_path, 4, tail, n, c, k, h, w
+        )
 
-    @pytest.mark.parametrize("config", _INSTANCES)
     @pytest.mark.parametrize("tail", ["add_leaky", "rrdb"])
-    def test_residual_odd_c(self, model_runner, monkeypatch, tmp_path, config, tail):
+    def test_residual_odd_c(self, model_runner, monkeypatch, tmp_path, tail):
         """An odd C (a concat-fed conv) also fuses the residual add."""
         self._check_residual(
-            model_runner, monkeypatch, tmp_path, config, tail, 1, 49, 32, 12, 14
+            model_runner, monkeypatch, tmp_path, 4, tail, 1, 49, 32, 12, 14
         )
 
-    @pytest.mark.parametrize("config", _INSTANCES)
     @pytest.mark.parametrize("tail", ["add", "add_leaky", "rrdb"])
-    @pytest.mark.parametrize("c,k", [(32, 24), (40, 40)])
+    @pytest.mark.parametrize(
+        "waves,n,c,k,h,w",
+        [(4, 1, 32, 24, 12, 14), (4, 1, 40, 40, 12, 14), (8, 32, 2000, 24, 8, 10)],
+    )
     def test_residual_k_not_16(
-        self, model_runner, monkeypatch, tmp_path, config, tail, c, k
+        self, model_runner, monkeypatch, tmp_path, tail, waves, n, c, k, h, w
     ):
         """K % 16 == 8 (like 216): the last K block is half, and the residual
         add still fuses."""
         self._check_residual(
-            model_runner, monkeypatch, tmp_path, config, tail, 1, c, k, 12, 14
+            model_runner, monkeypatch, tmp_path, waves, tail, n, c, k, h, w
         )
 
     def _check_residual(
-        self, model_runner, monkeypatch, tmp_path, config, tail, n, c, k, h, w
+        self, model_runner, monkeypatch, tmp_path, waves, tail, n, c, k, h, w
     ):
         rng = np.random.default_rng(101)
         x = rng.uniform(-1.0, 1.0, [n, c, h, w]).astype(np.float16)
         r = rng.uniform(-1.0, 1.0, [n, k, h, w]).astype(np.float16)
-        monkeypatch.setenv("HIPDNN_EP_WINOGRAD_CONFIG", config)
         model = _make_residual_model(n, c, k, h, w, tail)
         attrs = {}
-        fused, expected, _ = _run_expecting_one_winograd(
+        fused, expected, config = _run_expecting_one_winograd(
             model_runner, monkeypatch, tmp_path, model, [x, r], attrs
         )
+        _assert_waves(config, waves)
         assert attrs["_residual"] == 1, "the residual add was not fused"
         compare_outputs(fused, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
 
         # Against the unfused conv output y1 (the same instance's arithmetic,
-        # rounded to half), finished in float64. The fused op may run another
-        # configuration than `config` (a residual instance): run y1 with it.
-        monkeypatch.setenv(
-            "HIPDNN_EP_WINOGRAD_CONFIG",
-            ",".join(
-                attrs.get(name, default).replace("true", "1").replace("false", "0")
-                for _, name, default in _WINOGRAD_ATTRS
-            ),
-        )
+        # rounded to half), finished in float64.
         pre, scale, post = _RESIDUAL_TAILS[tail]
         y1_model = _make_residual_model(n, c, k, h, w, tail, with_residual=False)
-        y1, _, _ = _run_expecting_one_winograd(
+        y1, _, y1_config = _run_expecting_one_winograd(
             model_runner, monkeypatch, tmp_path, y1_model, [x]
         )
+        if y1_config != config:
+            # The rule's 8,1,0 has no residual instance for this C: the fused
+            # op ran 4,1,0 and y1 8,1,0, so y1 is not its intermediate.
+            return
         y1 = np.asarray(y1[0]).astype(np.float64)
         s = float(np.float16(scale)) if scale is not None else 1.0
         ref = y1 * s + r.astype(np.float64)
@@ -717,24 +689,19 @@ class TestConvWinogradResidual:
         assert np.all(err <= bound), (
             f"fused output off by {err[worst]} at {worst} (bound {bound[worst]})"
         )
-        return attrs
 
-    @pytest.mark.parametrize(
-        "config,c",
-        [(cfg, 16) for cfg in _INSTANCES] + [("4,1,0", 40)],
-    )
+    @pytest.mark.parametrize("waves,n,c", [(4, 1, 16), (8, 47, 2000), (4, 1, 40)])
     def test_zero_residual_matches_unfused(
-        self, model_runner, monkeypatch, tmp_path, config, c
+        self, model_runner, monkeypatch, tmp_path, waves, n, c
     ):
         """conv + bias + 0 fused equals the unfused conv + bias (== ignores
         the sign of zero, which the add of +0 changes)."""
-        n, k, h, w = 1, 16, 8, 10
+        k, h, w = 16, 8, 10
         rng = np.random.default_rng(103)
         x = rng.uniform(-1.0, 1.0, [n, c, h, w]).astype(np.float16)
         r = np.zeros([n, k, h, w], np.float16)
-        monkeypatch.setenv("HIPDNN_EP_WINOGRAD_CONFIG", config)
         attrs = {}
-        fused, _, _ = _run_expecting_one_winograd(
+        fused, _, config = _run_expecting_one_winograd(
             model_runner,
             monkeypatch,
             tmp_path,
@@ -742,37 +709,20 @@ class TestConvWinogradResidual:
             [x, r],
             attrs,
         )
+        _assert_waves(config, waves)
         assert attrs["_residual"] == 1
-        plain, _, _ = _run_expecting_one_winograd(
+        plain, _, config = _run_expecting_one_winograd(
             model_runner,
             monkeypatch,
             tmp_path,
             _make_residual_model(n, c, k, h, w, "add", with_residual=False),
             [x],
         )
+        _assert_waves(config, waves)
         assert np.array_equal(
             np.asarray(fused[0]).astype(np.float32),
             np.asarray(plain[0]).astype(np.float32),
         ), "conv + bias + 0 differs from conv + bias"
-
-    def test_fuse_off(self, model_runner, monkeypatch, tmp_path):
-        """HIPDNN_EP_WINOGRAD_FUSE=0 leaves the add as its own op."""
-        n, c, k, h, w = 1, 32, 32, 16, 16
-        rng = np.random.default_rng(107)
-        x = rng.uniform(-1.0, 1.0, [n, c, h, w]).astype(np.float16)
-        r = rng.uniform(-1.0, 1.0, [n, k, h, w]).astype(np.float16)
-        monkeypatch.setenv("HIPDNN_EP_WINOGRAD_FUSE", "0")
-        attrs = {}
-        actual, expected, _ = _run_expecting_one_winograd(
-            model_runner,
-            monkeypatch,
-            tmp_path,
-            _make_residual_model(n, c, k, h, w, "relu_add"),
-            [x, r],
-            attrs,
-        )
-        assert attrs["_residual"] == 0
-        compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
 
 
 def _conv_exact(x, wts):
@@ -857,7 +807,6 @@ class TestConvWinogradExactEpilogue:
     Rounding after each op (the unfused graph) is off by a whole fp16 step on
     large values, and the case must tell the two apart."""
 
-    @pytest.mark.parametrize("config", _INSTANCES)
     @pytest.mark.parametrize(
         "tail",
         [
@@ -868,18 +817,21 @@ class TestConvWinogradExactEpilogue:
         ],
         ids=["leaky", "add_leaky", "relu_add_lhs", "all"],
     )
-    @pytest.mark.parametrize("c", [32, 24])
-    def test_rounds_once(self, model_runner, monkeypatch, tmp_path, config, tail, c):
-        n, k, h, w = 1, 32, 20, 22
+    @pytest.mark.parametrize(
+        "waves,n,c,k,h,w",
+        [(4, 1, 32, 32, 20, 22), (4, 1, 24, 32, 20, 22), (8, 163, 96, 96, 8, 10)],
+    )
+    def test_rounds_once(
+        self, model_runner, monkeypatch, tmp_path, tail, waves, n, c, k, h, w
+    ):
         rng = np.random.default_rng(79)
         x = rng.integers(0, 17, [n, c, h, w]).astype(np.float16)
         wts = rng.integers(-16, 17, [k, c, 3, 3]).astype(np.float16)
         bias = rng.integers(-50, 51, [k]).astype(np.float16)
         r = rng.integers(-4096, 4097, [n, k, h, w]).astype(np.float16)
         residual = any(step[0].startswith("add") for step in tail)
-        monkeypatch.setenv("HIPDNN_EP_WINOGRAD_CONFIG", config)
         attrs = {}
-        actual, _, _ = _run_expecting_one_winograd(
+        actual, _, config = _run_expecting_one_winograd(
             model_runner,
             monkeypatch,
             tmp_path,
@@ -887,6 +839,7 @@ class TestConvWinogradExactEpilogue:
             [x, r] if residual else [x],
             attrs,
         )
+        _assert_waves(config, waves)
         assert attrs["_residual"] == int(residual)
         conv = _conv_exact(x, wts)
         b = bias.astype(np.float64)
@@ -941,7 +894,7 @@ class TestConvWinogradExactEpilogue:
         compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
 
 
-def _make_odd_c_model(c, k, h, w, wts, bias, activation):
+def _make_odd_c_model(n, c, k, h, w, wts, bias, activation):
     """Relu -> fp16 Conv 3x3 (+ bias) (+ activation) with the given weights:
     a pooled conv input."""
     conv_inputs = ["r", "w"] + (["b"] if bias is not None else [])
@@ -965,8 +918,8 @@ def _make_odd_c_model(c, k, h, w, wts, bias, activation):
         inits.append(numpy_helper.from_array(bias, "b"))
     return make_model_from_nodes(
         nodes,
-        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, c, h, w])],
-        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1, k, h, w])],
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [n, c, h, w])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [n, k, h, w])],
         initializers=inits,
     )
 
@@ -978,38 +931,49 @@ class TestConvWinogradOddC:
     word that crosses the end of the store. Each channel's last input
     channel gets a large weight, so a lost or misread weight shows up as one
     output channel far above the fp16 floor. Checked per output channel
-    against a float64 reference, for every instance."""
+    against a float64 reference, for both configurations."""
 
-    @pytest.mark.parametrize("config", _INSTANCES)
     @pytest.mark.parametrize(
-        "c,k,h,w,bias,activation",
+        "waves,n,c,k,h,w,bias,activation",
         [
-            (49, 32, 16, 18, True, "leaky_relu"),
-            (9, 16, 17, 19, False, "none"),
-            (659, 256, 12, 14, True, "leaky_relu"),
-            (17, 24, 12, 14, True, "relu"),
-            (63, 48, 20, 22, False, "none"),
+            (4, 1, 49, 32, 16, 18, True, "leaky_relu"),
+            (4, 1, 9, 16, 17, 19, False, "none"),
+            (4, 1, 659, 256, 12, 14, True, "leaky_relu"),
+            (4, 1, 17, 24, 12, 14, True, "relu"),
+            (4, 1, 63, 48, 20, 22, False, "none"),
+            (8, 9, 659, 256, 12, 14, True, "leaky_relu"),
+            (8, 47, 999, 32, 8, 10, True, "relu"),
+            (8, 500, 63, 48, 6, 8, False, "none"),
         ],
     )
     def test_odd_c(
-        self, model_runner, monkeypatch, tmp_path, config, c, k, h, w, bias, activation
+        self,
+        model_runner,
+        monkeypatch,
+        tmp_path,
+        waves,
+        n,
+        c,
+        k,
+        h,
+        w,
+        bias,
+        activation,
     ):
-        monkeypatch.setenv("HIPDNN_EP_WINOGRAD_CONFIG", config)
         rng = np.random.default_rng(c * 1000 + k)
         scale = 1.0 / np.sqrt(9.0 * c)
         wts = rng.uniform(-scale, scale, [k, c, 3, 3]).astype(np.float16)
         wts[:, c - 1] = rng.uniform(0.25, 0.5, [k, 3, 3]).astype(np.float16)
         b = rng.uniform(-0.5, 0.5, [k]).astype(np.float16) if bias else None
-        x = rng.uniform(-1.0, 1.0, [1, c, h, w]).astype(np.float16)
+        x = rng.uniform(-1.0, 1.0, [n, c, h, w]).astype(np.float16)
         actual, _, used = _run_expecting_one_winograd(
             model_runner,
             monkeypatch,
             tmp_path,
-            _make_odd_c_model(c, k, h, w, wts, b, activation),
+            _make_odd_c_model(n, c, k, h, w, wts, b, activation),
             x,
         )
-        nw, fe, ft = config.split(",")
-        assert used == f"nw={nw} fe={fe} ft={ft}"
+        _assert_waves(used, waves)
         ref = _conv_exact(np.maximum(x, 0), wts)
         if bias:
             ref += b.astype(np.float64)[None, :, None, None]
@@ -1018,10 +982,10 @@ class TestConvWinogradOddC:
         elif activation == "relu":
             ref = np.maximum(ref, 0)
         got = np.asarray(actual[0], dtype=np.float64)
-        err = np.linalg.norm((got - ref)[0].reshape(k, -1), axis=1)
-        rel = err / np.linalg.norm(ref[0].reshape(k, -1), axis=1)
+        err = np.linalg.norm((got - ref).swapaxes(0, 1).reshape(k, -1), axis=1)
+        rel = err / np.linalg.norm(ref.swapaxes(0, 1).reshape(k, -1), axis=1)
         print(
-            f"odd-C c={c} k={k} {config}: per-channel rel_l2 max {rel.max():.2e} "
+            f"odd-C n={n} c={c} k={k} nw={waves}: per-channel rel_l2 max {rel.max():.2e} "
             f"(channel {int(rel.argmax())}), median {np.median(rel):.2e}"
         )
         # fp16 rounding of the transforms and the output: about 1e-3.
