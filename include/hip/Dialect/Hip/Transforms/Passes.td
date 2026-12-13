@@ -1187,4 +1187,68 @@ def SplitDuplicateDpsInitsPass
   ];
 }
 
+def MergeSiblingMatmulsPass
+    : Pass<"hip-merge-sibling-matmuls", "mlir::func::FuncOp"> {
+  let summary = "Merge hip.matmul/hip.gemm/hip.matmul_nbits/hip.conv ops that apply constant weights to one activation";
+  let description = [{
+    Matmuls (or gemms) in one block that read the same context and activation
+    and have rank-2 constant weights with the same K, element type and transB
+    are replaced by one op over the weights concatenated along N (the rows of
+    a transposed weight are appended). A gemm needs alpha = beta = 1 and a
+    constant bias of shape [N], which is concatenated the same way. A
+    matmul_nbits needs constant packed weights and scales, no zero points,
+    g_idx or bias, and equal attributes other than N; its packed bytes and
+    scales are appended and N becomes the sum. An ungrouped conv with a
+    constant filter [N, C, ...], equal kernel shape, strides, pads and
+    dilations, and a constant bias [N] on every member or none, merges along
+    its output channels. Each original result becomes a `tensor.extract_slice`
+    of the merged result (a channel slice for a conv). The merged
+    constants are new inline `hip.constant`s built at compile time, so every
+    weight and bias must be readable (inline or file-backed carriers;
+    memory-address carriers are not read). The original constants are left
+    for their other users.
+
+    The pointwise ops that follow every member of a group in the same way (a
+    Relu after each conv, for example) are applied once to the merged result
+    before the slices, where the kernel of the wide op takes them as its
+    epilogue. Only the leading ops that all members share move, and each must
+    map one tensor operand element by element, take only inline scalar
+    constants besides it, keep the type, lower inside a kernel (a
+    floating-point mod does not), and be the only reader of the op before it.
+    An op is also cloned before the first member, so any other operand it
+    keeps (a context, say) must be defined before that member; otherwise the
+    op and those after it stay. A float matmul or gemm whose merged N is at
+    most 64 with a reduction at least 16 times as deep relies on split-K, which
+    keeps only linear epilogue ops and f32 or f16 results, so only the leading
+    ops of that kind move. Any other op stays on its member's slice.
+
+    The slices are strided views, so by default (require-kernel-readers) a
+    sibling joins only in the entry block of `main_graph`, and only when its
+    one reader path reaches an anchor (conv, matmul, gemm) through fusable
+    views and pointwise ops. Each pointwise op lowers inside a kernel, takes the
+    slice as an input and may take other static tensors (a bias, say) that
+    become prologue inputs, as long as the prologue's full-size loads, repeated
+    on each reload of the anchor operand, fit the anchor fusion's budget. The
+    budget is applied per prologue module: a broadcast or a slice on the path
+    ends one module and starts the next, and an expand to a run-time shape is
+    not absorbed. A pointwise op with a second tensor input must start from a
+    tensor.empty, and every tensor on the path must be one a kernel can carry
+    (integers up to 32 bits, f16, bf16 and f32).
+    The anchor must read the slice as data (a filter, bias or gemm C does not
+    count) and have only static operands. The rocMLIR anchor
+    fusion then reads the slice in place. Any other reader, a graph output
+    included, would copy it.
+
+    Ops with a transposed A, dynamic K or N, non-constant weights, or siblings
+    in another block are left unchanged.
+  }];
+  let options = [
+    Option<"minSiblings", "min-siblings", "int64_t", "2",
+           "Smallest number of sibling matmuls to merge">,
+    Option<"requireKernelReaders", "require-kernel-readers", "bool", "true",
+           "Merge only siblings whose one reader is an anchor, through "
+           "fusable views and pointwise ops">
+  ];
+  let dependentDialects = ["mlir::tensor::TensorDialect"];
+}
 #endif // HIP_PASSES

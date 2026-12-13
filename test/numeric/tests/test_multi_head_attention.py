@@ -198,6 +198,7 @@ class TestMultiHeadAttention:
         [
             (1, 96, 4500, 16, 64),
             (2, 80, 5000, 12, 72),
+            (1, 72, 2100, 16, 128),
         ],
     )
     def test_flash_prefill_long_key_range(
@@ -207,9 +208,10 @@ class TestMultiHeadAttention:
 
         From 8 MiB of K per batch item the runtime transposes K and V to
         [B, N, S, H] and the BSND kernel reads those instead of the in-place
-        layout. Both shapes are just past that, and both end in a partial key
+        layout. All shapes are just past that, and all end in a partial key
         tile and a partial query block; the second also pads its head dim
-        (72 -> 80) and has two batch items.
+        (72 -> 80) and has two batch items, and the third runs the head-dim-128
+        tile.
 
         Q and K are drawn wider than V so that the attention is peaked: an
         output row then depends on which keys its query matched, so K or V
@@ -223,6 +225,38 @@ class TestMultiHeadAttention:
         q = rng.uniform(-2.5, 2.5, [batch, seq_q, hidden]).astype(np.float16)
         k = rng.uniform(-2.5, 2.5, [batch, seq_kv, hidden]).astype(np.float16)
         v = rng.uniform(-1.0, 1.0, [batch, seq_kv, hidden]).astype(np.float16)
+
+        actual, expected = model_runner.run_sample(model, [q, k, v])
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
+    @pytest.mark.parametrize("seq_kv", [77, 300])
+    @pytest.mark.parametrize("head_dim", [8, 24, 40, 56, 96])
+    def test_flash_prefill_bsnd_tiles(self, model_runner, head_dim, seq_kv):
+        """The BSND tiles the other tests do not reach.
+
+        8, 24, 40, 56 and 96 pad to 16, 32, 48, 64 and 96; 77 keys take the
+        32-key tile and 300 the 64-key one (d_pad <= 64). 200 queries end in a
+        partial query block, and 3 heads catch a wrong head stride.
+        """
+        batch, seq_q, num_heads = 2, 200, 3
+        model = _make_mha_model(batch, seq_q, seq_kv, num_heads, head_dim)
+        q, k, v = _qkv_inputs(batch, seq_q, seq_kv, num_heads, head_dim)
+
+        actual, expected = model_runner.run_sample(model, [q, k, v])
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
+    @pytest.mark.parametrize("head_dim, scale", [(36, 0.0), (64, -0.125)])
+    def test_flash_prefill_bsnd_declined(self, model_runner, head_dim, scale):
+        """Shapes the BSND kernel declines run the transposing kernel: a head
+        dim that is not a multiple of 8, and a negative scale.
+
+        Inputs in [-3, 3] make a query's scaled scores span more than 16 in
+        log2 units. The BSND kernel takes its running max before the scale, so
+        with a negative scale its fp16 probabilities would overflow.
+        """
+        batch, seq, num_heads = 1, 128, 4
+        model = _make_mha_model(batch, seq, seq, num_heads, head_dim, scale=scale)
+        q, k, v = _qkv_inputs(batch, seq, seq, num_heads, head_dim, scale=3.0)
 
         actual, expected = model_runner.run_sample(model, [q, k, v])
         compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)

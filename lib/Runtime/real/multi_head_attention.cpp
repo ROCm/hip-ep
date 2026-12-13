@@ -494,16 +494,13 @@ extern "C" int wrap_multi_head_attention(
       !hipdnn_device_is_wave64()) {
     // Q, K, V and O are all BSND here. The BSND kernel reads Q and writes O in
     // place and takes K/V either in place or transposed to BNSD; it declines
-    // (rc 1) the head dims and alignments it does not take.
+    // (rc 1) the head dims, scales and alignments it does not take.
     //
     // Every block of a head reads all of that head's keys, and in place those
     // sit a whole position (N * H) apart, at one offset within each. Over a
-    // long key range the staging loads then cost far more than the two
-    // transposes that put a head's keys back to back: 16 heads of 64 over 9460
-    // keys took 64-125 ms a layer in place on Strix Halo, against 29 ms for
-    // the transposing kernel. Short key ranges (the SD1.5 UNet's) time the
-    // same in either layout, so they keep the in-place read and skip the
-    // transposes.
+    // long key range those staging loads cost more than the two transposes
+    // that put a head's keys back to back; shorter key ranges keep the
+    // in-place read and skip the transposes.
     constexpr size_t kKvContigMinBytes = size_t{8} << 20; // K, one batch item
     const bool kv_contig = (size_t)Skv * N * H * 2 >= kKvContigMinBytes;
     // Logs the outcome of a BSND launch and passes its rc through.
@@ -516,9 +513,9 @@ extern "C" int wrap_multi_head_attention(
             (long long)Skv, (long long)H, (double)scale);
       } else if (bsnd_rc < 0) {
         fprintf(stderr,
-                "[multi_head_attention] ERROR: BSND flash kernel (%s K/V) "
-                "failed for B=%lld N=%lld Sq=%lld Skv=%lld H=%lld\n",
-                kv_layout, (long long)B, (long long)N, (long long)Sq,
+                "error: [multi_head_attention] BSND flash kernel (%s K/V) "
+                "failed (rc=%d): B=%lld N=%lld Sq=%lld Skv=%lld H=%lld\n",
+                kv_layout, bsnd_rc, (long long)B, (long long)N, (long long)Sq,
                 (long long)Skv, (long long)H);
       }
       return bsnd_rc;

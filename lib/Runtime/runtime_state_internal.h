@@ -62,6 +62,7 @@ struct RuntimeState {
   // ConstantInfo, so only one allocation/copy is needed at init time.
   // Always hipMalloc (VRAM) for both dGPU and iGPU.
   void *gpu_constants_blob;
+  size_t gpu_constants_blob_size;
   void **gpu_constants;
   size_t num_constants;
 
@@ -230,6 +231,9 @@ struct RuntimeState {
   // buffer serves every attention layer because the HIP stream is serialised.
   void *paged_attention_scratch;
   size_t paged_attention_scratch_size;
+  // Small stream-completed metadata mirror; tensors remain in device memory.
+  void *paged_attention_info_host;
+  void *paged_attention_info_device;
 
   // NOTE: the GQA GEMM descriptor cache (GqaGemmCache) formerly lived here as
   // gqa_gemm_cache. It is now per-op-instance: each gqa instance owns one in
@@ -278,17 +282,20 @@ struct RuntimeState {
   // hipdnn_ep_runtime_get_provider_option.
   void *provider_options;
 
-  // Device-side error flag used by kernels to report runtime-invalid inputs.
+  // Error flag used by kernels to report runtime-invalid inputs.
   // 0 = no error, non-zero = error code (currently -1).
+  // device_error_flag is what kernels write. When host_error_flag is non-null
+  // the flag lives in host-mapped coherent memory and device_error_flag is its
+  // device alias: the host resets and reads it with plain loads/stores around
+  // the end-of-graph stream sync, so no per-inference memset, copy, or extra
+  // synchronization is queued for it. Otherwise it is device memory.
   int *device_error_flag;
-
-  // hipDNN graph execution support.
-  // Set by EP via hipdnn_graph_runtime_attach() after inference_init().
-  // hipdnn_handle: hipdnnHandle_t cast to void* (owned by EP, not cleaned up
-  // here) hipdnn_graph_registry: opaque GraphRegistry* (owned by EP, not
-  // cleaned up here)
-  void *hipdnn_handle;
-  void *hipdnn_graph_registry;
+  int *host_error_flag;
+  // Set when hipdnn_ep_state_reset_error_flag clears the host-mapped flag and
+  // cleared by the hipdnn_ep_stream_sync that completes. Still set at the next
+  // reset means the previous inference returned without a completed sync, so
+  // its kernels may still write the flag; that reset drains the stream first.
+  bool pending_sync;
 
   // Per-Compute() cache for seqlens_k_val (decode hot path).
   //
@@ -393,6 +400,12 @@ struct RuntimeState {
   // constants blob so the weights keep placement priority over it; null when
   // the session runs without an arena.
   void *transient_arena;
+
+  // int32 seqlens_k [kv_seqlens_cap] derived from the kv_seqlen operand of
+  // hip.gqa_cached. Its own allocation so its address is stable across
+  // layers: the per-Compute seqlens_k cache is keyed on it.
+  void *kv_seqlens;
+  int64_t kv_seqlens_cap;
 };
 
 // Every session-owned device transient (pools, workspace, op scratch) must be
