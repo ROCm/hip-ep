@@ -104,12 +104,14 @@ module {
 }
 
 // CHECK-LABEL: func.func @main_graph
-// The omitted zero points are materialized as 0 and rebased by 128.
-// CHECK: hip.constant {{.*}}dense<0> : tensor<ui8>
-// CHECK: hip.constant {{.*}}dense<0> : tensor<ui8>
-// CHECK: hip.constant {{.*}}dense<128> : tensor<i32>
-// B is rebased: cast to i32, subtract 128, cast to i8.
+// The omitted zero points are materialized as 0 and rebased by 128, which is
+// -128; both are known, so they become i32 constants.
+// CHECK: hip.constant {{.*}}dense<-128> : tensor<i32>
+// CHECK: hip.constant {{.*}}dense<-128> : tensor<i32>
+// B is a function argument, so it is rebased at run time: cast to i32,
+// subtract 128, cast to i8.
 // CHECK: hip.cast{{.*}}tensor<8x6xui8>
+// CHECK: hip.constant {{.*}}dense<128> : tensor<i32>
 // CHECK: hip.sub{{.*}}tensor<8x6xi32>
 // CHECK: hip.cast{{.*}}outs({{.*}} : tensor<8x6xi8>)
 // CHECK: hip.quant_matmul
@@ -121,11 +123,75 @@ module {
 // CHECK: hip.quant_matmul
 // CHECK-SAME: tensor<4x8xui8>, tensor<8x1xi8>
 // CHECK-SAME: tensor<4x1xi32>
-// za * zb * K, with K = 8.
-// CHECK: hip.constant {{.*}}dense<8> : tensor<i32>
+// za * zb * K, with K = 8 and both zero points known: (-128) * (-128) * 8
+// as one [1, N] constant, with no runtime multiply.
+// CHECK: hip.constant {{.*}}dense<131072> : tensor<1x6xi32>
 // CHECK: hip.add
 // CHECK-SAME: tensor<4x6xi32>
 // CHECK-NOT: hip.matmul
+
+// -----
+
+// A constant uint8 B and constant zero points are folded. B is rebased to an
+// int8 constant once, and B's column sums and za * zb * K become one [1, N]
+// i32 bias, so only the product and the row sum remain. For a = 7 and
+// b_zp = [9, 130, 200] (za = -121, zb = [-119, 2, 72]) and the B below
+// (rebased column sums [-68, 6, 1], K = 4):
+//   bias = -za * colsum + za * zb * K = [49368, -242, -34727].
+module {
+  func.func @main_graph(%a: tensor<2x4xui8>) -> tensor<2x3xi32> {
+    %b = hip.constant {value = dense<[[3, 200, 128], [250, 0, 129], [127, 128, 255], [64, 190, 1]]> : tensor<4x3xui8>} : tensor<4x3xui8>
+    %azp = hip.constant {value = dense<7> : tensor<ui8>} : tensor<ui8>
+    %bzp = hip.constant {value = dense<[9, 130, 200]> : tensor<3xui8>} : tensor<3xui8>
+    %y = "onnx.MatMulInteger"(%a, %b, %azp, %bzp) : (
+        tensor<2x4xui8>, tensor<4x3xui8>, tensor<ui8>, tensor<3xui8>)
+        -> tensor<2x3xi32>
+    return %y : tensor<2x3xi32>
+  }
+}
+
+// CHECK-LABEL: func.func @main_graph
+// No runtime rebase of B or of the zero points.
+// CHECK-NOT: hip.cast
+// CHECK-NOT: hip.sub
+// The zero points are i32 constants, per column for b_zero_point (-119 = 9 -
+// 128), and B is the rebased int8 constant.
+// CHECK: hip.constant {{.*}}dense<{{\[\[}}-119, 2, 72]]> : tensor<1x3xi32>}
+// CHECK: hip.constant {{.*}}dense<{{\[\[}}-125, 72, 0], [122, -128, 1], [-1, 0, 127], [-64, 62, -127]]> : tensor<4x3xi8>}
+// The row sum a * ones is the only product besides the main one.
+// CHECK: hip.quant_matmul
+// CHECK-SAME: tensor<2x4xui8>, tensor<4x3xi8>
+// CHECK: hip.quant_matmul
+// CHECK-SAME: tensor<2x4xui8>, tensor<4x1xi8>
+// CHECK-NOT: hip.quant_matmul
+// CHECK: hip.constant {{.*}}dense<{{\[\[}}49368, -242, -34727]]> : tensor<1x3xi32>}
+// CHECK: hip.add
+// CHECK-NOT: hip.quant_matmul
+
+// -----
+
+// A constant B with a runtime a_zero_point: B's column sums are still
+// computed once, as a constant, and a product against a ones row is not
+// emitted. The a_zero_point multiply stays at run time.
+module {
+  func.func @main_graph(%a: tensor<2x4xi8>, %azp: tensor<i8>)
+      -> tensor<2x3xi32> {
+    %b = hip.constant {value = dense<[[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]]> : tensor<4x3xi8>} : tensor<4x3xi8>
+    %y = "onnx.MatMulInteger"(%a, %b, %azp) : (
+        tensor<2x4xi8>, tensor<4x3xi8>, tensor<i8>) -> tensor<2x3xi32>
+    return %y : tensor<2x3xi32>
+  }
+}
+
+// CHECK-LABEL: func.func @main_graph
+// The column sums of B, [22, 26, 30].
+// CHECK: hip.quant_matmul
+// CHECK-SAME: tensor<2x4xi8>, tensor<4x3xi8>
+// CHECK-NOT: hip.quant_matmul
+// CHECK: hip.constant {{.*}}dense<{{\[\[}}22, 26, 30]]> : tensor<1x3xi32>}
+// CHECK: hip.mul
+// CHECK: hip.sub
+// CHECK-NOT: hip.quant_matmul
 
 // -----
 

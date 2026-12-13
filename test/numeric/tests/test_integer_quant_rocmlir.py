@@ -17,6 +17,7 @@ Runtime's CPU EP.
 
 from __future__ import annotations
 
+import os
 import re
 import tempfile
 from pathlib import Path
@@ -59,6 +60,7 @@ def _conv_integer(
     x_zp=None,
     w_zp=None,
     runtime_x_zp=False,
+    runtime_w=False,
     strides,
     pads,
     group=1,
@@ -67,7 +69,8 @@ def _conv_integer(
     """ConvInteger with w and the zero points as initializers.
 
     A zero point of None is omitted. With ``runtime_x_zp`` the x zero point is
-    a graph input instead, so its correction cannot fold to a constant.
+    a graph input instead, and with ``runtime_w`` so is the weight, so the
+    terms built from them cannot fold to a constant.
     """
     spatial = x.ndim - 2
     dilations = dilations or [1] * spatial
@@ -77,7 +80,11 @@ def _conv_integer(
         span = dilations[i] * (w.shape[2 + i] - 1) + 1
         out.append((padded - span) // strides[i] + 1)
     inputs = [helper.make_tensor_value_info("x", _onnx_type(x), list(x.shape))]
-    inits = [numpy_helper.from_array(w, "w")]
+    inits = []
+    if runtime_w:
+        inputs.append(helper.make_tensor_value_info("w", _onnx_type(w), list(w.shape)))
+    else:
+        inits.append(numpy_helper.from_array(w, "w"))
     names = ["x", "w"]
     if x_zp is not None or w_zp is not None:
         names.append("x_zp" if x_zp is not None else "")
@@ -143,25 +150,36 @@ def _conv_reference_f32(x, w, x_zp, w_zp, *, strides, pads, group=1):
     )
 
 
-def _matmul_integer(a, b, *, a_zp=None, b_zp=None):
+def _matmul_integer(a, b, *, a_zp=None, b_zp=None, runtime_b=False, runtime_a_zp=False):
+    """MatMulInteger with B and the zero points as initializers.
+
+    With ``runtime_b`` B is a graph input, and with ``runtime_a_zp`` so is the
+    a zero point, so the terms built from them cannot fold to a constant.
+    """
     out = list(a.shape[:-1]) + [b.shape[-1]]
     a_info = helper.make_tensor_value_info("A", _onnx_type(a), list(a.shape))
     y_info = helper.make_tensor_value_info("Y", TensorProto.INT32, out)
     names = ["A", "B"]
-    inits = [numpy_helper.from_array(b, "B")]
+    inputs = [a_info]
+    inits = []
+    if runtime_b:
+        inputs.append(helper.make_tensor_value_info("B", _onnx_type(b), list(b.shape)))
+    else:
+        inits.append(numpy_helper.from_array(b, "B"))
     if a_zp is not None or b_zp is not None:
         names.append("a_zp" if a_zp is not None else "")
         if a_zp is not None:
-            inits.append(
-                numpy_helper.from_array(np.asarray(a_zp, dtype=a.dtype), "a_zp")
-            )
+            if runtime_a_zp:
+                inputs.append(helper.make_tensor_value_info("a_zp", _onnx_type(a), []))
+            else:
+                inits.append(
+                    numpy_helper.from_array(np.asarray(a_zp, dtype=a.dtype), "a_zp")
+                )
     if b_zp is not None:
         names.append("b_zp")
         inits.append(numpy_helper.from_array(np.asarray(b_zp, dtype=b.dtype), "b_zp"))
     node = helper.make_node("MatMulInteger", names, ["Y"])
-    return make_model_from_nodes(
-        [node], [a_info], [y_info], initializers=inits, opset=13
-    )
+    return make_model_from_nodes([node], inputs, [y_info], initializers=inits, opset=13)
 
 
 def _random(rng, shape, dtype):
@@ -179,11 +197,20 @@ def _read_dumps(directory: Path, env: str) -> str:
 class _RocMlirIR:
     """The IR before the rocMLIR fusion and after the whole pipeline."""
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, inline_threshold_bytes: int):
+        self.inline_threshold_bytes = inline_threshold_bytes
         self.pre_fusion_dir = root / "pre-fusion"
         self.tail_dir = root / "tail"
         self.pre_fusion_dir.mkdir()
         self.tail_dir.mkdir()
+
+    def inline(self, array: np.ndarray) -> bool:
+        """Whether the importer keeps this initializer as an inline constant.
+
+        Larger ones reach the compiler as process-local memory carriers, which
+        no pass reads, so any term built from them stays a runtime op.
+        """
+        return array.nbytes <= self.inline_threshold_bytes
 
     def _count_before_fusion(self, op: str) -> int:
         pre = _read_dumps(self.pre_fusion_dir, "HIPDNN_EP_ROCMLIR_PRE_FUSION_DUMP")
@@ -211,6 +238,15 @@ class _RocMlirIR:
             pytest.fail(f"no {fallback} before the rocMLIR fusion")
 
 
+def _inline_threshold_bytes(config) -> int:
+    """The importer's inline-initializer threshold, in bytes (127 by default)."""
+    for option in config.getoption("--ep-option"):
+        key, _, value = option.partition("=")
+        if key == "XLNX_model_clone_external_data_threshold":
+            return int(value)
+    return int(os.environ.get("XLNX_ABI_2_0_CLONE_EXTERNAL_DATA_THRESHOLD", "127"))
+
+
 @pytest.fixture
 def rocmlir_ir(request, monkeypatch):
     """Force the rocMLIR pipeline and dump its IR before fusion and at the end."""
@@ -222,18 +258,39 @@ def rocmlir_ir(request, monkeypatch):
         )
     monkeypatch.setenv("HIPDNN_EP_ROCMLIR", "1")
     with tempfile.TemporaryDirectory(prefix="integer-quant-rocmlir-") as dump_dir:
-        ir = _RocMlirIR(Path(dump_dir))
+        ir = _RocMlirIR(Path(dump_dir), _inline_threshold_bytes(request.config))
         monkeypatch.setenv("HIPDNN_EP_ROCMLIR_PRE_FUSION_DUMP", str(ir.pre_fusion_dir))
         monkeypatch.setenv("HIPDNN_EP_IR_DUMP_PATH", str(ir.tail_dir / "ir.mlir"))
         monkeypatch.setenv("HIPDNN_EP_IR_DUMP_AFTER_ONLY", "1")
         yield ir
 
 
-# Every case below has both zero points away from the rebase offset. A conv
-# then needs conv(x, w) and three corrections; a matmul needs the product, a
-# column sum, and a row sum, since the za * zb * K term is elementwise.
+# Every case below has both zero points away from the rebase offset. With
+# runtime operands a conv needs conv(x, w) and three corrections; a matmul
+# needs the product, a column sum, and a row sum, since the za * zb * K term is
+# elementwise.
 _CONV_PRODUCTS = 4
 _MATMUL_PRODUCTS = 3
+# A constant weight and constant zero points fold the terms built from the x
+# zero point alone into one constant, so the conv keeps conv(x, w) and
+# conv(x, w_zp). A constant B folds its column sums and the za * zb * K term,
+# so the matmul keeps the product and the row sum.
+_CONV_PRODUCTS_FOLDED = 2
+_MATMUL_PRODUCTS_FOLDED = 2
+
+
+def _conv_products(ir, w):
+    """Products for constant zero points: conv(x, w) and conv(x, w_zp), plus
+    conv(x_zp, w) unless the weight is an inline constant that can fold.
+    conv(x_zp, w_zp) folds as long as both zero points are inline, which
+    these small ones are."""
+    return _CONV_PRODUCTS_FOLDED if ir.inline(w) else _CONV_PRODUCTS_FOLDED + 1
+
+
+def _matmul_products(ir, b):
+    """Products for constant zero points: the main one and the row sum, plus
+    the column sum unless B is an inline constant that can fold."""
+    return _MATMUL_PRODUCTS_FOLDED if ir.inline(b) else _MATMUL_PRODUCTS_FOLDED + 1
 
 
 class TestConvIntegerRocMlir:
@@ -245,7 +302,9 @@ class TestConvIntegerRocMlir:
         w = _random(rng, (16, 8, 3, 3), np.uint8)
         model = _conv_integer(x, w, strides=[1, 1], pads=[1, 1, 1, 1])
         actual, expected = model_runner.run_sample(model, [x])
-        rocmlir_ir.assert_quantized("hip.quant_conv", _CONV_PRODUCTS, "hip.conv")
+        rocmlir_ir.assert_quantized(
+            "hip.quant_conv", _conv_products(rocmlir_ir, w), "hip.conv"
+        )
         compare_outputs(actual, expected, atol=0, rtol=0)
 
     def test_mixed_uint8_input_int8_weight(self, model_runner, rocmlir_ir):
@@ -256,7 +315,9 @@ class TestConvIntegerRocMlir:
             x, w, x_zp=np.uint8(97), w_zp=np.int8(-5), strides=[1, 1], pads=[0] * 4
         )
         actual, expected = model_runner.run_sample(model, [x])
-        rocmlir_ir.assert_quantized("hip.quant_conv", _CONV_PRODUCTS, "hip.conv")
+        rocmlir_ir.assert_quantized(
+            "hip.quant_conv", _conv_products(rocmlir_ir, w), "hip.conv"
+        )
         compare_outputs(actual, expected, atol=0, rtol=0)
 
     def test_runtime_zero_point_padded_strided(self, model_runner, rocmlir_ir):
@@ -291,7 +352,9 @@ class TestConvIntegerRocMlir:
         actual, expected = model_runner.run_sample(
             model, [x], reference="cpu", reference_model=reference
         )
-        rocmlir_ir.assert_quantized("hip.quant_conv", _CONV_PRODUCTS, "hip.conv")
+        rocmlir_ir.assert_quantized(
+            "hip.quant_conv", _conv_products(rocmlir_ir, w), "hip.conv"
+        )
         compare_outputs(actual, expected, atol=0, rtol=0)
 
     def test_window_reads_only_padding(self, model_runner, rocmlir_ir):
@@ -354,7 +417,9 @@ class TestConvIntegerCoverage:
             group=group,
         )
         actual, expected = model_runner.run_sample(model, [x])
-        rocmlir_ir.assert_quantized("hip.quant_conv", _CONV_PRODUCTS, "hip.conv")
+        rocmlir_ir.assert_quantized(
+            "hip.quant_conv", _conv_products(rocmlir_ir, w), "hip.conv"
+        )
         compare_outputs(actual, expected, atol=0, rtol=0)
 
     @pytest.mark.parametrize("group", [2, 8], ids=["group2", "depthwise"])
@@ -374,7 +439,9 @@ class TestConvIntegerCoverage:
         actual, expected = model_runner.run_sample(
             model, [x], reference="cpu", reference_model=reference
         )
-        rocmlir_ir.assert_quantized("hip.quant_conv", _CONV_PRODUCTS, "hip.conv")
+        rocmlir_ir.assert_quantized(
+            "hip.quant_conv", _conv_products(rocmlir_ir, w), "hip.conv"
+        )
         compare_outputs(actual, expected, atol=0, rtol=0)
 
     def test_rank3_runtime_zero_point_padded_strided(self, model_runner, rocmlir_ir):
@@ -412,7 +479,9 @@ class TestConvIntegerCoverage:
         actual, expected = model_runner.run_sample(
             model, [x], reference="cpu", reference_model=reference
         )
-        rocmlir_ir.assert_quantized("hip.quant_conv", _CONV_PRODUCTS, "hip.conv")
+        rocmlir_ir.assert_quantized(
+            "hip.quant_conv", _conv_products(rocmlir_ir, w), "hip.conv"
+        )
         compare_outputs(actual, expected, atol=0, rtol=0)
 
     @pytest.mark.parametrize(
@@ -437,7 +506,9 @@ class TestConvIntegerCoverage:
         )
         actual, expected = model_runner.run_sample(model, [x])
         assert np.abs(expected[0]).max() > 2**24, "sums stay f32-exact"
-        rocmlir_ir.assert_quantized("hip.quant_conv", _CONV_PRODUCTS, "hip.conv")
+        rocmlir_ir.assert_quantized(
+            "hip.quant_conv", _conv_products(rocmlir_ir, w), "hip.conv"
+        )
         compare_outputs(actual, expected, atol=0, rtol=0)
 
     def test_batched_runtime_zero_point(self, model_runner, rocmlir_ir):
@@ -477,7 +548,9 @@ class TestConvIntegerCoverage:
         actual, expected = model_runner.run_sample(
             model, [x], reference="cpu", reference_model=reference
         )
-        rocmlir_ir.assert_quantized("hip.quant_conv", _CONV_PRODUCTS, "hip.conv")
+        rocmlir_ir.assert_quantized(
+            "hip.quant_conv", _conv_products(rocmlir_ir, w), "hip.conv"
+        )
         compare_outputs(actual, expected, atol=0, rtol=0)
 
     @pytest.mark.parametrize(
@@ -505,7 +578,108 @@ class TestConvIntegerCoverage:
             dilations=dilations,
         )
         actual, expected = model_runner.run_sample(model, [x])
-        rocmlir_ir.assert_quantized("hip.quant_conv", _CONV_PRODUCTS, "hip.conv")
+        rocmlir_ir.assert_quantized(
+            "hip.quant_conv", _conv_products(rocmlir_ir, w), "hip.conv"
+        )
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+
+class TestConvIntegerConstantFolding:
+    """Terms built from constant operands are computed at compile time.
+
+    Only an inline constant can be read: the importer keeps an initializer of
+    at most 127 bytes inline by default (``XLNX_ABI_2_0_CLONE_EXTERNAL_DATA_
+    THRESHOLD``), and a larger one is a process-local memory carrier that no
+    pass reads. The constant-operand cases above therefore fold only their zero
+    points, unless that threshold is raised. These weights are small enough to
+    fold at the default. They also cover what folding must not take over, a
+    weight that is a graph input, and the edges of the folded correction,
+    where zero padding thins the window.
+    """
+
+    @pytest.mark.parametrize(
+        "x_dtype,w_dtype,group",
+        [(np.uint8, np.uint8, 1), (np.uint8, np.int8, 2), (np.int8, np.uint8, 2)],
+        ids=["u8_u8", "u8_i8_group2", "i8_u8_group2"],
+    )
+    def test_inline_weight_per_channel_zero_point(
+        self, model_runner, rocmlir_ir, x_dtype, w_dtype, group
+    ):
+        # The rebased weight, the per-channel zero point broadcast over it, and
+        # the x_zero_point correction are all constants here. A zero point
+        # applied to the wrong output channel or group shows up exactly.
+        rng = np.random.default_rng(79)
+        x = _random(rng, (2, 2 * group, 6, 5), x_dtype)
+        w = _random(rng, (4, 2, 3, 3), w_dtype)
+        assert rocmlir_ir.inline(w)
+        w_zp = _random(rng, (4,), w_dtype)
+        x_zp = x_dtype(-23 if x_dtype == np.int8 else 101)
+        window = {"strides": [1, 2], "pads": [1, 0, 2, 1], "group": group}
+        model = _conv_integer(x, w, x_zp=x_zp, w_zp=w_zp, **window)
+        reference = _conv_reference_f32(x, w, x_zp, w_zp, **window)
+        actual, expected = model_runner.run_sample(
+            model, [x], reference="cpu", reference_model=reference
+        )
+        rocmlir_ir.assert_quantized("hip.quant_conv", _CONV_PRODUCTS_FOLDED, "hip.conv")
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    def test_runtime_weight_keeps_correction_convolution(
+        self, model_runner, rocmlir_ir
+    ):
+        # With the weight a graph input, conv(x_zp, w) is a real convolution;
+        # only the product of the two constant zero points can fold. That
+        # leaves conv(x, w), conv(x, w_zp) and conv(x_zp, w).
+        rng = np.random.default_rng(80)
+        x = _random(rng, (2, 8, 7, 6), np.uint8)
+        w = _random(rng, (8, 8, 3, 3), np.uint8)
+        model = _conv_integer(
+            x,
+            w,
+            x_zp=np.uint8(91),
+            w_zp=np.uint8(140),
+            runtime_w=True,
+            strides=[2, 1],
+            pads=[1, 2, 2, 0],
+        )
+        actual, expected = model_runner.run_sample(model, [x, w])
+        rocmlir_ir.assert_quantized("hip.quant_conv", 3, "hip.conv")
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    @pytest.mark.parametrize(
+        "kernel,pads,strides,dilations",
+        [
+            # Every tap but the centre one lands in padding at a corner.
+            (5, [2, 2, 2, 2], [1, 1], [1, 1]),
+            # Pad wider than the data on one side, stride past the kernel.
+            (3, [3, 0, 0, 3], [2, 3], [1, 1]),
+            # Dilation moves the in-bounds taps apart.
+            (3, [4, 4, 4, 4], [1, 2], [2, 2]),
+        ],
+        ids=["corner_taps", "pad_wider_than_data", "dilated_wide_pad"],
+    )
+    def test_constant_correction_at_padded_edges(
+        self, model_runner, rocmlir_ir, kernel, pads, strides, dilations
+    ):
+        # The folded x_zero_point correction depends on the output position
+        # near an edge. Unequal weights per tap and a zero point far from the
+        # rebase offset make any tap counted in the wrong window show up.
+        # One input channel keeps the weight under the importer's 127-byte
+        # inline limit, so the fold runs at the default threshold.
+        rng = np.random.default_rng(81)
+        x = _random(rng, (2, 1, 6, 6), np.int8)
+        w = _random(rng, (3, 1, kernel, kernel), np.int8)
+        model = _conv_integer(
+            x,
+            w,
+            x_zp=np.int8(-37),
+            w_zp=np.int8(11),
+            strides=strides,
+            pads=pads,
+            dilations=dilations,
+        )
+        assert rocmlir_ir.inline(w)
+        actual, expected = model_runner.run_sample(model, [x])
+        rocmlir_ir.assert_quantized("hip.quant_conv", _CONV_PRODUCTS_FOLDED, "hip.conv")
         compare_outputs(actual, expected, atol=0, rtol=0)
 
 
@@ -526,9 +700,9 @@ class TestConvInteger1DZeroPoints:
             ("i8_x_u8_w_zp128_scalar", np.int8, np.uint8, None, 128, 1),
             ("i8_x_u8_w_zp128_per_channel", np.int8, np.uint8, None, "128s", 1),
             ("i8_x_i8_w_zp0_per_channel", np.int8, np.int8, None, "0s", 1),
-            ("u8_x_u8_w_zp128_with_x_zp", np.uint8, np.uint8, 97, "128s", 2),
+            ("u8_x_u8_w_zp128_with_x_zp", np.uint8, np.uint8, 97, "128s", 1),
             # One channel off the offset: the correction has to run.
-            ("u8_x_u8_w_one_channel_off", np.uint8, np.uint8, 97, "127_in_128s", 4),
+            ("u8_x_u8_w_one_channel_off", np.uint8, np.uint8, 97, "127_in_128s", 2),
             ("i8_x_u8_w_zp127_scalar", np.int8, np.uint8, None, 127, 2),
         ],
         ids=lambda case: case[0] if isinstance(case, tuple) else None,
@@ -577,7 +751,9 @@ class TestMatMulIntegerRocMlir:
         b_zp = _random(rng, (32,), np.uint8)
         model = _matmul_integer(a, b, a_zp=np.uint8(7), b_zp=b_zp)
         actual, expected = model_runner.run_sample(model, [a])
-        rocmlir_ir.assert_quantized("hip.quant_matmul", _MATMUL_PRODUCTS, "hip.matmul")
+        rocmlir_ir.assert_quantized(
+            "hip.quant_matmul", _matmul_products(rocmlir_ir, b), "hip.matmul"
+        )
         compare_outputs(actual, expected, atol=0, rtol=0)
 
     def test_batched_mixed_types(self, model_runner, rocmlir_ir):
@@ -588,7 +764,9 @@ class TestMatMulIntegerRocMlir:
         b = _random(rng, (64, 32), np.int8)
         model = _matmul_integer(a, b, a_zp=np.uint8(200), b_zp=np.int8(-3))
         actual, expected = model_runner.run_sample(model, [a])
-        rocmlir_ir.assert_quantized("hip.quant_matmul", _MATMUL_PRODUCTS, "hip.matmul")
+        rocmlir_ir.assert_quantized(
+            "hip.quant_matmul", _matmul_products(rocmlir_ir, b), "hip.matmul"
+        )
         compare_outputs(actual, expected, atol=0, rtol=0)
 
     def test_uint8_zero_points_omitted(self, model_runner, rocmlir_ir):
@@ -597,7 +775,9 @@ class TestMatMulIntegerRocMlir:
         b = _random(rng, (64, 32), np.uint8)
         model = _matmul_integer(a, b)
         actual, expected = model_runner.run_sample(model, [a])
-        rocmlir_ir.assert_quantized("hip.quant_matmul", _MATMUL_PRODUCTS, "hip.matmul")
+        rocmlir_ir.assert_quantized(
+            "hip.quant_matmul", _matmul_products(rocmlir_ir, b), "hip.matmul"
+        )
         compare_outputs(actual, expected, atol=0, rtol=0)
 
     def test_long_accumulation(self, model_runner, rocmlir_ir):
@@ -609,7 +789,9 @@ class TestMatMulIntegerRocMlir:
         model = _matmul_integer(a, b, a_zp=np.uint8(200), b_zp=np.int8(-3))
         actual, expected = model_runner.run_sample(model, [a])
         assert np.abs(expected[0]).max() > 2**24, "sums stay f32-exact"
-        rocmlir_ir.assert_quantized("hip.quant_matmul", _MATMUL_PRODUCTS, "hip.matmul")
+        rocmlir_ir.assert_quantized(
+            "hip.quant_matmul", _matmul_products(rocmlir_ir, b), "hip.matmul"
+        )
         compare_outputs(actual, expected, atol=0, rtol=0)
 
     def test_per_column_zero_point_long_accumulation(self, model_runner, rocmlir_ir):
@@ -620,5 +802,88 @@ class TestMatMulIntegerRocMlir:
         model = _matmul_integer(a, b, a_zp=np.uint8(9), b_zp=b_zp)
         actual, expected = model_runner.run_sample(model, [a])
         assert np.abs(expected[0]).max() > 2**24, "sums stay f32-exact"
+        rocmlir_ir.assert_quantized(
+            "hip.quant_matmul", _matmul_products(rocmlir_ir, b), "hip.matmul"
+        )
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+
+class TestMatMulIntegerConstantFolding:
+    """B's rebase and column sums, and the za * zb * K term, fold when known.
+
+    Only an inline constant can be read, so B folds when it is within the
+    importer's inline limit (127 bytes by default); a larger B is a
+    process-local memory carrier and keeps its column-sum product. The
+    constant-B cases above therefore fold only the zero points at the default
+    threshold. These Bs are small enough to fold, and the rest cover the
+    operands that must stay runtime values.
+    """
+
+    @pytest.mark.parametrize(
+        "a_dtype,b_dtype",
+        [(np.uint8, np.uint8), (np.int8, np.uint8), (np.uint8, np.int8)],
+        ids=["u8_u8", "i8_u8", "u8_i8"],
+    )
+    def test_inline_b_per_column_zero_point(
+        self, model_runner, rocmlir_ir, a_dtype, b_dtype
+    ):
+        # A constant uint8 B is rebased once, its column sums and the
+        # za * zb * K row are constants, and only the product and the row sum
+        # run. Both zero points are away from the rebase offset.
+        rng = np.random.default_rng(85)
+        a = _random(rng, (6, 20), a_dtype)
+        b = _random(rng, (20, 5), b_dtype)
+        assert rocmlir_ir.inline(b)
+        b_zp = _random(rng, (5,), b_dtype)
+        a_zp = a_dtype(53 if a_dtype == np.uint8 else -17)
+        model = _matmul_integer(a, b, a_zp=a_zp, b_zp=b_zp)
+        actual, expected = model_runner.run_sample(model, [a])
+        rocmlir_ir.assert_quantized(
+            "hip.quant_matmul", _MATMUL_PRODUCTS_FOLDED, "hip.matmul"
+        )
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    def test_runtime_b_keeps_column_sum(self, model_runner, rocmlir_ir):
+        # With B a graph input its column sums are a real product against a
+        # ones row; only za * zb * K, which needs just the two constant zero
+        # points, folds. That leaves the product, the column sum and the row
+        # sum.
+        rng = np.random.default_rng(82)
+        a = _random(rng, (8, 64), np.uint8)
+        b = _random(rng, (64, 16), np.uint8)
+        model = _matmul_integer(
+            a, b, a_zp=np.uint8(37), b_zp=np.uint8(190), runtime_b=True
+        )
+        actual, expected = model_runner.run_sample(model, [a, b])
         rocmlir_ir.assert_quantized("hip.quant_matmul", _MATMUL_PRODUCTS, "hip.matmul")
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    def test_runtime_a_zero_point_with_constant_b(self, model_runner, rocmlir_ir):
+        # B's column sums are constants, but a_zero_point is a graph input, so
+        # the product with it stays at runtime and so does za * zb * K.
+        rng = np.random.default_rng(83)
+        a = _random(rng, (8, 16), np.uint8)
+        b = _random(rng, (16, 6), np.int8)
+        model = _matmul_integer(
+            a, b, a_zp=np.uint8(0), b_zp=np.int8(-9), runtime_a_zp=True
+        )
+        a_zp = np.asarray(173, dtype=np.uint8)
+        actual, expected = model_runner.run_sample(model, [a, a_zp])
+        rocmlir_ir.assert_quantized(
+            "hip.quant_matmul", _matmul_products(rocmlir_ir, b), "hip.matmul"
+        )
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    def test_per_column_zero_point_with_constant_b(self, model_runner, rocmlir_ir):
+        # A per-column b_zero_point makes za * zb * K a [1, N] row, so a
+        # column indexed wrongly in the folded bias shows up.
+        rng = np.random.default_rng(84)
+        a = _random(rng, (8, 16), np.int8)
+        b = _random(rng, (16, 6), np.int8)
+        b_zp = _random(rng, (6,), np.int8)
+        model = _matmul_integer(a, b, a_zp=np.int8(41), b_zp=b_zp)
+        actual, expected = model_runner.run_sample(model, [a])
+        rocmlir_ir.assert_quantized(
+            "hip.quant_matmul", _matmul_products(rocmlir_ir, b), "hip.matmul"
+        )
         compare_outputs(actual, expected, atol=0, rtol=0)

@@ -47,7 +47,11 @@
 //
 // On the rocMLIR pipeline (conv-integer-quant-conv) a fully static
 // MatMulInteger in @main_graph's entry block, with a rank-2 B, is lowered to
-// an int8 hip.quant_matmul instead. See tryLowerQuantMatmul.
+// an int8 hip.quant_matmul instead. See tryLowerQuantMatmul. Constant
+// operands are folded there instead of recomputed on every inference: a
+// constant uint8 B is rebased once, B's column sums (the a_zero_point term)
+// and za * zb * K become one [1, N] i32 bias, and constant zero points become
+// i32 constants. A non-constant operand keeps the runtime ops for its term.
 //
 //===----------------------------------------------------------------------===//
 
@@ -346,13 +350,59 @@ tryLowerQuantMatmul(mlir::PatternRewriter &rewriter, mlir::Operation *op,
   const bool needsA = aZp && !rebasedZeroPointIsZero(aZp);
   const bool needsB = bZp && !rebasedZeroPointIsZero(bZp);
 
+  // A constant zero point, or B itself, is read once here so the terms that
+  // depend on them alone are computed at compile time instead of on every
+  // inference. Anything not readable keeps its runtime ops.
+  auto rebasedValues =
+      [](mlir::Value zp,
+         int64_t offset) -> std::optional<llvm::SmallVector<int64_t>> {
+    std::optional<llvm::SmallVector<int16_t>> vals = readConstantInts8(zp);
+    if (!vals)
+      return std::nullopt;
+    llvm::SmallVector<int64_t> out;
+    for (int16_t value : *vals)
+      out.push_back(value - offset);
+    return out;
+  };
+  std::optional<llvm::SmallVector<int64_t>> zaVals, zbVals;
+  if (needsA)
+    zaVals = rebasedValues(aZp, offA);
+  if (needsB)
+    zbVals = rebasedValues(bZp, offB);
+  std::optional<llvm::SmallVector<int16_t>> bVals = readConstantInts8(b);
+  if (bVals) {
+    for (int16_t &value : *bVals)
+      value = static_cast<int16_t>(value - offB);
+  }
+  // B's column sums, which only the a_zero_point term needs.
+  llvm::SmallVector<int64_t> colsumVals;
+  if (needsA && bVals) {
+    colsumVals.assign(n, 0);
+    for (int64_t row : llvm::seq<int64_t>(k))
+      for (int64_t col : llvm::seq<int64_t>(n))
+        colsumVals[col] += (*bVals)[row * n + col];
+  }
+
+  mlir::Type i32Type = rewriter.getI32Type();
+  auto zeroPointConstant = [&](mlir::Value zp,
+                               llvm::ArrayRef<int64_t> vals) -> mlir::Value {
+    auto zpType = mlir::cast<mlir::RankedTensorType>(zp.getType());
+    auto type =
+        zpType.getNumElements() == 1
+            ? mlir::RankedTensorType::get({}, i32Type)
+            : mlir::RankedTensorType::get({1, zpType.getDimSize(0)}, i32Type);
+    return createIntConstant<int64_t>(rewriter, loc, type, vals);
+  };
+
   mlir::Value za, zb;
   if (needsA)
-    za = rebasedZeroPoint(rewriter, loc, context, aZp,
-                          /*allowPerColumn=*/false, offA);
+    za = zaVals ? zeroPointConstant(aZp, *zaVals)
+                : rebasedZeroPoint(rewriter, loc, context, aZp,
+                                   /*allowPerColumn=*/false, offA);
   if (needsB)
-    zb = rebasedZeroPoint(rewriter, loc, context, bZp,
-                          /*allowPerColumn=*/true, offB);
+    zb = zbVals ? zeroPointConstant(bZp, *zbVals)
+                : rebasedZeroPoint(rewriter, loc, context, bZp,
+                                   /*allowPerColumn=*/true, offB);
 
   // Fold A's batch dimensions into M.
   if (rank > 2) {
@@ -365,11 +415,16 @@ tryLowerQuantMatmul(mlir::PatternRewriter &rewriter, mlir::Operation *op,
                                               reassoc)
             .getResult();
   }
-  // The quant op takes A as ui8 or i8 and rebases a ui8 A itself.
-  b = toSigned8(rewriter, loc, context, b);
-
+  // The quant op takes A as ui8 or i8 and rebases a ui8 A itself. A constant
+  // uint8 B is rebased once here rather than on every inference, unless it is
+  // too large to duplicate.
   mlir::Type i32 = rewriter.getI32Type();
   mlir::Type i8 = rewriter.getI8Type();
+  if (bVals && bUnsigned && k * n <= kMaxFoldedIntegerElements)
+    b = createIntConstant<int16_t>(
+        rewriter, loc, mlir::RankedTensorType::get({k, n}, i8), *bVals);
+  else
+    b = toSigned8(rewriter, loc, context, b);
   auto qmm = [&](mlir::Value lhs, mlir::Value rhs, int64_t rows,
                  int64_t cols) -> mlir::Value {
     auto type = mlir::RankedTensorType::get({rows, cols}, i32);
@@ -380,15 +435,41 @@ tryLowerQuantMatmul(mlir::PatternRewriter &rewriter, mlir::Operation *op,
         .getResult(0);
   };
 
+  // Terms that depend only on constants are summed into one [1, N] i32 bias.
+  // The int32 sums wrap, as the accumulator does.
+  llvm::SmallVector<int32_t> bias(n, 0);
+  bool hasBias = false;
+  auto wrapAdd = [](int32_t lhs, int64_t rhs) {
+    return static_cast<int32_t>(static_cast<uint32_t>(lhs) +
+                                static_cast<uint32_t>(rhs));
+  };
+
   mlir::Value acc = qmm(a, b, m, n);
   if (za) {
-    mlir::Value ones = splatConstant(
-        rewriter, loc, mlir::RankedTensorType::get({1, k}, i8), 1);
-    mlir::Value colsum = qmm(ones, b, 1, n);
-    mlir::Value term = emitBroadcastBinary<mlir::hip::MulOp>(
-        rewriter, loc, context, za, colsum);
-    acc = emitBroadcastBinary<mlir::hip::SubOp>(rewriter, loc, context, acc,
-                                                term);
+    if (zaVals && !colsumVals.empty()) {
+      // za * colsum(b'), with both known.
+      for (int64_t col : llvm::seq<int64_t>(n))
+        bias[col] = wrapAdd(bias[col], -(*zaVals)[0] * colsumVals[col]);
+      hasBias = true;
+    } else {
+      mlir::Value colsum;
+      if (!colsumVals.empty()) {
+        // B is constant, so its column sums are too; za is a runtime value.
+        llvm::SmallVector<int32_t> sums;
+        for (int64_t value : colsumVals)
+          sums.push_back(static_cast<int32_t>(static_cast<uint32_t>(value)));
+        colsum = createIntConstant<int32_t>(
+            rewriter, loc, mlir::RankedTensorType::get({1, n}, i32), sums);
+      } else {
+        mlir::Value ones = splatConstant(
+            rewriter, loc, mlir::RankedTensorType::get({1, k}, i8), 1);
+        colsum = qmm(ones, b, 1, n);
+      }
+      mlir::Value term = emitBroadcastBinary<mlir::hip::MulOp>(
+          rewriter, loc, context, za, colsum);
+      acc = emitBroadcastBinary<mlir::hip::SubOp>(rewriter, loc, context, acc,
+                                                  term);
+    }
   }
   if (zb) {
     mlir::Value ones = splatConstant(
@@ -400,14 +481,29 @@ tryLowerQuantMatmul(mlir::PatternRewriter &rewriter, mlir::Operation *op,
                                                 term);
   }
   if (za && zb) {
-    mlir::Value kConst =
-        splatConstant(rewriter, loc, mlir::RankedTensorType::get({}, i32), k);
-    mlir::Value zbK = emitBroadcastBinary<mlir::hip::MulOp>(
-        rewriter, loc, context, zb, kConst);
-    mlir::Value term =
-        emitBroadcastBinary<mlir::hip::MulOp>(rewriter, loc, context, za, zbK);
+    if (zaVals && zbVals) {
+      // za * zb * K, with both known: a scalar or a per-column row.
+      for (int64_t col : llvm::seq<int64_t>(n)) {
+        const int64_t zbCol = (*zbVals)[zbVals->size() == 1 ? 0 : col];
+        bias[col] = wrapAdd(bias[col], (*zaVals)[0] * zbCol * k);
+      }
+      hasBias = true;
+    } else {
+      mlir::Value kConst =
+          splatConstant(rewriter, loc, mlir::RankedTensorType::get({}, i32), k);
+      mlir::Value zbK = emitBroadcastBinary<mlir::hip::MulOp>(
+          rewriter, loc, context, zb, kConst);
+      mlir::Value term = emitBroadcastBinary<mlir::hip::MulOp>(
+          rewriter, loc, context, za, zbK);
+      acc = emitBroadcastBinary<mlir::hip::AddOp>(rewriter, loc, context, acc,
+                                                  term);
+    }
+  }
+  if (hasBias && llvm::any_of(bias, [](int32_t v) { return v != 0; })) {
+    mlir::Value biasTensor = createIntConstant<int32_t>(
+        rewriter, loc, mlir::RankedTensorType::get({1, n}, i32), bias);
     acc = emitBroadcastBinary<mlir::hip::AddOp>(rewriter, loc, context, acc,
-                                                term);
+                                                biasTensor);
   }
 
   if (rank > 2) {

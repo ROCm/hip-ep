@@ -31,10 +31,10 @@ module {
   // x_zero_point is the same for every image. It is broadcast to a single
   // image, its correction convolution runs on that image alone, and the
   // subtraction broadcasts the result over the batch of three.
-  // CHECK: hip.expand
-  // CHECK-SAME: tensor<1x2x4x4xi8>
   // CHECK: hip.quant_conv
   // CHECK-SAME: ins({{.*}} : tensor<3x2x4x4xi8>, tensor<2x2x3x3xi8>)
+  // CHECK: hip.expand
+  // CHECK-SAME: tensor<1x2x4x4xi8>
   // CHECK: hip.quant_conv
   // CHECK-SAME: ins({{.*}} : tensor<1x2x4x4xi8>, tensor<2x2x3x3xi8>)
   // CHECK-SAME: outs({{.*}} : tensor<1x2x4x4xi32>)

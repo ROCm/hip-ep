@@ -76,14 +76,19 @@ module {
   // CHECK-SAME: tensor<1x1x1x1xi8>
   // CHECK-NOT: hip.quant_conv
 
-  // Both uint8 zero points omitted: materialized 0, rebased by 128, and one
-  // correction convolution per zero point plus the product of the two.
+  // Both uint8 zero points omitted: materialized 0 and rebased by 128 to
+  // -128. The weight is a function argument, so conv(x_zp, w) stays a
+  // convolution, next to conv(x, w) and conv(x, w_zp). The product of the two
+  // constant zero points, (-128) * (-128) * 1 = 16384, is folded into one
+  // constant instead of a fourth convolution.
   // CHECK: hip.constant {{.*}}dense<0>
   // CHECK: hip.constant {{.*}}dense<128>
+  // CHECK: hip.constant {{.*}}dense<-128> : tensor<1x1x1x1xi8>
   // CHECK: hip.quant_conv
   // CHECK: hip.quant_conv
   // CHECK: hip.quant_conv
-  // CHECK: hip.quant_conv
+  // CHECK: hip.constant {{.*}}dense<16384> : tensor<1x1x2x2xi32>
+  // CHECK: hip.add
   // CHECK-NOT: hip.quant_conv
 
   // A dynamic batch cannot be outlined.

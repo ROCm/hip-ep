@@ -110,6 +110,59 @@ inline bool rebasedZeroPointIsZero(mlir::Value zp) {
   return true;
 }
 
+/// Largest number of elements an integer lowering reads from a constant
+/// operand to fold its zero-point terms at compile time, and the largest
+/// constant it materializes in place of a runtime rebase or broadcast.
+/// Beyond it the lowering keeps the runtime ops.
+inline constexpr int64_t kMaxFoldedIntegerElements = int64_t{1} << 26;
+
+/// Elements of a constant 8-bit integer tensor, zero-extended for ui8 and
+/// sign-extended for signless i8. The payload may be inline or file-backed.
+/// Returns nullopt for a non-constant, a memory-backed or unreadable payload,
+/// a non-8-bit element type, a dynamic shape, or more than
+/// kMaxFoldedIntegerElements elements, so the caller keeps its runtime path.
+inline std::optional<llvm::SmallVector<int16_t>>
+readConstantInts8(mlir::Value value) {
+  auto cst = value.getDefiningOp<mlir::hip::ConstantOp>();
+  auto type = mlir::dyn_cast<mlir::RankedTensorType>(value.getType());
+  if (!cst || !type || !type.hasStaticShape() ||
+      type.getNumElements() > kMaxFoldedIntegerElements)
+    return std::nullopt;
+  const mlir::Type elem = type.getElementType();
+  const bool ui8 = elem.isUnsignedInteger(8);
+  if (!ui8 && !elem.isSignlessInteger(8))
+    return std::nullopt;
+  mlir::FailureOr<mlir::DenseElementsAttr> attr =
+      mlir::hip::readConstantData(cst, type);
+  if (mlir::failed(attr))
+    return std::nullopt;
+  llvm::SmallVector<int16_t> out;
+  out.reserve(type.getNumElements());
+  for (const llvm::APInt &v : attr->getValues<llvm::APInt>())
+    out.push_back(static_cast<int16_t>(
+        ui8 ? static_cast<int64_t>(v.getZExtValue()) : v.getSExtValue()));
+  if (static_cast<int64_t>(out.size()) != type.getNumElements())
+    return std::nullopt;
+  return out;
+}
+
+/// A hip.constant of \p type holding \p values (row-major). \p type must be a
+/// static ranked tensor with \p values.size() elements of an integer type.
+template <typename T>
+inline mlir::Value
+createIntConstant(mlir::OpBuilder &builder, mlir::Location loc,
+                  mlir::RankedTensorType type, llvm::ArrayRef<T> values) {
+  const unsigned width = type.getElementType().getIntOrFloatBitWidth();
+  llvm::SmallVector<llvm::APInt> elements;
+  elements.reserve(values.size());
+  for (T value : values)
+    elements.push_back(
+        llvm::APInt(width, static_cast<uint64_t>(static_cast<int64_t>(value)),
+                    /*isSigned=*/true));
+  return mlir::hip::ConstantOp::create(
+      builder, loc, type, mlir::DenseElementsAttr::get(type, elements));
+}
+
 /// Resolve the ranked result type of an ONNX reduction op (ReduceMax / Sum /
 /// Mean / Prod / ...).
 ///
