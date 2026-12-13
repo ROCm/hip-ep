@@ -430,9 +430,17 @@ static mlir::LogicalResult tryLowerQuantConv(
   const llvm::SmallVector<int64_t> origWeightShape(weightType.getShape());
   const bool weightUnsigned = weightType.getElementType().isUnsignedInteger(8);
   const bool inputUnsigned = inputType.getElementType().isUnsignedInteger(8);
-  // A constant weight is read before the 1D path wraps it in an expand_shape.
-  std::optional<llvm::SmallVector<int16_t>> weightVals =
-      readConstantInts8(weight);
+  // A constant weight is read before the 1D path wraps it in an expand_shape,
+  // and only when something consumes the values: an unsigned weight is
+  // rebased into a constant, and a nonzero x_zero_point (an omitted uint8 one
+  // is -128 once rebased) folds its correction from them. A signed weight
+  // with a zero-rebased x_zero_point needs neither, so it is not scanned.
+  const bool xZpNeedsTerm = xZp ? (xZp.getDefiningOp<mlir::hip::ConstantOp>() &&
+                                   !rebasedZeroPointIsZero(xZp))
+                                : inputUnsigned;
+  std::optional<llvm::SmallVector<int16_t>> weightVals;
+  if (weightUnsigned || xZpNeedsTerm)
+    weightVals = readConstantInts8(weight);
 
   if (is1D) {
     kernelShape.insert(kernelShape.begin(), 1);
