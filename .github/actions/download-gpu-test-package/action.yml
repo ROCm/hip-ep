@@ -1,0 +1,55 @@
+##
+## Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+## Licensed under the MIT License.
+##
+name: Download GPU test package
+description: >-
+  Download the gpu-test-package artifact and check that it is complete. An
+  incomplete package is downloaded once more; if it is still incomplete the
+  step fails with an error that names the runner.
+
+# actions/download-artifact can report success for a download that stalled
+# partway, leaving the package without lib\ or wheels\. The failure would then
+# surface later as a confusing test or accuracy error. Callers check out this
+# directory (sparse .github/actions) before using it, because the GPU jobs do
+# not otherwise check out the repository.
+inputs:
+  path:
+    description: Directory to download the package into.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Download GPU test package
+      id: download
+      continue-on-error: true
+      uses: actions/download-artifact@v4
+      with:
+        name: gpu-test-package
+        path: ${{ inputs.path }}
+
+    - name: Verify GPU test package
+      id: verify
+      shell: pwsh
+      env:
+        PACKAGE_DIR: ${{ inputs.path }}
+        DOWNLOAD_OUTCOME: ${{ steps.download.outcome }}
+      run: '& "$env:GITHUB_ACTION_PATH\verify-package.ps1" -Path $env:PACKAGE_DIR -DownloadOutcome $env:DOWNLOAD_OUTCOME'
+
+    - name: Download GPU test package (retry)
+      if: steps.verify.outputs.complete == 'false'
+      id: retry
+      continue-on-error: true
+      uses: actions/download-artifact@v4
+      with:
+        name: gpu-test-package
+        path: ${{ inputs.path }}
+
+    - name: Verify GPU test package (retry)
+      if: steps.verify.outputs.complete == 'false'
+      shell: pwsh
+      env:
+        PACKAGE_DIR: ${{ inputs.path }}
+        DOWNLOAD_OUTCOME: ${{ steps.retry.outcome }}
+      run: '& "$env:GITHUB_ACTION_PATH\verify-package.ps1" -Path $env:PACKAGE_DIR -DownloadOutcome $env:DOWNLOAD_OUTCOME -Final'
