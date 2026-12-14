@@ -2,6 +2,7 @@
 ## Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 ## Licensed under the MIT License.
 ##
+
 # Checks a downloaded gpu-test-package for lib\ and the ORT wheel, the two
 # items every consumer needs. Writes complete=true|false to GITHUB_OUTPUT.
 # Without -Final an incomplete package is deleted so it can be downloaded
