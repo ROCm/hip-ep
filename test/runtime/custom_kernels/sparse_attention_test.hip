@@ -9,7 +9,8 @@
 // references: the indexer's scores sum_h w[t, h] * max(q[t, h] . k[n], 0) +
 // mask[t or 0, n] for a decode step's few tokens, a prompt's tile kernel and
 // (f16 keys of 128 values) its WMMA kernel, f16 and f32 keys and masks; each
-// row's k largest in any order; and the mask that keeps the picks' cells -
+// row's k largest (with ties: every larger one in index order, then the equal ones of the
+// lowest indices, the same every run); and the mask that keeps the picks' cells -
 // plain picks, picks of blocks, picks dropped by a score of minus infinity or
 // outside the picks, extra cells. And the calls they refuse.
 //
@@ -178,6 +179,55 @@ bool runSelect(hipStream_t stream, int64_t rows, int64_t n, int64_t k,
   return true;
 }
 
+/// Rows with many ties at the k-th value (a few distinct values): the picks
+/// must be exactly every larger element in index order, then the equal ones of
+/// the lowest indices - the same on every run, whatever order the threads take.
+bool runSelectTies(hipStream_t stream, int64_t rows, int64_t n, int64_t k,
+                   const char *name) {
+  std::vector<float> input(static_cast<size_t>(rows * n));
+  for (size_t i = 0; i < input.size(); ++i)
+    input[i] = std::floor(4.0f * std::sin(0.37f * static_cast<float>(i)));
+  DeviceBuffer dInput(input.size() * 4), dOutput(static_cast<size_t>(rows * k) * 4);
+  if (!upload(dInput, input))
+    return false;
+  std::vector<int32_t> first;
+  for (int repeat = 0; repeat < 4; ++repeat) {
+    if (hip_select_top_k(stream, static_cast<const float *>(dInput.get()),
+                         static_cast<int32_t *>(dOutput.get()), rows, n, k) != 0 ||
+        !checkHip(hipStreamSynchronize(stream), "select ties sync"))
+      return false;
+    std::vector<int32_t> output(static_cast<size_t>(rows * k));
+    if (!download(output, dOutput))
+      return false;
+    if (repeat == 0)
+      first = output;
+    else if (output != first) {
+      std::printf("  %-48s FAILED (run %d differs)\n", name, repeat);
+      return false;
+    }
+  }
+  for (int64_t r = 0; r < rows; ++r) {
+    const float *row = input.data() + r * n;
+    std::vector<float> sorted(row, row + n);
+    std::sort(sorted.begin(), sorted.end(), std::greater<float>());
+    const float kth = sorted[static_cast<size_t>(k - 1)];
+    std::vector<int32_t> want;
+    for (int64_t i = 0; i < n; ++i)
+      if (row[i] > kth)
+        want.push_back(static_cast<int32_t>(i));
+    for (int64_t i = 0; i < n && static_cast<int64_t>(want.size()) < k; ++i)
+      if (row[i] == kth)
+        want.push_back(static_cast<int32_t>(i));
+    if (!std::equal(want.begin(), want.end(), first.begin() + r * k)) {
+      std::printf("  %-48s FAILED (row %lld)\n", name,
+                  static_cast<long long>(r));
+      return false;
+    }
+  }
+  std::printf("  %-48s passed\n", name);
+  return true;
+}
+
 /// Picks of plain cells or of blocks of `members` cells; with `score` a pick
 /// whose score is minus infinity keeps nothing; extra cells kept too.
 bool runMask(hipStream_t stream, bool withBlocks, bool withScore,
@@ -274,6 +324,8 @@ int main() {
                        "indexer: prompt WMMA, 16 heads");
   passed &= runSelect(stream, 5, 48, 40, "select: 40 of 48");
   passed &= runSelect(stream, 3, 2048, 512, "select: 512 of 2048");
+  passed &= runSelectTies(stream, 3, 2048, 512, "select: ties, lowest indices");
+  passed &= runSelectTies(stream, 2, 300, 7, "select: ties, a short tail tile");
   passed &= runMask(stream, false, false, false, "mask: plain picks");
   passed &= runMask(stream, false, true, true, "mask: scored picks, extra");
   passed &= runMask(stream, true, true, false, "mask: picks of blocks");

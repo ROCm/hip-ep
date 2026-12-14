@@ -459,7 +459,10 @@ __device__ inline uint32_t orderedBits(float value) {
 
 /// Row blockIdx.x's k largest: the k-th largest's bits found a byte at a
 /// time from the top (a histogram of the elements that agree so far), then
-/// every larger element and as many equal ones as k leaves.
+/// every larger element and as many equal ones as k leaves - the equal ones of
+/// the lowest indices, and every pick at the slot of its index order, so the
+/// selection and its order do not depend on the order the threads run in (a
+/// tie at the k-th value otherwise picked a different set from run to run).
 __global__ void __launch_bounds__(kSelectThreads)
     selectTopKKernel(const float *__restrict__ input,
                      int32_t *__restrict__ output, int64_t n, int64_t k) {
@@ -467,7 +470,7 @@ __global__ void __launch_bounds__(kSelectThreads)
   int32_t *picks = output + static_cast<int64_t>(blockIdx.x) * k;
   __shared__ uint32_t histogram[256];
   __shared__ uint32_t sharedPrefix, sharedMask, sharedRemaining;
-  __shared__ uint32_t above, equal;
+  __shared__ uint32_t scan[kSelectThreads];
   uint32_t prefix = 0, mask = 0, remaining = static_cast<uint32_t>(k);
   for (int shift = 24; shift >= 0; shift -= 8) {
     for (int i = threadIdx.x; i < 256; i += kSelectThreads)
@@ -490,8 +493,6 @@ __global__ void __launch_bounds__(kSelectThreads)
       sharedPrefix = prefix | (static_cast<uint32_t>(digit) << shift);
       sharedMask = mask | (255u << shift);
       sharedRemaining = remaining - taken;
-      above = 0;
-      equal = 0;
     }
     __syncthreads();
     prefix = sharedPrefix;
@@ -499,16 +500,40 @@ __global__ void __launch_bounds__(kSelectThreads)
     remaining = sharedRemaining;
   }
   // `prefix` is the k-th largest's bits; `remaining` of its equals are kept.
+  // A tile of kSelectThreads elements at a time, in index order: an inclusive
+  // scan of the (larger, equal) flags, larger counted in the low 16 bits and
+  // equal in the high 16 (a tile holds at most 256 of each), gives every pick
+  // its slot.
   const uint32_t larger = static_cast<uint32_t>(k) - remaining;
-  for (int64_t i = threadIdx.x; i < n; i += kSelectThreads) {
-    const uint32_t bits = orderedBits(row[i]);
-    if (bits > prefix) {
-      picks[atomicAdd(&above, 1u)] = static_cast<int32_t>(i);
-    } else if (bits == prefix) {
-      const uint32_t slot = atomicAdd(&equal, 1u);
+  uint32_t aboveBase = 0, equalBase = 0;
+  for (int64_t tile = 0; tile < n; tile += kSelectThreads) {
+    const int64_t i = tile + threadIdx.x;
+    uint32_t flags = 0;
+    if (i < n) {
+      const uint32_t bits = orderedBits(row[i]);
+      flags = bits > prefix ? 1u : (bits == prefix ? 1u << 16 : 0u);
+    }
+    scan[threadIdx.x] = flags;
+    __syncthreads();
+    for (int offset = 1; offset < kSelectThreads; offset <<= 1) {
+      const uint32_t add =
+          threadIdx.x >= offset ? scan[threadIdx.x - offset] : 0u;
+      __syncthreads();
+      scan[threadIdx.x] += add;
+      __syncthreads();
+    }
+    const uint32_t before = scan[threadIdx.x] - flags;
+    const uint32_t total = scan[kSelectThreads - 1];
+    if (flags & 0xffffu) {
+      picks[aboveBase + (before & 0xffffu)] = static_cast<int32_t>(i);
+    } else if (flags) {
+      const uint32_t slot = equalBase + (before >> 16);
       if (slot < remaining)
         picks[larger + slot] = static_cast<int32_t>(i);
     }
+    aboveBase += total & 0xffffu;
+    equalBase += total >> 16;
+    __syncthreads();
   }
 }
 
