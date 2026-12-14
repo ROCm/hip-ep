@@ -5,9 +5,9 @@
 
 #include "hip/Dialect/Hip/IR/HipQdqIo.h"
 
+#include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
-#include "mlir/IR/Builders.h"
 
 #include <cmath>
 #include <utility>
@@ -98,9 +98,8 @@ LogicalResult verifyQdqSecondInput(Operation *op, Value input, Value input2) {
 
 LogicalResult verifyQdqIo(Operation *op, Value input, Value output) {
   int present = 0;
-  for (const char *name :
-       {kQdqInputScaleAttr, kQdqInputZeroPointAttr, kQdqOutputScaleAttr,
-        kQdqOutputZeroPointAttr})
+  for (const char *name : {kQdqInputScaleAttr, kQdqInputZeroPointAttr,
+                           kQdqOutputScaleAttr, kQdqOutputZeroPointAttr})
     present += op->hasAttr(name) ? 1 : 0;
   if (present == 0)
     return success();

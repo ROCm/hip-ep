@@ -1670,17 +1670,16 @@ int wrap_pool(RuntimeState *state, void *input, void *output, void *indices,
   return 0;
 }
 
-int wrap_pool_qdq(RuntimeState *state, void *input, void *output,
-                  void *indices, int64_t data_type, int64_t pool_mode,
-                  int64_t spatial_rank, int64_t N, int64_t C, int64_t in0,
-                  int64_t in1, int64_t in2, int64_t out0, int64_t out1,
-                  int64_t out2, int64_t k0, int64_t k1, int64_t k2, int64_t s0,
-                  int64_t s1, int64_t s2, int64_t p0, int64_t p1, int64_t p2,
-                  int64_t dil0, int64_t dil1, int64_t dil2,
-                  int64_t storage_order, int64_t ceil_mode,
-                  int64_t has_indices, int64_t count_include_pad, int64_t p,
-                  float input_scale, int64_t input_zp, float output_scale,
-                  int64_t output_zp) {
+int wrap_pool_qdq(RuntimeState *state, void *input, void *output, void *indices,
+                  int64_t data_type, int64_t pool_mode, int64_t spatial_rank,
+                  int64_t N, int64_t C, int64_t in0, int64_t in1, int64_t in2,
+                  int64_t out0, int64_t out1, int64_t out2, int64_t k0,
+                  int64_t k1, int64_t k2, int64_t s0, int64_t s1, int64_t s2,
+                  int64_t p0, int64_t p1, int64_t p2, int64_t dil0,
+                  int64_t dil1, int64_t dil2, int64_t storage_order,
+                  int64_t ceil_mode, int64_t has_indices,
+                  int64_t count_include_pad, int64_t p, float input_scale,
+                  int64_t input_zp, float output_scale, int64_t output_zp) {
   if (!state) {
     fprintf(stderr, "Invalid state in wrap_pool_qdq\n");
     return -1;
@@ -3647,15 +3646,12 @@ int wrap_layer_normalization(RuntimeState *state, void *input, void *scale,
   return 0;
 }
 
-int wrap_layer_normalization_qdq(RuntimeState *state, void *input, void *scale,
-                                 void *bias, void *output, void *mean,
-                                 void *inv_std, int64_t input_num_elements,
-                                 int64_t scale_num_elements,
-                                 int64_t element_size_bytes, int64_t axis,
-                                 float epsilon, int64_t stash_type,
-                                 int64_t data_type, float input_scale,
-                                 int64_t input_zp, float output_scale,
-                                 int64_t output_zp) {
+int wrap_layer_normalization_qdq(
+    RuntimeState *state, void *input, void *scale, void *bias, void *output,
+    void *mean, void *inv_std, int64_t input_num_elements,
+    int64_t scale_num_elements, int64_t element_size_bytes, int64_t axis,
+    float epsilon, int64_t stash_type, int64_t data_type, float input_scale,
+    int64_t input_zp, float output_scale, int64_t output_zp) {
   if (!state) {
     fprintf(stderr, "Invalid state in wrap_layer_normalization_qdq\n");
     return -1;
@@ -3704,17 +3700,13 @@ int wrap_skip_layer_norm(RuntimeState *state, void *input, void *skip,
   return 0;
 }
 
-int wrap_skip_layer_norm_qdq(RuntimeState *state, void *input, void *skip,
-                             void *gamma, void *beta, void *bias, void *output,
-                             void *input_skip_bias_sum,
-                             int64_t input_num_elements,
-                             int64_t skip_num_elements,
-                             int64_t gamma_num_elements,
-                             int64_t element_size_bytes, float epsilon,
-                             int32_t round_sum, int64_t data_type,
-                             float input_scale, int64_t input_zp,
-                             float output_scale, int64_t output_zp,
-                             float skip_scale, int64_t skip_zp) {
+int wrap_skip_layer_norm_qdq(
+    RuntimeState *state, void *input, void *skip, void *gamma, void *beta,
+    void *bias, void *output, void *input_skip_bias_sum,
+    int64_t input_num_elements, int64_t skip_num_elements,
+    int64_t gamma_num_elements, int64_t element_size_bytes, float epsilon,
+    int32_t round_sum, int64_t data_type, float input_scale, int64_t input_zp,
+    float output_scale, int64_t output_zp, float skip_scale, int64_t skip_zp) {
   if (!state) {
     fprintf(stderr, "Invalid state in wrap_skip_layer_norm_qdq\n");
     return -1;
@@ -3763,7 +3755,8 @@ int wrap_instance_normalization_qdq(RuntimeState *state, void *input,
                                     void *scale, void *bias, void *output,
                                     int64_t n, int64_t c, int64_t spatial,
                                     int64_t data_type, float epsilon,
-    float input_scale, int64_t input_zp, float output_scale, int64_t output_zp) {
+                                    float input_scale, int64_t input_zp,
+                                    float output_scale, int64_t output_zp) {
   if (!state) {
     fprintf(stderr, "Invalid state in wrap_instance_normalization_qdq\n");
     return -1;
@@ -3804,10 +3797,10 @@ int wrap_batch_normalization(RuntimeState *state, void *input, void *scale,
   return 0;
 }
 
-int wrap_batch_normalization_qdq(RuntimeState *state, void *input,
-                                 void *scale, void *bias, void *mean,
-                                 void *variance, void *output, int64_t n,
-                                 int64_t c, int64_t spatial, int64_t data_type,
+int wrap_batch_normalization_qdq(RuntimeState *state, void *input, void *scale,
+                                 void *bias, void *mean, void *variance,
+                                 void *output, int64_t n, int64_t c,
+                                 int64_t spatial, int64_t data_type,
                                  float epsilon, float input_scale,
                                  int64_t input_zp, float output_scale,
                                  int64_t output_zp) {
@@ -3856,7 +3849,8 @@ int wrap_group_norm_qdq(RuntimeState *state, void *input, void *scale,
                         void *bias, void *output, int64_t n, int64_t c,
                         int64_t spatial, int64_t groups, int64_t channels_last,
                         int64_t activation, int64_t data_type, float epsilon,
-    float input_scale, int64_t input_zp, float output_scale, int64_t output_zp) {
+                        float input_scale, int64_t input_zp, float output_scale,
+                        int64_t output_zp) {
   if (!state) {
     fprintf(stderr, "Invalid state in wrap_group_norm_qdq\n");
     return -1;

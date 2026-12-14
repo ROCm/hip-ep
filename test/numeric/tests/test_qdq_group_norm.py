@@ -117,10 +117,14 @@ def _reference(codes, groups, gamma, beta):
     g = c if groups is None else groups
     grouped = x.reshape(n, g, -1)
     d = grouped - grouped.mean(axis=-1, keepdims=True)
-    y = d / np.sqrt((d * d).mean(axis=-1, keepdims=True) + np.float64(np.float32(_EPSILON)))
+    y = d / np.sqrt(
+        (d * d).mean(axis=-1, keepdims=True) + np.float64(np.float32(_EPSILON))
+    )
     y = y.reshape(x.shape)
     bshape = [1, c] + [1] * (x.ndim - 2)
-    y = y * gamma.astype(np.float64).reshape(bshape) + beta.astype(np.float64).reshape(bshape)
+    y = y * gamma.astype(np.float64).reshape(bshape) + beta.astype(np.float64).reshape(
+        bshape
+    )
     q = np.rint(y / np.float64(np.float32(s1))) + z1
     return np.clip(q, info.min, info.max).astype(codes.dtype)
 
@@ -230,7 +234,9 @@ def _batch_norm_model(storage, shape, gamma, beta, mean, var):
 class TestQdqBatchNorm:
     @pytest.mark.parametrize("storage", _STORAGES, ids=_IDS)
     @pytest.mark.parametrize(
-        "shape", [[2, 6, 9, 11], [1, 64, 40, 40], [4, 16, 300]], ids=["small", "plane_1600", "rank3"]
+        "shape",
+        [[2, 6, 9, 11], [1, 64, 40, 40], [4, 16, 300]],
+        ids=["small", "plane_1600", "rank3"],
     )
     def test_batch_norm(self, model_runner, monkeypatch, storage, shape):
         (s0, z0), (s1, z1) = _PARAMS[storage]
@@ -242,7 +248,9 @@ class TestQdqBatchNorm:
         centre = ((info.max + info.min) / 2 - z0) * s0
         gamma = _RNG.uniform(0.5, 1.5, channels).astype(np.float32)
         beta = _RNG.uniform(-0.5, 0.5, channels).astype(np.float32)
-        mean = (centre + _RNG.uniform(-0.2, 0.2, channels) * half_range).astype(np.float32)
+        mean = (centre + _RNG.uniform(-0.2, 0.2, channels) * half_range).astype(
+            np.float32
+        )
         var = (_RNG.uniform(0.2, 0.5, channels) * half_range**2).astype(np.float32)
         codes = _codes(storage, shape)
         model = _batch_norm_model(storage, shape, gamma, beta, mean, var)

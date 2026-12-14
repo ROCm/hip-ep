@@ -3,8 +3,8 @@
  * Licensed under the MIT License.
  */
 
-#include "hip/Dialect/Hip/IR/HipQdqIo.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/IR/HipQdqIo.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/TypeSwitch.h"
@@ -1751,8 +1751,7 @@ LogicalResult LayerNormOp::verify() {
     dataOperands.push_back(b);
   for (Value out : getOutputs())
     dataOperands.push_back(out);
-  if (failed(
-          verifyDpsComputeOp(*this, dataOperands, /*numInits=*/numOutputs)))
+  if (failed(verifyDpsComputeOp(*this, dataOperands, /*numInits=*/numOutputs)))
     return failure();
   // Quantized I/O covers the normalized rows: no quantized mean / inv_std.
   if (getQdqIo(getOperation()) && numOutputs != 1)

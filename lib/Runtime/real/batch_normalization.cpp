@@ -79,14 +79,11 @@ wrap_batch_normalization(RuntimeState *state, void *input, void *scale,
                         c, spatial, epsilon, hip_dtype);
 }
 
-HIPDNN_EP_RT_EXPORT int
-wrap_batch_normalization_qdq(RuntimeState *state, void *input,
-                                 void *scale, void *bias, void *mean,
-                                 void *variance, void *output, int64_t n,
-                                 int64_t c, int64_t spatial, int64_t data_type,
-                                 float epsilon, float input_scale,
-                                 int64_t input_zp, float output_scale,
-                                 int64_t output_zp) {
+HIPDNN_EP_RT_EXPORT int wrap_batch_normalization_qdq(
+    RuntimeState *state, void *input, void *scale, void *bias, void *mean,
+    void *variance, void *output, int64_t n, int64_t c, int64_t spatial,
+    int64_t data_type, float epsilon, float input_scale, int64_t input_zp,
+    float output_scale, int64_t output_zp) {
   OP_PROFILE(
       "batchnorm",
       [&] {

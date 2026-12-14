@@ -117,11 +117,12 @@ static int qdq_storage_dtype_group_norm(int64_t data_type) {
   }
 }
 
-HIPDNN_EP_RT_EXPORT int wrap_group_norm_qdq(RuntimeState *state, void *input, void *scale,
-                        void *bias, void *output, int64_t n, int64_t c,
-                        int64_t spatial, int64_t groups, int64_t channels_last,
-                        int64_t activation, int64_t data_type, float epsilon,
-    float input_scale, int64_t input_zp, float output_scale, int64_t output_zp) {
+HIPDNN_EP_RT_EXPORT int
+wrap_group_norm_qdq(RuntimeState *state, void *input, void *scale, void *bias,
+                    void *output, int64_t n, int64_t c, int64_t spatial,
+                    int64_t groups, int64_t channels_last, int64_t activation,
+                    int64_t data_type, float epsilon, float input_scale,
+                    int64_t input_zp, float output_scale, int64_t output_zp) {
   OP_PROFILE(
       "groupnorm",
       [&] {

@@ -145,17 +145,16 @@ int wrap_pool(RuntimeState *state, void *input, void *output, void *indices,
   return 0;
 }
 
-int wrap_pool_qdq(RuntimeState *state, void *input, void *output,
-                  void *indices, int64_t data_type, int64_t pool_mode,
-                  int64_t spatial_rank, int64_t N, int64_t C, int64_t in0,
-                  int64_t in1, int64_t in2, int64_t out0, int64_t out1,
-                  int64_t out2, int64_t k0, int64_t k1, int64_t k2, int64_t s0,
-                  int64_t s1, int64_t s2, int64_t p0, int64_t p1, int64_t p2,
-                  int64_t dil0, int64_t dil1, int64_t dil2,
-                  int64_t storage_order, int64_t ceil_mode,
-                  int64_t has_indices, int64_t count_include_pad, int64_t p,
-                  float input_scale, int64_t input_zp, float output_scale,
-                  int64_t output_zp) {
+int wrap_pool_qdq(RuntimeState *state, void *input, void *output, void *indices,
+                  int64_t data_type, int64_t pool_mode, int64_t spatial_rank,
+                  int64_t N, int64_t C, int64_t in0, int64_t in1, int64_t in2,
+                  int64_t out0, int64_t out1, int64_t out2, int64_t k0,
+                  int64_t k1, int64_t k2, int64_t s0, int64_t s1, int64_t s2,
+                  int64_t p0, int64_t p1, int64_t p2, int64_t dil0,
+                  int64_t dil1, int64_t dil2, int64_t storage_order,
+                  int64_t ceil_mode, int64_t has_indices,
+                  int64_t count_include_pad, int64_t p, float input_scale,
+                  int64_t input_zp, float output_scale, int64_t output_zp) {
   OP_PROFILE(
       hipdnn_ep_pool_mode_name(pool_mode),
       [&] {
@@ -212,12 +211,12 @@ int wrap_pool_qdq(RuntimeState *state, void *input, void *output,
 
   hip_qdq_io_t io = {input_scale, static_cast<int32_t>(input_zp), output_scale,
                      static_cast<int32_t>(output_zp)};
-  int rc = hip_pool_qdq(
-      hipdnn_ep_state_get_stream(state), input, output, hip_dtype,
-      static_cast<int>(pool_mode), static_cast<int>(spatial_rank), N, C, in0,
-      in1, in2, out0, out1, out2, k0, k1, k2, s0, s1, s2, p0, p1, p2, dil0,
-      dil1, dil2, static_cast<int>(count_include_pad), static_cast<int>(p),
-      &io);
+  int rc = hip_pool_qdq(hipdnn_ep_state_get_stream(state), input, output,
+                        hip_dtype, static_cast<int>(pool_mode),
+                        static_cast<int>(spatial_rank), N, C, in0, in1, in2,
+                        out0, out1, out2, k0, k1, k2, s0, s1, s2, p0, p1, p2,
+                        dil0, dil1, dil2, static_cast<int>(count_include_pad),
+                        static_cast<int>(p), &io);
   if (rc != 0) {
     fprintf(stderr, "error: [REAL] wrap_pool_qdq: kernel launch failed (%d)\n",
             rc);

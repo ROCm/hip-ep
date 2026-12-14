@@ -379,9 +379,9 @@ struct LayerNormOpLowering : public ConvertOpToLLVMPattern<LayerNormOp> {
     // does not give, and the parameters of the two ends.
     std::optional<QdqIo> qdqIo = getQdqIo(op.getOperation());
     if (qdqIo) {
-      auto biasType =
-          op.getBias() ? dyn_cast<MemRefType>(op.getBias().getType())
-                       : MemRefType();
+      auto biasType = op.getBias()
+                          ? dyn_cast<MemRefType>(op.getBias().getType())
+                          : MemRefType();
       if (outputs.size() != 1 || !scaleType.getElementType().isF32() ||
           (biasType && !biasType.getElementType().isF32()))
         return rewriter.notifyMatchFailure(
@@ -476,18 +476,17 @@ struct SkipLayerNormOpLowering
     // also takes their type and the parameters of the input, the output and
     // the skip.
     std::optional<QdqIo> qdqIo = getQdqIo(op.getOperation());
-    std::optional<QdqSecondInput> skipIo =
-        getQdqSecondInput(op.getOperation());
+    std::optional<QdqSecondInput> skipIo = getQdqSecondInput(op.getOperation());
     if (qdqIo) {
       if (!skipIo || outputs.size() != 1)
         return rewriter.notifyMatchFailure(
             op, "hip.skip_layer_norm with quantized I/O takes the skip "
                 "parameters and one output");
       paramTypes.push_back(i64Type);
-      args.push_back(LLVM::ConstantOp::create(
-          rewriter, loc, i64Type,
-          rewriter.getI64IntegerAttr(
-              getHipdnnDataType(inputType.getElementType()))));
+      args.push_back(
+          LLVM::ConstantOp::create(rewriter, loc, i64Type,
+                                   rewriter.getI64IntegerAttr(getHipdnnDataType(
+                                       inputType.getElementType()))));
       appendQdqIoArgs(*qdqIo, rewriter, loc, paramTypes, args);
       paramTypes.append({f32Type, i64Type});
       args.push_back(LLVM::ConstantOp::create(

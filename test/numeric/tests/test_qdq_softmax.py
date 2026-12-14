@@ -175,4 +175,3 @@ class TestQdqSoftmax:
         model = _model(storage, shape, _IN[storage], out)
         actual, expected, ir = _run(model_runner, monkeypatch, model, [codes])
         _assert_fused(actual, expected, _reference(codes, _IN[storage], out), ir)
-

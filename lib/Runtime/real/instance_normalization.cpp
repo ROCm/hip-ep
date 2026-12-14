@@ -89,12 +89,11 @@ wrap_instance_normalization(RuntimeState *state, void *input, void *scale,
                            epsilon, hip_dtype);
 }
 
-HIPDNN_EP_RT_EXPORT int
-wrap_instance_normalization_qdq(RuntimeState *state, void *input,
-                                    void *scale, void *bias, void *output,
-                                    int64_t n, int64_t c, int64_t spatial,
-                                    int64_t data_type, float epsilon,
-    float input_scale, int64_t input_zp, float output_scale, int64_t output_zp) {
+HIPDNN_EP_RT_EXPORT int wrap_instance_normalization_qdq(
+    RuntimeState *state, void *input, void *scale, void *bias, void *output,
+    int64_t n, int64_t c, int64_t spatial, int64_t data_type, float epsilon,
+    float input_scale, int64_t input_zp, float output_scale,
+    int64_t output_zp) {
   OP_PROFILE(
       "instancenorm",
       [&] {
@@ -145,8 +144,8 @@ wrap_instance_normalization_qdq(RuntimeState *state, void *input,
       n, c, spatial, /*groups=*/c, /*channels_last=*/0, hip_dtype);
   if (workspace_bytes > 0 &&
       hipdnn_ep_state_ensure_workspace(state, workspace_bytes) == 0) {
-    return hip_group_norm_qdq(stream, input, scale, bias, output, n, c,
-                              spatial, /*groups=*/c, /*channels_last=*/0,
+    return hip_group_norm_qdq(stream, input, scale, bias, output, n, c, spatial,
+                              /*groups=*/c, /*channels_last=*/0,
                               /*activation=*/0, epsilon,
                               hipdnn_ep_state_get_workspace(state),
                               workspace_bytes, hip_dtype, &io);

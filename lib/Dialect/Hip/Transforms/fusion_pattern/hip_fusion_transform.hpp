@@ -859,7 +859,8 @@ inline bool isQdqKernelInput(mlir::hip::DequantizeLinearOp dq,
   if (!dq || getQdqQuantizedElementType(dq) != storage ||
       dq.getBlockSize() != 0 || dq->hasAttr("packed_int4"))
     return false;
-  auto type = mlir::dyn_cast<mlir::RankedTensorType>(dq->getResult(0).getType());
+  auto type =
+      mlir::dyn_cast<mlir::RankedTensorType>(dq->getResult(0).getType());
   std::optional<float> scale = tryHipSplatScale(dq.getScale());
   return type && type.getElementType().isF32() && scale &&
          std::isfinite(*scale) && *scale > 0.0f &&
@@ -1010,9 +1011,9 @@ createTwoInputQdqKernelOp(mlir::PatternRewriter &rewriter,
                                 *tryHipQdqZeropoint(dqA, /*absentValue=*/0),
                                 *tryHipSplatScale(q.getScale()),
                                 *tryHipQdqZeropoint(q, /*absentValue=*/0)});
-  mlir::hip::setQdqSecondInput(
-      fusedOp, {*tryHipSplatScale(dqB.getScale()),
-                *tryHipQdqZeropoint(dqB, /*absentValue=*/0)});
+  mlir::hip::setQdqSecondInput(fusedOp,
+                               {*tryHipSplatScale(dqB.getScale()),
+                                *tryHipQdqZeropoint(dqB, /*absentValue=*/0)});
   results.push_back(fused);
   return mlir::success();
 }

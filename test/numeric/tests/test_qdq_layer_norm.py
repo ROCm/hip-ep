@@ -101,7 +101,9 @@ def _reference(codes, gamma, beta):
     info = np.iinfo(codes.dtype)
     x = (codes.astype(np.float64) - z0) * np.float64(np.float32(s0))
     d = x - x.mean(axis=-1, keepdims=True)
-    y = d / np.sqrt((d * d).mean(axis=-1, keepdims=True) + np.float64(np.float32(_EPSILON)))
+    y = d / np.sqrt(
+        (d * d).mean(axis=-1, keepdims=True) + np.float64(np.float32(_EPSILON))
+    )
     y = y * gamma.astype(np.float64)
     if beta is not None:
         y = y + beta.astype(np.float64)
@@ -189,7 +191,11 @@ def _residual_model(storage, shape, gamma, beta):
         helper.make_node("DequantizeLinear", ["k", "s2", "z2"], ["fk"]),
         helper.make_node("Add", ["fx", "fk"], ["t"]),
         helper.make_node(
-            "LayerNormalization", ["t", "gamma", "beta"], ["n"], axis=-1, epsilon=_EPSILON
+            "LayerNormalization",
+            ["t", "gamma", "beta"],
+            ["n"],
+            axis=-1,
+            epsilon=_EPSILON,
         ),
         helper.make_node("QuantizeLinear", ["n", "s1", "z1"], ["y"]),
     ]
@@ -214,7 +220,9 @@ def _residual_reference(x_codes, k_codes, gamma, beta):
         k_codes.astype(np.float64) - z2
     ) * np.float64(np.float32(s2))
     d = t - t.mean(axis=-1, keepdims=True)
-    y = d / np.sqrt((d * d).mean(axis=-1, keepdims=True) + np.float64(np.float32(_EPSILON)))
+    y = d / np.sqrt(
+        (d * d).mean(axis=-1, keepdims=True) + np.float64(np.float32(_EPSILON))
+    )
     y = y * gamma.astype(np.float64) + beta.astype(np.float64)
     q = np.rint(y / np.float64(np.float32(s1))) + z1
     return np.clip(q, info.min, info.max).astype(x_codes.dtype)

@@ -132,15 +132,12 @@ static int qdq_storage_dtype(int64_t data_type) {
   }
 }
 
-int wrap_layer_normalization_qdq(RuntimeState *state, void *input, void *scale,
-                                 void *bias, void *output, void *mean,
-                                 void *inv_std, int64_t input_num_elements,
-                                 int64_t scale_num_elements,
-                                 int64_t element_size_bytes, int64_t axis,
-                                 float epsilon, int64_t stash_type,
-                                 int64_t data_type, float input_scale,
-                                 int64_t input_zp, float output_scale,
-                                 int64_t output_zp) {
+int wrap_layer_normalization_qdq(
+    RuntimeState *state, void *input, void *scale, void *bias, void *output,
+    void *mean, void *inv_std, int64_t input_num_elements,
+    int64_t scale_num_elements, int64_t element_size_bytes, int64_t axis,
+    float epsilon, int64_t stash_type, int64_t data_type, float input_scale,
+    int64_t input_zp, float output_scale, int64_t output_zp) {
   OP_PROFILE(
       "layernorm",
       [&] {
@@ -169,8 +166,7 @@ int wrap_layer_normalization_qdq(RuntimeState *state, void *input, void *scale,
                     "inv_std outputs with quantized I/O\n");
     return -1;
   }
-  if (scale_num_elements <= 0 ||
-      input_num_elements % scale_num_elements != 0) {
+  if (scale_num_elements <= 0 || input_num_elements % scale_num_elements != 0) {
     fprintf(stderr,
             "error: [REAL] wrap_layer_normalization_qdq: input_num(%lld) not "
             "a multiple of scale_num(%lld)\n",
@@ -280,17 +276,13 @@ int wrap_skip_layer_norm(RuntimeState *state, void *input, void *skip,
       outer, skip_rows, gamma_num_elements, epsilon, round_sum, hip_dtype));
 }
 
-int wrap_skip_layer_norm_qdq(RuntimeState *state, void *input, void *skip,
-                             void *gamma, void *beta, void *bias, void *output,
-                             void *input_skip_bias_sum,
-                             int64_t input_num_elements,
-                             int64_t skip_num_elements,
-                             int64_t gamma_num_elements,
-                             int64_t element_size_bytes, float epsilon,
-                             int32_t round_sum, int64_t data_type,
-                             float input_scale, int64_t input_zp,
-                             float output_scale, int64_t output_zp,
-                             float skip_scale, int64_t skip_zp) {
+int wrap_skip_layer_norm_qdq(
+    RuntimeState *state, void *input, void *skip, void *gamma, void *beta,
+    void *bias, void *output, void *input_skip_bias_sum,
+    int64_t input_num_elements, int64_t skip_num_elements,
+    int64_t gamma_num_elements, int64_t element_size_bytes, float epsilon,
+    int32_t round_sum, int64_t data_type, float input_scale, int64_t input_zp,
+    float output_scale, int64_t output_zp, float skip_scale, int64_t skip_zp) {
   OP_PROFILE(
       "skip_layernorm",
       [&] {
@@ -319,9 +311,8 @@ int wrap_skip_layer_norm_qdq(RuntimeState *state, void *input, void *skip,
                     "with quantized I/O\n");
     return -1;
   }
-  if (gamma_num_elements <= 0 ||
-      input_num_elements % gamma_num_elements != 0 || skip_num_elements <= 0 ||
-      skip_num_elements % gamma_num_elements != 0 ||
+  if (gamma_num_elements <= 0 || input_num_elements % gamma_num_elements != 0 ||
+      skip_num_elements <= 0 || skip_num_elements % gamma_num_elements != 0 ||
       input_num_elements % skip_num_elements != 0) {
     fprintf(stderr,
             "error: [REAL] wrap_skip_layer_norm_qdq: input_num(%lld) and "
@@ -341,8 +332,8 @@ int wrap_skip_layer_norm_qdq(RuntimeState *state, void *input, void *skip,
   hip_qdq_io_t io = {input_scale, static_cast<int32_t>(input_zp), output_scale,
                      static_cast<int32_t>(output_zp)};
   return hip_skip_layer_norm_qdq(
-      hipdnn_ep_state_get_stream(state), input, skip, gamma, beta, bias,
-      output, input_num_elements / gamma_num_elements,
+      hipdnn_ep_state_get_stream(state), input, skip, gamma, beta, bias, output,
+      input_num_elements / gamma_num_elements,
       skip_num_elements / gamma_num_elements, gamma_num_elements, epsilon,
       hip_dtype, &io, skip_scale, static_cast<int>(skip_zp));
 }

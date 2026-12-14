@@ -174,7 +174,15 @@ class TestQdqPool:
     @pytest.mark.parametrize("include_pad", [0, 1], ids=["valid", "with_pad"])
     @pytest.mark.parametrize("shape,kernel,stride,pad", _WINDOWS)
     def test_average(
-        self, model_runner, monkeypatch, storage, include_pad, shape, kernel, stride, pad
+        self,
+        model_runner,
+        monkeypatch,
+        storage,
+        include_pad,
+        shape,
+        kernel,
+        stride,
+        pad,
     ):
         codes = _codes(storage, shape)
         model = _model(
