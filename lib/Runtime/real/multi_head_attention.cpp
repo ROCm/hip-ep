@@ -324,16 +324,17 @@ static int multi_head_attention_impl(
     RuntimeState *state, int op_state_slot, void *query, void *key, void *value,
     void *bias, void *key_padding_mask, void *attention_bias, void *past_key,
     void *past_value, void *past_sequence_length, void *cache_indirection,
-    void *output, void *present_key, void *present_value, void *qk,
-    int64_t num_heads, float mask_filter_value, float scale,
-    int64_t unidirectional, int64_t batch_size, int64_t seq_len_q,
+    void *row_ids, void *col_ids, void *output, void *present_key,
+    void *present_value, void *qk, int64_t num_heads, float mask_filter_value,
+    float scale, int64_t unidirectional, int64_t batch_size, int64_t seq_len_q,
     int64_t seq_len_kv, int64_t query_hidden, int64_t v_hidden,
     int64_t head_size, int64_t query_rank, int64_t element_size_bytes,
     int64_t key_padding_mask_rank, int64_t key_padding_mask_dim0,
     int64_t key_padding_mask_dim1, int64_t key_padding_mask_dim2,
     int64_t bias_len, int64_t key_batch, int64_t key_hidden,
     int64_t value_batch, int64_t value_seq_len, int64_t output_batch,
-    int64_t output_seq_len, int64_t output_hidden) {
+    int64_t output_seq_len, int64_t output_hidden, int64_t row_ids_len,
+    int64_t col_ids_len) {
   OP_PROFILE(
       "multi_head_attention",
       [&] {
@@ -342,10 +343,10 @@ static int multi_head_attention_impl(
                           : num_heads > 0 ? query_hidden / num_heads
                                           : 0;
         char b[80];
-        snprintf(b, sizeof(b), "b=%lld,sq=%lld,skv=%lld,n=%lld,h=%lld%s",
+        snprintf(b, sizeof(b), "b=%lld,sq=%lld,skv=%lld,n=%lld,h=%lld%s%s",
                  (long long)batch_size, (long long)seq_len_q,
                  (long long)seq_len_kv, (long long)num_heads, (long long)h,
-                 unidirectional ? ",causal" : "");
+                 unidirectional ? ",causal" : "", row_ids ? ",ids" : "");
         return std::string(b);
       },
       state);
@@ -428,6 +429,22 @@ static int multi_head_attention_impl(
           (long long)batch_size, (long long)seq_len_q, (long long)seq_len_kv);
       return -1;
     }
+  }
+  // Query q keeps key k only when row_ids[q] == col_ids[k]; a length-1 id
+  // vector broadcasts.
+  const bool has_ids = row_ids != nullptr;
+  if (has_ids != (col_ids != nullptr) ||
+      (has_ids &&
+       ((row_ids_len != 1 && row_ids_len != seq_len_q) ||
+        (col_ids_len != 1 &&
+         col_ids_len != (seq_len_kv > 0 ? seq_len_kv : seq_len_q))))) {
+    fprintf(stderr,
+            "[multi_head_attention] ERROR: id mask needs both id vectors, of "
+            "length 1 or the axis they index (row_ids=%p len %lld, col_ids=%p "
+            "len %lld, sq=%lld, skv=%lld)\n",
+            row_ids, (long long)row_ids_len, col_ids, (long long)col_ids_len,
+            (long long)seq_len_q, (long long)seq_len_kv);
+    return -1;
   }
   if (present_key || present_value || qk) {
     fprintf(stderr,
@@ -609,11 +626,10 @@ static int multi_head_attention_impl(
   // to __builtin_trap() on CDNA (wave64, e.g. MI350) and aborts the HSA queue
   // on launch, so wave64 takes the decomposed path instead. The kernel has no
   // key padding mask, so masked calls take the decomposed path too.
-  // hip_mha_flash_prefill is specialized for padded head dims 16..128 and 256;
-  // 144..240 would reach it and fail, so they take the decomposed path.
-  const int64_t flash_head_pad = ((H + 15) / 16) * 16;
-  const bool flash_head_dim_ok = flash_head_pad <= 128 || flash_head_pad == 256;
-  if (Sq > 1 && unidirectional != 1 && !key_padding_mask && flash_head_dim_ok &&
+  // hip_mha_flash_prefill is specialized for a subset of padded head dims;
+  // the rest (for example 144..240) take the decomposed path.
+  if (Sq > 1 && unidirectional != 1 && !key_padding_mask &&
+      hip_mha_flash_prefill_supports_head_dim(static_cast<int>(H)) &&
       !hipdnn_device_is_wave64()) {
     const size_t sz_kv = align_up((size_t)B * N * Skv * H * 2);
     const size_t fa_ws = sz_bias + sz_kv * 2;
@@ -654,7 +670,8 @@ static int multi_head_attention_impl(
     int rc = hip_mha_flash_prefill(
         stream, query, d_Kbnsh, d_Vbnsh, output, static_cast<int>(B),
         static_cast<int>(N), static_cast<int>(Sq), static_cast<int>(Skv),
-        static_cast<int>(H), static_cast<int>(Skv), scale);
+        static_cast<int>(H), static_cast<int>(Skv), scale, row_ids, col_ids,
+        static_cast<int>(row_ids_len), static_cast<int>(col_ids_len));
     if (rc != 0) {
       fprintf(stderr,
               "error: [multi_head_attention] hip_mha_flash_prefill failed "
@@ -863,6 +880,13 @@ static int multi_head_attention_impl(
         static_cast<int>(N), static_cast<int>(Sq), static_cast<int>(Skv),
         mask_filter_value));
   }
+  if (has_ids) {
+    OP_ROCTX_MARK("hip_ep.op.multi_head_attention.attn.id_mask");
+    HIP_CHECK(hip_mha_id_mask_f32(
+        stream, d_S_f32, static_cast<int>(B * N), static_cast<int>(Sq),
+        static_cast<int>(Skv), row_ids, col_ids, static_cast<int>(row_ids_len),
+        static_cast<int>(col_ids_len)));
+  }
 
   // ---- Step 6: Softmax (fp32 -> fp16) -----------------------------------
   // total_head_queries = B*N*Sq (one block per (head, query row)).
@@ -931,74 +955,37 @@ cleanup:
   return result;
 }
 
-// The lowering emits wrap_multi_head_attention_v2. Its signature carries the
-// full mask extents, the bias length and the key, value and output extents,
-// so the runtime can validate them.
-extern "C" int wrap_multi_head_attention_v2(
+// The lowering emits wrap_multi_head_attention. Its signature carries the id
+// mask, the full mask extents, the bias length and the key, value and output
+// extents, so the runtime can validate them.
+extern "C" int wrap_multi_head_attention(
     RuntimeState *state,
     // Per-instance op-state slot (MhaState: this layer's GEMM descriptor cache)
     int op_state_slot, void *query, void *key, void *value, void *bias,
     void *key_padding_mask, void *attention_bias, void *past_key,
     void *past_value, void *past_sequence_length, void *cache_indirection,
-    void *output, void *present_key, void *present_value, void *qk,
-    int64_t num_heads, float mask_filter_value, float scale,
-    int64_t unidirectional, int64_t batch_size, int64_t seq_len_q,
+    void *row_ids, void *col_ids, void *output, void *present_key,
+    void *present_value, void *qk, int64_t num_heads, float mask_filter_value,
+    float scale, int64_t unidirectional, int64_t batch_size, int64_t seq_len_q,
     int64_t seq_len_kv, int64_t query_hidden, int64_t v_hidden,
     int64_t head_size, int64_t query_rank, int64_t element_size_bytes,
     int64_t key_padding_mask_rank, int64_t key_padding_mask_dim0,
     int64_t key_padding_mask_dim1, int64_t key_padding_mask_dim2,
     int64_t bias_len, int64_t key_batch, int64_t key_hidden,
     int64_t value_batch, int64_t value_seq_len, int64_t output_batch,
-    int64_t output_seq_len, int64_t output_hidden) {
+    int64_t output_seq_len, int64_t output_hidden, int64_t row_ids_len,
+    int64_t col_ids_len) {
   int status = multi_head_attention_impl(
       state, op_state_slot, query, key, value, bias, key_padding_mask,
       attention_bias, past_key, past_value, past_sequence_length,
-      cache_indirection, output, present_key, present_value, qk, num_heads,
-      mask_filter_value, scale, unidirectional, batch_size, seq_len_q,
-      seq_len_kv, query_hidden, v_hidden, head_size, query_rank,
+      cache_indirection, row_ids, col_ids, output, present_key, present_value,
+      qk, num_heads, mask_filter_value, scale, unidirectional, batch_size,
+      seq_len_q, seq_len_kv, query_hidden, v_hidden, head_size, query_rank,
       element_size_bytes, key_padding_mask_rank, key_padding_mask_dim0,
       key_padding_mask_dim1, key_padding_mask_dim2, bias_len, key_batch,
       key_hidden, value_batch, value_seq_len, output_batch, output_seq_len,
-      output_hidden);
+      output_hidden, row_ids_len, col_ids_len);
   if (status != 0 && state)
     hipdnn_ep_state_set_error_flag(state, status);
   return status;
-}
-
-// The earlier ABI: no bias or key_padding_mask. Bitcode compiled before
-// wrap_multi_head_attention_v2 (a cached artifact) calls it with that
-// signature, and the 10-value form this symbol briefly had would read garbage
-// from those calls, so the symbol keeps the original one. A caller that passes
-// a bias or a mask is refused, as it was then. It never received the key,
-// value and output extents, so it passes the problem's own and leaves them
-// unchecked as before.
-extern "C" int wrap_multi_head_attention(
-    RuntimeState *state, int op_state_slot, void *query, void *key, void *value,
-    void *bias, void *key_padding_mask, void *attention_bias, void *past_key,
-    void *past_value, void *past_sequence_length, void *cache_indirection,
-    void *output, void *present_key, void *present_value, void *qk,
-    int64_t num_heads, float mask_filter_value, float scale,
-    int64_t unidirectional, int64_t batch_size, int64_t seq_len_q,
-    int64_t seq_len_kv, int64_t query_hidden, int64_t v_hidden,
-    int64_t head_size, int64_t query_rank, int64_t element_size_bytes) {
-  if (bias || key_padding_mask) {
-    fprintf(stderr,
-            "error: [multi_head_attention] bias / key_padding_mask need the "
-            "wrap_multi_head_attention_v2 entry point; recompile the model\n");
-    if (state)
-      hipdnn_ep_state_set_error_flag(state, -1);
-    return -1;
-  }
-  return wrap_multi_head_attention_v2(
-      state, op_state_slot, query, key, value, bias, key_padding_mask,
-      attention_bias, past_key, past_value, past_sequence_length,
-      cache_indirection, output, present_key, present_value, qk, num_heads,
-      mask_filter_value, scale, unidirectional, batch_size, seq_len_q,
-      seq_len_kv, query_hidden, v_hidden, head_size, query_rank,
-      element_size_bytes, /*key_padding_mask_rank=*/0,
-      /*key_padding_mask_dim0=*/0, /*key_padding_mask_dim1=*/0,
-      /*key_padding_mask_dim2=*/0, /*bias_len=*/0, /*key_batch=*/batch_size,
-      /*key_hidden=*/query_hidden, /*value_batch=*/batch_size,
-      /*value_seq_len=*/seq_len_kv, /*output_batch=*/batch_size,
-      /*output_seq_len=*/seq_len_q, /*output_hidden=*/v_hidden);
 }
