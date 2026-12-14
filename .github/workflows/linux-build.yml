@@ -9,6 +9,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   merge_group:
+    types: [checks_requested, destroyed]
   push:
     branches: [main, "release/**", "gpuep/releases/**"]
 
@@ -16,9 +17,22 @@ permissions:
   contents: read
   actions: read
 
+# Same keys as the Windows Build workflow. A new commit on a pull request
+# cancels that pull request's older run. A merge-queue group is keyed on its
+# queue branch, which GitHub names per group, so the run for a group is
+# cancelled when that group is destroyed (removal, or a rebuild that replaces
+# it); the destroyed event shares the key and its build is skipped below.
+# Push runs get a group per run: a group holds one running and one pending
+# run, so several main pushes sharing refs/heads/main would cancel each
+# other's pending runs.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: >-
+    ${{ github.event_name == 'merge_group'
+    && format('{0}-queue-{1}', github.workflow, github.event.merge_group.head_ref)
+    || github.event_name == 'pull_request'
+    && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number)
+    || format('{0}-run-{1}', github.workflow, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
 
 env:
   # Pins (kept in lockstep with cmake/deps.txt).
@@ -28,13 +42,10 @@ env:
   # ORT is still built from source either way). Part of the ort-install cache
   # key. Remove a PR once its fix lands in the pinned ONNX Runtime release.
   ONNXRUNTIME_PR_PATCHES: ""
-  OGA_VERSION: "0.19.0"
+  OGA_VERSION: "0.20.0"
   # Space-separated microsoft/onnxruntime-genai PR numbers fetched from
   # pull/<n>.diff and applied on top of v<OGA_VERSION>. Part of the OGA cache
   # key. Remove a PR once it lands in the pinned OGA release.
-  # NOTE: Temporarily use a onnxruntime-genai fork until issues with original repo availability are resolved.
-  #       The fork has PR 2875 applied in v0.19.0 branch.
-  # OGA_PR_PATCHES: "2875"
   OGA_PR_PATCHES: ""
   # The GPU arch the artifact targets. CI runners have no GPU, so it is passed
   # explicitly (build.py auto-detects from /sys on a real GPU host).
@@ -43,6 +54,9 @@ env:
 
 jobs:
   build_required:
+    # A destroyed merge group has nothing to build. Its run only exists to
+    # cancel the run of the group it replaces (see concurrency).
+    if: github.event.action != 'destroyed'
     uses: ./.github/workflows/build-required.yml
 
   llvm:
@@ -155,9 +169,7 @@ jobs:
         if: steps.cache-ort.outputs.cache-hit != 'true'
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          # NOTE: Temporarily use an onnxruntime fork until issues with original repo availability are resolved.
-          #repository: Microsoft/onnxruntime
-          repository: mingyueliuh/onnxruntime
+          repository: Microsoft/onnxruntime
           ref: v${{ env.ONNXRUNTIME_VERSION }}
           path: source-onnxruntime
           submodules: true
@@ -420,9 +432,7 @@ jobs:
         if: steps.cache-oga.outputs.cache-hit != 'true'
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          # NOTE: Temporarily use a onnxruntime-genai fork until issues with original repo availability are resolved.
-          #repository: microsoft/onnxruntime-genai
-          repository: pschlan-amd/onnxruntime-genai
+          repository: microsoft/onnxruntime-genai
           ref: v${{ env.OGA_VERSION }}
           submodules: recursive
           path: onnxruntime-genai

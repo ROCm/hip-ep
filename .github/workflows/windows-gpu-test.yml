@@ -7,15 +7,22 @@ name: Windows GPU Test
 # Runs the perf / smoke / OGA suites (job test, on StrixHalo), the VLM
 # benchmark (job vlm_benchmark, in parallel with test on its own runner) and
 # the GenAI accuracy suite (job genai_accuracy, on the runners in its matrix,
-# currently Strix and StrixHalo) on the self-hosted AMD GPU boxes against the
+# currently Strix and GptHalo) on the self-hosted AMD GPU boxes against the
 # gpu-test-package and hip-python-package artifacts of the same run.
 # perf_summary then combines the OGA and VLM results into one TTFT / TPS
 # vs main report and gates on it.
 #
 # docs_only still runs the test job, on a hosted runner, and skips the suites;
 # vlm_benchmark, perf_summary and genai_accuracy are skipped.
-# The required check is gpu_test / test. A skipped caller never reports
-# that inner name, so a documentation diff has to record success here.
+# The required checks are gpu_test / test and gpu_test / genai_accuracy_gate.
+# A skipped caller never reports these inner names, so a documentation diff
+# has to record success here.
+#
+# Merge-queue runs use the StrixHalo-MQ runner label instead of StrixHalo.
+# GitHub has no job priority for self-hosted runners, so without a reserved
+# runner a merge-queue job waits behind every queued pull-request job and can
+# hit the merge queue's check timeout before it starts. A StrixHalo-MQ runner
+# must have the same models staged as the StrixHalo runners.
 on:
   workflow_call:
     inputs:
@@ -31,15 +38,67 @@ permissions:
   actions: read
 
 jobs:
+  # Candidate main baseline runs for the DLL size, TTFT / TPS and GenAI
+  # accuracy comparisons, newest main commit first. A merge-queue run tests
+  # exactly the commit that the queue then fast-forwards main to, so the
+  # merge_group run of each merged entry is that main commit's baseline;
+  # push runs of commits already tested by the queue skip the GPU suites
+  # (see windows-build.yml). Successful push runs still count, for commits
+  # pushed to main without the queue. Runs without the needed artifact are
+  # skipped by each consumer. Always runs (cheap, hosted) and never fails, so
+  # it cannot keep the required gpu_test / test from reporting.
+  main_baselines:
+    runs-on: ubuntu-latest
+    outputs:
+      runs: ${{ steps.find.outputs.runs }}
+    steps:
+      - name: Find main baseline runs
+        id: find
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CURRENT_RUN: ${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          runs='[]'
+          fields='{databaseId: .id, headSha: .head_sha, url: .html_url}'
+          if shas=$(gh api "repos/$REPO/commits?sha=main&per_page=100" --jq '[.[].sha]') &&
+             mq=$(gh api "repos/$REPO/actions/workflows/windows-build.yml/runs?event=merge_group&per_page=100" \
+                    --jq "[.workflow_runs[] | select(.conclusion != \"cancelled\") | $fields]") &&
+             push=$(gh api "repos/$REPO/actions/workflows/windows-build.yml/runs?event=push&branch=main&status=success&per_page=50" \
+                    --jq "[.workflow_runs[] | $fields]"); then
+            # Keep runs whose commit is on main (drops merge-group runs of
+            # entries that left the queue), newest main commit first.
+            runs=$(jq -cn --argjson shas "$shas" --argjson mq "$mq" --argjson push "$push" --arg cur "$CURRENT_RUN" '
+              [($mq + $push)[]
+               | select((.databaseId | tostring) != $cur)
+               | .headSha as $s | . + {pos: ($shas | index($s))}
+               | select(.pos != null)]
+              | sort_by(.pos, -.databaseId) | map(del(.pos)) | .[:30]') || runs='[]'
+          else
+            echo "::warning::Could not list main baseline runs"
+          fi
+          echo "Baseline candidates: $(jq length <<<"$runs")"
+          echo "runs=$runs" >> "$GITHUB_OUTPUT"
+
   test:
-    runs-on: ${{ inputs.docs_only && 'ubuntu-latest' || 'StrixHalo' }}
-    # Never cancel an in-progress GPU run: queue newer runs of the same ref
-    # behind it instead of killing the long-running perf / OGA suites.
+    needs: main_baselines
+    # Run even if main_baselines somehow failed: the gates then just have no
+    # baseline, while gpu_test / test must still report.
+    if: ${{ !cancelled() }}
+    runs-on: ${{ inputs.docs_only && 'ubuntu-latest' || (github.event_name == 'merge_group' && 'StrixHalo-MQ' || 'StrixHalo') }}
+    # Queue newer runs of the same ref behind an in-progress GPU run instead
+    # of cancelling it from here. A superseded pull-request run is cancelled
+    # as a whole by the Windows Build workflow's concurrency group.
     # The self-hosted StrixHalo runner already serializes physically, so
     # this group only adds explicit logical queueing for clarity. A
     # documentation run uses its own group so it does not wait on that queue.
+    # Push and merge-queue runs also get a group per run: a group holds one
+    # running and one pending job, so several main pushes sharing
+    # refs/heads/main would cancel each other's pending GPU jobs.
     concurrency:
-      group: ${{ inputs.docs_only && format('gpu-test-docs-{0}', github.run_id) || format('gpu-test-{0}', github.ref) }}
+      group: ${{ inputs.docs_only && format('gpu-test-docs-{0}', github.run_id) || (github.event_name == 'pull_request' && format('gpu-test-{0}', github.ref) || format('gpu-test-run-{0}', github.run_id)) }}
       cancel-in-progress: false
 
     permissions:
@@ -130,7 +189,7 @@ jobs:
       # windows-build-real.yml). Otherwise the step skips.
       # ----------------------------------------------------------------------
       - name: Run native-artifact smoke test (GPU)
-        if: ${{ !inputs.docs_only && always() }}
+        if: ${{ !inputs.docs_only && !cancelled() }}
         shell: cmd
         run: |
           set THEROCK_DIST=%CD%\gpu-test-package
@@ -180,7 +239,7 @@ jobs:
       # without native artifacts, and nothing else drives profile=hip.
       # ----------------------------------------------------------------------
       - name: Run AMD GPU umbrella bitcode smoke test (GPU)
-        if: ${{ !inputs.docs_only && always() }}
+        if: ${{ !inputs.docs_only && !cancelled() }}
         shell: cmd
         run: |
           set PATH=%CD%\gpu-test-package\bin;%PATH%
@@ -219,7 +278,7 @@ jobs:
       # package contains native-artifacts.enabled; otherwise the step skips.
       # ----------------------------------------------------------------------
       - name: Run AMD GPU umbrella native smoke test (GPU)
-        if: ${{ !inputs.docs_only && always() }}
+        if: ${{ !inputs.docs_only && !cancelled() }}
         shell: cmd
         run: |
           set THEROCK_DIST=%CD%\gpu-test-package
@@ -263,7 +322,7 @@ jobs:
       # import to keep runner disk usage bounded.
       # ----------------------------------------------------------------------
       - name: Run EPContext export/import perf test (GPU)
-        if: ${{ !inputs.docs_only && always() }}
+        if: ${{ !inputs.docs_only && !cancelled() }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
@@ -335,7 +394,7 @@ jobs:
       # reports each model listed in its OGA_MODELS that has no directory here
       # as missing, so staging a listed model on the runner is all it takes.
       - name: Run OGA benchmark
-        if: ${{ !inputs.docs_only && always() }}
+        if: ${{ !inputs.docs_only && !cancelled() }}
         timeout-minutes: 240
         shell: pwsh
         run: |
@@ -422,13 +481,13 @@ jobs:
           exit $failed
 
       - name: Setup Python 3.14 (wheel smoke)
-        if: ${{ !inputs.docs_only && always() }}
+        if: ${{ !inputs.docs_only && !cancelled() }}
         uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
         with:
           python-version: "3.14"
 
       - name: Run OGA wheel smoke (Python)
-        if: ${{ !inputs.docs_only && always() }}
+        if: ${{ !inputs.docs_only && !cancelled() }}
         timeout-minutes: 40
         shell: pwsh
         run: |
@@ -464,18 +523,21 @@ jobs:
 
       # perf_summary parses these into the OGA table and TTFT / TPS vs main.
       - name: Upload OGA results
-        if: ${{ !inputs.docs_only && always() }}
+        if: ${{ !inputs.docs_only && !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: oga-results
           path: oga-results/
           if-no-files-found: ignore
+          # A re-run keeps artifacts from earlier attempts of the same run;
+          # replace them so perf_summary never downloads a stale result.
+          overwrite: true
 
       # Parse QPS from result files and publish:
       #   - PR trigger  → post/update a PR comment via gh CLI (github-actions[bot])
       #   - other trigger → write to GITHUB_STEP_SUMMARY only
       - name: Publish perf results
-        if: ${{ !inputs.docs_only && always() }}
+        if: ${{ !inputs.docs_only && !cancelled() }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -620,10 +682,11 @@ jobs:
           }
 
       - name: Check DLL sizes vs main
-        if: ${{ !inputs.docs_only && always() }}
+        if: ${{ !inputs.docs_only && !cancelled() }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          BASELINE_RUNS: ${{ needs.main_baselines.outputs.runs }}
         run: |
           $ErrorActionPreference = "Continue"
           $repo = "${{ github.repository }}"
@@ -673,9 +736,9 @@ jobs:
             Remove-Item -LiteralPath $baselineDir -Recurse -Force
           }
 
-          $runsJson = gh run list -R $repo --workflow "Windows Build" --branch main --status success --limit 20 --json databaseId,headSha,url 2>$null
-          if ($LASTEXITCODE -ne 0 -or -not $runsJson) {
-            Write-Host "WARNING: gh run list failed, skipping size gate"
+          $runsJson = $env:BASELINE_RUNS
+          if (-not $runsJson -or $runsJson -eq "[]") {
+            Write-Host "WARNING: no main baseline runs, skipping size gate"
           } else {
             foreach ($run in @($runsJson | ConvertFrom-Json)) {
               if ("$($run.databaseId)" -eq $currentRun) {
@@ -804,9 +867,10 @@ jobs:
   # each model in its VLM_MODELS without a directory as missing.
   vlm_benchmark:
     if: ${{ !inputs.docs_only }}
-    runs-on: StrixHalo
+    runs-on: ${{ github.event_name == 'merge_group' && 'StrixHalo-MQ' || 'StrixHalo' }}
+    # Per-ref group for pull requests only; see the test job.
     concurrency:
-      group: gpu-test-vlm-${{ github.ref }}
+      group: ${{ github.event_name == 'pull_request' && format('gpu-test-vlm-{0}', github.ref) || format('gpu-test-vlm-run-{0}', github.run_id) }}
       cancel-in-progress: false
 
     permissions:
@@ -821,7 +885,6 @@ jobs:
         shell: cmd
         run: |
           if exist gpu-test-package rd /s /q gpu-test-package
-          if exist wheelpkg rd /s /q wheelpkg
           if exist vlm-venv rd /s /q vlm-venv
           if exist vlm-results rd /s /q vlm-results
 
@@ -830,12 +893,6 @@ jobs:
         with:
           name: gpu-test-package
           path: gpu-test-package
-
-      - name: Download Python wheel package
-        uses: actions/download-artifact@v4
-        with:
-          name: hip-python-package
-          path: wheelpkg
 
       # The venv needs Python 3.14 (the package wheels are cp314).
       - name: Setup Python 3.14
@@ -856,7 +913,9 @@ jobs:
           if (-not (Test-Path $vlmImage)) { Write-Host "[SKIP] VLM image not found: $vlmImage"; exit 0 }
 
           $bin = "$PWD\gpu-test-package\bin"
-          $script = "$PWD\wheelpkg\vlm_benchmark.py"
+          # windows-build-real.yml stages vlm_benchmark.py (VLM_BENCHMARK_REF)
+          # into gpu-test-package/bin, so this job needs no hip-python-package.
+          $script = "$bin\vlm_benchmark.py"
           if (-not (Test-Path $script)) { Write-Host "[SKIP] vlm_benchmark.py not found: $script"; exit 0 }
 
           $venv = "$PWD\vlm-venv"
@@ -907,12 +966,14 @@ jobs:
           exit $failed
 
       - name: Upload VLM results
-        if: ${{ always() }}
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: vlm-results
           path: vlm-results/
           if-no-files-found: ignore
+          # See the oga-results upload: replace results from earlier attempts.
+          overwrite: true
 
   # Combines the OGA (test) and VLM (vlm_benchmark) results into one report:
   # per-suite tables, the expected models that were not staged on the runner,
@@ -926,8 +987,8 @@ jobs:
   # name; the shortest matching directory wins. Directories that match no
   # name are still reported.
   perf_summary:
-    needs: [test, vlm_benchmark]
-    if: ${{ !inputs.docs_only && always() }}
+    needs: [main_baselines, test, vlm_benchmark]
+    if: ${{ !inputs.docs_only && !cancelled() }}
     runs-on: ubuntu-latest
 
     permissions:
@@ -976,6 +1037,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          BASELINE_RUNS: ${{ needs.main_baselines.outputs.runs }}
         run: |
           $ErrorActionPreference = "Continue"
           $repo = "${{ github.repository }}"
@@ -1003,9 +1065,9 @@ jobs:
             return $true
           }
 
-          $runsJson = gh run list -R $repo --workflow "Windows Build" --branch main --event push --status success --limit 20 --json databaseId,headSha,url 2>$null
-          if ($LASTEXITCODE -ne 0 -or -not $runsJson) {
-            Write-Host "WARNING: gh run list failed, no main perf baseline"
+          $runsJson = $env:BASELINE_RUNS
+          if (-not $runsJson -or $runsJson -eq "[]") {
+            Write-Host "WARNING: no main baseline runs, no main perf baseline"
             exit 0
           }
           foreach ($run in @($runsJson | ConvertFrom-Json)) {
@@ -1266,15 +1328,17 @@ jobs:
           }
 
       - name: Upload perf results
-        if: ${{ always() }}
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: gpu-perf-results
           path: gpu-perf-results/perf-results.json
           if-no-files-found: ignore
+          # perf_summary is re-run on its own; keep one baseline artifact per run.
+          overwrite: true
 
       - name: Check TTFT / TPS vs main
-        if: ${{ always() }}
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $eventName = "${{ github.event_name }}"
@@ -1292,10 +1356,12 @@ jobs:
   # GenAI accuracy on each self-hosted GPU runner in parallel, gated per runner
   # against that runner's latest main results. To add a runner, add a matrix
   # entry with its label, a unique artifact name, and the models (space
-  # separated) that fit in its GPU memory.
+  # separated) that fit in its GPU memory. merge_queue_runner, when set, is the
+  # label used instead of runner for merge-queue runs.
   # See test/genai_accuracy/README.md.
   genai_accuracy:
-    if: ${{ !inputs.docs_only }}
+    needs: main_baselines
+    if: ${{ !inputs.docs_only && !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -1306,20 +1372,23 @@ jobs:
               gpt-oss-20b-webgpu-int4-rtn-block-32
               Llama-3.1-8B-awq-g128-int4-asym-fp16-onnx-dml
               gemma-4-E4B-it-fp16-int4-kquant-prune-logits
-          # The large models run on StrixHalo: Qwen3.8-Flash-Next's text
+          # The large models run on GptHalo: Qwen3.8-Flash-Next's text
           # weights (~66 GiB, one allocation) do not fit on Strix, and
           # Qwen3.8-27B fails there with a GPU fault (hip error 719) while
           # loading its weights.
-          - runner: StrixHalo
-            artifact_name: genai-accuracy-results-strixhalo
+          - runner: GptHalo
+            artifact_name: genai-accuracy-results-gpthalo
             models: >-
               Qwen3.8-Flash-Next
               Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx
-    runs-on: ${{ matrix.runner }}
-    # Never cancel an in-progress accuracy run: queue newer runs of the same
-    # ref on the same runner behind it.
+    runs-on: ${{ github.event_name == 'merge_group' && matrix.merge_queue_runner || matrix.runner }}
+    # Queue newer runs of the same ref on the same runner behind an
+    # in-progress accuracy run. A superseded pull-request run is cancelled as
+    # a whole by the Windows Build workflow's concurrency group; an
+    # interrupted model download is redone by the next run. Push and
+    # merge-queue runs get a group per run; see the test job.
     concurrency:
-      group: genai-accuracy-${{ matrix.runner }}-${{ github.ref }}
+      group: ${{ github.event_name == 'pull_request' && format('genai-accuracy-{0}-{1}', matrix.runner, github.ref) || format('genai-accuracy-{0}-run-{1}', matrix.runner, github.run_id) }}
       cancel-in-progress: false
 
     permissions:
@@ -1366,14 +1435,14 @@ jobs:
       # See test/genai_accuracy/README.md.
       # -----------------------------------------------------------------------
       - name: Checkout GenAI accuracy script
-        if: ${{ always() }}
+        if: ${{ !cancelled() }}
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           path: hip-ep-src
           sparse-checkout: test/genai_accuracy
 
       - name: Prepare GenAI accuracy (framework, venv, models)
-        if: ${{ always() }}
+        if: ${{ !cancelled() }}
         timeout-minutes: 300
         shell: pwsh
         run: |
@@ -1393,7 +1462,7 @@ jobs:
           exit $LASTEXITCODE
 
       - name: Run GenAI accuracy
-        if: ${{ always() }}
+        if: ${{ !cancelled() }}
         timeout-minutes: 240
         shell: pwsh
         run: |
@@ -1414,22 +1483,26 @@ jobs:
 
       # One artifact; each model's results are in its own subdirectory.
       - name: Upload GenAI accuracy results
-        if: ${{ always() }}
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact_name }}
           path: genai-accuracy-results/
           if-no-files-found: ignore
+          # Keep one artifact per run so a later run's baseline lookup never
+          # picks up results from an earlier attempt.
+          overwrite: true
 
-      # Baseline: the newest successful main push run that uploaded this
-      # runner's artifact. Each model is compared against its own
+      # Baseline: the run of the newest main commit (merge-group or push run,
+      # see main_baselines) that uploaded this runner's artifact. Each model is compared against its own
       # <model>/result.json there. PRs and merge groups fail when perplexity
       # rises more than the tolerance; pushes only report.
       - name: Publish and gate GenAI accuracy results
-        if: ${{ always() }}
+        if: ${{ !cancelled() }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          BASELINE_RUNS: ${{ needs.main_baselines.outputs.runs }}
         run: |
           $ErrorActionPreference = "Continue"
           $repo = "${{ github.repository }}"
@@ -1443,8 +1516,8 @@ jobs:
           }
 
           $baselineNote = ""
-          $runsJson = gh run list -R $repo --workflow "Windows Build" --branch main --event push --status success --limit 20 --json databaseId,headSha,url 2>$null
-          if ($LASTEXITCODE -eq 0 -and $runsJson) {
+          $runsJson = $env:BASELINE_RUNS
+          if ($runsJson -and $runsJson -ne "[]") {
             foreach ($run in @($runsJson | ConvertFrom-Json)) {
               if ("$($run.databaseId)" -eq "${{ github.run_id }}") { continue }
               $artsJson = gh api "repos/$repo/actions/runs/$($run.databaseId)/artifacts" 2>$null
@@ -1462,7 +1535,7 @@ jobs:
               Remove-Item -LiteralPath $baselineDir -Recurse -Force -ErrorAction SilentlyContinue
             }
           } else {
-            Write-Host "WARNING: gh run list failed, no GenAI accuracy baseline"
+            Write-Host "WARNING: no main baseline runs, no GenAI accuracy baseline"
           }
           if (-not $baselineNote) { $baselineNote = "none found" }
 
@@ -1525,3 +1598,31 @@ jobs:
               exit 1
             }
           }
+
+  # Single required check for the GenAI accuracy matrix: gpu_test /
+  # genai_accuracy_gate. The matrix job names embed the model list, so
+  # requiring them directly would break whenever the models change. This
+  # job fails unless every matrix leg succeeded. On a docs_only run the
+  # matrix is skipped and the gate records success.
+  genai_accuracy_gate:
+    needs: genai_accuracy
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Check GenAI accuracy results
+        env:
+          DOCS_ONLY: ${{ inputs.docs_only }}
+          RESULT: ${{ needs.genai_accuracy.result }}
+        run: |
+          if [ "$DOCS_ONLY" = "true" ]; then
+            echo "Documentation-only change: GenAI accuracy skipped."
+            exit 0
+          fi
+          if [ "$RESULT" = "success" ]; then
+            echo "All GenAI accuracy runners passed."
+            exit 0
+          fi
+          echo "::error title=GenAI accuracy gate::genai_accuracy result is '$RESULT'. Open the failed genai_accuracy job in this run for the regression report or error."
+          exit 1

@@ -42,7 +42,7 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
       },
       state);
   if (!state || !input || !router_probs || !output) {
-    fprintf(stderr, "wrap_qmoe: null argument\n");
+    fprintf(stderr, "error: wrap_qmoe: null argument\n");
     return -1;
   }
 
@@ -51,10 +51,11 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
   const bool relu2 =
       swiglu_fusion == 0 && activation_type == HIPDNN_EP_QMOE_ACTIVATION_RELU2;
   if (!swiglu && !relu2) {
-    fprintf(stderr,
-            "wrap_qmoe: unsupported swiglu_fusion=%lld activation_type=%lld "
-            "(supported: swiglu_fusion=1, or swiglu_fusion=0 with relu2)\n",
-            (long long)swiglu_fusion, (long long)activation_type);
+    fprintf(
+        stderr,
+        "error: wrap_qmoe: unsupported swiglu_fusion=%lld activation_type=%lld "
+        "(supported: swiglu_fusion=1, or swiglu_fusion=0 with relu2)\n",
+        (long long)swiglu_fusion, (long long)activation_type);
     return -1;
   }
 
@@ -62,7 +63,7 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
   if ((routing_type != HIPDNN_EP_QMOE_ROUTING_SOFTMAX && !sigmoid_bias) ||
       (sigmoid_bias && (!correction_bias || router_weights))) {
     fprintf(stderr,
-            "wrap_qmoe: invalid routing_type=%lld (correction_bias=%s, "
+            "error: wrap_qmoe: invalid routing_type=%lld (correction_bias=%s, "
             "router_weights=%s)\n",
             (long long)routing_type, correction_bias ? "yes" : "null",
             router_weights ? "yes" : "null");
@@ -70,7 +71,7 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
   }
 
   if (fc3_weights || fc3_scales || fc3_bias || fc3_zero_points) {
-    fprintf(stderr, "wrap_qmoe: fc3 (unfused SwiGLU) not supported, "
+    fprintf(stderr, "error: wrap_qmoe: fc3 (unfused SwiGLU) not supported, "
                     "use swiglu_fusion=1\n");
     return -1;
   }
@@ -83,28 +84,28 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
                     (long long)elem_size);
 
   if (expert_weight_bits != 2 && expert_weight_bits != 4) {
-    fprintf(stderr, "wrap_qmoe: expert_weight_bits must be 2 or 4\n");
+    fprintf(stderr, "error: wrap_qmoe: expert_weight_bits must be 2 or 4\n");
     return -1;
   }
   if (block_size < 32 || (block_size & (block_size - 1)) != 0) {
-    fprintf(stderr,
-            "wrap_qmoe: block_size must be a power of two and at least 32\n");
+    fprintf(stderr, "error: wrap_qmoe: block_size must be a power of two and "
+                    "at least 32\n");
     return -1;
   }
   if (hidden_size <= 0 || inter_size <= 0 || num_experts <= 0 || k <= 0 ||
       num_tokens <= 0 || elem_size <= 0) {
-    fprintf(stderr,
-            "wrap_qmoe: invalid sizes (tokens=%lld hidden=%lld inter=%lld "
-            "experts=%lld k=%lld elem=%lld)\n",
-            (long long)num_tokens, (long long)hidden_size,
-            (long long)inter_size, (long long)num_experts, (long long)k,
-            (long long)elem_size);
+    fprintf(
+        stderr,
+        "error: wrap_qmoe: invalid sizes (tokens=%lld hidden=%lld inter=%lld "
+        "experts=%lld k=%lld elem=%lld)\n",
+        (long long)num_tokens, (long long)hidden_size, (long long)inter_size,
+        (long long)num_experts, (long long)k, (long long)elem_size);
     return -1;
   }
 
   void *stream = hipdnn_ep_state_get_stream(state);
   if (!stream) {
-    fprintf(stderr, "wrap_qmoe: null stream\n");
+    fprintf(stderr, "error: wrap_qmoe: null stream\n");
     return -1;
   }
 
@@ -283,7 +284,7 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
   size_t total_scratch = off_row_scale + sz_row_scale;
 
   if (hipdnn_ep_state_ensure_qmoe_scratch(state, total_scratch) != 0) {
-    fprintf(stderr, "wrap_qmoe: ensure_qmoe_scratch(%zu) failed\n",
+    fprintf(stderr, "error: wrap_qmoe: ensure_qmoe_scratch(%zu) failed\n",
             total_scratch);
     return -1;
   }
@@ -481,7 +482,8 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
       hipdnn_ep_real::ZpUnpackCache *zpc =
           hipdnn_ep_real::get_or_create_zp_cache(state);
       if (!zpc) {
-        fprintf(stderr, "wrap_qmoe: failed to create zero-point cache\n");
+        fprintf(stderr,
+                "error: wrap_qmoe: failed to create zero-point cache\n");
         return -1;
       }
       if (fc1_zero_points) {
