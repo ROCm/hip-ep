@@ -71,11 +71,10 @@ func.func @up_pre_mix(%ctx: !hip.context, %x: tensor<1x?x32xf16>,
 
 // -----
 
-// A swish whose result is also returned stays, and so does the chain.
+// The returned Swish stays, and the gate GEMM still fuses with pre-mix.
 // CHECK-LABEL: func.func @swish_has_other_use
 // CHECK:         hip.swish
-// CHECK:         hip.matmul_nbits(
-// CHECK:         hip.hyper_connection_pre_mix
+// CHECK:         hip.matmul_nbits_hc_pre_mix
 // CHECK-NOT:     hip.hyper_connection_up_pre_mix
 func.func @swish_has_other_use(%ctx: !hip.context, %x: tensor<1x1x32xf16>,
                                %b: tensor<64x1x16xui8>, %s: tensor<64x1xf16>,
@@ -134,10 +133,10 @@ func.func @zero_points(%ctx: !hip.context, %x: tensor<1x1x32xf16>,
 
 // -----
 
-// K = 48 is not a multiple of 32: no fusion.
+// K = 48 is not a multiple of 32, so only the gate GEMM fuses.
 // CHECK-LABEL: func.func @k_not_multiple_of_32
 // CHECK-NOT:     hip.hyper_connection_up_pre_mix
-// CHECK:         hip.hyper_connection_pre_mix
+// CHECK:         hip.matmul_nbits_hc_pre_mix
 func.func @k_not_multiple_of_32(%ctx: !hip.context, %x: tensor<1x1x48xf16>,
                                 %b: tensor<64x2x16xui8>, %s: tensor<64x2xf16>,
                                 %streams: tensor<1x1x64xf16>)
@@ -164,10 +163,10 @@ func.func @k_not_multiple_of_32(%ctx: !hip.context, %x: tensor<1x1x48xf16>,
 // -----
 
 // K = 96 with block_size 64: the last block is padded, so a column's packed
-// row is longer than K / 2 bytes: no fusion.
+// row is longer than K / 2 bytes. Only the gate GEMM fuses.
 // CHECK-LABEL: func.func @block_size_not_dividing_k
 // CHECK-NOT:     hip.hyper_connection_up_pre_mix
-// CHECK:         hip.hyper_connection_pre_mix
+// CHECK:         hip.matmul_nbits_hc_pre_mix
 func.func @block_size_not_dividing_k(%ctx: !hip.context, %x: tensor<1x1x96xf16>,
                                      %b: tensor<64x2x32xui8>, %s: tensor<64x2xf16>,
                                      %streams: tensor<1x1x64xf16>)
@@ -189,4 +188,37 @@ func.func @block_size_not_dividing_k(%ctx: !hip.context, %x: tensor<1x1x96xf16>,
        gate_sigmoid = 1 : i64, hidden = 32 : i64,
        reduction_scale = 5.000000e-01 : f32} : tensor<1x1x32xf16>
   return %y : tensor<1x1x32xf16>
+}
+
+// -----
+
+
+// The gate reads the second half of the weight and scale buffers. Only the
+// standalone matmul lowering applies that offset.
+// CHECK-LABEL: func.func @gate_with_row_offset(
+// CHECK:         %[[SW:.*]] = hip.swish(
+// CHECK:         %[[GATE:.*]] = hip.matmul_nbits(%{{.*}}) ins(%[[SW]],
+// CHECK-SAME:      row_offset = 64 : i64
+// CHECK:         hip.hyper_connection_pre_mix(%{{.*}}) ins(%{{[^,]*}}, %[[GATE]] :
+func.func @gate_with_row_offset(%ctx: !hip.context, %x: tensor<1x2x32xf16>,
+                                %b: tensor<128x1x16xui8>, %s: tensor<128x1xf16>,
+                                %streams: tensor<1x2x64xf16>) -> tensor<1x2x32xf16> {
+  %es = tensor.empty() : tensor<1x2x32xf16>
+  %sw = hip.swish(%ctx) ins(%x : tensor<1x2x32xf16>)
+      outs(%es : tensor<1x2x32xf16>) : tensor<1x2x32xf16>
+  %eg = tensor.empty() : tensor<1x2x64xf16>
+  %g = hip.matmul_nbits(%ctx) ins(%sw, %b, %s :
+      tensor<1x2x32xf16>, tensor<128x1x16xui8>, tensor<128x1xf16>)
+      outs(%eg : tensor<1x2x64xf16>)
+      {K = 32 : i64, N = 64 : i64, bits = 4 : i64, block_size = 32 : i64,
+       accuracy_level = 4 : i64, zp_elem_size = 0 : i64, row_offset = 64 : i64}
+      : tensor<1x2x64xf16>
+  %ey = tensor.empty() : tensor<1x2x32xf16>
+  %y = hip.hyper_connection_pre_mix(%ctx)
+      ins(%streams, %g : tensor<1x2x64xf16>, tensor<1x2x64xf16>)
+      outs(%ey : tensor<1x2x32xf16>)
+      {branches = 2 : i64, flattened = 1 : i64, gate_layout = "feature",
+       gate_sigmoid = 1 : i64, hidden = 32 : i64,
+       reduction_scale = 5.000000e-01 : f32} : tensor<1x2x32xf16>
+  return %y : tensor<1x2x32xf16>
 }

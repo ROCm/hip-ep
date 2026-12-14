@@ -64,6 +64,9 @@ struct HyperConnectionUpPreMix final
     auto mm = singleUseDef<mlir::hip::MatMulNBitsOp>(pre.getPreMix(), pre);
     if (!mm || mm->getNumResults() != 1)
       return rewriter.notifyMatchFailure(pre, "gate is not a lone matmul");
+    auto offset = mm->getAttrOfType<mlir::IntegerAttr>("row_offset");
+    if (offset && offset.getInt() != 0)
+      return rewriter.notifyMatchFailure(pre, "gate uses a weight row offset");
     int64_t k = mm.getK();
     if (mm.getBits() != 4 || mm.getZeroPoints() || mm.getGIdx() ||
         mm.getScaleElemSize() != 2 || !isPowerOfTwo(mm.getBlockSize()) ||
