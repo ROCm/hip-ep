@@ -6380,7 +6380,7 @@ static constexpr int kTiledGroupedVariantGfx12 = 65;
 // Cached per device ordinal like hipdnn_device_wave_size().
 static bool tiledGroupedGfx12() {
     constexpr int kMaxCachedDevices = 16;
-    static int cached[kMaxCachedDevices] = {};
+    static std::atomic<int> cached[kMaxCachedDevices] = {};
     auto probe = [](int d) {
         hipDeviceProp_t p;
         return hipGetDeviceProperties(&p, d) == hipSuccess &&

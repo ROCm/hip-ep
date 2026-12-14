@@ -311,8 +311,8 @@ static bool padRowDevice() {
     return true;
   if (dev >= kMaxCachedDevices)
     return probe(dev);
-  if (cached[dev] == 0)
-    cached[dev] = probe(dev) ? 2 : 1;
+  static std::once_flag flags[kMaxCachedDevices];
+  std::call_once(flags[dev], [&] { cached[dev] = probe(dev) ? 2 : 1; });
   return cached[dev] == 2;
 }
 
