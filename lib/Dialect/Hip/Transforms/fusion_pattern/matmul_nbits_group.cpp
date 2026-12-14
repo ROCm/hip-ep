@@ -78,7 +78,7 @@ constexpr int64_t kEpilogueSiluMul = 1;
 /// A projection the grouped kernel can serve: int4 weights, symmetric or with
 /// packed uint8 zero points, an fp16 activation and a single tensor result.
 bool isGroupable(mlir::hip::MatMulNBitsOp op) {
-  if (op.getGIdx() || op.getBias())
+  if (op.getGIdx() || op.getBias() || op.getRowOffset() != 0)
     return false;
   if (op.getZeroPoints() && op.getZpElemSize() != 1)
     return false;
@@ -545,10 +545,10 @@ struct Piece {
 
 /// The column ranges `result` (N columns) is read through, in order, when its
 /// only readers are last-axis slices that together cover [0, N) without
-/// overlap, plus `tensor.dim` of its leading dims. Empty otherwise, and empty
-/// when a range is one column wide: a member's N = 1 would reach the
-/// single-column GEMV paths, which the split form gains nothing from.
-llvm::SmallVector<Piece> columnPieces(mlir::Value result, int64_t n) {
+/// overlap, plus constant-index tensor.dim users. The grouped path only takes
+/// leading-dim users and avoids single-column GEMV members.
+llvm::SmallVector<Piece> columnPieces(mlir::Value result, int64_t n,
+                                      bool forGroup) {
   auto type = mlir::dyn_cast<mlir::RankedTensorType>(result.getType());
   if (!type || type.getRank() < 1)
     return {};
@@ -556,7 +556,7 @@ llvm::SmallVector<Piece> columnPieces(mlir::Value result, int64_t n) {
   for (mlir::Operation *user : result.getUsers()) {
     if (auto dim = mlir::dyn_cast<mlir::tensor::DimOp>(user)) {
       std::optional<int64_t> index = dim.getConstantIndex();
-      if (!index || *index + 1 >= type.getRank())
+      if (!index || (forGroup && *index + 1 >= type.getRank()))
         return {};
       continue;
     }
@@ -578,7 +578,7 @@ llvm::SmallVector<Piece> columnPieces(mlir::Value result, int64_t n) {
   });
   int64_t next = 0;
   for (const Piece &p : pieces) {
-    if (p.offset != next || p.size < 2)
+    if (p.offset != next || p.size <= 0 || (forGroup && p.size == 1))
       return {};
     next += p.size;
   }
@@ -605,7 +605,7 @@ mlir::LogicalResult splitByColumns(mlir::Operation *op,
   size_t count = 0;
   bool split = false;
   for (SplitMember &m : members) {
-    m.pieces = columnPieces(m.result, m.n);
+    m.pieces = columnPieces(m.result, m.n, /*forGroup=*/true);
     split |= !m.pieces.empty();
     count += m.pieces.empty() ? 1 : m.pieces.size();
   }
@@ -691,6 +691,105 @@ mlir::LogicalResult splitByColumns(mlir::Operation *op,
   return mlir::success();
 }
 
+/// bytes per weight row of operand when it is static and holds a whole number
+/// of elements for each of the n rows (scales and zero points may be flattened
+/// to [n * blocks]); nullopt otherwise, 0 for an absent operand
+std::optional<int64_t> rowBytes(mlir::Value operand, int64_t n) {
+  if (!operand)
+    return 0;
+  auto type = mlir::dyn_cast<mlir::RankedTensorType>(operand.getType());
+  if (!type || !type.hasStaticShape() || type.getNumElements() % n != 0)
+    return std::nullopt;
+  int64_t bits = type.getNumElements() / n * type.getElementTypeBitWidth();
+  if (bits % 8 != 0)
+    return std::nullopt;
+  return bits / 8;
+}
+
+/// Write each slice contiguously with its own MatMulNBits when a group cannot
+/// represent the projection. Splitting reads A once per extra piece (M*K)
+/// and saves a round trip over the output (2*M*N).
+mlir::LogicalResult splitStandalone(mlir::hip::MatMulNBitsOp op,
+                                    mlir::PatternRewriter &rewriter) {
+  if (op->getNumResults() != 1)
+    return rewriter.notifyMatchFailure(op, "expected tensor mode");
+  // MatMulNBits lowers A as [..., M, K], with M = 1 for rank-one A.
+  // Preserve one projection when decode is possible.
+  auto aType = mlir::dyn_cast<mlir::RankedTensorType>(op.getA().getType());
+  if (!aType || aType.getRank() < 2 ||
+      aType.getDimSize(aType.getRank() - 2) <= 1)
+    return rewriter.notifyMatchFailure(op, "requires static M greater than 1");
+  if (op.getRowOffset() != 0)
+    return rewriter.notifyMatchFailure(op, "already a row slice");
+  if (op.getGIdx())
+    return rewriter.notifyMatchFailure(op, "g_idx reorders weight rows");
+  auto n = static_cast<int64_t>(op.getN());
+  auto k = static_cast<int64_t>(op.getK());
+  auto bType = mlir::dyn_cast<mlir::RankedTensorType>(op.getB().getType());
+  if (n <= 0 || mlir::failed(mlir::hip::verifyMatMulNBitsRowLayout(op)) ||
+      !bType || !bType.hasStaticShape() || bType.getRank() < 1 ||
+      bType.getDimSize(0) != n)
+    return rewriter.notifyMatchFailure(op, "B must be static with N rows");
+  llvm::SmallVector<int64_t, 4> weightRowBytes;
+  for (mlir::Value weight :
+       {op.getB(), op.getScales(), op.getZeroPoints(), op.getBias()}) {
+    std::optional<int64_t> bytes = rowBytes(weight, n);
+    if (!bytes)
+      return rewriter.notifyMatchFailure(
+          op, "weights must be static with whole bytes per row");
+    weightRowBytes.push_back(*bytes);
+  }
+
+  mlir::Value result = op->getResult(0);
+  auto resultType = mlir::dyn_cast<mlir::RankedTensorType>(result.getType());
+  if (!resultType || resultType.getRank() < 1)
+    return rewriter.notifyMatchFailure(op, "unranked result");
+  int64_t last = resultType.getRank() - 1;
+
+  llvm::SmallVector<Piece> pieces = columnPieces(result, n, /*forGroup=*/false);
+  if (pieces.empty())
+    return rewriter.notifyMatchFailure(op, "slices do not tile [0, N)");
+  for (const Piece &p : pieces)
+    for (int64_t bytes : weightRowBytes)
+      if (p.offset * bytes % 16 != 0)
+        return rewriter.notifyMatchFailure(
+            op, "a piece's weights would not be 16-byte aligned");
+
+  int64_t extraReads = static_cast<int64_t>(pieces.size()) - 1;
+  if (2 * n <= extraReads * k)
+    return rewriter.notifyMatchFailure(
+        op, "re-reading A costs more than the copies save");
+
+  mlir::Value a = op.getA();
+  for (Piece &p : pieces) {
+    auto pieceType = p.slices.front().getType();
+    rewriter.setInsertionPoint(op);
+    llvm::SmallVector<mlir::Value> dynSizes;
+    for (int64_t axis = 0; axis < last; ++axis)
+      if (pieceType.isDynamicDim(axis))
+        dynSizes.push_back(
+            mlir::tensor::DimOp::create(rewriter, op.getLoc(), a, axis));
+    mlir::Value init = mlir::tensor::EmptyOp::create(
+        rewriter, op.getLoc(), pieceType.getShape(), pieceType.getElementType(),
+        dynSizes);
+    auto piece = mlir::cast<mlir::hip::MatMulNBitsOp>(rewriter.clone(*op));
+    rewriter.modifyOpInPlace(piece, [&] {
+      piece.getOutputMutable().assign(init);
+      piece.setNAttr(rewriter.getI64IntegerAttr(p.size));
+      if (p.offset != 0)
+        piece.setRowOffsetAttr(rewriter.getI64IntegerAttr(p.offset));
+      piece->getResult(0).setType(pieceType);
+    });
+    for (mlir::tensor::ExtractSliceOp slice : p.slices)
+      rewriter.replaceOp(slice, piece->getResults());
+  }
+
+  // Only tensor.dim readers remain; the original init has the same shape.
+  rewriter.replaceAllUsesWith(result, op.getOutput());
+  rewriter.eraseOp(op);
+  return mlir::success();
+}
+
 /// A projection whose output is consumed only in last-axis slices -- a fused
 /// projection split back into its parts -- writes each slice as its own group
 /// member instead. A strided slice of the full output would otherwise be
@@ -712,14 +811,17 @@ struct MatMulNBitsSplitSlicedOutput final
   mlir::LogicalResult
   matchAndRewrite(mlir::hip::MatMulNBitsOp op,
                   mlir::PatternRewriter &rewriter) const override {
-    if (!isGroupable(op))
-      return rewriter.notifyMatchFailure(op, "not a groupable projection");
-    // Projections sharing the activation group first; the group is split.
-    if (joinsGroup(op))
-      return rewriter.notifyMatchFailure(op, "joins a sibling group");
-    SplitMember m{op.getB(), op.getScales(),   op.getZeroPoints(), op.getN(),
-                  0,         op->getResult(0), op.getOutput(),     {}};
-    return splitByColumns(op, m, {}, op, rewriter);
+    if (isGroupable(op)) {
+      // Leave even a later sibling intact until the first member forms the
+      // group.
+      if (joinsGroup(op))
+        return rewriter.notifyMatchFailure(op, "joins a sibling group");
+      SplitMember m{op.getB(), op.getScales(),   op.getZeroPoints(), op.getN(),
+                    0,         op->getResult(0), op.getOutput(),     {}};
+      if (mlir::succeeded(splitByColumns(op, m, {}, op, rewriter)))
+        return mlir::success();
+    }
+    return splitStandalone(op, rewriter);
   }
 };
 
