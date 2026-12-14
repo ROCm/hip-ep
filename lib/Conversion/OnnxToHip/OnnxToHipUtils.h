@@ -879,6 +879,13 @@ void populateLpNormalizationConversionPatterns(RewritePatternSet &patterns,
 void populateReduceSumSquareConversionPatterns(RewritePatternSet &patterns,
                                                MLIRContext *ctx);
 
+/// Pre-lowering pattern set: unroll `onnx.LSTM` over its static sequence
+/// length into onnx.Gemm, onnx.Sigmoid, onnx.Tanh, onnx.Mul and onnx.Add,
+/// joined by Split / Unsqueeze / Concat views. Lives in the pre-lowering loop
+/// for the same reason as HardSigmoid. See LstmConversion.cpp.
+void populateLstmDecompositionPatterns(RewritePatternSet &patterns,
+                                       MLIRContext *ctx);
+
 } // namespace hip
 } // namespace mlir
 
