@@ -833,7 +833,7 @@ static constexpr int kSplitBatch = 4;
 // (max, sum) pair per group per thread: 2 * VEC * blockDim.x floats.
 template <typename T, int VEC, bool STREAM>
 __global__ void __launch_bounds__(kWideRowThreads)
-    softmax_strided_split_kernel(const T* in, T* out, int axis_len,
+    softmax_strided_split_kernel(const T* in, T* out, int64_t axis_len,
                                  int64_t inner_vecs, int64_t tiles, int tile) {
   using Raw = typename StreamVec<VEC * sizeof(T)>::type;
   extern __shared__ float smem[];
@@ -859,7 +859,9 @@ __global__ void __launch_bounds__(kWideRowThreads)
   if (valid) {
     // Batches of kSplitBatch loads are issued together so a thread with a
     // long stretch of the axis keeps several in flight.
-    int a = ty;
+    // 64-bit: a + (kSplitBatch - 1) * rows and the tail step must not wrap
+    // for an axis near INT_MAX.
+    int64_t a = ty;
     for (; a + (kSplitBatch - 1) * rows < axis_len; a += kSplitBatch * rows) {
       Raw raw[kSplitBatch];
 #pragma unroll
@@ -920,7 +922,7 @@ __global__ void __launch_bounds__(kWideRowThreads)
       gm[e] = part_m[e * blockDim.x + tx];
       inv[e] = 1.0f / part_s[e * blockDim.x + tx];
     }
-    for (int a = ty; a < axis_len; a += rows) {
+    for (int64_t a = ty; a < axis_len; a += rows) {
       const Raw raw = load_vec<STREAM>(src + a * inner_vecs);
       const T* v = reinterpret_cast<const T*>(&raw);
       Raw r;
@@ -936,7 +938,7 @@ __global__ void __launch_bounds__(kWideRowThreads)
 
 template <typename T, int VEC>
 int launch_strided_split_vec(hipStream_t stream, const void* in, void* out,
-                             int64_t outer, int axis_len, int64_t inner,
+                             int64_t outer, int64_t axis_len, int64_t inner,
                              int tile, int threads, bool stream_in) {
   const int64_t inner_vecs = inner / VEC;
   const int64_t tiles = (inner_vecs + tile - 1) / tile;
@@ -957,7 +959,7 @@ int launch_strided_split_vec(hipStream_t stream, const void* in, void* out,
 // and keep both buffers aligned. `threads / tile` must be a power of two.
 template <typename T>
 int launch_strided_split(hipStream_t stream, const void* in, void* out,
-                         int64_t outer, int axis_len, int64_t inner, int tile,
+                         int64_t outer, int64_t axis_len, int64_t inner, int tile,
                          int threads, int vec, bool stream_in) {
   if constexpr (sizeof(T) <= 2)
     if (vec >= 8)
@@ -1021,7 +1023,7 @@ static constexpr int64_t kStridedCacheBytes = 32ll << 20;
 //    half of it. Each column's axis is read by the first pass and reread by
 //    the second; with fewer rows the second pass misses and rereads DRAM
 //    (1x100x512x512 fp32: 4 rows 15% faster than 1).
-void pick_strided_split_shape(int64_t outer, int axis_len, int64_t inner_vecs,
+void pick_strided_split_shape(int64_t outer, int64_t axis_len, int64_t inner_vecs,
                               int lane_bytes, int cus, int wave, int* tile,
                               int* threads) {
   int t = 32;
@@ -1079,10 +1081,10 @@ int launch_softmax_strided(void* stream_ptr, const void* input, void* output,
   const int vec =
       strided_vec<T>(input, output, inner, static_cast<int>(16 / sizeof(T)));
   int tile, threads;
-  pick_strided_split_shape(outer, len, inner / vec,
+  pick_strided_split_shape(outer, axis_len, inner / vec,
                            vec * static_cast<int>(sizeof(T)), cus,
                            hipdnn_device_wave_size(), &tile, &threads);
-  return launch_strided_split<T>(stream, input, output, outer, len, inner,
+  return launch_strided_split<T>(stream, input, output, outer, axis_len, inner,
                                  tile, threads, vec, stream_in);
 }
 
