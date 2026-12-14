@@ -630,7 +630,7 @@ static bool runOne(const Case& c, int idx, const hipdnn_ep_test::timing::RankRow
   const char* entry = c.route == 1 ? "hip_matmul_nbits_dp4a" :
       c.route == 2 ? "hip_matmul_nbits_u4_wmma_padrow" : "hip_matmul_nbits";
   hipdnn_ep_test::timing::CaseScope timing_case("matmul_nbits/Xfp16_Wu4_Yfp16", timing_shape, entry);
-  const UtNbitsShape rank_shape{c.M, c.N, c.K, 4, c.gs, c.zero ? 1 : 0, 2};
+  const UtNbitsShape rank_shape{c.M, c.N, c.K, 4, c.gs, c.zero ? 1 : 0, 2, c.b_row_bytes};
   if (rank_row && std::getenv("HIPDNN_UT_RANK_CATALOG")) {
 #ifdef HIPDNN_UT_RANK_NBITS_ADAPTER
     hipdnn_ep_test::timing::printNbitsCatalog(rank_shape);
@@ -639,7 +639,7 @@ static bool runOne(const Case& c, int idx, const hipdnn_ep_test::timing::RankRow
     throw std::runtime_error("UT rank: MatMulNBits catalog requires standalone RANK=1 build");
 #endif
   }
-  if (rank_row && (c.route || c.zp_u8))
+  if (rank_row && (c.route == 1 || c.zp_u8))
     throw std::invalid_argument("UT ranking does not represent custom route/zero-point inputs");
   std::string pinned_config;
   const char* pin = std::getenv((c.route == 1) ? "HIPDNN_EP_MATMUL_DP4A_CFG" : "HIPDNN_MATMUL_NBITS_WMMA_CFG");
@@ -783,11 +783,8 @@ static bool runOne(const Case& c, int idx, const hipdnn_ep_test::timing::RankRow
     };
     const auto options = hipdnn_ep_test::timing::nbitsRankOptions(rank_shape, *rank_row, validate);
     hipdnn_ep_test::rotatedMeanMs(stream, 0, weights, [&](int i) {
-      return hip_matmul_nbits(stream, dA, weights.part(i, 0), weights.part(i, 1),
-                       c.zero ? weights.part(i, 2) : nullptr, nullptr, dC, c.M,
-                       c.N, c.K, /*batch_count=*/1, /*bits=*/4, c.gs,
-                       static_cast<int>(elem), /*zp_elem_size=*/2, nullptr,
-                       nullptr);
+      return invoke(weights.part(i, 0), weights.part(i, 1),
+                    c.zero ? weights.part(i, 2) : nullptr);
     }, &options);
     }
     hipFree(dA); hipFree(dB); hipFree(dS); if (dZ) hipFree(dZ); hipFree(dC);
@@ -1339,15 +1336,22 @@ static void postMixNormQuant() {
           const int rc1 = hip_hyper_connection_post_mix_norm_quant(
               nullptr, in.streams, in.block, in.gate, in.mix, in.scale, resQ, normQ, 1, B,
               H, fg, act, 1e-6f, q, s);
+          // At H=5120 the wide kernel declines. The unquantized branch-gated
+          // case uses the row kernel, whose reduction order differs from the
+          // 256-thread quantized path.
+          const int64_t norm_bound = H == 5120 && !mix && !fg ? 1 : 0;
+          const int64_t norm_ulps =
+              maxUlps(download(normRef, bytes), download(normQ, bytes), sizeof(__half));
           const bool pass = rc0 == 0 && rc1 == 0 &&
                             download(resRef, bytes) == download(resQ, bytes) &&
-                            download(normRef, bytes) == download(normQ, bytes) &&
+                            norm_ulps <= norm_bound &&
                             copyBytes(q, s, K) == quantRef(normQ, K, 32);
           char what[160];
           std::snprintf(what, sizeof(what),
                         "hc_post_mix_norm_quant H=%lld stream_mix=%d feature_gate=%d "
-                        "gate_act=%d rc=%d/%d",
-                        (long long)H, mix, fg, act, rc0, rc1);
+                        "gate_act=%d rc=%d/%d norm=%lld ulp (<= %lld)",
+                        (long long)H, mix, fg, act, rc0, rc1,
+                        (long long)norm_ulps, (long long)norm_bound);
           verdict(pass, what);
           for (void* p : {resRef, resQ, normRef, normQ, q, s}) HIP_CHECK(hipFree(p));
           in.free();
@@ -1857,11 +1861,22 @@ static int runMain(int argc, char* argv[]) {
       for (size_t i = 0; i < rows.size(); ++i) {
         int m = 0, n = 0, k = 0, gs = 0, end = 0;
         if (std::sscanf(rows[i].shape.c_str(), "M%d_N%d_K%d_gs%d%n", &m, &n, &k, &gs, &end) != 4 ||
-            m <= 0 || n <= 0 || k <= 0 || gs <= 0 ||
-            (rows[i].shape.substr(end) != "" && rows[i].shape.substr(end) != "_noz"))
+            m <= 0 || n <= 0 || k <= 0 || gs <= 0)
           throw std::invalid_argument("UT rank: malformed MatMulNBits shape");
-        if (!sweep::runOne({m, k, n, gs, rows[i].shape.substr(end).empty(), sweep::kFp32},
-                           static_cast<int>(i), &rows[i])) return 1;
+        std::string suffix = rows[i].shape.substr(end);
+        const bool no_zeros = suffix.rfind("_noz", 0) == 0;
+        if (no_zeros) suffix.erase(0, 4);
+        sweep::Case c{m, k, n, gs, !no_zeros, sweep::kFp32};
+        if (!suffix.empty()) {
+          int pitch = 0, used = 0;
+          if (std::sscanf(suffix.c_str(), "_padrow_p%d%n", &pitch, &used) != 1 ||
+              used != static_cast<int>(suffix.size()) || m < 8 || k % gs ||
+              pitch != k / 2 + 128)
+            throw std::invalid_argument("UT rank: malformed padded MatMulNBits shape");
+          c.route = 2;
+          c.b_row_bytes = pitch;
+        }
+        if (!sweep::runOne(c, static_cast<int>(i), &rows[i])) return 1;
       }
       HIP_CHECK(hipDeviceSynchronize());
       return 0;
