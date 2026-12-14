@@ -197,7 +197,6 @@ the selected perfConfig string are printed only with `--verbose`.
 | `onnx-scan-outline` | module | Outline supported forward, axis-0 `onnx.Scan` bodies and materialize their state and stacked outputs. |
 | `onnx-if-outline` | module | Outline `onnx.If` branches before ONNX-to-HIP conversion. |
 | `hip-infer-loop-body-shapes` | module | Rank-establish unranked tensors inside outlined loop bodies. |
-| `outline-onnx-to-hipdnn` | module | Outline subgraphs targeted at hipDNN graph compilation. |
 | `convert-onnx-to-hip` | module | Pattern-match ONNX ops by name → HIP dialect; lower both constant sweeps to policy-neutral `hip.constant`; legalize GatherBlockQuantized (INT4 packing, unsigned, quantize_axis). Pre-lowering folds run first on ONNX IR, among them the `onnx.Attention` mask fold (sliding window and key-padding bias, `AttentionWindowFold.cpp`) and the sigmoid + correction-bias QMoE routing fold (`QMoEConversion.cpp`). |
 | `ggml-symbolize-shapes` | module | `ggml` dialect: derive each extent as an expression of the declared symbols (or, with `ggml.infer_symbols`, learn which are one size). Built with `HIPDNN_EP_BUILD_GGML`. |
 | `convert-ggml-to-hip` | module | `ggml` dialect → HIP dialect (K-quant projections, Q8_1 activations, token-major GQA). Built with `HIPDNN_EP_BUILD_GGML`. |
@@ -238,6 +237,7 @@ ONNX-to-HIP tail; the others do not. The fusion design is in
 | Name | Anchor | One-liner |
 |---|---|---|
 | `hip-decompose-conv-transpose` | func.func | Rewrite `hip.conv_transpose` into stride-1 `hip.conv`s, one per stride residue (MIOpen backward-data v4r1). Residues with equal tap counts, or unequal ones whose zero-padded filters cost at most twice the real taps, stack on the output-channel axis into one convolution with the constant bias tiled into it (a single-use `hip.add` of a per-channel constant after the op folds into that bias too); its result is interleaved by an expand, a transpose (DepthToSpace) and a collapse, then cropped. Other residues are one convolution each, with the bias, reassembled with `tensor.insert_slice`. Reads the filter from an inline or file-backed `hip.constant`. Rank-3 inputs expand to a unit-height rank-4 conv so dynamic batch and width stay legal. Leaves unsupported cases (grouped, dilated, rank-4 dynamic, non-constant, memory-address-backed or non-f16/bf16/f32 weights, stride > kernel, > 64 residues) for the MIOpen path. Also runs in the ONNX-to-HIP tail, before shape inference. |
+| `hip-merge-sibling-matmuls` | func.func | Merge `hip.matmul` / `hip.gemm` / `hip.matmul_nbits` / `hip.conv` ops that apply constant weights to one activation into one op over the weights concatenated along N (a conv's output channels), with a `tensor.extract_slice` per result. By default (`require-kernel-readers`) a sibling joins only when its one reader is an anchor, through fusable views and pointwise ops with one reader each. The rocMLIR fusion runs it first. |
 | `hip-hoist-pointwise-over-views` | func.func | Move a pointwise op whose other inputs are constant scalars above a chain of single-use element-move views over a single-use conv, matmul or gemm result, so the anchor fusion takes it into the epilogue. The anchor result may have at most 50% more elements than the op's input. |
 | `hip-push-transpose-through-pointwise` | func.func | Move a transpose below the fusable pointwise ops that read it, when their other tensor operands are inline dense float constants, scalars or transposes with the same permutation. Each such op runs on the transpose's input layout, its constants are permuted at compile time, and one transpose of its result serves all its readers; the new transpose keeps moving down a chain of such ops. Only moves a transpose that a pointwise op produces (as MIGraphX's `find_op_shape_transform_op` does), and skips one whose input is an anchor or a view of one, so anchor epilogues and input views keep their form. Only static shapes in `main_graph`'s top-level block. |
 | `hip-rocmlir-prepare-quant` | func.func | Split each static 4-bit `hip.matmul_nbits` into unpack, blocked dequantize and `hip.matmul`, then sink each per-tensor `hip.quantize_linear` back through element-move ops to its dequantizes, replace each QLinearConv / QLinearMatMul whose channels all have a requantize multiplier below 2^-33 with a constant of its output zero point, split each QLinearConv / QLinearMatMul with ui8 weights or a non-zero weight zero point into integer ops on `w - offset` and over the shifted zero point, then rebias each ui8 tree that reaches an integer anchor to i8. |
@@ -258,10 +258,13 @@ layout. `hip-rocmlir-prepare-quant` fixes the quantize trees
 before the elementwise pass groups them, and the anchor pass plans its kernels
 on those modules. `hip-rocmlir-pre-fusion` runs between the two, so its
 patterns can tell a pointwise reader inside a module from one that stays a HIP
-op. The registered pipeline runs
+op. `hip-merge-sibling-matmuls` runs ahead of all of them so that
+`hip-rocmlir-prepare-quant` splits a merged `hip.matmul_nbits` like any other.
+The registered pipeline runs
 
 ```
 func.func(hip-decompose-conv-transpose)
+func.func(hip-merge-sibling-matmuls)
 func.func(hip-hoist-pointwise-over-views)
 func.func(hip-push-transpose-through-pointwise)
 func.func(hip-rocmlir-prepare-quant)
@@ -276,9 +279,6 @@ canonicalize
 The decomposition emits its residues already folded — the sub-filters are
 computed at pass time — so it needs no canonicalize of its own before the fusion
 passes, and none runs there.
-
-> The `hipsr-*` family and `convert-onnx-to-hipsr` are registered but not yet
-> tabulated here.
 
 ### Standard MLIR passes and sub-pipelines
 
@@ -305,7 +305,6 @@ override (so a hand-listed pipeline omitting them will trip the
 | Pass | Why it is not nameable |
 |---|---|
 | `generate-interface` | Requires a `CompilationOptionsT` (not a no-arg pass). Emitted by `hip-to-llvm-pipeline`. |
-| `compile-hipdnn-graphs` | Requires a live hipDNN handle, which exists only when built with `BUILD_HIPDNN_GRAPH=ON` (default OFF). |
 | `expand-strided-metadata` | MLIR utility pass added directly inside `hip-to-llvm-pipeline`. |
 | `lower-affine` | Added directly before buffer-reuse normalization in `onnx-to-hip-pipeline`, and after strided-metadata expansion in `hip-to-llvm-pipeline`. |
 | `convert-linalg-to-loops` | Added directly inside the ONNX→HIP tail. |
@@ -327,7 +326,6 @@ ONNX → HIP  (buildOnnxToHipPipeline)
   onnx-if-outline
   hip-infer-loop-body-shapes
   «slot: AfterOnnxLoopOutline»  (after Loop / Scan / If outlining)
-  [outline-onnx-to-hipdnn + compile-hipdnn-graphs]   (BUILD_HIPDNN_GRAPH=ON only)
   convert-onnx-to-hip
   func.func(hip-fold-batchnorm)      (shared with the rocMLIR head, so it runs
                                       before any conv rewrite or kernel outlining)
