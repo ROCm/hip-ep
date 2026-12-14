@@ -54,12 +54,13 @@ wrap_grid_sample(RuntimeState *state, void *input, void *grid, void *output,
       state);
 
   if (!state || !input || !grid || !output) {
-    fprintf(stderr, "[REAL] wrap_grid_sample: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_grid_sample: null argument\n");
     return -1;
   }
   int hip_dtype = hipdnn_ep_to_hip_dtype_grid_sample(data_type);
   if (hip_dtype < 0) {
-    fprintf(stderr, "[REAL] wrap_grid_sample: unsupported data_type %lld\n",
+    fprintf(stderr,
+            "error: [REAL] wrap_grid_sample: unsupported data_type %lld\n",
             (long long)data_type);
     return -1;
   }
@@ -79,7 +80,8 @@ wrap_grid_sample(RuntimeState *state, void *input, void *grid, void *output,
                            static_cast<int>(padding_mode),
                            static_cast<int>(align_corners), hip_dtype);
   if (rc != 0) {
-    fprintf(stderr, "[REAL] wrap_grid_sample: kernel launch failed (%d)\n", rc);
+    fprintf(stderr,
+            "error: [REAL] wrap_grid_sample: kernel launch failed (%d)\n", rc);
     return -1;
   }
   return 0;

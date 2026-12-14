@@ -44,6 +44,13 @@ int hipdnn_ep_disk_constant_gather_rows(RuntimeState *state,
                                         int64_t index_bytes, int64_t num_rows,
                                         int64_t row_bytes, void *dst);
 
+// Host value of a qsa SparseAttentionIndexer's device int32
+// past_sequence_length. The first read of `ptr` in a Compute copies it to the
+// host and synchronizes `stream`; later reads, including the paired
+// DynamicSparseAttention's, hit sai_past_len_cached_*.
+bool hipdnn_ep_read_past_sequence_length(RuntimeState *state, void *stream,
+                                         const void *ptr, int64_t *out);
+
 // Internal runtime state structure
 // This struct is opaque to generated code (passed as void*)
 struct RuntimeState {
@@ -85,9 +92,16 @@ struct RuntimeState {
   // the grow-on-demand contract of the individual pools. realloc-move is safe
   // because nothing caches &pool_base[i] across calls; pool_base[domain_id] is
   // re-derived from state on every access.
-  int num_pool_domains;   // Number of slots currently allocated in the arrays
-  void **pool_base;       // [num_pool_domains] per-domain GPU pool base ptrs
-  size_t *pool_size;      // [num_pool_domains] per-domain pool size in bytes
+  int num_pool_domains; // Number of slots currently allocated in the arrays
+  void **pool_base;     // [num_pool_domains] per-domain GPU pool base ptrs
+  size_t *pool_size;    // [num_pool_domains] per-domain pool size in bytes
+  // Outlined Scan bodies are independently pool-planned functions whose
+  // domain ids also start at zero. Keep a separate cached domain set while a
+  // body runs so its temporaries cannot overwrite parent-function captures.
+  int num_scan_pool_domains;
+  void **scan_pool_base;
+  size_t *scan_pool_size;
+  bool scan_pool_active;
   size_t *buffer_offsets; // Offsets for static buffers in domain 0
   size_t num_buffers;     // Static buffer count in domain 0
 
@@ -188,6 +202,13 @@ struct RuntimeState {
   void *matmul_dp4a_scratch;
   size_t matmul_dp4a_scratch_size;
 
+  // Per-session scratch for hip.matmul_nbits_group's multi-row path: holds the
+  // up projection that the SiLU epilogue combines with the gate. Same policy as
+  // matmul_dp4a_scratch. Kept apart from it because the per-segment matmuls
+  // that fill it use matmul_dp4a_scratch themselves.
+  void *matmul_group_scratch;
+  size_t matmul_group_scratch_size;
+
   // Per-session scratch for the linear-attention chunk-parallel gated_delta
   // prefill (hip_linear_attention_prefill_chunked). One contiguous device
   // buffer holding the per-(head,chunk) Uloc/W/rlast/alast tiles and the
@@ -202,6 +223,13 @@ struct RuntimeState {
   // released on teardown.
   void *la_scratch;
   size_t la_scratch_size;
+
+  // Per-session scratch for hip_paged_attention: int32 metadata staging plus
+  // the key-range slice partials of the attention kernels. Same grow-on-demand
+  // / never-shrink policy as la_scratch; freed in hipdnn_ep_state_cleanup. One
+  // buffer serves every attention layer because the HIP stream is serialised.
+  void *paged_attention_scratch;
+  size_t paged_attention_scratch_size;
 
   // NOTE: the GQA GEMM descriptor cache (GqaGemmCache) formerly lived here as
   // gqa_gemm_cache. It is now per-op-instance: each gqa instance owns one in
@@ -281,6 +309,11 @@ struct RuntimeState {
   bool seqlens_k_cached_valid;
   int32_t seqlens_k_cached_val;
   const void *seqlens_k_cached_ptr;
+
+  // SparseAttentionIndexer past_sequence_length, same lifetime as above.
+  bool sai_past_len_cached_valid;
+  int32_t sai_past_len_cached_val;
+  const void *sai_past_len_cached_ptr;
 
   // ONNX Loop driver state. Lazily allocated by hipdnn_ep_run_counted_loop /
   // hipdnn_ep_run_loop on first call; freed in hipdnn_ep_state_cleanup.

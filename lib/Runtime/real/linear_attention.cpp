@@ -68,14 +68,14 @@ extern "C" int wrap_linear_attention(
   if (type != HIPDNN_EP_DATATYPE_FLOAT && type != HIPDNN_EP_DATATYPE_HALF &&
       type != HIPDNN_EP_DATATYPE_BFLOAT16) {
     fprintf(stderr,
-            "[linear_attention] ERROR: unsupported element type %lld "
+            "error: [linear_attention] ERROR: unsupported element type %lld "
             "(expect HIPDNN_EP_DATATYPE_FLOAT/HALF/BFLOAT16)\n",
             (long long)type);
     return -1;
   }
   if (state_window < 0) {
     fprintf(stderr,
-            "[linear_attention] ERROR: state_window=%lld must be "
+            "error: [linear_attention] ERROR: state_window=%lld must be "
             "nonnegative\n",
             (long long)state_window);
     return -1;
@@ -83,16 +83,17 @@ extern "C" int wrap_linear_attention(
 
   const int64_t elem_size = hipdnn_ep_datatype_size(type);
   if (elem_size <= 0) {
-    fprintf(stderr,
-            "[linear_attention] ERROR: invalid elem_size from type %lld\n",
-            (long long)type);
+    fprintf(
+        stderr,
+        "error: [linear_attention] ERROR: invalid elem_size from type %lld\n",
+        (long long)type);
     return -1;
   }
 
   // Validate required inputs
   if (!query || !key || !value || !output || !present_state) {
     fprintf(stderr,
-            "[linear_attention] ERROR: null required pointer "
+            "error: [linear_attention] ERROR: null required pointer "
             "(query=%p key=%p value=%p output=%p present_state=%p)\n",
             query, key, value, output, present_state);
     return -1;
@@ -102,16 +103,17 @@ extern "C" int wrap_linear_attention(
   if ((update_rule == kUpdateRuleGated ||
        update_rule == kUpdateRuleGatedDelta) &&
       !decay) {
-    fprintf(stderr,
-            "[linear_attention] ERROR: decay is required for rule=%lld\n",
-            (long long)update_rule);
+    fprintf(
+        stderr,
+        "error: [linear_attention] ERROR: decay is required for rule=%lld\n",
+        (long long)update_rule);
     return -1;
   }
   if ((update_rule == kUpdateRuleDelta ||
        update_rule == kUpdateRuleGatedDelta) &&
       !beta) {
     fprintf(stderr,
-            "[linear_attention] ERROR: beta is required for rule=%lld\n",
+            "error: [linear_attention] ERROR: beta is required for rule=%lld\n",
             (long long)update_rule);
     return -1;
   }
@@ -125,15 +127,17 @@ extern "C" int wrap_linear_attention(
 
   void *hip_stream = hipdnn_ep_state_get_stream(state);
   if (!hip_stream) {
-    fprintf(stderr, "[linear_attention] ERROR: failed to get HIP stream\n");
+    fprintf(stderr,
+            "error: [linear_attention] ERROR: failed to get HIP stream\n");
     return -1;
   }
 
   hipblasLtHandle_t blaslt_handle =
       (hipblasLtHandle_t)hipdnn_ep_state_get_hipblas_handle(state);
   if (!blaslt_handle) {
-    fprintf(stderr,
-            "[linear_attention] ERROR: failed to get hipBLASLt handle\n");
+    fprintf(
+        stderr,
+        "error: [linear_attention] ERROR: failed to get hipBLASLt handle\n");
     return -1;
   }
 
@@ -181,9 +185,8 @@ extern "C" int wrap_linear_attention(
   // Decode and short bursts (speculative verify) run every step in one launch
   // that reads past_state and writes present_state directly, so they skip the
   // state copy below as well as the chunked scan's extra launches.
-  // The burst kernel writes a single unwindowed recurrent state. Windowed
-  // execution must use the per-token path below so every retained slot is
-  // materialized before crop_to_accepted() promotes one.
+  // Windowed execution must use the per-token path so each retained state is
+  // materialized before the caller promotes an accepted slot.
   if (state_window == 0 && seq_len <= hipdnn_ep_la_burst_max_tokens()) {
     const int rc = hip_linear_attention_burst(
         hip_stream, query, key, value, decay, beta, past_state, present_state,
@@ -210,15 +213,14 @@ extern "C" int wrap_linear_attention(
   // this single launch covers the entire state for decode, per-token prefill,
   // chunked prefill, and the chunked-path fallback.
   //
-  // Windowed execution needs an independent working state because OGA may bind
-  // past and present to the same window buffer. Save the final input slot
-  // before clearing the output window.
+  // Windowed execution needs an independent working state because the caller
+  // may bind past and present to the same window buffer. Save the final input
+  // slot before clearing the output window.
   if (state_window > 0) {
     if (hipdnn_ep_state_ensure_la_scratch(
             state, static_cast<size_t>(total_state_bytes)) != 0) {
-      fprintf(stderr,
-              "[linear_attention] ERROR: state-window scratch allocation "
-              "failed\n");
+      fprintf(stderr, "error: [linear_attention] ERROR: state-window scratch "
+                      "allocation failed\n");
       result = -1;
       goto cleanup;
     }
@@ -233,8 +235,8 @@ extern "C" int wrap_linear_attention(
           /*row_elems=*/B * Hkv * dk * dv, /*outer_total=*/1);
       if (copy_result != 0) {
         fprintf(stderr,
-                "[linear_attention] ERROR: state-window input copy failed "
-                "(%d)\n",
+                "error: [linear_attention] ERROR: state-window input copy "
+                "failed (%d)\n",
                 copy_result);
         result = -1;
         goto cleanup;
@@ -332,9 +334,8 @@ extern "C" int wrap_linear_attention(
              : nullptr;
     void *o_t = (char *)output + t * o_token_bytes;
 
-    // The retained token states occupy the right-aligned tail of the window.
-    // Copy the state before this token into its slot, then update that slot in
-    // place so it becomes the state after this token.
+    // Retained token states occupy the right-aligned tail of the window.
+    // Copy the state before this token into its slot, then update in place.
     if (state_window > 0 && t >= seq_len - state_window) {
       const int64_t slot = t + state_window - seq_len;
       void *slot_state =
@@ -346,8 +347,8 @@ extern "C" int wrap_linear_attention(
           /*row_elems=*/B * Hkv * dk * dv, /*outer_total=*/1);
       if (copy_result != 0) {
         fprintf(stderr,
-                "[linear_attention] ERROR: state-window slot copy failed at "
-                "t=%lld (%d)\n",
+                "error: [linear_attention] ERROR: state-window slot copy "
+                "failed at t=%lld (%d)\n",
                 (long long)t, copy_result);
         result = -1;
         goto cleanup;

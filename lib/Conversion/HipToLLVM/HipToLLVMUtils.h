@@ -6,8 +6,9 @@
 #ifndef HIP_CONVERSION_HIPTOLLVM_UTILS_H
 #define HIP_CONVERSION_HIPTOLLVM_UTILS_H
 
-#include "hip/Dialect/IR/HipDialect.h"
-#include "hip/Dialect/Transforms/Passes.h"
+#include "RuntimeAccess.h"
+#include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "hip/datatype_abi.h"
 #include "hip/debug_log.h"
 #include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
@@ -37,6 +38,17 @@
 namespace mlir {
 namespace hip {
 
+// True only for the flat stream-ordered copy path in MemoryLowering.cpp.
+// Other layouts can use host copies and require a separate ordering proof.
+bool hasFlatRuntimeCopyLowering(MemRefType source, MemRefType target);
+
+// Prove scalar values and joint wait removal before conversion erases stores.
+// Empty results keep all existing readbacks. This analysis does not change IR.
+DenseMap<Operation *, Value>
+collectHostScalarValues(ModuleOp module,
+                        const RuntimeAccessOverrides &overrides,
+                        unsigned indexBitwidth, bool report);
+
 inline constexpr const char *kHipMalloc = "hip_device_malloc";
 inline constexpr const char *kHipFree = "hip_device_free";
 inline constexpr const char *kHipGetPoolBase = "hipdnn_ep_get_pool_base";
@@ -47,12 +59,15 @@ inline constexpr const char *kHipAllocOutput = "hipdnn_ep_alloc_output";
 inline constexpr const char *kWrapHipMemcpyAsync = "wrap_hipMemcpyAsync";
 inline constexpr const char *kWrapHipMemcpy2DAsync = "wrap_hipMemcpy2DAsync";
 inline constexpr const char *kWrapStridedCopy = "wrap_strided_copy";
+inline constexpr const char *kWrapStridedCopyNd = "wrap_strided_copy_nd";
+inline constexpr const char *kWrapConcat = "wrap_concat";
 
 inline constexpr const char *kWrapConv = "wrap_conv";
 inline constexpr const char *kWrapConvTranspose = "wrap_conv_transpose";
 inline constexpr const char *kWrapHipblasltMatmul = "wrap_hipblasLtMatmul";
 inline constexpr const char *kWrapMatmulI32 = "wrap_matmul_i32";
 inline constexpr const char *kWrapRocMlir = "wrap_rocmlir";
+inline constexpr const char *kWrapRocMlirPrefill = "wrap_rocmlir_prefill";
 inline constexpr const char *kWrapRmsNorm = "wrap_rms_norm";
 inline constexpr const char *kWrapSkipSimplifiedLayerNorm =
     "wrap_skip_simplified_layer_norm";
@@ -60,6 +75,7 @@ inline constexpr const char *kWrapSkipSimplifiedLayerNormMixed =
     "wrap_skip_simplified_layer_norm_mixed";
 inline constexpr const char *kWrapLayerNormalization =
     "wrap_layer_normalization";
+inline constexpr const char *kWrapSkipLayerNorm = "wrap_skip_layer_norm";
 inline constexpr const char *kWrapInstanceNormalization =
     "wrap_instance_normalization";
 inline constexpr const char *kWrapBatchNormalization =
@@ -75,7 +91,8 @@ inline constexpr const char *kWrapHyperConnectionPostMixNorm =
     "wrap_hyper_connection_post_mix_norm";
 inline constexpr const char *kMiopenAdd = "hip_miopen_add";
 inline constexpr const char *kMiopenMul = "hip_miopen_mul";
-inline constexpr const char *kMiopenSoftmax = "hip_miopen_softmax";
+inline constexpr const char *kSoftmaxTyped = "hip_softmax_typed";
+inline constexpr const char *kScaledMaskedSoftmax = "hip_scaled_masked_softmax";
 inline constexpr const char *kWrapTranspose = "wrap_transpose";
 inline constexpr const char *kWrapGather = "wrap_gather";
 inline constexpr const char *kWrapGatherFromFile = "wrap_gather_from_file";
@@ -91,13 +108,16 @@ inline constexpr const char *kWrapGelu = "wrap_gelu";          // hip.gelu
 inline constexpr const char *kWrapBiasGelu = "wrap_bias_gelu"; // hip.bias_gelu
 inline constexpr const char *kWrapFastGelu = "wrap_fast_gelu"; // hip.fast_gelu
 inline constexpr const char *kWrapLeakyRelu =
-    "wrap_leaky_relu";                                        // hip.leaky_relu
-inline constexpr const char *kWrapPRelu = "wrap_prelu";       // hip.prelu
-inline constexpr const char *kWrapLRN = "wrap_lrn";           // hip.lrn
-inline constexpr const char *kWrapTrilu = "wrap_trilu";       // hip.trilu
-inline constexpr const char *kWrapSwish = "wrap_swish";       // hip.swish
-inline constexpr const char *kWrapPow = "wrap_pow";           // hip.pow
-inline constexpr const char *kWrapSwiglu = "wrap_swiglu";     // hip.swiglu
+    "wrap_leaky_relu";                                    // hip.leaky_relu
+inline constexpr const char *kWrapPRelu = "wrap_prelu";   // hip.prelu
+inline constexpr const char *kWrapLRN = "wrap_lrn";       // hip.lrn
+inline constexpr const char *kWrapTrilu = "wrap_trilu";   // hip.trilu
+inline constexpr const char *kWrapSwish = "wrap_swish";   // hip.swish
+inline constexpr const char *kWrapPow = "wrap_pow";       // hip.pow
+inline constexpr const char *kWrapSwiglu = "wrap_swiglu"; // hip.swiglu
+inline constexpr const char *kWrapSwigluPromoted = "wrap_swiglu_promoted";
+inline constexpr const char *kWrapSwigluClamped = "wrap_swiglu_clamped";
+inline constexpr const char *kWrapGeglu = "wrap_geglu";       // hip.geglu
 inline constexpr const char *kWrapSoftplus = "wrap_softplus"; // hip.softplus
 inline constexpr const char *kWrapElementwiseSub = "wrap_elementwise_sub";
 inline constexpr const char *kWrapRotaryEmbedding = "wrap_rotary_embedding";
@@ -112,13 +132,16 @@ inline constexpr const char *kWrapReduceMean = "wrap_reduce_mean";
 inline constexpr const char *kWrapReduceL2 = "wrap_reduce_l2";
 inline constexpr const char *kWrapReduceMax = "wrap_reduce_max";
 inline constexpr const char *kWrapReduceMin = "wrap_reduce_min";
-inline constexpr const char *kWrapGQA = "wrap_group_query_attention";
+inline constexpr const char *kWrapGQAHostLength =
+    "wrap_group_query_attention_host_length";
 inline constexpr const char *kWrapGQARingF16 =
     "wrap_group_query_attention_ring_f16";
 inline constexpr const char *kWrapMultiHeadAttention =
     "wrap_multi_head_attention";
+inline constexpr const char *kWrapPagedAttention = "wrap_paged_attention";
 inline constexpr const char *kWrapMatMulNBits = "wrap_matmul_nbits";
 inline constexpr const char *kWrapDequantBnb4 = "wrap_dequant_bnb4";
+inline constexpr const char *kWrapMatMulNBitsGroup = "wrap_matmul_nbits_group";
 inline constexpr const char *kWrapQMoE = "wrap_qmoe";
 inline constexpr const char *kWrapQMoEAmd = "wrap_qmoe_amd";
 inline constexpr const char *kWrapGatherBlockQuantized =
@@ -130,6 +153,18 @@ inline constexpr const char *kWrapDequantizeLinear = "wrap_dequantize_linear";
 inline constexpr const char *kWrapGemm = "wrap_gemm";
 inline constexpr const char *kWrapLinearAttention = "wrap_linear_attention";
 inline constexpr const char *kWrapGatedDeltaNet = "wrap_gated_delta_net";
+inline constexpr const char *kWrapQuantizeQ8_1 = "wrap_quantize_q8_1";
+inline constexpr const char *kWrapSkipRmsNormQ8_1 = "wrap_skip_rms_norm_q8_1";
+inline constexpr const char *kWrapKQuantMatmul = "wrap_kquant_matmul";
+inline constexpr const char *kWrapKQuantMatmulQ8_1 = "wrap_kquant_matmul_q8_1";
+inline constexpr const char *kWrapKQuantSwigluQ8_1 = "wrap_kquant_swiglu_q8_1";
+inline constexpr const char *kWrapKQuantMulMatIdQ8_1 =
+    "wrap_kquant_mul_mat_id_q8_1";
+inline constexpr const char *kWrapKQuantMulMatIdSwigluQ8_1 =
+    "wrap_kquant_mul_mat_id_swiglu_q8_1";
+inline constexpr const char *kWrapKQuantMulMatIdWeightedSumQ8_1 =
+    "wrap_kquant_mul_mat_id_weighted_sum_q8_1";
+inline constexpr const char *kWrapTokenMajorGqa = "wrap_token_major_gqa";
 inline constexpr const char *kWrapDynamicSparseAttention =
     "wrap_dynamic_sparse_attention";
 inline constexpr const char *kWrapSparseAttentionIndexer =
@@ -138,6 +173,8 @@ inline constexpr const char *kHipGetConstant = "hipdnn_ep_constant_get";
 inline constexpr const char *kHipDNNGraphExecute = "hipdnn_graph_execute";
 inline constexpr const char *kWrapCausalConvWithState =
     "wrap_causal_conv_with_state";
+inline constexpr const char *kWrapVarlenCausalConvWithState =
+    "wrap_varlen_causal_conv_with_state";
 inline constexpr const char *kWrapNGramHashMapping = "wrap_ngram_hash_mapping";
 inline constexpr const char *kWrapWhere = "wrap_where";
 inline constexpr const char *kWrapEqual = "wrap_equal";
@@ -161,6 +198,7 @@ inline constexpr const char *kWrapLog = "wrap_log";
 inline constexpr const char *kWrapDiv = "wrap_div";
 inline constexpr const char *kWrapCumSum = "wrap_cumsum";
 inline constexpr const char *kWrapPad = "wrap_pad";
+inline constexpr const char *kWrapPadStatic = "wrap_pad_static";
 inline constexpr const char *kWrapTile = "wrap_tile";
 inline constexpr const char *kWrapExpand = "wrap_expand";
 inline constexpr const char *kWrapReduceProd = "wrap_reduce_prod";
@@ -168,14 +206,19 @@ inline constexpr const char *kWrapPool = "wrap_pool";
 inline constexpr const char *kWrapResize = "wrap_resize";
 inline constexpr const char *kWrapResizeScaled = "wrap_resize_scaled";
 inline constexpr const char *kWrapGridSample = "wrap_grid_sample";
+inline constexpr const char *kWrapRoiAlign = "wrap_roi_align";
 inline constexpr const char *kWrapGlobalPool = "wrap_global_pool";
 inline constexpr const char *kWrapLess = "wrap_less";
 inline constexpr const char *kWrapGatherND = "wrap_gather_nd";
 inline constexpr const char *kWrapSign = "wrap_sign";
 inline constexpr const char *kWrapMod = "wrap_mod";
-inline constexpr const char *kWrapSlice = "wrap_slice";
+inline constexpr const char *kWrapSlice = "wrap_slice_typed";
+inline constexpr const char *kWrapSliceStatic = "wrap_slice_static";
 inline constexpr const char *kWrapScatterND = "wrap_scatter_nd";
+inline constexpr const char *kWrapTensorScatter = "wrap_tensor_scatter";
 inline constexpr const char *kWrapNonZero = "wrap_nonzero";
+inline constexpr const char *kWrapNonMaxSuppression =
+    "wrap_non_max_suppression";
 inline constexpr const char *kWrapSize = "wrap_size";
 inline constexpr const char *kWrapQElementwise = "wrap_qelementwise";
 inline constexpr const char *kWrapQMatMul = "wrap_qmatmul";
@@ -211,12 +254,13 @@ inline constexpr int64_t kQMoEAmdRoutingSigmoid = 0;
 // HIPDNN_EP_QMOE_ACTIVATION_RELU2 in lib/Runtime/hipdnn_ep_runtime.h.
 inline constexpr int64_t kQMoEActivationRelu2 = 5;
 
-// Window-pool reduction mode constants (hip.pool / wrap_pool).
-// Values must match HIPDNN_EP_POOL_* in lib/Runtime/hipdnn_ep_runtime.h
-// and the `pool_mode` constants used in OnnxToHip/PoolConversion.cpp.
-inline constexpr int64_t kPoolAverage = 0;
-inline constexpr int64_t kPoolMax = 1;
-inline constexpr int64_t kPoolLp = 2;
+// hip.qmoe / wrap_qmoe routing_type. Must match HIPDNN_EP_QMOE_ROUTING_* in
+// lib/Runtime/hipdnn_ep_runtime.h.
+inline constexpr int64_t kQMoERoutingSoftmax = 0;
+inline constexpr int64_t kQMoERoutingSigmoidBias = 1;
+
+// The window-pool modes (hip.pool / wrap_pool), kPoolAverage, kPoolMax and
+// kPoolLp, are defined in hip/Dialect/Hip/IR/HipDialect.h.
 // Global-pool reduction mode constants.
 // Values must match HIPDNN_EP_GLOBAL_POOL_* in lib/Runtime/hipdnn_ep_runtime.h
 // and the `mode` constants used in OnnxToHip/GlobalPoolConversion.cpp.
@@ -503,12 +547,17 @@ void populateReduceLoweringPatterns(const LLVMTypeConverter &converter,
                                     RewritePatternSet &patterns);
 void populateTransposeLoweringPatterns(const LLVMTypeConverter &converter,
                                        RewritePatternSet &patterns);
+void populateCopyOpsLoweringPatterns(const LLVMTypeConverter &converter,
+                                     RewritePatternSet &patterns);
 void populateRopeLoweringPatterns(const LLVMTypeConverter &converter,
                                   RewritePatternSet &patterns);
-void populateGqaLoweringPatterns(const LLVMTypeConverter &converter,
-                                 RewritePatternSet &patterns);
+void populateGqaLoweringPatterns(
+    const LLVMTypeConverter &converter, RewritePatternSet &patterns,
+    const DenseMap<Operation *, Value> &hostScalars);
 void populateMultiHeadAttentionLoweringPatterns(
     const LLVMTypeConverter &converter, RewritePatternSet &patterns);
+void populatePagedAttentionLoweringPatterns(const LLVMTypeConverter &converter,
+                                            RewritePatternSet &patterns);
 void populateMatMulNBitsLoweringPatterns(const LLVMTypeConverter &converter,
                                          RewritePatternSet &patterns);
 void populateDequantBnb4LoweringPatterns(const LLVMTypeConverter &converter,
@@ -535,6 +584,8 @@ void populateLinearAttentionLoweringPatterns(const LLVMTypeConverter &converter,
                                              RewritePatternSet &patterns);
 void populateGatedDeltaNetLoweringPatterns(const LLVMTypeConverter &converter,
                                            RewritePatternSet &patterns);
+void populateKQuantLoweringPatterns(const LLVMTypeConverter &converter,
+                                    RewritePatternSet &patterns);
 void populateDynamicSparseAttentionLoweringPatterns(
     const LLVMTypeConverter &converter, RewritePatternSet &patterns);
 void populateSparseAttentionIndexerLoweringPatterns(
@@ -567,20 +618,28 @@ void populateSliceLoweringPatterns(const LLVMTypeConverter &converter,
                                    RewritePatternSet &patterns);
 void populateScatterNDLoweringPatterns(const LLVMTypeConverter &converter,
                                        RewritePatternSet &patterns);
+void populateTensorScatterLoweringPatterns(const LLVMTypeConverter &converter,
+                                           RewritePatternSet &patterns);
 void populateNonZeroLoweringPatterns(const LLVMTypeConverter &converter,
                                      RewritePatternSet &patterns);
+void populateNonMaxSuppressionLoweringPatterns(
+    const LLVMTypeConverter &converter, RewritePatternSet &patterns);
 // Generic data-dependent-shape readback primitive (hip.readback_dim). Not tied
 // to any single operator; any op that computes a runtime extent into a device
 // i32 scalar can be sliced/sized via this.
-void populateReadbackDimLoweringPatterns(const LLVMTypeConverter &converter,
-                                         RewritePatternSet &patterns);
+void populateReadbackDimLoweringPatterns(
+    const LLVMTypeConverter &converter, RewritePatternSet &patterns,
+    const DenseMap<Operation *, Value> &hostScalars);
 // hip.readback_scalar: generic synchronized host-readback of a single device
 // scalar of arbitrary element type (the i64/f32/f16 sibling of readback_dim).
-void populateReadbackScalarLoweringPatterns(const LLVMTypeConverter &converter,
-                                            RewritePatternSet &patterns);
+void populateReadbackScalarLoweringPatterns(
+    const LLVMTypeConverter &converter, RewritePatternSet &patterns,
+    const DenseMap<Operation *, Value> &hostScalars);
 void populateSizeLoweringPatterns(const LLVMTypeConverter &converter,
                                   RewritePatternSet &patterns);
 void populateLoopLoweringPatterns(const LLVMTypeConverter &converter,
+                                  RewritePatternSet &patterns);
+void populateScanLoweringPatterns(const LLVMTypeConverter &converter,
                                   RewritePatternSet &patterns);
 void populateIfLoweringPatterns(const LLVMTypeConverter &converter,
                                 RewritePatternSet &patterns);
@@ -590,6 +649,8 @@ void populateResizeLoweringPatterns(const LLVMTypeConverter &converter,
                                     RewritePatternSet &patterns);
 void populateGridSampleLoweringPatterns(const LLVMTypeConverter &converter,
                                         RewritePatternSet &patterns);
+void populateRoiAlignLoweringPatterns(const LLVMTypeConverter &converter,
+                                      RewritePatternSet &patterns);
 void populateGlobalPoolLoweringPatterns(const LLVMTypeConverter &converter,
                                         RewritePatternSet &patterns);
 void populateQElementwiseLoweringPatterns(const LLVMTypeConverter &converter,

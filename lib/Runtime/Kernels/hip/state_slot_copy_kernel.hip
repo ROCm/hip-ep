@@ -24,21 +24,16 @@ __global__ void state_slot_copy_kernel(const StateSlotDesc *descriptors,
                                        int32_t destination_slot) {
   const StateSlotDesc descriptor = descriptors[blockIdx.x];
   const uint64_t bytes = descriptor.slot_bytes;
-  const uint64_t source_offset =
-      static_cast<uint64_t>(source_slot) * bytes;
+  const uint64_t source_offset = static_cast<uint64_t>(source_slot) * bytes;
   const uint64_t destination_offset =
       static_cast<uint64_t>(destination_slot) * bytes;
   const uint8_t *source = descriptor.base + source_offset;
   uint8_t *destination = descriptor.base + destination_offset;
 
-  // State tensors and their slots are normally at least 16-byte aligned.
-  // Vectorize that common path while retaining a byte-safe fallback for any
-  // future odd-sized state tensor.
   if (((reinterpret_cast<uintptr_t>(source) |
         reinterpret_cast<uintptr_t>(destination) | bytes) &
        0xfu) == 0) {
-    const auto *source_vectors =
-        reinterpret_cast<const uint4 *>(source);
+    const auto *source_vectors = reinterpret_cast<const uint4 *>(source);
     auto *destination_vectors = reinterpret_cast<uint4 *>(destination);
     const uint64_t vector_count = bytes / sizeof(uint4);
     for (uint64_t i = threadIdx.x; i < vector_count; i += blockDim.x)

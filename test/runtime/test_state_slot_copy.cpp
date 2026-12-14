@@ -7,7 +7,6 @@
 
 #include <hip/hip_runtime.h>
 
-#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <vector>
@@ -66,8 +65,6 @@ bool run_promotion(hipStream_t stream,
                 "state download"))
       return false;
   }
-  // This is intentionally the only synchronization in the write -> promote
-  // -> consume sequence, proving stream ordering without a kernel-side sync.
   if (!hip_ok(hipStreamSynchronize(stream), "final stream synchronization"))
     return false;
 
@@ -114,7 +111,6 @@ int main() {
   std::vector<std::vector<uint8_t>> initial(kDescriptorCount);
   bool success = true;
   for (int descriptor = 0; descriptor < kDescriptorCount; ++descriptor) {
-    // Exercise both the vectorized and byte-copy paths.
     const size_t slot_bytes = descriptor % 2 == 0
                                   ? static_cast<size_t>(64 + descriptor * 16)
                                   : static_cast<size_t>(65 + descriptor * 13);
@@ -147,8 +143,6 @@ int main() {
                             allocations);
 
   if (success) {
-    // Reinitialize and repeat with a different source slot to catch stale
-    // descriptor or launch state.
     for (int descriptor = 0; descriptor < kDescriptorCount; ++descriptor)
       success &= hip_ok(hipMemcpyAsync(allocations[descriptor],
                                        initial[descriptor].data(),

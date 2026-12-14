@@ -31,6 +31,10 @@ static int gather_nd_hipdnn_to_hip_dtype(int64_t hipdnn_type) {
     return HIP_DTYPE_INT32;
   case HIPDNN_EP_DATATYPE_INT64:
     return HIP_DTYPE_INT64;
+  case HIPDNN_EP_DATATYPE_UINT8:
+    return HIP_DTYPE_UINT8;
+  case HIPDNN_EP_DATATYPE_INT8:
+    return HIP_DTYPE_INT8;
   default:
     return -1;
   }
@@ -56,12 +60,12 @@ int wrap_gather_nd(RuntimeState *state, void *data, void *indices, void *output,
   (void)output_rank;
 
   if (!state || !data || !indices || !output || !data_shape || !indices_shape) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_gather_nd: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_gather_nd: null argument\n");
     return -1;
   }
   if (data_rank <= 0 || indices_rank <= 0) {
     fprintf(stderr,
-            "[REAL] wrap_gather_nd: zero-rank input "
+            "error: [REAL] wrap_gather_nd: zero-rank input "
             "(data_rank=%lld, indices_rank=%lld)\n",
             (long long)data_rank, (long long)indices_rank);
     return -1;
@@ -70,8 +74,8 @@ int wrap_gather_nd(RuntimeState *state, void *data, void *indices, void *output,
   int hip_dtype = gather_nd_hipdnn_to_hip_dtype(data_type);
   if (hip_dtype < 0) {
     fprintf(stderr,
-            "[REAL] wrap_gather_nd: unsupported data_type=%s(%lld) "
-            "(supported: f16, f32, i32, i64)\n",
+            "error: [REAL] wrap_gather_nd: unsupported data_type=%s(%lld) "
+            "(supported: f16, f32, i32, i64, i8, ui8)\n",
             hipdnn_ep_datatype_name(data_type), (long long)data_type);
     return -1;
   }

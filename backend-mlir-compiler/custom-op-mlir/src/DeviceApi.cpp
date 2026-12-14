@@ -103,6 +103,7 @@ std::string genericArchitecture(const std::string &architecture) {
           {{"gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151",
             "gfx1152", "gfx1153"},
            "gfx11-generic"},
+          {{"gfx1170", "gfx1171", "gfx1172"}, "gfx11-7-generic"},
           {{"gfx1200", "gfx1201"}, "gfx12-generic"},
       };
   for (const auto &[members, generic] : families) {
@@ -116,7 +117,6 @@ std::string genericArchitecture(const std::string &architecture) {
 
 KernelLibrary loadKernelLibrary(const std::string &architecture) {
   const std::string directory = moduleDirectory();
-
 #ifdef _WIN32
   const std::string basename = "custom_kernels_" + architecture + ".dll";
   const std::vector<std::string> paths =

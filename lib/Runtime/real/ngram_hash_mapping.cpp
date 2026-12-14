@@ -29,7 +29,7 @@ int wrap_ngram_hash_mapping(RuntimeState *state, void *input_ids,
       state);
 
   if (!state || !input_ids || !multipliers || !vocab_sizes || !hash_ids) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_ngram_hash_mapping: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_ngram_hash_mapping: null argument\n");
     return -1;
   }
 

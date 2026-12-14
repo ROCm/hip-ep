@@ -34,7 +34,7 @@ The default domain ID is zero and is omitted from textual IR. Additional domains
 
 ## Pipeline relationship
 
-[pipeline_pass_menu.md](../pipeline_pass_menu.md) documents pass names and extension anchors. The order source of truth is `lib/Dialect/Transforms/Pipelines.cpp`; the passes immediately surrounding memory planning have distinct roles:
+[pipeline_pass_menu.md](../pipeline_pass_menu.md) documents pass names and extension anchors. The order source of truth is `lib/Dialect/Hip/Transforms/Pipelines.cpp`; the passes immediately surrounding memory planning have distinct roles:
 
 ```text
 ... hip-infer-shapes
@@ -47,9 +47,9 @@ The default domain ID is zero and is omitted from textual IR. Additional domains
 → hip-fix-loop-accumulator-offset
 → lower-affine → CSE → canonicalize
 → convert-linalg-to-loops
+→ hip-materialize-host-scalars
 → hip-optimize-memrefs
 → hip-promote-strided-operands
-→ hip-materialize-host-scalars
 → hip-resolve-memref-dims
 → CSE → canonicalize
 → hip-hoist-alloc-size-arith
@@ -67,7 +67,7 @@ The default domain ID is zero and is omitted from textual IR. Additional domains
 
 `convert-linalg-to-loops` must run before host-scalar materialization: a rank-zero `linalg.fill` must become `memref.store` before the host-I/O candidate scan.
 
-`hip-materialize-host-scalars` redirects small integer/index buffers with host accesses to host-mapped scratch. It runs after allocation-producing rewrites and before PoolAllocs so host-written memory never becomes a view into device-only pool storage.
+`hip-materialize-host-scalars` must run before OptimizeMemRefs so buffer reuse cannot hide host-accessed candidates. See [Host scalar scratch](#host-scalar-scratch) for the placement rules.
 
 ### Pool-quality preconditions
 
@@ -165,6 +165,8 @@ Each domain is partitioned into:
 
 - fully static allocations, whose byte sizes are compile-time constants;
 - dynamic allocations, whose byte sizes depend on runtime SSA values.
+
+Byte sizes use the storage width of the element type (`getStorageBitWidth`): `i1` occupies one byte per element because the runtime ABI and kernels address bools that way, while other sub-byte types keep their packed width.
 
 ### Phase 3: static packing
 
@@ -317,11 +319,38 @@ GPU-free coverage of the offset allocator: `test/runtime/test_transient_arena.cp
 
 ## Host scalar scratch
 
-`hip-materialize-host-scalars` selects static-shape integer/index allocations of at most 16 elements with host reads or writes, including accesses reachable through supported view/alias operations. Accepted descriptor-only and terminal users include memref dimension/deallocation operations, supported views, memref copies, reshape shape operands, and HIP operations.
+`hip-materialize-host-scalars` selects static allocations of at most 16 elements
+with host reads or writes through supported aliases. Float buffers also need a
+HIP consumer. Placement precedes buffer reuse: merging a candidate into a larger
+allocation can put it above the size limit and leave its host accesses targeting
+device memory.
+
+Small copy-filled integer buffers with an explicit readback also qualify when
+their aliases are bounded and their backend readers support mapped inputs. This
+avoids extra device-pool storage when early placement separates them from
+host-written buffers. Copies and payload accesses stay in their original order.
 
 All selected allocations in a function share one `hip.get_host_scratch` buffer. Their offsets are aligned to 64 bytes, independently of PoolAllocs' default 256-byte alignment.
 
 Functions without `!hip.context` as argument zero are skipped.
+
+HIP-to-LLVM tracks scalar values by scratch byte range. Writes invalidate
+overlapping values. A removed wait never clears pending GPU accesses. Unknown
+aliases, effects, calls, or control flow retain every readback in the function.
+Backend-registered `RuntimeAccessOpInterface` models establish stream ordering
+and mapped-input support; memory effects describe the accesses. Plugin overrides
+invalidate the native contract. An override consuming scratch-derived storage
+is rejected if placement relied on its mapped-input support.
+
+This analysis can replace scalar and dimension readbacks, or supply a GQA host
+length for batch one. GPU inputs and the final inference wait stay unchanged.
+GQA and its opt-in Ring path accept an explicit host-length presence flag.
+When `hip.gqa` carries `uniform_seqlens_k`, its `seqlens_k` is a device
+broadcast of one length, so the analysis proves the host-written
+`total_seq_len` instead and the lowering passes `total_seq_len - 1`.
+Without a proven value, the runtime retains its existing readback path.
+`--convert-hip-to-llvm='report-host-scalars=true'` reports the forwarded count
+or the reason the analysis was rejected, including in Release builds.
 
 ## Diagnostics and tests
 

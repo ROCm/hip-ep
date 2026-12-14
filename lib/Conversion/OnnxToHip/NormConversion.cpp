@@ -16,11 +16,16 @@
 //   - onnx.Custom(GatedRMSNorm, com.microsoft)          -> hip.gated_rms_norm
 //   - onnx.Custom(EngramGate, com.microsoft)            -> hip.engram_gate
 //   - onnx.Custom(SkipSimplifiedLayerNormalization)     -> hip.skip_rms_norm
-//   - onnx.Custom(SkipLayerNormalization)               -> add + layer_norm
+//   - onnx.Custom(SkipLayerNormalization)               -> hip.skip_layer_norm
+//                                                          (or add +
+//                                                          layer_norm)
+//   - onnx.Custom(EmbedLayerNormalization)              -> gather + add +
+//   layer_norm
 //   - onnx.LayerNormalization (standard, opset 17+)     -> hip.layer_norm
 //   - onnx.InstanceNormalization                        -> hip.instance_norm
 //   - onnx.BatchNormalization (inference)               -> hip.batch_norm
 //   - onnx.Custom(GroupNorm, com.microsoft)             -> hip.group_norm
+//   - onnx.GroupNormalization (per-channel, opset 21)   -> hip.group_norm
 //===----------------------------------------------------------------------===//
 
 #include "OnnxToHipUtils.h"
@@ -673,7 +678,8 @@ mlir::LogicalResult SkipSimplifiedLayerNormToHip::matchAndRewrite(
   attrs.push_back(rewriter.getNamedAttr("epsilon", epsilonAttr));
 
   // operand_segment_sizes for AttrSizedOperandSegments
-  // [ctx(1), input(1), skip(1), gamma(1), bias(0|1), outputs(1|2)]
+  // [ctx(1), input(1), skip(1), gamma(1), bias(0|1), outputs(1|2),
+  //  quant_outputs(0)]
   llvm::SmallVector<int32_t> segmentSizes;
   segmentSizes.push_back(kCtxSize);
   segmentSizes.push_back(kInputSize);
@@ -681,6 +687,7 @@ mlir::LogicalResult SkipSimplifiedLayerNormToHip::matchAndRewrite(
   segmentSizes.push_back(kGammaSize);
   segmentSizes.push_back(kBiasSize);
   segmentSizes.push_back(kOutputsSize);
+  segmentSizes.push_back(0);
 
   auto state = mlir::OperationState(loc, "hip.skip_rms_norm");
   state.addOperands(operands);
@@ -720,30 +727,114 @@ mlir::LogicalResult SkipSimplifiedLayerNormToHip::matchAndRewrite(
   return mlir::success();
 }
 
-//===----------------------------------------------------------------------===//
-// onnx.Custom(SkipLayerNormalization) -> hip.add + hip.layer_norm
+// Helpers for hip.skip_layer_norm. A same-shape residual Add in
+// front of LayerNormalization is folded later by hip-fold-layer-norm.
 //===----------------------------------------------------------------------===//
 
-/// com.microsoft.SkipLayerNormalization -> hip.add + hip.layer_norm.
+/// True when hip.skip_layer_norm can take these operands: f16 or f32
+/// throughout, the result typed like `input`, and gamma / beta / bias each a
+/// static vector of the (static) hidden size. `skip` is typed like `input`,
+/// or is a rank >= 2 block of whole rows whose last two extents match the
+/// input's ([S, H] or [1, S, H] against [B, S, H], as ORT accepts). The kernel
+/// reads input row r against skip row r mod skip_rows, which is ORT's
+/// broadcast, and the runtime rejects a skip that does not tile the input.
+static bool canUseSkipLayerNorm(mlir::Value input, mlir::Value skip,
+                                mlir::Value gamma, mlir::Value beta,
+                                mlir::Value bias, mlir::Type outputType) {
+  auto inputType = mlir::dyn_cast<mlir::RankedTensorType>(input.getType());
+  auto skipType = mlir::dyn_cast<mlir::RankedTensorType>(skip.getType());
+  if (!inputType || !skipType || inputType.getRank() < 1 ||
+      outputType != inputType)
+    return false;
+  mlir::Type elemType = inputType.getElementType();
+  if (!elemType.isF16() && !elemType.isF32())
+    return false;
+  int64_t rank = inputType.getRank();
+  int64_t hidden = inputType.getDimSize(rank - 1);
+  if (mlir::ShapedType::isDynamic(hidden))
+    return false;
+  if (skipType != inputType) {
+    int64_t skipRank = skipType.getRank();
+    if (skipType.getElementType() != elemType || skipRank < 2 ||
+        skipRank > rank || skipType.getDimSize(skipRank - 1) != hidden)
+      return false;
+    int64_t rows = inputType.getDimSize(rank - 2);
+    int64_t skipRows = skipType.getDimSize(skipRank - 2);
+    if (!mlir::ShapedType::isDynamic(rows) &&
+        !mlir::ShapedType::isDynamic(skipRows) && rows != skipRows)
+      return false;
+    // An empty skip ([0, H] against [B, 0, H]) is left to the composed path.
+    if (inputType.hasStaticShape() && skipType.hasStaticShape() &&
+        (skipType.getNumElements() == 0 ||
+         inputType.getNumElements() % skipType.getNumElements() != 0))
+      return false;
+  }
+  auto isHiddenVector = [&](mlir::Value v) {
+    if (!v)
+      return true;
+    auto t = mlir::dyn_cast<mlir::RankedTensorType>(v.getType());
+    return t && t.hasStaticShape() && t.getElementType() == elemType &&
+           t.getNumElements() == hidden;
+  };
+  return isHiddenVector(gamma) && isHiddenVector(beta) && isHiddenVector(bias);
+}
+
+/// Emits hip.skip_layer_norm; result 1 is input_skip_bias_sum when
+/// \p withSum.
+static mlir::Operation *
+createSkipLayerNorm(mlir::PatternRewriter &rewriter, mlir::Location loc,
+                    mlir::Value context, mlir::Value input, mlir::Value skip,
+                    mlir::Value gamma, mlir::Value beta, mlir::Value bias,
+                    float epsilon, bool withSum) {
+  auto type = mlir::cast<mlir::RankedTensorType>(input.getType());
+  llvm::SmallVector<mlir::Value> operands = {context, input, skip, gamma};
+  if (beta)
+    operands.push_back(beta);
+  if (bias)
+    operands.push_back(bias);
+  operands.push_back(createEmptyTensor(rewriter, loc, type, input));
+  if (withSum)
+    operands.push_back(createEmptyTensor(rewriter, loc, type, input));
+
+  mlir::OperationState state(loc, "hip.skip_layer_norm");
+  state.addOperands(operands);
+  state.addTypes(llvm::SmallVector<mlir::Type>(withSum ? 2 : 1, type));
+  state.addAttribute("epsilon", rewriter.getF32FloatAttr(epsilon));
+  // [ctx, input, skip, gamma, beta?, bias?, outputs]
+  state.addAttribute(
+      "operand_segment_sizes",
+      rewriter.getDenseI32ArrayAttr(
+          {1, 1, 1, 1, beta ? 1 : 0, bias ? 1 : 0, withSum ? 2 : 1}));
+  return rewriter.create(state);
+}
+
+//===----------------------------------------------------------------------===//
+// onnx.Custom(SkipLayerNormalization) -> hip.skip_layer_norm
+//===----------------------------------------------------------------------===//
+
+/// com.microsoft.SkipLayerNormalization -> hip.skip_layer_norm.
 ///
 /// This is STANDARD (mean-subtracting) LayerNorm with a skip/residual add and
 /// bias, distinct from SkipSimplifiedLayerNormalization (which is RMS norm and
-/// maps to hip.skip_rms_norm). No fused hip op exists for the standard-LN skip
-/// variant, so we compose:
-///   biased = input + bias               (hip.add, only when bias is present)
-///   sum    = biased + skip              (hip.add)
+/// maps to hip.skip_rms_norm). When the operands fit hip.skip_layer_norm
+/// (see canUseSkipLayerNorm) the whole op is one kernel; otherwise we
+/// compose, in f32 for f16 / bf16 (hip.cast around it):
+///   sum    = input + skip               (hip.add)
+///   sum    = sum + bias                 (hip.add, only when bias is present)
 ///   output = LayerNorm(sum, gamma, beta, epsilon)   (hip.layer_norm)
 ///   output[3] (input_skip_bias_sum) = sum           (the pre-norm residual)
 ///
 /// MS spec (com.microsoft.SkipLayerNormalization):
 ///   inputs (3-5): input, skip, gamma, [beta], [bias-on-input].
-///                 The optional bias is added to input before the skip, and
-///                 that sum is input_skip_bias_sum. Whisper uses exactly 4
-///                 inputs (no bias), so the sum is input + skip. Stable
-///                 Diffusion's text encoder uses all 5.
+///                 ORT's CPU kernel computes (input + skip) + bias in fp32,
+///                 normalizes that fp32 sum, and rounds only the outputs.
+///                 Both paths here do the same. Whisper uses exactly 4
+///                 inputs (no bias); Stable Diffusion's text encoder uses
+///                 all 5.
 ///   outputs (1-4): output, [mean], [inv_std_var], [input_skip_bias_sum].
-///                  Whisper consumes output[0] and output[3]; mean/inv_std are
-///                  emitted as None and never materialized.
+///                  Whisper consumes output[0] and output[3]. mean and
+///                  inv_std_var are not produced: a graph that reads them
+///                  is left unconverted.
 ///
 /// We emit hip.* ops DIRECTLY (not onnx.*): the greedy driver applies these
 /// patterns with ExistingOps strictness, so a freshly-emitted onnx.* op would
@@ -791,45 +882,93 @@ SkipLayerNormToHip::matchAndRewrite(mlir::Operation *op,
   mlir::Value gamma = op->getOperand(2);
   // beta (output bias for the LayerNorm) is optional.
   mlir::Value beta = getOptionalOperand(op, 3);
-  // 5th input is an optional bias added to `input` BEFORE the skip add, so it
-  // also feeds input_skip_bias_sum. It broadcasts on the trailing axis.
+  // 5th input is an optional bias added after the skip; it also feeds
+  // input_skip_bias_sum. It broadcasts on the trailing axis.
   mlir::Value inputBias = getOptionalOperand(op, 4);
 
-  // Epsilon (default 1e-5 per MS spec).
-  llvm::APFloat epsValue(9.99999974E-6f);
+  // Epsilon (default 1e-12, kDefaultSkipLayerNormEpsilon in ORT's schema).
+  llvm::APFloat epsValue(1e-12f);
   if (auto a = op->getAttrOfType<mlir::FloatAttr>("epsilon"))
     epsValue = a.getValue();
 
   auto inputType = mlir::cast<mlir::RankedTensorType>(input.getType());
 
-  // === 1. sum = (input + bias) + skip. This is output[3]. ==================
-  // Dynamic extents live on `input`; the bias is a static trailing vector, so
-  // the empty tensor is sized from the input.
-  mlir::Value biasedInput = input;
-  if (inputBias) {
-    mlir::Value biasInit = createEmptyTensor(rewriter, loc, inputType, input);
-    biasedInput = mlir::hip::AddOp::create(rewriter, loc, inputType, context,
-                                           input, inputBias, biasInit)
-                      .getResult(0);
+  // Outputs are positional: [1] mean, [2] inv_std_var, [3] the sum.
+  unsigned numResults = op->getNumResults();
+  for (unsigned i = 1; i < std::min(numResults, 3u); ++i)
+    if (!op->getResult(i).use_empty())
+      return rewriter.notifyMatchFailure(
+          op, "mean / inv_std_var outputs are not supported");
+  bool withSum =
+      numResults > 3 && !mlir::isa<mlir::NoneType>(op->getResult(3).getType());
+
+  if (canUseSkipLayerNorm(input, skip, gamma, beta, inputBias,
+                          op->getResult(0).getType())) {
+    mlir::Operation *fused =
+        createSkipLayerNorm(rewriter, loc, context, input, skip, gamma, beta,
+                            inputBias, epsValue.convertToFloat(), withSum);
+    llvm::SmallVector<mlir::Value> replacements(numResults, mlir::Value{});
+    replacements[0] = fused->getResult(0);
+    if (withSum)
+      replacements[3] = fused->getResult(1);
+    rewriter.replaceOp(op, replacements);
+    return mlir::success();
   }
-  mlir::Value sumInit = createEmptyTensor(rewriter, loc, inputType, input);
-  mlir::Value sum = mlir::hip::AddOp::create(rewriter, loc, inputType, context,
-                                             biasedInput, skip, sumInit)
-                        .getResult(0);
+
+  // === 1. sum = (input + skip) + bias, in f32. ==============================
+  // As ORT's CPU kernel: a narrow type is widened to f32 for both adds and
+  // the norm, and only the outputs are rounded. Dynamic extents live on
+  // `input`; skip and bias broadcast to it, so the adds are sized from it.
+  mlir::Type elemType = inputType.getElementType();
+  bool widen = elemType.isF16() || elemType.isBF16();
+  int64_t narrowTo = elemType.isF16() ? /*FLOAT16=*/10 : /*BFLOAT16=*/16;
+  auto f32Like = [&](mlir::RankedTensorType type) {
+    return mlir::RankedTensorType::get(type.getShape(), rewriter.getF32Type());
+  };
+  auto toF32 = [&](mlir::Value v) {
+    auto type = mlir::cast<mlir::RankedTensorType>(v.getType());
+    return mlir::hip::CastOp::create(
+               rewriter, loc, context, v,
+               createEmptyTensor(rewriter, loc, f32Like(type), v),
+               rewriter.getI64IntegerAttr(/*FLOAT=*/1))
+        ->getResult(0);
+  };
+  mlir::RankedTensorType addType = widen ? f32Like(inputType) : inputType;
+  mlir::Value lhs = widen ? toF32(input) : input;
+  mlir::Value rhs = widen ? toF32(skip) : skip;
+  mlir::Value sum =
+      mlir::hip::AddOp::create(rewriter, loc, addType, context, lhs, rhs,
+                               createEmptyTensor(rewriter, loc, addType, input))
+          .getResult(0);
+  if (inputBias) {
+    mlir::Value bias = widen ? toF32(inputBias) : inputBias;
+    sum = mlir::hip::AddOp::create(
+              rewriter, loc, addType, context, sum, bias,
+              createEmptyTensor(rewriter, loc, addType, input))
+              .getResult(0);
+  }
+  auto toNarrow = [&](mlir::Value v, mlir::RankedTensorType type) {
+    return mlir::hip::CastOp::create(
+               rewriter, loc, context, v,
+               createEmptyTensor(rewriter, loc, type, input),
+               rewriter.getI64IntegerAttr(narrowTo))
+        ->getResult(0);
+  };
 
   // === 2. output = LayerNorm(sum, gamma, beta, epsilon) =====================
   auto outputType =
       mlir::cast<mlir::RankedTensorType>(op->getResult(0).getType());
-  mlir::Value outputInit = createEmptyTensor(rewriter, loc, outputType, input);
+  mlir::RankedTensorType normType = widen ? f32Like(outputType) : outputType;
+  mlir::Value outputInit = createEmptyTensor(rewriter, loc, normType, input);
 
   // hip.layer_norm uses AttrSizedOperandSegments: [ctx, input, scale, bias?,
   // outputs*]. Whisper requests only output[0], so a single output buffer.
   llvm::SmallVector<mlir::Value> operands;
   operands.push_back(context);
   operands.push_back(sum);
-  operands.push_back(gamma);
+  operands.push_back(widen ? toF32(gamma) : gamma);
   if (beta)
-    operands.push_back(beta);
+    operands.push_back(widen ? toF32(beta) : beta);
   operands.push_back(outputInit);
 
   llvm::SmallVector<int32_t> segmentSizes;
@@ -851,27 +990,337 @@ SkipLayerNormToHip::matchAndRewrite(mlir::Operation *op,
   mlir::OperationState state(loc, "hip.layer_norm");
   state.addOperands(operands);
   state.addAttributes(attrs);
-  state.addTypes(outputType);
+  state.addTypes(normType);
   state.addAttribute("operand_segment_sizes",
                      rewriter.getDenseI32ArrayAttr(segmentSizes));
   mlir::Operation *lnOp = rewriter.create(state);
   mlir::Value output = lnOp->getResult(0);
 
   // === 3. Map results: output[0] = LN output; output[1..2] (mean, inv_std)
-  //        are None and dropped; output[3] (input_skip_bias_sum) = sum. =====
+  //        are unused; output[3] (input_skip_bias_sum) = sum. ===============
+  llvm::SmallVector<mlir::Value> replacements(numResults, mlir::Value{});
+  replacements[0] = widen ? toNarrow(output, outputType) : output;
+  if (withSum)
+    replacements[3] = widen ? toNarrow(sum, inputType) : sum;
+  rewriter.replaceOp(op, replacements);
+  return mlir::success();
+}
+
+//===----------------------------------------------------------------------===//
+// onnx.Custom(EmbedLayerNormalization) -> gather + add + layer_norm
+//===----------------------------------------------------------------------===//
+
+/// com.microsoft.EmbedLayerNormalization -> hip.gather + hip.add +
+/// hip.layer_norm.
+///
+/// The contrib op looks up word, position, and optional segment rows, adds
+/// them, and applies standard LayerNorm. No fused hip op exists, so this
+/// composes the same ops SkipLayerNormalization already lowers to. hip ops are
+/// emitted directly: the greedy driver does not revisit a fresh onnx op.
+///
+///   word = Gather(word_embedding, input_ids, axis=0)
+///   pos  = Gather(position_embedding, position_ids or [0 .. S), axis=0)
+///   sum  = word + pos [+ Gather(segment_embedding, segment_ids)]
+///   Y    = LayerNorm(sum, gamma, beta, epsilon)
+///   mask_index[b] = number of ones in mask[b, :]   (0 when mask is absent)
+///   embedding_sum = sum                            (the pre-norm add)
+///
+/// epsilon defaults to 1e-12, the contrib-op default. The variance is reduced
+/// in f32 (stash_type 1), matching the other LayerNorm lowerings. A missing
+/// position-id input is the range `0 .. sequence-1`, which needs a static
+/// sequence length. mask_index matches the runtime count of ones, so a 0/1
+/// attention mask's row sum is that count.
+struct EmbedLayerNormToHip : public mlir::RewritePattern {
+  EmbedLayerNormToHip(mlir::MLIRContext *ctx)
+      : RewritePattern("onnx.Custom", /*benefit=*/1, ctx) {}
+
+  mlir::LogicalResult
+  matchAndRewrite(mlir::Operation *op,
+                  mlir::PatternRewriter &rewriter) const override;
+};
+
+/// True when both extents are equal, or either one is still dynamic.
+static bool dimsAgree(int64_t lhs, int64_t rhs) {
+  return mlir::ShapedType::isDynamic(lhs) || mlir::ShapedType::isDynamic(rhs) ||
+         lhs == rhs;
+}
+
+/// Gather rows of a `[rows, hidden]` table with rank-2 i32 indices.
+/// The result shape is the index shape with `hidden` appended.
+static mlir::FailureOr<mlir::Value>
+gatherEmbeddingRows(mlir::PatternRewriter &rewriter, mlir::Location loc,
+                    mlir::Value context, mlir::Value table, mlir::Value indices,
+                    mlir::Type elemType, int64_t hidden) {
+  auto idxType = mlir::dyn_cast<mlir::RankedTensorType>(indices.getType());
+  auto tableType = mlir::dyn_cast<mlir::RankedTensorType>(table.getType());
+  if (!idxType || idxType.getRank() != 2 ||
+      !idxType.getElementType().isInteger(32) || !tableType ||
+      tableType.getRank() != 2 || tableType.getElementType() != elemType ||
+      tableType.getDimSize(1) != hidden)
+    return mlir::failure();
+
+  llvm::SmallVector<int64_t> shape(idxType.getShape().begin(),
+                                   idxType.getShape().end());
+  shape.push_back(hidden);
+  auto resultType = mlir::RankedTensorType::get(shape, elemType);
+  llvm::SmallVector<mlir::Value> dynSizes;
+  for (int64_t dim : llvm::seq<int64_t>(0, idxType.getRank())) {
+    if (resultType.isDynamicDim(dim))
+      dynSizes.push_back(
+          mlir::tensor::DimOp::create(rewriter, loc, indices, dim));
+  }
+  mlir::Value init = mlir::tensor::EmptyOp::create(
+      rewriter, loc, resultType.getShape(), elemType, dynSizes);
+  return mlir::hip::GatherOp::create(rewriter, loc, context, table, indices,
+                                     init,
+                                     rewriter.getI64IntegerAttr(/*axis=*/0))
+      .getResult(0);
+}
+
+mlir::LogicalResult
+EmbedLayerNormToHip::matchAndRewrite(mlir::Operation *op,
+                                     mlir::PatternRewriter &rewriter) const {
+  auto funcNameAttr = op->getAttrOfType<mlir::StringAttr>("function_name");
+  if (!funcNameAttr || funcNameAttr.getValue() != "EmbedLayerNormalization")
+    return rewriter.notifyMatchFailure(
+        op, "not an EmbedLayerNormalization operation");
+
+  auto domainAttr = op->getAttrOfType<mlir::StringAttr>("domain_name");
+  if (!domainAttr || domainAttr.getValue() != "com.microsoft")
+    return rewriter.notifyMatchFailure(
+        op, "domain must be com.microsoft for EmbedLayerNormalization");
+
+  size_t numOps = op->getNumOperands();
   unsigned numResults = op->getNumResults();
-  llvm::SmallVector<mlir::Value> replacements;
-  replacements.push_back(output); // output[0]
-  for (unsigned i = 1; i < numResults; ++i) {
-    mlir::Type origType = op->getResult(i).getType();
-    if (mlir::isa<mlir::NoneType>(origType)) {
-      replacements.push_back(mlir::Value{}); // mean / inv_std -> None
-      continue;
+  if (numOps < 7 || numOps > 9 || numResults < 1 || numResults > 3)
+    return rewriter.notifyMatchFailure(
+        op, "EmbedLayerNormalization expects 7-9 operands and 1-3 results");
+
+  auto ctxOrFailure = getContextArg(op, rewriter);
+  if (mlir::failed(ctxOrFailure))
+    return rewriter.notifyMatchFailure(op, "missing context argument");
+  mlir::Value context = *ctxOrFailure;
+  mlir::Location loc = op->getLoc();
+
+  mlir::Value inputIds = getOptionalOperand(op, 0);
+  mlir::Value segmentIds = getOptionalOperand(op, 1);
+  mlir::Value wordEmbedding = getOptionalOperand(op, 2);
+  mlir::Value positionEmbedding = getOptionalOperand(op, 3);
+  mlir::Value segmentEmbedding = getOptionalOperand(op, 4);
+  mlir::Value gamma = getOptionalOperand(op, 5);
+  mlir::Value beta = getOptionalOperand(op, 6);
+  mlir::Value mask = getOptionalOperand(op, 7);
+  mlir::Value positionIds = getOptionalOperand(op, 8);
+  if (!inputIds || !wordEmbedding || !positionEmbedding || !gamma || !beta)
+    return rewriter.notifyMatchFailure(
+        op, "EmbedLayerNormalization is missing a required input");
+  if ((segmentIds && !segmentEmbedding) || (!segmentIds && segmentEmbedding))
+    return rewriter.notifyMatchFailure(
+        op, "segment ids and segment embedding must be provided together");
+
+  auto idType = mlir::dyn_cast<mlir::RankedTensorType>(inputIds.getType());
+  auto wordType =
+      mlir::dyn_cast<mlir::RankedTensorType>(wordEmbedding.getType());
+  auto outputType =
+      mlir::dyn_cast<mlir::RankedTensorType>(op->getResult(0).getType());
+  if (!idType || idType.getRank() != 2 ||
+      !idType.getElementType().isInteger(32) || !wordType ||
+      wordType.getRank() != 2 || !outputType || outputType.getRank() != 3)
+    return rewriter.notifyMatchFailure(
+        op, "EmbedLayerNormalization expects rank-2 ids and a rank-3 output");
+
+  mlir::Type elemType = wordType.getElementType();
+  if ((!elemType.isF16() && !elemType.isF32()) ||
+      outputType.getElementType() != elemType)
+    return rewriter.notifyMatchFailure(
+        op, "EmbedLayerNormalization supports only f16 and f32");
+  int64_t hidden = wordType.getDimSize(1);
+  if (mlir::ShapedType::isDynamic(hidden) ||
+      outputType.getDimSize(2) != hidden ||
+      !dimsAgree(outputType.getDimSize(0), idType.getDimSize(0)) ||
+      !dimsAgree(outputType.getDimSize(1), idType.getDimSize(1)))
+    return rewriter.notifyMatchFailure(
+        op, "EmbedLayerNormalization output shape does not match the ids");
+
+  auto checkVector = [&](mlir::Value v, mlir::StringRef name) {
+    auto t = mlir::dyn_cast<mlir::RankedTensorType>(v.getType());
+    if (!t || t.getRank() != 1 || t.getElementType() != elemType ||
+        (t.hasStaticShape() && t.getDimSize(0) != hidden)) {
+      return rewriter.notifyMatchFailure(
+          op, llvm::Twine(name) +
+                  " must be a hidden-sized vector of the embedding type");
     }
-    // The last real (non-None) result is input_skip_bias_sum.
-    replacements.push_back(sum);
+    return mlir::success();
+  };
+  if (mlir::failed(checkVector(gamma, "gamma")) ||
+      mlir::failed(checkVector(beta, "beta")))
+    return mlir::failure();
+
+  auto checkIds = [&](mlir::Value v, bool allowBroadcastBatch,
+                      mlir::StringRef name) {
+    if (!v)
+      return mlir::success();
+    auto t = mlir::dyn_cast<mlir::RankedTensorType>(v.getType());
+    if (!t || t.getRank() != 2 || !t.getElementType().isInteger(32) ||
+        !dimsAgree(t.getDimSize(1), idType.getDimSize(1)))
+      return rewriter.notifyMatchFailure(op, llvm::Twine(name) +
+                                                 " must be rank-2 i32");
+    int64_t batch = t.getDimSize(0);
+    bool batchOk = dimsAgree(batch, idType.getDimSize(0)) ||
+                   (allowBroadcastBatch && batch == 1);
+    if (!batchOk)
+      return rewriter.notifyMatchFailure(op, llvm::Twine(name) +
+                                                 " batch does not match");
+    return mlir::success();
+  };
+  if (mlir::failed(
+          checkIds(segmentIds, /*allowBroadcastBatch=*/false, "segment ids")) ||
+      mlir::failed(checkIds(mask, /*allowBroadcastBatch=*/false, "mask")) ||
+      mlir::failed(
+          checkIds(positionIds, /*allowBroadcastBatch=*/true, "position ids")))
+    return mlir::failure();
+
+  // Position ids default to 0 .. S-1, one shared row, when the sequence
+  // length is known. A dynamic sequence has no compile-time range.
+  if (!positionIds) {
+    if (idType.isDynamicDim(1))
+      return rewriter.notifyMatchFailure(
+          op, "position ids are required when the sequence length is dynamic");
+    int64_t seq = idType.getDimSize(1);
+    if (!llvm::isInt<32>(seq))
+      return rewriter.notifyMatchFailure(op, "sequence length exceeds i32");
+    auto iotaType =
+        mlir::RankedTensorType::get({1, seq}, rewriter.getI32Type());
+    llvm::SmallVector<int32_t> iota(static_cast<size_t>(seq));
+    for (int64_t i : llvm::seq<int64_t>(0, seq))
+      iota[static_cast<size_t>(i)] = static_cast<int32_t>(i);
+    positionIds = mlir::arith::ConstantOp::create(
+        rewriter, loc, iotaType,
+        mlir::DenseIntElementsAttr::get(iotaType, iota));
   }
 
+  auto wordOr = gatherEmbeddingRows(rewriter, loc, context, wordEmbedding,
+                                    inputIds, elemType, hidden);
+  if (mlir::failed(wordOr))
+    return rewriter.notifyMatchFailure(op, "word embedding gather is invalid");
+  auto posOr = gatherEmbeddingRows(rewriter, loc, context, positionEmbedding,
+                                   positionIds, elemType, hidden);
+  if (mlir::failed(posOr))
+    return rewriter.notifyMatchFailure(op,
+                                       "position embedding gather is invalid");
+
+  auto addRows = [&](mlir::Value lhs,
+                     mlir::Value rhs) -> mlir::FailureOr<mlir::Value> {
+    auto initOr =
+        createBroadcastEmptyTensor(rewriter, loc, outputType, {lhs, rhs});
+    if (mlir::failed(initOr))
+      return mlir::failure();
+    return mlir::hip::AddOp::create(rewriter, loc, outputType, context, lhs,
+                                    rhs, *initOr)
+        .getResult(0);
+  };
+  auto sumOr = addRows(*wordOr, *posOr);
+  if (mlir::failed(sumOr))
+    return rewriter.notifyMatchFailure(
+        op, "cannot add word and position embeddings");
+  mlir::Value sum = *sumOr;
+  if (segmentIds) {
+    auto segOr = gatherEmbeddingRows(rewriter, loc, context, segmentEmbedding,
+                                     segmentIds, elemType, hidden);
+    if (mlir::failed(segOr))
+      return rewriter.notifyMatchFailure(op,
+                                         "segment embedding gather is invalid");
+    auto withSeg = addRows(sum, *segOr);
+    if (mlir::failed(withSeg))
+      return rewriter.notifyMatchFailure(op,
+                                         "cannot add the segment embedding");
+    sum = *withSeg;
+  }
+
+  // Contrib default is 1e-12. stash_type 1 reduces the variance in f32.
+  float epsilon = 1.0e-12f;
+  if (auto epsAttr = op->getAttrOfType<mlir::FloatAttr>("epsilon"))
+    epsilon = epsAttr.getValue().convertToFloat();
+
+  mlir::Value outputInit = createEmptyTensor(rewriter, loc, outputType, sum);
+  llvm::SmallVector<mlir::Value> lnOperands = {context, sum, gamma, beta,
+                                               outputInit};
+  llvm::SmallVector<mlir::NamedAttribute> lnAttrs = {
+      rewriter.getNamedAttr("axis", rewriter.getI64IntegerAttr(-1)),
+      rewriter.getNamedAttr("epsilon", rewriter.getF32FloatAttr(epsilon)),
+      rewriter.getNamedAttr("stash_type", rewriter.getI64IntegerAttr(1))};
+  mlir::OperationState lnState(loc, "hip.layer_norm");
+  lnState.addOperands(lnOperands);
+  lnState.addAttributes(lnAttrs);
+  lnState.addTypes(outputType);
+  // [ctx, input, scale, bias, outputs]
+  lnState.addAttribute("operand_segment_sizes",
+                       rewriter.getDenseI32ArrayAttr({1, 1, 1, 1, 1}));
+  mlir::Value normalized = rewriter.create(lnState)->getResult(0);
+
+  mlir::Value maskIndex;
+  if (numResults > 1 &&
+      !mlir::isa<mlir::NoneType>(op->getResult(1).getType())) {
+    auto maskIndexType =
+        mlir::dyn_cast<mlir::RankedTensorType>(op->getResult(1).getType());
+    if (!maskIndexType || maskIndexType.getRank() != 1 ||
+        !maskIndexType.getElementType().isInteger(32) ||
+        !dimsAgree(maskIndexType.getDimSize(0), idType.getDimSize(0)))
+      return rewriter.notifyMatchFailure(
+          op, "mask_index must be a rank-1 i32 tensor of the batch extent");
+    if (mask) {
+      auto axesType = mlir::RankedTensorType::get({1}, rewriter.getI64Type());
+      mlir::Value axes = mlir::arith::ConstantOp::create(
+          rewriter, loc, axesType,
+          mlir::DenseIntElementsAttr::get(axesType,
+                                          llvm::ArrayRef<int64_t>{1}));
+      llvm::SmallVector<mlir::Value> dynSizes;
+      if (maskIndexType.isDynamicDim(0))
+        dynSizes.push_back(mlir::tensor::DimOp::create(rewriter, loc, mask, 0));
+      mlir::Value init = mlir::tensor::EmptyOp::create(
+          rewriter, loc, maskIndexType.getShape(),
+          maskIndexType.getElementType(), dynSizes);
+      maskIndex = mlir::hip::ReduceSumOp::create(
+                      rewriter, loc, context, mask, axes, init,
+                      rewriter.getI64IntegerAttr(/*keepdims=*/0),
+                      rewriter.getI64IntegerAttr(/*noop_with_empty_axes=*/0),
+                      getConstantReducedAxesAttr(rewriter, mask, axes,
+                                                 /*noopWithEmptyAxes=*/0))
+                      .getResult(0);
+    } else {
+      llvm::SmallVector<mlir::Value> dynSizes;
+      if (maskIndexType.isDynamicDim(0))
+        dynSizes.push_back(
+            mlir::tensor::DimOp::create(rewriter, loc, inputIds, 0));
+      mlir::Value empty = mlir::tensor::EmptyOp::create(
+          rewriter, loc, maskIndexType.getShape(),
+          maskIndexType.getElementType(), dynSizes);
+      mlir::Value zero = mlir::arith::ConstantIntOp::create(
+          rewriter, loc, rewriter.getI32Type(), 0);
+      maskIndex =
+          mlir::linalg::FillOp::create(rewriter, loc, mlir::ValueRange{zero},
+                                       mlir::ValueRange{empty})
+              .getResult(0);
+    }
+  }
+
+  mlir::Value embeddingSum;
+  if (numResults > 2 &&
+      !mlir::isa<mlir::NoneType>(op->getResult(2).getType())) {
+    auto sumType =
+        mlir::dyn_cast<mlir::RankedTensorType>(op->getResult(2).getType());
+    if (!sumType || sumType != outputType)
+      return rewriter.notifyMatchFailure(
+          op, "embedding_sum must match the normalized output type");
+    embeddingSum = sum;
+  }
+
+  llvm::SmallVector<mlir::Value> replacements;
+  replacements.push_back(normalized);
+  if (numResults > 1)
+    replacements.push_back(maskIndex);
+  if (numResults > 2)
+    replacements.push_back(embeddingSum);
   rewriter.replaceOp(op, replacements);
   return mlir::success();
 }
@@ -1304,14 +1753,117 @@ GroupNormToHip::matchAndRewrite(mlir::Operation *op,
   return mlir::success();
 }
 
+//===----------------------------------------------------------------------===//
+// onnx.GroupNormalization -> hip.group_norm (NCHW, no activation)
+//===----------------------------------------------------------------------===//
+
+/// ONNX GroupNormalization (schema 21):
+///   inputs:  X (N,C,D1,...,Dn), scale (C), bias (C)
+///   attrs:   num_groups (required), epsilon (default 1e-5), stash_type
+///   output:  same shape as X
+///
+///   y = scale * (x - mean) / sqrt(variance + epsilon) + bias
+///   mean/var are per (N, group) over the group's channels and D1..Dn.
+///
+/// Schema 18 took scale and bias per group, not per channel. A scale whose
+/// length is num_groups (or cannot be told apart from it) is that form and
+/// stays unconverted unless num_groups equals C, where both readings agree.
+/// hip.group_norm reduces in fp32 for fp16/bf16 and fp64 for f64, which
+/// meets or exceeds every stash_type.
+struct GroupNormalizationToHip : public mlir::RewritePattern {
+  GroupNormalizationToHip(mlir::MLIRContext *ctx)
+      : RewritePattern("onnx.GroupNormalization", /*benefit=*/1, ctx) {}
+
+  mlir::LogicalResult
+  matchAndRewrite(mlir::Operation *op,
+                  mlir::PatternRewriter &rewriter) const override;
+};
+
+mlir::LogicalResult GroupNormalizationToHip::matchAndRewrite(
+    mlir::Operation *op, mlir::PatternRewriter &rewriter) const {
+  if (op->getNumOperands() != 3 || op->getNumResults() != 1)
+    return rewriter.notifyMatchFailure(
+        op, "GroupNormalization expects 3 operands (X, scale, bias) and 1 "
+            "result");
+
+  auto groupsAttr = op->getAttrOfType<mlir::IntegerAttr>("num_groups");
+  if (!groupsAttr)
+    return rewriter.notifyMatchFailure(
+        op, "GroupNormalization requires num_groups");
+  int64_t groups = groupsAttr.getValue().getSExtValue();
+  if (groups <= 0)
+    return rewriter.notifyMatchFailure(
+        op, "GroupNormalization num_groups must be positive");
+
+  mlir::Value input = op->getOperand(0);
+  mlir::Value scale = op->getOperand(1);
+  mlir::Value bias = op->getOperand(2);
+  auto inputType = mlir::dyn_cast<mlir::RankedTensorType>(input.getType());
+  if (!inputType || inputType.getRank() < 3)
+    return rewriter.notifyMatchFailure(
+        op, "GroupNormalization requires ranked input of rank >= 3");
+
+  auto scaleType = mlir::dyn_cast<mlir::RankedTensorType>(scale.getType());
+  auto biasType = mlir::dyn_cast<mlir::RankedTensorType>(bias.getType());
+  if (!scaleType || scaleType.getRank() != 1 || !biasType ||
+      biasType.getRank() != 1 ||
+      scaleType.getElementType() != inputType.getElementType() ||
+      biasType.getElementType() != inputType.getElementType())
+    return rewriter.notifyMatchFailure(
+        op, "GroupNormalization scale and bias must be 1-D with X's element "
+            "type");
+
+  auto outputType =
+      mlir::dyn_cast<mlir::RankedTensorType>(op->getResult(0).getType());
+  if (!outputType || outputType.getElementType() != inputType.getElementType())
+    return rewriter.notifyMatchFailure(
+        op, "GroupNormalization requires a ranked result of X's element type");
+
+  // Per-channel affine (schema 21) is required: lengths must equal C. With a
+  // dynamic C nothing proves that, and the kernel would read past scale and
+  // bias when the runtime C is larger, so a dynamic C is rejected.
+  auto isChannelLength = [&](mlir::RankedTensorType type) {
+    if (type.isDynamicDim(0) || inputType.isDynamicDim(1))
+      return false;
+    return type.getDimSize(0) == inputType.getDimSize(1);
+  };
+  if (!isChannelLength(scaleType) || !isChannelLength(biasType))
+    return rewriter.notifyMatchFailure(
+        op, "GroupNormalization scale and bias must be per channel (schema "
+            "21); a per-group affine (schema 18) is not supported");
+  if (!inputType.isDynamicDim(1) && inputType.getDimSize(1) % groups != 0)
+    return rewriter.notifyMatchFailure(
+        op, "GroupNormalization channel extent is not divisible by num_groups");
+
+  auto ctxOrFailure = getContextArg(op, rewriter);
+  if (mlir::failed(ctxOrFailure))
+    return rewriter.notifyMatchFailure(op, "missing context argument");
+  mlir::Value context = *ctxOrFailure;
+
+  llvm::APFloat epsValue(1.0e-05f);
+  if (auto epsAttr = op->getAttrOfType<mlir::FloatAttr>("epsilon"))
+    epsValue = epsAttr.getValue();
+
+  mlir::Location loc = op->getLoc();
+  mlir::Value outputInit = createEmptyTensor(rewriter, loc, outputType, input);
+  auto hipOp = mlir::hip::GroupNormOp::create(
+      rewriter, loc, context, input, scale, bias, outputInit,
+      rewriter.getI64IntegerAttr(groups), rewriter.getI64IntegerAttr(0),
+      rewriter.getI64IntegerAttr(0),
+      rewriter.getF32FloatAttr(epsValue.convertToFloat()));
+  rewriter.replaceOp(op, hipOp->getResult(0));
+  return mlir::success();
+}
+
 } // namespace
 
 void populateNormConversionPatterns(RewritePatternSet &patterns,
                                     MLIRContext *ctx) {
   patterns.add<SimplifiedLayerNormToHip, RMSNormalizationToHip,
                BranchwiseRMSNormToHip, GatedRMSNormToHip, EngramGateToHip,
-               SkipSimplifiedLayerNormToHip, SkipLayerNormToHip, LayerNormToHip,
-               InstanceNormToHip, BatchNormToHip, GroupNormToHip>(ctx);
+               SkipSimplifiedLayerNormToHip, SkipLayerNormToHip,
+               EmbedLayerNormToHip, LayerNormToHip, InstanceNormToHip,
+               BatchNormToHip, GroupNormToHip, GroupNormalizationToHip>(ctx);
 }
 
 } // namespace hip

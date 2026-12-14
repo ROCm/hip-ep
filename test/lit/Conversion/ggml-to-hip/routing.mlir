@@ -1,0 +1,178 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// RUN: split-file %s %t
+// RUN: hip-mlir-opt %t/route.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=ROUTE
+// RUN: hip-mlir-opt %t/scale-clamp.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=SCALE-CLAMP
+// RUN: hip-mlir-opt %t/top-k.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=TOP-K
+// RUN: hip-mlir-opt %t/sub.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=SUB
+// RUN: hip-mlir-opt %t/gate.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=GATE
+// RUN: not hip-mlir-opt %t/partial-repeat.mlir --hip-add-context-arg --convert-ggml-to-hip 2>&1 | FileCheck %s --check-prefix=PARTIAL-REPEAT
+// RUN: not hip-mlir-opt %t/masked.mlir --hip-add-context-arg --convert-ggml-to-hip 2>&1 | FileCheck %s --check-prefix=MASKED
+
+// A mixture of experts' routing, as llama.cpp builds it: the router's
+// probabilities, the indices of the two largest (a descending sort's prefix),
+// their probabilities (each token's from its own row), and those divided by
+// their sum. The sort is only read for its prefix: hip.top_k selects the two
+// directly (largest first by default) instead of sorting all eight.
+
+// ROUTE-LABEL: func.func @route(
+// ROUTE: hip.miopen.softmax
+// ROUTE: %[[TOP:.*]]:2 = hip.top_k
+// ROUTE-SAME: {axis = 3 : i64} : tensor<1x1x4x2xf32>, tensor<1x1x4x2xi64>
+// ROUTE: hip.cast
+// ROUTE-SAME: ins(%[[TOP]]#1
+// ROUTE-NOT: tensor.extract_slice
+// ROUTE: hip.gather_elements
+// ROUTE: hip.reduce_sum
+// ROUTE: hip.div
+// ROUTE-NOT: ggml.
+
+//--- route.mlir
+func.func @route(%logits: tensor<1x1x4x8xf32>) -> tensor<1x1x4x2xf32> {
+  %probs = "ggml.soft_max"(%logits) <{
+    operandSegmentSizes = array<i32: 1, 0, 0>,
+    scale = 1.0 : f32, max_bias = 0.0 : f32
+  }> {
+    ggml.contiguous = true, ggml.nb = [4, 32, 128, 128], ggml.ne = [8, 4, 1, 1]
+  } : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x8xf32>
+  %sorted = "ggml.argsort"(%probs) <{order = #ggml.sort_order<descending>}> {
+    ggml.contiguous = true, ggml.nb = [4, 32, 128, 128], ggml.ne = [8, 4, 1, 1]
+  } : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x8xi32>
+  %selected = "ggml.view"(%sorted) <{
+    byte_offset = 0 : i64, byte_strides = [4, 32, 128, 128]
+  }> {
+    ggml.contiguous = false, ggml.nb = [4, 32, 128, 128], ggml.ne = [2, 4, 1, 1]
+  } : (tensor<1x1x4x8xi32>) -> tensor<1x1x4x2xi32>
+  %planes = "ggml.reshape"(%probs) {
+    ggml.contiguous = true, ggml.nb = [4, 4, 32, 128], ggml.ne = [1, 8, 4, 1]
+  } : (tensor<1x1x4x8xf32>) -> tensor<1x4x8x1xf32>
+  %weights = "ggml.get_rows"(%planes, %selected) {
+    ggml.contiguous = true, ggml.nb = [4, 4, 8, 32], ggml.ne = [1, 2, 4, 1]
+  } : (tensor<1x4x8x1xf32>, tensor<1x1x4x2xi32>) -> tensor<1x4x2x1xf32>
+  %rows = "ggml.reshape"(%weights) {
+    ggml.contiguous = true, ggml.nb = [4, 8, 32, 32], ggml.ne = [2, 4, 1, 1]
+  } : (tensor<1x4x2x1xf32>) -> tensor<1x1x4x2xf32>
+  %sum = "ggml.sum_rows"(%rows) {
+    ggml.contiguous = true, ggml.nb = [4, 4, 16, 16], ggml.ne = [1, 4, 1, 1]
+  } : (tensor<1x1x4x2xf32>) -> tensor<1x1x4x1xf32>
+  %normalized = "ggml.div"(%rows, %sum) {
+    ggml.contiguous = true, ggml.nb = [4, 8, 32, 32], ggml.ne = [2, 4, 1, 1]
+  } : (tensor<1x1x4x2xf32>, tensor<1x1x4x1xf32>) -> tensor<1x1x4x2xf32>
+  return %normalized : tensor<1x1x4x2xf32>
+}
+
+// A bound of infinity is no bound: only the finite one is applied. A scale
+// of one adds no product.
+
+// SCALE-CLAMP-LABEL: func.func @scale_clamp(
+// SCALE-CLAMP: hip.max
+// SCALE-CLAMP-NOT: hip.min
+// SCALE-CLAMP: hip.mul
+// SCALE-CLAMP: hip.add
+// SCALE-CLAMP-NOT: ggml.
+
+//--- scale-clamp.mlir
+func.func @scale_clamp(%input: tensor<1x1x4x2xf32>) -> tensor<1x1x4x2xf32> {
+  %floor = "ggml.clamp"(%input) <{
+    minimum = 6.103515625e-05 : f32, maximum = 0x7F800000 : f32
+  }> {
+    ggml.contiguous = true, ggml.nb = [4, 8, 32, 32], ggml.ne = [2, 4, 1, 1]
+  } : (tensor<1x1x4x2xf32>) -> tensor<1x1x4x2xf32>
+  %scaled = "ggml.scale"(%floor) <{scale = 2.5 : f32, bias = 1.0 : f32}> {
+    ggml.contiguous = true, ggml.nb = [4, 8, 32, 32], ggml.ne = [2, 4, 1, 1]
+  } : (tensor<1x1x4x2xf32>) -> tensor<1x1x4x2xf32>
+  return %scaled : tensor<1x1x4x2xf32>
+}
+
+// GGML's top-k returns its indices in no order; hip.top_k orders them, which
+// is one of the orders GGML allows.
+
+// TOP-K-LABEL: func.func @top_k(
+// TOP-K: %[[TOP:.*]]:2 = hip.top_k
+// TOP-K-SAME: {axis = 3 : i64}
+// TOP-K: hip.cast
+// TOP-K-SAME: ins(%[[TOP]]#1
+// TOP-K-NOT: ggml.
+
+//--- top-k.mlir
+func.func @top_k(%input: tensor<1x1x4x8xf32>) -> tensor<1x1x4x3xi32> {
+  %top = "ggml.top_k"(%input) {
+    ggml.contiguous = true, ggml.nb = [4, 12, 48, 48], ggml.ne = [3, 4, 1, 1]
+  } : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x3xi32>
+  return %top : tensor<1x1x4x3xi32>
+}
+
+// SUB-LABEL: func.func @sub(
+// SUB: hip.sub
+// SUB-NOT: ggml.
+
+//--- sub.mlir
+func.func @sub(%lhs: tensor<1x1x4x8xf32>, %rhs: tensor<1x1x1x8xf32>)
+    -> tensor<1x1x4x8xf32> {
+  %difference = "ggml.sub"(%lhs, %rhs) {
+    ggml.contiguous = true, ggml.nb = [4, 32, 128, 128], ggml.ne = [8, 4, 1, 1]
+  } : (tensor<1x1x4x8xf32>, tensor<1x1x1x8xf32>) -> tensor<1x1x4x8xf32>
+  return %difference : tensor<1x1x4x8xf32>
+}
+
+// An attention softmax with a mask is not lowered; such a split is left to
+// ggml-hip.
+
+// MASKED: failed to legalize operation 'ggml.soft_max'
+
+//--- masked.mlir
+func.func @masked(%scores: tensor<1x1x4x8xf32>, %mask: tensor<1x1x4x8xf16>)
+    -> tensor<1x1x4x8xf32> {
+  %probs = "ggml.soft_max"(%scores, %mask) <{
+    operandSegmentSizes = array<i32: 1, 1, 0>,
+    scale = 0.125 : f32, max_bias = 0.0 : f32
+  }> {
+    ggml.contiguous = true, ggml.nb = [4, 32, 128, 128], ggml.ne = [8, 4, 1, 1]
+  } : (tensor<1x1x4x8xf32>, tensor<1x1x4x8xf16>) -> tensor<1x1x4x8xf32>
+  return %probs : tensor<1x1x4x8xf32>
+}
+
+// A router's gate is a dense f32 weight, and some models keep theirs in f16:
+// hip.matmul against its rows, an f16 weight widened to f32 first.
+
+// GATE-LABEL: func.func @gate(
+// GATE: hip.matmul
+// GATE-SAME: transB = 1
+// GATE: hip.cast
+// GATE: hip.matmul
+// GATE-NOT: ggml.
+
+//--- gate.mlir
+func.func @gate(%x: tensor<1x1x4x16xf32>, %w32: tensor<1x1x8x16xf32>,
+                %w16: tensor<1x1x8x16xf16>)
+    -> (tensor<1x1x4x8xf32>, tensor<1x1x4x8xf32>) {
+  %a = "ggml.mul_mat"(%w32, %x) <{
+    precision = #ggml.compute_precision<default>, hint = 0 : i64
+  }> {
+    ggml.contiguous = true, ggml.nb = [4, 32, 128, 128], ggml.ne = [8, 4, 1, 1]
+  } : (tensor<1x1x8x16xf32>, tensor<1x1x4x16xf32>) -> tensor<1x1x4x8xf32>
+  %b = "ggml.mul_mat"(%w16, %x) <{
+    precision = #ggml.compute_precision<default>, hint = 0 : i64
+  }> {
+    ggml.contiguous = true, ggml.nb = [4, 32, 128, 128], ggml.ne = [8, 4, 1, 1]
+  } : (tensor<1x1x8x16xf16>, tensor<1x1x4x16xf32>) -> tensor<1x1x4x8xf32>
+  return %a, %b : tensor<1x1x4x8xf32>, tensor<1x1x4x8xf32>
+}
+
+// GGML repeats a weight's matrices along one batch dimension and pairs them
+// along the other; hip.matmul pairs them one to one or repeats one matrix,
+// so such a product is left to ggml-hip.
+
+// PARTIAL-REPEAT: cannot lower GGML repeated matrix batch dimension 1
+
+//--- partial-repeat.mlir
+func.func @partial_repeat(%x: tensor<3x4x1x16xf32>, %w: tensor<3x1x8x16xf32>)
+    -> tensor<3x4x1x8xf32> {
+  %y = "ggml.mul_mat"(%w, %x) <{
+    precision = #ggml.compute_precision<default>, hint = 0 : i64
+  }> {
+    ggml.contiguous = true, ggml.nb = [4, 32, 32, 128], ggml.ne = [8, 1, 4, 3]
+  } : (tensor<3x1x8x16xf32>, tensor<3x4x1x16xf32>) -> tensor<3x4x1x8xf32>
+  return %y : tensor<3x4x1x8xf32>
+}

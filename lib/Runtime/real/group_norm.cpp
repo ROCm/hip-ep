@@ -48,7 +48,7 @@ HIPDNN_EP_RT_EXPORT int wrap_group_norm(RuntimeState *state, void *input,
       state);
 
   if (!state || !input || !scale || !bias || !output) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_group_norm: null required arg\n");
+    fprintf(stderr, "error: [REAL] wrap_group_norm: null required arg\n");
     return -1;
   }
   if (n <= 0 || c <= 0 || spatial <= 0) {
@@ -60,17 +60,19 @@ HIPDNN_EP_RT_EXPORT int wrap_group_norm(RuntimeState *state, void *input,
   if (groups <= 0 || c % groups != 0 ||
       (channels_last != 0 && channels_last != 1) ||
       (activation != 0 && activation != 1)) {
-    fprintf(stderr,
-            "[REAL] wrap_group_norm: invalid groups=%lld channels_last=%lld "
-            "activation=%lld c=%lld\n",
-            (long long)groups, (long long)channels_last, (long long)activation,
-            (long long)c);
+    fprintf(
+        stderr,
+        "error: [REAL] wrap_group_norm: invalid groups=%lld channels_last=%lld "
+        "activation=%lld c=%lld\n",
+        (long long)groups, (long long)channels_last, (long long)activation,
+        (long long)c);
     return -1;
   }
 
   int hip_dtype = hipdnn_ep_to_hip_dtype_group_norm(data_type);
   if (hip_dtype < 0) {
-    fprintf(stderr, "[REAL] wrap_group_norm: unsupported data_type=%lld\n",
+    fprintf(stderr,
+            "error: [REAL] wrap_group_norm: unsupported data_type=%lld\n",
             (long long)data_type);
     return -1;
   }
@@ -83,7 +85,19 @@ HIPDNN_EP_RT_EXPORT int wrap_group_norm(RuntimeState *state, void *input,
       (long long)channels_last, (long long)activation, (long long)data_type,
       (double)epsilon);
 
+  // A failed workspace grow is not fatal: the kernel falls back to its
+  // one-block-per-group path.
+  void *workspace = nullptr;
+  size_t workspace_bytes = hip_group_norm_workspace_bytes(
+      n, c, spatial, groups, static_cast<int>(channels_last), hip_dtype);
+  if (workspace_bytes > 0 &&
+      hipdnn_ep_state_ensure_workspace(state, workspace_bytes) == 0)
+    workspace = hipdnn_ep_state_get_workspace(state);
+  else
+    workspace_bytes = 0;
+
   return hip_group_norm(stream, input, scale, bias, output, n, c, spatial,
                         groups, static_cast<int>(channels_last),
-                        static_cast<int>(activation), epsilon, hip_dtype);
+                        static_cast<int>(activation), epsilon, workspace,
+                        workspace_bytes, hip_dtype);
 }

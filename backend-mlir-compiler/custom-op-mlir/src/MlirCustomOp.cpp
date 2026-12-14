@@ -16,7 +16,7 @@
 
 // Component headers
 #include "InferenceState.h"
-#include "hip/Compiler/RocMlirArtifactTarget.h"
+#include "hip/Compiler/RocMlir/RocMlirArtifactTarget.h"
 #include "hip/env.h" // shared cross-platform env reader (single Win32 call)
 #include "hip/init_config_abi.h"
 #include "hip/native_artifacts.h"
@@ -33,6 +33,7 @@ extern "C" void hipdnn_ep_set_current_stream(void *stream);
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 // Environment parameters (global scope, before namespace)
@@ -296,13 +297,19 @@ customop::ArtifactKind determine_artifact_kind(const std::string &format_str) {
 }
 
 // The cache / EPContext identity is derived from the graph only, so a cached
-// artifact is reused regardless of GPU or HIPDNN_EP_ROCMLIR. One that embeds
+// artifact is reused regardless of GPU or the rocMLIR switch. One that embeds
 // rocMLIR code objects for another chip would load and then fail at the first
-// dispatch, and one built with the opposite HIPDNN_EP_ROCMLIR or
-// HIPDNN_EP_ROCMLIR_AUTOTUNE setting silently ignores the switch. Refuse all of
-// them instead of running a stale artifact.
-void check_rocmlir_arch(const std::string &recorded) {
-  const std::string current = hip::compiler::rocMlirArtifactTarget();
+// dispatch, and one built with the opposite rocmlir / HIPDNN_EP_ROCMLIR or
+// rocmlir_autotune / HIPDNN_EP_ROCMLIR_AUTOTUNE setting silently ignores the
+// switch. Refuse all of them instead of running a stale artifact. The current
+// target is resolved from this session's provider options, as the level-1
+// pass did when it recorded the artifact's.
+void check_rocmlir_arch(const morphizen::PassContext &context,
+                        const std::string &recorded) {
+  const std::string current = hip::compiler::rocMlirArtifactTarget(
+      hip::compiler::resolveRocMlirSettings(
+          context.get_provider_option(hip::compiler::kRocMlirOption),
+          context.get_provider_option(hip::compiler::kRocMlirAutotuneOption)));
   if (recorded == current)
     return;
   auto describe = [](const std::string &arch) {
@@ -310,8 +317,10 @@ void check_rocmlir_arch(const std::string &recorded) {
   };
   LOG(FATAL) << "Cached MLIR artifact was compiled with " << describe(recorded)
              << ", but this session requests " << describe(current)
-             << " (HIPDNN_EP_ROCMLIR / HIPDNN_EP_ROCMLIR_AUTOTUNE / ROCK_ARCH "
-                "/ active GPU). Delete the model cache or EPContext model and "
+             << " (provider options rocmlir / rocmlir_autotune, "
+                "HIPDNN_EP_ROCMLIR / HIPDNN_EP_ROCMLIR_AUTOTUNE / "
+                "HIPDNN_EP_ROCMLIR_SPLITK / ROCK_ARCH / active "
+                "GPU). Delete the model cache or EPContext model and "
                 "recompile.";
 }
 } // anonymous namespace
@@ -683,7 +692,7 @@ MlirCustomOp::MlirCustomOp(
 
   // Parse metadata from JSON
   metadata_ = parse_metadata_from_metadef(context, meta_def);
-  check_rocmlir_arch(metadata_.rocmlir_arch());
+  check_rocmlir_arch(*context, metadata_.rocmlir_arch());
   // Precompute index mappings (compiler order -> ORT kernel context order)
   input_index_map_ = build_input_index_map(*meta_def);
   output_index_map_ = build_output_index_map(metadata_.outputs(), *meta_def);
@@ -804,7 +813,11 @@ void MlirCustomOp::compute_with_output_allocator(
   inference_state_->set_output_allocator(nullptr);
 
   if (ret != 0) {
-    LOG(ERROR) << "inference_compute (allocator) failed with code: " << ret;
+    // Do not copy or publish outputs after a runtime admission/kernel failure.
+    // The EP Compute callback converts this exception to an OrtStatus.
+    throw std::runtime_error(
+        "inference_compute (allocator) failed with code: " +
+        std::to_string(ret));
   }
 
   // Output-completeness guard. Every declared output must be produced in-graph
@@ -869,9 +882,8 @@ void MlirCustomOp::Compute(const OrtApi *api, OrtKernelContext *context) const {
   // leaving it on the fast path costs ~1 ns.
   inference_state_->begin_compute();
 #ifdef HIPDNN_EP_LINK_HIP_HOST
-  // The model artifact and the provider each own a native TLS shim. Publish
-  // the artifact's session stream into the provider copy as well so external
-  // device APIs invoked between Compute calls enqueue after this forward.
+  // The model artifact and provider each own a native TLS shim. Publish the
+  // artifact's session stream into the provider copy for external device APIs.
   hipdnn_ep_set_current_stream(inference_state_->get_stream_raw());
 #endif
 

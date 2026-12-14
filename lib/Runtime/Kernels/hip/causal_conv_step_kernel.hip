@@ -879,13 +879,8 @@ __global__ void causal_conv_state_window_kernel(
     const T* __restrict__ input,
     const T* __restrict__ past_state_last,
     T* __restrict__ present_state,
-    int batch_size,
-    int channels,
-    int seq_len,
-    int state_len,
-    int state_window,
-    bool channels_last,
-    bool state_channels_last) {
+    int batch_size, int channels, int seq_len, int state_len,
+    int state_window, bool channels_last, bool state_channels_last) {
     const int planes = batch_size * channels;
     const int64_t total =
         static_cast<int64_t>(state_window) * planes * state_len;
@@ -932,16 +927,9 @@ __global__ void causal_conv_state_window_kernel(
 
 template <typename T>
 hipError_t launch_state_window(
-    hipStream_t stream,
-    const T* input,
-    const T* past_state_last,
-    T* present_state,
-    int batch_size,
-    int channels,
-    int seq_len,
-    int state_len,
-    int state_window,
-    bool channels_last,
+    hipStream_t stream, const T* input, const T* past_state_last,
+    T* present_state, int batch_size, int channels, int seq_len,
+    int state_len, int state_window, bool channels_last,
     bool state_channels_last) {
     if (state_len == 0)
         return hipSuccess;
@@ -1049,18 +1037,10 @@ extern "C" int hip_causal_conv_step_decode(
 }
 
 extern "C" int hip_causal_conv_state_window(
-    void* stream,
-    const void* input,
-    const void* past_state_last,
-    void* present_state,
-    int64_t batch_size,
-    int64_t channels,
-    int64_t seq_len,
-    int64_t kernel_size,
-    int64_t state_window,
-    int64_t element_size_bytes,
-    int64_t channels_last,
-    int64_t dilation,
+    void* stream, const void* input, const void* past_state_last,
+    void* present_state, int64_t batch_size, int64_t channels,
+    int64_t seq_len, int64_t kernel_size, int64_t state_window,
+    int64_t element_size_bytes, int64_t channels_last, int64_t dilation,
     int64_t state_channels_last) {
     if (!input || !present_state || batch_size <= 0 || channels <= 0 ||
         seq_len <= 0 || kernel_size < 1 || state_window <= 0 ||

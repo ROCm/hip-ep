@@ -51,12 +51,13 @@ int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
   (void)stash_type;
 
   if (!state || !input || !scale || !output) {
-    fprintf(stderr, "Invalid arguments to wrap_rms_norm\n");
+    fprintf(stderr, "error: Invalid arguments to wrap_rms_norm\n");
     return -1;
   }
   if (scale_num_elements <= 0 || norm_num_elements <= 0) {
     fprintf(stderr,
-            "wrap_rms_norm: scale_num_elements=%lld norm_num_elements=%lld\n",
+            "error: wrap_rms_norm: scale_num_elements=%lld "
+            "norm_num_elements=%lld\n",
             (long long)scale_num_elements, (long long)norm_num_elements);
     return -1;
   }
@@ -69,7 +70,8 @@ int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
   // wrong gains.
   if (scale_num_elements % norm_num_elements != 0) {
     fprintf(stderr,
-            "wrap_rms_norm: scale_num_elements=%lld is not a multiple of the "
+            "error: wrap_rms_norm: scale_num_elements=%lld is not a multiple "
+            "of the "
             "normalized width %lld; a scale that broadcasts along the reduced "
             "axes is unsupported\n",
             (long long)scale_num_elements, (long long)norm_num_elements);
@@ -81,11 +83,12 @@ int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
   // with the check above this also implies |X| is a multiple of the
   // normalized width, so the integer row split below does not truncate.
   if (input_num_elements % scale_num_elements != 0) {
-    fprintf(stderr,
-            "wrap_rms_norm: input_num_elements=%lld is not a multiple of "
-            "scale_num_elements=%lld; Scale is not unidirectional-"
-            "broadcastable onto X under row-tiled packing\n",
-            (long long)input_num_elements, (long long)scale_num_elements);
+    fprintf(
+        stderr,
+        "error: wrap_rms_norm: input_num_elements=%lld is not a multiple of "
+        "scale_num_elements=%lld; Scale is not unidirectional-"
+        "broadcastable onto X under row-tiled packing\n",
+        (long long)input_num_elements, (long long)scale_num_elements);
     return -1;
   }
 
@@ -96,7 +99,7 @@ int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
     hip_dtype = HIP_DTYPE_FLOAT32;
   else {
     fprintf(stderr,
-            "wrap_rms_norm: unsupported element_size %lld "
+            "error: wrap_rms_norm: unsupported element_size %lld "
             "(supported: 2=fp16, 4=fp32)\n",
             (long long)element_size_bytes);
     return -1;
@@ -135,14 +138,15 @@ int wrap_gated_rms_norm(RuntimeState *state, void *input, void *scale,
       state);
 
   if (!state || !input || !scale || !gate || !output) {
-    fprintf(stderr, "Invalid arguments to wrap_gated_rms_norm\n");
+    fprintf(stderr, "error: Invalid arguments to wrap_gated_rms_norm\n");
     return -1;
   }
   if (norm_size <= 0 || input_num_elements % norm_size != 0) {
-    fprintf(stderr,
-            "wrap_gated_rms_norm: input_num_elements=%lld is not a multiple "
-            "of norm_size=%lld\n",
-            (long long)input_num_elements, (long long)norm_size);
+    fprintf(
+        stderr,
+        "error: wrap_gated_rms_norm: input_num_elements=%lld is not a multiple "
+        "of norm_size=%lld\n",
+        (long long)input_num_elements, (long long)norm_size);
     return -1;
   }
 
@@ -153,7 +157,7 @@ int wrap_gated_rms_norm(RuntimeState *state, void *input, void *scale,
     hip_dtype = HIP_DTYPE_FLOAT32;
   } else {
     fprintf(stderr,
-            "wrap_gated_rms_norm: unsupported element_size %lld "
+            "error: wrap_gated_rms_norm: unsupported element_size %lld "
             "(supported: 2=fp16, 4=fp32)\n",
             (long long)element_size_bytes);
     return -1;
@@ -190,13 +194,14 @@ int wrap_engram_gate(RuntimeState *state, void *key, void *query, void *value,
 
   if (!state || !key || !query || !value || !key_scale || !query_scale ||
       !output || (normed && !conv_scale)) {
-    fprintf(stderr, "Invalid arguments to wrap_engram_gate\n");
+    fprintf(stderr, "error: Invalid arguments to wrap_engram_gate\n");
     return -1;
   }
   if (hc <= 0 || hidden <= 0 || key_num_elements % (hc * hidden) != 0) {
-    fprintf(stderr,
-            "wrap_engram_gate: key_num_elements=%lld hc=%lld hidden=%lld\n",
-            (long long)key_num_elements, (long long)hc, (long long)hidden);
+    fprintf(
+        stderr,
+        "error: wrap_engram_gate: key_num_elements=%lld hc=%lld hidden=%lld\n",
+        (long long)key_num_elements, (long long)hc, (long long)hidden);
     return -1;
   }
 
@@ -207,7 +212,7 @@ int wrap_engram_gate(RuntimeState *state, void *key, void *query, void *value,
     hip_dtype = HIP_DTYPE_FLOAT32;
   } else {
     fprintf(stderr,
-            "wrap_engram_gate: unsupported element_size %lld "
+            "error: wrap_engram_gate: unsupported element_size %lld "
             "(supported: 2=fp16, 4=fp32)\n",
             (long long)element_size_bytes);
     return -1;
@@ -225,13 +230,11 @@ int wrap_engram_gate(RuntimeState *state, void *key, void *query, void *value,
                          rows, hc, hidden, epsilon, hip_dtype);
 }
 
-int wrap_hyper_connection_pre_mix(RuntimeState *state, void *streams,
-                                  void *pre_mix, void *output,
-                                  int64_t stream_num_elements, int64_t branches,
-                                  int64_t hidden, int64_t feature_gate,
-                                  int64_t gate_sigmoid,
-                                  int64_t element_size_bytes,
-                                  float reduction_scale) {
+int wrap_hyper_connection_pre_mix(
+    RuntimeState *state, void *streams, void *pre_mix, void *output,
+    int64_t stream_num_elements, int64_t branches, int64_t hidden,
+    int64_t feature_gate, int64_t gate_sigmoid, int64_t element_size_bytes,
+    float reduction_scale, void *a_quant, void *a_scale) {
   OP_PROFILE(
       "hyper_connection",
       [&] {
@@ -242,14 +245,15 @@ int wrap_hyper_connection_pre_mix(RuntimeState *state, void *streams,
       },
       state);
   if (!state || !streams || !pre_mix || !output) {
-    fprintf(stderr, "Invalid arguments to wrap_hyper_connection_pre_mix\n");
+    fprintf(stderr,
+            "error: Invalid arguments to wrap_hyper_connection_pre_mix\n");
     return -1;
   }
   int64_t span = branches * hidden;
   if (branches <= 0 || hidden <= 0 || span <= 0 ||
       stream_num_elements % span != 0) {
     fprintf(stderr,
-            "wrap_hyper_connection_pre_mix: elements=%lld branches=%lld "
+            "error: wrap_hyper_connection_pre_mix: elements=%lld branches=%lld "
             "hidden=%lld\n",
             (long long)stream_num_elements, (long long)branches,
             (long long)hidden);
@@ -261,17 +265,24 @@ int wrap_hyper_connection_pre_mix(RuntimeState *state, void *streams,
   } else if (element_size_bytes == 4) {
     hip_dtype = HIP_DTYPE_FLOAT32;
   } else {
-    fprintf(stderr,
-            "wrap_hyper_connection_pre_mix: unsupported element_size %lld "
-            "(supported: 2=fp16, 4=fp32)\n",
-            (long long)element_size_bytes);
+    fprintf(
+        stderr,
+        "error: wrap_hyper_connection_pre_mix: unsupported element_size %lld "
+        "(supported: 2=fp16, 4=fp32)\n",
+        (long long)element_size_bytes);
     return -1;
   }
+  const int64_t rows = stream_num_elements / span;
+  if (a_quant && a_scale && hip_dtype == HIP_DTYPE_FLOAT16 &&
+      hip_norm_quant_supported(rows, hidden, 32))
+    return hip_hyper_connection_pre_mix_quant(
+        hipdnn_ep_state_get_stream(state), streams, pre_mix, output, rows,
+        branches, hidden, static_cast<int>(feature_gate),
+        static_cast<int>(gate_sigmoid), reduction_scale, a_quant, a_scale);
   return hip_hyper_connection_pre_mix(
-      hipdnn_ep_state_get_stream(state), streams, pre_mix, output,
-      stream_num_elements / span, branches, hidden,
-      static_cast<int>(feature_gate), static_cast<int>(gate_sigmoid),
-      reduction_scale, hip_dtype);
+      hipdnn_ep_state_get_stream(state), streams, pre_mix, output, rows,
+      branches, hidden, static_cast<int>(feature_gate),
+      static_cast<int>(gate_sigmoid), reduction_scale, hip_dtype);
 }
 
 int wrap_hyper_connection_post_mix(RuntimeState *state, void *streams,
@@ -291,17 +302,18 @@ int wrap_hyper_connection_post_mix(RuntimeState *state, void *streams,
       },
       state);
   if (!state || !streams || !block_output || !post_mix || !output) {
-    fprintf(stderr, "Invalid arguments to wrap_hyper_connection_post_mix\n");
+    fprintf(stderr,
+            "error: Invalid arguments to wrap_hyper_connection_post_mix\n");
     return -1;
   }
   int64_t span = branches * hidden;
   if (branches <= 0 || hidden <= 0 || span <= 0 ||
       stream_num_elements % span != 0) {
-    fprintf(stderr,
-            "wrap_hyper_connection_post_mix: elements=%lld branches=%lld "
-            "hidden=%lld\n",
-            (long long)stream_num_elements, (long long)branches,
-            (long long)hidden);
+    fprintf(
+        stderr,
+        "error: wrap_hyper_connection_post_mix: elements=%lld branches=%lld "
+        "hidden=%lld\n",
+        (long long)stream_num_elements, (long long)branches, (long long)hidden);
     return -1;
   }
   int hip_dtype;
@@ -310,10 +322,11 @@ int wrap_hyper_connection_post_mix(RuntimeState *state, void *streams,
   } else if (element_size_bytes == 4) {
     hip_dtype = HIP_DTYPE_FLOAT32;
   } else {
-    fprintf(stderr,
-            "wrap_hyper_connection_post_mix: unsupported element_size %lld "
-            "(supported: 2=fp16, 4=fp32)\n",
-            (long long)element_size_bytes);
+    fprintf(
+        stderr,
+        "error: wrap_hyper_connection_post_mix: unsupported element_size %lld "
+        "(supported: 2=fp16, 4=fp32)\n",
+        (long long)element_size_bytes);
     return -1;
   }
   return hip_hyper_connection_post_mix(
@@ -327,7 +340,7 @@ int wrap_hyper_connection_post_mix_norm(
     void *stream_mix, void *norm_scale, void *residual, void *normed,
     int64_t stream_num_elements, int64_t branches, int64_t hidden,
     int64_t feature_gate, int64_t gate_activation, int64_t element_size_bytes,
-    float epsilon) {
+    float epsilon, void *a_quant, void *a_scale) {
   OP_PROFILE(
       "hyper_connection",
       [&] {
@@ -339,15 +352,17 @@ int wrap_hyper_connection_post_mix_norm(
       state);
   if (!state || !streams || !block_output || !gate || !norm_scale ||
       !residual || !normed) {
-    fprintf(stderr,
-            "Invalid arguments to wrap_hyper_connection_post_mix_norm\n");
+    fprintf(
+        stderr,
+        "error: Invalid arguments to wrap_hyper_connection_post_mix_norm\n");
     return -1;
   }
   int64_t span = branches * hidden;
   if (branches <= 0 || hidden <= 0 || span <= 0 ||
       stream_num_elements % span != 0) {
     fprintf(stderr,
-            "wrap_hyper_connection_post_mix_norm: elements=%lld branches=%lld "
+            "error: wrap_hyper_connection_post_mix_norm: elements=%lld "
+            "branches=%lld "
             "hidden=%lld\n",
             (long long)stream_num_elements, (long long)branches,
             (long long)hidden);
@@ -359,15 +374,24 @@ int wrap_hyper_connection_post_mix_norm(
   } else if (element_size_bytes == 4) {
     hip_dtype = HIP_DTYPE_FLOAT32;
   } else {
-    fprintf(stderr,
-            "wrap_hyper_connection_post_mix_norm: unsupported element_size "
-            "%lld (supported: 2=fp16, 4=fp32)\n",
-            (long long)element_size_bytes);
+    fprintf(
+        stderr,
+        "error: wrap_hyper_connection_post_mix_norm: unsupported element_size "
+        "%lld (supported: 2=fp16, 4=fp32)\n",
+        (long long)element_size_bytes);
     return -1;
   }
+  const int64_t rows = stream_num_elements / span;
+  if (a_quant && a_scale && hip_dtype == HIP_DTYPE_FLOAT16 &&
+      hip_norm_quant_supported(rows, span, 32))
+    return hip_hyper_connection_post_mix_norm_quant(
+        hipdnn_ep_state_get_stream(state), streams, block_output, gate,
+        stream_mix, norm_scale, residual, normed, rows, branches, hidden,
+        static_cast<int>(feature_gate), static_cast<int>(gate_activation),
+        epsilon, a_quant, a_scale);
   return hip_hyper_connection_post_mix_norm(
       hipdnn_ep_state_get_stream(state), streams, block_output, gate,
-      stream_mix, norm_scale, residual, normed, stream_num_elements / span,
-      branches, hidden, static_cast<int>(feature_gate),
-      static_cast<int>(gate_activation), epsilon, hip_dtype);
+      stream_mix, norm_scale, residual, normed, rows, branches, hidden,
+      static_cast<int>(feature_gate), static_cast<int>(gate_activation),
+      epsilon, hip_dtype);
 }

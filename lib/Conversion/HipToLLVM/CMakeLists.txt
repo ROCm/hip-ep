@@ -5,7 +5,10 @@
 
 add_library(HipToLLVM STATIC
   HipToLLVM.cpp
+  HostScalarAnalysis.cpp
+  RuntimeAccessInterface.cpp
   MemoryLowering.cpp
+  CopyOpsLowering.cpp
   ConvLowering.cpp
   ConvTransposeLowering.cpp
   MatmulLowering.cpp
@@ -32,6 +35,7 @@ add_library(HipToLLVM STATIC
   RopeLowering.cpp
   GqaLowering.cpp
   MultiHeadAttentionLowering.cpp
+  PagedAttentionLowering.cpp
   MatMulNBitsLowering.cpp
   DequantBnb4Lowering.cpp
   QMoELowering.cpp
@@ -61,15 +65,19 @@ add_library(HipToLLVM STATIC
   ModLowering.cpp
   SliceLowering.cpp
   ScatterNDLowering.cpp
+  TensorScatterLowering.cpp
   NonZeroLowering.cpp
+  NonMaxSuppressionLowering.cpp
   ReadbackDimLowering.cpp
   ReadbackScalarLowering.cpp
   SizeLowering.cpp
   LoopLowering.cpp
+  ScanLowering.cpp
   IfLowering.cpp
   PoolLowering.cpp
   ResizeLowering.cpp
   GridSampleLowering.cpp
+  RoiAlignLowering.cpp
   GlobalPoolLowering.cpp
   QElementwiseLowering.cpp
   QMatMulLowering.cpp
@@ -80,6 +88,11 @@ add_library(HipToLLVM STATIC
   QLpNormalizationLowering.cpp
   QSigmoidLowering.cpp
 )
+# The K-quant and token-major GQA lowering, whose runtime wrappers only llama.cpp's
+# ggml path builds (HIPDNN_EP_BUILD_GGML).
+if(HIPDNN_EP_BUILD_GGML)
+  target_sources(HipToLLVM PRIVATE KQuantLowering.cpp)
+endif()
 
 add_dependencies(HipToLLVM
   HipDialectIncGen
@@ -94,6 +107,7 @@ target_link_libraries(HipToLLVM PUBLIC
   MLIRLLVMDialect
   MLIRLLVMCommonConversion
   MLIRMemRefDialect
+  MLIRBufferizationTransforms
   MLIRTransforms
   MLIRArithTransforms
   # convert-hip-to-llvm populates the standard dialect->LLVM lowering patterns
