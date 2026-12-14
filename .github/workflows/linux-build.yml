@@ -608,10 +608,10 @@ jobs:
       # -----------------------------------------------------------------------
       # Bundle hipBLASLt (hip-ep#2043). The Linux package has none, so FastFlowLM
       # loads the host's, and Ubuntu 26.04's has no gfx1150 Tensile data
-      # (FastFlowLM#1367). The runtime libraries come from the gfx1151 dist above,
-      # which carries the same binaries as gfx1150; the gfx1150 Tensile data comes
-      # from its own dist, extracted selectively. HIP, comgr and the rest of ROCm
-      # stay on the host.
+      # (FastFlowLM#1367). The runtime libraries and the gfx1151, gfx1200 and
+      # gfx1201 Tensile data come from the multiarch TheRock SDK that the build
+      # downloaded (_therock); the gfx1150 Tensile data comes from its own dist,
+      # extracted selectively. HIP, comgr and the rest of ROCm stay on the host.
       # -----------------------------------------------------------------------
       - name: Fetch TheRock gfx1150 hipBLASLt data
         run: |
@@ -632,7 +632,7 @@ jobs:
           python3 scripts/make_linux_hipblaslt_bundle.py \
             --dist "$THEROCK" \
             --dist "${{ runner.temp }}/therock-gfx1150" \
-            --arch gfx1150 --arch gfx1151 \
+            --arch gfx1150 --arch gfx1151 --arch gfx1200 --arch gfx1201 \
             --dest "${{ runner.workspace }}/install/lib"
 
       # -----------------------------------------------------------------------
