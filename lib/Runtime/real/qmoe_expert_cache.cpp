@@ -12,7 +12,9 @@
 #include <array>
 #include <chrono>
 #include <climits>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -225,6 +227,16 @@ struct Cache {
   size_t staging_cap = 0;
   std::vector<std::pair<int32_t, int32_t>> misses; // (slot, expert)
 
+  // HIPDNN_EP_QMOE_ROUTE_SUBST_TOL, 0 = exact routing.
+  float subst_tol = 0.0f;
+  uint16_t *host_logits = nullptr;
+  size_t host_logits_cap = 0;
+  uint16_t *host_weights = nullptr;
+  size_t host_weights_cap = 0;
+  std::vector<float> probs;
+  int64_t subst_candidates = 0; // decode misses outside the top-1
+  int64_t subst_swapped = 0;
+
   bool stats_on = false;
   PhaseStats stats[2];
   std::vector<bool> seen; // node * num_experts + expert
@@ -332,12 +344,20 @@ void printStats(const Cache *c) {
         s.read_ms > 0 ? miss_mb / (s.read_ms / 1e3) : 0.0, host_other, s.h2d_ms,
         s.moe_ms, s.bubble_ms, idle_us, sync_us, (long long)s.hit_calls);
   }
+  if (c->subst_tol > 0) {
+    fprintf(stderr,
+            "[QMoE offload] route_subst tol=%.3f candidates=%lld "
+            "swapped=%lld\n",
+            c->subst_tol, (long long)c->subst_candidates,
+            (long long)c->subst_swapped);
+  }
 }
 
 struct PrepareCtx {
   RuntimeState *state;
   Cache *cache;
   int64_t node;
+  bool normalize;
 };
 
 void destroyCache(RuntimeState *state) {
@@ -376,6 +396,12 @@ void destroyCache(RuntimeState *state) {
   }
   if (c->host_idx) {
     (void)hipHostFree(c->host_idx);
+  }
+  for (void *p : {static_cast<void *>(c->host_logits),
+                  static_cast<void *>(c->host_weights)}) {
+    if (p) {
+      (void)hipHostFree(p);
+    }
   }
   if (c->staging) {
     (void)hipHostFree(c->staging);
@@ -507,6 +533,12 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
   c->node_pool.resize(num_nodes);
   if (!c->resident) {
     c->key_slot.assign(all, -1);
+    const std::string tol =
+        hipdnn_ep::env_string("HIPDNN_EP_QMOE_ROUTE_SUBST_TOL");
+    if (!tol.empty()) {
+      c->subst_tol = std::clamp(std::strtof(tol.c_str(), nullptr), 0.0f, 1.0f);
+      c->probs.assign(num_experts, 0.0f);
+    }
   }
   c->pools.resize(n_pools);
   int64_t node = 0;
@@ -708,8 +740,130 @@ void dumpRoutes(Cache *c, int64_t node, int64_t num_tokens, int64_t k) {
   ++c->dump_seq;
 }
 
-int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
-            int64_t num_tokens, int64_t k, const void *pools_out[6]) {
+float halfToFloat(uint16_t h) {
+  const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+  const uint32_t exp = (h >> 10) & 0x1fu;
+  uint32_t man = h & 0x3ffu;
+  uint32_t bits;
+  if (exp == 0x1f) {
+    bits = sign | 0x7f800000u | (man << 13);
+  } else if (exp != 0) {
+    bits = sign | ((exp + 112) << 23) | (man << 13);
+  } else if (man == 0) {
+    bits = sign;
+  } else {
+    int e = -1;
+    do {
+      ++e;
+      man <<= 1;
+    } while (!(man & 0x400u));
+    bits = sign | ((112 - e) << 23) | ((man & 0x3ffu) << 13);
+  }
+  float f;
+  std::memcpy(&f, &bits, sizeof(f));
+  return f;
+}
+
+// Round to nearest even; the weights are in [0, 1], so no overflow handling.
+uint16_t floatToHalf(float f) {
+  uint32_t bits;
+  std::memcpy(&bits, &f, sizeof(bits));
+  const uint16_t sign = static_cast<uint16_t>((bits >> 16) & 0x8000u);
+  const int32_t exp = static_cast<int32_t>((bits >> 23) & 0xffu) - 112;
+  uint32_t man = bits & 0x7fffffu;
+  if (exp <= 0) {
+    if (exp < -10) {
+      return sign;
+    }
+    man |= 0x800000u;
+    const int shift = 14 - exp;
+    uint32_t h = man >> shift;
+    const uint32_t rem = man & ((1u << shift) - 1);
+    const uint32_t half = 1u << (shift - 1);
+    if (rem > half || (rem == half && (h & 1u))) {
+      ++h;
+    }
+    return static_cast<uint16_t>(sign | h);
+  }
+  uint32_t h = (static_cast<uint32_t>(exp) << 10) | (man >> 13);
+  const uint32_t rem = man & 0x1fffu;
+  if (rem > 0x1000u || (rem == 0x1000u && (h & 1u))) {
+    ++h;
+  }
+  return static_cast<uint16_t>(sign | h);
+}
+
+// Cache-aware routing for one decode token: each routed expert after the
+// top-1 that would miss is swapped for the likeliest resident expert whose
+// probability is within subst_tol of it. When anything changed, the k weights
+// are recomputed as hip_qmoe_topk_routing does (softmax over all experts,
+// optionally renormalized over the k) into host_weights. Returns whether
+// anything changed.
+bool substituteRoutes(Cache *c, int64_t node, int64_t k, bool normalize) {
+  const int64_t E = c->num_experts;
+  float *p = c->probs.data();
+  float mx = -INFINITY;
+  for (int64_t e = 0; e < E; ++e) {
+    p[e] = halfToFloat(c->host_logits[e]);
+    mx = std::max(mx, p[e]);
+  }
+  float sum = 0.0f;
+  for (int64_t e = 0; e < E; ++e) {
+    p[e] = std::exp(p[e] - mx);
+    sum += p[e];
+  }
+  for (int64_t e = 0; e < E; ++e) {
+    p[e] /= sum;
+  }
+  const int32_t *key_slot = c->key_slot.data() + node * E;
+  int32_t *ids = c->host_idx;
+  bool changed = false;
+  for (int64_t r = 1; r < k; ++r) {
+    const int32_t e = ids[r];
+    if (e < 0 || e >= E || key_slot[e] >= 0) {
+      continue;
+    }
+    ++c->subst_candidates;
+    const float floor = (1.0f - c->subst_tol) * p[e];
+    int32_t best = -1;
+    float best_p = 0.0f;
+    for (int32_t j = 0; j < E; ++j) {
+      if (key_slot[j] < 0 || p[j] < floor || p[j] <= best_p) {
+        continue;
+      }
+      bool routed = false;
+      for (int64_t q = 0; q < k && !routed; ++q) {
+        routed = ids[q] == j;
+      }
+      if (!routed) {
+        best = j;
+        best_p = p[j];
+      }
+    }
+    if (best >= 0) {
+      ids[r] = best;
+      ++c->subst_swapped;
+      changed = true;
+    }
+  }
+  if (!changed) {
+    return false;
+  }
+  float wsum = 0.0f;
+  for (int64_t r = 0; r < k; ++r) {
+    wsum += ids[r] >= 0 && ids[r] < E ? p[ids[r]] : 0.0f;
+  }
+  const float scale = normalize ? (wsum != 0.0f ? 1.0f / wsum : 0.0f) : 1.0f;
+  for (int64_t r = 0; r < k; ++r) {
+    const float w = ids[r] >= 0 && ids[r] < E ? p[ids[r]] * scale : 0.0f;
+    c->host_weights[r] = floatToHalf(w);
+  }
+  return true;
+}
+
+int prepare(void *ctx_ptr, void *d_expert_indices, void *d_expert_weights,
+            void *d_order_ids, const void *router_logits, int64_t num_tokens,
+            int64_t k, const void *pools_out[6]) {
   auto *ctx = static_cast<PrepareCtx *>(ctx_ptr);
   RuntimeState *state = ctx->state;
   Cache *c = ctx->cache;
@@ -725,6 +879,24 @@ int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
                      hipMemcpyDeviceToHost, stream) != hipSuccess) {
     fprintf(stderr, "[QMoE offload] expert index readback failed\n");
     return -1;
+  }
+  // d_order_ids would keep the unswapped ids, so only the fused decode path
+  // (which passes none) is eligible.
+  const bool subst = c->subst_tol > 0 && num_tokens == 1 && router_logits &&
+                     d_expert_weights && !d_order_ids;
+  if (subst) {
+    const size_t logit_bytes =
+        static_cast<size_t>(c->num_experts) * sizeof(uint16_t);
+    if (growPinned(reinterpret_cast<void **>(&c->host_logits),
+                   &c->host_logits_cap, logit_bytes) != 0 ||
+        growPinned(reinterpret_cast<void **>(&c->host_weights),
+                   &c->host_weights_cap,
+                   static_cast<size_t>(k) * sizeof(uint16_t)) != 0 ||
+        hipMemcpyAsync(c->host_logits, router_logits, logit_bytes,
+                       hipMemcpyDeviceToHost, stream) != hipSuccess) {
+      fprintf(stderr, "[QMoE offload] router logit readback failed\n");
+      return -1;
+    }
   }
   const bool stats = c->stats_on;
   if (stats) {
@@ -754,6 +926,8 @@ int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
   if (c->dump) {
     dumpRoutes(c, node, num_tokens, k);
   }
+
+  const bool reweighted = subst && substituteRoutes(c, node, k, ctx->normalize);
 
   const uint64_t call = ++c->call;
   c->misses.clear();
@@ -816,6 +990,13 @@ int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
       hipMemcpyAsync(d_expert_indices, c->host_idx, idx_bytes,
                      hipMemcpyHostToDevice, stream) != hipSuccess) {
     fprintf(stderr, "[QMoE offload] slot index upload failed\n");
+    return -1;
+  }
+  if (reweighted &&
+      hipMemcpyAsync(d_expert_weights, c->host_weights,
+                     static_cast<size_t>(k) * sizeof(uint16_t),
+                     hipMemcpyHostToDevice, stream) != hipSuccess) {
+    fprintf(stderr, "[QMoE offload] routing weight upload failed\n");
     return -1;
   }
   if (stats) {
@@ -885,7 +1066,7 @@ int wrap_qmoe_offload(RuntimeState *state, const void *input,
         swiglu_limit, normalize_routing_weights, elem_size, correction_bias,
         routing_type, routed_scaling_factor, routing_norm_eps, nullptr);
   }
-  PrepareCtx ctx{state, c, node};
+  PrepareCtx ctx{state, c, node, normalize_routing_weights != 0};
   const QMoEExpertHook hook{c->pools[c->node_pool[node]].slots, prepare, &ctx};
   const int rc = hipdnn_ep_qmoe_run(
       state, input, router_probs, router_weights, nullptr, nullptr, nullptr,
