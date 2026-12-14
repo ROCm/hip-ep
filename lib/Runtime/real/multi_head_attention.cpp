@@ -533,22 +533,35 @@ static int multi_head_attention_impl(
     return -1;
   }
 
-  // The transposes, masks, softmax and flash kernel take 32-bit extents, and
-  // the transposes index one batch of Seq * N * H elements with an int. A
-  // wider extent would narrow silently and address the wrong memory, so
-  // reject it here, before any workspace is sized or any kernel is launched.
+  // The transposes, masks, softmax and flash kernel take 32-bit extents.
+  // transpose_mid_dims_kernel indexes with a signed int,
+  // src_off = batch_idx * per_batch + idx, where per_batch is Seq * N * H, so
+  // the full Q/output and K/V element counts have to fit, not just one batch.
+  // The same launch uses grid.y = B, which the device caps at 65535. A wider
+  // extent would wrap the offset or fail the launch, so reject it here, before
+  // any workspace is sized or any kernel is launched.
   {
     constexpr int64_t kMaxInt32 = std::numeric_limits<int32_t>::max();
-    // True when a * b fits in 32 bits (a, b >= 1).
+    constexpr int64_t kMaxGridY = 65535;
+    // True when a * b fits in signed 32 bits. A zero factor indexes nothing.
     auto fits32 = [&](int64_t a, int64_t b) {
+      if (a < 0 || b < 0)
+        return false;
+      if (a == 0 || b == 0)
+        return true;
       return a <= kMaxInt32 && b <= kMaxInt32 && a <= kMaxInt32 / b;
     };
-    if (B > kMaxInt32 || N > kMaxInt32 || Sq > kMaxInt32 || Skv > kMaxInt32 ||
-        H > kMaxInt32 || hidden > kMaxInt32 || !fits32(Sq, hidden) ||
-        !fits32(Skv, hidden)) {
+    // B * seq * hidden, after fits32(seq, hidden) has made seq * hidden safe.
+    auto fitsBatched = [&](int64_t seq) {
+      return fits32(seq, hidden) &&
+             (seq == 0 || hidden == 0 || fits32(B, seq * hidden));
+    };
+    if (B > kMaxGridY || N > kMaxInt32 || Sq > kMaxInt32 || Skv > kMaxInt32 ||
+        H > kMaxInt32 || hidden > kMaxInt32 || !fitsBatched(Sq) ||
+        !fitsBatched(Skv)) {
       fprintf(stderr,
               "error: [multi_head_attention] extents exceed 32-bit indexing "
-              "(B=%lld N=%lld Sq=%lld Skv=%lld H=%lld)\n",
+              "or the transpose grid (B=%lld N=%lld Sq=%lld Skv=%lld H=%lld)\n",
               (long long)B, (long long)N, (long long)Sq, (long long)Skv,
               (long long)H);
       return -1;

@@ -73,11 +73,14 @@ public:
                                 PatternRewriter &rewriter) const override {
     if (op.getNumResults() != 1)
       return rewriter.notifyMatchFailure(op, "present key, value, or qk");
+    // row_ids/col_ids mask which keys a query may attend. The split never
+    // reads them, so an op that carries them would become unmasked attention.
     if (op.getBias() || op.getKeyPaddingMask() || op.getAttentionBias() ||
         op.getPastKey() || op.getPastValue() || op.getPastSequenceLength() ||
-        op.getCacheIndirection() || op.getUnidirectional() != 0)
+        op.getCacheIndirection() || op.getRowIds() || op.getColIds() ||
+        op.getUnidirectional() != 0)
       return rewriter.notifyMatchFailure(
-          op, "bias, mask, past, or causal attention");
+          op, "bias, mask, ids, past, or causal attention");
     if (!op.getKey() || !op.getValue())
       return rewriter.notifyMatchFailure(op, "packed QKV");
 

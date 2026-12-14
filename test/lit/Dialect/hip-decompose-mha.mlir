@@ -330,3 +330,23 @@ func.func @empty_batch(%ctx: !hip.context, %q: tensor<0x4x16xf32>,
       {num_heads = 2 : i64, scale = 5.000000e-01 : f32} : tensor<0x4x16xf32>
   return %r : tensor<0x4x16xf32>
 }
+
+// -----
+
+// f32 would otherwise split, but the split never reads row_ids/col_ids, so an
+// id mask would silently become unmasked attention. Keep the runtime kernel.
+// CHECK-LABEL: func.func @id_mask
+// CHECK: hip.multi_head_attention
+// CHECK-NOT: hip.matmul
+func.func @id_mask(%ctx: !hip.context, %q: tensor<1x4x16xf32>,
+                   %k: tensor<1x4x16xf32>, %v: tensor<1x4x16xf32>,
+                   %row_ids: tensor<4xi64>, %col_ids: tensor<4xi64>)
+    -> tensor<1x4x16xf32> {
+  %empty = tensor.empty() : tensor<1x4x16xf32>
+  %r = hip.multi_head_attention(%ctx) ins(%q, %k, %v : tensor<1x4x16xf32>,
+      tensor<1x4x16xf32>, tensor<1x4x16xf32>)
+      ids(%row_ids, %col_ids : tensor<4xi64>, tensor<4xi64>)
+      outs(%empty : tensor<1x4x16xf32>)
+      {num_heads = 2 : i64, scale = 5.000000e-01 : f32} : tensor<1x4x16xf32>
+  return %r : tensor<1x4x16xf32>
+}
