@@ -589,9 +589,9 @@ __global__ void __launch_bounds__(kBlockSize) gatedDeltaNetChunkedKernel(
   }
 }
 
-// The chunked kernel is verified on the gfx11 WMMA encoding only; gfx117x
-// (gfx12-style WMMA) and devices without WMMA keep the recurrent kernel.
-// gcnArchName may carry feature suffixes ("gfx1151:xnack-").
+// The chunked kernel runs on gfx11 and gfx12. gfx117x (gfx12-style WMMA on a
+// gfx11 number) has not been run with it and, like devices without WMMA, keeps
+// the recurrent kernel. gcnArchName may carry feature suffixes ("gfx1151:xnack-").
 bool chunkedDevice() {
   constexpr int kMaxCachedDevices = 16;
   // 0 == not probed yet, 1 == no, 2 == yes.
@@ -601,8 +601,9 @@ bool chunkedDevice() {
     if (hipGetDeviceProperties(&p, d) != hipSuccess) {
       return false;
     }
-    return std::strncmp(p.gcnArchName, "gfx11", 5) == 0 &&
-           std::strncmp(p.gcnArchName, "gfx117", 6) != 0;
+    return (std::strncmp(p.gcnArchName, "gfx11", 5) == 0 &&
+            std::strncmp(p.gcnArchName, "gfx117", 6) != 0) ||
+           std::strncmp(p.gcnArchName, "gfx12", 5) == 0;
   };
   int dev = 0;
   if (hipGetDevice(&dev) != hipSuccess || dev < 0) {
