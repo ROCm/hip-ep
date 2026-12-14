@@ -6501,6 +6501,12 @@ def Hip_PoolOp : Hip_DpsOp_AutoReify<"pool"> {
     Uses destination-passing style: the output buffer (and optional indices
     buffer) are provided as Variadic `outputs`.
 
+    With the `qdq_*` attributes (see Hip_QdqIoAttrs) `input` and the one
+    output hold quantized codes of one 8- or 16-bit type, for every mode: the
+    kernel dequantizes the elements of a window, reduces them in float and
+    quantizes the result. (A MAX pool on i8 / ui8 without the attributes
+    compares the codes themselves.)
+
     Example (2D MaxPool, with indices):
     ```mlir
     hip.pool(%ctx) ins(%x : memref<1x3x32x32xf16, 1>)
@@ -6513,7 +6519,7 @@ def Hip_PoolOp : Hip_DpsOp_AutoReify<"pool"> {
     ```
   }];
 
-  let arguments = (ins
+  let arguments = !con((ins
     Hip_ContextType:$ctx,
     Hip_TensorOrMemRef:$input,
     Variadic<Hip_TensorOrMemRef>:$outputs,
@@ -6526,7 +6532,7 @@ def Hip_PoolOp : Hip_DpsOp_AutoReify<"pool"> {
     I64Attr:$storage_order,
     DefaultValuedAttr<I64Attr, "0">:$count_include_pad,
     DefaultValuedAttr<I64Attr, "2">:$p
-  );
+  ), Hip_QdqIoAttrs);
 
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $input `:` type($input) `)`
@@ -6537,6 +6543,7 @@ def Hip_PoolOp : Hip_DpsOp_AutoReify<"pool"> {
   // Whole-input average pool -> hip.reduce_mean.
   // See lib/Dialect/Hip/IR/HipPoolCanonicalize.cpp.
   let hasCanonicalizer = 1;
+  let hasVerifier = 1;
 }
 
 def Hip_ResizeOp : Hip_DpsOp_AutoReify<"resize",

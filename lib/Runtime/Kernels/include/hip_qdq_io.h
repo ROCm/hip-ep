@@ -66,6 +66,16 @@ template <> struct HipKernelIo<__hip_bfloat16> {
   }
 };
 
+template <> struct HipKernelIo<double> {
+  using Params = HipNoQdqIo;
+  __device__ static inline float load(double v, const Params&) {
+    return static_cast<float>(v);
+  }
+  __device__ static inline double store(float v, const Params&) {
+    return static_cast<double>(v);
+  }
+};
+
 // Quantized codes of storage type T, whose values span [LO, HI].
 template <typename T, int32_t LO, int32_t HI> struct HipQdqKernelIo {
   using Params = hip_qdq_io_t;

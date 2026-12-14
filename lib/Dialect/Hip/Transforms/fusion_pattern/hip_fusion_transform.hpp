@@ -801,6 +801,12 @@ inline bool hasQdqIoKernel(mlir::Operation *op) {
   // Softmax over the last dim: every form the float op takes.
   if (mlir::isa<mlir::hip::MiopenSoftmaxOp>(op))
     return true;
+  // A window pool of any mode with the pooled values as its one output: the
+  // float kernels reduce each window, so average, max and Lp all apply. (A
+  // max pool between matching parameters could also compare the codes; this
+  // form does not need them to match.)
+  if (auto pool = mlir::dyn_cast<mlir::hip::PoolOp>(op))
+    return pool.getOutputs().size() == 1;
   return false;
 }
 

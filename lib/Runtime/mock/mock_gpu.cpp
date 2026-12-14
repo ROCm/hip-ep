@@ -1670,6 +1670,58 @@ int wrap_pool(RuntimeState *state, void *input, void *output, void *indices,
   return 0;
 }
 
+int wrap_pool_qdq(RuntimeState *state, void *input, void *output,
+                  void *indices, int64_t data_type, int64_t pool_mode,
+                  int64_t spatial_rank, int64_t N, int64_t C, int64_t in0,
+                  int64_t in1, int64_t in2, int64_t out0, int64_t out1,
+                  int64_t out2, int64_t k0, int64_t k1, int64_t k2, int64_t s0,
+                  int64_t s1, int64_t s2, int64_t p0, int64_t p1, int64_t p2,
+                  int64_t dil0, int64_t dil1, int64_t dil2,
+                  int64_t storage_order, int64_t ceil_mode,
+                  int64_t has_indices, int64_t count_include_pad, int64_t p,
+                  float input_scale, int64_t input_zp, float output_scale,
+                  int64_t output_zp) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_pool_qdq\n");
+    return -1;
+  }
+  (void)input;
+  (void)output;
+  (void)indices;
+  (void)N;
+  (void)C;
+  (void)in0;
+  (void)in1;
+  (void)in2;
+  (void)out0;
+  (void)out1;
+  (void)out2;
+  (void)k0;
+  (void)k1;
+  (void)k2;
+  (void)s0;
+  (void)s1;
+  (void)s2;
+  (void)p0;
+  (void)p1;
+  (void)p2;
+  (void)dil0;
+  (void)dil1;
+  (void)dil2;
+  (void)storage_order;
+  (void)ceil_mode;
+  (void)has_indices;
+  (void)count_include_pad;
+  (void)p;
+  MOCK_PRINT("[MOCK] wrap_pool_qdq(mode=%s, dtype=%s(%lld), rank=%lld, "
+             "in=(%g, %lld), out=(%g, %lld))\n",
+             hipdnn_ep_pool_mode_name(pool_mode),
+             hipdnn_ep_datatype_name(data_type), (long long)data_type,
+             (long long)spatial_rank, (double)input_scale, (long long)input_zp,
+             (double)output_scale, (long long)output_zp);
+  return 0;
+}
+
 int wrap_resize(RuntimeState *state, void *input, void *output,
                 int64_t data_type, int64_t spatial_rank, int64_t N, int64_t C,
                 int64_t in0, int64_t in1, int64_t in2, int64_t out0,

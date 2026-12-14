@@ -1595,6 +1595,22 @@ int wrap_pool(RuntimeState *state, void *input, void *output, void *indices,
               int64_t p1, int64_t p2, int64_t dil0, int64_t dil1, int64_t dil2,
               int64_t storage_order, int64_t ceil_mode, int64_t has_indices,
               int64_t count_include_pad, int64_t p);
+// hip.pool with quantized I/O (its qdq_* attributes): the arguments of
+// wrap_pool, then the parameters of the two ends. input and output hold codes
+// of data_type (INT8, UINT8, INT16 or UINT16); the kernel dequantizes what it
+// reads, reduces each window in float as wrap_pool does and quantizes what
+// it writes. No argmax indices (`indices` null, has_indices 0).
+int wrap_pool_qdq(RuntimeState *state, void *input, void *output,
+                  void *indices, int64_t data_type, int64_t pool_mode,
+                  int64_t spatial_rank, int64_t N, int64_t C, int64_t in0,
+                  int64_t in1, int64_t in2, int64_t out0, int64_t out1,
+                  int64_t out2, int64_t k0, int64_t k1, int64_t k2, int64_t s0,
+                  int64_t s1, int64_t s2, int64_t p0, int64_t p1, int64_t p2,
+                  int64_t dil0, int64_t dil1, int64_t dil2,
+                  int64_t storage_order, int64_t ceil_mode,
+                  int64_t has_indices, int64_t count_include_pad, int64_t p,
+                  float input_scale, int64_t input_zp, float output_scale,
+                  int64_t output_zp);
 // Resize wrapper (uses custom HIP kernel).
 // Spatial-axis-only resize over (N, C, D_1[, D_2[, D_3]]) input; (N, C)
 // pass-through.  `mode` (0=nearest, 1=linear), `coord_transform`

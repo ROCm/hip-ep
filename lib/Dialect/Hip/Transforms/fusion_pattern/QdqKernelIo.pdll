@@ -18,7 +18,9 @@
 // QdqRoundTrip.pdll the two ends may carry different parameters.
 //===----------------------------------------------------------------------===//
 
-Pattern HipQdqKernelIo with benefit(10) {
+// Benefit below the eliminations of QdqRoundTrip.pdll (10): where a matching
+// pair around an op can simply go away, that is the better rewrite.
+Pattern HipQdqKernelIo with benefit(9) {
   let dq = op<hip.dequantize_linear>(ctx: Value, input: Value,
                                      input_scale: Value,
                                      input_tail: ValueRange);

@@ -61,3 +61,18 @@ func.func @zero_point_out_of_range(%ctx: !hip.context, %x: memref<2x64xi8, 1>,
        qdq_output_scale = 3.906250e-03 : f32, qdq_output_zp = 0 : i64}
   return
 }
+
+// -----
+
+func.func @pool_with_indices(%ctx: !hip.context, %x: memref<1x4x8x8xui8, 1>,
+    %out: memref<1x4x4x4xui8, 1>, %idx: memref<1x4x4x4xi64, 1>) {
+  // expected-error @+1 {{with qdq_* attributes has one output}}
+  hip.pool(%ctx) ins(%x : memref<1x4x8x8xui8, 1>)
+      outs(%out, %idx : memref<1x4x4x4xui8, 1>, memref<1x4x4x4xi64, 1>)
+      {ceil_mode = 0 : i64, count_include_pad = 0 : i64, dilations = [1, 1],
+       kernel_shape = [2, 2], p = 2 : i64, pads = [0, 0, 0, 0],
+       pool_mode = 1 : i64, storage_order = 0 : i64, strides = [2, 2],
+       qdq_input_scale = 5.000000e-02 : f32, qdq_input_zp = 128 : i64,
+       qdq_output_scale = 3.906250e-03 : f32, qdq_output_zp = 0 : i64}
+  return
+}

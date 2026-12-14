@@ -208,6 +208,9 @@ inline constexpr const char *kWrapTile = "wrap_tile";
 inline constexpr const char *kWrapExpand = "wrap_expand";
 inline constexpr const char *kWrapReduceProd = "wrap_reduce_prod";
 inline constexpr const char *kWrapPool = "wrap_pool";
+// The pool with quantized I/O: the arguments of wrap_pool and the four of
+// appendQdqIoArgs.
+inline constexpr const char *kWrapPoolQdq = "wrap_pool_qdq";
 inline constexpr const char *kWrapResize = "wrap_resize";
 inline constexpr const char *kWrapResizeScaled = "wrap_resize_scaled";
 inline constexpr const char *kWrapGridSample = "wrap_grid_sample";

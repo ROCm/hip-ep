@@ -3133,6 +3133,16 @@ LogicalResult GegluOp::verify() {
 
 MutableOperandRange PoolOp::getDpsInitsMutable() { return getOutputsMutable(); }
 
+LogicalResult PoolOp::verify() {
+  // Quantized I/O covers the pooled values; there is no quantized form of
+  // the argmax indices.
+  if (getQdqIo(getOperation()) && getOutputs().size() != 1)
+    return emitOpError("with qdq_* attributes has one output");
+  if (getOutputs().empty())
+    return success();
+  return verifyQdqIo(getOperation(), getInput(), getOutputs().front());
+}
+
 void PoolOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {

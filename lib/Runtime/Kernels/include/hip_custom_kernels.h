@@ -2075,6 +2075,21 @@ HIP_KERNEL_API int hip_pool(
     int count_include_pad,
     int p);
 
+/* hip_pool with quantized I/O: `input` and `output` hold codes of hip_dtype
+ * (HIP_DTYPE_INT8, HIP_DTYPE_UINT8, HIP_DTYPE_INT16 or HIP_DTYPE_UINT16),
+ * which the kernel dequantizes and quantizes with `io` around the float
+ * reduction of hip_pool. Every mode; no argmax indices. */
+HIP_KERNEL_API int hip_pool_qdq(
+    void* stream, const void* input, void* output, int hip_dtype, int mode,
+    int spatial_rank, int64_t N, int64_t C,
+    int64_t in_d0, int64_t in_d1, int64_t in_d2,
+    int64_t out_d0, int64_t out_d1, int64_t out_d2,
+    int64_t k0, int64_t k1, int64_t k2,
+    int64_t s0, int64_t s1, int64_t s2,
+    int64_t p0, int64_t p1, int64_t p2,
+    int64_t dil0, int64_t dil1, int64_t dil2,
+    int count_include_pad, int p, const hip_qdq_io_t* io);
+
 
  /* =========================================================================
  * Resize (1D / 2D / 3D spatial)

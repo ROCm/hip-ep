@@ -298,3 +298,123 @@ func.func @softmax_per_axis_scale(%ctx: !hip.context,
 
   return %q : tensor<2x4xui8>
 }
+
+// -----
+
+// An average pool keeps its window attributes and takes the parameters of
+// the two ends.
+// CHECK-LABEL: func.func @qdq_average_pool
+// CHECK-SAME:  (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<1x4x8x8xui8>) -> tensor<1x4x4x4xui8> {
+// CHECK-NEXT:    %[[INIT:.*]] = tensor.empty() : tensor<1x4x4x4xui8>
+// CHECK-NEXT:    %[[P:.*]] = hip.pool(%[[CTX]]) ins(%[[X]] : tensor<1x4x8x8xui8>) outs(%[[INIT]] : tensor<1x4x4x4xui8>) {ceil_mode = 0 : i64, count_include_pad = 1 : i64, dilations = [1, 1], kernel_shape = [3, 3], pads = [1, 1, 1, 1], pool_mode = 0 : i64, qdq_input_scale = 2.000000e-02 : f32, qdq_input_zp = 128 : i64, qdq_output_scale = 3.500000e-02 : f32, qdq_output_zp = 110 : i64, storage_order = 0 : i64, strides = [2, 2]} : tensor<1x4x4x4xui8>
+// CHECK-NEXT:    return %[[P]] : tensor<1x4x4x4xui8>
+// CHECK-NEXT:  }
+func.func @qdq_average_pool(%ctx: !hip.context,
+    %x: tensor<1x4x8x8xui8>) -> tensor<1x4x4x4xui8> {
+  %in_s = hip.constant {value = dense<2.000000e-02> : tensor<f32>} : tensor<f32>
+  %in_z = hip.constant {value = dense<128> : tensor<ui8>} : tensor<ui8>
+  %out_s = hip.constant {value = dense<3.500000e-02> : tensor<f32>} : tensor<f32>
+  %out_z = hip.constant {value = dense<110> : tensor<ui8>} : tensor<ui8>
+
+  %e0 = tensor.empty() : tensor<1x4x8x8xf32>
+  %dq = hip.dequantize_linear(%ctx)
+      ins(%x, %in_s : tensor<1x4x8x8xui8>, tensor<f32>)
+      zero_point(%in_z : tensor<ui8>)
+      outs(%e0 : tensor<1x4x8x8xf32>)
+      {axis = 1 : i64, block_size = 0 : i64} : tensor<1x4x8x8xf32>
+
+  %e1 = tensor.empty() : tensor<1x4x4x4xf32>
+
+  %p = hip.pool(%ctx) ins(%dq : tensor<1x4x8x8xf32>)
+      outs(%e1 : tensor<1x4x4x4xf32>)
+      {ceil_mode = 0 : i64, count_include_pad = 1 : i64, dilations = [1, 1], kernel_shape = [3, 3], p = 2 : i64, pads = [1, 1, 1, 1], pool_mode = 0 : i64, storage_order = 0 : i64, strides = [2, 2]} : tensor<1x4x4x4xf32>
+
+  %e2 = tensor.empty() : tensor<1x4x4x4xui8>
+  %q = hip.quantize_linear(%ctx)
+      ins(%p, %out_s : tensor<1x4x4x4xf32>, tensor<f32>)
+      zero_point(%out_z : tensor<ui8>)
+      outs(%e2 : tensor<1x4x4x4xui8>)
+      {axis = 1 : i64, block_size = 0 : i64, precision = 1 : i64,
+       saturate = 1 : i64} : tensor<1x4x4x4xui8>
+
+  return %q : tensor<1x4x4x4xui8>
+}
+
+// -----
+
+// A max pool whose two ends differ: the float kernel takes the maximum of
+// the dequantized window and quantizes it.
+// CHECK-LABEL: func.func @qdq_max_pool_two_scales
+// CHECK-NOT:     hip.dequantize_linear
+// CHECK-NOT:     hip.quantize_linear
+// CHECK:         hip.pool(%{{.*}}) ins(%{{.*}} : tensor<1x4x8x8xi16>) outs(%{{.*}} : tensor<1x4x4x4xi16>)
+// CHECK-SAME:    pool_mode = 1 : i64, qdq_input_scale = 1.000000e-03 : f32, qdq_input_zp = 0 : i64, qdq_output_scale = 2.000000e-03 : f32, qdq_output_zp = -7 : i64
+func.func @qdq_max_pool_two_scales(%ctx: !hip.context,
+    %x: tensor<1x4x8x8xi16>) -> tensor<1x4x4x4xi16> {
+  %in_s = hip.constant {value = dense<1.000000e-03> : tensor<f32>} : tensor<f32>
+  %in_z = hip.constant {value = dense<0> : tensor<i16>} : tensor<i16>
+  %out_s = hip.constant {value = dense<2.000000e-03> : tensor<f32>} : tensor<f32>
+  %out_z = hip.constant {value = dense<-7> : tensor<i16>} : tensor<i16>
+
+  %e0 = tensor.empty() : tensor<1x4x8x8xf32>
+  %dq = hip.dequantize_linear(%ctx)
+      ins(%x, %in_s : tensor<1x4x8x8xi16>, tensor<f32>)
+      zero_point(%in_z : tensor<i16>)
+      outs(%e0 : tensor<1x4x8x8xf32>)
+      {axis = 1 : i64, block_size = 0 : i64} : tensor<1x4x8x8xf32>
+
+  %e1 = tensor.empty() : tensor<1x4x4x4xf32>
+
+  %p = hip.pool(%ctx) ins(%dq : tensor<1x4x8x8xf32>)
+      outs(%e1 : tensor<1x4x4x4xf32>)
+      {ceil_mode = 0 : i64, count_include_pad = 0 : i64, dilations = [1, 1], kernel_shape = [2, 2], p = 2 : i64, pads = [0, 0, 0, 0], pool_mode = 1 : i64, storage_order = 0 : i64, strides = [2, 2]} : tensor<1x4x4x4xf32>
+
+  %e2 = tensor.empty() : tensor<1x4x4x4xi16>
+  %q = hip.quantize_linear(%ctx)
+      ins(%p, %out_s : tensor<1x4x4x4xf32>, tensor<f32>)
+      zero_point(%out_z : tensor<i16>)
+      outs(%e2 : tensor<1x4x4x4xi16>)
+      {axis = 1 : i64, block_size = 0 : i64, precision = 1 : i64,
+       saturate = 1 : i64} : tensor<1x4x4x4xi16>
+
+  return %q : tensor<1x4x4x4xi16>
+}
+
+// -----
+
+// KEEP: a max pool that also returns the argmax indices; there is no
+// quantized form of those.
+// CHECK-LABEL: func.func @max_pool_with_indices
+// CHECK:         hip.dequantize_linear
+// CHECK:         hip.pool(%{{.*}}) ins(%{{.*}} : tensor<1x4x8x8xf32>)
+// CHECK:         hip.quantize_linear
+func.func @max_pool_with_indices(%ctx: !hip.context,
+    %x: tensor<1x4x8x8xui8>) -> tensor<1x4x4x4xui8> {
+  %in_s = hip.constant {value = dense<2.000000e-02> : tensor<f32>} : tensor<f32>
+  %in_z = hip.constant {value = dense<128> : tensor<ui8>} : tensor<ui8>
+  %out_s = hip.constant {value = dense<3.500000e-02> : tensor<f32>} : tensor<f32>
+  %out_z = hip.constant {value = dense<110> : tensor<ui8>} : tensor<ui8>
+
+  %e0 = tensor.empty() : tensor<1x4x8x8xf32>
+  %dq = hip.dequantize_linear(%ctx)
+      ins(%x, %in_s : tensor<1x4x8x8xui8>, tensor<f32>)
+      zero_point(%in_z : tensor<ui8>)
+      outs(%e0 : tensor<1x4x8x8xf32>)
+      {axis = 1 : i64, block_size = 0 : i64} : tensor<1x4x8x8xf32>
+
+  %e1 = tensor.empty() : tensor<1x4x4x4xf32>
+  %ei = tensor.empty() : tensor<1x4x4x4xi64>
+  %p, %idx = hip.pool(%ctx) ins(%dq : tensor<1x4x8x8xf32>)
+      outs(%e1, %ei : tensor<1x4x4x4xf32>, tensor<1x4x4x4xi64>)
+      {ceil_mode = 0 : i64, count_include_pad = 0 : i64, dilations = [1, 1], kernel_shape = [2, 2], p = 2 : i64, pads = [0, 0, 0, 0], pool_mode = 1 : i64, storage_order = 0 : i64, strides = [2, 2]} : tensor<1x4x4x4xf32>, tensor<1x4x4x4xi64>
+
+  %e2 = tensor.empty() : tensor<1x4x4x4xui8>
+  %q = hip.quantize_linear(%ctx)
+      ins(%p, %out_s : tensor<1x4x4x4xf32>, tensor<f32>)
+      zero_point(%out_z : tensor<ui8>)
+      outs(%e2 : tensor<1x4x4x4xui8>)
+      {axis = 1 : i64, block_size = 0 : i64, precision = 1 : i64,
+       saturate = 1 : i64} : tensor<1x4x4x4xui8>
+
+  return %q : tensor<1x4x4x4xui8>
+}
