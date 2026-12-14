@@ -370,7 +370,9 @@ tryLowerQuantMatmul(mlir::PatternRewriter &rewriter, mlir::Operation *op,
     zaVals = rebasedValues(aZp, offA);
   if (needsB)
     zbVals = rebasedValues(bZp, offB);
-  std::optional<llvm::SmallVector<int16_t>> bVals = readConstantInts8(b);
+  std::optional<llvm::SmallVector<int16_t>> bVals;
+  if (bUnsigned || needsA)
+    bVals = readConstantInts8(b);
   if (bVals) {
     for (int16_t &value : *bVals)
       value = static_cast<int16_t>(value - offB);
