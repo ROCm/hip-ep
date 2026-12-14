@@ -206,6 +206,7 @@ the selected perfConfig string are printed only with `--verbose`.
 | `hip-fold-batchnorm` | func.func | Fold an inference `hip.batch_norm` with constant parameters into the filter and bias of the `hip.conv` producing it, directly or through a `hip.add` of two convs (the shift goes into one bias). Every intermediate result must have the batch norm as its only consumer. Reads inline and file-backed constants only; a batch norm over memory-address-backed weights is left in place. |
 | `hip-fold-slice-stack-transpose` | func.func | Rewrite a `tensor.insert_slice` stack of unit-expanded chunks of one source (chunks tile one axis in order, single use, not a destination) as `expand_shape` of the source followed by a `hip.transpose`; a `hip.transpose` consumer then composes with it. Other stacks are left unchanged. |
 | `hip-fold-layer-norm` | func.func | Fold a LayerNorm written as primitive HIP ops over the last axis (ReduceMean, Sub, a square, ReduceMean, an epsilon Add, a square root or its reciprocal, and an optional per-channel Mul and Add) into one `hip.layer_norm`, which accumulates in fp32, and a same-shape residual `hip.add` in front of a `hip.layer_norm` into `hip.skip_layer_norm`. f16 and f32 with a static last dimension and a scalar constant epsilon; an intermediate with other users stays for them. Runs right after `hip-fold-batchnorm` in the shared head, so any frontend that emits these ops gets it, and on the rocMLIR path it runs before the fusion outlines the chain. |
+| `hip-fuse-reduce-of-product` | func.func | A `hip.mul` read only by a `hip.reduce_sum` or `hip.reduce_mean` becomes one `hip.reduce_product`, whose kernel reads the two operands and writes the reduced tensor without the product tensor in between. Static shapes, f16 / f32, constant adjacent axes, and operands that have the product's extents or are broadcast along all of the reduced axes. |
 | `hip-externalize-constants` | module | Validate explicit serialization order, append unordered carriers deterministically, plan/serialize, then replace `hip.constant` using the existing inline/full/streaming/hybrid metadata contract. Direct threshold default: 0. |
 | `hip-fold-constant-extracts` | func.func | Resolve constant-index `tensor.extract` of vectors assembled with `tensor.insert_slice` (ONNX shape vectors) to the `from_elements` operand or integer constant element they read. |
 | `hip-infer-shapes` | module | Refine `?` dims on HIP DPS result types via `ReifyRankedShapedTypeOpInterface`. |
@@ -333,6 +334,8 @@ ONNX → HIP  (buildOnnxToHipPipeline)
                                               a transpose)
   func.func(hip-fold-layer-norm)     (shared head as well, so the rocMLIR fusion
                                       sees one hip.layer_norm, not the chain)
+  func.func(hip-fuse-reduce-of-product)  (shared head as well: a product read
+                                      only by a sum or a mean is one kernel)
   «slot: AfterConvertOnnxToHip»  (supported hip.constant producer boundary)
   func.func(hip-decompose-conv-transpose)  (rank-3 -> rank-4 hip.conv before
                                            the MIOpen lowering; rocmlir-pipeline

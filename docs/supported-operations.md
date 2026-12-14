@@ -69,12 +69,12 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | LessOrEqual | Decomposed to `Not(Less(B, A))` |
 | Min | Custom HIP kernel |
 | Max | Custom HIP kernel |
-| ReduceSum | Custom HIP kernel |
+| ReduceSum | Custom HIP kernel. A Mul read only by this reduction (static shapes, f16/f32, constant adjacent axes) fuses with it into one `hip.reduce_product` kernel, which does not write the product tensor (`hip-fuse-reduce-of-product`) |
 | ReduceMax | Custom HIP kernel |
 | ReduceMin | Custom HIP kernel |
 | ReduceProd | Custom HIP kernel |
-| ReduceMean | Custom HIP kernel |
-| ReduceSumSquare | Decomposed to Mul + ReduceSum, its ONNX function body. Same axes, `keepdims` and `noop_with_empty_axes` handling as ReduceSum |
+| ReduceMean | Custom HIP kernel. A Mul read only by this reduction (static shapes, f16/f32, constant adjacent axes) fuses with it into one `hip.reduce_product` kernel, which does not write the product tensor (`hip-fuse-reduce-of-product`) |
+| ReduceSumSquare | Decomposed to Mul + ReduceSum, its ONNX function body. Same axes, `keepdims` and `noop_with_empty_axes` handling as ReduceSum. The Mul and the ReduceSum then run as one `hip.reduce_product` kernel under the same conditions |
 | CumSum | Custom HIP kernel |
 | Pad | Custom HIP kernel. The opset<11 form, with `pads` and the fill `value` as attributes, is rewritten to the operand form first |
 | Tile | Static shapes with constant repeats become a broadcast: a unit dim is inserted before each repeated extent above one, `hip.expand` broadcasts the repeats, and a `tensor.collapse_shape` merges each repeat with its extent. The rocMLIR fusion folds these views into a neighbouring kernel; otherwise the expand kernel runs. A zero repeat, a dynamic shape, or a broadcast rank above 8 uses the custom HIP Tile kernel |

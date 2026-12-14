@@ -382,6 +382,26 @@ HIP_KERNEL_API int hip_elementwise_where(
     int hip_dtype);
 
 /* =========================================================================
+ * Reduction of an elementwise product
+ * =========================================================================
+ *
+ * output = sum (mean == 0) or mean (mean != 0) of lhs * rhs over the
+ * `num_axes` adjacent axes of their broadcast shape that start at
+ * `first_axis`. The operands (ranks up to 8) broadcast under the NumPy
+ * rules; along the reduced axes each has the broadcast extents or extent 1
+ * throughout. `output` holds the remaining axes in order, row-major. `lhs`
+ * and `rhs` may be one buffer.
+ *
+ * Supported hip_dtype: HIP_DTYPE_FLOAT32, HIP_DTYPE_FLOAT16 (both operands
+ * and the output); products are accumulated in fp32.
+ * Returns: 0 on success, non-zero on failure.
+ */
+HIP_KERNEL_API int hip_reduce_product(
+    void* stream, const void* lhs, const void* rhs, void* output,
+    const int64_t* lhs_shape, int lhs_rank, const int64_t* rhs_shape,
+    int rhs_rank, int first_axis, int num_axes, int mean, int hip_dtype);
+
+/* =========================================================================
  * Quantized elementwise (Q(DQ(A) [OP] DQ(B))), OP belongs to {+,-,*,/}
  * =========================================================================
  *
