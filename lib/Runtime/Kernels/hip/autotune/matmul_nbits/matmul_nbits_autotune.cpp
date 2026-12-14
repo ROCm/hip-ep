@@ -514,7 +514,8 @@ Result resolve(const Request& request, WmmaValidator wmma_valid,
   // gfx1151, M=1 N=2048 K=4096 at block 128, the nearest point (cfg 0) runs
   // 38 us and the block-32 config (cfg 9) 23.8 us.
   if (classified && phase == fbs::MatmulNbitsPhase::DecodeDp4a &&
-      gs != fbs::MatmulNbitsGroupSize::G32) {
+      gs != fbs::MatmulNbitsGroupSize::G32 &&
+      gs != fbs::MatmulNbitsGroupSize::Any) {
     const uint32_t m = static_cast<uint32_t>(request.m < 1 ? 1 : request.m);
     auto exactIn = [&](decltype(git) it) -> const Point* {
       if (it == t.groups.end()) return nullptr;

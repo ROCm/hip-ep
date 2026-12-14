@@ -193,6 +193,62 @@ static void intervalChecks() {
 
 static bool acceptGemv(void *, const mna::GemvAnswer &) { return true; }
 
+static void crossGroupDp4aChecks() {
+  fbs::MatmulNbitsAutotuneLutT doc;
+  doc.schema_version = 5;
+  doc.gpu_arch = "gfx1151";
+  doc.kernel_abi = "matmul_nbits-v1";
+  for (int threads : {64, 128})
+    doc.configs.emplace_back(fbs::MatmulNbitsConfigKind::Gemv, 0, 0, 0, 0, 0, 0,
+                             0, threads, 2);
+  const auto point = [&](fbs::MatmulNbitsGroupSize group, int config, int n) {
+    doc.points.emplace_back(fbs::MatmulNbitsPhase::DecodeDp4a,
+                            fbs::MatmulNbitsBits::B4, group,
+                            fbs::MatmulNbitsZeroPoint::Symmetric,
+                            fbs::MatmulNbitsRowStride::Any, config, 1, n, 4096);
+  };
+  point(fbs::MatmulNbitsGroupSize::G32, 0, 2048);
+  point(fbs::MatmulNbitsGroupSize::G128, 1, 2049);
+  loadFixture(doc);
+
+  mna::Request q;
+  q.phase = mna::Phase::DecodeDp4a;
+  q.bits = 4;
+  q.m = 1;
+  q.n = 2048;
+  q.k = 4096;
+  q.group_size = 128;
+  auto answer = mna::resolve(q, nullptr, acceptGemv, nullptr);
+  CHECK(answer.source == mna::Source::Exact && answer.gemv.threads == 64,
+        "same-shape G32 config must precede a G128 nearest point");
+  auto rejectDonor =
+      +[](void *, const mna::GemvAnswer &a) { return a.threads != 64; };
+  answer = mna::resolve(q, nullptr, rejectDonor, nullptr);
+  CHECK(answer.source == mna::Source::Nearest && answer.gemv.threads == 128,
+        "rejected G32 config must fall through to the G128 lookup");
+  auto different = q;
+  different.has_zp = true;
+  CHECK(mna::resolve(different, nullptr, acceptGemv, nullptr).source ==
+            mna::Source::None,
+        "symmetric config must not be borrowed for an asymmetric request");
+  different = q;
+  different.phase = mna::Phase::Decode;
+  CHECK(mna::resolve(different, nullptr, acceptGemv, nullptr).source ==
+            mna::Source::None,
+        "this fallback must not affect non-dp4a phases");
+  different = q;
+  different.group_size = 1024;
+  CHECK(mna::resolve(different, nullptr, acceptGemv, nullptr).source ==
+            mna::Source::None,
+        "unclassified group sizes must not borrow a G32 config");
+
+  point(fbs::MatmulNbitsGroupSize::G128, 1, 2048);
+  loadFixture(doc);
+  answer = mna::resolve(q, nullptr, acceptGemv, nullptr);
+  CHECK(answer.source == mna::Source::Exact && answer.gemv.threads == 128,
+        "a native G128 exact config must precede the G32 config");
+}
+
 static void u2Checks() {
   fbs::MatmulNbitsAutotuneLutT doc;
   doc.schema_version = 5;
@@ -598,6 +654,8 @@ int main() {
 #endif
   intervalChecks();
   std::printf("interval/compatibility checks: %d failure(s)\n", failures);
+  crossGroupDp4aChecks();
+  std::printf("cross-group dp4a checks: %d failure(s)\n", failures);
   u2Checks();
   std::printf("B2 lookup/isolation checks: %d failure(s)\n", failures);
   compactChecks();
