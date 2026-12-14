@@ -23,7 +23,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | Add | Custom HIP kernel |
 | ImageScaler | Decomposed to `hip.mul`, or `hip.add` then `hip.mul` when the per-channel bias is non-zero. NCHW only; bias broadcasts as `1xCx1x1`. |
 | Sum | Decomposed to Add. Variadic elementwise sum with NumPy broadcast; same rank and dtype limits as Add |
-| Softmax | Custom HIP kernel. Last axis only; a missing `axis` is accepted for rank 2. f16/f32; the kernel also takes bf16, but the MorphiZen importer maps ONNX BFLOAT16 to f32 today |
+| Softmax | Custom HIP kernel. Last axis only; a missing `axis` is accepted for rank 2. f16/f32; the kernel also takes bf16, but the MorphiZen importer maps ONNX BFLOAT16 to f32 today. Between a per-tensor DequantizeLinear (to f32) and a per-tensor saturating QuantizeLinear of one 8- or 16-bit storage type, the three run as one kernel that reads and writes the codes (`hip-fusion-transform`, see "Quantized I/O of a float kernel" below) |
 | Sigmoid | Custom HIP kernel |
 | Tanh | Custom HIP kernel |
 | Softplus | Custom HIP kernel (f32/f16) |
@@ -91,11 +91,11 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | ArgMax | Custom HIP kernel. f16, bf16, f32, f64, i8, ui8, i16, ui16, i32, and i64; rank 1–8. ui32 and ui64 are not supported. An empty reduction axis fails. NaN outranks every number; the first NaN wins unless select_last_index keeps the last. |
 | Compress | Custom HIP kernel; a dynamic selected extent is scanned and read back before allocation |
 | OneHot | Custom HIP kernel |
-| LayerNormalization | Custom HIP kernel. A last-axis LayerNorm written as primitives (`ReduceMean` / `Sub` / square / `ReduceMean` / `Add(eps)` / `Sqrt` or `Pow` / `Div`, `Reciprocal` or `Mul`, optional per-channel scale and bias) is folded into one `hip.layer_norm` by `hip-fold-layer-norm`, which runs in the shared ONNX->HIP head, so both the default and the rocMLIR flows get it. A preceding same-shape residual `Add` over the last axis is folded into the same kernel |
-| InstanceNormalization | Custom HIP kernel. Rows of 16K elements or more use the GroupNorm split reduction with one channel per group |
-| BatchNormalization | Custom HIP kernel; inference only (`training_mode` stays on ONNX) |
+| LayerNormalization | Custom HIP kernel. A last-axis LayerNorm written as primitives (`ReduceMean` / `Sub` / square / `ReduceMean` / `Add(eps)` / `Sqrt` or `Pow` / `Div`, `Reciprocal` or `Mul`, optional per-channel scale and bias) is folded into one `hip.layer_norm` by `hip-fold-layer-norm`, which runs in the shared ONNX->HIP head, so both the default and the rocMLIR flows get it. A preceding same-shape residual `Add` over the last axis is folded into the same kernel. Between a per-tensor DequantizeLinear (to f32) and a per-tensor saturating QuantizeLinear of one 8- or 16-bit storage type, the three run as one kernel that reads and writes the codes (`hip-fusion-transform`, see "Quantized I/O of a float kernel" below) |
+| InstanceNormalization | Custom HIP kernel. Rows of 16K elements or more use the GroupNorm split reduction with one channel per group. Between a per-tensor DequantizeLinear (to f32) and a per-tensor saturating QuantizeLinear of one 8- or 16-bit storage type, the three run as one kernel that reads and writes the codes (`hip-fusion-transform`, see "Quantized I/O of a float kernel" below) |
+| BatchNormalization | Custom HIP kernel; inference only (`training_mode` stays on ONNX). Between a per-tensor DequantizeLinear (to f32) and a per-tensor saturating QuantizeLinear of one 8- or 16-bit storage type, the three run as one kernel that reads and writes the codes (`hip-fusion-transform`, see "Quantized I/O of a float kernel" below) |
 | GroupNorm (`com.microsoft`) | Custom HIP kernel; optional SiLU, NCHW or NHWC; f16, bf16, f32 and f64. Groups of 16K elements or more (`HIPDNN_EP_GROUPNORM_SPLIT_SIZE` overrides the threshold) use a split reduction over the runtime workspace, sized from the device's unit count and threads per unit; the result is deterministic. A channels-first apply past HIP's 32-bit launch limit runs on a capped grid with 64-bit indices (`HIPDNN_EP_GROUPNORM_APPLY_MAX_BLOCKS` lowers the cap for testing) |
-| GroupNormalization | Same kernel as GroupNorm, NCHW, for the opset-21 per-channel scale and bias. The channel dimension must be static. The opset-18 per-group form is not supported |
+| GroupNormalization | Same kernel as GroupNorm, NCHW, for the opset-21 per-channel scale and bias. The channel dimension must be static. The opset-18 per-group form is not supported. Between a per-tensor DequantizeLinear (to f32) and a per-tensor saturating QuantizeLinear of one 8- or 16-bit storage type, the three run as one kernel that reads and writes the codes (`hip-fusion-transform`, see "Quantized I/O of a float kernel" below) |
 | SkipLayerNormalization (`com.microsoft`) | Custom HIP kernel, add and norm fused, including the optional input bias. A skip of whole trailing rows (`[S, H]` or `[1, S, H]` against `[B, S, H]`) is fused too; any other broadcasting skip is decomposed to Add + LayerNormalization |
 | EmbedLayerNormalization (`com.microsoft`) | Decomposed to Gather + Add + LayerNormalization. f16/f32 tables, i32 indices. A missing position-id input uses `0 .. sequence-1` when the sequence length is static. `mask_index` is the count of ones along the sequence; with no mask it is zeros |
 | RMSNormalization | Custom HIP kernel |
@@ -130,7 +130,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | QLinearMul (`com.microsoft`) | Decomposed to DequantizeLinear + Mul + QuantizeLinear; per-tensor scales fuse to `hip.qmul` |
 | QLinearConcat (`com.microsoft`) | Decomposed to DequantizeLinear + Concat + QuantizeLinear |
 | QLinearGlobalAveragePool (`com.microsoft`) | Decomposed to DequantizeLinear + GlobalAveragePool + QuantizeLinear. `channels_last` is transposed around the pool |
-| QLinearAveragePool (`com.microsoft`) | Decomposed to DequantizeLinear + AveragePool + QuantizeLinear. `channels_last` is transposed around the pool. Rank 3–5, int8 or uint8. Omitted strides are 1. `y_zero_point` may be omitted |
+| QLinearAveragePool (`com.microsoft`) | Decomposed to DequantizeLinear + AveragePool + QuantizeLinear, which then run as one pool kernel on the codes when the pool is the direct reader of the dequantize (not through the `channels_last` transposes). `channels_last` is transposed around the pool. Rank 3–5, int8 or uint8. Omitted strides are 1. `y_zero_point` may be omitted |
 | QLinearLeakyRelu (`com.microsoft`) | Decomposed to DequantizeLinear + LeakyRelu + QuantizeLinear. int8 or uint8. `alpha` defaults to 0.01. `Y_zero_point` may be omitted |
 | QLinearMatMul | Custom HIP kernel. Rank-2 8-bit. A and Y scales and zero points are per-tensor. B's scale and zero point are per-tensor or one value per column. Separate from the `hip.qmatmul` QDQ fusion. With `HIPDNN_EP_ROCMLIR=1`, constant parameters move it to a rocMLIR i8 matmul with a fused requantize; ui8 B or a non-zero B zero point add a second i8 matmul over the zero point |
 | LinearAttention (`com.microsoft`) | Custom HIP kernel |
@@ -146,9 +146,9 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | Trilu | Custom HIP kernel. Keeps the upper or lower triangle of the last two dimensions; `k` must be a constant scalar |
 | Clip | Decomposed to Max + Min |
 | HardSigmoid | Decomposed to Mul + Add + Clip (`alpha` defaults to 0.2, `beta` to 0.5). f16 and f32 only; bf16 and f64 are left to another EP, since the emitted elementwise ops have no runtime path for them |
-| MaxPool | Custom HIP kernel (f16/bf16/f32/f64, and i8/ui8) |
-| AveragePool | Custom HIP kernel. A pool whose one window covers the whole input (static spatial extents, kernel at least the input extent, no padding or dilation, f16/f32) becomes `hip.reduce_mean` over the spatial dims; a kernel larger than the input (`ceil_mode`) divides by the number of input elements |
-| LpPool | Custom HIP kernel |
+| MaxPool | Custom HIP kernel (f16/bf16/f32/f64, and i8/ui8). Between a per-tensor DequantizeLinear (to f32) and a per-tensor saturating QuantizeLinear of one 8- or 16-bit storage type, the three run as one kernel that reads and writes the codes (`hip-fusion-transform`, see "Quantized I/O of a float kernel" below) |
+| AveragePool | Custom HIP kernel. A pool whose one window covers the whole input (static spatial extents, kernel at least the input extent, no padding or dilation, f16/f32) becomes `hip.reduce_mean` over the spatial dims; a kernel larger than the input (`ceil_mode`) divides by the number of input elements. Between a per-tensor DequantizeLinear (to f32) and a per-tensor saturating QuantizeLinear of one 8- or 16-bit storage type, the three run as one kernel that reads and writes the codes (`hip-fusion-transform`, see "Quantized I/O of a float kernel" below) |
+| LpPool | Custom HIP kernel. Between a per-tensor DequantizeLinear (to f32) and a per-tensor saturating QuantizeLinear of one 8- or 16-bit storage type, the three run as one kernel that reads and writes the codes (`hip-fusion-transform`, see "Quantized I/O of a float kernel" below) |
 | Resize | Custom HIP kernel. nearest and linear on f16/bf16/f32/f64 and on int8/uint8. Integer linear interpolates the stored codes and truncates toward zero. A dynamic extent comes from a constant `scales` vector, or from a `sizes` vector read back to a host index when `scales` is absent. Window scales known only at run time are read back to the host once each; they size the output and are passed to the kernel, which samples with them. The copied N/C prefix scales must be constant 1 |
 | Upsample | Lowered through Resize (`asymmetric`, nearest `floor`). Schema 9 passes `scales` as an input; opset 7–8 stores them as an f32 attribute |
 | GridSample | Custom HIP kernel |
@@ -186,5 +186,20 @@ These operations are handled through standard MLIR transformations and generally
 | SpaceToDepth | `tensor.expand_shape`, `hip.transpose`, `tensor.collapse_shape` | Rank-4 NCHW. `blocksize >= 1`, `H` and `W` divisible by `blocksize`, and output `[N, C * blocksize^2, H / blocksize, W / blocksize]`. Inverse of DepthToSpace `DCR`. `blocksize == 1` is the input |
 
 ## Fusion and preprocessing
+
+### Quantized I/O of a float kernel
+
+A `DequantizeLinear -> op -> QuantizeLinear` chain runs as three launches through two f32 tensors. For the ops below `hip-fusion-transform` moves the two into the op's kernel: the op keeps its name, operands and attributes, reads and writes the quantized codes, and carries the parameters of the two ends as `qdq_input_scale`, `qdq_input_zp`, `qdq_output_scale` and `qdq_output_zp`. The kernel dequantizes each element it reads and quantizes each element it writes with the arithmetic of the two ops it replaces, and computes in fp32 as before.
+
+| Op | Quantized form |
+|---|---|
+| Softmax (last axis) | `hip.miopen.softmax` |
+| AveragePool, MaxPool, LpPool | `hip.pool`, without the argmax output. A MaxPool between matching parameters can also compare the codes directly |
+| LayerNormalization | `hip.layer_norm`, without the mean and inverse-deviation outputs; scale and bias stay fp32 |
+| Add of two dequantized tensors, then LayerNormalization | `hip.skip_layer_norm`: both addends stay codes, the second with its own `qdq_input2_scale` and `qdq_input2_zp` |
+| InstanceNormalization, GroupNormalization, GroupNorm (`com.microsoft`) | `hip.instance_norm`, `hip.group_norm`; scale and bias stay fp32 |
+| BatchNormalization | `hip.batch_norm`; scale, bias, mean and variance stay fp32 |
+
+Conditions: per-tensor scales that are positive constants, constant or absent zero points, one 8- or 16-bit storage type on both ends (the two ends may have different parameters), a dequantize to f32, a saturating quantize, no blocked or packed int4 quantization, and the float result read by the quantize only. Anything else keeps the three ops. The rewrite applies on the default flow and with `HIPDNN_EP_ROCMLIR=1`; the rocMLIR fusion does not take these ops into a kernel.
 
 The frontend also recognizes or simplifies selected patterns before operation conversion, including approximate/FastGelu chains, Erf-based Gelu chains, the exported GroupNorm decomposition (Reshape to `[0, G, -1]`, InstanceNormalization with unit scale and zero bias, Reshape back, per-channel Mul/Add and an optional SiLU, fused into one GroupNorm; the unit scale and zero bias must be inline constants, so an initializer above the ORT bridge copy threshold keeps the unfused form), supported Pow forms, LpNormalization decompositions, CastLike simplification, and model-exporter cleanup patterns.
