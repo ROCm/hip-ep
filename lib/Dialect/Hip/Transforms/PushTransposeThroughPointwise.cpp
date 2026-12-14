@@ -294,6 +294,8 @@ struct PushTransposeThroughPointwisePass
         llvm::to_vector(block.getOps<TransposeOp>());
     for (size_t next = 0; next < worklist.size(); ++next) {
       TransposeOp transpose = worklist[next];
+      if (transpose->getNumResults() != 1)
+        continue;
       Value transposed = transpose->getResult(0);
       if (transposed.use_empty()) {
         eraseWithInit(rewriter, transpose);
