@@ -34,6 +34,8 @@
 #include "mlir/Interfaces/DestinationStyleOpInterface.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 
+#include "llvm/ADT/SetVector.h"
+
 namespace hip {
 namespace fusion_transform {
 namespace {
@@ -76,6 +78,10 @@ struct LinearAttentionCastFold
     if (!hasElementType(op.getPresentState(), &mlir::Type::isF32) ||
         !hasElementType(op.getOutput(), &mlir::Type::isF32))
       return rewriter.notifyMatchFailure(op, "not an f32 tensor op");
+    // beta_sigmoid rounds sigmoid(beta) to the per-token element type. An f32
+    // op took that sigmoid in f32; narrowing the type would round it to f16.
+    if (op.getBetaSigmoid())
+      return rewriter.notifyMatchFailure(op, "beta_sigmoid rounds to io type");
 
     llvm::SmallVector<mlir::OpOperand *, 5> operands = {
         &op.getQueryMutable(), &op.getKeyMutable(), &op.getValueMutable()};
@@ -126,7 +132,10 @@ struct LinearAttentionCastFold
     if (oldInit && mlir::isOpTriviallyDead(oldInit))
       rewriter.eraseOp(oldInit);
 
-    for (mlir::hip::CastOp cast : casts) {
+    // Several operands may share one cast; erase each cast once.
+    llvm::SmallSetVector<mlir::hip::CastOp, 5> uniqueCasts(casts.begin(),
+                                                           casts.end());
+    for (mlir::hip::CastOp cast : uniqueCasts) {
       mlir::Value widened = cast->getResult(0);
       if (!llvm::all_of(widened.getUsers(), [](mlir::Operation *user) {
             return mlir::isa<mlir::tensor::DimOp>(user);
