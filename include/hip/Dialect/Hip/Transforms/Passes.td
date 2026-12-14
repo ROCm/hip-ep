@@ -1217,7 +1217,9 @@ def ExternalizeConstantsPass
     With `skip-constant-data`, the same applies to the fc1 / fc2 weights,
     scales, and bias of a `hip.qmoe` that has no zero points, when each of
     them is a file-backed carrier used only by that `hip.qmoe` as expert data.
-    A `hip.qmoe` gets all of them disk-resident or none.
+    A `hip.qmoe` gets all of them disk-resident or none. `qmoe-expert-offload`
+    set to false keeps every `hip.qmoe` expert table in the GPU constants
+    layout.
 
     This pass preserves full-sidecar, streaming, and hybrid skip-data behavior.
     It must run after all constant producers and shape inference, and before
@@ -1233,7 +1235,11 @@ def ExternalizeConstantsPass
     Option<"skipConstantData", "skip-constant-data", "bool",
            /*default=*/"false",
            "Use existing streaming/hybrid source metadata instead of writing "
-           "all constant bytes to constants.bin">
+           "all constant bytes to constants.bin">,
+    Option<"qmoeExpertOffload", "qmoe-expert-offload", "bool",
+           /*default=*/"true",
+           "With skip-constant-data, serve eligible hip.qmoe expert tables "
+           "from disk through the runtime expert cache">
   ];
   let dependentDialects = [
     "mlir::hip::HipDialect",

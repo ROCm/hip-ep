@@ -725,6 +725,7 @@ bool CompilerDriver::runMLIRPasses(
     tailOpts.externalizeMinNumElements =
         mlir::hip::kDefaultExternalizeMinNumElements;
     tailOpts.skipConstantData = options.skip_constant_data;
+    tailOpts.qmoeExpertOffload = options.qmoe_expert_offload;
     mlir::hip::buildOnnxToHipPipelineTail(pm, tailOpts, fileSystem_);
 
     mlir::hip::HipToLLVMPipelineOptions rocMlirLlvmOpts;
@@ -748,6 +749,7 @@ bool CompilerDriver::runMLIRPasses(
     ggmlOpts.externalizeMinNumElements =
         mlir::hip::kDefaultExternalizeMinNumElements;
     ggmlOpts.skipConstantData = options.skip_constant_data;
+    ggmlOpts.qmoeExpertOffload = options.qmoe_expert_offload;
     mlir::hip::buildGgmlToHipPipeline(pm, ggmlOpts, fileSystem_);
 
     mlir::hip::HipToLLVMPipelineOptions hipToLlvmOpts;
@@ -759,6 +761,7 @@ bool CompilerDriver::runMLIRPasses(
     onnxToHipOpts.externalizeMinNumElements =
         mlir::hip::kDefaultExternalizeMinNumElements;
     onnxToHipOpts.skipConstantData = options.skip_constant_data;
+    onnxToHipOpts.qmoeExpertOffload = options.qmoe_expert_offload;
 
     mlir::hip::buildOnnxToHipPipeline(pm, onnxToHipOpts, fileSystem_);
 

@@ -293,8 +293,9 @@ class ConstantExternalizer {
 public:
   ConstantExternalizer(ModuleOp module, morphizen::FileSystem &fs,
                        int64_t minElements, bool skipData,
-                       bool allowMemorySources)
+                       bool qmoeExpertOffload, bool allowMemorySources)
       : module(module), fs(fs), minElements(minElements), skipData(skipData),
+        qmoeExpertOffload(qmoeExpertOffload),
         allowMemorySources(allowMemorySources),
         binFileName(moduleBaseName(module) + ".constants.bin") {}
 
@@ -431,7 +432,7 @@ private:
   // offloaded QMoEs share one expert layout because the runtime serves them
   // from one slot cache.
   void collectOffloadedQMoEExperts() {
-    if (!skipData || minElements <= 0) {
+    if (!skipData || !qmoeExpertOffload || minElements <= 0) {
       return;
     }
     SmallVector<Type, 6> layout;
@@ -856,6 +857,7 @@ private:
   morphizen::FileSystem &fs;
   int64_t minElements;
   bool skipData;
+  bool qmoeExpertOffload;
   bool allowMemorySources;
   std::string binFileName;
   size_t externalizedCount = 0;
@@ -871,9 +873,10 @@ struct ExternalizeConstantsPass
   using ExternalizeConstantsPassBase::ExternalizeConstantsPassBase;
 
   ExternalizeConstantsPass(morphizen::FileSystem *fs, int64_t minElements,
-                           bool skipConstantData)
+                           bool skipConstantData, bool qmoeExpertOffload)
       : fileSystem(fs), fsMinElements(minElements),
-        fsSkipConstantData(skipConstantData) {}
+        fsSkipConstantData(skipConstantData),
+        fsQMoEExpertOffload(qmoeExpertOffload) {}
 
   void runOnOperation() override {
     ModuleOp module = getOperation();
@@ -884,6 +887,8 @@ struct ExternalizeConstantsPass
         fileSystem ? fsMinElements : externalizeMinNumElements.getValue();
     bool skipData =
         fileSystem ? fsSkipConstantData : skipConstantData.getValue();
+    bool expertOffload =
+        fileSystem ? fsQMoEExpertOffload : qmoeExpertOffload.getValue();
     if (!fs) {
       StringRef outputDir = externalizeOutputDir.getValue();
       fallback = std::make_unique<DiskFileSystem>(
@@ -892,7 +897,7 @@ struct ExternalizeConstantsPass
     }
 
     ConstantExternalizer externalizer(module, *fs, minElements, skipData,
-                                      allowMemorySources);
+                                      expertOffload, allowMemorySources);
     if (failed(externalizer.buildPlan()) ||
         failed(externalizer.writeArtifacts())) {
       signalPassFailure();
@@ -904,15 +909,17 @@ struct ExternalizeConstantsPass
   morphizen::FileSystem *fileSystem = nullptr;
   int64_t fsMinElements = 0;
   bool fsSkipConstantData = false;
+  bool fsQMoEExpertOffload = true;
 };
 
 } // namespace
 
 std::unique_ptr<mlir::Pass>
 createExternalizeConstantsPass(morphizen::FileSystem *fs,
-                               int64_t minNumElements, bool skipConstantData) {
-  return std::make_unique<ExternalizeConstantsPass>(fs, minNumElements,
-                                                    skipConstantData);
+                               int64_t minNumElements, bool skipConstantData,
+                               bool qmoeExpertOffload) {
+  return std::make_unique<ExternalizeConstantsPass>(
+      fs, minNumElements, skipConstantData, qmoeExpertOffload);
 }
 
 } // namespace hip

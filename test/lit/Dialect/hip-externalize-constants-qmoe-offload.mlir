@@ -4,9 +4,13 @@
 // RUN: split-file %s %t
 // RUN: hip-mlir-opt --hip-externalize-constants='externalize-min-num-elements=1 skip-constant-data=true' %t/experts.mlir | FileCheck %s
 // RUN: hip-mlir-opt --hip-externalize-constants='externalize-min-num-elements=1 skip-constant-data=true' %t/mixed.mlir | FileCheck %s --check-prefix=MIXED
+// RUN: hip-mlir-opt --hip-externalize-constants='externalize-min-num-elements=1 skip-constant-data=true qmoe-expert-offload=false' %t/experts.mlir | FileCheck %s --check-prefix=OFF
 
 // CHECK: module attributes
 // CHECK-SAME: hipdnn.constant_source_kinds = array<i32: 4, 4, 4, 4, 4, 4, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2>
+// OFF: module attributes
+// OFF-SAME: hipdnn.constant_source_kinds = array<i32: 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2>
+// OFF-NOT: disk_resident
 // MIXED: module attributes
 // MIXED-SAME: hipdnn.constant_source_kinds = array<i32: 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2>
 

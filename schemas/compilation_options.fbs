@@ -31,6 +31,10 @@ table CompilationOptions {
   // HIPDNN_EP_ROCMLIR and HIPDNN_EP_ROCMLIR_AUTOTUNE (hip-compiler and other
   // callers without provider options).
   rocmlir: RocMlirSelection;
+  // With skip_constant_data, serve eligible QMoE expert tables from disk
+  // through the runtime expert cache. The EP sets it false for
+  // HIPDNN_EP_QMOE_EXPERT_OFFLOAD=0.
+  qmoe_expert_offload: bool = true;
 }
 
 root_type CompilationOptions;
