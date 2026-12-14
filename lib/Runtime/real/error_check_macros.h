@@ -41,6 +41,26 @@
     }                                                                          \
   } while (0)
 
+// Explains a hipblasLtMatmul failure after the algorithm heuristic found no
+// algorithm and the call ran with hipBLASLt's default algorithm (algo=nullptr).
+// A plain "hipBLAS error ... status=3" does not say why. The usual cause is a
+// hipBLASLt whose library directory has no Tensile data for this GPU (for
+// example Ubuntu's libhipblaslt1 on gfx1150): hipBLASLt then logs "rocblaslt
+// error: Cannot read .../TensileLibrary_lazy_<gfx>.dat" earlier in the log.
+// Only reports; the caller still fails the op.
+static inline void hipep_report_default_algo_failure(const char *op,
+                                                     long long M, long long N,
+                                                     long long K, int status) {
+  fprintf(stderr,
+          "%s: hipblasLtMatmul with hipBLASLt's default algorithm failed "
+          "(status=%d) for M=%lld N=%lld K=%lld, after the heuristic found no "
+          "algorithm. hipBLASLt probably has no kernels for this GPU: look "
+          "above for 'rocblaslt error: Cannot read ... "
+          "TensileLibrary_lazy_<gfx>.dat', and use a hipBLASLt built for this "
+          "GPU (its hipblaslt/library directory must have that file).\n",
+          op, status, M, N, K);
+}
+
 // Best-effort cleanup: re-export from shared header for convenience.
 #include "../hip_cleanup.h"
 
