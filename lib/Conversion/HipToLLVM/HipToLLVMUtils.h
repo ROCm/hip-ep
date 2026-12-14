@@ -76,6 +76,11 @@ inline constexpr const char *kWrapSkipSimplifiedLayerNormMixed =
     "wrap_skip_simplified_layer_norm_mixed";
 inline constexpr const char *kWrapLayerNormalization =
     "wrap_layer_normalization";
+// The layer norm with quantized I/O: the arguments of
+// wrap_layer_normalization, the type code of the codes and the four of
+// appendQdqIoArgs.
+inline constexpr const char *kWrapLayerNormalizationQdq =
+    "wrap_layer_normalization_qdq";
 inline constexpr const char *kWrapSkipLayerNorm = "wrap_skip_layer_norm";
 inline constexpr const char *kWrapInstanceNormalization =
     "wrap_instance_normalization";

@@ -807,6 +807,16 @@ inline bool hasQdqIoKernel(mlir::Operation *op) {
   // form does not need them to match.)
   if (auto pool = mlir::dyn_cast<mlir::hip::PoolOp>(op))
     return pool.getOutputs().size() == 1;
+  // A layer norm that writes the normalized rows only. Scale and bias stay
+  // float; the kernel reads them as fp32.
+  if (auto norm = mlir::dyn_cast<mlir::hip::LayerNormOp>(op)) {
+    auto isF32 = [](mlir::Value value) {
+      auto type = mlir::dyn_cast<mlir::ShapedType>(value.getType());
+      return type && type.getElementType().isF32();
+    };
+    return norm.getOutputs().size() == 1 && isF32(norm.getScale()) &&
+           (!norm.getBias() || isF32(norm.getBias()));
+  }
   return false;
 }
 

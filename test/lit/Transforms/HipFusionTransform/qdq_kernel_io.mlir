@@ -418,3 +418,42 @@ func.func @max_pool_with_indices(%ctx: !hip.context,
 
   return %q : tensor<1x4x4x4xui8>
 }
+
+// -----
+
+// A layer norm: the rows become codes, scale and bias stay fp32.
+// CHECK-LABEL: func.func @qdq_layer_norm
+// CHECK-SAME:  (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<2x197x768xui8>, %[[G:.*]]: tensor<768xf32>, %[[B:.*]]: tensor<768xf32>) -> tensor<2x197x768xui8> {
+// CHECK-NEXT:    %[[INIT:.*]] = tensor.empty() : tensor<2x197x768xui8>
+// CHECK-NEXT:    %[[N:.*]] = hip.layer_norm(%[[CTX]]) ins(%[[X]], %[[G]], %[[B]] : tensor<2x197x768xui8>, tensor<768xf32>, tensor<768xf32>) outs(%[[INIT]] : tensor<2x197x768xui8>) {qdq_input_scale = 2.000000e-02 : f32, qdq_input_zp = 128 : i64, qdq_output_scale = 3.500000e-02 : f32, qdq_output_zp = 110 : i64} : tensor<2x197x768xui8>
+// CHECK-NEXT:    return %[[N]] : tensor<2x197x768xui8>
+// CHECK-NEXT:  }
+func.func @qdq_layer_norm(%ctx: !hip.context, %x: tensor<2x197x768xui8>,
+    %g: tensor<768xf32>, %b: tensor<768xf32>) -> tensor<2x197x768xui8> {
+  %in_s = hip.constant {value = dense<2.000000e-02> : tensor<f32>} : tensor<f32>
+  %in_z = hip.constant {value = dense<128> : tensor<ui8>} : tensor<ui8>
+  %out_s = hip.constant {value = dense<3.500000e-02> : tensor<f32>} : tensor<f32>
+  %out_z = hip.constant {value = dense<110> : tensor<ui8>} : tensor<ui8>
+
+  %e0 = tensor.empty() : tensor<2x197x768xf32>
+  %dq = hip.dequantize_linear(%ctx)
+      ins(%x, %in_s : tensor<2x197x768xui8>, tensor<f32>)
+      zero_point(%in_z : tensor<ui8>)
+      outs(%e0 : tensor<2x197x768xf32>)
+      {axis = 1 : i64, block_size = 0 : i64} : tensor<2x197x768xf32>
+
+  %e1 = tensor.empty() : tensor<2x197x768xf32>
+  %n = hip.layer_norm(%ctx)
+      ins(%dq, %g, %b : tensor<2x197x768xf32>, tensor<768xf32>, tensor<768xf32>)
+      outs(%e1 : tensor<2x197x768xf32>) : tensor<2x197x768xf32>
+
+  %e2 = tensor.empty() : tensor<2x197x768xui8>
+  %q = hip.quantize_linear(%ctx)
+      ins(%n, %out_s : tensor<2x197x768xf32>, tensor<f32>)
+      zero_point(%out_z : tensor<ui8>)
+      outs(%e2 : tensor<2x197x768xui8>)
+      {axis = 1 : i64, block_size = 0 : i64, precision = 1 : i64,
+       saturate = 1 : i64} : tensor<2x197x768xui8>
+
+  return %q : tensor<2x197x768xui8>
+}

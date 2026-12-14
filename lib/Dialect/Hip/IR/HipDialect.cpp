@@ -1737,7 +1737,13 @@ LogicalResult LayerNormOp::verify() {
     dataOperands.push_back(b);
   for (Value out : getOutputs())
     dataOperands.push_back(out);
-  return verifyDpsComputeOp(*this, dataOperands, /*numInits=*/numOutputs);
+  if (failed(
+          verifyDpsComputeOp(*this, dataOperands, /*numInits=*/numOutputs)))
+    return failure();
+  // Quantized I/O covers the normalized rows: no quantized mean / inv_std.
+  if (getQdqIo(getOperation()) && numOutputs != 1)
+    return emitOpError("with qdq_* attributes has one output");
+  return verifyQdqIo(getOperation(), getInput(), getOutputs().front());
 }
 
 //===----------------------------------------------------------------------===//

@@ -2557,6 +2557,15 @@ HIP_KERNEL_API int hip_layer_norm(
     int hip_dtype,
     int mean_dtype);
 
+/* hip_layer_norm with quantized I/O: `input` and `output` hold codes of
+ * hip_dtype (HIP_DTYPE_INT8, HIP_DTYPE_UINT8, HIP_DTYPE_INT16 or
+ * HIP_DTYPE_UINT16), which the kernel dequantizes and quantizes with `io`;
+ * `scale` and `bias` (may be NULL) are fp32. No mean / inv_std outputs. */
+HIP_KERNEL_API int hip_layer_norm_qdq(
+    void* stream, const void* input, const void* scale, const void* bias,
+    void* output, int64_t outer, int64_t norm_size, float epsilon,
+    int hip_dtype, const hip_qdq_io_t* io);
+
 /* Residual add fused with LayerNormalization over the last axis:
  *
  *   sum = input + skip [+ bias]       (fp32)

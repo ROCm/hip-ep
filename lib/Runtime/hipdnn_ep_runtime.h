@@ -1720,6 +1720,20 @@ int wrap_layer_normalization(RuntimeState *state, void *input, void *scale,
                              int64_t scale_num_elements,
                              int64_t element_size_bytes, int64_t axis,
                              float epsilon, int64_t stash_type);
+// hip.layer_norm with quantized I/O (its qdq_* attributes): the arguments of
+// wrap_layer_normalization, the type of the codes (data_type: INT8, UINT8,
+// INT16 or UINT16; element_size_bytes is their size) and the parameters of
+// the two ends. input and output hold codes; scale and bias are fp32; mean
+// and inv_std are null.
+int wrap_layer_normalization_qdq(RuntimeState *state, void *input, void *scale,
+                                 void *bias, void *output, void *mean,
+                                 void *inv_std, int64_t input_num_elements,
+                                 int64_t scale_num_elements,
+                                 int64_t element_size_bytes, int64_t axis,
+                                 float epsilon, int64_t stash_type,
+                                 int64_t data_type, float input_scale,
+                                 int64_t input_zp, float output_scale,
+                                 int64_t output_zp);
 
 // Residual add fused with LayerNormalization over the last axis
 // (hip.skip_layer_norm). beta, bias and input_skip_bias_sum may be nullptr.

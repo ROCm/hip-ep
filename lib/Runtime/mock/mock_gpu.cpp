@@ -3647,6 +3647,36 @@ int wrap_layer_normalization(RuntimeState *state, void *input, void *scale,
   return 0;
 }
 
+int wrap_layer_normalization_qdq(RuntimeState *state, void *input, void *scale,
+                                 void *bias, void *output, void *mean,
+                                 void *inv_std, int64_t input_num_elements,
+                                 int64_t scale_num_elements,
+                                 int64_t element_size_bytes, int64_t axis,
+                                 float epsilon, int64_t stash_type,
+                                 int64_t data_type, float input_scale,
+                                 int64_t input_zp, float output_scale,
+                                 int64_t output_zp) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_layer_normalization_qdq\n");
+    return -1;
+  }
+  (void)input;
+  (void)scale;
+  (void)output;
+  (void)mean;
+  (void)inv_std;
+  (void)element_size_bytes;
+  (void)stash_type;
+  MOCK_PRINT("[MOCK] wrap_layer_normalization_qdq(input_num_elements=%lld, "
+             "scale_num_elements=%lld, axis=%lld, epsilon=%f, dtype=%s, "
+             "bias=%s, in=(%g, %lld), out=(%g, %lld))\n",
+             (long long)input_num_elements, (long long)scale_num_elements,
+             (long long)axis, epsilon, hipdnn_ep_datatype_name(data_type),
+             bias ? "yes" : "null", (double)input_scale, (long long)input_zp,
+             (double)output_scale, (long long)output_zp);
+  return 0;
+}
+
 int wrap_skip_layer_norm(RuntimeState *state, void *input, void *skip,
                          void *gamma, void *beta, void *bias, void *output,
                          void *input_skip_bias_sum, int64_t input_num_elements,

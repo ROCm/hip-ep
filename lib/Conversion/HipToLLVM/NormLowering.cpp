@@ -366,12 +366,6 @@ struct LayerNormOpLowering : public ConvertOpToLLVMPattern<LayerNormOp> {
         i64Type, f32Type, i64Type  // axis, epsilon, stash_type
     };
 
-    FailureOr<LLVM::LLVMFuncOp> funcOp =
-        LLVM::lookupOrCreateFn(rewriter, module, kWrapLayerNormalization,
-                               paramTypes, rewriter.getI32Type());
-    if (failed(funcOp))
-      return failure();
-
     SmallVector<Value> args = {statePtr,         inputPtr,
                                scalePtr,         biasPtr,
                                outputPtr,        meanPtr,
@@ -379,6 +373,33 @@ struct LayerNormOpLowering : public ConvertOpToLLVMPattern<LayerNormOp> {
                                scaleNumElements, elementSizeBytesVal,
                                axisVal,          epsilonVal,
                                stashTypeVal};
+
+    // With quantized I/O the rows are codes and the parameters stay fp32;
+    // the entry also takes the type of the codes, which their size alone
+    // does not give, and the parameters of the two ends.
+    std::optional<QdqIo> qdqIo = getQdqIo(op.getOperation());
+    if (qdqIo) {
+      auto biasType =
+          op.getBias() ? dyn_cast<MemRefType>(op.getBias().getType())
+                       : MemRefType();
+      if (outputs.size() != 1 || !scaleType.getElementType().isF32() ||
+          (biasType && !biasType.getElementType().isF32()))
+        return rewriter.notifyMatchFailure(
+            op, "hip.layer_norm with quantized I/O takes fp32 scale and bias "
+                "and one output");
+      paramTypes.push_back(i64Type);
+      args.push_back(LLVM::ConstantOp::create(
+          rewriter, loc, i64Type,
+          rewriter.getI64IntegerAttr(getHipdnnDataType(elementType))));
+      appendQdqIoArgs(*qdqIo, rewriter, loc, paramTypes, args);
+    }
+
+    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+        rewriter, module,
+        qdqIo ? kWrapLayerNormalizationQdq : kWrapLayerNormalization,
+        paramTypes, rewriter.getI32Type());
+    if (failed(funcOp))
+      return failure();
 
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);

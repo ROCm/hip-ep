@@ -1592,7 +1592,7 @@ def Hip_LayerNormOp : Hip_DpsOp_AutoReify<"layer_norm", [AttrSizedOperandSegment
     ```
   }];
 
-  let arguments = (ins
+  let arguments = !con((ins
     Hip_ContextType:$ctx,
 
     // ONNX spec inputs 1-2 (required)
@@ -1609,7 +1609,7 @@ def Hip_LayerNormOp : Hip_DpsOp_AutoReify<"layer_norm", [AttrSizedOperandSegment
     DefaultValuedAttr<I64Attr, "-1">:$axis,
     DefaultValuedAttr<F32Attr, "9.99999974E-6">:$epsilon,
     DefaultValuedAttr<I64Attr, "1">:$stash_type
-  );
+  ), Hip_QdqIoAttrs);
 
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(`
