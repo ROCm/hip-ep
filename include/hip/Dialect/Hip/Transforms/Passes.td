@@ -448,6 +448,13 @@ def DecomposeMultiHeadAttentionPass
     every f16 op on the runtime kernel for a caller whose target or settings
     rule that fusion out. f32 is not affected: the runtime kernel cannot run
     it.
+
+    A score tensor [batch, heads, query sequence, key sequence] of more than
+    INT32_MAX elements is split only for that merge, which never writes the
+    scores to memory: the unmerged matmul, mask, and softmax kernels index
+    the score buffer with 32-bit offsets. With decompose-f16=false such an op
+    stays on the runtime kernel, f32 included: the runtime kernel rejects
+    f32, which is an error instead of a wrapped offset.
   }];
   let options = [
     Option<"prefillMinScores", "prefill-min-scores", "int64_t",
@@ -460,7 +467,8 @@ def DecomposeMultiHeadAttentionPass
            "Decompose f16 attention. False keeps every f16 op on the runtime "
            "kernel, whose scores stay in fp32. Set it false when the "
            "attention fusion will not merge the split, since f16 scores "
-           "would overflow in memory.">
+           "would overflow in memory. False also keeps an f32 op whose score "
+           "tensor has more than INT32_MAX elements.">
   ];
   let dependentDialects = [
     "mlir::hip::HipDialect",

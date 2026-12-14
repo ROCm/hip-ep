@@ -13,6 +13,7 @@
 #include <mlir/Transforms/GreedyPatternRewriteDriver.h>
 
 #include <cmath>
+#include <limits>
 
 namespace mlir::hip {
 #define GEN_PASS_DEF_DECOMPOSEMULTIHEADATTENTIONPASS
@@ -130,6 +131,17 @@ Value additiveKeyMask(PatternRewriter &rewriter, Location loc, Value ctx,
   return select(padded, fill, zero);
 }
 
+// Whether the product of `dims` (all non-negative) is above INT32_MAX,
+// without overflowing int64_t.
+static bool exceedsInt32Elements(ArrayRef<int64_t> dims) {
+  if (llvm::is_contained(dims, 0))
+    return false;
+  int64_t limit = std::numeric_limits<int32_t>::max();
+  for (int64_t dim : dims)
+    limit /= dim;
+  return limit == 0;
+}
+
 // Static separate query, key, and value, with an optional 1-D projection bias
 // and an optional key padding mask of per-batch lengths or [B, Sk] flags.
 // Everything else keeps the runtime hip.multi_head_attention kernel.
@@ -232,6 +244,20 @@ public:
     if (outputType.getDimSize(0) != batch || outputType.getDimSize(1) != seqQ ||
         outputType.getDimSize(2) != valueHidden)
       return rewriter.notifyMatchFailure(op, "output shape mismatch");
+
+    // Unmerged, the split writes the [B, N, Sq, Skv] scores to memory as one
+    // buffer, and the kernels that read and write it (the two matmuls, the
+    // mask add and the softmax) index it with 32-bit offsets. Only the merged
+    // rock.attention never materializes the scores. decomposeF16 is the
+    // caller's statement that the merge is on, so without it a score tensor
+    // of more than INT32_MAX elements stays on the runtime kernel. An f16 op
+    // without the merge was left above, so this holds f32 to the same rule
+    // at that size: the runtime kernel rejects f32, which is an error instead
+    // of a wrapped offset.
+    if (!decomposeF16 && exceedsInt32Elements({batch, numHeads, seqQ, seqKv}))
+      return rewriter.notifyMatchFailure(
+          op, "score tensor above INT32_MAX elements splits only for the "
+              "attention merge");
 
     Value bias = op.getBias();
     if (bias) {

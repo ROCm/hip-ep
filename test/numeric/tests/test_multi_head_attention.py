@@ -596,6 +596,78 @@ class TestMultiHeadAttentionBiasAndMask:
         )
         compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
 
+    def test_oversized_score_tensor_merges(self, rocmlir_session, monkeypatch):
+        """A score tensor past 32-bit offsets runs in the merged kernel.
+
+        B=2, N=2, Sq=Skv=46341 is 8.6e9 scores, and Sq * Skv alone exceeds
+        INT32_MAX by 4634. The split is taken only for the attention merge,
+        which never writes the scores to memory, so the result must be right
+        in every batch entry and head, at the first and the last rows. Entry 0
+        pads the keys from 30000 on; entry 1 pads none. The inputs are a few
+        MB. ORT on the CPU would need the 8.6e9 scores, so 32 query rows per
+        batch entry and head are checked against a float64 reference.
+
+        A small twin runs first: it checks the setup against ORT and shows
+        whether the target merges f16. Where it does not, the op stays on the
+        runtime kernel and the test is skipped.
+        """
+        monkeypatch.setenv("HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES", "1")
+        batch, num_heads, head_dim, seq = 2, 2, 16, 46341
+        hidden = num_heads * head_dim
+        filter_value = -10000.0
+
+        def build(seq, lengths):
+            mask = np.array(lengths, dtype=np.int32)
+            model = _make_mha_model(
+                batch,
+                seq,
+                seq,
+                num_heads,
+                head_dim,
+                mask_shape=list(mask.shape),
+                mask_filter_value=filter_value,
+            )
+            # A range of 3 gives scores a spread of about 3 after the scale,
+            # so each row weighs a few keys and a misread key shows.
+            q, k, v = _qkv_inputs(batch, seq, seq, num_heads, head_dim, scale=3.0)
+            return model, [q, k, v, mask]
+
+        model, feeds = build(16, [10, 16])
+        actual, expected = rocmlir_session.run_sample(model, feeds)
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+        if not _f16_merges(rocmlir_session):
+            pytest.skip("no f16 attention merge on this target")
+
+        model, feeds = build(seq, [30000, seq])
+        q, k, v, mask = feeds
+        assert batch * num_heads * seq * seq > np.iinfo(np.uint32).max
+        assert seq * seq > np.iinfo(np.int32).max
+        actual = rocmlir_session.run(model, feeds)[0]
+        _expect_path(rocmlir_session, decomposed=True)
+        rocmlir_session.expect(merged=1, host=0)
+        assert actual.shape == (batch, seq, hidden)
+
+        rows = np.unique(np.linspace(0, seq - 1, 32).astype(np.int64))
+        scale = 1.0 / np.sqrt(head_dim)
+        for b in range(batch):
+            for h in range(num_heads):
+                head = slice(h * head_dim, (h + 1) * head_dim)
+                scores = (
+                    q[b, rows, head].astype(np.float64)
+                    @ k[b, :, head].astype(np.float64).T
+                ) * scale
+                scores[:, mask[b] :] += filter_value
+                probs = np.exp(scores - scores.max(axis=1, keepdims=True))
+                probs /= probs.sum(axis=1, keepdims=True)
+                expected = probs @ v[b, :, head].astype(np.float64)
+                np.testing.assert_allclose(
+                    actual[b, rows, head].astype(np.float64),
+                    expected,
+                    atol=1e-2,
+                    rtol=1e-2,
+                    err_msg=f"batch {b}, head {h}",
+                )
+
     @pytest.mark.parametrize(
         "case",
         [

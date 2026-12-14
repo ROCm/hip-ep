@@ -528,6 +528,13 @@ takes head dims of at most 256, so an f16 op whose query or value head dim is
 wider stays on the runtime kernel too: its split would keep f16 scores in
 memory.
 
+A score tensor of more than INT32_MAX elements (batch x heads x query sequence
+x key sequence) is split only for this merge. The merged kernel never writes
+the scores to memory, while the unmerged matmul, mask, and softmax kernels
+index the score buffer with 32-bit offsets. So with `decompose-f16=false` such
+an op stays on the runtime kernel, f32 included: the runtime kernel rejects
+f32, which is an error instead of a wrapped offset.
+
 The fusion outlines and merges only the entry block of `main_graph`, so the pass
 splits an f16 op only there. An f16 op in an outlined If or Loop body stays on
 the runtime kernel. The scale is an f32 constant for f16 too (see below), so

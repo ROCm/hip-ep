@@ -164,3 +164,67 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x4x144xf16>,
       {num_heads = 2 : i64, scale = 1.250000e-01 : f32} : tensor<1x4x144xf16>
   return %r : tensor<1x4x144xf16>
 }
+
+// -----
+
+// An oversized score tensor: 1 batch, 2 heads, 46341 queries by 46341 keys is
+// 4,294,976,562 scores, above INT32_MAX (46341 * 46341 alone is). f16 splits
+// it only for the attention merge, which never writes the scores to memory:
+// the prefill option splits it, and decompose-f16=false keeps it on the
+// runtime kernel.
+// CHECK-LABEL: func.func @main_graph({{.*}}tensor<1x46341x32xf16>
+// DEFAULT: hip.multi_head_attention
+// DEFAULT-NOT: hip.matmul
+// DEFAULT: return
+// MIN16-NOT: hip.multi_head_attention
+// MIN16: hip.matmul
+// MIN16: hip.miopen.softmax
+// MIN16: hip.matmul
+// MIN16: return
+// MIN17-NOT: hip.multi_head_attention
+// MIN17: hip.matmul
+// MIN17: hip.miopen.softmax
+// MIN17: hip.matmul
+// MIN17: return
+// HUGE: hip.multi_head_attention
+// HUGE-NOT: hip.matmul
+// HUGE: return
+// NOF16: hip.multi_head_attention
+// NOF16-NOT: hip.matmul
+// NOF16: return
+func.func @main_graph(%ctx: !hip.context, %q: tensor<1x46341x32xf16>,
+    %k: tensor<1x46341x32xf16>, %v: tensor<1x46341x32xf16>)
+    -> tensor<1x46341x32xf16> {
+  %empty = tensor.empty() : tensor<1x46341x32xf16>
+  %r = hip.multi_head_attention(%ctx) ins(%q, %k, %v : tensor<1x46341x32xf16>,
+      tensor<1x46341x32xf16>, tensor<1x46341x32xf16>)
+      outs(%empty : tensor<1x46341x32xf16>)
+      {num_heads = 2 : i64, scale = 2.500000e-01 : f32} : tensor<1x46341x32xf16>
+  return %r : tensor<1x46341x32xf16>
+}
+
+// -----
+
+// The same oversized score tensor in f32. A small f32 op splits whatever
+// decompose-f16 says (see @f32 above), but this one splits only while the
+// caller expects the merge: unmerged kernels index the score buffer with
+// 32-bit offsets, so decompose-f16=false keeps it on the runtime kernel.
+// CHECK-LABEL: func.func @f32_oversized({{.*}}tensor<1x46341x32xf32>
+// SPLIT-NOT: hip.multi_head_attention
+// SPLIT: hip.matmul
+// SPLIT: hip.miopen.softmax
+// SPLIT: hip.matmul
+// SPLIT: return
+// KEEP: hip.multi_head_attention
+// KEEP-NOT: hip.matmul
+// KEEP: return
+func.func @f32_oversized(%ctx: !hip.context, %q: tensor<1x46341x32xf32>,
+    %k: tensor<1x46341x32xf32>, %v: tensor<1x46341x32xf32>)
+    -> tensor<1x46341x32xf32> {
+  %empty = tensor.empty() : tensor<1x46341x32xf32>
+  %r = hip.multi_head_attention(%ctx) ins(%q, %k, %v : tensor<1x46341x32xf32>,
+      tensor<1x46341x32xf32>, tensor<1x46341x32xf32>)
+      outs(%empty : tensor<1x46341x32xf32>)
+      {num_heads = 2 : i64, scale = 2.500000e-01 : f32} : tensor<1x46341x32xf32>
+  return %r : tensor<1x46341x32xf32>
+}
