@@ -182,7 +182,9 @@ int hipdnn_ep_qmoe_run(RuntimeState *state, const void *input,
   const int64_t min_avg_rows = fc1_expert_bytes < kGroupedSmallExpertBytes
                                    ? kGroupedTallMinAvgRowsSmall
                                    : kGroupedTallMinAvgRows;
-  const bool many_rows = routed_rows > min_avg_rows * num_experts;
+  // Rows per routed expert: under offload num_experts counts slot rows, most
+  // of which a call leaves empty.
+  const bool many_rows = routed_rows > min_avg_rows * routing_experts;
   auto grouped_fits = [&](int64_t tile_rows) {
     return hip_matmul_nbits_wmma_smallm_grouped_supported(
                -1, tile_rows, fusion_inter, hidden_size, expert_weight_bits,
