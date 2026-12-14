@@ -15,11 +15,6 @@
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "hip/Dialect/Hip/Transforms/Pipelines.h"
-#include "hip/Dialect/Hipsr/IR/HipsrDialect.h"
-#include "hip/Dialect/Hipsr/Pipelines/Pipelines.h"
-#include "hip/Dialect/Hipsr/Transforms/BufferizableOpInterfaceImpl.h"
-#include "hip/Dialect/Hipsr/Transforms/Passes.h"
-#include "hip/Dialect/Onnx/IR/OnnxDialect.h"
 #ifdef HIPDNN_EP_BUILD_GGML
 #include "hip/Conversion/GgmlToHip/Passes.h"
 #include "hip/Dialect/Ggml/IR/GgmlDialect.h"
@@ -52,8 +47,6 @@
 #include "mlir/Dialect/MemRef/Transforms/Passes.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/SCF/Transforms/BufferizableOpInterfaceImpl.h"
-#include "mlir/Dialect/Shape/IR/Shape.h"
-#include "mlir/Dialect/Shape/Transforms/Passes.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Tensor/IR/TensorInferTypeOpInterfaceImpl.h"
 #include "mlir/Dialect/Tensor/Transforms/BufferizableOpInterfaceImpl.h"
@@ -85,12 +78,8 @@ public:
 };
 } // namespace detail
 
-/// Which dialect claims the `onnx` namespace.
-enum class OnnxDialectKind { Stub, Modeled };
-
 inline void registerConvertToLLVMInterfaces(mlir::DialectRegistry &registry) {
   mlir::hip::registerRuntimeAccessOpInterfaceExternalModels(registry);
-  mlir::hipsr::registerConvertHipsrToLLVMInterface(registry);
   mlir::registerConvertFuncToLLVMInterface(registry);
   mlir::registerConvertMemRefToLLVMInterface(registry);
   mlir::arith::registerConvertArithToLLVMInterface(registry);
@@ -103,9 +92,7 @@ inline void registerConvertToLLVMInterfaces(mlir::DialectRegistry &registry) {
 }
 
 /// Register all required dialects into a DialectRegistry.
-inline void
-registerAllDialects(mlir::DialectRegistry &registry,
-                    OnnxDialectKind onnxDialect = OnnxDialectKind::Stub) {
+inline void registerAllDialects(mlir::DialectRegistry &registry) {
   registry.insert<mlir::BuiltinDialect>();
 #ifdef HIPDNN_EP_BUILD_GGML
   // ggml graphs (the ggml-to-hip pipeline).
@@ -117,22 +104,16 @@ registerAllDialects(mlir::DialectRegistry &registry,
   registry.insert<mlir::func::FuncDialect>();
   registry.insert<mlir::memref::MemRefDialect>();
   registry.insert<mlir::scf::SCFDialect>();
-  registry.insert<mlir::shape::ShapeDialect>();
   registry.insert<mlir::tensor::TensorDialect>();
   registry.insert<mlir::linalg::LinalgDialect>();
   registry.insert<mlir::bufferization::BufferizationDialect>();
   registry.insert<mlir::LLVM::LLVMDialect>();
   registry.insert<mlir::ub::UBDialect>();
   registry.insert<mlir::hip::HipDialect>();
-  registry.insert<mlir::hipsr::HipsrDialect>();
 
   registerConvertToLLVMInterfaces(registry);
 
-  if (onnxDialect == OnnxDialectKind::Modeled) {
-    registry.insert<mlir::onnx::OnnxDialect>();
-  } else {
-    registry.insert<detail::OnnxStubDialect>();
-  }
+  registry.insert<detail::OnnxStubDialect>();
 
   mlir::arith::registerBufferizableOpInterfaceExternalModels(registry);
   // The built-in pipeline omits ownership-based buffer deallocation, but the
@@ -150,7 +131,6 @@ registerAllDialects(mlir::DialectRegistry &registry,
       registry);
   mlir::memref::registerAllocationOpInterfaceExternalModels(registry);
   mlir::hip::registerHipBufferizableOpInterfaceModels(registry);
-  mlir::hipsr::registerBufferizableOpInterfaceExternalModels(registry);
   // The hip.cast canonicalizer walks the tensor view ops through this
   // interface, so it must be present in every pipeline, not only in the
   // passes that declare it.
@@ -167,11 +147,9 @@ registerAllDialects(mlir::DialectRegistry &registry,
 /// when no plugin contributes a dialect. Callers (e.g. CompilerDriver) invoke
 /// `dispatchPluginRegistrationsOnce()` before this; the accessor is
 /// also defensively idempotent.
-inline void
-loadAllDialects(mlir::MLIRContext &context,
-                OnnxDialectKind onnxDialect = OnnxDialectKind::Stub) {
+inline void loadAllDialects(mlir::MLIRContext &context) {
   mlir::DialectRegistry registry;
-  registerAllDialects(registry, onnxDialect);
+  registerAllDialects(registry);
   for (auto registerFn : pluginDialectRegistrations())
     registerFn(registry);
   context.appendDialectRegistry(registry);
@@ -194,12 +172,11 @@ loadAllDialects(mlir::MLIRContext &context,
 /// triggers their registration, so it deliberately does not re-enumerate them.
 ///
 /// Override caveat: a few production passes cannot be named individually --
-/// `generate-interface` takes a `CompilationOptionsT`, `compile-hipdnn-graphs`
-/// takes a runtime handle, and a handful of MLIR utility passes are added only
-/// inside the pipeline builders. A textual override that needs the C-ABI entry
-/// point therefore composes the registered *pipeline* names
-/// (`onnx-to-hip-pipeline`, `ggml-to-hip-pipeline`, `hip-to-llvm-pipeline`,
-/// `hipdnn-pipeline`), which embed those passes. See
+/// `generate-interface` takes a `CompilationOptionsT`, and a handful of MLIR
+/// utility passes are added only inside the pipeline builders. A textual
+/// override that needs the C-ABI entry point therefore composes the registered
+/// *pipeline* names (`onnx-to-hip-pipeline`, `ggml-to-hip-pipeline`,
+/// `hip-to-llvm-pipeline`, `hipdnn-pipeline`), which embed those passes. See
 /// docs/design/plugin-interface.md "Pipeline composition".
 inline void registerAllPasses() {
   // Register exactly once per process. PassPipelineRegistration (used by
@@ -218,15 +195,9 @@ inline void registerAllPasses() {
     mlir::hip::registerHipPasses();
     mlir::hip::registerHipPipelines();
 
-    // hipsr dialect transform passes (TableGen GEN_PASS_REGISTRATION):
-    // hipsr-populate-shape-region, hipsr-externalize-constants, ...
-    mlir::hipsr::registerHipsrPasses();
-    mlir::hipsr::registerHipsrPipelines();
-
-    // Conversion passes (convert-onnx-to-hip, outline-onnx-to-hipdnn,
-    // convert-hip-to-llvm); onnx-loop-outline and its sibling onnx-if-outline
-    // are hand-written, not in the .td set, so they are registered separately
-    // below.
+    // Conversion passes (convert-onnx-to-hip, convert-hip-to-llvm);
+    // onnx-loop-outline and its sibling onnx-if-outline are hand-written, not
+    // in the .td set, so they are registered separately below.
     registerConversionPasses();
 #ifdef HIPDNN_EP_BUILD_GGML
     // ggml-symbolize-shapes, convert-ggml-to-hip.
@@ -260,9 +231,6 @@ inline void registerAllPasses() {
     mlir::registerReconcileUnrealizedCastsPass();
     mlir::memref::registerResolveShapedTypeResultDimsPass();
     mlir::registerConvertLinalgToLoopsPass();
-    mlir::registerRemoveShapeConstraintsPass();
-    mlir::registerShapeToShapeLoweringPass();
-    mlir::registerConvertShapeToStandardPass();
   });
 }
 

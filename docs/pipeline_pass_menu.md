@@ -100,7 +100,10 @@ Options use MLIR's pipeline-option syntax:
 
 `hip-rocmlir-compiler` defaults to quick autotune: it enumerates the rocMLIR
 quick space, compiles every applicable candidate, benchmarks them on the
-current HIP device, and embeds the fastest binary. The ONNX Runtime provider
+current HIP device, and embeds the fastest binary. A gemm with one output row,
+such as a fully connected layer at batch 1, also benchmarks three one-row,
+long-K GEMV tiles, which the rocMLIR spaces lack without matrix instructions.
+The ONNX Runtime provider
 does the same whenever `HIPDNN_EP_ROCMLIR` is on. Both honor
 `HIP_ROCMLIR_SKIP_BENCHMARKING`: unset or `0` benchmarks. A present empty
 value skips, and so does any other value, keeping rocMLIR's default perfConfig.
@@ -197,7 +200,6 @@ the selected perfConfig string are printed only with `--verbose`.
 | `onnx-scan-outline` | module | Outline supported forward, axis-0 `onnx.Scan` bodies and materialize their state and stacked outputs. |
 | `onnx-if-outline` | module | Outline `onnx.If` branches before ONNX-to-HIP conversion. |
 | `hip-infer-loop-body-shapes` | module | Rank-establish unranked tensors inside outlined loop bodies. |
-| `outline-onnx-to-hipdnn` | module | Outline subgraphs targeted at hipDNN graph compilation. |
 | `convert-onnx-to-hip` | module | Pattern-match ONNX ops by name → HIP dialect; lower both constant sweeps to policy-neutral `hip.constant`; legalize GatherBlockQuantized (INT4 packing, unsigned, quantize_axis). Pre-lowering folds run first on ONNX IR, among them the `onnx.Attention` mask fold (sliding window and key-padding bias, `AttentionWindowFold.cpp`) and the sigmoid + correction-bias QMoE routing fold (`QMoEConversion.cpp`). |
 | `ggml-symbolize-shapes` | module | `ggml` dialect: derive each extent as an expression of the declared symbols (or, with `ggml.infer_symbols`, learn which are one size). Built with `HIPDNN_EP_BUILD_GGML`. |
 | `convert-ggml-to-hip` | module | `ggml` dialect → HIP dialect (K-quant projections, Q8_1 activations, token-major GQA). Built with `HIPDNN_EP_BUILD_GGML`. |
@@ -207,7 +209,7 @@ the selected perfConfig string are printed only with `--verbose`.
 | `hip-externalize-constants` | module | Validate explicit serialization order, append unordered carriers deterministically, plan/serialize, then replace `hip.constant` using the existing inline/full/streaming/hybrid metadata contract. Direct threshold default: 0. |
 | `hip-fold-constant-extracts` | func.func | Resolve constant-index `tensor.extract` of vectors assembled with `tensor.insert_slice` (ONNX shape vectors) to the `from_elements` operand or integer constant element they read. |
 | `hip-infer-shapes` | module | Refine `?` dims on HIP DPS result types via `ReifyRankedShapedTypeOpInterface`. |
-| `hip-fusion-transform` | module | HIP-to-HIP rewriting at unrestricted arity (one op → many, many → one, or subgraph → subgraph). The patterns live in `lib/Dialect/Hip/Transforms/fusion_pattern/` — PDLL files compiled into the library, plus native C++ for rewrites whose shape depends on the matched op's rank — and share one `RewritePatternSet`. Includes the GELU fusion: primitive `hip.mul`/`add`/`tanh`/`erf`/`div`/`pow` chains to one `hip.gelu` when the coefficients are statically known scalar or one-element floating-point constants, with supported casts and `hip.reciprocal`/`hip.sqrt` of a constant evaluated; the 0.5 factor may multiply x, x * (1 + activation), or the activation factor. Includes the GEGLU fusion: `hip.mul` of the two complementary last-axis halves of one tensor, one of them through an exact (`approximate = "none"`) `hip.gelu`, becomes one `hip.geglu`. Includes the batch normalization fusion: collapses the `hip.sub`/`mul`/`mul`/`add` chain that a decomposed batch norm leaves, with its `reciprocal`/`sqrt`/`add` (or `div`/`pow`) of the variance, to one `hip.batch_norm` when epsilon is a statically known scalar. The scale and the bias are optional; a missing one becomes a constant of ones or zeros. Also removes two inverse `hip.transpose` ops around a per-element op (`fusion_pattern/transpose_removal/`). Includes the MatMulNBits grouping: 2-4 int4 `hip.matmul_nbits` ops that share an fp16 activation become one `hip.matmul_nbits_group`, and SiLU(gate) * up over two of them becomes its silu_mul epilogue. When the activation comes from `hip.skip_rms_norm`, `hip.hyper_connection_pre_mix` or `hip.hyper_connection_post_mix_norm`, that producer also writes the int8 copy the group reads (see [custom_kernel_design.md](design/custom_kernel_design.md) section 10). |
+| `hip-fusion-transform` | module | HIP-to-HIP rewriting at unrestricted arity (one op → many, many → one, or subgraph → subgraph). The patterns live in `lib/Dialect/Hip/Transforms/fusion_pattern/` — PDLL files compiled into the library, plus native C++ for rewrites whose shape depends on the matched op's rank — and share one `RewritePatternSet`. Includes the GELU fusion: primitive `hip.mul`/`add`/`tanh`/`erf`/`div`/`pow` chains to one `hip.gelu` when the coefficients are statically known scalar or one-element floating-point constants, with supported casts and `hip.reciprocal`/`hip.sqrt` of a constant evaluated; the 0.5 factor may multiply x, x * (1 + activation), or the activation factor. Includes the GEGLU fusion: `hip.mul` of the two complementary last-axis halves of one tensor, one of them through an exact (`approximate = "none"`) `hip.gelu`, becomes one `hip.geglu`. Includes the batch normalization fusion: collapses the `hip.sub`/`mul`/`mul`/`add` chain that a decomposed batch norm leaves, with its `reciprocal`/`sqrt`/`add` (or `div`/`pow`) of the variance, to one `hip.batch_norm` when epsilon is a statically known scalar. The scale and the bias are optional; a missing one becomes a constant of ones or zeros. Also removes two inverse `hip.transpose` ops around a per-element op (`fusion_pattern/transpose_removal/`). Includes the MatMulNBits grouping: 2-4 int4 `hip.matmul_nbits` ops that share an fp16 activation become one `hip.matmul_nbits_group`, and SiLU(gate) * up over two of them becomes its silu_mul epilogue. When the activation comes from `hip.skip_rms_norm`, `hip.hyper_connection_pre_mix` (including the fused gate GEMM) or `hip.hyper_connection_post_mix_norm`, that producer also writes the int8 copy the group reads (see [custom_kernel_design.md](design/custom_kernel_design.md) section 10). Also folds a frame-masked softmax into `hip.scaled_masked_softmax`, and then the vision encoder's transpose → matmul → `hip.scaled_masked_softmax` → matmul → transpose chain into one `hip.multi_head_attention` carrying the frame ids as its id mask (`vision_attention_fusion.cpp`). Folds the `hip.matmul_nbits` producing the sigmoid feature gate of a flattened `hip.hyper_connection_pre_mix` into one `hip.matmul_nbits_hc_pre_mix` (`hc_pre_mix_gemm_fusion.cpp`). |
 | `hip-split-duplicate-dps-inits` | func.func | De-alias DPS init operands that CSE merged onto one `tensor.empty`, so an op that reads back its own outputs (e.g. `hip.gqa` present K/V) does not share a buffer (pre-bufferize). |
 | `hip-resolve-tensor-dims` | func.func | Fold `tensor.dim` of reshape chains into root-dim arithmetic (pre-bufferize). |
 | `hip-loop-body-to-out-params` | module | Promote outlined loop bodies to the out-param ABI. |
@@ -238,6 +240,7 @@ ONNX-to-HIP tail; the others do not. The fusion design is in
 | Name | Anchor | One-liner |
 |---|---|---|
 | `hip-decompose-conv-transpose` | func.func | Rewrite `hip.conv_transpose` into stride-1 `hip.conv`s, one per stride residue (MIOpen backward-data v4r1). Residues with equal tap counts, or unequal ones whose zero-padded filters cost at most twice the real taps, stack on the output-channel axis into one convolution with the constant bias tiled into it (a single-use `hip.add` of a per-channel constant after the op folds into that bias too); its result is interleaved by an expand, a transpose (DepthToSpace) and a collapse, then cropped. Other residues are one convolution each, with the bias, reassembled with `tensor.insert_slice`. Reads the filter from an inline or file-backed `hip.constant`. Rank-3 inputs expand to a unit-height rank-4 conv so dynamic batch and width stay legal. Leaves unsupported cases (grouped, dilated, rank-4 dynamic, non-constant, memory-address-backed or non-f16/bf16/f32 weights, stride > kernel, > 64 residues) for the MIOpen path. Also runs in the ONNX-to-HIP tail, before shape inference. |
+| `hip-merge-sibling-matmuls` | func.func | Merge `hip.matmul` / `hip.gemm` / `hip.matmul_nbits` / `hip.conv` ops that apply constant weights to one activation into one op over the weights concatenated along N (a conv's output channels), with a `tensor.extract_slice` per result. By default (`require-kernel-readers`) a sibling joins only when its one reader is an anchor, through fusable views and pointwise ops with one reader each. The rocMLIR fusion runs it first. |
 | `hip-hoist-pointwise-over-views` | func.func | Move a pointwise op whose other inputs are constant scalars above a chain of single-use element-move views over a single-use conv, matmul or gemm result, so the anchor fusion takes it into the epilogue. The anchor result may have at most 50% more elements than the op's input. |
 | `hip-rocmlir-prepare-quant` | func.func | Split each static 4-bit `hip.matmul_nbits` into unpack, blocked dequantize and `hip.matmul`, then sink each per-tensor `hip.quantize_linear` back through element-move ops to its dequantizes, replace each QLinearConv / QLinearMatMul whose channels all have a requantize multiplier below 2^-33 with a constant of its output zero point, split each QLinearConv / QLinearMatMul with ui8 weights or a non-zero weight zero point into integer ops on `w - offset` and over the shifted zero point, then rebias each ui8 tree that reaches an integer anchor to i8. |
 | `hip-fuse-rocmlir-elementwise` | func.func | Group the pointwise ops, transposes, static reshapes and per-tensor quantizes and dequantizes into `hip.rocmlir_elementwise` modules that an anchor can take whole. |
@@ -255,10 +258,13 @@ activation after the interleave and crop onto the convolution's result.
 before the elementwise pass groups them, and the anchor pass plans its kernels
 on those modules. `hip-rocmlir-pre-fusion` runs between the two, so its
 patterns can tell a pointwise reader inside a module from one that stays a HIP
-op. The registered pipeline runs
+op. `hip-merge-sibling-matmuls` runs ahead of all of them so that
+`hip-rocmlir-prepare-quant` splits a merged `hip.matmul_nbits` like any other.
+The registered pipeline runs
 
 ```
 func.func(hip-decompose-conv-transpose)
+func.func(hip-merge-sibling-matmuls)
 func.func(hip-hoist-pointwise-over-views)
 func.func(hip-rocmlir-prepare-quant)
 func.func(hip-fuse-rocmlir-elementwise)
@@ -272,9 +278,6 @@ canonicalize
 The decomposition emits its residues already folded — the sub-filters are
 computed at pass time — so it needs no canonicalize of its own before the fusion
 passes, and none runs there.
-
-> The `hipsr-*` family and `convert-onnx-to-hipsr` are registered but not yet
-> tabulated here.
 
 ### Standard MLIR passes and sub-pipelines
 
@@ -301,7 +304,6 @@ override (so a hand-listed pipeline omitting them will trip the
 | Pass | Why it is not nameable |
 |---|---|
 | `generate-interface` | Requires a `CompilationOptionsT` (not a no-arg pass). Emitted by `hip-to-llvm-pipeline`. |
-| `compile-hipdnn-graphs` | Requires a live hipDNN handle, which exists only when built with `BUILD_HIPDNN_GRAPH=ON` (default OFF). |
 | `expand-strided-metadata` | MLIR utility pass added directly inside `hip-to-llvm-pipeline`. |
 | `lower-affine` | Added directly before buffer-reuse normalization in `onnx-to-hip-pipeline`, and after strided-metadata expansion in `hip-to-llvm-pipeline`. |
 | `convert-linalg-to-loops` | Added directly inside the ONNX→HIP tail. |
@@ -323,7 +325,6 @@ ONNX → HIP  (buildOnnxToHipPipeline)
   onnx-if-outline
   hip-infer-loop-body-shapes
   «slot: AfterOnnxLoopOutline»  (after Loop / Scan / If outlining)
-  [outline-onnx-to-hipdnn + compile-hipdnn-graphs]   (BUILD_HIPDNN_GRAPH=ON only)
   convert-onnx-to-hip
   func.func(hip-fold-batchnorm)      (shared with the rocMLIR head, so it runs
                                       before any conv rewrite or kernel outlining)

@@ -2371,7 +2371,8 @@ static GemvMCandidates gemvMCandidates(const GemvMConfig* table, int n,
          * threads=512 tile_n=16 exceeds the register file (see the comment on
          * those rows), and any rule that ranks by outstanding loads picks
          * exactly those -- measured at 1.6x-2.1x worse at M=2..7. */
-        const int want_tile_n = (table[cid].tile_m == 4 && N > 1024) ? 4 : 2;
+        const int want_tile_n =
+            ((table[cid].tile_m == 4 || table[cid].tile_m == 3) && N > 1024) ? 4 : 2;
         constexpr int kWantThreads = 64;
         const int d_tile_n = table[cid].tile_n > want_tile_n
                                  ? table[cid].tile_n - want_tile_n
@@ -2963,6 +2964,10 @@ static constexpr GemvMConfig kGemvMDp4aConfigs[] = {
     { 512,  4, 4}, { 512,  8, 4}, { 512,  2, 8}, { 512,  4, 8},
     {  64, 16, 4}, { 128, 16, 4}, { 256, 16, 4}, { 512, 16, 4},
     {  64,  8, 8}, { 128,  8, 8}, { 256,  8, 8}, { 512,  8, 8},
+    {  64,  2, 6}, {  64,  4, 6}, { 128,  2, 6}, { 128,  4, 6},
+    { 256,  2, 6}, { 256,  4, 6},
+    {  64,  2, 3}, {  64,  4, 3}, { 128,  2, 3}, { 128,  4, 3},
+    { 256,  2, 3}, { 256,  4, 3},
 };
 static constexpr int kNumGemvMDp4aConfigs =
     static_cast<int>(sizeof(kGemvMDp4aConfigs) / sizeof(kGemvMDp4aConfigs[0]));
@@ -3004,6 +3009,12 @@ static void launchDp4aMConfig(
         DP4A_M_CASE(34,  256, 16, 4); DP4A_M_CASE(35,  512, 16, 4);
         DP4A_M_CASE(36,   64,  8, 8); DP4A_M_CASE(37,  128,  8, 8);
         DP4A_M_CASE(38,  256,  8, 8); DP4A_M_CASE(39,  512,  8, 8);
+        DP4A_M_CASE(40,   64,  2, 6); DP4A_M_CASE(41,   64,  4, 6);
+        DP4A_M_CASE(42,  128,  2, 6); DP4A_M_CASE(43,  128,  4, 6);
+        DP4A_M_CASE(44,  256,  2, 6); DP4A_M_CASE(45,  256,  4, 6);
+        DP4A_M_CASE(46,   64,  2, 3); DP4A_M_CASE(47,   64,  4, 3);
+        DP4A_M_CASE(48,  128,  2, 3); DP4A_M_CASE(49,  128,  4, 3);
+        DP4A_M_CASE(50,  256,  2, 3); DP4A_M_CASE(51,  256,  4, 3);
         default: break;
     }
 #undef DP4A_M_BLOCK
@@ -3092,7 +3103,12 @@ static int tuneDp4aMConfig(
 static int dp4aRowThreads(int64_t M, int64_t K) {
     static const int forced = dp4aEnvInt("HIPDNN_EP_MATMUL_DP4A_M_THREADS", 0);
     if (forced == 64 || forced == 128 || forced == 256) return forced;
-    if (M > 4) return 64;
+    // The 6-row tile takes the same rule (dense matmuls of a 5-row verify call
+    // of a hidden-2048 MoE model: 11.38 ms at 64 threads -> 10.68 ms); the
+    // 8-row tile keeps 64. HIPDNN_EP_MATMUL_DP4A_M_THREADS_MAX_M=4 is the A/B
+    // control.
+    static const int max_m = dp4aEnvInt("HIPDNN_EP_MATMUL_DP4A_M_THREADS_MAX_M", 6);
+    if (M > max_m) return 64;
     const int64_t chunks = K / 32;
     return chunks >= 256 ? 256 : (chunks >= 128 ? 128 : 64);
 }
@@ -3121,6 +3137,10 @@ static int getOrTuneDp4aMConfig(
         // twice at 5..8 rows.
         int cid = cand.heuristic >= 0 ? cand.heuristic
                                       : (M <= 2 ? 2 : M <= 4 ? 4 : 6);
+        // HIPDNN_EP_MATMUL_DP4A_TILE3=0: 3 rows in the 4-row tile, the A/B
+        // control of the 3-row tile (also in launchDp4aGroupRowsTile).
+        static const bool tile3 = dp4aEnvInt("HIPDNN_EP_MATMUL_DP4A_TILE3", 1) != 0;
+        if (!tile3 && (cid == 46 || cid == 47)) cid = 4;
         // The shared heuristic keeps tile_n = 2 under tile_m = 8 because
         // partial[8][4] spills in the fp kernel. The integer-dot kernel holds
         // it, and for wide outputs at 5..8 rows {64, 4, 8} is the faster of the
@@ -3131,11 +3151,16 @@ static int getOrTuneDp4aMConfig(
         // At N = 7168 it loses (89 / 89 / 91 -> 104 / 111 / 96), as at every
         // narrower shape measured, hence the threshold.
         if (cid == 6 && N >= 15360) cid = 7;
-        // The heuristic's tiles are the 64-thread ones (ids 2..7); the same
-        // tile at 128 and 256 threads is 8 and 16 entries on.
+        if (cid == 40 && N >= 15360) cid = 41;
+        // The heuristic's tiles are the 64-thread ones (ids 2..7, 40..41); the
+        // same tile at 128 and 256 threads is 8 and 16 entries on (2 and 4 for
+        // the 6-row tiles).
         if (cid < 8) {
             const int threads = dp4aRowThreads(M, K);
             cid += threads == 256 ? 16 : (threads == 128 ? 8 : 0);
+        } else if (cid == 40 || cid == 41 || cid == 46 || cid == 47) {
+            const int threads = dp4aRowThreads(M, K);
+            cid += threads == 256 ? 4 : (threads == 128 ? 2 : 0);
         }
         return cid;
     }
@@ -4185,10 +4210,15 @@ static void launchDp4aGroupRowsTile(hipStream_t stream, const int8_t* a_qb,
                                     const float* a_sc, const Dp4aGroupArgs& g,
                                     int M, int64_t K, int64_t bs)
 {
+    static const bool tile3 = dp4aEnvInt("HIPDNN_EP_MATMUL_DP4A_TILE3", 1) != 0;
     if (M <= 2)
         launchDp4aGroupRowsKernel<BS, 2, 2>(stream, a_qb, a_sc, g, M, K, bs);
+    else if (M == 3 && tile3)
+        launchDp4aGroupRowsKernel<BS, 2, 3>(stream, a_qb, a_sc, g, M, K, bs);
     else if (M <= 4)
         launchDp4aGroupRowsKernel<BS, 2, 4>(stream, a_qb, a_sc, g, M, K, bs);
+    else if (M <= 6)
+        launchDp4aGroupRowsKernel<BS, 2, 6>(stream, a_qb, a_sc, g, M, K, bs);
     else
         launchDp4aGroupRowsKernel<BS, 2, 8>(stream, a_qb, a_sc, g, M, K, bs);
 }
@@ -5639,6 +5669,34 @@ void MatMulNBitsWMMA_ZP(
         group_size, num_groups_k, C, ldc, swizzle_n, b_row_bytes);
 }
 
+// MatMulNBits (int4, no zero points) fused with the HyperConnectionPreMix that
+// reads its output as a feature gate; see HC_BRANCHES in
+// matmul_nbits_wmma_core.h. One branch per warp-column tile, so WT_N branches.
+// B is the weight already dequantized to fp16 [WT_N * hidden, K].
+template <int BM_T, int BN_T, int WT_M, int WT_N, int WAVES_EU, int BK_T>
+__global__
+__attribute__((amdgpu_flat_work_group_size(
+    GEMM_WG_SZ(BM_T, BN_T, WT_M, WT_N),
+    GEMM_WG_SZ(BM_T, BN_T, WT_M, WT_N))))
+__attribute__((amdgpu_waves_per_eu(WAVES_EU)))
+void MatMulNBitsWMMA_HcPreMix(
+    int M, int hidden, int K,
+    const _Float16* __restrict__ A,
+    const _Float16* __restrict__ B_fp16,
+    const _Float16* __restrict__ streams,
+    _Float16* __restrict__ C, float reduction_scale)
+{
+    // swizzle_n = 1 walks the grid row-major: all hidden/32 column blocks of
+    // one 128-row A band run back to back while the whole fp16 B stays in L2.
+    // The default 4-wide swizzle measured 9.5 vs 5.8 ms at M=18397, H=2560,
+    // K=320 on gfx1151.
+    GemmFp16U4Impl<BM_T, BN_T, WT_M, WT_N, false, true, false, BK_T, false,
+                   false, false, false, false, 4, false, WT_N>(
+        M, WT_N * hidden, K, A, K, B_fp16, nullptr, nullptr, 0, 0, C, hidden,
+        /*swizzle_n=*/1, /*b_row_bytes=*/0, 0, 0, BM_T, nullptr, nullptr,
+        streams, hidden, reduction_scale);
+}
+
 // GemmFp16U4ImplX entries. VARIANT packs the pipeline options of
 // matmul_nbits_wmma_core_x.h in bits 0-6 (see WmmaConfig::variant); bit 7
 // selects the CU-mode build of the same kernel.
@@ -6588,8 +6646,10 @@ static bool wmmaConfigSupported(const WmmaConfig& c, int N, int K, int gs) {
 // (N=128256). Cached once so LUT validation and the online tuner share it.
 static int dequantMaxGridY() {
     static const int y = [] {
+        int dev = 0;
         hipDeviceProp_t p{};
-        if (hipGetDeviceProperties(&p, 0) != hipSuccess || p.maxGridSize[1] <= 0)
+        if (hipGetDevice(&dev) != hipSuccess ||
+            hipGetDeviceProperties(&p, dev) != hipSuccess || p.maxGridSize[1] <= 0)
             return 65536;
         return p.maxGridSize[1];
     }();
@@ -7765,6 +7825,50 @@ extern "C" int hip_matmul_nbits_u4_wmma_padrow(
     return hip_matmul_nbits_u4_wmma_stride(stream, cfg, M, N, K, group_size, A,
                                            lda, dst, scales, zeros, C, ldc,
                                            b_row_bytes);
+}
+
+/* The 128x128 WT2x4 BK32 tile of the dense table (6 waves per EU, see
+ * WMMA_TILE_CASE_WT24): WT_N = 4 gives one warp-column tile per branch, and
+ * each block covers 128 rows x 32 hidden columns of the output.
+ *
+ * B is dequantized into the shared dq+GEMM buffer first, as the !fused configs
+ * do. With K this small every 128-row band re-dequantizes its B tile in the
+ * fused-dequant loop; the separate pass costs ~0.04 ms and saved ~0.8 ms of
+ * ~6.6 ms at M=18397, H=2560, K=320 on gfx1151. */
+extern "C" int hip_matmul_nbits_u4_hc_pre_mix(
+    void* stream, int M, int hidden, int K, int group_size, const void* A,
+    const void* B, const void* scales, const void* streams, void* output,
+    float reduction_scale, void* dequant_scratch)
+{
+    constexpr int kBM = 128, kBN = 128, kWtM = 2, kWtN = 4, kBK = 32;
+    constexpr int kThreads = GEMM_WG_SZ(kBM, kBN, kWtM, kWtN);
+    const int N = kWtN * hidden;
+    // dequant_u4_to_fp16 converts 8 nibbles of one quant group per thread and
+    // indexes rows with grid.y.
+    if (hipdnn_device_is_wave64() || M <= 0 || hidden <= 0 || K % kBK != 0 ||
+        group_size <= 0 || group_size % 8 != 0 || N > dequantMaxGridY())
+        return -1;
+    _Float16* b_fp16 = static_cast<_Float16*>(dequant_scratch);
+    if (!b_fp16) return -1;
+    const int ngk = (K + group_size - 1) / group_size;
+    const int h_per_block = kBN / kWtN;
+    const dim3 grid(static_cast<unsigned>((hidden + h_per_block - 1) / h_per_block),
+                    static_cast<unsigned>((M + kBM - 1) / kBM));
+    const auto s = static_cast<hipStream_t>(stream);
+    (void)hipGetLastError();
+    launchDequant(s, static_cast<const unsigned char*>(B),
+                  static_cast<const _Float16*>(scales), nullptr, b_fp16, N, K,
+                  group_size, ngk);
+    const hipError_t dequantStatus = hipGetLastError();
+    if (dequantStatus != hipSuccess)
+        return static_cast<int>(dequantStatus);
+    hipLaunchKernelGGL(
+        HIP_KERNEL_NAME(MatMulNBitsWMMA_HcPreMix<kBM, kBN, kWtM, kWtN, 6, kBK>),
+        grid, dim3(kThreads), 0, s, M, hidden, K,
+        static_cast<const _Float16*>(A), b_fp16,
+        static_cast<const _Float16*>(streams), static_cast<_Float16*>(output),
+        reduction_scale);
+    return static_cast<int>(hipGetLastError());
 }
 
 /* =======================================================================
