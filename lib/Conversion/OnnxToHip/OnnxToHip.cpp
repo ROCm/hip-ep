@@ -302,6 +302,8 @@ static mlir::LogicalResult convertComputeOps(mlir::func::FuncOp funcOp,
   populateGatedDeltaNetConversionPatterns(patterns, ctx);
   populateDynamicSparseAttentionConversionPatterns(patterns, ctx);
   populateSparseAttentionIndexerConversionPatterns(patterns, ctx);
+  populatePackedSparseAttentionIndexerConversionPatterns(patterns, ctx);
+  populateSparsePagedAttentionConversionPatterns(patterns, ctx);
   populateRangeConversionPatterns(patterns, ctx);
   populateEqualConversionPatterns(patterns, ctx);
   populateDivConversionPatterns(patterns, ctx);

@@ -109,6 +109,7 @@ set(_kernel_sources
     hip/gated_delta_net_kernel.hip
     hip/dynamic_sparse_attention_kernel.hip
     hip/sparse_attention_indexer_kernel.hip
+    hip/packed_sparse_attention_indexer_kernel.hip
     hip/transpose_kernel.hip
     hip/causal_conv_step_kernel.hip
     hip/varlen_causal_conv_kernel.hip

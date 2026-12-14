@@ -2458,6 +2458,56 @@ int wrap_sparse_attention_indexer(
     const void *rotary_sections, int64_t id_sections, int64_t id_batch,
     int64_t id_rows, void *selected_counts, int64_t pair_format);
 
+// com.microsoft PackedSparseAttentionIndexer, policy_mode = qsa. The query
+// tokens of all requests are packed into [tokens, ...]; request b owns rows
+// cumulative_sequence_lengths[b] .. cumulative_sequence_lengths[b + 1] - 1.
+// key is null when query holds the packed query/key projection
+// (packed_key != 0). past_* / present_* are fixed-capacity per-request state
+// ([batch, state_capacity, head_size] prepared block keys,
+// [batch, 2 * compress_ratio - 1, head_size] raw keys of the incomplete block,
+// [batch, 2] int32 block / pending counts) and may alias. Every metadata array
+// is read on the device, so the call never synchronizes with the host.
+// cos_batch / sin_batch are ignored unless rotary_batched.
+int wrap_packed_sparse_attention_indexer(
+    RuntimeState *state, const void *query, const void *key,
+    const void *query_norm_weight, const void *key_norm_weight,
+    const void *cos_cache, const void *sin_cache,
+    const void *cumulative_sequence_lengths, const void *past_sequence_lengths,
+    const void *past_key_state, const void *past_kv_buffer,
+    const void *past_state_lengths, void *selected_indices,
+    void *selected_counts, void *present_key_state, void *present_kv_buffer,
+    void *present_state_lengths, int64_t tokens, int64_t batch,
+    int64_t num_heads, int64_t head_size, int64_t packed_key,
+    int64_t rotary_width, int64_t rotary_rows, int64_t rotary_batched,
+    int64_t cos_batch, int64_t sin_batch, int64_t sin_rows, int64_t cu_len,
+    int64_t past_lengths_len, int64_t state_capacity, int64_t present_batch,
+    int64_t present_capacity, int64_t buffer_batch,
+    int64_t present_buffer_batch, int64_t lengths_batch,
+    int64_t present_lengths_batch, int64_t compress_ratio, int64_t token_budget,
+    int64_t element_size_bytes, float epsilon, float scale);
+
+// com.microsoft SparsePagedAttention (attention_mode = selected_only,
+// selected_kv_source = main), fp16 only. The query tokens of all requests are
+// packed into [tokens, ...]; request b owns rows
+// cumulative_sequence_length[b] .. cumulative_sequence_length[b + 1] - 1 and
+// its past_seqlens[b] cached positions. key / value are first written into the
+// paged caches [num_blocks, block_size, kv_num_heads, head_size] through
+// block_table [batch, max_blocks] (-1 = unmapped), then every row attends to
+// the first selected_counts entries of its selected_indices row (positions
+// above the row's own are skipped). The *_out caches may alias the input
+// caches; otherwise the input caches are copied first. scale must be resolved
+// by the caller. Every metadata array is read on the device.
+int wrap_sparse_paged_attention(
+    RuntimeState *state, const void *query, const void *key, const void *value,
+    const void *key_cache, const void *value_cache,
+    const void *cumulative_sequence_length, const void *past_seqlens,
+    const void *block_table, const void *selected_indices,
+    const void *selected_counts, void *output, void *key_cache_out,
+    void *value_cache_out, int64_t tokens, int64_t batch, int64_t num_heads,
+    int64_t kv_num_heads, int64_t head_size, int64_t num_blocks,
+    int64_t block_size, int64_t max_blocks, int64_t max_selected,
+    int64_t element_size_bytes, float scale);
+
 //==============================================================================
 // ONNX Gemm via hipBLASLt
 //==============================================================================

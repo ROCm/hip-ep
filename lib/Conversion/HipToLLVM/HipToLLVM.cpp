@@ -273,6 +273,8 @@ populateLoweringPatterns(LLVMTypeConverter &typeConverter,
 #endif
   populateDynamicSparseAttentionLoweringPatterns(typeConverter, patterns);
   populateSparseAttentionIndexerLoweringPatterns(typeConverter, patterns);
+  populatePackedSparseAttentionIndexerLoweringPatterns(typeConverter, patterns);
+  populateSparsePagedAttentionLoweringPatterns(typeConverter, patterns);
   populateGraphLoweringPatterns(typeConverter, patterns);
   populateLoopLoweringPatterns(typeConverter, patterns);
   populateScanLoweringPatterns(typeConverter, patterns);

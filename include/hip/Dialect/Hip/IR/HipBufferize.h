@@ -148,6 +148,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
         HipDstBufferizableModel<PagedAttentionOp>>(*ctx);
     MlaAttentionOp::attachInterface<HipDstBufferizableModel<MlaAttentionOp>>(
         *ctx);
+    SparsePagedAttentionOp::attachInterface<
+        HipDstBufferizableModel<SparsePagedAttentionOp>>(*ctx);
     GqaCachedOp::attachInterface<HipDstBufferizableModel<GqaCachedOp>>(*ctx);
     CastOp::attachInterface<HipDstBufferizableModel<CastOp>>(*ctx);
     SigmoidOp::attachInterface<HipDstBufferizableModel<SigmoidOp>>(*ctx);
@@ -235,6 +237,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
         HipDstBufferizableModel<DynamicSparseAttentionOp>>(*ctx);
     SparseAttentionIndexerOp::attachInterface<
         HipDstBufferizableModel<SparseAttentionIndexerOp>>(*ctx);
+    PackedSparseAttentionIndexerOp::attachInterface<
+        HipDstBufferizableModel<PackedSparseAttentionIndexerOp>>(*ctx);
     LayerNormOp::attachInterface<HipDstBufferizableModel<LayerNormOp>>(*ctx);
     InstanceNormOp::attachInterface<HipDstBufferizableModel<InstanceNormOp>>(
         *ctx);

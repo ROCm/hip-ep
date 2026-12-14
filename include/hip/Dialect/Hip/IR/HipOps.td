@@ -5425,6 +5425,93 @@ def Hip_MlaAttentionOp : Hip_DpsOp_AutoReifyInfer<"mla_attention", "Output",
   let hasVerifier = 1;
 }
 
+// ===== Sparse Paged Attention (com.microsoft) ===============================
+
+def Hip_SparsePagedAttentionOp : Hip_DpsOp_AutoReify<"sparse_paged_attention"> {
+  let summary = "SparsePagedAttention, selected_only over the main cache "
+                "(com.microsoft)";
+  let description = [{
+    com.microsoft SparsePagedAttention restricted to attention_mode =
+    selected_only over the main paged KV cache. As in hip.paged_attention,
+    the tokens of all requests share one axis: request b owns rows
+    cumulative_sequence_length[b] .. cumulative_sequence_length[b + 1] - 1 and
+    has past_seqlens[b] tokens in the cache. Each row attends to its own list
+    of request-local positions instead of to every preceding position.
+
+    Shapes, with head_size D in {128, 256}, N query heads, kvN KV heads,
+    N / kvN at most 16, and all tensors f16:
+      query         [T, N * D]
+      key, value    [T, kvN * D]
+      key_cache,
+      value_cache   [num_blocks, block_size, kvN, D]
+      cumulative_sequence_length  i32 [B + 1]
+      past_seqlens                i32 [B]
+      block_table                 i32 [B, max_blocks_per_sequence], -1 = unmapped
+      selected_indices            i32 [T, max_selected]
+      selected_counts             i32 [T]
+      output        [T, N * D]
+
+    The new keys and values are written to cache positions past_seqlens[b] + i
+    through block_table, and `key_cache_out` / `value_cache_out` are the
+    updated caches, with the buffer rules of hip.paged_attention. Row i of
+    request b, at position p = past_seqlens[b] + i, attends to the first
+    min(selected_counts, max_selected) entries of its selected_indices that
+    lie in [0, p] and in a mapped block, with an fp32 softmax of
+    scale * q . k. A row without such entries outputs zeros. A request with a
+    negative past length, or whose tokens do not fit the block table, writes
+    nothing and outputs zeros. All metadata is read on the device.
+    `attention_metadata` is an optional host-side hint that does not change
+    the result. `scale` = 0 means 1 / sqrt(head_size).
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+
+    Hip_TensorOrMemRef:$query,
+    Hip_TensorOrMemRef:$key,
+    Hip_TensorOrMemRef:$value,
+    Hip_TensorOrMemRef:$key_cache,
+    Hip_TensorOrMemRef:$value_cache,
+    Hip_TensorOrMemRef:$cumulative_sequence_length,
+    Hip_TensorOrMemRef:$past_seqlens,
+    Hip_TensorOrMemRef:$block_table,
+    Hip_TensorOrMemRef:$selected_indices,
+    Hip_TensorOrMemRef:$selected_counts,
+    Optional<Hip_TensorOrMemRef>:$attention_metadata,
+
+    Hip_TensorOrMemRef:$output,
+    Hip_TensorOrMemRef:$key_cache_out,
+    Hip_TensorOrMemRef:$value_cache_out,
+
+    I64Attr:$num_heads,
+    I64Attr:$kv_num_heads,
+    DefaultValuedAttr<F32Attr, "0.0">:$scale
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(`
+        $query `,` $key `,` $value `,` $key_cache `,` $value_cache `,`
+        $cumulative_sequence_length `,` $past_seqlens `,` $block_table `,`
+        $selected_indices `,` $selected_counts
+        `:`
+        type($query) `,` type($key) `,` type($value) `,` type($key_cache) `,`
+        type($value_cache) `,` type($cumulative_sequence_length) `,`
+        type($past_seqlens) `,` type($block_table) `,`
+        type($selected_indices) `,` type($selected_counts)
+    `)`
+    (`metadata` `(` $attention_metadata^ `:` type($attention_metadata) `)`)?
+    `outs` `(`
+        $output `,` $key_cache_out `,` $value_cache_out
+        `:`
+        type($output) `,` type($key_cache_out) `,`
+        type($value_cache_out)
+    `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+
+  let hasVerifier = 1;
+}
+
 // ===== Attention over a key/value buffer =====================================
 
 def Hip_GqaCachedOp : Hip_DpsOp_AutoReifyInfer<"gqa_cached", "Output",
@@ -6153,6 +6240,127 @@ def Hip_SparseAttentionIndexerOp : Hip_DpsOp_AutoReify<"sparse_attention_indexer
     `outs` `(` $selected_indices `,` $present_key `:`
               type($selected_indices) `,` type($present_key) `)`
     (`counts` `(` $selected_counts^ `:` type($selected_counts) `)`)?
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+
+  let hasVerifier = 1;
+}
+
+def Hip_PackedSparseAttentionIndexerOp
+    : Hip_DpsOp_AutoReify<"packed_sparse_attention_indexer"> {
+  let summary = "Packed, variable-length query-aware selection of KV token "
+                "blocks (com.microsoft PackedSparseAttentionIndexer, "
+                "policy_mode = qsa)";
+  let description = [{
+    com.microsoft PackedSparseAttentionIndexer restricted to policy_mode = qsa.
+    Every request's tokens are flattened into one [T, ...] axis, request b
+    owning rows cumulative_sequence_lengths[b] .. cumulative_sequence_lengths
+    [b + 1] - 1. Unlike hip.sparse_attention_indexer, the per-request state is
+    a fixed-capacity cache of already prepared (pooled, normalized, rotated)
+    block keys plus the raw keys of the trailing incomplete block, updated in
+    place of re-pooling the whole key history on every call.
+
+    Shapes, with B requests, T packed tokens, N query heads (at most 8),
+    D = 128, R the rotary width (even, <= D), X rotary rows, C the state
+    capacity, r = compress_ratio, K = token_budget / r:
+      query               [T, N * D]            f16 or f32; with no key operand
+                                                [T, (N + 1) * D] and key = last D
+      key (optional)      [T, D]
+      query/key_norm_weight [D]
+      cos/sin_cache       [X, R] or [B, X, R]
+      cumulative_sequence_lengths [B + 1]       i32, device resident
+      past_sequence_lengths [B]                 i32, device resident
+      past_key_state      [B, C, D]             prepared block keys
+      past_kv_buffer      [B, 2 * r - 1, D]     raw keys of the incomplete block
+      past_state_lengths  [B, 2]                i32: complete blocks, pending
+      selected_indices    [T, K * r + r - 1]    i32
+      selected_counts     [T]                   i32
+      present_key_state / present_kv_buffer / present_state_lengths
+                          the shapes of their past_ counterparts
+
+    A request with p = past_sequence_lengths[b] and a valid state satisfies
+    p = r * past_state_lengths[b, 0] + past_state_lengths[b, 1]. Its n new raw
+    keys extend the pending ones; every completed group of r is fp32 mean
+    pooled, RMS-normalized with key_norm_weight, split-half rotated on the
+    first R channels at the group's first position and rounded once into the
+    next present_key_state row. The unfinished tail becomes present_kv_buffer.
+    Query row i of the request sits at position p + i, is RMS-normalized with
+    query_norm_weight and rotated at cos/sin row clamp(p + i, 0, X - 1). Its
+    score for block j < (p + i + 1) / r is scale * sum_h max(0, q_h . k_j) in
+    fp32. The top min(K, blocks) blocks, ordered by score descending then
+    block index ascending, emit their r request-local token indices; the
+    remaining visible tail follows and -1 fills the rest. selected_counts is
+    the number of non-negative entries of the row.
+
+    A request whose metadata is inconsistent (state lengths that do not match
+    past_sequence_lengths, or more blocks than C) keeps its state, clamps its
+    state lengths and emits an empty selection.
+
+    past_* and present_* may alias; otherwise the valid prefix of the state is
+    copied. All metadata is read by the kernels on the device, so the op needs
+    no host synchronization.
+
+    Example:
+    ```mlir
+    hip.packed_sparse_attention_indexer(%ctx)
+        ins(%q, %qw, %kw, %cos, %sin, %cu, %past, %state, %buf, %lens :
+            memref<?x512xf16, 1>, memref<128xf16, 1>,
+            memref<128xf16, 1>, memref<?x?x64xf16, 1>, memref<?x?x64xf16, 1>,
+            memref<?xi32, 1>, memref<?xi32, 1>, memref<?x262144x128xf16, 1>,
+            memref<?x7x128xf16, 1>, memref<?x2xi32, 1>)
+        key(%k : memref<?x128xf16, 1>)
+        outs(%sel, %counts, %pstate, %pbuf, %plens :
+            memref<?x2051xi32, 1>, memref<?xi32, 1>,
+            memref<?x262144x128xf16, 1>, memref<?x7x128xf16, 1>,
+            memref<?x2xi32, 1>)
+        {compress_ratio = 4 : i64, token_budget = 2048 : i64,
+         epsilon = 9.99999997E-7 : f32, scale = 0.0883883461 : f32}
+    ```
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$query,
+    Optional<Hip_TensorOrMemRef>:$key,
+    Hip_TensorOrMemRef:$query_norm_weight,
+    Hip_TensorOrMemRef:$key_norm_weight,
+    Hip_TensorOrMemRef:$cos_cache,
+    Hip_TensorOrMemRef:$sin_cache,
+    Hip_TensorOrMemRef:$cumulative_sequence_lengths,
+    Hip_TensorOrMemRef:$past_sequence_lengths,
+    Hip_TensorOrMemRef:$past_key_state,
+    Hip_TensorOrMemRef:$past_kv_buffer,
+    Hip_TensorOrMemRef:$past_state_lengths,
+    Hip_TensorOrMemRef:$selected_indices,
+    Hip_TensorOrMemRef:$selected_counts,
+    Hip_TensorOrMemRef:$present_key_state,
+    Hip_TensorOrMemRef:$present_kv_buffer,
+    Hip_TensorOrMemRef:$present_state_lengths,
+    I64Attr:$compress_ratio,
+    I64Attr:$token_budget,
+    F32Attr:$epsilon,
+    F32Attr:$scale
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(`
+        $query `,` $query_norm_weight `,` $key_norm_weight `,`
+        $cos_cache `,` $sin_cache `,` $cumulative_sequence_lengths `,`
+        $past_sequence_lengths `,` $past_key_state `,` $past_kv_buffer `,`
+        $past_state_lengths
+        `:` type($query) `,` type($query_norm_weight) `,`
+        type($key_norm_weight) `,` type($cos_cache) `,` type($sin_cache) `,`
+        type($cumulative_sequence_lengths) `,`
+        type($past_sequence_lengths) `,` type($past_key_state) `,`
+        type($past_kv_buffer) `,` type($past_state_lengths)
+    `)`
+    (`key` `(` $key^ `:` type($key) `)`)?
+    `outs` `(` $selected_indices `,` $selected_counts `,`
+              $present_key_state `,` $present_kv_buffer `,`
+              $present_state_lengths
+              `:` type($selected_indices) `,` type($selected_counts) `,`
+              type($present_key_state) `,` type($present_kv_buffer) `,`
+              type($present_state_lengths) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
 

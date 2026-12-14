@@ -585,6 +585,10 @@ void populateDynamicSparseAttentionConversionPatterns(
     RewritePatternSet &patterns, MLIRContext *ctx);
 void populateSparseAttentionIndexerConversionPatterns(
     RewritePatternSet &patterns, MLIRContext *ctx);
+void populatePackedSparseAttentionIndexerConversionPatterns(
+    RewritePatternSet &patterns, MLIRContext *ctx);
+void populateSparsePagedAttentionConversionPatterns(RewritePatternSet &patterns,
+                                                    MLIRContext *ctx);
 void populateRangeConversionPatterns(RewritePatternSet &patterns,
                                      MLIRContext *ctx);
 void populateEqualConversionPatterns(RewritePatternSet &patterns,
