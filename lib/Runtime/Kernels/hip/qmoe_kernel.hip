@@ -64,9 +64,12 @@ __global__ void topk_routing_kernel(
   __shared__ float s_w[kMaxK];            // selected weights, fp32
 
   // Pass 1: stash logits, block-reduce the max (numerically-stable softmax).
+  // A NaN logit is taken as -inf, as in the sigmoid routing: it sorts last but
+  // stays selectable, so a token's k experts are distinct and in range.
   float lmax = -1e30f;
   for (int e = tid; e < ne; e += nthreads) {
     float v = static_cast<float>(logits[e]);
+    v = v == v ? v : -INFINITY;
     s_exp[e] = v;
     lmax = fmaxf(lmax, v);
   }
@@ -81,9 +84,11 @@ __global__ void topk_routing_kernel(
   __syncthreads();
 
   // Pass 2: exp in place, block-reduce the softmax denominator over all experts.
+  // exp(inf - inf) = NaN (a +inf logit) is taken as 0 for the same reason.
   float lsum = 0.0f;
   for (int e = tid; e < ne; e += nthreads) {
     float ev = expf(s_exp[e] - max_logit);
+    ev = ev == ev ? ev : 0.0f;
     s_exp[e] = ev;
     lsum += ev;
   }
@@ -173,18 +178,21 @@ __global__ void topk_routing_wave_kernel(
   for (int j = 0; j < EPL; j++) {
     const int e = lane + 32 * j;
     v[j] = e < ne ? static_cast<float>(logits[e]) : -INFINITY;
+    v[j] = v[j] == v[j] ? v[j] : -INFINITY;   // NaN logit: as in topk_routing_kernel
     max_logit = fmaxf(max_logit, v[j]);
   }
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1)
     max_logit = fmaxf(max_logit, __shfl_xor(max_logit, off));
 
-  // exp(logit - max) >= 0 for real experts; -1 marks padding and, below,
+  // exp(logit - max) >= 0 for real experts (a NaN from inf - inf is taken as
+  // 0, so every real expert stays selectable); -1 marks padding and, below,
   // experts already selected.
   float exp_sum = 0.0f;
 #pragma unroll
   for (int j = 0; j < EPL; j++) {
-    v[j] = (lane + 32 * j) < ne ? expf(v[j] - max_logit) : -1.0f;
+    const float ev = expf(v[j] - max_logit);
+    v[j] = (lane + 32 * j) < ne ? (ev == ev ? ev : 0.0f) : -1.0f;
     exp_sum += fmaxf(v[j], 0.0f);
   }
 #pragma unroll
@@ -2634,15 +2642,19 @@ __global__ void __launch_bounds__(64) qmoe_dedup_slots_kernel(
     uniq[0] = n;
   }
   __syncthreads();
+  // The routing gives a token distinct experts, so an expert has at most T <= 8
+  // slots. The cap keeps a repeated id (malformed routing) from overwriting the
+  // next expert's list; the slots past it are then not computed.
   if (t < S) {
     const int id = uid_s[j0];
     if (rank == 0) {
       int c = 0;
       for (int j = 0; j < S; j++) c += (e_s[j] == e_s[t]);
       uniq[1 + id] = e_s[t];
-      uniq[1 + S + id] = c;
+      uniq[1 + S + id] = c < kQmoeMaxBurstRows ? c : kQmoeMaxBurstRows;
     }
-    uniq[1 + 2 * S + id * kQmoeMaxBurstRows + rank] = t;
+    if (rank < kQmoeMaxBurstRows)
+      uniq[1 + 2 * S + id * kQmoeMaxBurstRows + rank] = t;
   }
 }
 
@@ -3163,6 +3175,7 @@ static int qmoe_decode_fused_dp4a_impl(
   // tune separately from single-token decode.
   const uint64_t burst_key = static_cast<uint64_t>(T - 1) << 58;
 
+  (void)hipGetLastError();
   // Quantize each token's [hidden] input once (grid = n_blk_in groups x T rows).
   {
     dim3 grid(static_cast<unsigned>(n_blk_in), static_cast<unsigned>(T));

@@ -33,6 +33,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import pytest
+import onnx
 from onnx import TensorProto, helper, numpy_helper
 
 from framework.comparator import compare_outputs
@@ -66,6 +67,38 @@ def _compare_gpt_oss_shape(actual, expected, seq_len):
         )
     else:
         compare_outputs(actual, expected, atol=1e-1, rtol=1e-2, cos_threshold=0.99)
+
+
+def _nan_router_as_neg_inf(model):
+    """*model* with the router logits passed through NaN -> -inf before QMoE
+    (in fp32: Cast, IsNaN, Where, Cast), for ORT CPU as the reference of a
+    NaN-logit test."""
+    ref = onnx.ModelProto()
+    ref.CopyFrom(model)
+    g = ref.graph
+    qmoe = next(n for n in g.node if n.op_type == "QMoE")
+    assert qmoe.input[1] == "router_weights"
+    qmoe.input[1] = "router_finite"
+    neg_inf = numpy_helper.from_array(
+        np.array(-np.inf, dtype=np.float32), name="neg_inf"
+    )
+    g.initializer.append(neg_inf)
+    pre = [
+        helper.make_node(
+            "Cast", ["router_weights"], ["router_f32"], to=TensorProto.FLOAT
+        ),
+        helper.make_node("IsNaN", ["router_f32"], ["router_nan"]),
+        helper.make_node(
+            "Where", ["router_nan", "neg_inf", "router_f32"], ["router_f32_finite"]
+        ),
+        helper.make_node(
+            "Cast", ["router_f32_finite"], ["router_finite"], to=TensorProto.FLOAT16
+        ),
+    ]
+    nodes = pre + list(g.node)
+    del g.node[:]
+    g.node.extend(nodes)
+    return ref
 
 
 def _make_qmoe_model(
@@ -591,6 +624,47 @@ class TestQMoE:
 
         actual, expected = model_runner.run_sample(model, [x, router])
         _compare_gpt_oss_shape(actual, expected, seq_len)
+
+    @pytest.mark.parametrize("seq_len", [1, 5, 8, 37])
+    @pytest.mark.parametrize("num_experts,top_k", [(32, 4), (256, 8), (640, 8)])
+    def test_qmoe_nan_router_logits(self, model_runner, num_experts, top_k, seq_len):
+        """A NaN router logit counts as -inf in the softmax routing (the wave
+        kernel up to 512 experts, the block kernel above): the expert sorts
+        last but stays selectable with weight 0, so a token keeps k distinct
+        experts in range even with fewer than k finite logits. Before, NaN
+        experts were never selected and the remaining picks repeated an
+        expert (or, with no finite logit, took the out-of-range id
+        num_experts). The reference runs the same layer on ORT CPU with the
+        NaN logits replaced by -inf. With more than one token, token 0 has no
+        finite logit: it must route in range, its own row is NaN on both sides
+        and is not compared.
+        """
+        hidden, intermediate = 64, 128
+        model = _make_qmoe_model(1, seq_len, hidden, intermediate, num_experts, top_k)
+
+        rng = np.random.default_rng(13)
+        x = rng.uniform(-1, 1, [1, seq_len, hidden]).astype(np.float16)
+        router = rng.standard_normal([seq_len, num_experts]).astype(np.float16)
+        for t in range(seq_len):
+            router[t, rng.permutation(num_experts)[top_k // 2 :]] = np.nan
+        if seq_len > 1:
+            router[0, :] = np.nan
+
+        actual, expected = model_runner.run_sample(
+            model,
+            [x, router],
+            reference="cpu",
+            reference_model=_nan_router_as_neg_inf(model),
+        )
+        rows = slice(1, None) if seq_len > 1 else slice(None)
+        assert np.isfinite(actual[0][:, rows]).all()
+        compare_outputs(
+            [actual[0][:, rows]],
+            [expected[0][:, rows]],
+            atol=5e-2,
+            rtol=1e-2,
+            cos_threshold=0.999,
+        )
 
     @pytest.mark.parametrize("normalize", [0, 1])
     @pytest.mark.parametrize(
