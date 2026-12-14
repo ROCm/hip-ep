@@ -16,6 +16,7 @@
 #include <hip/hip_runtime.h>
 #include <hipblaslt/hipblaslt-ext.hpp>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -297,10 +298,13 @@ static bool shouldPadRow(int64_t K) {
 // The aliasing was measured on gfx11. On gfx12 (gfx1201) the padded path lost
 // to the arrival layout at every M >= 1024 for the Qwen3.5/4 MoE shapes (5-11%
 // before counting the per-call repack) and was neutral below, so gfx12 keeps
-// the arrival stride. Cached per device ordinal like hipdnn_device_wave_size().
+// the arrival stride. Cached per device ordinal like hipdnn_device_wave_size():
+// concurrent first probes race only to store the same value. std::call_once is
+// avoided: this file is also compiled to bitcode that the JIT links without
+// the C++ runtime library.
 static bool padRowDevice() {
   constexpr int kMaxCachedDevices = 16;
-  static int cached[kMaxCachedDevices] = {};
+  static std::atomic<int> cached[kMaxCachedDevices] = {};
   auto probe = [](int d) {
     hipDeviceProp_t p;
     return hipGetDeviceProperties(&p, d) == hipSuccess &&
@@ -311,9 +315,12 @@ static bool padRowDevice() {
     return true;
   if (dev >= kMaxCachedDevices)
     return probe(dev);
-  static std::once_flag flags[kMaxCachedDevices];
-  std::call_once(flags[dev], [&] { cached[dev] = probe(dev) ? 2 : 1; });
-  return cached[dev] == 2;
+  int v = cached[dev].load(std::memory_order_relaxed);
+  if (v == 0) {
+    v = probe(dev) ? 2 : 1;
+    cached[dev].store(v, std::memory_order_relaxed);
+  }
+  return v == 2;
 }
 
 // Returns the cached row-major fp16 [N,K] dequant of `B`, dequantizing on the
