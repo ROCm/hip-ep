@@ -11,8 +11,8 @@
 #include "./morphizen-hip-gpu-allocator.hpp"
 
 #include "./ort-api-version.hpp"
-#include "morphizen-utils/morphizen_plugin.hpp"
 #include "hip/memory_trace.h"
+#include "morphizen-utils/morphizen_plugin.hpp"
 #include <glog/logging.h>
 #include <hip/hip_runtime.h>
 

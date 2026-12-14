@@ -658,8 +658,9 @@ static int initialize_state_handles(RuntimeState **out_state) {
     *out_state = state;
     return 0;
   }
-  if (traced_device_alloc(state, "device_error_flag", (void **)&state->device_error_flag, sizeof(int)) !=
-      hipSuccess) {
+  if (traced_device_alloc(state, "device_error_flag",
+                          (void **)&state->device_error_flag,
+                          sizeof(int)) != hipSuccess) {
     fprintf(stderr, "Failed to allocate device error flag\n");
     if (state->hipblas_handle)
       hipblasLtDestroy(state->hipblas_handle);
