@@ -528,8 +528,12 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
   const size_t idx_bytes = static_cast<size_t>(routes) * sizeof(int32_t);
 
   c->misses.clear();
-  if (growPinned(reinterpret_cast<void **>(&c->host_idx), &c->host_idx_cap,
-                 idx_bytes) != 0 ||
+  // The previous call's slot-id upload may still read host_idx, so it is
+  // only replaced after the stream drains.
+  if ((idx_bytes > c->host_idx_cap &&
+       (hipStreamSynchronize(stream) != hipSuccess ||
+        growPinned(reinterpret_cast<void **>(&c->host_idx), &c->host_idx_cap,
+                   idx_bytes) != 0)) ||
       hipMemcpyAsync(c->host_idx, d_expert_indices, idx_bytes,
                      hipMemcpyDeviceToHost, stream) != hipSuccess ||
       hipStreamSynchronize(stream) != hipSuccess) {
