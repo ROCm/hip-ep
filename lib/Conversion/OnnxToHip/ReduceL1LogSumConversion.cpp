@@ -17,7 +17,7 @@
 // a slice, which f16 cannot hold from 65520 on: f16 slices that long, or of
 // unknown length, are summed in f32 and the logarithm is cast back.)
 //
-//   %m = onnx.ReduceMax(%x, %axes) {keepdims = 1}
+//   %m = onnx.Clip(onnx.ReduceMax(%x, %axes) {keepdims = 1}, lowest, largest)
 //   %s = onnx.ReduceSum(onnx.Exp(onnx.Sub(%x, %m)), %axes)
 //   %y = onnx.Add(onnx.Log(%s), %m)    // %m without the kept axes when
 //                                      // keepdims = 0
@@ -75,6 +75,27 @@ mlir::Value createReduction(mlir::PatternRewriter &rewriter,
     state.addAttribute("keepdims", rewriter.getIntegerAttr(si64, *keepdims));
   }
   state.addTypes(resultType);
+  return rewriter.create(state)->getResult(0);
+}
+
+/// onnx.Clip of `value` to the finite range of its float element type.
+mlir::Value clipToFinite(mlir::PatternRewriter &rewriter, mlir::Location loc,
+                         mlir::Value value) {
+  auto type = mlir::cast<mlir::RankedTensorType>(value.getType());
+  auto floatType = mlir::cast<mlir::FloatType>(type.getElementType());
+  auto scalarType = mlir::RankedTensorType::get({}, floatType);
+  auto bound = [&](bool negative) {
+    mlir::OperationState state(loc, "onnx.Constant");
+    state.addTypes(scalarType);
+    state.addAttribute(
+        "value", mlir::DenseElementsAttr::get(
+                     scalarType, llvm::APFloat::getLargest(
+                                     floatType.getFloatSemantics(), negative)));
+    return rewriter.create(state)->getResult(0);
+  };
+  mlir::OperationState state(loc, "onnx.Clip");
+  state.addOperands({value, bound(/*negative=*/true), bound(false)});
+  state.addTypes(type);
   return rewriter.create(state)->getResult(0);
 }
 
@@ -179,6 +200,11 @@ struct ReduceLogSumExpDecompose : public mlir::RewritePattern {
     mlir::Location loc = op->getLoc();
     mlir::Value keptMaximum = createReduction(rewriter, op, "onnx.ReduceMax", x,
                                               keptType, /*keepdims=*/1);
+    // An infinite maximum would turn x - max into inf - inf. Clipped to the
+    // finite range it still does its job: a slice of -inf gives exp(-inf) = 0
+    // everywhere, log(0) = -inf and -inf + lowest = -inf; a slice with a
+    // +inf gives exp(+inf) and so +inf. A NaN passes through the clip.
+    keptMaximum = clipToFinite(rewriter, loc, keptMaximum);
     mlir::Value shifted =
         createBinary(rewriter, loc, "onnx.Sub", x, keptMaximum, inputType);
     mlir::Value exponentials = createUnary(rewriter, loc, "onnx.Exp", shifted);
@@ -212,9 +238,10 @@ struct ReduceLogSumExpDecompose : public mlir::RewritePattern {
       logSum = createUnary(rewriter, loc, "onnx.Log", sum);
     }
     mlir::Value maximum =
-        keepdims
-            ? keptMaximum
-            : createReduction(rewriter, op, "onnx.ReduceMax", x, resultType);
+        keepdims ? keptMaximum
+                 : clipToFinite(rewriter, loc,
+                                createReduction(rewriter, op, "onnx.ReduceMax",
+                                                x, resultType));
     rewriter.replaceOp(op, createBinary(rewriter, loc, "onnx.Add", logSum,
                                         maximum, resultType));
     return mlir::success();

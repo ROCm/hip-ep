@@ -116,3 +116,37 @@ class TestReduceL1LogSum:
         shape = [4, 64]
         x = _RNG.uniform(40.0, 60.0, shape).astype(dtype)
         _run(model_runner, "ReduceLogSumExp", dtype, shape, [-1], keepdims, x)
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float16])
+    @pytest.mark.parametrize("keepdims", [1, 0])
+    def test_reduce_log_sum_exp_infinite(self, model_runner, dtype, keepdims):
+        """Slices whose maximum is infinite: all -inf gives -inf, a +inf gives
+        +inf, and a -inf beside finite values is ignored. The maximum is
+        clipped before it is subtracted, or these would be inf - inf."""
+        x = np.array(
+            [
+                [-np.inf, -np.inf, -np.inf, -np.inf],
+                [np.inf, 0.0, 1.0, -2.0],
+                [-np.inf, 0.5, 1.5, -1.0],
+                [0.25, -0.75, 2.0, 1.0],
+            ],
+            dtype=dtype,
+        )
+        shape = list(x.shape)
+        actual, _ = model_runner.run_sample(
+            _model("ReduceLogSumExp", dtype, shape, [-1], keepdims),
+            [x],
+            reference_model=_reference("ReduceLogSumExp", dtype, shape, [-1], keepdims),
+        )
+        with np.errstate(divide="ignore", over="ignore"):
+            want = np.log(np.exp(x.astype(np.float64)).sum(axis=-1))
+        got = np.asarray(actual[0], dtype=np.float64).reshape(-1)
+        assert not np.isnan(got).any(), f"NaN in {got}"
+        assert np.array_equal(np.isinf(got), np.isinf(want)), f"{got} vs {want}"
+        assert np.array_equal(
+            np.sign(got[np.isinf(got)]), np.sign(want[np.isinf(want)])
+        )
+        finite = np.isfinite(want)
+        np.testing.assert_allclose(
+            got[finite], want[finite], rtol=_TOL[dtype], atol=_TOL[dtype]
+        )

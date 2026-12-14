@@ -222,3 +222,21 @@ func.func @filter_argument(%ctx: !hip.context, %x: tensor<1x1x4x4xf32>,
       : tensor<1x1x2x2xf32>
   return %y : tensor<1x1x2x2xf32>
 }
+
+// KEEP: a batch of zero. There is no element to follow through the moves.
+// CHECK-LABEL: func.func @zero_batch
+// CHECK: hip.transpose
+// CHECK: hip.conv(%{{.*}}) ins(%{{.*}}, %{{.*}}, %{{.*}} : tensor<0x12x4x4xf16>, tensor<16x12x3x3xf16>, tensor<16xf16>)
+func.func @zero_batch(%ctx: !hip.context, %x: tensor<0x3x8x8xf16>,
+                          %b: tensor<16xf16>) -> tensor<0x16x4x4xf16> {
+  %ex = tensor.expand_shape %x [[0], [1], [2, 3], [4, 5]] output_shape [0, 3, 4, 2, 4, 2] : tensor<0x3x8x8xf16> into tensor<0x3x4x2x4x2xf16>
+  %et = tensor.empty() : tensor<0x2x2x3x4x4xf16>
+  %t = hip.transpose(%ctx) ins(%ex : tensor<0x3x4x2x4x2xf16>) outs(%et : tensor<0x2x2x3x4x4xf16>) {perm = [0, 3, 5, 1, 2, 4]} : tensor<0x2x2x3x4x4xf16>
+  %s = tensor.collapse_shape %t [[0], [1, 2, 3], [4], [5]] : tensor<0x2x2x3x4x4xf16> into tensor<0x12x4x4xf16>
+  %w = hip.constant {value = dense<0.5> : tensor<16x12x3x3xf16>} : tensor<16x12x3x3xf16>
+  %e = tensor.empty() : tensor<0x16x4x4xf16>
+  %y = hip.conv(%ctx) ins(%s, %w, %b : tensor<0x12x4x4xf16>, tensor<16x12x3x3xf16>, tensor<16xf16>) outs(%e : tensor<0x16x4x4xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1], dilations = [1, 1], group = 1 : i64}
+      : tensor<0x16x4x4xf16>
+  return %y : tensor<0x16x4x4xf16>
+}

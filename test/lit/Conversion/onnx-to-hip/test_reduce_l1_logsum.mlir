@@ -39,7 +39,13 @@ module {
   // maximum for both uses.
   // CHECK-LABEL: func.func @reduce_log_sum_exp_keepdims
   // CHECK-SAME: (%[[CTX:[^:, ]+]]: !hip.context, %[[X:[^:, ]+]]: tensor<2x8x16xf16>)
-  // CHECK: %[[M:.*]] = hip.reduce_max(%[[CTX]]) ins(%[[X]], %{{.*}} : tensor<2x8x16xf16>, tensor<1xi64>) outs(%{{.*}} : tensor<2x8x1xf16>) {reduced_axes = array<i64: 2>} : tensor<2x8x1xf16>
+  // CHECK: %[[RM:.*]] = hip.reduce_max(%[[CTX]]) ins(%[[X]], %{{.*}} : tensor<2x8x16xf16>, tensor<1xi64>) outs(%{{.*}} : tensor<2x8x1xf16>) {reduced_axes = array<i64: 2>} : tensor<2x8x1xf16>
+  // The maximum clipped to the finite range, so that an infinite one does
+  // not make x - max a NaN.
+  // CHECK-DAG: %[[LO:.*]] = hip.constant {{{.*}}value = dense<-6.550400e+04> : tensor<f16>}
+  // CHECK-DAG: %[[HI:.*]] = hip.constant {{{.*}}value = dense<6.550400e+04> : tensor<f16>}
+  // CHECK: %[[C0:.*]] = hip.max(%[[CTX]]) ins(%[[RM]], %[[LO]] : tensor<2x8x1xf16>, tensor<f16>)
+  // CHECK: %[[M:.*]] = hip.min(%[[CTX]]) ins(%[[C0]], %[[HI]] : tensor<2x8x1xf16>, tensor<f16>)
   // CHECK: %[[D:.*]] = hip.sub(%[[CTX]]) ins(%[[X]], %[[M]] : tensor<2x8x16xf16>, tensor<2x8x1xf16>)
   // CHECK: %[[E:.*]] = hip.exp(%[[CTX]]) ins(%[[D]] : tensor<2x8x16xf16>)
   // CHECK: %[[S:.*]] = hip.reduce_sum(%[[CTX]]) ins(%[[E]], %{{.*}} : tensor<2x8x16xf16>, tensor<1xi64>) outs(%{{.*}} : tensor<2x8x1xf16>) {reduced_axes = array<i64: 2>} : tensor<2x8x1xf16>
@@ -57,12 +63,16 @@ module {
   // one that is added back does not.
   // CHECK-LABEL: func.func @reduce_log_sum_exp_no_keepdims
   // CHECK-SAME: (%[[CTX:[^:, ]+]]: !hip.context, %[[X:[^:, ]+]]: tensor<2x8x16xf32>)
-  // CHECK: %[[MK:.*]] = hip.reduce_max(%[[CTX]]) ins(%[[X]], %{{.*}}) outs(%{{.*}} : tensor<2x1x16xf32>) {reduced_axes = array<i64: 1>} : tensor<2x1x16xf32>
+  // CHECK: hip.reduce_max(%[[CTX]]) ins(%[[X]], %{{.*}}) outs(%{{.*}} : tensor<2x1x16xf32>) {reduced_axes = array<i64: 1>} : tensor<2x1x16xf32>
+  // CHECK: hip.max(
+  // CHECK: %[[MK:.*]] = hip.min(%[[CTX]]) ins(%{{.*}}, %{{.*}} : tensor<2x1x16xf32>, tensor<f32>)
   // CHECK: %[[D:.*]] = hip.sub(%[[CTX]]) ins(%[[X]], %[[MK]] : tensor<2x8x16xf32>, tensor<2x1x16xf32>)
   // CHECK: %[[E:.*]] = hip.exp(%[[CTX]]) ins(%[[D]] :
   // CHECK: %[[S:.*]] = hip.reduce_sum(%[[CTX]]) ins(%[[E]], %{{.*}}) outs(%{{.*}} : tensor<2x16xf32>) {keepdims = 0 : i64, reduced_axes = array<i64: 1>} : tensor<2x16xf32>
   // CHECK: %[[L:.*]] = hip.log(%[[CTX]]) ins(%[[S]] :
-  // CHECK: %[[M:.*]] = hip.reduce_max(%[[CTX]]) ins(%[[X]], %{{.*}}) outs(%{{.*}} : tensor<2x16xf32>) {keepdims = 0 : i64, reduced_axes = array<i64: 1>} : tensor<2x16xf32>
+  // CHECK: hip.reduce_max(%[[CTX]]) ins(%[[X]], %{{.*}}) outs(%{{.*}} : tensor<2x16xf32>) {keepdims = 0 : i64, reduced_axes = array<i64: 1>} : tensor<2x16xf32>
+  // CHECK: hip.max(
+  // CHECK: %[[M:.*]] = hip.min(%[[CTX]]) ins(%{{.*}}, %{{.*}} : tensor<2x16xf32>, tensor<f32>)
   // CHECK: %[[Y:.*]] = hip.add(%[[CTX]]) ins(%[[L]], %[[M]] : tensor<2x16xf32>, tensor<2x16xf32>)
   // CHECK: return %[[Y]]
   func.func @reduce_log_sum_exp_no_keepdims(%x: tensor<2x8x16xf32>) -> tensor<2x16xf32> {

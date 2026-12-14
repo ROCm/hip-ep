@@ -659,6 +659,27 @@ inline bool isMaxPoolOnCodes(mlir::hip::PoolOp pool,
   return true;
 }
 
+/// op reads a dequantize and is read by one quantize that carry every code
+/// through unchanged: the dequantized tensor is f32, which holds each 8- and
+/// 16-bit code times a scale exactly enough to round back to it (f16 does
+/// not: it has 11 significant bits and overflows at large scales), and
+/// neither end is packed int4, whose bytes hold two codes each.
+///
+/// The ops that pick an element by its value (max pool, pad fill, reduce
+/// max / min) need this on top of matching parameters. The pure layout ops
+/// keep the behaviour they had.
+inline bool readsAndWritesExactCodes(mlir::Operation *op) {
+  if (op->getNumOperands() < 2 || !op->hasOneUse())
+    return false;
+  auto dq = op->getOperand(1).getDefiningOp<mlir::hip::DequantizeLinearOp>();
+  auto q = mlir::dyn_cast<mlir::hip::QuantizeLinearOp>(
+      *op->getResult(0).user_begin());
+  if (!dq || !q || dq->hasAttr("packed_int4") || q->hasAttr("packed_int4"))
+    return false;
+  auto floatType = mlir::dyn_cast<mlir::ShapedType>(dq->getResult(0).getType());
+  return floatType && floatType.getElementType().isF32();
+}
+
 /// layout moves or relabels elements, or picks one of them in a way that
 /// commutes with quantization, and a copy of it producing resultType can be
 /// built
@@ -682,7 +703,8 @@ canRequantizeLayoutOp(mlir::PatternRewriter &, mlir::PDLResultList &,
   if (auto pool = mlir::dyn_cast<mlir::hip::PoolOp>(layout)) {
     // Not a layout op: it picks the largest element of each window, which
     // is the element with the largest code (see isMaxPoolOnCodes).
-    if (!isMaxPoolOnCodes(pool, mlir::dyn_cast<mlir::IntegerType>(
+    if (!readsAndWritesExactCodes(layout) ||
+        !isMaxPoolOnCodes(pool, mlir::dyn_cast<mlir::IntegerType>(
                                     resultType.getElementType())))
       return mlir::failure();
   } else if (auto pad = mlir::dyn_cast<mlir::hip::PadOp>(layout)) {
@@ -691,7 +713,7 @@ canRequantizeLayoutOp(mlir::PatternRewriter &, mlir::PDLResultList &,
     auto q = pad->hasOneUse() ? mlir::dyn_cast<mlir::hip::QuantizeLinearOp>(
                                     *pad->getResult(0).user_begin())
                               : mlir::hip::QuantizeLinearOp();
-    if (!q || !tryPadFillCode(pad, q))
+    if (!q || !readsAndWritesExactCodes(layout) || !tryPadFillCode(pad, q))
       return mlir::failure();
   } else if (name == "hip.reduce_max" || name == "hip.reduce_min") {
     // Not layout ops: they pick the largest or smallest element of each
@@ -699,7 +721,8 @@ canRequantizeLayoutOp(mlir::PatternRewriter &, mlir::PDLResultList &,
     // reduce kernels compare 8- and 16-bit storage in its own type.
     auto storage =
         mlir::dyn_cast<mlir::IntegerType>(resultType.getElementType());
-    if (!storage || (storage.getWidth() != 8 && storage.getWidth() != 16))
+    if (!storage || (storage.getWidth() != 8 && storage.getWidth() != 16) ||
+        !readsAndWritesExactCodes(layout))
       return mlir::failure();
   } else if (name != "hip.transpose" && name != "tensor.collapse_shape" &&
              name != "tensor.expand_shape") {

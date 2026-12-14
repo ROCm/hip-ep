@@ -308,6 +308,81 @@ func.func @qdq_max_pool(%ctx: !hip.context,
 
 // -----
 
+// The dequantized tensor is f16, which does not hold every code of a wider
+// range and overflows at a large scale, so the float chain and the codes can
+// differ: the chain stays.
+// CHECK-LABEL: func.func @max_pool_through_f16_stays
+// CHECK:         %[[DQ:.*]] = hip.dequantize_linear
+// CHECK:         %[[P:.*]] = hip.pool(%{{.*}}) ins(%[[DQ]] : tensor<1x4x8x8xf16>)
+// CHECK:         %[[Q:.*]] = hip.quantize_linear(%{{.*}}) ins(%[[P]],
+// CHECK:         return %[[Q]]
+func.func @max_pool_through_f16_stays(%ctx: !hip.context,
+    %x: tensor<1x4x8x8xui8>) -> tensor<1x4x4x4xui8> {
+  %scale = hip.constant {value = dense<1.250000e-01> : tensor<f32>} : tensor<f32>
+  %zp = hip.constant {value = dense<128> : tensor<ui8>} : tensor<ui8>
+
+  %e0 = tensor.empty() : tensor<1x4x8x8xf16>
+  %dq = hip.dequantize_linear(%ctx)
+      ins(%x, %scale : tensor<1x4x8x8xui8>, tensor<f32>)
+      zero_point(%zp : tensor<ui8>)
+      outs(%e0 : tensor<1x4x8x8xf16>)
+      {axis = 1 : i64, block_size = 0 : i64} : tensor<1x4x8x8xf16>
+
+  %e1 = tensor.empty() : tensor<1x4x4x4xf16>
+  %p = hip.pool(%ctx) ins(%dq : tensor<1x4x8x8xf16>)
+      outs(%e1 : tensor<1x4x4x4xf16>)
+      {ceil_mode = 0 : i64, count_include_pad = 0 : i64, dilations = [1, 1], kernel_shape = [2, 2], p = 2 : i64, pads = [0, 0, 0, 0], pool_mode = 1 : i64, storage_order = 0 : i64, strides = [2, 2]} : tensor<1x4x4x4xf16>
+
+  %e2 = tensor.empty() : tensor<1x4x4x4xui8>
+  %q = hip.quantize_linear(%ctx)
+      ins(%p, %scale : tensor<1x4x4x4xf16>, tensor<f32>)
+      zero_point(%zp : tensor<ui8>)
+      outs(%e2 : tensor<1x4x4x4xui8>)
+      {axis = 1 : i64, block_size = 0 : i64, precision = 8 : i64,
+       saturate = 1 : i64} : tensor<1x4x4x4xui8>
+
+  return %q : tensor<1x4x4x4xui8>
+}
+
+// -----
+
+// A packed int4 dequantize reads two codes per byte; an integer pool on that
+// buffer would read the bytes as codes.
+// CHECK-LABEL: func.func @max_pool_packed_int4_stays
+// CHECK:         %[[DQ:.*]] = hip.dequantize_linear
+// CHECK:         %[[P:.*]] = hip.pool(%{{.*}}) ins(%[[DQ]] : tensor<1x4x8x8xf32>)
+// CHECK:         %[[Q:.*]] = hip.quantize_linear(%{{.*}}) ins(%[[P]],
+// CHECK:         return %[[Q]]
+func.func @max_pool_packed_int4_stays(%ctx: !hip.context,
+    %x: tensor<1x4x8x8xui8>) -> tensor<1x4x4x4xui8> {
+  %scale = hip.constant {value = dense<1.250000e-01> : tensor<f32>} : tensor<f32>
+  %zp = hip.constant {value = dense<128> : tensor<ui8>} : tensor<ui8>
+
+  %e0 = tensor.empty() : tensor<1x4x8x8xf32>
+  %dq = hip.dequantize_linear(%ctx)
+      ins(%x, %scale : tensor<1x4x8x8xui8>, tensor<f32>)
+      zero_point(%zp : tensor<ui8>)
+      outs(%e0 : tensor<1x4x8x8xf32>)
+      {axis = 1 : i64, block_size = 0 : i64, packed_int4} : tensor<1x4x8x8xf32>
+
+  %e1 = tensor.empty() : tensor<1x4x4x4xf32>
+  %p = hip.pool(%ctx) ins(%dq : tensor<1x4x8x8xf32>)
+      outs(%e1 : tensor<1x4x4x4xf32>)
+      {ceil_mode = 0 : i64, count_include_pad = 0 : i64, dilations = [1, 1], kernel_shape = [2, 2], p = 2 : i64, pads = [0, 0, 0, 0], pool_mode = 1 : i64, storage_order = 0 : i64, strides = [2, 2]} : tensor<1x4x4x4xf32>
+
+  %e2 = tensor.empty() : tensor<1x4x4x4xui8>
+  %q = hip.quantize_linear(%ctx)
+      ins(%p, %scale : tensor<1x4x4x4xf32>, tensor<f32>)
+      zero_point(%zp : tensor<ui8>)
+      outs(%e2 : tensor<1x4x4x4xui8>)
+      {axis = 1 : i64, block_size = 0 : i64, precision = 8 : i64,
+       saturate = 1 : i64} : tensor<1x4x4x4xui8>
+
+  return %q : tensor<1x4x4x4xui8>
+}
+
+// -----
+
 // Padded: every window still holds an input element (pad 1 < kernel 3, and
 // the last window starts at 2 * 3 - 1 = 5 < 8), and the pool reads no pad
 // cell, so the codes are the same.

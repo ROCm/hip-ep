@@ -412,6 +412,8 @@ struct FoldSpaceToDepthIntoConv : public OpRewritePattern<ConvOp> {
         llvm::any_of(dilations, [](int64_t d) { return d != 1; }))
       return rewriter.notifyMatchFailure(conv, "dilated or not 2-D");
 
+    if (inputType.getNumElements() == 0)
+      return rewriter.notifyMatchFailure(conv, "empty input");
     std::optional<std::pair<Value, Origins>> traced =
         traceMoves(conv.getInput());
     if (!traced)
@@ -421,6 +423,9 @@ struct FoldSpaceToDepthIntoConv : public OpRewritePattern<ConvOp> {
     auto xType = cast<RankedTensorType>(x.getType());
     ArrayRef<int64_t> xShape = xType.getShape();
     ArrayRef<int64_t> inShape = inputType.getShape();
+    // An empty tensor has no element to follow and no extent to divide by.
+    if (xType.getNumElements() == 0 || inputType.getNumElements() == 0)
+      return rewriter.notifyMatchFailure(conv, "empty tensor");
     if (xShape.size() != 4 ||
         xType.getElementType() != inputType.getElementType() ||
         xShape[0] != inShape[0] || xShape[2] % inShape[2] != 0 ||
