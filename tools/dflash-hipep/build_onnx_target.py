@@ -124,9 +124,9 @@ def _source_snapshot(source: Path) -> dict[str, dict[str, int | str]]:
 def _assert_safe_paths(source: Path, output: Path) -> tuple[Path, Path]:
     source = source.resolve(strict=True)
     output = output.resolve(strict=False)
-    if output == source or output.is_relative_to(source):
+    if output.is_relative_to(source) or source.is_relative_to(output):
         raise ValueError(
-            f"Output must not be inside the source model directory: {output}"
+            f"Output {output} must not overlap the source model directory {source}"
         )
     for name in (
         "text.onnx",

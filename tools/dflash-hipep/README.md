@@ -350,11 +350,15 @@ python tools/dflash-hipep/build_onnx_target.py \
 Run the fast adapter contract tests first. These do not load the full model.
 
 ```bash
-python -m unittest tools/dflash-hipep/tests/test_oga_target_contract.py
+python -m unittest \
+  tools/dflash-hipep/tests/test_oga_target_contract.py \
+  tools/dflash-hipep/tests/test_build_onnx_target_paths.py
 ```
 
-The adapter contract tests cover both the legacy rewind/replay path and the
-windowed crop/no-replay path without loading the full model.
+The adapter contract tests cover the rewind/replay path, the windowed
+crop/no-replay path, and the checks that reject hybrid targets without a usable
+state window, without loading the full model. The builder tests check that
+`--force` never deletes a source model that overlaps the output directory.
 
 ```bash
 python tools/dflash-hipep/tests/probe_oga_native_snapshot_restore.py \
