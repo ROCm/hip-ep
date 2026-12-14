@@ -290,6 +290,7 @@ int prepare_weights(MlaState *ms, hipStream_t stream, const void *k_b,
   if (ms->k_src == k_b && ms->v_src == v_b && ms->ks_src == k_s &&
       ms->vs_src == v_s)
     return 0;
+  ms->k_src = ms->v_src = ms->ks_src = ms->vs_src = nullptr;
   if (block > 0) {
     for (auto [src, sc, dst, n] : {std::make_tuple(k_b, k_s, &ms->k_deq, dn),
                                    std::make_tuple(v_b, v_s, &ms->v_deq, dv)}) {
@@ -298,9 +299,15 @@ int prepare_weights(MlaState *ms, hipStream_t stream, const void *k_b,
       *dst = nullptr;
       if (hipMalloc(dst, static_cast<size_t>(H * n * L) * 2) != hipSuccess)
         return -1;
+      (void)hipGetLastError();
       hip_matmul_nbits_dequant_b_fp16(
           stream, src, sc, nullptr, *dst, static_cast<int>(H * n),
           static_cast<int>(L), static_cast<int>(block));
+      if (const hipError_t err = hipGetLastError(); err != hipSuccess) {
+        fprintf(stderr, "mla_attention: weight dequantization failed: %s\n",
+                hipGetErrorString(err));
+        return -1;
+      }
     }
     ms->wk = {ms->k_deq, L, dn * L, true};
     ms->wv = {ms->v_deq, L, dv * L, true};
