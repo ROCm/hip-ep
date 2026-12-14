@@ -123,3 +123,16 @@ uses them for CPU reference and fixed-capacity KV rotation.
 The existing `_pad<step>` key-bias cases also accept native ranking. At batch
 one, `_pad1` (ordinary `--pad 1`) sends a nonnull all-zero key-bias row, which
 represents an all-valid single-batch key-padding mask after lowering.
+
+For bounded regression confirmation, `--only-shape <shape>` selects exactly one
+built-in case by its CSV / UT_TIMING shape at the requested coverage tier. This
+preserves the suite input seed, sink/smooth/mask attributes, CPU reference and
+production route. An absent or ambiguous match returns nonzero; custom shape
+flags cannot be combined with this selector.
+
+Configuration diagnostics are opt-in; see the logging note below.
+CPU reference and configuration selection are unchanged.
+
+Online configuration logging is disabled by default (`unlogged` in CSV).
+Use `HIPDNN_UT_GQA_DIAGNOSTIC=1` only for a separate diagnostic run.
+Lookup/rank retain explicit configurations; use rank output for LUT refresh.
