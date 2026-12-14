@@ -8,7 +8,9 @@ Licensed under the MIT License.
 
 This integration assumes:
 
-1. The DFlash draft model runs on the CPU.
+1. The DFlash draft model runs on the GPU through ROCm PyTorch when
+   `torch.cuda.is_available()`, otherwise on the CPU; `--draft-device`
+   overrides the choice.
 2. The target model runs through OGA with HIP EP on the AMD GPU.
 3. The speculative-decoding controller and acceptance loop run in Python/PyTorch.
 
@@ -246,8 +248,8 @@ an unrelated HIP EP package or OGA wheel.
 
 ### Install DFlash Dependencies from Upstream DFlash Repo
 
-Install the DFlash checkout. The DFlash draft runs on CPU; the target
-model runs through OGA/HIP EP.
+Install the DFlash checkout. The DFlash draft runs on the GPU through ROCm
+PyTorch by default; the target model runs through OGA/HIP EP.
 This flow pins the original DFlash code at `94e4abc5e0c31b67bc1a9d30f1cc34ece28a8756`,
 before the upstream DFlash2 generation path was added.
 
@@ -258,11 +260,19 @@ git checkout 94e4abc5e0c31b67bc1a9d30f1cc34ece28a8756
 python -m pip install -e .
 ```
 
-Install a CPU PyTorch wheel compatible with this Python environment:
+Install ROCm PyTorch so the draft model can run on the GPU:
 
 ```bash
-python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+python -m pip install --index-url https://download.pytorch.org/whl/rocm10.0 \
+  --extra-index-url https://pypi.org/simple "torch==2.15.0+rocm10.0"
 ```
+
+The profiler loads the HIP EP target before PyTorch, so both use the HIP
+runtime HIP EP was built against. It also imports Triton, which ROCm PyTorch
+installs, before the target, keeping Triton's bundled LLVM separate from the
+LLVM that the HIP runtime loads. To draft on the CPU instead, pass
+`--draft-device cpu`, or install the CPU wheel from
+`https://download.pytorch.org/whl/cpu`.
 
 Install the remaining Python dependencies used by the benchmark and profiling
 scripts:
@@ -427,7 +437,6 @@ python tools/dflash-hipep/profile_oga_dflash.py \
   --block-sizes 4 5 7 16 \
   --output "$RESULTS/profile_27b_gsm8k_20x512_b4_b5_b7_b16.json" \
   --hipep-root "$HIPEP_ROOT" \
-  --draft-device cpu \
   --force-replay \
   2>&1 | tee "$RESULTS/profile_27b_gsm8k_20x512_b4_b5_b7_b16.log"
 ```
@@ -462,8 +471,7 @@ python tools/dflash-hipep/profile_oga_dflash.py \
   --tokenizer "$SOURCE_MODEL" \
   --max-samples 100 --max-new-tokens 512 --block-sizes 7 \
   --output "$FINAL_RESULTS/windowed/profile.json" \
-  --hipep-root "$HIPEP_ROOT" \
-  --draft-device cpu
+  --hipep-root "$HIPEP_ROOT"
 
 python tools/dflash-hipep/profile_oga_dflash.py \
   --target "$DENSE_TARGET" \
@@ -472,7 +480,6 @@ python tools/dflash-hipep/profile_oga_dflash.py \
   --max-samples 100 --max-new-tokens 512 --block-sizes 7 \
   --output "$FINAL_RESULTS/unwindowed/profile.json" \
   --hipep-root "$HIPEP_ROOT" \
-  --draft-device cpu \
   --force-replay
 
 python tools/dflash-hipep/gsm8k_eval.py \

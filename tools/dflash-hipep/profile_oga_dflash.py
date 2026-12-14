@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
-from contextlib import contextmanager, ExitStack, nullcontext
+from contextlib import contextmanager, ExitStack, nullcontext, suppress
 import ctypes
 from dataclasses import dataclass, field
 import json
@@ -706,6 +706,8 @@ def _load_draft_and_tokenizer(args: argparse.Namespace) -> tuple[Any, Any, Any]:
     )
     if not hasattr(draft_config, "block_size"):
         draft_config.block_size = draft_config.dflash_config["block_size"]
+    if args.draft_device is None:
+        args.draft_device = "cuda" if torch.cuda.is_available() else "cpu"
     draft = (
         DFlashDraftModel.from_pretrained(
             args.draft_model,
@@ -873,7 +875,15 @@ def _parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument("--enable-thinking", action="store_true")
-    parser.add_argument("--draft-device", default="cpu")
+    parser.add_argument(
+        "--draft-device",
+        default=None,
+        help=(
+            "PyTorch device for the draft model. Defaults to cuda (the device "
+            "type ROCm PyTorch also uses) when torch.cuda.is_available(), "
+            "otherwise cpu."
+        ),
+    )
     parser.add_argument("--hipep-root", type=Path, default=DEFAULT_HIPEP_ROOT)
     parser.add_argument("--rocm-root", type=Path, default=DEFAULT_ROCM_ROOT)
     parser.add_argument("--hf-home", type=Path, default=DEFAULT_HF_HOME)
@@ -929,11 +939,19 @@ def main() -> None:
     args.hf_home.mkdir(parents=True, exist_ok=True)
     os.environ.setdefault("HF_HOME", str(args.hf_home))
 
+    # ROCm PyTorch installs Triton, whose bundled LLVM collides with the LLVM
+    # that HIP EP's runtime loads into the global symbol scope. Importing Triton
+    # before the target keeps the two copies separate.
+    with suppress(ImportError):
+        import triton  # noqa: F401
+
     target = OgaDFlashTarget(
         args.target,
         args.hipep_root,
         force_replay=args.force_replay,
     )
+    # Load the target first so ROCm PyTorch reuses the HIP runtime HIP EP was
+    # built against; importing PyTorch first loads its own packaged runtime.
     torch, tokenizer, draft = _load_draft_and_tokenizer(args)
     random.seed(0)
     np.random.seed(0)

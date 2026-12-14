@@ -888,6 +888,10 @@ def _dflash_generate_oga(
                     use_cache=True,
                     is_causal=False,
                 )[:, 1 - block_size :, :]
+                if profile_sink is not None and draft_device.type == "cuda":
+                    # GPU kernels run asynchronously; wait here so their time is
+                    # attributed to the draft forward, not the next host copy.
+                    torch.cuda.synchronize(draft_device)
 
             with _profile_stage(
                 profile_sink,
