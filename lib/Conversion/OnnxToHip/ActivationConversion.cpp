@@ -24,10 +24,12 @@ struct SoftmaxToHip : public mlir::RewritePattern {
 // and every other axis takes the strided runtime path. A normalized `axis`
 // outside [0, rank) is rejected.
 //
-// A missing `axis` defaults to 1 before opset 13 and to -1 from it. The two
-// agree only for rank 2 (for rank 1, the old default flattens to [N, 1] and
-// gives all ones), and the op carries no opset, so a missing `axis` on any
-// other rank is rejected rather than guessed.
+// Before opset 13, Softmax flattens the dimensions from `axis` onward and
+// normalizes the flattened suffix, and `axis` defaults to 1; from opset 13 it
+// normalizes the one dimension and `axis` defaults to -1. The importer marks
+// the older form with `legacy_axis_flatten`; an op without it has the opset 13
+// meaning. The two agree exactly when `axis` is the last dimension, so a
+// marked op is lowered only then and any other axis stays as onnx.Softmax.
 //
 // Before: %y = "onnx.Softmax"(%x) {axis = 1 : si64}
 //              : (tensor<2x8x64xf16>) -> tensor<2x8x64xf16>
@@ -40,16 +42,16 @@ SoftmaxToHip::matchAndRewrite(mlir::Operation *op,
   if (!inputType || inputType.getRank() < 1)
     return rewriter.notifyMatchFailure(op, "softmax.unranked_or_scalar");
   const int64_t rank = inputType.getRank();
-  int64_t axis = rank - 1;
-  if (auto axisAttr = op->getAttrOfType<mlir::IntegerAttr>("axis")) {
+  const bool legacy = op->hasAttr("legacy_axis_flatten");
+  int64_t axis = legacy ? 1 : -1;
+  if (auto axisAttr = op->getAttrOfType<mlir::IntegerAttr>("axis"))
     axis = axisAttr.getSInt();
-    if (axis < 0)
-      axis += rank;
-    if (axis < 0 || axis >= rank)
-      return rewriter.notifyMatchFailure(op, "softmax.axis_out_of_range");
-  } else if (rank != 2) {
-    return rewriter.notifyMatchFailure(op, "softmax.default_axis_ambiguous");
-  }
+  if (axis < 0)
+    axis += rank;
+  if (axis < 0 || axis >= rank)
+    return rewriter.notifyMatchFailure(op, "softmax.axis_out_of_range");
+  if (legacy && axis != rank - 1)
+    return rewriter.notifyMatchFailure(op, "softmax.legacy_flatten_axis");
   mlir::Type elemType = inputType.getElementType();
   if (!elemType.isF16() && !elemType.isBF16() && !elemType.isF32())
     return rewriter.notifyMatchFailure(op, "softmax.unsupported_dtype");

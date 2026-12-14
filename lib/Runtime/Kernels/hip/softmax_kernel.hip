@@ -54,6 +54,7 @@
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
 
+#include <atomic>
 #include <climits>
 #include <cstdint>
 #include <initializer_list>
@@ -804,9 +805,11 @@ int launch_strided_reg(hipStream_t stream, const void* in, void* out,
 }
 
 // Online softmax update of a running (max, sum) with N values: one rescale
-// for the batch, then one exp per value. While the max is still -inf every
-// value so far was -inf and adds nothing; skipping them keeps
-// (-inf) - (-inf) from turning the sum NaN.
+// for the batch, then one exp per value. A -inf value adds nothing, and is
+// not run through the exp because (-inf) - (-inf) would turn the sum NaN
+// while the max is still -inf. A NaN value must reach the sum so the whole
+// group comes out NaN, as in the row kernels; fmaxf drops it from the max,
+// so it is the sum that carries it.
 template <int N>
 __device__ inline void online_softmax_add(const float (&x)[N], float& m,
                                           float& s) {
@@ -818,11 +821,9 @@ __device__ inline void online_softmax_add(const float (&x)[N], float& m,
     s *= exp2f((m - bm) * LOG2E);
     m = bm;
   }
-  if (m > -INFINITY) {
 #pragma unroll
-    for (int k = 0; k < N; ++k)
-      s += exp2f((x[k] - m) * LOG2E);
-  }
+  for (int k = 0; k < N; ++k)
+    s += x[k] == -INFINITY ? 0.0f : exp2f((x[k] - m) * LOG2E);
 }
 
 static constexpr int kSplitBatch = 4;
@@ -898,10 +899,12 @@ __global__ void __launch_bounds__(kWideRowThreads)
         const int k = e * blockDim.x + tid;
         const int j = k + half * tile;
         const float gm = fmaxf(part_m[k], part_m[j]);
+        // An empty partial (sum 0, max -inf) is skipped because its rescale
+        // would be (-inf) - (-inf); a NaN sum is kept so it reaches the group.
         float gs = 0.0f;
-        if (part_s[k] > 0.0f)
+        if (part_s[k] != 0.0f)
           gs += part_s[k] * exp2f((part_m[k] - gm) * LOG2E);
-        if (part_s[j] > 0.0f)
+        if (part_s[j] != 0.0f)
           gs += part_s[j] * exp2f((part_m[j] - gm) * LOG2E);
         part_m[k] = gm;
         part_s[k] = gs;
@@ -970,11 +973,12 @@ int launch_strided_split(hipStream_t stream, const void* in, void* out,
                                         inner, tile, threads, stream_in);
 }
 
-// Compute-unit count of the current device, cached per device ordinal like
-// hipdnn_device_wave_size. 0 means the probe failed.
+// Compute-unit count of the current device, cached per device ordinal. Sessions
+// on different threads can reach their first strided softmax on one device
+// together, so the cache is atomic. 0 means the probe failed.
 int strided_device_cu_count() {
   constexpr int kMaxCachedDevices = 16;
-  static int cached[kMaxCachedDevices] = {};
+  static std::atomic<int> cached[kMaxCachedDevices] = {};
   auto probe = [](int d) {
     int n = 0;
     return hipDeviceGetAttribute(&n, hipDeviceAttributeMultiprocessorCount,
@@ -987,9 +991,13 @@ int strided_device_cu_count() {
     return 0;
   if (dev >= kMaxCachedDevices)
     return probe(dev);
-  if (cached[dev] == 0)
-    cached[dev] = probe(dev);
-  return cached[dev];
+  int n = cached[dev].load(std::memory_order_relaxed);
+  if (n == 0) {
+    // A failed probe stores 0 and is retried; racing probes store one value.
+    n = probe(dev);
+    cached[dev].store(n, std::memory_order_relaxed);
+  }
+  return n;
 }
 
 // Threads in flight, per compute unit as counted by the device attribute,

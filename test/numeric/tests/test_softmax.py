@@ -66,13 +66,13 @@ BOUNDARY_COLS = [
 ]
 
 
-def _make_softmax_model(shape, dtype, axis=None):
+def _make_softmax_model(shape, dtype, axis=None, opset=17):
     onnx_type = np_to_onnx_type(dtype)
     x_info = helper.make_tensor_value_info("x", onnx_type, shape)
     y_info = helper.make_tensor_value_info("y", onnx_type, shape)
     attrs = {} if axis is None else {"axis": axis}
     node = helper.make_node("Softmax", ["x"], ["y"], **attrs)
-    return make_model_from_nodes([node], [x_info], [y_info], opset=17)
+    return make_model_from_nodes([node], [x_info], [y_info], opset=opset)
 
 
 def _softmax_ref(x, axis=-1):
@@ -312,3 +312,44 @@ class TestSoftmax:
         x = _random_input(shape, np.float32, seed=11)
         x[:, : shape[1] // 2, ::3] = -np.inf
         _run_and_compare(model_runner, x, axis=1, model_axis=1)
+
+    # A NaN anywhere in a group makes the whole group NaN, as in the row
+    # kernels. With the rest of the group -inf the running max never leaves
+    # -inf, so the NaN has to reach the sum by itself; the position covers the
+    # first load, a middle load and the tail of the axis. [2, 200, 64] and
+    # [1, 100, 64, 8] take the split kernel (axis > 64), the others the
+    # register kernel.
+    @pytest.mark.parametrize("rest_neginf", [False, True])
+    @pytest.mark.parametrize("where", ["first", "middle", "last"])
+    @pytest.mark.parametrize(
+        "shape", [[2, 4, 16], [2, 8, 256, 256], [2, 200, 64], [1, 100, 64, 8]]
+    )
+    def test_non_last_axis_nan_group(self, model_runner, shape, where, rest_neginf):
+        x = _random_input(shape, np.float32, seed=13)
+        at = {"first": 0, "middle": shape[1] // 2, "last": shape[1] - 1}[where]
+        # Batch 0 exists for every shape, including the batch-1 one.
+        if rest_neginf:
+            x[0, :, 3] = -np.inf
+        x[0, at, 3] = np.nan
+        model = _make_softmax_model(list(x.shape), np.float32, 1)
+        y = model_runner.backend.run(_persist(model_runner, model), [x])[0]
+        assert np.isnan(y[0, :, 3]).all()
+        keep = np.ones(x.shape, dtype=bool)
+        keep[0, :, 3] = False
+        x_ref = x.copy()
+        x_ref[0, :, 3] = 0.0
+        ref = _softmax_ref(x_ref, axis=1).astype(np.float32)
+        compare_outputs([y[keep]], [ref[keep]], atol=1e-6, rtol=1e-4)
+
+    # Before opset 13, `axis` starts a flattened suffix. The last axis means
+    # the same in both forms and runs on the GPU. The other legacy forms are
+    # left unclaimed and checked in LIT, since this harness disables CPU
+    # fallback and cannot run them.
+    @pytest.mark.parametrize("opset", [1, 11])
+    def test_legacy_opset_last_axis(self, model_runner, opset):
+        x = _random_input([3, 5, 300], np.float32, seed=21)
+        model = _make_softmax_model(list(x.shape), np.float32, 2, opset=opset)
+        y = model_runner.backend.run(_persist(model_runner, model), [x])[0]
+        compare_outputs(
+            [y], [_softmax_ref(x, axis=2).astype(np.float32)], atol=1e-6, rtol=1e-4
+        )
