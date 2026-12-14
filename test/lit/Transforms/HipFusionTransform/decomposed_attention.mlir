@@ -559,6 +559,44 @@ func.func @head_dim_over_bound(%ctx: !hip.context, %q: tensor<1x6x1x264xf16>,
 
 // -----
 
+// A head dim below 256 that no flash kernel takes: past the BSND kernel's 160,
+// and padded to 208, which has no tile of its own in the transposing kernel.
+// CHECK-LABEL: func.func @head_dim_without_flash_kernel
+// CHECK-NOT: hip.multi_head_attention
+// CHECK: hip.miopen.softmax
+// CHECK-NOT: hip.multi_head_attention
+func.func @head_dim_without_flash_kernel(%ctx: !hip.context,
+                                         %q: tensor<1x6x1x200xf16>,
+                                         %k: tensor<1x6x1x200xf16>,
+                                         %v: tensor<1x6x1x200xf16>)
+    -> tensor<1x1x6x200xf16> {
+  %c = hip.constant {value = dense<6.250000e-02> : tensor<f16>} : tensor<f16>
+  %e0 = tensor.empty() : tensor<1x1x6x200xf16>
+  %qt = hip.transpose(%ctx) ins(%q : tensor<1x6x1x200xf16>)
+      outs(%e0 : tensor<1x1x6x200xf16>) {perm = [0, 2, 1, 3]} : tensor<1x1x6x200xf16>
+  %e1 = tensor.empty() : tensor<1x1x6x200xf16>
+  %kt = hip.transpose(%ctx) ins(%k : tensor<1x6x1x200xf16>)
+      outs(%e1 : tensor<1x1x6x200xf16>) {perm = [0, 2, 1, 3]} : tensor<1x1x6x200xf16>
+  %e2 = tensor.empty() : tensor<1x1x6x200xf16>
+  %vt = hip.transpose(%ctx) ins(%v : tensor<1x6x1x200xf16>)
+      outs(%e2 : tensor<1x1x6x200xf16>) {perm = [0, 2, 1, 3]} : tensor<1x1x6x200xf16>
+  %e3 = tensor.empty() : tensor<1x1x6x6xf16>
+  %s = hip.matmul(%ctx) ins(%qt, %kt : tensor<1x1x6x200xf16>, tensor<1x1x6x200xf16>)
+      outs(%e3 : tensor<1x1x6x6xf16>) {transB = 1 : i64} : tensor<1x1x6x6xf16>
+  %e4 = tensor.empty() : tensor<1x1x6x6xf16>
+  %ss = hip.mul(%ctx) ins(%s, %c : tensor<1x1x6x6xf16>, tensor<f16>)
+      outs(%e4 : tensor<1x1x6x6xf16>) -> tensor<1x1x6x6xf16>
+  %e5 = tensor.empty() : tensor<1x1x6x6xf16>
+  %p = hip.miopen.softmax(%ctx) ins(%ss : tensor<1x1x6x6xf16>)
+      outs(%e5 : tensor<1x1x6x6xf16>) -> tensor<1x1x6x6xf16>
+  %e6 = tensor.empty() : tensor<1x1x6x200xf16>
+  %o = hip.matmul(%ctx) ins(%p, %vt : tensor<1x1x6x6xf16>, tensor<1x1x6x200xf16>)
+      outs(%e6 : tensor<1x1x6x200xf16>) : tensor<1x1x6x200xf16>
+  return %o : tensor<1x1x6x200xf16>
+}
+
+// -----
+
 // A scale computed at run time cannot become the op's attribute.
 // CHECK-LABEL: func.func @runtime_scale
 // CHECK-NOT: hip.multi_head_attention

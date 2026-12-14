@@ -67,8 +67,15 @@ namespace hip {
 namespace fusion_transform {
 namespace {
 
-/// The flash path's head-dimension ceiling (wrap_multi_head_attention).
-constexpr int64_t kMaxFlashHeadDim = 256;
+/// Head dims a flash kernel of wrap_multi_head_attention takes: the BSND
+/// kernel's multiples of 8 up to 160, and the transposing kernel's tiles up to
+/// 128 and from 241 to 256. The others run its decomposed path, which writes
+/// the scores as the unfused chain does.
+bool flashTakesHeadDim(int64_t headDim) {
+  return headDim > 0 &&
+         (headDim <= 128 || (headDim % 8 == 0 && headDim <= 160) ||
+          (headDim > 240 && headDim <= 256));
+}
 
 /// What the MultiHeadAttention conversion sets when the attribute is absent;
 /// without a mask the op never reads it.
@@ -297,7 +304,7 @@ struct DecomposedAttentionFusion
                                          "the output is not [B, N, Sq, H]");
     // Outside these shapes the op leaves its flash path and computes the
     // scores in memory as well.
-    if (sq <= 1 || headDim > kMaxFlashHeadDim)
+    if (sq <= 1 || !flashTakesHeadDim(headDim))
       return rewriter.notifyMatchFailure(softmax,
                                          "shape outside the flash path");
     // The op reads a scale of 0 as 1/sqrt(H), so it must stay positive in f32.
@@ -340,7 +347,8 @@ struct DecomposedAttentionFusion
         /*bias=*/nullptr, /*key_padding_mask=*/nullptr,
         /*attention_bias=*/nullptr, /*past_key=*/nullptr,
         /*past_value=*/nullptr, /*past_sequence_length=*/nullptr,
-        /*cache_indirection=*/nullptr, init, /*present_key=*/nullptr,
+        /*cache_indirection=*/nullptr, /*row_ids=*/nullptr,
+        /*col_ids=*/nullptr, init, /*present_key=*/nullptr,
         /*present_value=*/nullptr, /*qk=*/nullptr,
         rewriter.getI64IntegerAttr(heads),
         rewriter.getF32FloatAttr(kMaskFilterValue),

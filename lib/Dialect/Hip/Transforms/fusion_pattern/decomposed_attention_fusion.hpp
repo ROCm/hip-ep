@@ -14,8 +14,9 @@
 // into one hip.multi_head_attention on [B, S, N*H] views of those tensors.
 // Its flash path never writes the scores or the probabilities, so the pattern
 // declines whatever that path does not take: anything but static f16, Sq = 1,
-// or a head dim above 256. It also declines a folded scale that is not
-// positive, a scaled V, and probabilities or scores that something else reads.
+// or a head dim no flash kernel takes. It also declines a folded scale that is
+// not positive, a scaled V, and probabilities or scores that something else
+// reads.
 //
 // Before/After IR: decomposed_attention_fusion.cpp.
 //===----------------------------------------------------------------------===//
