@@ -258,7 +258,10 @@ class TestQdqBatchNorm:
 
         x = (codes.astype(np.float64) - z0) * np.float64(np.float32(s0))
         bshape = [1, channels] + [1] * (x.ndim - 2)
-        f64 = lambda v: v.astype(np.float64).reshape(bshape)
+
+        def f64(v):
+            return v.astype(np.float64).reshape(bshape)
+
         y = (x - f64(mean)) / np.sqrt(f64(var) + np.float64(np.float32(_EPSILON)))
         y = y * f64(gamma) + f64(beta)
         q = np.rint(y / np.float64(np.float32(s1))) + z1
