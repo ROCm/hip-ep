@@ -386,7 +386,7 @@ def run_tests(args, build_dir):
             "-R",
             "StaticPlugins|OutputAllocator|LdsBarrierArchGate|AdaptiveBenchmark"
             "|RuntimeLoweringContractsUnit|MatMulNBitsAutotune|HipLegacyTableGen"
-            "|GemmLut",
+            "|HipDeviceSelectionUnit|GemmLut",
             "--output-on-failure",
         ]
     )

@@ -65,10 +65,16 @@ jobs:
   run:
     needs: changes
     if: needs.changes.outputs.run == 'true'
-    runs-on: StrixHalo
+    # Merge-queue runs use the reserved StrixHalo-MQ runner; see
+    # windows-gpu-test.yml.
+    runs-on: ${{ github.event_name == 'merge_group' && 'StrixHalo-MQ' || 'StrixHalo' }}
     timeout-minutes: 30
+    # Only pull-request runs share a group per ref (a newer commit replaces
+    # the older one). Push and merge-queue runs get a group per run: a group
+    # holds one running and one pending job, so several main pushes sharing
+    # refs/heads/main would cancel each other's pending jobs.
     concurrency:
-      group: kernel-ut-${{ github.ref }}
+      group: ${{ github.event_name == 'pull_request' && format('kernel-ut-{0}', github.ref) || format('kernel-ut-run-{0}', github.run_id) }}
       cancel-in-progress: false
 
     permissions:
@@ -98,7 +104,7 @@ jobs:
         run: hipdnn-kernel-ut.exe --mode lookup --coverage 1
 
       - name: Upload kernel unit-test report
-        if: always()
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: kernel-ut-results
@@ -106,7 +112,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Publish kernel unit-test results
-        if: always()
+        if: ${{ !cancelled() }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}

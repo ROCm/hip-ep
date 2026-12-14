@@ -97,7 +97,6 @@ std::string rocMlirArtifactTargetFor(int64_t (*numCU)()) {
 
 void testArtifactTarget() {
   setEnv("HIPDNN_EP_PIPELINE", nullptr);
-  setEnv("HIPDNN_EP_HIPSR", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE", nullptr);
   setEnv("HIP_ROCMLIR_SKIP_BENCHMARKING", nullptr);
   setEnv("ROCK_ARCH", "gfx9999");
@@ -145,7 +144,6 @@ void testArtifactTargetFromOptions() {
   using hip::compiler::resolveRocMlirSettings;
   using hip::compiler::rocMlirArtifactTargetFor;
   setEnv("HIPDNN_EP_PIPELINE", nullptr);
-  setEnv("HIPDNN_EP_HIPSR", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR_SPLITK", nullptr);
   setEnv("HIP_ROCMLIR_SKIP_BENCHMARKING", nullptr);
