@@ -5,7 +5,8 @@
 
 """Numeric checks for fp16 3x3 convs run as fused Winograd F(2x2, 3x3) kernels.
 
-With HIPDNN_EP_ROCMLIR=1 and HIPDNN_EP_WINOGRAD=1 on gfx1151 or gfx12, an fp16
+With HIPDNN_EP_ROCMLIR=1, on gfx1151 by default and on gfx12 with
+HIPDNN_EP_WINOGRAD=1 (HIPDNN_EP_WINOGRAD=0 turns it off), an fp16
 3x3 stride-1 pad-1 conv that the shape gate admits, with the LeakyRelu or ReLU
 that alone consumes it, runs as one hip.winograd_conv kernel compiled ahead of
 time. These cases cover each epilogue (bias + LeakyRelu, ReLU without a bias,
@@ -24,6 +25,12 @@ input as a graph output (a runtime-owned buffer, copied).
 
 Winograd accumulates in fp32 through WMMA but transforms the input in fp16,
 so the tolerance is that of an fp16 conv.
+
+The module runs unless Winograd is switched off. The compiler decides from
+the GPU whether a conv becomes a Winograd conv, so a case that requires one
+skips when the compiled IR has none and nothing says it must: that is a GPU
+without the kernels, or gfx12 without the opt-in. With HIPDNN_EP_WINOGRAD
+set on, or ROCK_ARCH naming gfx1151, a missing Winograd conv is a failure.
 """
 
 import os
@@ -36,11 +43,24 @@ from onnx import TensorProto, helper, numpy_helper
 from framework.comparator import compare_outputs
 from framework.onnx_utils import make_model_from_nodes
 
+# HIPDNN_EP_WINOGRAD as the compiler reads it (winogradRequested in
+# lib/Compiler/CompilerDriver.cpp): unset is on for gfx1151, the usual
+# negatives are off, anything else is on wherever the kernels exist.
+_WINOGRAD_ENV = os.environ.get("HIPDNN_EP_WINOGRAD", "").lower()
+_WINOGRAD_OFF = _WINOGRAD_ENV in ("0", "false", "off", "no")
+
 pytestmark = pytest.mark.skipif(
-    os.environ.get("HIPDNN_EP_ROCMLIR") != "1"
-    or os.environ.get("HIPDNN_EP_WINOGRAD") != "1",
-    reason="Winograd convs run only with HIPDNN_EP_ROCMLIR=1 and HIPDNN_EP_WINOGRAD=1",
+    os.environ.get("HIPDNN_EP_ROCMLIR") != "1" or _WINOGRAD_OFF,
+    reason="Winograd convs run only with HIPDNN_EP_ROCMLIR=1 and without "
+    "HIPDNN_EP_WINOGRAD=0",
 )
+
+
+def _winograd_required():
+    """Whether a missing Winograd conv is a failure, not a GPU without the
+    kernels: the variable is set on, or ROCK_ARCH names gfx1151."""
+    arch = os.environ.get("ROCK_ARCH", "").split(":")[0]
+    return bool(_WINOGRAD_ENV) or arch == "gfx1151"
 
 
 def _make_model(n, in_c, out_c, h, w, bias, activation, seed=7):
@@ -205,6 +225,11 @@ def _run_expecting_one_winograd(
     sections = [s for s in ir.split("// IR Dump After") if "hip.winograd_conv(" in s]
     ir = sections[-1] if sections else ir
     configured = _WINOGRAD_OP.findall(ir)
+    if not configured and not _winograd_required():
+        pytest.skip(
+            "no Winograd conv in the compiled IR: Winograd is on by default "
+            "on gfx1151 only (HIPDNN_EP_WINOGRAD=1 requires it)"
+        )
     assert len(configured) == 1, (
         f"expected one Winograd conv, the compiled IR has {len(configured)}"
     )
@@ -850,7 +875,8 @@ class TestConvWinogradExactEpilogue:
         hi = (exact + eps).astype(np.float16).astype(np.float64)
 
         def outside(v):
-            return np.argwhere((v < lo) | (v > hi))
+            # Not (lo <= v <= hi), so a NaN is outside.
+            return np.argwhere(~((v >= lo) & (v <= hi)))
 
         assert len(outside(each)), "the case does not tell one rounding from many"
         got = np.asarray(actual[0]).astype(np.float64)
