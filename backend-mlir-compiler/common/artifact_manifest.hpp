@@ -60,7 +60,7 @@ inline std::string artifactFileSha256(morphizen::FileReader &reader) {
 inline bool artifactOnlyOption(const std::string &key) {
   return key == "prebuild_cache_context" || key == "cache_key" ||
          key == "cacheKey" || key == "cache_dir" || key == "config_file" ||
-         key == "dump_dir";
+         key == "dump_dir" || key == "encryption_key";
 }
 
 inline ArtifactCompatibility
