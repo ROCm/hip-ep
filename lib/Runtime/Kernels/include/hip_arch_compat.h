@@ -128,15 +128,23 @@
  *
  * The standalone s_barrier instruction is provided by the gfx9, gfx10 and
  * gfx11 families. gfx12 replaced it with the s_barrier_signal/s_barrier_wait
- * pair, and later architectures likewise lack it, so the inline asm fails to
- * assemble there. Emit the asm only on the families that provide it and let
- * every other target -- current or future -- fall back to __syncthreads(),
- * which is always correct (a strictly stronger full-workgroup fence); it only
- * reintroduces the redundant drain and L0 flush the raw asm skips. */
+ * pair and split the wait counters, so it gets its own sequence: drain only
+ * the LDS counter (dscnt) and signal/wait on the workgroup barrier (-1).
+ * __syncthreads() there waits on loadcnt as well, which drains every
+ * in-flight global prefetch at each barrier, and adds a global_inv. Later
+ * architectures fall back to __syncthreads(), which is always correct (a
+ * strictly stronger full-workgroup fence); it only reintroduces the redundant
+ * drain and L0 flush the raw asm skips. */
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__) &&                   \
     (defined(__GFX9__) || defined(__GFX10__) || defined(__GFX11__))
 #define HIPDNN_LDS_BARRIER()                                                    \
     __asm__ __volatile__("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory")
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__) &&                 \
+    defined(__GFX12__)
+#define HIPDNN_LDS_BARRIER()                                                    \
+    __asm__ __volatile__(                                                       \
+        "s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" :::      \
+            "memory")
 #else
 #define HIPDNN_LDS_BARRIER() __syncthreads()
 #endif
