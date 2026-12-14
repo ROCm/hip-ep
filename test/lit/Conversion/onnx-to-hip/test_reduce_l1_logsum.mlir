@@ -78,4 +78,19 @@ module {
     %y = "onnx.ReduceLogSumExp"(%x, %axes) {keepdims = 0 : si64} : (tensor<2x8x16xf32>, tensor<1xi64>) -> tensor<?x?xf32>
     return %y : tensor<?x?xf32>
   }
+
+  // Half-precision slices too long for their sum of exponentials to stay
+  // finite in f16 are summed in f32; the logarithm is cast back.
+  // CHECK-LABEL: func.func @reduce_log_sum_exp_long_f16_slice
+  // CHECK: %[[E:.*]] = hip.exp(%{{.*}}) ins(%{{.*}} : tensor<2x300x300xf16>)
+  // CHECK: %[[W:.*]] = hip.cast(%{{.*}}) ins(%[[E]] : tensor<2x300x300xf16>) outs(%{{.*}} : tensor<2x300x300xf32>)
+  // CHECK: %[[S:.*]] = hip.reduce_sum(%{{.*}}) ins(%[[W]], %{{.*}} : tensor<2x300x300xf32>, tensor<2xi64>) outs(%{{.*}} : tensor<2x1x1xf32>)
+  // CHECK: %[[L:.*]] = hip.log(%{{.*}}) ins(%[[S]] : tensor<2x1x1xf32>)
+  // CHECK: %[[N:.*]] = hip.cast(%{{.*}}) ins(%[[L]] : tensor<2x1x1xf32>) outs(%{{.*}} : tensor<2x1x1xf16>)
+  // CHECK: hip.add(%{{.*}}) ins(%[[N]], %{{.*}} : tensor<2x1x1xf16>, tensor<2x1x1xf16>)
+  func.func @reduce_log_sum_exp_long_f16_slice(%x: tensor<2x300x300xf16>) -> tensor<2x1x1xf16> {
+    %axes = "onnx.Constant"() {value = dense<[1, 2]> : tensor<2xi64>} : () -> tensor<2xi64>
+    %y = "onnx.ReduceLogSumExp"(%x, %axes) {keepdims = 1 : si64} : (tensor<2x300x300xf16>, tensor<2xi64>) -> tensor<2x1x1xf16>
+    return %y : tensor<2x1x1xf16>
+  }
 }

@@ -85,6 +85,28 @@ func.func @repeated_phase(%ctx: !hip.context, %x: tensor<1x1x4x4xf32>)
   return %y : tensor<1x1x2x2xf32>
 }
 
+// KEEP: the two f16 weights of the repeated phase add up to 80000, which is
+// not finite in f16, although each convolution result is.
+// CHECK-LABEL: func.func @repeated_phase_overflow
+// CHECK: hip.concat
+// CHECK: hip.conv(%{{.*}}) ins(%{{.*}}, %{{.*}} : tensor<1x5x2x2xf16>, tensor<1x5x1x1xf16>)
+func.func @repeated_phase_overflow(%ctx: !hip.context, %x: tensor<1x1x4x4xf16>)
+    -> tensor<1x1x2x2xf16> {
+  %s0 = tensor.extract_slice %x[0, 0, 0, 0] [1, 1, 2, 2] [1, 1, 2, 2] : tensor<1x1x4x4xf16> to tensor<1x1x2x2xf16>
+  %s1 = tensor.extract_slice %x[0, 0, 1, 0] [1, 1, 2, 2] [1, 1, 2, 2] : tensor<1x1x4x4xf16> to tensor<1x1x2x2xf16>
+  %s2 = tensor.extract_slice %x[0, 0, 0, 1] [1, 1, 2, 2] [1, 1, 2, 2] : tensor<1x1x4x4xf16> to tensor<1x1x2x2xf16>
+  %s3 = tensor.extract_slice %x[0, 0, 1, 1] [1, 1, 2, 2] [1, 1, 2, 2] : tensor<1x1x4x4xf16> to tensor<1x1x2x2xf16>
+  %ec = tensor.empty() : tensor<1x5x2x2xf16>
+  %f = hip.concat(%ctx) ins(%s0, %s1, %s2, %s3, %s0 : tensor<1x1x2x2xf16>, tensor<1x1x2x2xf16>, tensor<1x1x2x2xf16>, tensor<1x1x2x2xf16>, tensor<1x1x2x2xf16>)
+      outs(%ec : tensor<1x5x2x2xf16>) {axis = 1 : i64} : tensor<1x5x2x2xf16>
+  %w = hip.constant {value = dense<[[[[40000.0]], [[2.0]], [[3.0]], [[4.0]], [[40000.0]]]]> : tensor<1x5x1x1xf16>} : tensor<1x5x1x1xf16>
+  %e = tensor.empty() : tensor<1x1x2x2xf16>
+  %y = hip.conv(%ctx) ins(%f, %w : tensor<1x5x2x2xf16>, tensor<1x5x1x1xf16>) outs(%e : tensor<1x1x2x2xf16>)
+      {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0], dilations = [1, 1], group = 1 : i64}
+      : tensor<1x1x2x2xf16>
+  return %y : tensor<1x1x2x2xf16>
+}
+
 // KEEP: two of the four phases. The folded filter would be half zeros, twice
 // the arithmetic of the convolution it replaces.
 // CHECK-LABEL: func.func @missing_phases

@@ -254,8 +254,15 @@ public:
           perm.push_back(static_cast<int64_t>(k));
       perm.push_back(static_cast<int64_t>(i));
       perm.push_back(static_cast<int64_t>(j));
-      int64_t n = extent.lookup(letter);
-      llvm::SmallVector<int64_t> moved = shapeOf(others);
+      // The operand's own extents: an axis of extent 1 that broadcasts
+      // against a longer one is still 1 here (dropBroadcastAxes runs after).
+      auto type = mlir::cast<mlir::RankedTensorType>(term.value.getType());
+      int64_t n = type.getDimSize(i);
+      llvm::SmallVector<int64_t> otherShape;
+      for (size_t k = 0; k < term.letters.size(); ++k)
+        if (k != i && k != j)
+          otherShape.push_back(type.getDimSize(k));
+      llvm::SmallVector<int64_t> moved(otherShape);
       moved.push_back(n);
       moved.push_back(n);
       mlir::Value value = term.value;
@@ -264,14 +271,14 @@ public:
                                                empty(moved),
                                                rewriter.getI64ArrayAttr(perm))
                     ->getResult(0);
-      llvm::SmallVector<int64_t> merged = shapeOf(others);
+      llvm::SmallVector<int64_t> merged(otherShape);
       merged.push_back(n * n);
       value = reshape(value, merged);
       int64_t rank = static_cast<int64_t>(merged.size());
       llvm::SmallVector<mlir::OpFoldResult> offsets(rank,
                                                     rewriter.getIndexAttr(0));
       llvm::SmallVector<mlir::OpFoldResult> sizes, strides;
-      llvm::SmallVector<int64_t> sliced = shapeOf(others);
+      llvm::SmallVector<int64_t> sliced(otherShape);
       sliced.push_back(n);
       for (int64_t dim : sliced)
         sizes.push_back(rewriter.getIndexAttr(dim));
@@ -303,32 +310,49 @@ public:
     return {reshape(term.value, shape), kept};
   }
 
-  // `term` summed over `letters`.
+  // `term` summed over `letters`: one hip.reduce_sum per run of adjacent
+  // axes, which is what the reduce lowering takes. The last run goes first,
+  // so the axes in front of it keep their positions.
   Term sumOut(Term term, llvm::ArrayRef<char> letters) {
     if (letters.empty())
       return term;
-    llvm::SmallVector<int64_t> axes;
-    Letters kept;
-    for (auto [axis, letter] : llvm::enumerate(term.letters)) {
-      if (hasLetter(letters, letter))
+    for (size_t end = term.letters.size(); end > 0;) {
+      if (!hasLetter(letters, term.letters[end - 1])) {
+        --end;
+        continue;
+      }
+      size_t begin = end - 1;
+      while (begin > 0 && hasLetter(letters, term.letters[begin - 1]))
+        --begin;
+      llvm::SmallVector<int64_t> axes;
+      for (size_t axis = begin; axis < end; ++axis)
         axes.push_back(static_cast<int64_t>(axis));
-      else
+      auto type = mlir::cast<mlir::RankedTensorType>(term.value.getType());
+      llvm::SmallVector<int64_t> shape;
+      Letters kept;
+      for (auto [axis, letter] : llvm::enumerate(term.letters)) {
+        if (axis >= begin && axis < end)
+          continue;
         kept.push_back(letter);
+        shape.push_back(type.getDimSize(axis));
+      }
+      auto axesType = mlir::RankedTensorType::get(
+          {static_cast<int64_t>(axes.size())}, rewriter.getI64Type());
+      mlir::Value axesValue = mlir::arith::ConstantOp::create(
+          rewriter, loc, axesType,
+          mlir::DenseIntElementsAttr::get(axesType, llvm::ArrayRef(axes)));
+      mlir::Value sum =
+          mlir::hip::ReduceSumOp::create(
+              rewriter, loc, context, term.value, axesValue, empty(shape),
+              rewriter.getI64IntegerAttr(/*keepdims=*/0),
+              rewriter.getI64IntegerAttr(/*noop_with_empty_axes=*/0),
+              getConstantReducedAxesAttr(rewriter, term.value, axesValue,
+                                         /*noopWithEmptyAxes=*/0))
+              .getResult(0);
+      term = {sum, kept};
+      end = begin;
     }
-    auto axesType = mlir::RankedTensorType::get(
-        {static_cast<int64_t>(axes.size())}, rewriter.getI64Type());
-    mlir::Value axesValue = mlir::arith::ConstantOp::create(
-        rewriter, loc, axesType,
-        mlir::DenseIntElementsAttr::get(axesType, llvm::ArrayRef(axes)));
-    mlir::Value sum =
-        mlir::hip::ReduceSumOp::create(
-            rewriter, loc, context, term.value, axesValue, empty(shapeOf(kept)),
-            rewriter.getI64IntegerAttr(/*keepdims=*/0),
-            rewriter.getI64IntegerAttr(/*noop_with_empty_axes=*/0),
-            getConstantReducedAxesAttr(rewriter, term.value, axesValue,
-                                       /*noopWithEmptyAxes=*/0))
-            .getResult(0);
-    return {sum, kept};
+    return term;
   }
 
   // a and b with the letters they share and `keep` lacks summed out; the

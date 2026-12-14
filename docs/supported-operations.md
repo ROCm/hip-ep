@@ -24,7 +24,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | ImageScaler | Decomposed to `hip.mul`, or `hip.add` then `hip.mul` when the per-channel bias is non-zero. NCHW only; bias broadcasts as `1xCx1x1`. |
 | Sum | Decomposed to Add. Variadic elementwise sum with NumPy broadcast; same rank and dtype limits as Add |
 | Softmax | Custom HIP kernel. Last axis only; a missing `axis` is accepted for rank 2. f16/f32; the kernel also takes bf16, but the MorphiZen importer maps ONNX BFLOAT16 to f32 today |
-| LogSoftmax | Decomposed to ReduceMax / Sub / Exp / ReduceSum / Log / Sub (`x - max - log(sum(exp(x - max)))`), which stays in range where `Log(Softmax(x))` would underflow. Last axis only; a missing `axis` is accepted for rank 2 |
+| LogSoftmax | Decomposed to ReduceMax / Sub / Exp / ReduceSum / Log / Sub (`x - max - log(sum(exp(x - max)))`), which stays in range where `Log(Softmax(x))` would underflow; an f16 row longer than 32768 (or of unknown length) is summed in f32. Last axis only; a missing `axis` is accepted for rank 2 |
 | Sigmoid | Custom HIP kernel |
 | Tanh | Custom HIP kernel |
 | Softplus | Custom HIP kernel (f32/f16) |
@@ -77,7 +77,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | ReduceSumSquare | Decomposed to Mul + ReduceSum, its ONNX function body. Same axes, `keepdims` and `noop_with_empty_axes` handling as ReduceSum |
 | ReduceL1 | Decomposed to Abs + ReduceSum, its ONNX function body. Same axes, `keepdims` and `noop_with_empty_axes` handling as ReduceSum |
 | ReduceLogSum | Decomposed to ReduceSum + Log, its ONNX function body. Same axes, `keepdims` and `noop_with_empty_axes` handling as ReduceSum |
-| ReduceLogSumExp | Decomposed to ReduceMax / Sub / Exp / ReduceSum / Log / Add (`log(sum(exp(x - max))) + max`), which stays in range without the f64 of the ONNX function body. With `keepdims = 0` the axes must be constant |
+| ReduceLogSumExp | Decomposed to ReduceMax / Sub / Exp / ReduceSum / Log / Add (`log(sum(exp(x - max))) + max`), which stays in range without the f64 of the ONNX function body; f16 slices longer than 32768 elements (or of unknown length) are summed in f32. With `keepdims = 0` the axes must be constant |
 | CumSum | Custom HIP kernel |
 | Pad | Custom HIP kernel (f16/f32, i8/ui8/i16/ui16, i32/i64). The opset<11 form, with `pads` and the fill `value` as attributes, is rewritten to the operand form first. Between a DequantizeLinear and a QuantizeLinear of one per-tensor scale and zero point with 8- or 16-bit storage, the pad runs on the quantized tensor with the code of a constant fill value and the two go away (`hip-fusion-transform`) |
 | Tile | Static shapes with constant repeats become a broadcast: a unit dim is inserted before each repeated extent above one, `hip.expand` broadcasts the repeats, and a `tensor.collapse_shape` merges each repeat with its extent. The rocMLIR fusion folds these views into a neighbouring kernel; otherwise the expand kernel runs. A zero repeat, a dynamic shape, or a broadcast rank above 8 uses the custom HIP Tile kernel |

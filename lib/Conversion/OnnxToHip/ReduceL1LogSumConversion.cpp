@@ -13,7 +13,9 @@
 // The function body of ReduceLogSumExp exponentiates in f64 so that exp(x)
 // does not overflow. There is no f64 path here, so the largest element is
 // subtracted first, which keeps every exponential in (0, 1] and the sum at 1
-// or above in any float type:
+// or above in any float type. (The sum is at most the number of elements of
+// a slice, which f16 cannot hold from 65520 on: f16 slices that long, or of
+// unknown length, are summed in f32 and the logarithm is cast back.)
 //
 //   %m = onnx.ReduceMax(%x, %axes) {keepdims = 1}
 //   %s = onnx.ReduceSum(onnx.Exp(onnx.Sub(%x, %m)), %axes)
@@ -180,9 +182,35 @@ struct ReduceLogSumExpDecompose : public mlir::RewritePattern {
     mlir::Value shifted =
         createBinary(rewriter, loc, "onnx.Sub", x, keptMaximum, inputType);
     mlir::Value exponentials = createUnary(rewriter, loc, "onnx.Exp", shifted);
-    mlir::Value sum = createReduction(rewriter, op, "onnx.ReduceSum",
-                                      exponentials, resultType);
-    mlir::Value logSum = createUnary(rewriter, loc, "onnx.Log", sum);
+    // The sum of n terms of at most 1 is at most n. f16 holds that with room
+    // to spare up to this many elements per slice; a longer slice, or one of
+    // unknown length, is summed in f32 and the logarithm cast back.
+    constexpr int64_t kLongestF16Slice = 32768;
+    bool widen = inputType.getElementType().isF16() &&
+                 (!inputType.hasStaticShape() || !resultType.hasStaticShape() ||
+                  inputType.getNumElements() /
+                          std::max<int64_t>(resultType.getNumElements(), 1) >
+                      kLongestF16Slice);
+    mlir::Value logSum;
+    if (widen) {
+      mlir::Type f32 = rewriter.getF32Type();
+      auto cast = [&](mlir::Value value, mlir::Type elementType) {
+        mlir::OperationState state(loc, "onnx.Cast");
+        state.addOperands(value);
+        state.addTypes(mlir::cast<mlir::RankedTensorType>(value.getType())
+                           .clone(elementType));
+        return rewriter.create(state)->getResult(0);
+      };
+      mlir::Value sum =
+          createReduction(rewriter, op, "onnx.ReduceSum",
+                          cast(exponentials, f32), resultType.clone(f32));
+      logSum = cast(createUnary(rewriter, loc, "onnx.Log", sum),
+                    resultType.getElementType());
+    } else {
+      mlir::Value sum = createReduction(rewriter, op, "onnx.ReduceSum",
+                                        exponentials, resultType);
+      logSum = createUnary(rewriter, loc, "onnx.Log", sum);
+    }
     mlir::Value maximum =
         keepdims
             ? keptMaximum

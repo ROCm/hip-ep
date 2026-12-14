@@ -630,25 +630,32 @@ inline bool isMaxPoolOnCodes(mlir::hip::PoolOp pool,
   if (pool.getCeilMode() == 0 &&
       llvm::all_of(pads, [](int64_t pad) { return pad == 0; }))
     return true;
-  // Window i of an axis starts at i * stride - pad_begin. The first window
-  // reaches the input when pad_begin leaves one tap inside it, which every
-  // valid pool has (pad < kernel); the last one must start in front of the
-  // end of the input.
-  for (size_t axis = 0; axis < spatialRank; ++axis) {
-    int64_t extent = inputType.getDimSize(axis + 2);
-    int64_t outputs = resultType.getDimSize(axis + 2);
-    if (mlir::ShapedType::isDynamic(extent) ||
-        mlir::ShapedType::isDynamic(outputs) || outputs < 1 || pads[axis] < 0 ||
-        (outputs - 1) * strides[axis] - pads[axis] >= extent)
-      return false;
-  }
+  // Tap k of window i of an axis reads i * stride - pad_begin + k * dilation.
+  // A window holds an input element when every axis has a tap inside the
+  // input; with a dilation the taps can straddle a short input, so each
+  // window is checked.
   llvm::SmallVector<int64_t> kernel = values(pool.getKernelShape());
   llvm::SmallVector<int64_t> dilations = values(pool.getDilations());
   if (kernel.size() != spatialRank || dilations.size() != spatialRank)
     return false;
-  for (size_t axis = 0; axis < spatialRank; ++axis)
-    if (pads[axis] > (kernel[axis] - 1) * dilations[axis])
+  for (size_t axis = 0; axis < spatialRank; ++axis) {
+    int64_t extent = inputType.getDimSize(axis + 2);
+    int64_t outputs = resultType.getDimSize(axis + 2);
+    if (mlir::ShapedType::isDynamic(extent) ||
+        mlir::ShapedType::isDynamic(outputs) || outputs < 1 ||
+        strides[axis] < 1 || dilations[axis] < 1 || kernel[axis] < 1)
       return false;
+    for (int64_t window = 0; window < outputs; ++window) {
+      int64_t start = window * strides[axis] - pads[axis];
+      bool inside = false;
+      for (int64_t tap = 0; tap < kernel[axis] && !inside; ++tap) {
+        int64_t at = start + tap * dilations[axis];
+        inside = at >= 0 && at < extent;
+      }
+      if (!inside)
+        return false;
+    }
+  }
   return true;
 }
 

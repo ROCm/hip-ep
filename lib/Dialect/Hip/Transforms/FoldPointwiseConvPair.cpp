@@ -114,6 +114,9 @@ bool isPointwise(ConvOp op, RankedTensorType weightType) {
          llvm::all_of(getI64s(op.getPads()), [](int64_t p) { return p == 0; });
 }
 
+/// `values` rounded to the element type of `type`, or null when one of them
+/// is not finite there: a product of two coefficients can leave the range of
+/// the element type although every result of the two convolutions is in it.
 DenseElementsAttr buildAttr(RankedTensorType type, ArrayRef<double> values) {
   const llvm::fltSemantics &semantics =
       cast<FloatType>(type.getElementType()).getFloatSemantics();
@@ -123,6 +126,8 @@ DenseElementsAttr buildAttr(RankedTensorType type, ArrayRef<double> values) {
     APFloat f(v);
     bool losesInfo = false;
     f.convert(semantics, APFloat::rmNearestTiesToEven, &losesInfo);
+    if (!f.isFinite())
+      return {};
     rounded.push_back(f);
   }
   return DenseElementsAttr::get(type, rounded);
@@ -206,22 +211,26 @@ struct FoldPointwiseConvPair : public OpRewritePattern<ConvOp> {
         bias[o] += (*c2->bias)[o];
     }
 
-    rewriter.setInsertionPoint(second);
-    Location loc = second.getLoc();
     Type elementType = c2->weightType.getElementType();
     auto weightType =
         RankedTensorType::get({cout, cin, window[0], window[1]}, elementType);
+    auto biasType = RankedTensorType::get({cout}, elementType);
+    bool hasBias = c1->bias || c2->bias;
+    DenseElementsAttr weightAttr = buildAttr(weightType, weights);
+    DenseElementsAttr biasAttr =
+        hasBias ? buildAttr(biasType, bias) : DenseElementsAttr();
+    if (!weightAttr || (hasBias && !biasAttr))
+      return rewriter.notifyMatchFailure(
+          second, "a merged coefficient is not finite in the element type");
+
+    rewriter.setInsertionPoint(second);
+    Location loc = second.getLoc();
     SmallVector<Value> operands = {
         second.getCtx(), first.getInput(),
-        ConstantOp::create(rewriter, loc, weightType,
-                           buildAttr(weightType, weights))
-            .getResult()};
-    if (c1->bias || c2->bias) {
-      auto biasType = RankedTensorType::get({cout}, elementType);
+        ConstantOp::create(rewriter, loc, weightType, weightAttr).getResult()};
+    if (hasBias)
       operands.push_back(
-          ConstantOp::create(rewriter, loc, biasType, buildAttr(biasType, bias))
-              .getResult());
-    }
+          ConstantOp::create(rewriter, loc, biasType, biasAttr).getResult());
     operands.push_back(second.getOutput());
     auto mergedConv =
         ConvOp::create(rewriter, loc, TypeRange{second->getResult(0).getType()},

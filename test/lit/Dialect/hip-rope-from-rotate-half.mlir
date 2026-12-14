@@ -216,6 +216,29 @@ func.func @unknown_tables(%ctx: !hip.context, %cos: tensor<1x8x8xf32>,
   return %y : tensor<1x8x8xf32>
 }
 
+// Kept: scalar cos and sin broadcast onto q but have no last axis that could
+// hold two halves.
+// CHECK-LABEL: func.func @scalar_tables
+// CHECK-NOT: hip.rope
+// CHECK: hip.add
+func.func @scalar_tables(%ctx: !hip.context, %cos: tensor<f32>,
+                         %sin: tensor<f32>,
+                         %q: tensor<1x8x8xf32>) -> tensor<1x8x8xf32> {
+  %e1 = tensor.empty() : tensor<1x8x8xf32>
+  %qc = hip.mul(%ctx) ins(%q, %cos : tensor<1x8x8xf32>, tensor<f32>) outs(%e1 : tensor<1x8x8xf32>) -> tensor<1x8x8xf32>
+  %lo = tensor.extract_slice %q[0, 0, 0] [1, 8, 4] [1, 1, 1] : tensor<1x8x8xf32> to tensor<1x8x4xf32>
+  %hi = tensor.extract_slice %q[0, 0, 4] [1, 8, 4] [1, 1, 1] : tensor<1x8x8xf32> to tensor<1x8x4xf32>
+  %e2 = tensor.empty() : tensor<1x8x4xf32>
+  %n = hip.neg(%ctx) ins(%hi : tensor<1x8x4xf32>) outs(%e2 : tensor<1x8x4xf32>) : tensor<1x8x4xf32>
+  %e3 = tensor.empty() : tensor<1x8x8xf32>
+  %r = hip.concat(%ctx) ins(%n, %lo : tensor<1x8x4xf32>, tensor<1x8x4xf32>) outs(%e3 : tensor<1x8x8xf32>) {axis = 2 : i64} : tensor<1x8x8xf32>
+  %e4 = tensor.empty() : tensor<1x8x8xf32>
+  %rs = hip.mul(%ctx) ins(%r, %sin : tensor<1x8x8xf32>, tensor<f32>) outs(%e4 : tensor<1x8x8xf32>) -> tensor<1x8x8xf32>
+  %e5 = tensor.empty() : tensor<1x8x8xf32>
+  %y = hip.add(%ctx) ins(%qc, %rs : tensor<1x8x8xf32>, tensor<1x8x8xf32>) outs(%e5 : tensor<1x8x8xf32>) -> tensor<1x8x8xf32>
+  return %y : tensor<1x8x8xf32>
+}
+
 // Kept: the two halves of cos come from different tensors.
 // CHECK-LABEL: func.func @different_halves
 // CHECK-NOT: hip.rope

@@ -189,3 +189,22 @@ func.func @partly_written(%ctx: !hip.context, %x: tensor<6x4xf16>) -> tensor<4x8
   %t = hip.transpose(%ctx) ins(%i1 : tensor<8x4xf16>) outs(%et : tensor<4x8xf16>) {perm = [1, 0]} : tensor<4x8xf16>
   return %t : tensor<4x8xf16>
 }
+
+// KEEP: the first transpose reverses four axes of extent 2 and the second,
+// behind a reshape, the other five. For the rank-9 result they are one
+// transpose of nine axes, more than the kernel takes, so the two that run
+// stay.
+// CHECK-LABEL: func.func @more_axes_than_the_kernel
+// CHECK-COUNT-2: hip.transpose
+func.func @more_axes_than_the_kernel(%ctx: !hip.context, %x: tensor<16x32xf32>)
+    -> tensor<2x2x2x2x2x2x2x2x2xf32> {
+  %a = tensor.expand_shape %x [[0, 1, 2, 3], [4]] output_shape [2, 2, 2, 2, 32] : tensor<16x32xf32> into tensor<2x2x2x2x32xf32>
+  %e0 = tensor.empty() : tensor<2x2x2x2x32xf32>
+  %t0 = hip.transpose(%ctx) ins(%a : tensor<2x2x2x2x32xf32>) outs(%e0 : tensor<2x2x2x2x32xf32>) {perm = [3, 2, 1, 0, 4]} : tensor<2x2x2x2x32xf32>
+  %c = tensor.collapse_shape %t0 [[0, 1, 2, 3], [4]] : tensor<2x2x2x2x32xf32> into tensor<16x32xf32>
+  %b = tensor.expand_shape %c [[0], [1, 2, 3, 4, 5]] output_shape [16, 2, 2, 2, 2, 2] : tensor<16x32xf32> into tensor<16x2x2x2x2x2xf32>
+  %e1 = tensor.empty() : tensor<16x2x2x2x2x2xf32>
+  %t1 = hip.transpose(%ctx) ins(%b : tensor<16x2x2x2x2x2xf32>) outs(%e1 : tensor<16x2x2x2x2x2xf32>) {perm = [0, 5, 4, 3, 2, 1]} : tensor<16x2x2x2x2x2xf32>
+  %y = tensor.expand_shape %t1 [[0, 1, 2, 3], [4], [5], [6], [7], [8]] output_shape [2, 2, 2, 2, 2, 2, 2, 2, 2] : tensor<16x2x2x2x2x2xf32> into tensor<2x2x2x2x2x2x2x2x2xf32>
+  return %y : tensor<2x2x2x2x2x2x2x2x2xf32>
+}

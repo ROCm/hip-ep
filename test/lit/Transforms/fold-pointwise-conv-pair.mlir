@@ -77,6 +77,23 @@ func.func @pointwise_no_bias_then_padded(%ctx: !hip.context, %x: tensor<1x4x8x8x
   return %y : tensor<1x2x8x8xf16>
 }
 
+// KEEP: the merged weight 256 * 256 is not finite in f16, although the two
+// convolutions give finite results for inputs such as 1 / 256.
+// CHECK-LABEL: func.func @merged_weight_overflow_kept
+// CHECK-COUNT-2: hip.conv(
+func.func @merged_weight_overflow_kept(%ctx: !hip.context, %x: tensor<1x1x8x8xf16>)
+    -> tensor<1x1x8x8xf16> {
+  %w1 = hip.constant {value = dense<256.0> : tensor<1x1x1x1xf16>} : tensor<1x1x1x1xf16>
+  %e1 = tensor.empty() : tensor<1x1x8x8xf16>
+  %t = hip.conv(%ctx) ins(%x, %w1 : tensor<1x1x8x8xf16>, tensor<1x1x1x1xf16>) outs(%e1 : tensor<1x1x8x8xf16>)
+      {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0], dilations = [1, 1], group = 1 : i64} : tensor<1x1x8x8xf16>
+  %w2 = hip.constant {value = dense<256.0> : tensor<1x1x1x1xf16>} : tensor<1x1x1x1xf16>
+  %e2 = tensor.empty() : tensor<1x1x8x8xf16>
+  %y = hip.conv(%ctx) ins(%t, %w2 : tensor<1x1x8x8xf16>, tensor<1x1x1x1xf16>) outs(%e2 : tensor<1x1x8x8xf16>)
+      {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0], dilations = [1, 1], group = 1 : i64} : tensor<1x1x8x8xf16>
+  return %y : tensor<1x1x8x8xf16>
+}
+
 // KEEP: the padded 3x3 would see the 1x1 bias at the border.
 // CHECK-LABEL: func.func @pointwise_bias_then_padded_kept
 // CHECK-COUNT-2: hip.conv(

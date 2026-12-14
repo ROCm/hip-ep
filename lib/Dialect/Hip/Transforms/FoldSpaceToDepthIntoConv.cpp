@@ -470,6 +470,11 @@ struct FoldSpaceToDepthIntoConv : public OpRewritePattern<ConvOp> {
       APFloat f(v);
       bool losesInfo = false;
       f.convert(semantics, APFloat::rmNearestTiesToEven, &losesInfo);
+      // Channels that read one phase add their weights, and the sum can
+      // leave the range of the element type.
+      if (!f.isFinite())
+        return rewriter.notifyMatchFailure(
+            conv, "a folded weight is not finite in the element type");
       values.push_back(f);
     }
 

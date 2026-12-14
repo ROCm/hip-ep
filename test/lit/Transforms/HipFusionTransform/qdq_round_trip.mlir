@@ -457,6 +457,43 @@ func.func @max_pool_window_of_pads_stays(%ctx: !hip.context,
 
 // -----
 
+// A dilated window whose two taps straddle the one input element (they read
+// -1 and 1): it holds pad cells only, like the window past the end above.
+// CHECK-LABEL: func.func @max_pool_dilated_window_of_pads_stays
+// CHECK:         %[[DQ:.*]] = hip.dequantize_linear
+// CHECK:         %[[P:.*]] = hip.pool(%{{.*}}) ins(%[[DQ]] : tensor<1x1x1x1xf32>)
+// CHECK:         %[[Q:.*]] = hip.quantize_linear(%{{.*}}) ins(%[[P]],
+// CHECK:         return %[[Q]]
+func.func @max_pool_dilated_window_of_pads_stays(%ctx: !hip.context,
+    %x: tensor<1x1x1x1xi8>) -> tensor<1x1x1x1xi8> {
+  %scale = hip.constant {value = dense<1.250000e-01> : tensor<f32>} : tensor<f32>
+  %zp = hip.constant {value = dense<0> : tensor<i8>} : tensor<i8>
+
+  %e0 = tensor.empty() : tensor<1x1x1x1xf32>
+  %dq = hip.dequantize_linear(%ctx)
+      ins(%x, %scale : tensor<1x1x1x1xi8>, tensor<f32>)
+      zero_point(%zp : tensor<i8>)
+      outs(%e0 : tensor<1x1x1x1xf32>)
+      {axis = 1 : i64, block_size = 0 : i64} : tensor<1x1x1x1xf32>
+
+  %e1 = tensor.empty() : tensor<1x1x1x1xf32>
+  %p = hip.pool(%ctx) ins(%dq : tensor<1x1x1x1xf32>)
+      outs(%e1 : tensor<1x1x1x1xf32>)
+      {ceil_mode = 0 : i64, count_include_pad = 0 : i64, dilations = [2, 2], kernel_shape = [2, 2], p = 2 : i64, pads = [1, 1, 1, 1], pool_mode = 1 : i64, storage_order = 0 : i64, strides = [1, 1]} : tensor<1x1x1x1xf32>
+
+  %e2 = tensor.empty() : tensor<1x1x1x1xi8>
+  %q = hip.quantize_linear(%ctx)
+      ins(%p, %scale : tensor<1x1x1x1xf32>, tensor<f32>)
+      zero_point(%zp : tensor<i8>)
+      outs(%e2 : tensor<1x1x1x1xi8>)
+      {axis = 1 : i64, block_size = 0 : i64, precision = 8 : i64,
+       saturate = 1 : i64} : tensor<1x1x1x1xi8>
+
+  return %q : tensor<1x1x1x1xi8>
+}
+
+// -----
+
 // A different scale on the quantize: the pool could still run on the codes,
 // but a requantization would be left, which this elimination does not
 // create.

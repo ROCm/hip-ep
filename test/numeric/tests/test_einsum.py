@@ -87,6 +87,13 @@ GENERAL_CASES = [
     pytest.param("bij,bjk", [[2, 4, 5], [2, 5, 3]], [4, 3], id="implicit_two_sums"),
     pytest.param("ij,jk,kl->il", [[3, 4], [4, 5], [5, 6]], [3, 6], id="three_operands"),
     pytest.param("ijk,jl->il", [[3, 4, 7], [4, 5]], [3, 5], id="sum_then_matmul"),
+    # Summed letters that are not adjacent: one reduction per run.
+    pytest.param("abc->b", [[2, 3, 4]], [3], id="sum_apart"),
+    pytest.param("abcd->bd", [[2, 3, 4, 5]], [3, 5], id="sum_apart_two_kept"),
+    # A diagonal of an operand that broadcasts along the ellipsis.
+    pytest.param(
+        "...ii,...i->...i", [[1, 3, 3], [2, 3]], [2, 3], id="diagonal_broadcast"
+    ),
     pytest.param(
         "bhqd,bhkd->bhqk",
         [[1, 2, 8, 16], [1, 2, 6, 16]],

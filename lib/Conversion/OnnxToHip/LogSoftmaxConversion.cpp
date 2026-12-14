@@ -17,7 +17,13 @@
 // which is x - max - log(sum(exp(x - max))). Log(Softmax(x)) is the same value
 // on paper, but a probability that rounds to zero becomes -inf there: in f16
 // that is every element more than about 17 below the maximum. Subtracting the
-// maximum first keeps every intermediate in range.
+// maximum first keeps every intermediate in range, except the sum of a long
+// f16 row: its terms are at most 1, so it is at most the row length, which
+// f16 cannot hold from 65520 on. A row that long (or of unknown length) is
+// summed in f32:
+//
+//   %s = onnx.ReduceSum(onnx.Cast(%e) : f32, [-1]) {keepdims = 1}
+//   %l = onnx.Cast(onnx.Log(%s)) : f16
 //
 // Only the last axis is taken, for the reason the Softmax converter gives: a
 // normalized `axis` of rank-1 means the same under the opset < 13 rule
@@ -97,9 +103,30 @@ struct LogSoftmaxDecompose : public mlir::RewritePattern {
         create("onnx.ReduceMax", {x, axes}, reducedType, /*reduction=*/true);
     mlir::Value shifted = create("onnx.Sub", {x, maximum}, type, false);
     mlir::Value exponentials = create("onnx.Exp", {shifted}, type, false);
-    mlir::Value sum = create("onnx.ReduceSum", {exponentials, axes},
-                             reducedType, /*reduction=*/true);
-    mlir::Value logSum = create("onnx.Log", {sum}, reducedType, false);
+    // The sum of n terms of at most 1 is at most n, which f16 holds with
+    // room to spare up to this length.
+    constexpr int64_t kLongestF16Row = 32768;
+    int64_t rowLength = type.getShape().back();
+    bool widen =
+        type.getElementType().isF16() &&
+        (mlir::ShapedType::isDynamic(rowLength) || rowLength > kLongestF16Row);
+    mlir::Value logSum;
+    if (widen) {
+      mlir::Type f32 = rewriter.getF32Type();
+      auto wideReducedType = mlir::RankedTensorType::get(reducedShape, f32);
+      mlir::Value wide =
+          create("onnx.Cast", {exponentials},
+                 mlir::RankedTensorType::get(type.getShape(), f32), false);
+      mlir::Value sum = create("onnx.ReduceSum", {wide, axes}, wideReducedType,
+                               /*reduction=*/true);
+      logSum = create("onnx.Cast",
+                      {create("onnx.Log", {sum}, wideReducedType, false)},
+                      reducedType, false);
+    } else {
+      mlir::Value sum = create("onnx.ReduceSum", {exponentials, axes},
+                               reducedType, /*reduction=*/true);
+      logSum = create("onnx.Log", {sum}, reducedType, false);
+    }
     rewriter.replaceOp(op, create("onnx.Sub", {shifted, logSum}, type, false));
     return mlir::success();
   }

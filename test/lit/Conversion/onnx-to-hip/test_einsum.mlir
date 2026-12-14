@@ -271,4 +271,32 @@ module {
   // CHECK-LABEL: func.func @einsum_reduce_f64
   // CHECK: onnx.Einsum
   // CHECK-NOT: hip.reduce_sum
+
+  // Summed letters that are not next to each other: one hip.reduce_sum per
+  // run of adjacent axes, the last run first.
+  func.func @einsum_reduce_apart(%A: tensor<2x3x4xf32>) -> tensor<3xf32> {
+    %Y = "onnx.Einsum"(%A) {equation = "abc->b"} : (tensor<2x3x4xf32>) -> tensor<3xf32>
+    return %Y : tensor<3xf32>
+  }
+
+  // CHECK-LABEL: func.func @einsum_reduce_apart
+  // CHECK-NOT: onnx.Einsum
+  // CHECK: %[[S:.*]] = hip.reduce_sum(%{{.*}}) ins(%{{.*}}, %{{.*}} : tensor<2x3x4xf32>, tensor<1xi64>) outs(%{{.*}} : tensor<2x3xf32>)
+  // CHECK-SAME: reduced_axes = array<i64: 2>
+  // CHECK: hip.reduce_sum(%{{.*}}) ins(%[[S]], %{{.*}} : tensor<2x3xf32>, tensor<1xi64>) outs(%{{.*}} : tensor<3xf32>)
+  // CHECK-SAME: reduced_axes = array<i64: 0>
+
+  // The diagonal of an operand whose ellipsis axis has extent 1 and
+  // broadcasts against the other operand: taken with the operand's own
+  // extents.
+  func.func @einsum_diagonal_broadcast(%A: tensor<1x3x3xf32>, %B: tensor<2x3xf32>) -> tensor<2x3xf32> {
+    %Y = "onnx.Einsum"(%A, %B) {equation = "...ii,...i->...i"} : (tensor<1x3x3xf32>, tensor<2x3xf32>) -> tensor<2x3xf32>
+    return %Y : tensor<2x3xf32>
+  }
+
+  // CHECK-LABEL: func.func @einsum_diagonal_broadcast
+  // CHECK-NOT: onnx.Einsum
+  // CHECK: tensor.collapse_shape %{{.*}} {{\[}}[0], [1, 2]] : tensor<1x3x3xf32> into tensor<1x9xf32>
+  // CHECK: tensor.extract_slice %{{.*}}[0, 0] [1, 3] [1, 4] : tensor<1x9xf32> to tensor<1x3xf32>
+  // CHECK: return %{{.*}} : tensor<2x3xf32>
 }

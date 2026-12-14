@@ -66,4 +66,18 @@ module {
     %y = "onnx.LogSoftmax"(%x) : (tensor<2x8x1000xf32>) -> tensor<2x8x1000xf32>
     return %y : tensor<2x8x1000xf32>
   }
+
+  // A half-precision row too long for its sum of exponentials to stay finite
+  // in f16 is summed in f32; the logarithm is cast back.
+  // CHECK-LABEL: func.func @long_f16_row
+  // CHECK: %[[E:.*]] = hip.exp(%{{.*}}) ins(%{{.*}} : tensor<1x70000xf16>)
+  // CHECK: %[[W:.*]] = hip.cast(%{{.*}}) ins(%[[E]] : tensor<1x70000xf16>) outs(%{{.*}} : tensor<1x70000xf32>)
+  // CHECK: %[[S:.*]] = hip.reduce_sum(%{{.*}}) ins(%[[W]], %{{.*}} : tensor<1x70000xf32>, tensor<1xi64>) outs(%{{.*}} : tensor<1x1xf32>)
+  // CHECK: %[[L:.*]] = hip.log(%{{.*}}) ins(%[[S]] : tensor<1x1xf32>)
+  // CHECK: %[[N:.*]] = hip.cast(%{{.*}}) ins(%[[L]] : tensor<1x1xf32>) outs(%{{.*}} : tensor<1x1xf16>)
+  // CHECK: hip.sub(%{{.*}}) ins(%{{.*}}, %[[N]] : tensor<1x70000xf16>, tensor<1x1xf16>)
+  func.func @long_f16_row(%x: tensor<1x70000xf16>) -> tensor<1x70000xf16> {
+    %y = "onnx.LogSoftmax"(%x) {axis = -1 : si64} : (tensor<1x70000xf16>) -> tensor<1x70000xf16>
+    return %y : tensor<1x70000xf16>
+  }
 }
