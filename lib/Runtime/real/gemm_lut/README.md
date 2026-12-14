@@ -42,13 +42,37 @@ the kernel name hash (64-bit FNV-1a of `getKernelNameFromAlgo`) matches, and
 `matmulIsAlgoSupported` accepts the algorithm for the problem. Any other
 outcome falls through to the selection above. A miss is never an error.
 
+### Against the SDK of the build
+
+A new hipBLASLt build often ships the same kernels for an arch. A table also
+records `tensile_library_sha256`, the hash of its arch's Tensile library in the
+SDK it was measured with: the `TensileLibrary*` and `TensileLiteLibrary*` files
+of `hipblaslt/library/<arch>/`, the GEMM kernels and the library logic that
+numbers the solutions. The helper kernels of `Kernels.so-*` (GSU reduction),
+the extension ops and the transform kernels are left out; they differ between
+builds whose solutions are the same.
+
+When the real runtime is configured with `THEROCK_DIST`,
+`lib/Runtime/CMakeLists.txt` reads the SDK's hipBLASLt stamp from
+`include/hipblaslt-version.h` (as `hipblasLtGetVersion` and
+`hipblasLtGetGitRevision` compute it) and, for each table with another stamp:
+
+- if the SDK's Tensile library for the arch has the recorded hash, emits the
+  table with the SDK's stamp and says so in a status line;
+- otherwise warns (a status line off Windows, whose SDK has no table to keep)
+  that the table is stale and will not apply, with the stamps and the reason.
+
+`cmake/GemmLut.cmake` holds the stamp and the hash; `gemm_lut.py` computes the
+same. The runtime checks above still guard every row.
+
 ## Files
 
 | | |
 |---|---|
 | `lut/<arch>.json` | the tables, one entry per line, the source of truth |
 | `shapes/sd_family.csv` | the problem inventory the tables are measured from |
-| `scripts/gemm_lut.py` | `collect` / `extract` the inventory, `measure`, `build` and `check` the tables |
+| `scripts/gemm_lut.py` | `collect` / `extract` the inventory, `measure`, `build`, `check` and `libhash` the tables |
+| `../../../../cmake/GemmLut.cmake` | the SDK stamp and Tensile library hash the configure checks the tables against |
 | `tools/gemm_lut_sweep.cpp` | the GPU sweep (hipBLASLt only), built as `gemm-lut-sweep` and installed to `bin/` |
 | `../gemm_lut.h` | row and table types, the lookups and the kernel name hash |
 
@@ -122,8 +146,12 @@ python scripts/gemm_lut.py measure --sweep $sweep --shapes shapes/sd_family.csv 
 python scripts/gemm_lut.py picks --ep-dir <install>/bin --rocm-bin <rocm>/bin --shapes shapes/sd_family.csv --out picks
 python scripts/gemm_lut.py finalists --results r1.csv r2.csv r3.csv --picks "picks*.log" --shapes shapes/sd_family.csv --out finalists.csv
 python scripts/gemm_lut.py measure --sweep $sweep --shapes finalists.csv --out f1.csv --sweep-args --rounds 15 --round-ms 40 --seed 1
-python scripts/gemm_lut.py build --results f1.csv f2.csv --sdk <SDK package name>
+python scripts/gemm_lut.py build --results f1.csv f2.csv --sdk <SDK package name> --library-dir <rocm>
 ```
+
+`--library-dir` (the measured SDK, or its `hipblaslt/library`) records
+`tensile_library_sha256`; without it the table does not carry over to another
+SDK.
 
 ### On the CI runners
 
@@ -135,9 +163,12 @@ the picks logs and `lut.json`. Check `lut.json`, commit it as `lut/<arch>.json`
 and remove the label.
 
 `build` writes `lut/<gpu_arch>.json` and checks it; `check` validates every
-committed table. When `cmake/deps.txt` moves to another TheRock, the hipBLASLt
-stamp no longer matches and the tables stop applying until they are measured
-again with the new SDK.
+committed table. When `cmake/deps.txt` moves to another TheRock, run
+`check --sdk <new THEROCK_DIST>`: it reports, as the configure does, which
+tables still apply (same stamp or same Tensile library) and exits 1 when one is
+stale. A stale table stops applying until it is measured again with the new
+SDK. `libhash --sdk <rocm> --write` records the hash in a table measured
+before the field existed; use only the SDK the table was measured with.
 
 `extract` follows ONNX Runtime 1.31's level-1 `MatMulAddFusion`, which turns a
 MatMul with a 2-D B and an `[N]` bias Add into a Gemm before the graph reaches
@@ -164,6 +195,9 @@ Both tables apply to the hipBLASLt of the v0.5.4 SDK (1.5.0, `d0b176ed2`).
 runner. `lut/gfx1150.json` was measured locally on a Strix Point iGPU with the
 v0.5.2 SDK (`d0b176ed`), whose gfx1150 Tensile library is byte for byte the
 one v0.5.4 ships, and restamped after every row was checked to hit on v0.5.4.
+Between the two SDKs only `Kernels.so-000-<arch>.hsaco` differs in
+`hipblaslt/library/gfx1150` and `gfx1151`, so both tables also apply to a
+v0.5.2 build through `tensile_library_sha256`.
 
 ## Runtime controls
 

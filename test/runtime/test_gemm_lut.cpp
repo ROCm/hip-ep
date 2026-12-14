@@ -7,7 +7,8 @@
  * the committed tables, compiled from lib/Runtime/real/gemm_lut/lut/*.json by
  * the same configure step that feeds the runtime bitcode, hold only rows
  * wrap_gemm can ask for, each found by its own key, and a table answers only
- * the arch and hipBLASLt build it was measured on.
+ * the arch and hipBLASLt build it is stamped with (the one it was measured on,
+ * or the SDK's when that ships the same Tensile library).
  */
 #include "gemm_lut.h"
 

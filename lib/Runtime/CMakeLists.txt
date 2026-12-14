@@ -165,11 +165,35 @@ endif()
 # generated source is committed. configure_file(COPYONLY) leaves the file alone
 # when the tables did not change. test/runtime's test-gemm-lut includes the
 # same file through GEMM_LUT_INC_DIR.
+#
+# The runtime takes a table only for the hipBLASLt stamp it carries. When the
+# real runtime is built against THEROCK_DIST, each table is checked against
+# that SDK's stamp here: a table measured with another hipBLASLt still applies
+# when the SDK ships the same Tensile library for its arch
+# (tensile_library_sha256), and is then emitted with the SDK's stamp;
+# otherwise it is stale and the configure warns that it will not apply.
+include(${CMAKE_SOURCE_DIR}/cmake/GemmLut.cmake)
 set(GEMM_LUT_INC_DIR ${CMAKE_CURRENT_BINARY_DIR}/gemm_lut CACHE INTERNAL
     "Directory of the generated wrap_gemm LUT tables")
 file(GLOB _gemm_lut_jsons CONFIGURE_DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/real/gemm_lut/lut/*.json)
 list(SORT _gemm_lut_jsons)
+set(_gemm_lut_sdk_ver "")
+set(_gemm_lut_sdk_rev "")
+if(NOT BUILD_MOCK_RUNTIME AND NOT HIPDNN_EP_DISABLE_VENDOR_BLAS AND THEROCK_DIST)
+    gemm_lut_sdk_stamp("${THEROCK_DIST}" _gemm_lut_sdk_ver _gemm_lut_sdk_rev)
+    if(_gemm_lut_sdk_ver STREQUAL "")
+        message(STATUS "wrap_gemm LUT: no hipblaslt-version.h in ${THEROCK_DIST}; "
+            "the tables are not checked against the SDK")
+    endif()
+endif()
+# The Windows SDK is the one the tables are measured for (cmake/deps.txt
+# therock_windows); elsewhere a table that does not apply is expected.
+if(WIN32)
+    set(_gemm_lut_stale_level WARNING)
+else()
+    set(_gemm_lut_stale_level STATUS)
+endif()
 set(_gemm_lut_type_f16 0)
 set(_gemm_lut_type_f32 1)
 set(_gemm_lut_type_f64 2)
@@ -189,6 +213,42 @@ foreach(_json IN LISTS _gemm_lut_jsons)
     string(JSON _n_entries LENGTH "${_doc}" entries)
     if(_n_entries EQUAL 0)
         continue()
+    endif()
+    if(NOT _gemm_lut_sdk_ver STREQUAL "" AND
+       NOT (_ver EQUAL _gemm_lut_sdk_ver AND _rev STREQUAL _gemm_lut_sdk_rev))
+        string(JSON _lib_hash ERROR_VARIABLE _lib_hash_err
+            GET "${_doc}" tensile_library_sha256)
+        if(_lib_hash_err)
+            set(_lib_hash "")
+        endif()
+        string(JSON _sdk_name ERROR_VARIABLE _sdk_name_err GET "${_doc}" sdk)
+        if(_sdk_name_err)
+            set(_sdk_name "an unrecorded SDK")
+        endif()
+        gemm_lut_tensile_hash("${THEROCK_DIST}" ${_arch} _sdk_lib_hash)
+        if(NOT _lib_hash STREQUAL "" AND _lib_hash STREQUAL _sdk_lib_hash)
+            message(STATUS "wrap_gemm LUT ${_arch}: measured with hipBLASLt ${_ver} "
+                "${_rev}; THEROCK_DIST has hipBLASLt ${_gemm_lut_sdk_ver} "
+                "${_gemm_lut_sdk_rev} with the same ${_arch} Tensile library, "
+                "so the table applies to it")
+            set(_ver ${_gemm_lut_sdk_ver})
+            set(_rev ${_gemm_lut_sdk_rev})
+        else()
+            if(_lib_hash STREQUAL "")
+                set(_why "the table records no tensile_library_sha256")
+            elseif(_sdk_lib_hash STREQUAL "")
+                set(_why "THEROCK_DIST has no ${_arch} Tensile library")
+            else()
+                set(_why "its ${_arch} Tensile library differs")
+            endif()
+            message(${_gemm_lut_stale_level}
+                "wrap_gemm LUT ${_arch} is stale: ${_json} was measured with "
+                "hipBLASLt ${_ver} ${_rev} (${_sdk_name}), but THEROCK_DIST "
+                "(${THEROCK_DIST}) has hipBLASLt ${_gemm_lut_sdk_ver} "
+                "${_gemm_lut_sdk_rev} and ${_why}. The table will not apply and "
+                "wrap_gemm falls back to its benchmark on ${_arch}; measure it "
+                "again (lib/Runtime/real/gemm_lut/README.md, Regenerating).")
+        endif()
     endif()
     set(_sym "kGemmLutRows${_gemm_lut_count}")
     string(APPEND _gemm_lut_rows

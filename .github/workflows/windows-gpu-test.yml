@@ -999,7 +999,8 @@ jobs:
           }
           $sdk = ((Get-Content "$PWD\gemm-lut-src\cmake\deps.txt" |
             Where-Object { $_ -like 'therock_windows;*' }) -split ';')[2]
-          & $py $tool build --results "$out\f1.csv" "$out\f2.csv" --sdk $sdk --out "$out\lut.json"
+          & $py $tool build --results "$out\f1.csv" "$out\f2.csv" --sdk $sdk `
+            --library-dir "$bin\hipblaslt\library" --out "$out\lut.json"
 
       - name: Upload GEMM LUT results
         if: ${{ always() }}

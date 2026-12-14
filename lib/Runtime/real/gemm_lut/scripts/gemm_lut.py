@@ -13,7 +13,9 @@
     picks      the solutions wrap_gemm picks in hip-ep sessions -> logs
     finalists  sweep results (+ picks) -> the inventory with each problem's finalists
     build      sweep results (of a run over the finalists) -> lut/<arch>.json
-    check      validate lut/<arch>.json as lib/Runtime/CMakeLists.txt reads it
+    check      validate lut/<arch>.json as lib/Runtime/CMakeLists.txt reads it,
+               and with --sdk, whether each table applies to that SDK
+    libhash    record the Tensile library hash of an SDK in lut/<arch>.json
 
 The inventory (shapes/*.csv) lists one wrap_gemm problem per row, keyed like
 wrap_gemm's algo cache: m, n, k, trans_a, trans_b, type, bias (the fused
@@ -25,6 +27,7 @@ from __future__ import annotations
 import argparse
 import csv
 import glob
+import hashlib
 import json
 import math
 import os
@@ -597,6 +600,69 @@ def kernel_hash(name):
     return f"0x{h:016x}"
 
 
+def sdk_stamp(root):
+    """(hipblaslt_version, hipblaslt_revision) of the SDK at root, as the runtime
+    reads them and gemm_lut_sdk_stamp in cmake/GemmLut.cmake computes them;
+    None without include/hipblaslt-version.h."""
+    header = Path(root) / "include" / "hipblaslt-version.h"
+    if not header.is_file():
+        return None
+    fields = dict(
+        re.findall(
+            r"^#define HIPBLASLT_VERSION_(MAJOR|MINOR|PATCH|TWEAK) +(\S+)",
+            header.read_text(),
+            re.M,
+        )
+    )
+    if len(fields) != 4:
+        return None
+    version = (
+        int(fields["MAJOR"]) * 100000
+        + int(fields["MINOR"]) * 100
+        + int(fields["PATCH"])
+    )
+    return version, fields["TWEAK"]
+
+
+def tensile_library_dir(root, arch):
+    """hipblaslt/library/<arch> of the SDK at root (bin/ on Windows, lib/ on Linux),
+    or of a hipblaslt/library folder itself."""
+    root = Path(root)
+    for d in (
+        root / arch,
+        root / "bin" / "hipblaslt" / "library" / arch,
+        root / "lib" / "hipblaslt" / "library" / arch,
+    ):
+        if d.is_dir():
+            return d
+    return None
+
+
+def tensile_library_hash(root, arch):
+    """SHA-256 of arch's Tensile library, as gemm_lut_tensile_hash in
+    cmake/GemmLut.cmake: one "<name> <sha256>\\n" line per TensileLibrary* /
+    TensileLiteLibrary* file of hipblaslt/library/<arch>, in byte order of the
+    names. None when there are no such files."""
+    d = tensile_library_dir(root, arch)
+    files = (
+        sorted(
+            p.name
+            for p in d.iterdir()
+            if p.is_file()
+            and p.name.startswith(("TensileLibrary", "TensileLiteLibrary"))
+        )
+        if d
+        else []
+    )
+    if not files:
+        return None
+    manifest = "".join(
+        f"{name} {hashlib.sha256((d / name).read_bytes()).hexdigest()}\n"
+        for name in files
+    )
+    return hashlib.sha256(manifest.encode()).hexdigest()
+
+
 def read_results(path):
     meta, rows = {}, []
     with open(path, newline="") as f:
@@ -752,9 +818,19 @@ def cmd_build(args):
         "gpu_arch": meta["gpu_arch"],
         "hipblaslt_version": int(meta["hipblaslt_version"]),
         "hipblaslt_revision": meta["hipblaslt_revision"],
-        "sdk": args.sdk,
-        "entries": entries,
     }
+    if args.library_dir:
+        lib_hash = tensile_library_hash(args.library_dir, meta["gpu_arch"])
+        if not lib_hash:
+            sys.exit(f"{args.library_dir} has no {meta['gpu_arch']} Tensile library")
+        doc["tensile_library_sha256"] = lib_hash
+    else:
+        print(
+            "no --library-dir: the table records no tensile_library_sha256 and will "
+            "not carry over to another SDK with the same Tensile library"
+        )
+    doc["sdk"] = args.sdk
+    doc["entries"] = entries
     out = Path(args.out) if args.out else LUT_DIR / f"{meta['gpu_arch']}.json"
     write_lut(out, doc)
     check_lut(out)
@@ -805,6 +881,10 @@ def check_lut(path):
         errors.append(f"hipblaslt_version {doc.get('hipblaslt_version')!r}")
     if not doc.get("hipblaslt_revision") or '"' in doc["hipblaslt_revision"]:
         errors.append(f"hipblaslt_revision {doc.get('hipblaslt_revision')!r}")
+    if "tensile_library_sha256" in doc and not re.fullmatch(
+        r"[0-9a-f]{64}", str(doc["tensile_library_sha256"])
+    ):
+        errors.append(f"tensile_library_sha256 {doc['tensile_library_sha256']!r}")
     seen = set()
     for i, e in enumerate(doc.get("entries", [])):
         where = f"entry {i}"
@@ -839,10 +919,72 @@ def check_lut(path):
     return doc
 
 
+def lut_applies(doc, sdk):
+    """Whether lib/Runtime/CMakeLists.txt would let a table apply to the SDK at sdk:
+    (True, why) when the stamps match or the arch's Tensile library is the one
+    measured, else (False, why)."""
+    stamp = sdk_stamp(sdk)
+    if stamp is None:
+        return False, f"{sdk} has no include/hipblaslt-version.h"
+    if (doc["hipblaslt_version"], doc["hipblaslt_revision"]) == stamp:
+        return True, f"hipBLASLt {stamp[0]} {stamp[1]}, as measured"
+    lib_hash = doc.get("tensile_library_sha256")
+    sdk_hash = tensile_library_hash(sdk, doc["gpu_arch"])
+    if lib_hash and lib_hash == sdk_hash:
+        return True, (
+            f"hipBLASLt {stamp[0]} {stamp[1]} ships the {doc['gpu_arch']} Tensile "
+            f"library measured with {doc['hipblaslt_version']} {doc['hipblaslt_revision']}"
+        )
+    if not lib_hash:
+        why = "the table records no tensile_library_sha256"
+    elif not sdk_hash:
+        why = f"the SDK has no {doc['gpu_arch']} Tensile library"
+    else:
+        why = f"its {doc['gpu_arch']} Tensile library differs"
+    return False, (
+        f"stale: measured with hipBLASLt {doc['hipblaslt_version']} "
+        f"{doc['hipblaslt_revision']} ({doc.get('sdk', 'an unrecorded SDK')}), the SDK "
+        f"has {stamp[0]} {stamp[1]} and {why}"
+    )
+
+
 def cmd_check(args):
+    stale = 0
     for path in args.lut or sorted(LUT_DIR.glob("*.json")):
         doc = check_lut(path)
-        print(f"{path}: ok, {len(doc['entries'])} entries")
+        line = f"{path}: ok, {len(doc['entries'])} entries"
+        if args.sdk:
+            applies, why = lut_applies(doc, args.sdk)
+            stale += not applies
+            line += (
+                f"; {'applies' if applies else 'does not apply'} to {args.sdk}: {why}"
+            )
+        print(line)
+    return 1 if stale else 0
+
+
+def cmd_libhash(args):
+    """Print the SDK's Tensile library hash of each table's arch; with --write, record
+    it in the table. Only for an SDK whose hipBLASLt the table was measured with, or
+    one checked to give the same rows: the hash then lets the table carry over."""
+    for path in args.lut or sorted(LUT_DIR.glob("*.json")):
+        doc = check_lut(path)
+        lib_hash = tensile_library_hash(args.sdk, doc["gpu_arch"])
+        if not lib_hash:
+            sys.exit(f"{args.sdk} has no {doc['gpu_arch']} Tensile library")
+        print(f"{path}: {doc['gpu_arch']} {lib_hash}")
+        if args.write and doc.get("tensile_library_sha256") != lib_hash:
+            head = {
+                k: v
+                for k, v in doc.items()
+                if k not in ("tensile_library_sha256", "sdk", "note", "entries")
+            }
+            head["tensile_library_sha256"] = lib_hash
+            for k in ("sdk", "note"):
+                if k in doc:
+                    head[k] = doc[k]
+            write_lut(path, {**head, "entries": doc["entries"]})
+            check_lut(path)
 
 
 # ---------------------------------------------------------------------------
@@ -924,12 +1066,28 @@ def main(argv=None):
     b.add_argument(
         "--sdk", required=True, help="the ROCm SDK package measured, for the record"
     )
+    b.add_argument(
+        "--library-dir",
+        help="the measured SDK, or its hipblaslt/library folder: records the "
+        "Tensile library hash that lets the table carry over to other SDKs",
+    )
     b.add_argument("--out", help="default: lut/<gpu_arch>.json")
     b.set_defaults(func=cmd_build)
 
     k = sub.add_parser("check", help="validate lut/*.json")
     k.add_argument("--lut", nargs="*")
+    k.add_argument(
+        "--sdk",
+        help="a ROCm SDK (THEROCK_DIST): also report whether each table applies to "
+        "it, and exit 1 if one is stale",
+    )
     k.set_defaults(func=cmd_check)
+
+    h = sub.add_parser("libhash", help="an SDK's Tensile library hash -> lut/*.json")
+    h.add_argument("--sdk", required=True, help="the SDK, or its hipblaslt/library")
+    h.add_argument("--lut", nargs="*")
+    h.add_argument("--write", action="store_true", help="record it in the tables")
+    h.set_defaults(func=cmd_libhash)
 
     args = p.parse_args(argv)
     return args.func(args)

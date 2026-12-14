@@ -3,6 +3,7 @@
   "gpu_arch": "gfx1150",
   "hipblaslt_version": 100500,
   "hipblaslt_revision": "d0b176ed2",
+  "tensile_library_sha256": "b74e2d1c9b10fedc3d93d5f098f6ffee74da714f26a2ab013bebbf8d308cecf9",
   "sdk": "rocm-dist-windows-gfx1103-gfx115x-gfx117x-7.16.0-hipblaslt-gfx117x-trimmed-f32",
   "note": "Measured with the v0.5.2 rocm-dist-windows-gfx1103-gfx115x-gfx117x-7.16.0-hipblaslt-gfx117x-trimmed (hipBLASLt d0b176ed). The v0.5.4 SDK ships the same gfx1150 Tensile library byte for byte; every row hits on it with the same kernel.",
   "entries": [
