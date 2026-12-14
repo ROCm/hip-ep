@@ -29,6 +29,7 @@
 #pragma once
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/IR/HipQdqIo.h"
 
 #include "batch_norm_fusion.hpp"
 #include "fusion_utils.hpp"
@@ -789,6 +790,113 @@ extractHipQdqZeropoint(mlir::PatternRewriter &rewriter,
 }
 
 //===----------------------------------------------------------------------===//
+// Quantized I/O of a float kernel (QdqKernelIo.pdll)
+//===----------------------------------------------------------------------===//
+
+/// op has a kernel that takes quantized I/O (it declares Hip_QdqIoAttrs and
+/// its lowering and runtime read them), and this instance of it is one the
+/// kernel handles. Adding an op to the mechanism is one entry here, next to
+/// the kernel and lowering change.
+inline bool hasQdqIoKernel(mlir::Operation *op) {
+  // Softmax over the last dim: every form the float op takes.
+  if (mlir::isa<mlir::hip::MiopenSoftmaxOp>(op))
+    return true;
+  return false;
+}
+
+/// dq, op and q are a dequantize, a float op and a quantize that op's kernel
+/// computes on its own with quantized I/O: per-tensor parameters, one 8- or
+/// 16-bit storage type on both ends, the dequantized tensor in f32 as op's
+/// data input (operand 1, behind the context) and nowhere else, and one
+/// result of the shape the quantize writes.
+inline mlir::LogicalResult
+canFuseQdqIntoKernel(mlir::PatternRewriter &, mlir::PDLResultList &,
+                     llvm::ArrayRef<mlir::PDLValue> args) {
+  if (args.size() != 3)
+    return mlir::failure();
+  auto dq = mlir::dyn_cast_or_null<mlir::hip::DequantizeLinearOp>(
+      args[0].dyn_cast<mlir::Operation *>());
+  auto *op = args[1].dyn_cast<mlir::Operation *>();
+  auto q = mlir::dyn_cast_or_null<mlir::hip::QuantizeLinearOp>(
+      args[2].dyn_cast<mlir::Operation *>());
+  if (!dq || !op || !q || op->getNumResults() != 1 ||
+      !op->getResult(0).hasOneUse())
+    return mlir::failure();
+  if (!hasQdqIoKernel(op) || mlir::hip::getQdqIo(op))
+    return mlir::failure();
+  auto dps = mlir::dyn_cast<mlir::DestinationStyleOpInterface>(op);
+  if (!dps || dps.getNumDpsInits() != 1)
+    return mlir::failure();
+
+  // The float tensor is the data input only: as a second operand (a weight,
+  // an init) it would still be needed in float.
+  mlir::Value dequantized = dq.getResult(0);
+  if (op->getNumOperands() < 2 || op->getOperand(1) != dequantized ||
+      llvm::count(op->getOperands(), dequantized) != 1)
+    return mlir::failure();
+
+  mlir::IntegerType storage = getQdqQuantizedElementType(dq);
+  if (!storage || storage != getQdqQuantizedElementType(q) ||
+      !mlir::hip::isQdqIoStorageType(storage))
+    return mlir::failure();
+  // The kernels dequantize to f32 and saturate what they write, per tensor.
+  if (dq.getBlockSize() != 0 || q.getBlockSize() != 0 || q.getSaturate() == 0 ||
+      dq->hasAttr("packed_int4") || q->hasAttr("packed_int4"))
+    return mlir::failure();
+  auto floatType =
+      mlir::dyn_cast<mlir::RankedTensorType>(op->getResult(0).getType());
+  auto dequantizedType =
+      mlir::dyn_cast<mlir::RankedTensorType>(dequantized.getType());
+  auto quantizedType =
+      mlir::dyn_cast<mlir::RankedTensorType>(q->getResult(0).getType());
+  if (!floatType || !dequantizedType || !quantizedType ||
+      !floatType.getElementType().isF32() ||
+      !dequantizedType.getElementType().isF32() ||
+      floatType.getShape() != quantizedType.getShape() ||
+      !isBuildableInit(quantizedType, dps.getDpsInits()[0]))
+    return mlir::failure();
+
+  std::optional<float> inputScale = tryHipSplatScale(dq.getScale());
+  std::optional<float> outputScale = tryHipSplatScale(q.getScale());
+  if (!inputScale || !outputScale || !std::isfinite(*inputScale) ||
+      *inputScale <= 0.0f || !std::isfinite(*outputScale) ||
+      *outputScale <= 0.0f)
+    return mlir::failure();
+  return mlir::success(tryHipQdqZeropoint(dq, /*absentValue=*/0).has_value() &&
+                       tryHipQdqZeropoint(q, /*absentValue=*/0).has_value());
+}
+
+/// a copy of op that reads dq's quantized input, writes q's result type and
+/// carries the parameters of the two as its qdq_* attributes
+inline mlir::LogicalResult
+createQdqKernelOp(mlir::PatternRewriter &rewriter, mlir::PDLResultList &results,
+                  llvm::ArrayRef<mlir::PDLValue> args) {
+  // Guarded by CanFuseQdqIntoKernel, so the casts and the readers hold.
+  auto dq = mlir::cast<mlir::hip::DequantizeLinearOp>(
+      args[0].dyn_cast<mlir::Operation *>());
+  auto *op = args[1].dyn_cast<mlir::Operation *>();
+  auto q = mlir::cast<mlir::hip::QuantizeLinearOp>(
+      args[2].dyn_cast<mlir::Operation *>());
+  auto resultType =
+      mlir::cast<mlir::RankedTensorType>(q->getResult(0).getType());
+  auto dps = mlir::cast<mlir::DestinationStyleOpInterface>(op);
+
+  // Everything else the op carries describes the computation, which stays
+  // the same.
+  mlir::Value newInit =
+      buildInitValue(rewriter, resultType, dps.getDpsInits()[0]);
+  mlir::Value fused = rebuildOnInputValue(rewriter, op, dq.getResult(0),
+                                          dq.getInput(), newInit, resultType);
+  mlir::hip::setQdqIo(fused.getDefiningOp(),
+                      {*tryHipSplatScale(dq.getScale()),
+                       *tryHipQdqZeropoint(dq, /*absentValue=*/0),
+                       *tryHipSplatScale(q.getScale()),
+                       *tryHipQdqZeropoint(q, /*absentValue=*/0)});
+  results.push_back(fused);
+  return mlir::success();
+}
+
+//===----------------------------------------------------------------------===//
 // Driver
 //===----------------------------------------------------------------------===//
 
@@ -835,6 +943,10 @@ inline void registerNativeHelpers(mlir::PDLPatternModule &pdlPatterns) {
                                          canRequantizeLayoutOp);
   pdlPatterns.registerRewriteFunction("CreateRequantizedLayoutOp",
                                       createRequantizedLayoutOp);
+
+  pdlPatterns.registerConstraintFunction("CanFuseQdqIntoKernel",
+                                         canFuseQdqIntoKernel);
+  pdlPatterns.registerRewriteFunction("CreateQdqKernelOp", createQdqKernelOp);
 
   registerTransposeRemovalHelpers(pdlPatterns);
 }

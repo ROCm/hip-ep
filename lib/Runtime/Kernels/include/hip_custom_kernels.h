@@ -312,6 +312,22 @@ typedef enum {
     HIP_DTYPE_UINT16   = 9,
 } hip_dtype_t;
 
+/* Quantized I/O of a kernel that computes in float: the per-tensor
+ * parameters of the DequantizeLinear it reads through and of the
+ * QuantizeLinear it writes through. Both ends hold one 8- or 16-bit integer
+ * type (the entry's hip_dtype):
+ *
+ *   x   = (code_in - in_zp) * in_scale
+ *   out = saturate(round(y / out_scale) + out_zp)
+ *
+ * The device side is in hip_qdq_io.h. */
+typedef struct hip_qdq_io_t {
+    float   in_scale;
+    int32_t in_zp;
+    float   out_scale;
+    int32_t out_zp;
+} hip_qdq_io_t;
+
 /* =========================================================================
  * Elementwise Subtraction
  * =========================================================================
@@ -1440,6 +1456,13 @@ HIP_KERNEL_API int hip_softmax_row_2d(void* stream, const void* input, void* out
  * compute in fp32; hip_softmax_typed selects one from its data_type. */
 HIP_KERNEL_API int hip_softmax_row_2d_fp32(void* stream, const void* input, void* output, int rows, int cols);
 HIP_KERNEL_API int hip_softmax_row_2d_bf16(void* stream, const void* input, void* output, int rows, int cols);
+
+/* The same softmax with quantized I/O: `input` and `output` hold codes of
+ * hip_dtype (HIP_DTYPE_INT8, HIP_DTYPE_UINT8, HIP_DTYPE_INT16 or
+ * HIP_DTYPE_UINT16), which the kernel dequantizes and quantizes with `io`;
+ * the softmax itself is the fp32 one above. Returns -1 for another type or
+ * a scale that is not positive. */
+HIP_KERNEL_API int hip_softmax_row_2d_qdq(void* stream, const void* input, void* output, int rows, int cols, int hip_dtype, const hip_qdq_io_t* io);
 
 /* Single-buffer forms of the fp16 and fp32 kernels, for callers that softmax a buffer
  * in place. Equivalent to passing `data` as both source and destination. */

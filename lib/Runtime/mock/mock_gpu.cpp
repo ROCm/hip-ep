@@ -1987,6 +1987,27 @@ extern "C" int hip_softmax_typed(RuntimeState *state, const void *input,
 }
 
 // Signature must match lib/Runtime/real/activation.cpp.
+extern "C" int hip_softmax_typed_qdq(RuntimeState *state, const void *input,
+                                     void *output, int64_t rows, int64_t cols,
+                                     int64_t data_type, float input_scale,
+                                     int64_t input_zp, float output_scale,
+                                     int64_t output_zp) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in hip_softmax_typed_qdq\n");
+    return -1;
+  }
+  (void)input;
+  (void)output;
+  MOCK_PRINT("[MOCK] hip_softmax_typed_qdq(rows=%lld, cols=%lld, "
+             "data_type=%s(%lld), in=(%g, %lld), out=(%g, %lld))\n",
+             (long long)rows, (long long)cols,
+             hipdnn_ep_datatype_name(data_type), (long long)data_type,
+             (double)input_scale, (long long)input_zp, (double)output_scale,
+             (long long)output_zp);
+  return 0;
+}
+
+// Signature must match lib/Runtime/real/activation.cpp.
 extern "C" int hip_scaled_masked_softmax(
     RuntimeState *state, const void *input, const void *row_ids,
     const void *col_ids, void *output, int64_t outer, int64_t rows,

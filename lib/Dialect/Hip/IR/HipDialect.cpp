@@ -3,6 +3,7 @@
  * Licensed under the MIT License.
  */
 
+#include "hip/Dialect/Hip/IR/HipQdqIo.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 
 #include "llvm/ADT/STLExtras.h"
@@ -2499,7 +2500,10 @@ void MiopenSoftmaxOp::getEffects(
 }
 
 LogicalResult MiopenSoftmaxOp::verify() {
-  return verifyDpsComputeOp(*this, {getInput(), getOutput()}, /*numInits=*/1);
+  if (failed(
+          verifyDpsComputeOp(*this, {getInput(), getOutput()}, /*numInits=*/1)))
+    return failure();
+  return verifyQdqIo(getOperation(), getInput(), getOutput());
 }
 
 ParseResult MiopenSoftmaxOp::parse(OpAsmParser &parser,

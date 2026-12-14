@@ -63,6 +63,11 @@ Constraint IsHipQdqIdentityRoundTrip(dq: Op, q: Op);
 Constraint CanRequantizeLayoutOp(layout: Op, resultType: Type);
 Rewrite CreateRequantizedLayoutOp(dq: Op, layout: Op, q: Op) -> Value;
 
+// Quantized I/O of a float kernel: the dequantize and the quantize around an
+// op move into its kernel (the op's qdq_* attributes).
+Constraint CanFuseQdqIntoKernel(dq: Op, kernelOp: Op, q: Op);
+Rewrite CreateQdqKernelOp(dq: Op, kernelOp: Op, q: Op) -> Value;
+
 #include "QAddFusion.pdll"
 #include "QMulFusion.pdll"
 #include "QMatMulFusion.pdll"
@@ -71,4 +76,5 @@ Rewrite CreateRequantizedLayoutOp(dq: Op, layout: Op, q: Op) -> Value;
 #include "QSigmoidFusion.pdll"
 #include "QLpNormalizationFusion.pdll"
 #include "QdqRoundTrip.pdll"
+#include "QdqKernelIo.pdll"
 #include "transpose_removal/TransposeRemoval.pdll"

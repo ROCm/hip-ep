@@ -2469,6 +2469,14 @@ int wrap_tanh(RuntimeState *state, void *input, void *output,
 // data_type: HIPDNN_EP_DATATYPE_* (supports FLOAT, HALF, BFLOAT16)
 int hip_softmax_typed(RuntimeState *state, const void *input, void *output,
                       int64_t rows, int64_t cols, int64_t data_type);
+// The same with quantized I/O: input and output hold codes of data_type
+// (INT8, UINT8, INT16 or UINT16) and the kernel computes
+//   out = saturate(round(softmax((in - input_zp) * input_scale) / output_scale)
+//                  + output_zp)
+int hip_softmax_typed_qdq(RuntimeState *state, const void *input, void *output,
+                          int64_t rows, int64_t cols, int64_t data_type,
+                          float input_scale, int64_t input_zp,
+                          float output_scale, int64_t output_zp);
 
 int wrap_log(RuntimeState *state, void *input, void *output,
              int64_t num_elements, int64_t data_type);

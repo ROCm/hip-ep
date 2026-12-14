@@ -1,0 +1,300 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// A dequantize / float op / quantize chain becomes the op with quantized
+// I/O (QdqKernelIo.pdll): the op keeps its name and operands, reads and
+// writes the codes and carries the parameters of the two ends as its qdq_*
+// attributes. The op computes new values, so the two ends have different
+// parameters throughout.
+
+// RUN: hip-mlir-opt --hip-fusion-transform --split-input-file %s | FileCheck %s
+
+// CHECK-LABEL: func.func @qdq_softmax_ui8
+// CHECK-SAME:  (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<2x8x64xui8>) -> tensor<2x8x64xui8> {
+// CHECK-NEXT:    %[[INIT:.*]] = tensor.empty() : tensor<2x8x64xui8>
+// CHECK-NEXT:    %[[S:.*]] = hip.miopen.softmax(%[[CTX]]) ins(%[[X]] : tensor<2x8x64xui8>) outs(%[[INIT]] : tensor<2x8x64xui8>) {qdq_input_scale = 5.000000e-02 : f32, qdq_input_zp = 128 : i64, qdq_output_scale = 3.906250e-03 : f32, qdq_output_zp = 0 : i64} -> tensor<2x8x64xui8>
+// CHECK-NEXT:    return %[[S]] : tensor<2x8x64xui8>
+// CHECK-NEXT:  }
+func.func @qdq_softmax_ui8(%ctx: !hip.context,
+    %x: tensor<2x8x64xui8>) -> tensor<2x8x64xui8> {
+  %in_s = hip.constant {value = dense<5.000000e-02> : tensor<f32>} : tensor<f32>
+  %in_z = hip.constant {value = dense<128> : tensor<ui8>} : tensor<ui8>
+  %out_s = hip.constant {value = dense<3.906250e-03> : tensor<f32>} : tensor<f32>
+  %out_z = hip.constant {value = dense<0> : tensor<ui8>} : tensor<ui8>
+
+  %e0 = tensor.empty() : tensor<2x8x64xf32>
+  %dq = hip.dequantize_linear(%ctx)
+      ins(%x, %in_s : tensor<2x8x64xui8>, tensor<f32>)
+      zero_point(%in_z : tensor<ui8>)
+      outs(%e0 : tensor<2x8x64xf32>)
+      {axis = 1 : i64, block_size = 0 : i64} : tensor<2x8x64xf32>
+
+  %e1 = tensor.empty() : tensor<2x8x64xf32>
+  %s = hip.miopen.softmax(%ctx) ins(%dq : tensor<2x8x64xf32>)
+      outs(%e1 : tensor<2x8x64xf32>) -> tensor<2x8x64xf32>
+
+  %e2 = tensor.empty() : tensor<2x8x64xui8>
+  %q = hip.quantize_linear(%ctx)
+      ins(%s, %out_s : tensor<2x8x64xf32>, tensor<f32>)
+      zero_point(%out_z : tensor<ui8>)
+      outs(%e2 : tensor<2x8x64xui8>)
+      {axis = 1 : i64, block_size = 0 : i64, precision = 1 : i64,
+       saturate = 1 : i64} : tensor<2x8x64xui8>
+
+  return %q : tensor<2x8x64xui8>
+}
+
+// -----
+
+// Signed 16-bit codes with a negative zero point on the output.
+// CHECK-LABEL: func.func @qdq_softmax_i16
+// CHECK-NOT:     hip.dequantize_linear
+// CHECK-NOT:     hip.quantize_linear
+// CHECK:         hip.miopen.softmax(%{{.*}}) ins(%{{.*}} : tensor<4x1000xi16>) outs(%{{.*}} : tensor<4x1000xi16>) {qdq_input_scale = 1.000000e-03 : f32, qdq_input_zp = 12 : i64, qdq_output_scale = 1.52587891E-5 : f32, qdq_output_zp = -32768 : i64} -> tensor<4x1000xi16>
+func.func @qdq_softmax_i16(%ctx: !hip.context,
+    %x: tensor<4x1000xi16>) -> tensor<4x1000xi16> {
+  %in_s = hip.constant {value = dense<1.000000e-03> : tensor<f32>} : tensor<f32>
+  %in_z = hip.constant {value = dense<12> : tensor<i16>} : tensor<i16>
+  %out_s = hip.constant {value = dense<1.52587891E-5> : tensor<f32>} : tensor<f32>
+  %out_z = hip.constant {value = dense<-32768> : tensor<i16>} : tensor<i16>
+
+  %e0 = tensor.empty() : tensor<4x1000xf32>
+  %dq = hip.dequantize_linear(%ctx)
+      ins(%x, %in_s : tensor<4x1000xi16>, tensor<f32>)
+      zero_point(%in_z : tensor<i16>)
+      outs(%e0 : tensor<4x1000xf32>)
+      {axis = 1 : i64, block_size = 0 : i64} : tensor<4x1000xf32>
+
+  %e1 = tensor.empty() : tensor<4x1000xf32>
+  %s = hip.miopen.softmax(%ctx) ins(%dq : tensor<4x1000xf32>)
+      outs(%e1 : tensor<4x1000xf32>) -> tensor<4x1000xf32>
+
+  %e2 = tensor.empty() : tensor<4x1000xi16>
+  %q = hip.quantize_linear(%ctx)
+      ins(%s, %out_s : tensor<4x1000xf32>, tensor<f32>)
+      zero_point(%out_z : tensor<i16>)
+      outs(%e2 : tensor<4x1000xi16>)
+      {axis = 1 : i64, block_size = 0 : i64, precision = 1 : i64,
+       saturate = 1 : i64} : tensor<4x1000xi16>
+
+  return %q : tensor<4x1000xi16>
+}
+
+// -----
+
+// KEEP: the float softmax has a second reader, which would keep the float
+// chain alive beside the fused op.
+// CHECK-LABEL: func.func @softmax_read_twice
+// CHECK:         %[[DQ:.*]] = hip.dequantize_linear
+// CHECK:         %[[S:.*]] = hip.miopen.softmax(%{{.*}}) ins(%[[DQ]] : tensor<2x64xf32>)
+// CHECK:         hip.quantize_linear(%{{.*}}) ins(%[[S]],
+func.func @softmax_read_twice(%ctx: !hip.context,
+    %x: tensor<2x64xui8>) -> (tensor<2x64xui8>, tensor<2x64xf32>) {
+  %in_s = hip.constant {value = dense<5.000000e-02> : tensor<f32>} : tensor<f32>
+  %in_z = hip.constant {value = dense<128> : tensor<ui8>} : tensor<ui8>
+  %out_s = hip.constant {value = dense<3.906250e-03> : tensor<f32>} : tensor<f32>
+  %out_z = hip.constant {value = dense<0> : tensor<ui8>} : tensor<ui8>
+
+  %e0 = tensor.empty() : tensor<2x64xf32>
+  %dq = hip.dequantize_linear(%ctx)
+      ins(%x, %in_s : tensor<2x64xui8>, tensor<f32>)
+      zero_point(%in_z : tensor<ui8>)
+      outs(%e0 : tensor<2x64xf32>)
+      {axis = 1 : i64, block_size = 0 : i64} : tensor<2x64xf32>
+
+  %e1 = tensor.empty() : tensor<2x64xf32>
+  %s = hip.miopen.softmax(%ctx) ins(%dq : tensor<2x64xf32>)
+      outs(%e1 : tensor<2x64xf32>) -> tensor<2x64xf32>
+
+  %e2 = tensor.empty() : tensor<2x64xui8>
+  %q = hip.quantize_linear(%ctx)
+      ins(%s, %out_s : tensor<2x64xf32>, tensor<f32>)
+      zero_point(%out_z : tensor<ui8>)
+      outs(%e2 : tensor<2x64xui8>)
+      {axis = 1 : i64, block_size = 0 : i64, precision = 1 : i64,
+       saturate = 1 : i64} : tensor<2x64xui8>
+
+  return %q, %s : tensor<2x64xui8>, tensor<2x64xf32>
+}
+
+// -----
+
+// KEEP: a quantize that wraps around instead of saturating; the kernels
+// saturate what they write.
+// CHECK-LABEL: func.func @softmax_quantize_not_saturating
+// CHECK:         hip.dequantize_linear
+// CHECK:         hip.miopen.softmax(%{{.*}}) ins(%{{.*}} : tensor<2x64xf32>)
+// CHECK:         hip.quantize_linear
+func.func @softmax_quantize_not_saturating(%ctx: !hip.context,
+    %x: tensor<2x64xui8>) -> tensor<2x64xui8> {
+  %in_s = hip.constant {value = dense<5.000000e-02> : tensor<f32>} : tensor<f32>
+  %in_z = hip.constant {value = dense<128> : tensor<ui8>} : tensor<ui8>
+  %out_s = hip.constant {value = dense<3.906250e-03> : tensor<f32>} : tensor<f32>
+  %out_z = hip.constant {value = dense<0> : tensor<ui8>} : tensor<ui8>
+
+  %e0 = tensor.empty() : tensor<2x64xf32>
+  %dq = hip.dequantize_linear(%ctx)
+      ins(%x, %in_s : tensor<2x64xui8>, tensor<f32>)
+      zero_point(%in_z : tensor<ui8>)
+      outs(%e0 : tensor<2x64xf32>)
+      {axis = 1 : i64, block_size = 0 : i64} : tensor<2x64xf32>
+
+  %e1 = tensor.empty() : tensor<2x64xf32>
+  %s = hip.miopen.softmax(%ctx) ins(%dq : tensor<2x64xf32>)
+      outs(%e1 : tensor<2x64xf32>) -> tensor<2x64xf32>
+
+  %e2 = tensor.empty() : tensor<2x64xui8>
+  %q = hip.quantize_linear(%ctx)
+      ins(%s, %out_s : tensor<2x64xf32>, tensor<f32>)
+      zero_point(%out_z : tensor<ui8>)
+      outs(%e2 : tensor<2x64xui8>)
+      {axis = 1 : i64, block_size = 0 : i64, precision = 1 : i64,
+       saturate = 0 : i64} : tensor<2x64xui8>
+
+  return %q : tensor<2x64xui8>
+}
+
+// -----
+
+// KEEP: the chain computes in f16; the kernels dequantize to f32.
+// CHECK-LABEL: func.func @softmax_in_f16
+// CHECK:         hip.dequantize_linear
+// CHECK:         hip.miopen.softmax(%{{.*}}) ins(%{{.*}} : tensor<2x64xf16>)
+// CHECK:         hip.quantize_linear
+func.func @softmax_in_f16(%ctx: !hip.context,
+    %x: tensor<2x64xui8>) -> tensor<2x64xui8> {
+  %in_s = hip.constant {value = dense<5.000000e-02> : tensor<f32>} : tensor<f32>
+  %in_z = hip.constant {value = dense<128> : tensor<ui8>} : tensor<ui8>
+  %out_s = hip.constant {value = dense<3.906250e-03> : tensor<f32>} : tensor<f32>
+  %out_z = hip.constant {value = dense<0> : tensor<ui8>} : tensor<ui8>
+
+  %e0 = tensor.empty() : tensor<2x64xf16>
+  %dq = hip.dequantize_linear(%ctx)
+      ins(%x, %in_s : tensor<2x64xui8>, tensor<f32>)
+      zero_point(%in_z : tensor<ui8>)
+      outs(%e0 : tensor<2x64xf16>)
+      {axis = 1 : i64, block_size = 0 : i64} : tensor<2x64xf16>
+
+  %e1 = tensor.empty() : tensor<2x64xf16>
+  %s = hip.miopen.softmax(%ctx) ins(%dq : tensor<2x64xf16>)
+      outs(%e1 : tensor<2x64xf16>) -> tensor<2x64xf16>
+
+  %e2 = tensor.empty() : tensor<2x64xui8>
+  %q = hip.quantize_linear(%ctx)
+      ins(%s, %out_s : tensor<2x64xf16>, tensor<f32>)
+      zero_point(%out_z : tensor<ui8>)
+      outs(%e2 : tensor<2x64xui8>)
+      {axis = 1 : i64, block_size = 0 : i64, precision = 1 : i64,
+       saturate = 1 : i64} : tensor<2x64xui8>
+
+  return %q : tensor<2x64xui8>
+}
+
+// -----
+
+// KEEP: an op whose kernel does not take quantized I/O.
+// CHECK-LABEL: func.func @tanh_has_no_qdq_kernel
+// CHECK:         hip.dequantize_linear
+// CHECK:         hip.tanh(%{{.*}}) ins(%{{.*}} : tensor<2x64xf32>)
+// CHECK:         hip.quantize_linear
+func.func @tanh_has_no_qdq_kernel(%ctx: !hip.context,
+    %x: tensor<2x64xui8>) -> tensor<2x64xui8> {
+  %in_s = hip.constant {value = dense<5.000000e-02> : tensor<f32>} : tensor<f32>
+  %in_z = hip.constant {value = dense<128> : tensor<ui8>} : tensor<ui8>
+  %out_s = hip.constant {value = dense<3.906250e-03> : tensor<f32>} : tensor<f32>
+  %out_z = hip.constant {value = dense<0> : tensor<ui8>} : tensor<ui8>
+
+  %e0 = tensor.empty() : tensor<2x64xf32>
+  %dq = hip.dequantize_linear(%ctx)
+      ins(%x, %in_s : tensor<2x64xui8>, tensor<f32>)
+      zero_point(%in_z : tensor<ui8>)
+      outs(%e0 : tensor<2x64xf32>)
+      {axis = 1 : i64, block_size = 0 : i64} : tensor<2x64xf32>
+
+  %e1 = tensor.empty() : tensor<2x64xf32>
+  %s = hip.tanh(%ctx) ins(%dq : tensor<2x64xf32>)
+      outs(%e1 : tensor<2x64xf32>) : tensor<2x64xf32>
+
+  %e2 = tensor.empty() : tensor<2x64xui8>
+  %q = hip.quantize_linear(%ctx)
+      ins(%s, %out_s : tensor<2x64xf32>, tensor<f32>)
+      zero_point(%out_z : tensor<ui8>)
+      outs(%e2 : tensor<2x64xui8>)
+      {axis = 1 : i64, block_size = 0 : i64, precision = 1 : i64,
+       saturate = 1 : i64} : tensor<2x64xui8>
+
+  return %q : tensor<2x64xui8>
+}
+
+// -----
+
+// KEEP: two storage types; one kernel reads and writes one of them.
+// CHECK-LABEL: func.func @softmax_two_storage_types
+// CHECK:         hip.dequantize_linear
+// CHECK:         hip.miopen.softmax(%{{.*}}) ins(%{{.*}} : tensor<2x64xf32>)
+// CHECK:         hip.quantize_linear
+func.func @softmax_two_storage_types(%ctx: !hip.context,
+    %x: tensor<2x64xui16>) -> tensor<2x64xui8> {
+  %in_s = hip.constant {value = dense<5.000000e-04> : tensor<f32>} : tensor<f32>
+  %in_z = hip.constant {value = dense<32768> : tensor<ui16>} : tensor<ui16>
+  %out_s = hip.constant {value = dense<3.906250e-03> : tensor<f32>} : tensor<f32>
+  %out_z = hip.constant {value = dense<0> : tensor<ui8>} : tensor<ui8>
+
+  %e0 = tensor.empty() : tensor<2x64xf32>
+  %dq = hip.dequantize_linear(%ctx)
+      ins(%x, %in_s : tensor<2x64xui16>, tensor<f32>)
+      zero_point(%in_z : tensor<ui16>)
+      outs(%e0 : tensor<2x64xf32>)
+      {axis = 1 : i64, block_size = 0 : i64} : tensor<2x64xf32>
+
+  %e1 = tensor.empty() : tensor<2x64xf32>
+  %s = hip.miopen.softmax(%ctx) ins(%dq : tensor<2x64xf32>)
+      outs(%e1 : tensor<2x64xf32>) -> tensor<2x64xf32>
+
+  %e2 = tensor.empty() : tensor<2x64xui8>
+  %q = hip.quantize_linear(%ctx)
+      ins(%s, %out_s : tensor<2x64xf32>, tensor<f32>)
+      zero_point(%out_z : tensor<ui8>)
+      outs(%e2 : tensor<2x64xui8>)
+      {axis = 1 : i64, block_size = 0 : i64, precision = 1 : i64,
+       saturate = 1 : i64} : tensor<2x64xui8>
+
+  return %q : tensor<2x64xui8>
+}
+
+// -----
+
+// KEEP: a per-axis scale on the dequantize has no single value for the
+// kernel.
+// CHECK-LABEL: func.func @softmax_per_axis_scale
+// CHECK:         hip.dequantize_linear
+// CHECK:         hip.miopen.softmax(%{{.*}}) ins(%{{.*}} : tensor<2x4xf32>)
+// CHECK:         hip.quantize_linear
+func.func @softmax_per_axis_scale(%ctx: !hip.context,
+    %x: tensor<2x4xui8>) -> tensor<2x4xui8> {
+  %in_s = hip.constant {value = dense<[5.000000e-02, 1.000000e-01]> : tensor<2xf32>} : tensor<2xf32>
+  %in_z = hip.constant {value = dense<[128, 100]> : tensor<2xui8>} : tensor<2xui8>
+  %out_s = hip.constant {value = dense<3.906250e-03> : tensor<f32>} : tensor<f32>
+  %out_z = hip.constant {value = dense<0> : tensor<ui8>} : tensor<ui8>
+
+  %e0 = tensor.empty() : tensor<2x4xf32>
+  %dq = hip.dequantize_linear(%ctx)
+      ins(%x, %in_s : tensor<2x4xui8>, tensor<2xf32>)
+      zero_point(%in_z : tensor<2xui8>)
+      outs(%e0 : tensor<2x4xf32>)
+      {axis = 0 : i64, block_size = 0 : i64} : tensor<2x4xf32>
+
+  %e1 = tensor.empty() : tensor<2x4xf32>
+  %s = hip.miopen.softmax(%ctx) ins(%dq : tensor<2x4xf32>)
+      outs(%e1 : tensor<2x4xf32>) -> tensor<2x4xf32>
+
+  %e2 = tensor.empty() : tensor<2x4xui8>
+  %q = hip.quantize_linear(%ctx)
+      ins(%s, %out_s : tensor<2x4xf32>, tensor<f32>)
+      zero_point(%out_z : tensor<ui8>)
+      outs(%e2 : tensor<2x4xui8>)
+      {axis = 1 : i64, block_size = 0 : i64, precision = 1 : i64,
+       saturate = 1 : i64} : tensor<2x4xui8>
+
+  return %q : tensor<2x4xui8>
+}

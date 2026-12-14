@@ -8,6 +8,7 @@
 
 #include "RuntimeAccess.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/IR/HipQdqIo.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "hip/datatype_abi.h"
 #include "hip/debug_log.h"
@@ -92,6 +93,9 @@ inline constexpr const char *kWrapHyperConnectionPostMixNorm =
 inline constexpr const char *kMiopenAdd = "hip_miopen_add";
 inline constexpr const char *kMiopenMul = "hip_miopen_mul";
 inline constexpr const char *kSoftmaxTyped = "hip_softmax_typed";
+// The softmax with quantized I/O: the arguments of hip_softmax_typed and
+// the four of appendQdqIoArgs.
+inline constexpr const char *kSoftmaxTypedQdq = "hip_softmax_typed_qdq";
 inline constexpr const char *kScaledMaskedSoftmax = "hip_scaled_masked_softmax";
 inline constexpr const char *kWrapTranspose = "wrap_transpose";
 inline constexpr const char *kWrapGather = "wrap_gather";
@@ -297,6 +301,28 @@ inline int64_t getHipdnnDataType(Type elemType) {
     return HIPDNN_EP_DATATYPE_FLOAT8E4M3FN;
   }
   return HIPDNN_EP_DATATYPE_UNSUPPORTED;
+}
+
+/// The trailing arguments every runtime entry with quantized I/O takes
+/// (`<entry>_qdq`): input scale (f32), input zero point (i64), output scale
+/// (f32), output zero point (i64). Appends their types and values for `io`,
+/// the qdq_* attributes of the op being lowered (HipQdqIo.h).
+inline void appendQdqIoArgs(const QdqIo &io, OpBuilder &builder, Location loc,
+                            SmallVectorImpl<Type> &paramTypes,
+                            SmallVectorImpl<Value> &args) {
+  Type f32Type = builder.getF32Type();
+  Type i64Type = builder.getI64Type();
+  auto scale = [&](float value) -> Value {
+    return LLVM::ConstantOp::create(builder, loc, f32Type,
+                                    builder.getF32FloatAttr(value));
+  };
+  auto zeroPoint = [&](int64_t value) -> Value {
+    return LLVM::ConstantOp::create(builder, loc, i64Type,
+                                    builder.getI64IntegerAttr(value));
+  };
+  paramTypes.append({f32Type, i64Type, f32Type, i64Type});
+  args.append({scale(io.inputScale), zeroPoint(io.inputZeroPoint),
+               scale(io.outputScale), zeroPoint(io.outputZeroPoint)});
 }
 
 // Tensor operation types (must match runtime enum).
