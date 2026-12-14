@@ -12,8 +12,8 @@ fail in GEMM (FastFlowLM#1367). This copies the hipBLASLt runtime libraries and 
 per-arch Tensile data from TheRock ROCm SDK distributions into the package. HIP,
 comgr and the rest of ROCm stay on the host.
 
-The runtime libraries are the same in the gfx115x distributions, so they are taken
-from the first --dist. Each --arch is taken from the first --dist that has its data.
+The runtime libraries are taken from the first --dist. Each --arch is taken from the
+first --dist that has its data, so one multiarch distribution can supply them all.
 """
 
 import argparse
