@@ -113,11 +113,11 @@ cp build/Linux/Release/libonnxruntime*.so* "$ORT_HOME/lib/"
 cd ..
 # Clone with full history: `git apply --3way` below needs the blob each PR was
 # prepared from, which lives at that PR's merge base.
-git clone --branch v0.17.0 https://github.com/microsoft/onnxruntime-genai.git
+git clone --branch v0.19.0 https://github.com/microsoft/onnxruntime-genai.git
 cd onnxruntime-genai
 git submodule update --init --recursive
 
-for pr in 2685 2691; do
+for pr in 2875; do
   curl -fsSL "https://github.com/microsoft/onnxruntime-genai/pull/${pr}.diff" \
     -o "/tmp/oga-${pr}.diff"
   git apply --whitespace=nowarn --3way --exclude='test/*' "/tmp/oga-${pr}.diff"
@@ -131,7 +131,7 @@ python3 build.py --config Release --ort_home "$ORT_HOME" --no_telemetry \
   --build_wheel --skip_tests --skip_examples --parallel
 ```
 
-The wheel lands under `build/Linux/Release/wheel/onnxruntime_genai-0.17.0-cp310-cp310-linux_x86_64.whl`.
+The wheel lands under `build/Linux/Release/wheel/onnxruntime_genai-0.19.0-cp310-cp310-linux_x86_64.whl`.
 
 **Install `model_benchmark`:**
 
@@ -177,12 +177,13 @@ to match OGA's auto-discovery convention. This happens only in Linux CI
 packaging, not in a local build. Do it manually if building locally:
 
 ($WORKSPACE is the workspace you used to natively build hip-ep itself
-(see "Native" above). It is the dir containing install/ and therock-dist/.)
+(see "Native" above). It is the dir containing install/ and build/. Use your
+own path for THEROCK_DIST if you passed `--therock_dist`.)
 
 ```bash
 export WORKSPACE=/path/to/your/hip-ep/workspace
 export ROOT="$WORKSPACE/install"
-export THEROCK_DIST="$WORKSPACE/therock-dist"
+export THEROCK_DIST="$WORKSPACE/build/hip-ep/_therock"
 export LD_LIBRARY_PATH="$ROOT/lib:$THEROCK_DIST/lib"
 export LIBRARY_PATH="$ROOT/lib:$THEROCK_DIST/lib"
 export PATH="$ROOT/bin:$PATH"
@@ -234,6 +235,32 @@ lives in the ONNX Runtime prefix and the ROCm libs in TheRock, so run with
 
 Skip to the [Open a container shell](#open-a-container-shell-and-set-root)
 section once `install/bin/` is populated.
+
+## LLVM packages used by Linux CI
+
+The ordinary Linux and RMT builds use the same X86+AMDGPU Release distribution
+for Ubuntu 24.04 x64. It includes the MLIR translation tools, `llc`, and `opt`. The package name includes the target set,
+pinned LLVM commit from `cmake/deps.txt`, and Git blob ID of
+`.github/llvm/build.sh`. Change that recipe when changing the package contents
+or toolchain configuration.
+
+On a miss, the build's **await** job names the package it needs. The default-branch
+**Linux LLVM publisher** reads that request and serializes publication by package
+name across PRs. It checks again for an existing artifact inside the concurrency
+group. Consumers download the same immutable Actions artifact by ID, including
+after a later hip-ep failure. Expired artifacts are rebuilt on demand. Cold
+consumers occupy a runner while waiting for publication.
+
+The publisher checks out the default branch and fetches source directly from
+ROCm/llvm-project. It accepts the reviewed pin, published upstream branch tips,
+and commits reachable from upstream amd-staging or rmt-core branches. PRs that
+change the recipe cache a private preview by package identity and full Git ref.
+Later builds of the same PR can restore it. Shared consumers accept only the
+default-branch publisher’s artifact. Linux and Windows compiler-object caches
+restore the current ref’s snapshot first, then the default branch’s baseline.
+Each build saves under its own ref. This also
+allows a PR introducing the publisher to test packaging before its workflow is
+available on the default branch.
 
 ## Use the prebuilt package (testers, no compile)
 
@@ -305,7 +332,7 @@ export ROOT="$WORKSPACE/install"            # built from source
 # the EP `.so` under `$ROOT/lib`. The EP `.so` is built with
 # `RPATH=$ORIGIN`, so LlvmIrJit's `dlopen` of the matching variant
 # resolves through the loader without needing it on `LD_LIBRARY_PATH`.
-export THEROCK_DIST="$WORKSPACE/therock-dist"
+export THEROCK_DIST="$WORKSPACE/build/hip-ep/_therock"
 export LD_LIBRARY_PATH="$ROOT/lib:$THEROCK_DIST/lib"
 export LIBRARY_PATH="$ROOT/lib:$THEROCK_DIST/lib"
 # clang/lld for the per-model DLL link (the prebuilt package ships it in
@@ -414,7 +441,7 @@ decode token generation). Prebuilt package includes it.
 
 The EP is selected by the model's `genai_config.json` `provider_options` and
 auto-discovered next to the OGA runtime lib -- do NOT pass `--ep_library`
-(upstream `model_benchmark` rejects it). With the upstream OGA (v0.17.0)
+(upstream `model_benchmark` rejects it). With the upstream OGA (v0.19.0)
 the EP is the AMD GPU umbrella (`provider_options [{ "AMDGPU": {"profile": "hip"} }]`);
 the prebuilt package bundles the umbrella libs.
 

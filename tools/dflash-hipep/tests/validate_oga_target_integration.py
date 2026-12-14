@@ -241,7 +241,9 @@ def main() -> None:
 
     print(
         "PASS: OGA token parity, hidden taps, four-token verification, "
-        f"stateless helpers, and {expected_mode} partial commit are correct."
+        f"stateless helpers, and {expected_mode} partial commit are correct. "
+        "Correction mismatches: "
+        f"{target.rollback_correction_mismatch_count}."
     )
 
 

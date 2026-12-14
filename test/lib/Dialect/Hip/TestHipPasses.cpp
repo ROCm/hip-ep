@@ -5,7 +5,7 @@
 
 #include "Dialect/Hip/TestHipPasses.h"
 
-#include "hip/Dialect/IR/HipDialect.h"
+#include "hip/Dialect/Hip/IR/HipDialect.h"
 
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/DialectRegistry.h"
@@ -22,6 +22,7 @@ class TestMalformedReifyOp final
                       mlir::OpTrait::VariadicResults,
                       mlir::ReifyRankedShapedTypeOpInterface::Trait> {
 public:
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(TestMalformedReifyOp)
   using Op::Op;
 
   static llvm::StringRef getOperationName() {

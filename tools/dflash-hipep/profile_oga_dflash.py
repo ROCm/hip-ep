@@ -47,6 +47,7 @@ from oga_target_native import (
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
+MODE_CHOICES = ("clean_oga", "adapter_baseline", "dflash")
 
 
 @dataclass
@@ -783,6 +784,17 @@ def _run_mode(
 
 
 def _mode_specs(args: argparse.Namespace) -> list[tuple[str, int]]:
+    if args.modes is not None:
+        modes = []
+        for mode in args.modes:
+            if mode == "dflash":
+                modes.extend(
+                    ("dflash", int(block_size)) for block_size in args.block_sizes
+                )
+            else:
+                modes.append((mode, 1))
+        return modes
+
     modes = []
     if not args.skip_clean_baseline:
         modes.append(("clean_oga", 1))
@@ -838,6 +850,17 @@ def _parse_args() -> argparse.Namespace:
         default=[2, 4, 8, 16],
     )
     parser.add_argument("--warmup-new-tokens", type=int, default=32)
+    parser.add_argument(
+        "--modes",
+        nargs="+",
+        choices=MODE_CHOICES,
+        default=None,
+        help=(
+            "Modes to run, in the specified order. Defaults to clean_oga, "
+            "adapter_baseline, then dflash. Cannot be combined with the "
+            "legacy --skip-*-baseline flags."
+        ),
+    )
     parser.add_argument("--skip-clean-baseline", action="store_true")
     parser.add_argument("--skip-adapter-baseline", action="store_true")
     parser.add_argument(
@@ -871,24 +894,31 @@ def _parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = _parse_args()
+    if args.modes is not None and (
+        args.skip_clean_baseline or args.skip_adapter_baseline
+    ):
+        raise SystemExit(
+            "--modes cannot be combined with --skip-clean-baseline or "
+            "--skip-adapter-baseline"
+        )
+    if args.modes is not None and len(set(args.modes)) != len(args.modes):
+        raise SystemExit("--modes values must not be repeated")
     if any(block_size < 2 for block_size in args.block_sizes):
         raise SystemExit("--block-sizes values must all be at least 2")
     if args.max_samples < 1 or args.max_new_tokens < 1:
         raise SystemExit("--max-samples and --max-new-tokens must be positive")
+    modes = _mode_specs(args)
     selected_sample_count = (
         len(args.sample_indices)
         if args.sample_indices is not None
         else args.max_samples
     )
     if (args.torch_trace is not None or args.roctx_ranges) and (
-        selected_sample_count != 1
-        or len(args.block_sizes) != 1
-        or not args.skip_clean_baseline
-        or not args.skip_adapter_baseline
+        selected_sample_count != 1 or len(modes) != 1 or modes[0][0] != "dflash"
     ):
         raise SystemExit(
-            "Trace collection requires one sample, one block size, and both "
-            "--skip-*-baseline flags to keep the trace bounded"
+            "Trace collection requires one sample and exactly one dflash mode "
+            "to keep the trace bounded"
         )
 
     ensure_runtime_environment(args.hipep_root, args.rocm_root)
@@ -912,7 +942,6 @@ def main() -> None:
         sample_indices=args.sample_indices,
         enable_thinking=args.enable_thinking,
     )
-    modes = _mode_specs(args)
     print(
         f"[profile] dataset={args.dataset} samples={len(samples)} "
         f"max_new_tokens={args.max_new_tokens} modes={modes}",
@@ -990,6 +1019,9 @@ def main() -> None:
             "dataset_indices": [sample["dataset_index"] for sample in samples],
             "max_new_tokens": args.max_new_tokens,
             "block_sizes": args.block_sizes,
+            "mode_specs": [
+                {"mode": mode, "block_size": block_size} for mode, block_size in modes
+            ],
             "warmup_new_tokens": args.warmup_new_tokens,
             "draft_device": args.draft_device,
             "providers": target.providers,

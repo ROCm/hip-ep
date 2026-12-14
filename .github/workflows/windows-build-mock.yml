@@ -41,19 +41,25 @@ jobs:
           fetch-depth: 0
           show-progress: false
 
-      - name: Restore llvm-install
-        uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
+      - name: Download llvm-install
+        uses: actions/download-artifact@v4
         with:
+          name: ${{ inputs.llvm_cache_key }}
           path: ${{ runner.workspace }}/llvm-install
-          key: ${{ inputs.llvm_cache_key }}
-          fail-on-cache-miss: true
 
       - name: Restore ort-install
+        id: restore-ort
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/ort-install
           key: ${{ inputs.ort_cache_key }}
-          fail-on-cache-miss: true
+
+      - name: Download ort-install
+        if: steps.restore-ort.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.ort_cache_key }}
+          path: ${{ runner.workspace }}/ort-install
 
       # -----------------------------------------------------------------------
       # llvm-lit.py requires the lit pip package at runtime. Pin Python to
@@ -81,9 +87,9 @@ jobs:
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-mock-${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-windows-mock-v2-${{ env.SCCACHE_KEY_DATE }}
           restore-keys: |
-            sccache-windows-mock-
+            sccache-windows-mock-v2-
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.9
@@ -120,9 +126,9 @@ jobs:
           ctest --test-dir "$BUILD" -C Release -R StaticPlugins --output-on-failure
 
       - name: Save sccache directory
-        if: always() && github.ref_name == 'main'
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
         continue-on-error: true
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-mock-${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-windows-mock-v2-${{ env.SCCACHE_KEY_DATE }}

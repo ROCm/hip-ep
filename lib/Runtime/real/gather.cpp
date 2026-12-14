@@ -25,8 +25,13 @@ int wrap_gather(RuntimeState *state, void *data, void *indices, void *output,
         return std::string(b);
       },
       state);
+  // Empty tensors intentionally have no backing allocation. A zero-element
+  // gather launches no work and must accept their null pointers.
+  if (output_num_elements == 0)
+    return 0;
+
   if (!state || !data || !indices || !output) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_gather: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_gather: null argument\n");
     return -1;
   }
 
@@ -65,10 +70,11 @@ int wrap_gather_from_file(RuntimeState *state, int64_t constant_index,
   if (!state || !output || axis != 0 ||
       data_num_elements != axis_size * inner_size ||
       output_num_elements != indices_num_elements * inner_size) {
-    fprintf(stderr,
-            "[REAL] wrap_gather_from_file: constant %lld does not match an "
-            "axis-0 gather of a disk-resident table\n",
-            (long long)constant_index);
+    fprintf(
+        stderr,
+        "error: [REAL] wrap_gather_from_file: constant %lld does not match an "
+        "axis-0 gather of a disk-resident table\n",
+        (long long)constant_index);
     return -1;
   }
   return hipdnn_ep_disk_constant_gather_rows(

@@ -19,20 +19,18 @@
 
 #include <cstdio>
 
+// The kernel only copies elements, so every element type reuses the integer
+// instantiation of the same width.
 static int expand_hipdnn_to_hip_dtype(int64_t hipdnn_type) {
-  switch (hipdnn_type) {
-  case HIPDNN_EP_DATATYPE_HALF:
-    return HIP_DTYPE_FLOAT16;
-  case HIPDNN_EP_DATATYPE_FLOAT:
-    return HIP_DTYPE_FLOAT32;
-  case HIPDNN_EP_DATATYPE_INT32:
-    return HIP_DTYPE_INT32;
-  case HIPDNN_EP_DATATYPE_INT64:
-    return HIP_DTYPE_INT64;
-  // Equal→Expand on embedding masks uses ui8; broadcast is bitwise-identical
-  // to i8 (no arithmetic), so reuse the int8 kernel instantiation.
-  case HIPDNN_EP_DATATYPE_UINT8:
+  switch (hipdnn_ep_datatype_size(hipdnn_type)) {
+  case 1:
     return HIP_DTYPE_INT8;
+  case 2:
+    return HIP_DTYPE_INT16;
+  case 4:
+    return HIP_DTYPE_INT32;
+  case 8:
+    return HIP_DTYPE_INT64;
   default:
     return -1;
   }
@@ -55,22 +53,23 @@ int wrap_expand(RuntimeState *state, void *input, void *shape, void *output,
   (void)shape;
 
   if (!state || !input || !output || !output_shape) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_expand: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_expand: null argument\n");
     return -1;
   }
   if (output_rank == 0) {
     return 0;
   }
   if (input_rank > 0 && !input_shape) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_expand: input_shape null with rank>0\n");
+    fprintf(stderr,
+            "error: [REAL] wrap_expand: input_shape null with rank>0\n");
     return -1;
   }
 
   int hip_dtype = expand_hipdnn_to_hip_dtype(data_type);
   if (hip_dtype < 0) {
     fprintf(stderr,
-            "[REAL] wrap_expand: unsupported data_type=%s(%lld) "
-            "(supported: f16, f32, i32, i64)\n",
+            "error: [REAL] wrap_expand: unsupported data_type=%s(%lld) "
+            "(supported element sizes: 1, 2, 4, 8 bytes)\n",
             hipdnn_ep_datatype_name(data_type), (long long)data_type);
     return -1;
   }

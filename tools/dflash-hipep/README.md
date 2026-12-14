@@ -27,16 +27,15 @@ correctness and performance comparisons.
 
 ### Default: reproduce the packaged runtime bundle
 
-Use this path for the DFlash setup. It reproduces the same combined
-runtime layout used by the validated runs. It builds into a new
-directory and does not overwrite an existing HIP EP install, Conda environment,
-or model directory.
+Use this path for the DFlash setup. It reproduces the combined runtime layout
+used by the validated runs without overwriting an existing HIP EP install,
+Conda environment, or model directory. `RUNTIME_ROOT` must be a new path:
+never reuse a populated runtime root for this flow.
 
 Set the paths once:
 
 ```bash
-export RUNTIME_ROOT="$PWD/dflash_runtime_gfx1151"
-export ROCM_ROOT=/opt/rocm/core-7.11
+export RUNTIME_ROOT="$PWD/dflash_runtime_gfx1151_stage3"
 export CONDA_ENV=dflash_hipep_state_window_repro
 export CONDA="$(type -P conda)"
 test -n "$CONDA" || {
@@ -44,12 +43,17 @@ test -n "$CONDA" || {
   exit 1
 }
 export HIP_EP_REPO_ROOT="$PWD"
+test ! -e "$RUNTIME_ROOT" || {
+  echo "RUNTIME_ROOT already exists; choose a fresh path instead of reusing it." >&2
+  exit 1
+}
 mkdir -p "$RUNTIME_ROOT"
 ```
 
 ### 1. Build the shared ONNX Runtime dependency
 
-Build ONNX Runtime 1.31 first. Both HIP EP and OGA will use this exact ORT installation; keeping one ORT version prevents library mismatches:
+Build ONNX Runtime v1.31.0 first. Both HIP EP and OGA use this exact
+installation; keeping one ORT version prevents library mismatches:
 
 ```bash
 git clone --branch v1.31.0 --depth 1 --recurse-submodules \
@@ -91,16 +95,25 @@ test -n "$ORT_WHEEL"
 cp "$ORT_WHEEL" "$RUNTIME_ROOT/ort-install/wheels/"
 ```
 
-Now build HIP EP from the windowed-state revision. The
-`--cmake_prefix_path` option below tells HIP EP to link against the exact ORT
-installation created in the previous step:
+### 2. Build HIP EP from the reconciliation commit
+
+Now build HIP EP from the eventual published provider reconciliation commit.
+Set `HIP_EP_STATE_WINDOW_REF` to that immutable commit SHA after it lands on
+current HIP EP `main`. The placeholder is deliberately not a branch name and
+must not be replaced with the stale November state-window branch.
 
 ```bash
+export HIP_EP_STATE_WINDOW_REF=SET_TO_PUBLISHED_HIP_EP_STATE_WINDOW_SHA
+test "$HIP_EP_STATE_WINDOW_REF" != SET_TO_PUBLISHED_HIP_EP_STATE_WINDOW_SHA || {
+  echo "Set HIP_EP_STATE_WINDOW_REF to the published provider reconciliation SHA." >&2
+  exit 1
+}
+
 git clone https://github.com/ROCm/hip-ep.git "$RUNTIME_ROOT/hip-ep"
 cd "$RUNTIME_ROOT/hip-ep"
-git fetch https://github.com/devledas/hip-ep.git \
-  devledas/state-window-hybrid-ops
-git checkout FETCH_HEAD
+git fetch origin "$HIP_EP_STATE_WINDOW_REF"
+git checkout --detach "$HIP_EP_STATE_WINDOW_REF"
+test "$(git rev-parse HEAD)" = "$HIP_EP_STATE_WINDOW_REF"
 
 "$CONDA" run -n "$CONDA_ENV" --no-capture-output python3 build.py \
   --config Release \
@@ -108,64 +121,71 @@ git checkout FETCH_HEAD
   --install_dir "$RUNTIME_ROOT/hip-install" \
   --cmake_generator Ninja \
   --cmake_prefix_path "$RUNTIME_ROOT/ort-install" \
-  --therock_dist "$ROCM_ROOT" \
   --hip_arch gfx1151 \
   --skip_submodule_sync \
   --skip_tests \
   -j 8
 ```
 
-Build OGA 0.17 against the same ORT install. Apply the OGA patch set required
-by the matching OGA source revision; do not mix OGA builds against a different
-ORT version:
+This follows current HIP EP `main`: `build.py` and `cmake/deps.cmake`
+auto-resolve the pinned TheRock SDK into the build tree. If a reviewed local
+TheRock distribution is intentionally reused, pass its root with
+`--therock_dist`; do not assume a system `/opt/rocm` layout.
+
+The DFlash scripts must load the same ROCm libraries that HIP EP was built
+against. Point `ROCM_ROOT` at that SDK; otherwise the scripts fall back to
+`/opt/rocm`:
 
 ```bash
-git clone --branch v0.17.0 --recurse-submodules \
+export ROCM_ROOT="$RUNTIME_ROOT/build-hip-ep/_therock"
+test -d "$ROCM_ROOT/lib" || {
+  echo "TheRock SDK not found at $ROCM_ROOT" >&2
+  exit 1
+}
+```
+
+If you passed `--therock_dist`, set `ROCM_ROOT` to that directory instead.
+
+### 3. Build the pinned OGA source
+
+Build OGA v0.19.0 and apply the single immutable PR2875 commit
+`6c48e5af6f2010b0c8f0783d08102e6aa5018cd9` on top, matching current HIP EP
+CI. Do not check out the PR head directly: it is based on post-0.19 `main` and
+produces an unrelated `0.20.0-dev` runtime.
+
+```bash
+export OGA_PR2875_REF=6c48e5af6f2010b0c8f0783d08102e6aa5018cd9
+git clone --branch v0.19.0 \
   https://github.com/microsoft/onnxruntime-genai.git \
   "$RUNTIME_ROOT/onnxruntime-genai"
 cd "$RUNTIME_ROOT/onnxruntime-genai"
+test "$(git rev-parse HEAD)" = d01b2441a72d4e3223415b9b08474c6e65fbc028
+
+# Fetch the immutable PR commit and materialize its one-commit patch. This
+# avoids the moving pull/2875.diff URL while retaining the v0.19 source tree.
+git fetch --depth 2 origin "pull/2875/head"
+test "$(git rev-parse FETCH_HEAD)" = "$OGA_PR2875_REF"
+git show --format= --binary "$OGA_PR2875_REF" -- \
+  ':(exclude)test/*' ':(exclude).github/*' \
+  > "$RUNTIME_ROOT/oga-pr2875-pinned.diff"
+git apply --whitespace=nowarn --3way \
+  "$RUNTIME_ROOT/oga-pr2875-pinned.diff"
+git submodule update --init --recursive
 ```
 
-The four diffs below are upstream OGA pull requests. The v0.17.0 tag does not
-contain all of the AMDGPU continuous-decoding, multimodal state forwarding, and
-windowed-state APIs required by this integration. The diffs add those OGA-side
-changes; they do not modify HIP EP or the DFlash controller. They are downloaded
-into `/tmp` only as temporary patch files:
+Apply only the three reconciled patches. Core crop, multimodal forwarding,
+recurrent-window, snapshot, and rewind support are already present at the
+pinned OGA commit:
 
 ```bash
 cd "$RUNTIME_ROOT/onnxruntime-genai"
-test -z "$(git status --porcelain)" || {
-  echo "OGA source is not clean; move it aside and create a fresh v0.17.0 checkout before applying these diffs." >&2
-  exit 1
-}
-
-for pr in 2685 2691 2705 2712; do
-  curl -fsSL "https://github.com/microsoft/onnxruntime-genai/pull/${pr}.diff" \
-    -o "/tmp/oga-pr-${pr}.diff"
-  git apply --whitespace=nowarn --3way \
-    --exclude='test/*' --exclude='.github/*' \
-    "/tmp/oga-pr-${pr}.diff"
-done
-```
-
-```bash
-cd "$RUNTIME_ROOT/onnxruntime-genai"
-
-# Add the HIP EP repository's Python binding for windowed-state crop.
 git apply --whitespace=nowarn \
-  "$HIP_EP_REPO_ROOT/tools/dflash-hipep/patches/oga-v0.17-window-crop-python-multimodal.patch"
-
-# Connect OGA's AMDGPU device interface to the HIP EP batched state-slot-copy
-# API so each partial commit uses one ordered GPU kernel.
+  "$HIP_EP_REPO_ROOT/tools/dflash-hipep/patches/oga-v0.19-crop-python-binding.patch"
 git apply --whitespace=nowarn \
-  "$HIP_EP_REPO_ROOT/tools/dflash-hipep/patches/oga-v0.17-amdgpu-batched-state-slot-copy.patch"
-
-# Forward OGA snapshot/rewind through the multimodal decoder so recurrent
-# state is included in the legacy rewind/replay path.
+  "$HIP_EP_REPO_ROOT/tools/dflash-hipep/patches/oga-v0.19-amdgpu-batched-state-slot-copy.patch"
 git apply --whitespace=nowarn \
-  "$HIP_EP_REPO_ROOT/tools/dflash-hipep/patches/oga-main-5c19002-amdgpu-multimodal-snapshot.patch"
+  "$HIP_EP_REPO_ROOT/tools/dflash-hipep/patches/oga-v0.19-amdgpu-dynamic-embedding-output.patch"
 
-rm -rf "$RUNTIME_ROOT/oga-ort-home"
 mkdir -p "$RUNTIME_ROOT/oga-ort-home/include" "$RUNTIME_ROOT/oga-ort-home/lib"
 cp -r "$RUNTIME_ROOT/ort-install/include/onnxruntime/." \
   "$RUNTIME_ROOT/oga-ort-home/include/"
@@ -196,7 +216,7 @@ file packaging only; no additional compilation happens here:
 
 ```bash
 export HIPEP_ROOT="$RUNTIME_ROOT/linux-gpu-test-package"
-rm -rf "$HIPEP_ROOT"
+test ! -e "$HIPEP_ROOT"
 mkdir -p "$HIPEP_ROOT"
 cp -a "$RUNTIME_ROOT/hip-install"/. "$HIPEP_ROOT"/
 mkdir -p "$HIPEP_ROOT/bin" "$HIPEP_ROOT/lib" "$HIPEP_ROOT/etc" "$HIPEP_ROOT/wheels"
@@ -283,7 +303,7 @@ implementation.
 
 To produce the original windowed OGA source package from the non-windowed
 Qwen3.6-27B export, follow
-`[OGA_WINDOWED_STATE_EXPORT.md](OGA_WINDOWED_STATE_EXPORT.md)`.
+[OGA_WINDOWED_STATE_EXPORT.md](OGA_WINDOWED_STATE_EXPORT.md).
 
 The first DFlash-specific step is to derive an OGA target model that exposes the hidden-state taps and full-block logits needed by the Python DFlash loop. The
 source OGA model is left unchanged.
@@ -291,8 +311,13 @@ source OGA model is left unchanged.
 ```bash
 export SOURCE_MODEL=/absolute/path/to/Qwen3.6-27B_gpuep_1.0_gpu_128
 export WINDOWED_SOURCE_MODEL=/absolute/path/to/Qwen3.6-27B_gpuep_1.0_gpu_128_state_window8_hipep
+export DERIVED_MODEL_ROOT="$RUNTIME_ROOT/derived-models"
+export DENSE_TARGET="$DERIVED_MODEL_ROOT/Qwen3.6-27B-hidden"
+export WINDOWED_TARGET="$DERIVED_MODEL_ROOT/Qwen3.6-27B-hidden-windowed"
 
 : "${HIPEP_ROOT:?Set HIPEP_ROOT to the packaged HIP EP distribution}"
+: "${RUNTIME_ROOT:?Set RUNTIME_ROOT to the fresh refresh workspace}"
+: "${ROCM_ROOT:?Set ROCM_ROOT to the TheRock SDK used by the HIP EP build}"
 require_path() {
   test -e "$1" || {
     echo "Missing required path: $1" >&2
@@ -300,18 +325,22 @@ require_path() {
   }
 }
 require_path "$HIPEP_ROOT" &&
+require_path "$ROCM_ROOT/lib" &&
 require_path "$SOURCE_MODEL/text.onnx" &&
 require_path "$SOURCE_MODEL/genai_config.json" &&
 require_path "$WINDOWED_SOURCE_MODEL/text.onnx" &&
 require_path "$WINDOWED_SOURCE_MODEL/genai_config.json" &&
-echo "Model and HIP EP paths: PASS"
+echo "Model, HIP EP, and ROCm paths: PASS"
 unset -f require_path
+test ! -e "$DENSE_TARGET" && test ! -e "$WINDOWED_TARGET" || {
+  echo "Refusing to overwrite an existing derived target." >&2
+  exit 1
+}
 
 python tools/dflash-hipep/build_onnx_target.py \
   --source "$SOURCE_MODEL" \
-  --output tools/dflash-hipep/models/Qwen3.6-27B-hidden \
-  --target-layer-spec z-lab/Qwen3.6-27B-DFlash \
-  --force
+  --output "$DENSE_TARGET" \
+  --target-layer-spec z-lab/Qwen3.6-27B-DFlash
 
 ```
 
@@ -322,9 +351,8 @@ export; do not reuse the non-windowed derived directory:
 ```bash
 python tools/dflash-hipep/build_onnx_target.py \
   --source "$WINDOWED_SOURCE_MODEL" \
-  --output tools/dflash-hipep/models/Qwen3.6-27B-hidden-windowed \
-  --target-layer-spec z-lab/Qwen3.6-27B-DFlash \
-  --force
+  --output "$WINDOWED_TARGET" \
+  --target-layer-spec z-lab/Qwen3.6-27B-DFlash
 ```
 
 ### Test the Modified OGA Model
@@ -340,7 +368,7 @@ windowed crop/no-replay path without loading the full model.
 
 ```bash
 python tools/dflash-hipep/tests/probe_oga_native_snapshot_restore.py \
-  --model tools/dflash-hipep/models/Qwen3.6-27B-hidden \
+  --model "$DENSE_TARGET" \
   --hipep-root "$HIPEP_ROOT"
 ```
 
@@ -351,7 +379,7 @@ acceptance.
 
 ```bash
 python tools/dflash-hipep/tests/validate_oga_target_integration.py \
-  --model tools/dflash-hipep/models/Qwen3.6-27B-hidden-windowed \
+  --model "$WINDOWED_TARGET" \
   --hipep-root "$HIPEP_ROOT" \
   --expect-mode window-crop
 ```
@@ -360,7 +388,7 @@ Run the integration check for the ordinary non-windowed target as well. This mus
 
 ```bash
 python tools/dflash-hipep/tests/validate_oga_target_integration.py \
-  --model tools/dflash-hipep/models/Qwen3.6-27B-hidden \
+  --model "$DENSE_TARGET" \
   --hipep-root "$HIPEP_ROOT" \
   --expect-mode rewind-replay
 ```
@@ -370,7 +398,7 @@ all exposed recurrent and convolution state tensors:
 
 ```bash
 python tools/dflash-hipep/tests/probe_oga_window_crop_slots.py \
-  --model tools/dflash-hipep/models/Qwen3.6-27B-hidden-windowed \
+  --model "$WINDOWED_TARGET" \
   --hipep-root "$HIPEP_ROOT"
 ```
 
@@ -387,11 +415,15 @@ bit-for-bit.
 We compare vanilla OGA target-only throughput (vanilla decoding), adapter block-size-1 throughput, and DFlash at the requested block sizes. It also saves a JSON summary with wall-time breakdowns, acceptance statistics, token parity, and boxed-answer parity. This is wall profiling from Python timers, not a `rocprof` trace.
 
 ```bash
-RESULTS=tools/dflash-hipep/results/patched_oga_27b_gsm8k_20x512
+RESULTS="$RUNTIME_ROOT/results/patched_oga_27b_gsm8k_20x512"
+test ! -e "$RESULTS" || {
+  echo "Refusing to overwrite existing results: $RESULTS" >&2
+  exit 1
+}
 mkdir -p "$RESULTS"
 
 python tools/dflash-hipep/profile_oga_dflash.py \
-  --target tools/dflash-hipep/models/Qwen3.6-27B-hidden \
+  --target "$DENSE_TARGET" \
   --draft-model z-lab/Qwen3.6-27B-DFlash \
   --tokenizer "$SOURCE_MODEL" \
   --max-samples 20 \
@@ -403,7 +435,7 @@ python tools/dflash-hipep/profile_oga_dflash.py \
   2>&1 | tee "$RESULTS/profile_27b_gsm8k_20x512_b4_b5_b7_b16.log"
 ```
 
-Results that show using unwindowed path, bs7 has highest relative speedup. We then use bs7 for analyzing further improvement from windowed path down below.
+Results that show using unwindowed path, bs7 has highest relative speedup. We then use bs7 for analyzing further improvement from windowed path down below. This block-size sweep is from the original November 2026 run and was not re-measured on the refreshed stack.
 
 
 | **Block size** | **Speedup vs clean OGA** | **Dflash boxed answer vs bs1 boxed answer** |
@@ -419,36 +451,39 @@ no-replay path and the original non-windowed rewind/replay path. Use separate
 output directories so the results cannot be mixed:
 
 ```bash
-for mode in windowed unwindowed; do
-  mkdir -p "tools/dflash-hipep/results/qwen36_27b_gsm8k_100_${mode}"
-done
+export FINAL_RESULTS="$RUNTIME_ROOT/results/qwen36_27b_gsm8k_100"
+test ! -e "$FINAL_RESULTS" || {
+  echo "Refusing to overwrite existing results: $FINAL_RESULTS" >&2
+  exit 1
+}
+mkdir -p "$FINAL_RESULTS/windowed" "$FINAL_RESULTS/unwindowed"
 
 python tools/dflash-hipep/profile_oga_dflash.py \
-  --target tools/dflash-hipep/models/Qwen3.6-27B-hidden-windowed \
+  --target "$WINDOWED_TARGET" \
   --draft-model z-lab/Qwen3.6-27B-DFlash \
   --tokenizer "$SOURCE_MODEL" \
   --max-samples 100 --max-new-tokens 512 --block-sizes 7 \
-  --output tools/dflash-hipep/results/qwen36_27b_gsm8k_100_windowed/profile.json \
+  --output "$FINAL_RESULTS/windowed/profile.json" \
   --hipep-root "$HIPEP_ROOT" \
   --draft-device cpu
 
 python tools/dflash-hipep/profile_oga_dflash.py \
-  --target tools/dflash-hipep/models/Qwen3.6-27B-hidden \
+  --target "$DENSE_TARGET" \
   --draft-model z-lab/Qwen3.6-27B-DFlash \
   --tokenizer "$SOURCE_MODEL" \
   --max-samples 100 --max-new-tokens 512 --block-sizes 7 \
-  --output tools/dflash-hipep/results/qwen36_27b_gsm8k_100_unwindowed/profile.json \
+  --output "$FINAL_RESULTS/unwindowed/profile.json" \
   --hipep-root "$HIPEP_ROOT" \
   --draft-device cpu
 
 python tools/dflash-hipep/gsm8k_eval.py \
-  --results-file tools/dflash-hipep/results/qwen36_27b_gsm8k_100_windowed/profile.json \
-  --output-file tools/dflash-hipep/results/qwen36_27b_gsm8k_100_windowed/accuracy.json \
+  --results-file "$FINAL_RESULTS/windowed/profile.json" \
+  --output-file "$FINAL_RESULTS/windowed/accuracy.json" \
   --block-size 7
 
 python tools/dflash-hipep/gsm8k_eval.py \
-  --results-file tools/dflash-hipep/results/qwen36_27b_gsm8k_100_unwindowed/profile.json \
-  --output-file tools/dflash-hipep/results/qwen36_27b_gsm8k_100_unwindowed/accuracy.json \
+  --results-file "$FINAL_RESULTS/unwindowed/profile.json" \
+  --output-file "$FINAL_RESULTS/unwindowed/accuracy.json" \
   --block-size 7
 ```
 
@@ -459,9 +494,18 @@ These should be the results seen:
 
 | **Metric**                     | **Windowed crop/no-replay** | **Non-windowed replay** |
 | ------------------------------ | --------------------------- | ----------------------- |
-| Clean OGA                      | 12.28 tok/s                 | 13.23 tok/s             |
-| DFlash B7                      | 31.40 tok/s                 | 26.30 tok/s             |
-| Speedup vs clean               | 2.56×                       | 1.99×                   |
-| Adapter ground-truth GSM8K     | 78/100                      | 76/100                  |
-| DFlash ground-truth GSM8K      | 75/100                      | 79/100                  |
-| DFlash vs adapter boxed parity | 80/80                       | 81/81                   |
+| Clean OGA                      | 12.83 tok/s                 | 13.75 tok/s             |
+| DFlash B7                      | 32.75 tok/s                 | 26.96 tok/s             |
+| Speedup vs clean               | 2.55×                       | 1.96×                   |
+| Adapter ground-truth GSM8K     | 77/100                      | 77/100                  |
+| DFlash ground-truth GSM8K      | 77/100                      | 76/100                  |
+| DFlash vs adapter boxed parity | 82/82                       | 81/81                   |
+
+These numbers were measured once per mode on gfx1151, with each mode in its
+own process and the machine cooled to 45°C or below before each run. Running
+all three modes back to back in one process, as the commands above do, can
+thermally throttle the later modes. To reproduce these numbers, run each mode
+separately with `--modes clean_oga`, `--modes adapter_baseline`, or
+`--modes dflash`, and let the machine cool between runs. The original
+November 2026 measurement on the previous runtime stack was 2.56× windowed and
+1.99× non-windowed.

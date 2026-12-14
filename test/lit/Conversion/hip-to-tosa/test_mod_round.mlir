@@ -4,10 +4,10 @@
 // ============================================================================
 // TEST PURPOSE:
 // Verify that hip.round and hip.mod, the lowerings of ONNX Round and ONNX Mod,
-// become TOSA inside a rock.kernel function. Both are already in FuseROCMlir's
-// pointwise list, so either one sitting behind a matmul is outlined into the
-// kernel whether or not this pass can lower it; left unconverted it reaches
-// rocMLIR as a hip op that rocMLIR cannot compile.
+// become TOSA inside a rock.kernel function. Both are already in the rocMLIR
+// fusion's pointwise list, so either one sitting behind a matmul is outlined
+// into the kernel whether or not this pass can lower it; left unconverted it
+// reaches rocMLIR as a hip op that rocMLIR cannot compile.
 //
 // TOSA has an op for neither, so each is spelled out. Both expansions are
 // exact -- nothing here approximates.
@@ -44,7 +44,7 @@
 // - Signless i32 and i64, the only widths tosa.intdiv accepts, both convert
 // - A lower-rank divisor is reshaped with leading 1s first, since TOSA
 //   broadcasts size-1 dimensions only once both operands carry the result rank
-// - Each op converts behind a matmul anchor, the shape hip-fuse-rocmlir makes
+// - Each op converts behind a matmul anchor, the shape the rocMLIR fusion makes
 // - Float mod is rejected with the reason named: fmod needs the exact truncated
 //   quotient, which a reciprocal and a multiply cannot supply
 // - Integer widths tosa.intdiv cannot take are rejected with the type named
@@ -71,8 +71,8 @@
 // runtime. The two agree wherever the branch is taken, since it is taken only
 // on a non-zero fraction.
 // CHECK-LABEL: func.func @round_f32
-// CHECK-DAG: %[[HALF:.*]] = "tosa.const"() <{values = dense<5.000000e-01> : tensor<4xf32>}>
-// CHECK-DAG: %[[TWO:.*]] = "tosa.const"() <{values = dense<2.000000e+00> : tensor<4xf32>}>
+// CHECK-DAG: %[[HALF:.*]] = tosa.const values(dense<5.000000e-01> : tensor<4xf32>)
+// CHECK-DAG: %[[TWO:.*]] = tosa.const values(dense<2.000000e+00> : tensor<4xf32>)
 // CHECK: %[[F:.*]] = tosa.floor %arg1
 // CHECK: %[[D:.*]] = tosa.sub %arg1, %[[F]]
 // CHECK: %[[ABOVE:.*]] = tosa.greater %[[D]], %[[HALF]]
@@ -97,6 +97,23 @@ func.func @round_f32(%ctx: !hip.context, %x: tensor<4xf32>,
   %r = hip.round(%ctx) ins(%x : tensor<4xf32>)
                        outs(%init : tensor<4xf32>) : tensor<4xf32>
   return %r : tensor<4xf32>
+}
+
+// -----
+
+// A one-element vector into a scalar is reshaped, then the same expansion
+// runs at the result type.
+// CHECK-LABEL: func.func @round_unit_to_scalar
+// CHECK: %[[X:.*]] = tosa.reshape %arg1
+// CHECK: tosa.floor %[[X]]
+// CHECK: tosa.select
+// CHECK-NOT: hip.round
+func.func @round_unit_to_scalar(%ctx: !hip.context, %x: tensor<1xf32>,
+                                %init: tensor<f32>) -> tensor<f32>
+    attributes {rock.kernel} {
+  %r = hip.round(%ctx) ins(%x : tensor<1xf32>)
+                       outs(%init : tensor<f32>) : tensor<f32>
+  return %r : tensor<f32>
 }
 
 // -----
@@ -132,18 +149,18 @@ func.func @round_f16(%ctx: !hip.context, %x: tensor<2x8xf16>,
 // Every remainder by -1 is zero under both fmod rules and dividing by 1 gives
 // exactly that, so the substitution costs nothing but the overflow.
 // CHECK-LABEL: func.func @mod_i32
-// CHECK-DAG: %[[MONE:.*]] = "tosa.const"() <{values = dense<-1> : tensor<4xi32>}>
-// CHECK-DAG: %[[ONE:.*]] = "tosa.const"() <{values = dense<1> : tensor<4xi32>}>
+// CHECK-DAG: %[[MONE:.*]] = tosa.const values(dense<-1> : tensor<4xi32>)
+// CHECK-DAG: %[[ONE:.*]] = tosa.const values(dense<1> : tensor<4xi32>)
 // CHECK: %[[ISMONE:.*]] = tosa.equal %arg2, %[[MONE]]
 // CHECK: %[[DIV:.*]] = tosa.select %[[ISMONE]], %[[ONE]], %arg2
 // CHECK: %[[Q:.*]] = tosa.intdiv %arg1, %[[DIV]]
 // CHECK: %[[P:.*]] = tosa.mul %[[Q]], %[[DIV]]
 // CHECK: %[[R:.*]] = tosa.sub %arg1, %[[P]]
-// CHECK: %[[ZERO:.*]] = "tosa.const"() <{values = dense<0> : tensor<4xi32>}>
+// CHECK: %[[ZERO:.*]] = tosa.const values(dense<0> : tensor<4xi32>)
 // CHECK: %[[BNEG:.*]] = tosa.greater %[[ZERO]], %arg2
 // CHECK: %[[RNEG:.*]] = tosa.greater %[[ZERO]], %[[R]]
 // CHECK: %[[DIFF:.*]] = tosa.bitwise_xor %[[RNEG]], %[[BNEG]]
-// CHECK: %[[TRUE:.*]] = "tosa.const"() <{values = dense<true> : tensor<4xi1>}>
+// CHECK: %[[TRUE:.*]] = tosa.const values(dense<true> : tensor<4xi1>)
 // CHECK: %[[ISZERO:.*]] = tosa.equal %[[R]], %[[ZERO]]
 // CHECK: %[[NONZERO:.*]] = tosa.bitwise_xor %[[ISZERO]], %[[TRUE]]
 // CHECK: %[[ADJ:.*]] = tosa.bitwise_and %[[DIFF]], %[[NONZERO]]
@@ -214,7 +231,7 @@ func.func @mod_i64(%ctx: !hip.context, %a: tensor<4xi64>, %b: tensor<4xi64>,
 // A rank-0 divisor is reshaped to the result's rank first, the same way the
 // binary siblings do it, and every op in the expansion then broadcasts it.
 // CHECK-LABEL: func.func @mod_rank_extending
-// CHECK: %[[SHAPE:.*]] = tosa.const_shape {values = dense<1> : tensor<2xindex>}
+// CHECK: %[[SHAPE:.*]] = tosa.const_shape values(dense<1> : tensor<2xindex>)
 // CHECK: %[[B:.*]] = tosa.reshape %arg2, %[[SHAPE]] : (tensor<i32>, !tosa.shape<2>) -> tensor<1x1xi32>
 // CHECK: %[[DIV:.*]] = tosa.select %{{.*}}, %{{.*}}, %[[B]] : (tensor<4x8xi1>, tensor<4x8xi32>, tensor<1x1xi32>) -> tensor<4x8xi32>
 // CHECK: tosa.intdiv %arg1, %[[DIV]] : (tensor<4x8xi32>, tensor<4x8xi32>) -> tensor<4x8xi32>
@@ -230,10 +247,10 @@ func.func @mod_rank_extending(%ctx: !hip.context, %a: tensor<4x8xi32>,
 // -----
 
 //===----------------------------------------------------------------------===//
-// Behind an anchor, in the shape hip-fuse-rocmlir produces.
+// Behind an anchor, in the shape the rocMLIR fusion produces.
 //===----------------------------------------------------------------------===//
 
-// The reason for converting these at all. Both ops are in FuseROCMlir's
+// The reason for converting these at all. Both ops are in the rocMLIR fusion's
 // pointwise list, so a round after a matmul is outlined into the kernel whether
 // or not it can be lowered; left unconverted it reaches rocMLIR as a hip op fed
 // by a ub.poison context, neither of which rocMLIR knows.
@@ -320,6 +337,19 @@ func.func @round_int(%ctx: !hip.context, %x: tensor<4xi32>,
   %r = hip.round(%ctx) ins(%x : tensor<4xi32>)
                        outs(%init : tensor<4xi32>) : tensor<4xi32>
   return %r : tensor<4xi32>
+}
+
+// -----
+
+// A length-4 vector is not a scalar. The input stays a different type from
+// the result, so the expansion is not built.
+func.func @round_nonunit_to_scalar(%ctx: !hip.context, %x: tensor<4xf32>,
+                                   %init: tensor<f32>) -> tensor<f32>
+    attributes {rock.kernel} {
+  // expected-error @+1 {{failed to legalize operation 'hip.round'}}
+  %r = hip.round(%ctx) ins(%x : tensor<4xf32>)
+                       outs(%init : tensor<f32>) : tensor<f32>
+  return %r : tensor<f32>
 }
 
 // -----

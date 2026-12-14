@@ -166,7 +166,7 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
     # Build include flags
     # NOTE: -I and path are separate list items to handle paths with spaces
     # (e.g., "C:/Program Files/..."). Clang supports "-I" "<path>" as two args.
-    set(COMPILE_FLAGS "")
+    set(COMPILE_FLAGS "-DHIP_EP_TURBOQUANT_ENABLED=${HIP_EP_TURBOQUANT_ENABLED}")
     if(HIP_EP_RING_ENABLED)
         list(APPEND COMPILE_FLAGS "-DHIP_EP_RING_ENABLED=${HIP_EP_RING_ENABLED}")
     endif()
@@ -239,6 +239,8 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
             ${CMAKE_CURRENT_SOURCE_DIR}/real/cache_utils.h
             ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/gqa/gqa_autotune.h
             ${CMAKE_CURRENT_SOURCE_DIR}/real/zp_unpack_cache.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/real/kquant_contract.h
+            ${CMAKE_SOURCE_DIR}/include/hip/kquant_abi.h
             ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/include/hip_custom_kernels.h)
     else()
         list(APPEND COMPILE_FLAGS "-I" "${CMAKE_CURRENT_SOURCE_DIR}/mock")
@@ -323,6 +325,7 @@ if(NOT BUILD_MOCK_RUNTIME)
     compile_to_bitcode(real/skip_simplified_layer_norm.cpp runtime_skip_simplified_layer_norm.bc)
     compile_to_bitcode(real/rotary_embedding.cpp runtime_rotary_embedding.bc)
     compile_to_bitcode(real/gqa.cpp runtime_gqa.bc)
+    compile_to_bitcode(real/paged_attention.cpp runtime_paged_attention.bc)
     compile_to_bitcode(real/cast.cpp runtime_cast.bc)
     compile_to_bitcode(real/range.cpp runtime_range.bc)
     compile_to_bitcode(real/gather.cpp runtime_gather.bc)
@@ -386,14 +389,17 @@ if(NOT BUILD_MOCK_RUNTIME)
     compile_to_bitcode(real/mod.cpp runtime_mod.bc)
     compile_to_bitcode(real/slice.cpp runtime_slice.bc)
     compile_to_bitcode(real/scatter_nd.cpp runtime_scatter_nd.bc)
+    compile_to_bitcode(real/tensor_scatter.cpp runtime_tensor_scatter.bc)
     compile_to_bitcode(real/multi_head_attention.cpp runtime_multi_head_attention.bc)
     compile_to_bitcode(real/nonzero.cpp runtime_nonzero.bc)
+    compile_to_bitcode(real/non_max_suppression.cpp runtime_non_max_suppression.bc)
     compile_to_bitcode(real/size.cpp runtime_size.bc)
     compile_to_bitcode(real/pool.cpp runtime_pool.bc)
     compile_to_bitcode(real/conv.cpp runtime_conv.bc)
     compile_to_bitcode(real/conv_transpose.cpp runtime_conv_transpose.bc)
     compile_to_bitcode(real/resize.cpp runtime_resize.bc)
     compile_to_bitcode(real/grid_sample.cpp runtime_grid_sample.bc)
+    compile_to_bitcode(real/roi_align.cpp runtime_roi_align.bc)
     compile_to_bitcode(real/global_pool.cpp runtime_global_pool.bc)
     compile_to_bitcode(real/qelementwise.cpp runtime_qelementwise.bc)
     compile_to_bitcode(real/qmatmul.cpp runtime_qmatmul.bc)
@@ -432,6 +438,7 @@ if(NOT BUILD_MOCK_RUNTIME)
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_skip_simplified_layer_norm.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_rotary_embedding.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_gqa.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_paged_attention.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_cast.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_range.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_gather.bc
@@ -491,14 +498,17 @@ if(NOT BUILD_MOCK_RUNTIME)
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_mod.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_slice.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_scatter_nd.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_tensor_scatter.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_multi_head_attention.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_nonzero.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_non_max_suppression.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_size.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_pool.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_conv.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_conv_transpose.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_resize.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_grid_sample.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_roi_align.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_global_pool.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_gather_block_quantized.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_qdq.bc
@@ -511,6 +521,14 @@ if(NOT BUILD_MOCK_RUNTIME)
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_qlpnormalization.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_qsigmoid.bc
     )
+    # The wrappers of llama.cpp's ggml path, built with it (HIPDNN_EP_BUILD_GGML).
+    if(HIPDNN_EP_BUILD_GGML)
+        compile_to_bitcode(real/kquant.cpp runtime_kquant.bc)
+        compile_to_bitcode(real/token_major_gqa.cpp runtime_token_major_gqa.bc)
+        list(APPEND RUNTIME_BC_MODULES
+            ${CMAKE_CURRENT_BINARY_DIR}/runtime_kquant.bc
+            ${CMAKE_CURRENT_BINARY_DIR}/runtime_token_major_gqa.bc)
+    endif()
     # Vendor-symbol stubs (see the compile_to_bitcode above) join runtime.bc only
     # when the vendor BLAS/DNN backends are disabled.
     if(HIPDNN_EP_DISABLE_VENDOR_BLAS)
@@ -573,7 +591,7 @@ set(RUNTIME_BC_PATH ${CMAKE_CURRENT_BINARY_DIR}/runtime.bc PARENT_SCOPE)
 add_custom_target(RuntimeBitcode DEPENDS HipRuntime)
 
 # ============================================================================
-# STEP 6: Native current-stream accessor (NOT bitcode)
+# STEP 6: Native runtime shims (NOT bitcode)
 # ============================================================================
 # The per-thread session-stream slot is compiled natively here, deliberately
 # kept out of runtime.bc. A thread_local inside runtime.bc would force the JIT
@@ -582,19 +600,27 @@ add_custom_target(RuntimeBitcode DEPENDS HipRuntime)
 # external functions: the host (EP DLL / hip-test / hip-inspect) defines them
 # (see LlvmIrJit absolute-symbol registration), and native model DLLs link
 # their own copy of this lib (CompilerDriver::discoverLibraries).
-add_library(hipdnn-ep-tls STATIC tls_stream.cpp)
+#
+# The optional ROCTx bridge follows the same dual-path contract: runtime.bc
+# calls exported shim functions, while this native library dynamically resolves
+# ROCTx only when requested. Keeping both shims in one archive means the
+# existing JIT host and native-model link paths need no additional library.
+add_library(hipdnn-ep-tls STATIC tls_stream.cpp roctx_shim.cpp)
 set_target_properties(hipdnn-ep-tls PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_include_directories(hipdnn-ep-tls PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(hipdnn-ep-tls PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/include)
 # Linked into hipgpu.dll; do not dllexport. ORT only looks up the plugin EP
 # entry points. JIT resolves these by address; native model DLLs link their
 # own copy of this lib.
 target_compile_definitions(hipdnn-ep-tls PRIVATE HIPDNN_EP_RT_NO_EXPORT)
 
-# Install the import/static lib so NATIVE model DLLs can link it on a deploy
+# Install the static shim lib so NATIVE model DLLs can link it on a deploy
 # host that only has the packaged tree (no build dir). CompilerDriver bakes the
 # build-tree path into HIPDNN_EP_TLS_LIB_DIR, which does not exist on the GPU
 # test machine; staging hipdnn-ep-tls.lib into install/lib (then onto LIB) lets
-# lld-link resolve it there. Bitcode (default) does not need it.
+# lld-link resolve it there. The bitcode path resolves the same shim functions
+# from the JIT host through LlvmIrJit's absolute-symbol table.
 install(TARGETS hipdnn-ep-tls ARCHIVE DESTINATION lib)
 
 # ============================================================================

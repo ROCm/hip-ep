@@ -5,7 +5,7 @@
 
 // What this file tests
 // --------------------
-// The `--hip-infer-shapes` production pass (lib/Dialect/Transforms/
+// The `--hip-infer-shapes` production pass (lib/Dialect/Hip/Transforms/
 // InferShapesPass.cpp) — i.e. the CONSUMER side of
 // `ReifyRankedShapedTypeOpInterface` for HIP ops. Specifically:
 //
@@ -197,9 +197,10 @@ func.func @refine_rope_static_last_dim(%ctx: !hip.context,
     -> tensor<?x?x?xf16> {
   %e = tensor.empty(%d0, %d1, %d2) : tensor<?x?x?xf16>
   %y = hip.rope(%ctx)
-    ins(%x, %pos, %cos, %sin :
-        tensor<?x?x4096xf16>, tensor<?x?xi64>,
+    ins(%x, %cos, %sin :
+        tensor<?x?x4096xf16>,
         tensor<131072x64xf16>, tensor<131072x64xf16>)
+    position_ids(%pos : tensor<?x?xi64>)
     outs(%e : tensor<?x?x?xf16>)
     {interleaved = 0 : i64, num_heads = 32 : i64, rotary_embedding_dim = 128 : i64}
     : tensor<?x?x?xf16>
@@ -784,7 +785,7 @@ func.func @refine_range_tier1_constant_args(%ctx: !hip.context,
 // `hip.gqa` is multi-result (3 required outs: output, present_key,
 // present_value, plus one optional debug out `output_qk` -- omitted
 // here). Reify routes through `Hip_DpsOp`'s default `reifyResultShapes`
-// body in `lib/Dialect/IR/HipDpsOpInterface.cpp`, which walks
+// body in `lib/Dialect/Hip/IR/HipDpsOpInterface.cpp`, which walks
 // `getDpsInits()` and lifts each init's runtime shape via
 // `tensor::getMixedSizes` -- one entry of `reified` per result. The
 // LIT case uses matching dynamic outs/result triples and guards the

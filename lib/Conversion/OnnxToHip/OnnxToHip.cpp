@@ -32,7 +32,7 @@ namespace mlir {
 namespace hip {
 
 #define GEN_PASS_DEF_CONVERTONNXTOHIPPASS
-#include "hip/Dialect/Transforms/Passes.h.inc"
+#include "hip/Dialect/Hip/Transforms/Passes.h.inc"
 
 namespace {
 
@@ -287,6 +287,7 @@ static mlir::LogicalResult convertComputeOps(mlir::func::FuncOp funcOp,
   populateMultiHeadAttentionConversionPatterns(patterns, ctx);
   populateAttentionConversionPatterns(patterns, ctx);
   populateOnnxAttentionConversionPatterns(patterns, ctx);
+  populatePagedAttentionConversionPatterns(patterns, ctx);
   populateMatMulNBitsConversionPatterns(patterns, ctx);
   populateMatMulBnb4ConversionPatterns(patterns, ctx);
   populateQMoEConversionPatterns(patterns, ctx);
@@ -334,12 +335,14 @@ static mlir::LogicalResult convertComputeOps(mlir::func::FuncOp funcOp,
   populateConstantOfShapeConversionPatterns(patterns, ctx);
   populateSliceConversionPatterns(patterns, ctx);
   populateScatterNDConversionPatterns(patterns, ctx);
+  populateTensorScatterConversionPatterns(patterns, ctx);
   populateIdentityConversionPatterns(patterns, ctx);
   populateOrConversionPatterns(patterns, ctx);
   populateAndConversionPatterns(patterns, ctx);
   populateAbsConversionPatterns(patterns, ctx);
   populateSizeConversionPatterns(patterns, ctx);
   populateNonZeroConversionPatterns(patterns, ctx);
+  populateNonMaxSuppressionConversionPatterns(patterns, ctx);
   populateConcatConversionPatterns(patterns, ctx);
   populateReluConversionPatterns(patterns, ctx);
   populateImageScalerConversionPatterns(patterns, ctx);
@@ -355,6 +358,7 @@ static mlir::LogicalResult convertComputeOps(mlir::func::FuncOp funcOp,
   populateQLinearMatMulConversionPatterns(patterns, ctx);
   populateUpsampleConversionPatterns(patterns, ctx);
   populateGridSampleConversionPatterns(patterns, ctx);
+  populateRoiAlignConversionPatterns(patterns, ctx);
   populateGlobalPoolConversionPatterns(patterns, ctx);
   populateFlattenConversionPatterns(patterns, ctx);
   populateDepthToSpaceConversionPatterns(patterns, ctx);
@@ -523,7 +527,7 @@ void ConvertOnnxToHipPass::runOnOperation() {
 
   // NOTE: onnx.CastLike -> onnx.Cast + dead-type-donor function-argument
   // drop is handled by the standalone simplify-onnx pass, which must run
-  // upstream of this one (see lib/Dialect/Transforms/Pipelines.cpp). We
+  // upstream of this one (see lib/Dialect/Hip/Transforms/Pipelines.cpp). We
   // capture metadata directly from the (already-simplified) signatures.
   if (mlir::failed(generateModuleMetadata(module)))
     return signalPassFailure();
@@ -620,10 +624,17 @@ void ConvertOnnxToHipPass::runOnOperation() {
         populateSliceShapeFoldPatterns(preLoweringPatterns, ctx);
         populatePackBroadcastTo4DPatterns(preLoweringPatterns, ctx);
         populateAttentionWindowFoldPatterns(preLoweringPatterns, ctx);
+        populateQMoESigmoidRoutingFoldPatterns(preLoweringPatterns, ctx);
+        populateIndexerRotaryFoldPatterns(preLoweringPatterns, ctx);
+        populateIndexerCountsFoldPatterns(preLoweringPatterns, ctx);
+        populateDsaPrologueFoldPatterns(preLoweringPatterns, ctx);
+        populateQsaPairFoldPatterns(preLoweringPatterns, ctx);
         populateFastGeluFusionPatterns(preLoweringPatterns, ctx);
         populateErfGeluFusionPatterns(preLoweringPatterns, ctx);
+        populateGroupNormDecompositionFusionPatterns(preLoweringPatterns, ctx);
         populateProjectorOpsRewritePatterns(preLoweringPatterns, ctx);
         populateLpNormalizationConversionPatterns(preLoweringPatterns, ctx);
+        populateReduceSumSquareConversionPatterns(preLoweringPatterns, ctx);
         populatePowDecompositionPatterns(preLoweringPatterns, ctx);
         populateHardSigmoidConversionPatterns(preLoweringPatterns, ctx);
         ChangeFlagListener listener;

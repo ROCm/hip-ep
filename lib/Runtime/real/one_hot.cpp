@@ -53,7 +53,7 @@ int wrap_one_hot(RuntimeState *state, void *indices, void *depth, void *values,
 
   if (!state || !indices || !depth || !values || !output || !indices_shape ||
       !output_shape) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_one_hot: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_one_hot: null argument\n");
     return -1;
   }
 

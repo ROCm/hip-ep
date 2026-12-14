@@ -13,6 +13,7 @@
 #include <morphizen/graph.hpp>
 #include <morphizen/morphizen-ort-api-ext.hpp>
 #include <morphizen/node_attr.hpp>
+#include <string_view>
 #include <unordered_set>
 DEF_ENV_PARAM(MORPHIZEN_DEBUG_IR_CONVERTER, "0")
 DEF_ENV_PARAM_2(MORPHIZEN_DEBUG_IR_CONVERTER_OUTPUT_FILE,
@@ -182,22 +183,31 @@ OrtStatus *IRConverterImp::convert_graph_inputs(morphizen::Graph &graph) const {
 OrtStatus *
 IRConverterImp::convert_graph_outputs(morphizen::Graph &graph) const {
   MY_LOG(2) << "Converting graph outputs to ONNX format";
-  // Get outputs from the ORT graph
   auto outputs = graph_.outputs();
+  auto graph_ref = morphizen_cxx::GraphRef(graph);
+  const bool omit_producerless =
+      config_.omit_producerless_main_graph_outputs && !graph_.is_subgraph();
   auto new_outputs = std::vector<morphizen::NodeArg *>();
   new_outputs.reserve(outputs.size());
   for (const OrtValueInfo *output : outputs) {
-    // Create ValueInfo wrapper for the output
-    auto value_info = Ort::ConstValueInfo(
-        output); // Create ONNX ValueInfoProto for the output
+    auto value_info = Ort::ConstValueInfo(output);
+    // ORT serves direct graph input and initializer outputs itself. Leaving
+    // them in the compiled return can keep an input live that the fused node
+    // does not receive, or reserve an output slot that the node does not own.
+    // Nested graph yields belong to their parent op and must stay intact.
+    if (omit_producerless && !graph_ref.find_node(value_info.GetName())) {
+      MY_LOG(3) << "Leaving producerless output with ORT: "
+                << value_info.GetName();
+      continue;
+    }
     morphizen::NodeArg *node_arg = nullptr;
     throw_if_error(convert_value_info_proto(value_info, graph, &node_arg));
     CHECK(node_arg != nullptr);
     new_outputs.push_back(node_arg);
     MY_LOG(3) << "Added output: " << value_info.GetName();
   }
-  morphizen_cxx::GraphRef(graph).set_outputs(new_outputs);
-  MY_LOG(2) << "Converted " << outputs.size() << " outputs";
+  graph_ref.set_outputs(new_outputs);
+  MY_LOG(2) << "Converted " << new_outputs.size() << " outputs";
   return nullptr;
 }
 
@@ -644,6 +654,9 @@ OrtStatus *IRConverterImp::convert_graph_nodes(morphizen::Graph &graph) const {
     }
 
     morphizen::NodeAttributesBuilder attrs_builder;
+    // GRAPH attributes are also exposed by Node_GetSubgraphs. Track names
+    // already imported so a body is attached once.
+    std::unordered_set<std::string> graph_attr_names;
 
     std::vector<const OrtOpAttr *> api_node_attributes;
     size_t num_of_attributes = 0;
@@ -652,11 +665,14 @@ OrtStatus *IRConverterImp::convert_graph_nodes(morphizen::Graph &graph) const {
     throw_if_error(ort_api.Node_GetAttributes(node, api_node_attributes.data(),
                                               api_node_attributes.size()));
 
+    bool has_coordinate_transformation_mode = false;
     for (const OrtOpAttr *attr : api_node_attributes) {
       const char *attr_name = nullptr;
       OrtOpAttrType attr_type = OrtOpAttrType::ORT_OP_ATTR_UNDEFINED;
       throw_if_error(ort_api.OpAttr_GetName(attr, &attr_name));
       throw_if_error(ort_api.OpAttr_GetType(attr, &attr_type));
+      if (std::string_view(attr_name) == "coordinate_transformation_mode")
+        has_coordinate_transformation_mode = true;
       MY_LOG(3) << "Processing attribute: " << attr_name
                 << " with type: " << static_cast<int>(attr_type);
       switch (attr_type) {
@@ -694,6 +710,7 @@ OrtStatus *IRConverterImp::convert_graph_nodes(morphizen::Graph &graph) const {
         break;
       }
       case OrtOpAttrType::ORT_OP_ATTR_GRAPH: {
+        graph_attr_names.insert(attr_name);
         attrs_builder.add(attr_name,
                           make_subgraph_attribute(graph, *node, attr_name));
         break;
@@ -735,6 +752,35 @@ OrtStatus *IRConverterImp::convert_graph_nodes(morphizen::Graph &graph) const {
             "Unsupported attribute type encountered during conversion");
       }
       }
+    }
+
+    // RoiAlign-10 has no coordinate_transformation_mode and samples like
+    // output_half_pixel; opset 16 added the attribute with a half_pixel
+    // default. Attributes do not carry the opset, so record the older
+    // behaviour explicitly.
+    if (!has_coordinate_transformation_mode &&
+        std::string_view(op_type) == "RoiAlign" &&
+        (domain == nullptr || domain[0] == '\0' ||
+         std::string_view(domain) == "ai.onnx")) {
+      int since_version = 0;
+      throw_if_error(ort_api.Node_GetSinceVersion(node, &since_version));
+      if (since_version < 16)
+        attrs_builder.add("coordinate_transformation_mode",
+                          std::string("output_half_pixel"));
+    }
+
+    // Node_GetAttributes does not always surface subgraph attributes.
+    // Loop / If / Scan bodies are available from Node_GetSubgraphs, which
+    // is the API ORT documents for reading them. Without this, onnx.Loop
+    // is emitted with zero regions and onnx-loop-outline rejects it.
+    auto subgraphs = Ort::ConstNode(node).GetSubgraphs();
+    for (const auto &sub : subgraphs) {
+      if (!graph_attr_names.insert(sub.attr_name).second)
+        continue;
+      MY_LOG(3) << "Importing subgraph attribute " << sub.attr_name
+                << " from Node_GetSubgraphs";
+      attrs_builder.add(sub.attr_name,
+                        make_subgraph_attribute(graph, *node, sub.attr_name));
     }
 
     auto node_attributes = attrs_builder.build();

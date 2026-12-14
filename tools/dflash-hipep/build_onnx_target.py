@@ -361,9 +361,8 @@ def _materialize_assets(source: Path, output: Path) -> tuple[list[str], list[str
         source_path = source / name
         if not source_path.exists():
             continue
-        destination = output / name
-        destination.symlink_to(source_path.resolve())
-        linked.append(name)
+        shutil.copy2(source_path, output / name)
+        copied.append(name)
     return copied, linked
 
 
@@ -409,8 +408,8 @@ def build(
         # Create the separate lm_head.onnx used to project draft hidden states
         # with the target model's original quantized LM-head weights.
         _build_lm_head(source, output, spec)
-        # Copy the required ONNX graphs/external weights and symlink the
-        # unchanged tokenizer and configuration files from the source model.
+        # Copy the required ONNX graphs, external weights, tokenizer, and
+        # configuration files so the derived package remains portable.
         copied, linked = _materialize_assets(source, output)
         # Re-hash the source decoder graph and weights to prove the build did
         # not modify the original model.

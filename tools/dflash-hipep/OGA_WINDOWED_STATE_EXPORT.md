@@ -28,6 +28,30 @@ The transformation:
 A window size of 8 supports speculative blocks through size 7. The window must
 be larger than the largest DFlash verification block.
 
+## Runtime Source Contract
+
+Use the runtime sources pinned by the DFlash README:
+
+- ONNX Runtime v1.31.0;
+- OGA v0.19.0 plus immutable PR2875 commit
+  `6c48e5af6f2010b0c8f0783d08102e6aa5018cd9`, applied on top of the tag as
+  documented in the README (not checked out directly);
+- current HIP EP `main` at the eventual published provider reconciliation SHA,
+  recorded as `HIP_EP_STATE_WINDOW_REF`; and
+- only `oga-v0.19-crop-python-binding.patch`,
+  `oga-v0.19-amdgpu-batched-state-slot-copy.patch`, and
+  `oga-v0.19-amdgpu-dynamic-embedding-output.patch`.
+
+Do not use the former November state-window branch, moving PR `.diff` files, or
+the superseded snapshot patch. Follow current HIP EP `build.py` conventions:
+allow the build to resolve its pinned TheRock SDK, or explicitly pass a
+reviewed distribution with `--therock_dist`; do not assume `/opt/rocm/core-7.11`.
+The README requires a fresh, empty `RUNTIME_ROOT`.
+
+These source changes do not alter the benchmark contract. The original DFlash
+checkout remains pinned at `94e4abc5e0c31b67bc1a9d30f1cc34ece28a8756`,
+and the 27B/35B draft path remains CPU by default.
+
 ## What Adding Windowed State Means
 
 The original hybrid decoder already passes convolution and recurrent state

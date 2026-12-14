@@ -41,6 +41,7 @@ add_library(OnnxToHip STATIC
   AttentionConversion.cpp
   OnnxAttentionConversion.cpp
   HipGqaBuilder.cpp
+  PagedAttentionConversion.cpp
   GatherConversion.cpp
   GatherElementsConversion.cpp
   TopKConversion.cpp
@@ -67,11 +68,17 @@ add_library(OnnxToHip STATIC
   GatedDeltaNetConversion.cpp
   DynamicSparseAttentionConversion.cpp
   SparseAttentionIndexerConversion.cpp
+  IndexerRotaryFold.cpp
+  IndexerCountsFold.cpp
+  DsaPrologueFold.cpp
+  QsaPairFold.cpp
   RangeConversion.cpp
   FastGeluFusion.cpp
   ErfGeluFusion.cpp
+  GroupNormDecompositionFusion.cpp
   ProjectorOpsRewrites.cpp
   LpNormalizationConversion.cpp
+  ReduceSumSquareConversion.cpp
   EqualConversion.cpp
   DivConversion.cpp
   ReduceMaxConversion.cpp
@@ -104,12 +111,14 @@ add_library(OnnxToHip STATIC
   ConstantOfShapeConversion.cpp
   SliceConversion.cpp
   ScatterNDConversion.cpp
+  TensorScatterConversion.cpp
   IdentityConversion.cpp
   OrConversion.cpp
   AndConversion.cpp
   AbsConversion.cpp
   SizeConversion.cpp
   NonZeroConversion.cpp
+  NonMaxSuppressionConversion.cpp
   ConcatConversion.cpp
   PoolConversion.cpp
   ResizeConversion.cpp
@@ -117,6 +126,7 @@ add_library(OnnxToHip STATIC
   QLinearMatMulConversion.cpp
   UpsampleConversion.cpp
   GridSampleConversion.cpp
+  RoiAlignConversion.cpp
   GlobalPoolConversion.cpp
   FlattenConversion.cpp
   DepthToSpaceConversion.cpp
@@ -126,6 +136,7 @@ add_library(OnnxToHip STATIC
   ConvIntegerConversion.cpp
   MatMulIntegerConversion.cpp
   LoopOutline.cpp
+  ScanOutline.cpp
   IfOutline.cpp
   ReluConversion.cpp
   ImageScalerConversion.cpp
@@ -151,6 +162,7 @@ target_link_libraries(OnnxToHip PUBLIC
   MLIRPass
   MLIRFuncDialect
   MLIRArithDialect
+  MLIRSCFDialect
   MLIRTensorDialect
   MLIRLinalgDialect
   MLIRMemRefDialect
