@@ -2499,7 +2499,24 @@ void MiopenSoftmaxOp::getEffects(
 }
 
 LogicalResult MiopenSoftmaxOp::verify() {
-  return verifyDpsComputeOp(*this, {getInput(), getOutput()}, /*numInits=*/1);
+  if (failed(verifyDpsComputeOp(*this, {getInput(), getOutput()},
+                                /*numInits=*/1)))
+    return failure();
+
+  // -1 names the last axis and needs no rank; any other value must be a
+  // dimension of the input.
+  const int64_t axis = getAxis();
+  if (axis == -1)
+    return success();
+  if (axis < 0)
+    return emitOpError("axis must be -1 (last) or a non-negative dimension, "
+                       "got ")
+           << axis;
+  if (auto shaped = dyn_cast<ShapedType>(getInput().getType());
+      shaped && shaped.hasRank() && axis >= shaped.getRank())
+    return emitOpError("axis ") << axis << " is out of range for rank "
+                                << shaped.getRank();
+  return success();
 }
 
 ParseResult MiopenSoftmaxOp::parse(OpAsmParser &parser,

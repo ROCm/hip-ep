@@ -10,7 +10,8 @@ The runtime picks one of four kernels from the row width: a wavefront per row
 256-thread block per row with the row in registers up to 8192, a 1024-thread
 block up to 32768, and the three-pass fallback past that. The widths below sit
 on each side of every dispatch boundary, plus widths whose byte size selects
-16-byte, 8-byte or scalar accesses (4096, 1500, 2049).
+16-byte, 8-byte or scalar accesses (4096, 1500, 2049). A softmax over any
+other axis takes the strided kernel, covered in test_non_last_axis.
 
 Reference strategy: a numpy fp64 softmax of the exact input values, not ORT
 CPU, because ORT CPU accumulates fp16 softmax in fp16 and has no bf16 Softmax.
@@ -235,15 +236,81 @@ class TestSoftmax:
         ref = _softmax_ref(x[[0, 2]]).astype(np.float32)
         compare_outputs([y[[0, 2]]], [ref], atol=1e-6, rtol=1e-4)
 
-    def test_non_last_axis_not_claimed(self, model_runner, monkeypatch):
-        # The kernel normalizes the last axis only. A non-last axis must not
-        # compile for the GPU; with CPU fallback disabled the session then
-        # fails instead of returning a last-axis softmax. Strict mode would
-        # abort the process on that compile failure, so it is cleared here.
-        monkeypatch.delenv("HIPDNN_EP_STRICT", raising=False)
-        x = _random_input([2, 3, 64], np.float32, seed=11)
+    # Non-last axes take the strided kernels. Each group of values along the
+    # axis is `inner` elements apart, so the cases cover inner widths that
+    # are and are not multiples of the vector size, a long axis (the
+    # accumulation), a leading axis, a negative axis, and inner == 1, which
+    # is the contiguous row case. The model-shaped case is the channel
+    # softmax of a segmentation head.
+    @pytest.mark.parametrize("dtype", [np.float16, np.float32])
+    @pytest.mark.parametrize(
+        "shape,axis",
+        [
+            ([2, 3, 64], 1),
+            ([2, 3, 64], -2),
+            ([1, 30, 64, 64], 1),
+            ([4, 8, 5, 300], 2),
+            ([3, 1000, 7], 1),
+            ([5, 6], 0),
+            ([2, 5, 1], 1),
+        ],
+    )
+    def test_non_last_axis(self, model_runner, dtype, shape, axis):
+        x = _random_input(shape, dtype, seed=sum(shape) + axis)
+        _run_and_compare(model_runner, x, axis=axis, model_axis=axis)
+
+    # Dispatch boundaries of the strided kernels. With outer * inner large
+    # enough the register kernel holds the axis in registers in buckets of 4,
+    # 8, 16, 32 and 64 values, so the axis lengths sit on and just past bucket
+    # edges; an odd inner forces scalar accesses. Axes longer than 64, or too
+    # few groups, take the split kernel, whose vector width follows the
+    # largest power of two dividing inner. Inputs of 20 MB or more read
+    # non-temporally, and a split input larger than the cache adds threads
+    # along the axis.
+    @pytest.mark.parametrize("dtype", [np.float16, np.float32])
+    @pytest.mark.parametrize(
+        "shape,axis",
+        [
+            ([1, 4, 512, 256], 1),
+            ([1, 9, 512, 256], 1),
+            ([1, 17, 512, 256], 1),
+            ([1, 33, 512, 256], 1),
+            ([1, 64, 256, 512], 1),
+            ([2, 17, 65537], 1),
+            ([1, 30, 512, 512], 1),
+            ([5, 65, 96], 1),
+            ([2, 300, 6], 1),
+            ([16, 64, 1024], 1),
+            ([1, 100, 256, 256], 1),
+            ([1, 70, 512, 512], 1),
+        ],
+    )
+    def test_non_last_axis_dispatch(self, model_runner, dtype, shape, axis):
+        x = _random_input(shape, dtype, seed=sum(shape) + axis)
+        _run_and_compare(model_runner, x, axis=axis, model_axis=axis)
+
+    # One group along axis 1 is all -inf: its outputs are NaN, and every other
+    # group is unaffected. Shapes for the split and the register kernel.
+    @pytest.mark.parametrize("shape", [[2, 4, 16], [2, 8, 256, 256]])
+    def test_non_last_axis_fully_masked_group(self, model_runner, shape):
+        x = _random_input(shape, np.float32, seed=7)
+        x[1, :, 3] = -np.inf
         model = _make_softmax_model(list(x.shape), np.float32, 1)
-        with pytest.raises(
-            Exception, match="(?i)fallback|no execution provider|assign"
-        ):
-            model_runner.backend.run(_persist(model_runner, model), [x])
+        y = model_runner.backend.run(_persist(model_runner, model), [x])[0]
+        assert np.isnan(y[1, :, 3]).all()
+        keep = np.ones(x.shape, dtype=bool)
+        keep[1, :, 3] = False
+        x_ref = x.copy()
+        x_ref[1, :, 3] = 0.0  # keeps the reference free of NaN warnings
+        ref = _softmax_ref(x_ref, axis=1).astype(np.float32)
+        compare_outputs([y[keep]], [ref[keep]], atol=1e-6, rtol=1e-4)
+
+    # Leading -inf values along the axis: the split kernel's running max is
+    # still -inf when they arrive, and they must add nothing to the sum.
+    @pytest.mark.parametrize(
+        "shape", [[2, 8, 256, 256], [2, 200, 64], [1, 100, 64, 8]]
+    )
+    def test_non_last_axis_partly_masked_groups(self, model_runner, shape):
+        x = _random_input(shape, np.float32, seed=11)
+        x[:, : shape[1] // 2, ::3] = -np.inf
+        _run_and_compare(model_runner, x, axis=1, model_axis=1)

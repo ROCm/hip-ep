@@ -1446,6 +1446,14 @@ HIP_KERNEL_API int hip_softmax_row_2d_bf16(void* stream, const void* input, void
 HIP_KERNEL_API int hip_softmax_row_2d_inplace(void* stream, void* data, int rows, int cols);
 HIP_KERNEL_API int hip_softmax_row_2d_inplace_fp32(void* stream, void* data, int rows, int cols);
 
+/* Softmax over the middle axis of a contiguous [outer, axis_len, inner]
+ * buffer: each group of axis_len values is `inner` elements apart. `input`
+ * may equal `output`. inner == 1 is the row case and is routed to the
+ * row kernels above. */
+HIP_KERNEL_API int hip_softmax_strided_fp16(void* stream, const void* input, void* output, int64_t outer, int64_t axis_len, int64_t inner);
+HIP_KERNEL_API int hip_softmax_strided_bf16(void* stream, const void* input, void* output, int64_t outer, int64_t axis_len, int64_t inner);
+HIP_KERNEL_API int hip_softmax_strided_fp32(void* stream, const void* input, void* output, int64_t outer, int64_t axis_len, int64_t inner);
+
 /* Last-axis softmax over [outer, R, C] scores with the scale and an id mask
  * applied on the way in:
  *   out[o,r,c] = softmax_c(row_ids[r] == col_ids[c] ? x[o,r,c] * scale : fill)

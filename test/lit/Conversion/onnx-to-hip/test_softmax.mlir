@@ -3,15 +3,15 @@
 
 // ============================================================================
 // TEST PURPOSE:
-// Verify onnx.Softmax converts to hip.miopen.softmax only when it normalizes
-// over the last dimension, which is the only axis the runtime kernel handles.
+// Verify onnx.Softmax converts to hip.miopen.softmax over any in-range axis,
+// with the axis normalized to [0, rank) and carried on the op.
 //
 // Assertions:
-// - an explicit last axis (positive or negative) converts, for f16/bf16/f32
+// - a last axis (positive or negative) converts, for f16/bf16/f32
+// - a middle axis (positive or negative) converts with its normalized index
 // - a missing axis converts on rank 2, where the opset < 13 default (1) and
 //   the opset >= 13 default (-1) agree
-// - a missing axis on rank 1 or rank > 2 and a non-last axis stay as
-//   onnx.Softmax
+// - a missing axis on rank 1 or rank > 2 stays as onnx.Softmax
 // ============================================================================
 
 // RUN: hip-mlir-opt --hip-add-context-arg --convert-onnx-to-hip %s | FileCheck %s
@@ -50,12 +50,20 @@ module {
     return %y : tensor<?x?x4096xf16>
   }
 
-  // CHECK-LABEL: func.func @axis_not_last
-  // CHECK: "onnx.Softmax"
-  // CHECK-NOT: hip.miopen.softmax
-  func.func @axis_not_last(%x: tensor<2x8x64xf16>) -> tensor<2x8x64xf16> {
+  // CHECK-LABEL: func.func @axis_middle
+  // CHECK: hip.miopen.softmax(%{{.*}}) ins({{.*}} : tensor<2x8x64xf16>) outs({{.*}} : tensor<2x8x64xf16>) {axis = 1 : i64}
+  // CHECK-NOT: onnx.Softmax
+  func.func @axis_middle(%x: tensor<2x8x64xf16>) -> tensor<2x8x64xf16> {
     %y = "onnx.Softmax"(%x) {axis = 1 : si64} : (tensor<2x8x64xf16>) -> tensor<2x8x64xf16>
     return %y : tensor<2x8x64xf16>
+  }
+
+  // CHECK-LABEL: func.func @axis_middle_negative
+  // CHECK: hip.miopen.softmax({{.*}}) ins({{.*}} : tensor<1x30x512x512xf32>) outs({{.*}} : tensor<1x30x512x512xf32>) {axis = 1 : i64}
+  // CHECK-NOT: onnx.Softmax
+  func.func @axis_middle_negative(%x: tensor<1x30x512x512xf32>) -> tensor<1x30x512x512xf32> {
+    %y = "onnx.Softmax"(%x) {axis = -3 : si64} : (tensor<1x30x512x512xf32>) -> tensor<1x30x512x512xf32>
+    return %y : tensor<1x30x512x512xf32>
   }
 
   // CHECK-LABEL: func.func @axis_default_rank3

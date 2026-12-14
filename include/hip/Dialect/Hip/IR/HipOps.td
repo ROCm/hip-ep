@@ -2518,11 +2518,27 @@ def Hip_MaxOp : Hip_DpsOp_Broadcast<"max",
 }
 
 def Hip_MiopenSoftmaxOp : Hip_DpsOp_AutoReifyInfer<"miopen.softmax"> {
-  let summary = "Softmax via miopenSoftmaxForward_V2 (row-wise, last dim)";
+  let summary = "Softmax over one axis of the input (last axis by default)";
+  let description = [{
+    Normalizes `input` over `axis`. `axis` is a non-negative dimension index,
+    or -1 for the last dimension. The default is -1.
+
+    With the input viewed as [outer, axis_len, inner], the last axis is the
+    contiguous row case (`inner == 1`). Any other axis lowers to the strided
+    runtime entry point, which reads `inner` elements apart.
+
+    Example:
+    ```mlir
+    hip.miopen.softmax(%ctx) ins(%x : memref<1x30x512x512xf32, 1>)
+                             outs(%y : memref<1x30x512x512xf32, 1>)
+                             {axis = 1 : i64}
+    ```
+  }];
   let arguments = (ins
     Hip_ContextType:$ctx,
     Hip_TensorOrMemRef:$input,
-    Hip_TensorOrMemRef:$output
+    Hip_TensorOrMemRef:$output,
+    DefaultValuedAttr<I64Attr, "-1">:$axis
   );
   // result_tensors inherited from Hip_DpsOp
   let hasCustomAssemblyFormat = 1;

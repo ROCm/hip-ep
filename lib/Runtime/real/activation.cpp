@@ -35,7 +35,8 @@ static int hipdnn_ep_to_hip_dtype_elementwise_unary(int64_t data_type) {
 // decoders fuse softmax inside hip.gqa and don't reach this path).
 // Dispatches to `hip_softmax_row_2d` (custom HIP kernel) — row-wise softmax
 // over a contiguous row-major [rows, cols] buffer with `cols` = the softmax
-// axis size (ONNX Softmax axis = -1 over the last dim of the flattened input).
+// axis size (the last dim of the flattened input). Any other axis goes to
+// `hip_softmax_strided_typed` below.
 //
 // `data_type` is the HIPDNN_EP_DATATYPE_* code of the MemRef element type
 // (FLOAT, HALF or BFLOAT16). It selects the kernel; any other code is an
@@ -108,6 +109,72 @@ extern "C" int hip_softmax_typed(RuntimeState *state, const void *input,
   default:
     fprintf(stderr,
             "[REAL] hip_softmax_typed: unsupported data_type=%s(%lld)\n",
+            hipdnn_ep_datatype_name(data_type), (long long)data_type);
+    return finish(-1);
+  }
+}
+
+// hip.miopen.softmax over an axis that is not the last: the input is a
+// contiguous [outer, axis_len, inner] buffer and each group of axis_len values
+// is `inner` elements apart. The same data_type codes as hip_softmax_typed.
+// inner == 1 is routed to the row kernels inside the launcher.
+extern "C" int hip_softmax_strided_typed(RuntimeState *state,
+                                         const void *input, void *output,
+                                         int64_t outer, int64_t axis_len,
+                                         int64_t inner, int64_t data_type) {
+  RuntimeState *st = state;
+  OP_PROFILE(
+      "softmax_strided",
+      [&] {
+        char b[96];
+        snprintf(b, sizeof(b), "%lldx%lldx%lld", (long long)outer,
+                 (long long)axis_len, (long long)inner);
+        return std::string(b);
+      },
+      st);
+  auto finish = [&](int status) {
+    if (status != 0)
+      hipdnn_ep_state_set_error_flag(state, status);
+    return status;
+  };
+
+  // An empty tensor has nothing to normalize; its buffers may be null.
+  if (outer == 0 || axis_len == 0 || inner == 0)
+    return 0;
+  if (!state || !input || !output) {
+    fprintf(stderr, "[REAL] hip_softmax_strided_typed: null argument\n");
+    return finish(-1);
+  }
+  if (outer < 0 || axis_len < 0 || inner < 0 || outer > INT_MAX ||
+      axis_len > INT_MAX || inner > INT_MAX) {
+    fprintf(stderr,
+            "[REAL] hip_softmax_strided_typed: invalid dims outer=%lld "
+            "axis_len=%lld inner=%lld\n",
+            (long long)outer, (long long)axis_len, (long long)inner);
+    return finish(-1);
+  }
+
+  void *stream = hipdnn_ep_state_get_stream(st);
+
+  RUNTIME_DEBUG_LOG(
+      "[REAL] hip_softmax_strided_typed: outer=%lld axis_len=%lld inner=%lld "
+      "data_type=%s\n",
+      (long long)outer, (long long)axis_len, (long long)inner,
+      hipdnn_ep_datatype_name(data_type));
+
+  switch (data_type) {
+  case HIPDNN_EP_DATATYPE_FLOAT:
+    return finish(hip_softmax_strided_fp32(stream, input, output, outer,
+                                           axis_len, inner));
+  case HIPDNN_EP_DATATYPE_HALF:
+    return finish(hip_softmax_strided_fp16(stream, input, output, outer,
+                                           axis_len, inner));
+  case HIPDNN_EP_DATATYPE_BFLOAT16:
+    return finish(hip_softmax_strided_bf16(stream, input, output, outer,
+                                           axis_len, inner));
+  default:
+    fprintf(stderr,
+            "[REAL] hip_softmax_strided_typed: unsupported data_type=%s(%lld)\n",
             hipdnn_ep_datatype_name(data_type), (long long)data_type);
     return finish(-1);
   }

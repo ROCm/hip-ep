@@ -184,7 +184,7 @@ runtime coverage.
 
 | ONNX | HIP | Backend |
 |---|---|---|
-| `Softmax` | `hip.miopen.softmax` | `hip_softmax_typed`, custom HIP kernel. Last axis only (normalized `axis == rank-1`); a missing `axis` is accepted for rank 2 only, where the opset defaults agree. f16/f32; the kernel also takes bf16, but the MorphiZen importer maps ONNX BFLOAT16 to f32 today |
+| `Softmax` | `hip.miopen.softmax` | `hip_softmax_typed` for the last axis; `hip_softmax_strided_typed` for any other axis (normalized `axis` carried on the op). A missing `axis` is accepted for rank 2 only, where the opset defaults agree. f16/f32; the kernels also take bf16, but the MorphiZen importer maps ONNX BFLOAT16 to f32 today |
 
 ### Element-wise Tensor Ops
 
