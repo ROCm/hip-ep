@@ -690,3 +690,38 @@ extern "C" int hip_layer_norm_qdq(void *stream, const void *input,
   return dispatch_layer_norm_qdq(stream, a, hip_dtype, io, nullptr,
                                  "hip_layer_norm_qdq");
 }
+
+extern "C" int hip_skip_layer_norm_qdq(void *stream, const void *input,
+                                       const void *skip, const void *gamma,
+                                       const void *beta, const void *bias,
+                                       void *output, int64_t outer,
+                                       int64_t skip_rows, int64_t norm_size,
+                                       float epsilon, int hip_dtype,
+                                       const hip_qdq_io_t *io,
+                                       float skip_scale, int skip_zp) {
+  if (!skip || skip_rows <= 0) {
+    fprintf(stderr, "[custom_kernels] hip_skip_layer_norm_qdq: null skip or "
+                    "skip_rows=%lld\n",
+            (long long)skip_rows);
+    return -1;
+  }
+  LayerNormArgs a{input,
+                  skip,
+                  bias,
+                  gamma,
+                  beta,
+                  output,
+                  /*sum_out=*/nullptr,
+                  /*mean_out=*/nullptr,
+                  /*inv_std_out=*/nullptr,
+                  /*stats_half=*/false,
+                  /*round_sum=*/false,
+                  outer,
+                  skip_rows,
+                  norm_size,
+                  epsilon};
+  // The skip is read with its own input parameters; it writes nothing.
+  hip_qdq_io_t skip_io = {skip_scale, skip_zp, 1.0f, 0};
+  return dispatch_layer_norm_qdq(stream, a, hip_dtype, io, &skip_io,
+                                 "hip_skip_layer_norm_qdq");
+}

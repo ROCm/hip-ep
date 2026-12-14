@@ -11,6 +11,10 @@ while scale and bias stay fp32. The hidden sizes below reach the row kernel
 (the row in registers, at one and at several wavefronts per row) and the
 block kernel (a hidden size that is not a whole number of 16-byte chunks).
 
+The residual form, Add of two dequantized tensors then LayerNormalization,
+becomes hip.skip_layer_norm with both addends as codes, each dequantized with
+its own parameters.
+
 The outputs are compared with the chain computed in float64, where a code may
 differ by one at a rounding boundary of the fp32 kernel, and more loosely with
 ORT CPU. The compiled IR is checked for the two ops.
@@ -156,3 +160,76 @@ class TestQdqLayerNorm:
         model = _model(storage, shape, gamma, beta)
         actual, expected, ir = _run(model_runner, monkeypatch, model, [codes])
         _assert_fused(actual, expected, _reference(codes, gamma, beta), ir)
+
+
+# The skip's input parameters, different from the input's.
+_SKIP = {
+    np.uint8: (0.03, 120),
+    np.int8: (0.04, 5),
+    np.uint16: (0.0003, 29000),
+    np.int16: (0.0015, 300),
+}
+
+
+def _residual_model(storage, shape, gamma, beta):
+    (s0, z0), (s1, z1) = _PARAMS[storage]
+    s2, z2 = _SKIP[storage]
+    inits = [
+        _scalar("s0", s0, np.float32),
+        _scalar("z0", z0, storage),
+        _scalar("s2", s2, np.float32),
+        _scalar("z2", z2, storage),
+        _scalar("s1", s1, np.float32),
+        _scalar("z1", z1, storage),
+        numpy_helper.from_array(gamma, "gamma"),
+        numpy_helper.from_array(beta, "beta"),
+    ]
+    nodes = [
+        helper.make_node("DequantizeLinear", ["x", "s0", "z0"], ["fx"]),
+        helper.make_node("DequantizeLinear", ["k", "s2", "z2"], ["fk"]),
+        helper.make_node("Add", ["fx", "fk"], ["t"]),
+        helper.make_node(
+            "LayerNormalization", ["t", "gamma", "beta"], ["n"], axis=-1, epsilon=_EPSILON
+        ),
+        helper.make_node("QuantizeLinear", ["n", "s1", "z1"], ["y"]),
+    ]
+    tp = _ONNX_TYPE[storage]
+    return make_model_from_nodes(
+        nodes,
+        [
+            helper.make_tensor_value_info("x", tp, shape),
+            helper.make_tensor_value_info("k", tp, shape),
+        ],
+        [helper.make_tensor_value_info("y", tp, shape)],
+        initializers=inits,
+        opset=21,
+    )
+
+
+def _residual_reference(x_codes, k_codes, gamma, beta):
+    (s0, z0), (s1, z1) = _PARAMS[x_codes.dtype.type]
+    s2, z2 = _SKIP[x_codes.dtype.type]
+    info = np.iinfo(x_codes.dtype)
+    t = (x_codes.astype(np.float64) - z0) * np.float64(np.float32(s0)) + (
+        k_codes.astype(np.float64) - z2
+    ) * np.float64(np.float32(s2))
+    d = t - t.mean(axis=-1, keepdims=True)
+    y = d / np.sqrt((d * d).mean(axis=-1, keepdims=True) + np.float64(np.float32(_EPSILON)))
+    y = y * gamma.astype(np.float64) + beta.astype(np.float64)
+    q = np.rint(y / np.float64(np.float32(s1))) + z1
+    return np.clip(q, info.min, info.max).astype(x_codes.dtype)
+
+
+class TestQdqResidualLayerNorm:
+    @pytest.mark.parametrize("storage", _STORAGES, ids=_IDS)
+    @pytest.mark.parametrize("shape", _SHAPES)
+    def test_residual(self, model_runner, monkeypatch, storage, shape):
+        hidden = shape[-1]
+        gamma = _RNG.uniform(0.5, 1.5, hidden).astype(np.float32)
+        beta = _RNG.uniform(-0.5, 0.5, hidden).astype(np.float32)
+        x = _codes(storage, shape)
+        k = _codes(storage, shape)
+        model = _residual_model(storage, shape, gamma, beta)
+        actual, expected, ir = _run(model_runner, monkeypatch, model, [x, k])
+        _assert_fused(actual, expected, _residual_reference(x, k, gamma, beta), ir)
+        assert "hip.skip_layer_norm" in ir, "not the residual form"

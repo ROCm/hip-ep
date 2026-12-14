@@ -67,6 +67,9 @@ Rewrite CreateRequantizedLayoutOp(dq: Op, layout: Op, q: Op) -> Value;
 // op move into its kernel (the op's qdq_* attributes).
 Constraint CanFuseQdqIntoKernel(dq: Op, kernelOp: Op, q: Op);
 Rewrite CreateQdqKernelOp(dq: Op, kernelOp: Op, q: Op) -> Value;
+Constraint CanFuseTwoInputQdqIntoKernel(dqA: Op, dqB: Op, kernelOp: Op, q: Op);
+Rewrite CreateTwoInputQdqKernelOp(dqA: Op, dqB: Op, kernelOp: Op, q: Op)
+    -> Value;
 
 #include "QAddFusion.pdll"
 #include "QMulFusion.pdll"

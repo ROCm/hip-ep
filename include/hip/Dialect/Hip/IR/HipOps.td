@@ -134,6 +134,15 @@ defvar Hip_QdqIoAttrs = (ins
   OptionalAttr<I64Attr>:$qdq_output_zp
 );
 
+// A second quantized data input of an op with Hip_QdqIoAttrs (the skip of a
+// residual layer norm): it is dequantized like the first, with a scale and a
+// zero point of its own, and has the same storage type. Present exactly when
+// the four attributes are.
+defvar Hip_QdqSecondInputAttrs = (ins
+  OptionalAttr<F32Attr>:$qdq_input2_scale,
+  OptionalAttr<I64Attr>:$qdq_input2_zp
+);
+
 // Parameterized sub-base for ONNX-style reduction ops (reduce_sum,
 // reduce_max, reduce_prod). Auto-emits a `reifyResultShapes` body
 // that calls `mlir::hip::reifyReductionShape` — which tries
@@ -2200,7 +2209,7 @@ def Hip_SkipLayerNormOp :
     ```
   }];
 
-  let arguments = (ins
+  let arguments = !con((ins
     Hip_ContextType:$ctx,
     Hip_TensorOrMemRef:$input,
     Hip_TensorOrMemRef:$skip,
@@ -2213,7 +2222,7 @@ def Hip_SkipLayerNormOp :
 
     F32Attr:$epsilon,
     UnitAttr:$round_sum
-  );
+  ), Hip_QdqIoAttrs, Hip_QdqSecondInputAttrs);
 
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(`

@@ -453,11 +453,6 @@ struct SkipLayerNormOpLowering
         f32Type, // epsilon
         i32Type  // round_sum
     };
-    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
-        rewriter, module, kWrapSkipLayerNorm, paramTypes, i32Type);
-    if (failed(funcOp))
-      return failure();
-
     SmallVector<Value> args = {
         adaptor.getCtx(),
         extractContiguousMemRefPtr(adaptor.getInput(), rewriter, loc),
@@ -477,6 +472,36 @@ struct SkipLayerNormOpLowering
             rewriter, loc, i32Type,
             rewriter.getI32IntegerAttr(op.getRoundSum() ? 1 : 0))};
 
+    // With quantized I/O the two inputs and the output are codes: the entry
+    // also takes their type and the parameters of the input, the output and
+    // the skip.
+    std::optional<QdqIo> qdqIo = getQdqIo(op.getOperation());
+    std::optional<QdqSecondInput> skipIo =
+        getQdqSecondInput(op.getOperation());
+    if (qdqIo) {
+      if (!skipIo || outputs.size() != 1)
+        return rewriter.notifyMatchFailure(
+            op, "hip.skip_layer_norm with quantized I/O takes the skip "
+                "parameters and one output");
+      paramTypes.push_back(i64Type);
+      args.push_back(LLVM::ConstantOp::create(
+          rewriter, loc, i64Type,
+          rewriter.getI64IntegerAttr(
+              getHipdnnDataType(inputType.getElementType()))));
+      appendQdqIoArgs(*qdqIo, rewriter, loc, paramTypes, args);
+      paramTypes.append({f32Type, i64Type});
+      args.push_back(LLVM::ConstantOp::create(
+          rewriter, loc, f32Type, rewriter.getF32FloatAttr(skipIo->scale)));
+      args.push_back(LLVM::ConstantOp::create(
+          rewriter, loc, i64Type,
+          rewriter.getI64IntegerAttr(skipIo->zeroPoint)));
+    }
+
+    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+        rewriter, module, qdqIo ? kWrapSkipLayerNormQdq : kWrapSkipLayerNorm,
+        paramTypes, i32Type);
+    if (failed(funcOp))
+      return failure();
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
     return success();

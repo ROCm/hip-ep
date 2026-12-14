@@ -1673,15 +1673,29 @@ LogicalResult SkipLayerNormOp::verify() {
     dataOperands.push_back(out);
 
   // The runtime reads every operand as the input's element type, f16 or f32,
-  // and takes gamma's element count as the row length.
+  // and takes gamma's element count as the row length. With quantized I/O
+  // the two inputs and the one output hold codes of one integer type and
+  // gamma, beta and bias are fp32.
   auto inputType = cast<ShapedType>(getInput().getType());
   Type elemType = inputType.getElementType();
-  if (!elemType.isF16() && !elemType.isF32())
-    return emitOpError("expected f16 or f32 elements, got ") << elemType;
-  for (Value v : dataOperands)
-    if (cast<ShapedType>(v.getType()).getElementType() != elemType)
-      return emitOpError("expected all operands to have element type ")
-             << elemType;
+  if (getQdqIo(getOperation())) {
+    if (numOutputs != 1)
+      return emitOpError("with qdq_* attributes has one output");
+    for (Value v : {getGamma(), getBeta(), getBias()})
+      if (v && !cast<ShapedType>(v.getType()).getElementType().isF32())
+        return emitOpError(
+            "with qdq_* attributes takes fp32 gamma, beta and bias");
+  } else {
+    if (!elemType.isF16() && !elemType.isF32())
+      return emitOpError("expected f16 or f32 elements, got ") << elemType;
+    for (Value v : dataOperands)
+      if (cast<ShapedType>(v.getType()).getElementType() != elemType)
+        return emitOpError("expected all operands to have element type ")
+               << elemType;
+  }
+  if (failed(verifyQdqIo(getOperation(), getInput(), getOutputs().front())) ||
+      failed(verifyQdqSecondInput(getOperation(), getInput(), getSkip())))
+    return failure();
   // The kernel writes each output with the input's element count.
   if (inputType.hasRank()) {
     for (Value out : getOutputs()) {

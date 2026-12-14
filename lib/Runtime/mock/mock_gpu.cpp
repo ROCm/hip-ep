@@ -3704,6 +3704,41 @@ int wrap_skip_layer_norm(RuntimeState *state, void *input, void *skip,
   return 0;
 }
 
+int wrap_skip_layer_norm_qdq(RuntimeState *state, void *input, void *skip,
+                             void *gamma, void *beta, void *bias, void *output,
+                             void *input_skip_bias_sum,
+                             int64_t input_num_elements,
+                             int64_t skip_num_elements,
+                             int64_t gamma_num_elements,
+                             int64_t element_size_bytes, float epsilon,
+                             int32_t round_sum, int64_t data_type,
+                             float input_scale, int64_t input_zp,
+                             float output_scale, int64_t output_zp,
+                             float skip_scale, int64_t skip_zp) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_skip_layer_norm_qdq\n");
+    return -1;
+  }
+  (void)input;
+  (void)skip;
+  (void)gamma;
+  (void)output;
+  (void)input_skip_bias_sum;
+  (void)element_size_bytes;
+  (void)round_sum;
+  MOCK_PRINT("[MOCK] wrap_skip_layer_norm_qdq(input_num_elements=%lld, "
+             "skip_num_elements=%lld, gamma_num_elements=%lld, epsilon=%f, "
+             "dtype=%s, beta=%s, bias=%s, in=(%g, %lld), out=(%g, %lld), "
+             "skip=(%g, %lld))\n",
+             (long long)input_num_elements, (long long)skip_num_elements,
+             (long long)gamma_num_elements, epsilon,
+             hipdnn_ep_datatype_name(data_type), beta ? "yes" : "null",
+             bias ? "yes" : "null", (double)input_scale, (long long)input_zp,
+             (double)output_scale, (long long)output_zp, (double)skip_scale,
+             (long long)skip_zp);
+  return 0;
+}
+
 int wrap_instance_normalization(RuntimeState *state, void *input, void *scale,
                                 void *bias, void *output, int64_t n, int64_t c,
                                 int64_t spatial, int64_t data_type,

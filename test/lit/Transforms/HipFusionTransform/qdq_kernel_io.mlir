@@ -457,3 +457,87 @@ func.func @qdq_layer_norm(%ctx: !hip.context, %x: tensor<2x197x768xui8>,
 
   return %q : tensor<2x197x768xui8>
 }
+
+// -----
+
+// A residual layer norm whose two addends come from dequantizes: both stay
+// codes, the skip with its own parameters (qdq_input2_*).
+// CHECK-LABEL: func.func @qdq_skip_layer_norm
+// CHECK-SAME:  (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<2x197x768xui16>, %[[S:.*]]: tensor<2x197x768xui16>, %[[G:.*]]: tensor<768xf32>, %[[B:.*]]: tensor<768xf32>) -> tensor<2x197x768xui16> {
+// CHECK-NEXT:    %[[INIT:.*]] = tensor.empty() : tensor<2x197x768xui16>
+// CHECK-NEXT:    %[[N:.*]] = hip.skip_layer_norm(%[[CTX]]) ins(%[[X]], %[[S]], %[[G]] : tensor<2x197x768xui16>, tensor<2x197x768xui16>, tensor<768xf32>, beta %[[B]] : tensor<768xf32>) outs(%[[INIT]] : tensor<2x197x768xui16>) {epsilon = 9.99999974E-6 : f32, qdq_input2_scale = 3.000000e-04 : f32, qdq_input2_zp = 29000 : i64, qdq_input_scale = 2.000000e-04 : f32, qdq_input_zp = 30000 : i64, qdq_output_scale = 1.250000e-04 : f32, qdq_output_zp = 31000 : i64} : tensor<2x197x768xui16>
+// CHECK-NEXT:    return %[[N]] : tensor<2x197x768xui16>
+// CHECK-NEXT:  }
+func.func @qdq_skip_layer_norm(%ctx: !hip.context, %x: tensor<2x197x768xui16>,
+    %skip: tensor<2x197x768xui16>, %g: tensor<768xf32>, %b: tensor<768xf32>)
+    -> tensor<2x197x768xui16> {
+  %x_s = hip.constant {value = dense<2.000000e-04> : tensor<f32>} : tensor<f32>
+  %x_z = hip.constant {value = dense<30000> : tensor<ui16>} : tensor<ui16>
+  %k_s = hip.constant {value = dense<3.000000e-04> : tensor<f32>} : tensor<f32>
+  %k_z = hip.constant {value = dense<29000> : tensor<ui16>} : tensor<ui16>
+  %out_s = hip.constant {value = dense<1.250000e-04> : tensor<f32>} : tensor<f32>
+  %out_z = hip.constant {value = dense<31000> : tensor<ui16>} : tensor<ui16>
+
+  %e0 = tensor.empty() : tensor<2x197x768xf32>
+  %dx = hip.dequantize_linear(%ctx)
+      ins(%x, %x_s : tensor<2x197x768xui16>, tensor<f32>)
+      zero_point(%x_z : tensor<ui16>)
+      outs(%e0 : tensor<2x197x768xf32>)
+      {axis = 1 : i64, block_size = 0 : i64} : tensor<2x197x768xf32>
+  %e1 = tensor.empty() : tensor<2x197x768xf32>
+  %dk = hip.dequantize_linear(%ctx)
+      ins(%skip, %k_s : tensor<2x197x768xui16>, tensor<f32>)
+      zero_point(%k_z : tensor<ui16>)
+      outs(%e1 : tensor<2x197x768xf32>)
+      {axis = 1 : i64, block_size = 0 : i64} : tensor<2x197x768xf32>
+
+  %e2 = tensor.empty() : tensor<2x197x768xf32>
+  %n = hip.skip_layer_norm(%ctx)
+      ins(%dx, %dk, %g : tensor<2x197x768xf32>, tensor<2x197x768xf32>, tensor<768xf32>,
+          beta %b : tensor<768xf32>)
+      outs(%e2 : tensor<2x197x768xf32>)
+      {epsilon = 9.99999974E-6 : f32} : tensor<2x197x768xf32>
+
+  %e3 = tensor.empty() : tensor<2x197x768xui16>
+  %q = hip.quantize_linear(%ctx)
+      ins(%n, %out_s : tensor<2x197x768xf32>, tensor<f32>)
+      zero_point(%out_z : tensor<ui16>)
+      outs(%e3 : tensor<2x197x768xui16>)
+      {axis = 1 : i64, block_size = 0 : i64, precision = 1 : i64,
+       saturate = 1 : i64} : tensor<2x197x768xui16>
+
+  return %q : tensor<2x197x768xui16>
+}
+
+// -----
+
+// KEEP: only the input of the residual layer norm comes from a dequantize;
+// the float skip has no codes for the kernel to read.
+// CHECK-LABEL: func.func @skip_layer_norm_float_skip
+// CHECK:         hip.dequantize_linear
+// CHECK:         hip.skip_layer_norm(%{{.*}}) ins(%{{.*}}, %{{.*}}, %{{.*}} : tensor<2x64xf32>, tensor<2x64xf32>, tensor<64xf32>)
+// CHECK:         hip.quantize_linear
+func.func @skip_layer_norm_float_skip(%ctx: !hip.context, %x: tensor<2x64xui8>,
+    %skip: tensor<2x64xf32>, %g: tensor<64xf32>) -> tensor<2x64xui8> {
+  %x_s = hip.constant {value = dense<2.000000e-02> : tensor<f32>} : tensor<f32>
+  %x_z = hip.constant {value = dense<128> : tensor<ui8>} : tensor<ui8>
+  %e0 = tensor.empty() : tensor<2x64xf32>
+  %dx = hip.dequantize_linear(%ctx)
+      ins(%x, %x_s : tensor<2x64xui8>, tensor<f32>)
+      zero_point(%x_z : tensor<ui8>)
+      outs(%e0 : tensor<2x64xf32>)
+      {axis = 1 : i64, block_size = 0 : i64} : tensor<2x64xf32>
+  %e2 = tensor.empty() : tensor<2x64xf32>
+  %n = hip.skip_layer_norm(%ctx)
+      ins(%dx, %skip, %g : tensor<2x64xf32>, tensor<2x64xf32>, tensor<64xf32>)
+      outs(%e2 : tensor<2x64xf32>)
+      {epsilon = 9.99999974E-6 : f32} : tensor<2x64xf32>
+  %e3 = tensor.empty() : tensor<2x64xui8>
+  %q = hip.quantize_linear(%ctx)
+      ins(%n, %x_s : tensor<2x64xf32>, tensor<f32>)
+      zero_point(%x_z : tensor<ui8>)
+      outs(%e3 : tensor<2x64xui8>)
+      {axis = 1 : i64, block_size = 0 : i64, precision = 1 : i64,
+       saturate = 1 : i64} : tensor<2x64xui8>
+  return %q : tensor<2x64xui8>
+}

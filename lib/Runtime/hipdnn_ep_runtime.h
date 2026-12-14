@@ -1746,6 +1746,21 @@ int wrap_skip_layer_norm(RuntimeState *state, void *input, void *skip,
                          int64_t skip_num_elements, int64_t gamma_num_elements,
                          int64_t element_size_bytes, float epsilon,
                          int32_t round_sum);
+// hip.skip_layer_norm with quantized I/O: the arguments of
+// wrap_skip_layer_norm, the type of the codes (data_type), the parameters of
+// the input and the output, and those of the skip. input, skip and output
+// hold codes; gamma, beta and bias are fp32; there is no sum output.
+int wrap_skip_layer_norm_qdq(RuntimeState *state, void *input, void *skip,
+                             void *gamma, void *beta, void *bias, void *output,
+                             void *input_skip_bias_sum,
+                             int64_t input_num_elements,
+                             int64_t skip_num_elements,
+                             int64_t gamma_num_elements,
+                             int64_t element_size_bytes, float epsilon,
+                             int32_t round_sum, int64_t data_type,
+                             float input_scale, int64_t input_zp,
+                             float output_scale, int64_t output_zp,
+                             float skip_scale, int64_t skip_zp);
 
 // InstanceNormalization: y = scale * (x - mean) / sqrt(var + epsilon) + B
 // with mean/var over spatial axes of each (N, C) slice. Input is (N,C,D1..Dn).

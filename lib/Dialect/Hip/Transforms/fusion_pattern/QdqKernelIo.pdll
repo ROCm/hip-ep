@@ -41,3 +41,24 @@ Pattern HipQdqKernelIo with benefit(9) {
     replace q with fused;
   };
 }
+
+// The same for an op with two data inputs that each come from a dequantize
+// (the two addends of a residual layer norm): both stay codes, each with its
+// own parameters. The list is behind CanFuseTwoInputQdqIntoKernel
+// (hasTwoInputQdqIoKernel).
+Pattern HipQdqKernelIoTwoInputs with benefit(9) {
+  let dq_a = op<hip.dequantize_linear>(ctx: Value, input_a: Value,
+                                       scale_a: Value, tail_a: ValueRange);
+  let dq_b = op<hip.dequantize_linear>(ctx, input_b: Value, scale_b: Value,
+                                       tail_b: ValueRange);
+  let kernel_op = op<>(ctx, dq_a.0, dq_b.0, kernel_tail: ValueRange);
+  let q = op<hip.quantize_linear>(ctx, kernel_op.0, output_scale: Value,
+                                  output_tail: ValueRange);
+
+  CanFuseTwoInputQdqIntoKernel(dq_a, dq_b, kernel_op, q);
+
+  rewrite q with {
+    let fused = CreateTwoInputQdqKernelOp(dq_a, dq_b, kernel_op, q);
+    replace q with fused;
+  };
+}

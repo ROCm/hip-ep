@@ -2566,6 +2566,17 @@ HIP_KERNEL_API int hip_layer_norm_qdq(
     void* output, int64_t outer, int64_t norm_size, float epsilon,
     int hip_dtype, const hip_qdq_io_t* io);
 
+/* hip_skip_layer_norm with quantized I/O: `input`, `skip` and `output` hold
+ * codes of hip_dtype. The input is dequantized with io->in_*, the skip with
+ * skip_scale / skip_zp, and they are added in fp32; the normalized rows are
+ * quantized with io->out_*. gamma, beta and bias (the last two may be NULL)
+ * are fp32. No sum output. */
+HIP_KERNEL_API int hip_skip_layer_norm_qdq(
+    void* stream, const void* input, const void* skip, const void* gamma,
+    const void* beta, const void* bias, void* output, int64_t outer,
+    int64_t skip_rows, int64_t norm_size, float epsilon, int hip_dtype,
+    const hip_qdq_io_t* io, float skip_scale, int skip_zp);
+
 /* Residual add fused with LayerNormalization over the last axis:
  *
  *   sum = input + skip [+ bias]       (fp32)

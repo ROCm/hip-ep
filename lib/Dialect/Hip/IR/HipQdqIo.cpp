@@ -10,6 +10,7 @@
 #include "mlir/IR/Builders.h"
 
 #include <cmath>
+#include <utility>
 
 namespace mlir {
 namespace hip {
@@ -43,6 +44,58 @@ void setQdqIo(Operation *op, const QdqIo &io) {
               builder.getI64IntegerAttr(io.outputZeroPoint));
 }
 
+std::optional<QdqSecondInput> getQdqSecondInput(Operation *op) {
+  auto scale = op->getAttrOfType<FloatAttr>(kQdqInput2ScaleAttr);
+  auto zeroPoint = op->getAttrOfType<IntegerAttr>(kQdqInput2ZeroPointAttr);
+  if (!scale || !zeroPoint)
+    return std::nullopt;
+  return QdqSecondInput{static_cast<float>(scale.getValueAsDouble()),
+                        zeroPoint.getInt()};
+}
+
+void setQdqSecondInput(Operation *op, const QdqSecondInput &input) {
+  Builder builder(op->getContext());
+  op->setAttr(kQdqInput2ScaleAttr, builder.getF32FloatAttr(input.scale));
+  op->setAttr(kQdqInput2ZeroPointAttr,
+              builder.getI64IntegerAttr(input.zeroPoint));
+}
+
+/// The inclusive range of the codes of `storage`.
+static std::pair<int64_t, int64_t> codeRange(IntegerType storage) {
+  int64_t width = storage.getWidth();
+  if (storage.isUnsigned())
+    return {0, (int64_t(1) << width) - 1};
+  return {-(int64_t(1) << (width - 1)), (int64_t(1) << (width - 1)) - 1};
+}
+
+LogicalResult verifyQdqSecondInput(Operation *op, Value input, Value input2) {
+  bool hasScale = op->hasAttr(kQdqInput2ScaleAttr);
+  bool hasZeroPoint = op->hasAttr(kQdqInput2ZeroPointAttr);
+  bool quantized = getQdqIo(op).has_value();
+  if (hasScale != quantized || hasZeroPoint != quantized)
+    return op->emitOpError("takes qdq_input2_scale and qdq_input2_zp exactly "
+                           "when it takes the four qdq_* attributes");
+  if (!quantized)
+    return success();
+  auto inputType = dyn_cast<ShapedType>(input.getType());
+  auto input2Type = dyn_cast<ShapedType>(input2.getType());
+  if (!inputType || !input2Type ||
+      inputType.getElementType() != input2Type.getElementType())
+    return op->emitOpError(
+        "with qdq_* attributes reads both quantized inputs in one type");
+  QdqSecondInput second = *getQdqSecondInput(op);
+  if (!std::isfinite(second.scale) || second.scale <= 0.0f)
+    return op->emitOpError("qdq scales must be finite and positive");
+  auto storage = dyn_cast<IntegerType>(inputType.getElementType());
+  if (!storage)
+    return success(); // verifyQdqIo reports the type.
+  auto [lo, hi] = codeRange(storage);
+  if (second.zeroPoint < lo || second.zeroPoint > hi)
+    return op->emitOpError("qdq zero point ")
+           << second.zeroPoint << " is outside the range of " << storage;
+  return success();
+}
+
 LogicalResult verifyQdqIo(Operation *op, Value input, Value output) {
   int present = 0;
   for (const char *name :
@@ -68,10 +121,7 @@ LogicalResult verifyQdqIo(Operation *op, Value input, Value output) {
     if (!std::isfinite(scale) || scale <= 0.0f)
       return op->emitOpError("qdq scales must be finite and positive");
   auto storage = cast<IntegerType>(inputType.getElementType());
-  int64_t width = storage.getWidth();
-  int64_t lo = storage.isUnsigned() ? 0 : -(int64_t(1) << (width - 1));
-  int64_t hi = storage.isUnsigned() ? (int64_t(1) << width) - 1
-                                    : (int64_t(1) << (width - 1)) - 1;
+  auto [lo, hi] = codeRange(storage);
   for (int64_t zeroPoint : {io.inputZeroPoint, io.outputZeroPoint})
     if (zeroPoint < lo || zeroPoint > hi)
       return op->emitOpError("qdq zero point ")
