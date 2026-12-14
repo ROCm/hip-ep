@@ -594,6 +594,23 @@ void testRoutingSymbols() {
         "its width is the gate's");
 }
 
+/// llama.cpp's sampling reads each sampled row of the logits at a fixed
+/// offset: code of any number of rows is code of at least as many as the
+/// furthest row read needs, and only runs splits that have them.
+void testViewsBoundSymbol() {
+  Context c;
+  Tensor *x = c.named(c.tensor(kF32, {16, 5}), "ROCm0#result_norm#0");
+  Tensor *head = c.named(c.tensor(kF32, {16, 8}), "output.weight");
+  Tensor *logits = c.mulMat(head, x);
+  Tensor *row = c.view2d(logits, 8, 1, logits->nb[1], 3 * logits->nb[1]);
+  const SplitDescBuilder split(Context::forward({c.softMax(row)}),
+                               {"output.weight"});
+  const capture::SymbolSpec spec = deriveSymbols(split);
+  const auto *rows = symbolAt(spec, split.indexOf(x), 1);
+  check(rows != nullptr, "the step's rows are a symbol");
+  check(rows && rows->minimum == 4, "the fourth row read needs four rows");
+}
+
 /// Rows written by parts, each a column range of one state (llama.cpp's
 /// DFlash target writes each layer's input to its own range): one write of
 /// the joined rows, the state's whole.
@@ -632,24 +649,6 @@ void testPartialRowWrites() {
   };
   check(count("ggml.concat") == 1, "the parts' rows are joined");
   check(count("ggml.set_rows") == 1, "and written once");
-}
-
-/// llama.cpp's sampling pads the step's logits by a row and reads each row
-/// at a fixed offset: code of any number of rows is code of at least as many
-/// as the furthest row read needs, and only runs splits that have them.
-void testViewsBoundSymbol() {
-  Context c;
-  Tensor *x = c.named(c.tensor(kF32, {16, 5}), "ROCm0#result_norm#0");
-  Tensor *head = c.named(c.tensor(kF32, {16, 8}), "output.weight");
-  Tensor *padded = c.padRows(c.mulMat(head, x), 1);
-  Tensor *row = c.view2d(padded, 8, 1, padded->nb[1], 3 * padded->nb[1]);
-  const SplitDescBuilder split(Context::forward({c.softMax(row)}),
-                               {"output.weight"});
-  const capture::SymbolSpec spec = deriveSymbols(split);
-  const auto *rows = symbolAt(spec, split.indexOf(x), 1);
-  check(rows != nullptr, "the step's rows are a symbol");
-  check(rows && rows->minimum == 3,
-        "three rows and the padding's reach the fourth row");
 }
 
 /// The emitted module of a split, and how often `what` appears in it.
@@ -929,6 +928,30 @@ void testDynamicSignature() {
   check(capture::dynamicSignature(attentionSplit(1, 256)) ==
             capture::dynamicSignature(attentionSplit(6, 256)),
         "a step of one token is one too (code of many runs it)");
+  // A sparse attention's bound on the cells a row keeps follows the context.
+  capture::SplitDescription small = attentionSplit(6, 256);
+  capture::SplitDescription large = attentionSplit(6, 512);
+  small.tensors[9].opParams[4] = 259;
+  large.tensors[9].opParams[4] = 2051;
+  check(capture::dynamicSignature(small) == capture::dynamicSignature(large),
+        "a sparse attention's cell bound is no other dynamic signature");
+  // A top-k of a whole row and one of a part of a row are other code.
+  const auto topK = [](int64_t row, int64_t k) {
+    capture::SplitDescription d;
+    d.tensors.push_back(leafTensor({row, 3}));
+    d.tensors.push_back(nodeTensor("TOP_K", {0}, {k, 3}));
+    d.tensors.back().type = 26;
+    return d;
+  };
+  check(capture::dynamicSignature(topK(64, 64)) ==
+            capture::dynamicSignature(topK(100, 100)),
+        "top-k of whole rows of any length is one dynamic signature");
+  check(capture::dynamicSignature(topK(600, 512)) ==
+            capture::dynamicSignature(topK(800, 512)),
+        "so is top-k of a part of rows of any length");
+  check(capture::dynamicSignature(topK(64, 64)) !=
+            capture::dynamicSignature(topK(600, 512)),
+        "a whole row's top-k and a part's are two");
 }
 
 void testCompiledShapesFit() {
@@ -1004,6 +1027,7 @@ void testSupportedOps() {
   check(!supported(
             c.getRows(c.tensor(kQ4K, {256, 8, 2}), c.tensor(kI32, {3, 2}))),
         "no rows of a packed table per batch row");
+  check(supported(c.getRows(b, ids)), "f32 rows");
   check(supported(c.getRows(c.tensor(kF16, {256, 8}), ids)),
         "f16 rows (a cache's), as f32");
   check(supported(c.getRows(c.tensor(kI32, {1, 8}), ids)),
@@ -1070,7 +1094,6 @@ int main() {
   testReshapeFixesWidth();
   testMergedViewFixesHeads();
   testRoutingSymbols();
-  testPartialRowWrites();
   testViewsBoundSymbol();
   testPooledRows();
   testRecurrentStateWrites();
@@ -1078,6 +1101,7 @@ int main() {
   testRearrangedStateRows();
   testColumnRowWrites();
   testCastIsItsOwnDestination();
+  testPartialRowWrites();
   testDescriptionOrder();
   testDynamicSignature();
   testCompiledShapesFit();

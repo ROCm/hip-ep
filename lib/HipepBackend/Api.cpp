@@ -95,12 +95,12 @@ hipep_backend_compile(hipep_backend_ctx *ctx,
 HIPEP_BACKEND_API int hipep_backend_run(hipep_backend_code *code,
                                         void *const *tensor_data,
                                         void *stream) {
-  if (code == nullptr || tensor_data == nullptr || stream != nullptr) {
-    lastError = "no code or tensors, or a stream (reserved)";
+  if (code == nullptr || tensor_data == nullptr) {
+    lastError = "no code or tensors";
     return 1;
   }
   std::string error;
-  if (!code->engine->run(*code, tensor_data, error)) {
+  if (!code->engine->run(*code, tensor_data, stream, error)) {
     lastError = error;
     return 1;
   }

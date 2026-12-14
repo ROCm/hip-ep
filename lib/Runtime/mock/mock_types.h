@@ -31,6 +31,7 @@ struct hipDeviceProp_t {
 #define hipHostMallocDefault 0
 #define hipHostMallocMapped 0
 #define hipHostMallocNonCoherent 0
+#define hipHostMallocCoherent 0
 #define hipEventDisableTiming 0
 // Mock stub: the real flag drops hipEventRecord's system-scope fence (see
 // op_profile.cpp). The mock hipEventCreateWithFlags ignores flags, so the
@@ -62,6 +63,7 @@ extern "C" hipError_t hipEventCreateWithFlags(hipEvent_t *event,
 extern "C" hipError_t hipEventDestroy(hipEvent_t event);
 extern "C" hipError_t hipEventRecord(hipEvent_t event, hipStream_t stream);
 extern "C" hipError_t hipEventSynchronize(hipEvent_t event);
+extern "C" hipError_t hipEventQuery(hipEvent_t event);
 extern "C" hipError_t hipEventElapsedTime(float *ms, hipEvent_t start,
                                           hipEvent_t stop);
 extern "C" hipError_t hipHostGetDevicePointer(void **devPtr, void *hstPtr,

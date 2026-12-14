@@ -143,11 +143,18 @@ bool closeEnough(float actual, float expected) {
                                       1.0e-3F + 1.0e-3F * std::fabs(expected);
 }
 
+/// A kernel a case names (hip_token_major_gqa_configured) instead of the
+/// one the autotune table resolves.
+struct NamedKernel {
+  int kernel;
+};
+
 bool runCase(int64_t batchCount, int64_t queryTokens, int64_t queryHeads,
              int64_t kvHeads, int64_t cacheCapacity, int64_t headDimension,
              int64_t maskBatchCount, bool includeFullyMaskedRow,
              const char *name, std::vector<int64_t> writtenRows = {},
-             bool withSinks = false, int64_t latentValueDimension = 0) {
+             bool withSinks = false, int64_t latentValueDimension = 0,
+             bool sparse = false, const NamedKernel *named = nullptr) {
   // A latent attention reads its values from the keys' first columns.
   const bool latent = latentValueDimension > 0;
   const int64_t valueDimension = latent ? latentValueDimension : headDimension;
@@ -209,7 +216,11 @@ bool runCase(int64_t batchCount, int64_t queryTokens, int64_t queryHeads,
       const int64_t visibleThrough =
           std::min<int64_t>(cacheCapacity - 1, 3 + batch + 2 * token);
       for (int64_t cacheToken = 0; cacheToken < cacheCapacity; ++cacheToken) {
-        float maskValue = fullyMasked || cacheToken > visibleThrough
+        // A sparse attention's mask: of every three 32-key tiles, one kept
+        // for each run of 8 tokens, and of its 4-key pools every other.
+        const bool dropped = sparse && (((cacheToken / 32) + token / 8) % 3 != 0 ||
+                                        (cacheToken / 4 + token) % 2 != 0);
+        float maskValue = fullyMasked || dropped || cacheToken > visibleThrough
                               ? -std::numeric_limits<float>::infinity()
                               : (cacheToken == 1 ? -0.25F : 0.0F);
         const size_t index = static_cast<size_t>(
@@ -286,18 +297,30 @@ bool runCase(int64_t batchCount, int64_t queryTokens, int64_t queryHeads,
     return false;
   }
 
-  const int status = hip_token_major_gqa(
-      nullptr, static_cast<const float *>(queryDevice.get()), keyDevice.get(),
-      latent ? keyDevice.get() : valueDevice.get(), maskDevice.get(),
-      static_cast<float *>(outputDevice.get()), batchCount, queryTokens,
-      queryHeads, kvHeads, cacheCapacity,
+  const int64_t *writtenRowsArgument =
       writtenRows.empty()
           ? nullptr
-          : static_cast<const int64_t *>(writtenRowsDevice.get()),
-      static_cast<int64_t>(writtenRows.size()), headDimension, valueDimension,
-      headDimension, maskBatchCount, scale,
-      sinks.empty() ? nullptr : static_cast<const float *>(sinksDevice.get()),
-      scratchDevice.get(), scratchBytes);
+          : static_cast<const int64_t *>(writtenRowsDevice.get());
+  const float *sinksArgument =
+      sinks.empty() ? nullptr : static_cast<const float *>(sinksDevice.get());
+  const int status =
+      named ? hip_token_major_gqa_configured(
+                  nullptr, static_cast<const float *>(queryDevice.get()),
+                  keyDevice.get(), latent ? keyDevice.get() : valueDevice.get(),
+                  maskDevice.get(), static_cast<float *>(outputDevice.get()),
+                  batchCount, queryTokens, queryHeads, kvHeads, cacheCapacity,
+                  writtenRowsArgument, static_cast<int64_t>(writtenRows.size()),
+                  headDimension, valueDimension, headDimension, maskBatchCount,
+                  scale, sinksArgument, scratchDevice.get(), scratchBytes,
+                  named->kernel)
+            : hip_token_major_gqa(
+                  nullptr, static_cast<const float *>(queryDevice.get()),
+                  keyDevice.get(), latent ? keyDevice.get() : valueDevice.get(),
+                  maskDevice.get(), static_cast<float *>(outputDevice.get()),
+                  batchCount, queryTokens, queryHeads, kvHeads, cacheCapacity,
+                  writtenRowsArgument, static_cast<int64_t>(writtenRows.size()),
+                  headDimension, valueDimension, headDimension, maskBatchCount,
+                  scale, sinksArgument, scratchDevice.get(), scratchBytes);
   if (status != hipSuccess ||
       !checkHip(hipMemcpy(actual.data(), outputDevice.get(),
                           actual.size() * sizeof(float), hipMemcpyDeviceToHost),
@@ -366,13 +389,26 @@ bool testRejectedArguments() {
          invoke(/*H=*/8, /*G=*/2, /*D=*/64, 1.0F, 1 << 16, mask, nullptr, 1) !=
              0 &&
          invoke(/*H=*/8, /*G=*/2, /*D=*/64, 1.0F, 1 << 16, mask, &row, 0) != 0 &&
-         // Latent attention's widths with fewer than 32 query heads a key
-         // head.
+         // Key and value widths no kernel has.
          hip_token_major_gqa(nullptr, f32, buffer.get(), buffer.get(), mask,
                              static_cast<float *>(buffer.get()), /*B=*/1,
                              /*T=*/1, /*H=*/8, /*G=*/2, /*C=*/256, nullptr, 0,
-                             /*D=*/320, /*Dv=*/256, /*W=*/320, /*maskB=*/1,
-                             1.0F, nullptr, buffer.get(), 1 << 16) != 0;
+                             /*D=*/320, /*Dv=*/128, /*W=*/320, /*maskB=*/1,
+                             1.0F, nullptr, buffer.get(), 1 << 16) != 0 &&
+         // A named kernel the call cannot run: WMMA without an instantiation
+         // for the head width, or no kernel at all.
+         [&] {
+           const auto configured = [&](int64_t headDimension, int kernel) {
+             return hip_token_major_gqa_configured(
+                 nullptr, f32, buffer.get(), buffer.get(), mask,
+                 static_cast<float *>(buffer.get()), /*B=*/1, /*T=*/16,
+                 /*H=*/2, /*G=*/1, /*C=*/32, nullptr, 0, headDimension,
+                 headDimension, headDimension, /*maskB=*/1, 1.0F, nullptr,
+                 buffer.get(), 1 << 16, kernel);
+           };
+           return configured(80, HIP_TOKEN_MAJOR_GQA_KERNEL_WMMA) != 0 &&
+                  configured(64, 7) != 0;
+         }();
 }
 
 } // namespace
@@ -455,12 +491,90 @@ int main() {
               /*maskB=*/1, /*fullyMasked=*/true, "latent prefill",
               /*writtenRows=*/{}, /*withSinks=*/false,
               /*latentValueDimension=*/256);
+  // Every other latent width pair, with query groups the widest grouping
+  // does not divide: 576-wide keys and 512-wide values twenty query heads a
+  // key head (groups of four), 192 and 128 three a key head over a cache of
+  // no whole tiles (one at a time), 320 and 256 sixteen a key head.
+  bool latentWidths = true;
+  struct LatentCase {
+    int64_t tokens, queryHeads, kvHeads, capacity, keys, values;
+    const char *name;
+  };
+  const LatentCase latentCases[] = {
+      {1, 20, 1, 512, 576, 512, "latent 576/512, 20 heads decode"},
+      {21, 40, 2, 256, 576, 512, "latent 576/512, 20 heads prefill"},
+      {3, 16, 1, 512, 576, 512, "latent 576/512, 16 heads"},
+      {1, 48, 16, 100, 192, 128, "latent 192/128, 3 heads decode"},
+      {12, 48, 16, 100, 192, 128, "latent 192/128, 3 heads prefill"},
+      {5, 32, 2, 256, 192, 128, "latent 192/128, 16 heads"},
+      {1, 16, 1, 256, 320, 256, "latent 320/256, 16 heads decode"},
+      {9, 16, 1, 256, 320, 256, "latent 320/256, 16 heads prefill"},
+  };
+  for (const LatentCase &c : latentCases)
+    latentWidths &=
+        runCase(/*B=*/1, c.tokens, c.queryHeads, c.kvHeads, c.capacity, c.keys,
+                /*maskB=*/1, /*fullyMasked=*/false, c.name,
+                /*writtenRows=*/{}, /*withSinks=*/false,
+                /*latentValueDimension=*/c.values);
+  // 512-wide heads without a group that divides them, padded to one at any
+  // step's length: one query head a key head, and three.
+  const bool widestPadded =
+      runCase(/*B=*/1, /*T=*/12, /*H=*/2, /*G=*/2, /*C=*/256, /*D=*/512,
+              /*maskB=*/1, /*fullyMasked=*/false, "D=512 one head a group") &&
+      runCase(/*B=*/1, /*T=*/12, /*H=*/6, /*G=*/2, /*C=*/256, /*D=*/512,
+              /*maskB=*/1, /*fullyMasked=*/false, "D=512 three heads a group");
+  // Prompts on the matrix cores (16 tokens or more): every head width they
+  // take, twelve query heads a key head, a sparse mask whose dead tiles are
+  // skipped, two mask batches with a fully masked row, written rows.
+  const bool wmmaSparse =
+      runCase(/*B=*/1, /*T=*/40, /*H=*/24, /*G=*/2, /*C=*/512, /*D=*/256,
+              /*maskB=*/1, /*fullyMasked=*/false, "WMMA D=256 sparse prefill",
+              /*writtenRows=*/{}, /*withSinks=*/false,
+              /*latentValueDimension=*/0, /*sparse=*/true);
+  const bool wmmaBatches =
+      runCase(/*B=*/2, /*T=*/17, /*H=*/8, /*G=*/1, /*C=*/96, /*D=*/128,
+              /*maskB=*/2, /*fullyMasked=*/true, "WMMA D=128 two batches");
+  std::vector<int64_t> lastRows;
+  for (int64_t row = 40; row < 60; ++row)
+    lastRows.push_back(row);
+  const bool wmmaWritten =
+      runCase(/*B=*/1, /*T=*/20, /*H=*/8, /*G=*/2, /*C=*/64, /*D=*/64,
+              /*maskB=*/1, /*fullyMasked=*/false, "WMMA D=64 written rows",
+              lastRows);
+  // Both kernels, named by the caller.
+  bool named = true;
+  const NamedKernel kernels[] = {{HIP_TOKEN_MAJOR_GQA_KERNEL_WMMA},
+                                 {HIP_TOKEN_MAJOR_GQA_KERNEL_TILE}};
+  for (const NamedKernel &kernel : kernels) {
+    for (const int64_t width :
+         {int64_t{64}, int64_t{128}, int64_t{256}, int64_t{512}}) {
+      // The tile kernel takes 512-wide heads only in its grouped shapes.
+      if (width == 512 && kernel.kernel == HIP_TOKEN_MAJOR_GQA_KERNEL_TILE)
+        continue;
+      char name[96];
+      std::snprintf(name, sizeof(name), "kernel %d, D=%lld", kernel.kernel,
+                    static_cast<long long>(width));
+      named &= runCase(/*B=*/1, /*T=*/24, /*H=*/12, /*G=*/1, /*C=*/192, width,
+                       /*maskB=*/1, /*fullyMasked=*/true, name,
+                       /*writtenRows=*/{}, /*withSinks=*/false,
+                       /*latentValueDimension=*/0, /*sparse=*/true, &kernel);
+    }
+  }
+  // Sinks in the WMMA kernel (gpt-oss' prompt attention).
+  const NamedKernel wmmaKernel = {HIP_TOKEN_MAJOR_GQA_KERNEL_WMMA};
+  for (const int64_t width : {int64_t{64}, int64_t{128}})
+    named &= runCase(/*B=*/1, /*T=*/33, /*H=*/16, /*G=*/2, /*C=*/160, width,
+                     /*maskB=*/1, /*fullyMasked=*/false, "WMMA sinks",
+                     /*writtenRows=*/{}, /*withSinks=*/true,
+                     /*latentValueDimension=*/0, /*sparse=*/false, &wmmaKernel);
   const bool rejected = testRejectedArguments();
   return decode && fullyMaskedDecode && prefill && tiledHeads && llamaDecode &&
                  llamaPrefill && paddedGroupDecode && paddedWideGroupDecode &&
                  wideDecode && widestDecode && widestPrefill &&
                  writtenRowsDecode && writtenRowsPrefill && sinksDecode &&
-                 sinksPrefill && latentDecode && latentPrefill && rejected
+                 sinksPrefill && latentDecode && latentPrefill && latentWidths &&
+                 widestPadded && wmmaSparse &&
+                 wmmaBatches && wmmaWritten && named && rejected
              ? 0
              : 1;
 }

@@ -10,6 +10,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "OpsShared.h"
+#include "llvm/ADT/Sequence.h"
 
 using namespace mlir;
 using namespace mlir::ggml;
@@ -69,7 +70,7 @@ LogicalResult LightningIndexerOp::verify() {
 
 /// The scores and the extra cells are the picks' rows, and a block a pick.
 void TopKMaskOp::constrainOperands(ShapeConstraints &constraints) {
-  for (unsigned dimension = 1; dimension < 4; ++dimension) {
+  for (unsigned dimension : llvm::seq<unsigned>(1, 4)) {
     if (Value score = getScore())
       equateCaptured(score, 2, dimension, getTopK(), 1, dimension, constraints);
     if (Value extra = getExtra())

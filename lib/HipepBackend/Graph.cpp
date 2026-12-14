@@ -5,6 +5,7 @@
 
 #include "Graph.h"
 
+#include "llvm/ADT/Sequence.h"
 #include <algorithm>
 #include <cstring>
 #include <map>
@@ -27,7 +28,9 @@ const hipep_backend_tensor_desc &tensorAt(const hipep_backend_split_desc &desc,
 }
 
 std::string compatibilityError(const hipep_backend_split_desc &desc) {
-  if (desc.abi != HIPEP_BACKEND_ABI_VERSION)
+  // ABI 7 changed only what a run may be handed (a stream): a description
+  // of ABI 6 is one of 7.
+  if (desc.abi != HIPEP_BACKEND_ABI_VERSION && desc.abi != 6)
     return "a description of ABI " + std::to_string(desc.abi) + ", not " +
            std::to_string(HIPEP_BACKEND_ABI_VERSION);
   if (desc.tensor_size < sizeof(hipep_backend_tensor_desc))
@@ -106,7 +109,7 @@ Graph::Graph(const hipep_backend_split_desc &desc) {
   // is nothing; one of rows of nothing - a step's h_nextn rows when it
   // outputs none - is made one row like the rows it views.)
   std::set<const hip::ggml::Tensor *> inert;
-  for (size_t i = 0; i < n; ++i) {
+  for (size_t i : llvm::seq<size_t>(n)) {
     hip::ggml::Tensor &tensor = storage_[i];
     if (hip::ggml::nelements(tensor) != 0)
       continue;
@@ -161,10 +164,10 @@ Graph::Graph(const hipep_backend_split_desc &desc) {
     }
     if (insidePadded) {
       size_t reach = x->viewOffs + x->nb[0];
-      for (int d = 0; d < 4; ++d)
+      for (int d : llvm::seq<int>(4))
         reach += static_cast<size_t>(x->ne[d] - 1) * x->nb[d];
       size_t room = x->viewSrc->nb[0];
-      for (int d = 0; d < 4; ++d)
+      for (int d : llvm::seq<int>(4))
         room += static_cast<size_t>(x->viewSrc->ne[d] - 1) * x->viewSrc->nb[d];
       if (reach > room)
         throw std::runtime_error("a view of no elements outside the row its "

@@ -75,43 +75,45 @@ weights in any of GGML's block formats but the ternary ones
 the I-quants IQ1_S to IQ4_XS, and Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL and
 MXFP4) or dense F32/F16, F16 KV caches, and the operations
 `lib/HipepBackend/Ops.cpp` lists - `ADD`, `MUL`, `RMS_NORM`, `MUL_MAT` (by
-packed, F32, F16 or BF16 weights; a packed weight of a matrix per head, a
-latent attention's, decoded each run for a dense batched product), `ROPE` (normal, NEOX and multi-section,
-with YaRN), `GLU` (SwiGLU, SWIGLU_OAI, GEGLU and GEGLU_ERF,
-of two operands or the halves of one), `GET_ROWS` (F32 or I32, F16 by one
-vector of indices, or the rows of one packed table, decoded), `SET_ROWS` (F32 rows
-into an F16 cache, or an F32 state), `FLASH_ATTN_EXT` (masked, with or without attention sinks,
-head widths 40 to 128, 256 and, grouped, 512, and a latent attention's
-320-wide keys whose first 256 columns are its values, 32 query heads a key
-head, on llama.cpp's tile kernel), the views (`VIEW`,
-`RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`,
-`SUM_ROWS`, `SUB`, `DIV`, `SCALE` and `CLAMP`, the experts' `MUL_MAT_ID`
-and their biases' `ADD_ID`, `PAD` (zeros; llama.cpp's backend sampling
-pads the logits by a row) and `REPEAT` (also of one to the
-step's rows); and hybrid models' recurrent layers
-(Qwen3.5/3.6, Mamba-2): `SSM_CONV`, `GATED_DELTA_NET` (a gate per value head),
-`SSM_SCAN` (one decay a head, states of up to 256), `UNARY`
-(SiLU, sigmoid, softplus, exp, neg, tanh, abs, sign, ReLU, GELU, floor,
-ceil), `CONT`, `CPY`, `FILL` (F32 or F16), `CONCAT` and `ARANGE`, their
-states updated in place; and `SQR`, `SQRT`, `LOG` and `POOL_1D` (windows that tile a row:
-attention temperature tuning, a squared ReLU). Several sequences are
-taken over one KV cache (`-kvu`); a cache of a stream per sequence is refused.
-With them it takes DFlash speculative decoding (`--spec-type draft-dflash`):
-the target's verifying step, which writes the layers' inputs the draft reads
-into column ranges of one F32 state, and the draft's steps; multi-token
-prediction (`draft-mtp`, the target's own next-token layer); and DFlash2's
-(`draft-dflash2`), whose draft adds token-wise convolutions (`REPEAT`,
-left-padded views) and a selector over the top candidates (rows of packed
-selector embeddings, a batched product). It takes Qwen3.8-Flash's
-hyper-connections and sparse attention too: `DSV4_HC_PRE` and `DSV4_HC_POST`
-(the streams mixed into a block's input and its output back into them, as
-`hip.hyper_connection_pre_mix` and `hip.hyper_connection_post_mix`),
+packed, F32, F16 or BF16 weights; a packed weight of a matrix per head, a latent
+attention's, decoded each run for a dense batched product), `ROPE` (normal, NEOX
+and multi-section, with YaRN), `GLU` (SwiGLU, SWIGLU_OAI, GEGLU and GEGLU_ERF,
+of two operands or the halves of one), `GET_ROWS` (F32 or I32, F16 by one vector
+of indices, or the rows of one packed table, decoded), `SET_ROWS` (F32 rows into
+an F16 cache, or an F32 state), `FLASH_ATTN_EXT` (masked, with or without
+attention sinks, the key and value widths of llama.cpp's tile kernel,
+`hip/token_major_gqa_abi.h`: alike from 40 to 512, or a latent attention's keys
+whose first columns are its values, with any number of query heads a key head),
+the views (`VIEW`, `RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`,
+`ARGSORT`, `TOP_K` (more than 32 a row of F32 by a radix selection, others by
+sorting each row whole; as many as the row, each row's indices), `SUM_ROWS`,
+`SUB`, `DIV`, `SCALE` and `CLAMP`, the experts' `MUL_MAT_ID` and their biases'
+`ADD_ID`, `PAD` (zeros; llama.cpp's backend sampling pads the logits by a row)
+and `REPEAT` (also of one to the step's rows); and hybrid models' recurrent
+layers (Qwen3.5/3.6, Mamba-2): `SSM_CONV`, `GATED_DELTA_NET` (a gate per value
+head), `SSM_SCAN` (one decay a head, states of up to 256), `UNARY` (SiLU,
+sigmoid, softplus, exp, neg, tanh, abs, sign, ReLU, GELU, floor, ceil), `CONT`,
+`CPY`, `FILL` (F32 or F16), `CONCAT` and `ARANGE`, their states updated in
+place; and `SQR`, `SQRT`, `LOG` and `POOL_1D` (windows that tile a row:
+attention temperature tuning, a squared ReLU); and hyper-connections'
+`DSV4_HC_PRE` and `DSV4_HC_POST` (the streams mixed into a block's input and its
+output back into them, as `hip.hyper_connection_pre_mix` and
+`hip.hyper_connection_post_mix`; a mixed value a packed projection reads written
+in Q8_1 as well; a post mix and the next mix's normalization as one
+`hip.hyper_connection_post_mix_norm`); and sparse attention's
 `LIGHTNING_INDEXER` (the indexer's scores: two products around a ReLU, plus the
-mask) and `TOP_K_MASK` (a mask that keeps the picked blocks' cells, a scatter
-of the picks into each row), with `TOP_K` of more than 32 a row (each row
-sorted whole) or as many as the row (each row's indices). Whatever it does not
-compile, ggml-hip runs (`HIPEP_BACKEND_OPS` narrows what it compiles, as a
-model it takes in part).
+mask; one stream's as `hip.lightning_indexer`, one kernel) and `TOP_K_MASK` (a
+mask that keeps the picked blocks' cells, `hip.top_k_mask`). Several sequences
+are taken over one KV cache (`-kvu`); a cache of a stream per sequence is
+refused. With them it takes DFlash speculative decoding (`--spec-type
+draft-dflash`): the target's verifying step, which writes the layers' inputs the
+draft reads into column ranges of one F32 state, and the draft's steps;
+multi-token prediction (`draft-mtp`, the target's own next-token layer); and
+DFlash2's (`draft-dflash2`), whose draft adds token-wise convolutions (`REPEAT`,
+left-padded views) and a selector over the top candidates (rows of packed
+selector embeddings, a batched product). Whatever it does not compile, ggml-hip
+runs (`HIPEP_BACKEND_OPS` narrows what it compiles, as a model it takes in
+part).
 
 ## The library
 
@@ -122,7 +124,7 @@ model it takes in part).
 | `hipep_backend_supports(ctx, node)` | whether it compiles an operation, its sources and what it views |
 | `hipep_backend_find(ctx, split, status)` | code compiled already, here or in the cache, for the split's sizes or with dynamic shapes that fit it; null otherwise, `status` saying why: being compiled (`HIPEP_BACKEND_STATUS_COMPILING`), not compiled (`_NOT_COMPILED`), never from this context (`_REFUSED`), or a description it does not read (`_INVALID`) |
 | `hipep_backend_compile(ctx, split, wait, status)` | the split compiled on this thread (`wait`) or in the background; a split the compiler refused is not tried again, here or in a later process; one whose code could not be made or loaded (the disk, the device's memory) not in this process; find and compile say so (`status`) |
-| `hipep_backend_run(code, data, NULL)` | the code on the split's tensors' memory, `data[i]` tensor `i`'s |
+| `hipep_backend_run(code, data, stream)` | the code on the split's tensors' memory, `data[i]` tensor `i`'s: with a stream, ordered after its work and before its later work by events, the call returning without waiting (a kernel's error surfacing at a later run); with NULL, returning when done |
 | `hipep_backend_close(ctx)` | waits for a compile under way |
 | `hipep_backend_last_error(ctx)` | why the last call on this thread returned nothing |
 
@@ -131,7 +133,7 @@ A split is described in plain C (`hipep_backend_split_desc`, an array of
 name, type, extents, strides, sources, view and `op_params`, and what ggml's
 tensor does not say of itself - its role (a weight, a cache, an input),
 whether the split computes it, whether it is read after the split
-(`HIPEP_BACKEND_ABI_VERSION` 6). The library rebuilds the description as ggml tensors of its own
+(`HIPEP_BACKEND_ABI_VERSION` 7; a description of ABI 6 is one of 7, which changed only what a run may be handed). The library rebuilds the description as ggml tensors of its own
 (`lib/HipepBackend/Graph.cpp`, metadata only). A description is the
 caller's, valid during the call: a compile in the background works on a copy.
 
@@ -146,7 +148,9 @@ what it views, depth first), then the node -, and the library checks it;
    description without the names: equal splits are one) in this process or
    the cache (`<signature>/`), else code compiled with dynamic shapes for its
    *dynamic signature* - the signature without extents, strides and view
-   offsets but for the weights' and the written caches' - in
+   offsets but for the weights' and the written caches', with whether a top-k
+   takes its whole row, nor a flash attention's bound on the cells a sparse
+   attention keeps - in
    `d<dynamic signature>-<n>/`, its `n`th generation, when its shapes
    (`shapes.json`) fit and it hands out every node the split does. A dynamic
    signature keeps a code for each assignment of symbols it was compiled
@@ -177,11 +181,8 @@ what it views, depth first), then the node -, and the library checks it;
    and which outputs may be written into an input's memory (a cache updated
    in place, which `ProveStateDonation.cpp` proves from the graph).
 3. **Run**: the bitcode is JIT-loaded as the execution provider loads its
-   models, the kernel library found beside `libhipep_backend.so` - but the
-   runtime's bitcode compiled once in the process, and each code in a
-   JITDylib of its own linking against it
-   (`LlvmIrJit::createSharingRuntime`: a code's load is its own bitcode's
-   compile, not the runtime's again), and run
+   models (`LlvmIrJit`: the runtime's bitcode linked in, the kernel library
+   found beside `libhipep_backend.so`), and run
    through the artifact ABI (`inference_init`, `inference_compute`, the output
    allocator) on the split's tensors where ggml put them - inputs read in
    place, outputs written to their tensors' memory (first to a buffer of the
@@ -194,14 +195,21 @@ what it views, depth first), then the node -, and the library checks it;
    raw ones in one cache row) are written whole too: the rows' other columns
    read back (`ggml.get_rows` of the state's column ranges) and joined with the
    new ones. A view of a state's columns built before a write and read after it
-   reads what the state holds then, rebuilt from it. The
-   state's last write hands it on. A state leaves as all of it also where
+   reads what the state holds then, rebuilt from it. The state's last write
+   hands it on. A state leaves as all of it also where
    that write (`SET_ROWS`, `CPY`) wrote some of it: the code's output is the
    whole state, at the state's memory. The gated delta rule's kept states,
    copied into a recurrent state's slots (llama.cpp's speculative decoding
    keeps one per token it may roll back), are written there by the rule
    itself (`hip.gated_delta_net_ggml_cache`) rather than after its attention
-   and then copied. A packed
+   and then copied; a one-slot cache's (one sequence, no rollback) is read
+   and written in place, and one sequence's rule over the packed rows of
+   its convolution (q, k and v heads of one row, the gate and beta of their
+   projections' columns) is `hip.gated_delta_net_ggml_packed`. A
+   convolution of one sequence (`SSM_CONV`) with its state carried in a
+   cache is `hip.ssm_conv_ggml_cache`, which reads the state's columns and
+   a projection's columns (Mamba-2's xBC, with its bias) in place and writes
+   the next state back; the scan reads xBC as the convolution left it. A packed
    weight is a `u8` input of its blocks, which the K-quant kernels read
    where llama.cpp loaded them.
 
@@ -278,7 +286,7 @@ Built with `HIPDNN_EP_BUILD_GGML`, where hip-ep keeps the like of it:
 `convert-ggml-to-hip` emits `hip` IR only. Besides hip-ep's element-wise,
 `rms_norm`, `rope`, `gather`, `cast`, `swiglu`, `matmul`, `top_k` and
 `scatter_nd` (a cache's new rows), the ggml splits use these, defined with the
-rest of the dialect (`include/hip/Dialect/IR/HipOps.td`, `HipKQuantOps.cpp`)
+rest of the dialect (`include/hip/Dialect/Hip/IR/HipOps.td`, `HipKQuantOps.cpp`)
 and lowered to the runtime (`lib/Runtime/real/kquant.cpp`, `moe_route.cpp`,
 `token_major_gqa.cpp`, `ssm_scan.cpp`) and its kernels
 (`lib/Runtime/Kernels/hip/kquant`, `token_major_gqa`, `ssm_scan`, and QMoE's
@@ -287,27 +295,85 @@ routing in `qmoe_kernel.hip`):
 | op | |
 |---|---|
 | `hip.kquant_matmul` | an F32 activation times packed weights read in place |
-| `hip.quantize_q8_1` | an activation in Q8_1 blocks, for several projections to share |
-| `hip.skip_rms_norm_q8_1` | `hip.skip_rms_norm` whose normalized value only projections read, in Q8_1 |
+| `hip.quantize_q8_1` | an activation in Q8_1 blocks, for several projections to share; with the elementwise work that made it done on the way (a scaled SiLU, a squared ReLU, a sigmoid gate; `QuantizePrologueFusion.cpp`) |
+| `hip.skip_rms_norm_q8_1` | `hip.skip_rms_norm` whose normalized value projections read, in Q8_1, and in F32 too for its other readers; its addend optionally RMS-normalized first (a sandwich norm's post-norm) |
+| `hip.quantize_q8_1_row_scaled` | each row divided by a power of two of its largest magnitude, in Q8_1 blocks, and the divisors (llama.cpp's rescaling before an expert's down projection) |
 | `hip.kquant_matmul_q8_1` | a projection of a Q8_1 activation (MMVQ, or llama.cpp's MMQ tiles), of rows from `row_offset` of its weight |
+| `hip.kquant_matmul_q8_1_parts` | two to four projections of one Q8_1 activation and format (a layer's Q, K and V; the parts of a fused projection), one launch for a decode step's row (`ProjectionMerging.cpp`) |
 | `hip.kquant_swiglu_q8_1` | the gate and up projections of a Q8_1 activation and their SwiGLU or GEGLU |
 | `hip.kquant_mul_mat_id_q8_1` | each route by its expert's matrix (MUL_MAT_ID; MMQ over expert-sorted rows for a prompt), with the expert's bias (ADD_ID) |
-| `hip.kquant_mul_mat_id_swiglu_q8_1` | the experts' gate and up projections, their biases and their SwiGLU or SWIGLU_OAI |
-| `hip.kquant_mul_mat_id_weighted_sum_q8_1` | the experts' down projections and biases summed by the routes' weights |
+| `hip.kquant_mul_mat_id_swiglu_q8_1` | the experts' gate and up projections, their biases and their SwiGLU, SWIGLU_OAI or GEGLU; the gate and up rows of one fused gate-up weight too |
+| `hip.kquant_mul_mat_id_weighted_sum_q8_1` | the experts' down projections and biases summed by the routes' weights, plus a shared expert's output - or its down projection (Q8_0), made here |
+| `hip.row_program` | a chain of row-wise ops - RMS norms, products by weight vectors and scalars, sums of rows, F32 and Q8_1 stores - in one launch, the rows in registers throughout |
+| `hip.prefetch` | a projection's leading weights read into the last-level cache on a side stream while latency-bound work runs (memref form, `hip-ggml-weight-prefetch`) |
 | `hip.token_major_gqa` | grouped-query attention over a token-major F16 KV cache under an additive mask, with attention sinks, its values the cache's or the keys' first columns (llama.cpp's tile kernel) |
-| `hip.ssm_scan` | a Mamba-2 layer's selective state-space scan (GGML's SSM_SCAN, one decay a head): the outputs, then each sequence's final state |
+| `hip.set_rows` | rows written into a cache or state at row indices, rounded to its type as they are written, and rotated first when a RoPE's only reader is the write (a key cache's update); a state written twice in one step is written in place, and rows gathered from a range of its columns are gathered whole, so no step copies a state |
+| `hip.head_norm_rope` | each attention head of a row RMS-normalized, rotated as `hip.rope` rotates it and scaled, in one pass (a query's preparation for attention) |
+| `hip.ssm_scan` | a Mamba-2 layer's selective state-space scan (GGML's SSM_SCAN, one decay a head): the outputs, then each sequence's final state (or the states over the cache they were read from), with D x and dt's bias added on the way |
+| `hip.rms_norm_q8_1` | an RMS norm of a row's groups (a weight a group, or one for all), its input optionally a SwiGLU's (Mamba-2's gated norm), in Q8_1 |
 
 The packed-weight kernels read the K-quants Q4_K, Q5_K and Q6_K with products
 of their own and every other format through one decoder of 32 values
 (`kquant_group_view.h`); MMQ takes every format but IQ1_M, and a K of 32-value
-blocks that is no whole number of its 256-value steps with the rest added on
-top (`hip_kquant_tail_q8_1`). An ADD_ID of an expert product's bias is
+blocks that is no whole number of its 256-value steps with its last step
+shifted back to end with the rows. A dense product of few tiles over a long K is
+split over K: each part a sample of the launch, its sums in the MMQ scratch,
+added after in part order (the scratch sized for them too). An ADD_ID of an
+expert product's bias is
 converted to a gather and an add, which `KQuantMoeFusion.cpp` folds into the
 product; the fusions carry it from there. A projection read only in column
 ranges - a fused QKV or gate-up weight's parts, as views or a one-operand GLU's
 halves - becomes a projection of each range's rows of the weight
 (`row_offset`), read in place, so no part is copied out of the product and the
-gate-up halves fuse with their GLU (`KQuantSwiGluFusion.cpp`).
+gate-up halves fuse with their GLU (`KQuantSwiGluFusion.cpp`). A
+quantization of a product's whole output (a GLU's, or a projection's squared
+ReLU) is done by the product itself: its optional `quantized_output`, which
+the decode kernels write as they write the output - the lane group that
+completes a Q8_1 block quantizes it, counting the block's values in a
+per-session counter buffer - and other paths quantize after. A shared
+expert's down projection added to the routes' weighted sum is made by the
+weighted sum, and a per-expert output scale gathered by the routes' experts
+is applied by it too. The GLU of a fused gate-up weight's routed product's
+halves is one routed GLU of the weight's gate and up rows.
+
+The row-wise ops between projections are gathered into `hip.row_program`s
+(`RowProgramFusion.cpp`): values related through elementwise ops share their
+rows, and an op joins the earliest program of its rows at which all it reads
+is there, so work only moves earlier; a sandwich-norm block's post-norms,
+residual adds, layer scale and the next norm's quantization become one launch.
+
+On the pooled memref IR, `hip-ggml-weight-prefetch` reads the next dense
+projection's leading weights into the last-level cache on a side stream after
+each streaming op, as many as the latency-bound kernels before the projection
+should take to run (`hip.prefetch`; `HIPDNN_EP_PREFETCH_SCALE` scales the
+budgets, 0 turns them off); an attention in between passes the bytes its cache
+streams, and over 16 MB the prefetch is dropped.
+
+For a prompt, a `hip.kquant_swiglu_q8_1`'s gate and up projections are one MMQ
+pass where a tile divides their rows (`hip_kquant_mmq_glu_from_q8_1`, and for
+the routed experts' `hip_kquant_mmq_moe_glu`): a tile's first half of rows are
+the gate's, the second the same rows of up's, and the tile writes their GLU, so
+neither product is stored. The parts of `hip.kquant_matmul_q8_1_parts` share
+one packing of their activation and run as one MMQ launch. A projection's F32
+activation is quantized straight into MMQ's layout - for a format that reads
+the Q8_1 blocks' sums, as `hip_quantize_q8_1` quantizes it - unless K has
+values past its 256-value steps, which are packed from standard Q8_1 rows.
+
+Three kernel choices follow the shape: the kernel of a `hip.token_major_gqa`
+call (the matrix-core kernel in one of its instantiations, or llama.cpp's tile
+kernel), the tile width of an MMQ product, and the launch of an MMVQ (decode)
+product - the lanes an output column takes and the threads a workgroup holds.
+Each comes from a measured per-arch table embedded in `custom_kernels_<arch>`,
+resolved as GQA's and MatMulNBits' tables are - nearest measured point in
+weighted log2 space, a validator that skips configs the call cannot run, a
+compiled-in heuristic where the table has no usable point (`token_major_gqa`,
+`kquant_mmq` and `kquant_mmvq` under `lib/Runtime/Kernels/hip/autotune`, whose
+READMEs describe the sweeps that measure a new shape or arch into the table).
+| `hip.lightning_indexer` | a sparse attention's indexer scores of one stream: each key's weighted ReLU'd dot products with a token's query heads, plus the mask (WMMA for a prompt's f16 keys) |
+| `hip.select_top_k` | each row's k largest, in no order (GGML's TOP_K of more picks than one pass of `hip.top_k` takes), by a radix selection |
+| `hip.top_k_mask` | the mask of the cells a sparse attention's picks keep - picks or picks of blocks, those of a score of minus infinity dropped, extra cells - minus infinity elsewhere |
+| `hip.moe_route` | a mixture of experts' routing - a softmax or a biased sigmoid gate, top-k and weights - in one kernel (QMoE's routing, in llama.cpp's forms) |
+| `hip.ggml_dense_matmul` | F32 rows by one dense f32, f16 or bf16 matrix: a decode step's few rows read it as stored (`hip_ggml_gemv`), a prompt's by a matrix of at most 8 outputs in one kernel that reads the rows in order (`hip_ggml_narrow_matmul`), wider ones by hipBLASLt, the weight widened first |
 | `hip.strided_gather` | a strided read of a buffer made dense, offset and strides at run time: a view no slice of its storage is |
 
 A view is a strided read of the nearest dense value of its chain, which GGML
@@ -320,7 +386,6 @@ scan packs after its rows, read as heads), a slice of the root's elements;
 otherwise (windows that overlap, a transposing read) `hip.strided_gather`
 copies its elements. A start or extent that varies with the request is read
 off the input that carries its symbol.
-| `hip.moe_route` | a mixture of experts' routing - gate, top-k and weights - in one kernel (QMoE's routing, in llama.cpp's forms) |
 
 ## Checking it
 
@@ -328,7 +393,7 @@ off the input that carries its symbol.
 |---|---|
 | `MorphizenMLIRLitTests` (lit feature `hip_ggml`) | the `ggml` dialect, `convert-ggml-to-hip` and the `ggml-to-hip-pipeline` |
 | `HipepBackendUnitTest` | `hipep-backend-test`: descriptions of CPU-built graphs, the sizes their operations make one, dynamic signatures and fits |
-| `ctest -L custom-kernels-gpu` (`test/runtime/custom_kernels`) | the packed-weight, Q8_1, routing, token-major GQA and selective scan kernels on a gfx1151 GPU (built with hip-ep, without `HIPDNN_EP_BUILD_GGML`) |
+| `ctest -L custom-kernels-gpu` (`test/runtime/custom_kernels`) | the packed-weight, Q8_1, token-major GQA, selective scan and routing kernels on a gfx1151 GPU (built with hip-ep, without `HIPDNN_EP_BUILD_GGML`) |
 | `test-backend-ops -b ROCm0 -o MUL_MAT` (llama.cpp, `HIPEP_BACKEND_WAIT=1`) | an operation against ggml's CPU backend, every case compiled |
 
 End to end, against ggml-hip in the same llama.cpp build: the same greedy

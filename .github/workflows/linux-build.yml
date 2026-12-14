@@ -9,6 +9,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   merge_group:
+    types: [checks_requested, destroyed]
   push:
     branches: [main, "release/**", "gpuep/releases/**"]
 
@@ -16,9 +17,13 @@ permissions:
   contents: read
   actions: read
 
+# A merge-queue run's ref is its queue branch, which GitHub names per group.
+# The run is cancelled when its group is destroyed (removal, or a rebuild that
+# replaces it). The destroyed event shares the key and its build is skipped
+# below. Merge queue runs are not baselines: later runs read only push runs.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
 
 env:
   # Pins (kept in lockstep with cmake/deps.txt).
@@ -32,10 +37,7 @@ env:
   # Space-separated microsoft/onnxruntime-genai PR numbers fetched from
   # pull/<n>.diff and applied on top of v<OGA_VERSION>. Part of the OGA cache
   # key. Remove a PR once it lands in the pinned OGA release.
-  # NOTE: Temporarily use a onnxruntime-genai fork until issues with original repo availability are resolved.
-  #       The fork has PR 2875 applied in v0.19.0 branch.
-  # OGA_PR_PATCHES: "2875"
-  OGA_PR_PATCHES: ""
+  OGA_PR_PATCHES: "2875"
   # The GPU arch the artifact targets. CI runners have no GPU, so it is passed
   # explicitly (build.py auto-detects from /sys on a real GPU host).
   HIP_ARCHITECTURES: gfx11-generic
@@ -43,6 +45,9 @@ env:
 
 jobs:
   build_required:
+    # A destroyed merge group has nothing to build. Its run only exists to
+    # cancel the run of the group it replaces (see concurrency).
+    if: github.event.action != 'destroyed'
     uses: ./.github/workflows/build-required.yml
 
   llvm:
@@ -155,9 +160,7 @@ jobs:
         if: steps.cache-ort.outputs.cache-hit != 'true'
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          # NOTE: Temporarily use an onnxruntime fork until issues with original repo availability are resolved.
-          #repository: Microsoft/onnxruntime
-          repository: mingyueliuh/onnxruntime
+          repository: Microsoft/onnxruntime
           ref: v${{ env.ONNXRUNTIME_VERSION }}
           path: source-onnxruntime
           submodules: true
@@ -420,9 +423,7 @@ jobs:
         if: steps.cache-oga.outputs.cache-hit != 'true'
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          # NOTE: Temporarily use a onnxruntime-genai fork until issues with original repo availability are resolved.
-          #repository: microsoft/onnxruntime-genai
-          repository: pschlan-amd/onnxruntime-genai
+          repository: microsoft/onnxruntime-genai
           ref: v${{ env.OGA_VERSION }}
           submodules: recursive
           path: onnxruntime-genai

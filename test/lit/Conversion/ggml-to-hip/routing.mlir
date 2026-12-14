@@ -4,6 +4,7 @@
 // RUN: split-file %s %t
 // RUN: hip-mlir-opt %t/route.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=ROUTE
 // RUN: hip-mlir-opt %t/fused.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FUSED
+// RUN: hip-mlir-opt %t/sigmoid.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=SIGMOID
 // RUN: hip-mlir-opt %t/delayed.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=DELAYED
 // RUN: hip-mlir-opt %t/scale-clamp.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=SCALE-CLAMP
 // RUN: hip-mlir-opt %t/top-k.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=TOP-K
@@ -129,6 +130,71 @@ func.func @fused(%logits: tensor<1x1x4x8xf32>)
   return %scaled, %selected : tensor<1x4x2x1xf32>, tensor<1x1x4x2xi32>
 }
 
+// A sigmoid gate whose experts are selected by the sigmoid plus a bias, an
+// expert's weight its sigmoid alone, then normalized and scaled (llama.cpp's
+// LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID with exp_probs_b): one hip.moe_route
+// with the bias.
+
+// SIGMOID-LABEL: func.func @sigmoid(
+// SIGMOID-SAME: %[[LOGITS:[^:]*]]: tensor<1x1x4x8xf32>, %[[BIAS:[^:]*]]: tensor<1x1x1x8xf32>
+// SIGMOID: %[[FUSION:.*]]:2 = hip.moe_route
+// SIGMOID-SAME: ins(%[[LOGITS]] : tensor<1x1x4x8xf32>) bias(%[[BIAS]] : tensor<1x1x1x8xf32>)
+// SIGMOID-SAME: denominator_floor = 6.10351563E-5 : f32
+// SIGMOID-SAME: gate = "sigmoid"
+// SIGMOID-SAME: k = 2 : i64
+// SIGMOID-SAME: scale = 2.500000e+00 : f32
+// SIGMOID-NOT: hip.sigmoid
+// SIGMOID-NOT: hip.top_k
+// SIGMOID-NOT: hip.add
+// SIGMOID: return %{{.*}}, %[[FUSION]]#1
+// SIGMOID-NOT: ggml.
+
+//--- sigmoid.mlir
+func.func @sigmoid(%logits: tensor<1x1x4x8xf32>, %bias: tensor<1x1x1x8xf32>)
+    -> (tensor<1x4x2x1xf32>, tensor<1x1x4x2xi32>) {
+  %probs = "ggml.unary"(%logits) <{unary_kind = #ggml.unary_kind<sigmoid>}> {
+    ggml.contiguous = true, ggml.nb = [4, 32, 128, 128], ggml.ne = [8, 4, 1, 1]
+  } : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x8xf32>
+  %planes = "ggml.reshape"(%probs) {
+    ggml.contiguous = true, ggml.nb = [4, 4, 32, 128], ggml.ne = [1, 8, 4, 1]
+  } : (tensor<1x1x4x8xf32>) -> tensor<1x4x8x1xf32>
+  %biased = "ggml.add"(%probs, %bias) {
+    ggml.contiguous = true, ggml.nb = [4, 32, 128, 128], ggml.ne = [8, 4, 1, 1]
+  } : (tensor<1x1x4x8xf32>, tensor<1x1x1x8xf32>) -> tensor<1x1x4x8xf32>
+  %sorted = "ggml.argsort"(%biased) <{order = #ggml.sort_order<descending>}> {
+    ggml.contiguous = true, ggml.nb = [4, 32, 128, 128], ggml.ne = [8, 4, 1, 1]
+  } : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x8xi32>
+  %selected = "ggml.view"(%sorted) <{
+    byte_offset = 0 : i64, byte_strides = [4, 32, 128, 128]
+  }> {
+    ggml.contiguous = false, ggml.nb = [4, 32, 128, 128], ggml.ne = [2, 4, 1, 1]
+  } : (tensor<1x1x4x8xi32>) -> tensor<1x1x4x2xi32>
+  %weights = "ggml.get_rows"(%planes, %selected) {
+    ggml.contiguous = true, ggml.nb = [4, 4, 8, 32], ggml.ne = [1, 2, 4, 1]
+  } : (tensor<1x4x8x1xf32>, tensor<1x1x4x2xi32>) -> tensor<1x4x2x1xf32>
+  %rows = "ggml.reshape"(%weights) {
+    ggml.contiguous = true, ggml.nb = [4, 8, 32, 32], ggml.ne = [2, 4, 1, 1]
+  } : (tensor<1x4x2x1xf32>) -> tensor<1x1x4x2xf32>
+  %sum = "ggml.sum_rows"(%rows) {
+    ggml.contiguous = true, ggml.nb = [4, 4, 16, 16], ggml.ne = [1, 4, 1, 1]
+  } : (tensor<1x1x4x2xf32>) -> tensor<1x1x4x1xf32>
+  %floored = "ggml.clamp"(%sum) <{
+    minimum = 6.103515625e-05 : f32, maximum = 0x7F800000 : f32
+  }> {
+    ggml.contiguous = true, ggml.nb = [4, 4, 16, 16], ggml.ne = [1, 4, 1, 1]
+  } : (tensor<1x1x4x1xf32>) -> tensor<1x1x4x1xf32>
+  %normalized = "ggml.div"(%rows, %floored) {
+    ggml.contiguous = true, ggml.nb = [4, 8, 32, 32], ggml.ne = [2, 4, 1, 1]
+  } : (tensor<1x1x4x2xf32>, tensor<1x1x4x1xf32>) -> tensor<1x1x4x2xf32>
+  %routes = "ggml.reshape"(%normalized) {
+    ggml.contiguous = true, ggml.nb = [4, 4, 8, 32], ggml.ne = [1, 2, 4, 1]
+  } : (tensor<1x1x4x2xf32>) -> tensor<1x4x2x1xf32>
+  %scaled = "ggml.scale"(%routes) <{scale = 2.5 : f32, bias = 0.0 : f32}> {
+    ggml.contiguous = true, ggml.nb = [4, 4, 8, 32], ggml.ne = [1, 2, 4, 1]
+  } : (tensor<1x4x2x1xf32>) -> tensor<1x4x2x1xf32>
+  return %scaled, %selected : tensor<1x4x2x1xf32>, tensor<1x1x4x2xi32>
+}
+
 // Raw logits selected, then a softmax over the selection: the route's
 // delayed softmax.
 
@@ -228,19 +294,14 @@ func.func @top_k_whole(%input: tensor<1x1x4x8xf32>) -> tensor<1x1x4x8xi32> {
   return %top : tensor<1x1x4x8xi32>
 }
 
-// More than hip.top_k selects in one pass, from a row too short for two: the
-// row sorted whole, its first k indices gathered.
+// More than hip.top_k selects in one pass, from a row too short for two (a
+// sparse attention's picks among its blocks): hip.select_top_k, a selection
+// in no order as GGML's.
 
 // TOP-K-SORT-LABEL: func.func @top_k_sort(
-// TOP-K-SORT: %[[SORTED:.*]]:2 = hip.top_k
-// TOP-K-SORT-SAME: tensor<1x1x4x48xf32>, tensor<1x1x4x48xi64>
-// TOP-K-SORT: %[[COLUMNS:.*]] = hip.range
-// TOP-K-SORT-SAME: : tensor<40xi64>
-// TOP-K-SORT: %[[FIRST:.*]] = hip.gather(%{{.*}}) ins(%[[SORTED]]#1, %[[COLUMNS]] : tensor<1x1x4x48xi64>, tensor<40xi64>)
-// TOP-K-SORT-SAME: {axis = 3 : i64}
-// TOP-K-SORT-NOT: tensor.extract_slice
-// TOP-K-SORT: hip.cast
-// TOP-K-SORT-SAME: ins(%[[FIRST]] : tensor<1x1x4x40xi64>)
+// TOP-K-SORT: hip.select_top_k
+// TOP-K-SORT-SAME: ins(%{{.*}} : tensor<1x1x4x48xf32>) outs(%{{.*}} : tensor<1x1x4x40xi32>)
+// TOP-K-SORT-NOT: hip.top_k
 // TOP-K-SORT-NOT: ggml.
 
 //--- top-k-sort.mlir
@@ -282,13 +343,17 @@ func.func @masked(%scores: tensor<1x1x4x8xf32>, %mask: tensor<1x1x4x8xf16>)
 }
 
 // A router's gate is a dense f32 weight, and some models keep theirs in f16:
-// hip.matmul against its rows, an f16 weight widened to f32 first.
+// hip.ggml_dense_matmul, which reads either as stored (an f16 weight's
+// widened scratch beside the output).
 
 // GATE-LABEL: func.func @gate(
-// GATE: hip.matmul
-// GATE-SAME: transB = 1
-// GATE: hip.cast
-// GATE: hip.matmul
+// GATE: hip.ggml_dense_matmul
+// GATE-SAME: ins(%{{.*}}, %{{.*}} : tensor<1x1x4x16xf32>, tensor<1x1x8x16xf32>)
+// GATE-SAME: outs(%{{.*}} : tensor<1x1x4x8xf32>)
+// GATE: hip.ggml_dense_matmul
+// GATE-SAME: tensor<1x1x8x16xf16>
+// GATE-SAME: outs(%{{.*}}, %{{.*}} : tensor<1x1x4x8xf32>, tensor<1x1x8x16xf32>)
+// GATE-NOT: hip.cast
 // GATE-NOT: ggml.
 
 //--- gate.mlir

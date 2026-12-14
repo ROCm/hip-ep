@@ -233,23 +233,59 @@ func.func @top_k_varying_of_static_row(%input: tensor<1x1x4x8xf32>) {
 
 // -----
 
-// Ungated, a weight a stream and token.
-
-func.func @hc_pre_weights(%x: tensor<1x2x4x8xf32>, %w: tensor<1x1x2x3xf32>) {
-  // expected-error @below {{requires streams [E, C, T] and weights [C, T], or [E, C, T] gated}}
-  %0 = ggml.dsv4_hc_pre %x, %w {gated = false, scale = 1.0 : f32}
-    : (tensor<1x2x4x8xf32>, tensor<1x1x2x3xf32>) -> tensor<1x1x2x8xf32>
+func.func @sum_rows_keeps_rows(%input: tensor<1x1x4x8xf32>) {
+  // expected-error @below {{requires result innermost dimension to be one}}
+  %0 = "ggml.sum_rows"(%input) : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x2xf32>
   return
 }
 
 // -----
 
-func.func @hc_post_streams(%x: tensor<1x1x2x8xf32>, %res: tensor<1x2x4x8xf32>,
-                           %post: tensor<1x1x2x3xf32>) {
-  // expected-error @below {{requires x [E, T], residual [E, C, T], post [C, T] and the residual's shape as the result's}}
-  %0 = ggml.dsv4_hc_post %x, %res, %post
-    : (tensor<1x1x2x8xf32>, tensor<1x2x4x8xf32>, tensor<1x1x2x3xf32>)
-      -> tensor<1x2x4x8xf32>
+// ALiBi's slopes bias a mask; without one there is nothing to bias.
+
+func.func @soft_max_bias_without_mask(%input: tensor<1x1x4x8xf32>) {
+  // expected-error @below {{positive `max_bias` requires a mask operand}}
+  %0 = "ggml.soft_max"(%input) <{operandSegmentSizes = array<i32: 1, 0, 0>,
+      scale = 1.0 : f32, max_bias = 8.0 : f32}>
+    : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x8xf32>
+  return
+}
+
+// -----
+
+func.func @clamp_nan(%input: tensor<1x1x4x8xf32>) {
+  // expected-error @below {{requires non-NaN `minimum` and `maximum`}}
+  %0 = "ggml.clamp"(%input) <{minimum = 0x7FC00000 : f32, maximum = 1.0 : f32}>
+    : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x8xf32>
+  return
+}
+
+// -----
+
+// A pad grows each dimension by the zeros before and after it.
+
+func.func @pad_growth(%input: tensor<1x1x3x6xf32>) {
+  // expected-error @below {{requires GGML dimension 1 to grow by its two paddings}}
+  %0 = ggml.pad %input {padding = [0, 0, 0, 1, 0, 0, 0, 0]}
+    : (tensor<1x1x3x6xf32>) -> tensor<1x1x5x6xf32>
+  return
+}
+
+// -----
+
+func.func @pad_negative(%input: tensor<1x1x3x6xf32>) {
+  // expected-error @below {{requires non-negative paddings}}
+  %0 = ggml.pad %input {padding = [0, 0, 2, -1, 0, 0, 0, 0]}
+    : (tensor<1x1x3x6xf32>) -> tensor<1x1x4x6xf32>
+  return
+}
+
+// -----
+
+func.func @pad_circular(%input: tensor<1x1x3x6xf32>) {
+  // expected-error @below {{requires zeroes: a circular pad is not supported}}
+  %0 = ggml.pad %input {padding = [0, 0, 0, 1, 0, 0, 0, 0], circular = true}
+    : (tensor<1x1x3x6xf32>) -> tensor<1x1x4x6xf32>
   return
 }
 
@@ -278,30 +314,23 @@ func.func @top_k_mask_cells(%mask: tensor<1x1x1x8xf16>,
 
 // -----
 
-func.func @sum_rows_keeps_rows(%input: tensor<1x1x4x8xf32>) {
-  // expected-error @below {{requires result innermost dimension to be one}}
-  %0 = "ggml.sum_rows"(%input) : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x2xf32>
+// Ungated, a weight a stream and token.
+
+func.func @hc_pre_weights(%x: tensor<1x2x4x8xf32>, %w: tensor<1x1x2x3xf32>) {
+  // expected-error @below {{requires streams [E, C, T] and weights [C, T], or [E, C, T] gated}}
+  %0 = ggml.dsv4_hc_pre %x, %w {gated = false, scale = 1.0 : f32}
+    : (tensor<1x2x4x8xf32>, tensor<1x1x2x3xf32>) -> tensor<1x1x2x8xf32>
   return
 }
 
 // -----
 
-// ALiBi's slopes bias a mask; without one there is nothing to bias.
-
-func.func @soft_max_bias_without_mask(%input: tensor<1x1x4x8xf32>) {
-  // expected-error @below {{positive `max_bias` requires a mask operand}}
-  %0 = "ggml.soft_max"(%input) <{operandSegmentSizes = array<i32: 1, 0, 0>,
-      scale = 1.0 : f32, max_bias = 8.0 : f32}>
-    : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x8xf32>
-  return
-}
-
-// -----
-
-func.func @clamp_nan(%input: tensor<1x1x4x8xf32>) {
-  // expected-error @below {{requires non-NaN `minimum` and `maximum`}}
-  %0 = "ggml.clamp"(%input) <{minimum = 0x7FC00000 : f32, maximum = 1.0 : f32}>
-    : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x8xf32>
+func.func @hc_post_streams(%x: tensor<1x1x2x8xf32>, %res: tensor<1x2x4x8xf32>,
+                           %post: tensor<1x1x2x3xf32>) {
+  // expected-error @below {{requires x [E, T], residual [E, C, T], post [C, T] and the residual's shape as the result's}}
+  %0 = ggml.dsv4_hc_post %x, %res, %post
+    : (tensor<1x1x2x8xf32>, tensor<1x2x4x8xf32>, tensor<1x1x2x3xf32>)
+      -> tensor<1x2x4x8xf32>
   return
 }
 
@@ -341,35 +370,6 @@ func.func @concat_element_type(%lhs: tensor<1x1x2x3xf32>, %rhs: tensor<1x1x2x3xf
   // expected-error @below {{requires one element type}}
   %0 = ggml.concat %lhs, %rhs {dimension = 0 : i64}
     : (tensor<1x1x2x3xf32>, tensor<1x1x2x3xf16>) -> tensor<1x1x2x6xf32>
-  return
-}
-
-// -----
-
-// A pad grows each dimension by the zeros before and after it.
-
-func.func @pad_growth(%input: tensor<1x1x3x6xf32>) {
-  // expected-error @below {{requires GGML dimension 1 to grow by its two paddings}}
-  %0 = ggml.pad %input {padding = [0, 0, 0, 1, 0, 0, 0, 0]}
-    : (tensor<1x1x3x6xf32>) -> tensor<1x1x5x6xf32>
-  return
-}
-
-// -----
-
-func.func @pad_negative(%input: tensor<1x1x3x6xf32>) {
-  // expected-error @below {{requires non-negative paddings}}
-  %0 = ggml.pad %input {padding = [0, 0, 2, -1, 0, 0, 0, 0]}
-    : (tensor<1x1x3x6xf32>) -> tensor<1x1x4x6xf32>
-  return
-}
-
-// -----
-
-func.func @pad_circular(%input: tensor<1x1x3x6xf32>) {
-  // expected-error @below {{requires zeroes: a circular pad is not supported}}
-  %0 = ggml.pad %input {padding = [0, 0, 0, 1, 0, 0, 0, 0], circular = true}
-    : (tensor<1x1x3x6xf32>) -> tensor<1x1x4x6xf32>
   return
 }
 

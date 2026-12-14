@@ -10,6 +10,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "OpsShared.h"
+#include "llvm/ADT/Sequence.h"
 
 using namespace mlir;
 using namespace mlir::ggml;
@@ -18,7 +19,7 @@ using namespace mlir::ggml::shared;
 /// The weights are a stream's (and, gated, a feature's) of each token.
 void Dsv4HcPreOp::constrainOperands(ShapeConstraints &constraints) {
   if (getGated()) {
-    for (unsigned dimension = 0; dimension < 3; ++dimension)
+    for (unsigned dimension : llvm::seq<unsigned>(3))
       equateCaptured(getX(), 0, dimension, getWeights(), 1, dimension,
                      constraints);
     return;
