@@ -31,8 +31,12 @@ jobs:
   build:
     runs-on: windows-2022
     continue-on-error: true
+    # Only pull-request runs share a group per ref (a newer commit replaces
+    # the older one). Push and merge-queue runs get a group per run: a group
+    # holds one running and one pending job, so several main pushes sharing
+    # refs/heads/main would cancel each other's pending jobs.
     concurrency:
-      group: windows-rmt-${{ github.ref }}
+      group: ${{ github.event_name == 'pull_request' && format('windows-rmt-{0}', github.ref) || format('windows-rmt-run-{0}', github.run_id) }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
     env:

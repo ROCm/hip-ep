@@ -25,8 +25,12 @@ jobs:
     # (actions/runner-images#14017), which the pinned LLVM/ORT deps were
     # not validated against.
     runs-on: windows-2022
+    # Only pull-request runs share a group per ref (a newer commit replaces
+    # the older one). Push and merge-queue runs get a group per run: a group
+    # holds one running and one pending job, so several main pushes sharing
+    # refs/heads/main would cancel each other's pending jobs.
     concurrency:
-      group: build-windows-mock-${{ github.ref }}
+      group: ${{ github.event_name == 'pull_request' && format('build-windows-mock-{0}', github.ref) || format('build-windows-mock-run-{0}', github.run_id) }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
     env:
