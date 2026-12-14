@@ -284,13 +284,16 @@ __device__ __forceinline__ void gdnMma(gdnFloat8 &acc, int lane, FA a, FB b) {
 // and |P_ij| <= 1; the state, R and U are bounded by the magnitudes of
 // initial_state and v. The state stays in fp32 accumulators for the whole
 // sequence. Each block reads its own state slice before writing it, so
-// initial_state may alias final_state.
+// initial_state may alias final_state. With cuSeqlens, request b owns tokens
+// [cu[b], cu[b+1]) of one packed token axis, as in the recurrent kernel; an
+// empty or out-of-range request passes its state through unchanged.
 __global__ void __launch_bounds__(kBlockSize) gatedDeltaNetChunkedKernel(
     const __half *__restrict__ qkv, const float *__restrict__ decay,
     const float *__restrict__ beta, const float *initialState,
     const float *__restrict__ aLog, const float *__restrict__ dtBias,
     __half *__restrict__ output, float *finalState, int seqLen,
-    int numHeadsQk, int numHeadsV, int headSizeV, float scale) {
+    int numHeadsQk, int numHeadsV, int headSizeV, float scale,
+    const int *cuSeqlens, int totalTokens) {
   constexpr int DK = kChunkDk;
   constexpr int kWaves = kBlockSize / kLanes;
   constexpr int kTokensPerWave = kChunk / kWaves;
@@ -299,6 +302,14 @@ __global__ void __launch_bounds__(kBlockSize) gatedDeltaNetChunkedKernel(
   const int slice = static_cast<int>(blockIdx.x) % slices;
   const int hv = (static_cast<int>(blockIdx.x) / slices) % numHeadsV;
   const int b = static_cast<int>(blockIdx.x) / (slices * numHeadsV);
+  int64_t tokBase = static_cast<int64_t>(b) * seqLen;
+  if (cuSeqlens != nullptr) {
+    const int start = cuSeqlens[b];
+    const int end = cuSeqlens[b + 1];
+    const bool valid = start >= 0 && end >= start && end <= totalTokens;
+    tokBase = valid ? start : 0;
+    seqLen = valid ? end - start : 0;
+  }
   const int hq = hv * numHeadsQk / numHeadsV;
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid % kLanes;
@@ -368,7 +379,7 @@ __global__ void __launch_bounds__(kBlockSize) gatedDeltaNetChunkedKernel(
       pq[j] = gdnHalf4{};
       pk[j] = gdnHalf4{};
       if (c < n) {
-        const int64_t tok = static_cast<int64_t>(b) * seqLen + t0 + c;
+        const int64_t tok = tokBase + t0 + c;
         const __half *rowPtr = qkv + tok * packed;
         pq[j] = *reinterpret_cast<const gdnHalf4 *>(
             rowPtr + static_cast<int64_t>(hq) * DK + lane * 4);
@@ -378,21 +389,22 @@ __global__ void __launch_bounds__(kBlockSize) gatedDeltaNetChunkedKernel(
     }
     // Unconditional loads from a clamped row, masked only when consumed: a
     // per-lane guard here would make each load wait for the previous one.
-    const int64_t gateTok =
-        static_cast<int64_t>(b) * seqLen + t0 + min(lane, n - 1);
+    const int64_t gateTok = tokBase + t0 + min(lane, n - 1);
     pDecay = decay[gateTok * numHeadsV + hv];
     pBeta = beta[gateTok * numHeadsV + hv];
     if (side == 0) {
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
         const int i = ti * kWt + gdnAccRow(pr, e);
-        const int64_t tok =
-            static_cast<int64_t>(b) * seqLen + t0 + min(i, n - 1);
+        const int64_t tok = tokBase + t0 + min(i, n - 1);
         pv[e] = __half2float(qkv[tok * packed + vOffset + tc * kWt + ln]);
       }
     }
   };
-  prefetch(0);
+  // prefetch clamps rows to [0, n - 1]; an empty request has no row to read.
+  if (seqLen > 0) {
+    prefetch(0);
+  }
 
   for (int t0 = 0; t0 < seqLen; t0 += kChunk) {
     const int n = min(kChunk, seqLen - t0);
@@ -550,7 +562,7 @@ __global__ void __launch_bounds__(kBlockSize) gatedDeltaNetChunkedKernel(
       for (int e = 0; e < 8; ++e) {
         const int i = ti * kWt + gdnAccRow(pr, e);
         if (i < n) {
-          const int64_t tok = static_cast<int64_t>(b) * seqLen + t0 + i;
+          const int64_t tok = tokBase + t0 + i;
           output[(tok * numHeadsV + hv) * headSizeV + slice * kSliceV +
                  tc * kWt + ln] = __float2half(scale * oAcc[e]);
         }
@@ -622,14 +634,15 @@ hipError_t launchChunked(hipStream_t stream, const void *qkv,
                          const float *initialState, const float *aLog,
                          const float *dtBias, void *output, float *finalState,
                          int batch, int seqLen, int numHeadsQk, int numHeadsV,
-                         int headSizeV, float scale) {
+                         int headSizeV, float scale,
+                         const int *cuSeqlens = nullptr, int totalTokens = 0) {
   const dim3 grid(
       static_cast<unsigned>(batch * numHeadsV * (headSizeV / kSliceV)));
   hipLaunchKernelGGL(gatedDeltaNetChunkedKernel, grid, dim3(kBlockSize), 0,
                      stream, static_cast<const __half *>(qkv), decay, beta,
                      initialState, aLog, dtBias, static_cast<__half *>(output),
                      finalState, seqLen, numHeadsQk, numHeadsV, headSizeV,
-                     scale);
+                     scale, cuSeqlens, totalTokens);
   return hipGetLastError();
 }
 
@@ -656,8 +669,9 @@ hipError_t launchRecurrent(hipStream_t stream, const void *qkv,
   return hipGetLastError();
 }
 
-// A ragged batch (cuSeqlens set) always uses the recurrent kernel: the chunked
-// kernel's prefetch assumes every request has at least one token.
+// The chunked kernel also serves a ragged batch (cuSeqlens set). The host
+// cannot see per-request lengths, so the mean length selects it; a short
+// request inside a chunked launch is still exact, only less efficient.
 template <typename T>
 hipError_t dispatchHeadSize(hipStream_t stream, int64_t headSizeQk,
                             const void *qkv, const float *decay,
@@ -680,11 +694,12 @@ hipError_t dispatchHeadSize(hipStream_t stream, int64_t headSizeQk,
                                   scale, cuSeqlens, totalTokens);
   case 128:
     if constexpr (std::is_same<T, __half>::value) {
-      if (cuSeqlens == nullptr && seqLen >= kChunkedMinSeqLen &&
-          headSizeV % kSliceV == 0 && chunkedDevice()) {
+      if (seqLen >= kChunkedMinSeqLen && headSizeV % kSliceV == 0 &&
+          chunkedDevice()) {
         return launchChunked(stream, qkv, decay, beta, initialState, aLog,
                              dtBias, output, finalState, batch, seqLen,
-                             numHeadsQk, numHeadsV, headSizeV, scale);
+                             numHeadsQk, numHeadsV, headSizeV, scale,
+                             cuSeqlens, totalTokens);
       }
     }
     return launchRecurrent<T, 128>(stream, qkv, decay, beta, initialState,

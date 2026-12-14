@@ -122,11 +122,13 @@ set(_kernel_sources
     hip/strided_copy_kernel.hip
     hip/concat_kernel.hip
     hip/tensor_scatter_kernel.hip
+    hip/kv_seqlen_kernel.hip
 )
 # The kernels of llama.cpp's ggml path, built with it (HIPDNN_EP_BUILD_GGML).
 set(_ggml_kernel_sources
     hip/kquant/kquant_matmul_kernel.hip
     hip/kquant/kquant_mmq_kernel.hip
+    hip/strided_gather/strided_gather_kernel.hip
     hip/token_major_gqa/token_major_gqa_kernel.hip
     hip/token_major_gqa/token_major_gqa_tile.hip
 )
