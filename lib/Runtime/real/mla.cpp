@@ -86,7 +86,11 @@ struct GemmKeyEq {
 
 struct MlaState : OpStateT<MlaState> {
   std::mutex mu;
+  // The projections and their scales are model constants, fixed in place and
+  // content for the session, so the rearranged weights are keyed on their
+  // device pointers alone.
   const void *k_src = nullptr, *v_src = nullptr;
+  const void *ks_src = nullptr, *vs_src = nullptr;
   void *k_deq = nullptr, *v_deq = nullptr; // fp16 [H * n, L]
   void *identity = nullptr;                // fp16 [R, R]
   WeightView wk, wv;
@@ -283,7 +287,8 @@ int prepare_weights(MlaState *ms, hipStream_t stream, const void *k_b,
                     const void *v_b, const void *k_s, const void *v_s,
                     int64_t H, int64_t L, int64_t dn, int64_t R, int64_t dv,
                     int64_t block) {
-  if (ms->k_src == k_b && ms->v_src == v_b)
+  if (ms->k_src == k_b && ms->v_src == v_b && ms->ks_src == k_s &&
+      ms->vs_src == v_s)
     return 0;
   if (block > 0) {
     for (auto [src, sc, dst, n] : {std::make_tuple(k_b, k_s, &ms->k_deq, dn),
@@ -314,6 +319,8 @@ int prepare_weights(MlaState *ms, hipStream_t stream, const void *k_b,
   }
   ms->k_src = k_b;
   ms->v_src = v_b;
+  ms->ks_src = k_s;
+  ms->vs_src = v_s;
   return 0;
 }
 
