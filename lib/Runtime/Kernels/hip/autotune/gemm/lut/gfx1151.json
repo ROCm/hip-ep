@@ -1323,6 +1323,19 @@
    "threads": 128,
    "tile_n": 0,
    "family": 10
+  },
+  {
+   "kind": "Wmma",
+   "bm16": 6,
+   "bn16": 8,
+   "swizzle": 16,
+   "wt_m": 3,
+   "wt_n": 4,
+   "bk": 64,
+   "split_k": 1,
+   "threads": 128,
+   "tile_n": 2,
+   "family": 1
   }
  ],
  "fallbacks": [],
@@ -20170,6 +20183,34 @@
    "batch_count": 16,
    "a_group": 1,
    "b_group": 1
+  },
+  {
+   "phase": "Wmma",
+   "act_dtype": "F16",
+   "wts_dtype": "F16",
+   "out_dtype": "F16",
+   "batch_count": 4,
+   "a_group": 1,
+   "b_group": 1,
+   "trans_b": "NN",
+   "m": 4096,
+   "n": 4096,
+   "k": 96,
+   "config": 103
+  },
+  {
+   "phase": "Wmma",
+   "act_dtype": "F16",
+   "wts_dtype": "F16",
+   "out_dtype": "F16",
+   "batch_count": 4,
+   "a_group": 1,
+   "b_group": 1,
+   "trans_b": "NN",
+   "m": 4096,
+   "n": 96,
+   "k": 4096,
+   "config": 106
   }
  ]
 }
