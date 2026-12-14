@@ -53,14 +53,10 @@ jobs:
     uses: ./.github/workflows/windows-gpu-test.yml
     with:
       docs_only: ${{ needs.build_required.outputs.run == 'false' }}
-    secrets:
-      GEMM_LUT_BOT_TOKEN: ${{ secrets.GEMM_LUT_BOT_TOKEN }}
-    # A callee's GITHUB_TOKEN is capped by the caller job. The GPU job posts
-    # perf / GenAI accuracy results as PR comments, and gemm_lut_pr (only on
-    # a push to main) pushes a branch and opens a pull request; every other
-    # callee job keeps contents: read.
+    # A callee's GITHUB_TOKEN is capped by the caller job, and the GPU job
+    # posts perf / GenAI accuracy results as PR comments.
     permissions:
-      contents: write
+      contents: read
       pull-requests: write
       actions: read
 

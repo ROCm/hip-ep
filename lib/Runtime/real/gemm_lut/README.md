@@ -162,23 +162,11 @@ a run; the next push does. Its `gemm-lut-strixhalo` artifact holds the runs,
 the picks logs and `lut.json`. Check `lut.json`, commit it as `lut/<arch>.json`
 and remove the label.
 
-`lut/gfx1151.json` is also kept up to date without the label. In every run,
-`gemm_lut_stale` checks it against the gpu-test-package's
-`hipblaslt/library/gfx1151` (`check --sdk`) and warns when it is stale. On a
-push to main a stale table starts `gemm_lut_sweep`, and `gemm_lut_pr` commits
-the new table on `gemm-lut/gfx1151-<first 12 hex digits of the Tensile library
-hash>` and opens a pull request to main for review. While that pull request is
-open, later pushes do not measure again. A pull request opened with
-`GITHUB_TOKEN` starts no CI; the `GEMM_LUT_BOT_TOKEN` secret (contents and pull
-requests write) makes it start. The repository must allow GitHub Actions to
-create pull requests. gfx1150 has no CI runner and is measured by hand.
-
 `build` writes `lut/<gpu_arch>.json` and checks it; `check` validates every
 committed table. When `cmake/deps.txt` moves to another TheRock, run
 `check --sdk <new THEROCK_DIST>`: it reports, as the configure does, which
-tables still apply (same stamp or same Tensile library) and exits 3 when one is
-stale (1 when a table is invalid). Given a package without headers, such as the
-CI's gpu-test-package, it decides by the Tensile library alone. A stale table stops applying until it is measured again with the new
+tables still apply (same stamp or same Tensile library) and exits 1 when one is
+stale. A stale table stops applying until it is measured again with the new
 SDK. `libhash --sdk <rocm> --write` records the hash in a table measured
 before the field existed; use only the SDK the table was measured with.
 
