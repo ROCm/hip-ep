@@ -17,12 +17,21 @@ permissions:
   contents: read
   actions: read
 
-# A merge-queue run's ref is its queue branch, which GitHub names per group.
-# The run is cancelled when its group is destroyed (removal, or a rebuild that
-# replaces it). The destroyed event shares the key and its build is skipped
-# below. Merge queue runs are not baselines: later runs read only push runs.
+# Same keys as the Windows Build workflow. A new commit on a pull request
+# cancels that pull request's older run. A merge-queue group is keyed on its
+# queue branch, which GitHub names per group, so the run for a group is
+# cancelled when that group is destroyed (removal, or a rebuild that replaces
+# it); the destroyed event shares the key and its build is skipped below.
+# Push runs get a group per run: a group holds one running and one pending
+# run, so several main pushes sharing refs/heads/main would cancel each
+# other's pending runs.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: >-
+    ${{ github.event_name == 'merge_group'
+    && format('{0}-queue-{1}', github.workflow, github.event.merge_group.head_ref)
+    || github.event_name == 'pull_request'
+    && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number)
+    || format('{0}-run-{1}', github.workflow, github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
 
 env:
@@ -33,14 +42,14 @@ env:
   # ORT is still built from source either way). Part of the ort-install cache
   # key. Remove a PR once its fix lands in the pinned ONNX Runtime release.
   ONNXRUNTIME_PR_PATCHES: ""
-  OGA_VERSION: "0.19.0"
+  OGA_VERSION: "0.20.0"
   # Space-separated microsoft/onnxruntime-genai PR numbers fetched from
   # pull/<n>.diff and applied on top of v<OGA_VERSION>. Part of the OGA cache
   # key. Remove a PR once it lands in the pinned OGA release.
-  OGA_PR_PATCHES: "2875"
-  # The GPU arch the artifact targets. CI runners have no GPU, so it is passed
+  OGA_PR_PATCHES: ""
+  # The GPU archs the artifact targets. CI runners have no GPU, so they are passed
   # explicitly (build.py auto-detects from /sys on a real GPU host).
-  HIP_ARCHITECTURES: gfx11-generic
+  HIP_ARCHITECTURES: "gfx11-generic;gfx12-generic"
   SCCACHE_CACHE_SIZE: "200M"
 
 jobs:
@@ -664,13 +673,16 @@ jobs:
 
           # Smoke: per-arch kernel SO must sit next to libhipgpu.so (the EP, named
           # via morphizen_OUTPUT_NAME); the EP anchors dlopen via dladdr() + RPATH=$ORIGIN.
-          KERNEL_SO="staging/lib/libcustom_kernels_${{ env.HIP_ARCHITECTURES }}.so"
-          if [ ! -f "$KERNEL_SO" ]; then
-            echo "ERROR: $KERNEL_SO missing from install (HIP_ARCHITECTURES=${{ env.HIP_ARCHITECTURES }})"
-            ls -1 staging/lib/ | head -40
-            exit 1
-          fi
-          echo "OK: $(basename "$KERNEL_SO") present"
+          IFS=';' read -ra HIP_ARCHS <<< "${{ env.HIP_ARCHITECTURES }}"
+          for arch in "${HIP_ARCHS[@]}"; do
+            KERNEL_SO="staging/lib/libcustom_kernels_${arch}.so"
+            if [ ! -f "$KERNEL_SO" ]; then
+              echo "ERROR: $KERNEL_SO missing from install (HIP_ARCHITECTURES=${{ env.HIP_ARCHITECTURES }})"
+              ls -1 staging/lib/ | head -40
+              exit 1
+            fi
+            echo "OK: $(basename "$KERNEL_SO") present"
+          done
 
           rm -f staging/lib/libHipCInterface.a \
                 staging/lib/libcpptrace.a \

@@ -335,6 +335,50 @@ func.func @pre_mix_feeds_group(%ctx: !hip.context, %x: tensor<1x1x64xf16>,
 
 // -----
 
+// Fusing the gate GEMM preserves the group's single-row quantized input.
+// CHECK-LABEL: func.func @fused_pre_mix_feeds_group
+// CHECK:         %[[P:.*]]:3 = hip.matmul_nbits_hc_pre_mix
+// CHECK-SAME:      quant_outs(%{{.*}}, %{{.*}} : tensor<1x1x32xi8>, tensor<1x1x1xf32>)
+// CHECK-SAME:      quant_block_size = 32
+// CHECK:         hip.matmul_nbits_group(%{{.*}}) ins(%[[P]]#0 : tensor<1x1x32xf16>)
+// CHECK-SAME:      quantized(%[[P]]#1, %[[P]]#2 : tensor<1x1x32xi8>, tensor<1x1x1xf32>)
+func.func @fused_pre_mix_feeds_group(%ctx: !hip.context, %x: tensor<1x1x64xf16>,
+                               %gate_input: tensor<1x1x32xf16>,
+                                     %gate_weights: tensor<64x1x16xui8>,
+                                     %gate_scales: tensor<64x1xf16>,
+                               %bq: tensor<64x1x16xui8>, %sq: tensor<64x1xf16>,
+                               %bk: tensor<32x1x16xui8>, %sk: tensor<32x1xf16>)
+    -> (tensor<1x1x64xf16>, tensor<1x1x32xf16>) {
+  %eg = tensor.empty() : tensor<1x1x64xf16>
+  %g = hip.matmul_nbits(%ctx) ins(%gate_input, %gate_weights, %gate_scales :
+      tensor<1x1x32xf16>, tensor<64x1x16xui8>, tensor<64x1xf16>)
+      outs(%eg : tensor<1x1x64xf16>)
+      {K = 32 : i64, N = 64 : i64, bits = 4 : i64, block_size = 32 : i64,
+       accuracy_level = 4 : i64, zp_elem_size = 0 : i64} : tensor<1x1x64xf16>
+  %ey = tensor.empty() : tensor<1x1x32xf16>
+  %y = hip.hyper_connection_pre_mix(%ctx)
+      ins(%x, %g : tensor<1x1x64xf16>, tensor<1x1x64xf16>)
+      outs(%ey : tensor<1x1x32xf16>)
+      {branches = 2 : i64, flattened = 1 : i64, gate_layout = "feature", gate_sigmoid = 1 : i64,
+       hidden = 32 : i64, reduction_scale = 5.000000e-01 : f32}
+      : tensor<1x1x32xf16>
+  %eq = tensor.empty() : tensor<1x1x64xf16>
+  %q = hip.matmul_nbits(%ctx) ins(%y, %bq, %sq :
+      tensor<1x1x32xf16>, tensor<64x1x16xui8>, tensor<64x1xf16>)
+      outs(%eq : tensor<1x1x64xf16>)
+      {K = 32 : i64, N = 64 : i64, bits = 4 : i64, block_size = 32 : i64,
+       accuracy_level = 4 : i64, zp_elem_size = 0 : i64} : tensor<1x1x64xf16>
+  %ek = tensor.empty() : tensor<1x1x32xf16>
+  %k = hip.matmul_nbits(%ctx) ins(%y, %bk, %sk :
+      tensor<1x1x32xf16>, tensor<32x1x16xui8>, tensor<32x1xf16>)
+      outs(%ek : tensor<1x1x32xf16>)
+      {K = 32 : i64, N = 32 : i64, bits = 4 : i64, block_size = 32 : i64,
+       accuracy_level = 4 : i64, zp_elem_size = 0 : i64} : tensor<1x1x32xf16>
+  return %q, %k : tensor<1x1x64xf16>, tensor<1x1x32xf16>
+}
+
+// -----
+
 // The flattened normed output of hip.hyper_connection_post_mix_norm (result
 // 1, one row of branches * hidden) feeding a group is quantized in-kernel;
 // the residual keeps result 0.

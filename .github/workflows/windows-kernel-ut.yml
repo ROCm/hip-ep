@@ -69,8 +69,12 @@ jobs:
     # windows-gpu-test.yml.
     runs-on: ${{ github.event_name == 'merge_group' && 'StrixHalo-MQ' || 'StrixHalo' }}
     timeout-minutes: 30
+    # Only pull-request runs share a group per ref (a newer commit replaces
+    # the older one). Push and merge-queue runs get a group per run: a group
+    # holds one running and one pending job, so several main pushes sharing
+    # refs/heads/main would cancel each other's pending jobs.
     concurrency:
-      group: kernel-ut-${{ github.ref }}
+      group: ${{ github.event_name == 'pull_request' && format('kernel-ut-{0}', github.ref) || format('kernel-ut-run-{0}', github.run_id) }}
       cancel-in-progress: false
 
     permissions:

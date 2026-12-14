@@ -247,6 +247,9 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
       align_up_64(num_tokens * (hidden_size / 64) * sizeof(int32_t));
   size_t sz_a_sum_mid =
       align_up_64(num_tokens * k * (inter_size / 64) * sizeof(int32_t));
+  // Expert-major dp4a burst: distinct experts of the burst and their slots.
+  size_t sz_expert_lists =
+      align_up_64((1 + 10 * num_tokens * k) * sizeof(int32_t));
   // Grouped prefill only: the row-tile lists (3 int32 per tile) and their
   // device-side lengths.
   size_t tile_list_off[HIP_QMOE_MAX_ROW_TILE_CLASSES] = {};
@@ -281,7 +284,8 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
   size_t off_tile_lists = off_a_sum_mid + sz_a_sum_mid;
   size_t off_num_tiles = off_tile_lists + sz_tile_lists;
   size_t off_row_scale = off_num_tiles + sz_num_tiles;
-  size_t total_scratch = off_row_scale + sz_row_scale;
+  size_t off_expert_lists = off_row_scale + sz_row_scale;
+  size_t total_scratch = off_expert_lists + sz_expert_lists;
 
   if (hipdnn_ep_state_ensure_qmoe_scratch(state, total_scratch) != 0) {
     fprintf(stderr, "error: wrap_qmoe: ensure_qmoe_scratch(%zu) failed\n",
@@ -402,13 +406,14 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
     // flight instead of k), which keeps more of the GPU busy per launch.
     if (dp4a_ok && hipdnn_ep_qmoe_burst_enabled()) {
       OP_ROCTX_MARK("hip_ep.op.qmoe.decode.dp4a_burst");
-      HIP_CHECK(hip_qmoe_decode_fused_dp4a(
+      HIP_CHECK(hip_qmoe_decode_fused_dp4a_experts(
           stream, input, d_expert_indices, d_expert_weights, fc1_weights,
           fc1_scales, fc1_zero_points, fc1_bias, fc2_weights, fc2_scales,
           fc2_zero_points, fc2_bias, d_fc2_buf, d_act_buf, output, d_a_qb_in,
           d_a_scale_in, d_a_qb_mid, d_a_scale_mid, hidden_size, inter_size, k,
           block_size, activation_alpha, activation_beta, swiglu_limit,
-          elem_size, num_tokens));
+          elem_size, num_tokens, scratch_base + off_expert_lists,
+          hipdnn_ep_qmoe_expert_major()));
       return 0;
     }
     OP_ROCTX_MARK(dp4a_ok ? "hip_ep.op.qmoe.decode.dp4a"
