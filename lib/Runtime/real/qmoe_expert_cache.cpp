@@ -228,39 +228,6 @@ int growPinned(void **buf, size_t *cap, size_t need) {
   return 0;
 }
 
-// Allocates every node's tables up front, so memory that later transient
-// growth takes cannot fail a node after the cache was planned resident. On
-// failure nothing stays allocated and *held is the bytes that did allocate.
-bool allocateResident(Cache *c, int64_t *held) {
-  const size_t bytes = bytesForSlots(c->num_experts, c->seg_bytes);
-  c->node_base.assign(c->num_nodes, nullptr);
-  c->node_seg.assign(c->num_nodes, {});
-  *held = 0;
-  for (int64_t node = 0; node < c->num_nodes; ++node) {
-    if (hipMalloc(&c->node_base[node], bytes) != hipSuccess) {
-      (void)hipGetLastError();
-      c->node_base[node] = nullptr;
-      for (void *base : c->node_base) {
-        if (base) {
-          (void)hipFree(base);
-        }
-      }
-      c->node_base.clear();
-      c->node_seg.clear();
-      return false;
-    }
-    *held += static_cast<int64_t>(bytes);
-    char *cursor = static_cast<char *>(c->node_base[node]);
-    for (int j = 0; j < kSegments; ++j) {
-      const size_t table =
-          static_cast<size_t>(c->num_experts * c->seg_bytes[j]);
-      c->node_seg[node][j] = table > 0 ? cursor : nullptr;
-      cursor += alignUp(table);
-    }
-  }
-  return true;
-}
-
 Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
                    int64_t num_nodes, int64_t num_experts) {
   auto *c = new Cache();
@@ -317,18 +284,6 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
     budget = static_cast<int64_t>(probed) - kReserveBytes;
   }
   c->resident = budget > 0 && static_cast<size_t>(budget) >= resident_bytes;
-  if (c->resident) {
-    int64_t held = 0;
-    if (!allocateResident(c, &held)) {
-      // What did allocate is a budget the slot pools can actually get.
-      fprintf(stderr,
-              "[QMoE offload] %zu bytes of resident expert tables did not "
-              "fit; planning a slot cache in %lld bytes\n",
-              resident_bytes, (long long)held);
-      c->resident = false;
-      budget = held;
-    }
-  }
   int64_t total = all;
   int64_t n_pools = 0;
   if (!c->resident &&
@@ -344,6 +299,10 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
 
   c->node_constants.resize(num_nodes);
   c->node_registered.assign(num_nodes, false);
+  if (c->resident) {
+    c->node_base.assign(num_nodes, nullptr);
+    c->node_seg.resize(num_nodes);
+  }
   c->node_pool.resize(num_nodes);
   if (!c->resident) {
     c->key_slot.assign(all, -1);
@@ -425,19 +384,34 @@ int registerNode(RuntimeState *state, Cache *c, int64_t node,
     c->node_constants[node][j] = idx;
   }
   if (c->resident) {
+    size_t bytes = 0;
+    for (int j = 0; j < kSegments; ++j) {
+      bytes += alignUp(static_cast<size_t>(c->num_experts * c->seg_bytes[j]));
+    }
+    if (hipMalloc(&c->node_base[node], bytes) != hipSuccess) {
+      c->node_base[node] = nullptr;
+      fprintf(stderr, "[QMoE offload] expert alloc of %zu bytes failed\n",
+              bytes);
+      return -1;
+    }
+    char *cursor = static_cast<char *>(c->node_base[node]);
     for (int j = 0; j < kSegments; ++j) {
       const size_t table =
           static_cast<size_t>(c->num_experts * c->seg_bytes[j]);
-      if (table == 0) {
-        continue;
+      c->node_seg[node][j] = nullptr;
+      if (table > 0) {
+        c->node_seg[node][j] = cursor;
+        const DiskConstant &dc =
+            state->disk_constants[c->node_constants[node][j]];
+        if (hipMemcpy(cursor, dc.data, table, hipMemcpyHostToDevice) !=
+            hipSuccess) {
+          fprintf(stderr, "[QMoE offload] expert upload failed\n");
+          (void)hipFree(c->node_base[node]);
+          c->node_base[node] = nullptr;
+          return -1;
+        }
       }
-      const DiskConstant &dc =
-          state->disk_constants[c->node_constants[node][j]];
-      if (hipMemcpy(c->node_seg[node][j], dc.data, table,
-                    hipMemcpyHostToDevice) != hipSuccess) {
-        fprintf(stderr, "[QMoE offload] expert upload failed\n");
-        return -1;
-      }
+      cursor += alignUp(table);
     }
   }
   c->node_registered[node] = true;
