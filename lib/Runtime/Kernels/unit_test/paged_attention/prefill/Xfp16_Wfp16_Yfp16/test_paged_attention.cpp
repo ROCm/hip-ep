@@ -908,7 +908,7 @@ int main(int argc,char** argv){
     }
     if(argc==3&&std::string(argv[1])=="--runtime-class-reuse"){
       if(std::string(argv[2])!="1")throw std::invalid_argument("--runtime-class-reuse expects 1");
-      try{hipdnn_ep_test::GpuExecutionScope admission([]{check(hipDeviceSynchronize());});utPagedRuntimeCheckClassReuse();}
+      try{hipdnn_ep_test::GpuExecutionScope admission([]{check(hipDeviceSynchronize());});utPagedRuntimeCheckClassReuse();utPagedRuntimeCheckClassReuseWindow();}
       catch(const std::exception& e){std::printf("RUNTIME_CLASS_REUSE FAIL %s\n",e.what());return 1;}
       return 0;
     }
