@@ -130,12 +130,56 @@ jobs:
           if exist oga-smoke-results rd /s /q oga-smoke-results
           if exist wheelpkg rd /s /q wheelpkg
 
+      # actions/download-artifact can report success for a download that
+      # stalled partway, leaving the package without lib\ or wheels\; the
+      # failure then surfaces later as a confusing test or accuracy error.
+      # Check the package, download it once more if it is incomplete, and fail
+      # with a clear error if the second copy is incomplete too.
       - name: Download GPU test package
+        id: download_package
         if: ${{ !inputs.docs_only && success() }}
+        continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           name: gpu-test-package
           path: gpu-test-package
+
+      - name: Verify GPU test package
+        id: verify_package
+        if: ${{ !inputs.docs_only && success() }}
+        shell: pwsh
+        run: |
+          $pkg = "gpu-test-package"
+          $lib = Test-Path -LiteralPath "$pkg\lib" -PathType Container
+          $whl = @(Get-ChildItem -Path "$pkg\wheels\onnxruntime_directml-*.whl" -File -ErrorAction SilentlyContinue).Count -gt 0
+          if ($lib -and $whl) {
+            "complete=true" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+          Write-Host "::warning title=Incomplete GPU test package::$pkg is missing lib\ ($lib) or wheels\onnxruntime_directml-*.whl ($whl) after a download with outcome ${{ steps.download_package.outcome }}; downloading it again."
+          if (Test-Path -LiteralPath $pkg) { Remove-Item -LiteralPath $pkg -Recurse -Force }
+          "complete=false" >> $env:GITHUB_OUTPUT
+
+      - name: Download GPU test package (retry)
+        continue-on-error: true
+        if: ${{ !inputs.docs_only && success() && steps.verify_package.outputs.complete == 'false' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: gpu-test-package
+          path: gpu-test-package
+
+      - name: Verify GPU test package (retry)
+        id: verify_package_retry
+        if: ${{ !inputs.docs_only && success() && steps.verify_package.outputs.complete == 'false' }}
+        shell: pwsh
+        run: |
+          $pkg = "gpu-test-package"
+          $lib = Test-Path -LiteralPath "$pkg\lib" -PathType Container
+          $whl = @(Get-ChildItem -Path "$pkg\wheels\onnxruntime_directml-*.whl" -File -ErrorAction SilentlyContinue).Count -gt 0
+          if (-not ($lib -and $whl)) {
+            Write-Host "::error title=Incomplete GPU test package::$pkg is still missing lib\ ($lib) or wheels\onnxruntime_directml-*.whl ($whl) after a retried download of the gpu-test-package artifact. This is an artifact download problem on runner $env:RUNNER_NAME, not a test failure; re-run the job."
+            exit 1
+          }
 
       - name: Download Python wheel package
         if: ${{ !inputs.docs_only && success() }}
@@ -888,11 +932,54 @@ jobs:
           if exist vlm-venv rd /s /q vlm-venv
           if exist vlm-results rd /s /q vlm-results
 
+      # actions/download-artifact can report success for a download that
+      # stalled partway, leaving the package without lib\ or wheels\; the
+      # failure then surfaces later as a confusing test or accuracy error.
+      # Check the package, download it once more if it is incomplete, and fail
+      # with a clear error if the second copy is incomplete too.
       - name: Download GPU test package
+        id: download_package
+        continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           name: gpu-test-package
           path: gpu-test-package
+
+      - name: Verify GPU test package
+        id: verify_package
+        shell: pwsh
+        run: |
+          $pkg = "gpu-test-package"
+          $lib = Test-Path -LiteralPath "$pkg\lib" -PathType Container
+          $whl = @(Get-ChildItem -Path "$pkg\wheels\onnxruntime_directml-*.whl" -File -ErrorAction SilentlyContinue).Count -gt 0
+          if ($lib -and $whl) {
+            "complete=true" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+          Write-Host "::warning title=Incomplete GPU test package::$pkg is missing lib\ ($lib) or wheels\onnxruntime_directml-*.whl ($whl) after a download with outcome ${{ steps.download_package.outcome }}; downloading it again."
+          if (Test-Path -LiteralPath $pkg) { Remove-Item -LiteralPath $pkg -Recurse -Force }
+          "complete=false" >> $env:GITHUB_OUTPUT
+
+      - name: Download GPU test package (retry)
+        continue-on-error: true
+        if: ${{ steps.verify_package.outputs.complete == 'false' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: gpu-test-package
+          path: gpu-test-package
+
+      - name: Verify GPU test package (retry)
+        id: verify_package_retry
+        if: ${{ steps.verify_package.outputs.complete == 'false' }}
+        shell: pwsh
+        run: |
+          $pkg = "gpu-test-package"
+          $lib = Test-Path -LiteralPath "$pkg\lib" -PathType Container
+          $whl = @(Get-ChildItem -Path "$pkg\wheels\onnxruntime_directml-*.whl" -File -ErrorAction SilentlyContinue).Count -gt 0
+          if (-not ($lib -and $whl)) {
+            Write-Host "::error title=Incomplete GPU test package::$pkg is still missing lib\ ($lib) or wheels\onnxruntime_directml-*.whl ($whl) after a retried download of the gpu-test-package artifact. This is an artifact download problem on runner $env:RUNNER_NAME, not a test failure; re-run the job."
+            exit 1
+          }
 
       # The venv needs Python 3.14 (the package wheels are cp314).
       - name: Setup Python 3.14
@@ -1417,11 +1504,54 @@ jobs:
         with:
           python-version: "3.14"
 
+      # actions/download-artifact can report success for a download that
+      # stalled partway, leaving the package without lib\ or wheels\; the
+      # failure then surfaces later as a confusing test or accuracy error.
+      # Check the package, download it once more if it is incomplete, and fail
+      # with a clear error if the second copy is incomplete too.
       - name: Download GPU test package
+        id: download_package
+        continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           name: gpu-test-package
           path: gpu-test-package
+
+      - name: Verify GPU test package
+        id: verify_package
+        shell: pwsh
+        run: |
+          $pkg = "gpu-test-package"
+          $lib = Test-Path -LiteralPath "$pkg\lib" -PathType Container
+          $whl = @(Get-ChildItem -Path "$pkg\wheels\onnxruntime_directml-*.whl" -File -ErrorAction SilentlyContinue).Count -gt 0
+          if ($lib -and $whl) {
+            "complete=true" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+          Write-Host "::warning title=Incomplete GPU test package::$pkg is missing lib\ ($lib) or wheels\onnxruntime_directml-*.whl ($whl) after a download with outcome ${{ steps.download_package.outcome }}; downloading it again."
+          if (Test-Path -LiteralPath $pkg) { Remove-Item -LiteralPath $pkg -Recurse -Force }
+          "complete=false" >> $env:GITHUB_OUTPUT
+
+      - name: Download GPU test package (retry)
+        continue-on-error: true
+        if: ${{ steps.verify_package.outputs.complete == 'false' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: gpu-test-package
+          path: gpu-test-package
+
+      - name: Verify GPU test package (retry)
+        id: verify_package_retry
+        if: ${{ steps.verify_package.outputs.complete == 'false' }}
+        shell: pwsh
+        run: |
+          $pkg = "gpu-test-package"
+          $lib = Test-Path -LiteralPath "$pkg\lib" -PathType Container
+          $whl = @(Get-ChildItem -Path "$pkg\wheels\onnxruntime_directml-*.whl" -File -ErrorAction SilentlyContinue).Count -gt 0
+          if (-not ($lib -and $whl)) {
+            Write-Host "::error title=Incomplete GPU test package::$pkg is still missing lib\ ($lib) or wheels\onnxruntime_directml-*.whl ($whl) after a retried download of the gpu-test-package artifact. This is an artifact download problem on runner $env:RUNNER_NAME, not a test failure; re-run the job."
+            exit 1
+          }
 
       # -----------------------------------------------------------------------
       # GenAI accuracy: hipdnn-accuracy-test on each model in matrix.models
@@ -1435,14 +1565,14 @@ jobs:
       # See test/genai_accuracy/README.md.
       # -----------------------------------------------------------------------
       - name: Checkout GenAI accuracy script
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.verify_package_retry.outcome != 'failure' }}
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           path: hip-ep-src
           sparse-checkout: test/genai_accuracy
 
       - name: Prepare GenAI accuracy (framework, venv, models)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.verify_package_retry.outcome != 'failure' }}
         timeout-minutes: 300
         shell: pwsh
         run: |
@@ -1462,7 +1592,7 @@ jobs:
           exit $LASTEXITCODE
 
       - name: Run GenAI accuracy
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.verify_package_retry.outcome != 'failure' }}
         timeout-minutes: 240
         shell: pwsh
         run: |
@@ -1483,7 +1613,7 @@ jobs:
 
       # One artifact; each model's results are in its own subdirectory.
       - name: Upload GenAI accuracy results
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.verify_package_retry.outcome != 'failure' }}
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact_name }}
@@ -1498,7 +1628,7 @@ jobs:
       # <model>/result.json there. PRs and merge groups fail when perplexity
       # rises more than the tolerance; pushes only report.
       - name: Publish and gate GenAI accuracy results
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.verify_package_retry.outcome != 'failure' }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
