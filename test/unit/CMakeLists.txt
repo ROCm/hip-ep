@@ -129,6 +129,23 @@ set_target_properties(test-adaptive-benchmark PROPERTIES
   FOLDER "mlir/Test/Compiler"
 )
 
+add_executable(test-hip-device-selection
+  test_hip_device_selection.cpp
+  ${CMAKE_SOURCE_DIR}/backend-mlir-compiler/custom-op-mlir/src/HipDeviceSelection.cpp
+)
+
+target_compile_features(test-hip-device-selection PRIVATE cxx_std_17)
+
+target_include_directories(test-hip-device-selection PRIVATE
+  ${CMAKE_SOURCE_DIR}/backend-mlir-compiler/custom-op-mlir/src
+)
+
+add_test(NAME HipDeviceSelectionUnit COMMAND test-hip-device-selection)
+
+set_target_properties(test-hip-device-selection PROPERTIES
+  FOLDER "mlir/Test/Compiler"
+)
+
 # GPU-free rocMLIR checks: elementwise pipeline selection, how the target
 # (arch, rock.num_cu, artifact suffixes) is resolved, and how the rocmlir /
 # rocmlir_autotune provider options combine with their env vars.

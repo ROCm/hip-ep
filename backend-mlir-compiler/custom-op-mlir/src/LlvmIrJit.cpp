@@ -3,12 +3,7 @@
  * Licensed under the MIT License.
  */
 #include "LlvmIrJit.h"
-
-// HIP host API must precede the LLVM ORC headers: an ORC header pulls in
-// <intrin.h> on MSVC, which otherwise breaks HIP's vector-type headers.
-#ifdef HIPDNN_EP_LINK_HIP_HOST
-#include <hip/hip_runtime_api.h>
-#endif
+#include "HipDevice.h"
 
 #include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/SmallString.h>
@@ -364,27 +359,6 @@ std::string thisModuleDirectory() {
 }
 
 #ifdef HIPDNN_EP_LINK_HIP_HOST
-// Active GPU ISA name, e.g. "gfx1100" (the ":<feature>" suffix stripped).
-// Falls back to gfx1151 on any failure (incl. the empty gcnArchName seen on
-// some Windows TheRock builds).
-std::string detectCustomKernelArch() {
-  hipDeviceProp_t prop{};
-  if (hipGetDeviceProperties(&prop, 0) != hipSuccess) {
-    LOG(WARNING) << "LlvmIrJit::detectCustomKernelArch: "
-                    "hipGetDeviceProperties failed; defaulting to gfx1151";
-    return "gfx1151";
-  }
-  std::string arch = prop.gcnArchName;
-  if (arch.empty()) {
-    LOG(WARNING) << "LlvmIrJit::detectCustomKernelArch: gcnArchName empty; "
-                    "defaulting to gfx1151";
-    return "gfx1151";
-  }
-  if (auto colon = arch.find(':'); colon != std::string::npos)
-    arch.resize(colon); // "gfx1100:sramecc+:xnack-" -> "gfx1100"
-  return arch;
-}
-
 std::string genericTargetFor(llvm::StringRef arch) {
   return llvm::StringSwitch<std::string>(arch)
       .Cases({"gfx900", "gfx902", "gfx904", "gfx906", "gfx909", "gfx90c"},
@@ -507,37 +481,18 @@ bool installSearchGenerators(llvm::orc::LLJIT &jit) {
 
 #ifdef HIPDNN_EP_LOAD_KERNEL_DLLS
   {
-    const std::string arch = detectCustomKernelArch();
-    std::vector<std::string> archs{arch};
-    if (std::string generic = genericTargetFor(arch); !generic.empty()) {
-      archs.push_back(std::move(generic));
-    }
-
-    const std::string dir = thisModuleDirectory();
+    const std::string arch = selectedHipDeviceArch();
     std::string tried;
     bool loaded = false;
-    for (const std::string &candidate_arch : archs) {
-#ifdef _WIN32
-      const std::string basename = "custom_kernels_" + candidate_arch + ".dll";
-      const char sep = '\\';
-#else
-      const std::string basename =
-          "libcustom_kernels_" + candidate_arch + ".so";
-      const char sep = '/';
-#endif
-      std::string kernel_lib = dir;
-      if (!kernel_lib.empty()) {
-        kernel_lib.push_back(sep);
-      }
-      kernel_lib += basename;
-
+    for (const std::string &kernel_lib : customKernelLibraryCandidates(arch)) {
       auto gen = llvm::orc::DynamicLibrarySearchGenerator::Load(
           kernel_lib.c_str(), global_prefix);
       if (!gen) {
         if (!tried.empty()) {
           tried += ", ";
         }
-        tried += basename + " (" + llvm::toString(gen.takeError()) + ")";
+        tried += llvm::sys::path::filename(kernel_lib).str() + " (" +
+                 llvm::toString(gen.takeError()) + ")";
         continue;
       }
       jd.addGenerator(std::move(*gen));
@@ -546,7 +501,8 @@ bool installSearchGenerators(llvm::orc::LLJIT &jit) {
     }
     if (!loaded) {
       LOG(ERROR) << "LlvmIrJit: no custom kernel library loadable for arch="
-                 << arch << " in " << dir << "; tried " << tried;
+                 << arch << " in " << thisModuleDirectory() << "; tried "
+                 << tried;
       return false;
     }
   }
@@ -732,6 +688,34 @@ SharedRuntimeJit *sharedRuntimeJit() {
 }
 
 } // namespace
+
+#ifdef HIPDNN_EP_LINK_HIP_HOST
+std::vector<std::string>
+customKernelLibraryCandidates(const std::string &arch) {
+  std::vector<std::string> archs{arch};
+  if (std::string generic = genericTargetFor(arch); !generic.empty()) {
+    archs.push_back(std::move(generic));
+  }
+
+  const std::string dir = thisModuleDirectory();
+  std::vector<std::string> paths;
+  for (const std::string &candidate_arch : archs) {
+#ifdef _WIN32
+    const std::string basename = "custom_kernels_" + candidate_arch + ".dll";
+    const char sep = '\\';
+#else
+    const std::string basename = "libcustom_kernels_" + candidate_arch + ".so";
+    const char sep = '/';
+#endif
+    std::string kernel_lib = dir;
+    if (!kernel_lib.empty()) {
+      kernel_lib.push_back(sep);
+    }
+    paths.push_back(kernel_lib + basename);
+  }
+  return paths;
+}
+#endif // HIPDNN_EP_LINK_HIP_HOST
 
 // PImpl keeps the LLVM ORC headers out of LlvmIrJit.h.
 struct LlvmIrJit::Impl {

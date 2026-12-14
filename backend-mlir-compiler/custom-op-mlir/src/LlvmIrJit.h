@@ -63,6 +63,9 @@ private:
   std::unique_ptr<Impl> impl_;
 };
 
+// Custom kernel library paths LlvmIrJit tries for `arch`, most specific first.
+std::vector<std::string> customKernelLibraryCandidates(const std::string &arch);
+
 } // namespace mlir_compilation::customop
 
 #endif // LLVM_IR_JIT_H
