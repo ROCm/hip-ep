@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
-// RUN: hip-mlir-opt %s --hip-add-context-arg --convert-onnx-to-hip=conv-integer-quant-conv --split-input-file | FileCheck %s
+// RUN: hip-mlir-opt %s --hip-add-context-arg --convert-onnx-to-hip --split-input-file | FileCheck %s
 
 // A constant weight and constant zero points are folded when ConvInteger
 // lowers to hip.quant_conv. The uint8 weight is rebased to an int8 constant,

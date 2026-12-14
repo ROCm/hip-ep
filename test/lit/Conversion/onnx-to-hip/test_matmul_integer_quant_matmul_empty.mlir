@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
-// RUN: hip-mlir-opt --hip-add-context-arg --convert-onnx-to-hip=conv-integer-quant-conv --split-input-file %s | FileCheck %s
+// RUN: hip-mlir-opt --hip-add-context-arg --convert-onnx-to-hip --split-input-file %s | FileCheck %s
 
 // A zero extent gives zero-sized tensors that the TOSA lowering of
 // hip.quant_matmul cannot represent, so each case stays on hip.matmul. Each

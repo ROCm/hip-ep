@@ -100,8 +100,7 @@ void buildGgmlToHipPipeline(OpPassManager &pm,
 /// work between the two -- the rocMLIR path outlines kernels and compiles them
 /// there, which has to happen on tensor-level HIP IR before the tail
 /// bufferizes.
-void buildOnnxToHipPipelineHead(OpPassManager &pm,
-                                bool convIntegerQuantConv = false);
+void buildOnnxToHipPipelineHead(OpPassManager &pm);
 
 /// Build the ONNX-to-HIP compilation pipeline.
 ///

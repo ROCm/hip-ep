@@ -5,13 +5,13 @@
 
 """Static ConvInteger and MatMulInteger on the rocMLIR quantized ops.
 
-With HIPDNN_EP_ROCMLIR=1, convert-onnx-to-hip lowers a static ConvInteger to
-hip.quant_conv and a static MatMulInteger to hip.quant_matmul, each followed by
-one correction product per zero point that is not the rebase offset. Each test
-counts those products in the IR the rocMLIR fusion reads, where a fallback
-would still be a hip.conv or hip.matmul, and checks that the compiled IR
-dispatches rocMLIR. The tail IR alone cannot tell the two apart: an f32
-hip.conv is outlined into a rocMLIR kernel too. The reference is ONNX
+On the rocMLIR flow (HIPDNN_EP_ROCMLIR=1), convert-onnx-to-hip lowers a static
+ConvInteger to hip.quant_conv and a static MatMulInteger to hip.quant_matmul,
+each followed by one correction product per zero point that is not the rebase
+offset. Each test counts those products in the IR the rocMLIR fusion reads,
+where a fallback would still be a hip.conv or hip.matmul, and checks that the
+compiled IR dispatches rocMLIR. The tail IR alone cannot tell the two apart:
+an f32 hip.conv is outlined into a rocMLIR kernel too. The reference is ONNX
 Runtime's CPU EP.
 """
 
@@ -28,25 +28,7 @@ from onnx import TensorProto, helper, numpy_helper
 
 from framework.comparator import compare_outputs
 from framework.onnx_utils import make_model_from_nodes
-
-# Present only when LibHipCompiler is built with ENABLE_ROCMLIRTRITON.
-# CompilerDriver.cpp emits it from the rocMLIR arm; a build without that
-# arm ignores HIPDNN_EP_ROCMLIR and would pass on the ordinary kernels.
-_ROCMLIR_BUILD_MARKER = b"rocMLIR kernel compilation failed"
-
-
-def _dll_contains(path: Path, needle: bytes) -> bool:
-    if not path.is_file():
-        return False
-    overlap = b""
-    with path.open("rb") as handle:
-        while True:
-            chunk = handle.read(1 << 20)
-            if not chunk:
-                return False
-            if needle in overlap + chunk:
-                return True
-            overlap = chunk[1 - len(needle) :]
+from framework.rocmlir_build import built_with_rocmlir
 
 
 def _onnx_type(array: np.ndarray) -> int:
@@ -250,8 +232,7 @@ def _inline_threshold_bytes(config) -> int:
 @pytest.fixture
 def rocmlir_ir(request, monkeypatch):
     """Force the rocMLIR pipeline and dump its IR before fusion and at the end."""
-    dll = request.config.getoption("--ep-dll")
-    if not dll or not _dll_contains(Path(dll), _ROCMLIR_BUILD_MARKER):
+    if not built_with_rocmlir(request.config.getoption("--ep-dll")):
         pytest.skip(
             "EP was built without ENABLE_ROCMLIRTRITON; "
             "HIPDNN_EP_ROCMLIR would not run the quantized ops"

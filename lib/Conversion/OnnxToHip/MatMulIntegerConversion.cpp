@@ -45,9 +45,10 @@
 // Rank is 2..4. hip.sub rejects rank > 4, and hip.matmul rejects rank < 2,
 // so the numpy rank-1 promotion is left unconverted.
 //
-// On the rocMLIR pipeline (conv-integer-quant-conv) a fully static
-// MatMulInteger in @main_graph's entry block, with a rank-2 B, is lowered to
-// an int8 hip.quant_matmul instead. See tryLowerQuantMatmul. Constant
+// A fully static MatMulInteger in @main_graph's entry block, with a rank-2 B,
+// is lowered to an int8 hip.quant_matmul instead (the rocMLIR pipeline lowers
+// it); the cast/sub/hip.matmul form above is what every other case gets. See
+// tryLowerQuantMatmul. Constant
 // operands are folded there instead of recomputed on every inference: a
 // constant uint8 B is rebased once, B's column sums (the a_zero_point term)
 // and za * zb * K become one [1, N] i32 bias, and constant zero points become
@@ -529,13 +530,10 @@ tryLowerQuantMatmul(mlir::PatternRewriter &rewriter, mlir::Operation *op,
 }
 
 /// onnx.MatMulInteger -> hip.cast / hip.sub / hip.matmul / hip.cast, or an
-/// int8 hip.quant_matmul when \p quantMatmul is set and the shapes are static.
+/// int8 hip.quant_matmul when the shapes are static.
 struct MatMulIntegerToHip : public mlir::RewritePattern {
-  MatMulIntegerToHip(mlir::MLIRContext *ctx, bool quantMatmul)
-      : RewritePattern("onnx.MatMulInteger", /*benefit=*/1, ctx),
-        quantMatmul(quantMatmul) {}
-
-  bool quantMatmul = false;
+  explicit MatMulIntegerToHip(mlir::MLIRContext *ctx)
+      : RewritePattern("onnx.MatMulInteger", /*benefit=*/1, ctx) {}
 
   mlir::LogicalResult
   matchAndRewrite(mlir::Operation *op,
@@ -645,8 +643,8 @@ MatMulIntegerToHip::matchAndRewrite(mlir::Operation *op,
   mlir::Value context = *ctxOrFailure;
   mlir::Location loc = op->getLoc();
 
-  if (quantMatmul && mlir::succeeded(tryLowerQuantMatmul(
-                         rewriter, op, context, loc, aType, bType, resultType)))
+  if (mlir::succeeded(tryLowerQuantMatmul(rewriter, op, context, loc, aType,
+                                          bType, resultType)))
     return mlir::success();
 
   // ONNX FLOAT is datatype 1 and INT32 is 6. The cast kernel is selected
@@ -721,9 +719,8 @@ MatMulIntegerToHip::matchAndRewrite(mlir::Operation *op,
 } // namespace
 
 void populateMatMulIntegerConversionPatterns(RewritePatternSet &patterns,
-                                             MLIRContext *ctx,
-                                             bool quantMatmul) {
-  patterns.add<MatMulIntegerToHip>(ctx, quantMatmul);
+                                             MLIRContext *ctx) {
+  patterns.add<MatMulIntegerToHip>(ctx);
 }
 
 } // namespace hip

@@ -28,17 +28,8 @@
 //         : (tensor<NxCxHxWxui8>, tensor<MxCxKxKxui8>, ...) ->
 //         tensor<NxMxH'xW'xi32>
 //
-//   After (default, and every dynamic ConvInteger):
-//     %xf = hip.cast %x to f32
-//     %wf = hip.cast %w to f32
-//     %xd = hip.sub %xf, %xzp
-//     %wd = hip.sub %wf, reshape(%wzp, [M, 1, 1, 1])
-//     %acc = hip.conv %xd, %wd
-//     %y = hip.cast %acc to i32
-//
-//   After, only when convert-onnx-to-hip is given conv-integer-quant-conv
-//   (the rocMLIR pipeline), every dimension is static, and the op is in
-//   the entry block of @main_graph:
+//   After, when every dimension is static and the op is in the entry block
+//   of @main_graph (the rocMLIR pipeline lowers hip.quant_conv):
 //     hip.quant_conv of the 8-bit operands, plus one hip.quant_conv per
 //     zero point that is not the rebase offset. hip.quant_conv subtracts
 //     128 from a uint8 input itself, so the input and x_zero_point keep
@@ -53,12 +44,21 @@
 //     output position, honouring padding, and added as one [1, M, ...] i32
 //     constant. A non-constant operand, or one past
 //     kMaxFoldedIntegerElements, keeps the runtime ops for that term.
-//     Anywhere else, including an outlined Loop/Scan/If body, and a
-//     dynamic batch stay on hip.conv: FuseRocMlirAnchorPass only outlines
-//     anchors in @main_graph's entry block, and an unoutlined
-//     hip.quant_conv has no lowering. So do explicitly signed si8 operands,
-//     whose conversion to signless i8 rocMLIR cannot bufferize, and windows
-//     that read only padding, which the TOSA lowering cannot crop.
+//
+//   After, for every case the quant path cannot take:
+//     %xf = hip.cast %x to f32
+//     %wf = hip.cast %w to f32
+//     %xd = hip.sub %xf, %xzp
+//     %wd = hip.sub %wf, reshape(%wzp, [M, 1, 1, 1])
+//     %acc = hip.conv %xd, %wd
+//     %y = hip.cast %acc to i32
+//   Those cases are anywhere outside @main_graph's entry block (an
+//   outlined Loop/Scan/If body) and a dynamic batch, because
+//   FuseRocMlirAnchorPass only outlines anchors in that entry block and an
+//   unoutlined hip.quant_conv has no lowering. They also include explicitly
+//   signed si8 operands, whose conversion to signless i8 rocMLIR cannot
+//   bufferize, an si32 result, zero extents, and windows that read only
+//   padding, which the TOSA lowering cannot crop.
 //
 //===----------------------------------------------------------------------===//
 
@@ -671,11 +671,8 @@ static mlir::LogicalResult tryLowerQuantConv(
 
 /// onnx.ConvInteger -> hip.cast / hip.sub / hip.conv / hip.cast.
 struct ConvIntegerToHip : public mlir::RewritePattern {
-  ConvIntegerToHip(mlir::MLIRContext *ctx, bool quantConv)
-      : RewritePattern("onnx.ConvInteger", /*benefit=*/1, ctx),
-        quantConv(quantConv) {}
-
-  bool quantConv = false;
+  explicit ConvIntegerToHip(mlir::MLIRContext *ctx)
+      : RewritePattern("onnx.ConvInteger", /*benefit=*/1, ctx) {}
 
   mlir::LogicalResult
   matchAndRewrite(mlir::Operation *op,
@@ -860,8 +857,7 @@ ConvIntegerToHip::matchAndRewrite(mlir::Operation *op,
   mlir::Value context = *ctxOrFailure;
   mlir::Location loc = op->getLoc();
 
-  if (quantConv &&
-      mlir::succeeded(tryLowerQuantConv(
+  if (mlir::succeeded(tryLowerQuantConv(
           rewriter, op, context, loc, inputType, weightType, resultType, is1D,
           kernelShape, strides, dilations, pads, group)))
     return mlir::success();
@@ -969,8 +965,8 @@ ConvIntegerToHip::matchAndRewrite(mlir::Operation *op,
 } // namespace
 
 void populateConvIntegerConversionPatterns(RewritePatternSet &patterns,
-                                           MLIRContext *ctx, bool quantConv) {
-  patterns.add<ConvIntegerToHip>(ctx, quantConv);
+                                           MLIRContext *ctx) {
+  patterns.add<ConvIntegerToHip>(ctx);
 }
 
 } // namespace hip

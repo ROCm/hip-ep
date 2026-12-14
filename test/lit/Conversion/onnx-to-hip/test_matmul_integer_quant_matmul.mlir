@@ -1,8 +1,7 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
-// RUN: hip-mlir-opt --hip-add-context-arg --convert-onnx-to-hip=conv-integer-quant-conv --split-input-file %s | FileCheck %s
-// RUN: hip-mlir-opt --hip-add-context-arg --convert-onnx-to-hip --split-input-file %s | FileCheck %s --check-prefix=OFF
+// RUN: hip-mlir-opt --hip-add-context-arg --convert-onnx-to-hip --split-input-file %s | FileCheck %s
 
 // hip.quant_matmul is outlined only from @main_graph's entry block, so each
 // case below is its own @main_graph. The last case is a different function.
@@ -13,7 +12,7 @@
 //     = qmm(a, b') - za * colsum(b') - zb * rowsum(a') + za * zb * K
 
 // A signed int8 MatMulInteger with no zero points is one quant_matmul. There
-// is no rebase and no correction. Without the option it stays on hip.matmul.
+// is no rebase and no correction.
 module {
   func.func @main_graph(%a: tensor<4x8xi8>, %b: tensor<8x6xi8>)
       -> tensor<4x6xi32> {
@@ -32,10 +31,6 @@ module {
 // CHECK-NOT: hip.quant_matmul
 // CHECK-NOT: hip.matmul
 // CHECK-NOT: onnx.MatMulInteger
-
-// OFF-LABEL: func.func @main_graph
-// OFF-NOT: hip.quant_matmul
-// OFF: hip.matmul
 
 // -----
 

@@ -427,9 +427,7 @@ int main(int argc, char **argv) {
     pm.addPass(mlir::hip::createOnnxScanOutlinePass());
     pm.addPass(mlir::hip::createOnnxIfOutlinePass());
     pm.addPass(mlir::hip::createInferLoopBodyShapesPass());
-    mlir::hip::ConvertOnnxToHipPassOptions options;
-    options.convIntegerQuantConv = true;
-    pm.addPass(mlir::hip::createConvertOnnxToHipPass(options));
+    pm.addPass(mlir::hip::createConvertOnnxToHipPass());
   }
   // rocMLIR has no transposed-convolution anchor, so split conv_transpose into
   // plain convolutions before the rocMLIR fusion outlines a kernel around it.
