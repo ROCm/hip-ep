@@ -5739,7 +5739,6 @@ MATMUL_NBITS_WMMAX_KERNEL(MatMulNBitsWMMAX_NoZP_CU, false, MATMUL_NBITS_CU_MODE)
 MATMUL_NBITS_WMMAX_KERNEL(MatMulNBitsWMMAX_ZP_CU, true, MATMUL_NBITS_CU_MODE)
 #undef MATMUL_NBITS_CU_MODE
 #undef MATMUL_NBITS_WMMAX_KERNEL
-#undef WMMAX_VARIANT_ARGS
 
 // Specialized ragged-batch WMMA entry for QMoE prefill. Each z slice is one
 // expert whose A/C rows begin at expert_row_offsets[e], while expert_counts
@@ -6332,6 +6331,9 @@ extern "C" int hip_matmul_nbits_wmma_smallm_grouped(
 static constexpr int kTiledGroupedBm = HIP_MATMUL_NBITS_TILED_GROUPED_ROWS;
 static constexpr int kTiledGroupedBn = 128;
 
+// VARIANT packs the GemmFp16U4ImplX pipeline options as in WmmaConfig::variant
+// (bits 0-6; the CU-mode bit is not supported here).
+template <int VARIANT>
 __global__
 __attribute__((amdgpu_flat_work_group_size(
     GEMM_WG_SZ(kTiledGroupedBm, kTiledGroupedBn, 4, 4),
@@ -6350,6 +6352,7 @@ void MatMulNBitsWMMA_Tiled_Grouped(
     int group_size, int num_groups_k,
     _Float16* __restrict__ C)
 {
+    static_assert((VARIANT & kWmmaVariantCuMode) == 0, "no CU-mode build");
     const int slot = static_cast<int>(blockIdx.y);
     if (slot >= *num_row_tiles) return;
     const int expert = row_tiles[3 * slot];
@@ -6358,13 +6361,36 @@ void MatMulNBitsWMMA_Tiled_Grouped(
                         static_cast<size_t>(row_tiles[3 * slot + 1]);
     const size_t e_cols = static_cast<size_t>(expert) * N;
     GemmFp16U4ImplX<kTiledGroupedBm, kTiledGroupedBn, 4, 4, /*USE_ZEROS=*/false,
-                    /*BOUNDS_CHECK=*/true, /*BK_IN=*/32, /*PGR_P=*/2,
-                    /*ADDR_P=*/0, /*PIPE_P=*/0, /*SCHED_P=*/0, /*EPI_P=*/0,
-                    /*XOR_P=*/0, /*GROUPED_P=*/true>(
+                    /*BOUNDS_CHECK=*/true, /*BK_IN=*/32,
+                    WMMAX_VARIANT_ARGS(VARIANT), /*GROUPED_P=*/true>(
         rows, N, K, a_row_ids ? A : A + row0 * K, K, B + e_cols * b_row_bytes,
         scales + e_cols * num_groups_k, nullptr, group_size, num_groups_k,
         C + row0 * N, N, /*swizzle_n=*/1, b_row_bytes, /*fixed_row_tile=*/0,
         bias ? bias + e_cols : nullptr, a_row_ids ? a_row_ids + row0 : nullptr);
+}
+#undef WMMAX_VARIANT_ARGS
+
+// Two-deep prefetch on every device. gfx12 adds the XOR LDS swizzle (variant
+// 65): 12% faster on both Qwen MoE expert GEMMs on gfx1201, where the other
+// pipeline options measured slower. Uniform-base addressing (ADDR_P) would gain
+// another 1-2% but cannot serve the a_row_ids gather that fc1 uses.
+static constexpr int kTiledGroupedVariant = 1;
+static constexpr int kTiledGroupedVariantGfx12 = 65;
+
+// Cached per device ordinal like hipdnn_device_wave_size().
+static bool tiledGroupedGfx12() {
+    constexpr int kMaxCachedDevices = 16;
+    static int cached[kMaxCachedDevices] = {};
+    auto probe = [](int d) {
+        hipDeviceProp_t p;
+        return hipGetDeviceProperties(&p, d) == hipSuccess &&
+               std::strncmp(p.gcnArchName, "gfx12", 5) == 0;
+    };
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0) return false;
+    if (dev >= kMaxCachedDevices) return probe(dev);
+    if (cached[dev] == 0) cached[dev] = probe(dev) ? 2 : 1;
+    return cached[dev] == 2;
 }
 
 extern "C" int hip_matmul_nbits_wmma_tiled_grouped_supported(
@@ -6392,10 +6418,12 @@ extern "C" int hip_matmul_nbits_wmma_tiled_grouped(
   const int b_row_bytes = static_cast<int>((K + 1) / 2);
   const dim3 grid(static_cast<unsigned>((N + kTiledGroupedBn - 1) / kTiledGroupedBn),
                   static_cast<unsigned>(max_row_tiles));
+  auto kernel = tiledGroupedGfx12()
+                    ? MatMulNBitsWMMA_Tiled_Grouped<kTiledGroupedVariantGfx12>
+                    : MatMulNBitsWMMA_Tiled_Grouped<kTiledGroupedVariant>;
   (void)hipGetLastError();
   hipLaunchKernelGGL(
-      MatMulNBitsWMMA_Tiled_Grouped, grid,
-      dim3(GEMM_WG_SZ(kTiledGroupedBm, kTiledGroupedBn, 4, 4)), 0,
+      kernel, grid, dim3(GEMM_WG_SZ(kTiledGroupedBm, kTiledGroupedBn, 4, 4)), 0,
       static_cast<hipStream_t>(stream), static_cast<int>(N),
       static_cast<int>(K), static_cast<const _Float16*>(A),
       static_cast<const int32_t*>(a_row_ids),
@@ -6468,8 +6496,8 @@ struct WmmaConfig {
 
 static constexpr bool wmmaConfigIsExt(const WmmaConfig& c) { return c.ext; }
 
-// The extended entries were measured and verified on gfx1151 only, so only a
-// gfx1151 device runs them; every other device keeps the original entries.
+// The extended entries were measured and verified on gfx1151 and gfx1201, so
+// only those devices run them; every other device keeps the original entries.
 // gcnArchName may carry feature suffixes ("gfx1151:xnack-"). Cached per device
 // ordinal like hipdnn_device_wave_size().
 static bool wmmaExtDevice() {
@@ -6480,7 +6508,9 @@ static bool wmmaExtDevice() {
     auto probe = [](int d) {
         hipDeviceProp_t p;
         if (hipGetDeviceProperties(&p, d) != hipSuccess) return false;
-        return std::strncmp(p.gcnArchName, "gfx1151", 7) == 0 &&
+        const bool known = std::strncmp(p.gcnArchName, "gfx1151", 7) == 0 ||
+                           std::strncmp(p.gcnArchName, "gfx1201", 7) == 0;
+        return known &&
                (p.gcnArchName[7] == '\0' || p.gcnArchName[7] == ':');
     };
 
@@ -7203,6 +7233,17 @@ static _Float16* ensureOutColBuffer(int M, int N) {
 // to measure the extended entries on a device whose table does not name them.
 static std::atomic<bool> g_wmma_sweep_extended{false};
 
+// HIPDNN_MATMUL_SWEEP_EXTENDED=1 does the same from the runtime sweep (online
+// mode or a LUT miss), so a device can be measured in the product binary.
+// Latched on first read, off the dispatch path.
+static bool wmmaSweepExtendedEnv() {
+    static const bool on = [] {
+        const char* env = getenv("HIPDNN_MATMUL_SWEEP_EXTENDED");
+        return env && env[0] && std::strcmp(env, "0") != 0;
+    }();
+    return on;
+}
+
 /* b_row_bytes = 0 means the arrival stride, num_groups_k * (group_size/2).
  *
  * A non-zero stride has to be measured with rather than assumed away: a
@@ -7238,7 +7279,8 @@ static int tuneWmmaConfig(
     // on, or when the sweep driver measures them; elsewhere the runtime sweep
     // keeps the original table.
     const bool ext_ok = matmul_lut::extendedConfigsMeasured() ||
-                        g_wmma_sweep_extended.load(std::memory_order_relaxed);
+                        g_wmma_sweep_extended.load(std::memory_order_relaxed) ||
+                        wmmaSweepExtendedEnv();
     auto candidate = [&](int cid) {
         const WmmaConfig& cfg = kWmmaConfigs[cid];
         return wmmaConfigLaunchable(cfg, M, N, K, gs, b_row_bytes) &&
@@ -7710,8 +7752,8 @@ extern "C" int hip_matmul_nbits_u4_wmma_run_config(
 {
     if (cfg < 0 || cfg >= kNumWmmaConfigs || group_size <= 0) return -2;
     // Forced launches serve the extended-entry test and offline measurement,
-    // both gfx1151 only. Elsewhere, including devices whose WMMA kernels
-    // compile to a trap (CDNA, gfx10), it launches nothing.
+    // both gfx1151 and gfx1201 only. Elsewhere, including devices whose WMMA
+    // kernels compile to a trap (CDNA, gfx10), it launches nothing.
     if (!wmmaExtDevice()) return -2;
     const WmmaConfig& c = kWmmaConfigs[cfg];
     if (!c.fused || !wmmaConfigSupported(c, N, K, group_size)) return -2;

@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <unordered_map>
 #include <utility>
@@ -291,6 +292,28 @@ static bool shouldPadRow(int64_t K) {
     a = t;
   }
   return a >= 8;
+}
+
+// The aliasing was measured on gfx11. On gfx12 (gfx1201) the padded path lost
+// to the arrival layout at every M >= 1024 for the Qwen3.5/4 MoE shapes (5-11%
+// before counting the per-call repack) and was neutral below, so gfx12 keeps
+// the arrival stride. Cached per device ordinal like hipdnn_device_wave_size().
+static bool padRowDevice() {
+  constexpr int kMaxCachedDevices = 16;
+  static int cached[kMaxCachedDevices] = {};
+  auto probe = [](int d) {
+    hipDeviceProp_t p;
+    return hipGetDeviceProperties(&p, d) == hipSuccess &&
+           std::strncmp(p.gcnArchName, "gfx12", 5) != 0;
+  };
+  int dev = 0;
+  if (hipGetDevice(&dev) != hipSuccess || dev < 0)
+    return true;
+  if (dev >= kMaxCachedDevices)
+    return probe(dev);
+  if (cached[dev] == 0)
+    cached[dev] = probe(dev) ? 2 : 1;
+  return cached[dev] == 2;
 }
 
 // Returns the cached row-major fp16 [N,K] dequant of `B`, dequantizing on the
@@ -904,7 +927,7 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
   // them. wave64 (CDNA) has already taken the hipBLASLt path above.
   if (!hipdnn_device_is_wave64() && bits == 4 && batch_count == 1 &&
       (K % 32 == 0) && M >= 16 && elem_size == 2 && block_size > 0 &&
-      (K % block_size == 0) && !bias && shouldPadRow(K)) {
+      (K % block_size == 0) && !bias && shouldPadRow(K) && padRowDevice()) {
     const void *zeros_fp16 = nullptr;
     bool zeros_ok = true;
     if (zero_points) {
