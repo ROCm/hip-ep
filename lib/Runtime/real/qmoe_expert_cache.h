@@ -16,9 +16,14 @@ struct RuntimeState;
 // fc2 weights, scales, bias pool bases (null for an absent bias), each laid
 // out like the original operand with num_slots expert rows. A non-null
 // `d_order_ids` receives the routed expert ids before the rewrite.
+// `router_logits` ([num_tokens, num_experts] fp16) is non-null only when the
+// weights are the softmax of those logits (top-k routing without
+// router_weights); when `d_order_ids` is null, prepare may then swap routed
+// experts and rewrite the fp16 `d_expert_weights` to match.
 struct QMoEExpertHook {
   int64_t num_slots;
-  int (*prepare)(void *ctx, void *d_expert_indices, void *d_order_ids,
+  int (*prepare)(void *ctx, void *d_expert_indices, void *d_expert_weights,
+                 void *d_order_ids, const void *router_logits,
                  int64_t num_tokens, int64_t k, const void *pools[6]);
   void *ctx;
 };

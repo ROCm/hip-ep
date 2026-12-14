@@ -398,8 +398,10 @@ int hipdnn_ep_qmoe_run(RuntimeState *state, const void *input,
 
   if (hook) {
     const void *pools[6] = {};
-    if (hook->prepare(hook->ctx, d_expert_indices, d_order_ids, num_tokens, k,
-                      pools) != 0) {
+    const void *router_logits =
+        sigmoid_bias || router_weights ? nullptr : router_probs;
+    if (hook->prepare(hook->ctx, d_expert_indices, d_expert_weights,
+                      d_order_ids, router_logits, num_tokens, k, pools) != 0) {
       fprintf(stderr, "wrap_qmoe: expert offload prepare failed\n");
       return -1;
     }
