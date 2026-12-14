@@ -55,10 +55,12 @@ func.func @max_leading_and_dynamic(%ctx: !hip.context,
   return %y : tensor<?x4xf32>
 }
 
-// Every dimension reduced: a rank-0 result.
+// KEEP: every dimension reduced. The result would be a rank-0 view of the
+// 1x1 input, and a graph output that is such a view keeps the shape of the
+// buffer, so the reduction keeps its kernel.
 // CHECK-LABEL: func.func @min_to_scalar
-// CHECK-NOT: hip.reduce_min
-// CHECK: tensor.collapse_shape %{{.*}} [] : tensor<1x1xi32> into tensor<i32>
+// CHECK: hip.reduce_min(%{{.*}}) ins(%{{.*}}, %{{.*}} : tensor<1x1xi32>, tensor<2xi64>) outs(%{{.*}} : tensor<i32>)
+// CHECK-NOT: tensor.collapse_shape
 func.func @min_to_scalar(%ctx: !hip.context, %x: tensor<1x1xi32>,
     %axes: tensor<2xi64>) -> tensor<i32> {
   %e = tensor.empty() : tensor<i32>

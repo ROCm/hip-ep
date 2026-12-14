@@ -26,6 +26,10 @@
 // Exporters emit such a reduction when a global pooling runs on a feature map
 // that the network has already brought down to 1x1.
 //
+// A reduction of every dimension without `keepdims` is not included: its
+// result is rank 0, and a graph output that is a rank-0 view of a larger
+// buffer keeps the buffer's shape.
+//
 // hip.reduce_l2 is not included: the L2 norm of one element is its absolute
 // value.
 //
@@ -89,9 +93,15 @@ std::optional<SingleElementReduction> matchSingleElementReduction(OpTy op) {
     return match;
   }
 
+  // With no kept dimension the result would be a rank-0 view of the input. A
+  // graph output that is such a view keeps the shape of the buffer it views
+  // (a [1, 1] result where the model declares a scalar), so that reduction
+  // stays: its kernel writes a rank-0 tensor of its own.
+  if (resultType.getRank() == 0)
+    return std::nullopt;
+
   // Each kept dimension closes a group that also holds the reduced dimensions
   // in front of it; reduced dimensions after the last kept one join its group.
-  // With no kept dimension the result is rank 0 and the reassociation empty.
   SmallVector<int64_t> keptShape;
   ReassociationIndices group;
   for (int64_t dim : llvm::seq<int64_t>(0, rank)) {
