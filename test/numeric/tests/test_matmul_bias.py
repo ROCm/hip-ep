@@ -9,9 +9,8 @@ A MatMul followed by an Add of a [N] row bias is fused into one hip.matmul
 with a bias operand. Each test runs the fused graph on the EP and compares it
 to the ORT CPU reference.
 
-The Gemm tests cover the gemm -> matmul rewrite: an f16/f32 Gemm with a row
-bias, and an f64 Gemm, which has to stay a gemm because the runtime matmul
-reads any width other than 2 as f32.
+The Gemm tests cover the gemm -> matmul rewrite: a Gemm with a row bias, and
+a Gemm without a C, which stays a gemm.
 """
 
 import numpy as np
@@ -108,10 +107,20 @@ class TestMatMulBias:
 
     @pytest.mark.parametrize("with_bias", [False, True], ids=["no_bias", "bias"])
     def test_gemm_f64(self, model_runner, with_bias):
-        """f64 Gemm stays a gemm: the runtime matmul has no 8-byte width."""
+        """f64 Gemm: with a C it becomes a biased matmul, without one it stays."""
         model = _gemm_model(np.float64, 8, 16, 12, False, with_bias)
         rng = np.random.default_rng(42)
         x = rng.uniform(-1, 1, [8, 16]).astype(np.float64)
         actual, expected = model_runner.run_sample(model, [x], reference="cpu")
         atol, rtol = TOLERANCES[np.float64]
+        compare_outputs(actual, expected, atol=atol, rtol=rtol)
+
+    @pytest.mark.parametrize("dtype", [np.float16, np.float32], ids=["f16", "f32"])
+    def test_gemm_no_bias(self, model_runner, dtype):
+        """A Gemm without a C stays hip.gemm."""
+        model = _gemm_model(dtype, 16, 32, 24, False, with_bias=False)
+        rng = np.random.default_rng(42)
+        x = rng.uniform(-1, 1, [16, 32]).astype(dtype)
+        actual, expected = model_runner.run_sample(model, [x], reference="cpu")
+        atol, rtol = TOLERANCES[dtype]
         compare_outputs(actual, expected, atol=atol, rtol=rtol)

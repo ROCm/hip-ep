@@ -1560,13 +1560,14 @@ LogicalResult MatmulOp::verify() {
       return emitOpError("bias with a rank > 2 A requires transA = 0");
     if (biasType.getRank() != 1)
       return emitOpError("bias must be rank 1");
-    // The bias is read with the matmul's element width.
-    if (biasType.getElementType() != aType.getElementType() ||
-        biasType.getElementType() !=
-            cast<ShapedType>(getOutput().getType()).getElementType())
+    // The lowering reads every operand with A's element type.
+    Type elemType = biasType.getElementType();
+    if (elemType != aType.getElementType() ||
+        elemType != bType.getElementType() ||
+        elemType != cast<ShapedType>(getOutput().getType()).getElementType())
       return emitOpError("bias element type ")
-             << biasType.getElementType()
-             << " must match the element type of A and the output";
+             << elemType
+             << " must match the element type of A, B and the output";
     int64_t n = bType.getDimSize(getTransB() != 0 ? 0 : 1);
     if (!ShapedType::isDynamic(n) && !biasType.isDynamicDim(0) &&
         biasType.getDimSize(0) != n)

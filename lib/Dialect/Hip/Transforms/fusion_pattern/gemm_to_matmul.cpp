@@ -47,26 +47,26 @@ struct GemmToMatmul : public OpRewritePattern<GemmOp> {
     if (hasDequantizedInput(gemm))
       return rewriter.notifyMatchFailure(gemm, "left to QGemmFusion.pdll");
 
-    auto yType = cast<RankedTensorType>(gemm->getResult(0).getType());
-    // A bias-less matmul runs on the runtime matmul: f16/f32 only.
-    if (!isPlainMatmulElementType(yType.getElementType()))
-      return rewriter.notifyMatchFailure(gemm, "element type not for matmul");
+    // A gemm without a C stays hip.gemm: its matmul would run on the runtime
+    // matmul, not wrap_gemm, which is a different kernel and dtype handling.
     Value bias = gemm.getInputC();
-    if (bias) {
-      // Only a row bias is a matmul bias; beta scales it.
-      auto cType = cast<RankedTensorType>(bias.getType());
-      int64_t n = yType.getShape().back();
-      bool rowBias = cType.hasStaticShape() && !ShapedType::isDynamic(n) &&
-                     (cType.getRank() == 1 ||
-                      (cType.getRank() == 2 && cType.getDimSize(0) == 1)) &&
-                     cType.getShape().back() == n;
-      if (!rowBias || !gemm.getBeta().isExactlyValue(1.0))
-        return rewriter.notifyMatchFailure(gemm, "not a row bias");
-      if (cType.getRank() == 2)
-        bias = tensor::CollapseShapeOp::create(
-            rewriter, gemm.getLoc(), bias,
-            SmallVector<ReassociationIndices>{{0, 1}});
-    }
+    if (!bias)
+      return rewriter.notifyMatchFailure(gemm, "no bias");
+
+    // Only a row bias is a matmul bias; beta scales it.
+    auto yType = cast<RankedTensorType>(gemm->getResult(0).getType());
+    auto cType = cast<RankedTensorType>(bias.getType());
+    int64_t n = yType.getShape().back();
+    bool rowBias = cType.hasStaticShape() && !ShapedType::isDynamic(n) &&
+                   (cType.getRank() == 1 ||
+                    (cType.getRank() == 2 && cType.getDimSize(0) == 1)) &&
+                   cType.getShape().back() == n;
+    if (!rowBias || !gemm.getBeta().isExactlyValue(1.0))
+      return rewriter.notifyMatchFailure(gemm, "not a row bias");
+    if (cType.getRank() == 2)
+      bias = tensor::CollapseShapeOp::create(
+          rewriter, gemm.getLoc(), bias,
+          SmallVector<ReassociationIndices>{{0, 1}});
 
     auto matmul = MatmulOp::create(rewriter, gemm.getLoc(), TypeRange{yType},
                                    gemm.getCtx(), gemm.getInputA(),
