@@ -3759,6 +3759,28 @@ int wrap_instance_normalization(RuntimeState *state, void *input, void *scale,
   return 0;
 }
 
+int wrap_instance_normalization_qdq(RuntimeState *state, void *input,
+                                    void *scale, void *bias, void *output,
+                                    int64_t n, int64_t c, int64_t spatial,
+                                    int64_t data_type, float epsilon,
+    float input_scale, int64_t input_zp, float output_scale, int64_t output_zp) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_instance_normalization_qdq\n");
+    return -1;
+  }
+  MOCK_PRINT("[MOCK] wrap_instance_normalization_qdq(n=%lld, c=%lld, "
+             "spatial=%lld, data_type=%s, epsilon=%f, in=(%g, %lld), "
+             "out=(%g, %lld))\n",
+             (long long)n, (long long)c, (long long)spatial,
+             hipdnn_ep_datatype_name(data_type), epsilon, (double)input_scale,
+             (long long)input_zp, (double)output_scale, (long long)output_zp);
+  (void)input;
+  (void)scale;
+  (void)bias;
+  (void)output;
+  return 0;
+}
+
 int wrap_batch_normalization(RuntimeState *state, void *input, void *scale,
                              void *bias, void *mean, void *variance,
                              void *output, int64_t n, int64_t c,
@@ -3773,6 +3795,32 @@ int wrap_batch_normalization(RuntimeState *state, void *input, void *scale,
              "data_type=%lld, epsilon=%f)\n",
              (long long)n, (long long)c, (long long)spatial,
              (long long)data_type, epsilon);
+  (void)input;
+  (void)scale;
+  (void)bias;
+  (void)mean;
+  (void)variance;
+  (void)output;
+  return 0;
+}
+
+int wrap_batch_normalization_qdq(RuntimeState *state, void *input,
+                                 void *scale, void *bias, void *mean,
+                                 void *variance, void *output, int64_t n,
+                                 int64_t c, int64_t spatial, int64_t data_type,
+                                 float epsilon, float input_scale,
+                                 int64_t input_zp, float output_scale,
+                                 int64_t output_zp) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_batch_normalization_qdq\n");
+    return -1;
+  }
+  MOCK_PRINT("[MOCK] wrap_batch_normalization_qdq(n=%lld, c=%lld, "
+             "spatial=%lld, data_type=%s, epsilon=%f, in=(%g, %lld), "
+             "out=(%g, %lld))\n",
+             (long long)n, (long long)c, (long long)spatial,
+             hipdnn_ep_datatype_name(data_type), epsilon, (double)input_scale,
+             (long long)input_zp, (double)output_scale, (long long)output_zp);
   (void)input;
   (void)scale;
   (void)bias;
@@ -3797,6 +3845,29 @@ int wrap_group_norm(RuntimeState *state, void *input, void *scale, void *bias,
       (long long)n, (long long)c, (long long)spatial, (long long)groups,
       (long long)channels_last, (long long)activation, (long long)data_type,
       epsilon);
+  (void)input;
+  (void)scale;
+  (void)bias;
+  (void)output;
+  return 0;
+}
+
+int wrap_group_norm_qdq(RuntimeState *state, void *input, void *scale,
+                        void *bias, void *output, int64_t n, int64_t c,
+                        int64_t spatial, int64_t groups, int64_t channels_last,
+                        int64_t activation, int64_t data_type, float epsilon,
+    float input_scale, int64_t input_zp, float output_scale, int64_t output_zp) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_group_norm_qdq\n");
+    return -1;
+  }
+  MOCK_PRINT("[MOCK] wrap_group_norm_qdq(n=%lld, c=%lld, spatial=%lld, "
+             "groups=%lld, channels_last=%lld, activation=%lld, data_type=%s, "
+             "epsilon=%f, in=(%g, %lld), out=(%g, %lld))\n",
+             (long long)n, (long long)c, (long long)spatial, (long long)groups,
+             (long long)channels_last, (long long)activation,
+             hipdnn_ep_datatype_name(data_type), epsilon, (double)input_scale,
+             (long long)input_zp, (double)output_scale, (long long)output_zp);
   (void)input;
   (void)scale;
   (void)bias;

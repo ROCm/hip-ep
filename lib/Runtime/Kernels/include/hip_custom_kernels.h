@@ -2626,6 +2626,13 @@ HIP_KERNEL_API int hip_instance_norm(
     float epsilon,
     int hip_dtype);
 
+/* hip_instance_norm with quantized I/O: codes of hip_dtype in `input` and
+ * `output`, fp32 `scale` and `bias`. */
+HIP_KERNEL_API int hip_instance_norm_qdq(
+    void* stream, const void* input, const void* scale, const void* bias,
+    void* output, int64_t n, int64_t c, int64_t spatial, float epsilon,
+    int hip_dtype, const hip_qdq_io_t* io);
+
 /* =========================================================================
  * BatchNormalization (inference)
  * =========================================================================
@@ -2651,6 +2658,14 @@ HIP_KERNEL_API int hip_batch_norm(
     int64_t spatial,
     float epsilon,
     int hip_dtype);
+
+/* hip_batch_norm with quantized I/O: codes of hip_dtype in `input` and
+ * `output`; fp32 scale, bias, mean and variance. */
+HIP_KERNEL_API int hip_batch_norm_qdq(
+    void* stream, const void* input, const void* scale, const void* bias,
+    const void* mean, const void* variance, void* output, int64_t n,
+    int64_t c, int64_t spatial, float epsilon, int hip_dtype,
+    const hip_qdq_io_t* io);
 
 /* =========================================================================
  * GroupNorm (com.microsoft)
@@ -2692,6 +2707,17 @@ HIP_KERNEL_API int hip_group_norm(
     void* workspace,
     size_t workspace_bytes,
     int hip_dtype);
+
+/* hip_group_norm with quantized I/O: `input` and `output` hold codes of
+ * hip_dtype (HIP_DTYPE_INT8, HIP_DTYPE_UINT8, HIP_DTYPE_INT16 or
+ * HIP_DTYPE_UINT16), which the kernels dequantize and quantize with `io`;
+ * `scale` and `bias` are fp32. The workspace is the one
+ * hip_group_norm_workspace_bytes gives for hip_dtype. */
+HIP_KERNEL_API int hip_group_norm_qdq(
+    void* stream, const void* input, const void* scale, const void* bias,
+    void* output, int64_t n, int64_t c, int64_t spatial, int64_t groups,
+    int channels_last, int activation, float epsilon, void* workspace,
+    size_t workspace_bytes, int hip_dtype, const hip_qdq_io_t* io);
 
 /* =========================================================================
  * RMS Normalization (ONNX RMSNormalization / SimplifiedLayerNormalization)

@@ -1768,6 +1768,14 @@ int wrap_instance_normalization(RuntimeState *state, void *input, void *scale,
                                 void *bias, void *output, int64_t n, int64_t c,
                                 int64_t spatial, int64_t data_type,
                                 float epsilon);
+// The same with quantized I/O (the op's qdq_* attributes): input and output
+// hold codes of data_type (INT8, UINT8, INT16 or UINT16), scale and bias are
+// fp32, and the four trailing arguments are the parameters of the two ends.
+int wrap_instance_normalization_qdq(RuntimeState *state, void *input,
+                                    void *scale, void *bias, void *output,
+                                    int64_t n, int64_t c, int64_t spatial,
+                                    int64_t data_type, float epsilon,
+    float input_scale, int64_t input_zp, float output_scale, int64_t output_zp);
 
 // BatchNormalization inference:
 //   y = scale * (x - mean) / sqrt(var + epsilon) + B
@@ -1776,6 +1784,15 @@ int wrap_batch_normalization(RuntimeState *state, void *input, void *scale,
                              void *bias, void *mean, void *variance,
                              void *output, int64_t n, int64_t c,
                              int64_t spatial, int64_t data_type, float epsilon);
+// The same with quantized I/O, as wrap_instance_normalization_qdq: codes of
+// data_type in input and output; fp32 scale, bias, mean and variance.
+int wrap_batch_normalization_qdq(RuntimeState *state, void *input,
+                                 void *scale, void *bias, void *mean,
+                                 void *variance, void *output, int64_t n,
+                                 int64_t c, int64_t spatial, int64_t data_type,
+                                 float epsilon, float input_scale,
+                                 int64_t input_zp, float output_scale,
+                                 int64_t output_zp);
 
 // com.microsoft GroupNorm. channels_last 0 is NCHW, 1 is NHWC.
 // activation 0 is none, 1 is SiLU after the affine transform.
@@ -1783,6 +1800,12 @@ int wrap_group_norm(RuntimeState *state, void *input, void *scale, void *bias,
                     void *output, int64_t n, int64_t c, int64_t spatial,
                     int64_t groups, int64_t channels_last, int64_t activation,
                     int64_t data_type, float epsilon);
+// The same with quantized I/O, as wrap_instance_normalization_qdq.
+int wrap_group_norm_qdq(RuntimeState *state, void *input, void *scale,
+                        void *bias, void *output, int64_t n, int64_t c,
+                        int64_t spatial, int64_t groups, int64_t channels_last,
+                        int64_t activation, int64_t data_type, float epsilon,
+    float input_scale, int64_t input_zp, float output_scale, int64_t output_zp);
 
 // com.microsoft GatedRMSNorm:
 //   y = x * rsqrt(mean(x^2) + epsilon) * scale * act(gate)

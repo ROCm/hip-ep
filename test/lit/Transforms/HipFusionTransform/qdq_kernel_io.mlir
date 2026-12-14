@@ -541,3 +541,118 @@ func.func @skip_layer_norm_float_skip(%ctx: !hip.context, %x: tensor<2x64xui8>,
        saturate = 1 : i64} : tensor<2x64xui8>
   return %q : tensor<2x64xui8>
 }
+
+// -----
+
+// A group norm with its fused SiLU, channels first: the attributes stay.
+// CHECK-LABEL: func.func @qdq_group_norm
+// CHECK-SAME:  (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<1x32x16x16xi8>, %[[G:.*]]: tensor<32xf32>, %[[B:.*]]: tensor<32xf32>) -> tensor<1x32x16x16xi8> {
+// CHECK-NEXT:    %[[INIT:.*]] = tensor.empty() : tensor<1x32x16x16xi8>
+// CHECK-NEXT:    %[[N:.*]] = hip.group_norm(%[[CTX]]) ins(%[[X]], %[[G]], %[[B]] : tensor<1x32x16x16xi8>, tensor<32xf32>, tensor<32xf32>) outs(%[[INIT]] : tensor<1x32x16x16xi8>) {activation = 1 : i64, channels_last = 0 : i64, groups = 8 : i64, qdq_input_scale = 5.000000e-02 : f32, qdq_input_zp = -7 : i64, qdq_output_scale = 3.000000e-02 : f32, qdq_output_zp = 3 : i64} : tensor<1x32x16x16xi8>
+// CHECK-NEXT:    return %[[N]] : tensor<1x32x16x16xi8>
+// CHECK-NEXT:  }
+func.func @qdq_group_norm(%ctx: !hip.context, %x: tensor<1x32x16x16xi8>,
+    %g: tensor<32xf32>, %b: tensor<32xf32>) -> tensor<1x32x16x16xi8> {
+  %in_s = hip.constant {value = dense<5.000000e-02> : tensor<f32>} : tensor<f32>
+  %in_z = hip.constant {value = dense<-7> : tensor<i8>} : tensor<i8>
+  %out_s = hip.constant {value = dense<3.000000e-02> : tensor<f32>} : tensor<f32>
+  %out_z = hip.constant {value = dense<3> : tensor<i8>} : tensor<i8>
+
+  %e0 = tensor.empty() : tensor<1x32x16x16xf32>
+  %dq = hip.dequantize_linear(%ctx)
+      ins(%x, %in_s : tensor<1x32x16x16xi8>, tensor<f32>)
+      zero_point(%in_z : tensor<i8>)
+      outs(%e0 : tensor<1x32x16x16xf32>)
+      {axis = 1 : i64, block_size = 0 : i64} : tensor<1x32x16x16xf32>
+
+  %e1 = tensor.empty() : tensor<1x32x16x16xf32>
+  %n = hip.group_norm(%ctx)
+      ins(%dq, %g, %b : tensor<1x32x16x16xf32>, tensor<32xf32>, tensor<32xf32>)
+      outs(%e1 : tensor<1x32x16x16xf32>)
+      {groups = 8 : i64, activation = 1 : i64, channels_last = 0 : i64} : tensor<1x32x16x16xf32>
+
+  %e2 = tensor.empty() : tensor<1x32x16x16xi8>
+  %q = hip.quantize_linear(%ctx)
+      ins(%n, %out_s : tensor<1x32x16x16xf32>, tensor<f32>)
+      zero_point(%out_z : tensor<i8>)
+      outs(%e2 : tensor<1x32x16x16xi8>)
+      {axis = 1 : i64, block_size = 0 : i64, precision = 1 : i64,
+       saturate = 1 : i64} : tensor<1x32x16x16xi8>
+
+  return %q : tensor<1x32x16x16xi8>
+}
+
+// -----
+
+// An instance norm.
+// CHECK-LABEL: func.func @qdq_instance_norm
+// CHECK-NOT:     hip.dequantize_linear
+// CHECK-NOT:     hip.quantize_linear
+// CHECK:         hip.instance_norm(%{{.*}}) ins(%{{.*}}, %{{.*}}, %{{.*}} : tensor<2x16x8x8xui16>, tensor<16xf32>, tensor<16xf32>) outs(%{{.*}} : tensor<2x16x8x8xui16>) {qdq_input_scale = 2.000000e-04 : f32, qdq_input_zp = 30000 : i64, qdq_output_scale = 1.250000e-04 : f32, qdq_output_zp = 31000 : i64}
+func.func @qdq_instance_norm(%ctx: !hip.context, %x: tensor<2x16x8x8xui16>,
+    %g: tensor<16xf32>, %b: tensor<16xf32>) -> tensor<2x16x8x8xui16> {
+  %in_s = hip.constant {value = dense<2.000000e-04> : tensor<f32>} : tensor<f32>
+  %in_z = hip.constant {value = dense<30000> : tensor<ui16>} : tensor<ui16>
+  %out_s = hip.constant {value = dense<1.250000e-04> : tensor<f32>} : tensor<f32>
+  %out_z = hip.constant {value = dense<31000> : tensor<ui16>} : tensor<ui16>
+
+  %e0 = tensor.empty() : tensor<2x16x8x8xf32>
+  %dq = hip.dequantize_linear(%ctx)
+      ins(%x, %in_s : tensor<2x16x8x8xui16>, tensor<f32>)
+      zero_point(%in_z : tensor<ui16>)
+      outs(%e0 : tensor<2x16x8x8xf32>)
+      {axis = 1 : i64, block_size = 0 : i64} : tensor<2x16x8x8xf32>
+
+  %e1 = tensor.empty() : tensor<2x16x8x8xf32>
+  %n = hip.instance_norm(%ctx)
+      ins(%dq, %g, %b : tensor<2x16x8x8xf32>, tensor<16xf32>, tensor<16xf32>)
+      outs(%e1 : tensor<2x16x8x8xf32>) : tensor<2x16x8x8xf32>
+
+  %e2 = tensor.empty() : tensor<2x16x8x8xui16>
+  %q = hip.quantize_linear(%ctx)
+      ins(%n, %out_s : tensor<2x16x8x8xf32>, tensor<f32>)
+      zero_point(%out_z : tensor<ui16>)
+      outs(%e2 : tensor<2x16x8x8xui16>)
+      {axis = 1 : i64, block_size = 0 : i64, precision = 1 : i64,
+       saturate = 1 : i64} : tensor<2x16x8x8xui16>
+
+  return %q : tensor<2x16x8x8xui16>
+}
+
+// -----
+
+// A batch norm: the four per-channel vectors stay fp32.
+// CHECK-LABEL: func.func @qdq_batch_norm
+// CHECK-NOT:     hip.dequantize_linear
+// CHECK-NOT:     hip.quantize_linear
+// CHECK:         hip.batch_norm(%{{.*}}) ins(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}} : tensor<2x16x8x8xui8>, tensor<16xf32>, tensor<16xf32>, tensor<16xf32>, tensor<16xf32>) outs(%{{.*}} : tensor<2x16x8x8xui8>) {qdq_input_scale = 2.000000e-02 : f32, qdq_input_zp = 128 : i64, qdq_output_scale = 3.000000e-02 : f32, qdq_output_zp = 121 : i64}
+func.func @qdq_batch_norm(%ctx: !hip.context, %x: tensor<2x16x8x8xui8>,
+    %g: tensor<16xf32>, %b: tensor<16xf32>, %m: tensor<16xf32>,
+    %v: tensor<16xf32>) -> tensor<2x16x8x8xui8> {
+  %in_s = hip.constant {value = dense<2.000000e-02> : tensor<f32>} : tensor<f32>
+  %in_z = hip.constant {value = dense<128> : tensor<ui8>} : tensor<ui8>
+  %out_s = hip.constant {value = dense<3.000000e-02> : tensor<f32>} : tensor<f32>
+  %out_z = hip.constant {value = dense<121> : tensor<ui8>} : tensor<ui8>
+
+  %e0 = tensor.empty() : tensor<2x16x8x8xf32>
+  %dq = hip.dequantize_linear(%ctx)
+      ins(%x, %in_s : tensor<2x16x8x8xui8>, tensor<f32>)
+      zero_point(%in_z : tensor<ui8>)
+      outs(%e0 : tensor<2x16x8x8xf32>)
+      {axis = 1 : i64, block_size = 0 : i64} : tensor<2x16x8x8xf32>
+
+  %e1 = tensor.empty() : tensor<2x16x8x8xf32>
+  %n = hip.batch_norm(%ctx)
+      ins(%dq, %g, %b, %m, %v : tensor<2x16x8x8xf32>, tensor<16xf32>, tensor<16xf32>, tensor<16xf32>, tensor<16xf32>)
+      outs(%e1 : tensor<2x16x8x8xf32>) : tensor<2x16x8x8xf32>
+
+  %e2 = tensor.empty() : tensor<2x16x8x8xui8>
+  %q = hip.quantize_linear(%ctx)
+      ins(%n, %out_s : tensor<2x16x8x8xf32>, tensor<f32>)
+      zero_point(%out_z : tensor<ui8>)
+      outs(%e2 : tensor<2x16x8x8xui8>)
+      {axis = 1 : i64, block_size = 0 : i64, precision = 1 : i64,
+       saturate = 1 : i64} : tensor<2x16x8x8xui8>
+
+  return %q : tensor<2x16x8x8xui8>
+}

@@ -92,6 +92,13 @@ inline constexpr const char *kWrapInstanceNormalization =
 inline constexpr const char *kWrapBatchNormalization =
     "wrap_batch_normalization";
 inline constexpr const char *kWrapGroupNorm = "wrap_group_norm";
+// Instance and group norm with quantized I/O: the arguments of the float
+// entries and the four of appendQdqIoArgs.
+inline constexpr const char *kWrapInstanceNormalizationQdq =
+    "wrap_instance_normalization_qdq";
+inline constexpr const char *kWrapGroupNormQdq = "wrap_group_norm_qdq";
+inline constexpr const char *kWrapBatchNormalizationQdq =
+    "wrap_batch_normalization_qdq";
 inline constexpr const char *kWrapGatedRmsNorm = "wrap_gated_rms_norm";
 inline constexpr const char *kWrapEngramGate = "wrap_engram_gate";
 inline constexpr const char *kWrapHyperConnectionPreMix =

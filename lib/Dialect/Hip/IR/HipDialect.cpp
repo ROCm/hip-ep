@@ -1779,6 +1779,13 @@ LogicalResult InstanceNormOp::verify() {
                                   getOutput()};
   if (failed(verifyDpsComputeOp(*this, dataOperands, /*numInits=*/1)))
     return failure();
+  // With quantized I/O the tensor holds codes; scale and bias stay fp32.
+  if (getQdqIo(getOperation()))
+    for (Value v : {getScale(), getBias()})
+      if (!cast<ShapedType>(v.getType()).getElementType().isF32())
+        return emitOpError("with qdq_* attributes takes fp32 scale and bias");
+  if (failed(verifyQdqIo(getOperation(), getInput(), getOutput())))
+    return failure();
 
   auto rankedShape = [](Type t) -> std::optional<int64_t> {
     if (auto tensor = dyn_cast<RankedTensorType>(t))
@@ -1823,6 +1830,15 @@ LogicalResult BatchNormOp::verify() {
   SmallVector<Value> dataOperands{getInput(), getScale(),    getBias(),
                                   getMean(),  getVariance(), getOutput()};
   if (failed(verifyDpsComputeOp(*this, dataOperands, /*numInits=*/1)))
+    return failure();
+  // With quantized I/O the tensor holds codes; the per-channel vectors stay
+  // fp32.
+  if (getQdqIo(getOperation()))
+    for (Value v : {getScale(), getBias(), getMean(), getVariance()})
+      if (!cast<ShapedType>(v.getType()).getElementType().isF32())
+        return emitOpError("with qdq_* attributes takes fp32 scale, bias, "
+                           "mean and variance");
+  if (failed(verifyQdqIo(getOperation(), getInput(), getOutput())))
     return failure();
 
   auto rankedShape = [](Type t) -> std::optional<int64_t> {
@@ -1873,6 +1889,13 @@ LogicalResult GroupNormOp::verify() {
   SmallVector<Value> dataOperands{getInput(), getScale(), getBias(),
                                   getOutput()};
   if (failed(verifyDpsComputeOp(*this, dataOperands, /*numInits=*/1)))
+    return failure();
+  // With quantized I/O the tensor holds codes; scale and bias stay fp32.
+  if (getQdqIo(getOperation()))
+    for (Value v : {getScale(), getBias()})
+      if (!cast<ShapedType>(v.getType()).getElementType().isF32())
+        return emitOpError("with qdq_* attributes takes fp32 scale and bias");
+  if (failed(verifyQdqIo(getOperation(), getInput(), getOutput())))
     return failure();
 
   auto rankedShape = [](Type t) -> std::optional<int64_t> {

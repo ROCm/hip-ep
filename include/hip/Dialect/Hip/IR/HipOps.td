@@ -1655,14 +1655,25 @@ def Hip_InstanceNormOp : Hip_DpsOp_AutoReifyInfer<"instance_norm"> {
     ```
   }];
 
-  let arguments = (ins
+  let arguments = !con((ins
     Hip_ContextType:$ctx,
     Hip_TensorOrMemRef:$input,
     Hip_TensorOrMemRef:$scale,
     Hip_TensorOrMemRef:$bias,
     Hip_TensorOrMemRef:$output,
     DefaultValuedAttr<F32Attr, "1.000000e-05">:$epsilon
-  );
+  ), Hip_QdqIoAttrs);
+
+  // The float form, without the qdq_* attributes.
+  let builders = [
+    OpBuilder<(ins "::mlir::Value":$ctx, "::mlir::Value":$input,
+                   "::mlir::Value":$scale, "::mlir::Value":$bias,
+                   "::mlir::Value":$output, "::mlir::FloatAttr":$epsilon), [{
+      build($_builder, $_state, ctx, input, scale, bias, output, epsilon,
+            ::mlir::FloatAttr(), ::mlir::IntegerAttr(), ::mlir::FloatAttr(),
+            ::mlir::IntegerAttr());
+    }]>
+  ];
 
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(`
@@ -1699,7 +1710,7 @@ def Hip_BatchNormOp : Hip_DpsOp_AutoReifyInfer<"batch_norm"> {
     ```
   }];
 
-  let arguments = (ins
+  let arguments = !con((ins
     Hip_ContextType:$ctx,
     Hip_TensorOrMemRef:$input,
     Hip_TensorOrMemRef:$scale,
@@ -1708,7 +1719,29 @@ def Hip_BatchNormOp : Hip_DpsOp_AutoReifyInfer<"batch_norm"> {
     Hip_TensorOrMemRef:$variance,
     Hip_TensorOrMemRef:$output,
     DefaultValuedAttr<F32Attr, "1.000000e-05">:$epsilon
-  );
+  ), Hip_QdqIoAttrs);
+
+  // The float form, without the qdq_* attributes, with the result type
+  // inferred or given.
+  let builders = [
+    OpBuilder<(ins "::mlir::Value":$ctx, "::mlir::Value":$input,
+                   "::mlir::Value":$scale, "::mlir::Value":$bias,
+                   "::mlir::Value":$mean, "::mlir::Value":$variance,
+                   "::mlir::Value":$output, "::mlir::FloatAttr":$epsilon), [{
+      build($_builder, $_state, ctx, input, scale, bias, mean, variance,
+            output, epsilon, ::mlir::FloatAttr(), ::mlir::IntegerAttr(),
+            ::mlir::FloatAttr(), ::mlir::IntegerAttr());
+    }]>,
+    OpBuilder<(ins "::mlir::TypeRange":$resultTypes, "::mlir::Value":$ctx,
+                   "::mlir::Value":$input, "::mlir::Value":$scale,
+                   "::mlir::Value":$bias, "::mlir::Value":$mean,
+                   "::mlir::Value":$variance, "::mlir::Value":$output,
+                   "::mlir::FloatAttr":$epsilon), [{
+      build($_builder, $_state, resultTypes, ctx, input, scale, bias, mean,
+            variance, output, epsilon, ::mlir::FloatAttr(),
+            ::mlir::IntegerAttr(), ::mlir::FloatAttr(), ::mlir::IntegerAttr());
+    }]>
+  ];
 
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(`
@@ -1746,7 +1779,7 @@ def Hip_GroupNormOp : Hip_DpsOp_AutoReifyInfer<"group_norm"> {
     ```
   }];
 
-  let arguments = (ins
+  let arguments = !con((ins
     Hip_ContextType:$ctx,
     Hip_TensorOrMemRef:$input,
     Hip_TensorOrMemRef:$scale,
@@ -1756,7 +1789,21 @@ def Hip_GroupNormOp : Hip_DpsOp_AutoReifyInfer<"group_norm"> {
     DefaultValuedAttr<I64Attr, "0">:$activation,
     DefaultValuedAttr<I64Attr, "1">:$channels_last,
     DefaultValuedAttr<F32Attr, "1.000000e-05">:$epsilon
-  );
+  ), Hip_QdqIoAttrs);
+
+  // The float form, without the qdq_* attributes.
+  let builders = [
+    OpBuilder<(ins "::mlir::Value":$ctx, "::mlir::Value":$input,
+                   "::mlir::Value":$scale, "::mlir::Value":$bias,
+                   "::mlir::Value":$output, "::mlir::IntegerAttr":$groups,
+                   "::mlir::IntegerAttr":$activation,
+                   "::mlir::IntegerAttr":$channels_last,
+                   "::mlir::FloatAttr":$epsilon), [{
+      build($_builder, $_state, ctx, input, scale, bias, output, groups,
+            activation, channels_last, epsilon, ::mlir::FloatAttr(),
+            ::mlir::IntegerAttr(), ::mlir::FloatAttr(), ::mlir::IntegerAttr());
+    }]>
+  ];
 
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(`

@@ -567,15 +567,21 @@ struct InstanceNormOpLowering : public ConvertOpToLLVMPattern<InstanceNormOp> {
         i64Type, f32Type           // data_type, epsilon
     };
 
-    FailureOr<LLVM::LLVMFuncOp> funcOp =
-        LLVM::lookupOrCreateFn(rewriter, module, kWrapInstanceNormalization,
-                               paramTypes, rewriter.getI32Type());
-    if (failed(funcOp))
-      return failure();
-
     SmallVector<Value> args = {statePtr,    inputPtr,  scalePtr, biasPtr,
                                outputPtr,   n,         c,        spatial,
                                dataTypeVal, epsilonVal};
+    // With quantized I/O data_type is the type of the codes and the entry
+    // takes the parameters of the two ends.
+    std::optional<QdqIo> qdqIo = getQdqIo(op.getOperation());
+    if (qdqIo)
+      appendQdqIoArgs(*qdqIo, rewriter, loc, paramTypes, args);
+
+    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+        rewriter, module,
+        qdqIo ? kWrapInstanceNormalizationQdq : kWrapInstanceNormalization,
+        paramTypes, rewriter.getI32Type());
+    if (failed(funcOp))
+      return failure();
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
     return success();
@@ -647,15 +653,21 @@ struct BatchNormOpLowering : public ConvertOpToLLVMPattern<BatchNormOp> {
         i64Type, f32Type           // data_type, epsilon
     };
 
-    FailureOr<LLVM::LLVMFuncOp> funcOp =
-        LLVM::lookupOrCreateFn(rewriter, module, kWrapBatchNormalization,
-                               paramTypes, rewriter.getI32Type());
-    if (failed(funcOp))
-      return failure();
-
     SmallVector<Value> args = {statePtr, inputPtr,    scalePtr,    biasPtr,
                                meanPtr,  variancePtr, outputPtr,   n,
                                c,        spatial,     dataTypeVal, epsilonVal};
+    // With quantized I/O data_type is the type of the codes and the entry
+    // takes the parameters of the two ends.
+    std::optional<QdqIo> qdqIo = getQdqIo(op.getOperation());
+    if (qdqIo)
+      appendQdqIoArgs(*qdqIo, rewriter, loc, paramTypes, args);
+
+    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+        rewriter, module,
+        qdqIo ? kWrapBatchNormalizationQdq : kWrapBatchNormalization,
+        paramTypes, rewriter.getI32Type());
+    if (failed(funcOp))
+      return failure();
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
     return success();
@@ -732,11 +744,6 @@ struct GroupNormOpLowering : public ConvertOpToLLVMPattern<GroupNormOp> {
         i64Type, f32Type           // data_type, epsilon
     };
 
-    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
-        rewriter, module, kWrapGroupNorm, paramTypes, rewriter.getI32Type());
-    if (failed(funcOp))
-      return failure();
-
     SmallVector<Value> args = {statePtr,
                                inputPtr,
                                scalePtr,
@@ -750,6 +757,17 @@ struct GroupNormOpLowering : public ConvertOpToLLVMPattern<GroupNormOp> {
                                activationVal,
                                dataTypeVal,
                                epsilonVal};
+    // With quantized I/O data_type is the type of the codes and the entry
+    // takes the parameters of the two ends.
+    std::optional<QdqIo> qdqIo = getQdqIo(op.getOperation());
+    if (qdqIo)
+      appendQdqIoArgs(*qdqIo, rewriter, loc, paramTypes, args);
+
+    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+        rewriter, module, qdqIo ? kWrapGroupNormQdq : kWrapGroupNorm,
+        paramTypes, rewriter.getI32Type());
+    if (failed(funcOp))
+      return failure();
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
     return success();
