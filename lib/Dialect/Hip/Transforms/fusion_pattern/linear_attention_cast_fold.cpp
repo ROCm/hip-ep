@@ -34,6 +34,8 @@
 #include "mlir/Interfaces/DestinationStyleOpInterface.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 
+#include "llvm/ADT/SetVector.h"
+
 namespace hip {
 namespace fusion_transform {
 namespace {
@@ -126,7 +128,10 @@ struct LinearAttentionCastFold
     if (oldInit && mlir::isOpTriviallyDead(oldInit))
       rewriter.eraseOp(oldInit);
 
-    for (mlir::hip::CastOp cast : casts) {
+    // Several operands may share one cast; erase each cast once.
+    llvm::SmallSetVector<mlir::hip::CastOp, 5> uniqueCasts(casts.begin(),
+                                                           casts.end());
+    for (mlir::hip::CastOp cast : uniqueCasts) {
       mlir::Value widened = cast->getResult(0);
       if (!llvm::all_of(widened.getUsers(), [](mlir::Operation *user) {
             return mlir::isa<mlir::tensor::DimOp>(user);
