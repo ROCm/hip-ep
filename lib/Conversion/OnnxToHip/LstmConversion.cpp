@@ -24,6 +24,19 @@
 // Gemm. A step whose state is known to be zero (an omitted or zero-constant
 // initial_h / initial_c) drops the term that state would multiply.
 //
+// Two consequences for the values, both deliberate:
+//
+//   - Dropping a zero state's term takes 0 * x as 0 for every x, a NaN or
+//     infinite weight or gate included. The ONNX Runtime CPU LSTM does the
+//     same, so emitting the products would cost a Gemm and a Mul in that step
+//     and move the result away from the reference rather than towards it.
+//   - The arithmetic is in the element type of the node. For f16 the
+//     projection of a step is therefore rounded to f16 before its recurrent
+//     term is added, where a wider accumulator would round their sum once.
+//     The two differ only where the terms are large and cancel. Widening the
+//     Gemms and the gates to f32 would take that difference away and with it
+//     the half-width Gemms an f16 LSTM is exported for.
+//
 // Emitted from the pre-lowering loop rather than convertComputeOps, for the
 // reason given at the top of HardSigmoidConversion.cpp: the primitives below
 // are converted only because that loop runs to a fixed point.
@@ -483,7 +496,9 @@ struct LstmDecompose : public mlir::RewritePattern {
         builder.type({flatRows, inputSize}));
 
     // The initial state of one direction as [batch, H], or null when the
-    // recurrence can treat it as zero.
+    // recurrence can treat it as zero: the first step then emits neither the
+    // recurrent Gemm nor the forget product (see the file header for what
+    // that assumes about 0 * x).
     auto initialState = [&](unsigned index, int64_t dir) -> mlir::Value {
       if (isOmitted(op, index) || isZeroConstant(op->getOperand(index)))
         return {};

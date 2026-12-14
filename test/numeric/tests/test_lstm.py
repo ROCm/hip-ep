@@ -41,14 +41,21 @@ def _dll_contains(path: Path, needle: bytes) -> bool:
             overlap = chunk[1 - len(needle) :]
 
 
-def _parameters(rng, directions, input_size, hidden, dtype):
+def _parameters(rng, directions, input_size, hidden, dtype, trained_scale=False):
     """W [D, 4H, I], R [D, 4H, H] and B [D, 8H].
 
     Each gate gets its own bias offset, so reading one gate's block as
     another's moves the result well past the tolerance.
+
+    ``trained_scale`` divides W and R by the square root of their fan-in, the
+    scale a trained layer keeps: the gate preactivations stay O(1) however wide
+    the layer is, instead of growing with it.
     """
     w = rng.uniform(-0.6, 0.6, [directions, 4 * hidden, input_size])
     r = rng.uniform(-0.6, 0.6, [directions, 4 * hidden, hidden])
+    if trained_scale:
+        w /= np.sqrt(input_size)
+        r /= np.sqrt(hidden)
     b = rng.uniform(-0.3, 0.3, [directions, 8 * hidden])
     offsets = np.repeat([0.5, -0.4, 1.0, 0.2], hidden)
     b += np.concatenate([offsets, 0.5 * offsets])
@@ -67,6 +74,7 @@ def _lstm_model(
     outputs=("Y", "Y_h", "Y_c"),
     dtype=np.float32,
     runtime_parameters=False,
+    trained_scale=False,
     seed=0,
 ):
     """One LSTM node; returns (model, feeds).
@@ -75,12 +83,13 @@ def _lstm_model(
     ``runtime_parameters`` feeds W, R and B as graph inputs instead of
     initializers. ``outputs`` are the graph outputs. A trailing output missing
     from it is left unnamed, the way an exporter marks one it does not use; a
-    leading one keeps its name and is simply not read.
+    leading one keeps its name and is simply not read. ``trained_scale`` is
+    passed to ``_parameters``.
     """
     directions = 2 if direction == "bidirectional" else 1
     elem = np_to_onnx_type(dtype)
     rng = np.random.default_rng(seed)
-    w, r, b = _parameters(rng, directions, input_size, hidden, dtype)
+    w, r, b = _parameters(rng, directions, input_size, hidden, dtype, trained_scale)
 
     feeds = [rng.uniform(-1, 1, [seq, batch, input_size]).astype(dtype)]
     graph_inputs = [helper.make_tensor_value_info("X", elem, list(feeds[0].shape))]
@@ -241,6 +250,29 @@ class TestLstm:
         )
         actual, expected = model_runner.run_sample(model, feeds, reference="cpu")
         compare_outputs(actual, expected, atol=2e-2, rtol=2e-2)
+
+    def test_lstm_fp16_trained_scale(self, model_runner):
+        """f16 arithmetic over thirty steps, at the weight scale of a trained layer.
+
+        An f16 LSTM is evaluated in f16: every Gemm and every gate rounds to
+        f16, and the projection of a step is rounded before its recurrent term
+        is added. The reference has no f16 LSTM and evaluates the node in f32.
+        At this weight scale the two stay within a few f16 rounding steps of
+        each other over the whole sequence, which the tolerance of
+        test_lstm_fp16 is too loose to show.
+        """
+        model, feeds = _lstm_model(
+            30,
+            4,
+            64,
+            128,
+            direction="bidirectional",
+            initial_state=True,
+            dtype=np.float16,
+            trained_scale=True,
+        )
+        actual, expected = model_runner.run_sample(model, feeds, reference="cpu")
+        compare_outputs(actual, expected, atol=4e-3, rtol=4e-3)
 
     @pytest.mark.parametrize("direction", ["forward", "bidirectional"])
     def test_lstm_runtime_parameters(self, model_runner, direction):
