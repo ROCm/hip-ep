@@ -67,8 +67,7 @@ struct HcPreMixGemmFusion
       return rewriter.notifyMatchFailure(
           preMix, "gemm and pre_mix use different contexts");
     // The fused kernel starts at weight row zero.
-    auto offset = gemm->getAttrOfType<mlir::IntegerAttr>("row_offset");
-    if (offset && offset.getInt() != 0)
+    if (gemm.getRowOffset() != 0)
       return rewriter.notifyMatchFailure(gemm, "nonzero weight row offset");
     if (gemm.getZeroPoints() || gemm.getGIdx() || gemm.getBias())
       return rewriter.notifyMatchFailure(
