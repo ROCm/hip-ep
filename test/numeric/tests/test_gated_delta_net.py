@@ -264,6 +264,9 @@ _CASES = [
     (16, 48, 128, 128, 2, 40, np.float16, "rand"),
     (16, 48, 128, 128, 1, 512, np.float16, "weak_decay"),
     (16, 48, 128, 128, 1, 64, np.float16, "alternating_keys"),
+    # Qwen3.5/Qwen4 linear-attention head layout at prefill-chunk lengths.
+    (16, 32, 128, 128, 1, 2051, np.float16, "rand"),
+    (16, 32, 128, 128, 1, 8192, np.float16, "weak_decay"),
     (4, 4, 128, 64, 1, 100, np.float16, "rand"),
     (2, 6, 32, 16, 2, 5, np.float16, "rand"),
     (2, 6, 32, 16, 2, 5, np.float32, "rand"),
