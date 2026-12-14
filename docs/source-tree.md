@@ -7,7 +7,7 @@ Licensed under the MIT License.
 
 Public C++ declarations live under `include/hip`; implementations live under
 the matching component in `lib`. Each dialect has its own `Dialect/<Name>`
-directory: GGML, HIP, HIPSR and ONNX. Compiler C declarations use
+directory: GGML and HIP. Compiler C declarations use
 `include/hip-c` and their implementation uses `lib/CAPI`, following MLIR and
 torch-mlir.
 
