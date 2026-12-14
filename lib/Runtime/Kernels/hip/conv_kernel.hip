@@ -1624,11 +1624,15 @@ bool launchWmmaIfProfitable<__half>(hipStream_t stream, const void *x,
   const int64_t cus = units * kUnitsPerWgp;
   // The 3x3 "same" convolutions take the specialised window kernel, with the
   // tile picked by map width so few of its columns fall off the map; maps up
-  // to 8 wide pack two images into one 8x8 tile.
+  // to 8 wide pack two images into one 8x8 tile, and the widest tile whose
+  // width divides the map's is used above that. On a 48-wide map the 32-wide
+  // tile wastes a third of its columns and loses to conv_window_kernel.
   if (window3x3Eligible(pr, x, w)) {
     if (pr.out1 <= 8)
       launchWindow3x3<64, 8, 8, 2, 4>(stream, x, w, bias, y, pr);
-    else if (pr.out1 < 32)
+    else if (pr.out1 % 16 != 0)
+      launchWindow3x3<64, 16, 8, 1, 4>(stream, x, w, bias, y, pr);
+    else if (pr.out1 < 32 || pr.out1 % 32 != 0)
       launchWindow3x3<64, 16, 16, 1, 4>(stream, x, w, bias, y, pr);
     else
       launchWindow3x3<64, 8, 32, 1, 4>(stream, x, w, bias, y, pr);
