@@ -872,7 +872,9 @@ cleanup:
 // hip.matmul_nbits_group: int4 weights without bias that share one
 // activation, either all symmetric or all with packed uint8 zero points. A
 // single decode row takes the grouped dp4a kernel, which quantizes the row
-// once and runs every segment in one launch. Anything else runs each segment
+// once and runs every segment in one launch. The 2..8 rows of a speculative
+// verify call do the same for a concat group (hip_matmul_nbits_dp4a_group_rows,
+// up to hipdnn_ep_matmul_group_max_m rows). Anything else runs each segment
 // through the ordinary MatMulNBits path, so prefill keeps the kernels it had
 // before the grouping.
 int wrap_matmul_nbits_group(
@@ -900,10 +902,11 @@ int wrap_matmul_nbits_group(
   if (!state || !A || nseg < 1 || nseg > HIP_MATMUL_GROUP_MAX_SEGMENTS ||
       (epilogue != HIP_MATMUL_GROUP_EPI_CONCAT && !silu) ||
       (silu && (nseg != 2 || N0 != N1 || elem_size != 2))) {
-    fprintf(stderr,
-            "wrap_matmul_nbits_group: unsupported group (nseg=%lld epi=%lld "
-            "elem=%lld)\n",
-            (long long)nseg, (long long)epilogue, (long long)elem_size);
+    fprintf(
+        stderr,
+        "error: wrap_matmul_nbits_group: unsupported group (nseg=%lld epi=%lld "
+        "elem=%lld)\n",
+        (long long)nseg, (long long)epilogue, (long long)elem_size);
     return -1;
   }
   const void *Bs[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {B0, B1, B2, B3};
@@ -917,7 +920,7 @@ int wrap_matmul_nbits_group(
   for (int64_t s = 0; s < nseg; ++s) {
     if (!Bs[s] || !Ss[s] || (!Zs[s] && has_zp) ||
         (!Os[s] && (!silu || s == 0))) {
-      fprintf(stderr, "wrap_matmul_nbits_group: null segment %lld\n",
+      fprintf(stderr, "error: wrap_matmul_nbits_group: null segment %lld\n",
               (long long)s);
       return -1;
     }
@@ -925,7 +928,7 @@ int wrap_matmul_nbits_group(
 
   void *stream = hipdnn_ep_state_get_stream(state);
   if (!stream) {
-    fprintf(stderr, "wrap_matmul_nbits_group: null stream\n");
+    fprintf(stderr, "error: wrap_matmul_nbits_group: null stream\n");
     return -1;
   }
 
@@ -933,11 +936,18 @@ int wrap_matmul_nbits_group(
   // block_size must be a power of two no smaller than 32.
   const void *zp_u8[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
   bool zp_ready = !has_zp;
-  const bool grouped_kernel =
-      M == 1 && batch_count == 1 && hipdnn_ep_matmul_dp4a_enabled() &&
-      bits == 4 && block_size >= 32 && (block_size & (block_size - 1)) == 0 &&
+  const bool dp4a_shape =
+      batch_count == 1 && hipdnn_ep_matmul_dp4a_enabled() && bits == 4 &&
+      block_size >= 32 && (block_size & (block_size - 1)) == 0 &&
       (K % block_size == 0) && elem_size == 2 && scale_elem_size == 2;
-  if (grouped_kernel && has_zp) {
+  const bool grouped_kernel = dp4a_shape && M == 1;
+  // The rows of a verify call. The producer's int8 copy (a_quant) holds one
+  // row only, so the rows are quantized here.
+  const bool rows_kernel =
+      dp4a_shape && !silu && M >= 2 && M <= hipdnn_ep_matmul_group_max_m() &&
+      M <= hipdnn_ep_matmul_dp4a_max_m() &&
+      hip_matmul_nbits_dp4a_group_rows_supported(M, K, block_size);
+  if ((grouped_kernel || rows_kernel) && has_zp) {
     MatmulNbitsState *mst =
         MatmulNbitsState::get_op_state(state, op_state_slot);
     zp_ready = mst != nullptr;
@@ -977,6 +987,30 @@ int wrap_matmul_nbits_group(
           return 0;
         RUNTIME_DEBUG_LOG(
             "[REAL] matmul_nbits_group dp4a rc=%d, running per segment\n", rc);
+      }
+    }
+  }
+  if (rows_kernel && zp_ready) {
+    // Same scratch layout as run_matmul_nbits: a_qb at offset 0 (M*K bytes),
+    // a_scale after a 64-byte-rounded gap.
+    const size_t k_blocks = static_cast<size_t>(K / block_size);
+    const size_t a_qb_bytes = static_cast<size_t>(M) * static_cast<size_t>(K);
+    const size_t scale_off = (a_qb_bytes + 63) & ~static_cast<size_t>(63);
+    const size_t need =
+        scale_off + static_cast<size_t>(M) * k_blocks * sizeof(float);
+    if (hipdnn_ep_state_ensure_matmul_dp4a_scratch(state, need) == 0) {
+      char *base =
+          static_cast<char *>(hipdnn_ep_state_get_matmul_dp4a_scratch(state));
+      if (base) {
+        int rc = hip_matmul_nbits_dp4a_group_rows(
+            stream, A, M, static_cast<int>(nseg), Bs, Ss,
+            has_zp ? zp_u8 : nullptr, Os, Ns, K, block_size, base,
+            base + scale_off);
+        if (rc == 0)
+          return 0;
+        RUNTIME_DEBUG_LOG("[REAL] matmul_nbits_group dp4a rows rc=%d, running "
+                          "per segment\n",
+                          rc);
       }
     }
   }

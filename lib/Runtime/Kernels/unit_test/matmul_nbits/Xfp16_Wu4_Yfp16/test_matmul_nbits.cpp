@@ -19,6 +19,9 @@
  * group_size/zero-points value. The CPU reference is multithreaded
  * (see genCase() below) so the wider shape set stays inside budget.
  *
+ * Every tier also runs the W4A8 dp4a entry (hip_matmul_nbits_dp4a) at 2..9
+ * rows; see dp4a_rows below.
+ *
  * A:        FP16 row-major [M, K]
  * B_packed: uint4 packed [N, K/2]-ish (see kernel_ut spec below), each byte
  *           = 2 values (low nibble first), row padded to
@@ -998,6 +1001,128 @@ static int run() {
 }  // namespace forced
 
 // ============================================================
+// W4A8 dp4a rows. The sweep above never takes hip_matmul_nbits_dp4a, which
+// sends M > 1 rows to one of two kernels:
+//   - 2..8 rows of K <= 512, and 5..8 rows of K <= 640: one thread per output
+//     column (matmul_nbits_gemv_dp4a_smallk_kernel).
+//   - everything else: the K-parallel kernel on row tiles of 2, 4 or 8 rows.
+//     In lookup mode one tile holds all M rows up to 8. N = 1 is narrower
+//     than every tile and gets the narrowest one of that height (Qwen3.8-
+//     Flash-Next's shared_expert_gate, K = 2560, at the row counts of a
+//     speculative-decoding verify call); N >= 15360 at 5..8 rows gets the
+//     4-column tile of 8 rows. Above 8 rows there are two row tiles, and the
+//     second one once read the first tile's activation rows (the EP sends
+//     that many rows only when HIPDNN_EP_MATMUL_DP4A_MAX_M is raised). At
+//     2..4 rows a block has one thread per 32-wide K chunk (128 threads from
+//     K = 4096, 256 from 8192); other row counts and K keep 64.
+// The shapes below sit on both sides of each of those boundaries. Each runs
+// with every group size that divides K (32 takes the per-group activation
+// quantizer, 64 and 128 the block one), with and without zero points, at
+// every tier, against the CPU reference. Like the forced entries above, these
+// are checked, not timed, and write no results.csv row.
+// ============================================================
+namespace dp4a_rows {
+
+static int run() {
+  static const sweep::Shape kShapes[] = {
+      {2, 2560, 1},     // N = 1: the tile of 2 rows
+      {4, 2560, 1},     // N = 1: the tile of 4 rows
+      {5, 2560, 1},     // N = 1: the tile of 8 rows, 5 of them used
+      {7, 2560, 1},     // N = 1: the tile of 8 rows, 7 of them used
+      {2, 2560, 2560},  // one tile of 2 rows
+      {4, 2560, 2560},  // one tile of 4 rows
+      {7, 2560, 2560},  // one tile of 8 rows, 7 of them used
+      {9, 2560, 2560},  // more rows than the tallest tile: two row tiles
+      {2, 320, 10240},  // column per thread: the fewest rows
+      {8, 320, 10240},  // column per thread: the most rows
+      {3, 512, 1000},   // column per thread: the largest K below 5 rows, and
+                        // an N that ends inside a 64-column block
+      {4, 640, 2560},   // K = 640 below 5 rows: K-parallel
+      {5, 640, 2560},   // K = 640 from 5 rows: column per thread
+      {7, 768, 15360},  // N >= 15360 at 5..8 rows: the 4-column tile of 8 rows
+      {2, 4096, 2048},  // K = 4096 at 2..4 rows: 128-thread blocks
+      {5, 4096, 2048},  // K = 4096 from 5 rows: 64-thread blocks
+      {4, 8192, 326},   // K = 8192 at 2..4 rows: 256-thread blocks, and an N
+                        // that ends inside a 4-column tile
+  };
+  hipStream_t stream;
+  HIP_CHECK(hipStreamCreate(&stream));
+  int cases = 0, fail = 0;
+  for (const sweep::Shape& s : kShapes) {
+    for (int gs : sweep::kGsArray) {
+      if (s.K % gs != 0) continue;  // K = 320 has no whole number of 128-groups
+      for (bool zero : sweep::kZeroArray) {
+        CaseData d;
+        genCase(s.M, s.K, s.N, gs, zero, /*fp32=*/false,
+                /*seed=*/9000u + static_cast<unsigned>(cases), d);
+        const size_t groups = static_cast<size_t>(s.K / gs);
+        const size_t out_count = static_cast<size_t>(s.M) * s.N;
+        // The entry takes zero points as one uint8 per (column, group).
+        std::vector<uint8_t> zeros(d.zeros.size());
+        for (size_t i = 0; i < zeros.size(); ++i)
+          zeros[i] = static_cast<uint8_t>(half_to_float(d.zeros[i]));
+        void *dA = nullptr, *dB = nullptr, *dS = nullptr, *dZ = nullptr, *dC = nullptr;
+        // The entry's scratch: quantized activations and their per-group scales.
+        void *dQ = nullptr, *dQs = nullptr;
+        HIP_CHECK(hipMalloc(&dA, d.A16.size() * sizeof(__half)));
+        HIP_CHECK(hipMalloc(&dB, d.Bpacked.size()));
+        HIP_CHECK(hipMalloc(&dS, d.scales.size() * sizeof(__half)));
+        HIP_CHECK(hipMalloc(&dC, out_count * sizeof(__half)));
+        HIP_CHECK(hipMalloc(&dQ, static_cast<size_t>(s.M) * s.K));
+        HIP_CHECK(hipMalloc(&dQs, static_cast<size_t>(s.M) * groups * sizeof(float)));
+        if (zero) HIP_CHECK(hipMalloc(&dZ, zeros.size()));
+        HIP_CHECK(hipMemcpy(dA, d.A16.data(), d.A16.size() * sizeof(__half),
+                            hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dB, d.Bpacked.data(), d.Bpacked.size(), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dS, d.scales.data(), d.scales.size() * sizeof(__half),
+                            hipMemcpyHostToDevice));
+        if (zero)
+          HIP_CHECK(hipMemcpy(dZ, zeros.data(), zeros.size(), hipMemcpyHostToDevice));
+        // 0xFFFF is an fp16 NaN: an output the kernel never writes fails.
+        HIP_CHECK(hipMemset(dC, 0xFF, out_count * sizeof(__half)));
+        const int rc = hip_matmul_nbits_dp4a(stream, dA, dB, dS, zero ? dZ : nullptr,
+                                             nullptr, dC, s.M, s.N, s.K, gs, dQ, dQs);
+        HIP_CHECK(hipStreamSynchronize(stream));
+        int errors = 0;
+        double ssd = 0.0, ssr = 0.0;
+        if (rc == 0) {
+          std::vector<__half> out(out_count);
+          HIP_CHECK(hipMemcpy(out.data(), dC, out_count * sizeof(__half),
+                              hipMemcpyDeviceToHost));
+          for (size_t i = 0; i < out_count; ++i) {
+            const float g = half_to_float(out[i]);
+            const float r = half_to_float(d.Cref16[i]);
+            const float diff = std::fabs(g - r);
+            if (!(diff <= std::fabs(r) * 0.05f + 0.1f) || !std::isfinite(g)) ++errors;
+            ssd += static_cast<double>(diff) * diff;
+            ssr += static_cast<double>(r) * r;
+          }
+        }
+        hipFree(dA);
+        hipFree(dB);
+        hipFree(dS);
+        if (dZ) hipFree(dZ);
+        hipFree(dC);
+        hipFree(dQ);
+        hipFree(dQs);
+        const bool pass = rc == 0 && errors == 0;
+        ++cases;
+        if (!pass) ++fail;
+        std::printf("  dp4a rows M=%d N=%d K=%d gs=%d zero=%d  rc=%d  relL2=%.3e  %s\n",
+                    s.M, s.N, s.K, gs, zero, rc,
+                    ssr > 0.0 ? std::sqrt(ssd / ssr) : std::sqrt(ssd),
+                    pass ? "PASS" : "*** FAIL ***");
+      }
+    }
+  }
+  HIP_CHECK(hipStreamDestroy(stream));
+  std::printf("\ndp4a rows: %d cases, %d failed\n", cases, fail);
+  return fail == 0 ? 0 : 1;
+}
+
+}  // namespace dp4a_rows
+
+// ============================================================
 // Grouped dp4a GEMV (hip_matmul_nbits_dp4a_group, M = 1) and the kernels that
 // hand it a ready int8 copy of its activation: hip_skip_rms_norm_quant and the
 // two hyper-connection _quant entry points. Every tier runs all of it.
@@ -1538,6 +1663,159 @@ static void dp4aGroup() {
   }
 }
 
+// A @ W^T in fp32 for one activation row `a` against a segment's weights.
+static std::vector<float> segmentRef(const Segment& s, int K, int gs, const __half* a) {
+  const int groups = K / gs;
+  std::vector<float> af(K);
+  for (int k = 0; k < K; ++k) af[k] = __half2float(a[k]);
+  std::vector<float> ref(s.N);
+  for (int n = 0; n < s.N; ++n) {
+    float acc = 0.f;
+    for (int g = 0; g < groups; ++g) {
+      const size_t gi = static_cast<size_t>(n) * groups + g;
+      const float scale = __half2float(s.scales[gi]);
+      const float zp = s.zp.empty() ? 8.f : static_cast<float>(s.zp[gi]);
+      for (int k = g * gs; k < (g + 1) * gs; ++k) {
+        const uint8_t byte = s.B[static_cast<size_t>(n) * (K / 2) + k / 2];
+        const int w = (k & 1) ? (byte >> 4) : (byte & 15);
+        acc += af[k] * (w - zp) * scale;
+      }
+    }
+    ref[n] = acc;
+  }
+  return ref;
+}
+
+// hip_matmul_nbits_dp4a_group_rows at 2..8 rows: every tile_m (2, 4, 8) with
+// rows that fill it and rows that do not, segments that end mid-tile, one of a
+// single column, every block size (at 2..4 rows 128 threads from K = 4096 and
+// 256 from 8192, else 64), group sizes 32 and 128, with and without zero
+// points. Each output is checked against the CPU reference. In lookup mode it
+// must also equal, byte for byte, hip_matmul_nbits_dp4a run on that segment
+// alone, which is what the group ran before and launches the same block size;
+// a tuned config (MODE=autotune) may sum a column's chunks in another order.
+static void dp4aGroupRows() {
+  struct Shape { int K; std::vector<int> N; std::vector<int> M; };
+  const Shape shapes[] = {
+      {2048, {256, 512, 512, 1}, {2, 3, 4, 5, 7, 8}},
+      {8192, {256, 4}, {2, 3, 5, 8}},
+      {4096, {300, 5}, {2, 4, 7}},
+      {1024, {512, 136, 136, 264}, {2, 4, 6}},
+      {1024, {2050, 1100}, {2, 3, 4, 8}},
+  };
+  // kernel_ut_main.cpp passes the mode in this variable; unset means lookup.
+  const char* mode_env = std::getenv("HIPDNN_MATMUL_AUTOTUNE_MODE");
+  const bool lookup = !mode_env || std::strcmp(mode_env, "lookup") == 0;
+  unsigned seed = 12000;
+  for (const auto& sh : shapes)
+    for (int gs : {32, 128})
+      for (bool zero : {false, true}) {
+        const int max_m = *std::max_element(sh.M.begin(), sh.M.end());
+        const auto A = randHalf(static_cast<size_t>(max_m) * sh.K, ++seed, -0.5f, 0.5f);
+        std::vector<Segment> segs;
+        for (int n : sh.N) segs.push_back(makeSegment(n, sh.K, gs, zero, ++seed, A));
+        const int nseg = static_cast<int>(segs.size());
+        // refs[s][m]: segment s, row m.
+        std::vector<std::vector<std::vector<float>>> refs(nseg);
+        for (int s = 0; s < nseg; ++s)
+          for (int m = 0; m < max_m; ++m)
+            refs[s].push_back(segmentRef(segs[s], sh.K, gs, A.data() + static_cast<size_t>(m) * sh.K));
+        void* dA = upload(A);
+        const void* B[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
+        const void* S[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
+        const void* Z[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
+        void* O[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
+        int64_t N[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
+        for (int s = 0; s < nseg; ++s) {
+          B[s] = upload(segs[s].B);
+          S[s] = upload(segs[s].scales);
+          Z[s] = zero ? upload(segs[s].zp) : nullptr;
+          O[s] = alloc(static_cast<size_t>(max_m) * segs[s].N * sizeof(__half));
+          N[s] = segs[s].N;
+        }
+        void* q = alloc(static_cast<size_t>(max_m) * sh.K);
+        void* sc = alloc(static_cast<size_t>(max_m) * sh.K / gs * sizeof(float));
+        std::string widths;
+        for (int n : sh.N) widths += (widths.empty() ? "" : "+") + std::to_string(n);
+        for (int M : sh.M) {
+          // 0xFFFF is an fp16 NaN: an output the kernel never writes fails.
+          for (int s = 0; s < nseg; ++s)
+            HIP_CHECK(hipMemset(O[s], 0xFF, static_cast<size_t>(max_m) * segs[s].N * sizeof(__half)));
+          const int rc = hip_matmul_nbits_dp4a_group_rows(nullptr, dA, M, nseg, B, S,
+                                                          zero ? Z : nullptr, O, N, sh.K, gs,
+                                                          q, sc);
+          std::vector<Bytes> got(nseg);
+          for (int s = 0; s < nseg; ++s)
+            got[s] = download(O[s], static_cast<size_t>(M) * segs[s].N * sizeof(__half));
+          int errors = 0, rc_single = 0;
+          bool same = true;
+          double ssd = 0.0, ssr = 0.0;
+          for (int s = 0; s < nseg; ++s) {
+            for (int m = 0; m < M; ++m)
+              for (int n = 0; n < segs[s].N; ++n) {
+                __half h;
+                std::memcpy(&h, &got[s][2 * (static_cast<size_t>(m) * segs[s].N + n)], 2);
+                const float g = __half2float(h), r = refs[s][m][n], d = std::fabs(g - r);
+                if (!(d <= std::fabs(r) * 0.05f + 0.1f) && errors++ == 0)
+                  std::printf("    first mismatch seg %d row %d [%d]: got %g ref %g\n", s, m, n, g, r);
+                ssd += double(d) * d;
+                ssr += double(r) * r;
+              }
+            HIP_CHECK(hipMemset(O[s], 0xFF, static_cast<size_t>(max_m) * segs[s].N * sizeof(__half)));
+            rc_single |= hip_matmul_nbits_dp4a(nullptr, dA, B[s], S[s], Z[s], nullptr, O[s], M,
+                                               segs[s].N, sh.K, gs, q, sc);
+            same = same &&
+                   got[s] == download(O[s], static_cast<size_t>(M) * segs[s].N * sizeof(__half));
+          }
+          const double rel_l2 = ssr > 0.0 ? std::sqrt(ssd / ssr) : std::sqrt(ssd);
+          char what[192];
+          std::snprintf(what, sizeof(what),
+                        "dp4a_group_rows M=%d N=%s K=%d gs=%d zp=%d rc=%d/%d relL2=%.3e "
+                        "per-segment %s",
+                        M, widths.c_str(), sh.K, gs, zero, rc, rc_single, rel_l2,
+                        same ? "equal" : lookup ? "DIFFERS" : "differs (tuned config)");
+          verdict(rc == 0 && rc_single == 0 && errors == 0 && rel_l2 < 2e-2 && (same || !lookup),
+                  what);
+        }
+        for (int s = 0; s < nseg; ++s) {
+          HIP_CHECK(hipFree(const_cast<void*>(B[s])));
+          HIP_CHECK(hipFree(const_cast<void*>(S[s])));
+          if (Z[s]) HIP_CHECK(hipFree(const_cast<void*>(Z[s])));
+          HIP_CHECK(hipFree(O[s]));
+        }
+        for (void* p : {dA, q, sc}) HIP_CHECK(hipFree(p));
+      }
+
+  // Row counts and shapes it leaves to the other paths are refused, not run.
+  {
+    const void* B[2] = {};
+    void* O[2] = {};
+    struct Bad { const char* why; int64_t M; int nseg; int64_t K, gs; };
+    const Bad bad[] = {
+        {"1 row", 1, 2, 1024, 32},
+        {"9 rows", 9, 2, 1024, 32},
+        {"K 512 at 2 rows (column-per-thread range)", 2, 2, 512, 32},
+        {"K 640 at 5 rows (column-per-thread range)", 5, 2, 640, 32},
+        {"block_size 48", 2, 1, 960, 48},
+        {"K not a multiple of block_size", 2, 1, 1056, 64},
+        {"5 segments", 2, 5, 1024, 32},
+    };
+    for (const auto& c : bad) {
+      const int64_t N[2] = {640, 640};
+      const int rc = hip_matmul_nbits_dp4a_group_rows(nullptr, nullptr, c.M, c.nseg, B, B,
+                                                      nullptr, O, N, c.K, c.gs, nullptr,
+                                                      nullptr);
+      const bool takes = hip_matmul_nbits_dp4a_group_rows_supported(c.M, c.K, c.gs) != 0;
+      char what[160];
+      std::snprintf(what, sizeof(what), "dp4a_group_rows refuses %s rc=%d supported=%d", c.why,
+                    rc, takes);
+      verdict(rc == hipErrorInvalidValue && (c.nseg > 4 || !takes), what);
+    }
+    const bool k640 = hip_matmul_nbits_dp4a_group_rows_supported(4, 640, 32) != 0;
+    verdict(k640, "dp4a_group_rows takes K 640 at 4 rows (K-parallel range)");
+  }
+}
+
 static int run() {
   cases_run = cases_failed = 0;
   skipRmsNorm();
@@ -1546,6 +1824,7 @@ static int run() {
   postMixNormRowCounts();
   siluMul();
   dp4aGroup();
+  dp4aGroupRows();
   std::printf("\nGrouped dp4a and activation copies: %d cases, %d failed\n", cases_run,
               cases_failed);
   return cases_failed == 0 ? 0 : 1;
@@ -1652,6 +1931,7 @@ static int runMain(int argc, char* argv[]) {
 
   const int tier = hipdnn_ep_test::resolveCoverageTier(argc, argv);
   const int sweep_rc = sweep::run(tier);
+  const int dp4a_rc = dp4a_rows::run();
   // The extended entries run on gfx1151 only; elsewhere only the sweep above
   // applies.
   int forced_rc = 0;
@@ -1661,7 +1941,7 @@ static int runMain(int argc, char* argv[]) {
   else
     forced_rc = forced::run();
   const int group_rc = group::run();
-  return sweep_rc != 0 || forced_rc != 0 || group_rc != 0 ? 1 : 0;
+  return sweep_rc != 0 || dp4a_rc != 0 || forced_rc != 0 || group_rc != 0 ? 1 : 0;
 }
 
 int main(int argc, char* argv[]) {

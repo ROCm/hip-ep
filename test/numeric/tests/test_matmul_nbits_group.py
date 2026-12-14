@@ -156,8 +156,10 @@ def _make_gate_up_silu_model(
 
 
 class TestMatMulNBitsGroup:
-    """seq_len 1 takes the grouped dp4a kernel; 7 takes the per-projection
-    fallback (and, for gate/up, the separate SiLU*mul kernel)."""
+    """seq_len 1 takes the grouped dp4a kernel. At 7 a concat group takes the
+    grouped dp4a rows kernel (2..8 rows, K past the column-per-thread range);
+    gate/up pairs and K = 512 take the per-projection fallback (and, for
+    gate/up, the separate SiLU*mul kernel)."""
 
     @pytest.mark.parametrize("seq_len", [1, 7])
     @pytest.mark.parametrize(
@@ -282,6 +284,40 @@ class TestMatMulNBitsGroup:
 
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=5e-2, rtol=1e-2, cos_threshold=0.999)
+
+    @pytest.mark.parametrize("seq_len", [2, 3, 4, 5, 8])
+    @pytest.mark.parametrize(
+        "K,ns",
+        [(8192, (256, 4)), (2048, (256, 512, 512, 1))],
+        ids=["hc_down_inject", "router_shared"],
+    )
+    def test_shared_input_verify_rows(self, model_runner, seq_len, K, ns):
+        """A hyper-connection group and an MoE router group at the 2..8 rows
+        of a speculative verify call, where a concat group takes the grouped
+        dp4a rows kernel. It launches the block size each projection would
+        get alone, so every output is bit-identical to the same weights on
+        inputs of their own."""
+
+        def build(split):
+            rng = np.random.default_rng(11)
+            nodes, inits, outs = [], [], []
+            for i, n in enumerate(ns):
+                inits += _q4_initializers(rng, f"p{i}", K, n)
+                nodes.append(
+                    _q4_node(f"p{i}", f"X{i}" if split else "X", f"Y{i}", K, n)
+                )
+                outs.append(_f16_info(f"Y{i}", [1, seq_len, n]))
+            names = [f"X{i}" for i in range(len(ns))] if split else ["X"]
+            return _model(
+                nodes, [_f16_info(x, [1, seq_len, K]) for x in names], outs, inits
+            )
+
+        x = np.random.default_rng(5).uniform(-1, 1, [1, seq_len, K]).astype(np.float16)
+        grouped, expected = model_runner.run_sample(build(False), [x])
+        compare_outputs(grouped, expected, atol=5e-2, rtol=1e-2, cos_threshold=0.999)
+        ungrouped, _ = model_runner.run_sample(build(True), [x.copy() for _ in ns])
+        for g, u in zip(grouped, ungrouped):
+            np.testing.assert_array_equal(g, u)
 
     @pytest.mark.parametrize("seq_len", [1, 7])
     @pytest.mark.parametrize(

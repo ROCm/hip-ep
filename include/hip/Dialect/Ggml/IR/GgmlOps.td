@@ -365,6 +365,51 @@ def Ggml_SetRowsOp : Ggml_Op<"set_rows", [Pure, DestinationStyleOpInterface]> {
   let ggmlAliasedOperand = 2;
 }
 
+def Ggml_PadOp : Ggml_Op<"pad", [Pure]> {
+  let summary = "Widen a tensor with zeroes on either side of each axis";
+  let description = [{
+    GGML's PAD (`ggml_pad_ext`). `padding` is eight values in GGML's order --
+    before and after, for each of the four dimensions -- so each extent grows
+    by the two that belong to it. GGML can also wrap around instead of
+    filling with zeroes (`ggml_pad_circular`), which the verifier refuses.
+  }];
+  let arguments = (ins
+    AnyRankedTensor:$input,
+    I64ArrayAttr:$padding,
+    DefaultValuedAttr<BoolAttr, "false">:$circular
+  );
+  let results = (outs AnyRankedTensor:$result);
+
+  let ggmlOperation = "PAD";
+  let ggmlParameters = "PadParameters";
+  let ggmlSources = [
+    FromI32Run<"padding", 0, 8>,
+    FromI32Flag<"circular", 8>
+  ];
+}
+
+def Ggml_ConcatOp : Ggml_Op<"concat", [Pure]> {
+  let summary = "Join two tensors along one GGML dimension";
+  let description = [{
+    GGML's CONCAT (`ggml_concat`): `rhs` after `lhs` along GGML dimension
+    `dimension`, every other extent the two share.
+  }];
+  let arguments = (ins AnyRankedTensor:$lhs, AnyRankedTensor:$rhs,
+                       I64Attr:$dimension);
+  let results = (outs AnyRankedTensor:$result);
+  // GGML asserts the extents the two do not join along are equal, which
+  // says so where they were captured equal.
+  let extraClassDeclaration = [{
+    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
+  }];
+
+  let ggmlOperation = "CONCAT";
+  let ggmlParameters = "ConcatParameters";
+  let ggmlSources = [
+    FromI32<"dimension", 0>
+  ];
+}
+
 def Ggml_FlashAttentionExtOp : Ggml_Op<"flash_attention_ext", [Pure, AttrSizedOperandSegments]> {
   let arguments = (ins
     AnyRankedTensor:$query,

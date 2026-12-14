@@ -18,6 +18,7 @@ Licensed under the MIT License.
 - [Embedding Mechanism](#embedding-mechanism)
 - [Current Fields](#current-fields)
 - [Generated-Code Runtime Inputs](#generated-code-runtime-inputs)
+- [Inference Failure Propagation](#inference-failure-propagation)
 - [Consumers](#consumers)
 - [Design Principles](#design-principles)
 - [Related Documents](#related-documents)
@@ -72,16 +73,31 @@ opening the artifact. `NATIVE` is available only when the EP is built with
 setup throws `std::runtime_error`. See [native-vs-ir-comparison.md](../native-vs-ir-comparison.md).
 
 `Metadata.rocmlir_arch` records what the embedded rocMLIR code objects were
-built for, not only the GPU arch: it is `hip::compiler::rocMlirArtifactTarget()`,
-which is empty when `HIPDNN_EP_ROCMLIR` was off, the arch with an
+built for, not only the GPU arch: it is `hip::compiler::rocMlirArtifactTarget()`
+of the session's rocMLIR settings (provider options `rocmlir` /
+`rocmlir_autotune` over `HIPDNN_EP_ROCMLIR` / `HIPDNN_EP_ROCMLIR_AUTOTUNE`, see
+[compilation-options.md](compilation-options.md#rocmlir-selection)),
+which is empty when rocMLIR was off, the arch with an
 `+autotune=<space>` suffix when rocMLIR benchmarked perfConfigs
 (`gfx1151+autotune=quick`, `gfx1151+autotune=full`), and the arch alone when
 `HIP_ROCMLIR_SKIP_BENCHMARKING` compiled the default perfConfig (`gfx1151`).
-There is no `+lut=` fingerprint. A provided `HIPDNN_EP_ROCMLIR_AUTOTUNE`
-skips the shipped `tools/problem-cache/lut/*.fb`; when it is unset, the shipped
-table is consulted before the search. `hip-rocmlir-compiler` still honors
-`--problem-cache` / `HIP_ROCMLIR_PROBLEM_CACHE` ahead of the search. The
-provider does not read `HIP_ROCMLIR_PROBLEM_CACHE`. `hip-rocmlir-compiler` and
+There is no `+lut=` fingerprint. A non-empty `rocmlir_autotune` /
+`HIPDNN_EP_ROCMLIR_AUTOTUNE` skips the shipped `tools/problem-cache/lut/*.fb`; when it is unset, the shipped
+table is consulted before the search. Either table answers only for an
+identical problem string. A miss borrows the nearest measured tile of the same
+kernel kind only when nearest-config lookup is on:
+`HIPDNN_EP_ROCMLIR_NEAREST_CONFIG=1` in either binary, or
+`--enable-nearest-config` on `hip-rocmlir-compiler`. It is off by default, and
+the artifact suffix does not record it. `hip-rocmlir-compiler` still honors
+`--enable-problem-cache-rw` ahead of the search.
+The flag names a LUT JSON file (the document it writes) and merges the
+compile's search winners back into it; a file it would refuse to rewrite stops
+the compile before it starts; an external `.fb` is never accepted. The
+provider's counterpart of the flag is
+`HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW=<file.json>`, which reads and updates the
+file the same way, except that a file it cannot use or update is reported and
+the compile still succeeds. The variable is ignored, with a message, when autotune is off.
+`hip-rocmlir-compiler` and
 the ONNX Runtime provider both read the skip variable: unset or `0`
 benchmarks. A present empty value skips, and so does any other value. Autotune
 otherwise runs for a rocMLIR session. Unset `HIPDNN_EP_ROCMLIR_AUTOTUNE`
@@ -122,7 +138,7 @@ claims tuning that did not happen.
 part of the suffix: both modes search the same space and record the same kind
 of artifact. `adaptive` (default) is MIGraphX's `adaptive_topk_benchmark`: a
 short coarse pass over every candidate, then bundled launches for the ten
-fastest within 4x of the best (see `include/hip/Compiler/AdaptiveBenchmark.h`).
+fastest within 4x of the best (see `include/hip/Compiler/RocMlir/AdaptiveBenchmark.h`).
 `simple` gives every candidate 20 warmup and 100 timed launches. Benchmark
 inputs hold generated data (floats in [-1, 1), small integers), not zeros.
 
@@ -153,7 +169,7 @@ See [Current Fields](#current-fields) for the purpose of each field.
 
 ## Embedding Mechanism
 
-The `GenerateInterface` pass (`lib/Dialect/Transforms/GenerateInterface.cpp`)
+The `GenerateInterface` pass (`lib/Dialect/Hip/Transforms/GenerateInterface.cpp`)
 builds the FlatBuffers blob from MLIR module attributes and emits two globals
 into the LLVM module with **internal linkage** (not visible to JITted callers
 outside `model.bc`):
@@ -297,6 +313,29 @@ The autotuner fills the same arguments before every candidate launch, so a
 split-K config is timed with its fill.
 
 ---
+
+## Inference Failure Propagation
+
+Generated inference graphs check `i32` results from `wrap_*` calls and the
+If/Loop/Scan runtime drivers. Zero continues execution; a nonzero result
+exits the current graph body and travels through any control-flow callback
+and then through `main_graph` and `inference_compute`. The first status is
+preserved even if stream synchronization also fails. The EP reports failure
+without publishing or copying graph outputs. Runtime wrappers should return
+status codes rather than throw through generated code. Other runtime calls,
+including void-declared calls and pointer-returning allocations, are not
+checked by this mechanism.
+
+The failure path stops submitting graph operations; it does not cancel work
+already queued on the GPU. It drains that work before returning input buffers
+to the pool. Graph-local host heap temporaries are also tracked, so the early
+exit can release any whose normal deallocations were skipped. Device
+errors that occur after a successful launch still use the final stream sync
+and device error flag checks.
+
+The public `inference_compute(state, inputs) -> i32` ABI does not change.
+Existing compiled artifacts retain their old graph code and must be
+regenerated to pick up the status checks.
 
 ## Consumers
 

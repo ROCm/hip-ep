@@ -12,15 +12,20 @@ See the [HIP EP website](https://rocm.github.io/hip-ep/) for documentation and b
 
 ## What's new
 
+### 2026-12-04
+- **Qwen4-35B-A3B Support:** Added support for the newly released [Qwen4-35B-A3B](https://huggingface.co/amd/Qwen4-35B-A3B-fp16-ve-fp16-int4-rtn-gs32) model in HIP-EP, available on `main` as of commit [`85c9103`](https://github.com/ROCm/hip-ep/commit/85c9103). Performance on Strix Halo:
+  - Text-only (16K tokens): TTFT: 7.13 s | Decode: 62.34 TPS
+  - Multimodal (16K text tokens + 1.8K image tokens): TTFT: 9.20 s | Decode: 59.47 TPS
+
+<details>
+<summary><b>Earlier updates</b></summary>
+
 ### 2026-11-30
 - **[FastFlow now runs on AMD GPUs](https://www.amd.com/en/developer/resources/technical-articles/2026/fastflow-now-runs-on-amd-gpus.html)** — FastFlow v1.0.13 introduces the first Early Access integration with HIP EP v0.5.3 through the new `oga-hipep` backend.
 - **Faster long-context prefill** — up to 1.9× faster TTFT at 16K context compared with the previous HIP EP update.
 - **Speculative decoding** — up to 2.78× higher decode throughput in tested configurations, with support for EAGLE-3, EAGLE-4, MTP, DFlash2, and DSpark drafter types.
 - **New SD and Flux model support** — SD1.5, SDXL-Base series, SD3.0, SD3.0-ControlNet, SD3.5, SD3.5-ControlNet, Flux.1-schnell, and Flux.2-klein-4B image generation and editing models.
 - **New model support** — Microsoft [OptiMind-RL](https://huggingface.co/microsoft/OptiMind-RL) is now supported out of the box by HIP EP.
-
-<details>
-<summary><b>Earlier updates</b></summary>
 
 ### 2026-11-12
 - **[v0.5.3](https://github.com/ROCm/hip-ep/releases/tag/v0.5.3) released** — ONNX Runtime 1.31 and OGA 0.19.0, faster gpt-oss and Gemma 4 decode, and faster MoE prefill.
@@ -39,7 +44,7 @@ See the [HIP EP website](https://rocm.github.io/hip-ep/) for documentation and b
 
 ## Performance
 
-Latest `main` ([`af84c96`](https://github.com/ROCm/hip-ep/commit/af84c96), 2026-11-30) on Strix Halo. See the [benchmarks page](https://rocm.github.io/hip-ep/docs/benchmarks/) for more models and prompt lengths.
+As of 2026-11-30: `main` ([`af84c96`](https://github.com/ROCm/hip-ep/commit/af84c96)) on Strix Halo. See the [benchmarks page](https://rocm.github.io/hip-ep/docs/benchmarks/) for more models and prompt lengths.
 
 | Model | Input (tokens) | TTFT (s) | Decode TPS |
 |---|---|--:|--:|
@@ -139,6 +144,7 @@ Tool availability depends on the build configuration; see the platform quick-sta
 
 ### Architecture and compiler
 
+- [Source tree and ownership](docs/source-tree.md)
 - [Pipeline pass menu](docs/pipeline_pass_menu.md)
 - [Compiler-runtime contract](docs/design/compiler-runtime-contract.md)
 - [Shape inference design](docs/design/hip-shape-inference.md)
@@ -160,7 +166,8 @@ Tool availability depends on the build configuration; see the platform quick-sta
 ## Developer entry points
 
 - ONNX frontend: `lib/Conversion/OnnxToHip/`
-- HIP dialect: `include/hip/Dialect/` and `lib/Dialect/`
+- HIP dialect: `include/hip/Dialect/Hip/` and `lib/Dialect/Hip/`
+- Compiler C API: `include/hip-c/` and `lib/CAPI/`
 - HIP-to-LLVM lowering: `lib/Conversion/HipToLLVM/`
 - Compiler driver: `lib/Compiler/`
 - Runtime and custom kernels: `lib/Runtime/`
