@@ -1049,8 +1049,11 @@ struct GatedRmsNormFusion : public mlir::OpRewritePattern<mlir::hip::MulOp> {
     if (!cannotBroadcast(normed, gated))
       return rewriter.notifyMatchFailure(mul, "Mul may broadcast");
 
-    Operation *rmsInit = rms.getOutput().getDefiningOp();
-    Operation *actInit = act.getOutput().getDefiningOp();
+    // The norm and the swish may write into one init, which then dies once.
+    llvm::SmallVector<Operation *, 2> inits;
+    llvm::SmallPtrSet<Operation *, 2> seenInits;
+    keep(inits, seenInits, rms.getOutput().getDefiningOp());
+    keep(inits, seenInits, act.getOutput().getDefiningOp());
     retargetShapeQueries(rewriter, normed, rms.getInput());
     retargetShapeQueries(rewriter, gated, act.getInput());
     rewriter.setInsertionPoint(mul);
@@ -1061,9 +1064,7 @@ struct GatedRmsNormFusion : public mlir::OpRewritePattern<mlir::hip::MulOp> {
     rewriter.replaceOp(mul, fused->getResult(0));
     rewriter.eraseOp(rms);
     rewriter.eraseOp(act);
-    for (Operation *init : {rmsInit, actInit})
-      if (init && mlir::isOpTriviallyDead(init))
-        rewriter.eraseOp(init);
+    eraseDeadOps(rewriter, inits);
     return mlir::success();
   }
 };

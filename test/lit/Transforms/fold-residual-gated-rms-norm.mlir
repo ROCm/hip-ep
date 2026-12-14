@@ -102,6 +102,30 @@ func.func @gated_silu(%ctx: !hip.context, %x: tensor<16x128xf32>,
 
 // -----
 
+// The norm and the swish write into one tensor.empty. It dies with the second
+// producer and must be erased once.
+// CHECK-LABEL: func.func @gated_shared_init
+// CHECK-NOT: hip.swish
+// CHECK-NOT: tensor.empty() : tensor<16x128xf32>{{$}}
+// CHECK: hip.gated_rms_norm
+// CHECK-NOT: hip.mul
+func.func @gated_shared_init(%ctx: !hip.context, %x: tensor<16x128xf32>,
+                             %z: tensor<16x128xf32>, %s: tensor<128xf32>,
+                             %e2: tensor<16x128xf32>) -> tensor<16x128xf32> {
+  %e0 = tensor.empty() : tensor<16x128xf32>
+  %n = hip.rms_norm(%ctx) ins(%x, %s : tensor<16x128xf32>, tensor<128xf32>)
+       outs(%e0 : tensor<16x128xf32>)
+       {axis = -1 : i64, epsilon = 1.0e-6 : f32, stash_type = 1 : i64}
+       : tensor<16x128xf32>
+  %g = hip.swish(%ctx) ins(%z : tensor<16x128xf32>)
+       outs(%e0 : tensor<16x128xf32>) : tensor<16x128xf32>
+  %y = hip.mul(%ctx) ins(%g, %n : tensor<16x128xf32>, tensor<16x128xf32>)
+       outs(%e2 : tensor<16x128xf32>) -> tensor<16x128xf32>
+  return %y : tensor<16x128xf32>
+}
+
+// -----
+
 // A scaled swish is not SiLU.
 // CHECK-LABEL: func.func @gated_alpha_kept
 // CHECK-NOT: hip.gated_rms_norm
