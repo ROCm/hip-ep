@@ -787,8 +787,7 @@ struct QLinearSigmoidToQdq : public mlir::RewritePattern {
       return rewriter.notifyMatchFailure(op, "missing data or scale operand");
 
     // Sigmoid keeps the shape, so the float intermediate takes the input's
-    // shape. The result may be unranked (MaskRCNN's QLinearSigmoid on a
-    // dynamic input), so it is not required to be ranked.
+    // shape. The result may be unranked even when the input is ranked.
     auto inputType = mlir::dyn_cast<mlir::RankedTensorType>(x.getType());
     if (!inputType)
       return rewriter.notifyMatchFailure(op, "expected a ranked input");
