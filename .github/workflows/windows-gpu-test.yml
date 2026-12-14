@@ -94,8 +94,11 @@ jobs:
     # The self-hosted StrixHalo runner already serializes physically, so
     # this group only adds explicit logical queueing for clarity. A
     # documentation run uses its own group so it does not wait on that queue.
+    # Push and merge-queue runs also get a group per run: a group holds one
+    # running and one pending job, so several main pushes sharing
+    # refs/heads/main would cancel each other's pending GPU jobs.
     concurrency:
-      group: ${{ inputs.docs_only && format('gpu-test-docs-{0}', github.run_id) || format('gpu-test-{0}', github.ref) }}
+      group: ${{ inputs.docs_only && format('gpu-test-docs-{0}', github.run_id) || (github.event_name == 'pull_request' && format('gpu-test-{0}', github.ref) || format('gpu-test-run-{0}', github.run_id)) }}
       cancel-in-progress: false
 
     permissions:
@@ -526,6 +529,9 @@ jobs:
           name: oga-results
           path: oga-results/
           if-no-files-found: ignore
+          # A re-run keeps artifacts from earlier attempts of the same run;
+          # replace them so perf_summary never downloads a stale result.
+          overwrite: true
 
       # Parse QPS from result files and publish:
       #   - PR trigger  → post/update a PR comment via gh CLI (github-actions[bot])
@@ -862,8 +868,9 @@ jobs:
   vlm_benchmark:
     if: ${{ !inputs.docs_only }}
     runs-on: ${{ github.event_name == 'merge_group' && 'StrixHalo-MQ' || 'StrixHalo' }}
+    # Per-ref group for pull requests only; see the test job.
     concurrency:
-      group: gpu-test-vlm-${{ github.ref }}
+      group: ${{ github.event_name == 'pull_request' && format('gpu-test-vlm-{0}', github.ref) || format('gpu-test-vlm-run-{0}', github.run_id) }}
       cancel-in-progress: false
 
     permissions:
@@ -965,6 +972,8 @@ jobs:
           name: vlm-results
           path: vlm-results/
           if-no-files-found: ignore
+          # See the oga-results upload: replace results from earlier attempts.
+          overwrite: true
 
   # Combines the OGA (test) and VLM (vlm_benchmark) results into one report:
   # per-suite tables, the expected models that were not staged on the runner,
@@ -1325,6 +1334,8 @@ jobs:
           name: gpu-perf-results
           path: gpu-perf-results/perf-results.json
           if-no-files-found: ignore
+          # perf_summary is re-run on its own; keep one baseline artifact per run.
+          overwrite: true
 
       - name: Check TTFT / TPS vs main
         if: ${{ !cancelled() }}
@@ -1374,9 +1385,10 @@ jobs:
     # Queue newer runs of the same ref on the same runner behind an
     # in-progress accuracy run. A superseded pull-request run is cancelled as
     # a whole by the Windows Build workflow's concurrency group; an
-    # interrupted model download is redone by the next run.
+    # interrupted model download is redone by the next run. Push and
+    # merge-queue runs get a group per run; see the test job.
     concurrency:
-      group: genai-accuracy-${{ matrix.runner }}-${{ github.ref }}
+      group: ${{ github.event_name == 'pull_request' && format('genai-accuracy-{0}-{1}', matrix.runner, github.ref) || format('genai-accuracy-{0}-run-{1}', matrix.runner, github.run_id) }}
       cancel-in-progress: false
 
     permissions:
@@ -1477,6 +1489,9 @@ jobs:
           name: ${{ matrix.artifact_name }}
           path: genai-accuracy-results/
           if-no-files-found: ignore
+          # Keep one artifact per run so a later run's baseline lookup never
+          # picks up results from an earlier attempt.
+          overwrite: true
 
       # Baseline: the run of the newest main commit (merge-group or push run,
       # see main_baselines) that uploaded this runner's artifact. Each model is compared against its own
