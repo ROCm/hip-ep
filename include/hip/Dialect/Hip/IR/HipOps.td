@@ -2021,8 +2021,10 @@ def Hip_HyperConnectionUpPreMixOp : Hip_DpsOp_AutoReify<
 
     `silu_out` and `gate` are the destinations of the two intermediates. Up
     to 4 rows (decode or a speculative verify call) with symmetric int4
-    weights run as one kernel and leave them unwritten; other shapes run the
-    three ops in turn through them.
+    weights run as one kernel and leave them unwritten. Other shapes write
+    `silu_out`; without zero points or bias and with a sigmoid gate the rest
+    runs as `hip.matmul_nbits_hc_pre_mix`, otherwise the matmul and the
+    pre-mix run in turn through `gate`.
 
     Optional quantized copy of `output` (0 or 2 buffers in `quant_outputs`),
     with the layout and contract of hip.hyper_connection_pre_mix's.

@@ -1780,7 +1780,9 @@ int wrap_hyper_connection_pre_mix(
 // hip.hyper_connection_up_pre_mix (fp16): wrap_swish into silu_out,
 // wrap_matmul_nbits into gate, then wrap_hyper_connection_pre_mix with a
 // feature gate. Up to 4 rows with symmetric int4 weights run as one kernel
-// and leave silu_out and gate unwritten. data_type is wrap_swish's.
+// and leave silu_out and gate unwritten. Otherwise, without zero points or
+// bias and with a sigmoid gate, the matmul and pre-mix after the Swish are
+// wrap_matmul_nbits_hc_pre_mix. data_type is wrap_swish's.
 int wrap_hyper_connection_up_pre_mix(
     RuntimeState *state, int op_state_slot, void *x, void *weights,
     void *scales, void *zero_points, void *bias, void *streams, void *silu_out,

@@ -302,8 +302,8 @@ int wrap_hyper_connection_up_pre_mix(
     return -1;
   }
   // The fused kernel takes a decode row and the rows of a verify call.
-  // HIPDNN_EP_HC_UP_PRE_MIX=0 runs the three unfused ops at every row count,
-  // =1 fuses a single row only.
+  // HIPDNN_EP_HC_UP_PRE_MIX=0 skips it at every row count, =1 fuses a single
+  // row only.
   static const int64_t fused_max_rows = [] {
     const char *v = std::getenv("HIPDNN_EP_HC_UP_PRE_MIX");
     return v && v[0] == '0' ? int64_t{0} : v && v[0] == '1' ? int64_t{1} : 4;
@@ -332,6 +332,14 @@ int wrap_hyper_connection_up_pre_mix(
   if (wrap_swish(state, x, silu_out, M * batch_count * K, data_type, silu_alpha,
                  silu_scale) != 0)
     return -1;
+  // The rest is hip.matmul_nbits_hc_pre_mix, which runs prefill-sized row
+  // counts as one kernel.
+  if (!zero_points && !bias && gate_sigmoid == 1 &&
+      stream_num_elements == rows * N)
+    return wrap_matmul_nbits_hc_pre_mix(
+        state, op_state_slot, silu_out, weights, scales, streams, output, rows,
+        N, K, bits, block_size, /*elem_size=*/2, scale_elem_size, branches,
+        hidden, reduction_scale, a_quant, a_scale);
   if (wrap_matmul_nbits(state, op_state_slot, silu_out, weights, scales,
                         zero_points, /*g_idx=*/nullptr, bias, gate, M, N, K,
                         batch_count, bits, block_size, /*elem_size=*/2,
