@@ -260,8 +260,10 @@ A ready-to-run package is published for each green build. It contains every
 `.so` / binary the host needs (`libhipgpu`,
 `hip-onnx-runner`, `onnxruntime_perf_test`, `model_benchmark`,
 `libonnxruntime`, `libonnxruntime-genai`) plus a `clang`/`lld` toolchain in
-`bin/` (next to the other tools). TheRock is **not** included — install ROCm on
-the host. Download it with `gh` (no compile needed).
+`bin/` (next to the other tools). It also carries hipBLASLt (`libhipblaslt`,
+`librocroller`, `liborigami`, `libroctx64`) with the Tensile data for gfx1150 and
+gfx1151. The HIP runtime (`libamdhip64.so.7`) and comgr are **not** included —
+install ROCm on the host. Download it with `gh` (no compile needed).
 
 > **Limitation:** `model_benchmark` only supports text-prompt models. It has
 > no mechanism for audio or image input. For Whisper or VLM models, see
