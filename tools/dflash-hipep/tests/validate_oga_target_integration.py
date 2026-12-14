@@ -92,13 +92,21 @@ def main() -> None:
         "--expect-mode",
         choices=("auto", "window-crop", "rewind-replay"),
         default="auto",
-        help="Expected partial-acceptance path; auto detects it from the model.",
+        help=(
+            "Expected partial-acceptance path; auto detects it from the model. "
+            "rewind-replay forces replay, which hybrid targets without "
+            "state_window require."
+        ),
     )
     args = parser.parse_args()
 
     ensure_runtime_environment(args.hipep_root, args.rocm_root)
     print("Loading OGA Derived DFlash target...", flush=True)
-    target = OgaDFlashTarget(args.model, args.hipep_root)
+    target = OgaDFlashTarget(
+        args.model,
+        args.hipep_root,
+        force_replay=args.expect_mode == "rewind-replay",
+    )
     expected_ids = _clean_greedy_ids(target, INPUT_IDS, count=6)
     hidden_width = len(target.hidden_output_names) * target.hidden_size
 
@@ -203,11 +211,7 @@ def main() -> None:
         )
     expected_mode = args.expect_mode
     if expected_mode == "auto":
-        expected_mode = (
-            "window-crop"
-            if target.state_window > 1 and target.window_crop_available
-            else "rewind-replay"
-        )
+        expected_mode = "window-crop" if target.use_window_crop else "rewind-replay"
     if expected_mode == "window-crop":
         if target.window_crop_count != 1 or target.replay_append_count != 0:
             raise RuntimeError(

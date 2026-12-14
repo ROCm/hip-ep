@@ -14,14 +14,15 @@ This integration assumes:
 
 The target supports two accepted-prefix recovery methods:
 
-- **Windowed-state crop:** the efficient path for supported hybrid models. After
+- **Windowed-state crop:** the required path for supported hybrid models. After
 partial acceptance, the controller crops the KV/position state and promotes
 the accepted recurrent-state window slot without replaying the accepted
-prefix.
-- `replay_append`**:** the required compatibility path for
-non-hybrid models. It rewinds the target and appends the accepted prefix
-again. Windowed models can also use this path with `--force-replay` for
-correctness and performance comparisons.
+prefix. A hybrid target without the windowed export, the crop API, or enough
+window slots for the verification block fails with an error instead of
+falling back to replay.
+- `replay_append`**:** the compatibility path for non-hybrid models. It rewinds
+the target and appends the accepted prefix again. Hybrid models use this path
+only with an explicit `--force-replay`, for diagnostic comparisons.
 
 ## 0. Prerequisites
 
@@ -274,15 +275,18 @@ python -m pip install "transformers==5.15.0" accelerate typing-extensions datase
 
 The target adapter selects its execution path from `text.onnx`:
 
-- A model with `state_window` attributes on its supported recurrent operators
-uses KV/position cropping and recurrent-state slot promotion after partial
-acceptance. It does not replay the accepted prefix.
-- A model without `state_window` uses the existing rewind-and-replay path.
+- A hybrid model with `state_window` attributes on its supported recurrent
+operators uses KV/position cropping and recurrent-state slot promotion after
+partial acceptance. It does not replay the accepted prefix.
+- A hybrid model without `state_window` is rejected unless `--force-replay` is
+passed, which selects rewind/replay as a diagnostic.
+- A model without recurrent-state operators uses rewind/replay.
 
 The no-replay windowed path requires a state-window export with matching
-past/present state names and an OGA runtime containing
-`Generator.crop_to_accepted()`. If that method is unavailable, the adapter
-falls back to rewind/replay.
+past/present state names, an OGA runtime containing
+`Generator.crop_to_accepted()`, and a `state_window` larger than the
+verification block size. The adapter fails with an error if any of these is
+missing.
 The HIP EP package must be built from the corresponding state-window HIP EP
 change; this DFlash directory does not contain the HIP EP compiler or kernel
 implementation.
@@ -370,7 +374,9 @@ python tools/dflash-hipep/tests/validate_oga_target_integration.py \
   --expect-mode window-crop
 ```
 
-Run the integration check for the ordinary non-windowed target as well. This must select the rewind/replay compatibility path:
+Run the integration check for the ordinary non-windowed target as well.
+`--expect-mode rewind-replay` explicitly forces the rewind/replay path, which a
+hybrid target without `state_window` requires:
 
 ```bash
 python tools/dflash-hipep/tests/validate_oga_target_integration.py \
@@ -418,6 +424,7 @@ python tools/dflash-hipep/profile_oga_dflash.py \
   --output "$RESULTS/profile_27b_gsm8k_20x512_b4_b5_b7_b16.json" \
   --hipep-root "$HIPEP_ROOT" \
   --draft-device cpu \
+  --force-replay \
   2>&1 | tee "$RESULTS/profile_27b_gsm8k_20x512_b4_b5_b7_b16.log"
 ```
 
@@ -433,8 +440,9 @@ Results that show using unwindowed path, bs7 has highest relative speedup. We th
 
 
 For the final Qwen3.6-27B GSM8K comparison, run 100 samples for the windowed
-no-replay path and the original non-windowed rewind/replay path. Use separate
-output directories so the results cannot be mixed:
+no-replay path and the original non-windowed rewind/replay path, which requires
+`--force-replay`. Use separate output directories so the results cannot be
+mixed:
 
 ```bash
 export FINAL_RESULTS="$RUNTIME_ROOT/results/qwen36_27b_gsm8k_100"
@@ -460,7 +468,8 @@ python tools/dflash-hipep/profile_oga_dflash.py \
   --max-samples 100 --max-new-tokens 512 --block-sizes 7 \
   --output "$FINAL_RESULTS/unwindowed/profile.json" \
   --hipep-root "$HIPEP_ROOT" \
-  --draft-device cpu
+  --draft-device cpu \
+  --force-replay
 
 python tools/dflash-hipep/gsm8k_eval.py \
   --results-file "$FINAL_RESULTS/windowed/profile.json" \

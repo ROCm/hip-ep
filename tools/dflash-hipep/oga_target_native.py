@@ -9,9 +9,14 @@ This standalone module requires an OGA build with:
 * AMDGPU continuous decoding enabled; and
 * MultiModalPipelineState snapshot/rewind forwarding to its inner decoder.
 
-At every verification boundary, OGA snapshots its managed KV, convolution, and
-recurrent state. A partial rejection rewinds to that boundary and appends only
-the accepted part of the candidate block.
+Hybrid targets, whose graphs carry convolution and recurrent state, must use
+the windowed export: every verification keeps the state after each candidate
+token, and a partial acceptance crops to the accepted slot with
+``Generator.crop_to_accepted()`` without replaying any rows. Targets without
+recurrent state snapshot OGA's managed state at every verification boundary;
+a partial rejection rewinds to that boundary and appends only the accepted
+part of the candidate block. ``force_replay`` selects that rewind/replay path
+for hybrid targets as a diagnostic.
 """
 
 from __future__ import annotations
@@ -87,21 +92,58 @@ def _prepend(env: dict[str, str], name: str, *paths: Path) -> None:
     env[name] = os.pathsep.join(values)
 
 
-def _state_window(model_dir: Path) -> int:
+def _recurrent_state_window(model_dir: Path) -> tuple[bool, int]:
+    """Return whether the target has recurrent state, and its state_window."""
     model = onnx.load(model_dir / "text.onnx", load_external_data=False)
-    windows = {
-        int(onnx.helper.get_attribute_value(attribute))
-        for node in model.graph.node
-        if node.domain == "com.microsoft"
-        and node.op_type in {"CausalConvWithState", "LinearAttention"}
-        for attribute in node.attribute
-        if attribute.name == "state_window"
-    }
+    windows = set()
+    for node in model.graph.node:
+        if node.domain != "com.microsoft" or node.op_type not in {
+            "CausalConvWithState",
+            "LinearAttention",
+        }:
+            continue
+        window = 0
+        for attribute in node.attribute:
+            if attribute.name == "state_window":
+                window = int(onnx.helper.get_attribute_value(attribute))
+        windows.add(window)
     if not windows:
-        return 0
+        return False, 0
     if len(windows) != 1:
-        raise RuntimeError(f"Target uses inconsistent state windows: {windows}")
-    return windows.pop()
+        raise RuntimeError(f"Target uses inconsistent state windows: {sorted(windows)}")
+    return True, windows.pop()
+
+
+def _require_window_crop(
+    model_dir: Path,
+    recurrent_state: bool,
+    state_window: int,
+    crop_available: bool,
+    force_replay: bool,
+) -> bool:
+    """Return whether partial acceptance crops to the accepted window slot.
+
+    Replaying the accepted prefix recomputes recurrent state with different
+    numerics, so hybrid targets have no silent replay fallback.
+    """
+    if not recurrent_state or force_replay:
+        return False
+    if state_window == 0:
+        raise RuntimeError(
+            f"{model_dir} has recurrent state but no state_window. Hybrid "
+            "targets require the windowed export (see "
+            "OGA_WINDOWED_STATE_EXPORT.md); pass force_replay=True "
+            "(--force-replay) only for diagnostic rewind/replay runs."
+        )
+    if not crop_available:
+        raise RuntimeError(
+            "The installed OGA runtime has no Generator.crop_to_accepted(), "
+            "which hybrid targets require. Apply "
+            "patches/oga-v0.20-crop-python-binding.patch, or pass "
+            "force_replay=True (--force-replay) only for diagnostic "
+            "rewind/replay runs."
+        )
+    return True
 
 
 def ensure_runtime_environment(
@@ -212,12 +254,27 @@ class OgaDFlashTarget:
         self.vocab_size = self.spec.vocab_size
         self.hidden_output_names = self.spec.hidden_output_names
         self.final_hidden_output = self.spec.final_hidden_output
-        self.state_window = _state_window(self.model_dir)
+        self.recurrent_state, self.state_window = _recurrent_state_window(
+            self.model_dir
+        )
 
         import onnxruntime as ort
         import onnxruntime_genai as og
 
         self._og = og
+        self.window_crop_available = hasattr(og.Generator, "crop_to_accepted")
+        self.use_window_crop = _require_window_crop(
+            self.model_dir,
+            self.recurrent_state,
+            self.state_window,
+            self.window_crop_available,
+            force_replay,
+        )
+        if not self.use_window_crop and not hasattr(og.Generator, "snapshot_state"):
+            raise RuntimeError(
+                "The installed OGA runtime has no Generator.snapshot_state(); "
+                "install the patched upstream OGA runtime"
+            )
         config = og.Config(str(self.model_dir))
         config.overlay(
             json.dumps(
@@ -259,21 +316,6 @@ class OgaDFlashTarget:
         self.partial_rollback_count = 0
         self.window_crop_count = 0
         self.replay_append_count = 0
-        self.window_crop_available = hasattr(self._og.Generator, "crop_to_accepted")
-        if not hasattr(self._og.Generator, "snapshot_state"):
-            raise RuntimeError(
-                "The installed OGA runtime has no Generator.snapshot_state(); "
-                "install the patched upstream OGA runtime"
-            )
-        if self.state_window > 1 and not self.window_crop_available:
-            print(
-                "WARNING: state_window detected, but "
-                "Generator.crop_to_accepted() is unavailable. "
-                "Using legacy rewind/replay; windowed no-replay "
-                "optimization is disabled.",
-                file=sys.stderr,
-                flush=True,
-            )
         self._expected_next_token: int | None = None
         self.rollback_correction_mismatch_count = 0
 
@@ -443,6 +485,14 @@ class OgaDFlashTarget:
             profile["output_bytes"] = int(result.nbytes)
         return result
 
+    def _require_window_slots(self, rows: int) -> None:
+        if self.use_window_crop and self.state_window <= rows:
+            raise RuntimeError(
+                f"state_window={self.state_window} cannot hold the state after "
+                f"every token of a {rows}-token verification block; use a block "
+                "size below state_window or re-export with a larger window"
+            )
+
     def prefill(
         self,
         input_ids: np.ndarray,
@@ -451,6 +501,7 @@ class OgaDFlashTarget:
         block_size: int,
     ) -> OgaPrefillOutput:
         """Process the prompt while keeping OGA state and sequence length aligned."""
+        self._require_window_slots(int(block_size))
         sink = getattr(self, "profile_sink", None)
         with _profile_stage(sink, "target.prefill.total"):
             with _profile_stage(sink, "target.prefill.input_conversion") as profile:
@@ -508,14 +559,8 @@ class OgaDFlashTarget:
                 )
 
             processed_before = self.processed_length
-            # A windowed verification can crop directly to an accepted position
-            # inside this forward. Taking a legacy snapshot would force
-            # rewind_to() back to that snapshot boundary instead.
-            if (
-                self.force_replay
-                or not self.window_crop_available
-                or self.state_window <= int(tokens.size)
-            ):
+            self._require_window_slots(int(tokens.size))
+            if not self.use_window_crop:
                 with _profile_stage(
                     sink,
                     "target.verify.snapshot",
@@ -592,12 +637,7 @@ class OgaDFlashTarget:
             )
 
         used_window_crop = False
-        if (
-            committed_count < block_size
-            and not self.force_replay
-            and self.window_crop_available
-            and self.state_window > block_size
-        ):
+        if committed_count < block_size and self.use_window_crop:
             with _profile_stage(
                 sink,
                 "target.commit.window_crop",

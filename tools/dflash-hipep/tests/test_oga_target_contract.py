@@ -13,11 +13,14 @@ real-model HIPEP integration coverage.
 from __future__ import annotations
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import onnx
+from onnx import helper
 
 HIPEP_STUDY_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HIPEP_STUDY_ROOT))
@@ -25,6 +28,8 @@ sys.path.insert(0, str(HIPEP_STUDY_ROOT))
 from oga_target_native import (  # noqa: E402
     DFLASH_LOGITS,
     OgaDFlashTarget,
+    _recurrent_state_window,
+    _require_window_crop,
 )
 
 TEST_HIDDEN_OUTPUT_NAMES = tuple(
@@ -40,9 +45,11 @@ def _adapter() -> OgaDFlashTarget:
     target.vocab_size = 248320
     target.hidden_output_names = TEST_HIDDEN_OUTPUT_NAMES
     target.final_hidden_output = "/model/layers.40/final_norm_layernorm/output_0"
+    target.recurrent_state = False
     target.state_window = 0
     target.force_replay = False
     target.window_crop_available = False
+    target.use_window_crop = False
     target.generator = None
     target.max_length = 0
     target.processed_length = 0
@@ -252,8 +259,10 @@ class OgaTargetContractTests(unittest.TestCase):
 
     def test_windowed_partial_accept_crops_without_replay(self) -> None:
         target = _adapter()
+        target.recurrent_state = True
         target.state_window = 8
         target.window_crop_available = True
+        target.use_window_crop = True
         generator = _SnapshotRewindGenerator()
         target.generator = generator
         target.processed_length = 20
@@ -283,6 +292,69 @@ class OgaTargetContractTests(unittest.TestCase):
             appends[0][1],
             np.asarray([10, 21, 22], dtype=np.int32),
         )
+
+    def test_windowed_verify_rejects_block_without_enough_slots(self) -> None:
+        target = _adapter()
+        target.recurrent_state = True
+        target.state_window = 3
+        target.window_crop_available = True
+        target.use_window_crop = True
+        generator = _SnapshotRewindGenerator()
+        target.generator = generator
+        target.processed_length = 20
+        target._expected_next_token = 10
+
+        with self.assertRaisesRegex(RuntimeError, "state_window=3"):
+            target.verify(np.asarray([[10, 21, 22]], dtype=np.int64))
+        self.assertEqual(generator.calls, [])
+
+
+class RollbackModeTests(unittest.TestCase):
+    def test_hybrid_target_requires_window_crop(self) -> None:
+        model = Path("model")
+        self.assertTrue(_require_window_crop(model, True, 8, True, False))
+        with self.assertRaisesRegex(RuntimeError, "no state_window"):
+            _require_window_crop(model, True, 0, True, False)
+        with self.assertRaisesRegex(RuntimeError, "crop_to_accepted"):
+            _require_window_crop(model, True, 8, False, False)
+
+    def test_force_replay_and_non_hybrid_targets_use_replay(self) -> None:
+        model = Path("model")
+        self.assertFalse(_require_window_crop(model, True, 0, False, True))
+        self.assertFalse(_require_window_crop(model, True, 8, True, True))
+        self.assertFalse(_require_window_crop(model, False, 0, False, False))
+
+    def test_recurrent_state_window_detects_partial_windowing(self) -> None:
+        def save(model_dir: Path, windows: list[int | None]) -> None:
+            nodes = [
+                helper.make_node(
+                    op_type,
+                    [f"x{index}"],
+                    [f"y{index}"],
+                    domain="com.microsoft",
+                    **({} if window is None else {"state_window": window}),
+                )
+                for index, (op_type, window) in enumerate(
+                    zip(["CausalConvWithState", "LinearAttention"], windows)
+                )
+            ]
+            nodes.append(helper.make_node("Identity", ["a"], ["b"]))
+            graph = helper.make_graph(nodes, "g", [], [])
+            onnx.save_model(helper.make_model(graph), model_dir / "text.onnx")
+
+        cases = [
+            ([], (False, 0)),
+            ([8, 8], (True, 8)),
+            ([None, None], (True, 0)),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            model_dir = Path(directory)
+            for windows, expected in cases:
+                save(model_dir, windows)
+                self.assertEqual(_recurrent_state_window(model_dir), expected)
+            save(model_dir, [8, None])
+            with self.assertRaisesRegex(RuntimeError, "inconsistent state windows"):
+                _recurrent_state_window(model_dir)
 
 
 if __name__ == "__main__":

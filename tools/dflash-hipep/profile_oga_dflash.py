@@ -866,7 +866,11 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--force-replay",
         action="store_true",
-        help="Use legacy rewind plus accepted-prefix replay for a windowed target.",
+        help=(
+            "Use rewind plus accepted-prefix replay instead of window crop. "
+            "Hybrid targets exported without state_window require it; use it "
+            "only for diagnostic comparisons."
+        ),
     )
     parser.add_argument("--enable-thinking", action="store_true")
     parser.add_argument("--draft-device", default="cpu")
@@ -949,10 +953,10 @@ def main() -> None:
     )
     print(f"[profile] providers={target.providers}", flush=True)
     rollback_mode = (
-        "forced-replay"
+        "window-crop"
+        if target.use_window_crop
+        else "forced-replay"
         if args.force_replay
-        else "window-crop"
-        if target.state_window > 1 and target.window_crop_available
         else "rewind-replay"
     )
     print(
