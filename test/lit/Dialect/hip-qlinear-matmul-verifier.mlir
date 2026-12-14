@@ -200,3 +200,24 @@ func.func @qlinear_matmul_dynamic_scale(%ctx: !hip.context,
     outs(%y : tensor<2x3xui8>) : tensor<2x3xui8>
   return %r : tensor<2x3xui8>
 }
+
+// -----
+
+func.func @qlinear_matmul_dynamic_a_static_output(%ctx: !hip.context,
+                                                  %a: tensor<?x4xui8>,
+                                                  %as: tensor<f32>,
+                                                  %az: tensor<ui8>,
+                                                  %b: tensor<4x3xi8>,
+                                                  %bs: tensor<f32>,
+                                                  %bz: tensor<i8>,
+                                                  %ys: tensor<f32>,
+                                                  %yz: tensor<ui8>,
+                                                  %y: tensor<2x3xui8>) -> tensor<2x3xui8> {
+  // expected-error @below {{output shape must be [M, N]}}
+  %r = hip.qlinear_matmul(%ctx) ins(%a, %as, %az, %b, %bs, %bz, %ys, %yz :
+      tensor<?x4xui8>, tensor<f32>, tensor<ui8>,
+      tensor<4x3xi8>, tensor<f32>, tensor<i8>,
+      tensor<f32>, tensor<ui8>)
+    outs(%y : tensor<2x3xui8>) : tensor<2x3xui8>
+  return %r : tensor<2x3xui8>
+}

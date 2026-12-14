@@ -158,4 +158,19 @@ module {
            tensor<f32>, tensor<i8>, tensor<f32>, tensor<ui8>) -> tensor<1x3xui8>
     return %y : tensor<1x3xui8>
   }
+
+  // A static output M with a dynamic a M stays onnx.QLinearMatMul: the init
+  // buffer takes M from a, so the two could not agree at run time.
+  // CHECK-LABEL: func.func @qlinear_matmul_dynamic_a_static_result_rejected
+  // CHECK: onnx.QLinearMatMul
+  // CHECK-NOT: hip.qlinear_matmul
+  func.func @qlinear_matmul_dynamic_a_static_result_rejected(
+      %a: tensor<?x4xui8>, %as: tensor<f32>, %az: tensor<ui8>,
+      %b: tensor<4x3xi8>, %bs: tensor<f32>, %bz: tensor<i8>,
+      %ys: tensor<f32>, %yz: tensor<ui8>) -> tensor<2x3xui8> {
+    %y = "onnx.QLinearMatMul"(%a, %as, %az, %b, %bs, %bz, %ys, %yz)
+        : (tensor<?x4xui8>, tensor<f32>, tensor<ui8>, tensor<4x3xi8>,
+           tensor<f32>, tensor<i8>, tensor<f32>, tensor<ui8>) -> tensor<2x3xui8>
+    return %y : tensor<2x3xui8>
+  }
 }

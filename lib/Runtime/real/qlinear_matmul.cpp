@@ -61,8 +61,8 @@ int wrap_qlinear_matmul(RuntimeState *state, const void *a, const void *a_scale,
     return -1;
   }
   if (m < 1 || k < 1 || n < 1) {
-    fprintf(stderr,
-            "error: [REAL] wrap_qlinear_matmul: non-positive geometry\n");
+    fprintf(stderr, "error: [REAL] wrap_qlinear_matmul: non-positive geometry "
+                    "(or a's K differs from b's rows)\n");
     return -1;
   }
 

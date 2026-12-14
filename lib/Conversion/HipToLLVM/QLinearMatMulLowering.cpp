@@ -20,7 +20,8 @@ namespace {
 //   llvm.call @wrap_qlinear_matmul(%ctx, %a, %as, %az, %b, %bs, %bz, %ys, %yz,
 //                                  %y, 1, 4, 3, 7, 5, 7, 1, 1, 1, 1, 1, 1)
 //
-// M, K, and N come from the memref descriptors. Scale and zero-point lengths
+// M comes from A's descriptor, K from B's rows (checked against A's when that
+// is dynamic), and N from B's columns. Scale and zero-point lengths
 // are element counts. A and Y are per-tensor. B's count is 1, or N when the
 // weight has one scale and zero point per output column.
 struct QLinearMatMulOpLowering
@@ -60,6 +61,17 @@ struct QLinearMatMulOpLowering
     Value b = adaptor.getB();
     Value y = adaptor.getOutput();
 
+    // K is B's row count. When A's K is dynamic it must equal B's; the runtime
+    // has no separate K for A, so a mismatch is passed as K = 0, which its
+    // geometry check rejects instead of reading B out of bounds.
+    Value k = createI64(bType.getDimSize(0));
+    if (aType.isDynamicDim(1)) {
+      Value aK = getMemRefDimSize(aType, 1, a, rewriter, loc);
+      Value matches =
+          LLVM::ICmpOp::create(rewriter, loc, LLVM::ICmpPredicate::eq, aK, k);
+      k = LLVM::SelectOp::create(rewriter, loc, matches, k, createI64(0));
+    }
+
     SmallVector<Type> paramTypes = {
         ptrType, ptrType, ptrType, ptrType, ptrType, ptrType, ptrType, ptrType,
         ptrType, ptrType, i64Type, i64Type, i64Type, i64Type, i64Type, i64Type,
@@ -82,7 +94,7 @@ struct QLinearMatMulOpLowering
         extractContiguousMemRefPtr(adaptor.getYZeroPoint(), rewriter, loc),
         extractContiguousMemRefPtr(y, rewriter, loc),
         getMemRefDimSize(aType, 0, a, rewriter, loc),
-        getMemRefDimSize(aType, 1, a, rewriter, loc),
+        k,
         getMemRefDimSize(bType, 1, b, rewriter, loc),
         createI64(aDtype),
         createI64(bDtype),

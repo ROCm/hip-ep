@@ -1240,8 +1240,10 @@ LogicalResult QLinearMatMulOp::verify() {
     return emitOpError("b rows must equal a columns");
   if (yType.getDimSize(1) != n)
     return emitOpError("output shape must be [M, N]");
-  if (!aType.isDynamicDim(0) && !yType.isDynamicDim(0) &&
-      aType.getDimSize(0) != yType.getDimSize(0))
+  // A dynamic M of a with a static output M cannot be checked at run time.
+  if (aType.isDynamicDim(0) ? !yType.isDynamicDim(0)
+                            : (!yType.isDynamicDim(0) &&
+                               aType.getDimSize(0) != yType.getDimSize(0)))
     return emitOpError("output shape must be [M, N]");
 
   if (!isEightBitInt(aType.getElementType()) ||

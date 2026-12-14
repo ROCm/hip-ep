@@ -117,8 +117,11 @@ struct QLinearMatMulToHip : public RewritePattern {
     if (resultType.getDimSize(1) != n)
       return rewriter.notifyMatchFailure(
           op, "result shape must be [M, N] from a [M, K] and b [K, N]");
-    if (!aType.isDynamicDim(0) && !resultType.isDynamicDim(0) &&
-        aType.getDimSize(0) != resultType.getDimSize(0))
+    // The init buffer takes M from a, so a static result M needs a static a M.
+    if (aType.isDynamicDim(0)
+            ? !resultType.isDynamicDim(0)
+            : (!resultType.isDynamicDim(0) &&
+               aType.getDimSize(0) != resultType.getDimSize(0)))
       return rewriter.notifyMatchFailure(
           op, "result shape must be [M, N] from a [M, K] and b [K, N]");
 
