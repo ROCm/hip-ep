@@ -122,12 +122,15 @@ struct Epilogue {
   double postAlpha = 0.0;
 };
 
-// The single reader of `value` when it keeps the type, else null.
+// The single reader of `value` when it keeps the type and sits in the block
+// that defines `value`, else null. A reader in a nested region stays its own
+// op: the fused op would replace it there, outside the entry block.
 Operation *soleReader(Value value) {
   if (!value.hasOneUse())
     return nullptr;
   Operation *user = *value.getUsers().begin();
-  if (user->getNumResults() != 1 ||
+  if (user->getBlock() != value.getParentBlock() ||
+      user->getNumResults() != 1 ||
       user->getResult(0).getType() != value.getType())
     return nullptr;
   return user;
