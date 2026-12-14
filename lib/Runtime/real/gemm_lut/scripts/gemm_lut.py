@@ -16,6 +16,7 @@
     check      validate lut/<arch>.json as lib/Runtime/CMakeLists.txt reads it,
                and with --sdk, whether each table applies to that SDK
     libhash    record the Tensile library hash of an SDK in lut/<arch>.json
+    summary    markdown summary of a table, for the CI's pull request
 
 The inventory (shapes/*.csv) lists one wrap_gemm problem per row, keyed like
 wrap_gemm's algo cache: m, n, k, trans_a, trans_b, type, bias (the fused
@@ -40,6 +41,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 LUT_DIR = HERE.parent / "lut"
 SCHEMA_VERSION = 1
+# check --sdk exit status for a stale table; an invalid table exits 1.
+STALE_EXIT = 3
 
 # wrap_gemm typeCode (gemm.cpp) <-> inventory / LUT type names.
 TYPE_CODES = {"f16": 0, "f32": 1, "f64": 2, "bf16": 3}
@@ -924,12 +927,23 @@ def lut_applies(doc, sdk):
     (True, why) when the stamps match or the arch's Tensile library is the one
     measured, else (False, why)."""
     stamp = sdk_stamp(sdk)
-    if stamp is None:
-        return False, f"{sdk} has no include/hipblaslt-version.h"
-    if (doc["hipblaslt_version"], doc["hipblaslt_revision"]) == stamp:
-        return True, f"hipBLASLt {stamp[0]} {stamp[1]}, as measured"
     lib_hash = doc.get("tensile_library_sha256")
     sdk_hash = tensile_library_hash(sdk, doc["gpu_arch"])
+    if stamp is None:
+        # A package without headers, e.g. the CI gpu-test-package: only the
+        # Tensile library can tell.
+        if lib_hash and lib_hash == sdk_hash:
+            return True, f"the {doc['gpu_arch']} Tensile library measured"
+        return False, (
+            f"stale: {sdk} has no include/hipblaslt-version.h and "
+            + (
+                f"its {doc['gpu_arch']} Tensile library differs"
+                if lib_hash and sdk_hash
+                else f"no {doc['gpu_arch']} Tensile library to compare"
+            )
+        )
+    if (doc["hipblaslt_version"], doc["hipblaslt_revision"]) == stamp:
+        return True, f"hipBLASLt {stamp[0]} {stamp[1]}, as measured"
     if lib_hash and lib_hash == sdk_hash:
         return True, (
             f"hipBLASLt {stamp[0]} {stamp[1]} ships the {doc['gpu_arch']} Tensile "
@@ -960,7 +974,39 @@ def cmd_check(args):
                 f"; {'applies' if applies else 'does not apply'} to {args.sdk}: {why}"
             )
         print(line)
-    return 1 if stale else 0
+    return STALE_EXIT if stale else 0
+
+
+def cmd_summary(args):
+    """Markdown summary of a table, against the committed one it replaces."""
+    doc = check_lut(args.lut)
+    ratios = sorted(
+        e["main_us"] / e["us"]
+        for e in doc["entries"]
+        if e.get("us") and e.get("main_us")
+    )
+    split = [
+        e for e in doc["entries"] if len(set(e.get("agree", "1/1").split("/"))) > 1
+    ]
+    lines = [
+        f"- `{doc['gpu_arch']}`, hipBLASLt {doc['hipblaslt_version']} "
+        f"`{doc['hipblaslt_revision']}`, SDK `{doc.get('sdk', '?')}`",
+        f"- Tensile library `{doc.get('tensile_library_sha256', '?')}`",
+        f"- {len(doc['entries'])} entries; {len(split)} where the final runs split",
+    ]
+    if ratios:
+        lines.append(
+            "- wrap_gemm's own best candidate / the entry, per problem: "
+            f"min {ratios[0]:.3f}x, median {ratios[len(ratios) // 2]:.3f}x, "
+            f"max {ratios[-1]:.3f}x"
+        )
+    if args.old and Path(args.old).is_file():
+        old = json.loads(Path(args.old).read_text())
+        lines.append(
+            f"- replaces the table of hipBLASLt {old.get('hipblaslt_version')} "
+            f"`{old.get('hipblaslt_revision')}` ({len(old.get('entries', []))} entries)"
+        )
+    print("\n".join(lines))
 
 
 def cmd_libhash(args):
@@ -1078,10 +1124,17 @@ def main(argv=None):
     k.add_argument("--lut", nargs="*")
     k.add_argument(
         "--sdk",
-        help="a ROCm SDK (THEROCK_DIST): also report whether each table applies to "
-        "it, and exit 1 if one is stale",
+        help="a ROCm SDK (THEROCK_DIST) or a package with bin/hipblaslt: also report "
+        f"whether each table applies to it, and exit {STALE_EXIT} if one is stale",
     )
     k.set_defaults(func=cmd_check)
+
+    s = sub.add_parser(
+        "summary", help="markdown summary of a table, for a pull request"
+    )
+    s.add_argument("--lut", required=True)
+    s.add_argument("--old", help="the committed table it replaces")
+    s.set_defaults(func=cmd_summary)
 
     h = sub.add_parser("libhash", help="an SDK's Tensile library hash -> lut/*.json")
     h.add_argument("--sdk", required=True, help="the SDK, or its hipblaslt/library")

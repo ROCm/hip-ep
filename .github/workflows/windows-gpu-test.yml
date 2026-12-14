@@ -10,11 +10,13 @@ name: Windows GPU Test
 # currently Strix and GptHalo) on the self-hosted AMD GPU boxes against the
 # gpu-test-package and hip-python-package artifacts of the same run.
 # perf_summary then combines the OGA and VLM results into one TTFT / TPS
-# vs main report and gates on it. gemm_lut_sweep, on StrixHalo, runs only for
-# a pull request labelled gemm-lut-sweep and measures the GEMM LUT.
+# vs main report and gates on it. gemm_lut_stale checks lut/gfx1151.json
+# against the package's hipBLASLt. gemm_lut_sweep, on StrixHalo, measures the
+# GEMM LUT for a pull request labelled gemm-lut-sweep, or on a push to main
+# when that table is stale; gemm_lut_pr then opens a pull request with it.
 #
 # docs_only still runs the test job, on a hosted runner, and skips the suites;
-# vlm_benchmark, gemm_lut_sweep, perf_summary and genai_accuracy are skipped.
+# vlm_benchmark, the gemm_lut jobs, perf_summary and genai_accuracy are skipped.
 # The required checks are gpu_test / test and gpu_test / genai_accuracy_gate.
 # A skipped caller never reports these inner names, so a documentation diff
 # has to record success here.
@@ -27,6 +29,12 @@ on:
           change the build output.
         type: boolean
         default: false
+    secrets:
+      GEMM_LUT_BOT_TOKEN:
+        description: >-
+          Token gemm_lut_pr pushes and opens its pull request with, so that
+          the pull request's CI runs. Optional; GITHUB_TOKEN otherwise.
+        required: false
 
 permissions:
   contents: read
@@ -916,14 +924,85 @@ jobs:
           path: vlm-results/
           if-no-files-found: ignore
 
+  # Whether lut/gfx1151.json still applies to the hipBLASLt of this run's
+  # gpu-test-package: gemm_lut.py check compares the table's
+  # tensile_library_sha256 with the package's hipblaslt/library/gfx1151.
+  # A stale table is a warning here. On a push to main it also starts
+  # gemm_lut_sweep and gemm_lut_pr, unless the open pull request of
+  # gemm_lut_pr's branch for this Tensile library is still under review.
+  gemm_lut_stale:
+    if: ${{ !inputs.docs_only }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      stale: ${{ steps.check.outputs.stale }}
+      branch: ${{ steps.check.outputs.branch }}
+      pending: ${{ steps.pending.outputs.pending }}
+
+    steps:
+      - name: Check out the GEMM LUT tables and scripts
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          sparse-checkout: lib/Runtime/real/gemm_lut
+
+      - name: Download GPU test package
+        uses: actions/download-artifact@v4
+        with:
+          name: gpu-test-package
+          path: gpu-test-package
+
+      - name: Check lut/gfx1151.json against the package
+        id: check
+        shell: bash
+        run: |
+          lut=lib/Runtime/real/gemm_lut
+          set +e
+          python3 $lut/scripts/gemm_lut.py check --sdk gpu-test-package --lut $lut/lut/gfx1151.json
+          rc=$?
+          set -e
+          case $rc in
+            0) stale=false ;;
+            3) stale=true ;;
+            *) exit $rc ;;
+          esac
+          hash=$(python3 $lut/scripts/gemm_lut.py libhash --sdk gpu-test-package \
+            --lut $lut/lut/gfx1151.json | awk '{print $NF}')
+          echo "stale=$stale" >> "$GITHUB_OUTPUT"
+          echo "branch=gemm-lut/gfx1151-${hash:0:12}" >> "$GITHUB_OUTPUT"
+          if [ "$stale" = true ]; then
+            echo "::warning title=GEMM LUT::lut/gfx1151.json does not apply to this build's hipBLASLt (gfx1151 Tensile library ${hash:0:12}); wrap_gemm falls back to its benchmark on gfx1151. A push to main measures it again and opens a pull request."
+          fi
+
+      - name: Look for the pull request of this Tensile library
+        id: pending
+        if: steps.check.outputs.stale == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          n=$(gh pr list -R "$GITHUB_REPOSITORY" --head "${{ steps.check.outputs.branch }}" \
+            --state open --json number --jq length)
+          echo "pending=$([ "$n" -gt 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
   # Measures wrap_gemm's offline hipBLASLt LUT on this runner's GPU when the
   # pull request carries the gemm-lut-sweep label (adding the label does not
-  # start a run; the next push does). See lib/Runtime/real/gemm_lut/README.md:
+  # start a run; the next push does), or on a push to main when
+  # gemm_lut_stale finds lut/gfx1151.json stale and no pull request of
+  # gemm_lut_pr is open for it. See lib/Runtime/real/gemm_lut/README.md:
   # three sweeps over the inventory, the solutions wrap_gemm picks in three
   # hip-ep sessions, the finalists, two head-to-head runs, then the table. The
   # gemm-lut-strixhalo artifact holds the runs, the picks logs and lut.json.
   gemm_lut_sweep:
-    if: ${{ !inputs.docs_only && contains(github.event.pull_request.labels.*.name, 'gemm-lut-sweep') }}
+    needs: gemm_lut_stale
+    if: >-
+      ${{ always() && !inputs.docs_only &&
+          (contains(github.event.pull_request.labels.*.name, 'gemm-lut-sweep') ||
+           (github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+            needs.gemm_lut_stale.outputs.stale == 'true' &&
+            needs.gemm_lut_stale.outputs.pending == 'false')) }}
     runs-on: StrixHalo
     concurrency:
       group: gpu-test-gemm-lut-${{ github.ref }}
@@ -1009,6 +1088,79 @@ jobs:
           name: gemm-lut-strixhalo
           path: gemm-lut/
           if-no-files-found: ignore
+
+  # Commits the table a stale-triggered gemm_lut_sweep measured on main as
+  # lut/gfx1151.json on gemm_lut_stale's branch (named after the Tensile
+  # library, so one library gets one pull request) and opens a pull request
+  # to main for review. Pull requests opened with GITHUB_TOKEN start no
+  # workflows; set the GEMM_LUT_BOT_TOKEN secret (contents and pull requests
+  # write) to have the pull request's CI run. Either way the repository must
+  # let GitHub Actions create pull requests.
+  gemm_lut_pr:
+    needs: [gemm_lut_stale, gemm_lut_sweep]
+    if: >-
+      ${{ needs.gemm_lut_sweep.result == 'success' &&
+          github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          needs.gemm_lut_stale.outputs.stale == 'true' }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: gemm-lut-pr-${{ needs.gemm_lut_stale.outputs.branch }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: read
+
+    steps:
+      - name: Check out main
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            lib/Runtime/real/gemm_lut
+          token: ${{ secrets.GEMM_LUT_BOT_TOKEN || github.token }}
+
+      - name: Download the measured table
+        uses: actions/download-artifact@v4
+        with:
+          name: gemm-lut-strixhalo
+          path: gemm-lut
+
+      - name: Commit the table and open the pull request
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GEMM_LUT_BOT_TOKEN || github.token }}
+          BRANCH: ${{ needs.gemm_lut_stale.outputs.branch }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          lut=lib/Runtime/real/gemm_lut
+          cp $lut/lut/gfx1151.json /tmp/old.json
+          cp gemm-lut/lut.json $lut/lut/gfx1151.json
+          python3 $lut/scripts/gemm_lut.py check --lut $lut/lut/gfx1151.json
+          rev=$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(d['hipblaslt_version'], d['hipblaslt_revision'])" $lut/lut/gfx1151.json)
+          {
+            echo "lut/gfx1151.json no longer applied to the hipBLASLt of main ($GITHUB_SHA)."
+            echo "The gemm_lut_sweep job measured it again on the StrixHalo runner: $RUN_URL"
+            echo
+            python3 $lut/scripts/gemm_lut.py summary --lut $lut/lut/gfx1151.json --old /tmp/old.json
+            echo
+            echo "The run's gemm-lut-strixhalo artifact holds the sweeps and the picks logs."
+            echo "Review the entries against lib/Runtime/real/gemm_lut/README.md before merging."
+          } > /tmp/body.md
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$BRANCH"
+          git add $lut/lut/gfx1151.json
+          git commit -m "perf(gemm): measure the gfx1151 GEMM LUT for hipBLASLt $rev"
+          git push --force origin "HEAD:refs/heads/$BRANCH"
+          if [ "$(gh pr list -R "$GITHUB_REPOSITORY" --head "$BRANCH" --state open --json number --jq length)" = 0 ]; then
+            gh pr create -R "$GITHUB_REPOSITORY" --base main --head "$BRANCH" \
+              --title "perf(gemm): measure the gfx1151 GEMM LUT for hipBLASLt $rev" \
+              --body-file /tmp/body.md
+          else
+            gh pr edit -R "$GITHUB_REPOSITORY" "$BRANCH" --body-file /tmp/body.md
+          fi
 
   # Combines the OGA (test) and VLM (vlm_benchmark) results into one report:
   # per-suite tables, the expected models that were not staged on the runner,
