@@ -293,10 +293,17 @@ struct QLinearConvToHip : public RewritePattern {
                                            index(pads[axis] + pads[axis + 2]));
       Value span =
           arith::SubIOp::create(rewriter, loc, padded, index(effective));
+      // A kernel larger than the padded input (span < 0) has no output window.
+      // Signed division truncates toward zero and would count one for
+      // span in (-stride, 0), so that case is sized 0 and the runtime's
+      // geometry check rejects it, as the static path does.
       Value strided =
           arith::DivSIOp::create(rewriter, loc, span, index(strides[axis]));
+      Value windows = arith::AddIOp::create(rewriter, loc, strided, index(1));
+      Value fits = arith::CmpIOp::create(
+          rewriter, loc, arith::CmpIPredicate::sge, span, index(0));
       dynSizes.push_back(
-          arith::AddIOp::create(rewriter, loc, strided, index(1)));
+          arith::SelectOp::create(rewriter, loc, fits, windows, index(0)));
     }
     Value init = tensor::EmptyOp::create(rewriter, loc, resultType.getShape(),
                                          resultType.getElementType(), dynSizes);

@@ -143,6 +143,9 @@ module {
   // CHECK-LABEL: func.func @qlinear_conv_dynamic_spatial
   // CHECK: tensor.dim
   // CHECK: arith.divsi
+  // A span below zero (kernel larger than the padded input) is sized 0.
+  // CHECK: arith.cmpi sge
+  // CHECK: arith.select
   // CHECK: tensor.empty(
   // CHECK: hip.qlinear_conv
   // CHECK-SAME: strides = [2, 2]
