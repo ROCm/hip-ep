@@ -201,6 +201,9 @@ void dumpModuleText(mlir::ModuleOp module, llvm::StringRef label,
 // HIPDNN_EP_WINOGRAD unset: on for gfx1151; 0 / off: off; anything else: on
 // wherever the kernels exist.
 bool winogradRequested(llvm::StringRef arch) {
+  // Compare the processor only: ROCK_ARCH may carry target features
+  // (gfx1151:xnack-).
+  arch = arch.split(':').first;
   if (!mlir::hip::winogradKernelSupportsArch(arch))
     return false;
   if (hip_get_env("HIPDNN_EP_WINOGRAD").empty())
