@@ -85,12 +85,13 @@
 #define HIPDNN_WMMA_FRAG_ELEMS (HIPDNN_WMMA_GFX12 ? 8 : 16)
 
 /* Wave32 VGPRs per SIMD on the arch this device pass compiles for: 1536 on
- * gfx1100, gfx1101 and gfx1151, 1024 on the other gfx11 parts, on gfx1170, and
- * on gfx11-generic, which must fit its smallest member. amdgpu_waves_per_eu(N)
- * is a budget of HIPDNN_VGPRS_PER_SIMD / N registers, so a register tile sized
- * for one file can spill on the other. Unlisted archs get 1024, the smaller
- * budget. */
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1151__)
+ * gfx1100, gfx1101, gfx1151, gfx1200 and gfx1201, 1024 on the other gfx11
+ * parts, on gfx1170, and on gfx11-generic, which must fit its smallest member.
+ * amdgpu_waves_per_eu(N) is a budget of HIPDNN_VGPRS_PER_SIMD / N registers,
+ * so a register tile sized for one file can spill on the other. Unlisted archs
+ * get 1024, the smaller budget. */
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1151__) ||    \
+    defined(__gfx1200__) || defined(__gfx1201__)
 #  define HIPDNN_VGPRS_PER_SIMD 1536
 #else
 #  define HIPDNN_VGPRS_PER_SIMD 1024
