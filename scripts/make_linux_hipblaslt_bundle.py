@@ -33,7 +33,10 @@ RUNTIME = [
     ("librocroller.so.1.*", "librocroller.so.1"),
     ("liborigami.so.1.*", "liborigami.so.1"),
     ("libroctx64.so.4.*", "libroctx64.so.4"),
-    ("rocm_sysdeps/lib/librocm_sysdeps_z.so.1.*", "rocm_sysdeps/lib/librocm_sysdeps_z.so.1"),
+    (
+        "rocm_sysdeps/lib/librocm_sysdeps_z.so.1.*",
+        "rocm_sysdeps/lib/librocm_sysdeps_z.so.1",
+    ),
 ]
 
 # Provided by the host (or the build runner's ROCm), not by this bundle.
@@ -76,39 +79,59 @@ def copy_tensile(dists, arch, dest):
         shutil.rmtree(target)
     shutil.copytree(source, target)
     size = sum(p.stat().st_size for p in target.rglob("*") if p.is_file())
-    print(f"  packaged hipBLASLt Tensile data: hipblaslt/library/{arch} "
-          f"({size / 2**20:.1f} MiB) <- {source}")
+    print(
+        f"  packaged hipBLASLt Tensile data: hipblaslt/library/{arch} "
+        f"({size / 2**20:.1f} MiB) <- {source}"
+    )
 
 
 def check_closure(dest):
     env = dict(os.environ)
     env["LD_LIBRARY_PATH"] = os.pathsep.join(
-        [str(dest), str(dest / "rocm_sysdeps" / "lib")])
+        [str(dest), str(dest / "rocm_sysdeps" / "lib")]
+    )
     missing = set()
     for name in ("libhipblaslt.so.1", "libhipblaslt.so"):
-        out = subprocess.run(["ldd", str(dest / name)], env=env,
-                             capture_output=True, text=True, check=False).stdout
+        out = subprocess.run(
+            ["ldd", str(dest / name)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout
         for line in out.splitlines():
             if "not found" in line:
                 missing.add(line.split("=>")[0].strip())
     unexpected = missing - HOST_PROVIDED
     if unexpected:
-        fail(f"unresolved dependencies of libhipblaslt: {', '.join(sorted(unexpected))}")
+        fail(
+            f"unresolved dependencies of libhipblaslt: {', '.join(sorted(unexpected))}"
+        )
     if missing:
         print(f"  host provides: {', '.join(sorted(missing))}")
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__,
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--dist", action="append", required=True, type=Path,
-                        help="extracted TheRock ROCm SDK distribution; the first one "
-                             "supplies the runtime libraries (repeatable)")
-    parser.add_argument("--arch", action="append", required=True,
-                        help="device ISA whose Tensile data to bundle, e.g. gfx1150 "
-                             "(repeatable)")
-    parser.add_argument("--dest", required=True, type=Path,
-                        help="install/lib of the hip-ep package")
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument(
+        "--dist",
+        action="append",
+        required=True,
+        type=Path,
+        help="extracted TheRock ROCm SDK distribution; the first one "
+        "supplies the runtime libraries (repeatable)",
+    )
+    parser.add_argument(
+        "--arch",
+        action="append",
+        required=True,
+        help="device ISA whose Tensile data to bundle, e.g. gfx1150 (repeatable)",
+    )
+    parser.add_argument(
+        "--dest", required=True, type=Path, help="install/lib of the hip-ep package"
+    )
     args = parser.parse_args()
 
     dists = [d.resolve() for d in args.dist]
