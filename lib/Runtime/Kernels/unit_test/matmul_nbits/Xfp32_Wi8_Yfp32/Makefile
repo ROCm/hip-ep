@@ -99,7 +99,9 @@ FLATBUFFERS_INC ?=
 
 # ---- Build settings ----
 
-KERNEL_FLAGS := -O2 -std=c++17 -x hip -ffp-contract=fast
+# Match the MatMulNBits source options in the production CMake build.
+KERNEL_FLAGS := -O2 -std=c++17 -x hip -ffp-contract=fast \
+    -mllvm -structurizecfg-skip-uniform-regions=false
 CXXFLAGS     := -O3 -std=c++17 -Wno-c23-extensions
 INCLUDES     := -I$(INCLUDE_DIR)
 
