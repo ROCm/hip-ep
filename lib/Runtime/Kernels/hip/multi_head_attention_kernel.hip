@@ -560,10 +560,6 @@ extern "C" int hip_mha_flash_prefill(void *stream, const void *Q,
   case 256: return MHA_LAUNCH(256);
 #undef MHA_LAUNCH
   default:
-    // Every column past d loads as zero and is not stored, so a padded head
-    // dim without its own instantiation runs on the widest one.
-    if (d_pad <= 256)
-      return launch_mha_prefill<256>(s, q, k, v, o, B, N, sq, skv, d, max_seq, scale);
     fprintf(stderr, "[hip_mha_flash_prefill] unsupported head dim d=%d (d_pad=%d)\n",
             d, d_pad);
     return -1;
@@ -960,11 +956,11 @@ int mhaFlashBsnd(void *stream, const void *Q, const void *K, const void *V,
             kvBnsd ? "_kv" : "", Q, K, V, O, B, N, sq, skv, d);
     return -1;
   }
-  // Past d = 160 the tile does not fit a wave's 256 VGPRs; those heads keep
-  // the transposing path. The online softmax needs scale > 0, and
-  // !(scale > 0) declines a NaN scale too.
-  if (skv <= 0 || d % 8 != 0 || d > 160 || !(scale > 0.f) || !aligned16(Q) ||
-      !aligned16(K) || !aligned16(V) || !aligned16(O))
+  // The online softmax needs scale > 0, and !(scale > 0) declines a NaN scale
+  // too.
+  if (skv <= 0 || !hip_mha_flash_prefill_bsnd_supports_head_dim(d) ||
+      !(scale > 0.f) || !aligned16(Q) || !aligned16(K) || !aligned16(V) ||
+      !aligned16(O))
     return 1;
   hipStream_t s = reinterpret_cast<hipStream_t>(stream);
   const _Float16 *q = reinterpret_cast<const _Float16 *>(Q);
@@ -999,8 +995,8 @@ int mhaFlashBsnd(void *stream, const void *Q, const void *K, const void *V,
 // Q [B,sq,N,d], K/V [B,skv,N,d], O [B,sq,N,d]; fp16. Returns 0 on success or
 // when the output is empty (B, N, sq or d <= 0), -1 on a null pointer or a
 // launch failure, and 1 without launching when skv, d, the scale or the
-// alignment is outside what the kernel takes (the caller then transposes K/V
-// for hip_mha_flash_prefill).
+// alignment is outside what the kernel takes (the caller then runs
+// hip_mha_flash_prefill or the decomposed path).
 extern "C" int hip_mha_flash_prefill_bsnd(void *stream, const void *Q,
                                           const void *K, const void *V, void *O,
                                           int B, int N, int sq, int skv, int d,
