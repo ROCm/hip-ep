@@ -1204,15 +1204,15 @@ static int64_t maxUlps(const Bytes& a, const Bytes& b, size_t elem) {
   return worst;
 }
 
-// hip_matmul_nbits_quant_act_i8 of an fp16 device row: the bytes a copy must
+// hip_matmul_nbits_quant_act_i8 of fp16 device rows: the bytes a copy must
 // match, int8 values followed by the per-group float scales.
-static Bytes quantRef(const void* row, int64_t K, int64_t gs) {
-  void* q = alloc(K);
-  void* s = alloc(K / gs * sizeof(float));
+static Bytes quantRef(const void* row, int64_t K, int64_t gs, int64_t rows = 1) {
+  void* q = alloc(rows * K);
+  void* s = alloc(rows * K / gs * sizeof(float));
   HIP_CHECK(static_cast<hipError_t>(
-      hip_matmul_nbits_quant_act_i8(nullptr, row, 1, K, gs, q, s)));
-  Bytes out = download(q, K);
-  const Bytes sb = download(s, K / gs * sizeof(float));
+      hip_matmul_nbits_quant_act_i8(nullptr, row, rows, K, gs, q, s)));
+  Bytes out = download(q, rows * K);
+  const Bytes sb = download(s, rows * K / gs * sizeof(float));
   out.insert(out.end(), sb.begin(), sb.end());
   HIP_CHECK(hipFree(q));
   HIP_CHECK(hipFree(s));
@@ -1228,71 +1228,168 @@ static Bytes copyBytes(const void* q, const void* s, int64_t K) {
 // norm sizes: the row kernel's 256- and 512-thread forms, its widest row
 // (8192), and the two-pass kernel past it. Input byte offsets: 0 keeps those,
 // 4 forces the packed two-pass body, 2 the scalar norm plus the standalone
-// quantizer.
+// quantizer. Rows: a decode row and the rows of a verify call.
 static void skipRmsNorm() {
   unsigned seed = 9100;
-  for (int64_t n : {1024, 2560, 8192, 12288})
-    for (int off : {0, 4, 2})
-      for (int bias : {0, 1})
-        for (int sum : {0, 1}) {
-          const auto in = randHalf(n + 2, ++seed, -2.f, 2.f);
-          const auto skip = randHalf(n, ++seed, -2.f, 2.f);
-          const auto gamma = randHalf(n, ++seed, 0.5f, 1.5f);
-          const auto b = randHalf(n, ++seed, -0.5f, 0.5f);
-          void* dIn = upload(in);
-          void* dSkip = upload(skip);
-          void* dG = upload(gamma);
-          void* dB = upload(b);
-          const size_t bytes = n * sizeof(__half);
-          void *outRef = alloc(bytes), *outQ = alloc(bytes);
-          void *sumRef = alloc(bytes), *sumQ = alloc(bytes);
-          void *q = alloc(n), *s = alloc(n / 32 * sizeof(float));
-          const void* x = static_cast<char*>(dIn) + off;
-          const int rc0 = hip_skip_rms_norm(nullptr, x, dSkip, dG, bias ? dB : nullptr,
-                                            outRef, sum ? sumRef : nullptr, 1, n,
-                                            1e-6f, HIP_DTYPE_FLOAT16);
-          const int rc1 = hip_skip_rms_norm_quant(nullptr, x, dSkip, dG,
-                                                  bias ? dB : nullptr, outQ,
-                                                  sum ? sumQ : nullptr, 1, n, 1e-6f, q, s);
-          const bool pass = rc0 == 0 && rc1 == 0 &&
-                            download(outRef, bytes) == download(outQ, bytes) &&
-                            (!sum || download(sumRef, bytes) == download(sumQ, bytes)) &&
-                            copyBytes(q, s, n) == quantRef(outQ, n, 32);
-          char what[128];
-          std::snprintf(what, sizeof(what),
-                        "skip_rms_norm_quant N=%lld off=%d bias=%d sum=%d rc=%d/%d",
-                        (long long)n, off, bias, sum, rc0, rc1);
-          verdict(pass, what);
-          for (void* p : {dIn, dSkip, dG, dB, outRef, outQ, sumRef, sumQ, q, s})
-            HIP_CHECK(hipFree(p));
-        }
+  for (int64_t rows : {1, 3})
+    for (int64_t n : {1024, 2560, 8192, 12288})
+      for (int off : {0, 4, 2})
+        for (int bias : {0, 1})
+          for (int sum : {0, 1}) {
+            const int64_t total = rows * n;
+            const auto in = randHalf(total + 2, ++seed, -2.f, 2.f);
+            const auto skip = randHalf(total, ++seed, -2.f, 2.f);
+            const auto gamma = randHalf(n, ++seed, 0.5f, 1.5f);
+            const auto b = randHalf(n, ++seed, -0.5f, 0.5f);
+            void* dIn = upload(in);
+            void* dSkip = upload(skip);
+            void* dG = upload(gamma);
+            void* dB = upload(b);
+            const size_t bytes = total * sizeof(__half);
+            void *outRef = alloc(bytes), *outQ = alloc(bytes);
+            void *sumRef = alloc(bytes), *sumQ = alloc(bytes);
+            void *q = alloc(total), *s = alloc(total / 32 * sizeof(float));
+            const void* x = static_cast<char*>(dIn) + off;
+            const int rc0 = hip_skip_rms_norm(nullptr, x, dSkip, dG, bias ? dB : nullptr,
+                                              outRef, sum ? sumRef : nullptr, rows, n,
+                                              1e-6f, HIP_DTYPE_FLOAT16);
+            const int rc1 = hip_skip_rms_norm_quant(nullptr, x, dSkip, dG,
+                                                    bias ? dB : nullptr, outQ,
+                                                    sum ? sumQ : nullptr, rows, n, 1e-6f,
+                                                    q, s);
+            const bool pass = rc0 == 0 && rc1 == 0 &&
+                              download(outRef, bytes) == download(outQ, bytes) &&
+                              (!sum || download(sumRef, bytes) == download(sumQ, bytes)) &&
+                              copyBytes(q, s, total) == quantRef(outQ, n, 32, rows);
+            char what[128];
+            std::snprintf(what, sizeof(what),
+                          "skip_rms_norm_quant rows=%lld N=%lld off=%d bias=%d sum=%d rc=%d/%d",
+                          (long long)rows, (long long)n, off, bias, sum, rc0, rc1);
+            verdict(pass, what);
+            for (void* p : {dIn, dSkip, dG, dB, outRef, outQ, sumRef, sumQ, q, s})
+              HIP_CHECK(hipFree(p));
+          }
 }
 
 static void preMix() {
   constexpr int64_t B = 4;
   unsigned seed = 9300;
-  for (int64_t H : {1024, 2560})
-    for (int fg : {0, 1})
-      for (int sig : {0, 1}) {
-        void* dS = upload(randHalf(B * H, ++seed, -2.f, 2.f));
-        void* dG = upload(randHalf(fg ? B * H : B, ++seed, -2.f, 2.f));
-        const size_t bytes = H * sizeof(__half);
-        void *outRef = alloc(bytes), *outQ = alloc(bytes);
-        void *q = alloc(H), *s = alloc(H / 32 * sizeof(float));
-        const int rc0 = hip_hyper_connection_pre_mix(nullptr, dS, dG, outRef, 1, B, H, fg,
-                                                     sig, 0.25f, HIP_DTYPE_FLOAT16);
-        const int rc1 = hip_hyper_connection_pre_mix_quant(nullptr, dS, dG, outQ, 1, B, H,
-                                                           fg, sig, 0.25f, q, s);
-        const bool pass = rc0 == 0 && rc1 == 0 &&
-                          download(outRef, bytes) == download(outQ, bytes) &&
-                          copyBytes(q, s, H) == quantRef(outQ, H, 32);
-        char what[128];
-        std::snprintf(what, sizeof(what),
-                      "hc_pre_mix_quant H=%lld feature_gate=%d sigmoid=%d rc=%d/%d",
-                      (long long)H, fg, sig, rc0, rc1);
-        verdict(pass, what);
-        for (void* p : {dS, dG, outRef, outQ, q, s}) HIP_CHECK(hipFree(p));
-      }
+  for (int64_t rows : {1, 3})
+    for (int64_t H : {1024, 2560})
+      for (int fg : {0, 1})
+        for (int sig : {0, 1}) {
+          void* dS = upload(randHalf(rows * B * H, ++seed, -2.f, 2.f));
+          void* dG = upload(randHalf(rows * (fg ? B * H : B), ++seed, -2.f, 2.f));
+          const int64_t total = rows * H;
+          const size_t bytes = total * sizeof(__half);
+          void *outRef = alloc(bytes), *outQ = alloc(bytes);
+          void *q = alloc(total), *s = alloc(total / 32 * sizeof(float));
+          const int rc0 = hip_hyper_connection_pre_mix(nullptr, dS, dG, outRef, rows, B, H,
+                                                       fg, sig, 0.25f, HIP_DTYPE_FLOAT16);
+          const int rc1 = hip_hyper_connection_pre_mix_quant(nullptr, dS, dG, outQ, rows, B,
+                                                             H, fg, sig, 0.25f, q, s);
+          const bool pass = rc0 == 0 && rc1 == 0 &&
+                            download(outRef, bytes) == download(outQ, bytes) &&
+                            copyBytes(q, s, total) == quantRef(outQ, H, 32, rows);
+          char what[128];
+          std::snprintf(what, sizeof(what),
+                        "hc_pre_mix_quant rows=%lld H=%lld feature_gate=%d sigmoid=%d rc=%d/%d",
+                        (long long)rows, (long long)H, fg, sig, rc0, rc1);
+          verdict(pass, what);
+          for (void* p : {dS, dG, outRef, outQ, q, s}) HIP_CHECK(hipFree(p));
+        }
+}
+
+// hip_hyper_connection_up_pre_mix at 1..4 rows against hip_swish,
+// hip_matmul_nbits_m1_smallk and hip_hyper_connection_pre_mix(_quant) run in
+// turn on each row: output and quantized copy byte for byte. K 32 and 512 are
+// the ends of the served range, 512 with 4 branches the largest block, and K
+// 32 with 4 branches a block with fewer threads than GEMV columns.
+static void upPreMix() {
+  struct Shape { int64_t K, B, H, bs; };
+  const Shape shapes[] = {{320, 4, 2560, 32}, {32, 4, 64, 32}, {512, 4, 96, 32},
+                          {320, 2, 64, 64}, {256, 3, 64, 128}};
+  unsigned seed = 9500;
+  for (int64_t rows : {1, 2, 3, 4})
+    for (const Shape& sh : shapes)
+      for (double siluScale : {1.0, 2.0})
+        for (int bias : {0, 1})
+          for (int sig : {0, 1})
+            for (int quant : {0, 1}) {
+              const int64_t K = sh.K, B = sh.B, H = sh.H, N = B * H;
+              const int64_t kb = K / sh.bs;
+              std::mt19937 rng(++seed);
+              std::vector<uint8_t> w(N * K / 2);
+              for (auto& v : w) v = static_cast<uint8_t>(rng());
+              void* dX = upload(randHalf(rows * K, ++seed, -3.f, 3.f));
+              void* dW = upload(w);
+              void* dSc = upload(randHalf(N * kb, ++seed, -0.05f, 0.05f));
+              void* dBias = upload(randHalf(N, ++seed, -1.f, 1.f));
+              void* dS = upload(randHalf(rows * N, ++seed, -2.f, 2.f));
+              void* silu = alloc(K * sizeof(__half));
+              void* gate = alloc(N * sizeof(__half));
+              const size_t bytes = rows * H * sizeof(__half);
+              void *outRef = alloc(bytes), *outF = alloc(bytes);
+              void *qRef = alloc(rows * H), *sRef = alloc(rows * H / 32 * sizeof(float));
+              void *qF = alloc(rows * H), *sF = alloc(rows * H / 32 * sizeof(float));
+              const void* b = bias ? dBias : nullptr;
+              int rc0 = 0;
+              for (int64_t r = 0; r < rows && rc0 == 0; ++r) {
+                const char* x = static_cast<const char*>(dX) + r * K * sizeof(__half);
+                const char* st = static_cast<const char*>(dS) + r * N * sizeof(__half);
+                char* o = static_cast<char*>(outRef) + r * H * sizeof(__half);
+                rc0 = hip_swish(nullptr, x, silu, K, HIP_DTYPE_FLOAT16, 1.0, siluScale);
+                if (rc0 == 0)
+                  rc0 = hip_matmul_nbits_m1_smallk(nullptr, silu, dW, dSc, nullptr, b, gate,
+                                                   N, K, sh.bs);
+                if (rc0 == 0)
+                  rc0 = quant ? hip_hyper_connection_pre_mix_quant(
+                                    nullptr, st, gate, o, 1, B, H, 1, sig, 0.5f,
+                                    static_cast<char*>(qRef) + r * H,
+                                    static_cast<char*>(sRef) + r * H / 32 * sizeof(float))
+                              : hip_hyper_connection_pre_mix(nullptr, st, gate, o, 1, B, H,
+                                                             1, sig, 0.5f,
+                                                             HIP_DTYPE_FLOAT16);
+              }
+              const int rc1 = hip_hyper_connection_up_pre_mix(
+                  nullptr, dX, dW, dSc, b, dS, outF, quant ? qF : nullptr,
+                  quant ? sF : nullptr, rows, K, B, H, sh.bs, 1.0, siluScale, sig, 0.5f);
+              const bool pass =
+                  rc0 == 0 && rc1 == 0 && download(outRef, bytes) == download(outF, bytes) &&
+                  (!quant || copyBytes(qRef, sRef, rows * H) == copyBytes(qF, sF, rows * H));
+              char what[160];
+              std::snprintf(what, sizeof(what),
+                            "hc_up_pre_mix rows=%lld K=%lld B=%lld H=%lld bs=%lld scale=%.0f "
+                            "bias=%d sigmoid=%d quant=%d rc=%d/%d",
+                            (long long)rows, (long long)K, (long long)B, (long long)H,
+                            (long long)sh.bs, siluScale, bias, sig, quant, rc0, rc1);
+              verdict(pass, what);
+              for (void* p : {dX, dW, dSc, dBias, dS, silu, gate, outRef, outF, qRef, sRef,
+                              qF, sF})
+                HIP_CHECK(hipFree(p));
+            }
+  // Shapes the kernel declines. K 96 with block_size 64 pads each column's
+  // packed row past K / 2 bytes.
+  struct Bad { int64_t rows, K, B, H, bs; };
+  const Bad bad[] = {{1, 48, 4, 64, 32},  {1, 544, 1, 64, 32}, {1, 512, 5, 64, 32},
+                     {1, 320, 4, 48, 32}, {1, 320, 4, 64, 16}, {0, 320, 4, 64, 32},
+                     {5, 320, 4, 64, 32}, {1, 96, 4, 64, 64}};
+  void* dummy = reinterpret_cast<void*>(16);
+  for (const Bad& sh : bad) {
+    const int rc = hip_hyper_connection_up_pre_mix(nullptr, dummy, dummy, dummy, nullptr,
+                                                   dummy, dummy, nullptr, nullptr, sh.rows,
+                                                   sh.K, sh.B, sh.H, sh.bs, 1.0, 1.0, 1, 0.5f);
+    char what[128];
+    std::snprintf(what, sizeof(what),
+                  "hc_up_pre_mix refuses rows=%lld K=%lld B=%lld H=%lld bs=%lld",
+                  (long long)sh.rows, (long long)sh.K, (long long)sh.B, (long long)sh.H,
+                  (long long)sh.bs);
+    verdict(rc == hipErrorInvalidValue, what);
+  }
+  const int rc_smallk =
+      hip_matmul_nbits_m1_smallk(nullptr, dummy, dummy, dummy, nullptr, nullptr, dummy, 64, 96, 64);
+  verdict(rc_smallk == hipErrorInvalidValue || rc_smallk == hipErrorNotSupported,
+          "m1_smallk refuses K=96 bs=64");
 }
 
 struct PostMixInputs {
@@ -1323,35 +1420,36 @@ static PostMixInputs postMixInputs(int64_t rows, int64_t B, int64_t H, bool fp32
 static void postMixNormQuant() {
   constexpr int64_t B = 4;
   unsigned seed = 9500;
-  for (int64_t H : {1000, 1024, 2560, 4096, 5120})
-    for (int mix : {0, 1})
-      for (int fg : {0, 1})
-        for (int act : {0, 1}) {
-          PostMixInputs in = postMixInputs(1, B, H, false, mix, fg, seed += 8);
-          const int64_t K = B * H;
-          const size_t bytes = K * sizeof(__half);
-          void *resRef = alloc(bytes), *resQ = alloc(bytes);
-          void *normRef = alloc(bytes), *normQ = alloc(bytes);
-          void *q = alloc(K), *s = alloc(K / 32 * sizeof(float));
-          const int rc0 = hip_hyper_connection_post_mix_norm(
-              nullptr, in.streams, in.block, in.gate, in.mix, in.scale, resRef, normRef,
-              1, B, H, fg, act, 1e-6f, HIP_DTYPE_FLOAT16);
-          const int rc1 = hip_hyper_connection_post_mix_norm_quant(
-              nullptr, in.streams, in.block, in.gate, in.mix, in.scale, resQ, normQ, 1, B,
-              H, fg, act, 1e-6f, q, s);
-          const bool pass = rc0 == 0 && rc1 == 0 &&
-                            download(resRef, bytes) == download(resQ, bytes) &&
-                            download(normRef, bytes) == download(normQ, bytes) &&
-                            copyBytes(q, s, K) == quantRef(normQ, K, 32);
-          char what[160];
-          std::snprintf(what, sizeof(what),
-                        "hc_post_mix_norm_quant H=%lld stream_mix=%d feature_gate=%d "
-                        "gate_act=%d rc=%d/%d",
-                        (long long)H, mix, fg, act, rc0, rc1);
-          verdict(pass, what);
-          for (void* p : {resRef, resQ, normRef, normQ, q, s}) HIP_CHECK(hipFree(p));
-          in.free();
-        }
+  for (int64_t rows : {1, 3})
+    for (int64_t H : {1000, 1024, 2560, 4096, 5120})
+      for (int mix : {0, 1})
+        for (int fg : {0, 1})
+          for (int act : {0, 1}) {
+            PostMixInputs in = postMixInputs(rows, B, H, false, mix, fg, seed += 8);
+            const int64_t K = B * H;
+            const size_t bytes = rows * K * sizeof(__half);
+            void *resRef = alloc(bytes), *resQ = alloc(bytes);
+            void *normRef = alloc(bytes), *normQ = alloc(bytes);
+            void *q = alloc(rows * K), *s = alloc(rows * K / 32 * sizeof(float));
+            const int rc0 = hip_hyper_connection_post_mix_norm(
+                nullptr, in.streams, in.block, in.gate, in.mix, in.scale, resRef, normRef,
+                rows, B, H, fg, act, 1e-6f, HIP_DTYPE_FLOAT16);
+            const int rc1 = hip_hyper_connection_post_mix_norm_quant(
+                nullptr, in.streams, in.block, in.gate, in.mix, in.scale, resQ, normQ, rows,
+                B, H, fg, act, 1e-6f, q, s);
+            const bool pass = rc0 == 0 && rc1 == 0 &&
+                              download(resRef, bytes) == download(resQ, bytes) &&
+                              download(normRef, bytes) == download(normQ, bytes) &&
+                              copyBytes(q, s, rows * K) == quantRef(normQ, K, 32, rows);
+            char what[160];
+            std::snprintf(what, sizeof(what),
+                          "hc_post_mix_norm_quant rows=%lld H=%lld stream_mix=%d "
+                          "feature_gate=%d gate_act=%d rc=%d/%d",
+                          (long long)rows, (long long)H, mix, fg, act, rc0, rc1);
+            verdict(pass, what);
+            for (void* p : {resRef, resQ, normRef, normQ, q, s}) HIP_CHECK(hipFree(p));
+            in.free();
+          }
 }
 
 // The two post-mix norm kernels reduce the sum of squares in different orders.
@@ -1743,10 +1841,31 @@ static void dp4aGroupRows() {
             HIP_CHECK(hipMemset(O[s], 0xFF, static_cast<size_t>(max_m) * segs[s].N * sizeof(__half)));
           const int rc = hip_matmul_nbits_dp4a_group_rows(nullptr, dA, M, nseg, B, S,
                                                           zero ? Z : nullptr, O, N, sh.K, gs,
-                                                          q, sc);
+                                                          HIP_MATMUL_GROUP_EPI_CONCAT,
+                                                          /*quantize_a=*/1, q, sc);
           std::vector<Bytes> got(nseg);
           for (int s = 0; s < nseg; ++s)
             got[s] = download(O[s], static_cast<size_t>(M) * segs[s].N * sizeof(__half));
+          // A producer's copy (32-element groups): the rows quantized on their
+          // own, then read without quantizing again.
+          int rc_copy = 0;
+          bool copy_same = true;
+          if (gs == 32) {
+            void* q2 = alloc(static_cast<size_t>(M) * sh.K);
+            void* s2 = alloc(static_cast<size_t>(M) * sh.K / 32 * sizeof(float));
+            rc_copy = hip_matmul_nbits_quant_act_i8(nullptr, dA, M, sh.K, 32, q2, s2);
+            for (int s = 0; s < nseg; ++s)
+              HIP_CHECK(hipMemset(O[s], 0xFF, static_cast<size_t>(max_m) * segs[s].N * sizeof(__half)));
+            if (rc_copy == 0)
+              rc_copy = hip_matmul_nbits_dp4a_group_rows(nullptr, nullptr, M, nseg, B, S,
+                                                         zero ? Z : nullptr, O, N, sh.K, gs,
+                                                         HIP_MATMUL_GROUP_EPI_CONCAT, /*quantize_a=*/0, q2, s2);
+            for (int s = 0; s < nseg; ++s)
+              copy_same = copy_same &&
+                          got[s] == download(O[s], static_cast<size_t>(M) * segs[s].N * sizeof(__half));
+            HIP_CHECK(hipFree(q2));
+            HIP_CHECK(hipFree(s2));
+          }
           int errors = 0, rc_single = 0;
           bool same = true;
           double ssd = 0.0, ssr = 0.0;
@@ -1770,11 +1889,13 @@ static void dp4aGroupRows() {
           const double rel_l2 = ssr > 0.0 ? std::sqrt(ssd / ssr) : std::sqrt(ssd);
           char what[192];
           std::snprintf(what, sizeof(what),
-                        "dp4a_group_rows M=%d N=%s K=%d gs=%d zp=%d rc=%d/%d relL2=%.3e "
-                        "per-segment %s",
-                        M, widths.c_str(), sh.K, gs, zero, rc, rc_single, rel_l2,
-                        same ? "equal" : lookup ? "DIFFERS" : "differs (tuned config)");
-          verdict(rc == 0 && rc_single == 0 && errors == 0 && rel_l2 < 2e-2 && (same || !lookup),
+                        "dp4a_group_rows M=%d N=%s K=%d gs=%d zp=%d rc=%d/%d/%d relL2=%.3e "
+                        "per-segment %s copy %s",
+                        M, widths.c_str(), sh.K, gs, zero, rc, rc_single, rc_copy, rel_l2,
+                        same ? "equal" : lookup ? "DIFFERS" : "differs (tuned config)",
+                        gs != 32 ? "n/a" : copy_same ? "equal" : "DIFFERS");
+          verdict(rc == 0 && rc_single == 0 && rc_copy == 0 && copy_same && errors == 0 &&
+                      rel_l2 < 2e-2 && (same || !lookup),
                   what);
         }
         for (int s = 0; s < nseg; ++s) {
@@ -1803,8 +1924,9 @@ static void dp4aGroupRows() {
     for (const auto& c : bad) {
       const int64_t N[2] = {640, 640};
       const int rc = hip_matmul_nbits_dp4a_group_rows(nullptr, nullptr, c.M, c.nseg, B, B,
-                                                      nullptr, O, N, c.K, c.gs, nullptr,
-                                                      nullptr);
+                                                      nullptr, O, N, c.K, c.gs,
+                                                      HIP_MATMUL_GROUP_EPI_CONCAT,
+                                                      /*quantize_a=*/1, nullptr, nullptr);
       const bool takes = hip_matmul_nbits_dp4a_group_rows_supported(c.M, c.K, c.gs) != 0;
       char what[160];
       std::snprintf(what, sizeof(what), "dp4a_group_rows refuses %s rc=%d supported=%d", c.why,
@@ -1816,15 +1938,147 @@ static void dp4aGroupRows() {
   }
 }
 
+// hip_matmul_nbits_dp4a_group_rows with the SiLU epilogue (gate, up) at 2..8
+// rows: every tile_m with rows that fill it and rows that do not, every block
+// size (128 threads at 2..4 rows from K = 4096), group sizes 32 and 128, with
+// and without zero points. Checked against silu(gate) * up of the CPU
+// reference, and in lookup mode against the per-segment path it replaces
+// (hip_matmul_nbits_dp4a on each weight, then hip_matmul_nbits_silu_mul) byte
+// for byte, also when it reads a producer's int8 copy instead of quantizing.
+static void dp4aGroupRowsSilu() {
+  struct Shape { int K, N; std::vector<int> M; };
+  const Shape shapes[] = {{2560, 7680, {2, 3, 4}}, {2048, 512, {2, 5, 8}}, {4096, 136, {3, 4, 7}}};
+  const char* mode_env = std::getenv("HIPDNN_MATMUL_AUTOTUNE_MODE");
+  const bool lookup = !mode_env || std::strcmp(mode_env, "lookup") == 0;
+  auto silu = [](float g, float u) {
+    const float s = __half2float(__float2half(1.0f / (1.0f + std::exp(-g))));
+    return __half2float(__float2half(__half2float(__float2half(g * s)) * u));
+  };
+  unsigned seed = 13000;
+  for (const auto& sh : shapes)
+    for (int gs : {32, 128})
+      for (bool zero : {false, true}) {
+        const int max_m = *std::max_element(sh.M.begin(), sh.M.end());
+        const size_t on = static_cast<size_t>(max_m) * sh.N;
+        const auto A = randHalf(static_cast<size_t>(max_m) * sh.K, ++seed, -0.5f, 0.5f);
+        Segment segs[2] = {makeSegment(sh.N, sh.K, gs, zero, ++seed, A),
+                           makeSegment(sh.N, sh.K, gs, zero, ++seed, A)};
+        // ref and its tolerance: the GEMV tolerance of the concat test on each
+        // projection, carried through silu(g) * u to first order.
+        std::vector<std::vector<float>> ref(max_m), tol(max_m);
+        for (int m = 0; m < max_m; ++m) {
+          const __half* a = A.data() + static_cast<size_t>(m) * sh.K;
+          const auto g = segmentRef(segs[0], sh.K, gs, a), u = segmentRef(segs[1], sh.K, gs, a);
+          for (int n = 0; n < sh.N; ++n) {
+            const float gv = __half2float(__float2half(g[n])), uv = __half2float(__float2half(u[n]));
+            const float sig = 1.0f / (1.0f + std::exp(-gv));
+            const float dsilu = std::fabs(sig * (1.0f + gv * (1.0f - sig)));
+            const float dg = std::fabs(gv) * 0.05f + 0.1f, du = std::fabs(uv) * 0.05f + 0.1f;
+            ref[m].push_back(silu(gv, uv));
+            tol[m].push_back(dsilu * std::fabs(uv) * dg + std::fabs(gv * sig) * du + dg * du +
+                             std::fabs(ref[m].back()) * 0.01f + 1e-3f);
+          }
+        }
+        void* dA = upload(A);
+        const void* B[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {upload(segs[0].B), upload(segs[1].B)};
+        const void* S[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {upload(segs[0].scales), upload(segs[1].scales)};
+        const void* Z[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {zero ? upload(segs[0].zp) : nullptr,
+                                                        zero ? upload(segs[1].zp) : nullptr};
+        const int64_t N[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {sh.N, sh.N};
+        void* out = alloc(on * sizeof(__half));
+        void* gate = alloc(on * sizeof(__half));
+        void* up = alloc(on * sizeof(__half));
+        void* q = alloc(static_cast<size_t>(max_m) * sh.K);
+        void* sc = alloc(static_cast<size_t>(max_m) * sh.K / gs * sizeof(float));
+        for (int M : sh.M) {
+          const size_t bytes = static_cast<size_t>(M) * sh.N * sizeof(__half);
+          void* O[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {out, nullptr};
+          HIP_CHECK(hipMemset(out, 0xFF, on * sizeof(__half)));
+          const int rc = hip_matmul_nbits_dp4a_group_rows(nullptr, dA, M, 2, B, S, zero ? Z : nullptr, O,
+                                                          N, sh.K, gs, HIP_MATMUL_GROUP_EPI_SILU_MUL,
+                                                          /*quantize_a=*/1, q, sc);
+          const Bytes got = download(out, bytes);
+          // The path it replaces.
+          int rc_split = hip_matmul_nbits_dp4a(nullptr, dA, B[0], S[0], Z[0], nullptr, gate, M, sh.N,
+                                               sh.K, gs, q, sc);
+          rc_split |= hip_matmul_nbits_dp4a(nullptr, dA, B[1], S[1], Z[1], nullptr, up, M, sh.N, sh.K,
+                                            gs, q, sc);
+          rc_split |= hip_matmul_nbits_silu_mul(nullptr, gate, up, gate, static_cast<int64_t>(M) * sh.N);
+          const bool same = got == download(gate, bytes);
+          // A producer's copy (32-element groups), read without quantizing again.
+          int rc_copy = 0;
+          bool copy_same = true;
+          if (gs == 32) {
+            rc_copy = hip_matmul_nbits_quant_act_i8(nullptr, dA, M, sh.K, 32, q, sc);
+            HIP_CHECK(hipMemset(out, 0xFF, on * sizeof(__half)));
+            if (rc_copy == 0)
+              rc_copy = hip_matmul_nbits_dp4a_group_rows(nullptr, nullptr, M, 2, B, S, zero ? Z : nullptr,
+                                                         O, N, sh.K, gs, HIP_MATMUL_GROUP_EPI_SILU_MUL,
+                                                         /*quantize_a=*/0, q, sc);
+            copy_same = got == download(out, bytes);
+          }
+          int errors = 0;
+          double ssd = 0.0, ssr = 0.0;
+          for (int m = 0; m < M; ++m)
+            for (int n = 0; n < sh.N; ++n) {
+              __half h;
+              std::memcpy(&h, &got[2 * (static_cast<size_t>(m) * sh.N + n)], 2);
+              const float g = __half2float(h), r = ref[m][n], d = std::fabs(g - r);
+              if (!(d <= tol[m][n]) && errors++ == 0)
+                std::printf("    first mismatch row %d [%d]: got %g ref %g tol %g\n", m, n, g, r,
+                            tol[m][n]);
+              ssd += double(d) * d;
+              ssr += double(r) * r;
+            }
+          const double rel_l2 = ssr > 0.0 ? std::sqrt(ssd / ssr) : std::sqrt(ssd);
+          char what[192];
+          std::snprintf(what, sizeof(what),
+                        "dp4a_group_rows silu M=%d N=%d K=%d gs=%d zp=%d rc=%d/%d/%d relL2=%.3e "
+                        "split path %s copy %s",
+                        M, sh.N, sh.K, gs, zero, rc, rc_split, rc_copy, rel_l2,
+                        same ? "equal" : lookup ? "DIFFERS" : "differs (tuned config)",
+                        gs != 32 ? "n/a" : copy_same ? "equal" : "DIFFERS");
+          verdict(rc == 0 && rc_split == 0 && rc_copy == 0 && copy_same && errors == 0 &&
+                      rel_l2 < 2e-2 && (same || !lookup),
+                  what);
+        }
+        for (int s = 0; s < 2; ++s) {
+          HIP_CHECK(hipFree(const_cast<void*>(B[s])));
+          HIP_CHECK(hipFree(const_cast<void*>(S[s])));
+          if (Z[s]) HIP_CHECK(hipFree(const_cast<void*>(Z[s])));
+        }
+        for (void* p : {dA, out, gate, up, q, sc}) HIP_CHECK(hipFree(p));
+      }
+
+  // Groups the SiLU epilogue does not take are refused.
+  {
+    const void* B[3] = {};
+    void* O[3] = {};
+    struct Bad { const char* why; int nseg; int64_t N0, N1; };
+    const Bad bad[] = {{"unequal N", 2, 640, 512}, {"3 segments", 3, 640, 640}, {"1 segment", 1, 640, 640}};
+    for (const auto& c : bad) {
+      const int64_t N[3] = {c.N0, c.N1, c.N1};
+      const int rc = hip_matmul_nbits_dp4a_group_rows(nullptr, nullptr, 3, c.nseg, B, B, nullptr, O, N, 1024,
+                                                      32, HIP_MATMUL_GROUP_EPI_SILU_MUL,
+                                                      /*quantize_a=*/1, nullptr, nullptr);
+      char what[128];
+      std::snprintf(what, sizeof(what), "dp4a_group_rows silu refuses %s rc=%d", c.why, rc);
+      verdict(rc == hipErrorInvalidValue, what);
+    }
+  }
+}
+
 static int run() {
   cases_run = cases_failed = 0;
   skipRmsNorm();
   preMix();
+  upPreMix();
   postMixNormQuant();
   postMixNormRowCounts();
   siluMul();
   dp4aGroup();
   dp4aGroupRows();
+  dp4aGroupRowsSilu();
   std::printf("\nGrouped dp4a and activation copies: %d cases, %d failed\n", cases_run,
               cases_failed);
   return cases_failed == 0 ? 0 : 1;
