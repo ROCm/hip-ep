@@ -384,6 +384,16 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
       pool.pushFront(s);
     }
   }
+  if (!c->resident) {
+    // Unconditional: decode through the slot cache is much slower than with
+    // resident experts, and nothing else tells the user which one ran.
+    fprintf(stderr,
+            "[QMoE offload] warning: expert tables need %zu bytes but %lld "
+            "bytes are available; serving %lld experts from %lld slots in "
+            "%lld pools\n",
+            resident_bytes, (long long)std::max<int64_t>(budget, 0),
+            (long long)all, (long long)total, (long long)n_pools);
+  }
 
   state->qmoe_expert_cache = c;
   state->qmoe_expert_cache_destroy = destroyCache;
