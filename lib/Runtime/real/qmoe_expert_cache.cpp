@@ -481,9 +481,8 @@ int loadMmap(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
   }
   return 0;
 }
-int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
-            int64_t num_tokens, int64_t k, const void *pools_out[6]) {
-  auto *ctx = static_cast<PrepareCtx *>(ctx_ptr);
+int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
+                 int64_t num_tokens, int64_t k, const void *pools_out[6]) {
   RuntimeState *state = ctx->state;
   Cache *c = ctx->cache;
   const int64_t node = ctx->node;
@@ -492,6 +491,7 @@ int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
   const int64_t routes = num_tokens * k;
   const size_t idx_bytes = static_cast<size_t>(routes) * sizeof(int32_t);
 
+  c->misses.clear();
   if (growPinned(reinterpret_cast<void **>(&c->host_idx), &c->host_idx_cap,
                  idx_bytes) != 0 ||
       hipMemcpyAsync(c->host_idx, d_expert_indices, idx_bytes,
@@ -502,7 +502,6 @@ int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
   }
 
   const uint64_t call = ++c->call;
-  c->misses.clear();
   const int64_t E = c->num_experts;
   for (int64_t r = 0; r < routes; ++r) {
     const int32_t e = c->host_idx[r];
@@ -550,6 +549,26 @@ int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
     pools_out[j] = pool.seg[j];
   }
   return 0;
+}
+
+// A failed prepare can leave its misses owning slots whose rows were never
+// written, so they are released and the cache stops serving.
+int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
+            int64_t num_tokens, int64_t k, const void *pools_out[6]) {
+  auto *ctx = static_cast<PrepareCtx *>(ctx_ptr);
+  const int rc = prepareSlots(ctx, d_expert_indices, d_order_ids, num_tokens, k,
+                              pools_out);
+  if (rc != 0) {
+    Cache *c = ctx->cache;
+    Pool &pool = c->pools[c->node_pool[ctx->node]];
+    for (const auto &[slot, expert] : c->misses) {
+      c->key_slot[ctx->node * c->num_experts + expert] = -1;
+      pool.owner[slot] = -1;
+    }
+    c->misses.clear();
+    ctx->state->qmoe_expert_cache_failed = true;
+  }
+  return rc;
 }
 
 } // namespace
