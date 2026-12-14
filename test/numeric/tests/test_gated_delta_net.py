@@ -459,3 +459,51 @@ def test_gated_delta_net_packed_gates(model_runner, Hq, Hv, dk, dv, B, L):
     out_tol, state_tol = _tolerances(np.float16)
     compare_outputs(actual[:1], expected[:1], atol=out_tol[0], rtol=out_tol[1])
     compare_outputs(actual[1:], expected[1:], atol=state_tol[0], rtol=state_tol[1])
+
+
+def _with_packed_gates(model, Hv, T):
+    """The same model fed decay and beta from Cast<f32>(Split(gates)) of an
+    f16 [T, 2*Hv] input instead of as f32 inputs."""
+    graph = model.graph
+    inputs = [i for i in graph.input if i.name not in ("decay", "beta")]
+    at = [i.name for i in inputs].index("initial_state")
+    inputs.insert(at, helper.make_tensor_value_info("gates", TP.FLOAT16, [T, 2 * Hv]))
+    del graph.input[:]
+    graph.input.extend(inputs)
+    for node in reversed(_packed_gate_nodes()):
+        graph.node.insert(0, node)
+    graph.initializer.append(helper.make_tensor("gsplit", TP.INT64, [2], [Hv, Hv]))
+    return model
+
+
+@pytest.mark.parametrize(
+    "seq_lens", [(130, 7), (5, 1, 0, 9)], ids=["chunked", "recurrent"]
+)
+def test_gated_delta_net_packed_gates_cu_seqlens(model_runner, seq_lens):
+    """Packed gates on a ragged batch: the mean length picks the chunked
+    kernel (which needs the gates unpacked to f32) or the recurrent one."""
+    Hq, Hv, dk, dv = 16, 32, 128, 128
+    total, B = sum(seq_lens), len(seq_lens)
+    rng = np.random.default_rng(1357 + total)
+
+    def u(*shape):
+        return rng.uniform(-1, 1, shape).astype(np.float32)
+
+    query = u(total, 2 * Hq * dk + Hv * dv).astype(np.float16)
+    cu = np.concatenate([[0], np.cumsum(seq_lens)]).astype(np.int32)
+    gates = np.concatenate(
+        [-0.05 * (u(total, Hv) + 1.2), u(total, Hv)], axis=-1
+    ).astype(np.float16)
+    initial_state = (0.05 * u(B, Hv, dv, dk)).astype(np.float32)
+    a_log = (0.1 * u(Hv)).astype(np.float32)
+    dt_bias = (0.1 * u(Hv)).astype(np.float32)
+
+    args = (Hq, Hv, dk, dv, seq_lens, TP.FLOAT16, a_log, dt_bias)
+    model = _with_packed_gates(_make_ragged_gdn_model(*args), Hv, total)
+    reference = _with_packed_gates(_make_ragged_reference_model(*args), Hv, total)
+    actual, expected = model_runner.run_sample(
+        model, [query, cu, gates, initial_state], reference_model=reference
+    )
+    out_tol, state_tol = _tolerances(np.float16)
+    compare_outputs(actual[:1], expected[:1], atol=out_tol[0], rtol=out_tol[1])
+    compare_outputs(actual[1:], expected[1:], atol=state_tol[0], rtol=state_tol[1])
