@@ -4163,6 +4163,91 @@ void LinearAttentionOp::getEffects(
   emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
 }
 
+LogicalResult LinearAttentionOp::verify() {
+  auto stateWindow = static_cast<int64_t>(getStateWindow());
+  if (stateWindow < 0) {
+    return emitOpError("state_window must be nonnegative, got ") << stateWindow;
+  }
+  auto qNumHeads = static_cast<int64_t>(getQNumHeads());
+  auto kvNumHeads = static_cast<int64_t>(getKvNumHeads());
+  if (qNumHeads < 1 || kvNumHeads < 1) {
+    return emitOpError("q_num_heads and kv_num_heads must be positive");
+  }
+
+  // The runtime derives B and d_k from the query, H_kv from kv_num_heads and
+  // d_v from present_state, then accesses [W,] B, H_kv, d_k, d_v state
+  // elements without bounds information. Every static state extent must
+  // therefore match those values.
+  int64_t batch = ShapedType::kDynamic;
+  int64_t headDimK = ShapedType::kDynamic;
+  auto queryType = cast<ShapedType>(getQuery().getType());
+  if (queryType.hasRank() && queryType.getRank() == 3) {
+    batch = queryType.getDimSize(0);
+    int64_t queryHidden = queryType.getDimSize(2);
+    if (!ShapedType::isDynamic(queryHidden)) {
+      if (queryHidden % qNumHeads != 0) {
+        return emitOpError("query hidden size ")
+               << queryHidden << " must be divisible by q_num_heads "
+               << qNumHeads;
+      }
+      headDimK = queryHidden / qNumHeads;
+    }
+  }
+
+  int64_t expectedRank = stateWindow > 0 ? 5 : 4;
+  int64_t batchDim = stateWindow > 0 ? 1 : 0;
+  auto presentType = cast<ShapedType>(getPresentState().getType());
+  SmallVector<std::pair<StringRef, ShapedType>, 2> states = {
+      {"present_state", presentType}};
+  if (getPastState()) {
+    states.push_back(
+        {"past_state", cast<ShapedType>(getPastState().getType())});
+  }
+  for (const auto &entry : states) {
+    StringRef name = entry.first;
+    ShapedType type = entry.second;
+    if (!type.hasRank()) {
+      continue;
+    }
+    if (type.getRank() != expectedRank) {
+      return emitOpError() << name << " must be rank " << expectedRank
+                           << " for state_window " << stateWindow
+                           << ", got rank " << type.getRank();
+    }
+    SmallVector<std::tuple<int64_t, int64_t, StringRef>, 4> expectedDims;
+    if (stateWindow > 0) {
+      expectedDims.push_back({0, stateWindow, "state_window"});
+    }
+    expectedDims.push_back({batchDim, batch, "the query batch"});
+    expectedDims.push_back({batchDim + 1, kvNumHeads, "kv_num_heads"});
+    expectedDims.push_back({batchDim + 2, headDimK, "the query head size"});
+    for (const auto &[dim, expected, what] : expectedDims) {
+      if (ShapedType::isDynamic(expected) || type.isDynamicDim(dim) ||
+          type.getDimSize(dim) == expected) {
+        continue;
+      }
+      return emitOpError() << name << " dim " << dim << " must match " << what
+                           << " " << expected << ", got "
+                           << type.getDimSize(dim);
+    }
+  }
+
+  if (getPastState()) {
+    auto pastType = cast<ShapedType>(getPastState().getType());
+    int64_t valueDim = expectedRank - 1;
+    if (pastType.hasRank() && presentType.hasRank() &&
+        !pastType.isDynamicDim(valueDim) &&
+        !presentType.isDynamicDim(valueDim) &&
+        pastType.getDimSize(valueDim) != presentType.getDimSize(valueDim)) {
+      return emitOpError("past_state dim ")
+             << valueDim << " must match present_state dim " << valueDim << " "
+             << presentType.getDimSize(valueDim) << ", got "
+             << pastType.getDimSize(valueDim);
+    }
+  }
+  return success();
+}
+
 //===----------------------------------------------------------------------===//
 // GatedDeltaNetOp: ins(qkv, decay, beta, initial_state, a_log, dt_bias)
 //                  [cu(cumulative_sequence_length)] outs(output, final_state)
