@@ -33,14 +33,13 @@ be larger than the largest DFlash verification block.
 Use the runtime sources pinned by the DFlash README:
 
 - ONNX Runtime v1.31.0;
-- OGA v0.19.0 plus immutable PR2875 commit
-  `6c48e5af6f2010b0c8f0783d08102e6aa5018cd9`, applied on top of the tag as
-  documented in the README (not checked out directly);
+- OGA v0.20.0 (`68745efd083d0cb03b94e7c3f175a918abf428f6`), with no upstream
+  PR patches;
 - current HIP EP `main` at the eventual published provider reconciliation SHA,
   recorded as `HIP_EP_STATE_WINDOW_REF`; and
-- only `oga-v0.19-crop-python-binding.patch`,
-  `oga-v0.19-amdgpu-batched-state-slot-copy.patch`, and
-  `oga-v0.19-amdgpu-dynamic-embedding-output.patch`.
+- only `oga-v0.20-crop-python-binding.patch`,
+  `oga-v0.20-amdgpu-batched-state-slot-copy.patch`, and
+  `oga-v0.20-amdgpu-dynamic-embedding-output.patch`.
 
 Do not use the former November state-window branch, moving PR `.diff` files, or
 the superseded snapshot patch. Follow current HIP EP `build.py` conventions:

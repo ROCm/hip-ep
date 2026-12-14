@@ -1,5 +1,5 @@
 diff --git a/src/models/io/embeddings.cpp b/src/models/io/embeddings.cpp
-index 57efce8..6839d2f 100644
+index 57efce84..6839d2f1 100644
 --- a/src/models/io/embeddings.cpp
 +++ b/src/models/io/embeddings.cpp
 @@ -137,14 +137,16 @@ void Embeddings::ReuseEmbeddingsBuffer(const Embeddings& other) {

@@ -148,43 +148,29 @@ If you passed `--therock_dist`, set `ROCM_ROOT` to that directory instead.
 
 ### 3. Build the pinned OGA source
 
-Build OGA v0.19.0 and apply the single immutable PR2875 commit
-`6c48e5af6f2010b0c8f0783d08102e6aa5018cd9` on top, matching current HIP EP
-CI. Do not check out the PR head directly: it is based on post-0.19 `main` and
-produces an unrelated `0.20.0-dev` runtime.
+Build OGA v0.20.0, the version current HIP EP CI uses, without any upstream PR
+patches:
 
 ```bash
-export OGA_PR2875_REF=6c48e5af6f2010b0c8f0783d08102e6aa5018cd9
-git clone --branch v0.19.0 \
+git clone --branch v0.20.0 \
   https://github.com/microsoft/onnxruntime-genai.git \
   "$RUNTIME_ROOT/onnxruntime-genai"
 cd "$RUNTIME_ROOT/onnxruntime-genai"
-test "$(git rev-parse HEAD)" = d01b2441a72d4e3223415b9b08474c6e65fbc028
-
-# Fetch the immutable PR commit and materialize its one-commit patch. This
-# avoids the moving pull/2875.diff URL while retaining the v0.19 source tree.
-git fetch --depth 2 origin "pull/2875/head"
-test "$(git rev-parse FETCH_HEAD)" = "$OGA_PR2875_REF"
-git show --format= --binary "$OGA_PR2875_REF" -- \
-  ':(exclude)test/*' ':(exclude).github/*' \
-  > "$RUNTIME_ROOT/oga-pr2875-pinned.diff"
-git apply --whitespace=nowarn --3way \
-  "$RUNTIME_ROOT/oga-pr2875-pinned.diff"
+test "$(git rev-parse HEAD)" = 68745efd083d0cb03b94e7c3f175a918abf428f6
 git submodule update --init --recursive
 ```
 
-Apply only the three reconciled patches. Core crop, multimodal forwarding,
-recurrent-window, snapshot, and rewind support are already present at the
-pinned OGA commit:
+Apply only the three DFlash patches. Core crop, multimodal forwarding,
+recurrent-window, snapshot, and rewind support are already present in v0.20.0:
 
 ```bash
 cd "$RUNTIME_ROOT/onnxruntime-genai"
 git apply --whitespace=nowarn \
-  "$HIP_EP_REPO_ROOT/tools/dflash-hipep/patches/oga-v0.19-crop-python-binding.patch"
+  "$HIP_EP_REPO_ROOT/tools/dflash-hipep/patches/oga-v0.20-crop-python-binding.patch"
 git apply --whitespace=nowarn \
-  "$HIP_EP_REPO_ROOT/tools/dflash-hipep/patches/oga-v0.19-amdgpu-batched-state-slot-copy.patch"
+  "$HIP_EP_REPO_ROOT/tools/dflash-hipep/patches/oga-v0.20-amdgpu-batched-state-slot-copy.patch"
 git apply --whitespace=nowarn \
-  "$HIP_EP_REPO_ROOT/tools/dflash-hipep/patches/oga-v0.19-amdgpu-dynamic-embedding-output.patch"
+  "$HIP_EP_REPO_ROOT/tools/dflash-hipep/patches/oga-v0.20-amdgpu-dynamic-embedding-output.patch"
 
 mkdir -p "$RUNTIME_ROOT/oga-ort-home/include" "$RUNTIME_ROOT/oga-ort-home/lib"
 cp -r "$RUNTIME_ROOT/ort-install/include/onnxruntime/." \

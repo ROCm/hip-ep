@@ -1,5 +1,5 @@
 diff --git a/src/ep/amdgpu/interface.cpp b/src/ep/amdgpu/interface.cpp
-index 6388377..f77b974 100644
+index 3a2acdae..7eac2fae 100644
 --- a/src/ep/amdgpu/interface.cpp
 +++ b/src/ep/amdgpu/interface.cpp
 @@ -17,7 +17,20 @@
@@ -123,7 +123,7 @@ index 6388377..f77b974 100644
  struct GpuMemory final : DeviceBuffer {
    GpuMemory(size_t size, Ort::Allocator* allocator, const OrtMemoryInfo* memory_info)
        : owned_{true}, ort_allocator_{allocator}, ort_memory_info_{memory_info} {
-@@ -207,6 +313,7 @@ struct InterfaceImpl : DeviceInterface {
+@@ -220,6 +326,7 @@ struct InterfaceImpl : DeviceInterface {
      ort_memory_info_ = nullptr;
      ort_pinned_allocator_ = nullptr;
      device_id_ = 0;
@@ -131,7 +131,7 @@ index 6388377..f77b974 100644
    }
  
    // Forward the caller's provider options to the trivial init session created by
-@@ -302,6 +409,28 @@ struct InterfaceImpl : DeviceInterface {
+@@ -315,6 +422,28 @@ struct InterfaceImpl : DeviceInterface {
      return GetKvCacheQuantizationBits(session_options, to_string(GetType()));
    }
  
@@ -160,7 +160,7 @@ index 6388377..f77b974 100644
    void Synchronize() override {}
  
   private:
-@@ -310,6 +439,7 @@ struct InterfaceImpl : DeviceInterface {
+@@ -323,6 +452,7 @@ struct InterfaceImpl : DeviceInterface {
    // Host-accessible allocator, set by InitDeviceAllocators when the EP advertises one.
    Ort::Allocator* ort_pinned_allocator_{};
    int device_id_{};
@@ -169,10 +169,10 @@ index 6388377..f77b974 100644
  
  // Inputs-only interface: allocations come from the host-accessible allocator, everything else
 diff --git a/src/ep/cuda/interface.cpp b/src/ep/cuda/interface.cpp
-index 7b1bcd5..853fbaf 100644
+index 0cd33716..02da17c7 100644
 --- a/src/ep/cuda/interface.cpp
 +++ b/src/ep/cuda/interface.cpp
-@@ -906,7 +906,8 @@ struct CudaInterfaceImplBase : DeviceInterface {
+@@ -947,7 +947,8 @@ struct CudaInterfaceImplBase : DeviceInterface {
      return true;
    }
  
@@ -183,7 +183,7 @@ index 7b1bcd5..853fbaf 100644
      return true;
    }
 diff --git a/src/models/io/recurrent_state.cpp b/src/models/io/recurrent_state.cpp
-index f04a330..1e6ff23 100644
+index f04a3303..1e6ff231 100644
 --- a/src/models/io/recurrent_state.cpp
 +++ b/src/models/io/recurrent_state.cpp
 @@ -342,8 +342,9 @@ bool RecurrentState::TryBatchedSlotPromote(size_t slot) {
@@ -199,20 +199,20 @@ index f04a330..1e6ff23 100644
  
  void RecurrentState::Update() {
 diff --git a/src/smartptrs.h b/src/smartptrs.h
-index 2760409..dc35eda 100644
+index 227c2193..6477ea3b 100644
 --- a/src/smartptrs.h
 +++ b/src/smartptrs.h
-@@ -234,7 +234,8 @@ struct StateUpdateReplayDesc {
- // that boundary (Search, BatchedSampler, BatchedSamplerState, GeneratorParams, or Config).
- // Dynamically loaded add-ons must report this exact version before the host can safely call through
- // the C++ interface.
--inline constexpr uint32_t kDeviceInterfaceVersion = 17;
-+// Version 18: DeviceInterface::CopyStateSlots gained the host descriptor mirror required by HIP EP device API v1.
-+inline constexpr uint32_t kDeviceInterfaceVersion = 18;
+@@ -249,7 +249,8 @@ struct StateUpdateReplayDesc {
+ // Version 20: Config gained memory budget/headroom settings; DeviceInterface gained sampler startup-byte sizing.
+ // Version 21: Config::Engine::DynamicBatching gained host/device media budgets, changing Config's layout.
+ // Version 22: Config's decoder/drafter layouts gained GGUF initializer mappings.
+-inline constexpr uint32_t kDeviceInterfaceVersion = 22;
++// Version 23: DeviceInterface::CopyStateSlots gained the host descriptor mirror required by HIP EP device API v1.
++inline constexpr uint32_t kDeviceInterfaceVersion = 23;
  
  struct DeviceInterface {
    virtual ~DeviceInterface() {}
-@@ -332,13 +333,13 @@ struct DeviceInterface {
+@@ -348,13 +349,13 @@ struct DeviceInterface {
    virtual bool ArgMaxDevice(const void* /*logits*/, ONNXTensorElementDataType /*logits_type*/, int /*num_rows*/,
                              int /*vocab_size*/, DeviceSpan<int32_t> /*out_tokens*/) { return false; }
    // Promote one window slot to another for every descriptor in `descs_device` (device memory,

@@ -1,5 +1,5 @@
 diff --git a/src/ort_genai.h b/src/ort_genai.h
-index 6c56d0c0..4d7a06c0 100644
+index 42ddb8f6..6000b767 100644
 --- a/src/ort_genai.h
 +++ b/src/ort_genai.h
 @@ -670,6 +670,10 @@ struct OgaGenerator : OgaAbstract {
@@ -14,7 +14,7 @@ index 6c56d0c0..4d7a06c0 100644
      OgaCheckResult(OgaGenerator_SnapshotState(this));
    }
 diff --git a/src/ort_genai_c.cpp b/src/ort_genai_c.cpp
-index 388ef6e0..dab7511e 100644
+index a1aa21f0..a8eab143 100644
 --- a/src/ort_genai_c.cpp
 +++ b/src/ort_genai_c.cpp
 @@ -845,6 +845,14 @@ OgaResult* OGA_API_CALL OgaGenerator_RewindTo(OgaGenerator* generator, size_t ne
@@ -33,10 +33,10 @@ index 388ef6e0..dab7511e 100644
    OGA_TRY
    generator->SnapshotState();
 diff --git a/src/ort_genai_c.h b/src/ort_genai_c.h
-index 79226947..ce1b7244 100644
+index 367c1c53..d778e879 100644
 --- a/src/ort_genai_c.h
 +++ b/src/ort_genai_c.h
-@@ -808,6 +808,17 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_SetRuntimeOption(OgaGenerator* g
+@@ -810,6 +810,17 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_SetRuntimeOption(OgaGenerator* g
   */
  OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_RewindTo(OgaGenerator* generator, size_t new_length);
  
@@ -55,7 +55,7 @@ index 79226947..ce1b7244 100644
   * \brief Snapshots the generator's recurrent state (conv/linear-attention state) so a later
   *        OgaGenerator_RewindTo can roll it back. Used for speculative decoding (e.g. MTP) on
 diff --git a/src/python/python.cpp b/src/python/python.cpp
-index 0db46dfd..e7451a45 100644
+index 2ff32575..8e823096 100644
 --- a/src/python/python.cpp
 +++ b/src/python/python.cpp
 @@ -431,6 +431,10 @@ struct PyGenerator {
