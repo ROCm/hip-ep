@@ -215,6 +215,7 @@ unit_test/
   cast/Xany_Yany_bf16/
   div/Xbf16_Wbf16_Ybf16/
   group_norm/X{fp16,bf16,fp32,fp64}_W<same>_Y<same>/
+  conv/Xfp16_Wfp16_Yfp16/
 ```
 
 `unit_test/` holds one directory per op and nothing else besides the files
@@ -546,6 +547,10 @@ the fp8 scale granularity `_tensor` / `_row` / `_block`; its `config` is always
 `fixed:elementwise` and its `time_ms` 0.
 group_norm writes `N2_C40_HW1000_G8` (batch, channels, spatial, groups); its
 `config` is `fixed:<dtype>:<layout>:<workspace>:<inputs>:silu<0|1>`.
+conv writes `N2_Ci128_Co128_H8_W8_k3_s1_p1_g1` (batch, input and output
+channels, height, width, kernel, stride, pad, group) with `_nobias` and
+`_misaligned` when set; its `config` is `fixed:<pick>`, the kernel `hip_conv`
+reports it ran (`fixed:window3x3`).
 
 `time_ms` is the **mean per-launch** time of that case's timed launches (the
 leaf's fixed count of launches between two HIP events), not a total, and it is
