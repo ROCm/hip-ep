@@ -436,8 +436,16 @@ int hipdnn_ep_state_ensure_la_scratch(RuntimeState *state, size_t needed_size);
 // shrunk, freed in hipdnn_ep_state_cleanup, shared by all attention layers
 // because the stream is serialised.
 void *hipdnn_ep_state_get_paged_attention_scratch(RuntimeState *state);
+void *hipdnn_ep_state_get_paged_attention_info_host(RuntimeState *state);
+void *hipdnn_ep_state_get_paged_attention_info_device(RuntimeState *state);
 int hipdnn_ep_state_ensure_paged_attention_scratch(RuntimeState *state,
                                                    size_t needed_size);
+
+// Per-session gate buffer for wrap_matmul_nbits_hc_pre_mix's unfused path
+// (same never-shrink policy as la_scratch, freed in hipdnn_ep_state_cleanup).
+void *hipdnn_ep_state_get_hc_gate_scratch(RuntimeState *state);
+int hipdnn_ep_state_ensure_hc_gate_scratch(RuntimeState *state,
+                                           size_t needed_size);
 
 // Per-op state slots (see docs/design/op-state-slots-design.md). The generated
 // @hipdnn_ep_op_states_init_fn (built by --generate-op-state-init) calls
@@ -517,6 +525,9 @@ void hipdnn_ep_runtime_flush_op_profile(RuntimeState *state);
 // is safe to call unconditionally.
 void hipdnn_ep_runtime_add_cpu_profile(RuntimeState *state, const char *name,
                                        double cpu_start_us, double cpu_ms);
+
+// No-op unless HIPDNN_EP_DEBUG=1; does not allocate.
+void hipdnn_ep_log_device_memory(RuntimeState *state);
 
 // Initialize memory pool in runtime state
 // Called by generated inference_init after creating RuntimeState
@@ -781,18 +792,6 @@ int wrap_concat(RuntimeState *state, void *dst_ptr, int64_t num_inputs,
                 void *const *src_ptrs, const int64_t *src_widths, int64_t outer,
                 int64_t elem_bytes);
 
-/// Copies device memory to host memory on the state's stream. Backs
-/// hipsr.copy_d2h.
-///
-/// Does not wait for the copy to finish, so the host can read `dst_ptr` only
-/// after the stream is synchronized.
-///
-/// Return codes:
-///   0 = success
-///   -1 = invalid argument, or the copy could not be started
-int wrap_copy_d2h(RuntimeState *state, void *dst_ptr, const void *src_ptr,
-                  int64_t size_bytes);
-
 // Forward convolution via the custom HIP kernel (hip_conv). Arbitrary stride,
 // dilation, group and asymmetric padding over 1D / 2D / 3D spatial ranks, with
 // the per-channel bias fused into the accumulator instead of costing a second
@@ -1016,6 +1015,20 @@ int wrap_group_query_attention_v5(
     int64_t past_key_width, int64_t past_value_width, int64_t present_key_width,
     int64_t present_value_width, int32_t fp16_tensors);
 
+// hip.gqa_cached: causal fp16 attention of query [B, seq_len_q,
+// num_heads * key_dim] over BNSH key [B, kv_num_heads, kv_rows, key_dim] and
+// value [B, kv_num_heads, kv_rows, value_dim] into output [B, seq_len_q,
+// num_heads * value_dim]. kv_seqlen (nullable, int64 [B]) is the number of
+// valid rows; without it all kv_rows rows are valid. The op-state slot holds
+// a GqaState, the descriptor cache of the decomposed path. shape_mismatch is
+// nonzero when a runtime dim of key, value, output or kv_seqlen disagrees
+// with the geometry above; the call then fails.
+int wrap_gqa_cached(RuntimeState *state, int op_state_slot, void *query,
+                    void *key, void *value, void *kv_seqlen, void *output,
+                    int64_t num_heads, int64_t kv_num_heads, float scale,
+                    int64_t batch, int64_t seq_len_q, int64_t kv_rows,
+                    int64_t key_dim, int64_t value_dim, int64_t shape_mismatch);
+
 int wrap_group_query_attention_ring_f16(
     RuntimeState *state, int op_state_slot,
     // Inputs 1-7 (core GQA)
@@ -1061,6 +1074,9 @@ int wrap_group_query_attention_ring_f16(
 //   seq_len_kv      = key.shape[1] when key is provided else 0
 //                     (self-attention: == seq_len_q at runtime)
 //   v_hidden        = value.shape[2] when value is provided else 0
+//   row_ids_len / col_ids_len = lengths of the optional i64 id mask (query q
+//                     keeps key k only when row_ids[q] == col_ids[k]; a length
+//                     of 1 broadcasts); 0 with null ids when there is no mask
 int wrap_multi_head_attention(
     RuntimeState *state,
     int op_state_slot, // per-instance op-state slot (GEMM descriptor cache)
@@ -1068,16 +1084,19 @@ int wrap_multi_head_attention(
     void *query, void *key, void *value, void *bias, void *key_padding_mask,
     void *attention_bias, void *past_key, void *past_value,
     void *past_sequence_length, void *cache_indirection,
+    // Optional id mask (both nullptr or both set)
+    void *row_ids, void *col_ids,
     // Outputs 1-4 (last 3 may be nullptr)
     void *output, void *present_key, void *present_value, void *qk,
     // Attributes (4)
     int64_t num_heads, float mask_filter_value, float scale,
     int64_t unidirectional,
-    // Shape info (8: batch, seq_q, seq_kv, query_hidden, v_hidden, head_size,
-    //              query_rank, element_size_bytes)
+    // Shape info (10: batch, seq_q, seq_kv, query_hidden, v_hidden, head_size,
+    //              query_rank, element_size_bytes, row_ids_len, col_ids_len)
     int64_t batch_size, int64_t seq_len_q, int64_t seq_len_kv,
     int64_t query_hidden, int64_t v_hidden, int64_t head_size,
-    int64_t query_rank, int64_t element_size_bytes);
+    int64_t query_rank, int64_t element_size_bytes, int64_t row_ids_len,
+    int64_t col_ids_len);
 
 // PagedAttention (com.microsoft), fp16 only. The caches are updated in
 // key_cache_out / value_cache_out. An output that is the input buffer is
@@ -1827,6 +1846,21 @@ int wrap_matmul_nbits(
     int64_t zp_elem_size,    // zero_points element size: 1=uint8 packed, 2=fp16
     int64_t scale_elem_size); // scales element size in bytes: 2=fp16, 4=fp32
 
+// MatMulNBits (no zero points / g_idx / bias) whose [rows, branches * hidden]
+// output is the sigmoid feature gate of a HyperConnectionPreMix, fused:
+//   output[r, h] = reduction_scale *
+//                  sum_c streams[r, c, h] * sigmoid((A @ dequant(B)^T)[r,
+//                  c*H+h])
+// A: [rows, K], streams: [rows, branches * hidden], output: [rows, hidden].
+// Prefill-sized int4 fp16 calls run one WMMA kernel; everything else runs
+// wrap_matmul_nbits into a session scratch, then the pre_mix kernel.
+int wrap_matmul_nbits_hc_pre_mix(
+    RuntimeState *state, int op_state_slot, const void *A, const void *B,
+    const void *scales, const void *streams, void *output, int64_t rows,
+    int64_t N, int64_t K, int64_t bits, int64_t block_size, int64_t elem_size,
+    int64_t scale_elem_size, int64_t branches, int64_t hidden,
+    float reduction_scale, void *a_quant, void *a_scale);
+
 // Bitsandbytes FP4/NF4 weight dequant. Writes row-major [N, K] f32.
 // quant_type 0 is FP4 and 1 is NF4. Even indices read the high nibble.
 int wrap_dequant_bnb4(RuntimeState *state, void *packed, void *absmax,
@@ -2243,6 +2277,14 @@ int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
     const float *route_weights, float *output, int64_t token_count,
     int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
     int64_t format_id);
+
+// A strided read made dense (hip_custom_kernels.h, hip_strided_gather):
+// output [n0, n1, n2, n3], element i of it source element
+// offset + sum(i_d * s_d).
+int wrap_strided_gather(RuntimeState *state, const void *source, void *output,
+                        int64_t element_bytes, int64_t n0, int64_t n1,
+                        int64_t n2, int64_t n3, int64_t offset, int64_t s0,
+                        int64_t s1, int64_t s2, int64_t s3);
 
 // query and output [B, S, H, D] f32; caches [B, C, G, D] f16; mask
 // [1|B, 1, S, C] f16. written_rows (nullable) holds written_row_count i64

@@ -408,6 +408,8 @@ struct MatMulNBitsGroupReadsNormQuant final
                  : nullptr;
     if (auto pre = mlir::dyn_cast<mlir::hip::HyperConnectionPreMixOp>(op))
       return pre.getQuantOutputs().empty() && idx == 0 ? op : nullptr;
+    if (auto fused = mlir::dyn_cast<mlir::hip::MatMulNBitsHcPreMixOp>(op))
+      return fused.getQuantOutputs().empty() && idx == 0 ? op : nullptr;
     if (auto post = mlir::dyn_cast<mlir::hip::HyperConnectionPostMixNormOp>(op))
       return post.getQuantOutputs().empty() && post.getFlattened() == 1 &&
                      idx == 1
@@ -438,6 +440,14 @@ struct MatMulNBitsGroupReadsNormQuant final
           pre.getPreMix(), pre.getOutput(), quant, pre.getBranchesAttr(),
           pre.getHiddenAttr(), pre.getFlattenedAttr(), pre.getGateLayoutAttr(),
           pre.getReductionScaleAttr(), pre.getGateSigmoidAttr(), block);
+    if (auto fused = mlir::dyn_cast<mlir::hip::MatMulNBitsHcPreMixOp>(producer))
+      return mlir::hip::MatMulNBitsHcPreMixOp::create(
+          rewriter, loc, resultTypes, fused.getHandle(), fused.getA(),
+          fused.getB(), fused.getScales(), fused.getStreams(),
+          fused.getOutput(), quant, fused.getKAttr(), fused.getNAttr(),
+          fused.getBitsAttr(), fused.getBlockSizeAttr(),
+          fused.getScaleElemSizeAttr(), fused.getBranchesAttr(),
+          fused.getHiddenAttr(), fused.getReductionScaleAttr(), block);
     auto post = mlir::cast<mlir::hip::HyperConnectionPostMixNormOp>(producer);
     return mlir::hip::HyperConnectionPostMixNormOp::create(
         rewriter, loc, resultTypes, post.getCtx(), post.getStreams(),
