@@ -520,4 +520,37 @@ module {
     %qm = hip.mod(%ctx) ins(%q, %d1 : tensor<4x1xf32>, tensor<f32>) outs(%e3 : tensor<4x1xf32>) {fmod = 1 : i64} : tensor<4x1xf32>
     return %pm, %qm : tensor<4x1xf32>, tensor<4x1xf32>
   }
+
+  // A matmul with a bias operand is not a sibling: the merge would drop the
+  // bias. The same pair without a bias merges.
+  // CHECK-LABEL: func.func @biased_matmuls_not_merged
+  // CHECK-COUNT-2: hip.matmul
+  // CHECK-NOT:     tensor.extract_slice
+  func.func @biased_matmuls_not_merged(%ctx: !hip.context, %x: tensor<4x2xf32>)
+      -> (tensor<4x1xf32>, tensor<4x1xf32>) {
+    %w0 = hip.constant {value = dense<[[1.0], [2.0]]> : tensor<2x1xf32>} : tensor<2x1xf32>
+    %w1 = hip.constant {value = dense<[[3.0], [4.0]]> : tensor<2x1xf32>} : tensor<2x1xf32>
+    %b0 = hip.constant {value = dense<[5.0]> : tensor<1xf32>} : tensor<1xf32>
+    %b1 = hip.constant {value = dense<[6.0]> : tensor<1xf32>} : tensor<1xf32>
+    %e0 = tensor.empty() : tensor<4x1xf32>
+    %e1 = tensor.empty() : tensor<4x1xf32>
+    %p = hip.matmul(%ctx) ins(%x, %w0, %b0 : tensor<4x2xf32>, tensor<2x1xf32>, tensor<1xf32>) outs(%e0 : tensor<4x1xf32>) : tensor<4x1xf32>
+    %q = hip.matmul(%ctx) ins(%x, %w1, %b1 : tensor<4x2xf32>, tensor<2x1xf32>, tensor<1xf32>) outs(%e1 : tensor<4x1xf32>) : tensor<4x1xf32>
+    return %p, %q : tensor<4x1xf32>, tensor<4x1xf32>
+  }
+
+  // CHECK-LABEL: func.func @unbiased_pair_merges
+  // CHECK:         hip.matmul
+  // CHECK-NOT:     hip.matmul
+  // CHECK:         tensor.extract_slice
+  func.func @unbiased_pair_merges(%ctx: !hip.context, %x: tensor<4x2xf32>)
+      -> (tensor<4x1xf32>, tensor<4x1xf32>) {
+    %w0 = hip.constant {value = dense<[[1.0], [2.0]]> : tensor<2x1xf32>} : tensor<2x1xf32>
+    %w1 = hip.constant {value = dense<[[3.0], [4.0]]> : tensor<2x1xf32>} : tensor<2x1xf32>
+    %e0 = tensor.empty() : tensor<4x1xf32>
+    %e1 = tensor.empty() : tensor<4x1xf32>
+    %p = hip.matmul(%ctx) ins(%x, %w0 : tensor<4x2xf32>, tensor<2x1xf32>) outs(%e0 : tensor<4x1xf32>) : tensor<4x1xf32>
+    %q = hip.matmul(%ctx) ins(%x, %w1 : tensor<4x2xf32>, tensor<2x1xf32>) outs(%e1 : tensor<4x1xf32>) : tensor<4x1xf32>
+    return %p, %q : tensor<4x1xf32>, tensor<4x1xf32>
+  }
 }
