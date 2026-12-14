@@ -118,10 +118,10 @@ extern "C" int hip_softmax_typed(RuntimeState *state, const void *input,
 // contiguous [outer, axis_len, inner] buffer and each group of axis_len values
 // is `inner` elements apart. The same data_type codes as hip_softmax_typed.
 // inner == 1 is routed to the row kernels inside the launcher.
-extern "C" int hip_softmax_strided_typed(RuntimeState *state,
-                                         const void *input, void *output,
-                                         int64_t outer, int64_t axis_len,
-                                         int64_t inner, int64_t data_type) {
+extern "C" int hip_softmax_strided_typed(RuntimeState *state, const void *input,
+                                         void *output, int64_t outer,
+                                         int64_t axis_len, int64_t inner,
+                                         int64_t data_type) {
   RuntimeState *st = state;
   OP_PROFILE(
       "softmax_strided",
@@ -173,9 +173,10 @@ extern "C" int hip_softmax_strided_typed(RuntimeState *state,
     return finish(hip_softmax_strided_bf16(stream, input, output, outer,
                                            axis_len, inner));
   default:
-    fprintf(stderr,
-            "[REAL] hip_softmax_strided_typed: unsupported data_type=%s(%lld)\n",
-            hipdnn_ep_datatype_name(data_type), (long long)data_type);
+    fprintf(
+        stderr,
+        "[REAL] hip_softmax_strided_typed: unsupported data_type=%s(%lld)\n",
+        hipdnn_ep_datatype_name(data_type), (long long)data_type);
     return finish(-1);
   }
 }

@@ -2268,8 +2268,7 @@ struct SoftmaxConverter final : public OpConversionPattern<MiopenSoftmaxOp> {
           op, "tosa softmax requires a float tensor");
 
     const int64_t rank = resultType.getRank();
-    const int64_t softmaxAxis =
-        op.getAxis() == -1 ? rank - 1 : op.getAxis();
+    const int64_t softmaxAxis = op.getAxis() == -1 ? rank - 1 : op.getAxis();
     if (softmaxAxis < 0 || softmaxAxis >= rank)
       return rewriter.notifyMatchFailure(op, "softmax axis out of range");
     const int32_t axis = static_cast<int32_t>(softmaxAxis);

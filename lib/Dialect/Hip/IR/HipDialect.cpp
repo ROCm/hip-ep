@@ -2514,8 +2514,8 @@ LogicalResult MiopenSoftmaxOp::verify() {
            << axis;
   if (auto shaped = dyn_cast<ShapedType>(getInput().getType());
       shaped && shaped.hasRank() && axis >= shaped.getRank())
-    return emitOpError("axis ") << axis << " is out of range for rank "
-                                << shaped.getRank();
+    return emitOpError("axis ")
+           << axis << " is out of range for rank " << shaped.getRank();
   return success();
 }
 

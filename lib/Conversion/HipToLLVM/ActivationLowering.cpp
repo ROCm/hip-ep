@@ -681,7 +681,7 @@ struct MiopenSoftmaxOpLowering
                             "type; only fp16/bf16/fp32 are supported");
     MemRefDescriptor inputDesc(adaptor.getInput());
 
-    SmallVector<Type> paramTypes = {ptrType,   ptrType,   ptrType,   indexType,
+    SmallVector<Type> paramTypes = {ptrType,   ptrType,   ptrType,  indexType,
                                     indexType, indexType, indexType};
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
         rewriter, module, kSoftmaxStrided, paramTypes, voidType);

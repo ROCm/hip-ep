@@ -307,9 +307,7 @@ class TestSoftmax:
 
     # Leading -inf values along the axis: the split kernel's running max is
     # still -inf when they arrive, and they must add nothing to the sum.
-    @pytest.mark.parametrize(
-        "shape", [[2, 8, 256, 256], [2, 200, 64], [1, 100, 64, 8]]
-    )
+    @pytest.mark.parametrize("shape", [[2, 8, 256, 256], [2, 200, 64], [1, 100, 64, 8]])
     def test_non_last_axis_partly_masked_groups(self, model_runner, shape):
         x = _random_input(shape, np.float32, seed=11)
         x[:, : shape[1] // 2, ::3] = -np.inf

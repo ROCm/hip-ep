@@ -1987,11 +1987,12 @@ extern "C" int hip_softmax_typed(RuntimeState *state, const void *input,
 }
 
 // Mock impl of the runtime symbol referenced by the non-last-axis
-// hip.miopen.softmax lowering. Signature must match lib/Runtime/real/activation.cpp.
-extern "C" int hip_softmax_strided_typed(RuntimeState *state,
-                                         const void *input, void *output,
-                                         int64_t outer, int64_t axis_len,
-                                         int64_t inner, int64_t data_type) {
+// hip.miopen.softmax lowering. Signature must match
+// lib/Runtime/real/activation.cpp.
+extern "C" int hip_softmax_strided_typed(RuntimeState *state, const void *input,
+                                         void *output, int64_t outer,
+                                         int64_t axis_len, int64_t inner,
+                                         int64_t data_type) {
   if (!state) {
     fprintf(stderr, "Invalid state in hip_softmax_strided_typed\n");
     return -1;
