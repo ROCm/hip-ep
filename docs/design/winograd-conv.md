@@ -168,6 +168,23 @@ picks the instance of each admitted conv by shape alone: `4,1,0` by default,
 `8,1,0` when N * C * K is 1.5M or more. `WinogradRuleUnit`
 (`test/unit/test_winograd_rule.cpp`) pins its picks.
 
+## Value range
+
+The products run on fp16 WMMA operands, so both transforms are computed in
+fp16; only the accumulation and the epilogue are fp32. This narrows the range
+in which the result stays finite, compared with a direct fp16 conv:
+
+- Input: a transformed input value is a sum or difference of up to four
+  inputs, so it stays finite for `|x| <= 16376` (65504 / 4).
+- Filter: the stored rows are `0.5 * (w0 +- w1 + w2)` and the kernel finishes
+  the column transform the same way in fp16, with the sum formed before the
+  halving, so it stays finite for `|w| <= 14556` (65504 / 4.5).
+
+Outside these bounds a transformed value can round to infinity, and the
+output can then be infinite or NaN where the direct conv gives a finite
+value. Model weights and activations are far inside both bounds in the models
+measured; `HIPDNN_EP_WINOGRAD=0` runs every conv on the direct path.
+
 ## Environment
 
 | Variable | Effect |
@@ -188,6 +205,10 @@ No switch forces an instance; the tests reach each one through the shape.
   runs the residual instance. One shape with more than 65535 tile groups
   continues the launch grid in z. Each case asserts the configuration in the
   compiled IR.
+  The module runs unless `HIPDNN_EP_WINOGRAD` is off; a case that needs a
+  Winograd conv skips when the compiled IR has none (a GPU without the
+  kernels), and fails instead when the variable is set on or `ROCK_ARCH`
+  names gfx1151.
 - LIT: `--hip-winograd-conv=fuse-residual=false` leaves the residual tail as
   separate ops (`test/lit/Transforms/test_winograd_residual.mlir`); the
   lowering test writes the configuration and `shape_class` on the op
