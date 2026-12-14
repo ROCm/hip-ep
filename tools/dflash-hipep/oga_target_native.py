@@ -728,6 +728,35 @@ def dflash_generate_oga(
     return_stats: bool = False,
 ):
     """Run the PyTorch DFlash controller with an OGA/HIPEP target."""
+    import torch
+
+    # .eval() does not disable autograd; without inference mode the draft cache
+    # keeps computation graphs alive across iterations.
+    with torch.inference_mode():
+        return _dflash_generate_oga(
+            model,
+            target,
+            input_ids,
+            max_new_tokens,
+            stop_token_ids,
+            temperature,
+            block_size,
+            mask_token_id,
+            return_stats,
+        )
+
+
+def _dflash_generate_oga(
+    model: "DFlashDraftModel",
+    target: OgaDFlashTarget,
+    input_ids: "torch.LongTensor",
+    max_new_tokens: int,
+    stop_token_ids: Optional[list[int]],
+    temperature: float,
+    block_size: Optional[int],
+    mask_token_id: Optional[int],
+    return_stats: bool,
+):
     if temperature >= 1e-5:
         raise NotImplementedError(
             "The OGA DFlash integration currently supports greedy decoding"
