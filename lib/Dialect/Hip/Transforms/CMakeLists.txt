@@ -67,6 +67,7 @@ add_library(HipDialectTransforms STATIC
   LoopBodyToOutParams.cpp
   LowerAllocs.cpp
   HoistPointwiseOverUpsample.cpp
+  MergeSiblingMatmuls.cpp
   HoistPointwiseOverViews.cpp
   MaterializeHostScalars.cpp
   OptimizeMemRefs.cpp
