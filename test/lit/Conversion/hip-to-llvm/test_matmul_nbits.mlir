@@ -91,4 +91,31 @@ module {
   // CHECK-SAME: (!llvm.ptr, i32, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr,
   // CHECK-SAME:  i64, i64, i64, i64, i64, i64, i64, i64) -> i32
   // M=128, batch_count=1 (2D: no batch dims)
+
+  // ===== Test 4: matmul_nbits fused into the hyper-connection pre_mix =====
+
+  func.func @test_matmul_nbits_hc_pre_mix(%ctx: !hip.context,
+                                          %A: memref<2x64x320xf16, 1>,
+                                          %B: memref<10240x10x16xui8, 1>,
+                                          %scales: memref<10240x10xf16, 1>,
+                                          %streams: memref<2x64x10240xf16, 1>,
+                                          %output: memref<2x64x2560xf16, 1>) {
+    hip.matmul_nbits_hc_pre_mix(%ctx) ins(%A, %B, %scales, %streams :
+        memref<2x64x320xf16, 1>, memref<10240x10x16xui8, 1>,
+        memref<10240x10xf16, 1>, memref<2x64x10240xf16, 1>)
+        outs(%output : memref<2x64x2560xf16, 1>)
+        {K = 320 : i64, N = 10240 : i64, bits = 4 : i64, block_size = 32 : i64,
+         branches = 4 : i64, hidden = 2560 : i64,
+         reduction_scale = 2.500000e-01 : f32}
+    return
+  }
+
+  // rows = 2 * 64, then N, K, bits, block_size, elem_size, scale_elem_size,
+  // branches, hidden and the reduction scale.
+  // CHECK-LABEL: llvm.func @test_matmul_nbits_hc_pre_mix
+  // CHECK-DAG: %[[HID:.*]] = llvm.mlir.constant(2560 : i64) : i64
+  // CHECK-DAG: %[[SC:.*]] = llvm.mlir.constant(2.500000e-01 : f32) : f32
+  // CHECK: llvm.call @wrap_matmul_nbits_hc_pre_mix(%{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[HID]], %[[SC]], %{{[^,]*}}, %{{[^)]*}}) :
+  // CHECK-SAME: (!llvm.ptr, i32, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr,
+  // CHECK-SAME:  i64, i64, i64, i64, i64, i64, i64, i64, i64, f32, !llvm.ptr, !llvm.ptr) -> i32
 }

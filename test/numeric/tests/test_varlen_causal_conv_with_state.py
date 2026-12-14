@@ -203,6 +203,12 @@ class TestVarlenCausalConvWithState:
             # total_tokens >= batch, so some request must be longer than one.
             ([0, 2, 1], 1, True, "silu", np.float16),
             ([3, 0, 5, 0], 2, False, "none", np.float32),
+            # Long enough for the token-tiled kernel: several tiles per
+            # request, an empty request, and dilation within one tile.
+            ([100, 37], 1, True, "silu", np.float16),
+            ([0, 70, 33], 3, False, "none", np.float32),
+            # Tap window (kernel - 1) * 6 = 18 exceeds a tile: serial kernel.
+            ([64, 40], 6, True, "silu", np.float16),
         ],
     )
     def test_varlen_causal_conv(
