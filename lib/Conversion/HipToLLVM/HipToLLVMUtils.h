@@ -142,6 +142,8 @@ inline constexpr const char *kWrapMultiHeadAttention =
 inline constexpr const char *kWrapPagedAttentionGeneric =
     "wrap_paged_attention_generic";
 inline constexpr const char *kWrapMatMulNBits = "wrap_matmul_nbits";
+inline constexpr const char *kWrapMatMulNBitsHcPreMix =
+    "wrap_matmul_nbits_hc_pre_mix";
 inline constexpr const char *kWrapDequantBnb4 = "wrap_dequant_bnb4";
 inline constexpr const char *kWrapMatMulNBitsGroup = "wrap_matmul_nbits_group";
 inline constexpr const char *kWrapQMoE = "wrap_qmoe";

@@ -74,6 +74,32 @@ func.func @post_mix(%ctx: !hip.context) {
   return
 }
 
+// The stream mix is absent, so its pointer is null; the 2560 is hidden, the
+// 0 the branch gate layout and the 1 the sigmoid gate activation.
+// CHECK-LABEL: llvm.func @post_mix_norm
+// CHECK: %[[EPS:.*]] = llvm.mlir.constant(9.99999997E-7 : f32) : f32
+// CHECK: %[[NULL:.*]] = llvm.mlir.zero : !llvm.ptr
+// CHECK: %[[HIDDEN:.*]] = llvm.mlir.constant(2560 : i64) : i64
+// CHECK: %[[LAYOUT:.*]] = llvm.mlir.constant(0 : i64) : i64
+// CHECK: %[[ACT:.*]] = llvm.mlir.constant(1 : i64) : i64
+// CHECK: %[[Q_NULL:.*]] = llvm.mlir.zero : !llvm.ptr
+// CHECK-NEXT: %[[S_NULL:.*]] = llvm.mlir.zero : !llvm.ptr
+// CHECK: llvm.call @wrap_hyper_connection_post_mix_norm(%{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[NULL]], %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[HIDDEN]], %[[LAYOUT]], %[[ACT]], %{{[^,]*}}, %[[EPS]], %[[Q_NULL]], %[[S_NULL]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, f32, !llvm.ptr, !llvm.ptr) -> i32
+func.func @post_mix_norm(%ctx: !hip.context) {
+  %x = memref.alloc() : memref<1x64x10240xf16, 1>
+  %b = memref.alloc() : memref<1x64x2560xf16, 1>
+  %g = memref.alloc() : memref<1x64x4xf16, 1>
+  %s = memref.alloc() : memref<10240xf16, 1>
+  %r = memref.alloc() : memref<1x64x10240xf16, 1>
+  %n = memref.alloc() : memref<1x64x10240xf16, 1>
+  hip.hyper_connection_post_mix_norm(%ctx)
+      ins(%x, %b, %g, %s : memref<1x64x10240xf16, 1>, memref<1x64x2560xf16, 1>, memref<1x64x4xf16, 1>, memref<10240xf16, 1>)
+      outs(%r, %n : memref<1x64x10240xf16, 1>, memref<1x64x10240xf16, 1>)
+      {branches = 4 : i64, epsilon = 9.99999997E-7 : f32, flattened = 1 : i64,
+       gate_activation = 1 : i64, gate_layout = "branch", hidden = 2560 : i64}
+  return
+}
+
 // CHECK-LABEL: llvm.func @post_mix_stream
 // CHECK: llvm.call @wrap_hyper_connection_post_mix
 func.func @post_mix_stream(%ctx: !hip.context) {
