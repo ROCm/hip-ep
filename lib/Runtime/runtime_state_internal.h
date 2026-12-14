@@ -282,9 +282,20 @@ struct RuntimeState {
   // hipdnn_ep_runtime_get_provider_option.
   void *provider_options;
 
-  // Device-side error flag used by kernels to report runtime-invalid inputs.
+  // Error flag used by kernels to report runtime-invalid inputs.
   // 0 = no error, non-zero = error code (currently -1).
+  // device_error_flag is what kernels write. When host_error_flag is non-null
+  // the flag lives in host-mapped coherent memory and device_error_flag is its
+  // device alias: the host resets and reads it with plain loads/stores around
+  // the end-of-graph stream sync, so no per-inference memset, copy, or extra
+  // synchronization is queued for it. Otherwise it is device memory.
   int *device_error_flag;
+  int *host_error_flag;
+  // Set when hipdnn_ep_state_reset_error_flag clears the host-mapped flag and
+  // cleared by the hipdnn_ep_stream_sync that completes. Still set at the next
+  // reset means the previous inference returned without a completed sync, so
+  // its kernels may still write the flag; that reset drains the stream first.
+  bool pending_sync;
 
   // Per-Compute() cache for seqlens_k_val (decode hot path).
   //
