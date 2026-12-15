@@ -120,6 +120,11 @@ whether the split computes it, whether it is read after the split
 (`HIPEP_BACKEND_ABI_VERSION` 6). The library rebuilds the description as ggml tensors of its own
 (`lib/HipepBackend/Graph.cpp`, metadata only). A description is the
 caller's, valid during the call: a compile in the background works on a copy.
+A node nothing in the split reads (or the node an unread view of it views)
+counts as read after the split even when the caller does not mark it: ggml
+builds a graph of what its results need, so such a node is a result the
+caller reads (mtmd reads an encoder's last node without marking it an
+output). Writes into memory outside the split stay the caller's to mark.
 
 The split's tensors are numbered sources first - for each node in order, the
 tensors it reads not described yet (a view of a tensor outside the split with
