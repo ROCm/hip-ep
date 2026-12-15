@@ -40,9 +40,13 @@ from the final committed input slot and the current input sequence. Its
 unwindowed path and the packed varlen sibling are unchanged.
 
 `LinearAttention` keeps the burst and chunk-parallel paths for
-`state_window == 0`. Windowed execution uses the per-token path because every
-retained intermediate state must be valid before partial acceptance promotes a
-slot.
+`state_window == 0`. Windowed calls of up to `HIPDNN_EP_LA_BURST_MAX_TOKENS`
+tokens (default 16) run the same register-resident burst kernel, which stores
+the state after every retained token in its slot, so every retained
+intermediate state is valid before partial acceptance promotes a slot. The
+kernel rounds its carried state to the element type after every token, so the
+window matches the per-token path bit for bit. Longer windowed calls, and
+shapes the burst kernel does not serve, use the per-token path.
 
 ## Provider device API
 

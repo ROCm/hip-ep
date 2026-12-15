@@ -185,8 +185,39 @@ extern "C" int wrap_linear_attention(
   // Decode and short bursts (speculative verify) run every step in one launch
   // that reads past_state and writes present_state directly, so they skip the
   // state copy below as well as the chunked scan's extra launches.
-  // Windowed execution must use the per-token path so each retained state is
-  // materialized before the caller promotes an accepted slot.
+  //
+  // Windowed bursts start from the final past slot and store every retained
+  // token state in its slot from the same launch. Slot state_window - 1 of the
+  // past window is never cleared here, so past and present may alias. The
+  // result matches the per-token path below bit for bit.
+  if (state_window > 0 && seq_len <= hipdnn_ep_la_burst_max_tokens()) {
+    const void *past_last = past_state
+                                ? static_cast<const char *>(past_state) +
+                                      (state_window - 1) * total_state_bytes
+                                : nullptr;
+    if (seq_len < state_window)
+      HIP_CHECK(hipMemsetAsync(present_state, 0,
+                               (state_window - seq_len) * total_state_bytes,
+                               (hipStream_t)hip_stream));
+    const int rc = hip_linear_attention_burst_window(
+        hip_stream, query, key, value, decay, beta, past_last, present_state,
+        output, B, seq_len, Hq, Hkv, Nk, dk, dv, scale, update_rule,
+        decay_per_key_dim, beta_per_head, type, state_window);
+    if (rc == 0) {
+      RUNTIME_DEBUG_LOG(
+          "[linear_attention] windowed burst kernel (%lld token(s))\n",
+          (long long)seq_len);
+      goto cleanup;
+    }
+    if (rc < 0) {
+      fprintf(stderr,
+              "[linear_attention] ERROR: windowed burst kernel failed (%d)\n",
+              rc);
+      result = -1;
+      goto cleanup;
+    }
+  }
+
   if (state_window == 0 && seq_len <= hipdnn_ep_la_burst_max_tokens()) {
     const int rc = hip_linear_attention_burst(
         hip_stream, query, key, value, decay, beta, past_state, present_state,

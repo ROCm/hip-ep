@@ -4309,6 +4309,39 @@ HIP_KERNEL_API int hip_linear_attention_burst(
     int64_t beta_per_head,
     int64_t type);
 
+// Windowed short burst: hip_linear_attention_burst for a state window of
+// state_window slots of [B, Hkv, dk, dv]. Starts from past_state (the state
+// before the first token, null = zeros, may lie in present_window) and stores
+// the state after token t in slot t + state_window - seq_len of present_window
+// when that index is nonnegative. Other slots are left untouched. The carried
+// state is rounded to the element type after every token, so the result
+// matches seq_len single-token hip_linear_attention_decode calls bit for bit.
+// Returns 0 on success, 1 when the shape is not supported or
+// HIPDNN_EP_LA_COLS=0 (caller falls back), <0 on launch error.
+HIP_KERNEL_API int hip_linear_attention_burst_window(
+    void* stream,
+    const void* query,
+    const void* key,
+    const void* value,
+    const void* decay,
+    const void* beta,
+    const void* past_state,
+    void* present_window,
+    void* output,
+    int64_t B,
+    int64_t seq_len,
+    int64_t Hq,
+    int64_t Hkv,
+    int64_t Nk,
+    int64_t dk,
+    int64_t dv,
+    float scale,
+    int64_t update_rule,
+    int64_t decay_per_key_dim,
+    int64_t beta_per_head,
+    int64_t type,
+    int64_t state_window);
+
 // Chunked-parallel gated/gated-delta prefill kernel (windowed launches,
 // processes the whole sequence). Returns >0 (=1) when it declines (caller must
 // fall back to the per-token decode loop); 0 on success; <0 on launch error.

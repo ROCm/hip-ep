@@ -17,7 +17,8 @@ Every accepted output and every retained state must match a token-by-token
 run of the unwindowed operators over only the accepted tokens. The schedule
 mixes partial and full acceptances and ends with a full acceptance so the last
 promotion is consumed. Past and present are bound either to separate device
-buffers or to one shared device buffer.
+buffers or to one shared device buffer. A head size of 8 runs LinearAttention
+through the per-token windowed loop, 32 through the windowed burst kernel.
 """
 
 import ctypes
@@ -40,21 +41,21 @@ KERNEL = 4
 Q_HEADS = 2
 KV_HEADS = 4
 K_HEADS = 2
-HEAD_DIM = 8
-Q_DIM = Q_HEADS * HEAD_DIM
-K_DIM = K_HEADS * HEAD_DIM
-V_DIM = KV_HEADS * HEAD_DIM
+HEAD_DIMS = [8, 32]
 
 CONV_STATE = [BATCH, CHANNELS, KERNEL - 1]
-LA_STATE = [BATCH, KV_HEADS, HEAD_DIM, HEAD_DIM]
 TOLERANCE = {"atol": 1e-2, "rtol": 1e-2}
+
+
+def _la_state(head_dim):
+    return [BATCH, KV_HEADS, head_dim, head_dim]
 
 
 class SlotDescriptor(ctypes.Structure):
     _fields_ = [("base", ctypes.c_void_p), ("slot_bytes", ctypes.c_uint64)]
 
 
-def _make_hybrid_model(seq_len, state_window, weight, bias):
+def _make_hybrid_model(seq_len, state_window, weight, bias, head_dim):
     tp = TensorProto.FLOAT16
     window = [state_window] if state_window > 0 else []
 
@@ -64,18 +65,18 @@ def _make_hybrid_model(seq_len, state_window, weight, bias):
     inputs = [
         value("conv_input", [BATCH, CHANNELS, seq_len]),
         value("conv_past", window + CONV_STATE),
-        value("query", [BATCH, seq_len, Q_DIM]),
-        value("key", [BATCH, seq_len, K_DIM]),
-        value("value", [BATCH, seq_len, V_DIM]),
-        value("la_past", window + LA_STATE),
+        value("query", [BATCH, seq_len, Q_HEADS * head_dim]),
+        value("key", [BATCH, seq_len, K_HEADS * head_dim]),
+        value("value", [BATCH, seq_len, KV_HEADS * head_dim]),
+        value("la_past", window + _la_state(head_dim)),
         value("decay", [BATCH, seq_len, KV_HEADS]),
         value("beta", [BATCH, seq_len, KV_HEADS]),
     ]
     outputs = [
         value("conv_output", [BATCH, CHANNELS, seq_len]),
         value("conv_present", window + CONV_STATE),
-        value("la_output", [BATCH, seq_len, V_DIM]),
-        value("la_present", window + LA_STATE),
+        value("la_output", [BATCH, seq_len, KV_HEADS * head_dim]),
+        value("la_present", window + _la_state(head_dim)),
     ]
     conv = helper.make_node(
         "CausalConvWithState",
@@ -119,15 +120,17 @@ def _session(model_runner, model, name):
     return model_runner.backend.create_session(str(path))
 
 
-def _block_inputs(rng):
+def _block_inputs(rng, head_dim):
     def normal(shape, scale=0.5):
         return (rng.standard_normal(shape) * scale).astype(np.float16)
 
+    # Scale Q and K so their per-head dot products stay O(1) at any head size.
+    qk_scale = 0.5 * (8 / head_dim) ** 0.5
     return {
         "conv_input": normal([BATCH, CHANNELS, BLOCK]),
-        "query": normal([BATCH, BLOCK, Q_DIM]),
-        "key": normal([BATCH, BLOCK, K_DIM]),
-        "value": normal([BATCH, BLOCK, V_DIM]),
+        "query": normal([BATCH, BLOCK, Q_HEADS * head_dim], qk_scale),
+        "key": normal([BATCH, BLOCK, K_HEADS * head_dim], qk_scale),
+        "value": normal([BATCH, BLOCK, KV_HEADS * head_dim]),
         "decay": rng.uniform(-1.0, 0.0, [BATCH, BLOCK, KV_HEADS]).astype(np.float16),
         "beta": rng.uniform(0.0, 1.0, [BATCH, BLOCK, KV_HEADS]).astype(np.float16),
     }
@@ -163,8 +166,9 @@ def _copy_state_slots(model_runner):
 
 
 class TestStateWindowPartialAccept:
+    @pytest.mark.parametrize("head_dim", HEAD_DIMS, ids=lambda d: f"head_dim{d}")
     @pytest.mark.parametrize("shared_buffer", [False, True], ids=["separate", "shared"])
-    def test_repeated_partial_accept(self, model_runner, shared_buffer):
+    def test_repeated_partial_accept(self, model_runner, shared_buffer, head_dim):
         if not hasattr(model_runner.backend, "create_session"):
             pytest.skip("backend does not expose an ORT session for IO binding")
         copy_state_slots = _copy_state_slots(model_runner)
@@ -174,17 +178,17 @@ class TestStateWindowPartialAccept:
         bias = (rng.standard_normal([CHANNELS]) * 0.1).astype(np.float16)
         windowed = _session(
             model_runner,
-            _make_hybrid_model(BLOCK, WINDOW, weight, bias),
-            "partial_accept_windowed",
+            _make_hybrid_model(BLOCK, WINDOW, weight, bias, head_dim),
+            f"partial_accept_windowed_d{head_dim}",
         )
         reference = _session(
             model_runner,
-            _make_hybrid_model(1, 0, weight, bias),
-            "partial_accept_reference",
+            _make_hybrid_model(1, 0, weight, bias, head_dim),
+            f"partial_accept_reference_d{head_dim}",
         )
 
         conv_state = (rng.standard_normal(CONV_STATE) * 0.5).astype(np.float16)
-        la_state = (rng.standard_normal(LA_STATE) * 0.1).astype(np.float16)
+        la_state = (rng.standard_normal(_la_state(head_dim)) * 0.1).astype(np.float16)
 
         def window(final_state):
             # Only the final slot is a valid past state; other slots hold noise
@@ -203,7 +207,7 @@ class TestStateWindowPartialAccept:
         current = 0
 
         for step, accepted in enumerate(ACCEPTS):
-            block = _block_inputs(rng)
+            block = _block_inputs(rng, head_dim)
             present = current if shared_buffer else 1 - current
 
             binding = windowed.io_binding()
