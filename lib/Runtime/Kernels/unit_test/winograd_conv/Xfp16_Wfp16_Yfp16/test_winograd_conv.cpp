@@ -640,14 +640,14 @@ std::vector<double> reference(const Problem &p, const Epilogue &e,
         // The transforms mix the 4x4 input tile of an output's 2x2 tile, so
         // an output's error follows the largest conditioning sum of the
         // outputs up to two rows and columns away, not only its own.
-        double near = 0.0;
+        double nearby_cond = 0.0;
         const int64_t qh = q / s.w, qw = q % s.w;
         for (int64_t i = std::max<int64_t>(qh - 2, 0);
              i <= std::min(qh + 2, s.h - 1); ++i)
           for (int64_t j = std::max<int64_t>(qw - 2, 0);
                j <= std::min(qw + 2, s.w - 1); ++j)
-            near = std::max(near, p.cond[o - q + i * s.w + j]);
-        double cond = kCondTol * near;
+            nearby_cond = std::max(nearby_cond, p.cond[o - q + i * s.w + j]);
+        double cond = kCondTol * nearby_cond;
         if (e.residual) {
           v = v * e.scale + from_half(p.residual[o]);
           v = activate(v, e.post_act, e.post_alpha);
