@@ -260,8 +260,10 @@ git submodule update --init --recursive
 > **Note**: the upstream tag and any PR patches are pinned in CI via
 > `OGA_VERSION` and `OGA_PR_PATCHES` in
 > [`.github/workflows/windows-deps.yml`](../.github/workflows/windows-deps.yml);
-> match those for byte-for-byte reproducibility. `OGA_PR_PATCHES` is currently
-> empty, so no patches are applied on top of the tag.
+> match those for byte-for-byte reproducibility. `OGA_PR_PATCHES` currently
+> lists the open OGA pull requests 3031, 3032 and 3033, which add the paged
+> Engine on the AMDGPU provider, `engine_benchmark` decode scenarios and packed
+> vision for the paged Engine. They are applied in order on top of the tag.
 
 #### 3c. Build OGA
 

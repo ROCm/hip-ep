@@ -71,7 +71,7 @@ split by ggml-hip alone.
 It takes what a Llama-style dense decoder needs with `-fa on`: weights Q4_K,
 Q5_K or Q6_K, F16 KV caches, and the operations `lib/HipepBackend/Ops.cpp`
 lists - `ADD`, `MUL`, `RMS_NORM`, `MUL_MAT`, `ROPE`, `GLU` (SwiGLU), `GET_ROWS`
-(F32), `SET_ROWS` (F32 rows into an F16 cache, or an F32 state),
+(F32 or I32), `SET_ROWS` (F32 rows into an F16 cache, or an F32 state),
 `FLASH_ATTN_EXT` (masked, head
 widths 40 to 128 and 256, on llama.cpp's tile kernel), the views (`VIEW`,
 `RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`,
@@ -175,7 +175,9 @@ reshape's elements make two guesses one size, or a guess the number the
 other side leaves it (a weight's, a cache's, one an operation makes: `24 *
 h = 3072`). What cannot be derived is fixed at what the capture saw. Each
 size left that an input carries is a symbol, bounded by the room a view of a
-cache has; the pass derives the rest from them, and the guard checks every
+cache has, and from below by what a view at a fixed offset reads (a row of the
+step's logits: code of as many rows as the furthest one read needs);
+the pass derives the rest from them, and the guard checks every
 extent before code runs another split. No name, and nothing outside the
 split, means anything to it. For Llama that is
 two symbols - the step's tokens and the KV cells it attends -, so prefill of
@@ -205,8 +207,9 @@ Built with `HIPDNN_EP_BUILD_GGML`, where hip-ep keeps the like of it:
 `scatter_nd` (a cache's new rows), the ggml splits use these, defined with the
 rest of the dialect (`include/hip/Dialect/Hip/IR/HipOps.td`, `HipKQuantOps.cpp`)
 and lowered to the runtime (`lib/Runtime/real/kquant.cpp`,
-`token_major_gqa.cpp`) and its kernels (`lib/Runtime/Kernels/hip/kquant`,
-`token_major_gqa`):
+`token_major_gqa.cpp`, `gated_delta_net_ggml.cpp`) and its kernels
+(`lib/Runtime/Kernels/hip/kquant`, `token_major_gqa`,
+`gated_delta_net_kernel.hip`):
 
 | op | |
 |---|---|
@@ -217,6 +220,8 @@ and lowered to the runtime (`lib/Runtime/real/kquant.cpp`,
 | `hip.kquant_swiglu_q8_1` | the gate and up projections of a Q8_1 activation and their SwiGLU |
 | `hip.strided_gather` | a strided read of a buffer made dense, offset and strides at run time: a view no slice of its storage is |
 | `hip.token_major_gqa` | grouped-query attention over a token-major F16 KV cache under an additive mask (llama.cpp's tile kernel) |
+| `hip.gated_delta_net_ggml` | GGML's GATED_DELTA_NET with one gate per value head: the attention, then the states after the step's last `snapshots` tokens |
+| `hip.gated_delta_net_ggml_cache` | the same, with those states written directly into slots of a recurrent cache instead of after the attention |
 
 ## Checking it
 
@@ -224,7 +229,7 @@ and lowered to the runtime (`lib/Runtime/real/kquant.cpp`,
 |---|---|
 | `MorphizenMLIRLitTests` (lit feature `hip_ggml`) | the `ggml` dialect, `convert-ggml-to-hip` and the `ggml-to-hip-pipeline` |
 | `HipepBackendUnitTest` | `hipep-backend-test`: descriptions of CPU-built graphs, the sizes their operations make one, dynamic signatures and fits |
-| `ctest -L custom-kernels-gpu` (`test/runtime/custom_kernels`) | the K-quant, Q8_1 and token-major GQA kernels on a gfx1151 GPU (built with hip-ep, without `HIPDNN_EP_BUILD_GGML`) |
+| `ctest -L custom-kernels-gpu` (`test/runtime/custom_kernels`) | the K-quant, Q8_1, token-major GQA and gated delta rule kernels on a gfx1151 GPU (built with hip-ep, without `HIPDNN_EP_BUILD_GGML`) |
 
 End to end, against ggml-hip in the same llama.cpp build: the same greedy
 text, and `llama-perplexity --kl-divergence` (`-b` equal to `-c`: one stream)

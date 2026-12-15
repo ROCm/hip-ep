@@ -2827,6 +2827,45 @@ HIP_KERNEL_API int hip_hyper_connection_post_mix_norm_quant(
     void* a_quant,
     void* a_scale);
 
+/*
+ * 1 to 4 fp16 rows of hip.hyper_connection_up_pre_mix in a single launch:
+ *   gate   = MatMulNBits(ScaledSiLU(x))   int4, symmetric (zero point 8)
+ *   output = HyperConnectionPreMix(streams, gate), feature gate
+ *   x       : fp16 [rows, K]
+ *   weights : packed int4 [branches * hidden, K/2]
+ *   scales  : fp16 [branches * hidden, ceil(K / block_size)]
+ *   bias    : fp16 [branches * hidden] or nullptr
+ *   streams : fp16 [rows, branches, hidden]
+ *   output  : fp16 [rows, hidden]
+ *   a_quant, a_scale : output quantized per 32 as
+ *                      hip_hyper_connection_pre_mix_quant writes it, or both
+ *                      nullptr
+ * Each row is bit-identical to hip_swish, hip_matmul_nbits_m1_smallk and
+ * hip_hyper_connection_pre_mix(_quant) run in turn on that row. Returns
+ * hipErrorInvalidValue unless 1 <= rows <= 4, K % 32 == 0, K <= 512,
+ * hidden % 32 == 0, branches <= 16, branches * K <= 2048 and block_size is a
+ * power of two >= 32 that divides K.
+ */
+HIP_KERNEL_API int hip_hyper_connection_up_pre_mix(
+    void* stream,
+    const void* x,
+    const void* weights,
+    const void* scales,
+    const void* bias,
+    const void* streams,
+    void* output,
+    void* a_quant,
+    void* a_scale,
+    int64_t rows,
+    int64_t K,
+    int64_t branches,
+    int64_t hidden,
+    int64_t block_size,
+    double silu_alpha,
+    double silu_scale,
+    int gate_sigmoid,
+    float reduction_scale);
+
 /* =========================================================================
  * Skip RMS Normalization (com.microsoft SkipSimplifiedLayerNormalization)
  * =========================================================================
@@ -2880,15 +2919,21 @@ HIP_KERNEL_API int hip_skip_rms_norm_mixed(
     int output_dtype,
     int sum_dtype);
 
+/* Most rows a producer quantizes for hip.matmul_nbits_group: a decode row or
+ * the rows of a speculative verify call. */
+#define HIP_NORM_QUANT_MAX_ROWS 8
+
 /**
- * Shapes for which hip_skip_rms_norm_quant writes its quantized copy: one
- * fp16 row, 32-element groups. hip.matmul_nbits_group reads the copy only
- * when this holds, so producer and consumer agree without a flag between them.
+ * Shapes for which hip_skip_rms_norm_quant writes its quantized copy: 1 to
+ * HIP_NORM_QUANT_MAX_ROWS fp16 rows, 32-element groups, each row laid out as
+ * hip_matmul_nbits_quant_act_i8 lays out the rows it quantizes.
+ * hip.matmul_nbits_group reads the copy only when this holds, so producer and
+ * consumer agree without a flag between them.
  */
 static inline int hip_norm_quant_supported(int64_t rows, int64_t norm_size,
                                            int64_t block_size) {
-    return rows == 1 && block_size == 32 && norm_size > 0 &&
-           norm_size % 32 == 0;
+    return rows >= 1 && rows <= HIP_NORM_QUANT_MAX_ROWS && block_size == 32 &&
+           norm_size > 0 && norm_size % 32 == 0;
 }
 
 /**
@@ -3222,6 +3267,26 @@ HIP_KERNEL_API int hip_matmul_nbits_dp4a(
     void* a_qb_scratch, void* a_scale_scratch);
 
 /**
+ * Single-row (M == 1) fp16 int4 GEMV for short K, without activation
+ * quantization.
+ *   A      : fp16 activations [K]
+ *   B      : packed int4 weights [N, K/2]
+ *   scales : fp16 [N, ceil(K / block_size)]
+ *   zp_u8  : pre-unpacked uint8 zero points [N, ceil(K / block_size)] or
+ *            nullptr (symmetric, zero point 8)
+ *   bias   : fp16 [N] or nullptr
+ *   out    : fp16 [N]
+ * Returns hipSuccess, hipErrorInvalidValue when the shape is not served
+ * (K % 32 != 0, K > 512, block_size not a power of two >= 32 dividing K), or
+ * hipErrorNotSupported when disabled with HIPDNN_EP_MATMUL_M1_SMALLK=0.
+ */
+HIP_KERNEL_API int hip_matmul_nbits_m1_smallk(
+    void* stream,
+    const void* A, const void* B, const void* scales, const void* zp_u8,
+    const void* bias, void* out,
+    int64_t N, int64_t K, int64_t block_size);
+
+/**
  * Per-group int8 quantization of fp16 activations into the deinterleaved
  * layout hip_matmul_nbits_dp4a and hip_matmul_nbits_dp4a_group consume.
  *   A : fp16 [M, K], K % 32 == 0
@@ -3260,15 +3325,19 @@ HIP_KERNEL_API int hip_matmul_nbits_dp4a_group(
     int quantize_a, void* a_qb_scratch, void* a_scale_scratch);
 
 /**
- * hip_matmul_nbits_dp4a_group (HIP_MATMUL_GROUP_EPI_CONCAT) for 2..8
- * activation rows, the rows of a speculative verify call: one quantization of
- * the M rows into the scratch and one launch for every segment. In lookup
- * mode a segment's output is bit for bit what hip_matmul_nbits_dp4a gives for
- * it alone (the same block size, so the same summation order).
+ * hip_matmul_nbits_dp4a_group for 2..8 activation rows, the rows of a
+ * speculative verify call: one quantization of the M rows into the scratch
+ * and one launch for every segment. In lookup mode a segment's output is bit
+ * for bit what hip_matmul_nbits_dp4a gives for it alone (the same block size,
+ * so the same summation order); with HIP_MATMUL_GROUP_EPI_SILU_MUL out[0] is
+ * hip_matmul_nbits_silu_mul of those two outputs.
  *   A         : fp16 [M, K]
- *   out[s]    : fp16 [M, N[s]]
+ *   out[s]    : fp16 [M, N[s]] (SiLU epilogue: out[0] only)
+ *   epilogue  : as for hip_matmul_nbits_dp4a_group
  *   a_qb_scratch    : >= M*K bytes
  *   a_scale_scratch : >= M*K/block_size floats
+ * With quantize_a == 0 the scratch must already hold
+ * hip_matmul_nbits_quant_act_i8's output for the M rows of A.
  * B, scales, zp_u8, N, K and block_size as for hip_matmul_nbits_dp4a_group.
  * Returns a hipError_t; hipErrorInvalidValue for a group
  * hip_matmul_nbits_dp4a_group_rows_supported refuses.
@@ -3276,8 +3345,8 @@ HIP_KERNEL_API int hip_matmul_nbits_dp4a_group(
 HIP_KERNEL_API int hip_matmul_nbits_dp4a_group_rows(
     void* stream, const void* A, int64_t M, int nseg, const void* const* B,
     const void* const* scales, const void* const* zp_u8, void* const* out,
-    const int64_t* N, int64_t K, int64_t block_size,
-    void* a_qb_scratch, void* a_scale_scratch);
+    const int64_t* N, int64_t K, int64_t block_size, int epilogue,
+    int quantize_a, void* a_qb_scratch, void* a_scale_scratch);
 
 /* 1 when hip_matmul_nbits_dp4a_group_rows takes this shape, else 0: 2..8
  * rows, K a multiple of 32 and of a power-of-two block_size >= 32, and K past
@@ -3941,6 +4010,22 @@ HIP_KERNEL_API int hip_qmoe_decode_fused_dp4a(
     float swiglu_alpha, float swiglu_beta, float swiglu_limit,
     int64_t element_size_bytes, int64_t num_tokens);
 
+// hip_qmoe_decode_fused_dp4a with expert-major kernels for a burst of 2..8
+// tokens (num_tokens * k <= 64): each distinct expert's weights are walked once
+// for every token routed to it. expert_scratch holds 1 + 10 * num_tokens * k
+// int32. expert_mode 1: expert-major FC1; 2: FC1 and FC2. Single-token calls,
+// expert_mode 0 or a null scratch run hip_qmoe_decode_fused_dp4a's kernels.
+HIP_KERNEL_API int hip_qmoe_decode_fused_dp4a_experts(
+    void* stream, const void* input, const void* expert_indices,
+    const void* expert_weights, const void* fc1_weights, const void* fc1_scales,
+    const void* fc1_zero_points, const void* fc1_bias, const void* fc2_weights,
+    const void* fc2_scales, const void* fc2_zero_points, const void* fc2_bias,
+    void* slot_buf, void* act_out, void* output, void* a_qb_in,
+    void* a_scale_in, void* a_qb_mid, void* a_scale_mid, int64_t hidden_size,
+    int64_t inter_size, int64_t k, int64_t block_size, float swiglu_alpha,
+    float swiglu_beta, float swiglu_limit, int64_t element_size_bytes,
+    int64_t num_tokens, void* expert_scratch, int expert_mode);
+
 // W2A8 dp4a decode for 2-bit experts (fp16, packed 2-bit zero points or
 // none). Same buffers as hip_qmoe_decode_fused_dp4a plus a_sum_in
 // ([num_tokens, hidden/64] int32) and a_sum_mid ([num_tokens*k, inter/64]
@@ -4575,6 +4660,37 @@ HIP_KERNEL_API int hip_gated_delta_net(
     int64_t head_size_v,
     float scale,
     int element_size_bytes);
+
+// GGML's GATED_DELTA_NET (llama.cpp's graphs), on the same recurrence: q and
+// k as given, the gate exp(gate), beta as given, scale 1/sqrt(head_size).
+//   q, k          [B, L, Hqk, D]   fp32 (value head h reads q/k head h % Hqk)
+//   v             [B, L, Hv, D]    fp32
+//   gate, beta    [B, L, Hv]       fp32
+//   initial_state [B, Hv, D, D]    fp32
+//   out           [B, L, Hv, D] of attention, then `snapshots` states
+//                 [B, Hv, D, D], the newest first (slot n the state n
+//                 tokens before the last); slots from L on are not written
+//   states        (nullable) where the snapshots go instead: slot n
+//                 state_stride floats past it (a cache's rows); no snapshot
+//                 is then needed
+// D must be 32, 64, 128 or 256 and Hv a multiple of Hqk.
+HIP_KERNEL_API int hip_gated_delta_net_ggml(
+    void* stream,
+    const float* q,
+    const float* k,
+    const float* v,
+    const float* gate,
+    const float* beta,
+    const float* initial_state,
+    float* out,
+    float* states,
+    int64_t state_stride,
+    int64_t batch,
+    int64_t seq_len,
+    int64_t num_heads_qk,
+    int64_t num_heads_v,
+    int64_t head_size,
+    int64_t snapshots);
 
 /* Exact int32 matmul. A is [batch, M, K]. b_batch_stride is 0 when every
  * batch reuses one [K, N] matrix and K*N when B is batch-contiguous.
