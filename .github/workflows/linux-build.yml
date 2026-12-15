@@ -413,8 +413,8 @@ jobs:
           ctest --test-dir "$BUILD" -C Release -R '^HipGpuElfContract$' --output-on-failure
 
       # -----------------------------------------------------------------------
-      # OGA (onnxruntime-genai) for model_benchmark: a dedicated step using the
-      # ort-install prefix as ORT_HOME. Kept out of
+      # OGA (onnxruntime-genai) for model_benchmark and engine_benchmark: a
+      # dedicated step using the ort-install prefix as ORT_HOME. Kept out of
       # build.py (whose target is the project .so) because OGA is a
       # CI/artifact concern.
       # -----------------------------------------------------------------------
@@ -423,7 +423,7 @@ jobs:
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/oga-artifacts
-          key: linux-oga-${{ env.OGA_VERSION }}-pr${{ env.OGA_PR_PATCHES }}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}
+          key: linux-oga-${{ env.OGA_VERSION }}-engbench-pr${{ env.OGA_PR_PATCHES }}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}
 
       # Checkout + build are skipped on an OGA cache hit (step-level gate); the
       # install-copy below always runs so the
@@ -499,7 +499,11 @@ jobs:
           # ENABLE_TESTS=OFF is not redundant with --skip_tests: build.py only
           # turns the option off for mobile targets, so on desktop --skip_tests
           # skips *running* the tests while still building them. This job needs
-          # only the shared library, model_benchmark and the wheel.
+          # only the shared library, model_benchmark, engine_benchmark and the
+          # wheel. ENABLE_ENGINE_BENCHMARK is set through the extra defines
+          # rather than --build_engine_benchmark: that flag also stages a CUDA
+          # benchmark environment (NuGet downloads, CUDA-only libraries) that
+          # this job neither has nor needs.
           python3 onnxruntime-genai/build.py \
             --config Release \
             --cmake_generator Ninja \
@@ -510,11 +514,19 @@ jobs:
             --build_dir "${{ runner.workspace }}/build-oga" \
             --cmake_extra_defines \
               ENABLE_TESTS=OFF \
+              ENABLE_ENGINE_BENCHMARK=ON \
               CMAKE_C_COMPILER_LAUNCHER=sccache \
               CMAKE_CXX_COMPILER_LAUNCHER=sccache
           mkdir -p "$ART"
           cp "${{ runner.workspace }}/build-oga/Release/benchmark/c/model_benchmark" "$ART/"
           cp -a "${{ runner.workspace }}/build-oga/Release"/libonnxruntime-genai.so* "$ART/"
+          ENGINE_BENCH=$(find "${{ runner.workspace }}/build-oga/Release" \
+            -name engine_benchmark -type f | head -1)
+          if [ -z "$ENGINE_BENCH" ]; then
+            echo "ERROR: engine_benchmark not found in build tree"
+            exit 1
+          fi
+          cp "$ENGINE_BENCH" "$ART/"
           # Cache the OGA python wheel alongside the other OGA artifacts.
           OGA_WHEEL=$(find "${{ runner.workspace }}/build-oga" \
             -name "onnxruntime_genai-*.whl" -type f | head -1)
@@ -530,13 +542,14 @@ jobs:
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb
         with:
           path: ${{ runner.workspace }}/oga-artifacts
-          key: linux-oga-${{ env.OGA_VERSION }}-pr${{ env.OGA_PR_PATCHES }}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}
+          key: linux-oga-${{ env.OGA_VERSION }}-engbench-pr${{ env.OGA_PR_PATCHES }}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}
 
       - name: Install OGA artifacts into install/
         run: |
           set -euo pipefail
           ART="${{ runner.workspace }}/oga-artifacts"
           cp "$ART/model_benchmark" "${{ runner.workspace }}/install/bin/"
+          cp "$ART/engine_benchmark" "${{ runner.workspace }}/install/bin/"
           cp -a "$ART"/libonnxruntime-genai.so* "${{ runner.workspace }}/install/lib/"
 
       # -----------------------------------------------------------------------
@@ -583,7 +596,8 @@ jobs:
             "$INSTALL"/bin/hip-compiler \
             "$INSTALL"/bin/hip-onnx-runner \
             "$INSTALL"/bin/hip-test \
-            "$INSTALL"/bin/model_benchmark
+            "$INSTALL"/bin/model_benchmark \
+            "$INSTALL"/bin/engine_benchmark
           prev=0
           for _ in 1 2 3 4; do
             mapfile -t libs < <(find "$INSTALL/lib" -maxdepth 1 -name 'lib*.so*' -type f)
