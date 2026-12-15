@@ -451,7 +451,8 @@ namespace {
 
 constexpr int kSelectThreads = 256;
 
-/// An F32's bits, ordered as the values are (NaN above infinity).
+/// An F32's bits, ordered as the values are: -0 below +0, positive NaNs above
+/// +infinity, negative NaNs below -infinity, NaN payloads distinct.
 __device__ inline uint32_t orderedBits(float value) {
   const uint32_t bits = __float_as_uint(value);
   return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
