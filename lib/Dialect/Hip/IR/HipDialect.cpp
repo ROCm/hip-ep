@@ -5561,6 +5561,35 @@ void NotOp::getEffects(
 }
 
 //===----------------------------------------------------------------------===//
+// Bitwise ops
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange BitwiseAndOp::getDpsInitsMutable() { return getCMutable(); }
+MutableOperandRange BitwiseOrOp::getDpsInitsMutable() { return getCMutable(); }
+MutableOperandRange BitwiseXorOp::getDpsInitsMutable() { return getCMutable(); }
+MutableOperandRange BitwiseNotOp::getDpsInitsMutable() { return getYMutable(); }
+
+void BitwiseAndOp::getEffects(
+    SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+void BitwiseOrOp::getEffects(
+    SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+void BitwiseXorOp::getEffects(
+    SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+void BitwiseNotOp::getEffects(
+    SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+//===----------------------------------------------------------------------===//
 // OrOp: ins(lhs, rhs), outs(output)
 //===----------------------------------------------------------------------===//
 
