@@ -178,6 +178,10 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
         HipDstBufferizableModel<KQuantMulMatIdSwigluQ8_1Op>>(*ctx);
     KQuantMulMatIdWeightedSumQ8_1Op::attachInterface<
         HipDstBufferizableModel<KQuantMulMatIdWeightedSumQ8_1Op>>(*ctx);
+    GatedDeltaNetGgmlOp::attachInterface<
+        HipDstBufferizableModel<GatedDeltaNetGgmlOp>>(*ctx);
+    GatedDeltaNetGgmlCacheOp::attachInterface<
+        HipDstBufferizableModel<GatedDeltaNetGgmlCacheOp>>(*ctx);
     StridedGatherOp::attachInterface<HipDstBufferizableModel<StridedGatherOp>>(
         *ctx);
     TokenMajorGqaOp::attachInterface<HipDstBufferizableModel<TokenMajorGqaOp>>(
@@ -237,6 +241,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     EngramGateOp::attachInterface<HipDstBufferizableModel<EngramGateOp>>(*ctx);
     HyperConnectionPreMixOp::attachInterface<
         HipDstBufferizableModel<HyperConnectionPreMixOp>>(*ctx);
+    HyperConnectionUpPreMixOp::attachInterface<
+        HipDstBufferizableModel<HyperConnectionUpPreMixOp>>(*ctx);
     HyperConnectionPostMixOp::attachInterface<
         HipDstBufferizableModel<HyperConnectionPostMixOp>>(*ctx);
     HyperConnectionPostMixNormOp::attachInterface<

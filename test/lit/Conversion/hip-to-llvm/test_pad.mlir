@@ -128,4 +128,26 @@ module {
     // CHECK: llvm.call @wrap_pad_static({{.*}}, %[[SLOT]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, !llvm.ptr) -> i32
     return
   }
+
+  // A fill of an unsigned element type (a pad on quantized codes) is stored
+  // as the signless integer of the same bits.
+  func.func @pad_static_constant_value_ui8(
+      %ctx: !hip.context,
+      %data: memref<3x4xui8, 1>,
+      %pads: memref<4xi64, 1>,
+      %out: memref<5x6xui8, 1>) {
+    // CHECK-LABEL: llvm.func @pad_static_constant_value_ui8
+
+    hip.pad(%ctx) ins(%data, %pads : memref<3x4xui8, 1>, memref<4xi64, 1>)
+                  outs(%out : memref<5x6xui8, 1>)
+                  {mode = "constant", static_lower_pads = array<i64: 1, 1>,
+                   static_constant_value = 136 : ui8}
+
+    // CHECK-NOT: @wrap_pad(
+    // CHECK: %[[CV:.*]] = llvm.mlir.constant(-120 : i8) : i8
+    // CHECK: %[[SLOT:.*]] = llvm.alloca {{.*}} x i8
+    // CHECK: llvm.store %[[CV]], %[[SLOT]] : i8, !llvm.ptr
+    // CHECK: llvm.call @wrap_pad_static({{.*}}, %[[SLOT]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, !llvm.ptr) -> i32
+    return
+  }
 }
