@@ -238,6 +238,7 @@ extern "C" HIP_KERNEL_API int hip_paged_int8_decode(
       (properties.gcnArchName[6] != '\0' && properties.gcnArchName[6] != ':'))
     return 0;
   *used = 1;
+  (void)hipGetLastError();
   AttendInt8Gqa6Mfma<<<dim3(splits, 4, 1), 256, 0, static_cast<hipStream_t>(stream)>>>(
       query, key, value, cumulative, past, table, key_scale, value_scale,
       partials, columns, page_size, 24, 4, splits, scale, error, residual);

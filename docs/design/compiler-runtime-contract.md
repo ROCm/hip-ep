@@ -289,6 +289,10 @@ Dynamic dimensions are encoded as `-1`.
 
 ## Generated-Code Runtime Inputs
 
+A constant-only graph can have zero runtime inputs. Graph input enumeration must
+return an empty list in that case; constants remain initializers and graph
+outputs retain the usual allocation contract.
+
 Some compiler/runtime coupling is encoded directly in generated LLVM calls
 rather than serialized in `model_metadata.fbs`. These contracts are internal to
 the compiled model and are documented by the design that owns the lowering.
@@ -530,18 +534,20 @@ The optional ONNX `attention_metadata` remains a shape-checked hint; it does not
 replace validation of the actual device lengths and page table.
 
 Attention processes each request through FP32 batched hipBLASLt GEMMs and online
-softmax. Decode-only calls use one query and up to 16384 KV tokens per tile;
-prefill and mixed calls use up to 256 queries and 4096 KV tokens. Tile sizes
-adapt down toward the previous 64-query/4096-key envelope when necessary to
-preserve the workspace limit for larger head geometries.
+softmax. Decode-only calls use one query per tile; prefill and mixed calls
+start with up to 512 queries. Calls with at most 32 packed query tokens start
+with 16384 KV tokens per tile; larger calls start with 3072. For larger head
+counts, the runtime halves the query tile while it exceeds 64 and scratch
+exceeds the limit, then halves the KV tile while it exceeds 4096 and scratch
+still exceeds the limit.
 K/V are dequantized once per KV head in a tile, not expanded to query
 heads or to the full context. A session shares one attention scratch allocation,
 independent of BLAS workspace and weight scratch. Its request is
 `4*(3*heads*query_tile*256 + 2*kv_heads*key_tile*256 +
 heads*query_tile*key_tile + 3*heads*query_tile)`
-bytes, independent of context length and active request count; excessive
+bytes, independent of context length once tile sizes are selected; excessive
 requests above 256 MiB fail explicitly. For 24 query heads and four KV heads
-this is at most 153,165,824 bytes for prefill/mixed calls and 135,864,608 bytes
+this is at most 214,056,960 bytes for prefill/mixed calls and 135,864,608 bytes
 for decode-only calls. Retained BLAS algorithm workspace is additional and
 must be included in the measured memory ledger.
 

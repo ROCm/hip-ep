@@ -683,13 +683,14 @@ extern "C" HIP_KERNEL_API int hip_packed_mrotary_embedding_fp32(
       tokens > static_cast<int64_t>(INT_MAX) * kThreads / (heads * 256))
     return hipErrorInvalidValue;
   auto hip_stream = static_cast<hipStream_t>(stream);
+  (void)hipGetLastError();
   hipLaunchKernelGGL(ValidatePositions,
                      dim3((tokens * 3 + kThreads - 1) / kThreads),
                      dim3(kThreads), 0, hip_stream, positions, tokens * 3,
                      cache_length, static_cast<int *>(error_flag));
   auto status = hipGetLastError();
   if (status != hipSuccess)
-    return status;
+    return hipdnn_device_execution_status(status);
   hipLaunchKernelGGL(
       MRotary, dim3((tokens * heads * 256 + kThreads - 1) / kThreads),
       dim3(kThreads), 0, hip_stream, input, positions, cos_cache, sin_cache,

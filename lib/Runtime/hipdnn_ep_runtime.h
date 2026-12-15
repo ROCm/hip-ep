@@ -1893,6 +1893,21 @@ int wrap_hyper_connection_pre_mix(
     int64_t stream_num_elements, int64_t branches, int64_t hidden,
     int64_t feature_gate, int64_t gate_sigmoid, int64_t element_size_bytes,
     float reduction_scale, void *a_quant, void *a_scale);
+// hip.hyper_connection_up_pre_mix (fp16): wrap_swish into silu_out,
+// wrap_matmul_nbits into gate, then wrap_hyper_connection_pre_mix with a
+// feature gate. Up to 4 rows with symmetric int4 weights run as one kernel
+// and leave silu_out and gate unwritten. Otherwise, without zero points or
+// bias and with a sigmoid gate, the matmul and pre-mix after the Swish are
+// wrap_matmul_nbits_hc_pre_mix. data_type is wrap_swish's.
+int wrap_hyper_connection_up_pre_mix(
+    RuntimeState *state, int op_state_slot, void *x, void *weights,
+    void *scales, void *zero_points, void *bias, void *streams, void *silu_out,
+    void *gate, void *output, void *a_quant, void *a_scale, int64_t M,
+    int64_t batch_count, int64_t K, int64_t N, int64_t bits, int64_t block_size,
+    int64_t zp_elem_size, int64_t scale_elem_size, int64_t data_type,
+    double silu_alpha, double silu_scale, int64_t stream_num_elements,
+    int64_t branches, int64_t hidden, int64_t gate_sigmoid,
+    float reduction_scale);
 
 // com.microsoft HyperConnectionPostMix. stream_mix may be null (identity).
 int wrap_hyper_connection_post_mix(RuntimeState *state, void *streams,
@@ -2393,6 +2408,30 @@ int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
     const float *route_weights, float *output, int64_t token_count,
     int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
     int64_t format_id);
+
+// GGML's gated delta rule (hip_custom_kernels.h, hip_gated_delta_net_ggml):
+// query and key [B, T, Hk, D], value [B, T, Hv, D], gate and beta
+// [B, T, Hv], initial_state [B, Hv, D, D]; output the attention [B, T, Hv, D]
+// and then `snapshots` states.
+int wrap_gated_delta_net_ggml(RuntimeState *state, const float *query,
+                              const float *key, const float *value,
+                              const float *gate, const float *beta,
+                              const float *initial_state, float *output,
+                              int64_t batch, int64_t seq_len,
+                              int64_t num_heads_qk, int64_t num_heads_v,
+                              int64_t head_size, int64_t snapshots);
+
+// The same, the states written into `cache_out` instead: slot n at element
+// first_element + n * slot_stride, for n below `snapshots`; the rest of
+// cache_out is `cache`'s cache_elements (nullable: as it is), copied unless
+// it is cache_out.
+int wrap_gated_delta_net_ggml_cache(
+    RuntimeState *state, const float *query, const float *key,
+    const float *value, const float *gate, const float *beta,
+    const float *initial_state, const float *cache, float *output,
+    float *cache_out, int64_t batch, int64_t seq_len, int64_t num_heads_qk,
+    int64_t num_heads_v, int64_t head_size, int64_t snapshots,
+    int64_t first_element, int64_t slot_stride, int64_t cache_elements);
 
 // A strided read made dense (hip_custom_kernels.h, hip_strided_gather):
 // output [n0, n1, n2, n3], element i of it source element
