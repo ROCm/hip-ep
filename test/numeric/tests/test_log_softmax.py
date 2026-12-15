@@ -1,0 +1,93 @@
+#
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# Licensed under the MIT License.
+#
+
+"""LogSoftmax over the last axis.
+
+The conversion decomposes it to x - max - log(sum(exp(x - max)))
+(lib/Conversion/OnnxToHip/LogSoftmaxConversion.cpp). The wide-range inputs
+have elements far below the row maximum, where Log(Softmax(x)) would return
+-inf in f16.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+from onnx import TensorProto, helper
+
+from framework.comparator import compare_outputs
+from framework.onnx_utils import make_model_from_nodes, np_to_onnx_type
+
+_RNG = np.random.default_rng(7393)
+_TOL = {np.float32: 1e-5, np.float16: 2e-2}
+
+
+def _model(dtype, shape, axis):
+    tp = np_to_onnx_type(dtype)
+    attrs = {} if axis is None else {"axis": axis}
+    return make_model_from_nodes(
+        [helper.make_node("LogSoftmax", ["x"], ["y"], **attrs)],
+        [helper.make_tensor_value_info("x", tp, shape)],
+        [helper.make_tensor_value_info("y", tp, shape)],
+        opset=13,
+    )
+
+
+def _reference(dtype, shape, axis):
+    """The same LogSoftmax computed in fp32, for element types ORT CPU has no
+    LogSoftmax kernel for."""
+    tp = np_to_onnx_type(dtype)
+    attrs = {} if axis is None else {"axis": axis}
+    nodes = [
+        helper.make_node("Cast", ["x"], ["xf"], to=TensorProto.FLOAT),
+        helper.make_node("LogSoftmax", ["xf"], ["yf"], **attrs),
+        helper.make_node("Cast", ["yf"], ["y"], to=tp),
+    ]
+    return make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("x", tp, shape)],
+        [helper.make_tensor_value_info("y", tp, shape)],
+        opset=13,
+    )
+
+
+def _run(model_runner, dtype, shape, axis, x):
+    actual, expected = model_runner.run_sample(
+        _model(dtype, shape, axis), [x], reference_model=_reference(dtype, shape, axis)
+    )
+    compare_outputs(actual, expected, atol=_TOL[dtype], rtol=_TOL[dtype])
+
+
+class TestLogSoftmax:
+    @pytest.mark.parametrize("dtype", [np.float32, np.float16])
+    @pytest.mark.parametrize(
+        "shape,axis",
+        [
+            ([4, 1000], -1),
+            ([4, 1000], 1),
+            ([4, 1000], None),
+            ([2, 8, 250], -1),
+            ([2, 3, 5, 64], 3),
+        ],
+        ids=["rank2_neg", "rank2_pos", "rank2_default", "rank3", "rank4"],
+    )
+    def test_last_axis(self, model_runner, dtype, shape, axis):
+        x = _RNG.uniform(-4.0, 4.0, shape).astype(dtype)
+        _run(model_runner, dtype, shape, axis, x)
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float16])
+    def test_wide_range(self, model_runner, dtype):
+        """Logits 60 apart: the smallest probabilities are below 1e-26."""
+        shape = [4, 1000]
+        x = _RNG.uniform(-30.0, 30.0, shape).astype(dtype)
+        _run(model_runner, dtype, shape, -1, x)
+
+    def test_one_dominant_logit(self, model_runner):
+        """One logit far above the rest: its log-probability is about 0 and
+        the others are about minus the gap."""
+        shape = [2, 64]
+        x = _RNG.uniform(-1.0, 1.0, shape).astype(np.float16)
+        x[:, 7] = 40.0
+        _run(model_runner, np.float16, shape, -1, x)

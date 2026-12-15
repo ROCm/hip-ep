@@ -23,7 +23,7 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
 project(
   onnx-hipdnn-ep
-  VERSION 0.5.4
+  VERSION 0.5.6
   LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
@@ -46,6 +46,15 @@ if(HIP_EP_ENABLE_RING_ATTENTION)
   set(HIP_EP_RING_ENABLED 1)
 else()
   set(HIP_EP_RING_ENABLED 0)
+endif()
+
+# KV-Pareto compressed KV-cache codecs: compiled by default so CI builds and
+# tests the kernels; inference stays opt-in (HIPDNN_EP_USE_KV_PARETO=1).
+option(HIP_EP_ENABLE_KV_PARETO "Build KV-Pareto KV-cache codecs (runtime opt-in)" ON)
+if(HIP_EP_ENABLE_KV_PARETO)
+  set(HIP_EP_KV_PARETO_ENABLED 1)
+else()
+  set(HIP_EP_KV_PARETO_ENABLED 0)
 endif()
 
 if(WIN32)
