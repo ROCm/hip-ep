@@ -7,9 +7,10 @@
 
 hip.prelu lowers inside a rocMLIR kernel, so the fusion takes it into the
 epilogue of the convolution with the slope as a kernel argument, and no
-prelu kernel runs. The slopes take both signs and magnitudes above one, so
-the result differs from any LeakyRelu. The reference is ONNX Runtime's CPU
-EP.
+prelu kernel runs. A convolution deep enough to use split-K keeps the PRelu
+out of its epilogue (keepsPReluOutOfEpilogue); that case is checked for its
+values only. The slopes take both signs and magnitudes above one, so the
+result differs from any LeakyRelu. The reference is ONNX Runtime's CPU EP.
 """
 
 from __future__ import annotations
@@ -89,22 +90,25 @@ def _require_rocmlir_build(request) -> None:
 
 @pytest.mark.parametrize("dtype", [np.float16, np.float32], ids=["f16", "f32"])
 @pytest.mark.parametrize(
-    "channels,slope_shape,residual",
+    "channels,slope_shape,residual,fused",
     [
         # The ONNX form of a per-channel slope; 16 f32 values are inline.
-        (16, [16, 1, 1], False),
+        (16, [16, 1, 1], False, True),
         # 64 channels: the slope is above the importer's inline threshold
         # and reaches the kernel as a buffer.
-        (64, [64, 1, 1], False),
+        (64, [64, 1, 1], False, True),
         # Written at the rank of the data.
-        (32, [1, 32, 1, 1], False),
+        (32, [1, 32, 1, 1], False, True),
         # After a residual Add, as in a ResNet block with PRelu.
-        (64, [64, 1, 1], True),
+        (16, [16, 1, 1], True, True),
+        # 64 input channels and a 3x3 window: 576 products per output, a
+        # convolution that can use split-K. The PRelu stays out of it.
+        (64, [64, 1, 1], True, False),
     ],
-    ids=["c16", "c64", "rank4_slope", "residual"],
+    ids=["c16", "c64", "rank4_slope", "residual", "deep_conv"],
 )
 def test_prelu_in_conv_kernel(
-    model_runner, monkeypatch, request, dtype, channels, slope_shape, residual
+    model_runner, monkeypatch, request, dtype, channels, slope_shape, residual, fused
 ):
     _require_rocmlir_build(request)
     monkeypatch.setenv("HIPDNN_EP_ROCMLIR", "1")
@@ -123,10 +127,13 @@ def test_prelu_in_conv_kernel(
     # The tail dump starts after the rocMLIR fusion and holds each kernel as
     # a named binary. A fused PRelu is in the name of the convolution's
     # kernel, and no prelu op is left.
-    if not re.search(r"@mlir_conv_(add_)?prelu_\d+", ir):
+    in_epilogue = re.search(r"@mlir_conv_(add_)?prelu_\d+", ir) is not None
+    if fused and not in_epilogue:
         pytest.fail("no conv kernel took the PRelu into its epilogue")
-    if "hip.prelu" in ir or "hip_prelu" in ir:
+    if fused and ("hip.prelu" in ir or "hip_prelu" in ir):
         pytest.fail("compiled IR still contains a prelu op")
+    if not fused and in_epilogue:
+        pytest.fail("a convolution that can use split-K took the PRelu")
     assert np.isfinite(actual[0]).all()
     tol = 3e-2 if dtype == np.float16 else 1e-4
     compare_outputs(actual, expected, atol=tol, rtol=tol)
