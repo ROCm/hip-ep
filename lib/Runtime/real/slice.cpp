@@ -33,6 +33,7 @@
 // passed as `index_type`. INT32 values are sign-extended after the copy.
 
 #include "../debug_log.h"
+#include "../execution_status.h"
 #include "../hipdnn_ep_runtime.h"
 #include "../op_profile.h"
 #include "hip_custom_kernels.h"
@@ -40,6 +41,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <hip/hip_runtime.h>
 #include <vector>
 
@@ -49,6 +51,8 @@ static int slice_hipdnn_to_hip_dtype(int64_t hipdnn_type) {
   switch (hipdnn_type) {
   case HIPDNN_EP_DATATYPE_HALF:
     return HIP_DTYPE_FLOAT16;
+  case HIPDNN_EP_DATATYPE_BFLOAT16:
+    return HIP_DTYPE_BFLOAT16;
   case HIPDNN_EP_DATATYPE_FLOAT:
     return HIP_DTYPE_FLOAT32;
   case HIPDNN_EP_DATATYPE_INT32:
@@ -60,13 +64,13 @@ static int slice_hipdnn_to_hip_dtype(int64_t hipdnn_type) {
   }
 }
 
-int wrap_slice_typed(RuntimeState *state, void *data, void *starts, void *ends,
-                     void *axes, void *steps, void *output,
-                     const int64_t *data_shape, int64_t data_rank,
-                     const int64_t *output_shape, int64_t output_rank,
-                     int64_t starts_num_elements, int64_t axes_num_elements,
-                     int64_t steps_num_elements, int64_t data_type,
-                     int64_t index_type) {
+static int RunSlice(RuntimeState *state, void *data, void *starts, void *ends,
+                    void *axes, void *steps, void *output,
+                    const int64_t *data_shape, int64_t data_rank,
+                    const int64_t *output_shape, int64_t output_rank,
+                    int64_t starts_num_elements, int64_t axes_num_elements,
+                    int64_t steps_num_elements, int64_t data_type,
+                    int64_t index_type, bool host_indices = false) {
   // (Slice runtime entry trace removed; was used for the slice-empty-buffer
   // root-cause investigation. Re-add with a HIPDNN_EP_DEBUG gate if needed.)
   OP_PROFILE(
@@ -167,7 +171,7 @@ int wrap_slice_typed(RuntimeState *state, void *data, void *starts, void *ends,
   if (hip_dtype < 0) {
     fprintf(stderr,
             "error: [REAL] wrap_slice: unsupported data_type=%s(%lld) "
-            "(supported: f16, f32, i32, i64)\n",
+            "(supported: f16, bf16, f32, i32, i64)\n",
             hipdnn_ep_datatype_name(data_type), (long long)data_type);
     return -1;
   }
@@ -197,6 +201,10 @@ int wrap_slice_typed(RuntimeState *state, void *data, void *starts, void *ends,
 
   auto copyIndices = [&](void *dst, const void *src, int64_t count,
                          const char *what) -> bool {
+    if (host_indices) {
+      std::memcpy(dst, src, static_cast<size_t>(count) * indexBytes);
+      return true;
+    }
     hipError_t copyErr =
         hipMemcpyAsync(dst, src, static_cast<size_t>(count) * indexBytes,
                        hipMemcpyDeviceToHost, hip_stream);
@@ -245,7 +253,7 @@ int wrap_slice_typed(RuntimeState *state, void *data, void *starts, void *ends,
       return -1;
   }
 
-  hipError_t err = hipStreamSynchronize(hip_stream);
+  hipError_t err = host_indices ? hipSuccess : hipStreamSynchronize(hip_stream);
   if (err != hipSuccess) {
     fprintf(stderr,
             "error: [REAL] wrap_slice: stream sync after D2H failed: %s\n",
@@ -426,10 +434,25 @@ int wrap_slice_typed(RuntimeState *state, void *data, void *starts, void *ends,
                    static_cast<int>(data_rank), hip_dtype);
 }
 
+int wrap_slice_typed(RuntimeState *state, void *data, void *starts, void *ends,
+                     void *axes, void *steps, void *output,
+                     const int64_t *data_shape, int64_t data_rank,
+                     const int64_t *output_shape, int64_t output_rank,
+                     int64_t starts_num_elements, int64_t axes_num_elements,
+                     int64_t steps_num_elements, int64_t data_type,
+                     int64_t index_type) {
+  ExecutionStatusGuard execution_status(state);
+  return execution_status.Finish(
+      RunSlice(state, data, starts, ends, axes, steps, output, data_shape,
+               data_rank, output_shape, output_rank, starts_num_elements,
+               axes_num_elements, steps_num_elements, data_type, index_type));
+}
+
 int wrap_slice_static(RuntimeState *state, void *data, void *output,
                       const int64_t *data_shape, const int64_t *output_shape,
                       const int64_t *starts, const int64_t *steps, int64_t rank,
                       int64_t data_type) {
+  ExecutionStatusGuard execution_status(state);
   OP_PROFILE(
       "slice",
       [&] {
@@ -449,7 +472,7 @@ int wrap_slice_static(RuntimeState *state, void *data, void *output,
   for (int64_t d = 0; d < rank; ++d)
     out_num_elements *= output_shape[d];
   if (out_num_elements == 0)
-    return 0;
+    return execution_status.Finish(0);
   if (!data || !output) {
     fprintf(stderr,
             "error: [REAL] wrap_slice_static: null data/output pointer\n");
@@ -459,13 +482,13 @@ int wrap_slice_static(RuntimeState *state, void *data, void *output,
   if (hip_dtype < 0) {
     fprintf(stderr,
             "error: [REAL] wrap_slice_static: unsupported data_type=%s(%lld) "
-            "(supported: f16, f32, i32, i64)\n",
+            "(supported: f16, bf16, f32, i32, i64)\n",
             hipdnn_ep_datatype_name(data_type), (long long)data_type);
     return -1;
   }
-  return hip_slice(hipdnn_ep_state_get_stream(state), data, output, data_shape,
-                   output_shape, output_shape, starts, steps,
-                   static_cast<int>(rank), hip_dtype);
+  return execution_status.Finish(hip_slice(
+      hipdnn_ep_state_get_stream(state), data, output, data_shape, output_shape,
+      output_shape, starts, steps, static_cast<int>(rank), hip_dtype));
 }
 
 int wrap_slice(RuntimeState *state, void *data, void *starts, void *ends,
@@ -478,4 +501,18 @@ int wrap_slice(RuntimeState *state, void *data, void *starts, void *ends,
       state, data, starts, ends, axes, steps, output, data_shape, data_rank,
       output_shape, output_rank, starts_num_elements, axes_num_elements,
       steps_num_elements, data_type, HIPDNN_EP_DATATYPE_INT64);
+}
+
+int wrap_slice_host(RuntimeState *state, void *data, void *starts, void *ends,
+                    void *axes, void *steps, void *output,
+                    const int64_t *data_shape, int64_t data_rank,
+                    const int64_t *output_shape, int64_t output_rank,
+                    int64_t starts_num_elements, int64_t axes_num_elements,
+                    int64_t steps_num_elements, int64_t data_type,
+                    int64_t index_type) {
+  ExecutionStatusGuard execution_status(state);
+  return execution_status.Finish(RunSlice(
+      state, data, starts, ends, axes, steps, output, data_shape, data_rank,
+      output_shape, output_rank, starts_num_elements, axes_num_elements,
+      steps_num_elements, data_type, index_type, true));
 }

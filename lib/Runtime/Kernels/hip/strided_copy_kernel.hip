@@ -263,7 +263,7 @@ extern "C" int hip_strided_copy_nd(void *stream, void *dst, const void *src,
     fprintf(stderr, "[custom_kernels] hip_strided_copy launch failed: %s\n",
             hipGetErrorString(err));
   }
-  return (int)err;
+  return hipdnn_device_execution_status(static_cast<int>(err));
 }
 
 // One-launch strided D2D copy. Pointers are element-aligned bases (already

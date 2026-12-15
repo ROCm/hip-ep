@@ -483,6 +483,11 @@ static LogicalResult propagateGraphErrors(ModuleOp module) {
     Block *failBlock = graph.addBlock();
     Value status = failBlock->addArgument(i32, loc);
     builder.setInsertionPointToStart(failBlock);
+    if (auto record = module.lookupSymbol<LLVM::LLVMFuncOp>(
+            "hipdnn_ep_state_record_execution_status"))
+      LLVM::CallOp::create(
+          builder, loc, record,
+          ValueRange{graph.getBody().front().getArgument(0), status});
     if (hasMalloc) {
       auto vd = LLVM::LLVMVoidType::get(module.getContext());
       auto alloc = getHelper("hipdnn_ep_graph_host_alloc", ptr, {ptr, i64});
@@ -507,7 +512,7 @@ static LogicalResult propagateGraphErrors(ModuleOp module) {
         }
         call.erase();
       }
-      builder.setInsertionPointToStart(failBlock);
+      builder.setInsertionPointToEnd(failBlock);
       LLVM::CallOp::create(builder, loc, cleanup,
                            ValueRange{entry.getArgument(0), head});
     }

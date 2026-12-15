@@ -39,6 +39,8 @@ set(_kernel_sources
     hip/rope_kernel.hip
     hip/gqa_kernel.hip
     hip/paged_attention_kernel.hip
+    hip/paged_int8_decode_kernel.hip
+    hip/qwen_hybrid_kernel.hip
     hip/multi_head_attention_kernel.hip
     hip/gemm_wmma_kernel.hip
     hip/elementwise_sub_kernel.hip
@@ -277,6 +279,12 @@ endif()
 
 set(_paged_attention_autotune_dir ${CMAKE_CURRENT_SOURCE_DIR}/hip/autotune/paged_attention)
 foreach(_arch IN LISTS HIP_ARCHITECTURES)
+    set(_paged_decode_gfx942 0)
+    if(_arch STREQUAL "gfx942")
+        set(_paged_decode_gfx942 1)
+    endif()
+    set(_paged_decode_compile_option
+        -DHIP_EP_PAGED_DECODE_GFX942=${_paged_decode_gfx942})
     set(_ring_device_enabled 0)
     # gfx11-generic also runs on Strix Halo. Compile Ring into that release
     # slice, but retain the gfx1151-only device guard in ring_gqa.hip.
@@ -302,7 +310,7 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
             -DHIP_EP_KV_PARETO_ENABLED=${HIP_EP_KV_PARETO_ENABLED}
             -DHIP_EP_KV_PARETO_DEVICE_ENABLED=${_kv_pareto_device_enabled})
     endif()
-    set(_compile_options ${_ring_compile_options})
+    set(_compile_options ${_ring_compile_options} ${_paged_decode_compile_option})
     if(HIPDNN_EP_BUILD_GGML)
         # MMQ runs on gfx1151 only, from either slice a gfx1151 loads: its own
         # or the gfx11-generic release one. kquant_mmq_device.h generates the

@@ -1,8 +1,9 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
-// RUN: hip-mlir-opt --split-input-file --assign-op-state-slots --convert-hip-to-llvm %s | FileCheck %s
+// RUN: hip-mlir-opt --split-input-file --verify-diagnostics --assign-op-state-slots --convert-hip-to-llvm %s | FileCheck %s
 // Physical-width ABI carries compiler-proven FP16 types even when Ring is off.
+// The runtime must not interpret BF16 inputs or cache buffers as FP16.
 
 // -----
 module {
@@ -80,6 +81,8 @@ module {
                                 %output: memref<1x1x6144xbf16, 1>,
                                 %present_key: memref<1x4x128x66xbf16, 1>,
                                 %present_value: memref<1x4x128x66xbf16, 1>) {
+    // expected-error @+2 {{BF16 GQA is not supported}}
+    // expected-error @+1 {{failed to legalize operation 'hip.gqa'}}
     hip.gqa(%ctx)
         ins(%query, %key, %value, %past_key, %past_value, %seqlens_k, %total_seq_len :
             memref<1x1x6144xbf16, 1>, memref<1x1x1024xbf16, 1>, memref<1x1x1024xbf16, 1>,
@@ -94,11 +97,6 @@ module {
   }
 }
 
-// CHECK-LABEL: llvm.func @packed_bf16(
-// CHECK: %[[WIDTH:.*]] = llvm.mlir.constant(66 : i64) : i64
-// CHECK: %[[FP16:.*]] = llvm.mlir.constant(0 : i32) : i32
-// CHECK: llvm.call @wrap_group_query_attention_v5({{.*}}, %[[FP16]])
-
 // -----
 module {
   func.func @packed_mixed(%ctx: !hip.context,
@@ -112,6 +110,8 @@ module {
                                 %output: memref<1x1x6144xf16, 1>,
                                 %present_key: memref<1x4x128x66xbf16, 1>,
                                 %present_value: memref<1x4x128x66xbf16, 1>) {
+    // expected-error @+2 {{BF16 GQA is not supported}}
+    // expected-error @+1 {{failed to legalize operation 'hip.gqa'}}
     hip.gqa(%ctx)
         ins(%query, %key, %value, %past_key, %past_value, %seqlens_k, %total_seq_len :
             memref<1x1x6144xf16, 1>, memref<1x1x1024xf16, 1>, memref<1x1x1024xf16, 1>,
@@ -125,11 +125,6 @@ module {
     return
   }
 }
-
-// CHECK-LABEL: llvm.func @packed_mixed(
-// CHECK: %[[WIDTH:.*]] = llvm.mlir.constant(66 : i64) : i64
-// CHECK: %[[FP16:.*]] = llvm.mlir.constant(0 : i32) : i32
-// CHECK: llvm.call @wrap_group_query_attention_v5({{.*}}, %[[FP16]])
 
 // -----
 module {

@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -36,6 +37,7 @@ struct OpProfileState {
     double cpuMs;
     int64_t bytes;
     double cpuStartUs; // op start, absolute us on the shared trace axis
+    int startMarkerIndex;
   };
 
   // Low-distortion timing: a single fenceless marker event per op plus one
@@ -129,10 +131,12 @@ hipEvent_t op_profile_get_marker_event(OpProfileState *ps, int index) {
 
 void op_profile_add_pending(OpProfileState *ps, const std::string &name,
                             const std::string &shape, int markerIndex,
-                            double cpuMs, int64_t bytes, double cpuStartUs) {
+                            double cpuMs, int64_t bytes, double cpuStartUs,
+                            int startMarkerIndex) {
   if (!ps)
     return;
-  ps->pending.push_back({name, shape, markerIndex, cpuMs, bytes, cpuStartUs});
+  ps->pending.push_back(
+      {name, shape, markerIndex, cpuMs, bytes, cpuStartUs, startMarkerIndex});
 }
 
 void op_profile_add_io_spans(OpProfileState *ps, double h2dMs, int64_t h2dBytes,
@@ -182,36 +186,82 @@ void op_profile_resolve_and_print(OpProfileState *ps) {
   if (!ps)
     return;
 
-  // Timeline mode: each op's GPU time is the gap between its marker and the
-  // previous marker (or the epoch for the first op) on the in-order stream.
-  // pending is in enqueue order, so cumulative-from-epoch differencing yields
-  // per-op durations without any per-op start event.
   const bool traceOn = hipdnn_ep_trace_enabled();
-  double tlPrevMs = 0.0;
-  for (auto &ev : ps->pending) {
-    float gpuMs = 0.0f;
-    double gpuStartMs = -1.0; // epoch-relative start (for trace placement)
-    if (ps->epoch) {
-      float cumMs = 0.0f;
-      hipError_t elErr = hipEventElapsedTime(&cumMs, ps->epoch,
-                                             ps->markerPool[ev.markerIndex]);
-      if (elErr != hipSuccess)
-        cumMs = (float)tlPrevMs;
-      gpuMs = (float)(cumMs - tlPrevMs);
-      if (gpuMs < 0.0f)
-        gpuMs = 0.0f;        // guard against event resolution jitter
-      gpuStartMs = tlPrevMs; // op ran from prev marker to this one
-      tlPrevMs = cumMs;
+  struct Timing {
+    double start = -1.0;
+    double end = 0.0;
+    double exclusive = 0.0;
+  };
+  struct Marker {
+    double elapsed;
+    size_t index;
+    bool start;
+  };
+  std::vector<Timing> timings(ps->pending.size());
+  std::vector<Marker> markers;
+  double previousEnd = 0.0;
+  if (ps->epoch) {
+    for (size_t index = 0; index < ps->pending.size(); ++index) {
+      const auto &ev = ps->pending[index];
+      float end = 0.0f;
+      if (hipEventElapsedTime(&end, ps->epoch,
+                              ps->markerPool[ev.markerIndex]) != hipSuccess)
+        continue;
+      float start = 0.0f;
+      if (ev.startMarkerIndex < 0 ||
+          hipEventElapsedTime(&start, ps->epoch,
+                              ps->markerPool[ev.startMarkerIndex]) !=
+              hipSuccess)
+        start = static_cast<float>(previousEnd);
+      start = std::clamp(start, 0.0f, std::max(end, 0.0f));
+      timings[index].start = start;
+      timings[index].end = end;
+      previousEnd = std::max(previousEnd, static_cast<double>(end));
+      if (end > start) {
+        markers.push_back({start, index, true});
+        markers.push_back({end, index, false});
+      }
     }
+  }
+  std::sort(markers.begin(), markers.end(),
+            [](const Marker &lhs, const Marker &rhs) {
+              return lhs.elapsed < rhs.elapsed;
+            });
+  double gapMs = 0.0;
+  int64_t gapCount = 0;
+  double previous = 0.0;
+  std::set<size_t> active;
+  for (const auto &marker : markers) {
+    if (marker.elapsed > previous) {
+      const double elapsed = marker.elapsed - previous;
+      if (active.empty()) {
+        gapMs += elapsed;
+        ++gapCount;
+      } else {
+        timings[*active.begin()].exclusive += elapsed;
+      }
+      previous = marker.elapsed;
+    }
+    if (marker.start)
+      active.insert(marker.index);
+    else
+      active.erase(marker.index);
+  }
+  for (size_t index = 0; index < ps->pending.size(); ++index) {
+    const auto &ev = ps->pending[index];
+    const auto &timing = timings[index];
+    const double gpuMs = timing.exclusive;
     if (traceOn) {
       // Absolute timestamps on the shared axis. GPU start = inference's GPU
       // epoch (absolute) + this op's GPU-elapsed offset; CPU start = absolute
       // wrapper-entry time. Both already share the steady_clock trace axis, so
       // no per-track/per-inference re-basing is needed.
-      double gTsUs = (gpuStartMs >= 0.0)
-                         ? ps->gpuEpochAbsUs + gpuStartMs * 1000.0
+      double gTsUs = (timing.start >= 0.0)
+                         ? ps->gpuEpochAbsUs + timing.start * 1000.0
                          : ev.cpuStartUs;
-      ps->trace.addOp(ev.name, ev.shape, gTsUs, gpuMs * 1000.0, ev.cpuStartUs,
+      const double span =
+          std::max(0.0, timing.end - std::max(0.0, timing.start));
+      ps->trace.addOp(ev.name, ev.shape, gTsUs, span * 1000.0, ev.cpuStartUs,
                       ev.cpuMs * 1000.0, ev.bytes);
     }
     auto &op = ps->profile[ev.name];
@@ -229,6 +279,18 @@ void op_profile_resolve_and_print(OpProfileState *ps) {
     op.totalCount++;
   }
   ps->pending.clear();
+  if (gapCount > 0) {
+    auto &op = ps->profile["[unattributed]"];
+    if (op.name.empty())
+      op.name = "[unattributed]";
+    op.hasGpu = true;
+    auto &sh = op.shapes["gaps"];
+    sh.shape = "gaps";
+    sh.gpuMs += gapMs;
+    sh.count += gapCount;
+    op.totalGpuMs += gapMs;
+    op.totalCount += gapCount;
+  }
 
   // The trace file is written once, in op_profile_destroy (ChromeTrace::write
   // rewrites the whole file, so a per-inference write would be O(N^2); the JSON

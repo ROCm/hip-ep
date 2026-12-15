@@ -281,13 +281,14 @@ static mlir::LogicalResult convertComputeOps(mlir::func::FuncOp funcOp,
   populateConvTransposeConversionPatterns(patterns, ctx);
   populateNormConversionPatterns(patterns, ctx);
   populateHyperConnectionConversionPatterns(patterns, ctx);
+  populatePagedAttentionConversionPatterns(patterns, ctx);
+  populateQwenHybridConversionPatterns(patterns, ctx);
   populateRotaryEmbeddingConversionPatterns(patterns, ctx);
   populateOnnxRotaryEmbeddingConversionPatterns(patterns, ctx);
   populateGqaConversionPatterns(patterns, ctx);
   populateMultiHeadAttentionConversionPatterns(patterns, ctx);
   populateAttentionConversionPatterns(patterns, ctx);
   populateOnnxAttentionConversionPatterns(patterns, ctx);
-  populatePagedAttentionConversionPatterns(patterns, ctx);
   populateMatMulNBitsConversionPatterns(patterns, ctx);
   populateMatMulBnb4ConversionPatterns(patterns, ctx);
   populateQMoEConversionPatterns(patterns, ctx);

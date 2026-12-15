@@ -69,7 +69,7 @@ struct HyperConnectionUpPreMix final
       return rewriter.notifyMatchFailure(pre, "gate uses a weight row offset");
     int64_t k = mm.getK();
     if (mm.getBits() != 4 || mm.getZeroPoints() || mm.getGIdx() ||
-        mm.getScaleElemSize() != 2 || !isPowerOfTwo(mm.getBlockSize()) ||
+      !isF16(mm.getScales()) || !isPowerOfTwo(mm.getBlockSize()) ||
         mm.getBlockSize() < 32 || k % mm.getBlockSize() != 0 || k > kMaxK ||
         branches * k > kMaxBranchesTimesK || mm.getN() != branches * hidden)
       return rewriter.notifyMatchFailure(pre, "matmul shape not served");
@@ -92,7 +92,7 @@ struct HyperConnectionUpPreMix final
         pre.getStreams(), swish.getOutput(), mm.getOutput(), pre.getOutput(),
         pre.getQuantOutputs(), mm.getKAttr(), mm.getNAttr(), mm.getBitsAttr(),
         mm.getBlockSizeAttr(), mm.getAccuracyLevelAttr(),
-        mm.getZpElemSizeAttr(), mm.getScaleElemSizeAttr(), swish.getAlphaAttr(),
+        mm.getZpElemSizeAttr(), rewriter.getI64IntegerAttr(2), swish.getAlphaAttr(),
         swish.getInputScaleAttr(), pre.getBranchesAttr(), pre.getHiddenAttr(),
         pre.getReductionScaleAttr(), pre.getGateSigmoidAttr(),
         pre.getQuantBlockSizeAttr());

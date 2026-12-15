@@ -29,7 +29,7 @@ module {
   // CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[IN:.*]]: tensor<6x4xf16>, %[[W:.*]]: tensor<4x1x4xf16>, %[[CU:.*]]: tensor<3xi32>, %[[B:.*]]: tensor<4xf16>, %[[ST:.*]]: tensor<2x4x3xf16>)
   // CHECK: %[[OUT:.*]] = tensor.empty() : tensor<6x4xf16>
   // CHECK: %[[FINAL:.*]] = tensor.empty() : tensor<2x4x3xf16>
-  // CHECK: hip.varlen_causal_conv_with_state(%[[CTX]]) ins(%[[IN]], %[[W]], %[[CU]], %[[ST]] : tensor<6x4xf16>, tensor<4x1x4xf16>, tensor<3xi32>, tensor<2x4x3xf16>) bias(%[[B]] : tensor<4xf16>) outs(%[[OUT]], %[[FINAL]] : tensor<6x4xf16>, tensor<2x4x3xf16>) {activation = "silu"}
+  // CHECK: "hip.varlen_causal_conv"(%[[CTX]], %[[IN]], %[[W]], %[[CU]], %[[B]], %[[ST]], %[[OUT]], %[[FINAL]])
 
   func.func @varlen_conv_no_bias(
       %input: tensor<6x4xf16>,

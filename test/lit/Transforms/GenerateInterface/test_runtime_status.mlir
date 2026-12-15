@@ -21,9 +21,11 @@ module attributes {hipdnn.input_count = 0 : i64, hipdnn.input_shapes = [],
   // CHECK-NEXT: %[[FAILED:.*]] = llvm.icmp "ne" %[[FIRST]], %[[ZERO]] : i32
   // CHECK-NEXT: llvm.cond_br %[[FAILED]], ^[[BRANCH_ERR:bb[0-9]+]](%[[FIRST]] : i32), ^[[NEXT:bb[0-9]+]]
   // CHECK-NEXT: ^[[NEXT]]:
+  // CHECK-NEXT: llvm.call @hipdnn_ep_state_record_execution_status(%{{[^,]+}}, %[[FIRST]])
   // CHECK-NEXT: %[[SECOND:.*]] = llvm.call @wrap_second
   // CHECK: llvm.cond_br {{.*}}, ^[[BRANCH_ERR]](%[[SECOND]] : i32),
   // CHECK: ^[[BRANCH_ERR]](%[[ERR:.*]]: i32):
+  // CHECK-NEXT: llvm.call @hipdnn_ep_state_record_execution_status(%{{[^,]+}}, %[[ERR]])
   // CHECK-NEXT: llvm.return %[[ERR]] : i32
   llvm.func private @branch(%state: !llvm.ptr) {
     %first = llvm.call @wrap_first(%state) : (!llvm.ptr) -> i32
@@ -54,6 +56,7 @@ module attributes {hipdnn.input_count = 0 : i64, hipdnn.input_shapes = [],
   // CHECK: llvm.cond_br {{.*}}, ^[[GRAPH_ERR]](%[[PLUGIN]] : i32),
   // CHECK: llvm.call @hipdnn_ep_graph_host_free(%[[HOST]])
   // CHECK: ^[[GRAPH_ERR]](%[[GRAPH_RC:.*]]: i32):
+  // CHECK-NEXT: llvm.call @hipdnn_ep_state_record_execution_status(%{{[^,]+}}, %[[GRAPH_RC]])
   // CHECK-NEXT: llvm.call @hipdnn_ep_graph_host_cleanup({{.*}}, %[[HEAD]])
   // CHECK-NEXT: llvm.return %[[GRAPH_RC]] : i32
   llvm.func @main_graph(%state: !llvm.ptr) {

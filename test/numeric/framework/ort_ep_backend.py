@@ -23,8 +23,33 @@ from pathlib import Path
 
 import numpy as np
 import onnxruntime as ort
+from ml_dtypes import bfloat16
+from onnx import TensorProto
 
 from .backend import Backend
+
+
+def ort_value_from_numpy(data: np.ndarray) -> ort.OrtValue:
+    """Keep native BF16 bits when NumPy transport has no matching ORT type."""
+    data = np.ascontiguousarray(data)
+    if data.dtype == np.dtype(bfloat16):
+        return ort.OrtValue.ortvalue_from_numpy_with_onnx_type(
+            data.view(np.uint16), TensorProto.BFLOAT16
+        )
+    return ort.OrtValue.ortvalue_from_numpy(data)
+
+
+def numpy_from_ort_value(value: ort.OrtValue) -> np.ndarray:
+    """Read native BF16 through the provider's ordinary typed copy contract."""
+    if value.element_type() != TensorProto.BFLOAT16:
+        return value.numpy()
+    storage = np.empty(value.shape(), dtype=np.uint16)
+    host = ort.OrtValue.ortvalue_from_numpy_with_onnx_type(
+        storage, TensorProto.BFLOAT16
+    )
+    host.update_inplace(value)
+    return storage.view(bfloat16)
+
 
 # Layering rule for this module:
 #
@@ -156,6 +181,30 @@ def _prepend_path(directory: Path) -> None:
     if str(directory) in current:
         return
     os.environ["PATH"] = str(directory) + os.pathsep + current
+
+
+def create_profiled_session(model_path, devices, request, profile_prefix):
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 2
+    options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+    options.add_session_config_entry("session.use_env_allocators", "1")
+    options.add_provider_for_devices(
+        devices, _parse_ep_options(request.config.getoption("--ep-option"))
+    )
+    options.enable_profiling = True
+    options.profile_file_prefix = str(profile_prefix)
+    return ort.InferenceSession(str(model_path), sess_options=options)
+
+
+def profiled_providers(session):
+    import json
+
+    events = json.loads(Path(session.end_profiling()).read_text())
+    return {
+        event["args"]["provider"]
+        for event in events
+        if "provider" in event.get("args", {})
+    }
 
 
 def _parse_ep_options(raw: list[str]) -> dict[str, str]:

@@ -111,6 +111,13 @@ struct RuntimeState {
   void *workspace;
   size_t workspace_size;
 
+  // Reused by serialized MatMulNBits prefill ops on this session's stream.
+  // Separate from the hipBLASLt workspace, which may grow during GEMM tuning.
+  // Holds the largest expanded FP16 matrix or bounded FP32 tile, not every
+  // layer.
+  void *matmul_nbits_fp16_scratch;
+  size_t matmul_nbits_fp16_scratch_size;
+
   // Host-mapped scratch buffer for tiny host-fed scalars routed away from the
   // GPU pool by hip-materialize-host-scalars.
   // hipHostMalloc(hipHostMallocMapped): host-writable AND GPU-readable.
@@ -290,13 +297,14 @@ struct RuntimeState {
 
   // Error flag used by kernels to report runtime-invalid inputs.
   // 0 = no error, non-zero = error code (currently -1).
-  // device_error_flag is what kernels write. When host_error_flag is non-null
-  // the flag lives in host-mapped coherent memory and device_error_flag is its
-  // device alias: the host resets and reads it with plain loads/stores around
-  // the end-of-graph stream sync, so no per-inference memset, copy, or extra
-  // synchronization is queued for it. Otherwise it is device memory.
+  // When mapped_error_flag is non-null, device_error_flag is its device alias.
+  // The host can reset and read it without a device memset or copy.
   int *device_error_flag;
-  int *host_error_flag;
+  int *mapped_error_flag;
+  // Sticky host-side failures from runtime calls whose status the graph
+  // ignores.
+  int host_error_flag;
+  int execution_status;
   // Set when hipdnn_ep_state_reset_error_flag clears the host-mapped flag and
   // cleared by the hipdnn_ep_stream_sync that completes. Still set at the next
   // reset means the previous inference returned without a completed sync, so
@@ -421,5 +429,10 @@ struct RuntimeState {
 hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
                                         size_t size);
 hipError_t hipdnn_ep_state_device_free(RuntimeState *state, void *ptr);
+const void *hipdnn_ep_dequant_matmul_nbits_fp16(
+    RuntimeState *state, void *stream, const void *weights, const void *scales,
+    const void *zeros, int n, int k, int group_size);
+void *hipdnn_ep_state_ensure_matmul_nbits_scratch(RuntimeState *state,
+                                                  void *stream, size_t bytes);
 
 #endif // HIPDNN_EP_RUNTIME_STATE_INTERNAL_H

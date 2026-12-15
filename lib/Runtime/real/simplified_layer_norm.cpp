@@ -20,6 +20,7 @@
 // shared by all rows in the ordinary case, one per group for a grouped norm.
 
 #include "../debug_log.h"
+#include "../execution_status.h"
 #include "../hipdnn_ep_runtime.h"
 #include "../op_profile.h"
 #include "hip_custom_kernels.h"
@@ -30,8 +31,9 @@
 
 int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
                   int64_t input_num_elements, int64_t scale_num_elements,
-                  int64_t norm_num_elements, int64_t element_size_bytes,
-                  int64_t axis, float epsilon, int64_t stash_type) {
+                  int64_t norm_num_elements, int64_t data_type, int64_t axis,
+                  float epsilon, int64_t stash_type) {
+  ExecutionStatusGuard execution_status(state);
   OP_PROFILE(
       "layernorm",
       [&] {
@@ -94,15 +96,15 @@ int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
   }
 
   int hip_dtype;
-  if (element_size_bytes == 2)
+  if (data_type == HIPDNN_EP_DATATYPE_HALF)
     hip_dtype = HIP_DTYPE_FLOAT16;
-  else if (element_size_bytes == 4)
+  else if (data_type == HIPDNN_EP_DATATYPE_FLOAT)
     hip_dtype = HIP_DTYPE_FLOAT32;
+  else if (data_type == HIPDNN_EP_DATATYPE_BFLOAT16)
+    hip_dtype = HIP_DTYPE_BFLOAT16;
   else {
-    fprintf(stderr,
-            "error: wrap_rms_norm: unsupported element_size %lld "
-            "(supported: 2=fp16, 4=fp32)\n",
-            (long long)element_size_bytes);
+    fprintf(stderr, "wrap_rms_norm: unsupported data_type %lld\n",
+            (long long)data_type);
     return -1;
   }
 
@@ -110,16 +112,17 @@ int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
   const int64_t num_rows = input_num_elements / norm_size;
   const int64_t scale_rows = scale_num_elements / norm_size;
 
-  RUNTIME_DEBUG_LOG("[REAL] wrap_rms_norm: num_rows=%lld, norm_size=%lld, "
-                    "scale_rows=%lld, data_type=%s, epsilon=%e, "
-                    "total_bytes=%lld\n",
-                    (long long)num_rows, (long long)norm_size,
-                    (long long)scale_rows,
-                    (element_size_bytes == 2) ? "f16" : "f32", (double)epsilon,
-                    (long long)(input_num_elements * element_size_bytes));
+  RUNTIME_DEBUG_LOG(
+      "[REAL] wrap_rms_norm: num_rows=%lld, norm_size=%lld, "
+      "scale_rows=%lld, data_type=%s, epsilon=%e, "
+      "total_bytes=%lld\n",
+      (long long)num_rows, (long long)norm_size, (long long)scale_rows,
+      hipdnn_ep_datatype_name(data_type), (double)epsilon,
+      (long long)(input_num_elements * hipdnn_ep_datatype_size(data_type)));
 
-  return hip_rms_norm(hipdnn_ep_state_get_stream(state), input, scale, output,
-                      num_rows, norm_size, scale_rows, epsilon, hip_dtype);
+  return execution_status.Finish(
+      hip_rms_norm(hipdnn_ep_state_get_stream(state), input, scale, output,
+                   num_rows, norm_size, scale_rows, epsilon, hip_dtype));
 }
 
 int wrap_gated_rms_norm(RuntimeState *state, void *input, void *scale,
@@ -340,11 +343,16 @@ int wrap_hyper_connection_up_pre_mix(
         state, op_state_slot, silu_out, weights, scales, streams, output, rows,
         N, K, bits, block_size, /*elem_size=*/2, scale_elem_size, branches,
         hidden, reduction_scale, a_quant, a_scale);
-  if (wrap_matmul_nbits(state, op_state_slot, silu_out, weights, scales,
-                        zero_points, /*g_idx=*/nullptr, bias, gate, M, N, K,
-                        batch_count, bits, block_size, /*elem_size=*/2,
-                        zp_elem_size, scale_elem_size) != 0)
+  if (scale_elem_size != 2 && scale_elem_size != 4)
     return -1;
+  const int64_t scale_data_type = scale_elem_size == 2 ? HIPDNN_EP_DATATYPE_HALF
+                                                      : HIPDNN_EP_DATATYPE_FLOAT;
+  const int status = wrap_matmul_nbits(
+      state, op_state_slot, silu_out, weights, scales, zero_points,
+      /*g_idx=*/nullptr, bias, gate, M, N, K, batch_count, bits, block_size,
+      HIPDNN_EP_DATATYPE_HALF, zp_elem_size, scale_data_type);
+  if (status != 0)
+    return status;
   return wrap_hyper_connection_pre_mix(
       state, streams, gate, output, stream_num_elements, branches, hidden,
       /*feature_gate=*/1, gate_sigmoid, /*element_size_bytes=*/2,

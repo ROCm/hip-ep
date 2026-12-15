@@ -3,6 +3,7 @@
  * Licensed under the MIT License.
  */
 #include "../debug_log.h"
+#include "../execution_status.h"
 #include "../hipdnn_ep_runtime.h"
 #include "../op_profile.h"
 #include "../op_state.h"
@@ -76,12 +77,12 @@ extern "C" int8_t hipdnn_ep_op_state_construct_optensor(RuntimeState *state,
 // Currently supported tensor_ops: MUL, ADD, MIN, MAX
 //===----------------------------------------------------------------------===//
 
-int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
-                     void *rhs, void *output, int64_t lhs_n, int64_t lhs_c,
-                     int64_t lhs_h, int64_t lhs_w, int64_t rhs_n, int64_t rhs_c,
-                     int64_t rhs_h, int64_t rhs_w, int64_t out_n, int64_t out_c,
-                     int64_t out_h, int64_t out_w, int64_t data_type,
-                     int64_t tensor_op) {
+static int RunElementwise(RuntimeState *state, int op_state_slot, void *lhs,
+                          void *rhs, void *output, int64_t lhs_n, int64_t lhs_c,
+                          int64_t lhs_h, int64_t lhs_w, int64_t rhs_n,
+                          int64_t rhs_c, int64_t rhs_h, int64_t rhs_w,
+                          int64_t out_n, int64_t out_c, int64_t out_h,
+                          int64_t out_w, int64_t data_type, int64_t tensor_op) {
   OP_PROFILE(
       "elementwise",
       [&] {
@@ -165,6 +166,10 @@ int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
         return -1;
       }
       return 0;
+    }
+    if (data_type == HIPDNN_EP_DATATYPE_BFLOAT16) {
+      fprintf(stderr, "[elementwise-empty] invalid BF16 broadcast shape\n");
+      return -1;
     }
     // Neither operand matches OUT — undefined broadcast. Zero-fill OUT
     // as a safe default (matches CPU treating empty as additive identity
@@ -332,6 +337,18 @@ int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
   fprintf(stderr, "error: wrap_elementwise: not support datatype: %s, op: %s\n",
           type_name, op_name);
   return -1;
+}
+
+int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
+                     void *rhs, void *output, int64_t lhs_n, int64_t lhs_c,
+                     int64_t lhs_h, int64_t lhs_w, int64_t rhs_n, int64_t rhs_c,
+                     int64_t rhs_h, int64_t rhs_w, int64_t out_n, int64_t out_c,
+                     int64_t out_h, int64_t out_w, int64_t data_type,
+                     int64_t tensor_op) {
+  ExecutionStatusGuard execution_status(state);
+  return execution_status.Finish(RunElementwise(
+      state, op_state_slot, lhs, rhs, output, lhs_n, lhs_c, lhs_h, lhs_w, rhs_n,
+      rhs_c, rhs_h, rhs_w, out_n, out_c, out_h, out_w, data_type, tensor_op));
 }
 
 static int sub_hipdnn_to_hip_dtype(int64_t hipdnn_type) {

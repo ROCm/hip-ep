@@ -3,6 +3,7 @@
  * Licensed under the MIT License.
  */
 #include "../debug_log.h"
+#include "../execution_status.h"
 #include "../hipdnn_ep_runtime.h"
 #include "../op_profile.h"
 #include "hip_custom_kernels.h"
@@ -54,6 +55,7 @@ static int hipdnn_ep_to_hip_dtype_elementwise_unary(int64_t data_type) {
 extern "C" int hip_softmax_typed(RuntimeState *state, const void *input,
                                  void *output, int64_t rows, int64_t cols,
                                  int64_t data_type) {
+  ExecutionStatusGuard execution_status(state);
   RuntimeState *st = state;
   OP_PROFILE(
       "softmax",
@@ -66,14 +68,16 @@ extern "C" int hip_softmax_typed(RuntimeState *state, const void *input,
   // A nonzero status also goes to the device error flag for compatibility
   // with older artifacts.
   auto finish = [&](int status) {
+    if (status > 0)
+      status = hipdnn_device_execution_status(status);
     if (status != 0)
       hipdnn_ep_state_set_error_flag(state, status);
-    return status;
+    return execution_status.Finish(status);
   };
 
   // An empty tensor has nothing to normalize; its buffers may be null.
   if (rows == 0 || cols == 0)
-    return 0;
+    return finish(0);
   if (!state || !input || !output) {
     fprintf(stderr, "[REAL] hip_softmax_typed: null argument\n");
     return finish(-1);
@@ -385,6 +389,7 @@ int wrap_lrn(RuntimeState *state, const void *input, void *output, int64_t n,
 int wrap_swish(RuntimeState *state, void *input, void *output,
                int64_t num_elements, int64_t data_type, double alpha,
                double input_scale) {
+  ExecutionStatusGuard status_guard(state);
   OP_PROFILE(
       "swish",
       [&] {
@@ -393,8 +398,14 @@ int wrap_swish(RuntimeState *state, void *input, void *output,
         return std::string(b);
       },
       state);
-  if (!state || !input || !output) {
-    fprintf(stderr, "error: [REAL] wrap_swish: null argument\n");
+  if (!state || num_elements < 0) {
+    fprintf(stderr, "[REAL] wrap_swish: invalid state or element count\n");
+    return -1;
+  }
+  if (num_elements == 0)
+    return status_guard.Finish(0);
+  if (!input || !output) {
+    fprintf(stderr, "[REAL] wrap_swish: null argument\n");
     return -1;
   }
 
@@ -414,13 +425,12 @@ int wrap_swish(RuntimeState *state, void *input, void *output,
   int result = hip_swish(stream, input, output, num_elements, hip_dtype, alpha,
                          input_scale);
   if (result != 0) {
-    fprintf(stderr, "error: [REAL] wrap_swish: kernel launch failed (%d)\n",
-            result);
-    return -1;
+    fprintf(stderr, "[REAL] wrap_swish: kernel launch failed (%d)\n", result);
+    return status_guard.Finish(result);
   }
 
   RUNTIME_DEBUG_LOG("[REAL] wrap_swish: completed successfully\n");
-  return 0;
+  return status_guard.Finish(0);
 }
 
 int wrap_swiglu(RuntimeState *state, void *gate, void *up, void *output,

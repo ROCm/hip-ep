@@ -94,6 +94,12 @@ struct HcPreMixGemmFusion
     if (xType.getElementType() != aType.getElementType() ||
         yType.getElementType() != aType.getElementType())
       return rewriter.notifyMatchFailure(preMix, "element types differ");
+    auto activationType = aType.getElementType();
+    auto scaleType = mlir::cast<mlir::ShapedType>(gemm.getScales().getType())
+                         .getElementType();
+    if ((!activationType.isF16() && !activationType.isF32()) ||
+        (!scaleType.isF16() && !scaleType.isF32()))
+      return rewriter.notifyMatchFailure(gemm, "fused ABI requires f16 or f32");
 
     llvm::SmallVector<mlir::tensor::DimOp> dimUsers;
     for (mlir::Operation *user : gate.getUsers()) {
@@ -126,7 +132,8 @@ struct HcPreMixGemmFusion
         gemm.getA(), gemm.getB(), gemm.getScales(), preMix.getStreams(),
         preMix.getOutput(), preMix.getQuantOutputs(), gemm.getKAttr(),
         gemm.getNAttr(), gemm.getBitsAttr(), gemm.getBlockSizeAttr(),
-        gemm.getScaleElemSizeAttr(), preMix.getBranchesAttr(),
+        rewriter.getI64IntegerAttr(scaleType.getIntOrFloatBitWidth() / 8),
+        preMix.getBranchesAttr(),
         preMix.getHiddenAttr(), preMix.getReductionScaleAttr(),
         preMix.getQuantBlockSizeAttr());
     rewriter.replaceOp(preMix, fused->getResults());
