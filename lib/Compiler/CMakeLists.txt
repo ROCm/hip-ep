@@ -14,6 +14,10 @@ add_library(LibHipCompiler STATIC
   # cmake/HipEpPlugins.cmake); empty => dispatch is a no-op.
   StaticPlugins.cpp
 )
+# Libraries the model runtime's backend components call (lib/CMakeLists.txt).
+list(JOIN HIP_EP_RUNTIME_LIBRARIES "," _hip_ep_runtime_libraries)
+target_compile_definitions(LibHipCompiler PRIVATE
+  "HIP_EP_RUNTIME_LIBRARIES=\"${_hip_ep_runtime_libraries}\"")
 
 # rocMLIR kernel compilation. Attached here rather than to
 # hip-rocmlir-compiler so that everything linking LibHipCompiler -- including
