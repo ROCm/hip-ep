@@ -423,11 +423,14 @@ func.func @qdq_max_pool_padded_i8(%ctx: !hip.context,
 // -----
 
 // An average is not a code of the input, so the chain stays.
+// The round trip leaves the chain as it is; the pool then takes the two as
+// the quantized I/O of its float kernel (qdq_kernel_io.mlir).
 // CHECK-LABEL: func.func @average_pool_stays
-// CHECK:         %[[DQ:.*]] = hip.dequantize_linear
-// CHECK:         %[[P:.*]] = hip.pool(%{{.*}}) ins(%[[DQ]] : tensor<1x4x8x8xf32>)
-// CHECK:         %[[Q:.*]] = hip.quantize_linear(%{{.*}}) ins(%[[P]],
-// CHECK:         return %[[Q]]
+// CHECK-NOT:     hip.dequantize_linear
+// CHECK:         %[[P:.*]] = hip.pool(%{{.*}}) ins(%{{.*}} : tensor<1x4x8x8xui8>)
+// CHECK-SAME:    qdq_input_scale
+// CHECK-NOT:     hip.quantize_linear
+// CHECK:         return %[[P]]
 func.func @average_pool_stays(%ctx: !hip.context,
     %x: tensor<1x4x8x8xui8>) -> tensor<1x4x4x4xui8> {
   %scale = hip.constant {value = dense<1.250000e-01> : tensor<f32>} : tensor<f32>
@@ -459,11 +462,14 @@ func.func @average_pool_stays(%ctx: !hip.context,
 // -----
 
 // The integer pool kernel has 8-bit storage only.
+// The round trip leaves the chain as it is; the pool then takes the two as
+// the quantized I/O of its float kernel (qdq_kernel_io.mlir).
 // CHECK-LABEL: func.func @max_pool_ui16_stays
-// CHECK:         %[[DQ:.*]] = hip.dequantize_linear
-// CHECK:         %[[P:.*]] = hip.pool(%{{.*}}) ins(%[[DQ]] : tensor<1x4x8x8xf32>)
-// CHECK:         %[[Q:.*]] = hip.quantize_linear(%{{.*}}) ins(%[[P]],
-// CHECK:         return %[[Q]]
+// CHECK-NOT:     hip.dequantize_linear
+// CHECK:         %[[P:.*]] = hip.pool(%{{.*}}) ins(%{{.*}} : tensor<1x4x8x8xui16>)
+// CHECK-SAME:    qdq_input_scale
+// CHECK-NOT:     hip.quantize_linear
+// CHECK:         return %[[P]]
 func.func @max_pool_ui16_stays(%ctx: !hip.context,
     %x: tensor<1x4x8x8xui16>) -> tensor<1x4x4x4xui16> {
   %scale = hip.constant {value = dense<1.250000e-01> : tensor<f32>} : tensor<f32>
@@ -497,11 +503,14 @@ func.func @max_pool_ui16_stays(%ctx: !hip.context,
 // ceil_mode with stride 3 on 8 elements: the fourth window starts at
 // 3 * 3 = 9, past the input, and holds pad cells only. The float kernel
 // writes the lowest float there and the integer kernel 0.
+// The round trip leaves the chain as it is; the pool then takes the two as
+// the quantized I/O of its float kernel (qdq_kernel_io.mlir).
 // CHECK-LABEL: func.func @max_pool_window_of_pads_stays
-// CHECK:         %[[DQ:.*]] = hip.dequantize_linear
-// CHECK:         %[[P:.*]] = hip.pool(%{{.*}}) ins(%[[DQ]] : tensor<1x4x8x8xf32>)
-// CHECK:         %[[Q:.*]] = hip.quantize_linear(%{{.*}}) ins(%[[P]],
-// CHECK:         return %[[Q]]
+// CHECK-NOT:     hip.dequantize_linear
+// CHECK:         %[[P:.*]] = hip.pool(%{{.*}}) ins(%{{.*}} : tensor<1x4x8x8xui8>)
+// CHECK-SAME:    qdq_input_scale
+// CHECK-NOT:     hip.quantize_linear
+// CHECK:         return %[[P]]
 func.func @max_pool_window_of_pads_stays(%ctx: !hip.context,
     %x: tensor<1x4x8x8xui8>) -> tensor<1x4x4x4xui8> {
   %scale = hip.constant {value = dense<1.250000e-01> : tensor<f32>} : tensor<f32>
@@ -534,11 +543,14 @@ func.func @max_pool_window_of_pads_stays(%ctx: !hip.context,
 
 // A dilated window whose two taps straddle the one input element (they read
 // -1 and 1): it holds pad cells only, like the window past the end above.
+// The round trip leaves the chain as it is; the pool then takes the two as
+// the quantized I/O of its float kernel (qdq_kernel_io.mlir).
 // CHECK-LABEL: func.func @max_pool_dilated_window_of_pads_stays
-// CHECK:         %[[DQ:.*]] = hip.dequantize_linear
-// CHECK:         %[[P:.*]] = hip.pool(%{{.*}}) ins(%[[DQ]] : tensor<1x1x1x1xf32>)
-// CHECK:         %[[Q:.*]] = hip.quantize_linear(%{{.*}}) ins(%[[P]],
-// CHECK:         return %[[Q]]
+// CHECK-NOT:     hip.dequantize_linear
+// CHECK:         %[[P:.*]] = hip.pool(%{{.*}}) ins(%{{.*}} : tensor<1x1x1x1xi8>)
+// CHECK-SAME:    qdq_input_scale
+// CHECK-NOT:     hip.quantize_linear
+// CHECK:         return %[[P]]
 func.func @max_pool_dilated_window_of_pads_stays(%ctx: !hip.context,
     %x: tensor<1x1x1x1xi8>) -> tensor<1x1x1x1xi8> {
   %scale = hip.constant {value = dense<1.250000e-01> : tensor<f32>} : tensor<f32>
@@ -572,11 +584,14 @@ func.func @max_pool_dilated_window_of_pads_stays(%ctx: !hip.context,
 // A different scale on the quantize: the pool could still run on the codes,
 // but a requantization would be left, which this elimination does not
 // create.
+// The round trip leaves the chain as it is; the pool then takes the two as
+// the quantized I/O of its float kernel (qdq_kernel_io.mlir).
 // CHECK-LABEL: func.func @max_pool_different_scale_stays
-// CHECK:         %[[DQ:.*]] = hip.dequantize_linear
-// CHECK:         %[[P:.*]] = hip.pool(%{{.*}}) ins(%[[DQ]] : tensor<1x4x8x8xf32>)
-// CHECK:         %[[Q:.*]] = hip.quantize_linear(%{{.*}}) ins(%[[P]],
-// CHECK:         return %[[Q]]
+// CHECK-NOT:     hip.dequantize_linear
+// CHECK:         %[[P:.*]] = hip.pool(%{{.*}}) ins(%{{.*}} : tensor<1x4x8x8xui8>)
+// CHECK-SAME:    qdq_input_scale
+// CHECK-NOT:     hip.quantize_linear
+// CHECK:         return %[[P]]
 func.func @max_pool_different_scale_stays(%ctx: !hip.context,
     %x: tensor<1x4x8x8xui8>) -> tensor<1x4x4x4xui8> {
   %scale = hip.constant {value = dense<1.250000e-01> : tensor<f32>} : tensor<f32>

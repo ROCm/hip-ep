@@ -1618,6 +1618,21 @@ int wrap_pool(RuntimeState *state, void *input, void *output, void *indices,
               int64_t p1, int64_t p2, int64_t dil0, int64_t dil1, int64_t dil2,
               int64_t storage_order, int64_t ceil_mode, int64_t has_indices,
               int64_t count_include_pad, int64_t p);
+// hip.pool with quantized I/O (its qdq_* attributes): the arguments of
+// wrap_pool, then the parameters of the two ends. input and output hold codes
+// of data_type (INT8, UINT8, INT16 or UINT16); the kernel dequantizes what it
+// reads, reduces each window in float as wrap_pool does and quantizes what
+// it writes. No argmax indices (`indices` null, has_indices 0).
+int wrap_pool_qdq(RuntimeState *state, void *input, void *output, void *indices,
+                  int64_t data_type, int64_t pool_mode, int64_t spatial_rank,
+                  int64_t N, int64_t C, int64_t in0, int64_t in1, int64_t in2,
+                  int64_t out0, int64_t out1, int64_t out2, int64_t k0,
+                  int64_t k1, int64_t k2, int64_t s0, int64_t s1, int64_t s2,
+                  int64_t p0, int64_t p1, int64_t p2, int64_t dil0,
+                  int64_t dil1, int64_t dil2, int64_t storage_order,
+                  int64_t ceil_mode, int64_t has_indices,
+                  int64_t count_include_pad, int64_t p, float input_scale,
+                  int64_t input_zp, float output_scale, int64_t output_zp);
 // Resize wrapper (uses custom HIP kernel).
 // Spatial-axis-only resize over (N, C, D_1[, D_2[, D_3]]) input; (N, C)
 // pass-through.  `mode` (0=nearest, 1=linear), `coord_transform`
@@ -1727,6 +1742,17 @@ int wrap_layer_normalization(RuntimeState *state, void *input, void *scale,
                              int64_t scale_num_elements,
                              int64_t element_size_bytes, int64_t axis,
                              float epsilon, int64_t stash_type);
+// hip.layer_norm with quantized I/O (its qdq_* attributes): the arguments of
+// wrap_layer_normalization, the type of the codes (data_type: INT8, UINT8,
+// INT16 or UINT16; element_size_bytes is their size) and the parameters of
+// the two ends. input and output hold codes; scale and bias are fp32; mean
+// and inv_std are null.
+int wrap_layer_normalization_qdq(
+    RuntimeState *state, void *input, void *scale, void *bias, void *output,
+    void *mean, void *inv_std, int64_t input_num_elements,
+    int64_t scale_num_elements, int64_t element_size_bytes, int64_t axis,
+    float epsilon, int64_t stash_type, int64_t data_type, float input_scale,
+    int64_t input_zp, float output_scale, int64_t output_zp);
 
 // Residual add fused with LayerNormalization over the last axis
 // (hip.skip_layer_norm). beta, bias and input_skip_bias_sum may be nullptr.
@@ -1739,6 +1765,17 @@ int wrap_skip_layer_norm(RuntimeState *state, void *input, void *skip,
                          int64_t skip_num_elements, int64_t gamma_num_elements,
                          int64_t element_size_bytes, float epsilon,
                          int32_t round_sum);
+// hip.skip_layer_norm with quantized I/O: the arguments of
+// wrap_skip_layer_norm, the type of the codes (data_type), the parameters of
+// the input and the output, and those of the skip. input, skip and output
+// hold codes; gamma, beta and bias are fp32; there is no sum output.
+int wrap_skip_layer_norm_qdq(
+    RuntimeState *state, void *input, void *skip, void *gamma, void *beta,
+    void *bias, void *output, void *input_skip_bias_sum,
+    int64_t input_num_elements, int64_t skip_num_elements,
+    int64_t gamma_num_elements, int64_t element_size_bytes, float epsilon,
+    int32_t round_sum, int64_t data_type, float input_scale, int64_t input_zp,
+    float output_scale, int64_t output_zp, float skip_scale, int64_t skip_zp);
 
 // InstanceNormalization: y = scale * (x - mean) / sqrt(var + epsilon) + B
 // with mean/var over spatial axes of each (N, C) slice. Input is (N,C,D1..Dn).
@@ -1746,6 +1783,15 @@ int wrap_instance_normalization(RuntimeState *state, void *input, void *scale,
                                 void *bias, void *output, int64_t n, int64_t c,
                                 int64_t spatial, int64_t data_type,
                                 float epsilon);
+// The same with quantized I/O (the op's qdq_* attributes): input and output
+// hold codes of data_type (INT8, UINT8, INT16 or UINT16), scale and bias are
+// fp32, and the four trailing arguments are the parameters of the two ends.
+int wrap_instance_normalization_qdq(RuntimeState *state, void *input,
+                                    void *scale, void *bias, void *output,
+                                    int64_t n, int64_t c, int64_t spatial,
+                                    int64_t data_type, float epsilon,
+                                    float input_scale, int64_t input_zp,
+                                    float output_scale, int64_t output_zp);
 
 // BatchNormalization inference:
 //   y = scale * (x - mean) / sqrt(var + epsilon) + B
@@ -1754,6 +1800,15 @@ int wrap_batch_normalization(RuntimeState *state, void *input, void *scale,
                              void *bias, void *mean, void *variance,
                              void *output, int64_t n, int64_t c,
                              int64_t spatial, int64_t data_type, float epsilon);
+// The same with quantized I/O, as wrap_instance_normalization_qdq: codes of
+// data_type in input and output; fp32 scale, bias, mean and variance.
+int wrap_batch_normalization_qdq(RuntimeState *state, void *input, void *scale,
+                                 void *bias, void *mean, void *variance,
+                                 void *output, int64_t n, int64_t c,
+                                 int64_t spatial, int64_t data_type,
+                                 float epsilon, float input_scale,
+                                 int64_t input_zp, float output_scale,
+                                 int64_t output_zp);
 
 // com.microsoft GroupNorm. channels_last 0 is NCHW, 1 is NHWC.
 // activation 0 is none, 1 is SiLU after the affine transform.
@@ -1761,6 +1816,13 @@ int wrap_group_norm(RuntimeState *state, void *input, void *scale, void *bias,
                     void *output, int64_t n, int64_t c, int64_t spatial,
                     int64_t groups, int64_t channels_last, int64_t activation,
                     int64_t data_type, float epsilon);
+// The same with quantized I/O, as wrap_instance_normalization_qdq.
+int wrap_group_norm_qdq(RuntimeState *state, void *input, void *scale,
+                        void *bias, void *output, int64_t n, int64_t c,
+                        int64_t spatial, int64_t groups, int64_t channels_last,
+                        int64_t activation, int64_t data_type, float epsilon,
+                        float input_scale, int64_t input_zp, float output_scale,
+                        int64_t output_zp);
 
 // com.microsoft GatedRMSNorm:
 //   y = x * rsqrt(mean(x^2) + epsilon) * scale * act(gate)
@@ -2507,6 +2569,14 @@ int wrap_tanh(RuntimeState *state, void *input, void *output,
 // data_type: HIPDNN_EP_DATATYPE_* (supports FLOAT, HALF, BFLOAT16)
 int hip_softmax_typed(RuntimeState *state, const void *input, void *output,
                       int64_t rows, int64_t cols, int64_t data_type);
+// The same with quantized I/O: input and output hold codes of data_type
+// (INT8, UINT8, INT16 or UINT16) and the kernel computes
+//   out = saturate(round(softmax((in - input_zp) * input_scale) / output_scale)
+//                  + output_zp)
+int hip_softmax_typed_qdq(RuntimeState *state, const void *input, void *output,
+                          int64_t rows, int64_t cols, int64_t data_type,
+                          float input_scale, int64_t input_zp,
+                          float output_scale, int64_t output_zp);
 
 int wrap_log(RuntimeState *state, void *input, void *output,
              int64_t num_elements, int64_t data_type);

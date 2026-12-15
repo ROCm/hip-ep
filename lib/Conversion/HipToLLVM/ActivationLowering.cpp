@@ -671,17 +671,17 @@ struct MiopenSoftmaxOpLowering
 
     SmallVector<Type> paramTypes = {ptrType,   ptrType,   ptrType,
                                     indexType, indexType, indexType};
-    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
-        rewriter, module, kSoftmaxTyped, paramTypes, voidType);
-    if (failed(funcOp))
-      return failure();
 
     auto inputMemrefType = cast<MemRefType>(op.getInput().getType());
     int rank = inputMemrefType.getRank();
     MemRefDescriptor inputDesc(adaptor.getInput());
 
+    // With quantized I/O the element type is the storage type of the codes
+    // (the verifier holds it to 8 or 16 bits) and the entry takes the
+    // parameters behind the float entry's arguments.
+    std::optional<QdqIo> qdqIo = getQdqIo(op.getOperation());
     Type elemType = inputMemrefType.getElementType();
-    if (!elemType.isF16() && !elemType.isBF16() && !elemType.isF32())
+    if (!qdqIo && !elemType.isF16() && !elemType.isBF16() && !elemType.isF32())
       return op.emitOpError("hip_softmax_typed: unsupported element type; "
                             "only fp16/bf16/fp32 are supported");
     if (rank < 1)
@@ -706,7 +706,14 @@ struct MiopenSoftmaxOpLowering
         rows,
         cols,
         dataType};
+    if (qdqIo)
+      appendQdqIoArgs(*qdqIo, rewriter, loc, paramTypes, args);
 
+    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+        rewriter, module, qdqIo ? kSoftmaxTypedQdq : kSoftmaxTyped, paramTypes,
+        voidType);
+    if (failed(funcOp))
+      return failure();
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
     return success();

@@ -192,13 +192,16 @@ module {
       domain_name = "com.microsoft", function_name = "QLinearAveragePool"
     } : (tensor<1x4x5x5xui8>, tensor<f32>, tensor<ui8>, tensor<f32>, tensor<ui8>) -> tensor<1x4x3x3xui8>
 
+    // The dequantize and the quantize of the decomposition move into the
+    // pool kernel (hip-fusion-transform, QdqKernelIo.pdll).
     // CHECK-NOT: onnx.Custom
-    // CHECK: hip.dequantize_linear
-    // CHECK: hip.pool
+    // CHECK-NOT: hip.dequantize_linear
+    // CHECK: hip.pool(%{{.*}}) ins(%{{.*}} : tensor<1x4x5x5xui8>) outs(%{{.*}} : tensor<1x4x3x3xui8>)
     // CHECK-SAME: count_include_pad = 1
     // CHECK-SAME: kernel_shape = [3, 3]
     // CHECK-SAME: pool_mode = 0
-    // CHECK: hip.quantize_linear
+    // CHECK-SAME: qdq_input_scale = 1.000000e-01 : f32, qdq_input_zp = 2 : i64, qdq_output_scale = 5.000000e-02 : f32, qdq_output_zp = 1 : i64
+    // CHECK-NOT: hip.quantize_linear
     return %y : tensor<1x4x3x3xui8>
   }
 
@@ -256,7 +259,8 @@ module {
 
     // CHECK-NOT: onnx.Custom
     // CHECK: hip.pool
-    // CHECK: hip.quantize_linear
+    // CHECK-SAME: qdq_output_scale = 5.000000e-02 : f32, qdq_output_zp = 0 : i64
+    // CHECK-NOT: hip.quantize_linear
     return %y : tensor<1x4x3x3xui8>
   }
 

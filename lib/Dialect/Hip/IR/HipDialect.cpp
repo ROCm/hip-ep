@@ -4,6 +4,7 @@
  */
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/IR/HipQdqIo.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/TypeSwitch.h"
@@ -1672,15 +1673,29 @@ LogicalResult SkipLayerNormOp::verify() {
     dataOperands.push_back(out);
 
   // The runtime reads every operand as the input's element type, f16 or f32,
-  // and takes gamma's element count as the row length.
+  // and takes gamma's element count as the row length. With quantized I/O
+  // the two inputs and the one output hold codes of one integer type and
+  // gamma, beta and bias are fp32.
   auto inputType = cast<ShapedType>(getInput().getType());
   Type elemType = inputType.getElementType();
-  if (!elemType.isF16() && !elemType.isF32())
-    return emitOpError("expected f16 or f32 elements, got ") << elemType;
-  for (Value v : dataOperands)
-    if (cast<ShapedType>(v.getType()).getElementType() != elemType)
-      return emitOpError("expected all operands to have element type ")
-             << elemType;
+  if (getQdqIo(getOperation())) {
+    if (numOutputs != 1)
+      return emitOpError("with qdq_* attributes has one output");
+    for (Value v : {getGamma(), getBeta(), getBias()})
+      if (v && !cast<ShapedType>(v.getType()).getElementType().isF32())
+        return emitOpError(
+            "with qdq_* attributes takes fp32 gamma, beta and bias");
+  } else {
+    if (!elemType.isF16() && !elemType.isF32())
+      return emitOpError("expected f16 or f32 elements, got ") << elemType;
+    for (Value v : dataOperands)
+      if (cast<ShapedType>(v.getType()).getElementType() != elemType)
+        return emitOpError("expected all operands to have element type ")
+               << elemType;
+  }
+  if (failed(verifyQdqIo(getOperation(), getInput(), getOutputs().front())) ||
+      failed(verifyQdqSecondInput(getOperation(), getInput(), getSkip())))
+    return failure();
   // The kernel writes each output with the input's element count.
   if (inputType.hasRank()) {
     for (Value out : getOutputs()) {
@@ -1736,7 +1751,12 @@ LogicalResult LayerNormOp::verify() {
     dataOperands.push_back(b);
   for (Value out : getOutputs())
     dataOperands.push_back(out);
-  return verifyDpsComputeOp(*this, dataOperands, /*numInits=*/numOutputs);
+  if (failed(verifyDpsComputeOp(*this, dataOperands, /*numInits=*/numOutputs)))
+    return failure();
+  // Quantized I/O covers the normalized rows: no quantized mean / inv_std.
+  if (getQdqIo(getOperation()) && numOutputs != 1)
+    return emitOpError("with qdq_* attributes has one output");
+  return verifyQdqIo(getOperation(), getInput(), getOutputs().front());
 }
 
 //===----------------------------------------------------------------------===//
@@ -1757,6 +1777,13 @@ LogicalResult InstanceNormOp::verify() {
   SmallVector<Value> dataOperands{getInput(), getScale(), getBias(),
                                   getOutput()};
   if (failed(verifyDpsComputeOp(*this, dataOperands, /*numInits=*/1)))
+    return failure();
+  // With quantized I/O the tensor holds codes; scale and bias stay fp32.
+  if (getQdqIo(getOperation()))
+    for (Value v : {getScale(), getBias()})
+      if (!cast<ShapedType>(v.getType()).getElementType().isF32())
+        return emitOpError("with qdq_* attributes takes fp32 scale and bias");
+  if (failed(verifyQdqIo(getOperation(), getInput(), getOutput())))
     return failure();
 
   auto rankedShape = [](Type t) -> std::optional<int64_t> {
@@ -1802,6 +1829,15 @@ LogicalResult BatchNormOp::verify() {
   SmallVector<Value> dataOperands{getInput(), getScale(),    getBias(),
                                   getMean(),  getVariance(), getOutput()};
   if (failed(verifyDpsComputeOp(*this, dataOperands, /*numInits=*/1)))
+    return failure();
+  // With quantized I/O the tensor holds codes; the per-channel vectors stay
+  // fp32.
+  if (getQdqIo(getOperation()))
+    for (Value v : {getScale(), getBias(), getMean(), getVariance()})
+      if (!cast<ShapedType>(v.getType()).getElementType().isF32())
+        return emitOpError("with qdq_* attributes takes fp32 scale, bias, "
+                           "mean and variance");
+  if (failed(verifyQdqIo(getOperation(), getInput(), getOutput())))
     return failure();
 
   auto rankedShape = [](Type t) -> std::optional<int64_t> {
@@ -1852,6 +1888,13 @@ LogicalResult GroupNormOp::verify() {
   SmallVector<Value> dataOperands{getInput(), getScale(), getBias(),
                                   getOutput()};
   if (failed(verifyDpsComputeOp(*this, dataOperands, /*numInits=*/1)))
+    return failure();
+  // With quantized I/O the tensor holds codes; scale and bias stay fp32.
+  if (getQdqIo(getOperation()))
+    for (Value v : {getScale(), getBias()})
+      if (!cast<ShapedType>(v.getType()).getElementType().isF32())
+        return emitOpError("with qdq_* attributes takes fp32 scale and bias");
+  if (failed(verifyQdqIo(getOperation(), getInput(), getOutput())))
     return failure();
 
   auto rankedShape = [](Type t) -> std::optional<int64_t> {
@@ -2499,7 +2542,10 @@ void MiopenSoftmaxOp::getEffects(
 }
 
 LogicalResult MiopenSoftmaxOp::verify() {
-  return verifyDpsComputeOp(*this, {getInput(), getOutput()}, /*numInits=*/1);
+  if (failed(
+          verifyDpsComputeOp(*this, {getInput(), getOutput()}, /*numInits=*/1)))
+    return failure();
+  return verifyQdqIo(getOperation(), getInput(), getOutput());
 }
 
 ParseResult MiopenSoftmaxOp::parse(OpAsmParser &parser,
@@ -3128,6 +3174,16 @@ LogicalResult GegluOp::verify() {
 //===----------------------------------------------------------------------===//
 
 MutableOperandRange PoolOp::getDpsInitsMutable() { return getOutputsMutable(); }
+
+LogicalResult PoolOp::verify() {
+  // Quantized I/O covers the pooled values; there is no quantized form of
+  // the argmax indices.
+  if (getQdqIo(getOperation()) && getOutputs().size() != 1)
+    return emitOpError("with qdq_* attributes has one output");
+  if (getOutputs().empty())
+    return success();
+  return verifyQdqIo(getOperation(), getInput(), getOutputs().front());
+}
 
 void PoolOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
