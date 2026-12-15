@@ -498,20 +498,33 @@ Token divergence is not inherent to DFlash: the original PyTorch implementation 
 These should be the results seen:
 
 
-| **Metric**                     | **Windowed crop/no-replay** | **Non-windowed replay** |
-| ------------------------------ | --------------------------- | ----------------------- |
-| Clean OGA                      | 12.83 tok/s                 | 13.75 tok/s             |
-| DFlash B7                      | 32.75 tok/s                 | 26.96 tok/s             |
-| Speedup vs clean               | 2.55×                       | 1.96×                   |
-| Adapter ground-truth GSM8K     | 77/100                      | 77/100                  |
-| DFlash ground-truth GSM8K      | 77/100                      | 76/100                  |
-| DFlash vs adapter boxed parity | 82/82                       | 81/81                   |
+| **Metric**                       | **Windowed crop/no-replay** | **Non-windowed replay** |
+| -------------------------------- | --------------------------- | ----------------------- |
+| Clean OGA                        | 12.84 tok/s                 | 13.75 tok/s             |
+| DFlash B7, GPU draft             | 42.39 tok/s                 | 33.27 tok/s             |
+| Speedup vs clean                 | 3.30×                       | 2.42×                   |
+| Clean OGA ground-truth GSM8K     | 77/100                      | 77/100                  |
+| DFlash ground-truth GSM8K        | 76/100                      | 76/100                  |
+| DFlash vs clean OGA boxed parity | 81/81                       | 80/80                   |
+
+Drafting on the GPU instead of the CPU:
+
+| **Rollback mode**       | **Draft device** | **Clean OGA** | **DFlash B7** | **Speedup vs clean** |
+| ----------------------- | ---------------- | ------------- | ------------- | -------------------- |
+| Windowed crop/no-replay | CPU              | 12.83 tok/s   | 32.75 tok/s   | 2.55×                |
+| Windowed crop/no-replay | GPU              | 12.84 tok/s   | 42.39 tok/s   | 3.30×                |
+| Non-windowed replay     | CPU              | 13.75 tok/s   | 26.96 tok/s   | 1.96×                |
+| Non-windowed replay     | GPU              | 13.75 tok/s   | 33.27 tok/s   | 2.42×                |
 
 These numbers were measured once per mode on gfx1151, with each mode in its
 own process and the machine cooled to 45°C or below before each run. Running
 all three modes back to back in one process, as the commands above do, can
 thermally throttle the later modes. To reproduce these numbers, run each mode
 separately with `--modes clean_oga`, `--modes adapter_baseline`, or
-`--modes dflash`, and let the machine cool between runs. The original
-November 2026 measurement on the previous runtime stack was 2.56× windowed and
-1.99× non-windowed.
+`--modes dflash`, and let the machine cool between runs. Add
+`--draft-device cpu` to reproduce the CPU-draft rows. The CPU-draft and
+non-windowed clean OGA numbers were measured on OGA v0.19; rerunning windowed
+clean OGA on the current stack reproduced its earlier result (12.83 tok/s)
+with identical output. The original November 2026 measurement on the previous
+runtime stack, with the draft on the CPU, was 2.56× windowed and 1.99×
+non-windowed.
