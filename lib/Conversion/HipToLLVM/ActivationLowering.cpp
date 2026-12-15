@@ -710,11 +710,12 @@ struct MiopenSoftmaxOpLowering
     if (qdqIo)
       appendQdqIoArgs(*qdqIo, rewriter, loc, paramTypes, args);
 
-    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
-        rewriter, module,
-        qdqIo ? kSoftmaxTypedQdq
-              : op.getLogOutput() ? kLogSoftmaxTyped : kSoftmaxTyped,
-        paramTypes, voidType);
+    FailureOr<LLVM::LLVMFuncOp> funcOp =
+        LLVM::lookupOrCreateFn(rewriter, module,
+                               qdqIo               ? kSoftmaxTypedQdq
+                               : op.getLogOutput() ? kLogSoftmaxTyped
+                                                   : kSoftmaxTyped,
+                               paramTypes, voidType);
     if (failed(funcOp))
       return failure();
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
