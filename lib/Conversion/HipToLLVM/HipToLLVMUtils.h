@@ -85,6 +85,8 @@ inline constexpr const char *kWrapGatedRmsNorm = "wrap_gated_rms_norm";
 inline constexpr const char *kWrapEngramGate = "wrap_engram_gate";
 inline constexpr const char *kWrapHyperConnectionPreMix =
     "wrap_hyper_connection_pre_mix";
+inline constexpr const char *kWrapHyperConnectionUpPreMix =
+    "wrap_hyper_connection_up_pre_mix";
 inline constexpr const char *kWrapHyperConnectionPostMix =
     "wrap_hyper_connection_post_mix";
 inline constexpr const char *kWrapHyperConnectionPostMixNorm =
@@ -167,6 +169,10 @@ inline constexpr const char *kWrapKQuantMulMatIdSwigluQ8_1 =
     "wrap_kquant_mul_mat_id_swiglu_q8_1";
 inline constexpr const char *kWrapKQuantMulMatIdWeightedSumQ8_1 =
     "wrap_kquant_mul_mat_id_weighted_sum_q8_1";
+inline constexpr const char *kWrapGatedDeltaNetGgml =
+    "wrap_gated_delta_net_ggml";
+inline constexpr const char *kWrapGatedDeltaNetGgmlCache =
+    "wrap_gated_delta_net_ggml_cache";
 inline constexpr const char *kWrapStridedGather = "wrap_strided_gather";
 inline constexpr const char *kWrapTokenMajorGqa = "wrap_token_major_gqa";
 inline constexpr const char *kWrapDynamicSparseAttention =
