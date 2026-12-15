@@ -39,6 +39,8 @@ static int hipdnn_to_hip_dtype(int64_t hipdnn_type) {
     return HIP_DTYPE_INT8;
   case HIPDNN_EP_DATATYPE_INT16:
     return HIP_DTYPE_INT16;
+  case HIPDNN_EP_DATATYPE_UINT16:
+    return HIP_DTYPE_UINT16;
   default:
     return -1;
   }
@@ -62,7 +64,8 @@ extern "C" int8_t hipdnn_ep_op_state_construct_optensor(RuntimeState *state,
 //===----------------------------------------------------------------------===//
 //
 // Dispatches to custom HIP kernels: hip_elementwise_{mul,add,min,max} for
-// int16/int32/int64, and the native broadcasting kernel
+// int16/int32/int64, hip_elementwise_bitwise_xor for integer bit patterns
+// of 8, 16, 32 or 64 bits, and the native broadcasting kernel
 // hip_elementwise_binary_bcast for float16/bfloat16/float32.  Any other
 // data_type / tensor_op combination is unsupported and returns an error.
 //
@@ -71,9 +74,6 @@ extern "C" int8_t hipdnn_ep_op_state_construct_optensor(RuntimeState *state,
 // before the flat kernel runs; the float path broadcasts natively (dimension
 // 1 in one operand vs >1 in the other) without materialisation.
 // The compiler (HipToLLVM) left-pads shapes with 1 for rank < 4.
-// Currently supported data_types: float16, bfloat16, float32, int32, int64,
-// int16
-// Currently supported tensor_ops: MUL, ADD, MIN, MAX
 //===----------------------------------------------------------------------===//
 
 int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
@@ -192,16 +192,20 @@ int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
                     (long long)out_n, (long long)out_c, (long long)out_h,
                     (long long)out_w, type_name, (long long)data_type);
 
+  const bool is_xor = tensor_op == HIPDNN_EP_TENSOR_OP_BITWISE_XOR;
   if (data_type == HIPDNN_EP_DATATYPE_INT64 ||
       data_type == HIPDNN_EP_DATATYPE_INT32 ||
-      data_type == HIPDNN_EP_DATATYPE_INT16) {
+      data_type == HIPDNN_EP_DATATYPE_INT16 ||
+      (is_xor && (data_type == HIPDNN_EP_DATATYPE_INT8 ||
+                  data_type == HIPDNN_EP_DATATYPE_UINT8 ||
+                  data_type == HIPDNN_EP_DATATYPE_UINT16))) {
     if (tensor_op != HIPDNN_EP_TENSOR_OP_MUL &&
         tensor_op != HIPDNN_EP_TENSOR_OP_ADD &&
         tensor_op != HIPDNN_EP_TENSOR_OP_MIN &&
-        tensor_op != HIPDNN_EP_TENSOR_OP_MAX) {
+        tensor_op != HIPDNN_EP_TENSOR_OP_MAX && !is_xor) {
       fprintf(stderr,
-              "error: wrap_elementwise: integer fallback only supports "
-              "MUL/ADD/MIN/MAX (got tensor_op=%lld, data_type=%lld)\n",
+              "error: wrap_elementwise: unsupported integer tensor_op=%lld, "
+              "data_type=%lld\n",
               (long long)tensor_op, (long long)data_type);
       return -1;
     }
@@ -292,6 +296,10 @@ int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
     case HIPDNN_EP_TENSOR_OP_MAX:
       rc = hip_elementwise_max(stream, lhs_use, rhs_use, output, out_vol,
                                hip_dtype);
+      break;
+    case HIPDNN_EP_TENSOR_OP_BITWISE_XOR:
+      rc = hip_elementwise_bitwise_xor(stream, lhs_use, rhs_use, output,
+                                       out_vol, hip_dtype);
       break;
     }
     return rc;

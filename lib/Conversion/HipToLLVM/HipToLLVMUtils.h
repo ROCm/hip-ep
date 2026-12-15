@@ -552,6 +552,7 @@ enum HipdnnTensorOp : int64_t {
   kTensorOpAdd = 1,
   kTensorOpMin = 2,
   kTensorOpMax = 3,
+  kTensorOpBitwiseXor = 4,
 };
 
 // Pattern population functions (one per operator file)

@@ -298,6 +298,7 @@ static bool broadcastsShape(StringRef name) {
                                        "onnx.And",
                                        "onnx.Or",
                                        "onnx.Xor",
+                                       "onnx.BitwiseXor",
                                        "onnx.Where"};
   return named(name, kOps);
 }

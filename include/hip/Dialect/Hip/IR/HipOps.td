@@ -2705,6 +2705,22 @@ def Hip_MaxOp : Hip_DpsOp_Broadcast<"max",
   }];
 }
 
+def Hip_BitwiseXorOp : Hip_DpsOp_Broadcast<"bitwise_xor", ["Lhs", "Rhs"]> {
+  let summary = "Elementwise integer bitwise XOR with multidirectional broadcasting";
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$lhs,
+    Hip_TensorOrMemRef:$rhs,
+    Hip_TensorOrMemRef:$output
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $lhs `,` $rhs `:` type($lhs) `,` type($rhs) `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
 def Hip_MiopenSoftmaxOp : Hip_DpsOp_AutoReifyInfer<"miopen.softmax"> {
   let summary = "Softmax via miopenSoftmaxForward_V2 (row-wise, last dim)";
   let arguments = (ins

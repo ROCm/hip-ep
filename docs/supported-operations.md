@@ -55,6 +55,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | IsNaN | Custom HIP kernel |
 | And | Custom HIP kernel |
 | Or | Custom HIP kernel |
+| BitwiseXor | Custom HIP kernel for 8/16/32/64-bit integers with multidirectional broadcasting |
 | Abs | Custom HIP kernel |
 | Cos | Custom HIP kernel |
 | Erf | Custom HIP kernel |

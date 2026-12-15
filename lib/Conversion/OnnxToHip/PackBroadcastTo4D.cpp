@@ -6,8 +6,8 @@
 //
 // Pre-lowering pattern set inside convert-onnx-to-hip, alongside
 // GatherShapeFold / ReshapeShapeFold / PadShapeFold / SliceShapeFold. It
-// rewrites static high-rank onnx.Add/Sub/Mul/Div/Less/Greater/Max/Min/And/Mod
-// operations into collapse_shape -> rank-<=4 ONNX op -> expand_shape before
+// rewrites static high-rank binary broadcasts (including BitwiseXor)
+// into collapse_shape -> rank-<=4 ONNX op -> expand_shape before
 // compute conversion creates the corresponding HIP op. Only the two-operand
 // form is matched; variadic onnx.Max/onnx.Min (three or more inputs) are left
 // unchanged.
@@ -318,9 +318,9 @@ private:
 
 void populatePackBroadcastTo4DPatterns(RewritePatternSet &patterns,
                                        MLIRContext *ctx) {
-  for (StringRef opName :
-       {"onnx.Add", "onnx.Sub", "onnx.Mul", "onnx.Div", "onnx.Less",
-        "onnx.Greater", "onnx.Max", "onnx.Min", "onnx.And", "onnx.Mod"})
+  for (StringRef opName : {"onnx.Add", "onnx.Sub", "onnx.Mul", "onnx.Div",
+                           "onnx.Less", "onnx.Greater", "onnx.Max", "onnx.Min",
+                           "onnx.And", "onnx.Mod", "onnx.BitwiseXor"})
     patterns.add<PackBroadcastPattern>(opName, ctx, /*numDataOperands=*/2,
                                        /*maxOperands=*/2);
   // hip.max and hip.min are also produced by onnx.Clip and onnx.Relu, which

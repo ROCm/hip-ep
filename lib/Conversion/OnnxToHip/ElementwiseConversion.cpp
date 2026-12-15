@@ -115,6 +115,19 @@ SubToHip::matchAndRewrite(mlir::Operation *op,
   return mlir::success();
 }
 
+struct BitwiseXorToHip : public mlir::RewritePattern {
+  BitwiseXorToHip(mlir::MLIRContext *ctx)
+      : RewritePattern("onnx.BitwiseXor", /*benefit=*/1, ctx) {}
+
+  mlir::LogicalResult
+  matchAndRewrite(mlir::Operation *op,
+                  mlir::PatternRewriter &rewriter) const override {
+    if (op->getNumOperands() != 2)
+      return rewriter.notifyMatchFailure(op, "BitwiseXor requires two inputs");
+    return lowerVariadicBroadcastChain<BitwiseXorOp>(op, rewriter);
+  }
+};
+
 /// onnx.Custom(com.microsoft.GatedAdd) -> hip.mul + hip.add.
 /// The contract is X + round_T(Y * gate), the rounding of a separate Mul and
 /// Add, so the decomposition matches it exactly.
@@ -197,7 +210,8 @@ MicrosoftGatedAddToHip::matchAndRewrite(mlir::Operation *op,
 
 void populateElementwiseConversionPatterns(RewritePatternSet &patterns,
                                            MLIRContext *ctx) {
-  patterns.add<AddToHip, MulToHip, SubToHip, MicrosoftGatedAddToHip>(ctx);
+  patterns.add<AddToHip, MulToHip, SubToHip, BitwiseXorToHip,
+               MicrosoftGatedAddToHip>(ctx);
 }
 
 } // namespace hip

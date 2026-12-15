@@ -3,9 +3,9 @@
 # Licensed under the MIT License.
 #
 
-"""Tests for binary elementwise ops: Div, Equal, Less, Mod, And.
+"""Tests for binary elementwise ops: Div, Equal, Less, Mod, And, BitwiseXor.
 
-These five ops are added by the qwen-vision-kernels PR. The runtime expects
+For the original five qwen-vision ops, the runtime expects
 A and B to have the **same shape** -- broadcasting is performed by the
 upstream OnnxToHip pre-pass that materialises an Expand before the binary
 op, so the kernels themselves see equal-sized inputs.
@@ -18,6 +18,7 @@ Per the runtime dtype tables in lib/Runtime/real/<op>.cpp:
     Mod   : f16/f32 require fmod=1; i32/i64 require fmod=0
     And   : bool only (output: bool); mirrors ORT v1.22.2
             SPECIALIZED_BINARY_ELEMENTWISE_IMPL(And, bool)
+    BitwiseXor: integer bit patterns with runtime broadcasting
 
 We exercise both small smoke shapes and a llama-style [1, S] integer shape
 to mirror attention-mask arithmetic.
@@ -27,10 +28,9 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-from onnx import helper
-
 from framework.comparator import compare_outputs
 from framework.onnx_utils import make_model_from_nodes, np_to_onnx_type
+from onnx import helper
 
 SEQ_LENS = [1, 128]
 
@@ -61,6 +61,50 @@ def _safe_divisor(rng, dtype: np.dtype, shape: list[int]) -> np.ndarray:
     b = rng.uniform(0.5, 3.0, shape).astype(dtype)
     sign = rng.choice([-1.0, 1.0], size=shape).astype(dtype)
     return (b * sign).astype(dtype)
+
+
+class TestBitwiseXor:
+    @pytest.mark.parametrize(
+        "dtype", [np.int8, np.uint8, np.int16, np.uint16, np.int32, np.int64]
+    )
+    def test_broadcast(self, model_runner, dtype):
+        tp = np_to_onnx_type(dtype)
+        inputs = [
+            helper.make_tensor_value_info("A", tp, [2, 1, 3]),
+            helper.make_tensor_value_info("B", tp, [4, 1]),
+        ]
+        output = helper.make_tensor_value_info("Y", tp, [2, 4, 3])
+        node = helper.make_node("BitwiseXor", ["A", "B"], ["Y"])
+        model = make_model_from_nodes([node], inputs, [output], opset=18)
+        lo, hi = np.iinfo(dtype).min, np.iinfo(dtype).max
+        a = np.array([lo, hi, 0, 1, hi - 1, 85], dtype=dtype).reshape(2, 1, 3)
+        b = np.array([hi, 0, 42, lo + 1], dtype=dtype).reshape(4, 1)
+        actual, _ = model_runner.run_sample(model, [a, b])
+        np.testing.assert_array_equal(actual[0], np.bitwise_xor(a, b))
+
+    @pytest.mark.parametrize("seq_len", [1, 129])
+    def test_engram_prefixes(self, model_runner, seq_len):
+        """DeepSeek splits four int64 hash lanes and consumes each XOR prefix."""
+        tp = np_to_onnx_type(np.int64)
+        x = helper.make_tensor_value_info("X", tp, ["B", "S", 4])
+        outputs = [
+            helper.make_tensor_value_info(name, tp, ["B", "S", 1])
+            for name in ("AB", "ABC", "ABCD")
+        ]
+        nodes = [
+            helper.make_node("Split", ["X"], list("ABCD"), axis=-1, num_outputs=4),
+            helper.make_node("BitwiseXor", ["A", "B"], ["AB"]),
+            helper.make_node("BitwiseXor", ["AB", "C"], ["ABC"]),
+            helper.make_node("BitwiseXor", ["ABC", "D"], ["ABCD"]),
+        ]
+        model = make_model_from_nodes(nodes, [x], outputs, opset=18)
+        rng = np.random.default_rng(411)
+        data = rng.integers(-(2**63), 2**63, (2, seq_len, 4), dtype=np.int64)
+        data[0, 0] = [-(2**63), 2**62 + 1, -1, 2**63 - 1]
+        actual, _ = model_runner.run_sample(model, [data])
+        prefixes = np.bitwise_xor.accumulate(data, axis=-1)
+        for i in range(1, 4):
+            np.testing.assert_array_equal(actual[i - 1], prefixes[..., i : i + 1])
 
 
 # ---------------------------------------------------------------------------

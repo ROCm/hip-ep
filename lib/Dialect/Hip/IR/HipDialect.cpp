@@ -3418,6 +3418,33 @@ void MaxOp::getEffects(
   emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
 }
 
+MutableOperandRange BitwiseXorOp::getDpsInitsMutable() {
+  return getOutputMutable();
+}
+
+void BitwiseXorOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult BitwiseXorOp::verify() {
+  if (failed(verifyDpsComputeOp(*this, {getLhs(), getRhs(), getOutput()},
+                                /*numInits=*/1)))
+    return failure();
+  auto lhs = cast<ShapedType>(getLhs().getType());
+  auto rhs = cast<ShapedType>(getRhs().getType());
+  Type element = cast<ShapedType>(getOutput().getType()).getElementType();
+  if (!(element.isInteger(8) || element.isInteger(16) ||
+        element.isInteger(32) || element.isInteger(64)) ||
+      lhs.getElementType() != element || rhs.getElementType() != element)
+    return emitOpError("requires matching 8/16/32/64-bit integer elements");
+  return verifyHipOpShape(*this, [&] {
+    return inferBroadcastShape({lhs.getShape(), rhs.getShape()},
+                               [&] { return emitOpError(); });
+  });
+}
+
 //===----------------------------------------------------------------------===//
 // WhereOp: ins(condition, x, y), outs(output)
 //===----------------------------------------------------------------------===//

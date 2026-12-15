@@ -18,6 +18,7 @@
  *   Mod   : INT64 (python-style %), FP16 (fmod) -- per the `fmod` flag
  *   Equal : f16, f32, i8, ui8, i16, ui16, i32, i64 -> bool (1 byte out)
  *   Less  : FP16 + INT64 -> bool (1 byte out)
+ *   BitwiseXor: 8/16/32/64-bit integers
  */
 
 #include "hip_custom_kernels.h"
@@ -906,6 +907,53 @@ extern "C" int hip_elementwise_max(void *stream, const void *lhs,
     return -1;
   }
   return static_cast<int>(hipGetLastError());
+}
+
+template <typename T>
+__global__ void elementwise_bitwise_xor_kernel(const T *lhs, const T *rhs,
+                                               T *output, int64_t count) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < count)
+    output[idx] = lhs[idx] ^ rhs[idx];
+}
+
+extern "C" int hip_elementwise_bitwise_xor(void *stream, const void *lhs,
+                                           const void *rhs, void *output,
+                                           int64_t num_elements,
+                                           int hip_dtype) {
+  if (num_elements <= 0)
+    return 0;
+  constexpr int kBlockSize = 256;
+  const int64_t blocks = 1 + (num_elements - 1) / kBlockSize;
+  if (blocks > INT32_MAX)
+    return -1;
+  const dim3 grid(static_cast<unsigned>(blocks));
+
+  // XOR depends only on the bit width, not on signedness.
+  auto launch = [&](auto bits) {
+    using T = decltype(bits);
+    (void)hipGetLastError();
+    hipLaunchKernelGGL(elementwise_bitwise_xor_kernel<T>, grid,
+                       dim3(kBlockSize), 0, static_cast<hipStream_t>(stream),
+                       static_cast<const T *>(lhs), static_cast<const T *>(rhs),
+                       static_cast<T *>(output), num_elements);
+    return static_cast<int>(hipGetLastError());
+  };
+  switch (hip_dtype) {
+  case HIP_DTYPE_INT8:
+  case HIP_DTYPE_UINT8:
+    return launch(uint8_t{});
+  case HIP_DTYPE_INT16:
+  case HIP_DTYPE_UINT16:
+    return launch(uint16_t{});
+  case HIP_DTYPE_INT32:
+    return launch(uint32_t{});
+  case HIP_DTYPE_INT64:
+    return launch(uint64_t{});
+  default:
+    return -1;
+  }
 }
 
 // =====================================================================

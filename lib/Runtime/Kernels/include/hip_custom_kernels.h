@@ -833,6 +833,14 @@ HIP_KERNEL_API int hip_elementwise_max(
     int64_t num_elements,
     int hip_dtype);
 
+HIP_KERNEL_API int hip_elementwise_bitwise_xor(
+    void* stream,
+    const void* lhs,
+    const void* rhs,
+    void* output,
+    int64_t num_elements,
+    int hip_dtype);
+
 HIP_KERNEL_API int hip_elementwise_mod(
     void* stream,
     const void* lhs,

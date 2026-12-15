@@ -30,6 +30,7 @@ extern "C" {
 #define HIPDNN_EP_TENSOR_OP_ADD 1 // element-wise add
 #define HIPDNN_EP_TENSOR_OP_MIN 2 // element-wise min
 #define HIPDNN_EP_TENSOR_OP_MAX 3 // element-wise max
+#define HIPDNN_EP_TENSOR_OP_BITWISE_XOR 4
 
 // Must match HipdnnQElementwiseKind in
 // lib/Conversion/HipToLLVM/HipToLLVMUtils.h
@@ -46,6 +47,8 @@ static inline const char *hipdnn_ep_tensor_op_name(int64_t op) {
     return "min";
   case HIPDNN_EP_TENSOR_OP_MAX:
     return "max";
+  case HIPDNN_EP_TENSOR_OP_BITWISE_XOR:
+    return "bitwise_xor";
   default:
     return "unknown";
   }
@@ -1118,11 +1121,11 @@ int wrap_paged_attention(RuntimeState *state, void *query, void *key,
 
 // Generic element-wise tensor operation wrapper with per-operand 4D shapes.
 // Computes output = op(lhs, rhs) element-wise via the custom HIP kernels
-// (flat int kernels + hip_expand for int16/int32/int64, the native
-// broadcasting kernel for float16/float32; see elementwise.cpp).
+// (flat integer kernels + hip_expand, native broadcast for floating point;
+// see elementwise.cpp).
 // Each operand is described by 4D shape (N, C, H, W): dims of 1 are
 // broadcast against the corresponding larger dim.
-//   tensor_op: HIPDNN_EP_TENSOR_OP_* constant (mul, add, min, max)
+//   tensor_op: HIPDNN_EP_TENSOR_OP_* constant (mul, add, min, max, bitwise_xor)
 //   data_type: HIPDNN_EP_DATATYPE_* constant identifying the element type
 int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
                      void *rhs, void *output, int64_t lhs_n, int64_t lhs_c,

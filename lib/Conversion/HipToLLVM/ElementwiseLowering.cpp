@@ -72,7 +72,7 @@ struct MiopenBinaryOpLowering : public ConvertOpToLLVMPattern<OpTy> {
 };
 
 // Unified lowering for elementwise binary ops (hip.mul, hip.add, hip.min,
-// hip.max)
+// hip.max, hip.bitwise_xor)
 //   -> wrap_elementwise(state, lhs_ptr, rhs_ptr, out_ptr,
 //       lhs_n, lhs_c, lhs_h, lhs_w,
 //       rhs_n, rhs_c, rhs_h, rhs_w,
@@ -225,8 +225,9 @@ void populateElementwiseLoweringPatterns(const LLVMTypeConverter &converter,
   patterns.add<ElementwiseOpLowering<MulOp, kTensorOpMul>,
                ElementwiseOpLowering<AddOp, kTensorOpAdd>,
                ElementwiseOpLowering<MinOp, kTensorOpMin>,
-               ElementwiseOpLowering<MaxOp, kTensorOpMax>, SubOpLowering>(
-      converter);
+               ElementwiseOpLowering<MaxOp, kTensorOpMax>,
+               ElementwiseOpLowering<BitwiseXorOp, kTensorOpBitwiseXor>,
+               SubOpLowering>(converter);
   patterns.insert<MiopenBinaryOpLowering<MiopenAddOp>>(converter, kMiopenAdd);
 }
 
