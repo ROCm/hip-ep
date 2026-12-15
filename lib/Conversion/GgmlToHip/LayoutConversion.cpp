@@ -20,6 +20,7 @@
 
 #include "GgmlToHipUtils.h"
 #include "hip/Dialect/Ggml/IR/GgmlSymbols.h"
+#include "mlir/Interfaces/ViewLikeInterface.h"
 #include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/MathExtras.h"
@@ -936,9 +937,11 @@ lowerStaticRectangularView(mlir::ggml::ViewOp op, Value input,
   }
   Attribute inputOffset = getConvertedGgmlOffset(op.getInput());
   // Legacy modules omitted the redundant zero storage offset on allocation
-  // roots. Do not make the same assumption for a view whose own provenance
-  // was dropped: a nested view needs its explicit absolute offset.
-  if (!inputOffset && !op.getInput().getDefiningOp<mlir::ggml::ViewOp>())
+  // roots. Do not make the same assumption for a view-like input (a view, or
+  // a reshape or permute of one) whose own provenance was dropped: it needs
+  // its explicit absolute offset.
+  if (!inputOffset &&
+      !isa_and_nonnull<ViewLikeOpInterface>(op.getInput().getDefiningOp()))
     inputOffset = rewriter.getI64IntegerAttr(0);
   std::optional<int64_t> inputStorageOffset =
       mlir::ggml::getShapeExprConstant(inputOffset);
@@ -980,6 +983,15 @@ lowerStaticRectangularView(mlir::ggml::ViewOp op, Value input,
     return op.emitOpError(
         "rectangular HIP view lowering requires a proven dense input "
         "layout");
+  }
+  ArrayRef<Attribute> resultByteStrides =
+      getConvertedGgmlStrides(op.getResult());
+  if (resultByteStrides.empty() && op.getByteStrides()) {
+    resultByteStrides = op.getByteStrides()->getValue();
+  }
+  if (static_cast<int64_t>(resultByteStrides.size()) != kGgmlRank) {
+    return op.emitOpError(
+        "rectangular HIP view lowering requires the result's byte strides");
   }
   if (resultType.hasStaticShape() && resultType.getNumElements() == 0) {
     std::optional<int64_t> inputElements = getStaticDimensionProduct(inputType);
@@ -1066,8 +1078,8 @@ lowerStaticRectangularView(mlir::ggml::ViewOp op, Value input,
       continue;
     }
 
-    const Attribute resultStride = getConvertedGgmlStrides(
-        op.getResult())[kGgmlRank - 1 - resultDimension];
+    const Attribute resultStride =
+        resultByteStrides[kGgmlRank - 1 - resultDimension];
     int64_t matchedInputDimension = -1;
     for (int64_t inputDimension = nextInputDimension;
          inputDimension < kGgmlRank; ++inputDimension) {

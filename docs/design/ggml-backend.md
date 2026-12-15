@@ -70,7 +70,7 @@ split by ggml-hip alone.
 
 It takes what Llama-style dense decoders and mixtures of experts
 (Qwen3-30B-A3B, granite MoE) need with `-fa on`: weights Q4_K, Q5_K or Q6_K or
-dense F32/F16, F16 KV caches, and the operations `lib/HipepBackend/Ops.cpp`
+dense F32/F16 (experts: K-quant only), F16 KV caches, and the operations `lib/HipepBackend/Ops.cpp`
 lists - `ADD`, `MUL`, `RMS_NORM`, `MUL_MAT`, `ROPE`, `GLU` (SwiGLU), `GET_ROWS`
 (F32), `SET_ROWS` (F32 rows into an F16 cache, or an F32 state),
 `FLASH_ATTN_EXT` (masked, head
