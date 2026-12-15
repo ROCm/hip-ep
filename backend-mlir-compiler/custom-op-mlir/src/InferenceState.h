@@ -97,6 +97,12 @@ public:
   void add_cpu_profile(const char *name, double cpu_start_us,
                        double cpu_ms) const;
 
+  // KV mirror (lib/Runtime/real/kv_mirror.h): install the caller's table for
+  // the next compute(), then drain the copies it issued. Both are no-ops when
+  // the artifact predates the hooks; set_kv_mirror() then returns false.
+  bool set_kv_mirror(const void *table) const;
+  int kv_mirror_finish() const;
+
   // Diagnostic-only accessor: returns the hipStream_t used by
   // inference_compute, as a void*.  Relies on RuntimeState
   // (lib/Runtime/runtime_state_internal.h) keeping hipStream_t as its first
@@ -158,6 +164,13 @@ private:
   // resolve-once / null-when-absent contract as flush_op_profile_fn_ above.
   using AddCpuProfileFn = void (*)(void *, const char *, double, double);
   AddCpuProfileFn add_cpu_profile_fn_;
+
+  // hipdnn_ep_runtime_set_kv_mirror / hipdnn_ep_runtime_kv_mirror_finish;
+  // null when the artifact predates them.
+  using SetKvMirrorFn = void (*)(void *, const void *);
+  using KvMirrorFinishFn = int (*)(void *);
+  SetKvMirrorFn set_kv_mirror_fn_;
+  KvMirrorFinishFn kv_mirror_finish_fn_;
 };
 
 } // namespace mlir_compilation::customop

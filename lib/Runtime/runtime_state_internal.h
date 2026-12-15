@@ -420,6 +420,20 @@ struct RuntimeState {
   void *qmoe_expert_cache;
   void (*qmoe_expert_cache_destroy)(RuntimeState *state);
   bool qmoe_expert_cache_failed;
+
+  // KV mirror (real/kv_mirror.cpp). The table is borrowed from the caller and
+  // set only for the duration of one inference_compute; the events and the
+  // copy worker thread are created on first use and freed by the destroy hook.
+  const void *kv_mirror_table;
+  void *kv_mirror;
+  void (*kv_mirror_destroy)(RuntimeState *state);
+  // The mirror's copy stream, created right after `stream` when the session
+  // has the provider option kv_mirror=1, so that HIP's round-robin assignment
+  // puts it on a different hardware queue (a copy stream created later can
+  // share the compute stream's queue, and then its event-wait barriers delay
+  // kernel dispatch). Null otherwise, and the mirror stays off. Destroyed with
+  // the state, after the mirror.
+  hipStream_t kv_mirror_stream;
 };
 
 // Every session-owned device transient (pools, workspace, op scratch) must be
