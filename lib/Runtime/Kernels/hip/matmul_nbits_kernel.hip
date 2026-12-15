@@ -4199,13 +4199,18 @@ static void launchDp4aGroupRowsKernel(hipStream_t stream, const int8_t* a_qb,
         g, M, K, bs);
 }
 
-// tile_m: the smallest of 2, 4, 8 that holds the rows, so the weights are
-// read once (getOrTuneDp4aMConfig's lookup-mode rule). tile_n: 2. That rule
+// tile_m: the smallest of 2, 3, 4, 6, 8 that holds the rows, so the weights
+// are read once (getOrTuneDp4aMConfig's lookup-mode rule). tile_n: 2. That rule
 // takes 4 at 3..4 rows because its table has no {2, 4} tile; on every group
 // measured 2 is the faster one (us per group at 3 rows, {64, 4, 4} ->
 // {64, 2, 4}: 90.1 -> 84.8 on 8192 + 4096 x 2048, 81.4 -> 75.3 on
 // 5120 + 640 + 4096, 20.7 -> 18.8 on 256 + 512 + 512 + 1, 21.0 -> 18.8 on
 // 256 + 4 x 8192).
+//
+// 7 rows take a 7-row tile here. That rule runs them in the 8-row tile, whose
+// eighth row computes row 0 once more and drops it at the store. A row's sum
+// does not depend on the other rows of its tile, so the output is still the
+// per-segment path's bit for bit.
 template <int BS>
 static void launchDp4aGroupRowsTile(hipStream_t stream, const int8_t* a_qb,
                                     const float* a_sc, const Dp4aGroupArgs& g,
@@ -4220,6 +4225,8 @@ static void launchDp4aGroupRowsTile(hipStream_t stream, const int8_t* a_qb,
         launchDp4aGroupRowsKernel<BS, 2, 4>(stream, a_qb, a_sc, g, M, K, bs);
     else if (M <= 6)
         launchDp4aGroupRowsKernel<BS, 2, 6>(stream, a_qb, a_sc, g, M, K, bs);
+    else if (M == 7)
+        launchDp4aGroupRowsKernel<BS, 2, 7>(stream, a_qb, a_sc, g, M, K, bs);
     else
         launchDp4aGroupRowsKernel<BS, 2, 8>(stream, a_qb, a_sc, g, M, K, bs);
 }
