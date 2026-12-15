@@ -7,11 +7,15 @@
 
 A reduction of at most 258 accumulates in f32, which is exact for an 8-bit
 dot product. A longer reduction accumulates in i32.
+
+A static ConvInteger lowers to hip.quant_conv, which only the rocMLIR flow
+compiles, so TestConvInteger runs there (the rocmlir_flow fixture).
 """
 
 from __future__ import annotations
 
 import numpy as np
+import pytest
 from onnx import TensorProto, helper, numpy_helper
 
 from framework.comparator import compare_outputs
@@ -121,6 +125,7 @@ class TestDynamicQuantizeLinear:
         assert np.all(np.asarray(actual[0]) == 0)
 
 
+@pytest.mark.usefixtures("rocmlir_flow")
 class TestConvInteger:
     def test_1d(self, model_runner):
         x = np.arange(1, 1 + 2 * 9, dtype=np.uint8).reshape(1, 2, 9)

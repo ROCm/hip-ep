@@ -15,6 +15,7 @@ add_library(GgmlDialectIR STATIC
   ops/Glu.cpp
   ops/HyperConnection.cpp
   ops/MulMat.cpp
+  ops/MulMatId.cpp
   ops/Pad.cpp
   ops/Permute.cpp
   ops/Reshape.cpp
