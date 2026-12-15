@@ -186,6 +186,7 @@ inline constexpr const char *kWrapVarlenCausalConvWithState =
     "wrap_varlen_causal_conv_with_state";
 inline constexpr const char *kWrapNGramHashMapping = "wrap_ngram_hash_mapping";
 inline constexpr const char *kWrapWhere = "wrap_where";
+inline constexpr const char *kWrapBitwise = "wrap_bitwise";
 inline constexpr const char *kWrapEqual = "wrap_equal";
 inline constexpr const char *kWrapOr = "wrap_or";
 inline constexpr const char *kWrapAnd = "wrap_and";
@@ -642,6 +643,8 @@ void populateGemmLoweringPatterns(const LLVMTypeConverter &converter,
                                   RewritePatternSet &patterns);
 void populateWhereLoweringPatterns(const LLVMTypeConverter &converter,
                                    RewritePatternSet &patterns);
+void populateBitwiseLoweringPatterns(const LLVMTypeConverter &converter,
+                                     RewritePatternSet &patterns);
 void populateLinearAttentionLoweringPatterns(const LLVMTypeConverter &converter,
                                              RewritePatternSet &patterns);
 void populateGatedDeltaNetLoweringPatterns(const LLVMTypeConverter &converter,

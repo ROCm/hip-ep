@@ -88,6 +88,7 @@ add_library(OnnxToHip STATIC
   MaxConversion.cpp
   IsNaNConversion.cpp
   NotConversion.cpp
+  BitwiseConversion.cpp
   CosConversion.cpp
   ErfConversion.cpp
   SinConversion.cpp

@@ -55,6 +55,8 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | IsNaN | Custom HIP kernel |
 | And | Custom HIP kernel |
 | Or | Custom HIP kernel |
+| BitwiseAnd, BitwiseOr, BitwiseXor | Shared custom HIP kernel. ONNX opset 18; signed and unsigned 8-, 16-, 32-, and 64-bit integers. Supports NumPy multidirectional broadcasting at ranks 0–8 and dynamic dimensions. |
+| BitwiseNot | Uses the same custom HIP kernel and integer types. Preserves the input shape, including dynamic dimensions. |
 | Abs | Custom HIP kernel |
 | Cos | Custom HIP kernel |
 | Erf | Custom HIP kernel |
