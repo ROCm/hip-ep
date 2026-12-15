@@ -19,6 +19,7 @@ add_library(GgmlDialectIR STATIC
   ops/GatedDeltaNet.cpp
   ops/GetRows.cpp
   ops/Glu.cpp
+  ops/Im2col.cpp
   ops/MulMat.cpp
   ops/MulMatId.cpp
   ops/Pad.cpp
@@ -33,6 +34,7 @@ add_library(GgmlDialectIR STATIC
   ops/SumRows.cpp
   ops/TopK.cpp
   ops/Unary.cpp
+  ops/Upscale.cpp
   ops/View.cpp)
 add_dependencies(GgmlDialectIR
   GgmlAttrsIncGen

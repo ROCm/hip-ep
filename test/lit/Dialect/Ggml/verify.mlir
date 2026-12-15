@@ -409,3 +409,47 @@ func.func @store_type(%storage: tensor<1x1x4x8xf32>,
     : (tensor<1x1x4x8xf32>, tensor<1x1x1x8xf16>) -> tensor<1x1x4x8xf32>
   return
 }
+
+// -----
+
+func.func @norm_type(%x: tensor<1x1x2x8xf16>) {
+  // expected-error @below {{requires f32 input and result tensors}}
+  %0 = ggml.norm %x {epsilon = 1.0e-6 : f32}
+    : (tensor<1x1x2x8xf16>) -> tensor<1x1x2x8xf16>
+  return
+}
+
+// -----
+
+func.func @im2col_stride(%kernel: tensor<2x3x2x2xf16>,
+                         %image: tensor<1x3x4x6xf32>) {
+  // expected-error @below {{requires positive strides and dilations and non-negative paddings}}
+  %0 = ggml.im2col %kernel, %image {stride0 = 0 : i64, stride1 = 2 : i64,
+                                    padding0 = 0 : i64, padding1 = 0 : i64,
+                                    dilation0 = 1 : i64, dilation1 = 1 : i64,
+                                    two_dimensional = 1 : i64}
+    : (tensor<2x3x2x2xf16>, tensor<1x3x4x6xf32>) -> tensor<1x2x3x12xf16>
+  return
+}
+
+// -----
+
+func.func @im2col_channels(%kernel: tensor<2x4x2x2xf16>,
+                           %image: tensor<1x3x4x6xf32>) {
+  // expected-error @below {{requires the kernel's and the input's channels to match}}
+  %0 = ggml.im2col %kernel, %image {stride0 = 2 : i64, stride1 = 2 : i64,
+                                    padding0 = 0 : i64, padding1 = 0 : i64,
+                                    dilation0 = 1 : i64, dilation1 = 1 : i64,
+                                    two_dimensional = 1 : i64}
+    : (tensor<2x4x2x2xf16>, tensor<1x3x4x6xf32>) -> tensor<1x2x3x16xf16>
+  return
+}
+
+// -----
+
+func.func @upscale_mode(%t: tensor<1x4x3x3xf32>) {
+  // expected-error @below {{requires a GGML scale mode}}
+  %0 = ggml.upscale %t {mode = 3 : i64}
+    : (tensor<1x4x3x3xf32>) -> tensor<1x4x5x6xf32>
+  return
+}
