@@ -276,6 +276,7 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
                 ${CMAKE_CURRENT_SOURCE_DIR}/hipdnn_ep_runtime.h
                 ${CMAKE_SOURCE_DIR}/include/hip/artifact_abi.h
                 ${CMAKE_SOURCE_DIR}/include/hip/datatype_abi.h
+                ${CMAKE_SOURCE_DIR}/include/hip/qmoe_abi.h
                 ${CMAKE_SOURCE_DIR}/include/hip/init_config_abi.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/runtime_state_internal.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/transient_arena.h
@@ -532,10 +533,13 @@ if(NOT BUILD_MOCK_RUNTIME)
     if(HIPDNN_EP_BUILD_GGML)
         compile_to_bitcode(real/kquant.cpp runtime_kquant.bc)
         compile_to_bitcode(real/token_major_gqa.cpp runtime_token_major_gqa.bc)
+        compile_to_bitcode(real/gated_delta_net_ggml.cpp
+                           runtime_gated_delta_net_ggml.bc)
         compile_to_bitcode(real/strided_gather.cpp runtime_strided_gather.bc)
         list(APPEND RUNTIME_BC_MODULES
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_kquant.bc
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_token_major_gqa.bc
+            ${CMAKE_CURRENT_BINARY_DIR}/runtime_gated_delta_net_ggml.bc
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_strided_gather.bc)
     endif()
     # Vendor-symbol stubs (see the compile_to_bitcode above) join runtime.bc only

@@ -1041,6 +1041,42 @@ int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
   return 0;
 }
 
+int wrap_gated_delta_net_ggml(RuntimeState *state, const float *query,
+                              const float *key, const float *value,
+                              const float *gate, const float *beta,
+                              const float *initial_state, float *output,
+                              int64_t batch, int64_t seq_len,
+                              int64_t num_heads_qk, int64_t num_heads_v,
+                              int64_t head_size, int64_t snapshots) {
+  if (!state || !query || !key || !value || !gate || !beta || !initial_state ||
+      !output)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_gated_delta_net_ggml(B=%lld, T=%lld, Hk=%lld, "
+             "Hv=%lld, D=%lld, K=%lld)\n",
+             (long long)batch, (long long)seq_len, (long long)num_heads_qk,
+             (long long)num_heads_v, (long long)head_size,
+             (long long)snapshots);
+  return 0;
+}
+
+int wrap_gated_delta_net_ggml_cache(
+    RuntimeState *state, const float *query, const float *key,
+    const float *value, const float *gate, const float *beta,
+    const float *initial_state, const float *cache, float *output,
+    float *cache_out, int64_t batch, int64_t seq_len, int64_t num_heads_qk,
+    int64_t num_heads_v, int64_t head_size, int64_t snapshots,
+    int64_t first_element, int64_t slot_stride, int64_t cache_elements) {
+  if (!state || !query || !key || !value || !gate || !beta || !initial_state ||
+      !output || !cache_out || cache_elements <= 0)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_gated_delta_net_ggml_cache(B=%lld, T=%lld, "
+             "Hk=%lld, Hv=%lld, D=%lld, K=%lld, first=%lld, stride=%lld)\n",
+             (long long)batch, (long long)seq_len, (long long)num_heads_qk,
+             (long long)num_heads_v, (long long)head_size, (long long)snapshots,
+             (long long)first_element, (long long)slot_stride);
+  return 0;
+}
+
 int wrap_strided_gather(RuntimeState *state, const void *source, void *output,
                         int64_t element_bytes, int64_t n0, int64_t n1,
                         int64_t n2, int64_t n3, int64_t offset, int64_t s0,
@@ -2187,6 +2223,46 @@ int wrap_hyper_connection_pre_mix(
              (long long)hidden, (long long)feature_gate,
              (long long)element_size_bytes, (double)reduction_scale,
              a_quant ? "yes" : "no");
+  return 0;
+}
+
+int wrap_hyper_connection_up_pre_mix(
+    RuntimeState *state, int op_state_slot, void *x, void *weights,
+    void *scales, void *zero_points, void *bias, void *streams, void *silu_out,
+    void *gate, void *output, void *a_quant, void *a_scale, int64_t M,
+    int64_t batch_count, int64_t K, int64_t N, int64_t bits, int64_t block_size,
+    int64_t zp_elem_size, int64_t scale_elem_size, int64_t data_type,
+    double silu_alpha, double silu_scale, int64_t stream_num_elements,
+    int64_t branches, int64_t hidden, int64_t gate_sigmoid,
+    float reduction_scale) {
+  (void)op_state_slot;
+  (void)x;
+  (void)weights;
+  (void)scales;
+  (void)bias;
+  (void)streams;
+  (void)silu_out;
+  (void)gate;
+  (void)output;
+  (void)a_scale;
+  (void)zp_elem_size;
+  (void)scale_elem_size;
+  (void)data_type;
+  (void)silu_alpha;
+  (void)gate_sigmoid;
+  (void)stream_num_elements;
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_hyper_connection_up_pre_mix\n");
+    return -1;
+  }
+  MOCK_PRINT("[MOCK] wrap_hyper_connection_up_pre_mix(M=%lld, batch=%lld, "
+             "K=%lld, N=%lld, bits=%lld, block_size=%lld, zp=%s, "
+             "silu_scale=%f, branches=%lld, hidden=%lld, scale=%f, "
+             "quant=%s)\n",
+             (long long)M, (long long)batch_count, (long long)K, (long long)N,
+             (long long)bits, (long long)block_size, zero_points ? "yes" : "no",
+             silu_scale, (long long)branches, (long long)hidden,
+             (double)reduction_scale, a_quant ? "yes" : "no");
   return 0;
 }
 
