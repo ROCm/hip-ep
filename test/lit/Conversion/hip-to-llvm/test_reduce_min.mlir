@@ -26,6 +26,24 @@ module {
     return
   }
 
+  // A bool buffer is one byte per element: it reduces as ui8 (enum 7).
+  func.func @reduce_min_bool(
+      %ctx: !hip.context,
+      %input: memref<2x3xi1, 1>,
+      %axes: memref<1xi64, 1>,
+      %output: memref<2xi1, 1>) {
+    // CHECK-LABEL: llvm.func @reduce_min_bool
+
+    hip.reduce_min(%ctx) ins(%input, %axes : memref<2x3xi1, 1>, memref<1xi64, 1>)
+                         outs(%output : memref<2xi1, 1>)
+                         {keepdims = 0 : i64, noop_with_empty_axes = 0 : i64}
+
+    // CHECK: llvm.mlir.constant(7 : i64) : i64
+    // CHECK: llvm.call @wrap_reduce_min({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64) -> i32
+
+    return
+  }
+
   func.func @reduce_min_dynamic(
       %ctx: !hip.context,
       %input: memref<?x?x512xf32, 1>,
