@@ -211,3 +211,62 @@ class TestMatMul:
         b = rng.uniform(-1, 1, [batch, 16, 8]).astype(np.float16)
         actual, _ = model_runner.run_sample(model, [b], reference="cpu")
         assert actual[0].shape == (batch, 24, 8)
+
+
+class TestMatMulVectorOperand:
+    """ONNX MatMul with a 1-D operand (numpy.matmul promotion).
+
+    A 1-D B is [K] -> [K, 1] and a 1-D A is [K] -> [1, K]; the inserted dim is
+    dropped from the result. These used to stay unconverted, which rejected
+    the whole graph.
+    """
+
+    @staticmethod
+    def _model(a_shape, b_shape, y_shape, const, dtype=np.float32):
+        tp = helper.np_dtype_to_tensor_dtype(np.dtype(dtype))
+        rng = np.random.default_rng(321)
+        Y = helper.make_tensor_value_info("Y", tp, y_shape)
+        node = helper.make_node("MatMul", ["A", "B"], ["Y"])
+        if const == "B":
+            b = numpy_helper.from_array(
+                rng.uniform(-0.5, 0.5, b_shape).astype(dtype), name="B"
+            )
+            A = helper.make_tensor_value_info("A", tp, a_shape)
+            return make_model_from_nodes([node], [A], [Y], initializers=[b]), rng
+        a = numpy_helper.from_array(
+            rng.uniform(-0.5, 0.5, a_shape).astype(dtype), name="A"
+        )
+        B = helper.make_tensor_value_info("B", tp, b_shape)
+        return make_model_from_nodes([node], [B], [Y], initializers=[a]), rng
+
+    @pytest.mark.parametrize("dtype", [np.float16, np.float32], ids=["fp16", "fp32"])
+    @pytest.mark.parametrize(
+        "a_shape,b_shape,y_shape,const",
+        [
+            ([1, 300, 256], [256], [1, 300], "B"),  # vector weight on a batched input
+            ([4, 64], [64], [4], "B"),
+            ([64], [64, 32], [32], "A"),  # vector input, matrix weight
+            pytest.param(
+                [64],
+                [2, 64, 32],
+                [2, 32],
+                "A",
+                marks=pytest.mark.xfail(
+                    strict=True,
+                    reason="an unbatched A against a batched B is not handled by "
+                    "hip.matmul yet (wrong values on the library path, no TOSA "
+                    "lowering on rocMLIR); independent of the vector promotion",
+                ),
+            ),  # vector broadcast over B's batch
+        ],
+        ids=["batched_vec_b", "matrix_vec_b", "vec_a_matrix", "vec_a_batched"],
+    )
+    def test_vector_operand(
+        self, model_runner, a_shape, b_shape, y_shape, const, dtype
+    ):
+        model, rng = self._model(a_shape, b_shape, y_shape, const, dtype)
+        x_shape = a_shape if const == "B" else b_shape
+        x = rng.uniform(-1, 1, x_shape).astype(dtype)
+        actual, expected = model_runner.run_sample(model, [x], reference="cpu")
+        assert list(actual[0].shape) == y_shape
+        compare_outputs(actual, expected, atol=1e-2 if dtype == np.float16 else 1e-4)
