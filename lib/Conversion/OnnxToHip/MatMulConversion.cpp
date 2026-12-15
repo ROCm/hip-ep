@@ -5,9 +5,60 @@
 
 #include "OnnxToHipUtils.h"
 
+#include "mlir/Dialect/Traits.h"
+
 namespace mlir {
 namespace hip {
 namespace {
+
+// hip.matmul's lowerings broadcast one batch pattern only: a B whose batch dims
+// are all 1, which the library path reads with a zero batch stride and the TOSA
+// lowering folds into M. Any other batch mismatch -- an unbatched or unit-batch
+// A against a batched B, or dims that broadcast in both directions -- is read
+// with A's batch stride on the library path (wrong values) and refused by
+// HipToTosa, so ONNX's batch broadcast is materialized with hip.expand here.
+// Only static shapes are handled; dynamic batch dims keep the old lowering.
+// Returns the ops it created, in creation order, so a declined rewrite can
+// erase them; leaves `a` and `b` untouched when no broadcast is needed.
+llvm::SmallVector<mlir::Operation *>
+broadcastMatmulBatch(mlir::PatternRewriter &rewriter, mlir::Location loc,
+                     mlir::Value context, mlir::Value &a, mlir::Value &b) {
+  auto aType = mlir::dyn_cast<mlir::RankedTensorType>(a.getType());
+  auto bType = mlir::dyn_cast<mlir::RankedTensorType>(b.getType());
+  if (!aType || !bType || !aType.hasStaticShape() || !bType.hasStaticShape() ||
+      aType.getRank() < 2 || bType.getRank() < 2)
+    return {};
+  llvm::ArrayRef<int64_t> aBatch = aType.getShape().drop_back(2);
+  llvm::ArrayRef<int64_t> bBatch = bType.getShape().drop_back(2);
+  if (llvm::all_of(bBatch, [](int64_t dim) { return dim == 1; }))
+    return {};
+  llvm::SmallVector<int64_t> batch;
+  if (!mlir::OpTrait::util::getBroadcastedShape(aBatch, bBatch, batch))
+    return {}; // inferMatmulShape reports the incompatible pair.
+
+  llvm::SmallVector<mlir::Operation *> created;
+  auto broadcast = [&](mlir::Value &value, mlir::RankedTensorType type) {
+    llvm::ArrayRef<int64_t> shape = type.getShape();
+    if (shape.drop_back(2) == llvm::ArrayRef<int64_t>(batch))
+      return;
+    llvm::SmallVector<int64_t> target(batch);
+    target.append(shape.end() - 2, shape.end());
+    auto shapeType = mlir::RankedTensorType::get(
+        {static_cast<int64_t>(target.size())}, rewriter.getI64Type());
+    auto shapeOp = mlir::arith::ConstantOp::create(
+        rewriter, loc, shapeType,
+        mlir::DenseElementsAttr::get(shapeType, llvm::ArrayRef(target)));
+    auto init = mlir::tensor::EmptyOp::create(rewriter, loc, target,
+                                              type.getElementType());
+    auto expand = mlir::hip::ExpandOp::create(
+        rewriter, loc, context, value, shapeOp.getResult(), init.getResult());
+    created.append({shapeOp, init, expand});
+    value = expand->getResult(0);
+  };
+  broadcast(a, aType);
+  broadcast(b, bType);
+  return created;
+}
 
 /// onnx.MatMul -> hip.hipblaslt.matmul
 struct MatMulToHip : public mlir::RewritePattern {
@@ -79,6 +130,7 @@ mlir::LogicalResult MatMulToHip::rewriteVectorOperand(
     a = expand(a, aShape, aType.getElementType());
   if (promoteB)
     b = expand(b, bShape, bType.getElementType());
+  expanded.append(broadcastMatmulBatch(rewriter, loc, context, a, b));
 
   auto promotedType =
       mlir::RankedTensorType::get(*promotedShape, resultType.getElementType());
@@ -86,8 +138,8 @@ mlir::LogicalResult MatMulToHip::rewriteVectorOperand(
       createMatmulEmptyTensor(rewriter, loc, promotedType, a, b, 0, 0);
   if (failed(init)) {
     // A declined rewrite must leave the IR as it was.
-    for (mlir::Operation *expandOp : llvm::reverse(expanded))
-      rewriter.eraseOp(expandOp);
+    for (mlir::Operation *created : llvm::reverse(expanded))
+      rewriter.eraseOp(created);
     return rewriter.notifyMatchFailure(
         op, "matmul destination does not match the operand shapes");
   }
@@ -144,11 +196,17 @@ MatMulToHip::matchAndRewrite(mlir::Operation *op,
   // takes its extents from the same rule as hip.matmul's result-shape
   // reification: a batch dim comes from the operand that carries it, which is
   // B's when A has no such dim or it is 1.
+  llvm::SmallVector<mlir::Operation *> broadcastOps =
+      broadcastMatmulBatch(rewriter, loc, context, a, b);
   FailureOr<mlir::Value> init =
       createMatmulEmptyTensor(rewriter, loc, resultType, a, b, transA, transB);
-  if (failed(init))
+  if (failed(init)) {
+    // A declined rewrite must leave the IR as it was.
+    for (mlir::Operation *created : llvm::reverse(broadcastOps))
+      rewriter.eraseOp(created);
     return rewriter.notifyMatchFailure(
         op, "matmul destination does not match the operand shapes");
+  }
   llvm::SmallVector<mlir::NamedAttribute> attrs;
   attrs.push_back(
       rewriter.getNamedAttr("transA", rewriter.getI64IntegerAttr(transA)));
