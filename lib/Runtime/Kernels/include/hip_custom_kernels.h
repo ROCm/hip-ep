@@ -1471,6 +1471,15 @@ HIP_KERNEL_API int hip_winograd_f23_conv_f16(void* stream, const void* x, const 
                                              int64_t W, int64_t K, int waves, int fold_at_end, int full_transform,
                                              int act, float alpha, float scale, float alpha2, int shape_class);
 
+/* Read back the instance that the last hip_winograd_f23_conv_f16 call to
+ * return 0 on this host thread launched: its waves, fold_at_end and
+ * full_transform, and its kind (0 general, 1 shape class, 2 shape class with
+ * C % 16 == 0, 3 residual, 4 residual with C % 16 == 0). They differ from the
+ * requested configuration where the launcher falls back (see above). Returns
+ * 0, -1 for a null argument or before the first such call, -2 when this
+ * library has no Winograd instances. */
+HIP_KERNEL_API int hip_winograd_f23_conv_f16_last_config(int* waves, int* fold_at_end, int* full_transform, int* kind);
+
 /* Row-wise softmax over a flattened [rows, cols] row-major fp16 buffer,
  * reading `input` and writing normalized probabilities to `output`. Matches
  * ONNX Softmax semantics for axis = -1 on the flattened input. `input` may

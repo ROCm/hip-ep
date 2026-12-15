@@ -60,7 +60,9 @@ inline bool hip_winograd_shape_class(const HipWinogradArgs &a) {
          hip_winograd_output_under_4g(a);
 }
 
-// The instances of one winograd_conv_nw<waves>.hip, as a table.
+// The instances of one winograd_conv_nw<waves>.hip, as a table. The values of
+// the kinds are those hip_winograd_f23_conv_f16_last_config returns
+// (hip_custom_kernels.h).
 enum class HipWinogradKind {
   General,  // runtime shape, any bias and activation
   Class,    // shape class (hip_winograd_shape_class)

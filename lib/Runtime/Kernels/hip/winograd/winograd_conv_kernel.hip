@@ -10,6 +10,7 @@
 // lib/Compiler/WinogradKernel.cpp) only assigns configurations from them.
 // A slice without Winograd code (HIP_WINOGRAD_NO_INSTANCES) does not compile
 // those units, and the entry returns -2.
+// hip_winograd_f23_conv_f16_last_config reads back the instance that ran.
 //
 //===----------------------------------------------------------------------===//
 
@@ -45,8 +46,44 @@ HipWinogradLaunch findInstance(int waves, bool fe, bool ft,
   return nullptr;
 }
 
+// The instance of the last launch on this host thread that returned 0, for
+// hip_winograd_f23_conv_f16_last_config.
+struct LastConfig {
+  int waves, foldAtEnd, fullTransform, kind;
+};
+thread_local LastConfig lastConfig{};
+thread_local bool lastConfigValid = false;
+
+int launchInstance(HipWinogradLaunch launch, const HipWinogradArgs &a,
+                   int waves, bool fe, bool ft, HipWinogradKind kind) {
+  const int status = launch(a);
+  if (status == 0) {
+    lastConfig = {waves, fe, ft, static_cast<int>(kind)};
+    lastConfigValid = true;
+  }
+  return status;
+}
+
 } // namespace
 #endif
+
+extern "C" int hip_winograd_f23_conv_f16_last_config(int *waves,
+                                                     int *fold_at_end,
+                                                     int *full_transform,
+                                                     int *kind) {
+#if HIP_WINOGRAD_NO_INSTANCES
+  (void)waves, (void)fold_at_end, (void)full_transform, (void)kind;
+  return -2;
+#else
+  if (!waves || !fold_at_end || !full_transform || !kind || !lastConfigValid)
+    return -1;
+  *waves = lastConfig.waves;
+  *fold_at_end = lastConfig.foldAtEnd;
+  *full_transform = lastConfig.fullTransform;
+  *kind = lastConfig.kind;
+  return 0;
+#endif
+}
 
 extern "C" int hip_winograd_f23_conv_f16(
     void *stream, const void *x, const void *store, const void *bias,
@@ -91,22 +128,25 @@ extern "C" int hip_winograd_f23_conv_f16(
       return -1;
     const HipWinogradKind kind =
         c16 ? HipWinogradKind::ResC16 : HipWinogradKind::Res;
-    HipWinogradLaunch launch = findInstance(waves, fe, ft, kind);
+    if (HipWinogradLaunch launch = findInstance(waves, fe, ft, kind))
+      return launchInstance(launch, a, waves, fe, ft, kind);
     // Never an instance without the residual (it would drop it): the 4-wave
     // residual instance, which has every C, if it reads the same store.
-    if (!launch)
-      launch = findInstance(4, true, ft, kind);
-    return launch ? launch(a) : -2;
+    HipWinogradLaunch launch = findInstance(4, true, ft, kind);
+    return launch ? launchInstance(launch, a, 4, true, ft, kind) : -2;
   }
   // The shape-class instance when allowed, in the class and compiled (for
   // this C), else the general one.
-  if (shape_class && hip_winograd_shape_class(a))
-    if (HipWinogradLaunch launch = findInstance(waves, fe, ft,
-                                                c16 ? HipWinogradKind::ClassC16
-                                                    : HipWinogradKind::Class))
-      return launch(a);
+  if (shape_class && hip_winograd_shape_class(a)) {
+    const HipWinogradKind kind =
+        c16 ? HipWinogradKind::ClassC16 : HipWinogradKind::Class;
+    if (HipWinogradLaunch launch = findInstance(waves, fe, ft, kind))
+      return launchInstance(launch, a, waves, fe, ft, kind);
+  }
   HipWinogradLaunch launch =
       findInstance(waves, fe, ft, HipWinogradKind::General);
-  return launch ? launch(a) : -2;
+  return launch ? launchInstance(launch, a, waves, fe, ft,
+                                 HipWinogradKind::General)
+                : -2;
 #endif
 }
