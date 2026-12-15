@@ -78,14 +78,15 @@ constexpr Shape kShapes[] = {
     {2, 128, 128, 8, 8, 3, 1, 1, 1, "window3x3", 1},   // two images per 8x8 tile
     {1, 128, 128, 8, 8, 3, 1, 1, 1, "window3x3", 1},   // one image, an 8x8 tile of its own
     {2, 128, 64, 20, 8, 3, 1, 1, 1, "window3x3", 1},   // 8x8 tiles down the map, ragged last row
-    {1, 128, 136, 24, 24, 3, 1, 1, 1, "window3x3", 1}, // 16x8 tiles, ragged rows and channel block
+    {1, 128, 136, 24, 24, 3, 1, 1, 1, "window3x3", 1}, // 8x24 strips, ragged channel block
+    {1, 128, 64, 20, 56, 3, 1, 1, 1, "window3x3", 1},  // 16x8 tiles, ragged rows
     {2, 128, 64, 8, 48, 3, 1, 1, 1, "window3x3", 1},   // 16x16 tile taller than the map
     {1, 128, 64, 20, 64, 3, 1, 1, 1, "window3x3", 1},  // ragged 8x32 strips
     {1, 64, 64, 16, 16, 3, 1, 1, 1, "window", 1},      // too few input channels
     {1, 128, 96, 24, 8, 3, 1, 1, 1, "window3x3", 2},   // one image, three 8x8 tiles down the map
     {2, 128, 64, 4, 8, 3, 1, 1, 1, "window3x3", 2},    // map shorter than the 8x8 tile
     {3, 256, 200, 8, 8, 3, 1, 1, 1, "window3x3", 2},   // odd batch, ragged channel block
-    {2, 160, 96, 40, 40, 3, 1, 1, 1, "window3x3", 2},  // 16x8 tiles, 40 wide
+    {2, 160, 96, 40, 40, 3, 1, 1, 1, "window3x3", 2},  // 8x40 strips
     {2, 256, 128, 16, 16, 3, 1, 1, 1, "window3x3", 2}, // one 16x16 tile
     {1, 128, 128, 12, 12, 3, 1, 1, 1, "window", 2},    // width not a multiple of 8
     {1, 136, 128, 16, 16, 3, 1, 1, 1, "window", 2},    // input channels not a multiple of 16
