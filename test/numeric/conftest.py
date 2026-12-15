@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from framework.model_runner import ModelRunner
 from framework.reference_cache import ReferenceCache
+from framework.rocmlir_build import built_with_rocmlir
 
 # ---------------------------------------------------------------------------
 # Backend registry (only user-selectable backends live here)
@@ -171,6 +172,23 @@ def _model_runner_session(request):
         cache=cache,
         show_output=show_output,
     )
+
+
+@pytest.fixture
+def rocmlir_flow(request, monkeypatch):
+    """Run the test on the rocMLIR flow (HIPDNN_EP_ROCMLIR=1).
+
+    For ops whose static lowering is a rocMLIR-only op, such as ConvInteger and
+    MatMulInteger, which become hip.quant_conv and hip.quant_matmul. Skips when
+    the EP was built without ENABLE_ROCMLIRTRITON: that build ignores the
+    variable, and those ops have no lowering outside rocMLIR.
+    """
+    if not built_with_rocmlir(request.config.getoption("--ep-dll")):
+        pytest.skip(
+            "EP was built without ENABLE_ROCMLIRTRITON; "
+            "this op lowers only through rocMLIR"
+        )
+    monkeypatch.setenv("HIPDNN_EP_ROCMLIR", "1")
 
 
 @pytest.fixture
