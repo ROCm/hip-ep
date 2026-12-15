@@ -340,9 +340,9 @@ int wrap_elementwise_nd(RuntimeState *state, int op_state_slot, void *lhs,
                         const int64_t *rhs_shape, const int64_t *out_shape,
                         int64_t rank, int64_t data_type, int64_t tensor_op) {
   (void)op_state_slot;
-  OP_PROFILE("elementwise_nd",
-             [&] { return std::string(hipdnn_ep_tensor_op_name(tensor_op)); },
-             state);
+  OP_PROFILE(
+      "elementwise_nd",
+      [&] { return std::string(hipdnn_ep_tensor_op_name(tensor_op)); }, state);
   if (!state || !lhs || !rhs || !output || rank < 0 ||
       rank > HIP_ELEMENTWISE_MAX_BROADCAST_RANK ||
       (rank > 0 && (!lhs_shape || !rhs_shape || !out_shape)) ||
@@ -356,9 +356,10 @@ int wrap_elementwise_nd(RuntimeState *state, int op_state_slot, void *lhs,
   for (int64_t dim = 0; dim < rank; ++dim) {
     const int64_t lhsDim = lhs_shape[dim];
     const int64_t rhsDim = rhs_shape[dim];
-    const int64_t expected =
-        lhsDim == rhsDim ? lhsDim : lhsDim == 1 ? rhsDim : rhsDim == 1 ? lhsDim
-                                                                       : -1;
+    const int64_t expected = lhsDim == rhsDim ? lhsDim
+                             : lhsDim == 1    ? rhsDim
+                             : rhsDim == 1    ? lhsDim
+                                              : -1;
     if (lhsDim < 0 || rhsDim < 0 || out_shape[dim] != expected) {
       fprintf(stderr,
               "error: wrap_elementwise_nd: incompatible broadcast shape\n");
