@@ -150,6 +150,13 @@ grid_sample_kernel(const T *__restrict__ input, const T *__restrict__ grid,
     x = reflect_coord(x, lo, static_cast<float>(W - 1) - lo);
     y = reflect_coord(y, lo, static_cast<float>(H - 1) - lo);
   }
+  // Bound the coordinates before the int conversions below. Every coordinate
+  // more than one pixel outside the input samples the same padding, but an
+  // infinite or huge one (|x| >= 2^31) saturates to INT_MAX, `x0 + 1` then
+  // wraps and the zero-padding bounds check passes for a corner far outside
+  // the input. NaN maps to -2 (padding).
+  x = fminf(fmaxf(x, -2.0f), static_cast<float>(W) + 1.0f);
+  y = fminf(fmaxf(y, -2.0f), static_cast<float>(H) + 1.0f);
 
   int64_t in_plane = inH * inW;
   const T *img = input + (n * C + c_begin) * in_plane;
