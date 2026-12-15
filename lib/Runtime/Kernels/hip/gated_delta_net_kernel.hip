@@ -44,6 +44,25 @@ __device__ __forceinline__ float softplus(float x) {
   return x > 20.0f ? x : log1pf(expf(x));
 }
 
+/// What llama.cpp's form (GGML's GATED_DELTA_NET) reads and writes beyond
+/// the packed form's arguments: q, k and v apart ([B, T, H, D] each, q and k
+/// of their own heads, which value head h reads h mod), and the state after
+/// each of the step's last `snapshots` tokens, the newest first, `stateStride`
+/// floats apart from `states` on.
+struct GgmlForm {
+  const float *q = nullptr;
+  const float *k = nullptr;
+  const float *v = nullptr;
+  float *states = nullptr;
+  int64_t stateStride = 0;
+  int snapshots = 0;
+};
+
+/// The packed form's: nothing.
+struct PackedForm {};
+template <bool kGgml>
+using FormOf = std::conditional_t<kGgml, GgmlForm, PackedForm>;
+
 // TPR consecutive threads own one state row S[v, :] of one (batch, value
 // head), E = DK / TPR contiguous floats each, held in registers for the whole
 // sequence; the kernel is sequential in t. Keeping a row in at most a few
@@ -58,16 +77,21 @@ __device__ __forceinline__ float softplus(float x) {
 // state, spreads over more CUs: a 256-thread block covers a whole dv = 128
 // head, so the grid had only one block per head. Every row's arithmetic is
 // unchanged.
+//
+// kGgml is GGML's form of the same recurrence: q and k as given (normed by
+// the graph), the gate exp(g) of a raw log gate, beta as given, the state
+// written after every token whose snapshot is kept. The packed form takes an
+// empty last argument: its arguments and code are what they were.
 constexpr int kRecurrentBlockSize = 64;
 
-template <typename T, int DK>
+template <typename T, int DK, bool kGgml = false>
 __global__ void __launch_bounds__(kRecurrentBlockSize) gatedDeltaNetRecurrentKernel(
     const T *__restrict__ qkv, const float *__restrict__ decay,
     const float *__restrict__ beta, const float *initialState,
     const float *__restrict__ aLog, const float *__restrict__ dtBias,
     T *__restrict__ output, float *finalState, int seqLenArg, int numHeadsQk,
     int numHeadsV, int headSizeV, float scale, const int *cuSeqlens,
-    int totalTokens) {
+    int totalTokens, FormOf<kGgml> ggml) {
   constexpr int kTpr = DK >= 64 ? DK / 64 : 1;
   constexpr int kE = DK / kTpr;
   constexpr int kRowsPerBlock = kRecurrentBlockSize / kTpr;
@@ -85,7 +109,7 @@ __global__ void __launch_bounds__(kRecurrentBlockSize) gatedDeltaNetRecurrentKer
     tokBase = valid ? start : 0;
     seqLen = valid ? end - start : 0;
   }
-  const int hq = hv * numHeadsQk / numHeadsV;
+  const int hq = kGgml ? hv % numHeadsQk : hv * numHeadsQk / numHeadsV;
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid % kLanes;
   const bool leadWave = tid < kLanes;
@@ -105,8 +129,12 @@ __global__ void __launch_bounds__(kRecurrentBlockSize) gatedDeltaNetRecurrentKer
   const int64_t rowState =
       ((static_cast<int64_t>(b) * numHeadsV + hv) * headSizeV + v) * DK +
       part * kE;
-  const float headDecay = -expf(aLog[hv]);
-  const float headBias = dtBias[hv];
+  float headDecay = 0.0f;
+  float headBias = 0.0f;
+  if constexpr (!kGgml) {
+    headDecay = -expf(aLog[hv]);
+    headBias = dtBias[hv];
+  }
 
   float s[kE];
 #pragma unroll
@@ -123,21 +151,38 @@ __global__ void __launch_bounds__(kRecurrentBlockSize) gatedDeltaNetRecurrentKer
   float vNext = 0.0f;
   auto load = [&](int t) {
     const int64_t tok = tokBase + t;
-    const T *row = qkv + tok * packed;
-    if (leadWave) {
-      const T *qh = row + static_cast<int64_t>(hq) * DK;
-      const T *kh = row + static_cast<int64_t>(numHeadsQk + hq) * DK;
+    if constexpr (kGgml) {
+      if (leadWave) {
+        const float *qh = ggml.q + (tok * numHeadsQk + hq) * DK;
+        const float *kh = ggml.k + (tok * numHeadsQk + hq) * DK;
 #pragma unroll
-      for (int e = 0; e < kQkPerLane; ++e) {
-        qv[e] = toF32(qh[lane + e * kLanes]);
-        kv[e] = toF32(kh[lane + e * kLanes]);
+        for (int e = 0; e < kQkPerLane; ++e) {
+          qv[e] = qh[lane + e * kLanes];
+          kv[e] = kh[lane + e * kLanes];
+        }
+        if (lane == 0) {
+          rawDecay = decay[tok * numHeadsV + hv];
+          rawBeta = beta[tok * numHeadsV + hv];
+        }
       }
-      if (lane == 0) {
-        rawDecay = decay[tok * numHeadsV + hv];
-        rawBeta = beta[tok * numHeadsV + hv];
+      vNext = active ? ggml.v[(tok * numHeadsV + hv) * headSizeV + v] : 0.0f;
+    } else {
+      const T *row = qkv + tok * packed;
+      if (leadWave) {
+        const T *qh = row + static_cast<int64_t>(hq) * DK;
+        const T *kh = row + static_cast<int64_t>(numHeadsQk + hq) * DK;
+#pragma unroll
+        for (int e = 0; e < kQkPerLane; ++e) {
+          qv[e] = toF32(qh[lane + e * kLanes]);
+          kv[e] = toF32(kh[lane + e * kLanes]);
+        }
+        if (lane == 0) {
+          rawDecay = decay[tok * numHeadsV + hv];
+          rawBeta = beta[tok * numHeadsV + hv];
+        }
       }
+      vNext = active ? toF32(row[vOffset + v]) : 0.0f;
     }
-    vNext = active ? toF32(row[vOffset + v]) : 0.0f;
   };
   if (seqLen > 0) {
     load(0);
@@ -145,23 +190,35 @@ __global__ void __launch_bounds__(kRecurrentBlockSize) gatedDeltaNetRecurrentKer
 
   for (int t = 0; t < seqLen; ++t) {
     if (leadWave) {
-      float qq = 0.0f;
-      float kk = 0.0f;
+      if constexpr (kGgml) {
 #pragma unroll
-      for (int e = 0; e < kQkPerLane; ++e) {
-        qq += qv[e] * qv[e];
-        kk += kv[e] * kv[e];
-      }
-      const float qn = rsqrtf(groupSum<kLanes>(qq) + 1e-12f);
-      const float kn = rsqrtf(groupSum<kLanes>(kk) + 1e-12f);
+        for (int e = 0; e < kQkPerLane; ++e) {
+          qs[lane + e * kLanes] = qv[e];
+          ks[lane + e * kLanes] = kv[e];
+        }
+        if (lane == 0) {
+          gateScale = expf(rawDecay);
+          betaScalar = rawBeta;
+        }
+      } else {
+        float qq = 0.0f;
+        float kk = 0.0f;
 #pragma unroll
-      for (int e = 0; e < kQkPerLane; ++e) {
-        qs[lane + e * kLanes] = qv[e] * qn;
-        ks[lane + e * kLanes] = kv[e] * kn;
-      }
-      if (lane == 0) {
-        gateScale = expf(headDecay * softplus(rawDecay + headBias));
-        betaScalar = 1.0f / (1.0f + expf(-rawBeta));
+        for (int e = 0; e < kQkPerLane; ++e) {
+          qq += qv[e] * qv[e];
+          kk += kv[e] * kv[e];
+        }
+        const float qn = rsqrtf(groupSum<kLanes>(qq) + 1e-12f);
+        const float kn = rsqrtf(groupSum<kLanes>(kk) + 1e-12f);
+#pragma unroll
+        for (int e = 0; e < kQkPerLane; ++e) {
+          qs[lane + e * kLanes] = qv[e] * qn;
+          ks[lane + e * kLanes] = kv[e] * kn;
+        }
+        if (lane == 0) {
+          gateScale = expf(headDecay * softplus(rawDecay + headBias));
+          betaScalar = 1.0f / (1.0f + expf(-rawBeta));
+        }
       }
     }
     const float vCur = vNext;
@@ -192,13 +249,26 @@ __global__ void __launch_bounds__(kRecurrentBlockSize) gatedDeltaNetRecurrentKer
       const int64_t tok = tokBase + t;
       output[(tok * numHeadsV + hv) * headSizeV + v] = fromF32<T>(scale * o);
     }
+    if constexpr (kGgml) {
+      // Slot n is the state n tokens back from the step's last.
+      const int slot = seqLen - 1 - t;
+      if (active && slot < ggml.snapshots) {
+        float *snapshot = ggml.states + slot * ggml.stateStride + rowState;
+#pragma unroll
+        for (int i = 0; i < kE; ++i) {
+          snapshot[i] = s[i];
+        }
+      }
+    }
     __syncthreads();
   }
 
-  if (active) {
+  if constexpr (!kGgml) {
+    if (active) {
 #pragma unroll
-    for (int i = 0; i < kE; ++i) {
-      finalState[rowState + i] = s[i];
+      for (int i = 0; i < kE; ++i) {
+        finalState[rowState + i] = s[i];
+      }
     }
   }
 }
@@ -284,13 +354,16 @@ __device__ __forceinline__ void gdnMma(gdnFloat8 &acc, int lane, FA a, FB b) {
 // and |P_ij| <= 1; the state, R and U are bounded by the magnitudes of
 // initial_state and v. The state stays in fp32 accumulators for the whole
 // sequence. Each block reads its own state slice before writing it, so
-// initial_state may alias final_state.
+// initial_state may alias final_state. With cuSeqlens, request b owns tokens
+// [cu[b], cu[b+1]) of one packed token axis, as in the recurrent kernel; an
+// empty or out-of-range request passes its state through unchanged.
 __global__ void __launch_bounds__(kBlockSize) gatedDeltaNetChunkedKernel(
     const __half *__restrict__ qkv, const float *__restrict__ decay,
     const float *__restrict__ beta, const float *initialState,
     const float *__restrict__ aLog, const float *__restrict__ dtBias,
     __half *__restrict__ output, float *finalState, int seqLen,
-    int numHeadsQk, int numHeadsV, int headSizeV, float scale) {
+    int numHeadsQk, int numHeadsV, int headSizeV, float scale,
+    const int *cuSeqlens, int totalTokens) {
   constexpr int DK = kChunkDk;
   constexpr int kWaves = kBlockSize / kLanes;
   constexpr int kTokensPerWave = kChunk / kWaves;
@@ -299,6 +372,14 @@ __global__ void __launch_bounds__(kBlockSize) gatedDeltaNetChunkedKernel(
   const int slice = static_cast<int>(blockIdx.x) % slices;
   const int hv = (static_cast<int>(blockIdx.x) / slices) % numHeadsV;
   const int b = static_cast<int>(blockIdx.x) / (slices * numHeadsV);
+  int64_t tokBase = static_cast<int64_t>(b) * seqLen;
+  if (cuSeqlens != nullptr) {
+    const int start = cuSeqlens[b];
+    const int end = cuSeqlens[b + 1];
+    const bool valid = start >= 0 && end >= start && end <= totalTokens;
+    tokBase = valid ? start : 0;
+    seqLen = valid ? end - start : 0;
+  }
   const int hq = hv * numHeadsQk / numHeadsV;
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid % kLanes;
@@ -368,7 +449,7 @@ __global__ void __launch_bounds__(kBlockSize) gatedDeltaNetChunkedKernel(
       pq[j] = gdnHalf4{};
       pk[j] = gdnHalf4{};
       if (c < n) {
-        const int64_t tok = static_cast<int64_t>(b) * seqLen + t0 + c;
+        const int64_t tok = tokBase + t0 + c;
         const __half *rowPtr = qkv + tok * packed;
         pq[j] = *reinterpret_cast<const gdnHalf4 *>(
             rowPtr + static_cast<int64_t>(hq) * DK + lane * 4);
@@ -378,21 +459,22 @@ __global__ void __launch_bounds__(kBlockSize) gatedDeltaNetChunkedKernel(
     }
     // Unconditional loads from a clamped row, masked only when consumed: a
     // per-lane guard here would make each load wait for the previous one.
-    const int64_t gateTok =
-        static_cast<int64_t>(b) * seqLen + t0 + min(lane, n - 1);
+    const int64_t gateTok = tokBase + t0 + min(lane, n - 1);
     pDecay = decay[gateTok * numHeadsV + hv];
     pBeta = beta[gateTok * numHeadsV + hv];
     if (side == 0) {
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
         const int i = ti * kWt + gdnAccRow(pr, e);
-        const int64_t tok =
-            static_cast<int64_t>(b) * seqLen + t0 + min(i, n - 1);
+        const int64_t tok = tokBase + t0 + min(i, n - 1);
         pv[e] = __half2float(qkv[tok * packed + vOffset + tc * kWt + ln]);
       }
     }
   };
-  prefetch(0);
+  // prefetch clamps rows to [0, n - 1]; an empty request has no row to read.
+  if (seqLen > 0) {
+    prefetch(0);
+  }
 
   for (int t0 = 0; t0 < seqLen; t0 += kChunk) {
     const int n = min(kChunk, seqLen - t0);
@@ -550,7 +632,7 @@ __global__ void __launch_bounds__(kBlockSize) gatedDeltaNetChunkedKernel(
       for (int e = 0; e < 8; ++e) {
         const int i = ti * kWt + gdnAccRow(pr, e);
         if (i < n) {
-          const int64_t tok = static_cast<int64_t>(b) * seqLen + t0 + i;
+          const int64_t tok = tokBase + t0 + i;
           output[(tok * numHeadsV + hv) * headSizeV + slice * kSliceV +
                  tc * kWt + ln] = __float2half(scale * oAcc[e]);
         }
@@ -589,9 +671,9 @@ __global__ void __launch_bounds__(kBlockSize) gatedDeltaNetChunkedKernel(
   }
 }
 
-// The chunked kernel is verified on the gfx11 WMMA encoding only; gfx117x
-// (gfx12-style WMMA) and devices without WMMA keep the recurrent kernel.
-// gcnArchName may carry feature suffixes ("gfx1151:xnack-").
+// The chunked kernel runs on gfx11 and gfx12. gfx117x (gfx12-style WMMA on a
+// gfx11 number) has not been run with it and, like devices without WMMA, keeps
+// the recurrent kernel. gcnArchName may carry feature suffixes ("gfx1151:xnack-").
 bool chunkedDevice() {
   constexpr int kMaxCachedDevices = 16;
   // 0 == not probed yet, 1 == no, 2 == yes.
@@ -601,8 +683,9 @@ bool chunkedDevice() {
     if (hipGetDeviceProperties(&p, d) != hipSuccess) {
       return false;
     }
-    return std::strncmp(p.gcnArchName, "gfx11", 5) == 0 &&
-           std::strncmp(p.gcnArchName, "gfx117", 6) != 0;
+    return (std::strncmp(p.gcnArchName, "gfx11", 5) == 0 &&
+            std::strncmp(p.gcnArchName, "gfx117", 6) != 0) ||
+           std::strncmp(p.gcnArchName, "gfx12", 5) == 0;
   };
   int dev = 0;
   if (hipGetDevice(&dev) != hipSuccess || dev < 0) {
@@ -622,14 +705,15 @@ hipError_t launchChunked(hipStream_t stream, const void *qkv,
                          const float *initialState, const float *aLog,
                          const float *dtBias, void *output, float *finalState,
                          int batch, int seqLen, int numHeadsQk, int numHeadsV,
-                         int headSizeV, float scale) {
+                         int headSizeV, float scale,
+                         const int *cuSeqlens = nullptr, int totalTokens = 0) {
   const dim3 grid(
       static_cast<unsigned>(batch * numHeadsV * (headSizeV / kSliceV)));
   hipLaunchKernelGGL(gatedDeltaNetChunkedKernel, grid, dim3(kBlockSize), 0,
                      stream, static_cast<const __half *>(qkv), decay, beta,
                      initialState, aLog, dtBias, static_cast<__half *>(output),
                      finalState, seqLen, numHeadsQk, numHeadsV, headSizeV,
-                     scale);
+                     scale, cuSeqlens, totalTokens);
   return hipGetLastError();
 }
 
@@ -652,12 +736,14 @@ hipError_t launchRecurrent(hipStream_t stream, const void *qkv,
                      static_cast<const T *>(qkv),
                      decay, beta, initialState, aLog, dtBias,
                      static_cast<T *>(output), finalState, seqLen, numHeadsQk,
-                     numHeadsV, headSizeV, scale, cuSeqlens, totalTokens);
+                     numHeadsV, headSizeV, scale, cuSeqlens, totalTokens,
+                     PackedForm{});
   return hipGetLastError();
 }
 
-// A ragged batch (cuSeqlens set) always uses the recurrent kernel: the chunked
-// kernel's prefetch assumes every request has at least one token.
+// The chunked kernel also serves a ragged batch (cuSeqlens set). The host
+// cannot see per-request lengths, so the mean length selects it; a short
+// request inside a chunked launch is still exact, only less efficient.
 template <typename T>
 hipError_t dispatchHeadSize(hipStream_t stream, int64_t headSizeQk,
                             const void *qkv, const float *decay,
@@ -680,11 +766,12 @@ hipError_t dispatchHeadSize(hipStream_t stream, int64_t headSizeQk,
                                   scale, cuSeqlens, totalTokens);
   case 128:
     if constexpr (std::is_same<T, __half>::value) {
-      if (cuSeqlens == nullptr && seqLen >= kChunkedMinSeqLen &&
-          headSizeV % kSliceV == 0 && chunkedDevice()) {
+      if (seqLen >= kChunkedMinSeqLen && headSizeV % kSliceV == 0 &&
+          chunkedDevice()) {
         return launchChunked(stream, qkv, decay, beta, initialState, aLog,
                              dtBias, output, finalState, batch, seqLen,
-                             numHeadsQk, numHeadsV, headSizeV, scale);
+                             numHeadsQk, numHeadsV, headSizeV, scale,
+                             cuSeqlens, totalTokens);
       }
     }
     return launchRecurrent<T, 128>(stream, qkv, decay, beta, initialState,
@@ -769,6 +856,93 @@ extern "C" int hip_gated_delta_net(
   }
   if (err != hipSuccess) {
     fprintf(stderr, "[custom_kernels] hip_gated_delta_net: launch failed (%s)\n",
+            hipGetErrorString(err));
+    return static_cast<int>(err);
+  }
+  return 0;
+}
+
+/// GGML's GATED_DELTA_NET (llama.cpp's form): q, k [B, T, Hk, D], v [B, T,
+/// Hv, D], gate and beta [B, T, Hv], the initial state [B, Hv, D, D]; `out`
+/// the attention [B, T, Hv, D] and then `snapshots` states [B, Hv, D, D], the
+/// newest first - or, `states` given, those slots `state_stride` floats
+/// apart from it (a cache's rows); slots past the step's tokens are left as
+/// they are.
+extern "C" int hip_gated_delta_net_ggml(
+    void *stream, const float *q, const float *k, const float *v,
+    const float *gate, const float *beta, const float *initial_state,
+    float *out, float *states, int64_t state_stride, int64_t batch,
+    int64_t seq_len, int64_t num_heads_qk, int64_t num_heads_v,
+    int64_t head_size, int64_t snapshots) {
+  if (!q || !k || !v || !gate || !beta || !initial_state || !out) {
+    fprintf(stderr,
+            "[custom_kernels] hip_gated_delta_net_ggml: null pointer\n");
+    return -1;
+  }
+  if (batch <= 0 || seq_len <= 0 || num_heads_qk <= 0 || num_heads_v <= 0 ||
+      num_heads_v % num_heads_qk != 0 || snapshots < (states ? 0 : 1) ||
+      batch * seq_len * num_heads_v > INT32_MAX) {
+    fprintf(stderr,
+            "[custom_kernels] hip_gated_delta_net_ggml: invalid shape "
+            "batch=%lld seq_len=%lld Hk=%lld Hv=%lld K=%lld\n",
+            (long long)batch, (long long)seq_len, (long long)num_heads_qk,
+            (long long)num_heads_v, (long long)snapshots);
+    return -1;
+  }
+  GgmlForm ggml;
+  ggml.q = q;
+  ggml.k = k;
+  ggml.v = v;
+  // The packed result's states, or a cache's slots.
+  ggml.states =
+      states ? states : out + batch * seq_len * num_heads_v * head_size;
+  ggml.stateStride =
+      states ? state_stride : batch * num_heads_v * head_size * head_size;
+  ggml.snapshots = static_cast<int>(snapshots);
+  const float scale = 1.0f / sqrtf(static_cast<float>(head_size));
+  const int B = static_cast<int>(batch);
+  const int L = static_cast<int>(seq_len);
+  const int Hk = static_cast<int>(num_heads_qk);
+  const int Hv = static_cast<int>(num_heads_v);
+  const int D = static_cast<int>(head_size);
+  hipStream_t s = static_cast<hipStream_t>(stream);
+  const auto launch = [&](auto kernel, int dk) {
+    const int tpr = dk >= 64 ? dk / 64 : 1;
+    const int rowsPerBlock = kRecurrentBlockSize / tpr;
+    const int rowGroups = (D + rowsPerBlock - 1) / rowsPerBlock;
+    (void)hipGetLastError();
+    // The packed form's arguments it does not read: its gate and beta are
+    // `gate` and `beta`, its output `out`.
+    hipLaunchKernelGGL(kernel, dim3(static_cast<unsigned>(B * Hv * rowGroups)),
+                       dim3(kRecurrentBlockSize), 0, s, nullptr, gate, beta,
+                       initial_state, nullptr, nullptr, out, nullptr, L, Hk,
+                       Hv, D, scale, nullptr, 0, ggml);
+    return hipGetLastError();
+  };
+  hipError_t err;
+  switch (head_size) {
+  case 32:
+    err = launch(gatedDeltaNetRecurrentKernel<float, 32, true>, 32);
+    break;
+  case 64:
+    err = launch(gatedDeltaNetRecurrentKernel<float, 64, true>, 64);
+    break;
+  case 128:
+    err = launch(gatedDeltaNetRecurrentKernel<float, 128, true>, 128);
+    break;
+  case 256:
+    err = launch(gatedDeltaNetRecurrentKernel<float, 256, true>, 256);
+    break;
+  default:
+    fprintf(stderr,
+            "[custom_kernels] hip_gated_delta_net_ggml: head_size=%lld is not "
+            "one of 32, 64, 128, 256\n",
+            (long long)head_size);
+    return -1;
+  }
+  if (err != hipSuccess) {
+    fprintf(stderr,
+            "[custom_kernels] hip_gated_delta_net_ggml: launch failed (%s)\n",
             hipGetErrorString(err));
     return static_cast<int>(err);
   }
