@@ -3520,6 +3520,18 @@ void ReduceSumOp::getEffects(
 }
 
 //===----------------------------------------------------------------------===//
+// ReduceSumOp / ReduceMeanOp: the quantized I/O attributes
+//===----------------------------------------------------------------------===//
+
+LogicalResult ReduceSumOp::verify() {
+  return verifyQdqIo(getOperation(), getData(), getOutput());
+}
+
+LogicalResult ReduceMeanOp::verify() {
+  return verifyQdqIo(getOperation(), getData(), getOutput());
+}
+
+//===----------------------------------------------------------------------===//
 // ReduceMeanOp: ins(data, axes), outs(output)
 //===----------------------------------------------------------------------===//
 

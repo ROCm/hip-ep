@@ -70,11 +70,11 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | LessOrEqual | Decomposed to `Not(Less(B, A))` |
 | Min | Custom HIP kernel |
 | Max | Custom HIP kernel |
-| ReduceSum | Custom HIP kernel. Two of these in a row whose axes together are one run of consecutive axes (and with equal `keepdims`) are merged into one reduction |
+| ReduceSum | Custom HIP kernel. Two of these in a row whose axes together are one run of consecutive axes (and with equal `keepdims`) are merged into one reduction. Between a per-tensor DequantizeLinear (to f32) and a per-tensor saturating QuantizeLinear of one 8- or 16-bit storage type, the three run as one kernel that adds the codes of a slice as integers and converts once (`hip-fusion-transform`, see "Quantized I/O of a float kernel" below) |
 | ReduceMax | Custom HIP kernel (f16/f32, i8/ui8/i16/ui16, i32/i64). Two of these in a row whose axes together are one run of consecutive axes (and with equal `keepdims`) are merged into one reduction. Between a DequantizeLinear and a QuantizeLinear of one per-tensor scale and zero point with 8- or 16-bit storage, the reduction runs on the quantized tensor and the two go away (`hip-fusion-transform`) |
 | ReduceMin | Custom HIP kernel (f16/f32, i8/ui8/i16/ui16, i32/i64). Two of these in a row whose axes together are one run of consecutive axes (and with equal `keepdims`) are merged into one reduction. Between a DequantizeLinear and a QuantizeLinear of one per-tensor scale and zero point with 8- or 16-bit storage, the reduction runs on the quantized tensor and the two go away (`hip-fusion-transform`) |
 | ReduceProd | Custom HIP kernel |
-| ReduceMean | Custom HIP kernel. Two of these in a row whose axes together are one run of consecutive axes (and with equal `keepdims`) are merged into one reduction |
+| ReduceMean | Custom HIP kernel. Two of these in a row whose axes together are one run of consecutive axes (and with equal `keepdims`) are merged into one reduction. Between a per-tensor DequantizeLinear (to f32) and a per-tensor saturating QuantizeLinear of one 8- or 16-bit storage type, the three run as one kernel that adds the codes of a slice as integers and converts once (`hip-fusion-transform`, see "Quantized I/O of a float kernel" below) |
 | ReduceSumSquare | Decomposed to Mul + ReduceSum, its ONNX function body. Same axes, `keepdims` and `noop_with_empty_axes` handling as ReduceSum |
 | ReduceL1 | Decomposed to Abs + ReduceSum, its ONNX function body. Same axes, `keepdims` and `noop_with_empty_axes` handling as ReduceSum |
 | ReduceLogSum | Decomposed to ReduceSum + Log, its ONNX function body. Same axes, `keepdims` and `noop_with_empty_axes` handling as ReduceSum |
@@ -158,7 +158,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | Upsample | Lowered through Resize (`asymmetric`, nearest `floor`). Schema 9 passes `scales` as an input; opset 7–8 stores them as an f32 attribute |
 | GridSample | Custom HIP kernel |
 | RoiAlign | Custom HIP kernel. avg and max modes, `half_pixel` and `output_half_pixel` (opset 10 has no attribute and uses `output_half_pixel`), f16/bf16/f32/f64. An out-of-range batch index yields zeros rather than an error. The number of regions and every input extent may be dynamic |
-| GlobalAveragePool | Custom HIP kernel. With static spatial extents and f16/f32 it becomes `hip.reduce_mean` over the spatial dims |
+| GlobalAveragePool | Custom HIP kernel. With static spatial extents and f16/f32 it becomes `hip.reduce_mean` over the spatial dims. Between a per-tensor DequantizeLinear (to f32) and a per-tensor saturating QuantizeLinear of one 8- or 16-bit storage type it runs as `hip.reduce_mean` over the spatial dims with quantized I/O (see ReduceMean) |
 | GlobalMaxPool | Custom HIP kernel |
 | GlobalLpPool | Custom HIP kernel |
 
@@ -194,7 +194,7 @@ These operations are handled through standard MLIR transformations and generally
 
 ### Quantized I/O of a float kernel
 
-A `DequantizeLinear -> op -> QuantizeLinear` chain runs as three launches through two f32 tensors. For the ops below `hip-fusion-transform` moves the two into the op's kernel: the op keeps its name, operands and attributes, reads and writes the quantized codes, and carries the parameters of the two ends as `qdq_input_scale`, `qdq_input_zp`, `qdq_output_scale` and `qdq_output_zp`. The kernel dequantizes each element it reads and quantizes each element it writes with the arithmetic of the two ops it replaces, and computes in fp32 as before.
+A `DequantizeLinear -> op -> QuantizeLinear` chain runs as three launches through two f32 tensors. For the ops below `hip-fusion-transform` moves the two into the op's kernel: the op keeps its name, operands and attributes, reads and writes the quantized codes, and carries the parameters of the two ends as `qdq_input_scale`, `qdq_input_zp`, `qdq_output_scale` and `qdq_output_zp`. The kernel dequantizes each element it reads and quantizes each element it writes with the arithmetic of the two ops it replaces, and computes in fp32 as before (the sum and the mean, which add integers, are the exception noted in the table).
 
 | Op | Quantized form |
 |---|---|
@@ -204,6 +204,7 @@ A `DequantizeLinear -> op -> QuantizeLinear` chain runs as three launches throug
 | Add of two dequantized tensors, then LayerNormalization | `hip.skip_layer_norm`: both addends stay codes, the second with its own `qdq_input2_scale` and `qdq_input2_zp` |
 | InstanceNormalization, GroupNormalization, GroupNorm (`com.microsoft`) | `hip.instance_norm`, `hip.group_norm`; scale and bias stay fp32 |
 | BatchNormalization | `hip.batch_norm`; scale, bias, mean and variance stay fp32 |
+| ReduceSum, ReduceMean, GlobalAveragePool | `hip.reduce_sum`, `hip.reduce_mean` (a GlobalAveragePool becomes the mean over the spatial dims). This kernel adds the codes of a slice as integers, so the sum is exact, and converts once with `qdq_input_scale / qdq_output_scale` |
 
 Conditions: per-tensor scales that are positive constants, constant or absent zero points, one 8- or 16-bit storage type on both ends (the two ends may have different parameters), a dequantize to f32, a saturating quantize, no blocked or packed int4 quantization, and the float result read by the quantize only. Anything else keeps the three ops. The rewrite applies on the default flow and with `HIPDNN_EP_ROCMLIR=1`; the rocMLIR fusion does not take these ops into a kernel.
 

@@ -1326,6 +1326,17 @@ inline bool hasQdqIoKernel(mlir::Operation *op) {
   if (auto norm = mlir::dyn_cast<mlir::hip::BatchNormOp>(op))
     return isF32(norm.getScale()) && isF32(norm.getBias()) &&
            isF32(norm.getMean()) && isF32(norm.getVariance());
+  // A sum or a mean over given axes: the kernel adds the codes of a slice as
+  // integers and converts once. With empty axes and noop_with_empty_axes the
+  // reduction is an identity, which is left to the other Q/DQ patterns.
+  if (mlir::isa<mlir::hip::ReduceSumOp, mlir::hip::ReduceMeanOp>(op)) {
+    auto axesType =
+        mlir::dyn_cast<mlir::ShapedType>(op->getOperand(2).getType());
+    auto noop = mlir::dyn_cast_or_null<mlir::IntegerAttr>(
+        op->getAttr("noop_with_empty_axes"));
+    return axesType && axesType.hasStaticShape() &&
+           !(axesType.getNumElements() == 0 && noop && noop.getInt() != 0);
+  }
   return false;
 }
 
@@ -1479,6 +1490,76 @@ createQdqKernelOp(mlir::PatternRewriter &rewriter, mlir::PDLResultList &results,
   return mlir::success();
 }
 
+/// dq, pool and q are a dequantize, an average hip.global_pool and a
+/// quantize that hip.reduce_mean over the spatial dims computes with
+/// quantized I/O. The default flow reaches this pass with the op as
+/// converted (its canonicalization to hip.reduce_mean has not run).
+inline mlir::LogicalResult
+canFuseQdqGlobalAveragePool(mlir::PatternRewriter &, mlir::PDLResultList &,
+                            llvm::ArrayRef<mlir::PDLValue> args) {
+  if (args.size() != 3)
+    return mlir::failure();
+  auto dq = mlir::dyn_cast_or_null<mlir::hip::DequantizeLinearOp>(
+      args[0].dyn_cast<mlir::Operation *>());
+  auto pool = mlir::dyn_cast_or_null<mlir::hip::GlobalPoolOp>(
+      args[1].dyn_cast<mlir::Operation *>());
+  auto q = mlir::dyn_cast_or_null<mlir::hip::QuantizeLinearOp>(
+      args[2].dyn_cast<mlir::Operation *>());
+  if (!dq || !pool || !q || pool.getInput() != dq.getResult(0))
+    return mlir::failure();
+  auto inputType =
+      mlir::dyn_cast<mlir::RankedTensorType>(pool.getInput().getType());
+  // Mode 0 is the average (HIPDNN_EP_GLOBAL_POOL_AVERAGE).
+  if (pool.getMode() != 0 || !inputType || inputType.getRank() < 3)
+    return mlir::failure();
+  mlir::IntegerType storage = getQdqKernelOutput(pool, q);
+  return mlir::success(storage && isQdqKernelInput(dq, storage));
+}
+
+/// hip.reduce_mean over the spatial dims of dq's quantized input, which stay
+/// in the result with extent 1, with the parameters of dq and q as its qdq_*
+/// attributes
+inline mlir::LogicalResult
+createQdqGlobalAverageMean(mlir::PatternRewriter &rewriter,
+                           mlir::PDLResultList &results,
+                           llvm::ArrayRef<mlir::PDLValue> args) {
+  // Guarded by CanFuseQdqGlobalAveragePool.
+  auto dq = mlir::cast<mlir::hip::DequantizeLinearOp>(
+      args[0].dyn_cast<mlir::Operation *>());
+  auto pool = mlir::cast<mlir::hip::GlobalPoolOp>(
+      args[1].dyn_cast<mlir::Operation *>());
+  auto q = mlir::cast<mlir::hip::QuantizeLinearOp>(
+      args[2].dyn_cast<mlir::Operation *>());
+  auto resultType =
+      mlir::cast<mlir::RankedTensorType>(q->getResult(0).getType());
+  int64_t rank =
+      mlir::cast<mlir::RankedTensorType>(pool.getInput().getType()).getRank();
+  llvm::SmallVector<int64_t> spatial;
+  for (int64_t axis : llvm::seq<int64_t>(2, rank))
+    spatial.push_back(axis);
+  auto axesType = mlir::RankedTensorType::get(
+      {static_cast<int64_t>(spatial.size())}, rewriter.getI64Type());
+  mlir::Value axes = mlir::hip::ConstantOp::create(
+                         rewriter, pool->getLoc(), axesType,
+                         mlir::DenseElementsAttr::get(
+                             axesType, llvm::ArrayRef<int64_t>(spatial)))
+                         .getResult();
+  auto mean = mlir::hip::ReduceMeanOp::create(
+      rewriter, pool->getLoc(), mlir::TypeRange{resultType}, pool.getCtx(),
+      dq.getInput(), axes,
+      buildInitValue(rewriter, resultType, pool.getOutput()),
+      rewriter.getI64IntegerAttr(/*keepdims=*/1),
+      rewriter.getI64IntegerAttr(/*noop_with_empty_axes=*/0),
+      rewriter.getDenseI64ArrayAttr(spatial));
+  mlir::hip::setQdqIo(mean.getOperation(),
+                      {*tryHipSplatScale(dq.getScale()),
+                       *tryHipQdqZeropoint(dq, /*absentValue=*/0),
+                       *tryHipSplatScale(q.getScale()),
+                       *tryHipQdqZeropoint(q, /*absentValue=*/0)});
+  results.push_back(mean.getResult(0));
+  return mlir::success();
+}
+
 /// the same for two quantized inputs: the copy reads the inputs of dqA and
 /// dqB and also carries dqB's parameters (qdq_input2_*)
 inline mlir::LogicalResult
@@ -1575,6 +1656,10 @@ inline void registerNativeHelpers(mlir::PDLPatternModule &pdlPatterns) {
   pdlPatterns.registerConstraintFunction("CanFuseQdqIntoKernel",
                                          canFuseQdqIntoKernel);
   pdlPatterns.registerRewriteFunction("CreateQdqKernelOp", createQdqKernelOp);
+  pdlPatterns.registerConstraintFunction("CanFuseQdqGlobalAveragePool",
+                                         canFuseQdqGlobalAveragePool);
+  pdlPatterns.registerRewriteFunction("CreateQdqGlobalAverageMean",
+                                      createQdqGlobalAverageMean);
   pdlPatterns.registerConstraintFunction("CanFuseTwoInputQdqIntoKernel",
                                          canFuseTwoInputQdqIntoKernel);
   pdlPatterns.registerRewriteFunction("CreateTwoInputQdqKernelOp",

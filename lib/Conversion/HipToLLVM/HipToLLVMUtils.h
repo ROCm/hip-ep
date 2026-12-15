@@ -152,6 +152,9 @@ inline constexpr const char *kWrapPower = "wrap_power";
 inline constexpr const char *kWrapRange = "wrap_range";
 inline constexpr const char *kWrapReduceSum = "wrap_reduce_sum";
 inline constexpr const char *kWrapReduceMean = "wrap_reduce_mean";
+// The sum or the mean with quantized I/O: the arguments of wrap_reduce_mean,
+// the reduction (i64: 0 sum, 1 mean) and the four of appendQdqIoArgs.
+inline constexpr const char *kWrapReduceQdq = "wrap_reduce_qdq";
 inline constexpr const char *kWrapReduceL2 = "wrap_reduce_l2";
 inline constexpr const char *kWrapReduceMax = "wrap_reduce_max";
 inline constexpr const char *kWrapReduceMin = "wrap_reduce_min";
