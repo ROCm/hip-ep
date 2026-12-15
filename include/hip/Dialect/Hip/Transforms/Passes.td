@@ -360,7 +360,7 @@ def FuseRocMlirAnchorPass
     QLinearConv, a QLinearMatMul and a convolution of dequantizes become
     integer anchors only when their kernel outlines; a declined op keeps its
     HIP kernel. A module that no anchor takes and that saves a launch stays
-    whole and becomes a rock.elementwise kernel. After the outline, a gemm
+    whole and becomes a rock.nongemm kernel. After the outline, a gemm
     kernel whose only result is softmaxed over the last axis merges with that
     softmax and the gemm kernel that reads it as its A operand into one
     attention kernel. Then a

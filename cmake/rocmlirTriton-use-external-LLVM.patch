@@ -1,14 +1,18 @@
 diff --git a/cmake/triton.cmake b/cmake/triton.cmake
-index 5ad94cf..24364c5 100644
+index d1e0d8151..1adc50c9a 100644
 --- a/cmake/triton.cmake
 +++ b/cmake/triton.cmake
-@@ -32,19 +32,16 @@ set(ROCMLIR_AMD_CODEGEN_LLVM_REVISION "${ROCMLIR_AMD_CODEGEN_LLVM_GIT_BRANCH}-1"
+@@ -32,7 +32,6 @@ set(ROCMLIR_AMD_CODEGEN_LLVM_REVISION "${ROCMLIR_AMD_CODEGEN_LLVM_GIT_BRANCH}-1"
      CACHE STRING
      "Revision string baked into triton_amd_codegen (triton_amdgpu_revision())")
  
 -message(STATUS "Fetching LLVM/MLIR: ${ROCMLIR_LLVM_GIT_REPOSITORY}@${ROCMLIR_LLVM_GIT_BRANCH}")
  message(STATUS "Fetching Triton:    ${ROCMLIR_TRITON_GIT_REPOSITORY}@${ROCMLIR_TRITON_GIT_BRANCH}")
  message(STATUS "Fetching AMD Codegen LLVM/MLIR: ${ROCMLIR_AMD_CODEGEN_LLVM_GIT_REPOSITORY}@${ROCMLIR_AMD_CODEGEN_LLVM_GIT_BRANCH}")
+ 
+@@ -40,15 +39,13 @@ if(FETCHCONTENT_FULLY_DISCONNECTED AND IS_DIRECTORY ${CMAKE_SOURCE_DIR}/external
+   set(FETCHCONTENT_BASE_DIR ${CMAKE_SOURCE_DIR}/external)
+ endif()
  
 -FetchContent_Declare(
 -  llvm-project
@@ -29,7 +33,7 @@ index 5ad94cf..24364c5 100644
  
  FetchContent_Declare(
    triton
-@@ -67,21 +64,48 @@ FetchContent_Declare(
+@@ -71,7 +68,24 @@ FetchContent_Declare(
    SOURCE_SUBDIR do-no-auto-add
  )
  
@@ -37,15 +41,8 @@ index 5ad94cf..24364c5 100644
 +if(ROCMLIR_EXTERNAL_LLVM)
 +  message(STATUS "External LLVM/MLIR already provided; skipping llvm-project download")
 +  FetchContent_MakeAvailable(triton amd-codegen-llvm)
-+  # Parent from-source builds expose the llvm-project checkout. An installed
++  # Parent from-source builds expose llvm-project_SOURCE_DIR; an installed
 +  # prefix has headers on LLVM_INCLUDE_DIRS and no source tree to point at.
-+  if(DEFINED llvm-project_SOURCE_DIR)
-+    set(ROCMLIR_LLVM_PROJECT_DIR "${llvm-project_SOURCE_DIR}")
-+  elseif(LLVM_EXTERNAL_SRC_DIR)
-+    set(ROCMLIR_LLVM_PROJECT_DIR "${LLVM_EXTERNAL_SRC_DIR}")
-+  else()
-+    set(ROCMLIR_LLVM_PROJECT_DIR "")
-+  endif()
 +else()
 +  message(STATUS "Fetching LLVM/MLIR: ${ROCMLIR_LLVM_GIT_REPOSITORY}@${ROCMLIR_LLVM_GIT_BRANCH}")
 +  FetchContent_Declare(
@@ -58,32 +55,25 @@ index 5ad94cf..24364c5 100644
 +    # Download only: no CMakeLists.txt here, so MakeAvailable skips add_subdirectory.
 +    SOURCE_SUBDIR do-not-auto-add)
 +  FetchContent_MakeAvailable(llvm-project triton amd-codegen-llvm)
-+  set(ROCMLIR_LLVM_PROJECT_DIR "${llvm-project_SOURCE_DIR}")
 +endif()
  
  #===----------------------------------------------------------------------===//
  # Paths for building rocmlirTriton
- #===----------------------------------------------------------------------===//
- 
--set(ROCMLIR_LLVM_PROJECT_DIR "${llvm-project_SOURCE_DIR}")
- set(TRITON_PROJECT_DIR "${triton_SOURCE_DIR}")
- set(TRITON_BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/external/triton")
- 
- # Keep the *_EXTERNAL_SRC_DIR variables (set in the top-level CMakeLists before
- # this file is included) pointing at the fetched sources so downstream CMake
- # (e.g. mlir/lib/Translation/TritonToHsaco, mlir/CMakeLists.txt gtest lookup)
--# finds lld/third-party headers.
--set(LLVM_EXTERNAL_SRC_DIR "${ROCMLIR_LLVM_PROJECT_DIR}")
-+# finds lld/third-party headers. An installed LLVM prefix leaves this unset
-+# when there is no source tree.
-+if(ROCMLIR_LLVM_PROJECT_DIR)
-+  set(LLVM_EXTERNAL_SRC_DIR "${ROCMLIR_LLVM_PROJECT_DIR}")
+@@ -80,8 +94,11 @@ FetchContent_MakeAvailable(llvm-project triton amd-codegen-llvm)
+ # Match these variables to the manual add_subdirectory() build directories.
+ # Triton's lit configuration uses triton_BINARY_DIR to locate its tools.
+ # These local overrides do not change FetchContent's stored population paths.
++# With an external LLVM, keep the parent's llvm-project_BINARY_DIR (if any).
+ set(triton_BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/external/triton")
+-set(llvm-project_BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/external/llvm-project")
++if(NOT ROCMLIR_EXTERNAL_LLVM)
++  set(llvm-project_BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/external/llvm-project")
 +endif()
- set(TRITON_EXTERNAL_SRC_DIR "${TRITON_PROJECT_DIR}")
  
  #===----------------------------------------------------------------------===//
-@@ -96,6 +120,49 @@ set(TRITON_EXTERNAL_SRC_DIR "${TRITON_PROJECT_DIR}")
- # code keep working unchanged.
+ # LLVM/MLIR (in-tree)
+@@ -93,6 +110,49 @@ set(llvm-project_BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/external/llvm-project")
+ # find_package(MLIR) lookup at the in-tree build configuration.
  #===----------------------------------------------------------------------===//
  
 +# When embedded in a larger build (e.g. hip-ep) that has already provided
@@ -129,10 +119,10 @@ index 5ad94cf..24364c5 100644
 +  string(TOUPPER "${CMAKE_BUILD_TYPE}" rocmlir_uppercase_build_type)
 +else()
 +
- if(NOT EXISTS "${ROCMLIR_LLVM_PROJECT_DIR}/llvm/CMakeLists.txt")
+ if(NOT EXISTS "${llvm-project_SOURCE_DIR}/llvm/CMakeLists.txt")
    message(FATAL_ERROR
-     "${ROCMLIR_LLVM_PROJECT_DIR}/llvm/CMakeLists.txt is missing.\n"
-@@ -236,6 +303,8 @@ message(STATUS "LLD_DIR: ${LLD_DIR}")
+     "${llvm-project_SOURCE_DIR}/llvm/CMakeLists.txt is missing.\n"
+@@ -231,6 +291,8 @@ message(STATUS "LLD_DIR: ${LLD_DIR}")
  message(STATUS "MLIR_INCLUDE_DIRS: ${MLIR_INCLUDE_DIRS}")
  message(STATUS "LLVM_INCLUDE_DIRS: ${LLVM_INCLUDE_DIRS}")
  
@@ -141,7 +131,7 @@ index 5ad94cf..24364c5 100644
  #===----------------------------------------------------------------------===//
  # ROCm Configuration
  #
-@@ -533,25 +602,63 @@ message(STATUS "triton_amd_codegen: ${ROCMLIR_TRITON_AMD_CODEGEN_LIBRARY}")
+@@ -529,25 +591,63 @@ message(STATUS "triton_amd_codegen: ${ROCMLIR_TRITON_AMD_CODEGEN_LIBRARY}")
  # Helper Functions for rocMLIR Libraries
  #===----------------------------------------------------------------------===//
  
@@ -205,7 +195,7 @@ index 5ad94cf..24364c5 100644
    add_mlir_library(${name}
      ${ARGN}
      EXCLUDE_FROM_LIBMLIR
-@@ -582,6 +689,7 @@ endfunction()
+@@ -578,6 +678,7 @@ endfunction()
  # Helper function for Rock-to-Triton libraries
  function(add_rocmlir_triton_library name)
    set_property(GLOBAL APPEND PROPERTY ROCMLIR_TRITON_LIBS ${name})

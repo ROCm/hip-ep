@@ -392,7 +392,7 @@ reshapes in `main_graph` share one shape constant.
 ### Elementwise kernels
 
 After the plans outline, each module that is still in `main_graph` becomes a
-`rock.kernel` function with the `rock.elementwise` attribute, behind
+`rock.kernel` function with the `rock.nongemm` attribute, behind
 `hip.rocmlir`, when `standalone-elementwise` is on and these conditions are
 true:
 

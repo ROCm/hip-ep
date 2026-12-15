@@ -65,7 +65,7 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x4x16xf16>,
 // the scores epilogue, added in f32 after the cast of the scores. The mask
 // itself is one small elementwise kernel.
 // MERGED: func.func @mlir_{{.*}}matmul_cast_mul_add_miopen.softmax{{.*}}attributes {rock.kernel}
-// MERGED: func.func @mlir_less_where{{.*}}rock.elementwise
+// MERGED: func.func @mlir_less_where{{.*}}rock.nongemm
 // CHECK-LABEL: func.func @main_graph({{.*}}tensor<48xf16>, {{.*}}tensor<1xi32>)
 // MERGED-NOT: hip.multi_head_attention
 // MERGED-NOT: hip.miopen.softmax
