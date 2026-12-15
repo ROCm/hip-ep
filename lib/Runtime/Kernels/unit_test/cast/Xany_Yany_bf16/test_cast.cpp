@@ -775,6 +775,63 @@ bool run_u16_to_bool_case(hipStream_t stream) {
   return pass;
 }
 
+template <typename Src, typename Dst>
+bool run_bool_case(hipStream_t stream, const std::string &name, int src_dtype,
+                   int dst_dtype, const std::vector<Src> &input,
+                   const std::vector<Dst> &expected) {
+  ResultRow result(name);
+  DeviceBytes d_in(input.size() * sizeof(Src));
+  DeviceBytes d_out(expected.size() * sizeof(Dst));
+  HIP_CHECK(hipMemcpy(d_in.get(), input.data(), input.size() * sizeof(Src),
+                      hipMemcpyHostToDevice));
+  const int status =
+      hip_cast(reinterpret_cast<void *>(stream), d_in.get(), d_out.get(),
+               static_cast<int64_t>(input.size()), src_dtype, dst_dtype);
+  if (status != 0) {
+    std::cout << "FAIL " << name << " hip_cast returned " << status << '\n';
+    result.finish(false);
+    return false;
+  }
+  HIP_CHECK(hipStreamSynchronize(stream));
+  const std::vector<uint8_t> raw =
+      download(d_out.get(), expected.size() * sizeof(Dst));
+  const bool pass = std::memcmp(raw.data(), expected.data(), raw.size()) == 0;
+  std::cout << (pass ? "PASS " : "FAIL ") << name << '\n';
+  result.finish(pass);
+  return pass;
+}
+
+// Cast to bool is x != 0 for every source dtype, and a bool source (stored as
+// uint8) casts to the byte and floating-point types by value.
+bool run_bool_cases(hipStream_t stream) {
+  const std::vector<uint8_t> mask = {0, 1, 1, 1, 1, 0, 1, 1};
+  bool pass = run_bool_case<float, uint8_t>(
+      stream, "f32_to_bool", kF32, HIP_DTYPE_BOOL,
+      {0.0f, -0.0f, 2.5f, std::numeric_limits<float>::quiet_NaN(), 1e-30f,
+       -1.0f, 0.5f, 0.0f},
+      {0, 0, 1, 1, 1, 1, 1, 0});
+  pass = run_bool_case<int64_t, uint8_t>(
+             stream, "i64_to_bool", kI64, HIP_DTYPE_BOOL,
+             {0, 1, 5, 256, int64_t{1} << 40, 0, -3, 0}, {0, 1, 1, 1, 1, 0, 1, 0}) &&
+         pass;
+  pass = run_bool_case<int32_t, uint8_t>(
+             stream, "i32_to_bool", kI32, HIP_DTYPE_BOOL,
+             {0, 1, 5, 256, 65536, 0, -3, 0}, {0, 1, 1, 1, 1, 0, 1, 0}) &&
+         pass;
+  pass = run_bool_case<uint8_t, uint8_t>(
+             stream, "u8_to_bool", kU8, HIP_DTYPE_BOOL,
+             {0, 1, 5, 255, 128, 0, 2, 0}, {0, 1, 1, 1, 1, 0, 1, 0}) &&
+         pass;
+  pass = run_bool_case<uint8_t, uint8_t>(stream, "bool_to_u8", kU8, kU8, mask,
+                                         mask) &&
+         pass;
+  pass = run_bool_case<uint8_t, int8_t>(
+             stream, "bool_to_i8", kU8, kI8, mask,
+             {0, 1, 1, 1, 1, 0, 1, 1}) &&
+         pass;
+  return pass;
+}
+
 struct Size {
   int64_t n;
   int min_coverage;
@@ -845,6 +902,7 @@ int main(int argc, char** argv) {
   HIP_CHECK(hipStreamCreate(&stream));
   bool all_pass = run_f64_to_bool_case(stream);
   all_pass = run_u16_to_bool_case(stream) && all_pass;
+  all_pass = run_bool_cases(stream) && all_pass;
   for (size_t p = 0; p < pairs.size(); ++p) {
     for (const Size& size : kSizes) {
       if (size.min_coverage > coverage) {

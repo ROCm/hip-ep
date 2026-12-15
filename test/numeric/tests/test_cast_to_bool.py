@@ -5,8 +5,7 @@
 
 """Cast to bool is x != 0, read back through Where.
 
-hip-decompose-bool-cast rewrites a non-bool Cast(to=BOOL) as Not(Equal(x, 0)).
-A by-value byte cast would store int64 5 as 5 and 256 as 0, so the inputs mix
+The runtime cast kernel computes a non-bool Cast(to=BOOL) as x != 0. A by-value byte cast would store int64 5 as 5 and 256 as 0, so the inputs mix
 zero, one, values above one, values whose low byte is zero, negatives, -0.0 and
 NaN. The mask selects between two float tensors, so any value other than 0/1
 in it shows up in the output.
@@ -121,8 +120,7 @@ class TestCastToBool:
         compare_outputs(actual, expected, atol=0, rtol=0)
 
     def test_cast_where_rank5(self, model_runner):
-        # hip.equal takes at most four dimensions; the pass flattens a static
-        # rank-5 cast around the rewrite.
+        # The cast kernel reads the flattened buffer, so rank must not matter.
         _, x = _CASES["int64"]
         shape = (2, 2, 1, 2, 2)
         a = np.arange(1, _N + 1, dtype=np.float32).reshape(shape)

@@ -28,8 +28,8 @@ hip-rocmlir-fusion-report        (only with a report file)
 
 The passes change only `main_graph`. `hip-decompose-conv-transpose` runs
 before the fusion, because rocMLIR has no transposed-convolution anchor.
-Cast-to-bool is lowered directly by the runtime cast kernel, so it remains
-valid even in fused pointwise kernels.
+Cast-to-bool (`to = 9`) is not fusable: the TOSA cast converts by value rather
+than computing `x != 0`, so the runtime cast kernel lowers it.
 
 The fusion has two steps. The first step groups the pointwise ops into
 `hip.rocmlir_elementwise` modules without any anchor. The second step plans
