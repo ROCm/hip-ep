@@ -40,6 +40,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/TypeSwitch.h"
+#include "llvm/Support/Debug.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/MathExtras.h"
@@ -470,6 +471,9 @@ private:
     });
     if (uniform) {
       offloadedQMoEExperts.insert(carriers.begin(), carriers.end());
+    } else {
+      LLVM_DEBUG(llvm::dbgs() << "hip.qmoe expert layouts differ; expert "
+                                 "offload disabled for every hip.qmoe\n");
     }
   }
 

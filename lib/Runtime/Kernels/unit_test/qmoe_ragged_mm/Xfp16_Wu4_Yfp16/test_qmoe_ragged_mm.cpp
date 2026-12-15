@@ -1614,6 +1614,99 @@ bool run_reduce_scaled_case(hipStream_t stream, int width) {
   return pass;
 }
 
+// expert_indices rewritten to slot rows whose order differs from the expert
+// ids, with order_ids holding the expert ids, must reduce bit for bit like the
+// original ids.
+bool run_reduce_order_ids_case(hipStream_t stream, int width) {
+  constexpr int tokens = 6;
+  constexpr int experts = 4;
+  constexpr int slots = 7;
+  constexpr int top_k = 3;
+  constexpr int pairs = tokens * top_k;
+  constexpr int32_t kSlotOf[experts] = {5, 2, 6, 0};
+  constexpr int32_t kNone = std::numeric_limits<int32_t>::max();
+  ResultRow result("reduce_order_ids_T" + std::to_string(tokens) + "_k" +
+                       std::to_string(top_k) + "_W" + std::to_string(width),
+                   "fixed");
+
+  std::vector<int32_t> expert_indices(pairs);
+  std::vector<int32_t> slot_indices(pairs);
+  std::vector<__half> expert_weights(pairs);
+  std::vector<int32_t> pair_to_sorted(pairs);
+  std::vector<float> row_scale(pairs);
+  for (int pair = 0; pair < pairs; ++pair) {
+    const int token = pair / top_k;
+    const int slot = pair % top_k;
+    expert_indices[pair] =
+        slot == 2 && token % 3 == 0 ? kNone : (token + 2 * slot) % experts;
+    slot_indices[pair] = expert_indices[pair] == kNone
+                             ? kNone
+                             : kSlotOf[expert_indices[pair]];
+    expert_weights[pair] = float_to_half(0.25f + 0.125f * slot);
+    pair_to_sorted[pair] = (pair * 7) % pairs;
+    row_scale[pair] = static_cast<float>(1 << ((pair % 4) * 4));
+  }
+  std::vector<__half> sorted(static_cast<size_t>(pairs) * width);
+  for (size_t i = 0; i < sorted.size(); ++i)
+    sorted[i] = float_to_half(static_cast<float>(static_cast<int>(i % 29) - 14) /
+                              32.0f);
+  std::vector<__half> bias(static_cast<size_t>(experts) * width);
+  for (size_t i = 0; i < bias.size(); ++i)
+    bias[i] = float_to_half(static_cast<float>(static_cast<int>(i % 11) - 5) *
+                            8.0f);
+  std::vector<__half> slot_bias(static_cast<size_t>(slots) * width,
+                                float_to_half(0.0f));
+  for (int e = 0; e < experts; ++e)
+    std::copy(bias.begin() + static_cast<size_t>(e) * width,
+              bias.begin() + static_cast<size_t>(e + 1) * width,
+              slot_bias.begin() + static_cast<size_t>(kSlotOf[e]) * width);
+
+  DeviceBuffer<__half> d_sorted(sorted.size());
+  DeviceBuffer<int32_t> d_pair_to_sorted(pairs);
+  DeviceBuffer<int32_t> d_experts(pairs);
+  DeviceBuffer<int32_t> d_slots(pairs);
+  DeviceBuffer<__half> d_weights(pairs);
+  DeviceBuffer<float> d_scale(pairs);
+  DeviceBuffer<__half> d_bias(bias.size());
+  DeviceBuffer<__half> d_slot_bias(slot_bias.size());
+  DeviceBuffer<__half> d_ref(static_cast<size_t>(tokens) * width);
+  DeviceBuffer<__half> d_out(static_cast<size_t>(tokens) * width);
+  upload(d_sorted, sorted);
+  upload(d_pair_to_sorted, pair_to_sorted);
+  upload(d_experts, expert_indices);
+  upload(d_slots, slot_indices);
+  upload(d_weights, expert_weights);
+  upload(d_scale, row_scale);
+  upload(d_bias, bias);
+  upload(d_slot_bias, slot_bias);
+  int status = hip_qmoe_reduce_sorted_pairs(
+      reinterpret_cast<void*>(stream), d_sorted.get(), d_pair_to_sorted.get(),
+      d_experts.get(), nullptr, d_weights.get(), d_scale.get(), d_bias.get(),
+      d_ref.get(), tokens, width, top_k, sizeof(__half));
+  if (status != static_cast<int>(hipSuccess)) return false;
+  status = hip_qmoe_reduce_sorted_pairs(
+      reinterpret_cast<void*>(stream), d_sorted.get(), d_pair_to_sorted.get(),
+      d_slots.get(), d_experts.get(), d_weights.get(), d_scale.get(),
+      d_slot_bias.get(), d_out.get(), tokens, width, top_k, sizeof(__half));
+  if (status != static_cast<int>(hipSuccess)) return false;
+  HIP_CHECK(hipStreamSynchronize(stream));
+  std::vector<__half> ref(static_cast<size_t>(tokens) * width);
+  std::vector<__half> got(ref.size());
+  HIP_CHECK(hipMemcpy(ref.data(), d_ref.get(), ref.size() * sizeof(__half),
+                      hipMemcpyDeviceToHost));
+  HIP_CHECK(hipMemcpy(got.data(), d_out.get(), got.size() * sizeof(__half),
+                      hipMemcpyDeviceToHost));
+
+  const bool pass =
+      std::memcmp(ref.data(), got.data(), ref.size() * sizeof(__half)) == 0;
+  const Metrics metrics = compare(got, ref);
+  std::cout << (pass ? "PASS" : "FAIL") << " bitwise=" << (pass ? 1 : 0)
+            << " relL2=" << metrics.rel_l2 << " n=" << got.size()
+            << " shape=reduce_order_ids_W" << width << '\n';
+  result.finish(metrics.rel_l2, pass);
+  return pass;
+}
+
 bool run_pipeline_case(hipStream_t stream) {
   constexpr int tokens = 20;
   constexpr int experts = 5;
@@ -1952,6 +2045,7 @@ static int runMain(int argc, char** argv) {
   constexpr int launcher_cases = 1;
   constexpr int pipeline_cases = 1;
   constexpr int reduce_scaled_cases = 2;
+  constexpr int reduce_order_ids_cases = 2;
   constexpr int grouped_partial_block_cases = 1;
   constexpr int grouped_cpw_cases = 8;
   constexpr int row_tile_class_cases = 1;
@@ -1961,6 +2055,7 @@ static int runMain(int argc, char** argv) {
                                adaptive_shape_cases + descriptor_cases +
                                task_policy_cases + launcher_cases +
                                pipeline_cases + reduce_scaled_cases +
+                               reduce_order_ids_cases +
                                grouped_partial_block_cases + grouped_cpw_cases +
                                row_tile_class_cases + tiled_grouped_cases
             << '\n';
@@ -2013,6 +2108,8 @@ static int runMain(int argc, char** argv) {
   // 64 takes the 8-wide loads; 36 the scalar fallback.
   all_pass = run_reduce_scaled_case(stream, 64) && all_pass;
   all_pass = run_reduce_scaled_case(stream, 36) && all_pass;
+  all_pass = run_reduce_order_ids_case(stream, 64) && all_pass;
+  all_pass = run_reduce_order_ids_case(stream, 36) && all_pass;
   all_pass = run_grouped_partial_block_case(stream) && all_pass;
   // K=1024 is 2 waves of 16 chunks, K=3072 is 6; the K=3072 runs gather A.
   for (int cfg : {0, 6, 1, 7})

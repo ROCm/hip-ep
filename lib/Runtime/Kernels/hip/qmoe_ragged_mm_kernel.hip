@@ -819,11 +819,10 @@ struct alignas(2 * kVec) HalfVec {
 
 // One block per token. Contributions are accumulated in ascending expert-id
 // order (order_ids when given, else expert_indices; ties to the lower slot;
-// INT32_MAX ids are skipped), with an fp16
-// round after every contribution, to match the host loop this replaced. The
-// order is resolved once per token into LDS; each thread then sums kVec
-// contiguous columns, issuing the row loads of each batch of up to
-// kReduceRowBatch rows before its first add.
+// INT32_MAX ids are skipped), with an fp16 round after every contribution, to
+// match the host loop this replaced. The order is resolved once per token into
+// LDS; each thread then sums kVec contiguous columns, issuing the row loads of
+// each batch of up to kReduceRowBatch rows before its first add.
 template <int kVec>
 __global__ void __launch_bounds__(kReduceBlock) qmoe_reduce_sorted_pairs_kernel(
     const __half *__restrict__ sorted_expert_output,

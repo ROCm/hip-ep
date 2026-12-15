@@ -318,6 +318,7 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
   const size_t resident_bytes =
       bytesForSlots(num_experts, c->seg_bytes) * static_cast<size_t>(num_nodes);
   int64_t budget = budgetOverrideBytes();
+  bool probed_budget = false;
   if (budget <= 0) {
     size_t free_bytes = 0;
     size_t total_bytes = 0;
@@ -352,9 +353,13 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
       }
       const size_t probed = probeContiguousDeviceBytes(upper);
       budget = static_cast<int64_t>(probed) - kReserveBytes;
+      probed_budget = true;
     }
   }
-  c->resident = budget > 0 && static_cast<size_t>(budget) >= resident_bytes;
+  // A probed budget can exceed what an iGPU carve-out backs, so it only sizes
+  // a slot cache and never selects resident tables.
+  c->resident = !probed_budget && budget > 0 &&
+                static_cast<size_t>(budget) >= resident_bytes;
   int64_t total = all;
   int64_t n_pools = 0;
   if (!c->resident &&
@@ -503,12 +508,9 @@ int registerNode(RuntimeState *state, Cache *c, int64_t node,
   return 0;
 }
 
-int loadMisses(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
-               hipStream_t stream) {
-  // Expert order makes adjacent misses one contiguous read per segment.
-  std::sort(c->misses.begin(), c->misses.end(),
-            [](const auto &a, const auto &b) { return a.second < b.second; });
-  const size_t nm = c->misses.size();
+int loadBatch(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
+              hipStream_t stream, const std::pair<int32_t, int32_t> *misses,
+              size_t nm) {
   size_t seg_off[kSegments] = {};
   size_t need = 0;
   for (int j = 0; j < kSegments; ++j) {
@@ -528,12 +530,11 @@ int loadMisses(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
     const DiskConstant &dc = state->disk_constants[c->node_constants[node][j]];
     for (size_t m = 0; m < nm;) {
       size_t run = 1;
-      while (m + run < nm &&
-             c->misses[m + run].second ==
-                 c->misses[m].second + static_cast<int32_t>(run)) {
+      while (m + run < nm && misses[m + run].second ==
+                                 misses[m].second + static_cast<int32_t>(run)) {
         ++run;
       }
-      if (readTable(c, dc, static_cast<int64_t>(c->misses[m].second) * sb,
+      if (readTable(c, dc, static_cast<int64_t>(misses[m].second) * sb,
                     c->staging + seg_off[j] + m * sb, run * sb) != 0) {
         return -1;
       }
@@ -542,8 +543,8 @@ int loadMisses(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
   }
   for (size_t m = 0; m < nm;) {
     size_t run = 1;
-    while (m + run < nm && c->misses[m + run].first ==
-                               c->misses[m].first + static_cast<int32_t>(run)) {
+    while (m + run < nm && misses[m + run].first ==
+                               misses[m].first + static_cast<int32_t>(run)) {
       ++run;
     }
     for (int j = 0; j < kSegments; ++j) {
@@ -552,7 +553,7 @@ int loadMisses(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
         continue;
       }
       if (hipMemcpyAsync(pool.seg[j] +
-                             static_cast<size_t>(c->misses[m].first) * sb,
+                             static_cast<size_t>(misses[m].first) * sb,
                          c->staging + seg_off[j] + m * sb, run * sb,
                          hipMemcpyHostToDevice, stream) != hipSuccess) {
         fprintf(stderr, "[QMoE offload] expert upload failed\n");
@@ -560,6 +561,28 @@ int loadMisses(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
       }
     }
     m += run;
+  }
+  return 0;
+}
+
+int loadMisses(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
+               hipStream_t stream) {
+  // Expert order makes adjacent misses one contiguous read per segment.
+  std::sort(c->misses.begin(), c->misses.end(),
+            [](const auto &a, const auto &b) { return a.second < b.second; });
+  const size_t nm = c->misses.size();
+  const size_t batch =
+      std::max<size_t>(1, kUploadChunk / static_cast<size_t>(c->expert_bytes));
+  for (size_t first = 0; first < nm; first += batch) {
+    // The previous batch's uploads still read the staging buffer.
+    if (first > 0 && hipStreamSynchronize(stream) != hipSuccess) {
+      fprintf(stderr, "[QMoE offload] expert upload failed\n");
+      return -1;
+    }
+    if (loadBatch(state, c, node, pool, stream, c->misses.data() + first,
+                  std::min(batch, nm - first)) != 0) {
+      return -1;
+    }
   }
   return 0;
 }
@@ -593,9 +616,7 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
   for (int64_t r = 0; r < routes; ++r) {
     const int32_t e = c->host_idx[r];
     if (e < 0 || e >= E) {
-      if (e >= E) {
-        c->host_idx[r] = INT32_MAX;
-      }
+      c->host_idx[r] = INT32_MAX;
       continue;
     }
     const int64_t key = node * E + e;
@@ -644,7 +665,7 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
 }
 
 // A failed prepare can leave its misses owning slots whose rows were never
-// written, so they are released and the cache stops serving.
+// written, so they are released; only this call fails.
 int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
             int64_t num_tokens, int64_t k, const void *pools_out[6]) {
   auto *ctx = static_cast<PrepareCtx *>(ctx_ptr);
@@ -658,7 +679,6 @@ int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
       pool.owner[slot] = -1;
     }
     c->misses.clear();
-    ctx->state->qmoe_expert_cache_failed = true;
   }
   return rc;
 }
