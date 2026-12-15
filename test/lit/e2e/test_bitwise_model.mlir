@@ -4,9 +4,11 @@
 // RUN: hip-mlir-opt %s --hipdnn-pipeline | FileCheck %s --implicit-check-not=onnx.Bitwise --implicit-check-not=hip.bitwise
 
 // CHECK: llvm.func @wrap_bitwise
+// The calls are in the private main_graph function, which precedes the public
+// inference interface functions in the emitted module.
+// CHECK-COUNT-4: llvm.call @wrap_bitwise
 // CHECK: llvm.func @inference_init
 // CHECK: llvm.func @inference_compute
-// CHECK-COUNT-4: llvm.call @wrap_bitwise
 // CHECK: llvm.func @inference_cleanup
 // CHECK: llvm.func @inference_get_metadata_json
 module {
