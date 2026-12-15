@@ -298,6 +298,14 @@ bool runSelectBoundaries(hipStream_t stream) {
     std::vector<float> row = {1.0f, -std::numeric_limits<float>::quiet_NaN(), inf, 2.0f,
                               std::numeric_limits<float>::quiet_NaN(), -inf, 0.5f};
     passed &= runSelectExact(stream, row, 1, 7, 3, "select: NaN and infinity keys");
+    passed &= runSelectExact(stream, row, 1, 7, 1, "select: +NaN above +infinity");
+    passed &= runSelectExact(stream, row, 1, 7, 6, "select: -NaN below -infinity");
+    // two positive NaN payloads: the larger payload ranks higher
+    uint32_t bitsA = 0x7fc00001u, bitsB = 0x7fc00002u;
+    std::vector<float> payloads(4, 1.0f);
+    std::memcpy(&payloads[1], &bitsA, 4);
+    std::memcpy(&payloads[3], &bitsB, 4);
+    passed &= runSelectExact(stream, payloads, 1, 4, 1, "select: NaN payloads distinct");
   }
   {  // -0 sorts below +0: k = 1 picks the +0 at index 1
     std::vector<float> row = {-0.0f, 0.0f, -1.0f};
