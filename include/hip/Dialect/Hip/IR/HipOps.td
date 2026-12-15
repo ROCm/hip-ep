@@ -3078,6 +3078,52 @@ def Hip_GeluOp : Hip_DpsOp_AutoReifyInfer<"gelu"> {
   }];
 }
 
+def Hip_MhaFlashPrefillOp : Hip_DpsOp_AutoReifyInfer<"mha_flash_prefill"> {
+  let summary = "Non-causal self-attention by the fused FA-2 WMMA prefill";
+  let description = [{
+    Unmasked (bidirectional) multi-head self-attention, every query attending
+    every key of its sequence, by `hip_mha_flash_prefill`: the softmax state
+    stays in registers and the score matrix is never written to memory.
+
+      output[b, s, n, :] = softmax(scale * Q[b, s, n, :] . K[b, n, :, :]^T)
+                           . V[b, n, :, :]
+
+    Inputs, all f16:
+      query  [B, S, N, D]  token-major
+      key    [B, N, S, D]  head-major
+      value  [B, N, S, D]  head-major
+    Output: [B, S, N, D] f16, token-major. One head of keys a query head (no
+    grouping), as many keys as queries, and D padded to the next multiple of
+    16 at most 256. The runtime refuses wave64 devices (the kernel is built
+    on RDNA's wave32 WMMA).
+
+    ```mlir
+    hip.mha_flash_prefill(%ctx)
+        ins(%q, %k, %v : tensor<1x?x16x72xf16>, tensor<1x16x?x72xf16>,
+                         tensor<1x16x?x72xf16>)
+        outs(%o : tensor<1x?x16x72xf16>) {scale = 0.117851 : f32}
+        : tensor<1x?x16x72xf16>
+    ```
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$query,
+    Hip_TensorOrMemRef:$key,
+    Hip_TensorOrMemRef:$value,
+    Hip_TensorOrMemRef:$output,
+    F32Attr:$scale
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $query `,` $key `,` $value `:` type($query) `,`
+        type($key) `,` type($value) `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
 def Hip_BiasGeluOp : Hip_DpsOp_AutoReifyInfer<"bias_gelu"> {
   let summary = "Fused bias-add + GELU (erf) activation";
   let description = [{

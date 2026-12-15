@@ -773,3 +773,87 @@ extern "C" int wrap_multi_head_attention(
 cleanup:
   return result;
 }
+
+//===----------------------------------------------------------------------===//
+// hip.mha_flash_prefill: the fused prefill alone, on operands the compiled
+// code already holds in the kernel's layouts (no K/V transpose, no scratch).
+//===----------------------------------------------------------------------===//
+
+extern "C" int wrap_mha_flash_prefill(
+    RuntimeState *state, void *query, void *key, void *value, void *output,
+    int64_t batch, int64_t heads, int64_t tokens, int64_t width, float scale,
+    int64_t key_batch, int64_t key_tokens, int64_t value_batch,
+    int64_t value_tokens, int64_t output_batch, int64_t output_tokens) {
+  OP_PROFILE(
+      "mha_flash_prefill",
+      [&] {
+        char b[64];
+        snprintf(b, sizeof(b), "b%lld:n%lld:s%lld:d%lld", (long long)batch,
+                 (long long)heads, (long long)tokens, (long long)width);
+        return std::string(b);
+      },
+      state);
+  // Generated code does not read the status: a failure is flagged on the
+  // state, so the run reports it rather than handing on what was not written.
+  const auto fail = [&](int status) {
+    if (state)
+      hipdnn_ep_state_set_error_flag(state, status);
+    return status;
+  };
+  if (!state || !query || !key || !value || !output) {
+    fprintf(stderr, "error: [mha_flash_prefill] null argument\n");
+    return fail(-1);
+  }
+  constexpr int64_t kMaxInt = 0x7fffffff;
+  if (batch <= 0 || heads <= 0 || tokens <= 0 || width <= 0 || width > 256 ||
+      batch > kMaxInt || heads > kMaxInt || tokens > kMaxInt ||
+      batch > kMaxInt / tokens || !std::isfinite(scale) || scale <= 0.0f) {
+    fprintf(stderr,
+            "error: [mha_flash_prefill] invalid sizes b=%lld n=%lld s=%lld "
+            "d=%lld or scale %f\n",
+            (long long)batch, (long long)heads, (long long)tokens,
+            (long long)width, (double)scale);
+    return fail(-1);
+  }
+  // The kernel reads and writes [B, S, N, D] / [B, N, S, D] buffers of the
+  // query's extents: the keys', values' and output's batch and tokens must be
+  // the query's (the op's verifier cannot prove dynamic extents equal; heads
+  // and width are static and verified).
+  if (key_batch != batch || value_batch != batch || output_batch != batch ||
+      key_tokens != tokens || value_tokens != tokens ||
+      output_tokens != tokens) {
+    fprintf(stderr,
+            "error: [mha_flash_prefill] keys / values / output of batch "
+            "%lld / %lld / %lld and tokens %lld / %lld / %lld, not %lld and "
+            "%lld\n",
+            (long long)key_batch, (long long)value_batch,
+            (long long)output_batch, (long long)key_tokens,
+            (long long)value_tokens, (long long)output_tokens,
+            (long long)batch, (long long)tokens);
+    return fail(-1);
+  }
+  // The kernel is built on RDNA's wave32 WMMA; on wave64 it traps.
+  if (hipdnn_device_is_wave64()) {
+    fprintf(stderr, "error: [mha_flash_prefill] wave64 device\n");
+    return fail(-1);
+  }
+  void *stream = hipdnn_ep_state_get_stream(state);
+  if (!stream) {
+    fprintf(stderr, "error: [mha_flash_prefill] null HIP stream\n");
+    return fail(-1);
+  }
+  const int rc = hip_mha_flash_prefill(
+      stream, query, key, value, output, static_cast<int>(batch),
+      static_cast<int>(heads), static_cast<int>(tokens),
+      static_cast<int>(tokens), static_cast<int>(width),
+      static_cast<int>(tokens), scale);
+  if (rc != 0) {
+    fprintf(stderr,
+            "error: [mha_flash_prefill] hip_mha_flash_prefill failed (rc=%d) "
+            "b=%lld n=%lld s=%lld d=%lld\n",
+            rc, (long long)batch, (long long)heads, (long long)tokens,
+            (long long)width);
+    return fail(rc);
+  }
+  return 0;
+}

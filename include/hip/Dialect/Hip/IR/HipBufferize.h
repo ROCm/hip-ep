@@ -151,6 +151,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     SoftplusOp::attachInterface<HipDstBufferizableModel<SoftplusOp>>(*ctx);
     GeluOp::attachInterface<HipDstBufferizableModel<GeluOp>>(*ctx);
     BiasGeluOp::attachInterface<HipDstBufferizableModel<BiasGeluOp>>(*ctx);
+    MhaFlashPrefillOp::attachInterface<
+        HipDstBufferizableModel<MhaFlashPrefillOp>>(*ctx);
     FastGeluOp::attachInterface<HipDstBufferizableModel<FastGeluOp>>(*ctx);
     PReluOp::attachInterface<HipDstBufferizableModel<PReluOp>>(*ctx);
     LeakyReluOp::attachInterface<HipDstBufferizableModel<LeakyReluOp>>(*ctx);

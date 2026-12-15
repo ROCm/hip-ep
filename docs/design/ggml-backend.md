@@ -79,8 +79,10 @@ packed, F32, F16 or BF16 weights), `ROPE` (normal, NEOX and multi-section,
 with YaRN), `GLU` (SwiGLU, SWIGLU_OAI, GEGLU and GEGLU_ERF,
 of two operands or the halves of one), `GET_ROWS` (F32, or the rows of one
 packed table, decoded), `SET_ROWS` (F32 rows
-into an F16 cache, or an F32 state), `FLASH_ATTN_EXT` (masked, with or without attention sinks,
-head widths 40 to 128 and 256, on llama.cpp's tile kernel), the views (`VIEW`,
+into an F16 cache, or an F32 state), `FLASH_ATTN_EXT` (unmasked self-attention
+of as many key heads as query heads and a width of at most 128, as
+`hip.mha_flash_prefill`; or masked, with or without attention sinks, head
+widths 40 to 128 and 256, on llama.cpp's tile kernel), the views (`VIEW`,
 `RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`,
 `SUM_ROWS`, `SUB`, `DIV`, `SCALE` and `CLAMP`, the experts' `MUL_MAT_ID`
 and their biases' `ADD_ID`, `PAD` (zeros; llama.cpp's backend sampling

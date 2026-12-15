@@ -106,6 +106,8 @@ inline constexpr const char *kWrapOneHot = "wrap_one_hot";
 inline constexpr const char *kHipSilu = "hip_silu";
 inline constexpr const char *kWrapGelu = "wrap_gelu";          // hip.gelu
 inline constexpr const char *kWrapBiasGelu = "wrap_bias_gelu"; // hip.bias_gelu
+inline constexpr const char *kWrapMhaFlashPrefill =
+    "wrap_mha_flash_prefill"; // hip.mha_flash_prefill
 inline constexpr const char *kWrapFastGelu = "wrap_fast_gelu"; // hip.fast_gelu
 inline constexpr const char *kWrapLeakyRelu =
     "wrap_leaky_relu";                                    // hip.leaky_relu
@@ -570,6 +572,8 @@ void populateActivationLoweringPatterns(const LLVMTypeConverter &converter,
                                         RewritePatternSet &patterns);
 void populateBiasGeluLoweringPatterns(const LLVMTypeConverter &converter,
                                       RewritePatternSet &patterns);
+void populateMhaFlashPrefillLoweringPatterns(const LLVMTypeConverter &converter,
+                                             RewritePatternSet &patterns);
 void populateFastGeluLoweringPatterns(const LLVMTypeConverter &converter,
                                       RewritePatternSet &patterns);
 void populateTriluLoweringPatterns(const LLVMTypeConverter &converter,
