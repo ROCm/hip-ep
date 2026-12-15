@@ -2104,6 +2104,63 @@ LogicalResult HyperConnectionPreMixOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
+// HyperConnectionUpPreMixOp: ins(x, B, scales, [zero_points], [bias], streams)
+//                            outs(silu_out, gate, output, [quant_outputs])
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange HyperConnectionUpPreMixOp::getDpsInitsMutable() {
+  // silu_out, gate, output and quant_outputs are adjacent; together they are
+  // the inits.
+  return MutableOperandRange(getOperation(),
+                             getSiluOutMutable().getOperandNumber(),
+                             3 + getQuantOutputs().size());
+}
+
+void HyperConnectionUpPreMixOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult HyperConnectionUpPreMixOp::verify() {
+  if (failed(verifyQuantOutputs(*this, getOutput())))
+    return failure();
+  SmallVector<Value> dataOperands{getX(), getB(), getScales()};
+  if (Value zp = getZeroPoints())
+    dataOperands.push_back(zp);
+  if (Value bias = getBias())
+    dataOperands.push_back(bias);
+  llvm::append_range(dataOperands, ValueRange{getStreams(), getSiluOut(),
+                                              getGate(), getOutput()});
+  llvm::append_range(dataOperands, getQuantOutputs());
+  if (failed(verifyDpsComputeOp(*this, dataOperands,
+                                /*numInits=*/3 + getQuantOutputs().size())))
+    return failure();
+
+  int64_t k = getK(), n = getN(), branches = getBranches(),
+          hidden = getHidden();
+  if (k <= 0 || branches <= 0 || hidden <= 0 || n != branches * hidden)
+    return emitOpError("expected positive K, branches and hidden with "
+                       "N == branches * hidden");
+  if (getGateSigmoid() != 0 && getGateSigmoid() != 1)
+    return emitOpError("gate_sigmoid must be 0 or 1");
+  auto lastDimIs = [](Value v, int64_t expected) {
+    auto type = cast<ShapedType>(v.getType());
+    if (!type.hasRank() || type.getRank() < 1 || !type.getElementType().isF16())
+      return false;
+    int64_t d = type.getDimSize(type.getRank() - 1);
+    return ShapedType::isDynamic(d) || d == expected;
+  };
+  if (!lastDimIs(getX(), k) || !lastDimIs(getSiluOut(), k))
+    return emitOpError("x and silu_out must be f16 ending in K");
+  if (!lastDimIs(getGate(), n) || !lastDimIs(getStreams(), n))
+    return emitOpError("gate and streams must be f16 ending in N");
+  if (!lastDimIs(getOutput(), hidden))
+    return emitOpError("output must be f16 ending in hidden");
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // HyperConnectionPostMixOp: ins(streams, block_output, post_mix, [stream_mix])
 //                           outs(output)
 //===----------------------------------------------------------------------===//
@@ -3469,6 +3526,56 @@ void MatMulNBitsOp::getEffects(
   emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
 }
 
+MutableOperandRange MatMulNBitsHcPreMixOp::getDpsInitsMutable() {
+  return MutableOperandRange(getOperation(),
+                             getOutputMutable().getOperandNumber(),
+                             1 + getQuantOutputs().size());
+}
+
+void MatMulNBitsHcPreMixOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult MatMulNBitsHcPreMixOp::verify() {
+  if (failed(verifyQuantOutputs(*this, getOutput())))
+    return failure();
+  SmallVector<Value> dataOperands{getA(), getB(), getScales(), getStreams(),
+                                  getOutput()};
+  llvm::append_range(dataOperands, getQuantOutputs());
+  if (failed(verifyDpsComputeOp(*this, dataOperands,
+                                /*numInits=*/1 + getQuantOutputs().size())))
+    return failure();
+  auto branches = static_cast<int64_t>(getBranches());
+  auto hidden = static_cast<int64_t>(getHidden());
+  if (branches <= 0 || hidden <= 0)
+    return emitOpError("branches and hidden must be positive");
+  if (static_cast<int64_t>(getN()) != branches * hidden)
+    return emitOpError("N must be branches * hidden");
+  auto a = dyn_cast<ShapedType>(getA().getType());
+  auto streams = dyn_cast<ShapedType>(getStreams().getType());
+  auto output = dyn_cast<ShapedType>(getOutput().getType());
+  if (!a || !streams || !output || !a.hasRank() || !streams.hasRank() ||
+      !output.hasRank() || a.getRank() < 1 ||
+      streams.getRank() != a.getRank() || output.getRank() != a.getRank())
+    return emitOpError("A, streams and output must be ranked with equal rank");
+  Type elem = a.getElementType();
+  if (streams.getElementType() != elem || output.getElementType() != elem)
+    return emitOpError("A, streams and output must share an element type");
+  int64_t last = a.getRank() - 1;
+  if (!extentsAgree(a.getDimSize(last), getK()) ||
+      !extentsAgree(streams.getDimSize(last), getN()) ||
+      !extentsAgree(output.getDimSize(last), hidden))
+    return emitOpError("expected A [..., K], streams [..., N] and output "
+                       "[..., hidden]");
+  for (int64_t d = 0; d < last; ++d)
+    if (!extentsAgree(a.getDimSize(d), streams.getDimSize(d)) ||
+        !extentsAgree(a.getDimSize(d), output.getDimSize(d)))
+      return emitOpError("A, streams and output must share leading dims");
+  return success();
+}
+
 MutableOperandRange UnpackInt4Op::getDpsInitsMutable() {
   return getOutputMutable();
 }
@@ -4643,6 +4750,10 @@ MutableOperandRange MultiHeadAttentionOp::getDpsInitsMutable() {
     ++numInputs;
   if (getCacheIndirection())
     ++numInputs;
+  if (getRowIds())
+    ++numInputs;
+  if (getColIds())
+    ++numInputs;
 
   // DPS inits: output (always), [present_key, present_value, qk] (optional)
   unsigned numInits = 1;
@@ -4660,6 +4771,21 @@ void MultiHeadAttentionOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {
   emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult MultiHeadAttentionOp::verify() {
+  if (!getRowIds() && !getColIds())
+    return success();
+  if (!getRowIds() || !getColIds())
+    return emitOpError("row_ids and col_ids must be given together");
+  for (Value ids : {getRowIds(), getColIds()}) {
+    auto type = dyn_cast<ShapedType>(ids.getType());
+    if (!type || !type.hasRank() || type.getRank() != 1 ||
+        !type.getElementType().isInteger(64))
+      return emitOpError("id mask vectors must be rank-1 i64, got ")
+             << ids.getType();
+  }
+  return success();
 }
 
 //===----------------------------------------------------------------------===//

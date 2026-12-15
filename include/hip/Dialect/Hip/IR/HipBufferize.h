@@ -197,6 +197,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     ReduceL2Op::attachInterface<HipDstBufferizableModel<ReduceL2Op>>(*ctx);
     MatMulNBitsOp::attachInterface<HipDstBufferizableModel<MatMulNBitsOp>>(
         *ctx);
+    MatMulNBitsHcPreMixOp::attachInterface<
+        HipDstBufferizableModel<MatMulNBitsHcPreMixOp>>(*ctx);
     DequantBnb4Op::attachInterface<HipDstBufferizableModel<DequantBnb4Op>>(
         *ctx);
     MatMulNBitsGroupOp::attachInterface<
@@ -235,6 +237,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     EngramGateOp::attachInterface<HipDstBufferizableModel<EngramGateOp>>(*ctx);
     HyperConnectionPreMixOp::attachInterface<
         HipDstBufferizableModel<HyperConnectionPreMixOp>>(*ctx);
+    HyperConnectionUpPreMixOp::attachInterface<
+        HipDstBufferizableModel<HyperConnectionUpPreMixOp>>(*ctx);
     HyperConnectionPostMixOp::attachInterface<
         HipDstBufferizableModel<HyperConnectionPostMixOp>>(*ctx);
     HyperConnectionPostMixNormOp::attachInterface<

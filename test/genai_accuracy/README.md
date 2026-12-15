@@ -36,6 +36,10 @@ pull-request jobs. No leg sets it today. The jobs that run on `StrixHalo`
 (`test`, `vlm_benchmark` and `kernel_ut / run`) send merge-queue runs to the
 `StrixHalo-MQ` runner label in the same way.
 
+A pull request labelled `ci-priority` sends the `StrixHalo` jobs to the
+`StrixHalo-PQ` runner label. The legs here keep their own runners. See
+[CONTRIBUTING.md](../../CONTRIBUTING.md#priority-gpu-runner).
+
 ## What runs
 
 Each leg runs its models in matrix order, each through the same steps. The test

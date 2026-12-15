@@ -85,6 +85,8 @@ inline constexpr const char *kWrapGatedRmsNorm = "wrap_gated_rms_norm";
 inline constexpr const char *kWrapEngramGate = "wrap_engram_gate";
 inline constexpr const char *kWrapHyperConnectionPreMix =
     "wrap_hyper_connection_pre_mix";
+inline constexpr const char *kWrapHyperConnectionUpPreMix =
+    "wrap_hyper_connection_up_pre_mix";
 inline constexpr const char *kWrapHyperConnectionPostMix =
     "wrap_hyper_connection_post_mix";
 inline constexpr const char *kWrapHyperConnectionPostMixNorm =
@@ -141,6 +143,8 @@ inline constexpr const char *kWrapMultiHeadAttention =
     "wrap_multi_head_attention";
 inline constexpr const char *kWrapPagedAttention = "wrap_paged_attention";
 inline constexpr const char *kWrapMatMulNBits = "wrap_matmul_nbits";
+inline constexpr const char *kWrapMatMulNBitsHcPreMix =
+    "wrap_matmul_nbits_hc_pre_mix";
 inline constexpr const char *kWrapDequantBnb4 = "wrap_dequant_bnb4";
 inline constexpr const char *kWrapMatMulNBitsGroup = "wrap_matmul_nbits_group";
 inline constexpr const char *kWrapQMoE = "wrap_qmoe";
