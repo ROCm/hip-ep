@@ -69,7 +69,7 @@ existing `--convert-hip-to-llvm` pipeline.
 | `InstanceNormalization` | `hip.instance_norm` | `instance_norm_kernel.hip`; long rows use `group_norm_kernel.hip` |
 | `BatchNormalization` | `hip.batch_norm` | custom HIP kernel; inference only |
 | `GroupNorm` (`com.microsoft`) | `hip.group_norm` | `group_norm_kernel.hip` |
-| `GroupNormalization` (opset 21) | `hip.group_norm` | `group_norm_kernel.hip`; NCHW, per-channel scale and bias only |
+| `GroupNormalization` | `hip.group_norm` | `group_norm_kernel.hip`; NCHW; per-channel scale and bias (opset 21), or constant per-group ones (opset 18); a following per-channel Mul / Add and SiLU fuse into it |
 | `RMSNormalization` | `hip.rms_norm` | `rms_norm_kernel.hip` |
 | `SimplifiedLayerNormalization` | `hip.rms_norm` | `rms_norm_kernel.hip` |
 | `GridSample` | `hip.grid_sample` | custom HIP kernel |
