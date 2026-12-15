@@ -51,9 +51,14 @@ static int hipdnn_ep_to_hip_dtype_elementwise_unary(int64_t data_type) {
 // that kernel is column-wise over a GQA-specific layout AND its launcher
 // only spawns `total_head_queries` blocks, not `total_head_queries * cols`.
 // A standalone softmax wired to that path produces NaN downstream.
+//
+// `io` is null for a float tensor. With it, `data_type` is the 8- or 16-bit
+// integer type of the codes in `input` and `output`, and the kernel
+// dequantizes and quantizes them (hip_softmax_typed_qdq); `log` is then
+// false.
 static int softmax_typed(RuntimeState *state, const void *input, void *output,
                          int64_t rows, int64_t cols, int64_t data_type,
-                         bool log) {
+                         bool log, const hip_qdq_io_t *io) {
   RuntimeState *st = state;
   const char *name = log ? "hip_log_softmax_typed" : "hip_softmax_typed";
   OP_PROFILE(
@@ -98,6 +103,30 @@ static int softmax_typed(RuntimeState *state, const void *input, void *output,
   // its compulsory traffic regardless of how fast the kernel was.
   const int r = static_cast<int>(rows);
   const int c = static_cast<int>(cols);
+  if (io) {
+    int hip_dtype = -1;
+    switch (data_type) {
+    case HIPDNN_EP_DATATYPE_INT8:
+      hip_dtype = HIP_DTYPE_INT8;
+      break;
+    case HIPDNN_EP_DATATYPE_UINT8:
+      hip_dtype = HIP_DTYPE_UINT8;
+      break;
+    case HIPDNN_EP_DATATYPE_INT16:
+      hip_dtype = HIP_DTYPE_INT16;
+      break;
+    case HIPDNN_EP_DATATYPE_UINT16:
+      hip_dtype = HIP_DTYPE_UINT16;
+      break;
+    default:
+      fprintf(stderr,
+              "[REAL] hip_softmax_typed_qdq: unsupported data_type=%s(%lld)\n",
+              hipdnn_ep_datatype_name(data_type), (long long)data_type);
+      return finish(-1);
+    }
+    return finish(
+        hip_softmax_row_2d_qdq(stream, input, output, r, c, hip_dtype, io));
+  }
   switch (data_type) {
   case HIPDNN_EP_DATATYPE_FLOAT:
     return finish(log ? hip_log_softmax_row_2d_fp32(stream, input, output, r, c)
@@ -119,7 +148,7 @@ extern "C" int hip_softmax_typed(RuntimeState *state, const void *input,
                                  void *output, int64_t rows, int64_t cols,
                                  int64_t data_type) {
   return softmax_typed(state, input, output, rows, cols, data_type,
-                       /*log=*/false);
+                       /*log=*/false, nullptr);
 }
 
 // Log softmax over the last axis, x - max - log(sum(exp(x - max))), with the
@@ -128,7 +157,21 @@ extern "C" int hip_log_softmax_typed(RuntimeState *state, const void *input,
                                      void *output, int64_t rows, int64_t cols,
                                      int64_t data_type) {
   return softmax_typed(state, input, output, rows, cols, data_type,
-                       /*log=*/true);
+                       /*log=*/true, nullptr);
+}
+
+// hip.miopen.softmax with quantized I/O (its qdq_* attributes): the softmax
+// of the dequantized codes, quantized, in the one kernel. The four trailing
+// arguments are those every `*_qdq` entry takes.
+extern "C" int hip_softmax_typed_qdq(RuntimeState *state, const void *input,
+                                     void *output, int64_t rows, int64_t cols,
+                                     int64_t data_type, float input_scale,
+                                     int64_t input_zp, float output_scale,
+                                     int64_t output_zp) {
+  hip_qdq_io_t io = {input_scale, static_cast<int32_t>(input_zp), output_scale,
+                     static_cast<int32_t>(output_zp)};
+  return softmax_typed(state, input, output, rows, cols, data_type,
+                       /*log=*/false, &io);
 }
 
 // hip.scaled_masked_softmax: softmax over the last axis of [outer, R, C]

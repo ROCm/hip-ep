@@ -81,7 +81,13 @@ struct PoolOpLowering : public ConvertOpToLLVMPattern<PoolOp> {
                      dataType == HIPDNN_EP_DATATYPE_HALF ||
                      dataType == HIPDNN_EP_DATATYPE_BFLOAT16 ||
                      dataType == HIPDNN_EP_DATATYPE_DOUBLE;
-    if (!floatPool && !int8Max)
+    // With quantized I/O the element type is the storage type of the codes,
+    // which the verifier holds to 8 or 16 bits, for every mode.
+    std::optional<QdqIo> qdqIo = getQdqIo(op.getOperation());
+    if (qdqIo && hasIndices)
+      return rewriter.notifyMatchFailure(
+          op, "pool: no argmax indices with quantized I/O");
+    if (!qdqIo && !floatPool && !int8Max)
       return rewriter.notifyMatchFailure(
           op, "pool: only f16 / f32 / bf16 / f64, or i8 / ui8 MaxPool");
 
@@ -190,9 +196,12 @@ struct PoolOpLowering : public ConvertOpToLLVMPattern<PoolOp> {
     addI64(hasIdx);
     addI64(countIncludePad);
     addI64(pNorm);
+    if (qdqIo)
+      appendQdqIoArgs(*qdqIo, rewriter, loc, paramTypes, args);
 
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
-        rewriter, module, kWrapPool, paramTypes, i32Type);
+        rewriter, module, qdqIo ? kWrapPoolQdq : kWrapPool, paramTypes,
+        i32Type);
     if (failed(funcOp))
       return failure();
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
