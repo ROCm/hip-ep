@@ -627,7 +627,8 @@ private:
     auto qType = cast<RankedTensorType>(q.getType());
     auto cosType = getStaticType(cos);
     int64_t rank = qType.getRank();
-    if (!cosType || cos.getType() != sin.getType() ||
+    // A scalar table has no last axis to hold the halves.
+    if (!cosType || cos.getType() != sin.getType() || cosType.getRank() == 0 ||
         cosType.getRank() > rank ||
         cosType.getElementType() != qType.getElementType() ||
         cosType.getShape().back() != qType.getShape().back())
