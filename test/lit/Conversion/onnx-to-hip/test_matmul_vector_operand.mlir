@@ -28,8 +28,10 @@ module {
   // A is a vector: [16] @ [2, 16, 4] -> [2, 4].
   // CHECK-LABEL: func.func @vector_a
   // CHECK: %[[A2:.*]] = tensor.expand_shape %{{.*}} {{\[\[}}0, 1]] output_shape [1, 16] : tensor<16xf32> into tensor<1x16xf32>
+  // The promoted [1, 16] A is broadcast to B's batch (see test_matmul_batch_broadcast.mlir).
+  // CHECK: %[[A3:.*]] = hip.expand(%{{.*}}) ins(%[[A2]], %{{.*}} : tensor<1x16xf32>, tensor<3xi64>) outs(%{{.*}} : tensor<2x1x16xf32>)
   // CHECK: %[[INIT:.*]] = tensor.empty() : tensor<2x1x4xf32>
-  // CHECK: %[[M:.*]] = hip.matmul(%{{.*}}) ins(%[[A2]], %{{.*}} : tensor<1x16xf32>, tensor<2x16x4xf32>) outs(%[[INIT]] : tensor<2x1x4xf32>)
+  // CHECK: %[[M:.*]] = hip.matmul(%{{.*}}) ins(%[[A3]], %{{.*}} : tensor<2x1x16xf32>, tensor<2x16x4xf32>) outs(%[[INIT]] : tensor<2x1x4xf32>)
   // CHECK: tensor.collapse_shape %[[M]] {{\[\[}}0], [1, 2]] : tensor<2x1x4xf32> into tensor<2x4xf32>
   // CHECK-NOT: onnx.MatMul
   func.func @vector_a(%a: tensor<16xf32>, %b: tensor<2x16x4xf32>) -> tensor<2x4xf32> {
