@@ -5121,7 +5121,9 @@ HIP_KERNEL_API int hip_kquant_mul_mat_id_weighted_sum_q8_1(
  * rows sorted by expert into `workspace` (hip_kquant_mmq_moe_workspace_bytes
  * of it) with their activations packed for MMQ by _prepare, then each
  * expert's tile products by _matmul into output [T, S, N]; one prepare
- * serves several matmuls of the same activations and ids. */
+ * serves several matmuls of the same activations and ids. As for
+ * hip_kquant_mul_mat_id_q8_1, expert ids out of range set `device_error_flag`
+ * (_prepare) and their routes' outputs are NaN (_matmul). */
 HIP_KERNEL_API int hip_kquant_mmq_moe_is_supported(int64_t token_count,
                                                    int64_t selected_experts,
                                                    int64_t expert_count,

@@ -477,6 +477,39 @@ __global__ void moeRoutesKernel(const int32_t *__restrict__ expertIds,
     if (expert == expertCount - 1)
       expertBounds[expertCount] = before + own;
   }
+  // The rows whose expert id is out of range follow every expert's, reading
+  // their own activation rows; MMQ writes NaN for them.
+  if (expert == expertCount - 1) {
+    int dropped = 0;
+    for (int base = 0; base < rows; base += warpSize) {
+      const int row = base + lane;
+      const int id = row < rows ? expertIds[row] : 0;
+      const bool drop = row < rows && (id < 0 || id >= expertCount);
+      const unsigned long long mask = __ballot(drop);
+      if (drop) {
+        const int slot = before + own + dropped +
+                         __popcll(mask & ((1ull << lane) - 1ull));
+        idsDst[slot] = row;
+        idsSrc[slot] = row / selectedExperts * activationRoutes +
+                       row % selectedExperts % activationRoutes;
+      }
+      dropped += __popcll(mask);
+    }
+  }
+}
+
+/// NaN for the routes whose expert id is out of range, listed after every
+/// expert's, as the per-route kernels write them.
+__global__ void moeDroppedRoutesKernel(const int32_t *__restrict__ idsDst,
+                                       const int32_t *__restrict__ validRows,
+                                       float *__restrict__ output, int rows,
+                                       int N) {
+  const int slot = blockIdx.x * blockDim.x + threadIdx.x;
+  if (slot < *validRows || slot >= rows)
+    return;
+  for (int n = 0; n < N; ++n)
+    output[static_cast<int64_t>(idsDst[slot]) * N + n] =
+        __int_as_float(0x7fc00000);
 }
 
 } // namespace
@@ -492,10 +525,22 @@ extern "C" int hip_kquant_mmq_moe_is_supported(int64_t token_count,
     return 0;
   // The tile width is chosen for the rows an expert sees on average, as
   // llama.cpp does on RDNA 3; any width runs any row count.
-  return hip_kquant_mmq_is_supported(
-      std::max<int64_t>((rows + expert_count - 1) / expert_count,
-                        kMinInputRows),
-      N, K, 1, format_id);
+  if (!hip_kquant_mmq_is_supported(
+          std::max<int64_t>((rows + expert_count - 1) / expert_count,
+                            kMinInputRows),
+          N, K, 1, format_id))
+    return 0;
+  // That check bounds one expert's columns and matrix; mmqKernel indexes the
+  // whole routed problem (every row, every expert's weights) with int.
+  constexpr uint64_t kIntMax = std::numeric_limits<int>::max();
+  const uint64_t outputElements = static_cast<uint64_t>(rows) * N;
+  const uint64_t activationWords = static_cast<uint64_t>(rows) *
+                                   (K / kActivationBlockValues) *
+                                   (sizeof(ActivationBlock) / sizeof(int));
+  const uint64_t weightBlocks = static_cast<uint64_t>(expert_count) * N *
+                                (K / kquant_mmq::kBlockValues);
+  return outputElements <= kIntMax && activationWords <= kIntMax &&
+         weightBlocks <= kIntMax;
 }
 
 extern "C" size_t hip_kquant_mmq_moe_workspace_bytes(int64_t token_count,
@@ -563,5 +608,17 @@ extern "C" int hip_kquant_mmq_moe_matmul(
   problem.weightChannelStride = N * (K / kquant_mmq::kBlockValues);
   problem.columnsForTile = static_cast<int>(std::max<int64_t>(
       (rows + expert_count - 1) / expert_count, kMinInputRows));
-  return launchMmq(static_cast<hipStream_t>(stream), format_id, problem);
+  const int status =
+      launchMmq(static_cast<hipStream_t>(stream), format_id, problem);
+  if (status != 0)
+    return status;
+  constexpr int threads = 256;
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(
+      moeDroppedRoutesKernel,
+      dim3(static_cast<unsigned>((rows + threads - 1) / threads)),
+      dim3(threads), 0, static_cast<hipStream_t>(stream), problem.idsDst,
+      problem.expertBounds + expert_count, output, static_cast<int>(rows),
+      static_cast<int>(N));
+  return static_cast<int>(hipGetLastError());
 }
