@@ -1279,8 +1279,7 @@ int wrap_elementwise_nd(RuntimeState *state, int op_state_slot, void *lhs,
     return -1;
   MOCK_PRINT("[MOCK] wrap_elementwise_nd(op=%s, rank=%lld, dtype=%s(%lld))\n",
              hipdnn_ep_tensor_op_name(tensor_op), (long long)rank,
-             hipdnn_ep_datatype_name(data_type),
-             (long long)data_type);
+             hipdnn_ep_datatype_name(data_type), (long long)data_type);
   (void)out_shape;
   return 0;
 }

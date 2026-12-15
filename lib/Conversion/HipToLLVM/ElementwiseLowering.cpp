@@ -112,8 +112,8 @@ struct ElementwiseOpLowering : public ConvertOpToLLVMPattern<OpTy> {
         if (rank <= HIP_ELEMENTWISE_MAX_BROADCAST_RANK &&
             lhsType.getRank() <= rank && rhsType.getRank() <= rank) {
           auto createI64Const = [&](int64_t value) {
-            return LLVM::ConstantOp::create(
-                rewriter, loc, i64Type, rewriter.getI64IntegerAttr(value));
+            return LLVM::ConstantOp::create(rewriter, loc, i64Type,
+                                            rewriter.getI64IntegerAttr(value));
           };
           auto extractShapeArray = [&](MemRefType type, Value descriptor) {
             Value one = createI64Const(1);
@@ -134,8 +134,8 @@ struct ElementwiseOpLowering : public ConvertOpToLLVMPattern<OpTy> {
                            : createI64Const(type.getDimSize(sourceDim));
               }
               Value index = createI64Const(dim);
-              Value slot = LLVM::GEPOp::create(
-                  rewriter, loc, ptrType, i64Type, array, ValueRange(index));
+              Value slot = LLVM::GEPOp::create(rewriter, loc, ptrType, i64Type,
+                                               array, ValueRange(index));
               LLVM::StoreOp::create(rewriter, loc, size, slot);
             }
             return array;
@@ -154,14 +154,16 @@ struct ElementwiseOpLowering : public ConvertOpToLLVMPattern<OpTy> {
             return failure();
 
           SmallVector<Value> args = {
-              adaptor.getCtx(), getOpStateSlotValue(op, rewriter, loc),
+              adaptor.getCtx(),
+              getOpStateSlotValue(op, rewriter, loc),
               extractContiguousMemRefPtr(adaptor.getLhs(), rewriter, loc),
               extractContiguousMemRefPtr(adaptor.getRhs(), rewriter, loc),
               extractContiguousMemRefPtr(adaptor.getOutput(), rewriter, loc),
               extractShapeArray(lhsType, adaptor.getLhs()),
               extractShapeArray(rhsType, adaptor.getRhs()),
               extractShapeArray(outputType, adaptor.getOutput()),
-              createI64Const(rank), createI64Const(dataType),
+              createI64Const(rank),
+              createI64Const(dataType),
               createI64Const(tensorOpEnum == kTensorOpAdd
                                  ? HIP_ELEMENTWISE_BINARY_ADD
                                  : HIP_ELEMENTWISE_BINARY_MUL)};
