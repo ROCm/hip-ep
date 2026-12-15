@@ -13,6 +13,9 @@ The cases cover the three shapes of that split against the ORT CPU reference:
   convolution over zero-padded phase filters;
 - unequal phases over the limit (k5 s4): one convolution per phase.
 
+Grouped and depthwise ConvTransposes take the same three shapes with grouped
+phase convolutions.
+
 A trailing LeakyRelu checks the pointwise op that moves above the interleave
 into the convolution's epilogue.
 
@@ -55,6 +58,7 @@ def _make_conv_transpose_model(
     leaky: bool,
     seed: int = 7,
     next_conv: bool = False,
+    group: int = 1,
 ):
     """Build a ConvTranspose model with a weight initializer.
 
@@ -69,7 +73,7 @@ def _make_conv_transpose_model(
     out = helper.make_tensor_value_info("output", elem, [1, out_c, *out_spatial])
 
     rng = np.random.default_rng(seed)
-    w = rng.uniform(-0.2, 0.2, [in_c, out_c, *([k] * rank)]).astype(dtype)
+    w = rng.uniform(-0.2, 0.2, [in_c, out_c // group, *([k] * rank)]).astype(dtype)
     inits = [numpy_helper.from_array(w, name="weight")]
     node_inputs = ["input", "weight"]
     if bias == "const":
@@ -89,6 +93,7 @@ def _make_conv_transpose_model(
             strides=[s] * rank,
             pads=[p] * (2 * rank),
             output_padding=[out_pad] * rank,
+            group=group,
         )
     ]
     if bias == "add":
@@ -146,6 +151,47 @@ class TestConvTranspose:
             in_c, out_c, k, s, p, out_pad, spatial, dtype, bias, leaky
         )
         rng = np.random.default_rng(123)
+        feeds = [rng.uniform(-1.0, 1.0, [1, in_c, *spatial]).astype(dtype)]
+        if bias == "input":
+            feeds.append(rng.uniform(-0.5, 0.5, [out_c]).astype(dtype))
+
+        actual, expected = model_runner.run_sample(model, feeds)
+        tol = 1e-2 if dtype == np.float16 else 1e-4
+        compare_outputs(actual, expected, atol=tol, rtol=tol, cos_threshold=0.999)
+
+    @pytest.mark.parametrize("dtype", [np.float16, np.float32])
+    @pytest.mark.parametrize(
+        "in_c,out_c,group,k,s,p,out_pad,spatial,bias",
+        [
+            # Depthwise: equal, zero-padded and separate phases.
+            (8, 8, 8, 4, 2, 1, 0, [8, 8], "const"),
+            (8, 8, 8, 3, 2, 1, 1, [7, 7], "none"),
+            (4, 4, 4, 5, 4, 0, 0, [6, 6], "const"),
+            # Two outputs per channel.
+            (4, 8, 4, 4, 2, 1, 0, [8, 8], "const"),
+            # Groups of several channels; a bias given at run time.
+            (8, 16, 2, 4, 2, 1, 0, [8, 8], "const"),
+            (8, 4, 4, 4, 2, 1, 0, [6, 6], "input"),
+            # Two channels in f16 stay below the default inline threshold.
+            (2, 2, 2, 4, 2, 1, 0, [8, 8], "const"),
+        ],
+        ids=[
+            "dw_k4s2",
+            "dw_k3s2_padded",
+            "dw_k5s4_separate",
+            "dw_multiplier2",
+            "g2_k4s2",
+            "g4_runtime_bias",
+            "dw_two_channels",
+        ],
+    )
+    def test_grouped_conv_transpose(
+        self, model_runner, dtype, in_c, out_c, group, k, s, p, out_pad, spatial, bias
+    ):
+        model = _make_conv_transpose_model(
+            in_c, out_c, k, s, p, out_pad, spatial, dtype, bias, True, group=group
+        )
+        rng = np.random.default_rng(124)
         feeds = [rng.uniform(-1.0, 1.0, [1, in_c, *spatial]).astype(dtype)]
         if bias == "input":
             feeds.append(rng.uniform(-0.5, 0.5, [out_c]).astype(dtype))
