@@ -210,3 +210,108 @@ func.func @integer_divide(%ctx: !hip.context, %a: tensor<1x8x4x4xi8>,
       outs(%e2 : tensor<1x8x8x8xi8>) : tensor<1x8x8x8xi8>
   return %y : tensor<1x8x8x8xi8>
 }
+
+// A chain of moves: both operands are the same DepthToSpace (reshape,
+// transpose, reshape) of two tensors of one type. The chain keeps the element
+// count, but one chain replaces two and the add reads the chain inputs.
+// CHECK-LABEL: func.func @add_of_two_depth_to_space
+// CHECK-SAME: (%[[CTX:[^:, ]+]]: !hip.context, %[[A:[^:, ]+]]: tensor<1x8x4x4xf16>, %[[B:[^:, ]+]]: tensor<1x8x4x4xf16>)
+// CHECK: %[[SUM:.*]] = hip.add(%[[CTX]]) ins(%[[A]], %[[B]] : tensor<1x8x4x4xf16>, tensor<1x8x4x4xf16>) outs(%{{.*}} : tensor<1x8x4x4xf16>) -> tensor<1x8x4x4xf16>
+// CHECK: %[[X:.*]] = tensor.expand_shape %[[SUM]] {{\[}}[0], [1, 2, 3], [4], [5]] output_shape [1, 2, 2, 2, 4, 4] : tensor<1x8x4x4xf16> into tensor<1x2x2x2x4x4xf16>
+// CHECK: %[[T:.*]] = hip.transpose(%[[CTX]]) ins(%[[X]] : tensor<1x2x2x2x4x4xf16>) outs(%{{.*}} : tensor<1x2x4x2x4x2xf16>) {perm = [0, 3, 4, 1, 5, 2]}
+// CHECK: %[[Y:.*]] = tensor.collapse_shape %[[T]] {{\[}}[0], [1], [2, 3], [4, 5]] : tensor<1x2x4x2x4x2xf16> into tensor<1x2x8x8xf16>
+// CHECK-NOT: hip.transpose
+// CHECK: return %[[Y]]
+func.func @add_of_two_depth_to_space(%ctx: !hip.context, %a: tensor<1x8x4x4xf16>,
+                                     %b: tensor<1x8x4x4xf16>) -> tensor<1x2x8x8xf16> {
+  %xa = tensor.expand_shape %a [[0], [1, 2, 3], [4], [5]] output_shape [1, 2, 2, 2, 4, 4] : tensor<1x8x4x4xf16> into tensor<1x2x2x2x4x4xf16>
+  %ea = tensor.empty() : tensor<1x2x4x2x4x2xf16>
+  %ta = hip.transpose(%ctx) ins(%xa : tensor<1x2x2x2x4x4xf16>) outs(%ea : tensor<1x2x4x2x4x2xf16>) {perm = [0, 3, 4, 1, 5, 2]} : tensor<1x2x4x2x4x2xf16>
+  %da = tensor.collapse_shape %ta [[0], [1], [2, 3], [4, 5]] : tensor<1x2x4x2x4x2xf16> into tensor<1x2x8x8xf16>
+  %xb = tensor.expand_shape %b [[0], [1, 2, 3], [4], [5]] output_shape [1, 2, 2, 2, 4, 4] : tensor<1x8x4x4xf16> into tensor<1x2x2x2x4x4xf16>
+  %eb = tensor.empty() : tensor<1x2x4x2x4x2xf16>
+  %tb = hip.transpose(%ctx) ins(%xb : tensor<1x2x2x2x4x4xf16>) outs(%eb : tensor<1x2x4x2x4x2xf16>) {perm = [0, 3, 4, 1, 5, 2]} : tensor<1x2x4x2x4x2xf16>
+  %db = tensor.collapse_shape %tb [[0], [1], [2, 3], [4, 5]] : tensor<1x2x4x2x4x2xf16> into tensor<1x2x8x8xf16>
+  %e = tensor.empty() : tensor<1x2x8x8xf16>
+  %y = hip.add(%ctx) ins(%da, %db : tensor<1x2x8x8xf16>, tensor<1x2x8x8xf16>) outs(%e : tensor<1x2x8x8xf16>) -> tensor<1x2x8x8xf16>
+  return %y : tensor<1x2x8x8xf16>
+}
+
+// The chains agree only in their last move: the transposes differ, so the add
+// moves in front of the shared reshape and stays behind the transposes.
+// CHECK-LABEL: func.func @chains_share_the_last_move
+// CHECK: %[[TA:.*]] = hip.transpose(%{{.*}}) ins(%{{.*}} : tensor<1x2x4x8xf16>) outs(%{{.*}} : tensor<1x8x2x4xf16>) {perm = [0, 3, 1, 2]}
+// CHECK: %[[TB:.*]] = hip.transpose(%{{.*}}) ins(%{{.*}} : tensor<1x4x2x8xf16>) outs(%{{.*}} : tensor<1x8x2x4xf16>) {perm = [0, 3, 2, 1]}
+// CHECK: %[[SUM:.*]] = hip.add(%{{.*}}) ins(%[[TA]], %[[TB]] : tensor<1x8x2x4xf16>, tensor<1x8x2x4xf16>)
+// CHECK: %[[Y:.*]] = tensor.collapse_shape %[[SUM]] {{\[}}[0], [1], [2, 3]] : tensor<1x8x2x4xf16> into tensor<1x8x8xf16>
+// CHECK-NOT: tensor.collapse_shape
+// CHECK: return %[[Y]]
+func.func @chains_share_the_last_move(%ctx: !hip.context, %a: tensor<1x2x4x8xf16>,
+                                      %b: tensor<1x4x2x8xf16>) -> tensor<1x8x8xf16> {
+  %ea = tensor.empty() : tensor<1x8x2x4xf16>
+  %ta = hip.transpose(%ctx) ins(%a : tensor<1x2x4x8xf16>) outs(%ea : tensor<1x8x2x4xf16>) {perm = [0, 3, 1, 2]} : tensor<1x8x2x4xf16>
+  %ca = tensor.collapse_shape %ta [[0], [1], [2, 3]] : tensor<1x8x2x4xf16> into tensor<1x8x8xf16>
+  %eb = tensor.empty() : tensor<1x8x2x4xf16>
+  %tb = hip.transpose(%ctx) ins(%b : tensor<1x4x2x8xf16>) outs(%eb : tensor<1x8x2x4xf16>) {perm = [0, 3, 2, 1]} : tensor<1x8x2x4xf16>
+  %cb = tensor.collapse_shape %tb [[0], [1], [2, 3]] : tensor<1x8x2x4xf16> into tensor<1x8x8xf16>
+  %e = tensor.empty() : tensor<1x8x8xf16>
+  %y = hip.add(%ctx) ins(%ca, %cb : tensor<1x8x8xf16>, tensor<1x8x8xf16>) outs(%e : tensor<1x8x8xf16>) -> tensor<1x8x8xf16>
+  return %y : tensor<1x8x8xf16>
+}
+
+// An upsample followed by a reshape, with a single-element operand: the op
+// moves in front of both.
+// CHECK-LABEL: func.func @upsample_then_reshape
+// CHECK-SAME: (%[[CTX:[^:, ]+]]: !hip.context, %[[A:[^:, ]+]]: tensor<1x8x4x4xf16>, %[[C:[^:, ]+]]: tensor<f16>)
+// CHECK: %[[M:.*]] = hip.mul(%[[CTX]]) ins(%[[A]], %[[C]] : tensor<1x8x4x4xf16>, tensor<f16>) outs(%{{.*}} : tensor<1x8x4x4xf16>)
+// CHECK: %[[R:.*]] = hip.resize(%[[CTX]]) ins(%[[M]] : tensor<1x8x4x4xf16>) outs(%{{.*}} : tensor<1x8x8x8xf16>)
+// CHECK: %[[Y:.*]] = tensor.collapse_shape %[[R]] {{\[}}[0], [1], [2, 3]] : tensor<1x8x8x8xf16> into tensor<1x8x64xf16>
+// CHECK: return %[[Y]]
+func.func @upsample_then_reshape(%ctx: !hip.context, %a: tensor<1x8x4x4xf16>,
+                                 %c: tensor<f16>) -> tensor<1x8x64xf16> {
+  %e0 = tensor.empty() : tensor<1x8x8x8xf16>
+  %r = hip.resize(%ctx) ins(%a : tensor<1x8x4x4xf16>) outs(%e0 : tensor<1x8x8x8xf16>) {coord_transform = 1 : i64, mode = 0 : i64, nearest_mode = 2 : i64} : tensor<1x8x8x8xf16>
+  %f = tensor.collapse_shape %r [[0], [1], [2, 3]] : tensor<1x8x8x8xf16> into tensor<1x8x64xf16>
+  %e1 = tensor.empty() : tensor<1x8x64xf16>
+  %y = hip.mul(%ctx) ins(%f, %c : tensor<1x8x64xf16>, tensor<f16>) outs(%e1 : tensor<1x8x64xf16>) -> tensor<1x8x64xf16>
+  return %y : tensor<1x8x64xf16>
+}
+
+// KEEP: one operand through a chain that keeps the element count. The op
+// would run on as many elements in front of it, and no chain is saved.
+// CHECK-LABEL: func.func @one_operand_same_count
+// CHECK: %[[T:.*]] = hip.transpose
+// CHECK: %[[D:.*]] = tensor.collapse_shape %[[T]]
+// CHECK: hip.sigmoid(%{{.*}}) ins(%[[D]] : tensor<1x2x8x8xf16>)
+func.func @one_operand_same_count(%ctx: !hip.context, %a: tensor<1x8x4x4xf16>) -> tensor<1x2x8x8xf16> {
+  %xa = tensor.expand_shape %a [[0], [1, 2, 3], [4], [5]] output_shape [1, 2, 2, 2, 4, 4] : tensor<1x8x4x4xf16> into tensor<1x2x2x2x4x4xf16>
+  %ea = tensor.empty() : tensor<1x2x4x2x4x2xf16>
+  %ta = hip.transpose(%ctx) ins(%xa : tensor<1x2x2x2x4x4xf16>) outs(%ea : tensor<1x2x4x2x4x2xf16>) {perm = [0, 3, 4, 1, 5, 2]} : tensor<1x2x4x2x4x2xf16>
+  %da = tensor.collapse_shape %ta [[0], [1], [2, 3], [4, 5]] : tensor<1x2x4x2x4x2xf16> into tensor<1x2x8x8xf16>
+  %e = tensor.empty() : tensor<1x2x8x8xf16>
+  %y = hip.sigmoid(%ctx) ins(%da : tensor<1x2x8x8xf16>) outs(%e : tensor<1x2x8x8xf16>) : tensor<1x2x8x8xf16>
+  return %y : tensor<1x2x8x8xf16>
+}
+
+// KEEP: the DepthToSpace of %a has another reader, so that chain runs either
+// way and nothing is saved.
+// CHECK-LABEL: func.func @chain_has_another_reader
+// CHECK: %[[DA:.*]] = tensor.collapse_shape
+// CHECK: %[[DB:.*]] = tensor.collapse_shape
+// CHECK: %[[Y:.*]] = hip.add(%{{.*}}) ins(%[[DA]], %[[DB]] : tensor<1x2x8x8xf16>, tensor<1x2x8x8xf16>)
+// CHECK: return %[[Y]], %[[DA]]
+func.func @chain_has_another_reader(%ctx: !hip.context, %a: tensor<1x8x4x4xf16>,
+                                    %b: tensor<1x8x4x4xf16>)
+    -> (tensor<1x2x8x8xf16>, tensor<1x2x8x8xf16>) {
+  %xa = tensor.expand_shape %a [[0], [1, 2, 3], [4], [5]] output_shape [1, 2, 2, 2, 4, 4] : tensor<1x8x4x4xf16> into tensor<1x2x2x2x4x4xf16>
+  %ea = tensor.empty() : tensor<1x2x4x2x4x2xf16>
+  %ta = hip.transpose(%ctx) ins(%xa : tensor<1x2x2x2x4x4xf16>) outs(%ea : tensor<1x2x4x2x4x2xf16>) {perm = [0, 3, 4, 1, 5, 2]} : tensor<1x2x4x2x4x2xf16>
+  %da = tensor.collapse_shape %ta [[0], [1], [2, 3], [4, 5]] : tensor<1x2x4x2x4x2xf16> into tensor<1x2x8x8xf16>
+  %xb = tensor.expand_shape %b [[0], [1, 2, 3], [4], [5]] output_shape [1, 2, 2, 2, 4, 4] : tensor<1x8x4x4xf16> into tensor<1x2x2x2x4x4xf16>
+  %eb = tensor.empty() : tensor<1x2x4x2x4x2xf16>
+  %tb = hip.transpose(%ctx) ins(%xb : tensor<1x2x2x2x4x4xf16>) outs(%eb : tensor<1x2x4x2x4x2xf16>) {perm = [0, 3, 4, 1, 5, 2]} : tensor<1x2x4x2x4x2xf16>
+  %db = tensor.collapse_shape %tb [[0], [1], [2, 3], [4, 5]] : tensor<1x2x4x2x4x2xf16> into tensor<1x2x8x8xf16>
+  %e = tensor.empty() : tensor<1x2x8x8xf16>
+  %y = hip.add(%ctx) ins(%da, %db : tensor<1x2x8x8xf16>, tensor<1x2x8x8xf16>) outs(%e : tensor<1x2x8x8xf16>) -> tensor<1x2x8x8xf16>
+  return %y, %da : tensor<1x2x8x8xf16>, tensor<1x2x8x8xf16>
+}
