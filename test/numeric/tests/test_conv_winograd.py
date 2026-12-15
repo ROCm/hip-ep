@@ -628,6 +628,75 @@ class TestConvWinogradNonFinite:
         )
 
 
+def _make_range_model(c, k, h, w, wts):
+    """fp16 Conv 3x3 (no bias) with the given filter."""
+    return make_model_from_nodes(
+        [
+            helper.make_node(
+                "Conv", ["x", "w"], ["y"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]
+            )
+        ],
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, c, h, w])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1, k, h, w])],
+        initializers=[numpy_helper.from_array(wts.astype(np.float16), "w")],
+    )
+
+
+class TestConvWinogradValueRange:
+    """Known limitation: the input transform runs in fp16 and sums up to four
+    inputs, so inputs above 65504 / 4 in the worst sign pattern give an
+    infinite transformed value, and the output is then non-finite where the
+    direct conv is finite ("Value range" in docs/design/winograd-conv.md).
+    The case is kept as an expected failure until the range is handled."""
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="fp16 input transform: 4 * 20000 rounds to infinity (Value "
+        "range in docs/design/winograd-conv.md); HIPDNN_EP_WINOGRAD=0 runs "
+        "the conv on the direct path",
+    )
+    def test_input_transform_sum_of_four(self, model_runner, monkeypatch, tmp_path):
+        """The transformed input value 4 * 20000 = 80000 is above the fp16
+        maximum; the conv output (32 at [0, 0, 2, 2]) is far inside it."""
+        c = k = 16
+        h = w = 6
+        x = np.zeros([1, c, h, w], np.float16)
+        v = np.array([1, 0, -1, 0], np.float32)
+        x[0, :, 1:5, 1:5] = (20000.0 * np.outer(v, v)).astype(np.float16)
+        wts = np.zeros([k, c, 3, 3], np.float16)
+        wts[:, :, 0, 0] = np.float16(1e-4)
+        actual, expected, _ = _run_expecting_one_winograd(
+            model_runner, monkeypatch, tmp_path, _make_range_model(c, k, h, w, wts), x
+        )
+        got = np.asarray(actual[0]).astype(np.float64)
+        ref = _conv_exact(x, wts)
+        assert abs(ref[0, 0, 2, 2] - 32.0) < 0.1
+        assert np.all(np.isfinite(got)), "the Winograd conv overflowed"
+        np.testing.assert_allclose(got, ref, atol=2e-2, rtol=2e-3)
+        np.testing.assert_allclose(
+            got, np.asarray(expected[0]).astype(np.float64), atol=2e-2, rtol=2e-3
+        )
+
+    def test_inputs_inside_the_range(self, model_runner, monkeypatch, tmp_path):
+        """The same pattern at 16000 (4 * 16000 is finite in fp16) matches
+        the direct result."""
+        c = k = 16
+        h = w = 6
+        x = np.zeros([1, c, h, w], np.float16)
+        v = np.array([1, 0, -1, 0], np.float32)
+        x[0, :, 1:5, 1:5] = (16000.0 * np.outer(v, v)).astype(np.float16)
+        wts = np.zeros([k, c, 3, 3], np.float16)
+        wts[:, :, 0, 0] = np.float16(1e-4)
+        actual, _, _ = _run_expecting_one_winograd(
+            model_runner, monkeypatch, tmp_path, _make_range_model(c, k, h, w, wts), x
+        )
+        got = np.asarray(actual[0]).astype(np.float64)
+        ref = _conv_exact(x, wts)
+        assert np.all(np.isfinite(got))
+        # The products of the transformed values (6.4 each) cancel to the
+        # outputs, so the tolerance is relative to the largest output (25.6).
+        np.testing.assert_allclose(got, ref, atol=4e-3 * np.abs(ref).max(), rtol=0)
+
 class TestConvWinogradGridZ:
     """Tile groups past the grid's y limit (65535) continue in z. A
     4096 x 4104 image has 2048 * 2052 tiles, 65664 groups of 64 (4 waves): two

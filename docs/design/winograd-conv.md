@@ -183,7 +183,9 @@ in which the result stays finite, compared with a direct fp16 conv:
 Outside these bounds a transformed value can round to infinity, and the
 output can then be infinite or NaN where the direct conv gives a finite
 value. Model weights and activations are far inside both bounds in the models
-measured; `HIPDNN_EP_WINOGRAD=0` runs every conv on the direct path.
+measured; `HIPDNN_EP_WINOGRAD=0` runs every conv on the direct path. The
+numeric test `TestConvWinogradValueRange` records the input case as an
+expected failure.
 
 The epilogue follows ONNX on non-finite accumulators: a NaN stays NaN, ReLU
 of `+inf` is `+inf` and ReLU of `-inf` is 0.
