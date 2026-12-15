@@ -292,10 +292,112 @@ struct MulMatToHip final : OpRewritePattern<ggml::MulMatOp> {
   }
 };
 
+/// GGML's expert-indexed product by packed K-quant experts the caller hands
+/// over: the activations [1, tokens, routes, K] quantized to Q8_1 once,
+/// then hip.kquant_mul_mat_id_q8_1 reads each route's expert matrix where
+/// llama.cpp loaded the experts ([1, E, N, row bytes] behind its cast).
+///
+///   weights     [1, experts, rows, reduction]
+///   activations [1, tokens, activation_routes, reduction]
+///   expert_ids  [1, 1, tokens, selected_experts]
+///   result      [1, tokens, selected_experts, rows]
+struct MulMatIdToHip final : OpRewritePattern<ggml::MulMatIdOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ggml::MulMatIdOp op,
+                                PatternRewriter &rewriter) const override {
+    const Location loc = op.getLoc();
+    auto weightsType = cast<RankedTensorType>(op.getWeights().getType());
+    auto activationsType =
+        cast<RankedTensorType>(op.getActivations().getType());
+    auto idsType = cast<RankedTensorType>(op.getExpertIds().getType());
+    auto resultType = cast<RankedTensorType>(op.getResult().getType());
+    if (!activationsType.getElementType().isF32() ||
+        !resultType.getElementType().isF32())
+      return op.emitOpError("HIP lowering requires f32 activations and result");
+
+    const int64_t expertCount = weightsType.getDimSize(1);
+    const int64_t n = weightsType.getDimSize(2);
+    const int64_t k = weightsType.getDimSize(3);
+    const int64_t activationRoutes = activationsType.getDimSize(2);
+    const int64_t selectedExperts = idsType.getDimSize(3);
+    for (int64_t extent :
+         {expertCount, n, k, activationRoutes, selectedExperts}) {
+      if (ShapedType::isDynamic(extent) || extent <= 0)
+        return op.emitOpError("HIP lowering requires static positive expert, "
+                              "row, reduction and route extents");
+    }
+    if (!haveEquivalentGgmlDimensionExtent(op.getWeights(), 3,
+                                           op.getActivations(), 3) ||
+        !haveEquivalentGgmlDimensionExtent(op.getActivations(), 1,
+                                           op.getExpertIds(), 2) ||
+        !haveEquivalentGgmlDimensionExtent(op.getExpertIds(), 2, op.getResult(),
+                                           1) ||
+        !haveEquivalentGgmlDimensionExtent(op.getExpertIds(), 3, op.getResult(),
+                                           2) ||
+        !haveEquivalentGgmlDimensionExtent(op.getWeights(), 2, op.getResult(),
+                                           3))
+      return op.emitOpError(
+          "HIP lowering cannot prove GGML expert/result dimension identities");
+
+    auto cast = op.getWeights().getDefiningOp<UnrealizedConversionCastOp>();
+    auto encoding =
+        cast ? cast->getAttrOfType<StringAttr>("ggml.source_encoding")
+             : StringAttr();
+    std::optional<GgmlKQuantFormatInfo> packedFormat =
+        encoding ? getGgmlKQuantFormatInfo(encoding.getValue()) : std::nullopt;
+    Value bytes = cast && cast.getInputs().size() == 1
+                      ? cast.getInputs().front()
+                      : Value();
+    auto bytesType =
+        bytes ? dyn_cast<RankedTensorType>(bytes.getType()) : nullptr;
+    int64_t expectedBytes = 0;
+    if (!packedFormat || !bytesType || !bytesType.hasStaticShape() ||
+        k % packedFormat->blockElements != 0 ||
+        llvm::MulOverflow(expertCount, n, expectedBytes) ||
+        llvm::MulOverflow(expectedBytes, k / packedFormat->blockElements,
+                          expectedBytes) ||
+        llvm::MulOverflow(expectedBytes,
+                          kquant::getBlockBytes(packedFormat->format),
+                          expectedBytes) ||
+        bytesType.getNumElements() != expectedBytes)
+      return op.emitOpError("HIP lowering takes packed K-quant experts of "
+                            "whole blocks the native kernels read");
+
+    FailureOr<Value> context = getHipContext(op, rewriter);
+    if (failed(context))
+      return failure();
+    Value packed = tensor::CollapseShapeOp::create(
+        rewriter, loc,
+        RankedTensorType::get({expectedBytes}, bytesType.getElementType()),
+        bytes, SmallVector<ReassociationIndices>{{0, 1, 2, 3}});
+    Value quantized = findQ8Activation(op.getActivations(), k, *context, op);
+    if (!quantized) {
+      FailureOr<Value> created =
+          createQ8Activation(rewriter, loc, *context, op.getActivations(), k);
+      if (failed(created))
+        return failure();
+      quantized = *created;
+    }
+    Value init = createGgmlEmptyTensor(rewriter, loc, resultType, quantized);
+    if (!init)
+      return failure();
+    auto projected = KQuantMulMatIdQ8_1Op::create(
+        rewriter, loc, *context, quantized, packed, op.getExpertIds(), init,
+        rewriter.getI64IntegerAttr(k), rewriter.getI64IntegerAttr(n),
+        rewriter.getI64IntegerAttr(expertCount),
+        rewriter.getStringAttr(kquant::getFormatName(packedFormat->format)));
+    rewriter.replaceOp(op, projected.getResultTensors());
+    if (cast->use_empty())
+      rewriter.eraseOp(cast);
+    return success();
+  }
+};
+
 } // namespace
 
 void populateGgmlMatmulConversionPatterns(RewritePatternSet &patterns) {
-  patterns.add<MulMatToHip>(patterns.getContext());
+  patterns.add<MulMatToHip, MulMatIdToHip>(patterns.getContext());
 }
 
 } // namespace hip
