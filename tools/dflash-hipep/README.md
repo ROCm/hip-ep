@@ -38,7 +38,7 @@ never reuse a populated runtime root for this flow.
 Set the paths once:
 
 ```bash
-export RUNTIME_ROOT="$PWD/dflash_runtime_gfx1151_stage3"
+export RUNTIME_ROOT="$PWD/dflash_runtime_gfx1151"
 export CONDA_ENV=dflash_hipep_state_window_repro
 export CONDA="$(type -P conda)"
 test -n "$CONDA" || {
@@ -98,17 +98,17 @@ test -n "$ORT_WHEEL"
 cp "$ORT_WHEEL" "$RUNTIME_ROOT/ort-install/wheels/"
 ```
 
-### 2. Build HIP EP from the reconciliation commit
+### 2. Build HIP EP from a pinned commit
 
-Now build HIP EP from the eventual published provider reconciliation commit.
-Set `HIP_EP_STATE_WINDOW_REF` to that immutable commit SHA after it lands on
-current HIP EP `main`. The placeholder is deliberately not a branch name and
-must not be replaced with the stale November state-window branch.
+Set `HIP_EP_STATE_WINDOW_REF` to the HIP EP `main` commit SHA that contains
+both the windowed-state change (#1477) and the windowed LinearAttention burst
+kernel (#2097). Replace the placeholder below with that full SHA, not a branch
+name, so the build is reproducible.
 
 ```bash
 export HIP_EP_STATE_WINDOW_REF=SET_TO_PUBLISHED_HIP_EP_STATE_WINDOW_SHA
 test "$HIP_EP_STATE_WINDOW_REF" != SET_TO_PUBLISHED_HIP_EP_STATE_WINDOW_SHA || {
-  echo "Set HIP_EP_STATE_WINDOW_REF to the published provider reconciliation SHA." >&2
+  echo "Set HIP_EP_STATE_WINDOW_REF to the HIP EP main commit SHA that contains #1477 and #2097." >&2
   exit 1
 }
 
@@ -316,7 +316,7 @@ export DENSE_TARGET="$DERIVED_MODEL_ROOT/Qwen3.6-27B-hidden"
 export WINDOWED_TARGET="$DERIVED_MODEL_ROOT/Qwen3.6-27B-hidden-windowed"
 
 : "${HIPEP_ROOT:?Set HIPEP_ROOT to the packaged HIP EP distribution}"
-: "${RUNTIME_ROOT:?Set RUNTIME_ROOT to the fresh refresh workspace}"
+: "${RUNTIME_ROOT:?Set RUNTIME_ROOT to the fresh runtime workspace}"
 : "${ROCM_ROOT:?Set ROCM_ROOT to the TheRock SDK used by the HIP EP build}"
 require_path() {
   test -e "$1" || {
@@ -441,7 +441,7 @@ python tools/dflash-hipep/profile_oga_dflash.py \
   2>&1 | tee "$RESULTS/profile_27b_gsm8k_20x512_b4_b5_b7_b16.log"
 ```
 
-Results that show using unwindowed path, bs7 has highest relative speedup. We then use bs7 for analyzing further improvement from windowed path down below. This block-size sweep is from the original November 2026 run and was not re-measured on the refreshed stack.
+Results that show using unwindowed path, bs7 has highest relative speedup. We then use bs7 for analyzing further improvement from windowed path down below. This block-size sweep was measured with the draft on the CPU on an earlier runtime stack and was not re-measured for this version.
 
 
 | **Block size** | **Speedup vs clean OGA** | **Dflash boxed answer vs bs1 boxed answer** |
@@ -500,31 +500,29 @@ These should be the results seen:
 
 | **Metric**                       | **Windowed crop/no-replay** | **Non-windowed replay** |
 | -------------------------------- | --------------------------- | ----------------------- |
-| Clean OGA                        | 12.84 tok/s                 | 13.75 tok/s             |
-| DFlash B7, GPU draft             | 42.39 tok/s                 | 33.27 tok/s             |
-| Speedup vs clean                 | 3.30×                       | 2.42×                   |
+| Clean OGA                        | 12.93 tok/s                 | 13.75 tok/s             |
+| DFlash B7, GPU draft             | 45.14 tok/s                 | 33.27 tok/s             |
+| Speedup vs clean                 | 3.49×                       | 2.42×                   |
 | Clean OGA ground-truth GSM8K     | 77/100                      | 77/100                  |
 | DFlash ground-truth GSM8K        | 76/100                      | 76/100                  |
 | DFlash vs clean OGA boxed parity | 81/81                       | 80/80                   |
 
 Drafting on the GPU instead of the CPU:
 
-| **Rollback mode**       | **Draft device** | **Clean OGA** | **DFlash B7** | **Speedup vs clean** |
-| ----------------------- | ---------------- | ------------- | ------------- | -------------------- |
-| Windowed crop/no-replay | CPU              | 12.83 tok/s   | 32.75 tok/s   | 2.55×                |
-| Windowed crop/no-replay | GPU              | 12.84 tok/s   | 42.39 tok/s   | 3.30×                |
-| Non-windowed replay     | CPU              | 13.75 tok/s   | 26.96 tok/s   | 1.96×                |
-| Non-windowed replay     | GPU              | 13.75 tok/s   | 33.27 tok/s   | 2.42×                |
+| **Rollback mode**       | **Draft device**     | **Clean OGA** | **DFlash B7** | **Speedup vs clean** |
+| ----------------------- | -------------------- | ------------- | ------------- | -------------------- |
+| Windowed crop/no-replay | CPU (without #2097)  | 12.83 tok/s   | 32.75 tok/s   | 2.55×                |
+| Windowed crop/no-replay | GPU                  | 12.93 tok/s   | 45.14 tok/s   | 3.49×                |
+| Non-windowed replay     | CPU                  | 13.75 tok/s   | 26.96 tok/s   | 1.96×                |
+| Non-windowed replay     | GPU                  | 13.75 tok/s   | 33.27 tok/s   | 2.42×                |
 
-These numbers were measured once per mode on gfx1151, with each mode in its
-own process and the machine cooled to 45°C or below before each run. Running
-all three modes back to back in one process, as the commands above do, can
-thermally throttle the later modes. To reproduce these numbers, run each mode
-separately with `--modes clean_oga`, `--modes adapter_baseline`, or
-`--modes dflash`, and let the machine cool between runs. Add
-`--draft-device cpu` to reproduce the CPU-draft rows. The CPU-draft and
-non-windowed clean OGA numbers were measured on OGA v0.19; rerunning windowed
-clean OGA on the current stack reproduced its earlier result (12.83 tok/s)
-with identical output. The original November 2026 measurement on the previous
-runtime stack, with the draft on the CPU, was 2.56× windowed and 1.99×
-non-windowed.
+Each number is from one run on gfx1151 with HIP EP built from #1477 and
+#2097, with each mode in its own process after the machine cooled to 45°C or
+below. The windowed CPU-draft row was measured without #2097; #2097 changes
+only windowed LinearAttention, so the non-windowed rows are unaffected.
+
+To reproduce, run each mode separately with `--modes clean_oga`,
+`--modes adapter_baseline`, or `--modes dflash`, and let the machine cool
+between runs; running all three in one process, as the commands above do, can
+thermally throttle the later modes. Add `--draft-device cpu` for the CPU-draft
+rows.

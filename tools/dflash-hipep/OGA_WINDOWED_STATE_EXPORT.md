@@ -35,14 +35,14 @@ Use the runtime sources pinned by the DFlash README:
 - ONNX Runtime v1.31.0;
 - OGA v0.20.0 (`68745efd083d0cb03b94e7c3f175a918abf428f6`), with no upstream
   PR patches;
-- current HIP EP `main` at the eventual published provider reconciliation SHA,
-  recorded as `HIP_EP_STATE_WINDOW_REF`; and
+- the HIP EP `main` commit that contains #1477 and #2097, recorded as
+  `HIP_EP_STATE_WINDOW_REF`; and
 - only `oga-v0.20-crop-python-binding.patch`,
   `oga-v0.20-amdgpu-batched-state-slot-copy.patch`, and
   `oga-v0.20-amdgpu-dynamic-embedding-output.patch`.
 
-Do not use the former November state-window branch, moving PR `.diff` files, or
-the superseded snapshot patch. Follow current HIP EP `build.py` conventions:
+Do not substitute other HIP EP branches, PR `.diff` files, or additional OGA
+patches. Follow current HIP EP `build.py` conventions:
 allow the build to resolve its pinned TheRock SDK, or explicitly pass a
 reviewed distribution with `--therock_dist`; do not assume `/opt/rocm/core-7.11`.
 The README requires a fresh, empty `RUNTIME_ROOT`.
