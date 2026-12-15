@@ -938,6 +938,16 @@ MLIRGraph::add_node(const std::string &name, const std::string &op_type,
           mlir::DictionaryAttr::get(builder.getContext(), new_attrs);
     } else {
       state.attributes = mlir_attrs;
+      // A BOOL result is stored as ui8 and is indistinguishable from UINT8 once
+      // it is a Value. CastLike keeps the `x != 0` meaning in the same `to =
+      // i1` marker that Cast uses.
+      if (op_type == "CastLike" && !output_args.empty()) {
+        auto *output_node_arg = get_node_arg(output_args[0]);
+        if (output_node_arg && !output_node_arg->getValue() &&
+            output_node_arg->getElementType() == 9)
+          state.addAttribute("to",
+                             mlir::TypeAttr::get(builder.getI1Type()));
+      }
     }
 
     op = builder.create(state);
