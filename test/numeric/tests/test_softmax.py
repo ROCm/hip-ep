@@ -343,8 +343,8 @@ class TestSoftmax:
 
     # Before opset 13, `axis` starts a flattened suffix. The last axis means
     # the same in both forms and runs on the GPU. The other legacy forms are
-    # left unclaimed and checked in LIT, since this harness disables CPU
-    # fallback and cannot run them.
+    # left unclaimed, which this harness (CPU fallback disabled) reports as a
+    # session-creation failure; test_legacy_non_last_axis_is_rejected checks it.
     @pytest.mark.parametrize("opset", [1, 11])
     def test_legacy_opset_last_axis(self, model_runner, opset):
         x = _random_input([3, 5, 300], np.float32, seed=21)
@@ -353,3 +353,20 @@ class TestSoftmax:
         compare_outputs(
             [y], [_softmax_ref(x, axis=2).astype(np.float32)], atol=1e-6, rtol=1e-4
         )
+
+    # A legacy Softmax over a non-last axis normalizes the flattened suffix, so
+    # it must not take the opset 13 kernel. Lowering it anyway would not fail:
+    # it would silently return per-axis probabilities, so this test depends on
+    # the importer attaching `legacy_axis_flatten`. An omitted axis is axis 1
+    # before opset 13. Strict mode is cleared so the outcome is the plain
+    # "node left unclaimed" path, which fails session creation because this
+    # harness disables CPU fallback.
+    @pytest.mark.parametrize("axis", [None, 1])
+    @pytest.mark.parametrize("opset", [1, 11])
+    def test_legacy_non_last_axis_is_rejected(
+        self, model_runner, monkeypatch, opset, axis
+    ):
+        monkeypatch.delenv("HIPDNN_EP_STRICT", raising=False)
+        model = _make_softmax_model([2, 3, 4], np.float32, axis, opset=opset)
+        with pytest.raises(Exception):
+            model_runner.backend.create_session(_persist(model_runner, model))
