@@ -7,8 +7,9 @@
  *
  * The shapes walk the fp16 dispatch: every tile of the 3x3 window kernel
  * (conv_window3x3_kernel), full and ragged, the shapes its gate turns away
- * (too few input channels, a width that is not a multiple of 8, group 2,
- * stride 2) and model layers. Every shape runs with and without bias; the 3x3
+ * (too few input channels, input channels not a multiple of 16, too few output
+ * channels, a width that is not a multiple of 8, group 2, stride 2) and model
+ * layers. Every shape runs with and without bias; the 3x3
  * window shapes also run with tensors one element off a 16-byte boundary,
  * which that kernel's vector loads cannot take.
  *
@@ -75,16 +76,21 @@ struct Shape {
 
 constexpr Shape kShapes[] = {
     {2, 128, 128, 8, 8, 3, 1, 1, 1, "window3x3", 1},   // two images per 8x8 tile
+    {1, 128, 128, 8, 8, 3, 1, 1, 1, "window3x3", 1},   // one image, an 8x8 tile of its own
+    {2, 128, 64, 20, 8, 3, 1, 1, 1, "window3x3", 1},   // 8x8 tiles down the map, ragged last row
     {1, 128, 136, 24, 24, 3, 1, 1, 1, "window3x3", 1}, // 16x8 tiles, ragged rows and channel block
     {2, 128, 64, 8, 48, 3, 1, 1, 1, "window3x3", 1},   // 16x16 tile taller than the map
     {1, 128, 64, 20, 64, 3, 1, 1, 1, "window3x3", 1},  // ragged 8x32 strips
     {1, 64, 64, 16, 16, 3, 1, 1, 1, "window", 1},      // too few input channels
-    {1, 128, 128, 8, 8, 3, 1, 1, 1, "window3x3", 2},   // one image, an 8x8 tile of its own
+    {1, 128, 96, 24, 8, 3, 1, 1, 1, "window3x3", 2},   // one image, three 8x8 tiles down the map
     {2, 128, 64, 4, 8, 3, 1, 1, 1, "window3x3", 2},    // map shorter than the 8x8 tile
     {3, 256, 200, 8, 8, 3, 1, 1, 1, "window3x3", 2},   // odd batch, ragged channel block
     {2, 160, 96, 40, 40, 3, 1, 1, 1, "window3x3", 2},  // 16x8 tiles, 40 wide
     {2, 256, 128, 16, 16, 3, 1, 1, 1, "window3x3", 2}, // one 16x16 tile
     {1, 128, 128, 12, 12, 3, 1, 1, 1, "window", 2},    // width not a multiple of 8
+    {1, 136, 128, 16, 16, 3, 1, 1, 1, "window", 2},    // input channels not a multiple of 16
+    {1, 128, 48, 16, 16, 3, 1, 1, 1, "window", 2},     // fewer than 64 output channels
+    {1, 320, 4, 64, 64, 3, 1, 1, 1, "wmma", 2},        // SD UNet output conv, 320 -> 4
     {1, 256, 256, 16, 16, 3, 1, 1, 2, "window", 2},    // group 2
     {1, 128, 128, 16, 16, 3, 2, 1, 1, "", 2},          // stride 2
     {2, 1280, 1280, 8, 8, 3, 1, 1, 1, "window3x3", 3}, // SD1.5 UNet 8x8
@@ -565,7 +571,10 @@ bool run_case(const Shape &s, const ShapeData &d, int with_bias,
   const std::string expect = !misaligned               ? s.expect
                              : std::string(s.expect) == "window3x3" ? "window"
                                                                      : "";
-  const bool pick_ok = pick.empty() || expect.empty() || pick == expect;
+  // Under the controller the diagnostic always reaches its stderr file, so a
+  // missing pick there means the case did not prove which kernel ran.
+  const bool pick_ok = expect.empty() || pick == expect ||
+                       (pick.empty() && !controller_stderr());
 
   bool guards_ok = true;
   for (size_t i = 0; i < guard_bytes; ++i)
