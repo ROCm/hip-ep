@@ -201,6 +201,7 @@ struct ConvParams {
   // has to split back into a row and a column of that 2-D grid.
   int32_t nBlkW;
   FastDiv rBlkW;
+  FastDiv rBlkM; // 3x3 window kernel's unswizzled row-block-fastest order
 
   // Split-K: the reduction is cut into kSplit slices of kChunk taps (a
   // multiple of the tile's BK), one per blockIdx.y. Each writes a partial sum
@@ -462,6 +463,18 @@ static inline ConvParams withWindowGrid(ConvParams pr, int64_t bm, int64_t th,
   pr.nBlkW = static_cast<int32_t>(nw);
   pr.rBlkW = makeFastDiv(nw);
   return withBlockGrid(pr, bm, nh * nw);
+}
+
+// The 3x3 window kernel walks its grid row block fastest, unswizzled: every
+// block restages its own input window, so the row blocks of one tile want to
+// be resident together and read it once. The grouped swizzle splits them,
+// because its group height is a power of two and the row block count usually
+// is not.
+static inline ConvParams withWindow3x3Grid(ConvParams pr, int64_t bm,
+                                           int64_t th, int64_t tw) {
+  pr = withWindowGrid(pr, bm, th, tw);
+  pr.rBlkM = makeFastDiv(pr.nBlkM);
+  return pr;
 }
 
 // ---------------------------------------------------------------------------
@@ -1305,8 +1318,8 @@ conv_window3x3_kernel(const __half *__restrict__ x,
   const int waveM = wave / kWavesN;
   const int waveN = wave % kWavesN;
 
-  int blkM, blkN;
-  if (!swizzledTile(pr, blkM, blkN)) return;
+  const int blkN = static_cast<int>(fastDiv(blockIdx.x, pr.rBlkM));
+  const int blkM = static_cast<int>(blockIdx.x) - blkN * pr.nBlkM;
   const int bh = static_cast<int>(fastDiv(static_cast<uint32_t>(blkN), pr.rBlkW));
   const int bw = blkN - bh * pr.nBlkW;
   const int64_t m0 = static_cast<int64_t>(blkM) * BM;
@@ -2046,9 +2059,9 @@ static void launchWindow3x3(hipStream_t stream, const void *x, const void *w,
       reinterpret_cast<const void *>(
           &conv_window3x3_kernel<BM, TH, TW, IMGS, WN, false>),
       threads);
-  ConvParams pr = withWindowGrid(base, BM, TH, TW);
+  ConvParams pr = withWindow3x3Grid(base, BM, TH, TW);
   const int64_t imgBlocks = (pr.N + IMGS - 1) / IMGS;
-  const int64_t blocks = static_cast<int64_t>(swizzledGridX(pr)) * imgBlocks;
+  const int64_t blocks = pr.nBlkM * pr.nBlkN * imgBlocks;
   const int64_t held = env.cus / 2 * perWgp;
   const int64_t sliceBytes = pr.N * pr.Cout * pr.Nout * 4;
   SliceSplit sp{1, 0};
@@ -2062,7 +2075,8 @@ static void launchWindow3x3(hipStream_t stream, const void *x, const void *w,
   pr.kSplit = split;
   pr.kChunk = ws ? sp.chunk : 0;
   logPick(ws ? "window3x3+splitk" : "window3x3", pr);
-  const dim3 grid(swizzledGridX(pr), static_cast<unsigned>(split),
+  const dim3 grid(static_cast<unsigned>(pr.nBlkM * pr.nBlkN),
+                  static_cast<unsigned>(split),
                   static_cast<unsigned>(imgBlocks));
   const auto *xh = static_cast<const __half *>(x);
   const auto *wh = static_cast<const __half *>(w);
