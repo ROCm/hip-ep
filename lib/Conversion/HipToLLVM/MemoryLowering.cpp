@@ -668,6 +668,9 @@ static FailureOr<int64_t> tryElemSizeBytes(Type elemTy) {
   if (!elemTy.isIntOrFloat())
     return failure();
   unsigned bits = elemTy.getIntOrFloatBitWidth();
+  // A bool is stored as one byte.
+  if (bits == 1)
+    return 1;
   if (bits % 8 != 0)
     return failure();
   return static_cast<int64_t>(bits / 8);
