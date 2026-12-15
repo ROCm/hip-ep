@@ -929,6 +929,149 @@ class TestDecomposedLayerNorm:
         compare_outputs(actual, expected, atol=1e-2, rtol=1e-2)
 
 
+def _make_inner_axis_layer_norm_model(
+    input_shape: list[int],
+    axis: int,
+    dtype: np.dtype,
+    *,
+    affine: str = "scale_bias",
+    lead_ones: int = 0,
+    between_convs: bool = False,
+):
+    """LayerNorm over one axis in front of the last, written as primitives.
+
+    The scale and bias hold a value per element of that axis and 1 on the
+    axes behind it ([C, 1, 1] for the channels of NCHW), with lead_ones more
+    unit axes in front ([1, C, 1, 1]). With between_convs=True (NCHW only) a
+    1x1 Conv produces the norm input and a 3x3 Conv reads the result, as in
+    a LayerNorm2d neck.
+    """
+    rank = len(input_shape)
+    channels = input_shape[axis]
+    tp = _TENSOR_PROTO[dtype]
+    rng = np.random.default_rng(1401)
+    affine_shape = [1] * lead_ones + [channels] + [1] * (rank - 1 - axis)
+    inits = [
+        numpy_helper.from_array(np.array(1e-5, dtype=dtype), name="eps"),
+        numpy_helper.from_array(np.array(2.0, dtype=dtype), name="two"),
+    ]
+    if affine != "none":
+        inits.append(
+            numpy_helper.from_array(
+                rng.uniform(0.5, 1.5, affine_shape).astype(dtype), name="gamma"
+            )
+        )
+    if affine == "scale_bias":
+        inits.append(
+            numpy_helper.from_array(
+                rng.uniform(-0.5, 0.5, affine_shape).astype(dtype), name="beta"
+            )
+        )
+    nodes = []
+    x = "X"
+    out = "Y"
+    if between_convs:
+        assert rank == 4 and axis == 1
+        cin = 16
+        graph_input_shape = [input_shape[0], cin] + input_shape[2:]
+        inits += [
+            numpy_helper.from_array(
+                rng.uniform(-0.3, 0.3, [channels, cin, 1, 1]).astype(dtype), name="w0"
+            ),
+            numpy_helper.from_array(
+                rng.uniform(-0.05, 0.05, [channels, channels, 3, 3]).astype(dtype),
+                name="w1",
+            ),
+        ]
+        nodes.append(helper.make_node("Conv", ["X", "w0"], ["c0"]))
+        x = "c0"
+        out = "ln"
+    else:
+        graph_input_shape = input_shape
+    nodes += [
+        helper.make_node("ReduceMean", [x], ["mean"], axes=[axis], keepdims=1),
+        helper.make_node("Sub", [x, "mean"], ["d"]),
+        helper.make_node("Pow", ["d", "two"], ["sq"]),
+        helper.make_node("ReduceMean", ["sq"], ["var"], axes=[axis], keepdims=1),
+        helper.make_node("Add", ["var", "eps"], ["a"]),
+        helper.make_node("Sqrt", ["a"], ["s"]),
+        helper.make_node("Div", ["d", "s"], ["n"]),
+    ]
+    if affine == "none":
+        nodes.append(helper.make_node("Identity", ["n"], [out]))
+    elif affine == "scale":
+        nodes.append(helper.make_node("Mul", ["gamma", "n"], [out]))
+    else:
+        nodes += [
+            helper.make_node("Mul", ["gamma", "n"], ["m"]),
+            helper.make_node("Add", ["m", "beta"], [out]),
+        ]
+    if between_convs:
+        nodes.append(helper.make_node("Conv", ["ln", "w1"], ["Y"], pads=[1, 1, 1, 1]))
+    graph_inputs = [helper.make_tensor_value_info("X", tp, graph_input_shape)]
+    outputs = [helper.make_tensor_value_info("Y", tp, input_shape)]
+    return make_model_from_nodes(nodes, graph_inputs, outputs, initializers=inits)
+
+
+class TestInnerAxisLayerNorm:
+    """A primitive LayerNorm chain over one axis in front of the last folds
+    into transpose -> hip.layer_norm -> transpose in hip-fold-layer-norm. The
+    CPU reference runs the primitives op by op."""
+
+    @pytest.mark.parametrize(
+        "shape,axis",
+        [
+            ([1, 64, 16, 16], 1),  # LayerNorm2d: channels of NCHW
+            ([2, 8, 12], 1),  # middle axis of a rank-3 tensor
+            ([8, 5], 0),  # columns of a matrix
+            ([2, 3, 6, 4], 2),  # an axis that is neither first, second nor last
+        ],
+    )
+    @pytest.mark.parametrize("affine", ["scale_bias", "scale", "none"])
+    def test_axes_fp32(self, model_runner, shape, axis, affine):
+        model = _make_inner_axis_layer_norm_model(
+            shape, axis, np.float32, affine=affine
+        )
+        rng = np.random.default_rng(1402)
+        x = rng.uniform(-2, 2, shape).astype(np.float32)
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=1e-4, rtol=1e-4)
+
+    @pytest.mark.parametrize(
+        "shape", [[1, 256, 64, 64], [2, 96, 20, 12], [1, 3, 32, 32]]
+    )
+    def test_channels_fp16(self, model_runner, shape):
+        """A SAM-neck sized LayerNorm2d, a batch of two, and three channels."""
+        model = _make_inner_axis_layer_norm_model(shape, 1, np.float16)
+        rng = np.random.default_rng(1403)
+        x = rng.uniform(-2, 2, shape).astype(np.float16)
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2)
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float16])
+    def test_scale_with_leading_unit_axis(self, model_runner, dtype):
+        """Scale and bias written as [1, C, 1, 1]."""
+        shape = [1, 48, 10, 14]
+        model = _make_inner_axis_layer_norm_model(shape, 1, dtype, lead_ones=1)
+        rng = np.random.default_rng(1404)
+        x = rng.uniform(-2, 2, shape).astype(dtype)
+        actual, expected = model_runner.run_sample(model, [x])
+        atol = 1e-4 if dtype == np.float32 else 1e-2
+        compare_outputs(actual, expected, atol=atol, rtol=atol)
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float16])
+    def test_between_convs(self, model_runner, dtype):
+        """Conv -> LayerNorm2d -> Conv: with rocMLIR on, the conv kernels take
+        the two transposes as views."""
+        shape = [1, 64, 24, 24]
+        model = _make_inner_axis_layer_norm_model(shape, 1, dtype, between_convs=True)
+        rng = np.random.default_rng(1405)
+        x = rng.uniform(-1, 1, [1, 16, 24, 24]).astype(dtype)
+        actual, expected = model_runner.run_sample(model, [x])
+        atol = 1e-3 if dtype == np.float32 else 3e-2
+        compare_outputs(actual, expected, atol=atol, rtol=atol)
+
+
 def _make_residual_layer_norm_model(input_shape: list[int], dtype: np.dtype):
     """Add(X, R) -> LayerNormalization, with the sum consumed afterwards."""
     hidden = input_shape[-1]
