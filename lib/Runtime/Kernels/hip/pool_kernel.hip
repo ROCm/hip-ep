@@ -64,7 +64,7 @@ namespace {
 template <typename T> using PoolIo = HipKernelIo<T>;
 template <typename T> using PoolIoParams = typename HipKernelIo<T>::Params;
 
-// 8-bit codes, for a max pool only: a float holds every code exactly and the
+// 8- and 16-bit codes, for a max pool only: a float holds every code exactly and the
 // maximum of the floats is the float of the largest code. -FLT_MAX is the
 // maximum of a window that holds pad cells only; such a window gives 0, as in
 // pool_max_int_kernel.
@@ -791,14 +791,30 @@ extern "C" int hip_pool(void* stream,
                             k0, k1, k2, s0, s1, s2,
                             p0, p1, p2, dil0, dil1, dil2);
     case HIP_DTYPE_INT8:
-    case HIP_DTYPE_UINT8: {
+    case HIP_DTYPE_UINT8:
+    case HIP_DTYPE_INT16:
+    case HIP_DTYPE_UINT16: {
       if (mode != kPoolMax) {
         fprintf(stderr,
-                "[custom_kernels] hip_pool: i8/ui8 only supported for "
-                "MaxPool (mode=%d)\n",
+                "[custom_kernels] hip_pool: i8/ui8/i16/ui16 only supported "
+                "for MaxPool (mode=%d)\n",
                 mode);
         return -1;
       }
+      if (hip_dtype == HIP_DTYPE_UINT16)
+        return launch_max_int<uint16_t>(
+            hip_stream, input, output, indices, spatial_rank,
+            N, C, in_d0, in_d1, in_d2,
+            out_d0, out_d1, out_d2,
+            k0, k1, k2, s0, s1, s2,
+            p0, p1, p2, dil0, dil1, dil2);
+      if (hip_dtype == HIP_DTYPE_INT16)
+        return launch_max_int<int16_t>(
+            hip_stream, input, output, indices, spatial_rank,
+            N, C, in_d0, in_d1, in_d2,
+            out_d0, out_d1, out_d2,
+            k0, k1, k2, s0, s1, s2,
+            p0, p1, p2, dil0, dil1, dil2);
       if (hip_dtype == HIP_DTYPE_UINT8)
         return launch_max_int<uint8_t>(
             hip_stream, input, output, indices, spatial_rank,

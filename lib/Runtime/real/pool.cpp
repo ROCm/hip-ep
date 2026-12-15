@@ -48,6 +48,10 @@ static int hipdnn_ep_to_hip_dtype(int64_t data_type) {
     return HIP_DTYPE_INT8;
   case HIPDNN_EP_DATATYPE_UINT8:
     return HIP_DTYPE_UINT8;
+  case HIPDNN_EP_DATATYPE_INT16:
+    return HIP_DTYPE_INT16;
+  case HIPDNN_EP_DATATYPE_UINT16:
+    return HIP_DTYPE_UINT16;
   default:
     return -1;
   }
@@ -107,13 +111,15 @@ int wrap_pool(RuntimeState *state, void *input, void *output, void *indices,
             (long long)data_type);
     return -1;
   }
-  // i8/ui8 are order-preserving for a shared quant scale, so MaxPool on a
-  // quantized activation is the quantized max. Average and LP stay float.
-  if ((hip_dtype == HIP_DTYPE_INT8 || hip_dtype == HIP_DTYPE_UINT8) &&
+  // 8- and 16-bit codes are order-preserving for a shared quant scale, so
+  // MaxPool on a quantized activation is the quantized max. Average and LP
+  // stay float.
+  if ((hip_dtype == HIP_DTYPE_INT8 || hip_dtype == HIP_DTYPE_UINT8 ||
+       hip_dtype == HIP_DTYPE_INT16 || hip_dtype == HIP_DTYPE_UINT16) &&
       pool_mode != HIPDNN_EP_POOL_MAX) {
     fprintf(stderr,
-            "error: [REAL] wrap_pool: i8/ui8 only supported for MaxPool "
-            "(mode=%lld)\n",
+            "error: [REAL] wrap_pool: i8/ui8/i16/ui16 only supported for "
+            "MaxPool (mode=%lld)\n",
             (long long)pool_mode);
     return -1;
   }
