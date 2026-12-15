@@ -4434,6 +4434,12 @@ def Hip_ReduceSumOp : Hip_DpsOp_Reduction<"reduce_sum"> {
     normalized, sorted reduced axes. The LLVM lowering derives the inner
     stride from it; without it the stride is inferred from the shapes.
 
+    With the `qdq_*` attributes (see Hip_QdqIoAttrs) `data` and `output` hold
+    quantized codes of one 8- or 16-bit storage type. The kernel adds the codes
+    of a slice as integers, so the sum is exact, and converts once:
+    `saturate(round(M * (SUM - n * qdq_input_zp)) + qdq_output_zp)` with
+    `M = qdq_input_scale / qdq_output_scale` and n the elements of a slice.
+
     Example:
     ```mlir
     hip.reduce_sum(%ctx) ins(%data, %axes : memref<1x128xi64, 1>, memref<i64, 1>)
@@ -4441,7 +4447,7 @@ def Hip_ReduceSumOp : Hip_DpsOp_Reduction<"reduce_sum"> {
     ```
   }];
 
-  let arguments = (ins
+  let arguments = !con((ins
     Hip_ContextType:$ctx,
     Hip_TensorOrMemRef:$data,
     Hip_TensorOrMemRef:$axes,
@@ -4449,7 +4455,30 @@ def Hip_ReduceSumOp : Hip_DpsOp_Reduction<"reduce_sum"> {
     DefaultValuedAttr<I64Attr, "1">:$keepdims,
     DefaultValuedAttr<I64Attr, "0">:$noop_with_empty_axes,
     OptionalAttr<DenseI64ArrayAttr>:$reduced_axes
-  );
+  ), Hip_QdqIoAttrs);
+
+  // The float forms, without the qdq_* attributes: with the result type
+  // inferred, and with it given.
+  let builders = [
+    OpBuilder<(ins "::mlir::Value":$ctx, "::mlir::Value":$data,
+                   "::mlir::Value":$axes, "::mlir::Value":$output,
+                   "::mlir::IntegerAttr":$keepdims,
+                   "::mlir::IntegerAttr":$noop_with_empty_axes,
+                   "::mlir::DenseI64ArrayAttr":$reduced_axes), [{
+      build($_builder, $_state, ctx, data, axes, output, keepdims,
+            noop_with_empty_axes, reduced_axes, ::mlir::FloatAttr(),
+            ::mlir::IntegerAttr(), ::mlir::FloatAttr(), ::mlir::IntegerAttr());
+    }]>,
+    OpBuilder<(ins "::mlir::TypeRange":$resultTypes, "::mlir::Value":$ctx,
+                   "::mlir::Value":$data, "::mlir::Value":$axes,
+                   "::mlir::Value":$output, "::mlir::IntegerAttr":$keepdims,
+                   "::mlir::IntegerAttr":$noop_with_empty_axes,
+                   "::mlir::DenseI64ArrayAttr":$reduced_axes), [{
+      build($_builder, $_state, resultTypes, ctx, data, axes, output, keepdims,
+            noop_with_empty_axes, reduced_axes, ::mlir::FloatAttr(),
+            ::mlir::IntegerAttr(), ::mlir::FloatAttr(), ::mlir::IntegerAttr());
+    }]>
+  ];
 
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $data `,` $axes `:` type($data) `,` type($axes) `)`
@@ -4460,6 +4489,7 @@ def Hip_ReduceSumOp : Hip_DpsOp_Reduction<"reduce_sum"> {
   // Forwards the input when every reduced axis has extent 1. See
   // lib/Dialect/Hip/IR/HipReduceCanonicalize.cpp.
   let hasCanonicalizer = 1;
+  let hasVerifier = 1;
 }
 
 def Hip_ReduceMeanOp : Hip_DpsOp_Reduction<"reduce_mean"> {
@@ -4486,6 +4516,12 @@ def Hip_ReduceMeanOp : Hip_DpsOp_Reduction<"reduce_mean"> {
     normalized, sorted reduced axes. The LLVM lowering derives the inner
     stride from it; without it the stride is inferred from the shapes.
 
+    With the `qdq_*` attributes (see Hip_QdqIoAttrs) `data` and `output` hold
+    quantized codes of one 8- or 16-bit storage type. The kernel adds the codes
+    of a slice as integers, so the sum is exact, and converts once:
+    `saturate(round(M * (SUM / n - qdq_input_zp)) + qdq_output_zp)` with
+    `M = qdq_input_scale / qdq_output_scale` and n the elements of a slice.
+
     Example:
     ```mlir
     hip.reduce_mean(%ctx) ins(%data, %axes : memref<1x128xf16, 1>, memref<i64, 1>)
@@ -4493,7 +4529,7 @@ def Hip_ReduceMeanOp : Hip_DpsOp_Reduction<"reduce_mean"> {
     ```
   }];
 
-  let arguments = (ins
+  let arguments = !con((ins
     Hip_ContextType:$ctx,
     Hip_TensorOrMemRef:$data,
     Hip_TensorOrMemRef:$axes,
@@ -4501,7 +4537,30 @@ def Hip_ReduceMeanOp : Hip_DpsOp_Reduction<"reduce_mean"> {
     DefaultValuedAttr<I64Attr, "1">:$keepdims,
     DefaultValuedAttr<I64Attr, "0">:$noop_with_empty_axes,
     OptionalAttr<DenseI64ArrayAttr>:$reduced_axes
-  );
+  ), Hip_QdqIoAttrs);
+
+  // The float forms, without the qdq_* attributes: with the result type
+  // inferred, and with it given.
+  let builders = [
+    OpBuilder<(ins "::mlir::Value":$ctx, "::mlir::Value":$data,
+                   "::mlir::Value":$axes, "::mlir::Value":$output,
+                   "::mlir::IntegerAttr":$keepdims,
+                   "::mlir::IntegerAttr":$noop_with_empty_axes,
+                   "::mlir::DenseI64ArrayAttr":$reduced_axes), [{
+      build($_builder, $_state, ctx, data, axes, output, keepdims,
+            noop_with_empty_axes, reduced_axes, ::mlir::FloatAttr(),
+            ::mlir::IntegerAttr(), ::mlir::FloatAttr(), ::mlir::IntegerAttr());
+    }]>,
+    OpBuilder<(ins "::mlir::TypeRange":$resultTypes, "::mlir::Value":$ctx,
+                   "::mlir::Value":$data, "::mlir::Value":$axes,
+                   "::mlir::Value":$output, "::mlir::IntegerAttr":$keepdims,
+                   "::mlir::IntegerAttr":$noop_with_empty_axes,
+                   "::mlir::DenseI64ArrayAttr":$reduced_axes), [{
+      build($_builder, $_state, resultTypes, ctx, data, axes, output, keepdims,
+            noop_with_empty_axes, reduced_axes, ::mlir::FloatAttr(),
+            ::mlir::IntegerAttr(), ::mlir::FloatAttr(), ::mlir::IntegerAttr());
+    }]>
+  ];
 
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $data `,` $axes `:` type($data) `,` type($axes) `)`
@@ -4512,6 +4571,7 @@ def Hip_ReduceMeanOp : Hip_DpsOp_Reduction<"reduce_mean"> {
   // Forwards the input when every reduced axis has extent 1. See
   // lib/Dialect/Hip/IR/HipReduceCanonicalize.cpp.
   let hasCanonicalizer = 1;
+  let hasVerifier = 1;
 }
 
 def Hip_ReduceL2Op : Hip_DpsOp_Reduction<"reduce_l2"> {

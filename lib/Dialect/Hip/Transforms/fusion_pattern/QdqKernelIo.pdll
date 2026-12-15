@@ -62,3 +62,23 @@ Pattern HipQdqKernelIoTwoInputs with benefit(9) {
     replace q with fused;
   };
 }
+
+// An average hip.global_pool is the mean over the spatial dims, and that
+// reduction has quantized I/O (hip.reduce_sum and hip.reduce_mean are in the
+// list above). The default flow reaches this pass with the op as converted,
+// so it is matched here and becomes hip.reduce_mean with the qdq_* attributes.
+Pattern HipQdqGlobalAveragePool with benefit(9) {
+  let dq = op<hip.dequantize_linear>(ctx: Value, input: Value,
+                                     input_scale: Value,
+                                     input_tail: ValueRange);
+  let pool = op<hip.global_pool>(ctx, dq.0, pool_init: Value);
+  let q = op<hip.quantize_linear>(ctx, pool.0, output_scale: Value,
+                                  output_tail: ValueRange);
+
+  CanFuseQdqGlobalAveragePool(dq, pool, q);
+
+  rewrite q with {
+    let fused = CreateQdqGlobalAverageMean(dq, pool, q);
+    replace q with fused;
+  };
+}

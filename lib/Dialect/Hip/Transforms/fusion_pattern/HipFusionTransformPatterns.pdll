@@ -74,6 +74,8 @@ Rewrite CreateHipQuantizeOf(q: Op, x: Value) -> Value;
 // op move into its kernel (the op's qdq_* attributes).
 Constraint CanFuseQdqIntoKernel(dq: Op, kernelOp: Op, q: Op);
 Rewrite CreateQdqKernelOp(dq: Op, kernelOp: Op, q: Op) -> Value;
+Constraint CanFuseQdqGlobalAveragePool(dq: Op, pool: Op, q: Op);
+Rewrite CreateQdqGlobalAverageMean(dq: Op, pool: Op, q: Op) -> Value;
 Constraint CanFuseTwoInputQdqIntoKernel(dqA: Op, dqB: Op, kernelOp: Op, q: Op);
 Rewrite CreateTwoInputQdqKernelOp(dqA: Op, dqB: Op, kernelOp: Op, q: Op)
     -> Value;
