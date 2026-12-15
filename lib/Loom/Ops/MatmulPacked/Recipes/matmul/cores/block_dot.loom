@@ -249,6 +249,153 @@ func.def public inline @hip_dot_native_block_scheduled(%format: index, %k: index
   func.return %result : f32
 }
 
+// tile_rows (2, 4 or 8, static) activation rows share one traversal of a
+// column's packed blocks. Each row keeps the exact lane mapping, packet order
+// and accumulator chains of hip_dot_native_block_scheduled, so every row's
+// result is bitwise identical to the single-row core with the same operand
+// policy. Each row contracts the same packed view. Inlining exposes these
+// common weight loads and decoder expressions for reuse across rows. Slots at
+// or past tile_rows specialize away and return zero. live_rows (1..tile_rows,
+// the same for the whole wave) counts the tile's rows that exist; slots at or
+// past it skip their contraction and return zero, so a partial last tile does
+// no work for missing rows. The caller supplies valid (clamped) row indices
+// for those slots and masks their stores.
+func.def public inline @hip_dot_native_block_rows(%format: index, %k: index, %tile_rows: index, %live_rows: index,
+    %row0: index, %row1: index, %row2: index, %row3: index, %row4: index, %row5: index, %row6: index, %row7: index, %col: index,
+    %lane: index, %wave_width: index, %ps: index, %bs: index, %ts: index, %be: index,
+    %outer_unroll: index, %large_block_lanes: index, %half_storage: i1, %half_operands: i1,
+    %a: buffer, %b: view<[%ps]xi8>, %t: view<[%ts]xi8>) -> (f32, f32, f32, f32, f32, f32, f32, f32) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c32 = index.constant 32 : index
+  %index1 = index.constant 1 : index
+  %slot1_static = index.cmp ult, %index1, %tile_rows : index
+  %slot1_live = index.cmp ult, %index1, %live_rows : index
+  %slot1 = scalar.andi %slot1_static, %slot1_live : i1
+  %index2 = index.constant 2 : index
+  %slot2_static = index.cmp ult, %index2, %tile_rows : index
+  %slot2_live = index.cmp ult, %index2, %live_rows : index
+  %slot2 = scalar.andi %slot2_static, %slot2_live : i1
+  %index3 = index.constant 3 : index
+  %slot3_static = index.cmp ult, %index3, %tile_rows : index
+  %slot3_live = index.cmp ult, %index3, %live_rows : index
+  %slot3 = scalar.andi %slot3_static, %slot3_live : i1
+  %index4 = index.constant 4 : index
+  %slot4_static = index.cmp ult, %index4, %tile_rows : index
+  %slot4_live = index.cmp ult, %index4, %live_rows : index
+  %slot4 = scalar.andi %slot4_static, %slot4_live : i1
+  %index5 = index.constant 5 : index
+  %slot5_static = index.cmp ult, %index5, %tile_rows : index
+  %slot5_live = index.cmp ult, %index5, %live_rows : index
+  %slot5 = scalar.andi %slot5_static, %slot5_live : i1
+  %index6 = index.constant 6 : index
+  %slot6_static = index.cmp ult, %index6, %tile_rows : index
+  %slot6_live = index.cmp ult, %index6, %live_rows : index
+  %slot6 = scalar.andi %slot6_static, %slot6_live : i1
+  %index7 = index.constant 7 : index
+  %slot7_static = index.cmp ult, %index7, %tile_rows : index
+  %slot7_live = index.cmp ult, %index7, %live_rows : index
+  %slot7 = scalar.andi %slot7_static, %slot7_live : i1
+  %small = index.cmp eq, %be, %c32 : index
+  %lanes_per_block = scf.select %small, %c4, %large_block_lanes : index
+  %blocks_per_wave = index.div %wave_width, %lanes_per_block : index
+  %round = index.sub %blocks_per_wave, %c1 : index
+  %stride = index.mul %lanes_per_block, %c4 : index
+  %lane_block = index.div %lane, %lanes_per_block : index
+  %lane_packet = index.rem %lane, %lanes_per_block : index
+  %within = index.mul %lane_packet, %c4 : index
+  %blocks = index.div %k, %be : index
+  %rounded = index.add %blocks, %round : index
+  %tiles = index.div %rounded, %blocks_per_wave : index
+  %origin0 = index.mul %row0, %k : index
+  %origin1 = index.mul %row1, %k : index
+  %origin2 = index.mul %row2, %k : index
+  %origin3 = index.mul %row3, %k : index
+  %origin4 = index.mul %row4, %k : index
+  %origin5 = index.mul %row5, %k : index
+  %origin6 = index.mul %row6, %k : index
+  %origin7 = index.mul %row7, %k : index
+  %zero = vector.splatf 0.0 : vector<4xf32>
+  %sum0, %sum1, %sum2, %sum3, %sum4, %sum5, %sum6, %sum7 = scf.for %tile = [%c0 to %tiles step %c1](%acc0 = %zero : vector<4xf32>, %acc1 = %zero : vector<4xf32>, %acc2 = %zero : vector<4xf32>, %acc3 = %zero : vector<4xf32>, %acc4 = %zero : vector<4xf32>, %acc5 = %zero : vector<4xf32>, %acc6 = %zero : vector<4xf32>, %acc7 = %zero : vector<4xf32>) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) unroll(%outer_unroll) {
+    %packet = index.madd %tile, %blocks_per_wave, %lane_block : index
+    %valid = index.cmp ult, %packet, %blocks : index
+    %next0, %next1, %next2, %next3, %next4, %next5, %next6, %next7 = scf.if %valid -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) {
+      %block_index = index.madd %col, %blocks, %packet : index
+      %offset = index.mul %block_index, %bs : index
+      %packed = view.subview %b[%offset] : view<[%ps]xi8> -> view<[%bs]xi8>
+      %block0 = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %origin0, %packed, %t, %a, %acc0) : (index, index, index, index, index, index, index, index, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
+      %block1 = scf.if %slot1 -> (vector<4xf32>) {
+        %value = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %origin1, %packed, %t, %a, %acc1) : (index, index, index, index, index, index, index, index, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
+        scf.yield %value : vector<4xf32>
+      } else {
+        scf.yield %acc1 : vector<4xf32>
+      }
+      %block2 = scf.if %slot2 -> (vector<4xf32>) {
+        %value = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %origin2, %packed, %t, %a, %acc2) : (index, index, index, index, index, index, index, index, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
+        scf.yield %value : vector<4xf32>
+      } else {
+        scf.yield %acc2 : vector<4xf32>
+      }
+      %block3 = scf.if %slot3 -> (vector<4xf32>) {
+        %value = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %origin3, %packed, %t, %a, %acc3) : (index, index, index, index, index, index, index, index, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
+        scf.yield %value : vector<4xf32>
+      } else {
+        scf.yield %acc3 : vector<4xf32>
+      }
+      %block4 = scf.if %slot4 -> (vector<4xf32>) {
+        %value = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %origin4, %packed, %t, %a, %acc4) : (index, index, index, index, index, index, index, index, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
+        scf.yield %value : vector<4xf32>
+      } else {
+        scf.yield %acc4 : vector<4xf32>
+      }
+      %block5 = scf.if %slot5 -> (vector<4xf32>) {
+        %value = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %origin5, %packed, %t, %a, %acc5) : (index, index, index, index, index, index, index, index, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
+        scf.yield %value : vector<4xf32>
+      } else {
+        scf.yield %acc5 : vector<4xf32>
+      }
+      %block6 = scf.if %slot6 -> (vector<4xf32>) {
+        %value = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %origin6, %packed, %t, %a, %acc6) : (index, index, index, index, index, index, index, index, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
+        scf.yield %value : vector<4xf32>
+      } else {
+        scf.yield %acc6 : vector<4xf32>
+      }
+      %block7 = scf.if %slot7 -> (vector<4xf32>) {
+        %value = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %origin7, %packed, %t, %a, %acc7) : (index, index, index, index, index, index, index, index, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
+        scf.yield %value : vector<4xf32>
+      } else {
+        scf.yield %acc7 : vector<4xf32>
+      }
+      scf.yield %block0, %block1, %block2, %block3, %block4, %block5, %block6, %block7 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
+    } else {
+      scf.yield %acc0, %acc1, %acc2, %acc3, %acc4, %acc5, %acc6, %acc7 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
+    }
+    scf.yield %next0, %next1, %next2, %next3, %next4, %next5, %next6, %next7 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
+  }
+  %result0 = func.call @hip_reduce_lane4(%sum0) : (vector<4xf32>) -> (f32)
+  %result1 = func.call @hip_reduce_lane4(%sum1) : (vector<4xf32>) -> (f32)
+  %result2 = func.call @hip_reduce_lane4(%sum2) : (vector<4xf32>) -> (f32)
+  %result3 = func.call @hip_reduce_lane4(%sum3) : (vector<4xf32>) -> (f32)
+  %result4 = func.call @hip_reduce_lane4(%sum4) : (vector<4xf32>) -> (f32)
+  %result5 = func.call @hip_reduce_lane4(%sum5) : (vector<4xf32>) -> (f32)
+  %result6 = func.call @hip_reduce_lane4(%sum6) : (vector<4xf32>) -> (f32)
+  %result7 = func.call @hip_reduce_lane4(%sum7) : (vector<4xf32>) -> (f32)
+  func.return %result0, %result1, %result2, %result3, %result4, %result5, %result6, %result7 : f32, f32, f32, f32, f32, f32, f32, f32
+}
+
+// (c0 + c1) + (c2 + c3), the lane partial order of the native-block cores.
+func.def inline @hip_reduce_lane4(%sum: vector<4xf32>) -> (f32) {
+  %v0 = vector.extract %sum[0] : vector<4xf32> -> f32
+  %v1 = vector.extract %sum[1] : vector<4xf32> -> f32
+  %v2 = vector.extract %sum[2] : vector<4xf32> -> f32
+  %v3 = vector.extract %sum[3] : vector<4xf32> -> f32
+  %s01 = scalar.addf %v0, %v1 : f32
+  %s23 = scalar.addf %v2, %v3 : f32
+  %result = scalar.addf %s01, %s23 : f32
+  func.return %result : f32
+}
+
 // Update one lane's four accumulator chains from one complete packed block.
 // within is four-aligned; stride is four times the number of lanes assigned to that block.
 // The caller proves every packet fits and guards the block before this helper reads it.

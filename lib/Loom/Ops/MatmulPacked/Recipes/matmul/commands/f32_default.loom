@@ -9,6 +9,24 @@
 // Codebooks are immutable command parameters. HIP owns activations, packed weights and the output allocation.
 // The selected device entry owns lane mapping, tail guards, arithmetic order and shared-memory barriers.
 // No kernel compiles here at runtime. The host computes launch values for the already compiled command plan.
+func.decl pure @hip_decoder_sign_codebook_columns(%format: index) -> (i1)
+func.decl pure @hip_decoder_grouped_scale_codebook(%format: index) -> (i1)
+func.decl pure @hip_native_row_tile_counts(%rows: index, %n: index, %eligible: i1) -> (index, index, index, index)
+kernel.decl @packed_matmul_rows2_f32_f16(%m: index, %n: index) launch(%half_storage: i1, %m: index, %format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index,
+    %packed_size: index, %table_size: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer)
+kernel.decl @packed_matmul_rows4_f32_f16(%m: index, %n: index) launch(%half_storage: i1, %m: index, %format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index,
+    %packed_size: index, %table_size: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer)
+kernel.decl @packed_matmul_rows8_f32_f16(%m: index, %n: index) launch(%half_storage: i1, %m: index, %format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index,
+    %packed_size: index, %table_size: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer)
 kernel.decl @packed_matmul_rows_f32_block_pair(%m: index, %n: index) launch(%half_storage: i1, %format: index, %n: index, %k: index, %block_elements: index, %block_bytes: index, %packed_size: index, %table_size: index, %large_block_lanes: index, %outer_unroll: index, %a: buffer, %b: view<[%packed_size]xi8>, %tables: view<[%table_size]xi8>, %y: buffer)
 func.decl pure @hip_matmul_f32_block_pair(%format: index, %n: index, %k: index) -> (i1, index, index)
 // F16 or F32 activations with explicit F16 operands and F32 results.
@@ -46,13 +64,25 @@ command.def public @packed_matmul_f32_default(%format: index, %n: index, %k: ind
   %defer_scale = scalar.constant false : i1
   %cutoff = func.call pure @hip_matmul_f32_wmma_min_rows(%format, %n) : (index, index) -> (index)
   %use_rows = index.cmp ult, %m, %cutoff : index
-  %row_m = scf.select %use_rows, %m, %zero : index
+  %active_rows = scf.select %use_rows, %m, %zero : index
   %prefill_m = scf.select %use_rows, %zero, %m : index
   // Paired output columns share activation loads and the staged codebook.
   // A target rule may ask for them only for a decoder whose codebook the row
   // kernel stages; any other decoder keeps the single-column kernels.
   %pair_rule = func.call pure @hip_matmul_f32_iq_pair(%format, %n, %k) : (index, index, index) -> (i1)
   %staged_codebook = func.call pure @hip_decoder_staged_codebook(%format) : (index) -> (i1)
+  %tiles_true = scalar.constant true : i1
+  %signs = func.call pure @hip_decoder_sign_codebook_columns(%format) : (index) -> (i1)
+  %grouped_scale = func.call pure @hip_decoder_grouped_scale_codebook(%format) : (index) -> (i1)
+  %staged_or_signs = scalar.ori %staged_codebook, %signs : i1
+  %codebook = scalar.ori %staged_or_signs, %grouped_scale : i1
+  %tile_format = scalar.xori %codebook, %tiles_true : i1
+  %row_m, %rows2_m, %rows4_m, %rows8_m = func.call pure @hip_native_row_tile_counts(%active_rows, %n, %tile_format) : (index, index, i1) -> (index, index, index, index)
+  scf.if %tile_format {
+    kernel.launch @packed_matmul_rows2_f32_f16[%rows2_m, %n](%half_storage, %rows2_m, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](i1, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+    kernel.launch @packed_matmul_rows4_f32_f16[%rows4_m, %n](%half_storage, %rows4_m, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](i1, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+    kernel.launch @packed_matmul_rows8_f32_f16[%rows8_m, %n](%half_storage, %rows8_m, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](i1, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+  }
   %paired_columns = scalar.andi %pair_rule, %staged_codebook : i1
   scf.if %paired_columns {
     kernel.launch @packed_matmul_rows_f32_iq_pair[%row_m, %n](%half_storage, %defer_scale, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](i1, i1, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)

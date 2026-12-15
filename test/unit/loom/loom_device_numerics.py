@@ -271,6 +271,9 @@ def prepare(args, work, references, processor, units):
 # reached.
 PRODUCTION_KERNELS = {
     "gfx1151 40": [
+        "packed_matmul_rows2_f32_f16",
+        "packed_matmul_rows4_f32_f16",
+        "packed_matmul_rows8_f32_f16",
         "packed_matmul_rows_f16",
         "packed_matmul_rows_f32_block_pair",
         "packed_matmul_rows_f32_f16",
@@ -285,6 +288,9 @@ PRODUCTION_KERNELS = {
         "packed_matmul_wmma_rows_f32_wide",
     ],
     "gfx1201 64": [
+        "packed_matmul_rows2_f32_f16",
+        "packed_matmul_rows4_f32_f16",
+        "packed_matmul_rows8_f32_f16",
         "packed_matmul_rows_f16",
         "packed_matmul_rows_f16_pair",
         "packed_matmul_rows_f32_f16",
