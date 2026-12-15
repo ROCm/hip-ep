@@ -6,10 +6,8 @@
 #=============================================================================
 # MLIR dialect/pass unit tests (GPU-free).
 #=============================================================================
-# Cover behavior that LIT cannot: here -hipsr-externalize-constants runs with an
-# injected in-memory FileSystem so the Phase 2 constants-file write (and the bytes it
-# emits) can be asserted, which hip-mlir-opt (no FileSystem) cannot exercise.
-# Plain main() (no GTest), matching the other MLIR-side unit tests.
+# Cover behavior that LIT cannot. Plain main() (no GTest), matching the other
+# MLIR-side unit tests.
 
 message(STATUS "Configuring MLIR dialect/pass unit tests")
 
@@ -57,35 +55,6 @@ add_test(NAME RuntimeLoweringContractsUnit
   COMMAND test-runtime-lowering-contracts
 )
 
-add_executable(test-hipsr-externalize-constants test_externalize_constants.cpp)
-
-target_compile_features(test-hipsr-externalize-constants PRIVATE cxx_std_17)
-
-target_include_directories(test-hipsr-externalize-constants PRIVATE
-  ${MLIR_INCLUDE_DIRS}
-  ${LLVM_INCLUDE_DIRS}
-  ${CMAKE_SOURCE_DIR}/morphizen/morphizen-foundation/include  # file_io.hpp
-)
-
-target_link_libraries(test-hipsr-externalize-constants PRIVATE
-  HipsrDialectTransforms
-  HipsrDialectIR
-  HipConstantsIO
-  MLIRIR
-  MLIRParser
-  MLIRPass
-  MLIRFuncDialect
-  MLIRSupport
-)
-
-add_test(NAME HipsrExternalizeConstantsUnit
-  COMMAND test-hipsr-externalize-constants
-)
-
-set_target_properties(test-hipsr-externalize-constants PROPERTIES
-  FOLDER "mlir/Test/Dialect/Hipsr"
-)
-
 #=============================================================================
 # ONNX-dtype -> MLIR-type mapping unit test (GPU-free).
 #=============================================================================
@@ -115,7 +84,7 @@ add_test(NAME MlirDtypeMappingUnit
 )
 
 set_target_properties(test-dtype-mapping PROPERTIES
-  FOLDER "mlir/Test/Dialect/Hipsr"
+  FOLDER "mlir/Test/Unit"
 )
 
 # GPU-free numeric reference for fused QDQ LpNormalization (L2 == RMS/sqrt(N)).
@@ -136,7 +105,7 @@ add_test(NAME QLpNormalizationRefUnit
 )
 
 set_target_properties(test-qlpnormalization-ref PROPERTIES
-  FOLDER "mlir/Test/Dialect/Hipsr"
+  FOLDER "mlir/Test/Unit"
 )
 
 # GPU-free tests for the rocMLIR autotune candidate selection. The selection
@@ -157,6 +126,23 @@ add_test(NAME AdaptiveBenchmarkUnit
 )
 
 set_target_properties(test-adaptive-benchmark PROPERTIES
+  FOLDER "mlir/Test/Compiler"
+)
+
+add_executable(test-hip-device-selection
+  test_hip_device_selection.cpp
+  ${CMAKE_SOURCE_DIR}/backend-mlir-compiler/custom-op-mlir/src/HipDeviceSelection.cpp
+)
+
+target_compile_features(test-hip-device-selection PRIVATE cxx_std_17)
+
+target_include_directories(test-hip-device-selection PRIVATE
+  ${CMAKE_SOURCE_DIR}/backend-mlir-compiler/custom-op-mlir/src
+)
+
+add_test(NAME HipDeviceSelectionUnit COMMAND test-hip-device-selection)
+
+set_target_properties(test-hip-device-selection PROPERTIES
   FOLDER "mlir/Test/Compiler"
 )
 
@@ -204,7 +190,7 @@ if(ENABLE_ROCMLIRTRITON)
         ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/lib")
     endif()
     set_target_properties(${_target} PROPERTIES
-      FOLDER "mlir/Test/Dialect/Hipsr"
+      FOLDER "mlir/Test/Unit"
     )
   endforeach()
 
@@ -240,7 +226,7 @@ if(ENABLE_ROCMLIRTRITON)
       ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/lib")
   endif()
   set_target_properties(test-rocmlir-provider-dumps PROPERTIES
-    FOLDER "mlir/Test/Dialect/Hipsr"
+    FOLDER "mlir/Test/Unit"
   )
 endif()
 
@@ -265,7 +251,7 @@ target_link_libraries(test-nearest-conv-tune PRIVATE HipSchemasLib LLVMSupport)
 add_test(NAME NearestConvTuneUnit COMMAND test-nearest-conv-tune)
 
 set_target_properties(test-nearest-conv-tune PROPERTIES
-  FOLDER "mlir/Test/Dialect/Hipsr"
+  FOLDER "mlir/Test/Unit"
 )
 
 # libhipep_backend (HIPDNN_EP_BUILD_GGML).

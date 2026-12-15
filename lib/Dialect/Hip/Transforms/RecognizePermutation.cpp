@@ -47,13 +47,12 @@ namespace mlir::hip {
 
 namespace {
 
-// The rank limit of the transpose kernel (kTransposeMaxRank).
-constexpr size_t kMaxTransposeRank = 8;
-
 // The group is followed element by element, so its tensors are bounded, and
 // so is the number of its ops.
 constexpr int64_t kMaxElements = int64_t(1) << 24;
 constexpr size_t kMaxOps = 256;
+// The highest rank the transpose kernel takes.
+constexpr size_t kMaxTransposeRank = 8;
 
 // An element no op of the group wrote: the part of a tensor.empty that an
 // insert_slice chain left unfilled.
@@ -539,11 +538,17 @@ bool rewriteGroup(IRRewriter &rewriter, const Group &group) {
   int64_t groupCopies = llvm::count_if(group.ops, copies);
   if (groupCopies == 0)
     return false;
+  // A permutation keeps the number of elements; checked on the types before
+  // the group is evaluated element by element.
+  auto rootType = cast<RankedTensorType>(group.root.getType());
+  auto sinkType =
+      dyn_cast<RankedTensorType>(group.ops.back()->getResult(0).getType());
+  if (rootType.getNumElements() <= 1 || !sinkType ||
+      !sinkType.hasStaticShape() ||
+      sinkType.getNumElements() != rootType.getNumElements())
+    return false;
   std::optional<IndexTensor> result = evaluateGroup(group);
   if (!result || llvm::is_contained(result->elements, kUndefined))
-    return false;
-  auto rootType = cast<RankedTensorType>(group.root.getType());
-  if (rootType.getNumElements() <= 1)
     return false;
   std::optional<Permutation> permutation =
       matchPermutation(*result, rootType.getNumElements());
@@ -555,8 +560,8 @@ bool rewriteGroup(IRRewriter &rewriter, const Group &group) {
   // reshapes gains nothing.
   if (transposes && groupCopies < 2)
     return false;
-  // The transpose kernel handles up to kMaxTransposeRank axes; a permutation
-  // of more factors stays the ops it is.
+  // Transposes of a low rank with reshapes between them can amount to one
+  // of more axes than the kernel has; the group, which runs, stays.
   if (transposes && permutation->perm.size() > kMaxTransposeRank)
     return false;
   Value context = getContext(group);
