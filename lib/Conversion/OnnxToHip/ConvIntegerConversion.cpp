@@ -28,13 +28,37 @@
 //         : (tensor<NxCxHxWxui8>, tensor<MxCxKxKxui8>, ...) ->
 //         tensor<NxMxH'xW'xi32>
 //
-//   After:
+//   After, when every dimension is static and the op is in the entry block
+//   of @main_graph (the rocMLIR pipeline lowers hip.quant_conv):
+//     hip.quant_conv of the 8-bit operands, plus one hip.quant_conv per
+//     zero point that is not the rebase offset. hip.quant_conv subtracts
+//     128 from a uint8 input itself, so the input and x_zero_point keep
+//     their type; uint8 weights and w_zero_point are rebased to int8 here.
+//     An omitted uint8 zero point is numeric 0, which rebases to -128, so it
+//     is materialized and still corrected.
+//     Constant operands are folded here rather than recomputed on every
+//     inference (see readConstantInts8): a constant uint8 weight is rebased
+//     to an int8 constant, a constant w_zero_point is rebased and broadcast to
+//     the weight's shape as a constant, and the terms built from a constant
+//     x_zero_point and a constant weight or w_zero_point are computed per
+//     output position, honouring padding, and added as one [1, M, ...] i32
+//     constant. A non-constant operand, or one past
+//     kMaxFoldedIntegerElements, keeps the runtime ops for that term.
+//
+//   After, for every case the quant path cannot take:
 //     %xf = hip.cast %x to f32
 //     %wf = hip.cast %w to f32
 //     %xd = hip.sub %xf, %xzp
 //     %wd = hip.sub %wf, reshape(%wzp, [M, 1, 1, 1])
 //     %acc = hip.conv %xd, %wd
 //     %y = hip.cast %acc to i32
+//   Those cases are anywhere outside @main_graph's entry block (an
+//   outlined Loop/Scan/If body) and a dynamic batch, because
+//   FuseRocMlirAnchorPass only outlines anchors in that entry block and an
+//   unoutlined hip.quant_conv has no lowering. They also include explicitly
+//   signed si8 operands, whose conversion to signless i8 rocMLIR cannot
+//   bufferize, an si32 result, zero extents, and windows that read only
+//   padding, which the TOSA lowering cannot crop.
 //
 //===----------------------------------------------------------------------===//
 
@@ -172,9 +196,482 @@ static mlir::Value subtractZeroPoint(mlir::PatternRewriter &rewriter,
       ->getResult(0);
 }
 
+/// hip.quant_conv weights are signless i8. uint8 is shifted by 128 into that
+/// range.
+static mlir::Value toSigned8(mlir::PatternRewriter &rewriter,
+                             mlir::Location loc, mlir::Value context,
+                             mlir::Value value) {
+  auto type = mlir::cast<mlir::RankedTensorType>(value.getType());
+  if (type.getElementType().isSignlessInteger(8))
+    return value;
+  if (!type.getElementType().isUnsignedInteger(8))
+    return {};
+  mlir::Value wide = castTo(rewriter, loc, context, value,
+                            rewriter.getI32Type(), /*onnxTo=*/6);
+  auto offsetType = mlir::RankedTensorType::get({}, rewriter.getI32Type());
+  mlir::Value offset = mlir::hip::ConstantOp::create(
+      rewriter, loc, offsetType,
+      mlir::DenseElementsAttr::get(offsetType,
+                                   rewriter.getI32IntegerAttr(128)));
+  mlir::Value shifted = subtractZeroPoint(rewriter, loc, context, wide, offset);
+  return castTo(rewriter, loc, context, shifted, rewriter.getI8Type(),
+                /*onnxTo=*/3);
+}
+
+static mlir::Value broadcastTo(mlir::PatternRewriter &rewriter,
+                               mlir::Location loc, mlir::Value context,
+                               mlir::Value value,
+                               mlir::RankedTensorType dstType) {
+  if (value.getType() == dstType)
+    return value;
+  auto shapeType =
+      mlir::RankedTensorType::get({dstType.getRank()}, rewriter.getI64Type());
+  mlir::Value shape = mlir::arith::ConstantOp::create(
+      rewriter, loc, shapeType,
+      mlir::DenseElementsAttr::get(shapeType, dstType.getShape()));
+  mlir::Value init = createEmptyTensor(rewriter, loc, dstType, value);
+  return mlir::hip::ExpandOp::create(rewriter, loc, context, value, shape, init)
+      ->getResult(0);
+}
+
+/// An omitted uint8 zero point is 0. After the operand is rebased by -128
+/// that 0 is -128, so the correction convolution is required. A signed
+/// operand's omitted zero point is already 0 in the type hip.quant_conv uses.
+static mlir::Value
+materializeOmittedUnsignedZeroPoint(mlir::PatternRewriter &rewriter,
+                                    mlir::Location loc, mlir::Value data,
+                                    mlir::Value zp) {
+  if (zp)
+    return zp;
+  auto elem =
+      mlir::cast<mlir::RankedTensorType>(data.getType()).getElementType();
+  if (!elem.isUnsignedInteger(8))
+    return {};
+  auto zpType = mlir::RankedTensorType::get({}, elem);
+  return mlir::hip::ConstantOp::create(
+      rewriter, loc, zpType,
+      mlir::DenseElementsAttr::get(zpType, rewriter.getIntegerAttr(elem, 0)));
+}
+
+/// The TOSA lowering of hip.quant_conv absorbs ONNX's floored output size by
+/// first shrinking the trailing pad, then cropping trailing input elements no
+/// window reads. It rejects a crop that would remove the whole input, which
+/// happens when every window lands in padding.
+static bool windowReadsInput(mlir::RankedTensorType inputType,
+                             llvm::ArrayRef<int64_t> kernelShape,
+                             llvm::ArrayRef<int64_t> strides,
+                             llvm::ArrayRef<int64_t> dilations,
+                             llvm::ArrayRef<int64_t> pads) {
+  const int64_t spatialDims = inputType.getRank() - 2;
+  for (int64_t dim : llvm::seq<int64_t>(spatialDims)) {
+    const int64_t inputSize = inputType.getDimSize(2 + dim);
+    const int64_t after = pads[spatialDims + dim];
+    const int64_t span = inputSize - 1 + pads[dim] + after -
+                         (kernelShape[dim] - 1) * dilations[dim];
+    const int64_t remainder = span % strides[dim];
+    if (remainder - std::min(after, remainder) >= inputSize)
+      return false;
+  }
+  return true;
+}
+
+/// Values of a constant weight zero point \p zp, rebased by \p offset, laid
+/// out like the weight (row-major over \p weightShape). A scalar fills the
+/// weight, a length-M vector fills each output channel, and a zero point of
+/// the weight's rank broadcasts over its size-1 dimensions. Returns nullopt
+/// for any other shape.
+static std::optional<llvm::SmallVector<int16_t>>
+broadcastWeightZeroPoint(llvm::ArrayRef<int16_t> zp,
+                         mlir::RankedTensorType zpType,
+                         llvm::ArrayRef<int64_t> weightShape, int64_t offset) {
+  // A broadcast past the folding limit is never used, so do not allocate it.
+  int64_t total = 1;
+  for (int64_t dim : weightShape) {
+    if (dim > 0 && total > kMaxFoldedIntegerElements / dim)
+      return std::nullopt;
+    total *= dim;
+  }
+  llvm::SmallVector<int16_t> out(total);
+  if (zp.size() == 1) {
+    std::fill(out.begin(), out.end(), static_cast<int16_t>(zp[0] - offset));
+    return out;
+  }
+  if (zpType.getRank() == 1 && zpType.getDimSize(0) == weightShape[0]) {
+    const int64_t inner = total / weightShape[0];
+    for (int64_t m : llvm::seq<int64_t>(weightShape[0]))
+      std::fill_n(out.begin() + m * inner, inner,
+                  static_cast<int16_t>(zp[m] - offset));
+    return out;
+  }
+  if (zpType.getRank() != static_cast<int64_t>(weightShape.size()))
+    return std::nullopt;
+  const int64_t rank = zpType.getRank();
+  llvm::SmallVector<int64_t> zpStride(rank, 0);
+  int64_t stride = 1;
+  for (int64_t axis = rank - 1; axis >= 0; --axis) {
+    const int64_t zpDim = zpType.getDimSize(axis);
+    if (zpDim != 1 && zpDim != weightShape[axis])
+      return std::nullopt;
+    zpStride[axis] = zpDim == 1 ? 0 : stride;
+    stride *= zpDim;
+  }
+  llvm::SmallVector<int64_t> index(rank, 0);
+  for (int64_t linear : llvm::seq<int64_t>(total)) {
+    int64_t zpLinear = 0;
+    for (int64_t axis : llvm::seq<int64_t>(rank))
+      zpLinear += index[axis] * zpStride[axis];
+    out[linear] = static_cast<int16_t>(zp[zpLinear] - offset);
+    for (int64_t axis = rank - 1; axis >= 0; --axis) {
+      if (++index[axis] < weightShape[axis])
+        break;
+      index[axis] = 0;
+    }
+  }
+  return out;
+}
+
+/// One image of hip.quant_conv(input, weight) where \p inputValue fills the
+/// input everywhere (already rebased, as hip.quant_conv applies the uint8
+/// offset itself). The input is zero padded, so a window sees only the taps
+/// that land inside it: the term depends on the output position near an edge.
+/// \p weight is [M, C/group, Kh, Kw]; the result is [M, Ho, Wo] in the order
+/// of the conv result. The int32 sum is exact in int64 and wraps on the cast.
+static llvm::SmallVector<int32_t> constantInputConv(
+    int64_t inputValue, llvm::ArrayRef<int16_t> weight,
+    llvm::ArrayRef<int64_t> weightShape, llvm::ArrayRef<int64_t> resultShape,
+    int64_t inH, int64_t inW, llvm::ArrayRef<int64_t> strides,
+    llvm::ArrayRef<int64_t> dilations, llvm::ArrayRef<int64_t> pads) {
+  const int64_t outChannels = weightShape[0];
+  const int64_t groupChannels = weightShape[1];
+  const int64_t kh = weightShape[2];
+  const int64_t kw = weightShape[3];
+  const int64_t outH = resultShape[2];
+  const int64_t outW = resultShape[3];
+  // The input is uniform across channels, so the taps of every channel of
+  // the group fold into one sum per output channel and kernel position.
+  llvm::SmallVector<int64_t> tapSum(outChannels * kh * kw, 0);
+  for (int64_t m : llvm::seq<int64_t>(outChannels))
+    for (int64_t c : llvm::seq<int64_t>(groupChannels))
+      for (int64_t tap : llvm::seq<int64_t>(kh * kw))
+        tapSum[m * kh * kw + tap] +=
+            weight[(m * groupChannels + c) * kh * kw + tap];
+  llvm::SmallVector<int32_t> out(outChannels * outH * outW);
+  for (int64_t m : llvm::seq<int64_t>(outChannels)) {
+    for (int64_t oh : llvm::seq<int64_t>(outH)) {
+      for (int64_t ow : llvm::seq<int64_t>(outW)) {
+        int64_t sum = 0;
+        for (int64_t i : llvm::seq<int64_t>(kh)) {
+          const int64_t ih = oh * strides[0] - pads[0] + i * dilations[0];
+          if (ih < 0 || ih >= inH)
+            continue;
+          for (int64_t j : llvm::seq<int64_t>(kw)) {
+            const int64_t iw = ow * strides[1] - pads[1] + j * dilations[1];
+            if (iw < 0 || iw >= inW)
+              continue;
+            sum += tapSum[(m * kh + i) * kw + j];
+          }
+        }
+        out[(m * outH + oh) * outW + ow] =
+            static_cast<int32_t>(static_cast<uint32_t>(inputValue * sum));
+      }
+    }
+  }
+  return out;
+}
+
+/// Static ConvInteger as int8 hip.quant_conv. Returns failure when the conv
+/// cannot be formed, and the caller keeps the cast/sub/hip.conv lowering.
+static mlir::LogicalResult tryLowerQuantConv(
+    mlir::PatternRewriter &rewriter, mlir::Operation *op, mlir::Value context,
+    mlir::Location loc, mlir::RankedTensorType inputType,
+    mlir::RankedTensorType weightType, mlir::RankedTensorType resultType,
+    bool is1D, llvm::ArrayRef<int64_t> kernelShapeIn,
+    llvm::ArrayRef<int64_t> stridesIn, llvm::ArrayRef<int64_t> dilationsIn,
+    llvm::ArrayRef<int64_t> padsIn, int64_t group) {
+  if (!inMainGraphEntry(op) || inputType.isDynamicDim(0))
+    return mlir::failure();
+  // A zero extent, such as an empty batch, gives zero-sized tensors that the
+  // TOSA lowering of hip.quant_conv cannot represent. The cast/sub/hip.conv
+  // path has nothing to launch for an empty result and handles it.
+  for (mlir::RankedTensorType type : {inputType, weightType, resultType}) {
+    if (llvm::is_contained(type.getShape(), 0))
+      return mlir::failure();
+  }
+  // hip.quant_conv verifies a signless i32 accumulator. An explicitly signed
+  // si32 result is the same bits, and the cast/sub/hip.conv path already
+  // casts back to that type.
+  if (!resultType.getElementType().isSignlessInteger(32))
+    return mlir::failure();
+  // Retyping si8 to signless i8 needs a tensor.bitcast, which rocMLIR leaves
+  // outside the kernel and One-Shot Bufferize cannot handle. The zero points
+  // share their operand's type.
+  if (inputType.getElementType().isSignedInteger(8) ||
+      weightType.getElementType().isSignedInteger(8))
+    return mlir::failure();
+  for (int64_t pad : padsIn) {
+    if (pad < 0)
+      return mlir::failure();
+  }
+  if (!windowReadsInput(inputType, kernelShapeIn, stridesIn, dilationsIn,
+                        padsIn))
+    return mlir::failure();
+
+  llvm::SmallVector<int64_t> kernelShape(kernelShapeIn);
+  llvm::SmallVector<int64_t> strides(stridesIn);
+  llvm::SmallVector<int64_t> dilations(dilationsIn);
+  llvm::SmallVector<int64_t> pads(padsIn);
+  mlir::Value input = op->getOperand(0);
+  mlir::Value weight = op->getOperand(1);
+  mlir::Value xZp = realOperand(op, 2);
+  mlir::Value wZp = realOperand(op, 3);
+  // The 1D path below rewrites wZp through an expand_shape, which hides the
+  // constant. Constant folding reads the operand as the model gave it.
+  mlir::Value wZpOrig = wZp;
+  const llvm::SmallVector<int64_t> origWeightShape(weightType.getShape());
+  const bool weightUnsigned = weightType.getElementType().isUnsignedInteger(8);
+  const bool inputUnsigned = inputType.getElementType().isUnsignedInteger(8);
+  // A constant weight is read before the 1D path wraps it in an expand_shape,
+  // and only when something consumes the values: an unsigned weight is
+  // rebased into a constant, and a nonzero x_zero_point (an omitted uint8 one
+  // is -128 once rebased) folds its correction from them. A signed weight
+  // with a zero-rebased x_zero_point needs neither, so it is not scanned.
+  const bool xZpNeedsTerm = xZp ? (xZp.getDefiningOp<mlir::hip::ConstantOp>() &&
+                                   !rebasedZeroPointIsZero(xZp))
+                                : inputUnsigned;
+  std::optional<llvm::SmallVector<int16_t>> weightVals;
+  if (weightUnsigned || xZpNeedsTerm)
+    weightVals = readConstantInts8(weight);
+
+  if (is1D) {
+    kernelShape.insert(kernelShape.begin(), 1);
+    strides.insert(strides.begin(), 1);
+    dilations.insert(dilations.begin(), 1);
+    pads = {0, pads[0], 0, pads[1]};
+
+    auto expand = [&](mlir::Value value) -> mlir::Value {
+      auto srcType = mlir::cast<mlir::RankedTensorType>(value.getType());
+      llvm::SmallVector<int64_t> shape(srcType.getShape());
+      shape.insert(shape.end() - 1, 1);
+      auto rank4 = mlir::RankedTensorType::get(shape, srcType.getElementType());
+      llvm::SmallVector<mlir::ReassociationIndices> reassoc = {
+          {0}, {1}, {2, 3}};
+      return mlir::tensor::ExpandShapeOp::create(rewriter, loc, rank4, value,
+                                                 reassoc)
+          .getResult();
+    };
+    input = expand(input);
+    weight = expand(weight);
+    // A full-rank weight zero point, such as [M, 1, 1] over [M, C, K], has
+    // to gain the same inserted 1. Left at rank 3, alignZeroPoint sees a
+    // rank mismatch with the rank-4 weight and reshapes it to a scalar.
+    // A constant at its rebase offset is left as it is: the expand_shape
+    // would hide the constant from the zero check below, which drops it and
+    // saves a full correction convolution. It must not be cleared here, or an
+    // unsigned weight would see an omitted zero point and get a 0 where the
+    // model gave 128.
+    if (wZp && !rebasedZeroPointIsZero(wZp)) {
+      auto zpType = mlir::dyn_cast<mlir::RankedTensorType>(wZp.getType());
+      if (zpType && zpType.getRank() == 3)
+        wZp = expand(wZp);
+    }
+    inputType = mlir::cast<mlir::RankedTensorType>(input.getType());
+    weightType = mlir::cast<mlir::RankedTensorType>(weight.getType());
+    llvm::SmallVector<int64_t> outShape(resultType.getShape());
+    outShape.insert(outShape.end() - 1, 1);
+    resultType =
+        mlir::RankedTensorType::get(outShape, resultType.getElementType());
+  }
+
+  xZp = materializeOmittedUnsignedZeroPoint(rewriter, loc, input, xZp);
+  wZp = materializeOmittedUnsignedZeroPoint(rewriter, loc, weight, wZp);
+  if (xZp && rebasedZeroPointIsZero(xZp))
+    xZp = {};
+  if (wZp && rebasedZeroPointIsZero(wZp))
+    wZp = {};
+  // An omitted uint8 w_zero_point was just materialized as a constant, and an
+  // explicit one is read from the operand as the model gave it.
+  if (!wZp)
+    wZpOrig = {};
+  else if (!wZpOrig)
+    wZpOrig = wZp;
+
+  // Rebased 8-bit values of the constant operands, when every one is readable.
+  // The rebase subtracts 128 from a uint8 value, as hip.quant_conv does for
+  // its input and as toSigned8 does for the weight and its zero point.
+  const int64_t inputOffset = inputUnsigned ? 128 : 0;
+  const int64_t weightOffset = weightUnsigned ? 128 : 0;
+  std::optional<int64_t> xZpRebased;
+  if (xZp) {
+    if (auto vals = readConstantInts8(xZp); vals && vals->size() == 1)
+      xZpRebased = (*vals)[0] - inputOffset;
+  }
+  std::optional<llvm::SmallVector<int16_t>> wZpRebased;
+  if (wZpOrig) {
+    if (auto vals = readConstantInts8(wZpOrig)) {
+      wZpRebased = broadcastWeightZeroPoint(
+          *vals, mlir::cast<mlir::RankedTensorType>(wZpOrig.getType()),
+          origWeightShape, weightOffset);
+    }
+  }
+  if (weightVals) {
+    for (int16_t &value : *weightVals)
+      value = static_cast<int16_t>(value - weightOffset);
+  }
+  // The weight and its zero point, rebased and broadcast, are materialized
+  // once here instead of on every inference. A weight too large to
+  // duplicate keeps the runtime rebase.
+  llvm::SmallVector<int64_t> weight4Shape(origWeightShape);
+  if (is1D)
+    weight4Shape.insert(weight4Shape.end() - 1, 1);
+  const auto weight4Type =
+      mlir::RankedTensorType::get(weight4Shape, rewriter.getI8Type());
+  const bool canFold =
+      weight4Type.getNumElements() <= kMaxFoldedIntegerElements;
+  if (weightVals && weightUnsigned && canFold) {
+    weight =
+        createIntConstant<int16_t>(rewriter, loc, weight4Type, *weightVals);
+  } else {
+    weight = toSigned8(rewriter, loc, context, weight);
+    if (!weight)
+      return mlir::failure();
+  }
+  weightType = mlir::cast<mlir::RankedTensorType>(weight.getType());
+  // x_zero_point is one value for every image, so the terms built from it
+  // alone are the same for each image. They are computed for a single image
+  // and the add/sub broadcasts them over the batch, which avoids a zero-point
+  // buffer and a correction convolution per image.
+  auto oneImage = [](mlir::RankedTensorType type) {
+    llvm::SmallVector<int64_t> shape(type.getShape());
+    shape[0] = 1;
+    return mlir::RankedTensorType::get(shape, type.getElementType());
+  };
+  const mlir::RankedTensorType xZpInputType = oneImage(inputType);
+  const mlir::RankedTensorType xZpResultType = oneImage(resultType);
+  // hip.quant_conv rebases a uint8 input by 128 itself. A uint8 x_zero_point
+  // broadcast to the input shape gets the same rebase in its correction
+  // convolution, so neither needs a cast here. The broadcast is built only
+  // for a term that cannot be folded into a constant.
+  mlir::Value xZpTensor;
+  auto buildXZpTensor = [&]() {
+    if (!xZpTensor) {
+      xZpTensor =
+          alignZeroPoint(rewriter, loc, xZp, inputType, /*perChannel=*/false);
+      xZpTensor = broadcastTo(rewriter, loc, context, xZpTensor, xZpInputType);
+    }
+    return xZpTensor;
+  };
+  if (wZp) {
+    if (wZpRebased && canFold) {
+      wZp = createIntConstant<int16_t>(rewriter, loc, weight4Type, *wZpRebased);
+    } else {
+      wZp = toSigned8(rewriter, loc, context, wZp);
+      if (!wZp)
+        return mlir::failure();
+      wZp = alignZeroPoint(rewriter, loc, wZp, weightType, /*perChannel=*/true);
+      wZp = broadcastTo(rewriter, loc, context, wZp, weightType);
+    }
+  }
+
+  auto quant = [&](mlir::Value lhs, mlir::Value rhs,
+                   mlir::RankedTensorType type) {
+    mlir::Value init = createEmptyTensor(rewriter, loc, type, lhs);
+    return mlir::hip::QuantConvOp::create(rewriter, loc, mlir::TypeRange{type},
+                                          context, lhs, rhs, init,
+                                          rewriter.getI64ArrayAttr(kernelShape),
+                                          rewriter.getI64ArrayAttr(strides),
+                                          rewriter.getI64ArrayAttr(pads),
+                                          rewriter.getI64ArrayAttr(dilations),
+                                          rewriter.getI64IntegerAttr(group))
+        .getResult(0);
+  };
+  auto combine = [&](bool add, mlir::Value lhs, mlir::Value rhs) {
+    mlir::Value init = createEmptyTensor(rewriter, loc, resultType, lhs);
+    if (add)
+      return mlir::hip::AddOp::create(rewriter, loc, context, lhs, rhs, init)
+          ->getResult(0);
+    return mlir::hip::SubOp::create(rewriter, loc, context, lhs, rhs, init)
+        ->getResult(0);
+  };
+
+  // The terms built from x_zero_point alone do not depend on the input. With a
+  // constant x_zero_point and a constant weight (or weight zero point) they
+  // are computed here, per output position because zero padding changes the
+  // window near an edge, and summed into one constant. Otherwise each stays a
+  // correction convolution at runtime.
+  const llvm::ArrayRef<int64_t> resultShape = resultType.getShape();
+  const int64_t imageSize = resultShape[1] * resultShape[2] * resultShape[3];
+  // The folded constant holds one image of the result, and each of its
+  // elements sums kh*kw taps. Both are bounded like the weight is, so the
+  // compiler's scratch and work stay limited; above the limit the terms stay
+  // runtime corrections. The correction buffer is allocated on first use.
+  const bool canFoldCorrection =
+      canFold && imageSize <= kMaxFoldedIntegerElements &&
+      (weight4Shape[2] * weight4Shape[3] == 0 ||
+       imageSize <=
+           kMaxFoldedIntegerElements / (weight4Shape[2] * weight4Shape[3]));
+  llvm::SmallVector<int32_t> foldedCorrection;
+  auto foldConstantTerm = [&](llvm::ArrayRef<int16_t> weightData, bool add) {
+    if (foldedCorrection.empty())
+      foldedCorrection.assign(imageSize, 0);
+    llvm::SmallVector<int32_t> term =
+        constantInputConv(*xZpRebased, weightData, weight4Shape, resultShape,
+                          inputType.getDimSize(2), inputType.getDimSize(3),
+                          strides, dilations, pads);
+    for (int64_t i : llvm::seq<int64_t>(imageSize))
+      foldedCorrection[i] =
+          static_cast<int32_t>(static_cast<uint32_t>(foldedCorrection[i]) +
+                               (add ? static_cast<uint32_t>(term[i])
+                                    : 0u - static_cast<uint32_t>(term[i])));
+  };
+
+  mlir::Value acc = quant(input, weight, resultType);
+  if (wZp)
+    acc = combine(/*add=*/false, acc, quant(input, wZp, resultType));
+  if (xZp) {
+    if (xZpRebased && weightVals && canFoldCorrection) {
+      foldConstantTerm(*weightVals, /*add=*/false);
+    } else {
+      acc = combine(/*add=*/false, acc,
+                    quant(buildXZpTensor(), weight, xZpResultType));
+    }
+  }
+  if (xZp && wZp) {
+    if (xZpRebased && wZpRebased && canFoldCorrection) {
+      foldConstantTerm(*wZpRebased, /*add=*/true);
+    } else {
+      acc = combine(/*add=*/true, acc,
+                    quant(buildXZpTensor(), wZp, xZpResultType));
+    }
+  }
+  if (llvm::any_of(foldedCorrection, [](int32_t v) { return v != 0; })) {
+    // Only reached when a term folded, so canFoldCorrection held.
+    llvm::SmallVector<int64_t> shape(resultShape);
+    shape[0] = 1;
+    auto correctionType =
+        mlir::RankedTensorType::get(shape, rewriter.getI32Type());
+    mlir::Value correction = createIntConstant<int32_t>(
+        rewriter, loc, correctionType, foldedCorrection);
+    acc = combine(/*add=*/true, acc, correction);
+  }
+
+  if (is1D) {
+    llvm::SmallVector<int64_t> collapsed(
+        mlir::cast<mlir::RankedTensorType>(op->getResult(0).getType())
+            .getShape());
+    auto collapsedType =
+        mlir::RankedTensorType::get(collapsed, resultType.getElementType());
+    llvm::SmallVector<mlir::ReassociationIndices> reassoc = {{0}, {1}, {2, 3}};
+    acc = mlir::tensor::CollapseShapeOp::create(rewriter, loc, collapsedType,
+                                                acc, reassoc)
+              .getResult();
+  }
+  rewriter.replaceOp(op, acc);
+  return mlir::success();
+}
+
 /// onnx.ConvInteger -> hip.cast / hip.sub / hip.conv / hip.cast.
 struct ConvIntegerToHip : public mlir::RewritePattern {
-  ConvIntegerToHip(mlir::MLIRContext *ctx)
+  explicit ConvIntegerToHip(mlir::MLIRContext *ctx)
       : RewritePattern("onnx.ConvInteger", /*benefit=*/1, ctx) {}
 
   mlir::LogicalResult
@@ -359,6 +856,11 @@ ConvIntegerToHip::matchAndRewrite(mlir::Operation *op,
     return mlir::failure();
   mlir::Value context = *ctxOrFailure;
   mlir::Location loc = op->getLoc();
+
+  if (mlir::succeeded(tryLowerQuantConv(
+          rewriter, op, context, loc, inputType, weightType, resultType, is1D,
+          kernelShape, strides, dilations, pads, group)))
+    return mlir::success();
 
   // ONNX FLOAT is datatype 1 and INT32 is 6. The cast kernel is selected
   // from the buffer types, not from this attribute.

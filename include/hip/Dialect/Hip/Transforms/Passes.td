@@ -245,8 +245,9 @@ def RocMlirPreFusionPass
     pointwise readers are grouped into hip.rocmlir_elementwise modules. The
     patterns:
 
-    - A hip.gather of one constant in-range index on static floating-point
-      data becomes a tensor.extract_slice of the gathered axis, plus a
+    - A hip.gather of one constant in-range index, or of a 1-D constant of
+      consecutive in-range indices, on static floating-point data becomes a
+      tensor.extract_slice of the gathered axis, plus a
       tensor.collapse_shape that drops the axis for a scalar index, when its
       result has one reader that will likely run in a rocMLIR kernel: an
       anchor, a module next to an anchor, a module that the anchor pass makes
@@ -463,11 +464,24 @@ def DecomposeConvTransposePass
     convolution each, with the bias, and one strided `tensor.insert_slice`
     each, which bufferizes to a `memref.subview` plus a copy.
 
+    A rank-4 grouped transposed convolution becomes grouped residue
+    convolutions with the same `group` (depthwise ones when the group is the
+    channel count); the stacked filter keeps a group's residues together and
+    its result is viewed as [N, G, S0, S1, M/G, Ht0, Ht1].
+
     Rank-4 inputs must be statically shaped. A rank-3 input is expanded to
     rank 4 with a unit height so dynamic batch and width stay legal; the
     filter and residue geometry stay static. Grouped, dilated, and
     `stride > kernel` cases, and filters that are not readable at compile
     time, are left for the MIOpen path.
+
+    Before any of that, a transposed convolution that only copies becomes a
+    nearest `hip.resize` (asymmetric, floor): rank 4, static shapes, one
+    group per channel, `stride == kernel`, no padding, output padding,
+    dilation or bias, and a readable filter whose every tap is 1. Each input
+    element then fills a `kernel`-sized block of the output. An output beyond
+    the resize kernel's limits (an extent above 2^24, more than INT32_MAX rows
+    of N * C * H) stays a transposed convolution.
   }];
   let dependentDialects = [
     "mlir::arith::ArithDialect",
@@ -517,7 +531,7 @@ def FoldSliceStackTransposePass
 
 def FoldLayerNormPass
     : Pass<"hip-fold-layer-norm", "mlir::func::FuncOp"> {
-  let summary = "Fold primitive last-axis LayerNorm chains and residual adds into one norm op";
+  let summary = "Fold primitive single-axis LayerNorm chains and residual adds into one norm op";
   let description = [{
     A LayerNorm written as primitive HIP ops (ReduceMean, Sub, a square,
     ReduceMean, an epsilon Add, Sqrt or a reciprocal square root, and an
@@ -529,8 +543,16 @@ def FoldLayerNormPass
     A same-shape hip.add that produces the norm input (a residual) folds with
     it into hip.skip_layer_norm, which also writes the sum for later users.
 
-    Only f16 and f32 chains with a static last dimension and a scalar constant
-    epsilon fold; an intermediate with other users stays for them. It runs
+    A chain over one axis in front of the last one (LayerNorm2d over the
+    channels of an NCHW tensor) is replaced by hip.transpose, hip.layer_norm
+    over the last axis and the inverse hip.transpose; its scale and bias must
+    hold their values on the normalized axis, such as [C, 1, 1], and are read
+    as vectors through tensor.collapse_shape. This form is matched without
+    the rank>4 packs. On the rocMLIR path a neighbouring anchor kernel takes
+    the transpose as a view.
+
+    Only f16 and f32 chains with a static normalized dimension and a scalar
+    constant epsilon fold; an intermediate with other users stays for them. It runs
     in the shared ONNX->HIP head right after hip-fold-batchnorm, so any
     frontend that emits these HIP ops gets the fold, and on the rocMLIR path
     it runs before the fusion outlines the chain into elementwise kernels or
@@ -963,6 +985,37 @@ def FoldConstantExtractsPass
   ];
 }
 
+def FoldExtractSlicesPass
+    : Pass<"hip-fold-extract-slices", "mlir::func::FuncOp"> {
+  let summary = "Resolve `tensor.extract_slice` through the "
+                "`tensor.insert_slice` chain it reads";
+  let description = [{
+    Resolves a `tensor.extract_slice` through a chain of `tensor.insert_slice`
+    ops to the value it reads. A slice that lies inside what one
+    `insert_slice` wrote is read from the inserted value; a slice that
+    `insert_slice` did not touch is read from the tensor it wrote into. The
+    slice is replaced by the value the walk ends in when it reads all of it,
+    and by a slice of that value otherwise. The producers this leaves without
+    a reader are erased.
+
+    The canonical case is an ONNX `Slice` or `Split` that reads back an
+    operand of a `Concat`: the upstream folder resolves a slice only against
+    the `insert_slice` that produced its source, the last operand, so a read
+    of any other operand copies every operand into the concatenation first.
+
+    Only static, unit-stride, rank-preserving slices are resolved. A slice
+    that reads from more than one inserted value, an empty slice, and a
+    function without a resolvable slice are left unchanged.
+
+    Pipeline placement: in the shared ONNX-to-HIP head, after
+    `--convert-onnx-to-hip`, so that the fusion passes of both flows see the
+    reader next to the value it reads. Idempotent.
+  }];
+  let dependentDialects = [
+    "mlir::tensor::TensorDialect"
+  ];
+}
+
 def InferShapesPass : Pass<"hip-infer-shapes", "mlir::ModuleOp"> {
   let summary = "Refine dynamic dims in HIP DPS op result types via "
                 "`ReifyRankedShapedTypeOpInterface`";
@@ -1222,6 +1275,167 @@ def SplitDuplicateDpsInitsPass
     "mlir::bufferization::BufferizationDialect",
     "mlir::tensor::TensorDialect"
   ];
+}
+
+def MergeSiblingMatmulsPass
+    : Pass<"hip-merge-sibling-matmuls", "mlir::func::FuncOp"> {
+  let summary = "Merge hip.matmul/hip.gemm/hip.matmul_nbits/hip.conv ops that apply constant weights to one activation";
+  let description = [{
+    Matmuls (or gemms) in one block that read the same context and activation
+    and have rank-2 constant weights with the same K, element type and transB
+    are replaced by one op over the weights concatenated along N (the rows of
+    a transposed weight are appended). A gemm needs alpha = beta = 1 and a
+    constant bias of shape [N], which is concatenated the same way. A
+    matmul_nbits needs constant packed weights and scales, no zero points,
+    g_idx or bias, and equal attributes other than N; its packed bytes and
+    scales are appended and N becomes the sum. An ungrouped conv with a
+    constant filter [N, C, ...], equal kernel shape, strides, pads and
+    dilations, and a constant bias [N] on every member or none, merges along
+    its output channels. Each original result becomes a `tensor.extract_slice`
+    of the merged result (a channel slice for a conv). The merged
+    constants are new inline `hip.constant`s built at compile time, so every
+    weight and bias must be readable (inline or file-backed carriers;
+    memory-address carriers are not read). The original constants are left
+    for their other users.
+
+    The pointwise ops that follow every member of a group in the same way (a
+    Relu after each conv, for example) are applied once to the merged result
+    before the slices, where the kernel of the wide op takes them as its
+    epilogue. Only the leading ops that all members share move, and each must
+    map one tensor operand element by element, take only inline scalar
+    constants besides it, keep the type, lower inside a kernel (a
+    floating-point mod does not), and be the only reader of the op before it.
+    An op is also cloned before the first member, so any other operand it
+    keeps (a context, say) must be defined before that member; otherwise the
+    op and those after it stay. A float matmul or gemm whose merged N is at
+    most 64 with a reduction at least 16 times as deep relies on split-K, which
+    keeps only linear epilogue ops and f32 or f16 results, so only the leading
+    ops of that kind move. Any other op stays on its member's slice.
+
+    The slices are strided views, so by default (require-kernel-readers) a
+    sibling joins only in the entry block of `main_graph`, and only when its
+    one reader path reaches an anchor (conv, matmul, gemm) through fusable
+    views and pointwise ops. Each pointwise op lowers inside a kernel, takes the
+    slice as an input and may take other static tensors (a bias, say) that
+    become prologue inputs, as long as the prologue's full-size loads, repeated
+    on each reload of the anchor operand, fit the anchor fusion's budget. The
+    budget is applied per prologue module: a broadcast or a slice on the path
+    ends one module and starts the next, and an expand to a run-time shape is
+    not absorbed. A pointwise op with a second tensor input must start from a
+    tensor.empty, and every tensor on the path must be one a kernel can carry
+    (integers up to 32 bits, f16, bf16 and f32).
+    The anchor must read the slice as data (a filter, bias or gemm C does not
+    count) and have only static operands. The rocMLIR anchor
+    fusion then reads the slice in place. Any other reader, a graph output
+    included, would copy it.
+
+    Ops with a transposed A, dynamic K or N, non-constant weights, or siblings
+    in another block are left unchanged.
+  }];
+  let options = [
+    Option<"minSiblings", "min-siblings", "int64_t", "2",
+           "Smallest number of sibling matmuls to merge">,
+    Option<"requireKernelReaders", "require-kernel-readers", "bool", "true",
+           "Merge only siblings whose one reader is an anchor, through "
+           "fusable views and pointwise ops">
+  ];
+  let dependentDialects = ["mlir::tensor::TensorDialect"];
+}
+
+def FoldSpaceToDepthIntoConvPass
+    : Pass<"hip-fold-space-to-depth-into-conv", "mlir::func::FuncOp"> {
+  let summary = "Fold a space-to-depth in front of a hip.conv into its filter";
+  let description = [{
+    A space-to-depth of block r in front of a convolution, written as strided
+    slices and a concatenation (a YOLOv5 Focus layer) or as reshape /
+    transpose / reshape (an ONNX SpaceToDepth), becomes a convolution of the
+    original tensor with kernel r*k, stride r*s and pads r*p. Channel c' of
+    the convolution input must be x[:, c, r*u + dy, r*v + dx] for one channel
+    c of x and an offset (dy, dx) < r, with x's spatial extents exactly r
+    times the input's; the filter weight w[o, c', i, j] moves to
+    [o, c, r*i + dy, r*j + dx] (weights of two input channels that read the
+    same phase add up). Every phase of every channel of x must be read, so
+    that the multiply-adds stay the same (a missing phase would be a block of
+    zero taps), and the moves in between must have no other reader, so that
+    the copy that rearranges x goes away.
+
+    Which element of x each input element is follows from applying the
+    static slices, insert_slices, reshapes, transposes and concatenations in
+    between to a tensor of element numbers at compile time; x has at most
+    2^24 elements. Ungrouped, undilated 2-D convolutions with a readable
+    constant filter (inline or file-backed carriers) only.
+  }];
+  let dependentDialects = [
+    "mlir::hip::HipDialect",
+    "mlir::tensor::TensorDialect"
+  ];
+}
+
+def FoldPointwiseConvPairPass
+    : Pass<"hip-fold-pointwise-conv-pair", "mlir::func::FuncOp"> {
+  let summary = "Merge a 1x1 hip.conv into the hip.conv it reads or feeds";
+  let description = [{
+    Two convolutions with nothing between them, one of them 1x1 with stride
+    1 and no padding, become one convolution with the geometry of the other:
+    the 1x1 filter is a matrix over the channels and is multiplied into the
+    other filter at compile time, and its bias is carried through. After a
+    1x1 convolution with a nonzero bias, the KxK convolution must not pad
+    (its padding would see zeros where the merged one sees the bias).
+
+    The first convolution's result must have no other reader, both must be
+    ungrouped, undilated 2-D convolutions with readable constant filters and
+    biases, and the merged convolution must do no more multiply-adds than
+    the two (a 1x1 that narrows the channels after a KxK convolution merges,
+    one that widens them does not).
+  }];
+  let dependentDialects = ["mlir::hip::HipDialect"];
+}
+
+def FoldSliceIntoConvPass
+    : Pass<"hip-fold-slice-into-conv", "mlir::func::FuncOp"> {
+  let summary = "Compute only the sliced outputs of a hip.conv";
+  let description = [{
+    A static tensor.extract_slice that is the only reader of a 2-D hip.conv
+    becomes a convolution of just the sliced outputs: an output-channel slice
+    slices the filter rows and bias entries at compile time, a batch slice
+    slices the input's batch, and a spatial crop convolves the matching crop
+    of the input with the slice's step folded into the stride and the pads
+    recomputed for the crop. A crop of the input is a copy, so a spatial
+    crop is taken only when it keeps at most half of the output positions.
+    Ungrouped, undilated convolutions; a channel slice needs a readable
+    constant filter and bias.
+
+    With `fold-steps=false`, a slice that steps over spatial positions is
+    left as it is: the step would raise the convolution's stride, which pays
+    off only where a strided convolution runs in proportion to its outputs.
+  }];
+  let options = [
+    Option<"foldSteps", "fold-steps", "bool", /*default=*/"true",
+           "Fold a spatial step of the slice into the convolution's stride">
+  ];
+  let dependentDialects = ["mlir::tensor::TensorDialect"];
+}
+
+def RecognizePermutationPass
+    : Pass<"hip-recognize-permutation", "mlir::func::FuncOp"> {
+  let summary = "Replace data movement that only permutes one tensor by one "
+                "transpose";
+  let description = [{
+    Takes each group of static tensor.extract_slice, tensor.insert_slice,
+    tensor.expand_shape, tensor.collapse_shape, hip.transpose and hip.concat
+    ops that end in one op and read one tensor, each op read only by ops of
+    the group (an insert_slice may also write into a tensor.empty). It follows
+    at compile time which element of that tensor each result element is.
+    When the result is the tensor reshaped and its axes permuted, the group
+    is replaced by reshapes around at most one hip.transpose: a split into
+    equal pieces that are stacked on a new axis and transposed, as exporters
+    write a layout change, becomes one transpose.
+
+    The group is replaced when it copies at least twice, or copies once and
+    the result is a plain reshape. Tensors are limited to 2^24 elements and a
+    group to 256 ops, since the group is followed element by element.
+  }];
+  let dependentDialects = ["mlir::tensor::TensorDialect"];
 }
 
 #endif // HIP_PASSES

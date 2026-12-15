@@ -413,6 +413,111 @@ __global__ void __launch_bounds__(kPostNormWideThreads)
   }
 }
 
+constexpr int kHcRowMaxBranches = 4;
+constexpr int kHcRowMaxThreads = 1024;
+
+// hip_hc_post_mix_norm_kernel for the common case (no stream mix, one gate per
+// branch) with one block per row: each thread owns CPT 16-byte chunks of
+// hidden for every branch, so the streams and block output are read once, y
+// stays in registers between the RMS reduction and the normalize, and the
+// residual is not read back. Every output element is computed exactly as the
+// per-branch kernel computes it; only the sum-of-squares order differs.
+template <typename T, int CPT>
+__global__ void hip_hc_post_mix_norm_row_kernel(
+    const T *__restrict__ streams, const T *__restrict__ block_output,
+    const T *__restrict__ gate, const T *__restrict__ scale,
+    T *__restrict__ residual, T *__restrict__ normed, int64_t rows,
+    int branches, int64_t hidden, int gate_activation, float epsilon) {
+  constexpr int kN = HcVec<T>::kN;
+  constexpr int kMaxWaves = kHcRowMaxThreads / 32;
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  if (row >= rows)
+    return;
+  const int64_t chunks = hidden / kN;
+
+  float branch_gate[kHcRowMaxBranches];
+#pragma unroll
+  for (int c = 0; c < kHcRowMaxBranches; ++c)
+    branch_gate[c] = c < branches ? hc_gate<T>(hc_load(gate + row * branches + c),
+                                               gate_activation)
+                                  : 0.f;
+
+  HcVec<T> y[CPT][kHcRowMaxBranches];
+  float sumsq[kHcRowMaxBranches] = {};
+#pragma unroll
+  for (int j = 0; j < CPT; ++j) {
+    const int64_t chunk = threadIdx.x + static_cast<int64_t>(j) * blockDim.x;
+    const int64_t h0 = chunk * kN;
+    if (chunk < chunks) {
+      const HcVec<T> b = *reinterpret_cast<const HcVec<T> *>(
+          block_output + row * hidden + h0);
+#pragma unroll
+      for (int c = 0; c < kHcRowMaxBranches; ++c) {
+        if (c < branches) {
+          const int64_t x_index = (row * branches + c) * hidden + h0;
+          const HcVec<T> s =
+              *reinterpret_cast<const HcVec<T> *>(streams + x_index);
+#pragma unroll
+          for (int k = 0; k < kN; ++k) {
+            const float v = hc_round<T>(hc_load(&s.v[k]) +
+                                        branch_gate[c] * hc_load(&b.v[k]));
+            hc_store(&y[j][c].v[k], v);
+            sumsq[c] += v * v;
+          }
+          *reinterpret_cast<HcVec<T> *>(residual + x_index) = y[j][c];
+        }
+      }
+    }
+  }
+
+  __shared__ float s_partial[kHcRowMaxBranches][kMaxWaves];
+  __shared__ float s_inv_rms[kHcRowMaxBranches];
+  const int lane = threadIdx.x % warpSize;
+  const int wave = threadIdx.x / warpSize;
+  const int waves = (blockDim.x + warpSize - 1) / warpSize;
+#pragma unroll
+  for (int c = 0; c < kHcRowMaxBranches; ++c) {
+    float v = sumsq[c];
+    for (int offset = warpSize / 2; offset > 0; offset >>= 1)
+      v += __shfl_xor(v, offset);
+    if (lane == 0)
+      s_partial[c][wave] = v;
+  }
+  __syncthreads();
+  if (threadIdx.x < branches) {
+    float total = 0.f;
+    for (int w = 0; w < waves; ++w)
+      total += s_partial[threadIdx.x][w];
+    s_inv_rms[threadIdx.x] =
+        rsqrtf(total / static_cast<float>(hidden) + epsilon);
+  }
+  __syncthreads();
+
+#pragma unroll
+  for (int j = 0; j < CPT; ++j) {
+    const int64_t chunk = threadIdx.x + static_cast<int64_t>(j) * blockDim.x;
+    const int64_t h0 = chunk * kN;
+    if (chunk < chunks) {
+#pragma unroll
+      for (int c = 0; c < kHcRowMaxBranches; ++c) {
+        if (c < branches) {
+          const float inv_rms = s_inv_rms[c];
+          const HcVec<T> sc =
+              *reinterpret_cast<const HcVec<T> *>(scale + c * hidden + h0);
+          HcVec<T> out;
+#pragma unroll
+          for (int k = 0; k < kN; ++k)
+            hc_store(&out.v[k],
+                     hc_load(&y[j][c].v[k]) * inv_rms * hc_load(&sc.v[k]));
+          *reinterpret_cast<HcVec<T> *>(normed +
+                                        (row * branches + c) * hidden + h0) =
+              out;
+        }
+      }
+    }
+  }
+}
+
 // Launches the wide kernel when the call has few enough (row, branch) pairs
 // and hidden fits 4 elements per thread; false leaves it to the 256-thread
 // kernel. QUANT needs hidden % 32 == 0 so 32 aligned lanes own one group.
@@ -453,6 +558,55 @@ bool launch_post_norm_wide(hipStream_t stream, const void *streams,
   return false;
 }
 
+template <typename T, int CPT>
+void launch_post_norm_row(hipStream_t stream, const void *streams,
+                          const void *block_output, const void *gate,
+                          const void *scale, void *residual, void *normed,
+                          int64_t rows, int64_t branches, int64_t hidden,
+                          int gate_activation, float epsilon) {
+  const int64_t chunks = hidden / HcVec<T>::kN;
+  const int64_t per_thread = (chunks + CPT - 1) / CPT;
+  const int threads = static_cast<int>((per_thread + 31) / 32 * 32);
+  hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_hc_post_mix_norm_row_kernel<T, CPT>),
+                     dim3(static_cast<unsigned>(rows)), dim3(threads), 0,
+                     stream, static_cast<const T *>(streams),
+                     static_cast<const T *>(block_output),
+                     static_cast<const T *>(gate),
+                     static_cast<const T *>(scale), static_cast<T *>(residual),
+                     static_cast<T *>(normed), rows,
+                     static_cast<int>(branches), hidden, gate_activation,
+                     epsilon);
+}
+
+// True when launch_post_norm_row handled the call.
+template <typename T>
+bool try_launch_post_norm_row(hipStream_t stream, const void *streams,
+                              const void *block_output, const void *gate,
+                              const void *stream_mix, const void *scale,
+                              void *residual, void *normed, int64_t rows,
+                              int64_t branches, int64_t hidden,
+                              int feature_gate, int gate_activation,
+                              float epsilon) {
+  constexpr int kN = HcVec<T>::kN;
+  if (stream_mix != nullptr || feature_gate || branches > kHcRowMaxBranches ||
+      hidden % kN != 0 || rows > 0x7fffffff || !hc_aligned16(streams) ||
+      !hc_aligned16(block_output) || !hc_aligned16(scale) ||
+      !hc_aligned16(residual) || !hc_aligned16(normed))
+    return false;
+  const int64_t chunks = hidden / kN;
+  if (chunks <= kHcRowMaxThreads)
+    launch_post_norm_row<T, 1>(stream, streams, block_output, gate, scale,
+                               residual, normed, rows, branches, hidden,
+                               gate_activation, epsilon);
+  else if (chunks <= 2 * kHcRowMaxThreads)
+    launch_post_norm_row<T, 2>(stream, streams, block_output, gate, scale,
+                               residual, normed, rows, branches, hidden,
+                               gate_activation, epsilon);
+  else
+    return false;
+  return true;
+}
+
 template <typename T>
 int launch_post_norm(hipStream_t stream, const void *streams,
                      const void *block_output, const void *gate,
@@ -469,6 +623,11 @@ int launch_post_norm(hipStream_t stream, const void *streams,
                                       stream_mix, scale, residual, normed, rows,
                                       branches, hidden, feature_gate,
                                       gate_activation, epsilon))
+    return 0;
+  if (try_launch_post_norm_row<T>(stream, streams, block_output, gate,
+                                  stream_mix, scale, residual, normed, rows,
+                                  branches, hidden, feature_gate,
+                                  gate_activation, epsilon))
     return 0;
   hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_hc_post_mix_norm_kernel<T>),
                      dim3(static_cast<unsigned>(blocks)), dim3(256), 0, stream,

@@ -57,6 +57,26 @@ bool allowsForwardView(Operation *op);
 /// prologue.
 SmallVector<std::pair<Value, bool>> getInputRoots(Operation *anchor);
 
+/// About how many times the anchor loads each activation element: once for
+/// each filter tap that covers it, and once for each tile of output columns.
+/// The tile width is a typical rocMLIR value; the estimate only ranks anchors.
+int64_t estimateActivationReloads(Operation *anchor);
+
+/// The most full-size prologue loads, times the anchor's activation reloads,
+/// that a prologue may cost before a separate kernel computing it once wins.
+inline constexpr int64_t kMaxPrologueLoads = 9;
+
+/// How many of `inputs` a prologue module with a result of `resultSize`
+/// elements loads at full size: those at least as large as the result.
+int64_t countFullSizeLoads(ArrayRef<Value> inputs, int64_t resultSize);
+
+/// Whether a prologue module that loads `moduleLoads` full-size inputs fits
+/// the budget, after `fullLoads` such loads on the same anchor operand (1 for
+/// the first module, which counts the operand itself). The anchor repeats
+/// those loads on each of its `reloads` reloads of the operand.
+bool fitsPrologueLoadBudget(int64_t fullLoads, int64_t moduleLoads,
+                            int64_t reloads);
+
 /// Anchors that own a forward chain once they are in the graph.
 bool isAnchorOp(Operation *op);
 
