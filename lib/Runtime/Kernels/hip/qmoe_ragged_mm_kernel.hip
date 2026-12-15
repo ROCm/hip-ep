@@ -40,6 +40,12 @@ constexpr int kMaxTopK = 32;
 static_assert(kMaxTopK <= 32, "qmoe_reduce_sorted_pairs_kernel tracks used "
                               "slots in a uint32_t mask");
 constexpr int kGemvTileN = 16;
+// 2-bit groups above this many rows take the WMMA16 tile: the GEMV decodes
+// the weights once per row, the tile once per group. Where the tile overtakes
+// the GEMV depends on K: from 3 rows at short K, from 4 at K >= kU2LongK.
+constexpr int kU2GemvMaxRows = 2;
+constexpr int kU2GemvMaxRowsLongK = 3;
+constexpr int64_t kU2LongK = 2048;
 constexpr int64_t kTwoWindowMinRows = 512;
 
 constexpr int kGridBlockCandidates[] = {20, 40, 80, 160, 320, 640, 4096};
@@ -257,6 +263,7 @@ __host__ __device__ __forceinline__ uint32_t queue_chunk_size() {
   return 1;
 }
 
+template <int BITS>
 __device__ __forceinline__ void qmoe_wmma16_task(
     const _Float16* input, const int32_t* input_row_ids,
     const uint8_t* weights, const _Float16* scales,
@@ -268,7 +275,8 @@ __device__ __forceinline__ void qmoe_wmma16_task(
                  /*BOUNDS_CHECK=*/true, /*FUSED_DQ=*/true, kKTile,
                  /*ZEROS_U8=*/true, /*ADD_BIAS=*/true,
                  /*EXPLICIT_TILE=*/true, /*CHECK_K_TAIL=*/true,
-                 /*RUNTIME_OPTIONAL=*/true>(
+                 /*RUNTIME_OPTIONAL=*/true, BITS,
+                 /*ZEROS_PACKED=*/BITS == 2>(
       total_rows, N, K, input, K, weights, scales, zero_points, block_size,
       k_blocks, output, N, /*swizzle_n=*/1, weight_row_bytes, row_begin,
       n_begin, first_rows, input_row_ids, bias);
@@ -277,7 +285,8 @@ __device__ __forceinline__ void qmoe_wmma16_task(
                    /*USE_ZEROS=*/true, /*BOUNDS_CHECK=*/true,
                    /*FUSED_DQ=*/true, kKTile, /*ZEROS_U8=*/true,
                    /*ADD_BIAS=*/true, /*EXPLICIT_TILE=*/true,
-                   /*CHECK_K_TAIL=*/true, /*RUNTIME_OPTIONAL=*/true>(
+                   /*CHECK_K_TAIL=*/true, /*RUNTIME_OPTIONAL=*/true, BITS,
+                   /*ZEROS_PACKED=*/BITS == 2>(
         total_rows, N, K, input, K, weights, scales, zero_points, block_size,
         k_blocks, output, N, /*swizzle_n=*/1, weight_row_bytes,
         row_begin + kRowsPerGroup, n_begin, row_count - kRowsPerGroup,
@@ -285,6 +294,7 @@ __device__ __forceinline__ void qmoe_wmma16_task(
   }
 }
 
+template <int BITS>
 __device__ __forceinline__ void qmoe_wmma64_task(
     const _Float16* input, const int32_t* input_row_ids,
     const uint8_t* weights, const _Float16* scales,
@@ -295,10 +305,27 @@ __device__ __forceinline__ void qmoe_wmma64_task(
                  /*USE_ZEROS=*/true, /*BOUNDS_CHECK=*/true,
                  /*FUSED_DQ=*/true, kKTile, /*ZEROS_U8=*/true,
                  /*ADD_BIAS=*/true, /*EXPLICIT_TILE=*/true,
-                 /*CHECK_K_TAIL=*/true, /*RUNTIME_OPTIONAL=*/true>(
+                 /*CHECK_K_TAIL=*/true, /*RUNTIME_OPTIONAL=*/true, BITS,
+                 /*ZEROS_PACKED=*/BITS == 2>(
       total_rows, N, K, input, K, weights, scales, zero_points, block_size,
       k_blocks, output, N, /*swizzle_n=*/1, weight_row_bytes, row_begin,
       n_begin, row_count, input_row_ids, bias);
+}
+
+// Zero point of row n, group `group`: 2-bit ones stay in the ONNX packing
+// (four per byte), 4-bit ones arrive unpacked to one byte per group.
+__device__ __forceinline__ float qmoe_zero_point(const uint8_t* zero_points,
+                                                 int n, int group,
+                                                 int k_blocks, int bits) {
+  if (!zero_points) return bits == 2 ? 2.0f : 8.0f;
+  if (bits == 2) {
+    const uint8_t packed =
+        zero_points[static_cast<size_t>(n) * ((k_blocks + 3) >> 2) +
+                    (group >> 2)];
+    return static_cast<float>((packed >> ((group & 3) * 2)) & 3u);
+  }
+  return static_cast<float>(
+      zero_points[static_cast<size_t>(n) * k_blocks + group]);
 }
 
 __device__ __forceinline__ void qmoe_gemv_task(
@@ -389,10 +416,8 @@ __device__ __forceinline__ void qmoe_gemv_task(
         }
         const int n = wave_n_begin + tn;
         const int safe_n = n < N ? n : 0;
-        const float zp = zero_points
-            ? static_cast<float>(zero_points[
-                  static_cast<size_t>(safe_n) * k_blocks + group])
-            : bits == 2 ? 2.0f : 8.0f;
+        const float zp =
+            qmoe_zero_point(zero_points, safe_n, group, k_blocks, bits);
         partial[tn] += (dot - a_sum * zp) * scale_values[tn];
       }
     }
@@ -438,10 +463,8 @@ __device__ __forceinline__ void qmoe_gemv_task(
         }
         const float scale = static_cast<float>(
             scales[static_cast<size_t>(safe_n) * k_blocks + group]);
-        const float zp = zero_points
-            ? static_cast<float>(zero_points[
-                  static_cast<size_t>(safe_n) * k_blocks + group])
-            : bits == 2 ? 2.0f : 8.0f;
+        const float zp =
+            qmoe_zero_point(zero_points, safe_n, group, k_blocks, bits);
         partial[tn] += (dot - a_sum * zp) * scale;
       }
     }
@@ -462,10 +485,8 @@ __device__ __forceinline__ void qmoe_gemv_task(
             (packed >> shift) & static_cast<uint8_t>((1u << bits) - 1u));
         const float scale = static_cast<float>(
             scales[static_cast<size_t>(safe_n) * k_blocks + group]);
-        const float zp = zero_points
-            ? static_cast<float>(zero_points[
-                  static_cast<size_t>(safe_n) * k_blocks + group])
-            : bits == 2 ? 2.0f : 8.0f;
+        const float zp =
+            qmoe_zero_point(zero_points, safe_n, group, k_blocks, bits);
         partial[tn] = __fmaf_rn(a, (q - zp) * scale, partial[tn]);
       }
     }
@@ -498,7 +519,8 @@ __device__ __forceinline__ void qmoe_gemv_task(
 // One persistent workgroup owns one descriptor x 64-column task. Small groups
 // use a wave-reduction GEMV; medium/large groups use the shared MatMulNBits
 // double-buffered WMMA core. Every task kind uses the same 128-thread block.
-template <RaggedQueuePolicy QueuePolicy>
+// BITS (2 or 4) is the packed weight width; `bits` carries the same value.
+template <RaggedQueuePolicy QueuePolicy, int BITS>
 __global__ __attribute__((amdgpu_flat_work_group_size(kThreadsPerBlock,
                                                        kThreadsPerBlock)))
 void qmoe_ragged_matmul_nbits_adaptive_kernel(
@@ -566,9 +588,7 @@ void qmoe_ragged_matmul_nbits_adaptive_kernel(
     const int row_begin = groups[group_id * 4 + 1];
     const int row_count = groups[group_id * 4 + 2];
     const int task_kind =
-        bits == 2 ? kTaskGemv
-                  : select_ragged_task_kind(row_count, gemv_max_rows,
-                                            wmma16_max_rows);
+        select_ragged_task_kind(row_count, gemv_max_rows, wmma16_max_rows);
     const int n_begin = n_tile * kColsPerBlock;
     const bool valid_expert = expert >= 0 && expert < num_experts;
 
@@ -580,8 +600,15 @@ void qmoe_ragged_matmul_nbits_adaptive_kernel(
       const uint8_t* expert_weights =
           weights + expert_cols * weight_row_bytes;
       const _Float16* expert_scales = scales + expert_cols * k_blocks;
-      const uint8_t* expert_zeros =
-          zero_points ? zero_points + expert_cols * k_blocks : nullptr;
+      // 2-bit zero points stay in the ONNX packing, four per byte.
+      const uint8_t* expert_zeros;
+      if constexpr (BITS == 2)
+        expert_zeros = zero_points
+                           ? zero_points + expert_cols * ((k_blocks + 3) / 4)
+                           : nullptr;
+      else
+        expert_zeros =
+            zero_points ? zero_points + expert_cols * k_blocks : nullptr;
       const _Float16* expert_bias = bias ? bias + expert_cols : nullptr;
 
       if (task_kind == kTaskGemv) {
@@ -589,16 +616,16 @@ void qmoe_ragged_matmul_nbits_adaptive_kernel(
                         expert_zeros, expert_bias, output, static_cast<int>(N),
                         static_cast<int>(K), static_cast<int>(block_size),
                         row_begin, row_count, n_begin, weight_row_bytes,
-                        k_blocks, static_cast<int>(bits));
+                        k_blocks, BITS);
       } else if (task_kind == kTaskWmma16) {
-        qmoe_wmma16_task(
+        qmoe_wmma16_task<BITS>(
             input, input_row_ids, expert_weights, expert_scales, expert_zeros,
             expert_bias, output, static_cast<int>(total_rows),
             static_cast<int>(N), static_cast<int>(K),
             static_cast<int>(block_size), row_begin, row_count, n_begin,
             weight_row_bytes, k_blocks);
       } else if (task_kind == kTaskWmma64) {
-        qmoe_wmma64_task(
+        qmoe_wmma64_task<BITS>(
             input, input_row_ids, expert_weights, expert_scales, expert_zeros,
             expert_bias, output, static_cast<int>(total_rows),
             static_cast<int>(N), static_cast<int>(K),
@@ -618,6 +645,7 @@ struct RaggedLaunchConfig {
   RaggedQueuePolicy queue_policy;
 };
 
+template <int BITS>
 hipError_t get_ragged_resident_blocks(RaggedQueuePolicy policy,
                                       int* resident_blocks_per_cu) {
   switch (policy) {
@@ -625,37 +653,45 @@ hipError_t get_ragged_resident_blocks(RaggedQueuePolicy policy,
       return hipOccupancyMaxActiveBlocksPerMultiprocessor(
           resident_blocks_per_cu,
           qmoe_ragged_matmul_nbits_adaptive_kernel<
-              RaggedQueuePolicy::kAtomic1>,
+              RaggedQueuePolicy::kAtomic1, BITS>,
           kThreadsPerBlock, /*dynamicSMemSize=*/0);
     case RaggedQueuePolicy::kChunk2:
       return hipOccupancyMaxActiveBlocksPerMultiprocessor(
           resident_blocks_per_cu,
           qmoe_ragged_matmul_nbits_adaptive_kernel<
-              RaggedQueuePolicy::kChunk2>,
+              RaggedQueuePolicy::kChunk2, BITS>,
           kThreadsPerBlock, /*dynamicSMemSize=*/0);
     case RaggedQueuePolicy::kChunk4:
       return hipOccupancyMaxActiveBlocksPerMultiprocessor(
           resident_blocks_per_cu,
           qmoe_ragged_matmul_nbits_adaptive_kernel<
-              RaggedQueuePolicy::kChunk4>,
+              RaggedQueuePolicy::kChunk4, BITS>,
           kThreadsPerBlock, /*dynamicSMemSize=*/0);
     case RaggedQueuePolicy::kChunk8:
       return hipOccupancyMaxActiveBlocksPerMultiprocessor(
           resident_blocks_per_cu,
           qmoe_ragged_matmul_nbits_adaptive_kernel<
-              RaggedQueuePolicy::kChunk8>,
+              RaggedQueuePolicy::kChunk8, BITS>,
           kThreadsPerBlock, /*dynamicSMemSize=*/0);
     case RaggedQueuePolicy::kGridStride:
       return hipOccupancyMaxActiveBlocksPerMultiprocessor(
           resident_blocks_per_cu,
           qmoe_ragged_matmul_nbits_adaptive_kernel<
-              RaggedQueuePolicy::kGridStride>,
+              RaggedQueuePolicy::kGridStride, BITS>,
           kThreadsPerBlock, /*dynamicSMemSize=*/0);
   }
   return hipErrorInvalidValue;
 }
 
+int ragged_gemv_max_rows(const RaggedTaskPolicyConfig& policy, int64_t bits,
+                         int64_t K) {
+  if (bits != 2) return policy.gemv_max_rows;
+  return std::min(policy.gemv_max_rows,
+                  K >= kU2LongK ? kU2GemvMaxRowsLongK : kU2GemvMaxRows);
+}
+
 hipError_t get_ragged_launch_config(int64_t total_rows, int64_t N,
+                                    int64_t bits,
                                     RaggedLaunchConfig* config) {
   if (!config || total_rows <= 0 || N <= 0) {
     return hipErrorInvalidValue;
@@ -679,7 +715,9 @@ hipError_t get_ragged_launch_config(int64_t total_rows, int64_t N,
 
   const RaggedQueuePolicy queue_policy = get_ragged_queue_policy();
   int resident_blocks_per_cu = 0;
-  err = get_ragged_resident_blocks(queue_policy, &resident_blocks_per_cu);
+  err = bits == 2
+            ? get_ragged_resident_blocks<2>(queue_policy, &resident_blocks_per_cu)
+            : get_ragged_resident_blocks<4>(queue_policy, &resident_blocks_per_cu);
   if (err != hipSuccess) {
     return err;
   }
@@ -719,7 +757,7 @@ hipError_t get_ragged_launch_config(int64_t total_rows, int64_t N,
   return hipSuccess;
 }
 
-template <RaggedQueuePolicy QueuePolicy>
+template <RaggedQueuePolicy QueuePolicy, int BITS>
 hipError_t launch_ragged_matmul_nbits(
     hipStream_t stream, const void* input, const void* input_row_ids,
     const void* row_groups, const void* row_group_count, void* queue_head,
@@ -728,7 +766,7 @@ hipError_t launch_ragged_matmul_nbits(
     int64_t N, int64_t K, int64_t bits, int64_t block_size, int grid_blocks,
     int gemv_max_rows, int wmma16_max_rows) {
   hipLaunchKernelGGL(
-      qmoe_ragged_matmul_nbits_adaptive_kernel<QueuePolicy>,
+      HIP_KERNEL_NAME(qmoe_ragged_matmul_nbits_adaptive_kernel<QueuePolicy, BITS>),
       dim3(grid_blocks), dim3(kThreadsPerBlock), 0, stream,
       static_cast<const _Float16 *>(input),
       static_cast<const int32_t *>(input_row_ids),
@@ -742,6 +780,31 @@ hipError_t launch_ragged_matmul_nbits(
       total_rows, num_experts, N, K, bits, block_size, gemv_max_rows,
       wmma16_max_rows);
   return hipGetLastError();
+}
+
+template <int BITS>
+hipError_t launch_ragged_by_policy(
+    RaggedQueuePolicy policy, hipStream_t stream, const void* input,
+    const void* input_row_ids, const void* row_groups,
+    const void* row_group_count, void* queue_head, const void* weights,
+    const void* scales, const void* zero_points_u8, const void* bias,
+    void* output, int64_t total_rows, int64_t num_experts, int64_t N,
+    int64_t K, int64_t block_size, int grid_blocks, int gemv_max_rows,
+    int wmma16_max_rows) {
+#define RAGGED_LAUNCH(P)                                                       \
+  return launch_ragged_matmul_nbits<RaggedQueuePolicy::P, BITS>(               \
+      stream, input, input_row_ids, row_groups, row_group_count, queue_head,   \
+      weights, scales, zero_points_u8, bias, output, total_rows, num_experts,  \
+      N, K, BITS, block_size, grid_blocks, gemv_max_rows, wmma16_max_rows)
+  switch (policy) {
+    case RaggedQueuePolicy::kAtomic1: RAGGED_LAUNCH(kAtomic1);
+    case RaggedQueuePolicy::kChunk2: RAGGED_LAUNCH(kChunk2);
+    case RaggedQueuePolicy::kChunk4: RAGGED_LAUNCH(kChunk4);
+    case RaggedQueuePolicy::kChunk8: RAGGED_LAUNCH(kChunk8);
+    case RaggedQueuePolicy::kGridStride: RAGGED_LAUNCH(kGridStride);
+  }
+#undef RAGGED_LAUNCH
+  return hipErrorInvalidValue;
 }
 
 constexpr int kReduceBlock = 128;
@@ -855,15 +918,16 @@ __global__ void __launch_bounds__(kReduceBlock) qmoe_reduce_sorted_pairs_kernel(
 } // namespace
 
 extern "C" int hip_qmoe_ragged_matmul_nbits_get_launch_config(
-    int64_t total_rows, int64_t N, int32_t* device_cu_count,
+    int64_t total_rows, int64_t N, int64_t bits, int32_t* device_cu_count,
     int32_t* resident_blocks_per_cu, int32_t* grid_blocks,
     int64_t* upper_tasks) {
-  if (!device_cu_count || !resident_blocks_per_cu || !grid_blocks ||
-      !upper_tasks) {
+  if ((bits != 2 && bits != 4) || !device_cu_count ||
+      !resident_blocks_per_cu || !grid_blocks || !upper_tasks) {
     return -1;
   }
   RaggedLaunchConfig config{};
-  const hipError_t err = get_ragged_launch_config(total_rows, N, &config);
+  const hipError_t err =
+      get_ragged_launch_config(total_rows, N, bits, &config);
   if (err != hipSuccess) {
     return static_cast<int>(err);
   }
@@ -875,18 +939,19 @@ extern "C" int hip_qmoe_ragged_matmul_nbits_get_launch_config(
 }
 
 extern "C" int hip_qmoe_ragged_matmul_nbits_get_task_kind(
-    int64_t is_fc1, int64_t row_count, int32_t* policy_id,
-    int32_t* task_kind) {
-  if ((is_fc1 != 0 && is_fc1 != 1) || row_count <= 0 ||
-      row_count > kRowsPerLargeGroup || !policy_id || !task_kind) {
+    int64_t is_fc1, int64_t bits, int64_t K, int64_t row_count,
+    int32_t* policy_id, int32_t* task_kind) {
+  if ((is_fc1 != 0 && is_fc1 != 1) || (bits != 2 && bits != 4) || K <= 0 ||
+      row_count <= 0 || row_count > kRowsPerLargeGroup || !policy_id ||
+      !task_kind) {
     return -1;
   }
   const RaggedTaskPolicyConfig& policy =
       is_fc1 ? get_ragged_fc1_task_policy() : get_ragged_fc2_task_policy();
   *policy_id = static_cast<int32_t>(policy.policy);
-  *task_kind = select_ragged_task_kind(
-      static_cast<int>(row_count), policy.gemv_max_rows,
-      policy.wmma16_max_rows);
+  *task_kind = select_ragged_task_kind(static_cast<int>(row_count),
+                                       ragged_gemv_max_rows(policy, bits, K),
+                                       policy.wmma16_max_rows);
   return static_cast<int>(hipSuccess);
 }
 
@@ -934,7 +999,7 @@ extern "C" int hip_qmoe_ragged_matmul_nbits(
   }
 
   RaggedLaunchConfig config{};
-  hipError_t err = get_ragged_launch_config(total_rows, N, &config);
+  hipError_t err = get_ragged_launch_config(total_rows, N, bits, &config);
   if (err != hipSuccess) {
     fprintf(stderr,
             "[custom_kernels] hip_qmoe_ragged_matmul_nbits launch config "
@@ -946,43 +1011,20 @@ extern "C" int hip_qmoe_ragged_matmul_nbits(
   const RaggedTaskPolicyConfig& task_policy = input_row_ids
                                                    ? get_ragged_fc1_task_policy()
                                                    : get_ragged_fc2_task_policy();
-  switch (config.queue_policy) {
-    case RaggedQueuePolicy::kAtomic1:
-      err = launch_ragged_matmul_nbits<RaggedQueuePolicy::kAtomic1>(
-          hip_stream, input, input_row_ids, row_groups, row_group_count,
-          queue_head, weights, scales, zero_points_u8, bias, output, total_rows,
-          num_experts, N, K, bits, block_size, config.grid_blocks,
-          task_policy.gemv_max_rows, task_policy.wmma16_max_rows);
-      break;
-    case RaggedQueuePolicy::kChunk2:
-      err = launch_ragged_matmul_nbits<RaggedQueuePolicy::kChunk2>(
-          hip_stream, input, input_row_ids, row_groups, row_group_count,
-          queue_head, weights, scales, zero_points_u8, bias, output, total_rows,
-          num_experts, N, K, bits, block_size, config.grid_blocks,
-          task_policy.gemv_max_rows, task_policy.wmma16_max_rows);
-      break;
-    case RaggedQueuePolicy::kChunk4:
-      err = launch_ragged_matmul_nbits<RaggedQueuePolicy::kChunk4>(
-          hip_stream, input, input_row_ids, row_groups, row_group_count,
-          queue_head, weights, scales, zero_points_u8, bias, output, total_rows,
-          num_experts, N, K, bits, block_size, config.grid_blocks,
-          task_policy.gemv_max_rows, task_policy.wmma16_max_rows);
-      break;
-    case RaggedQueuePolicy::kChunk8:
-      err = launch_ragged_matmul_nbits<RaggedQueuePolicy::kChunk8>(
-          hip_stream, input, input_row_ids, row_groups, row_group_count,
-          queue_head, weights, scales, zero_points_u8, bias, output, total_rows,
-          num_experts, N, K, bits, block_size, config.grid_blocks,
-          task_policy.gemv_max_rows, task_policy.wmma16_max_rows);
-      break;
-    case RaggedQueuePolicy::kGridStride:
-      err = launch_ragged_matmul_nbits<RaggedQueuePolicy::kGridStride>(
-          hip_stream, input, input_row_ids, row_groups, row_group_count,
-          queue_head, weights, scales, zero_points_u8, bias, output, total_rows,
-          num_experts, N, K, bits, block_size, config.grid_blocks,
-          task_policy.gemv_max_rows, task_policy.wmma16_max_rows);
-      break;
-  }
+  const int gemv_max_rows = ragged_gemv_max_rows(task_policy, bits, K);
+  err = bits == 2
+            ? launch_ragged_by_policy<2>(
+                  config.queue_policy, hip_stream, input, input_row_ids,
+                  row_groups, row_group_count, queue_head, weights, scales,
+                  zero_points_u8, bias, output, total_rows, num_experts, N, K,
+                  block_size, config.grid_blocks, gemv_max_rows,
+                  task_policy.wmma16_max_rows)
+            : launch_ragged_by_policy<4>(
+                  config.queue_policy, hip_stream, input, input_row_ids,
+                  row_groups, row_group_count, queue_head, weights, scales,
+                  zero_points_u8, bias, output, total_rows, num_experts, N, K,
+                  block_size, config.grid_blocks, gemv_max_rows,
+                  task_policy.wmma16_max_rows);
   if (err != hipSuccess) {
     fprintf(stderr,
             "[custom_kernels] hip_qmoe_ragged_matmul_nbits launch failed: "

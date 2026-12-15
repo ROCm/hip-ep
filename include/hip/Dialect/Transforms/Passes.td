@@ -198,6 +198,35 @@ def HoistPointwiseOverViewsPass
   let dependentDialects = ["mlir::tensor::TensorDialect"];
 }
 
+def HoistPointwiseOverUpsamplePass
+    : Pass<"hip-hoist-pointwise-over-upsample", "mlir::func::FuncOp"> {
+  let summary = "Run a pointwise op before the upsamples that feed it";
+  let description = [{
+    A nearest-neighbour upsample copies each input element to several output
+    positions, so a pointwise op behind it computes each value several times.
+    When every tensor operand of the op is either a single element or the
+    result of the same upsample (same op, attributes and other operands) of an
+    input of one type, and the op is the only reader of those results, the op
+    is rebuilt on the upsample inputs and its result is upsampled once:
+    `OP(Resize(a), Resize(b))` becomes `Resize(OP(a, b))`, and
+    `OP(Resize(a), scalar)` becomes `Resize(OP(a, scalar))`. The op runs on
+    fewer elements, and with several upsampled operands all but one upsample
+    are removed.
+
+    The upsample is any op that implements `ElementMoveOpInterface`, moves
+    elements, and returns more elements than it reads; today that is a
+    nearest-mode `hip.resize` to a larger tensor. Linear resizes compute new
+    values and are not taken. The op's result type must be the type of its
+    upsampled operands, all shapes static; an integer divide or modulo is left
+    in place.
+
+    Pipeline placement: in the shared ONNX-to-HIP head, after
+    `--convert-onnx-to-hip`, so that on the rocMLIR path the fusion sees the
+    op next to the producer of the upsample input.
+  }];
+  let dependentDialects = ["mlir::tensor::TensorDialect"];
+}
+
 def RocMlirPreFusionPass
     : Pass<"hip-rocmlir-pre-fusion", "mlir::func::FuncOp"> {
   let summary = "Rewrite main_graph into forms the rocMLIR fusion can take";
@@ -208,8 +237,9 @@ def RocMlirPreFusionPass
     pointwise readers are grouped into hip.rocmlir_elementwise modules. The
     patterns:
 
-    - A hip.gather of one constant in-range index on static floating-point
-      data becomes a tensor.extract_slice of the gathered axis, plus a
+    - A hip.gather of one constant in-range index, or of a 1-D constant of
+      consecutive in-range indices, on static floating-point data becomes a
+      tensor.extract_slice of the gathered axis, plus a
       tensor.collapse_shape that drops the axis for a scalar index, when its
       result has one reader that will likely run in a rocMLIR kernel: an
       anchor, a module next to an anchor, a module that the anchor pass makes
@@ -431,11 +461,45 @@ def DecomposeConvTransposePass
     filter and residue geometry stay static. Grouped, dilated, and
     `stride > kernel` cases, and filters that are not readable at compile
     time, are left for the MIOpen path.
+
+    Before any of that, a transposed convolution that only copies becomes a
+    nearest `hip.resize` (asymmetric, floor): rank 4, static shapes, one
+    group per channel, `stride == kernel`, no padding, output padding,
+    dilation or bias, and a readable filter whose every tap is 1. Each input
+    element then fills a `kernel`-sized block of the output.
   }];
   let dependentDialects = [
     "mlir::arith::ArithDialect",
     "mlir::tensor::TensorDialect"
   ];
+}
+
+def RecognizeNearestUpsamplePass
+    : Pass<"hip-recognize-nearest-upsample", "mlir::func::FuncOp"> {
+  let summary = "Replace a nearest upsample written as reshapes, broadcasts "
+                "and transposes by one hip.resize";
+  let description = [{
+    Exporters write an integer nearest-neighbour upsample as a chain of
+    reshapes, broadcasts (ONNX Tile or Expand, both hip.expand) and
+    transposes. Every result element of such a chain is a copy of one input
+    element. The pass takes each chain of static tensor.expand_shape,
+    tensor.collapse_shape, hip.transpose and hip.expand ops in which every op
+    is the only reader of the one before, follows which input element each
+    result element copies, and replaces the longest run of the chain that
+    copies what a nearest upsample reads, result element (n, c, i, j) from
+    input element (n, c, i / fi, j / fj), by
+
+      hip.resize {mode = nearest, coord_transform = asymmetric,
+                  nearest_mode = floor}
+
+    The run must contain a broadcast, keep the first two axes, scale each of
+    the other one to three axes by an integer factor, and have one of the
+    float types hip.resize takes. The chain is recognized by what it
+    computes, not by its shape, so the order and the number of its ops do
+    not matter. Tensors of more than 2^24 elements are left alone, since the
+    chain is followed element by element at compile time.
+  }];
+  let dependentDialects = ["mlir::tensor::TensorDialect"];
 }
 
 def FoldBatchNormPass
@@ -460,7 +524,7 @@ def FoldBatchNormPass
 
 def FoldLayerNormPass
     : Pass<"hip-fold-layer-norm", "mlir::func::FuncOp"> {
-  let summary = "Fold primitive last-axis LayerNorm chains and residual adds into one norm op";
+  let summary = "Fold primitive single-axis LayerNorm chains and residual adds into one norm op";
   let description = [{
     A LayerNorm written as primitive HIP ops (ReduceMean, Sub, a square,
     ReduceMean, an epsilon Add, Sqrt or a reciprocal square root, and an
@@ -472,8 +536,16 @@ def FoldLayerNormPass
     A same-shape hip.add that produces the norm input (a residual) folds with
     it into hip.skip_layer_norm, which also writes the sum for later users.
 
-    Only f16 and f32 chains with a static last dimension and a scalar constant
-    epsilon fold; an intermediate with other users stays for them. It runs
+    A chain over one axis in front of the last one (LayerNorm2d over the
+    channels of an NCHW tensor) is replaced by hip.transpose, hip.layer_norm
+    over the last axis and the inverse hip.transpose; its scale and bias must
+    hold their values on the normalized axis, such as [C, 1, 1], and are read
+    as vectors through tensor.collapse_shape. This form is matched without
+    the rank>4 packs. On the rocMLIR path a neighbouring anchor kernel takes
+    the transpose as a view.
+
+    Only f16 and f32 chains with a static normalized dimension and a scalar
+    constant epsilon fold; an intermediate with other users stays for them. It runs
     in the shared ONNX->HIP head right after hip-fold-batchnorm, so any
     frontend that emits these HIP ops gets the fold, and on the rocMLIR path
     it runs before the fusion outlines the chain into elementwise kernels or
@@ -903,6 +975,37 @@ def FoldConstantExtractsPass
   }];
   let dependentDialects = [
     "mlir::arith::ArithDialect"
+  ];
+}
+
+def FoldExtractSlicesPass
+    : Pass<"hip-fold-extract-slices", "mlir::func::FuncOp"> {
+  let summary = "Resolve `tensor.extract_slice` through the "
+                "`tensor.insert_slice` chain it reads";
+  let description = [{
+    Resolves a `tensor.extract_slice` through a chain of `tensor.insert_slice`
+    ops to the value it reads. A slice that lies inside what one
+    `insert_slice` wrote is read from the inserted value; a slice that
+    `insert_slice` did not touch is read from the tensor it wrote into. The
+    slice is replaced by the value the walk ends in when it reads all of it,
+    and by a slice of that value otherwise. The producers this leaves without
+    a reader are erased.
+
+    The canonical case is an ONNX `Slice` or `Split` that reads back an
+    operand of a `Concat`: the upstream folder resolves a slice only against
+    the `insert_slice` that produced its source, the last operand, so a read
+    of any other operand copies every operand into the concatenation first.
+
+    Only static, unit-stride, rank-preserving slices are resolved. A slice
+    that reads from more than one inserted value, an empty slice, and a
+    function without a resolvable slice are left unchanged.
+
+    Pipeline placement: in the shared ONNX-to-HIP head, after
+    `--convert-onnx-to-hip`, so that the fusion passes of both flows see the
+    reader next to the value it reads. Idempotent.
+  }];
+  let dependentDialects = [
+    "mlir::tensor::TensorDialect"
   ];
 }
 

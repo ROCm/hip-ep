@@ -11,7 +11,7 @@
 //   Before (rooted on onnx.InstanceNormalization):
 //     %g   = onnx.Constant dense<[0, G, -1]>        : tensor<3xi64>
 //     %r   = onnx.Reshape(%x, %g)                   : tensor<NxGxLxT>
-//     %n   = onnx.InstanceNormalization(%r, %ones, %zeros)   // length G
+//     %n   = onnx.InstanceNormalization(%r, %scale, %bias)   // length G
 //     %s   = onnx.Shape(%x)                         : tensor<Rxi64>
 //     %b   = onnx.Reshape(%n, %s)                   : tensor<NxCx...xT>
 //     %m   = onnx.Mul(%b, %gamma)                   // gamma [C,1,..] (opt.)
@@ -37,8 +37,14 @@
 //   * the second shape is Shape(%x), its ReshapeShapeFold form
 //     from_elements(index_cast(tensor.dim %x, i) or the static extent), or a
 //     constant equal to %x's static shape (0 allowed for axis 0 only);
-//   * the InstanceNormalization scale and bias are constant splats of 1 and
-//     0; any other per-group affine would have to be folded into gamma/beta;
+//   * the InstanceNormalization scale and bias are constants. Splats of 1
+//     and 0 leave gamma and beta as they are. Any other per-group values are
+//     folded into them at compile time, each group's value repeated for its
+//     C/G channels:
+//       gamma'[c] = gamma[c] * scale[g],  beta'[c] = gamma[c] * bias[g] +
+//       beta[c]
+//     so a Mul or Add whose operand is not a constant is then left behind the
+//     fused op instead of joining it;
 //   * gamma and beta must broadcast per channel: shape [C,1,...] of rank R-1
 //     or [1,C,1,...] of rank R, with %x's element type.
 //
@@ -85,6 +91,20 @@ std::optional<llvm::SmallVector<int64_t>> intConstant(mlir::Value v) {
   llvm::SmallVector<int64_t> values;
   for (const llvm::APInt &value : dense.getValues<llvm::APInt>())
     values.push_back(value.getSExtValue());
+  return values;
+}
+
+// The `count` values of a float constant, or nullopt when `v` is not an
+// inline float constant with that many elements.
+std::optional<llvm::SmallVector<double>> floatConstant(mlir::Value v,
+                                                       int64_t count) {
+  mlir::DenseElementsAttr dense = inlineConstant(v);
+  if (!dense || !mlir::isa<mlir::FloatType>(dense.getElementType()) ||
+      dense.getNumElements() != count)
+    return std::nullopt;
+  llvm::SmallVector<double> values;
+  for (const llvm::APFloat &value : dense.getValues<llvm::APFloat>())
+    values.push_back(value.convertToDouble());
   return values;
 }
 
@@ -259,9 +279,18 @@ struct GroupNormDecompositionFusion : public mlir::RewritePattern {
     if (!groupsOrNone)
       return rewriter.notifyMatchFailure(norm, "not Reshape(x, [0, G, -1])");
     int64_t groups = *groupsOrNone;
-    if (!isFloatSplat(norm->getOperand(1), 1.0) ||
-        !isFloatSplat(norm->getOperand(2), 0.0))
-      return rewriter.notifyMatchFailure(norm, "scale/bias are not 1 and 0");
+    // A per-group affine other than (1, 0) is folded into gamma and beta
+    // below, which needs its values.
+    bool plainNorm = isFloatSplat(norm->getOperand(1), 1.0) &&
+                     isFloatSplat(norm->getOperand(2), 0.0);
+    std::optional<llvm::SmallVector<double>> groupScale, groupBias;
+    if (!plainNorm) {
+      groupScale = floatConstant(norm->getOperand(1), groups);
+      groupBias = floatConstant(norm->getOperand(2), groups);
+      if (!groupScale || !groupBias)
+        return rewriter.notifyMatchFailure(
+            norm, "scale/bias are not per-group constants");
+    }
 
     mlir::Operation *restored = soleUser(norm->getResult(0));
     if (!isOnnxOp(restored, "onnx.Reshape") ||
@@ -280,6 +309,9 @@ struct GroupNormDecompositionFusion : public mlir::RewritePattern {
         return;
       mlir::Value other = otherOperand(user, current);
       if (!other || other == current || !isPerChannel(other, xType))
+        return;
+      // Folding the per-group affine into this operand needs its values.
+      if (!plainNorm && !inlineConstant(other))
         return;
       operand = other;
       chain.push_back(user);
@@ -340,8 +372,43 @@ struct GroupNormDecompositionFusion : public mlir::RewritePattern {
       state.addTypes(vectorType);
       return rewriter.create(state)->getResult(0);
     };
-    mlir::Value gammaVector = asVector(gamma, 1.0);
-    mlir::Value betaVector = asVector(beta, 0.0);
+    mlir::Value gammaVector, betaVector;
+    if (plainNorm) {
+      gammaVector = asVector(gamma, 1.0);
+      betaVector = asVector(beta, 0.0);
+    } else {
+      // gamma * (scale * n + bias) + beta, as one scale and one shift per
+      // channel. Channel c is in group c / (C / G).
+      std::optional<llvm::SmallVector<double>> gammaValues, betaValues;
+      if (gamma)
+        gammaValues = floatConstant(gamma, channels);
+      if (beta)
+        betaValues = floatConstant(beta, channels);
+      const llvm::fltSemantics &semantics =
+          mlir::cast<mlir::FloatType>(xType.getElementType())
+              .getFloatSemantics();
+      auto toElement = [&](double value) {
+        llvm::APFloat element(value);
+        bool losesInfo = false;
+        element.convert(semantics, llvm::APFloat::rmNearestTiesToEven,
+                        &losesInfo);
+        return element;
+      };
+      llvm::SmallVector<llvm::APFloat> scales, shifts;
+      int64_t channelsPerGroup = channels / groups;
+      for (int64_t channel : llvm::seq<int64_t>(0, channels)) {
+        int64_t group = channel / channelsPerGroup;
+        double channelGamma = gammaValues ? (*gammaValues)[channel] : 1.0;
+        double channelBeta = betaValues ? (*betaValues)[channel] : 0.0;
+        scales.push_back(toElement(channelGamma * (*groupScale)[group]));
+        shifts.push_back(
+            toElement(channelGamma * (*groupBias)[group] + channelBeta));
+      }
+      gammaVector = makeConstant(mlir::DenseElementsAttr::get(
+          vectorType, llvm::ArrayRef<llvm::APFloat>(scales)));
+      betaVector = makeConstant(mlir::DenseElementsAttr::get(
+          vectorType, llvm::ArrayRef<llvm::APFloat>(shifts)));
+    }
 
     auto si64 = mlir::IntegerType::get(rewriter.getContext(), 64,
                                        mlir::IntegerType::Signed);

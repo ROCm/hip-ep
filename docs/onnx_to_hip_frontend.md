@@ -97,7 +97,12 @@ then `Div` by `Sqrt` / `Pow(., 0.5)` or `Mul` by `Reciprocal(Sqrt)` /
 `Pow(., -0.5)` / `Div(1, Sqrt)`, with an optional per-channel scale and bias)
 in f16 or f32 lowers to those HIP ops, and `hip-fold-layer-norm` folds the
 chain into one `hip.layer_norm`, redirecting shape queries on the intermediates
-to the input; a rank above 4 is matched through its collapse/expand pack. The
+to the input; a rank above 4 is matched through its collapse/expand pack. A
+chain over one axis in front of the last one, such as LayerNorm2d over the
+channels of an NCHW tensor with its scale and bias as `[C, 1, 1]`, is folded
+into `hip.transpose`, `hip.layer_norm` over the last axis and the inverse
+`hip.transpose`; on the rocMLIR path a neighbouring conv kernel takes the
+transpose as a view. The
 pass works on HIP ops and runs in the shared ONNX->HIP head right after
 `hip-fold-batchnorm`, so any frontend that emits these ops gets it, and on the
 rocMLIR path it runs before the fusion outlines the chain into kernels. The

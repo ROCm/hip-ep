@@ -2,14 +2,17 @@
 // Licensed under the MIT License.
 
 // Verify the exported GroupNorm decomposition
-//   Reshape(x, [0, G, -1]) -> InstanceNormalization(1, 0) -> Reshape(_, Shape(x))
+//   Reshape(x, [0, G, -1]) -> InstanceNormalization(s, b) -> Reshape(_, Shape(x))
 //   -> [Mul gamma] -> [Add beta] -> [x * Sigmoid(x)]
 // fuses to one hip.group_norm (channels_last = 0).
 //
 // 1. Full chain with SiLU, dynamic batch and spatial extents
 // 2. Static shapes, second reshape by constant, no SiLU
 // 3. Add only (gamma becomes ones), rank-4 [1,C,1,1] beta
-// 4. InstanceNormalization scale is not 1: stays unfused
+// 4. InstanceNormalization scale is a constant other than 1: folded into gamma
+// 4a. Per-group scale and bias with constant gamma and beta: folded per channel
+// 4b. Per-group scale with a runtime gamma: the Mul stays behind the fused op
+// 4c. InstanceNormalization scale is not an inline constant: stays unfused
 // 5. Second reshape is not x's shape: stays unfused
 // 6. An intermediate has a second use: stays unfused
 
@@ -106,9 +109,67 @@ module {
     return %y : tensor<1x8x4x4xf32>
   }
 
+  // Every group is scaled by 2: gamma is 2 for every channel, beta 0.
   // CHECK-LABEL: func.func @decomposed_scaled_instance_norm
-  // CHECK: hip.instance_norm
-  // CHECK-NOT: hip.group_norm
+  // CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<1x8x4x4xf32>)
+  // CHECK-DAG: %[[GAMMA:.*]] = hip.constant {{.*}}dense<2.000000e+00> : tensor<8xf32>
+  // CHECK-DAG: %[[BETA:.*]] = hip.constant {{.*}}dense<0.000000e+00> : tensor<8xf32>
+  // CHECK-NOT: hip.instance_norm
+  // CHECK: hip.group_norm(%[[CTX]]) ins(%[[X]], %[[GAMMA]], %[[BETA]] :
+  // CHECK-SAME: groups = 4
+
+  // Group g scales by s[g] and shifts by b[g]; channel c is in group c / 2:
+  //   gamma'[c] = gamma[c] * s[g]          = [1, 2, 2, 4, 3, 6, 4, 8]
+  //   beta'[c]  = gamma[c] * b[g] + beta   = [0.75, 1.25, -0.25, -0.75,
+  //                                           0.5, 0.75, 0.25, 0.25]
+  func.func @decomposed_per_group_affine(%x: tensor<1x8x4x4xf32>) -> tensor<1x8x4x4xf32> {
+    %g = "onnx.Constant"() {value = dense<[0, 4, -1]> : tensor<3xi64>} : () -> tensor<3xi64>
+    %scale = "onnx.Constant"() {value = dense<[1.0, 2.0, 3.0, 4.0]> : tensor<4xf32>} : () -> tensor<4xf32>
+    %bias = "onnx.Constant"() {value = dense<[0.5, -0.5, 0.25, 0.0]> : tensor<4xf32>} : () -> tensor<4xf32>
+    %gamma = "onnx.Constant"() {value = dense<[[[1.0]], [[2.0]], [[1.0]], [[2.0]], [[1.0]], [[2.0]], [[1.0]], [[2.0]]]> : tensor<8x1x1xf32>} : () -> tensor<8x1x1xf32>
+    %beta = "onnx.Constant"() {value = dense<0.25> : tensor<8x1x1xf32>} : () -> tensor<8x1x1xf32>
+    %r = "onnx.Reshape"(%x, %g) : (tensor<1x8x4x4xf32>, tensor<3xi64>) -> tensor<1x4x32xf32>
+    %n = "onnx.InstanceNormalization"(%r, %scale, %bias) : (tensor<1x4x32xf32>, tensor<4xf32>, tensor<4xf32>) -> tensor<1x4x32xf32>
+    %s = "onnx.Shape"(%x) : (tensor<1x8x4x4xf32>) -> tensor<4xi64>
+    %b = "onnx.Reshape"(%n, %s) : (tensor<1x4x32xf32>, tensor<4xi64>) -> tensor<1x8x4x4xf32>
+    %m = "onnx.Mul"(%b, %gamma) : (tensor<1x8x4x4xf32>, tensor<8x1x1xf32>) -> tensor<1x8x4x4xf32>
+    %y = "onnx.Add"(%m, %beta) : (tensor<1x8x4x4xf32>, tensor<8x1x1xf32>) -> tensor<1x8x4x4xf32>
+    return %y : tensor<1x8x4x4xf32>
+  }
+
+  // CHECK-LABEL: func.func @decomposed_per_group_affine
+  // CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<1x8x4x4xf32>)
+  // CHECK-DAG: %[[GAMMA:.*]] = hip.constant {{.*}}dense<[1.000000e+00, 2.000000e+00, 2.000000e+00, 4.000000e+00, 3.000000e+00, 6.000000e+00, 4.000000e+00, 8.000000e+00]> : tensor<8xf32>
+  // CHECK-DAG: %[[BETA:.*]] = hip.constant {{.*}}dense<[7.500000e-01, 1.250000e+00, -2.500000e-01, -7.500000e-01, 5.000000e-01, 7.500000e-01, 2.500000e-01, 2.500000e-01]> : tensor<8xf32>
+  // CHECK-NOT: hip.instance_norm
+  // CHECK: %[[Y:.*]] = hip.group_norm(%[[CTX]]) ins(%[[X]], %[[GAMMA]], %[[BETA]] :
+  // CHECK-SAME: groups = 4
+  // CHECK-NOT: hip.mul
+  // CHECK-NOT: hip.add
+  // CHECK: return %[[Y]]
+
+  // gamma is computed at run time, so the per-group scale cannot be folded
+  // into it: the fused op carries the per-group affine and the Mul stays.
+  func.func @decomposed_per_group_runtime_gamma(%x: tensor<1x8x4x4xf32>, %gamma: tensor<8x1x1xf32>) -> tensor<1x8x4x4xf32> {
+    %g = "onnx.Constant"() {value = dense<[0, 4, -1]> : tensor<3xi64>} : () -> tensor<3xi64>
+    %scale = "onnx.Constant"() {value = dense<[1.0, 2.0, 3.0, 4.0]> : tensor<4xf32>} : () -> tensor<4xf32>
+    %bias = "onnx.Constant"() {value = dense<[0.5, -0.5, 0.25, 0.0]> : tensor<4xf32>} : () -> tensor<4xf32>
+    %r = "onnx.Reshape"(%x, %g) : (tensor<1x8x4x4xf32>, tensor<3xi64>) -> tensor<1x4x32xf32>
+    %n = "onnx.InstanceNormalization"(%r, %scale, %bias) : (tensor<1x4x32xf32>, tensor<4xf32>, tensor<4xf32>) -> tensor<1x4x32xf32>
+    %s = "onnx.Shape"(%x) : (tensor<1x8x4x4xf32>) -> tensor<4xi64>
+    %b = "onnx.Reshape"(%n, %s) : (tensor<1x4x32xf32>, tensor<4xi64>) -> tensor<1x8x4x4xf32>
+    %y = "onnx.Mul"(%b, %gamma) : (tensor<1x8x4x4xf32>, tensor<8x1x1xf32>) -> tensor<1x8x4x4xf32>
+    return %y : tensor<1x8x4x4xf32>
+  }
+
+  // CHECK-LABEL: func.func @decomposed_per_group_runtime_gamma
+  // CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<1x8x4x4xf32>, %[[RG:.*]]: tensor<8x1x1xf32>)
+  // CHECK-DAG: %[[GAMMA:.*]] = hip.constant {{.*}}dense<[1.000000e+00, 1.000000e+00, 2.000000e+00, 2.000000e+00, 3.000000e+00, 3.000000e+00, 4.000000e+00, 4.000000e+00]> : tensor<8xf32>
+  // CHECK-DAG: %[[BETA:.*]] = hip.constant {{.*}}dense<[5.000000e-01, 5.000000e-01, -5.000000e-01, -5.000000e-01, 2.500000e-01, 2.500000e-01, 0.000000e+00, 0.000000e+00]> : tensor<8xf32>
+  // CHECK-NOT: hip.instance_norm
+  // CHECK: %[[N:.*]] = hip.group_norm(%[[CTX]]) ins(%[[X]], %[[GAMMA]], %[[BETA]] :
+  // CHECK-SAME: groups = 4
+  // CHECK: hip.mul(%[[CTX]]) ins(%[[N]], %[[RG]]
 
   // An externally backed scale cannot be inspected at compile time, so the
   // chain is left as InstanceNorm rather than assumed to be ones.

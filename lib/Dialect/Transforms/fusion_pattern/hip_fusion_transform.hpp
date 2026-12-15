@@ -34,7 +34,9 @@
 #include "gelu_fusion.hpp"
 #include "linear_attention_group_fold.hpp"
 #include "matmul_nbits_group.hpp"
+#include "pad_pad_fusion.hpp"
 #include "patch_embed_conv_to_gemm.hpp"
+#include "reduce_chain_fusion.hpp"
 #include "scaled_masked_softmax_fusion.hpp"
 #include "swiglu_fusion.hpp"
 #include "transpose_removal/transpose_removal.hpp"
@@ -860,8 +862,15 @@ constexpr unsigned kGeluFusionBenefit = 2;
 /// The only pattern rooted at `hip.linear_attention`.
 constexpr unsigned kLinearAttentionGroupFoldBenefit = 1;
 
+/// The only pattern rooted at `hip.pad`.
+constexpr unsigned kPadPadFusionBenefit = 1;
+
 /// The only pattern rooted at `hip.miopen.softmax`.
 constexpr unsigned kScaledMaskedSoftmaxFusionBenefit = 1;
+
+/// The only pattern rooted at `hip.reduce_sum`, `hip.reduce_mean`,
+/// `hip.reduce_max` and `hip.reduce_min`.
+constexpr unsigned kReduceChainFusionBenefit = 1;
 
 /// apply this directory's patterns to every function body in module, failure
 /// means the embedded PDLL patterns will not parse or the driver failed
@@ -881,10 +890,14 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
   populateSwigluFusionPattern(patterns,
                               mlir::PatternBenefit(kSwigluFusionBenefit));
   populateGeluFusionPattern(patterns, mlir::PatternBenefit(kGeluFusionBenefit));
+  populateReduceChainFusionPattern(
+      patterns, mlir::PatternBenefit(kReduceChainFusionBenefit));
   populateLinearAttentionGroupFoldPattern(
       patterns, mlir::PatternBenefit(kLinearAttentionGroupFoldBenefit));
   populateScaledMaskedSoftmaxFusionPattern(
       patterns, mlir::PatternBenefit(kScaledMaskedSoftmaxFusionBenefit));
+  populatePadPadFusionPattern(patterns,
+                              mlir::PatternBenefit(kPadPadFusionBenefit));
 
   // pdl patterns here
   if (pdlBuffer.getBufferSize() != 0) {
