@@ -247,3 +247,63 @@ class TestPointwiseOverDepthToSpace:
         )
         tol = 1e-4 if dtype == np.float32 else 3e-2
         compare_outputs(actual, expected, atol=tol, rtol=tol)
+
+
+def _expand_model(dtype, in_shape, out_shape, form, two_inputs):
+    """Mul(Add(B(x0), 0.5), 2) with B an Expand or a Tile to `out_shape`;
+    with `two_inputs`, Add(B(x0), B(x1)) instead."""
+    tp = np_to_onnx_type(dtype)
+    inits = []
+    if not two_inputs:
+        inits += [
+            numpy_helper.from_array(np.array(0.5, dtype), "half"),
+            numpy_helper.from_array(np.array(2.0, dtype), "two"),
+        ]
+    if form == "expand":
+        inits.append(numpy_helper.from_array(np.array(out_shape, np.int64), "shape"))
+    else:
+        reps = [o // i for o, i in zip(out_shape, in_shape)]
+        inits.append(numpy_helper.from_array(np.array(reps, np.int64), "shape"))
+    op = "Expand" if form == "expand" else "Tile"
+    names = ["x0", "x1"] if two_inputs else ["x0"]
+    nodes = [helper.make_node(op, [n, "shape"], [f"b{i}"]) for i, n in enumerate(names)]
+    if two_inputs:
+        nodes.append(helper.make_node("Add", ["b0", "b1"], ["y"]))
+    else:
+        nodes += [
+            helper.make_node("Add", ["b0", "half"], ["s"]),
+            helper.make_node("Mul", ["s", "two"], ["y"]),
+        ]
+    return make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info(n, tp, in_shape) for n in names],
+        [helper.make_tensor_value_info("y", tp, out_shape)],
+        initializers=inits,
+        opset=18,
+    )
+
+
+class TestPointwiseOverBroadcast:
+    """Pointwise ops on a broadcast tensor (Expand, or a Tile, which lowers to
+    a broadcast between reshapes) run on the broadcast input. Adding 0.5 and
+    multiplying by 2 are exact on these values, so the results match
+    exactly."""
+
+    @pytest.mark.parametrize("form", ["expand", "tile"])
+    @pytest.mark.parametrize("dtype", [np.float32, np.float16])
+    def test_scalar_ops(self, model_runner, form, dtype):
+        in_shape = [1, 8, 1, 1] if form == "expand" else [1, 8, 3, 2]
+        out_shape = [1, 8, 12, 10] if form == "expand" else [1, 8, 12, 10]
+        model = _expand_model(dtype, in_shape, out_shape, form, two_inputs=False)
+        actual, expected = model_runner.run_sample(model, _inputs(dtype, [in_shape]))
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    @pytest.mark.parametrize("form", ["expand", "tile"])
+    def test_add_of_two(self, model_runner, form):
+        in_shape = [2, 4, 1] if form == "expand" else [2, 4, 3]
+        out_shape = [2, 4, 6]
+        model = _expand_model(np.float32, in_shape, out_shape, form, two_inputs=True)
+        actual, expected = model_runner.run_sample(
+            model, _inputs(np.float32, [in_shape, in_shape])
+        )
+        compare_outputs(actual, expected, atol=0, rtol=0)
