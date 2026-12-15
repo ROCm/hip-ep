@@ -45,15 +45,20 @@ __global__ void winograd_f23_weight_kernel(const __half* __restrict__ g,
   auto store = [&](int i, int j, float v) {
     u[(static_cast<int64_t>(i) * 3 + j) * kc + idx] = __float2half(v);
   };
+  // Computed in fp32 and rounded to half once. The scale keeps every stored
+  // value, and every partial sum of the conv kernel's column transform, at
+  // most the largest weight in magnitude; the T store's middle column is
+  // halved for the same reason (the kernel adds it to 0.5 * (T0 + T2)).
   for (int j = 0; j < 3; ++j) {
     if (full_transform) {
       for (int i = 0; i < 3; ++i)
-        store(i, j, w[i][j]);
+        store(i, j, HIP_WINOGRAD_FILTER_SCALE * w[i][j]);
     } else {
-      store(0, j, w[0][j]);
-      store(1, j, 0.5f * (w[0][j] + w[1][j] + w[2][j]));
-      store(2, j, 0.5f * (w[0][j] - w[1][j] + w[2][j]));
-      store(3, j, w[2][j]);
+      const float s = HIP_WINOGRAD_FILTER_SCALE * (j == 1 ? 0.5f : 1.0f);
+      store(0, j, s * w[0][j]);
+      store(1, j, s * (0.5f * (w[0][j] + w[1][j] + w[2][j])));
+      store(2, j, s * (0.5f * (w[0][j] - w[1][j] + w[2][j])));
+      store(3, j, s * w[2][j]);
     }
   }
 }

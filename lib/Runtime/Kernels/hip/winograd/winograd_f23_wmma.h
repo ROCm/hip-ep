@@ -396,31 +396,69 @@ wmma_quad_asm(A a0, vec<half, 8> b0, A a1, vec<half, 8> b1, A a2,
 //               | 0  1  1  0 |                   | 0  1 -1 -1 |
 //               | 0 -1  1  0 |
 //               | 0  1  0 -1 |
+//
+// Value range. A transformed input value is a sum of up to four inputs and a
+// transformed filter value 2.25 times a weight, both formed in fp16 (the WMMA
+// operands), so the plain transforms would round to infinity for finite
+// inputs or weights whose direct conv is finite. The kernel therefore works
+// on scaled operands: the input transform returns V / 4 and the filter store
+// holds the filter scaled by 1 / 4 (HIP_WINOGRAD_FILTER_SCALE), so no
+// transformed value or partial sum exceeds the largest input or weight, and
+// the output transform multiplies the fp32 accumulators by 16
+// (winograd_output_scale). The scalings are by powers of two, so they are exact and the
+// result is that of the unscaled transforms, except where a scaled value is
+// subnormal (below 2^-14: an input or weight below 2^-12), which is then held
+// to an absolute 2^-25.
+constexpr float winograd_input_scale = 0.25f;
+constexpr float winograd_output_scale =
+    1.0f / (winograd_input_scale * HIP_WINOGRAD_FILTER_SCALE);
+
+// The first pass of the input transform on one column, scaled by
+// winograd_input_scale: t = q * (B^T d).
+//   t0 = q d0 - q d2;  t1 = q d1 + q d2;  t2 = q d2 - q d1;  t3 = q d1 - q d3
+// Two forms, with the same values except for a subnormal q d:
+// - PRE false: the scale is folded into the pass. q d1 and q d2 are formed
+//   once and the two differences with d0 and d3 are one fma each, so the pass
+//   costs two multiplies more than the unscaled one, and no partial value is
+//   larger than an input. It keeps q d1 and q d2 live next to the inputs.
+// - PRE true: the caller has scaled the inputs (one multiply per value, in
+//   place), and this is the unscaled pass. For the general instances, whose
+//   register allocation has no room for the two extra values.
+// Contraction is off so that the compiler keeps the form written here (the
+// register allocation of the instances depends on it).
+template <bool PRE, class T>
+__device__ inline void winograd_input_rows_f23(T d0, T d1, T d2, T d3, T &t0,
+                                               T &t1, T &t2, T &t3) {
+#pragma clang fp contract(off)
+  if constexpr (PRE) {
+    t0 = d0 - d2;
+    t1 = d1 + d2;
+    t2 = d2 - d1;
+    t3 = d1 - d3;
+  } else {
+    const half q = winograd_input_scale;
+    const T h1 = d1 * q;
+    const T h2 = d2 * q;
+    t0 = __builtin_elementwise_fma(d0, T(q), -h2);
+    t1 = h1 + h2;
+    t2 = h2 - h1;
+    t3 = __builtin_elementwise_fma(-d3, T(q), h1);
+  }
+}
 
 __device__ inline array<half, 16>
 winograd_input_transform_f23(const array<half, 16> &d_arr) {
   using h2 = vec<half, 2>;
-  // First pass B^T d: per-row sub/add of 4 columns. All 4 columns are
+  // First pass q B^T d: per-row sub/add of 4 columns. All 4 columns are
   // independent so we express each row as TWO packed half2 ops --
   // generates v_pk_add_f16 / v_pk_sub_f16.
   const h2 *dp = as_vec<2>(d_arr.data());
-  const h2 d0_lo = dp[0]; // d[0,0..1]
-  const h2 d0_hi = dp[1]; // d[0,2..3]
-  const h2 d1_lo = dp[2];
-  const h2 d1_hi = dp[3];
-  const h2 d2_lo = dp[4];
-  const h2 d2_hi = dp[5];
-  const h2 d3_lo = dp[6];
-  const h2 d3_hi = dp[7];
-
-  const h2 t0_lo = d0_lo - d2_lo;
-  const h2 t0_hi = d0_hi - d2_hi;
-  const h2 t1_lo = d1_lo + d2_lo;
-  const h2 t1_hi = d1_hi + d2_hi;
-  const h2 t2_lo = d2_lo - d1_lo;
-  const h2 t2_hi = d2_hi - d1_hi;
-  const h2 t3_lo = d1_lo - d3_lo;
-  const h2 t3_hi = d1_hi - d3_hi;
+  h2 t0_lo, t1_lo, t2_lo, t3_lo;
+  h2 t0_hi, t1_hi, t2_hi, t3_hi;
+  winograd_input_rows_f23<false>(dp[0], dp[2], dp[4], dp[6], t0_lo, t1_lo,
+                                 t2_lo, t3_lo);
+  winograd_input_rows_f23<false>(dp[1], dp[3], dp[5], dp[7], t0_hi, t1_hi,
+                                 t2_hi, t3_hi);
 
   // Second pass d B: V[i,j] in terms of t[i,*].
   //   V[i,0] = t[i,0] - t[i,2]
@@ -441,19 +479,18 @@ winograd_input_transform_f23(const array<half, 16> &d_arr) {
   return v;
 }
 
-// Element-generic B^T d B input transform: same math as above over an element
-// type T. The packed input path runs it on channel-pair words
+// Element-generic input transform q B^T d B: same math as above over an
+// element type T. The packed input path runs it on channel-pair words
 // (T = vec<half, 2>), so each half sees the operands of the single-channel
-// transform.
-template <class T>
+// transform. With PRE, d is already q d (winograd_input_rows_f23).
+template <bool PRE, class T>
 __device__ inline void winograd_input_transform_f23_vec(const array<T, 16> &d,
                                                         array<T, 16> &v) {
   array<T, 16> t;
   repeat_c<4>([&](auto j) {
-    t[0 * 4 + j] = d[0 * 4 + j] - d[2 * 4 + j];
-    t[1 * 4 + j] = d[1 * 4 + j] + d[2 * 4 + j];
-    t[2 * 4 + j] = d[2 * 4 + j] - d[1 * 4 + j];
-    t[3 * 4 + j] = d[1 * 4 + j] - d[3 * 4 + j];
+    winograd_input_rows_f23<PRE>(d[0 * 4 + j], d[1 * 4 + j], d[2 * 4 + j],
+                                 d[3 * 4 + j], t[0 * 4 + j], t[1 * 4 + j],
+                                 t[2 * 4 + j], t[3 * 4 + j]);
   });
   repeat_c<4>([&](auto i) {
     v[i * 4 + 0] = t[i * 4 + 0] - t[i * 4 + 2];
@@ -663,13 +700,12 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
     const vec<float, 8> s0 = m0 + m1 + m2;
     const vec<float, 8> s1 = m1 - m2 - m3;
     // A^T left multiply, accumulated incrementally into y. The
-    // coefficients at[r][wp_i] are exactly 0 / +1 / -1, so the whole
-    // 8-row update is one packed vec add/sub. With coef_r a constexpr +-1.0,
-    // the `coef_r * s` multiply folds to an identity/negate at -O3, so this is
-    // bit-identical to the scalar form. y[r*2+0] takes output column c=0 (s0),
-    // y[r*2+1] takes column c=1 (s1).
+    // coefficients at[r][wp_i] are exactly 0 / +1 / -1, times
+    // winograd_output_scale (the M here are those of the scaled operands, so
+    // y is the conv result), so the whole 8-row update is one fma per value.
+    // y[r*2+0] takes output column c=0 (s0), y[r*2+1] takes column c=1 (s1).
     repeat_c<2>([&](auto r) {
-      constexpr float coef_r = at[r][wp_i_val];
+      constexpr float coef_r = at[r][wp_i_val] * winograd_output_scale;
       if constexpr (coef_r != 0.f) {
         y[k_idx_val][r * 2 + 0] = y[k_idx_val][r * 2 + 0] + coef_r * s0;
         y[k_idx_val][r * 2 + 1] = y[k_idx_val][r * 2 + 1] + coef_r * s1;
@@ -833,10 +869,14 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
                     vec<half, 2>, __builtin_amdgcn_perm(
                                       raw[vc][2 * pr + 1][i][word],
                                       raw[vc][2 * pr][i][word], w_pair_sel[j]));
+                // The general instances scale the words here, in place (the
+                // value range note at the input transform).
+                if constexpr (not FULL_TILES)
+                  d[i * 4 + j] = d[i * 4 + j] * half(winograd_input_scale);
               });
             });
             array<vec<half, 2>, 16> v;
-            winograd_input_transform_f23_vec(d, v);
+            winograd_input_transform_f23_vec<not FULL_TILES>(d, v);
             repeat_c<16>([&](auto wp) { v_pair[vc][pr][wp] = v[wp]; });
           });
         });
@@ -883,7 +923,10 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
     // both cases apply_gt then finishes the column transform U = T*G^T at
     // the WMMA dispatch.
     //   T[0,j]=g0; T[1,j]=.5(g0+g1+g2); T[2,j]=.5(g0-g1+g2); T[3,j]=g2  (FT)
-    //   U[i,0]=T0; U[i,1]=.5((T0+T2)+T1); U[i,2]=.5((T0+T2)-T1); U[i,3]=T2
+    //   U[i,0]=T0; U[i,1]=.5(T0+T2)+.5 T1; U[i,2]=.5(T0+T2)-.5 T1; U[i,3]=T2
+    // Both stores are scaled by HIP_WINOGRAD_FILTER_SCALE, and the T store
+    // holds its middle column halved (.5 T1), so that no partial sum here is
+    // larger than a weight (the value range note at the input transform).
     // u_sh strides are [3*K*C, K*C, C, 1] for either first-dim size (3 or
     // 4). t_off computes a byte offset, load_t does one b128 (8 fp16) load.
     static_assert(CB % 8 == 0, "CB must be a multiple of 8 for b128 U loads");
@@ -910,12 +953,13 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
     struct t_triple {
       vec<half, 8> t0, t1, t2;
     };
-    auto apply_gt = [&](vec<half, 8> t0, vec<half, 8> t1,
+    auto apply_gt = [&](vec<half, 8> t0, vec<half, 8> t1h,
                         vec<half, 8> t2) -> u_row {
       const half half_c = 0.5f;
-      // u0 = t0; u3 = t2; u1 = 0.5*((t0+t2) + t1); u2 = 0.5*((t0+t2) - t1)
-      vec<half, 8> s = t0 + t2;
-      return u_row{t0, (s + t1) * half_c, (s - t1) * half_c, t2};
+      // t1h = 0.5 * t1. u0 = t0; u3 = t2; u1 = 0.5*(t0+t2) + t1h;
+      // u2 = 0.5*(t0+t2) - t1h
+      vec<half, 8> s = (t0 + t2) * half_c;
+      return u_row{t0, s + t1h, s - t1h, t2};
     };
     // Return the 4 rows of T (each = 3 columns of 8 c values) for (k,
     // c_abs). FT loads the raw 3x3 g (9 b128 loads) and applies the row
@@ -939,12 +983,16 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
         const vec<half, 8> g21 = ld(2, 1);
         const vec<half, 8> g22 = ld(2, 2);
         const half hc = 0.5f;
-        r[0] = t_triple{g00, g01, g02};
-        r[1] = t_triple{(g00 + g10 + g20) * hc, (g01 + g11 + g21) * hc,
+        // The middle column halved (t1h of apply_gt).
+        const vec<half, 8> h01 = g01 * hc;
+        const vec<half, 8> h11 = g11 * hc;
+        const vec<half, 8> h21 = g21 * hc;
+        r[0] = t_triple{g00, h01, g02};
+        r[1] = t_triple{(g00 + g10 + g20) * hc, (h01 + h11 + h21) * hc,
                         (g02 + g12 + g22) * hc};
-        r[2] = t_triple{(g00 - g10 + g20) * hc, (g01 - g11 + g21) * hc,
+        r[2] = t_triple{(g00 - g10 + g20) * hc, (h01 - h11 + h21) * hc,
                         (g02 - g12 + g22) * hc};
-        r[3] = t_triple{g20, g21, g22};
+        r[3] = t_triple{g20, h21, g22};
       }
       return r;
     };

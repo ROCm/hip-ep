@@ -643,18 +643,11 @@ def _make_range_model(c, k, h, w, wts):
 
 
 class TestConvWinogradValueRange:
-    """Known limitation: the input transform runs in fp16 and sums up to four
-    inputs, so inputs above 65504 / 4 in the worst sign pattern give an
-    infinite transformed value, and the output is then non-finite where the
-    direct conv is finite ("Value range" in docs/design/winograd-conv.md).
-    The case is kept as an expected failure until the range is handled."""
+    """The Winograd conv is finite wherever the direct fp16 conv is: the
+    kernel works on the input and the filter scaled by 1/4, so that neither
+    fp16 transform (sums of four inputs, 2.25 times a weight) can overflow,
+    and scales the fp32 accumulators back by 16."""
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="fp16 input transform: 4 * 20000 rounds to infinity (Value "
-        "range in docs/design/winograd-conv.md); HIPDNN_EP_WINOGRAD=0 runs "
-        "the conv on the direct path",
-    )
     def test_input_transform_sum_of_four(self, model_runner, monkeypatch, tmp_path):
         """The transformed input value 4 * 20000 = 80000 is above the fp16
         maximum; the conv output (32 at [0, 0, 2, 2]) is far inside it."""
@@ -677,25 +670,80 @@ class TestConvWinogradValueRange:
             got, np.asarray(expected[0]).astype(np.float64), atol=2e-2, rtol=2e-3
         )
 
-    def test_inputs_inside_the_range(self, model_runner, monkeypatch, tmp_path):
-        """The same pattern at 16000 (4 * 16000 is finite in fp16) matches
-        the direct result."""
-        c = k = 16
-        h = w = 6
-        x = np.zeros([1, c, h, w], np.float16)
-        v = np.array([1, 0, -1, 0], np.float32)
-        x[0, :, 1:5, 1:5] = (16000.0 * np.outer(v, v)).astype(np.float16)
-        wts = np.zeros([k, c, 3, 3], np.float16)
-        wts[:, :, 0, 0] = np.float16(1e-4)
+    @pytest.mark.parametrize("c,k,h,w", [(16, 16, 6, 6), (40, 24, 9, 11)])
+    @pytest.mark.parametrize("peak", [16400.0, 40000.0, 65504.0])
+    def test_large_finite_inputs(
+        self, model_runner, monkeypatch, tmp_path, peak, c, k, h, w
+    ):
+        """Inputs up to the fp16 maximum, in a checkerboard of signs (the
+        pattern that maximises the transformed values), and small weights."""
+        rng = np.random.default_rng(211)
+        sign = np.where((np.indices([h, w]).sum(axis=0) % 2) == 0, 1.0, -1.0)
+        x = (peak * sign * rng.uniform(0.5, 1.0, [1, c, h, w])).astype(np.float16)
+        wts = rng.uniform(-1.0, 1.0, [k, c, 3, 3]) * (1e-2 / c)
+        wts = wts.astype(np.float16)
         actual, _, _ = _run_expecting_one_winograd(
             model_runner, monkeypatch, tmp_path, _make_range_model(c, k, h, w, wts), x
         )
         got = np.asarray(actual[0]).astype(np.float64)
         ref = _conv_exact(x, wts)
-        assert np.all(np.isfinite(got))
-        # The products of the transformed values (6.4 each) cancel to the
-        # outputs, so the tolerance is relative to the largest output (25.6).
-        np.testing.assert_allclose(got, ref, atol=4e-3 * np.abs(ref).max(), rtol=0)
+        assert np.all(np.abs(ref) < 65504.0)
+        assert np.all(np.isfinite(got)), "the Winograd conv overflowed"
+        rel = np.linalg.norm(got - ref) / np.linalg.norm(ref)
+        assert rel < 4e-3, f"rel_l2 {rel:.2e}"
+
+    def test_small_inputs(self, model_runner, monkeypatch, tmp_path):
+        """Inputs near the smallest normal fp16 values: the scaled input is
+        subnormal, and the result stays within the fp16 rounding of the
+        output."""
+        c, k, h, w = 32, 32, 12, 14
+        rng = np.random.default_rng(223)
+        x = rng.uniform(-2e-4, 2e-4, [1, c, h, w]).astype(np.float16)
+        wts = rng.uniform(-1.0, 1.0, [k, c, 3, 3]).astype(np.float16)
+        actual, _, _ = _run_expecting_one_winograd(
+            model_runner, monkeypatch, tmp_path, _make_range_model(c, k, h, w, wts), x
+        )
+        got = np.asarray(actual[0]).astype(np.float64)
+        ref = _conv_exact(x, wts)
+        rel = np.linalg.norm(got - ref) / np.linalg.norm(ref)
+        assert rel < 4e-3, f"rel_l2 {rel:.2e}"
+
+    @pytest.mark.parametrize("c,k,h,w", [(16, 16, 6, 6), (40, 24, 9, 11)])
+    @pytest.mark.parametrize("peak", [14600.0, 30000.0, 65504.0])
+    def test_large_finite_weights(
+        self, model_runner, monkeypatch, tmp_path, peak, c, k, h, w
+    ):
+        """Weights up to the fp16 maximum with the signs that maximise the
+        transformed filter (2.25 times a weight), and small inputs."""
+        rng = np.random.default_rng(227)
+        sign = np.where((np.indices([3, 3]).sum(axis=0) % 2) == 0, 1.0, -1.0)
+        wts = (peak * sign * rng.uniform(0.5, 1.0, [k, c, 3, 3])).astype(np.float16)
+        x = (rng.uniform(-1.0, 1.0, [1, c, h, w]) * (1e-2 / c)).astype(np.float16)
+        actual, _, _ = _run_expecting_one_winograd(
+            model_runner, monkeypatch, tmp_path, _make_range_model(c, k, h, w, wts), x
+        )
+        got = np.asarray(actual[0]).astype(np.float64)
+        ref = _conv_exact(x, wts)
+        assert np.all(np.abs(ref) < 65504.0)
+        assert np.all(np.isfinite(got)), "the Winograd conv overflowed"
+        rel = np.linalg.norm(got - ref) / np.linalg.norm(ref)
+        assert rel < 4e-3, f"rel_l2 {rel:.2e}"
+
+    def test_small_weights(self, model_runner, monkeypatch, tmp_path):
+        """Weights near the smallest normal fp16 values: the scaled filter is
+        subnormal, and the result stays within the fp16 rounding of the
+        output."""
+        c, k, h, w = 32, 32, 12, 14
+        rng = np.random.default_rng(229)
+        wts = rng.uniform(-2e-4, 2e-4, [k, c, 3, 3]).astype(np.float16)
+        x = rng.uniform(-1.0, 1.0, [1, c, h, w]).astype(np.float16)
+        actual, _, _ = _run_expecting_one_winograd(
+            model_runner, monkeypatch, tmp_path, _make_range_model(c, k, h, w, wts), x
+        )
+        got = np.asarray(actual[0]).astype(np.float64)
+        ref = _conv_exact(x, wts)
+        rel = np.linalg.norm(got - ref) / np.linalg.norm(ref)
+        assert rel < 4e-3, f"rel_l2 {rel:.2e}"
 
 class TestConvWinogradGridZ:
     """Tile groups past the grid's y limit (65535) continue in z. A

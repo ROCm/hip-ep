@@ -26,7 +26,8 @@ path is untested (no CI slice ships gfx12). `HIPDNN_EP_WINOGRAD=0` turns it off.
 4. `hip.winograd_conv` lowers to one call, `wrap_winograd_conv`, with the
    shape, the configuration, the epilogue and a nullable residual. On its
    first call the runtime rewrites the constant filter into the kernel's store
-   (C innermost: `T = G g` as `[4, 3, K, C]`, or the raw `g` as `[3, 3, K, C]`),
+   (C innermost: `T = G g` as `[4, 3, K, C]`, or the raw `g` as `[3, 3, K, C]`;
+   scaled, see "Value range"),
    kept in the op state. Each call then launches the instance through
    `hip_winograd_f23_conv_f16`. Nothing is built or timed at compile time.
 
@@ -171,21 +172,35 @@ picks the instance of each admitted conv by shape alone: `4,1,0` by default,
 ## Value range
 
 The products run on fp16 WMMA operands, so both transforms are computed in
-fp16; only the accumulation and the epilogue are fp32. This narrows the range
-in which the result stays finite, compared with a direct fp16 conv:
+fp16; only the accumulation and the epilogue are fp32. A transformed input
+value is a sum or difference of up to four inputs, and a transformed filter
+value is up to 2.25 times a weight (with partial sums up to 4.5 times), so
+the plain transforms would round to infinity for large finite inputs
+(`|x| > 16376`) or weights (`|w| > 14556`) whose direct conv is finite.
 
-- Input: a transformed input value is a sum or difference of up to four
-  inputs, so it stays finite for `|x| <= 16376` (65504 / 4).
-- Filter: the stored rows are `0.5 * (w0 +- w1 + w2)` and the kernel finishes
-  the column transform the same way in fp16, with the sum formed before the
-  halving, so it stays finite for `|w| <= 14556` (65504 / 4.5).
+The kernel therefore works on scaled operands:
 
-Outside these bounds a transformed value can round to infinity, and the
-output can then be infinite or NaN where the direct conv gives a finite
-value. Model weights and activations are far inside both bounds in the models
-measured; `HIPDNN_EP_WINOGRAD=0` runs every conv on the direct path. The
-numeric test `TestConvWinogradValueRange` records the input case as an
-expected failure.
+- Input: each loaded value is multiplied by 1/4 before the transform, so a
+  transformed value is at most the largest input in magnitude.
+- Filter: the store holds the row-transformed filter times 1/4
+  (`HIP_WINOGRAD_FILTER_SCALE`), computed in fp32 and rounded once, with its
+  middle column halved again; the kernel's column transform adds that column
+  to `0.5 * (T0 + T2)`. No stored value and no partial sum exceeds the largest
+  weight in magnitude.
+- Output: the output transform multiplies the fp32 accumulators by 16.
+
+The scalings are by powers of two, so they are exact: the result is the one
+of the unscaled transforms, and it is finite wherever the fp32 sum of the
+fp16 products is. The exception is a scaled value below the smallest normal
+fp16 number (an input or a weight below `2^-12`, about `2.4e-4`): it is held
+as a subnormal, with an absolute error of at most `2^-25` (`3e-8`), which is
+below the rounding error of every fp16 value of `2^-13` or more.
+
+A non-finite input or weight gives non-finite results as in any conv, but not
+at the same positions as the direct conv: the transforms mix the 4x4 input
+tile, so all four outputs of the tile can be NaN where the direct conv gives
+an infinity or, for an output whose 3x3 window does not contain the value, a
+finite number.
 
 The epilogue follows ONNX on non-finite accumulators: a NaN stays NaN, ReLU
 of `+inf` is `+inf` and ReLU of `-inf` is 0.
