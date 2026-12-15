@@ -2774,8 +2774,8 @@ int wrap_where(RuntimeState *state, void *condition, void *x, void *y,
 }
 
 int wrap_bitwise(RuntimeState *state, const void *, const void *, void *,
-                 const int64_t *, const int64_t *, const int64_t *, int64_t rank,
-                 int32_t element_bytes, int32_t kind) {
+                 const int64_t *, const int64_t *, const int64_t *,
+                 int64_t rank, int32_t element_bytes, int32_t kind) {
   if (!state)
     return -1;
   MOCK_PRINT("[MOCK] wrap_bitwise(kind=%d, rank=%lld, element_bytes=%d)\n",
