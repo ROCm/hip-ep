@@ -64,6 +64,14 @@ __device__ inline float rp_load(const float* p) { return *p; }
 __device__ inline float rp_load(const __half* p) { return __half2float(*p); }
 __device__ inline void rp_store(float* p, float v) { *p = v; }
 __device__ inline void rp_store(__half* p, float v) { *p = __float2half(v); }
+// One product as the separate multiply writes it: rounded to the element
+// type, so a product outside the fp16 range is the infinity it was there.
+__device__ inline float rp_product(const float*, float x, float y) {
+  return x * y;
+}
+__device__ inline float rp_product(const __half*, float x, float y) {
+  return __half2float(__float2half(x * y));
+}
 
 // The offsets of output element `out` in the two operands.
 template <typename IndexT>
@@ -96,7 +104,7 @@ reduce_product_thread_kernel(const T* __restrict__ lhs,
   for (IndexT r = 0; r < p.run; ++r) {
     const float x = rp_load(a + r * p.lhsStep);
     const float y = p.square ? x : rp_load(b + r * p.rhsStep);
-    sum += x * y;
+    sum += rp_product(a, x, y);
   }
   rp_store(output + out, sum * p.scale);
 }
@@ -116,7 +124,7 @@ reduce_product_block_kernel(const T* __restrict__ lhs,
   for (IndexT r = threadIdx.x; r < p.run; r += blockDim.x) {
     const float x = rp_load(a + r * p.lhsStep);
     const float y = p.square ? x : rp_load(b + r * p.rhsStep);
-    sum += x * y;
+    sum += rp_product(a, x, y);
   }
   partial[threadIdx.x] = sum;
   __syncthreads();
@@ -286,8 +294,15 @@ extern "C" int hip_reduce_product(void* stream, const void* lhs,
       return -1;
     }
   }
-  if (run == 0 || outputs == 0)
+  if (outputs == 0)
     return 0;
+  if (run == 0) {
+    // The sum of an empty slice is 0 and its mean is undefined; the fusion
+    // does not create this form.
+    fprintf(stderr, "[custom_kernels] hip_reduce_product: empty reduced "
+                    "axes are not supported\n");
+    return -1;
+  }
   if (outputs > static_cast<int64_t>(INT_MAX) - kRpBlock) {
     fprintf(stderr,
             "[custom_kernels] hip_reduce_product: %lld output elements exceed "

@@ -50,7 +50,8 @@ constexpr int64_t kMaxElements = int64_t(1) << 24;
 
 bool isBoundedStaticTensor(Type type) {
   auto tensor = dyn_cast<RankedTensorType>(type);
-  return tensor && tensor.hasStaticShape() &&
+  // Not empty either: the chain is matched by dividing by the extents.
+  return tensor && tensor.hasStaticShape() && tensor.getNumElements() > 0 &&
          tensor.getNumElements() <= kMaxElements;
 }
 

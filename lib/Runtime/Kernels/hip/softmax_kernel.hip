@@ -169,13 +169,16 @@ __device__ __host__ inline int softmax_smem_floats(int num_waves) {
 }
 
 // The output of one element: its exponent times the inverse sum, or for a log
-// softmax its input minus (max + log sum). A log softmax keeps x - max and not
+// softmax (input - max) - log sum. A log softmax keeps x - max and not
 // the exponent, so a probability too small for the storage type still gives
 // its finite logarithm.
 template <bool LOG>
-__device__ inline float softmax_out(float value, float inv, float shift) {
+__device__ inline float softmax_out(float value, float inv, float row_max,
+                                    float log_sum) {
+  // The maximum is subtracted first: adding log(sum) to a large maximum
+  // would round it away.
   if constexpr (LOG)
-    return value - shift;
+    return (value - row_max) - log_sum;
   else
     return value * inv;
 }
@@ -243,7 +246,7 @@ __global__ void softmax_row_2d_wave_kernel(const T* in, T* out, int rows,
   }
   const float sum = warp_reduce_sum_f(local_sum);
   const float inv = 1.0f / sum;
-  const float shift = row_max + logf(sum);
+  const float log_sum = logf(sum);
 
 #pragma unroll
   for (int v = 0; v < kVecs; ++v) {
@@ -252,7 +255,7 @@ __global__ void softmax_row_2d_wave_kernel(const T* in, T* out, int rows,
 #pragma unroll
     for (int e = 0; e < kVecElems; ++e)
       h[e] = SoftmaxIO<T>::store(
-          softmax_out<LOG>(x[v * kVecElems + e], inv, shift), io);
+          softmax_out<LOG>(x[v * kVecElems + e], inv, row_max, log_sum), io);
     out_vec[lane + v * HIPDNN_WAVE_SIZE] = raw;
   }
 }
@@ -300,13 +303,13 @@ softmax_row_2d_masked_wave_kernel(const T* in, T* out, int rows, int cols,
   }
   const float sum = warp_reduce_sum_f(local_sum);
   const float inv = 1.0f / sum;
-  const float shift = row_max + logf(sum);
+  const float log_sum = logf(sum);
 
 #pragma unroll
   for (int i = 0; i < ELEMS; ++i) {
     const int j = lane + i * HIPDNN_WAVE_SIZE;
     if (j < cols)
-      out_row[j] = SoftmaxIO<T>::store(softmax_out<LOG>(x[i], inv, shift), io);
+      out_row[j] = SoftmaxIO<T>::store(softmax_out<LOG>(x[i], inv, row_max, log_sum), io);
   }
 }
 
@@ -382,7 +385,7 @@ __global__ void __launch_bounds__(MAXT)
   const float sum =
       block_reduce_sum_f(local_sum, smem, tid, num_waves, num_waves + 1);
   const float inv = 1.0f / sum;
-  const float shift = row_max + logf(sum);
+  const float log_sum = logf(sum);
 
 #pragma unroll
   for (int k = 0; k < kVecs; ++k) {
@@ -392,7 +395,7 @@ __global__ void __launch_bounds__(MAXT)
       T* h = reinterpret_cast<T*>(&raw);
 #pragma unroll
       for (int e = 0; e < VEC; ++e)
-        h[e] = SoftmaxIO<T>::store(softmax_out<LOG>(x[k * VEC + e], inv, shift), io);
+        h[e] = SoftmaxIO<T>::store(softmax_out<LOG>(x[k * VEC + e], inv, row_max, log_sum), io);
       out_vec[v] = raw;
     }
   }
@@ -433,13 +436,13 @@ __global__ void softmax_row_2d_general_kernel(const T* in, T* out, int rows,
   const float sum =
       block_reduce_sum_f(local_sum, smem, tid, num_waves, num_waves + 1);
   const float inv = 1.0f / sum;
-  const float shift = row_max + logf(sum);
+  const float log_sum = logf(sum);
 
   // Pass 3: exp2f again (or the input), normalize, store.
   for (int j = tid; j < cols; j += blockDim.x) {
     const float val = SoftmaxIO<T>::load(in_row[j], io);
     out_row[j] = SoftmaxIO<T>::store(softmax_out<LOG>(
-        LOG ? val : exp2f((val - row_max) * LOG2E), inv, shift), io);
+        LOG ? val : exp2f((val - row_max) * LOG2E), inv, row_max, log_sum), io);
   }
 }
 
@@ -511,7 +514,7 @@ __global__ void __launch_bounds__(MAXT)
   const float sum =
       block_reduce_sum_f(local_sum, smem, tid, num_waves, num_waves + 1);
   const float inv = 1.0f / sum;
-  const float shift = row_max + logf(sum);
+  const float log_sum = logf(sum);
 
   for (int v0 = tid; v0 < row_vecs; v0 += kInFlight * threads) {
     Raw raw[kInFlight];
@@ -530,7 +533,7 @@ __global__ void __launch_bounds__(MAXT)
         for (int e = 0; e < VEC; ++e) {
           const float val = SoftmaxIO<T>::load(h[e], io);
           h[e] = SoftmaxIO<T>::store(softmax_out<LOG>(
-              LOG ? val : exp2f((val - row_max) * LOG2E), inv, shift), io);
+              LOG ? val : exp2f((val - row_max) * LOG2E), inv, row_max, log_sum), io);
         }
         out_vec[v] = raw[k];
       }

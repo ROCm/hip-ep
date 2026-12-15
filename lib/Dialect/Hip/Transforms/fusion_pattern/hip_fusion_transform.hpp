@@ -1387,8 +1387,12 @@ inline mlir::IntegerType getQdqKernelOutput(mlir::Operation *op,
   if (!dps || dps.getNumDpsInits() != 1)
     return {};
   mlir::IntegerType storage = getQdqQuantizedElementType(q);
+  // The kernels divide in fp32, which is what an unset `precision` (0) or
+  // an explicit FLOAT (1, the ONNX TensorProto enum) asks for; the quantize
+  // kernel takes the same two.
   if (!storage || !mlir::hip::isQdqIoStorageType(storage) ||
       q.getBlockSize() != 0 || q.getSaturate() == 0 ||
+      (q.getPrecision() != 0 && q.getPrecision() != 1) ||
       q->hasAttr("packed_int4"))
     return {};
   auto floatType =
@@ -1403,6 +1407,24 @@ inline mlir::IntegerType getQdqKernelOutput(mlir::Operation *op,
       !tryHipQdqZeropoint(q, /*absentValue=*/0))
     return {};
   return storage;
+}
+
+/// The sum or mean of dq's result, which the kernel computes from the integer
+/// sum of the codes, stays inside fp32 as the float chain computes it: no
+/// dequantized value and no sum of a slice can reach the fp32 range. The
+/// bound takes every element of a static input as one slice, and 2^31
+/// elements for a dynamic one.
+inline bool qdqReductionStaysInFloatRange(mlir::hip::DequantizeLinearOp dq) {
+  std::optional<float> scale = tryHipSplatScale(dq.getScale());
+  auto type = mlir::dyn_cast<mlir::ShapedType>(dq->getResult(0).getType());
+  if (!scale || !type)
+    return false;
+  double elements = type.hasStaticShape()
+                        ? static_cast<double>(type.getNumElements())
+                        : 2147483648.0;
+  // A code is at most 2^16 away from its zero point.
+  return 65536.0 * static_cast<double>(*scale) * elements <
+         static_cast<double>(std::numeric_limits<float>::max());
 }
 
 /// dq, op and q are a dequantize, a float op and a quantize that op's kernel
@@ -1427,6 +1449,9 @@ canFuseQdqIntoKernel(mlir::PatternRewriter &, mlir::PDLResultList &,
   mlir::Value dequantized = dq.getResult(0);
   if (op->getNumOperands() < 2 || op->getOperand(1) != dequantized ||
       llvm::count(op->getOperands(), dequantized) != 1)
+    return mlir::failure();
+  if (mlir::isa<mlir::hip::ReduceSumOp, mlir::hip::ReduceMeanOp>(op) &&
+      !qdqReductionStaysInFloatRange(dq))
     return mlir::failure();
   mlir::IntegerType storage = getQdqKernelOutput(op, q);
   return mlir::success(storage && isQdqKernelInput(dq, storage));
@@ -1513,7 +1538,8 @@ canFuseQdqGlobalAveragePool(mlir::PatternRewriter &, mlir::PDLResultList &,
   if (pool.getMode() != 0 || !inputType || inputType.getRank() < 3)
     return mlir::failure();
   mlir::IntegerType storage = getQdqKernelOutput(pool, q);
-  return mlir::success(storage && isQdqKernelInput(dq, storage));
+  return mlir::success(storage && isQdqKernelInput(dq, storage) &&
+                       qdqReductionStaysInFloatRange(dq));
 }
 
 /// hip.reduce_mean over the spatial dims of dq's quantized input, which stay

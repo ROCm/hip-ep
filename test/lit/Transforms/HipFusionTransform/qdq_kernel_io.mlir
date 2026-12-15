@@ -656,3 +656,41 @@ func.func @qdq_batch_norm(%ctx: !hip.context, %x: tensor<2x16x8x8xui8>,
 
   return %q : tensor<2x16x8x8xui8>
 }
+
+// -----
+
+// KEEP: a quantize that asks for another precision than fp32 (10 is FLOAT16
+// in the ONNX enum). The kernels divide in fp32.
+// CHECK-LABEL: func.func @quantize_precision_f16_stays
+// CHECK:         %[[DQ:.*]] = hip.dequantize_linear
+// CHECK:         %[[S:.*]] = hip.miopen.softmax(%{{.*}}) ins(%[[DQ]] : tensor<2x8x64xf32>)
+// CHECK:         %[[Q:.*]] = hip.quantize_linear(%{{.*}}) ins(%[[S]],
+// CHECK:         return %[[Q]]
+func.func @quantize_precision_f16_stays(%ctx: !hip.context,
+    %x: tensor<2x8x64xui8>) -> tensor<2x8x64xui8> {
+  %in_s = hip.constant {value = dense<5.000000e-02> : tensor<f32>} : tensor<f32>
+  %in_z = hip.constant {value = dense<128> : tensor<ui8>} : tensor<ui8>
+  %out_s = hip.constant {value = dense<3.906250e-03> : tensor<f32>} : tensor<f32>
+  %out_z = hip.constant {value = dense<0> : tensor<ui8>} : tensor<ui8>
+
+  %e0 = tensor.empty() : tensor<2x8x64xf32>
+  %dq = hip.dequantize_linear(%ctx)
+      ins(%x, %in_s : tensor<2x8x64xui8>, tensor<f32>)
+      zero_point(%in_z : tensor<ui8>)
+      outs(%e0 : tensor<2x8x64xf32>)
+      {axis = 1 : i64, block_size = 0 : i64} : tensor<2x8x64xf32>
+
+  %e1 = tensor.empty() : tensor<2x8x64xf32>
+  %s = hip.miopen.softmax(%ctx) ins(%dq : tensor<2x8x64xf32>)
+      outs(%e1 : tensor<2x8x64xf32>) -> tensor<2x8x64xf32>
+
+  %e2 = tensor.empty() : tensor<2x8x64xui8>
+  %q = hip.quantize_linear(%ctx)
+      ins(%s, %out_s : tensor<2x8x64xf32>, tensor<f32>)
+      zero_point(%out_z : tensor<ui8>)
+      outs(%e2 : tensor<2x8x64xui8>)
+      {axis = 1 : i64, block_size = 0 : i64, precision = 10 : i64,
+       saturate = 1 : i64} : tensor<2x8x64xui8>
+
+  return %q : tensor<2x8x64xui8>
+}

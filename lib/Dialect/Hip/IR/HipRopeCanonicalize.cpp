@@ -299,22 +299,22 @@ std::optional<SmallVector<APFloat>> readTableData(Value table) {
   return values;
 }
 
-/// `table` times `factor` as a new constant, when the table's data can be
-/// read (readTableData) and every product is finite.
-Value scaleConstantTable(PatternRewriter &rewriter, Location loc, Value table,
-                         const APFloat &factor) {
-  auto type = dyn_cast<RankedTensorType>(table.getType());
+/// The elements of `table` times `factor`, when the table's data can be read
+/// (readTableData) and every product is finite and, for a nonzero entry,
+/// nonzero: an entry that underflows to zero would lose what the rope
+/// multiplies it with, which the separate multiply keeps.
+std::optional<SmallVector<APFloat>> scaleTableData(Value table,
+                                                   const APFloat &factor) {
   std::optional<SmallVector<APFloat>> data = readTableData(table);
-  if (!type || !data)
-    return {};
+  if (!isa<RankedTensorType>(table.getType()) || !data)
+    return std::nullopt;
   for (APFloat &value : *data) {
+    bool wasZero = value.isZero();
     value.multiply(factor, APFloat::rmNearestTiesToEven);
-    if (!value.isFinite())
-      return {};
+    if (!value.isFinite() || (!wasZero && !factor.isZero() && value.isZero()))
+      return std::nullopt;
   }
-  return ConstantOp::create(rewriter, loc, type,
-                            DenseElementsAttr::get(type, *data))
-      .getResult();
+  return data;
 }
 
 // hip.mul(rope(q), c) with c one constant, every channel rotating and
@@ -355,12 +355,20 @@ struct FoldScaleIntoRope : public OpRewritePattern<MulOp> {
 
       Location loc = mul.getLoc();
       APFloat value = *factor->getValues<APFloat>().begin();
-      Value cos = scaleConstantTable(rewriter, loc, rope.getCosCache(), value);
-      if (!cos)
+      // Both tables are scaled before either constant is created: a match
+      // that fails must leave the IR as it was.
+      std::optional<SmallVector<APFloat>> cosData =
+          scaleTableData(rope.getCosCache(), value);
+      std::optional<SmallVector<APFloat>> sinData =
+          scaleTableData(rope.getSinCache(), value);
+      if (!cosData || !sinData)
         continue;
-      Value sin = scaleConstantTable(rewriter, loc, rope.getSinCache(), value);
-      if (!sin)
-        continue;
+      Value cos = ConstantOp::create(rewriter, loc, cosType,
+                                     DenseElementsAttr::get(cosType, *cosData))
+                      .getResult();
+      Value sin = ConstantOp::create(rewriter, loc, cosType,
+                                     DenseElementsAttr::get(cosType, *sinData))
+                      .getResult();
       auto inputType = cast<RankedTensorType>(rope.getInput().getType());
       Value init = tensor::EmptyOp::create(rewriter, loc, inputType.getShape(),
                                            inputType.getElementType());

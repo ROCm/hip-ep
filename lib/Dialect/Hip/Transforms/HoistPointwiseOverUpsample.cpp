@@ -232,6 +232,14 @@ static bool hoist(Operation *op, RewriterBase &rewriter, bool overBroadcasts) {
   if (!rootType || !rootType.hasStaticShape() ||
       rootType.getElementType() != resultType.getElementType())
     return false;
+  // The op would run at the rank of the chain's input. Above the rank it has
+  // now, that can be more axes than its kernel takes (the conversion packs an
+  // elementwise op of more than four axes for that reason), so the chain,
+  // which then holds such a pack, stays in front of it.
+  constexpr int64_t kElementwiseRank = 4;
+  if (rootType.getRank() > kElementwiseRank &&
+      rootType.getRank() > resultType.getRank())
+    return false;
   // In front of a chain that returns more elements than it reads, the op
   // runs on fewer elements. In front of a chain that keeps the count, it
   // gains only when two operands came through the chain: one chain is left.

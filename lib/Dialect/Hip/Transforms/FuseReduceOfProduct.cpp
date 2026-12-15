@@ -81,6 +81,14 @@ struct FuseReduceOfProduct : public OpRewritePattern<ReduceOpTy> {
         !lhsType.hasStaticShape() || !rhsType.hasStaticShape() ||
         !productType.hasStaticShape() || !resultType.hasStaticShape())
       return rewriter.notifyMatchFailure(reduce, "shapes are not static");
+    // The kernel takes operands of up to eight axes (a product behind the
+    // rank pack can have more), and writes nothing for an empty slice.
+    constexpr int64_t kMaxRank = 8;
+    if (lhsType.getRank() > kMaxRank || rhsType.getRank() > kMaxRank ||
+        productType.getRank() > kMaxRank)
+      return rewriter.notifyMatchFailure(reduce, "more axes than the kernel");
+    if (productType.getNumElements() == 0)
+      return rewriter.notifyMatchFailure(reduce, "empty product");
     Type elementType = productType.getElementType();
     if ((!elementType.isF16() && !elementType.isF32()) ||
         lhsType.getElementType() != elementType ||

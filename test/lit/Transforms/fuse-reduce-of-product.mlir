@@ -150,3 +150,19 @@ func.func @axes_apart(%ctx: !hip.context, %a: tensor<4x8x16xf32>,
       {keepdims = 0 : i64, reduced_axes = array<i64: 0, 2>} : tensor<8xf32>
   return %y : tensor<8xf32>
 }
+
+// KEEP: an empty slice. The kernel writes nothing for it, and the two ops
+// give the zeros of an empty sum.
+// CHECK-LABEL: func.func @empty_slice
+// CHECK: hip.mul
+// CHECK-NOT: hip.reduce_product
+func.func @empty_slice(%ctx: !hip.context, %a: tensor<2x0xf32>,
+    %b: tensor<2x0xf32>) -> tensor<2xf32> {
+  %e0 = tensor.empty() : tensor<2x0xf32>
+  %p = hip.mul(%ctx) ins(%a, %b : tensor<2x0xf32>, tensor<2x0xf32>) outs(%e0 : tensor<2x0xf32>) -> tensor<2x0xf32>
+  %axes = hip.constant {value = dense<[1]> : tensor<1xi64>} : tensor<1xi64>
+  %e1 = tensor.empty() : tensor<2xf32>
+  %y = hip.reduce_sum(%ctx) ins(%p, %axes : tensor<2x0xf32>, tensor<1xi64>) outs(%e1 : tensor<2xf32>)
+      {keepdims = 0 : i64, reduced_axes = array<i64: 1>} : tensor<2xf32>
+  return %y : tensor<2xf32>
+}

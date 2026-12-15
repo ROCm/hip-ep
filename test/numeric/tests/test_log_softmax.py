@@ -86,6 +86,15 @@ class TestLogSoftmax:
         x = _RNG.uniform(-30.0, 30.0, shape).astype(dtype)
         _run(model_runner, dtype, shape, -1, x)
 
+    @pytest.mark.parametrize("shape", [[4, 32], [2, 1000], [1, 40000]])
+    def test_large_logits(self, model_runner, shape):
+        """Logits near 1e8, where fp32 has a spacing of 8: the maximum has to
+        be subtracted before the logarithm of the sum, or the sum is rounded
+        away. Each row holds two values 64 apart."""
+        x = np.full(shape, 1.0e8, dtype=np.float32)
+        x[:, ::3] -= 64.0
+        _run(model_runner, np.float32, shape, -1, x)
+
     def test_one_dominant_logit(self, model_runner):
         """One logit far above the rest: its log-probability is about 0 and
         the others are about minus the gap."""

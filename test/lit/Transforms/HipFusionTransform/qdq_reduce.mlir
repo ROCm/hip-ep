@@ -41,7 +41,7 @@ func.func @qdq_reduce_mean(%ctx: !hip.context,
       ins(%r, %s1 : tensor<2x4x1x1xf32>, tensor<f32>)
       zero_point(%z1 : tensor<ui8>)
       outs(%e2 : tensor<2x4x1x1xui8>)
-      {axis = 1 : i64, block_size = 0 : i64, precision = 8 : i64,
+      {axis = 1 : i64, block_size = 0 : i64, precision = 0 : i64,
        saturate = 1 : i64} : tensor<2x4x1x1xui8>
 
   return %q : tensor<2x4x1x1xui8>
@@ -80,7 +80,7 @@ func.func @qdq_reduce_sum_i16(%ctx: !hip.context,
       ins(%r, %s1 : tensor<2x8xf32>, tensor<f32>)
       zero_point(%z1 : tensor<i16>)
       outs(%e2 : tensor<2x8xi16>)
-      {axis = 1 : i64, block_size = 0 : i64, precision = 16 : i64,
+      {axis = 1 : i64, block_size = 0 : i64, precision = 0 : i64,
        saturate = 1 : i64} : tensor<2x8xi16>
 
   return %q : tensor<2x8xi16>
@@ -117,7 +117,7 @@ func.func @mean_with_second_reader_stays(%ctx: !hip.context,
       ins(%r, %s0 : tensor<2x4x1x1xf32>, tensor<f32>)
       zero_point(%z0 : tensor<ui8>)
       outs(%e2 : tensor<2x4x1x1xui8>)
-      {axis = 1 : i64, block_size = 0 : i64, precision = 8 : i64,
+      {axis = 1 : i64, block_size = 0 : i64, precision = 0 : i64,
        saturate = 1 : i64} : tensor<2x4x1x1xui8>
 
   return %q, %r : tensor<2x4x1x1xui8>, tensor<2x4x1x1xf32>
@@ -154,7 +154,7 @@ func.func @mean_two_storage_types_stays(%ctx: !hip.context,
       ins(%r, %s0 : tensor<2x4x1x1xf32>, tensor<f32>)
       zero_point(%z1 : tensor<i8>)
       outs(%e2 : tensor<2x4x1x1xi8>)
-      {axis = 1 : i64, block_size = 0 : i64, precision = 8 : i64,
+      {axis = 1 : i64, block_size = 0 : i64, precision = 0 : i64,
        saturate = 1 : i64} : tensor<2x4x1x1xi8>
 
   return %q : tensor<2x4x1x1xi8>
@@ -193,7 +193,7 @@ func.func @qdq_global_average_pool(%ctx: !hip.context,
       ins(%p, %s1 : tensor<2x4x1x1xf32>, tensor<f32>)
       zero_point(%z1 : tensor<i8>)
       outs(%e2 : tensor<2x4x1x1xi8>)
-      {axis = 1 : i64, block_size = 0 : i64, precision = 8 : i64,
+      {axis = 1 : i64, block_size = 0 : i64, precision = 0 : i64,
        saturate = 1 : i64} : tensor<2x4x1x1xi8>
 
   return %q : tensor<2x4x1x1xi8>
@@ -230,8 +230,45 @@ func.func @global_max_pool_stays(%ctx: !hip.context,
       ins(%p, %s1 : tensor<2x4x1x1xf32>, tensor<f32>)
       zero_point(%z1 : tensor<i8>)
       outs(%e2 : tensor<2x4x1x1xi8>)
-      {axis = 1 : i64, block_size = 0 : i64, precision = 8 : i64,
+      {axis = 1 : i64, block_size = 0 : i64, precision = 0 : i64,
        saturate = 1 : i64} : tensor<2x4x1x1xi8>
 
   return %q : tensor<2x4x1x1xi8>
+}
+
+// -----
+
+// KEEP: with this scale a dequantized value can leave the fp32 range, which
+// the float chain turns into an infinity and the integer sum would not.
+// CHECK-LABEL: func.func @mean_out_of_float_range_stays
+// CHECK:         %[[DQ:.*]] = hip.dequantize_linear
+// CHECK:         %[[R:.*]] = hip.reduce_mean(%{{.*}}) ins(%[[DQ]],
+// CHECK:         %[[Q:.*]] = hip.quantize_linear(%{{.*}}) ins(%[[R]],
+// CHECK:         return %[[Q]]
+func.func @mean_out_of_float_range_stays(%ctx: !hip.context,
+    %x: tensor<2x4x8x8xui8>) -> tensor<2x4x1x1xui8> {
+  %s0 = hip.constant {value = dense<1.000000e+38> : tensor<f32>} : tensor<f32>
+  %z0 = hip.constant {value = dense<0> : tensor<ui8>} : tensor<ui8>
+  %axes = hip.constant {value = dense<[2, 3]> : tensor<2xi64>} : tensor<2xi64>
+
+  %e0 = tensor.empty() : tensor<2x4x8x8xf32>
+  %dq = hip.dequantize_linear(%ctx)
+      ins(%x, %s0 : tensor<2x4x8x8xui8>, tensor<f32>)
+      zero_point(%z0 : tensor<ui8>)
+      outs(%e0 : tensor<2x4x8x8xf32>)
+      {axis = 1 : i64, block_size = 0 : i64} : tensor<2x4x8x8xf32>
+
+  %e1 = tensor.empty() : tensor<2x4x1x1xf32>
+  %r = hip.reduce_mean(%ctx) ins(%dq, %axes : tensor<2x4x8x8xf32>, tensor<2xi64>)
+      outs(%e1 : tensor<2x4x1x1xf32>) {reduced_axes = array<i64: 2, 3>} : tensor<2x4x1x1xf32>
+
+  %e2 = tensor.empty() : tensor<2x4x1x1xui8>
+  %q = hip.quantize_linear(%ctx)
+      ins(%r, %s0 : tensor<2x4x1x1xf32>, tensor<f32>)
+      zero_point(%z0 : tensor<ui8>)
+      outs(%e2 : tensor<2x4x1x1xui8>)
+      {axis = 1 : i64, block_size = 0 : i64, precision = 0 : i64,
+       saturate = 1 : i64} : tensor<2x4x1x1xui8>
+
+  return %q : tensor<2x4x1x1xui8>
 }
