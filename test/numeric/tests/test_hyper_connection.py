@@ -357,8 +357,7 @@ def _post_norm_model(streams, gate, mix, branches, dtype, activate):
         ([1, 1, 10240], [1, 1, 4], None, 4, np.float16, True),
         # Flash-Next shape: one 16-byte chunk per thread, 320 threads per row.
         ([1, 64, 10240], [1, 64, 4], None, 4, np.float16, True),
-        # Prefill at Qwen4-35B-A3B's hidden size 2048, the smaller LDS staging
-        # of the chunked prefill kernel.
+        # Qwen4-35B-A3B prefill shape: hidden 2048, 256 chunks, one per thread.
         ([1, 64, 8192], [1, 64, 4], None, 4, np.float16, True),
         (["batch", "seq", 10240], ["batch", "seq", 4], None, 4, np.float16, True),
         ([1, 16, 10240], [1, 16, 4], None, 4, np.float32, True),
