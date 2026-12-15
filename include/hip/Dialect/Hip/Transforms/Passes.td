@@ -462,18 +462,29 @@ def DecomposeMultiHeadAttentionPass
     split too, so the fusion can merge it into one rocMLIR attention kernel
     instead of the runtime flash kernel. A rank-1 Q, K, and V bias is added
     before the head split, and an i32 key padding mask of [B] lengths or
-    [B, Sk] flags becomes an additive mask on the scaled scores. Packed QKV,
-    an attention bias, other mask forms, past key or value, causal masking,
-    dynamic shapes, and any other float type stay on that runtime kernel too.
+    [B, Sk] flags becomes an additive mask on the scaled scores, added in
+    f32 like the scale (a non-finite mask filter stays on the runtime kernel).
+    Packed QKV, an attention bias, other mask forms, past key or value, causal
+    masking, dynamic shapes, and any other float type stay on that runtime
+    kernel too, and so does an f16 op whose query or value head dim is above
+    256, the most the attention merge takes.
 
-    The runtime kernel keeps f16 scores in fp32 through the scale and the
-    softmax. The split writes them as f16 unless the attention fusion merges
-    it into one rock.attention, so decompose-f16=false keeps every f16 op on
-    the runtime kernel for a caller whose target or settings rule that fusion
-    out. f32 is not affected: the runtime kernel cannot run it. An f16 op
-    whose scale f16 does not hold exactly as a normal number stays on the
-    runtime kernel, which scales in fp32; the default 1/sqrt(head_dim) is
-    exact only for head dims that are powers of four.
+    An f16 split casts the scores to f32 directly after the first matmul,
+    scales them with an f32 constant and runs the softmax in f32, then casts
+    the probabilities to f16 for the second matmul. Merged into one
+    rock.attention, that first cast cancels rocMLIR's narrowing of the f32
+    accumulator, so the scores stay in fp32 as in the runtime kernel. Without
+    the merge the first matmul writes f16 scores, so decompose-f16=false keeps
+    every f16 op on the runtime kernel for a caller whose target or settings
+    rule that fusion out. f32 is not affected: the runtime kernel cannot run
+    it.
+
+    A score tensor [batch, heads, query sequence, key sequence] of more than
+    INT32_MAX elements is split only for that merge, which never writes the
+    scores to memory: the unmerged matmul, mask, and softmax kernels index
+    the score buffer with 32-bit offsets. With decompose-f16=false such an op
+    stays on the runtime kernel, f32 included: the runtime kernel rejects
+    f32, which is an error instead of a wrapped offset.
   }];
   let options = [
     Option<"prefillMinScores", "prefill-min-scores", "int64_t",
@@ -486,7 +497,8 @@ def DecomposeMultiHeadAttentionPass
            "Decompose f16 attention. False keeps every f16 op on the runtime "
            "kernel, whose scores stay in fp32. Set it false when the "
            "attention fusion will not merge the split, since f16 scores "
-           "would overflow in memory.">
+           "would overflow in memory. False also keeps an f32 op whose score "
+           "tensor has more than INT32_MAX elements.">
   ];
   let dependentDialects = [
     "mlir::hip::HipDialect",

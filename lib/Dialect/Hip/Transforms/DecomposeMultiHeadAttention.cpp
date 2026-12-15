@@ -3,6 +3,7 @@
  * Licensed under the MIT License.
  */
 
+#include "GemmGemm.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 
@@ -12,6 +13,7 @@
 #include <mlir/Transforms/GreedyPatternRewriteDriver.h>
 
 #include <cmath>
+#include <limits>
 
 namespace mlir::hip {
 #define GEN_PASS_DEF_DECOMPOSEMULTIHEADATTENTIONPASS
@@ -129,6 +131,17 @@ Value additiveKeyMask(PatternRewriter &rewriter, Location loc, Value ctx,
   return select(padded, fill, zero);
 }
 
+// Whether the product of `dims` (all non-negative) is above INT32_MAX,
+// without overflowing int64_t.
+static bool exceedsInt32Elements(ArrayRef<int64_t> dims) {
+  if (llvm::is_contained(dims, 0))
+    return false;
+  int64_t limit = std::numeric_limits<int32_t>::max();
+  for (int64_t dim : dims)
+    limit /= dim;
+  return limit == 0;
+}
+
 // Static separate query, key, and value, with an optional 1-D projection bias
 // and an optional key padding mask of per-batch lengths or [B, Sk] flags.
 // Everything else keeps the runtime hip.multi_head_attention kernel.
@@ -190,11 +203,12 @@ public:
           op, "expected f16 or f32 on Q, K, V, and the output");
 
     // The runtime kernel keeps f16 scores in fp32 through the scale and the
-    // softmax. The split writes them as f16 unless the attention fusion merges
-    // the two matmuls and the softmax into one rock.attention, whose scores
-    // stay on chip in fp32. Without that fusion a large dot product overflows
-    // to infinity and the softmax returns NaN, so the caller turns f16 off
-    // when it knows the fusion will not run.
+    // softmax. The split keeps them in fp32 only when the attention fusion
+    // merges the two matmuls and the softmax into one rock.attention (see the
+    // cast after the first matmul below). Without that fusion the first
+    // matmul writes f16 scores, a large dot product overflows to infinity,
+    // and the softmax returns NaN, so the caller turns f16 off when it knows
+    // the fusion will not run.
     if (elementType.isF16() && !decomposeF16)
       return rewriter.notifyMatchFailure(
           op, "f16 stays on the runtime kernel without attention fusion");
@@ -226,9 +240,32 @@ public:
     if (valueHidden % numHeads != 0)
       return rewriter.notifyMatchFailure(op, "value hidden is not heads * dim");
     int64_t headDimV = valueHidden / numHeads;
+    // The attention merge refuses heads wider than kMaxAttentionHeadDim, and
+    // an unmerged f16 split writes f16 scores to memory, which can overflow.
+    // The runtime kernel keeps f32 scores, so a wide f16 head stays on it. f32
+    // always splits: the runtime MHA kernel is f16-only.
+    if (elementType.isF16() &&
+        (headDim > kMaxAttentionHeadDim || headDimV > kMaxAttentionHeadDim))
+      return rewriter.notifyMatchFailure(
+          op, "f16 head dim above the attention merge limit stays on the "
+              "runtime kernel");
     if (outputType.getDimSize(0) != batch || outputType.getDimSize(1) != seqQ ||
         outputType.getDimSize(2) != valueHidden)
       return rewriter.notifyMatchFailure(op, "output shape mismatch");
+
+    // Unmerged, the split writes the [B, N, Sq, Skv] scores to memory as one
+    // buffer, and the kernels that read and write it (the two matmuls, the
+    // mask add and the softmax) index it with 32-bit offsets. Only the merged
+    // rock.attention never materializes the scores. decomposeF16 is the
+    // caller's statement that the merge is on, so without it a score tensor
+    // of more than INT32_MAX elements stays on the runtime kernel. An f16 op
+    // without the merge was left above, so this holds f32 to the same rule
+    // at that size: the runtime kernel rejects f32, which is an error instead
+    // of a wrapped offset.
+    if (!decomposeF16 && exceedsInt32Elements({batch, numHeads, seqQ, seqKv}))
+      return rewriter.notifyMatchFailure(
+          op, "score tensor above INT32_MAX elements splits only for the "
+              "attention merge");
 
     Value bias = op.getBias();
     if (bias) {
@@ -260,9 +297,10 @@ public:
     // longer than one, and a head dim that still fits after rounding up to a
     // multiple of 16 (the kernel rejects a padded dim above 256). Wave32 takes
     // that kernel and never writes the score matrix; wave64 keeps the runtime
-    // score GEMM. This pass cannot see the device, so decomposing those shapes
-    // would drop the flash path. Decode and a wider head stay eligible, and
-    // so does a prefill whose score matrix is large enough (prefillMinScores):
+    // score GEMM. The pass gets target facts only as options, not the device,
+    // so decomposing those shapes would drop the flash path. Decode stays
+    // eligible (a head wider than the merge limit was left above), and so does
+    // a prefill whose score matrix is large enough (prefillMinScores):
     // there the fusion keeps the scores on chip in one rocMLIR attention
     // kernel, which beats the runtime flash kernel. The EP defaults it to 1.
     int64_t paddedHeadDim = ((headDim + 15) / 16) * 16;
@@ -282,33 +320,29 @@ public:
             op, "f16 prefill stays on the runtime flash path");
     }
 
-    // The scale attribute is f32; the split multiplies in the element type,
-    // where the runtime kernel scales in fp32. An f16 scale is kept only when
-    // f16 holds it exactly as a normal number: any rounding changes the
-    // scores (0.12506103515625 becomes 0.125, and a large logit gap scales
-    // the difference). That includes the default 1/sqrt(head_dim), which is
-    // exact only for head dims that are powers of four (64, not 128). Check
-    // before creating any IR. f32 does not narrow, so any f32 scale is kept.
+    // The scale attribute is f32. An f16 split scales the widened scores in
+    // f32 (see below), so the scale is never rounded to f16.
     float scale = op.getScale().convertToFloat();
     if (scale == 0.0f)
       scale = 1.0f / std::sqrt(static_cast<float>(headDim));
-    APFloat scaleValue(scale);
-    bool losesInfo = false;
-    scaleValue.convert(cast<FloatType>(elementType).getFloatSemantics(),
-                       APFloat::rmNearestTiesToEven, &losesInfo);
-    if (elementType.isF16() &&
-        (losesInfo || !scaleValue.isFiniteNonZero() || scaleValue.isDenormal()))
-      return rewriter.notifyMatchFailure(
-          op, "scale is not exactly representable in the element type");
 
-    // The runtime adds the filter in fp32. Narrowing it can change which key
-    // wins the softmax, so leave masked ops with inexact filters on that path.
-    APFloat filter(op.getMaskFilterValue().convertToFloat());
-    filter.convert(cast<FloatType>(elementType).getFloatSemantics(),
+    // f16 scores are widened to f32 before the scale (see below), so the
+    // scale, the mask and the softmax all run in f32 for f16 and f32
+    // attention alike.
+    bool widen = elementType.isF16();
+    Type softmaxElementType = widen ? rewriter.getF32Type() : elementType;
+
+    // The runtime adds the filter in fp32, and so does the split: the mask
+    // joins the f32 scores after the cast, so the f32 filter attribute is
+    // used as is. A non-finite filter would turn a fully padded row into NaN
+    // here, so leave such masked ops on the runtime kernel.
+    APFloat filter(op.getMaskFilterValue());
+    bool losesInfo = false;
+    filter.convert(cast<FloatType>(softmaxElementType).getFloatSemantics(),
                    APFloat::rmNearestTiesToEven, &losesInfo);
     if (mask && (losesInfo || !filter.isFinite()))
       return rewriter.notifyMatchFailure(
-          op, "mask filter is not exactly representable in the element type");
+          op, "mask filter is not a finite value of the score type");
 
     Location loc = op.getLoc();
     Value ctx = op.getCtx();
@@ -346,27 +380,48 @@ public:
     Value valueBnsh =
         transposeTensor(rewriter, loc, ctx, valueHeads, {0, 2, 1, 3});
 
+    // f16 scores are cast to f32 directly after the first matmul, and the
+    // scale and the softmax run in f32; the probabilities are cast back to
+    // f16 for the second matmul. The attention fusion merges this chain into
+    // one rock.attention. rocMLIR narrows the f32 accumulator of the first
+    // gemm to the matmul's f16 result type before the pre-softmax region, and
+    // the region starts with the cast back to f32; its fast-math pass folds
+    // that narrow-and-widen pair, so the accumulator reaches the softmax in
+    // f32 and a dot product above the f16 range stays finite. Any f16 op
+    // between the matmul and the cast would keep the narrowing.
     auto scoresType =
         RankedTensorType::get({batch, numHeads, seqQ, seqKv}, elementType);
+    auto softmaxType = scoresType.clone(softmaxElementType);
     Value scores =
         MatmulOp::create(rewriter, loc, scoresType, ctx, queryBnsh, keyT,
                          emptyTensor(rewriter, loc, scoresType))
             .getResult(0);
+    if (widen)
+      scores = CastOp::create(rewriter, loc, TypeRange{softmaxType}, ctx,
+                              scores, emptyTensor(rewriter, loc, softmaxType),
+                              rewriter.getI64IntegerAttr(/*ONNX FLOAT=*/1))
+                   .getResult(0);
 
-    auto scaleType = RankedTensorType::get({}, elementType);
+    // The scores are f32 here for both f16 and f32 attention.
+    auto scaleType = RankedTensorType::get({}, rewriter.getF32Type());
     Value scaleConst =
         ConstantOp::create(rewriter, loc, scaleType,
-                           DenseElementsAttr::get(scaleType, scaleValue));
-    scores = MulOp::create(rewriter, loc, scoresType, ctx, scores, scaleConst,
-                           emptyTensor(rewriter, loc, scoresType))
+                           DenseElementsAttr::get(scaleType, APFloat(scale)));
+    scores = MulOp::create(rewriter, loc, softmaxType, ctx, scores, scaleConst,
+                           emptyTensor(rewriter, loc, softmaxType))
                  .getResult(0);
     if (mask)
-      scores = addTensors(rewriter, loc, ctx, scoresType, scores,
+      scores = addTensors(rewriter, loc, ctx, softmaxType, scores,
                           additiveKeyMask(rewriter, loc, ctx, mask, batch,
-                                          seqKv, elementType, filter));
-    scores = MiopenSoftmaxOp::create(rewriter, loc, scoresType, ctx, scores,
-                                     emptyTensor(rewriter, loc, scoresType))
+                                          seqKv, softmaxElementType, filter));
+    scores = MiopenSoftmaxOp::create(rewriter, loc, softmaxType, ctx, scores,
+                                     emptyTensor(rewriter, loc, softmaxType))
                  .getResult(0);
+    if (widen)
+      scores = CastOp::create(rewriter, loc, TypeRange{scoresType}, ctx, scores,
+                              emptyTensor(rewriter, loc, scoresType),
+                              rewriter.getI64IntegerAttr(/*ONNX FLOAT16=*/10))
+                   .getResult(0);
 
     auto contextType =
         RankedTensorType::get({batch, numHeads, seqQ, headDimV}, elementType);

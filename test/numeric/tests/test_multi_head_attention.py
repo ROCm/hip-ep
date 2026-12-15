@@ -273,10 +273,9 @@ class TestMultiHeadAttention:
 
         FileCheck covers the split. This runs it: f16 query sequence 1, and
         an f32 self-attention. f16 prefill is covered by the other tests. f16 splits
-        only where the attention merge keeps its scores in fp32, so on a
+        only where the attention merge keeps its scores on chip (in f32,
+        through the split's cast right after the first matmul), so on a
         target that does not accelerate f16 that case stays on the runtime op.
-        Head dim 16 makes the default scale (0.25) exact in f16, which the f16
-        split requires.
         """
         batch, num_heads, head_dim = 1, 2, 16
         model = _make_mha_model(
@@ -301,13 +300,13 @@ class TestMultiHeadAttention:
         """An f16 score that overflows f16 must not turn the output into NaN.
 
         head_dim=16, q = 128 everywhere, keys 128 and 0: the first dot product
-        is 262144 (65536 after the exact f16 scale 0.25), which f16 cannot
-        hold. The runtime kernel keeps scores in fp32 and the softmax then
-        picks the first key. The split writes f16 scores and the merged
-        rocMLIR kernel keeps them in f16, so where f16 merges the output is
-        NaN until #1520 widens the scores to f32 after the first matmul; that
-        case is an expected failure. With the attention merge off the op must
-        stay on the runtime kernel.
+        is 262144 (65536 after the scale 0.25), which f16 cannot hold, but
+        the runtime kernel keeps scores in fp32, and so does the merged
+        rock.attention: the split casts the f16 scores to f32 directly after
+        the first matmul, which cancels rocMLIR's narrowing of the f32
+        accumulator. The softmax then picks the first key. A split that
+        narrowed the scores to f16 would return NaN. With the attention merge
+        off the op must stay on the runtime kernel.
         """
         if no_attention:
             monkeypatch.setenv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", "1")
@@ -318,18 +317,12 @@ class TestMultiHeadAttention:
         k = k.reshape(batch, seq_kv, head_dim)
         _, _, v = _qkv_inputs(batch, 1, seq_kv, num_heads, head_dim)
         actual = rocmlir_session.run(model, [q, k, v])
-        if (
-            not no_attention
-            and _f16_merges(rocmlir_session)
-            and not np.isfinite(actual[0]).all()
-        ):
-            pytest.xfail(
-                "f16 scores overflow in the merged attention until #1520 "
-                "widens them to f32"
-            )
         assert np.isfinite(actual[0]).all()
-        if no_attention:
-            _expect_path(rocmlir_session, decomposed=False)
+        decomposed = not no_attention and _f16_merges(rocmlir_session)
+        _expect_path(rocmlir_session, decomposed=decomposed)
+        if decomposed:
+            # One attention kernel: the scores never leave the chip.
+            rocmlir_session.expect(merged=1, host=0)
         # The softmax picks the first key exactly, so the output is its value.
         expected = v[:, :1, :]
         compare_outputs(actual, [expected], atol=1e-2, rtol=1e-2, cos_threshold=0.999)
@@ -390,19 +383,18 @@ class TestMultiHeadAttention:
         compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
 
     @pytest.mark.parametrize("head_dim,scale", [(128, 0.0), (16, 0.12506103515625)])
-    def test_f16_inexact_scale_keeps_runtime_kernel(
-        self, rocmlir_session, head_dim, scale
-    ):
-        """An f16 decode whose scale f16 would round stays on the runtime op.
+    def test_f16_inexact_scale_splits(self, rocmlir_session, head_dim, scale):
+        """An f16 decode whose scale f16 would round still splits.
 
-        1/sqrt(128) and 0.12506103515625 (0.125 in f16) are not exact in f16;
-        the runtime kernel scales in fp32.
+        1/sqrt(128) and 0.12506103515625 (0.125 in f16) are not exact in f16,
+        but the split scales the f32 scores with an f32 constant, as the
+        runtime kernel does.
         """
         batch, seq_kv, num_heads = 1, 8, 2
         model = _make_mha_model(batch, 1, seq_kv, num_heads, head_dim, scale=scale)
         q, k, v = _qkv_inputs(batch, 1, seq_kv, num_heads, head_dim)
         actual, expected = rocmlir_session.run_sample(model, [q, k, v])
-        _expect_path(rocmlir_session, decomposed=False)
+        _expect_path(rocmlir_session, decomposed=_f16_merges(rocmlir_session))
         compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
 
 
@@ -414,10 +406,13 @@ class TestMultiHeadAttentionBiasAndMask:
     """
 
     @pytest.mark.parametrize("layout", ["1d", "2d"])
-    def test_large_mask_filter_keeps_runtime_kernel(
-        self, rocmlir_session, monkeypatch, layout
-    ):
-        """A large penalty must not let a padded high-scoring key win."""
+    def test_large_mask_filter_splits(self, rocmlir_session, monkeypatch, layout):
+        """A large penalty must not let a padded high-scoring key win.
+
+        -FLT_MAX is outside the f16 range but finite in f32, and the split adds
+        the mask to the f32 scores after the cast, as the runtime kernel does,
+        so the op splits where f16 merges.
+        """
         monkeypatch.setenv("HIPDNN_EP_STRICT", "1")
         monkeypatch.setenv("HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES", "1")
         mask = np.array([1] if layout == "1d" else [[1, 0]], dtype=np.int32)
@@ -435,8 +430,77 @@ class TestMultiHeadAttentionBiasAndMask:
         k = np.array([[[-4000] * 16, [4000] * 16]], dtype=np.float16)
         v = np.array([[[1] * 16, [-1] * 16]], dtype=np.float16)
         actual = rocmlir_session.run(model, [q, k, v, mask])
-        _expect_path(rocmlir_session, decomposed=False)
+        _expect_path(rocmlir_session, decomposed=_f16_merges(rocmlir_session))
         np.testing.assert_allclose(actual[0], np.ones_like(q), atol=1e-2, rtol=1e-2)
+
+    @pytest.mark.parametrize("layout", ["1d", "2d"])
+    def test_infinite_mask_filter_keeps_runtime_kernel(self, rocmlir_session, layout):
+        """A -inf filter stays on the runtime kernel: the split would make NaN."""
+        batch, seq, num_heads, head_dim = 1, 4, 2, 16
+        mask = np.array([2] if layout == "1d" else [[1, 1, 0, 0]], dtype=np.int32)
+        model = _make_mha_model(
+            batch,
+            seq,
+            seq,
+            num_heads,
+            head_dim,
+            mask_shape=list(mask.shape),
+            mask_filter_value=-np.inf,
+        )
+        q, k, v = _qkv_inputs(batch, seq, seq, num_heads, head_dim)
+        actual, expected = rocmlir_session.run_sample(model, [q, k, v, mask])
+        _expect_path(rocmlir_session, decomposed=False)
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
+    @pytest.mark.parametrize("fp32", [False, True])
+    @pytest.mark.parametrize("layout", ["1d", "2d"])
+    @pytest.mark.parametrize(
+        "seq_q,seq_kv",
+        [
+            (1, 12),  # decode
+            (8, 12),  # prefill, cross-attention
+        ],
+    )
+    def test_bias_and_mask_decomposed(
+        self, rocmlir_session, fp32, layout, seq_q, seq_kv
+    ):
+        """The split with a projection bias and a key padding mask matches ORT.
+
+        Batch entry 0 pads every key (length 0, or all-zero flags), so its rows
+        are fully masked: every score takes the same filter, and the softmax
+        must return the unmasked distribution as ORT does. Entry 1 pads some
+        keys. f32 always splits; f16 splits where the merge runs, with the
+        mask added to the f32 scores after the cast.
+        """
+        batch, num_heads, head_dim = 2, 2, 16
+        hidden = num_heads * head_dim
+        if layout == "1d":
+            mask = np.array([0, seq_kv - 5], dtype=np.int32)
+        else:
+            mask = np.ones((batch, seq_kv), dtype=np.int32)
+            mask[0, :] = 0
+            mask[1, [2, 5, seq_kv - 1]] = 0
+        model = _make_mha_model(
+            batch,
+            seq_q,
+            seq_kv,
+            num_heads,
+            head_dim,
+            fp32=fp32,
+            bias_len=3 * hidden,
+            mask_shape=list(mask.shape),
+        )
+        q, k, v = _qkv_inputs(batch, seq_q, seq_kv, num_heads, head_dim, fp32=fp32)
+        bias = _bias_input(hidden).astype(np.float32 if fp32 else np.float16)
+        actual, expected = rocmlir_session.run_sample(model, [q, k, v, bias, mask])
+        decomposed = fp32 or _f16_merges(rocmlir_session)
+        _expect_path(rocmlir_session, decomposed=decomposed)
+        if decomposed and not fp32:
+            # One attention kernel: the mask is an input of its scores
+            # epilogue, and no softmax is left on the host.
+            rocmlir_session.expect(merged=1, host=0)
+        assert np.isfinite(actual[0]).all()
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
 
     @pytest.mark.parametrize(
         "seq_q,seq_kv",
@@ -532,6 +596,78 @@ class TestMultiHeadAttentionBiasAndMask:
         )
         compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
 
+    def test_oversized_score_tensor_merges(self, rocmlir_session, monkeypatch):
+        """A score tensor past 32-bit offsets runs in the merged kernel.
+
+        B=2, N=2, Sq=Skv=46341 is 8.6e9 scores, and Sq * Skv alone exceeds
+        INT32_MAX by 4634. The split is taken only for the attention merge,
+        which never writes the scores to memory, so the result must be right
+        in every batch entry and head, at the first and the last rows. Entry 0
+        pads the keys from 30000 on; entry 1 pads none. The inputs are a few
+        MB. ORT on the CPU would need the 8.6e9 scores, so 32 query rows per
+        batch entry and head are checked against a float64 reference.
+
+        A small twin runs first: it checks the setup against ORT and shows
+        whether the target merges f16. Where it does not, the op stays on the
+        runtime kernel and the test is skipped.
+        """
+        monkeypatch.setenv("HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES", "1")
+        batch, num_heads, head_dim, seq = 2, 2, 16, 46341
+        hidden = num_heads * head_dim
+        filter_value = -10000.0
+
+        def build(seq, lengths):
+            mask = np.array(lengths, dtype=np.int32)
+            model = _make_mha_model(
+                batch,
+                seq,
+                seq,
+                num_heads,
+                head_dim,
+                mask_shape=list(mask.shape),
+                mask_filter_value=filter_value,
+            )
+            # A range of 3 gives scores a spread of about 3 after the scale,
+            # so each row weighs a few keys and a misread key shows.
+            q, k, v = _qkv_inputs(batch, seq, seq, num_heads, head_dim, scale=3.0)
+            return model, [q, k, v, mask]
+
+        model, feeds = build(16, [10, 16])
+        actual, expected = rocmlir_session.run_sample(model, feeds)
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+        if not _f16_merges(rocmlir_session):
+            pytest.skip("no f16 attention merge on this target")
+
+        model, feeds = build(seq, [30000, seq])
+        q, k, v, mask = feeds
+        assert batch * num_heads * seq * seq > np.iinfo(np.uint32).max
+        assert seq * seq > np.iinfo(np.int32).max
+        actual = rocmlir_session.run(model, feeds)[0]
+        _expect_path(rocmlir_session, decomposed=True)
+        rocmlir_session.expect(merged=1, host=0)
+        assert actual.shape == (batch, seq, hidden)
+
+        rows = np.unique(np.linspace(0, seq - 1, 32).astype(np.int64))
+        scale = 1.0 / np.sqrt(head_dim)
+        for b in range(batch):
+            for h in range(num_heads):
+                head = slice(h * head_dim, (h + 1) * head_dim)
+                scores = (
+                    q[b, rows, head].astype(np.float64)
+                    @ k[b, :, head].astype(np.float64).T
+                ) * scale
+                scores[:, mask[b] :] += filter_value
+                probs = np.exp(scores - scores.max(axis=1, keepdims=True))
+                probs /= probs.sum(axis=1, keepdims=True)
+                expected = probs @ v[b, :, head].astype(np.float64)
+                np.testing.assert_allclose(
+                    actual[b, rows, head].astype(np.float64),
+                    expected,
+                    atol=1e-2,
+                    rtol=1e-2,
+                    err_msg=f"batch {b}, head {h}",
+                )
+
     @pytest.mark.parametrize(
         "case",
         [
@@ -611,7 +747,10 @@ class TestMultiHeadAttentionBiasAndMask:
         with pytest.raises(Exception):
             model_runner.backend.run(str(path), feeds)
 
-    @pytest.mark.parametrize("masking", ["key_padding_mask", "causal"])
+    # Causal only: it always takes the runtime kernel. A key padding mask is
+    # split for the merged attention kernel on the rocMLIR path, which runs
+    # this shape (test_oversized_score_tensor_merges).
+    @pytest.mark.parametrize("masking", ["causal"])
     def test_oversized_score_plane_rejected(self, model_runner, capfd, masking):
         """A score plane past 32-bit strides must fail instead of narrowing.
 
