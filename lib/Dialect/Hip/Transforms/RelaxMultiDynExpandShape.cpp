@@ -182,8 +182,9 @@ struct RefineConstantOutputShapePattern
     MemRefType newSrcType = MemRefType::Builder(srcType).setShape(newSrcShape);
     if (!memref::CastOp::areCastCompatible(srcType, newSrcType))
       return failure();
-    FailureOr<MemRefType> newResType = memref::ExpandShapeOp::computeExpandedType(
-        newSrcType, newResShape, reassoc);
+    FailureOr<MemRefType> newResType =
+        memref::ExpandShapeOp::computeExpandedType(newSrcType, newResShape,
+                                                   reassoc);
     if (failed(newResType) ||
         !memref::CastOp::areCastCompatible(*newResType, resType))
       return failure();
@@ -191,17 +192,17 @@ struct RefineConstantOutputShapePattern
     SmallVector<OpFoldResult> newOutputShape;
     newOutputShape.reserve(mixedOutputShape.size());
     for (auto [idx, size] : llvm::enumerate(mixedOutputShape))
-      newOutputShape.push_back(ShapedType::isDynamic(newResShape[idx])
-                                   ? size
-                                   : OpFoldResult(rewriter.getIndexAttr(
-                                         newResShape[idx])));
+      newOutputShape.push_back(
+          ShapedType::isDynamic(newResShape[idx])
+              ? size
+              : OpFoldResult(rewriter.getIndexAttr(newResShape[idx])));
 
     Location loc = op.getLoc();
     Value src = op.getSrc();
     if (newSrcType != srcType)
       src = memref::CastOp::create(rewriter, loc, newSrcType, src);
-    auto newExpand = memref::ExpandShapeOp::create(rewriter, loc, *newResType,
-                                                   src, reassoc, newOutputShape);
+    auto newExpand = memref::ExpandShapeOp::create(
+        rewriter, loc, *newResType, src, reassoc, newOutputShape);
     LLVM_DEBUG({
       llvm::dbgs() << "[relax-multi-dyn-expand-shape] refined " << op << " -> "
                    << newExpand << "\n";
@@ -323,8 +324,9 @@ struct RelaxMultiDynExpandShapePass
 
   void runOnOperation() override {
     RewritePatternSet patterns(&getContext());
-    patterns.add<RefineConstantOutputShapePattern,
-                 RelaxMultiDynExpandShapePattern>(&getContext());
+    patterns
+        .add<RefineConstantOutputShapePattern, RelaxMultiDynExpandShapePattern>(
+            &getContext());
     // Greedy driver; the refined `memref.expand_shape` has no constant
     // operand left on a dynamic dim, and the multi-dyn rewrite produces no
     // `memref.expand_shape`, so every op is rewritten at most twice.
