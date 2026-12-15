@@ -28,6 +28,7 @@
 #endif
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
@@ -884,10 +885,46 @@ void MlirCustomOp::Compute(const OrtApi *api, OrtKernelContext *context) const {
   // leaving it on the fast path costs ~1 ns.
   inference_state_->begin_compute();
 
+  // KV mirror table for this Run (lib/Runtime/real/kv_mirror.h), published by
+  // the caller as a hex address; "0" or no option means no mirror. Its copies
+  // must have landed before Run returns, because the caller refills the table
+  // and hands the rows to the decode side afterwards.
+  const void *kv_mirror = nullptr;
+  const std::string kv_mirror_option =
+      context_->get_run_option("hipdnn_ep.kv_mirror", "");
+  if (!kv_mirror_option.empty()) {
+    kv_mirror = reinterpret_cast<const void *>(static_cast<uintptr_t>(
+        std::strtoull(kv_mirror_option.c_str(), nullptr, 16)));
+  }
+  const bool mirroring =
+      kv_mirror != nullptr && inference_state_->set_kv_mirror(kv_mirror);
+  if (kv_mirror != nullptr && !mirroring) {
+    static std::once_flag warned;
+    std::call_once(warned, [] {
+      LOG(WARNING) << "hipdnn_ep.kv_mirror is set, but the loaded model "
+                      "artifact does not export the KV mirror hooks; no rows "
+                      "are mirrored.";
+    });
+  }
+
   // Does everything: input marshaling, in-graph output allocation via the
   // callback, post-compute host D2H, and (when HIPDNN_EP_PERF is set) its own
   // timing + per-op profile flush.
-  compute_with_output_allocator(context);
+  try {
+    compute_with_output_allocator(context);
+  } catch (...) {
+    if (mirroring) {
+      // Without the table, finish waits for every copy, even in a chunk
+      // flagged kKvMirrorMoreChunks: the caller may free the buffer once Run
+      // has thrown.
+      (void)inference_state_->set_kv_mirror(nullptr);
+      (void)inference_state_->kv_mirror_finish();
+    }
+    throw;
+  }
+  if (mirroring && inference_state_->kv_mirror_finish() != 0) {
+    throw std::runtime_error("KV mirror: a copy to the host buffer failed");
+  }
   MY_LOG(2) << "Compute completed successfully";
 }
 

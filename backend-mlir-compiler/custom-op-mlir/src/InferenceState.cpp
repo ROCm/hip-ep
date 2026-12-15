@@ -62,6 +62,10 @@ void InferenceState::resolveEntryPoints(const LoadedArtifact &artifact) {
   add_cpu_profile_fn_ =
       artifact.get_method<void, void *, const char *, double, double>(
           "hipdnn_ep_runtime_add_cpu_profile");
+  set_kv_mirror_fn_ = artifact.get_method<void, void *, const void *>(
+      "hipdnn_ep_runtime_set_kv_mirror");
+  kv_mirror_finish_fn_ =
+      artifact.get_method<int, void *>("hipdnn_ep_runtime_kv_mirror_finish");
 }
 
 InferenceState::InferenceState(PrivateTag, void *state,
@@ -69,7 +73,8 @@ InferenceState::InferenceState(PrivateTag, void *state,
     : state_(state), artifact_(std::move(artifact)), compute_fn_(nullptr),
       cleanup_fn_(nullptr), begin_compute_fn_(nullptr),
       set_output_allocator_fn_(nullptr), flush_op_profile_fn_(nullptr),
-      add_cpu_profile_fn_(nullptr) {
+      add_cpu_profile_fn_(nullptr), set_kv_mirror_fn_(nullptr),
+      kv_mirror_finish_fn_(nullptr) {
   resolveEntryPoints(*artifact_);
 
   MY_LOG(2) << "begin_compute symbol "
@@ -211,6 +216,21 @@ void InferenceState::add_cpu_profile(const char *name, double cpu_start_us,
   if (add_cpu_profile_fn_ && state_) {
     add_cpu_profile_fn_(state_, name, cpu_start_us, cpu_ms);
   }
+}
+
+bool InferenceState::set_kv_mirror(const void *table) const {
+  if (!set_kv_mirror_fn_ || !state_) {
+    return false;
+  }
+  set_kv_mirror_fn_(state_, table);
+  return true;
+}
+
+int InferenceState::kv_mirror_finish() const {
+  if (!kv_mirror_finish_fn_ || !state_) {
+    return 0;
+  }
+  return kv_mirror_finish_fn_(state_);
 }
 
 // First-field cast onto RuntimeState (see runtime_state_internal.h).

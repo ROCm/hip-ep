@@ -7,6 +7,7 @@
 #include "../op_profile.h"
 #include "../op_state.h"
 #include "hip_custom_kernels.h"
+#include "kv_mirror.h"
 #include "runtime_types.h"
 
 #include <cstdio>
@@ -68,6 +69,8 @@ int wrap_causal_conv_with_state(
     int64_t state_channels_last) {
   // Retained for ABI stability; this op holds no state (see above).
   (void)op_state_slot;
+  // The recurrent layer's linear-attention op flushes the copy of this state.
+  const KvMirrorOnReturn kv_mirror{state, present_state, nullptr, false};
 
   // ---- Cheap, configuration-level validation FIRST. None of these touch the
   // device, so do them before any device work to keep the OP_PROFILE scope

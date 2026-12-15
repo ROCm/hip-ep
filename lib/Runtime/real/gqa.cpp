@@ -60,6 +60,7 @@
 #include "gqa_fused.h"
 #include "hip_arch_compat.h"
 #include "hip_custom_kernels.h"
+#include "kv_mirror.h"
 #include "runtime_types.h"
 
 #include <hip/hip_runtime.h>
@@ -3113,6 +3114,7 @@ int wrap_group_query_attention_host_length(
     int64_t attn_bias_batch, int64_t attn_bias_num_heads, int64_t kv_bnsd,
     int64_t seq_len_new_kv, int32_t has_host_length, int32_t host_length_value,
     void *key_bias, int64_t key_bias_batch, int64_t key_bias_len) {
+  const KvMirrorOnReturn kv_mirror{state, present_key, present_value, true};
   const std::optional<int32_t> host_length =
       has_host_length ? std::optional<int32_t>(host_length_value)
                       : std::nullopt;

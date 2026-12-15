@@ -8,6 +8,7 @@
 #include "../op_profile.h"
 #include "error_check_macros.h"
 #include "hip_custom_kernels.h"
+#include "kv_mirror.h"
 #include "runtime_types.h"
 
 #include <algorithm>
@@ -44,6 +45,7 @@ extern "C" int wrap_linear_attention(
         return std::string(b);
       },
       state);
+  const KvMirrorOnReturn kv_mirror{state, present_state, nullptr, true};
 
   RUNTIME_DEBUG_LOG("[linear_attention] enter: B=%lld seq_len=%lld "
                     "q_heads=%lld kv_heads=%lld n_k=%lld d_k=%lld d_v=%lld "
