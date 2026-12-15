@@ -31,6 +31,7 @@
 #include "mlir/Transforms/DialectConversion.h"
 #include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/Support/MathExtras.h"
 
 #include <limits>
@@ -467,7 +468,8 @@ void populateHipKQuantSwiGluFusionPatterns(RewritePatternSet &patterns);
 void populateHipKQuantMoeFusionPatterns(RewritePatternSet &patterns);
 void populateGgmlLayoutConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlComputeConversionPatterns(RewritePatternSet &patterns);
-void populateGgmlMatmulConversionPatterns(RewritePatternSet &patterns);
+void populateGgmlMatmulConversionPatterns(
+    RewritePatternSet &patterns, const llvm::StringSet<> &packedEncodings);
 
 /// A rank-1 i64 shape tensor of `dimensions`, static or not.
 inline Value shapeTensor(PatternRewriter &rewriter, Location loc,

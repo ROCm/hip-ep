@@ -394,7 +394,8 @@ static void shareConstants(ModuleOp module) {
 /// multiplies by it sees them behind a cast to its type (MatmulConversion).
 /// Runs before anything reads layouts. Any other input stored as blocks (a
 /// quantized KV cache) is refused.
-static LogicalResult lowerPackedRuntimeWeights(ModuleOp module) {
+static LogicalResult lowerPackedRuntimeWeights(ModuleOp module,
+                                               bool keepPackedLayouts) {
   auto function = module.lookupSymbol<func::FuncOp>("main_graph");
   if (!function || function.getBody().empty())
     return success();
@@ -441,6 +442,10 @@ static LogicalResult lowerPackedRuntimeWeights(ModuleOp module) {
                                                    TypeRange{type}, argument);
     // Its format, past the layouts' removal.
     cast->setAttr("ggml.source_encoding", layout.getStorage());
+    // hip.matmul_packed verifies the original row strides, before the
+    // argument is retyped as a dense byte tensor (PackedMatmulConversion).
+    if (keepPackedLayouts)
+      cast->setAttr("ggml.packed_source_layout", layout);
     argument.replaceAllUsesExcept(cast.getResult(0), cast);
     changed = true;
   }
@@ -462,7 +467,9 @@ struct ConvertGgmlToHipPass
     ModuleOp module = getOperation();
     MLIRContext &context = getContext();
 
-    if (failed(lowerPackedRuntimeWeights(module)) ||
+    llvm::StringSet<> encodings;
+    encodings.insert(packedEncodings.begin(), packedEncodings.end());
+    if (failed(lowerPackedRuntimeWeights(module, !encodings.empty())) ||
         failed(verifySupportedStorage(module)) ||
         failed(verifyRowMajorInputs(module)) ||
         failed(generateModuleMetadata(module))) {
@@ -503,7 +510,7 @@ struct ConvertGgmlToHipPass
     populateGgmlBasicConversionPatterns(patterns);
     populateGgmlLayoutConversionPatterns(patterns);
     populateGgmlComputeConversionPatterns(patterns);
-    populateGgmlMatmulConversionPatterns(patterns);
+    populateGgmlMatmulConversionPatterns(patterns, encodings);
 
     if (failed(applyFullConversion(module, target, std::move(patterns)))) {
       signalPassFailure();
