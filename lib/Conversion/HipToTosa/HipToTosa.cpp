@@ -7629,6 +7629,8 @@ struct MhaConverter final : public OpConversionPattern<MultiHeadAttentionOp> {
     if (adaptor.getCacheIndirection())
       return rewriter.notifyMatchFailure(op,
                                          "cache_indirection is unsupported");
+    if (adaptor.getRowIds())
+      return rewriter.notifyMatchFailure(op, "id mask is unsupported");
     if (adaptor.getPastSequenceLength())
       return rewriter.notifyMatchFailure(
           op, "past_sequence_length share-buffer is unsupported");
@@ -9151,7 +9153,7 @@ bool isTosaExpressiblePointwiseOp(Operation *op) {
       .Case<CeilOp, FloorOp, ExpOp, LogOp, SinOp, CosOp, TanhOp, ErfOp,
             SigmoidOp, ReciprocalOp, SqrtOp, SoftplusOp, RoundOp, AtanOp>(
           [&](auto unary) { return isFloat && sameType(unary.getX()); })
-      .Case<SiluOp, LeakyReluOp>(
+      .Case<SiluOp, SwishOp, LeakyReluOp>(
           [&](auto unary) { return isFloat && sameType(unary.getInput()); })
       .Case([&](PReluOp prelu) {
         return isFloat && sameType(prelu.getX()) &&
