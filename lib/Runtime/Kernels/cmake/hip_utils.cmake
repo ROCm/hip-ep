@@ -226,6 +226,11 @@ function(_hip_compile_sources TARGET_NAME HIP_SOURCES INCLUDE_DIRS COMPILE_OPTS 
         -fexceptions
     )
 
+    # The kernels are C++17, as in the Linux HIP build. Without -std, clang's
+    # MSVC-target default is C++14, which rejects a static constexpr function
+    # pointer (`Format::Dot`) as a template argument.
+    list(APPEND abi_flags -std=c++17)
+
     # MSVC <cmath> + clang-HIP `<cmath>`/`__clang_cuda_math_forward_declares.h`
     # incompatibility -- two-layer fix.
     #

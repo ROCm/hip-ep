@@ -216,7 +216,7 @@ struct Iq1SPackedGrid {
   uint32_t points[2048];
 };
 constexpr uint64_t kIq1SGridValues[2048] = {HIP_KQUANT_IQ1_S_GRID};
-constexpr Iq1SPackedGrid packIq1SGrid() {
+__host__ __device__ constexpr Iq1SPackedGrid packIq1SGrid() {
   Iq1SPackedGrid grid{};
   for (int point = 0; point < 2048; ++point) {
     uint32_t packed = 0;
