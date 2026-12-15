@@ -1039,9 +1039,22 @@ static int per_entry_load_constants(RuntimeState *state,
         fref_cache_release(&fcache);
         return 1;
       }
+      const size_t path_len = std::strlen(path);
+      char *path_copy = static_cast<char *>(malloc(path_len + 1));
+      if (!path_copy) {
+        unmap_file(view, view_size);
+        free(staging);
+        fref_cache_release(&fcache);
+        return 1;
+      }
+      memcpy(path_copy, path, path_len + 1);
       state->disk_constants[i] = {static_cast<const uint8_t *>(view) +
                                       file_offset,
-                                  view, view_size, c->size()};
+                                  view,
+                                  view_size,
+                                  c->size(),
+                                  path_copy,
+                                  file_offset};
       disk_resident_bytes += sz;
       continue;
     }
@@ -1327,6 +1340,7 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
         unmap_file(state->disk_constants[i].view,
                    state->disk_constants[i].view_size);
       }
+      free(state->disk_constants[i].path);
     }
     free(state->disk_constants);
   }

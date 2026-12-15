@@ -35,6 +35,7 @@ constexpr int kSegments = 6;
 constexpr int64_t kMaxPoolSlots = 1024;
 constexpr size_t kAlign = 256;
 constexpr int64_t kReserveBytes = 1024ll << 20;
+constexpr size_t kUploadChunk = 64u << 20;
 
 size_t alignUp(size_t v) { return (v + kAlign - 1) & ~(kAlign - 1); }
 
@@ -199,6 +200,7 @@ struct Cache {
   uint8_t *staging = nullptr;
   size_t staging_cap = 0;
   std::vector<std::pair<int32_t, int32_t>> misses; // (slot, expert)
+  std::vector<std::pair<const char *, std::FILE *>> files;
 };
 
 struct PrepareCtx {
@@ -228,6 +230,9 @@ void destroyCache(RuntimeState *state) {
   if (c->staging) {
     (void)hipHostFree(c->staging);
   }
+  for (auto &file : c->files) {
+    std::fclose(file.second);
+  }
   delete c;
   state->qmoe_expert_cache = nullptr;
   state->qmoe_expert_cache_destroy = nullptr;
@@ -247,6 +252,41 @@ int growPinned(void **buf, size_t *cap, size_t need) {
     return -1;
   }
   *cap = need;
+  return 0;
+}
+
+// Reads bytes [offset, offset + bytes) of a disk constant's file into dst.
+// Expert tables are read with fread rather than through the mapped view so the
+// pages stay in the OS file cache instead of the process working set.
+int readTable(Cache *c, const DiskConstant &dc, int64_t offset, void *dst,
+              size_t bytes) {
+  std::FILE *fp = nullptr;
+  for (auto &file : c->files) {
+    if (std::strcmp(file.first, dc.path) == 0) {
+      fp = file.second;
+      break;
+    }
+  }
+  if (!fp) {
+    fp = std::fopen(dc.path, "rb");
+    if (!fp) {
+      fprintf(stderr, "[QMoE offload] cannot open %s\n", dc.path);
+      return -1;
+    }
+    std::setvbuf(fp, nullptr, _IONBF, 0);
+    c->files.push_back({dc.path, fp});
+  }
+  const int64_t pos = dc.file_offset + offset;
+#ifdef _WIN32
+  const int seek = _fseeki64(fp, pos, SEEK_SET);
+#else
+  const int seek = fseeko(fp, static_cast<off_t>(pos), SEEK_SET);
+#endif
+  if (seek != 0 || std::fread(dst, 1, bytes, fp) != bytes) {
+    fprintf(stderr, "[QMoE offload] read of %zu bytes at %lld from %s failed\n",
+            bytes, (long long)pos, dc.path);
+    return -1;
+  }
   return 0;
 }
 
@@ -434,12 +474,26 @@ int registerNode(RuntimeState *state, Cache *c, int64_t node,
         c->node_seg[node][j] = cursor;
         const DiskConstant &dc =
             state->disk_constants[c->node_constants[node][j]];
-        if (hipMemcpy(cursor, dc.data, table, hipMemcpyHostToDevice) !=
-            hipSuccess) {
-          fprintf(stderr, "[QMoE offload] expert upload failed\n");
+        const size_t chunk = std::min(table, kUploadChunk);
+        if (growPinned(reinterpret_cast<void **>(&c->staging), &c->staging_cap,
+                       chunk) != 0) {
+          fprintf(stderr, "[QMoE offload] staging alloc of %zu bytes failed\n",
+                  chunk);
           (void)hipFree(c->node_base[node]);
           c->node_base[node] = nullptr;
           return -1;
+        }
+        for (size_t done = 0; done < table; done += chunk) {
+          const size_t n = std::min(chunk, table - done);
+          if (readTable(c, dc, static_cast<int64_t>(done), c->staging, n) !=
+                  0 ||
+              hipMemcpy(cursor + done, c->staging, n, hipMemcpyHostToDevice) !=
+                  hipSuccess) {
+            fprintf(stderr, "[QMoE offload] expert upload failed\n");
+            (void)hipFree(c->node_base[node]);
+            c->node_base[node] = nullptr;
+            return -1;
+          }
         }
       }
       cursor += alignUp(table);
@@ -449,33 +503,11 @@ int registerNode(RuntimeState *state, Cache *c, int64_t node,
   return 0;
 }
 
-void prefetch(RuntimeState *state, Cache *c, int64_t node) {
-#ifdef _WIN32
-  std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
-  ranges.reserve(c->misses.size() * kSegments);
-  for (const auto &[slot, expert] : c->misses) {
-    for (int j = 0; j < kSegments; ++j) {
-      if (c->seg_bytes[j] == 0) {
-        continue;
-      }
-      const DiskConstant &dc =
-          state->disk_constants[c->node_constants[node][j]];
-      ranges.push_back({const_cast<uint8_t *>(dc.data) +
-                            static_cast<size_t>(expert) * c->seg_bytes[j],
-                        static_cast<SIZE_T>(c->seg_bytes[j])});
-    }
-  }
-  PrefetchVirtualMemory(GetCurrentProcess(), ranges.size(), ranges.data(), 0);
-#else
-  (void)state;
-  (void)c;
-  (void)node;
-#endif
-}
-
-int loadMmap(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
-             hipStream_t stream) {
-  std::sort(c->misses.begin(), c->misses.end());
+int loadMisses(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
+               hipStream_t stream) {
+  // Expert order makes adjacent misses one contiguous read per segment.
+  std::sort(c->misses.begin(), c->misses.end(),
+            [](const auto &a, const auto &b) { return a.second < b.second; });
   const size_t nm = c->misses.size();
   size_t seg_off[kSegments] = {};
   size_t need = 0;
@@ -488,16 +520,24 @@ int loadMmap(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
     fprintf(stderr, "[QMoE offload] staging alloc of %zu bytes failed\n", need);
     return -1;
   }
-  prefetch(state, c, node);
   for (int j = 0; j < kSegments; ++j) {
     const size_t sb = static_cast<size_t>(c->seg_bytes[j]);
     if (sb == 0) {
       continue;
     }
-    const uint8_t *src = state->disk_constants[c->node_constants[node][j]].data;
-    for (size_t m = 0; m < nm; ++m) {
-      memcpy(c->staging + seg_off[j] + m * sb,
-             src + static_cast<size_t>(c->misses[m].second) * sb, sb);
+    const DiskConstant &dc = state->disk_constants[c->node_constants[node][j]];
+    for (size_t m = 0; m < nm;) {
+      size_t run = 1;
+      while (m + run < nm &&
+             c->misses[m + run].second ==
+                 c->misses[m].second + static_cast<int32_t>(run)) {
+        ++run;
+      }
+      if (readTable(c, dc, static_cast<int64_t>(c->misses[m].second) * sb,
+                    c->staging + seg_off[j] + m * sb, run * sb) != 0) {
+        return -1;
+      }
+      m += run;
     }
   }
   for (size_t m = 0; m < nm;) {
@@ -585,7 +625,7 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
     c->host_idx[r] = s;
   }
 
-  if (!c->misses.empty() && loadMmap(state, c, node, pool, stream) != 0) {
+  if (!c->misses.empty() && loadMisses(state, c, node, pool, stream) != 0) {
     return -1;
   }
 

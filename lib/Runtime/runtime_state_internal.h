@@ -32,6 +32,8 @@ struct DiskConstant {
   void *view;
   size_t view_size;
   int64_t size;
+  char *path; // the mapped file, owned
+  int64_t file_offset;
 };
 
 // Copies the rows of disk-resident constant `constant_index` selected by device
