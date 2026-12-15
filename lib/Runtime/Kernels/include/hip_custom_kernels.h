@@ -878,6 +878,21 @@ HIP_KERNEL_API int hip_elementwise_binary_bcast(
     int op,
     int hip_dtype);
 
+/* N-D broadcast Add/Mul. Shape arrays contain `rank` row-major dimensions;
+ * supported rank is bounded by HIP_ELEMENTWISE_MAX_BROADCAST_RANK. */
+HIP_KERNEL_API int hip_elementwise_binary_bcast_nd(
+    void* stream,
+    const void* lhs,
+    const void* rhs,
+    void* output,
+    const int64_t* lhs_shape,
+    const int64_t* rhs_shape,
+    const int64_t* out_shape,
+    int64_t rank,
+    int64_t out_num_elements,
+    int op,
+    int hip_dtype);
+
 /*
  * Element-wise Equal with optional scalar broadcast.
  *

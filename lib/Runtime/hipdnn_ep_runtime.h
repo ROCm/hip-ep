@@ -6,6 +6,7 @@
 #define HIP_EP_RUNTIME_H
 
 #include "hip/datatype_abi.h"
+#include "hip/elementwise_abi.h"
 #include "hipdnn_ep_errors.h"
 #include <stdbool.h>
 #include <stddef.h>
@@ -1130,6 +1131,12 @@ int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
                      int64_t rhs_h, int64_t rhs_w, int64_t out_n, int64_t out_c,
                      int64_t out_h, int64_t out_w, int64_t data_type,
                      int64_t tensor_op);
+
+// N-D elementwise Add/Mul with per-axis ONNX broadcasting.
+int wrap_elementwise_nd(RuntimeState *state, int op_state_slot, void *lhs,
+                        void *rhs, void *output, const int64_t *lhs_shape,
+                        const int64_t *rhs_shape, const int64_t *out_shape,
+                        int64_t rank, int64_t data_type, int64_t tensor_op);
 
 // Element-wise subtraction with 4D ONNX broadcast (rank <= 4).
 // Computes output = lhs - rhs; materialises broadcast via hip_expand when

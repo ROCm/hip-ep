@@ -154,6 +154,38 @@ class TestElementwiseMul:
         actual, expected = model_runner.run_sample(model, [lhs, rhs])
         compare_outputs(actual, expected, atol=1e-6)
 
+    def test_mul_5d_dynamic_broadcast(self, model_runner):
+        """Rank-5 multiplication with dynamic leading dimensions."""
+        lhs_shape = [None, None, 64, 32, 1]
+        rhs_shape = [1, None, 1, 32, 1]
+        out_shape = [None, None, 64, 32, 1]
+        model = _make_broadcast_binary_model(
+            "Mul", np.float32, lhs_shape, rhs_shape, out_shape
+        )
+
+        rng = np.random.default_rng(80)
+        lhs = rng.uniform(-2, 2, [2, 3, 64, 32, 1]).astype(np.float32)
+        rhs = rng.uniform(-2, 2, [1, 3, 1, 32, 1]).astype(np.float32)
+
+        actual, expected = model_runner.run_sample(model, [lhs, rhs])
+        compare_outputs(actual, expected, atol=1e-6)
+
+    @pytest.mark.parametrize("op_type", ["Add", "Mul"])
+    def test_add_mul_8d_broadcast(self, model_runner, op_type):
+        """Rank-8 Add/Mul exercise the configured ND rank limit."""
+        lhs_shape = [2, 3, 4, 2, 3, 2, 3, 4]
+        rhs_shape = [1, 3, 1, 2, 1, 2, 1, 4]
+        model = _make_broadcast_binary_model(
+            op_type, np.float32, lhs_shape, rhs_shape, lhs_shape
+        )
+
+        rng = np.random.default_rng(81)
+        lhs = rng.uniform(-2, 2, lhs_shape).astype(np.float32)
+        rhs = rng.uniform(-2, 2, rhs_shape).astype(np.float32)
+
+        actual, expected = model_runner.run_sample(model, [lhs, rhs])
+        compare_outputs(actual, expected, atol=1e-6)
+
     def test_mul_6d_same_shape(self, model_runner):
         """Rank-6 same-shape multiplication packed through the 4-D path."""
         shape = [1, 2, 3, 2, 3, 4]

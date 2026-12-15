@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -332,6 +333,65 @@ int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
   fprintf(stderr, "error: wrap_elementwise: not support datatype: %s, op: %s\n",
           type_name, op_name);
   return -1;
+}
+
+int wrap_elementwise_nd(RuntimeState *state, int op_state_slot, void *lhs,
+                        void *rhs, void *output, const int64_t *lhs_shape,
+                        const int64_t *rhs_shape, const int64_t *out_shape,
+                        int64_t rank, int64_t data_type, int64_t tensor_op) {
+  (void)op_state_slot;
+  OP_PROFILE("elementwise_nd",
+             [&] { return std::string(hipdnn_ep_tensor_op_name(tensor_op)); },
+             state);
+  if (!state || !lhs || !rhs || !output || rank < 0 ||
+      rank > HIP_ELEMENTWISE_MAX_BROADCAST_RANK ||
+      (rank > 0 && (!lhs_shape || !rhs_shape || !out_shape)) ||
+      (tensor_op != HIPDNN_EP_TENSOR_OP_ADD &&
+       tensor_op != HIPDNN_EP_TENSOR_OP_MUL)) {
+    fprintf(stderr, "error: wrap_elementwise_nd: invalid argument\n");
+    return -1;
+  }
+
+  bool empty = false;
+  for (int64_t dim = 0; dim < rank; ++dim) {
+    const int64_t lhsDim = lhs_shape[dim];
+    const int64_t rhsDim = rhs_shape[dim];
+    const int64_t expected =
+        lhsDim == rhsDim ? lhsDim : lhsDim == 1 ? rhsDim : rhsDim == 1 ? lhsDim
+                                                                       : -1;
+    if (lhsDim < 0 || rhsDim < 0 || out_shape[dim] != expected) {
+      fprintf(stderr,
+              "error: wrap_elementwise_nd: incompatible broadcast shape\n");
+      return -1;
+    }
+    if (out_shape[dim] == 0)
+      empty = true;
+  }
+  if (empty)
+    return 0;
+
+  int64_t outVolume = 1;
+  for (int64_t index = 0; index < rank; ++index) {
+    int64_t dim = out_shape[index];
+    if (outVolume > std::numeric_limits<int64_t>::max() / dim) {
+      fprintf(stderr, "error: wrap_elementwise_nd: output size overflow\n");
+      return -1;
+    }
+    outVolume *= dim;
+  }
+
+  const int hipDtype = hipdnn_to_hip_dtype(data_type);
+  if (hipDtype < 0) {
+    fprintf(stderr, "error: wrap_elementwise_nd: unsupported datatype %lld\n",
+            static_cast<long long>(data_type));
+    return -1;
+  }
+  const int kernelOp = tensor_op == HIPDNN_EP_TENSOR_OP_ADD
+                           ? HIP_ELEMENTWISE_BINARY_ADD
+                           : HIP_ELEMENTWISE_BINARY_MUL;
+  return hip_elementwise_binary_bcast_nd(
+      hipdnn_ep_state_get_stream(state), lhs, rhs, output, lhs_shape, rhs_shape,
+      out_shape, rank, outVolume, kernelOp, hipDtype);
 }
 
 static int sub_hipdnn_to_hip_dtype(int64_t hipdnn_type) {
