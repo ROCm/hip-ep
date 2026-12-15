@@ -405,10 +405,10 @@ wmma_quad_asm(A a0, vec<half, 8> b0, A a1, vec<half, 8> b1, A a2,
 // holds the filter scaled by 1 / 4 (HIP_WINOGRAD_FILTER_SCALE), so no
 // transformed value or partial sum exceeds the largest input or weight, and
 // the output transform multiplies the fp32 accumulators by 16
-// (winograd_output_scale). The scalings are by powers of two, so they are exact and the
-// result is that of the unscaled transforms, except where a scaled value is
-// subnormal (below 2^-14: an input or weight below 2^-12), which is then held
-// to an absolute 2^-25.
+// (winograd_output_scale). The scalings are by powers of two, so they are exact
+// and the result is that of the unscaled transforms, except where a scaled
+// value is subnormal (below 2^-14: an input or weight below 2^-12), which is
+// then held to an absolute 2^-25.
 constexpr float winograd_input_scale = 0.25f;
 constexpr float winograd_output_scale =
     1.0f / (winograd_input_scale * HIP_WINOGRAD_FILTER_SCALE);

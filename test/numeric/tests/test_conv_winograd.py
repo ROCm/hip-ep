@@ -745,6 +745,7 @@ class TestConvWinogradValueRange:
         rel = np.linalg.norm(got - ref) / np.linalg.norm(ref)
         assert rel < 4e-3, f"rel_l2 {rel:.2e}"
 
+
 class TestConvWinogradGridZ:
     """Tile groups past the grid's y limit (65535) continue in z. A
     4096 x 4104 image has 2048 * 2052 tiles, 65664 groups of 64 (4 waves): two
