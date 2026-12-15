@@ -33,8 +33,8 @@ static Value buildShapeArray(MemRefType type, Value memref, Location loc,
 }
 
 // hip.top_k(ctx, x, k, values, indices, axis, largest, sorted)
-//   -> wrap_top_k(state, x, k, values, indices, axis, largest, sorted, rank,
-//                 x_shape_ptr, num_elements, data_type)
+//   -> wrap_top_k(state, x, k_value, values, indices, axis, largest, sorted,
+//                 rank, x_shape_ptr, num_elements, data_type)
 struct TopKOpLowering : public ConvertOpToLLVMPattern<TopKOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
 
@@ -54,7 +54,6 @@ struct TopKOpLowering : public ConvertOpToLLVMPattern<TopKOp> {
 
     Value statePtr = adaptor.getCtx();
     Value xPtr = extractContiguousMemRefPtr(adaptor.getX(), rewriter, loc);
-    Value kPtr = extractContiguousMemRefPtr(adaptor.getK(), rewriter, loc);
     Value valuesPtr =
         extractContiguousMemRefPtr(adaptor.getValues(), rewriter, loc);
     Value indicesPtr =
@@ -73,6 +72,15 @@ struct TopKOpLowering : public ConvertOpToLLVMPattern<TopKOp> {
     if (axisAttr < 0)
       axisAttr += rank;
 
+    // K is the result extent along `axis`. The graph already materialized it
+    // (a constant, or a synchronized readback when K is dynamic), so the
+    // runtime need not read the K tensor back from the device and stall the
+    // stream on every call.
+    auto valuesType = cast<MemRefType>(op.getValues().getType());
+    if (valuesType.getRank() != rank)
+      return rewriter.notifyMatchFailure(op, "values rank must match input");
+    Value kVal = getMemRefDimSize(valuesType, static_cast<unsigned>(axisAttr),
+                                  adaptor.getValues(), rewriter, loc);
     Value axisVal = createI64Const(axisAttr);
     Value rankVal = createI64Const(rank);
     Value largestVal = createI64Const(op.getLargest() ? 1 : 0);
@@ -82,7 +90,7 @@ struct TopKOpLowering : public ConvertOpToLLVMPattern<TopKOp> {
         createI64Const(getHipdnnDataType(xType.getElementType()));
 
     SmallVector<Type, 12> paramTypes = {
-        ptrType, ptrType, ptrType, ptrType, ptrType, // state, x, k, values, idx
+        ptrType, ptrType, i64Type, ptrType, ptrType, // state, x, k, values, idx
         i64Type, i64Type, i64Type,                   // axis, largest, sorted
         i64Type, ptrType, i64Type, i64Type};         // rank, shape, num, dtype
 
@@ -91,7 +99,7 @@ struct TopKOpLowering : public ConvertOpToLLVMPattern<TopKOp> {
     if (failed(funcOp))
       return failure();
 
-    SmallVector<Value> args = {statePtr,   xPtr,      kPtr,        valuesPtr,
+    SmallVector<Value> args = {statePtr,   xPtr,      kVal,        valuesPtr,
                                indicesPtr, axisVal,   largestVal,  sortedVal,
                                rankVal,    xShapeArr, numElements, dataTypeVal};
 
