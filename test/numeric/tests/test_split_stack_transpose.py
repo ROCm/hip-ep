@@ -93,3 +93,49 @@ class TestSplitStackTranspose:
         x = _RNG.uniform(-2.0, 2.0, shape).astype(np.float32)
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=0, rtol=0)
+
+
+def _trt_model(dtype, shape, perm0, mid_shape, perm1):
+    """Transpose(perm0) -> Reshape(mid_shape) -> Transpose(perm1)."""
+    tp = np_to_onnx_type(dtype)
+    t0 = [shape[p] for p in perm0]
+    out = [mid_shape[p] for p in perm1]
+    nodes = [
+        helper.make_node("Transpose", ["x"], ["t0"], perm=perm0),
+        helper.make_node("Reshape", ["t0", "mid"], ["r"]),
+        helper.make_node("Transpose", ["r"], ["y"], perm=perm1),
+    ]
+    assert np.prod(t0) == np.prod(mid_shape)
+    return make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("x", tp, shape)],
+        [helper.make_tensor_value_info("y", tp, out)],
+        initializers=[numpy_helper.from_array(np.array(mid_shape, np.int64), "mid")],
+        opset=18,
+    )
+
+
+class TestTransposeReshapeTranspose:
+    """Transpose, Reshape, Transpose around channels-last data. When the
+    reshape merges axes in another order, each result axis is split into
+    fixed-stride factors and the group becomes one transpose; the results
+    only copy, so they match exactly."""
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float16])
+    @pytest.mark.parametrize(
+        "shape,perm0,mid_shape,perm1",
+        [
+            # NCHW -> NHWC, merge W and C, move them before H: one transpose.
+            ([2, 3, 4, 5], [0, 2, 3, 1], [2, 4, 15], [0, 2, 1]),
+            # NCHW -> NHWC, merge H and W, back to channels first: a reshape.
+            ([1, 8, 6, 4], [0, 2, 3, 1], [1, 24, 8], [0, 2, 1]),
+            # A 5-D variant with a larger merge.
+            ([1, 4, 3, 6, 2], [0, 2, 3, 4, 1], [1, 3, 48], [0, 2, 1]),
+        ],
+        ids=["merge_wc", "flatten_hw", "merge_5d"],
+    )
+    def test_group(self, model_runner, dtype, shape, perm0, mid_shape, perm1):
+        model = _trt_model(dtype, shape, perm0, mid_shape, perm1)
+        x = _RNG.uniform(-2.0, 2.0, shape).astype(dtype)
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0, rtol=0)
