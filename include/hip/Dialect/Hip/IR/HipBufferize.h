@@ -144,6 +144,7 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     GqaOp::attachInterface<HipDstBufferizableModel<GqaOp>>(*ctx);
     PagedAttentionOp::attachInterface<
         HipDstBufferizableModel<PagedAttentionOp>>(*ctx);
+    GqaCachedOp::attachInterface<HipDstBufferizableModel<GqaCachedOp>>(*ctx);
     CastOp::attachInterface<HipDstBufferizableModel<CastOp>>(*ctx);
     SigmoidOp::attachInterface<HipDstBufferizableModel<SigmoidOp>>(*ctx);
     TanhOp::attachInterface<HipDstBufferizableModel<TanhOp>>(*ctx);
@@ -177,6 +178,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
         HipDstBufferizableModel<KQuantMulMatIdSwigluQ8_1Op>>(*ctx);
     KQuantMulMatIdWeightedSumQ8_1Op::attachInterface<
         HipDstBufferizableModel<KQuantMulMatIdWeightedSumQ8_1Op>>(*ctx);
+    StridedGatherOp::attachInterface<HipDstBufferizableModel<StridedGatherOp>>(
+        *ctx);
     TokenMajorGqaOp::attachInterface<HipDstBufferizableModel<TokenMajorGqaOp>>(
         *ctx);
     ResizeOp::attachInterface<HipDstBufferizableModel<ResizeOp>>(*ctx);
@@ -194,6 +197,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     ReduceL2Op::attachInterface<HipDstBufferizableModel<ReduceL2Op>>(*ctx);
     MatMulNBitsOp::attachInterface<HipDstBufferizableModel<MatMulNBitsOp>>(
         *ctx);
+    MatMulNBitsHcPreMixOp::attachInterface<
+        HipDstBufferizableModel<MatMulNBitsHcPreMixOp>>(*ctx);
     DequantBnb4Op::attachInterface<HipDstBufferizableModel<DequantBnb4Op>>(
         *ctx);
     MatMulNBitsGroupOp::attachInterface<

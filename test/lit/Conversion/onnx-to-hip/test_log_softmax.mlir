@@ -96,4 +96,16 @@ module {
     %y = "onnx.LogSoftmax"(%x) : (tensor<2x8x1000xf32>) -> tensor<2x8x1000xf32>
     return %y : tensor<2x8x1000xf32>
   }
+
+  // A half-precision row of any length is the kernel, which accumulates in
+  // fp32: the sum of exponentials does not leave the range of the result type.
+  // CHECK-LABEL: func.func @long_f16_row
+  // CHECK-NOT: hip.exp
+  // CHECK: hip.miopen.softmax(%{{.*}}) ins(%{{.*}} : tensor<1x70000xf16>)
+  // CHECK-SAME: log_output = true
+  // CHECK-NOT: hip.exp
+  func.func @long_f16_row(%x: tensor<1x70000xf16>) -> tensor<1x70000xf16> {
+    %y = "onnx.LogSoftmax"(%x) {axis = -1 : si64} : (tensor<1x70000xf16>) -> tensor<1x70000xf16>
+    return %y : tensor<1x70000xf16>
+  }
 }
