@@ -516,7 +516,9 @@ static int launch_top_k_two_pass(hipStream_t stream, const T *data, T *values,
 // element that comes strictly after the previously emitted one in the order of
 // topk_block_before, so no set of picked elements is kept and the result is
 // exact. A row of N elements with K outputs costs K block reductions, instead
-// of the N * K * K serial steps of a one-thread-per-row scan.
+// of the N * K * K serial steps of a scan that remembers every picked element.
+// Many narrow rows use top_k_thread_kernel below, which makes the same
+// selection with one thread per row.
 constexpr int kTopKBlockThreads = 256;
 
 // The order used by the GPU full sort: finite values before NaN, then larger
@@ -629,6 +631,73 @@ __global__ void __launch_bounds__(kTopKBlockThreads)
     prev_key = win_key;
     prev_idx = win_idx;
   }
+}
+
+// Narrow axes: a block per row would leave all but a few of its threads idle
+// and pay a full block reduction per output, which is slower than one thread
+// per row when there are many short rows. The selection is the same as in
+// top_k_block_kernel, so both kernels return identical results.
+template <typename T>
+__global__ void top_k_thread_kernel(const T *__restrict__ data,
+                                    T *__restrict__ values,
+                                    int64_t *__restrict__ indices,
+                                    TopKGeom geom, int largest) {
+  const int64_t row =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (row >= geom.num_rows)
+    return;
+  const bool want_largest = largest != 0;
+
+  int64_t in_base = 0;
+  int64_t out_base = 0;
+  topk_row_bases(geom, row, in_base, out_base);
+
+  const int64_t n = geom.axis_size;
+  const int64_t in_stride = geom.in_stride[geom.axis];
+  const int64_t out_stride = geom.out_stride[geom.axis];
+  const int64_t k_eff = geom.k < n ? geom.k : n;
+
+  bool has_prev = false;
+  float prev_key = 0.0f;
+  int64_t prev_idx = 0;
+  for (int64_t j = 0; j < k_eff; ++j) {
+    bool have = false;
+    float best_key = 0.0f;
+    int64_t best_idx = 0;
+    for (int64_t i = 0; i < n; ++i) {
+      const float key = topk_elem_to_float(data[in_base + i * in_stride]);
+      if (has_prev &&
+          !topk_block_before(prev_key, prev_idx, key, i, want_largest))
+        continue;
+      if (!have ||
+          topk_block_before(key, i, best_key, best_idx, want_largest)) {
+        have = true;
+        best_key = key;
+        best_idx = i;
+      }
+    }
+    if (!have)
+      break;
+    const int64_t out = out_base + j * out_stride;
+    topk_store_value(values, out, best_key);
+    indices[out] = best_idx;
+    has_prev = true;
+    prev_key = best_key;
+    prev_idx = best_idx;
+  }
+}
+
+// A thread scans its row serially (about K * N steps), while a block spends a
+// reduction per output on every row. The block kernel's cost per row is about
+// constant, so the thread kernel only wins once there are enough rows to keep
+// the device busy: roughly rows >= kTopKThreadRowsPerAxis * N. Axes beyond
+// kTopKThreadMaxAxis were not measured and stay on the block kernel.
+constexpr int64_t kTopKThreadMaxAxis = 1024;
+constexpr int64_t kTopKThreadRowsPerAxis = 24;
+
+static bool topk_thread_per_row_ok(const TopKGeom &geom) {
+  return geom.axis_size <= kTopKThreadMaxAxis &&
+         geom.num_rows >= kTopKThreadRowsPerAxis * geom.axis_size;
 }
 
 // Rank selection for 32 < K <= 256, where the round-based kernels above need K
@@ -1033,6 +1102,24 @@ static int launch_top_k(void *stream, const void *data, void *values,
     hipError_t err = hipGetLastError();
     if (err != hipSuccess) {
       fprintf(stderr, "[custom_kernels] top1_last_axis_kernel launch failed: %s\n",
+              hipGetErrorString(err));
+      return static_cast<int>(err);
+    }
+    return 0;
+  }
+  if (topk_thread_per_row_ok(geom)) {
+    (void)hipGetLastError();
+    constexpr unsigned kThreadsPerBlock = 256;
+    hipLaunchKernelGGL(
+        HIP_KERNEL_NAME(top_k_thread_kernel<T>),
+        dim3(static_cast<unsigned>((geom.num_rows + kThreadsPerBlock - 1) /
+                                   kThreadsPerBlock)),
+        dim3(kThreadsPerBlock), 0, hip_stream, static_cast<const T *>(data),
+        static_cast<T *>(values), static_cast<int64_t *>(indices), geom,
+        static_cast<int>(largest));
+    hipError_t err = hipGetLastError();
+    if (err != hipSuccess) {
+      fprintf(stderr, "[custom_kernels] top_k_thread_kernel launch failed: %s\n",
               hipGetErrorString(err));
       return static_cast<int>(err);
     }
