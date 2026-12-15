@@ -210,34 +210,34 @@ class TestTopK:
             (4, 300, 33),  # smallest k past the small-row kernel limit
         ],
     )
-    def test_topk_short_row_block_kernel(self, model_runner, rows, cols, k, largest):
+    def test_topk_short_row_rank_kernel(self, model_runner, rows, cols, k, largest):
         model = _make_topk_model([rows, cols], k, axis=1, largest=largest, sorted_=1)
         rng = np.random.default_rng(606)
         x = _distinct_rows(rng, rows, cols)
         actual, expected = model_runner.run_sample(model, [x])
-        compare_outputs(actual, expected, atol=0)
+        compare_outputs(actual, expected, atol=0, rtol=0)
 
     @pytest.mark.parametrize("largest", [1, 0])
-    def test_topk_short_non_last_axis_block_kernel(self, model_runner, largest):
+    def test_topk_short_non_last_axis_rank_kernel(self, model_runner, largest):
         """k in the 33..256 range along a strided (non-last) axis."""
         model = _make_topk_model([300, 3], 150, axis=0, largest=largest, sorted_=1)
         rng = np.random.default_rng(607)
         x = np.ascontiguousarray(_distinct_rows(rng, 3, 300).T)
         actual, expected = model_runner.run_sample(model, [x])
-        compare_outputs(actual, expected, atol=0)
+        compare_outputs(actual, expected, atol=0, rtol=0)
 
     @pytest.mark.parametrize("largest", [1, 0])
-    def test_topk_short_row_ties_block_kernel(self, model_runner, largest):
+    def test_topk_short_row_ties_rank_kernel(self, model_runner, largest):
         """Ties resolve to the lower index, matching the reference."""
         cols = 1280
         model = _make_topk_model([2, cols], 150, axis=1, largest=largest, sorted_=1)
         tied = (np.arange(cols, dtype=np.float32) // 4).astype(np.float32)
         x = np.stack((tied, np.roll(tied, 11)))
         actual, expected = model_runner.run_sample(model, [x])
-        compare_outputs(actual, expected, atol=0)
+        compare_outputs(actual, expected, atol=0, rtol=0)
 
     @pytest.mark.parametrize("largest", [1, 0])
-    def test_topk_short_row_nan_policy_block_kernel(self, model_runner, largest):
+    def test_topk_short_row_nan_policy_rank_kernel(self, model_runner, largest):
         """Same policy as the full sort: finite values first, then NaNs, with
         ties (NaNs included) by lower index. Half the row is NaN and k exceeds
         the finite count, so NaNs are selected."""
@@ -283,7 +283,7 @@ class TestTopK:
         rng = np.random.default_rng(608)
         x = _distinct_rows(rng, rows, cols)
         actual, expected = model_runner.run_sample(model, [x])
-        compare_outputs(actual, expected, atol=0)
+        compare_outputs(actual, expected, atol=0, rtol=0)
 
     @pytest.mark.parametrize("largest", [1, 0])
     @pytest.mark.parametrize(
@@ -300,7 +300,7 @@ class TestTopK:
         rng = np.random.default_rng(609)
         x = np.stack([rng.permutation(cols) for _ in range(2)]).astype(np.float16)
         actual, expected = model_runner.run_sample(model, [x])
-        compare_outputs(actual, expected, atol=0)
+        compare_outputs(actual, expected, atol=0, rtol=0)
 
     @pytest.mark.parametrize("largest", [1, 0])
     def test_topk_rank_two_pass_ties_across_chunks(self, model_runner, largest):
@@ -311,7 +311,7 @@ class TestTopK:
         tied = (np.arange(cols, dtype=np.float32) // 700).astype(np.float32)
         x = np.stack((tied, np.roll(tied, 333)))
         actual, expected = model_runner.run_sample(model, [x])
-        compare_outputs(actual, expected, atol=0)
+        compare_outputs(actual, expected, atol=0, rtol=0)
 
     @pytest.mark.parametrize("largest", [1, 0])
     def test_topk_rank_two_pass_nan_policy(self, model_runner, largest):
@@ -345,4 +345,42 @@ class TestTopK:
         rng = np.random.default_rng(611)
         x = np.ascontiguousarray(_distinct_rows(rng, 5, 1500).T)
         actual, expected = model_runner.run_sample(model, [x])
-        compare_outputs(actual, expected, atol=0)
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    @pytest.mark.parametrize("largest", [1, 0])
+    @pytest.mark.parametrize("k", [1, 5, 32])
+    def test_topk_generic_block_kernel_wide_non_last_axis(
+        self, model_runner, k, largest
+    ):
+        """k <= 32 over a wide strided axis never takes the rank paths: it runs
+        the generic block-per-row selection, whose per-thread scan is long
+        here and whose outputs are written with a column stride."""
+        rows, cols = 3, 20000
+        model = _make_topk_model([cols, rows], k, axis=0, largest=largest, sorted_=1)
+        rng = np.random.default_rng(612)
+        x = np.ascontiguousarray(_distinct_rows(rng, rows, cols).T)
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    @pytest.mark.parametrize("largest", [1, 0])
+    def test_topk_generic_block_kernel_ties_non_last_axis(self, model_runner, largest):
+        """Runs of equal values along a wide strided axis resolve to the lower
+        index in the generic block kernel."""
+        rows, cols, k = 2, 20000, 32
+        model = _make_topk_model([cols, rows], k, axis=0, largest=largest, sorted_=1)
+        tied = (np.arange(cols, dtype=np.float32) // 3).astype(np.float32)
+        x = np.ascontiguousarray(np.stack((tied, np.roll(tied, 7))).T)
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    @pytest.mark.parametrize("largest", [1, 0])
+    def test_topk_generic_block_kernel_wide_last_axis(self, model_runner, largest):
+        """A last-axis row too wide for the rank and two-pass kernels (62
+        chunks * k=150 exceeds the per-thread candidate budget) also falls
+        back to the generic block kernel."""
+        cols, k = 250000, 150
+        model = _make_topk_model([1, cols], k, axis=1, largest=largest, sorted_=1)
+        rng = np.random.default_rng(613)
+        x = _distinct_rows(rng, 1, cols)
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0, rtol=0)
