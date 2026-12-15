@@ -6,6 +6,7 @@
 #include "../hipdnn_ep_runtime.h"
 #include "../op_profile.h"
 #include "../op_state.h"
+#include "hip/elementwise_abi.h"
 #include "hip_custom_kernels.h"
 #include "runtime_types.h"
 
@@ -335,19 +336,36 @@ int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
   return -1;
 }
 
+static const char *elementwise_nd_op_name(int64_t op) {
+  switch (op) {
+  case HIP_ELEMENTWISE_BINARY_ADD:
+    return "add";
+  case HIP_ELEMENTWISE_BINARY_MUL:
+    return "mul";
+  case HIP_ELEMENTWISE_BINARY_SUB:
+    return "sub";
+  case HIP_ELEMENTWISE_BINARY_DIV:
+    return "div";
+  default:
+    return "unknown";
+  }
+}
+
 int wrap_elementwise_nd(RuntimeState *state, int op_state_slot, void *lhs,
                         void *rhs, void *output, const int64_t *lhs_shape,
                         const int64_t *rhs_shape, const int64_t *out_shape,
                         int64_t rank, int64_t data_type, int64_t tensor_op) {
   (void)op_state_slot;
   OP_PROFILE(
-      "elementwise_nd",
-      [&] { return std::string(hipdnn_ep_tensor_op_name(tensor_op)); }, state);
+      elementwise_nd_op_name(tensor_op),
+      [&] { return std::string(elementwise_nd_op_name(tensor_op)); }, state);
+  const bool supportedOp = tensor_op == HIP_ELEMENTWISE_BINARY_ADD ||
+                           tensor_op == HIP_ELEMENTWISE_BINARY_MUL ||
+                           tensor_op == HIP_ELEMENTWISE_BINARY_SUB ||
+                           tensor_op == HIP_ELEMENTWISE_BINARY_DIV;
   if (!state || !lhs || !rhs || !output || rank < 0 ||
       rank > HIP_ELEMENTWISE_MAX_BROADCAST_RANK ||
-      (rank > 0 && (!lhs_shape || !rhs_shape || !out_shape)) ||
-      (tensor_op != HIPDNN_EP_TENSOR_OP_ADD &&
-       tensor_op != HIPDNN_EP_TENSOR_OP_MUL)) {
+      (rank > 0 && (!lhs_shape || !rhs_shape || !out_shape)) || !supportedOp) {
     fprintf(stderr, "error: wrap_elementwise_nd: invalid argument\n");
     return -1;
   }
@@ -387,12 +405,30 @@ int wrap_elementwise_nd(RuntimeState *state, int op_state_slot, void *lhs,
             static_cast<long long>(data_type));
     return -1;
   }
-  const int kernelOp = tensor_op == HIPDNN_EP_TENSOR_OP_ADD
-                           ? HIP_ELEMENTWISE_BINARY_ADD
-                           : HIP_ELEMENTWISE_BINARY_MUL;
+  const bool supportedDtype =
+      (tensor_op == HIP_ELEMENTWISE_BINARY_ADD ||
+       tensor_op == HIP_ELEMENTWISE_BINARY_MUL)
+          ? (hipDtype == HIP_DTYPE_FLOAT16 || hipDtype == HIP_DTYPE_BFLOAT16 ||
+             hipDtype == HIP_DTYPE_FLOAT32 || hipDtype == HIP_DTYPE_INT16 ||
+             hipDtype == HIP_DTYPE_INT32 || hipDtype == HIP_DTYPE_INT64)
+      : tensor_op == HIP_ELEMENTWISE_BINARY_SUB
+          ? (hipDtype == HIP_DTYPE_FLOAT16 || hipDtype == HIP_DTYPE_FLOAT32 ||
+             hipDtype == HIP_DTYPE_INT32 || hipDtype == HIP_DTYPE_INT64)
+          : (hipDtype == HIP_DTYPE_FLOAT16 || hipDtype == HIP_DTYPE_BFLOAT16 ||
+             hipDtype == HIP_DTYPE_FLOAT32 || hipDtype == HIP_DTYPE_INT32 ||
+             hipDtype == HIP_DTYPE_INT64);
+  if (!supportedDtype) {
+    fprintf(stderr,
+            "error: wrap_elementwise_nd: unsupported datatype %s(%lld) "
+            "for %s\n",
+            hipdnn_ep_datatype_name(data_type),
+            static_cast<long long>(data_type),
+            elementwise_nd_op_name(tensor_op));
+    return -1;
+  }
   return hip_elementwise_binary_bcast_nd(
       hipdnn_ep_state_get_stream(state), lhs, rhs, output, lhs_shape, rhs_shape,
-      out_shape, rank, outVolume, kernelOp, hipDtype);
+      out_shape, rank, outVolume, static_cast<int>(tensor_op), hipDtype);
 }
 
 static int sub_hipdnn_to_hip_dtype(int64_t hipdnn_type) {

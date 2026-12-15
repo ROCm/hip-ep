@@ -2,6 +2,7 @@
  * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
  * Licensed under the MIT License.
  */
+#include "hip/elementwise_abi.h"
 #include "hipdnn_ep_runtime.h"
 #include "runtime_types.h"
 
@@ -1330,9 +1331,14 @@ int wrap_elementwise_nd(RuntimeState *state, int op_state_slot, void *lhs,
   (void)rhs_shape;
   if (!state)
     return -1;
+  const char *op_name = tensor_op == HIP_ELEMENTWISE_BINARY_ADD   ? "add"
+                        : tensor_op == HIP_ELEMENTWISE_BINARY_MUL ? "mul"
+                        : tensor_op == HIP_ELEMENTWISE_BINARY_SUB ? "sub"
+                        : tensor_op == HIP_ELEMENTWISE_BINARY_DIV ? "div"
+                                                                  : "unknown";
   MOCK_PRINT("[MOCK] wrap_elementwise_nd(op=%s, rank=%lld, dtype=%s(%lld))\n",
-             hipdnn_ep_tensor_op_name(tensor_op), (long long)rank,
-             hipdnn_ep_datatype_name(data_type), (long long)data_type);
+             op_name, (long long)rank, hipdnn_ep_datatype_name(data_type),
+             (long long)data_type);
   (void)out_shape;
   return 0;
 }

@@ -107,6 +107,19 @@ class TestElementwiseSub:
         actual, expected = model_runner.run_sample(model, [lhs, rhs])
         compare_outputs(actual, expected, atol=0)
 
+    def test_sub_5d_broadcast(self, model_runner):
+        """Rank-5 subtraction broadcast through the N-D elementwise kernel."""
+        lhs_shape = [2, 3, 4, 2, 5]
+        rhs_shape = [2, 1, 4, 2, 5]
+        model = _make_broadcast_binary_model(
+            "Sub", np.float32, lhs_shape, rhs_shape, lhs_shape
+        )
+        rng = np.random.default_rng(43)
+        lhs = rng.uniform(-5.0, 5.0, lhs_shape).astype(np.float32)
+        rhs = rng.uniform(-2.0, 2.0, rhs_shape).astype(np.float32)
+        actual, expected = model_runner.run_sample(model, [lhs, rhs])
+        compare_outputs(actual, expected, atol=1e-6, rtol=1e-6)
+
 
 class TestElementwiseMul:
     @pytest.mark.parametrize(

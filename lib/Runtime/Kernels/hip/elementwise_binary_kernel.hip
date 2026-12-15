@@ -7,11 +7,10 @@
  * Ported from ONNX Runtime v1.22.2:
  *   onnxruntime/core/providers/cuda/math/binary_elementwise_ops_impl.cu
  *
- * Important constraint: the HipToLLVM lowerings (Div / Mod / Equal /
- * Less) pass only `num_elements` -- no per-input shapes. Broadcasting is
- * NOT performed here; both inputs must already have identical layout.
- * Broadcasting must be materialised upstream via Expand. This matches
- * the BinaryElementWiseNoBroadcastImpl fast-path in the CUDA EP.
+ * The legacy flat entry points (Div / Mod / Equal / Less) pass only
+ * `num_elements` -- no per-input shapes -- so both inputs must already have
+ * identical layout. Higher-rank Div uses the separate N-D broadcast entry
+ * point defined near the end of this file.
  *
  * Type coverage (per-op):
  *   Div   : FP16, FP32, BF16, INT32, INT64
@@ -1390,30 +1389,66 @@ struct BcastNdMeta {
   uint64_t rhs_stride[HIP_ELEMENTWISE_MAX_BROADCAST_RANK];
 };
 
-template <typename T>
-__device__ T binary_bcast_value(T lhs, T rhs, int op) {
-  return op == HIP_ELEMENTWISE_BINARY_ADD ? lhs + rhs : lhs * rhs;
+// N-D broadcast Add/Mul/Sub/Div. Sub/Div reuse this indexing path while
+// retaining their established dtype sets and f16/bf16 rounding behavior.
+template <typename T> __device__ T binary_bcast_value(T lhs, T rhs, int op) {
+  switch (op) {
+  case HIP_ELEMENTWISE_BINARY_ADD:
+    return lhs + rhs;
+  case HIP_ELEMENTWISE_BINARY_MUL:
+    return lhs * rhs;
+  case HIP_ELEMENTWISE_BINARY_SUB:
+    return lhs - rhs;
+  case HIP_ELEMENTWISE_BINARY_DIV:
+    return lhs / rhs;
+  default:
+    return T{};
+  }
 }
 
 template <>
 __device__ __half binary_bcast_value(__half lhs, __half rhs, int op) {
   float a = __half2float(lhs);
   float b = __half2float(rhs);
-  return __float2half(op == HIP_ELEMENTWISE_BINARY_ADD ? a + b : a * b);
+  switch (op) {
+  case HIP_ELEMENTWISE_BINARY_ADD:
+    return __float2half(a + b);
+  case HIP_ELEMENTWISE_BINARY_MUL:
+    return __float2half(a * b);
+  case HIP_ELEMENTWISE_BINARY_SUB:
+    return __float2half(a - b);
+  case HIP_ELEMENTWISE_BINARY_DIV:
+    return __float2half(a / b);
+  default:
+    return __float2half(0.0f);
+  }
 }
 
 template <>
-__device__ __hip_bfloat16
-binary_bcast_value(__hip_bfloat16 lhs, __hip_bfloat16 rhs, int op) {
+__device__ __hip_bfloat16 binary_bcast_value(__hip_bfloat16 lhs,
+                                             __hip_bfloat16 rhs, int op) {
   float a = __bfloat162float(lhs);
   float b = __bfloat162float(rhs);
-  return __float2bfloat16(op == HIP_ELEMENTWISE_BINARY_ADD ? a + b : a * b);
+  switch (op) {
+  case HIP_ELEMENTWISE_BINARY_ADD:
+    return __float2bfloat16(a + b);
+  case HIP_ELEMENTWISE_BINARY_MUL:
+    return __float2bfloat16(a * b);
+  case HIP_ELEMENTWISE_BINARY_SUB:
+    return __float2bfloat16(a - b);
+  case HIP_ELEMENTWISE_BINARY_DIV:
+    return __float2bfloat16(a / b);
+  default:
+    return __float2bfloat16(0.0f);
+  }
 }
 
 template <typename T>
-__global__ void elementwise_binary_bcast_nd_kernel(
-    const T *__restrict__ lhs, const T *__restrict__ rhs,
-    T *__restrict__ output, uint64_t numElements, BcastNdMeta meta, int op) {
+__global__ void elementwise_binary_bcast_nd_kernel(const T *__restrict__ lhs,
+                                                   const T *__restrict__ rhs,
+                                                   T *__restrict__ output,
+                                                   uint64_t numElements,
+                                                   BcastNdMeta meta, int op) {
   uint64_t index = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   const uint64_t step = uint64_t(gridDim.x) * blockDim.x;
   for (; index < numElements; index += step) {
@@ -1454,12 +1489,26 @@ extern "C" int hip_elementwise_binary_bcast_nd(
     const int64_t *lhs_shape, const int64_t *rhs_shape,
     const int64_t *out_shape, int64_t rank, int64_t out_num_elements, int op,
     int hip_dtype) {
+  const bool validOp =
+      op == HIP_ELEMENTWISE_BINARY_ADD || op == HIP_ELEMENTWISE_BINARY_MUL ||
+      op == HIP_ELEMENTWISE_BINARY_SUB || op == HIP_ELEMENTWISE_BINARY_DIV;
+  const bool validDtype =
+      (op == HIP_ELEMENTWISE_BINARY_ADD || op == HIP_ELEMENTWISE_BINARY_MUL)
+          ? (hip_dtype == HIP_DTYPE_FLOAT16 ||
+             hip_dtype == HIP_DTYPE_BFLOAT16 ||
+             hip_dtype == HIP_DTYPE_FLOAT32 || hip_dtype == HIP_DTYPE_INT16 ||
+             hip_dtype == HIP_DTYPE_INT32 || hip_dtype == HIP_DTYPE_INT64)
+      : op == HIP_ELEMENTWISE_BINARY_SUB
+          ? (hip_dtype == HIP_DTYPE_FLOAT16 || hip_dtype == HIP_DTYPE_FLOAT32 ||
+             hip_dtype == HIP_DTYPE_INT32 || hip_dtype == HIP_DTYPE_INT64)
+          : (hip_dtype == HIP_DTYPE_FLOAT16 ||
+             hip_dtype == HIP_DTYPE_BFLOAT16 ||
+             hip_dtype == HIP_DTYPE_FLOAT32 || hip_dtype == HIP_DTYPE_INT32 ||
+             hip_dtype == HIP_DTYPE_INT64);
   if (!lhs || !rhs || !output || rank < 0 ||
       rank > HIP_ELEMENTWISE_MAX_BROADCAST_RANK ||
-      (rank > 0 && (!lhs_shape || !rhs_shape || !out_shape)) ||
-      (op != HIP_ELEMENTWISE_BINARY_ADD &&
-       op != HIP_ELEMENTWISE_BINARY_MUL) ||
-      out_num_elements < 0)
+      (rank > 0 && (!lhs_shape || !rhs_shape || !out_shape)) || !validOp ||
+      !validDtype || out_num_elements < 0)
     return -1;
 
   bool empty = false;
@@ -1467,9 +1516,10 @@ extern "C" int hip_elementwise_binary_bcast_nd(
     int64_t lhsDim = lhs_shape[dim];
     int64_t rhsDim = rhs_shape[dim];
     int64_t outDim = out_shape[dim];
-    int64_t expected =
-        lhsDim == rhsDim ? lhsDim : lhsDim == 1 ? rhsDim : rhsDim == 1 ? lhsDim
-                                                                       : -1;
+    int64_t expected = lhsDim == rhsDim ? lhsDim
+                       : lhsDim == 1    ? rhsDim
+                       : rhsDim == 1    ? lhsDim
+                                        : -1;
     if (lhsDim < 0 || rhsDim < 0 || outDim < 0 || outDim != expected)
       return -1;
     empty |= outDim == 0;
@@ -1487,10 +1537,8 @@ extern "C" int hip_elementwise_binary_bcast_nd(
     int64_t rhsDim = rhs_shape[dim];
     int64_t outDim = out_shape[dim];
     meta.out[dim] = static_cast<uint64_t>(outDim);
-    meta.lhs_stride[dim] =
-        lhsDim == 1 ? 0 : lhsContiguousStride;
-    meta.rhs_stride[dim] =
-        rhsDim == 1 ? 0 : rhsContiguousStride;
+    meta.lhs_stride[dim] = lhsDim == 1 ? 0 : lhsContiguousStride;
+    meta.rhs_stride[dim] = rhsDim == 1 ? 0 : rhsContiguousStride;
     if (outputVolume >
         static_cast<uint64_t>(INT64_MAX) / static_cast<uint64_t>(outDim))
       return -1;
