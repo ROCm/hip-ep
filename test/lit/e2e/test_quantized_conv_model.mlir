@@ -5,7 +5,9 @@
 
 // DynamicQuantizeLinear followed by ConvInteger, the head of a quantized
 // conv graph. Both ops decompose to HIP ops that bufferize; hip.conv and
-// hip.quantize_linear then lower to their runtime wrappers.
+// hip.quantize_linear then lower to their runtime wrappers. The batch is
+// dynamic so the ConvInteger stays on hip.conv: a static one in @main_graph
+// becomes hip.quant_conv, which only the rocMLIR flow lowers.
 
 // CHECK: module attributes {
 // CHECK-SAME: hipdnn.input_count = 3
@@ -22,14 +24,14 @@
 // CHECK: llvm.func @inference_get_metadata_json
 module {
   func.func @main_graph(
-      %arg0: tensor<1x1x2x2xf32> {onnx.name = "input"},
+      %arg0: tensor<?x1x2x2xf32> {onnx.name = "input"},
       %arg1: tensor<1x1x1x1xui8> {onnx.name = "weight"},
       %arg2: tensor<ui8> {onnx.name = "w_zp"})
-      -> (tensor<1x1x2x2xi32> {onnx.name = "output"}) {
+      -> (tensor<?x1x2x2xi32> {onnx.name = "output"}) {
     %y, %scale, %zp = "onnx.DynamicQuantizeLinear"(%arg0) {
       onnx_node_name = "dynamic_quantize_linear"
-    } : (tensor<1x1x2x2xf32>)
-        -> (tensor<1x1x2x2xui8>, tensor<f32>, tensor<ui8>)
+    } : (tensor<?x1x2x2xf32>)
+        -> (tensor<?x1x2x2xui8>, tensor<f32>, tensor<ui8>)
     %conv = "onnx.ConvInteger"(%y, %arg1, %zp, %arg2) {
       kernel_shape = [1, 1],
       strides = [1, 1],
@@ -38,9 +40,9 @@ module {
       group = 1 : i64,
       auto_pad = "NOTSET",
       onnx_node_name = "conv_integer"
-    } : (tensor<1x1x2x2xui8>, tensor<1x1x1x1xui8>, tensor<ui8>, tensor<ui8>)
-        -> tensor<1x1x2x2xi32>
-    "onnx.Return"(%conv) : (tensor<1x1x2x2xi32>) -> ()
+    } : (tensor<?x1x2x2xui8>, tensor<1x1x1x1xui8>, tensor<ui8>, tensor<ui8>)
+        -> tensor<?x1x2x2xi32>
+    "onnx.Return"(%conv) : (tensor<?x1x2x2xi32>) -> ()
   }
   "onnx.EntryPoint"() {func = @main_graph} : () -> ()
 }

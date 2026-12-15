@@ -623,6 +623,7 @@ private:
         {"wrap_hipStreamSynchronize", i32, {ptr}},
         {"hipdnn_ep_state_get_stream", ptr, {ptr}},
         {"hipdnn_ep_pool_init", i32, {ptr, i64, ptr, i64}},
+        {"hipdnn_ep_log_device_memory", vd, {ptr}},
         {"hipdnn_ep_get_buffer_from_pool", ptr, {ptr, i64}},
         {"hipdnn_ep_tensor_prepare_input", i32, {ptr, ptr, i64, i64, ptr}},
         {"hipdnn_ep_tensor_free_input", vd, {ptr, ptr}},
@@ -710,6 +711,30 @@ private:
     return success();
   }
 
+  void returnAfterDeviceMemoryLog(OpBuilder &builder, Location loc,
+                                  ModuleOp module, LLVM::LLVMFuncOp funcOp,
+                                  Value rc, Value outStatePtr) {
+    Type i32Type = builder.getI32Type();
+    Type ptrType = LLVM::LLVMPointerType::get(builder.getContext(), 0);
+    Value zero = LLVM::ConstantOp::create(builder, loc, i32Type,
+                                          builder.getI32IntegerAttr(0));
+    Value failed =
+        LLVM::ICmpOp::create(builder, loc, LLVM::ICmpPredicate::ne, rc, zero);
+    Block *okBlock = funcOp.addBlock();
+    Block *errBlock = funcOp.addBlock();
+    LLVM::CondBrOp::create(builder, loc, failed, errBlock, okBlock);
+
+    builder.setInsertionPointToStart(errBlock);
+    LLVM::ReturnOp::create(builder, loc, rc);
+
+    builder.setInsertionPointToStart(okBlock);
+    Value statePtr = LLVM::LoadOp::create(builder, loc, ptrType, outStatePtr);
+    auto logFunc =
+        module.lookupSymbol<LLVM::LLVMFuncOp>("hipdnn_ep_log_device_memory");
+    LLVM::CallOp::create(builder, loc, logFunc, ValueRange{statePtr});
+    LLVM::ReturnOp::create(builder, loc, rc);
+  }
+
   /// hipdnn_ep_state_init_with_fs: alloc RuntimeState, init
   /// HIP/MIOpen/hipBLASLt, parse metadata blob, read constants via FileSystem
   /// and upload to GPU.
@@ -723,7 +748,8 @@ private:
   ///     %2 = llvm.call @hipdnn_ep_state_init_with_fs(%arg0, %arg1, %0, %1,
   ///                                                  %arg2)
   ///              : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, !llvm.ptr) -> i32
-  ///     llvm.return %2 : i32
+  ///     // rc == 0: load *out_state, call hipdnn_ep_log_device_memory, return
+  ///     // rc != 0: return rc
   ///   }
   ///
   /// Generated IR (with pool, 2 buffers at offsets 0/4096, pool 8192):
@@ -746,7 +772,8 @@ private:
   ///     %14 = llvm.mlir.constant(8192 : i64) : i64
   ///     %15 = llvm.call @hipdnn_ep_pool_init(%5, %14, %7, %6)
   ///               : (!llvm.ptr, i64, !llvm.ptr, i64) -> i32
-  ///     llvm.return %15 : i32
+  ///     // rc == 0: call hipdnn_ep_log_device_memory, return rc
+  ///     // rc != 0: return rc
   ///   ^bb2:
   ///     llvm.return %2 : i32
   ///   }
@@ -868,7 +895,8 @@ private:
           module.lookupSymbol<LLVM::LLVMFuncOp>(hipdnn::abi::kOpStatesInitFn);
       auto opStatesCall = LLVM::CallOp::create(builder, loc, opStatesInitFn,
                                                ValueRange{statePtr});
-      LLVM::ReturnOp::create(builder, loc, opStatesCall.getResult());
+      returnAfterDeviceMemoryLog(builder, loc, module, funcOp,
+                                 opStatesCall.getResult(), outStatePtr);
       return;
     }
 
@@ -922,9 +950,11 @@ private:
           builder, loc, poolInitFunc,
           ValueRange{statePtr, poolSizeVal, offsetsArrayPtr, numBuffersVal});
 
-      LLVM::ReturnOp::create(builder, loc, poolInitCall.getResult());
+      returnAfterDeviceMemoryLog(builder, loc, module, funcOp,
+                                 poolInitCall.getResult(), outStatePtr);
     } else {
-      LLVM::ReturnOp::create(builder, loc, initCall.getResult());
+      returnAfterDeviceMemoryLog(builder, loc, module, funcOp,
+                                 initCall.getResult(), outStatePtr);
     }
   }
 
