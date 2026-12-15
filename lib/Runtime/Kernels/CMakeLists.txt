@@ -137,6 +137,24 @@ set(_winograd_instance_sources
 )
 set_source_files_properties(${_winograd_instance_sources}
     PROPERTIES COMPILE_OPTIONS "-O3;-std=c++17")
+# The hipcc custom commands (the Windows build, cmake/hip_utils.cmake) do not
+# scan for included headers, so name the Winograd headers as dependencies of
+# the sources that include them: an edit of the kernel template or of the
+# entry's interface then rebuilds the instances and the entry point.
+set(_winograd_abi_header ${CMAKE_CURRENT_SOURCE_DIR}/include/hip_custom_kernels.h)
+set(_winograd_entry_headers
+    ${_winograd_abi_header}
+    ${CMAKE_CURRENT_SOURCE_DIR}/hip/winograd/winograd_conv.h
+)
+set(_winograd_instance_headers
+    ${_winograd_entry_headers}
+    ${CMAKE_CURRENT_SOURCE_DIR}/hip/winograd/winograd_conv_impl.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/hip/winograd/winograd_f23_wmma.h
+)
+set_source_files_properties(${_winograd_instance_sources}
+    PROPERTIES OBJECT_DEPENDS "${_winograd_instance_headers}")
+set_source_files_properties(hip/winograd/winograd_conv_kernel.hip
+    PROPERTIES OBJECT_DEPENDS "${_winograd_entry_headers}")
 set(_winograd_include_dirs ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The kernels of llama.cpp's ggml path, built with it (HIPDNN_EP_BUILD_GGML).
 set(_ggml_kernel_sources
