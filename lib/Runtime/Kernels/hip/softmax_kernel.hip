@@ -59,6 +59,7 @@
 // artifact link resolves them via the import lib).
 #include "hip_custom_kernels.h"
 #include "hip_arch_compat.h"
+#include "hip_qdq_io.h"
 
 #ifndef LOG2E
 #define LOG2E 1.44269504088896340736f
@@ -92,21 +93,10 @@ static constexpr int kWideRowCols = kWideRowThreads * kBlockMaxElems;
 
 namespace {
 
-template <typename T> struct SoftmaxIO;
-template <> struct SoftmaxIO<__half> {
-  __device__ static float load(__half v) { return __half2float(v); }
-  __device__ static __half store(float v) { return __float2half(v); }
-};
-template <> struct SoftmaxIO<__hip_bfloat16> {
-  __device__ static float load(__hip_bfloat16 v) { return __bfloat162float(v); }
-  __device__ static __hip_bfloat16 store(float v) {
-    return __float2bfloat16(v);
-  }
-};
-template <> struct SoftmaxIO<float> {
-  __device__ static float load(float v) { return v; }
-  __device__ static float store(float v) { return v; }
-};
+// Element I/O: fp32 conversion for the float types, dequantize / quantize for
+// the integer types of the quantized form (hip_qdq_io.h).
+template <typename T> using SoftmaxIO = HipKernelIo<T>;
+template <typename T> using SoftmaxIOParams = typename HipKernelIo<T>::Params;
 
 // Plain integer storage for one vector access of a given byte width, so a
 // load or store compiles to a single global_load/store of that width.
@@ -115,6 +105,7 @@ template <> struct RawVec<16> { using type = uint4; };
 template <> struct RawVec<8> { using type = uint2; };
 template <> struct RawVec<4> { using type = uint32_t; };
 template <> struct RawVec<2> { using type = uint16_t; };
+template <> struct RawVec<1> { using type = uint8_t; };
 
 __device__ inline float warp_reduce_max_f(float v) {
   for (int off = HIPDNN_WAVE_SIZE / 2; off > 0; off /= 2)
@@ -201,7 +192,7 @@ __device__ __host__ inline int softmax_smem_floats(int num_waves) {
 // spans more than one vector.
 template <typename T, int ELEMS>
 __global__ void softmax_row_2d_wave_kernel(const T* in, T* out, int rows,
-                                           int cols) {
+                                           int cols, SoftmaxIOParams<T> io) {
   constexpr int kVecElems = 16 / sizeof(T);
   constexpr int kVecs = ELEMS / kVecElems;
   static_assert(ELEMS % kVecElems == 0, "ELEMS must fill whole vectors");
@@ -223,7 +214,7 @@ __global__ void softmax_row_2d_wave_kernel(const T* in, T* out, int rows,
     const T* h = reinterpret_cast<const T*>(&raw);
 #pragma unroll
     for (int e = 0; e < kVecElems; ++e) {
-      const float val = SoftmaxIO<T>::load(h[e]);
+      const float val = SoftmaxIO<T>::load(h[e], io);
       x[v * kVecElems + e] = val;
       local_max = fmaxf(local_max, val);
     }
@@ -244,7 +235,7 @@ __global__ void softmax_row_2d_wave_kernel(const T* in, T* out, int rows,
     T* h = reinterpret_cast<T*>(&raw);
 #pragma unroll
     for (int e = 0; e < kVecElems; ++e)
-      h[e] = SoftmaxIO<T>::store(x[v * kVecElems + e] * inv);
+      h[e] = SoftmaxIO<T>::store(x[v * kVecElems + e] * inv, io);
     out_vec[lane + v * HIPDNN_WAVE_SIZE] = raw;
   }
 }
@@ -261,7 +252,8 @@ __global__ void softmax_row_2d_wave_kernel(const T* in, T* out, int rows,
 // the rows a narrower block covers and leave them unwritten.
 template <typename T, int ELEMS>
 __global__ __launch_bounds__(kWavesPerBlock *HIPDNN_WAVE_SIZE) void
-softmax_row_2d_masked_wave_kernel(const T* in, T* out, int rows, int cols) {
+softmax_row_2d_masked_wave_kernel(const T* in, T* out, int rows, int cols,
+                                  SoftmaxIOParams<T> io) {
   const int lane = threadIdx.x % HIPDNN_WAVE_SIZE;
   const int row = blockIdx.x * (int)(blockDim.x / HIPDNN_WAVE_SIZE) +
                   threadIdx.x / HIPDNN_WAVE_SIZE;
@@ -275,7 +267,7 @@ softmax_row_2d_masked_wave_kernel(const T* in, T* out, int rows, int cols) {
 #pragma unroll
   for (int i = 0; i < ELEMS; ++i) {
     const int j = lane + i * HIPDNN_WAVE_SIZE;
-    x[i] = (j < cols) ? SoftmaxIO<T>::load(in_row[j]) : -INFINITY;
+    x[i] = (j < cols) ? SoftmaxIO<T>::load(in_row[j], io) : -INFINITY;
     local_max = fmaxf(local_max, x[i]);
   }
   const float row_max = warp_reduce_max_f(local_max);
@@ -293,7 +285,7 @@ softmax_row_2d_masked_wave_kernel(const T* in, T* out, int rows, int cols) {
   for (int i = 0; i < ELEMS; ++i) {
     const int j = lane + i * HIPDNN_WAVE_SIZE;
     if (j < cols)
-      out_row[j] = SoftmaxIO<T>::store(x[i] * inv);
+      out_row[j] = SoftmaxIO<T>::store(x[i] * inv, io);
   }
 }
 
@@ -316,7 +308,8 @@ softmax_row_2d_masked_wave_kernel(const T* in, T* out, int rows, int cols) {
 // so the source-aliases-destination case needs no extra barrier.
 template <typename T, int MAXT, int ELEMS, int VEC>
 __global__ void __launch_bounds__(MAXT)
-    softmax_row_2d_block_kernel(const T* in, T* out, int rows, int cols) {
+    softmax_row_2d_block_kernel(const T* in, T* out, int rows, int cols,
+                                SoftmaxIOParams<T> io) {
   static_assert(ELEMS % VEC == 0, "ELEMS must fill whole vectors");
   constexpr int kVecs = ELEMS / VEC;
   using Raw = typename RawVec<VEC * sizeof(T)>::type;
@@ -343,7 +336,7 @@ __global__ void __launch_bounds__(MAXT)
       const T* h = reinterpret_cast<const T*>(&raw);
 #pragma unroll
       for (int e = 0; e < VEC; ++e) {
-        const float val = SoftmaxIO<T>::load(h[e]);
+        const float val = SoftmaxIO<T>::load(h[e], io);
         x[k * VEC + e] = val;
         local_max = fmaxf(local_max, val);
       }
@@ -374,7 +367,7 @@ __global__ void __launch_bounds__(MAXT)
       T* h = reinterpret_cast<T*>(&raw);
 #pragma unroll
       for (int e = 0; e < VEC; ++e)
-        h[e] = SoftmaxIO<T>::store(x[k * VEC + e] * inv);
+        h[e] = SoftmaxIO<T>::store(x[k * VEC + e] * inv, io);
       out_vec[v] = raw;
     }
   }
@@ -389,7 +382,7 @@ __global__ void __launch_bounds__(MAXT)
 // case correct without a barrier beyond the ones the reductions impose.
 template <typename T>
 __global__ void softmax_row_2d_general_kernel(const T* in, T* out, int rows,
-                                              int cols) {
+                                              int cols, SoftmaxIOParams<T> io) {
   const int row = blockIdx.x;
   if (row >= rows)
     return;
@@ -404,21 +397,21 @@ __global__ void softmax_row_2d_general_kernel(const T* in, T* out, int rows,
   // Pass 1: row max.
   float local_max = -INFINITY;
   for (int j = tid; j < cols; j += blockDim.x)
-    local_max = fmaxf(local_max, SoftmaxIO<T>::load(in_row[j]));
+    local_max = fmaxf(local_max, SoftmaxIO<T>::load(in_row[j], io));
   const float row_max =
       block_reduce_max_f(local_max, smem, tid, num_waves, num_waves);
 
   // Pass 2: sum of exp2f.
   float local_sum = 0.0f;
   for (int j = tid; j < cols; j += blockDim.x)
-    local_sum += exp2f((SoftmaxIO<T>::load(in_row[j]) - row_max) * LOG2E);
+    local_sum += exp2f((SoftmaxIO<T>::load(in_row[j], io) - row_max) * LOG2E);
   const float inv =
       1.0f / block_reduce_sum_f(local_sum, smem, tid, num_waves, num_waves + 1);
 
   // Pass 3: exp2f again, normalize, store.
   for (int j = tid; j < cols; j += blockDim.x)
     out_row[j] = SoftmaxIO<T>::store(
-        exp2f((SoftmaxIO<T>::load(in_row[j]) - row_max) * LOG2E) * inv);
+        exp2f((SoftmaxIO<T>::load(in_row[j], io) - row_max) * LOG2E) * inv, io);
 }
 
 // The general kernel's three passes for a row too long to cache, over
@@ -429,7 +422,8 @@ __global__ void softmax_row_2d_general_kernel(const T* in, T* out, int rows,
 // vectors it then writes.
 template <typename T, int MAXT, int VEC>
 __global__ void __launch_bounds__(MAXT)
-    softmax_row_2d_long_kernel(const T* in, T* out, int rows, int cols) {
+    softmax_row_2d_long_kernel(const T* in, T* out, int rows, int cols,
+                               SoftmaxIOParams<T> io) {
   constexpr int kInFlight = 4;
   using Raw = typename RawVec<VEC * sizeof(T)>::type;
   const int row = blockIdx.x;
@@ -459,7 +453,7 @@ __global__ void __launch_bounds__(MAXT)
         const T* h = reinterpret_cast<const T*>(&raw[k]);
 #pragma unroll
         for (int e = 0; e < VEC; ++e)
-          local_max = fmaxf(local_max, SoftmaxIO<T>::load(h[e]));
+          local_max = fmaxf(local_max, SoftmaxIO<T>::load(h[e], io));
       }
     }
   }
@@ -481,7 +475,7 @@ __global__ void __launch_bounds__(MAXT)
         const T* h = reinterpret_cast<const T*>(&raw[k]);
 #pragma unroll
         for (int e = 0; e < VEC; ++e)
-          local_sum += exp2f((SoftmaxIO<T>::load(h[e]) - row_max) * LOG2E);
+          local_sum += exp2f((SoftmaxIO<T>::load(h[e], io) - row_max) * LOG2E);
       }
     }
   }
@@ -504,7 +498,8 @@ __global__ void __launch_bounds__(MAXT)
 #pragma unroll
         for (int e = 0; e < VEC; ++e)
           h[e] = SoftmaxIO<T>::store(
-              exp2f((SoftmaxIO<T>::load(h[e]) - row_max) * LOG2E) * inv);
+              exp2f((SoftmaxIO<T>::load(h[e], io) - row_max) * LOG2E) * inv,
+              io);
         out_vec[v] = raw[k];
       }
     }
@@ -520,10 +515,10 @@ size_t smem_bytes_for(int threads, int wave) {
 
 template <typename T, int ELEMS>
 int launch_wave(hipStream_t stream, const T* in, T* out, int rows, int cols,
-                int wave) {
+                int wave, SoftmaxIOParams<T> io) {
   const int grid = (rows + kWavesPerBlock - 1) / kWavesPerBlock;
   softmax_row_2d_wave_kernel<T, ELEMS>
-      <<<grid, kWavesPerBlock * wave, 0, stream>>>(in, out, rows, cols);
+      <<<grid, kWavesPerBlock * wave, 0, stream>>>(in, out, rows, cols, io);
   return hipGetLastError();
 }
 
@@ -540,21 +535,21 @@ int softmax_pow2_ceil(int n) {
 // wave size, and the grid covers `rows` at that many rows per block.
 template <typename T>
 int launch_masked_wave(hipStream_t stream, const T* in, T* out, int rows,
-                       int cols, int wave) {
+                       int cols, int wave, SoftmaxIOParams<T> io) {
   const int grid = 1 + (rows - 1) / kWavesPerBlock;
   const int block = kWavesPerBlock * wave;
   switch (softmax_pow2_ceil((cols + wave - 1) / wave)) {
   case 1:
     softmax_row_2d_masked_wave_kernel<T, 1>
-        <<<grid, block, 0, stream>>>(in, out, rows, cols);
+        <<<grid, block, 0, stream>>>(in, out, rows, cols, io);
     break;
   case 2:
     softmax_row_2d_masked_wave_kernel<T, 2>
-        <<<grid, block, 0, stream>>>(in, out, rows, cols);
+        <<<grid, block, 0, stream>>>(in, out, rows, cols, io);
     break;
   default:
     softmax_row_2d_masked_wave_kernel<T, kMaxWaveElems>
-        <<<grid, block, 0, stream>>>(in, out, rows, cols);
+        <<<grid, block, 0, stream>>>(in, out, rows, cols, io);
     break;
   }
   return hipGetLastError();
@@ -562,26 +557,31 @@ int launch_masked_wave(hipStream_t stream, const T* in, T* out, int rows,
 
 template <typename T, int MAXT, int ELEMS, int VEC>
 int launch_block(hipStream_t stream, const T* in, T* out, int rows, int cols,
-                 int threads, int wave) {
+                 int threads, int wave, SoftmaxIOParams<T> io) {
   softmax_row_2d_block_kernel<T, MAXT, ELEMS, VEC>
       <<<rows, threads, smem_bytes_for(threads, wave), stream>>>(in, out, rows,
-                                                                 cols);
+                                                                 cols, io);
   return hipGetLastError();
 }
 
 template <typename T, int MAXT, int ELEMS>
 int launch_block_vec(hipStream_t stream, const T* in, T* out, int rows,
-                     int cols, int threads, int wave, int vec_bytes) {
+                     int cols, int threads, int wave, int vec_bytes,
+                     SoftmaxIOParams<T> io) {
+  // A one-byte element type has more elements in a 16-byte vector than the
+  // smallest ELEMS; the vector is then ELEMS elements, which divides it.
+  constexpr int kVec16 = 16 / sizeof(T) < ELEMS ? 16 / sizeof(T) : ELEMS;
+  constexpr int kVec8 = 8 / sizeof(T) < ELEMS ? 8 / sizeof(T) : ELEMS;
   switch (vec_bytes) {
   case 16:
-    return launch_block<T, MAXT, ELEMS, 16 / sizeof(T)>(stream, in, out, rows,
-                                                        cols, threads, wave);
+    return launch_block<T, MAXT, ELEMS, kVec16>(stream, in, out, rows, cols,
+                                                threads, wave, io);
   case 8:
-    return launch_block<T, MAXT, ELEMS, 8 / sizeof(T)>(stream, in, out, rows,
-                                                       cols, threads, wave);
+    return launch_block<T, MAXT, ELEMS, kVec8>(stream, in, out, rows, cols,
+                                               threads, wave, io);
   default:
     return launch_block<T, MAXT, ELEMS, 1>(stream, in, out, rows, cols,
-                                           threads, wave);
+                                           threads, wave, io);
   }
 }
 
@@ -603,7 +603,7 @@ int pick_vec_bytes(const void* in, const void* out, int cols, int elem_bytes) {
 
 template <typename T>
 int launch_softmax(void* stream_ptr, const void* input, void* output, int rows,
-                   int cols) {
+                   int cols, SoftmaxIOParams<T> io = {}) {
   if (rows == 0 || cols == 0)
     return 0;
   // The fallback kernel steps its int column index by the block size, so a
@@ -625,17 +625,22 @@ int launch_softmax(void* stream_ptr, const void* input, void* output, int rows,
   if ((reinterpret_cast<uintptr_t>(in) % 16) == 0 &&
       (reinterpret_cast<uintptr_t>(out) % 16) == 0) {
     if (cols == wave * kVecElems)
-      return launch_wave<T, kVecElems>(stream, in, out, rows, cols, wave);
+      return launch_wave<T, kVecElems>(stream, in, out, rows, cols, wave, io);
     if (cols == wave * kVecElems * 2)
-      return launch_wave<T, kVecElems * 2>(stream, in, out, rows, cols, wave);
-    if (cols == wave * kVecElems * 4)
-      return launch_wave<T, kVecElems * 4>(stream, in, out, rows, cols, wave);
+      return launch_wave<T, kVecElems * 2>(stream, in, out, rows, cols, wave,
+                                           io);
+    // Four vectors of one-byte elements are more values than a lane keeps
+    // in registers; that width takes a block per row below.
+    if (kVecElems * 4 <= kBlockMaxElems && cols == wave * kVecElems * 4)
+      return launch_wave<T, kVecElems * 4 <= kBlockMaxElems ? kVecElems * 4
+                                                            : kVecElems>(
+          stream, in, out, rows, cols, wave, io);
   }
 
   // One wavefront per row for a row of at most kMaskedMaxPerLane values per lane,
   // with the lanes past `cols` masked.
   if (cols <= wave * kMaskedMaxPerLane)
-    return launch_masked_wave<T>(stream, in, out, rows, cols, wave);
+    return launch_masked_wave<T>(stream, in, out, rows, cols, wave, io);
 
   // Row in registers: the fewest elements per thread, then the smallest block,
   // that covers the row. A row wider than kRowCols takes the 1024-thread
@@ -651,22 +656,22 @@ int launch_softmax(void* stream_ptr, const void* input, void* output, int rows,
           switch (elems) {
           case 8:
             return launch_block_vec<T, kMaxThreads, 8>(
-                stream, in, out, rows, cols, t, wave, vec_bytes);
+                stream, in, out, rows, cols, t, wave, vec_bytes, io);
           case 16:
             return launch_block_vec<T, kMaxThreads, 16>(
-                stream, in, out, rows, cols, t, wave, vec_bytes);
+                stream, in, out, rows, cols, t, wave, vec_bytes, io);
           default:
             return launch_block_vec<T, kMaxThreads, kBlockMaxElems>(
-                stream, in, out, rows, cols, t, wave, vec_bytes);
+                stream, in, out, rows, cols, t, wave, vec_bytes, io);
           }
         }
       }
     } else if (cols <= kWideRowThreads * 16) {
       return launch_block_vec<T, kWideRowThreads, 16>(
-          stream, in, out, rows, cols, kWideRowThreads, wave, vec_bytes);
+          stream, in, out, rows, cols, kWideRowThreads, wave, vec_bytes, io);
     } else {
       return launch_block_vec<T, kWideRowThreads, kBlockMaxElems>(
-          stream, in, out, rows, cols, kWideRowThreads, wave, vec_bytes);
+          stream, in, out, rows, cols, kWideRowThreads, wave, vec_bytes, io);
     }
   }
 
@@ -678,7 +683,7 @@ int launch_softmax(void* stream_ptr, const void* input, void* output, int rows,
         pick_vec_bytes(in, out, cols, static_cast<int>(sizeof(T)));
     const size_t smem = smem_bytes_for(kWideRowThreads, wave);
     auto go = [&](auto kernel) {
-      kernel<<<rows, kWideRowThreads, smem, stream>>>(in, out, rows, cols);
+      kernel<<<rows, kWideRowThreads, smem, stream>>>(in, out, rows, cols, io);
       return hipGetLastError();
     };
     switch (vec_bytes) {
@@ -693,7 +698,7 @@ int launch_softmax(void* stream_ptr, const void* input, void* output, int rows,
 
   softmax_row_2d_general_kernel<T>
       <<<rows, kMaxThreads, smem_bytes_for(kMaxThreads, wave), stream>>>(
-          in, out, rows, cols);
+          in, out, rows, cols, io);
   return hipGetLastError();
 }
 
@@ -712,6 +717,17 @@ extern "C" int hip_softmax_row_2d_bf16(void* stream_ptr, const void* input,
 extern "C" int hip_softmax_row_2d_fp32(void* stream_ptr, const void* input,
                                          void* output, int rows, int cols) {
   return launch_softmax<float>(stream_ptr, input, output, rows, cols);
+}
+
+extern "C" int hip_softmax_row_2d_qdq(void* stream_ptr, const void* input,
+                                      void* output, int rows, int cols,
+                                      int hip_dtype, const hip_qdq_io_t* io) {
+  if (!io || !(io->in_scale > 0.0f) || !(io->out_scale > 0.0f))
+    return -1;
+  return hip_qdq_dispatch(hip_dtype, [&](auto tag) {
+    using T = typename decltype(tag)::type;
+    return launch_softmax<T>(stream_ptr, input, output, rows, cols, *io);
+  });
 }
 
 // Kept for callers that hold a single buffer. Every kernel above tolerates

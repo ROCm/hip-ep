@@ -15,6 +15,8 @@
 
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
+#include "hip_qdq_io.h"
+
 #include <hip/hip_runtime.h>
 #include <cstdint>
 #include <cstdio>
@@ -55,16 +57,46 @@ template <> struct BatchNormTraits<double> {
   __device__ static inline Compute rsqrt_fn(Compute v) { return rsqrt(v); }
 };
 
-template <typename T>
-__global__ void hip_batch_norm_kernel(const T *__restrict__ input,
-                                      const T *__restrict__ scale,
-                                      const T *__restrict__ bias,
-                                      const T *__restrict__ mean,
-                                      const T *__restrict__ variance,
-                                      T *__restrict__ output, int64_t outer,
-                                      int64_t channels, int64_t spatial,
-                                      float epsilon) {
+// Quantized codes are normalized in fp32; the codes themselves go through
+// BatchNormIo.
+struct BatchNormQuantizedMath {
+  using Compute = float;
+  __device__ static inline Compute rsqrt_fn(Compute v) { return rsqrtf(v); }
+};
+template <> struct BatchNormTraits<int8_t> : BatchNormQuantizedMath {};
+template <> struct BatchNormTraits<uint8_t> : BatchNormQuantizedMath {};
+template <> struct BatchNormTraits<int16_t> : BatchNormQuantizedMath {};
+template <> struct BatchNormTraits<uint16_t> : BatchNormQuantizedMath {};
+
+// Element I/O of the tensor: the conversions of BatchNormTraits for the float
+// types, dequantize / quantize for 8- and 16-bit codes (hip_qdq_io.h).
+template <typename T> struct BatchNormIo {
+  using Params = HipNoQdqIo;
+  using A = typename BatchNormTraits<T>::Compute;
+  __device__ static inline A load(T v, const Params &) {
+    return BatchNormTraits<T>::load(v);
+  }
+  __device__ static inline T store(A v, const Params &) {
+    return BatchNormTraits<T>::store(v);
+  }
+};
+template <> struct BatchNormIo<int8_t> : HipKernelIo<int8_t> {};
+template <> struct BatchNormIo<uint8_t> : HipKernelIo<uint8_t> {};
+template <> struct BatchNormIo<int16_t> : HipKernelIo<int16_t> {};
+template <> struct BatchNormIo<uint16_t> : HipKernelIo<uint16_t> {};
+
+// T is the element type of the tensor, P of the four per-channel vectors:
+// the same type for a float tensor, fp32 for quantized codes.
+template <typename T, typename P>
+__global__ void hip_batch_norm_kernel(
+    const T *__restrict__ input, const P *__restrict__ scale,
+    const P *__restrict__ bias, const P *__restrict__ mean,
+    const P *__restrict__ variance, T *__restrict__ output, int64_t outer,
+    int64_t channels, int64_t spatial, float epsilon,
+    typename BatchNormIo<T>::Params io) {
   using Tr = BatchNormTraits<T>;
+  using Pr = BatchNormTraits<P>;
+  using Io = BatchNormIo<T>;
   using Compute = typename Tr::Compute;
 
   int64_t row = blockIdx.x;
@@ -75,14 +107,14 @@ __global__ void hip_batch_norm_kernel(const T *__restrict__ input,
   const T *x_row = input + row * spatial;
   T *y_row = output + row * spatial;
 
-  Compute mean_c = Tr::load(mean[channel]);
-  Compute var_c = Tr::load(variance[channel]);
+  Compute mean_c = static_cast<Compute>(Pr::load(mean[channel]));
+  Compute var_c = static_cast<Compute>(Pr::load(variance[channel]));
   Compute inv_std = Tr::rsqrt_fn(var_c + static_cast<Compute>(epsilon));
-  Compute s = Tr::load(scale[channel]);
-  Compute b = Tr::load(bias[channel]);
+  Compute s = static_cast<Compute>(Pr::load(scale[channel]));
+  Compute b = static_cast<Compute>(Pr::load(bias[channel]));
   for (int64_t i = threadIdx.x; i < spatial; i += blockDim.x) {
-    Compute v = Tr::load(x_row[i]);
-    y_row[i] = Tr::store((v - mean_c) * inv_std * s + b);
+    Compute v = Io::load(x_row[i], io);
+    y_row[i] = Io::store((v - mean_c) * inv_std * s + b, io);
   }
 }
 
@@ -107,34 +139,35 @@ extern "C" int hip_batch_norm(void *stream, const void *input,
       hip_dtype, (long long)n, (long long)c, (long long)spatial, epsilon);
 
   if (hip_dtype == HIP_DTYPE_FLOAT16) {
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_batch_norm_kernel<__half>), grid,
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_batch_norm_kernel<__half, __half>), grid,
                        block, 0, hip_stream, static_cast<const __half *>(input),
                        static_cast<const __half *>(scale),
                        static_cast<const __half *>(bias),
                        static_cast<const __half *>(mean),
                        static_cast<const __half *>(variance),
                        static_cast<__half *>(output), outer, c, spatial,
-                       epsilon);
+                       epsilon, HipNoQdqIo{});
   } else if (hip_dtype == HIP_DTYPE_BFLOAT16) {
     hipLaunchKernelGGL(
-        HIP_KERNEL_NAME(hip_batch_norm_kernel<__hip_bfloat16>), grid, block, 0,
+        HIP_KERNEL_NAME(hip_batch_norm_kernel<__hip_bfloat16, __hip_bfloat16>), grid, block, 0,
         hip_stream, static_cast<const __hip_bfloat16 *>(input),
         static_cast<const __hip_bfloat16 *>(scale),
         static_cast<const __hip_bfloat16 *>(bias),
         static_cast<const __hip_bfloat16 *>(mean),
         static_cast<const __hip_bfloat16 *>(variance),
-        static_cast<__hip_bfloat16 *>(output), outer, c, spatial, epsilon);
+        static_cast<__hip_bfloat16 *>(output), outer, c, spatial, epsilon,
+        HipNoQdqIo{});
   } else if (hip_dtype == HIP_DTYPE_FLOAT32) {
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_batch_norm_kernel<float>), grid,
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_batch_norm_kernel<float, float>), grid,
                        block, 0, hip_stream, static_cast<const float *>(input),
                        static_cast<const float *>(scale),
                        static_cast<const float *>(bias),
                        static_cast<const float *>(mean),
                        static_cast<const float *>(variance),
                        static_cast<float *>(output), outer, c, spatial,
-                       epsilon);
+                       epsilon, HipNoQdqIo{});
   } else if (hip_dtype == HIP_DTYPE_FLOAT64) {
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_batch_norm_kernel<double>), grid,
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_batch_norm_kernel<double, double>), grid,
                        block, 0, hip_stream,
                        static_cast<const double *>(input),
                        static_cast<const double *>(scale),
@@ -142,7 +175,7 @@ extern "C" int hip_batch_norm(void *stream, const void *input,
                        static_cast<const double *>(mean),
                        static_cast<const double *>(variance),
                        static_cast<double *>(output), outer, c, spatial,
-                       epsilon);
+                       epsilon, HipNoQdqIo{});
   } else {
     fprintf(stderr, "[custom_kernels] hip_batch_norm: unsupported dtype=%d\n",
             hip_dtype);
@@ -154,5 +187,47 @@ extern "C" int hip_batch_norm(void *stream, const void *input,
     fprintf(stderr, "[custom_kernels] hip_batch_norm launch failed: %s\n",
             hipGetErrorString(err));
   }
+  return static_cast<int>(err);
+}
+
+// The same with quantized I/O: `input` and `output` hold codes of hip_dtype;
+// scale, bias, mean and variance are fp32.
+extern "C" int hip_batch_norm_qdq(void *stream, const void *input,
+                                  const void *scale, const void *bias,
+                                  const void *mean, const void *variance,
+                                  void *output, int64_t n, int64_t c,
+                                  int64_t spatial, float epsilon,
+                                  int hip_dtype, const hip_qdq_io_t *io) {
+  if (!io || !(io->in_scale > 0.0f) || !(io->out_scale > 0.0f))
+    return -1;
+  if (n <= 0 || c <= 0 || spatial <= 0)
+    return 0;
+  hipStream_t hip_stream = static_cast<hipStream_t>(stream);
+  int64_t outer = n * c;
+  dim3 grid(static_cast<unsigned int>(outer));
+  dim3 block(kBatchNormBlockSize);
+  (void)hipGetLastError();
+  int rc = hip_qdq_dispatch(hip_dtype, [&](auto tag) {
+    using T = typename decltype(tag)::type;
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_batch_norm_kernel<T, float>), grid,
+                       block, 0, hip_stream, static_cast<const T *>(input),
+                       static_cast<const float *>(scale),
+                       static_cast<const float *>(bias),
+                       static_cast<const float *>(mean),
+                       static_cast<const float *>(variance),
+                       static_cast<T *>(output), outer, c, spatial, epsilon,
+                       *io);
+    return 0;
+  });
+  if (rc != 0) {
+    fprintf(stderr,
+            "[custom_kernels] hip_batch_norm_qdq: unsupported dtype=%d\n",
+            hip_dtype);
+    return -1;
+  }
+  hipError_t err = hipGetLastError();
+  if (err != hipSuccess)
+    fprintf(stderr, "[custom_kernels] hip_batch_norm_qdq launch failed: %s\n",
+            hipGetErrorString(err));
   return static_cast<int>(err);
 }
