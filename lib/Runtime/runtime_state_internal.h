@@ -406,6 +406,13 @@ struct RuntimeState {
   // layers: the per-Compute seqlens_k cache is keyed on it.
   void *kv_seqlens;
   int64_t kv_seqlens_cap;
+
+  // (Appended, so the fields before keep their offsets.)
+  // wrap_ggml_dense_matmul's binary16 rows and products, when many rows
+  // multiply a binary16 matrix. Grow-on-demand, never shrinks, freed in
+  // cleanup; one stream orders its users.
+  void *dense_half_scratch;
+  size_t dense_half_scratch_size;
 };
 
 // Every session-owned device transient (pools, workspace, op scratch) must be
