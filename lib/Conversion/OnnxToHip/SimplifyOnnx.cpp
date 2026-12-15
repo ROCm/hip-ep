@@ -34,6 +34,7 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Operation.h"
 
+#include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
@@ -98,6 +99,133 @@ static void simplifyCastLike(mlir::func::FuncOp funcOp) {
   }
 }
 
+// f64 -> f32 demotion.
+//
+// The runtime has no f64 cast kernels, and double precision is not meaningful
+// for compute that sits inside an f32/f16 graph: the typical producer is a
+// mixed-precision normalization that casts to double, reduces, and casts back.
+// Demoting keeps the whole region on f32 kernels that exist and are faster.
+//
+// Scope is deliberately per function and all-or-nothing: a function is
+// rewritten only when its own signature has no f64 tensor, every op that
+// touches f64 is a plain onnx op without regions, and every f64 onnx.Constant
+// carries an inline dense payload. Otherwise the function is left as imported,
+// so no caller/callee or producer/consumer type mismatch can be introduced.
+static bool isF64Tensor(mlir::Type type) {
+  auto tensor = mlir::dyn_cast<mlir::TensorType>(type);
+  return tensor && tensor.getElementType().isF64();
+}
+
+static mlir::Type demoteTensorType(mlir::Type type) {
+  if (!isF64Tensor(type))
+    return type;
+  mlir::Type f32 = mlir::Float32Type::get(type.getContext());
+  if (auto ranked = mlir::dyn_cast<mlir::RankedTensorType>(type))
+    return ranked.clone(f32);
+  return mlir::UnrankedTensorType::get(f32);
+}
+
+static bool touchesF64(mlir::Operation *op) {
+  return llvm::any_of(op->getOperandTypes(), isF64Tensor) ||
+         llvm::any_of(op->getResultTypes(), isF64Tensor);
+}
+
+static bool canDemoteF64(mlir::func::FuncOp funcOp) {
+  mlir::FunctionType sig = funcOp.getFunctionType();
+  if (llvm::any_of(sig.getInputs(), isF64Tensor) ||
+      llvm::any_of(sig.getResults(), isF64Tensor))
+    return false;
+
+  bool sawF64 = false;
+  bool blocked = false;
+  funcOp.walk([&](mlir::Operation *op) {
+    if (op == funcOp.getOperation())
+      return;
+    for (mlir::Region &region : op->getRegions())
+      for (mlir::Block &block : region)
+        for (mlir::BlockArgument arg : block.getArguments())
+          if (isF64Tensor(arg.getType()))
+            blocked = true;
+    if (!touchesF64(op))
+      return;
+    sawF64 = true;
+    if (!op->getName().getStringRef().starts_with("onnx.") ||
+        op->getNumRegions() != 0)
+      blocked = true;
+    if (op->getName().getStringRef() == "onnx.Constant" &&
+        !mlir::isa_and_nonnull<mlir::DenseFPElementsAttr>(op->getAttr("value")))
+      blocked = true;
+  });
+  return sawF64 && !blocked;
+}
+
+static mlir::Attribute demoteAttr(mlir::Attribute attr) {
+  if (auto dense = mlir::dyn_cast<mlir::DenseFPElementsAttr>(attr)) {
+    if (!dense.getElementType().isF64())
+      return attr;
+    mlir::Type f32 = mlir::Float32Type::get(attr.getContext());
+    return dense.mapValues(f32, [](const llvm::APFloat &value) {
+      llvm::APFloat narrowed = value;
+      bool losesInfo = false;
+      narrowed.convert(llvm::APFloat::IEEEsingle(),
+                       llvm::APFloat::rmNearestTiesToEven, &losesInfo);
+      return narrowed.bitcastToAPInt();
+    });
+  }
+  if (auto typeAttr = mlir::dyn_cast<mlir::TypeAttr>(attr)) {
+    mlir::Type type = typeAttr.getValue();
+    if (type.isF64())
+      return mlir::TypeAttr::get(mlir::Float32Type::get(attr.getContext()));
+    if (isF64Tensor(type))
+      return mlir::TypeAttr::get(demoteTensorType(type));
+  }
+  return attr;
+}
+
+static void demoteF64ToF32(mlir::func::FuncOp funcOp) {
+  if (!canDemoteF64(funcOp))
+    return;
+
+  // ONNX TensorProto::DataType values for FLOAT and DOUBLE; ops carry the
+  // target dtype as an integer attribute named `to` or `dtype`.
+  constexpr int64_t kOnnxDouble = 11;
+  constexpr int64_t kOnnxFloat = 1;
+
+  // Snapshot first: retyping a producer changes what its consumers' operand
+  // types look like, so classifying while rewriting would miss casts.
+  llvm::SmallVector<mlir::Operation *> f64Ops;
+  funcOp.walk([&](mlir::Operation *op) {
+    if (op != funcOp.getOperation() && touchesF64(op))
+      f64Ops.push_back(op);
+  });
+
+  llvm::SmallVector<mlir::Operation *> casts;
+  for (mlir::Operation *op : f64Ops) {
+    for (mlir::OpResult result : op->getResults())
+      result.setType(demoteTensorType(result.getType()));
+    for (mlir::NamedAttribute named : op->getAttrs()) {
+      mlir::Attribute demoted = demoteAttr(named.getValue());
+      if (auto intAttr = mlir::dyn_cast<mlir::IntegerAttr>(named.getValue());
+          intAttr && intAttr.getInt() == kOnnxDouble &&
+          (named.getName() == "to" || named.getName() == "dtype"))
+        demoted = mlir::IntegerAttr::get(intAttr.getType(), kOnnxFloat);
+      if (demoted != named.getValue())
+        op->setAttr(named.getName(), demoted);
+    }
+    if (op->getName().getStringRef() == "onnx.Cast")
+      casts.push_back(op);
+  }
+
+  // A cast between f32 and f64 is now an f32 -> f32 identity.
+  for (mlir::Operation *cast : casts) {
+    if (cast->getNumOperands() != 1 || cast->getNumResults() != 1 ||
+        cast->getOperand(0).getType() != cast->getResult(0).getType())
+      continue;
+    cast->getResult(0).replaceAllUsesWith(cast->getOperand(0));
+    cast->erase();
+  }
+}
+
 //===----------------------------------------------------------------------===//
 // Shared dead-function-argument sweep
 //===----------------------------------------------------------------------===//
@@ -130,6 +258,7 @@ dropArgsKilledBySimplifiers(mlir::func::FuncOp funcOp,
 //===----------------------------------------------------------------------===//
 
 struct SimplifyOnnxPass : public impl::SimplifyOnnxPassBase<SimplifyOnnxPass> {
+  using impl::SimplifyOnnxPassBase<SimplifyOnnxPass>::SimplifyOnnxPassBase;
 
   void runOnOperation() override {
     mlir::ModuleOp module = getOperation();
@@ -148,6 +277,8 @@ struct SimplifyOnnxPass : public impl::SimplifyOnnxPassBase<SimplifyOnnxPass> {
 
       // ===== Per-op simplifiers (add new ones here; one line per op) =====
       simplifyCastLike(funcOp);
+      if (demoteF64)
+        demoteF64ToF32(funcOp);
       // simplifyEyeLike(funcOp);
       // simplifyRandomNormalLike(funcOp);
 
