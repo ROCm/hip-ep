@@ -43,7 +43,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | Exp | Custom HIP kernel |
 | Log | Custom HIP kernel |
 | Pow | Decomposed to Mul / Sqrt / Reciprocal for supported constant scalar exponents. Other constant scalar exponents use a custom HIP kernel. An exponent that is a DequantizeLinear of scalar constants counts as the constant it dequantizes to |
-| Sub | Custom HIP kernel |
+| Sub | Custom HIP kernel. f16, f32, i32, and i64; NumPy broadcast rank 0–8. Ranks above 4 use the N-D elementwise kernel. |
 | Cast | Custom HIP kernel |
 | CastLike | Simplified to Cast |
 | Ceil | Custom HIP kernel |
@@ -62,7 +62,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | Erf | Custom HIP kernel |
 | Sin | Custom HIP kernel |
 | Atan | Custom HIP kernel |
-| Div | Custom HIP kernel. f16, bf16, f32, i32, and i64; rank 0–4 with NumPy broadcast. Same-shape f16 and bf16 divide in f32 and round once; broadcast f16/bf16/f32 Div lowers to `Reciprocal` + `Mul`, which rounds twice (and in f16 the reciprocal can overflow where a direct divide would not). Only integer broadcast Div reaches the kernel, which expands the operands via `hip_expand` in `wrap_div`; integers truncate toward zero |
+| Div | Custom HIP kernel. f16, bf16, f32, i32, and i64; direct Div supports NumPy broadcast rank 0–8. Ranks above 4 use the N-D elementwise kernel. Floating-point broadcast may decompose to Reciprocal + Mul, which rounds twice; direct f16/bf16 division computes in f32 and rounds once. Integer division truncates toward zero. |
 | Mod | Custom HIP kernel |
 | Sign | Custom HIP kernel |
 | Where | Custom HIP kernel |

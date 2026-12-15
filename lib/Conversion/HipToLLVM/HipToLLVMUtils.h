@@ -543,6 +543,87 @@ inline SmallVector<Value, 4> extractShape4D(MemRefType type, Value descriptor,
   return dims;
 }
 
+// Lower a broadcast binary op through the rank-generic elementwise runtime
+// ABI. Input shapes are left-padded to the output rank at compile time.
+inline LogicalResult lowerElementwiseBroadcastNd(
+    Operation *op, Value context, Value lhs, Value rhs, Value output,
+    Value lhsDesc, Value rhsDesc, Value outputDesc, int64_t dataType,
+    int32_t binaryOp, ConversionPatternRewriter &rewriter) {
+  Location loc = op->getLoc();
+  auto lhsType = dyn_cast<MemRefType>(lhs.getType());
+  auto rhsType = dyn_cast<MemRefType>(rhs.getType());
+  auto outputType = dyn_cast<MemRefType>(output.getType());
+  if (!lhsType || !rhsType || !outputType)
+    return rewriter.notifyMatchFailure(op, "expected bufferized operands");
+
+  int64_t rank = outputType.getRank();
+  if (rank > HIP_ELEMENTWISE_MAX_BROADCAST_RANK || lhsType.getRank() > rank ||
+      rhsType.getRank() > rank)
+    return rewriter.notifyMatchFailure(
+        op, "unsupported elementwise broadcast rank");
+  if (!lhsType.getLayout().isIdentity() || !rhsType.getLayout().isIdentity() ||
+      !outputType.getLayout().isIdentity())
+    return rewriter.notifyMatchFailure(op, "expected identity memref layouts");
+
+  Type ptrType = LLVM::LLVMPointerType::get(rewriter.getContext(), 0);
+  Type i32Type = rewriter.getI32Type();
+  Type i64Type = rewriter.getI64Type();
+  auto createI64Const = [&](int64_t value) {
+    return LLVM::ConstantOp::create(rewriter, loc, i64Type,
+                                    rewriter.getI64IntegerAttr(value));
+  };
+  auto extractShapeArray = [&](MemRefType type, Value descriptor) {
+    Value one = createI64Const(1);
+    auto arrayType = LLVM::LLVMArrayType::get(i64Type, rank);
+    Value array =
+        LLVM::AllocaOp::create(rewriter, loc, ptrType, arrayType, one, 8);
+    MemRefDescriptor desc(descriptor);
+    int64_t padding = rank - type.getRank();
+    for (int64_t dim = 0; dim < rank; ++dim) {
+      Value size;
+      if (dim < padding) {
+        size = createI64Const(1);
+      } else {
+        int64_t sourceDim = dim - padding;
+        size = type.isDynamicDim(sourceDim)
+                   ? desc.size(rewriter, loc, sourceDim)
+                   : createI64Const(type.getDimSize(sourceDim));
+      }
+      Value index = createI64Const(dim);
+      Value slot = LLVM::GEPOp::create(rewriter, loc, ptrType, i64Type, array,
+                                       ValueRange(index));
+      LLVM::StoreOp::create(rewriter, loc, size, slot);
+    }
+    return array;
+  };
+
+  SmallVector<Type> paramTypes = {ptrType, i32Type, ptrType, ptrType,
+                                  ptrType, ptrType, ptrType, ptrType,
+                                  i64Type, i64Type, i64Type};
+  FailureOr<LLVM::LLVMFuncOp> funcOp =
+      LLVM::lookupOrCreateFn(rewriter, op->getParentOfType<ModuleOp>(),
+                             kWrapElementwiseND, paramTypes, i32Type);
+  if (failed(funcOp))
+    return failure();
+
+  SmallVector<Value> args = {
+      context,
+      getOpStateSlotValue(op, rewriter, loc),
+      extractContiguousMemRefPtr(lhsDesc, rewriter, loc),
+      extractContiguousMemRefPtr(rhsDesc, rewriter, loc),
+      extractContiguousMemRefPtr(outputDesc, rewriter, loc),
+      extractShapeArray(lhsType, lhsDesc),
+      extractShapeArray(rhsType, rhsDesc),
+      extractShapeArray(outputType, outputDesc),
+      createI64Const(rank),
+      createI64Const(dataType),
+      createI64Const(binaryOp),
+  };
+  LLVM::CallOp::create(rewriter, loc, *funcOp, args);
+  rewriter.eraseOp(op);
+  return success();
+}
+
 // Must match HIPDNN_EP_QELEMENTWISE_* in lib/Runtime/hipdnn_ep_runtime.h
 enum HipdnnQElementwiseKind : int64_t {
   kQElementwiseAdd = 0,

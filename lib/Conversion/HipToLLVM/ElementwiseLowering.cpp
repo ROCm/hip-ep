@@ -81,7 +81,7 @@ struct MiopenBinaryOpLowering : public ConvertOpToLLVMPattern<OpTy> {
 //       out_n, out_c, out_h, out_w,
 //       data_type, tensor_op)
 //
-// Ranks up to 4 use the legacy fixed-shape ABI. Higher-rank Add/Mul use
+// Ranks up to 4 use the legacy fixed-shape ABI. Higher-rank Add/Mul/Sub use
 // `wrap_elementwise_nd`, which receives per-operand shape arrays and supports
 // ranks through HIP_ELEMENTWISE_MAX_BROADCAST_RANK.
 // E.g. Add(memref<1x128x32xf16>, memref<32xf16>) passes:
@@ -226,8 +226,8 @@ struct ElementwiseOpLowering : public ConvertOpToLLVMPattern<OpTy> {
 //                           lhs_n..lhs_w, rhs_n..rhs_w, out_n..out_w,
 //                           data_type)
 //
-// Full 4D shapes enable runtime broadcast materialisation via hip_expand
-// before the flat hip_elementwise_sub kernel (rank <= 4, left-padded with 1).
+// Ranks up to 4 use the legacy ABI and materialise broadcasts via hip_expand.
+// Higher ranks use the rank-generic wrap_elementwise_nd broadcast kernel.
 struct SubOpLowering : public ConvertOpToLLVMPattern<SubOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
 
@@ -243,6 +243,21 @@ struct SubOpLowering : public ConvertOpToLLVMPattern<SubOp> {
     auto lhsType = cast<MemRefType>(op.getLhs().getType());
     auto rhsType = cast<MemRefType>(op.getRhs().getType());
     auto outputType = cast<MemRefType>(op.getOutput().getType());
+
+    if (outputType.getRank() > 4) {
+      Type elemType = outputType.getElementType();
+      if (!elemType.isF16() && !elemType.isF32() && !elemType.isInteger(32) &&
+          !elemType.isInteger(64))
+        return rewriter.notifyMatchFailure(
+            op, "unsupported element type for N-D subtraction");
+      int64_t dataType = getHipdnnDataType(elemType);
+      if (dataType < 0)
+        return rewriter.notifyMatchFailure(op, "unsupported element type");
+      return lowerElementwiseBroadcastNd(
+          op, adaptor.getCtx(), op.getLhs(), op.getRhs(), op.getOutput(),
+          adaptor.getLhs(), adaptor.getRhs(), adaptor.getOutput(), dataType,
+          HIP_ELEMENTWISE_BINARY_SUB, rewriter);
+    }
 
     if (lhsType.getRank() > 4 || rhsType.getRank() > 4 ||
         outputType.getRank() > 4)

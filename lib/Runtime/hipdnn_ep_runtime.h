@@ -1132,13 +1132,15 @@ int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
                      int64_t out_h, int64_t out_w, int64_t data_type,
                      int64_t tensor_op);
 
-// N-D elementwise Add/Mul with per-axis ONNX broadcasting.
+// N-D elementwise Add/Mul/Sub/Div with per-axis ONNX broadcasting. The op
+// argument uses HIP_ELEMENTWISE_BINARY_* from hip/elementwise_abi.h.
 int wrap_elementwise_nd(RuntimeState *state, int op_state_slot, void *lhs,
                         void *rhs, void *output, const int64_t *lhs_shape,
                         const int64_t *rhs_shape, const int64_t *out_shape,
                         int64_t rank, int64_t data_type, int64_t tensor_op);
 
-// Element-wise subtraction with 4D ONNX broadcast (rank <= 4).
+// Element-wise subtraction with 4D ONNX broadcast (rank <= 4). Higher ranks
+// use wrap_elementwise_nd with HIP_ELEMENTWISE_BINARY_SUB.
 // Computes output = lhs - rhs; materialises broadcast via hip_expand when
 // an operand shape differs from the output shape. Sub is not commutative --
 // operands are never swapped.
@@ -2555,6 +2557,7 @@ int wrap_log(RuntimeState *state, void *input, void *output,
              int64_t num_elements, int64_t data_type);
 
 // Element-wise division with 4D ONNX broadcast (rank <= 4, left-padded).
+// Higher ranks use wrap_elementwise_nd with HIP_ELEMENTWISE_BINARY_DIV.
 // Computes output = lhs / rhs; materialises broadcast via hip_expand when
 // an operand shape differs from the output shape.
 int wrap_div(RuntimeState *state, void *lhs, void *rhs, void *output,
