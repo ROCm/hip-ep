@@ -14,7 +14,8 @@
 //
 // hip.miopen.softmax is last-dim softmax. TOSA has no softmax op; the
 // lowering is reduce_max/sub/exp/reduce_sum/reciprocal/mul, which TosaToRock
-// attention matching expects.
+// attention matching expects. An f16 or bf16 softmax is computed in f32
+// between two casts, which the matcher reads as the softmax type.
 //
 // hip.sqrt has no TOSA sqrt; the lowering is tosa.reciprocal(tosa.rsqrt(x)).
 // rocMLIR folds that pair back to math.sqrt.
@@ -119,12 +120,14 @@ func.func @leaky_relu_alpha_neg(%ctx: !hip.context, %x: tensor<4xf32>,
 }
 
 // CHECK-LABEL: func.func @softmax
-// CHECK: tosa.reduce_max %arg1 axis(1)
+// CHECK: %[[W:.*]] = tosa.cast %arg1 {{.*}}: (tensor<2x8xf16>) -> tensor<2x8xf32>
+// CHECK: tosa.reduce_max %[[W]] axis(1)
 // CHECK: tosa.sub
-// CHECK: tosa.exp
+// CHECK: tosa.exp {{.*}}tensor<2x8xf32>
 // CHECK: tosa.reduce_sum {{.*}}axis(1)
 // CHECK: tosa.reciprocal
-// CHECK: tosa.mul
+// CHECK: %[[P:.*]] = tosa.mul {{.*}} -> tensor<2x8xf32>
+// CHECK: tosa.cast %[[P]] {{.*}}: (tensor<2x8xf32>) -> tensor<2x8xf16>
 // CHECK-NOT: hip.miopen.softmax
 func.func @softmax(%ctx: !hip.context, %x: tensor<2x8xf16>,
                    %init: tensor<2x8xf16>) -> tensor<2x8xf16>
@@ -137,7 +140,8 @@ func.func @softmax(%ctx: !hip.context, %x: tensor<2x8xf16>,
 
 // 3D [B,S,D] softmax is over the last dim (axis = 2).
 // CHECK-LABEL: func.func @softmax_3d
-// CHECK: tosa.reduce_max %arg1 axis(2)
+// CHECK: %[[W:.*]] = tosa.cast %arg1
+// CHECK: tosa.reduce_max %[[W]] axis(2)
 // CHECK: tosa.reduce_sum {{.*}}axis(2)
 // CHECK-NOT: hip.miopen.softmax
 func.func @softmax_3d(%ctx: !hip.context, %x: tensor<2x4x8xf16>,
@@ -150,7 +154,8 @@ func.func @softmax_3d(%ctx: !hip.context, %x: tensor<2x4x8xf16>,
 }
 
 // CHECK-LABEL: func.func @softmax_outlined_kernel
-// CHECK: tosa.reduce_max %arg0 axis(1)
+// CHECK: %[[W:.*]] = tosa.cast %arg0
+// CHECK: tosa.reduce_max %[[W]] axis(1)
 // CHECK-NOT: hip.miopen.softmax
 func.func @softmax_outlined_kernel(%x: tensor<2x8xf16>,
                                    %init: tensor<2x8xf16>)
@@ -160,6 +165,20 @@ func.func @softmax_outlined_kernel(%x: tensor<2x8xf16>,
                                  outs(%init : tensor<2x8xf16>)
                                  -> tensor<2x8xf16>
   return %r : tensor<2x8xf16>
+}
+
+// CHECK-LABEL: func.func @softmax_f32
+// CHECK-NOT: tosa.cast
+// CHECK: tosa.reduce_max %arg1 axis(1)
+// CHECK-NOT: tosa.cast
+// CHECK: return
+func.func @softmax_f32(%ctx: !hip.context, %x: tensor<2x8xf32>,
+                       %init: tensor<2x8xf32>) -> tensor<2x8xf32>
+    attributes {rock.kernel} {
+  %r = hip.miopen.softmax(%ctx) ins(%x : tensor<2x8xf32>)
+                                 outs(%init : tensor<2x8xf32>)
+                                 -> tensor<2x8xf32>
+  return %r : tensor<2x8xf32>
 }
 
 // CHECK-LABEL: func.func @sqrt

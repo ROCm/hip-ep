@@ -1,0 +1,50 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// An f16 prefill that the prefill threshold splits is meant to end as one
+// rocMLIR attention kernel, so the scores stay on chip in fp32. This runs the
+// split and then the fusion with an f16-accelerated target, and checks that
+// one dispatch is left: no host softmax and no runtime MHA op, so a change to
+// the split or to view fusion cannot leave f16 scores materialized.
+
+// RUN: hip-mlir-opt --split-input-file \
+// RUN:   --hip-decompose-multi-head-attention=prefill-min-scores=16 \
+// RUN:   --hip-fuse-rocmlir-elementwise \
+// RUN:   --hip-fuse-rocmlir-anchor="gemm-gemm-accel-types=f16" %s \
+// RUN:   | FileCheck %s --check-prefixes=CHECK,MERGED
+// RUN: hip-mlir-opt --split-input-file \
+// RUN:   --hip-decompose-multi-head-attention=prefill-min-scores=16 \
+// RUN:   --hip-fuse-rocmlir-elementwise \
+// RUN:   --hip-fuse-rocmlir-anchor="gemm-gemm-accel-types=f16 attention=false" %s \
+// RUN:   | FileCheck %s --check-prefixes=CHECK,UNMERGED
+
+// 4 queries by 4 keys, 2 heads of dim 8: 16 scores per head, which the
+// threshold splits. With the attention merge on, the two matmuls and the
+// softmax become one kernel and one dispatch. With it off, the softmax stays
+// on the host between two kernels, which is why the EP then keeps f16 on the
+// runtime kernel.
+// The merged kernel holds the softmax between its two matmuls.
+// MERGED: func.func @mlir_{{.*}}softmax{{.*}}attributes {rock.kernel}
+// MERGED: hip.matmul
+// MERGED: hip.miopen.softmax
+// MERGED: hip.matmul
+// CHECK-LABEL: func.func @main_graph
+// MERGED-NOT: hip.multi_head_attention
+// MERGED-NOT: hip.miopen.softmax
+// MERGED: hip.rocmlir
+// MERGED-NOT: hip.rocmlir
+// MERGED: return
+// UNMERGED-NOT: hip.multi_head_attention
+// UNMERGED: hip.rocmlir
+// UNMERGED: hip.miopen.softmax
+// UNMERGED: hip.rocmlir
+func.func @main_graph(%ctx: !hip.context, %q: tensor<1x4x16xf16>,
+                      %k: tensor<1x4x16xf16>, %v: tensor<1x4x16xf16>)
+    -> tensor<1x4x16xf16> {
+  %empty = tensor.empty() : tensor<1x4x16xf16>
+  %r = hip.multi_head_attention(%ctx) ins(%q, %k, %v : tensor<1x4x16xf16>,
+      tensor<1x4x16xf16>, tensor<1x4x16xf16>)
+      outs(%empty : tensor<1x4x16xf16>)
+      {num_heads = 2 : i64, scale = 5.000000e-01 : f32} : tensor<1x4x16xf16>
+  return %r : tensor<1x4x16xf16>
+}

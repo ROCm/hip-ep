@@ -736,10 +736,15 @@ int wrap_multi_head_attention(
     // Attributes (4)
     int64_t num_heads, float mask_filter_value, float scale,
     int64_t unidirectional,
-    // Shape info (10)
+    // Shape info (22)
     int64_t batch_size, int64_t seq_len_q, int64_t seq_len_kv,
     int64_t query_hidden, int64_t v_hidden, int64_t head_size,
-    int64_t query_rank, int64_t element_size_bytes, int64_t row_ids_len,
+    int64_t query_rank, int64_t element_size_bytes,
+    int64_t key_padding_mask_rank, int64_t key_padding_mask_dim0,
+    int64_t key_padding_mask_dim1, int64_t key_padding_mask_dim2,
+    int64_t bias_len, int64_t key_batch, int64_t key_hidden,
+    int64_t value_batch, int64_t value_seq_len, int64_t output_batch,
+    int64_t output_seq_len, int64_t output_hidden, int64_t row_ids_len,
     int64_t col_ids_len) {
   if (!state) {
     fprintf(stderr, "Invalid state in wrap_multi_head_attention\n");
@@ -750,7 +755,6 @@ int wrap_multi_head_attention(
   (void)col_ids;
 
   (void)query;
-  (void)bias;
   (void)key_padding_mask;
   (void)attention_bias;
   (void)past_key;
@@ -776,6 +780,18 @@ int wrap_multi_head_attention(
              "query_rank=%lld, elem_size=%lld,\n",
              (long long)query_hidden, (long long)v_hidden, (long long)head_size,
              (long long)query_rank, (long long)element_size_bytes);
+  MOCK_PRINT("[MOCK]   bias=%s, bias_len=%lld, key_padding_mask_rank=%lld, "
+             "key_padding_mask_dims=%lld,%lld,%lld,\n",
+             bias ? "yes" : "null", (long long)bias_len,
+             (long long)key_padding_mask_rank, (long long)key_padding_mask_dim0,
+             (long long)key_padding_mask_dim1,
+             (long long)key_padding_mask_dim2);
+  MOCK_PRINT("[MOCK]   key_batch=%lld, key_hidden=%lld, value_batch=%lld, "
+             "value_seq_len=%lld, output_dims=%lld,%lld,%lld,\n",
+             (long long)key_batch, (long long)key_hidden,
+             (long long)value_batch, (long long)value_seq_len,
+             (long long)output_batch, (long long)output_seq_len,
+             (long long)output_hidden);
   MOCK_PRINT("[MOCK]   row_ids_len=%lld, col_ids_len=%lld)\n",
              (long long)row_ids_len, (long long)col_ids_len);
 
