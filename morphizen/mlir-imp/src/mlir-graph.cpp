@@ -945,8 +945,7 @@ MLIRGraph::add_node(const std::string &name, const std::string &op_type,
         auto *output_node_arg = get_node_arg(output_args[0]);
         if (output_node_arg && !output_node_arg->getValue() &&
             output_node_arg->getElementType() == 9)
-          state.addAttribute("to",
-                             mlir::TypeAttr::get(builder.getI1Type()));
+          state.addAttribute("to", mlir::TypeAttr::get(builder.getI1Type()));
       }
     }
 
