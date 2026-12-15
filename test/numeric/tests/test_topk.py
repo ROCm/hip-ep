@@ -463,3 +463,48 @@ class TestTopK:
         x = np.ascontiguousarray(x.astype(np.float16))
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=0, rtol=0)
+
+    @pytest.mark.parametrize("largest", [1, 0])
+    @pytest.mark.parametrize(
+        "axis_size,k",
+        [
+            pytest.param(12288, 150, id="max-lds-k150"),
+            pytest.param(12288, 256, id="max-lds-k256"),
+            pytest.param(12289, 150, id="one-past-max"),
+        ],
+    )
+    def test_topk_rank_single_pass_axis_limit(
+        self, model_runner, axis_size, k, largest
+    ):
+        """The single-pass rank kernel stages the whole axis in LDS, so 12288
+        elements (48 KiB) is its largest launch. A non-last axis never takes
+        the two-pass path, which makes this size reachable; one element more
+        falls back to the generic kernel."""
+        model = _make_topk_model([axis_size, 1], k, axis=0, largest=largest, sorted_=1)
+        rng = np.random.default_rng(618)
+        x = np.ascontiguousarray(_distinct_rows(rng, 1, axis_size).T)
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    @pytest.mark.parametrize("largest", [1, 0])
+    @pytest.mark.parametrize(
+        "rows,axis_size",
+        [
+            pytest.param(16, 4096, id="budget-exact"),  # rows * N^2 == 2^28
+            pytest.param(17, 4096, id="budget-exceeded"),
+            pytest.param(5, 7300, id="wide-single-pass"),  # too much work for two-pass
+            pytest.param(6, 7300, id="wide-budget-exceeded"),
+        ],
+    )
+    def test_topk_rank_single_pass_budget_limit(
+        self, model_runner, rows, axis_size, largest
+    ):
+        """The single-pass rank kernel is used while rows * N^2 stays within
+        2^28 comparisons; just past that the generic kernel takes over."""
+        model = _make_topk_model(
+            [rows, axis_size], 150, axis=1, largest=largest, sorted_=1
+        )
+        rng = np.random.default_rng(619)
+        x = _distinct_rows(rng, rows, axis_size)
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0, rtol=0)
