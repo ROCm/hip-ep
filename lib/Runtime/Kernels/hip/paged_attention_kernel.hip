@@ -11,10 +11,21 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <map>
+#include <memory>
+#include <string>
 #include <type_traits>
+
+#include "hip_arch_compat.h"
+#include "gqa_paged_attention.h"
+#include "paged_attention_generic.h"
+#include "autotune/paged_attention/paged_attention_autotune.h"
+#include "autotune/paged_attention/paged_attention_runtime_key.h"
 
 extern "C" int hip_paged_attention_wmma(
     void *stream, const void *query, const void *key_cache,
@@ -1263,27 +1274,6 @@ extern "C" HIP_KERNEL_API int hip_paged_int8_merge(
                     last, error);
   return hipdnn_device_execution_status(hipGetLastError());
 }
-
-#include "hip_arch_compat.h"
-#include "hip_custom_kernels.h"
-
-#include <hip/hip_fp16.h>
-#include <hip/hip_runtime.h>
-#include <hip/hip_fp16.h>
-#include <algorithm>
-#include <cmath>
-#include <cstdint>
-#include <limits>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <map>
-#include <memory>
-#include <string>
-#include "gqa_paged_attention.h"
-#include "paged_attention_generic.h"
-#include "autotune/paged_attention/paged_attention_autotune.h"
-#include "autotune/paged_attention/paged_attention_runtime_key.h"
 
 namespace {
 constexpr size_t kAlignment = 256;

@@ -1180,7 +1180,7 @@ int wrap_matmul_nbits_group(
         Os, Ns, K, block_size, static_cast<int>(epilogue), /*quantize_a=*/0,
         const_cast<void *>(a_quant), const_cast<void *>(a_scale));
     if (rc == 0)
-      return 0;
+      return execution_status.Finish(0);
     RUNTIME_DEBUG_LOG(
         "[REAL] matmul_nbits_group dp4a rows rc=%d, quantizing here\n", rc);
   }
