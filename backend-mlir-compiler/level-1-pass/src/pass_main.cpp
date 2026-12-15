@@ -5,7 +5,7 @@
 
 #include "MlirCompiler.h"
 #include "hip/Compiler/RocMlir/RocMlirArtifactTarget.h"
-#include "hip/env.h"
+#include "hip/debug_log.h"
 
 // Morphizen headers
 #include "hip/native_artifacts.h"
@@ -53,8 +53,9 @@ static CompilationConfig load_config(PassContext *ctx) {
   auto ep_ctx = ctx->get_session_config("ep.context_enable");
   bool epctxExport = ep_ctx.has_value() && ep_ctx.value() == "1";
   config.skipConstantData = !epctxExport;
+  const auto qmoe_offload = ctx->get_provider_option("qmoe_expert_offload");
   config.qmoeExpertOffload =
-      hipdnn_ep::env_enabled_default_on("HIPDNN_EP_QMOE_EXPERT_OFFLOAD");
+      !qmoe_offload.has_value() || hip_value_is_on(*qmoe_offload);
 
   // Single compile option selecting the per-model artifact format.
   //   "LLVM_IR" (default) -> OS-portable LLVM IR (.bc), JIT-loaded by the EP.

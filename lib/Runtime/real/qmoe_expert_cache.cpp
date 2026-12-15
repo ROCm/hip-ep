@@ -6,7 +6,6 @@
 
 #include "../hipdnn_ep_runtime.h"
 #include "../runtime_state_internal.h"
-#include "hip/env.h"
 
 #include <algorithm>
 #include <array>
@@ -14,7 +13,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <string>
 #include <vector>
 
 #ifdef _WIN32
@@ -50,11 +48,20 @@ size_t bytesForSlots(int64_t slots, const int64_t seg_bytes[kSegments]) {
   return bytes;
 }
 
-// 0 when unset or not a positive integer.
-int64_t budgetOverrideBytes() {
-  const std::string v = hipdnn_ep::env_string("HIPDNN_EP_QMOE_EXPERT_CACHE_MB");
-  const long long mb = v.empty() ? 0 : atoll(v.c_str());
-  return mb > 0 ? static_cast<int64_t>(mb) << 20 : 0;
+// Provider option `name`, given in MiB, as bytes; 0 when unset. A value that is
+// not a positive integer is reported and ignored.
+int64_t optionBytes(RuntimeState *state, const char *name) {
+  const char *v = hipdnn_ep_runtime_get_provider_option(state, name);
+  if (!v || !v[0]) {
+    return 0;
+  }
+  char *end = nullptr;
+  const unsigned long long mib = strtoull(v, &end, 10);
+  if (end == v || *end != '\0' || mib == 0 || mib > (1ull << 30)) {
+    fprintf(stderr, "[QMoE offload] ignoring malformed %s='%s'\n", name, v);
+    return 0;
+  }
+  return static_cast<int64_t>(mib) << 20;
 }
 
 // 0 when unknown.
@@ -317,7 +324,8 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
   const int64_t all = num_nodes * num_experts;
   const size_t resident_bytes =
       bytesForSlots(num_experts, c->seg_bytes) * static_cast<size_t>(num_nodes);
-  int64_t budget = budgetOverrideBytes();
+  const int64_t host_budget = optionBytes(state, "qmoe_expert_host_budget_mb");
+  int64_t budget = optionBytes(state, "qmoe_expert_gpu_budget_mb");
   bool probed_budget = false;
   if (budget <= 0) {
     size_t free_bytes = 0;
@@ -347,7 +355,8 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
           total_bytes > 0 ? total_bytes : static_cast<size_t>(16ull << 30);
       // hipMalloc can succeed past what the machine can back; never probe
       // beyond physical memory.
-      const size_t physical = physicalMemoryBytes();
+      const size_t physical = host_budget > 0 ? static_cast<size_t>(host_budget)
+                                              : physicalMemoryBytes();
       if (physical > static_cast<size_t>(kReserveBytes)) {
         upper = std::min(upper, physical - static_cast<size_t>(kReserveBytes));
       }
@@ -355,6 +364,10 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
       budget = static_cast<int64_t>(probed) - kReserveBytes;
       probed_budget = true;
     }
+  }
+  // On an iGPU, device allocations come out of host memory.
+  if (host_budget > 0) {
+    budget = std::min(budget, host_budget - kReserveBytes);
   }
   // A probed budget can exceed what an iGPU carve-out backs, so it only sizes
   // a slot cache and never selects resident tables.

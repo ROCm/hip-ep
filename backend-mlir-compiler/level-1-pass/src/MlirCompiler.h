@@ -47,8 +47,8 @@ struct CompilationConfig {
   // CompilationOptions.rocmlir and recorded in the artifact metadata.
   hip::compiler::RocMlirSettings rocMlir;
   // Serve eligible QMoE expert tables from disk through the runtime expert
-  // cache (only with skipConstantData); HIPDNN_EP_QMOE_EXPERT_OFFLOAD=0 turns
-  // it off. Sent as CompilationOptions.qmoe_expert_offload.
+  // cache (only with skipConstantData); provider option qmoe_expert_offload=0
+  // turns it off. Sent as CompilationOptions.qmoe_expert_offload.
   bool qmoeExpertOffload = true;
 };
 
