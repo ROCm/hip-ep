@@ -9,8 +9,10 @@ description: >-
   step fails with an error that names the runner.
 
 # actions/download-artifact can report success for a download that stalled
-# partway, leaving the package without lib\ or wheels\. The failure would then
-# surface later as a confusing test or accuracy error. Callers check out this
+# partway, leaving only part of the package extracted. The failure would then
+# surface later as a confusing test or accuracy error. verify-package.ps1
+# checks the download-path output (set only when the download finished) and
+# the package-manifest.tsv the build job writes. Callers check out this
 # directory (sparse .github/actions) before using it, because the GPU jobs do
 # not otherwise check out the repository.
 inputs:
@@ -35,7 +37,8 @@ runs:
       env:
         PACKAGE_DIR: ${{ inputs.path }}
         DOWNLOAD_OUTCOME: ${{ steps.download.outcome }}
-      run: '& "$env:GITHUB_ACTION_PATH\verify-package.ps1" -Path $env:PACKAGE_DIR -DownloadOutcome $env:DOWNLOAD_OUTCOME'
+        DOWNLOAD_PATH: ${{ steps.download.outputs.download-path }}
+      run: '& "$env:GITHUB_ACTION_PATH\verify-package.ps1" -Path $env:PACKAGE_DIR -DownloadOutcome $env:DOWNLOAD_OUTCOME -DownloadPath "$env:DOWNLOAD_PATH"'
 
     - name: Download GPU test package (retry)
       if: steps.verify.outputs.complete == 'false'
@@ -52,4 +55,5 @@ runs:
       env:
         PACKAGE_DIR: ${{ inputs.path }}
         DOWNLOAD_OUTCOME: ${{ steps.retry.outcome }}
-      run: '& "$env:GITHUB_ACTION_PATH\verify-package.ps1" -Path $env:PACKAGE_DIR -DownloadOutcome $env:DOWNLOAD_OUTCOME -Final'
+        DOWNLOAD_PATH: ${{ steps.retry.outputs.download-path }}
+      run: '& "$env:GITHUB_ACTION_PATH\verify-package.ps1" -Path $env:PACKAGE_DIR -DownloadOutcome $env:DOWNLOAD_OUTCOME -DownloadPath "$env:DOWNLOAD_PATH" -Final'
