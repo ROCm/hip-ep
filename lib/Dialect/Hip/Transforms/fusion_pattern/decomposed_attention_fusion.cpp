@@ -67,14 +67,12 @@ namespace hip {
 namespace fusion_transform {
 namespace {
 
-/// Head dims a flash kernel of wrap_multi_head_attention takes: the BSND
-/// kernel's multiples of 8 up to 160, and the transposing kernel's tiles up to
-/// 128 and from 241 to 256. The others run its decomposed path, which writes
-/// the scores as the unfused chain does.
-bool flashTakesHeadDim(int64_t headDim) {
-  return headDim > 0 &&
-         (headDim <= 128 || (headDim % 8 == 0 && headDim <= 160) ||
-          (headDim > 240 && headDim <= 256));
+/// Head dims the BSND flash kernel of wrap_multi_head_attention takes:
+/// multiples of 8 up to 160. The transposing kernel takes others, but without
+/// a mask it carries the unnormalized output in fp16, which overflows to inf
+/// over a long key range where the unfused chain does not.
+bool bsndTakesHeadDim(int64_t headDim) {
+  return headDim > 0 && headDim % 8 == 0 && headDim <= 160;
 }
 
 /// What the MultiHeadAttention conversion sets when the attribute is absent;
@@ -302,11 +300,10 @@ struct DecomposedAttentionFusion
     if (out.getType() != headsMajorType)
       return rewriter.notifyMatchFailure(softmax,
                                          "the output is not [B, N, Sq, H]");
-    // Outside these shapes the op leaves its flash path and computes the
-    // scores in memory as well.
-    if (sq <= 1 || !flashTakesHeadDim(headDim))
+    // Outside these shapes the op leaves the BSND kernel.
+    if (sq <= 1 || !bsndTakesHeadDim(headDim))
       return rewriter.notifyMatchFailure(softmax,
-                                         "shape outside the flash path");
+                                         "shape outside the BSND flash kernel");
     // The op reads a scale of 0 as 1/sqrt(H), so it must stay positive in f32.
     const float scaleAttr = static_cast<float>(scale);
     if (!std::isfinite(scaleAttr) || !(scaleAttr > 0.0f))

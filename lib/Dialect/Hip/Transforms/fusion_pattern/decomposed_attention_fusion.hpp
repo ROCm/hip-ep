@@ -12,11 +12,11 @@
 //   %o = hip.matmul(%ctx) ins(%p, %v)      v [B,N,Skv,H]
 //
 // into one hip.multi_head_attention on [B, S, N*H] views of those tensors.
-// Its flash path never writes the scores or the probabilities, so the pattern
-// declines whatever that path does not take: anything but static f16, Sq = 1,
-// or a head dim no flash kernel takes. It also declines a folded scale that is
-// not positive, a scaled V, and probabilities or scores that something else
-// reads.
+// Its BSND flash kernel never writes the scores or the probabilities and
+// accumulates the output in fp32, so the pattern declines whatever that kernel
+// does not take: anything but static f16, Sq = 1, or a head dim that is not a
+// multiple of 8 up to 160. It also declines a folded scale that is not
+// positive, a scaled V, and probabilities or scores that something else reads.
 //
 // Before/After IR: decomposed_attention_fusion.cpp.
 //===----------------------------------------------------------------------===//
