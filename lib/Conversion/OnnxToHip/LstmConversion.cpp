@@ -276,16 +276,24 @@ public:
   // then dropped: [count, ...] -> [...]. `shape` is the result shape. `count`
   // is passed in because the type may not carry it: with one direction the
   // leading extent is 1 even when the type leaves it dynamic, and Squeeze
-  // alone drops it.
+  // alone drops it. With several, the value is first cast to the extents known
+  // here: a Slice along a dynamic axis is left to the runtime hip.slice
+  // instead of becoming a view.
   mlir::Value selectLeading(mlir::Value value, int64_t index, int64_t count,
                             llvm::ArrayRef<int64_t> shape) const {
-    auto valueType = mlir::cast<mlir::RankedTensorType>(value.getType());
     if (count != 1) {
-      llvm::SmallVector<int64_t> slicedShape{1};
-      llvm::append_range(slicedShape, valueType.getShape().drop_front());
+      auto valueType = mlir::cast<mlir::RankedTensorType>(value.getType());
+      llvm::SmallVector<int64_t> refinedShape{count};
+      for (auto [known, dim] :
+           llvm::zip_equal(shape, valueType.getShape().drop_front()))
+        refinedShape.push_back(mergeDim(known, dim));
+      mlir::RankedTensorType refinedType = type(refinedShape);
+      if (refinedType != valueType)
+        value = mlir::tensor::CastOp::create(rewriter, loc, refinedType, value);
+      refinedShape.front() = 1;
       value = op("onnx.Slice",
                  {value, indices({index}), indices({index + 1}), indices({0})},
-                 type(slicedShape));
+                 type(refinedShape));
     }
     return op("onnx.Squeeze", {value, indices({0})}, type(shape));
   }

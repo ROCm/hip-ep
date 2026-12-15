@@ -75,11 +75,13 @@ def _lstm_model(
     dtype=np.float32,
     runtime_parameters=False,
     trained_scale=False,
+    symbolic_state=False,
     seed=0,
 ):
     """One LSTM node; returns (model, feeds).
 
-    ``initial_state`` feeds initial_h and initial_c as graph inputs.
+    ``initial_state`` feeds initial_h and initial_c as graph inputs;
+    ``symbolic_state`` declares every extent of them symbolic.
     ``runtime_parameters`` feeds W, R and B as graph inputs instead of
     initializers. ``outputs`` are the graph outputs. A trailing output missing
     from it is left unnamed, the way an exporter marks one it does not use; a
@@ -111,9 +113,12 @@ def _lstm_model(
         lstm_inputs.append("")  # sequence_lens
         for name in ("initial_h", "initial_c"):
             state = rng.uniform(-1, 1, [directions, batch, hidden]).astype(dtype)
-            graph_inputs.append(
-                helper.make_tensor_value_info(name, elem, list(state.shape))
+            dims = (
+                ["state_d", "state_b", "state_h"]
+                if symbolic_state
+                else list(state.shape)
             )
+            graph_inputs.append(helper.make_tensor_value_info(name, elem, dims))
             feeds.append(state)
             lstm_inputs.append(name)
 
@@ -285,6 +290,15 @@ class TestLstm:
             direction=direction,
             initial_state=True,
             runtime_parameters=True,
+        )
+        actual, expected = model_runner.run_sample(model, feeds, reference="cpu")
+        compare_outputs(actual, expected, atol=1e-4)
+
+    @pytest.mark.parametrize("direction", ["forward", "bidirectional"])
+    def test_lstm_symbolic_state(self, model_runner, direction):
+        """Initial states whose declared extents are all symbolic."""
+        model, feeds = _lstm_model(
+            4, 3, 5, 6, direction=direction, initial_state=True, symbolic_state=True
         )
         actual, expected = model_runner.run_sample(model, feeds, reference="cpu")
         compare_outputs(actual, expected, atol=1e-4)

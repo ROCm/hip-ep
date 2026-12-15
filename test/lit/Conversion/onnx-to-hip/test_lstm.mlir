@@ -224,6 +224,34 @@ module {
     return %y : tensor<2x1x?x1xf32>
   }
 
+  // The same initial states for two directions. Their leading extent is the
+  // direction count, so each direction is a view of them even though the type
+  // does not say so.
+  func.func @test_lstm_bidirectional_dynamic_state(%x: tensor<2x?x2xf32>, %h0: tensor<?x?x?xf32>,
+                                                   %c0: tensor<?x?x?xf32>) -> tensor<2x2x?x1xf32> {
+    // CHECK-LABEL: func.func @test_lstm_bidirectional_dynamic_state
+    // CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<2x?x2xf32>, %[[H0:.*]]: tensor<?x?x?xf32>, %[[C0:.*]]: tensor<?x?x?xf32>)
+    %none = "onnx.NoValue"() {value} : () -> none
+    %w = "onnx.Constant"() {value = dense<[[[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]], [[9.0, 10.0], [11.0, 12.0], [13.0, 14.0], [15.0, 16.0]]]> : tensor<2x4x2xf32>} : () -> tensor<2x4x2xf32>
+    %r = "onnx.Constant"() {value = dense<[[[0.1], [0.2], [0.3], [0.4]], [[0.5], [0.6], [0.7], [0.8]]]> : tensor<2x4x1xf32>} : () -> tensor<2x4x1xf32>
+    %y, %yh, %yc = "onnx.LSTM"(%x, %w, %r, %none, %none, %h0, %c0) {direction = "bidirectional", hidden_size = 1 : si64}
+        : (tensor<2x?x2xf32>, tensor<2x4x2xf32>, tensor<2x4x1xf32>, none, none, tensor<?x?x?xf32>, tensor<?x?x?xf32>)
+        -> (tensor<2x2x?x1xf32>, none, none)
+
+    // Forward.
+    // CHECK: %[[HF:.*]] = tensor.cast %[[H0]] : tensor<?x?x?xf32> to tensor<2x?x1xf32>
+    // CHECK: tensor.extract_slice %[[HF]][0, 0, 0] [1, %{{.*}}, 1] [1, 1, 1] : tensor<2x?x1xf32> to tensor<1x?x1xf32>
+    // CHECK: %[[CF:.*]] = tensor.cast %[[C0]] : tensor<?x?x?xf32> to tensor<2x?x1xf32>
+    // CHECK: tensor.extract_slice %[[CF]][0, 0, 0] [1, %{{.*}}, 1] [1, 1, 1] : tensor<2x?x1xf32> to tensor<1x?x1xf32>
+    // Reverse.
+    // CHECK: %[[HR:.*]] = tensor.cast %[[H0]] : tensor<?x?x?xf32> to tensor<2x?x1xf32>
+    // CHECK: tensor.extract_slice %[[HR]][1, 0, 0] [1, %{{.*}}, 1] [1, 1, 1] : tensor<2x?x1xf32> to tensor<1x?x1xf32>
+    // CHECK: %[[CR:.*]] = tensor.cast %[[C0]] : tensor<?x?x?xf32> to tensor<2x?x1xf32>
+    // CHECK: tensor.extract_slice %[[CR]][1, 0, 0] [1, %{{.*}}, 1] [1, 1, 1] : tensor<2x?x1xf32> to tensor<1x?x1xf32>
+    // CHECK: return
+    return %y : tensor<2x2x?x1xf32>
+  }
+
   // W, R and B computed at run time: nothing can be sliced at compile time, so
   // each direction reads views of them and adds its two biases on the device.
   func.func @test_lstm_runtime_parameters(%x: tensor<2x3x2xf32>, %w: tensor<2x4x2xf32>,
