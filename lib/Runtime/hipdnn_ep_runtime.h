@@ -2062,8 +2062,8 @@ int wrap_qmoe(
 // wrap_qmoe whose fc1/fc2 weights, scales, and bias are disk-resident
 // constant indices (-1 for an absent bias); `node` is this call's position
 // among the num_nodes offloaded QMoE calls. When all of their experts fit in
-// free device memory less 1024 MB, each node uploads its tables once;
-// otherwise experts are served from a slot cache of that size.
+// device memory, each node uploads its tables once; otherwise experts are
+// served from a bounded slot cache.
 int wrap_qmoe_offload(RuntimeState *state, const void *input,
                       const void *router_probs, const void *router_weights,
                       int64_t fc1_weights, int64_t fc1_scales, int64_t fc1_bias,

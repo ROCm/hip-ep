@@ -6,12 +6,15 @@
 
 #include "../hipdnn_ep_runtime.h"
 #include "../runtime_state_internal.h"
+#include "hip/env.h"
 
 #include <algorithm>
 #include <array>
 #include <climits>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #ifdef _WIN32
@@ -44,6 +47,25 @@ size_t bytesForSlots(int64_t slots, const int64_t seg_bytes[kSegments]) {
     }
   }
   return bytes;
+}
+
+// 0 when unset or not a positive integer.
+int64_t budgetOverrideBytes() {
+  const std::string v = hipdnn_ep::env_string("HIPDNN_EP_QMOE_EXPERT_CACHE_MB");
+  const long long mb = v.empty() ? 0 : atoll(v.c_str());
+  return mb > 0 ? static_cast<int64_t>(mb) << 20 : 0;
+}
+
+// 0 when unknown.
+size_t physicalMemoryBytes() {
+#ifdef _WIN32
+  MEMORYSTATUSEX status = {};
+  status.dwLength = sizeof(status);
+  if (GlobalMemoryStatusEx(&status)) {
+    return static_cast<size_t>(status.ullTotalPhys);
+  }
+#endif
+  return 0;
 }
 
 // Largest single hipMalloc that succeeds right now. Each attempt is freed, so
@@ -253,35 +275,44 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
   }
 
   const int64_t all = num_nodes * num_experts;
-  size_t free_bytes = 0;
-  size_t total_bytes = 0;
-  const bool mem_info_ok =
-      hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess;
-  if (!mem_info_ok) {
-    fprintf(stderr, "[QMoE offload] hipMemGetInfo failed\n");
-    free_bytes = 0;
-    total_bytes = 0;
-  }
   const size_t resident_bytes =
       bytesForSlots(num_experts, c->seg_bytes) * static_cast<size_t>(num_nodes);
-  const int64_t reported = static_cast<int64_t>(free_bytes) - kReserveBytes;
-  int64_t ignored_total = 0;
-  int64_t ignored_pools = 0;
-  const bool reported_cache =
-      reported > 0 &&
-      planSlotCache(reported, num_nodes, num_experts, all, c->seg_bytes,
-                    c->expert_bytes, &ignored_total, &ignored_pools);
-  const bool reported_resident =
-      reported > 0 && static_cast<size_t>(reported) >= resident_bytes;
-  // free==0 is a bad report on some iGPUs: hipMalloc can still succeed.
-  // Probe instead of uploading every expert into a budget of zero.
-  int64_t budget = reported;
-  if (!mem_info_ok || free_bytes == 0 ||
-      (!reported_resident && !reported_cache)) {
-    const size_t upper =
-        total_bytes > 0 ? total_bytes : static_cast<size_t>(16ull << 30);
-    const size_t probed = probeContiguousDeviceBytes(upper);
-    budget = static_cast<int64_t>(probed) - kReserveBytes;
+  int64_t budget = budgetOverrideBytes();
+  if (budget <= 0) {
+    size_t free_bytes = 0;
+    size_t total_bytes = 0;
+    const bool mem_info_ok =
+        hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess;
+    if (!mem_info_ok) {
+      fprintf(stderr, "[QMoE offload] hipMemGetInfo failed\n");
+      free_bytes = 0;
+      total_bytes = 0;
+    }
+    const int64_t reported = static_cast<int64_t>(free_bytes) - kReserveBytes;
+    int64_t ignored_total = 0;
+    int64_t ignored_pools = 0;
+    const bool reported_cache =
+        reported > 0 &&
+        planSlotCache(reported, num_nodes, num_experts, all, c->seg_bytes,
+                      c->expert_bytes, &ignored_total, &ignored_pools);
+    const bool reported_resident =
+        reported > 0 && static_cast<size_t>(reported) >= resident_bytes;
+    // free==0 is a bad report on some iGPUs: hipMalloc can still succeed.
+    // Probe instead of uploading every expert into a budget of zero.
+    budget = reported;
+    if (!mem_info_ok || free_bytes == 0 ||
+        (!reported_resident && !reported_cache)) {
+      size_t upper =
+          total_bytes > 0 ? total_bytes : static_cast<size_t>(16ull << 30);
+      // hipMalloc can succeed past what the machine can back; never probe
+      // beyond physical memory.
+      const size_t physical = physicalMemoryBytes();
+      if (physical > static_cast<size_t>(kReserveBytes)) {
+        upper = std::min(upper, physical - static_cast<size_t>(kReserveBytes));
+      }
+      const size_t probed = probeContiguousDeviceBytes(upper);
+      budget = static_cast<int64_t>(probed) - kReserveBytes;
+    }
   }
   c->resident = budget > 0 && static_cast<size_t>(budget) >= resident_bytes;
   int64_t total = all;
@@ -444,6 +475,7 @@ void prefetch(RuntimeState *state, Cache *c, int64_t node) {
 
 int loadMmap(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
              hipStream_t stream) {
+  std::sort(c->misses.begin(), c->misses.end());
   const size_t nm = c->misses.size();
   size_t seg_off[kSegments] = {};
   size_t need = 0;
@@ -491,6 +523,7 @@ int loadMmap(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
   }
   return 0;
 }
+
 int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
                  int64_t num_tokens, int64_t k, const void *pools_out[6]) {
   RuntimeState *state = ctx->state;
@@ -531,8 +564,13 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
       pool.stamp[s] = call;
     } else {
       s = pool.tail;
-      while (pool.stamp[s] == call) {
+      while (s >= 0 && pool.stamp[s] == call) {
         s = pool.prev[s];
+      }
+      if (s < 0) {
+        fprintf(stderr, "[QMoE offload] no free slot for node %lld\n",
+                (long long)node);
+        return -1;
       }
       if (pool.owner[s] >= 0) {
         c->key_slot[pool.owner[s]] = -1;

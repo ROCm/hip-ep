@@ -256,11 +256,10 @@ int hipdnn_ep_qmoe_run(RuntimeState *state, const void *input,
   // gated decode paths use fp32 storage; GeGLU rounds values to fp16 at
   // each original boundary (see hip_qmoe_decode_geglu).
   int64_t act_slots = std::max<int64_t>(routed_rows, k);
+  const bool fused_decode =
+      num_tokens <= hipdnn_ep_qmoe_fused_max_tokens() && swiglu;
   const int64_t fused_slots =
-      ((num_tokens <= hipdnn_ep_qmoe_fused_max_tokens() && swiglu) ||
-       geglu_fused)
-          ? num_tokens * k
-          : 0;
+      (fused_decode || geglu_fused) ? num_tokens * k : 0;
   size_t sz_act_buf = align_up_64(
       std::max(static_cast<size_t>(act_slots * inter_size * elem_size),
                static_cast<size_t>(fused_slots * inter_size) * sizeof(float)));
@@ -338,8 +337,6 @@ int hipdnn_ep_qmoe_run(RuntimeState *state, const void *input,
   size_t off_expert_lists = off_row_scale + sz_row_scale;
   // Routed expert ids kept for the prefill reduce's order once the hook has
   // rewritten d_expert_indices to slot rows.
-  const bool fused_decode =
-      num_tokens <= hipdnn_ep_qmoe_fused_max_tokens() && swiglu;
   size_t sz_order_ids =
       hook && !fused_decode ? align_up_64(routed_rows * sizeof(int32_t)) : 0;
   size_t off_order_ids = off_expert_lists + sz_expert_lists;
@@ -446,7 +443,7 @@ int hipdnn_ep_qmoe_run(RuntimeState *state, const void *input,
   // below. Each iteration is independent -- one token's k experts reduced
   // into that token's output row -- and iterations are serialized on the
   // stream, so the k-slot buffers are reused across iterations.
-  if (num_tokens <= hipdnn_ep_qmoe_fused_max_tokens() && swiglu) {
+  if (fused_decode) {
     // 2-bit experts: W2A8 dp4a, the whole burst in one set of launches.
     const bool dp4a_u2 =
         expert_weight_bits == 2 && hipdnn_ep_matmul_dp4a_enabled() &&
