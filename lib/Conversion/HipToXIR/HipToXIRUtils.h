@@ -17,6 +17,10 @@ struct ConversionState {
   llvm::StringSet<> names;
 };
 
+void populateXirCanonicalizationPatterns(mlir::RewritePatternSet &patterns,
+                                        ConversionState &state);
+void populateXirLayoutReusePatterns(mlir::RewritePatternSet &patterns);
+
 class XIRConversionPattern : public mlir::RewritePattern {
 public:
   XIRConversionPattern(llvm::StringRef operation, mlir::MLIRContext *context,
@@ -39,6 +43,8 @@ mlir::LogicalResult checkAttributes(mlir::Operation *operation,
 mlir::FailureOr<llvm::SmallVector<int64_t>>
 getArray(mlir::Operation *operation, llvm::StringRef name, size_t size);
 mlir::LogicalResult validateHipOperation(mlir::Operation *operation);
+void propagateTransposeResultNames(mlir::Value input, mlir::Operation *output,
+                                   llvm::ArrayRef<int32_t> permutations);
 
 class XIRBuilder {
 public:
@@ -59,6 +65,36 @@ public:
   mlir::FailureOr<mlir::Value> convertBinary(mlir::Operation *operation,
                                              mlir::ValueRange inputs,
                                              mlir::RankedTensorType resultType);
+  mlir::FailureOr<mlir::Value> convertActivation(mlir::Operation *operation,
+                                              mlir::ValueRange inputs,
+                                              mlir::RankedTensorType resultType);
+  mlir::FailureOr<mlir::Value> convertMatmul(mlir::Operation *operation,
+                                          mlir::ValueRange inputs,
+                                          mlir::RankedTensorType resultType);
+  mlir::FailureOr<mlir::Value> convertInstanceNorm(mlir::Operation *operation,
+                                                mlir::ValueRange inputs,
+                                                mlir::RankedTensorType resultType);
+  mlir::FailureOr<mlir::Value> convertLayerNorm(mlir::Operation *operation,
+                                             mlir::ValueRange inputs,
+                                             mlir::RankedTensorType resultType);
+  mlir::FailureOr<mlir::Value> convertPad(mlir::Operation *operation,
+                                       mlir::ValueRange inputs,
+                                       mlir::RankedTensorType resultType);
+  mlir::FailureOr<mlir::Value> convertL2RmsNorm(mlir::Operation *operation,
+                                             mlir::ValueRange inputs,
+                                             mlir::RankedTensorType resultType);
+  mlir::FailureOr<mlir::Value> convertQuantizedL2(mlir::Operation *operation,
+                                               mlir::ValueRange inputs,
+                                               mlir::RankedTensorType resultType);
+  mlir::FailureOr<mlir::Value> convertReduction(mlir::Operation *operation,
+                                       mlir::ValueRange inputs,
+                                       mlir::RankedTensorType resultType);
+  mlir::FailureOr<mlir::Value> convertPool(mlir::Operation *operation,
+                                        mlir::ValueRange inputs,
+                                        mlir::RankedTensorType resultType);
+  mlir::FailureOr<mlir::Value> convertResize(mlir::Operation *operation,
+                                          mlir::ValueRange inputs,
+                                          mlir::RankedTensorType resultType);
   mlir::FailureOr<mlir::Value>
   convertQuantization(mlir::Operation *operation, mlir::ValueRange inputs,
                       mlir::RankedTensorType resultType);
@@ -86,8 +122,24 @@ void populateConstantConversionPatterns(mlir::RewritePatternSet &patterns,
                                         ConversionState &state);
 void populateConvConversionPatterns(mlir::RewritePatternSet &patterns,
                                     ConversionState &state);
+void populatePoolConversionPatterns(mlir::RewritePatternSet &patterns,
+                                    ConversionState &state);
+void populateResizeConversionPatterns(mlir::RewritePatternSet &patterns,
+                                      ConversionState &state);
 void populateElementwiseConversionPatterns(mlir::RewritePatternSet &patterns,
                                            ConversionState &state);
+void populateActivationConversionPatterns(mlir::RewritePatternSet &patterns,
+                                          ConversionState &state);
+void populateMatmulConversionPatterns(mlir::RewritePatternSet &patterns,
+                                      ConversionState &state);
+void populateNormalizationConversionPatterns(mlir::RewritePatternSet &patterns,
+                                             ConversionState &state);
+void populatePadConversionPatterns(mlir::RewritePatternSet &patterns,
+                                   ConversionState &state);
+void populateReductionConversionPatterns(mlir::RewritePatternSet &patterns,
+                                         ConversionState &state);
+void populateShapeConversionPatterns(mlir::RewritePatternSet &patterns,
+                                     ConversionState &state);
 void populateQdqConversionPatterns(mlir::RewritePatternSet &patterns,
                                    ConversionState &state);
 void populateTransposeConversionPatterns(mlir::RewritePatternSet &patterns,

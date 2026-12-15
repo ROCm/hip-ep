@@ -257,6 +257,11 @@ add_subdirectory(lib)
 # (tools/hip-test links morphizen-custom-op-mlir).
 add_subdirectory(backend-mlir-compiler)
 
+if(HIPDNN_EP_ENABLE_XIR AND TARGET ort-bridge)
+  target_compile_definitions(ort-bridge PRIVATE HIPDNN_EP_ENABLE_XIR=1)
+  target_include_directories(ort-bridge PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+endif()
+
 # Test-only pass registrations used by hip-mlir-opt LIT coverage.
 # Define the library before configuring tools so the target is linked by name.
 if(BUILD_HIP_UNIT_TESTS)

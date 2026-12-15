@@ -90,8 +90,45 @@ Operation *XIRBuilder::create(StringRef name, Type type, ValueRange operands,
     resultName = source.getSymName().str() + ".hip_to_xir." +
                  std::to_string(state.nextName++);
   } while (!state.names.insert(resultName).second);
-  operation.addAttribute("ResultNames", builder.getStrArrayAttr({resultName}));
+  operation.addAttribute(
+      "ResultNames", builder.getArrayAttr({builder.getStrArrayAttr({resultName})}));
   return builder.create(operation);
+}
+
+void propagateTransposeResultNames(Value input, Operation *output,
+                                   ArrayRef<int32_t> permutations) {
+  Attribute name;
+  if (auto result = dyn_cast<OpResult>(input)) {
+    auto names = result.getOwner()->getAttrOfType<ArrayAttr>("ResultNames");
+    if (names && result.getResultNumber() < names.size())
+      name = names[result.getResultNumber()];
+  } else if (auto argument = dyn_cast<BlockArgument>(input)) {
+    if (auto function = dyn_cast<func::FuncOp>(argument.getOwner()->getParentOp()))
+      name = function.getArgAttr(argument.getArgNumber(), "onnx.name");
+  }
+  SmallVector<Attribute> lineage;
+  if (auto text = dyn_cast_or_null<StringAttr>(name)) {
+    if (text.getValue().empty())
+      return;
+    lineage.push_back(text);
+  } else if (auto chain = dyn_cast_or_null<ArrayAttr>(name)) {
+    if (chain.empty() || !isa<StringAttr>(chain[0]) ||
+        cast<StringAttr>(chain[0]).getValue().empty())
+      return;
+    lineage.append(chain.begin(), chain.end());
+  } else {
+    return;
+  }
+  Builder builder(output->getContext());
+  auto inputType = cast<RankedTensorType>(input.getType());
+  auto outputType = cast<RankedTensorType>(output->getResult(0).getType());
+  SmallVector<int64_t> axes(permutations.begin(), permutations.end());
+  lineage.push_back(builder.getArrayAttr(
+      {builder.getStringAttr("Transpose"),
+       builder.getI64ArrayAttr(inputType.getShape()), builder.getI64ArrayAttr(axes),
+       builder.getI64ArrayAttr(outputType.getShape())}));
+  output->setAttr("ResultNames",
+                  builder.getArrayAttr({builder.getArrayAttr(lineage)}));
 }
 
 Value XIRBuilder::transpose(Value input, ArrayRef<int32_t> permutations,
@@ -101,11 +138,12 @@ Value XIRBuilder::transpose(Value input, ArrayRef<int32_t> permutations,
   for (int32_t axis : permutations)
     shape.push_back(inputType.getDimSize(axis));
   auto resultType = RankedTensorType::get(shape, inputType.getElementType());
-  return create("xir.transpose", resultType, input,
+  auto *operation = create("xir.transpose", resultType, input,
                 {builder.getNamedAttr("perms",
                                       builder.getI32ArrayAttr(permutations))},
-                location)
-      ->getResult(0);
+                location);
+  propagateTransposeResultNames(input, operation, permutations);
+  return operation->getResult(0);
 }
 
 LogicalResult validateHipOperation(Operation *operation) {

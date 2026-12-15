@@ -94,7 +94,7 @@ class RunnerExportTests(unittest.TestCase):
             struct.pack("<6f", 1, 2, 3, 4, 5, 6),
             raw=True,
         )
-        inputs = ["left"] if operation == "Sin" else ["left", "weights"]
+        inputs = ["left"] if operation in {"Sin", "Erf"} else ["left", "weights"]
         node = helper.make_node(operation, inputs, ["output"])
         graph = helper.make_graph([node], "export", [left], [output], [weights])
         model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
@@ -147,15 +147,32 @@ class RunnerExportTests(unittest.TestCase):
                 self.output.unlink()
 
     @unittest.skipUnless(MODE == "onnx", "Requires matching EP library")
+    def test_supported_sin_converts_to_xir(self):
+        result = self.invoke(
+            "-m", self.make_model(operation="Sin"), "--emit-xir", self.output
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        text = self.output.read_text()
+        self.assertIn('"xir.sin"', text)
+        self.assertNotIn('"hip.sin"', text)
+        verified = subprocess.run(
+            [VERIFIER, str(self.output), "-o", str(self.root / "verified.mlir")],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+
+    @unittest.skipUnless(MODE == "onnx", "Requires matching EP library")
     def test_unsupported_model_preserves_hip(self):
         result = self.invoke(
             "-m",
-            self.make_model(operation="Sin"),
+            self.make_model(operation="Erf"),
             "--emit-xir",
             self.output,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('"hip.sin"', self.output.read_text())
+        self.assertIn('"hip.erf"', self.output.read_text())
         verified = subprocess.run(
             [VERIFIER, str(self.output), "-o", str(self.root / "verified.mlir")],
             capture_output=True,

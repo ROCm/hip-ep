@@ -31,7 +31,16 @@ add_library(HipToXIR STATIC
   HipToXIRUtils.cpp
   ConstantConversion.cpp
   ConvConversion.cpp
+  PoolConversion.cpp
+  ResizeConversion.cpp
   ElementwiseConversion.cpp
+  ActivationConversion.cpp
+  MatmulConversion.cpp
+  NormalizationConversion.cpp
+  ReductionConversion.cpp
+  PadConversion.cpp
+  ShapeConversion.cpp
+  XirCanonicalization.cpp
   QdqConversion.cpp
   TransposeConversion.cpp
   ConcatConversion.cpp

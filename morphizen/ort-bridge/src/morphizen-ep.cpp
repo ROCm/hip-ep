@@ -18,6 +18,9 @@
 #include <filesystem>
 #include <google/protobuf/util/json_util.h>
 #include <set>
+#if HIPDNN_EP_ENABLE_XIR
+#include "hip/Compiler/XirExportInitializers.h"
+#endif
 
 // Determine default backend based on compile-time configuration
 #if MORPHIZEN_ENABLE_ONNX_BACKEND
@@ -415,6 +418,38 @@ MorphiZenEP::GetCapability(OrtGraphWrapper &graph_viewer,
   }
   MY_LOG(2) << "IRConverter external_data_threshold: "
             << ir_config.external_data_threshold;
+#if HIPDNN_EP_ENABLE_XIR
+  std::unique_ptr<hip::compiler::ScopedXirExportInitializers> xirInitializers;
+  auto target = provider_options_.find("target");
+  if (target != provider_options_.end() && target->second == "xir-export") {
+    std::vector<hip::compiler::XirExportInitializer> snapshots;
+    for (const OrtValueInfo *valueInfo : graph_viewer.initializers()) {
+      const OrtValue *value = nullptr;
+      throw_if_error(ort_api.ValueInfo_GetInitializerValue(valueInfo, &value));
+      if (!value)
+        throw std::runtime_error("XIR export initializer has no ORT value");
+      auto tensor = Ort::ConstValue(value);
+      auto type = tensor.GetTensorTypeAndShapeInfo();
+      auto storage = type.GetElementType();
+      if (storage != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4 &&
+          storage != ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT4)
+        continue;
+      const auto *bytes = static_cast<const uint8_t *>(tensor.GetTensorRawData());
+      auto size = tensor.GetTensorSizeInBytes();
+      if (!bytes || size == 0)
+        throw std::runtime_error("XIR export packed initializer is empty");
+      snapshots.push_back({Ort::ConstValueInfo(valueInfo).GetName(),
+                           type.GetShape(),
+                           storage == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4
+                               ? hip::compiler::XirPackedStorage::Int4
+                               : hip::compiler::XirPackedStorage::UInt4,
+                           std::vector<uint8_t>(bytes, bytes + size)});
+    }
+    xirInitializers =
+        std::make_unique<hip::compiler::ScopedXirExportInitializers>(
+            std::move(snapshots));
+  }
+#endif
   auto ir_model = ir_converter(*this, graph_viewer.get(), ir_config);
   auto &graph = MORPHIZEN_ORT_API(model_main_graph)(*ir_model);
   auto model_path = MORPHIZEN_ORT_API(get_model_path)(graph);

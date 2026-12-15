@@ -11,6 +11,15 @@ target_include_directories(hip-xir-export-request-test PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/../../include")
 add_test(NAME HipXirExportRequestTests COMMAND hip-xir-export-request-test)
 
+find_package(Threads REQUIRED)
+add_executable(hip-xir-export-initializers-test test_export_initializers.cpp)
+target_compile_features(hip-xir-export-initializers-test PRIVATE cxx_std_17)
+target_include_directories(hip-xir-export-initializers-test PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/../../include")
+target_link_libraries(hip-xir-export-initializers-test PRIVATE Threads::Threads)
+add_test(NAME HipXirExportInitializersTests COMMAND hip-xir-export-initializers-test)
+set_tests_properties(HipXirExportInitializersTests PROPERTIES TIMEOUT 30)
+
 if(TARGET LibHipCompiler)
   add_executable(hip-xir-export-pipeline-test export_pipeline_driver.cpp)
   target_link_libraries(hip-xir-export-pipeline-test PRIVATE LibHipCompiler)

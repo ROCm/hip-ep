@@ -410,7 +410,8 @@ struct Level1XirExportPass {
           throw std::runtime_error("Cannot export an empty graph to XIR");
         hip::compiler::CompilerDriver driver;
         std::string error;
-        if (!driver.exportXir(bytecode, path, error))
+        if (!driver.exportXir(bytecode, path, error,
+                              hip::compiler::currentXirExportInitializers()))
           throw std::runtime_error("XIR export failed: " + error);
       });
     } catch (const std::exception &error) {

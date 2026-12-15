@@ -14,6 +14,10 @@
 #include <string>
 #include <vector>
 
+#if HIPDNN_EP_ENABLE_XIR
+#include "hip/Compiler/XirExportInitializers.h"
+#endif
+
 namespace llvm {
 class LLVMContext;
 class Module;
@@ -49,7 +53,8 @@ public:
 
 #if HIPDNN_EP_ENABLE_XIR
   bool exportXir(llvm::StringRef inputMlir, const std::string &outputPath,
-                 std::string &errorMessage);
+                 std::string &errorMessage,
+                 const std::vector<XirExportInitializer> &initializers = {});
 #endif
 
   /// Set FileSystem for external constant storage.

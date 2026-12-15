@@ -1,5 +1,7 @@
 #include "HipToXIRUtils.h"
 
+#include <limits>
+
 namespace mlir::hip {
 using namespace mlir;
 
@@ -25,6 +27,57 @@ FailureOr<Value> XIRBuilder::convertBinary(Operation *operation,
     return failure();
   }
   StringRef sourceName = operation->getName().getStringRef();
+  if (sourceName == "hip.min" && resultType.getElementType().isF32()) {
+    for (unsigned index = 0; index < 2; ++index) {
+      auto constant = inputs[index].getDefiningOp<xmc::ConstOp>();
+      auto relu = inputs[1 - index].getDefiningOp<xmc::ReluOp>();
+      auto value =
+          constant
+              ? dyn_cast_or_null<DenseFPElementsAttr>(constant.getValueAttr())
+              : DenseFPElementsAttr();
+      if (!value || value.getNumElements() != 1)
+        continue;
+      APFloat maximum = *value.getValues<APFloat>().begin();
+      APFloat minimum(0.0f);
+      Value input;
+      if (relu) {
+        input = relu.getInput();
+      } else if (auto lower = inputs[1 - index].getDefiningOp<xmc::MaxOp>()) {
+        for (unsigned boundIndex = 0; boundIndex < 2; ++boundIndex) {
+          auto bound =
+              lower->getOperand(boundIndex).getDefiningOp<xmc::ConstOp>();
+          auto lowerValue =
+              bound
+                  ? dyn_cast_or_null<DenseFPElementsAttr>(bound.getValueAttr())
+                  : DenseFPElementsAttr();
+          if (lowerValue && lowerValue.getNumElements() == 1 &&
+              lower->getOperand(1 - boundIndex).getType() == resultType) {
+            minimum = *lowerValue.getValues<APFloat>().begin();
+            input = lower->getOperand(1 - boundIndex);
+            break;
+          }
+        }
+      }
+      if (!input || input.getType() != resultType || !minimum.isFinite() ||
+          !maximum.isFinite() ||
+          maximum.compare(minimum) == APFloat::cmpLessThan)
+        continue;
+      return create(
+                 "xir.clamp", resultType, input,
+                 {builder.getNamedAttr(
+                      "min_int", builder.getI64IntegerAttr(
+                                     std::numeric_limits<int64_t>::min())),
+                  builder.getNamedAttr(
+                      "max_int", builder.getI64IntegerAttr(
+                                     std::numeric_limits<int64_t>::max())),
+                  builder.getNamedAttr(
+                      "min", builder.getF32FloatAttr(minimum.convertToFloat())),
+                  builder.getNamedAttr("max", builder.getF32FloatAttr(
+                                                  maximum.convertToFloat()))},
+                 operation->getLoc())
+          ->getResult(0);
+    }
+  }
   if (sourceName == "hip.max" && isa<FloatType>(resultType.getElementType())) {
     for (unsigned index = 0; index < 2; ++index) {
       auto constant = inputs[index].getDefiningOp<xmc::ConstOp>();
@@ -63,6 +116,8 @@ void populateElementwiseConversionPatterns(RewritePatternSet &patterns,
   patterns.add<ElementwiseToXIR>("hip.add", patterns.getContext(), state);
   patterns.add<ElementwiseToXIR>("hip.mul", patterns.getContext(), state);
   patterns.add<ElementwiseToXIR>("hip.max", patterns.getContext(), state);
+  patterns.add<ElementwiseToXIR>("hip.min", patterns.getContext(), state);
+  patterns.add<ElementwiseToXIR>("hip.sub", patterns.getContext(), state);
 }
 
 }

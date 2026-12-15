@@ -47,14 +47,27 @@ public:
     }
     converted->walk([&](Operation *operation) {
       if (auto names = operation->getAttrOfType<ArrayAttr>("ResultNames"))
-        for (Attribute name : names)
+        for (Attribute name : names) {
           if (auto text = dyn_cast<StringAttr>(name))
             state.names.insert(text.getValue());
+          else if (auto aliases = dyn_cast<ArrayAttr>(name))
+            for (Attribute alias : aliases)
+              if (auto text = dyn_cast<StringAttr>(alias))
+                state.names.insert(text.getValue());
+        }
     });
     RewritePatternSet patterns(&getContext());
     populateConstantConversionPatterns(patterns, state);
     populateConvConversionPatterns(patterns, state);
+    populatePoolConversionPatterns(patterns, state);
+    populateResizeConversionPatterns(patterns, state);
     populateElementwiseConversionPatterns(patterns, state);
+    populateActivationConversionPatterns(patterns, state);
+    populateMatmulConversionPatterns(patterns, state);
+    populateNormalizationConversionPatterns(patterns, state);
+    populateReductionConversionPatterns(patterns, state);
+    populatePadConversionPatterns(patterns, state);
+    populateShapeConversionPatterns(patterns, state);
     populateQdqConversionPatterns(patterns, state);
     populateTransposeConversionPatterns(patterns, state);
     populateConcatConversionPatterns(patterns, state);
@@ -63,6 +76,15 @@ public:
     config.enableFolding(false);
     config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Disabled);
     if (failed(applyPatternsGreedily(*converted, std::move(patterns), config)))
+      return signalPassFailure();
+    RewritePatternSet canonicalization(&getContext());
+    populateXirCanonicalizationPatterns(canonicalization, state);
+    if (failed(applyPatternsGreedily(*converted, std::move(canonicalization),
+                                   config)))
+      return signalPassFailure();
+    RewritePatternSet layoutReuse(&getContext());
+    populateXirLayoutReusePatterns(layoutReuse);
+    if (failed(applyPatternsGreedily(*converted, std::move(layoutReuse), config)))
       return signalPassFailure();
     for (auto function : converted->getOps<func::FuncOp>()) {
       if (!function.getArgument(0).use_empty())
