@@ -59,6 +59,33 @@
 //             offset: [0], sizes: [%bs, %ss], strides: [%ss, 1]
 //             : memref<?xi64> to memref<?x?xi64>
 //
+// Constant `output_shape` on a dynamic result dim
+// -----------------------------------------------
+// A second upstream limitation: `expand-strided-metadata` folds constant
+// `output_shape` operands into static strides of the generated
+// `memref.reinterpret_cast`, yet keeps the op's (dynamic) result type, so the
+// cast verifier fails with "expected result type with stride = N instead of
+// dynamic".  This IR arises when a `tensor.dim` folds to a constant only after
+// bufferization, e.g. `Reshape(x, Shape(y))` with a static trailing extent
+// feeding an `Unsqueeze`:
+//
+//   %e = memref.expand_shape %src [[0], [1], [2, 3]]
+//          output_shape [%a, %b, 1, %c5120]
+//          : memref<?x?x?xf32> into memref<?x?x1x?xf32>
+//
+// `RefineConstantOutputShapePattern` makes every constant-sized dynamic dim
+// static (refining the source dim too when its whole group becomes static, as
+// the expand_shape verifier requires) and casts back to the original types:
+//
+//   %s = memref.cast %src : memref<?x?x?xf32> to memref<?x?x5120xf32>
+//   %r = memref.expand_shape %s [[0], [1], [2, 3]]
+//          output_shape [%a, %b, 1, 5120]
+//          : memref<?x?x5120xf32> into memref<?x?x1x5120xf32>
+//   %e = memref.cast %r : memref<?x?x1x5120xf32> to memref<?x?x1x?xf32>
+//
+// It has a higher benefit than the multi-dyn rewrite so that the latter only
+// sees truly dynamic sizes.
+//
 // Pipeline placement
 // ------------------
 // Runs as the very first sub-pass of `buildHipToLLVMPipeline`, immediately
@@ -80,6 +107,7 @@
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/AffineMap.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/PatternMatch.h"
@@ -88,12 +116,16 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/MathExtras.h"
 
 #define DEBUG_TYPE "hip-relax-multi-dyn-expand-shape"
 
 STATISTIC(NumExpandShapesRewritten,
           "Number of multi-dyn-per-group memref.expand_shape ops rewritten "
           "to memref.reinterpret_cast");
+STATISTIC(NumExpandShapesRefined,
+          "Number of memref.expand_shape ops whose constant output_shape "
+          "operands were folded into a refined result type");
 
 namespace mlir {
 namespace hip {
@@ -102,6 +134,84 @@ namespace hip {
 #include "hip/Dialect/Hip/Transforms/Passes.h.inc"
 
 namespace {
+
+/// Folds constant `output_shape` operands of dynamic result dims into a
+/// refined `memref.expand_shape` result type, bracketed by `memref.cast`s so
+/// that producers and users keep their original types.  See the file header.
+struct RefineConstantOutputShapePattern
+    : public OpRewritePattern<memref::ExpandShapeOp> {
+  RefineConstantOutputShapePattern(MLIRContext *ctx)
+      : OpRewritePattern(ctx, /*benefit=*/2) {}
+
+  LogicalResult matchAndRewrite(memref::ExpandShapeOp op,
+                                PatternRewriter &rewriter) const override {
+    MemRefType srcType = op.getSrcType();
+    MemRefType resType = op.getResultType();
+    SmallVector<ReassociationIndices> reassoc = op.getReassociationIndices();
+    SmallVector<OpFoldResult> mixedOutputShape = op.getMixedOutputShape();
+
+    SmallVector<int64_t> newResShape(resType.getShape());
+    bool refined = false;
+    for (auto [idx, size] : llvm::enumerate(mixedOutputShape)) {
+      if (!resType.isDynamicDim(idx))
+        continue;
+      std::optional<int64_t> cst = getConstantIntValue(size);
+      if (!cst || *cst < 0)
+        continue;
+      newResShape[idx] = *cst;
+      refined = true;
+    }
+    if (!refined)
+      return failure();
+
+    // The verifier forbids a dynamic source dim expanding into an all-static
+    // group, so such source dims take the product of the group's sizes.
+    SmallVector<int64_t> newSrcShape(srcType.getShape());
+    for (auto [srcDim, group] : llvm::enumerate(reassoc)) {
+      if (!srcType.isDynamicDim(srcDim))
+        continue;
+      int64_t product = 1;
+      bool groupStatic = llvm::all_of(group, [&](int64_t outDim) {
+        return ShapedType::isStatic(newResShape[outDim]) &&
+               !llvm::MulOverflow(product, newResShape[outDim], product);
+      });
+      if (groupStatic)
+        newSrcShape[srcDim] = product;
+    }
+
+    MemRefType newSrcType = MemRefType::Builder(srcType).setShape(newSrcShape);
+    if (!memref::CastOp::areCastCompatible(srcType, newSrcType))
+      return failure();
+    FailureOr<MemRefType> newResType = memref::ExpandShapeOp::computeExpandedType(
+        newSrcType, newResShape, reassoc);
+    if (failed(newResType) ||
+        !memref::CastOp::areCastCompatible(*newResType, resType))
+      return failure();
+
+    SmallVector<OpFoldResult> newOutputShape;
+    newOutputShape.reserve(mixedOutputShape.size());
+    for (auto [idx, size] : llvm::enumerate(mixedOutputShape))
+      newOutputShape.push_back(ShapedType::isDynamic(newResShape[idx])
+                                   ? size
+                                   : OpFoldResult(rewriter.getIndexAttr(
+                                         newResShape[idx])));
+
+    Location loc = op.getLoc();
+    Value src = op.getSrc();
+    if (newSrcType != srcType)
+      src = memref::CastOp::create(rewriter, loc, newSrcType, src);
+    auto newExpand = memref::ExpandShapeOp::create(rewriter, loc, *newResType,
+                                                   src, reassoc, newOutputShape);
+    LLVM_DEBUG({
+      llvm::dbgs() << "[relax-multi-dyn-expand-shape] refined " << op << " -> "
+                   << newExpand << "\n";
+    });
+    rewriter.replaceOpWithNewOp<memref::CastOp>(op, resType,
+                                                newExpand.getResult());
+    ++NumExpandShapesRefined;
+    return success();
+  }
+};
 
 /// Rewrites `memref.expand_shape` whose reassociation has any group with
 /// more than one dynamic output dim into `memref.reinterpret_cast`.  See the
@@ -213,9 +323,11 @@ struct RelaxMultiDynExpandShapePass
 
   void runOnOperation() override {
     RewritePatternSet patterns(&getContext());
-    patterns.add<RelaxMultiDynExpandShapePattern>(&getContext());
-    // Greedy driver; the pattern is single-shot per op and never produces a
-    // new `memref.expand_shape`, so it converges in one pass over the func.
+    patterns.add<RefineConstantOutputShapePattern,
+                 RelaxMultiDynExpandShapePattern>(&getContext());
+    // Greedy driver; the refined `memref.expand_shape` has no constant
+    // operand left on a dynamic dim, and the multi-dyn rewrite produces no
+    // `memref.expand_shape`, so every op is rewritten at most twice.
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns))))
       signalPassFailure();
   }

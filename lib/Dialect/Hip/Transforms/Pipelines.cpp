@@ -514,9 +514,11 @@ void mlir::hip::buildHipToLLVMPipeline(
   // expand-strided-metadata asserts at most one dynamic size per
   // reassociation group, but our IR legitimately produces 2-dyn groups
   // (e.g. ONNX `Range -> Reshape([bs, ss])` for 2-D position_ids).  This
-  // local pass handles only that case; everything else passes through
-  // untouched and is handled by upstream.  See RelaxMultiDynExpandShape.cpp
-  // header for the IR snippet and the retirement path.
+  // local pass also folds constant output_shape operands of dynamic dims
+  // into the result type, which upstream would otherwise turn into a
+  // stride/type mismatch.  Everything else passes through untouched.  See
+  // RelaxMultiDynExpandShape.cpp header for the IR snippets and the
+  // retirement path.
   pm.addNestedPass<func::FuncOp>(
       mlir::hip::createRelaxMultiDynExpandShapePass());
 

@@ -795,6 +795,13 @@ def RelaxMultiDynExpandShapePass
     Single-dyn-per-group `memref.expand_shape` and all `memref.collapse_shape`
     are left untouched — upstream handles those correctly.
 
+    It also works around upstream folding constant `output_shape` operands
+    into static strides while keeping a dynamic result type ("expected result
+    type with stride = N instead of dynamic").  A `memref.expand_shape` whose
+    dynamic result dim has a constant `output_shape` operand is rebuilt with
+    that dim static (and the source dim static when its whole group becomes
+    static), bracketed by `memref.cast`s to the original types.
+
     Canonical IR pattern that triggers a match (ONNX `Range -> Reshape`
     materialising 2-D position_ids):
 
