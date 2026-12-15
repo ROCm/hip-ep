@@ -2894,6 +2894,28 @@ int wrap_qelementwise(RuntimeState *state, void *lhs, void *rhs, void *output,
   return 0;
 }
 
+int wrap_reduce_product(RuntimeState *state, void *lhs, void *rhs, void *output,
+                        const int64_t *lhs_shape, int64_t lhs_rank,
+                        const int64_t *rhs_shape, int64_t rhs_rank,
+                        int64_t first_axis, int64_t num_axes, int64_t mean,
+                        int64_t data_type) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_reduce_product\n");
+    return -1;
+  }
+  (void)lhs;
+  (void)rhs;
+  (void)output;
+  (void)lhs_shape;
+  (void)rhs_shape;
+  MOCK_PRINT("[MOCK] wrap_reduce_product(lhs_rank=%lld, rhs_rank=%lld, "
+             "first_axis=%lld, num_axes=%lld, mean=%lld, data_type=%s)\n",
+             (long long)lhs_rank, (long long)rhs_rank, (long long)first_axis,
+             (long long)num_axes, (long long)mean,
+             hipdnn_ep_datatype_name(data_type));
+  return 0;
+}
+
 int wrap_qmatmul(RuntimeState *state, const void *A, const void *B, void *Y,
                  const void *B_scales, const void *B_zero_points, int64_t M,
                  int64_t N, int64_t K, int64_t batch_count,

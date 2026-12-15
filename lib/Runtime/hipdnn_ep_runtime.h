@@ -1142,6 +1142,18 @@ int wrap_elementwise_sub(RuntimeState *state, void *lhs, void *rhs,
                          int64_t out_n, int64_t out_c, int64_t out_h,
                          int64_t out_w, int64_t data_type);
 
+// hip.reduce_product: the sum (mean 0) or the mean (mean 1) of lhs * rhs over
+// `num_axes` adjacent axes of their broadcast shape, starting at
+// `first_axis`. The operands broadcast under the NumPy rules; along the
+// reduced axes each has the broadcast extents or extent 1 throughout. The
+// output holds the other axes in order. data_type: FLOAT or HALF, the type of
+// both operands and the output; the products are accumulated in fp32.
+int wrap_reduce_product(RuntimeState *state, void *lhs, void *rhs, void *output,
+                        const int64_t *lhs_shape, int64_t lhs_rank,
+                        const int64_t *rhs_shape, int64_t rhs_rank,
+                        int64_t first_axis, int64_t num_axes, int64_t mean,
+                        int64_t data_type);
+
 // Quantized element-wise wrapper (NumPy-style multidirectional broadcasting,
 // arbitrary rank). `kind` selects the operation (HIPDNN_EP_QELEMENTWISE_*).
 //
