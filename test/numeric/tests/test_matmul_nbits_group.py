@@ -156,10 +156,10 @@ def _make_gate_up_silu_model(
 
 
 class TestMatMulNBitsGroup:
-    """seq_len 1 takes the grouped dp4a kernel. At 7 a concat group takes the
-    grouped dp4a rows kernel (2..8 rows, K past the column-per-thread range);
-    gate/up pairs and K = 512 take the per-projection fallback (and, for
-    gate/up, the separate SiLU*mul kernel)."""
+    """seq_len 1 takes the grouped dp4a kernel. At 7 a group takes the grouped
+    dp4a rows kernel (2..8 rows, K past the column-per-thread range), a
+    gate/up pair for its two projections, followed by the separate SiLU*mul
+    kernel; K = 512 takes the per-projection fallback."""
 
     @pytest.mark.parametrize("seq_len", [1, 7])
     @pytest.mark.parametrize(
@@ -193,12 +193,15 @@ class TestMatMulNBitsGroup:
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=5e-2, rtol=1e-2, cos_threshold=0.999)
 
-    @pytest.mark.parametrize("seq_len", [7, 128])
+    @pytest.mark.parametrize("seq_len", [2, 3, 5, 7, 128])
     @pytest.mark.parametrize("asym", [False, True], ids=["sym", "asym"])
     def test_gate_up_silu_matches_ungrouped(self, model_runner, seq_len, asym):
-        """Above one row the group runs each projection as the ungrouped graph
-        does, so its SiLU * mul has to round as the graph does too: the output
-        is bit-identical to the same weights with the activation split in two."""
+        """Above one row the group computes each projection as the ungrouped
+        graph does: at 2..7 rows in the grouped dp4a rows kernel, which gives
+        a projection the bits it has alone, and at 128 in the per-projection
+        kernels. Its SiLU * mul has to round as the graph does too, so the
+        output is bit-identical to the same weights with the activation split
+        in two."""
         K, N = PHI35_HIDDEN, PHI35_INTERMEDIATE
         rng = np.random.default_rng(99)
         x = rng.uniform(-1, 1, [1, seq_len, K]).astype(np.float16)
@@ -408,8 +411,9 @@ class TestMatMulNBitsGroupNormQuant:
 
     seq_len 1 is the only shape where the norm writes the copy and the grouped
     kernel reads it; 7 and 128 must ignore the unwritten buffers and quantize
-    the activation themselves, through the per-projection fallback (dp4a at 7,
-    the prefill kernels at 128, plus the in-place SiLU*mul for gate/up).
+    the activation themselves (the grouped dp4a rows kernel at 7, the
+    per-projection prefill kernels at 128, plus the in-place SiLU*mul for
+    gate/up).
 
     The normalized activation drives q/k/v to |y| ~ 20 and SiLU(gate) * up to
     |y| ~ 200, so the absolute error of int8 activation quantization scales

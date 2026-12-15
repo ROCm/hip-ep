@@ -4014,8 +4014,9 @@ extern "C" int hip_matmul_nbits_dp4a_group(
  * template parameter -> branch: 131.9 -> 103.4 on 8192 + 4096 x 2048,
  * 116.2 -> 90.2 on 5120 + 640 + 4096 x 2048, 23.9 -> 21.3 on 256 + 4 x 8192.
  *
- * HIP_MATMUL_GROUP_EPI_CONCAT only; a SiLU group at more than one row keeps
- * the per-segment path.
+ * Every segment goes to its own output (HIP_MATMUL_GROUP_EPI_CONCAT). A SiLU
+ * group runs its gate and up projections as two such segments, and
+ * hip_matmul_nbits_silu_mul combines them (wrap_matmul_nbits_group).
  * ----------------------------------------------------------------------- */
 static constexpr int kDp4aGroupRowsMaxM = 8;
 
