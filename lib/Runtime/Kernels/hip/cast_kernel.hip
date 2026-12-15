@@ -347,6 +347,34 @@ static int launch_cast_int(hipStream_t stream, const void* input, void* output,
   });
 }
 
+// Launches a cast from a dtype that float holds exactly (i8, u8, i16; u8 is
+// also how a bool source arrives) to f32, f16 or f64. Returns -1 without
+// launching otherwise.
+static int launch_cast_small_int_to_float(hipStream_t stream, const void* input,
+                                          void* output, int64_t num_elements,
+                                          int input_dtype, int output_dtype,
+                                          int grid_size, int block_size) {
+  return dispatch_dtype(input_dtype, [&](auto src) {
+    using Src = typename decltype(src)::type;
+    if constexpr (!(std::is_same_v<Src, uint8_t> ||
+                    std::is_same_v<Src, int8_t> ||
+                    std::is_same_v<Src, int16_t>)) {
+      return -1;
+    } else {
+      return dispatch_dtype(output_dtype, [&](auto dst) {
+        using Dst = typename decltype(dst)::type;
+        if constexpr (!(std::is_floating_point_v<Dst> ||
+                        std::is_same_v<Dst, __half>)) {
+          return -1;
+        } else {
+          return launch_cast_via_float<Src, Dst>(
+              stream, input, output, num_elements, grid_size, block_size);
+        }
+      });
+    }
+  });
+}
+
 extern "C" int hip_cast(
     void* stream,
     const void* input,
@@ -551,6 +579,11 @@ extern "C" int hip_cast(
                              input_dtype, output_dtype, grid_size,
                              kBlockSize) == 0) {
     // {i64, i32, i16, i8, u8} <-> {i64, i32, i16, i8, u8} launched.
+  } else if (launch_cast_small_int_to_float(hip_stream, input, output,
+                                            num_elements, input_dtype,
+                                            output_dtype, grid_size,
+                                            kBlockSize) == 0) {
+    // {i16, i8, u8} -> {f32, f16, f64} launched.
   } else {
     fprintf(stderr,
             "[custom_kernels] hip_cast: unsupported conversion "

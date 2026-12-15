@@ -829,6 +829,14 @@ bool run_bool_cases(hipStream_t stream) {
              stream, "bool_to_i8", kU8, kI8, mask,
              {0, 1, 1, 1, 1, 0, 1, 1}) &&
          pass;
+  pass = run_bool_case<uint8_t, double>(
+             stream, "bool_to_f64", kU8, kF64, mask,
+             {0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0}) &&
+         pass;
+  pass = run_bool_case<int16_t, double>(
+             stream, "i16_to_f64", kI16, kF64, {0, -1, 300, -32768},
+             {0.0, -1.0, 300.0, -32768.0}) &&
+         pass;
   return pass;
 }
 
