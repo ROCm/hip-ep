@@ -261,9 +261,10 @@ git submodule update --init --recursive
 > `OGA_VERSION` and `OGA_PR_PATCHES` in
 > [`.github/workflows/windows-deps.yml`](../.github/workflows/windows-deps.yml);
 > match those for byte-for-byte reproducibility. `OGA_PR_PATCHES` currently
-> lists the open OGA pull requests 3031, 3032 and 3033, which add the paged
-> Engine on the AMDGPU provider, `engine_benchmark` decode scenarios and packed
-> vision for the paged Engine. They are applied in order on top of the tag.
+> lists the open OGA pull requests 3031, 3032, 3033 and 3041. They add the
+> paged Engine on the AMDGPU provider, `engine_benchmark` decode scenarios,
+> packed vision for the paged Engine, and MTP optimizations, respectively.
+> They are applied in order on top of the tag.
 
 #### 3c. Build OGA
 
