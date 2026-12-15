@@ -124,3 +124,23 @@ int wrap_cast(RuntimeState *state, void *input, void *output,
   return hip_cast(stream, input, output, num_elements, src_hip_dtype,
                   dst_hip_dtype);
 }
+
+int wrap_cast_to_bool(RuntimeState *state, void *input, void *output,
+                      int64_t num_elements, int64_t src_data_type) {
+  if (!state || !input || !output) {
+    fprintf(stderr, "error: [REAL] wrap_cast_to_bool: null argument\n");
+    return -1;
+  }
+  if (num_elements <= 0)
+    return 0;
+  int src_hip_dtype = src_data_type == HIPDNN_EP_DATATYPE_DOUBLE
+                          ? HIP_DTYPE_FLOAT64
+                          : hipdnn_to_hip_dtype(src_data_type);
+  if (src_hip_dtype < 0) {
+    fprintf(stderr, "error: [REAL] wrap_cast_to_bool: unsupported src=%lld\n",
+            (long long)src_data_type);
+    return -1;
+  }
+  return hip_cast_to_bool(hipdnn_ep_state_get_stream(state), input, output,
+                          num_elements, src_hip_dtype);
+}

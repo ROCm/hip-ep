@@ -1501,6 +1501,10 @@ int wrap_cast(RuntimeState *state, void *input, void *output,
               int64_t num_elements, int64_t src_data_type,
               int64_t dst_data_type);
 
+// Cast to bool (one byte per element): output = (input != 0).
+int wrap_cast_to_bool(RuntimeState *state, void *input, void *output,
+                      int64_t num_elements, int64_t src_data_type);
+
 // GELU activation wrapper (uses custom HIP kernel)
 // Applies GELU element-wise with support for exact or approximate mode
 // data_type: HIPDNN_EP_DATATYPE_* (supports FLOAT, HALF, BFLOAT16, DOUBLE)

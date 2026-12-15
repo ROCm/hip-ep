@@ -71,4 +71,34 @@ module {
 
     return
   }
+
+  // Test 4: bool as a source reads as ui8 (wrap_cast)
+  func.func @cast_bool_to_f32(
+      %ctx: !hip.context,
+      %input: memref<8x2xi1, 1>,
+      %output: memref<8x2xf32, 1>) {
+    // CHECK-LABEL: llvm.func @cast_bool_to_f32
+
+    hip.cast(%ctx) ins(%input : memref<8x2xi1, 1>)
+                   outs(%output : memref<8x2xf32, 1>) {to = 1 : i64}
+
+    // CHECK: llvm.call @wrap_cast({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64) -> i32
+
+    return
+  }
+
+  // Test 5: a cast to bool is "!= 0" (wrap_cast_to_bool, no destination type)
+  func.func @cast_f32_to_bool(
+      %ctx: !hip.context,
+      %input: memref<8x2xf32, 1>,
+      %output: memref<8x2xi1, 1>) {
+    // CHECK-LABEL: llvm.func @cast_f32_to_bool
+
+    hip.cast(%ctx) ins(%input : memref<8x2xf32, 1>)
+                   outs(%output : memref<8x2xi1, 1>) {to = 9 : i64}
+
+    // CHECK: llvm.call @wrap_cast_to_bool({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64) -> i32
+
+    return
+  }
 }

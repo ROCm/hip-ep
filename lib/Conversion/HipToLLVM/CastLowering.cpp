@@ -56,9 +56,33 @@ struct CastOpLowering : public ConvertOpToLLVMPattern<CastOp> {
       numElements = LLVM::MulOp::create(rewriter, loc, numElements, dimSize);
     }
 
-    // Get source and destination data type enums
-    int64_t srcDataType = getHipdnnDataType(inputType.getElementType());
-    int64_t dstDataType = getHipdnnDataType(outputType.getElementType());
+    // A bool (i1) buffer holds one byte per element, so as a source or between
+    // two bools it is a ui8. Converting to bool is "!= 0", not a truncation
+    // to a byte, so it has its own runtime function.
+    Type srcElem = inputType.getElementType();
+    Type dstElem = outputType.getElementType();
+    int64_t srcDataType = srcElem.isInteger(1)
+                              ? int64_t(HIPDNN_EP_DATATYPE_UINT8)
+                              : getHipdnnDataType(srcElem);
+    if (dstElem.isInteger(1) && !srcElem.isInteger(1)) {
+      if (srcDataType < 0)
+        return rewriter.notifyMatchFailure(
+            op, "unsupported element type for hip.cast");
+      SmallVector<Type, 5> boolParams = {ptrType, ptrType, ptrType, i64Type,
+                                         i64Type};
+      FailureOr<LLVM::LLVMFuncOp> boolFn = LLVM::lookupOrCreateFn(
+          rewriter, module, kWrapCastToBool, boolParams, i32Type);
+      if (failed(boolFn))
+        return failure();
+      SmallVector<Value, 5> boolArgs = {statePtr, inputPtr, outputPtr,
+                                        numElements, createI64Const(srcDataType)};
+      LLVM::CallOp::create(rewriter, loc, *boolFn, boolArgs);
+      rewriter.eraseOp(op);
+      return success();
+    }
+    int64_t dstDataType = dstElem.isInteger(1)
+                              ? int64_t(HIPDNN_EP_DATATYPE_UINT8)
+                              : getHipdnnDataType(dstElem);
 
     if (srcDataType < 0 || dstDataType < 0)
       return rewriter.notifyMatchFailure(

@@ -40,6 +40,31 @@ struct CastIO<__hip_bfloat16> {
   }
 };
 
+// Bool conversion: nonzero -> 1 (NaN is nonzero, as in PyTorch and ONNX).
+template <typename T>
+__device__ inline bool cast_nonzero(T x) {
+  return x != static_cast<T>(0);
+}
+
+template <>
+__device__ inline bool cast_nonzero<__half>(__half x) {
+  return __half2float(x) != 0.0f;
+}
+
+template <>
+__device__ inline bool cast_nonzero<__hip_bfloat16>(__hip_bfloat16 x) {
+  return __bfloat162float(x) != 0.0f;
+}
+
+template <typename T>
+__global__ void cast_to_bool_kernel(const T* __restrict__ input,
+                                    uint8_t* __restrict__ output,
+                                    int64_t num_elements) {
+  int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < num_elements)
+    output[idx] = cast_nonzero(input[idx]) ? 1 : 0;
+}
+
 template <typename T>
 struct TypeTag {
   using type = T;
@@ -517,6 +542,37 @@ extern "C" int hip_cast(
   if (err != hipSuccess) {
     fprintf(stderr,
             "[custom_kernels] hip_cast launch failed: %s\n",
+            hipGetErrorString(err));
+  }
+  return static_cast<int>(err);
+}
+
+extern "C" int hip_cast_to_bool(void* stream, const void* input, void* output,
+                                int64_t num_elements, int input_dtype) {
+  if (num_elements <= 0)
+    return 0;
+  constexpr int kBlockSize = 256;
+  const int64_t blocks = (num_elements + kBlockSize - 1) / kBlockSize;
+  if (blocks > INT32_MAX)
+    return -1;
+  hipStream_t hip_stream = static_cast<hipStream_t>(stream);
+  (void)hipGetLastError();
+  int rc = dispatch_dtype(input_dtype, [&](auto tag) {
+    using T = typename decltype(tag)::type;
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(cast_to_bool_kernel<T>),
+                       dim3(static_cast<unsigned>(blocks)), dim3(kBlockSize), 0,
+                       hip_stream, static_cast<const T*>(input),
+                       static_cast<uint8_t*>(output), num_elements);
+    return 0;
+  });
+  if (rc < 0) {
+    fprintf(stderr, "[custom_kernels] hip_cast_to_bool: unsupported dtype=%d\n",
+            input_dtype);
+    return -1;
+  }
+  hipError_t err = hipGetLastError();
+  if (err != hipSuccess) {
+    fprintf(stderr, "[custom_kernels] hip_cast_to_bool launch failed: %s\n",
             hipGetErrorString(err));
   }
   return static_cast<int>(err);

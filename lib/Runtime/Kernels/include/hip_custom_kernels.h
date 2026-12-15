@@ -1768,6 +1768,15 @@ HIP_KERNEL_API int hip_cast(
     int input_dtype,
     int output_dtype);
 
+/* Cast to bool: output[i] = (input[i] != 0), one byte per element (0 or 1).
+ * input_dtype: FLOAT32/16/64, BFLOAT16, INT64/32/16/8, UINT8. NaN gives 1. */
+HIP_KERNEL_API int hip_cast_to_bool(
+    void* stream,
+    const void* input,
+    void* output,
+    int64_t num_elements,
+    int input_dtype);
+
 /* =========================================================================
  * Gather (Index-Based Element Selection)
  * =========================================================================

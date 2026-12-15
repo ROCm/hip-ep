@@ -1674,6 +1674,17 @@ int wrap_cast(RuntimeState *state, void *input, void *output,
   return 0;
 }
 
+int wrap_cast_to_bool(RuntimeState *state, void *input, void *output,
+                      int64_t num_elements, int64_t src_data_type) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_cast_to_bool\n");
+    return -1;
+  }
+  MOCK_PRINT("[MOCK] wrap_cast_to_bool(num_elements=%lld, src_dtype=%lld)\n",
+             (long long)num_elements, (long long)src_data_type);
+  return 0;
+}
+
 int wrap_pool(RuntimeState *state, void *input, void *output, void *indices,
               int64_t data_type, int64_t pool_mode, int64_t spatial_rank,
               int64_t N, int64_t C, int64_t in0, int64_t in1, int64_t in2,
