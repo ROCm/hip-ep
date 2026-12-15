@@ -634,6 +634,37 @@ class TestMultiHeadAttentionBiasAndMask:
             model_runner.backend.run(str(path), feeds)
         assert "score matrix is too large" in capfd.readouterr().err
 
+    def test_causal_plane_rounding_rejected(self, model_runner, capfd):
+        """A causal plane that fits in int32 but not in (plane + 255) must fail.
+
+        Sq=30783 and Skv=69762 give Sq * Skv = 2147483646, one below
+        INT32_MAX, so the stride check alone accepts it. The causal launcher
+        then computes (Sq * Skv + 255) in a signed int and overflows. The
+        inputs are a few MB; the runtime refuses the shape before sizing the
+        score workspace. A small twin runs first.
+        """
+        num_heads, head_dim = 1, 16
+
+        def build(seq_q, seq_kv):
+            model = _make_mha_model(
+                1, seq_q, seq_kv, num_heads, head_dim, unidirectional=1
+            )
+            q, k, v = _qkv_inputs(1, seq_q, seq_kv, num_heads, head_dim)
+            return model, [q, k, v]
+
+        model, feeds = build(16, 16)
+        actual, expected = model_runner.run_sample(model, feeds, name="causal_ok")
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
+        model, feeds = build(30783, 69762)
+        sub = model_runner._next_subdir("causal_rounding")
+        path = sub / "model.onnx"
+        path.write_bytes(model.SerializeToString())
+        capfd.readouterr()
+        with pytest.raises(Exception):
+            model_runner.backend.run(str(path), feeds)
+        assert "score matrix is too large" in capfd.readouterr().err
+
 
 def _f16_merges(session) -> bool:
     """Whether the target runs f16 gemms on matrix cores (the merge's gate)."""

@@ -556,9 +556,17 @@ static int multi_head_attention_impl(
       return fits32(seq, hidden) &&
              (seq == 0 || hidden == 0 || fits32(B, seq * hidden));
     };
+    // launch_transpose_mid_dims rounds (per_batch + 255) / 256 in a signed
+    // int. per_batch is seq * hidden, and a sequence of 1 skips the transpose.
+    // fitsBatched has already kept that product inside int32.
+    constexpr int64_t kTransposeRound = 255;
+    auto transposeLaunchFits = [&](int64_t seq) {
+      return seq <= 1 || seq * hidden <= kMaxInt32 - kTransposeRound;
+    };
     if (B > kMaxGridY || N > kMaxInt32 || Sq > kMaxInt32 || Skv > kMaxInt32 ||
         H > kMaxInt32 || hidden > kMaxInt32 || !fitsBatched(Sq) ||
-        !fitsBatched(Skv)) {
+        !fitsBatched(Skv) || !transposeLaunchFits(Sq) ||
+        !transposeLaunchFits(Skv)) {
       fprintf(stderr,
               "error: [multi_head_attention] extents exceed 32-bit indexing "
               "or the transpose grid (B=%lld N=%lld Sq=%lld Skv=%lld H=%lld)\n",
@@ -641,7 +649,9 @@ static int multi_head_attention_impl(
   // key padding mask, so masked calls take the decomposed path too.
   // hip_mha_flash_prefill is specialized for a subset of padded head dims;
   // the rest (for example 144..240) take the decomposed path.
-  if (Sq > 1 && unidirectional != 1 && !key_padding_mask &&
+  // launch_mha_prefill sets grid.y = N, which the device caps at 65535. More
+  // heads stay on the decomposed path, which strides its mask kernel.
+  if (Sq > 1 && unidirectional != 1 && !key_padding_mask && N <= 65535 &&
       hip_mha_flash_prefill_supports_head_dim(static_cast<int>(H)) &&
       !hipdnn_device_is_wave64()) {
     const size_t sz_kv = align_up((size_t)B * N * Skv * H * 2);
@@ -710,9 +720,15 @@ static int multi_head_attention_impl(
   {
     constexpr int64_t kMaxInt32 = std::numeric_limits<int32_t>::max();
     constexpr int64_t kMaxScoreElems = int64_t{1} << 58;
+    // hip_gqa_causal_mask_f32 rounds (Sq * Skv + 255) / 256 in a signed int.
+    // A plane that merely fits in int32 still overflows that sum.
+    constexpr int64_t kCausalRound = 255;
     const bool stride_ok = Sq <= kMaxInt32 / Skv;
     const bool rows_ok = stride_ok && B * N <= kMaxInt32 / Sq;
-    if (!stride_ok || !rows_ok || B * N * Sq * Skv > kMaxScoreElems) {
+    const bool causal_ok = unidirectional != 1 ||
+                           (stride_ok && Sq * Skv <= kMaxInt32 - kCausalRound);
+    if (!stride_ok || !rows_ok || !causal_ok ||
+        B * N * Sq * Skv > kMaxScoreElems) {
       fprintf(stderr,
               "error: [multi_head_attention] the attention score matrix is too "
               "large for the decomposed path (B=%lld N=%lld Sq=%lld "
