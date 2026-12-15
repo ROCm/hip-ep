@@ -57,9 +57,8 @@ Further cases, at every tier:
 - value range: `16000 * outer([1, 0, -1, 0], [1, 0, -1, 0])` at offset (1, 1)
   of every input channel with a filter of `1e-4` at `g[0][0]` (the transformed
   input is 64000; the conv is 25.6 at `y[2][2]`), and random inputs up to
-  16000 with a filter of `1e-3`: the largest inputs for which the fp16 input
-  transform (a sum of up to four inputs) is finite. Larger inputs are a known
-  limit of the kernel (`docs/design/winograd-conv.md`, "Value range");
+  16000 with a filter of `1e-3`: large inputs for which the range-safe
+  transforms must stay finite (`docs/design/winograd-conv.md`, "Value range");
 - Relu with a -inf bias on zero input and filter is 0, in the general, the
   shape-class and the residual epilogues (the residual output is then the
   residual);
