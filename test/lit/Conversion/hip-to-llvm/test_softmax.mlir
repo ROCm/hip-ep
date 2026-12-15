@@ -15,7 +15,8 @@
 
 // RUN: hip-mlir-opt %s --convert-hip-to-llvm | FileCheck %s
 
-// CHECK: llvm.func @hip_softmax_typed(!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64)
+// CHECK-DAG: llvm.func @hip_softmax_typed(!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64)
+// CHECK-DAG: llvm.func @hip_log_softmax_typed(!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64)
 
 module {
   // CHECK-LABEL: llvm.func @softmax_f16
@@ -71,6 +72,17 @@ module {
                            %output: memref<?xf32, 1>) {
     hip.miopen.softmax(%ctx) ins(%input : memref<?xf32, 1>)
                              outs(%output : memref<?xf32, 1>)
+    return
+  }
+
+  // log_output selects hip_log_softmax_typed, with the same arguments.
+  // CHECK-LABEL: llvm.func @log_softmax_f32
+  // CHECK: %[[DT:.*]] = llvm.mlir.constant(0 : i64) : i64
+  // CHECK: llvm.call @hip_log_softmax_typed(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %[[DT]])
+  func.func @log_softmax_f32(%ctx: !hip.context,
+                             %x: memref<4x10xf32, 1>, %y: memref<4x10xf32, 1>) {
+    hip.miopen.softmax(%ctx) ins(%x : memref<4x10xf32, 1>)
+                             outs(%y : memref<4x10xf32, 1>) {log_output = true}
     return
   }
 }
