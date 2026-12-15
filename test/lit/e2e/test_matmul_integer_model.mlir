@@ -4,7 +4,9 @@
 // RUN: hip-mlir-opt %s --hipdnn-pipeline | FileCheck %s
 
 // DynamicQuantizeLinear followed by MatMulInteger. Both ops decompose to
-// HIP ops that bufferize; hip.matmul then lowers to hipBLASLt.
+// HIP ops that bufferize; hip.matmul then lowers to hipBLASLt. The batch is
+// dynamic so the MatMulInteger stays on that path: a static one in
+// @main_graph becomes hip.quant_matmul, which only the rocMLIR flow lowers.
 
 // CHECK: module attributes {
 // CHECK-SAME: hipdnn.input_count = 3
@@ -21,18 +23,18 @@
 // CHECK: llvm.func @inference_get_metadata_json
 module {
   func.func @main_graph(
-      %arg0: tensor<1x4xf32> {onnx.name = "input"},
+      %arg0: tensor<?x4xf32> {onnx.name = "input"},
       %arg1: tensor<4x2xui8> {onnx.name = "weight"},
       %arg2: tensor<2xui8> {onnx.name = "w_zp"})
-      -> (tensor<1x2xi32> {onnx.name = "output"}) {
+      -> (tensor<?x2xi32> {onnx.name = "output"}) {
     %y, %scale, %zp = "onnx.DynamicQuantizeLinear"(%arg0) {
       onnx_node_name = "dynamic_quantize_linear"
-    } : (tensor<1x4xf32>) -> (tensor<1x4xui8>, tensor<f32>, tensor<ui8>)
+    } : (tensor<?x4xf32>) -> (tensor<?x4xui8>, tensor<f32>, tensor<ui8>)
     %mm = "onnx.MatMulInteger"(%y, %arg1, %zp, %arg2) {
       onnx_node_name = "matmul_integer"
-    } : (tensor<1x4xui8>, tensor<4x2xui8>, tensor<ui8>, tensor<2xui8>)
-        -> tensor<1x2xi32>
-    "onnx.Return"(%mm) : (tensor<1x2xi32>) -> ()
+    } : (tensor<?x4xui8>, tensor<4x2xui8>, tensor<ui8>, tensor<2xui8>)
+        -> tensor<?x2xi32>
+    "onnx.Return"(%mm) : (tensor<?x2xi32>) -> ()
   }
   "onnx.EntryPoint"() {func = @main_graph} : () -> ()
 }

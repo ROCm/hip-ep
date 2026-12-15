@@ -16,6 +16,7 @@
 #include "Graph.h"
 #include "Ops.h"
 
+#include "hip/Frontend/Ggml/GgmlEmitter.h"
 #include "hip/Frontend/Ggml/GgmlTensor.h"
 #include "hip/Frontend/Ggml/SplitCompiler.h"
 #include "hip/kquant_abi.h"
@@ -205,8 +206,10 @@ struct Context {
     r->src[0] = a;
     return r;
   }
+  /// ggml_get_rows: F32 rows, or I32 ones of an I32 table.
   Tensor *getRows(const Tensor *a, const Tensor *b) {
-    Tensor *r = tensor(kF32, {a->ne[0], b->ne[0], b->ne[1], b->ne[2]});
+    Tensor *r = tensor(a->type == kI32 ? kI32 : kF32,
+                       {a->ne[0], b->ne[0], b->ne[1], b->ne[2]});
     r->op = "GET_ROWS";
     r->src[0] = a, r->src[1] = b;
     return r;
@@ -546,6 +549,63 @@ void testRoutingSymbols() {
         "its width is the gate's");
 }
 
+/// llama.cpp's sampling reads each sampled row of the logits at a fixed
+/// offset: code of any number of rows is code of at least as many as the
+/// furthest row read needs, and only runs splits that have them.
+void testViewsBoundSymbol() {
+  Context c;
+  Tensor *x = c.named(c.tensor(kF32, {16, 5}), "ROCm0#result_norm#0");
+  Tensor *head = c.named(c.tensor(kF32, {16, 8}), "output.weight");
+  Tensor *logits = c.mulMat(head, x);
+  Tensor *row = c.view2d(logits, 8, 1, logits->nb[1], 3 * logits->nb[1]);
+  const SplitDescBuilder split(Context::forward({c.softMax(row)}),
+                               {"output.weight"});
+  const capture::SymbolSpec spec = deriveSymbols(split);
+  const auto *rows = symbolAt(spec, split.indexOf(x), 1);
+  check(rows != nullptr, "the step's rows are a symbol");
+  check(rows && rows->minimum == 4, "the fourth row read needs four rows");
+}
+
+/// Rows written by parts, each a column range of one state (llama.cpp's
+/// DFlash target writes each layer's input to its own range): one write of
+/// the joined rows, the state's whole.
+void testPartialRowWrites() {
+  constexpr int64_t tokens = 5, width = 4, cells = 16;
+  Context c;
+  Tensor *state = c.named(c.tensor(kF32, {2 * width, cells}), "layer_inp_dev");
+  Tensor *rows = c.named(c.tensor(kI64, {tokens}), "ROCm0#rows#0");
+  Tensor *first = c.named(c.tensor(kF32, {width, tokens}), "ROCm0#a#0");
+  Tensor *second = c.named(c.tensor(kF32, {width, tokens}), "ROCm0#b#0");
+  Tensor *written[2];
+  for (int part = 0; part < 2; ++part)
+    written[part] =
+        c.setRows(c.view2d(state, width, cells, state->nb[1],
+                           static_cast<size_t>(part) * width * typeSize(kF32)),
+                  part == 0 ? first : second, rows);
+  SplitDescBuilder split(Context::forward({written[0], written[1]}), {},
+                         {"layer_inp_dev"});
+  // ggml hands on the last write: what the state is after both.
+  split.tensors[static_cast<size_t>(split.indexOf(written[0]))].exported =
+      false;
+  hipep_backend::Graph graph(split.desc());
+  std::unique_ptr<capture::SplitCapture> captured =
+      capture::captureSplit(graph.split, graph.tensors, nullptr);
+  check(captured->symbolsError.empty() &&
+            symbolAt(captured->symbols, split.indexOf(rows), 0) != nullptr,
+        "the written rows are a symbol");
+  const std::string module =
+      hip::ggml::emit::serializeModule(captured->graph, {});
+  const auto count = [&](const char *what) {
+    size_t n = 0;
+    for (size_t at = module.find(what); at != std::string::npos;
+         at = module.find(what, at + 1))
+      ++n;
+    return n;
+  };
+  check(count("ggml.concat") == 1, "the parts' rows are joined");
+  check(count("ggml.set_rows") == 1, "and written once");
+}
+
 void testDescriptionOrder() {
   const AttentionLayer layer(6, 256);
   SplitDescBuilder split = layer.splitDesc();
@@ -697,6 +757,15 @@ void testSupportedOps() {
   check(supported(c.softMax(b)) && supported(c.argsortDescending(b)) &&
             supported(c.sumRows(b)) && supported(c.div(b, c.sumRows(b))),
         "a router's softmax, sort, sum and division");
+  Tensor *ids = c.tensor(kI32, {3});
+  check(supported(c.getRows(b, ids)), "f32 rows");
+  check(!supported(c.getRows(c.tensor(kF16, {256, 8}), ids)),
+        "no f16 rows (the lowering has none)");
+  check(supported(c.getRows(c.tensor(kI32, {1, 8}), ids)),
+        "i32 rows (positions of the rows a step keeps)");
+  check(
+      !supported(c.getRows(c.tensor(kI32, {1, 8, 2}), c.tensor(kI32, {3, 2}))),
+      "no i32 rows per batch row");
 }
 
 /// ggml's type numbers (GgmlTensor.h) name types the dialect has a block
@@ -737,6 +806,8 @@ int main() {
   testReshapeFixesWidth();
   testMergedViewFixesHeads();
   testRoutingSymbols();
+  testViewsBoundSymbol();
+  testPartialRowWrites();
   testDescriptionOrder();
   testDynamicSignature();
   testCompiledShapesFit();
