@@ -159,8 +159,9 @@ class TestConv:
             (2, 128, 64, 4, 8),  # map shorter than the 8x8 tile
             (3, 256, 200, 8, 8),  # odd batch, ragged output-channel block
             (2, 256, 128, 16, 16),  # one 16x16 tile
-            (1, 128, 136, 24, 24),  # 16x8 tiles, ragged rows
-            (2, 160, 96, 40, 40),  # 16x8 tiles, 40 not a multiple of 16
+            (1, 128, 136, 24, 24),  # 8x24 strips, ragged channel block
+            (2, 160, 96, 40, 40),  # 8x40 strips
+            (1, 128, 64, 20, 56),  # 16x8 tiles, ragged rows
             (2, 128, 64, 8, 48),  # 16x16 tile taller than the map
             (1, 128, 64, 20, 64),  # ragged 8x32 strips
         ],

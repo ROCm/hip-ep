@@ -25,8 +25,8 @@ within an absolute plus relative tolerance of 2e-3 each:
 
 - every tile of the 3x3 window kernel (`conv_window3x3_kernel`): two images
   per 8x8 tile, one image per 8x8 tile, 8x8 tiles stacked down a taller map,
-  a map shorter than it, and the 16x8, 16x16 and 8x32 tiles with ragged rows,
-  columns and output-channel blocks;
+  a map shorter than it, and the 8x24, 8x40, 16x8, 16x16 and 8x32 tiles with
+  ragged rows, columns and output-channel blocks;
 - the shapes that kernel's gate turns away -- fewer than 128 input channels,
   input channels not a multiple of 16, fewer than 64 output channels (among
   them SD's 320 -> 4 UNet output conv), a width that is not a multiple of 8,
@@ -53,10 +53,11 @@ leaf cannot see the diagnostic; the pick is then not checked and the row's
 Every tier runs all categorical cases of each selected shape: bias on and off,
 plus misaligned tensors for the 3x3 window shapes. `COVERAGE` only thins the
 shape list: tier1 covers one shape per 3x3 window tile (the 8x8 tile with two
-images, with one image, and stacked down a 20-row map) and one gate reject;
-tier2 adds a single image down a 24-row map, a short map, an odd batch with a
-ragged output-channel block, the 40-wide map, one whole 16x16 tile, and the
-width, input-channel, output-channel, group and stride rejects; tier3 (default) adds model layers (SD1.5 UNet 8x8,
+images, with one image, and stacked down a 20-row map, and the 8x24, 16x8,
+16x16 and 8x32 tiles) and one gate reject; tier2 adds a single image down a
+24-row map, a short map, an odd batch with a ragged output-channel block, the
+8x40 tile, one whole 16x16 tile, and the width, input-channel, output-channel,
+group and stride rejects; tier3 (default) adds model layers (SD1.5 UNet 8x8,
 sd-turbo 8x8 and 32x32, SD at 768 48x48, yolov5lu 40x40 and 80x80). A successful run
 prints one `PASS relL2=...` line per case and ends with `ALL PASS`.
 

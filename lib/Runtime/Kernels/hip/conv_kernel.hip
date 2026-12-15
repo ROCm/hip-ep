@@ -2113,12 +2113,19 @@ bool launchWmmaIfProfitable<__half>(hipStream_t stream, const void *x,
   // map the 32-wide tile wastes a third of its columns and loses to
   // conv_window_kernel. A single image gets an 8x8 tile of its own rather
   // than half of a two-image one, whose other half would be computed and
-  // dropped.
+  // dropped. Widths that are not a multiple of 16 take one 8-row strip as wide
+  // as 40 or 24 when that divides the map: a 16-row tile leaves a third of a
+  // 24-high map and a sixth of a 40-high one off the map, and an 8x8 tile
+  // re-reads its window halo too often to make up for it.
   if (window3x3Eligible(pr, x, w)) {
     if (pr.out1 <= 8 && pr.N >= 2)
       launchWindow3x3<64, 8, 8, 2, 4>(stream, x, w, bias, y, pr);
     else if (pr.out1 <= 8)
       launchWindow3x3<64, 8, 8, 1, 2>(stream, x, w, bias, y, pr);
+    else if (pr.out1 % 16 != 0 && pr.out1 % 40 == 0)
+      launchWindow3x3<64, 8, 40, 1, 4>(stream, x, w, bias, y, pr);
+    else if (pr.out1 % 16 != 0 && pr.out1 % 24 == 0)
+      launchWindow3x3<64, 8, 24, 1, 4>(stream, x, w, bias, y, pr);
     else if (pr.out1 % 16 != 0)
       launchWindow3x3<64, 16, 8, 1, 4>(stream, x, w, bias, y, pr);
     else if (pr.out1 < 32 || pr.out1 % 32 != 0)
