@@ -43,6 +43,10 @@ createExternalizeConstantsPass(morphizen::FileSystem *fs,
                                int64_t minNumElements,
                                bool skipConstantData = false);
 
+/// convert-hip-to-llvm with the lowerings of the compiler backends this build
+/// includes (lib/Dialect/Hip/Transforms/Pipelines.cpp); the registered pass.
+std::unique_ptr<mlir::Pass> createConvertHipToLLVMWithBackendsPass();
+
 #define GEN_PASS_REGISTRATION
 #include "hip/Dialect/Hip/Transforms/Passes.h.inc"
 

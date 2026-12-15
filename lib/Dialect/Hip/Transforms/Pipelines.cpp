@@ -5,6 +5,7 @@
 
 #include "hip/Dialect/Hip/Transforms/Pipelines.h"
 #include "hip/Compiler/PluginRegistry.h"
+#include "hip/Conversion/HipToLLVM/Passes.h"
 #include "hip/Conversion/OnnxToHip/Passes.h"
 #ifdef HIPDNN_EP_BUILD_GGML
 #include "hip/Conversion/GgmlToHip/Passes.h"
@@ -30,6 +31,24 @@
 #include "compilation_options_generated.h"
 
 using namespace mlir;
+
+//===----------------------------------------------------------------------===//
+// Compiler backends. The only place the HIP pipeline reaches a backend built
+// into hip-ep (docs/design/packed-matmul-loom-backend.md). No backend is built
+// in yet, so every hook is empty.
+//===----------------------------------------------------------------------===//
+
+namespace compiler_backends {
+namespace {
+std::vector<std::string> packedMatmulEncodings() { return {}; }
+std::string identity() { return {}; }
+SmallVector<mlir::hip::HipToLLVMPatternPopulator> loweringPatterns() {
+  return {};
+}
+void addCompilePasses(OpPassManager &) {}
+void registerPasses() {}
+} // namespace
+} // namespace compiler_backends
 
 namespace {
 
@@ -387,6 +406,14 @@ void mlir::hip::buildOnnxToHipPipelineTail(
   pm.addPass(createCanonicalizerPass());
 }
 
+std::vector<std::string> mlir::hip::getPackedMatmulEncodings() {
+  return compiler_backends::packedMatmulEncodings();
+}
+
+std::string mlir::hip::getCompilerBackendIdentity() {
+  return compiler_backends::identity();
+}
+
 #ifdef HIPDNN_EP_BUILD_GGML
 void mlir::hip::buildGgmlToHipPipeline(OpPassManager &pm,
                                        const OnnxToHipPipelineOptions &options,
@@ -546,6 +573,9 @@ void mlir::hip::buildHipToLLVMPipeline(
   // to generate-op-state-init; generate-op-state-init because generate-
   // interface (after lowering) only calls the function this builds. Both are
   // no-ops on modules with no stateful ops.
+  // Compile backend operations (Loom: each hip.matmul_packed) ahead of time;
+  // they then lower to runtime calls. Runs before op-state slots are assigned.
+  compiler_backends::addCompilePasses(pm);
   pm.addPass(createAssignOpStateSlotsPass());
   pm.addPass(createGenerateOpStateInitPass());
 
@@ -558,7 +588,7 @@ void mlir::hip::buildHipToLLVMPipeline(
   pm.addPass(createSCFToControlFlowPass());
   pm.addPass(createReconcileUnrealizedCastsPass());
 
-  pm.addPass(createConvertHipToLLVMPass());
+  pm.addPass(createConvertHipToLLVMWithBackendsPass());
 
   mlir::hip::CompilationOptionsT compOpts;
   compOpts.constants_file = options.constantsFile;
@@ -627,6 +657,10 @@ void mlir::hip::buildRocMlirFusionPipeline(
   addRocMlirFusionPasses(pm, fuseOptions, options.report);
 }
 
+std::unique_ptr<Pass> mlir::hip::createConvertHipToLLVMWithBackendsPass() {
+  return createConvertHipToLLVMPass(compiler_backends::loweringPatterns());
+}
+
 void mlir::hip::registerHipPipelines() {
 #ifdef HIPDNN_EP_BUILD_GGML
   PassPipelineRegistration<OnnxToHipPipelineOptions>(
@@ -661,4 +695,6 @@ void mlir::hip::registerHipPipelines() {
       "hip-rocmlir-fusion",
       "Fuse main_graph into rocMLIR kernels and merge duplicate kernels",
       buildRocMlirFusionPipeline);
+
+  compiler_backends::registerPasses();
 }
