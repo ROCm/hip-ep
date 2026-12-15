@@ -384,3 +384,82 @@ class TestTopK:
         x = _distinct_rows(rng, 1, cols)
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=0, rtol=0)
+
+    @pytest.mark.parametrize("largest", [1, 0])
+    @pytest.mark.parametrize(
+        "axis_size,lines,k",
+        [
+            (2, 100000, 1),  # very short axis, many lines
+            (8, 4096, 3),
+            (16, 383, 5),  # one line below the thread-per-row threshold
+            (16, 384, 5),  # at the threshold
+            (32, 2000, 16),
+            (64, 70000, 40),  # k > 32 with too many lines for the rank kernel
+        ],
+    )
+    def test_topk_narrow_axis_many_lines(
+        self, model_runner, axis_size, lines, k, largest
+    ):
+        """Many short strided lines are selected one thread per line."""
+        model = _make_topk_model(
+            [axis_size, lines], k, axis=0, largest=largest, sorted_=1
+        )
+        rng = np.random.default_rng(614)
+        x = np.ascontiguousarray(_distinct_rows(rng, lines, axis_size).T)
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    @pytest.mark.parametrize("largest", [1, 0])
+    def test_topk_narrow_axis_ties(self, model_runner, largest):
+        """Equal values resolve to the lower index in the per-line kernel."""
+        axis_size, lines, k = 16, 1000, 5
+        model = _make_topk_model(
+            [axis_size, lines], k, axis=0, largest=largest, sorted_=1
+        )
+        rng = np.random.default_rng(615)
+        x = rng.integers(0, 4, size=(axis_size, lines)).astype(np.float32)
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    @pytest.mark.parametrize("largest", [1, 0])
+    def test_topk_narrow_axis_nan_policy(self, model_runner, largest):
+        """Finite values first, then NaNs, ties by lower index."""
+        axis_size, lines, k = 12, 500, 8
+        model = _make_topk_model(
+            [axis_size, lines], k, axis=0, largest=largest, sorted_=1
+        )
+        rng = np.random.default_rng(616)
+        x = rng.integers(0, 4, size=(axis_size, lines)).astype(np.float32)
+        x[rng.random(x.shape) < 0.5] = np.nan
+        actual, _ = model_runner.run_sample(model, [x])
+
+        expected_indices = np.empty((k, lines), dtype=np.int64)
+        for col in range(lines):
+
+            def rank_key(i):
+                value = x[i, col]
+                if np.isnan(value):
+                    return (1, 0.0, i)
+                return (0, -float(value) if largest else float(value), i)
+
+            expected_indices[:, col] = sorted(range(axis_size), key=rank_key)[:k]
+        np.testing.assert_array_equal(actual[1], expected_indices)
+        expected_values = np.take_along_axis(x, expected_indices, axis=0)
+        np.testing.assert_array_equal(actual[0], expected_values)
+
+    @pytest.mark.parametrize("largest", [1, 0])
+    def test_topk_narrow_axis_f16(self, model_runner, largest):
+        axis_size, lines, k = 16, 2000, 4
+        model = _make_topk_model(
+            [axis_size, lines],
+            k,
+            axis=0,
+            largest=largest,
+            sorted_=1,
+            dtype=np.float16,
+        )
+        rng = np.random.default_rng(617)
+        x = np.stack([rng.permutation(axis_size) for _ in range(lines)]).T
+        x = np.ascontiguousarray(x.astype(np.float16))
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0, rtol=0)
