@@ -61,7 +61,7 @@ struct BitwiseLowering : ConvertOpToLLVMPattern<Op> {
       return rewriter.notifyMatchFailure(op, "unsupported bitwise ranks");
 
     Location loc = op.getLoc();
-    Type ptr = getPtrType();
+    Type ptr = this->getPtrType();
     Type i64 = rewriter.getI64Type();
     Type i32 = rewriter.getI32Type();
     SmallVector<Type> params = {ptr, ptr, ptr, ptr, ptr,
