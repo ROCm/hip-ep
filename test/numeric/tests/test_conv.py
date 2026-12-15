@@ -96,7 +96,8 @@ class TestConv:
         "batch,in_c,out_c,height,width",
         [
             (2, 128, 128, 8, 8),  # two images per 8x8 tile
-            (1, 128, 128, 8, 8),  # one image in a two-image tile
+            (1, 128, 128, 8, 8),  # one image, an 8x8 tile of its own
+            (1, 128, 1280, 8, 8),  # one image, SD-turbo's 8x8 channel count
             (2, 128, 64, 4, 8),  # map shorter than the 8x8 tile
             (3, 256, 200, 8, 8),  # odd batch, ragged output-channel block
             (2, 256, 128, 16, 16),  # one 16x16 tile

@@ -24,8 +24,8 @@ Against a CPU reference accumulated in double from the rounded fp16 inputs,
 within an absolute plus relative tolerance of 2e-3 each:
 
 - every tile of the 3x3 window kernel (`conv_window3x3_kernel`): two images
-  per 8x8 tile, one image in it, a map shorter than it, and the 16x8, 16x16
-  and 8x32 tiles with ragged rows, columns and output-channel blocks;
+  per 8x8 tile, one image per 8x8 tile, a map shorter than it, and the 16x8,
+  16x16 and 8x32 tiles with ragged rows, columns and output-channel blocks;
 - the shapes that kernel's gate turns away -- fewer than 128 input channels,
   a width that is not a multiple of 8, group 2 and stride 2 -- on the kernels
   they fall to;
@@ -52,7 +52,7 @@ shape list: tier1 covers one shape per 3x3 window tile and one gate reject;
 tier2 adds the single-image and short maps, an odd batch with a ragged
 output-channel block, the 40-wide map, one whole 16x16 tile, and the width,
 group and stride rejects; tier3 (default) adds model layers (SD1.5 UNet 8x8,
-sd-turbo 32x32, SD at 768 48x48, yolov5lu 40x40 and 80x80). A successful run
+sd-turbo 8x8 and 32x32, SD at 768 48x48, yolov5lu 40x40 and 80x80). A successful run
 prints one `PASS relL2=...` line per case and ends with `ALL PASS`.
 
 ## `MODE` and `out/results.csv`

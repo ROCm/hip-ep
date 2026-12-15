@@ -79,7 +79,7 @@ constexpr Shape kShapes[] = {
     {2, 128, 64, 8, 48, 3, 1, 1, 1, "window3x3", 1},   // 16x16 tile taller than the map
     {1, 128, 64, 20, 64, 3, 1, 1, 1, "window3x3", 1},  // ragged 8x32 strips
     {1, 64, 64, 16, 16, 3, 1, 1, 1, "window", 1},      // too few input channels
-    {1, 128, 128, 8, 8, 3, 1, 1, 1, "window3x3", 2},   // one image in a two-image tile
+    {1, 128, 128, 8, 8, 3, 1, 1, 1, "window3x3", 2},   // one image, an 8x8 tile of its own
     {2, 128, 64, 4, 8, 3, 1, 1, 1, "window3x3", 2},    // map shorter than the 8x8 tile
     {3, 256, 200, 8, 8, 3, 1, 1, 1, "window3x3", 2},   // odd batch, ragged channel block
     {2, 160, 96, 40, 40, 3, 1, 1, 1, "window3x3", 2},  // 16x8 tiles, 40 wide
@@ -88,6 +88,7 @@ constexpr Shape kShapes[] = {
     {1, 256, 256, 16, 16, 3, 1, 1, 2, "window", 2},    // group 2
     {1, 128, 128, 16, 16, 3, 2, 1, 1, "", 2},          // stride 2
     {2, 1280, 1280, 8, 8, 3, 1, 1, 1, "window3x3", 3}, // SD1.5 UNet 8x8
+    {1, 1280, 1280, 8, 8, 3, 1, 1, 1, "window3x3", 3}, // sd-turbo UNet 8x8
     {1, 640, 640, 32, 32, 3, 1, 1, 1, "window3x3", 3}, // sd-turbo UNet 32x32
     {1, 640, 640, 48, 48, 3, 1, 1, 1, "window3x3", 3}, // SD UNet at 768, 48x48
     {1, 512, 64, 40, 40, 3, 1, 1, 1, "window3x3", 3},  // yolov5lu 40x40
