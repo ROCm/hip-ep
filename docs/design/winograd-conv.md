@@ -185,6 +185,9 @@ output can then be infinite or NaN where the direct conv gives a finite
 value. Model weights and activations are far inside both bounds in the models
 measured; `HIPDNN_EP_WINOGRAD=0` runs every conv on the direct path.
 
+The epilogue follows ONNX on non-finite accumulators: a NaN stays NaN, ReLU
+of `+inf` is `+inf` and ReLU of `-inf` is 0.
+
 ## Environment
 
 | Variable | Effect |

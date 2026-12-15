@@ -76,14 +76,18 @@ template <class T> struct winograd_rt_bias {
   }
 };
 
-// max(s, s * alpha), the activation of every epilogue (alpha 0 for ReLU, the
-// slope for LeakyRelu, 1 for none): IEEE maxNum, a v_mul and a v_max per
-// value. A NaN s gives NaN (both operands are NaN), as ONNX; a finite s gives
-// the same value as the NaN-propagating maximum. The one difference from it is
-// ReLU of an infinite s, where s * 0 is NaN: +inf stays +inf (as ONNX) and
-// -inf stays -inf (ONNX gives 0) instead of NaN.
+// The activation of every epilogue: s for s >= 0 and s * alpha below (alpha 0
+// for ReLU, the slope for LeakyRelu, 1 for none), as a select on s < 0. A NaN
+// s fails the test and stays NaN, as ONNX. For ReLU the negative branch is 0,
+// not s * 0: ReLU of -inf is 0 (ONNX max(0, x)), where -inf * 0 is NaN. The
+// branch is maxNum(s * alpha, floor) with floor 0 for ReLU and -inf (no
+// effect) otherwise, so the epilogue stays branch-free: a v_mul, a v_max, a
+// compare and a select per value.
 template <class T> __device__ T winograd_act(T s, float alpha) {
-  return __builtin_elementwise_maxnum(s, s * alpha);
+  const float floor = alpha == 0.0f ? 0.0f : -__builtin_inff();
+  const T neg = __builtin_elementwise_maxnum(s * alpha, T(floor));
+  return vec_transform(s, neg)(
+      [](float x, float y) -> float { return x < 0.0f ? y : x; });
 }
 
 // The fused epilogue with its constants as arguments. The kernel hands it the

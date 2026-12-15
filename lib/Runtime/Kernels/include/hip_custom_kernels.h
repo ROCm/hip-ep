@@ -1451,7 +1451,7 @@ HIP_KERNEL_API int hip_winograd_f23_weight_transform_f16(void* stream, const voi
  * (waves, fold_at_end, full_transform) picks one of the instances compiled
  * into this library; full_transform must match the store. Optional bias [K]
  * (null: none); act != 0 applies max(s, s * alpha) after the bias (alpha 0 is
- * ReLU). The kernel reads HIP_WINOGRAD_INPUT_GUARD_BYTES before and after x,
+ * ReLU, with ReLU of -inf 0 and a NaN kept, as ONNX). The kernel reads HIP_WINOGRAD_INPUT_GUARD_BYTES before and after x,
  * which must be readable. shape_class allows the shape-class instance of the
  * configuration (bias, even H and W, K % 8 == 0; the C16 one for
  * C % 16 == 0 where the configuration has it).

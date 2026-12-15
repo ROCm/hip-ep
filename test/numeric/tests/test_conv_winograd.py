@@ -505,10 +505,10 @@ class TestConvWinogradShapeClass:
 
 
 class TestConvWinogradNonFinite:
-    """The epilogue's activation is IEEE maxNum(s, s * alpha): ReLU of +inf
-    (here an infinite bias) is +inf, as ONNX, and a NaN stays NaN, in the
-    shape-class instances (even H) and the general ones (odd H). (ReLU of
-    -inf gives -inf where ONNX gives 0; not checked.)"""
+    """The epilogue's activation follows ONNX on non-finite values: ReLU of
+    +inf (here an infinite bias) is +inf, ReLU of -inf is 0 and a NaN stays
+    NaN, in the shape-class instances (even H), the general ones (odd H) and
+    the residual ones."""
 
     @pytest.mark.parametrize("waves,n,c", [(4, 1, 32), (8, 47, 2000)])
     @pytest.mark.parametrize("h", [8, 9])
@@ -530,6 +530,102 @@ class TestConvWinogradNonFinite:
         assert np.all(np.isnan(ref[:, 5])) and np.all(np.isnan(got[:, 5]))
         rest = [i for i in range(k) if i not in (3, 5)]
         np.testing.assert_allclose(got[:, rest], ref[:, rest], atol=2e-2, rtol=2e-2)
+
+    @pytest.mark.parametrize("waves,n,c", [(4, 1, 32), (8, 47, 2000)])
+    @pytest.mark.parametrize("h", [8, 9])
+    @pytest.mark.parametrize("activation", ["relu", "leaky_relu", "none"])
+    def test_negative_inf(
+        self, model_runner, monkeypatch, tmp_path, activation, waves, n, c, h
+    ):
+        """A -inf bias: ReLU gives 0 (max(0, x)), LeakyRelu and no activation
+        give -inf, and the other channels are unchanged."""
+        k, w = 16, 10
+        model = _make_class_model(
+            c, k, h, w, activation, n=n, bias_fill={3: -np.inf, 5: np.nan}
+        )
+        x = np.random.default_rng(71).uniform(-1.0, 1.0, [n, c, h, w])
+        actual, expected, used = _run_expecting_one_winograd(
+            model_runner, monkeypatch, tmp_path, model, x.astype(np.float16)
+        )
+        _assert_waves(used, waves)
+        got = np.asarray(actual[0]).astype(np.float32)
+        ref = np.asarray(expected[0]).astype(np.float32)
+        if activation == "relu":
+            assert np.all(ref[:, 3] == 0) and np.all(got[:, 3] == 0), got[:, 3]
+        else:
+            assert np.all(np.isneginf(ref[:, 3])) and np.all(np.isneginf(got[:, 3]))
+        assert np.all(np.isnan(ref[:, 5])) and np.all(np.isnan(got[:, 5]))
+        rest = [i for i in range(k) if i not in (3, 5)]
+        np.testing.assert_allclose(got[:, rest], ref[:, rest], atol=2e-2, rtol=2e-2)
+
+    @pytest.mark.parametrize("h", [6, 7])
+    def test_relu_of_negative_inf_zero_conv(
+        self, model_runner, monkeypatch, tmp_path, h
+    ):
+        """Zero input and weights with a -inf bias: neither transform is
+        involved, and Conv -> Relu is 0 everywhere."""
+        c = k = 16
+        w = 6
+        nodes = [
+            helper.make_node(
+                "Conv", ["x", "w", "b"], ["c"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]
+            ),
+            helper.make_node("Relu", ["c"], ["y"]),
+        ]
+        model = make_model_from_nodes(
+            nodes,
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, c, h, w])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1, k, h, w])],
+            initializers=[
+                numpy_helper.from_array(np.zeros([k, c, 3, 3], np.float16), "w"),
+                numpy_helper.from_array(np.full([k], -np.inf, np.float16), "b"),
+            ],
+        )
+        actual, expected, _ = _run_expecting_one_winograd(
+            model_runner,
+            monkeypatch,
+            tmp_path,
+            model,
+            np.zeros([1, c, h, w], np.float16),
+        )
+        got = np.asarray(actual[0]).astype(np.float32)
+        assert np.all(np.asarray(expected[0]) == 0)
+        assert np.all(got == 0), got
+
+    @pytest.mark.parametrize(
+        "waves,n,c,k,h,w", [(4, 2, 32, 48, 20, 24), (8, 16, 2000, 48, 8, 10)]
+    )
+    @pytest.mark.parametrize("tail", ["relu_add", "relu_add_relu", "add_leaky", "rrdb"])
+    def test_residual_negative_inf(
+        self, model_runner, monkeypatch, tmp_path, tail, waves, n, c, k, h, w
+    ):
+        """The residual epilogue with a -inf and a NaN bias: a ReLU before the
+        add gives 0 + r, the other tails follow the CPU EP's infinities."""
+        rng = np.random.default_rng(103)
+        x = rng.uniform(-1.0, 1.0, [n, c, h, w]).astype(np.float16)
+        r = rng.uniform(-1.0, 1.0, [n, k, h, w]).astype(np.float16)
+        model = _make_residual_model(
+            n, c, k, h, w, tail, bias_fill={3: -np.inf, 5: np.nan}
+        )
+        attrs = {}
+        actual, expected, used = _run_expecting_one_winograd(
+            model_runner, monkeypatch, tmp_path, model, [x, r], attrs
+        )
+        _assert_waves(used, waves)
+        assert attrs["_residual"] == 1, "the residual add was not fused"
+        got = np.asarray(actual[0]).astype(np.float32)
+        ref = np.asarray(expected[0]).astype(np.float32)
+        assert np.all(np.isnan(ref[:, 5])) and np.all(np.isnan(got[:, 5]))
+        if tail.startswith("relu_add"):
+            assert np.all(np.isfinite(ref[:, 3])) and np.all(np.isfinite(got[:, 3]))
+        else:
+            assert np.all(np.isneginf(ref[:, 3])) and np.all(np.isneginf(got[:, 3]))
+        rest = [i for i in range(k) if i != 5]
+        finite = np.isfinite(ref[:, rest])
+        np.testing.assert_array_equal(np.isfinite(got[:, rest]), finite)
+        np.testing.assert_allclose(
+            got[:, rest][finite], ref[:, rest][finite], atol=2e-2, rtol=2e-2
+        )
 
 
 class TestConvWinogradGridZ:
@@ -573,18 +669,24 @@ def _act_node(kind, src, dst):
     return helper.make_node("LeakyRelu", [src], [dst], alpha=0.1)
 
 
-def _make_residual_model(n, c, k, h, w, tail, with_residual=True, seed=29):
+def _make_residual_model(
+    n, c, k, h, w, tail, with_residual=True, seed=29, bias_fill=None
+):
     """Relu -> fp16 Conv 3x3 + bias, then the tail: [act] -> [Mul scale] ->
     Add(r) -> [act], r a second input [n, k, h, w]. With_residual False stops
-    after the first activation (the conv output y1 the add would read)."""
+    after the first activation (the conv output y1 the add would read).
+    `bias_fill` ({channel: value}) overrides bias entries."""
     pre, scale, post = _RESIDUAL_TAILS[tail]
     rng = np.random.default_rng(seed)
     wscale = 1.0 / np.sqrt(9.0 * c)
+    bias = rng.uniform(-0.5, 0.5, [k]).astype(np.float16)
+    for channel, value in (bias_fill or {}).items():
+        bias[channel] = value
     inits = [
         numpy_helper.from_array(
             rng.uniform(-wscale, wscale, [k, c, 3, 3]).astype(np.float16), "w"
         ),
-        numpy_helper.from_array(rng.uniform(-0.5, 0.5, [k]).astype(np.float16), "b"),
+        numpy_helper.from_array(bias, "b"),
     ]
     nodes = [
         helper.make_node("Relu", ["x"], ["xr"]),
