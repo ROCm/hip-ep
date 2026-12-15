@@ -6,10 +6,11 @@
 """A ReduceSum, ReduceMean or GlobalAveragePool between a DequantizeLinear and
 a QuantizeLinear.
 
-hip-fusion-transform fuses the three into hip.qreduce (QReduceFusion.pdll),
-whose kernel adds the codes of a slice as integers and converts once. The two
-ends may have different parameters; they need one 8- or 16-bit storage type.
-A GlobalAveragePool is fused as the mean over the spatial dims.
+hip-fusion-transform gives the reduction quantized I/O (QdqKernelIo.pdll): it
+keeps its name and takes the parameters of the two as its qdq_* attributes,
+and its kernel adds the codes of a slice as integers and converts once. The
+two ends may have different parameters; they need one 8- or 16-bit storage
+type. A GlobalAveragePool becomes the mean over the spatial dims.
 
 The fused kernel computes the exact sum, where ORT adds the dequantized
 values in f32 and then quantizes, so a result within rounding error of a tie
@@ -134,7 +135,7 @@ def _assert_fused(actual, expected, ir):
     assert diff.max() <= 1, f"codes differ by {diff.max()}"
     # Ties are rare: the kernels must agree on nearly every element.
     assert (diff != 0).mean() <= 0.02, f"{(diff != 0).mean():.3f} of the codes differ"
-    assert "hip.qreduce" in ir, "not fused"
+    assert "qdq_input_scale" in ir, "not fused"
     assert "hip.dequantize_linear" not in ir, "the dequantize is still there"
     assert "hip.quantize_linear" not in ir, "the quantize is still there"
 
@@ -148,7 +149,7 @@ def _slice_len(axes):
     return int(np.prod([_SHAPE[a] for a in axes]))
 
 
-class TestQReduce:
+class TestQdqReduce:
     @pytest.mark.parametrize("storage", _STORAGES, ids=_IDS)
     @pytest.mark.parametrize("op", ["ReduceMean", "ReduceSum"])
     @pytest.mark.parametrize("axes,keepdims", _AXES, ids=_AXES_IDS)
@@ -202,5 +203,5 @@ class TestChainKept:
         )
         diff = np.abs(actual[0].astype(np.int64) - expected[0].astype(np.int64))
         assert diff.max() <= 1, f"codes differ by {diff.max()}"
-        assert "hip.qreduce" not in ir
+        assert "qdq_input_scale" not in ir
         assert "hip.dequantize_linear" in ir, "the chain was rewritten"

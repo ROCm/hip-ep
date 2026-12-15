@@ -2,9 +2,11 @@
 // Licensed under the MIT License.
 
 // A per-tensor dequantize, a hip.reduce_sum or hip.reduce_mean and a
-// per-tensor quantize fuse into hip.qreduce, whose kernel adds the codes as
-// integers and converts once (QReduceFusion.pdll). The two ends may carry
-// different parameters; they need one 8- or 16-bit storage type.
+// per-tensor quantize become the reduction with quantized I/O
+// (QdqKernelIo.pdll): it keeps its name and takes the parameters of the two
+// as its qdq_* attributes, and its kernel adds the codes as integers and
+// converts once. The two ends may carry different parameters; they need one
+// 8- or 16-bit storage type.
 //
 // RUN: hip-mlir-opt --hip-fusion-transform --split-input-file %s | FileCheck %s
 
@@ -12,7 +14,7 @@
 // CHECK-SAME:  (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<2x4x8x8xui8>) -> tensor<2x4x1x1xui8> {
 // CHECK-NEXT:    %[[AXES:.*]] = hip.constant {value = dense<[2, 3]> : tensor<2xi64>} : tensor<2xi64>
 // CHECK-NEXT:    %[[INIT:.*]] = tensor.empty() : tensor<2x4x1x1xui8>
-// CHECK-NEXT:    %[[R:.*]] = hip.qreduce(%[[CTX]]) ins(%[[X]], %[[AXES]] : tensor<2x4x8x8xui8>, tensor<2xi64>) outs(%[[INIT]] : tensor<2x4x1x1xui8>) {input_scale = 1.250000e-01 : f32, input_zp = 128 : i64, output_scale = 2.500000e-01 : f32, output_zp = 100 : i64, reduce_mode = 1 : i64, reduced_axes = array<i64: 2, 3>} : tensor<2x4x1x1xui8>
+// CHECK-NEXT:    %[[R:.*]] = hip.reduce_mean(%[[CTX]]) ins(%[[X]], %[[AXES]] : tensor<2x4x8x8xui8>, tensor<2xi64>) outs(%[[INIT]] : tensor<2x4x1x1xui8>) {qdq_input_scale = 1.250000e-01 : f32, qdq_input_zp = 128 : i64, qdq_output_scale = 2.500000e-01 : f32, qdq_output_zp = 100 : i64, reduced_axes = array<i64: 2, 3>} : tensor<2x4x1x1xui8>
 // CHECK-NEXT:    return %[[R]] : tensor<2x4x1x1xui8>
 // CHECK-NEXT:  }
 func.func @qdq_reduce_mean(%ctx: !hip.context,
@@ -53,7 +55,7 @@ func.func @qdq_reduce_mean(%ctx: !hip.context,
 // CHECK-SAME:  (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<2x8x16xi16>) -> tensor<2x8xi16> {
 // CHECK-NEXT:    %[[AXES:.*]] = hip.constant {value = dense<-1> : tensor<1xi64>} : tensor<1xi64>
 // CHECK-NEXT:    %[[INIT:.*]] = tensor.empty() : tensor<2x8xi16>
-// CHECK-NEXT:    %[[R:.*]] = hip.qreduce(%[[CTX]]) ins(%[[X]], %[[AXES]] : tensor<2x8x16xi16>, tensor<1xi64>) outs(%[[INIT]] : tensor<2x8xi16>) {input_scale = 1.250000e-01 : f32, input_zp = 0 : i64, keepdims = 0 : i64, output_scale = 2.000000e+00 : f32, output_zp = -7 : i64, reduce_mode = 0 : i64} : tensor<2x8xi16>
+// CHECK-NEXT:    %[[R:.*]] = hip.reduce_sum(%[[CTX]]) ins(%[[X]], %[[AXES]] : tensor<2x8x16xi16>, tensor<1xi64>) outs(%[[INIT]] : tensor<2x8xi16>) {keepdims = 0 : i64, qdq_input_scale = 1.250000e-01 : f32, qdq_input_zp = 0 : i64, qdq_output_scale = 2.000000e+00 : f32, qdq_output_zp = -7 : i64} : tensor<2x8xi16>
 // CHECK-NEXT:    return %[[R]] : tensor<2x8xi16>
 // CHECK-NEXT:  }
 func.func @qdq_reduce_sum_i16(%ctx: !hip.context,
@@ -165,7 +167,7 @@ func.func @mean_two_storage_types_stays(%ctx: !hip.context,
 // CHECK-SAME:  (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<2x4x8x8xi8>) -> tensor<2x4x1x1xi8> {
 // CHECK-DAG:     %[[AXES:.*]] = hip.constant {value = dense<[2, 3]> : tensor<2xi64>} : tensor<2xi64>
 // CHECK-DAG:     %[[INIT:.*]] = tensor.empty() : tensor<2x4x1x1xi8>
-// CHECK:         %[[R:.*]] = hip.qreduce(%[[CTX]]) ins(%[[X]], %[[AXES]] : tensor<2x4x8x8xi8>, tensor<2xi64>) outs(%[[INIT]] : tensor<2x4x1x1xi8>) {input_scale = 1.250000e-01 : f32, input_zp = -3 : i64, output_scale = 2.500000e-01 : f32, output_zp = 5 : i64, reduce_mode = 1 : i64, reduced_axes = array<i64: 2, 3>} : tensor<2x4x1x1xi8>
+// CHECK:         %[[R:.*]] = hip.reduce_mean(%[[CTX]]) ins(%[[X]], %[[AXES]] : tensor<2x4x8x8xi8>, tensor<2xi64>) outs(%[[INIT]] : tensor<2x4x1x1xi8>) {qdq_input_scale = 1.250000e-01 : f32, qdq_input_zp = -3 : i64, qdq_output_scale = 2.500000e-01 : f32, qdq_output_zp = 5 : i64, reduced_axes = array<i64: 2, 3>} : tensor<2x4x1x1xi8>
 // CHECK-NEXT:    return %[[R]] : tensor<2x4x1x1xi8>
 // CHECK-NEXT:  }
 func.func @qdq_global_average_pool(%ctx: !hip.context,

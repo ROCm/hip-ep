@@ -3033,12 +3033,12 @@ int wrap_qlpnormalization(RuntimeState *state, const void *input, void *output,
   return 0;
 }
 
-int wrap_qreduce(RuntimeState *state, void *data, void *axes, void *output,
-                 int64_t data_num_elements, int64_t output_num_elements,
-                 int64_t axes_num_elements, int64_t data_type, int64_t keepdims,
-                 int64_t noop_with_empty_axes, int64_t inner_size,
-                 int64_t reduce_mode, float input_scale, int64_t input_zp,
-                 float output_scale, int64_t output_zp) {
+int wrap_reduce_qdq(RuntimeState *state, void *data, void *axes, void *output,
+                    int64_t data_num_elements, int64_t output_num_elements,
+                    int64_t axes_num_elements, int64_t data_type,
+                    int64_t keepdims, int64_t noop_with_empty_axes,
+                    int64_t inner_size, int64_t reduce_mode, float input_scale,
+                    int64_t input_zp, float output_scale, int64_t output_zp) {
   (void)data;
   (void)axes;
   (void)output;
@@ -3053,7 +3053,7 @@ int wrap_qreduce(RuntimeState *state, void *data, void *axes, void *output,
   if (!state)
     return -1;
   MOCK_PRINT(
-      "[MOCK] wrap_qreduce(data_num_elements=%lld, "
+      "[MOCK] wrap_reduce_qdq(data_num_elements=%lld, "
       "output_num_elements=%lld, data_type=%s(%lld), reduce_mode=%lld)\n",
       (long long)data_num_elements, (long long)output_num_elements,
       hipdnn_ep_datatype_name(data_type), (long long)data_type,

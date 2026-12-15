@@ -1325,7 +1325,7 @@ static void launch_qreduce(hipStream_t stream, const void *data, void *output,
                      multiplier, input_zp, output_zp, low, high);
 }
 
-extern "C" int hip_qreduce(void *stream, const void *data, void *output,
+extern "C" int hip_reduce_qdq(void *stream, const void *data, void *output,
                            int64_t num_input_elements,
                            int64_t num_output_elements, int64_t inner_size,
                            int hip_dtype, int mean, float input_scale,
@@ -1337,13 +1337,13 @@ extern "C" int hip_qreduce(void *stream, const void *data, void *output,
     inner_size = 1;
   if (num_input_elements % num_output_elements != 0) {
     fprintf(stderr,
-            "[custom_kernels] hip_qreduce: input(%lld) not divisible by "
+            "[custom_kernels] hip_reduce_qdq: input(%lld) not divisible by "
             "output(%lld)\n",
             (long long)num_input_elements, (long long)num_output_elements);
     return -1;
   }
   if (!(output_scale > 0.0f) || !(input_scale > 0.0f)) {
-    fprintf(stderr, "[custom_kernels] hip_qreduce: scales must be positive\n");
+    fprintf(stderr, "[custom_kernels] hip_reduce_qdq: scales must be positive\n");
     return -1;
   }
   int64_t reduce_size = num_input_elements / num_output_elements;
@@ -1380,7 +1380,7 @@ extern "C" int hip_qreduce(void *stream, const void *data, void *output,
     break;
   default:
     fprintf(stderr,
-            "[custom_kernels] hip_qreduce: unsupported dtype=%d "
+            "[custom_kernels] hip_reduce_qdq: unsupported dtype=%d "
             "(i8, ui8, i16, ui16)\n",
             hip_dtype);
     return -1;
@@ -1388,7 +1388,7 @@ extern "C" int hip_qreduce(void *stream, const void *data, void *output,
 
   hipError_t err = hipGetLastError();
   if (err != hipSuccess) {
-    fprintf(stderr, "[custom_kernels] hip_qreduce launch failed: %s\n",
+    fprintf(stderr, "[custom_kernels] hip_reduce_qdq launch failed: %s\n",
             hipGetErrorString(err));
   }
   return static_cast<int>(err);

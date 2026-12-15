@@ -239,32 +239,15 @@ struct ReduceOpLowering : public ConvertOpToLLVMPattern<OpTy> {
     SmallVector<Type, 16> paramTypes = {ptrType, ptrType, ptrType, ptrType,
                                         i64Type, i64Type, i64Type, i64Type,
                                         i64Type, i64Type, i64Type};
-    // hip.qreduce passes the reduction and the quantization parameters behind
-    // the arguments every reduction has.
-    SmallVector<Value, 5> quantArgs;
-    if constexpr (std::is_same_v<OpTy, QReduceOp>) {
-      auto storage = dyn_cast<IntegerType>(dataType.getElementType());
-      if (!storage || (storage.getWidth() != 8 && storage.getWidth() != 16) ||
-          outputType.getElementType() != dataType.getElementType())
-        return rewriter.notifyMatchFailure(
-            op, "qreduce: one 8- or 16-bit integer element type");
-      Type f32Type = rewriter.getF32Type();
-      auto createF32Const = [&](float value) -> Value {
-        return LLVM::ConstantOp::create(rewriter, loc, f32Type,
-                                        rewriter.getF32FloatAttr(value));
-      };
-      quantArgs = {createI64Const(op.getReduceMode()),
-                   createF32Const(op.getInputScale().convertToFloat()),
-                   createI64Const(op.getInputZp()),
-                   createF32Const(op.getOutputScale().convertToFloat()),
-                   createI64Const(op.getOutputZp())};
-      paramTypes.append({i64Type, f32Type, i64Type, f32Type, i64Type});
-    }
-
-    FailureOr<LLVM::LLVMFuncOp> funcOp =
-        LLVM::lookupOrCreateFn(rewriter, module, funcName, paramTypes, i32Type);
-    if (failed(funcOp))
-      return failure();
+    // A sum or a mean with quantized I/O goes to one entry for both, which
+    // takes the reduction (0 sum, 1 mean) and the four of appendQdqIoArgs
+    // behind the arguments every reduction has. The verifier holds the codes
+    // to one 8- or 16-bit type.
+    std::optional<QdqIo> qdqIo = getQdqIo(op.getOperation());
+    if (qdqIo && !std::is_same_v<OpTy, ReduceSumOp> &&
+        !std::is_same_v<OpTy, ReduceMeanOp>)
+      return rewriter.notifyMatchFailure(
+          op, "this reduction has no kernel with quantized I/O");
 
     SmallVector<Value, 16> args = {statePtr,        dataPtr,
                                    axesPtr,         outputPtr,
@@ -272,7 +255,18 @@ struct ReduceOpLowering : public ConvertOpToLLVMPattern<OpTy> {
                                    axesNumElements, dataTypeVal,
                                    keepdimsVal,     noopWithEmptyAxesVal,
                                    innerSizeVal};
-    args.append(quantArgs.begin(), quantArgs.end());
+    if (qdqIo) {
+      paramTypes.push_back(i64Type);
+      args.push_back(
+          createI64Const(std::is_same_v<OpTy, ReduceMeanOp> ? 1 : 0));
+      appendQdqIoArgs(*qdqIo, rewriter, loc, paramTypes, args);
+    }
+
+    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+        rewriter, module, qdqIo ? kWrapReduceQdq : funcName, paramTypes,
+        i32Type);
+    if (failed(funcOp))
+      return failure();
 
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
@@ -288,8 +282,6 @@ void populateReduceLoweringPatterns(const LLVMTypeConverter &converter,
                                                  "reduce_sum");
   patterns.insert<ReduceOpLowering<ReduceMeanOp>>(converter, kWrapReduceMean,
                                                   "reduce_mean");
-  patterns.insert<ReduceOpLowering<QReduceOp>>(converter, kWrapQReduce,
-                                               "qreduce");
   patterns.insert<ReduceOpLowering<ReduceL2Op>>(converter, kWrapReduceL2,
                                                 "reduce_l2");
   patterns.insert<ReduceOpLowering<ReduceMaxOp>>(converter, kWrapReduceMax,

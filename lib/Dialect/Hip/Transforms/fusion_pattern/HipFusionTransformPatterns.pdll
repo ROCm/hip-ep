@@ -62,8 +62,6 @@ Constraint HasMatchingHipQdqParams(dq: Op, q: Op);
 Constraint IsHipQdqIdentityRoundTrip(dq: Op, q: Op);
 Constraint CanRequantizeLayoutOp(layout: Op, resultType: Type);
 Rewrite CreateRequantizedLayoutOp(dq: Op, layout: Op, q: Op) -> Value;
-Constraint CanFuseHipQReduce(dq: Op, reduce: Op, q: Op);
-Rewrite CreateHipQReduce(dq: Op, reduce: Op, q: Op) -> Value;
 Constraint CanFoldScalarIntoDequantize(dq: Op, binop: Op, k: Value);
 Rewrite CreateDequantizeWithScalar(dq: Op, binop: Op, k: Value) -> Value;
 
@@ -76,6 +74,8 @@ Rewrite CreateHipQuantizeOf(q: Op, x: Value) -> Value;
 // op move into its kernel (the op's qdq_* attributes).
 Constraint CanFuseQdqIntoKernel(dq: Op, kernelOp: Op, q: Op);
 Rewrite CreateQdqKernelOp(dq: Op, kernelOp: Op, q: Op) -> Value;
+Constraint CanFuseQdqGlobalAveragePool(dq: Op, pool: Op, q: Op);
+Rewrite CreateQdqGlobalAverageMean(dq: Op, pool: Op, q: Op) -> Value;
 Constraint CanFuseTwoInputQdqIntoKernel(dqA: Op, dqB: Op, kernelOp: Op, q: Op);
 Rewrite CreateTwoInputQdqKernelOp(dqA: Op, dqB: Op, kernelOp: Op, q: Op)
     -> Value;
@@ -86,7 +86,6 @@ Rewrite CreateTwoInputQdqKernelOp(dqA: Op, dqB: Op, kernelOp: Op, q: Op)
 #include "QGemmFusion.pdll"
 #include "QConvFusion.pdll"
 #include "QSigmoidFusion.pdll"
-#include "QReduceFusion.pdll"
 #include "QLpNormalizationFusion.pdll"
 #include "QdqRoundTrip.pdll"
 #include "QdqKernelIo.pdll"

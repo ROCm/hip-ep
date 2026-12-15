@@ -938,12 +938,13 @@ func.func @qdq_reduce_min_i16(%ctx: !hip.context,
 // -----
 
 // A sum of codes is not a code of the input, so the sum does not run on the
-// quantized tensor as a max or a min does. The three ops become the quantized
-// reduce kernel instead, which sums the dequantized values (qreduce.mlir).
+// quantized tensor as a max or a min does. The sum takes the two as its
+// quantized I/O instead (qdq_reduce.mlir).
 // CHECK-LABEL: func.func @reduce_sum_stays
-// CHECK-NOT:     hip.reduce_sum
-// CHECK:         %[[Q:.*]] = hip.qreduce(%{{.*}}) ins(%{{.*}} : tensor<2x4x8x8xui8>, tensor<2xi64>)
-// CHECK-NOT:     hip.reduce_sum
+// CHECK-NOT:     hip.dequantize_linear
+// CHECK:         %[[Q:.*]] = hip.reduce_sum(%{{.*}}) ins(%{{.*}} : tensor<2x4x8x8xui8>, tensor<2xi64>)
+// CHECK-SAME:    qdq_input_scale
+// CHECK-NOT:     hip.quantize_linear
 // CHECK:         return %[[Q]]
 func.func @reduce_sum_stays(%ctx: !hip.context,
     %x: tensor<2x4x8x8xui8>) -> tensor<2x4x1x1xui8> {

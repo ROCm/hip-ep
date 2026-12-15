@@ -2034,7 +2034,7 @@ HIP_KERNEL_API int hip_reduce_mean(
  * Supported types: HIP_DTYPE_INT8, UINT8, INT16, UINT16. Others return -1.
  * Returns: 0 on success, non-zero on failure
  */
-HIP_KERNEL_API int hip_qreduce(
+HIP_KERNEL_API int hip_reduce_qdq(
     void* stream,
     const void* data,
     void* output,

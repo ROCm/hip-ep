@@ -3456,17 +3456,15 @@ void ReduceSumOp::getEffects(
 }
 
 //===----------------------------------------------------------------------===//
-// QReduceOp: quantized ins(data, axes), outs(output)
+// ReduceSumOp / ReduceMeanOp: the quantized I/O attributes
 //===----------------------------------------------------------------------===//
 
-MutableOperandRange QReduceOp::getDpsInitsMutable() {
-  return getOutputMutable();
+LogicalResult ReduceSumOp::verify() {
+  return verifyQdqIo(getOperation(), getData(), getOutput());
 }
 
-void QReduceOp::getEffects(
-    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
-        &effects) {
-  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+LogicalResult ReduceMeanOp::verify() {
+  return verifyQdqIo(getOperation(), getData(), getOutput());
 }
 
 //===----------------------------------------------------------------------===//

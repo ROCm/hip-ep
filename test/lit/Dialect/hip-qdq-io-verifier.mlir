@@ -76,3 +76,29 @@ func.func @pool_with_indices(%ctx: !hip.context, %x: memref<1x4x8x8xui8, 1>,
        qdq_output_scale = 3.906250e-03 : f32, qdq_output_zp = 0 : i64}
   return
 }
+
+// -----
+
+// The reductions take the same four attributes.
+func.func @reduce_mean_float_tensors(%ctx: !hip.context,
+    %x: memref<1x4x8x8xf32, 1>, %axes: memref<2xi64, 1>,
+    %out: memref<1x4x1x1xf32, 1>) {
+  // expected-error @+1 {{with qdq_* attributes reads and writes one 8- or 16-bit integer type}}
+  hip.reduce_mean(%ctx) ins(%x, %axes : memref<1x4x8x8xf32, 1>, memref<2xi64, 1>)
+      outs(%out : memref<1x4x1x1xf32, 1>)
+      {qdq_input_scale = 5.000000e-02 : f32, qdq_input_zp = 128 : i64,
+       qdq_output_scale = 3.906250e-03 : f32, qdq_output_zp = 0 : i64}
+  return
+}
+
+// -----
+
+func.func @reduce_sum_some_of_the_four(%ctx: !hip.context,
+    %x: memref<1x4x8x8xui8, 1>, %axes: memref<2xi64, 1>,
+    %out: memref<1x4x1x1xui8, 1>) {
+  // expected-error @+1 {{takes the four qdq_* attributes together or none of them}}
+  hip.reduce_sum(%ctx) ins(%x, %axes : memref<1x4x8x8xui8, 1>, memref<2xi64, 1>)
+      outs(%out : memref<1x4x1x1xui8, 1>)
+      {qdq_input_scale = 5.000000e-02 : f32, qdq_input_zp = 128 : i64}
+  return
+}
