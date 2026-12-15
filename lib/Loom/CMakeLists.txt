@@ -80,7 +80,7 @@ endforeach()
 # its recipes under <layer>/Recipes: formats (decoders, codebooks), targets
 # (processor resources) and operators (Ops/<Name>). They share one package
 # tree, recipes/, so their relative paths must not collide.
-set(_loom_recipe_roots Formats/Recipes)
+set(_loom_recipe_roots Formats/Recipes Targets/Recipes Ops/MatmulPacked/Recipes)
 foreach(_root IN LISTS _loom_recipe_roots)
   file(GLOB_RECURSE _loom_recipes CONFIGURE_DEPENDS
     RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/${_root}" ${_root}/*)
@@ -93,6 +93,10 @@ foreach(_root IN LISTS _loom_recipe_roots)
   endforeach()
 endforeach()
 
+# Hand-written preferences per processor (Ops/MatmulPacked/Tuning).
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set(HIP_EP_LOOM_SCHEDULE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Ops/MatmulPacked/Tuning" CACHE PATH
+    "Directory with one packed-matmul schedule table per processor")
 string(JSON _loom_target_count ERROR_VARIABLE _loom_targets_error
        LENGTH "${_loom_manifest}" targets)
 if(_loom_targets_error OR _loom_target_count EQUAL 0)
@@ -107,6 +111,22 @@ foreach(_index RANGE ${_loom_last_target})
 endforeach()
 # Tests that run Loom code objects on the GPU build them for these processors.
 set_property(GLOBAL PROPERTY HIP_LOOM_PROCESSORS "${HIP_LOOM_PROCESSORS}")
+foreach(_processor IN LISTS HIP_LOOM_PROCESSORS)
+  # Hand-written preferences: Ops/MatmulPacked/Tuning/<processor>.rules.loom when present,
+  # otherwise the neutral defaults. The packed compiler links
+  # recipes/targets/<processor>_rules.loom for every projection.
+  set(_rules "recipes/targets/${_processor}_rules.loom")
+  set(_source_rules "${HIP_EP_LOOM_SCHEDULE_DIR}/${_processor}.rules.loom")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${_source_rules}")
+  if(NOT EXISTS "${_source_rules}")
+    set(_source_rules
+      "${CMAKE_CURRENT_SOURCE_DIR}/Ops/MatmulPacked/Recipes/matmul/schedules/packed_preferences.loom")
+  endif()
+  configure_file("${_source_rules}" "${HIP_LOOM_PACKAGE_DIR}/${_rules}" COPYONLY)
+  list(APPEND _loom_inputs "${_rules}")
+
+endforeach()
 
 list(SORT _loom_inputs)
 set(_loom_identity "")

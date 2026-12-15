@@ -21,6 +21,12 @@ add_test(NAME Loom.Codebooks
   COMMAND "${Python3_EXECUTABLE}"
           "${PROJECT_SOURCE_DIR}/lib/Loom/Formats/extract_codebooks.py" --verify)
 
+# Kernels, schedules and tables never name a format; they query the decoder
+# capabilities in Formats/Recipes/quantization/ggml/capabilities.loom.
+add_test(NAME Loom.FormatBlindRecipes
+  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/format_blind_recipes.py"
+          "${PROJECT_SOURCE_DIR}")
+
 # The decoder block layouts in the C++ registry; built only with
 # HIP_EP_ENABLE_LOOM, so builds without the backend compile no Loom code.
 if(HIP_EP_ENABLE_LOOM)
@@ -38,6 +44,11 @@ endif()
 
 # The tests below need the Loom toolchain package.
 if(HIP_EP_ENABLE_LOOM)
+  # hip-loom-prepare on one small packed matmul from the packaged recipes.
+  add_test(NAME Loom.PrepareTool
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/loom_prepare_tool.py"
+            --package "${PROJECT_BINARY_DIR}/share/hip-ep/loom")
+
   # Host launch lowering of the boolean operations hip-loom-prepare exports.
   add_executable(test-loom-host-launch test_loom_host_launch.cpp)
   target_include_directories(test-loom-host-launch PRIVATE
