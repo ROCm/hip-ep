@@ -1,0 +1,1021 @@
+#
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# Licensed under the MIT License.
+#
+
+"""Numeric checks for fp16 3x3 convs run as fused Winograd F(2x2, 3x3) kernels.
+
+With HIPDNN_EP_ROCMLIR=1, on gfx1151 by default and on gfx12 with
+HIPDNN_EP_WINOGRAD=1 (HIPDNN_EP_WINOGRAD=0 turns it off), an fp16
+3x3 stride-1 pad-1 conv that the shape gate admits, with the LeakyRelu or ReLU
+that alone consumes it, runs as one hip.winograd_conv kernel compiled ahead of
+time. These cases cover each epilogue (bias + LeakyRelu, ReLU without a bias,
+bias alone), odd spatial sizes (partial 2x2 output tiles), a batch of two, an
+input channel count that is not a multiple of 16, and small images whose
+output has few tiles. The reference is the ORT CPU EP.
+
+The kernel reads a few bytes before and after its input (guard bytes), so its
+input must live in a runtime memory pool. A graph input reaches the conv
+through a pooled copy; the pooled cases feed the conv from a Relu or an Add
+instead, so the conv reads a buffer the pool planner placed, possibly at
+either end of a pool. Those cases also check the corner output tiles, the
+ones a lost edge load would corrupt, element by element, and that the conv
+was configured as exactly one Winograd conv. One case also returns the conv
+input as a graph output (a runtime-owned buffer, copied).
+
+Winograd accumulates in fp32 through WMMA but transforms the input in fp16,
+so the tolerance is that of an fp16 conv.
+
+The module runs unless Winograd is switched off. The compiler decides from
+the GPU whether a conv becomes a Winograd conv, so a case that requires one
+skips when the compiled IR has none and nothing says it must: that is a GPU
+without the kernels, or gfx12 without the opt-in. With HIPDNN_EP_WINOGRAD
+set on, or ROCK_ARCH naming gfx1151, a missing Winograd conv is a failure.
+"""
+
+import os
+import re
+
+import numpy as np
+import pytest
+from onnx import TensorProto, helper, numpy_helper
+
+from framework.comparator import compare_outputs
+from framework.onnx_utils import make_model_from_nodes
+
+# HIPDNN_EP_WINOGRAD as the compiler reads it (winogradRequested in
+# lib/Compiler/CompilerDriver.cpp): unset is on for gfx1151, the usual
+# negatives are off, anything else is on wherever the kernels exist.
+_WINOGRAD_ENV = os.environ.get("HIPDNN_EP_WINOGRAD", "").lower()
+_WINOGRAD_OFF = _WINOGRAD_ENV in ("0", "false", "off", "no")
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("HIPDNN_EP_ROCMLIR") != "1" or _WINOGRAD_OFF,
+    reason="Winograd convs run only with HIPDNN_EP_ROCMLIR=1 and without "
+    "HIPDNN_EP_WINOGRAD=0",
+)
+
+
+def _winograd_required():
+    """Whether a missing Winograd conv is a failure, not a GPU without the
+    kernels: the variable is set on, or ROCK_ARCH names gfx1151."""
+    arch = os.environ.get("ROCK_ARCH", "").split(":")[0]
+    return bool(_WINOGRAD_ENV) or arch == "gfx1151"
+
+
+def _make_model(n, in_c, out_c, h, w, bias, activation, seed=7):
+    """fp16 Conv 3x3, stride 1, pad 1, then the optional activation."""
+    x = helper.make_tensor_value_info("x", TensorProto.FLOAT16, [n, in_c, h, w])
+    y = helper.make_tensor_value_info("y", TensorProto.FLOAT16, [n, out_c, h, w])
+    rng = np.random.default_rng(seed)
+    scale = 1.0 / np.sqrt(9.0 * in_c)
+    inits = [
+        numpy_helper.from_array(
+            rng.uniform(-scale, scale, [out_c, in_c, 3, 3]).astype(np.float16), "w"
+        )
+    ]
+    conv_inputs = ["x", "w"]
+    if bias:
+        inits.append(
+            numpy_helper.from_array(
+                rng.uniform(-0.5, 0.5, [out_c]).astype(np.float16), "b"
+            )
+        )
+        conv_inputs.append("b")
+    conv_out = "y" if activation == "none" else "c"
+    nodes = [
+        helper.make_node(
+            "Conv",
+            conv_inputs,
+            [conv_out],
+            kernel_shape=[3, 3],
+            strides=[1, 1],
+            pads=[1, 1, 1, 1],
+            dilations=[1, 1],
+            group=1,
+        )
+    ]
+    if activation == "leaky_relu":
+        nodes.append(helper.make_node("LeakyRelu", ["c"], ["y"], alpha=0.2))
+    elif activation == "relu":
+        nodes.append(helper.make_node("Relu", ["c"], ["y"]))
+    return make_model_from_nodes(nodes, [x], [y], initializers=inits)
+
+
+class TestConvWinograd:
+    @pytest.mark.parametrize(
+        "n,in_c,out_c,h,w,bias,activation",
+        [
+            (1, 64, 64, 72, 84, True, "leaky_relu"),
+            (1, 32, 48, 33, 45, False, "relu"),
+            (1, 48, 48, 64, 64, True, "none"),
+            (2, 32, 32, 40, 24, True, "leaky_relu"),
+            (1, 24, 40, 17, 19, True, "leaky_relu"),
+            (1, 112, 112, 96, 112, True, "leaky_relu"),
+            # Few output tiles, where channel-split configurations compete.
+            (1, 456, 456, 12, 21, True, "leaky_relu"),
+            (1, 768, 128, 36, 36, True, "none"),
+        ],
+    )
+    def test_winograd_conv(self, model_runner, n, in_c, out_c, h, w, bias, activation):
+        model = _make_model(n, in_c, out_c, h, w, bias, activation)
+        rng = np.random.default_rng(123)
+        x = rng.uniform(-1.0, 1.0, [n, in_c, h, w]).astype(np.float16)
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
+
+
+def _make_pooled_model(n, in_c, out_c, h, w, pre, input_is_output=False, seed=11):
+    """x -> Relu or Add(const) -> fp16 Conv 3x3 + bias, so the conv input is a
+    pooled intermediate rather than a graph input. With input_is_output the
+    Relu result is also a graph output."""
+    x = helper.make_tensor_value_info("x", TensorProto.FLOAT16, [n, in_c, h, w])
+    y = helper.make_tensor_value_info("y", TensorProto.FLOAT16, [n, out_c, h, w])
+    rng = np.random.default_rng(seed)
+    scale = 1.0 / np.sqrt(9.0 * in_c)
+    inits = [
+        numpy_helper.from_array(
+            rng.uniform(-scale, scale, [out_c, in_c, 3, 3]).astype(np.float16), "w"
+        ),
+        numpy_helper.from_array(
+            rng.uniform(-0.5, 0.5, [out_c]).astype(np.float16), "b"
+        ),
+    ]
+    if pre == "relu":
+        nodes = [helper.make_node("Relu", ["x"], ["p"])]
+    else:
+        inits.append(
+            numpy_helper.from_array(
+                rng.uniform(-0.5, 0.5, [1, in_c, 1, 1]).astype(np.float16), "a"
+            )
+        )
+        nodes = [helper.make_node("Add", ["x", "a"], ["p"])]
+    nodes.append(
+        helper.make_node(
+            "Conv",
+            ["p", "w", "b"],
+            ["y"],
+            kernel_shape=[3, 3],
+            strides=[1, 1],
+            pads=[1, 1, 1, 1],
+            dilations=[1, 1],
+            group=1,
+        )
+    )
+    outputs = [y]
+    if input_is_output:
+        outputs.append(
+            helper.make_tensor_value_info("p", TensorProto.FLOAT16, [n, in_c, h, w])
+        )
+    return make_model_from_nodes(nodes, [x], outputs, initializers=inits)
+
+
+# The compiled IR (HIPDNN_EP_IR_DUMP_PATH) shows each conv that runs as a
+# Winograd kernel as one hip.winograd_conv with its configuration attributes
+# (assignWinogradConfigs, lib/Compiler/WinogradKernel.cpp). Without this check
+# a conv the gate rejected would run as an ordinary rocMLIR conv and the
+# guard-byte cases would pass without exercising the guard path. The IR dump
+# is a file the EP writes, unlike its stderr log, which pytest's capture does
+# not see on Windows (the EP's static C runtime keeps its own stderr handle).
+_WINOGRAD_OP = re.compile(r"hip\.winograd_conv\(.*?\{([^}]*)\}")
+_RESIDUAL_OP = re.compile(r"hip\.winograd_conv\([^\n]*\bresidual\(")
+_WINOGRAD_ATTRS = [
+    ("nw", "waves", "0"),
+    ("fe", "fold_at_end", "false"),
+    ("ft", "full_transform", "false"),
+]
+
+
+def _winograd_config(attrs):
+    """The configuration of one hip.winograd_conv, from its attribute dict
+    (default-valued attributes are not printed), as "nw=.. fe=.. ft=..".
+    """
+    values = {}
+    for item in attrs.split(","):
+        name, _, value = item.partition("=")
+        values[name.strip()] = value.split(":")[0].strip()
+    parts = []
+    for short, name, default in _WINOGRAD_ATTRS:
+        value = values.get(name, default)
+        if value in ("true", "false"):
+            value = "1" if value == "true" else "0"
+        parts.append(f"{short}={value}")
+    return " ".join(parts)
+
+
+def _run_expecting_one_winograd(
+    model_runner, monkeypatch, tmp_path, model, x, attrs=None, reference="cache"
+):
+    """Run the sample with the compiled IR dumped, assert that exactly one
+    conv was configured as a Winograd kernel and return its config. With
+    `attrs` (a dict), also fill it with that op's raw attributes."""
+    dump_dir = tmp_path / "ir"
+    dump_dir.mkdir(exist_ok=True)
+    for old in dump_dir.glob("*.mlir"):
+        old.unlink()
+    monkeypatch.setenv("HIPDNN_EP_IR_DUMP_PATH", str(dump_dir / "ir.mlir"))
+    monkeypatch.setenv("HIPDNN_EP_IR_DUMP_AFTER_ONLY", "1")
+    inputs = x if isinstance(x, list) else [x]
+    actual, expected = model_runner.run_sample(model, inputs, reference=reference)
+    dumps = sorted(dump_dir.glob("*.mlir"))
+    assert dumps, "HIPDNN_EP_IR_DUMP_PATH produced no IR"
+    ir = dumps[0].read_text(encoding="utf-8", errors="replace")
+    # The dump repeats the module after each pass that changed it; count the
+    # ops in the last one that still has them.
+    sections = [s for s in ir.split("// IR Dump After") if "hip.winograd_conv(" in s]
+    ir = sections[-1] if sections else ir
+    configured = _WINOGRAD_OP.findall(ir)
+    if not configured and not _winograd_required():
+        pytest.skip(
+            "no Winograd conv in the compiled IR: Winograd is on by default "
+            "on gfx1151 only (HIPDNN_EP_WINOGRAD=1 requires it)"
+        )
+    assert len(configured) == 1, (
+        f"expected one Winograd conv, the compiled IR has {len(configured)}"
+    )
+    if attrs is not None:
+        attrs["_residual"] = len(_RESIDUAL_OP.findall(ir))
+        for item in configured[0].split(","):
+            name, _, value = item.partition("=")
+            attrs[name.strip()] = value.split(":")[0].strip()
+    return actual, expected, _winograd_config(configured[0])
+
+
+def _check_corner_tiles(actual, expected, n, h, w, atol=2e-2):
+    """Per-element check of the top-left 2x2 tile of image 0 and the
+    bottom-right tiles of image n-1: the outputs whose input rows start
+    before or end after the input tensor."""
+    a = np.asarray(actual, dtype=np.float32)
+    e = np.asarray(expected, dtype=np.float32)
+    corners = [
+        (a[0, :, 0:2, 0:2], e[0, :, 0:2, 0:2]),
+        (
+            a[n - 1, :, max(h - 4, 0) :, max(w - 2, 0) :],
+            e[n - 1, :, max(h - 4, 0) :, max(w - 2, 0) :],
+        ),
+    ]
+    for got, want in corners:
+        err = float(np.max(np.abs(got - want)))
+        assert err <= atol, f"corner tile max abs error {err} > {atol}"
+
+
+# A covering set rather than the full product:
+# every batch size (the bad tiles are image 0's top-left and image n-1's
+# bottom-right), odd/even/mixed and tiny spatial sizes (odd widths overrun the
+# end by two elements, even widths by one), channel counts that are a multiple
+# of 16, not one (partial last block), and large, and both producers.
+_POOLED_CASES = [
+    (1, 16, 16, 16, "relu"),
+    (1, 24, 17, 19, "add"),
+    (1, 112, 33, 45, "relu"),
+    (2, 16, 12, 21, "add"),
+    (2, 24, 2, 2, "relu"),
+    (2, 112, 16, 16, "add"),
+    (3, 16, 3, 3, "add"),
+    (3, 24, 33, 45, "relu"),
+    (3, 112, 17, 19, "add"),
+    (3, 24, 12, 21, "relu"),
+]
+
+
+class TestConvWinogradPooledInput:
+    @pytest.mark.parametrize("n,in_c,h,w,pre", _POOLED_CASES)
+    def test_pooled_input(
+        self, model_runner, monkeypatch, tmp_path, n, in_c, h, w, pre
+    ):
+        out_c = 32
+        model = _make_pooled_model(n, in_c, out_c, h, w, pre)
+        rng = np.random.default_rng(321)
+        x = rng.uniform(-1.0, 1.0, [n, in_c, h, w]).astype(np.float16)
+        actual, expected, _ = _run_expecting_one_winograd(
+            model_runner, monkeypatch, tmp_path, model, x
+        )
+        compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
+        _check_corner_tiles(actual[0], expected[0], n, h, w)
+
+    @pytest.mark.parametrize("n,in_c,h,w", [(1, 24, 17, 19), (2, 16, 16, 16)])
+    def test_input_is_graph_output(
+        self, model_runner, monkeypatch, tmp_path, n, in_c, h, w
+    ):
+        out_c = 32
+        model = _make_pooled_model(n, in_c, out_c, h, w, "relu", input_is_output=True)
+        rng = np.random.default_rng(654)
+        x = rng.uniform(-1.0, 1.0, [n, in_c, h, w]).astype(np.float16)
+        actual, expected, _ = _run_expecting_one_winograd(
+            model_runner, monkeypatch, tmp_path, model, x
+        )
+        compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
+        _check_corner_tiles(actual[0], expected[0], n, h, w)
+
+
+# No switch forces an instance: the shape picks it, and each case asserts the
+# pick from the compiled IR. The rule (pickWinogradInstance,
+# lib/Compiler/WinogradKernel.cpp) runs 4,1,0 (waves, fold_at_end,
+# full_transform) below N * C * K = 1.5M and 8,1,0 from there on; the gate
+# keeps C * K under 700000, so the 8-wave shapes have a batch. A residual conv
+# runs 8,1,0 only for C a multiple of 16, else 4,1,0. At run time a shape in
+# the class (bias, even H and W, K a multiple of 8) takes the shape-class
+# instance of its configuration (with the C16 flag for C a multiple of 16; the
+# only one 8,1,0 has), any other shape the general one.
+def _assert_waves(config, waves):
+    assert config == f"nw={waves} fe=1 ft=0", config
+
+
+class TestConvWinogradInstances:
+    # Odd sizes and C, K that are not multiples of 16 reach every edge path of
+    # each instance; the pooled input also exercises the guard bytes.
+    @pytest.mark.parametrize(
+        "waves,n,in_c,out_c,h,w,pre",
+        [
+            (4, 1, 24, 40, 17, 19, "relu"),
+            (4, 2, 64, 96, 20, 22, "add"),
+            (8, 13, 120, 1000, 17, 19, "relu"),
+            (8, 16, 200, 472, 20, 22, "add"),
+        ],
+    )
+    def test_instance(
+        self, model_runner, monkeypatch, tmp_path, waves, n, in_c, out_c, h, w, pre
+    ):
+        model = _make_pooled_model(n, in_c, out_c, h, w, pre)
+        rng = np.random.default_rng(987)
+        x = rng.uniform(-1.0, 1.0, [n, in_c, h, w]).astype(np.float16)
+        actual, expected, used = _run_expecting_one_winograd(
+            model_runner, monkeypatch, tmp_path, model, x
+        )
+        _assert_waves(used, waves)
+        compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
+        _check_corner_tiles(actual[0], expected[0], n, h, w)
+
+
+def _make_exact_model(c, k, h, w, activation, seed=17):
+    """A 3x3 conv whose Winograd arithmetic is exact: integer inputs (passed
+    in by the caller) and dyadic weights keep every fp16 transform and every
+    fp32 product and sum exact, so the kernel's accumulator equals the true
+    sum. The centre tap of channel 0 is 64 and the bias -256: outputs are
+    small values next to an accumulator in [64, 512], where fp16 cannot hold
+    the 1/8 steps the other taps add. Adding the bias in fp16 after rounding
+    the accumulator loses them; adding it to the fp32 accumulator does not."""
+    rng = np.random.default_rng(seed)
+    wt = (0.125 * rng.integers(-1, 2, (k, c, 3, 3))).astype(np.float16)
+    wt[:, 0, 1, 1] = 64.0
+    nodes = [
+        helper.make_node(
+            "Conv",
+            ["x", "w", "b"],
+            ["c" if activation != "none" else "y"],
+            kernel_shape=[3, 3],
+            strides=[1, 1],
+            pads=[1, 1, 1, 1],
+        )
+    ]
+    if activation == "leaky_relu":
+        nodes.append(helper.make_node("LeakyRelu", ["c"], ["y"], alpha=0.1))
+    return make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, c, h, w])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1, k, h, w])],
+        initializers=[
+            numpy_helper.from_array(wt, "w"),
+            numpy_helper.from_array(np.full((k,), -256.0, np.float16), "b"),
+        ],
+    )
+
+
+class TestConvWinogradRounding:
+    """The fused epilogue adds the bias to the fp32 accumulator and scales
+    LeakyRelu by its fp32 alpha, rounding once, as the CPU EP does."""
+
+    @pytest.mark.parametrize("activation", ["none", "leaky_relu"])
+    def test_epilogue_rounds_once(
+        self, model_runner, monkeypatch, tmp_path, activation
+    ):
+        c, k, h, w = 16, 32, 20, 24
+        model = _make_exact_model(c, k, h, w, activation)
+        x = np.random.default_rng(5).integers(1, 9, (1, c, h, w)).astype(np.float16)
+        actual, expected, _ = _run_expecting_one_winograd(
+            model_runner, monkeypatch, tmp_path, model, x
+        )
+        # Exact up to the final rounding. Rounding the accumulator first is
+        # off by 1/8 on about half the outputs; alpha rounded to fp16 moves
+        # about a third of the negative ones by an ulp.
+        compare_outputs(actual, expected, atol=1e-3, rtol=1e-3, cos_threshold=0.999)
+        mismatch = float(np.mean(actual[0].astype(np.float16) != expected[0]))
+        assert mismatch < 0.01, f"{mismatch:.3f} of the outputs differ from the CPU EP"
+
+
+def _make_class_model(c, k, h, w, activation, seed=13, n=1, bias_fill=None):
+    """Relu -> fp16 Conv 3x3 + bias (+ activation): a pooled input and a shape
+    in the class of the shape-class instances when K is a multiple of 8 and
+    H, W even. `bias_fill` ({channel: value}) overrides bias entries."""
+    rng = np.random.default_rng(seed)
+    scale = 1.0 / np.sqrt(9.0 * c)
+    bias = rng.uniform(-0.5, 0.5, [k]).astype(np.float16)
+    for channel, value in (bias_fill or {}).items():
+        bias[channel] = value
+    nodes = [
+        helper.make_node("Relu", ["x"], ["r"]),
+        helper.make_node(
+            "Conv",
+            ["r", "w", "b"],
+            ["c" if activation != "none" else "y"],
+            kernel_shape=[3, 3],
+            strides=[1, 1],
+            pads=[1, 1, 1, 1],
+        ),
+    ]
+    if activation == "leaky_relu":
+        nodes.append(helper.make_node("LeakyRelu", ["c"], ["y"], alpha=0.1))
+    elif activation == "relu":
+        nodes.append(helper.make_node("Relu", ["c"], ["y"]))
+    return make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [n, c, h, w])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [n, k, h, w])],
+        initializers=[
+            numpy_helper.from_array(
+                rng.uniform(-scale, scale, [k, c, 3, 3]).astype(np.float16), "w"
+            ),
+            numpy_helper.from_array(bias, "b"),
+        ],
+    )
+
+
+def _run_class(model_runner, monkeypatch, tmp_path, waves, model, x):
+    """Run `model`, whose conv is in the shape class, and check it against the
+    CPU EP; the op must allow the shape-class instance of `waves`."""
+    n, _, h, w = x.shape
+    attrs = {}
+    actual, expected, used = _run_expecting_one_winograd(
+        model_runner, monkeypatch, tmp_path, model, x, attrs
+    )
+    _assert_waves(used, waves)
+    assert attrs.get("shape_class") == "true", attrs
+    compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
+    _check_corner_tiles(actual[0], expected[0], n, h, w)
+
+
+class TestConvWinogradShapeClass:
+    """A conv in the shape class (bias, even H and W, K a multiple of 8)
+    runs the shape-class instance of its configuration: with the C16 flag for
+    C a multiple of 16, without it for another C (4,1,0; 8,1,0 then runs its
+    general instance)."""
+
+    @pytest.mark.parametrize("activation", ["none", "relu", "leaky_relu"])
+    @pytest.mark.parametrize(
+        "waves,n,c,k,h,w",
+        [
+            (4, 1, 32, 48, 20, 24),
+            (4, 1, 24, 48, 20, 24),
+            (8, 16, 2000, 48, 8, 10),
+            (8, 32, 1000, 48, 8, 10),
+        ],
+    )
+    def test_class_instance(
+        self, model_runner, monkeypatch, tmp_path, activation, waves, n, c, k, h, w
+    ):
+        model = _make_class_model(c, k, h, w, activation, n=n)
+        x = np.random.default_rng(97).uniform(-1.0, 1.0, [n, c, h, w])
+        _run_class(
+            model_runner, monkeypatch, tmp_path, waves, model, x.astype(np.float16)
+        )
+
+    # A batch (tile groups that span images), K = 16 (a single K block) and
+    # K % 16 == 8 (a half last K block), with C a multiple of 16 and not.
+    @pytest.mark.parametrize(
+        "waves,n,c,k,h,w",
+        [
+            (4, 2, 32, 48, 18, 22),
+            (4, 2, 24, 32, 18, 22),
+            (4, 1, 32, 16, 18, 22),
+            (4, 3, 24, 16, 18, 22),
+            (4, 1, 32, 24, 18, 22),
+            (4, 2, 24, 40, 18, 22),
+            (8, 47, 2000, 16, 8, 10),
+            (8, 32, 2000, 24, 8, 10),
+        ],
+    )
+    def test_class_instance_batch_and_k16(
+        self, model_runner, monkeypatch, tmp_path, waves, n, c, k, h, w
+    ):
+        model = _make_class_model(c, k, h, w, "leaky_relu", n=n)
+        x = np.random.default_rng(131).uniform(-1.0, 1.0, [n, c, h, w])
+        _run_class(
+            model_runner, monkeypatch, tmp_path, waves, model, x.astype(np.float16)
+        )
+
+
+class TestConvWinogradNonFinite:
+    """The epilogue's activation is IEEE maxNum(s, s * alpha): ReLU of +inf
+    (here an infinite bias) is +inf, as ONNX, and a NaN stays NaN, in the
+    shape-class instances (even H) and the general ones (odd H). (ReLU of
+    -inf gives -inf where ONNX gives 0; not checked.)"""
+
+    @pytest.mark.parametrize("waves,n,c", [(4, 1, 32), (8, 47, 2000)])
+    @pytest.mark.parametrize("h", [8, 9])
+    def test_relu_of_inf_and_nan(
+        self, model_runner, monkeypatch, tmp_path, waves, n, c, h
+    ):
+        k, w = 16, 10
+        model = _make_class_model(
+            c, k, h, w, "relu", n=n, bias_fill={3: np.inf, 5: np.nan}
+        )
+        x = np.random.default_rng(71).uniform(-1.0, 1.0, [n, c, h, w])
+        actual, expected, used = _run_expecting_one_winograd(
+            model_runner, monkeypatch, tmp_path, model, x.astype(np.float16)
+        )
+        _assert_waves(used, waves)
+        got = np.asarray(actual[0]).astype(np.float32)
+        ref = np.asarray(expected[0]).astype(np.float32)
+        assert np.all(np.isposinf(ref[:, 3])) and np.all(np.isposinf(got[:, 3]))
+        assert np.all(np.isnan(ref[:, 5])) and np.all(np.isnan(got[:, 5]))
+        rest = [i for i in range(k) if i not in (3, 5)]
+        np.testing.assert_allclose(got[:, rest], ref[:, rest], atol=2e-2, rtol=2e-2)
+
+
+class TestConvWinogradGridZ:
+    """Tile groups past the grid's y limit (65535) continue in z. A
+    4096 x 4104 image has 2048 * 2052 tiles, 65664 groups of 64 (4 waves): two
+    z slices, the second with surplus work groups that have no tiles."""
+
+    def test_grid_z_continuation(self, model_runner, monkeypatch, tmp_path):
+        n, c, k, h, w = 1, 8, 8, 4096, 4104
+        model = _make_class_model(c, k, h, w, "leaky_relu", n=n)
+        x = np.random.default_rng(211).uniform(-1.0, 1.0, [n, c, h, w])
+        # The CPU reference is not cached: the tensors are 270 MB each.
+        actual, expected, used = _run_expecting_one_winograd(
+            model_runner,
+            monkeypatch,
+            tmp_path,
+            model,
+            x.astype(np.float16),
+            reference="cpu",
+        )
+        _assert_waves(used, 4)
+        compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
+        _check_corner_tiles(actual[0], expected[0], n, h, w)
+
+
+# The residual tails that hip-winograd-conv takes into the op, as
+# (activation before the add, scale, activation after the add).
+_RESIDUAL_TAILS = {
+    "add": (None, None, None),
+    "relu_add": ("relu", None, None),
+    "add_leaky": (None, None, "leaky_relu"),
+    "rrdb": ("leaky_relu", 0.2, None),
+    "relu_add_relu": ("relu", None, "relu"),
+    "leaky_scale_add_leaky": ("leaky_relu", 0.5, "leaky_relu"),
+}
+
+
+def _act_node(kind, src, dst):
+    if kind == "relu":
+        return helper.make_node("Relu", [src], [dst])
+    return helper.make_node("LeakyRelu", [src], [dst], alpha=0.1)
+
+
+def _make_residual_model(n, c, k, h, w, tail, with_residual=True, seed=29):
+    """Relu -> fp16 Conv 3x3 + bias, then the tail: [act] -> [Mul scale] ->
+    Add(r) -> [act], r a second input [n, k, h, w]. With_residual False stops
+    after the first activation (the conv output y1 the add would read)."""
+    pre, scale, post = _RESIDUAL_TAILS[tail]
+    rng = np.random.default_rng(seed)
+    wscale = 1.0 / np.sqrt(9.0 * c)
+    inits = [
+        numpy_helper.from_array(
+            rng.uniform(-wscale, wscale, [k, c, 3, 3]).astype(np.float16), "w"
+        ),
+        numpy_helper.from_array(rng.uniform(-0.5, 0.5, [k]).astype(np.float16), "b"),
+    ]
+    nodes = [
+        helper.make_node("Relu", ["x"], ["xr"]),
+        helper.make_node(
+            "Conv", ["xr", "w", "b"], ["c"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]
+        ),
+    ]
+    v = "c"
+    if pre:
+        nodes.append(_act_node(pre, v, "a1"))
+        v = "a1"
+    inputs = [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [n, c, h, w])]
+    if with_residual:
+        if scale is not None:
+            inits.append(numpy_helper.from_array(np.array([scale], np.float16), "s"))
+            nodes.append(helper.make_node("Mul", [v, "s"], ["m"]))
+            v = "m"
+        nodes.append(helper.make_node("Add", [v, "r"], ["s1"]))
+        v = "s1"
+        if post:
+            nodes.append(_act_node(post, v, "a2"))
+            v = "a2"
+        inputs.append(
+            helper.make_tensor_value_info("r", TensorProto.FLOAT16, [n, k, h, w])
+        )
+    nodes.append(helper.make_node("Identity", [v], ["y"]))
+    return make_model_from_nodes(
+        nodes,
+        inputs,
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [n, k, h, w])],
+        initializers=inits,
+    )
+
+
+def _ulp16(values):
+    """The fp16 spacing at |values| (float64)."""
+    return np.spacing(np.abs(values).astype(np.float16)).astype(np.float64)
+
+
+class TestConvWinogradResidual:
+    """conv + bias -> [act] -> [* scale] -> + r -> [act] runs as one residual
+    instance: r = 0 without a scale or activations matches the unfused ops
+    exactly, any r stays within the rounding of the unfused intermediate, and
+    the result matches the CPU EP."""
+
+    @pytest.mark.parametrize(
+        "waves,n,c,k,h,w", [(4, 2, 32, 48, 20, 24), (8, 16, 2000, 48, 8, 10)]
+    )
+    @pytest.mark.parametrize("tail", sorted(_RESIDUAL_TAILS))
+    def test_residual_instance(
+        self, model_runner, monkeypatch, tmp_path, tail, waves, n, c, k, h, w
+    ):
+        self._check_residual(
+            model_runner, monkeypatch, tmp_path, waves, tail, n, c, k, h, w
+        )
+
+    @pytest.mark.parametrize("n,c,k,h,w", [(1, 40, 32, 12, 14), (47, 1000, 32, 8, 10)])
+    @pytest.mark.parametrize("tail", ["add", "add_leaky", "rrdb"])
+    def test_residual_c_not_16(
+        self, model_runner, monkeypatch, tmp_path, tail, n, c, k, h, w
+    ):
+        """C % 16 == 8 (like 216) runs the 4,1,0 residual instance without
+        the C16 flag, also when the rule picks 8,1,0 (the second shape)."""
+        self._check_residual(
+            model_runner, monkeypatch, tmp_path, 4, tail, n, c, k, h, w
+        )
+
+    @pytest.mark.parametrize("tail", ["add_leaky", "rrdb"])
+    def test_residual_odd_c(self, model_runner, monkeypatch, tmp_path, tail):
+        """An odd C (a concat-fed conv) also fuses the residual add."""
+        self._check_residual(
+            model_runner, monkeypatch, tmp_path, 4, tail, 1, 49, 32, 12, 14
+        )
+
+    @pytest.mark.parametrize("tail", ["add", "add_leaky", "rrdb"])
+    @pytest.mark.parametrize(
+        "waves,n,c,k,h,w",
+        [(4, 1, 32, 24, 12, 14), (4, 1, 40, 40, 12, 14), (8, 32, 2000, 24, 8, 10)],
+    )
+    def test_residual_k_not_16(
+        self, model_runner, monkeypatch, tmp_path, tail, waves, n, c, k, h, w
+    ):
+        """K % 16 == 8 (like 216): the last K block is half, and the residual
+        add still fuses."""
+        self._check_residual(
+            model_runner, monkeypatch, tmp_path, waves, tail, n, c, k, h, w
+        )
+
+    def _check_residual(
+        self, model_runner, monkeypatch, tmp_path, waves, tail, n, c, k, h, w
+    ):
+        rng = np.random.default_rng(101)
+        x = rng.uniform(-1.0, 1.0, [n, c, h, w]).astype(np.float16)
+        r = rng.uniform(-1.0, 1.0, [n, k, h, w]).astype(np.float16)
+        model = _make_residual_model(n, c, k, h, w, tail)
+        attrs = {}
+        fused, expected, config = _run_expecting_one_winograd(
+            model_runner, monkeypatch, tmp_path, model, [x, r], attrs
+        )
+        _assert_waves(config, waves)
+        assert attrs["_residual"] == 1, "the residual add was not fused"
+        compare_outputs(fused, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
+
+        # Against the unfused conv output y1 (the same instance's arithmetic,
+        # rounded to half), finished in float64.
+        pre, scale, post = _RESIDUAL_TAILS[tail]
+        y1_model = _make_residual_model(n, c, k, h, w, tail, with_residual=False)
+        y1, _, y1_config = _run_expecting_one_winograd(
+            model_runner, monkeypatch, tmp_path, y1_model, [x]
+        )
+        if y1_config != config:
+            # The rule's 8,1,0 has no residual instance for this C: the fused
+            # op ran 4,1,0 and y1 8,1,0, so y1 is not its intermediate.
+            return
+        y1 = np.asarray(y1[0]).astype(np.float64)
+        s = float(np.float16(scale)) if scale is not None else 1.0
+        ref = y1 * s + r.astype(np.float64)
+        slope = 1.0
+        if post == "relu":
+            ref = np.maximum(ref, 0.0)
+        elif post == "leaky_relu":
+            slope = float(np.float32(0.1))
+            ref = np.maximum(ref, ref * slope)
+        bound = 0.5 * _ulp16(y1) * abs(s) + 0.5 * _ulp16(ref) + 1e-6
+        err = np.abs(np.asarray(fused[0]).astype(np.float64) - ref)
+        worst = np.unravel_index(np.argmax(err - bound), err.shape)
+        assert np.all(err <= bound), (
+            f"fused output off by {err[worst]} at {worst} (bound {bound[worst]})"
+        )
+
+    @pytest.mark.parametrize("waves,n,c", [(4, 1, 16), (8, 47, 2000), (4, 1, 40)])
+    def test_zero_residual_matches_unfused(
+        self, model_runner, monkeypatch, tmp_path, waves, n, c
+    ):
+        """conv + bias + 0 fused equals the unfused conv + bias (== ignores
+        the sign of zero, which the add of +0 changes)."""
+        k, h, w = 16, 8, 10
+        rng = np.random.default_rng(103)
+        x = rng.uniform(-1.0, 1.0, [n, c, h, w]).astype(np.float16)
+        r = np.zeros([n, k, h, w], np.float16)
+        attrs = {}
+        fused, _, config = _run_expecting_one_winograd(
+            model_runner,
+            monkeypatch,
+            tmp_path,
+            _make_residual_model(n, c, k, h, w, "add"),
+            [x, r],
+            attrs,
+        )
+        _assert_waves(config, waves)
+        assert attrs["_residual"] == 1
+        plain, _, config = _run_expecting_one_winograd(
+            model_runner,
+            monkeypatch,
+            tmp_path,
+            _make_residual_model(n, c, k, h, w, "add", with_residual=False),
+            [x],
+        )
+        _assert_waves(config, waves)
+        assert np.array_equal(
+            np.asarray(fused[0]).astype(np.float32),
+            np.asarray(plain[0]).astype(np.float32),
+        ), "conv + bias + 0 differs from conv + bias"
+
+
+def _conv_exact(x, wts):
+    """3x3 stride-1 pad-1 conv in float64 (exact for small integers)."""
+    n, _, h, w = x.shape
+    xp = np.pad(x.astype(np.float64), ((0, 0), (0, 0), (1, 1), (1, 1)))
+    out = np.zeros((n, wts.shape[0], h, w))
+    for i in range(3):
+        for j in range(3):
+            out += np.einsum(
+                "nchw,kc->nkhw",
+                xp[:, :, i : i + h, j : j + w],
+                wts[:, :, i, j].astype(np.float64),
+            )
+    return out
+
+
+def _apply_tail(conv, bias, tail, r, round_each):
+    """conv + bias, then the tail's steps on float64; round_each rounds to
+    fp16 after the conv and every op (the unfused graph), else nothing is
+    rounded (the fused epilogue rounds this once)."""
+    f16 = (
+        (lambda v: v.astype(np.float16).astype(np.float64))
+        if round_each
+        else (lambda v: v)
+    )
+    s = f16(f16(conv) + bias[None, :, None, None])
+    for step in tail:
+        if step[0] == "leaky":
+            s = f16(np.where(s >= 0, s, s * step[1]))
+        elif step[0] == "relu":
+            s = f16(np.maximum(s, 0.0))
+        elif step[0] == "mul":
+            s = f16(s * step[1])
+        else:
+            s = f16(s + r)
+    return s
+
+
+def _make_tail_model(n, c, k, h, w, wts, bias, tail):
+    """Conv 3x3 + bias, then the tail (leaky / relu / mul / add of the input
+    r [n, k, h, w], r as the add's left operand for add_lhs)."""
+    inits = [numpy_helper.from_array(wts, "w"), numpy_helper.from_array(bias, "b")]
+    nodes = [
+        helper.make_node(
+            "Conv", ["x", "w", "b"], ["t0"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]
+        )
+    ]
+    inputs = [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [n, c, h, w])]
+    for i, step in enumerate(tail):
+        src, dst = f"t{i}", f"t{i + 1}"
+        if step[0] == "leaky":
+            nodes.append(helper.make_node("LeakyRelu", [src], [dst], alpha=step[1]))
+        elif step[0] == "relu":
+            nodes.append(helper.make_node("Relu", [src], [dst]))
+        elif step[0] == "mul":
+            inits.append(
+                numpy_helper.from_array(np.array([step[1]], np.float16), f"s{i}")
+            )
+            nodes.append(helper.make_node("Mul", [src, f"s{i}"], [dst]))
+        else:
+            ops = [src, "r"] if step[0] == "add" else ["r", src]
+            nodes.append(helper.make_node("Add", ops, [dst]))
+    if any(step[0].startswith("add") for step in tail):
+        inputs.append(
+            helper.make_tensor_value_info("r", TensorProto.FLOAT16, [n, k, h, w])
+        )
+    nodes.append(helper.make_node("Identity", [f"t{len(tail)}"], ["y"]))
+    return make_model_from_nodes(
+        nodes,
+        inputs,
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [n, k, h, w])],
+        initializers=inits,
+    )
+
+
+class TestConvWinogradExactEpilogue:
+    """With integer data the conv is exact up to the fp32 accumulation (the
+    kernel's error stays below 1e-3 here), and the fp32 epilogue with dyadic
+    slopes and scales adds nothing, so each output must be the exact result
+    rounded to fp16 once: within [f16(v - eps), f16(v + eps)] of the exact v.
+    Rounding after each op (the unfused graph) is off by a whole fp16 step on
+    large values, and the case must tell the two apart."""
+
+    @pytest.mark.parametrize(
+        "tail",
+        [
+            [("leaky", 0.25)],
+            [("add",), ("leaky", 0.5)],
+            [("relu",), ("add_lhs",)],
+            [("leaky", 0.5), ("mul", 0.5), ("add",), ("relu",)],
+        ],
+        ids=["leaky", "add_leaky", "relu_add_lhs", "all"],
+    )
+    @pytest.mark.parametrize(
+        "waves,n,c,k,h,w",
+        [(4, 1, 32, 32, 20, 22), (4, 1, 24, 32, 20, 22), (8, 163, 96, 96, 8, 10)],
+    )
+    def test_rounds_once(
+        self, model_runner, monkeypatch, tmp_path, tail, waves, n, c, k, h, w
+    ):
+        rng = np.random.default_rng(79)
+        x = rng.integers(0, 17, [n, c, h, w]).astype(np.float16)
+        wts = rng.integers(-16, 17, [k, c, 3, 3]).astype(np.float16)
+        bias = rng.integers(-50, 51, [k]).astype(np.float16)
+        r = rng.integers(-4096, 4097, [n, k, h, w]).astype(np.float16)
+        residual = any(step[0].startswith("add") for step in tail)
+        attrs = {}
+        actual, _, config = _run_expecting_one_winograd(
+            model_runner,
+            monkeypatch,
+            tmp_path,
+            _make_tail_model(n, c, k, h, w, wts, bias, tail),
+            [x, r] if residual else [x],
+            attrs,
+        )
+        _assert_waves(config, waves)
+        assert attrs["_residual"] == int(residual)
+        conv = _conv_exact(x, wts)
+        b = bias.astype(np.float64)
+        exact = _apply_tail(conv, b, tail, r.astype(np.float64), round_each=False)
+        each = _apply_tail(conv, b, tail, r.astype(np.float64), round_each=True)
+        eps = 1e-3 + 1e-6 * np.abs(conv)
+        lo = (exact - eps).astype(np.float16).astype(np.float64)
+        hi = (exact + eps).astype(np.float16).astype(np.float64)
+
+        def outside(v):
+            # Not (lo <= v <= hi), so a NaN is outside.
+            return np.argwhere(~((v >= lo) & (v <= hi)))
+
+        assert len(outside(each)), "the case does not tell one rounding from many"
+        got = np.asarray(actual[0]).astype(np.float64)
+        idx = outside(got)
+        detail = [
+            (tuple(int(j) for j in i), got[tuple(i)], exact[tuple(i)]) for i in idx[:6]
+        ]
+        assert len(idx) == 0, (
+            f"{len(idx)} of {got.size} outputs are not the exact result rounded "
+            f"once: (index, got, exact) {detail}"
+        )
+
+    @pytest.mark.parametrize(
+        "tail,fused_residual",
+        [([("leaky", 2.0)], 0), ([("add",), ("leaky", 2.0)], 1)],
+        ids=["conv_act", "post_act"],
+    )
+    def test_steep_leaky_stays_separate(
+        self, model_runner, monkeypatch, tmp_path, tail, fused_residual
+    ):
+        """max(s, s * alpha) is LeakyRelu only for alpha <= 1: a steeper one
+        stays its own op (the residual add still fuses)."""
+        n, c, k, h, w = 1, 32, 32, 16, 18
+        rng = np.random.default_rng(83)
+        x = rng.uniform(-1.0, 1.0, [n, c, h, w]).astype(np.float16)
+        wts = rng.uniform(-0.06, 0.06, [k, c, 3, 3]).astype(np.float16)
+        bias = rng.uniform(-0.5, 0.5, [k]).astype(np.float16)
+        r = rng.uniform(-1.0, 1.0, [n, k, h, w]).astype(np.float16)
+        attrs = {}
+        actual, expected, _ = _run_expecting_one_winograd(
+            model_runner,
+            monkeypatch,
+            tmp_path,
+            _make_tail_model(n, c, k, h, w, wts, bias, tail),
+            [x, r] if fused_residual else [x],
+            attrs,
+        )
+        assert attrs["_residual"] == fused_residual
+        assert "leaky_relu" not in attrs.get("activation", "")
+        assert "leaky_relu" not in attrs.get("post_activation", "")
+        compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
+
+
+def _make_odd_c_model(n, c, k, h, w, wts, bias, activation):
+    """Relu -> fp16 Conv 3x3 (+ bias) (+ activation) with the given weights:
+    a pooled conv input."""
+    conv_inputs = ["r", "w"] + (["b"] if bias is not None else [])
+    nodes = [
+        helper.make_node("Relu", ["x"], ["r"]),
+        helper.make_node(
+            "Conv",
+            conv_inputs,
+            ["c" if activation != "none" else "y"],
+            kernel_shape=[3, 3],
+            strides=[1, 1],
+            pads=[1, 1, 1, 1],
+        ),
+    ]
+    if activation == "leaky_relu":
+        nodes.append(helper.make_node("LeakyRelu", ["c"], ["y"], alpha=0.1))
+    elif activation == "relu":
+        nodes.append(helper.make_node("Relu", ["c"], ["y"]))
+    inits = [numpy_helper.from_array(wts, "w")]
+    if bias is not None:
+        inits.append(numpy_helper.from_array(bias, "b"))
+    return make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [n, c, h, w])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [n, k, h, w])],
+        initializers=inits,
+    )
+
+
+class TestConvWinogradOddC:
+    """An odd input channel count (concat-fed convs): the filter store
+    [rows, 3, K, C] is then only 2-byte aligned per (plane, k), and its last
+    element (last plane, k = K - 1, c = C - 1) ends 2 bytes into a 32-bit
+    word that crosses the end of the store. Each channel's last input
+    channel gets a large weight, so a lost or misread weight shows up as one
+    output channel far above the fp16 floor. Checked per output channel
+    against a float64 reference, for both configurations."""
+
+    @pytest.mark.parametrize(
+        "waves,n,c,k,h,w,bias,activation",
+        [
+            (4, 1, 49, 32, 16, 18, True, "leaky_relu"),
+            (4, 1, 9, 16, 17, 19, False, "none"),
+            (4, 1, 659, 256, 12, 14, True, "leaky_relu"),
+            (4, 1, 17, 24, 12, 14, True, "relu"),
+            (4, 1, 63, 48, 20, 22, False, "none"),
+            (8, 9, 659, 256, 12, 14, True, "leaky_relu"),
+            (8, 47, 999, 32, 8, 10, True, "relu"),
+            (8, 500, 63, 48, 6, 8, False, "none"),
+        ],
+    )
+    def test_odd_c(
+        self,
+        model_runner,
+        monkeypatch,
+        tmp_path,
+        waves,
+        n,
+        c,
+        k,
+        h,
+        w,
+        bias,
+        activation,
+    ):
+        rng = np.random.default_rng(c * 1000 + k)
+        scale = 1.0 / np.sqrt(9.0 * c)
+        wts = rng.uniform(-scale, scale, [k, c, 3, 3]).astype(np.float16)
+        wts[:, c - 1] = rng.uniform(0.25, 0.5, [k, 3, 3]).astype(np.float16)
+        b = rng.uniform(-0.5, 0.5, [k]).astype(np.float16) if bias else None
+        x = rng.uniform(-1.0, 1.0, [n, c, h, w]).astype(np.float16)
+        actual, _, used = _run_expecting_one_winograd(
+            model_runner,
+            monkeypatch,
+            tmp_path,
+            _make_odd_c_model(n, c, k, h, w, wts, b, activation),
+            x,
+        )
+        _assert_waves(used, waves)
+        ref = _conv_exact(np.maximum(x, 0), wts)
+        if bias:
+            ref += b.astype(np.float64)[None, :, None, None]
+        if activation == "leaky_relu":
+            ref = np.where(ref >= 0, ref, 0.1 * ref)
+        elif activation == "relu":
+            ref = np.maximum(ref, 0)
+        got = np.asarray(actual[0], dtype=np.float64)
+        err = np.linalg.norm((got - ref).swapaxes(0, 1).reshape(k, -1), axis=1)
+        rel = err / np.linalg.norm(ref.swapaxes(0, 1).reshape(k, -1), axis=1)
+        print(
+            f"odd-C n={n} c={c} k={k} nw={waves}: per-channel rel_l2 max {rel.max():.2e} "
+            f"(channel {int(rel.argmax())}), median {np.median(rel):.2e}"
+        )
+        # fp16 rounding of the transforms and the output: about 1e-3.
+        assert rel.max() < 4e-3, (
+            f"channel {int(rel.argmax())} rel_l2 {rel.max():.2e}, "
+            f"median {np.median(rel):.2e}"
+        )

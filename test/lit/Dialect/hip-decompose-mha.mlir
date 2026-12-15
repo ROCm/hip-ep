@@ -420,6 +420,7 @@ func.func @empty_batch(%ctx: !hip.context, %q: tensor<0x4x16xf32>,
 // CHECK-LABEL: func.func @id_mask
 // CHECK: hip.multi_head_attention
 // CHECK-NOT: hip.matmul
+// CHECK: return
 func.func @id_mask(%ctx: !hip.context, %q: tensor<1x4x16xf32>,
                    %k: tensor<1x4x16xf32>, %v: tensor<1x4x16xf32>,
                    %row_ids: tensor<4xi64>, %col_ids: tensor<4xi64>)
@@ -447,7 +448,7 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
                       %flags: tensor<1x2xi32>) -> tensor<1x1x16xf16> {
   %empty = tensor.empty() : tensor<1x1x16xf16>
   %r = "hip.multi_head_attention"(%ctx, %q, %k, %v, %flags, %empty) {
-      operandSegmentSizes = array<i32: 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0>,
+      operandSegmentSizes = array<i32: 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0>,
       num_heads = 1 : i64, scale = 1.000000e+00 : f32,
       mask_filter_value = -3.40282347e+38 : f32
     } : (!hip.context, tensor<1x1x16xf16>, tensor<1x2x16xf16>,
@@ -469,7 +470,7 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
                       %lengths: tensor<1xi32>) -> tensor<1x1x16xf16> {
   %empty = tensor.empty() : tensor<1x1x16xf16>
   %r = "hip.multi_head_attention"(%ctx, %q, %k, %v, %lengths, %empty) {
-      operandSegmentSizes = array<i32: 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0>,
+      operandSegmentSizes = array<i32: 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0>,
       num_heads = 1 : i64, scale = 1.000000e+00 : f32,
       mask_filter_value = -1.000100e+04 : f32
     } : (!hip.context, tensor<1x1x16xf16>, tensor<1x3x16xf16>,
@@ -495,7 +496,7 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
                       %flags: tensor<1x11xi32>) -> tensor<1x1x16xf16> {
   %empty = tensor.empty() : tensor<1x1x16xf16>
   %r = "hip.multi_head_attention"(%ctx, %q, %k, %v, %flags, %empty) {
-      operandSegmentSizes = array<i32: 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0>,
+      operandSegmentSizes = array<i32: 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0>,
       num_heads = 2 : i64, scale = 5.000000e-01 : f32
     } : (!hip.context, tensor<1x1x16xf16>, tensor<1x11x16xf16>,
          tensor<1x11x16xf16>, tensor<1x11xi32>, tensor<1x1x16xf16>)
@@ -515,7 +516,7 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
                       %bounds: tensor<2xi32>) -> tensor<1x1x16xf16> {
   %empty = tensor.empty() : tensor<1x1x16xf16>
   %r = "hip.multi_head_attention"(%ctx, %q, %k, %v, %bounds, %empty) {
-      operandSegmentSizes = array<i32: 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0>,
+      operandSegmentSizes = array<i32: 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0>,
       num_heads = 2 : i64, scale = 5.000000e-01 : f32
     } : (!hip.context, tensor<1x1x16xf16>, tensor<1x12x16xf16>,
          tensor<1x12x16xf16>, tensor<2xi32>, tensor<1x1x16xf16>)
@@ -535,7 +536,7 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
                       %mask: tensor<1x1x13xi32>) -> tensor<1x1x16xf16> {
   %empty = tensor.empty() : tensor<1x1x16xf16>
   %r = "hip.multi_head_attention"(%ctx, %q, %k, %v, %mask, %empty) {
-      operandSegmentSizes = array<i32: 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0>,
+      operandSegmentSizes = array<i32: 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0>,
       num_heads = 2 : i64, scale = 5.000000e-01 : f32
     } : (!hip.context, tensor<1x1x16xf16>, tensor<1x13x16xf16>,
          tensor<1x13x16xf16>, tensor<1x1x13xi32>, tensor<1x1x16xf16>)
@@ -556,7 +557,7 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
                       %lengths: tensor<1xi32>) -> tensor<1x1x16xf16> {
   %empty = tensor.empty() : tensor<1x1x16xf16>
   %r = "hip.multi_head_attention"(%ctx, %q, %k, %v, %lengths, %empty) {
-      operandSegmentSizes = array<i32: 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0>,
+      operandSegmentSizes = array<i32: 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0>,
       num_heads = 2 : i64, scale = 5.000000e-01 : f32,
       mask_filter_value = 0xFF800000 : f32
     } : (!hip.context, tensor<1x1x16xf16>, tensor<1x14x16xf16>,
