@@ -11,6 +11,7 @@
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "hip/datatype_abi.h"
 #include "hip/debug_log.h"
+#include "hip/elementwise_abi.h"
 #include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
 #include "mlir/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.h"
 #include "mlir/Conversion/FuncToLLVM/ConvertFuncToLLVM.h"
@@ -126,7 +127,8 @@ inline constexpr const char *kWrapElementwiseSub = "wrap_elementwise_sub";
 inline constexpr const char *kWrapRotaryEmbedding = "wrap_rotary_embedding";
 inline constexpr const char *kWrapMRotaryEmbedding = "wrap_mrotary_embedding";
 inline constexpr const char *kWrapElementwise =
-    "wrap_elementwise"; // hip.mul/add/min/max (with 4D shape for broadcasting)
+    "wrap_elementwise"; // legacy hip.mul/add/min/max ABI (rank <= 4)
+inline constexpr const char *kWrapElementwiseND = "wrap_elementwise_nd";
 inline constexpr const char *kWrapCast = "wrap_cast";
 inline constexpr const char *kWrapPower = "wrap_power";
 inline constexpr const char *kWrapRange = "wrap_range";

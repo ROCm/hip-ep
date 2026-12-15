@@ -1318,6 +1318,26 @@ int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
   return 0;
 }
 
+int wrap_elementwise_nd(RuntimeState *state, int op_state_slot, void *lhs,
+                        void *rhs, void *output, const int64_t *lhs_shape,
+                        const int64_t *rhs_shape, const int64_t *out_shape,
+                        int64_t rank, int64_t data_type, int64_t tensor_op) {
+  (void)op_state_slot;
+  (void)lhs;
+  (void)rhs;
+  (void)output;
+  (void)lhs_shape;
+  (void)rhs_shape;
+  if (!state)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_elementwise_nd(op=%s, rank=%lld, dtype=%s(%lld))\n",
+             hipdnn_ep_tensor_op_name(tensor_op), (long long)rank,
+             hipdnn_ep_datatype_name(data_type),
+             (long long)data_type);
+  (void)out_shape;
+  return 0;
+}
+
 int wrap_elementwise_sub(RuntimeState *state, void *lhs, void *rhs,
                          void *output, int64_t lhs_n, int64_t lhs_c,
                          int64_t lhs_h, int64_t lhs_w, int64_t rhs_n,
