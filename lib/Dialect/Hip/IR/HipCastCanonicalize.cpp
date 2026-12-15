@@ -25,6 +25,14 @@
 //
 // The pattern runs in the tensor domain, before the rocMLIR fusion, which would
 // otherwise absorb the widening cast into a producer kernel's epilogue.
+//
+// A cast to the type its input already has converts nothing, and its result is
+// forwarded from the input:
+//
+//   %y = hip.cast(%ctx) ins(%x : tensor<?x8xf16>) outs(%e : tensor<?x8xf16>)
+//        {to = 10 : i64}
+//
+// %y is %x.
 //===----------------------------------------------------------------------===//
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
@@ -126,9 +134,26 @@ struct FoldCastRoundTripThroughElementMoves : public OpRewritePattern<CastOp> {
   }
 };
 
+// A cast keeps the shape, so equal types also hold for a dynamic extent.
+struct ForwardSameTypeCast : public OpRewritePattern<CastOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(CastOp castOp,
+                                PatternRewriter &rewriter) const override {
+    Value input = castOp.getInput();
+    if (castOp->getNumResults() != 1 ||
+        !isa<RankedTensorType>(input.getType()) ||
+        castOp->getResult(0).getType() != input.getType())
+      return rewriter.notifyMatchFailure(castOp, "changes the type");
+    rewriter.replaceOp(castOp, input);
+    return success();
+  }
+};
+
 } // namespace
 
 void CastOp::getCanonicalizationPatterns(RewritePatternSet &patterns,
                                          MLIRContext *context) {
-  patterns.add<FoldCastRoundTripThroughElementMoves>(context);
+  patterns.add<FoldCastRoundTripThroughElementMoves, ForwardSameTypeCast>(
+      context);
 }

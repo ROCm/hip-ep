@@ -130,6 +130,28 @@ def Ggml_MulMatOp : Ggml_Op<"mul_mat", [Pure]> {
   ];
 }
 
+def Ggml_MulMatIdOp : Ggml_Op<"mul_mat_id", [Pure]> {
+  let summary = "Indirect matrix multiplication selected by expert IDs";
+  let description = [{
+    A mixture of experts' products: each route of each token by the matrix of
+    the expert `expert_ids` chose for it (weights [K, N, experts],
+    activations [K, routes, tokens], ids [selected, tokens] in GGML's order).
+  }];
+  let arguments = (ins
+    AnyRankedTensor:$weights,
+    AnyRankedTensor:$activations,
+    AnyRankedTensor:$expert_ids
+  );
+  let results = (outs AnyRankedTensor:$result);
+  // What GGML asserts of its operands, said where the two were captured
+  // equal.
+  let extraClassDeclaration = [{
+    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
+  }];
+
+  let ggmlOperation = "MUL_MAT_ID";
+}
+
 def Ggml_AddOp : Ggml_BinaryTensorOp<"add"> {
   let summary = "Add tensors using GGML repeat semantics";
 
@@ -385,6 +407,28 @@ def Ggml_PadOp : Ggml_Op<"pad", [Pure]> {
   let ggmlSources = [
     FromI32Run<"padding", 0, 8>,
     FromI32Flag<"circular", 8>
+  ];
+}
+
+def Ggml_ConcatOp : Ggml_Op<"concat", [Pure]> {
+  let summary = "Join two tensors along one GGML dimension";
+  let description = [{
+    GGML's CONCAT (`ggml_concat`): `rhs` after `lhs` along GGML dimension
+    `dimension`, every other extent the two share.
+  }];
+  let arguments = (ins AnyRankedTensor:$lhs, AnyRankedTensor:$rhs,
+                       I64Attr:$dimension);
+  let results = (outs AnyRankedTensor:$result);
+  // GGML asserts the extents the two do not join along are equal, which
+  // says so where they were captured equal.
+  let extraClassDeclaration = [{
+    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
+  }];
+
+  let ggmlOperation = "CONCAT";
+  let ggmlParameters = "ConcatParameters";
+  let ggmlSources = [
+    FromI32<"dimension", 0>
   ];
 }
 
