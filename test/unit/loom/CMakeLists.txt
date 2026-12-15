@@ -64,9 +64,116 @@ if(HIP_EP_ENABLE_LOOM)
   # Host launch lowering of the boolean operations hip-loom-prepare exports.
   add_executable(test-loom-host-launch test_loom_host_launch.cpp)
   target_include_directories(test-loom-host-launch PRIVATE
-    "${PROJECT_SOURCE_DIR}/lib/Loom/Core")
+    "${PROJECT_SOURCE_DIR}/lib/Loom/Core"
+    "${PROJECT_SOURCE_DIR}/lib/Loom/Formats"
+    "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Compiler")
   target_link_libraries(test-loom-host-launch PRIVATE HipLoom MLIRLLVMDialect
     MLIRExecutionEngine MLIRBuiltinToLLVMIRTranslation
     MLIRLLVMToLLVMIRTranslation)
   add_test(NAME Loom.HostLaunchLowering COMMAND test-loom-host-launch)
+
+  # Against a relocated copy of the installed package.
+  add_executable(test-loom-packed-compiler test_loom_packed_compiler.cpp)
+  target_include_directories(test-loom-packed-compiler PRIVATE
+    "${PROJECT_SOURCE_DIR}/lib/Loom/Core"
+    "${PROJECT_SOURCE_DIR}/lib/Loom/Formats"
+    "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Compiler"
+    "${PROJECT_SOURCE_DIR}/lib/Loom/Runtime")
+  target_link_libraries(test-loom-packed-compiler PRIVATE HipLoom HipSchemasLib
+    MLIRLLVMDialect flatbuffers::flatbuffers)
+  add_test(NAME Loom.CompilerPackage
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/loom_compiler_package.py"
+            --driver $<TARGET_FILE:test-loom-packed-compiler>
+            --package "${PROJECT_BINARY_DIR}/share/hip-ep/loom")
+
+  # Loom-compiled images on the GPU through the core launcher, compared with
+  # a float64 reference. Real runtime; needs a supported GPU.
+  if(NOT BUILD_MOCK_RUNTIME AND THEROCK_DIST)
+    find_package(hip CONFIG REQUIRED)
+    find_package(hsa-runtime64 CONFIG REQUIRED)
+    find_program(HIP_LOOM_TEST_MLIR_TRANSLATE mlir-translate
+                 HINTS "${LLVM_TOOLS_BINARY_DIR}" REQUIRED)
+    add_executable(test-loom-packed-device test_loom_packed_device.cpp
+      "${PROJECT_SOURCE_DIR}/lib/Loom/Runtime/packed_matmul.cpp")
+    target_compile_features(test-loom-packed-device PRIVATE cxx_std_17)
+    target_compile_definitions(test-loom-packed-device PRIVATE
+      HIPDNN_EP_REAL_RUNTIME=1)
+    # The project's flatbuffers first: ROCm's include directory (via
+    # hip::host) carries an older copy.
+    get_target_property(_loom_fb_includes flatbuffers::flatbuffers
+                        INTERFACE_INCLUDE_DIRECTORIES)
+    target_include_directories(test-loom-packed-device BEFORE PRIVATE
+      ${_loom_fb_includes})
+    target_include_directories(test-loom-packed-device PRIVATE
+      "${PROJECT_SOURCE_DIR}/lib/Loom/Runtime"
+      "${PROJECT_SOURCE_DIR}/lib/Runtime/real"
+      "${PROJECT_SOURCE_DIR}/lib/Runtime"
+      "${PROJECT_SOURCE_DIR}/include"
+      "${PROJECT_BINARY_DIR}/schemas")
+    target_link_libraries(test-loom-packed-device PRIVATE
+      hip::host hsa-runtime64::hsa-runtime64 flatbuffers::flatbuffers
+      ${CMAKE_DL_LIBS})
+    add_dependencies(test-loom-packed-device HipSchemas)
+    add_test(NAME Loom.DeviceNumerics
+      COMMAND "${Python3_EXECUTABLE}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/loom_device_numerics.py"
+              --driver $<TARGET_FILE:test-loom-packed-compiler>
+              --runner $<TARGET_FILE:test-loom-packed-device>
+              --package "${PROJECT_BINARY_DIR}/share/hip-ep/loom"
+              --translate "${HIP_LOOM_TEST_MLIR_TRANSLATE}"
+              --clang "${CLANG_EXECUTABLE}")
+    set_tests_properties(Loom.DeviceNumerics PROPERTIES LABELS "gpu"
+      SKIP_RETURN_CODE 77)
+    # Every admissible row count launches within HIP's grid limits; the
+    # launcher's selection rule on the CPU, no GPU needed.
+    add_test(NAME Loom.LaunchGridLimits
+      COMMAND "${Python3_EXECUTABLE}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/loom_launch_grid_limits.py"
+              --driver $<TARGET_FILE:test-loom-packed-compiler>
+              --runner $<TARGET_FILE:test-loom-packed-device>
+              --package "${PROJECT_BINARY_DIR}/share/hip-ep/loom"
+              --translate "${HIP_LOOM_TEST_MLIR_TRANSLATE}"
+              --clang "${CLANG_EXECUTABLE}")
+
+    # Every qualified encoding against llama.cpp's gguf-py or GGML (needs
+    # numpy and gguf; skipped without them).
+    set(HIP_EP_LOOM_TEST_GGUF_PY "" CACHE PATH
+        "gguf-py directory for Loom.DeviceNumericsAllEncodings (default: installed gguf)")
+    set(_loom_gguf_py "")
+    if(HIP_EP_LOOM_TEST_GGUF_PY)
+      set(_loom_gguf_py --gguf-py "${HIP_EP_LOOM_TEST_GGUF_PY}")
+    endif()
+    # Q8_1, Q8_K, Q1_0, Q2_0, TQ1_0, TQ2_0 and NVFP4 against GGML's own CPU
+    # quantizers (ggml_reference.py); validation only.
+    set(HIP_EP_LOOM_TEST_GGML_REFERENCE "" CACHE FILEPATH
+        "GGML reference library for Loom.DeviceNumericsAllEncodings")
+    if(HIP_EP_LOOM_TEST_GGML_REFERENCE)
+      list(APPEND _loom_gguf_py
+           --ggml-reference "${HIP_EP_LOOM_TEST_GGML_REFERENCE}")
+    endif()
+    add_test(NAME Loom.DeviceNumericsAllEncodings
+      COMMAND "${Python3_EXECUTABLE}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/loom_device_numerics.py"
+              --driver $<TARGET_FILE:test-loom-packed-compiler>
+              --runner $<TARGET_FILE:test-loom-packed-device>
+              --package "${PROJECT_BINARY_DIR}/share/hip-ep/loom"
+              --translate "${HIP_LOOM_TEST_MLIR_TRANSLATE}"
+              --clang "${CLANG_EXECUTABLE}"
+              --gguf-reference ${_loom_gguf_py})
+    set_tests_properties(Loom.DeviceNumericsAllEncodings PROPERTIES
+      LABELS "gpu" SKIP_RETURN_CODE 77)
+    # Every encoding against GGML decodes committed as data
+    # (data/golden-decode, make_golden_decode.py); needs only numpy.
+    add_test(NAME Loom.DeviceNumericsGolden
+      COMMAND "${Python3_EXECUTABLE}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/loom_device_numerics.py"
+              --driver $<TARGET_FILE:test-loom-packed-compiler>
+              --runner $<TARGET_FILE:test-loom-packed-device>
+              --package "${PROJECT_BINARY_DIR}/share/hip-ep/loom"
+              --translate "${HIP_LOOM_TEST_MLIR_TRANSLATE}"
+              --clang "${CLANG_EXECUTABLE}"
+              --golden)
+    set_tests_properties(Loom.DeviceNumericsGolden PROPERTIES
+      LABELS "gpu" SKIP_RETURN_CODE 77)
+  endif()
 endif()

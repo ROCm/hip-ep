@@ -187,8 +187,11 @@ foreach(_path IN LISTS _loom_inputs)
   endif()
 endforeach()
 # The compiler's own sources also shape its output.
-set(_loom_sources Ops/MatmulPacked/Compiler/PackedSchedules.cpp Ops/MatmulPacked/Compiler/PackedSchedules.h
-    Core/HostLaunchLowering.cpp Core/HostLaunchLowering.h
+set(_loom_sources Ops/MatmulPacked/Compiler/Loom.cpp
+    Ops/MatmulPacked/Compiler/PackedCompiler.cpp Ops/MatmulPacked/Compiler/PackedCompiler.h
+    Ops/MatmulPacked/Compiler/PreparedProjection.cpp Ops/MatmulPacked/Compiler/PreparedProjection.h
+    Ops/MatmulPacked/Compiler/PackedSchedules.cpp Ops/MatmulPacked/Compiler/PackedSchedules.h
+    Formats/Formats.def Core/HostLaunchLowering.cpp Core/HostLaunchLowering.h
     Core/ScheduleForwarding.cpp Core/ScheduleForwarding.h
     Runtime/packed_matmul_image.fbs)
 foreach(_path IN LISTS _loom_sources)
@@ -204,17 +207,31 @@ foreach(_processor IN LISTS HIP_LOOM_PROCESSORS)
 endforeach()
 configure_file(Core/PackedToolchain.h.in PackedToolchain.h @ONLY)
 
+# The compile pass (include/hip/Loom/Passes.td).
+set(LLVM_TARGET_DEFINITIONS ${PROJECT_SOURCE_DIR}/include/hip/Loom/Passes.td)
+mlir_tablegen(LoomPasses.h.inc -gen-pass-decls -name Loom)
+add_public_tablegen_target(HipLoomPassesIncGen)
+
 add_library(HipLoom STATIC
   Core/DeviceTarget.cpp
   Core/HostLaunchLowering.cpp
   Core/ScheduleForwarding.cpp
-  Ops/MatmulPacked/Compiler/PackedSchedules.cpp)
+  Ops/MatmulPacked/Compiler/Loom.cpp
+  Ops/MatmulPacked/Compiler/PackedCompiler.cpp
+  Ops/MatmulPacked/Compiler/PackedSchedules.cpp
+  Ops/MatmulPacked/Compiler/PreparedProjection.cpp
+  Ops/MatmulPacked/Conversion/PackedMatmulLowering.cpp)
 target_include_directories(HipLoom
   PUBLIC ${PROJECT_SOURCE_DIR}/include
-  PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/Core)
+  PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/Core
+          ${CMAKE_CURRENT_SOURCE_DIR}/Formats ${CMAKE_CURRENT_SOURCE_DIR}/Ops/MatmulPacked/Compiler
+          # The lowering uses HIP-to-LLVM's memref and op-state helpers.
+          ${PROJECT_SOURCE_DIR}/lib/Conversion/HipToLLVM)
+add_dependencies(HipLoom HipLoomPassesIncGen)
 target_link_libraries(HipLoom
   PUBLIC MLIRPass MLIRIR
-  PRIVATE MLIRFuncDialect MLIRLLVMDialect LLVMSupport ${CMAKE_DL_LIBS})
+  PRIVATE HipDialectIR HipToLLVM MLIRFuncDialect MLIRLLVMDialect HipSchemasLib
+          LLVMBinaryFormat LLVMObject LLVMSupport ${CMAKE_DL_LIBS})
 
 # Core/DeviceTarget.cpp loads HIP and ROCr by soname at call time; it uses only
 # their headers here. Without them, the backend accepts no encoding.
