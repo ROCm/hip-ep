@@ -183,6 +183,30 @@ def _prepend_path(directory: Path) -> None:
     os.environ["PATH"] = str(directory) + os.pathsep + current
 
 
+def create_profiled_session(model_path, devices, request, profile_prefix):
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 2
+    options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+    options.add_session_config_entry("session.use_env_allocators", "1")
+    options.add_provider_for_devices(
+        devices, _parse_ep_options(request.config.getoption("--ep-option"))
+    )
+    options.enable_profiling = True
+    options.profile_file_prefix = str(profile_prefix)
+    return ort.InferenceSession(str(model_path), sess_options=options)
+
+
+def profiled_providers(session):
+    import json
+
+    events = json.loads(Path(session.end_profiling()).read_text())
+    return {
+        event["args"]["provider"]
+        for event in events
+        if "provider" in event.get("args", {})
+    }
+
+
 def _parse_ep_options(raw: list[str]) -> dict[str, str]:
     """Parse repeating ``--ep-option KEY=VALUE`` strings into a dict.
 

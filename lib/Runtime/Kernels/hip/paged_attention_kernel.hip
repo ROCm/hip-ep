@@ -984,27 +984,6 @@ extern "C" HIP_KERNEL_API int hip_paged_attention_bf16_strided(
   return hipdnn_device_execution_status(hipGetLastError());
 }
 
-extern "C" HIP_KERNEL_API int hip_paged_attention_bf16(
-    void *stream, const void *query, void *key_cache, void *value_cache,
-    const int32_t *cumulative, const int32_t *past_lengths,
-    const int32_t *table, const void *cos_cache, const void *sin_cache,
-    const void *q_norm_weight, const void *k_norm_weight, void *query_scratch,
-    void *output, int tokens, int batch, int columns, int blocks, int page_size,
-    int heads, int kv_heads, int rotary_length, int window, float scale,
-    float epsilon, void *error_flag) {
-  if (!query || heads <= 0 || heads > 65535 || kv_heads <= 0 ||
-      kv_heads > heads || heads + kv_heads > 65535)
-    return hipErrorInvalidValue;
-  const auto *packed = static_cast<const __hip_bfloat16 *>(query);
-  const int stride = (heads + 2 * kv_heads) * 128;
-  return hip_paged_attention_bf16_strided(
-      stream, query, packed + heads * 128,
-      packed + (heads + kv_heads) * 128, key_cache, value_cache, cumulative,
-      past_lengths, table, cos_cache, sin_cache, q_norm_weight, k_norm_weight,
-      query_scratch, output, tokens, batch, columns, blocks, page_size, heads,
-      kv_heads, stride, stride, rotary_length, window, scale, epsilon, error_flag);
-}
-
 extern "C" HIP_KERNEL_API int hip_paged_attention_fp16(
     void *stream, const void *query, void *key_cache, void *value_cache,
     const int32_t *cumulative_lengths, const int32_t *past_lengths,

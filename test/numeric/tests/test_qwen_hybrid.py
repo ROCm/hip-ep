@@ -17,7 +17,7 @@ import onnxruntime as ort
 import pytest
 from onnx import TensorProto, helper
 
-from framework.ort_ep_backend import _parse_ep_options
+from framework.ort_ep_backend import create_profiled_session, profiled_providers
 
 
 @pytest.fixture(scope="module")
@@ -74,27 +74,14 @@ def hybrid_sessions(request, tmp_path_factory):
             onnx.checker.check_model(model)
             path = root / f"{kind}-{len(sessions)}.onnx"
             onnx.save(model, path)
-            options = ort.SessionOptions()
-            options.intra_op_num_threads = 2
-            options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
-            options.add_session_config_entry("session.use_env_allocators", "1")
-            options.add_provider_for_devices(
-                devices, _parse_ep_options(request.config.getoption("--ep-option"))
+            sessions[key] = create_profiled_session(
+                path, devices, request, root / f"{kind}-{len(sessions)}"
             )
-            options.enable_profiling = True
-            options.profile_file_prefix = str(root / f"{kind}-{len(sessions)}")
-            sessions[key] = ort.InferenceSession(str(path), sess_options=options)
         return sessions[key], devices[0]
 
     yield create
     for session in sessions.values():
-        events = json.loads(Path(session.end_profiling()).read_text())
-        assigned = {
-            event["args"]["provider"]
-            for event in events
-            if "provider" in event.get("args", {})
-        }
-        assert assigned == {provider}
+        assert profiled_providers(session) == {provider}
     if sessions:
         del session
     sessions.clear()

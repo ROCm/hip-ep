@@ -332,21 +332,6 @@ constant. For these entries `inference_init` maps the source file instead of
 uploading it, and `hipdnn_ep_constant_get` returns null. See
 [constant-handling-design.md](constant-handling-design.md#disk-resident-gather-tables)
 for selection and the runtime read path.
-### Execution failures
-
-Generated graph calls do not consume individual operator return codes.
-`inference_compute` resets the session's device error flag before graph
-execution and checks it afterward, synchronizing the runtime stream during
-readback. Returning a nonzero operator status alone is therefore insufficient
-to fail inference.
-
-The real MatMul and MatMulNBits wrappers use `ExecutionStatusGuard` to record
-every unsuccessful exit in that flag, including argument validation and
-hipBLASLt failures. Successful calls do not clear earlier errors. If recording
-the failure itself fails, the process aborts instead of returning apparent
-success. Hybrid wrappers and metadata-validation kernels also report through
-the same session flag. Output buffers from a failed inference must not be
-consumed as successful results.
 
 ### Hybrid activation precision
 
@@ -465,13 +450,13 @@ state rather than asking a capacity-seven capsule to represent eight steps.
 
 ### Compiled execution status
 
-Compiled wrapper return statuses are recorded after each call, including
-wrappers without a local guard. The session preserves host-contract rejection
-separately from explicitly tagged device execution API failures; later host
-errors cannot downgrade a device failure. Native argument checks are never
-classified from the sign or magnitude of a HIP error code.
+Generated graphs check status-returning runtime calls. `inference_compute`
+also resets and checks the session error flag for device-side validation.
+Host-contract errors and explicitly tagged HIP execution failures remain
+distinct; a later host error cannot downgrade a device failure.
 
-The bridge drains before exposing either error. Tagged device failures use
+The bridge drains before exposing either error and does not publish outputs
+from a failed inference. Tagged device failures use
 `ORT_EP_FAIL`; host-contract errors retain `ORT_RUNTIME_EXCEPTION`. A failed
 drain remains fail-stop. Runtime ABI 6 artifacts must export the execution-status hook;
 older artifacts without it are rejected before runtime state allocation.

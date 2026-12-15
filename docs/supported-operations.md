@@ -10,62 +10,21 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 
 ### Bounded paged attention qualification
 
-`com.microsoft::PagedAttention` currently accepts packed FP16 QKV, head size 64,
-grouped query heads, full causal attention, and fused non-interleaved RoPE with
-FP16 cosine/sine tables. Its int32 cumulative lengths, past lengths and block
-table are device-resident. Its FP16-cache sequence length is limited to 4,096
-tokens; page size must be a power of two from 16 through 4,096. A second route accepts separate
-packed FP16 or FP32 Q/K/V with head size 256 and pre-applied RoPE; cosine/sine inputs
-must then be absent. Its FP16-cache sequence length is limited to 32,768 tokens.
-Both routes accept an optional `int32[3]` attention
-metadata hint, while validating the authoritative device sequence/page metadata.
-The separate-input route also accepts signed INT8 caches with positive finite
-FP32 per-channel scales. Optional residual8 stores a signed INT8 correction plane
-after the high plane, doubling the last cache dimension; readers reconstruct
-`scale * (high + (residual + 128) / 256)`. FP32 activations are not narrowed before
-attention. The INT8-cache context ceiling is 262,144 tokens. Local windows, sinks,
-QK normalization inputs, softcap, and rotated KV are rejected rather
-than silently approximated.
+Output rows must match query rows, including whether the row extent is dynamic.
+The optional `int32[2]` or `int32[3]` `attention_metadata` is a shape-checked
+hint; the kernels validate the actual lengths and page table. Bounded causal
+paths reject local windows, sinks, QK normalization, softcap, nonzero rotary
+offsets, mismatched value head sizes, and negative or non-finite scales.
 
-Output rows must match query rows; a dynamic query row count requires a dynamic
-output row count. Optional `int32[2]` or `int32[3]` `attention_metadata` is accepted as a
-performance hint. This path derives execution bounds from tensor shapes and
-device sequence lengths instead of consuming that hint.
-Nonzero rotary offsets, value head sizes other than 0 (default) or the query head size, and
-negative or non-finite attention scales are rejected during conversion.
-
-For the bounded kernels, the caller must bind each present cache to the corresponding past allocation.
-Binding the same buffer as both key and value cache is rejected before mutation.
-Before mutation, a validation kernel checks sequence/page bounds, metadata
-extents, duplicate pages, and cross-request writes that would overlap a peer's
-live state. Shared read-only prefix pages are allowed. Malformed metadata returns
-an execution error without modifying caches; the same session can then run valid
-inputs.
-
-Separate FP16 Q/K/V with distinct present caches uses the generic path instead,
-copying past caches to the outputs before attention. This preserves independent
-cache outputs without changing the optimized alias path. The bounded
-before-mutation validation guarantee above applies to the alias path.
-
-`HIPDNN_EP_EXPERIMENTAL_PAGED_WMMA=1` enables a matrix-core prefill path for
-gfx1151 with one request, FP16 separate Q/K/V, at least 16 query tokens, and
-32-byte-aligned query and cache buffers. Other cases retain the scalar path.
-The experimental path changes floating-point summation order and uses a scaled
-FP16 residual to retain small softmax probabilities in the value product;
-numerical and model-quality validation remain necessary for each workload.
-With that path enabled, `HIPDNN_EP_PAGED_WMMA_LAYOUT=16x2` experimentally
-shares each key/value tile across two query heads in the same KV-head group.
-The default is `16x1`; a group with an odd number of query heads uses that
-default even when `16x2` is requested. Other layout values are rejected before
-the cache is modified. This setting does not affect scalar fallback.
-
-`HIPDNN_EP_EXPERIMENTAL_PAGED_DECODE_WMMA=1` separately enables the same
-matrix-core computation for 1-8 query tokens with the same FP16, gfx1151,
-single-request and alignment requirements. It partitions the KV context into
-32 workgroups per query tile/head group and merges FP32 online-softmax partials.
-The existing `16x1`/`16x2` layout setting also applies to this path. Scratch is
-`tokens * heads * 32 * 258 * sizeof(float)` bytes, using the existing bounded
-per-session attention allocation. Both flags default off.
+Bounded kernels validate metadata and cache aliases before writing. Shared
+read-only prefix pages are allowed. Separate FP16 Q/K/V with distinct present
+caches uses the generic copy path instead. See the table below for the routes
+and context limits, and the [runtime contract](design/compiler-runtime-contract.md#static-int8-paged-target-attention)
+for INT8 formats, scratch bounds, and dispatch. The gfx1151 FP16 prefill and
+1-8-token decode WMMA paths opt in independently via
+`HIPDNN_EP_EXPERIMENTAL_PAGED_WMMA=1` and
+`HIPDNN_EP_EXPERIMENTAL_PAGED_DECODE_WMMA=1`. Both accept
+`HIPDNN_EP_PAGED_WMMA_LAYOUT=16x1` (default) or `16x2`.
 
 `com.amd:GatedDeltaNetStateReplay` replays 1-7 retained FP32 compact recurrent
 updates for head/key width 128. Its flat source, capsule and destination inputs
@@ -83,46 +42,10 @@ page bounds and duplicate-page contract before any cache write. Larger caches
 and multiple requests retain the general validator, including cross-request
 write protection.
 
-The output-allocator execution boundary drains its inference stream before returning,
-including when the compiled function fails or throws, and clears its borrowed
-allocation callback before leaving scope. It does not fence unrelated streams.
-A failed drain prints a diagnostic and
-aborts directly: fatal logging alone is insufficient because a host logger can
-throw and turn it into a recoverable error. Linux numeric contract tests use a
-test-only interposer to verify this fail-stop behavior without launching a
-destructive GPU fault.
-Swish launch failures are retained in that session status, including their
-device-failure classification; generated graph calls discard individual
-operator return values.
-
 `SkipSimplifiedLayerNormalization` accumulates and normalizes its residual sum
 in FP32, rounding only when storing FP16 outputs. Requesting the optional residual
 output does not change the normalized output; scalar and packed paths are tested
 with and without bias against the ORT CPU implementation.
-
-### Bounded FP32 quantized-cache attention
-
-The separate-QKV, per-channel INT8-cache route retains FP32 unpacking, score
-GEMMs, online softmax and value GEMMs. Its optional eight residual bits make
-each cache value sixteen physical bits; unpacking never rounds through FP16.
-Aligned cache data, scales and output use four-channel vector loads/stores;
-unaligned buffers retain the scalar path with identical arithmetic.
-
-Query tiles use the actual packed token count, capped at one for single-token
-decode and 512 otherwise. Up to 32 packed query tokens use 16,384-key tiles;
-larger prefills use 3,072-key tiles. Tiles shrink as needed to preserve the
-existing 256 MiB scratch ceiling, and unsupported geometry fails before cache
-mutation. FP32 softmax uses wave reductions plus a bounded cross-wave reduction;
-small-row, long-key tiles use more threads without changing precision.
-Ragged verification, page boundaries, cache aliases and invalid-metadata
-atomicity remain covered by the existing numeric tests.
-
-After successful device validation, a single request derives its cumulative
-vector as `[0, tokens]` instead of reading it back. Past-length/error readback
-and stream completion are unchanged. A single query already has the grouped
-head layout and can be borrowed when its address is aligned to 256 bytes;
-other queries retain explicit packing. Scratch reservations and arithmetic
-precision are unchanged.
 
 ### Experimental gfx942 grouped decode
 

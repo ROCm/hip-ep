@@ -6,7 +6,6 @@
 """Native BF16 QK RMS/RoPE and noncausal head-128 attention on reused pages."""
 
 import gc
-import json
 import os
 import warnings
 from contextlib import contextmanager
@@ -20,9 +19,10 @@ from ml_dtypes import bfloat16
 from onnx import TensorProto, helper
 
 from framework.ort_ep_backend import (
-    _parse_ep_options,
+    create_profiled_session,
     numpy_from_ort_value,
     ort_value_from_numpy,
+    profiled_providers,
 )
 
 
@@ -134,26 +134,12 @@ def bf16_paged_session(request, tmp_path_factory, bf16_paged_device):
     onnx.checker.check_model(model)
     path = root / "paged.onnx"
     onnx.save(model, path)
-    options = ort.SessionOptions()
-    options.intra_op_num_threads = 2
-    options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
-    options.add_session_config_entry("session.use_env_allocators", "1")
-    options.add_provider_for_devices(
-        [device], _parse_ep_options(request.config.getoption("--ep-option"))
-    )
-    options.enable_profiling = True
-    options.profile_file_prefix = str(root / "ort")
-    session = ort.InferenceSession(str(path), sess_options=options)
+    session = create_profiled_session(path, [device], request, root / "ort")
     context = {"session": session, "device": device, "separate": separate}
     yield context
-    events = json.loads(Path(session.end_profiling()).read_text())
-    assigned = {
-        event["args"]["provider"]
-        for event in events
-        if "provider" in event.get("args", {})
-    }
+    assigned = profiled_providers(session)
     context.clear()
-    del session, options, device
+    del session, device
     gc.collect()
     assert assigned == {provider}
 

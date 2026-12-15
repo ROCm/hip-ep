@@ -7,7 +7,6 @@
 
 import ctypes
 import gc
-import json
 import math
 import os
 import subprocess
@@ -20,7 +19,7 @@ import onnxruntime as ort
 import pytest
 from framework.comparator import compare_outputs
 from framework.onnx_utils import make_model_from_nodes
-from framework.ort_ep_backend import _parse_ep_options
+from framework.ort_ep_backend import create_profiled_session, profiled_providers
 from onnx import TensorProto, helper, numpy_helper
 from onnx import TensorProto as TP
 
@@ -148,16 +147,7 @@ def _paged_session(request, tmp_path_factory, parameters):
     onnx.checker.check_model(model)
     model_path = root / "paged.onnx"
     onnx.save(model, model_path)
-    options = ort.SessionOptions()
-    options.intra_op_num_threads = 2
-    options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
-    options.add_session_config_entry("session.use_env_allocators", "1")
-    options.add_provider_for_devices(
-        [device], _parse_ep_options(request.config.getoption("--ep-option"))
-    )
-    options.enable_profiling = True
-    options.profile_file_prefix = str(root / "ort")
-    session = ort.InferenceSession(str(model_path), sess_options=options)
+    session = create_profiled_session(model_path, [device], request, root / "ort")
     context = {
         "session": session,
         "device": device,
@@ -167,15 +157,9 @@ def _paged_session(request, tmp_path_factory, parameters):
         "residual_bits": residual_bits,
     }
     yield context
-    events = json.loads(Path(session.end_profiling()).read_text())
-    assigned = {
-        event["args"]["provider"]
-        for event in events
-        if "provider" in event.get("args", {})
-    }
-    assert assigned == {provider}
+    assert profiled_providers(session) == {provider}
     context.clear()
-    del session, options, device, devices
+    del session, device, devices
     gc.collect()
     ort.unregister_execution_provider_library(provider)
 

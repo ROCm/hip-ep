@@ -18,6 +18,29 @@
 
 namespace {
 
+struct LaunchContext {
+  explicit LaunchContext(RuntimeState *state)
+      : stream(state ? hipdnn_ep_state_get_stream(state) : nullptr),
+        error(state ? hipdnn_ep_state_get_error_flag_device_ptr(state)
+                    : nullptr) {}
+
+  explicit operator bool() const { return stream && error; }
+  void *stream;
+  void *error;
+};
+
+std::string convShape(int64_t tokens, int64_t batch, int64_t channels) {
+  return "t=" + std::to_string(tokens) + ",b=" + std::to_string(batch) +
+         ",c=" + std::to_string(channels);
+}
+
+std::string gdnShape(int64_t tokens, int64_t batch, int64_t key_heads,
+                     int64_t value_heads) {
+  return "t=" + std::to_string(tokens) + ",b=" + std::to_string(batch) +
+         ",hk=" + std::to_string(key_heads) + ",hv=" +
+         std::to_string(value_heads);
+}
+
 int finish(RuntimeState *state, void *stream, void *error, int status,
            const char *operation) {
   if (status == 0)
@@ -56,21 +79,12 @@ int wrap_varlen_causal_conv(RuntimeState *state, void *input, void *weight,
                             int64_t output_tokens, int64_t cumulative_count,
                             int64_t batch, int64_t present_batch,
                             int64_t channels, int64_t input_dtype) {
-  if (!state)
+  LaunchContext launch(state);
+  if (!launch)
     return -1;
-  auto stream = hipdnn_ep_state_get_stream(state);
-  auto error = hipdnn_ep_state_get_error_flag_device_ptr(state);
-  if (!stream || !error)
-    return -1;
-  OP_PROFILE(
-      "varlen_causal_conv",
-      [&] {
-        char b[96];
-        snprintf(b, sizeof(b), "t=%lld,b=%lld,c=%lld", (long long)tokens,
-                 (long long)batch, (long long)channels);
-        return std::string(b);
-      },
-      state);
+  auto [stream, error] = launch;
+  OP_PROFILE("varlen_causal_conv",
+             [&] { return convShape(tokens, batch, channels); }, state);
   int status = -1;
   if (batch > 0 && batch < INT64_MAX && present_batch == batch &&
       cumulative_count == batch + 1 && output_tokens == tokens)
@@ -88,22 +102,13 @@ int wrap_varlen_gated_delta_net(
     int64_t cumulative_count, int64_t batch, int64_t present_batch,
     int64_t output_tokens, int64_t key_heads, int64_t value_heads,
     int64_t packed_qkv, float scale, int64_t input_dtype) {
-  if (!state)
+  LaunchContext launch(state);
+  if (!launch)
     return -1;
-  auto stream = hipdnn_ep_state_get_stream(state);
-  auto error = hipdnn_ep_state_get_error_flag_device_ptr(state);
-  if (!stream || !error)
-    return -1;
+  auto [stream, error] = launch;
   OP_PROFILE(
       "varlen_gated_delta_net",
-      [&] {
-        char b[96];
-        snprintf(b, sizeof(b), "t=%lld,b=%lld,hk=%lld,hv=%lld",
-                 (long long)tokens, (long long)batch, (long long)key_heads,
-                 (long long)value_heads);
-        return std::string(b);
-      },
-      state);
+      [&] { return gdnShape(tokens, batch, key_heads, value_heads); }, state);
   int status = -1;
   if (batch > 0 && batch < INT64_MAX && batch == present_batch &&
       cumulative_count == batch + 1 && key_tokens == tokens &&
@@ -127,21 +132,12 @@ int wrap_varlen_causal_conv_updates(
     int64_t channels, int64_t capture_batch, int64_t update_batch,
     int64_t update_capacity, int64_t update_channels, int64_t capacity,
     int64_t input_dtype) {
-  if (!state)
+  LaunchContext launch(state);
+  if (!launch)
     return -1;
-  auto stream = hipdnn_ep_state_get_stream(state);
-  auto error = hipdnn_ep_state_get_error_flag_device_ptr(state);
-  if (!stream || !error)
-    return -1;
-  OP_PROFILE(
-      "varlen_causal_conv_capture",
-      [&] {
-        char b[96];
-        snprintf(b, sizeof(b), "t=%lld,b=%lld,c=%lld", (long long)tokens,
-                 (long long)batch, (long long)channels);
-        return std::string(b);
-      },
-      state);
+  auto [stream, error] = launch;
+  OP_PROFILE("varlen_causal_conv_capture",
+             [&] { return convShape(tokens, batch, channels); }, state);
   int status = -1;
   if (tokens > 0 && tokens <= INT_MAX && batch > 0 && batch <= 65535 &&
       channels > 0 && channels <= INT_MAX / 4 && present_batch == batch &&
@@ -176,12 +172,10 @@ int wrap_gated_delta_net_state_replay(
     RuntimeState *state, void *source, void *capsule, void *destination,
     void *metadata, void *output, int64_t source_count, int64_t capsule_count,
     int64_t destination_count, int64_t output_count) {
-  if (!state)
+  LaunchContext launch(state);
+  if (!launch)
     return -1;
-  auto stream = hipdnn_ep_state_get_stream(state);
-  auto error = hipdnn_ep_state_get_error_flag_device_ptr(state);
-  if (!stream || !error)
-    return -1;
+  auto [stream, error] = launch;
   int status = hipErrorInvalidValue;
   if (source && capsule && destination && metadata && output &&
       source_count > 0 && capsule_count > 0 && output_count > 0 &&
@@ -206,22 +200,13 @@ int wrap_varlen_gated_delta_net_updates(
     int64_t capture_batch, int64_t active_count, int64_t update_batch,
     int64_t update_width, int64_t key_heads, int64_t value_heads,
     int64_t packed_qkv, int64_t capacity, float scale, int64_t input_dtype) {
-  if (!state)
+  LaunchContext launch(state);
+  if (!launch)
     return -1;
-  auto stream = hipdnn_ep_state_get_stream(state);
-  auto error = hipdnn_ep_state_get_error_flag_device_ptr(state);
-  if (!stream || !error)
-    return -1;
+  auto [stream, error] = launch;
   OP_PROFILE(
       "varlen_gated_delta_net_capture",
-      [&] {
-        char b[96];
-        snprintf(b, sizeof(b), "t=%lld,b=%lld,hk=%lld,hv=%lld",
-                 (long long)tokens, (long long)batch, (long long)key_heads,
-                 (long long)value_heads);
-        return std::string(b);
-      },
-      state);
+      [&] { return gdnShape(tokens, batch, key_heads, value_heads); }, state);
   int status = -1;
   if (tokens > 0 && tokens <= INT_MAX && batch > 0 && batch <= 65535 &&
       batch == present_batch && cumulative_count == batch + 1 &&
@@ -275,12 +260,10 @@ int wrap_hybrid_gated_rms_norm(RuntimeState *state, void *input, void *weight,
                                int64_t gate_rows, int64_t output_rows,
                                int64_t width, float epsilon,
                                int64_t input_dtype) {
-  if (!state)
+  LaunchContext launch(state);
+  if (!launch)
     return -1;
-  auto stream = hipdnn_ep_state_get_stream(state);
-  auto error = hipdnn_ep_state_get_error_flag_device_ptr(state);
-  if (!stream || !error)
-    return -1;
+  auto [stream, error] = launch;
   OP_PROFILE(
       "gated_rms_norm",
       [&] {
@@ -303,12 +286,10 @@ int wrap_packed_mrotary_embedding(RuntimeState *state, void *input,
                                   int64_t position_tokens, int64_t cos_length,
                                   int64_t sin_length, int64_t output_tokens,
                                   int64_t heads) {
-  if (!state)
+  LaunchContext launch(state);
+  if (!launch)
     return -1;
-  auto stream = hipdnn_ep_state_get_stream(state);
-  auto error = hipdnn_ep_state_get_error_flag_device_ptr(state);
-  if (!stream || !error)
-    return -1;
+  auto [stream, error] = launch;
   OP_PROFILE(
       "mrotary_embedding",
       [&] {
