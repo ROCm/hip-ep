@@ -71,6 +71,64 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<4x16xf16>,
 
 // -----
 
+// A transpose that only feeds the next matmul is that kernel's input view, not
+// the first kernel's epilogue: the first matmul stores its natural layout and
+// the second reads it transposed through its input transform map.
+
+// CHECK-LABEL: func.func @mlir_matmul_{{[0-9]+}}
+// CHECK-SAME: -> tensor<4x8xf16>
+// CHECK-NOT: hip.transpose
+// CHECK-LABEL: func.func @mlir_transpose_matmul_{{[0-9]+}}
+// CHECK-SAME: (%{{.*}}: tensor<6x8xf16>, %{{.*}}: tensor<4x8xf16>)
+// CHECK: hip.transpose({{.*}}) ins(%{{.*}} : tensor<4x8xf16>)
+// CHECK: hip.matmul
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.transpose
+// CHECK: %[[P:.*]] = hip.rocmlir({{.*}}) @mlir_matmul_{{[0-9]+}} {{.*}} : tensor<4x8xf16>
+// CHECK: hip.rocmlir({{.*}}) @mlir_transpose_matmul_{{[0-9]+}} ins({{.*}}, %[[P]] :
+
+func.func @main_graph(%ctx: !hip.context, %x: tensor<4x16xf16>,
+                      %y: tensor<16x8xf16>,
+                      %a: tensor<6x8xf16>) -> tensor<6x4xf16> {
+  %e = tensor.empty() : tensor<4x8xf16>
+  %mm = hip.matmul(%ctx) ins(%x, %y : tensor<4x16xf16>, tensor<16x8xf16>)
+      outs(%e : tensor<4x8xf16>) : tensor<4x8xf16>
+  %te = tensor.empty() : tensor<8x4xf16>
+  %t = hip.transpose(%ctx) ins(%mm : tensor<4x8xf16>)
+      outs(%te : tensor<8x4xf16>) {perm = [1, 0]} : tensor<8x4xf16>
+  %e2 = tensor.empty() : tensor<6x4xf16>
+  %mm2 = hip.matmul(%ctx) ins(%a, %t : tensor<6x8xf16>, tensor<8x4xf16>)
+      outs(%e2 : tensor<6x4xf16>) : tensor<6x4xf16>
+  return %mm2 : tensor<6x4xf16>
+}
+
+// -----
+
+// A transpose that another op also reads would keep running, so the producer
+// takes it as its epilogue as before.
+
+// CHECK-LABEL: func.func @mlir_matmul_transpose_{{[0-9]+}}
+// CHECK: hip.transpose
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.transpose
+
+func.func @main_graph(%ctx: !hip.context, %x: tensor<4x16xf16>,
+                      %y: tensor<16x8xf16>,
+                      %a: tensor<6x8xf16>) -> (tensor<6x4xf16>, tensor<8x4xf16>) {
+  %e = tensor.empty() : tensor<4x8xf16>
+  %mm = hip.matmul(%ctx) ins(%x, %y : tensor<4x16xf16>, tensor<16x8xf16>)
+      outs(%e : tensor<4x8xf16>) : tensor<4x8xf16>
+  %te = tensor.empty() : tensor<8x4xf16>
+  %t = hip.transpose(%ctx) ins(%mm : tensor<4x8xf16>)
+      outs(%te : tensor<8x4xf16>) {perm = [1, 0]} : tensor<8x4xf16>
+  %e2 = tensor.empty() : tensor<6x4xf16>
+  %mm2 = hip.matmul(%ctx) ins(%a, %t : tensor<6x8xf16>, tensor<8x4xf16>)
+      outs(%e2 : tensor<6x4xf16>) : tensor<6x4xf16>
+  return %mm2, %t : tensor<6x4xf16>, tensor<8x4xf16>
+}
+
+// -----
+
 // A module with no anchor that saves a launch becomes an elementwise kernel.
 
 // CHECK-LABEL: func.func @mlir_{{[a-z0-9_]+}}
@@ -511,4 +569,131 @@ func.func @main_graph(%ctx: !hip.context, %a: tensor<4x2048xf32>,
   %r = hip.add(%ctx) ins(%residual, %m : tensor<4x32xf32>, tensor<4x32xf32>)
       outs(%ae : tensor<4x32xf32>) -> tensor<4x32xf32>
   return %r : tensor<4x32xf32>
+}
+
+// -----
+
+// A transpose that feeds a slice with SSA offsets, and the slice feeds the next
+// matmul. The slice reads its offsets as kernel arguments, which the kernel
+// cannot take, so the slice stays outside. The transpose is then not the
+// kernel's input view either: the producer keeps it as its epilogue.
+
+// CHECK-LABEL: func.func @mlir_matmul_transpose_{{[0-9]+}}
+// CHECK: hip.transpose
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.transpose
+// CHECK: tensor.extract_slice
+// CHECK: hip.rocmlir
+
+func.func @main_graph(%ctx: !hip.context, %x: tensor<4x16xf16>,
+                      %y: tensor<16x8xf16>, %a: tensor<6x4xf16>)
+    -> tensor<6x4xf16> {
+  %c0 = arith.constant 0 : index
+  %e = tensor.empty() : tensor<4x8xf16>
+  %mm = hip.matmul(%ctx) ins(%x, %y : tensor<4x16xf16>, tensor<16x8xf16>)
+      outs(%e : tensor<4x8xf16>) : tensor<4x8xf16>
+  %te = tensor.empty() : tensor<8x4xf16>
+  %t = hip.transpose(%ctx) ins(%mm : tensor<4x8xf16>)
+      outs(%te : tensor<8x4xf16>) {perm = [1, 0]} : tensor<8x4xf16>
+  %s = tensor.extract_slice %t[%c0, %c0] [4, 4] [1, 1]
+      : tensor<8x4xf16> to tensor<4x4xf16>
+  %e2 = tensor.empty() : tensor<6x4xf16>
+  %mm2 = hip.matmul(%ctx) ins(%a, %s : tensor<6x4xf16>, tensor<4x4xf16>)
+      outs(%e2 : tensor<6x4xf16>) : tensor<6x4xf16>
+  return %mm2 : tensor<6x4xf16>
+}
+
+// -----
+
+// A swish is an epilogue of a conv or a gemm, the same as a silu. The kernel
+// keeps hip.swish until convert-hip-to-tosa lowers it inside the kernel, so the
+// swish is absent from main_graph and present in the kernel.
+
+// CHECK-LABEL: func.func @mlir_{{[a-z0-9_]+}}
+// CHECK: hip.conv(
+// CHECK: hip.swish(
+// CHECK: return
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.swish
+// CHECK: hip.rocmlir(
+func.func @main_graph(%ctx: !hip.context, %in: tensor<1x8x4x4xf16>,
+                      %w: tensor<16x8x3x3xf16>, %b: tensor<16xf16>)
+    -> tensor<1x16x4x4xf16> {
+  %e = tensor.empty() : tensor<1x16x4x4xf16>
+  %c = hip.conv(%ctx) ins(%in, %w, %b : tensor<1x8x4x4xf16>,
+                                        tensor<16x8x3x3xf16>, tensor<16xf16>)
+      outs(%e : tensor<1x16x4x4xf16>)
+      {dilations = [1, 1], group = 1 : i64, kernel_shape = [3, 3],
+       pads = [1, 1, 1, 1], strides = [1, 1]} : tensor<1x16x4x4xf16>
+  %se = tensor.empty() : tensor<1x16x4x4xf16>
+  %s = hip.swish(%ctx) ins(%c : tensor<1x16x4x4xf16>)
+      outs(%se : tensor<1x16x4x4xf16>) {alpha = 1.702 : f64} : tensor<1x16x4x4xf16>
+  return %s : tensor<1x16x4x4xf16>
+}
+
+// -----
+
+// A swish straight after a gemm.
+
+// CHECK-LABEL: func.func @mlir_{{[a-z0-9_]+}}
+// CHECK: hip.gemm(
+// CHECK: hip.swish(
+// CHECK-SAME: alpha = 1.702
+// CHECK: return
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.swish
+// CHECK: hip.rocmlir(
+func.func @main_graph(%ctx: !hip.context, %x: tensor<770x512xf16>,
+                      %w: tensor<512x2048xf16>, %b: tensor<2048xf16>,
+                      %w2: tensor<2048x512xf16>, %b2: tensor<512xf16>)
+    -> tensor<770x512xf16> {
+  %e = tensor.empty() : tensor<770x2048xf16>
+  %g = hip.gemm(%ctx) ins(%x, %w, %b : tensor<770x512xf16>,
+                                       tensor<512x2048xf16>, tensor<2048xf16>)
+      outs(%e : tensor<770x2048xf16>) : tensor<770x2048xf16>
+  %se = tensor.empty() : tensor<770x2048xf16>
+  %s = hip.swish(%ctx) ins(%g : tensor<770x2048xf16>)
+      outs(%se : tensor<770x2048xf16>) {alpha = 1.702 : f64}
+      : tensor<770x2048xf16>
+  %ge = tensor.empty() : tensor<770x512xf16>
+  %g2 = hip.gemm(%ctx) ins(%s, %w2, %b2 : tensor<770x2048xf16>,
+                                          tensor<2048x512xf16>, tensor<512xf16>)
+      outs(%ge : tensor<770x512xf16>) : tensor<770x512xf16>
+  return %g2 : tensor<770x512xf16>
+}
+
+// -----
+
+// The swish sits between a reshape of the gemm result and a reshape back, as
+// a transformer MLP over a [batch, sequence, hidden] tensor lowers. The views
+// move into the kernel with it.
+
+// CHECK-LABEL: func.func @mlir_{{[a-z0-9_]+}}
+// CHECK: hip.gemm(
+// CHECK: hip.swish(
+// CHECK: return
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.swish
+// CHECK: hip.rocmlir(
+func.func @main_graph(%ctx: !hip.context, %x: tensor<770x512xf16>,
+                      %w: tensor<512x2048xf16>, %b: tensor<2048xf16>,
+                      %w2: tensor<2048x512xf16>, %b2: tensor<512xf16>)
+    -> tensor<770x512xf16> {
+  %e = tensor.empty() : tensor<770x2048xf16>
+  %g = hip.gemm(%ctx) ins(%x, %w, %b : tensor<770x512xf16>,
+                                       tensor<512x2048xf16>, tensor<2048xf16>)
+      outs(%e : tensor<770x2048xf16>) : tensor<770x2048xf16>
+  %v = tensor.expand_shape %g [[0, 1], [2]] output_shape [10, 77, 2048]
+      : tensor<770x2048xf16> into tensor<10x77x2048xf16>
+  %se = tensor.empty() : tensor<10x77x2048xf16>
+  %s = hip.swish(%ctx) ins(%v : tensor<10x77x2048xf16>)
+      outs(%se : tensor<10x77x2048xf16>) {alpha = 1.702 : f64}
+      : tensor<10x77x2048xf16>
+  %c = tensor.collapse_shape %s [[0, 1], [2]]
+      : tensor<10x77x2048xf16> into tensor<770x2048xf16>
+  %ge = tensor.empty() : tensor<770x512xf16>
+  %g2 = hip.gemm(%ctx) ins(%c, %w2, %b2 : tensor<770x2048xf16>,
+                                          tensor<2048x512xf16>, tensor<512xf16>)
+      outs(%ge : tensor<770x512xf16>) : tensor<770x512xf16>
+  return %g2 : tensor<770x512xf16>
 }
