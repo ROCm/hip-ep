@@ -93,4 +93,89 @@ module {
             none, none, tensor<1x32x4x4xf32>, none, none) -> tensor<1x4x2048xf16>
     return %o : tensor<1x4x2048xf16>
   }
+
+  // CHECK-LABEL: func.func @bias_rank3
+  func.func @bias_rank3(
+      %q:  tensor<1x4x2048xf16>,
+      %k:  tensor<1x4x2048xf16>,
+      %v:  tensor<1x4x2048xf16>,
+      %bias: tensor<32x4x4xf16>) -> tensor<1x4x2048xf16> {
+    %n = "onnx.NoValue"() {value} : () -> none
+    // CHECK-NOT: hip.gqa
+    // CHECK: hip.multi_head_attention
+    %o = "onnx.Custom"(%q, %k, %v, %n, %n, %bias, %n, %n)
+         <{function_name = "MultiHeadAttention"}>
+         {domain_name = "com.microsoft", num_heads = 32 : si64,
+          unidirectional = 0 : si64}
+         : (tensor<1x4x2048xf16>, tensor<1x4x2048xf16>, tensor<1x4x2048xf16>,
+            none, none, tensor<32x4x4xf16>, none, none) -> tensor<1x4x2048xf16>
+    return %o : tensor<1x4x2048xf16>
+  }
+
+  // A key whose hidden size is dynamic does not fit the full-history form and
+  // keeps the default lowering instead of failing the match.
+  // CHECK-LABEL: func.func @full_history_dynamic_hidden
+  func.func @full_history_dynamic_hidden(
+      %q:  tensor<?x?x2048xf16>,
+      %k:  tensor<?x?x?xf16>,
+      %v:  tensor<?x?x?xf16>,
+      %bias: tensor<?x32x?x?xf16>) -> tensor<?x?x2048xf16> {
+    %n = "onnx.NoValue"() {value} : () -> none
+    // CHECK-NOT: hip.gqa
+    // CHECK: hip.multi_head_attention
+    %o = "onnx.Custom"(%q, %k, %v, %n, %n, %bias, %n, %n)
+         <{function_name = "MultiHeadAttention"}>
+         {domain_name = "com.microsoft", num_heads = 32 : si64,
+          unidirectional = 0 : si64}
+         : (tensor<?x?x2048xf16>, tensor<?x?x?xf16>, tensor<?x?x?xf16>,
+            none, none, tensor<?x32x?x?xf16>, none, none)
+         -> tensor<?x?x2048xf16>
+    return %o : tensor<?x?x2048xf16>
+  }
+
+  // Causal (unidirectional = 1) with a bias and an unshared past.
+  // CHECK-LABEL: func.func @causal_with_bias
+  func.func @causal_with_bias(
+      %q:  tensor<?x?x2048xf16>,
+      %k:  tensor<?x?x2048xf16>,
+      %v:  tensor<?x?x2048xf16>,
+      %bias: tensor<?x16x?x?xf16>,
+      %pk: tensor<?x16x?x128xf16>,
+      %pv: tensor<?x16x?x128xf16>)
+      -> (tensor<?x?x2048xf16>, tensor<?x16x?x128xf16>, tensor<?x16x?x128xf16>) {
+    %n = "onnx.NoValue"() {value} : () -> none
+    // CHECK: hip.gqa
+    // CHECK-NOT: no_causal = true
+    // CHECK-NOT: hip.multi_head_attention
+    %o, %pk2, %pv2 = "onnx.Custom"(%q, %k, %v, %n, %n, %bias, %pk, %pv)
+         <{function_name = "MultiHeadAttention"}>
+         {domain_name = "com.microsoft", num_heads = 16 : si64,
+          scale = 8.838835e-02 : f32, unidirectional = 1 : si64}
+         : (tensor<?x?x2048xf16>, tensor<?x?x2048xf16>, tensor<?x?x2048xf16>,
+            none, none, tensor<?x16x?x?xf16>, tensor<?x16x?x128xf16>,
+            tensor<?x16x?x128xf16>)
+         -> (tensor<?x?x2048xf16>, tensor<?x16x?x128xf16>, tensor<?x16x?x128xf16>)
+    return %o, %pk2, %pv2
+        : tensor<?x?x2048xf16>, tensor<?x16x?x128xf16>, tensor<?x16x?x128xf16>
+  }
+
+  // A bias broadcast over batch and heads, [1, 1, S, T], is accepted.
+  // CHECK-LABEL: func.func @broadcast_bias
+  func.func @broadcast_bias(
+      %q:  tensor<?x?x2048xf16>,
+      %k:  tensor<?x?x2048xf16>,
+      %v:  tensor<?x?x2048xf16>,
+      %bias: tensor<1x1x?x?xf16>) -> tensor<?x?x2048xf16> {
+    %n = "onnx.NoValue"() {value} : () -> none
+    // CHECK: hip.gqa
+    // CHECK-SAME: tensor<1x1x?x?xf16>
+    // CHECK-NOT: hip.multi_head_attention
+    %o = "onnx.Custom"(%q, %k, %v, %n, %n, %bias, %n, %n)
+         <{function_name = "MultiHeadAttention"}>
+         {domain_name = "com.microsoft", num_heads = 32 : si64,
+          scale = 1.250000e-01 : f32, unidirectional = 0 : si64}
+         : (tensor<?x?x2048xf16>, tensor<?x?x2048xf16>, tensor<?x?x2048xf16>,
+            none, none, tensor<1x1x?x?xf16>, none, none) -> tensor<?x?x2048xf16>
+    return %o : tensor<?x?x2048xf16>
+  }
 }

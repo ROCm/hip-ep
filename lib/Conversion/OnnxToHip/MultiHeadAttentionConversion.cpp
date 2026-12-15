@@ -313,20 +313,23 @@ mlir::LogicalResult MultiHeadAttentionToHip::matchAndRewrite(
   // history, there is no past, and attention_bias [B, N, S, T] carries the
   // causal and padding mask (unidirectional = 0). Lower to a bidirectional
   // hip.gqa over all T keys; its present cache is internal.
-  if (noExtraInputsButBias && attentionBias && key && value && !pastKey &&
-      !pastValue && !pastSequenceLength && op->getNumResults() == 1 &&
-      unidirectionalAttr.getValue().getSExtValue() == 0) {
+  // The layout checks are part of the condition so that a key that does not
+  // fit (BNSH, dynamic hidden size) falls through to the default lowering.
+  auto fullHistoryTypes = [&]() -> bool {
     auto queryType = mlir::dyn_cast<mlir::RankedTensorType>(query.getType());
     auto keyType = mlir::dyn_cast<mlir::RankedTensorType>(key.getType());
     auto valueType = mlir::dyn_cast<mlir::RankedTensorType>(value.getType());
+    const int64_t heads = numHeadsAttr.getValue().getSExtValue();
+    return queryType && queryType.getRank() == 3 && keyType &&
+           keyType.getRank() == 3 && valueType == keyType &&
+           !keyType.isDynamicDim(2) && heads > 0 &&
+           keyType.getDimSize(2) % heads == 0;
+  };
+  if (noExtraInputsButBias && attentionBias && key && value && !pastKey &&
+      !pastValue && !pastSequenceLength && op->getNumResults() == 1 &&
+      unidirectionalAttr.getValue().getSExtValue() == 0 && fullHistoryTypes()) {
+    auto keyType = mlir::cast<mlir::RankedTensorType>(key.getType());
     const int64_t numHeads = numHeadsAttr.getValue().getSExtValue();
-    if (!queryType || queryType.getRank() != 3 || !keyType ||
-        keyType.getRank() != 3 || !valueType || valueType != keyType ||
-        keyType.isDynamicDim(2) || numHeads <= 0 ||
-        keyType.getDimSize(2) % numHeads != 0)
-      return rewriter.notifyMatchFailure(
-          op, "biased self-attn expects BSH query/key/value with a static "
-              "key hidden size divisible by num_heads");
 
     auto i32Ty = rewriter.getIntegerType(32);
     mlir::Value total = mlir::tensor::DimOp::create(rewriter, loc, key, 1);
