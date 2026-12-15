@@ -27,6 +27,18 @@ add_test(NAME Loom.FormatBlindRecipes
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/format_blind_recipes.py"
           "${PROJECT_SOURCE_DIR}")
 
+add_test(NAME Loom.ScheduleInputs
+  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/schedule_inputs.py"
+          "${_loom_schedules}/schedule_library.py")
+
+add_test(NAME Loom.ScheduleInterpolate
+  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/schedule_interpolate_test.py"
+          "${_loom_schedules}")
+
+add_test(NAME Loom.ScheduleGenerator
+  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/schedule_generate_test.py"
+          "${_loom_schedules}/schedule_generate.py")
+
 # The decoder block layouts in the C++ registry; built only with
 # HIP_EP_ENABLE_LOOM, so builds without the backend compile no Loom code.
 if(HIP_EP_ENABLE_LOOM)
