@@ -179,14 +179,19 @@ bool runSelect(hipStream_t stream, int64_t rows, int64_t n, int64_t k,
   return true;
 }
 
-/// Rows with many ties at the k-th value (a few distinct values): the picks
-/// must be exactly every larger element in index order, then the equal ones of
-/// the lowest indices - the same on every run, whatever order the threads take.
-bool runSelectTies(hipStream_t stream, int64_t rows, int64_t n, int64_t k,
-                   const char *name) {
-  std::vector<float> input(static_cast<size_t>(rows * n));
-  for (size_t i = 0; i < input.size(); ++i)
-    input[i] = std::floor(4.0f * std::sin(0.37f * static_cast<float>(i)));
+/// The host's view of the kernel's order: an F32's bits ordered as the values
+/// are, so -0 sorts below +0 and the tie rule is on identical keys.
+uint32_t orderedKey(float value) {
+  uint32_t bits;
+  std::memcpy(&bits, &value, 4);
+  return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+}
+
+/// hip_select_top_k on `input` (rows of n) four times: every run must give the
+/// same picks, and they must be exactly every larger element in index order,
+/// then the equal ones of the lowest indices.
+bool runSelectExact(hipStream_t stream, const std::vector<float> &input,
+                    int64_t rows, int64_t n, int64_t k, const char *name) {
   DeviceBuffer dInput(input.size() * 4), dOutput(static_cast<size_t>(rows * k) * 4);
   if (!upload(dInput, input))
     return false;
@@ -208,15 +213,18 @@ bool runSelectTies(hipStream_t stream, int64_t rows, int64_t n, int64_t k,
   }
   for (int64_t r = 0; r < rows; ++r) {
     const float *row = input.data() + r * n;
-    std::vector<float> sorted(row, row + n);
-    std::sort(sorted.begin(), sorted.end(), std::greater<float>());
-    const float kth = sorted[static_cast<size_t>(k - 1)];
+    std::vector<uint32_t> keys(static_cast<size_t>(n));
+    for (int64_t i = 0; i < n; ++i)
+      keys[static_cast<size_t>(i)] = orderedKey(row[i]);
+    std::vector<uint32_t> sorted(keys);
+    std::sort(sorted.begin(), sorted.end(), std::greater<uint32_t>());
+    const uint32_t kth = sorted[static_cast<size_t>(k - 1)];
     std::vector<int32_t> want;
     for (int64_t i = 0; i < n; ++i)
-      if (row[i] > kth)
+      if (keys[static_cast<size_t>(i)] > kth)
         want.push_back(static_cast<int32_t>(i));
     for (int64_t i = 0; i < n && static_cast<int64_t>(want.size()) < k; ++i)
-      if (row[i] == kth)
+      if (keys[static_cast<size_t>(i)] == kth)
         want.push_back(static_cast<int32_t>(i));
     if (!std::equal(want.begin(), want.end(), first.begin() + r * k)) {
       std::printf("  %-48s FAILED (row %lld)\n", name,
@@ -226,6 +234,60 @@ bool runSelectTies(hipStream_t stream, int64_t rows, int64_t n, int64_t k,
   }
   std::printf("  %-48s passed\n", name);
   return true;
+}
+
+/// Rows with many ties at the k-th value (a few distinct values).
+bool runSelectTies(hipStream_t stream, int64_t rows, int64_t n, int64_t k,
+                   const char *name) {
+  std::vector<float> input(static_cast<size_t>(rows * n));
+  for (size_t i = 0; i < input.size(); ++i)
+    input[i] = std::floor(4.0f * std::sin(0.37f * static_cast<float>(i)));
+  return runSelectExact(stream, input, rows, n, k, name);
+}
+
+/// Boundary rows, each checked against the exact rule:
+///  - a partial last tile that must supply picks: n = 300, the larger values
+///    and the tie quota both reach into elements 256..299;
+///  - every element equal (the quota spans whole tiles), k = 1 and k = n;
+///  - masked rows: ties at minus infinity, and -0 against +0 (ordered keys).
+bool runSelectBoundaries(hipStream_t stream) {
+  const float inf = std::numeric_limits<float>::infinity();
+  bool passed = true;
+  {  // n = 300, k = 7: larger 5.0 at 10, 260, 299; ties 1.0 at 5, 256, 270, 280, 290
+    std::vector<float> row(300, 0.0f);
+    for (int i : {10, 260, 299})
+      row[static_cast<size_t>(i)] = 5.0f;
+    for (int i : {5, 256, 270, 280, 290})
+      row[static_cast<size_t>(i)] = 1.0f;
+    passed &= runSelectExact(stream, row, 1, 300, 7, "select: picks from a partial tile");
+  }
+  {
+    std::vector<float> row(513, 2.0f);
+    passed &= runSelectExact(stream, row, 1, 513, 257, "select: all equal, 257 of 513");
+  }
+  {
+    std::vector<float> row(257);
+    for (size_t i = 0; i < row.size(); ++i)
+      row[i] = static_cast<float>(i % 3);
+    passed &= runSelectExact(stream, row, 1, 257, 1, "select: ties, k = 1");
+  }
+  {
+    std::vector<float> row(300);
+    for (size_t i = 0; i < row.size(); ++i)
+      row[i] = std::floor(3.0f * std::cos(0.11f * static_cast<float>(i)));
+    passed &= runSelectExact(stream, row, 1, 300, 300, "select: k = n");
+  }
+  {  // masked scores: 4 finite values, the rest minus infinity; k reaches into the ties
+    std::vector<float> row(600, -inf);
+    for (int i : {3, 299, 400, 512})
+      row[static_cast<size_t>(i)] = 1.0f;
+    passed &= runSelectExact(stream, row, 1, 600, 64, "select: ties at minus infinity");
+  }
+  {  // -0 sorts below +0: k = 1 picks the +0 at index 1
+    std::vector<float> row = {-0.0f, 0.0f, -1.0f};
+    passed &= runSelectExact(stream, row, 1, 3, 1, "select: -0 below +0");
+  }
+  return passed;
 }
 
 /// Picks of plain cells or of blocks of `members` cells; with `score` a pick
@@ -326,6 +388,7 @@ int main() {
   passed &= runSelect(stream, 3, 2048, 512, "select: 512 of 2048");
   passed &= runSelectTies(stream, 3, 2048, 512, "select: ties, lowest indices");
   passed &= runSelectTies(stream, 2, 300, 7, "select: ties, a short tail tile");
+  passed &= runSelectBoundaries(stream);
   passed &= runMask(stream, false, false, false, "mask: plain picks");
   passed &= runMask(stream, false, true, true, "mask: scored picks, extra");
   passed &= runMask(stream, true, true, false, "mask: picks of blocks");

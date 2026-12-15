@@ -5021,8 +5021,11 @@ HIP_KERNEL_API int hip_lightning_indexer(void *stream, const float *q,
                                          int64_t mask_rows, int k_bytes,
                                          int mask_bytes);
 
-/* Per row of `rows` F32 rows of n, the I32 indices of its k largest (k <= n),
- * in no order (GGML's TOP_K; llama.cpp's ggml path). */
+/* Per row of `rows` F32 rows of n, the I32 indices of its k largest (k <= n)
+ * (GGML's TOP_K, whose order is unspecified; llama.cpp's ggml path): every
+ * larger element in index order, then the ones equal to the k-th largest of
+ * the lowest indices, the same on every run. Values compare as ordered F32
+ * keys (-0 below +0, NaN above infinity). */
 HIP_KERNEL_API int hip_select_top_k(void *stream, const float *input,
                                     int32_t *output, int64_t rows, int64_t n,
                                     int64_t k);
