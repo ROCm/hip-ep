@@ -60,6 +60,12 @@ def _out_params(storage, mean, slice_len):
     that of slice_len inputs."""
     scale, zero_point = _IN[storage]
     grow = 1.0 if mean else float(slice_len) ** 0.5
+    # A long sum of 16-bit codes is fused only when an output step is well
+    # above the fp32 rounding of the dequantized sum (the float chain is then
+    # not what decides the code), which takes a scale that grows with the
+    # slice.
+    if not mean and np.iinfo(storage).bits == 16 and slice_len > 64:
+        grow = float(slice_len)
     info = np.iinfo(storage)
     # The factor is not a ratio of small integers: with one (0.7, say) a
     # fraction of the exact results are rounding ties, which the exact kernel
