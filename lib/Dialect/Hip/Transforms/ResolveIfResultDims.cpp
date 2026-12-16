@@ -63,6 +63,9 @@ constexpr unsigned kMaxDepth = 512;
 // A Gather with a host-computed index is rebuilt as one select per data
 // element, so only shape-sized data takes that path.
 constexpr int64_t kMaxSelectedGatherElements = 16;
+// Reading a file- or memory-backed carrier interns a copy of its data in the
+// context for the rest of the compile, so only shape-sized ones are read.
+constexpr int64_t kMaxExternalCarrierElements = 4096;
 
 /// Rebuilds sizes of values in one branch function as caller-side host
 /// arithmetic on the hip.if captures. Branch argument 0 is the context;
@@ -480,11 +483,9 @@ private:
     } else if (auto carrier = dyn_cast<ConstantOp>(def)) {
       // Inline or file-backed; an external initializer keeps its file range.
       // A memory-backed initializer is read only on the trusted path.
-      FailureOr<DenseElementsAttr> data =
-          readConstantData(carrier, ty, allowMemorySources);
-      if (failed(data))
+      dense = carrierData(carrier, ty);
+      if (!dense)
         return failure();
-      dense = *data;
     }
     if (dense) {
       auto intTy = dyn_cast<IntegerType>(dense.getElementType());
@@ -729,10 +730,28 @@ private:
     return failure();
   }
 
+  /// The data of \p carrier, read once per carrier, or null when it cannot be
+  /// read or is an external carrier larger than kMaxExternalCarrierElements.
+  DenseElementsAttr carrierData(ConstantOp carrier, RankedTensorType ty) {
+    auto [it, inserted] = carriers.try_emplace(carrier, DenseElementsAttr());
+    if (!inserted)
+      return it->second;
+    if (carrier.getSourceKind() != ConstantOp::SourceKind::Inline &&
+        (!ty.hasStaticShape() ||
+         ty.getNumElements() > kMaxExternalCarrierElements))
+      return nullptr;
+    FailureOr<DenseElementsAttr> data =
+        readConstantData(carrier, ty, allowMemorySources);
+    if (succeeded(data))
+      it->second = *data;
+    return it->second;
+  }
+
   OpBuilder &b;
   func::FuncOp branch;
   ValueRange captures;
   bool allowMemorySources;
+  llvm::DenseMap<Operation *, DenseElementsAttr> carriers;
   llvm::DenseMap<std::pair<Value, int64_t>, Value> dims;
   llvm::DenseMap<Value, Value> scalars;
   llvm::DenseMap<std::pair<Value, int64_t>, Value> elements;
