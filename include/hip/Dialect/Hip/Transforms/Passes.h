@@ -5,6 +5,7 @@
 #ifndef HIP_PASSES_H
 #define HIP_PASSES_H
 
+#include "mlir/IR/BuiltinOps.h"
 #include "mlir/Pass/Pass.h"
 #include <cstdint>
 #include <memory>
@@ -62,6 +63,13 @@ createGenerateInterfacePass(const CompilationOptionsT &options);
 /// its converter. False for any other op. The rocMLIR fusion keeps an op that
 /// fails this out of a rock kernel, where one unconverted op fails the kernel.
 bool isTosaExpressiblePointwiseOp(mlir::Operation *op);
+
+/// Whether no op of `@main_graph` (ONNX IR) mixes the samples of the batch
+/// carried at dim 0 of its dynamic-batch arguments, so that a batch can be
+/// padded up to a larger compiled one. When false, `reason` names the first
+/// op that does (or that the analysis does not know). See
+/// hip-check-batch-independence.
+bool isBatchIndependent(mlir::ModuleOp module, std::string &reason);
 
 } // namespace hip
 } // namespace mlir
