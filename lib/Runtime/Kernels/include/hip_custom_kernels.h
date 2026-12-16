@@ -1919,6 +1919,16 @@ HIP_KERNEL_API int hip_arg_max(void* stream, const void* data, void* indices,
                                int64_t rank, const int64_t* data_shape,
                                int hip_dtype);
 
+// Optional scratch for a parallel last-axis reduction. The caller owns the
+// workspace until all work submitted on stream has finished.
+HIP_KERNEL_API size_t hip_arg_max_workspace_bytes(int64_t axis, int64_t rank,
+                                                   const int64_t* data_shape,
+                                                   int hip_dtype);
+HIP_KERNEL_API int hip_arg_max_with_workspace(
+    void* stream, const void* data, void* indices, int64_t axis,
+    int64_t select_last_index, int64_t rank, const int64_t* data_shape,
+    int hip_dtype, void* workspace, size_t workspace_bytes);
+
 HIP_KERNEL_API int hip_scatter_elements(
     void* stream,
     const void* data,
