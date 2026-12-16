@@ -1413,9 +1413,12 @@ inline mlir::IntegerType getQdqKernelOutput(mlir::Operation *op,
 /// exact, where the float chain rounds in fp32. This tells whether the two
 /// agree: static, non-empty shapes; no dequantized value and no sum of a
 /// slice near the fp32 range; and the fp32 rounding of the float chain's sum
-/// (a pairwise sum of n terms, taken as log2(n) + 2 roundings of its largest
-/// value) below a quarter of an output code, so that the chain is not what
-/// decides the code away from a tie.
+/// below a quarter of an output code, so that the chain is not what decides
+/// the code away from a tie. The float kernel adds the n terms of a slice in
+/// a block of up to 256 threads, each thread its share one after the other,
+/// and then the threads' sums pairwise; a term goes through at most that many
+/// additions, each taken as a rounding of the sum's largest value, and two
+/// more for the dequantize and the division.
 inline bool qdqReductionMatchesFloatChain(mlir::hip::DequantizeLinearOp dq,
                                           mlir::hip::QuantizeLinearOp q,
                                           bool mean) {
@@ -1437,7 +1440,10 @@ inline bool qdqReductionMatchesFloatChain(mlir::hip::DequantizeLinearOp dq,
   double largestSum = largest * terms;
   if (!(largestSum < static_cast<double>(std::numeric_limits<float>::max())))
     return false;
-  double roundings = std::log2(terms) + 2.0;
+  double block = 1.0;
+  while (block < terms && block < 256.0)
+    block *= 2.0;
+  double roundings = std::ceil(terms / block) + std::log2(block) + 2.0;
   double error =
       roundings * std::ldexp(1.0, -24) * (mean ? largest : largestSum);
   return error < 0.25 * static_cast<double>(*outScale);

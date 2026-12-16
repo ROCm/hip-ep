@@ -194,14 +194,14 @@ LogicalResult absorbPassThrough(Operation *op, PatternRewriter &rewriter) {
   Value newInput = q;
   RankedTensorType ropeType = qType;
   if (expand) {
-    auto collapsedType =
-        RankedTensorType::get({qType.getDimSize(0), qType.getDimSize(1),
-                               qType.getDimSize(2) * qType.getDimSize(3)},
-                              qType.getElementType());
     if (qType.getRank() != 4 ||
         collapse.getReassociationIndices() !=
             SmallVector<ReassociationIndices>{{0}, {1}, {2, 3}})
       return rewriter.notifyMatchFailure(op, "unexpected reshape");
+    auto collapsedType =
+        RankedTensorType::get({qType.getDimSize(0), qType.getDimSize(1),
+                               qType.getDimSize(2) * qType.getDimSize(3)},
+                              qType.getElementType());
     newInput = tensor::CollapseShapeOp::create(
         rewriter, loc, collapsedType, q, collapse.getReassociationIndices());
     ropeType = collapsedType;

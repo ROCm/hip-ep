@@ -5,6 +5,7 @@
 
 #include "hip/Conversion/HipToTosa/HipToTosaLegality.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/IR/HipQdqIo.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "hip/debug_log.h"
 
@@ -3353,8 +3354,9 @@ struct TosaPoolWindow {
 // hip.pool's ONNX-shaped configuration space has a TOSA spelling. The rest has
 // no entry here and stays a hip.pool that ends the fusion chain.
 std::optional<TosaPoolWindow> getTosaPoolWindow(PoolOp op) {
-  // MaxPool's Indices result has no TOSA equivalent.
-  if (op.getNumResults() != 1)
+  // MaxPool's Indices result has no TOSA equivalent, and neither has a pool
+  // that converts between the quantization parameters of its two ends.
+  if (op.getNumResults() != 1 || getQdqIo(op.getOperation()))
     return std::nullopt;
   auto inTy = dyn_cast<RankedTensorType>(op.getInput().getType());
   auto outTy = dyn_cast<RankedTensorType>(op.getResult(0).getType());

@@ -312,9 +312,10 @@ extern "C" int hip_reduce_product(void* stream, const void* lhs,
   }
 
   hipStream_t hip_stream = static_cast<hipStream_t>(stream);
-  // 32-bit index arithmetic when both operands and the run fit.
+  // 32-bit index arithmetic when both operands and the run fit, the run with
+  // room for the last step of a block's loop over it.
   const bool narrow = l.lhsElements <= INT_MAX && l.rhsElements <= INT_MAX &&
-                      run <= INT_MAX;
+                      run <= static_cast<int64_t>(INT_MAX) - kRpBlock;
   CUSTOM_KERNELS_DEBUG_LOG(
       "[custom_kernels] hip_reduce_product: dtype=%d rank=%d axes=[%d,%d) "
       "run=%lld outputs=%lld mean=%d kernel=%s index=%d\n",

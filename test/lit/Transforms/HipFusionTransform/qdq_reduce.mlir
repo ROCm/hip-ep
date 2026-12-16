@@ -314,6 +314,45 @@ func.func @sum_finer_than_float_rounding_stays(%ctx: !hip.context,
 
 // -----
 
+// KEEP: a long mean of 16-bit codes. The float chain adds 65536 values of up
+// to 2^16 input steps, hundreds of them one after the other in each thread,
+// and the rounding of that sum is not far below the output step.
+// CHECK-LABEL: func.func @long_mean_of_wide_codes_stays
+// CHECK:         %[[DQ:.*]] = hip.dequantize_linear
+// CHECK:         %[[R:.*]] = hip.reduce_mean(%{{.*}}) ins(%[[DQ]],
+// CHECK:         %[[Q:.*]] = hip.quantize_linear(%{{.*}}) ins(%[[R]],
+// CHECK:         return %[[Q]]
+func.func @long_mean_of_wide_codes_stays(%ctx: !hip.context,
+    %x: tensor<4x65536xi16>) -> tensor<4xi16> {
+  %s0 = hip.constant {value = dense<1.000000e-01> : tensor<f32>} : tensor<f32>
+  %s1 = hip.constant {value = dense<1.250000e-01> : tensor<f32>} : tensor<f32>
+  %z = hip.constant {value = dense<0> : tensor<i16>} : tensor<i16>
+  %axes = hip.constant {value = dense<[1]> : tensor<1xi64>} : tensor<1xi64>
+
+  %e0 = tensor.empty() : tensor<4x65536xf32>
+  %dq = hip.dequantize_linear(%ctx)
+      ins(%x, %s0 : tensor<4x65536xi16>, tensor<f32>)
+      zero_point(%z : tensor<i16>)
+      outs(%e0 : tensor<4x65536xf32>)
+      {axis = 1 : i64, block_size = 0 : i64} : tensor<4x65536xf32>
+
+  %e1 = tensor.empty() : tensor<4xf32>
+  %r = hip.reduce_mean(%ctx) ins(%dq, %axes : tensor<4x65536xf32>, tensor<1xi64>)
+      outs(%e1 : tensor<4xf32>) {keepdims = 0 : i64, reduced_axes = array<i64: 1>} : tensor<4xf32>
+
+  %e2 = tensor.empty() : tensor<4xi16>
+  %q = hip.quantize_linear(%ctx)
+      ins(%r, %s1 : tensor<4xf32>, tensor<f32>)
+      zero_point(%z : tensor<i16>)
+      outs(%e2 : tensor<4xi16>)
+      {axis = 1 : i64, block_size = 0 : i64, precision = 0 : i64,
+       saturate = 1 : i64} : tensor<4xi16>
+
+  return %q : tensor<4xi16>
+}
+
+// -----
+
 // KEEP: a mean over an empty axis. The float chain gives NaN and the
 // quantize its lowest code; the three ops are left to do that.
 // CHECK-LABEL: func.func @mean_of_empty_slice_stays
