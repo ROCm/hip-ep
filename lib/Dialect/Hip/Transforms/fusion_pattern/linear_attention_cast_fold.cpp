@@ -45,28 +45,6 @@ bool hasElementType(mlir::Value v, bool (mlir::Type::*is)() const) {
   return type && (type.getElementType().*is)();
 }
 
-/// The f16 -> f32 hip.cast defining \p v, or null.
-mlir::hip::CastOp widening(mlir::Value v, mlir::Value ctx) {
-  auto cast = v.getDefiningOp<mlir::hip::CastOp>();
-  if (!cast || cast.getCtx() != ctx ||
-      !hasElementType(cast.getInput(), &mlir::Type::isF16) ||
-      !hasElementType(v, &mlir::Type::isF32))
-    return nullptr;
-  return cast;
-}
-
-/// The only value reader of \p v when it is an f32 -> f16 hip.cast, or null.
-mlir::hip::CastOp narrowingUser(mlir::Value v, mlir::Value ctx) {
-  mlir::hip::CastOp cast;
-  for (mlir::Operation *user : v.getUsers())
-    if (!mlir::isa<mlir::tensor::DimOp>(user))
-      cast = mlir::dyn_cast<mlir::hip::CastOp>(user);
-  if (!cast || cast.getCtx() != ctx || !hasSingleValueUse(v, cast) ||
-      !hasElementType(cast->getResult(0), &mlir::Type::isF16))
-    return nullptr;
-  return cast;
-}
-
 struct LinearAttentionCastFold
     : public mlir::OpRewritePattern<mlir::hip::LinearAttentionOp> {
   using OpRewritePattern::OpRewritePattern;
@@ -92,14 +70,14 @@ struct LinearAttentionCastFold
       operands.push_back(&op.getDecayMutable()[0]);
     llvm::SmallVector<mlir::hip::CastOp, 5> casts;
     for (mlir::OpOperand *operand : operands) {
-      mlir::hip::CastOp cast = widening(operand->get(), ctx);
+      mlir::hip::CastOp cast = widenedF16Cast(operand->get(), ctx);
       if (!cast)
         return rewriter.notifyMatchFailure(op, "operand is not a widened f16");
       casts.push_back(cast);
     }
     mlir::Value result = op->getResult(0);
     mlir::Value state = op->getResult(1);
-    mlir::hip::CastOp narrow = narrowingUser(result, ctx);
+    mlir::hip::CastOp narrow = narrowingF16User(result, ctx);
     if (!narrow)
       return rewriter.notifyMatchFailure(op, "output is not narrowed to f16");
 
@@ -135,18 +113,8 @@ struct LinearAttentionCastFold
     // Several operands may share one cast; erase each cast once.
     llvm::SmallSetVector<mlir::hip::CastOp, 5> uniqueCasts(casts.begin(),
                                                            casts.end());
-    for (mlir::hip::CastOp cast : uniqueCasts) {
-      mlir::Value widened = cast->getResult(0);
-      if (!llvm::all_of(widened.getUsers(), [](mlir::Operation *user) {
-            return mlir::isa<mlir::tensor::DimOp>(user);
-          }))
-        continue;
-      retargetShapeQueries(rewriter, widened, cast.getInput());
-      mlir::Operation *init = cast.getOutput().getDefiningOp();
-      rewriter.eraseOp(cast);
-      if (init && mlir::isOpTriviallyDead(init))
-        rewriter.eraseOp(init);
-    }
+    for (mlir::hip::CastOp cast : uniqueCasts)
+      eraseCastIfOnlyQueried(rewriter, cast);
     return mlir::success();
   }
 };
@@ -226,7 +194,7 @@ struct LinearAttentionGateFold
             softplus->getResult(0).getType() == g.getType()) {
           if (ioElem.isF32()) {
             decay = raw;
-          } else if (auto cast = widening(raw, ctx);
+          } else if (auto cast = widenedF16Cast(raw, ctx);
                      cast && cast.getInput().getType() ==
                                  mlir::RankedTensorType::get(gType.getShape(),
                                                              ioElem)) {

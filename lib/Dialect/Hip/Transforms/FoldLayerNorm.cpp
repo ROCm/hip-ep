@@ -915,55 +915,6 @@ bool isF16OrF32(Value v) {
   return elem.isF16() || elem.isF32();
 }
 
-/// The f16 source of a widening f16 -> f32 hip.cast defining \p v, or null.
-/// The widening is exact, so a norm reading the source sees the same values.
-mlir::hip::CastOp widenedF16Cast(Value v, Value ctx) {
-  auto cast = v.getDefiningOp<mlir::hip::CastOp>();
-  if (!cast || cast.getCtx() != ctx)
-    return nullptr;
-  auto src = mlir::dyn_cast<mlir::RankedTensorType>(cast.getInput().getType());
-  auto dst = mlir::dyn_cast<mlir::RankedTensorType>(v.getType());
-  if (!src || !dst || !src.getElementType().isF16() ||
-      !dst.getElementType().isF32())
-    return nullptr;
-  return cast;
-}
-
-/// The only value reader of \p v when it is an f32 -> f16 hip.cast, or null.
-/// The norm kernels round their fp32 result once, so writing f16 directly
-/// gives the bytes the f32 store plus the cast produced.
-mlir::hip::CastOp narrowingF16User(Value v, Value ctx) {
-  auto type = mlir::dyn_cast<mlir::RankedTensorType>(v.getType());
-  if (!type || !type.getElementType().isF32())
-    return nullptr;
-  mlir::hip::CastOp cast;
-  for (Operation *user : v.getUsers())
-    if (!mlir::isa<mlir::tensor::DimOp>(user))
-      cast = mlir::dyn_cast<mlir::hip::CastOp>(user);
-  if (!cast || cast.getCtx() != ctx || !hasSingleValueUse(v, cast))
-    return nullptr;
-  auto out = mlir::dyn_cast<mlir::RankedTensorType>(cast.getType(0));
-  if (!out || !out.getElementType().isF16())
-    return nullptr;
-  return cast;
-}
-
-/// Erases a cast whose remaining readers only query its shape, pointing those
-/// queries at its same-shaped input.
-void eraseIfOnlyQueried(mlir::PatternRewriter &rewriter,
-                        mlir::hip::CastOp cast) {
-  Value result = cast->getResult(0);
-  if (!llvm::all_of(result.getUsers(), [](Operation *user) {
-        return mlir::isa<mlir::tensor::DimOp>(user);
-      }))
-    return;
-  retargetShapeQueries(rewriter, result, cast.getInput());
-  Operation *init = cast.getOutput().getDefiningOp();
-  rewriter.eraseOp(cast);
-  if (init && mlir::isOpTriviallyDead(init))
-    rewriter.eraseOp(init);
-}
-
 /// An fp16 model that normalizes in fp32 wraps each norm as
 ///   cast f16->f32 -> rms_norm f32 -> cast f32->f16.
 /// Both casts fold into the norm, which reads and writes the f16 tensors
@@ -981,7 +932,7 @@ struct RmsNormCastFold : public mlir::OpRewritePattern<mlir::hip::RmsNormOp> {
     if (auto cast = widenedF16Cast(rms.getInput(), ctx)) {
       rewriter.modifyOpInPlace(
           rms, [&] { rms.getInputMutable().assign(cast.getInput()); });
-      eraseIfOnlyQueried(rewriter, cast);
+      eraseCastIfOnlyQueried(rewriter, cast);
       return mlir::success();
     }
     if (auto cast = narrowingF16User(rms->getResult(0), ctx)) {
@@ -1086,7 +1037,7 @@ struct GatedRmsNormCastFold
       if (auto cast = widenedF16Cast(operand->get(), ctx)) {
         rewriter.modifyOpInPlace(norm,
                                  [&] { operand->assign(cast.getInput()); });
-        eraseIfOnlyQueried(rewriter, cast);
+        eraseCastIfOnlyQueried(rewriter, cast);
         return mlir::success();
       }
     }
