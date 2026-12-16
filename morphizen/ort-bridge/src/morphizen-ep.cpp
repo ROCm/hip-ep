@@ -17,6 +17,7 @@
 #include <cctype>
 #include <filesystem>
 #include <google/protobuf/util/json_util.h>
+#include <limits>
 #include <set>
 #include <string_view>
 
@@ -36,6 +37,8 @@ DEF_ENV_PARAM_2(
     std::string)
 DEF_ENV_PARAM(MORPHIZEN_DEBUG_MORPHIZEN_EP, "0")
 DEF_ENV_PARAM(XLNX_ABI_2_0_CLONE_EXTERNAL_DATA_THRESHOLD, "127")
+DEF_ENV_PARAM_2(HIPDNN_EP_MAX_DYNAMIC_BATCH, "", std::string)
+DEF_ENV_PARAM_2(HIPDNN_EP_COMPILE_BATCHES, "", std::string)
 #define MY_LOG(n) LOG_IF(INFO, ENV_PARAM(MORPHIZEN_DEBUG_MORPHIZEN_EP) >= n)
 namespace morphizen {
 
@@ -354,6 +357,21 @@ OrtStatus *ORT_API_CALL MorphiZenEP::OnRunEndImpl(
   return nullptr;
 }
 
+// max_dynamic_batch / compile_batches (provider option, else env var) asks
+// for dynamic-batch specializations; see compile_batch_specializations in
+// backend-mlir-compiler/level-1-pass/src/pass_main.cpp.
+bool MorphiZenEP::dynamic_batch_requested() const {
+  auto option = [&](const char *key, const std::string &env) {
+    auto it = provider_options_.find(key);
+    return it != provider_options_.end() ? it->second : env;
+  };
+  const std::string max_batch =
+      option("max_dynamic_batch", ENV_PARAM(HIPDNN_EP_MAX_DYNAMIC_BATCH));
+  return (!max_batch.empty() && max_batch != "0") ||
+         !option("compile_batches", ENV_PARAM(HIPDNN_EP_COMPILE_BATCHES))
+              .empty();
+}
+
 // A compiled subgraph has one runtime state (output allocator slot, pools,
 // stream) that concurrent Run calls on one session would share, so ORT must
 // serialize them. MlirCustomOp::Compute also locks, for hosts that wrap this EP
@@ -427,6 +445,12 @@ MorphiZenEP::GetCapability(OrtGraphWrapper &graph_viewer,
     ir_config.external_data_threshold = static_cast<size_t>(std::stoull(
         provider_options_.at("XLNX_model_clone_external_data_threshold")));
   }
+  // Dynamic batch compiles more copies of this graph from its serialized IR,
+  // at session creation and when a new batch first runs. Initializers above
+  // the threshold are referenced by address and released once the session is
+  // compiled, so copy all of them into the IR.
+  if (dynamic_batch_requested())
+    ir_config.external_data_threshold = std::numeric_limits<size_t>::max();
   MY_LOG(2) << "IRConverter external_data_threshold: "
             << ir_config.external_data_threshold;
   auto ir_model = ir_converter(*this, graph_viewer.get(), ir_config);

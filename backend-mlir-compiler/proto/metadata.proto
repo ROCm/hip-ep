@@ -20,6 +20,24 @@ message Metadata {
   // cache identity does not cover the arch or HIPDNN_EP_ROCMLIR, so the EP
   // refuses to load an artifact whose value differs from the current one.
   string rocmlir_arch = 5;
+  // Dynamic batch (provider options max_dynamic_batch / compile_batches):
+  // artifacts compiled for one static batch each. Empty when it is off; then
+  // artifact_filename, compiled for the model's dynamic shapes, runs every
+  // call.
+  repeated Specialization specializations = 6;
+  // The ONNX-dialect bytecode the artifacts were compiled from, kept in the
+  // file system so a batch above the largest bucket can be compiled at run
+  // time. Empty when dynamic batch is off.
+  string source_bytecode = 7;
+  // No op mixes the samples of a batch (mlir::hip::isBatchIndependent), so
+  // a batch may run padded up to a larger specialization.
+  bool batch_independent = 8;
+}
+
+message Specialization {
+  // The size of dim 0 of every input whose dim 0 is dynamic.
+  int64 batch = 1;
+  string artifact_filename = 2;
 }
 
 message Input {
