@@ -199,6 +199,12 @@ endfunction()
 # For multi-config generators, creates per-config object files.
 #------------------------------------------------------------------------------
 function(_hip_compile_sources TARGET_NAME HIP_SOURCES INCLUDE_DIRS COMPILE_OPTS ARCH_LIST OUTPUT_OBJS)
+    # hipcc writes a depfile per object (-MMD below) so that editing a header a
+    # kernel includes rebuilds that kernel. This file requires only CMake 3.18,
+    # which leaves CMP0116 (Ninja DEPFILE path handling) unset and warns.
+    if(POLICY CMP0116)
+        cmake_policy(SET CMP0116 NEW)
+    endif()
     _hip_get_arch_flags("${ARCH_LIST}" arch_flags)
     # Compress the embedded HIP fatbin (clang-offload-bundler -compress).
     # Decompressed once by the HIP runtime at load; clang default is off.
@@ -306,6 +312,7 @@ function(_hip_compile_sources TARGET_NAME HIP_SOURCES INCLUDE_DIRS COMPILE_OPTS 
                 COMMAND ${CMAKE_COMMAND} -E env ${HIPCC_ENV} ${HIPCC_EXECUTABLE}
                     -c "${source_abs}"
                     -o "${output_obj}"
+                    -MMD -MF "${output_obj}.d" -MT "${output_obj}"
                     ${arch_flags}
                     ${include_flags}
                     ${define_flags}
@@ -322,6 +329,7 @@ function(_hip_compile_sources TARGET_NAME HIP_SOURCES INCLUDE_DIRS COMPILE_OPTS 
                     ${HIP_COMPILE_OPTIONS}
                     ${COMPILE_OPTS}
                 DEPENDS ${source_abs} ${source_extra_dependencies}
+                DEPFILE "${output_obj}.d"
                 COMMENT "Compiling HIP source: ${source_name}.hip ($<CONFIG>)"
                 VERBATIM
                 COMMAND_EXPAND_LISTS
@@ -350,6 +358,7 @@ function(_hip_compile_sources TARGET_NAME HIP_SOURCES INCLUDE_DIRS COMPILE_OPTS 
                 COMMAND ${CMAKE_COMMAND} -E env ${HIPCC_ENV} ${HIPCC_EXECUTABLE}
                     -c "${source_abs}"
                     -o "${output_obj}"
+                    -MMD -MF "${output_obj}.d" -MT "${output_obj}"
                     ${arch_flags}
                     ${include_flags}
                     ${define_flags}
@@ -359,6 +368,7 @@ function(_hip_compile_sources TARGET_NAME HIP_SOURCES INCLUDE_DIRS COMPILE_OPTS 
                     ${HIP_COMPILE_OPTIONS}
                     ${COMPILE_OPTS}
                 DEPENDS ${source_abs} ${source_extra_dependencies}
+                DEPFILE "${output_obj}.d"
                 COMMENT "Compiling HIP source: ${source_name}.hip"
                 VERBATIM
             )

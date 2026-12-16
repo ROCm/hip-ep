@@ -35,6 +35,7 @@
 #include "geglu_fusion.hpp"
 #include "gelu_fusion.hpp"
 #include "hc_pre_mix_gemm_fusion.hpp"
+#include "hyper_connection_up_pre_mix.hpp"
 #include "linear_attention_group_fold.hpp"
 #include "matmul_nbits_group.hpp"
 #include "pad_pad_fusion.hpp"
@@ -1384,8 +1385,10 @@ constexpr unsigned kReduceChainFusionBenefit = 1;
 /// revisits the chain once that exists.
 constexpr unsigned kVisionAttentionFusionBenefit = 1;
 
-/// The only pattern rooted at `hip.hyper_connection_pre_mix`.
+/// Fuse the gate GEMM when the full Swish chain cannot be consumed.
 constexpr unsigned kHcPreMixGemmFusionBenefit = 1;
+/// Prefer consuming Swish with the gate GEMM over fusing the GEMM alone.
+constexpr unsigned kHyperConnectionUpPreMixBenefit = 2;
 
 /// apply this directory's patterns to every function body in module, failure
 /// means the embedded PDLL patterns will not parse or the driver failed
@@ -1422,6 +1425,8 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
       patterns, mlir::PatternBenefit(kVisionAttentionFusionBenefit));
   populateHcPreMixGemmFusionPattern(
       patterns, mlir::PatternBenefit(kHcPreMixGemmFusionBenefit));
+  populateHyperConnectionUpPreMixPattern(
+      patterns, mlir::PatternBenefit(kHyperConnectionUpPreMixBenefit));
 
   // pdl patterns here
   if (pdlBuffer.getBufferSize() != 0) {

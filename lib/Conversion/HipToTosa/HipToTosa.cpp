@@ -6120,6 +6120,8 @@ struct MatMulNBitsConverter final
       return rewriter.notifyMatchFailure(op, "expected tensor mode");
     if (adaptor.getGIdx())
       return rewriter.notifyMatchFailure(op, "g_idx is not supported");
+    if (op.getRowOffset() != 0)
+      return rewriter.notifyMatchFailure(op, "row_offset is not supported");
     if (op.getBits() != 4)
       return rewriter.notifyMatchFailure(op, "only bits=4 is supported");
 
@@ -8177,8 +8179,8 @@ std::optional<QMoEPlan> planQMoE(hip::QMoEOp op) {
     return std::nullopt;
 
   // Only the runtime's interleaved-SwiGLU mode (no fc3) is modelled here.
-  // activation_type is ignored in that mode, so it is not gated.
-  if (op.getSwigluFusion() != 1 || op.getUseSparseMixer() != 0)
+  if (op.getActivationType() != "swiglu" || op.getSwigluFusion() != 1 ||
+      op.getUseSparseMixer() != 0)
     return std::nullopt;
   if (op.getFc3ExpertsWeights() || op.getFc3Scales() ||
       op.getFc3ExpertsBias() || op.getFc3ZeroPoints())
@@ -8637,13 +8639,21 @@ static Type getSignlessType(Type type) {
       type.getContext(), tensor.getElementType().getIntOrFloatBitWidth()));
 }
 
-// Ops whose meaning does not depend on integer signedness: they move bits, or
-// name their unsignedness in a rocmlir custom op.
+// Ops whose meaning does not depend on integer signedness: they move bits,
+// compare them for equality, or name their unsignedness in a rocmlir custom op.
 static bool isSignednessNeutral(Operation *op) {
   if (auto custom = dyn_cast<tosa::CustomOp>(op))
     return custom.getDomainName() == kRockCustomOpDomain;
   if (auto constant = dyn_cast<tosa::ConstOp>(op))
     return isa<DenseElementsAttr>(constant.getValues());
+  // Two equal bit patterns are equal as signed and as unsigned values. The
+  // Where converter tests a ui8 condition against zero this way. A condition
+  // computed inside the kernel (unlike a kernel argument, the fusion does not
+  // view it as i8) would otherwise keep the whole kernel unsigned only because
+  // of this compare, and rocMLIR rejects an unsigned_cast to a ui8 result.
+  if (auto equal = dyn_cast<tosa::EqualOp>(op))
+    return getElementTypeOrSelf(equal.getInput1().getType()) ==
+           getElementTypeOrSelf(equal.getInput2().getType());
   return isa<tosa::ReshapeOp, tosa::TransposeOp, tosa::SliceOp, tosa::ConcatOp,
              tosa::TileOp, tosa::IdentityOp, tensor::EmptyOp, func::ReturnOp>(
       op);
