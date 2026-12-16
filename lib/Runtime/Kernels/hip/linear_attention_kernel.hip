@@ -1,3 +1,6 @@
+#include <vector>
+#include <cstdint>
+#include <type_traits>
 /*
  * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
  * Licensed under the MIT License.
@@ -657,7 +660,7 @@ __global__ void linear_attention_decode_state_cache_kernel(
 //===----------------------------------------------------------------------===//
 static constexpr int LA_COLS = 32;
 
-template <typename T, int ISLICE>
+template <typename T, int ISLICE, bool OneTokenOneHead = false>
 __global__ void linear_attention_decode_kernel_cols(
     const T* __restrict__ query,
     const T* __restrict__ key,
@@ -667,12 +670,13 @@ __global__ void linear_attention_decode_kernel_cols(
     const T* state_in,   // may alias state; null = zero initial state
     T* state,
     T* __restrict__ output,
-    int seq_len, int n_tok,
+    int seq_len, int n_tok_arg,
     int Hq, int Hkv, int n_k, int dk, int dv,
     float scale, int update_rule,
     int decay_per_key_dim, int beta_per_head)
 {
-    constexpr int MAX_Q_HEADS = 16;
+    constexpr int MAX_Q_HEADS = OneTokenOneHead ? 1 : 16;
+    const int n_tok = OneTokenOneHead ? 1 : n_tok_arg;
     const int bg  = blockIdx.x;
     const int b   = bg / Hkv;
     const int g   = bg % Hkv;
@@ -686,7 +690,7 @@ __global__ void linear_attention_decode_kernel_cols(
 
     const int Hout = Hq >= Hkv ? Hq : Hkv;
     const bool inverse_gqa = (Hq < Hkv);
-    const int num_q_heads  = inverse_gqa ? 1 : (Hq / Hkv);
+    const int num_q_heads  = OneTokenOneHead ? 1 : (inverse_gqa ? 1 : (Hq / Hkv));
     const int h_q_load_base = inverse_gqa ? (g * Hq / Hkv) : (g * num_q_heads);
     const int h_out_base    = inverse_gqa ? g : (g * num_q_heads);
     const int h_k = g * n_k / Hkv;
@@ -809,6 +813,184 @@ __global__ void linear_attention_decode_kernel_cols(
         state[s_off + (int64_t)(i0 + r) * dv + j] = from_float<T>(s[r]);
 }
 
+// Single-step FP32 gated-delta decode. Adjacent value columns share staged
+// q/k/decay but each keeps the original ordered 16x8 reductions.
+// FP32 ordered reduction across eight 16-element partitions. No tree change.
+template<int L,int C,bool Leader>
+__global__ void linear_attention_decode_four_columns(const float* query,const float* key,const float* value,
+    const float* decay,const float* beta,const float* state_in,float* state,float* output,
+    int heads,float scale,int decay_per_key_dim,int beta_per_head) {
+  constexpr int P=8, R=16;
+  int tid=threadIdx.x,lane=tid%L,part=tid/L;
+  int h=blockIdx.x,col=(blockIdx.y*L+lane)*C;
+  int start=h*128+part*R;
+  int so=start*128+col;
+  __shared__ float q_s[128],k_s[128],a_s[128],v_s[L*C],b_s;
+  int off=h*128;
+  if(tid<128){
+    q_s[tid]=query[off+tid];k_s[tid]=key[off+tid];
+    a_s[tid]=decay?expf(decay[decay_per_key_dim?off+tid:h]):1.f;
+  }
+  if(tid<L*C)v_s[tid]=value[off+blockIdx.y*L*C+tid];
+  if(tid==0)b_s=beta?beta[beta_per_head?h:h/heads]:0.f;
+  float x[R][C];
+  #pragma unroll
+  for(int r=0;r<R;r++){
+    if(state_in)__builtin_memcpy(x[r],state_in+so+r*128,C*4);
+    else __builtin_memset(x[r],0,C*4);
+  }
+  __syncthreads();
+  float *q=q_s+part*R,*k=k_s+part*R,*a=a_s+part*R,*v=v_s+lane*C;
+  float b=b_s;
+  __shared__ float tmp[C][P][L],tmpout[C][P][L];
+  float dot[C]={},delta[C]={},y[C]={};
+  #pragma unroll
+  for(int r=0;r<R;r++){
+    #pragma unroll
+    for(int j=0;j<C;j++)dot[j]=fmaf(a[r]*x[r][j],k[r],dot[j]);
+  }
+  if constexpr(L!=4){
+    #pragma unroll
+    for(int j=0;j<C;j++)tmp[j][part][lane]=dot[j];
+    __syncthreads();
+  }
+  #pragma unroll
+  for(int j=0;j<C;j++){
+    float sum=0;
+    if(!Leader || part==0){
+      #pragma unroll
+      for(int t=0;t<P;t++){
+        if constexpr(L==4)sum+=__shfl(dot[j],t*L+lane,32);
+        else sum+=tmp[j][t][lane];
+      }
+      delta[j]=v[j]-sum;
+      if constexpr(Leader)tmp[j][0][lane]=delta[j];
+    }
+  }
+  if constexpr(Leader){
+    __syncthreads();
+    #pragma unroll
+    for(int j=0;j<C;j++)delta[j]=tmp[j][0][lane];
+    __syncthreads();
+  }
+  #pragma unroll
+  for(int r=0;r<R;r++){
+    #pragma unroll
+    for(int j=0;j<C;j++){
+      x[r][j]=fmaf(a[r],x[r][j],(b*k[r])*delta[j]);
+      y[j]=fmaf(q[r],x[r][j],y[j]);
+    }
+
+  }
+  if constexpr(L!=4){
+    #pragma unroll
+    for(int j=0;j<C;j++)tmpout[j][part][lane]=y[j];
+    __syncthreads();
+  }
+  if(L==4 || part==0){
+    #pragma unroll
+    for(int j=0;j<C;j++){
+      float sum=0;
+      #pragma unroll
+      for(int t=0;t<P;t++){
+        if constexpr(L==4)sum+=__shfl(y[j],t*L+lane,32);
+        else sum+=tmpout[j][t][lane];
+      }
+      if(part==0)output[h*128+col+j]=scale*sum;
+    }
+  }
+  #pragma unroll
+  for(int r=0;r<R;r++)__builtin_memcpy(state+so+r*128,x[r],C*4);
+}
+
+__global__ void linear_attention_decode_pair_columns(
+    const float* query, const float* key, const float* value,
+    const float* decay, const float* beta, const float* state_in, float* state,
+    float* output, int heads, float scale, int decay_per_key_dim, int beta_per_head) {
+    constexpr int rows = 128;
+    constexpr int columns = 128;
+    constexpr int lane_columns = 32;
+    constexpr int rows_per_thread = 16;
+    constexpr int partitions = rows / rows_per_thread;
+    const int batch_head = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid % lane_columns;
+    const int partition = tid / lane_columns;
+    const int column = 2 * (blockIdx.y * lane_columns + lane);
+    const int first_row = partition * rows_per_thread;
+    const int64_t head_offset = int64_t(batch_head) * columns;
+    const int64_t state_offset = int64_t(batch_head) * rows * columns + first_row * columns + column;
+
+    __shared__ float q[rows], k[rows], retention[rows];
+    __shared__ float v[2 * lane_columns], beta_value;
+    __shared__ float2 partial[partitions][lane_columns];
+    __shared__ float2 output_parts[partitions][lane_columns];
+    if (tid < rows) {
+        q[tid] = query[head_offset + tid];
+        k[tid] = key[head_offset + tid];
+        retention[tid] = decay ? expf(decay[decay_per_key_dim ? head_offset + tid : batch_head]) : 1.0f;
+    }
+    if (tid < 2 * lane_columns)
+        v[tid] = value[head_offset + blockIdx.y * 2 * lane_columns + tid];
+    if (tid == 0)
+        beta_value = beta ? beta[beta_per_head ? batch_head : batch_head / heads] : 0.0f;
+
+    float2 states[rows_per_thread];
+#pragma unroll
+    for (int r = 0; r < rows_per_thread; ++r) {
+        const int64_t offset = state_offset + r * columns;
+        states[r] = state_in ? *reinterpret_cast<const float2*>(state_in + offset) : make_float2(0.0f, 0.0f);
+    }
+    __syncthreads();
+
+    float2 partial_key = make_float2(0.0f, 0.0f);
+#pragma unroll
+    for (int r = 0; r < rows_per_thread; ++r) {
+        const int i = first_row + r;
+        partial_key.x += retention[i] * states[r].x * k[i];
+        partial_key.y += retention[i] * states[r].y * k[i];
+    }
+    partial[partition][lane] = partial_key;
+    __syncthreads();
+
+    float2 sum_key = make_float2(0.0f, 0.0f);
+    for (int p = 0; p < partitions; ++p) {
+        sum_key.x += partial[p][lane].x;
+        sum_key.y += partial[p][lane].y;
+    }
+    const float residual_x = v[2 * lane] - sum_key.x;
+    const float residual_y = v[2 * lane + 1] - sum_key.y;
+    float2 partial_output = make_float2(0.0f, 0.0f);
+#pragma unroll
+    for (int r = 0; r < rows_per_thread; ++r) {
+        const int i = first_row + r;
+        const float update = beta_value * k[i];
+        // Match the baseline ISA: round the delta term, then add it in the
+        // FMA for the retention product.
+        states[r].x = fmaf(retention[i], states[r].x, update * residual_x);
+        states[r].y = fmaf(retention[i], states[r].y, update * residual_y);
+        partial_output.x += q[i] * states[r].x;
+        partial_output.y += q[i] * states[r].y;
+    }
+    output_parts[partition][lane] = partial_output;
+    __syncthreads();
+
+    if (partition == 0) {
+        float2 accum = make_float2(0.0f, 0.0f);
+        for (int p = 0; p < partitions; ++p) {
+            accum.x += output_parts[p][lane].x;
+            accum.y += output_parts[p][lane].y;
+        }
+        output[head_offset + column] = scale * accum.x;
+        output[head_offset + column + 1] = scale * accum.y;
+    }
+#pragma unroll
+    for (int r = 0; r < rows_per_thread; ++r) {
+        const int64_t offset = state_offset + r * columns;
+        *reinterpret_cast<float2*>(state + offset) = states[r];
+    }
+}
+
 // Launch the column-split kernel for n_tok steps starting at the pointers'
 // time step. Returns 1 when the shape does not fit (caller falls back).
 template <typename T>
@@ -831,17 +1013,63 @@ static int launch_la_cols(hipStream_t s, const void* q, const void* k, const voi
     if (smem > 48 * 1024) return 1;
     dim3 grid(static_cast<unsigned>(B * Hkv), static_cast<unsigned>(dv / LA_COLS));
     dim3 block(static_cast<unsigned>(G * LA_COLS));
-#define LA_COLS_LAUNCH(IS)                                                                   \
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(linear_attention_decode_kernel_cols<T, IS>), grid,     \
+#define LA_COLS_LAUNCH(IS, ONE)                                                                   \
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(linear_attention_decode_kernel_cols<T, IS, ONE>), grid,     \
                        block, smem, s, static_cast<const T*>(q), static_cast<const T*>(k),    \
                        static_cast<const T*>(v), static_cast<const T*>(d),                    \
                        static_cast<const T*>(be), static_cast<const T*>(sin),                 \
                        static_cast<T*>(st), static_cast<T*>(o),                               \
                        seq_len, n_tok, Hq, Hkv, Nk, dk, dv, scale, rule, dpk, bph)
     (void)hipGetLastError();
-    if (islice == 8) LA_COLS_LAUNCH(8);
-    else if (islice == 32) LA_COLS_LAUNCH(32);
-    else LA_COLS_LAUNCH(16);
+    static const bool opt_in = [] {
+        const char* value = std::getenv("HIPDNN_EP_LA_SINGLE_ROW");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+
+    static const bool pair_columns = [] {
+        const char* value = std::getenv("HIPDNN_EP_LA_PAIR_COLUMNS");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    if constexpr (std::is_same<T, float>::value) {
+        const auto aligned = [](const void* ptr) {
+            return reinterpret_cast<uintptr_t>(ptr) % alignof(float2) == 0;
+        };
+        if (pair_columns && opt_in && n_tok == 1 && seq_len == 1 &&
+            Hq == Hkv && Hkv == Nk && dk == 128 && dv == 128 && islice == 16 &&
+            rule == LA_RULE_GATED_DELTA && aligned(sin) && aligned(st)) {
+            static const bool fourColumns=[]{
+                const char* e=std::getenv("HIPDNN_EP_LA_QUAD_COLUMNS");
+                return e && e[0]=='1' && e[1]==0;
+            }();
+            if(fourColumns && B > 0 && grid.x <= 131071 && block.x == 256 &&
+               (reinterpret_cast<uintptr_t>(sin)%16==0) && (reinterpret_cast<uintptr_t>(st)%16==0)){
+            hipLaunchKernelGGL((linear_attention_decode_four_columns<32,4,0>), dim3(grid.x, 1), block, 0, s,
+                               static_cast<const float*>(q), static_cast<const float*>(k),
+                               static_cast<const float*>(v), static_cast<const float*>(d),
+                               static_cast<const float*>(be), static_cast<const float*>(sin),
+                               static_cast<float*>(st), static_cast<float*>(o), Hkv, scale, dpk, bph);
+            }else{
+            hipLaunchKernelGGL(linear_attention_decode_pair_columns, dim3(grid.x, 2), block, 0, s,
+                               static_cast<const float*>(q), static_cast<const float*>(k),
+                               static_cast<const float*>(v), static_cast<const float*>(d),
+                               static_cast<const float*>(be), static_cast<const float*>(sin),
+                               static_cast<float*>(st), static_cast<float*>(o), Hkv, scale, dpk, bph);
+            }
+            const hipError_t error = hipGetLastError();
+            if (error != hipSuccess) {
+                fprintf(stderr, "[custom_kernels] paired-column decode launch failed: %s\n",
+                        hipGetErrorString(error));
+                return -1;
+            }
+            return 0;
+        }
+    }
+    if (opt_in && std::is_same<T, float>::value && n_tok == 1 && seq_len == 1 &&
+        Hq == Hkv && dk == 128 && dv == 128 && islice == 16) {
+        LA_COLS_LAUNCH(16, true);
+    } else if (islice == 8) LA_COLS_LAUNCH(8, false);
+    else if (islice == 32) LA_COLS_LAUNCH(32, false);
+    else LA_COLS_LAUNCH(16, false);
 #undef LA_COLS_LAUNCH
     const hipError_t err = hipGetLastError();
     if (err != hipSuccess) {
