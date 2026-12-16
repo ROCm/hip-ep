@@ -72,7 +72,7 @@ def _require_rocmlir_build(request) -> None:
 
 def _model(consumer, dtype, norm_is_output, alpha=None, scale=None):
     """GroupNormalization -> Relu, then nothing ("relu"), Add(a, R)
-    ("relu_add") or a 3x3 Conv ("relu_conv"). With `alpha` the activation is
+    ("relu_add") or a 1x1 Conv ("relu_conv"). With `alpha` the activation is
     LeakyRelu(alpha) ("leaky" and "leaky_conv"). `scale` replaces the random
     per-channel scale by one value."""
     tp = _ONNX_TYPE[dtype]
@@ -106,9 +106,11 @@ def _model(consumer, dtype, norm_is_output, alpha=None, scale=None):
         inputs.append(helper.make_tensor_value_info("R", tp, _SHAPE))
         nodes.append(helper.make_node("Add", ["a", "R"], ["Y"]))
     elif consumer in ("relu_conv", "leaky_conv"):
-        weight = rng.uniform(-0.1, 0.1, [channels, channels, 3, 3]).astype(dtype)
+        # Not 3x3: an fp16 3x3 Conv runs as a Winograd kernel, which takes no
+        # prologue, so rocMLIR would not see the activation.
+        weight = rng.uniform(-0.1, 0.1, [channels, channels, 1, 1]).astype(dtype)
         inits.append(numpy_helper.from_array(weight, "w"))
-        nodes.append(helper.make_node("Conv", ["a", "w"], ["Y"], pads=[1, 1, 1, 1]))
+        nodes.append(helper.make_node("Conv", ["a", "w"], ["Y"]))
     outputs = [helper.make_tensor_value_info("Y", tp, _SHAPE)]
     if norm_is_output:
         outputs.append(helper.make_tensor_value_info("n", tp, _SHAPE))
