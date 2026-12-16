@@ -72,9 +72,7 @@ class TestPow:
     def test_signed_base(self, model_runner, dtype, exponent, atol):
         shape = [2, 5]
         model = _make_pow_model(dtype, shape, float(exponent))
-        x = np.array(
-            [[-2, -1, 0, 1, 2], [-1.5, -0.5, 0.25, 0.5, 1.5]], dtype=dtype
-        )
+        x = np.array([[-2, -1, 0, 1, 2], [-1.5, -0.5, 0.25, 0.5, 1.5]], dtype=dtype)
         actual, expected = model_runner.run_sample(model, [x])
         for a, e in zip(actual, expected):
             _assert_close_nan_aware(a, e, atol)
