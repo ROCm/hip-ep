@@ -1560,11 +1560,12 @@ int wrap_arg_max(RuntimeState *state, void *data, void *indices, int64_t axis,
   return 0;
 }
 
-int wrap_top_k(RuntimeState *state, void *x, int64_t k_value, void *values,
-               void *indices, int64_t axis, int64_t largest, int64_t sorted,
-               int64_t rank, const int64_t *x_shape, int64_t num_elements,
-               int64_t data_type) {
+int wrap_top_k(RuntimeState *state, void *x, void *k, int64_t k_value,
+               void *values, void *indices, int64_t axis, int64_t largest,
+               int64_t sorted, int64_t rank, const int64_t *x_shape,
+               int64_t num_elements, int64_t data_type) {
   (void)x;
+  (void)k;
   (void)k_value;
   (void)values;
   (void)indices;

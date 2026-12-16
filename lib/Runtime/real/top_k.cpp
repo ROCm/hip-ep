@@ -186,10 +186,10 @@ int host_top_k(hipStream_t stream, const void *x, void *values, void *indices,
 
 } // namespace
 
-int wrap_top_k(RuntimeState *state, void *x, int64_t k_value, void *values,
-               void *indices, int64_t axis, int64_t largest, int64_t sorted,
-               int64_t rank, const int64_t *x_shape, int64_t num_elements,
-               int64_t data_type) {
+int wrap_top_k(RuntimeState *state, void *x, void *k, int64_t k_value,
+               void *values, void *indices, int64_t axis, int64_t largest,
+               int64_t sorted, int64_t rank, const int64_t *x_shape,
+               int64_t num_elements, int64_t data_type) {
   OP_PROFILE(
       "top_k",
       [&] {
@@ -208,7 +208,8 @@ int wrap_top_k(RuntimeState *state, void *x, int64_t k_value, void *values,
     return status;
   };
 
-  if (!state || !x || !values || !indices || !x_shape || k_value < 0) {
+  const bool k_known = k_value >= 0;
+  if (!state || !x || (!k_known && !k) || !values || !indices || !x_shape) {
     RUNTIME_DEBUG_LOG("[REAL] wrap_top_k: null argument\n");
     return finish(-1);
   }
@@ -220,10 +221,25 @@ int wrap_top_k(RuntimeState *state, void *x, int64_t k_value, void *values,
     return finish(-1);
   }
 
-  // K comes from the result extent the graph already computed, so no device
-  // readback or stream synchronization is needed to launch the kernel.
-  const int64_t k_val = k_value;
   void *stream = hipdnn_ep_state_get_stream(state);
+  int64_t k_val = k_value;
+  if (!k_known) {
+    // K is computed on the device, so the host must read it. The readback
+    // waits for the stream, which a compile-time K avoids.
+    hipError_t err =
+        hipMemcpy(&k_val, k, sizeof(int64_t), hipMemcpyDeviceToHost);
+    if (err != hipSuccess) {
+      fprintf(stderr, "[REAL] wrap_top_k: failed to read K: %s\n",
+              hipGetErrorString(err));
+      return finish(-1);
+    }
+    err = hipStreamSynchronize(static_cast<hipStream_t>(stream));
+    if (err != hipSuccess) {
+      fprintf(stderr, "[REAL] wrap_top_k: stream sync failed: %s\n",
+              hipGetErrorString(err));
+      return finish(-1);
+    }
+  }
 
   auto run_on_host = [&] {
     RUNTIME_DEBUG_LOG(
