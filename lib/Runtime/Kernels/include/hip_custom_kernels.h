@@ -5157,7 +5157,8 @@ HIP_KERNEL_API int hip_kquant_mmq_tile_rows(int format_id, int tile_width);
 
 /* A mixture of experts' products by MMQ (gfx1151, many tokens): the routed
  * rows sorted by expert into `workspace` (hip_kquant_mmq_moe_workspace_bytes
- * of it) with their activations packed for MMQ by _prepare, then each
+ * of it) with their activations packed for MMQ by _prepare (each distinct
+ * activation row once, which the products gather by route), then each
  * expert's tile products by _matmul into output [T, S, N]; one prepare
  * serves several matmuls of the same activations and
  * ids, in stream order (a matmul lists its column tiles in the workspace). */

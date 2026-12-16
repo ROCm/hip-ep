@@ -45,8 +45,15 @@ struct MmqProblem {
   // average).
   const int32_t *idsDst = nullptr;
   const int32_t *expertBounds = nullptr;
+  // With idsDst, the activation row column c reads: the activations are then
+  // packed unsorted, each distinct row once (a gated product's tokens share
+  // one row over their routes), `columns` rows apart a 128-value block.
+  const int32_t *idsSrc = nullptr;
   // Room for the routed tiles' table: an entry per column tile of the grid.
   int32_t *tileTable = nullptr;
+  // The tables an earlier step already listed for tiles of 16 and 32
+  // columns (hip_kquant_mmq_moe_prepare's), when given.
+  const int32_t *preparedTileTables[2] = {nullptr, nullptr};
   int channels = 1;
   int64_t weightChannelStride = 0;
   int columnsForTile = 0;
@@ -92,7 +99,12 @@ int launchMmqTile(hipStream_t stream, const MmqProblem &p) {
     const unsigned columnTiles = static_cast<unsigned>(
         (p.columns + J - 1) / J + (p.idsDst ? p.channels : 0));
     const unsigned gridZ = static_cast<unsigned>(p.samples);
-    if (p.idsDst)
+    const int32_t *tileTable = p.tileTable;
+    if (J == 16 && p.preparedTileTables[0])
+      tileTable = p.preparedTileTables[0];
+    else if (J == 32 && p.preparedTileTables[1])
+      tileTable = p.preparedTileTables[1];
+    else if (p.idsDst)
       moeTileTableKernel<><<<1, kTileTableThreads, 0, stream>>>(
           p.expertBounds, p.channels, J, p.tileTable,
           static_cast<int>(columnTiles));
@@ -100,14 +112,14 @@ int launchMmqTile(hipStream_t stream, const MmqProblem &p) {
         <<<dim3(gridX, columnTiles, gridZ),
            dim3(kWarpSize, threads / kWarpSize), bytes, stream>>>(
             static_cast<const char *>(p.weights), p.activation, p.idsDst,
-            p.expertBounds, p.tileTable, p.output, p.rows, p.columns, p.rowLength / qk,
+            p.expertBounds, tileTable, p.output, p.rows, p.columns, p.rowLength / qk,
             p.columns,
             p.rows, p.K / qk, p.channels,
             static_cast<int>(p.weightChannelStride),
             static_cast<int>(p.activationSampleStride),
             static_cast<int>(p.outputSampleStride),
             static_cast<const char *>(p.upWeights), p.gluActivation,
-            static_cast<int>(p.weightSampleStride));
+            static_cast<int>(p.weightSampleStride), p.idsSrc);
     return static_cast<int>(hipGetLastError());
   }
 }

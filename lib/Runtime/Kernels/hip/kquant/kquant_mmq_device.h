@@ -101,6 +101,19 @@ __host__ __device__ constexpr int blockValues(int format) {
   }
 }
 
+/// Bytes per weight block.
+__host__ __device__ constexpr int blockBytes(int format) {
+  switch (format) {
+#define HIP_KQUANT_MMQ_BLOCK_BYTES(NAME, name, id, values, bytes, alignment)   \
+  case id:                                                                     \
+    return bytes;
+    HIP_KQUANT_FORMATS(HIP_KQUANT_MMQ_BLOCK_BYTES)
+#undef HIP_KQUANT_MMQ_BLOCK_BYTES
+  default:
+    return 0;
+  }
+}
+
 /// Whether the format's activations carry partial sums (DS4): those whose
 /// blocks have a minimum or offset, and Q4_0, which llama.cpp gives the DS4
 /// layout too (reading only its scales).
@@ -187,11 +200,11 @@ __host__ __device__ constexpr int activationSums(int format, int J) {
   return format == HIP_KQUANT_FORMAT_Q2_K ? J * kTileWords / 4 : 0;
 }
 
-/// Shared memory of one workgroup: the tile's output row ids, its activation
-/// rows (padded to whole passes of the workgroup's copy), weight rows and
-/// activation sums.
+/// Shared memory of one workgroup: the tile's output row ids and (routed)
+/// activation source rows, its activation rows (padded to whole passes of
+/// the workgroup's copy), weight rows and activation sums.
 __host__ __device__ constexpr size_t sharedBytes(int format, int J) {
-  return J * sizeof(int) +
+  return 2 * J * sizeof(int) +
          padTo(J * sizeof(ActivationBlock),
                tileThreads(format, J) * sizeof(int)) +
          tileRows(format, J) * tileStride(format) * sizeof(int) +
@@ -406,10 +419,30 @@ __device__ __forceinline__ void multiply(Result &d, const Operand<Words> &a,
 #endif
 }
 
+/// The wave's index in the workgroup, as a wave-uniform (scalar) value: a
+/// row a whole wave loads then has a scalar address, so its loads take a
+/// scalar base and a 32-bit lane offset (no 64-bit address a lane).
+__device__ __forceinline__ int waveId() {
+  return __builtin_amdgcn_readfirstlane(threadIdx.y);
+}
+
+/// A T at byte `offset` past `base`: a 32-bit offset from a (scalar) base,
+/// which the loads take as such.
+template <typename T>
+__device__ __forceinline__ T loadAt(const char *base, unsigned offset) {
+  return *reinterpret_cast<const T *>(base + offset);
+}
+
 /// A tile row a loader reads: with `Checked` (a last tile past the matrix's
 /// rows), at most `iMax`, as llama.cpp's fallback tiles read.
 template <bool Checked> __device__ __forceinline__ int rowOf(int i, int iMax) {
   return Checked ? min(i, iMax) : i;
+}
+
+/// A tile row's scale and minimum of 32-value block b (Scales::Per32WithMin),
+/// as a half2 after the row's values.
+__device__ __forceinline__ void storeScaleMin(int *row, int b, half2 dm) {
+  reinterpret_cast<half2 *>(row + 2 * kTileWords)[b] = dm;
 }
 
 /// The weight rows a tile loads: row i of `x`, `rowBlocks` blocks apart.
@@ -419,6 +452,16 @@ struct PlainRows {
   __device__ __forceinline__ const Block *row(int block0, int i,
                                               int rowBlocks) const {
     return reinterpret_cast<const Block *>(x) + block0 + i * rowBlocks;
+  }
+  /// The T at byte `byte` of row i's block `block0`, from the blocks' base
+  /// and a 32-bit offset: `x` is the tile's first row's blocks and block0 a
+  /// step's, so a tile's offsets stay under 4 GiB.
+  template <typename Block, typename T>
+  __device__ __forceinline__ T load(int block0, int i, int rowBlocks,
+                                    unsigned byte) const {
+    return loadAt<T>(x, static_cast<unsigned>(i * rowBlocks) * sizeof(Block) +
+                            static_cast<unsigned>(block0) * sizeof(Block) +
+                            byte);
   }
 };
 
@@ -434,6 +477,16 @@ template <int Split> struct GatedRows {
     const bool isGate = i < Split;
     return reinterpret_cast<const Block *>(isGate ? gate : up) + block0 +
            (isGate ? i : i - Split) * rowBlocks;
+  }
+  template <typename Block, typename T>
+  __device__ __forceinline__ T load(int block0, int i, int rowBlocks,
+                                    unsigned byte) const {
+    const bool isGate = i < Split;
+    return loadAt<T>(isGate ? gate : up,
+                     static_cast<unsigned>((isGate ? i : i - Split) *
+                                           rowBlocks) *
+                             sizeof(Block) +
+                         static_cast<unsigned>(block0) * sizeof(Block) + byte);
   }
 };
 
@@ -481,7 +534,6 @@ __device__ __forceinline__ void loadQ4One(const Rows &x,
                                           int rowBlocks, int iMax) {
   using Block = hip_kquant_q4_1_block_t;
   int *qs = tile;
-  half2 *dm = reinterpret_cast<half2 *>(qs + 2 * kTileWords);
   const int kbx = threadIdx.x / 4;
   const int kqsx = threadIdx.x % 4;
 #pragma unroll
@@ -500,7 +552,7 @@ __device__ __forceinline__ void loadQ4One(const Rows &x,
     const int i = rowOf<Checked>(i0 + threadIdx.y * 4 + threadIdx.x / 8, iMax);
     const Block *bxi =
         x.template row<Block>(block0, i, rowBlocks) + kbxd;
-    dm[i * Stride + kbxd] = halfPair(&bxi->d);
+    storeScaleMin(qs + i * Stride, kbxd, halfPair(&bxi->d));
   }
 }
 
@@ -555,7 +607,6 @@ __device__ __forceinline__ void loadQ5One(const Rows &x,
                                           int rowBlocks, int iMax) {
   using Block = hip_kquant_q5_1_block_t;
   int *qs = tile;
-  half2 *dm = reinterpret_cast<half2 *>(qs + 2 * kTileWords);
   const int kbx = threadIdx.x / 4;
   const int kqsx = threadIdx.x % 4;
 #pragma unroll
@@ -588,7 +639,7 @@ __device__ __forceinline__ void loadQ5One(const Rows &x,
     const int i = rowOf<Checked>(i0 + threadIdx.y * 4 + threadIdx.x / 8, iMax);
     const Block *bxi =
         x.template row<Block>(block0, i, rowBlocks) + kbxd;
-    dm[i * Stride + kbxd] = halfPair(&bxi->d);
+    storeScaleMin(qs + i * Stride, kbxd, halfPair(&bxi->d));
   }
 }
 
@@ -700,7 +751,7 @@ __device__ __forceinline__ int unpackScalesQ45K(const int *scales, int ksc) {
 template <typename Block, int I, int Warps, int Stride, bool Checked,
           bool Bounded, typename Rows>
 __device__ __forceinline__ void loadScalesQ45K(const Rows &x,
-                                               half2 *__restrict__ dm,
+                                               int *__restrict__ tile,
                                                int block0, int rowBlocks,
                                                int iMax) {
   constexpr int rowsPerWarp = kWarpSize / 2;
@@ -724,8 +775,8 @@ __device__ __forceinline__ void loadScalesQ45K(const Rows &x,
       const half2 blockDm = halfPair(&bxi->d) * make_half2(1.0f, -1.0f);
 #pragma unroll
       for (int l = 0; l < int(sizeof(int)); ++l)
-        dm[i * Stride + sizeof(int) * ksc + l] =
-            blockDm * make_half2(sc8[l], m8[l]);
+        storeScaleMin(tile + i * Stride, sizeof(int) * ksc + l,
+                      blockDm * make_half2(sc8[l], m8[l]));
     }
   }
 }
@@ -736,7 +787,6 @@ __device__ __forceinline__ void loadQ4K(const Rows &x,
                                         int rowBlocks, int iMax) {
   using Block = hip_kquant_q4_k_block_t;
   int *qs = tile;
-  half2 *dm = reinterpret_cast<half2 *>(qs + 2 * kTileWords);
   const int txi = threadIdx.x;
 #pragma unroll
   for (int i0 = 0; i0 < I; i0 += Warps) {
@@ -747,7 +797,7 @@ __device__ __forceinline__ void loadQ4K(const Rows &x,
     qs[i * Stride + 16 * (txi / 8) + txi % 8 + 0] = (qs0 >> 0) & 0x0F0F0F0F;
     qs[i * Stride + 16 * (txi / 8) + txi % 8 + 8] = (qs0 >> 4) & 0x0F0F0F0F;
   }
-  loadScalesQ45K<Block, I, Warps, Stride, true, Checked>(x, dm, block0, rowBlocks,
+  loadScalesQ45K<Block, I, Warps, Stride, true, Checked>(x, tile, block0, rowBlocks,
                                                 iMax);
 }
 
@@ -757,7 +807,6 @@ __device__ __forceinline__ void loadQ5K(const Rows &x,
                                         int rowBlocks, int iMax) {
   using Block = hip_kquant_q5_k_block_t;
   int *qs = tile;
-  half2 *dm = reinterpret_cast<half2 *>(qs + 2 * kTileWords);
   const int txi = threadIdx.x;
 #pragma unroll
   for (int i0 = 0; i0 < I; i0 += Warps) {
@@ -776,7 +825,7 @@ __device__ __forceinline__ void loadQ5K(const Rows &x,
     qs[i * Stride + kq0] = ql0 | qh0;
     qs[i * Stride + kq1] = ql1 | qh1;
   }
-  loadScalesQ45K<Block, I, Warps, Stride, false, Checked>(x, dm, block0, rowBlocks,
+  loadScalesQ45K<Block, I, Warps, Stride, false, Checked>(x, tile, block0, rowBlocks,
                                                  iMax);
 }
 
@@ -1008,7 +1057,6 @@ __device__ __forceinline__ void loadIq1S(const Rows &x,
                                          int rowBlocks, int iMax) {
   using Block = hip_kquant_iq1_s_block_t;
   int *qs = tile;
-  half2 *ds = reinterpret_cast<half2 *>(qs + 2 * kTileWords);
   const int kqsx = threadIdx.x % 8;
 #pragma unroll
   for (int i0 = 0; i0 < I; i0 += Warps * 4) {
@@ -1028,7 +1076,7 @@ __device__ __forceinline__ void loadIq1S(const Rows &x,
     const float d1q = halfToFloat(bxi->d) * (((qh >> 11) & 0x0E) + 1);
     const float delta = -1.0f + HIP_KQUANT_IQ1_DELTA -
                         (qh & 0x8000) * (2.0f * HIP_KQUANT_IQ1_DELTA / 0x8000);
-    ds[i * Stride + kqsx] = make_half2(d1q, d1q * delta);
+    storeScaleMin(qs + i * Stride, kqsx, make_half2(d1q, d1q * delta));
   }
 }
 
@@ -1149,6 +1197,378 @@ __device__ __forceinline__ void loadWeights(const Rows &x,
     static_assert(Format < 0, "no MMQ tile load for this format");
 }
 
+// Split weight tile loads: fetch() issues a step's global reads into
+// registers, store() unpacks them into the tile as the loaders above do. The
+// main loop fetches step s + 1 before it multiplies step s, so the reads are
+// in flight during the products. Each fetched value is a raw load result
+// (two halves of a 2-byte aligned word stay apart): anything computed from it
+// would wait for the read where it is fetched. A format without a split
+// loads whole at store().
+
+/// The halves of word `index` of 2-byte aligned data.
+struct Halves {
+  uint16_t lo, hi;
+  __device__ __forceinline__ void fetch(const void *x, int index) {
+    const uint16_t *h = static_cast<const uint16_t *>(x);
+    lo = h[2 * index + 0];
+    hi = h[2 * index + 1];
+  }
+  /// Word `index` of the data at byte `byte` of row i's block `block0`.
+  template <typename Block, typename Rows>
+  __device__ __forceinline__ void fetch(const Rows &x, int block0, int i,
+                                        int rowBlocks, unsigned byte,
+                                        int index) {
+    // One 32-bit read at a 2-byte boundary (as the compiler merges the two
+    // halves' reads): its halves split by bits, with no arithmetic on it.
+    using Word2 = int __attribute__((aligned(2)));
+    const Word2 w = x.template load<Block, Word2>(block0, i, rowBlocks,
+                                                  byte + 4 * index);
+    lo = static_cast<uint16_t>(w);
+    hi = static_cast<uint16_t>(static_cast<unsigned>(w) >> 16);
+  }
+  __device__ __forceinline__ int word() const {
+    return static_cast<int>(lo) | static_cast<int>(hi) << 16;
+  }
+};
+
+/// A workgroup barrier that orders only shared memory: __syncthreads' release
+/// fence waits for every global read in flight (vmcnt(0) in WGP mode), which
+/// would drain the next step's prefetched reads at each barrier.
+__device__ __forceinline__ void ldsBarrier() {
+  asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+}
+
+template <int Format, int I, int Warps, bool Checked> struct WeightStage {
+  int block0;
+  template <typename Rows>
+  __device__ __forceinline__ void fetch(const Rows &, int block0_, int, int,
+                                        bool) {
+    block0 = block0_;
+  }
+  template <typename Rows>
+  __device__ __forceinline__ void store(const Rows &x, int *__restrict__ tile,
+                                        int rowBlocks, int iMax) const {
+    loadWeights<Format, I, Warps, Checked>(x, tile, block0, rowBlocks, iMax);
+  }
+};
+
+/// Q4_K's and Q5_K's scales: each lane reads the 12 scale bytes and the
+/// (d, dmin) pair of row wave * 16 + threadIdx.x / 2 (I = Warps * 16).
+template <typename Block, int I, int Warps, bool Checked> struct ScalesQ45K {
+  static_assert(I == Warps * 16, "one row of scales per lane pair");
+  // The wave's index (waveId()), read once before the K loop: its rows'
+  // offsets are then loop-invariant scalars.
+  int wave = waveId();
+  int sc[3];
+  int dm;
+  __device__ __forceinline__ int row(int iMax) const {
+    return rowOf<Checked>(wave * 16 + threadIdx.x / 2, iMax);
+  }
+  template <typename Rows>
+  __device__ __forceinline__ void fetch(const Rows &x, int block0,
+                                        int rowBlocks, int iMax) {
+    const int i = row(iMax);
+    constexpr unsigned scalesAt = offsetof(Block, scales);
+    sc[0] = x.template load<Block, int>(block0, i, rowBlocks, scalesAt + 0);
+    sc[1] = x.template load<Block, int>(block0, i, rowBlocks, scalesAt + 4);
+    sc[2] = x.template load<Block, int>(block0, i, rowBlocks, scalesAt + 8);
+    dm = x.template load<Block, int>(block0, i, rowBlocks, offsetof(Block, d));
+  }
+  template <int Stride>
+  __device__ __forceinline__ void store(int *__restrict__ tile,
+                                        int iMax) const {
+    const int i = row(iMax);
+    const int ksc = threadIdx.x % 2;
+    // unpackScalesQ45K(sc, ksc) and (sc, ksc + 2) with ksc in {0, 1}.
+    const int sc32 = ((ksc ? sc[2] : sc[0]) & 0x0F0F0F0F) |
+                     ((sc[0] >> (2 * ksc)) & 0x30303030);
+    const int m32 = (((ksc ? sc[2] : sc[1]) >> (4 * ksc)) & 0x0F0F0F0F) |
+                    ((sc[1] >> (2 * ksc)) & 0x30303030);
+    const uint8_t *sc8 = reinterpret_cast<const uint8_t *>(&sc32);
+    const uint8_t *m8 = reinterpret_cast<const uint8_t *>(&m32);
+    const half2 blockDm =
+        __builtin_bit_cast(half2, dm) * make_half2(1.0f, -1.0f);
+#pragma unroll
+    for (int l = 0; l < int(sizeof(int)); ++l)
+      storeScaleMin(tile + i * Stride, sizeof(int) * ksc + l,
+                    blockDm * make_half2(sc8[l], m8[l]));
+  }
+};
+
+template <int I, int Warps, bool Checked>
+struct WeightStage<HIP_KQUANT_FORMAT_Q4_K, I, Warps, Checked> {
+  int wave = waveId();
+  using Block = hip_kquant_q4_k_block_t;
+  static constexpr int S = tileStride(HIP_KQUANT_FORMAT_Q4_K);
+  static constexpr int kRows = I / Warps;
+  int qs[kRows];
+  ScalesQ45K<Block, I, Warps, Checked> scales;
+  template <typename Rows>
+  __device__ __forceinline__ void fetch(const Rows &x, int block0,
+                                        int rowBlocks, int iMax, bool) {
+#pragma unroll
+    for (int n = 0; n < kRows; ++n) {
+      const int i = rowOf<Checked>(n * Warps + wave, iMax);
+      qs[n] = x.template load<Block, int>(
+          block0, i, rowBlocks, offsetof(Block, qs) + 4 * threadIdx.x);
+    }
+    scales.fetch(x, block0, rowBlocks, iMax);
+  }
+  template <typename Rows>
+  __device__ __forceinline__ void store(const Rows &, int *__restrict__ tile,
+                                        int, int iMax) const {
+    const int txi = threadIdx.x;
+#pragma unroll
+    for (int n = 0; n < kRows; ++n) {
+      const int i = rowOf<Checked>(n * Warps + wave, iMax);
+      tile[i * S + 16 * (txi / 8) + txi % 8 + 0] = (qs[n] >> 0) & 0x0F0F0F0F;
+      tile[i * S + 16 * (txi / 8) + txi % 8 + 8] = (qs[n] >> 4) & 0x0F0F0F0F;
+    }
+    scales.template store<S>(tile, iMax);
+  }
+};
+
+template <int I, int Warps, bool Checked>
+struct WeightStage<HIP_KQUANT_FORMAT_Q5_K, I, Warps, Checked> {
+  int wave = waveId();
+  using Block = hip_kquant_q5_k_block_t;
+  static constexpr int S = tileStride(HIP_KQUANT_FORMAT_Q5_K);
+  static constexpr int kRows = I / Warps;
+  int ql[kRows];
+  int qh[kRows];
+  ScalesQ45K<Block, I, Warps, Checked> scales;
+  template <typename Rows>
+  __device__ __forceinline__ void fetch(const Rows &x, int block0,
+                                        int rowBlocks, int iMax, bool) {
+#pragma unroll
+    for (int n = 0; n < kRows; ++n) {
+      const int i = rowOf<Checked>(n * Warps + wave, iMax);
+      ql[n] = x.template load<Block, int>(
+          block0, i, rowBlocks, offsetof(Block, qs) + 4 * threadIdx.x);
+      qh[n] = x.template load<Block, int>(
+          block0, i, rowBlocks, offsetof(Block, qh) + 4 * (threadIdx.x % 8));
+    }
+    scales.fetch(x, block0, rowBlocks, iMax);
+  }
+  template <typename Rows>
+  __device__ __forceinline__ void store(const Rows &, int *__restrict__ tile,
+                                        int, int iMax) const {
+    const int txi = threadIdx.x;
+#pragma unroll
+    for (int n = 0; n < kRows; ++n) {
+      const int i = rowOf<Checked>(n * Warps + wave, iMax);
+      const int ky = 2 * txi;
+      const int ql0 = (ql[n] >> 0) & 0x0F0F0F0F;
+      const int ql1 = (ql[n] >> 4) & 0x0F0F0F0F;
+      const int qh0 = ((qh[n] >> (2 * (txi / 8) + 0)) << 4) & 0x10101010;
+      const int qh1 = ((qh[n] >> (2 * (txi / 8) + 1)) << 4) & 0x10101010;
+      const int kq0 = ky - ky % 16 + txi % 8 + 0;
+      const int kq1 = ky - ky % 16 + txi % 8 + 8;
+      tile[i * S + kq0] = ql0 | qh0;
+      tile[i * S + kq1] = ql1 | qh1;
+    }
+    scales.template store<S>(tile, iMax);
+  }
+};
+
+template <int I, int Warps, bool Checked>
+struct WeightStage<HIP_KQUANT_FORMAT_Q6_K, I, Warps, Checked> {
+  int wave = waveId();
+  using Block = hip_kquant_q6_k_block_t;
+  static constexpr int S = tileStride(HIP_KQUANT_FORMAT_Q6_K);
+  static constexpr int kRows = I / Warps;
+  static constexpr int kDRows = (I + Warps * kWarpSize - 1) / (Warps * kWarpSize);
+  static constexpr int kScaleRows = (I + Warps * 8 - 1) / (Warps * 8);
+  Halves ql[kRows];
+  Halves qh[kRows];
+  uint16_t d[kDRows];
+  Halves sc[kScaleRows];
+  __device__ __forceinline__ int dRow(int n, int iMax) const {
+    return rowOf<Checked>(
+        (n * Warps * kWarpSize + wave * kWarpSize + threadIdx.x) % I,
+        iMax);
+  }
+  __device__ __forceinline__ int scaleRow(int n, int iMax) const {
+    return rowOf<Checked>(
+        (n * Warps * 8 + wave * 8 + threadIdx.x / 4) % I, iMax);
+  }
+  template <typename Rows>
+  __device__ __forceinline__ void fetch(const Rows &x, int block0,
+                                        int rowBlocks, int iMax, bool) {
+    const int txi = threadIdx.x;
+#pragma unroll
+    for (int n = 0; n < kRows; ++n) {
+      const int i = rowOf<Checked>(n * Warps + wave, iMax);
+      ql[n].template fetch<Block>(x, block0, i, rowBlocks,
+                                  offsetof(Block, ql), txi);
+      qh[n].template fetch<Block>(x, block0, i, rowBlocks,
+                                  offsetof(Block, qh),
+                                  8 * (txi / 16) + txi % 8);
+    }
+#pragma unroll
+    for (int n = 0; n < kDRows; ++n)
+      d[n] = x.template load<Block, uint16_t>(block0, dRow(n, iMax), rowBlocks,
+                                              offsetof(Block, d));
+#pragma unroll
+    for (int n = 0; n < kScaleRows; ++n)
+      sc[n].template fetch<Block>(x, block0, scaleRow(n, iMax), rowBlocks,
+                                  offsetof(Block, scales), threadIdx.x % 4);
+  }
+  template <typename Rows>
+  __device__ __forceinline__ void store(const Rows &, int *__restrict__ tile,
+                                        int, int iMax) const {
+    float *df = reinterpret_cast<float *>(tile + 2 * kTileWords);
+    int *scTile = reinterpret_cast<int *>(df + 1);
+    const int txi = threadIdx.x;
+#pragma unroll
+    for (int n = 0; n < kRows; ++n) {
+      const int i = rowOf<Checked>(n * Warps + wave, iMax);
+      const int l = ql[n].word();
+      const int h = qh[n].word();
+      const int ql0 = (l >> 0) & 0x0F0F0F0F;
+      const int ql1 = (l >> 4) & 0x0F0F0F0F;
+      const int qh0 = ((h >> ((txi & 0x08) >> 2)) << 4) & 0x30303030;
+      const int qh1 = (h >> ((txi & 0x08) >> 2)) & 0x30303030;
+      const int kq0 = 2 * txi - txi % 16 + 0;
+      const int kq1 = 2 * txi - txi % 16 + 16;
+      tile[i * S + kq0] = subtractBytes(ql0 | qh0, 0x20202020);
+      tile[i * S + kq1] = subtractBytes(ql1 | qh1, 0x20202020);
+    }
+#pragma unroll
+    for (int n = 0; n < kDRows; ++n)
+      df[dRow(n, iMax) * S] = halfToFloat(d[n]);
+#pragma unroll
+    for (int n = 0; n < kScaleRows; ++n)
+      scTile[scaleRow(n, iMax) * S + threadIdx.x % 4] = sc[n].word();
+  }
+};
+
+/// Q8_0 and Q5_1: eight 32-value blocks a step. `secondHalfOnly` (a shifted
+/// last step that multiplies only its second half) skips blocks 0-3.
+template <int I, int Warps, bool Checked>
+struct WeightStage<HIP_KQUANT_FORMAT_Q8_0, I, Warps, Checked> {
+  int wave = waveId();
+  using Block = hip_kquant_q8_0_block_t;
+  static constexpr int S = tileStride(HIP_KQUANT_FORMAT_Q8_0);
+  static constexpr int kRows = I / Warps;
+  static constexpr int kDRows = I / (Warps * 4);
+  Halves q[kRows][2];
+  uint16_t d[kDRows];
+  template <typename Rows>
+  __device__ __forceinline__ void fetch(const Rows &x, int block0,
+                                        int rowBlocks, int iMax,
+                                        bool secondHalfOnly) {
+    const int kbx = threadIdx.x / 8;
+    const int kqsx = threadIdx.x % 8;
+#pragma unroll
+    for (int n = 0; n < kRows; ++n) {
+      const int i = rowOf<Checked>(n * Warps + wave, iMax);
+      const unsigned qsAt = kbx * sizeof(Block) + offsetof(Block, qs);
+      if (!secondHalfOnly)
+        q[n][0].template fetch<Block>(x, block0, i, rowBlocks, qsAt, kqsx);
+      q[n][1].template fetch<Block>(x, block0, i, rowBlocks,
+                                    qsAt + 4 * sizeof(Block), kqsx);
+    }
+    const int kbxd = threadIdx.x % 8;
+#pragma unroll
+    for (int n = 0; n < kDRows; ++n) {
+      const int i =
+          rowOf<Checked>(n * Warps * 4 + wave * 4 + threadIdx.x / 8, iMax);
+      if (!secondHalfOnly || kbxd >= 4)
+        d[n] = x.template load<Block, uint16_t>(
+            block0, i, rowBlocks, kbxd * sizeof(Block) + offsetof(Block, d));
+    }
+  }
+  template <typename Rows>
+  __device__ __forceinline__ void store(const Rows &, int *__restrict__ tile,
+                                        int, int iMax) const {
+    float *df = reinterpret_cast<float *>(tile + 2 * kTileWords);
+#pragma unroll
+    for (int n = 0; n < kRows; ++n) {
+      const int i = rowOf<Checked>(n * Warps + wave, iMax);
+      tile[i * S + 0 + threadIdx.x] = q[n][0].word();
+      tile[i * S + kTileWords + threadIdx.x] = q[n][1].word();
+    }
+    const int kbxd = threadIdx.x % 8;
+#pragma unroll
+    for (int n = 0; n < kDRows; ++n) {
+      const int i =
+          rowOf<Checked>(n * Warps * 4 + wave * 4 + threadIdx.x / 8, iMax);
+      df[i * S + kbxd] = halfToFloat(d[n]);
+    }
+  }
+};
+
+template <int I, int Warps, bool Checked>
+struct WeightStage<HIP_KQUANT_FORMAT_Q5_1, I, Warps, Checked> {
+  int wave = waveId();
+  using Block = hip_kquant_q5_1_block_t;
+  static constexpr int S = tileStride(HIP_KQUANT_FORMAT_Q5_1);
+  static constexpr int kRows = I / Warps;
+  static constexpr int kDRows = I / (Warps * 4);
+  int ql[kRows];
+  int qh[kRows];
+  int dm[kDRows];
+  template <typename Rows>
+  __device__ __forceinline__ void fetch(const Rows &x, int block0,
+                                        int rowBlocks, int iMax,
+                                        bool secondHalfOnly) {
+    const int kbx = threadIdx.x / 4;
+    const int kqsx = threadIdx.x % 4;
+#pragma unroll
+    for (int n = 0; n < kRows; ++n) {
+      const int i = rowOf<Checked>(n * Warps + wave, iMax);
+      if (!secondHalfOnly || kbx >= 4) {
+        const unsigned at = kbx * sizeof(Block);
+        ql[n] = x.template load<Block, int>(
+            block0, i, rowBlocks, at + offsetof(Block, qs) + 4 * kqsx);
+        qh[n] = x.template load<Block, int>(block0, i, rowBlocks,
+                                           at + offsetof(Block, qh));
+      }
+    }
+    const int kbxd = threadIdx.x % 8;
+#pragma unroll
+    for (int n = 0; n < kDRows; ++n) {
+      const int i =
+          rowOf<Checked>(n * Warps * 4 + wave * 4 + threadIdx.x / 8, iMax);
+      if (!secondHalfOnly || kbxd >= 4)
+        dm[n] = x.template load<Block, int>(
+            block0, i, rowBlocks, kbxd * sizeof(Block) + offsetof(Block, d));
+    }
+  }
+  template <typename Rows>
+  __device__ __forceinline__ void store(const Rows &, int *__restrict__ tile,
+                                        int, int iMax) const {
+    const int kbx = threadIdx.x / 4;
+    const int kqsx = threadIdx.x % 4;
+#pragma unroll
+    for (int n = 0; n < kRows; ++n) {
+      const int i = rowOf<Checked>(n * Warps + wave, iMax);
+      const int l = ql[n];
+      const int qhw = qh[n] >> (4 * kqsx);
+      int qs0 = (l >> 0) & 0x0F0F0F0F;
+      qs0 |= (qhw << 4) & 0x00000010;
+      qs0 |= (qhw << 11) & 0x00001000;
+      qs0 |= (qhw << 18) & 0x00100000;
+      qs0 |= (qhw << 25) & 0x10000000;
+      int qs1 = (l >> 4) & 0x0F0F0F0F;
+      qs1 |= (qhw >> 12) & 0x00000010;
+      qs1 |= (qhw >> 5) & 0x00001000;
+      qs1 |= (qhw << 2) & 0x00100000;
+      qs1 |= (qhw << 9) & 0x10000000;
+      tile[i * S + kbx * 8 + kqsx + 0] = qs0;
+      tile[i * S + kbx * 8 + kqsx + 4] = qs1;
+    }
+    const int kbxd = threadIdx.x % 8;
+#pragma unroll
+    for (int n = 0; n < kDRows; ++n) {
+      const int i =
+          rowOf<Checked>(n * Warps * 4 + wave * 4 + threadIdx.x / 8, iMax);
+      storeScaleMin(tile + i * S, kbxd, __builtin_bit_cast(half2, dm[n]));
+    }
+  }
+};
+
 // Tile products (mmq-vec-dot.cuh): adds the product of each wave's 16
 // weight rows with the J activation rows over one half step (128 values from
 // word `k00`) to `sum`, element l of the 16-column block j0 / 16 at
@@ -1186,7 +1606,7 @@ template <int Format, int J>
 __device__ __forceinline__ void
 multiplyTiles(const int *__restrict__ x, const int *__restrict__ y,
               const __half *__restrict__ ySums, float *__restrict__ sum,
-              int k00) {
+              int k00, int lastColumn = kMaxTileWidth) {
   constexpr int S = tileStride(Format);
   constexpr Scales scales = scalesOf(Format);
   // 32 values (two WMMAs) per product, or 16 where scales change every 16.
@@ -1214,6 +1634,10 @@ multiplyTiles(const int *__restrict__ x, const int *__restrict__ y,
 
 #pragma unroll
     for (int j0 = 0; j0 < J; j0 += 16) {
+      // (A block of columns past the tile's last: nothing it adds is
+      // written.)
+      if (j0 != 0 && j0 > lastColumn)
+        continue;
       Operand<words> b;
       loadOperand(b, yQs + j0 * kActivationRowWords + k01,
                   kActivationRowWords);
@@ -1348,7 +1772,8 @@ __global__ void __launch_bounds__(tileThreads(Format, J), 2)
               const int stepBlocks, const int channels,
               const int weightChannelStride, const int activationSampleStride,
               const int outputSampleStride, const char *__restrict__ up = nullptr,
-              const int activation = 0, const int weightSampleStride = 0) {
+              const int activation = 0, const int weightSampleStride = 0,
+              const int32_t *__restrict__ idsSrc = nullptr) {
 #if defined(HIP_KQUANT_MMQ_DEVICE)
   constexpr int threads = tileThreads(Format, J);
   constexpr int warps = threads / kWarpSize;
@@ -1365,25 +1790,25 @@ __global__ void __launch_bounds__(tileThreads(Format, J), 2)
   // the static routedTile at a mere 4-byte boundary.
   extern __shared__ __align__(16) int shared[];
   int *ids = shared;
-  int *tileY = shared + J;
+  // (A routed tile's activation rows, for the tiles that copy them a half
+  // step at a time: one gather a workgroup.)
+  int *srcRows = shared + J;
+  int *tileY = shared + 2 * J;
   int *tileX = tileY + padTo(J * kActivationRowWords, threads);
   __half *ySums = reinterpret_cast<__half *>(tileX + I * tileStride(Format));
 
-  __shared__ int routedTile[2];
-  if (thread < J)
-    ids[thread] = thread;
-  if (idsDst && thread == 0) {
+  // Every lane reads the (uniform) tile table entry itself: no shared
+  // broadcast and barrier before the first weight reads.
+  int channel = 0;
+  int jt = blockIdx.y;
+  if (idsDst) {
     const int32_t pair = tileTable[blockIdx.y];
-    routedTile[0] = pair < 0 ? -1 : pair >> 16;
-    routedTile[1] = pair & 0xffff;
+    if (pair < 0)
+      return;
+    channel = pair >> 16;
+    jt = pair & 0xffff;
   }
-  __syncthreads();
-  if (idsDst && routedTile[0] < 0)
-    return;
-
   const int sample = idsDst ? 0 : blockIdx.z;
-  const int channel = idsDst ? routedTile[0] : 0;
-  const int jt = idsDst ? routedTile[1] : blockIdx.y;
   const int it = blockIdx.x;
 
   int colLow = 0;
@@ -1395,11 +1820,15 @@ __global__ void __launch_bounds__(tileThreads(Format, J), 2)
     colDiff = expertBounds[channel + 1] - colLow;
     offsetY = 0;
     offsetDst = 0;
-    if (thread < J)
-      ids[thread] = idsDst[colLow + jt * J + thread];
-    __syncthreads();
   }
-  offsetY += (colLow + jt * J) * (sizeof(ActivationBlock) / sizeof(int));
+  // The ids are read only by the output writes: stored after the first
+  // step's reads are issued, the K loop's barriers publish them.
+  int id = thread;
+  if (idsDst && thread < J)
+    id = idsDst[colLow + jt * J + thread];
+  // Sorted activations (no idsSrc): the tile's rows are contiguous.
+  if (!idsSrc)
+    offsetY += (colLow + jt * J) * (sizeof(ActivationBlock) / sizeof(int));
   offsetDst += it * tileWeightRows;
   const int lastColumn = colDiff - jt * J - 1;
   // The last weight row of the tile: rows past the matrix's are not written.
@@ -1412,6 +1841,16 @@ __global__ void __launch_bounds__(tileThreads(Format, J), 2)
   const int *yTile = y + offsetY;
   constexpr int blocksPerStep = kReductionStep / qk;
   constexpr int activationWords = sizeof(ActivationBlock) / sizeof(int);
+  static_assert(activationWords == kActivationRowWords);
+  // Word `f` of a half step's activation tile: its offset from the half's
+  // first block, gathered through idsSrc (rows past the tile's last column
+  // read its last row).
+  const auto yOffset = [&](int f) {
+    if (!idsSrc)
+      return f;
+    const int j = min(f / activationWords, lastColumn);
+    return idsSrc[colLow + jt * J + j] * activationWords + f % activationWords;
+  };
   float sum[J * I / threads] = {0.0f};
 
   // A 32-value format's rows may end in part of a step (stepBlocks, at
@@ -1422,11 +1861,109 @@ __global__ void __launch_bounds__(tileThreads(Format, J), 2)
   constexpr int halfStepBlocks = blocksPerStep / 2;
   const int partBlocks = stepBlocks % blocksPerStep;
   const int steps = (stepBlocks + blocksPerStep - 1) / blocksPerStep;
+  if constexpr (J <= 32 && activationSums(Format, J) == 0) {
+    // Software-pipelined: step s + 1's weight and activation reads are
+    // issued before step s's products (the narrow tiles a routed product
+    // takes, where a step's few products cannot hide its reads otherwise).
+    using Rows = std::conditional_t<Glu, GatedRows<I / 2>, PlainRows>;
+    // The rows from the tile's first blocks: a step's loads then offset
+    // them by under 4 GiB, 32 bits a lane from a scalar base.
+    const int64_t tileBytes = static_cast<int64_t>(offsetX) * blockBytes(Format);
+    Rows rowsX;
+    if constexpr (Glu)
+      rowsX = Rows{x + tileBytes, up + tileBytes};
+    else
+      rowsX = Rows{x + tileBytes};
+    // A half step's activation tile, J rows of 36 words (a row's 144 bytes
+    // are 16-byte aligned): from 32 columns, whole rounds of the threads read
+    // 16 bytes each and the rest a word each; the 16-column tile (one round
+    // and a part) reads words, which measured faster there.
+    constexpr int yTileWords = J * kActivationRowWords;
+    constexpr int yQuadRounds = J >= 32 ? yTileWords / 4 / threads : 0;
+    constexpr int yQuadWords = yQuadRounds * threads * 4;
+    constexpr int yWordRounds = (yTileWords - yQuadWords + threads - 1) / threads;
+    constexpr int yQuadSlots = yQuadRounds > 0 ? yQuadRounds : 1;
+    constexpr int yWordSlots = yWordRounds > 0 ? yWordRounds : 1;
+    using Stage = WeightStage<Format, I, warps, Checked>;
+    // (In bytes: each read a 32-bit offset from the half's scalar base.)
+    unsigned yQuadOffsets[yQuadSlots];
+    unsigned yWordOffsets[yWordSlots];
+#pragma unroll
+    for (int r = 0; r < yQuadRounds; ++r)
+      yQuadOffsets[r] =
+          static_cast<unsigned>(yOffset(4 * (r * threads + thread))) *
+          sizeof(int);
+#pragma unroll
+    for (int r = 0; r < yWordRounds; ++r)
+      yWordOffsets[r] =
+          static_cast<unsigned>(
+              yOffset(min(yQuadWords + r * threads + thread, yTileWords - 1))) *
+          sizeof(int);
+    Stage stage;
+    struct YRegs {
+      int4 q[2][yQuadSlots];
+      int w[2][yWordSlots];
+    };
+    YRegs yCur;
+    YRegs yNext;
+    const auto fetch = [&](int s, YRegs &yRegs) {
+      const bool shifted = partBlocks != 0 && s == steps - 1;
+      const bool halfOnly = shifted && partBlocks <= halfStepBlocks;
+      const int kb0 = shifted ? stepBlocks - blocksPerStep : s * blocksPerStep;
+      const int half0 = 2 * s - (halfOnly ? 1 : 0);
+      stage.fetch(rowsX, kb0, rowBlocks, iMax, halfOnly);
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        if (halfOnly && half == 0)
+          continue;
+        const char *by0 = reinterpret_cast<const char *>(
+            yTile + columns * (half0 + half) * activationWords);
+#pragma unroll
+        for (int r = 0; r < yQuadRounds; ++r)
+          yRegs.q[half][r] = loadAt<int4>(by0, yQuadOffsets[r]);
+#pragma unroll
+        for (int r = 0; r < yWordRounds; ++r)
+          yRegs.w[half][r] = loadAt<int>(by0, yWordOffsets[r]);
+      }
+    };
+    fetch(0, yCur);
+    if (thread < J)
+      ids[thread] = id;
+    for (int step = 0; step < steps; ++step) {
+      const bool halfOnly = partBlocks != 0 && step == steps - 1 &&
+                            partBlocks <= halfStepBlocks;
+      stage.store(rowsX, tileX, rowBlocks, iMax);
+      if (step + 1 < steps)
+        fetch(step + 1, yNext);
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        if (halfOnly && half == 0)
+          continue;
+#pragma unroll
+        for (int r = 0; r < yQuadRounds; ++r)
+          reinterpret_cast<int4 *>(tileY)[r * threads + thread] =
+              yCur.q[half][r];
+#pragma unroll
+        for (int r = 0; r < yWordRounds; ++r)
+          if (yQuadWords + r * threads + thread < yTileWords ||
+              (yTileWords - yQuadWords) % threads == 0)
+            tileY[yQuadWords + r * threads + thread] = yCur.w[half][r];
+        ldsBarrier();
+        multiplyTiles<Format, J>(tileX, tileY, ySums, sum, half * kTileWords,
+                                 lastColumn);
+        ldsBarrier();
+      }
+      yCur = yNext;
+    }
+  } else if (!idsSrc) {
+  // Sorted or dense activations: the loop as it was before gathers (its
+  // code is what the wide tiles of dense products measured fastest with).
+  if (thread < J)
+    ids[thread] = id;
   for (int step = 0; step < steps; ++step) {
     const bool shifted = partBlocks != 0 && step == steps - 1;
     const bool halfOnly = shifted && partBlocks <= halfStepBlocks;
     const int kb0 = shifted ? stepBlocks - blocksPerStep : step * blocksPerStep;
-    // The step's first packed half.
     const int half0 = 2 * step - (halfOnly ? 1 : 0);
     if constexpr (Glu)
       loadWeights<Format, I, warps, Checked>(GatedRows<I / 2>{x, up}, tileX,
@@ -1444,7 +1981,6 @@ __global__ void __launch_bounds__(tileThreads(Format, J), 2)
         tileY[l0 + thread] = by0[l0 + thread];
       __syncthreads();
       if constexpr (activationSums(Format, J) != 0) {
-        // Each sum: 16 values of one row times their 32 values' scale.
         for (int p = thread; p < activationSums(Format, J); p += threads) {
           const int j = p / (kTileWords / 4);
           const int g = p % (kTileWords / 4);
@@ -1463,6 +1999,92 @@ __global__ void __launch_bounds__(tileThreads(Format, J), 2)
       multiplyTiles<Format, J>(tileX, tileY, ySums, sum, half * kTileWords);
       __syncthreads();
     }
+  }
+  } else {
+  if (thread < J)
+    ids[thread] = id;
+  {
+    if (thread < J)
+      srcRows[thread] = idsSrc[colLow + jt * J + min(thread, lastColumn)];
+    __syncthreads();
+  }
+  // Gathered (routed) activation rows are scattered reads: a half's are
+  // issued ahead, the first half's with the step's weights and the second
+  // half's before the first's products, into registers - where they are few
+  // enough a thread not to spill the widest 128-thread tiles.
+  constexpr int yWords = padTo(J * kActivationRowWords, threads) / threads;
+  constexpr bool gatherAhead = yWords <= 24;
+  int yRegs[gatherAhead ? yWords : 1];
+  const auto gatherY = [&](int h) {
+    const int *by0 = yTile + columns * h * activationWords;
+#pragma unroll
+    for (int w = 0; w < (gatherAhead ? yWords : 0); ++w) {
+      const int f = w * threads + thread;
+      yRegs[w] = by0[srcRows[min(f / activationWords, J - 1)] * activationWords +
+                     f % activationWords];
+    }
+  };
+  for (int step = 0; step < steps; ++step) {
+    const bool shifted = partBlocks != 0 && step == steps - 1;
+    const bool halfOnly = shifted && partBlocks <= halfStepBlocks;
+    const int kb0 = shifted ? stepBlocks - blocksPerStep : step * blocksPerStep;
+    // The step's first packed half.
+    const int half0 = 2 * step - (halfOnly ? 1 : 0);
+    if (gatherAhead && idsSrc)
+      gatherY(half0 + (halfOnly ? 1 : 0));
+    if constexpr (Glu)
+      loadWeights<Format, I, warps, Checked>(GatedRows<I / 2>{x, up}, tileX,
+                                             offsetX + kb0, rowBlocks, iMax);
+    else
+      loadWeights<Format, I, warps, Checked>(PlainRows{x}, tileX,
+                                             offsetX + kb0, rowBlocks, iMax);
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      if (halfOnly && half == 0)
+        continue;
+      const int *by0 = yTile + columns * (half0 + half) * activationWords;
+      if (gatherAhead && idsSrc) {
+#pragma unroll
+        for (int w = 0; w < (gatherAhead ? yWords : 0); ++w)
+          tileY[w * threads + thread] = yRegs[w];
+        if (half == 0 && !halfOnly)
+          gatherY(half0 + 1);
+      } else if (idsSrc) {
+#pragma unroll
+        for (int l0 = 0; l0 < J * kActivationRowWords; l0 += threads) {
+          const int f = l0 + thread;
+          tileY[f] = by0[srcRows[min(f / activationWords, J - 1)] *
+                             activationWords +
+                         f % activationWords];
+        }
+      } else {
+#pragma unroll
+        for (int l0 = 0; l0 < J * kActivationRowWords; l0 += threads)
+          tileY[l0 + thread] = by0[l0 + thread];
+      }
+      __syncthreads();
+      if constexpr (activationSums(Format, J) != 0) {
+        // Each sum: 16 values of one row times their 32 values' scale.
+        for (int p = thread; p < activationSums(Format, J); p += threads) {
+          const int j = p / (kTileWords / 4);
+          const int g = p % (kTileWords / 4);
+          const int *q = tileY + j * kActivationRowWords + 4 + g * 4;
+          int total = 0;
+#pragma unroll
+          for (int w = 0; w < 4; ++w)
+            total = __builtin_amdgcn_sudot4(true, q[w], true, 0x01010101, total,
+                                            false);
+          ySums[p] =
+              __float2half(total * reinterpret_cast<const float *>(
+                                       tileY)[j * kActivationRowWords + g / 2]);
+        }
+        __syncthreads();
+      }
+      multiplyTiles<Format, J>(tileX, tileY, ySums, sum, half * kTileWords,
+                               lastColumn);
+      __syncthreads();
+    }
+  }
   }
 
   float *out = dst + offsetDst;
