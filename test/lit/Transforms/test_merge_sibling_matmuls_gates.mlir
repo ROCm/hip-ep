@@ -168,7 +168,7 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x2x2x2xf32>)
 
 // Only the leading ops that every member shares move: both members apply the
 // Relu, but each scales the result by its own constant, which stays on the
-// slice.
+// slice: a scale after the shared Relu is not folded into the filter.
 // CHECK-LABEL: func.func @main_graph
 // CHECK:         %[[C:.*]] = hip.conv(%arg0) ins(%arg1, %{{.*}} : tensor<1x2x2x2xf32>, tensor<2x2x1x1xf32>)
 // CHECK:         %[[R:.*]] = hip.max(%arg0) ins(%[[C]], %{{.*}} : tensor<1x2x2x2xf32>, tensor<f32>)
@@ -211,15 +211,17 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x2x2x2xf32>)
 // -----
 
 // Members that follow with different ops share no epilogue, so the wide
-// convolution is sliced right away and each op stays on its slice.
+// convolution is sliced right away. The Relu stays on its slice; the second
+// member's own scale is folded into its filter (2 * 2 = 4).
 // CHECK-LABEL: func.func @main_graph
-// CHECK:         %[[C:.*]] = hip.conv(%arg0) ins(%arg1, %{{.*}} : tensor<1x2x2x2xf32>, tensor<2x2x1x1xf32>)
+// CHECK:         %[[W:.*]] = hip.constant {value = dense<{{\[\[\[\[}}1.000000e+00]], {{\[\[}}1.000000e+00]]], {{\[\[\[}}4.000000e+00]], {{\[\[}}4.000000e+00]]]]> : tensor<2x2x1x1xf32>}
+// CHECK:         %[[C:.*]] = hip.conv(%arg0) ins(%arg1, %[[W]] : tensor<1x2x2x2xf32>, tensor<2x2x1x1xf32>)
 // CHECK-NEXT:    %[[P:.*]] = tensor.extract_slice %[[C]][0, 0, 0, 0] [1, 1, 2, 2] [1, 1, 1, 1]
 // CHECK-NEXT:    %[[Q:.*]] = tensor.extract_slice %[[C]][0, 1, 0, 0] [1, 1, 2, 2] [1, 1, 1, 1]
 // CHECK:         %[[PR:.*]] = hip.max(%arg0) ins(%[[P]], %{{.*}} :
-// CHECK:         %[[QS:.*]] = hip.mul(%arg0) ins(%[[Q]], %{{.*}} :
+// CHECK-NOT:     hip.mul
 // CHECK:         hip.conv(%arg0) ins(%[[PR]], %{{.*}} :
-// CHECK:         hip.conv(%arg0) ins(%[[QS]], %{{.*}} :
+// CHECK:         hip.conv(%arg0) ins(%[[Q]], %{{.*}} :
 func.func @main_graph(%ctx: !hip.context, %x: tensor<1x2x2x2xf32>)
     -> (tensor<1x1x2x2xf32>, tensor<1x1x2x2xf32>) {
   %w0 = hip.constant {value = dense<1.0> : tensor<1x2x1x1xf32>} : tensor<1x2x1x1xf32>

@@ -11,6 +11,7 @@
 #include "hip/Compiler/RocMlir/TosaAttentionToRock.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
+#include "hip/Dialect/Hip/Transforms/RocMlirAttentionRegion.h"
 #include "hip/debug_log.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -364,6 +365,18 @@ void inlineRocMlirKernel(ModuleOp module, func::FuncOp hipKernel) {
     dispatch->replaceAllUsesWith(results);
     dispatch->erase();
   }
+  // An attention region has no lowering of its own: outside a kernel it runs
+  // as the ops it holds.
+  SmallVector<RocMlirAttentionOp> regions;
+  module.walk([&](RocMlirAttentionOp region) {
+    if (!region->getParentOfType<func::FuncOp>()->hasAttr("rock.kernel"))
+      regions.push_back(region);
+  });
+  IRRewriter rewriter(module.getContext());
+  for (RocMlirAttentionOp region : regions) {
+    rewriter.setInsertionPoint(region);
+    inlineRocMlirAttention(region, rewriter);
+  }
 }
 
 } // namespace
@@ -435,6 +448,10 @@ int64_t resolveRocMlirNumCU() {
 
 bool rocMlirSplitKTuningEnabled() {
   return hip_env_is_on("HIPDNN_EP_ROCMLIR_SPLITK");
+}
+
+int64_t getRocMlirLastLevelCacheBytes(StringRef arch) {
+  return rock::getLastLevelCacheSize(arch);
 }
 
 std::vector<std::string> getRocMlirGemmAccelTypes(MLIRContext &context,
@@ -696,8 +713,9 @@ compileAndEmbedRocMlirKernels(ModuleOp module,
   //    in the backend (an i64 chain: rock.blockwise_load/store stop at 32-bit
   //    integers);
   //  - an attention kernel, whose hip.multi_head_attention goes back to
-  //    main_graph and runs on the HIP runtime, together with the views and
-  //    pointwise ops the kernel took around it.
+  //    main_graph and runs on the HIP runtime, or whose
+  //    hip.rocmlir_attention goes back as the ops it holds, together with
+  //    the views and pointwise ops the kernel took around it.
   // With `strict`, only a kernel that folds away does.
   OwningOpRef<ModuleOp> hipKernels = ModuleOp::create(module.getLoc());
   for (auto func : module.getOps<func::FuncOp>())
@@ -709,8 +727,9 @@ compileAndEmbedRocMlirKernels(ModuleOp module,
   };
   auto attentionKernel = [&](StringRef name) {
     auto func = hipKernels->lookupSymbol<func::FuncOp>(name);
-    return func &&
-           !func.getBody().front().getOps<MultiHeadAttentionOp>().empty();
+    return func && llvm::any_of(func.getBody().front(), [](Operation &op) {
+             return isa<MultiHeadAttentionOp, RocMlirAttentionOp>(op);
+           });
   };
   auto canFallBack = [&](StringRef name) {
     return !options.strict &&

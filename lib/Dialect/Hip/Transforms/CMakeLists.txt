@@ -58,6 +58,8 @@ add_library(HipDialectTransforms STATIC
   FoldExtractSlices.cpp
   ForwardConcatSlots.cpp
   FuseRocMlirAnchor.cpp
+  FuseRocMlirAttention.cpp
+  RocMlirAttentionProfit.cpp
   FuseROCMlirReport.cpp
   FuseRocMlirElementwise.cpp
   GemmGemm.cpp

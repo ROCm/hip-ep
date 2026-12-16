@@ -80,6 +80,32 @@ set_target_properties(test-attention-desc PROPERTIES
   FOLDER "mlir/Test/Unit"
 )
 
+# The profitability rule of the rocMLIR attention kernels is a function of
+# the described attention and two target facts. No pass prints its answer for
+# a shape, so the table of measured shapes is checked here.
+add_executable(test-rocmlir-attention-profit test_rocmlir_attention_profit.cpp)
+
+target_compile_features(test-rocmlir-attention-profit PRIVATE cxx_std_17)
+
+target_include_directories(test-rocmlir-attention-profit PRIVATE
+  ${CMAKE_SOURCE_DIR}/include
+  ${CMAKE_BINARY_DIR}/include
+  ${MLIR_INCLUDE_DIRS}
+  ${LLVM_INCLUDE_DIRS}
+)
+
+target_link_libraries(test-rocmlir-attention-profit PRIVATE
+  HipDialectTransforms
+  HipDialectIR
+  MLIRParser
+)
+
+add_test(NAME RocMlirAttentionProfitUnit COMMAND test-rocmlir-attention-profit)
+
+set_target_properties(test-rocmlir-attention-profit PROPERTIES
+  FOLDER "mlir/Test/Unit"
+)
+
 # The implementation_attrs of the attention tosa.custom op are text that two
 # libraries read: the codec must round-trip every setting and refuse every
 # other text. It needs nothing of MLIR's IR.
@@ -210,6 +236,7 @@ if(ENABLE_ROCMLIRTRITON)
       "test-rocmlir-elementwise-pipeline;test_rocmlir_elementwise_pipeline.cpp;RocMlirElementwisePipelineUnit"
       "test-rocmlir-attention-lowering;test_rocmlir_attention_lowering.cpp;RocMlirAttentionLoweringUnit"
       "test-rocmlir-attention-kernel;test_rocmlir_attention_kernel.cpp;RocMlirAttentionKernelUnit"
+      "test-rocmlir-attention-pieces;test_rocmlir_attention_pieces.cpp;RocMlirAttentionPiecesUnit"
       "test-rocmlir-target;test_rocmlir_target.cpp;RocMlirTargetUnit"
       "test-rocmlir-settings;test_rocmlir_settings.cpp;RocMlirSettingsUnit"
       "test-winograd-rule;test_winograd_rule.cpp;WinogradRuleUnit")

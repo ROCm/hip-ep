@@ -3,11 +3,12 @@
  * Licensed under the MIT License.
  */
 
-// The validated reading of hip.multi_head_attention. The operation packs
+// The validated reading of an attention. hip.multi_head_attention packs
 // several operand layouts, mask encodings and cache modes into one optional
-// operand list; every consumer needs the same answer to "which form is this",
-// so the answer is computed once here. The description covers every
-// well-formed form and says nothing about what a backend can execute.
+// operand list, and hip.rocmlir_attention holds an attention as the separate
+// ops an exporter emitted; every consumer needs the same answer to "which
+// form is this", so the answer is computed once here. The description covers
+// every well-formed form and says nothing about what a backend can execute.
 //
 // Dimension names:
 //   B batch          N heads            S query length
@@ -48,12 +49,15 @@ struct AttentionDesc {
   enum class Layout {
     /// [B,X,N*h]: the heads share the last dimension.
     BSD,
-    /// [B,N,X,h]: already split into heads.
+    /// [B,N,X,h]: already split into heads. A rank-3 operand [G,X,h] has the
+    /// batch and the heads folded into G and is described as B = G, N = 1.
     BNSH
   };
 
   /// A tensor that every score reads: it broadcasts, aligned at the last
-  /// dimension, to `scoreShape`, which is the scores [B,N,S,T].
+  /// dimension, to `scoreShape`, which is the scores [B,N,S,T] or a reshape
+  /// of them (a window mask is added to the scores viewed as
+  /// [B/W, W, N, S, T]).
   struct ScoreInput {
     Value value;
     SmallVector<int64_t, 5> scoreShape;
@@ -82,8 +86,15 @@ struct AttentionDesc {
   Value key;
   Value value;
   Packing packing = Packing::Separate;
+  /// Layout of the query; `Layout::BNSH` only for hip.rocmlir_attention.
+  /// The result has the layout of the query: [B,S,N*Hv], or the heads-major
+  /// shape of the operation's result.
+  Layout queryLayout = Layout::BSD;
   /// Layout of the key and the value.
   Layout kvLayout = Layout::BSD;
+  /// The key holds its keys along the last dimension: [B,N,H,L] in place of
+  /// [B,N,L,H]. Only with `Layout::BNSH`.
+  bool keyColumns = false;
 
   // Problem sizes; ShapedType::kDynamic where the types do not fix them.
   int64_t batch = ShapedType::kDynamic;
@@ -99,13 +110,18 @@ struct AttentionDesc {
   int64_t headDimQK = ShapedType::kDynamic;
   int64_t headDimV = ShapedType::kDynamic;
 
-  // The score path, in evaluation order: scale * Q K^T, + scoreTerms,
-  // + masks, softmax over T. The qk result is the score before the softmax.
+  // The score path, in evaluation order: scale * scoreScale * Q K^T,
+  // + scoreTerms, + masks, softmax over T. The qk result is the score before
+  // the softmax.
 
   /// The scale attribute, or 1/sqrt(H) when the attribute is 0. Stays 0 when
   /// the attribute is 0 and H is not static: the consumer then computes
-  /// 1/sqrt(H) at run time.
+  /// 1/sqrt(H) at run time. For hip.rocmlir_attention, the product of the
+  /// scalar constants that scale Q, K and the scores.
   float scale = 0.0f;
+  /// A tensor factor of the scores (a scale for each head); null without
+  /// one.
+  ScoreInput scoreScale;
   /// Rank 1, [D + D + Dv]: added to Q, K and V before the scores. With
   /// `KVLayout::BNSH` only the Q part applies, because K and V arrive
   /// projected.
@@ -116,8 +132,12 @@ struct AttentionDesc {
   Value keyPaddingMask;
   KeyPadding keyPadding = KeyPadding::None;
   /// The flags of `PerKey` and `PerQueryKey` as they broadcast to the scores
-  /// [B,N,S,T]: [B,1,1,T] and [B,1,S,T].
+  /// [B,N,S,T]: [B,1,1,T] and [B,1,S,T]. The flags of hip.rocmlir_attention
+  /// may also be shared by the batch entries: [1,1,S|1,T].
   SmallVector<int64_t, 4> keyPaddingShape;
+  /// A set flag (an entry != 0) drops its key instead of keeping it. Only
+  /// with `PerKey` and `PerQueryKey`.
+  bool keyPaddingDrops = false;
   float maskFilterValue = 0.0f;
   /// The unidirectional attribute. The mask it requests exists only for
   /// S > 1; see masksFuture().
@@ -173,12 +193,52 @@ struct AttentionDesc {
 FailureOr<AttentionDesc> describeAttention(MultiHeadAttentionOp op,
                                            std::string *reason = nullptr);
 
+/// Describes the ops in the body of `op` as one attention, or fails when they
+/// are not one: this is the rule for an attention that arrives in pieces. The
+/// values of the description are operands of `op`, never values of its body.
+///
+/// The body is, in this order, and nothing else:
+///   - the first product, a hip.matmul of Q [B,N,S,H] or [G,S,H] and K
+///     ([.., H, T], or [.., T, H] with transB), with equal batch dimensions.
+///     Q and K may each come from a multiplication or division by a scalar
+///     constant, which joins `scale`. A scalar constant is a one-element
+///     hip.constant or the hip.reciprocal of one;
+///   - the ops on the scores, each the only reader of the value before it:
+///     a multiplication or division by a scalar constant (`scale`) or a
+///     multiplication by a tensor (`scoreScale`), before every other op; an
+///     addition of a tensor (`scoreTerms`); a static reshape; a hip.where
+///     that replaces scores by -inf, read as key padding flags that every
+///     head shares; a cast of half-precision scores to f32;
+///   - the softmax, over a last dimension of T elements;
+///   - static reshapes, and the cast back to the type of Q when the scores
+///     were cast to f32;
+///   - the second product, a hip.matmul of the probabilities [.., S, T] and
+///     V [.., T, Hv], untransposed, with as many groups as the first.
+///
+/// A constant causal mask (isCausalMaskConstant) with S == T, added to the
+/// scores or the condition of a hip.where that fills with a masking value
+/// (isMaskingFill), sets `causal`: the kernel drops the keys that the mask
+/// fills. The two are the same attention in every row that keeps a key (see
+/// "Masks and rows without a key" in AttentionToTosa.cpp).
+///
+/// A hip.where replaces a score where the operation's mask adds
+/// `maskFilterValue` to it. The two are the same value only for -inf, which
+/// is why run-time flags need that fill value.
+FailureOr<AttentionDesc> describeAttention(RocMlirAttentionOp op,
+                                           std::string *reason = nullptr);
+
 /// Whether a score of `value` is read as "this key is masked": -inf, the
 /// lowest finite value of the type, or a value at or below -10000 rounded to
 /// the type. An additive mask of such values and the exclusion of the key
 /// give the same attention in every row that keeps a key, which is what lets
 /// a mask become a native feature of a kernel.
 bool isMaskingFill(const llvm::APFloat &value);
+
+/// Whether `values` [1.., S, S] is a causal mask: query i sees the keys
+/// 0..i. Either an additive mask (0 for a visible key, a masking fill value
+/// for a later one) or integer flags that are set for exactly the visible or
+/// exactly the later keys; `*flagsDrop`, when given, tells which.
+bool isCausalMaskConstant(ElementsAttr values, bool *flagsDrop = nullptr);
 
 } // namespace mlir::hip
 
