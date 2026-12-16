@@ -89,6 +89,33 @@ module {
     return %y : tensor<?x1x3x1xf32>
   }
 
+  // An omitted initial_h over an R that may hold a NaN or an infinity, here
+  // one known only at run time, needs a zero state for 0 * R to be NaN where
+  // ONNX says so. That state has no static shape over a dynamic batch.
+  func.func @test_lstm_zero_state_runtime_r_dynamic_batch_unconverted(
+      %x: tensor<2x?x2xf32>, %w: tensor<1x4x2xf32>, %r: tensor<1x4x1xf32>)
+      -> tensor<2x1x?x1xf32> {
+    // CHECK-LABEL: func.func @test_lstm_zero_state_runtime_r_dynamic_batch_unconverted
+    // CHECK: onnx.LSTM
+    %y, %yh, %yc = "onnx.LSTM"(%x, %w, %r) {hidden_size = 1 : si64}
+        : (tensor<2x?x2xf32>, tensor<1x4x2xf32>, tensor<1x4x1xf32>)
+        -> (tensor<2x1x?x1xf32>, none, none)
+    return %y : tensor<2x1x?x1xf32>
+  }
+
+  // The same with a constant R that holds a NaN.
+  func.func @test_lstm_zero_state_nonfinite_r_dynamic_batch_unconverted(
+      %x: tensor<2x?x2xf32>) -> tensor<2x1x?x1xf32> {
+    // CHECK-LABEL: func.func @test_lstm_zero_state_nonfinite_r_dynamic_batch_unconverted
+    // CHECK: onnx.LSTM
+    %w = "onnx.Constant"() {value = dense<1.0> : tensor<1x4x2xf32>} : () -> tensor<1x4x2xf32>
+    %r = "onnx.Constant"() {value = dense<[[[0.1], [0x7FC00000], [0.3], [0.4]]]> : tensor<1x4x1xf32>} : () -> tensor<1x4x1xf32>
+    %y, %yh, %yc = "onnx.LSTM"(%x, %w, %r) {hidden_size = 1 : si64}
+        : (tensor<2x?x2xf32>, tensor<1x4x2xf32>, tensor<1x4x1xf32>)
+        -> (tensor<2x1x?x1xf32>, none, none)
+    return %y : tensor<2x1x?x1xf32>
+  }
+
   // The emitted elementwise primitives have no f64 runtime path.
   func.func @test_lstm_f64_unconverted(%x: tensor<2x3x2xf64>, %w: tensor<1x4x2xf64>,
                                        %r: tensor<1x4x1xf64>) -> tensor<2x1x3x1xf64> {

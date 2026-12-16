@@ -21,21 +21,28 @@
 // The input projection does not depend on the state, so it is one Gemm over
 // all the steps, with both biases folded into its bias operand. Each step then
 // adds its rows of that projection through the C operand of the recurrent
-// Gemm. A step whose state is known to be zero (an omitted or zero-constant
-// initial_h / initial_c) drops the term that state would multiply.
+// Gemm.
 //
-// Two consequences for the values, both deliberate:
+// An omitted or zero-constant initial state keeps the ONNX values, where
+// 0 * NaN and 0 * inf are NaN:
 //
-//   - Dropping a zero state's term takes 0 * x as 0 for every x, a NaN or
-//     infinite weight or gate included. The ONNX Runtime CPU LSTM does the
-//     same, so emitting the products would cost a Gemm and a Mul in that step
-//     and move the result away from the reference rather than towards it.
-//   - The arithmetic is in the element type of the node. For f16 the
-//     projection of a step is therefore rounded to f16 before its recurrent
-//     term is added, where a wider accumulator would round their sum once.
-//     The two differ only where the terms are large and cancel. Widening the
-//     Gemms and the gates to f32 would take that difference away and with it
-//     the half-width Gemms an f16 LSTM is exported for.
+//   - The first step drops the recurrent Gemm of a zero initial_h only when R
+//     is a constant with finite elements, so that 0 * R is exactly 0. Any
+//     other R gets a zero constant for the state and the Gemm, which needs a
+//     static batch; with a dynamic batch the node is left unconverted.
+//   - The forget product of a zero initial_c is kept, as f * 0: f depends on
+//     X and is NaN where an infinite input meets a zero weight, which no
+//     compile-time check can rule out.
+//
+// The arithmetic is in the element type of the node. For f16 every Gemm result
+// and every gate rounds to f16, and the projection of a step is rounded before
+// its recurrent term is added. The ONNX Runtime CPU LSTM evaluates an f16 node
+// in f32 and rounds only its outputs, so an f16 result here is a few f16
+// rounding steps further from the exact one at the weight scale of a trained
+// layer, and does not drift over the sequence. Computing the Gemm results, the
+// gates and the states in f32 from the same f16 weights and inputs would close
+// most of that gap, but onnx.Gemm has no form with f16 operands and an f32
+// result.
 //
 // Emitted from the pre-lowering loop rather than convertComputeOps, for the
 // reason given at the top of HardSigmoidConversion.cpp: the primitives below
@@ -69,8 +76,9 @@
 //
 // Left unconverted, so the node can still go to another EP: sequence_lens,
 // peepholes, clip, input_forget, non-default activations, layout = 1, a
-// dynamic sequence length, and element types other than f16 and f32 (the
-// emitted elementwise primitives have no runtime path for the rest).
+// dynamic sequence length, a zero initial_h over a dynamic batch with an R
+// that is not a finite constant, and element types other than f16 and f32
+// (the emitted elementwise primitives have no runtime path for the rest).
 //
 //===----------------------------------------------------------------------===//
 
@@ -150,6 +158,17 @@ bool isZeroConstant(mlir::Value value) {
   return dense && dense.isSplat() &&
          mlir::isa<mlir::FloatType>(dense.getElementType()) &&
          dense.getSplatValue<llvm::APFloat>().isZero();
+}
+
+// A constant with no NaN or infinite element, which a zero factor makes 0.
+bool isFiniteConstant(mlir::Value value) {
+  mlir::DenseElementsAttr dense = getConstantDense(value);
+  if (!dense || !mlir::isa<mlir::FloatType>(dense.getElementType()))
+    return false;
+  if (dense.isSplat())
+    return dense.getSplatValue<llvm::APFloat>().isFinite();
+  return llvm::all_of(dense.getValues<llvm::APFloat>(),
+                      [](const llvm::APFloat &v) { return v.isFinite(); });
 }
 
 int64_t mergeDim(int64_t a, int64_t b) {
@@ -460,6 +479,15 @@ struct LstmDecompose : public mlir::RewritePattern {
     if (!checkState(kInitialH) || !checkState(kInitialC))
       return rewriter.notifyMatchFailure(
           op, "initial state is not a [D, batch, H] tensor");
+    auto isZeroState = [&](unsigned index) {
+      return isOmitted(op, index) || isZeroConstant(op->getOperand(index));
+    };
+    const bool zeroH = isZeroState(kInitialH);
+    const bool dropZeroRecurrence = isFiniteConstant(op->getOperand(kR));
+    if (zeroH && !dropZeroRecurrence && mlir::ShapedType::isDynamic(batch))
+      return rewriter.notifyMatchFailure(
+          op,
+          "a zero initial_h over a dynamic batch needs a finite constant R");
 
     // An exporter names an output it does not use with the empty string, and
     // the importer types that result `none`.
@@ -503,13 +531,19 @@ struct LstmDecompose : public mlir::RewritePattern {
         "onnx.Reshape", {op->getOperand(kX), builder.indices({-1, inputSize})},
         builder.type({flatRows, inputSize}));
 
-    // The initial state of one direction as [batch, H], or null when the
-    // recurrence can treat it as zero: the first step then emits neither the
-    // recurrent Gemm nor the forget product (see the file header for what
-    // that assumes about 0 * x).
+    // The initial state of one direction as [batch, H], or null for a zero
+    // state the first step need not read (see the file header): an initial_h
+    // whose recurrent term is exactly 0, and any zero initial_c, whose forget
+    // product the step forms against a scalar 0.
     auto initialState = [&](unsigned index, int64_t dir) -> mlir::Value {
-      if (isOmitted(op, index) || isZeroConstant(op->getOperand(index)))
-        return {};
+      if (isZeroState(index)) {
+        if (index == kInitialC || dropZeroRecurrence)
+          return {};
+        return builder.constant(mlir::DenseElementsAttr::get(
+            builder.type({batch, hiddenSize}),
+            llvm::APFloat::getZero(
+                mlir::cast<mlir::FloatType>(elementType).getFloatSemantics())));
+      }
       mlir::Value state = op->getOperand(index);
       int64_t rows = mergeDim(
           mlir::cast<mlir::RankedTensorType>(state.getType()).getDimSize(1),
@@ -517,6 +551,13 @@ struct LstmDecompose : public mlir::RewritePattern {
       return builder.selectLeading(state, dir, numDirections,
                                    {rows, hiddenSize});
     };
+
+    mlir::Value zero;
+    if (isZeroState(kInitialC))
+      zero = builder.constant(mlir::DenseElementsAttr::get(
+          builder.type({}),
+          llvm::APFloat::getZero(
+              mlir::cast<mlir::FloatType>(elementType).getFloatSemantics())));
 
     llvm::SmallVector<mlir::Value, 2> ys, finalHs, finalCs;
     for (int64_t dir : llvm::seq<int64_t>(numDirections)) {
@@ -559,14 +600,13 @@ struct LstmDecompose : public mlir::RewritePattern {
         mlir::Type stateType = candidate.getType();
         mlir::Value update =
             builder.op("onnx.Mul", {iof[0], candidate}, stateType);
-        if (c) {
+        mlir::Value previous = c ? c : zero;
+        if (c)
           stateType =
               builder.type({mergeDim(rowsOf(update), rowsOf(c)), hiddenSize});
-          mlir::Value kept = builder.op("onnx.Mul", {iof[2], c}, stateType);
-          c = builder.op("onnx.Add", {kept, update}, stateType);
-        } else {
-          c = update;
-        }
+        mlir::Value kept =
+            builder.op("onnx.Mul", {iof[2], previous}, stateType);
+        c = builder.op("onnx.Add", {kept, update}, stateType);
         h = builder.op("onnx.Mul",
                        {iof[1], builder.op("onnx.Tanh", {c}, stateType)},
                        stateType);

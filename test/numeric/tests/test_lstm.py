@@ -16,8 +16,10 @@ import json
 from pathlib import Path
 
 import numpy as np
+import onnx
 import pytest
 from onnx import TensorProto, helper, numpy_helper
+from onnx.reference import ReferenceEvaluator
 
 from framework.comparator import compare_outputs
 from framework.onnx_utils import make_model_from_nodes, np_to_onnx_type
@@ -41,7 +43,9 @@ def _dll_contains(path: Path, needle: bytes) -> bool:
             overlap = chunk[1 - len(needle) :]
 
 
-def _parameters(rng, directions, input_size, hidden, dtype, trained_scale=False):
+def _parameters(
+    rng, directions, input_size, hidden, dtype, trained_scale=False, weight_scale=1.0
+):
     """W [D, 4H, I], R [D, 4H, H] and B [D, 8H].
 
     Each gate gets its own bias offset, so reading one gate's block as
@@ -49,13 +53,16 @@ def _parameters(rng, directions, input_size, hidden, dtype, trained_scale=False)
 
     ``trained_scale`` divides W and R by the square root of their fan-in, the
     scale a trained layer keeps: the gate preactivations stay O(1) however wide
-    the layer is, instead of growing with it.
+    the layer is, instead of growing with it. ``weight_scale`` then multiplies
+    W and R.
     """
     w = rng.uniform(-0.6, 0.6, [directions, 4 * hidden, input_size])
     r = rng.uniform(-0.6, 0.6, [directions, 4 * hidden, hidden])
     if trained_scale:
         w /= np.sqrt(input_size)
         r /= np.sqrt(hidden)
+    w *= weight_scale
+    r *= weight_scale
     b = rng.uniform(-0.3, 0.3, [directions, 8 * hidden])
     offsets = np.repeat([0.5, -0.4, 1.0, 0.2], hidden)
     b += np.concatenate([offsets, 0.5 * offsets])
@@ -75,25 +82,32 @@ def _lstm_model(
     dtype=np.float32,
     runtime_parameters=False,
     trained_scale=False,
+    weight_scale=1.0,
     symbolic_state=False,
+    edit=None,
     seed=0,
 ):
     """One LSTM node; returns (model, feeds).
 
-    ``initial_state`` feeds initial_h and initial_c as graph inputs;
-    ``symbolic_state`` declares every extent of them symbolic.
-    ``runtime_parameters`` feeds W, R and B as graph inputs instead of
-    initializers. ``outputs`` are the graph outputs. A trailing output missing
-    from it is left unnamed, the way an exporter marks one it does not use; a
-    leading one keeps its name and is simply not read. ``trained_scale`` is
-    passed to ``_parameters``.
+    ``initial_state`` feeds initial_h and initial_c as graph inputs, or with
+    "zero" passes them as zero initializers; ``symbolic_state`` declares every
+    extent of the inputs symbolic. ``runtime_parameters`` feeds W, R and B as
+    graph inputs instead of initializers. ``outputs`` are the graph outputs. A
+    trailing output missing from it is left unnamed, the way an exporter marks
+    one it does not use; a leading one keeps its name and is simply not read.
+    ``trained_scale`` and ``weight_scale`` are passed to ``_parameters``.
+    ``edit(x, w, r)`` may change X, W and R in place before they are used.
     """
     directions = 2 if direction == "bidirectional" else 1
     elem = np_to_onnx_type(dtype)
     rng = np.random.default_rng(seed)
-    w, r, b = _parameters(rng, directions, input_size, hidden, dtype, trained_scale)
+    w, r, b = _parameters(
+        rng, directions, input_size, hidden, dtype, trained_scale, weight_scale
+    )
 
     feeds = [rng.uniform(-1, 1, [seq, batch, input_size]).astype(dtype)]
+    if edit:
+        edit(feeds[0], w, r)
     graph_inputs = [helper.make_tensor_value_info("X", elem, list(feeds[0].shape))]
     initializers = []
     lstm_inputs = ["X"]
@@ -109,7 +123,13 @@ def _lstm_model(
         else:
             initializers.append(numpy_helper.from_array(value, name=name))
             lstm_inputs.append(name)
-    if initial_state:
+    if initial_state == "zero":
+        lstm_inputs.append("")  # sequence_lens
+        for name in ("initial_h", "initial_c"):
+            state = np.zeros([directions, batch, hidden], dtype)
+            initializers.append(numpy_helper.from_array(state, name=name))
+            lstm_inputs.append(name)
+    elif initial_state:
         lstm_inputs.append("")  # sequence_lens
         for name in ("initial_h", "initial_c"):
             state = rng.uniform(-1, 1, [directions, batch, hidden]).astype(dtype)
@@ -213,6 +233,31 @@ def _stacked_batch_first_model(seq, input_size, hidden, layers=2):
     return make_model_from_nodes(nodes, [x], [y], initializers=inits)
 
 
+def _run_against_onnx_reference(model_runner, tmp_path, model, feeds):
+    """(the EP's outputs, the ONNX reference evaluator's) for a case with NaN.
+
+    The ONNX Runtime CPU LSTM is no reference for these cases: given B, it
+    returns finite values where ONNX arithmetic gives NaN. The reference
+    evaluator returns only Y and Y_h, so the model must output just those."""
+    path = tmp_path / "lstm.onnx"
+    onnx.save(model, str(path))
+    actual = model_runner.backend.run(str(path), feeds)
+    names = [value.name for value in model.graph.input]
+    expected = ReferenceEvaluator(model).run(None, dict(zip(names, feeds)))
+    return actual, expected
+
+
+def _compare_nonfinite(actual, expected):
+    """NaN and infinite elements in the same places, the finite ones close."""
+    for act, exp in zip(actual, expected, strict=True):
+        assert np.isnan(exp).any(), "the case must reach a NaN"
+        np.testing.assert_array_equal(np.isnan(act), np.isnan(exp))
+        np.testing.assert_array_equal(np.isposinf(act), np.isposinf(exp))
+        np.testing.assert_array_equal(np.isneginf(act), np.isneginf(exp))
+        finite = np.isfinite(exp)
+        np.testing.assert_allclose(act[finite], exp[finite], atol=1e-4, rtol=1e-3)
+
+
 class TestLstm:
     @pytest.mark.parametrize("direction", ["forward", "reverse", "bidirectional"])
     def test_lstm_directions(self, model_runner, direction):
@@ -261,10 +306,10 @@ class TestLstm:
 
         An f16 LSTM is evaluated in f16: every Gemm and every gate rounds to
         f16, and the projection of a step is rounded before its recurrent term
-        is added. The reference has no f16 LSTM and evaluates the node in f32.
-        At this weight scale the two stay within a few f16 rounding steps of
-        each other over the whole sequence, which the tolerance of
-        test_lstm_fp16 is too loose to show.
+        is added. The reference evaluates the f16 node in f32 and rounds only
+        its outputs. At this weight scale the two stay within a few f16
+        rounding steps of each other over the whole sequence, which the
+        tolerance of test_lstm_fp16 is too loose to show.
         """
         model, feeds = _lstm_model(
             30,
@@ -278,6 +323,75 @@ class TestLstm:
         )
         actual, expected = model_runner.run_sample(model, feeds, reference="cpu")
         compare_outputs(actual, expected, atol=4e-3, rtol=4e-3)
+
+    def test_lstm_fp16_large_preactivation(self, model_runner):
+        """As test_lstm_fp16_trained_scale with W and R four times larger.
+
+        The gate preactivations then reach the tens, where an f16 rounding
+        step of a projection is several times larger and the per-op rounding
+        moves furthest from the reference's f32 evaluation."""
+        model, feeds = _lstm_model(
+            30,
+            4,
+            64,
+            128,
+            direction="bidirectional",
+            initial_state=True,
+            dtype=np.float16,
+            trained_scale=True,
+            weight_scale=4.0,
+        )
+        actual, expected = model_runner.run_sample(model, feeds, reference="cpu")
+        compare_outputs(actual, expected, atol=4e-3, rtol=4e-3)
+
+    @pytest.mark.parametrize("value", [np.nan, np.inf], ids=["nan", "inf"])
+    @pytest.mark.parametrize("initial_state", [False, "zero"], ids=["omitted", "zero"])
+    def test_lstm_nonfinite_recurrent_weight(
+        self, model_runner, tmp_path, initial_state, value
+    ):
+        """An R with a NaN or an infinity, from a zero initial state.
+
+        ONNX takes 0 * R as NaN in that row, so the first step is already NaN;
+        dropping the recurrent Gemm of the zero state would leave it finite,
+        and with an infinity every later step too."""
+
+        def edit(x, w, r):
+            r[0, 3, 2] = value
+
+        model, feeds = _lstm_model(
+            3, 2, 4, 5, initial_state=initial_state, outputs=("Y", "Y_h"), edit=edit
+        )
+        _compare_nonfinite(
+            *_run_against_onnx_reference(model_runner, tmp_path, model, feeds)
+        )
+
+    @pytest.mark.parametrize("initial_state", [False, "zero"], ids=["omitted", "zero"])
+    def test_lstm_infinite_input_zero_state(
+        self, model_runner, tmp_path, initial_state
+    ):
+        """An infinite input that meets a zero weight in the forget block.
+
+        f is then NaN in the first step while i and g are finite, and ONNX
+        takes f * 0 as NaN: C_1 is NaN, which leaving out the forget product
+        of the zero initial_c would not give."""
+        hidden = 5
+
+        def edit(x, w, r):
+            x[0, 0, 1] = np.inf
+            w[0, 2 * hidden : 3 * hidden, 1] = 0
+
+        model, feeds = _lstm_model(
+            3,
+            2,
+            4,
+            hidden,
+            initial_state=initial_state,
+            outputs=("Y", "Y_h"),
+            edit=edit,
+        )
+        _compare_nonfinite(
+            *_run_against_onnx_reference(model_runner, tmp_path, model, feeds)
+        )
 
     @pytest.mark.parametrize("direction", ["forward", "bidirectional"])
     def test_lstm_runtime_parameters(self, model_runner, direction):
