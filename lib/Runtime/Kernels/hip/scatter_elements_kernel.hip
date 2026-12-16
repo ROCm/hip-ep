@@ -10,6 +10,7 @@
 #include <hip/hip_runtime.h>
 #include <cstdint>
 #include <cstdio>
+#include <type_traits>
 
 namespace {
 
@@ -29,7 +30,7 @@ __global__ void scatter_elements_kernel(const IdxT *__restrict__ indices,
                                         T *__restrict__ output,
                                         int64_t num_updates,
                                         ScatterElementsGeom geom,
-                                        int reduction_id) {
+                                        int reduction_id, bool hw_float_add) {
   int64_t tid =
       static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (tid >= num_updates)
@@ -59,6 +60,12 @@ __global__ void scatter_elements_kernel(const IdxT *__restrict__ indices,
     offset += c * geom.dstride[d];
   }
 
+  if constexpr (std::is_same_v<T, float>) {
+    if (hw_float_add) {
+      unsafeAtomicAdd(output + offset, updates[tid]);
+      return;
+    }
+  }
   scatter_apply(output + offset, updates[tid], reduction_id);
 }
 
@@ -74,18 +81,34 @@ static int launch_scatter_elements(void *stream, const void *indices,
   int grid_size = static_cast<int>(
       (num_updates + kBlockSize - 1) / kBlockSize);
 
+  // A float add through atomicAdd is a compare-and-swap loop on gfx1151
+  // (global_atomic_cmpswap_b32); unsafeAtomicAdd is the hardware
+  // global_atomic_add_f32 that MIGraphX uses for scatter add. The hardware
+  // add is only defined on coarse-grained device memory, so a host-mapped
+  // output (hip-ep's pinned allocator) keeps the CAS loop. The LSS splat of
+  // maptrv2_lss_bev_decoder (39 M adds into [80001, 256]) took 9.8-20 ms
+  // with the loop and 2.1-2.4 ms with the hardware add.
+  bool hw_float_add = false;
+  if constexpr (std::is_same_v<T, float>) {
+    hipPointerAttribute_t attr;
+    hw_float_add = reduction_id == SCATTER_ADD &&
+                   hipPointerGetAttributes(&attr, output) == hipSuccess &&
+                   attr.type == hipMemoryTypeDevice;
+    (void)hipGetLastError();
+  }
+
   if (indices_element_size_bytes == 4) {
     hipLaunchKernelGGL(HIP_KERNEL_NAME(scatter_elements_kernel<T, int32_t>),
                      dim3(grid_size), dim3(kBlockSize), 0, hip_stream,
                      static_cast<const int32_t *>(indices),
                      static_cast<const T *>(updates), static_cast<T *>(output),
-                     num_updates, geom, reduction_id);
+                     num_updates, geom, reduction_id, hw_float_add);
   } else {
     hipLaunchKernelGGL(HIP_KERNEL_NAME(scatter_elements_kernel<T, int64_t>),
                      dim3(grid_size), dim3(kBlockSize), 0, hip_stream,
                      static_cast<const int64_t *>(indices),
                      static_cast<const T *>(updates), static_cast<T *>(output),
-                     num_updates, geom, reduction_id);
+                     num_updates, geom, reduction_id, hw_float_add);
   }
 
   hipError_t err = hipGetLastError();
