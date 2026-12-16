@@ -5,6 +5,8 @@
 // RUN: hip-mlir-opt %t/add-rms-q8.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=ADD-RMS
 // RUN: hip-mlir-opt %t/post-norm-add-rms-q8.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=POST-NORM
 // RUN: hip-mlir-opt %t/projection-parts.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=PARTS-MERGED
+// RUN: hip-mlir-opt %t/projection-parts-by-format.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=PARTS-BY-FORMAT
+// RUN: hip-mlir-opt %t/projection-parts-late-weight.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=PARTS-LATE
 // RUN: hip-mlir-opt %t/packed-swiglu.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=PACKED-SWIGLU
 // RUN: hip-mlir-opt %t/packed-swiglu-q8.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=SWIGLU-Q8
 // RUN: hip-mlir-opt %t/packed-swiglu-mixed.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=SWIGLU-MIXED
@@ -87,15 +89,24 @@ func.func @post_norm_add_rms_q8(
 }
 
 // Three projections of one Q8_1 activation - two weights of one format, one
-// of them read in two row ranges - and one of another format: the three of
-// one format are one product of parts.
+// of them read in two row ranges - and one of another K-quant format: the
+// four, all of the activation's products, are one product of parts.
 // PARTS-MERGED-LABEL: func.func @projection_parts(
 // PARTS-MERGED: hip.kquant_matmul_q8_1_parts
-// PARTS-MERGED-SAME: Ns = array<i64: 256, 128, 128>
-// PARTS-MERGED-SAME: row_offsets = array<i64: 0, 0, 128>
-// PARTS-MERGED: hip.kquant_matmul_q8_1(
-// PARTS-MERGED-SAME: format = "q6_k"
+// PARTS-MERGED-SAME: Ns = array<i64: 256, 128, 128, 128>
+// PARTS-MERGED-SAME: formats = ["q4_k", "q4_k", "q4_k", "q6_k"]
+// PARTS-MERGED-SAME: row_offsets = array<i64: 0, 0, 128, 0>
 // PARTS-MERGED-NOT: hip.kquant_matmul_q8_1
+
+// With a product of a format that does not mix (Q8_0), only those of one
+// format are merged.
+// PARTS-BY-FORMAT-LABEL: func.func @projection_parts_by_format(
+// PARTS-BY-FORMAT: hip.kquant_matmul_q8_1_parts
+// PARTS-BY-FORMAT-SAME: Ns = array<i64: 256, 128, 128>
+// PARTS-BY-FORMAT-SAME: formats = ["q4_k", "q4_k", "q4_k"]
+// PARTS-BY-FORMAT: hip.kquant_matmul_q8_1(
+// PARTS-BY-FORMAT-SAME: format = "q8_0"
+// PARTS-BY-FORMAT-NOT: hip.kquant_matmul_q8_1
 
 //--- projection-parts.mlir
 func.func @projection_parts(
@@ -116,6 +127,54 @@ func.func @projection_parts(
   %o = hip.kquant_matmul_q8_1(%ctx) ins(%q8, %wo : tensor<1x1x4x288xui8>, tensor<26880xui8>)
     outs(%e3 : tensor<1x1x4x128xf32>) {K = 256 : i64, N = 128 : i64, format = "q6_k"} : tensor<1x1x4x128xf32>
   return %q, %k, %v, %o : tensor<1x1x4x256xf32>, tensor<1x1x4x128xf32>, tensor<1x1x4x128xf32>, tensor<1x1x4x128xf32>
+}
+
+//--- projection-parts-by-format.mlir
+func.func @projection_parts_by_format(
+    %ctx: !hip.context, %q8: tensor<1x1x4x288xui8>,
+    %wq: tensor<36864xui8>, %wkv: tensor<36864xui8>, %wo: tensor<34816xui8>)
+    -> (tensor<1x1x4x256xf32>, tensor<1x1x4x128xf32>, tensor<1x1x4x128xf32>,
+        tensor<1x1x4x128xf32>) {
+  %e0 = tensor.empty() : tensor<1x1x4x256xf32>
+  %q = hip.kquant_matmul_q8_1(%ctx) ins(%q8, %wq : tensor<1x1x4x288xui8>, tensor<36864xui8>)
+    outs(%e0 : tensor<1x1x4x256xf32>) {K = 256 : i64, N = 256 : i64, format = "q4_k"} : tensor<1x1x4x256xf32>
+  %e1 = tensor.empty() : tensor<1x1x4x128xf32>
+  %k = hip.kquant_matmul_q8_1(%ctx) ins(%q8, %wkv : tensor<1x1x4x288xui8>, tensor<36864xui8>)
+    outs(%e1 : tensor<1x1x4x128xf32>) {K = 256 : i64, N = 128 : i64, format = "q4_k"} : tensor<1x1x4x128xf32>
+  %e2 = tensor.empty() : tensor<1x1x4x128xf32>
+  %v = hip.kquant_matmul_q8_1(%ctx) ins(%q8, %wkv : tensor<1x1x4x288xui8>, tensor<36864xui8>)
+    outs(%e2 : tensor<1x1x4x128xf32>) {K = 256 : i64, N = 128 : i64, format = "q4_k", row_offset = 128 : i64} : tensor<1x1x4x128xf32>
+  %e3 = tensor.empty() : tensor<1x1x4x128xf32>
+  %o = hip.kquant_matmul_q8_1(%ctx) ins(%q8, %wo : tensor<1x1x4x288xui8>, tensor<34816xui8>)
+    outs(%e3 : tensor<1x1x4x128xf32>) {K = 256 : i64, N = 128 : i64, format = "q8_0"} : tensor<1x1x4x128xf32>
+  return %q, %k, %v, %o : tensor<1x1x4x256xf32>, tensor<1x1x4x128xf32>, tensor<1x1x4x128xf32>, tensor<1x1x4x128xf32>
+}
+
+// A mixable weight produced after the first product (here by an op that
+// does not move) keeps the products from mixing: those of one format merge.
+// PARTS-LATE-LABEL: func.func @projection_parts_late_weight(
+// PARTS-LATE: hip.kquant_matmul_q8_1(
+// PARTS-LATE-SAME: format = "q4_k"
+// PARTS-LATE: hip.kquant_matmul_q8_1_parts
+// PARTS-LATE-SAME: formats = ["q6_k", "q6_k"]
+// PARTS-LATE-NOT: hip.kquant_matmul_q8_1(
+
+//--- projection-parts-late-weight.mlir
+func.func @projection_parts_late_weight(
+    %ctx: !hip.context, %q8: tensor<1x1x4x288xui8>,
+    %wq: tensor<36864xui8>, %wk: tensor<26880xui8>)
+    -> (tensor<1x1x4x256xf32>, tensor<1x1x4x128xf32>, tensor<1x1x4x128xf32>) {
+  %e0 = tensor.empty() : tensor<1x1x4x256xf32>
+  %q = hip.kquant_matmul_q8_1(%ctx) ins(%q8, %wq : tensor<1x1x4x288xui8>, tensor<36864xui8>)
+    outs(%e0 : tensor<1x1x4x256xf32>) {K = 256 : i64, N = 256 : i64, format = "q4_k"} : tensor<1x1x4x256xf32>
+  %wv = tensor.empty() : tensor<26880xui8>
+  %e1 = tensor.empty() : tensor<1x1x4x128xf32>
+  %k = hip.kquant_matmul_q8_1(%ctx) ins(%q8, %wk : tensor<1x1x4x288xui8>, tensor<26880xui8>)
+    outs(%e1 : tensor<1x1x4x128xf32>) {K = 256 : i64, N = 128 : i64, format = "q6_k"} : tensor<1x1x4x128xf32>
+  %e2 = tensor.empty() : tensor<1x1x4x128xf32>
+  %v = hip.kquant_matmul_q8_1(%ctx) ins(%q8, %wv : tensor<1x1x4x288xui8>, tensor<26880xui8>)
+    outs(%e2 : tensor<1x1x4x128xf32>) {K = 256 : i64, N = 128 : i64, format = "q6_k"} : tensor<1x1x4x128xf32>
+  return %q, %k, %v : tensor<1x1x4x256xf32>, tensor<1x1x4x128xf32>, tensor<1x1x4x128xf32>
 }
 
 // PACKED-SWIGLU-LABEL: func.func @packed_swiglu(
@@ -179,11 +238,13 @@ func.func @packed_swiglu_q8(
   return %result : tensor<1x1x1x3xf32>
 }
 
-// Of two formats only Q4_K with Q6_K has a fused kernel; others stay apart.
+// Of two formats only Q4_K with Q6_K has a fused kernel; others stay apart,
+// the two products then one product of parts of mixed formats.
 // SWIGLU-MIXED-LABEL: func.func @packed_swiglu_mixed(
 // SWIGLU-MIXED-NOT: hip.kquant_swiglu_q8_1
-// SWIGLU-MIXED-COUNT-2: hip.kquant_matmul_q8_1
-// SWIGLU-MIXED: hip.swiglu
+// SWIGLU-MIXED: %[[GU:.*]]:2 = hip.kquant_matmul_q8_1_parts
+// SWIGLU-MIXED-SAME: formats = ["q5_k", "q6_k"]
+// SWIGLU-MIXED: hip.swiglu(%{{.*}}) ins(%[[GU]]#0, %[[GU]]#1
 
 //--- packed-swiglu-mixed.mlir
 

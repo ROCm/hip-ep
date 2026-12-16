@@ -447,10 +447,11 @@ bool copyAndRun(const std::vector<Block> &packed,
     float *outputs[3] = {partsBase, partsBase + first,
                          partsBase + first + second};
     const int64_t Ns[3] = {first, second, third};
+    const int formatIds[3] = {formatId, formatId, formatId};
     std::vector<float> parted(static_cast<size_t>(rows));
     if (!partsDevice.get() ||
         hip_kquant_matmul_q8_1_parts(nullptr, scratchDevice.get(), weights,
-                                     outputs, Ns, 3, columns, formatId) != 0 ||
+                                     outputs, Ns, 3, columns, formatIds) != 0 ||
         !checkHip(hipMemcpy(parted.data(), partsDevice.get(),
                             parted.size() * sizeof(float),
                             hipMemcpyDeviceToHost),

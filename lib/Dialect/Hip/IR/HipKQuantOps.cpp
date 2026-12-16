@@ -423,9 +423,22 @@ LogicalResult KQuantMatmulQ8_1PartsOp::verify() {
   const size_t parts = getOutputs().size();
   if (parts < 2 || parts > HIP_KQUANT_MAX_PARTS ||
       getPackedWeights().size() != parts || getNs().size() != parts ||
-      getRowOffsets().size() != parts)
+      getRowOffsets().size() != parts || getFormats().size() != parts)
     return emitOpError("requires two to four parts, each a weight, an "
-                       "output, N and a row offset");
+                       "output, a format, N and a row offset");
+  auto formatOf = [&](size_t p) {
+    return cast<StringAttr>(getFormats()[p]).getValue();
+  };
+  const auto indices = llvm::seq(parts);
+  const bool uniform = llvm::all_of(
+      indices, [&](size_t p) { return formatOf(p) == formatOf(0); });
+  const bool kQuants = llvm::all_of(indices, [&](size_t p) {
+    StringRef format = formatOf(p);
+    return format == "q4_k" || format == "q5_k" || format == "q6_k";
+  });
+  if (!uniform && !kQuants)
+    return emitOpError("requires parts of one format, or K-quants "
+                       "(q4_k, q5_k, q6_k)");
   if (failed(verifyDpsMode(*this)))
     return failure();
   auto activationType = cast<ShapedType>(getQuantizedActivation().getType());
@@ -446,7 +459,7 @@ LogicalResult KQuantMatmulQ8_1PartsOp::verify() {
                          "activation's rank, N values a row");
     if (failed(verifyPackedWeights(
             *this, cast<ShapedType>(getPackedWeights()[p].getType()), n, getK(),
-            getFormat(), "packed_weights", getRowOffsets()[p])) ||
+            formatOf(p), "packed_weights", getRowOffsets()[p])) ||
         failed(verifyRowPrefix(*this, activationType, outputType)))
       return failure();
   }

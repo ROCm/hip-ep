@@ -4919,13 +4919,31 @@ HIP_KERNEL_API int hip_skip_rms_norm_q8_1(void *stream, const float *lhs,
                                           float rhs_epsilon);
 
 /* hip_kquant_matmul_q8_1 of one activation row by up to four weights of one
- * format and K (`parts` of them, part p's `Ns[p]` rows from
+ * K (`parts` of them, part p's `Ns[p]` rows of format format_ids[p] from
  * packed_weights[p] into outputs[p]) in one launch: a layer's projections of
- * the same input (Q, K and V; a Mamba-2 in_proj's parts). One row only. */
+ * the same input (Q, K and V; a Mamba-2 in_proj's parts). One row only.
+ * Parts of one format always run; mixed Q4_K / Q5_K / Q6_K parts only on
+ * gfx1151 (the device measured) unless HIPEP_KQUANT_PARTS_FUSE=0 (read
+ * once per process), and otherwise return -2 with nothing launched, for the caller to run each
+ * format's parts on its own. */
 HIP_KERNEL_API int hip_kquant_matmul_q8_1_parts(
     void *stream, const void *quantized_activation,
     const void *const *packed_weights, float *const *outputs,
-    const int64_t *Ns, int parts, int64_t K, int format_id);
+    const int64_t *Ns, int parts, int64_t K, const int *format_ids);
+
+/* hip_kquant_matmul_q8_1_parts for M = 2..8 rows (per batch) of two to four
+ * Q4_K, Q5_K or Q6_K parts: their multi-row MMVQ products in one launch,
+ * bit-identical
+ * to a hip_kquant_matmul_q8_1 per part. The outputs must not overlap each
+ * other, the activation or any of the packed weights (all are read and
+ * written by one grid). Returns -2 (nothing launched) when the shape does
+ * not take it, on devices other than gfx1151 (the one measured), or with
+ * HIPEP_KQUANT_PARTS_FUSE=0. */
+HIP_KERNEL_API int hip_kquant_matmul_q8_1_parts_columns(
+    void *stream, const void *quantized_activation,
+    const void *const *packed_weights, float *const *outputs,
+    const int64_t *Ns, int parts, int64_t M, int64_t K, int64_t batch_count,
+    const int *format_ids);
 
 /* A strided read of `src` made dense: element (i0, i1, i2, i3) of `dst`
  * (extents[0..3], outermost first) is source element
@@ -4947,7 +4965,10 @@ HIP_KERNEL_API int hip_kquant_matmul_q8_1(void *stream,
 
 /* act(activation * gate^T) * (activation * up^T), act a hip_kquant_glu_t
  * (SiLU or GELU's tanh approximation). Several rows need `output_scratch` of
- * M * N floats for the gate projection. */
+ * M * N * batch_count floats for the gate projection. On gfx1151, four to
+ * eight rows of a Q4_K gate and up with SiLU (three rows for N <= 16384) run
+ * as one launch that does not use the scratch (HIPEP_KQUANT_PARTS_FUSE=0,
+ * read once per process, keeps the separate products). */
 HIP_KERNEL_API int hip_kquant_swiglu_q8_1(
     void *stream, const void *quantized_activation, const void *gate_weights,
     const void *up_weights, float *output, int64_t M, int64_t N, int64_t K,
