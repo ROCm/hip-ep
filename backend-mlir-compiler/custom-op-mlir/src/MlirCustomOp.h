@@ -66,6 +66,7 @@ private:
   std::unique_ptr<customop::InferenceState>
   load_state(const std::vector<uint8_t> &artifact_bytes,
              std::string *error = nullptr) const;
+  void warn_if_buckets_differ_from_options() const;
 
   // Dynamic batch: the state this call runs. A specialization compiled for
   // the batch; else, when the ops keep samples apart, the nearest larger
