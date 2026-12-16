@@ -46,6 +46,20 @@ target_include_directories(test-transient-arena PRIVATE
 add_test(NAME TransientArenaUnitTest COMMAND test-transient-arena)
 set_target_properties(test-transient-arena PROPERTIES FOLDER "runtime-tests")
 
+# Process-wide device-memory ledger. Compiled from the same source that also
+# becomes the native shim in hipdnn-ep-tls, and it needs no HIP: the ledger is
+# pure bookkeeping by design.
+add_executable(test-residency-budget
+    test_residency_budget.cpp
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/residency_budget.cpp
+)
+target_compile_features(test-residency-budget PRIVATE cxx_std_17)
+target_include_directories(test-residency-budget PRIVATE
+    ${CMAKE_SOURCE_DIR}/lib/Runtime
+)
+add_test(NAME ResidencyBudgetUnitTest COMMAND test-residency-budget)
+set_target_properties(test-residency-budget PROPERTIES FOLDER "runtime-tests")
+
 # GQA offline autotune tests are GPU-free: they link the real embedded table
 # (lut/gfx1151.fb) and drive the same resolver that ships in
 # custom_kernels_<arch>, through the exported extern "C" shims. The resolver's
