@@ -17,8 +17,15 @@ Human reviewers and GitHub Copilot code review both read this file.
 - A human review reports each section below, even when the answer is that
   nothing was found. A review that stays silent on a section is incomplete,
   because the reader cannot tell "checked, clean" from "not checked". Copilot
-  comments inline on the diff and does not follow this structure, so a human
-  still answers every section.
+  comments inline on the diff and cannot be relied on to cover every section, so
+  a human still answers every section.
+- GitHub Copilot: begin every inline comment with the section it belongs to in
+  square brackets: `[Functional risk]`, `[Architecture impact]`, `[Security]`,
+  `[Merge to latest main]`, `[Problem and root cause]`, or
+  `[Repository invariant]`. Use `[Other]` only when no section fits. In the
+  review summary, list each section with its findings or `Checked, nothing
+  found`. For a section that needs data outside the diff (the merge simulation,
+  CI on `main`), write `Not checked: needs git or CI data` instead of guessing.
 - Every finding cites a concrete `file:line` that can be verified against the
   diff. A finding without a verifiable location is a question for the author,
   not a finding.
