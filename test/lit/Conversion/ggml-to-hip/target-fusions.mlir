@@ -238,11 +238,13 @@ func.func @packed_swiglu_q8(
   return %result : tensor<1x1x1x3xf32>
 }
 
-// Of two formats only Q4_K with Q6_K has a fused kernel; others stay apart.
+// Of two formats only Q4_K with Q6_K has a fused kernel; others stay apart,
+// the two products then one product of parts of mixed formats.
 // SWIGLU-MIXED-LABEL: func.func @packed_swiglu_mixed(
 // SWIGLU-MIXED-NOT: hip.kquant_swiglu_q8_1
-// SWIGLU-MIXED-COUNT-2: hip.kquant_matmul_q8_1
-// SWIGLU-MIXED: hip.swiglu
+// SWIGLU-MIXED: %[[GU:.*]]:2 = hip.kquant_matmul_q8_1_parts
+// SWIGLU-MIXED-SAME: formats = ["q5_k", "q6_k"]
+// SWIGLU-MIXED: hip.swiglu(%{{.*}}) ins(%[[GU]]#0, %[[GU]]#1
 
 //--- packed-swiglu-mixed.mlir
 
