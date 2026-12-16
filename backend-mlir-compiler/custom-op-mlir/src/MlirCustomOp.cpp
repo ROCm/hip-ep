@@ -794,11 +794,14 @@ MlirCustomOp::load_state(const std::vector<uint8_t> &artifact_bytes) const {
 
 MlirCustomOp::~MlirCustomOp() {
 #ifdef HIPDNN_EP_LINK_HIP_HOST
-  // Free the host-output GPU scratch (one buffer per host output index).
-  // No-op when every output was GPU-aliased (the vector stays empty).
-  for (const HostOutputScratch &slot : host_out_scratch_)
-    if (slot.ptr)
-      (void)hipFree(slot.ptr);
+  // Free the host-output GPU scratch (one buffer per host output index) and the
+  // dynamic-batch padding scratch (inputs and outputs). No-op for a vector that
+  // stayed empty.
+  for (const std::vector<HostOutputScratch> *scratch :
+       {&host_out_scratch_, &pad_in_scratch_, &pad_out_scratch_})
+    for (const HostOutputScratch &slot : *scratch)
+      if (slot.ptr)
+        (void)hipFree(slot.ptr);
 
   // Release the lazy-allocated HIPDNN_EP_PERF event pair. Created on first
   // perf-enabled Compute() and reused for the session lifetime; nullptr here
