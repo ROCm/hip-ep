@@ -16,11 +16,20 @@
 // fc2 weights, scales, bias pool bases (null for an absent bias), each laid
 // out like the original operand with num_slots expert rows. A non-null
 // `d_order_ids` receives the routed expert ids before the rewrite.
+//
+// When `next_router_probs` is set (the next node's softmax router logits on
+// this call's input, [num_tokens, num_experts]), the caller routes them to
+// their top `predict_k` per token and passes the ids to `prepare` right after
+// the routed ones, num_tokens * predict_k more. They are a guess at the next
+// node's experts, which the cache starts copying while this call computes.
 struct QMoEExpertHook {
   int64_t num_slots;
   int (*prepare)(void *ctx, void *d_expert_indices, void *d_order_ids,
-                 int64_t num_tokens, int64_t k, const void *pools[6]);
+                 int64_t num_tokens, int64_t k, int64_t predict_k,
+                 const void *pools[6]);
   void *ctx;
+  const void *next_router_probs;
+  int64_t predict_k;
 };
 
 // Runs one offloaded wrap_qmoe call: resolves the node's expert operands and

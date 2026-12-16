@@ -4191,6 +4191,16 @@ LogicalResult QMoEOp::verify() {
     return success();
   };
   const float normEps = getRoutingNormEps().convertToFloat();
+  if (Value next = getNextRouterProbs()) {
+    auto nextTy = dyn_cast<ShapedType>(next.getType());
+    auto routerTy = dyn_cast<ShapedType>(getRouterProbs().getType());
+    if (routing != "softmax")
+      return emitOpError("next_router_probs requires routing_type softmax");
+    if (!nextTy || !routerTy || !nextTy.hasRank() || nextTy.getRank() != 2 ||
+        nextTy.getElementType() != routerTy.getElementType())
+      return emitOpError("next_router_probs must be rank 2 with the element "
+                         "type of router_probs");
+  }
   if (routing == "softmax") {
     if (getCorrectionBias())
       return emitOpError("correction_bias requires routing_type sigmoid_bias");

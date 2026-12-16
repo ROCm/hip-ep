@@ -50,6 +50,10 @@ struct CompilationConfig {
   // cache (only with skipConstantData); provider option qmoe_expert_offload=0
   // turns it off. Sent as CompilationOptions.qmoe_expert_offload.
   bool qmoeExpertOffload = true;
+  // Let the runtime prefetch the next QMoE layer's experts; provider option
+  // qmoe_expert_prefetch_k=0 turns it off. Sent as
+  // CompilationOptions.qmoe_expert_prefetch.
+  bool qmoeExpertPrefetch = true;
 };
 
 // Compiled artifact (bytes + metadata)

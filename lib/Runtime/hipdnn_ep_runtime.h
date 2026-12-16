@@ -2245,11 +2245,15 @@ int wrap_dequantize_linear(
 // are disk-resident constant indices (-1 for an absent bias), and `node` is
 // this call's position among the num_nodes offloaded QMoE calls. When all of
 // their experts fit in device memory, each node uploads its tables once;
-// otherwise experts are served from a bounded slot cache.
+// otherwise experts are served from a bounded slot cache. next_router_probs
+// (nullable) holds node + 1's router logits on this call's input, [num_tokens,
+// num_experts] with router_probs' element type; the slot cache copies the
+// experts of its top-k that it lacks while this call computes.
 typedef struct {
   int64_t constants[6]; // fc1 weights, scales, bias, fc2 weights, scales, bias
   int64_t node;
   int64_t num_nodes;
+  const void *next_router_probs;
 } hipdnn_qmoe_offload_t;
 
 int wrap_qmoe(

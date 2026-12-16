@@ -35,6 +35,10 @@ table CompilationOptions {
   // through the runtime expert cache. The EP sets it from the provider option
   // qmoe_expert_offload.
   qmoe_expert_offload: bool = true;
+  // With qmoe_expert_offload, give each offloaded QMoE the next one's router
+  // logits so the runtime can prefetch the next layer's experts. The EP turns
+  // it off when the provider option qmoe_expert_prefetch_k is 0.
+  qmoe_expert_prefetch: bool = true;
 }
 
 root_type CompilationOptions;

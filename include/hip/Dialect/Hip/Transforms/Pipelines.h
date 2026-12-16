@@ -69,6 +69,12 @@ struct OnnxToHipPipelineOptions
       llvm::cl::desc("With skip-constant-data, serve eligible hip.qmoe expert "
                      "tables from disk through the runtime expert cache"),
       llvm::cl::init(true)};
+  Option<bool> qmoeExpertPrefetch{
+      *this, "qmoe-expert-prefetch",
+      llvm::cl::desc("With qmoe-expert-offload, give each offloaded hip.qmoe "
+                     "the next one's router logits so the runtime can "
+                     "prefetch the next layer's experts"),
+      llvm::cl::init(true)};
 };
 
 /// Pipeline options for the HIP-to-LLVM lowering pipeline.

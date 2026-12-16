@@ -1503,6 +1503,12 @@ def Hip_QMoEOp : Hip_DpsOp_WithInfer<"qmoe", "Output", [AttrSizedOperandSegments
         s / (sum_k(s) + routing_norm_eps) * routed_scaling_factor (no sum
         when normalize_routing_weights=0). router_weights must be absent.
 
+    next_router_probs (optional, softmax routing only) holds the next
+    hip.qmoe's router logits computed from this op's input, added by
+    hip-qmoe-next-router. It does not change the result: the runtime takes
+    the top-k of it as a guess at the next op's experts and starts copying
+    the ones its expert cache lacks while this op computes.
+
     Uses destination-passing style: output buffer is provided as argument.
 
     Example:
@@ -1537,6 +1543,7 @@ def Hip_QMoEOp : Hip_DpsOp_WithInfer<"qmoe", "Output", [AttrSizedOperandSegments
     Optional<Hip_TensorOrMemRef>:$fc3_zero_points,        // fc3 dequant zero points
     Optional<Hip_TensorOrMemRef>:$router_weights,         // [num_tokens, num_experts] alternative routing weights (ONNX v1.25+)
     Optional<Hip_TensorOrMemRef>:$correction_bias,        // [num_experts] fp32, sigmoid_bias routing only
+    Optional<Hip_TensorOrMemRef>:$next_router_probs,      // [num_tokens, num_experts] next QMoE's router on this input
     Hip_TensorOrMemRef:$output,                 // DPS init [batch, seq, hidden]
     I64Attr:$expert_weight_bits,
     I64Attr:$k,
@@ -1579,6 +1586,7 @@ def Hip_QMoEOp : Hip_DpsOp_WithInfer<"qmoe", "Output", [AttrSizedOperandSegments
     (`fc3_zero_points` `(` $fc3_zero_points^ `:` type($fc3_zero_points) `)`)?
     (`router_weights` `(` $router_weights^ `:` type($router_weights) `)`)?
     (`correction_bias` `(` $correction_bias^ `:` type($correction_bias) `)`)?
+    (`next_router_probs` `(` $next_router_probs^ `:` type($next_router_probs) `)`)?
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];

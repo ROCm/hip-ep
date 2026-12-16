@@ -82,6 +82,8 @@ std::string build_compiler_options_json(const CompilationConfig &config) {
        << (config.rocMlir.autotuneFromOption ? "true" : "false") << "}";
   json << ", \"qmoe_expert_offload\": "
        << (config.qmoeExpertOffload ? "true" : "false");
+  json << ", \"qmoe_expert_prefetch\": "
+       << (config.qmoeExpertPrefetch ? "true" : "false");
   json << "}";
   return json.str();
 }

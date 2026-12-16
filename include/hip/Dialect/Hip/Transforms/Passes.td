@@ -709,6 +709,47 @@ def FoldBatchNormPass
   }];
 }
 
+def QMoENextRouterPass
+    : Pass<"hip-qmoe-next-router", "mlir::func::FuncOp"> {
+  let summary = "Give each hip.qmoe the next hip.qmoe's router logits on its "
+                "own input";
+  let description = [{
+    For two consecutive `hip.qmoe` ops in a block whose expert tables can
+    both be offloaded (softmax routing, no zero points, the same expert
+    operand types), the router of the second, a `hip.matmul_nbits` reading
+    the second op's input and possibly flattened by a `tensor.collapse_shape`
+    into its `router_probs`, is cloned to read the first op's input instead,
+    and the clone feeds the first op's `next_router_probs`. The residual
+    stream changes little across one layer, so its top-k is a good guess at
+    the experts the second op will route to, known one layer early; the
+    runtime expert cache copies the guessed experts it lacks while the first
+    op computes. Results are unchanged.
+
+    The clone shares its activation with the first op's own router, so the
+    fusion transform can group the two into one launch. Router weights must
+    dominate the first op. Runs after shape inference and before the fusion
+    transform, and only when QMoE expert offload is enabled.
+
+    Before:
+      %r1 = hip.matmul_nbits(%ctx) ins(%x1, %W1, %S1) outs(%e1)
+      %p1 = tensor.collapse_shape %r1 [[0, 1], [2]]
+      %y1 = hip.qmoe(%ctx) ins(%x1, %p1, ...) outs(...)
+      ...
+      %r2 = hip.matmul_nbits(%ctx) ins(%x2, %W2, %S2) outs(%e2)
+      %p2 = tensor.collapse_shape %r2 [[0, 1], [2]]
+      %y2 = hip.qmoe(%ctx) ins(%x2, %p2, ...) outs(...)
+    After:
+      %n1 = hip.matmul_nbits(%ctx) ins(%x1, %W2, %S2) outs(%e)
+      %q1 = tensor.collapse_shape %n1 [[0, 1], [2]]
+      %y1 = hip.qmoe(%ctx) ins(%x1, %p1, ...) next_router_probs(%q1 : ...)
+          outs(...)
+  }];
+  let dependentDialects = [
+    "mlir::hip::HipDialect",
+    "mlir::tensor::TensorDialect"
+  ];
+}
+
 def FoldSliceStackTransposePass
     : Pass<"hip-fold-slice-stack-transpose", "mlir::func::FuncOp"> {
   let summary = "Express a concat of slices of one tensor as a transpose of a view of that tensor";
