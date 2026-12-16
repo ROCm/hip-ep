@@ -637,7 +637,7 @@ void ConvertOnnxToHipPass::runOnOperation() {
         populateLpNormalizationConversionPatterns(preLoweringPatterns, ctx);
         populateReduceSumSquareConversionPatterns(preLoweringPatterns, ctx);
         populateReduceL1LogSumConversionPatterns(preLoweringPatterns, ctx);
-        populatePowDecompositionPatterns(preLoweringPatterns, ctx);
+        populatePowExponentFoldPatterns(preLoweringPatterns, ctx);
         populateHardSigmoidConversionPatterns(preLoweringPatterns, ctx);
         populateLogSoftmaxConversionPatterns(preLoweringPatterns, ctx);
         ChangeFlagListener listener;
