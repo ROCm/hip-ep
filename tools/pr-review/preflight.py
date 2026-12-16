@@ -40,7 +40,7 @@ AREA_PREFIXES: list[tuple[str, str]] = [
     ("lib/Runtime/", "runtime"),
     ("lib/Conversion/OnnxToHip/", "onnx-to-hip-conversion"),
     ("lib/Conversion/HipToLLVM/", "hip-to-llvm-lowering"),
-    ("lib/Dialect/Transforms/Pipelines.cpp", "pipeline-order"),
+    ("lib/Dialect/Hip/Transforms/Pipelines.cpp", "pipeline-order"),
     ("lib/Dialect/", "hip-dialect"),
     ("include/hip/Dialect/", "hip-dialect"),
     ("lib/Compiler/", "compiler-driver"),

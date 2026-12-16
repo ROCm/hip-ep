@@ -120,6 +120,7 @@ jobs:
             core.setOutput('skip', 'false');
             core.setOutput('number', String(number));
             core.setOutput('head_sha', pr.head.sha);
+            core.setOutput('base_sha', base.commit.sha);
             core.setOutput('base_ref', pr.base.ref);
 
       - name: Fetch the PR head as data and compute facts
@@ -128,6 +129,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ steps.pr.outputs.number }}
           HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          BASE_SHA: ${{ steps.pr.outputs.base_sha }}
           PR_BASE_REF: ${{ steps.pr.outputs.base_ref }}
           MARKER: ${{ inputs.comment_marker || '<!-- hip-ep-merge-facts -->' }}
           FACTS_NOTE: ${{ inputs.scripts_ref != '' && ' Self-test run of this workflow and its scripts as they exist in the pull request.' || '' }}
@@ -141,6 +143,15 @@ jobs:
             echo "PR head moved while the facts were being computed; the next run will report it." >&2
             exit 1
           fi
+          # CI was collected for BASE_SHA. Pin origin/<default branch> to that same commit
+          # so the behind count, merge simulation, and displayed SHA describe the commit
+          # whose CI is reported, even if the default branch advanced after checkout.
+          git_fetch origin "$BASE_SHA"
+          if [ "$(git rev-parse "${BASE_SHA}^{commit}")" != "$BASE_SHA" ]; then
+            echo "Could not fetch the default branch commit ${BASE_SHA}." >&2
+            exit 1
+          fi
+          git update-ref "refs/remotes/origin/${DEFAULT_BRANCH}" "$BASE_SHA"
           # The token is needed only for the fetches above. Drop it before running the
           # script so that, in a self-test, the pull request's own script cannot read it.
           unset GH_TOKEN auth

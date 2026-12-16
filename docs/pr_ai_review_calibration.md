@@ -57,8 +57,13 @@ python tools/pr-review/score.py --reviews-dir /tmp/copilot
 ```
 
 `collect_copilot.py` needs the `gh` CLI with read access. It keeps only comments
-from the Copilot reviewer, locates each at its current line, and skips outdated
-comments, which it reports as `skipped_unlocated` rather than guessing a location.
+from the Copilot reviewer and locates each at its current head-file line. It skips
+outdated comments and comments on deleted lines (`side: LEFT`, whose line numbers
+refer to the base file), and reports them as `skipped_unlocated` rather than
+guessing a location. It files each comment under the section named by its leading
+`[Section]` prefix, normalized to the label keys (`[Functional risk]` becomes
+`functional_risk`). A comment without a recognized prefix goes under `other`, so a
+label with a `section` constraint only matches comments that carry the right prefix.
 
 `score.py` exits non-zero when a threshold is given and missed:
 

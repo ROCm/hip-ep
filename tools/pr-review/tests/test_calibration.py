@@ -17,8 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import collect_copilot  # noqa: E402
 import score  # noqa: E402
 
-# The sections score.py reviews are keyed by name; the collected Copilot
-# comments use a single "copilot" section, which the fixtures below can reuse.
+# The sections score.py reviews are keyed by name, as collect_copilot.py files them.
 SECTION_KEYS = [
     "functional_risk",
     "architecture_impact",
@@ -211,7 +210,7 @@ def test_to_review_locates_current_lines_and_skips_outdated():
     data = collect_copilot.to_review(7, comments)
     assert data["comments_total"] == 2
     assert data["skipped_unlocated"] == 1
-    findings = data["sections"]["copilot"]["findings"]
+    findings = data["sections"]["other"]["findings"]
     assert findings == [
         {
             "severity": "warning",
@@ -222,14 +221,67 @@ def test_to_review_locates_current_lines_and_skips_outdated():
     ]
 
 
-def test_collected_copilot_review_scores_against_a_label():
-    data = collect_copilot.to_review(7, collect_copilot.parse_paginated_json(_pages()))
-    data["sections"]["copilot"]["findings"] = [
-        {"severity": "warning", "file": "lib/Runtime/foo.cpp", "line": 11, "text": "x"}
+def test_to_review_skips_comments_on_deleted_lines():
+    comments = [
+        {"path": "a.cpp", "line": 5, "side": "LEFT", "body": "[Security] base line"},
+        {"path": "a.cpp", "line": 5, "side": "RIGHT", "body": "[Security] head line"},
     ]
-    result = score.score_pr(LABEL, data)
+    data = collect_copilot.to_review(1, comments)
+    assert data["skipped_unlocated"] == 1
+    assert [f["text"] for f in data["sections"]["security"]["findings"]] == [
+        "[Security] head line"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("body", "section"),
+    [
+        ("[Functional risk] x", "functional_risk"),
+        ("[Architecture impact] x", "architecture_impact"),
+        ("[Security] x", "security"),
+        ("[Merge to latest main] x", "merge_to_latest_main"),
+        ("[Problem and root cause] x", "problem_and_root_cause"),
+        ("[Repository invariant] x", "repository_invariant"),
+        ("**[Functional risk]** bold", "functional_risk"),
+        ("[Other] x", "other"),
+        ("[Unknown thing] x", "other"),
+        ("no prefix", "other"),
+        ("mid [Security] text", "other"),
+    ],
+)
+def test_section_of_normalizes_the_bracketed_prefix(body: str, section: str):
+    assert collect_copilot.section_of(body) == section
+
+
+def test_collected_copilot_review_scores_against_a_label():
+    comments = [
+        {
+            "path": "lib/Runtime/foo.cpp",
+            "line": 11,
+            "side": "RIGHT",
+            "body": "[Functional risk] race",
+        }
+    ]
+    result = score.score_pr(LABEL, collect_copilot.to_review(7, comments))
     assert result.found == ["race"]
     assert result.false_positives == 0
+
+
+def test_collected_section_comment_scores_against_a_section_constrained_label():
+    label = {
+        "pr": 9,
+        "expected": [
+            {"id": "x", "file": "a.cpp", "line_start": 1, "section": "functional_risk"}
+        ],
+    }
+    right = [{"path": "a.cpp", "line": 1, "body": "[Functional risk] x"}]
+    result = score.score_pr(label, collect_copilot.to_review(9, right))
+    assert result.found == ["x"]
+    assert result.false_positives == 0
+
+    # The same location filed under another section must not satisfy the label.
+    wrong = [{"path": "a.cpp", "line": 1, "body": "[Security] x"}]
+    assert score.score_pr(label, collect_copilot.to_review(9, wrong)).found == []
 
 
 def test_collect_main_offline_writes_scoreable_review(tmp_path: Path):
@@ -243,7 +295,7 @@ def test_collect_main_offline_writes_scoreable_review(tmp_path: Path):
     assert code == 0
     written = json.loads((out / "pr-7.json").read_text(encoding="utf-8"))
     assert written["pr"] == 7
-    assert len(written["sections"]["copilot"]["findings"]) == 1
+    assert len(written["sections"]["other"]["findings"]) == 1
 
 
 def test_collect_main_reports_a_failed_pr_with_exit_code(tmp_path: Path):

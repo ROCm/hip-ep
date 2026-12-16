@@ -17,9 +17,16 @@ Copilot does not grade severity, so every collected finding is recorded as
 ``warning``. Blocking false positives are therefore not meaningful for Copilot;
 recall and precision are.
 
-Output is ``pr-<n>.json`` in the format ``score.py`` reads. Comments without a
-current line (outdated comments) are counted in ``skipped_unlocated`` and not
-scored, because they cannot be matched to a location.
+Output is ``pr-<n>.json`` in the format ``score.py`` reads. Each comment is filed
+under the checklist section named by its leading ``[Section]`` prefix (see
+``.github/copilot-instructions.md``), normalized to the keys label files use, for
+example ``[Functional risk]`` becomes ``functional_risk``. A comment with no
+recognized prefix goes under ``other``, which no label section matches.
+
+Comments that cannot be matched to a head-file location are counted in
+``skipped_unlocated`` and not scored: outdated comments (no current line) and
+comments on deleted lines (``side: LEFT``), whose line numbers refer to the base
+file and would be indistinguishable from head-file lines during scoring.
 
 Offline mode (``--raw-dir``) reads ``pr-<n>.comments.json`` instead of calling
 ``gh``, which is how the tests run.
@@ -29,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 from collections.abc import Callable
@@ -39,8 +47,21 @@ from typing import Any
 COPILOT_LOGINS = frozenset(
     {"copilot-pull-request-reviewer", "copilot-pull-request-reviewer[bot]"}
 )
-SECTION = "copilot"
 MAX_TEXT_CHARS = 200
+OTHER_SECTION = "other"
+# Keys match the section names in label files and the bracketed prefixes that
+# .github/copilot-instructions.md asks Copilot to start each comment with.
+SECTION_KEYS = frozenset(
+    {
+        "functional_risk",
+        "architecture_impact",
+        "security",
+        "merge_to_latest_main",
+        "problem_and_root_cause",
+        "repository_invariant",
+    }
+)
+_PREFIX = re.compile(r"^\s*\*{0,2}\[([^\]]+)\]")
 
 GhRunner = Callable[[list[str]], str]
 
@@ -95,22 +116,42 @@ def _first_line(body: str) -> str:
     return ""
 
 
+def section_of(body: str) -> str:
+    """Map a leading ``[Section]`` prefix to a label-file section key."""
+    match = _PREFIX.match(body)
+    if not match:
+        return OTHER_SECTION
+    key = re.sub(r"[^a-z0-9]+", "_", match.group(1).lower()).strip("_")
+    return key if key in SECTION_KEYS else OTHER_SECTION
+
+
+def _count_findings(data: dict[str, Any]) -> int:
+    return sum(len(section["findings"]) for section in data["sections"].values())
+
+
 def to_review(number: int, comments: list[dict[str, Any]]) -> dict[str, Any]:
     """Shape Copilot comments like a reviewer output that score.py can read."""
-    findings: list[dict[str, Any]] = []
+    sections: dict[str, dict[str, Any]] = {}
     skipped = 0
     for comment in comments:
         line = comment.get("line")
         path = comment.get("path")
-        if not path or not line:
+        # A LEFT-side comment sits on a deleted line, so its number is a base-file
+        # line. Scoring has no way to carry the side, so do not guess.
+        if not path or not line or comment.get("side") == "LEFT":
             skipped += 1
             continue
-        findings.append(
+        body = comment.get("body") or ""
+        section = sections.setdefault(
+            section_of(body),
+            {"missing": False, "summary": "", "findings": [], "questions": []},
+        )
+        section["findings"].append(
             {
                 "severity": "warning",
                 "file": path,
                 "line": int(line),
-                "text": _first_line(comment.get("body") or ""),
+                "text": _first_line(body),
             }
         )
     return {
@@ -118,14 +159,7 @@ def to_review(number: int, comments: list[dict[str, Any]]) -> dict[str, Any]:
         "source": "copilot-inline-comments",
         "comments_total": len(comments),
         "skipped_unlocated": skipped,
-        "sections": {
-            SECTION: {
-                "missing": False,
-                "summary": "",
-                "findings": findings,
-                "questions": [],
-            }
-        },
+        "sections": dict(sorted(sections.items())),
     }
 
 
@@ -169,7 +203,7 @@ def main(argv: list[str] | None = None) -> int:
         target = out_dir / f"pr-{number}.json"
         target.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
         print(
-            f"PR #{number}: {len(data['sections'][SECTION]['findings'])} finding(s) "
+            f"PR #{number}: {_count_findings(data)} finding(s) "
             f"from {data['comments_total']} Copilot comment(s) -> {target}"
         )
     return 1 if failures else 0
