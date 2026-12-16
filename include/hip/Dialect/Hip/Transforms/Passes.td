@@ -1532,4 +1532,75 @@ def RecognizePermutationPass
   let dependentDialects = ["mlir::tensor::TensorDialect"];
 }
 
+def SpecializeMainGraphInputsPass
+    : Pass<"hip-specialize-main-graph-inputs", "mlir::ModuleOp"> {
+  let summary = "Compile @main_graph for given static input shapes";
+  let description = [{
+    Each `input-shapes` entry `<name>:<d0>x<d1>x...` names a `@main_graph`
+    argument by its `onnx.name` and gives every dimension a size. The
+    argument takes that static type and a `tensor.cast` back to the old type
+    feeds its readers, so the ONNX ops keep their types and the conversion
+    and canonicalization that follow propagate the static sizes. A model with
+    a dynamic batch then compiles as a static one for that batch, which the
+    rocMLIR fusion needs: it takes only static operands.
+
+    The rank must match and every static dimension must equal the given
+    size; otherwise the pass fails and leaves the IR unchanged. An empty list
+    does nothing.
+
+    The module is named `model_<shape>_...` (one `<shape>` per entry, in the
+    order given) so that the constant files of compiles for different shapes
+    into one file system do not overwrite each other.
+
+    ```mlir
+    // input-shapes=x:4x8
+    func.func @main_graph(%arg0: tensor<?x8xf32> {onnx.name = "x"}) ... {
+      %0 = "onnx.Relu"(%arg0) : (tensor<?x8xf32>) -> tensor<?x8xf32>
+    // ->
+    func.func @main_graph(%arg0: tensor<4x8xf32> {onnx.name = "x"}) ... {
+      %cast = tensor.cast %arg0 : tensor<4x8xf32> to tensor<?x8xf32>
+      %0 = "onnx.Relu"(%cast) : (tensor<?x8xf32>) -> tensor<?x8xf32>
+    ```
+  }];
+  let options = [
+    ListOption<"inputShapes", "input-shapes", "std::string",
+               "Static input shapes, each `<name>:<d0>x<d1>x...`">
+  ];
+  let dependentDialects = [
+    "mlir::func::FuncDialect",
+    "mlir::tensor::TensorDialect"
+  ];
+}
+
+def RefineStaticReshapesPass
+    : Pass<"hip-refine-static-reshapes", "mlir::func::FuncOp"> {
+  let summary = "Give a tensor.reshape with a constant shape a static result";
+  let description = [{
+    A `tensor.reshape` whose shape operand is a constant (an
+    `arith.constant` or a `tensor.from_elements` of constants) with no
+    negative entry has a static result even when its result type says `?`,
+    as ONNX Reshape conversions leave it once the input shapes are fixed. The
+    result takes the static type and a `tensor.cast` back to the old type
+    feeds its readers, so a following canonicalization carries the sizes on.
+    A reshape whose source is static and has a different element count is
+    left alone.
+  }];
+  let dependentDialects = ["mlir::tensor::TensorDialect"];
+}
+
+def ReportResidualDynamicPass
+    : Pass<"hip-report-residual-dynamic", "mlir::ModuleOp"> {
+  let summary = "Count convolutions and matrix products left with dynamic "
+                "shapes";
+  let description = [{
+    After `hip-specialize-main-graph-inputs` every convolution and matrix
+    product should have static operands; one that does not keeps the
+    rocMLIR fusion away from it. This pass counts the hip conv, gemm, matmul
+    and quantized conv / matmul ops in `@main_graph` with an operand or
+    result that is not statically shaped, records the count as the module
+    attribute `hip.residual_dynamic`, and prints it with the locations of
+    the first three to stderr.
+  }];
+}
+
 #endif // HIP_PASSES
