@@ -279,3 +279,19 @@ history, and power-of-two pages of at least 16 tokens. They have one all-zero
 configuration; `default`, `id=0`, and custom input remain available without
 inventing an autotune choice. Coverage includes D1/D31/D32/D257/D512 and ragged
 multi-batch Hq/Hkv=7/17. Optimized cases retain their existing LUT/tuning path.
+
+## Cooperative validation and streaming coverage
+
+Every coverage tier includes B=256/257. Prefill additionally checks the
+1024/1025 written-page boundary using page size one. The fused append path
+uses a conservative host bound and retains separate validation/append when
+the cooperative validator would otherwise require serial fallback.
+
+For D128/D256 native decode, each unpinned, non-ranking case also checks every
+catalogued streaming configuration (`mt=1`) against the same CPU reference,
+complete cache contents, readonly inputs and guards. `STREAM_CONFIG_CHECK`
+records these correctness-only checks; the chosen configuration is restored
+before normal timing. Runtime-wrapper calls retain their own selection.
+Streaming tuples may use non-power-of-two splits and nonzero BKV/HB fields;
+the production catalog/validator is authoritative. Existing `mt=0` tuples and
+LUT/JSON/FB configuration meanings remain valid. No new CLI argument is added.

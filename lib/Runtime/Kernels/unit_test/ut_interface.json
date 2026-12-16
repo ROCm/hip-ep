@@ -3246,7 +3246,7 @@
         },
         {
           "name": "HIPDNN_PAGED_ATTENTION_CFG",
-          "description": "Optional default, id=N, legacy splits=N;bkv=N or six-field splits/bkv/hb/qw/mt/nd pin. V2 decode splits=0 is adaptive. Actual fixed:pin geometry logged; forbidden with ranking."
+          "description": "Optional default, id=N, legacy splits=N;bkv=N or six-field splits/bkv/hb/qw/mt/nd pin. V2 decode splits=0 is adaptive. Catalogued D128/D256 streaming decode tuples use mt=1 and may use non-power-of-two splits. Every unpinned native decode suite numerically checks those tuples before timing its restored selection. Actual fixed:pin geometry logged; forbidden with ranking."
         },
         {
           "name": "HIPDNN_UT_RANK",
@@ -3648,7 +3648,7 @@
         },
         {
           "name": "HIPDNN_PAGED_ATTENTION_CFG",
-          "description": "Optional default, id=N, legacy splits=N;bkv=N or six-field splits/bkv/hb/qw/mt/nd pin. V2 decode splits=0 is adaptive. Actual fixed:pin geometry logged; forbidden with ranking."
+          "description": "Optional default, id=N, legacy splits=N;bkv=N or six-field splits/bkv/hb/qw/mt/nd pin. V2 decode splits=0 is adaptive. Catalogued D128/D256 streaming decode tuples use mt=1 and may use non-power-of-two splits. Every unpinned native decode suite numerically checks those tuples before timing its restored selection. Actual fixed:pin geometry logged; forbidden with ranking."
         },
         {
           "name": "HIPDNN_UT_RANK",
@@ -4089,7 +4089,7 @@
         },
         {
           "name": "HIPDNN_PAGED_ATTENTION_CFG",
-          "description": "Optional default, id=N, legacy splits=N;bkv=N or six-field splits/bkv/hb/qw/mt/nd pin. V2 decode splits=0 is adaptive. Actual fixed:pin geometry logged; forbidden with ranking."
+          "description": "Optional default, id=N, legacy splits=N;bkv=N or six-field splits/bkv/hb/qw/mt/nd pin. V2 decode splits=0 is adaptive. Catalogued D128/D256 streaming decode tuples use mt=1 and may use non-power-of-two splits. Every unpinned native decode suite numerically checks those tuples before timing its restored selection. Actual fixed:pin geometry logged; forbidden with ranking."
         },
         {
           "name": "HIPDNN_UT_RANK",
@@ -4500,7 +4500,7 @@
         },
         {
           "name": "HIPDNN_PAGED_ATTENTION_CFG",
-          "description": "Optional default, id=N, legacy splits=N;bkv=N or six-field splits/bkv/hb/qw/mt/nd pin. V2 decode splits=0 is adaptive. Actual fixed:pin geometry logged; forbidden with ranking."
+          "description": "Optional default, id=N, legacy splits=N;bkv=N or six-field splits/bkv/hb/qw/mt/nd pin. V2 decode splits=0 is adaptive. Catalogued D128/D256 streaming decode tuples use mt=1 and may use non-power-of-two splits. Every unpinned native decode suite numerically checks those tuples before timing its restored selection. Actual fixed:pin geometry logged; forbidden with ranking."
         },
         {
           "name": "HIPDNN_UT_RANK",

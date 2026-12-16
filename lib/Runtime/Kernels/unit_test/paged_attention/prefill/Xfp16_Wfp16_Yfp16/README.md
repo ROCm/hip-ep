@@ -344,3 +344,10 @@ figures do not qualify the final default mode after runtime changes.
 It checks the unsupported prefill combination. Decode D256 with a positive
 window is a normal numerical case, not this rejection case. Requests with Q <= 1
 are classified as decode by the runtime regardless of the native leaf name.
+
+## Cooperative validation and streaming coverage
+
+Every coverage tier includes B=256/257. Prefill additionally checks the
+1024/1025 written-page boundary using page size one. The fused append path
+uses a conservative host bound and retains separate validation/append when
+the cooperative validator would otherwise require serial fallback.

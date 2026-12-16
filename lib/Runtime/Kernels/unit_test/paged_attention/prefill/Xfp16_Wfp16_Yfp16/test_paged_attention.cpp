@@ -222,6 +222,18 @@ static std::vector<Case> build_cases(int coverage) {
     compact(c);c.seed+=unsigned(out.size());out.push_back(c);}
   for(const auto& error:errors){if(error=="none"||kDecode&&error=="d256_window")continue;
     Case c;c.D=64;c.H=4;c.G=1;c.error=error;compact(c);c.seed+=unsigned(out.size());out.push_back(c);}
+  // Both sides of the cooperative-validator batch boundary, at every tier.
+  for(int batch:{256,257}) {
+    Case c;c.B=batch;c.H=1;c.G=1;c.D=64;c.S=32;
+    c.q.assign(batch,1);c.past.assign(batch,0);compact(c);
+    c.seed=0x12160000u+unsigned(batch);out.push_back(c);
+  }
+  // Small pages reach the write-slot cache boundary without a large QK matrix.
+  if(!kDecode)for(int tokens:{1024,1025}) {
+    Case c;c.B=1;c.H=1;c.G=1;c.D=64;c.S=1;
+    c.q={tokens};c.past={0};compact(c);
+    c.seed=0x12160000u+unsigned(tokens);out.push_back(c);
+  }
   return out;
 }
 static Case rank_case(const std::string& shape) {
