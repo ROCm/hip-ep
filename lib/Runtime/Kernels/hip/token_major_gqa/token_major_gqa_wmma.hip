@@ -15,6 +15,7 @@
 // attention's mask keeps only picked cells; a causal one, the keys up to the
 // block's last token).
 
+#include "hip_arch_compat.h"
 #include "token_major_gqa_tile.h"
 
 #include <hip/hip_fp16.h>
@@ -28,7 +29,7 @@
 namespace token_major_gqa {
 namespace {
 
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+#if defined(__HIP_DEVICE_COMPILE__) && HIPDNN_HAS_WMMA && !HIPDNN_WMMA_GFX12
 #define HIP_TOKEN_MAJOR_GQA_WMMA 1
 #endif
 
@@ -532,7 +533,8 @@ bool wmmaDevice() {
     cached = hipGetDevice(&device) == hipSuccess &&
              hipGetDeviceProperties(&properties, device) == hipSuccess &&
              properties.warpSize == kWarp &&
-             std::strncmp(properties.gcnArchName, "gfx11", 5) == 0;
+             std::strncmp(properties.gcnArchName, "gfx11", 5) == 0 &&
+             std::strncmp(properties.gcnArchName, "gfx117", 6) != 0;
   }
   return cached == 1;
 }
