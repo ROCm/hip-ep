@@ -218,6 +218,7 @@ unit_test/
   div/Xbf16_Wbf16_Ybf16/
   group_norm/X{fp16,bf16,fp32,fp64}_W<same>_Y<same>/
   winograd_conv/Xfp16_Wfp16_Yfp16/
+  elementwise_bcast/Xany_Wany_Yany/
 ```
 
 `unit_test/` holds one directory per op and nothing else besides the files
