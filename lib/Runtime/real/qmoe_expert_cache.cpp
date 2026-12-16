@@ -184,6 +184,14 @@ struct Pool {
   }
 };
 
+struct Cache;
+
+struct PrepareCtx {
+  RuntimeState *state;
+  Cache *cache;
+  int64_t node;
+};
+
 struct Cache {
   int64_t num_nodes = 0;
   int64_t num_experts = 0;
@@ -194,6 +202,8 @@ struct Cache {
   std::vector<int> node_pool;
   std::vector<Pool> pools;
   std::vector<int32_t> key_slot;
+  std::vector<PrepareCtx> node_ctx;
+  std::vector<QMoEExpertHook> node_hook;
   uint64_t call = 0;
 
   // All experts fit: each node uploads its whole tables once and runs
@@ -208,12 +218,6 @@ struct Cache {
   size_t staging_cap = 0;
   std::vector<std::pair<int32_t, int32_t>> misses; // (slot, expert)
   std::vector<std::pair<const char *, std::FILE *>> files;
-};
-
-struct PrepareCtx {
-  RuntimeState *state;
-  Cache *cache;
-  int64_t node;
 };
 
 void destroyCache(RuntimeState *state) {
@@ -698,67 +702,47 @@ int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
 
 } // namespace
 
-int wrap_qmoe_offload(RuntimeState *state, const void *input,
-                      const void *router_probs, const void *router_weights,
-                      int64_t fc1_weights, int64_t fc1_scales, int64_t fc1_bias,
-                      int64_t fc2_weights, int64_t fc2_scales, int64_t fc2_bias,
-                      const void *fc3_weights, const void *fc3_scales,
-                      const void *fc3_bias, const void *fc1_zero_points,
-                      const void *fc2_zero_points, const void *fc3_zero_points,
-                      void *output, int64_t num_tokens, int64_t hidden_size,
-                      int64_t inter_size, int64_t num_experts, int64_t k,
-                      int64_t expert_weight_bits, int64_t block_size,
-                      int64_t swiglu_fusion, int64_t activation_type,
-                      float activation_alpha, float activation_beta,
-                      float swiglu_limit, int64_t normalize_routing_weights,
-                      int64_t elem_size, const void *correction_bias,
-                      int64_t routing_type, float routed_scaling_factor,
-                      float routing_norm_eps, int64_t node, int64_t num_nodes) {
+int qmoe_expert_cache_bind(RuntimeState *state,
+                           const hipdnn_qmoe_offload_t *offload,
+                           int64_t num_experts, const void *tables[kSegments],
+                           const QMoEExpertHook **hook) {
+  const int64_t node = offload->node;
+  const int64_t num_nodes = offload->num_nodes;
   if (!state || num_experts <= 0 || num_nodes <= 0 || !state->disk_constants) {
-    fprintf(stderr, "wrap_qmoe_offload: invalid arguments\n");
+    fprintf(stderr, "wrap_qmoe: invalid expert offload arguments\n");
     return -1;
   }
-  const int64_t constants[kSegments] = {fc1_weights, fc1_scales, fc1_bias,
-                                        fc2_weights, fc2_scales, fc2_bias};
   if (state->qmoe_expert_cache_failed) {
     return -1;
   }
   auto *c = static_cast<Cache *>(state->qmoe_expert_cache);
   if (!c) {
-    c = createCache(state, constants, num_nodes, num_experts);
+    c = createCache(state, offload->constants, num_nodes, num_experts);
     if (!c) {
       state->qmoe_expert_cache_failed = true;
       return -1;
     }
+    if (!c->resident) {
+      c->node_ctx.resize(num_nodes);
+      c->node_hook.resize(num_nodes);
+      for (int64_t n = 0; n < num_nodes; ++n) {
+        c->node_ctx[n] = {state, c, n};
+        c->node_hook[n] = {c->pools[c->node_pool[n]].slots, prepare,
+                           &c->node_ctx[n]};
+      }
+    }
   }
   if (c->num_nodes != num_nodes || c->num_experts != num_experts ||
-      registerNode(state, c, node, constants) != 0) {
+      registerNode(state, c, node, offload->constants) != 0) {
     fprintf(stderr,
-            "wrap_qmoe_offload: node %lld does not match the expert cache "
-            "layout\n",
+            "wrap_qmoe: node %lld does not match the expert cache layout\n",
             (long long)node);
     state->qmoe_expert_cache_failed = true;
     return -1;
   }
-  if (c->resident) {
-    const auto &seg = c->node_seg[node];
-    return hipdnn_ep_qmoe_run(
-        state, input, router_probs, router_weights, seg[0], seg[1], seg[2],
-        seg[3], seg[4], seg[5], fc3_weights, fc3_scales, fc3_bias,
-        fc1_zero_points, fc2_zero_points, fc3_zero_points, output, num_tokens,
-        hidden_size, inter_size, num_experts, k, expert_weight_bits, block_size,
-        swiglu_fusion, activation_type, activation_alpha, activation_beta,
-        swiglu_limit, normalize_routing_weights, elem_size, correction_bias,
-        routing_type, routed_scaling_factor, routing_norm_eps, nullptr);
+  for (int j = 0; j < kSegments; ++j) {
+    tables[j] = c->resident ? c->node_seg[node][j] : nullptr;
   }
-  PrepareCtx ctx{state, c, node};
-  const QMoEExpertHook hook{c->pools[c->node_pool[node]].slots, prepare, &ctx};
-  return hipdnn_ep_qmoe_run(
-      state, input, router_probs, router_weights, nullptr, nullptr, nullptr,
-      nullptr, nullptr, nullptr, fc3_weights, fc3_scales, fc3_bias,
-      fc1_zero_points, fc2_zero_points, fc3_zero_points, output, num_tokens,
-      hidden_size, inter_size, num_experts, k, expert_weight_bits, block_size,
-      swiglu_fusion, activation_type, activation_alpha, activation_beta,
-      swiglu_limit, normalize_routing_weights, elem_size, correction_bias,
-      routing_type, routed_scaling_factor, routing_norm_eps, &hook);
+  *hook = c->resident ? nullptr : &c->node_hook[node];
+  return 0;
 }

@@ -2588,7 +2588,8 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
               float activation_alpha, float activation_beta, float swiglu_limit,
               int64_t normalize_routing_weights, int64_t elem_size,
               const void *correction_bias, int64_t routing_type,
-              float routed_scaling_factor, float routing_norm_eps) {
+              float routed_scaling_factor, float routing_norm_eps,
+              const hipdnn_qmoe_offload_t *offload) {
   if (!state) {
     fprintf(stderr, "Invalid state in wrap_qmoe\n");
     return -1;
@@ -2619,31 +2620,16 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
              "routed_scaling_factor=%f, routing_norm_eps=%g\n",
              (long long)routing_type, correction_bias ? "yes" : "null",
              (double)routed_scaling_factor, (double)routing_norm_eps);
-
-  return 0;
-}
-
-int wrap_qmoe_offload(RuntimeState *state, const void *, const void *,
-                      const void *, int64_t fc1_weights, int64_t fc1_scales,
-                      int64_t fc1_bias, int64_t fc2_weights, int64_t fc2_scales,
-                      int64_t fc2_bias, const void *, const void *,
-                      const void *, const void *, const void *, const void *,
-                      void *, int64_t num_tokens, int64_t, int64_t,
-                      int64_t num_experts, int64_t k, int64_t, int64_t, int64_t,
-                      int64_t, float, float, float, int64_t, int64_t,
-                      const void *, int64_t, float, float, int64_t node,
-                      int64_t num_nodes) {
-  if (!state) {
-    fprintf(stderr, "Invalid state in wrap_qmoe_offload\n");
-    return -1;
+  if (offload) {
+    MOCK_PRINT(
+        "[MOCK]   offload node=%lld/%lld, constants=%lld,%lld,%lld,"
+        "%lld,%lld,%lld\n",
+        (long long)offload->node, (long long)offload->num_nodes,
+        (long long)offload->constants[0], (long long)offload->constants[1],
+        (long long)offload->constants[2], (long long)offload->constants[3],
+        (long long)offload->constants[4], (long long)offload->constants[5]);
   }
-  MOCK_PRINT("[MOCK] wrap_qmoe_offload(node=%lld/%lld, num_tokens=%lld, "
-             "num_experts=%lld, k=%lld, constants=%lld,%lld,%lld,%lld,%lld,"
-             "%lld)\n",
-             (long long)node, (long long)num_nodes, (long long)num_tokens,
-             (long long)num_experts, (long long)k, (long long)fc1_weights,
-             (long long)fc1_scales, (long long)fc1_bias, (long long)fc2_weights,
-             (long long)fc2_scales, (long long)fc2_bias);
+
   return 0;
 }
 

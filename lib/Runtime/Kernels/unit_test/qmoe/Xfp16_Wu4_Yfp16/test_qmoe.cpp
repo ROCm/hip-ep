@@ -675,7 +675,8 @@ int wrap_qmoe(RuntimeState *, const void *, const void *, const void *,
               const void *, const void *, const void *, const void *, void *,
               int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
               int64_t, int64_t, float, float, float, int64_t, int64_t,
-              const void *, int64_t, float, float);
+              const void *, int64_t, float, float,
+              const hipdnn_qmoe_offload_t *);
 
 struct Case {
   int64_t m = 1, h = 128, inter = 128, experts = 8, topk = 2, gs = 32;
@@ -1089,7 +1090,7 @@ static bool runCase(const Case &c, int iters, unsigned seed) {
         c.geglu ? HIPDNN_EP_QMOE_ACTIVATION_GEGLU
                 : HIPDNN_EP_QMOE_ACTIVATION_SWIGLU,
         c.alpha, c.beta, c.limit, c.normalize, 2, nullptr,
-        HIPDNN_EP_QMOE_ROUTING_SOFTMAX, 1.0f, 0.0f);
+        HIPDNN_EP_QMOE_ROUTING_SOFTMAX, 1.0f, 0.0f, nullptr);
     if (rc && !status)
       status = rc;
   };
@@ -1382,3 +1383,7 @@ int main(int argc, char **argv) {
 #define hip_qmoe_decode_geglu_supports_shape utGegluSupportsShape
 #define hip_qmoe_decode_geglu utGegluDecode
 #include "../../../../real/qmoe.cpp"
+int qmoe_expert_cache_bind(RuntimeState *, const hipdnn_qmoe_offload_t *,
+                           int64_t, const void *[6], const QMoEExpertHook **) {
+  return -1;
+}

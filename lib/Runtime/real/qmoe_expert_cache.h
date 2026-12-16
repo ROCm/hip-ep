@@ -5,9 +5,9 @@
 #ifndef HIPDNN_EP_REAL_QMOE_EXPERT_CACHE_H
 #define HIPDNN_EP_REAL_QMOE_EXPERT_CACHE_H
 
-#include <cstdint>
+#include "../hipdnn_ep_runtime.h"
 
-struct RuntimeState;
+#include <cstdint>
 
 // Replaces the expert operands of one hip.qmoe call with a slot pool.
 // `prepare` runs after routing, with the num_tokens * k device expert indices
@@ -23,23 +23,13 @@ struct QMoEExpertHook {
   void *ctx;
 };
 
-// wrap_qmoe with an optional expert hook; a null hook is wrap_qmoe.
-int hipdnn_ep_qmoe_run(RuntimeState *state, const void *input,
-                       const void *router_probs, const void *router_weights,
-                       const void *fc1_weights, const void *fc1_scales,
-                       const void *fc1_bias, const void *fc2_weights,
-                       const void *fc2_scales, const void *fc2_bias,
-                       const void *fc3_weights, const void *fc3_scales,
-                       const void *fc3_bias, const void *fc1_zero_points,
-                       const void *fc2_zero_points, const void *fc3_zero_points,
-                       void *output, int64_t num_tokens, int64_t hidden_size,
-                       int64_t inter_size, int64_t num_experts, int64_t k,
-                       int64_t expert_weight_bits, int64_t block_size,
-                       int64_t swiglu_fusion, int64_t activation_type,
-                       float activation_alpha, float activation_beta,
-                       float swiglu_limit, int64_t normalize_routing_weights,
-                       int64_t elem_size, const void *correction_bias,
-                       int64_t routing_type, float routed_scaling_factor,
-                       float routing_norm_eps, const QMoEExpertHook *hook);
+// Resolves the expert operands of one offloaded wrap_qmoe call. Resident
+// tables come back in `tables` (fc1 weights, scales, bias, fc2 weights,
+// scales, bias) with `hook` null; otherwise `hook` points to a slot hook that
+// stays valid for the session.
+int qmoe_expert_cache_bind(RuntimeState *state,
+                           const hipdnn_qmoe_offload_t *offload,
+                           int64_t num_experts, const void *tables[6],
+                           const QMoEExpertHook **hook);
 
 #endif // HIPDNN_EP_REAL_QMOE_EXPERT_CACHE_H

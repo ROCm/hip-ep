@@ -6,16 +6,38 @@
 // RUN: not hip-mlir-opt --convert-hip-to-llvm %t/mixed.mlir 2>&1 | FileCheck %s --check-prefix=ERR
 
 // CHECK-LABEL: llvm.func @offload
-// CHECK:      llvm.mlir.constant(106 : i64) : i64
-// CHECK:      %[[W1:.*]] = llvm.mlir.constant(101 : i64) : i64
-// CHECK-NEXT: %[[S1:.*]] = llvm.mlir.constant(102 : i64) : i64
-// CHECK-NEXT: %[[B1:.*]] = llvm.mlir.constant(103 : i64) : i64
-// CHECK-NEXT: %[[W2:.*]] = llvm.mlir.constant(104 : i64) : i64
-// CHECK-NEXT: %[[S2:.*]] = llvm.mlir.constant(105 : i64) : i64
-// CHECK-NEXT: %[[B2:.*]] = llvm.mlir.constant(106 : i64) : i64
-// CHECK-NEXT: %[[NODE:.*]] = llvm.mlir.constant(7 : i64) : i64
-// CHECK-NEXT: %[[NODES:.*]] = llvm.mlir.constant(13 : i64) : i64
-// CHECK-NEXT: llvm.call @wrap_qmoe_offload(%arg0, %{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}}, %[[W1]], %[[S1]], %[[B1]], %[[W2]], %[[S2]], %[[B2]], {{.*}}, %[[NODE]], %[[NODES]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, !llvm.ptr, {{.*}}, f32, f32, i64, i64) -> i32
+// CHECK:      %[[INFO:.*]] = llvm.alloca %{{.*}} x !llvm.array<8 x i64> {alignment = 8 : i64} : (i64) -> !llvm.ptr
+// CHECK-NEXT: %[[P0:.*]] = llvm.getelementptr %[[INFO]][0] : (!llvm.ptr) -> !llvm.ptr, i64
+// CHECK-NEXT: %[[V0:.*]] = llvm.mlir.constant(101 : i64) : i64
+// CHECK-NEXT: llvm.store %[[V0]], %[[P0]] : i64, !llvm.ptr
+// CHECK-NEXT: %[[P1:.*]] = llvm.getelementptr %[[INFO]][1] : (!llvm.ptr) -> !llvm.ptr, i64
+// CHECK-NEXT: %[[V1:.*]] = llvm.mlir.constant(102 : i64) : i64
+// CHECK-NEXT: llvm.store %[[V1]], %[[P1]] : i64, !llvm.ptr
+// CHECK-NEXT: %[[P2:.*]] = llvm.getelementptr %[[INFO]][2] : (!llvm.ptr) -> !llvm.ptr, i64
+// CHECK-NEXT: %[[V2:.*]] = llvm.mlir.constant(103 : i64) : i64
+// CHECK-NEXT: llvm.store %[[V2]], %[[P2]] : i64, !llvm.ptr
+// CHECK-NEXT: %[[P3:.*]] = llvm.getelementptr %[[INFO]][3] : (!llvm.ptr) -> !llvm.ptr, i64
+// CHECK-NEXT: %[[V3:.*]] = llvm.mlir.constant(104 : i64) : i64
+// CHECK-NEXT: llvm.store %[[V3]], %[[P3]] : i64, !llvm.ptr
+// CHECK-NEXT: %[[P4:.*]] = llvm.getelementptr %[[INFO]][4] : (!llvm.ptr) -> !llvm.ptr, i64
+// CHECK-NEXT: %[[V4:.*]] = llvm.mlir.constant(105 : i64) : i64
+// CHECK-NEXT: llvm.store %[[V4]], %[[P4]] : i64, !llvm.ptr
+// CHECK-NEXT: %[[P5:.*]] = llvm.getelementptr %[[INFO]][5] : (!llvm.ptr) -> !llvm.ptr, i64
+// CHECK-NEXT: %[[V5:.*]] = llvm.mlir.constant(106 : i64) : i64
+// CHECK-NEXT: llvm.store %[[V5]], %[[P5]] : i64, !llvm.ptr
+// CHECK-NEXT: %[[P6:.*]] = llvm.getelementptr %[[INFO]][6] : (!llvm.ptr) -> !llvm.ptr, i64
+// CHECK-NEXT: %[[V6:.*]] = llvm.mlir.constant(7 : i64) : i64
+// CHECK-NEXT: llvm.store %[[V6]], %[[P6]] : i64, !llvm.ptr
+// CHECK-NEXT: %[[P7:.*]] = llvm.getelementptr %[[INFO]][7] : (!llvm.ptr) -> !llvm.ptr, i64
+// CHECK-NEXT: %[[V7:.*]] = llvm.mlir.constant(13 : i64) : i64
+// CHECK-NEXT: llvm.store %[[V7]], %[[P7]] : i64, !llvm.ptr
+// CHECK-NEXT: %[[W1:.*]] = llvm.mlir.zero : !llvm.ptr
+// CHECK-NEXT: %[[S1:.*]] = llvm.mlir.zero : !llvm.ptr
+// CHECK-NEXT: %[[B1:.*]] = llvm.mlir.zero : !llvm.ptr
+// CHECK-NEXT: %[[W2:.*]] = llvm.mlir.zero : !llvm.ptr
+// CHECK-NEXT: %[[S2:.*]] = llvm.mlir.zero : !llvm.ptr
+// CHECK-NEXT: %[[B2:.*]] = llvm.mlir.zero : !llvm.ptr
+// CHECK-NEXT: llvm.call @wrap_qmoe(%arg0, %{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}}, %[[W1]], %[[S1]], %[[B1]], %[[W2]], %[[S2]], %[[B2]], {{.*}}, %[[INFO]]) : (!llvm.ptr, {{.*}}, f32, f32, !llvm.ptr) -> i32
 
 // ERR: error: 'hip.qmoe' op expert offload needs every fc1/fc2 weight, scale, and bias disk-resident and a hip.expert_offload_node attribute
 

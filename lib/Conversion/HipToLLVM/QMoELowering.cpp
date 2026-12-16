@@ -199,20 +199,12 @@ struct QMoEOpLowering : public ConvertOpToLLVMPattern<QMoEOp> {
         ptrType, // correction_bias (nullable)
         i64Type, // routing_type
         f32Type, // routed_scaling_factor
-        f32Type  // routing_norm_eps
+        f32Type, // routing_norm_eps
+        ptrType  // offload (nullable)
     };
 
-    if (offload) {
-      for (size_t i = 0; i < diskIndices.size(); ++i) {
-        paramTypes[4 + i] = i64Type;
-      }
-      paramTypes.push_back(i64Type); // offload node
-      paramTypes.push_back(i64Type); // offload num_nodes
-    }
-
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
-        rewriter, module, offload ? kWrapQMoEOffload : kWrapQMoE, paramTypes,
-        i32Type);
+        rewriter, module, kWrapQMoE, paramTypes, i32Type);
     if (failed(funcOp)) {
       return failure();
     }
@@ -253,11 +245,25 @@ struct QMoEOpLowering : public ConvertOpToLLVMPattern<QMoEOp> {
                                    routedScaleVal,
                                    routingNormEpsVal};
     if (offload) {
-      for (size_t i = 0; i < diskIndices.size(); ++i) {
-        args[4 + i] = createI64Const(diskIndices[i]);
+      // Layout of hipdnn_qmoe_offload_t: constants[6], node, num_nodes.
+      SmallVector<int64_t, 8> fields(diskIndices.begin(), diskIndices.end());
+      fields.push_back(offloadNode[0]);
+      fields.push_back(offloadNode[1]);
+      auto arrType = LLVM::LLVMArrayType::get(i64Type, fields.size());
+      Value info = LLVM::AllocaOp::create(rewriter, loc, ptrType, arrType,
+                                          createI64Const(1), 8);
+      for (auto [i, field] : llvm::enumerate(fields)) {
+        Value slot = LLVM::GEPOp::create(
+            rewriter, loc, ptrType, i64Type, info,
+            ArrayRef<LLVM::GEPArg>{static_cast<int32_t>(i)});
+        LLVM::StoreOp::create(rewriter, loc, createI64Const(field), slot);
       }
-      args.push_back(createI64Const(offloadNode[0]));
-      args.push_back(createI64Const(offloadNode[1]));
+      for (size_t i = 0; i < diskIndices.size(); ++i) {
+        args[4 + i] = LLVM::ZeroOp::create(rewriter, loc, ptrType);
+      }
+      args.push_back(info);
+    } else {
+      args.push_back(LLVM::ZeroOp::create(rewriter, loc, ptrType));
     }
 
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
