@@ -781,11 +781,11 @@ void testSupportedOps() {
   check(supported(c.softMax(b)) && supported(c.argsortDescending(b)) &&
             supported(c.sumRows(b)) && supported(c.div(b, c.sumRows(b))),
         "a router's softmax, sort, sum and division");
-  Tensor *ids = c.tensor(kI32, {3});
-  check(supported(c.getRows(b, ids)), "f32 rows");
-  check(!supported(c.getRows(c.tensor(kF16, {256, 8}), ids)),
+  Tensor *indices = c.tensor(kI32, {3});
+  check(supported(c.getRows(b, indices)), "f32 rows");
+  check(!supported(c.getRows(c.tensor(kF16, {256, 8}), indices)),
         "no f16 rows (the lowering has none)");
-  check(supported(c.getRows(c.tensor(kI32, {1, 8}), ids)),
+  check(supported(c.getRows(c.tensor(kI32, {1, 8}), indices)),
         "i32 rows (positions of the rows a step keeps)");
   check(
       !supported(c.getRows(c.tensor(kI32, {1, 8, 2}), c.tensor(kI32, {3, 2}))),
