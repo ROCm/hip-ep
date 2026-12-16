@@ -322,3 +322,54 @@ set_tests_properties(HipPyTorch.LowerVarianceSplat PROPERTIES LABELS pytorch)
 add_test(NAME HipPyTorch.LowerRemainingArithmetic COMMAND test-pytorch-target-dialects
   "${CMAKE_CURRENT_SOURCE_DIR}/torch-port-arithmetic.mlir" --lower hip.mod)
 set_tests_properties(HipPyTorch.LowerRemainingArithmetic PROPERTIES LABELS pytorch)
+
+add_test(NAME HipPyTorch.LowerConcat COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-concat.mlir" --lower hip.concat)
+add_test(NAME HipPyTorch.LowerWeightNormReduceSum COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-weight-norm.mlir" --lower hip.reduce_sum)
+add_test(NAME HipPyTorch.LowerWeightNormSqrt COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-weight-norm.mlir" --lower hip.sqrt)
+add_test(NAME HipPyTorch.LowerWeightNormDiv COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-weight-norm.mlir" --lower hip.div)
+add_test(NAME HipPyTorch.LowerWeightNormMul COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-weight-norm.mlir" --lower hip.mul)
+add_test(NAME HipPyTorch.LowerDiffSub COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-diff.mlir" --lower hip.sub)
+add_test(NAME HipPyTorch.LowerDiffNarrow COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-diff.mlir" --lower tensor.extract_slice)
+add_test(NAME HipPyTorch.LowerDiffPadding COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-diff.mlir" --lower hip.concat)
+add_test(NAME HipPyTorch.LowerBooleanXor COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-diff-bool.mlir" --lower hip.not)
+add_test(NAME HipPyTorch.LowerDiffInteger COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-diff-integer.mlir" --lower hip.sub)
+add_test(NAME HipPyTorch.LowerIntegerSub COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-integer-sub.mlir" --lower hip.sub)
+add_test(NAME HipPyTorch.RejectBroadcastIntegerSub COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-integer-sub-broadcast.mlir" --reject-lowering "unsupported result type or operand promotion")
+add_test(NAME HipPyTorch.LowerImporterLinear1d COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-upsample-linear1d-importer.mlir" --lower hip.resize)
+add_test(NAME HipPyTorch.RejectDiffDynamicOrder COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-diff-dynamic-order.mlir" --reject-lowering "failed to legalize operation 'torch.operator'")
+add_test(NAME HipPyTorch.RejectWeightNormBF16 COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-weight-norm-bf16.mlir" --reject-lowering "failed to legalize operation 'torch.operator'")
+add_test(NAME HipPyTorch.RejectUnlistedOperator COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-diff-overload.mlir" --reject-lowering "failed to legalize operation 'torch.operator'")
+set_tests_properties(
+  HipPyTorch.LowerConcat
+  HipPyTorch.LowerWeightNormReduceSum
+  HipPyTorch.LowerWeightNormSqrt
+  HipPyTorch.LowerWeightNormDiv
+  HipPyTorch.LowerWeightNormMul
+  HipPyTorch.LowerDiffSub
+  HipPyTorch.LowerDiffNarrow
+  HipPyTorch.LowerDiffPadding
+  HipPyTorch.LowerBooleanXor
+  HipPyTorch.LowerDiffInteger
+  HipPyTorch.LowerIntegerSub
+  HipPyTorch.RejectBroadcastIntegerSub
+  HipPyTorch.LowerImporterLinear1d
+  HipPyTorch.RejectDiffDynamicOrder
+  HipPyTorch.RejectWeightNormBF16
+  HipPyTorch.RejectUnlistedOperator
+  PROPERTIES LABELS pytorch)

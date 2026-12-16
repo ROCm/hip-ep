@@ -5,10 +5,16 @@
 #ifndef HIP_FRONTEND_PYTORCH_PATTERNS_H
 #define HIP_FRONTEND_PYTORCH_PATTERNS_H
 
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/StringRef.h"
+
 namespace mlir {
 class ModuleOp;
 class RewritePatternSet;
 class TypeConverter;
+namespace torch::Torch {
+class OperatorOp;
+} // namespace torch::Torch
 } // namespace mlir
 
 namespace mlir::hip::pytorch {
@@ -58,6 +64,21 @@ void populateReductionPatterns(RewritePatternSet &patterns,
                                const TypeConverter &converter);
 void populateLayerNormPatterns(RewritePatternSet &patterns,
                                const TypeConverter &converter);
+
+/// The `torch.operator` names the frontend lowers, as "aten.<op>[.<overload>]"
+/// (sorted). The capability document publishes this list.
+llvm::ArrayRef<llvm::StringLiteral> getLoweredTorchOperators();
+
+/// True if `op` is the `torch.operator` called `name`. Accepts the importer's
+/// `torch.` prefix and the bare form. False for a `name` that is not in
+/// getLoweredTorchOperators(), so no pattern can lower an operator the
+/// capability document omits.
+bool isAtenOperator(torch::Torch::OperatorOp op, llvm::StringRef name);
+
+/// Rewrites unregistered composite ATen operators (`torch.operator`) into
+/// registered Torch ops that the other patterns lower.
+void populateOperatorDecompositionPatterns(RewritePatternSet &patterns,
+                                           const TypeConverter &converter);
 
 } // namespace mlir::hip::pytorch
 

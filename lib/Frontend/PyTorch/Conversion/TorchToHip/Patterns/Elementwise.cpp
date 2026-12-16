@@ -98,6 +98,45 @@ class BooleanBinaryLowering : public OpConversionPattern<TorchOp> {
   }
 };
 
+// i1 holds 0/1, so A xor B is not(A == B), the same rule as the ONNX Xor
+// decomposition.
+template <typename TorchOp>
+class BooleanXorLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
+  using typename Base::OpAdaptor;
+
+  LogicalResult
+  matchAndRewrite(TorchOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Value context = getHipContext(op);
+    if (!context)
+      return op.emitOpError("requires a leading HIP context argument");
+    auto lhs = dyn_cast<RankedTensorType>(adaptor.getSelf().getType());
+    auto rhs = dyn_cast<RankedTensorType>(adaptor.getOther().getType());
+    auto output =
+        this->getTypeConverter()->template convertType<RankedTensorType>(
+            op.getResult());
+    SmallVector<int64_t> shape;
+    if (!isStaticBooleanTensor(lhs) || !isStaticBooleanTensor(rhs) ||
+        !isStaticBooleanTensor(output) || output.getRank() > 4 ||
+        !OpTrait::util::getBroadcastedShape(lhs.getShape(), rhs.getShape(),
+                                            shape) ||
+        shape != output.getShape())
+      return op.emitOpError(
+          "requires static Boolean broadcast shapes of rank up to four");
+
+    auto equal = hip::EqualOp::create(rewriter, op.getLoc(), context,
+                                      adaptor.getSelf(), adaptor.getOther(),
+                                      makeEmpty(rewriter, op.getLoc(), output));
+    auto lowered =
+        hip::NotOp::create(rewriter, op.getLoc(), context, equal->getResult(0),
+                           makeEmpty(rewriter, op.getLoc(), output));
+    rewriter.replaceOp(op, lowered->getResults());
+    return success();
+  }
+};
+
 enum class ScalarComparison {
   Equal,
   NotEqual,
@@ -409,6 +448,8 @@ void populateElementwisePatterns(RewritePatternSet &patterns,
       BooleanBinaryLowering<Torch::AtenBitwiseOrTensorOp, hip::OrOp>,
       BooleanBinaryLowering<Torch::AtenBitwiseAndTensorOp, hip::AndOp>,
       BooleanBinaryLowering<Torch::Aten__And__TensorOp, hip::AndOp>,
+      BooleanXorLowering<Torch::AtenLogicalXorOp>,
+      BooleanXorLowering<Torch::AtenBitwiseXorTensorOp>,
       TensorComparisonLowering<Torch::AtenEqTensorOp, ScalarComparison::Equal>,
       TensorComparisonLowering<Torch::AtenNeTensorOp,
                                ScalarComparison::NotEqual>,

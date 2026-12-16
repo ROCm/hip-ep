@@ -17,6 +17,7 @@ add_library(HipTorchToHip STATIC
   Patterns/LayerNorm.cpp
   Patterns/Layout.cpp
   Patterns/Matmul.cpp
+  Patterns/OperatorDecompositions.cpp
   Patterns/Pooling.cpp
   Patterns/Reductions.cpp
   Patterns/Resampling.cpp

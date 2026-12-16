@@ -161,11 +161,19 @@ class BinaryLowering : public OpConversionPattern<TorchOp> {
     };
     const bool isIntegerMul = std::is_same_v<TorchOp, Torch::AtenMulTensorOp> &&
                               element.isSignlessInteger(64);
+    // The runtime i64 sub kernel is same-shape only; broadcast i64 sub keeps
+    // the error below.
+    const bool isSameShapeIntegerSub =
+        std::is_same_v<TorchOp, Torch::AtenSubTensorOp> &&
+        element.isSignlessInteger(64) &&
+        lhsType.getShape() == resultType.getShape() &&
+        rhsType.getShape() == resultType.getShape();
     const bool isHalfDivInteger =
         std::is_same_v<TorchOp, Torch::AtenDivTensorOp> && element.isF16() &&
         lhsType.getElementType().isF16() &&
         rhsType.getElementType().isSignlessInteger(64);
-    if ((!element.isF32() && !element.isF16() && !isIntegerMul) ||
+    if ((!element.isF32() && !element.isF16() && !isIntegerMul &&
+         !isSameShapeIntegerSub) ||
         !canPromote(lhsType.getElementType()) ||
         (!canPromote(rhsType.getElementType()) && !isHalfDivInteger))
       return op.emitOpError("unsupported result type or operand promotion");
