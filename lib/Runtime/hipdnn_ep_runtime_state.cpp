@@ -1875,9 +1875,8 @@ void *hipdnn_ep_get_pool_base(RuntimeState *state, int domain_id,
   // its pool. Pools never shrink, and other domains are untouched —
   // growing domain N is independent of domain M.
   if (needed_size > state->pool_size[domain_id]) {
-    // Sync the stream before freeing: the previous inference may have
-    // dispatched async kernels that still hold pointers into THIS domain's
-    // pool. hipFree on an in-flight buffer is undefined behavior. Other
+    // A previous inference or an earlier use of this slot in the same
+    // inference may still have kernels in flight. Sync before freeing. Other
     // domains' in-flight pointers are unaffected since their backing memory
     // is independent — but we still need a single stream sync because all
     // domains share the runtime's compute stream. Grow events are rare so
@@ -1893,12 +1892,14 @@ void *hipdnn_ep_get_pool_base(RuntimeState *state, int domain_id,
           hipdnn_ep_state_device_free(state, state->pool_base[domain_id]));
     }
     void *new_base = nullptr;
-    if (hipdnn_ep_state_device_alloc(state, &new_base, needed_size) !=
-        hipSuccess) {
+    const hipError_t err =
+        hipdnn_ep_state_device_alloc(state, &new_base, needed_size);
+    if (err != hipSuccess) {
       fprintf(stderr,
               "hipdnn_ep_get_pool_base: hipMalloc failed for pool[%d] grow "
-              "(%zu -> %zu bytes)\n",
-              domain_id, state->pool_size[domain_id], needed_size);
+              "(%zu -> %zu bytes): %s (%d)\n",
+              domain_id, state->pool_size[domain_id], needed_size,
+              hipGetErrorString(err), static_cast<int>(err));
       state->pool_base[domain_id] = nullptr;
       state->pool_size[domain_id] = 0;
       return nullptr;

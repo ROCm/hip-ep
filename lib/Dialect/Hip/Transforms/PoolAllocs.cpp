@@ -19,8 +19,8 @@
 // from values defined BELOW an earlier pooled alloc — typically a
 // `memref.load` of a host-staged scalar that itself sits between two pooled
 // allocs and cannot be hoisted above the earlier one. Each domain gets its
-// own hip.get_pool (one anchor per domain) plus per-domain offsets; the
-// multi-domain runtime maps each domain to a separate growable buffer.
+// own hip.get_pool (one anchor per domain) plus per-domain offsets. Domains
+// with disjoint lifetimes can reuse the same growable runtime pool.
 //
 // Algorithm overview:
 //   Phase 1   - Liveness: assign [defIndex, lastUseIndex] to each alloc,
@@ -64,7 +64,7 @@ STATISTIC(NumStaticPacked, "Number of static allocations packed");
 STATISTIC(NumDynSlabs, "Number of dynamic shared slabs created");
 STATISTIC(NumSmallBuckets, "Number of grouped-mode small size buckets created");
 STATISTIC(NumSmallBins, "Number of grouped-mode small lifetime bins created");
-STATISTIC(NumDomains, "Number of dominance domains (separate pools) created");
+STATISTIC(NumDomains, "Number of dominance domains created");
 STATISTIC(NumStaticFragBytes,
           "Static-pool bytes beyond the max-load lower bound (fragmentation)");
 STATISTIC(NumDynFragUnits,
@@ -808,12 +808,10 @@ void PoolAllocsPass::runOnOperation() {
   // pool each alloc consumes.
   SmallVector<int64_t> bufferOffsets(allInfos.size(), -1);
   SmallVector<unsigned> bufferDomains(allInfos.size(), 0);
-  // Per-domain static prefix size (the constant `staticPoolSize` baked
-  // into each domain's pool acquisition). Dynamic contributions are
-  // baked into the runtime arith chain feeding hip.get_pool's size
-  // operand and are NOT reflected here.
-  SmallVector<int64_t> domainPoolStaticSizes;
-  domainPoolStaticSizes.reserve(domains.size());
+  // Runtime slots are independent of the dominance domains that determine
+  // where sizes become available. Slot 0 keeps the legacy static layout.
+  SmallVector<unsigned> poolLastUse;
+  SmallVector<int64_t> poolStaticSizes;
 
   // ----- Phases 2..5 (per domain) --------------------------------------
 
@@ -938,7 +936,21 @@ void PoolAllocsPass::runOnOperation() {
       }
     }
 
-    domainPoolStaticSizes.push_back(staticPoolSize);
+    // Domains arrive in first-definition order. Reuse a slot only after the
+    // last use of every allocation and its aliases in the previous domain.
+    // A growing pool invalidates the entire old base, not just one view.
+    const unsigned firstDef = domain.allocs.front()->defIndex;
+    unsigned poolId = domainId == 0 ? 0 : 1;
+    while (poolId < poolLastUse.size() && poolLastUse[poolId] >= firstDef)
+      ++poolId;
+    const bool reusePool = poolId < poolLastUse.size();
+    if (!reusePool) {
+      poolLastUse.push_back(0);
+      poolStaticSizes.push_back(0);
+    }
+    for (const AllocInfo *info : domain.allocs)
+      poolLastUse[poolId] = std::max(poolLastUse[poolId], info->lastUseIndex);
+    poolStaticSizes[poolId] = std::max(poolStaticSizes[poolId], staticPoolSize);
 
     if (!hasDynamic && staticPoolSize == 0)
       continue;
@@ -1069,13 +1081,12 @@ void PoolAllocsPass::runOnOperation() {
           builder.createOrFold<arith::AddIOp>(loc, poolSize, contribution);
     }
 
-    // Tag the get_pool with this domain's id so the runtime grows the right
-    // backing buffer. domain_id == 0 round-trips as the default attribute and
-    // is elided by the printer, keeping single-domain output bit-identical to
-    // the pre-multi-domain IR.
-    Value pool = hip::GetPoolOp::create(
-        builder, loc, poolType, ctx, poolSize,
-        builder.getI64IntegerAttr(static_cast<int64_t>(domainId)));
+    // Size operands can be ready while the old slot is still live. Delay the
+    // acquisition itself until the first allocation covered by the proof.
+    if (reusePool)
+      builder.setInsertionPoint(domainAllocOps.front());
+    Value pool = hip::GetPoolOp::create(builder, loc, poolType, ctx, poolSize,
+                                        builder.getI64IntegerAttr(poolId));
 
     // Per-alloc offsets in this domain's pool. Static offsets are emitted
     // as constants right after the pool; dynamic offsets walk the buckets
@@ -1131,7 +1142,7 @@ void PoolAllocsPass::runOnOperation() {
     }
 
     LLVM_DEBUG(llvm::dbgs()
-               << "  Pool[" << domainId << "]: static=" << staticPoolSize
+               << "  Pool[" << poolId << "]: static=" << staticPoolSize
                << " bytes, " << dynPacking.groups.size() << " dynamic groups, "
                << dynPacking.slabs.size() << " slabs, "
                << dynPacking.smallBuckets.size() << " small buckets, "
@@ -1149,7 +1160,7 @@ void PoolAllocsPass::runOnOperation() {
       auto posIt = allocToPos.find(info->allocOp.getOperation());
       assert(posIt != allocToPos.end() && "alloc missing from allocToPos");
       unsigned pos = posIt->second;
-      bufferDomains[pos] = static_cast<unsigned>(domainId);
+      bufferDomains[pos] = poolId;
       if (auto constOp = offset.getDefiningOp<arith::ConstantIndexOp>())
         bufferOffsets[pos] = constOp.value();
       else
@@ -1191,12 +1202,11 @@ void PoolAllocsPass::runOnOperation() {
   //   metadata; runtime domain selection is carried by each lowered
   //   hip.get_pool call's domain_id and size operands):
   //     hipdnn.domain_count   = i64
-  //     hipdnn.pool_sizes     = array<i64>    // per-domain static prefix
-  //     hipdnn.buffer_domains = array<i64>    // per-buffer domain id
+  //     hipdnn.pool_sizes     = array<i64>    // max static prefix per slot
+  //     hipdnn.buffer_domains = array<i64>    // per-buffer runtime slot
   ModuleOp moduleOp = funcOp->getParentOfType<ModuleOp>();
   MLIRContext *mlirCtx = funcOp.getContext();
-  int64_t legacyPoolSize =
-      domainPoolStaticSizes.empty() ? 0 : domainPoolStaticSizes[0];
+  int64_t legacyPoolSize = poolStaticSizes.empty() ? 0 : poolStaticSizes[0];
   moduleOp->setAttr("hipdnn.pool_size",
                     builder.getI64IntegerAttr(legacyPoolSize));
   moduleOp->setAttr("hipdnn.buffer_count",
@@ -1207,12 +1217,12 @@ void PoolAllocsPass::runOnOperation() {
   moduleOp->setAttr("hipdnn.buffer_offsets",
                     ArrayAttr::get(mlirCtx, offsetAttrs));
 
-  if (domains.size() > 1) {
-    moduleOp->setAttr(
-        "hipdnn.domain_count",
-        builder.getI64IntegerAttr(static_cast<int64_t>(domains.size())));
+  if (poolStaticSizes.size() > 1) {
+    moduleOp->setAttr("hipdnn.domain_count",
+                      builder.getI64IntegerAttr(
+                          static_cast<int64_t>(poolStaticSizes.size())));
     SmallVector<Attribute> poolSizeAttrs;
-    for (int64_t s : domainPoolStaticSizes)
+    for (int64_t s : poolStaticSizes)
       poolSizeAttrs.push_back(builder.getI64IntegerAttr(s));
     moduleOp->setAttr("hipdnn.pool_sizes",
                       ArrayAttr::get(mlirCtx, poolSizeAttrs));

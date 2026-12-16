@@ -573,3 +573,36 @@ func.func @multi_domain_three_pools(
   hip.miopen.softmax(%ctx) ins(%alloc1 : memref<?x16xf32>) outs(%alloc2 : memref<?x16xf32>)
   return %alloc2 : memref<?x16xf32>
 }
+
+// Slot 1 is live through a cast, so the next allocation needs slot 2.
+// Even though %d3 is known early, growing slot 1 must wait for the copy.
+// CHECK-LABEL: func.func @reuse_after_last_alias
+// CHECK: hip.get_pool({{.*}}) : memref<?xi8>
+// CHECK: hip.get_pool({{.*}}) {domain_id = 1 : i64}
+// CHECK: %[[ALIAS:.*]] = memref.cast
+// CHECK: hip.get_pool({{.*}}) {domain_id = 2 : i64}
+// CHECK: memref.load
+// CHECK: memref.copy %[[ALIAS]],
+// CHECK: %[[REUSED:.*]] = hip.get_pool({{.*}}) {domain_id = 1 : i64}
+// CHECK: memref.view %[[REUSED]][
+func.func @reuse_after_last_alias(
+    %ctx: !hip.context, %x: memref<?x16xf32>, %scratch: memref<3xindex>)
+    -> memref<?x16xf32> {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c2 = arith.constant 2 : index
+  %d0 = memref.dim %x, %c0 : memref<?x16xf32>
+  %a0 = memref.alloc(%d0) : memref<?x16xf32>
+  memref.copy %x, %a0 : memref<?x16xf32> to memref<?x16xf32>
+  %d1 = memref.load %scratch[%c0] : memref<3xindex>
+  %a1 = memref.alloc(%d1) : memref<?x16xf32>
+  memref.copy %a0, %a1 : memref<?x16xf32> to memref<?x16xf32>
+  %alias = memref.cast %a1 : memref<?x16xf32> to memref<?x?xf32>
+  %d2 = memref.load %scratch[%c1] : memref<3xindex>
+  %a2 = memref.alloc(%d2) : memref<?x16xf32>
+  %d3 = memref.load %scratch[%c2] : memref<3xindex>
+  memref.copy %alias, %a2 : memref<?x?xf32> to memref<?x16xf32>
+  %a3 = memref.alloc(%d3) : memref<?x16xf32>
+  memref.copy %a2, %a3 : memref<?x16xf32> to memref<?x16xf32>
+  return %a3 : memref<?x16xf32>
+}

@@ -16,15 +16,17 @@
 // the high-domain-count path.
 //===----------------------------------------------------------------------===//
 
-// Functional check: the pass succeeds and tags the module with a 9-domain
-// metadata blob (one get_pool anchor per domain).
+// Nine dominance domains still need nine anchors. Only adjacent allocations
+// overlap, so the non-legacy slots alternate between 1 and 2.
 // RUN: hip-mlir-opt --hip-pool-allocs %s | FileCheck %s
 
 // Diagnostic check: the advisory remark fires (and the pass still succeeds).
 // RUN: hip-mlir-opt --hip-pool-allocs --verify-diagnostics %s
 
 // Module attributes (incl. the multi-domain metadata) print before the body.
-// CHECK: hipdnn.domain_count = 9
+// CHECK: hipdnn.buffer_domains = [0, 1, 2, 1, 2, 1, 2, 1, 2]
+// CHECK-SAME: hipdnn.domain_count = 3
+// CHECK-SAME: hipdnn.pool_sizes = [0, 0, 0]
 // CHECK-LABEL: func.func @many_domains
 // CHECK-COUNT-9: hip.get_pool
 
