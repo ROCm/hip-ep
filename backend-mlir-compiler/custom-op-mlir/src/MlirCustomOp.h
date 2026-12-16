@@ -9,6 +9,7 @@
 #include "metadata.pb.h"
 #include "morphizen/morphizen.hpp"
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <vector>
 
@@ -81,6 +82,12 @@ private:
   // Mutable because Compute() is const but lazy-init writes these once.
   mutable void *ep_perf_ev_start_ = nullptr;
   mutable void *ep_perf_ev_stop_ = nullptr;
+
+  // Held for a whole Compute(). The runtime state, its output-allocator slot,
+  // pools and stream, and host_out_scratch_ are shared by every caller, so
+  // two concurrent Run calls on one session would corrupt each other's
+  // outputs.
+  mutable std::mutex compute_mutex_;
 };
 
 } // namespace mlir_compilation
