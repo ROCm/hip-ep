@@ -147,8 +147,9 @@ set_target_properties(test-hip-device-selection PROPERTIES
 )
 
 # GPU-free rocMLIR checks: elementwise pipeline selection, how the target
-# (arch, rock.num_cu, artifact suffixes) is resolved, and how the rocmlir /
-# rocmlir_autotune provider options combine with their env vars.
+# (arch, rock.num_cu, artifact suffixes) is resolved, how the rocmlir /
+# rocmlir_autotune provider options combine with their env vars, and the
+# Winograd shape rule's picks.
 if(ENABLE_ROCMLIRTRITON)
   if(CMAKE_LINK_GROUP_USING_RESCAN_SUPPORTED)
     set(_rocmlir_link_closure "$<LINK_GROUP:RESCAN,${HIPDNN_ROCMLIR_LINK_LIBS}>")
@@ -159,7 +160,8 @@ if(ENABLE_ROCMLIRTRITON)
   foreach(_rocmlir_test IN ITEMS
       "test-rocmlir-elementwise-pipeline;test_rocmlir_elementwise_pipeline.cpp;RocMlirElementwisePipelineUnit"
       "test-rocmlir-target;test_rocmlir_target.cpp;RocMlirTargetUnit"
-      "test-rocmlir-settings;test_rocmlir_settings.cpp;RocMlirSettingsUnit")
+      "test-rocmlir-settings;test_rocmlir_settings.cpp;RocMlirSettingsUnit"
+      "test-winograd-rule;test_winograd_rule.cpp;WinogradRuleUnit")
     list(GET _rocmlir_test 0 _target)
     list(GET _rocmlir_test 1 _source)
     list(GET _rocmlir_test 2 _ctest_name)
@@ -258,3 +260,16 @@ set_target_properties(test-nearest-conv-tune PROPERTIES
 if(HIPDNN_EP_BUILD_GGML)
   add_subdirectory(hipep_backend)
 endif()
+
+# The public MLIR graph-input API must accept constant-only graphs.
+add_executable(test-mlir-graph-inputs test_mlir_graph_inputs.cpp)
+target_compile_features(test-mlir-graph-inputs PRIVATE cxx_std_17)
+target_include_directories(test-mlir-graph-inputs PRIVATE
+  ${MLIR_INCLUDE_DIRS}
+  ${LLVM_INCLUDE_DIRS}
+  ${CMAKE_SOURCE_DIR}/morphizen/mlir-imp/src
+)
+target_link_libraries(test-mlir-graph-inputs PRIVATE
+  mlir-imp morphizen-ort-api-ext MLIRParser MLIRFuncDialect MLIRIR MLIRSupport
+)
+add_test(NAME MlirGraphInputsUnit COMMAND test-mlir-graph-inputs)

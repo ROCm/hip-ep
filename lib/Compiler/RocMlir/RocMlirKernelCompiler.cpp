@@ -117,7 +117,7 @@ bool buildBackendPipelineFor(OpPassManager &pm, StringRef arch,
 
   rock::KernelOptions kOpts;
   if (elementwise)
-    rock::buildElementwisePipeline(pm, kOpts);
+    rock::buildNonGemmPipeline(pm, kOpts);
   else
     rock::buildKernelPipeline(pm, kOpts);
 
@@ -373,7 +373,7 @@ void inlineRocMlirKernel(ModuleOp module, func::FuncOp hipKernel) {
 
 bool isRocMlirElementwiseKernelModule(ModuleOp kernelModule) {
   return llvm::any_of(kernelModule.getOps<func::FuncOp>(), [](func::FuncOp f) {
-    return f->hasAttr("rock.kernel") && f->hasAttr("rock.elementwise");
+    return f->hasAttr("rock.kernel") && f->hasAttr("rock.nongemm");
   });
 }
 
@@ -752,7 +752,7 @@ compileAndEmbedRocMlirKernels(ModuleOp module,
       hipKernels->push_back(func.clone());
   auto elementwiseKernel = [&](StringRef name) {
     auto func = hipKernels->lookupSymbol<func::FuncOp>(name);
-    return func && func->hasAttr("rock.elementwise");
+    return func && func->hasAttr("rock.nongemm");
   };
   auto canFallBack = [&](StringRef name) {
     return !options.strictElementwise && elementwiseKernel(name);

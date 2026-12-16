@@ -9,6 +9,7 @@ add_library(GgmlToHip STATIC
   ComputeConversion.cpp
   FlashAttentionFusion.cpp
   GgmlToHip.cpp
+  KQuantMoeFusion.cpp
   KQuantSwiGluFusion.cpp
   LayoutConversion.cpp
   MatmulConversion.cpp

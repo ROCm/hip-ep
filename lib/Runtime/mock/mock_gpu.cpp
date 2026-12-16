@@ -519,6 +519,32 @@ int wrap_rocmlir_prefill(RuntimeState *state, void *buffer, int64_t count,
   return 0;
 }
 
+int wrap_winograd_conv(RuntimeState *state, int32_t op_state_slot,
+                       const void *input, const void *weights, const void *bias,
+                       const void *residual, void *output, int64_t N, int64_t C,
+                       int64_t H, int64_t W, int64_t K, int64_t waves,
+                       int64_t fold_at_end, int64_t full_transform, int64_t act,
+                       double alpha, double post_scale, int64_t post_act,
+                       double post_alpha, int64_t shape_class) {
+  (void)op_state_slot;
+  (void)input;
+  (void)weights;
+  (void)output;
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_winograd_conv\n");
+    return -1;
+  }
+  MOCK_PRINT("[MOCK] wrap_winograd_conv(%lldx%lldx%lldx%lld->%lld, "
+             "nw=%lld fe=%lld ft=%lld, bias=%d, residual=%d, act=%lld, "
+             "alpha=%g, scale=%g, post_act=%lld, post_alpha=%g, cls=%lld)\n",
+             (long long)N, (long long)C, (long long)H, (long long)W,
+             (long long)K, (long long)waves, (long long)fold_at_end,
+             (long long)full_transform, bias ? 1 : 0, residual ? 1 : 0,
+             (long long)act, alpha, post_scale, (long long)post_act, post_alpha,
+             (long long)shape_class);
+  return 0;
+}
+
 // RocMLIR dispatch (hip.rocmlir). Empty for now: the generated IR builds the
 // kernargs buffer and passes the embedded GPU binary + launch geometry, but
 // this wrapper does not yet load the module or launch the kernel.
@@ -1012,6 +1038,42 @@ int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
              "S=%lld, N=%lld, K=%lld)\n",
              (long long)token_count, (long long)selected_experts, (long long)N,
              (long long)K);
+  return 0;
+}
+
+int wrap_gated_delta_net_ggml(RuntimeState *state, const float *query,
+                              const float *key, const float *value,
+                              const float *gate, const float *beta,
+                              const float *initial_state, float *output,
+                              int64_t batch, int64_t seq_len,
+                              int64_t num_heads_qk, int64_t num_heads_v,
+                              int64_t head_size, int64_t snapshots) {
+  if (!state || !query || !key || !value || !gate || !beta || !initial_state ||
+      !output)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_gated_delta_net_ggml(B=%lld, T=%lld, Hk=%lld, "
+             "Hv=%lld, D=%lld, K=%lld)\n",
+             (long long)batch, (long long)seq_len, (long long)num_heads_qk,
+             (long long)num_heads_v, (long long)head_size,
+             (long long)snapshots);
+  return 0;
+}
+
+int wrap_gated_delta_net_ggml_cache(
+    RuntimeState *state, const float *query, const float *key,
+    const float *value, const float *gate, const float *beta,
+    const float *initial_state, const float *cache, float *output,
+    float *cache_out, int64_t batch, int64_t seq_len, int64_t num_heads_qk,
+    int64_t num_heads_v, int64_t head_size, int64_t snapshots,
+    int64_t first_element, int64_t slot_stride, int64_t cache_elements) {
+  if (!state || !query || !key || !value || !gate || !beta || !initial_state ||
+      !output || !cache_out || cache_elements <= 0)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_gated_delta_net_ggml_cache(B=%lld, T=%lld, "
+             "Hk=%lld, Hv=%lld, D=%lld, K=%lld, first=%lld, stride=%lld)\n",
+             (long long)batch, (long long)seq_len, (long long)num_heads_qk,
+             (long long)num_heads_v, (long long)head_size, (long long)snapshots,
+             (long long)first_element, (long long)slot_stride);
   return 0;
 }
 

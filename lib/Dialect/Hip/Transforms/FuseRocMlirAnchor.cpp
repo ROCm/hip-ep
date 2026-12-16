@@ -749,7 +749,7 @@ RocMlirOp outline(const KernelParts &parts, bool elementwise,
         rocMlirKernelName(parentModule, ops.getArrayRef(), counter), funcType);
     kernel->setAttr("rock.kernel", rewriter.getUnitAttr());
     if (elementwise)
-      kernel->setAttr("rock.elementwise", rewriter.getUnitAttr());
+      kernel->setAttr("rock.nongemm", rewriter.getUnitAttr());
     if (!arch.empty())
       kernel->setAttr("rock.arch", rewriter.getStringAttr(arch));
     Block *body = kernel.addEntryBlock();
