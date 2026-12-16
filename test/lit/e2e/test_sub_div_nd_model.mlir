@@ -12,15 +12,15 @@
 // CHECK: llvm.func @inference_get_metadata_json
 module {
   func.func @main_graph(
-      %a: tensor<2x3x4x2x5xf32> {onnx.name = "a"},
-      %b: tensor<2x1x4x2x5xf32> {onnx.name = "b"},
-      %x: tensor<2x3x4x2x5xi32> {onnx.name = "x"},
-      %y: tensor<1x3x1x1x5xi32> {onnx.name = "y"})
-      -> (tensor<2x3x4x2x5xf32> {onnx.name = "sub_out"},
-          tensor<2x3x4x2x5xi32> {onnx.name = "div_out"}) {
-    %sub = "onnx.Sub"(%a, %b) : (tensor<2x3x4x2x5xf32>, tensor<2x1x4x2x5xf32>) -> tensor<2x3x4x2x5xf32>
-    %div = "onnx.Div"(%x, %y) : (tensor<2x3x4x2x5xi32>, tensor<1x3x1x1x5xi32>) -> tensor<2x3x4x2x5xi32>
-    "onnx.Return"(%sub, %div) : (tensor<2x3x4x2x5xf32>, tensor<2x3x4x2x5xi32>) -> ()
+      %a: tensor<?x?x64x32x1xf32> {onnx.name = "a"},
+      %b: tensor<1x?x1x32x1xf32> {onnx.name = "b"},
+      %x: tensor<?x?x64x32x1xi32> {onnx.name = "x"},
+      %y: tensor<1x?x1x32x1xi32> {onnx.name = "y"})
+      -> (tensor<?x?x64x32x1xf32> {onnx.name = "sub_out"},
+          tensor<?x?x64x32x1xi32> {onnx.name = "div_out"}) {
+    %sub = "onnx.Sub"(%a, %b) : (tensor<?x?x64x32x1xf32>, tensor<1x?x1x32x1xf32>) -> tensor<?x?x64x32x1xf32>
+    %div = "onnx.Div"(%x, %y) : (tensor<?x?x64x32x1xi32>, tensor<1x?x1x32x1xi32>) -> tensor<?x?x64x32x1xi32>
+    "onnx.Return"(%sub, %div) : (tensor<?x?x64x32x1xf32>, tensor<?x?x64x32x1xi32>) -> ()
   }
   "onnx.EntryPoint"() {func = @main_graph} : () -> ()
 }
