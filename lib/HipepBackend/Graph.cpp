@@ -106,7 +106,9 @@ Graph::Graph(const hipep_backend_split_desc &desc) {
     std::set<const hip::ggml::Tensor *> read;
     for (const hip::ggml::Tensor *node : split.nodes)
       for (const hip::ggml::Tensor *source : node->src)
-        if (source != nullptr)
+        // An operation that is its own operand (a cast's destination) does
+        // not read itself.
+        if (source != nullptr && source != node)
           read.insert(source);
     std::map<const hip::ggml::Tensor *, size_t> position;
     for (size_t i = 0; i < split.nodes.size(); ++i)

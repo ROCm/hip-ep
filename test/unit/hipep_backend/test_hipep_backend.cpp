@@ -802,6 +802,19 @@ void testUnmarkedResults() {
   check(!moreExported(permuted) && !moreExported(copied),
         "neither the view itself nor a copy into another tensor");
   check(moreExported(marked), "a marked result stays one");
+
+  // An operation that names itself as an operand (ggml_cast's destination)
+  // is still unread.
+  Context e;
+  Tensor *z = e.named(e.tensor(kF32, {8, 3}), "ROCm0#z#0");
+  Tensor *self = e.named(e.add(z, z), "self");
+  self->src[1] = self;
+  SplitDescBuilder selfSplit(Context::forward({self}), {});
+  selfSplit.tensors[static_cast<size_t>(selfSplit.indexOf(self))].exported =
+      false;
+  hipep_backend::Graph selfGraph(selfSplit.desc());
+  check(isExported(selfGraph, self),
+        "an unread node that is its own operand is a result");
 }
 
 void testDescriptionOrder() {
