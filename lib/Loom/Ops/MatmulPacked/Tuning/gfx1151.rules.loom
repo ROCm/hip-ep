@@ -104,7 +104,6 @@ func.decl pure @hip_decoder_block_caches(%format: index) -> (i1, i1)
 func.decl pure @hip_decoder_qualified_f32_rectangle_ffn(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f32_wide_qkv(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f32_wide_ffn(%format: index) -> (i1)
-func.decl pure @hip_decoder_qualified_f32_block_pair(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f32_block_pair_columns(%format: index) -> (i1)
 func.decl pure @hip_decoder_cached_two_bit_scales(%format: index) -> (i1)
 
@@ -438,16 +437,23 @@ func.def public pure inline @hip_prefer_wide_iq(%format: index, %n: index, %k: i
   func.return %iq_selected : i1
 }
 
-// These projections passed paired-output measurements on gfx1151 for the
-// decoders that declare block pairing. Input storage and runtime M remain command-program decisions.
-func.def public pure inline @hip_matmul_f32_block_pair(%format: index, %n: index, %k: index) -> (i1, index, index) {
+// These projections passed paired-output measurements on gfx1151 for
+// native-block decoders with large blocks. Input storage and runtime M remain command-program decisions.
+func.def public pure inline @hip_matmul_f32_block_pair(%format: index, %n: index, %k: index, %block_elements: index, %block_bytes: index) -> (i1, index, index) {
   %hidden = index.constant 5120 : index
   %attention = index.constant 6144 : index
   %gate = index.constant 1024 : index
   %recurrent = index.constant 10240 : index
   %qkv = index.constant 12288 : index
   %ffn = index.constant 17408 : index
-  %is_q2 = func.call pure @hip_decoder_qualified_f32_block_pair(%format) : (index) -> (i1)
+  // Native-block decoders with blocks of at least 128 elements: the paired
+  // core maps 8 or 16 lanes to each large block and loads four elements per
+  // lane at a time. Decoders with 32-element blocks lost at M = 1, and
+  // codebook decoders everywhere; 64-element blocks cannot take 16 lanes.
+  %native = func.call pure @hip_gfx1151_native_block_decoder(%format) : (index) -> (i1)
+  %c128 = index.constant 128 : index
+  %large_blocks = index.cmp uge, %block_elements, %c128 : index
+  %large_native = scalar.andi %native, %large_blocks : i1
   %k_hidden = index.cmp eq, %k, %hidden : index
   %n_gate = index.cmp eq, %n, %gate : index
   %n_attention = index.cmp eq, %n, %attention : index
@@ -477,14 +483,19 @@ func.def public pure inline @hip_matmul_f32_block_pair(%format: index, %n: index
   %mai_output = scalar.andi %k_mai_latent, %n_mai_hidden : i1
   %mai_shape = scalar.ori %mai_input, %mai_output : i1
   %all_shapes = scalar.ori %shape, %mai_shape : i1
-  %selected = scalar.andi %is_q2, %all_shapes : i1
+  %selected = scalar.andi %large_native, %all_shapes : i1
   // Reuse the measured wide projections with fewer values per lane. Unroll
   // two block groups to overlap their loads; other pairs retain the baseline.
   %wide_attention_columns = scalar.ori %n_recurrent, %n_qkv : i1
   %attention_columns = scalar.ori %n_attention, %wide_attention_columns : i1
   %wide_columns = scalar.ori %attention_columns, %n_ffn : i1
   %wide_input = scalar.andi %wide_columns, %k_hidden : i1
-  %wide_q2 = scalar.andi %wide_input, %is_q2 : i1
+  // Sixteen lanes per block when each lane still loads at least a dword
+  // (64 or more block bytes); TQ1_0 (54 bytes) lost with sixteen.
+  %c64 = index.constant 64 : index
+  %dword_lanes = index.cmp uge, %block_bytes, %c64 : index
+  %wide_blocks = scalar.andi %large_native, %dword_lanes : i1
+  %wide_q2 = scalar.andi %wide_input, %wide_blocks : i1
   %eight = index.constant 8 : index
   %sixteen = index.constant 16 : index
   %one = index.constant 1 : index

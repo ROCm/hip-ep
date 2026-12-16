@@ -97,7 +97,7 @@ func.def public pure inline @hip_prefer_wide_iq(%format: index, %n: index, %k: i
   func.return %no : i1
 }
 
-func.def public pure inline @hip_matmul_f32_block_pair(%format: index, %n: index, %k: index) -> (i1, index, index) {
+func.def public pure inline @hip_matmul_f32_block_pair(%format: index, %n: index, %k: index, %block_elements: index, %block_bytes: index) -> (i1, index, index) {
   %no = scalar.constant false : i1
   %lanes = index.constant 8 : index
   %unroll = index.constant 1 : index
