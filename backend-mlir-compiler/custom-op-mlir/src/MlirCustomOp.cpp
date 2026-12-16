@@ -760,12 +760,19 @@ MlirCustomOp::MlirCustomOp(
           batch_inputs_.push_back(
               {i, input.name(), {input.shape().begin(), input.shape().end()}});
     for (const auto &spec : metadata_.specializations()) {
-      specializations_[spec.batch()] = load_state(
-          load_artifact_from_epcontext(context, spec.artifact_filename()));
-      buckets_.push_back(static_cast<size_t>(spec.batch()));
+      std::string error;
+      Specialization &slot = specializations_[spec.batch()];
+      slot.bucket = true;
+      slot.state = load_state(
+          load_artifact_from_epcontext(context, spec.artifact_filename()),
+          &error);
+      if (!slot.state)
+        LOG(WARNING) << "dynamic batch: bucket " << spec.batch()
+                     << " could not be loaded and runs the generic artifact "
+                        "or another bucket: "
+                     << error;
     }
-    std::sort(buckets_.begin(), buckets_.end());
-    MY_LOG(1) << "dynamic batch: " << buckets_.size() << " buckets, "
+    MY_LOG(1) << "dynamic batch: " << specializations_.size() << " buckets, "
               << batch_inputs_.size() << " batch inputs, "
               << (metadata_.batch_independent() ? "padding allowed"
                                                 : "no padding");
@@ -773,7 +780,8 @@ MlirCustomOp::MlirCustomOp(
 }
 
 std::unique_ptr<customop::InferenceState>
-MlirCustomOp::load_state(const std::vector<uint8_t> &artifact_bytes) const {
+MlirCustomOp::load_state(const std::vector<uint8_t> &artifact_bytes,
+                         std::string *error) const {
   // Get FileSystem from PassContext for constants file resolution.
   // const_cast follows the established morphizen pattern (custom_op_imp.hpp).
   auto fs =
@@ -800,7 +808,7 @@ MlirCustomOp::load_state(const std::vector<uint8_t> &artifact_bytes) const {
         *value = it->second.c_str();
       }};
   return customop::InferenceState::create(artifact_bytes, fs.get(), &config,
-                                          artifact_kind_);
+                                          artifact_kind_, error);
 }
 
 MlirCustomOp::~MlirCustomOp() {
@@ -1021,74 +1029,108 @@ MlirCustomOp::select_state(OrtKernelContext *context, int64_t &batch,
   if (batch_inputs_.empty())
     return *inference_state_;
   Ort::KernelContext ctx(context);
-  int64_t b = -1;
+  std::vector<int64_t> dims;
+  std::string listed; // "x=3, y=2", for the warning
   for (const BatchInput &input : batch_inputs_) {
     std::vector<int64_t> shape = ctx.GetInput(input_index_map_[input.index])
                                      .GetTensorTypeAndShapeInfo()
                                      .GetShape();
-    if (shape.empty() || (b >= 0 && shape[0] != b)) {
-      b = -1;
-      break;
-    }
-    b = shape[0];
+    dims.push_back(shape.empty() ? -1 : shape[0]);
+    listed += (listed.empty() ? "" : ", ") + input.name + "=" +
+              std::to_string(dims.back());
   }
-  if (b > 0) {
+  const int64_t b = dims[0];
+  std::string generic; // why the generic artifact runs, when it does
+  if (b < 0 || std::any_of(dims.begin(), dims.end(),
+                           [&](int64_t d) { return d != b; })) {
+    generic = "the batch inputs disagree on the batch (" + listed + ")";
+  } else if (b == 0) {
+    generic = "batch 0";
+  } else {
     auto exact = specializations_.find(b);
-    if (exact != specializations_.end() && exact->second)
-      return *exact->second;
+    if (exact != specializations_.end() && exact->second.state)
+      return *exact->second.state;
 #ifdef HIPDNN_EP_LINK_HIP_HOST
-    const size_t bucket = mlir_compiler_utils::nearestCompiledBatchSize(
-        static_cast<size_t>(b), buckets_);
-    if (bucket > 0 && metadata_.batch_independent()) {
-      batch = b;
-      padded = static_cast<int64_t>(bucket);
-      return *specializations_.at(padded);
-    }
+    // The smallest bucket above b, when no op mixes samples.
+    if (metadata_.batch_independent())
+      for (auto it = specializations_.upper_bound(b);
+           it != specializations_.end(); ++it)
+        if (it->second.bucket && it->second.state) {
+          batch = b;
+          padded = it->first;
+          return *it->second.state;
+        }
 #endif
-    if (exact == specializations_.end())
-      if (const customop::InferenceState *compiled = compile_batch(b))
+    generic = "batch " + std::to_string(b);
+    if (exact == specializations_.end()) {
+      if (runtime_compiled_ >= kMaxRuntimeSpecializations)
+        generic += " (the limit of " +
+                   std::to_string(kMaxRuntimeSpecializations) +
+                   " compiles at run time is reached)";
+      else if (const customop::InferenceState *compiled = compile_batch(b))
         return *compiled;
+    }
   }
-  if (generic_warned_.insert(b).second)
-    LOG(WARNING) << "dynamic batch: batch " << b
+  if (generic_warned_.insert(generic).second)
+    LOG(WARNING) << "dynamic batch: " << generic
                  << " runs the artifact compiled for dynamic shapes, which "
                     "has no rocMLIR kernels and is much slower";
   return *inference_state_;
 }
 
 // Compile an exact specialization for `batch` from the kept bytecode, as the
-// buckets were compiled at session creation. Blocks this call (and, through
-// compute_mutex_, every other call on the session) for the compile. The
-// result, null on failure, is kept for the session.
+// buckets were compiled at session creation, with the rocMLIR settings the
+// buckets were built with (not this session's: an EPContext model can be
+// loaded under other ones). Blocks this call (and, through compute_mutex_,
+// every other call on the session) for the compile. Null when it cannot or
+// fails, which is not retried for that batch: the caller runs the generic
+// artifact, so a compile that fails (out of memory, a bad shape) does not take
+// the session down.
 const customop::InferenceState *
 MlirCustomOp::compile_batch(int64_t batch) const {
   // No kept bytecode: the model holds ORT-memory initializers (see
   // compile_batch_specializations), or only the buckets were asked for.
   if (metadata_.source_bytecode().empty())
     return nullptr;
-  std::unique_ptr<customop::InferenceState> &slot = specializations_[batch];
+  Specialization &slot = specializations_[batch];
   const auto start = std::chrono::steady_clock::now();
-  if (!context_->open_file_for_read(metadata_.source_bytecode())) {
-    LOG(WARNING) << "dynamic batch: " << metadata_.source_bytecode()
-                 << " is missing; cannot compile batch " << batch;
+  try {
+    if (!context_->open_file_for_read(metadata_.source_bytecode())) {
+      LOG(WARNING) << "dynamic batch: " << metadata_.source_bytecode()
+                   << " is missing; cannot compile batch " << batch;
+      return nullptr;
+    }
+    std::vector<uint8_t> source =
+        load_artifact_from_epcontext(context_, metadata_.source_bytecode());
+    hipdnn::level1pass::CompilationConfig config =
+        hipdnn::level1pass::MlirCompiler::loadConfig(*context_);
+    config.rocMlir.enabled = metadata_.specialization_rocmlir();
+    config.rocMlir.autotune = metadata_.specialization_autotune();
+    config.rocMlir.autotuneFromOption = true;
+    for (const BatchInput &input : batch_inputs_)
+      config.inputShapes.push_back(
+          mlir_compiler_utils::inputShapeSpec(input.name, input.dims, batch));
+    auto fs =
+        const_cast<morphizen::PassContext *>(context_.get())->get_file_system();
+    auto artifact = hipdnn::level1pass::MlirCompiler::compileFromBytecode(
+        std::string(source.begin(), source.end()), config, fs.get());
+    if (!artifact) {
+      LOG(WARNING) << "dynamic batch: compiling batch " << batch << " failed";
+      return nullptr;
+    }
+    std::string error;
+    slot.state = load_state(artifact->bytes, &error);
+    if (!slot.state) {
+      LOG(WARNING) << "dynamic batch: batch " << batch
+                   << " compiled but could not be loaded: " << error;
+      return nullptr;
+    }
+  } catch (const std::exception &e) {
+    LOG(WARNING) << "dynamic batch: compiling batch " << batch
+                 << " failed: " << e.what();
     return nullptr;
   }
-  std::vector<uint8_t> source =
-      load_artifact_from_epcontext(context_, metadata_.source_bytecode());
-  hipdnn::level1pass::CompilationConfig config =
-      hipdnn::level1pass::MlirCompiler::loadConfig(*context_);
-  for (const BatchInput &input : batch_inputs_)
-    config.inputShapes.push_back(
-        mlir_compiler_utils::inputShapeSpec(input.name, input.dims, batch));
-  auto fs =
-      const_cast<morphizen::PassContext *>(context_.get())->get_file_system();
-  auto artifact = hipdnn::level1pass::MlirCompiler::compileFromBytecode(
-      std::string(source.begin(), source.end()), config, fs.get());
-  if (!artifact) {
-    LOG(WARNING) << "dynamic batch: compiling batch " << batch << " failed";
-    return nullptr;
-  }
-  slot = load_state(artifact->bytes);
+  ++runtime_compiled_;
   const double seconds =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
           .count();
@@ -1096,7 +1138,7 @@ MlirCustomOp::compile_batch(int64_t batch) const {
             << seconds << " s";
   TIMING_LOG("[dynamic-batch] compiled batch %lld: %.3fs\n",
              static_cast<long long>(batch), seconds);
-  return slot.get();
+  return slot.state.get();
 }
 
 } // namespace mlir_compilation

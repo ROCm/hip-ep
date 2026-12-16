@@ -34,6 +34,12 @@ message Metadata {
   // No op mixes the samples of a batch (mlir::hip::isBatchIndependent), so
   // a batch may run padded up to a larger specialization.
   bool batch_independent = 8;
+  // The rocMLIR settings the specializations were compiled with. A compile at
+  // run time uses these, not the loading session's: an EPContext model can be
+  // loaded under other provider options or env vars, and a batch compiled
+  // without rocMLIR would be as slow as the generic artifact.
+  bool specialization_rocmlir = 9;
+  string specialization_autotune = 10;
 }
 
 message Specialization {
