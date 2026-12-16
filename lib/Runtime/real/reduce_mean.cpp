@@ -102,7 +102,7 @@ int wrap_reduce_mean(RuntimeState *state, void *data, void *axes, void *output,
   // Split-row partial sums live in the session scratch. If it cannot be grown
   // the kernel still runs, with one block per row.
   void *scratch = nullptr;
-  size_t scratch_bytes = hip_reduce_mean_scratch_bytes(
+  size_t scratch_bytes = hip_reduce_scratch_bytes(
       data_num_elements, output_num_elements, inner_size);
   if (scratch_bytes != 0 &&
       hipdnn_ep_state_ensure_reduce_scratch(state, scratch_bytes) == 0) {
