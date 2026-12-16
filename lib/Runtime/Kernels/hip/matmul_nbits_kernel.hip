@@ -1408,6 +1408,8 @@ void matmul_nbits_gemv_dp4a_kernel(
     const int64_t m0     = static_cast<int64_t>(blockIdx.y) * TILE_M;
     const int     tid    = threadIdx.x;
     const int64_t k_blocks = (K + block_size - 1) / block_size;
+    // A padded last block makes a weight row longer than K / 2 bytes.
+    const int64_t b_row_bytes = k_blocks * (block_size / 2);
     const int     bs_shift =
         __builtin_ctzll(static_cast<unsigned long long>(block_size));
     const bool has_zp = (zp != nullptr);
@@ -1429,7 +1431,7 @@ void matmul_nbits_gemv_dp4a_kernel(
             int64_t n  = n_base + tn;
             int64_t sn = (n < N) ? n : 0;
             n_idx[tn]  = sn;
-            b_base_arr[tn] = B + sn * (K / 2);
+            b_base_arr[tn] = B + sn * b_row_bytes;
             s_rows[tn] = scales + sn * k_blocks;
         }
     }
@@ -1439,7 +1441,7 @@ void matmul_nbits_gemv_dp4a_kernel(
     };
     auto b_ptr = [&](int tn) __attribute__((always_inline)) -> const uint8_t* {
         if constexpr (TILE_M == 1) return b_base_arr[tn];
-        else return B + col_idx(tn) * (K / 2);
+        else return B + col_idx(tn) * b_row_bytes;
     };
     auto s_ptr = [&](int tn) __attribute__((always_inline)) -> const __half* {
         if constexpr (TILE_M == 1) return s_rows[tn];
@@ -3345,7 +3347,8 @@ void matmul_nbits_gemv_dp4a_smallk_kernel(
 
     const int n = blockIdx.x * kDp4aSmallKThreads + tid;
     if (n >= N) return;
-    const uint8_t* b_col = B + static_cast<int64_t>(n) * (K / 2);
+    const uint8_t* b_col =
+        B + static_cast<int64_t>(n) * k_blocks * (block_size / 2);
     const __half*  s_col = scales + static_cast<int64_t>(n) * k_blocks;
     const uint8_t* z_col = zp ? zp + static_cast<int64_t>(n) * k_blocks : nullptr;
 

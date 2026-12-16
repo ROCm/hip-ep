@@ -1013,8 +1013,9 @@ static int run() {
 //     2..4 rows a block has one thread per 32-wide K chunk (128 threads from
 //     K = 4096, 256 from 8192); other row counts and K keep 64.
 // The shapes below sit on both sides of each of those boundaries. Each runs
-// with every group size that divides K (32 takes the per-group activation
-// quantizer, 64 and 128 the block one), with and without zero points, at
+// with every group size (32 takes the per-group activation quantizer, 64 and
+// 128 the block one; a group size that does not divide K pads every weight
+// row's last group, as ONNX lays it out), with and without zero points, at
 // every tier, against the CPU reference. Like the forced entries above, these
 // are checked, not timed, and write no results.csv row.
 // ============================================================
@@ -1030,8 +1031,10 @@ static int run() {
       {4, 2560, 2560},  // one tile of 4 rows
       {7, 2560, 2560},  // one tile of 8 rows, 7 of them used
       {9, 2560, 2560},  // more rows than the tallest tile: two row tiles
+      {1, 320, 10240},  // one row; group size 128 pads the last group
       {2, 320, 10240},  // column per thread: the fewest rows
       {8, 320, 10240},  // column per thread: the most rows
+      {9, 320, 10240},  // two row tiles over padded rows
       {3, 512, 1000},   // column per thread: the largest K below 5 rows, and
                         // an N that ends inside a 64-column block
       {4, 640, 2560},   // K = 640 below 5 rows: K-parallel
@@ -1047,12 +1050,11 @@ static int run() {
   int cases = 0, fail = 0;
   for (const sweep::Shape& s : kShapes) {
     for (int gs : sweep::kGsArray) {
-      if (s.K % gs != 0) continue;  // K = 320 has no whole number of 128-groups
       for (bool zero : sweep::kZeroArray) {
         CaseData d;
         genCase(s.M, s.K, s.N, gs, zero, /*fp32=*/false,
                 /*seed=*/9000u + static_cast<unsigned>(cases), d);
-        const size_t groups = static_cast<size_t>(s.K / gs);
+        const size_t groups = static_cast<size_t>((s.K + gs - 1) / gs);
         const size_t out_count = static_cast<size_t>(s.M) * s.N;
         // The entry takes zero points as one uint8 per (column, group).
         std::vector<uint8_t> zeros(d.zeros.size());
