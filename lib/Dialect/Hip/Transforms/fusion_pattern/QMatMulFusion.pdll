@@ -82,8 +82,9 @@ Pattern HipQMatMul with benefit(10) {
     let b_zp_attr = ExtractHipQdqZeropoint(dq_b, attr<"0 : i64">);
     let y_zp_attr = ExtractHipQdqZeropoint(q, attr<"0 : i64">);
 
-    // TransposeMatMulFold folds a Transpose into the MatMul upstream, which
-    // convert-onnx-to-hip turns into these two, so carry them through.
+    // A Transpose feeding the matmul is folded into its transA / transB by
+    // the hip.matmul canonicalization that this pass applies, so carry them
+    // through.
     let trans_a_attr =
         ExtractHipIntAttr(matmul, attr<"\"transA\"">, attr<"0 : i64">);
     let trans_b_attr =

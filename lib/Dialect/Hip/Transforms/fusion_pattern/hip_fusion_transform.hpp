@@ -1528,7 +1528,10 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
       patterns, mlir::PatternBenefit(kHcPreMixGemmFusionBenefit));
   populateHyperConnectionUpPreMixPattern(
       patterns, mlir::PatternBenefit(kHyperConnectionUpPreMixBenefit));
-
+  // A Transpose on a matmul operand becomes its transA / transB before the
+  // patterns below match a matmul, as the Q/DQ fusion carries those flags.
+  mlir::hip::MatmulOp::getCanonicalizationPatterns(patterns, ctx);
+  mlir::hip::GemmOp::getCanonicalizationPatterns(patterns, ctx);
   // pdl patterns here
   if (pdlBuffer.getBufferSize() != 0) {
     mlir::ParserConfig parseConfig(ctx);

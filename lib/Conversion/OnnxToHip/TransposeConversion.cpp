@@ -65,6 +65,13 @@ TransposeToHip::matchAndRewrite(mlir::Operation *op,
         return op->emitOpError("perm entries must be integers");
       perm.push_back(intAttr.getValue().getSExtValue());
     }
+  } else if (auto denseAttr =
+                 op->getAttrOfType<mlir::DenseIntElementsAttr>("perm")) {
+    // A dense perm must not fall through to the default reverse permutation.
+    if (denseAttr.getNumElements() != rank)
+      return op->emitOpError("perm length must match input rank");
+    for (const llvm::APInt &value : denseAttr.getValues<llvm::APInt>())
+      perm.push_back(value.getSExtValue());
   } else {
     for (int64_t i = rank - 1; i >= 0; --i)
       perm.push_back(i);
