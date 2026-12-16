@@ -5,6 +5,7 @@
 
 #include "hip/Dialect/Hip/IR/HipConstantData.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/IR/HipShapeUtils.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 
 #include <mlir/Dialect/Arith/IR/Arith.h>
@@ -574,13 +575,13 @@ std::optional<DenseElementsAttr> readConstantElements(Value value) {
   return std::nullopt;
 }
 
+/// The integers of a constant rank-0 or rank-1 i32 / i64 tensor, read as
+/// readConstantElements reads it.
 std::optional<SmallVector<int64_t>> readConstantInts(Value value) {
   std::optional<DenseElementsAttr> data = readConstantElements(value);
-  if (!data || !data->getElementType().isInteger())
-    return std::nullopt;
   SmallVector<int64_t> values;
-  for (const APInt &v : data->getValues<APInt>())
-    values.push_back(v.getSExtValue());
+  if (!data || !parseDenseIntElements(*data, values))
+    return std::nullopt;
   return values;
 }
 
