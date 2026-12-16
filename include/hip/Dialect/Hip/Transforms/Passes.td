@@ -525,11 +525,11 @@ def NormalizePass : Pass<"hip-normalize", "mlir::func::FuncOp"> {
   let summary = "Front-end-neutral rewrites into the hip ops the runtime kernels take";
   let description = [{
     Runs right after the front-end conversion (convert-onnx-to-hip, which
-    also covers torch in hip-compiler, and convert-ggml-to-hip), so every
-    front end reaches the rest of the pipeline with the same hip IR. A
-    rewrite belongs here when it is the same for every front end and the
-    later passes accept its result; the ONNX conversion has done several of
-    them on ONNX ops so far.
+    also covers a plugin front end that converts at the AfterOnnxLoopOutline
+    slot, and convert-ggml-to-hip), so every front end reaches the rest of
+    the pipeline with the same hip IR. A rewrite belongs here when it is the
+    same for every front end and the later passes accept its result; the
+    ONNX conversion has done several of them on ONNX ops so far.
 
     Constant-exponent hip.pow. The replacement is exact for every input
     sign:
