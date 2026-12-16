@@ -199,6 +199,12 @@ endfunction()
 # For multi-config generators, creates per-config object files.
 #------------------------------------------------------------------------------
 function(_hip_compile_sources TARGET_NAME HIP_SOURCES INCLUDE_DIRS COMPILE_OPTS ARCH_LIST OUTPUT_OBJS)
+    # hipcc writes a depfile per object (-MMD below) so that editing a header a
+    # kernel includes rebuilds that kernel. This file requires only CMake 3.18,
+    # which leaves CMP0116 (Ninja DEPFILE path handling) unset and warns.
+    if(POLICY CMP0116)
+        cmake_policy(SET CMP0116 NEW)
+    endif()
     _hip_get_arch_flags("${ARCH_LIST}" arch_flags)
     # Compress the embedded HIP fatbin (clang-offload-bundler -compress).
     # Decompressed once by the HIP runtime at load; clang default is off.
@@ -298,6 +304,12 @@ function(_hip_compile_sources TARGET_NAME HIP_SOURCES INCLUDE_DIRS COMPILE_OPTS 
             if(NOT source_extra_dependencies)
                 set(source_extra_dependencies "")
             endif()
+            # Per-source options (set_source_files_properties(... COMPILE_OPTIONS)),
+            # after the target's, so e.g. a per-source -O3 wins.
+            get_source_file_property(source_compile_options ${source_abs} COMPILE_OPTIONS)
+            if(NOT source_compile_options)
+                set(source_compile_options "")
+            endif()
             set(output_obj "${obj_dir}/${source_name}.obj")
 
             # Use generator expressions for config-specific flags
@@ -306,6 +318,7 @@ function(_hip_compile_sources TARGET_NAME HIP_SOURCES INCLUDE_DIRS COMPILE_OPTS 
                 COMMAND ${CMAKE_COMMAND} -E env ${HIPCC_ENV} ${HIPCC_EXECUTABLE}
                     -c "${source_abs}"
                     -o "${output_obj}"
+                    -MMD -MF "${output_obj}.d" -MT "${output_obj}"
                     ${arch_flags}
                     ${include_flags}
                     ${define_flags}
@@ -321,7 +334,9 @@ function(_hip_compile_sources TARGET_NAME HIP_SOURCES INCLUDE_DIRS COMPILE_OPTS 
                     $<$<CONFIG:RelWithDebInfo>:-g>
                     ${HIP_COMPILE_OPTIONS}
                     ${COMPILE_OPTS}
+                    ${source_compile_options}
                 DEPENDS ${source_abs} ${source_extra_dependencies}
+                DEPFILE "${output_obj}.d"
                 COMMENT "Compiling HIP source: ${source_name}.hip ($<CONFIG>)"
                 VERBATIM
                 COMMAND_EXPAND_LISTS
@@ -343,6 +358,12 @@ function(_hip_compile_sources TARGET_NAME HIP_SOURCES INCLUDE_DIRS COMPILE_OPTS 
             if(NOT source_extra_dependencies)
                 set(source_extra_dependencies "")
             endif()
+            # Per-source options (set_source_files_properties(... COMPILE_OPTIONS)),
+            # after the target's, so e.g. a per-source -O3 wins.
+            get_source_file_property(source_compile_options ${source_abs} COMPILE_OPTIONS)
+            if(NOT source_compile_options)
+                set(source_compile_options "")
+            endif()
             set(output_obj "${obj_dir}/${source_name}.obj")
 
             add_custom_command(
@@ -350,6 +371,7 @@ function(_hip_compile_sources TARGET_NAME HIP_SOURCES INCLUDE_DIRS COMPILE_OPTS 
                 COMMAND ${CMAKE_COMMAND} -E env ${HIPCC_ENV} ${HIPCC_EXECUTABLE}
                     -c "${source_abs}"
                     -o "${output_obj}"
+                    -MMD -MF "${output_obj}.d" -MT "${output_obj}"
                     ${arch_flags}
                     ${include_flags}
                     ${define_flags}
@@ -358,7 +380,9 @@ function(_hip_compile_sources TARGET_NAME HIP_SOURCES INCLUDE_DIRS COMPILE_OPTS 
                     ${build_flags}
                     ${HIP_COMPILE_OPTIONS}
                     ${COMPILE_OPTS}
+                    ${source_compile_options}
                 DEPENDS ${source_abs} ${source_extra_dependencies}
+                DEPFILE "${output_obj}.d"
                 COMMENT "Compiling HIP source: ${source_name}.hip"
                 VERBATIM
             )

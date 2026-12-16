@@ -31,7 +31,9 @@ env:
 jobs:
   build-linux-rmt:
     runs-on: ubuntu-latest
-    continue-on-error: true
+    # Optional on pull requests and pushes. In a merge group a failure fails
+    # the job, so linux_rmt_gate in linux-build.yml can fail the group.
+    continue-on-error: ${{ github.event_name != 'merge_group' }}
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2

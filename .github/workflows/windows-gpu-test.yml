@@ -144,11 +144,19 @@ jobs:
           if exist oga-smoke-results rd /s /q oga-smoke-results
           if exist wheelpkg rd /s /q wheelpkg
 
+      # The composite action checks the package and downloads it again if it
+      # is incomplete; the GPU jobs do not otherwise check out the repository.
+      - name: Checkout CI actions
+        if: ${{ !inputs.docs_only && success() }}
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          path: hip-ep-ci
+          sparse-checkout: .github/actions
+
       - name: Download GPU test package
         if: ${{ !inputs.docs_only && success() }}
-        uses: actions/download-artifact@v4
+        uses: ./hip-ep-ci/.github/actions/download-gpu-test-package
         with:
-          name: gpu-test-package
           path: gpu-test-package
 
       - name: Download Python wheel package
@@ -902,10 +910,17 @@ jobs:
           if exist vlm-venv rd /s /q vlm-venv
           if exist vlm-results rd /s /q vlm-results
 
-      - name: Download GPU test package
-        uses: actions/download-artifact@v4
+      # The composite action checks the package and downloads it again if it
+      # is incomplete; the GPU jobs do not otherwise check out the repository.
+      - name: Checkout CI actions
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          name: gpu-test-package
+          path: hip-ep-ci
+          sparse-checkout: .github/actions
+
+      - name: Download GPU test package
+        uses: ./hip-ep-ci/.github/actions/download-gpu-test-package
+        with:
           path: gpu-test-package
 
       # The venv needs Python 3.14 (the package wheels are cp314).
@@ -1431,10 +1446,20 @@ jobs:
         with:
           python-version: "3.14"
 
-      - name: Download GPU test package
-        uses: actions/download-artifact@v4
+      # .github/actions holds the package download action: it checks the
+      # package and downloads it again if it is incomplete.
+      - name: Checkout GenAI accuracy script
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          name: gpu-test-package
+          path: hip-ep-src
+          sparse-checkout: |
+            test/genai_accuracy
+            .github/actions
+
+      - name: Download GPU test package
+        id: package
+        uses: ./hip-ep-src/.github/actions/download-gpu-test-package
+        with:
           path: gpu-test-package
 
       # -----------------------------------------------------------------------
@@ -1448,15 +1473,8 @@ jobs:
       # A model found nowhere is skipped.
       # See test/genai_accuracy/README.md.
       # -----------------------------------------------------------------------
-      - name: Checkout GenAI accuracy script
-        if: ${{ !cancelled() }}
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          path: hip-ep-src
-          sparse-checkout: test/genai_accuracy
-
       - name: Prepare GenAI accuracy (framework, venv, models)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.package.outcome != 'failure' }}
         timeout-minutes: 300
         shell: pwsh
         run: |
@@ -1476,7 +1494,7 @@ jobs:
           exit $LASTEXITCODE
 
       - name: Run GenAI accuracy
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.package.outcome != 'failure' }}
         timeout-minutes: 240
         shell: pwsh
         run: |
@@ -1497,7 +1515,7 @@ jobs:
 
       # One artifact; each model's results are in its own subdirectory.
       - name: Upload GenAI accuracy results
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.package.outcome != 'failure' }}
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact_name }}
@@ -1512,7 +1530,7 @@ jobs:
       # <model>/result.json there. PRs and merge groups fail when perplexity
       # rises more than the tolerance; pushes only report.
       - name: Publish and gate GenAI accuracy results
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.package.outcome != 'failure' }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}

@@ -391,7 +391,7 @@ reshapes in `main_graph` share one shape constant.
 ### Elementwise kernels
 
 After the plans outline, each module that is still in `main_graph` becomes a
-`rock.kernel` function with the `rock.elementwise` attribute, behind
+`rock.kernel` function with the `rock.nongemm` attribute, behind
 `hip.rocmlir`, when `standalone-elementwise` is on and these conditions are
 true:
 
@@ -494,7 +494,13 @@ types, and its `unsigned_cast` custom op keeps the unsigned meaning.
 That relabel is valid only when each op of the kernel keeps an unsigned
 value's meaning (`isSignlessSafeUnderUnsigned`): views, casts, quantizes,
 dequantizes, the quantized anchors, a ui8 Where condition, and a u8 or u16
-Max, Min, Equal or Less, which `convert-hip-to-tosa` computes in i32. A conv or gemm
+Max, Min, Equal or Less, which `convert-hip-to-tosa` computes in i32. The
+relabel itself treats a `tosa.equal` of two values of the same element type as
+signedness-neutral, because equal bit patterns are equal either way. That is
+the zero compare the Where converter emits for a ui8 condition, so a condition
+computed inside the kernel (for example a float mask cast to BOOL) is relabeled
+too instead of reaching rocMLIR as a ui8 `unsigned_cast` result, which
+`arith.fptoui` rejects. A conv or gemm
 kernel that rocMLIR rejects fails the compile, so the anchor fusion takes no
 other op that reads or writes an unsigned value; such an op stays a HIP op
 after the kernel.

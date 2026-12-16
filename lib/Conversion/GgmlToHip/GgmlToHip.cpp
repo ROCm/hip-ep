@@ -505,6 +505,7 @@ struct ConvertGgmlToHipPass
     populateGgmlComputeConversionPatterns(patterns);
     populateGgmlMatmulConversionPatterns(patterns);
     populateGgmlSparseAttentionConversionPatterns(patterns);
+    populateGgmlHyperConnectionConversionPatterns(patterns);
 
     if (failed(applyFullConversion(module, target, std::move(patterns)))) {
       signalPassFailure();

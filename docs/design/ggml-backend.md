@@ -80,10 +80,13 @@ widths 40 to 128 and 256, on llama.cpp's tile kernel), the views (`VIEW`,
 backend sampling pads the logits by a row), the experts' `MUL_MAT_ID`, and
 sparse attention's `LIGHTNING_INDEXER` (the indexer's scores: two products
 around a ReLU, plus the mask) and `TOP_K_MASK` (a mask that keeps the picked
-blocks' cells, a scatter of the picks into each row). Several sequences are
-taken over one KV cache (`-kvu`); a cache of a stream per sequence is refused.
-Whatever it does not compile, ggml-hip runs (`HIPEP_BACKEND_OPS` narrows what
-it compiles, as a model it takes in part).
+blocks' cells, a scatter of the picks into each row), and hyper-connections'
+`DSV4_HC_PRE` and `DSV4_HC_POST` (the streams mixed into a block's input and
+its output back into them, as `hip.hyper_connection_pre_mix` and
+`hip.hyper_connection_post_mix`). Several sequences are taken over one KV
+cache (`-kvu`); a cache of a stream per sequence is refused. Whatever it does
+not compile, ggml-hip runs (`HIPEP_BACKEND_OPS` narrows what it compiles, as a
+model it takes in part).
 
 ## The library
 
@@ -223,7 +226,7 @@ and lowered to the runtime (`lib/Runtime/real/kquant.cpp`,
 | `hip.skip_rms_norm_q8_1` | `hip.skip_rms_norm` whose normalized value only projections read, in Q8_1 |
 | `hip.kquant_matmul_q8_1` | a projection of a Q8_1 activation (MMVQ, or llama.cpp's MMQ tiles) |
 | `hip.kquant_swiglu_q8_1` | the gate and up projections of a Q8_1 activation and their SwiGLU |
-| `hip.kquant_mul_mat_id_q8_1` | each route by its expert's matrix (MUL_MAT_ID) |
+| `hip.kquant_mul_mat_id_q8_1` | each route by its expert's matrix (MUL_MAT_ID; MMQ over expert-sorted rows for a prompt) |
 | `hip.kquant_mul_mat_id_swiglu_q8_1` | the experts' gate and up projections and their SwiGLU |
 | `hip.kquant_mul_mat_id_weighted_sum_q8_1` | the experts' down projections summed by the routes' weights |
 | `hip.strided_gather` | a strided read of a buffer made dense, offset and strides at run time: a view no slice of its storage is |

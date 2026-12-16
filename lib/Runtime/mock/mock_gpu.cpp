@@ -519,6 +519,32 @@ int wrap_rocmlir_prefill(RuntimeState *state, void *buffer, int64_t count,
   return 0;
 }
 
+int wrap_winograd_conv(RuntimeState *state, int32_t op_state_slot,
+                       const void *input, const void *weights, const void *bias,
+                       const void *residual, void *output, int64_t N, int64_t C,
+                       int64_t H, int64_t W, int64_t K, int64_t waves,
+                       int64_t fold_at_end, int64_t full_transform, int64_t act,
+                       double alpha, double post_scale, int64_t post_act,
+                       double post_alpha, int64_t shape_class) {
+  (void)op_state_slot;
+  (void)input;
+  (void)weights;
+  (void)output;
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_winograd_conv\n");
+    return -1;
+  }
+  MOCK_PRINT("[MOCK] wrap_winograd_conv(%lldx%lldx%lldx%lld->%lld, "
+             "nw=%lld fe=%lld ft=%lld, bias=%d, residual=%d, act=%lld, "
+             "alpha=%g, scale=%g, post_act=%lld, post_alpha=%g, cls=%lld)\n",
+             (long long)N, (long long)C, (long long)H, (long long)W,
+             (long long)K, (long long)waves, (long long)fold_at_end,
+             (long long)full_transform, bias ? 1 : 0, residual ? 1 : 0,
+             (long long)act, alpha, post_scale, (long long)post_act, post_alpha,
+             (long long)shape_class);
+  return 0;
+}
+
 // RocMLIR dispatch (hip.rocmlir). Empty for now: the generated IR builds the
 // kernargs buffer and passes the embedded GPU binary + launch geometry, but
 // this wrapper does not yet load the module or launch the kernel.
@@ -2588,7 +2614,8 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
               float activation_alpha, float activation_beta, float swiglu_limit,
               int64_t normalize_routing_weights, int64_t elem_size,
               const void *correction_bias, int64_t routing_type,
-              float routed_scaling_factor, float routing_norm_eps) {
+              float routed_scaling_factor, float routing_norm_eps,
+              const hipdnn_qmoe_offload_t *offload) {
   if (!state) {
     fprintf(stderr, "Invalid state in wrap_qmoe\n");
     return -1;
@@ -2619,6 +2646,15 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
              "routed_scaling_factor=%f, routing_norm_eps=%g\n",
              (long long)routing_type, correction_bias ? "yes" : "null",
              (double)routed_scaling_factor, (double)routing_norm_eps);
+  if (offload) {
+    MOCK_PRINT(
+        "[MOCK]   offload node=%lld/%lld, constants=%lld,%lld,%lld,"
+        "%lld,%lld,%lld\n",
+        (long long)offload->node, (long long)offload->num_nodes,
+        (long long)offload->constants[0], (long long)offload->constants[1],
+        (long long)offload->constants[2], (long long)offload->constants[3],
+        (long long)offload->constants[4], (long long)offload->constants[5]);
+  }
 
   return 0;
 }

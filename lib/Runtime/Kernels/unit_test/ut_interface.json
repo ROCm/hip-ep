@@ -1228,6 +1228,16 @@
             "description": "Synthetic router logits."
           },
           {
+            "name": "geglu_path",
+            "flag": "--geglu-path",
+            "type": "enum",
+            "choices": [
+              "auto",
+              "general"
+            ],
+            "description": "Run FP16 GeGLU with automatic dispatch or force the general path for comparison."
+          },
+          {
             "name": "alpha",
             "flag": "--alpha",
             "type": "float",
@@ -2029,6 +2039,201 @@
       "devices": [
         "gfx1151"
       ],
+      "gaps": []
+    },
+    {
+      "leaf": "winograd_conv/Xfp16_Wfp16_Yfp16",
+      "package_executable": "hipdnn-kernel-ut-winograd-conv-xfp16-wfp16-yfp16.exe",
+      "source": "test_winograd_conv.cpp",
+      "capabilities": {
+        "coverage": true,
+        "timing": "shared",
+        "mode": "label_only",
+        "rank": false
+      },
+      "suite": {
+        "args": [
+          "--coverage"
+        ],
+        "coverage_default": "3"
+      },
+      "custom": {
+        "selected_by": "any flag other than --coverage; the five geometry flags --n --c --h --w --k are then required",
+        "make_args": "ARGS",
+        "params": [
+          {
+            "name": "n",
+            "flag": "--n",
+            "type": "int",
+            "required": true,
+            "description": "Batch, >= 1."
+          },
+          {
+            "name": "c",
+            "flag": "--c",
+            "type": "int",
+            "required": true,
+            "description": "Input channels, >= 1."
+          },
+          {
+            "name": "h",
+            "flag": "--h",
+            "type": "int",
+            "required": true,
+            "description": "Input and output height, >= 1 (3x3, stride 1, pad 1)."
+          },
+          {
+            "name": "w",
+            "flag": "--w",
+            "type": "int",
+            "required": true,
+            "description": "Input and output width, >= 1."
+          },
+          {
+            "name": "k",
+            "flag": "--k",
+            "type": "int",
+            "required": true,
+            "description": "Output channels, >= 1."
+          },
+          {
+            "name": "bias",
+            "flag": "--bias",
+            "type": "int",
+            "choices": [
+              0,
+              1
+            ],
+            "exe_default": 1,
+            "description": "Fused bias [K]."
+          },
+          {
+            "name": "act",
+            "flag": "--act",
+            "type": "enum",
+            "choices": [
+              "none",
+              "relu",
+              "leaky"
+            ],
+            "exe_default": "none",
+            "description": "Fused activation after the bias."
+          },
+          {
+            "name": "alpha",
+            "flag": "--alpha",
+            "type": "float",
+            "exe_default": 0.1,
+            "description": "LeakyRelu slope of act, <= 1."
+          },
+          {
+            "name": "residual",
+            "flag": "--residual",
+            "type": "int",
+            "choices": [
+              0,
+              1
+            ],
+            "exe_default": 0,
+            "description": "Fused residual tail: act(conv + bias) * scale + residual, then post_act. Needs the shape class: a bias, even h and w, k a multiple of 8."
+          },
+          {
+            "name": "scale",
+            "flag": "--scale",
+            "type": "float",
+            "exe_default": 1.0,
+            "description": "Scale before the residual add."
+          },
+          {
+            "name": "post_act",
+            "flag": "--post-act",
+            "type": "enum",
+            "choices": [
+              "none",
+              "relu",
+              "leaky"
+            ],
+            "exe_default": "none",
+            "description": "Activation after the residual add."
+          },
+          {
+            "name": "post_alpha",
+            "flag": "--post-alpha",
+            "type": "float",
+            "exe_default": 0.1,
+            "description": "LeakyRelu slope of post_act, <= 1."
+          },
+          {
+            "name": "waves",
+            "flag": "--waves",
+            "type": "int",
+            "choices": [
+              0,
+              4,
+              8
+            ],
+            "exe_default": 0,
+            "description": "Waves per work group of the instance; 0 applies the compiler's rule (8 when n * c * k >= 1500000, else 4)."
+          },
+          {
+            "name": "shape_class",
+            "flag": "--shape-class",
+            "type": "int",
+            "choices": [
+              0,
+              1
+            ],
+            "exe_default": 1,
+            "description": "Allow the shape-class instance (bias, even h and w, k a multiple of 8); 0 forces the general instance."
+          }
+        ],
+        "constraints": [
+          "a residual needs a bias, even h and w, and k a multiple of 8",
+          "alpha and post_alpha are at most 1",
+          "the input, the output and the filter store stay inside the launcher's 32-bit ranges",
+          "unknown, duplicate, incomplete or unsupported arguments exit 2"
+        ],
+        "checks": [
+          "n >= 1 and c >= 1 and h >= 1 and w >= 1 and k >= 1",
+          "residual == 0 or (bias == 1 and h % 2 == 0 and w % 2 == 0 and k % 8 == 0)",
+          "alpha <= 1 and post_alpha <= 1",
+          "2 * n * c * h * w + 32 <= 2147483647 and n * k * h * w <= 2147483647 and 12 * k * c <= 2147483647"
+        ]
+      },
+      "examples": [
+        {
+          "name": "suite_tier1",
+          "coverage": 1
+        },
+        {
+          "name": "sr_trunk_64x64",
+          "values": {
+            "n": 1,
+            "c": 64,
+            "h": 64,
+            "w": 64,
+            "k": 64,
+            "act": "relu"
+          }
+        },
+        {
+          "name": "sr_residual_block",
+          "values": {
+            "n": 1,
+            "c": 64,
+            "h": 64,
+            "w": 64,
+            "k": 64,
+            "residual": 1,
+            "scale": 0.5,
+            "post_act": "relu"
+          }
+        }
+      ],
+      "devices": [
+        "gfx1151"
+      ],
+      "devices_note": "The instances are compiled for gfx1151 (and, opt-in, gfx12); every case prints SKIP on another GPU or with kernels built without instances.",
       "gaps": []
     },
     {

@@ -823,6 +823,128 @@ def Hip_ConvTransposeOp : Hip_DpsOp_AutoReify<
   }];
 }
 
+def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
+    "winograd_conv", /*traits=*/[OpStateOpInterface,
+                                  AttrSizedOperandSegments]> {
+  let summary = "fp16 3x3 conv as one fused Winograd F(2x2, 3x3) kernel";
+  let description = [{
+    A 2D fp16 convolution with a 3x3 filter, stride 1, dilation 1, padding 1
+    on every side and group 1, NCHW, computed by one fused Winograd F(2x2,
+    3x3) kernel (input transform, WMMA products, output transform). The
+    optional per-channel bias and the activation run inside the kernel, after
+    the conv.
+
+    `hip-winograd-conv` creates the op from a `hip.conv` and the activation
+    that follows it. The kernels are compiled ahead of time with the shape as
+    arguments (custom_kernels_<arch>); the compiler picks the configuration
+    and records it in `waves`, `fold_at_end` and `full_transform` (the
+    kernels have one output block and no channel split). `waves` 0 means not
+    assigned yet. `full_transform` also says which filter store the kernel
+    reads; the runtime builds that store from `weights` once per op state.
+
+    `shape_class` allows the instance built for the shape class (bias, even H
+    and W, K a multiple of 8; any C, with a faster variant for C a multiple of
+    16), which the runtime takes when the shape is in that class.
+
+    `input_guard_bytes` is the number of bytes before and after `input` that
+    the kernel may read (its buffer descriptor is widened by that much so the
+    edge tiles' vector loads stay in range). When it is non-zero the input
+    must live in a runtime memory pool, which has slack at both ends:
+    `hip-winograd-guard-inputs` copies any other input into a pooled buffer,
+    and the lowering rejects an input that is not a view of `hip.get_pool`.
+
+    `residual` (optional, with a bias and a shape in the class,
+    `isResidualClass`) adds a tensor of the output's type after the activation:
+    `y = post_act(act(conv + bias) * post_scale + residual)`, in fp32 on the
+    accumulator and rounded to half once. It is read only; the output never
+    shares its buffer.
+
+    Attributes:
+    - activation: "none", "relu" or "leaky_relu" (before the residual add)
+    - alpha: the LeakyRelu slope (unused otherwise)
+    - post_scale: the factor of act(conv + bias) before the residual add
+    - post_activation, post_alpha: the activation after the residual add
+    Both activations run as max(s, s * alpha), so a LeakyRelu slope must be at
+    most 1.
+
+    Example:
+    ```mlir
+    hip.winograd_conv(%ctx) ins(%x, %w, %b : memref<1x64x72x84xf16>,
+                                memref<64x64x3x3xf16>, memref<64xf16>)
+                        outs(%y : memref<1x64x72x84xf16>)
+                        {activation = "leaky_relu", alpha = 0.1 : f64}
+    ```
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$input,
+    Hip_TensorOrMemRef:$weights,
+    Optional<Hip_TensorOrMemRef>:$bias,
+    Optional<Hip_TensorOrMemRef>:$residual,
+    Hip_TensorOrMemRef:$output,
+    DefaultValuedAttr<StrAttr, "\"none\"">:$activation,
+    DefaultValuedAttr<F64Attr, "0.0">:$alpha,
+    DefaultValuedAttr<I64Attr, "0">:$waves,
+    DefaultValuedAttr<BoolAttr, "false">:$fold_at_end,
+    DefaultValuedAttr<BoolAttr, "false">:$full_transform,
+    DefaultValuedAttr<I64Attr, "0">:$input_guard_bytes,
+    DefaultValuedAttr<BoolAttr, "false">:$shape_class,
+    DefaultValuedAttr<F64Attr, "1.0">:$post_scale,
+    DefaultValuedAttr<StrAttr, "\"none\"">:$post_activation,
+    DefaultValuedAttr<F64Attr, "0.0">:$post_alpha
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $input `,` $weights (`,` $bias^)? `:`
+    type($input) `,` type($weights) (`,` type($bias)^)? `)`
+    (`residual` `(` $residual^ `:` type($residual) `)`)?
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^ )?
+  }];
+
+  let hasVerifier = 1;
+
+  // The op as hip-winograd-conv creates it: the epilogue set, the
+  // configuration and the input guard left for the compiler.
+  let builders = [
+    OpBuilder<(ins "::mlir::TypeRange":$result_tensors, "::mlir::Value":$ctx,
+                   "::mlir::Value":$input, "::mlir::Value":$weights,
+                   "::mlir::Value":$bias, "::mlir::Value":$residual,
+                   "::mlir::Value":$output, "::llvm::StringRef":$activation,
+                   "double":$alpha, "double":$post_scale,
+                   "::llvm::StringRef":$post_activation,
+                   "double":$post_alpha), [{
+      build($_builder, $_state, result_tensors, ctx, input, weights, bias,
+            residual, output, $_builder.getStringAttr(activation),
+            $_builder.getF64FloatAttr(alpha), /*waves=*/nullptr,
+            /*fold_at_end=*/nullptr, /*full_transform=*/nullptr,
+            /*input_guard_bytes=*/nullptr, /*shape_class=*/nullptr,
+            $_builder.getF64FloatAttr(post_scale),
+            $_builder.getStringAttr(post_activation),
+            $_builder.getF64FloatAttr(post_alpha));
+    }]>
+  ];
+
+  let extraClassDeclaration = [{
+    ::mlir::Value generateOpStateInit(::mlir::OpBuilder &builder,
+                                      ::mlir::Location loc,
+                                      ::mlir::Value statePtr, int32_t slot) {
+      return ::mlir::hip::emitOpStateConstruct(
+          builder, loc, statePtr, slot,
+          "hipdnn_ep_op_state_construct_winograd_conv", {});
+    }
+
+    /// The shape class of the residual instances: a bias, an even H and W
+    /// and K a multiple of 8 (any C). Shared by hip-winograd-conv and the
+    /// verifier; the runtime checks the same (hip_winograd_shape_class).
+    static bool isResidualClass(bool hasBias, int64_t h, int64_t w,
+                                int64_t k) {
+      return hasBias && h % 2 == 0 && w % 2 == 0 && k % 8 == 0;
+    }
+  }];
+}
+
 // ===== hipBLASLt ops =========================================================
 
 // Matmul reifies shapes from input dimensions in HipReifyResultShapesImpl.cpp.
@@ -1249,18 +1371,25 @@ def Hip_QMoEOp : Hip_DpsOp_WithInfer<"qmoe", "Output", [AttrSizedOperandSegments
   let summary = "Quantized Mixture-of-Experts (com.microsoft QMoE)";
   let description = [{
     Implements the com.microsoft QMoE operator (ONNX v1.25+ compatible): quantized
-    Mixture-of-Experts with top-k expert routing and optional SwiGLU activation.
+    Mixture-of-Experts with top-k expert routing and expert activation.
 
     Routes each token to its top-k experts, performs quantized linear
     projections (fc1 gate+up, fc2 down) per expert with 2-bit or 4-bit
-    dequantization,
-    applies activation (SwiGLU by default), and combines expert outputs.
+    dequantization, applies the selected activation, and combines expert outputs.
 
-    SwiGLU formula (when swiglu_fusion=1, interleaved in fc1 output):
+    SwiGLU (swiglu_fusion=1, activation_type="swiglu", interleaved FC1 output):
       g, l = interleaved_split(fc1_out)
       G = clamp(g, max=swiglu_limit)
       L = clamp(l, -swiglu_limit, swiglu_limit)
       result = G * sigmoid(activation_alpha * G) * (L + activation_beta)
+
+    GeGLU (swiglu_fusion=1, activation_type="geglu") uses the same
+    interleaved gate/up layout and computes GELU_tanh(gate) * up. The
+    activation_alpha, activation_beta and swiglu_limit attributes apply only
+    to SwiGLU.
+    Gemma decode rounds FC1, the activation and FC2 to FP16, then accumulates
+    weighted expert outputs in ascending expert-ID order with FP16 rounding.
+    Dense hip.geglu uses contiguous value/gate halves and exact erf GELU.
 
     relu2 formula (when swiglu_fusion=0 and activation_type="relu2", so fc1
     has no gate/linear split):
@@ -1335,6 +1464,12 @@ def Hip_QMoEOp : Hip_DpsOp_WithInfer<"qmoe", "Output", [AttrSizedOperandSegments
     DefaultValuedAttr<F32Attr, "0.0f">:$routing_norm_eps
   );
   let hasVerifier = 1;
+
+  let extraClassDeclaration = [{
+    /// True for the fc1 / fc2 weights, scales, and bias operands, whose
+    /// leading dimension indexes the expert.
+    bool isExpertOperand(::mlir::OpOperand &operand);
+  }];
 
   let assemblyFormat = [{
     `(` $handle `)` `ins` `(`
