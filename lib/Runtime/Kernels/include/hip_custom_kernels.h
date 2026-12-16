@@ -5161,7 +5161,9 @@ HIP_KERNEL_API int hip_kquant_mmq_tile_rows(int format_id, int tile_width);
  * activation row once, which the products gather by route), then each
  * expert's tile products by _matmul into output [T, S, N]; one prepare
  * serves several matmuls of the same activations and
- * ids, in stream order (a matmul lists its column tiles in the workspace). */
+ * ids, in stream order (a matmul lists its column tiles in the workspace),
+ * all of the format it was prepared for (the packed layout depends on it).
+ * At most 32768 experts. */
 HIP_KERNEL_API int hip_kquant_mmq_moe_is_supported(int64_t token_count,
                                                    int64_t selected_experts,
                                                    int64_t expert_count,

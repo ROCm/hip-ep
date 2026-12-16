@@ -1016,20 +1016,28 @@ __global__ void __launch_bounds__(kPrepareThreads)
 /// tables and 32-bit indices fit) - and lists the tile tables of 16 and 32
 /// columns the products then read - for `rows` routed rows of K values.
 /// The shared memory a workgroup may take on the current device (the fused
-/// preparation does not raise the kernel's limit).
+/// preparation does not raise the kernel's limit), queried once per device.
 int64_t sharedMemoryPerBlock() {
-  int device = 0, bytes = 0;
-  if (hipGetDevice(&device) != hipSuccess ||
-      hipDeviceGetAttribute(&bytes, hipDeviceAttributeMaxSharedMemoryPerBlock,
+  constexpr int kDevices = 64;
+  static std::atomic<int64_t> cached[kDevices] = {};
+  int device = 0;
+  if (hipGetDevice(&device) != hipSuccess || device < 0)
+    return 0;
+  if (device < kDevices && cached[device].load() > 0)
+    return cached[device].load();
+  int bytes = 0;
+  if (hipDeviceGetAttribute(&bytes, hipDeviceAttributeMaxSharedMemoryPerBlock,
                             device) != hipSuccess)
     return 0;
+  if (device < kDevices)
+    cached[device].store(bytes);
   return bytes;
 }
 
 bool preparesInOneLaunch(int64_t rows, int64_t expertCount, int64_t K,
                          int formatId) {
   const int64_t packed = packedValues(mmqValues(K, formatId));
-  static const int64_t sharedLimit = sharedMemoryPerBlock();
+  const int64_t sharedLimit = sharedMemoryPerBlock();
   return packed > 0 &&
          (expertCount + 3 * kPrepareThreads) * int64_t{sizeof(int)} <=
              std::min<int64_t>(64 * 1024, sharedLimit) &&
@@ -1051,7 +1059,9 @@ extern "C" int hip_kquant_mmq_moe_is_supported(int64_t token_count,
   // The grid spans every expert's column tiles, of 16 rows at the narrowest.
   if (token_count < kMinInputRows || selected_experts <= 0 ||
       expert_count <= 0 || rows > std::numeric_limits<int>::max() / 2 ||
-      (rows + 15) / 16 + expert_count > 65535)
+      (rows + 15) / 16 + expert_count > 65535 ||
+      // A tile table entry holds its expert in the top 15 bits of an int32_t.
+      expert_count > 32768)
     return 0;
   // The tile width is chosen for the rows an expert sees on average, as
   // llama.cpp does on RDNA 3; any width runs any row count.
