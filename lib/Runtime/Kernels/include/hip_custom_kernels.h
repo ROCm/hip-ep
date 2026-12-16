@@ -1428,6 +1428,65 @@ HIP_KERNEL_API int hip_gqa_softmax_inplace(
     int batch_stride, const void* head_sink, int num_heads,
     int use_smooth_softmax);
 
+/* Rewrite a [K, C, 3, 3] fp16 conv filter into the Winograd F(2x2, 3x3) store
+ * that the Winograd conv kernel reads, C innermost: T = G g as
+ * [4, 3, K, C] (full_transform = 0) or the raw g as [3, 3, K, C]
+ * (full_transform = 1). `store` holds (full_transform ? 9 : 12) * K * C
+ * halves and HIP_WINOGRAD_FILTER_SLACK_BYTES more, which this sets to 0: the
+ * conv kernel's last filter loads end up to that far past the halves when C
+ * is not a multiple of 8. Returns the launch status.
+ *
+ * The store is scaled by HIP_WINOGRAD_FILTER_SCALE, and the T store holds its
+ * middle column halved again, so that no stored value and no partial sum of
+ * the kernel's column transform exceeds the largest weight: the transformed
+ * filter is finite for every finite fp16 filter. The conv kernel scales its
+ * fp32 accumulator back (winograd_f23_wmma.h, "Value range"). */
+#define HIP_WINOGRAD_FILTER_SLACK_BYTES 16
+#define HIP_WINOGRAD_FILTER_SCALE 0.25f
+HIP_KERNEL_API int hip_winograd_f23_weight_transform_f16(void* stream, const void* weights, void* store,
+                                                         int64_t K, int64_t C, int full_transform);
+
+/* The bytes before and after its input that the Winograd conv kernel reads
+ * (its input buffer descriptor is widened by that much; its edge row loads
+ * reach 2 bytes before and 4 bytes after the input). The one definition: the
+ * runtime static_asserts that hipdnn::abi::kWinogradInputGuardBytes (the
+ * compiler's input_guard_bytes and the pool slack check) equals it. */
+#define HIP_WINOGRAD_INPUT_GUARD_BYTES 16
+
+/* Winograd F(2x2, 3x3) fp16 conv, stride 1, pad 1, NCHW: x [N, C, H, W] ->
+ * y [N, K, H, W], from the filter store above. The configuration
+ * (waves, fold_at_end, full_transform) picks one of the instances compiled
+ * into this library; full_transform must match the store. Optional bias [K]
+ * (null: none); act != 0 applies max(s, s * alpha) after the bias (alpha 0 is
+ * ReLU, with ReLU of -inf 0 and a NaN kept, as ONNX). The kernel reads HIP_WINOGRAD_INPUT_GUARD_BYTES before and after x,
+ * which must be readable. shape_class allows the shape-class instance of the
+ * configuration (bias, even H and W, K % 8 == 0; the C16 one for
+ * C % 16 == 0 where the configuration has it).
+ *
+ * With a residual [N, K, H, W] (4-byte aligned, not y):
+ * y = act2(act1(conv + bias) * scale + residual), in fp32 and rounded to half
+ * once, where act1 is max(t, t * alpha) when act and act2 max(t, t * alpha2)
+ * (alpha2 1: none). It needs the shape class (-1 otherwise) and runs the
+ * residual instance of the configuration, else the 4-wave one with the same
+ * filter store, never an instance without the residual.
+ *
+ * Returns 0, the launch status, -1 for a bad argument, -2 when this library
+ * has no such instance (or no Winograd code for its arch), -3 when the shape
+ * is out of range. */
+HIP_KERNEL_API int hip_winograd_f23_conv_f16(void* stream, const void* x, const void* store, const void* bias,
+                                             const void* residual, void* y, int64_t N, int64_t C, int64_t H,
+                                             int64_t W, int64_t K, int waves, int fold_at_end, int full_transform,
+                                             int act, float alpha, float scale, float alpha2, int shape_class);
+
+/* Read back the instance that the last hip_winograd_f23_conv_f16 call to
+ * return 0 on this host thread launched: its waves, fold_at_end and
+ * full_transform, and its kind (0 general, 1 shape class, 2 shape class with
+ * C % 16 == 0, 3 residual, 4 residual with C % 16 == 0). They differ from the
+ * requested configuration where the launcher falls back (see above). Returns
+ * 0, -1 for a null argument or before the first such call, -2 when this
+ * library has no Winograd instances. */
+HIP_KERNEL_API int hip_winograd_f23_conv_f16_last_config(int* waves, int* fold_at_end, int* full_transform, int* kind);
+
 /* Row-wise softmax over a flattened [rows, cols] row-major fp16 buffer,
  * reading `input` and writing normalized probabilities to `output`. Matches
  * ONNX Softmax semantics for axis = -1 on the flattened input. `input` may

@@ -303,6 +303,14 @@ void PromoteStridedHipOperandsPass::runOnOperation() {
         continue;
       if (isGatedDeltaNetGateView(consumer, *input))
         continue;
+      // The Winograd conv reads its residual through pointer + offset, so a
+      // contiguous view (a packed concat slot) needs no copy. Matched by
+      // operand position: in conv(x) + x the input is the same value, and the
+      // input is read from the aligned pointer alone.
+      if (auto wg = dyn_cast<WinogradConvOp>(consumer);
+          wg && wg.getResidual() && input == &wg.getResidualMutable()[0] &&
+          isContiguousView(type))
+        continue;
       temporaries.push_back(materializeIdentityLayoutCopy(*input, consumer));
     }
 

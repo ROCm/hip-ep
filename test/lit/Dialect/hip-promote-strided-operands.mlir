@@ -442,6 +442,62 @@ func.func @concat_17_inputs_split(%ctx: !hip.context, %a0: memref<2x1xf32, strid
 }
 
 // ----------------------------------------------------------------------------
+// hip.winograd_conv reads its residual through pointer + offset, so a
+// residual that only carries an offset (a packed concat slot) is not promoted.
+// ----------------------------------------------------------------------------
+// CHECK-LABEL: func.func @winograd_contiguous_offset_residual_kept
+// CHECK-SAME:    (%[[CTX:[^:]*]]: !hip.context,
+// CHECK-SAME:     %[[X:[^:]*]]: memref<1x8x4x4xf16>,
+// CHECK-SAME:     %[[R:[^:]*]]: memref<1x8x4x4xf16, strided<[128, 16, 4, 1], offset: 128>>,
+// CHECK-NOT:     memref.alloc
+// CHECK-NOT:     memref.copy
+// CHECK:         hip.winograd_conv(%[[CTX]]) ins(%[[X]],
+// CHECK-SAME:      residual(%[[R]] :
+// CHECK-NOT:     memref.dealloc
+func.func @winograd_contiguous_offset_residual_kept(
+    %ctx: !hip.context,
+    %x: memref<1x8x4x4xf16>,
+    %r: memref<1x8x4x4xf16, strided<[128, 16, 4, 1], offset: 128>>,
+    %w: memref<8x8x3x3xf16>,
+    %b: memref<8xf16>,
+    %out: memref<1x8x4x4xf16>) {
+  hip.winograd_conv(%ctx)
+    ins(%x, %w, %b : memref<1x8x4x4xf16>, memref<8x8x3x3xf16>, memref<8xf16>)
+    residual(%r : memref<1x8x4x4xf16, strided<[128, 16, 4, 1], offset: 128>>)
+    outs(%out : memref<1x8x4x4xf16>)
+  return
+}
+
+// ----------------------------------------------------------------------------
+// conv(x) + x: the input and the residual are one value, a contiguous view
+// with an offset. The input is read from the aligned pointer alone, so it is
+// promoted; the residual operand keeps the view.
+// ----------------------------------------------------------------------------
+// CHECK-LABEL: func.func @winograd_input_is_residual_input_promoted
+// CHECK-SAME:    (%[[CTX:[^:]*]]: !hip.context,
+// CHECK-SAME:     %[[X:[^:]*]]: memref<1x8x4x4xf16, strided<[128, 16, 4, 1], offset: 128>>,
+// CHECK:         %[[TMP:.*]] = memref.alloc() : memref<1x8x4x4xf16>
+// CHECK:         memref.copy %[[X]], %[[TMP]]
+// CHECK-NOT:     memref.alloc
+// CHECK:         hip.winograd_conv(%[[CTX]]) ins(%[[TMP]],
+// CHECK-SAME:      residual(%[[X]] :
+// CHECK:         memref.dealloc %[[TMP]]
+// CHECK-NOT:     memref.dealloc
+func.func @winograd_input_is_residual_input_promoted(
+    %ctx: !hip.context,
+    %x: memref<1x8x4x4xf16, strided<[128, 16, 4, 1], offset: 128>>,
+    %w: memref<8x8x3x3xf16>,
+    %b: memref<8xf16>,
+    %out: memref<1x8x4x4xf16>) {
+  hip.winograd_conv(%ctx)
+    ins(%x, %w, %b : memref<1x8x4x4xf16, strided<[128, 16, 4, 1], offset: 128>>,
+                     memref<8x8x3x3xf16>, memref<8xf16>)
+    residual(%x : memref<1x8x4x4xf16, strided<[128, 16, 4, 1], offset: 128>>)
+    outs(%out : memref<1x8x4x4xf16>)
+  return
+}
+
+// ----------------------------------------------------------------------------
 // hip.gated_delta_net reads f16 decay and beta through offset pointers and one
 // token stride, so the halves of one f16 gate projection are read in place.
 // ----------------------------------------------------------------------------
