@@ -42,8 +42,8 @@ bool sameRuntimeShape(mlir::Value lhs, mlir::Value rhs);
 
 /// sameRuntimeShape for the two operands of one broadcasting elementwise op:
 /// a case in which two dynamic extents are distinct constants above 1 cannot
-/// broadcast and so needs no proof (a 0 extent is not an error at runtime). True when the op cannot
-/// broadcast at runtime.
+/// broadcast and so needs no proof (a 0 extent is not an error at runtime).
+/// True when the op cannot broadcast at runtime.
 bool cannotBroadcast(mlir::Value lhs, mlir::Value rhs);
 
 /// True when axis `lhsDim` of `lhs` and axis `rhsDim` of `rhs` trace to a

@@ -576,8 +576,8 @@ constexpr int kMaxCaseSplits = 4;
 // 0 extent is excluded: the runtime's elementwise op treats an empty operand
 // as an identity rather than reporting an error, so the case can run.
 bool incompatibleBroadcast(const Term *l, const Term *r) {
-  return l->kind == Term::Const && r->kind == Term::Const &&
-         l->constant > 1 && r->constant > 1 && l->constant != r->constant;
+  return l->kind == Term::Const && r->kind == Term::Const && l->constant > 1 &&
+         r->constant > 1 && l->constant != r->constant;
 }
 
 bool symbolicExtentsMatch(std::deque<Term> &arena, mlir::Value lhs,

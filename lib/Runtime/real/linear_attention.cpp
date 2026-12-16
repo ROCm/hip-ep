@@ -366,8 +366,8 @@ extern "C" int wrap_linear_attention_mixed(
   const int64_t beta_elems = beta_per_head ? Hkv : 1;
   const int64_t decay_elems = decay_per_key_dim ? Hkv * dk : Hkv;
   const int64_t state_elems = Hkv * dk * dv;
-  const int64_t capacity[] = {block * Hq * dk, block * Nk * dk, block * Hkv * dv,
-                              beta ? block * beta_elems : 0,
+  const int64_t capacity[] = {block * Hq * dk, block * Nk * dk,
+                              block * Hkv * dv, beta ? block * beta_elems : 0,
                               block * Hout * dv};
   size_t offsets[5];
   size_t needed = 0;
@@ -405,8 +405,8 @@ extern "C" int wrap_linear_attention_mixed(
   };
   for (int64_t b = 0; b < B; ++b) {
     const void *row_past = advance(past_state, b * state_elems, state_size);
-    void *row_present = const_cast<char *>(
-        advance(present_state, b * state_elems, state_size));
+    void *row_present =
+        const_cast<char *>(advance(present_state, b * state_elems, state_size));
     for (int64_t t0 = 0; t0 < seq_len; t0 += block) {
       const int64_t n = std::min(block, seq_len - t0);
       const int64_t tok = b * seq_len + t0;
@@ -428,8 +428,8 @@ extern "C" int wrap_linear_attention_mixed(
               row_present, Hq, Hkv, Nk, decay_per_key_dim, beta_per_head, scale,
               chunk_size, update_rule, /*B=*/1, n, dk, dv, state_type) != 0)
         return -1;
-      void *out_c = const_cast<char *>(
-          advance(output, tok * Hout * dv, io_size));
+      void *out_c =
+          const_cast<char *>(advance(output, tok * Hout * dv, io_size));
       if (wrap_cast(state, wide[4], out_c, counts[4], state_type, io_type) != 0)
         return -1;
     }
