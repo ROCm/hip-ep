@@ -100,7 +100,6 @@ func.def pure inline @hip_gfx1151_gate_in(%n: index, %k: index) -> (i1) {
 func.decl pure @hip_decoder_qualified_f16_prefill_tiles(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f16_deep_geometry(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f32_rectangle_ffn(%format: index) -> (i1)
-func.decl pure @hip_decoder_qualified_f32_rectangle_up(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f32_wide_qkv(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f32_wide_ffn(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f32_block_pair(%format: index) -> (i1)
@@ -354,11 +353,9 @@ func.def public pure inline @hip_matmul_f32_rectangle(%format: index, %n: index,
   %down = scalar.andi %n_hidden, %k_intermediate : i1
   %projection = scalar.ori %up, %down : i1
   %iq2_xxs_projection = scalar.andi %is_iq2_xxs, %projection : i1
-  // The up projection also benefits for the decoders that declare it. Keep
-  // other geometries on the existing square schedule.
-  %up_format = func.call pure @hip_decoder_qualified_f32_rectangle_up(%format) : (index) -> (i1)
-  %up_projection = scalar.andi %up_format, %up : i1
-  %selected = scalar.ori %iq2_xxs_projection, %up_projection : i1
+  // The up projection benefits for every decoder. Keep other geometries on
+  // the existing square schedule.
+  %selected = scalar.ori %iq2_xxs_projection, %up : i1
   func.return %selected : i1
 }
 
