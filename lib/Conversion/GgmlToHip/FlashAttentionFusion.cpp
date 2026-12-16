@@ -194,10 +194,121 @@ struct FuseFlashAttentionLayout final
   }
 };
 
+/// Unmasked self-attention - every query attends every key of its sequence,
+/// as a vision encoder's does - onto hip.mha_flash_prefill:
+///
+///   flash_attn_ext(permute(q), k, v, mask = none)
+///
+/// with q [B, S, N, D] f32 token-major, and k and v [B, N, S, D] f16
+/// head-major copies (GGML's cast of the permuted keys and values). The
+/// kernel reads the query in f16 and writes an f16 [B, S, N, D] result, which
+/// is the flash attention's own layout; both are cast. Nothing masked, nothing
+/// grouped (as many key heads as query heads), as many keys as queries, and a
+/// width of at most 128 (the widths the kernel was measured faster than the
+/// token-major path at); anything else is left to the token-major path.
+struct FuseMasklessSelfAttention final
+    : OpRewritePattern<ggml::FlashAttentionExtOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ggml::FlashAttentionExtOp op,
+                                PatternRewriter &rewriter) const override {
+    if (op.getMask() || op.getSinks() || !op.getScale().isFinite() ||
+        op.getScale().convertToDouble() <= 0.0 ||
+        op.getMaxBias().convertToDouble() != 0.0 ||
+        op.getLogitSoftcap().convertToDouble() != 0.0 ||
+        op.getPrecision() != ggml::ComputePrecision::F32)
+      return rewriter.notifyMatchFailure(
+          op, "requires unmasked f32 GGML flash attention without sinks");
+    auto queryPermute = op.getQuery().getDefiningOp<ggml::PermuteOp>();
+    constexpr int64_t kTokenMajorToHeadMajor[] = {0, 2, 1, 3};
+    if (!queryPermute || !queryPermute->hasOneUse() ||
+        !hasPermutation(queryPermute, kTokenMajorToHeadMajor) ||
+        !hasPermutationExtents(queryPermute, kTokenMajorToHeadMajor))
+      return rewriter.notifyMatchFailure(
+          op, "requires a single-use BSHD-to-BNSH query permutation");
+
+    Value query = queryPermute.getInput();
+    Value key = op.getKey();
+    Value value = op.getValue();
+    auto queryType = dyn_cast<RankedTensorType>(query.getType());
+    auto keyType = dyn_cast<RankedTensorType>(key.getType());
+    auto valueType = dyn_cast<RankedTensorType>(value.getType());
+    auto resultType = dyn_cast<RankedTensorType>(op.getResult().getType());
+    if (!queryType || !keyType || !valueType || !resultType ||
+        queryType.getRank() != 4 || keyType.getRank() != 4 ||
+        resultType.getRank() != 4 || keyType != valueType ||
+        !queryType.getElementType().isF32() ||
+        !resultType.getElementType().isF32() ||
+        !keyType.getElementType().isF16() || resultType != queryType)
+      return rewriter.notifyMatchFailure(
+          op, "requires f32 [B,S,N,D] query and result and f16 [B,N,S,D] keys "
+              "and values of one shape");
+    // The kernel reads the keys and values as dense head-major rows: GGML's
+    // cast makes them a new, dense tensor.
+    // (A copy into a destination of its own is dense; one into a view of
+    // another tensor need not be.)
+    for (Value headMajor : {key, value}) {
+      auto copy = headMajor.getDefiningOp<ggml::CpyOp>();
+      if (!(copy && copy.getImplicitDestination()) &&
+          !isKnownContiguous(headMajor))
+        return rewriter.notifyMatchFailure(
+            op, "requires dense head-major keys and values");
+    }
+    if (!isKnownContiguous(query))
+      return rewriter.notifyMatchFailure(op, "requires a dense query");
+    const int64_t heads = queryType.getDimSize(2);
+    const int64_t width = queryType.getDimSize(3);
+    if (ShapedType::isDynamic(heads) || ShapedType::isDynamic(width) ||
+        heads <= 0 || width <= 0 || width > 128 ||
+        keyType.getDimSize(1) != heads || keyType.getDimSize(3) != width ||
+        !haveEquivalentGgmlDimensionExtent(query, 0, key, 0) ||
+        !haveEquivalentGgmlDimensionExtent(query, 1, key, 2) ||
+        !haveEquivalentGgmlDimensionExtent(key, 0, value, 0) ||
+        !haveEquivalentGgmlDimensionExtent(key, 2, value, 2) ||
+        !haveEquivalentGgmlDimensionExtent(key, 3, value, 3))
+      return rewriter.notifyMatchFailure(
+          op, "requires self-attention of one key head a query head and a "
+              "width of at most 128");
+    for (int64_t dimension : llvm::seq<int64_t>(4))
+      if (!haveEquivalentGgmlDimensionExtent(query, dimension, op.getResult(),
+                                             dimension))
+        return rewriter.notifyMatchFailure(
+            op, "cannot prove the attention result has the query's shape");
+
+    FailureOr<Value> context = getHipContext(op, rewriter);
+    if (failed(context))
+      return failure();
+    const Location loc = op.getLoc();
+    Value halfQuery =
+        castTensor(rewriter, loc, *context, query, rewriter.getF16Type());
+    if (!halfQuery)
+      return failure();
+    auto halfType =
+        RankedTensorType::get(queryType.getShape(), rewriter.getF16Type());
+    Value init = createGgmlEmptyTensor(rewriter, loc, halfType, query);
+    if (!init)
+      return failure();
+    auto attention = MhaFlashPrefillOp::create(
+        rewriter, loc, TypeRange{halfType}, *context, halfQuery, key, value,
+        init, op.getScaleAttr());
+    Value widened =
+        castTensor(rewriter, loc, *context,
+                   attention.getResultTensors().front(), rewriter.getF32Type());
+    if (!widened)
+      return failure();
+    if (Operation *producer = widened.getDefiningOp())
+      copyGgmlResultProvenanceAttrs(op, producer);
+    rewriter.replaceOp(op, widened);
+    rewriter.eraseOp(queryPermute);
+    return success();
+  }
+};
+
 } // namespace
 
 void populateGgmlFusionPatterns(RewritePatternSet &patterns) {
-  patterns.add<FuseFlashAttentionLayout>(patterns.getContext());
+  patterns.add<FuseFlashAttentionLayout, FuseMasklessSelfAttention>(
+      patterns.getContext());
 }
 
 } // namespace hip

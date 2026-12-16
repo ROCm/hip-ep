@@ -848,6 +848,16 @@ void testSupportedOps() {
   check(supported(c.mulMat(a, b)), "a product by a packed weight");
   check(!supported(c.mulMat(b, a)), "no product of a packed activation");
   check(supported(c.add(b, b)), "a sum");
+  {
+    SplitDescBuilder d({}, {});
+    Tensor *q = c.tensor(kF32, {72, 4, 2});
+    Tensor *kv = c.tensor(kF16, {72, 4, 2});
+    Tensor *attention = c.flashAttn(q, kv, kv, nullptr, 0.1f);
+    d.addTensor(attention, {attention}, true);
+    check(hipep_backend::supports(d.desc()) &&
+              !hipep_backend::supports(d.desc(), /*wave64=*/true),
+          "unmasked attention, but not on a wave64 device");
+  }
   Tensor *h = c.tensor(kBF16, {256, 4});
   check(!supported(c.add(h, h)), "no bf16 sum (the runtime has none)");
   Tensor *dst = c.tensor(kF32, {256, 4});

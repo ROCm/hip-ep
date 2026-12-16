@@ -17,8 +17,9 @@ namespace hipep_backend {
 
 /// Whether the description's last tensor is an operation the library
 /// compiles. HIPEP_BACKEND_OPS (ggml op names, comma separated) narrows the
-/// set, for bisecting.
-bool supports(const hipep_backend_split_desc &node);
+/// set, for bisecting. On a wave64 device an unmasked FLASH_ATTN_EXT is
+/// refused: it lowers to hip.mha_flash_prefill, whose kernel is wave32 WMMA.
+bool supports(const hipep_backend_split_desc &node, bool wave64 = false);
 
 } // namespace hipep_backend
 

@@ -2885,6 +2885,70 @@ void BiasGeluOp::getEffects(
 }
 
 //===----------------------------------------------------------------------===//
+// MhaFlashPrefillOp: ins(query, key, value), outs(output)
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange MhaFlashPrefillOp::getDpsInitsMutable() {
+  return getOutputMutable();
+}
+
+void MhaFlashPrefillOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult MhaFlashPrefillOp::verify() {
+  SmallVector<Value> dataOperands{getQuery(), getKey(), getValue(),
+                                  getOutput()};
+  if (failed(verifyDpsComputeOp(*this, dataOperands, /*numInits=*/1)))
+    return failure();
+  auto shapeOf = [](Value value) -> std::optional<SmallVector<int64_t>> {
+    if (auto type = dyn_cast<ShapedType>(value.getType());
+        type && type.hasRank() && type.getRank() == 4 &&
+        type.getElementType().isF16())
+      return SmallVector<int64_t>(type.getShape());
+    return std::nullopt;
+  };
+  auto query = shapeOf(getQuery());
+  auto key = shapeOf(getKey());
+  auto value = shapeOf(getValue());
+  auto output = shapeOf(getOutput());
+  if (!query || !key || !value || !output)
+    return emitOpError("requires rank-4 f16 query, key, value and output");
+  // The kernel reads packed rows: a memref operand has the identity layout.
+  for (Value operand : dataOperands)
+    if (auto type = dyn_cast<MemRefType>(operand.getType());
+        type && !type.getLayout().isIdentity())
+      return emitOpError("requires packed (identity-layout) operands");
+  // Two extents agree unless both are known and differ (dynamic batches and
+  // token counts are checked at run time; heads and widths must be static).
+  auto agree = [](int64_t lhs, int64_t rhs) {
+    return ShapedType::isDynamic(lhs) || ShapedType::isDynamic(rhs) ||
+           lhs == rhs;
+  };
+  const int64_t heads = (*query)[2];
+  const int64_t width = (*query)[3];
+  if (ShapedType::isDynamic(heads) || ShapedType::isDynamic(width) ||
+      heads <= 0 || width <= 0 || width > 256)
+    return emitOpError("requires static query heads and a head width whose "
+                       "multiple of 16 is at most 256");
+  for (const SmallVector<int64_t> *headMajor : {&*key, &*value}) {
+    if (!agree((*headMajor)[0], (*query)[0]) || (*headMajor)[1] != heads ||
+        !agree((*headMajor)[2], (*query)[1]) || (*headMajor)[3] != width)
+      return emitOpError("requires [B, N, S, D] keys and values of the "
+                         "query's batch, heads, tokens and width");
+  }
+  if (!agree((*output)[0], (*query)[0]) || !agree((*output)[1], (*query)[1]) ||
+      (*output)[2] != heads || (*output)[3] != width)
+    return emitOpError("requires an output of the query's shape");
+  const float scale = getScale().convertToFloat();
+  if (!std::isfinite(scale) || scale <= 0.0f)
+    return emitOpError("requires a finite positive scale");
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // FastGeluOp: ins(input, [bias]), outs(output)
 //===----------------------------------------------------------------------===//
 
