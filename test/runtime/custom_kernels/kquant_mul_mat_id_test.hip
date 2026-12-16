@@ -7,11 +7,13 @@
 // experts' MUL_MAT_ID) against the host's Q8_1 dot products: each route by
 // its expert's matrix, their SwiGLU, and the routes' weighted sum, for every
 // format and SwiGLU format pair the entry points dispatch, also with the
-// experts' biases and SWIGLU_OAI (gpt-oss's). One token and one route (integer
-// Q8_1 sums), a few tokens, and a prompt's 130 (two output columns a lane
-// group, and the expert-sorted MMQ path, also with duplicate expert ids: one
-// expert taking more rows than there are tokens); an expert id out of range
-// sets the error flag and makes its route NaN, on either path.
+// experts' biases, SWIGLU_OAI (gpt-oss's) and the clamped form with no clamp.
+// One token and one route (integer Q8_1 sums), a few tokens, and a prompt's
+// 130 (two output columns a lane group, and the expert-sorted MMQ path, also
+// with duplicate expert ids: one expert taking more rows than there are
+// tokens), and the MMQ path's F32 epilogues (bias, GLU, weighted sum) on
+// their own; an expert id out of range sets the error flag and makes its
+// route NaN, on either path.
 
 #include "KQuantTestSupport.h"
 #include "HipTestSupport.h"
@@ -113,6 +115,30 @@ float biasOf(const std::vector<float> &bias, int32_t expert, int64_t column) {
   return bias.empty() ? 0.0f : bias[static_cast<size_t>(expert * kN + column)];
 }
 
+/// A routed GLU: hip.swiglu's attributes, and whether the gate and up
+/// projections carry their experts' biases.
+struct GluCase {
+  float alpha = 1.0f;
+  float beta = 0.0f;
+  float limit = 0.0f;
+  bool biases = false;
+};
+constexpr GluCase kPlainGlu{};
+constexpr GluCase kBiasedGlu{1.0f, 0.0f, 0.0f, true};
+/// gpt-oss's: biases and SWIGLU_OAI, at a limit the projections reach so both
+/// clamps take effect.
+constexpr GluCase kOaiGlu{1.702f, 1.0f, 0.5f, true};
+/// The clamped form with no clamp: alpha and beta still apply.
+constexpr GluCase kUnclampedGlu{1.702f, 1.0f, 0.0f, false};
+
+float referenceGlu(float gate, float up, const GluCase &glu) {
+  if (glu.limit > 0.0f) {
+    gate = std::fmin(gate, glu.limit);
+    up = std::fmin(std::fmax(up, -glu.limit), glu.limit);
+  }
+  return gate / (1.0f + std::exp(-glu.alpha * gate)) * (up + glu.beta);
+}
+
 /// A device copy of `host`, or a null pointer for an empty one.
 struct OptionalDevice {
   DeviceBuffer buffer;
@@ -196,10 +222,9 @@ bool mulMatId(hipStream_t stream, int format, int64_t tokens, int64_t routes,
   return true;
 }
 
-/// With `oai`, gpt-oss's: the projections' biases and SWIGLU_OAI.
 template <typename GateBlock, typename UpBlock>
 bool swiglu(hipStream_t stream, int gateFormat, int upFormat, int64_t tokens,
-            const char *name, bool oai = false) {
+            const char *name, const GluCase &glu = kPlainGlu) {
   const std::vector<GateBlock> gate =
       makeKQuantWeights<GateBlock>(kExperts * kN * kBlocksPerRow, 5);
   const std::vector<UpBlock> up =
@@ -211,14 +236,10 @@ bool swiglu(hipStream_t stream, int gateFormat, int upFormat, int64_t tokens,
   DeviceBuffer upDevice(up.size() * sizeof(UpBlock));
   DeviceBuffer idDevice(ids.size() * sizeof(int32_t));
   DeviceBuffer outputDevice(actual.size() * sizeof(float));
-  const std::vector<float> gateBias = makeBias(oai, 0.1f);
-  const std::vector<float> upBias = makeBias(oai, 1.3f);
+  const std::vector<float> gateBias = makeBias(glu.biases, 0.1f);
+  const std::vector<float> upBias = makeBias(glu.biases, 1.3f);
   OptionalDevice gateBiasDevice(gateBias);
   OptionalDevice upBiasDevice(upBias);
-  const float alpha = oai ? 1.702f : 1.0f;
-  const float beta = oai ? 1.0f : 0.0f;
-  // A limit the projections reach, so both clamps take effect.
-  const float limit = oai ? 0.5f : 0.0f;
   ErrorFlag flag;
   if (activations.host.empty() || !upload(gateDevice, gate) ||
       !upload(upDevice, up) || !upload(idDevice, ids) || !outputDevice.get() ||
@@ -230,7 +251,7 @@ bool swiglu(hipStream_t stream, int gateFormat, int upFormat, int64_t tokens,
           static_cast<float *>(outputDevice.get()), tokens, 1, kSelected,
           kExperts, kN, kK, gateFormat, upFormat,
           gateBiasDevice.pointer(gateBias), upBiasDevice.pointer(upBias),
-          alpha, beta, limit, flag.device.get()) != 0 ||
+          glu.alpha, glu.beta, glu.limit, flag.device.get()) != 0 ||
       !checkHip(hipStreamSynchronize(stream), "mul_mat_id_swiglu") ||
       !download(actual, outputDevice) || flag.read() != 0) {
     std::fprintf(stderr, "%s: %s did not run\n", kTestName, name);
@@ -242,15 +263,12 @@ bool swiglu(hipStream_t stream, int gateFormat, int upFormat, int64_t tokens,
       for (int64_t n = 0; n < kN; ++n) {
         const Q8_1Block *row = activations.host.data() + t * kGroupsPerRow;
         const int32_t expert = ids[t * kSelected + s];
-        float g = routeDot(gate, expert, n, row, integerSum) +
-                  biasOf(gateBias, expert, n);
-        float u = routeDot(up, expert, n, row, integerSum) +
-                  biasOf(upBias, expert, n);
-        if (oai) {
-          g = std::fmin(g, limit);
-          u = std::fmin(std::fmax(u, -limit), limit);
-        }
-        const float expected = g / (1.0f + std::exp(-alpha * g)) * (u + beta);
+        const float expected =
+            referenceGlu(routeDot(gate, expert, n, row, integerSum) +
+                             biasOf(gateBias, expert, n),
+                         routeDot(up, expert, n, row, integerSum) +
+                             biasOf(upBias, expert, n),
+                         glu);
         const float got = actual[(t * kSelected + s) * kN + n];
         if (!close(got, expected)) {
           std::fprintf(stderr, "%s: %s [%lld,%lld,%lld] = %g, expected %g\n",
@@ -462,6 +480,185 @@ bool mmqTooLarge() {
   return true;
 }
 
+// The routed MMQ path's epilogues (hip_kquant_moe_*_f32), which the wrappers
+// run after the expert-sorted products on F32 rows [T * S, N] in route order:
+// tested on their own, so they run whatever MMQ this device takes.
+
+/// F32 rows [rows, N] as a routed product leaves them.
+std::vector<float> makeRows(int64_t rows, float phase) {
+  std::vector<float> values(static_cast<size_t>(rows * kN));
+  for (size_t i = 0; i < values.size(); ++i)
+    values[i] = 1.2f * std::sin(static_cast<float>(i) * 0.13f + phase);
+  return values;
+}
+
+/// With `outOfRange`, route 1 of token 0 chose an expert the model does not
+/// have.
+std::vector<int32_t> epilogueIds(int64_t tokens, bool outOfRange) {
+  std::vector<int32_t> ids = makeExpertIds(tokens);
+  if (outOfRange)
+    ids[1] = static_cast<int32_t>(kExperts);
+  return ids;
+}
+
+bool validExpert(int32_t expert) { return expert >= 0 && expert < kExperts; }
+
+/// The flag set exactly when an id was out of range, and `actual` close to
+/// `expected`, NaN where it is.
+bool epilogueMatches(ErrorFlag &flag, bool outOfRange,
+                     const std::vector<float> &actual,
+                     const std::vector<float> &expected, const char *name) {
+  if ((flag.read() != 0) != outOfRange) {
+    std::fprintf(stderr, "%s: %s: error flag %d\n", kTestName, name,
+                 flag.read());
+    return false;
+  }
+  for (size_t i = 0; i < actual.size(); ++i) {
+    if (std::isnan(expected[i]) ? std::isnan(actual[i])
+                                : close(actual[i], expected[i]))
+      continue;
+    std::fprintf(stderr, "%s: %s output %zu = %g, expected %g\n", kTestName,
+                 name, i, actual[i], expected[i]);
+    return false;
+  }
+  return true;
+}
+
+/// A routed product's bias (hip_kquant_moe_bias_f32): each row plus its
+/// expert's bias row.
+bool moeBias(hipStream_t stream, int64_t tokens, const char *name,
+             bool outOfRange = false) {
+  const int64_t rows = tokens * kSelected;
+  const std::vector<int32_t> ids = epilogueIds(tokens, outOfRange);
+  const std::vector<float> products = makeRows(rows, 0.4f);
+  const std::vector<float> bias = makeBias(true, 0.9f);
+  std::vector<float> actual(products.size());
+  DeviceBuffer outputDevice(actual.size() * sizeof(float));
+  DeviceBuffer idDevice(ids.size() * sizeof(int32_t));
+  OptionalDevice biasDevice(bias);
+  ErrorFlag flag;
+  if (!upload(outputDevice, products) || !upload(idDevice, ids) ||
+      !biasDevice.ok || !flag.clear())
+    return false;
+  if (hip_kquant_moe_bias_f32(stream, static_cast<float *>(outputDevice.get()),
+                              static_cast<const int32_t *>(idDevice.get()),
+                              biasDevice.pointer(bias), rows, kN, kExperts,
+                              flag.device.get()) != 0 ||
+      !checkHip(hipStreamSynchronize(stream), "moe bias") ||
+      !download(actual, outputDevice)) {
+    std::fprintf(stderr, "%s: %s did not run\n", kTestName, name);
+    return false;
+  }
+  std::vector<float> expected(actual.size());
+  for (int64_t row = 0; row < rows; ++row)
+    for (int64_t n = 0; n < kN; ++n) {
+      const int32_t expert = ids[row];
+      expected[row * kN + n] =
+          validExpert(expert) ? products[row * kN + n] + biasOf(bias, expert, n)
+                              : std::numeric_limits<float>::quiet_NaN();
+    }
+  return epilogueMatches(flag, outOfRange, actual, expected, name);
+}
+
+/// The routed gate and up products' GLU (hip_kquant_moe_glu_f32), written
+/// over the up rows as the wrapper calls it.
+bool moeGlu(hipStream_t stream, int64_t tokens, const GluCase &glu,
+            const char *name, bool outOfRange = false) {
+  const int64_t rows = tokens * kSelected;
+  const std::vector<int32_t> ids = epilogueIds(tokens, outOfRange);
+  const std::vector<float> gate = makeRows(rows, 0.2f);
+  const std::vector<float> up = makeRows(rows, 1.7f);
+  const std::vector<float> gateBias = makeBias(glu.biases, 0.1f);
+  const std::vector<float> upBias = makeBias(glu.biases, 1.3f);
+  std::vector<float> actual(up.size());
+  DeviceBuffer gateDevice(gate.size() * sizeof(float));
+  DeviceBuffer upDevice(up.size() * sizeof(float));
+  DeviceBuffer idDevice(ids.size() * sizeof(int32_t));
+  OptionalDevice gateBiasDevice(gateBias);
+  OptionalDevice upBiasDevice(upBias);
+  ErrorFlag flag;
+  if (!upload(gateDevice, gate) || !upload(upDevice, up) ||
+      !upload(idDevice, ids) || !gateBiasDevice.ok || !upBiasDevice.ok ||
+      !flag.clear())
+    return false;
+  if (hip_kquant_moe_glu_f32(
+          stream, static_cast<const float *>(gateDevice.get()),
+          static_cast<const float *>(upDevice.get()),
+          static_cast<float *>(upDevice.get()),
+          static_cast<const int32_t *>(idDevice.get()),
+          gateBiasDevice.pointer(gateBias), upBiasDevice.pointer(upBias), rows,
+          kN, kExperts, glu.alpha, glu.beta, glu.limit,
+          flag.device.get()) != 0 ||
+      !checkHip(hipStreamSynchronize(stream), "moe glu") ||
+      !download(actual, upDevice)) {
+    std::fprintf(stderr, "%s: %s did not run\n", kTestName, name);
+    return false;
+  }
+  std::vector<float> expected(actual.size());
+  for (int64_t row = 0; row < rows; ++row)
+    for (int64_t n = 0; n < kN; ++n) {
+      const int32_t expert = ids[row];
+      const size_t i = static_cast<size_t>(row * kN + n);
+      expected[i] = validExpert(expert)
+                        ? referenceGlu(gate[i] + biasOf(gateBias, expert, n),
+                                       up[i] + biasOf(upBias, expert, n), glu)
+                        : std::numeric_limits<float>::quiet_NaN();
+    }
+  return epilogueMatches(flag, outOfRange, actual, expected, name);
+}
+
+/// The routed down products' combination (hip_kquant_moe_weighted_sum_f32):
+/// each token's routes, plus their experts' bias rows when there are, times
+/// their weights, added in route order.
+bool moeWeightedSum(hipStream_t stream, int64_t tokens, bool withBias,
+                    const char *name, bool outOfRange = false) {
+  const std::vector<int32_t> ids = epilogueIds(tokens, outOfRange);
+  const std::vector<float> projected = makeRows(tokens * kSelected, 0.6f);
+  std::vector<float> routeWeights(ids.size());
+  for (size_t i = 0; i < routeWeights.size(); ++i)
+    routeWeights[i] = 0.1f + 0.05f * static_cast<float>(i % 7);
+  const std::vector<float> bias = makeBias(withBias, 2.1f);
+  std::vector<float> actual(static_cast<size_t>(tokens * kN));
+  DeviceBuffer projectedDevice(projected.size() * sizeof(float));
+  DeviceBuffer idDevice(ids.size() * sizeof(int32_t));
+  DeviceBuffer routeWeightDevice(routeWeights.size() * sizeof(float));
+  DeviceBuffer outputDevice(actual.size() * sizeof(float));
+  OptionalDevice biasDevice(bias);
+  ErrorFlag flag;
+  if (!upload(projectedDevice, projected) || !upload(idDevice, ids) ||
+      !upload(routeWeightDevice, routeWeights) || !outputDevice.get() ||
+      !biasDevice.ok || !flag.clear())
+    return false;
+  if (hip_kquant_moe_weighted_sum_f32(
+          stream, static_cast<const float *>(projectedDevice.get()),
+          static_cast<const int32_t *>(idDevice.get()),
+          static_cast<const float *>(routeWeightDevice.get()),
+          biasDevice.pointer(bias), static_cast<float *>(outputDevice.get()),
+          tokens, kSelected, kN, kExperts, flag.device.get()) != 0 ||
+      !checkHip(hipStreamSynchronize(stream), "moe weighted sum") ||
+      !download(actual, outputDevice)) {
+    std::fprintf(stderr, "%s: %s did not run\n", kTestName, name);
+    return false;
+  }
+  std::vector<float> expected(actual.size());
+  for (int64_t t = 0; t < tokens; ++t)
+    for (int64_t n = 0; n < kN; ++n) {
+      float sum = 0.0f;
+      for (int64_t s = 0; s < kSelected; ++s) {
+        const int64_t row = t * kSelected + s;
+        const int32_t expert = ids[row];
+        if (!validExpert(expert)) {
+          sum = std::numeric_limits<float>::quiet_NaN();
+          break;
+        }
+        sum += (projected[row * kN + n] + biasOf(bias, expert, n)) *
+               routeWeights[row];
+      }
+      expected[t * kN + n] = sum;
+    }
+  return epilogueMatches(flag, outOfRange, actual, expected, name);
+}
+
 /// An expert id the model does not have: the flag set, NaN written.
 bool outOfRange(hipStream_t stream) {
   const std::vector<Q4KBlock> weights =
@@ -555,8 +752,10 @@ int main() {
                                  "Q4_K with a bias", /*withBias=*/true);
     passed &= swiglu<Q4KBlock, Q4KBlock>(stream, HIP_KQUANT_FORMAT_Q4_K,
                                          HIP_KQUANT_FORMAT_Q4_K, tokens,
-                                         "SwiGLU OAI with biases",
-                                         /*oai=*/true);
+                                         "SwiGLU OAI with biases", kOaiGlu);
+    passed &= swiglu<Q4KBlock, Q4KBlock>(
+        stream, HIP_KQUANT_FORMAT_Q4_K, HIP_KQUANT_FORMAT_Q4_K, tokens,
+        "clamped-form GLU, no clamp", kUnclampedGlu);
     passed &= weightedSum<Q4KBlock>(stream, HIP_KQUANT_FORMAT_Q4_K, tokens,
                                     kSelected, "weighted sum with a bias",
                                     /*withBias=*/true);
@@ -586,6 +785,26 @@ int main() {
                                   kSelected, "MMQ Q5_K, ids out of range",
                                   MmqIds::OutOfRange);
   passed &= mmqTooLarge();
+  for (int64_t tokens : {int64_t{1}, int64_t{130}}) {
+    passed &= moeBias(stream, tokens, "MMQ bias epilogue");
+    passed &=
+        moeGlu(stream, tokens, kBiasedGlu, "MMQ SwiGLU epilogue with biases");
+    passed &=
+        moeGlu(stream, tokens, kOaiGlu, "MMQ SWIGLU_OAI epilogue with biases");
+    passed &= moeGlu(stream, tokens, kUnclampedGlu,
+                     "MMQ clamped-form GLU epilogue, no clamp");
+    passed &= moeWeightedSum(stream, tokens, /*withBias=*/false,
+                             "MMQ weighted-sum epilogue");
+    passed &= moeWeightedSum(stream, tokens, /*withBias=*/true,
+                             "MMQ weighted-sum epilogue with a bias");
+  }
+  passed &= moeBias(stream, 5, "MMQ bias epilogue, id out of range",
+                    /*outOfRange=*/true);
+  passed &= moeGlu(stream, 5, kOaiGlu, "MMQ GLU epilogue, id out of range",
+                   /*outOfRange=*/true);
+  passed &= moeWeightedSum(stream, 5, /*withBias=*/true,
+                           "MMQ weighted-sum epilogue, id out of range",
+                           /*outOfRange=*/true);
   passed &= outOfRange(stream);
   (void)hipStreamDestroy(stream);
   std::printf("%s: %s\n", kTestName, passed ? "passed" : "FAILED");

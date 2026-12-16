@@ -5261,9 +5261,9 @@ HIP_KERNEL_API int hip_kquant_mul_mat_id_q8_1(
     void *device_error_flag);
 
 /* The GLU of each route's gate and up projections, each with its expert's
- * bias row [E, N] when not null: SiLU(gate) * up, or with a positive `limit`
- * GGML's SWIGLU_OAI as hip_swiglu_clamped computes it (alpha, beta, limit).
- * Output [T, S, N]. */
+ * bias row [E, N] when not null: SiLU(gate) * up at alpha 1, beta 0 and
+ * limit 0, otherwise hip.swiglu's clamped form (limit 0: no clamp; with a
+ * positive limit, GGML's SWIGLU_OAI). Output [T, S, N]. */
 HIP_KERNEL_API int hip_kquant_mul_mat_id_swiglu_q8_1(
     void *stream, const void *quantized_activations, const void *gate_weights,
     const void *up_weights, const int32_t *expert_ids, float *output,

@@ -717,7 +717,8 @@ int wrap_kquant_mul_mat_id_swiglu_q8_1(
             token_count, selected_experts, expert_count, N, K, upFormat);
       if (status != 0)
         return status;
-      if (!gate_bias && !up_bias && limit <= 0.0f)
+      if (!gate_bias && !up_bias && alpha == 1.0f && beta == 0.0f &&
+          limit == 0.0f)
         return hip_swiglu(stream, scratch, output, output, outputFloats,
                           HIP_DTYPE_FLOAT32);
       return hip_kquant_moe_glu_f32(stream, scratch, output, output, expert_ids,

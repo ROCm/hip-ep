@@ -2337,8 +2337,8 @@ int wrap_kquant_mul_mat_id_q8_1(RuntimeState *state,
                                 const void *bias);
 
 // The GLU of each route's gate and up projections, [T, S, N], each with its
-// expert's bias row when not null: SiLU(gate) * up, or with a positive limit
-// hip.swiglu's clamped form (alpha, beta, limit).
+// expert's bias row when not null: SiLU(gate) * up at alpha 1, beta 0 and
+// limit 0, otherwise hip.swiglu's clamped form (limit 0: no clamp).
 int wrap_kquant_mul_mat_id_swiglu_q8_1(
     RuntimeState *state, const void *quantized_activations,
     const void *gate_weights, const void *up_weights, const int32_t *expert_ids,
