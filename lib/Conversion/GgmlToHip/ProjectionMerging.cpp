@@ -70,19 +70,29 @@ struct MergeProjections final : OpRewritePattern<KQuantMatmulQ8_1Op> {
     llvm::sort(parts, [](KQuantMatmulQ8_1Op a, KQuantMatmulQ8_1Op b) {
       return a->isBeforeInBlock(b);
     });
-    // Mixed formats only when all of them are mixable parts of one product;
-    // otherwise those of `first`'s format. `first` must be the first.
-    const bool mixed = parts.size() <= HIP_KQUANT_MAX_PARTS &&
-                       llvm::all_of(parts, [](KQuantMatmulQ8_1Op part) {
-                         return mixable(part.getFormat());
-                       });
+    // Mixed formats only when all of the products are mixable, fit one
+    // product of parts and have their weights available at the first of
+    // them: anything less could leave more launches than merging by format.
+    // Otherwise those of `first`'s format; `first` must be the first.
+    DominanceInfo dominance(first->getParentOp());
+    const bool mixed =
+        parts.size() <= HIP_KQUANT_MAX_PARTS &&
+        llvm::any_of(parts,
+                     [&](KQuantMatmulQ8_1Op part) {
+                       return part.getFormat() != parts.front().getFormat();
+                     }) &&
+        llvm::all_of(parts, [&](KQuantMatmulQ8_1Op part) {
+          return mixable(part.getFormat()) &&
+                 (part == parts.front() ||
+                  isAvailableAt(part.getPackedWeights(), parts.front(),
+                                dominance));
+        });
     if (!mixed)
       llvm::erase_if(parts, [&](KQuantMatmulQ8_1Op part) {
         return part.getFormat() != first.getFormat();
       });
     if (parts.size() < 2 || parts.front() != first)
       return rewriter.notifyMatchFailure(first, "not the first of several");
-    DominanceInfo dominance(first->getParentOp());
     SmallVector<KQuantMatmulQ8_1Op> merged{first};
     for (KQuantMatmulQ8_1Op part : llvm::drop_begin(parts)) {
       if (merged.size() == HIP_KQUANT_MAX_PARTS)

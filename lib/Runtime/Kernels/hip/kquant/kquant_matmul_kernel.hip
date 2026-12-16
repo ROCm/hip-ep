@@ -1277,10 +1277,9 @@ int launchMmvqColumnsSwiGlu(void *stream, const Q8_1Block *activation,
   // At three rows the widest FFN measured (N = 27648) stayed 1.4% slower in a
   // 7-run interleaved rerun (gfx1151), so three rows need N <= 16384.
   // The column kernels index activation blocks with int (K / 32 of them).
-  if (M < 3 || M > 8 || (M == 3 && N > 16384) ||
+  if (!kquantPartsFuseAvailable() || M < 3 || M > 8 || (M == 3 && N > 16384) ||
       K / kQ8BlockElements > std::numeric_limits<int>::max() ||
-      batchCount > 65535 || N > std::numeric_limits<unsigned>::max() ||
-      !kquantPartsFuseAvailable())
+      batchCount > 65535 || N > std::numeric_limits<unsigned>::max())
     return kNotTaken;
   const dim3 grid(static_cast<unsigned>(N), static_cast<unsigned>(batchCount));
   const auto *gate = static_cast<const Q4KBlock *>(gateWeights);
@@ -2725,20 +2724,9 @@ extern "C" int hip_kquant_matmul_q8_1_parts(
                          "invalid arguments\n");
     return -1;
   }
-  MmvqParts table{};
-  table.count = parts;
   bool uniform = true;
   bool kQuants = true;
   for (int p = 0; p < parts; ++p) {
-    const int64_t blockElements = formatBlockElements(formatIds[p]);
-    if (!packedWeights[p] || !outputs[p] || Ns[p] <= 0 ||
-        blockElements <= 0 || K % blockElements != 0 ||
-        !alignedForFormat(packedWeights[p], formatIds[p]))
-      return -1;
-    table.weights[p] = packedWeights[p];
-    table.outputs[p] = outputs[p];
-    table.first[p + 1] = table.first[p] + Ns[p];
-    table.formats[p] = formatIds[p];
     uniform = uniform && formatIds[p] == formatIds[0];
     kQuants = kQuants && (formatIds[p] == HIP_KQUANT_FORMAT_Q4_K ||
                           formatIds[p] == HIP_KQUANT_FORMAT_Q5_K ||
@@ -2748,6 +2736,27 @@ extern "C" int hip_kquant_matmul_q8_1_parts(
   // caller runs each format's parts on its own.
   if (!uniform && (!kQuants || !kquantPartsFuseAvailable()))
     return kNotTaken;
+  MmvqParts table{};
+  table.count = parts;
+  for (int p = 0; p < parts; ++p) {
+    const int64_t blockElements = formatBlockElements(formatIds[p]);
+    if (!packedWeights[p] || !outputs[p] || Ns[p] <= 0 ||
+        blockElements <= 0 || K % blockElements != 0 ||
+        !alignedForFormat(packedWeights[p], formatIds[p]))
+      return -1;
+    // The tasks (output columns) and the grid stay in range.
+    if (Ns[p] > std::numeric_limits<unsigned>::max() - table.first[p]) {
+      if (!uniform)
+        return kNotTaken;
+      std::fprintf(stderr, "[custom_kernels] hip_kquant_matmul_q8_1_parts: "
+                           "too many output columns\n");
+      return -1;
+    }
+    table.weights[p] = packedWeights[p];
+    table.outputs[p] = outputs[p];
+    table.first[p + 1] = table.first[p] + Ns[p];
+    table.formats[p] = formatIds[p];
+  }
   DeviceLaunchInfo deviceInfo{};
   if (!getDeviceLaunchInfo(deviceInfo))
     return -1;
@@ -2798,8 +2807,10 @@ extern "C" int hip_kquant_matmul_q8_1_parts_columns(
     const int64_t *Ns, int parts, int64_t M, int64_t K, int64_t batchCount,
     const int *formatIds) {
   constexpr int kNotTaken = -2;
-  if (!stream || !quantizedActivation || !packedWeights || !outputs || !Ns ||
-      !formatIds || parts < 1 || parts > kMaxMmvqParts || M < 2 || M > 8 ||
+  // One part saves no launch.
+  if (!kquantPartsFuseAvailable() || !stream || !quantizedActivation ||
+      !packedWeights || !outputs || !Ns || !formatIds || parts < 2 ||
+      parts > kMaxMmvqParts || M < 2 || M > 8 ||
       batchCount < 1 || batchCount > 65535 || K <= 0 ||
       K % kBlockElements != 0 ||
       K / kQ8BlockElements > std::numeric_limits<int>::max() ||
@@ -2826,8 +2837,6 @@ extern "C" int hip_kquant_matmul_q8_1_parts_columns(
     table.formats[p] = format;
     uniformQ4K = uniformQ4K && format == HIP_KQUANT_FORMAT_Q4_K;
   }
-  if (!kquantPartsFuseAvailable())
-    return kNotTaken;
   const dim3 grid(static_cast<unsigned>(table.first[parts]),
                   static_cast<unsigned>(batchCount));
   auto *s = static_cast<hipStream_t>(stream);

@@ -329,6 +329,14 @@ int main() {
     q4FiveToSevenRows &= runCase<Q4KBlock, Q4KBlock>(
         stream, m, 97, m == 6 ? 2 : 1, HIP_KQUANT_FORMAT_Q4_K,
         HIP_KQUANT_FORMAT_Q4_K, "Q4/Q4 five to seven rows");
+  // Three rows either side of the N = 16384 cut-off (fused at or below it).
+  const bool q4ThreeRowsCutoff =
+      runCase<Q4KBlock, Q4KBlock>(stream, 3, 16384, 1, HIP_KQUANT_FORMAT_Q4_K,
+                                  HIP_KQUANT_FORMAT_Q4_K,
+                                  "Q4/Q4 three rows N=16384") &&
+      runCase<Q4KBlock, Q4KBlock>(stream, 3, 16385, 1, HIP_KQUANT_FORMAT_Q4_K,
+                                  HIP_KQUANT_FORMAT_Q4_K,
+                                  "Q4/Q4 three rows N=16385");
   const bool gegluFourRows = runCase<Q4KBlock, Q4KBlock>(
       stream, 4, 67, 1, HIP_KQUANT_FORMAT_Q4_K, HIP_KQUANT_FORMAT_Q4_K,
       "Q4/Q4 GEGLU four rows", HIP_KQUANT_GLU_GELU_TANH);
@@ -338,7 +346,7 @@ int main() {
                  q4Prefill && mixedBatchedPrefill && q6Prefill &&
                  gegluDecode && gegluPrefill && q4TwoRows && q4ThreeRows &&
                  q4FourRowsBatched && q4EightRows && q4FiveToSevenRows &&
-                 gegluFourRows && destroyed
+                 gegluFourRows && q4ThreeRowsCutoff && destroyed
              ? 0
              : 1;
 }

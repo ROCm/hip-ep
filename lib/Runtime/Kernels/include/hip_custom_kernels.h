@@ -4923,16 +4923,17 @@ HIP_KERNEL_API int hip_skip_rms_norm_q8_1(void *stream, const float *lhs,
  * packed_weights[p] into outputs[p]) in one launch: a layer's projections of
  * the same input (Q, K and V; a Mamba-2 in_proj's parts). One row only.
  * Parts of one format always run; mixed Q4_K / Q5_K / Q6_K parts only on
- * gfx1151 (the device measured) unless HIPEP_KQUANT_PARTS_FUSE=0, and
- * otherwise return -2 with nothing launched, for the caller to run each
+ * gfx1151 (the device measured) unless HIPEP_KQUANT_PARTS_FUSE=0 (read
+ * once per process), and otherwise return -2 with nothing launched, for the caller to run each
  * format's parts on its own. */
 HIP_KERNEL_API int hip_kquant_matmul_q8_1_parts(
     void *stream, const void *quantized_activation,
     const void *const *packed_weights, float *const *outputs,
     const int64_t *Ns, int parts, int64_t K, const int *format_ids);
 
-/* hip_kquant_matmul_q8_1_parts for M = 2..8 rows (per batch) of Q4_K, Q5_K
- * or Q6_K parts: their multi-row MMVQ products in one launch, bit-identical
+/* hip_kquant_matmul_q8_1_parts for M = 2..8 rows (per batch) of two to four
+ * Q4_K, Q5_K or Q6_K parts: their multi-row MMVQ products in one launch,
+ * bit-identical
  * to a hip_kquant_matmul_q8_1 per part. The outputs must not overlap each
  * other, the activation or any of the packed weights (all are read and
  * written by one grid). Returns -2 (nothing launched) when the shape does
@@ -4964,9 +4965,10 @@ HIP_KERNEL_API int hip_kquant_matmul_q8_1(void *stream,
 
 /* act(activation * gate^T) * (activation * up^T), act a hip_kquant_glu_t
  * (SiLU or GELU's tanh approximation). Several rows need `output_scratch` of
- * M * N floats for the gate projection. On gfx1151, three to eight rows of a
- * Q4_K gate and up with SiLU run as one launch that does not use the scratch
- * (HIPEP_KQUANT_PARTS_FUSE=0 keeps the separate products). */
+ * M * N * batch_count floats for the gate projection. On gfx1151, four to
+ * eight rows of a Q4_K gate and up with SiLU (three rows for N <= 16384) run
+ * as one launch that does not use the scratch (HIPEP_KQUANT_PARTS_FUSE=0,
+ * read once per process, keeps the separate products). */
 HIP_KERNEL_API int hip_kquant_swiglu_q8_1(
     void *stream, const void *quantized_activation, const void *gate_weights,
     const void *up_weights, float *output, int64_t M, int64_t N, int64_t K,

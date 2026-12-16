@@ -7,11 +7,12 @@
 // hip_kquant_matmul_q8_1 per part, bitwise, with guards after every output:
 //  - hip_kquant_matmul_q8_1_parts, one row, parts of mixed K-quant formats;
 //  - hip_kquant_matmul_q8_1_parts_columns, every row count 2..8, two to four
-//    parts, uniform and mixed Q4_K / Q5_K / Q6_K, unequal widths, one and two
-//    batches.
+//    parts, uniform and mixed Q4_K / Q5_K / Q6_K, unequal widths, K of 256,
+//    2048 and 2304 (an odd number of blocks), one and two batches.
 // With HIPEP_KQUANT_PARTS_FUSE=0 (a second registration) both must return -2
-// and write nothing. Calls the columns launch must refuse: M = 1 and 9, a K
-// that is not a whole number of blocks, a missing output, a Q8_0 part.
+// and write nothing (one row of one format still runs). Calls the columns
+// launch must refuse, writing nothing: M = 1 and 9, a K that is not a whole
+// number of blocks, a missing output, a Q8_0 part, one part.
 
 #include "HipTestSupport.h"
 #include "KQuantTestSupport.h"
@@ -57,16 +58,19 @@ template <> int formatOf<Q6KBlock>() { return HIP_KQUANT_FORMAT_Q6_K; }
 struct Part {
   std::vector<uint8_t> bytes;
   int64_t n = 0;
+  int64_t k = 0;
   int format = 0;
 };
 
-template <typename Block> Part makePart(int64_t n, uint32_t seed) {
-  const int64_t blocks = n * (kK / hip::kquant::kKQuantBlockElements);
+template <typename Block>
+Part makePart(int64_t n, uint32_t seed, int64_t k = kK) {
+  const int64_t blocks = n * (k / hip::kquant::kKQuantBlockElements);
   const std::vector<Block> weights = makeKQuantWeights<Block>(blocks, seed);
   Part part;
   part.bytes.resize(weights.size() * sizeof(Block));
   std::memcpy(part.bytes.data(), weights.data(), part.bytes.size());
   part.n = n;
+  part.k = k;
   part.format = formatOf<Block>();
   return part;
 }
@@ -77,7 +81,8 @@ template <typename Block> Part makePart(int64_t n, uint32_t seed) {
 bool runCase(hipStream_t stream, const std::vector<Part> &parts, int64_t M,
              int64_t batchCount, const char *name) {
   const int count = static_cast<int>(parts.size());
-  const size_t activationElements = static_cast<size_t>(batchCount * M * kK);
+  const int64_t K = parts[0].k;
+  const size_t activationElements = static_cast<size_t>(batchCount * M * K);
   const size_t q8Bytes =
       activationElements / HIP_Q8_1_BLOCK_ELEMENTS * HIP_Q8_1_BLOCK_SIZE;
   std::vector<float> activation(activationElements);
@@ -121,12 +126,12 @@ bool runCase(hipStream_t stream, const std::vector<Part> &parts, int64_t M,
   }
   if (hip_quantize_q8_1(stream,
                         static_cast<const float *>(activationDevice.get()),
-                        q8Device.get(), M, kK, batchCount) != 0)
+                        q8Device.get(), M, K, batchCount) != 0)
     return false;
   for (int i = 0; i < count; ++i)
     if (hip_kquant_matmul_q8_1(stream, q8Device.get(), weightDevice[i]->get(),
                                static_cast<float *>(expectedDevice[i]->get()),
-                               M, parts[i].n, kK, batchCount,
+                               M, parts[i].n, K, batchCount,
                                parts[i].format) != 0) {
       std::fprintf(stderr, "%s: %s separate product %d failed\n", kTestName,
                    name, i);
@@ -147,9 +152,9 @@ bool runCase(hipStream_t stream, const std::vector<Part> &parts, int64_t M,
   const bool oneRow = M == 1 && batchCount == 1;
   const int status =
       oneRow ? hip_kquant_matmul_q8_1_parts(stream, q8Device.get(), weights,
-                                            outputs, ns, count, kK, formats)
+                                            outputs, ns, count, K, formats)
              : hip_kquant_matmul_q8_1_parts_columns(
-                   stream, q8Device.get(), weights, outputs, ns, count, M, kK,
+                   stream, q8Device.get(), weights, outputs, ns, count, M, K,
                    batchCount, formats);
   // One row of one format always runs, as before the fused launches.
   const int wantStatus = fuseEnabled() || (oneRow && uniform) ? 0 : -2;
@@ -196,47 +201,82 @@ bool runCase(hipStream_t stream, const std::vector<Part> &parts, int64_t M,
   return true;
 }
 
-/// Calls the columns launch must refuse with -2 and no launch.
+/// Calls the columns launch must refuse with -2 and no launch: each case is
+/// invalid in one respect only, and the guarded outputs must stay untouched.
 bool runRefusals(hipStream_t stream, const std::vector<Part> &parts) {
-  DeviceBuffer q8Device(static_cast<size_t>(9 * kK / HIP_Q8_1_BLOCK_ELEMENTS *
-                                            HIP_Q8_1_BLOCK_SIZE));
-  DeviceBuffer w[3] = {DeviceBuffer(parts[0].bytes.size()),
-                       DeviceBuffer(parts[1].bytes.size()),
-                       DeviceBuffer(parts[2].bytes.size())};
-  DeviceBuffer out(static_cast<size_t>(9 * 512 * 4));
-  const void *weights[3] = {w[0].get(), w[1].get(), w[2].get()};
-  float *outputs[3] = {static_cast<float *>(out.get()),
-                       static_cast<float *>(out.get()),
-                       static_cast<float *>(out.get())};
-  float *missing[3] = {static_cast<float *>(out.get()), nullptr,
-                       static_cast<float *>(out.get())};
+  constexpr int64_t kMaxRows = 9;
+  DeviceBuffer q8Device(static_cast<size_t>(
+      kMaxRows * kK / HIP_Q8_1_BLOCK_ELEMENTS * HIP_Q8_1_BLOCK_SIZE));
+  std::vector<std::unique_ptr<DeviceBuffer>> w, out;
+  std::vector<size_t> elements;
+  for (int i = 0; i < 3; ++i) {
+    w.push_back(std::make_unique<DeviceBuffer>(parts[i].bytes.size()));
+    elements.push_back(static_cast<size_t>(kMaxRows * parts[i].n));
+    out.push_back(std::make_unique<DeviceBuffer>(elements.back() * 4));
+  }
+  auto fill = [&]() {
+    for (int i = 0; i < 3; ++i) {
+      const std::vector<float> guard(elements[i], kGuard);
+      if (!checkHip(hipMemcpy(out[i]->get(), guard.data(), guard.size() * 4,
+                              hipMemcpyHostToDevice),
+                    "refusal init H2D"))
+        return false;
+    }
+    return true;
+  };
+  auto untouched = [&]() {
+    if (!checkHip(hipStreamSynchronize(stream), "refusal sync"))
+      return false;
+    for (int i = 0; i < 3; ++i) {
+      std::vector<float> host(elements[i]);
+      if (!checkHip(hipMemcpy(host.data(), out[i]->get(), host.size() * 4,
+                              hipMemcpyDeviceToHost),
+                    "refusal D2H"))
+        return false;
+      for (float value : host)
+        if (value != kGuard)
+          return false;
+    }
+    return true;
+  };
+  const void *weights[3] = {w[0]->get(), w[1]->get(), w[2]->get()};
+  float *outputs[3] = {static_cast<float *>(out[0]->get()),
+                       static_cast<float *>(out[1]->get()),
+                       static_cast<float *>(out[2]->get())};
+  float *missing[3] = {outputs[0], nullptr, outputs[2]};
   const int64_t ns[3] = {parts[0].n, parts[1].n, parts[2].n};
   const int formats[3] = {parts[0].format, parts[1].format, parts[2].format};
   const int withQ8_0[3] = {parts[0].format, HIP_KQUANT_FORMAT_Q8_0,
                            parts[2].format};
   struct {
+    int count;
     int64_t m, k;
     float *const *outs;
     const int *formats;
     const char *what;
-  } cases[] = {{1, kK, outputs, formats, "M = 1"},
-               {9, kK, outputs, formats, "M = 9"},
-               {4, kK - 32, outputs, formats, "K not a whole number of blocks"},
-               {4, kK, missing, formats, "a missing output"},
-               {4, kK, outputs, withQ8_0, "a Q8_0 part"}};
+  } cases[] = {{3, 1, kK, outputs, formats, "M = 1"},
+               {3, 9, kK, outputs, formats, "M = 9"},
+               {3, 4, kK - 32, outputs, formats,
+                "K not a whole number of blocks"},
+               {3, 4, kK, missing, formats, "a missing output"},
+               {3, 4, kK, outputs, withQ8_0, "a Q8_0 part"},
+               {1, 4, kK, outputs, formats, "one part"}};
   bool passed = true;
   for (const auto &c : cases) {
+    if (!fill())
+      return false;
     const int status = hip_kquant_matmul_q8_1_parts_columns(
-        stream, q8Device.get(), weights, c.outs, ns, 3, c.m, c.k, 1, c.formats);
-    if (status != -2) {
-      std::fprintf(stderr, "%s: %s returned %d, expected -2\n", kTestName,
-                   c.what, status);
+        stream, q8Device.get(), weights, c.outs, ns, c.count, c.m, c.k, 1,
+        c.formats);
+    if (status != -2 || !untouched()) {
+      std::fprintf(stderr, "%s: %s returned %d (expected -2) or wrote\n",
+                   kTestName, c.what, status);
       passed = false;
     }
   }
   if (passed)
     std::printf("refusals (M = 1, M = 9, partial K block, missing output, "
-                "Q8_0 part) passed\n");
+                "Q8_0 part, one part) passed, outputs untouched\n");
   return passed;
 }
 
@@ -270,6 +310,16 @@ int main() {
                                        makePart<Q6KBlock>(48, 43)};
   const std::vector<Part> twoParts = {makePart<Q4KBlock>(200, 51),
                                       makePart<Q5KBlock>(56, 52)};
+  const std::vector<Part> uniformQ5 = {makePart<Q5KBlock>(176, 71),
+                                       makePart<Q5KBlock>(40, 72),
+                                       makePart<Q5KBlock>(40, 73)};
+  // K of one weight block, and of an odd number of them.
+  const std::vector<Part> shortK = {makePart<Q4KBlock>(96, 81, 256),
+                                    makePart<Q6KBlock>(32, 82, 256),
+                                    makePart<Q5KBlock>(32, 83, 256)};
+  const std::vector<Part> oddK = {makePart<Q4KBlock>(96, 91, 2304),
+                                  makePart<Q4KBlock>(32, 92, 2304),
+                                  makePart<Q6KBlock>(32, 93, 2304)};
   const std::vector<Part> fourParts = {
       makePart<Q4KBlock>(160, 61), makePart<Q6KBlock>(40, 62),
       makePart<Q5KBlock>(40, 63), makePart<Q4KBlock>(24, 64)};
@@ -294,8 +344,14 @@ int main() {
   passed &= runCase(stream, twoParts, 4, 1, "Q4/Q5");
   passed &= runCase(stream, fourParts, 6, 1, "Q4/Q6/Q5/Q4");
   passed &= runCase(stream, fourParts, 2, 2, "Q4/Q6/Q5/Q4 two batches");
-  if (fuseEnabled())
-    passed &= runRefusals(stream, uniformQ4);
+  for (int64_t m : {2, 5, 8}) {
+    passed &= runCase(stream, uniformQ5, m, 1, "Q5/Q5/Q5");
+    passed &= runCase(stream, shortK, m, 1, "Q4/Q6/Q5 K=256");
+    passed &= runCase(stream, oddK, m, 1, "Q4/Q4/Q6 K=2304");
+  }
+  passed &= runCase(stream, shortK, 1, 1, "one row Q4/Q6/Q5 K=256");
+  passed &= runCase(stream, oddK, 1, 1, "one row Q4/Q4/Q6 K=2304");
+  passed &= runRefusals(stream, uniformQ4);
 
   const bool destroyed = checkHip(hipStreamDestroy(stream), "stream destroy");
   return passed && destroyed ? 0 : 1;
