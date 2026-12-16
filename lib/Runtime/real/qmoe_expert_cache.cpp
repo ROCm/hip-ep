@@ -90,40 +90,22 @@ size_t availablePhysicalMemoryBytes() {
   return 0;
 }
 
-bool deviceIsIntegrated() {
-  int device = 0;
-  int integrated = 0;
-  return hipGetDevice(&device) == hipSuccess &&
-         hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated,
-                               device) == hipSuccess &&
-         integrated != 0;
-}
-
 // Bytes of pinned host memory for the expert tables of nodes served by the
-// slot cache. The provider option qmoe_expert_pinned_budget_mb sets it and 0
+// slot cache. The provider option qmoe_expert_ddr_budget_mb sets it and 0
 // turns it off; otherwise it is the available physical memory, measured after
 // the slot pools are allocated, minus the larger of 4 GiB and a quarter of
-// physical memory. host_budget (qmoe_expert_host_budget_mb) caps it, and on an
-// iGPU the slot pools count against that cap.
-int64_t pinnedBudget(RuntimeState *state, int64_t host_budget,
-                     size_t pool_bytes) {
-  const char *v = hipdnn_ep_runtime_get_provider_option(
-      state, "qmoe_expert_pinned_budget_mb");
+// physical memory.
+int64_t ddrBudget(RuntimeState *state) {
+  const char *v =
+      hipdnn_ep_runtime_get_provider_option(state, "qmoe_expert_ddr_budget_mb");
   if (v && std::strcmp(v, "0") == 0) {
     return 0;
   }
-  int64_t budget = optionBytes(state, "qmoe_expert_pinned_budget_mb");
+  int64_t budget = optionBytes(state, "qmoe_expert_ddr_budget_mb");
   if (budget <= 0) {
     const int64_t physical = static_cast<int64_t>(physicalMemoryBytes());
     const int64_t keep = std::max<int64_t>(4ll << 30, physical / 4);
     budget = static_cast<int64_t>(availablePhysicalMemoryBytes()) - keep;
-  }
-  if (host_budget > 0) {
-    int64_t cap = host_budget - kReserveBytes;
-    if (deviceIsIntegrated()) {
-      cap -= static_cast<int64_t>(pool_bytes);
-    }
-    budget = std::min(budget, cap);
   }
   return std::max<int64_t>(budget, 0);
 }
@@ -368,7 +350,6 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
   const int64_t all = num_nodes * num_experts;
   const size_t resident_bytes =
       bytesForSlots(num_experts, c->seg_bytes) * static_cast<size_t>(num_nodes);
-  const int64_t host_budget = optionBytes(state, "qmoe_expert_host_budget_mb");
   int64_t budget = optionBytes(state, "qmoe_expert_gpu_budget_mb");
   bool probed_budget = false;
   if (budget <= 0) {
@@ -399,8 +380,7 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
           total_bytes > 0 ? total_bytes : static_cast<size_t>(16ull << 30);
       // hipMalloc can succeed past what the machine can back; never probe
       // beyond physical memory.
-      const size_t physical = host_budget > 0 ? static_cast<size_t>(host_budget)
-                                              : physicalMemoryBytes();
+      const size_t physical = physicalMemoryBytes();
       if (physical > static_cast<size_t>(kReserveBytes)) {
         upper = std::min(upper, physical - static_cast<size_t>(kReserveBytes));
       }
@@ -408,10 +388,6 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
       budget = static_cast<int64_t>(probed) - kReserveBytes;
       probed_budget = true;
     }
-  }
-  // On an iGPU, device allocations come out of host memory.
-  if (host_budget > 0) {
-    budget = std::min(budget, host_budget - kReserveBytes);
   }
   // A probed budget can exceed what an iGPU carve-out backs, so it only sizes
   // a slot cache and never selects resident tables.
@@ -446,7 +422,6 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
     c->misses.reserve(num_experts);
   }
   c->pools.resize(n_pools);
-  size_t pool_bytes = 0;
   int64_t node = 0;
   for (int64_t p = 0; p < n_pools; ++p) {
     const int64_t nodes_in_pool =
@@ -467,7 +442,6 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
       destroyCache(state);
       return nullptr;
     }
-    pool_bytes += bytes;
     char *cursor = static_cast<char *>(pool.base);
     for (int j = 0; j < kSegments; ++j) {
       if (c->seg_bytes[j] > 0) {
@@ -490,7 +464,7 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
     }
     c->node_host.assign(num_nodes, nullptr);
     c->host_filled.assign(all, 0);
-    int64_t pinned_left = pinnedBudget(state, host_budget, pool_bytes);
+    int64_t pinned_left = ddrBudget(state);
     int64_t pinned_nodes = 0;
     // A failed allocation leaves the remaining nodes on the file path.
     for (int64_t n = 0;
