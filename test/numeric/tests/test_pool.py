@@ -7,6 +7,9 @@
 
 The cases cover the three pool kernels by shape:
 
+* MaxPool with stride 1, no dilation and a window of 25+ taps whose plane fits
+  in LDS: the separable kernel (row max, then column max), as in the YOLO SPP
+  block (5x5 / 9x9 / 13x13, pad k // 2).
 * Square windows of 2x2 to 7x7: the small-window kernel. 2x2 / 2 and 4x4 / 4
   pools that tile the input exactly take its vectorized path when an input
   row is whole 16-byte loads and an output row whole 8-byte stores (fp16:
@@ -339,6 +342,62 @@ class TestPool:
         floor = np.array(-np.finfo(np.float32).max, dtype=np.float32).astype(dtype)
         expected[0][0, 0, 0, 0:2] = floor
         np.testing.assert_array_equal(actual[0], expected[0])
+
+
+SEPARABLE_CASES = [
+    ([1, 256, 20, 20], dict(kernel_shape=[5, 5], pads=[2, 2, 2, 2])),
+    ([1, 256, 20, 20], dict(kernel_shape=[9, 9], pads=[4, 4, 4, 4])),
+    ([1, 256, 20, 20], dict(kernel_shape=[13, 13], pads=[6, 6, 6, 6])),
+    ([2, 3, 17, 29], dict(kernel_shape=[3, 9], pads=[1, 4, 0, 2])),
+    ([1, 2, 11, 7], dict(kernel_shape=[7, 5])),
+    # Plane too large for LDS: the wide kernel.
+    ([1, 2, 128, 128], dict(kernel_shape=[9, 9], pads=[4, 4, 4, 4])),
+]
+SEPARABLE_IDS = ["spp5", "spp9", "spp13", "rect_asym_pad", "no_pad", "big_plane"]
+
+
+@pytest.mark.parametrize("shape, attrs", SEPARABLE_CASES, ids=SEPARABLE_IDS)
+@pytest.mark.parametrize(
+    "dtype",
+    [np.float32, np.float16, np.int8, np.uint8],
+    ids=["fp32", "fp16", "i8", "u8"],
+)
+def test_maxpool_separable(model_runner, shape, attrs, dtype):
+    """A max is exact, so the separable kernel matches the reference
+    bit-for-bit in every dtype."""
+    rng = np.random.default_rng(66)
+    if np.issubdtype(dtype, np.integer):
+        info = np.iinfo(dtype)
+        x = rng.integers(info.min, info.max, shape, dtype=dtype, endpoint=True)
+    else:
+        x = rng.uniform(-3, 3, shape).astype(dtype)
+    model = _make_pool_model("MaxPool", shape, dtype, attrs)
+    actual, expected = model_runner.run_sample(model, [x])
+    np.testing.assert_array_equal(actual[0], expected[0])
+
+
+def test_maxpool_separable_nonfinite(model_runner):
+    """NaN never wins and an all-NaN window gives -FLT_MAX, as on the other
+    pool kernels. ORT CPU may propagate a NaN, so the expected values come
+    from a NaN-ignoring max here."""
+    shape = [1, 2, 20, 20]
+    k, pad = 5, 2
+    rng = np.random.default_rng(67)
+    x = rng.uniform(-3, 3, shape).astype(np.float32)
+    x[0, 0, 3, 3] = np.nan
+    x[0, 1] = np.nan
+    model = _make_pool_model(
+        "MaxPool", shape, np.float32, dict(kernel_shape=[k, k], pads=[pad] * 4)
+    )
+    actual, _ = model_runner.run_sample(model, [x])
+    floor = -np.finfo(np.float32).max
+    padded = np.full((2, 20 + 2 * pad, 20 + 2 * pad), np.nan, np.float32)
+    padded[:, pad:-pad, pad:-pad] = x[0]
+    expected = np.full((2, 20, 20), floor, np.float32)
+    for dy in range(k):
+        for dx in range(k):
+            expected = np.fmax(expected, padded[:, dy : dy + 20, dx : dx + 20])
+    np.testing.assert_array_equal(actual[0][0], expected)
 
 
 def _make_pool_chain_model(input_shape, dtype, attrs1, attrs2):
