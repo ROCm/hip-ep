@@ -139,8 +139,12 @@ class TestChannelBroadcast:
 
     @pytest.mark.parametrize(
         "shape,cshape",
-        [([2, 8, 16, 16], [1, 8, 1, 1]), ([2, 8, 7, 7], [1, 8, 1, 1])],
-        ids=["vectors", "general"],
+        [
+            ([2, 8, 16, 16], [1, 8, 1, 1]),
+            ([2, 8, 28, 28], [1, 8, 1, 1]),
+            ([2, 8, 7, 7], [1, 8, 1, 1]),
+        ],
+        ids=["pow2_fast_path", "channel_path", "general"],
     )
     @pytest.mark.parametrize(
         "channel_first", [False, True], ids=["dense_lhs", "dense_rhs"]

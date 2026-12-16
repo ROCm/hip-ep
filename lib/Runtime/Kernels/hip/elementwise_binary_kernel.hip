@@ -1130,12 +1130,12 @@ __global__ void ew_bcast4d_fast_kernel(const T *__restrict__ lhs,
 
 // Division by a launch constant: n / d == umulhi(n, mul) >> shr for every
 // n < 2^31 (mul == 0: d is a power of two and the division is a shift).
-struct EwFastDiv {
+struct FastDiv {
   uint32_t mul;
   uint32_t shr;
 };
 
-__device__ __forceinline__ uint32_t ew_fast_div(uint32_t n, EwFastDiv d) {
+__device__ __forceinline__ uint32_t fastDiv(uint32_t n, FastDiv d) {
   return d.mul ? (__umulhi(n, d.mul) >> d.shr) : (n >> d.shr);
 }
 
@@ -1144,14 +1144,14 @@ __global__ void ew_channel_bcast_kernel(const T *__restrict__ dense,
                                         const T *__restrict__ channel,
                                         T *__restrict__ output,
                                         uint32_t num_vectors, int op,
-                                        EwFastDiv inner, EwFastDiv extent_div,
+                                        FastDiv inner, FastDiv extent_div,
                                         uint32_t extent, int channel_is_lhs) {
   const uint32_t v = blockIdx.x * blockDim.x + threadIdx.x;
   if (v >= num_vectors)
     return;
   const uint32_t t = v * (uint32_t)V;
-  const uint32_t q = ew_fast_div(t, inner);
-  const uint32_t c = q - ew_fast_div(q, extent_div) * extent;
+  const uint32_t q = fastDiv(t, inner);
+  const uint32_t c = q - fastDiv(q, extent_div) * extent;
   const float cv = ew_to_float(channel[c]);
 
   EwVec<T, V> a, o;
@@ -1269,18 +1269,18 @@ bool ew_bcast4d_fast_meta(const uint32_t out[4], const Bcast4DMeta &meta,
          ew_build_terms(out, meta.rstride, vec, fast.rhs);
 }
 
-// Host side of EwFastDiv (the conv kernel's construction): exact for every
+// Host side of FastDiv (the conv kernel's construction): exact for every
 // numerator below 2^31.
-EwFastDiv ew_make_fast_div(uint32_t d) {
+FastDiv makeFastDiv(uint32_t d) {
   if (d < 1)
     d = 1;
   uint32_t l = 0;
   while ((1ull << l) < d)
     ++l; // ceil(log2(d))
   if ((1ull << l) == d)
-    return EwFastDiv{0u, l};
+    return FastDiv{0u, l};
   const uint32_t p = 31 + l;
-  return EwFastDiv{static_cast<uint32_t>(((1ull << p) + d - 1) / d), p - 32};
+  return FastDiv{static_cast<uint32_t>(((1ull << p) + d - 1) / d), p - 32};
 }
 
 // Whether one operand has the output's shape and the other a single non-unit
@@ -1447,8 +1447,8 @@ extern "C" int hip_elementwise_binary_bcast(void *stream, const void *lhs,
     const int cgrid =
         static_cast<int>((num_vectors + kBlockSize - 1) / kBlockSize);
     const uint32_t extent = static_cast<uint32_t>(out_shape4[channel_axis]);
-    const EwFastDiv inner_div = ew_make_fast_div(channel_inner);
-    const EwFastDiv extent_div = ew_make_fast_div(extent);
+    const FastDiv inner_div = makeFastDiv(channel_inner);
+    const FastDiv extent_div = makeFastDiv(extent);
     const void *dense = channel_is_lhs ? rhs : lhs;
     const void *channel = channel_is_lhs ? lhs : rhs;
     if (hip_dtype == HIP_DTYPE_FLOAT16)
