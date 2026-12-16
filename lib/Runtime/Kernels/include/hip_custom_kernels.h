@@ -2042,6 +2042,13 @@ HIP_KERNEL_API int hip_reduce_sum(
  * Supported types: HIP_DTYPE_FLOAT16 and HIP_DTYPE_FLOAT32 (ONNX ReduceMean is
  * float-domain; both the true-fp16 path and fp32-upcast RMSNorm-style paths
  * feed this). Both accumulate in float. Other dtypes return -1.
+ *
+ * The kernel is chosen from the shape (see reduce_sum_kernel.hip). For a
+ * contiguous reduce (inner_size == 1) with few long rows the reduce axis is
+ * split across blocks and the fp32 partial sums go through `scratch`; size it
+ * with hip_reduce_mean_scratch_bytes. `scratch` may be null (or smaller than
+ * that): the launch then uses one block per row, which is correct but slower.
+ * The scratch must stay valid until the stream has drained the launch.
  * Returns: 0 on success, non-zero on failure
  */
 HIP_KERNEL_API int hip_reduce_mean(
@@ -2051,7 +2058,16 @@ HIP_KERNEL_API int hip_reduce_mean(
     int64_t num_input_elements,
     int64_t num_output_elements,
     int64_t inner_size,
-    int hip_dtype);
+    int hip_dtype,
+    void* scratch,
+    size_t scratch_bytes);
+
+/* Bytes of scratch hip_reduce_mean can use for this shape; 0 when the shape
+ * needs none. */
+HIP_KERNEL_API size_t hip_reduce_mean_scratch_bytes(
+    int64_t num_input_elements,
+    int64_t num_output_elements,
+    int64_t inner_size);
 
 /* =========================================================================
  * ReduceL2 (Parallel L2 Norm Reduction)

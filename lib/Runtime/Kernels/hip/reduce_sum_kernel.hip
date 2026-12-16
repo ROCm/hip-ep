@@ -8,6 +8,7 @@
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -443,88 +444,422 @@ extern "C" int hip_reduce_sum(
 }
 
 // =============================================================================
-// FP16 mean reduction
+// FP16 / FP32 mean reduction
 // =============================================================================
 //
-// Identical structure to reduce_sum_f16_kernel but divides the float-accumulated
-// sum by `reduce_size` before narrowing to half. Keeping the division in-kernel
-// (rather than synthesizing a 1/reduce_size scalar constant and a separate Mul)
-// is what makes hip.reduce_mean tolerant of a dynamic reduce axis: reduce_size
-// is computed at runtime from num_input / num_output, never baked into the IR.
-__global__ void reduce_mean_f16_kernel(
-    const __half* __restrict__ data,
-    __half* __restrict__ output,
-    int64_t reduce_size,
-    int64_t inner,
-    int64_t num_output_elements) {
-  extern __shared__ float sdata_mean_f16[];
+// ONNX ReduceMean is float-domain: both dtypes accumulate in float and divide by
+// reduce_size = num_input / num_output before narrowing. Keeping the division
+// in-kernel (rather than synthesizing a 1/reduce_size scalar constant and a
+// separate Mul) is what makes hip.reduce_mean tolerant of a dynamic reduce axis:
+// reduce_size is computed at runtime, never baked into the IR. fp32 inputs come
+// from models that upcast to fp32 before the mean (e.g. an RMSNorm computed in
+// fp32 for stability).
+//
+// One block per output element is a poor fit for the shapes that occur in
+// practice, so the host launcher picks one of three kernels from the shape:
+//
+//  * strided (inner > 1): a channel-axis reduce such as an RMSNorm over C of an
+//    NCHW tensor. Adjacent threads own adjacent output columns, so every load
+//    is a contiguous (and, when aligned, 16-byte vector) read; threadIdx.y
+//    splits the reduced axis and the partial sums meet in shared memory. Mapping
+//    a block to one output instead makes adjacent threads read `inner` elements
+//    apart, which wastes almost all of each cache line.
+//  * rows (inner == 1, long rows): one block per row, 16-byte loads and a warp
+//    shuffle reduction. When there are few rows the reduce axis is also split
+//    across blocks (the partial sums go through a caller-provided scratch buffer
+//    and a second tiny kernel) so the GPU is not left mostly idle.
+//  * small (inner == 1, short rows): one thread per output. A block per row
+//    would be a 2-32 thread workgroup, i.e. mostly empty wavefronts.
 
-  int64_t out_idx = blockIdx.x;
-  if (out_idx >= num_output_elements) return;
-
-  int64_t oo = out_idx / inner;
-  int64_t ii = out_idx - oo * inner;
-  const __half* slice = data + oo * reduce_size * inner + ii;
-  int tid = threadIdx.x;
-
-  float sum = 0.0f;
-  for (int64_t i = tid; i < reduce_size; i += blockDim.x) {
-    sum += __half2float(slice[i * inner]);
+template <typename T> struct MeanElem;
+template <> struct MeanElem<__half> {
+  static __device__ __forceinline__ float load(__half v) {
+    return __half2float(v);
   }
-  sdata_mean_f16[tid] = sum;
-  __syncthreads();
+  static __device__ __forceinline__ __half store(float v) {
+    return __float2half(v);
+  }
+};
+template <> struct MeanElem<float> {
+  static __device__ __forceinline__ float load(float v) { return v; }
+  static __device__ __forceinline__ float store(float v) { return v; }
+};
 
-  for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1) {
-    if (static_cast<unsigned int>(tid) < s) {
-      sdata_mean_f16[tid] += sdata_mean_f16[tid + s];
+// Unsigned integer type of the requested byte width, used to issue a single
+// 2/4/8/16-byte load for VEC consecutive elements.
+template <int BYTES> struct MeanRaw;
+template <> struct MeanRaw<2> { using type = unsigned short; };
+template <> struct MeanRaw<4> { using type = unsigned int; };
+template <> struct MeanRaw<8> { using type = uint2; };
+template <> struct MeanRaw<16> { using type = uint4; };
+
+// Loads VEC consecutive elements with one access. `p` must be aligned to
+// sizeof(T) * VEC; the host launcher only selects VEC > 1 when it is.
+template <typename T, int VEC>
+__device__ __forceinline__ void mean_load_vec(const T* p, float (&out)[VEC]) {
+  using Raw = typename MeanRaw<static_cast<int>(sizeof(T)) * VEC>::type;
+  const Raw raw = *reinterpret_cast<const Raw*>(p);
+  T tmp[VEC];
+  __builtin_memcpy(tmp, &raw, sizeof(raw));
+#pragma unroll
+  for (int v = 0; v < VEC; ++v)
+    out[v] = MeanElem<T>::load(tmp[v]);
+}
+
+// Strided reduce: x is [outer, R, inner], y is [outer, inner]. Block
+// (blockIdx.x) covers TX * VEC consecutive columns of one outer slice, with
+// blockDim = (TX, RS); `colBlocks` blocks make up one outer slice.
+template <typename T, int VEC>
+__global__ void reduce_mean_strided_kernel(const T* __restrict__ x,
+                                           T* __restrict__ y, int64_t R,
+                                           int64_t inner, int colBlocks) {
+  extern __shared__ float mean_part[];
+  const int TX = blockDim.x;
+  const int RS = blockDim.y;
+  const int64_t oo = blockIdx.x / colBlocks;
+  const int64_t cb = blockIdx.x - oo * colBlocks;
+  const int64_t col = (cb * TX + threadIdx.x) * VEC;
+
+  float acc[VEC];
+#pragma unroll
+  for (int v = 0; v < VEC; ++v)
+    acc[v] = 0.f;
+  if (col < inner) {
+    const T* base = x + oo * R * inner + col;
+    for (int64_t r = threadIdx.y; r < R; r += RS) {
+      float f[VEC];
+      mean_load_vec<T, VEC>(base + r * inner, f);
+#pragma unroll
+      for (int v = 0; v < VEC; ++v)
+        acc[v] += f[v];
     }
-    __syncthreads();
   }
 
-  if (tid == 0) {
-    float mean = sdata_mean_f16[0] / static_cast<float>(reduce_size);
-    output[out_idx] = __float2half(mean);
+  const float denom = static_cast<float>(R);
+  if (RS == 1) {
+    if (col < inner) {
+#pragma unroll
+      for (int v = 0; v < VEC; ++v)
+        y[oo * inner + col + v] = MeanElem<T>::store(acc[v] / denom);
+    }
+    return;
+  }
+
+  // Layout [RS][TX * VEC]: lane-contiguous, so there are no bank conflicts.
+#pragma unroll
+  for (int v = 0; v < VEC; ++v)
+    mean_part[threadIdx.y * (TX * VEC) + threadIdx.x * VEC + v] = acc[v];
+  __syncthreads();
+  if (threadIdx.y == 0 && col < inner) {
+#pragma unroll
+    for (int v = 0; v < VEC; ++v) {
+      float s = 0.f;
+      for (int k = 0; k < RS; ++k)
+        s += mean_part[k * (TX * VEC) + threadIdx.x * VEC + v];
+      y[oo * inner + col + v] = MeanElem<T>::store(s / denom);
+    }
   }
 }
 
-// FP32 mean reduction. Some models upcast to fp32 before the mean for numerical
-// stability -- e.g. an attention QK-normalization RMSNorm exported as an
-// explicit Cast(fp16->fp32) -> Mul(x^2) -> ReduceMean -> Add(eps) -> Sqrt ->
-// Div chain -- so ReduceMean must accept fp32 as well as fp16. Accumulator and
-// storage are both float; structure is otherwise identical to the fp16 kernel.
-__global__ void reduce_mean_f32_kernel(
-    const float* __restrict__ data,
-    float* __restrict__ output,
-    int64_t reduce_size,
-    int64_t inner,
-    int64_t num_output_elements) {
-  extern __shared__ float sdata_mean_f32[];
-
-  int64_t out_idx = blockIdx.x;
-  if (out_idx >= num_output_elements) return;
-
-  int64_t oo = out_idx / inner;
-  int64_t ii = out_idx - oo * inner;
-  const float* slice = data + oo * reduce_size * inner + ii;
-  int tid = threadIdx.x;
-
-  float sum = 0.0f;
-  for (int64_t i = tid; i < reduce_size; i += blockDim.x) {
-    sum += slice[i * inner];
-  }
-  sdata_mean_f32[tid] = sum;
+// Block-wide sum via warp shuffles; the result is valid in thread 0. `lds`
+// must hold one float per warp (at most 32 for a 1024-thread block).
+__device__ __forceinline__ float mean_block_sum(float v, float* lds) {
+  for (int off = warpSize / 2; off > 0; off >>= 1)
+    v += __shfl_down(v, off);
+  const int lane = threadIdx.x % warpSize;
+  const int wid = threadIdx.x / warpSize;
+  if (lane == 0)
+    lds[wid] = v;
   __syncthreads();
-
-  for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1) {
-    if (static_cast<unsigned int>(tid) < s) {
-      sdata_mean_f32[tid] += sdata_mean_f32[tid + s];
-    }
-    __syncthreads();
+  const int nw = (blockDim.x + warpSize - 1) / warpSize;
+  v = (threadIdx.x < nw) ? lds[threadIdx.x] : 0.f;
+  if (wid == 0) {
+    for (int off = warpSize / 2; off > 0; off >>= 1)
+      v += __shfl_down(v, off);
   }
+  return v;
+}
 
-  if (tid == 0) {
-    output[out_idx] = sdata_mean_f32[0] / static_cast<float>(reduce_size);
+// Rows reduce: x is [outer, R]. Block (row = blockIdx.x, chunk = blockIdx.y)
+// sums elements [chunk * chunkLen, min(R, (chunk + 1) * chunkLen)) of its row.
+// With one chunk per row the mean is written directly; otherwise the fp32
+// partial sum goes to `partial[row * chunks + chunk]` for the final kernel.
+// `chunkLen` is a multiple of VEC.
+template <typename T, int VEC>
+__global__ void reduce_mean_rows_kernel(const T* __restrict__ x,
+                                        T* __restrict__ y,
+                                        float* __restrict__ partial, int64_t R,
+                                        int64_t chunkLen, int chunks) {
+  __shared__ float lds[32];
+  const int64_t row = blockIdx.x;
+  const int64_t begin = static_cast<int64_t>(blockIdx.y) * chunkLen;
+  const int64_t end = begin + chunkLen < R ? begin + chunkLen : R;
+  const T* p = x + row * R;
+
+  float s = 0.f;
+  int64_t i = begin + static_cast<int64_t>(threadIdx.x) * VEC;
+  for (; i + VEC <= end; i += static_cast<int64_t>(blockDim.x) * VEC) {
+    float f[VEC];
+    mean_load_vec<T, VEC>(p + i, f);
+#pragma unroll
+    for (int v = 0; v < VEC; ++v)
+      s += f[v];
   }
+  // Elements after the last whole vector of the chunk.
+  const int64_t tail = begin + ((end - begin) / VEC) * VEC;
+  for (int64_t k = tail + threadIdx.x; k < end; k += blockDim.x)
+    s += MeanElem<T>::load(p[k]);
+
+  s = mean_block_sum(s, lds);
+  if (threadIdx.x == 0) {
+    if (chunks == 1)
+      y[row] = MeanElem<T>::store(s / static_cast<float>(R));
+    else
+      partial[row * chunks + blockIdx.y] = s;
+  }
+}
+
+// Combines the per-chunk partial sums of one row (block) into the mean.
+template <typename T>
+__global__ void reduce_mean_rows_final_kernel(const float* __restrict__ partial,
+                                              T* __restrict__ y, int64_t R,
+                                              int chunks) {
+  __shared__ float lds[32];
+  float s = 0.f;
+  for (int i = threadIdx.x; i < chunks; i += blockDim.x)
+    s += partial[static_cast<int64_t>(blockIdx.x) * chunks + i];
+  s = mean_block_sum(s, lds);
+  if (threadIdx.x == 0)
+    y[blockIdx.x] = MeanElem<T>::store(s / static_cast<float>(R));
+}
+
+// Short contiguous rows: one thread per output element.
+template <typename T>
+__global__ void reduce_mean_small_kernel(const T* __restrict__ x,
+                                         T* __restrict__ y, int64_t R,
+                                         int64_t num_output_elements) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= num_output_elements)
+    return;
+  const T* p = x + idx * R;
+  float s = 0.f;
+  for (int64_t r = 0; r < R; ++r)
+    s += MeanElem<T>::load(p[r]);
+  y[idx] = MeanElem<T>::store(s / static_cast<float>(R));
+}
+
+namespace {
+
+constexpr int64_t kMeanSmallRows = 32;
+// Rows reduce: split a row across blocks only when there are fewer rows than
+// this, into at most kMeanTargetBlocks blocks overall and chunks of at least
+// kMeanMinChunk elements (smaller chunks do not amortize the second pass).
+constexpr int64_t kMeanSplitMaxRows = 256;
+constexpr int64_t kMeanTargetBlocks = 512;
+constexpr int64_t kMeanMinChunk = 4096;
+
+int mean_pow2_floor(int64_t v) {
+  int p = 1;
+  while ((static_cast<int64_t>(p) << 1) <= v)
+    p <<= 1;
+  return p;
+}
+
+int mean_pow2_ceil(int64_t v) {
+  int p = 1;
+  while (p < v)
+    p <<= 1;
+  return p;
+}
+
+// Number of blocks a row is split into, before rounding the chunk length up to
+// a vector multiple (which can only lower it).
+int64_t mean_planned_chunks(int64_t outer, int64_t R) {
+  if (outer >= kMeanSplitMaxRows || R < 2 * kMeanMinChunk)
+    return 1;
+  const int64_t chunks =
+      std::min((kMeanTargetBlocks + outer - 1) / outer, R / kMeanMinChunk);
+  return std::max<int64_t>(chunks, 1);
+}
+
+// Widest vector (in elements, at most 16 bytes) such that `ok(vec)` holds.
+template <typename Pred> int mean_pick_vec(int max_vec, Pred ok) {
+  int vec = max_vec;
+  while (vec > 1 && !ok(vec))
+    vec >>= 1;
+  return vec;
+}
+
+template <typename T, int VEC>
+int launch_mean_strided(hipStream_t stream, const T* x, T* y, int64_t outer,
+                        int64_t R, int64_t inner) {
+  // One block spans TX lanes of VEC columns each; narrow inner dims use fewer
+  // lanes rather than leaving most of the block idle.
+  const int64_t lanes = (inner + VEC - 1) / VEC;
+  const int tx = static_cast<int>(std::min<int64_t>(64, mean_pow2_ceil(lanes)));
+  const int64_t col_blocks = (lanes + tx - 1) / tx;
+  const int64_t blocks = col_blocks * outer;
+
+  // Rows of R per block. Start at ~256 threads per block, then widen while the
+  // grid is too small to fill the GPU, keeping at least 4 rows per thread and
+  // the shared-memory staging buffer within 32 KiB.
+  const int max_threads_y = std::max(1, 1024 / tx);
+  const int max_lds_y =
+      std::max<int>(1, static_cast<int>(32768 / (tx * VEC * sizeof(float))));
+  const int max_ry = std::min({max_threads_y, max_lds_y,
+                               mean_pow2_floor(std::max<int64_t>(R, 1))});
+  int ry = std::min(max_ry, mean_pow2_floor(std::max(1, 256 / tx)));
+  while (blocks * ry < kMeanTargetBlocks && ry * 2 <= max_ry &&
+         R / (ry * 2) >= 4)
+    ry *= 2;
+
+  if (blocks > 0x7fffffffLL)
+    return -1;
+  const size_t shared =
+      ry > 1 ? static_cast<size_t>(ry) * tx * VEC * sizeof(float) : 0;
+  CUSTOM_KERNELS_DEBUG_LOG("[custom_kernels] hip_reduce_mean: strided vec=%d "
+                           "tx=%d ry=%d blocks=%lld\n",
+                           VEC, tx, ry, (long long)blocks);
+  hipLaunchKernelGGL(HIP_KERNEL_NAME(reduce_mean_strided_kernel<T, VEC>),
+                     dim3(static_cast<unsigned>(blocks)), dim3(tx, ry), shared,
+                     stream, x, y, R, inner, static_cast<int>(col_blocks));
+  return 0;
+}
+
+template <typename T>
+int dispatch_mean_strided(hipStream_t stream, const T* x, T* y, int64_t outer,
+                          int64_t R, int64_t inner) {
+  constexpr int kMaxVec = 16 / sizeof(T);
+  const auto addr = reinterpret_cast<std::uintptr_t>(x);
+  // Widest aligned vector that still leaves a full row of 64 lanes across the
+  // columns; narrower inner dims fall back to vec == 1 and fewer lanes.
+  const int v = mean_pick_vec(kMaxVec, [&](int vv) {
+    return inner % vv == 0 && addr % (vv * sizeof(T)) == 0 &&
+           inner / vv >= 64;
+  });
+  switch (v) {
+  case 8:
+    if constexpr (kMaxVec >= 8)
+      return launch_mean_strided<T, 8>(stream, x, y, outer, R, inner);
+    [[fallthrough]];
+  case 4:
+    if constexpr (kMaxVec >= 4)
+      return launch_mean_strided<T, 4>(stream, x, y, outer, R, inner);
+    [[fallthrough]];
+  case 2:
+    return launch_mean_strided<T, 2>(stream, x, y, outer, R, inner);
+  default:
+    return launch_mean_strided<T, 1>(stream, x, y, outer, R, inner);
+  }
+}
+
+template <typename T, int VEC>
+int launch_mean_rows(hipStream_t stream, const T* x, T* y, float* scratch,
+                     size_t scratch_bytes, int64_t outer, int64_t R) {
+  int64_t chunks = mean_planned_chunks(outer, R);
+  int64_t chunk_len = R;
+  if (chunks > 1) {
+    chunk_len = ((R + chunks - 1) / chunks + VEC - 1) / VEC * VEC;
+    chunks = (R + chunk_len - 1) / chunk_len;
+  }
+  // Without room for the partial sums, fall back to one block per row.
+  if (chunks > 1 &&
+      (scratch == nullptr ||
+       scratch_bytes < static_cast<size_t>(outer * chunks) * sizeof(float))) {
+    chunks = 1;
+    chunk_len = R;
+  }
+  const int block =
+      chunks > 1 ? 256
+                 : std::max(32, std::min<int>(256, mean_pow2_ceil((R + VEC - 1) /
+                                                                  VEC)));
+  CUSTOM_KERNELS_DEBUG_LOG("[custom_kernels] hip_reduce_mean: rows vec=%d "
+                           "block=%d chunks=%lld outer=%lld\n",
+                           VEC, block, (long long)chunks, (long long)outer);
+  if (outer > 0x7fffffffLL)
+    return -1;
+  hipLaunchKernelGGL(HIP_KERNEL_NAME(reduce_mean_rows_kernel<T, VEC>),
+                     dim3(static_cast<unsigned>(outer),
+                          static_cast<unsigned>(chunks)),
+                     dim3(block), 0, stream, x, y, scratch, R, chunk_len,
+                     static_cast<int>(chunks));
+  if (chunks > 1) {
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(reduce_mean_rows_final_kernel<T>),
+                       dim3(static_cast<unsigned>(outer)), dim3(64), 0, stream,
+                       scratch, y, R, static_cast<int>(chunks));
+  }
+  return 0;
+}
+
+template <typename T>
+int dispatch_mean_rows(hipStream_t stream, const T* x, T* y, float* scratch,
+                       size_t scratch_bytes, int64_t outer, int64_t R) {
+  constexpr int kMaxVec = 16 / sizeof(T);
+  const auto addr = reinterpret_cast<std::uintptr_t>(x);
+  // Rows are R elements apart, so every row start is vector aligned iff the
+  // base is and R is a multiple of the vector width.
+  const int v = mean_pick_vec(kMaxVec, [&](int vv) {
+    return R % vv == 0 && addr % (vv * sizeof(T)) == 0;
+  });
+  switch (v) {
+  case 8:
+    if constexpr (kMaxVec >= 8)
+      return launch_mean_rows<T, 8>(
+          stream, x, y, scratch, scratch_bytes, outer, R);
+    [[fallthrough]];
+  case 4:
+    if constexpr (kMaxVec >= 4)
+      return launch_mean_rows<T, 4>(
+          stream, x, y, scratch, scratch_bytes, outer, R);
+    [[fallthrough]];
+  case 2:
+    return launch_mean_rows<T, 2>(stream, x, y, scratch, scratch_bytes, outer,
+                                  R);
+  default:
+    return launch_mean_rows<T, 1>(stream, x, y, scratch, scratch_bytes, outer,
+                                  R);
+  }
+}
+
+template <typename T>
+int launch_mean(hipStream_t stream, const void* data, void* output,
+                int64_t outer, int64_t R, int64_t inner, void* scratch,
+                size_t scratch_bytes) {
+  const T* x = static_cast<const T*>(data);
+  T* y = static_cast<T*>(output);
+  if (inner > 1)
+    return dispatch_mean_strided<T>(stream, x, y, outer, R, inner);
+  if (R <= kMeanSmallRows) {
+    const int64_t n = outer;
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(reduce_mean_small_kernel<T>),
+                       dim3(static_cast<unsigned>((n + 255) / 256)), dim3(256),
+                       0, stream, x, y, R, n);
+    return 0;
+  }
+  return dispatch_mean_rows<T>(stream, x, y, static_cast<float*>(scratch),
+                               scratch_bytes, outer, R);
+}
+
+} // namespace
+
+// Bytes of scratch hip_reduce_mean can use for this shape (0 if none). Pass at
+// least this much to get the split-row path; a smaller or null scratch is safe
+// and just selects one block per row.
+extern "C" size_t hip_reduce_mean_scratch_bytes(int64_t num_input_elements,
+                                                int64_t num_output_elements,
+                                                int64_t inner_size) {
+  if (num_output_elements <= 0 || num_input_elements % num_output_elements != 0)
+    return 0;
+  if (inner_size <= 0)
+    inner_size = 1;
+  const int64_t R = num_input_elements / num_output_elements;
+  if (inner_size != 1 || R <= kMeanSmallRows)
+    return 0;
+  const int64_t chunks = mean_planned_chunks(num_output_elements, R);
+  return chunks > 1
+             ? static_cast<size_t>(num_output_elements * chunks) * sizeof(float)
+             : 0;
 }
 
 extern "C" int hip_reduce_mean(
@@ -534,21 +869,26 @@ extern "C" int hip_reduce_mean(
     int64_t num_input_elements,
     int64_t num_output_elements,
     int64_t inner_size,
-    int hip_dtype) {
+    int hip_dtype,
+    void* scratch,
+    size_t scratch_bytes) {
   if (num_output_elements <= 0) return 0;
   if (inner_size <= 0) inner_size = 1;
 
   hipStream_t hip_stream = static_cast<hipStream_t>(stream);
 
-  if (num_input_elements % num_output_elements != 0) {
+  if (num_input_elements % num_output_elements != 0 ||
+      num_output_elements % inner_size != 0) {
     fprintf(stderr,
-            "[custom_kernels] hip_reduce_mean: input(%lld) not divisible "
-            "by output(%lld)\n",
-            (long long)num_input_elements, (long long)num_output_elements);
+            "[custom_kernels] hip_reduce_mean: input(%lld) / output(%lld) / "
+            "inner(%lld) are inconsistent\n",
+            (long long)num_input_elements, (long long)num_output_elements,
+            (long long)inner_size);
     return -1;
   }
 
-  int64_t reduce_size = num_input_elements / num_output_elements;
+  const int64_t reduce_size = num_input_elements / num_output_elements;
+  const int64_t outer = num_output_elements / inner_size;
 
   // ONNX ReduceMean is float-domain. fp16 is the common true-fp16 EP path; fp32
   // is required by models that upcast to fp32 before the mean (e.g. an attention
@@ -562,38 +902,25 @@ extern "C" int hip_reduce_mean(
     return -1;
   }
 
-  int block_size = 256;
-  if (reduce_size < 256) {
-    block_size = 1;
-    while (block_size < reduce_size) block_size <<= 1;
-    if (block_size < 1) block_size = 1;
-  }
-  // Both fp16 and fp32 paths accumulate in float, so the shared-memory staging
-  // area is float-sized in either case.
-  size_t shared_mem = block_size * sizeof(float);
-
   CUSTOM_KERNELS_DEBUG_LOG("[custom_kernels] hip_reduce_mean: dtype=%s, "
-          "input=%lld, output=%lld, reduce_size=%lld, block=%d\n",
+          "input=%lld, output=%lld, reduce_size=%lld, inner=%lld\n",
           hip_dtype == HIP_DTYPE_FLOAT16 ? "FLOAT16" : "FLOAT32",
           (long long)num_input_elements, (long long)num_output_elements,
-          (long long)reduce_size, block_size);
+          (long long)reduce_size, (long long)inner_size);
 
-  if (hip_dtype == HIP_DTYPE_FLOAT16) {
-    hipLaunchKernelGGL(reduce_mean_f16_kernel,
-                     dim3(static_cast<unsigned>(num_output_elements)),
-                     dim3(block_size),
-                     shared_mem, hip_stream,
-                     static_cast<const __half*>(data),
-                     static_cast<__half*>(output),
-                     reduce_size, inner_size, num_output_elements);
-  } else {
-    hipLaunchKernelGGL(reduce_mean_f32_kernel,
-                     dim3(static_cast<unsigned>(num_output_elements)),
-                     dim3(block_size),
-                     shared_mem, hip_stream,
-                     static_cast<const float*>(data),
-                     static_cast<float*>(output),
-                     reduce_size, inner_size, num_output_elements);
+  // Clear any stale error so the check after the launch reports this launch.
+  (void)hipGetLastError();
+  int rc = hip_dtype == HIP_DTYPE_FLOAT16
+               ? launch_mean<__half>(hip_stream, data, output, outer,
+                                     reduce_size, inner_size, scratch,
+                                     scratch_bytes)
+               : launch_mean<float>(hip_stream, data, output, outer,
+                                    reduce_size, inner_size, scratch,
+                                    scratch_bytes);
+  if (rc != 0) {
+    fprintf(stderr,
+            "[custom_kernels] hip_reduce_mean: launch grid too large\n");
+    return rc;
   }
 
   hipError_t err = hipGetLastError();

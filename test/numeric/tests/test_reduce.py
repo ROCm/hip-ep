@@ -177,6 +177,45 @@ class TestReduceMean:
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=2e-2, rtol=1e-2)
 
+    # The runtime picks a different kernel per shape (strided columns, long
+    # rows split across blocks, short rows). One case per kernel, with aligned
+    # and unaligned extents, in both dtypes.
+    @pytest.mark.parametrize("dtype", [np.float16, np.float32])
+    @pytest.mark.parametrize(
+        "shape,axes",
+        [
+            # Strided, wide inner dim: 16-byte vector loads, reduce axis split
+            # across the block (channel-axis RMSNorm shape).
+            ([1, 64, 64, 64], [1]),
+            # Strided with a tiny reduce axis (shortcut-style mean over a
+            # grouped channel dim).
+            ([4, 64, 4, 32, 32], [2]),
+            ([2, 64, 2, 32, 32], [2]),
+            # Strided, inner dim not a multiple of any vector width.
+            ([2, 16, 5, 7], [1]),
+            ([1, 33, 1, 3], [1]),
+            # Contiguous, few long rows: reduce axis split across blocks.
+            ([1, 3, 256, 256], [2, 3]),
+            # Contiguous long rows whose length is not a vector multiple.
+            ([2, 100003], [1]),
+            ([5, 4099], [1]),
+            # Contiguous, many rows: one block per row.
+            ([300, 17952], [1]),
+            # Contiguous short rows: one thread per output.
+            ([1024, 4], [1]),
+            ([257, 33], [1]),
+        ],
+    )
+    def test_reduce_mean_kernel_paths(self, model_runner, dtype, shape, axes):
+        model = _make_reduce_model("ReduceMean", dtype, shape, axes, 1)
+        rng = np.random.default_rng(404)
+        x = rng.uniform(-2.0, 2.0, shape).astype(dtype)
+        actual, expected = model_runner.run_sample(model, [x])
+        if dtype == np.float16:
+            compare_outputs(actual, expected, atol=2e-2, rtol=1e-2)
+        else:
+            compare_outputs(actual, expected, atol=1e-4, rtol=1e-4)
+
 
 # ---------------------------------------------------------------------------
 # ReduceL2 -- first-class hip.reduce_l2 op. SwinV2 attention Q/K L2 norm uses
