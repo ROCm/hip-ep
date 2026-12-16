@@ -157,13 +157,15 @@ void mlir::hip::buildOnnxToHipPipelineTail(
   // every carrier before canonicalization, CSE, and bufferization.
   if (fs) {
     pm.addPass(mlir::hip::createExternalizeConstantsPass(
-        fs, options.externalizeMinNumElements, options.skipConstantData));
+        fs, options.externalizeMinNumElements, options.skipConstantData,
+        options.qmoeExpertOffload));
   } else {
     mlir::hip::ExternalizeConstantsPassOptions externalizeOptions;
     externalizeOptions.externalizeOutputDir = options.externalizeOutputDir;
     externalizeOptions.externalizeMinNumElements =
         options.externalizeMinNumElements;
     externalizeOptions.skipConstantData = options.skipConstantData;
+    externalizeOptions.qmoeExpertOffload = options.qmoeExpertOffload;
     pm.addPass(mlir::hip::createExternalizeConstantsPass(
         std::move(externalizeOptions)));
   }

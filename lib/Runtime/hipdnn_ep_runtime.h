@@ -381,12 +381,13 @@ void *hipdnn_ep_state_get_qmoe_amd_host_scratch(RuntimeState *state);
 int hipdnn_ep_state_ensure_qmoe_amd_host_scratch(RuntimeState *state,
                                                  size_t needed_size);
 
-// Per-session convolution workspace pool. No wrapper allocates from it today
-// -- MIOpen's Find API owns its own per-problem workspace, and forward Conv
-// runs on hip_conv, which needs none. Lazily grown via
+// Per-session convolution workspace pool. wrap_conv takes the partial-sum
+// workspace for split-K plans of hip_conv from it, through an allocation
+// callback, only for the shapes that use one. Lazily grown via
 // hipdnn_ep_state_ensure_conv_scratch (same policy as qmoe_scratch above:
-// never shrinks, freed in hipdnn_ep_state_cleanup). See
-// runtime_state_internal.h.
+// never shrinks, freed in hipdnn_ep_state_cleanup). Single buffer reused across
+// all convolutions in the session -- safe because the stream is serialised.
+// See runtime_state_internal.h.
 void *hipdnn_ep_state_get_conv_scratch(RuntimeState *state);
 int hipdnn_ep_state_ensure_conv_scratch(RuntimeState *state,
                                         size_t needed_size);
@@ -2055,6 +2056,17 @@ int wrap_dequantize_linear(
 // divided by their sum plus routing_norm_eps when normalize_routing_weights,
 // times routed_scaling_factor.
 
+// Expert offload for one wrap_qmoe call: the fc1/fc2 weights, scales, and bias
+// are disk-resident constant indices (-1 for an absent bias), and `node` is
+// this call's position among the num_nodes offloaded QMoE calls. When all of
+// their experts fit in device memory, each node uploads its tables once;
+// otherwise experts are served from a bounded slot cache.
+typedef struct {
+  int64_t constants[6]; // fc1 weights, scales, bias, fc2 weights, scales, bias
+  int64_t node;
+  int64_t num_nodes;
+} hipdnn_qmoe_offload_t;
+
 int wrap_qmoe(
     RuntimeState *state,
     const void *input,           // [num_tokens, hidden_size]
@@ -2081,7 +2093,9 @@ int wrap_qmoe(
     int64_t normalize_routing_weights, int64_t elem_size,
     const void *correction_bias, // (nullable) [num_experts] fp32
     int64_t routing_type,        // HIPDNN_EP_QMOE_ROUTING_*
-    float routed_scaling_factor, float routing_norm_eps);
+    float routed_scaling_factor, float routing_norm_eps,
+    // (nullable) when set, the six fc1/fc2 expert pointers are ignored
+    const hipdnn_qmoe_offload_t *offload);
 
 // com.amd QMoE operation wrapper (LatentMoE).
 //

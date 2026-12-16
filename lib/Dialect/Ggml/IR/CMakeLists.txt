@@ -13,6 +13,7 @@ add_library(GgmlDialectIR STATIC
   ops/FlashAttentionExt.cpp
   ops/GetRows.cpp
   ops/Glu.cpp
+  ops/HyperConnection.cpp
   ops/MulMat.cpp
   ops/MulMatId.cpp
   ops/Pad.cpp
