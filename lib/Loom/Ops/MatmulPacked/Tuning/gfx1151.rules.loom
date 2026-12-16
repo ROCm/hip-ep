@@ -377,9 +377,15 @@ func.def public pure inline @hip_matmul_f32_rectangle(%format: index, %n: index,
   %down = scalar.andi %n_hidden, %k_intermediate : i1
   %projection = scalar.ori %up, %down : i1
   %low_bit_projection = scalar.andi %low_bit, %projection : i1
-  // The up projection benefits for every decoder. Keep other geometries on
-  // the existing square schedule.
-  %selected = scalar.ori %low_bit_projection, %up : i1
+  // The up projection benefits for every decoder whose block headers the
+  // WMMA cores do not cache (Q4_K and Q5_K gained 3%, Q6_K lost 2%). Keep
+  // other geometries on the existing square schedule.
+  %header, %halves = func.call pure @hip_decoder_block_caches(%format) : (index) -> (i1, i1)
+  %cached = scalar.ori %header, %halves : i1
+  %yes = scalar.constant true : i1
+  %uncached = scalar.xori %cached, %yes : i1
+  %up_projection = scalar.andi %uncached, %up : i1
+  %selected = scalar.ori %low_bit_projection, %up_projection : i1
   func.return %selected : i1
 }
 
@@ -457,7 +463,11 @@ func.def public pure inline @hip_matmul_f32_block_pair(%format: index, %n: index
   %native = func.call pure @hip_gfx1151_native_block_decoder(%format) : (index) -> (i1)
   %c128 = index.constant 128 : index
   %large_blocks = index.cmp uge, %block_elements, %c128 : index
-  %large_native = scalar.andi %native, %large_blocks : i1
+  // Below eight bits per weight (block bytes < block elements); Q8_K gained
+  // least and lost at the gate projection.
+  %below_eight_bits = index.cmp ult, %block_bytes, %block_elements : index
+  %large_blocks_low_bit = scalar.andi %large_blocks, %below_eight_bits : i1
+  %large_native = scalar.andi %native, %large_blocks_low_bit : i1
   %k_hidden = index.cmp eq, %k, %hidden : index
   %n_gate = index.cmp eq, %n, %gate : index
   %n_attention = index.cmp eq, %n, %attention : index
