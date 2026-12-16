@@ -144,12 +144,11 @@ struct PowToHip : public mlir::RewritePattern {
     if (mlir::failed(ctxOrFailure))
       return mlir::failure();
 
-    mlir::Location loc = op->getLoc();
-    mlir::Value init = createEmptyTensor(rewriter, loc, resultType, base);
-    auto hipOp =
-        mlir::hip::PowOp::create(rewriter, loc, resultType, *ctxOrFailure, base,
-                                 init, rewriter.getF64FloatAttr(*exp));
-    rewriter.replaceOp(op, hipOp->getResult(0));
+    mlir::FailureOr<mlir::Value> result = emitConstPow(
+        rewriter, op->getLoc(), *ctxOrFailure, base, *exp, resultType);
+    if (mlir::failed(result))
+      return rewriter.notifyMatchFailure(op, "Pow base and result disagree");
+    rewriter.replaceOp(op, *result);
     return mlir::success();
   }
 };

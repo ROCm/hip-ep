@@ -16,6 +16,8 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
 
+#include <cmath>
+
 namespace mlir::hip {
 
 bool isResultTypeCompatibleWithInferredShape(
@@ -148,6 +150,89 @@ FailureOr<Value> createMatmulEmptyTensor(OpBuilder &builder, Location loc,
     builder.insert(op);
   }
   return result;
+}
+
+std::optional<ConstPowKind> classifyConstPow(double exponent) {
+  if (!std::isfinite(exponent))
+    return std::nullopt;
+  if (exponent == 1.0)
+    return ConstPowKind::Identity;
+  if (exponent == 0.5)
+    return ConstPowKind::Sqrt;
+  if (exponent == -1.0)
+    return ConstPowKind::Reciprocal;
+  if (exponent == -0.5)
+    return ConstPowKind::RsqrtChain;
+  if (exponent == std::floor(exponent)) {
+    if (exponent >= 2.0 && exponent <= static_cast<double>(kMaxConstPowUnroll))
+      return ConstPowKind::MulChain;
+    if (exponent <= -2.0 &&
+        exponent >= -static_cast<double>(kMaxConstPowUnroll))
+      return ConstPowKind::NegMulChain;
+  }
+  return ConstPowKind::Pow;
+}
+
+FailureOr<Value> emitConstPow(OpBuilder &builder, Location loc, Value ctx,
+                              Value x, double exponent,
+                              RankedTensorType resultType) {
+  std::optional<ConstPowKind> kind = classifyConstPow(exponent);
+  auto xType = dyn_cast<RankedTensorType>(x.getType());
+  if (!kind || !xType || !resultType || !isa<hip::ContextType>(ctx.getType()))
+    return failure();
+  if (xType.getElementType() != resultType.getElementType() ||
+      xType.getRank() != resultType.getRank())
+    return failure();
+  for (int64_t i : llvm::seq<int64_t>(xType.getRank()))
+    if (!xType.isDynamicDim(i) && !resultType.isDynamicDim(i) &&
+        xType.getDimSize(i) != resultType.getDimSize(i))
+      return failure();
+
+  if (*kind == ConstPowKind::Identity)
+    return x;
+
+  auto createInit = [&]() -> Value {
+    SmallVector<Value> dynSizes;
+    for (int64_t i : llvm::seq<int64_t>(resultType.getRank()))
+      if (resultType.isDynamicDim(i))
+        dynSizes.push_back(tensor::DimOp::create(builder, loc, x, i));
+    return tensor::EmptyOp::create(builder, loc, resultType.getShape(),
+                                   resultType.getElementType(), dynSizes);
+  };
+  auto mulChain = [&](int64_t n) -> Value {
+    Value acc = x;
+    for (int64_t i : llvm::seq<int64_t>(1, n))
+      acc =
+          MulOp::create(builder, loc, ctx, acc, x, createInit())->getResult(0);
+    return acc;
+  };
+  auto sqrt = [&](Value v) -> Value {
+    return SqrtOp::create(builder, loc, ctx, v, createInit())->getResult(0);
+  };
+  auto reciprocal = [&](Value v) -> Value {
+    return ReciprocalOp::create(builder, loc, ctx, v, createInit())
+        ->getResult(0);
+  };
+
+  switch (*kind) {
+  case ConstPowKind::Identity:
+    break;
+  case ConstPowKind::MulChain:
+    return mulChain(static_cast<int64_t>(exponent));
+  case ConstPowKind::Sqrt:
+    return sqrt(x);
+  case ConstPowKind::Reciprocal:
+    return reciprocal(x);
+  case ConstPowKind::RsqrtChain:
+    return reciprocal(sqrt(x));
+  case ConstPowKind::NegMulChain:
+    return reciprocal(mulChain(-static_cast<int64_t>(exponent)));
+  case ConstPowKind::Pow:
+    return PowOp::create(builder, loc, resultType, ctx, x, createInit(),
+                         builder.getF64FloatAttr(exponent))
+        ->getResult(0);
+  }
+  return failure();
 }
 
 FailureOr<Value> getContextArg(Operation *op, PatternRewriter &rewriter) {

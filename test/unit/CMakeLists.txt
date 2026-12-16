@@ -273,3 +273,24 @@ target_link_libraries(test-mlir-graph-inputs PRIVATE
   mlir-imp morphizen-ort-api-ext MLIRParser MLIRFuncDialect MLIRIR MLIRSupport
 )
 add_test(NAME MlirGraphInputsUnit COMMAND test-mlir-graph-inputs)
+
+# GPU-free check of the constant-exponent rule (emitConstPow).
+add_executable(test-emit-const-pow test_emit_const_pow.cpp)
+target_compile_features(test-emit-const-pow PRIVATE cxx_std_17)
+target_include_directories(test-emit-const-pow PRIVATE
+  ${CMAKE_SOURCE_DIR}/include
+  ${CMAKE_BINARY_DIR}/include
+  ${MLIR_INCLUDE_DIRS}
+  ${LLVM_INCLUDE_DIRS}
+)
+target_link_libraries(test-emit-const-pow PRIVATE
+  HipConversionUtils
+  HipDialectIR
+  MLIRFuncDialect
+  MLIRTensorDialect
+  MLIRArithDialect
+  MLIRIR
+  MLIRSupport
+)
+add_test(NAME EmitConstPowUnit COMMAND test-emit-const-pow)
+set_target_properties(test-emit-const-pow PROPERTIES FOLDER "mlir/Test/Unit")

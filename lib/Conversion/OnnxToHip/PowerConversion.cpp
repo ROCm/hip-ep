@@ -12,12 +12,6 @@ namespace mlir {
 namespace hip {
 namespace {
 
-/// Maximum positive exponent we unroll into a chain of multiplications. Real
-/// models only ever use tiny integer powers (2 for variance, 3 for the
-/// tanh-Gelu chain), so a small cap keeps the IR bounded while covering every
-/// case seen in practice.
-static constexpr int64_t kMaxPowUnroll = 16;
-
 /// Extract a scalar (single-element / splat) float/integer constant value as
 /// a double, peeking through value-preserving cast chains to find either an
 /// `onnx.Constant` (the production form, before `lowerOnnxConstants` runs) or
@@ -190,21 +184,11 @@ struct NegToHip : public mlir::RewritePattern {
 /// though inline carrier values remain inspectable. Standalone externalization
 /// occurs after compute conversion.
 ///
-/// In practice the exponent is always a constant scalar (variance
-/// `Pow(x, 2)` in RMS/LayerNorm and SAM's LayerNorm2d, `Pow(x, 3)` in the
-/// tanh-Gelu chain). We decompose into existing ONNX ops, which are then
-/// lowered by their own ONNX→HIP converters in `convertComputeOps`:
-///   * e == 1            -> X (identity)
-///   * integer e >= 2    -> chained `onnx.Mul` (x*x*...). Correct for ALL
-///                          input signs, unlike MIOpen POWER `(a+bx)^g`
-///                          which treats a negative base as non-negative —
-///                          that path would silently miscompute the
-///                          dominant `Pow(x, 2)` case whenever x < 0.
-///   * e == 0.5          -> `onnx.Sqrt`
-///   * e == -1           -> `onnx.Reciprocal`
-///   * e == -0.5         -> `onnx.Reciprocal(onnx.Sqrt(x))`
-///   * negative integer  -> `onnx.Reciprocal(x^|e|)`
-/// Anything else with a constant scalar exponent is left for hip.pow in
+/// The exponent-to-op rule (identity, hip.mul chain, hip.sqrt,
+/// hip.reciprocal, reciprocal of those for negative exponents) lives in
+/// `emitConstPow` (HipConversionUtils). Mul chains are correct for ALL input
+/// signs, unlike MIOpen POWER `(a+bx)^g`, which treats a negative base as
+/// non-negative. Exponents the rule sends to hip.pow are left for PowToHip in
 /// convertComputeOps. A non-constant exponent stays unmatched, so it surfaces
 /// downstream instead of being silently wrong.
 ///
@@ -217,25 +201,11 @@ struct NegToHip : public mlir::RewritePattern {
 ///        : (tensor<1x64x128x128xf16>, tensor<f16>)
 ///        -> tensor<1x64x128x128xf16>
 /// After:
-///   %y   = "onnx.Mul"(%x, %x)
-///        : (tensor<1x64x128x128xf16>, tensor<1x64x128x128xf16>)
-///        -> tensor<1x64x128x128xf16>
+///   %y   = hip.mul(%ctx) ins(%x, %x : tensor<1x64x128x128xf16>, ...)
+///          outs(%init : ...) -> tensor<1x64x128x128xf16>
 struct PowDecompose : public mlir::RewritePattern {
   PowDecompose(mlir::MLIRContext *ctx)
       : RewritePattern("onnx.Pow", /*benefit=*/1, ctx) {}
-
-  // Build an unregistered onnx.* binary/unary elementwise op. The result type
-  // is taken from the original Pow result (the scalar exponent broadcasts
-  // away, so the output shape is identical to the base).
-  static mlir::Value createOnnxOp(mlir::PatternRewriter &rewriter,
-                                  mlir::Location loc, llvm::StringRef opName,
-                                  llvm::ArrayRef<mlir::Value> operands,
-                                  mlir::Type resultType) {
-    mlir::OperationState state(loc, opName);
-    state.addOperands(operands);
-    state.addTypes(resultType);
-    return rewriter.create(state)->getResult(0);
-  }
 
   mlir::LogicalResult
   matchAndRewrite(mlir::Operation *op,
@@ -254,53 +224,22 @@ struct PowDecompose : public mlir::RewritePattern {
     if (!expOpt)
       return rewriter.notifyMatchFailure(
           op, "onnx.Pow exponent is not a constant scalar");
-    double e = *expOpt;
 
-    if (e == 1.0) {
-      rewriter.replaceOp(op, base);
-      return mlir::success();
-    }
+    std::optional<ConstPowKind> kind = classifyConstPow(*expOpt);
+    if (!kind || *kind == ConstPowKind::Pow)
+      return rewriter.notifyMatchFailure(
+          op, "onnx.Pow exponent not representable via mul/sqrt/reciprocal");
 
-    auto buildIntPow = [&](int64_t n) -> mlir::Value {
-      mlir::Value acc = base;
-      for (int64_t i : llvm::seq<int64_t>(1, n))
-        acc = createOnnxOp(rewriter, loc, "onnx.Mul", {acc, base}, resultType);
-      return acc;
-    };
-
-    bool isInt = std::isfinite(e) && (e == std::floor(e));
-    int64_t n = static_cast<int64_t>(e);
-
-    if (isInt && n >= 2 && n <= kMaxPowUnroll) {
-      rewriter.replaceOp(op, buildIntPow(n));
-      return mlir::success();
-    }
-    if (e == 0.5) {
-      rewriter.replaceOp(
-          op, createOnnxOp(rewriter, loc, "onnx.Sqrt", {base}, resultType));
-      return mlir::success();
-    }
-    if (e == -1.0) {
-      rewriter.replaceOp(op, createOnnxOp(rewriter, loc, "onnx.Reciprocal",
-                                          {base}, resultType));
-      return mlir::success();
-    }
-    if (e == -0.5) {
-      mlir::Value sqrt =
-          createOnnxOp(rewriter, loc, "onnx.Sqrt", {base}, resultType);
-      rewriter.replaceOp(op, createOnnxOp(rewriter, loc, "onnx.Reciprocal",
-                                          {sqrt}, resultType));
-      return mlir::success();
-    }
-    if (isInt && n <= -2 && n >= -kMaxPowUnroll) {
-      mlir::Value posPow = buildIntPow(-n);
-      rewriter.replaceOp(op, createOnnxOp(rewriter, loc, "onnx.Reciprocal",
-                                          {posPow}, resultType));
-      return mlir::success();
-    }
-
-    return rewriter.notifyMatchFailure(
-        op, "onnx.Pow exponent not representable via mul/sqrt/reciprocal");
+    auto ctxOrFailure = getContextArg(op, rewriter);
+    if (mlir::failed(ctxOrFailure))
+      return mlir::failure();
+    mlir::FailureOr<mlir::Value> result =
+        emitConstPow(rewriter, loc, *ctxOrFailure, base, *expOpt, resultType);
+    if (mlir::failed(result))
+      return rewriter.notifyMatchFailure(
+          op, "onnx.Pow base and result types disagree");
+    rewriter.replaceOp(op, *result);
+    return mlir::success();
   }
 };
 
