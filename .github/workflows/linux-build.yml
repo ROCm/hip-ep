@@ -46,10 +46,10 @@ env:
   # Space-separated microsoft/onnxruntime-genai PR numbers fetched from
   # pull/<n>.diff and applied on top of v<OGA_VERSION>. Part of the OGA cache
   # key. Remove a PR once it lands in the pinned OGA release.
-  OGA_PR_PATCHES: ""
-  # The GPU arch the artifact targets. CI runners have no GPU, so it is passed
+  OGA_PR_PATCHES: "3031 3032 3033"
+  # The GPU archs the artifact targets. CI runners have no GPU, so they are passed
   # explicitly (build.py auto-detects from /sys on a real GPU host).
-  HIP_ARCHITECTURES: gfx11-generic
+  HIP_ARCHITECTURES: "gfx11-generic;gfx12-generic"
   SCCACHE_CACHE_SIZE: "200M"
 
 jobs:
@@ -606,6 +606,27 @@ jobs:
           echo "[verify] install/ closure OK"
 
       # -----------------------------------------------------------------------
+      # Bundle hipBLASLt (hip-ep#2043). The Linux package has none, so FastFlowLM
+      # loads the host's, and Ubuntu 26.04's has no gfx1150 Tensile data
+      # (FastFlowLM#1367). The runtime libraries and the Tensile data for every
+      # target the Windows package carries (gfx1103, gfx1150-gfx1153) plus
+      # gfx1100-gfx1102, gfx1200 and gfx1201 come from the multiarch TheRock SDK
+      # that the build already downloaded (_therock, hip-ep#2044), so there is no
+      # extra download. gfx1170 and gfx1171 are not in that SDK. HIP, comgr and
+      # the rest of ROCm stay on the host.
+      # -----------------------------------------------------------------------
+      - name: Bundle hipBLASLt into install/lib
+        run: |
+          set -euo pipefail
+          THEROCK="${{ runner.workspace }}/build/$(basename "$PWD")/_therock"
+          python3 scripts/make_linux_hipblaslt_bundle.py \
+            --dist "$THEROCK" \
+            --arch gfx1100 --arch gfx1101 --arch gfx1102 --arch gfx1103 \
+            --arch gfx1150 --arch gfx1151 --arch gfx1152 --arch gfx1153 \
+            --arch gfx1200 --arch gfx1201 \
+            --dest "${{ runner.workspace }}/install/lib"
+
+      # -----------------------------------------------------------------------
       # Bundle our from-source clang/lld alongside the other tools in install/bin
       # so per-model DLL linking at runtime uses the same LLVM the EP was built
       # against (not TheRock's ROCm clang). clang locates its resource dir
@@ -673,13 +694,16 @@ jobs:
 
           # Smoke: per-arch kernel SO must sit next to libhipgpu.so (the EP, named
           # via morphizen_OUTPUT_NAME); the EP anchors dlopen via dladdr() + RPATH=$ORIGIN.
-          KERNEL_SO="staging/lib/libcustom_kernels_${{ env.HIP_ARCHITECTURES }}.so"
-          if [ ! -f "$KERNEL_SO" ]; then
-            echo "ERROR: $KERNEL_SO missing from install (HIP_ARCHITECTURES=${{ env.HIP_ARCHITECTURES }})"
-            ls -1 staging/lib/ | head -40
-            exit 1
-          fi
-          echo "OK: $(basename "$KERNEL_SO") present"
+          IFS=';' read -ra HIP_ARCHS <<< "${{ env.HIP_ARCHITECTURES }}"
+          for arch in "${HIP_ARCHS[@]}"; do
+            KERNEL_SO="staging/lib/libcustom_kernels_${arch}.so"
+            if [ ! -f "$KERNEL_SO" ]; then
+              echo "ERROR: $KERNEL_SO missing from install (HIP_ARCHITECTURES=${{ env.HIP_ARCHITECTURES }})"
+              ls -1 staging/lib/ | head -40
+              exit 1
+            fi
+            echo "OK: $(basename "$KERNEL_SO") present"
+          done
 
           rm -f staging/lib/libHipCInterface.a \
                 staging/lib/libcpptrace.a \

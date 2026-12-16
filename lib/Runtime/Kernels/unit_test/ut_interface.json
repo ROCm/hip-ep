@@ -1228,6 +1228,16 @@
             "description": "Synthetic router logits."
           },
           {
+            "name": "geglu_path",
+            "flag": "--geglu-path",
+            "type": "enum",
+            "choices": [
+              "auto",
+              "general"
+            ],
+            "description": "Run FP16 GeGLU with automatic dispatch or force the general path for comparison."
+          },
+          {
             "name": "alpha",
             "flag": "--alpha",
             "type": "float",

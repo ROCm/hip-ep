@@ -7,6 +7,7 @@
 #include "../op_profile.h"
 #include "../op_state.h"
 #include "cache_utils.h"
+#include "error_check_macros.h"
 #include "hip_custom_kernels.h"
 #include "runtime_types.h"
 
@@ -625,6 +626,9 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
   if (st != HIPBLAS_STATUS_SUCCESS) {
     fprintf(stderr,
             "error: wrap_hipblasLtMatmul: hipblasLtMatmul failed (%d)\n", st);
+    if (cached->use_default_algo)
+      hipep_report_default_algo_failure("wrap_hipblasLtMatmul", (long long)M,
+                                        (long long)N, (long long)K, st);
     return -1;
   }
 

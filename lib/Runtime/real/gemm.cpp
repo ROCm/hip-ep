@@ -1064,18 +1064,30 @@ int wrap_gemm(RuntimeState *state, int op_state_slot, const void *A,
             ? nullptr
             : const_cast<hipblasLtMatmulAlgo_t *>(&cached.algo);
 
+    hipblasStatus_t matmul_status;
     if (typeCode == kTypeFloat64) {
       double alpha_d = static_cast<double>(alpha);
       double beta_d = static_cast<double>(effective_beta);
-      HIPBLAS_CHECK(hipblasLtMatmul(
+      matmul_status = hipblasLtMatmul(
           handle, matmul_desc, &alpha_d, B, matA_layout, A, matB_layout,
           &beta_d, effective_C, matC_layout, output, matC_layout, algo_ptr,
-          ws_ptr, ws_size, stream));
+          ws_ptr, ws_size, stream);
     } else {
-      HIPBLAS_CHECK(hipblasLtMatmul(
+      matmul_status = hipblasLtMatmul(
           handle, matmul_desc, &alpha, B, matA_layout, A, matB_layout,
           &effective_beta, effective_C, matC_layout, output, matC_layout,
-          algo_ptr, ws_ptr, ws_size, stream));
+          algo_ptr, ws_ptr, ws_size, stream);
+    }
+    if (matmul_status != HIPBLAS_STATUS_SUCCESS) {
+      fprintf(stderr,
+              "hipBLAS error: hipblasLtMatmul failed at %s:%d (status=%d)\n",
+              __FILE__, __LINE__, matmul_status);
+      if (cached.use_default_algo)
+        hipep_report_default_algo_failure("wrap_gemm", (long long)M,
+                                          (long long)N, (long long)K,
+                                          matmul_status);
+      result = -1;
+      goto cleanup;
     }
   }
 

@@ -46,16 +46,14 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
     return -1;
   }
 
-  // activation_type is not read for SwiGLU.
-  const bool swiglu = swiglu_fusion == 1;
-  const bool relu2 =
-      swiglu_fusion == 0 && activation_type == HIPDNN_EP_QMOE_ACTIVATION_RELU2;
-  if (!swiglu && !relu2) {
-    fprintf(
-        stderr,
-        "error: wrap_qmoe: unsupported swiglu_fusion=%lld activation_type=%lld "
-        "(supported: swiglu_fusion=1, or swiglu_fusion=0 with relu2)\n",
-        (long long)swiglu_fusion, (long long)activation_type);
+  const bool swiglu = activation_type == HIPDNN_EP_QMOE_ACTIVATION_SWIGLU;
+  const bool geglu = activation_type == HIPDNN_EP_QMOE_ACTIVATION_GEGLU;
+  const bool relu2 = activation_type == HIPDNN_EP_QMOE_ACTIVATION_RELU2;
+  if (!hip_ep::isQMoEActivationSupported(activation_type, swiglu_fusion)) {
+    fprintf(stderr,
+            "error: wrap_qmoe: unsupported swiglu_fusion=%lld "
+            "activation_type=%lld\n",
+            (long long)swiglu_fusion, (long long)activation_type);
     return -1;
   }
 
@@ -111,7 +109,8 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
 
   int result = 0;
 
-  int64_t fusion_inter = swiglu ? 2 * inter_size : inter_size;
+  const bool gated = swiglu || geglu;
+  int64_t fusion_inter = gated ? 2 * inter_size : inter_size;
   int64_t k_blocks_fc1 = (hidden_size + block_size - 1) / block_size;
   int64_t k_blocks_fc2 = (inter_size + block_size - 1) / block_size;
   int64_t routed_rows = num_tokens * k;
@@ -191,6 +190,12 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
                              : routed_rows / tc.rows + experts;
   }
 
+  const bool geglu_fused =
+      geglu && num_tokens == 1 && k <= num_experts &&
+      hip_qmoe_decode_geglu_supports_shape(hidden_size, inter_size, k) &&
+      expert_weight_bits == 4 && block_size == 32 && elem_size == 2 &&
+      !fc1_bias && !fc2_bias && !fc1_zero_points && !fc2_zero_points;
+
   // Per-state grow-on-demand scratch in place of 8 hipMalloc/8 hipFree per
   // call. Sub-buffers are 64-byte aligned (matches GPU pool alignment, gives
   // each sub-buffer its own cache line). The buffer grows when num_tokens /
@@ -205,11 +210,14 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
   // kernel, indexed by expert_indices). For num_tokens > 1 the multi-pass
   // path uses [num_tokens, ...] sizing. Take the max so the per-state
   // scratch is never under-sized regardless of which path runs. The fused
-  // SwiGLU decode keeps its slots in fp32 (see hip_qmoe_decode_fused).
+  // gated decode paths use fp32 storage; GeGLU rounds values to fp16 at
+  // each original boundary (see hip_qmoe_decode_geglu).
   int64_t act_slots = std::max<int64_t>(routed_rows, k);
   const int64_t fused_slots =
-      num_tokens <= hipdnn_ep_qmoe_fused_max_tokens() && swiglu ? num_tokens * k
-                                                                : 0;
+      ((num_tokens <= hipdnn_ep_qmoe_fused_max_tokens() && swiglu) ||
+       geglu_fused)
+          ? num_tokens * k
+          : 0;
   size_t sz_act_buf = align_up_64(
       std::max(static_cast<size_t>(act_slots * inter_size * elem_size),
                static_cast<size_t>(fused_slots * inter_size) * sizeof(float)));
@@ -247,6 +255,9 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
       align_up_64(num_tokens * (hidden_size / 64) * sizeof(int32_t));
   size_t sz_a_sum_mid =
       align_up_64(num_tokens * k * (inter_size / 64) * sizeof(int32_t));
+  // Expert-major dp4a burst: distinct experts of the burst and their slots.
+  size_t sz_expert_lists =
+      align_up_64((1 + 10 * num_tokens * k) * sizeof(int32_t));
   // Grouped prefill only: the row-tile lists (3 int32 per tile) and their
   // device-side lengths.
   size_t tile_list_off[HIP_QMOE_MAX_ROW_TILE_CLASSES] = {};
@@ -281,7 +292,8 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
   size_t off_tile_lists = off_a_sum_mid + sz_a_sum_mid;
   size_t off_num_tiles = off_tile_lists + sz_tile_lists;
   size_t off_row_scale = off_num_tiles + sz_num_tiles;
-  size_t total_scratch = off_row_scale + sz_row_scale;
+  size_t off_expert_lists = off_row_scale + sz_row_scale;
+  size_t total_scratch = off_expert_lists + sz_expert_lists;
 
   if (hipdnn_ep_state_ensure_qmoe_scratch(state, total_scratch) != 0) {
     fprintf(stderr, "error: wrap_qmoe: ensure_qmoe_scratch(%zu) failed\n",
@@ -346,6 +358,16 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
                                     normalize_routing_weights, elem_size));
   }
 
+  if (geglu_fused) {
+    OP_ROCTX_MARK("hip_ep.op.qmoe.decode.geglu_fused");
+    HIP_CHECK(hip_qmoe_decode_geglu(
+        stream, input, d_expert_indices, d_expert_weights, fc1_weights,
+        fc1_scales, fc2_weights, fc2_scales, d_fc2_buf, d_act_buf, output,
+        hidden_size, inter_size, k, activation_alpha, activation_beta,
+        swiglu_limit));
+    return 0;
+  }
+
   // Fused path: one token's MoE collapses to three back-to-back kernel
   // launches (FC1+SwiGLU, FC2, weighted reduce) with zero D2H,
   // hipStreamSynchronize, or host-side bucketing. d_act_buf is reused as the
@@ -402,13 +424,14 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
     // flight instead of k), which keeps more of the GPU busy per launch.
     if (dp4a_ok && hipdnn_ep_qmoe_burst_enabled()) {
       OP_ROCTX_MARK("hip_ep.op.qmoe.decode.dp4a_burst");
-      HIP_CHECK(hip_qmoe_decode_fused_dp4a(
+      HIP_CHECK(hip_qmoe_decode_fused_dp4a_experts(
           stream, input, d_expert_indices, d_expert_weights, fc1_weights,
           fc1_scales, fc1_zero_points, fc1_bias, fc2_weights, fc2_scales,
           fc2_zero_points, fc2_bias, d_fc2_buf, d_act_buf, output, d_a_qb_in,
           d_a_scale_in, d_a_qb_mid, d_a_scale_mid, hidden_size, inter_size, k,
           block_size, activation_alpha, activation_beta, swiglu_limit,
-          elem_size, num_tokens));
+          elem_size, num_tokens, scratch_base + off_expert_lists,
+          hipdnn_ep_qmoe_expert_major()));
       return 0;
     }
     OP_ROCTX_MARK(dp4a_ok ? "hip_ep.op.qmoe.decode.dp4a"
@@ -467,6 +490,10 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
         return hip_qmoe_swiglu(stream, d_fc1_buf, d_act_buf, d_row_scale,
                                routed_rows, inter_size, activation_alpha,
                                activation_beta, swiglu_limit, elem_size);
+      if (geglu)
+        return hip_qmoe_geglu(stream, d_fc1_buf, d_act_buf, routed_rows,
+                              inter_size, activation_alpha, activation_beta,
+                              swiglu_limit, elem_size);
       return hip_qmoe_amd_relu2(stream, d_fc1_buf, d_act_buf, routed_rows,
                                 inter_size, elem_size);
     };
