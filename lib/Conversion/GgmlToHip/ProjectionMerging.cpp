@@ -63,7 +63,7 @@ struct MergeProjections final : OpRewritePattern<KQuantMatmulQ8_1Op> {
       auto other = dyn_cast<KQuantMatmulQ8_1Op>(user);
       if (!other || !mergeable(other) ||
           other->getBlock() != first->getBlock() ||
-          other.getK() != first.getK())
+          other.getCtx() != first.getCtx() || other.getK() != first.getK())
         continue;
       parts.push_back(other);
     }

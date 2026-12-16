@@ -1278,6 +1278,7 @@ int launchMmvqColumnsSwiGlu(void *stream, const Q8_1Block *activation,
   // 7-run interleaved rerun (gfx1151), so three rows need N <= 16384.
   // The column kernels index activation blocks with int (K / 32 of them).
   if (!kquantPartsFuseAvailable() || M < 3 || M > 8 || (M == 3 && N > 16384) ||
+      K % kBlockElements != 0 ||
       K / kQ8BlockElements > std::numeric_limits<int>::max() ||
       batchCount > 65535 || N > std::numeric_limits<unsigned>::max())
     return kNotTaken;
@@ -2742,7 +2743,8 @@ extern "C" int hip_kquant_matmul_q8_1_parts(
     const int64_t blockElements = formatBlockElements(formatIds[p]);
     if (!packedWeights[p] || !outputs[p] || Ns[p] <= 0 ||
         blockElements <= 0 || K % blockElements != 0 ||
-        !alignedForFormat(packedWeights[p], formatIds[p]))
+        !alignedForFormat(packedWeights[p], formatIds[p]) ||
+        !packedWeightSizeFits(formatIds[p], Ns[p], K))
       return -1;
     // The tasks (output columns) and the grid stay in range.
     if (Ns[p] > std::numeric_limits<unsigned>::max() - table.first[p]) {
@@ -2808,7 +2810,7 @@ extern "C" int hip_kquant_matmul_q8_1_parts_columns(
     const int *formatIds) {
   constexpr int kNotTaken = -2;
   // One part saves no launch.
-  if (!kquantPartsFuseAvailable() || !stream || !quantizedActivation ||
+  if (!kquantPartsFuseAvailable() || !quantizedActivation ||
       !packedWeights || !outputs || !Ns || !formatIds || parts < 2 ||
       parts > kMaxMmvqParts || M < 2 || M > 8 ||
       batchCount < 1 || batchCount > 65535 || K <= 0 ||

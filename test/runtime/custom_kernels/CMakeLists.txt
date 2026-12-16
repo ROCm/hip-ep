@@ -69,6 +69,9 @@ foreach(arch IN ITEMS gfx1151 gfx11-generic)
       SKIP_RETURN_CODE 77)
     set_target_properties(${target} PROPERTIES FOLDER "runtime-tests")
     if(name STREQUAL "kquant_swiglu_test" OR name STREQUAL "kquant_parts_test")
+      # The fused decode kernels explicitly on, whatever the caller's setting.
+      set_tests_properties(${target} PROPERTIES
+        ENVIRONMENT "HIPEP_KQUANT_PARTS_FUSE=1")
       # The launches the fused decode kernels replace.
       add_test(NAME ${target}-unfused COMMAND ${target})
       set_tests_properties(${target}-unfused PROPERTIES
