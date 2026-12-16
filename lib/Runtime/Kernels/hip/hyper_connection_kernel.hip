@@ -553,7 +553,7 @@ inline int64_t prefetch_blocks(int64_t bytes, int threads) {
 }
 
 // Launches the wide kernel when the call has few enough (row, branch) pairs
-// and hidden fits 4 elements per thread; false leaves it to the 256-thread
+// and hidden fits 5 elements per thread; false leaves it to the 256-thread
 // kernel. QUANT needs hidden % 32 == 0 so 32 aligned lanes own one group.
 // pf_w / pf_s (bytes, 16-byte aligned) add blocks that read them; see
 // hip_hyper_connection_post_mix_norm_quant_prefetch.
@@ -599,6 +599,8 @@ bool launch_post_norm_wide(hipStream_t stream, const void *streams,
     return go(hip_hc_post_mix_norm_wide_kernel<T, 3, QUANT>);
   if (hidden <= 4 * NT)
     return go(hip_hc_post_mix_norm_wide_kernel<T, 4, QUANT>);
+  if (hidden <= 5 * NT)
+    return go(hip_hc_post_mix_norm_wide_kernel<T, 5, QUANT>);
   return false;
 }
 

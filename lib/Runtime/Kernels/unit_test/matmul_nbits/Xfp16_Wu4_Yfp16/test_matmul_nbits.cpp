@@ -1412,9 +1412,9 @@ static PostMixInputs postMixInputs(int64_t rows, int64_t B, int64_t H, bool fp32
 }
 
 // hidden 1000 starts every branch off a 32-group boundary (plain kernel plus
-// standalone quantizer); 1024..4096 take the 1024-thread kernel at 4 pairs,
-// 5120 the 256-thread one. The _prefetch entry, reading 1 MB + 128 KB ahead
-// in extra blocks, must write the same bytes.
+// standalone quantizer); 1024..5120 take the 1024-thread kernel at 4 pairs.
+// The _prefetch entry, reading 1 MB + 128 KB ahead in extra blocks, must
+// write the same bytes.
 static void postMixNormQuant() {
   constexpr int64_t B = 4;
   constexpr int64_t kPfW = 1 << 20, kPfS = 128 << 10;
@@ -1437,10 +1437,7 @@ static void postMixNormQuant() {
             const int rc1 = hip_hyper_connection_post_mix_norm_quant(
                 nullptr, in.streams, in.block, in.gate, in.mix, in.scale, resQ, normQ, rows,
                 B, H, fg, act, 1e-6f, q, s);
-            // At H=5120 the wide kernel declines. The unquantized branch-gated
-            // case uses the row kernel, whose reduction order differs from the
-            // 256-thread quantized path.
-            const int64_t norm_bound = H == 5120 && !mix && !fg ? 1 : 0;
+            const int64_t norm_bound = 0;
             const int64_t norm_ulps =
                 maxUlps(download(normRef, bytes), download(normQ, bytes), sizeof(__half));
             void *resP = alloc(bytes), *normP = alloc(bytes);
@@ -1474,7 +1471,7 @@ static void postMixNormQuant() {
 static void postMixNormRowCounts() {
   constexpr int64_t B = 4, kRows = 17;
   for (int fp32 : {0, 1})
-    for (int64_t H : {1024, 2560, 4096})
+    for (int64_t H : {1024, 2560, 4096, 5120})
       for (int variant : {0, 1}) {
         const bool mix = variant == 0, fg = variant == 1;
         PostMixInputs in =
