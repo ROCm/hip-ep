@@ -723,13 +723,6 @@ void populateMatMulIntegerConversionPatterns(RewritePatternSet &patterns,
 void populateCustomQdqCanonicalizationPatterns(RewritePatternSet &patterns,
                                                MLIRContext *ctx);
 
-/// Pre-lowering pattern set: fold `Transpose(perm=[..,r,r-2])` into a
-/// consuming `onnx.MatMul` as `hipdnn.transA` / `hipdnn.transB` so the
-/// runtime can apply the swap inside hipBLASLt. Sibling of GatherShapeFold;
-/// must run while ONNX ops are still present. See TransposeMatMulFold.cpp.
-void populateTransposeMatMulFoldPatterns(RewritePatternSet &patterns,
-                                         MLIRContext *ctx);
-
 /// Pre-lowering pattern set: fold the f16->f32 Casts on skip/gamma and the
 /// f32->f16 Cast on the output of an fp32 SkipSimplifiedLayerNormalization
 /// into the norm itself (mixed-dtype hip.skip_rms_norm). See
