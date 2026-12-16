@@ -282,20 +282,19 @@ int launchDense(void *stream, int formatId, const void *mmqActivation,
 
 /// Copies the first `packedK` values (whole Q8_1 blocks) of standard Q8_1
 /// rows `sourceK` long into the MMQ layout, `[sample][packedValues(packedK)
-/// / 128][row]`; row r from source row sourceRows[r] when given (a mixture
-/// of experts' rows sorted by expert). A last part of a 256-value step is
+/// / 128][row]`, `destinationRows` rows a block; row r from source row
+/// sourceRows[r] when given. A last part of a 256-value step is
 /// packed as mmqKernel reads it: the step shifted back to end at packedK, in
 /// the halves of it past the last whole step, the values the whole steps
 /// already hold zero (zero quants and scales).
 template <bool StoreSums>
-__global__ void
-packMmqQ8_1Kernel(const hip_q8_1_block_t *__restrict__ source,
-                  ActivationBlock *__restrict__ destination,
-                  const int32_t *__restrict__ sourceRows, int64_t M,
-                  int64_t packedK, int64_t sourceK) {
+__device__ __forceinline__ void
+packMmqQ8_1Word(const hip_q8_1_block_t *__restrict__ source,
+                ActivationBlock *__restrict__ destination,
+                const int32_t *__restrict__ sourceRows, int64_t M,
+                int64_t packedK, int64_t sourceK, int64_t destinationRows,
+                int64_t row, int64_t batch, int64_t valueBase) {
   const int64_t packed = packedValues(packedK);
-  const int64_t valueBase =
-      (static_cast<int64_t>(blockDim.x) * blockIdx.y + threadIdx.x) * 4;
   if (valueBase >= packed)
     return;
 
@@ -308,8 +307,6 @@ packMmqQ8_1Kernel(const hip_q8_1_block_t *__restrict__ source,
     value = packedK - (packed - lastStep) + (valueBase - lastStep);
   const bool zero = valueBase >= lastStep && value < lastStep;
 
-  const int64_t batch = blockIdx.z;
-  const int64_t row = blockIdx.x;
   const int64_t sourceRow = sourceRows ? sourceRows[row] : batch * M + row;
   const int64_t sourceBlock = value / HIP_Q8_1_BLOCK_ELEMENTS;
   const int quantIndex = static_cast<int>(valueBase % kActivationBlockValues);
@@ -321,7 +318,7 @@ packMmqQ8_1Kernel(const hip_q8_1_block_t *__restrict__ source,
   ActivationBlock &destinationValue =
       destination[(batch * (packed / kActivationBlockValues) +
                    valueBase / kActivationBlockValues) *
-                      M +
+                      destinationRows +
                   row];
   reinterpret_cast<int *>(destinationValue.qs)[quantIndex / sizeof(int)] =
       zero ? 0 : loadWord(sourceValue.qs + wordInBlock * sizeof(int));
@@ -336,9 +333,24 @@ packMmqQ8_1Kernel(const hip_q8_1_block_t *__restrict__ source,
   }
 }
 
+template <bool StoreSums>
+__global__ void
+packMmqQ8_1Kernel(const hip_q8_1_block_t *__restrict__ source,
+                  ActivationBlock *__restrict__ destination,
+                  const int32_t *__restrict__ sourceRows, int64_t M,
+                  int64_t packedK, int64_t sourceK, int64_t destinationRows) {
+  packMmqQ8_1Word<StoreSums>(
+      source, destination, sourceRows, M, packedK, sourceK, destinationRows,
+      blockIdx.x, blockIdx.z,
+      (static_cast<int64_t>(blockDim.x) * blockIdx.y + threadIdx.x) * 4);
+}
+
 int packMmqQ8_1(void *stream, bool storeSums, const void *quantizedActivation,
                 void *mmqActivation, const int32_t *sourceRows, int64_t M,
-                int64_t K, int64_t packedK, int64_t batchCount) {
+                int64_t K, int64_t packedK, int64_t batchCount,
+                int64_t destinationRows = 0) {
+  if (destinationRows == 0)
+    destinationRows = M;
   constexpr int threads = 128;
   const int64_t gridY =
       (packedValues(packedK) + threads * 4 - 1) / (threads * 4);
@@ -354,11 +366,11 @@ int packMmqQ8_1(void *stream, bool storeSums, const void *quantizedActivation,
   if (storeSums)
     hipLaunchKernelGGL((packMmqQ8_1Kernel<true>), grid, dim3(threads), 0,
                        static_cast<hipStream_t>(stream), source, destination,
-                       sourceRows, M, packedK, K);
+                       sourceRows, M, packedK, K, destinationRows);
   else
     hipLaunchKernelGGL((packMmqQ8_1Kernel<false>), grid, dim3(threads), 0,
                        static_cast<hipStream_t>(stream), source, destination,
-                       sourceRows, M, packedK, K);
+                       sourceRows, M, packedK, K, destinationRows);
   return static_cast<int>(hipGetLastError());
 }
 
@@ -700,6 +712,8 @@ struct MoeWorkspaceLayout {
   int64_t idsSrc = 0;
   int64_t packed = 0;
   int64_t tiles = 0;
+  // The tile tables _prepare lists for the narrow widths (16 and 32).
+  int64_t preparedTiles[2] = {0, 0};
   int64_t bytes = 0;
 };
 
@@ -723,53 +737,316 @@ MoeWorkspaceLayout moeWorkspaceLayout(int64_t rows, int64_t expertCount,
   // and one more an expert.
   layout.tiles = offset;
   offset += alignUp((rows / 16 + 1 + expertCount) * int64_t{sizeof(int32_t)});
+  for (int64_t &prepared : layout.preparedTiles) {
+    prepared = offset;
+    offset += alignUp((rows / 16 + 1 + expertCount) * int64_t{sizeof(int32_t)});
+  }
   layout.bytes = offset;
   return layout;
 }
 
-/// One wave per expert lists, in row order, the routed rows
+/// One workgroup per expert lists, in row order, the routed rows
 /// (`token * selected + route`) that chose it: their output rows, the
-/// activation rows they read, and the expert's bounds in that order.
-__global__ void moeRoutesKernel(const int32_t *__restrict__ expertIds,
-                                int32_t *__restrict__ expertBounds,
-                                int32_t *__restrict__ idsDst,
-                                int32_t *__restrict__ idsSrc, int rows,
-                                int selectedExperts, int activationRoutes,
-                                int expertCount, int *deviceErrorFlag) {
+/// activation rows they read, and the expert's bounds in that order. Each
+/// wave scans a contiguous segment of the rows, so the segments' counts give
+/// each wave where its own rows go.
+constexpr int kRoutesThreads = 256;
+constexpr int kRoutesMaxWaves = kRoutesThreads / 32;
+__global__ void __launch_bounds__(kRoutesThreads)
+    moeRoutesKernel(const int32_t *__restrict__ expertIds,
+                    int32_t *__restrict__ expertBounds,
+                    int32_t *__restrict__ idsDst, int32_t *__restrict__ idsSrc,
+                    int rows, int selectedExperts, int activationRoutes,
+                    int expertCount, int *deviceErrorFlag) {
+  __shared__ int waveBefore[kRoutesMaxWaves];
+  __shared__ int waveOwn[kRoutesMaxWaves];
   const int expert = blockIdx.x;
-  const int lane = threadIdx.x;
+  const int lane = threadIdx.x % warpSize;
+  const int wave = threadIdx.x / warpSize;
+  const int waves = blockDim.x / warpSize;
+  const int segment = (rows + waves - 1) / waves;
+  const int begin = min(rows, wave * segment);
+  const int end = min(rows, begin + segment);
   int before = 0;
   int own = 0;
-  for (int base = 0; base < rows; base += warpSize) {
+#pragma unroll 4
+  for (int base = begin; base < end; base += warpSize) {
     const int row = base + lane;
-    const int id = row < rows ? expertIds[row] : -1;
-    if (expert == 0 && row < rows && (id < 0 || id >= expertCount))
+    const int id = row < end ? expertIds[row] : -1;
+    if (expert == 0 && row < end && (id < 0 || id >= expertCount))
       atomicCAS(deviceErrorFlag, 0, -1);
     before += id >= 0 && id < expert;
     own += __popcll(__ballot(id == expert));
   }
   for (int offset = warpSize / 2; offset > 0; offset >>= 1)
     before += __shfl_xor(before, offset);
+  if (lane == 0) {
+    waveBefore[wave] = before;
+    waveOwn[wave] = own;
+  }
+  __syncthreads();
+  int totalBefore = 0;
+  int ownBefore = 0;
+  int totalOwn = 0;
+  for (int w = 0; w < waves; ++w) {
+    totalBefore += waveBefore[w];
+    ownBefore += w < wave ? waveOwn[w] : 0;
+    totalOwn += waveOwn[w];
+  }
 
-  int written = 0;
-  for (int base = 0; base < rows; base += warpSize) {
+  int written = totalBefore + ownBefore;
+#pragma unroll 4
+  for (int base = begin; base < end; base += warpSize) {
     const int row = base + lane;
-    const bool match = row < rows && expertIds[row] == expert;
+    const bool match = row < end && expertIds[row] == expert;
     const unsigned long long mask = __ballot(match);
     if (match) {
-      const int slot =
-          before + written + __popcll(mask & ((1ull << lane) - 1ull));
+      const int slot = written + __popcll(mask & ((1ull << lane) - 1ull));
       idsDst[slot] = row;
       idsSrc[slot] = row / selectedExperts * activationRoutes +
                      row % selectedExperts % activationRoutes;
     }
     written += __popcll(mask);
   }
-  if (lane == 0) {
-    expertBounds[expert] = before;
+  if (threadIdx.x == 0) {
+    expertBounds[expert] = totalBefore;
     if (expert == expertCount - 1)
-      expertBounds[expertCount] = before + own;
+      expertBounds[expertCount] = totalBefore + totalOwn;
   }
+}
+
+/// moeRoutesKernel's tables and the activation pack in one launch: block 0
+/// lists the routed rows (a histogram of the experts, its scan, and a
+/// scatter, all in shared memory), the other blocks pack, so the routing
+/// (latency-bound, one pass over the ids) runs beside the pack (bandwidth-
+/// bound) instead of before it. An expert's rows are listed in no particular
+/// order: each output row is its own column's products, whatever its tile.
+constexpr int kPrepareThreads = 1024;
+constexpr int kPreparePackWords = 2;
+constexpr int kPrepareIds = 8;
+template <bool StoreSums>
+__global__ void __launch_bounds__(kPrepareThreads)
+    moePrepareKernel(const int32_t *__restrict__ expertIds,
+                     int32_t *__restrict__ expertBounds,
+                     int32_t *__restrict__ idsDst,
+                     int32_t *__restrict__ idsSrc, int rows,
+                     int selectedExperts, int activationRoutes,
+                     int expertCount, int *deviceErrorFlag, bool vectorIds,
+                     const hip_q8_1_block_t *__restrict__ source,
+                     ActivationBlock *__restrict__ destination, int64_t M,
+                     int packedK, int sourceK,
+                     int32_t *__restrict__ tileTable16,
+                     int32_t *__restrict__ tileTable32) {
+  if (blockIdx.x != 0) {
+    // kPreparePackWords words a thread, a block's threads' consecutive: all
+    // the reads issued before the writes. Word w of a row is its values
+    // [4w, 4w + 4) in the packed layout (packMmqQ8_1Kernel's).
+    const int packed = static_cast<int>(packedValues(packedK));
+    const int rowWords = packed / 4;
+    const int total = static_cast<int>(M) * rowWords;
+    const int lastStep =
+        (packedK - 1) / kquant_mmq::kReductionStep * kquant_mmq::kReductionStep;
+    const int sourceBlocks = sourceK / HIP_Q8_1_BLOCK_ELEMENTS;
+    const int base = (blockIdx.x - 1) * kPrepareThreads * kPreparePackWords +
+                     threadIdx.x;
+    int qs[kPreparePackWords];
+    int ds[kPreparePackWords];
+    int at[kPreparePackWords];
+#pragma unroll
+    for (int k = 0; k < kPreparePackWords; ++k) {
+      const int linear = min(base + k * kPrepareThreads, total - 1);
+      const int row = linear / rowWords;
+      const int valueBase = (linear - row * rowWords) * 4;
+      int value = valueBase;
+      if (valueBase >= lastStep)
+        value = packedK - (packed - lastStep) + (valueBase - lastStep);
+      const bool zero = valueBase >= lastStep && value < lastStep;
+      const int *block = reinterpret_cast<const int *>(
+          source + static_cast<int64_t>(row) * sourceBlocks +
+          value / HIP_Q8_1_BLOCK_ELEMENTS);
+      const int q = block[1 + value % HIP_Q8_1_BLOCK_ELEMENTS / 4];
+      const int d = block[0];
+      qs[k] = zero ? 0 : q;
+      if constexpr (StoreSums)
+        ds[k] = zero ? 0 : d;
+      else
+        ds[k] = zero ? 0
+                     : __float_as_int(halfBitsToFloat(
+                           static_cast<uint16_t>(d & 0xffff)));
+      // The destination word, and whether it also stores its block's scale.
+      const int quantIndex = valueBase % kActivationBlockValues;
+      at[k] = ((valueBase / kActivationBlockValues) * rows + row) *
+                  (static_cast<int>(sizeof(ActivationBlock)) / 4) * 2 +
+              (quantIndex % HIP_Q8_1_BLOCK_ELEMENTS == 0 ? 1 : 0);
+    }
+#pragma unroll
+    for (int k = 0; k < kPreparePackWords; ++k) {
+      if (base + k * kPrepareThreads >= total)
+        break;
+      int *block = reinterpret_cast<int *>(destination) + (at[k] >> 1);
+      const int quantIndex = (base + k * kPrepareThreads) % rowWords * 4 %
+                             kActivationBlockValues;
+      block[4 + quantIndex / 4] = qs[k];
+      if (at[k] & 1)
+        block[quantIndex / HIP_Q8_1_BLOCK_ELEMENTS] = ds[k];
+    }
+    return;
+  }
+  extern __shared__ int prepareShared[];
+  int *bins = prepareShared;
+  // (Each thread's rows, and its 16- and 32-column tiles.)
+  int *partial = prepareShared + expertCount;
+  int *partial16 = partial + kPrepareThreads;
+  int *partial32 = partial16 + kPrepareThreads;
+  const int t = threadIdx.x;
+  for (int e = t; e < expertCount; e += kPrepareThreads)
+    bins[e] = 0;
+  __syncthreads();
+  // Every routed row's expert id, in an order of the rows: a chunk of
+  // kPrepareIds a thread at a time, its reads issued at once (in registers),
+  // as each dependent round trip runs beside the pack's traffic.
+  const auto forEachId = [&](auto &&f) {
+    constexpr int chunkRows = kPrepareThreads * kPrepareIds;
+    for (int chunk = 0; chunk < rows; chunk += chunkRows) {
+      int ids[kPrepareIds];
+      if (vectorIds) {
+        const int4 *ids4 = reinterpret_cast<const int4 *>(expertIds + chunk);
+        const int last = (min(rows - chunk, chunkRows) + 3) / 4 - 1;
+#pragma unroll
+        for (int v = 0; v < kPrepareIds / 4; ++v) {
+          const int4 q = ids4[min(t + v * kPrepareThreads, last)];
+          ids[4 * v + 0] = q.x;
+          ids[4 * v + 1] = q.y;
+          ids[4 * v + 2] = q.z;
+          ids[4 * v + 3] = q.w;
+        }
+      } else {
+        const int last = min(rows - chunk, chunkRows) - 1;
+#pragma unroll
+        for (int i = 0; i < kPrepareIds; ++i)
+          ids[i] = expertIds[chunk + min(t + i * kPrepareThreads, last)];
+      }
+#pragma unroll
+      for (int i = 0; i < kPrepareIds; ++i) {
+        const int row =
+            chunk + (vectorIds ? 4 * (t + i / 4 * kPrepareThreads) + i % 4
+                               : t + i * kPrepareThreads);
+        if (row < rows && row < chunk + chunkRows)
+          f(row, ids[i]);
+      }
+    }
+  };
+  bool invalid = false;
+  forEachId([&](int, int id) {
+    if (id < 0 || id >= expertCount)
+      invalid = true;
+    else
+      atomicAdd(&bins[id], 1);
+  });
+  if (invalid)
+    atomicCAS(deviceErrorFlag, 0, -1);
+  __syncthreads();
+  // Exclusive scan: each thread a contiguous chunk of the experts.
+  const int chunk = (expertCount + kPrepareThreads - 1) / kPrepareThreads;
+  const int first = min(expertCount, t * chunk);
+  const int last = min(expertCount, first + chunk);
+  int own = 0;
+  int own16 = 0;
+  int own32 = 0;
+  for (int e = first; e < last; ++e) {
+    const int count = bins[e];
+    own += count;
+    own16 += (count + 15) / 16;
+    own32 += (count + 31) / 32;
+  }
+  partial[t] = own;
+  partial16[t] = own16;
+  partial32[t] = own32;
+  __syncthreads();
+  for (int offset = 1; offset < kPrepareThreads; offset <<= 1) {
+    const bool add = t >= offset;
+    const int value = add ? partial[t - offset] : 0;
+    const int value16 = add ? partial16[t - offset] : 0;
+    const int value32 = add ? partial32[t - offset] : 0;
+    __syncthreads();
+    partial[t] += value;
+    partial16[t] += value16;
+    partial32[t] += value32;
+    __syncthreads();
+  }
+  int running = partial[t] - own;
+  int running16 = partial16[t] - own16;
+  int running32 = partial32[t] - own32;
+  for (int e = first; e < last; ++e) {
+    const int count = bins[e];
+    bins[e] = running;
+    expertBounds[e] = running;
+    running += count;
+    // moeTileTableKernel's tables for J = 16 and 32: (expert, tile) pairs.
+    for (int tile = 0; tile < (count + 15) / 16; ++tile)
+      tileTable16[running16 + tile] = (e << 16) | tile;
+    running16 += (count + 15) / 16;
+    for (int tile = 0; tile < (count + 31) / 32; ++tile)
+      tileTable32[running32 + tile] = (e << 16) | tile;
+    running32 += (count + 31) / 32;
+  }
+  if (t == kPrepareThreads - 1)
+    expertBounds[expertCount] = partial[t];
+  // The grid's column tiles past the experts' run none.
+  const int entries16 = (rows + 15) / 16 + expertCount;
+  const int entries32 = (rows + 31) / 32 + expertCount;
+  for (int i = partial16[kPrepareThreads - 1] + t; i < entries16;
+       i += kPrepareThreads)
+    tileTable16[i] = -1;
+  for (int i = partial32[kPrepareThreads - 1] + t; i < entries32;
+       i += kPrepareThreads)
+    tileTable32[i] = -1;
+  __syncthreads();
+  forEachId([&](int row, int id) {
+    if (id < 0 || id >= expertCount)
+      return;
+    const int slot = atomicAdd(&bins[id], 1);
+    idsDst[slot] = row;
+    idsSrc[slot] = row / selectedExperts * activationRoutes +
+                   row % selectedExperts % activationRoutes;
+  });
+}
+
+/// Whether moePrepareKernel runs a routed product's prepare (its shared
+/// tables and 32-bit indices fit) - and lists the tile tables of 16 and 32
+/// columns the products then read - for `rows` routed rows of K values.
+/// The shared memory a workgroup may take on the current device (the fused
+/// preparation does not raise the kernel's limit), queried once per device.
+int64_t sharedMemoryPerBlock() {
+  constexpr int kDevices = 64;
+  static std::atomic<int64_t> cached[kDevices] = {};
+  int device = 0;
+  if (hipGetDevice(&device) != hipSuccess || device < 0)
+    return 0;
+  if (device < kDevices && cached[device].load() > 0)
+    return cached[device].load();
+  int bytes = 0;
+  if (hipDeviceGetAttribute(&bytes, hipDeviceAttributeMaxSharedMemoryPerBlock,
+                            device) != hipSuccess)
+    return 0;
+  if (device < kDevices)
+    cached[device].store(bytes);
+  return bytes;
+}
+
+bool preparesInOneLaunch(int64_t rows, int64_t expertCount, int64_t K,
+                         int formatId) {
+  const int64_t packed = packedValues(mmqValues(K, formatId));
+  const int64_t sharedLimit = sharedMemoryPerBlock();
+  return packed > 0 &&
+         (expertCount + 3 * kPrepareThreads) * int64_t{sizeof(int)} <=
+             std::min<int64_t>(64 * 1024, sharedLimit) &&
+         rows * (K / HIP_Q8_1_BLOCK_ELEMENTS) * HIP_Q8_1_BLOCK_SIZE /
+                 int64_t{sizeof(int)} <=
+             std::numeric_limits<int>::max() &&
+         rows * (packed / kActivationBlockValues) *
+                 int64_t{sizeof(ActivationBlock)} / 2 <=
+             std::numeric_limits<int>::max();
 }
 
 } // namespace
@@ -782,7 +1059,9 @@ extern "C" int hip_kquant_mmq_moe_is_supported(int64_t token_count,
   // The grid spans every expert's column tiles, of 16 rows at the narrowest.
   if (token_count < kMinInputRows || selected_experts <= 0 ||
       expert_count <= 0 || rows > std::numeric_limits<int>::max() / 2 ||
-      (rows + 15) / 16 + expert_count > 65535)
+      (rows + 15) / 16 + expert_count > 65535 ||
+      // A tile table entry holds its expert in the top 15 bits of an int32_t.
+      expert_count > 32768)
     return 0;
   // The tile width is chosen for the rows an expert sees on average, as
   // llama.cpp does on RDNA 3; any width runs any row count.
@@ -817,18 +1096,78 @@ extern "C" int hip_kquant_mmq_moe_prepare(
   auto *idsDst = reinterpret_cast<int32_t *>(base + layout.idsDst);
   auto *idsSrc = reinterpret_cast<int32_t *>(base + layout.idsSrc);
   (void)hipGetLastError();
+  // Routes and pack in one launch, where its grid and shared tables fit.
+  const int64_t packedK = mmqValues(K, format_id);
+  const int64_t tokenRows = token_count * activation_routes;
+  const int64_t packWords = tokenRows * (packedValues(packedK) / 4);
+  const int64_t packBlocks = (packWords + kPrepareThreads * kPreparePackWords - 1) /
+                             (kPrepareThreads * kPreparePackWords);
+  const size_t prepareShared =
+      static_cast<size_t>(expert_count + 3 * kPrepareThreads) * sizeof(int);
+  auto *tileTable16 =
+      reinterpret_cast<int32_t *>(base + layout.preparedTiles[0]);
+  auto *tileTable32 =
+      reinterpret_cast<int32_t *>(base + layout.preparedTiles[1]);
+  // (Activations at a 4-byte boundary: the pack reads them a word at a
+  // time.)
+  const bool fast = kquant_mmq::fastRouted(format_id);
+  const bool oneLaunch =
+      fast && preparesInOneLaunch(rows, expert_count, K, format_id);
+  if (oneLaunch &&
+      reinterpret_cast<uintptr_t>(quantized_activations) % sizeof(int) == 0) {
+    const bool vectorIds =
+        rows % 4 == 0 && reinterpret_cast<uintptr_t>(expert_ids) % 16 == 0;
+    const auto launch = [&](auto kernel) {
+      hipLaunchKernelGGL(
+          kernel, dim3(static_cast<unsigned>(1 + packBlocks)),
+          dim3(kPrepareThreads), prepareShared,
+          static_cast<hipStream_t>(stream), expert_ids, expertBounds, idsDst,
+          idsSrc, static_cast<int>(rows), static_cast<int>(selected_experts),
+          static_cast<int>(activation_routes), static_cast<int>(expert_count),
+          static_cast<int *>(device_error_flag), vectorIds,
+          static_cast<const hip_q8_1_block_t *>(quantized_activations),
+          reinterpret_cast<ActivationBlock *>(base + layout.packed), tokenRows,
+          static_cast<int>(packedK), static_cast<int>(K), tileTable16,
+          tileTable32);
+    };
+    if (kquant_mmq::readsSums(format_id))
+      launch(moePrepareKernel<true>);
+    else
+      launch(moePrepareKernel<false>);
+    return static_cast<int>(hipGetLastError());
+  }
   hipLaunchKernelGGL(moeRoutesKernel, dim3(static_cast<unsigned>(expert_count)),
-                     dim3(32), 0, static_cast<hipStream_t>(stream), expert_ids,
+                     dim3(kRoutesThreads), 0, static_cast<hipStream_t>(stream),
+                     expert_ids,
                      expertBounds, idsDst, idsSrc, static_cast<int>(rows),
                      static_cast<int>(selected_experts),
                      static_cast<int>(activation_routes),
                      static_cast<int>(expert_count),
                      static_cast<int *>(device_error_flag));
+  // The narrow widths' tile tables, as moePrepareKernel lists them, where
+  // the products read them.
+  if (oneLaunch)
+    for (const int J : {16, 32})
+      kquant_mmq::moeTileTableKernel<><<<1, kquant_mmq::kTileTableThreads, 0,
+                                         static_cast<hipStream_t>(stream)>>>(
+          expertBounds, static_cast<int>(expert_count), J,
+          J == 16 ? tileTable16 : tileTable32,
+          static_cast<int>((rows + J - 1) / J + expert_count));
   if (const hipError_t error = hipGetLastError(); error != hipSuccess)
     return static_cast<int>(error);
+  // Other formats: the rows sorted by expert, each route's own (the
+  // products read them in order).
+  if (!fast)
+    return packMmqQ8_1(stream, kquant_mmq::readsSums(format_id),
+                       quantized_activations, base + layout.packed, idsSrc,
+                       rows, K, mmqValues(K, format_id), /*batchCount=*/1);
+  // Each distinct activation row once, unsorted: the products gather the
+  // rows through idsSrc. A gated product's routes share their token's row.
   return packMmqQ8_1(stream, kquant_mmq::readsSums(format_id),
-                     quantized_activations, base + layout.packed, idsSrc, rows,
-                     K, mmqValues(K, format_id), /*batchCount=*/1);
+                     quantized_activations, base + layout.packed,
+                     /*sourceRows=*/nullptr, token_count * activation_routes, K,
+                     mmqValues(K, format_id), /*batchCount=*/1,
+                     /*destinationRows=*/rows);
 }
 
 namespace {
@@ -846,11 +1185,21 @@ MmqProblem routedProblem(const void *workspace, const void *packed_weights,
   problem.weights = packed_weights;
   problem.activation = reinterpret_cast<const int *>(base + layout.packed);
   problem.idsDst = reinterpret_cast<const int32_t *>(base + layout.idsDst);
+  // (Gathered only by the fast-path formats, which _prepare packs unsorted.)
+  if (kquant_mmq::fastRouted(format_id))
+    problem.idsSrc = reinterpret_cast<const int32_t *>(base + layout.idsSrc);
   problem.expertBounds =
       reinterpret_cast<const int32_t *>(base + layout.expertBounds);
   // (The matmul lists its tiles in the workspace's last region.)
   problem.tileTable =
       reinterpret_cast<int32_t *>(const_cast<char *>(base) + layout.tiles);
+  if (kquant_mmq::fastRouted(format_id) &&
+      preparesInOneLaunch(rows, expert_count, K, format_id)) {
+    problem.preparedTileTables[0] =
+        reinterpret_cast<const int32_t *>(base + layout.preparedTiles[0]);
+    problem.preparedTileTables[1] =
+        reinterpret_cast<const int32_t *>(base + layout.preparedTiles[1]);
+  }
   problem.output = output;
   problem.rows = static_cast<int>(N);
   problem.K = static_cast<int>(mmqValues(K, format_id));
