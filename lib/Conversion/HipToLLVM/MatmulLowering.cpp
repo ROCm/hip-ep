@@ -96,9 +96,9 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
         llvm::all_of(AType.getShape().drop_back(2), isUnitDim);
     const bool bIsOneMatrix =
         llvm::all_of(BType.getShape().drop_back(2), isUnitDim);
-    Type elemType = AType.getElementType();
+    Type aElemType = AType.getElementType();
     if (aIsOneMatrix && !bIsOneMatrix &&
-        (elemType.isF32() || elemType.isF16())) {
+        (aElemType.isF32() || aElemType.isF16())) {
       Value bBatch = createI64Const(1);
       for (int64_t i : llvm::seq<int64_t>(0, BRank - 2))
         bBatch = LLVM::MulOp::create(rewriter, loc, bBatch,
@@ -123,7 +123,7 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
           N,
           K,
           bBatch,
-          createI64Const(elemType.getIntOrFloatBitWidth() / 8),
+          createI64Const(aElemType.getIntOrFloatBitWidth() / 8),
           createI64Const(0),
           bStride,
           createI64Const(transA),
