@@ -117,6 +117,18 @@ __host__ __device__ constexpr int blockBytes(int format) {
 /// Whether the format's activations carry partial sums (DS4): those whose
 /// blocks have a minimum or offset, and Q4_0, which llama.cpp gives the DS4
 /// layout too (reading only its scales).
+/// The formats whose routed products take the fast path - activations packed
+/// once unsorted and gathered, the pipelined narrow tile, the width planned
+/// for the routes' spread: those it was measured faster on (gfx1151, 456
+/// shapes); the others keep the sorted path (Q4_0, IQ4_XS and MXFP4 were
+/// up to 2x slower on it).
+__host__ __device__ constexpr bool fastRouted(int format) {
+  return format == HIP_KQUANT_FORMAT_Q4_K ||
+         format == HIP_KQUANT_FORMAT_Q5_K ||
+         format == HIP_KQUANT_FORMAT_Q6_K ||
+         format == HIP_KQUANT_FORMAT_Q5_1 || format == HIP_KQUANT_FORMAT_Q8_0;
+}
+
 __host__ __device__ constexpr bool readsSums(int format) {
   return format == HIP_KQUANT_FORMAT_Q4_K ||
          format == HIP_KQUANT_FORMAT_Q5_K ||
@@ -1861,7 +1873,15 @@ __global__ void __launch_bounds__(tileThreads(Format, J), 2)
   constexpr int halfStepBlocks = blocksPerStep / 2;
   const int partBlocks = stepBlocks % blocksPerStep;
   const int steps = (stepBlocks + blocksPerStep - 1) / blocksPerStep;
-  if constexpr (J <= 32 && activationSums(Format, J) == 0) {
+  // Pipelined: the narrow tiles of a fast-path format's routed (gathered)
+  // products; dense and sorted products keep the loop below.
+  constexpr bool pipelinable =
+      J <= 32 && activationSums(Format, J) == 0 && fastRouted(Format);
+  bool pipelined = false;
+  if constexpr (pipelinable)
+    pipelined = idsSrc != nullptr;
+  if (pipelined) {
+  if constexpr (pipelinable) {
     // Software-pipelined: step s + 1's weight and activation reads are
     // issued before step s's products (the narrow tiles a routed product
     // takes, where a step's few products cannot hide its reads otherwise).
@@ -1955,6 +1975,7 @@ __global__ void __launch_bounds__(tileThreads(Format, J), 2)
       }
       yCur = yNext;
     }
+  }
   } else if (!idsSrc) {
   // Sorted or dense activations: the loop as it was before gathers (its
   // code is what the wide tiles of dense products measured fastest with).

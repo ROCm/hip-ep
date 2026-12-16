@@ -1088,8 +1088,9 @@ extern "C" int hip_kquant_mmq_moe_prepare(
       reinterpret_cast<int32_t *>(base + layout.preparedTiles[1]);
   // (Activations at a 4-byte boundary: the pack reads them a word at a
   // time.)
+  const bool fast = kquant_mmq::fastRouted(format_id);
   const bool oneLaunch =
-      preparesInOneLaunch(rows, expert_count, K, format_id);
+      fast && preparesInOneLaunch(rows, expert_count, K, format_id);
   if (oneLaunch &&
       reinterpret_cast<uintptr_t>(quantized_activations) % sizeof(int) == 0) {
     const bool vectorIds =
@@ -1132,6 +1133,12 @@ extern "C" int hip_kquant_mmq_moe_prepare(
           static_cast<int>((rows + J - 1) / J + expert_count));
   if (const hipError_t error = hipGetLastError(); error != hipSuccess)
     return static_cast<int>(error);
+  // Other formats: the rows sorted by expert, each route's own (the
+  // products read them in order).
+  if (!fast)
+    return packMmqQ8_1(stream, kquant_mmq::readsSums(format_id),
+                       quantized_activations, base + layout.packed, idsSrc,
+                       rows, K, mmqValues(K, format_id), /*batchCount=*/1);
   // Each distinct activation row once, unsorted: the products gather the
   // rows through idsSrc. A gated product's routes share their token's row.
   return packMmqQ8_1(stream, kquant_mmq::readsSums(format_id),
@@ -1156,13 +1163,16 @@ MmqProblem routedProblem(const void *workspace, const void *packed_weights,
   problem.weights = packed_weights;
   problem.activation = reinterpret_cast<const int *>(base + layout.packed);
   problem.idsDst = reinterpret_cast<const int32_t *>(base + layout.idsDst);
-  problem.idsSrc = reinterpret_cast<const int32_t *>(base + layout.idsSrc);
+  // (Gathered only by the fast-path formats, which _prepare packs unsorted.)
+  if (kquant_mmq::fastRouted(format_id))
+    problem.idsSrc = reinterpret_cast<const int32_t *>(base + layout.idsSrc);
   problem.expertBounds =
       reinterpret_cast<const int32_t *>(base + layout.expertBounds);
   // (The matmul lists its tiles in the workspace's last region.)
   problem.tileTable =
       reinterpret_cast<int32_t *>(const_cast<char *>(base) + layout.tiles);
-  if (preparesInOneLaunch(rows, expert_count, K, format_id)) {
+  if (kquant_mmq::fastRouted(format_id) &&
+      preparesInOneLaunch(rows, expert_count, K, format_id)) {
     problem.preparedTileTables[0] =
         reinterpret_cast<const int32_t *>(base + layout.preparedTiles[0]);
     problem.preparedTileTables[1] =

@@ -40,7 +40,7 @@ hipdnn_ep::KquantMmqRequest autotuneRequest(int format, const MmqProblem &p) {
   // takes 32-column tiles, not 16 that four experts in ten need twice).
   // Wider means keep the table's width for the mean.
   int columns = p.idsDst ? p.columnsForTile : p.columns;
-  if (p.idsDst) {
+  if (p.idsDst && kquant_mmq::fastRouted(format)) {
     int spread = 0;
     while ((spread + 1) * (spread + 1) <= p.columnsForTile)
       ++spread;
