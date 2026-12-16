@@ -24,7 +24,7 @@ module {
         {scale = 0.0 : f32}
     // CHECK-LABEL: llvm.func @gdn_packed
     // CHECK: %[[NULL:.*]] = llvm.mlir.zero : !llvm.ptr
-    // CHECK: llvm.call @wrap_gated_delta_net(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %[[NULL]], %{{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, f32, i64, i64) -> i32
+    // CHECK: llvm.call @wrap_gated_delta_net(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %[[NULL]], %{{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, f32, i64, i64, i64) -> i32
     return
   }
 
@@ -49,6 +49,36 @@ module {
         {scale = 0.0 : f32}
     // CHECK-LABEL: llvm.func @gdn_varlen
     // CHECK-NOT: llvm.mlir.zero
-    // CHECK: llvm.call @wrap_gated_delta_net(%{{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, f32, i64, i64) -> i32
+    // CHECK: llvm.call @wrap_gated_delta_net(%{{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, f32, i64, i64, i64) -> i32
     return
-  }}
+  }
+
+  // f16 decay and beta that are the halves of one [1, 1, 96] projection: the
+  // call gets each view's first element (aligned pointer + offset), gate_f16
+  // and the shared token stride 96.
+  func.func @gdn_strided_f16_gates(
+      %ctx: !hip.context,
+      %qkv: memref<1x1x10240xf16, 1>,
+      %decay: memref<1x1x48xf16, strided<[96, 96, 1]>, 1>,
+      %beta: memref<1x1x48xf16, strided<[96, 96, 1], offset: 48>, 1>,
+      %state: memref<1x48x128x128xf32, 1>,
+      %a_log: memref<48xf32, 1>,
+      %dt_bias: memref<48xf32, 1>,
+      %out: memref<1x1x48x128xf16, 1>,
+      %final: memref<1x48x128x128xf32, 1>) {
+    hip.gated_delta_net(%ctx)
+        ins(%qkv, %decay, %beta, %state, %a_log, %dt_bias :
+            memref<1x1x10240xf16, 1>,
+            memref<1x1x48xf16, strided<[96, 96, 1]>, 1>,
+            memref<1x1x48xf16, strided<[96, 96, 1], offset: 48>, 1>,
+            memref<1x48x128x128xf32, 1>, memref<48xf32, 1>, memref<48xf32, 1>)
+        outs(%out, %final : memref<1x1x48x128xf16, 1>,
+                            memref<1x48x128x128xf32, 1>)
+        {scale = 0.0 : f32}
+    // CHECK-LABEL: llvm.func @gdn_strided_f16_gates
+    // CHECK-COUNT-2: llvm.getelementptr inbounds {{.*}} f16
+    // CHECK: %[[STRIDE:.*]] = llvm.mlir.constant(96 : i64) : i64
+    // CHECK: llvm.call @wrap_gated_delta_net({{.*}}, %[[STRIDE]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, f32, i64, i64, i64) -> i32
+    return
+  }
+}

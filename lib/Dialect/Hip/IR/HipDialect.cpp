@@ -4395,11 +4395,14 @@ LogicalResult GatedDeltaNetOp::verify() {
     gateShape.push_back(batch);
     outputShape.push_back(batch);
   }
-  // packed_gates: decay and beta are both the f16 [.., 2*Hv] projection.
-  const bool packedGates = getPackedGates();
-  gateShape.append({seq, packedGates ? 2 * numHeadsV : numHeadsV});
+  gateShape.append({seq, numHeadsV});
   outputShape.append({seq, numHeadsV, headSizeV});
-  Type gateElem = packedGates ? Type(Float16Type::get(getContext())) : f32;
+  // decay and beta: f32 or f16 alike.
+  Type gateElem = cast<ShapedType>(getDecay().getType()).getElementType();
+  if (!gateElem.isF32() && !gateElem.isF16()) {
+    return emitOpError("decay must have element type f32 or f16, got ")
+           << gateElem;
+  }
 
   if (failed(check(getInitialState(), "initial_state", f32,
                    {batch, numHeadsV, headSizeV, headSizeQk})) ||

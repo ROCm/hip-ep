@@ -440,3 +440,97 @@ func.func @concat_17_inputs_split(%ctx: !hip.context, %a0: memref<2x1xf32, strid
     outs(%out : memref<2x17xf32>) {axis = 1 : i64}
   return
 }
+
+// ----------------------------------------------------------------------------
+// hip.gated_delta_net reads f16 decay and beta through offset pointers and one
+// token stride, so the halves of one f16 gate projection are read in place.
+// ----------------------------------------------------------------------------
+// CHECK-LABEL: func.func @gated_delta_net_gate_views_untouched
+// CHECK-NOT:     memref.alloc
+// CHECK-NOT:     memref.copy
+// CHECK:         hip.gated_delta_net
+// CHECK-SAME:      memref<1x1x48xf16, strided<[96, 96, 1]>>, memref<1x1x48xf16, strided<[96, 96, 1], offset: 48>>
+// CHECK:         return
+func.func @gated_delta_net_gate_views_untouched(
+    %ctx: !hip.context,
+    %qkv: memref<1x1x10240xf16>,
+    %gates: memref<1x1x96xf16>,
+    %state: memref<1x48x128x128xf32>,
+    %a_log: memref<48xf32>,
+    %dt_bias: memref<48xf32>,
+    %out: memref<1x1x48x128xf16>,
+    %final: memref<1x48x128x128xf32>) {
+  %decay = memref.subview %gates[0, 0, 0][1, 1, 48][1, 1, 1]
+      : memref<1x1x96xf16> to memref<1x1x48xf16, strided<[96, 96, 1]>>
+  %beta = memref.subview %gates[0, 0, 48][1, 1, 48][1, 1, 1]
+      : memref<1x1x96xf16>
+        to memref<1x1x48xf16, strided<[96, 96, 1], offset: 48>>
+  hip.gated_delta_net(%ctx)
+      ins(%qkv, %decay, %beta, %state, %a_log, %dt_bias :
+          memref<1x1x10240xf16>, memref<1x1x48xf16, strided<[96, 96, 1]>>,
+          memref<1x1x48xf16, strided<[96, 96, 1], offset: 48>>,
+          memref<1x48x128x128xf32>, memref<48xf32>, memref<48xf32>)
+      outs(%out, %final : memref<1x1x48x128xf16>, memref<1x48x128x128xf32>)
+      {scale = 0.0 : f32}
+  return
+}
+
+// Dynamic batch and sequence: the views keep the full extent of both.
+// CHECK-LABEL: func.func @gated_delta_net_dynamic_gate_views_untouched
+// CHECK-NOT:     memref.copy
+// CHECK:         hip.gated_delta_net
+func.func @gated_delta_net_dynamic_gate_views_untouched(
+    %ctx: !hip.context,
+    %qkv: memref<?x?x10240xf16>,
+    %gates: memref<?x?x96xf16>,
+    %state: memref<?x48x128x128xf32>,
+    %a_log: memref<48xf32>,
+    %dt_bias: memref<48xf32>,
+    %out: memref<?x?x48x128xf16>,
+    %final: memref<?x48x128x128xf32>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %b = memref.dim %gates, %c0 : memref<?x?x96xf16>
+  %l = memref.dim %gates, %c1 : memref<?x?x96xf16>
+  %decay = memref.subview %gates[0, 0, 0][%b, %l, 48][1, 1, 1]
+      : memref<?x?x96xf16> to memref<?x?x48xf16, strided<[?, 96, 1]>>
+  %beta = memref.subview %gates[0, 0, 48][%b, %l, 48][1, 1, 1]
+      : memref<?x?x96xf16> to memref<?x?x48xf16, strided<[?, 96, 1], offset: 48>>
+  hip.gated_delta_net(%ctx)
+      ins(%qkv, %decay, %beta, %state, %a_log, %dt_bias :
+          memref<?x?x10240xf16>, memref<?x?x48xf16, strided<[?, 96, 1]>>,
+          memref<?x?x48xf16, strided<[?, 96, 1], offset: 48>>,
+          memref<?x48x128x128xf32>, memref<48xf32>, memref<48xf32>)
+      outs(%out, %final : memref<?x?x48x128xf16>, memref<?x48x128x128xf32>)
+      {scale = 0.0 : f32}
+  return
+}
+
+// A view that drops tokens has a batch stride the runtime cannot derive, so
+// both gates are copied.
+// CHECK-LABEL: func.func @gated_delta_net_partial_gate_views_promoted
+// CHECK-COUNT-2: memref.copy
+// CHECK:         hip.gated_delta_net
+func.func @gated_delta_net_partial_gate_views_promoted(
+    %ctx: !hip.context,
+    %qkv: memref<2x3x10240xf16>,
+    %gates: memref<2x4x96xf16>,
+    %state: memref<2x48x128x128xf32>,
+    %a_log: memref<48xf32>,
+    %dt_bias: memref<48xf32>,
+    %out: memref<2x3x48x128xf16>,
+    %final: memref<2x48x128x128xf32>) {
+  %decay = memref.subview %gates[0, 0, 0][2, 3, 48][1, 1, 1]
+      : memref<2x4x96xf16> to memref<2x3x48xf16, strided<[384, 96, 1]>>
+  %beta = memref.subview %gates[0, 0, 48][2, 3, 48][1, 1, 1]
+      : memref<2x4x96xf16>
+        to memref<2x3x48xf16, strided<[384, 96, 1], offset: 48>>
+  hip.gated_delta_net(%ctx)
+      ins(%qkv, %decay, %beta, %state, %a_log, %dt_bias :
+          memref<2x3x10240xf16>, memref<2x3x48xf16, strided<[384, 96, 1]>>,
+          memref<2x3x48xf16, strided<[384, 96, 1], offset: 48>>,
+          memref<2x48x128x128xf32>, memref<48xf32>, memref<48xf32>)
+      outs(%out, %final : memref<2x3x48x128xf16>, memref<2x48x128x128xf32>)
+      {scale = 0.0 : f32}
+  return
+}

@@ -369,15 +369,15 @@ def test_gated_delta_net_cu_seqlens(model_runner, Hq, Hv, dk, dv, seq_lens, dtyp
     compare_outputs(actual[1:], expected[1:], atol=state_tol[0], rtol=state_tol[1])
 
 
-def _packed_gate_io(Hq, Hv, dk, dv, B, L):
+def _f16_gate_io(Hq, Hv, dk, dv, B, L):
     inputs, outputs = _io(Hq, Hv, dk, dv, B, L, TP.FLOAT16)
     gates = helper.make_tensor_value_info("gates", TP.FLOAT16, [B, L, 2 * Hv])
     return [inputs[0], gates, inputs[3]], outputs
 
 
-def _packed_gate_nodes():
-    """decay, beta = Cast<f32>(Split(gates)), the exporter's form of the gate
-    projection that the GatedDeltaNet gate fold feeds to the op whole."""
+def _f16_gate_nodes():
+    """decay, beta = Cast<f32>(Split(gates)): the op reads the f16 halves of
+    the gate projection in place."""
     return [
         helper.make_node("Split", ["gates", "gsplit"], ["decay16", "beta16"], axis=-1),
         helper.make_node("Cast", ["decay16"], ["decay"], to=TP.FLOAT),
@@ -385,7 +385,7 @@ def _packed_gate_nodes():
     ]
 
 
-_PACKED_GATE_CASES = [
+_F16_GATE_CASES = [
     # (Hq, Hv, dk, dv, B, L): the Qwen4-35B-A3B linear-attention shape at one
     # decode token, a short multi-token call, the chunked prefill and a batch.
     (16, 32, 128, 128, 1, 1),
@@ -397,13 +397,12 @@ _PACKED_GATE_CASES = [
 
 @pytest.mark.parametrize(
     "Hq,Hv,dk,dv,B,L",
-    _PACKED_GATE_CASES,
+    _F16_GATE_CASES,
     ids=[
-        f"hq{c[0]}_hv{c[1]}_dk{c[2]}_dv{c[3]}_b{c[4]}_l{c[5]}"
-        for c in _PACKED_GATE_CASES
+        f"hq{c[0]}_hv{c[1]}_dk{c[2]}_dv{c[3]}_b{c[4]}_l{c[5]}" for c in _F16_GATE_CASES
     ],
 )
-def test_gated_delta_net_packed_gates(model_runner, Hq, Hv, dk, dv, B, L):
+def test_gated_delta_net_f16_gates(model_runner, Hq, Hv, dk, dv, B, L):
     rng = np.random.default_rng(2468 + L)
 
     def u(*shape):
@@ -417,11 +416,11 @@ def test_gated_delta_net_packed_gates(model_runner, Hq, Hv, dk, dv, B, L):
     a_log = (0.1 * u(Hv)).astype(np.float32)
     dt_bias = (0.1 * u(Hv)).astype(np.float32)
 
-    inputs, outputs = _packed_gate_io(Hq, Hv, dk, dv, B, L)
+    inputs, outputs = _f16_gate_io(Hq, Hv, dk, dv, B, L)
     gsplit = helper.make_tensor("gsplit", TP.INT64, [2], [Hv, Hv])
     model = _finish(
         make_model_from_nodes(
-            _packed_gate_nodes() + [_gdn_node("")],
+            _f16_gate_nodes() + [_gdn_node("")],
             inputs,
             outputs,
             [
@@ -434,7 +433,7 @@ def test_gated_delta_net_packed_gates(model_runner, Hq, Hv, dk, dv, B, L):
     )
     reference = _finish(
         make_model_from_nodes(
-            _packed_gate_nodes()
+            _f16_gate_nodes()
             + _dense_nodes(
                 "",
                 "query",
@@ -461,7 +460,7 @@ def test_gated_delta_net_packed_gates(model_runner, Hq, Hv, dk, dv, B, L):
     compare_outputs(actual[1:], expected[1:], atol=state_tol[0], rtol=state_tol[1])
 
 
-def _with_packed_gates(model, Hv, T):
+def _with_f16_gates(model, Hv, T):
     """The same model fed decay and beta from Cast<f32>(Split(gates)) of an
     f16 [T, 2*Hv] input instead of as f32 inputs."""
     graph = model.graph
@@ -470,7 +469,7 @@ def _with_packed_gates(model, Hv, T):
     inputs.insert(at, helper.make_tensor_value_info("gates", TP.FLOAT16, [T, 2 * Hv]))
     del graph.input[:]
     graph.input.extend(inputs)
-    for node in reversed(_packed_gate_nodes()):
+    for node in reversed(_f16_gate_nodes()):
         graph.node.insert(0, node)
     graph.initializer.append(helper.make_tensor("gsplit", TP.INT64, [2], [Hv, Hv]))
     return model
@@ -479,8 +478,8 @@ def _with_packed_gates(model, Hv, T):
 @pytest.mark.parametrize(
     "seq_lens", [(130, 7), (5, 1, 0, 9)], ids=["chunked", "recurrent"]
 )
-def test_gated_delta_net_packed_gates_cu_seqlens(model_runner, seq_lens):
-    """Packed gates on a ragged batch: the mean length picks the chunked
+def test_gated_delta_net_f16_gates_cu_seqlens(model_runner, seq_lens):
+    """f16 gate views on a ragged batch: the mean length picks the chunked
     kernel (which needs the gates unpacked to f32) or the recurrent one."""
     Hq, Hv, dk, dv = 16, 32, 128, 128
     total, B = sum(seq_lens), len(seq_lens)
@@ -499,8 +498,8 @@ def test_gated_delta_net_packed_gates_cu_seqlens(model_runner, seq_lens):
     dt_bias = (0.1 * u(Hv)).astype(np.float32)
 
     args = (Hq, Hv, dk, dv, seq_lens, TP.FLOAT16, a_log, dt_bias)
-    model = _with_packed_gates(_make_ragged_gdn_model(*args), Hv, total)
-    reference = _with_packed_gates(_make_ragged_reference_model(*args), Hv, total)
+    model = _with_f16_gates(_make_ragged_gdn_model(*args), Hv, total)
+    reference = _with_f16_gates(_make_ragged_reference_model(*args), Hv, total)
     actual, expected = model_runner.run_sample(
         model, [query, cu, gates, initial_state], reference_model=reference
     )
