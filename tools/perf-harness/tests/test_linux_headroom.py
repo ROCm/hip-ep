@@ -5,6 +5,8 @@
 """Evidence requirements for the Linux headroom path."""
 
 from copy import deepcopy
+import hashlib
+import json
 
 import pytest
 
@@ -21,6 +23,19 @@ def pairs(wins=30, gain=10):
         }
         for i in range(30)
     ]
+
+
+def test_capture_identifier_is_portable(tmp_path):
+    raw = tmp_path / "raw" / "host"
+    raw.mkdir(parents=True)
+    (raw / "123_results.json").write_bytes(b"test-dispatches")
+    entries = [
+        ["host/123_results.json", hashlib.sha256(b"test-dispatches").hexdigest()]
+    ]
+    expected = hashlib.sha256(
+        json.dumps(entries, separators=(",", ":")).encode()
+    ).hexdigest()
+    assert linux_headroom.capture_digest(tmp_path) == expected
 
 
 def matching_evidence():

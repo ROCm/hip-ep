@@ -53,7 +53,7 @@ def capture_digest(path: Path) -> str:
         with file.open("rb") as stream:
             digests.append(
                 (
-                    str(file.relative_to(raw)),
+                    file.relative_to(raw).as_posix(),
                     hashlib.file_digest(stream, "sha256").hexdigest(),
                 )
             )
