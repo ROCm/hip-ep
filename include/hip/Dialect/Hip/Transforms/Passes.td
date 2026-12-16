@@ -563,6 +563,47 @@ def FoldSliceStackTransposePass
   }];
 }
 
+def NormalizePass : Pass<"hip-normalize", "mlir::func::FuncOp"> {
+  let summary = "Front-end-neutral rewrites into the hip ops the runtime kernels take";
+  let description = [{
+    Runs right after the front-end conversion (convert-onnx-to-hip, which
+    also covers torch in hip-compiler, and convert-ggml-to-hip), so every
+    front end reaches the rest of the pipeline with the same hip IR. A
+    rewrite belongs here when it is the same for every front end and the
+    later passes accept its result; the ONNX conversion has done several of
+    them on ONNX ops so far.
+
+    Constant-exponent hip.pow. The replacement is exact for every input
+    sign:
+
+    * an integer n with 2 <= |n| <= 16: multiply by squaring, i.e.
+      floor(log2 |n|) squarings plus one hip.mul by the input per further set
+      bit of |n| (x^3 = (x*x)*x, x^16 = four squarings); a negative n takes
+      a hip.reciprocal of that product.
+    * 1: the input; -1: hip.reciprocal.
+    * 0: a fill of ones of the result type (hip.expand of a rank-0
+      hip.constant), for every integer and float element type, rank and
+      dynamic shape.
+    * 0.5: hip.sqrt; -0.5: hip.reciprocal of hip.sqrt.
+
+    The bound 16: squaring needs at most 6 hip.mul below it (n = 15), and the
+    rounding error of the product grows with |n|, while hip.pow is one powf
+    kernel that rounds once. Models use 2 and 3 almost exclusively.
+
+    These stay hip.pow, which lowers to powf: |n| > 16, other fractions,
+    non-finite exponents, the memref form, a pow that changes the type, an
+    element type without a kernel for the replacement (hip.sqrt and
+    hip.reciprocal take f16/f32/bf16; hip.mul also takes i16/i32/i64; f64
+    keeps hip.pow), and a rank above 4 when a hip.mul would be needed
+    (hip.mul takes rank <= 4; hip.sqrt and hip.reciprocal take any rank).
+
+    The LayerNorm, GELU and batch-norm matchers that run later accept the
+    decomposed forms, as they do for ONNX models. The pass is idempotent.
+  }];
+  let dependentDialects = ["mlir::arith::ArithDialect",
+                           "mlir::tensor::TensorDialect"];
+}
+
 def FoldLayerNormPass
     : Pass<"hip-fold-layer-norm", "mlir::func::FuncOp"> {
   let summary = "Fold primitive single-axis LayerNorm chains and residual adds into one norm op";

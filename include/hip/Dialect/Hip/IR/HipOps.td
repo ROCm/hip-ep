@@ -3900,8 +3900,11 @@ def Hip_PowOp : Hip_DpsOp_AutoReify<"pow"> {
   let summary = "Element-wise power with a compile-time scalar exponent";
   let description = [{
     Computes Y = X ^ exponent element-wise. The exponent is a compile-time
-    scalar baked into the op. Integer exponents that decompose to Mul, and
-    the exponents 0.5, -0.5, and -1, are rewritten before this op is created.
+    scalar baked into the op. `hip-normalize`, right after the front-end
+    conversion, rewrites integers up to 16 in magnitude, 0.5 and -0.5 into
+    multiplies by squaring, hip.sqrt, hip.reciprocal or a fill of ones; see
+    that pass for the types and ranks that keep hip.pow. The ONNX conversion
+    decomposes most of these exponents before this op is created.
 
     A negative base with a non-integer exponent yields NaN.
 
