@@ -81,10 +81,10 @@ using FormOf = std::conditional_t<kGgml, GgmlForm, PackedForm>;
 // kGgml is GGML's form of the same recurrence: q and k as given (normed by
 // the graph), the gate exp(g) of a raw log gate, beta as given, the state
 // written after every token whose snapshot is kept. The packed form takes an
-// empty last argument: its arguments and code are what they were.
+// empty PackedForm and reads its gates at decayStride and betaStride.
 constexpr int kRecurrentBlockSize = 64;
 
-// decay and beta are G (float, or __half for an f16 projection) read at
+// decay and beta are G (float, or __half for f16 gates) read at
 // tok * decayStride + hv and tok * betaStride + hv, so they may be strided
 // views of a wider tensor; GGML's form passes Hv.
 template <typename T, int DK, bool kGgml = false, typename G = float>
@@ -746,8 +746,8 @@ hipError_t launchRecurrent(hipStream_t stream, const void *qkv,
   return hipGetLastError();
 }
 
-// Copies the f16 halves of a packed [T, 2 * Hv] gate projection to f32
-// [T, Hv] decay and beta, for the chunked kernel.
+// Copies f16 decay and beta, read at token stride gateStride, to contiguous
+// f32 [T, Hv] for the chunked kernel.
 __global__ void gatedDeltaNetUnpackGatesKernel(const __half *__restrict__ decay,
                                                const __half *__restrict__ beta,
                                                float *__restrict__ decayOut,
@@ -811,30 +811,31 @@ hipError_t dispatchHeadSize(hipStream_t stream, int64_t headSizeQk,
   }
 }
 
-// The recurrent kernel over the f16 halves of a packed gate projection.
+// The recurrent kernel over f16 decay and beta read at token stride
+// gateStride.
 template <typename T>
-hipError_t dispatchRecurrentPackedGates(
+hipError_t dispatchRecurrentF16Gates(
     hipStream_t stream, int64_t headSizeQk, const void *qkv,
     const __half *decay, const __half *beta, const int *cuSeqlens,
     const float *initialState, const float *aLog, const float *dtBias,
     void *output, float *finalState, int totalTokens, int batch, int seqLen,
     int numHeadsQk, int numHeadsV, int headSizeV, float scale,
     int gateStride) {
-#define GDN_PACKED_CASE(DK)                                                    \
+#define GDN_F16_GATE_CASE(DK)                                                  \
   case DK:                                                                     \
     return launchRecurrent<T, DK, __half>(                                     \
         stream, qkv, decay, beta, initialState, aLog, dtBias, output,          \
         finalState, batch, seqLen, numHeadsQk, numHeadsV, headSizeV, scale,    \
         cuSeqlens, totalTokens, gateStride, gateStride);
   switch (headSizeQk) {
-    GDN_PACKED_CASE(32)
-    GDN_PACKED_CASE(64)
-    GDN_PACKED_CASE(128)
-    GDN_PACKED_CASE(256)
+    GDN_F16_GATE_CASE(32)
+    GDN_F16_GATE_CASE(64)
+    GDN_F16_GATE_CASE(128)
+    GDN_F16_GATE_CASE(256)
   default:
     return hipErrorInvalidValue;
   }
-#undef GDN_PACKED_CASE
+#undef GDN_F16_GATE_CASE
 }
 
 } // namespace
@@ -919,11 +920,11 @@ extern "C" int hip_gated_delta_net(
       beta = betaF;
     } else if (element_size_bytes == 2 || element_size_bytes == 4) {
       err = element_size_bytes == 2
-                ? dispatchRecurrentPackedGates<__half>(
+                ? dispatchRecurrentF16Gates<__half>(
                       s, head_size_qk, qkv, decayH, betaH, cu, initial_state,
                       a_log, dt_bias, output, final_state, T, B, L, Hqk, Hv,
                       Dv, scale, static_cast<int>(gate_stride))
-                : dispatchRecurrentPackedGates<float>(
+                : dispatchRecurrentF16Gates<float>(
                       s, head_size_qk, qkv, decayH, betaH, cu, initial_state,
                       a_log, dt_bias, output, final_state, T, B, L, Hqk, Hv,
                       Dv, scale, static_cast<int>(gate_stride));

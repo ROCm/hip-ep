@@ -179,9 +179,11 @@ static bool isFullExtent(OpFoldResult size, Value source, int64_t dim) {
     return false;
   if (auto dimOp = value.getDefiningOp<memref::DimOp>())
     return dimOp.getSource() == source && dimOp.getConstantIndex() == dim;
-  // The size the buffer was allocated with.
+  // The size the buffer was allocated with. Only dynamic dimensions have an
+  // alloc operand.
   if (auto alloc = source.getDefiningOp<memref::AllocOp>())
-    return alloc.getDynamicSizes()[sourceType.getDynamicDimIndex(dim)] == value;
+    return sourceType.isDynamicDim(dim) &&
+           alloc.getDynamicSizes()[sourceType.getDynamicDimIndex(dim)] == value;
   return false;
 }
 

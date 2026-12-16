@@ -590,3 +590,61 @@ func.func @gated_delta_net_partial_gate_views_promoted(
       {scale = 0.0 : f32}
   return
 }
+
+// The sequence extent comes from the alloc's size operand, so the views keep
+// the whole buffer and are read in place.
+// CHECK-LABEL: func.func @gated_delta_net_alloc_gate_views_untouched
+// CHECK-NOT:     memref.copy
+// CHECK:         hip.gated_delta_net
+func.func @gated_delta_net_alloc_gate_views_untouched(
+    %ctx: !hip.context, %l: index,
+    %qkv: memref<1x?x10240xf16>,
+    %state: memref<1x48x128x128xf32>,
+    %a_log: memref<48xf32>,
+    %dt_bias: memref<48xf32>,
+    %out: memref<1x?x48x128xf16>,
+    %final: memref<1x48x128x128xf32>) {
+  %gates = memref.alloc(%l) : memref<1x?x96xf16>
+  %decay = memref.subview %gates[0, 0, 0][1, %l, 48][1, 1, 1]
+      : memref<1x?x96xf16> to memref<1x?x48xf16, strided<[?, 96, 1]>>
+  %beta = memref.subview %gates[0, 0, 48][1, %l, 48][1, 1, 1]
+      : memref<1x?x96xf16> to memref<1x?x48xf16, strided<[?, 96, 1], offset: 48>>
+  hip.gated_delta_net(%ctx)
+      ins(%qkv, %decay, %beta, %state, %a_log, %dt_bias :
+          memref<1x?x10240xf16>, memref<1x?x48xf16, strided<[?, 96, 1]>>,
+          memref<1x?x48xf16, strided<[?, 96, 1], offset: 48>>,
+          memref<1x48x128x128xf32>, memref<48xf32>, memref<48xf32>)
+      outs(%out, %final : memref<1x?x48x128xf16>, memref<1x48x128x128xf32>)
+      {scale = 0.0 : f32}
+  memref.dealloc %gates : memref<1x?x96xf16>
+  return
+}
+
+// A runtime size over a static dimension of the alloc has no size operand to
+// compare against, so both gates are copied.
+// CHECK-LABEL: func.func @gated_delta_net_static_alloc_runtime_size_promoted
+// CHECK-COUNT-2: memref.copy
+// CHECK:         hip.gated_delta_net
+func.func @gated_delta_net_static_alloc_runtime_size_promoted(
+    %ctx: !hip.context, %n: index,
+    %qkv: memref<1x?x10240xf16>,
+    %state: memref<1x48x128x128xf32>,
+    %a_log: memref<48xf32>,
+    %dt_bias: memref<48xf32>,
+    %out: memref<1x?x48x128xf16>,
+    %final: memref<1x48x128x128xf32>) {
+  %gates = memref.alloc() : memref<1x4x96xf16>
+  %decay = memref.subview %gates[0, 0, 0][1, %n, 48][1, 1, 1]
+      : memref<1x4x96xf16> to memref<1x?x48xf16, strided<[384, 96, 1]>>
+  %beta = memref.subview %gates[0, 0, 48][1, %n, 48][1, 1, 1]
+      : memref<1x4x96xf16> to memref<1x?x48xf16, strided<[384, 96, 1], offset: 48>>
+  hip.gated_delta_net(%ctx)
+      ins(%qkv, %decay, %beta, %state, %a_log, %dt_bias :
+          memref<1x?x10240xf16>, memref<1x?x48xf16, strided<[384, 96, 1]>>,
+          memref<1x?x48xf16, strided<[384, 96, 1], offset: 48>>,
+          memref<1x48x128x128xf32>, memref<48xf32>, memref<48xf32>)
+      outs(%out, %final : memref<1x?x48x128xf16>, memref<1x48x128x128xf32>)
+      {scale = 0.0 : f32}
+  memref.dealloc %gates : memref<1x4x96xf16>
+  return
+}
