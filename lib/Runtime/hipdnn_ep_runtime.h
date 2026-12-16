@@ -1394,13 +1394,23 @@ int wrap_gather_elements(RuntimeState *state, void *data, void *indices,
                          int64_t element_size_bytes,
                          int64_t indices_element_size_bytes);
 
-// `k_value` is K when the compiler knows it (K is a constant), else -1. A known
-// K launches without reading `k` back from the device, so the stream is not
-// synchronized. With -1 the runtime reads `k` and waits for the stream.
-int wrap_top_k(RuntimeState *state, void *x, void *k, int64_t k_value,
-               void *values, void *indices, int64_t axis, int64_t largest,
-               int64_t sorted, int64_t rank, const int64_t *x_shape,
-               int64_t num_elements, int64_t data_type);
+// Previous signature. Cached and EPContext bitcode compiled before `k_value`
+// existed calls this symbol, so it stays. It always reads `k` from the device
+// and waits for the stream.
+int wrap_top_k(RuntimeState *state, void *x, void *k, void *values,
+               void *indices, int64_t axis, int64_t largest, int64_t sorted,
+               int64_t rank, const int64_t *x_shape, int64_t num_elements,
+               int64_t data_type);
+
+// New graphs call this. `k_value` is K when the compiler knows it (K is a
+// constant), else -1. A known K launches without reading `k` back from the
+// device, so the stream is not synchronized. With -1 the runtime reads `k`
+// and waits for the stream.
+int wrap_top_k_kvalue(RuntimeState *state, void *x, void *k, int64_t k_value,
+                      void *values, void *indices, int64_t axis,
+                      int64_t largest, int64_t sorted, int64_t rank,
+                      const int64_t *x_shape, int64_t num_elements,
+                      int64_t data_type);
 
 // RandomNormalLike. `shape` is the output rank's sizes, including dynamic
 // dims filled in by the HIP-to-LLVM lowering. The input tensor is not

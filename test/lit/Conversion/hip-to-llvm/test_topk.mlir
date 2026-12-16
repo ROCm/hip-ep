@@ -3,7 +3,7 @@
 
 // RUN: hip-mlir-opt --convert-hip-to-llvm %s | FileCheck %s
 
-// wrap_top_k(state, x, k, k_value, values, indices, axis, largest, sorted,
+// wrap_top_k_kvalue(state, x, k, k_value, values, indices, axis, largest, sorted,
 //            rank, x_shape, num_elements, data_type)
 //
 // `k_value` is the op's compile-time K, or -1 when the runtime must read the
@@ -26,7 +26,7 @@ module {
         {axis = 1 : i64, k_value = 7 : i64, largest = true, sorted = true}
 
     // CHECK: [[KV:%[0-9]+]] = llvm.mlir.constant(7 : i64) : i64
-    // CHECK: llvm.call @wrap_top_k({{[^,]*}}, {{[^,]*}}, {{[^,]*}}, [[KV]], {{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, !llvm.ptr, i64, i64) -> i32
+    // CHECK: llvm.call @wrap_top_k_kvalue({{[^,]*}}, {{[^,]*}}, {{[^,]*}}, [[KV]], {{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, !llvm.ptr, i64, i64) -> i32
     return
   }
 
@@ -46,7 +46,7 @@ module {
         {axis = 1 : i64, k_value = 5 : i64}
 
     // CHECK: [[KV:%[0-9]+]] = llvm.mlir.constant(5 : i64) : i64
-    // CHECK: llvm.call @wrap_top_k({{[^,]*}}, {{[^,]*}}, {{[^,]*}}, [[KV]], {{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, !llvm.ptr, i64, i64) -> i32
+    // CHECK: llvm.call @wrap_top_k_kvalue({{[^,]*}}, {{[^,]*}}, {{[^,]*}}, [[KV]], {{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, !llvm.ptr, i64, i64) -> i32
     return
   }
 
@@ -65,7 +65,7 @@ module {
         {axis = -1 : i64, k_value = 3 : i64}
 
     // CHECK: [[KV:%[0-9]+]] = llvm.mlir.constant(3 : i64) : i64
-    // CHECK: llvm.call @wrap_top_k({{[^,]*}}, {{[^,]*}}, {{[^,]*}}, [[KV]], {{.*}})
+    // CHECK: llvm.call @wrap_top_k_kvalue({{[^,]*}}, {{[^,]*}}, {{[^,]*}}, [[KV]], {{.*}})
     return
   }
 
@@ -84,7 +84,7 @@ module {
         {axis = 1 : i64, k_value = 0 : i64}
 
     // CHECK-NOT: llvm.mlir.constant(-1 : i64)
-    // CHECK: llvm.call @wrap_top_k
+    // CHECK: llvm.call @wrap_top_k_kvalue
     return
   }
 
@@ -103,7 +103,7 @@ module {
         {axis = 1 : i64, largest = true, sorted = true}
 
     // CHECK: [[KV:%[0-9]+]] = llvm.mlir.constant(-1 : i64) : i64
-    // CHECK: llvm.call @wrap_top_k({{[^,]*}}, {{[^,]*}}, {{[^,]*}}, [[KV]], {{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, !llvm.ptr, i64, i64) -> i32
+    // CHECK: llvm.call @wrap_top_k_kvalue({{[^,]*}}, {{[^,]*}}, {{[^,]*}}, [[KV]], {{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, !llvm.ptr, i64, i64) -> i32
     return
   }
 
@@ -125,7 +125,7 @@ module {
     // CHECK: llvm.extractvalue %{{.*}}[3, 1]
     // CHECK: llvm.mul
     // CHECK: [[KV:%[0-9]+]] = llvm.mlir.constant(-1 : i64) : i64
-    // CHECK: llvm.call @wrap_top_k({{[^,]*}}, {{[^,]*}}, {{[^,]*}}, [[KV]], {{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, !llvm.ptr, i64, i64) -> i32
+    // CHECK: llvm.call @wrap_top_k_kvalue({{[^,]*}}, {{[^,]*}}, {{[^,]*}}, [[KV]], {{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, !llvm.ptr, i64, i64) -> i32
     return
   }
 
@@ -145,7 +145,7 @@ module {
     // HIPDNN_EP_DATATYPE_BFLOAT16 = 2. The runtime rejects dtypes the kernel
     // does not implement.
     // CHECK: [[DT:%[0-9]+]] = llvm.mlir.constant(2 : i64) : i64
-    // CHECK-NEXT: llvm.call @wrap_top_k({{.*}}, [[DT]]) :
+    // CHECK-NEXT: llvm.call @wrap_top_k_kvalue({{.*}}, [[DT]]) :
     return
   }
 }

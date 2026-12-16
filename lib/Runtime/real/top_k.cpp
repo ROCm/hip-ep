@@ -186,10 +186,11 @@ int host_top_k(hipStream_t stream, const void *x, void *values, void *indices,
 
 } // namespace
 
-int wrap_top_k(RuntimeState *state, void *x, void *k, int64_t k_value,
-               void *values, void *indices, int64_t axis, int64_t largest,
-               int64_t sorted, int64_t rank, const int64_t *x_shape,
-               int64_t num_elements, int64_t data_type) {
+int wrap_top_k_kvalue(RuntimeState *state, void *x, void *k, int64_t k_value,
+                      void *values, void *indices, int64_t axis,
+                      int64_t largest, int64_t sorted, int64_t rank,
+                      const int64_t *x_shape, int64_t num_elements,
+                      int64_t data_type) {
   OP_PROFILE(
       "top_k",
       [&] {
@@ -276,4 +277,15 @@ int wrap_top_k(RuntimeState *state, void *x, void *k, int64_t k_value,
   return finish(hip_top_k(stream, x, values, indices, axis, largest, sorted,
                           rank, x_shape, k_val, hip_dtype, workspace,
                           workspace_bytes));
+}
+
+int wrap_top_k(RuntimeState *state, void *x, void *k, void *values,
+               void *indices, int64_t axis, int64_t largest, int64_t sorted,
+               int64_t rank, const int64_t *x_shape, int64_t num_elements,
+               int64_t data_type) {
+  // Bitcode compiled before k_value existed. It has no compile-time K, so the
+  // runtime reads k. The argument order matches that bitcode.
+  return wrap_top_k_kvalue(state, x, k, /*k_value=*/-1, values, indices, axis,
+                           largest, sorted, rank, x_shape, num_elements,
+                           data_type);
 }

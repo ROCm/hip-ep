@@ -33,9 +33,11 @@ static Value buildShapeArray(MemRefType type, Value memref, Location loc,
 }
 
 // hip.top_k(ctx, x, k, values, indices, axis, largest, sorted, k_value)
-//   -> wrap_top_k(state, x, k, k_value, values, indices, axis, largest, sorted,
-//                 rank, x_shape_ptr, num_elements, data_type)
+//   -> wrap_top_k_kvalue(state, x, k, k_value, values, indices, axis, largest,
+//                        sorted, rank, x_shape_ptr, num_elements, data_type)
 // `k_value` is the op's compile-time K, or -1 when the runtime must read `k`.
+// The symbol is not `wrap_top_k`: that name keeps the previous signature so
+// bitcode compiled before `k_value` existed still links.
 struct TopKOpLowering : public ConvertOpToLLVMPattern<TopKOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
 
