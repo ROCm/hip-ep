@@ -749,7 +749,27 @@ jobs:
           path: ${{ runner.workspace }}/sccache-dir
           key: sccache-standard-linux-v2-${{ env.SCCACHE_KEY_DATE }}
 
+  # Runs in the merge queue too. The callee is optional (continue-on-error)
+  # everywhere except a merge group, where a failure fails the job. A
+  # destroyed group is skipped through build_required -> llvm / ort.
   rmt:
     needs: [llvm, ort]
-    if: github.event_name != 'merge_group'
     uses: ./.github/workflows/linux-rmt.yml
+
+  # The merge queue waits only for required status checks. This job is the
+  # one to require for the Linux RMT build: unlike rmt / build-linux-rmt it
+  # reports on every run, including a documentation-only diff where rmt is
+  # skipped, and it fails only when rmt failed, which is only possible in a
+  # merge group (see linux-rmt.yml).
+  linux_rmt_gate:
+    needs: rmt
+    if: always() && github.event.action != 'destroyed'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail when the RMT build failed
+        shell: bash
+        env:
+          RMT_RESULT: ${{ needs.rmt.result }}
+        run: |
+          echo "rmt: $RMT_RESULT"
+          [ "$RMT_RESULT" != "failure" ]
