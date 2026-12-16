@@ -793,6 +793,15 @@ size_t alignUp(size_t v) {
   return (v + kWorkspaceAlign - 1) / kWorkspaceAlign * kWorkspaceAlign;
 }
 
+// The widest vector the kernels of a type exist for, in elements: a 16-byte
+// vector, except for 16-bit codes, which have the scalar kernels only
+// (launchGroupNorm).
+int maxVecOf(int hipDtype, int elemSize) {
+  if (hipDtype == HIP_DTYPE_INT16 || hipDtype == HIP_DTYPE_UINT16)
+    return 1;
+  return 16 / elemSize;
+}
+
 int elemSizeOf(int hipDtype) {
   switch (hipDtype) {
   case HIP_DTYPE_FLOAT16:
@@ -859,12 +868,12 @@ void layoutPartials(Plan &plan, int64_t partials, int64_t spatial,
 // only when the device cannot be queried.
 template <typename AlignFn>
 hipError_t makePlan(int64_t n, int64_t c, int64_t spatial, int64_t groups,
-                    int channelsLast, int elemSize, AlignFn aligned,
+                    int channelsLast, int maxVec, AlignFn aligned,
                     Plan &plan) {
   plan = Plan{};
   const int64_t cpg = c / groups;
   const int64_t groupSize = cpg * spatial;
-  int vec = 16 / elemSize;
+  int vec = maxVec;
   const int64_t divisor = channelsLast ? cpg : spatial;
   while (vec > 1 && (divisor % vec != 0 || !aligned(vec)))
     vec /= 2;
@@ -1124,8 +1133,9 @@ extern "C" size_t hip_group_norm_workspace_bytes(int64_t n, int64_t c,
   // A failed device query leaves the plan unsplit; hip_group_norm then
   // reports the same failure.
   Plan plan;
-  if (makePlan(n, c, spatial, groups, channels_last, elemSize,
-               [](int) { return true; }, plan) != hipSuccess)
+  if (makePlan(n, c, spatial, groups, channels_last,
+               maxVecOf(hip_dtype, elemSize), [](int) { return true; },
+               plan) != hipSuccess)
     return 0;
   return workspaceBytesFor(plan, n * groups, accSizeOf(hip_dtype));
 }
@@ -1165,7 +1175,7 @@ int groupNorm(void *stream, const void *input, const void *scale,
   };
   Plan plan;
   if (hipError_t err = makePlan(n, c, spatial, groups, channels_last,
-                                elemSize, aligned, plan);
+                                maxVecOf(hip_dtype, elemSize), aligned, plan);
       err != hipSuccess) {
     fprintf(stderr,
             "[custom_kernels] hip_group_norm: device query failed: %s\n",
