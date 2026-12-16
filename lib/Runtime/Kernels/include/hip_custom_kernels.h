@@ -1134,6 +1134,19 @@ HIP_KERNEL_API int hip_swiglu_clamped(void *stream, const void *gate,
 HIP_KERNEL_API int hip_geglu(void *stream, const void *input, void *output,
                              int64_t rows, int64_t half_cols, int hip_dtype);
 
+/* hip_gemm_geglu_f16: GEMM + bias + GEGLU in one WMMA kernel. With
+ *   P = input[M, K] @ weight[K, 2H] + bias[2H]
+ * writes output[m, j] = P[m, j] * gelu_erf(P[m, H + j]) for j < H. All
+ * buffers are contiguous f16 (input, weight and output 16-byte aligned);
+ * P is accumulated in f32 and never stored. Returns -1 without launching
+ * when the device or the shape does not fit (M < 256, K % 32 != 0,
+ * H % 64 != 0), so the caller can run the GEMM and hip_geglu instead.
+ * After launch, returns 0 or the positive hipError_t of the launch. */
+HIP_KERNEL_API int hip_gemm_geglu_f16(void *stream, const void *input,
+                                      const void *weight, const void *bias,
+                                      void *output, int64_t M, int64_t K,
+                                      int64_t H);
+
 /* =========================================================================
  * Softplus activation
  * =========================================================================

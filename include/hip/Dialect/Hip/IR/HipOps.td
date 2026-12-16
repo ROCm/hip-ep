@@ -3684,6 +3684,56 @@ def Hip_GegluOp : Hip_DpsOp_AutoReifyInfer<"geglu"> {
   let hasVerifier = 1;
 }
 
+def Hip_GemmGegluOp : Hip_DpsOp_AutoReifyInfer<"gemm_geglu", "Output",
+                                               [OpStateOpInterface]> {
+  let summary = "hip.gemm with a bias feeding hip.geglu, as one op";
+  let description = [{
+    A `hip.gemm` (no transposes, alpha = beta = 1, a bias over its columns)
+    whose only consumer is a `hip.geglu`. With P = input @ weight + bias of
+    shape [M, 2H]:
+
+      output[m, j] = P[m, j] * gelu(P[m, H + j]),   j < H
+
+    with the exact (erf) GELU. `input` is [M, K], `weight` is [K, 2H] and
+    `bias` is [2H]; all are f16. The runtime keeps P in f32 registers where
+    its fused kernel applies; otherwise it runs the two ops through a scratch
+    buffer, so the op state is the `hip.gemm` one.
+
+    Example:
+    ```mlir
+    hip.gemm_geglu(%ctx) ins(%input, %weight, %bias :
+        memref<8192x320xf16, 1>, memref<320x2560xf16, 1>, memref<2560xf16, 1>)
+        outs(%output : memref<8192x1280xf16, 1>)
+    ```
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$input,
+    Hip_TensorOrMemRef:$weight,
+    Hip_TensorOrMemRef:$bias,
+    Hip_TensorOrMemRef:$output
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $input `,` $weight `,` $bias `:` type($input) `,`
+        type($weight) `,` type($bias) `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+
+  let extraClassDeclaration = [{
+    ::mlir::Value generateOpStateInit(::mlir::OpBuilder &builder,
+                                      ::mlir::Location loc,
+                                      ::mlir::Value statePtr, int32_t slot) {
+      return ::mlir::hip::emitOpStateConstruct(
+          builder, loc, statePtr, slot, "hipdnn_ep_op_state_construct_gemm",
+          {});
+    }
+  }];
+}
+
 def Hip_ReciprocalOp : Hip_DpsOp_AutoReifyInfer<"reciprocal", "Y"> {
   let summary = "Element-wise reciprocal: y = 1/x";
   let description = [{

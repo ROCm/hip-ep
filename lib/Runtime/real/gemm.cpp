@@ -7,6 +7,7 @@
 #include "../op_profile.h"
 #include "../op_state.h"
 #include "error_check_macros.h"
+#include "hip_custom_kernels.h"
 #include "runtime_types.h"
 
 #include <hipblaslt/hipblaslt-ext.hpp>
@@ -1016,4 +1017,49 @@ cleanup:
     hipblasLtMatmulDescDestroy(matmul_desc);
 
   return result;
+}
+
+int wrap_gemm_geglu(RuntimeState *state, int op_state_slot, const void *input,
+                    const void *weight, const void *bias, void *output,
+                    int64_t M, int64_t K, int64_t H) {
+  OP_PROFILE(
+      "gemm_geglu",
+      [&] {
+        char b[64];
+        snprintf(b, sizeof(b), "m=%lld,k=%lld,h=%lld", (long long)M,
+                 (long long)K, (long long)H);
+        return std::string(b);
+      },
+      state);
+  if (!state || !input || !weight || !bias || !output || M < 0 || K <= 0 ||
+      H <= 0) {
+    fprintf(stderr,
+            "error: wrap_gemm_geglu: invalid arguments (M=%lld K=%lld "
+            "H=%lld)\n",
+            (long long)M, (long long)K, (long long)H);
+    return -1;
+  }
+  if (M == 0)
+    return 0;
+
+  int rc = hip_gemm_geglu_f16(hipdnn_ep_state_get_stream(state), input, weight,
+                              bias, output, M, K, H);
+  if (rc > 0)
+    fprintf(stderr, "error: wrap_gemm_geglu: launch failed: %s\n",
+            hipGetErrorString(static_cast<hipError_t>(rc)));
+  if (rc != -1)
+    return rc;
+
+  const int64_t N = 2 * H;
+  const size_t projection_bytes =
+      static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(uint16_t);
+  if (hipdnn_ep_state_ensure_gemm_geglu_scratch(state, projection_bytes) != 0)
+    return -1;
+  void *projection = hipdnn_ep_state_get_gemm_geglu_scratch(state);
+  rc = wrap_gemm(state, op_state_slot, input, weight, bias, projection, M, N, K,
+                 /*alpha=*/1.0f, /*beta=*/1.0f, /*transA=*/0, /*transB=*/0,
+                 kTypeFloat16, /*cDim0=*/1, /*cDim1=*/N);
+  if (rc != 0)
+    return rc;
+  return wrap_geglu(state, projection, output, M, H, HIPDNN_EP_DATATYPE_HALF);
 }

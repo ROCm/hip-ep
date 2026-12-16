@@ -241,6 +241,11 @@ struct RuntimeState {
   void *hc_gate_scratch;
   size_t hc_gate_scratch_size;
 
+  // [M, 2H] projection of wrap_gemm_geglu's unfused path. Grown on demand,
+  // never shrunk, freed in hipdnn_ep_state_cleanup.
+  void *gemm_geglu_scratch;
+  size_t gemm_geglu_scratch_size;
+
   // NOTE: the GQA GEMM descriptor cache (GqaGemmCache) formerly lived here as
   // gqa_gemm_cache. It is now per-op-instance: each gqa instance owns one in
   // its GqaState op-state slot (see op_states below and

@@ -55,6 +55,7 @@ set(_kernel_sources
     hip/pow_kernel.hip
     hip/swiglu_kernel.hip
     hip/geglu_kernel.hip
+    hip/gemm_geglu_kernel.hip
     hip/softplus_kernel.hip
     hip/elementwise_where_kernel.hip
     hip/qelementwise_kernel.hip

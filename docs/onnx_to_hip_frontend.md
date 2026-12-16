@@ -84,6 +84,7 @@ existing `--convert-hip-to-llvm` pipeline.
 | `HyperConnectionPostMix` (`com.microsoft`) | `hip.hyper_connection_post_mix` | `hyper_connection_kernel.hip` |
 | `HyperConnectionPostMix` + `BranchwiseRMSNorm` | `hip.hyper_connection_post_mix_norm` | `hyper_connection_kernel.hip` |
 | `MatMulNBits` + `Sigmoid` + `HyperConnectionPreMix` | `hip.matmul_nbits_hc_pre_mix` (formed by `hip-fusion-transform`) | `matmul_nbits_kernel.hip` (`dequant_u4_to_fp16`, then `MatMulNBitsWMMA_HcPreMix`), two-op fallback below 1024 rows |
+| biased f16 `Gemm` + GEGLU (Slice halves, exact GELU, Mul) | `hip.gemm_geglu` (formed by `hip-fusion-transform`) | `gemm_geglu_kernel.hip` on gfx115x from 256 rows; elsewhere hipBLASLt into a session scratch, then `geglu_kernel.hip` |
 | LpNorm+Mul pattern (fused) | `hip.rms_norm` | `rms_norm_kernel.hip` |
 
 `SkipSimplifiedLayerNormalization` fuses Add + RMSNorm into one kernel:
