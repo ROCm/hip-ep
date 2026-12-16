@@ -49,12 +49,17 @@ for key, value in config.items():
 so.add_provider_for_devices(device, options)
 sess = ort.InferenceSession(model, sess_options=so)
 cpu = ort.InferenceSession(ref, providers=["CPUExecutionProvider"])
-inp = sess.get_inputs()[0].name
+names = [i.name for i in sess.get_inputs()]
 diffs = []
 for i, shape in enumerate(shapes):
-    x = np.random.default_rng(i).standard_normal(shape).astype(np.float32)
-    got = sess.run(None, {inp: x})
-    want = cpu.run(None, {inp: x})
+    # One shape for every input, or one shape per input.
+    per_input = shape if isinstance(shape[0], list) else [shape] * len(names)
+    feed = {
+        n: np.random.default_rng(i * 10 + k).standard_normal(sh).astype(np.float32)
+        for k, (n, sh) in enumerate(zip(names, per_input))
+    }
+    got = sess.run(None, feed)
+    want = cpu.run(None, feed)
     diffs.append(max(
         float(np.abs(g - w).max()) if g.shape == w.shape else float("inf")
         for g, w in zip(got, want)))
@@ -65,10 +70,11 @@ _COMPILED = re.compile(r"\[dynamic-batch\] compiled batch (\d+):")
 _THRESHOLD = re.compile(r"IRConverter external_data_threshold: (\d+)")
 
 
-def _qdq_conv(tail: list | None = None, int4: bool = False):
+def _qdq_conv(tail: list | None = None, int4: bool = False, second: str | None = None):
     """[batch, 8, 16, 16] -> Q/DQ -> Conv 3x3 -> Relu -> Q/DQ (-> tail).
     `int4` stores the weights as INT4, which the IR converter always hands to
-    the compiler by address of ORT memory."""
+    the compiler by address of ORT memory. `second` adds an input x2, with that
+    batch dim name, that is added to x first (named x2)."""
     s = numpy_helper.from_array(np.array(0.05, np.float32), "s")
     z = numpy_helper.from_array(np.array(0, np.int8), "z")
     rng = np.random.default_rng(3)
@@ -78,7 +84,7 @@ def _qdq_conv(tail: list | None = None, int4: bool = False):
     if int4:
         w = helper.make_tensor("w", TensorProto.INT4, [8, 8, 3, 3], wq.ravel().tolist())
     nodes = [
-        helper.make_node("QuantizeLinear", ["x", "s", "z"], ["xq"]),
+        helper.make_node("QuantizeLinear", ["xa" if second else "x", "s", "z"], ["xq"]),
         helper.make_node("DequantizeLinear", ["xq", "s", "z"], ["xd"]),
         helper.make_node(
             "DequantizeLinear", ["w", "ws"] + ([] if int4 else ["z"]), ["wd"]
@@ -90,9 +96,17 @@ def _qdq_conv(tail: list | None = None, int4: bool = False):
             "DequantizeLinear", ["rq", "s", "z"], ["y" if not tail else "t"]
         ),
     ] + (tail or [])
+    inputs = [
+        helper.make_tensor_value_info("x", TensorProto.FLOAT, ["batch", 8, 16, 16])
+    ]
+    if second:
+        nodes.insert(0, helper.make_node("Add", ["x", "x2"], ["xa"]))
+        inputs.append(
+            helper.make_tensor_value_info("x2", TensorProto.FLOAT, [second, 8, 16, 16])
+        )
     return make_model_from_nodes(
         nodes,
-        [helper.make_tensor_value_info("x", TensorProto.FLOAT, ["batch", 8, 16, 16])],
+        inputs,
         [helper.make_tensor_value_info("y", TensorProto.FLOAT, ["batch", 8, 16, 16])],
         [s, z, w, ws],
         opset=21 if int4 else 17,
@@ -320,4 +334,65 @@ def test_epcontext_keeps_buckets(request, model_runner, tmp_path):
         session_model=ctx,
     )
     assert compiled == []
+    assert max(diffs) <= 0.05 + 1e-6, diffs
+
+
+@pytest.mark.usefixtures("rocmlir_flow")
+def test_two_batch_inputs(request, model_runner):
+    """Both inputs carry the batch. Agreeing batches use the buckets (each
+    bucket compile fixes dim 0 of both inputs) and pad both; inputs that
+    disagree (batch 1 broadcast against 4) run the generic artifact, correct,
+    and the warning lists each input's batch rather than "batch -1"."""
+    diffs, compiled = _run(
+        request,
+        model_runner,
+        _qdq_conv(second="batch"),
+        [[b, 8, 16, 16] for b in (1, 3, 4)],
+        {"HIPDNN_EP_COMPILE_BATCHES": "1,4"},
+    )
+    assert compiled == [1, 4]
+    assert max(diffs) <= 0.05 + 1e-6, diffs
+
+    log: list[str] = []
+    diffs, compiled = _run(
+        request,
+        model_runner,
+        _qdq_conv(second="other"),
+        [[[1, 8, 16, 16], [4, 8, 16, 16]], [[4, 8, 16, 16], [4, 8, 16, 16]]],
+        {"HIPDNN_EP_COMPILE_BATCHES": "1,4"},
+        log=log,
+    )
+    assert compiled == [1, 4]
+    assert "disagree on the batch (x=1, x2=4)" in log[0], log[0][-2000:]
+    assert "batch -1" not in log[0]
+    assert max(diffs) <= 0.05 + 1e-6, diffs
+
+
+@pytest.mark.usefixtures("rocmlir_flow")
+def test_epcontext_reload_then_batch_above_max(request, model_runner, tmp_path):
+    """A model reloaded from EPContext still compiles a batch above its
+    largest bucket on first use (the kept bytecode and the recorded rocMLIR
+    settings travel with it), and a session that asks for other buckets than
+    the model holds is told."""
+    ctx = tmp_path / "model_ctx.onnx"
+    _run(
+        request,
+        model_runner,
+        _qdq_conv(),
+        [[1, 8, 16, 16]],
+        {"HIPDNN_EP_COMPILE_BATCHES": "1,4"},
+        config={"ep.context_enable": "1", "ep.context_file_path": str(ctx)},
+    )
+    log: list[str] = []
+    diffs, compiled = _run(
+        request,
+        model_runner,
+        _qdq_conv(),
+        [[b, 8, 16, 16] for b in (6, 3, 6)],
+        {"HIPDNN_EP_COMPILE_BATCHES": "1,8"},
+        session_model=ctx,
+        log=log,
+    )
+    assert compiled == [6]
+    assert "asks for buckets 1,8 but the compiled model holds 1,4" in log[0]
     assert max(diffs) <= 0.05 + 1e-6, diffs
