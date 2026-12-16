@@ -353,6 +353,19 @@ void *pinThread(void *arg) {
 }
 #endif
 
+// Registry release hook for `owner`, a RuntimeState that is not in a QMoE call;
+// may run on another session's thread.
+int releaseCache(void *owner) {
+  auto *state = static_cast<RuntimeState *>(owner);
+  if (!state->qmoe_expert_cache) {
+    return 0;
+  }
+  // The owner's earlier QMoE calls may still read the pools on its stream.
+  (void)hipDeviceSynchronize();
+  destroyCache(state);
+  return 1;
+}
+
 int growPinned(void **buf, size_t *cap, size_t need) {
   if (need <= *cap) {
     return 0;
@@ -585,6 +598,10 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
 
   state->qmoe_expert_cache = c;
   state->qmoe_expert_cache_destroy = destroyCache;
+  int device = 0;
+  if (hipGetDevice(&device) == hipSuccess) {
+    hipdnn_ep_qmoe_cache_register(state, device, releaseCache);
+  }
   return c;
 }
 
@@ -919,12 +936,11 @@ int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
   return rc;
 }
 
-} // namespace
-
-int qmoe_expert_cache_bind(RuntimeState *state,
-                           const hipdnn_qmoe_offload_t *offload,
-                           int64_t num_experts, const void *tables[kSegments],
-                           const QMoEExpertHook **hook) {
+// Resolves the expert operands of one offloaded call, creating the cache if
+// there is none.
+int bindExperts(RuntimeState *state, const hipdnn_qmoe_offload_t *offload,
+                int64_t num_experts, const void *tables[kSegments],
+                const QMoEExpertHook **hook) {
   const int64_t node = offload->node;
   const int64_t num_nodes = offload->num_nodes;
   if (!state || num_experts <= 0 || num_nodes <= 0 || !state->disk_constants) {
@@ -964,4 +980,40 @@ int qmoe_expert_cache_bind(RuntimeState *state,
   }
   *hook = c->resident ? nullptr : &c->node_hook[node];
   return 0;
+}
+
+} // namespace
+
+int qmoe_expert_cache_run(RuntimeState *state,
+                          const hipdnn_qmoe_offload_t *offload,
+                          int64_t num_experts,
+                          int (*run)(void *ctx, const void *const tables[6],
+                                     const QMoEExpertHook *hook),
+                          void *ctx) {
+  if (!state) {
+    fprintf(stderr, "wrap_qmoe: invalid expert offload arguments\n");
+    return -1;
+  }
+  int rc = 0;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    const void *tables[kSegments] = {};
+    const QMoEExpertHook *hook = nullptr;
+    hipdnn_ep_state_set_qmoe_expert_cache_busy(state, true);
+    state->workspace_unmet = 0;
+    rc = bindExperts(state, offload, num_experts, tables, &hook);
+    if (rc == 0) {
+      rc = run(ctx, tables, hook);
+    }
+    hipdnn_ep_state_set_qmoe_expert_cache_busy(state, false);
+    // The workspace of a larger shape did not fit beside the cache, which was
+    // sized at an earlier call. Grow the workspace first, then bind again so
+    // the rebuilt cache sizes itself around it.
+    const size_t unmet = state->workspace_unmet;
+    if (rc == 0 || attempt > 0 || unmet == 0 ||
+        !hipdnn_ep_state_release_qmoe_expert_cache(state, unmet) ||
+        hipdnn_ep_state_ensure_workspace(state, unmet) != 0) {
+      break;
+    }
+  }
+  return rc;
 }

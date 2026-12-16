@@ -5,7 +5,6 @@
 #include "../debug_log.h"
 #include "../hipdnn_ep_runtime.h"
 #include "../op_profile.h"
-#include "../runtime_state_internal.h"
 #include "error_check_macros.h"
 #include "hip_custom_kernels.h"
 #include "qmoe_expert_cache.h"
@@ -321,10 +320,10 @@ static int hipdnn_ep_qmoe_run(
   // Routing, offload and the final reduce all use the session stream. No
   // scratch escapes this op, so the next op on that stream can reuse it.
   // Do not grow the workspace again while these views are live.
+  // ensure_workspace reports the failure unless an offloaded call retries.
   if (hipdnn_ep_state_ensure_workspace(state, total_scratch) != 0) {
-    if (!state->qmoe_expert_cache_busy)
-      fprintf(stderr, "error: wrap_qmoe: ensure_workspace(%zu) failed\n",
-              total_scratch);
+    RUNTIME_DEBUG_LOG("wrap_qmoe: ensure_workspace(%zu) failed\n",
+                      total_scratch);
     return -1;
   }
   char *scratch_base =
@@ -724,25 +723,12 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
                                    fc2_weights, fc2_scales, fc2_bias};
     return run(tables, nullptr);
   }
-  int rc = 0;
-  for (int attempt = 0; attempt < 2; ++attempt) {
-    const void *tables[6] = {};
-    const QMoEExpertHook *hook = nullptr;
-    rc = qmoe_expert_cache_bind(state, offload, num_experts, tables, &hook);
-    if (rc != 0)
-      break;
-    state->qmoe_expert_cache_busy = true;
-    state->workspace_unmet = 0;
-    rc = run(tables, hook);
-    state->qmoe_expert_cache_busy = false;
-    // The workspace of a larger shape did not fit beside the cache, which was
-    // sized at an earlier call. Grow the workspace first, then bind again so
-    // the rebuilt cache sizes itself around it.
-    const size_t unmet = state->workspace_unmet;
-    if (rc == 0 || attempt > 0 || unmet == 0 ||
-        !hipdnn_ep_state_release_qmoe_expert_cache(state, unmet) ||
-        hipdnn_ep_state_ensure_workspace(state, unmet) != 0)
-      break;
-  }
+  using Run = decltype(run);
+  const int rc = qmoe_expert_cache_run(
+      state, offload, num_experts,
+      [](void *ctx, const void *const tables[6], const QMoEExpertHook *hook) {
+        return (*static_cast<Run *>(ctx))(tables, hook);
+      },
+      &run);
   return flagFailure(state, rc);
 }

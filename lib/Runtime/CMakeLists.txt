@@ -657,7 +657,11 @@ add_custom_target(RuntimeBitcode DEPENDS HipRuntime)
 # calls exported shim functions, while this native library dynamically resolves
 # ROCTx only when requested. Keeping both shims in one archive means the
 # existing JIT host and native-model link paths need no additional library.
-add_library(hipdnn-ep-tls STATIC tls_stream.cpp roctx_shim.cpp)
+#
+# The QMoE expert cache registry is here because every JIT'd module has its
+# own copy of runtime.bc's globals; only native storage is process-wide.
+add_library(hipdnn-ep-tls STATIC tls_stream.cpp roctx_shim.cpp
+    qmoe_cache_registry.cpp)
 set_target_properties(hipdnn-ep-tls PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(hipdnn-ep-tls PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}

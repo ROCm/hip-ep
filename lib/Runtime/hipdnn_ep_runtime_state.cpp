@@ -185,8 +185,8 @@ void destroy_transient_arena(RuntimeState *state) {
 
 hipError_t device_malloc(RuntimeState *state, void **ptr, size_t size) {
   hipError_t err = hipMalloc(ptr, size);
-  if (err == hipErrorOutOfMemory &&
-      hipdnn_ep_state_release_qmoe_expert_cache(state, size))
+  while (err == hipErrorOutOfMemory &&
+         hipdnn_ep_state_release_qmoe_expert_cache(state, size))
     err = hipMalloc(ptr, size);
   return err;
 }
@@ -194,21 +194,24 @@ hipError_t device_malloc(RuntimeState *state, void **ptr, size_t size) {
 
 bool hipdnn_ep_state_release_qmoe_expert_cache(RuntimeState *state,
                                                size_t bytes) {
-  if (!state || !state->qmoe_expert_cache_destroy ||
-      state->qmoe_expert_cache_busy)
+  int device = 0;
+  if (hipGetDevice(&device) != hipSuccess ||
+      !hipdnn_ep_qmoe_cache_release_one(device, state))
     return false;
-  // Kernels of earlier QMoE calls may still read the slot pools.
-  if (state->stream)
-    HIP_CLEANUP(hipStreamSynchronize(state->stream));
   // Unconditional: the rebuilt cache may serve experts from fewer slots.
   fprintf(stderr,
-          "[QMoE offload] releasing the expert cache to make room for %zu "
-          "bytes; the next QMoE call rebuilds it\n",
+          "[QMoE offload] released an expert cache to make room for %zu "
+          "bytes; its next QMoE call rebuilds it\n",
           bytes);
-  state->qmoe_expert_cache_destroy(state);
   // Clear the out-of-memory error that led here.
   (void)hipGetLastError();
   return true;
+}
+
+void hipdnn_ep_state_set_qmoe_expert_cache_busy(RuntimeState *state,
+                                                bool busy) {
+  state->qmoe_expert_cache_busy = busy;
+  hipdnn_ep_qmoe_cache_set_busy(state, busy ? 1 : 0);
 }
 
 hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
@@ -1398,6 +1401,8 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
     free(state->buffer_offsets);
   }
 
+  // Unregister first: another session may release the cache until then.
+  hipdnn_ep_qmoe_cache_unregister(state);
   if (state->qmoe_expert_cache_destroy) {
     state->qmoe_expert_cache_destroy(state);
   }
