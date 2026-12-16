@@ -2009,8 +2009,9 @@ bool alignedRoutedTensors(const void *quantizedActivations,
          reinterpret_cast<uintptr_t>(deviceErrorFlag) % alignof(int) == 0;
 }
 
-/// Each token's routes [T, S, N] times their routing weights, added in route
-/// order (GGML's): the epilogue of the routed MMQ down projection.
+/// Each token's routes [T, S, N], plus their experts' bias rows when there
+/// are, times their routing weights, added in route order (GGML's): the
+/// epilogue of the routed MMQ down projection.
 __global__ void moeWeightedSumKernel(const float *__restrict__ projected,
                                      const int32_t *__restrict__ expertIds,
                                      const float *__restrict__ routeWeights,
@@ -2570,5 +2571,48 @@ extern "C" int hip_kquant_moe_weighted_sum_f32(
       dim3(threads), 0, static_cast<hipStream_t>(stream), projected,
       expert_ids, route_weights, bias, output, tokens, selected_experts, N,
       expert_count, static_cast<int *>(device_error_flag));
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hip_kquant_moe_glu_f32(void *stream, const float *gate,
+                                      const float *up, float *output,
+                                      const int32_t *expert_ids,
+                                      const float *gate_bias,
+                                      const float *up_bias, int64_t rows,
+                                      int64_t N, int64_t expert_count,
+                                      float alpha, float beta, float limit,
+                                      void *device_error_flag) {
+  if (!stream || !gate || !up || !output || !expert_ids ||
+      !device_error_flag || rows <= 0 || N <= 0 || expert_count <= 0 ||
+      !positiveProductFits(rows, N) || !std::isfinite(alpha) ||
+      !std::isfinite(beta) || !std::isfinite(limit))
+    return -1;
+  constexpr int threads = 256;
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(
+      moeGluKernel,
+      dim3(static_cast<unsigned>((rows * N + threads - 1) / threads)),
+      dim3(threads), 0, static_cast<hipStream_t>(stream), gate, up, output,
+      expert_ids, RoutedGlu{gate_bias, up_bias, alpha, beta, limit}, rows, N,
+      expert_count, static_cast<int *>(device_error_flag));
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hip_kquant_moe_bias_f32(void *stream, float *output,
+                                       const int32_t *expert_ids,
+                                       const float *bias, int64_t rows,
+                                       int64_t N, int64_t expert_count,
+                                       void *device_error_flag) {
+  if (!stream || !output || !expert_ids || !bias || !device_error_flag ||
+      rows <= 0 || N <= 0 || expert_count <= 0 ||
+      !positiveProductFits(rows, N))
+    return -1;
+  constexpr int threads = 256;
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(
+      moeBiasKernel,
+      dim3(static_cast<unsigned>((rows * N + threads - 1) / threads)),
+      dim3(threads), 0, static_cast<hipStream_t>(stream), output, expert_ids,
+      bias, rows, N, expert_count, static_cast<int *>(device_error_flag));
   return static_cast<int>(hipGetLastError());
 }
