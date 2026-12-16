@@ -142,9 +142,9 @@ struct ReduceOpLowering : public ConvertOpToLLVMPattern<OpTy> {
     // A bool (i1) buffer holds one byte per element, so min (logical and) and
     // max (logical or) reduce it as ui8.
     Type elementType = dataType.getElementType();
-    bool boolMinMax = elementType.isInteger(1) &&
-                      (StringRef(opName) == "reduce_min" ||
-                       StringRef(opName) == "reduce_max");
+    bool boolMinMax =
+        elementType.isInteger(1) && (StringRef(opName) == "reduce_min" ||
+                                     StringRef(opName) == "reduce_max");
     int64_t dataTypeEnum = boolMinMax ? int64_t(HIPDNN_EP_DATATYPE_UINT8)
                                       : getHipdnnDataType(elementType);
     if (dataTypeEnum < 0) {

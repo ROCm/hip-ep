@@ -65,10 +65,9 @@ int wrap_floor(RuntimeState *state, void *input, void *output,
     }
     size_t bytes = static_cast<size_t>(num_elements) *
                    static_cast<size_t>(hipdnn_ep_datatype_size(data_type));
-    hipError_t err = hipMemcpyAsync(output, input, bytes,
-                                    hipMemcpyDeviceToDevice,
-                                    static_cast<hipStream_t>(
-                                        hipdnn_ep_state_get_stream(state)));
+    hipError_t err = hipMemcpyAsync(
+        output, input, bytes, hipMemcpyDeviceToDevice,
+        static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state)));
     if (err != hipSuccess) {
       fprintf(stderr,
               "error: [REAL] wrap_floor integer copy failed: %s (n=%lld)\n",
