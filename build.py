@@ -391,7 +391,7 @@ def run_tests(args, build_dir):
             # The Loom backend's and the packed-matmul path's tests; those
             # needing a GPU exit 77 (skipped).
             r"|^Loom\.|^PackedMatmulImage$|^PackedMatmulLaunch$|^HipepBackendUnitTest$"
-            r"|^HipepBackend\.PackedMatmulRouting$",
+            r"|^HipepBackend\.PackedMatmulRouting$|^HipepBackend\.GpuGraph$",
             "--output-on-failure",
         ]
     )
