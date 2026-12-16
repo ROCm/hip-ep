@@ -311,3 +311,51 @@ func.func @pow_neg_2_rank5(%ctx: !hip.context, %X: tensor<1x2x3x4x5xf32>) -> ten
   %Y = hip.pow(%ctx) ins(%X : tensor<1x2x3x4x5xf32>) outs(%E : tensor<1x2x3x4x5xf32>) {exponent = -2.0 : f64} : tensor<1x2x3x4x5xf32>
   return %Y : tensor<1x2x3x4x5xf32>
 }
+
+// -----
+
+// f64 has no hip.mul, hip.sqrt or hip.reciprocal kernel, so hip.pow stays.
+
+// CHECK-LABEL: func.func @pow_2_f64
+// CHECK: hip.pow
+// CHECK-SAME: {exponent = 2.000000e+00 : f64}
+// CHECK-NOT: hip.mul
+// CHECK-NOT: hip.sqrt
+// CHECK-NOT: hip.reciprocal
+func.func @pow_2_f64(%ctx: !hip.context, %X: tensor<4x8xf64>) -> tensor<4x8xf64> {
+  %E = tensor.empty() : tensor<4x8xf64>
+  %Y = hip.pow(%ctx) ins(%X : tensor<4x8xf64>) outs(%E : tensor<4x8xf64>) {exponent = 2.0 : f64} : tensor<4x8xf64>
+  return %Y : tensor<4x8xf64>
+}
+
+// -----
+
+// f64 has no hip.mul, hip.sqrt or hip.reciprocal kernel, so hip.pow stays.
+
+// CHECK-LABEL: func.func @pow_neg_1_f64
+// CHECK: hip.pow
+// CHECK-SAME: {exponent = -1.000000e+00 : f64}
+// CHECK-NOT: hip.mul
+// CHECK-NOT: hip.sqrt
+// CHECK-NOT: hip.reciprocal
+func.func @pow_neg_1_f64(%ctx: !hip.context, %X: tensor<4x8xf64>) -> tensor<4x8xf64> {
+  %E = tensor.empty() : tensor<4x8xf64>
+  %Y = hip.pow(%ctx) ins(%X : tensor<4x8xf64>) outs(%E : tensor<4x8xf64>) {exponent = -1.0 : f64} : tensor<4x8xf64>
+  return %Y : tensor<4x8xf64>
+}
+
+// -----
+
+// f64 has no hip.mul, hip.sqrt or hip.reciprocal kernel, so hip.pow stays.
+
+// CHECK-LABEL: func.func @pow_half_f64
+// CHECK: hip.pow
+// CHECK-SAME: {exponent = 5.000000e-01 : f64}
+// CHECK-NOT: hip.mul
+// CHECK-NOT: hip.sqrt
+// CHECK-NOT: hip.reciprocal
+func.func @pow_half_f64(%ctx: !hip.context, %X: tensor<4x8xf64>) -> tensor<4x8xf64> {
+  %E = tensor.empty() : tensor<4x8xf64>
+  %Y = hip.pow(%ctx) ins(%X : tensor<4x8xf64>) outs(%E : tensor<4x8xf64>) {exponent = 0.5 : f64} : tensor<4x8xf64>
+  return %Y : tensor<4x8xf64>
+}

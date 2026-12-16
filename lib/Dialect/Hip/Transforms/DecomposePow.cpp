@@ -40,6 +40,19 @@ namespace {
 /// element count and take any rank, so a higher rank keeps hip.pow.
 constexpr int64_t kMaxMulRank = 4;
 
+/// True when the ops that replace the pow have runtime kernels for
+/// \p elementType: wrap_elementwise (hip.mul) and the sqrt/reciprocal dtype
+/// map in power.cpp take f16/f32/bf16, and hip.mul alone also takes i16/i32/
+/// i64. hip.pow (wrap_pow) takes more types, e.g. f64 and i8, so those keep
+/// hip.pow.
+bool hasRuntimeKernels(const PowDecomposition &plan, Type elementType) {
+  if (elementType.isF16() || elementType.isF32() || elementType.isBF16())
+    return true;
+  return !plan.sqrt && !plan.reciprocal &&
+         (elementType.isInteger(16) || elementType.isInteger(32) ||
+          elementType.isInteger(64));
+}
+
 /// A tensor.empty shaped like \p resultType; each dynamic dimension is read
 /// from \p source with tensor.dim.
 Value emptyLike(OpBuilder &builder, Location loc, RankedTensorType resultType,
@@ -71,10 +84,10 @@ struct DecomposeConstantPow : public OpRewritePattern<PowOp> {
         decomposePowExponent(op.getExponent().convertToDouble());
     if (!plan)
       return rewriter.notifyMatchFailure(op, "exponent is not decomposable");
-    if ((plan->sqrt || plan->reciprocal) &&
-        !isa<FloatType>(resultType.getElementType()))
+    if (!plan->isIdentity() &&
+        !hasRuntimeKernels(*plan, resultType.getElementType()))
       return rewriter.notifyMatchFailure(
-          op, "hip.sqrt and hip.reciprocal need a float element type");
+          op, "no runtime kernel for the replacement ops on this type");
     if (plan->power > 1 && resultType.getRank() > kMaxMulRank)
       return rewriter.notifyMatchFailure(
           op, "hip.mul takes rank <= 4; hip.pow keeps the higher rank");
