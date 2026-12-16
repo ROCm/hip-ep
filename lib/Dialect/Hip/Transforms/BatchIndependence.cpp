@@ -135,6 +135,20 @@ std::optional<SmallVector<int64_t>> constantInts(Value v) {
   return out;
 }
 
+/// The floats of an `onnx.Constant` (or `arith.constant`) operand.
+std::optional<SmallVector<double>> constantFloats(Value v) {
+  Operation *def = v ? v.getDefiningOp() : nullptr;
+  if (!def)
+    return std::nullopt;
+  DenseElementsAttr dense = def->getAttrOfType<DenseElementsAttr>("value");
+  if (!dense || !isa<FloatType>(dense.getElementType()))
+    return std::nullopt;
+  SmallVector<double> out;
+  for (const APFloat &x : dense.getValues<APFloat>())
+    out.push_back(x.convertToDouble());
+  return out;
+}
+
 bool isNone(Value v) { return !v || isa<NoneType>(v.getType()); }
 
 int64_t rankOf(Value v) {
@@ -318,9 +332,51 @@ private:
     return true;
   }
 
+  /// Resize / Upsample keep the samples apart only when axis 0 is not
+  /// rescaled: its scale is 1 (a constant), or `axes` (Resize-18) leaves it
+  /// out. A `sizes` operand cannot be checked: the batch is dynamic, so no
+  /// constant size equals it.
+  bool resizeKeepsBatch(Operation *op) {
+    bool resize = op->getName().getStringRef() == "onnx.Resize";
+    int64_t r = rankOf(op->getOperand(0));
+    std::optional<size_t> scaled0 = 0; // index of axis 0 among the scales
+    if (auto axes = intsAttr(op, "axes")) {
+      scaled0.reset();
+      for (auto [i, a] : llvm::enumerate(*axes))
+        if (normalize(a, r) == 0)
+          scaled0 = i;
+    }
+    if (!scaled0)
+      return true;
+    auto operand = [&](unsigned i) {
+      return i < op->getNumOperands() ? op->getOperand(i) : Value();
+    };
+    Value sizes = resize ? operand(3) : Value();
+    if (!isNone(sizes))
+      return false;
+    std::optional<SmallVector<double>> scales;
+    if (auto attr = op->getAttrOfType<ArrayAttr>("scales")) { // Upsample-7
+      scales = SmallVector<double>();
+      for (Attribute a : attr)
+        if (auto f = dyn_cast<FloatAttr>(a))
+          scales->push_back(f.getValueAsDouble());
+    } else if (!isNone(operand(resize ? 2 : 1))) {
+      scales = constantFloats(operand(resize ? 2 : 1));
+    }
+    return scales && scales->size() > *scaled0 && (*scales)[*scaled0] == 1.0;
+  }
+
   bool visitBatchAxisZero(Operation *op) {
     if (!onlyOperandZeroBatched(op) || stateOf(op->getOperand(0)).axis != 0)
       return reject(op, "the batch is not on axis 0 of the data operand");
+    StringRef name = op->getName().getStringRef();
+    if ((name == "onnx.Resize" || name == "onnx.Upsample") &&
+        !resizeKeepsBatch(op))
+      return reject(op, "rescales the batch axis or its scale is not a "
+                        "constant 1");
+    if (name == "onnx.BatchNormalization" &&
+        intAttr(op, "training_mode").value_or(0) != 0)
+      return reject(op, "training mode averages over the batch");
     if (!ShapedType::isDynamic(dimOf(op->getResult(0), 0)))
       return reject(op, "the result's dim 0 is not the batch");
     setAll(op, BatchState::at(0));
@@ -499,7 +555,9 @@ private:
     BatchState s = stateOf(op->getOperand(0));
     int64_t r = rankOf(op->getOperand(0));
     int64_t axis = normalize(intAttr(op, "axis").value_or(1), r);
-    if (s.axis != 0 || axis < 1)
+    // Flatten folds the dims before `axis` into the result's dim 0 and the
+    // rest into dim 1, so the batch survives as dim 0 only for axis 1.
+    if (s.axis != 0 || axis != 1)
       return reject(op, "merges the batch with another dim");
     setAll(op, BatchState::at(0));
     return true;
