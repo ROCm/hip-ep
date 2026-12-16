@@ -6,6 +6,7 @@
 #include "AttentionToTosa.h"
 
 #include "hip/Conversion/HipToTosa/HipToTosaLegality.h"
+#include "hip/Conversion/HipToTosa/TosaAttention.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "hip/debug_log.h"
@@ -8371,8 +8372,12 @@ static Type getSignlessType(Type type) {
 // Ops whose meaning does not depend on integer signedness: they move bits,
 // compare them for equality, or name their unsignedness in a rocmlir custom op.
 static bool isSignednessNeutral(Operation *op) {
+  // The attention op reads a ui8 input only as the flags of a term with a
+  // fill value, which it compares with zero (TosaAttention.h).
   if (auto custom = dyn_cast<tosa::CustomOp>(op))
-    return custom.getDomainName() == kRockCustomOpDomain;
+    return custom.getDomainName() == kRockCustomOpDomain ||
+           (custom.getDomainName() == kTosaAttentionDomain &&
+            custom.getOperatorName() == kTosaAttentionOperator);
   if (auto constant = dyn_cast<tosa::ConstOp>(op))
     return isa<DenseElementsAttr>(constant.getValues());
   // Two equal bit patterns are equal as signed and as unsigned values. The
@@ -8485,8 +8490,8 @@ class HipToTosaPass : public impl::ConvertHipToTosaPassBase<HipToTosaPass> {
         QuantizeLinearOp, DequantizeLinearOp, QuantConvOp, QuantMatmulOp,
         MatMulNBitsOp, UnpackInt4Op, DequantBnb4Op, GatherOp, GatherElementsOp,
         GatherNDOp, GridSampleOp, SizeOp, OneHotOp, RangeOp, RopeOp, GqaOp,
-        MultiHeadAttentionOp, IfOp, LoopOp, RoundOp, ModOp, AtanOp, RmsNormOp,
-        LayerNormOp, InstanceNormOp, SkipRmsNormOp>();
+        MultiHeadAttentionOp, RocMlirAttentionOp, IfOp, LoopOp, RoundOp, ModOp,
+        AtanOp, RmsNormOp, LayerNormOp, InstanceNormOp, SkipRmsNormOp>();
     // tosa.matmul (and other tosa ops) are not destination-passing, so
     // MatMulConverter drops each hip op's DPS `outs` operand. The
     // `tensor.empty` that fed it is then dead, but a full conversion still

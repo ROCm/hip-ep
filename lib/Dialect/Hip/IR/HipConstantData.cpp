@@ -8,6 +8,11 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
 
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallVector.h"
+
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 
@@ -57,4 +62,64 @@ mlir::hip::readConstantData(ConstantOp constant, RankedTensorType type) {
   if (!value)
     return failure();
   return value;
+}
+
+std::optional<ScalarFactor> mlir::hip::getScalarFactor(Value value) {
+  if (auto reciprocal = value.getDefiningOp<ReciprocalOp>()) {
+    std::optional<ScalarFactor> factor = getScalarFactor(reciprocal.getX());
+    if (factor)
+      factor->divide = !factor->divide;
+    return factor;
+  }
+  auto constant = value.getDefiningOp<ConstantOp>();
+  if (!constant || !constant.getValueAttr())
+    return std::nullopt;
+  auto values = dyn_cast<DenseElementsAttr>(constant.getValueAttr());
+  if (!values || values.getNumElements() != 1 ||
+      !isa<FloatType>(values.getElementType()))
+    return std::nullopt;
+  return ScalarFactor{*values.value_begin<APFloat>(), false};
+}
+
+std::optional<llvm::APFloat> mlir::hip::getScalarFactorValue(Value value,
+                                                             bool *outOfRange) {
+  if (outOfRange)
+    *outOfRange = false;
+  // The reciprocals from the factor down to the constant.
+  unsigned reciprocals = 0;
+  while (auto reciprocal = value.getDefiningOp<ReciprocalOp>()) {
+    ++reciprocals;
+    value = reciprocal.getX();
+  }
+  std::optional<ScalarFactor> constant = getScalarFactor(value);
+  if (!constant)
+    return std::nullopt;
+  llvm::APFloat result = constant->value;
+  for (unsigned i = 0; i < reciprocals; ++i) {
+    if (result.isZero())
+      return std::nullopt;
+    llvm::APFloat one(result.getSemantics(), 1);
+    llvm::APFloat::opStatus status =
+        one.divide(result, llvm::APFloat::rmNearestTiesToEven);
+    if (outOfRange &&
+        (status & (llvm::APFloat::opOverflow | llvm::APFloat::opUnderflow)))
+      *outOfRange = true;
+    result = one;
+  }
+  return result;
+}
+
+bool mlir::hip::scaleChainStaysInRange(llvm::ArrayRef<double> factors) {
+  llvm::SmallVector<double> partial;
+  double product = 1.0;
+  for (double factor : factors)
+    partial.push_back(std::fabs(product *= factor));
+  const double whole = std::fabs(product);
+  if (!std::isfinite(whole) || whole == 0.0)
+    return false;
+  const double low = std::min(1.0, whole);
+  const double high = std::max(1.0, whole);
+  return llvm::all_of(partial, [&](double magnitude) {
+    return magnitude >= low && magnitude <= high;
+  });
 }

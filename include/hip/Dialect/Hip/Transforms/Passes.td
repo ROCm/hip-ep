@@ -190,7 +190,7 @@ def HoistPointwiseOverViewsPass
     elements. The pass looks only at the top-level block of main_graph, the
     block that the anchor fusion plans. When that input is a chain of
     single-use element-move ops (reshapes, transposes, slices) over the
-    single-use result of a gemm or convolution anchor, the op is rebuilt on
+    single-use result of an anchor (isAnchorOp), the op is rebuilt on
     the anchor's result and the chain is replayed after it. The anchor fusion
     then takes the op into the kernel's epilogue instead of running it as a
     kernel of its own behind a view it cannot absorb, such as the crop after
@@ -315,6 +315,82 @@ def InlineRocMlirElementwisePass
   }];
 }
 
+def FuseRocMlirAttentionPass
+    : Pass<"hip-fuse-rocmlir-attention", "mlir::func::FuncOp"> {
+  let summary = "Choose the attention anchors of the rocMLIR fusion: wrap "
+                "an attention held as separate ops in one "
+                "hip.rocmlir_attention and mark each "
+                "hip.multi_head_attention a kernel takes";
+  let description = [{
+    The pass chooses the attention anchors once, before any other pass of the
+    rocMLIR fusion, and states the choice in the IR. Every later pass reads it
+    there (isAttentionAnchor), so the passes that prepare the graph and the
+    anchor fusion agree on which attention is an anchor.
+
+    From each hip.miopen.softmax of main_graph, the pass collects the ops
+    that can form one attention with it: up through the ops on the scores
+    to a hip.matmul (with a scalar scale on its operands), and down through
+    reshapes and a cast to the hip.matmul that reads the probabilities. Each
+    collected value has one reader. The ops move, unchanged and in their
+    order, into the body of one hip.rocmlir_attention, with the scalar
+    constants and the causal mask constant they read. The op stays only when
+    describeRockAttention reads its body as one attention that a rocMLIR
+    kernel takes; otherwise the body goes back and main_graph is as before.
+    hip-fuse-rocmlir-anchor outlines the op as an attention anchor.
+
+    A hip.multi_head_attention that describeRockAttention accepts and that
+    writes a tensor.empty gets the unit attribute hip.rocmlir_anchor.
+    hip-fuse-rocmlir-anchor outlines it and removes the attribute.
+
+    Every hip.multi_head_attention a kernel can take is chosen. Of the
+    attentions in pieces, the pass chooses those for which the kernel pays on
+    the target (chooseAttentionKernel, RocMlirAttentionProfit.h): its
+    workgroups fill the compute units, and its scores are half precision or,
+    in f32, do not fit the last-level cache. A declined attention in pieces
+    keeps its ops; `force` chooses every attention in pieces a kernel can
+    take. With `report`, the pass appends one JSON line for each attention a
+    kernel can take: its sizes, the decision and the reason.
+
+    Before:
+      %s = hip.matmul(%ctx) ins(%q, %k) ...
+      %m = hip.mul(%ctx) ins(%s, %scale) ...
+      %a = hip.add(%ctx) ins(%m, %mask) ...
+      %p = hip.miopen.softmax(%ctx) ins(%a) ...
+      %y = hip.matmul(%ctx) ins(%p, %v) ...
+    After:
+      %y = hip.rocmlir_attention(%ctx) ins(%q, %k, %mask, %v) -> ... {
+        the five ops and the scale constant
+      }
+  }];
+  let options = [
+    Option<"force", "force", "bool", /*default=*/"false",
+           "Choose every attention in pieces a rocMLIR kernel can take, "
+           "also where the kernel does not pay.">,
+    Option<"numCU", "num-cu", "int64_t", /*default=*/"0",
+           "The compute units of the target device. 0: not known, and no "
+           "attention in pieces is declined for its workgroup count.">,
+    Option<"cacheBytes", "cache-bytes", "int64_t", /*default=*/"0",
+           "The bytes of the last-level cache of the target GPU. 0: not "
+           "known, and no f32 attention in pieces is declined for its score "
+           "size.">,
+    Option<"report", "report", "std::string", /*default=*/"\"\"",
+           "File the decision records are appended to; '-' writes to "
+           "stderr, empty writes none.">
+  ];
+  let dependentDialects = ["mlir::tensor::TensorDialect"];
+}
+
+def InlineRocMlirAttentionPass
+    : Pass<"hip-inline-rocmlir-attention", "mlir::func::FuncOp"> {
+  let summary = "Inline every hip.rocmlir_attention body back into its "
+                "function";
+  let description = [{
+    Replaces each hip.rocmlir_attention op with the ops of its body. With
+    hip-fuse-rocmlir-attention before it, the function holds the ops it held
+    before the wrapping.
+  }];
+}
+
 def FuseRocMlirAnchorPass
     : Pass<"hip-fuse-rocmlir-anchor", "mlir::func::FuncOp"> {
   let summary = "Outline each convolution, matmul, gemm and attention "
@@ -341,9 +417,12 @@ def FuseRocMlirAnchorPass
     whole and becomes a rock.nongemm kernel. After the outline, a
     matmul or gemm kernel whose only result feeds the A operand of the next
     gemm merges into it when the gemm-elementwise-gemm shape gates pass.
-    A hip.multi_head_attention that a rocMLIR kernel takes
-    (describeRockAttention) is an anchor too, planned by the same steps. Any
-    other hip.multi_head_attention stays a HIP op.
+    A hip.multi_head_attention or hip.rocmlir_attention that a rocMLIR
+    kernel takes (describeRockAttention) is an anchor too,
+    planned by the same steps. Any other hip.multi_head_attention stays a HIP
+    op, and every hip.rocmlir_attention that is not outlined is replaced by
+    the ops of its body: before the planning when it is no anchor, so its
+    products are planned as matmul anchors.
     Only main_graph is changed. Run hip-rocmlir-prepare-quant and
     hip-fuse-rocmlir-elementwise before it.
   }];
