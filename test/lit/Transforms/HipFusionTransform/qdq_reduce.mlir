@@ -272,3 +272,79 @@ func.func @mean_out_of_float_range_stays(%ctx: !hip.context,
 
   return %q : tensor<2x4x1x1xui8>
 }
+
+// -----
+
+// KEEP: an output step far below the fp32 rounding of the dequantized sum.
+// The float chain's rounding then decides the code, and the exact integer
+// sum would give another one.
+// CHECK-LABEL: func.func @sum_finer_than_float_rounding_stays
+// CHECK:         %[[DQ:.*]] = hip.dequantize_linear
+// CHECK:         %[[R:.*]] = hip.reduce_sum(%{{.*}}) ins(%[[DQ]],
+// CHECK:         %[[Q:.*]] = hip.quantize_linear(%{{.*}}) ins(%[[R]],
+// CHECK:         return %[[Q]]
+func.func @sum_finer_than_float_rounding_stays(%ctx: !hip.context,
+    %x: tensor<4x2xi16>) -> tensor<4xi16> {
+  %s0 = hip.constant {value = dense<1.000000e-01> : tensor<f32>} : tensor<f32>
+  %s1 = hip.constant {value = dense<1.000000e-05> : tensor<f32>} : tensor<f32>
+  %z = hip.constant {value = dense<0> : tensor<i16>} : tensor<i16>
+  %axes = hip.constant {value = dense<[1]> : tensor<1xi64>} : tensor<1xi64>
+
+  %e0 = tensor.empty() : tensor<4x2xf32>
+  %dq = hip.dequantize_linear(%ctx)
+      ins(%x, %s0 : tensor<4x2xi16>, tensor<f32>)
+      zero_point(%z : tensor<i16>)
+      outs(%e0 : tensor<4x2xf32>)
+      {axis = 1 : i64, block_size = 0 : i64} : tensor<4x2xf32>
+
+  %e1 = tensor.empty() : tensor<4xf32>
+  %r = hip.reduce_sum(%ctx) ins(%dq, %axes : tensor<4x2xf32>, tensor<1xi64>)
+      outs(%e1 : tensor<4xf32>) {keepdims = 0 : i64, reduced_axes = array<i64: 1>} : tensor<4xf32>
+
+  %e2 = tensor.empty() : tensor<4xi16>
+  %q = hip.quantize_linear(%ctx)
+      ins(%r, %s1 : tensor<4xf32>, tensor<f32>)
+      zero_point(%z : tensor<i16>)
+      outs(%e2 : tensor<4xi16>)
+      {axis = 1 : i64, block_size = 0 : i64, precision = 0 : i64,
+       saturate = 1 : i64} : tensor<4xi16>
+
+  return %q : tensor<4xi16>
+}
+
+// -----
+
+// KEEP: a mean over an empty axis. The float chain gives NaN and the
+// quantize its lowest code; the three ops are left to do that.
+// CHECK-LABEL: func.func @mean_of_empty_slice_stays
+// CHECK:         %[[DQ:.*]] = hip.dequantize_linear
+// CHECK:         %[[R:.*]] = hip.reduce_mean(%{{.*}}) ins(%[[DQ]],
+// CHECK:         %[[Q:.*]] = hip.quantize_linear(%{{.*}}) ins(%[[R]],
+// CHECK:         return %[[Q]]
+func.func @mean_of_empty_slice_stays(%ctx: !hip.context,
+    %x: tensor<2x0xui8>) -> tensor<2xui8> {
+  %s0 = hip.constant {value = dense<1.250000e-01> : tensor<f32>} : tensor<f32>
+  %z = hip.constant {value = dense<128> : tensor<ui8>} : tensor<ui8>
+  %axes = hip.constant {value = dense<[1]> : tensor<1xi64>} : tensor<1xi64>
+
+  %e0 = tensor.empty() : tensor<2x0xf32>
+  %dq = hip.dequantize_linear(%ctx)
+      ins(%x, %s0 : tensor<2x0xui8>, tensor<f32>)
+      zero_point(%z : tensor<ui8>)
+      outs(%e0 : tensor<2x0xf32>)
+      {axis = 1 : i64, block_size = 0 : i64} : tensor<2x0xf32>
+
+  %e1 = tensor.empty() : tensor<2xf32>
+  %r = hip.reduce_mean(%ctx) ins(%dq, %axes : tensor<2x0xf32>, tensor<1xi64>)
+      outs(%e1 : tensor<2xf32>) {keepdims = 0 : i64, reduced_axes = array<i64: 1>} : tensor<2xf32>
+
+  %e2 = tensor.empty() : tensor<2xui8>
+  %q = hip.quantize_linear(%ctx)
+      ins(%r, %s0 : tensor<2xf32>, tensor<f32>)
+      zero_point(%z : tensor<ui8>)
+      outs(%e2 : tensor<2xui8>)
+      {axis = 1 : i64, block_size = 0 : i64, precision = 0 : i64,
+       saturate = 1 : i64} : tensor<2xui8>
+
+  return %q : tensor<2xui8>
+}

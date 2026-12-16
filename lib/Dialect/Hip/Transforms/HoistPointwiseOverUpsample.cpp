@@ -192,12 +192,15 @@ static bool hoist(Operation *op, RewriterBase &rewriter, bool overBroadcasts) {
   // behind the op.
   SmallVector<SmallVector<Operation *>, 2> chains;
   SmallVector<OpOperand *, 2> movedInputs;
+  int64_t unmovedRank = 0;
   for (OpOperand *input : dps.getDpsInputOperands()) {
     auto type = dyn_cast<RankedTensorType>(input->get().getType());
     if (!type)
       continue;
-    if (type.hasStaticShape() && type.getNumElements() == 1)
+    if (type.hasStaticShape() && type.getNumElements() == 1) {
+      unmovedRank = std::max(unmovedRank, type.getRank());
       continue;
+    }
     if (type != resultType)
       return false;
     chains.push_back(getMoveChain(input->get(), op, overBroadcasts));
@@ -239,6 +242,11 @@ static bool hoist(Operation *op, RewriterBase &rewriter, bool overBroadcasts) {
   constexpr int64_t kElementwiseRank = 4;
   if (rootType.getRank() > kElementwiseRank &&
       rootType.getRank() > resultType.getRank())
+    return false;
+  // A one-element operand stays as it is. With more axes than the chain's
+  // input it would give the op a broadcast shape of its own rank instead of
+  // the input's.
+  if (unmovedRank > rootType.getRank())
     return false;
   // In front of a chain that returns more elements than it reads, the op
   // runs on fewer elements. In front of a chain that keeps the count, it

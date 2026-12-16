@@ -166,3 +166,22 @@ func.func @empty_slice(%ctx: !hip.context, %a: tensor<2x0xf32>,
       {keepdims = 0 : i64, reduced_axes = array<i64: 1>} : tensor<2xf32>
   return %y : tensor<2xf32>
 }
+
+// KEEP: the square sum under a square root is an L2 norm, which the
+// canonicalization of hip.sqrt turns into hip.reduce_l2.
+// CHECK-LABEL: func.func @square_sum_of_l2_norm
+// CHECK: hip.mul
+// CHECK: hip.reduce_sum
+// CHECK-NOT: hip.reduce_product
+func.func @square_sum_of_l2_norm(%ctx: !hip.context, %a: tensor<4x64xf32>)
+    -> tensor<4xf32> {
+  %e0 = tensor.empty() : tensor<4x64xf32>
+  %p = hip.mul(%ctx) ins(%a, %a : tensor<4x64xf32>, tensor<4x64xf32>) outs(%e0 : tensor<4x64xf32>) -> tensor<4x64xf32>
+  %axes = hip.constant {value = dense<[1]> : tensor<1xi64>} : tensor<1xi64>
+  %e1 = tensor.empty() : tensor<4xf32>
+  %r = hip.reduce_sum(%ctx) ins(%p, %axes : tensor<4x64xf32>, tensor<1xi64>) outs(%e1 : tensor<4xf32>)
+      {keepdims = 0 : i64, reduced_axes = array<i64: 1>} : tensor<4xf32>
+  %e2 = tensor.empty() : tensor<4xf32>
+  %y = hip.sqrt(%ctx) ins(%r : tensor<4xf32>) outs(%e2 : tensor<4xf32>) : tensor<4xf32>
+  return %y : tensor<4xf32>
+}

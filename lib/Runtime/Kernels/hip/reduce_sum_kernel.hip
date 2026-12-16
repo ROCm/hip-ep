@@ -1182,8 +1182,9 @@ __device__ inline T qreduce_code(long long sum, int64_t reduce_size, int mean,
     centered /= static_cast<double>(reduce_size);
   double code =
       nearbyint(centered * multiplier) + static_cast<double>(output_zp);
-  double lo = static_cast<double>(low), hi = static_cast<double>(high);
-  code = code < lo ? lo : (code > hi ? hi : code);
+  // fmax first, so that a NaN (the mean of an empty slice) is the lowest
+  // code, as the quantize makes it.
+  code = fmin(fmax(code, static_cast<double>(low)), static_cast<double>(high));
   return static_cast<T>(static_cast<long long>(code));
 }
 

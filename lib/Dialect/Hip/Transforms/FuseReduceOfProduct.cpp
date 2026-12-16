@@ -60,6 +60,12 @@ struct FuseReduceOfProduct : public OpRewritePattern<ReduceOpTy> {
       return rewriter.notifyMatchFailure(reduce, "not a single-use product");
     Value lhs = mul.getLhs();
     Value rhs = mul.getRhs();
+    // Sqrt(ReduceSum(x * x)) is hip.reduce_l2, one kernel, which the
+    // canonicalization of hip.sqrt recognizes after this pass.
+    if (!mean && lhs == rhs && reduce->getResult(0).hasOneUse() &&
+        isa<SqrtOp>(*reduce->getResult(0).getUsers().begin()))
+      return rewriter.notifyMatchFailure(reduce,
+                                         "the square sum of an L2 norm");
     if (unpack) {
       auto packLhs = lhs.template getDefiningOp<tensor::CollapseShapeOp>();
       auto packRhs = rhs.template getDefiningOp<tensor::CollapseShapeOp>();

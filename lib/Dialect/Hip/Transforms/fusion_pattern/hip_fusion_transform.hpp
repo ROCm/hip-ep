@@ -1409,22 +1409,38 @@ inline mlir::IntegerType getQdqKernelOutput(mlir::Operation *op,
   return storage;
 }
 
-/// The sum or mean of dq's result, which the kernel computes from the integer
-/// sum of the codes, stays inside fp32 as the float chain computes it: no
-/// dequantized value and no sum of a slice can reach the fp32 range. The
-/// bound takes every element of a static input as one slice, and 2^31
-/// elements for a dynamic one.
-inline bool qdqReductionStaysInFloatRange(mlir::hip::DequantizeLinearOp dq) {
-  std::optional<float> scale = tryHipSplatScale(dq.getScale());
-  auto type = mlir::dyn_cast<mlir::ShapedType>(dq->getResult(0).getType());
-  if (!scale || !type)
+/// The kernel of a quantized sum or mean adds the codes as integers, which is
+/// exact, where the float chain rounds in fp32. This tells whether the two
+/// agree: static, non-empty shapes; no dequantized value and no sum of a
+/// slice near the fp32 range; and the fp32 rounding of the float chain's sum
+/// (a pairwise sum of n terms, taken as log2(n) + 2 roundings of its largest
+/// value) below a quarter of an output code, so that the chain is not what
+/// decides the code away from a tie.
+inline bool qdqReductionMatchesFloatChain(mlir::hip::DequantizeLinearOp dq,
+                                          mlir::hip::QuantizeLinearOp q,
+                                          bool mean) {
+  std::optional<float> inScale = tryHipSplatScale(dq.getScale());
+  std::optional<float> outScale = tryHipSplatScale(q.getScale());
+  auto inType = mlir::dyn_cast<mlir::ShapedType>(dq->getResult(0).getType());
+  auto outType = mlir::dyn_cast<mlir::ShapedType>(q->getResult(0).getType());
+  mlir::IntegerType storage = getQdqQuantizedElementType(dq);
+  if (!inScale || !outScale || !inType || !outType || !storage ||
+      !inType.hasStaticShape() || !outType.hasStaticShape() ||
+      inType.getNumElements() <= 0 || outType.getNumElements() <= 0 ||
+      !(*outScale > 0.0f))
     return false;
-  double elements = type.hasStaticShape()
-                        ? static_cast<double>(type.getNumElements())
-                        : 2147483648.0;
-  // A code is at most 2^16 away from its zero point.
-  return 65536.0 * static_cast<double>(*scale) * elements <
-         static_cast<double>(std::numeric_limits<float>::max());
+  double terms = static_cast<double>(inType.getNumElements()) /
+                 static_cast<double>(outType.getNumElements());
+  // A code is at most 2^width away from its zero point.
+  double largest = std::ldexp(1.0, static_cast<int>(storage.getWidth())) *
+                   static_cast<double>(*inScale);
+  double largestSum = largest * terms;
+  if (!(largestSum < static_cast<double>(std::numeric_limits<float>::max())))
+    return false;
+  double roundings = std::log2(terms) + 2.0;
+  double error =
+      roundings * std::ldexp(1.0, -24) * (mean ? largest : largestSum);
+  return error < 0.25 * static_cast<double>(*outScale);
 }
 
 /// dq, op and q are a dequantize, a float op and a quantize that op's kernel
@@ -1451,7 +1467,8 @@ canFuseQdqIntoKernel(mlir::PatternRewriter &, mlir::PDLResultList &,
       llvm::count(op->getOperands(), dequantized) != 1)
     return mlir::failure();
   if (mlir::isa<mlir::hip::ReduceSumOp, mlir::hip::ReduceMeanOp>(op) &&
-      !qdqReductionStaysInFloatRange(dq))
+      !qdqReductionMatchesFloatChain(dq, q,
+                                     mlir::isa<mlir::hip::ReduceMeanOp>(op)))
     return mlir::failure();
   mlir::IntegerType storage = getQdqKernelOutput(op, q);
   return mlir::success(storage && isQdqKernelInput(dq, storage));
@@ -1539,7 +1556,7 @@ canFuseQdqGlobalAveragePool(mlir::PatternRewriter &, mlir::PDLResultList &,
     return mlir::failure();
   mlir::IntegerType storage = getQdqKernelOutput(pool, q);
   return mlir::success(storage && isQdqKernelInput(dq, storage) &&
-                       qdqReductionStaysInFloatRange(dq));
+                       qdqReductionMatchesFloatChain(dq, q, /*mean=*/true));
 }
 
 /// hip.reduce_mean over the spatial dims of dq's quantized input, which stay

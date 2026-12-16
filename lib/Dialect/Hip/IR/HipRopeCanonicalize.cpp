@@ -355,6 +355,18 @@ struct FoldScaleIntoRope : public OpRewritePattern<MulOp> {
 
       Location loc = mul.getLoc();
       APFloat value = *factor->getValues<APFloat>().begin();
+      // The rope stores its result in the element type. Narrower than fp32,
+      // that result can overflow, and the separate multiply keeps the
+      // infinity where a scale below one in the tables would bring the
+      // value back into range. A scale of at least one overflows in the
+      // same cases, so only that is folded for such a type.
+      Type element = cosType.getElementType();
+      if (!element.isF32() && !element.isF64()) {
+        APFloat magnitude = value;
+        magnitude.clearSign();
+        if (magnitude < APFloat(value.getSemantics(), 1))
+          continue;
+      }
       // Both tables are scaled before either constant is created: a match
       // that fails must leave the IR as it was.
       std::optional<SmallVector<APFloat>> cosData =

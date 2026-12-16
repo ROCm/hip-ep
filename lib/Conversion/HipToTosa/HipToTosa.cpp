@@ -2312,21 +2312,40 @@ struct SoftmaxConverter final : public OpConversionPattern<MiopenSoftmaxOp> {
           op, "tosa softmax requires a float tensor");
 
     int32_t axis = static_cast<int32_t>(resultType.getRank() - 1);
-    auto reducedTy = keepdimsReduceType(resultType, axis);
     Location loc = op.getLoc();
     IntegerAttr axisAttr = rewriter.getI32IntegerAttr(axis);
+    if (op.getLogOutput()) {
+      // log softmax: (x - max) - log(sum(exp(x - max))), in fp32 for a
+      // narrower element type: the sum of a long row does not fit in f16,
+      // and its logarithm is what the result needs.
+      RankedTensorType wideTy = resultType;
+      if (!resultType.getElementType().isF32() &&
+          !resultType.getElementType().isF64()) {
+        wideTy = resultType.clone(rewriter.getF32Type());
+        input = tosa::CastOp::create(rewriter, loc, wideTy, input);
+      }
+      auto wideReducedTy = keepdimsReduceType(wideTy, axis);
+      auto rmax = tosa::ReduceMaxOp::create(rewriter, loc, wideReducedTy, input,
+                                            axisAttr);
+      auto sub = tosa::SubOp::create(rewriter, loc, wideTy, input, rmax);
+      auto exp = tosa::ExpOp::create(rewriter, loc, wideTy, sub);
+      auto rsum = tosa::ReduceSumOp::create(rewriter, loc, wideReducedTy, exp,
+                                            axisAttr);
+      auto logSum = tosa::LogOp::create(rewriter, loc, wideReducedTy, rsum);
+      Value result =
+          tosa::SubOp::create(rewriter, loc, wideTy, sub, logSum).getResult();
+      if (wideTy != resultType)
+        result = tosa::CastOp::create(rewriter, loc, resultType, result);
+      rewriter.replaceOp(op, result);
+      return success();
+    }
+    auto reducedTy = keepdimsReduceType(resultType, axis);
     auto rmax =
         tosa::ReduceMaxOp::create(rewriter, loc, reducedTy, input, axisAttr);
     auto sub = tosa::SubOp::create(rewriter, loc, resultType, input, rmax);
     auto exp = tosa::ExpOp::create(rewriter, loc, resultType, sub);
     auto rsum =
         tosa::ReduceSumOp::create(rewriter, loc, reducedTy, exp, axisAttr);
-    if (op.getLogOutput()) {
-      // log softmax: (x - max) - log(sum(exp(x - max))).
-      auto logSum = tosa::LogOp::create(rewriter, loc, reducedTy, rsum);
-      rewriter.replaceOpWithNewOp<tosa::SubOp>(op, resultType, sub, logSum);
-      return success();
-    }
     auto rec = tosa::ReciprocalOp::create(rewriter, loc, reducedTy, rsum);
     rewriter.replaceOpWithNewOp<tosa::MulOp>(op, resultType, exp, rec,
                                              createZeroMulShift(rewriter, loc));

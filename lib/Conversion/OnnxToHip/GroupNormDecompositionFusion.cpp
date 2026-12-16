@@ -348,9 +348,16 @@ fuseGroupNormTail(mlir::PatternRewriter &rewriter, mlir::Operation *root,
     for (int64_t channel : llvm::seq<int64_t>(0, channels)) {
       double channelGamma = gammaValues ? (*gammaValues)[channel] : 1.0;
       double channelBeta = betaValues ? (*betaValues)[channel] : 0.0;
-      scales.push_back(toElement(channelGamma * (*base.scale)[channel]));
-      shifts.push_back(
-          toElement(channelGamma * (*base.bias)[channel] + channelBeta));
+      double scale = channelGamma * (*base.scale)[channel];
+      double shift = channelGamma * (*base.bias)[channel] + channelBeta;
+      scales.push_back(toElement(scale));
+      shifts.push_back(toElement(shift));
+      // A coefficient that underflows to zero in the element type loses a
+      // term the chain's two multiplies keep.
+      if ((scale != 0.0 && scales.back().isZero()) ||
+          (shift != 0.0 && shifts.back().isZero()))
+        return rewriter.notifyMatchFailure(
+            root, "a folded scale or shift underflows the element type");
     }
     // A product can overflow the element type where the chain's two
     // multiplies do not (an f16 scale and gamma of 256 give 65536, and the
@@ -537,7 +544,7 @@ struct NativeGroupNormTailFusion : public mlir::RewritePattern {
     if (!groupsAttr)
       return rewriter.notifyMatchFailure(norm, "no num_groups");
     int64_t groups = groupsAttr.getValue().getSExtValue();
-    if (groups <= 0 || channels % groups != 0)
+    if (groups <= 0 || channels <= 0 || channels % groups != 0)
       return rewriter.notifyMatchFailure(norm, "C is not divisible by G");
     if (!isShapedLike(norm->getResult(0), xType))
       return rewriter.notifyMatchFailure(norm, "result is not shaped like x");
