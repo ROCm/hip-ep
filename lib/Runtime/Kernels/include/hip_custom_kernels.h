@@ -3547,6 +3547,11 @@ HIP_KERNEL_API int hip_matmul_nbits_u4_hc_pre_mix(
  *
  * Returns: 0 on success, non-zero hipError_t on failure (incl. rank > max).
  */
+enum {
+  HIP_GBQ_COMPACT_DATA_ROWS = 1,
+  HIP_GBQ_COMPACT_AUX_ROWS = 2,
+};
+
 HIP_KERNEL_API int hip_gather_block_quantized(
     void* stream,
     const void* data,            // packed quantized
@@ -3566,13 +3571,15 @@ HIP_KERNEL_API int hip_gather_block_quantized(
     int is_signed_data,          // 1 if int4 / int8, 0 if uint4 / uint8
     int is_float8_data,          // 1 if float8 e4m3fn
     int indices_is_int64,        // 1 = i64, 0 = i32
-    int compact_rows,            // see below
-    int out_dtype);              // hip_dtype_t (FLOAT16 / FLOAT32 / BFLOAT16)
+    int compact_rows,     // bitmask of HIP_GBQ_COMPACT_* flags
+    int out_dtype);       // hip_dtype_t (FLOAT16 / FLOAT32 / BFLOAT16)
 
-/* compact_rows == 1 (gather_axis must be 0): `data` holds only the gathered
- * rows, row k being the row of the k-th index in row-major `indices` order.
- * `data_shape[0]` stays the full table extent, against which indices are
- * range-checked; scales / zero_points are still addressed by the index. */
+/* HIP_GBQ_COMPACT_DATA_ROWS (gather_axis must be 0): `data` holds only the
+ * gathered rows, row k being the row of the k-th index in row-major `indices`
+ * order. `data_shape[0]` stays the full table extent for range checks.
+ *
+ * HIP_GBQ_COMPACT_AUX_ROWS: `scales` and `zero_points` (if present) also hold
+ * only gathered rows; `scales_shape[0]` is the number of indices. */
 
 /* =========================================================================
  * QuantizeLinear / DequantizeLinear

@@ -1949,12 +1949,15 @@ int wrap_gather_block_quantized(
     int64_t indices_dtype, // INT32 / INT64
     int64_t scales_dtype); // FLOAT / HALF / BFLOAT16
 
-// wrap_gather_block_quantized with gather_axis 0 whose data is disk-resident
-// constant `constant_index`: the selected rows are read from its source file
-// on the host. Synchronizes `state->stream`.
+// wrap_gather_block_quantized with gather_axis 0 whose data is disk-resident.
+// Disk-resident scales/zero-points use their own constant indices (or -1 when
+// the corresponding tensor remains GPU-resident); selected rows are read
+// together from their source files. Synchronizes `state->stream`.
 int wrap_gather_block_quantized_from_file(
-    RuntimeState *state, int64_t constant_index, const void *indices,
-    const void *scales, const void *zero_points, void *output,
+    RuntimeState *state, int64_t data_constant_index,
+    int64_t scales_constant_index, int64_t zero_points_constant_index,
+    const void *indices, const void *scales, const void *zero_points,
+    void *output,
     const int64_t *data_shape, int64_t data_rank, const int64_t *indices_shape,
     int64_t indices_rank, const int64_t *scales_shape, int64_t scales_rank,
     const int64_t *output_shape, int64_t output_rank, int64_t bits,

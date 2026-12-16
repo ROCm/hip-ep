@@ -12,7 +12,7 @@
 // CHECK:       %[[Q:.*]] = hip.get_constant(%{{.*}}, %{{.*}}) {hip.disk_resident} : memref<4x4xui8>
 // CHECK:       hip.gather_block_quantized(%{{.*}}) ins(%[[Q]], %{{.*}}, %{{.*}} : memref<4x4xui8>
 
-// ERR: error: disk-resident constant has no GPU copy; only hip.gather / hip.gather_block_quantized data may use it
+// ERR: error: disk-resident constant has no GPU copy; only axis-0 Gather data or GBQ data/scales/zero_points associated with disk-resident GBQ data may use it
 
 //--- gather.mlir
 module {

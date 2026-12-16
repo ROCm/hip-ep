@@ -265,12 +265,15 @@ pointer:
 - `wrap_gather_from_file(state, constant_index, indices, output, axis, ...)` —
   same trailing arguments as `wrap_gather`; `axis` is normalized and must be
   `0`.
-- `wrap_gather_block_quantized_from_file(state, constant_index, indices,
-  scales, zero_points, output, ...)` — same trailing arguments as
-  `wrap_gather_block_quantized`.
+- `wrap_gather_block_quantized_from_file(state, data_index, scales_index,
+  zero_points_index, indices, scales, zero_points, output, ...)` — each
+  auxiliary index is `-1` when that tensor stays in GPU memory. Disk-resident
+  scales and zero points are read by row alongside the packed data; the
+  wrapper passes compact row buffers to the GBQ kernel.
 
 `constant_index` is the constant's `globalIndex` and is a compile-time
-constant. For these entries `inference_init` maps the source file instead of
+constant (the GBQ indices are the corresponding global indices). For
+disk-resident entries `inference_init` maps the source file instead of
 uploading it, and `hipdnn_ep_constant_get` returns null. See
 [constant-handling-design.md](constant-handling-design.md#disk-resident-gather-tables)
 for selection and the runtime read path.

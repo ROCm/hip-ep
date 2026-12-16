@@ -35,6 +35,7 @@
 #include "mlir/Pass/Pass.h"
 
 #include "llvm/ADT/APInt.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
@@ -310,10 +311,18 @@ public:
     if (failed(constants))
       return failure();
 
+    for (hip::ConstantOp op : *constants)
+      if (failed(planConstant(op)))
+        return failure();
+
+    if (skipData)
+      markDiskResidentGatherBlockQuantizedParameters();
+
     llvm::StringSet<> plannedSymbols;
     int64_t currentOffset = 0;
-    for (hip::ConstantOp op : *constants)
-      if (failed(planConstant(op, currentOffset, plannedSymbols)))
+    for (ConstantPlan &plan : plans)
+      if (plan.externalize &&
+          failed(assignExternalStorage(plan, currentOffset, plannedSymbols)))
         return failure();
 
     totalBlobSize = currentOffset;
@@ -341,8 +350,7 @@ public:
   }
 
 private:
-  LogicalResult planConstant(hip::ConstantOp op, int64_t &currentOffset,
-                             llvm::StringSet<> &plannedSymbols) {
+  LogicalResult planConstant(hip::ConstantOp op) {
     ConstantPlan plan;
     plan.op = op;
     plan.type = op.getResult().getType();
@@ -376,11 +384,81 @@ private:
     }
 
     plan.diskResident = isDiskResidentGatherTable(plan);
-    if (plan.externalize &&
-        failed(assignExternalStorage(plan, currentOffset, plannedSymbols)))
-      return failure();
     plans.push_back(std::move(plan));
     return success();
+  }
+
+  void markDiskResidentGatherBlockQuantizedParameters() {
+    DenseMap<Value, size_t> planByValue;
+    for (auto [index, plan] : llvm::enumerate(plans))
+      planByValue[plan.op.getResult()] = index;
+
+    llvm::SmallVector<size_t> diskParameters;
+    module.walk([&](GatherBlockQuantizedOp gbq) {
+      auto dataIt = planByValue.find(gbq.getData());
+      if (dataIt == planByValue.end() || !plans[dataIt->second].diskResident)
+        return;
+      const ConstantPlan &dataPlan = plans[dataIt->second];
+      if (!dataPlan.type.hasStaticShape() || dataPlan.type.getRank() == 0)
+        return;
+
+      auto findCompanion = [&](Value value) -> std::optional<size_t> {
+        auto it = planByValue.find(value);
+        if (it == planByValue.end())
+          return std::nullopt;
+        ConstantPlan &candidate = plans[it->second];
+        if (!candidate.externalize || candidate.source != SourceKind::File ||
+            !candidate.type.hasStaticShape() ||
+            candidate.type.getRank() != dataPlan.type.getRank() ||
+            candidate.type.getDimSize(0) != dataPlan.type.getDimSize(0))
+          return std::nullopt;
+        for (OpOperand &use : candidate.op.getResult().getUses())
+          if (use.getOwner() != gbq.getOperation() || use.get() != value)
+            return std::nullopt;
+        return it->second;
+      };
+
+      auto scalesIndex = findCompanion(gbq.getScales());
+      if (!scalesIndex)
+        return;
+
+      Value zeroPoints = gbq.getZeroPoints();
+      std::optional<size_t> zeroPointsIndex;
+      if (zeroPoints && !isa<NoneType>(zeroPoints.getType())) {
+        zeroPointsIndex = findCompanion(zeroPoints);
+        // Keep both auxiliary tensors together: the kernel uses one scale
+        // index for zero-point lookup, so mixed resident/compact rows are not
+        // representable by its current ABI.
+        if (!zeroPointsIndex)
+          return;
+        const int64_t rows = dataPlan.type.getDimSize(0);
+        if (rows <= 0 || plans[*scalesIndex].numElements % rows != 0)
+          return;
+        const int64_t scaleElementsPerRow =
+            plans[*scalesIndex].numElements / rows;
+        const int64_t bits = gbq.getBits();
+        // Packed int4 zero points are addressed with the flat scale index.
+        // Compacting rows independently is byte-identical only when each row
+        // ends on a packed-byte boundary.
+        if ((bits != 4 && bits != 8) ||
+            (bits == 4 && scaleElementsPerRow % 2 != 0) ||
+            scaleElementsPerRow >
+                (std::numeric_limits<int64_t>::max() - 7) / bits)
+          return;
+        const int64_t zeroPointRowBytes = (scaleElementsPerRow * bits + 7) / 8;
+        if (zeroPointRowBytes <= 0 ||
+            rows > std::numeric_limits<int64_t>::max() / zeroPointRowBytes ||
+            plans[*zeroPointsIndex].size != rows * zeroPointRowBytes)
+          return;
+      }
+
+      diskParameters.push_back(*scalesIndex);
+      if (zeroPointsIndex)
+        diskParameters.push_back(*zeroPointsIndex);
+    });
+
+    for (size_t index : diskParameters)
+      plans[index].diskResident = true;
   }
 
   bool isDiskResidentGatherTable(ConstantPlan &plan) const {

@@ -94,6 +94,8 @@ void ResolveExternConstantsPass::runOnOperation() {
   for (auto [idx, info] : llvm::enumerate(externGlobals))
     globalsByName[info.globalOp.getSymName()] = idx;
 
+  SmallVector<hip::GetConstantOp> diskConstants;
+
   // Replace memref.get_global with hip.get_constant in every function.
   for (auto funcOp : module.getOps<func::FuncOp>()) {
     if (funcOp.isDeclaration())
@@ -138,27 +140,8 @@ void ResolveExternConstantsPass::runOnOperation() {
       auto getConstOp = hip::GetConstantOp::create(builder, loc, origMemRefType,
                                                    ctxArg, indexVal);
       if (info.diskResident) {
-        auto isGatherData = [](OpOperand &use) {
-          Operation *user = use.getOwner();
-          if (auto gather = dyn_cast<hip::GatherOp>(user)) {
-            return use.getOperandNumber() ==
-                   gather.getDataMutable().getOperandNumber();
-          }
-          if (auto gbq = dyn_cast<hip::GatherBlockQuantizedOp>(user)) {
-            return use.getOperandNumber() ==
-                   gbq.getDataMutable().getOperandNumber();
-          }
-          return false;
-        };
-        for (OpOperand &use : getGlobalOp.getResult().getUses()) {
-          if (!isGatherData(use)) {
-            use.getOwner()->emitError(
-                "disk-resident constant has no GPU copy; only hip.gather / "
-                "hip.gather_block_quantized data may use it");
-            return signalPassFailure();
-          }
-        }
         getConstOp->setAttr("hip.disk_resident", builder.getUnitAttr());
+        diskConstants.push_back(getConstOp);
       }
 
       getGlobalOp.replaceAllUsesWith(getConstOp.getResult());
@@ -166,6 +149,32 @@ void ResolveExternConstantsPass::runOnOperation() {
       ++NumGlobalsResolved;
     }
   }
+
+  // Validate after replacing every global so a disk-resident GBQ scale or
+  // zero-point can recognize its data operand independent of global order.
+  auto isAllowedDiskUse = [](OpOperand &use) {
+    Operation *user = use.getOwner();
+    if (auto gather = dyn_cast<hip::GatherOp>(user))
+      return use.get() == gather.getData();
+    auto gbq = dyn_cast<hip::GatherBlockQuantizedOp>(user);
+    if (!gbq)
+      return false;
+    if (use.get() == gbq.getData())
+      return true;
+    if (use.get() != gbq.getScales() && use.get() != gbq.getZeroPoints())
+      return false;
+    auto data = gbq.getData().getDefiningOp<hip::GetConstantOp>();
+    return data && data->hasAttr("hip.disk_resident");
+  };
+  for (hip::GetConstantOp diskConstant : diskConstants)
+    for (OpOperand &use : diskConstant.getResult().getUses())
+      if (!isAllowedDiskUse(use)) {
+        use.getOwner()->emitError(
+            "disk-resident constant has no GPU copy; only axis-0 Gather data "
+            "or GBQ data/scales/zero_points associated with disk-resident "
+            "GBQ data may use it");
+        return signalPassFailure();
+      }
 
   // Clean up -- erase extern globals and strip module attribute.
   for (auto &info : externGlobals)

@@ -29,6 +29,9 @@ fp32, so both sides round the same value):
 - full-table data and compact rows (`compact_rows=1`: only the gathered rows,
   in row-major index order, with garbage bytes standing in for out-of-range
   indices), on the same inputs;
+- compact auxiliary rows (`compact_rows=3`): scales and packed zero points
+  follow the gathered row order too, including repeated and out-of-range
+  indices;
 - zero points absent (default 8 unsigned, 0 signed) and present (packed like
   the data);
 - uint4 storage and, at no extra cost, int4;
@@ -38,13 +41,14 @@ fp32, so both sides round the same value):
 
 ## Shape coverage (3 tiers)
 
-Every tier runs all 16 compact x zero-point x signedness x indices-rank
-combinations on each selected shape. `COVERAGE` only thins the shape list
+Every tier runs all 24 data-compaction x auxiliary-compaction x zero-point x
+signedness x indices-rank combinations on each selected shape. Auxiliary
+compaction is only combined with compact data. `COVERAGE` only thins the shape list
 (rows x row length x block size x index count): tier1 = `1024x64 bs16`
 with one index and `1024x160 bs16` with 16, tier2 adds `4096x2048 bs32` (16
 indices) and `2048x960 bs32` (2048 indices), tier3 (default) adds
 `8192x3840 bs128` (16 indices) and `4096x2048 bs64` (2048 indices). At startup
-the exe prints `gather_block_quantized coverage=N cases=<n>` (32 / 64 / 96); a
+the exe prints `gather_block_quantized coverage=N cases=<n>` (48 / 96 / 144); a
 successful run prints one `PASS relL2=...` line per case and ends with
 `ALL PASS`.
 
@@ -54,7 +58,7 @@ This kernel has no autotune table and no tuner: `MODE` is accepted for
 consistency with other leaves and only fills the `mode` column.
 
 Each case appends one row to `out/results.csv` (see `unit_test/README.md`),
-`shape` like `R1024_C160_bs16_I2x8_compact_zp_signed`, `config` always
+`shape` like `R1024_C160_bs16_I2x8_compact_compact_aux_zp_signed`, `config` always
 `fixed:elementwise` (one thread per output element) and `time_ms` 0: the leaf
 checks correctness only.
 

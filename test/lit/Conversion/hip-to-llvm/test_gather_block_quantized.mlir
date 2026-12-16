@@ -120,6 +120,29 @@ module {
          gather_axis = 0 : i64, quantize_axis = 1 : i64}
     return
   }
+
+  func.func @test_gbq_disk_resident_aux(
+      %ctx: !hip.context, %indices: memref<8xi64, 1>,
+      %output: memref<8x96xf16, 1>) {
+    %data_idx = arith.constant 3 : i64
+    %scales_idx = arith.constant 4 : i64
+    %zp_idx = arith.constant 5 : i64
+    %data = hip.get_constant(%ctx, %data_idx) {hip.disk_resident}
+        : memref<2048x96xui8, 1>
+    %scales = hip.get_constant(%ctx, %scales_idx) {hip.disk_resident}
+        : memref<2048x12xf16, 1>
+    %zp = hip.get_constant(%ctx, %zp_idx) {hip.disk_resident}
+        : memref<2048x12xui8, 1>
+    hip.gather_block_quantized(%ctx)
+        ins(%data, %indices, %scales :
+            memref<2048x96xui8, 1>, memref<8xi64, 1>,
+            memref<2048x12xf16, 1>)
+        zero_points(%zp : memref<2048x12xui8, 1>)
+        outs(%output : memref<8x96xf16, 1>)
+        {bits = 4 : i64, block_size = 16 : i64,
+         gather_axis = 0 : i64, quantize_axis = 1 : i64}
+    return
+  }
 }
 
 // CHECK-LABEL: llvm.func @test_gbq_static_with_zp
@@ -152,4 +175,7 @@ module {
 // CHECK: llvm.call @hipdnn_ep_constant_get
 // CHECK: %[[IDX:.*]] = llvm.mlir.constant(3 : i64) : i64
 // CHECK-NOT: llvm.call @wrap_gather_block_quantized(
-// CHECK: llvm.call @wrap_gather_block_quantized_from_file(%arg0, %[[IDX]], {{.*}}) : (!llvm.ptr, i64, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, !llvm.ptr, i64, !llvm.ptr, i64, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64) -> i32
+// CHECK: llvm.call @wrap_gather_block_quantized_from_file(%arg0, %[[IDX]], {{.*}}) : (!llvm.ptr, i64, i64, i64, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, !llvm.ptr, i64, !llvm.ptr, i64, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64) -> i32
+
+// CHECK-LABEL: llvm.func @test_gbq_disk_resident_aux
+// CHECK: llvm.call @wrap_gather_block_quantized_from_file({{.*}}) : (!llvm.ptr, i64, i64, i64, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, !llvm.ptr, i64, !llvm.ptr, i64, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64) -> i32

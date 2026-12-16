@@ -63,6 +63,7 @@ constexpr Shape kShapes[] = {
 
 struct Category {
   bool compact;
+  bool compact_aux_rows;
   bool zero_points;
   bool is_signed;
   int indices_rank;
@@ -318,10 +319,11 @@ std::string case_shape(const Shape& shape, const Category& category) {
     indices += "x" + std::to_string(dims[i]);
   }
   char buffer[160];
-  std::snprintf(buffer, sizeof(buffer), "R%lld_C%lld_bs%d_I%s%s%s%s",
+  std::snprintf(buffer, sizeof(buffer), "R%lld_C%lld_bs%d_I%s%s%s%s%s",
                 static_cast<long long>(shape.rows),
                 static_cast<long long>(shape.cols), shape.block_size,
                 indices.c_str(), category.compact ? "_compact" : "",
+                category.compact_aux_rows ? "_compact_aux" : "",
                 category.zero_points ? "_zp" : "",
                 category.is_signed ? "_signed" : "");
   return buffer;
@@ -384,17 +386,39 @@ bool run_case(const Shape& shape, uint64_t seed, const Category& category,
     data = std::move(table);
   }
 
+  std::vector<uint16_t> scales_for_kernel = scales;
+  std::vector<uint8_t> zero_points_for_kernel = zero_points;
+  int64_t scales_rows = shape.rows;
+  if (category.compact_aux_rows) {
+    scales_rows = shape.indices;
+    scales_for_kernel.assign(static_cast<size_t>(shape.indices * blocks), 0);
+    const int64_t zero_point_row_bytes = (blocks * kBits + 7) / 8;
+    zero_points_for_kernel.assign(
+        static_cast<size_t>(shape.indices * zero_point_row_bytes), 0);
+    for (int64_t k = 0; k < shape.indices; ++k) {
+      const int64_t row = wrap_index(indices[k], shape.rows);
+      if (row < 0)
+        continue;
+      std::memcpy(scales_for_kernel.data() + k * blocks,
+                  scales.data() + row * blocks,
+                  static_cast<size_t>(blocks * sizeof(uint16_t)));
+      std::memcpy(zero_points_for_kernel.data() + k * zero_point_row_bytes,
+                  zero_points.data() + row * zero_point_row_bytes,
+                  static_cast<size_t>(zero_point_row_bytes));
+    }
+  }
+
   DeviceBuffer<uint8_t> d_data(data.size());
   DeviceBuffer<int64_t> d_indices(indices.size());
-  DeviceBuffer<uint16_t> d_scales(scales.size());
-  DeviceBuffer<uint8_t> d_zero_points(zero_points.size());
+  DeviceBuffer<uint16_t> d_scales(scales_for_kernel.size());
+  DeviceBuffer<uint8_t> d_zero_points(zero_points_for_kernel.size());
   const std::vector<uint16_t> fill(
       static_cast<size_t>(output_elements + 2 * kGuardElements), kFillBits);
   DeviceBuffer<uint16_t> d_output(fill.size());
   upload(d_data.get(), data);
   upload(d_indices.get(), indices);
-  upload(d_scales.get(), scales);
-  upload(d_zero_points.get(), zero_points);
+  upload(d_scales.get(), scales_for_kernel);
+  upload(d_zero_points.get(), zero_points_for_kernel);
   upload(d_output.get(), fill);
 
   const std::vector<int64_t> index_dims =
@@ -402,7 +426,7 @@ bool run_case(const Shape& shape, uint64_t seed, const Category& category,
   std::vector<int64_t> output_dims = index_dims;
   output_dims.push_back(shape.cols);
   const int64_t data_dims[2] = {shape.rows, shape.cols};
-  const int64_t scale_dims[2] = {shape.rows, blocks};
+  const int64_t scale_dims[2] = {scales_rows, blocks};
   const int status = hip_gather_block_quantized(
       reinterpret_cast<void*>(stream), d_data.get(), d_indices.get(),
       d_scales.get(),
@@ -413,7 +437,10 @@ bool run_case(const Shape& shape, uint64_t seed, const Category& category,
       static_cast<int>(output_dims.size()), kBits, shape.block_size,
       /*gather_axis=*/0, /*quantize_axis=*/1, default_zp,
       category.is_signed ? 1 : 0, /*is_float8_data=*/0,
-      /*indices_is_int64=*/1, category.compact ? 1 : 0, HIP_DTYPE_FLOAT16);
+      /*indices_is_int64=*/1,
+      (category.compact ? HIP_GBQ_COMPACT_DATA_ROWS : 0) |
+          (category.compact_aux_rows ? HIP_GBQ_COMPACT_AUX_ROWS : 0),
+      HIP_DTYPE_FLOAT16);
   if (status != static_cast<int>(hipSuccess)) {
     std::cout << "FAIL launch status=" << status << " shape=" << name << '\n';
     return false;
@@ -476,7 +503,7 @@ int main(int argc, char** argv) {
   for (const Shape& shape : kShapes) {
     shape_count += shape.min_coverage <= coverage ? 1 : 0;
   }
-  constexpr int category_count = 2 * 2 * 2 * 2;
+  constexpr int category_count = 3 * 2 * 2 * 2;
   std::cout << "gather_block_quantized coverage=" << coverage
             << " cases=" << shape_count * category_count << '\n';
 
@@ -490,13 +517,19 @@ int main(int argc, char** argv) {
       continue;
     }
     for (bool compact : {false, true}) {
-      for (bool zero_points : {false, true}) {
-        for (bool is_signed : {false, true}) {
-          for (int indices_rank : {1, 2}) {
-            all_pass = run_case(shape, seed,
-                                {compact, zero_points, is_signed, indices_rank},
-                                stream) &&
-                       all_pass;
+      for (bool compact_aux_rows : {false, true}) {
+        if (compact_aux_rows && !compact)
+          continue;
+        for (bool zero_points : {false, true}) {
+          for (bool is_signed : {false, true}) {
+            for (int indices_rank : {1, 2}) {
+              all_pass =
+                  run_case(shape, seed,
+                           {compact, compact_aux_rows, zero_points, is_signed,
+                            indices_rank},
+                           stream) &&
+                  all_pass;
+            }
           }
         }
       }

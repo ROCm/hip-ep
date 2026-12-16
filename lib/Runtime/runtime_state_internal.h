@@ -43,6 +43,13 @@ int hipdnn_ep_disk_constant_gather_rows(RuntimeState *state,
                                         int64_t num_indices,
                                         int64_t index_bytes, int64_t num_rows,
                                         int64_t row_bytes, void *dst);
+// Batched variant: reads indices once, gathers rows from each disk constant,
+// uploads each row set to its corresponding device destination, then syncs.
+int hipdnn_ep_disk_constants_gather_rows(
+    RuntimeState *state, const int64_t *constant_indices,
+    const int64_t *row_bytes, void *const *device_rows, int64_t num_tables,
+    const void *indices, int64_t num_indices, int64_t index_bytes,
+    int64_t num_rows);
 
 // Host value of a qsa SparseAttentionIndexer's device int32
 // past_sequence_length. The first read of `ptr` in a Compute copies it to the

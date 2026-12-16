@@ -208,10 +208,15 @@ __global__ void gather_block_quantized_kernel(
       // expanded into indices_rank dims).
       coord = out_coord[d + indices_rank - 1];
     }
-    int64_t data_coord = (d == gather_axis && compact_rows) ? indices_lin : coord;
+    int64_t data_coord =
+        (d == gather_axis && (compact_rows & HIP_GBQ_COMPACT_DATA_ROWS))
+            ? indices_lin
+            : coord;
     data_elem_lin = data_elem_lin * data_shape.v[d] + data_coord;
     int64_t sc_coord;
-    if (d == quantize_axis) {
+    if (d == gather_axis && (compact_rows & HIP_GBQ_COMPACT_AUX_ROWS)) {
+      sc_coord = indices_lin;
+    } else if (d == quantize_axis) {
       sc_coord = coord / block_size;
     } else {
       sc_coord = scales_shape.v[d] == 1 ? 0 : coord;
@@ -321,11 +326,16 @@ extern "C" int hip_gather_block_quantized(
             data_rank, gather_axis, quantize_axis);
     return -1;
   }
-  if (compact_rows && gather_axis != 0) {
+  const int compact_flags =
+      HIP_GBQ_COMPACT_DATA_ROWS | HIP_GBQ_COMPACT_AUX_ROWS;
+  if ((compact_rows & ~compact_flags) != 0 ||
+      ((compact_rows & HIP_GBQ_COMPACT_AUX_ROWS) != 0 &&
+       (compact_rows & HIP_GBQ_COMPACT_DATA_ROWS) == 0) ||
+      (compact_rows != 0 && gather_axis != 0)) {
     fprintf(stderr,
-            "[custom_kernels] hip_gather_block_quantized: compact_rows "
-            "requires gather_axis == 0, got %d\n",
-            gather_axis);
+            "[custom_kernels] hip_gather_block_quantized: invalid compact "
+            "row flags=%d for gather_axis=%d\n",
+            compact_rows, gather_axis);
     return -1;
   }
   if (bits != 4 && bits != 8) {

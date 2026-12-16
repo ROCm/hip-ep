@@ -2503,8 +2503,10 @@ int wrap_gather_block_quantized(
 }
 
 int wrap_gather_block_quantized_from_file(
-    RuntimeState *state, int64_t constant_index, const void *indices,
-    const void *scales, const void *zero_points, void *output,
+    RuntimeState *state, int64_t data_constant_index,
+    int64_t scales_constant_index, int64_t zero_points_constant_index,
+    const void *indices, const void *scales, const void *zero_points,
+    void *output,
     const int64_t *data_shape, int64_t data_rank, const int64_t *indices_shape,
     int64_t indices_rank, const int64_t *scales_shape, int64_t scales_rank,
     const int64_t *output_shape, int64_t output_rank, int64_t bits,
@@ -2527,10 +2529,12 @@ int wrap_gather_block_quantized_from_file(
   (void)scales_dtype;
 
   MOCK_PRINT("[MOCK] wrap_gather_block_quantized_from_file(constant=%lld, "
+             "scales_constant=%lld, zero_points_constant=%lld, "
              "data_rank=%lld, indices_rank=%lld, scales_rank=%lld, "
              "output_rank=%lld, bits=%lld, block_size=%lld, gather_axis=%lld, "
              "quantize_axis=%lld)\n",
-             (long long)constant_index, (long long)data_rank,
+             (long long)data_constant_index, (long long)scales_constant_index,
+             (long long)zero_points_constant_index, (long long)data_rank,
              (long long)indices_rank, (long long)scales_rank,
              (long long)output_rank, (long long)bits, (long long)block_size,
              (long long)gather_axis, (long long)quantize_axis);

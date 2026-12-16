@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -1408,39 +1409,84 @@ static int ensure_disk_gather_staging(RuntimeState *state, size_t size) {
   return 0;
 }
 
-int hipdnn_ep_disk_constant_gather_rows(RuntimeState *state,
-                                        int64_t constant_index,
-                                        const void *indices,
-                                        int64_t num_indices,
-                                        int64_t index_bytes, int64_t num_rows,
-                                        int64_t row_bytes, void *dst) {
-  if (!state || !state->disk_constants || constant_index < 0 ||
-      (size_t)constant_index >= state->num_constants || !indices || !dst ||
+int hipdnn_ep_disk_constants_gather_rows(
+    RuntimeState *state, const int64_t *constant_indices,
+    const int64_t *row_bytes, void *const *device_rows, int64_t num_tables,
+    const void *indices, int64_t num_indices, int64_t index_bytes,
+    int64_t num_rows) {
+  if (!state || !state->disk_constants || !constant_indices || !row_bytes ||
+      !device_rows || num_tables <= 0 || num_tables > 3 || !indices ||
+      num_indices < 0 || num_rows <= 0 ||
       (index_bytes != 4 && index_bytes != 8)) {
-    fprintf(stderr, "disk-resident gather: invalid arguments (index=%lld)\n",
-            (long long)constant_index);
+    fprintf(stderr, "disk-resident gather: invalid batched arguments\n");
     return -1;
   }
-  const DiskConstant &table = state->disk_constants[constant_index];
-  if (!table.data || num_rows <= 0 || row_bytes <= 0 ||
-      row_bytes * num_rows != table.size) {
-    fprintf(stderr,
-            "disk-resident gather: constant %lld is not a disk-resident table "
-            "of %lld rows x %lld bytes\n",
-            (long long)constant_index, (long long)num_rows,
-            (long long)row_bytes);
-    return -1;
-  }
+  if (num_indices == 0)
+    return 0;
 
-  const size_t indices_size = (size_t)(num_indices * index_bytes);
+  const size_t maxSize = std::numeric_limits<size_t>::max();
+  if (static_cast<uint64_t>(num_indices) > maxSize / index_bytes) {
+    fprintf(stderr, "disk-resident gather: indices size overflow\n");
+    return -1;
+  }
+  const size_t indices_size =
+      static_cast<size_t>(num_indices) * static_cast<size_t>(index_bytes);
+  if (indices_size > maxSize - 63) {
+    fprintf(stderr, "disk-resident gather: aligned indices size overflow\n");
+    return -1;
+  }
   const size_t indices_region = (indices_size + 63) & ~size_t(63);
-  const size_t rows_size = (size_t)(num_indices * row_bytes);
-  if (ensure_disk_gather_staging(state, indices_region + rows_size) != 0) {
+
+  std::vector<const DiskConstant *> tables;
+  std::vector<size_t> rows_sizes;
+  tables.reserve(static_cast<size_t>(num_tables));
+  rows_sizes.reserve(static_cast<size_t>(num_tables));
+  size_t host_rows_size = 0;
+  for (int64_t i = 0; i < num_tables; ++i) {
+    int64_t index = constant_indices[i];
+    int64_t bytes = row_bytes[i];
+    if (index < 0 || static_cast<size_t>(index) >= state->num_constants ||
+        !device_rows[i] || bytes <= 0 ||
+        static_cast<uint64_t>(bytes) >
+            static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) /
+                static_cast<uint64_t>(num_rows)) {
+      fprintf(stderr,
+              "disk-resident gather: invalid table request (index=%lld, "
+              "row_bytes=%lld)\n",
+              (long long)index, (long long)bytes);
+      return -1;
+    }
+    const DiskConstant &table = state->disk_constants[index];
+    if (!table.data || bytes * num_rows != table.size) {
+      fprintf(stderr,
+              "disk-resident gather: constant %lld is not a disk-resident "
+              "table of %lld rows x %lld bytes\n",
+              (long long)index, (long long)num_rows, (long long)bytes);
+      return -1;
+    }
+    if (static_cast<uint64_t>(num_indices) >
+        maxSize / static_cast<size_t>(bytes)) {
+      fprintf(stderr, "disk-resident gather: row buffer size overflow\n");
+      return -1;
+    }
+    size_t rows_size =
+        static_cast<size_t>(num_indices) * static_cast<size_t>(bytes);
+    if (rows_size > maxSize - host_rows_size) {
+      fprintf(stderr, "disk-resident gather: row staging size overflow\n");
+      return -1;
+    }
+    host_rows_size += rows_size;
+    tables.push_back(&table);
+    rows_sizes.push_back(rows_size);
+  }
+  if (host_rows_size > maxSize - indices_region) {
+    fprintf(stderr, "disk-resident gather: staging size overflow\n");
     return -1;
   }
-  auto *host_indices = static_cast<uint8_t *>(state->disk_gather_staging);
-  uint8_t *host_rows = host_indices + indices_region;
+  if (ensure_disk_gather_staging(state, indices_region + host_rows_size) != 0)
+    return -1;
 
+  auto *host_indices = static_cast<uint8_t *>(state->disk_gather_staging);
   if (hipMemcpyAsync(host_indices, indices, indices_size, hipMemcpyDeviceToHost,
                      state->stream) != hipSuccess ||
       hipStreamSynchronize(state->stream) != hipSuccess) {
@@ -1448,27 +1494,53 @@ int hipdnn_ep_disk_constant_gather_rows(RuntimeState *state,
     return -1;
   }
 
-  std::vector<const uint8_t *> rows((size_t)num_indices);
-  for (int64_t k = 0; k < num_indices; ++k) {
-    int64_t row = index_bytes == 8
-                      ? reinterpret_cast<const int64_t *>(host_indices)[k]
-                      : reinterpret_cast<const int32_t *>(host_indices)[k];
-    if (row < 0) {
-      row += num_rows;
+  std::vector<const uint8_t *> rows(static_cast<size_t>(num_indices));
+  uint8_t *host_rows = host_indices + indices_region;
+  for (int64_t table_idx = 0; table_idx < num_tables; ++table_idx) {
+    int64_t bytes = row_bytes[table_idx];
+    const DiskConstant &table = *tables[static_cast<size_t>(table_idx)];
+    for (int64_t k = 0; k < num_indices; ++k) {
+      int64_t row = index_bytes == 8
+                        ? reinterpret_cast<const int64_t *>(host_indices)[k]
+                        : reinterpret_cast<const int32_t *>(host_indices)[k];
+      if (row < 0)
+        row += num_rows;
+      rows[static_cast<size_t>(k)] =
+          row < 0 || row >= num_rows
+              ? nullptr
+              : table.data +
+                    static_cast<size_t>(row) * static_cast<size_t>(bytes);
     }
-    rows[(size_t)k] = row < 0 || row >= num_rows
-                          ? nullptr
-                          : table.data + (size_t)row * (size_t)row_bytes;
+    gather_rows(rows, static_cast<size_t>(bytes), host_rows);
+    if (hipMemcpyAsync(device_rows[table_idx], host_rows,
+                       rows_sizes[static_cast<size_t>(table_idx)],
+                       hipMemcpyHostToDevice, state->stream) != hipSuccess) {
+      fprintf(stderr, "disk-resident gather: row upload failed\n");
+      hipStreamSynchronize(state->stream);
+      return -1;
+    }
+    host_rows += rows_sizes[static_cast<size_t>(table_idx)];
   }
-  gather_rows(rows, (size_t)row_bytes, host_rows);
-
-  if (hipMemcpyAsync(dst, host_rows, rows_size, hipMemcpyHostToDevice,
-                     state->stream) != hipSuccess ||
-      hipStreamSynchronize(state->stream) != hipSuccess) {
-    fprintf(stderr, "disk-resident gather: row upload failed\n");
+  if (hipStreamSynchronize(state->stream) != hipSuccess) {
+    fprintf(stderr,
+            "disk-resident gather: row upload synchronization failed\n");
     return -1;
   }
   return 0;
+}
+
+int hipdnn_ep_disk_constant_gather_rows(RuntimeState *state,
+                                        int64_t constant_index,
+                                        const void *indices,
+                                        int64_t num_indices,
+                                        int64_t index_bytes, int64_t num_rows,
+                                        int64_t row_bytes, void *dst) {
+  const int64_t constant_indices[] = {constant_index};
+  const int64_t row_bytes_array[] = {row_bytes};
+  void *device_rows[] = {dst};
+  return hipdnn_ep_disk_constants_gather_rows(
+      state, constant_indices, row_bytes_array, device_rows, 1, indices,
+      num_indices, index_bytes, num_rows);
 }
 
 void *hipdnn_ep_state_get_stream(RuntimeState *state) {

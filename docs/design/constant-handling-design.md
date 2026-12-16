@@ -320,9 +320,15 @@ elements (4-bit `hip.gather_block_quantized` data counts two per stored byte)
 and every use is the `data` operand of a `hip.gather` or
 `hip.gather_block_quantized` whose gather axis normalizes to 0. A 4-bit table
 quantized along axis 0 is excluded because one stored row packs two table
-rows. The carrier keeps its file reference, takes no range in the constants
-layout, and is recorded as `ConstantInfo.disk_resident` with a
-`FileRefSource`.
+rows. For an eligible `hip.gather_block_quantized`, its file-backed `scales`
+and optional `zero_points` are also disk-resident when each is used only by
+that GBQ and has the same row count as `data`. They are fetched in the same
+index order as the packed data rows. The auxiliary tensors do not independently
+qualify by size; they inherit residency from their eligible data table. Every
+disk-resident carrier keeps its file reference, takes no range in the GPU
+constants layout, and is recorded as `ConstantInfo.disk_resident` with a
+`FileRefSource`. For packed 4-bit zero points, auxiliary rows are only
+compacted when each row contains an integral number of bytes of packed values.
 
 **Lowering**: the gather of a disk-resident table calls
 `wrap_gather_from_file` / `wrap_gather_block_quantized_from_file`, which take
@@ -337,9 +343,9 @@ the constant index instead of a data pointer (see
    selected rows from the mapping into pinned staging memory (out-of-range
    indices produce zero rows), and uploads only those rows.
 3. For `hip.gather` the uploaded rows are the result. For
-   `hip.gather_block_quantized` the rows land in workspace and the dequant
-   kernel runs in compact-rows mode, addressing the gathered rows by output
-   position while scales and zero points are still indexed by table row.
+   `hip.gather_block_quantized` the packed data, scales, and zero-point rows
+   are uploaded together into workspace. The dequant kernel runs in
+   compact-rows mode and indexes all compacted rows by output position.
 
 The source file must stay readable and unchanged for the session's lifetime.
 

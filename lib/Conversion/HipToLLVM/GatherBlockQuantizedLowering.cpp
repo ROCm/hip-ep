@@ -76,29 +76,45 @@ struct GatherBlockQuantizedOpLowering
           op, "unsupported element type on data/indices/scales");
 
     Value statePtr = adaptor.getCtx();
-    std::optional<int64_t> diskConstantIndex;
-    if (auto getConst = op.getData().getDefiningOp<GetConstantOp>();
-        getConst && getConst->hasAttr("hip.disk_resident")) {
+    bool invalidDiskIndex = false;
+    auto getDiskConstantIndex = [&](Value value) -> std::optional<int64_t> {
+      if (!value)
+        return std::nullopt;
+      auto getConst = value.getDefiningOp<GetConstantOp>();
+      if (!getConst || !getConst->hasAttr("hip.disk_resident"))
+        return std::nullopt;
       llvm::APInt index;
       if (!matchPattern(getConst.getIndex(), m_ConstantInt(&index))) {
-        return rewriter.notifyMatchFailure(
-            op, "disk-resident constant index is not a constant");
+        invalidDiskIndex = true;
+        return std::nullopt;
       }
-      diskConstantIndex = index.getSExtValue();
-    }
-    Value dataPtr =
-        diskConstantIndex
-            ? LLVM::ConstantOp::create(
-                  rewriter, loc, i64Type,
-                  rewriter.getI64IntegerAttr(*diskConstantIndex))
-                  .getResult()
-            : extractContiguousMemRefPtr(adaptor.getData(), rewriter, loc);
+      return index.getSExtValue();
+    };
+    std::optional<int64_t> dataDiskIndex = getDiskConstantIndex(op.getData());
+    std::optional<int64_t> scalesDiskIndex =
+        getDiskConstantIndex(op.getScales());
+    std::optional<int64_t> zeroPointsDiskIndex =
+        getDiskConstantIndex(op.getZeroPoints());
+    if (invalidDiskIndex)
+      return rewriter.notifyMatchFailure(
+          op, "disk-resident constant index is not a constant");
+    if ((scalesDiskIndex || zeroPointsDiskIndex) && !dataDiskIndex)
+      return rewriter.notifyMatchFailure(
+          op, "disk-resident GBQ parameters require disk-resident data");
+
+    Value dataPtr;
+    if (!dataDiskIndex)
+      dataPtr = extractContiguousMemRefPtr(adaptor.getData(), rewriter, loc);
     Value indicesPtr =
         extractContiguousMemRefPtr(adaptor.getIndices(), rewriter, loc);
     Value scalesPtr =
-        extractContiguousMemRefPtr(adaptor.getScales(), rewriter, loc);
+        scalesDiskIndex
+            ? LLVM::ZeroOp::create(rewriter, loc, ptrType).getResult()
+            : extractContiguousMemRefPtr(adaptor.getScales(), rewriter, loc);
     Value zpPtr =
-        extractOptionalMemRefPtr(adaptor.getZeroPoints(), rewriter, loc);
+        zeroPointsDiskIndex
+            ? LLVM::ZeroOp::create(rewriter, loc, ptrType).getResult()
+            : extractOptionalMemRefPtr(adaptor.getZeroPoints(), rewriter, loc);
     Value outPtr =
         extractContiguousMemRefPtr(adaptor.getOutput(), rewriter, loc);
 
@@ -149,38 +165,68 @@ struct GatherBlockQuantizedOpLowering
     Value indicesDtypeVal = createI64Const(indicesDtype);
     Value scalesDtypeVal = createI64Const(scalesDtype);
 
-    SmallVector<Type, 24> paramTypes = {
-        ptrType,                            // state
-        ptrType, ptrType, ptrType,          // data, indices, scales
-        ptrType,                            // zero_points (nullable)
-        ptrType,                            // output
-        ptrType, i64Type,                   // data_shape, data_rank
-        ptrType, i64Type,                   // indices_shape, indices_rank
-        ptrType, i64Type,                   // scales_shape, scales_rank
-        ptrType, i64Type,                   // output_shape, output_rank
-        i64Type, i64Type, i64Type, i64Type, // bits, block_size, gather_axis,
-                                            // quantize_axis
-        i64Type, i64Type, i64Type           // data_dtype, indices_dtype,
-                                            // scales_dtype
-    };
-    if (diskConstantIndex) {
-      paramTypes[1] = i64Type;
+    SmallVector<Type, 24> paramTypes;
+    SmallVector<Value, 24> args;
+    if (dataDiskIndex) {
+      paramTypes = {
+          ptrType, i64Type, i64Type, i64Type, // state + disk constant indices
+          ptrType, ptrType, ptrType, ptrType, // indices, scales, zp, output
+          ptrType, i64Type,                   // data_shape, data_rank
+          ptrType, i64Type,                   // indices_shape, indices_rank
+          ptrType, i64Type,                   // scales_shape, scales_rank
+          ptrType, i64Type,                   // output_shape, output_rank
+          i64Type, i64Type, i64Type, i64Type, // bits, block, gather, quant
+          i64Type, i64Type, i64Type           // data, indices, scales dtype
+      };
+      args = {statePtr,
+              createI64Const(*dataDiskIndex),
+              createI64Const(scalesDiskIndex.value_or(-1)),
+              createI64Const(zeroPointsDiskIndex.value_or(-1)),
+              indicesPtr,
+              scalesPtr,
+              zpPtr,
+              outPtr};
+    } else {
+      paramTypes = {
+          ptrType,                            // state
+          ptrType, ptrType, ptrType,          // data, indices, scales
+          ptrType,                            // zero_points (nullable)
+          ptrType,                            // output
+          ptrType, i64Type,                   // data_shape, data_rank
+          ptrType, i64Type,                   // indices_shape, indices_rank
+          ptrType, i64Type,                   // scales_shape, scales_rank
+          ptrType, i64Type,                   // output_shape, output_rank
+          i64Type, i64Type, i64Type, i64Type, // bits, block_size, gather_axis,
+                                              // quantize_axis
+          i64Type, i64Type, i64Type           // data_dtype, indices_dtype,
+                                              // scales_dtype
+      };
+      args = {statePtr, dataPtr, indicesPtr, scalesPtr, zpPtr, outPtr};
     }
 
-    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
-        rewriter, module,
-        diskConstantIndex ? kWrapGatherBlockQuantizedFromFile
-                          : kWrapGatherBlockQuantized,
-        paramTypes, i32Type);
+    FailureOr<LLVM::LLVMFuncOp> funcOp =
+        LLVM::lookupOrCreateFn(rewriter, module,
+                               dataDiskIndex ? kWrapGatherBlockQuantizedFromFile
+                                             : kWrapGatherBlockQuantized,
+                               paramTypes, i32Type);
     if (failed(funcOp))
       return failure();
 
-    SmallVector<Value, 24> args = {
-        statePtr,      dataPtr,    indicesPtr, scalesPtr,    zpPtr,
-        outPtr,        dataShape,  dataRank,   indicesShape, indicesRank,
-        scalesShape,   scalesRank, outShape,   outRank,      bits,
-        blockSize,     gatherAxis, quantAxis,  dataDtypeVal, indicesDtypeVal,
-        scalesDtypeVal};
+    args.push_back(dataShape);
+    args.push_back(dataRank);
+    args.push_back(indicesShape);
+    args.push_back(indicesRank);
+    args.push_back(scalesShape);
+    args.push_back(scalesRank);
+    args.push_back(outShape);
+    args.push_back(outRank);
+    args.push_back(bits);
+    args.push_back(blockSize);
+    args.push_back(gatherAxis);
+    args.push_back(quantAxis);
+    args.push_back(dataDtypeVal);
+    args.push_back(indicesDtypeVal);
+    args.push_back(scalesDtypeVal);
 
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
