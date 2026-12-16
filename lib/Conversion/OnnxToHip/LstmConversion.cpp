@@ -30,9 +30,9 @@
 //     is a constant with finite elements, so that 0 * R is exactly 0. Any
 //     other R gets a zero constant for the state and the Gemm, which needs a
 //     static batch; with a dynamic batch the node is left unconverted.
-//   - The forget product of a zero initial_c is kept, as f * 0: f depends on
-//     X and is NaN where an infinite input meets a zero weight, which no
-//     compile-time check can rule out.
+//   - The forget product of a zero initial_c is kept, as f - f, which equals
+//     f * 0 for a sigmoid output: f depends on X and is NaN where an infinite
+//     input meets a zero weight, which no compile-time check can rule out.
 //
 // The arithmetic is in the element type of the node. For f16 every Gemm result
 // and every gate rounds to f16, and the projection of a step is rounded before
@@ -42,7 +42,12 @@
 // layer, and does not drift over the sequence. Computing the Gemm results, the
 // gates and the states in f32 from the same f16 weights and inputs would close
 // most of that gap, but onnx.Gemm has no form with f16 operands and an f32
-// result.
+// result; widening the whole node to f32 is far slower once its Gemms are
+// compute bound. For the same reason a projection or Wb + Rb beyond the f16
+// range is inf even where a later term would cancel it, as in the ONNX
+// reference evaluator, while ONNX Runtime CPU returns the f32 result. ONNX
+// leaves the intermediate precision of an f16 node open. Wb + Rb is rounded
+// once, so halves that cancel give 0.
 //
 // Emitted from the pre-lowering loop rather than convertComputeOps, for the
 // reason given at the top of HardSigmoidConversion.cpp: the primitives below
@@ -534,7 +539,7 @@ struct LstmDecompose : public mlir::RewritePattern {
     // The initial state of one direction as [batch, H], or null for a zero
     // state the first step need not read (see the file header): an initial_h
     // whose recurrent term is exactly 0, and any zero initial_c, whose forget
-    // product the step forms against a scalar 0.
+    // product the step forms without it.
     auto initialState = [&](unsigned index, int64_t dir) -> mlir::Value {
       if (isZeroState(index)) {
         if (index == kInitialC || dropZeroRecurrence)
@@ -551,13 +556,6 @@ struct LstmDecompose : public mlir::RewritePattern {
       return builder.selectLeading(state, dir, numDirections,
                                    {rows, hiddenSize});
     };
-
-    mlir::Value zero;
-    if (isZeroState(kInitialC))
-      zero = builder.constant(mlir::DenseElementsAttr::get(
-          builder.type({}),
-          llvm::APFloat::getZero(
-              mlir::cast<mlir::FloatType>(elementType).getFloatSemantics())));
 
     llvm::SmallVector<mlir::Value, 2> ys, finalHs, finalCs;
     for (int64_t dir : llvm::seq<int64_t>(numDirections)) {
@@ -600,12 +598,16 @@ struct LstmDecompose : public mlir::RewritePattern {
         mlir::Type stateType = candidate.getType();
         mlir::Value update =
             builder.op("onnx.Mul", {iof[0], candidate}, stateType);
-        mlir::Value previous = c ? c : zero;
-        if (c)
+        // f * 0 of a zero initial_c as f - f: the same 0 or NaN for f in
+        // [0, 1] or NaN, without broadcasting a scalar 0.
+        mlir::Value kept;
+        if (c) {
           stateType =
               builder.type({mergeDim(rowsOf(update), rowsOf(c)), hiddenSize});
-        mlir::Value kept =
-            builder.op("onnx.Mul", {iof[2], previous}, stateType);
+          kept = builder.op("onnx.Mul", {iof[2], c}, stateType);
+        } else {
+          kept = builder.op("onnx.Sub", {iof[2], iof[2]}, stateType);
+        }
         c = builder.op("onnx.Add", {kept, update}, stateType);
         h = builder.op("onnx.Mul",
                        {iof[1], builder.op("onnx.Tanh", {c}, stateType)},

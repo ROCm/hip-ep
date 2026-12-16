@@ -96,7 +96,7 @@ def _lstm_model(
     trailing output missing from it is left unnamed, the way an exporter marks
     one it does not use; a leading one keeps its name and is simply not read.
     ``trained_scale`` and ``weight_scale`` are passed to ``_parameters``.
-    ``edit(x, w, r)`` may change X, W and R in place before they are used.
+    ``edit(x, w, r, b)`` may change X, W, R and B in place before they are used.
     """
     directions = 2 if direction == "bidirectional" else 1
     elem = np_to_onnx_type(dtype)
@@ -107,7 +107,7 @@ def _lstm_model(
 
     feeds = [rng.uniform(-1, 1, [seq, batch, input_size]).astype(dtype)]
     if edit:
-        edit(feeds[0], w, r)
+        edit(feeds[0], w, r, b)
     graph_inputs = [helper.make_tensor_value_info("X", elem, list(feeds[0].shape))]
     initializers = []
     lstm_inputs = ["X"]
@@ -344,6 +344,33 @@ class TestLstm:
         actual, expected = model_runner.run_sample(model, feeds, reference="cpu")
         compare_outputs(actual, expected, atol=4e-3, rtol=4e-3)
 
+    @pytest.mark.parametrize(
+        "runtime_parameters", [False, True], ids=["constant", "runtime"]
+    )
+    def test_lstm_fp16_cancelling_bias_halves(self, model_runner, runtime_parameters):
+        """f16 bias halves near the top of the f16 range that cancel.
+
+        Wb + Rb is exactly 0. Adding the halves to the projection one at a
+        time would lose X * W^T to the f16 spacing of 32 at 60000."""
+        hidden = 8
+
+        def edit(x, w, r, b):
+            b[:, : 4 * hidden] = 60000
+            b[:, 4 * hidden :] = -60000
+
+        model, feeds = _lstm_model(
+            6,
+            2,
+            8,
+            hidden,
+            direction="bidirectional",
+            dtype=np.float16,
+            runtime_parameters=runtime_parameters,
+            edit=edit,
+        )
+        actual, expected = model_runner.run_sample(model, feeds, reference="cpu")
+        compare_outputs(actual, expected, atol=2e-2, rtol=2e-2)
+
     @pytest.mark.parametrize("value", [np.nan, np.inf], ids=["nan", "inf"])
     @pytest.mark.parametrize("initial_state", [False, "zero"], ids=["omitted", "zero"])
     def test_lstm_nonfinite_recurrent_weight(
@@ -355,7 +382,7 @@ class TestLstm:
         dropping the recurrent Gemm of the zero state would leave it finite,
         and with an infinity every later step too."""
 
-        def edit(x, w, r):
+        def edit(x, w, r, b):
             r[0, 3, 2] = value
 
         model, feeds = _lstm_model(
@@ -376,7 +403,7 @@ class TestLstm:
         of the zero initial_c would not give."""
         hidden = 5
 
-        def edit(x, w, r):
+        def edit(x, w, r, b):
             x[0, 0, 1] = np.inf
             w[0, 2 * hidden : 3 * hidden, 1] = 0
 
