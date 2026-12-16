@@ -17,6 +17,30 @@ template.def<@hip.packed.codebook_columns.min_groups_per_cu> priority(2) @hip_gf
   template.return %groups : index
 }
 
+// In a short batch the independent row kernel launches more workgroups.
+// Strix benefits from that parallelism for rows of 16 to 63 packed blocks
+// when batching would leave fewer than eight column workgroups per CU.
+template.decl @hip.packed.codebook_batch.min_rows(%groups: index, %cus: index, %blocks: index) -> (index)
+template.def<@hip.packed.codebook_batch.min_rows> priority(2) @hip_gfx1151_codebook_batch_min_rows(%groups: index, %cus: index, %blocks: index) -> (index) {
+  %two = index.constant 2 : index
+  %three = index.constant 3 : index
+  %four = index.constant 4 : index
+  %eight = index.constant 8 : index
+  %sixteen = index.constant 16 : index
+  %sixty_four = index.constant 64 : index
+  %at_least_sixteen = index.cmp uge, %blocks, %sixteen : index
+  %below_sixty_four = index.cmp ult, %blocks, %sixty_four : index
+  %medium_row = scalar.andi %at_least_sixteen, %below_sixty_four : i1
+  %three_groups_per_cu = index.mul %cus, %three : index
+  %eight_groups_per_cu = index.mul %cus, %eight : index
+  %below_three = index.cmp ult, %groups, %three_groups_per_cu : index
+  %below_eight = index.cmp ult, %groups, %eight_groups_per_cu : index
+  %limited = scalar.andi %medium_row, %below_eight : i1
+  %min_rows = scf.select %below_three, %four, %three : index
+  %rows = scf.select %limited, %min_rows, %two : index
+  template.return %rows : index
+}
+
 func.def pure inline @hip_gfx1151_projection_matches(%n: index, %k: index, %columns: index, %reduction: index) -> (i1) {
   %matches_n = index.cmp eq, %n, %columns : index
   %matches_k = index.cmp eq, %k, %reduction : index

@@ -34,6 +34,12 @@ func.decl pure @hip_matmul_f32_block_pair(%format: index, %n: index, %k: index) 
 kernel.decl @packed_matmul_rows_f32_codebook_columns(%m: index, %n: index) launch(%format: index, %n: index, %k: index, %bs: index,
     %packed_size: index, %table_size: index, %a: buffer, %b: view<[%packed_size]xi8>,
     %tables: view<[%table_size]xi8>, %y: buffer)
+func.decl pure @hip_iq_row_groups(%n: index, %paired: i1) -> (index)
+func.decl pure @hip_target_active_cus_or(%fallback: index) -> (index)
+template.decl @hip.packed.codebook_batch.min_rows(%groups: index, %cus: index, %blocks: index) -> (index)
+func.decl pure @hip_codebook_row_tile_counts(%rows: index, %n: index, %column_groups: index, %cus: index, %min_batch_rows: index, %eligible: i1) -> (index, index, index, i1, i1)
+kernel.decl @packed_matmul_rows_f32_codebook_batch(%active: index, %n: index) launch(%half_storage: i1, %m: index, %format: index, %n: index, %k: index, %bs: index, %ps: index, %ts: index, %a: buffer, %b: view<[%ps]xi8>, %tables: view<[%ts]xi8>, %y: buffer)
+kernel.decl @packed_matmul_rows_f32_codebook_narrow(%active: index, %n: index) launch(%half_storage: i1, %m: index, %format: index, %n: index, %k: index, %bs: index, %ps: index, %ts: index, %a: buffer, %b: view<[%ps]xi8>, %tables: view<[%ts]xi8>, %y: buffer)
 template.decl @hip.packed.codebook_columns.min_groups_per_cu() -> (index)
 func.decl pure @hip_use_codebook_columns(%n: index, %k: index, %groups_per_cu: index) -> (i1)
 kernel.decl @packed_matmul_rows_f32_f16(%m: index, %n: index) launch(%half_storage: i1, %defer_scale: i1, %format: index, %n: index, %k: index,
@@ -122,7 +128,19 @@ command.def public @packed_matmul_f32_default(%format: index, %n: index, %k: ind
       scf.if %ordinary {
         kernel.launch @packed_matmul_rows_f32_codebook_columns[%col_rows, %n](%format, %n, %k, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
       }
-      kernel.launch @packed_matmul_rows_f32_f16[%other_rows, %n](%half_storage, %defer_scale, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](i1, i1, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+      %single_column = scalar.constant false : i1
+      %column_groups = func.call pure @hip_iq_row_groups(%n, %single_column) : (index, i1) -> (index)
+      %cus = func.call pure @hip_target_active_cus_or(%zero) : (index) -> (index)
+      %blocks = index.div %k, %block_elements : index
+      %min_batch_rows = template.apply<@hip.packed.codebook_batch.min_rows>(%column_groups, %cus, %blocks) : (index, index, index) -> (index)
+      %remaining_rows, %active_batch, %n_rows, %can_tile, %narrow = func.call pure @hip_codebook_row_tile_counts(%other_rows, %n, %column_groups, %cus, %min_batch_rows, %staged_codebook) : (index, index, index, index, index, i1) -> (index, index, index, i1, i1)
+      scf.if %can_tile {
+        kernel.launch @packed_matmul_rows_f32_codebook_batch[%active_batch, %n](%half_storage, %active_batch, %format, %n, %k, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](i1, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+        scf.if %narrow {
+          kernel.launch @packed_matmul_rows_f32_codebook_narrow[%n_rows, %n](%half_storage, %n_rows, %format, %n, %k, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](i1, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+        }
+      }
+      kernel.launch @packed_matmul_rows_f32_f16[%remaining_rows, %n](%half_storage, %defer_scale, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](i1, i1, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
     }
   }
   command.launch @packed_matmul_f32_prefill[%format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %m, %prefill_m, %input_bytes](%parameters, %a, %b_root, %y) : [index, index, index, index, index, index, index, index, index, index](buffer, buffer, buffer, buffer)

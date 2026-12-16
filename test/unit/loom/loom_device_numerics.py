@@ -140,9 +140,14 @@ def cases(gguf, ggml, golden=None, production=False):
     if gguf is not None:
         # Check an ordinary row and a large grid with one live column in its
         # final group. Both projections span three weight blocks.
-        for encoding in ("iq2_xxs", "iq3_xxs", "iq3_s"):
+        codebook_encodings = ("iq2_xxs", "iq3_xxs", "iq3_s")
+        for encoding in codebook_encodings:
             for n in (4097, 32769):
                 result.append((encoding, "f32", n, 768, [1], "gguf"))
+        # Leave one output column in the last workgroup. Check every small M
+        # so the narrow row kernel sees both full and partial final row tiles.
+        for encoding in codebook_encodings:
+            result.append((encoding, "f32", 513, 768, list(range(2, 16)), "gguf"))
     return [
         {
             "encoding": e,
@@ -299,6 +304,7 @@ PRODUCTION_KERNELS = {
         "packed_matmul_rows8_f32_f16",
         "packed_matmul_rows_f16",
         "packed_matmul_rows_f16_pair",
+        "packed_matmul_rows_f32_codebook_batch",
         "packed_matmul_rows_f32_f16",
         "packed_matmul_wmma_f16",
         "packed_matmul_wmma_f16_large",

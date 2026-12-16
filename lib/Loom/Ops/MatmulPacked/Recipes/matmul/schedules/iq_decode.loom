@@ -102,3 +102,39 @@ func.def public pure inline @hip_use_codebook_columns(%n: index, %k: index, %gro
   %use = scalar.andi %enough, %fits : i1
   func.return %use : i1
 }
+
+template.decl @hip.packed.codebook_batch.min_rows(%groups: index, %cus: index, %blocks: index) -> (index)
+template.def<@hip.packed.codebook_batch.min_rows> priority(1) @hip_default_codebook_batch_min_rows(%groups: index, %cus: index, %blocks: index) -> (index) {
+  %two = index.constant 2 : index
+  template.return %two : index
+}
+
+// Partition the built-in row path. Return both static grid conditions so
+// the command omits tile entries that cannot run for this projection.
+func.def public pure inline @hip_codebook_row_tile_counts(%rows: index, %n: index, %column_groups: index, %cus: index, %min_batch_rows: index, %eligible: i1) -> (index, index, index, i1, i1) {
+  %zero = index.constant 0 : index
+  %two = index.constant 2 : index
+  %eight = index.constant 8 : index
+  %sixteen = index.constant 16 : index
+  %narrow_limit = index.constant 1536 : index
+  // A row tile merges independent M workgroups. Keep those rows separate
+  // when the column groups supply fewer than two workgroups per active CU.
+  %pairs_of_groups = index.div %column_groups, %two : index
+  %enough_groups = index.cmp uge, %pairs_of_groups, %cus : index
+  %can_tile = scalar.andi %eligible, %enough_groups : i1
+  %narrow = index.cmp ult, %n, %narrow_limit : index
+  %deep_enough = index.cmp uge, %rows, %min_batch_rows : index
+  %below_eight = index.cmp ult, %rows, %eight : index
+  %small_batch = scalar.andi %deep_enough, %below_eight : i1
+  %use_batch = scalar.andi %can_tile, %small_batch : i1
+  %at_least_eight = index.cmp uge, %rows, %eight : index
+  %below_sixteen = index.cmp ult, %rows, %sixteen : index
+  %middle_batch = scalar.andi %at_least_eight, %below_sixteen : i1
+  %narrow_batch = scalar.andi %narrow, %middle_batch : i1
+  %use_narrow = scalar.andi %can_tile, %narrow_batch : i1
+  %batched = scalar.ori %use_batch, %use_narrow : i1
+  %single_rows = scf.select %batched, %zero, %rows : index
+  %batch_rows = scf.select %use_batch, %rows, %zero : index
+  %narrow_rows = scf.select %use_narrow, %rows, %zero : index
+  func.return %single_rows, %batch_rows, %narrow_rows, %can_tile, %narrow : index, index, index, i1, i1
+}
