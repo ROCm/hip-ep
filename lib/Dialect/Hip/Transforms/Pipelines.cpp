@@ -454,8 +454,9 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm) {
                          ::hip::compiler::PipelineSlot::AfterOnnxLoopOutline);
 
   pm.addPass(createConvertOnnxToHipPass());
-  // Front-end-neutral rewrites, right after conversion: torch converts at the
-  // AfterOnnxLoopOutline slot above, so its hip IR gets them here too.
+  // Front-end-neutral rewrites, right after conversion: a plugin front end
+  // converts at the AfterOnnxLoopOutline slot above, so its hip IR gets them
+  // here too.
   pm.addNestedPass<func::FuncOp>(createNormalizePass());
 
   // Fold constant-parameter BatchNorm into the producing convolutions while
