@@ -94,3 +94,24 @@ class TestScatterElements:
         )
         actual, expected = model_runner.run_sample(model, [data, indices, updates])
         compare_outputs(actual, expected, atol=0)
+
+
+def test_scatter_elements_add_duplicate_rows(model_runner):
+    """reduction='add' with many updates per target, the LSS splat pattern of
+    maptrv2_lss_bev_decoder: every column of an update row goes to the same
+    data row (indices = a column vector broadcast over the 256 columns), and
+    most rows land on a few targets. fp32 output buffers on the device take the
+    hardware float atomic add; the sum order is not fixed, so compare with a
+    tolerance."""
+    rows, cols, targets = 3000, 256, 64
+    rng = np.random.default_rng(71)
+    col = rng.integers(0, targets, (rows, 1))
+    col[: rows // 2] = targets - 1  # heavy contention on one row
+    indices = np.broadcast_to(col, (rows, cols)).astype(np.int64)
+    data = rng.uniform(-1, 1, (targets, cols)).astype(np.float32)
+    updates = rng.uniform(-1, 1, (rows, cols)).astype(np.float32)
+    model = _make_scatter_elements_model([targets, cols], [rows, cols], 0, np.int64)
+    model.graph.node[0].attribute.append(helper.make_attribute("reduction", "add"))
+    model.opset_import[0].version = max(model.opset_import[0].version, 18)
+    actual, expected = model_runner.run_sample(model, [data, indices, updates])
+    compare_outputs(actual, expected, atol=1e-3, rtol=1e-4)
