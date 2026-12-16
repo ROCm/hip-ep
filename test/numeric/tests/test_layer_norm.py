@@ -1494,7 +1494,12 @@ def _make_batch_norm_model(input_shape: list[int], dtype=np.float32):
 
 
 class TestBatchNormalization:
-    """Inference BN: supplied per-channel mean and variance, one kernel."""
+    """Inference BN: supplied per-channel mean and variance, one kernel.
+
+    The kernel is chosen by the spatial size (the product of the dimensions
+    after the channel): a row shorter than 256 elements is split by element,
+    a longer one by row. The shapes cover rank 2 to 5 and both sides of 256.
+    """
 
     @pytest.mark.parametrize(
         "input_shape",
@@ -1503,6 +1508,12 @@ class TestBatchNormalization:
             [2, 3, 8],
             [1, 3, 4, 5],
             [1, 4, 2, 3, 3],
+            [1, 384],
+            [196, 640],
+            [2, 5, 255],
+            [2, 5, 256],
+            [2, 5, 257],
+            [4, 8, 2, 2],
         ],
     )
     def test_batch_norm_f32(self, model_runner, input_shape):
@@ -1517,6 +1528,9 @@ class TestBatchNormalization:
         [
             [1, 4, 1, 1],
             [2, 3, 8, 8],
+            [16, 384],
+            [2, 5, 255],
+            [2, 5, 256],
         ],
     )
     def test_batch_norm_f16(self, model_runner, input_shape):
