@@ -58,8 +58,68 @@ int64_t topk_host_element_size(int hip_dtype) {
     return 4;
   case HIP_DTYPE_FLOAT64:
     return 8;
+  case HIP_DTYPE_INT8:
+  case HIP_DTYPE_UINT8:
+    return 1;
+  case HIP_DTYPE_INT16:
+  case HIP_DTYPE_UINT16:
+    return 2;
+  case HIP_DTYPE_INT32:
+    return 4;
+  case HIP_DTYPE_INT64:
+    return 8;
   default:
     return 0;
+  }
+}
+
+bool topk_is_integer(int hip_dtype) {
+  switch (hip_dtype) {
+  case HIP_DTYPE_INT8:
+  case HIP_DTYPE_UINT8:
+  case HIP_DTYPE_INT16:
+  case HIP_DTYPE_UINT16:
+  case HIP_DTYPE_INT32:
+  case HIP_DTYPE_INT64:
+    return true;
+  default:
+    return false;
+  }
+}
+
+// Integers compare as int64_t: a double key would round values above 2**53.
+int64_t topk_int_key(const char *element, int hip_dtype) {
+  switch (hip_dtype) {
+  case HIP_DTYPE_INT8: {
+    int8_t value;
+    memcpy(&value, element, sizeof(value));
+    return value;
+  }
+  case HIP_DTYPE_UINT8: {
+    uint8_t value;
+    memcpy(&value, element, sizeof(value));
+    return value;
+  }
+  case HIP_DTYPE_INT16: {
+    int16_t value;
+    memcpy(&value, element, sizeof(value));
+    return value;
+  }
+  case HIP_DTYPE_UINT16: {
+    uint16_t value;
+    memcpy(&value, element, sizeof(value));
+    return value;
+  }
+  case HIP_DTYPE_INT32: {
+    int32_t value;
+    memcpy(&value, element, sizeof(value));
+    return value;
+  }
+  default: {
+    int64_t value;
+    memcpy(&value, element, sizeof(value));
+    return value;
+  }
   }
 }
 
@@ -80,8 +140,9 @@ double topk_key(const char *element, int hip_dtype) {
 }
 
 // The device kernel covers K up to 256 and, above that, full sorts of a
-// contiguous last axis. Other large K (partial TopK, a non-last axis) and f64,
-// which the device kernel would compare in f32, are selected here.
+// contiguous last axis. Other large K (partial TopK, a non-last axis), f64,
+// which the device kernel would compare in f32, and the integer types, which it
+// has no kernel for, are selected here.
 int host_top_k(hipStream_t stream, const void *x, void *values, void *indices,
                int64_t axis, int64_t largest, int64_t rank,
                const int64_t *x_shape, int64_t num_elements, int64_t k,
@@ -131,6 +192,7 @@ int host_top_k(hipStream_t stream, const void *x, void *values, void *indices,
 
   std::vector<int64_t> order(static_cast<size_t>(axis_size));
   const char *input = host_x.data();
+  const bool integer = topk_is_integer(hip_dtype);
   for (int64_t row = 0; row < num_rows; ++row) {
     int64_t coords[kTopKMaxRank] = {};
     int64_t rest = row;
@@ -149,6 +211,17 @@ int host_top_k(hipStream_t stream, const void *x, void *values, void *indices,
     std::partial_sort(
         order.begin(), order.begin() + k, order.end(),
         [&](int64_t lhs, int64_t rhs) {
+          if (integer) {
+            int64_t a = topk_int_key(
+                input + (base + lhs * in_stride[axis]) * element_size,
+                hip_dtype);
+            int64_t b = topk_int_key(
+                input + (base + rhs * in_stride[axis]) * element_size,
+                hip_dtype);
+            if (a != b)
+              return largest ? a > b : a < b;
+            return lhs < rhs;
+          }
           double left = topk_key(
               input + (base + lhs * in_stride[axis]) * element_size, hip_dtype);
           double right = topk_key(
