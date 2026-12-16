@@ -298,6 +298,78 @@ func.func @norm_feeds_group(%ctx: !hip.context, %x: tensor<1x1x64xf16>,
 
 // -----
 
+// A wider weight block reads the same copy: it stays quantized per 32
+// elements whatever the group's block_size.
+// CHECK-LABEL: func.func @norm_feeds_group_block64
+// CHECK:         %[[N:.*]]:4 = hip.skip_rms_norm
+// CHECK-SAME:      quant_outs(%{{.*}}, %{{.*}} : tensor<1x1x128xi8>, tensor<1x1x4xf32>)
+// CHECK-SAME:      quant_block_size = 32
+// CHECK:         hip.matmul_nbits_group(%{{.*}}) ins(%[[N]]#0 : tensor<1x1x128xf16>)
+// CHECK-SAME:      quantized(%[[N]]#2, %[[N]]#3 : tensor<1x1x128xi8>, tensor<1x1x4xf32>)
+// CHECK-SAME:      block_size = 64
+func.func @norm_feeds_group_block64(%ctx: !hip.context, %x: tensor<1x1x128xf16>,
+                                    %r: tensor<1x1x128xf16>, %gamma: tensor<128xf16>,
+                                    %bq: tensor<64x2x32xui8>, %sq: tensor<64x2xf16>,
+                                    %bk: tensor<32x2x32xui8>, %sk: tensor<32x2xf16>)
+    -> (tensor<1x1x64xf16>, tensor<1x1x32xf16>, tensor<1x1x128xf16>) {
+  %ey = tensor.empty() : tensor<1x1x128xf16>
+  %es = tensor.empty() : tensor<1x1x128xf16>
+  %y, %sum = hip.skip_rms_norm(%ctx)
+      ins(%x, %r, %gamma : tensor<1x1x128xf16>, tensor<1x1x128xf16>, tensor<128xf16>)
+      outs(%ey, %es : tensor<1x1x128xf16>, tensor<1x1x128xf16>)
+      {epsilon = 1.0e-05 : f32} : tensor<1x1x128xf16>, tensor<1x1x128xf16>
+  %eq = tensor.empty() : tensor<1x1x64xf16>
+  %q = hip.matmul_nbits(%ctx) ins(%y, %bq, %sq :
+      tensor<1x1x128xf16>, tensor<64x2x32xui8>, tensor<64x2xf16>)
+      outs(%eq : tensor<1x1x64xf16>)
+      {K = 128 : i64, N = 64 : i64, bits = 4 : i64, block_size = 64 : i64,
+       accuracy_level = 4 : i64, zp_elem_size = 0 : i64} : tensor<1x1x64xf16>
+  %ek = tensor.empty() : tensor<1x1x32xf16>
+  %k = hip.matmul_nbits(%ctx) ins(%y, %bk, %sk :
+      tensor<1x1x128xf16>, tensor<32x2x32xui8>, tensor<32x2xf16>)
+      outs(%ek : tensor<1x1x32xf16>)
+      {K = 128 : i64, N = 32 : i64, bits = 4 : i64, block_size = 64 : i64,
+       accuracy_level = 4 : i64, zp_elem_size = 0 : i64} : tensor<1x1x32xf16>
+  return %q, %k, %sum : tensor<1x1x64xf16>, tensor<1x1x32xf16>, tensor<1x1x128xf16>
+}
+
+// -----
+
+// A padded last weight block (K = 96, block_size 64) is not taken by the
+// grouped dp4a kernel, so the norm writes no copy.
+// CHECK-LABEL: func.func @norm_feeds_group_padded_block
+// CHECK:         hip.skip_rms_norm
+// CHECK-NOT:     quant_outs
+// CHECK:         hip.matmul_nbits_group
+// CHECK-NOT:     quantized(
+func.func @norm_feeds_group_padded_block(%ctx: !hip.context, %x: tensor<1x1x96xf16>,
+                                         %r: tensor<1x1x96xf16>, %gamma: tensor<96xf16>,
+                                         %bq: tensor<64x2x32xui8>, %sq: tensor<64x2xf16>,
+                                         %bk: tensor<32x2x32xui8>, %sk: tensor<32x2xf16>)
+    -> (tensor<1x1x64xf16>, tensor<1x1x32xf16>, tensor<1x1x96xf16>) {
+  %ey = tensor.empty() : tensor<1x1x96xf16>
+  %es = tensor.empty() : tensor<1x1x96xf16>
+  %y, %sum = hip.skip_rms_norm(%ctx)
+      ins(%x, %r, %gamma : tensor<1x1x96xf16>, tensor<1x1x96xf16>, tensor<96xf16>)
+      outs(%ey, %es : tensor<1x1x96xf16>, tensor<1x1x96xf16>)
+      {epsilon = 1.0e-05 : f32} : tensor<1x1x96xf16>, tensor<1x1x96xf16>
+  %eq = tensor.empty() : tensor<1x1x64xf16>
+  %q = hip.matmul_nbits(%ctx) ins(%y, %bq, %sq :
+      tensor<1x1x96xf16>, tensor<64x2x32xui8>, tensor<64x2xf16>)
+      outs(%eq : tensor<1x1x64xf16>)
+      {K = 96 : i64, N = 64 : i64, bits = 4 : i64, block_size = 64 : i64,
+       accuracy_level = 4 : i64, zp_elem_size = 0 : i64} : tensor<1x1x64xf16>
+  %ek = tensor.empty() : tensor<1x1x32xf16>
+  %k = hip.matmul_nbits(%ctx) ins(%y, %bk, %sk :
+      tensor<1x1x96xf16>, tensor<32x2x32xui8>, tensor<32x2xf16>)
+      outs(%ek : tensor<1x1x32xf16>)
+      {K = 96 : i64, N = 32 : i64, bits = 4 : i64, block_size = 64 : i64,
+       accuracy_level = 4 : i64, zp_elem_size = 0 : i64} : tensor<1x1x32xf16>
+  return %q, %k, %sum : tensor<1x1x64xf16>, tensor<1x1x32xf16>, tensor<1x1x96xf16>
+}
+
+// -----
+
 // hip.hyper_connection_pre_mix feeding a group writes the quantized copy of
 // its output the same way.
 // CHECK-LABEL: func.func @pre_mix_feeds_group

@@ -2966,7 +2966,7 @@ HIP_KERNEL_API int hip_hyper_connection_post_mix_norm_quant(
  *   gate   = MatMulNBits(ScaledSiLU(x))   int4, symmetric (zero point 8)
  *   output = HyperConnectionPreMix(streams, gate), feature gate
  *   x       : fp16 [rows, K]
- *   weights : packed int4 [branches * hidden, K/2]
+ *   weights : packed int4 [branches * hidden, ceil(K / block_size) * block_size / 2]
  *   scales  : fp16 [branches * hidden, ceil(K / block_size)]
  *   bias    : fp16 [branches * hidden] or nullptr
  *   streams : fp16 [rows, branches, hidden]
@@ -2978,7 +2978,7 @@ HIP_KERNEL_API int hip_hyper_connection_post_mix_norm_quant(
  * hip_hyper_connection_pre_mix(_quant) run in turn on that row. Returns
  * hipErrorInvalidValue unless 1 <= rows <= 4, K % 32 == 0, K <= 512,
  * hidden % 32 == 0, branches <= 16, branches * K <= 2048 and block_size is a
- * power of two >= 32 that divides K.
+ * power of two >= 32.
  */
 HIP_KERNEL_API int hip_hyper_connection_up_pre_mix(
     void* stream,
@@ -3405,8 +3405,9 @@ HIP_KERNEL_API int hip_matmul_nbits_wmma_tiled_grouped_supported(
     int64_t element_size_bytes);
 
 /* W4A8 integer-dot-product (dp4a) GEMV for a single decode row (M==1).
- * Dynamically quantizes the fp16 activation row to per-group int8 (into
- * caller-owned scratch) and runs a `v_dot4_i32_iu8` (`__builtin_amdgcn_sudot4`)
+ * Dynamically quantizes the fp16 activation rows to int8 per 32 elements,
+ * whatever block_size is (into caller-owned scratch), and runs a
+ * `v_dot4_i32_iu8` (`__builtin_amdgcn_sudot4`)
  * GEMV, replacing the dequant-ALU-bound fp path. Requires bits==4, K%32==0.
  * M > 1 blocks rows so the packed weight is read (and unpacked) once for the
  * whole tile, which is what a speculative verify pass needs.
@@ -3417,7 +3418,7 @@ HIP_KERNEL_API int hip_matmul_nbits_wmma_tiled_grouped_supported(
  *                nullptr for the symmetric (default zp=8) path
  *   out        : fp16 [M, N]
  *   a_qb_scratch    : >= M*K bytes (int8), caller/session-owned
- *   a_scale_scratch : >= M*ceil(K/block_size) floats, caller/session-owned
+ *   a_scale_scratch : >= M*K/32 floats, caller/session-owned
  * Returns a hipError_t (hipSuccess on success); hipErrorInvalidValue if K%32.
  */
 HIP_KERNEL_API int hip_matmul_nbits_dp4a(
@@ -3431,14 +3432,14 @@ HIP_KERNEL_API int hip_matmul_nbits_dp4a(
  * Single-row (M == 1) fp16 int4 GEMV for short K, without activation
  * quantization.
  *   A      : fp16 activations [K]
- *   B      : packed int4 weights [N, K/2]
+ *   B      : packed int4 weights [N, ceil(K / block_size) * block_size / 2]
  *   scales : fp16 [N, ceil(K / block_size)]
  *   zp_u8  : pre-unpacked uint8 zero points [N, ceil(K / block_size)] or
  *            nullptr (symmetric, zero point 8)
  *   bias   : fp16 [N] or nullptr
  *   out    : fp16 [N]
  * Returns hipSuccess, hipErrorInvalidValue when the shape is not served
- * (K % 32 != 0, K > 512, block_size not a power of two >= 32 dividing K), or
+ * (K % 32 != 0, K > 512, block_size not a power of two >= 32), or
  * hipErrorNotSupported when disabled with HIPDNN_EP_MATMUL_M1_SMALLK=0.
  */
 HIP_KERNEL_API int hip_matmul_nbits_m1_smallk(
@@ -3449,7 +3450,8 @@ HIP_KERNEL_API int hip_matmul_nbits_m1_smallk(
 
 /**
  * Per-group int8 quantization of fp16 activations into the deinterleaved
- * layout hip_matmul_nbits_dp4a and hip_matmul_nbits_dp4a_group consume.
+ * layout hip_matmul_nbits_dp4a and hip_matmul_nbits_dp4a_group consume; they
+ * take it with block_size 32, for any weight block size.
  *   A : fp16 [M, K], K % 32 == 0
  *   a_qb_scratch    : >= M*K bytes
  *   a_scale_scratch : >= M*ceil(K/block_size) floats
@@ -3469,7 +3471,8 @@ HIP_KERNEL_API int hip_matmul_nbits_quant_act_i8(
  * HIP_MATMUL_GROUP_MAX_SEGMENTS int4 weights (no bias) that share A, in one
  * launch. With quantize_a != 0 the row is quantized into the scratch first;
  * with quantize_a == 0 the scratch must already hold
- * hip_matmul_nbits_quant_act_i8's output for A.
+ * hip_matmul_nbits_quant_act_i8's output for A at block size 32
+ * (a_qb_scratch >= K bytes, a_scale_scratch >= K/32 floats).
  *   B[s]      : packed int4 [N[s], K/2]
  *   scales[s] : fp16 [N[s], ceil(K/block_size)]
  *   zp_u8     : nullptr (symmetric, zero point 8), or per segment the
@@ -3496,9 +3499,9 @@ HIP_KERNEL_API int hip_matmul_nbits_dp4a_group(
  *   out[s]    : fp16 [M, N[s]] (SiLU epilogue: out[0] only)
  *   epilogue  : as for hip_matmul_nbits_dp4a_group
  *   a_qb_scratch    : >= M*K bytes
- *   a_scale_scratch : >= M*K/block_size floats
+ *   a_scale_scratch : >= M*K/32 floats
  * With quantize_a == 0 the scratch must already hold
- * hip_matmul_nbits_quant_act_i8's output for the M rows of A.
+ * hip_matmul_nbits_quant_act_i8's output for the M rows of A at block size 32.
  * B, scales, zp_u8, N, K and block_size as for hip_matmul_nbits_dp4a_group.
  * Returns a hipError_t; hipErrorInvalidValue for a group
  * hip_matmul_nbits_dp4a_group_rows_supported refuses.

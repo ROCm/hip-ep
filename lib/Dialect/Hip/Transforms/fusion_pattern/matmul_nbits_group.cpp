@@ -368,8 +368,9 @@ struct MatMulNBitsGroup final
 /// it quantized (hip.skip_rms_norm's output, hip.hyper_connection_pre_mix's
 /// and hip.hyper_connection_up_pre_mix's output, flattened
 /// hip.hyper_connection_post_mix_norm's normed) reads that
-/// quantized copy instead of quantizing the row itself. The group's
-/// block_size has to be the 32 the producer kernels quantize with.
+/// quantized copy instead of quantizing the row itself. The copy is always
+/// quantized per 32 elements, which the dp4a kernels read for any weight
+/// block_size they take: a power of two >= 32 that divides K.
 struct MatMulNBitsGroupReadsNormQuant final
     : public mlir::OpRewritePattern<mlir::hip::MatMulNBitsGroupOp> {
   using mlir::OpRewritePattern<mlir::hip::MatMulNBitsGroupOp>::OpRewritePattern;
@@ -377,8 +378,9 @@ struct MatMulNBitsGroupReadsNormQuant final
   static constexpr int64_t kQuantBlockSize = 32;
 
   static bool canRead(mlir::hip::MatMulNBitsGroupOp group) {
-    return !group.getAQuant() && group.getBlockSize() == kQuantBlockSize &&
-           group.getK() % kQuantBlockSize == 0;
+    const int64_t bs = group.getBlockSize();
+    return !group.getAQuant() && bs >= kQuantBlockSize && (bs & (bs - 1)) == 0 &&
+           group.getK() % bs == 0;
   }
 
   /// The norm kernel quantizes only on its uniform-fp16 entry; an fp32

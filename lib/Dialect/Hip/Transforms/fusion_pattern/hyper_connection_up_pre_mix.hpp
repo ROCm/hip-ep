@@ -17,7 +17,7 @@
 //
 // It fires only when that kernel can serve those rows: fp16, symmetric
 // int4 weights with fp16 scales, no g_idx, a power-of-two block_size >= 32
-// that divides K, K <= 512,
+// (the last block may be padded), K a multiple of 32 and <= 512,
 // hidden % 32 == 0, at most 16 branches and branches * K <= 2048. The swish
 // and the matmul must have no other users than tensor.dim ops, which are
 // moved to the destinations they took their shapes from.

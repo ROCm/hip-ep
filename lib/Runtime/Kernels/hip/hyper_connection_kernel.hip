@@ -882,6 +882,9 @@ __global__ __launch_bounds__(kUpPreMixMaxThreads) void hip_hc_up_pre_mix_kernel(
   float *s_gate = s_part + R * items;
   float *s_streams = s_gate + R * cols;
   const int k_blocks = (K + (1 << bs_shift) - 1) >> bs_shift;
+  // 16-byte chunks per packed column; a padded last block makes it more than
+  // ch.
+  const int row_chunks = k_blocks << (bs_shift - 5);
   const int h0 = blockIdx.x * 32;
   const int64_t n_cols = static_cast<int64_t>(branches) * hidden;
 
@@ -906,7 +909,7 @@ __global__ __launch_bounds__(kUpPreMixMaxThreads) void hip_hc_up_pre_mix_kernel(
       const int col = item / ch;
       const int c = item - col * ch;
       const int64_t n = static_cast<int64_t>(col >> 5) * hidden + h0 + (col & 31);
-      b[it] = reinterpret_cast<const uint4 *>(weights)[n * ch + c];
+      b[it] = reinterpret_cast<const uint4 *>(weights)[n * row_chunks + c];
       sv[it] = __half2float(scales[n * k_blocks + ((c * 32) >> bs_shift)]);
     }
   }
@@ -1049,7 +1052,7 @@ extern "C" int hip_hyper_connection_up_pre_mix(
       K > kUpPreMixMaxK || branches < 1 || branches > kUpPreMixMaxBranches ||
       hidden < 32 || hidden % 32 != 0 ||
       branches * (K / 32) * 32 > kUpPreMixMaxItems || block_size < 32 ||
-      (block_size & (block_size - 1)) || K % block_size != 0)
+      (block_size & (block_size - 1)))
     return static_cast<int>(hipErrorInvalidValue);
   const int items = static_cast<int>(branches * K);
   const int cols = static_cast<int>(branches * 32);

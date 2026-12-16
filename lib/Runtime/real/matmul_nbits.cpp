@@ -873,7 +873,7 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
   //   - symmetric (no zero_points) OR asym with pre_zp_u8 already unpacked
   //   above
   // The kernel dynamically quantizes the activation rows into per-session
-  // scratch (a_qb: M*K int8 bytes, a_scale: M*ceil(K/block_size) floats) sized
+  // scratch (a_qb: M*K int8 bytes, a_scale: M*K/32 floats) sized
   // once and grown on demand, then runs an integer-dot GEMV. Quantizing once
   // (here) and reusing the compact int8 across all N/TILE_N GEMV blocks is
   // measurably faster than fusing the quant into the GEMV (which would re-read
@@ -890,8 +890,7 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
       M <= hipdnn_ep_matmul_dp4a_max_m() && batch_count == 1 && bits == 4 &&
       block_size > 0 && (K % 32 == 0) && elem_size == 2 &&
       (!zero_points || (zp_elem_size == 1 && pre_zp_u8))) {
-    const size_t k_blocks =
-        static_cast<size_t>((K + block_size - 1) / block_size);
+    const size_t k_blocks = static_cast<size_t>(K / 32);
     // a_qb at offset 0 (M*K bytes, hipMalloc base is over-aligned); a_scale
     // after a 64-byte-rounded gap so its float reads stay naturally aligned.
     const size_t a_qb_bytes = static_cast<size_t>(M) * static_cast<size_t>(K);
@@ -1101,7 +1100,7 @@ int wrap_matmul_nbits_group(
   }
   if (grouped_kernel && zp_ready) {
     const void *const *zps = has_zp ? zp_u8 : nullptr;
-    if (a_quant && a_scale && hip_norm_quant_supported(1, K, block_size)) {
+    if (a_quant && a_scale && hip_norm_quant_supported(1, K, 32)) {
       int rc = hip_matmul_nbits_dp4a_group(
           stream, A, static_cast<int>(nseg), Bs, Ss, zps, Os, Ns, K, block_size,
           static_cast<int>(epilogue), /*quantize_a=*/0,
@@ -1111,8 +1110,7 @@ int wrap_matmul_nbits_group(
       RUNTIME_DEBUG_LOG(
           "[REAL] matmul_nbits_group dp4a rc=%d, running per segment\n", rc);
     }
-    const size_t k_blocks =
-        static_cast<size_t>((K + block_size - 1) / block_size);
+    const size_t k_blocks = static_cast<size_t>(K / 32);
     const size_t scale_off =
         (static_cast<size_t>(K) + 63) & ~static_cast<size_t>(63);
     const size_t need = scale_off + k_blocks * sizeof(float);
@@ -1132,7 +1130,7 @@ int wrap_matmul_nbits_group(
     }
   }
   if (rows_kernel && zp_ready && a_quant && a_scale &&
-      hip_norm_quant_supported(M, K, block_size)) {
+      hip_norm_quant_supported(M, K, 32)) {
     int rc = hip_matmul_nbits_dp4a_group_rows(
         stream, A, M, static_cast<int>(nseg), Bs, Ss, has_zp ? zp_u8 : nullptr,
         Os, Ns, K, block_size, static_cast<int>(epilogue), /*quantize_a=*/0,
@@ -1145,7 +1143,7 @@ int wrap_matmul_nbits_group(
   if (rows_kernel && zp_ready) {
     // Same scratch layout as run_matmul_nbits: a_qb at offset 0 (M*K bytes),
     // a_scale after a 64-byte-rounded gap.
-    const size_t k_blocks = static_cast<size_t>(K / block_size);
+    const size_t k_blocks = static_cast<size_t>(K / 32);
     const size_t a_qb_bytes = static_cast<size_t>(M) * static_cast<size_t>(K);
     const size_t scale_off = (a_qb_bytes + 63) & ~static_cast<size_t>(63);
     const size_t need =

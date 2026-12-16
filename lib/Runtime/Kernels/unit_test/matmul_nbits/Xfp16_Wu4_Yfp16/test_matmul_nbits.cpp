@@ -723,7 +723,7 @@ static bool runOne(const Case& c, int idx, const hipdnn_ep_test::timing::RankRow
   void* dp4a_scratch = nullptr;
   const size_t scale_offset = (static_cast<size_t>(c.M) * c.K + 63) & ~size_t(63);
   if (c.route == 1)
-    HIP_CHECK(hipMalloc(&dp4a_scratch, scale_offset + static_cast<size_t>(c.M) * ((c.K + c.gs - 1) / c.gs) * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dp4a_scratch, scale_offset + static_cast<size_t>(c.M) * (c.K / 32) * sizeof(float)));
   const void* active_zeros = c.route == 1 ? zero_u8 : static_cast<void*>(dZ);
   const size_t zero_bytes = c.zero ? d.zeros.size() * (c.route == 1 ? 1 : sizeof(__half)) : 0;
   auto invoke = [&](const void* b, const void* scales, const void* zeros) {
@@ -1054,21 +1054,20 @@ static int run() {
         CaseData d;
         genCase(s.M, s.K, s.N, gs, zero, /*fp32=*/false,
                 /*seed=*/9000u + static_cast<unsigned>(cases), d);
-        const size_t groups = static_cast<size_t>((s.K + gs - 1) / gs);
         const size_t out_count = static_cast<size_t>(s.M) * s.N;
         // The entry takes zero points as one uint8 per (column, group).
         std::vector<uint8_t> zeros(d.zeros.size());
         for (size_t i = 0; i < zeros.size(); ++i)
           zeros[i] = static_cast<uint8_t>(half_to_float(d.zeros[i]));
         void *dA = nullptr, *dB = nullptr, *dS = nullptr, *dZ = nullptr, *dC = nullptr;
-        // The entry's scratch: quantized activations and their per-group scales.
+        // The entry's scratch: quantized activations and their scales, one per 32.
         void *dQ = nullptr, *dQs = nullptr;
         HIP_CHECK(hipMalloc(&dA, d.A16.size() * sizeof(__half)));
         HIP_CHECK(hipMalloc(&dB, d.Bpacked.size()));
         HIP_CHECK(hipMalloc(&dS, d.scales.size() * sizeof(__half)));
         HIP_CHECK(hipMalloc(&dC, out_count * sizeof(__half)));
         HIP_CHECK(hipMalloc(&dQ, static_cast<size_t>(s.M) * s.K));
-        HIP_CHECK(hipMalloc(&dQs, static_cast<size_t>(s.M) * groups * sizeof(float)));
+        HIP_CHECK(hipMalloc(&dQs, static_cast<size_t>(s.M) * (s.K / 32) * sizeof(float)));
         if (zero) HIP_CHECK(hipMalloc(&dZ, zeros.size()));
         HIP_CHECK(hipMemcpy(dA, d.A16.data(), d.A16.size() * sizeof(__half),
                             hipMemcpyHostToDevice));
@@ -1077,14 +1076,9 @@ static int run() {
                             hipMemcpyHostToDevice));
         if (zero)
           HIP_CHECK(hipMemcpy(dZ, zeros.data(), zeros.size(), hipMemcpyHostToDevice));
-        // 0xFFFF is an fp16 NaN: an output the kernel never writes fails.
-        HIP_CHECK(hipMemset(dC, 0xFF, out_count * sizeof(__half)));
-        const int rc = hip_matmul_nbits_dp4a(stream, dA, dB, dS, zero ? dZ : nullptr,
-                                             nullptr, dC, s.M, s.N, s.K, gs, dQ, dQs);
-        HIP_CHECK(hipStreamSynchronize(stream));
         int errors = 0;
         double ssd = 0.0, ssr = 0.0;
-        if (rc == 0) {
+        auto check = [&] {
           std::vector<__half> out(out_count);
           HIP_CHECK(hipMemcpy(out.data(), dC, out_count * sizeof(__half),
                               hipMemcpyDeviceToHost));
@@ -1096,6 +1090,21 @@ static int run() {
             ssd += static_cast<double>(diff) * diff;
             ssr += static_cast<double>(r) * r;
           }
+        };
+        // 0xFFFF is an fp16 NaN: an output the kernel never writes fails.
+        HIP_CHECK(hipMemset(dC, 0xFF, out_count * sizeof(__half)));
+        int rc = hip_matmul_nbits_dp4a(stream, dA, dB, dS, zero ? dZ : nullptr,
+                                       nullptr, dC, s.M, s.N, s.K, gs, dQ, dQs);
+        HIP_CHECK(hipStreamSynchronize(stream));
+        if (rc == 0) check();
+        // One short row also goes to the fp column kernel the EP prefers there.
+        if (rc == 0 && s.M == 1 && s.K <= 512) {
+          HIP_CHECK(hipMemset(dC, 0xFF, out_count * sizeof(__half)));
+          rc = hip_matmul_nbits_m1_smallk(stream, dA, dB, dS, zero ? dZ : nullptr,
+                                          nullptr, dC, s.N, s.K, gs);
+          HIP_CHECK(hipStreamSynchronize(stream));
+          if (rc == hipErrorNotSupported) rc = 0;
+          else if (rc == 0) check();
         }
         hipFree(dA);
         hipFree(dB);
@@ -1302,12 +1311,14 @@ static void preMix() {
 // hip_hyper_connection_up_pre_mix at 1..4 rows against hip_swish,
 // hip_matmul_nbits_m1_smallk and hip_hyper_connection_pre_mix(_quant) run in
 // turn on each row: output and quantized copy byte for byte. K 32 and 512 are
-// the ends of the served range, 512 with 4 branches the largest block, and K
-// 32 with 4 branches a block with fewer threads than GEMV columns.
+// the ends of the served range, 512 with 4 branches the largest block, K 32
+// with 4 branches a block with fewer threads than GEMV columns, and K 96 at
+// block_size 64 and K 320 at 128 pad each column's last block.
 static void upPreMix() {
   struct Shape { int64_t K, B, H, bs; };
   const Shape shapes[] = {{320, 4, 2560, 32}, {32, 4, 64, 32}, {512, 4, 96, 32},
-                          {320, 2, 64, 64}, {256, 3, 64, 128}};
+                          {320, 2, 64, 64}, {256, 3, 64, 128}, {96, 2, 64, 64},
+                          {320, 2, 64, 128}, {320, 4, 2560, 128}};
   unsigned seed = 9500;
   for (int64_t rows : {1, 2, 3, 4})
     for (const Shape& sh : shapes)
@@ -1316,9 +1327,9 @@ static void upPreMix() {
           for (int sig : {0, 1})
             for (int quant : {0, 1}) {
               const int64_t K = sh.K, B = sh.B, H = sh.H, N = B * H;
-              const int64_t kb = K / sh.bs;
+              const int64_t kb = (K + sh.bs - 1) / sh.bs;
               std::mt19937 rng(++seed);
-              std::vector<uint8_t> w(N * K / 2);
+              std::vector<uint8_t> w(N * kb * sh.bs / 2);
               for (auto& v : w) v = static_cast<uint8_t>(rng());
               void* dX = upload(randHalf(rows * K, ++seed, -3.f, 3.f));
               void* dW = upload(w);
@@ -1367,12 +1378,11 @@ static void upPreMix() {
                               qF, sF})
                 HIP_CHECK(hipFree(p));
             }
-  // Shapes the kernel declines. K 96 with block_size 64 pads each column's
-  // packed row past K / 2 bytes.
+  // Shapes the kernel declines.
   struct Bad { int64_t rows, K, B, H, bs; };
   const Bad bad[] = {{1, 48, 4, 64, 32},  {1, 544, 1, 64, 32}, {1, 512, 5, 64, 32},
                      {1, 320, 4, 48, 32}, {1, 320, 4, 64, 16}, {0, 320, 4, 64, 32},
-                     {5, 320, 4, 64, 32}, {1, 96, 4, 64, 64}};
+                     {5, 320, 4, 64, 32}};
   void* dummy = reinterpret_cast<void*>(16);
   for (const Bad& sh : bad) {
     const int rc = hip_hyper_connection_up_pre_mix(nullptr, dummy, dummy, dummy, nullptr,
@@ -1385,10 +1395,6 @@ static void upPreMix() {
                   (long long)sh.bs);
     verdict(rc == hipErrorInvalidValue, what);
   }
-  const int rc_smallk =
-      hip_matmul_nbits_m1_smallk(nullptr, dummy, dummy, dummy, nullptr, nullptr, dummy, 64, 96, 64);
-  verdict(rc_smallk == hipErrorInvalidValue || rc_smallk == hipErrorNotSupported,
-          "m1_smallk refuses K=96 bs=64");
 }
 
 struct PostMixInputs {
@@ -1616,7 +1622,7 @@ static GroupRun runGroup(const void* dA, const std::vector<Segment>& segs, int K
     N[i] = segs[i].N;
   }
   const bool zero = Z[0] != nullptr;
-  void *q = alloc(K), *s = alloc(K / gs * sizeof(float));
+  void *q = alloc(K), *s = alloc(K / 32 * sizeof(float));
   auto outputs = [&] {
     Bytes all;
     for (int i = 0; i < outs; ++i) {
@@ -1631,12 +1637,12 @@ static GroupRun runGroup(const void* dA, const std::vector<Segment>& segs, int K
                                           K, gs, epi, 1, q, s);
   r.self = outputs();
   HIP_CHECK(hipMemset(q, 0, K));
-  HIP_CHECK(hipMemset(s, 0, K / gs * sizeof(float)));
+  HIP_CHECK(hipMemset(s, 0, K / 32 * sizeof(float)));
   if (copy_q) {
     HIP_CHECK(hipMemcpy(q, copy_q, K, hipMemcpyDeviceToDevice));
-    HIP_CHECK(hipMemcpy(s, copy_s, K / gs * sizeof(float), hipMemcpyDeviceToDevice));
+    HIP_CHECK(hipMemcpy(s, copy_s, K / 32 * sizeof(float), hipMemcpyDeviceToDevice));
   } else {
-    HIP_CHECK(static_cast<hipError_t>(hip_matmul_nbits_quant_act_i8(nullptr, dA, 1, K, gs, q, s)));
+    HIP_CHECK(static_cast<hipError_t>(hip_matmul_nbits_quant_act_i8(nullptr, dA, 1, K, 32, q, s)));
   }
   r.rc_copy = hip_matmul_nbits_dp4a_group(nullptr, dA, nseg, B, S, zero ? Z : nullptr, O, N,
                                           K, gs, epi, 0, q, s);
@@ -1848,7 +1854,7 @@ static void dp4aGroupRows() {
           N[s] = segs[s].N;
         }
         void* q = alloc(static_cast<size_t>(max_m) * sh.K);
-        void* sc = alloc(static_cast<size_t>(max_m) * sh.K / gs * sizeof(float));
+        void* sc = alloc(static_cast<size_t>(max_m) * sh.K / 32 * sizeof(float));
         std::string widths;
         for (int n : sh.N) widths += (widths.empty() ? "" : "+") + std::to_string(n);
         for (int M : sh.M) {
@@ -1866,7 +1872,7 @@ static void dp4aGroupRows() {
           // own, then read without quantizing again.
           int rc_copy = 0;
           bool copy_same = true;
-          if (gs == 32) {
+          {
             void* q2 = alloc(static_cast<size_t>(M) * sh.K);
             void* s2 = alloc(static_cast<size_t>(M) * sh.K / 32 * sizeof(float));
             rc_copy = hip_matmul_nbits_quant_act_i8(nullptr, dA, M, sh.K, 32, q2, s2);
@@ -2005,7 +2011,7 @@ static void dp4aGroupRowsSilu() {
         void* gate = alloc(on * sizeof(__half));
         void* up = alloc(on * sizeof(__half));
         void* q = alloc(static_cast<size_t>(max_m) * sh.K);
-        void* sc = alloc(static_cast<size_t>(max_m) * sh.K / gs * sizeof(float));
+        void* sc = alloc(static_cast<size_t>(max_m) * sh.K / 32 * sizeof(float));
         for (int M : sh.M) {
           const size_t bytes = static_cast<size_t>(M) * sh.N * sizeof(__half);
           void* O[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {out, nullptr};
@@ -2024,7 +2030,7 @@ static void dp4aGroupRowsSilu() {
           // A producer's copy (32-element groups), read without quantizing again.
           int rc_copy = 0;
           bool copy_same = true;
-          if (gs == 32) {
+          {
             rc_copy = hip_matmul_nbits_quant_act_i8(nullptr, dA, M, sh.K, 32, q, sc);
             HIP_CHECK(hipMemset(out, 0xFF, on * sizeof(__half)));
             if (rc_copy == 0)

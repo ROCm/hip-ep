@@ -1472,7 +1472,7 @@ void matmul_nbits_gemv_dp4a_kernel(
         for (int tm = 0; tm < TILE_M; tm++) {
             const int64_t m = m0 + ((TILE_M == 1 || tm < rows) ? tm : 0);
             const int8_t* aq = a_qb + m * K + static_cast<int64_t>(idx) * 32;
-            a_sc[tm] = a_scale[m * k_blocks + grp];
+            a_sc[tm] = a_scale[m * num_u128 + idx];
 #pragma unroll
             for (int j = 0; j < 4; j++) {
                 a_lo[tm][j] = *reinterpret_cast<const int*>(aq + j * 8);
@@ -3330,11 +3330,8 @@ void matmul_nbits_gemv_dp4a_smallk_kernel(
     const int* a_words = reinterpret_cast<const int*>(a_qb);
     for (int i = tid; i < M * (K / 4); i += kDp4aSmallKThreads)
         s_a[i] = a_words[i];
-    for (int i = tid; i < M * chunks; i += kDp4aSmallKThreads) {
-        const int r = i / chunks;
-        const int c = i - r * chunks;
-        s_sc[i] = a_scale[r * k_blocks + ((c * 32) >> bs_shift)];
-    }
+    for (int i = tid; i < M * chunks; i += kDp4aSmallKThreads)
+        s_sc[i] = a_scale[i];
     __syncthreads();
     for (int i = tid; i < M * chunks; i += kDp4aSmallKThreads) {
         int s = 0;
@@ -3442,6 +3439,9 @@ void matmul_nbits_gemv_m1_smallk_kernel(
     const int threads  = kM1SmallKCols * ch;
     const int tid      = threadIdx.x;
     const int k_blocks = (K + (1 << bs_shift) - 1) >> bs_shift;
+    // 16-byte chunks per packed column; a padded last block makes it more
+    // than K / 32.
+    const int row_chunks = k_blocks << (bs_shift - 5);
     for (int i = tid; i < K; i += threads)
         s_a[i] = A[i];
 
@@ -3452,7 +3452,7 @@ void matmul_nbits_gemv_m1_smallk_kernel(
     float sv = 0.0f, zv = 8.0f;
     if (n < N) {
         b = reinterpret_cast<const uint4*>(B)[
-            static_cast<int64_t>(blockIdx.x) * threads + tid];
+            static_cast<int64_t>(n) * row_chunks + c];
         const int64_t g = static_cast<int64_t>(n) * k_blocks + ((c * 32) >> bs_shift);
         sv = static_cast<float>(scales[g]);
         if (zp) zv = static_cast<float>(zp[g]);
@@ -3495,11 +3495,8 @@ extern "C" int hip_matmul_nbits_m1_smallk(
     int64_t N, int64_t K, int64_t block_size)
 {
     if (!m1SmallKEnabled()) return hipErrorNotSupported;
-    // A column's weights are read as K / 2 contiguous bytes, which is the
-    // packed row only when block_size divides K.
     if (K < 32 || K % 32 != 0 || K > kM1SmallKMaxK || N < 1 ||
-        block_size < 32 || (block_size & (block_size - 1)) ||
-        K % block_size != 0)
+        block_size < 32 || (block_size & (block_size - 1)))
         return hipErrorInvalidValue;
     const int ch = static_cast<int>(K / 32);
     (void)hipGetLastError();
@@ -3518,16 +3515,19 @@ extern "C" int hip_matmul_nbits_m1_smallk(
     return hipGetLastError();
 }
 
-// Per-group int8 quantization of M activation rows, the first launch of every
-// dp4a matmul: one thread per (row, K-group) for block_size 32, else one
-// 128-thread block per (K-group, row) (bs in {64, 128, 256}). Both write the
-// same bytes.
+// Int8 quantization of M activation rows, the first launch of every dp4a
+// matmul. Activations are quantized per 32 elements whatever the weight block
+// size: the kernels apply the activation and weight scales separately per 32
+// elements, so a finer activation group costs nothing there, and one layout
+// lets producers that write it (norm, hyper-connection) feed any weight block
+// size. One thread per (row, group), or one 128-thread block per (group, row)
+// with HIPDNN_EP_MATMUL_DP4A_QUANT_G=0; both write the same bytes.
 static void launchDp4aQuantAct(hipStream_t stream, const __half* A,
-                               int8_t* a_qb, float* a_sc, int64_t M, int64_t K,
-                               int64_t block_size)
+                               int8_t* a_qb, float* a_sc, int64_t M, int64_t K)
 {
-    const int64_t k_blocks = (K + block_size - 1) / block_size;
-    if (block_size == 32 && dp4aQuantPerGroup()) {
+    constexpr int64_t block_size = 32;
+    const int64_t k_blocks = K / block_size;
+    if (dp4aQuantPerGroup()) {
         const int64_t groups = M * k_blocks;
         const unsigned bt = groups < 64 ? 32u : 64u;
         hipLaunchKernelGGL(matmul_nbits_quant_act_i8_g32_kernel,
@@ -3551,7 +3551,7 @@ static void launchDp4aQuantAct(hipStream_t stream, const __half* A,
 //   zp_u8      : pre-unpacked uint8 zero points [N, k_blocks] or nullptr (sym)
 //   out        : fp16 [M, N]
 //   a_qb_scratch/a_scale_scratch : per-session scratch, caller-sized to
-//       >= M*K bytes and >= M*k_blocks floats respectively.
+//       >= M*K bytes and >= M*K/32 floats respectively.
 // Returns hip status (hipSuccess on success). K must be a multiple of 32.
 extern "C" int hip_matmul_nbits_dp4a(
     void* stream_v,
@@ -3575,7 +3575,7 @@ extern "C" int hip_matmul_nbits_dp4a(
 
     // Step 1: dynamic per-group int8 quantization of the activations.
     (void)hipGetLastError();
-    launchDp4aQuantAct(stream, Ah, a_qb, a_sc, M, K, block_size);
+    launchDp4aQuantAct(stream, Ah, a_qb, a_sc, M, K);
 
     // Step 2: dp4a GEMV. Small K at 2..8 rows takes the column-per-thread
     // kernel (see dp4aUseSmallK); M == 1 stays on the single-row launcher and
@@ -3709,7 +3709,7 @@ void matmul_nbits_gemv_dp4a_group_kernel(
     for (int idx = tid; idx < num_u128; idx += BLOCK_SIZE) {
         const int grp = (idx * 32) >> bs_shift;
         const int8_t* aq = a_qb + static_cast<int64_t>(idx) * 32;
-        const float a_sc = a_scale[grp];
+        const float a_sc = a_scale[idx];
         int a_lo[4], a_hi[4];
 #pragma unroll
         for (int j = 0; j < 4; j++) {
@@ -4081,8 +4081,8 @@ extern "C" int hip_matmul_nbits_dp4a_group(
     const int64_t* N, int64_t K, int64_t block_size, int epilogue,
     int quantize_a, void* a_qb_scratch, void* a_scale_scratch)
 {
-    // The kernel reads one activation scale per 32-wide K step, indexed by a
-    // shift of block_size.
+    // The kernel reads one activation scale per 32-wide K step and the weight
+    // scale by a shift of block_size.
     if (K % 32 != 0 || block_size < 32 || (block_size & (block_size - 1)) ||
         K % block_size != 0 || nseg < 1 || nseg > HIP_MATMUL_GROUP_MAX_SEGMENTS)
         return hipErrorInvalidValue;
@@ -4096,8 +4096,9 @@ extern "C" int hip_matmul_nbits_dp4a_group(
     float*  a_sc = static_cast<float*>(a_scale_scratch);
 
     if (quantize_a) {
-        int rc = hip_matmul_nbits_quant_act_i8(stream_v, A, 1, K, block_size,
-                                               a_qb_scratch, a_scale_scratch);
+        (void)hipGetLastError();
+        launchDp4aQuantAct(stream, static_cast<const __half*>(A), a_qb, a_sc, 1, K);
+        const hipError_t rc = hipGetLastError();
         if (rc != hipSuccess) return rc;
     }
 
@@ -4231,7 +4232,7 @@ void matmul_nbits_gemv_dp4a_group_rows_kernel(
         for (int tm = 0; tm < TILE_M; tm++) {
             const int64_t m = (tm < rows) ? tm : 0;
             const int8_t* aq = a_qb + m * K + static_cast<int64_t>(idx) * 32;
-            a_sc[tm] = a_scale[m * k_blocks + grp];
+            a_sc[tm] = a_scale[m * num_u128 + idx];
 #pragma unroll
             for (int j = 0; j < 4; j++) {
                 a_lo[tm][j] = *reinterpret_cast<const int*>(aq + j * 8);
@@ -4460,7 +4461,7 @@ extern "C" int hip_matmul_nbits_dp4a_group_rows(
     (void)hipGetLastError();
     if (quantize_a)
         launchDp4aQuantAct(stream, static_cast<const __half*>(A), a_qb, a_sc,
-                           M, K, block_size);
+                           M, K);
     if (silu)
         launchDp4aGroupRows<true>(stream, a_qb, a_sc, g, static_cast<int>(M),
                                   K, block_size);
