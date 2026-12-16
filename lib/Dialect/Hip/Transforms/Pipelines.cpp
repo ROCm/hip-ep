@@ -151,6 +151,12 @@ void mlir::hip::buildOnnxToHipPipelineTail(
   // inline and file-backed parameters it reads into memory-backed ones.
   pm.addNestedPass<func::FuncOp>(mlir::hip::createFoldBatchNormPass());
 
+  // Let hipBLASLt apply a last-two-dims transpose feeding a matmul or gemm.
+  // This tail also carries what the rocMLIR flow leaves as HIP ops, never its
+  // head, which keeps the transpose for rocMLIR to fuse.
+  pm.addNestedPass<func::FuncOp>(
+      mlir::hip::createFoldTransposeIntoMatmulPass());
+
   // Apply constant storage policy only after HIP shape inference has consumed
   // every inspectable dense carrier payload. This keeps compile-time shape
   // values visible through conversion and reification while still replacing

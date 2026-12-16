@@ -99,6 +99,11 @@ inline constexpr ::llvm::StringLiteral kAbiGroupsAttrName = "hipdnn.abi_groups";
 namespace mlir::hip {
 /// Check the physical row widths used by offset MatMulNBits lowering.
 LogicalResult verifyMatMulNBitsRowLayout(MatMulNBitsOp op);
+
+/// Add the patterns that fold a single-reader last-two-dims `hip.transpose`
+/// feeding `hip.matmul` / `hip.gemm` into the operand's transA / transB flag
+/// (HipMatmulTransposeFold.cpp).
+void populateFoldTransposeIntoMatmulPatterns(RewritePatternSet &patterns);
 } // namespace mlir::hip
 
 #endif // HIP_DIALECT_H

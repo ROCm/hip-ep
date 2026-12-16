@@ -501,6 +501,19 @@ def FoldBatchNormPass
   }];
 }
 
+def FoldTransposeIntoMatmulPass
+    : Pass<"hip-fold-transpose-into-matmul", "mlir::func::FuncOp"> {
+  let summary = "Fold a last-two-dims hip.transpose into the transA/transB flag of hip.matmul and hip.gemm";
+  let description = [{
+    A `hip.transpose` that swaps only the last two dims and whose only reader
+    is an operand of `hip.matmul` or `hip.gemm` is erased, and the operand reads
+    the transpose's input with its `transA` / `transB` flag flipped. hipBLASLt
+    applies the transpose, so no transpose kernel runs. The result type and
+    destination are unchanged. Not run in the rocMLIR head: rocMLIR fuses the
+    transpose into its kernel, and its int4 weight path needs `transB = 0`.
+  }];
+}
+
 def FoldSliceStackTransposePass
     : Pass<"hip-fold-slice-stack-transpose", "mlir::func::FuncOp"> {
   let summary = "Express a concat of slices of one tensor as a transpose of a view of that tensor";
