@@ -32,9 +32,10 @@ static Value buildShapeArray(MemRefType type, Value memref, Location loc,
   return shapeArr;
 }
 
-// hip.top_k(ctx, x, k, values, indices, axis, largest, sorted)
-//   -> wrap_top_k(state, x, k, values, indices, axis, largest, sorted, rank,
-//                 x_shape_ptr, num_elements, data_type)
+// hip.top_k(ctx, x, k, values, indices, axis, largest, sorted, k_value)
+//   -> wrap_top_k(state, x, k, k_value, values, indices, axis, largest, sorted,
+//                 rank, x_shape_ptr, num_elements, data_type)
+// `k_value` is the op's compile-time K, or -1 when the runtime must read `k`.
 struct TopKOpLowering : public ConvertOpToLLVMPattern<TopKOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
 
@@ -73,6 +74,12 @@ struct TopKOpLowering : public ConvertOpToLLVMPattern<TopKOp> {
     if (axisAttr < 0)
       axisAttr += rank;
 
+    // A compile-time K lets the runtime launch without reading the K tensor
+    // back, which would synchronize the stream. -1 asks the runtime to read it.
+    int64_t kStatic = -1;
+    if (auto kAttr = op.getKValue())
+      kStatic = static_cast<int64_t>(*kAttr);
+    Value kValue = createI64Const(kStatic);
     Value axisVal = createI64Const(axisAttr);
     Value rankVal = createI64Const(rank);
     Value largestVal = createI64Const(op.getLargest() ? 1 : 0);
@@ -81,19 +88,21 @@ struct TopKOpLowering : public ConvertOpToLLVMPattern<TopKOp> {
     Value dataTypeVal =
         createI64Const(getHipdnnDataType(xType.getElementType()));
 
-    SmallVector<Type, 12> paramTypes = {
-        ptrType, ptrType, ptrType, ptrType, ptrType, // state, x, k, values, idx
-        i64Type, i64Type, i64Type,                   // axis, largest, sorted
-        i64Type, ptrType, i64Type, i64Type};         // rank, shape, num, dtype
+    SmallVector<Type, 13> paramTypes = {
+        ptrType, ptrType, ptrType, i64Type,  // state, x, k, k_value
+        ptrType, ptrType,                    // values, indices
+        i64Type, i64Type, i64Type,           // axis, largest, sorted
+        i64Type, ptrType, i64Type, i64Type}; // rank, shape, num, dtype
 
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
         rewriter, module, kWrapTopK, paramTypes, i32Type);
     if (failed(funcOp))
       return failure();
 
-    SmallVector<Value> args = {statePtr,   xPtr,      kPtr,        valuesPtr,
-                               indicesPtr, axisVal,   largestVal,  sortedVal,
-                               rankVal,    xShapeArr, numElements, dataTypeVal};
+    SmallVector<Value> args = {statePtr,   xPtr,       kPtr,      kValue,
+                               valuesPtr,  indicesPtr, axisVal,   largestVal,
+                               sortedVal,  rankVal,    xShapeArr, numElements,
+                               dataTypeVal};
 
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);

@@ -19,7 +19,7 @@
 // ROUTE-LABEL: func.func @route(
 // ROUTE: hip.miopen.softmax
 // ROUTE: %[[TOP:.*]]:2 = hip.top_k
-// ROUTE-SAME: {axis = 3 : i64} : tensor<1x1x4x2xf32>, tensor<1x1x4x2xi64>
+// ROUTE-SAME: {axis = 3 : i64, k_value = 2 : i64} : tensor<1x1x4x2xf32>, tensor<1x1x4x2xi64>
 // ROUTE: hip.cast
 // ROUTE-SAME: ins(%[[TOP]]#1
 // ROUTE-NOT: tensor.extract_slice
@@ -90,7 +90,7 @@ func.func @scale_clamp(%input: tensor<1x1x4x2xf32>) -> tensor<1x1x4x2xf32> {
 
 // TOP-K-LABEL: func.func @top_k(
 // TOP-K: %[[TOP:.*]]:2 = hip.top_k
-// TOP-K-SAME: {axis = 3 : i64}
+// TOP-K-SAME: {axis = 3 : i64, k_value = 3 : i64}
 // TOP-K: hip.cast
 // TOP-K-SAME: ins(%[[TOP]]#1
 // TOP-K-NOT: ggml.
