@@ -8,7 +8,7 @@
 // conversion emits hip.transpose and the hip.matmul canonicalization folds it.
 // ============================================================================
 
-// RUN: hip-mlir-opt --hip-add-context-arg --convert-onnx-to-hip --canonicalize %s | FileCheck %s
+// RUN: hip-mlir-opt --hip-add-context-arg --convert-onnx-to-hip --hip-fold-transpose-into-matmul %s | FileCheck %s
 
 module {
   func.func @main_graph(%arg0: tensor<1x1xf16>) -> tensor<1x1xf16> {
