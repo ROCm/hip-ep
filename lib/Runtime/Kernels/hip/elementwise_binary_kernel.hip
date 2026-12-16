@@ -969,7 +969,7 @@ __device__ __forceinline__ __hip_bfloat16 ew_cast<__hip_bfloat16>(float v) {
   return __float2bfloat16(v);
 }
 
-// op: 0=add, 1=mul, 2=min, 3=max
+// op: 0=add, 1=mul, 2=min, 3=max, 4=div
 __device__ __forceinline__ float ew_apply(int op, float a, float b) {
   switch (op) {
   case 0:
@@ -978,6 +978,8 @@ __device__ __forceinline__ float ew_apply(int op, float a, float b) {
     return a * b;
   case 2:
     return a < b ? a : b;
+  case 4:
+    return a / b;
   default:
     return a > b ? a : b;
   }

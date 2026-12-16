@@ -1402,6 +1402,25 @@ struct DivConverter final : public OpConversionPattern<hip::DivOp> {
       return success();
     }
 
+    // f16 divides in f32: the f16 reciprocal of any divisor below 2^-16
+    // overflows to inf, which would turn 0 / eps into 0 * inf = NaN.
+    if (elementType.isF16()) {
+      Location loc = op.getLoc();
+      Type f32 = rewriter.getF32Type();
+      Value lhsWide = emitTosaCast(rewriter, loc, lhs, f32);
+      Value rhsWide = emitTosaCast(rewriter, loc, rhs, f32);
+      Value recip =
+          tosa::ReciprocalOp::create(rewriter, loc, rhsWide.getType(), rhsWide)
+              .getResult();
+      Value quotient =
+          tosa::MulOp::create(rewriter, loc, resultType.clone(f32), lhsWide,
+                              recip, createZeroMulShift(rewriter, loc))
+              .getResult();
+      rewriter.replaceOp(op,
+                         emitTosaCast(rewriter, loc, quotient, elementType));
+      return success();
+    }
+
     // The reciprocal is taken at the divisor's own rank-equalized shape rather
     // than the result's, so a divisor that broadcasts is reciprocated once per
     // distinct element instead of once per result element; the multiply
