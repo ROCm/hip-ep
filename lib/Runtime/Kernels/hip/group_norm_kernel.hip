@@ -47,6 +47,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <type_traits>
 
 namespace {
 
@@ -1053,7 +1054,10 @@ void launchGroupNorm(hipStream_t stream, const void *input, const void *scale,
                        activation, epsilon, io);
     return;
   }
-  constexpr int kMaxVec = 16 / sizeof(T);
+  // The vector widths exist once per element type; 16-bit codes take the
+  // scalar kernels at every width instead of a set of their own.
+  constexpr int kMaxVec =
+      std::is_integral_v<T> && sizeof(T) == 2 ? 1 : 16 / sizeof(T);
   switch (plan.vec) {
   case 16:
     if constexpr (kMaxVec >= 16) {

@@ -70,6 +70,7 @@
 #include <hip/hip_runtime.h>
 #include <cstdint>
 #include <cstdio>
+#include <type_traits>
 
 static constexpr int kLayerNormBlockSize = 256;
 
@@ -525,7 +526,11 @@ int launch_layer_norm(hipStream_t stream, const LayerNormArgs &a,
   // THIS launch only.
   (void)hipGetLastError();
 
-  const int group = row_group_size<T, P>(a);
+  // The row kernels exist once per element type, row group and channel
+  // count. 16-bit codes take the block kernel at every size instead of a set
+  // of their own.
+  constexpr bool kRowKernels = !std::is_integral_v<T> || sizeof(T) == 1;
+  const int group = kRowKernels ? row_group_size<T, P>(a) : 0;
   CUSTOM_KERNELS_DEBUG_LOG(
       "[custom_kernels] %s: elem_bytes=%d, outer=%lld, norm_size=%lld, "
       "epsilon=%f, skip=%s, sum=%s, stats=%s, kernel=%s(%d)\n",
@@ -534,23 +539,31 @@ int launch_layer_norm(hipStream_t stream, const LayerNormArgs &a,
       (a.mean_out || a.inv_std_out) ? (a.stats_half ? "f16" : "f32") : "null",
       group ? "row" : "block", group);
 
-  switch (group) {
-  case 32:
-    launch_row_group<T, P, 32>(stream, a, io, skip_io);
-    break;
-  case 64:
-    launch_row_group<T, P, 64>(stream, a, io, skip_io);
-    break;
-  case 128:
-    launch_row_group<T, P, 128>(stream, a, io, skip_io);
-    break;
-  case 256:
-    launch_row_group<T, P, 256>(stream, a, io, skip_io);
-    break;
-  case 512:
-    launch_row_group<T, P, 512>(stream, a, io, skip_io);
-    break;
-  default:
+  bool rowKernel = false;
+  if constexpr (kRowKernels) {
+    rowKernel = true;
+    switch (group) {
+    case 32:
+      launch_row_group<T, P, 32>(stream, a, io, skip_io);
+      break;
+    case 64:
+      launch_row_group<T, P, 64>(stream, a, io, skip_io);
+      break;
+    case 128:
+      launch_row_group<T, P, 128>(stream, a, io, skip_io);
+      break;
+    case 256:
+      launch_row_group<T, P, 256>(stream, a, io, skip_io);
+      break;
+    case 512:
+      launch_row_group<T, P, 512>(stream, a, io, skip_io);
+      break;
+    default:
+      rowKernel = false;
+      break;
+    }
+  }
+  if (!rowKernel)
     hipLaunchKernelGGL(
         HIP_KERNEL_NAME(hip_layer_norm_block_kernel<T, P>),
         dim3(static_cast<unsigned int>(a.outer)), dim3(kLayerNormBlockSize), 0,
@@ -560,8 +573,6 @@ int launch_layer_norm(hipStream_t stream, const LayerNormArgs &a,
         static_cast<T *>(a.output), static_cast<T *>(a.sum_out), a.mean_out,
         a.inv_std_out, a.stats_half, a.round_sum, a.outer, a.skip_rows,
         a.norm_size, a.epsilon, io, skip_io);
-    break;
-  }
 
   hipError_t err = hipGetLastError();
   if (err != hipSuccess)

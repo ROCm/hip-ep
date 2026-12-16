@@ -46,6 +46,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <type_traits>
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
@@ -653,63 +654,77 @@ int launch_softmax(void* stream_ptr, const void* input, void* output, int rows,
   T* out = static_cast<T*>(output);
   const int wave = hipdnn_device_wave_size();
 
-  // Wave-per-row when the row is exactly one wavefront wide at one, two or
-  // four 16-byte vectors per lane and both buffers are 16-byte aligned; the
-  // row stride is then a multiple of 16 bytes on its own.
-  constexpr int kVecElems = 16 / sizeof(T);
-  if ((reinterpret_cast<uintptr_t>(in) % 16) == 0 &&
-      (reinterpret_cast<uintptr_t>(out) % 16) == 0) {
-    if (cols == wave * kVecElems)
-      return launch_wave<T, kVecElems, LOG>(stream, in, out, rows, cols, wave,
-                                            io);
-    if (cols == wave * kVecElems * 2)
-      return launch_wave<T, kVecElems * 2, LOG>(stream, in, out, rows, cols,
-                                                wave, io);
-    // Four vectors of one-byte elements are more values than a lane keeps
-    // in registers; that width takes a block per row below.
-    if (kVecElems * 4 <= kBlockMaxElems && cols == wave * kVecElems * 4)
-      return launch_wave<T,
-                         kVecElems * 4 <= kBlockMaxElems ? kVecElems * 4
-                                                         : kVecElems,
-                         LOG>(stream, in, out, rows, cols, wave, io);
-  }
+  // The kernels that keep a row in registers are most of this file's code,
+  // once per element type. A type that is rare as a softmax operand (16-bit
+  // codes, a bf16 log softmax) takes the three-pass kernels at every width
+  // instead of a set of its own.
+  constexpr bool kRowInRegisters =
+      !std::is_same_v<T, int16_t> && !std::is_same_v<T, uint16_t> &&
+      !(LOG && std::is_same_v<T, __hip_bfloat16>);
+  if constexpr (kRowInRegisters) {
+    // Wave-per-row when the row is exactly one wavefront wide at one, two or
+    // four 16-byte vectors per lane and both buffers are 16-byte aligned; the
+    // row stride is then a multiple of 16 bytes on its own.
+    constexpr int kVecElems = 16 / sizeof(T);
+    if ((reinterpret_cast<uintptr_t>(in) % 16) == 0 &&
+        (reinterpret_cast<uintptr_t>(out) % 16) == 0) {
+      if (cols == wave * kVecElems)
+        return launch_wave<T, kVecElems, LOG>(stream, in, out, rows, cols, wave,
+                                              io);
+      if (cols == wave * kVecElems * 2)
+        return launch_wave<T, kVecElems * 2, LOG>(stream, in, out, rows, cols,
+                                                  wave, io);
+      // Four vectors of one-byte elements are more values than a lane keeps
+      // in registers; that width takes a block per row below.
+      if (kVecElems * 4 <= kBlockMaxElems && cols == wave * kVecElems * 4)
+        return launch_wave<T,
+                           kVecElems * 4 <= kBlockMaxElems ? kVecElems * 4
+                                                           : kVecElems,
+                           LOG>(stream, in, out, rows, cols, wave, io);
+    }
 
-  // One wavefront per row for a row of at most kMaskedMaxPerLane values per lane,
-  // with the lanes past `cols` masked.
-  if (cols <= wave * kMaskedMaxPerLane)
-    return launch_masked_wave<T, LOG>(stream, in, out, rows, cols, wave, io);
+    // One wavefront per row for a row of at most kMaskedMaxPerLane values per lane,
+    // with the lanes past `cols` masked.
+    if (cols <= wave * kMaskedMaxPerLane)
+      return launch_masked_wave<T, LOG>(stream, in, out, rows, cols, wave, io);
 
-  // Row in registers: the fewest elements per thread, then the smallest block,
-  // that covers the row. A row wider than kRowCols takes the 1024-thread
-  // block.
-  if (cols <= kWideRowCols) {
-    const int vec_bytes =
-        pick_vec_bytes(in, out, cols, static_cast<int>(sizeof(T)));
-    if (cols <= kRowCols) {
-      for (int elems : {8, 16, kBlockMaxElems}) {
-        for (int t = wave; t <= kMaxThreads; t *= 2) {
-          if (t * elems < cols)
-            continue;
-          switch (elems) {
-          case 8:
-            return launch_block_vec<T, kMaxThreads, 8, LOG>(
-                stream, in, out, rows, cols, t, wave, vec_bytes, io);
-          case 16:
-            return launch_block_vec<T, kMaxThreads, 16, LOG>(
-                stream, in, out, rows, cols, t, wave, vec_bytes, io);
-          default:
-            return launch_block_vec<T, kMaxThreads, kBlockMaxElems, LOG>(
-                stream, in, out, rows, cols, t, wave, vec_bytes, io);
+    // Row in registers: the fewest elements per thread, then the smallest block,
+    // that covers the row. A row wider than kRowCols takes the 1024-thread
+    // block.
+    if (cols <= kWideRowCols) {
+      const int vec_bytes =
+          pick_vec_bytes(in, out, cols, static_cast<int>(sizeof(T)));
+      if (cols <= kRowCols) {
+        for (int elems : {8, 16, kBlockMaxElems}) {
+          for (int t = wave; t <= kMaxThreads; t *= 2) {
+            if (t * elems < cols)
+              continue;
+            switch (elems) {
+            case 8:
+              return launch_block_vec<T, kMaxThreads, 8, LOG>(
+                  stream, in, out, rows, cols, t, wave, vec_bytes, io);
+            case 16:
+              return launch_block_vec<T, kMaxThreads, 16, LOG>(
+                  stream, in, out, rows, cols, t, wave, vec_bytes, io);
+            default:
+              return launch_block_vec<T, kMaxThreads, kBlockMaxElems, LOG>(
+                  stream, in, out, rows, cols, t, wave, vec_bytes, io);
+            }
           }
         }
+      } else if (cols <= kWideRowThreads * 16) {
+        return launch_block_vec<T, kWideRowThreads, 16, LOG>(
+            stream, in, out, rows, cols, kWideRowThreads, wave, vec_bytes, io);
+      } else {
+        return launch_block_vec<T, kWideRowThreads, kBlockMaxElems, LOG>(
+            stream, in, out, rows, cols, kWideRowThreads, wave, vec_bytes, io);
       }
-    } else if (cols <= kWideRowThreads * 16) {
-      return launch_block_vec<T, kWideRowThreads, 16, LOG>(
-          stream, in, out, rows, cols, kWideRowThreads, wave, vec_bytes, io);
-    } else {
-      return launch_block_vec<T, kWideRowThreads, kBlockMaxElems, LOG>(
-          stream, in, out, rows, cols, kWideRowThreads, wave, vec_bytes, io);
     }
+  } else if (cols <= kRowCols) {
+    softmax_row_2d_general_kernel<T, LOG>
+        <<<rows, kMaxThreads, smem_bytes_for(kMaxThreads, wave), stream>>>(
+            in, out, rows, cols, io);
+    return hipGetLastError();
   }
 
   // Longer rows: three passes with the 1024-thread block and vector loads.

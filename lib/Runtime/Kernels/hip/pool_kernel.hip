@@ -7,6 +7,7 @@
 #include "debug_log.h"
 #include "hip_qdq_io.h"
 
+#include <type_traits>
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_bfloat16.h>
@@ -507,10 +508,18 @@ static int launch(hipStream_t stream, const void* input, void* output,
   if (total <= 0) return 0;
   int block = 256;
 
+  // The small-window kernels exist once per element type; 16-bit codes with
+  // quantized I/O take the general kernels below instead of a set of their
+  // own.
+  constexpr bool kSmallWindows = !std::is_integral_v<T> || sizeof(T) == 1;
   hipError_t small_err = hipSuccess;
-  if (trySmallPool<T>(stream, input, output, indices, mode, count_include_pad,
-                      N, C, in0, in1, in2, out0, out1, out2, k0, k1, k2, s0,
-                      s1, p0, p1, p2, d0, d1, &small_err, io)) {
+  bool small = false;
+  if constexpr (kSmallWindows)
+    small = trySmallPool<T>(stream, input, output, indices, mode,
+                            count_include_pad, N, C, in0, in1, in2, out0, out1,
+                            out2, k0, k1, k2, s0, s1, p0, p1, p2, d0, d1,
+                            &small_err, io);
+  if (small) {
     if (small_err != hipSuccess)
       fprintf(stderr, "[custom_kernels] hip_pool small launch failed: %s\n",
               hipGetErrorString(small_err));
