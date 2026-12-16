@@ -33,12 +33,6 @@ MatMulToHip::matchAndRewrite(mlir::Operation *op,
   auto resultType =
       mlir::cast<mlir::RankedTensorType>(op->getResult(0).getType());
 
-  // MatMul: result[..., M, N] = A[..., M, K] @ B[..., K, N]. The destination
-  // takes its extents from the same rule as hip.matmul's result-shape
-  // reification: a batch dim comes from the operand that carries it, which is
-  // B's when A has no such dim or it is 1. A Transpose feeding the MatMul stays
-  // a hip.transpose here; the hip.matmul canonicalization
-  // (HipMatmulCanonicalize.cpp) folds it into transA / transB.
   FailureOr<mlir::Value> init = createMatmulEmptyTensor(
       rewriter, loc, resultType, a, b, /*transA=*/0, /*transB=*/0);
   if (failed(init))
