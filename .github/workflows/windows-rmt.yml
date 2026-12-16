@@ -85,7 +85,7 @@ jobs:
             AMD_KEY="windows-amdgpu-${EP_REF:0:7}-amdpr${AMDPR_KEY}-deps${DEPS_HASH}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}"
           fi
           if [ -z "$OGA_KEY" ]; then
-            OGA_KEY="windows-oga-${{ env.OGA_VERSION }}-pr${{ env.OGA_PR_PATCHES }}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}"
+            OGA_KEY="windows-oga-${{ env.OGA_VERSION }}-engbench-pr${{ env.OGA_PR_PATCHES }}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}"
           fi
           echo "ort=$ORT_KEY" >> "$GITHUB_OUTPUT"
           echo "amdgpu=$AMD_KEY" >> "$GITHUB_OUTPUT"
@@ -329,13 +329,15 @@ jobs:
           done
 
           # ---------------------------------------------------------------
-          # OGA artifacts: model_benchmark.exe + onnxruntime-genai.dll, plus
-          # model_mm.exe + benchmark_multimodal.py for the VL model tests.
+          # OGA artifacts: model_benchmark.exe, engine_benchmark.exe and
+          # onnxruntime-genai.dll, plus model_mm.exe + benchmark_multimodal.py
+          # for the VL model tests.
           # ---------------------------------------------------------------
           cp "${{ runner.workspace }}/oga-artifacts/model_benchmark.exe" staging/bin/
           cp "${{ runner.workspace }}/oga-artifacts/onnxruntime-genai.dll" staging/bin/
           cp "${{ runner.workspace }}/oga-artifacts/model_mm.exe" staging/bin/
           cp "${{ runner.workspace }}/oga-artifacts/benchmark_multimodal.py" staging/bin/
+          cp "${{ runner.workspace }}/oga-artifacts/engine_benchmark.exe" staging/bin/
 
           # ---------------------------------------------------------------
           # Python wheels (ORT + OGA cp314) bundled into the artifact under
