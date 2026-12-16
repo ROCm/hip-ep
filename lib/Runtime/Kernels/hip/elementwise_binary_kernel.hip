@@ -1023,6 +1023,50 @@ __global__ void ew_bcast4d_kernel(const T *__restrict__ lhs,
   ew_store(output, tid, ew_apply(op, a, b));
 }
 
+// f64 cannot go through the kernels above: they compute in f32.
+__device__ __forceinline__ double ew_apply_f64(int op, double a, double b) {
+  switch (op) {
+  case 0:
+    return a + b;
+  case 1:
+    return a * b;
+  case 2:
+    return a < b ? a : b;
+  default:
+    return a > b ? a : b;
+  }
+}
+
+__global__ void ew_flat_f64_kernel(const double *__restrict__ lhs,
+                                   const double *__restrict__ rhs,
+                                   double *__restrict__ output,
+                                   uint32_t num_elements, int op) {
+  uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  if (tid >= num_elements)
+    return;
+  output[tid] = ew_apply_f64(op, lhs[tid], rhs[tid]);
+}
+
+__global__ void ew_bcast4d_f64_kernel(const double *__restrict__ lhs,
+                                      const double *__restrict__ rhs,
+                                      double *__restrict__ output,
+                                      uint32_t num_elements, int op,
+                                      Bcast4DMeta meta) {
+  uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  if (tid >= num_elements)
+    return;
+  uint32_t rem = tid;
+  uint32_t li = 0, ri = 0;
+#pragma unroll
+  for (int d = 3; d >= 0; --d) {
+    uint32_t coord = rem % meta.out[d];
+    rem /= meta.out[d];
+    li += coord * meta.lstride[d];
+    ri += coord * meta.rstride[d];
+  }
+  output[tid] = ew_apply_f64(op, lhs[li], rhs[ri]);
+}
+
 // =====================================================================
 // Vectorised fast path
 //
@@ -1362,6 +1406,20 @@ extern "C" int hip_elementwise_binary_bcast(void *stream, const void *lhs,
                          static_cast<const __hip_bfloat16 *>(lhs),
                          static_cast<const __hip_bfloat16 *>(rhs),
                          static_cast<__hip_bfloat16 *>(output), n, op, meta);
+    break;
+  case HIP_DTYPE_FLOAT64:
+    if (flat)
+      hipLaunchKernelGGL(ew_flat_f64_kernel, dim3(grid_size),
+                         dim3(kBlockSize), 0, hip_stream,
+                         static_cast<const double *>(lhs),
+                         static_cast<const double *>(rhs),
+                         static_cast<double *>(output), n, op);
+    else
+      hipLaunchKernelGGL(ew_bcast4d_f64_kernel, dim3(grid_size),
+                         dim3(kBlockSize), 0, hip_stream,
+                         static_cast<const double *>(lhs),
+                         static_cast<const double *>(rhs),
+                         static_cast<double *>(output), n, op, meta);
     break;
   default:
     fprintf(stderr,
