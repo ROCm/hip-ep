@@ -101,7 +101,6 @@ func.decl pure @hip_decoder_staged_codebook(%format: index) -> (i1)
 func.decl pure @hip_decoder_sign_codebook_columns(%format: index) -> (i1)
 func.decl pure @hip_decoder_grouped_scale_codebook(%format: index) -> (i1)
 func.decl pure @hip_decoder_block_caches(%format: index) -> (i1, i1)
-func.decl pure @hip_decoder_qualified_f32_rectangle_ffn(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f32_wide_qkv(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f32_wide_ffn(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f32_block_pair_columns(%format: index) -> (i1)
@@ -361,10 +360,15 @@ func.def public pure inline @hip_matmul_grouped_scale_long_row(%n: index, %block
 // F32 storage uses the same explicit F16 operand policy. The M128 x N64
 // schedule reduces decoded-weight staging on these measured projections.
 // The command program handles wide and square selections separately.
-func.def public pure inline @hip_matmul_f32_rectangle(%format: index, %n: index, %k: index) -> (i1) {
+func.def public pure inline @hip_matmul_f32_rectangle(%format: index, %n: index, %k: index, %block_elements: index, %block_bytes: index) -> (i1) {
   %hidden = index.constant 5120 : index
   %intermediate = index.constant 17408 : index
-  %is_iq2_xxs = func.call pure @hip_decoder_qualified_f32_rectangle_ffn(%format) : (index) -> (i1)
+  // Below four bits per weight (2 * block bytes < block elements) the tile
+  // also measured faster on the FFN down projection; from 4.5 bits it lost
+  // there at M = 128.
+  %two = index.constant 2 : index
+  %twice_bytes = index.mul %block_bytes, %two : index
+  %low_bit = index.cmp ult, %twice_bytes, %block_elements : index
   %n_hidden = index.cmp eq, %n, %hidden : index
   %k_hidden = index.cmp eq, %k, %hidden : index
   %n_intermediate = index.cmp eq, %n, %intermediate : index
@@ -372,10 +376,10 @@ func.def public pure inline @hip_matmul_f32_rectangle(%format: index, %n: index,
   %up = scalar.andi %n_intermediate, %k_hidden : i1
   %down = scalar.andi %n_hidden, %k_intermediate : i1
   %projection = scalar.ori %up, %down : i1
-  %iq2_xxs_projection = scalar.andi %is_iq2_xxs, %projection : i1
+  %low_bit_projection = scalar.andi %low_bit, %projection : i1
   // The up projection benefits for every decoder. Keep other geometries on
   // the existing square schedule.
-  %selected = scalar.ori %iq2_xxs_projection, %up : i1
+  %selected = scalar.ori %low_bit_projection, %up : i1
   func.return %selected : i1
 }
 

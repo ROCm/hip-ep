@@ -190,13 +190,6 @@ func.def public pure inline @hip_decoder_qualified_f32_wide_ffn(%format: index) 
   func.return %any3 : i1
 }
 
-// F32 128x64 tile measured for this decoder on FFN up and down shapes (gfx1151).
-func.def public pure inline @hip_decoder_qualified_f32_rectangle_ffn(%format: index) -> (i1) {
-  %id0 = index.constant 16 : index
-  %match0 = index.cmp eq, %format, %id0 : index
-  func.return %match0 : i1
-}
-
 // The block caches of the WMMA cores: the K4/K5 header and the split halves.
 func.def public pure inline @hip_decoder_block_caches(%format: index) -> (i1, i1) {
   %k45 = func.call pure @hip_decoder_scale_min_header(%format) : (index) -> (i1)
