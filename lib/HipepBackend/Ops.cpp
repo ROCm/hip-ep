@@ -59,6 +59,8 @@ const std::set<std::string> &supportedOps() {
         "DIV",
         "SCALE",
         "CLAMP",
+        // Its experts' products.
+        "MUL_MAT_ID",
         // Logits padded by a row (llama.cpp's backend sampling).
         "PAD",
     };
@@ -113,9 +115,20 @@ bool supports(const hipep_backend_split_desc &desc) {
     const int32_t s = node.src[i];
     if (s < 0 || static_cast<size_t>(s) >= desc.n_tensors)
       continue;
+    const int32_t type = tensorAt(desc, static_cast<size_t>(s)).type;
+    // The experts' products lower only by packed K-quant experts of f32
+    // activations (MulMatIdToHip); a node the compiler refuses costs its
+    // whole run.
+    if (op == "MUL_MAT_ID" && i < 2) {
+      const bool lowered =
+          i == 0 ? isKQuantType(type)
+                 : hip::ggml::typeName(type).value_or("") == "f32";
+      if (!lowered)
+        return false;
+      continue;
+    }
     // A packed weight MUL_MAT multiplies by: the native kernels read its
     // blocks where llama.cpp loaded them.
-    const int32_t type = tensorAt(desc, static_cast<size_t>(s)).type;
     if (!isDenseType(type) &&
         !(i == 0 && op == "MUL_MAT" && isKQuantType(type)))
       return false;
