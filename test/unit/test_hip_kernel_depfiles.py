@@ -2,10 +2,10 @@
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # Licensed under the MIT License.
 #
-"""Header edits must rebuild the kernels compiled by hip_utils.cmake's hipcc
-custom commands (the Windows path). A stand-in hipcc writes the object and the
-depfile it is asked for, so the Ninja dependency graph that CMake generates is
-tested on any host, without HIP or a GPU.
+"""Header edits must rebuild the kernels compiled by hip_utils.cmake's HIP
+custom commands (the Windows path). A stand-in compiler writes the object and
+the depfile it is asked for, so the Ninja dependency graph that CMake generates
+is tested on any host, without HIP or a GPU.
 
 Run: python3 test/unit/test_hip_kernel_depfiles.py -v
 """
@@ -53,9 +53,10 @@ class HipKernelDepfileTests(unittest.TestCase):
         self.root = Path(temporary.name)
         hip_bin = self.root / "hip/bin"
         hip_bin.mkdir(parents=True)
-        hipcc = hip_bin / "hipcc"
-        hipcc.write_text(f"#!{sys.executable}\n" + FAKE_HIPCC)
-        hipcc.chmod(hipcc.stat().st_mode | stat.S_IXUSR)
+        for name in ("hipcc", "clang"):
+            compiler = hip_bin / name
+            compiler.write_text(f"#!{sys.executable}\n" + FAKE_HIPCC)
+            compiler.chmod(compiler.stat().st_mode | stat.S_IXUSR)
         source = self.root / "src"
         source.mkdir()
         self.header = source / "kernel_common.h"

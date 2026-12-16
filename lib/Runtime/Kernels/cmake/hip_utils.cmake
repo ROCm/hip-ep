@@ -85,6 +85,17 @@ if(WIN32)
             CACHE INTERNAL "Environment for hipcc invocations")
     endif()
 
+    # The clang hipcc runs, called directly so a compiler launcher (sccache)
+    # hashes the real compiler rather than the hipcc wrapper.
+    find_program(HIP_CLANG_EXECUTABLE
+        NAMES clang.exe clang
+        PATHS "${HIP_PATH}/lib/llvm/bin" "${HIP_PATH}/bin"
+        NO_DEFAULT_PATH
+    )
+    if(NOT HIP_CLANG_EXECUTABLE)
+        message(FATAL_ERROR "Could not find clang in ${HIP_PATH}/lib/llvm/bin or ${HIP_PATH}/bin")
+    endif()
+
     # Set paths (used as fallback if hip::host not available)
     set(HIP_INCLUDE_DIR "${HIP_PATH}/include")
     set(HIP_LIBRARY_DIR "${HIP_PATH}/lib")
@@ -92,6 +103,7 @@ if(WIN32)
 
     message(STATUS "[hip_utils] HIP_PATH: ${HIP_PATH}")
     message(STATUS "[hip_utils] hipcc: ${HIPCC_EXECUTABLE}")
+    message(STATUS "[hip_utils] HIP clang: ${HIP_CLANG_EXECUTABLE}")
     message(STATUS "[hip_utils] HIP_ARCHITECTURES: ${HIP_ARCHITECTURES}")
     if(TARGET hip::host)
         message(STATUS "[hip_utils] hip::host target available - using imported target")
@@ -264,7 +276,12 @@ function(_hip_compile_sources TARGET_NAME HIP_SOURCES INCLUDE_DIRS COMPILE_OPTS 
     # NOTE: this is a CC1 (frontend) flag in TheRock's clang build, not a
     # driver flag, so it must be passed via `-Xclang`.  Driver-form
     # `-fno-cuda-host-device-constexpr` errors with "unknown argument".
-    list(APPEND abi_flags -Xclang -fno-cuda-host-device-constexpr)
+    #
+    # Passed only for MSVC 14.50+ (_MSC_VER 1950): sccache does not cache a
+    # command carrying this -Xclang flag.
+    if(NOT MSVC_VERSION OR MSVC_VERSION GREATER_EQUAL 1950)
+        list(APPEND abi_flags -Xclang -fno-cuda-host-device-constexpr)
+    endif()
     #
     # Layer 2 -- belt-and-suspenders: force-include a header that pre-defines
     # the `_CLANG_BUILTIN1` / `_CLANG_BUILTIN2` macros as empty.  This
@@ -309,8 +326,8 @@ function(_hip_compile_sources TARGET_NAME HIP_SOURCES INCLUDE_DIRS COMPILE_OPTS 
             # Use generator expressions for config-specific flags
             add_custom_command(
                 OUTPUT ${output_obj}
-                COMMAND ${CMAKE_COMMAND} -E env ${HIPCC_ENV} ${HIPCC_EXECUTABLE}
-                    -c "${source_abs}"
+                COMMAND ${CMAKE_CXX_COMPILER_LAUNCHER} ${HIP_CLANG_EXECUTABLE}
+                    -x hip -c "${source_abs}"
                     -o "${output_obj}"
                     -MMD -MF "${output_obj}.d" -MT "${output_obj}"
                     ${arch_flags}
@@ -355,8 +372,8 @@ function(_hip_compile_sources TARGET_NAME HIP_SOURCES INCLUDE_DIRS COMPILE_OPTS 
 
             add_custom_command(
                 OUTPUT ${output_obj}
-                COMMAND ${CMAKE_COMMAND} -E env ${HIPCC_ENV} ${HIPCC_EXECUTABLE}
-                    -c "${source_abs}"
+                COMMAND ${CMAKE_CXX_COMPILER_LAUNCHER} ${HIP_CLANG_EXECUTABLE}
+                    -x hip -c "${source_abs}"
                     -o "${output_obj}"
                     -MMD -MF "${output_obj}.d" -MT "${output_obj}"
                     ${arch_flags}
