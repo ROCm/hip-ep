@@ -412,13 +412,14 @@ func.func @pow_memref(%ctx: !hip.context, %X: memref<4x8xf32>, %Y: memref<4x8xf3
 
 // -----
 
-// hip.mul takes rank <= 4, so a multiply at rank 5 keeps hip.pow.
+// hip.mul takes rank <= 4, so a static rank 5 multiply is packed.
 
 // CHECK-LABEL: func.func @pow_2_rank5
-// CHECK: hip.pow
-// CHECK-SAME: {exponent = 2.000000e+00 : f64}
-// CHECK-NOT: hip.mul
-// CHECK-NOT: hip.reciprocal
+// CHECK-NOT: hip.pow
+// CHECK: tensor.collapse_shape {{.*}} {{\[\[}}0], [1], [2], [3, 4]] : tensor<1x2x3x4x5xf32> into tensor<1x2x3x20xf32>
+// CHECK: hip.mul
+// CHECK-SAME: tensor<1x2x3x20xf32>
+// CHECK: tensor.expand_shape {{.*}} output_shape [1, 2, 3, 4, 5]
 func.func @pow_2_rank5(%ctx: !hip.context, %X: tensor<1x2x3x4x5xf32>) -> tensor<1x2x3x4x5xf32> {
   %E = tensor.empty() : tensor<1x2x3x4x5xf32>
   %Y = hip.pow(%ctx) ins(%X : tensor<1x2x3x4x5xf32>) outs(%E : tensor<1x2x3x4x5xf32>) {exponent = 2.0 : f64} : tensor<1x2x3x4x5xf32>
@@ -428,14 +429,29 @@ func.func @pow_2_rank5(%ctx: !hip.context, %X: tensor<1x2x3x4x5xf32>) -> tensor<
 // -----
 
 // CHECK-LABEL: func.func @pow_neg_2_rank5
-// CHECK: hip.pow
-// CHECK-SAME: {exponent = -2.000000e+00 : f64}
-// CHECK-NOT: hip.mul
-// CHECK-NOT: hip.reciprocal
+// CHECK-NOT: hip.pow
+// CHECK: hip.mul
+// CHECK-SAME: tensor<1x2x3x20xf32>
+// CHECK: tensor.expand_shape {{.*}} output_shape [1, 2, 3, 4, 5]
+// CHECK: hip.reciprocal
+// CHECK-SAME: tensor<1x2x3x4x5xf32>
 func.func @pow_neg_2_rank5(%ctx: !hip.context, %X: tensor<1x2x3x4x5xf32>) -> tensor<1x2x3x4x5xf32> {
   %E = tensor.empty() : tensor<1x2x3x4x5xf32>
   %Y = hip.pow(%ctx) ins(%X : tensor<1x2x3x4x5xf32>) outs(%E : tensor<1x2x3x4x5xf32>) {exponent = -2.0 : f64} : tensor<1x2x3x4x5xf32>
   return %Y : tensor<1x2x3x4x5xf32>
+}
+
+// -----
+
+// A dynamic rank 5 cannot be packed, so hip.pow stays.
+
+// CHECK-LABEL: func.func @pow_2_rank5_dynamic
+// CHECK: hip.pow
+// CHECK-SAME: {exponent = 2.000000e+00 : f64}
+// CHECK-NOT: hip.mul
+func.func @pow_2_rank5_dynamic(%ctx: !hip.context, %X: tensor<?x2x3x4x5xf32>, %E: tensor<?x2x3x4x5xf32>) -> tensor<?x2x3x4x5xf32> {
+  %Y = hip.pow(%ctx) ins(%X : tensor<?x2x3x4x5xf32>) outs(%E : tensor<?x2x3x4x5xf32>) {exponent = 2.0 : f64} : tensor<?x2x3x4x5xf32>
+  return %Y : tensor<?x2x3x4x5xf32>
 }
 
 // -----

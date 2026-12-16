@@ -29,6 +29,7 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
+#include <functional>
 #include <limits>
 #include <optional>
 
@@ -123,6 +124,104 @@ mlir::hip::inferBroadcastShape(ArrayRef<ArrayRef<int64_t>> shapes,
     result = std::move(merged);
   }
   return result;
+}
+
+namespace {
+/// product *= dim; false for a dynamic extent or an overflow.
+bool multiplyDim(int64_t &product, int64_t dim) {
+  if (dim < 0)
+    return false;
+  if (dim != 0 && product > std::numeric_limits<int64_t>::max() / dim)
+    return false;
+  product *= dim;
+  return true;
+}
+} // namespace
+
+FailureOr<SmallVector<ReassociationIndices>>
+mlir::hip::packBroadcastAxes(ArrayRef<int64_t> outShape,
+                             ArrayRef<ArrayRef<int64_t>> operandShapes,
+                             int64_t maxRank) {
+  int64_t rank = outShape.size();
+  if (rank <= maxRank || operandShapes.empty())
+    return failure();
+  if (llvm::any_of(outShape, [](int64_t d) { return d < 0; }))
+    return failure();
+
+  // Right-align every operand against the result rank (a rank-0 shape is all
+  // 1s) so the checks below can compare them axis by axis.
+  SmallVector<SmallVector<int64_t>> aligned;
+  for (ArrayRef<int64_t> operand : operandShapes) {
+    if (static_cast<int64_t>(operand.size()) > rank ||
+        llvm::any_of(operand, [](int64_t d) { return d < 0; }))
+      return failure();
+    SmallVector<int64_t> shape(rank, 1);
+    llvm::copy(operand, shape.begin() + rank - operand.size());
+    aligned.push_back(std::move(shape));
+  }
+
+  for (int64_t dim : llvm::seq<int64_t>(rank)) {
+    bool someOperandCoversOut = false;
+    for (const SmallVector<int64_t> &shape : aligned) {
+      if (shape[dim] != 1 && shape[dim] != outShape[dim])
+        return failure();
+      if (shape[dim] == outShape[dim])
+        someOperandCoversOut = true;
+    }
+    if (!someOperandCoversOut)
+      return failure();
+  }
+
+  auto groupIsSafe = [&](int64_t begin, int64_t end) {
+    int64_t outProduct = 1;
+    for (int64_t axis = begin; axis < end; ++axis)
+      if (!multiplyDim(outProduct, outShape[axis]))
+        return false;
+    for (const SmallVector<int64_t> &shape : aligned) {
+      int64_t product = 1;
+      for (int64_t axis = begin; axis < end; ++axis)
+        if (!multiplyDim(product, shape[axis]))
+          return false;
+      if (product != 1 && product != outProduct)
+        return false;
+    }
+    return true;
+  };
+
+  SmallVector<ReassociationIndices> chosen;
+  for (int64_t wantedGroups = maxRank; wantedGroups >= 1 && chosen.empty();
+       --wantedGroups) {
+    SmallVector<ReassociationIndices> candidate;
+    std::function<bool(int64_t, int64_t)> chooseGroups =
+        [&](int64_t begin, int64_t groupsLeft) {
+          if (groupsLeft == 1) {
+            if (!groupIsSafe(begin, rank))
+              return false;
+            candidate.emplace_back();
+            for (int64_t axis = begin; axis < rank; ++axis)
+              candidate.back().push_back(axis);
+            return true;
+          }
+
+          int64_t lastEnd = rank - (groupsLeft - 1);
+          for (int64_t end = begin + 1; end <= lastEnd; ++end) {
+            if (!groupIsSafe(begin, end))
+              continue;
+            candidate.emplace_back();
+            for (int64_t axis = begin; axis < end; ++axis)
+              candidate.back().push_back(axis);
+            if (chooseGroups(end, groupsLeft - 1))
+              return true;
+            candidate.pop_back();
+          }
+          return false;
+        };
+    if (chooseGroups(0, wantedGroups))
+      chosen = std::move(candidate);
+  }
+  if (chosen.empty())
+    return failure();
+  return chosen;
 }
 
 namespace mlir::hip::detail {

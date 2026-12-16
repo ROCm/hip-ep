@@ -5,6 +5,7 @@
 #ifndef HIP_DIALECT_IR_HIP_SHAPE_UTILS_H
 #define HIP_DIALECT_IR_HIP_SHAPE_UTILS_H
 
+#include "mlir/Dialect/Utils/ReshapeOpsUtils.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/OpDefinition.h"
 #include "mlir/IR/Operation.h"
@@ -69,6 +70,15 @@ LogicalResult verifyDpsComputeOp(Operation *op, ArrayRef<Value> dataOperands,
 FailureOr<SmallVector<int64_t>>
 inferBroadcastShape(ArrayRef<ArrayRef<int64_t>> shapes,
                     function_ref<InFlightDiagnostic()> emitError);
+
+/// Contiguous axis groups that pack a static right-aligned broadcast of rank
+/// > maxRank into at most maxRank axes, with every operand either all 1s or
+/// equal to the result in each group. Prefers more groups, then the leftmost
+/// split. Fails for rank <= maxRank, a dynamic or overflowing extent, an
+/// operand that does not broadcast to resultShape, or when no grouping exists.
+FailureOr<SmallVector<ReassociationIndices>>
+packBroadcastAxes(ArrayRef<int64_t> resultShape,
+                  ArrayRef<ArrayRef<int64_t>> operandShapes, int64_t maxRank);
 
 /// Return a static index attribute or a folded tensor.dim of source.
 /// The source must be a ranked tensor.
