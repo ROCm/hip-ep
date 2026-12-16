@@ -121,12 +121,29 @@ func.def public pure inline @hip_matmul_f16_paired_rows(%format: index, %n: inde
 // row reductions until sixteen rows. The same for every decoder (T47 W2:
 // 13 formats at M = 8 and 12, WMMA 0.28-0.89x of the row time from N = 1536,
 // 2.9-4.9x at N = 256 and 512).
+// Narrower projections keep the row tiles past sixteen rows while
+// M * N <= 8192. The WMMA grid has one workgroup per 32 columns, so there it
+// leaves most of the 40 compute units idle, while the row kernels launch one
+// workgroup per four columns and per four rows (per row for codebook
+// decoders). Measured for 9 decoders at the 23
+// corpus shapes below N = 1024 and M = 16, 24, 32, 48, 63: the row tiles
+// took 0.04-0.78x of the WMMA time (geomean 0.17 over 540 points) where
+// M * N <= 8192, and up to 3.8x above.
+// They stop at 63 rows, the largest row count measured.
 func.def public pure inline @hip_matmul_f32_wmma_min_rows(%format: index, %n: index) -> (index) {
   %min_columns = index.constant 1536 : index
   %short_rows = index.constant 8 : index
   %default_rows = index.constant 16 : index
   %wide = index.cmp uge, %n, %min_columns : index
-  %min_rows = scf.select %wide, %short_rows, %default_rows : index
+  %one = index.constant 1 : index
+  %row_work = index.constant 8192 : index
+  %row_limit = index.constant 64 : index
+  %columns = index.max %n, %one : index
+  %fitting_rows = index.div %row_work, %columns : index
+  %first_wmma_rows = index.add %fitting_rows, %one : index
+  %capped_rows = index.min %first_wmma_rows, %row_limit : index
+  %narrow_rows = index.max %capped_rows, %default_rows : index
+  %min_rows = scf.select %wide, %short_rows, %narrow_rows : index
   func.return %min_rows : index
 }
 
