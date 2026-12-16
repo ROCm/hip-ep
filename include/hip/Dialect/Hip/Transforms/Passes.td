@@ -521,6 +521,30 @@ def FoldSliceStackTransposePass
   }];
 }
 
+def DecomposePowPass : Pass<"hip-decompose-pow", "mlir::func::FuncOp"> {
+  let summary = "Rewrite hip.pow with a constant exponent into hip.mul, hip.sqrt and hip.reciprocal";
+  let description = [{
+    A hip.pow whose exponent is an integer n with 1 <= |n| <= 16, or 0.5 or
+    -0.5, becomes ops that are exact for every input sign: n >= 2 a chain of
+    n - 1 hip.mul, n <= -2 a hip.reciprocal of that chain, -1 a
+    hip.reciprocal, 1 the input, 0.5 a hip.sqrt and -0.5 a hip.reciprocal of
+    a hip.sqrt. This is the rule the ONNX front end applies to onnx.Pow before
+    lowering.
+
+    These stay hip.pow, which lowers to powf: exponent 0, |n| > 16, other
+    fractions, the memref form, a pow that changes the type, an integer
+    element type when hip.sqrt or hip.reciprocal would be needed, and a rank
+    above 4 when a hip.mul would be needed (hip.mul takes rank <= 4; hip.sqrt
+    and hip.reciprocal take any rank).
+
+    Placement: in the tail after hip-fusion-transform and hip-fold-batchnorm,
+    because the LayerNorm, GELU and batch-norm matchers read hip.pow
+    exponents; and first in the rocMLIR fusion, because hip.pow is not a
+    fusable pointwise op. The pass is idempotent.
+  }];
+  let dependentDialects = ["mlir::tensor::TensorDialect"];
+}
+
 def FoldLayerNormPass
     : Pass<"hip-fold-layer-norm", "mlir::func::FuncOp"> {
   let summary = "Fold primitive single-axis LayerNorm chains and residual adds into one norm op";

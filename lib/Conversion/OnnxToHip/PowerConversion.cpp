@@ -5,18 +5,14 @@
 
 #include "OnnxToHipUtils.h"
 
+#include "hip/Dialect/Hip/Transforms/PowDecomposition.h"
+
 #include <cmath>
 #include <optional>
 
 namespace mlir {
 namespace hip {
 namespace {
-
-/// Maximum positive exponent we unroll into a chain of multiplications. Real
-/// models only ever use tiny integer powers (2 for variance, 3 for the
-/// tanh-Gelu chain), so a small cap keeps the IR bounded while covering every
-/// case seen in practice.
-static constexpr int64_t kMaxPowUnroll = 16;
 
 /// Extract a scalar (single-element / splat) float/integer constant value as
 /// a double, peeking through value-preserving cast chains to find either an
@@ -190,6 +186,9 @@ struct NegToHip : public mlir::RewritePattern {
 /// though inline carrier values remain inspectable. Standalone externalization
 /// occurs after compute conversion.
 ///
+/// The exponent rule is shared with the `hip-decompose-pow` pass (hip.pow, any
+/// front end) through `decomposePowExponent`.
+///
 /// In practice the exponent is always a constant scalar (variance
 /// `Pow(x, 2)` in RMS/LayerNorm and SAM's LayerNorm2d, `Pow(x, 3)` in the
 /// tanh-Gelu chain). We decompose into existing ONNX ops, which are then
@@ -256,51 +255,25 @@ struct PowDecompose : public mlir::RewritePattern {
           op, "onnx.Pow exponent is not a constant scalar");
     double e = *expOpt;
 
-    if (e == 1.0) {
+    std::optional<PowDecomposition> plan = decomposePowExponent(e);
+    if (!plan)
+      return rewriter.notifyMatchFailure(
+          op, "onnx.Pow exponent not representable via mul/sqrt/reciprocal");
+    if (plan->isIdentity()) {
       rewriter.replaceOp(op, base);
       return mlir::success();
     }
 
-    auto buildIntPow = [&](int64_t n) -> mlir::Value {
-      mlir::Value acc = base;
-      for (int64_t i : llvm::seq<int64_t>(1, n))
-        acc = createOnnxOp(rewriter, loc, "onnx.Mul", {acc, base}, resultType);
-      return acc;
-    };
-
-    bool isInt = std::isfinite(e) && (e == std::floor(e));
-    int64_t n = static_cast<int64_t>(e);
-
-    if (isInt && n >= 2 && n <= kMaxPowUnroll) {
-      rewriter.replaceOp(op, buildIntPow(n));
-      return mlir::success();
-    }
-    if (e == 0.5) {
-      rewriter.replaceOp(
-          op, createOnnxOp(rewriter, loc, "onnx.Sqrt", {base}, resultType));
-      return mlir::success();
-    }
-    if (e == -1.0) {
-      rewriter.replaceOp(op, createOnnxOp(rewriter, loc, "onnx.Reciprocal",
-                                          {base}, resultType));
-      return mlir::success();
-    }
-    if (e == -0.5) {
-      mlir::Value sqrt =
-          createOnnxOp(rewriter, loc, "onnx.Sqrt", {base}, resultType);
-      rewriter.replaceOp(op, createOnnxOp(rewriter, loc, "onnx.Reciprocal",
-                                          {sqrt}, resultType));
-      return mlir::success();
-    }
-    if (isInt && n <= -2 && n >= -kMaxPowUnroll) {
-      mlir::Value posPow = buildIntPow(-n);
-      rewriter.replaceOp(op, createOnnxOp(rewriter, loc, "onnx.Reciprocal",
-                                          {posPow}, resultType));
-      return mlir::success();
-    }
-
-    return rewriter.notifyMatchFailure(
-        op, "onnx.Pow exponent not representable via mul/sqrt/reciprocal");
+    mlir::Value v =
+        plan->sqrt ? createOnnxOp(rewriter, loc, "onnx.Sqrt", {base}, resultType)
+                   : base;
+    mlir::Value acc = v;
+    for (int64_t i : llvm::seq<int64_t>(1, plan->power))
+      acc = createOnnxOp(rewriter, loc, "onnx.Mul", {acc, v}, resultType);
+    if (plan->reciprocal)
+      acc = createOnnxOp(rewriter, loc, "onnx.Reciprocal", {acc}, resultType);
+    rewriter.replaceOp(op, acc);
+    return mlir::success();
   }
 };
 

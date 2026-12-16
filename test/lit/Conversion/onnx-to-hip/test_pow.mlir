@@ -18,6 +18,10 @@
 //   3    -> two chained hip.mul (x*x*x) — tanh-Gelu chain
 //   0.5  -> hip.sqrt
 //   -1   -> hip.reciprocal
+//   -2   -> hip.mul, then hip.reciprocal
+//   -3   -> two hip.mul, then hip.reciprocal
+//   -0.5 -> hip.sqrt, then hip.reciprocal
+//   0, 17 -> hip.pow (not computed exactly by a short chain)
 //   dynamic-shape Pow(x, 2) -> tensor.dim + tensor.empty(%d0, %d1) + hip.mul
 //
 // Covered exponent sources (pre-lowering peeks through Cast chains to either):
@@ -84,6 +88,62 @@ module {
   // CHECK-LABEL: func.func @test_pow_recip
   // CHECK-NOT: onnx.Pow
   // CHECK: hip.reciprocal(%{{.*}}) ins(%{{.*}} : tensor<64xf16>) outs({{.*}} : tensor<64xf16>) : tensor<64xf16>
+
+  // Test: Pow(x, -2) -> hip.reciprocal(hip.mul(x, x)).
+  func.func @test_pow_neg_square(%arg0: tensor<64xf16>) -> tensor<64xf16> {
+    %exp = arith.constant dense<-2.0> : tensor<f16>
+    %0 = "onnx.Pow"(%arg0, %exp) : (tensor<64xf16>, tensor<f16>) -> tensor<64xf16>
+    return %0 : tensor<64xf16>
+  }
+  // CHECK-LABEL: func.func @test_pow_neg_square
+  // CHECK-NOT: onnx.Pow
+  // CHECK: %[[M:.*]] = hip.mul
+  // CHECK: hip.reciprocal(%{{.*}}) ins(%[[M]] :
+
+  // Test: Pow(x, -3) -> hip.reciprocal of two chained hip.mul.
+  func.func @test_pow_neg_cube(%arg0: tensor<64xf16>) -> tensor<64xf16> {
+    %exp = arith.constant dense<-3.0> : tensor<f16>
+    %0 = "onnx.Pow"(%arg0, %exp) : (tensor<64xf16>, tensor<f16>) -> tensor<64xf16>
+    return %0 : tensor<64xf16>
+  }
+  // CHECK-LABEL: func.func @test_pow_neg_cube
+  // CHECK-NOT: onnx.Pow
+  // CHECK: hip.mul
+  // CHECK: %[[M:.*]] = hip.mul
+  // CHECK: hip.reciprocal(%{{.*}}) ins(%[[M]] :
+
+  // Test: Pow(x, -0.5) -> hip.reciprocal(hip.sqrt(x)).
+  func.func @test_pow_rsqrt(%arg0: tensor<64xf16>) -> tensor<64xf16> {
+    %exp = arith.constant dense<-0.5> : tensor<f16>
+    %0 = "onnx.Pow"(%arg0, %exp) : (tensor<64xf16>, tensor<f16>) -> tensor<64xf16>
+    return %0 : tensor<64xf16>
+  }
+  // CHECK-LABEL: func.func @test_pow_rsqrt
+  // CHECK-NOT: onnx.Pow
+  // CHECK: %[[S:.*]] = hip.sqrt
+  // CHECK: hip.reciprocal(%{{.*}}) ins(%[[S]] :
+
+  // Test: Pow(x, 0) stays hip.pow.
+  func.func @test_pow_zero(%arg0: tensor<64xf16>) -> tensor<64xf16> {
+    %exp = arith.constant dense<0.0> : tensor<f16>
+    %0 = "onnx.Pow"(%arg0, %exp) : (tensor<64xf16>, tensor<f16>) -> tensor<64xf16>
+    return %0 : tensor<64xf16>
+  }
+  // CHECK-LABEL: func.func @test_pow_zero
+  // CHECK-NOT: onnx.Pow
+  // CHECK: hip.pow
+  // CHECK-SAME: {exponent = 0.000000e+00 : f64}
+
+  // Test: Pow(x, 17) is above the unroll limit and stays hip.pow.
+  func.func @test_pow_seventeen(%arg0: tensor<64xf16>) -> tensor<64xf16> {
+    %exp = arith.constant dense<17.0> : tensor<f16>
+    %0 = "onnx.Pow"(%arg0, %exp) : (tensor<64xf16>, tensor<f16>) -> tensor<64xf16>
+    return %0 : tensor<64xf16>
+  }
+  // CHECK-LABEL: func.func @test_pow_seventeen
+  // CHECK-NOT: onnx.Pow
+  // CHECK: hip.pow
+  // CHECK-SAME: {exponent = 1.700000e+01 : f64}
 
   // Test 5: Dynamic-shape Pow(x, 2) -> tensor.dim + tensor.empty(dyn) + hip.mul.
   func.func @test_pow_dynamic(%arg0: tensor<?x?xf16>) -> tensor<?x?xf16> {

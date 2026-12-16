@@ -151,6 +151,10 @@ void mlir::hip::buildOnnxToHipPipelineTail(
   // inline and file-backed parameters it reads into memory-backed ones.
   pm.addNestedPass<func::FuncOp>(mlir::hip::createFoldBatchNormPass());
 
+  // Rewrite constant-exponent hip.pow after the fusion passes that match
+  // hip.pow exponents, so every front end gets the ONNX decomposition.
+  pm.addNestedPass<func::FuncOp>(mlir::hip::createDecomposePowPass());
+
   // Apply constant storage policy only after HIP shape inference has consumed
   // every inspectable dense carrier payload. This keeps compile-time shape
   // values visible through conversion and reification while still replacing
@@ -600,6 +604,11 @@ void mlir::hip::buildRocMlirPipeline(
 void mlir::hip::addRocMlirFusionPasses(
     OpPassManager &pm, const FuseRocMlirAnchorPassOptions &fuseOptions,
     llvm::StringRef reportPath) {
+  // hip.pow is not a fusable pointwise op (isFusablePointwise), so decompose
+  // constant exponents into hip.mul/hip.sqrt/hip.reciprocal first; the head's
+  // hip-fold-layer-norm has already read them, and the tail's GELU and
+  // batch-norm fusions accept the decomposed forms.
+  pm.addNestedPass<func::FuncOp>(mlir::hip::createDecomposePowPass());
   // Before the quantize preparation, which splits hip.matmul_nbits into the
   // chain the anchor fusion outlines: the merged op is split the same way.
   pm.addNestedPass<func::FuncOp>(createMergeSiblingMatmulsPass());

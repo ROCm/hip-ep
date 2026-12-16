@@ -3752,8 +3752,12 @@ def Hip_PowOp : Hip_DpsOp_AutoReify<"pow"> {
   let summary = "Element-wise power with a compile-time scalar exponent";
   let description = [{
     Computes Y = X ^ exponent element-wise. The exponent is a compile-time
-    scalar baked into the op. Integer exponents that decompose to Mul, and
-    the exponents 0.5, -0.5, and -1, are rewritten before this op is created.
+    scalar baked into the op. A front end may emit any finite exponent.
+    `hip-decompose-pow` rewrites the exponents of the shared rule (integers up
+    to 16 in magnitude, 0.5 and -0.5) into hip.mul, hip.sqrt and
+    hip.reciprocal, in the tail after the fusion passes and before the rocMLIR
+    fusion; a rank above 4 keeps hip.pow when a multiply would be needed. The
+    ONNX front end applies the same rule before lowering.
 
     A negative base with a non-integer exponent yields NaN.
 

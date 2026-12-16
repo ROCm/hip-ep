@@ -204,6 +204,7 @@ the selected perfConfig string are printed only with `--verbose`.
 | `ggml-symbolize-shapes` | module | `ggml` dialect: derive each extent as an expression of the declared symbols (or, with `ggml.infer_symbols`, learn which are one size). Built with `HIPDNN_EP_BUILD_GGML`. |
 | `convert-ggml-to-hip` | module | `ggml` dialect → HIP dialect (K-quant projections, Q8_1 activations, token-major GQA). Built with `HIPDNN_EP_BUILD_GGML`. |
 | `hip-fold-batchnorm` | func.func | Fold an inference `hip.batch_norm` with constant parameters into the filter and bias of the `hip.conv` producing it, directly or through a `hip.add` of two convs (the shift goes into one bias). Every intermediate result must have the batch norm as its only consumer. Reads inline and file-backed constants only; a batch norm over memory-address-backed weights is left in place. |
+| `hip-decompose-pow` | func.func | Rewrite a `hip.pow` with a constant exponent into ops that are exact for every input sign: an integer n with 1 <= abs(n) <= 16 becomes a chain of `hip.mul` (n >= 2), with a `hip.reciprocal` for negative n, 1 becomes the input, 0.5 becomes `hip.sqrt` and -0.5 becomes `hip.reciprocal` of a `hip.sqrt`. This is the rule the ONNX front end applies to `onnx.Pow` before lowering. Exponent 0, abs(n) > 16, other fractions, the memref form, a type-changing pow, an integer element type when a sqrt or reciprocal would be needed, and a rank above 4 when a `hip.mul` would be needed stay `hip.pow`. Runs in the tail after `hip-fusion-transform` and `hip-fold-batchnorm`, and first in the rocMLIR fusion. |
 | `hip-hoist-pointwise-over-upsample` | func.func | Rebuild a pointwise op on the inputs of the nearest upsamples that feed it and upsample its result once: `OP(Resize(a), Resize(b))` becomes `Resize(OP(a, b))`, and `OP(Resize(a), scalar)` becomes `Resize(OP(a, scalar))`. Every tensor operand must be a single element or the result of the same upsample (same op, attributes and other operands) of an input of one type, read by this op only. The upsample is any `ElementMoveOpInterface` op that moves elements and returns more elements than it reads, today a nearest-mode `hip.resize` to a larger tensor; linear resizes are not taken. Static shapes; an integer divide or modulo stays. Runs right after `hip-fold-batchnorm` in the shared head, before the fusion passes of either flow. |
 | `hip-fold-pointwise-conv-pair` | func.func | Merge two `hip.conv`s with nothing between them, one of them 1x1 with stride 1 and no padding, into one convolution with the geometry of the other: the 1x1 filter multiplies into the other filter at compile time and its bias is carried through. Ungrouped, undilated 2-D convolutions with readable constant filters; the first result read only by the second; a padded KxK after a 1x1 with a nonzero bias stays; merged only when the merged convolution does no more multiply-adds. Runs right after `hip-fold-batchnorm` in the shared head. |
 | `hip-fold-slice-stack-transpose` | func.func | Rewrite a `tensor.insert_slice` stack of unit-expanded chunks of one source (chunks tile one axis in order, single use, not a destination) as `expand_shape` of the source followed by a `hip.transpose`; a `hip.transpose` consumer then composes with it. Other stacks are left unchanged. |
@@ -241,7 +242,8 @@ Anchored on `func.func`, so the textual form needs `func.func(...)`. These run
 against HIP **tensor** IR (before bufferization) and are reached through
 `rocmlir-pipeline`. `hip-decompose-conv-transpose` also runs in the default
 ONNX-to-HIP tail; the others do not. The fusion design is in
-[docs/design/rocmlir-fusion.md](design/rocmlir-fusion.md).
+[docs/design/rocmlir-fusion.md](design/rocmlir-fusion.md). The fusion starts
+with `hip-decompose-pow`, because `hip.pow` is not a fusable pointwise op.
 
 | Name | Anchor | One-liner |
 |---|---|---|
@@ -361,6 +363,9 @@ ONNX → HIP  (buildOnnxToHipPipeline)
                                       read hip.constant payloads)
   func.func(hip-fold-batchnorm)      (folds the batch norms recovered above;
                                       must precede externalization)
+  func.func(hip-decompose-pow)       (after every hip.pow matcher: fold-layer-norm
+                                      in the head, GELU and batch-norm fusion
+                                      above)
   hip-externalize-constants
   canonicalize ; cse                 (first canonicalize of the tail; also
                                       rewrites a whole-input average hip.pool
