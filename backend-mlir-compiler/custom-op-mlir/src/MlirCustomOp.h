@@ -71,12 +71,15 @@ private:
   // Dynamic batch: the state this call runs. A specialization compiled for
   // the batch; else, when the ops keep samples apart, the nearest larger
   // bucket with `padded` set; else an exact specialization compiled now and
-  // kept (up to kMaxRuntimeSpecializations); else (batch 0, inputs that
-  // disagree, a failed or refused compile) the generic artifact, with a
-  // one-time warning per reason.
+  // kept (up to kMaxRuntimeSpecializations); else (inputs that disagree, a
+  // batch 0 whose outputs are not known, a failed or refused compile) the
+  // generic artifact, with a one-time warning per reason.
+  // `empty` is set when the batch is 0 and the empty outputs were already
+  // written (nothing to run).
   const customop::InferenceState &select_state(OrtKernelContext *context,
-                                               int64_t &batch,
-                                               int64_t &padded) const;
+                                               int64_t &batch, int64_t &padded,
+                                               bool &empty) const;
+  bool write_empty_outputs(OrtKernelContext *context) const;
   const customop::InferenceState *compile_batch(int64_t batch) const;
 
   // Inference state owns the artifact (clear ownership via unique_ptr). The
