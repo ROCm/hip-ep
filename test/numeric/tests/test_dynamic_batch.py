@@ -62,6 +62,7 @@ print("RESULT " + json.dumps(diffs), flush=True)
 """
 
 _COMPILED = re.compile(r"\[dynamic-batch\] compiled batch (\d+):")
+_THRESHOLD = re.compile(r"IRConverter external_data_threshold: (\d+)")
 
 
 def _qdq_conv(tail: list | None = None):
@@ -90,10 +91,13 @@ def _qdq_conv(tail: list | None = None):
     )
 
 
-def _run(request, model_runner, model, shapes, env, config=None, session_model=None):
+def _run(
+    request, model_runner, model, shapes, env, config=None, session_model=None, log=None
+):
     """Run `shapes` through one EP session of `model` (or of `session_model`,
     an EPContext model made from it) in a child process. Returns the max abs
-    difference from the CPU EP per run and the batches compiled."""
+    difference from the CPU EP per run and the batches compiled; the child's
+    stderr is appended to `log` when given."""
     dll = request.config.getoption("--ep-dll")
     if not dll:
         pytest.skip("--ep-dll not given")
@@ -119,6 +123,8 @@ def _run(request, model_runner, model, shapes, env, config=None, session_model=N
     lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("RESULT ")]
     assert proc.returncode == 0 and lines, proc.stdout[-2000:] + proc.stderr[-4000:]
     compiled = [int(b) for b in _COMPILED.findall(proc.stderr)]
+    if log is not None:
+        log.append(proc.stderr)
     return json.loads(lines[0][7:]), compiled
 
 
@@ -142,14 +148,39 @@ def test_buckets_pad_and_compile_above_max(request, model_runner):
 def test_max_dynamic_batch_power_of_two(request, model_runner):
     """max_dynamic_batch=3 compiles 1, 2 and 4; batch 3 pads to 4."""
     shapes = [[b, 8, 16, 16] for b in (3, 1, 2, 4)]
+    log: list[str] = []
     diffs, compiled = _run(
         request,
         model_runner,
         _qdq_conv(),
         shapes,
-        {"HIPDNN_EP_MAX_DYNAMIC_BATCH": "3"},
+        {"HIPDNN_EP_MAX_DYNAMIC_BATCH": "3", "MORPHIZEN_DEBUG_MORPHIZEN_EP": "2"},
+        log=log,
     )
     assert compiled == [1, 2, 4]
+    assert max(diffs) <= 0.05 + 1e-6, diffs
+    # The weights are copied into the IR (the run-time compiles read them).
+    assert _THRESHOLD.findall(log[0]) == [str(2**64 - 1)], log[0][-2000:]
+
+
+@pytest.mark.usefixtures("rocmlir_flow")
+@pytest.mark.parametrize("value", ["abc", "0", "-4", str(2**62)])
+def test_unusable_max_dynamic_batch_changes_nothing(request, model_runner, value):
+    """One parse rule for the weight copy and the compiles: a max_dynamic_batch
+    that is not an integer in [0, 65536] (or is 0) is ignored by both, so
+    nothing is compiled and the weights are not copied (it used to copy them
+    and compile nothing, and 2**62 doubled a counter to 0 forever)."""
+    log: list[str] = []
+    diffs, compiled = _run(
+        request,
+        model_runner,
+        _qdq_conv(),
+        [[3, 8, 16, 16]],
+        {"HIPDNN_EP_MAX_DYNAMIC_BATCH": value, "MORPHIZEN_DEBUG_MORPHIZEN_EP": "2"},
+        log=log,
+    )
+    assert compiled == []
+    assert _THRESHOLD.findall(log[0]) == ["127"], log[0][-2000:]
     assert max(diffs) <= 0.05 + 1e-6, diffs
 
 
@@ -189,15 +220,20 @@ def test_sequence_dim_is_not_specialized(request, model_runner):
         [helper.make_tensor_value_info("y", TensorProto.FLOAT, ["batch", "seq", 16])],
         [w],
     )
+    log: list[str] = []
     diffs, compiled = _run(
         request,
         model_runner,
         model,
         [[2, 5, 16], [3, 7, 16]],
-        {"HIPDNN_EP_MAX_DYNAMIC_BATCH": "4"},
+        {"HIPDNN_EP_MAX_DYNAMIC_BATCH": "4", "MORPHIZEN_DEBUG_MORPHIZEN_EP": "2"},
+        log=log,
     )
     assert compiled == []
     assert max(diffs) <= 1e-3, diffs
+    # A refused model must not get the weight copy (an LLM would inline GBs of
+    # weights): the converter keeps its default threshold.
+    assert _THRESHOLD.findall(log[0]) == ["127"], log[0][-2000:]
 
 
 @pytest.mark.usefixtures("rocmlir_flow")

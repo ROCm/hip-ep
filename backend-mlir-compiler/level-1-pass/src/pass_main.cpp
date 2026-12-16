@@ -16,7 +16,6 @@
 #include "morphizen/env_config.hpp"
 #include "morphizen/morphizen.hpp"
 #include <algorithm>
-#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -126,31 +125,21 @@ static std::string option_or_env(PassContext *ctx, const char *option,
 // artifact per batch bucket, each with every dynamic-batch input fixed to
 // that batch, and returns the metadata that lists them; empty metadata when
 // the options are unset or the model does not qualify, which leaves the
-// session exactly as without the options. Qualifies: rocMLIR on (the point
-// of a static compile is the rocMLIR kernels, which need static shapes) and
-// every input's only dynamic dim is dim 0, so a model with a sequence length
-// or other symbolic dims (an LLM) is never specialized.
+// session exactly as without the options. The options are read, and the model
+// qualified, by the same code as in the EP's GetCapability
+// (mlir_compiler_utils::readDynamicBatchRequest / dynamicBatchRefusal).
 static mlir_metadata::Metadata
 compile_batch_specializations(PassContext *ctx, const CompilationConfig &config,
                               Graph &graph, const std::string &mlir_bytecode,
                               morphizen::FileSystem *fs) {
   mlir_metadata::Metadata out;
-  const std::string list =
-      option_or_env(ctx, "compile_batches", "HIPDNN_EP_COMPILE_BATCHES");
-  const std::string max_text =
-      option_or_env(ctx, "max_dynamic_batch", "HIPDNN_EP_MAX_DYNAMIC_BATCH");
-  size_t max_batch = 0;
-  if (!max_text.empty()) {
-    const char *end = max_text.data() + max_text.size();
-    auto [ptr, ec] = std::from_chars(max_text.data(), end, max_batch);
-    if (ec != std::errc() || ptr != end) {
-      LOG(WARNING) << "max_dynamic_batch='" << max_text
-                   << "' is not a non-negative integer; ignored";
-      max_batch = 0;
-    }
-  }
-  const std::vector<size_t> buckets =
-      mlir_compiler_utils::compiledBatchSizes(max_batch, list);
+  const auto request = mlir_compiler_utils::readDynamicBatchRequest(
+      [&](const char *option, const char *env) {
+        return option_or_env(ctx, option, env);
+      });
+  for (const std::string &warning : request.warnings)
+    LOG(WARNING) << warning;
+  const std::vector<size_t> &buckets = request.buckets;
   if (buckets.empty())
     return out;
 
@@ -159,28 +148,24 @@ compile_batch_specializations(PassContext *ctx, const CompilationConfig &config,
                  << "; the model runs as compiled for its dynamic shapes";
     return mlir_metadata::Metadata();
   };
-  if (!config.rocMlir.enabled)
-    return skip("they need the rocMLIR path (provider option rocmlir or "
-                "HIPDNN_EP_ROCMLIR)");
-
+  std::vector<mlir_compiler_utils::InputShape> shapes;
   std::vector<std::pair<std::string, std::vector<int64_t>>> batch_inputs;
   for (const auto &input : GraphRef(graph).inputs()) {
+    mlir_compiler_utils::InputShape in;
+    in.name = input.name();
     auto shape = input.shape();
-    if (!shape || input.is_unknown_shape())
-      return skip("input '" + input.name() + "' has an unknown shape");
-    std::vector<int64_t> dims;
-    for (int64_t dim : *shape)
-      dims.push_back(normalizeDim(dim));
-    const bool batched = !dims.empty() && dims[0] < 0;
-    for (size_t i = 1; i < dims.size(); ++i)
-      if (dims[i] < 0)
-        return skip("input '" + input.name() + "' has dynamic dim " +
-                    std::to_string(i) + " besides the batch");
-    if (batched)
-      batch_inputs.emplace_back(input.name(), std::move(dims));
+    in.known = shape && !input.is_unknown_shape();
+    if (in.known)
+      for (int64_t dim : *shape)
+        in.dims.push_back(normalizeDim(dim));
+    if (in.known && !in.dims.empty() && in.dims[0] < 0)
+      batch_inputs.emplace_back(in.name, in.dims);
+    shapes.push_back(std::move(in));
   }
-  if (batch_inputs.empty())
-    return skip("no input has a dynamic dim 0");
+  const std::string refusal =
+      mlir_compiler_utils::dynamicBatchRefusal(config.rocMlir.enabled, shapes);
+  if (!refusal.empty())
+    return skip(refusal);
 
   auto source = ctx->open_file_for_write(kSourceBytecodeName);
   if (!source || source->fwrite(mlir_bytecode.data(), mlir_bytecode.size()) !=
