@@ -66,7 +66,9 @@ using RocMlirKernelCompileFn =
 
 // Runs once after every kernel went through `compileOne` and before any
 // binary is stamped. A `compileOne` may queue work and leave its entry empty;
-// this fills those entries in, e.g. from one model-wide compile pool.
+// this fills those entries in, e.g. from one model-wide compile pool. A kernel
+// whose deferred compile fails is left without a binary, and the embed treats
+// it as a kernel whose compile failed. False fails the whole module.
 using RocMlirFinishCompilesFn =
     llvm::function_ref<bool(llvm::StringMap<CompiledKernel> &)>;
 
@@ -83,11 +85,15 @@ struct RocMlirEmbedOptions {
   RocMlirKernelCompileFn compileOne = RocMlirKernelCompileFn();
   // Empty means every kernel is complete when `compileOne` returns.
   RocMlirFinishCompilesFn finishCompiles = RocMlirFinishCompilesFn();
-  // An elementwise kernel that rocMLIR fails to compile fails the module, as
-  // a conv or gemm does. A kernel that folds away still runs as its hip ops.
-  bool strictElementwise = false;
-  // Called for each elementwise kernel that runs as its hip ops, with the
-  // reason: "folded" or the stage that failed.
+  // A kernel that can run as its hip ops does so when rocMLIR fails to
+  // compile it: an elementwise kernel, and an attention kernel (its body
+  // holds a hip.multi_head_attention, which then runs on the HIP runtime as
+  // if it had never been outlined). With `strict`, such a failure fails the
+  // module, as that of a conv or gemm kernel always does. An elementwise
+  // kernel that folds away runs as its hip ops either way.
+  bool strict = false;
+  // Called for each kernel that runs as its hip ops, with the reason:
+  // "folded" or the stage that failed.
   llvm::function_ref<void(StringRef kernel, StringRef reason)> onHipPath =
       nullptr;
 };
@@ -158,7 +164,9 @@ OwningOpRef<ModuleOp> takeRocMlirKernelsAsTosaModule(ModuleOp module,
 OwningOpRef<ModuleOp> takeRocMlirKernelModule(ModuleOp kernelsModule,
                                               StringRef kernelName);
 
-// tosa -> rock over a module holding exactly one `rock.kernel` func.
+// tosa -> rock over a module holding exactly one `rock.kernel` func: the
+// attention op of convert-hip-to-tosa becomes rock.attention
+// (TosaAttentionToRock.h), then rocMLIR's high-level pipeline runs.
 // compileAndEmbedRocMlirKernels runs this before it hands a kernel to
 // `compileOne`, so a callback never has to.
 bool runRocMlirHighLevelPipeline(ModuleOp kernelModule);
@@ -176,11 +184,11 @@ bool isRocMlirElementwiseKernelModule(ModuleOp kernelModule);
 // tuning-space path.
 bool hasRocMlirComputation(ModuleOp kernelModule);
 
-// Compile an elementwise kernel with no perfConfig, or a conv or gemm with
-// the first perfConfig of the tuning search space that rocMLIR does not
-// reject as not applicable (for example a launch over the dispatch work-item
-// limit), without benchmarking. Each config that fails gets a warning on
-// stderr. Expects `kernelModule` to already be in rock form. Each config is
+// Compile an elementwise kernel with no perfConfig, or a conv, gemm or
+// attention with the first perfConfig of the tuning search space that rocMLIR
+// does not reject as not applicable (for example a launch over the dispatch
+// work-item limit), without benchmarking. Each config that fails gets a warning
+// on stderr. Expects `kernelModule` to already be in rock form. Each config is
 // tried on a copy, so a conv or gemm module is left unmodified; an
 // elementwise kernel compiles in place. This is what a caller gets when it
 // supplies no `compileOne`.

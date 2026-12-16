@@ -67,6 +67,13 @@ if(HIPDNN_EP_BUILD_GGML)
 else()
     set(HIPDNN_GGML_LIT_FEATURE "False")
 endif()
+# The step from TOSA to rock is a pass of hip-mlir-opt only in a build with
+# rocMLIR (ENABLE_ROCMLIRTRITON): the `hip_rocmlir` lit feature.
+if(ENABLE_ROCMLIRTRITON)
+    set(HIPDNN_ROCMLIR_LIT_FEATURE "True")
+else()
+    set(HIPDNN_ROCMLIR_LIT_FEATURE "False")
+endif()
 if(CMAKE_CONFIGURATION_TYPES)
     # Multi-config (MSVC): mark the mode as a Python format placeholder so
     # lit.site.cfg.py resolves it at runtime from --param build_mode=<cfg>.
