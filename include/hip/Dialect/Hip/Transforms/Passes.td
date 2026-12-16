@@ -335,7 +335,7 @@ def FuseRocMlirAnchorPass
     QLinearConv, a QLinearMatMul and a convolution of dequantizes become
     integer anchors only when their kernel outlines; a declined op keeps its
     HIP kernel. A module that no anchor takes and that saves a launch stays
-    whole and becomes a rock.elementwise kernel. After the outline, a
+    whole and becomes a rock.nongemm kernel. After the outline, a
     matmul or gemm kernel whose only result feeds the A operand of the next
     gemm merges into it when the gemm-elementwise-gemm shape gates pass.
     Only main_graph is changed. Run hip-rocmlir-prepare-quant and
@@ -479,6 +479,48 @@ def DecomposeConvTransposePass
     "mlir::arith::ArithDialect",
     "mlir::tensor::TensorDialect"
   ];
+}
+
+def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
+  let summary = "Run eligible fp16 3x3 convs as fused Winograd F(2x2, 3x3) kernels";
+  let description = [{
+    Rewrites a `hip.conv` into a `hip.winograd_conv` when it is fp16, NCHW,
+    rank 4 with static shapes, a 3x3 filter that is a model constant, stride
+    1, dilation 1, padding 1 on every side and group 1, and when the gate
+    (isProfitable) says the Winograd kernel is faster: a channel/spatial-size
+    heuristic without the band of large channel counts at small spatial
+    sizes, where the tuned rocMLIR conv wins. A conv that reads an upsample,
+    transpose, reshape or slice is left alone: a rocMLIR conv reads those as
+    views.
+
+    Only convs in the function's entry block are rewritten: the kernel reads
+    a few bytes around its input, which must therefore be pooled
+    (`hip-winograd-guard-inputs`), and `hip-pool-allocs` only pools the
+    entry block.
+
+    A `hip.leaky_relu`, or a `hip.max` with a zero constant (ReLU), that is the
+    only user of the conv result moves into the op as its `activation`.
+    With `fuse-residual`, so does the chain
+    `[act] -> [hip.mul by a splat constant] -> hip.add(r) -> [act]` when the
+    conv has a bias and its shape is in the residual instances' class
+    (`WinogradConvOp::isResidualClass`: even H and W, K a multiple of 8) and
+    `r` has the result's type: `r` becomes
+    the op's `residual`, the constant its `post_scale` and the last activation
+    its `post_activation`. Every value in the chain must have one reader.
+    A conv whose every reader is a `tensor.extract_slice` (a merged sibling
+    group) stays on rocMLIR.
+
+    The op leaves this pass without a configuration (`waves` 0): the
+    compiler later picks the compiled instance by the shape rule
+    (pickWinogradInstance). The pass runs first in the rocMLIR fusion passes
+    when Winograd is on.
+  }];
+  let options = [
+    Option<"fuseResidual", "fuse-residual", "bool", /*default=*/"true",
+           "Take a residual add (with an optional scale before it and an "
+           "activation after it) into the op">
+  ];
+  let dependentDialects = ["mlir::hip::HipDialect"];
 }
 
 def FoldBatchNormPass
@@ -632,6 +674,49 @@ def PromoteStridedHipOperandsPass
 
     This placement ensures the new transient allocations are routed through
     the HIP memory pool instead of producing extra hipMalloc calls.
+  }];
+  let dependentDialects = [
+    "mlir::memref::MemRefDialect"
+  ];
+}
+
+def WinogradGuardInputsPass
+    : Pass<"hip-winograd-guard-inputs", "mlir::func::FuncOp"> {
+  let summary = "Copy hip.winograd_conv inputs that no memory pool backs into "
+                "a pooled buffer";
+  let description = [{
+    The Winograd kernel reads up to `input_guard_bytes` before and after its
+    input (its buffer descriptor is widened so the edge tiles' vector loads
+    stay in range). The runtime allocates every memory pool with slack at
+    both ends, so any pooled buffer can be read that far out; memory the
+    compiler does not own (func arguments such as graph inputs and loop-body
+    arguments, `hip.alloc_output` graph outputs, globals, host scratch) may
+    not be.
+
+    For each `hip.winograd_conv` with `input_guard_bytes > 0`, the pass
+    follows the input through view-like ops to the buffer that owns it. If
+    that is not a `memref.alloc` in the function's entry block (or a
+    `hip.get_pool`), it inserts before the op:
+
+    ```mlir
+    %tmp = memref.alloc() : memref<...identity...>
+    memref.copy %x, %tmp
+    // hip.winograd_conv now reads %tmp
+    memref.dealloc %tmp
+    ```
+
+    Convs that read the same input value share one copy (made before the
+    first, freed after the last) unless an op between them may write that
+    buffer, in which case the later conv gets its own copy.
+
+    A guarded conv outside the entry block is an error (hip-pool-allocs only
+    pools the entry block); the pass checks all convs before rewriting any.
+    Ops with `input_guard_bytes = 0` are untouched.
+
+    Pipeline position: after `hip-promote-strided-operands` and before the
+    pool-allocs shape preconditions and `hip-pool-allocs`, so the copies are
+    pooled. The HIP-to-LLVM lowering rejects a guarded input that is not a
+    view of `hip.get_pool`.
   }];
   let dependentDialects = [
     "mlir::memref::MemRefDialect"
@@ -1173,6 +1258,12 @@ def ResolveExternConstantsPass
     via morphizen::FileSystem, uploading constants to GPU memory, and
     returning GPU pointers via hipdnn_ep_constant_get(state, index).
 
+    A `disk_resident` global becomes a hip.get_constant carrying
+    `hip.disk_resident`; its uses must be hip.gather / hip.gather_block_quantized
+    data or hip.qmoe expert operands. Each hip.qmoe whose fc1 weights are
+    disk-resident gets `hip.expert_offload_node = array<i64: node, num_nodes>`,
+    numbered in module walk order.
+
     This pass should run after all buffer optimizations (hip-pool-allocs,
     hip-lower-allocs) and before --convert-hip-to-llvm.
   }];
@@ -1208,6 +1299,13 @@ def ExternalizeConstantsPass
     `hip.external_data`, takes no range in the GPU constants layout, and is
     recorded with source kind `DiskFile`.
 
+    With `skip-constant-data`, the same applies to the fc1 / fc2 weights,
+    scales, and bias of a `hip.qmoe` that has no zero points, when each of
+    them is a file-backed carrier used only by that `hip.qmoe` as expert data.
+    A `hip.qmoe` gets all of them disk-resident or none. `qmoe-expert-offload`
+    set to false keeps every `hip.qmoe` expert table in the GPU constants
+    layout.
+
     This pass preserves full-sidecar, streaming, and hybrid skip-data behavior.
     It must run after all constant producers and shape inference, and before
     canonicalization and bufferization.
@@ -1222,7 +1320,11 @@ def ExternalizeConstantsPass
     Option<"skipConstantData", "skip-constant-data", "bool",
            /*default=*/"false",
            "Use existing streaming/hybrid source metadata instead of writing "
-           "all constant bytes to constants.bin">
+           "all constant bytes to constants.bin">,
+    Option<"qmoeExpertOffload", "qmoe-expert-offload", "bool",
+           /*default=*/"true",
+           "With skip-constant-data, serve eligible hip.qmoe expert tables "
+           "from disk through the runtime expert cache">
   ];
   let dependentDialects = [
     "mlir::hip::HipDialect",

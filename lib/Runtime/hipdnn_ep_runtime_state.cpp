@@ -3,6 +3,7 @@
  * Licensed under the MIT License.
  */
 #include "debug_log.h"
+#include "hip/artifact_abi.h"
 #include "hip/init_config_abi.h"
 #include "hip/timing.h"
 #include "hip_cleanup.h"
@@ -227,6 +228,40 @@ hipError_t hipdnn_ep_state_device_free(RuntimeState *state, void *ptr) {
     fprintf(stderr, "[ARENA] free of %p: not a live arena block\n", ptr);
   return err;
 }
+
+namespace {
+// Readable slack before and after every memory-pool allocation. The Winograd
+// conv kernel (hip/winograd, HIP_WINOGRAD_INPUT_GUARD_BYTES) widens
+// its input buffer descriptor by hipdnn::abi::kWinogradInputGuardBytes (16)
+// on each side, and its edge vector loads read up to 2 bytes before and 4
+// bytes after the input tensor. The compiler only gives it pooled inputs
+// (hip-winograd-guard-inputs), so the slack keeps those loads inside
+// allocated memory even for a buffer at either end of a pool. Inside the pool
+// such a load reads a neighbouring buffer, which is harmless: the kernel masks
+// the out-of-bounds columns. 256 bytes keeps the pool base 256-byte aligned.
+constexpr size_t kPoolGuard = 256;
+static_assert(kPoolGuard >=
+                  static_cast<size_t>(hipdnn::abi::kWinogradInputGuardBytes),
+              "pool slack must cover the Winograd kernel's input guard bytes");
+
+// Allocates a pool of `size` usable bytes and returns its base, kPoolGuard
+// bytes past the start of the device allocation.
+hipError_t pool_alloc(RuntimeState *state, void **base, size_t size) {
+  void *raw = nullptr;
+  const hipError_t err =
+      hipdnn_ep_state_device_alloc(state, &raw, size + 2 * kPoolGuard);
+  *base = err == hipSuccess ? static_cast<char *>(raw) + kPoolGuard : nullptr;
+  return err;
+}
+
+// Frees a pool base returned by pool_alloc.
+hipError_t pool_free(RuntimeState *state, void *base) {
+  if (!base)
+    return hipSuccess;
+  return hipdnn_ep_state_device_free(state,
+                                     static_cast<char *>(base) - kPoolGuard);
+}
+} // namespace
 
 namespace {
 void unmap_file(void *view, size_t size) {
@@ -553,6 +588,9 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->output_allocator.self = nullptr;
   state->output_allocator.allocate = nullptr;
   state->transient_arena = nullptr;
+  state->qmoe_expert_cache = nullptr;
+  state->qmoe_expert_cache_destroy = nullptr;
+  state->qmoe_expert_cache_failed = false;
   state->qmoe_scratch = nullptr;
   state->qmoe_scratch_size = 0;
   state->qmoe_host_scratch = nullptr;
@@ -1036,9 +1074,22 @@ static int per_entry_load_constants(RuntimeState *state,
         fref_cache_release(&fcache);
         return 1;
       }
+      const size_t path_len = std::strlen(path);
+      char *path_copy = static_cast<char *>(malloc(path_len + 1));
+      if (!path_copy) {
+        unmap_file(view, view_size);
+        free(staging);
+        fref_cache_release(&fcache);
+        return 1;
+      }
+      memcpy(path_copy, path, path_len + 1);
       state->disk_constants[i] = {static_cast<const uint8_t *>(view) +
                                       file_offset,
-                                  view, view_size, c->size()};
+                                  view,
+                                  view_size,
+                                  c->size(),
+                                  path_copy,
+                                  file_offset};
       disk_resident_bytes += sz;
       continue;
     }
@@ -1276,7 +1327,7 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
   if (state->pool_base) {
     for (int i = 0; i < state->num_pool_domains; ++i) {
       if (state->pool_base[i]) {
-        HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->pool_base[i]));
+        HIP_CLEANUP(pool_free(state, state->pool_base[i]));
       }
     }
     free(state->pool_base);
@@ -1290,8 +1341,7 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
   if (state->scan_pool_base) {
     for (int i = 0; i < state->num_scan_pool_domains; ++i) {
       if (state->scan_pool_base[i]) {
-        HIP_CLEANUP(
-            hipdnn_ep_state_device_free(state, state->scan_pool_base[i]));
+        HIP_CLEANUP(pool_free(state, state->scan_pool_base[i]));
       }
     }
     free(state->scan_pool_base);
@@ -1307,6 +1357,9 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
     free(state->buffer_offsets);
   }
 
+  if (state->qmoe_expert_cache_destroy) {
+    state->qmoe_expert_cache_destroy(state);
+  }
   destroy_transient_arena(state);
 
   // Free the single constants blob and the pointer array.
@@ -1321,6 +1374,7 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
         unmap_file(state->disk_constants[i].view,
                    state->disk_constants[i].view_size);
       }
+      free(state->disk_constants[i].path);
     }
     free(state->disk_constants);
   }
@@ -1712,8 +1766,7 @@ int hipdnn_ep_pool_init(RuntimeState *state, size_t pool_size,
   // time. Multi-domain functions leave domains 1..N empty here; those are grown
   // on first hip.get_pool call (lazy init).
   if (pool_size > 0) {
-    if (hipdnn_ep_state_device_alloc(state, &state->pool_base[0], pool_size) !=
-        hipSuccess) {
+    if (pool_alloc(state, &state->pool_base[0], pool_size) != hipSuccess) {
       fprintf(stderr, "Failed to allocate memory pool of size %zu bytes\n",
               pool_size);
       return 2; // Pool allocation failed
@@ -1732,7 +1785,7 @@ int hipdnn_ep_pool_init(RuntimeState *state, size_t pool_size,
     if (!state->buffer_offsets) {
       fprintf(stderr, "Failed to allocate buffer offsets array\n");
       if (state->pool_base[0]) {
-        HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->pool_base[0]));
+        HIP_CLEANUP(pool_free(state, state->pool_base[0]));
         state->pool_base[0] = nullptr;
       }
       return 1; // Allocation failed
@@ -1816,12 +1869,10 @@ void *hipdnn_ep_get_pool_base(RuntimeState *state, int domain_id,
           "hipdnn_ep_get_pool_base: growing pool[%d] %zu -> %zu bytes "
           "(rare; first time this large input shape was seen)\n",
           domain_id, state->pool_size[domain_id], needed_size);
-      HIP_CLEANUP(
-          hipdnn_ep_state_device_free(state, state->pool_base[domain_id]));
+      HIP_CLEANUP(pool_free(state, state->pool_base[domain_id]));
     }
     void *new_base = nullptr;
-    if (hipdnn_ep_state_device_alloc(state, &new_base, needed_size) !=
-        hipSuccess) {
+    if (pool_alloc(state, &new_base, needed_size) != hipSuccess) {
       fprintf(stderr,
               "hipdnn_ep_get_pool_base: hipMalloc failed for pool[%d] grow "
               "(%zu -> %zu bytes)\n",
@@ -2138,10 +2189,9 @@ int hipdnn_ep_state_ensure_qmoe_amd_host_scratch(RuntimeState *state,
   return 0;
 }
 
-// Convolution workspace pool. Same grow-on-demand policy as qmoe_scratch
-// above. Currently unused: both convolution directions run on in-tree kernels
-// that need no workspace. Single-buffer reuse is safe because the stream is
-// serialised.
+// Convolution workspace pool: the split-K partial sums of hip_conv (see
+// real/conv.cpp). Same grow-on-demand policy as qmoe_scratch above.
+// Single-buffer reuse is safe because the stream is serialised.
 void *hipdnn_ep_state_get_conv_scratch(RuntimeState *state) {
   return state ? state->conv_scratch : nullptr;
 }

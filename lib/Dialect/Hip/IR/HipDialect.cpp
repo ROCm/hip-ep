@@ -4,6 +4,8 @@
  */
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/IR/QMoEUtils.h"
+#include "hip/qmoe_abi.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/TypeSwitch.h"
@@ -818,6 +820,62 @@ static bool isContiguousAtBase(MemRefType type) {
   return true;
 }
 
+LogicalResult WinogradConvOp::verify() {
+  auto shaped = [](Value v) { return cast<ShapedType>(v.getType()); };
+  ShapedType input = shaped(getInput()), weights = shaped(getWeights()),
+             output = shaped(getOutput());
+  if (!input.hasStaticShape() || !weights.hasStaticShape() ||
+      !output.hasStaticShape())
+    return emitOpError("requires static shapes");
+  if (input.getRank() != 4 || weights.getRank() != 4 || output.getRank() != 4)
+    return emitOpError("requires rank-4 input, weights and output");
+  if (!input.getElementType().isF16() || !weights.getElementType().isF16() ||
+      !output.getElementType().isF16())
+    return emitOpError("requires f16 input, weights and output");
+  ArrayRef<int64_t> x = input.getShape(), w = weights.getShape(),
+                    y = output.getShape();
+  if (w[2] != 3 || w[3] != 3)
+    return emitOpError("requires a 3x3 filter");
+  if (w[1] != x[1] || y[0] != x[0] || y[1] != w[0] || y[2] != x[2] ||
+      y[3] != x[3])
+    return emitOpError("requires output [N, K, H, W] for input [N, C, H, W] "
+                       "and weights [K, C, 3, 3]");
+  if (Value bias = getBias()) {
+    ShapedType b = shaped(bias);
+    if (!b.hasStaticShape() || b.getRank() != 1 || b.getDimSize(0) != w[0] ||
+        !b.getElementType().isF16())
+      return emitOpError("requires an f16 bias of shape [K]");
+  }
+  StringRef act = getActivation();
+  if (act != "none" && act != "relu" && act != "leaky_relu")
+    return emitOpError("activation must be none, relu or leaky_relu");
+  StringRef postAct = getPostActivation();
+  if (postAct != "none" && postAct != "relu" && postAct != "leaky_relu")
+    return emitOpError("post_activation must be none, relu or leaky_relu");
+  // The kernel computes both activations as max(s, s * alpha), a LeakyRelu
+  // only for alpha <= 1.
+  if ((act == "leaky_relu" && !(getAlpha().convertToDouble() <= 1.0)) ||
+      (postAct == "leaky_relu" && !(getPostAlpha().convertToDouble() <= 1.0)))
+    return emitOpError("requires a LeakyRelu slope of at most 1");
+  Value residual = getResidual();
+  if (!residual) {
+    if (postAct != "none" || getPostScale().convertToDouble() != 1.0)
+      return emitOpError("post_scale and post_activation need a residual");
+    return success();
+  }
+  // The residual instances are shape-class kernels.
+  ShapedType r = shaped(residual);
+  if (!r.hasStaticShape() || r.getShape() != output.getShape() ||
+      !r.getElementType().isF16())
+    return emitOpError("requires an f16 residual of the output's shape");
+  if (!getBias())
+    return emitOpError("requires a bias with a residual");
+  if (!isResidualClass(true, x[2], x[3], w[0]))
+    return emitOpError("requires even H and W and K % 8 == 0 with a "
+                       "residual");
+  return success();
+}
+
 LogicalResult RocMlirOp::verify() {
   if (getOutputs().empty())
     return emitOpError("requires at least one outs operand");
@@ -927,6 +985,20 @@ MutableOperandRange ConvTransposeOp::getDpsInitsMutable() {
 }
 
 void ConvTransposeOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+//===----------------------------------------------------------------------===//
+// WinogradConvOp: ins(input, weights, bias, residual), outs(output)
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange WinogradConvOp::getDpsInitsMutable() {
+  return getOutputMutable();
+}
+
+void WinogradConvOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {
   emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
@@ -3576,6 +3648,65 @@ LogicalResult MatMulNBitsHcPreMixOp::verify() {
   return success();
 }
 
+LogicalResult mlir::hip::verifyMatMulNBitsRowLayout(MatMulNBitsOp op) {
+  auto b = dyn_cast<ShapedType>(op.getB().getType());
+  int64_t k = op.getK(), block = op.getBlockSize(), bits = op.getBits();
+  if (!b || !b.hasStaticShape() || b.getRank() < 1 || b.getDimSize(0) <= 0 ||
+      k <= 0 || block <= 0 ||
+      (bits != 2 && bits != 3 && bits != 4 && bits != 8))
+    return failure();
+  int64_t rows = b.getDimSize(0);
+  int64_t groups = k / block + (k % block != 0);
+  auto hasWidth = [&](Value value, int64_t width) {
+    if (!value)
+      return true;
+    auto type = dyn_cast<ShapedType>(value.getType());
+    return type && type.hasStaticShape() &&
+           type.getNumElements() / rows == width &&
+           type.getNumElements() % rows == 0;
+  };
+  if (!b.getElementType().isInteger(8) ||
+      !hasWidth(op.getB(), groups * ((block * bits + 7) / 8)) ||
+      !hasWidth(op.getScales(), groups) ||
+      !hasWidth(op.getZeroPoints(),
+                op.getZpElemSize() == 1 ? (groups * bits + 7) / 8 : groups) ||
+      !hasWidth(op.getBias(), 1))
+    return failure();
+  return success();
+}
+
+// The lowering offsets each weight pointer by row_offset whole rows. B's first
+// axis is the row count; scales and zero_points may be flattened
+// ([rows * blocks]), so their row size is their element count over B's rows.
+LogicalResult MatMulNBitsOp::verify() {
+  auto rowOffset = static_cast<int64_t>(getRowOffset());
+  if (rowOffset < 0)
+    return emitOpError("row_offset must be non-negative");
+  if (rowOffset == 0)
+    return success();
+  if (getGIdx())
+    return emitOpError("row_offset is not supported with g_idx");
+  auto bType = dyn_cast<ShapedType>(getB().getType());
+  const int64_t n = static_cast<int64_t>(getN());
+  if (!bType || !bType.hasStaticShape() || bType.getRank() < 1 || n <= 0 ||
+      rowOffset > bType.getDimSize(0) || n > bType.getDimSize(0) - rowOffset)
+    return emitOpError(
+        "row_offset needs a static B with at least row_offset + N rows");
+  int64_t rows = bType.getDimSize(0);
+  for (Value weight : {getScales(), getZeroPoints(), getBias()}) {
+    if (!weight)
+      continue;
+    auto type = dyn_cast<ShapedType>(weight.getType());
+    if (!type || !type.hasStaticShape() || type.getNumElements() % rows != 0)
+      return emitOpError("row_offset needs static scales, zero_points and "
+                         "bias holding a whole number of elements per B row");
+  }
+  if (failed(verifyMatMulNBitsRowLayout(*this)))
+    return emitOpError(
+        "row_offset operand widths must match K, block_size and bits");
+  return success();
+}
+
 MutableOperandRange UnpackInt4Op::getDpsInitsMutable() {
   return getOutputMutable();
 }
@@ -3771,14 +3902,30 @@ LogicalResult MatMulNBitsGroupOp::verify() {
 MutableOperandRange QMoEOp::getDpsInitsMutable() { return getOutputMutable(); }
 
 LogicalResult QMoEOp::verify() {
+  if (!hip_ep::findQMoEActivation(getActivationType(), getSwigluFusion()))
+    return emitOpError(
+               "unsupported activation_type/swiglu_fusion combination: ")
+           << getActivationType() << "/" << getSwigluFusion();
+
   StringRef routing = getRoutingType();
+  auto verifyLayout = [&]() -> LogicalResult {
+    StringRef error = checkQMoEOperandLayout(
+        getFc1ExpertsWeights(), getSwigluFusion(),
+        {getInput(), getOutput(), getFc1Scales(), getFc2Scales(),
+         getFc1ExpertsBias(), getFc2ExpertsBias(),
+         routing == "softmax" ? getRouterProbs() : Value{},
+         getRouterWeights()});
+    if (!error.empty())
+      return emitOpError(error);
+    return success();
+  };
   const float normEps = getRoutingNormEps().convertToFloat();
   if (routing == "softmax") {
     if (getCorrectionBias())
       return emitOpError("correction_bias requires routing_type sigmoid_bias");
     if (normEps != 0.0f)
       return emitOpError("routing_norm_eps requires routing_type sigmoid_bias");
-    return success();
+    return verifyLayout();
   }
   if (routing != "sigmoid_bias")
     return emitOpError("routing_type must be softmax or sigmoid_bias, got ")
@@ -3806,13 +3953,22 @@ LogicalResult QMoEOp::verify() {
       return emitOpError("correction_bias length ")
              << biasLen << " does not match " << experts << " experts";
   }
-  return success();
+  return verifyLayout();
 }
 
 void QMoEOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {
   emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+bool QMoEOp::isExpertOperand(OpOperand &operand) {
+  auto in = [&](MutableOperandRange range) {
+    return llvm::any_of(range, [&](OpOperand &o) { return &o == &operand; });
+  };
+  return in(getFc1ExpertsWeightsMutable()) || in(getFc1ScalesMutable()) ||
+         in(getFc1ExpertsBiasMutable()) || in(getFc2ExpertsWeightsMutable()) ||
+         in(getFc2ScalesMutable()) || in(getFc2ExpertsBiasMutable());
 }
 
 //===----------------------------------------------------------------------===//
