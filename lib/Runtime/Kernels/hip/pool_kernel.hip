@@ -490,6 +490,95 @@ static bool trySmallPool(hipStream_t stream, const void* input, void* output,
   }
 }
 
+// Stride-1 2-D max pool with a window of kSeparableMinWindow+ taps, as a row
+// max then a column max: k0 + k1 compares per output instead of k0 * k1. The
+// YOLO SPP block pools one plane with 5x5, 9x9 and 13x13 windows (stride 1,
+// pad k / 2), where the direct kernels took 0.2-0.5 ms per pool on gfx1151
+// against ~10 us this way. One block owns one (n, c) plane and keeps it and
+// its row maxima in LDS, so the plane must fit kSeparableMaxLds. Same
+// semantics as pool_kernel's max: pad taps are skipped, the max starts at
+// -FLT_MAX and takes `v > best`, so NaN never wins; integer codes compare
+// exactly in float.
+constexpr int64_t kSeparableMinWindow = 25;
+constexpr int64_t kSeparableMaxLds = 48 * 1024;
+constexpr int kSeparableBlock = 256;
+
+template <typename T>
+__global__ void __launch_bounds__(kSeparableBlock)
+pool_max_separable_kernel(const T* __restrict__ input, T* __restrict__ output,
+                          int in0, int in1, int out0, int out1, int k0, int k1,
+                          int p0, int p1) {
+  extern __shared__ float sep_lds[];
+  float* plane = sep_lds;              // [in0, in1]
+  float* rows = sep_lds + in0 * in1;   // [in0, out1]: max along axis 1
+  const T* src = input + static_cast<int64_t>(blockIdx.x) * in0 * in1;
+  T* dst = output + static_cast<int64_t>(blockIdx.x) * out0 * out1;
+
+  for (int i = threadIdx.x; i < in0 * in1; i += blockDim.x)
+    plane[i] = to_float<T>(src[i]);
+  __syncthreads();
+  for (int i = threadIdx.x; i < in0 * out1; i += blockDim.x) {
+    int y = i / out1;
+    int x = i - y * out1;
+    float best = -FLT_MAX;
+    for (int t = 0; t < k1; ++t) {
+      int ix = x - p1 + t;
+      if (ix >= 0 && ix < in1) {
+        float v = plane[y * in1 + ix];
+        if (v > best) best = v;
+      }
+    }
+    rows[i] = best;
+  }
+  __syncthreads();
+  for (int i = threadIdx.x; i < out0 * out1; i += blockDim.x) {
+    int y = i / out1;
+    int x = i - y * out1;
+    float best = -FLT_MAX;
+    for (int t = 0; t < k0; ++t) {
+      int iy = y - p0 + t;
+      if (iy >= 0 && iy < in0) {
+        float v = rows[iy * out1 + x];
+        if (v > best) best = v;
+      }
+    }
+    dst[i] = from_float<T>(best);
+  }
+}
+
+template <typename T>
+static bool trySeparableMaxPool(hipStream_t stream, const void* input,
+                                void* output, void* indices, int mode,
+                                int64_t N, int64_t C, int64_t in0, int64_t in1,
+                                int64_t in2, int64_t out0, int64_t out1,
+                                int64_t out2, int64_t k0, int64_t k1,
+                                int64_t k2, int64_t s0, int64_t s1, int64_t p0,
+                                int64_t p1, int64_t p2, int64_t d0, int64_t d1,
+                                hipError_t* err) {
+  if (indices || mode != kPoolMax) return false;
+  if (in2 != 1 || out2 != 1 || k2 != 1 || p2 != 0) return false;
+  if (s0 != 1 || s1 != 1 || d0 != 1 || d1 != 1) return false;
+  if (k0 * k1 < kSeparableMinWindow || k0 < 1 || k1 < 1) return false;
+  if (p0 < 0 || p1 < 0 || in0 <= 0 || in1 <= 0 || out0 <= 0 || out1 <= 0)
+    return false;
+  int64_t lds = (in0 * in1 + in0 * out1) * static_cast<int64_t>(sizeof(float));
+  int64_t planes = N * C;
+  if (lds > kSeparableMaxLds || planes <= 0 || planes > INT32_MAX ||
+      out0 * out1 > INT32_MAX)
+    return false;
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(pool_max_separable_kernel<T>,
+                     dim3(static_cast<unsigned>(planes)), dim3(kSeparableBlock),
+                     static_cast<size_t>(lds), stream,
+                     static_cast<const T*>(input), static_cast<T*>(output),
+                     static_cast<int>(in0), static_cast<int>(in1),
+                     static_cast<int>(out0), static_cast<int>(out1),
+                     static_cast<int>(k0), static_cast<int>(k1),
+                     static_cast<int>(p0), static_cast<int>(p1));
+  *err = hipGetLastError();
+  return true;
+}
+
 template <typename T>
 static int launch(hipStream_t stream, const void* input, void* output,
                   void* indices, int mode, int count_include_pad, int p,
@@ -506,6 +595,17 @@ static int launch(hipStream_t stream, const void* input, void* output,
   int block = 256;
 
   hipError_t small_err = hipSuccess;
+  if constexpr (sizeof(T) <= 4) {
+    if (trySeparableMaxPool<T>(stream, input, output, indices, mode, N, C,
+                               in0, in1, in2, out0, out1, out2, k0, k1, k2,
+                               s0, s1, p0, p1, p2, d0, d1, &small_err)) {
+      if (small_err != hipSuccess)
+        fprintf(stderr,
+                "[custom_kernels] hip_pool separable launch failed: %s\n",
+                hipGetErrorString(small_err));
+      return static_cast<int>(small_err);
+    }
+  }
   if (trySmallPool<T>(stream, input, output, indices, mode, count_include_pad,
                       N, C, in0, in1, in2, out0, out1, out2, k0, k1, k2, s0,
                       s1, p0, p1, p2, d0, d1, &small_err)) {
@@ -682,6 +782,14 @@ static int launch_max_int(hipStream_t stream, const void* input, void* output,
   // 2x2 and 3x3 windows without indices take the small-window kernels of the
   // float types, which give the same codes: the comparison is exact in float.
   hipError_t small_err = hipSuccess;
+  if (trySeparableMaxPool<T>(stream, input, output, indices, kPoolMax, N, C,
+                             in0, in1, in2, out0, out1, out2, k0, k1, k2, s0,
+                             s1, p0, p1, p2, d0, d1, &small_err)) {
+    if (small_err != hipSuccess)
+      fprintf(stderr, "[custom_kernels] hip_pool separable launch failed: %s\n",
+              hipGetErrorString(small_err));
+    return static_cast<int>(small_err);
+  }
   if (trySmallPool<T>(stream, input, output, indices, kPoolMax,
                       /*count_include_pad=*/0, N, C, in0, in1, in2, out0, out1,
                       out2, k0, k1, k2, s0, s1, p0, p1, p2, d0, d1,
