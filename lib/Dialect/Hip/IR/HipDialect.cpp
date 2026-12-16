@@ -4,6 +4,8 @@
  */
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/IR/QMoEUtils.h"
+#include "hip/qmoe_abi.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/TypeSwitch.h"
@@ -3576,6 +3578,65 @@ LogicalResult MatMulNBitsHcPreMixOp::verify() {
   return success();
 }
 
+LogicalResult mlir::hip::verifyMatMulNBitsRowLayout(MatMulNBitsOp op) {
+  auto b = dyn_cast<ShapedType>(op.getB().getType());
+  int64_t k = op.getK(), block = op.getBlockSize(), bits = op.getBits();
+  if (!b || !b.hasStaticShape() || b.getRank() < 1 || b.getDimSize(0) <= 0 ||
+      k <= 0 || block <= 0 ||
+      (bits != 2 && bits != 3 && bits != 4 && bits != 8))
+    return failure();
+  int64_t rows = b.getDimSize(0);
+  int64_t groups = k / block + (k % block != 0);
+  auto hasWidth = [&](Value value, int64_t width) {
+    if (!value)
+      return true;
+    auto type = dyn_cast<ShapedType>(value.getType());
+    return type && type.hasStaticShape() &&
+           type.getNumElements() / rows == width &&
+           type.getNumElements() % rows == 0;
+  };
+  if (!b.getElementType().isInteger(8) ||
+      !hasWidth(op.getB(), groups * ((block * bits + 7) / 8)) ||
+      !hasWidth(op.getScales(), groups) ||
+      !hasWidth(op.getZeroPoints(),
+                op.getZpElemSize() == 1 ? (groups * bits + 7) / 8 : groups) ||
+      !hasWidth(op.getBias(), 1))
+    return failure();
+  return success();
+}
+
+// The lowering offsets each weight pointer by row_offset whole rows. B's first
+// axis is the row count; scales and zero_points may be flattened
+// ([rows * blocks]), so their row size is their element count over B's rows.
+LogicalResult MatMulNBitsOp::verify() {
+  auto rowOffset = static_cast<int64_t>(getRowOffset());
+  if (rowOffset < 0)
+    return emitOpError("row_offset must be non-negative");
+  if (rowOffset == 0)
+    return success();
+  if (getGIdx())
+    return emitOpError("row_offset is not supported with g_idx");
+  auto bType = dyn_cast<ShapedType>(getB().getType());
+  const int64_t n = static_cast<int64_t>(getN());
+  if (!bType || !bType.hasStaticShape() || bType.getRank() < 1 || n <= 0 ||
+      rowOffset > bType.getDimSize(0) || n > bType.getDimSize(0) - rowOffset)
+    return emitOpError(
+        "row_offset needs a static B with at least row_offset + N rows");
+  int64_t rows = bType.getDimSize(0);
+  for (Value weight : {getScales(), getZeroPoints(), getBias()}) {
+    if (!weight)
+      continue;
+    auto type = dyn_cast<ShapedType>(weight.getType());
+    if (!type || !type.hasStaticShape() || type.getNumElements() % rows != 0)
+      return emitOpError("row_offset needs static scales, zero_points and "
+                         "bias holding a whole number of elements per B row");
+  }
+  if (failed(verifyMatMulNBitsRowLayout(*this)))
+    return emitOpError(
+        "row_offset operand widths must match K, block_size and bits");
+  return success();
+}
+
 MutableOperandRange UnpackInt4Op::getDpsInitsMutable() {
   return getOutputMutable();
 }
@@ -3771,14 +3832,30 @@ LogicalResult MatMulNBitsGroupOp::verify() {
 MutableOperandRange QMoEOp::getDpsInitsMutable() { return getOutputMutable(); }
 
 LogicalResult QMoEOp::verify() {
+  if (!hip_ep::findQMoEActivation(getActivationType(), getSwigluFusion()))
+    return emitOpError(
+               "unsupported activation_type/swiglu_fusion combination: ")
+           << getActivationType() << "/" << getSwigluFusion();
+
   StringRef routing = getRoutingType();
+  auto verifyLayout = [&]() -> LogicalResult {
+    StringRef error = checkQMoEOperandLayout(
+        getFc1ExpertsWeights(), getSwigluFusion(),
+        {getInput(), getOutput(), getFc1Scales(), getFc2Scales(),
+         getFc1ExpertsBias(), getFc2ExpertsBias(),
+         routing == "softmax" ? getRouterProbs() : Value{},
+         getRouterWeights()});
+    if (!error.empty())
+      return emitOpError(error);
+    return success();
+  };
   const float normEps = getRoutingNormEps().convertToFloat();
   if (routing == "softmax") {
     if (getCorrectionBias())
       return emitOpError("correction_bias requires routing_type sigmoid_bias");
     if (normEps != 0.0f)
       return emitOpError("routing_norm_eps requires routing_type sigmoid_bias");
-    return success();
+    return verifyLayout();
   }
   if (routing != "sigmoid_bias")
     return emitOpError("routing_type must be softmax or sigmoid_bias, got ")
@@ -3806,7 +3883,7 @@ LogicalResult QMoEOp::verify() {
       return emitOpError("correction_bias length ")
              << biasLen << " does not match " << experts << " experts";
   }
-  return success();
+  return verifyLayout();
 }
 
 void QMoEOp::getEffects(

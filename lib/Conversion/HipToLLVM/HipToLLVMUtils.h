@@ -169,6 +169,10 @@ inline constexpr const char *kWrapKQuantMulMatIdSwigluQ8_1 =
     "wrap_kquant_mul_mat_id_swiglu_q8_1";
 inline constexpr const char *kWrapKQuantMulMatIdWeightedSumQ8_1 =
     "wrap_kquant_mul_mat_id_weighted_sum_q8_1";
+inline constexpr const char *kWrapGatedDeltaNetGgml =
+    "wrap_gated_delta_net_ggml";
+inline constexpr const char *kWrapGatedDeltaNetGgmlCache =
+    "wrap_gated_delta_net_ggml_cache";
 inline constexpr const char *kWrapStridedGather = "wrap_strided_gather";
 inline constexpr const char *kWrapTokenMajorGqa = "wrap_token_major_gqa";
 inline constexpr const char *kWrapDynamicSparseAttention =
@@ -249,20 +253,6 @@ inline constexpr int64_t kAlignedPtrIdx = 1;
 inline constexpr int64_t kOffsetIdx = 2;
 inline constexpr int64_t kSizesIdx = 3;
 inline constexpr int64_t kStridesIdx = 4;
-
-// com.amd QMoE (hip.qmoe_amd / wrap_qmoe_amd) activation and routing modes.
-// Values must match HIPDNN_EP_QMOE_AMD_* in lib/Runtime/hipdnn_ep_runtime.h.
-inline constexpr int64_t kQMoEAmdActivationRelu2 = 0;
-inline constexpr int64_t kQMoEAmdRoutingSigmoid = 0;
-
-// hip.qmoe / wrap_qmoe relu2 activation. Must match
-// HIPDNN_EP_QMOE_ACTIVATION_RELU2 in lib/Runtime/hipdnn_ep_runtime.h.
-inline constexpr int64_t kQMoEActivationRelu2 = 5;
-
-// hip.qmoe / wrap_qmoe routing_type. Must match HIPDNN_EP_QMOE_ROUTING_* in
-// lib/Runtime/hipdnn_ep_runtime.h.
-inline constexpr int64_t kQMoERoutingSoftmax = 0;
-inline constexpr int64_t kQMoERoutingSigmoidBias = 1;
 
 // The window-pool modes (hip.pool / wrap_pool), kPoolAverage, kPoolMax and
 // kPoolLp, are defined in hip/Dialect/Hip/IR/HipDialect.h.
