@@ -1032,7 +1032,11 @@ void MlirCustomOp::Compute(const OrtApi *api, OrtKernelContext *context) const {
   customop::useSelectedHipDevice();
   int64_t batch = 0;
   int64_t padded = 0;
-  const customop::InferenceState &state = select_state(context, batch, padded);
+  bool empty = false;
+  const customop::InferenceState &state =
+      select_state(context, batch, padded, empty);
+  if (empty)
+    return;
 
   // Tell the runtime that a new forward pass is starting so per-Compute()
   // caches (currently the GQA seqlens_k cache) are invalidated. No-op if
@@ -1053,7 +1057,7 @@ void MlirCustomOp::Compute(const OrtApi *api, OrtKernelContext *context) const {
 
 const customop::InferenceState &
 MlirCustomOp::select_state(OrtKernelContext *context, int64_t &batch,
-                           int64_t &padded) const {
+                           int64_t &padded, bool &empty) const {
   if (batch_inputs_.empty())
     return *inference_state_;
   Ort::KernelContext ctx(context);
@@ -1073,6 +1077,12 @@ MlirCustomOp::select_state(OrtKernelContext *context, int64_t &batch,
                            [&](int64_t d) { return d != b; })) {
     generic = "the batch inputs disagree on the batch (" + listed + ")";
   } else if (b == 0) {
+    // Nothing to compute, and the generic runtime kernels reject an empty
+    // buffer. When the outputs' shapes are known, the answer is empty outputs.
+    if (write_empty_outputs(context)) {
+      empty = true;
+      return *inference_state_;
+    }
     generic = "batch 0";
   } else {
     auto exact = specializations_.find(b);
@@ -1104,6 +1114,28 @@ MlirCustomOp::select_state(OrtKernelContext *context, int64_t &batch,
                  << ": running the artifact compiled for dynamic shapes, which "
                     "has no rocMLIR kernels and is much slower";
   return *inference_state_;
+}
+
+// Gives every output the empty tensor a batch of 0 produces. Possible when the
+// ops keep samples apart (so every output's dim 0 is the batch, which
+// isBatchIndependent checks) and the other dims of every output are static.
+bool MlirCustomOp::write_empty_outputs(OrtKernelContext *context) const {
+  if (!metadata_.batch_independent())
+    return false;
+  std::vector<std::vector<int64_t>> shapes;
+  for (const auto &output : metadata_.outputs()) {
+    std::vector<int64_t> shape(output.shape().begin(), output.shape().end());
+    if (shape.empty() || shape[0] != -1 ||
+        std::any_of(shape.begin() + 1, shape.end(),
+                    [](int64_t d) { return d < 0; }))
+      return false;
+    shape[0] = 0;
+    shapes.push_back(std::move(shape));
+  }
+  Ort::KernelContext ctx(context);
+  for (size_t i = 0; i < shapes.size(); ++i)
+    ctx.GetOutput(output_index_map_[i], shapes[i]);
+  return true;
 }
 
 // Compile an exact specialization for `batch` from the kept bytecode, as the
