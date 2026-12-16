@@ -57,8 +57,23 @@ int wrap_scatter_elements(RuntimeState *state, void *data, void *indices,
       (long long)axis, reduction_name(reduction_id), (long long)rank,
       (long long)num_updates);
 
+  // An fp16 add accumulates in an fp32 copy of data (one float per element);
+  // without the workspace the kernel keeps its compare-and-swap path.
+  void *workspace = nullptr;
+  size_t workspace_bytes = 0;
+  if (element_size_bytes == 2 && reduction_id == 1) {
+    size_t needed = sizeof(float);
+    for (int64_t i = 0; i < rank; ++i)
+      needed *= static_cast<size_t>(data_shape[i]);
+    if (hipdnn_ep_state_ensure_workspace(state, needed) == 0) {
+      workspace = hipdnn_ep_state_get_workspace(state);
+      workspace_bytes = hipdnn_ep_state_get_workspace_size(state);
+    }
+  }
+
   return hip_scatter_elements(stream, data, indices, updates, output, axis,
                               reduction_id, rank, data_shape, indices_shape,
                               num_updates, static_cast<int>(element_size_bytes),
-                              static_cast<int>(indices_element_size_bytes));
+                              static_cast<int>(indices_element_size_bytes),
+                              workspace, workspace_bytes);
 }
