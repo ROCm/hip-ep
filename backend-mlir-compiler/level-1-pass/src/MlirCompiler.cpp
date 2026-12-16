@@ -7,12 +7,15 @@
 
 // CRITICAL: morphizen.hpp must be included before any other morphizen headers
 #include "../../common/temp_path.hpp"
+#include "hip/debug_log.h"
+#include "hip/native_artifacts.h"
 #include "morphizen/env_config.hpp"
 #include "morphizen/morphizen.hpp"
 #include "morphizen/plugin.hpp"
 #include <fstream>
 #include <glog/logging.h>
 #include <sstream>
+#include <stdexcept>
 
 DEF_ENV_PARAM(MORPHIZEN_DEBUG_MLIR_BACKEND, "0")
 #define MY_LOG(n) LOG_IF(INFO, ENV_PARAM(MORPHIZEN_DEBUG_MLIR_BACKEND) >= n)
@@ -41,8 +44,8 @@ struct CompilerError {
   char message[1024];
 };
 
-// A JSON string literal for \p value. Only the autotune mode, which comes from
-// a user-set provider option, needs it.
+// A JSON string literal for \p value. Only user-set strings need it: the
+// autotune mode (a provider option) and input names (input_shapes).
 std::string json_string(const std::string &value) {
   std::ostringstream out;
   out << '"';
@@ -80,11 +83,82 @@ std::string build_compiler_options_json(const CompilationConfig &config) {
        << ", \"autotune\": " << json_string(config.rocMlir.autotune)
        << ", \"autotune_from_option\": "
        << (config.rocMlir.autotuneFromOption ? "true" : "false") << "}";
+  if (!config.inputShapes.empty()) {
+    json << ", \"input_shapes\": [";
+    for (size_t i = 0; i < config.inputShapes.size(); ++i)
+      json << (i ? ", " : "") << json_string(config.inputShapes[i]);
+    json << "]";
+  }
   json << "}";
   return json.str();
 }
 
 } // anonymous namespace
+
+CompilationConfig MlirCompiler::loadConfig(const morphizen::PassContext &ctx) {
+  CompilationConfig config;
+  config.artifactFormat = ArtifactFormat::LLVM_IR;
+  config.optLevel = 2;
+
+  auto ep_ctx = ctx.get_session_config("ep.context_enable");
+  bool epctxExport = ep_ctx.has_value() && ep_ctx.value() == "1";
+  config.skipConstantData = !epctxExport;
+
+  // Single compile option selecting the per-model artifact format.
+  //   "LLVM_IR" (default) -> OS-portable LLVM IR (.bc), JIT-loaded by the EP.
+  //   "NATIVE"            -> per-OS native .dll/.so loaded via LoadLibrary/
+  //                          dlopen. Requires HIPDNN_EP_ENABLE_NATIVE_ARTIFACTS
+  //                          (default OFF); otherwise this throws.
+  // Unknown values are logged and coerced to LLVM_IR.
+  std::string artifact_format_str = "LLVM_IR";
+  try {
+    artifact_format_str = ctx.get_provider_option("artifact_format", "LLVM_IR");
+
+    std::string opt_level_str =
+        ctx.get_provider_option("optimization_level", "2");
+    config.optLevel = std::stoi(opt_level_str);
+
+  } catch (const std::exception &ex) {
+    MY_LOG(1) << "Failed to parse provider options: " << ex.what()
+              << ", using defaults";
+    artifact_format_str = "LLVM_IR";
+  }
+
+  // Thrown outside the parse try/catch so a disabled native build cannot
+  // swallow the failure and silently compile LLVM IR instead.
+  if (artifact_format_str == "NATIVE") {
+#if !HIPDNN_EP_ENABLE_NATIVE_ARTIFACTS
+    throw std::runtime_error(hipdnn::kNativeArtifactsDisabledMessage);
+#else
+    config.artifactFormat = ArtifactFormat::NATIVE;
+#endif
+  } else if (artifact_format_str != "LLVM_IR") {
+    MY_LOG(1) << "artifact_format=" << artifact_format_str
+              << " is not recognized; falling back to LLVM_IR.";
+  }
+
+  // Provider option > env var > default, resolved once for the session and
+  // then used for the compile and the artifact metadata alike.
+  config.rocMlir = hip::compiler::resolveRocMlirSettings(
+      ctx.get_provider_option(hip::compiler::kRocMlirOption),
+      ctx.get_provider_option(hip::compiler::kRocMlirAutotuneOption));
+  MY_LOG(1) << "rocMLIR: " << (config.rocMlir.enabled ? "on" : "off")
+            << "; autotune='" << config.rocMlir.autotune << "' (from "
+            << (config.rocMlir.autotuneFromOption
+                    ? hip::compiler::kRocMlirAutotuneOption
+                    : hip::compiler::kRocMlirAutotuneEnv)
+            << ")";
+
+  MY_LOG(1) << "Artifact format: "
+            << (config.artifactFormat == ArtifactFormat::NATIVE ? "NATIVE"
+                                                                : "LLVM_IR")
+            << "; skipConstantData="
+            << (config.skipConstantData ? "true" : "false")
+            << (epctxExport ? " (EPContext export -> constants file)"
+                            : " (streaming default)");
+
+  return config;
+}
 
 std::optional<CompilationArtifact>
 MlirCompiler::compileFromBytecode(const std::string &mlir_bytecode,

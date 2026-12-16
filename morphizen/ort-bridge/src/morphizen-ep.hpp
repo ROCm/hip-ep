@@ -50,6 +50,7 @@ public:
   IsConcurrentRunSupportedImpl(OrtEp *this_ptr, bool *is_supported) noexcept;
 
 private:
+  bool dynamic_batch_requested() const;
   OrtStatus *GetCapability(OrtGraphWrapper &graph_wrapper,
                            OrtEpGraphSupportInfo &graph_support_info);
   OrtStatus *Compile(const OrtGraph **graphs, const OrtNode **fused_nodes,
