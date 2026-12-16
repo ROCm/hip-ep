@@ -133,7 +133,11 @@ KvMirror *create_mirror(RuntimeState *state) {
     m->failed = true;
     return m;
   }
+  // If thread construction throws, cleanup still owns the events and no
+  // subsequent Run may queue jobs to a nonexistent worker.
+  m->failed = true;
   m->worker = std::thread(worker_loop, m, state->kv_mirror_stream);
+  m->failed = false;
   return m;
 }
 
@@ -251,7 +255,10 @@ extern "C"
   if (t)
     flush(state, m); // tensors mirrored after the last flush of the Run
   state->kv_mirror_table = nullptr;
-  if (m->in_flight && !(t && (t->flags & kKvMirrorMoreChunks))) {
+  // Only a successful intermediate Run can rely on a following chunk.
+  // On error the caller may release both the source and destination.
+  const bool defer = t && (t->flags & kKvMirrorMoreChunks) && !m->failed;
+  if (m->in_flight && !defer) {
     if (!wait_jobs(m)) {
       fprintf(stderr, "error: hipdnn_ep kv_mirror: copy failed\n");
       m->failed = true;

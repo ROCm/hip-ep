@@ -20,6 +20,7 @@
 #ifndef HIPDNN_EP_KV_MIRROR_H
 #define HIPDNN_EP_KV_MIRROR_H
 
+#include <cstddef>
 #include <cstdint>
 
 struct RuntimeState;
@@ -60,6 +61,13 @@ struct KvMirrorTable {
   uint32_t reserved;
   KvMirrorEntry entries[1]; // entry_count entries
 };
+
+// Version 3 wire layout, also checked by OGA.
+static_assert(offsetof(KvMirrorTable, flags) == 16 &&
+              offsetof(KvMirrorTable, entries) == 24 &&
+              offsetof(KvMirrorEntry, range) == 16 &&
+              offsetof(KvMirrorEntry, copied) == 64 &&
+              sizeof(KvMirrorEntry) == 72);
 
 // Called after the kernels that write `ptr` are enqueued. No-op unless a table
 // is active and has an entry for `ptr`. Only collects the copies; they are

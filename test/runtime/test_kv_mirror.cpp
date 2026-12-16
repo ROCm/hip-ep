@@ -44,6 +44,7 @@ struct Fake {
   int events_created = 0;
   int records = 0;
   int copies = 0;
+  bool fail_record = false;
   bool fail_copy = false;
   hipStream_t copy_stream = nullptr;
   hipStream_t record_stream = nullptr;
@@ -226,6 +227,25 @@ void testClearedTableDrainsADeferredRun() {
   CHECK(k.holds_only(0, 4));
 }
 
+void testFailedIntermediateChunkDrainsEarlierCopies() {
+  reset();
+  Session s;
+  Cache k(1, 8, 8, 4, 29);
+  Table t(1);
+  t.get()->flags = kKvMirrorMoreChunks;
+  k.bind(t.entry(0), 0, 4);
+  CHECK(s.run(t, {k.src.data()}) == 0);
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    fake.fail_record = true;
+  }
+  k.bind(t.entry(0), 4, 8);
+  CHECK(s.run(t, {k.src.data()}) == -1);
+  const Fake f = snapshot();
+  CHECK(f.syncs.count(&s.copy_stream) && f.syncs.at(&s.copy_stream) == 1);
+  CHECK(k.holds_only(0, 4));
+}
+
 void testVersionMismatchDisablesTheMirror() {
   reset();
   Session s;
@@ -291,7 +311,7 @@ extern "C" hipError_t hipEventRecord(hipEvent_t, hipStream_t stream) {
   std::lock_guard<std::mutex> lock(mu);
   ++fake.records;
   fake.record_stream = stream;
-  return hipSuccess;
+  return fake.fail_record ? 1 : hipSuccess;
 }
 extern "C" hipError_t hipEventSynchronize(hipEvent_t) { return hipSuccess; }
 extern "C" hipError_t hipSetDevice(int) { return hipSuccess; }
@@ -316,6 +336,7 @@ int main() {
   testMatchesByDevicePointer();
   testMoreChunksDefersTheDrain();
   testClearedTableDrainsADeferredRun();
+  testFailedIntermediateChunkDrainsEarlierCopies();
   testVersionMismatchDisablesTheMirror();
   testCopyFailureIsLatched();
   testOffWithoutTheSessionCopyStream();
