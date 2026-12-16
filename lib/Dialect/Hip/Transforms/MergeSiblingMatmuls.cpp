@@ -170,7 +170,8 @@ std::optional<Sibling> asSibling(Operation *op) {
   s.op = op;
   Value a, b, c;
   if (auto matmul = dyn_cast<MatmulOp>(op)) {
-    if (matmul.getTransA() != 0)
+    // The merge does not carry a matmul's bias operand over.
+    if (matmul.getTransA() != 0 || matmul.getBias())
       return std::nullopt;
     s.transB = matmul.getTransB() != 0;
     s.kind = Kind::Matmul;
