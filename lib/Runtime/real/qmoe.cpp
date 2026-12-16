@@ -680,6 +680,13 @@ cleanup:
   return result;
 }
 
+static int flagFailure(RuntimeState *state, int status) {
+  if (status != 0) {
+    hipdnn_ep_state_set_error_flag(state, status);
+  }
+  return status;
+}
+
 int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
               const void *router_weights, const void *fc1_weights,
               const void *fc1_scales, const void *fc1_bias,
@@ -702,7 +709,7 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
     const int rc =
         qmoe_expert_cache_bind(state, offload, num_experts, tables, &hook);
     if (rc != 0) {
-      return rc;
+      return flagFailure(state, rc);
     }
     fc1_weights = tables[0];
     fc1_scales = tables[1];
@@ -711,7 +718,7 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
     fc2_scales = tables[4];
     fc2_bias = tables[5];
   }
-  return hipdnn_ep_qmoe_run(
+  const int rc = hipdnn_ep_qmoe_run(
       state, input, router_probs, router_weights, fc1_weights, fc1_scales,
       fc1_bias, fc2_weights, fc2_scales, fc2_bias, fc3_weights, fc3_scales,
       fc3_bias, fc1_zero_points, fc2_zero_points, fc3_zero_points, output,
@@ -720,4 +727,5 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
       activation_beta, swiglu_limit, normalize_routing_weights, elem_size,
       correction_bias, routing_type, routed_scaling_factor, routing_norm_eps,
       hook);
+  return offload ? flagFailure(state, rc) : rc;
 }

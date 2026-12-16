@@ -625,6 +625,9 @@ extern "C" int hipdnn_ep_state_ensure_qmoe_scratch(RuntimeState *state,
   state->scratch_requested = bytes;
   return bytes <= state->bytes ? 0 : -1;
 }
+extern "C" int hipdnn_ep_state_set_error_flag(RuntimeState *, int) {
+  return 0;
+}
 namespace hipdnn_ep_real {
 ZpUnpackCache::~ZpUnpackCache() {
   for (auto &kv : u8)
