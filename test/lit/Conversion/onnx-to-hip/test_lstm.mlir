@@ -164,8 +164,10 @@ module {
     return %y : tensor<2x2x3x1xf32>
   }
 
-  // A constant-zero initial state is the same as an omitted one: the first
-  // step has no recurrent Gemm, no forget-gate product and no Add.
+  // A constant-zero initial state is the same as an omitted one. With R
+  // finite, 0 * R is exactly 0, so the first step has no recurrent Gemm. The
+  // forget product stays, against a scalar 0: f is NaN for some inputs, and
+  // ONNX takes NaN * 0 as NaN.
   func.func @test_lstm_zero_state(%x: tensor<2x3x2xf32>) -> tensor<2x1x3x1xf32> {
     // CHECK-LABEL: func.func @test_lstm_zero_state
     // CHECK-SAME: (%[[CTX:.*]]: !hip.context,
@@ -177,20 +179,42 @@ module {
         : (tensor<2x3x2xf32>, tensor<1x4x2xf32>, tensor<1x4x1xf32>, none, none, tensor<1x3x1xf32>, tensor<1x3x1xf32>)
         -> (tensor<2x1x3x1xf32>, none, none)
 
+    // CHECK: %[[ZERO:.*]] = hip.constant {{.*}}value = dense<0.000000e+00> : tensor<f32>
     // CHECK: %[[P:.*]] = hip.gemm(%[[CTX]])
     // CHECK: %[[P0:.*]] = tensor.extract_slice %[[P]][0, 0] [3, 4] [1, 1]
     // CHECK: %[[P1:.*]] = tensor.extract_slice %[[P]][3, 0] [3, 4] [1, 1]
     // CHECK-NOT: hip.gemm
     // CHECK: hip.sigmoid
     // CHECK: hip.tanh
-    // C_1 = i * g, H_1 = o * tanh(C_1).
-    // CHECK: %[[C1:.*]] = hip.mul
-    // CHECK-NOT: hip.add
+    // CHECK: %[[F:.*]] = tensor.extract_slice %{{.*}}[0, 2] [3, 1] [1, 1]
+    // C_1 = f * 0 + i * g, H_1 = o * tanh(C_1).
+    // CHECK: %[[IG:.*]] = hip.mul
+    // CHECK: %[[FC:.*]] = hip.mul(%[[CTX]]) ins(%[[F]], %[[ZERO]] : tensor<3x1xf32>, tensor<f32>)
+    // CHECK: %[[C1:.*]] = hip.add(%[[CTX]]) ins(%[[FC]], %[[IG]] :
     // CHECK: %[[TC1:.*]] = hip.tanh(%[[CTX]]) ins(%[[C1]] :
     // CHECK: %[[H1:.*]] = hip.mul(%[[CTX]]) ins(%{{.*}}, %[[TC1]] :
     // CHECK: hip.gemm(%[[CTX]]) ins(%[[H1]], %{{.*}}, %[[P1]] :
     // CHECK: hip.mul(%[[CTX]]) ins(%{{.*}}, %[[C1]] :
     // CHECK: hip.add
+    return %y : tensor<2x1x3x1xf32>
+  }
+
+  // An R holding a NaN makes 0 * R NaN in its row, so an omitted initial_h
+  // becomes a zero constant that the first step's recurrent Gemm reads.
+  func.func @test_lstm_zero_state_nonfinite_r(%x: tensor<2x3x2xf32>) -> tensor<2x1x3x1xf32> {
+    // CHECK-LABEL: func.func @test_lstm_zero_state_nonfinite_r
+    // CHECK-SAME: (%[[CTX:.*]]: !hip.context,
+    %w = "onnx.Constant"() {value = dense<[[[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]]]> : tensor<1x4x2xf32>} : () -> tensor<1x4x2xf32>
+    %r = "onnx.Constant"() {value = dense<[[[0.1], [0x7FC00000], [0.3], [0.4]]]> : tensor<1x4x1xf32>} : () -> tensor<1x4x1xf32>
+    %y, %yh, %yc = "onnx.LSTM"(%x, %w, %r) {hidden_size = 1 : si64}
+        : (tensor<2x3x2xf32>, tensor<1x4x2xf32>, tensor<1x4x1xf32>)
+        -> (tensor<2x1x3x1xf32>, none, none)
+
+    // CHECK: %[[R:.*]] = hip.constant {{.*}}value = dense<{{\[\[}}1.000000e-01], [0x7FC00000], {{.*}} : tensor<4x1xf32>
+    // CHECK: %[[P:.*]] = hip.gemm(%[[CTX]])
+    // CHECK: %[[P0:.*]] = tensor.extract_slice %[[P]][0, 0] [3, 4] [1, 1]
+    // CHECK: %[[H0:.*]] = hip.constant {{.*}}value = dense<0.000000e+00> : tensor<3x1xf32>
+    // CHECK: hip.gemm(%[[CTX]]) ins(%[[H0]], %[[R]], %[[P0]] : tensor<3x1xf32>, tensor<4x1xf32>, tensor<3x4xf32>)
     return %y : tensor<2x1x3x1xf32>
   }
 
