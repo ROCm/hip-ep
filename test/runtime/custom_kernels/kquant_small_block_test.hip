@@ -5,12 +5,11 @@
 
 // Products by weights in 32-value blocks (Q8_0, Q4_0, MXFP4) whose K is not a
 // whole number of MMQ's 256-value steps (2880, as gpt-oss's) and N no whole
-// number of its row tiles: one row
-// (MMVQ), a few rows (row tiles), a prompt's rows (MMQ, its last step
-// shifted back into the rows), and a mixture of experts' routes by MMQ with
-// experts chosen twice by a token, which gives an expert more rows than
-// tokens. Each against the host's sum of the dequantized weights times the
-// device's Q8_1 activations.
+// number of its row tiles: one row (MMVQ), a few rows (row tiles), a prompt's
+// rows (MMQ, its last step shifted back into the rows), two batches of them,
+// and a mixture of experts' routes by MMQ with experts chosen twice by a
+// token, which gives an expert more rows than tokens. Each against the host's
+// sum of the dequantized weights times the device's Q8_1 activations.
 
 #include "HipTestSupport.h"
 #include "hip/kquant_abi.h"
@@ -194,17 +193,19 @@ bool matches(const std::vector<float> &actual, const Weights &weights,
   return true;
 }
 
-bool dense(hipStream_t stream, int format, int64_t M, const char *name) {
+bool dense(hipStream_t stream, int format, int64_t M, const char *name,
+           int64_t batch = 1) {
+  const int64_t rows = M * batch;
   const Weights weights = makeWeights(format, 1 * kN);
-  Activations activations(stream, M);
+  Activations activations(stream, rows);
   DeviceBuffer weightDevice(weights.bytes.size());
-  DeviceBuffer outputDevice(static_cast<size_t>(M * kN) * sizeof(float));
-  const size_t mmqBytes = hip_kquant_mmq_scratch_bytes(M, kK);
+  DeviceBuffer outputDevice(static_cast<size_t>(rows * kN) * sizeof(float));
+  const size_t mmqBytes = hip_kquant_mmq_scratch_bytes(rows, kK);
   DeviceBuffer mmqScratch(mmqBytes);
   if (activations.values.empty() || !upload(weightDevice, weights.bytes) ||
       !outputDevice.get() || !mmqScratch.get())
     return false;
-  const bool mmq = hip_kquant_mmq_is_supported(M, kN, kK, 1, format) != 0;
+  const bool mmq = hip_kquant_mmq_is_supported(M, kN, kK, batch, format) != 0;
   if (M >= 9 && (!mmq || !hip_kquant_mmq_reads_q8_1(kK, format))) {
     std::fprintf(stderr, "%s: %s: MMQ should take K=%lld from Q8_1 rows\n",
                  kTestName, name, static_cast<long long>(kK));
@@ -214,19 +215,19 @@ bool dense(hipStream_t stream, int format, int64_t M, const char *name) {
       mmq ? hip_kquant_mmq_from_q8_1(stream, activations.device.get(),
                                      mmqScratch.get(), weightDevice.get(),
                                      static_cast<float *>(outputDevice.get()),
-                                     M, kN, kK, 1, format)
+                                     M, kN, kK, batch, format)
           : hip_kquant_matmul_q8_1(stream, activations.device.get(),
                                    weightDevice.get(),
                                    static_cast<float *>(outputDevice.get()), M,
-                                   kN, kK, 1, format);
-  std::vector<float> actual(static_cast<size_t>(M * kN));
+                                   kN, kK, batch, format);
+  std::vector<float> actual(static_cast<size_t>(rows * kN));
   if (status != 0 || !checkHip(hipStreamSynchronize(stream), name) ||
       !download(actual, outputDevice)) {
     std::fprintf(stderr, "%s: %s did not run\n", kTestName, name);
     return false;
   }
   return matches(
-      actual, weights, activations, M, [](int64_t) { return int64_t{0}; },
+      actual, weights, activations, rows, [](int64_t) { return int64_t{0}; },
       [](int64_t r) { return r; }, name);
 }
 
@@ -316,6 +317,11 @@ int main() {
                       static_cast<long long>(K), static_cast<long long>(M));
         ok &= dense(stream, format.format, M, name);
       }
+      // A batch of two by MMQ: the second sample's packed rows start
+      // packedValues(K) / 128 blocks a row after the first's.
+      std::snprintf(name, sizeof(name), "%s, K=%lld, 24 rows x 2 batches",
+                    format.name, static_cast<long long>(K));
+      ok &= dense(stream, format.format, 24, name, 2);
       std::snprintf(name, sizeof(name), "%s, K=%lld, routed", format.name,
                     static_cast<long long>(K));
       ok &= routed(stream, format.format, name);

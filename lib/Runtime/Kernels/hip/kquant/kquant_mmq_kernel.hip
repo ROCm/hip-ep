@@ -163,8 +163,9 @@ int launchDense(void *stream, int formatId, const void *mmqActivation,
   problem.rowLength = static_cast<int>(rowLength);
   problem.columns = static_cast<int>(M);
   problem.samples = static_cast<int>(batchCount);
-  problem.activationSampleStride =
-      M * (K / kActivationBlockValues) * (sizeof(ActivationBlock) / sizeof(int));
+  problem.activationSampleStride = M *
+                                   (packedValues(K) / kActivationBlockValues) *
+                                   (sizeof(ActivationBlock) / sizeof(int));
   problem.outputSampleStride = M * N;
   const int status =
       launchMmq(static_cast<hipStream_t>(stream), formatId, problem);
