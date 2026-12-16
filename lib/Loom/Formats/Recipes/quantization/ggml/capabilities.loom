@@ -170,13 +170,6 @@ func.def public pure inline @hip_decoder_qualified_f16_prefill_tiles(%format: in
   func.return %any1 : i1
 }
 
-// FP16 K64 wide geometry measured for this decoder (gfx1151).
-func.def public pure inline @hip_decoder_qualified_f16_deep_geometry(%format: index) -> (i1) {
-  %id0 = index.constant 2 : index
-  %match0 = index.cmp eq, %format, %id0 : index
-  func.return %match0 : i1
-}
-
 // F32 block-pair rows measured for this decoder on FFN shapes (gfx1151).
 func.def public pure inline @hip_decoder_qualified_f32_block_pair(%format: index) -> (i1) {
   %id0 = index.constant 10 : index

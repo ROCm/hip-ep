@@ -98,7 +98,6 @@ func.def pure inline @hip_gfx1151_gate_in(%n: index, %k: index) -> (i1) {
 }
 
 func.decl pure @hip_decoder_qualified_f16_prefill_tiles(%format: index) -> (i1)
-func.decl pure @hip_decoder_qualified_f16_deep_geometry(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f32_rectangle_ffn(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f32_wide_qkv(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f32_wide_ffn(%format: index) -> (i1)
@@ -288,11 +287,9 @@ func.def public pure inline @hip_f16_wide_min_rows(%format: index, %n: index, %k
 
 func.def public pure inline @hip_f16_wide_geometry(%format: index, %n: index, %k: index) -> (index, index) {
   %ffn_up = func.call pure @hip_gfx1151_ffn_up(%n, %k) : (index, index) -> (i1)
-  %deep_decoder = func.call pure @hip_decoder_qualified_f16_deep_geometry(%format) : (index) -> (i1)
-  %deep = scalar.andi %deep_decoder, %ffn_up : i1
   %k32 = index.constant 32 : index
   %k64 = index.constant 64 : index
-  %stage = scf.select %deep, %k64, %k32 : index
+  %stage = scf.select %ffn_up, %k64, %k32 : index
   %m128 = index.constant 128 : index
   %m256 = index.constant 256 : index
   %rows = scf.select %ffn_up, %m256, %m128 : index
