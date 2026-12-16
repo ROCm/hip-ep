@@ -31,6 +31,11 @@ kernel.decl @packed_matmul_rows_f32_block_pair(%m: index, %n: index) launch(%hal
 func.decl pure @hip_matmul_f32_block_pair(%format: index, %n: index, %k: index) -> (i1, index, index)
 // F16 or F32 activations with explicit F16 operands and F32 results.
 // The provider fixes input storage; runtime M selects a compiled schedule.
+kernel.decl @packed_matmul_rows_f32_codebook_columns(%m: index, %n: index) launch(%format: index, %n: index, %k: index, %bs: index,
+    %packed_size: index, %table_size: index, %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer)
+template.decl @hip.packed.codebook_columns.min_groups_per_cu() -> (index)
+func.decl pure @hip_use_codebook_columns(%n: index, %k: index, %groups_per_cu: index) -> (i1)
 kernel.decl @packed_matmul_rows_f32_f16(%m: index, %n: index) launch(%half_storage: i1, %defer_scale: i1, %format: index, %n: index, %k: index,
     %block_elements: index, %block_bytes: index,
     %packed_size: index, %table_size: index,
@@ -104,7 +109,20 @@ command.def public @packed_matmul_f32_default(%format: index, %n: index, %k: ind
     scf.if %block_pair_shape {
       kernel.launch @packed_matmul_rows_f32_block_pair[%row_m, %n](%half_storage, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %block_pair_lanes, %block_pair_unroll, %a, %b, %tables, %y) : [index, index](i1, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
     } else {
-      kernel.launch @packed_matmul_rows_f32_f16[%row_m, %n](%half_storage, %defer_scale, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](i1, i1, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+      %one = index.constant 1 : index
+      %groups_per_cu = template.apply<@hip.packed.codebook_columns.min_groups_per_cu>() : () -> (index)
+      %enough_work = func.call pure @hip_use_codebook_columns(%n, %k, %groups_per_cu) : (index, index, index) -> (i1)
+      %eligible = scalar.andi %staged_codebook, %enough_work : i1
+      %full_storage = scalar.xori %half_storage, %enabled : i1
+      %ordinary = scalar.andi %eligible, %full_storage : i1
+      %decode = index.cmp eq, %row_m, %one : index
+      %select_columns = scalar.andi %ordinary, %decode : i1
+      %col_rows = scf.select %select_columns, %row_m, %zero : index
+      %other_rows = scf.select %select_columns, %zero, %row_m : index
+      scf.if %ordinary {
+        kernel.launch @packed_matmul_rows_f32_codebook_columns[%col_rows, %n](%format, %n, %k, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+      }
+      kernel.launch @packed_matmul_rows_f32_f16[%other_rows, %n](%half_storage, %defer_scale, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](i1, i1, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
     }
   }
   command.launch @packed_matmul_f32_prefill[%format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %m, %prefill_m, %input_bytes](%parameters, %a, %b_root, %y) : [index, index, index, index, index, index, index, index, index, index](buffer, buffer, buffer, buffer)

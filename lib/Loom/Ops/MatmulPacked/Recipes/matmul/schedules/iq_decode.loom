@@ -63,3 +63,42 @@ func.def public pure inline @hip_iq_row_groups(%n: index, %paired: i1) -> (index
   %groups = index.div %rounded, %columns : index
   func.return %groups : index
 }
+
+func.decl pure @hip_target_active_cus_or(%fallback: index) -> (index)
+
+// Each consecutive group of eight workitems computes one output column.
+func.def public pure inline @hip_codebook_group_geometry() -> (index, index) {
+  %threads = index.constant 512 : index
+  %lanes_per_column = index.constant 8 : index
+  %columns = index.div %threads, %lanes_per_column : index
+  func.return %threads, %columns : index, index
+}
+
+func.def public pure inline @hip_codebook_column_groups(%n: index) -> (index) {
+  %one = index.constant 1 : index
+  %threads, %columns = func.call pure @hip_codebook_group_geometry() : () -> (index, index)
+  %extra = index.sub %columns, %one : index
+  %rounded = index.add %n, %extra : index
+  %groups = index.div %rounded, %columns : index
+  func.return %groups : index
+}
+
+template.decl @hip.packed.codebook_columns.min_groups_per_cu() -> (index)
+template.def<@hip.packed.codebook_columns.min_groups_per_cu> priority(1) @hip_default_column_groups_per_cu() -> (index) {
+  %groups = index.constant 8 : index
+  template.return %groups : index
+}
+
+func.def public pure inline @hip_use_codebook_columns(%n: index, %k: index, %groups_per_cu: index) -> (i1) {
+  %one = index.constant 1 : index
+  %capacity = index.constant 16384 : index
+  %fits = index.cmp ule, %k, %capacity : index
+  %cus = func.call pure @hip_target_active_cus_or(%one) : (index) -> (index)
+  %groups = func.call pure @hip_codebook_column_groups(%n) : (index) -> (index)
+  // The column kernel stages activations for 64 columns per workgroup.
+  // Underfilled grids favor the ordinary row kernel.
+  %minimum_groups = index.mul %cus, %groups_per_cu : index
+  %enough = index.cmp uge, %groups, %minimum_groups : index
+  %use = scalar.andi %enough, %fits : i1
+  func.return %use : i1
+}

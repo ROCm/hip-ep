@@ -137,6 +137,12 @@ def cases(gguf, ggml, golden=None, production=False):
                 result.append((encoding, storage, n, k, rows, "gguf"))
         elif gguf is not None and ggml is not None:
             raise SystemExit(f"no reference covers {encoding}")
+    if gguf is not None:
+        # Check an ordinary row and a large grid with one live column in its
+        # final group. Both projections span three weight blocks.
+        for encoding in ("iq2_xxs", "iq3_xxs", "iq3_s"):
+            for n in (4097, 32769):
+                result.append((encoding, "f32", n, 768, [1], "gguf"))
     return [
         {
             "encoding": e,

@@ -67,6 +67,11 @@ func.def public pure inline @hip_f32_layout_fits(%m: index, %n: index, %layout: 
   %fits = func.call pure @hip_packed_grid_fits(%gx, %gy, %wg) : (index, index, index) -> (i1)
   func.return %fits : i1
 }
+template.decl @hip.packed.codebook_columns.min_groups_per_cu() -> (index)
+func.decl pure @hip_use_codebook_columns(%n: index, %k: index, %groups_per_cu: index) -> (i1)
+kernel.decl @packed_matmul_rows_f32_codebook_columns(%m: index, %n: index) launch(%format: index, %n: index, %k: index, %bs: index,
+    %packed_size: index, %table_size: index, %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer)
 kernel.decl @packed_matmul_rows_f32_f16(%m: index, %n: index) launch(%half_storage: i1, %defer_scale: i1, %format: index, %n: index, %k: index,
     %block_elements: index, %block_bytes: index,
     %packed_size: index, %table_size: index,
@@ -148,7 +153,17 @@ command.def public @packed_matmul_f32_measured(%format: index, %n: index, %k: in
       kernel.launch @packed_matmul_rows4_f32_f16[%rows4_m, %n](%no, %rows4_m, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](i1, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
       kernel.launch @packed_matmul_rows8_f32_f16[%rows8_m, %n](%no, %rows8_m, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](i1, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
     }
-    kernel.launch @packed_matmul_rows_f32_f16[%single_rows, %n](%no, %no, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](i1, i1, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+    %groups_per_cu = template.apply<@hip.packed.codebook_columns.min_groups_per_cu>() : () -> (index)
+    %enough_work = func.call pure @hip_use_codebook_columns(%n, %k, %groups_per_cu) : (index, index, index) -> (i1)
+    %eligible = scalar.andi %staged, %enough_work : i1
+    %decode = index.cmp eq, %single_rows, %one : index
+    %select_columns = scalar.andi %eligible, %decode : i1
+    %col_rows = scf.select %select_columns, %single_rows, %zero : index
+    %other_rows = scf.select %select_columns, %zero, %single_rows : index
+    scf.if %eligible {
+      kernel.launch @packed_matmul_rows_f32_codebook_columns[%col_rows, %n](%format, %n, %k, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+    }
+    kernel.launch @packed_matmul_rows_f32_f16[%other_rows, %n](%no, %no, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](i1, i1, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
   }
   %pair = index.constant 2 : index
   %has_pair = template.apply<@hip.packed.f32.has_layout>(%format, %n, %k, %pair) : (index, index, index, index) -> (i1)

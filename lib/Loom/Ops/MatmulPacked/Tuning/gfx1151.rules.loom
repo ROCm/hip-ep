@@ -9,6 +9,14 @@
 // (loom-kernels/matmul/schedules/gfx1151.loom); helper functions are renamed
 // from h2l_ to hip_gfx1151_.
 
+// On Strix the independent row kernel is faster on intermediate column
+// grids. Stage activations once the grid supplies 64 groups per physical CU.
+template.decl @hip.packed.codebook_columns.min_groups_per_cu() -> (index)
+template.def<@hip.packed.codebook_columns.min_groups_per_cu> priority(2) @hip_gfx1151_column_groups_per_cu() -> (index) {
+  %groups = index.constant 64 : index
+  template.return %groups : index
+}
+
 func.def pure inline @hip_gfx1151_projection_matches(%n: index, %k: index, %columns: index, %reduction: index) -> (i1) {
   %matches_n = index.cmp eq, %n, %columns : index
   %matches_k = index.cmp eq, %k, %reduction : index
