@@ -37,6 +37,7 @@ add_library(HipDialectTransforms STATIC
   fusion_pattern/runtime_shape.cpp
   fusion_pattern/swiglu_fusion.cpp
   fusion_pattern/scaled_masked_softmax_fusion.cpp
+  fusion_pattern/silu_swish_fusion.cpp
   fusion_pattern/transpose_removal/transpose_removal.cpp
   fusion_pattern/vision_attention_fusion.cpp
   fusion_pattern/hc_pre_mix_gemm_fusion.cpp

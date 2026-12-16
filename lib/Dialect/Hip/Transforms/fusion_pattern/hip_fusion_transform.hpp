@@ -42,6 +42,7 @@
 #include "patch_embed_conv_to_gemm.hpp"
 #include "reduce_chain_fusion.hpp"
 #include "scaled_masked_softmax_fusion.hpp"
+#include "silu_swish_fusion.hpp"
 #include "swiglu_fusion.hpp"
 #include "transpose_removal/transpose_removal.hpp"
 #include "vision_attention_fusion.hpp"
@@ -1357,12 +1358,16 @@ constexpr unsigned kPatchEmbedConvToGemmBenefit = 5;
 /// No other pattern roots at `hip.matmul_nbits`.
 constexpr unsigned kMatMulNBitsGroupBenefit = 1;
 
-/// The SwiGLU, GEGLU, and GELU fusions are rooted at `hip.mul` but match
-/// disjoint chains. `HipQMul` also matches a `hip.mul`, but it roots at the
+/// The SwiGLU and GEGLU fusions are rooted at `hip.mul` but match disjoint
+/// chains. `HipQMul` also matches a `hip.mul`, but it roots at the
 /// `hip.quantize_linear` that consumes it.
 constexpr unsigned kSwigluFusionBenefit = 2;
 constexpr unsigned kGegluFusionBenefit = 2;
-constexpr unsigned kGeluFusionBenefit = 2;
+
+/// The activation fusions run in a stage of their own (see `run`). Both root at
+/// `hip.mul` and match disjoint chains: a GELU has no sigmoid.
+constexpr unsigned kGeluFusionBenefit = 1;
+constexpr unsigned kSiluSwishFusionBenefit = 1;
 
 /// Rooted at the last op of the chain: the bias add, else the last multiply or
 /// divide.
@@ -1399,6 +1404,20 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
                                llvm::MemoryBufferRef pdlBuffer) {
   mlir::MLIRContext *ctx = module.getContext();
 
+  // Stage 1: recompose activations written out as primitive ops (GELU, SiLU,
+  // Swish), looking through requantization round trips inside the chain. It
+  // runs before everything else so each chain is still whole: the Q/DQ fusions
+  // of stage 2 (`hip.qmul`, `hip.qadd`, `hip.qsigmoid`) root at single links of
+  // such a chain and would otherwise consume it piecemeal, depending on the
+  // order the driver visits ops. A recomposed GELU is also what GEGLU needs.
+  mlir::RewritePatternSet activationPatterns(ctx);
+  populateGeluFusionPattern(activationPatterns,
+                            mlir::PatternBenefit(kGeluFusionBenefit));
+  populateSiluSwishFusionPattern(activationPatterns,
+                                 mlir::PatternBenefit(kSiluSwishFusionBenefit));
+  mlir::FrozenRewritePatternSet frozenActivation(std::move(activationPatterns));
+
+  // Stage 2: everything else.
   mlir::RewritePatternSet patterns(ctx);
   // add c++ patterns here
   populatePatchEmbedConvToGemmPattern(
@@ -1407,10 +1426,9 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
       patterns, mlir::PatternBenefit(kMatMulNBitsGroupBenefit));
   populateSwigluFusionPattern(patterns,
                               mlir::PatternBenefit(kSwigluFusionBenefit));
-  populateGeluFusionPattern(patterns, mlir::PatternBenefit(kGeluFusionBenefit));
   populateReduceChainFusionPattern(
       patterns, mlir::PatternBenefit(kReduceChainFusionBenefit));
-  // After GeluFusion so expanded erf/tanh chains become hip.gelu first.
+  // Expanded erf/tanh chains are already hip.gelu after stage 1.
   populateGegluFusionPattern(patterns,
                              mlir::PatternBenefit(kGegluFusionBenefit));
   populateBatchNormFusionPattern(patterns,
@@ -1454,7 +1472,8 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
   module.walk([&](mlir::func::FuncOp funcOp) {
     if (funcOp.isDeclaration())
       return;
-    if (mlir::failed(mlir::applyPatternsGreedily(funcOp, frozen)))
+    if (mlir::failed(mlir::applyPatternsGreedily(funcOp, frozenActivation)) ||
+        mlir::failed(mlir::applyPatternsGreedily(funcOp, frozen)))
       result = mlir::failure();
   });
   return result;
