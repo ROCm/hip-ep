@@ -179,6 +179,40 @@ class TestReduceMean:
 
 
 # ---------------------------------------------------------------------------
+# Short float reduces (at most 32 elements per output) run one thread per
+# output. The shapes are scaled-down versions of the P0 models that hit this
+# path: deformable attention sums its sampling points over the last axis
+# (maptr [48, 32, 20000, 8]) and BEV models sum cameras over an outer axis
+# (simplebev [1, 6, 128, 200, 8, 200] over axis 1). A last axis of 8 takes one
+# thread per output, one of 32 the lane groups, and 33 the block-per-output
+# kernel.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("op_type", ["ReduceSum", "ReduceMean"])
+@pytest.mark.parametrize("dtype", [np.float32, np.float16])
+@pytest.mark.parametrize(
+    "shape,axes",
+    [
+        ([2, 4, 300, 8], [-1]),
+        ([1, 6, 16, 10, 8], [1]),
+        ([6, 500], [0]),
+        ([3, 50, 32], [-1]),
+        ([3, 50, 33], [-1]),
+    ],
+)
+def test_reduce_short_float(model_runner, op_type, dtype, shape, axes):
+    model = _make_reduce_model(op_type, dtype, shape, axes, 0)
+    rng = np.random.default_rng(404)
+    x = rng.uniform(-2.0, 2.0, shape).astype(dtype)
+    actual, expected = model_runner.run_sample(model, [x])
+    if dtype == np.float16:
+        compare_outputs(actual, expected, atol=2e-2, rtol=1e-2)
+    else:
+        compare_outputs(actual, expected, atol=1e-5, rtol=1e-5)
+
+
+# ---------------------------------------------------------------------------
 # ReduceL2 -- first-class hip.reduce_l2 op. SwinV2 attention Q/K L2 norm uses
 # axis=-1, keepdims=1 over head_dim (e.g. 32). Runtime dtype: f16/f32.
 # ---------------------------------------------------------------------------
