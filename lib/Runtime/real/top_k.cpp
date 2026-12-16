@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -50,93 +51,58 @@ int top_k_hipdnn_to_hip_dtype(int64_t hipdnn_type) {
   }
 }
 
-int64_t topk_host_element_size(int hip_dtype) {
-  switch (hip_dtype) {
-  case HIP_DTYPE_FLOAT16:
-    return 2;
-  case HIP_DTYPE_FLOAT32:
-    return 4;
-  case HIP_DTYPE_FLOAT64:
-    return 8;
-  case HIP_DTYPE_INT8:
-  case HIP_DTYPE_UINT8:
-    return 1;
-  case HIP_DTYPE_INT16:
-  case HIP_DTYPE_UINT16:
-    return 2;
-  case HIP_DTYPE_INT32:
-    return 4;
-  case HIP_DTYPE_INT64:
-    return 8;
+// The element types host_top_k compares: floats through double, integers
+// exactly as int64_t.
+bool topk_host_supported(int64_t data_type) {
+  switch (data_type) {
+  case HIPDNN_EP_DATATYPE_HALF:
+  case HIPDNN_EP_DATATYPE_FLOAT:
+  case HIPDNN_EP_DATATYPE_DOUBLE:
+    return true;
   default:
-    return 0;
+    return hipdnn_ep_datatype_is_integer(data_type);
   }
 }
 
-bool topk_is_integer(int hip_dtype) {
-  switch (hip_dtype) {
-  case HIP_DTYPE_INT8:
-  case HIP_DTYPE_UINT8:
-  case HIP_DTYPE_INT16:
-  case HIP_DTYPE_UINT16:
-  case HIP_DTYPE_INT32:
-  case HIP_DTYPE_INT64:
-    return true;
-  default:
-    return false;
-  }
+template <typename T> T topk_load(const char *element) {
+  T value;
+  memcpy(&value, element, sizeof(value));
+  return value;
 }
 
 // Integers compare as int64_t: a double key would round values above 2**53.
-int64_t topk_int_key(const char *element, int hip_dtype) {
-  switch (hip_dtype) {
-  case HIP_DTYPE_INT8: {
-    int8_t value;
-    memcpy(&value, element, sizeof(value));
-    return value;
-  }
-  case HIP_DTYPE_UINT8: {
-    uint8_t value;
-    memcpy(&value, element, sizeof(value));
-    return value;
-  }
-  case HIP_DTYPE_INT16: {
-    int16_t value;
-    memcpy(&value, element, sizeof(value));
-    return value;
-  }
-  case HIP_DTYPE_UINT16: {
-    uint16_t value;
-    memcpy(&value, element, sizeof(value));
-    return value;
-  }
-  case HIP_DTYPE_INT32: {
-    int32_t value;
-    memcpy(&value, element, sizeof(value));
-    return value;
-  }
-  default: {
-    int64_t value;
-    memcpy(&value, element, sizeof(value));
-    return value;
-  }
+int64_t topk_int_key(const char *element, int64_t data_type) {
+  switch (data_type) {
+  case HIPDNN_EP_DATATYPE_INT8:
+    return topk_load<int8_t>(element);
+  case HIPDNN_EP_DATATYPE_UINT8:
+    return topk_load<uint8_t>(element);
+  case HIPDNN_EP_DATATYPE_INT16:
+    return topk_load<int16_t>(element);
+  case HIPDNN_EP_DATATYPE_UINT16:
+    return topk_load<uint16_t>(element);
+  case HIPDNN_EP_DATATYPE_INT32:
+    return topk_load<int32_t>(element);
+  case HIPDNN_EP_DATATYPE_INT64:
+    return topk_load<int64_t>(element);
+  default:
+    // topk_host_supported admits no other integer type.
+    std::abort();
   }
 }
 
-double topk_key(const char *element, int hip_dtype) {
-  if (hip_dtype == HIP_DTYPE_FLOAT16) {
-    __half value;
-    memcpy(&value, element, sizeof(value));
-    return __half2float(value);
+double topk_float_key(const char *element, int64_t data_type) {
+  switch (data_type) {
+  case HIPDNN_EP_DATATYPE_HALF:
+    return __half2float(topk_load<__half>(element));
+  case HIPDNN_EP_DATATYPE_FLOAT:
+    return topk_load<float>(element);
+  case HIPDNN_EP_DATATYPE_DOUBLE:
+    return topk_load<double>(element);
+  default:
+    // topk_host_supported admits no other floating type.
+    std::abort();
   }
-  if (hip_dtype == HIP_DTYPE_FLOAT64) {
-    double value;
-    memcpy(&value, element, sizeof(value));
-    return value;
-  }
-  float value;
-  memcpy(&value, element, sizeof(value));
-  return value;
 }
 
 // The device kernel covers K up to 256 and, above that, full sorts of a
@@ -146,13 +112,13 @@ double topk_key(const char *element, int hip_dtype) {
 int host_top_k(hipStream_t stream, const void *x, void *values, void *indices,
                int64_t axis, int64_t largest, int64_t rank,
                const int64_t *x_shape, int64_t num_elements, int64_t k,
-               int hip_dtype) {
-  const int64_t element_size = topk_host_element_size(hip_dtype);
-  if (element_size == 0) {
-    fprintf(stderr, "[REAL] wrap_top_k: unsupported host hip_dtype=%d\n",
-            hip_dtype);
+               int64_t data_type) {
+  if (!topk_host_supported(data_type)) {
+    fprintf(stderr, "[REAL] wrap_top_k: unsupported host data_type=%s\n",
+            hipdnn_ep_datatype_name(data_type));
     return -1;
   }
+  const int64_t element_size = hipdnn_ep_datatype_size(data_type);
   if (axis < 0)
     axis += rank;
   if (rank <= 0 || rank > kTopKMaxRank || axis < 0 || axis >= rank || k < 0)
@@ -192,7 +158,7 @@ int host_top_k(hipStream_t stream, const void *x, void *values, void *indices,
 
   std::vector<int64_t> order(static_cast<size_t>(axis_size));
   const char *input = host_x.data();
-  const bool integer = topk_is_integer(hip_dtype);
+  const bool integer = hipdnn_ep_datatype_is_integer(data_type);
   for (int64_t row = 0; row < num_rows; ++row) {
     int64_t coords[kTopKMaxRank] = {};
     int64_t rest = row;
@@ -208,28 +174,28 @@ int host_top_k(hipStream_t stream, const void *x, void *values, void *indices,
       if (dim != axis)
         base += coords[dim] * in_stride[dim];
     std::iota(order.begin(), order.end(), 0);
-    std::partial_sort(
-        order.begin(), order.begin() + k, order.end(),
-        [&](int64_t lhs, int64_t rhs) {
-          if (integer) {
-            int64_t a = topk_int_key(
-                input + (base + lhs * in_stride[axis]) * element_size,
-                hip_dtype);
-            int64_t b = topk_int_key(
-                input + (base + rhs * in_stride[axis]) * element_size,
-                hip_dtype);
-            if (a != b)
-              return largest ? a > b : a < b;
-            return lhs < rhs;
-          }
-          double left = topk_key(
-              input + (base + lhs * in_stride[axis]) * element_size, hip_dtype);
-          double right = topk_key(
-              input + (base + rhs * in_stride[axis]) * element_size, hip_dtype);
-          if (left != right)
-            return largest ? left > right : left < right;
-          return lhs < rhs;
-        });
+    auto element_at = [&](int64_t index) {
+      return input + (base + index * in_stride[axis]) * element_size;
+    };
+    // Ties keep the lowest index, for integers and floats alike.
+    auto select = [&](auto key_of) {
+      std::partial_sort(order.begin(), order.begin() + k, order.end(),
+                        [&](int64_t lhs, int64_t rhs) {
+                          auto a = key_of(lhs);
+                          auto b = key_of(rhs);
+                          if (a != b)
+                            return largest ? a > b : a < b;
+                          return lhs < rhs;
+                        });
+    };
+    if (integer)
+      select([&](int64_t index) {
+        return topk_int_key(element_at(index), data_type);
+      });
+    else
+      select([&](int64_t index) {
+        return topk_float_key(element_at(index), data_type);
+      });
     int64_t out_base = 0;
     for (int64_t dim = 0; dim < rank; ++dim)
       if (dim != axis)
@@ -321,7 +287,7 @@ int wrap_top_k_kvalue(RuntimeState *state, void *x, void *k, int64_t k_value,
         (long long)axis, (long long)k_val, hipdnn_ep_datatype_name(data_type));
     return finish(host_top_k(static_cast<hipStream_t>(stream), x, values,
                              indices, axis, largest, rank, x_shape,
-                             num_elements, k_val, hip_dtype));
+                             num_elements, k_val, data_type));
   };
 
   const bool device_dtype =
