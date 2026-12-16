@@ -124,13 +124,17 @@ jobs:
         shell: bash
         run: |
           echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> $GITHUB_ENV
-          echo "SCCACHE_KEY_DATE=$(date -u +'%Y%m%d')" >> $GITHUB_ENV
+          # A cache key can be saved only once, so the key decides how often the
+          # cache is refreshed. Use a 6-hour UTC slot (4 per day) instead of a
+          # whole day: after a change that invalidates many objects, builds
+          # stop missing them once the next slot's cache is saved.
+          echo "SCCACHE_KEY_SLOT=$(date -u +'%Y%m%d')-$(( 10#$(date -u +'%H') / 6 ))" >> $GITHUB_ENV
 
       - name: Restore sccache directory
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-real-v2-${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-windows-real-v2-${{ env.SCCACHE_KEY_SLOT }}
           restore-keys: |
             sccache-windows-real-v2-
 
@@ -427,4 +431,4 @@ jobs:
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-real-v2-${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-windows-real-v2-${{ env.SCCACHE_KEY_SLOT }}
