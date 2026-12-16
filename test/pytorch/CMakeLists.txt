@@ -322,3 +322,29 @@ set_tests_properties(HipPyTorch.LowerVarianceSplat PROPERTIES LABELS pytorch)
 add_test(NAME HipPyTorch.LowerRemainingArithmetic COMMAND test-pytorch-target-dialects
   "${CMAKE_CURRENT_SOURCE_DIR}/torch-port-arithmetic.mlir" --lower hip.mod)
 set_tests_properties(HipPyTorch.LowerRemainingArithmetic PROPERTIES LABELS pytorch)
+
+add_test(NAME HipPyTorch.LowerSortStable COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-sort-stable.mlir" --lower hip.top_k)
+add_test(NAME HipPyTorch.LowerSortStableShortName COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-sort-stable-short-name.mlir" --lower hip.top_k)
+add_test(NAME HipPyTorch.LowerArgsort COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-argsort.mlir" --lower hip.top_k)
+add_test(NAME HipPyTorch.LowerSortStableDescending COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-sort-stable.mlir" --lower hip.reverse)
+add_test(NAME HipPyTorch.LowerArgsortDescending COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-argsort.mlir" --lower hip.reverse)
+add_test(NAME HipPyTorch.RejectStableSort COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-sort-stable-true.mlir"
+  --reject-lowering "does not keep equal elements in input order")
+add_test(NAME HipPyTorch.RejectStableArgsort COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-argsort-stable-true.mlir"
+  --reject-lowering "does not keep equal elements in input order")
+add_test(NAME HipPyTorch.RejectShortArgsort COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-argsort-short-axis.mlir"
+  --reject-lowering "requires a last axis supported by the full GPU sorter")
+set_tests_properties(
+  HipPyTorch.LowerSortStable HipPyTorch.LowerSortStableShortName HipPyTorch.LowerArgsort
+  HipPyTorch.LowerSortStableDescending HipPyTorch.LowerArgsortDescending
+  HipPyTorch.RejectStableSort HipPyTorch.RejectStableArgsort
+  HipPyTorch.RejectShortArgsort
+  PROPERTIES LABELS pytorch)
