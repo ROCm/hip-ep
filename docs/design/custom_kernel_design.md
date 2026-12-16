@@ -324,6 +324,19 @@ The `group` phase of the `Xfp16_Wu4_Yfp16` kernel unit test runs on every covera
 - the grouped outputs match the CPU reference, on both the wave kernel (K 2048/4096/8192 at block 32, with and without zero points, a one-row segment) and the tile kernel (block 128, silu_mul, other K, misaligned scales);
 - the 1024-thread post-mix norm stays within the ulp bound of the 256-thread kernel across row counts.
 
+**Single-token int4 QMoE decode** (`hip_qmoe_decode_fused_dp4a`). One token's MoE layer runs as top-k routing, an int8 quantization of the input, FC1 + SwiGLU, an int8 quantization of the k expert activations, and FC2 fused with the weighted k-slot sum. FC1 and FC2 read the k selected experts' weights cold, so their cost is DRAM bandwidth, and what holds it down is how a wave splits its loads:
+
+- At block_size 32, FC1 takes `qmoe_decode_fc1_dp4a_rows_kernel` when hidden is 2048 or 4096 (64 or 128 groups). Sixteen lanes share a weight row, and each lane reads 4 or 8 consecutive groups: one run of weight bytes and one vector load of their scales. The general kernel spreads a row's groups over the block and loads every scale 2 bytes at a time. Those small loads and its cross-wave reduction keep it well below the weight-only read rate on cold weights.
+- At block_size 32, FC2 takes `qmoe_decode_fc2_reduce_dp4a_slots_kernel` when inter is 512 or 1024 (16 or 32 groups). Each 32-lane group takes one expert slot and 16 or 8 consecutive output rows, so its loads are contiguous runs of one expert. The general kernels give each slot a segment of lanes within the group. Each load instruction then spans k experts in pieces of a few dozen bytes.
+- Both kernels are sized so that a lane covers its part of a row in one run. A lane that loops over a second run serializes its loads and is slower than the general kernels, so other shapes keep the general kernels.
+
+Each of the small launches between FC1 and FC2 costs about as much as it computes, so two of them are folded away:
+
+- When FC1 takes the row kernel, it quantizes the k slot activations itself. A block that finishes its outputs bumps a counter per 32-wide group. The block that completes a group quantizes it from L2 and resets the counter. The counters sit at the front of the QMoE scratch, which is zeroed when it is allocated, and every call leaves them at zero.
+- When `hip.qmoe` shares its input with a `hip.matmul_nbits_group` whose producer writes an int8 copy (see producer-written activation copies above), the fusion transform hands the copy to the QMoE as well (`quantized(...)`). The runtime reads it instead of quantizing the input under the producer's own `hip_norm_quant_supported` test, so a shape the producer skipped never reads a stale copy.
+
+Multi-token calls keep the online-tuned general kernels. The `Xfp16_Wu4_Yfp16` QMoE kernel unit test covers both kernels, with and without zero points and biases, including a k that leaves one slot group of the FC2 block a shorter walk than the other. It checks that the counters end at zero, and that reading a producer copy gives the same output bits as quantizing the input in the call. Its cold timing rotates copies of whole expert tensors. When the routing is fixed and only the selected experts are read, the bytes actually read can fit in the last-level cache, which understates the cold cost.
+
 ## Key Design Decisions
 
 - **Per-arch SHARED library, not static lib**: One `custom_kernels_<arch>.{dll,so}` per arch in `HIP_ARCHITECTURES`, each with a single fatbin slice. Co-located with the EP binary; `LlvmIrJit::create` `dlopen`s the matching variant at JIT init based on `gcnArchName`. Per-model bitcode stays free of GPU code, which is what keeps it OS-portable and bytewise-stable across model recompiles when only the host CRT changes.

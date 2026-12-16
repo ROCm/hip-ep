@@ -2767,6 +2767,7 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
               int64_t normalize_routing_weights, int64_t elem_size,
               const void *correction_bias, int64_t routing_type,
               float routed_scaling_factor, float routing_norm_eps,
+              const void *input_quant, const void *input_scale,
               const hipdnn_qmoe_offload_t *offload) {
   if (!state) {
     fprintf(stderr, "Invalid state in wrap_qmoe\n");
