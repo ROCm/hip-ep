@@ -17,6 +17,7 @@
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
+#include "hip/debug_log.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -228,10 +229,13 @@ struct ReportResidualDynamicPass
     module->setAttr(
         "hip.residual_dynamic",
         IntegerAttr::get(IntegerType::get(&getContext(), 64), count));
-    llvm::errs() << "[hip-specialize] residual_dynamic=" << count;
-    if (count)
-      llvm::errs() << " first:" << first;
-    llvm::errs() << "\n";
+    // A diagnostic for compile logs, not for every session's stderr.
+    if (hipdnn_ep_timing_enabled() || hipdnn_ep_debug_enabled()) {
+      llvm::errs() << "[hip-specialize] residual_dynamic=" << count;
+      if (count)
+        llvm::errs() << " first:" << first;
+      llvm::errs() << "\n";
+    }
   }
 };
 
