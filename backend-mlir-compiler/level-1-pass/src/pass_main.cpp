@@ -167,11 +167,26 @@ compile_batch_specializations(PassContext *ctx, const CompilationConfig &config,
   if (!refusal.empty())
     return skip(refusal);
 
-  auto source = ctx->open_file_for_write(kSourceBytecodeName);
-  if (!source || source->fwrite(mlir_bytecode.data(), mlir_bytecode.size()) !=
-                     mlir_bytecode.size())
-    return skip(std::string("cannot write ") + kSourceBytecodeName);
-  source.reset();
+  // The bytecode is kept for compiles at run time, after ORT has released the
+  // initializers and, from an EPContext model, in another process. A constant
+  // held by address of ORT's memory (INT4 weights always, any weight when
+  // they were not copied) would then be read from freed memory, so such a
+  // model keeps only the buckets compiled now.
+  bool keep_source = !mlir_compiler_utils::referencesOrtMemory(mlir_bytecode);
+  if (!keep_source)
+    LOG(WARNING) << "dynamic batch: the model has initializers held by "
+                    "address of ORT memory (e.g. INT4); a batch outside the "
+                    "compiled buckets runs the generic artifact and is not "
+                    "compiled at run time";
+  else if (auto source = ctx->open_file_for_write(kSourceBytecodeName);
+           !source ||
+           source->fwrite(mlir_bytecode.data(), mlir_bytecode.size()) !=
+               mlir_bytecode.size()) {
+    LOG(WARNING) << "dynamic batch: cannot write " << kSourceBytecodeName
+                 << "; a batch outside the compiled buckets is not compiled "
+                    "at run time";
+    keep_source = false;
+  }
 
   std::string reason;
   const bool independent =
@@ -207,7 +222,8 @@ compile_batch_specializations(PassContext *ctx, const CompilationConfig &config,
               << " s";
     TIMING_LOG("[dynamic-batch] compiled batch %zu: %.3fs\n", batch, seconds);
   }
-  out.set_source_bytecode(kSourceBytecodeName);
+  if (keep_source)
+    out.set_source_bytecode(kSourceBytecodeName);
   out.set_batch_independent(independent);
   return out;
 }
