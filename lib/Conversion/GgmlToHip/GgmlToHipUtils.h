@@ -458,7 +458,8 @@ void populateGgmlArgsortPrefixFusionPatterns(RewritePatternSet &patterns);
 void populateGgmlRmsNormScaleFusionPatterns(RewritePatternSet &patterns);
 void populateHipAddRmsNormQ8FusionPatterns(RewritePatternSet &patterns);
 /// Up to four hip.kquant_matmul_q8_1 of one activation, format and K as one
-/// hip.kquant_matmul_q8_1_parts.
+/// hip.kquant_matmul_q8_1_parts (of mixed K-quant formats when all of the
+/// activation's products fit one).
 void populateHipProjectionMergingPatterns(RewritePatternSet &patterns);
 /// One quantization of rows that several quantize, reshaped or not.
 void populateHipShareQuantizedRowsPatterns(RewritePatternSet &patterns);

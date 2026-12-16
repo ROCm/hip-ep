@@ -271,32 +271,82 @@ int wrap_kquant_matmul_q8_1_parts(
     RuntimeState *state, const void *quantized_activation, const void *weights0,
     const void *weights1, const void *weights2, const void *weights3,
     float *output0, float *output1, float *output2, float *output3, int64_t M,
-    int64_t K, int64_t batch_count, int64_t format_id, int64_t parts,
-    int64_t N0, int64_t N1, int64_t N2, int64_t N3) {
+    int64_t K, int64_t batch_count, int64_t parts, int64_t N0, int64_t N1,
+    int64_t N2, int64_t N3, int64_t format_id0, int64_t format_id1,
+    int64_t format_id2, int64_t format_id3) {
   const void *weights[HIP_KQUANT_MAX_PARTS] = {weights0, weights1, weights2,
                                                weights3};
   float *outputs[HIP_KQUANT_MAX_PARTS] = {output0, output1, output2, output3};
   const int64_t Ns[HIP_KQUANT_MAX_PARTS] = {N0, N1, N2, N3};
+  const int64_t formats[HIP_KQUANT_MAX_PARTS] = {format_id0, format_id1,
+                                                 format_id2, format_id3};
   if (parts < 1 || parts > HIP_KQUANT_MAX_PARTS) {
     std::fprintf(stderr, "error: wrap_kquant_matmul_q8_1_parts: %lld parts\n",
                  static_cast<long long>(parts));
     return flagFailure(state, -1);
   }
-  // A single row: one launch. More: each part as its own product.
+  int kernelFormats[HIP_KQUANT_MAX_PARTS];
+  for (int64_t p = 0; p < parts; ++p)
+    if ((kernelFormats[p] = kernelFormat(formats[p])) < 0)
+      return flagFailure(state, -1);
+  void *stream = state ? hipdnn_ep_state_get_stream(state) : nullptr;
+  if (!stream)
+    return flagFailure(state, -1);
+  const int count = static_cast<int>(parts);
   if (M == 1 && batch_count == 1) {
-    const int mappedFormat = kernelFormat(format_id);
-    void *stream = state ? hipdnn_ep_state_get_stream(state) : nullptr;
-    return flagFailure(state,
-                       mappedFormat < 0 || !stream
-                           ? -1
-                           : hip_kquant_matmul_q8_1_parts(
-                                 stream, quantized_activation, weights, outputs,
-                                 Ns, static_cast<int>(parts), K, mappedFormat));
+    // A single row: one launch, which for mixed formats only some devices
+    // take (-2); then one launch per format.
+    const int status =
+        hip_kquant_matmul_q8_1_parts(stream, quantized_activation, weights,
+                                     outputs, Ns, count, K, kernelFormats);
+    if (status != -2)
+      return flagFailure(state, status);
+    bool done[HIP_KQUANT_MAX_PARTS] = {};
+    for (int p = 0; p < count; ++p) {
+      if (done[p])
+        continue;
+      const void *formatWeights[HIP_KQUANT_MAX_PARTS];
+      float *formatOutputs[HIP_KQUANT_MAX_PARTS];
+      int64_t formatNs[HIP_KQUANT_MAX_PARTS];
+      int formatParts = 0;
+      for (int q = p; q < count; ++q) {
+        if (done[q] || kernelFormats[q] != kernelFormats[p])
+          continue;
+        done[q] = true;
+        formatWeights[formatParts] = weights[q];
+        formatOutputs[formatParts] = outputs[q];
+        formatNs[formatParts++] = Ns[q];
+      }
+      const int formatIds[HIP_KQUANT_MAX_PARTS] = {
+          kernelFormats[p], kernelFormats[p], kernelFormats[p],
+          kernelFormats[p]};
+      const int formatStatus =
+          formatParts == 1
+              ? wrap_kquant_matmul_q8_1(state, quantized_activation,
+                                        formatWeights[0], formatOutputs[0], M,
+                                        formatNs[0], K, batch_count, formats[p])
+              : flagFailure(state, hip_kquant_matmul_q8_1_parts(
+                                       stream, quantized_activation,
+                                       formatWeights, formatOutputs, formatNs,
+                                       formatParts, K, formatIds));
+      if (formatStatus)
+        return formatStatus;
+    }
+    return 0;
+  }
+  // Two to eight rows: one launch of the multi-row MMVQ over every part where
+  // measured (-2 otherwise). More rows, or elsewhere: each part on its own.
+  if (M >= 2 && M <= 8 && batch_count >= 1) {
+    const int status = hip_kquant_matmul_q8_1_parts_columns(
+        stream, quantized_activation, weights, outputs, Ns, count, M, K,
+        batch_count, kernelFormats);
+    if (status != -2)
+      return flagFailure(state, status);
   }
   for (int64_t p = 0; p < parts; ++p)
     if (int status = wrap_kquant_matmul_q8_1(state, quantized_activation,
                                              weights[p], outputs[p], M, Ns[p],
-                                             K, batch_count, format_id))
+                                             K, batch_count, formats[p]))
       return status;
   return 0;
 }

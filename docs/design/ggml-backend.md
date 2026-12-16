@@ -220,8 +220,8 @@ and lowered to the runtime (`lib/Runtime/real/kquant.cpp`,
 | `hip.quantize_q8_1` | an activation in Q8_1 blocks, for several projections to share |
 | `hip.skip_rms_norm_q8_1` | `hip.skip_rms_norm` whose normalized value projections read, in Q8_1, and in F32 too for its other readers; its addend optionally RMS-normalized first (a sandwich norm's post-norm) |
 | `hip.kquant_matmul_q8_1` | a projection of a Q8_1 activation (MMVQ, or llama.cpp's MMQ tiles), of rows from `row_offset` of its weight |
-| `hip.kquant_matmul_q8_1_parts` | two to four projections of one Q8_1 activation and format (a layer's Q, K and V; the parts of a fused projection), one launch for a decode step's row (`ProjectionMerging.cpp`) |
-| `hip.kquant_swiglu_q8_1` | the gate and up projections of a Q8_1 activation and their SwiGLU or GEGLU |
+| `hip.kquant_matmul_q8_1_parts` | two to four projections of one Q8_1 activation and format, or of mixed K-quant formats when they are all of the activation's products (a layer's Q, K and V; the parts of a fused projection), one launch for a decode step's row, and on gfx1151 for two to eight rows too (`ProjectionMerging.cpp`) |
+| `hip.kquant_swiglu_q8_1` | the gate and up projections of a Q8_1 activation and their SwiGLU or GEGLU; on gfx1151 one launch for three to eight rows of a Q4_K SwiGLU |
 | `hip.kquant_mul_mat_id_q8_1` | each route by its expert's matrix (MUL_MAT_ID; MMQ over expert-sorted rows for a prompt), with the expert's bias (ADD_ID) |
 | `hip.kquant_mul_mat_id_swiglu_q8_1` | the experts' gate and up projections, their biases and their SwiGLU or SWIGLU_OAI |
 | `hip.kquant_mul_mat_id_weighted_sum_q8_1` | the experts' down projections and biases summed by the routes' weights |
@@ -263,3 +263,4 @@ with every split run by compiled code.
 | `HIPEP_BACKEND_OPS=MUL_MAT,ADD` | only these operations (bisecting) |
 | `HIPEP_BACKEND_PROFILE=1` | where the time went (ggml-hip) |
 | `HIPEP_BACKEND_COMPILE=0` | code from the cache only |
+| `HIPEP_KQUANT_PARTS_FUSE=0` | a product of parts of mixed formats, or of several rows, and a several-row Q4_K SwiGLU in separate launches, as off gfx1151 |

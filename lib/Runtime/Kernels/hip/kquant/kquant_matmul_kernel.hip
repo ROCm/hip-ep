@@ -801,34 +801,37 @@ __global__ void kquantMmvqKernel(const Q8_1Block *__restrict__ activation,
 }
 
 /// The projections of one activation row a single MMVQ launch runs: part p's
-/// output columns are tasks [first[p], first[p + 1]).
+/// output columns are tasks [first[p], first[p + 1]). `formats` (hip
+/// kquant format ids) is read by the mixed-format kernels only.
 constexpr int kMaxMmvqParts = HIP_KQUANT_MAX_PARTS;
 struct MmvqParts {
   const void *weights[kMaxMmvqParts];
   float *outputs[kMaxMmvqParts];
   int64_t first[kMaxMmvqParts + 1];
+  int formats[kMaxMmvqParts];
   int count;
 };
 
-// kquantMmvqKernel over several projections of the same row: one wave per
-// output column of whichever part the task falls in.
-template <typename Block,
-          float (*Dot)(const Block &, int, const int *, float, float)>
-__global__ void kquantMmvqPartsKernel(const Q8_1Block *__restrict__ activation,
-                                      MmvqParts parts, int64_t K) {
-  const int lane = threadIdx.x % warpSize;
-  const int64_t task = static_cast<int64_t>(blockIdx.x) *
-                           (blockDim.x / warpSize) +
-                       threadIdx.x / warpSize;
-  if (task >= parts.first[parts.count])
-    return;
+/// The part a task falls in, and its output column there.
+__device__ __forceinline__ int mmvqPartOf(const MmvqParts &parts, int64_t task,
+                                          int64_t &outputColumn) {
   int part = 0;
   while (task >= parts.first[part + 1])
     ++part;
-  const int64_t outputColumn = task - parts.first[part];
+  outputColumn = task - parts.first[part];
+  return part;
+}
+
+/// One output column of one part, as one wave of kquantMmvqKernel computes
+/// it.
+template <typename Block,
+          float (*Dot)(const Block &, int, const int *, float, float)>
+__device__ __forceinline__ void
+mmvqPartColumn(const Q8_1Block *__restrict__ activation, const void *weights,
+               float *output, int64_t outputColumn, int64_t K, int lane) {
   const int64_t activationBlocksPerRow = K / kQ8BlockElements;
   constexpr int64_t groupsPerWeightBlock = kQ8GroupsPerWeightBlock<Block>;
-  const Block *weightData = static_cast<const Block *>(parts.weights[part]) +
+  const Block *weightData = static_cast<const Block *>(weights) +
                             outputColumn * (K / kWeightBlockElements<Block>);
   float sum = 0.0f;
   for (int64_t group = lane; group < activationBlocksPerRow;
@@ -844,7 +847,57 @@ __global__ void kquantMmvqPartsKernel(const Q8_1Block *__restrict__ activation,
   }
   sum = waveReduceSum(sum);
   if (lane == 0)
-    parts.outputs[part][outputColumn] = sum;
+    output[outputColumn] = sum;
+}
+
+// kquantMmvqKernel over several projections of the same row: one wave per
+// output column of whichever part the task falls in.
+template <typename Block,
+          float (*Dot)(const Block &, int, const int *, float, float)>
+__global__ void kquantMmvqPartsKernel(const Q8_1Block *__restrict__ activation,
+                                      MmvqParts parts, int64_t K) {
+  const int64_t task = static_cast<int64_t>(blockIdx.x) *
+                           (blockDim.x / warpSize) +
+                       threadIdx.x / warpSize;
+  if (task >= parts.first[parts.count])
+    return;
+  int64_t outputColumn = 0;
+  const int part = mmvqPartOf(parts, task, outputColumn);
+  mmvqPartColumn<Block, Dot>(activation, parts.weights[part],
+                             parts.outputs[part], outputColumn, K,
+                             threadIdx.x % warpSize);
+}
+
+// kquantMmvqPartsKernel with Q4_K, Q5_K and Q6_K parts mixed: each wave takes
+// its part's product (the one hip_kquant_matmul_q8_1 runs for one row), so the
+// branch is uniform within a wave.
+__global__ void
+kquantMmvqMixedPartsKernel(const Q8_1Block *__restrict__ activation,
+                           MmvqParts parts, int64_t K) {
+  const int64_t task = static_cast<int64_t>(blockIdx.x) *
+                           (blockDim.x / warpSize) +
+                       threadIdx.x / warpSize;
+  if (task >= parts.first[parts.count])
+    return;
+  int64_t outputColumn = 0;
+  const int part = mmvqPartOf(parts, task, outputColumn);
+  const int lane = threadIdx.x % warpSize;
+  const void *weights = parts.weights[part];
+  float *output = parts.outputs[part];
+  switch (parts.formats[part]) {
+  case HIP_KQUANT_FORMAT_Q4_K:
+    mmvqPartColumn<Q4KBlock, dotQ4KQ8_1IntegerSum>(activation, weights, output,
+                                                   outputColumn, K, lane);
+    break;
+  case HIP_KQUANT_FORMAT_Q5_K:
+    mmvqPartColumn<Q5KBlock, dotQ5KQ8_1IntegerSum>(activation, weights, output,
+                                                   outputColumn, K, lane);
+    break;
+  default:
+    mmvqPartColumn<Q6KBlock, dotQ6KQ8_1>(activation, weights, output,
+                                         outputColumn, K, lane);
+    break;
+  }
 }
 
 //===----------------------------------------------------------------------===//
@@ -998,25 +1051,23 @@ __device__ __forceinline__ float vecDotColumns(const Q6KBlock &w,
   return halfBitsToFloat(w.d) * sum;
 }
 
+// One weight row against `Columns` activation rows, as one wave of
+// kquantMmvqColumnsKernel computes it: every lane's partial sums, then the
+// wave reduction. Shared by the plain and the parts column kernels so their
+// outputs are bit-identical; the SwiGLU column kernel interleaves gate and up
+// in its own loop with the same per-lane order and reduction.
 template <typename Block, int Columns>
-__global__ void __launch_bounds__(32, 1)
-    kquantMmvqColumnsKernel(const Q8_1Block *__restrict__ activation,
-                                const Block *__restrict__ packedWeights,
-                                float *__restrict__ output, int64_t N,
-                                int64_t K) {
+__device__ __forceinline__ void
+mmvqColumnsRow(const Q8_1Block *__restrict__ y,
+               const Block *__restrict__ weights, int blocksPerRow,
+               int64_t q8PerRow, int tid, float (&sums)[Columns]) {
   constexpr int qi = MmvqColumnsTraits<Block>::qi;
   constexpr int vdr = MmvqColumnsTraits<Block>::vdr;
   constexpr int warp = 32;
   constexpr int blocksPerIter = vdr * warp / qi;
-  const int tid = threadIdx.x;
-  const int64_t row = blockIdx.x;
-  const int64_t batch = blockIdx.y;
-  const int blocksPerRow = static_cast<int>(K / kWeightBlockElements<Block>);
-  const int64_t q8PerRow = K / kQ8BlockElements;
-  const Block *weights = packedWeights + row * blocksPerRow;
-  const Q8_1Block *y = activation + batch * Columns * q8PerRow;
-
-  float sums[Columns] = {};
+#pragma unroll
+  for (int j = 0; j < Columns; ++j)
+    sums[j] = 0.0f;
   for (int kbx = tid / (qi / vdr); kbx < blocksPerRow; kbx += blocksPerIter) {
     const int kby = kbx * (kWeightBlockElements<Block> / kQ8BlockElements);
     const int kqs = vdr * (tid % (qi / vdr));
@@ -1027,6 +1078,25 @@ __global__ void __launch_bounds__(32, 1)
 #pragma unroll
   for (int j = 0; j < Columns; ++j)
     sums[j] = waveReduceSum(sums[j]);
+}
+
+template <typename Block, int Columns>
+__global__ void __launch_bounds__(32, 1)
+    kquantMmvqColumnsKernel(const Q8_1Block *__restrict__ activation,
+                                const Block *__restrict__ packedWeights,
+                                float *__restrict__ output, int64_t N,
+                                int64_t K) {
+  const int tid = threadIdx.x;
+  const int64_t row = blockIdx.x;
+  const int64_t batch = blockIdx.y;
+  const int blocksPerRow = static_cast<int>(K / kWeightBlockElements<Block>);
+  const int64_t q8PerRow = K / kQ8BlockElements;
+  const Block *weights = packedWeights + row * blocksPerRow;
+  const Q8_1Block *y = activation + batch * Columns * q8PerRow;
+
+  float sums[Columns];
+  mmvqColumnsRow<Block, Columns>(y, weights, blocksPerRow, q8PerRow, tid,
+                                 sums);
   if (tid == 0) {
 #pragma unroll
     for (int j = 0; j < Columns; ++j)
@@ -1059,6 +1129,179 @@ int launchMmvqColumns(void *stream, const Q8_1Block *activation,
 #undef HIP_KQUANT_COLUMNS
   default:
     return -1;
+  }
+  return static_cast<int>(hipGetLastError());
+}
+
+//===----------------------------------------------------------------------===//
+// Fused decode launches (HIPEP_KQUANT_PARTS_FUSE, default on; =0 keeps the
+// launches below as they were). Taken on gfx1151 only (deviceIsGfx1151), the
+// device they were measured on; elsewhere nothing changes.
+//  - The parts of a hip.kquant_matmul_q8_1_parts in mixed K-quant formats, one
+//    row: one launch (kquantMmvqMixedPartsKernel) instead of one per format.
+//  - The parts for two to eight rows (several sequences decoding): one launch
+//    of the multi-row MMVQ over every part's weight rows
+//    (kquantMmvqColumnsPartsKernel) instead of one per part.
+//  - A hip.kquant_swiglu_q8_1 with Q4_K gate and up for three to eight rows:
+//    gate, up and SwiGLU in one launch (kquantMmvqColumnsSwiGluKernel)
+//    instead of three, without the gate product's round trip through the
+//    scratch buffer.
+// A wave still computes one output column exactly as the separate launch
+// does, so every output is bit-identical; only the launch count drops.
+//===----------------------------------------------------------------------===//
+
+bool kquantPartsFuseEnabled() {
+  static const bool enabled = [] {
+    const char *value = std::getenv("HIPEP_KQUANT_PARTS_FUSE");
+    return !(value && *value && std::strcmp(value, "0") == 0);
+  }();
+  return enabled;
+}
+
+int deviceWaveSize();
+bool deviceIsGfx1151();
+
+/// Whether the fused launches may run on this device (and are switched on).
+bool kquantPartsFuseAvailable() {
+  return kquantPartsFuseEnabled() && deviceWaveSize() == 32 &&
+         deviceIsGfx1151();
+}
+
+template <typename Block, int Columns>
+__device__ __forceinline__ void
+mmvqColumnsPartRow(const Q8_1Block *__restrict__ y, const void *packedWeights,
+                   float *__restrict__ output, int64_t N, int64_t row,
+                   int64_t batch, int64_t K, int tid) {
+  const int blocksPerRow = static_cast<int>(K / kWeightBlockElements<Block>);
+  const int64_t q8PerRow = K / kQ8BlockElements;
+  const Block *weights =
+      static_cast<const Block *>(packedWeights) + row * blocksPerRow;
+  float sums[Columns];
+  mmvqColumnsRow<Block, Columns>(y, weights, blocksPerRow, q8PerRow, tid,
+                                 sums);
+  if (tid == 0) {
+#pragma unroll
+    for (int j = 0; j < Columns; ++j)
+      output[(batch * Columns + j) * N + row] = sums[j];
+  }
+}
+
+// kquantMmvqColumnsKernel over the weight rows of every part: block x is a
+// task (a row of some part), block y the batch. UniformFormat >= 0: every
+// part is that format, the only one compiled in; -1: each block branches
+// (uniformly) on its part's format.
+template <int Columns, int UniformFormat>
+__global__ void __launch_bounds__(32, 1)
+    kquantMmvqColumnsPartsKernel(const Q8_1Block *__restrict__ activation,
+                                 MmvqParts parts, int64_t K) {
+  int64_t row = 0;
+  const int part = mmvqPartOf(parts, blockIdx.x, row);
+  const int64_t batch = blockIdx.y;
+  const int64_t N = parts.first[part + 1] - parts.first[part];
+  const Q8_1Block *y = activation + batch * Columns * (K / kQ8BlockElements);
+  const int format = UniformFormat >= 0 ? UniformFormat : parts.formats[part];
+  if (format == HIP_KQUANT_FORMAT_Q4_K)
+    mmvqColumnsPartRow<Q4KBlock, Columns>(y, parts.weights[part],
+                                          parts.outputs[part], N, row, batch,
+                                          K, threadIdx.x);
+  else if (format == HIP_KQUANT_FORMAT_Q5_K)
+    mmvqColumnsPartRow<Q5KBlock, Columns>(y, parts.weights[part],
+                                          parts.outputs[part], N, row, batch,
+                                          K, threadIdx.x);
+  else
+    mmvqColumnsPartRow<Q6KBlock, Columns>(y, parts.weights[part],
+                                          parts.outputs[part], N, row, batch,
+                                          K, threadIdx.x);
+}
+
+// Q4_K gate and up rows against the same activations, then
+// kquant_swiglu_value: the separate products' sums (each accumulated in the
+// same order) and hip_swiglu's FP32 gate * sigmoid(gate) * up.
+template <int Columns>
+__global__ void __launch_bounds__(32, 1)
+    kquantMmvqColumnsSwiGluKernel(const Q8_1Block *__restrict__ activation,
+                                  const Q4KBlock *__restrict__ gateWeights,
+                                  const Q4KBlock *__restrict__ upWeights,
+                                  float *__restrict__ output, int64_t N,
+                                  int64_t K) {
+  constexpr int qi = MmvqColumnsTraits<Q4KBlock>::qi;
+  constexpr int vdr = MmvqColumnsTraits<Q4KBlock>::vdr;
+  constexpr int warp = 32;
+  constexpr int blocksPerIter = vdr * warp / qi;
+  const int tid = threadIdx.x;
+  const int64_t row = blockIdx.x;
+  const int64_t batch = blockIdx.y;
+  const int blocksPerRow = static_cast<int>(K / kWeightBlockElements<Q4KBlock>);
+  const int64_t q8PerRow = K / kQ8BlockElements;
+  const Q4KBlock *gate = gateWeights + row * blocksPerRow;
+  const Q4KBlock *up = upWeights + row * blocksPerRow;
+  const Q8_1Block *y = activation + batch * Columns * q8PerRow;
+
+  float gateSums[Columns] = {};
+  float upSums[Columns] = {};
+  for (int kbx = tid / (qi / vdr); kbx < blocksPerRow; kbx += blocksPerIter) {
+    const int kby = kbx * (kWeightBlockElements<Q4KBlock> / kQ8BlockElements);
+    const int kqs = vdr * (tid % (qi / vdr));
+#pragma unroll
+    for (int j = 0; j < Columns; ++j)
+      gateSums[j] += vecDotColumns(gate[kbx], y + j * q8PerRow + kby, kqs);
+#pragma unroll
+    for (int j = 0; j < Columns; ++j)
+      upSums[j] += vecDotColumns(up[kbx], y + j * q8PerRow + kby, kqs);
+  }
+#pragma unroll
+  for (int j = 0; j < Columns; ++j) {
+    gateSums[j] = waveReduceSum(gateSums[j]);
+    upSums[j] = waveReduceSum(upSums[j]);
+  }
+  if (tid == 0) {
+#pragma unroll
+    for (int j = 0; j < Columns; ++j)
+      output[(batch * Columns + j) * N + row] =
+          kquant_swiglu_value(gateSums[j], upSums[j]);
+  }
+}
+
+// Returns -2 with nothing launched when the shape or device does not take the
+// fused SwiGLU.
+int launchMmvqColumnsSwiGlu(void *stream, const Q8_1Block *activation,
+                            const void *gateWeights, const void *upWeights,
+                            float *output, int64_t M, int64_t N, int64_t K,
+                            int64_t batchCount) {
+  constexpr int kNotTaken = -2;
+  // From three rows on: at two the fused kernel's wave per output row (gate
+  // and up together) was up to 2.9% slower than the two separate products for
+  // the widest FFNs measured (N = 14336, 27648); from three the change was
+  // -18.1% to +0.5% (median -7.5% to -16.5% per shape) across N = 8192-27648,
+  // K = 2048-5120 on gfx1151.
+  // At three rows the widest FFN measured (N = 27648) stayed 1.4% slower in a
+  // 7-run interleaved rerun (gfx1151), so three rows need N <= 16384.
+  // The column kernels index activation blocks with int (K / 32 of them).
+  if (M < 3 || M > 8 || (M == 3 && N > 16384) ||
+      K / kQ8BlockElements > std::numeric_limits<int>::max() ||
+      batchCount > 65535 || N > std::numeric_limits<unsigned>::max() ||
+      !kquantPartsFuseAvailable())
+    return kNotTaken;
+  const dim3 grid(static_cast<unsigned>(N), static_cast<unsigned>(batchCount));
+  const auto *gate = static_cast<const Q4KBlock *>(gateWeights);
+  const auto *up = static_cast<const Q4KBlock *>(upWeights);
+  auto *s = static_cast<hipStream_t>(stream);
+  (void)hipGetLastError();
+  switch (M) {
+#define HIP_KQUANT_COLUMNS_SWIGLU(C)                                           \
+  case C:                                                                      \
+    hipLaunchKernelGGL((kquantMmvqColumnsSwiGluKernel<C>), grid, dim3(32), 0,  \
+                       s, activation, gate, up, output, N, K);                 \
+    break;
+    HIP_KQUANT_COLUMNS_SWIGLU(3)
+    HIP_KQUANT_COLUMNS_SWIGLU(4)
+    HIP_KQUANT_COLUMNS_SWIGLU(5)
+    HIP_KQUANT_COLUMNS_SWIGLU(6)
+    HIP_KQUANT_COLUMNS_SWIGLU(7)
+    HIP_KQUANT_COLUMNS_SWIGLU(8)
+#undef HIP_KQUANT_COLUMNS_SWIGLU
+  default:
+    return kNotTaken;
   }
   return static_cast<int>(hipGetLastError());
 }
@@ -1334,6 +1577,27 @@ bool getDeviceLaunchInfo(DeviceLaunchInfo &info) {
 int deviceWaveSize() {
   DeviceLaunchInfo info{};
   return getDeviceLaunchInfo(info) ? info.waveSize : -1;
+}
+
+// Whether the current device is gfx1151: the fused decode launches were
+// measured there only.
+bool deviceIsGfx1151() {
+  static std::atomic<int> cache[kCachedDeviceCount]{}; // 0 unknown, 1 yes, 2 no
+  int device = 0;
+  if (hipGetDevice(&device) != hipSuccess || device < 0)
+    return false;
+  if (device < kCachedDeviceCount) {
+    const int cached = cache[device].load(std::memory_order_acquire);
+    if (cached != 0)
+      return cached == 1;
+  }
+  hipDeviceProp_t properties{};
+  if (hipGetDeviceProperties(&properties, device) != hipSuccess)
+    return false;
+  const bool yes = isGfx1151(properties.gcnArchName);
+  if (device < kCachedDeviceCount)
+    cache[device].store(yes ? 1 : 2, std::memory_order_release);
+  return yes;
 }
 
 int validatedMmvqThreads(int waveSize, int threads) {
@@ -2451,11 +2715,10 @@ extern "C" int hip_skip_rms_norm_q8_1(
 extern "C" int hip_kquant_matmul_q8_1_parts(
     void *stream, const void *quantizedActivation,
     const void *const *packedWeights, float *const *outputs,
-    const int64_t *Ns, int parts, int64_t K, int formatId) {
-  const int64_t blockElements = formatBlockElements(formatId);
+    const int64_t *Ns, int parts, int64_t K, const int *formatIds) {
+  constexpr int kNotTaken = -2;
   if (!quantizedActivation || !packedWeights || !outputs || !Ns ||
-      parts < 1 || parts > kMaxMmvqParts || K <= 0 || blockElements <= 0 ||
-      K % blockElements != 0 ||
+      !formatIds || parts < 1 || parts > kMaxMmvqParts || K <= 0 ||
       reinterpret_cast<uintptr_t>(quantizedActivation) % alignof(Q8_1Block) !=
           0) {
     std::fprintf(stderr, "[custom_kernels] hip_kquant_matmul_q8_1_parts: "
@@ -2464,13 +2727,27 @@ extern "C" int hip_kquant_matmul_q8_1_parts(
   }
   MmvqParts table{};
   table.count = parts;
+  bool uniform = true;
+  bool kQuants = true;
   for (int p = 0; p < parts; ++p) {
-    if (!packedWeights[p] || !outputs[p] || Ns[p] <= 0)
+    const int64_t blockElements = formatBlockElements(formatIds[p]);
+    if (!packedWeights[p] || !outputs[p] || Ns[p] <= 0 ||
+        blockElements <= 0 || K % blockElements != 0 ||
+        !alignedForFormat(packedWeights[p], formatIds[p]))
       return -1;
     table.weights[p] = packedWeights[p];
     table.outputs[p] = outputs[p];
     table.first[p + 1] = table.first[p] + Ns[p];
+    table.formats[p] = formatIds[p];
+    uniform = uniform && formatIds[p] == formatIds[0];
+    kQuants = kQuants && (formatIds[p] == HIP_KQUANT_FORMAT_Q4_K ||
+                          formatIds[p] == HIP_KQUANT_FORMAT_Q5_K ||
+                          formatIds[p] == HIP_KQUANT_FORMAT_Q6_K);
   }
+  // Mixed formats run in one launch only where measured; otherwise the
+  // caller runs each format's parts on its own.
+  if (!uniform && (!kQuants || !kquantPartsFuseAvailable()))
+    return kNotTaken;
   DeviceLaunchInfo deviceInfo{};
   if (!getDeviceLaunchInfo(deviceInfo))
     return -1;
@@ -2481,13 +2758,19 @@ extern "C" int hip_kquant_matmul_q8_1_parts(
   const int64_t wavesPerBlock = threads / deviceInfo.waveSize;
   const int64_t grid =
       (table.first[parts] + wavesPerBlock - 1) / wavesPerBlock;
+  if (!uniform) {
+    (void)hipGetLastError();
+    hipLaunchKernelGGL(kquantMmvqMixedPartsKernel,
+                       dim3(static_cast<unsigned>(grid)), dim3(threads), 0,
+                       static_cast<hipStream_t>(stream),
+                       static_cast<const Q8_1Block *>(quantizedActivation),
+                       table, K);
+    return static_cast<int>(hipGetLastError());
+  }
   // One row: its Q8_1 sums are integers (hip/kquant_abi.h).
-  const int status = visitWeightFormat(formatId, true, [&](auto format) {
+  const int status = visitWeightFormat(formatIds[0], true, [&](auto format) {
     using Format = decltype(format);
     using Block = typename Format::Block;
-    for (int p = 0; p < parts; ++p)
-      if (reinterpret_cast<uintptr_t>(packedWeights[p]) % alignof(Block) != 0)
-        return -1;
     (void)hipGetLastError();
     hipLaunchKernelGGL((kquantMmvqPartsKernel<Block, Format::Dot>),
                        dim3(static_cast<unsigned>(grid)), dim3(threads), 0,
@@ -2499,10 +2782,80 @@ extern "C" int hip_kquant_matmul_q8_1_parts(
   if (status == kUnsupportedFormat) {
     std::fprintf(stderr, "[custom_kernels] hip_kquant_matmul_q8_1_parts: "
                          "unsupported format_id=%d\n",
-                 formatId);
+                 formatIds[0]);
     return -1;
   }
   return status;
+}
+
+// hip_kquant_matmul_q8_1_parts for two to eight rows: kquantMmvqColumnsKernel
+// over the weight rows of every part in one grid, bit-identical to a
+// hip_kquant_matmul_q8_1 per part. Returns -2 with nothing launched when the
+// shape, formats, device or HIPEP_KQUANT_PARTS_FUSE=0 do not take it.
+extern "C" int hip_kquant_matmul_q8_1_parts_columns(
+    void *stream, const void *quantizedActivation,
+    const void *const *packedWeights, float *const *outputs,
+    const int64_t *Ns, int parts, int64_t M, int64_t K, int64_t batchCount,
+    const int *formatIds) {
+  constexpr int kNotTaken = -2;
+  if (!stream || !quantizedActivation || !packedWeights || !outputs || !Ns ||
+      !formatIds || parts < 1 || parts > kMaxMmvqParts || M < 2 || M > 8 ||
+      batchCount < 1 || batchCount > 65535 || K <= 0 ||
+      K % kBlockElements != 0 ||
+      K / kQ8BlockElements > std::numeric_limits<int>::max() ||
+      reinterpret_cast<uintptr_t>(quantizedActivation) % alignof(Q8_1Block) !=
+          0 ||
+      !f32TensorSizesFit(M, 1, K, batchCount))
+    return kNotTaken;
+  MmvqParts table{};
+  table.count = parts;
+  bool uniformQ4K = true;
+  for (int p = 0; p < parts; ++p) {
+    const int format = formatIds[p];
+    if (!packedWeights[p] || !outputs[p] || Ns[p] <= 0 ||
+        Ns[p] > std::numeric_limits<unsigned>::max() - table.first[p] ||
+        !f32TensorSizesFit(M, Ns[p], K, batchCount) ||
+        (format != HIP_KQUANT_FORMAT_Q4_K && format != HIP_KQUANT_FORMAT_Q5_K &&
+         format != HIP_KQUANT_FORMAT_Q6_K) ||
+        !alignedForFormat(packedWeights[p], format) ||
+        !packedWeightSizeFits(format, Ns[p], K))
+      return kNotTaken;
+    table.weights[p] = packedWeights[p];
+    table.outputs[p] = outputs[p];
+    table.first[p + 1] = table.first[p] + Ns[p];
+    table.formats[p] = format;
+    uniformQ4K = uniformQ4K && format == HIP_KQUANT_FORMAT_Q4_K;
+  }
+  if (!kquantPartsFuseAvailable())
+    return kNotTaken;
+  const dim3 grid(static_cast<unsigned>(table.first[parts]),
+                  static_cast<unsigned>(batchCount));
+  auto *s = static_cast<hipStream_t>(stream);
+  const auto *q8 = static_cast<const Q8_1Block *>(quantizedActivation);
+  (void)hipGetLastError();
+  switch (M) {
+#define HIP_KQUANT_COLUMNS_PARTS(C)                                            \
+  case C:                                                                      \
+    if (uniformQ4K)                                                            \
+      hipLaunchKernelGGL(                                                      \
+          (kquantMmvqColumnsPartsKernel<C, HIP_KQUANT_FORMAT_Q4_K>), grid,     \
+          dim3(32), 0, s, q8, table, K);                                       \
+    else                                                                       \
+      hipLaunchKernelGGL((kquantMmvqColumnsPartsKernel<C, -1>), grid,          \
+                         dim3(32), 0, s, q8, table, K);                        \
+    break;
+    HIP_KQUANT_COLUMNS_PARTS(2)
+    HIP_KQUANT_COLUMNS_PARTS(3)
+    HIP_KQUANT_COLUMNS_PARTS(4)
+    HIP_KQUANT_COLUMNS_PARTS(5)
+    HIP_KQUANT_COLUMNS_PARTS(6)
+    HIP_KQUANT_COLUMNS_PARTS(7)
+    HIP_KQUANT_COLUMNS_PARTS(8)
+#undef HIP_KQUANT_COLUMNS_PARTS
+  default:
+    return kNotTaken;
+  }
+  return static_cast<int>(hipGetLastError());
 }
 
 extern "C" int hip_kquant_matmul_q8_1(
@@ -2642,6 +2995,19 @@ extern "C" int hip_kquant_swiglu_q8_1(
     std::fprintf(stderr, "[custom_kernels] hip_kquant_swiglu_q8_1: M>1 "
                          "requires sufficient output scratch\n");
     return -1;
+  }
+
+  // Three to eight rows, Q4_K gate and up, SwiGLU: one launch, no scratch
+  // round trip (the scratch is still required, as for the separate products,
+  // so callers see one contract whichever path runs).
+  if (activation == HIP_KQUANT_GLU_SILU &&
+      gateFormatId == HIP_KQUANT_FORMAT_Q4_K &&
+      upFormatId == HIP_KQUANT_FORMAT_Q4_K) {
+    const int fused = launchMmvqColumnsSwiGlu(
+        stream, static_cast<const Q8_1Block *>(quantizedActivation),
+        gateWeights, upWeights, output, M, N, K, batchCount);
+    if (fused != -2)
+      return fused;
   }
 
   auto *gateOutput = static_cast<float *>(outputScratch);
