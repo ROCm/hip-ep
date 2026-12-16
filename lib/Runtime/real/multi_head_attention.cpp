@@ -828,8 +828,8 @@ extern "C" int wrap_mha_flash_prefill(
             "%lld\n",
             (long long)key_batch, (long long)value_batch,
             (long long)output_batch, (long long)key_tokens,
-            (long long)value_tokens, (long long)output_tokens,
-            (long long)batch, (long long)tokens);
+            (long long)value_tokens, (long long)output_tokens, (long long)batch,
+            (long long)tokens);
     return fail(-1);
   }
   // The kernel is built on RDNA's wave32 WMMA; on wave64 it traps.

@@ -2939,9 +2939,8 @@ LogicalResult MhaFlashPrefillOp::verify() {
       return emitOpError("requires [B, N, S, D] keys and values of the "
                          "query's batch, heads, tokens and width");
   }
-  if (!agree((*output)[0], (*query)[0]) ||
-      !agree((*output)[1], (*query)[1]) || (*output)[2] != heads ||
-      (*output)[3] != width)
+  if (!agree((*output)[0], (*query)[0]) || !agree((*output)[1], (*query)[1]) ||
+      (*output)[2] != heads || (*output)[3] != width)
     return emitOpError("requires an output of the query's shape");
   const float scale = getScale().convertToFloat();
   if (!std::isfinite(scale) || scale <= 0.0f)
