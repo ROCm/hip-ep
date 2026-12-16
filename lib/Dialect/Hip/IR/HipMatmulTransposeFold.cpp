@@ -17,11 +17,10 @@
 // the transposed copy is never materialized. A Transpose that is already
 // folded (transB = 1) flips back to 0 when it feeds the operand a second time.
 //
-// The rewrite lives on the HIP ops, not in a frontend, so the ONNX and torch
-// flows share it. It runs in the tensor domain, on the canonicalizer that
-// Pipelines.cpp schedules before bufferization. The result type and the
-// destination are untouched: the product is the same matrix, only the operand
-// layout flag changes.
+// This is not a canonicalization: the rocMLIR flow fuses the Transpose into
+// its kernel and its int4 weights need transB = 0, so only the
+// hip-fold-transpose-into-matmul pass, which the rocMLIR head does not run,
+// applies these patterns. The result type and the destination are untouched.
 //===----------------------------------------------------------------------===//
 
 #include "HipTransposeUtilsInternal.h"
@@ -117,12 +116,9 @@ struct GemmB {
 
 } // namespace
 
-void MatmulOp::getCanonicalizationPatterns(RewritePatternSet &patterns,
-                                           MLIRContext *context) {
+void mlir::hip::populateFoldTransposeIntoMatmulPatterns(
+    RewritePatternSet &patterns) {
+  MLIRContext *context = patterns.getContext();
   patterns.add<FoldTransposeIntoOperands<MatmulOp, MatmulA, MatmulB>>(context);
-}
-
-void GemmOp::getCanonicalizationPatterns(RewritePatternSet &patterns,
-                                         MLIRContext *context) {
   patterns.add<FoldTransposeIntoOperands<GemmOp, GemmA, GemmB>>(context);
 }
