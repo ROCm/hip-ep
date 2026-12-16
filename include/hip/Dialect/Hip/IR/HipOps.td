@@ -964,6 +964,11 @@ def Hip_MatMulNBitsOp : Hip_DpsOp_WithInfer<"matmul_nbits", "Output", [AttrSized
       g_idx: GPTQ group ordering indices (deprecated)
       bias: output bias vector [N]
 
+    `row_offset` (default 0) uses rows [row_offset, row_offset + N) of B,
+    scales, zero_points and bias, so one weight can serve several GEMMs over
+    disjoint row ranges (see MatMulNBitsSplitSlicedOutput). A nonzero offset
+    needs static weight shapes with at least row_offset + N rows and no g_idx.
+
     Uses destination-passing style: output buffer is provided as argument.
 
     Example:
@@ -991,7 +996,8 @@ def Hip_MatMulNBitsOp : Hip_DpsOp_WithInfer<"matmul_nbits", "Output", [AttrSized
     I64Attr:$block_size,
     I64Attr:$accuracy_level,
     I64Attr:$zp_elem_size,  // zero_points element size: 1=uint8 packed, 2=fp16
-    DefaultValuedAttr<I64Attr, "2">:$scale_elem_size // scales element size in bytes: 2=fp16, 4=fp32
+    DefaultValuedAttr<I64Attr, "2">:$scale_elem_size, // scales element size in bytes: 2=fp16, 4=fp32
+    DefaultValuedAttr<I64Attr, "0">:$row_offset // first weight row used
   );
 
   let assemblyFormat = [{
@@ -1003,6 +1009,7 @@ def Hip_MatMulNBitsOp : Hip_DpsOp_WithInfer<"matmul_nbits", "Output", [AttrSized
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+  let hasVerifier = 1;
 
   // OpStateOpInterface: construct this MatMulNBits instance's per-session
   // zero_points unpack cache (MatmulNbitsState). No compile-time params — the
@@ -1280,18 +1287,25 @@ def Hip_QMoEOp : Hip_DpsOp_WithInfer<"qmoe", "Output", [AttrSizedOperandSegments
   let summary = "Quantized Mixture-of-Experts (com.microsoft QMoE)";
   let description = [{
     Implements the com.microsoft QMoE operator (ONNX v1.25+ compatible): quantized
-    Mixture-of-Experts with top-k expert routing and optional SwiGLU activation.
+    Mixture-of-Experts with top-k expert routing and expert activation.
 
     Routes each token to its top-k experts, performs quantized linear
     projections (fc1 gate+up, fc2 down) per expert with 2-bit or 4-bit
-    dequantization,
-    applies activation (SwiGLU by default), and combines expert outputs.
+    dequantization, applies the selected activation, and combines expert outputs.
 
-    SwiGLU formula (when swiglu_fusion=1, interleaved in fc1 output):
+    SwiGLU (swiglu_fusion=1, activation_type="swiglu", interleaved FC1 output):
       g, l = interleaved_split(fc1_out)
       G = clamp(g, max=swiglu_limit)
       L = clamp(l, -swiglu_limit, swiglu_limit)
       result = G * sigmoid(activation_alpha * G) * (L + activation_beta)
+
+    GeGLU (swiglu_fusion=1, activation_type="geglu") uses the same
+    interleaved gate/up layout and computes GELU_tanh(gate) * up. The
+    activation_alpha, activation_beta and swiglu_limit attributes apply only
+    to SwiGLU.
+    Gemma decode rounds FC1, the activation and FC2 to FP16, then accumulates
+    weighted expert outputs in ascending expert-ID order with FP16 rounding.
+    Dense hip.geglu uses contiguous value/gate halves and exact erf GELU.
 
     relu2 formula (when swiglu_fusion=0 and activation_type="relu2", so fc1
     has no gate/linear split):
@@ -8159,6 +8173,96 @@ def Hip_KQuantMulMatIdWeightedSumQ8_1Op :
     $expert_ids `,` $route_weights `:` type($quantized_activation) `,`
     type($packed_weights) `,` type($expert_ids) `,` type($route_weights) `)`
     `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
+def Hip_GatedDeltaNetGgmlOp : Hip_DpsOp_AutoReify<"gated_delta_net_ggml"> {
+  let summary = "GGML's gated delta rule, with the states it keeps";
+  let description = [{
+    GGML's GATED_DELTA_NET on F32 `query` and `key` `[B, T, Hk, D]`,
+    `value` `[B, T, Hv, D]`, `gate` and `beta` `[B, T, Hv, 1]` and the
+    initial `state` `[B, Hv, D, D]` (row v of a head the state of value
+    channel v): per value head h (query and key head h mod Hk), for each
+    token, S = exp(gate) S; S[v] += k beta (v - S[v] . k); out[v] =
+    S[v] . q / sqrt(D). `output` `[1, 1, B * T + snapshots * B * D, Hv * D]`
+    holds the attention and then the state after each of the last
+    `snapshots` tokens, the newest first; slots past the step's tokens are
+    not written. `D` is 32, 64, 128 or 256.
+
+    ```mlir
+    hip.gated_delta_net_ggml(%ctx)
+        ins(%q, %k, %v, %g, %b, %s : memref<1x?x16x128xf32, 1>, ...)
+        outs(%out : memref<1x1x?x4096xf32, 1>) {snapshots = 4 : i64}
+    ```
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$query,
+    Hip_TensorOrMemRef:$key,
+    Hip_TensorOrMemRef:$value,
+    Hip_TensorOrMemRef:$gate,
+    Hip_TensorOrMemRef:$beta,
+    Hip_TensorOrMemRef:$state,
+    Hip_TensorOrMemRef:$output,
+    I64Attr:$snapshots
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $query `,` $key `,` $value `,` $gate `,` $beta `,`
+    $state `:` type($query) `,` type($key) `,` type($value) `,` type($gate)
+    `,` type($beta) `,` type($state) `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
+def Hip_GatedDeltaNetGgmlCacheOp
+    : Hip_DpsOp_AutoReify<"gated_delta_net_ggml_cache",
+                          [AttrSizedOperandSegments]> {
+  let summary = "GGML's gated delta rule, its states kept in a cache";
+  let description = [{
+    `hip.gated_delta_net_ggml`, the states written into `outputs[1]`, an F32
+    cache, instead of after the attention in `outputs[0]` (whose rows past
+    the attention are left as they are): the state after the step's last
+    token but n at element `first_element + n * slot_stride`, a sequence's
+    `Hv * D * D` after the one before, for n below `snapshots`; the rest of
+    the cache is what it was: `outputs[1]`'s, or, given, `cache`'s (copied
+    unless it is `outputs[1]`'s buffer, as a state updated in place is). It
+    is GGML's copy of the snapshots into the cache's slots, done as the
+    kernel goes: a state written in place is read by the threads that write
+    it before they do.
+
+    ```mlir
+    hip.gated_delta_net_ggml_cache(%ctx)
+        ins(%q, %k, %v, %g, %b, %s : memref<1x?x16x128xf32, 1>, ...)
+        outs(%out, %cache : memref<1x1x?x4096xf32, 1>,
+             memref<1x1x16x524288xf32, 1>)
+        {snapshots = 16 : i64, first_element = 0 : i64,
+         slot_stride = 524288 : i64}
+    ```
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$query,
+    Hip_TensorOrMemRef:$key,
+    Hip_TensorOrMemRef:$value,
+    Hip_TensorOrMemRef:$gate,
+    Hip_TensorOrMemRef:$beta,
+    Hip_TensorOrMemRef:$state,
+    Optional<Hip_TensorOrMemRef>:$cache,
+    Variadic<Hip_TensorOrMemRef>:$outputs,
+    I64Attr:$snapshots,
+    I64Attr:$first_element,
+    I64Attr:$slot_stride
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $query `,` $key `,` $value `,` $gate `,` $beta `,`
+    $state `:` type($query) `,` type($key) `,` type($value) `,` type($gate)
+    `,` type($beta) `,` type($state) `)`
+    (`cache` `(` $cache^ `:` type($cache) `)`)?
+    `outs` `(` $outputs `:` type($outputs) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
   let hasVerifier = 1;

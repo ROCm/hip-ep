@@ -106,6 +106,12 @@ struct Context {
     r->src[0] = a, r->src[1] = b;
     return r;
   }
+  Tensor *mulMatId(const Tensor *as, const Tensor *b, const Tensor *ids) {
+    Tensor *r = tensor(kF32, {as->ne[1], ids->ne[0], b->ne[2], 1});
+    r->op = "MUL_MAT_ID";
+    r->src[0] = as, r->src[1] = b, r->src[2] = ids;
+    return r;
+  }
   Tensor *add(const Tensor *a, const Tensor *b) {
     Tensor *r = like(a);
     r->op = "ADD";
@@ -549,6 +555,23 @@ void testRoutingSymbols() {
         "its width is the gate's");
 }
 
+/// llama.cpp's sampling reads each sampled row of the logits at a fixed
+/// offset: code of any number of rows is code of at least as many as the
+/// furthest row read needs, and only runs splits that have them.
+void testViewsBoundSymbol() {
+  Context c;
+  Tensor *x = c.named(c.tensor(kF32, {16, 5}), "ROCm0#result_norm#0");
+  Tensor *head = c.named(c.tensor(kF32, {16, 8}), "output.weight");
+  Tensor *logits = c.mulMat(head, x);
+  Tensor *row = c.view2d(logits, 8, 1, logits->nb[1], 3 * logits->nb[1]);
+  const SplitDescBuilder split(Context::forward({c.softMax(row)}),
+                               {"output.weight"});
+  const capture::SymbolSpec spec = deriveSymbols(split);
+  const auto *rows = symbolAt(spec, split.indexOf(x), 1);
+  check(rows != nullptr, "the step's rows are a symbol");
+  check(rows && rows->minimum == 4, "the fourth row read needs four rows");
+}
+
 /// Rows written by parts, each a column range of one state (llama.cpp's
 /// DFlash target writes each layer's input to its own range): one write of
 /// the joined rows, the state's whole.
@@ -728,6 +751,15 @@ void testSupportedOps() {
   };
   check(supported(c.mulMat(a, b)), "a product by a packed weight");
   check(!supported(c.mulMat(b, a)), "no product of a packed activation");
+  Tensor *experts = c.tensor(kQ4K, {256, 8, 4});
+  Tensor *routed = c.tensor(kF32, {256, 1, 3});
+  Tensor *ids = c.tensor(kI32, {2, 3});
+  check(supported(c.mulMatId(experts, routed, ids)),
+        "the experts' products by packed experts");
+  check(!supported(c.mulMatId(c.tensor(kF16, {256, 8, 4}), routed, ids)),
+        "none by f16 experts (no lowering takes them)");
+  check(!supported(c.mulMatId(experts, c.tensor(kF16, {256, 1, 3}), ids)),
+        "none of f16 activations");
   check(supported(c.add(b, b)), "a sum");
   Tensor *h = c.tensor(kBF16, {256, 4});
   check(!supported(c.add(h, h)), "no bf16 sum (the runtime has none)");
@@ -789,6 +821,7 @@ int main() {
   testReshapeFixesWidth();
   testMergedViewFixesHeads();
   testRoutingSymbols();
+  testViewsBoundSymbol();
   testPartialRowWrites();
   testDescriptionOrder();
   testDynamicSignature();
