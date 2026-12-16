@@ -10,8 +10,8 @@ the command is charged to the innermost ROCTx range open on that thread at that
 moment. Host time cannot be used directly, because GPU work runs after the host
 range that enqueued it has closed.
 
-All timestamps are QPC nanoseconds. ``validate`` checks that assumption on
-every run: a command cannot start before the call that issued it.
+Each collector supplies nanosecond timestamps on a common host and device
+clock. ``validate`` checks that a GPU command starts after its issuing call.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ import json
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 
@@ -41,6 +42,16 @@ class Range:
     parent: int  # index into Trace.ranges, -1 at the root
 
 
+class NativeActivity(NamedTuple):
+    pid: int
+    correlation_id: int
+    dispatch_id: int | None
+    grid: dict | None
+    workgroup: dict | None
+    copy_direction: str | None = None
+    copy_bytes: int | None = None
+
+
 @dataclass
 class Trace:
     meta: dict
@@ -56,6 +67,8 @@ class Trace:
     # correlation id -> "name=value ..." call arguments; only ktrace spools have
     # them (the shim does not marshal arguments).
     api_args: dict[int, str] = field(default_factory=dict)
+    # Sequence index -> native activity identity and dispatch geometry.
+    activity: dict[int, NativeActivity] = field(default_factory=dict)
     unbalanced_pops: int = 0
     # Filled by attribute(): per op, index of innermost range (-1 if none).
     op_range: np.ndarray | None = None
@@ -194,6 +207,14 @@ def build(recs: np.ndarray, meta: dict) -> Trace:
 
 
 def load(out_dir: Path) -> Trace:
+    out_dir = Path(out_dir)
+    metadata = out_dir / "metadata.json"
+    if metadata.is_file():
+        from . import rocprofv3
+
+        meta = json.loads(metadata.read_text(encoding="utf-8"))
+        if meta.get("tracer") == rocprofv3.TRACER:
+            return rocprofv3.load(out_dir, meta)
     recs, meta = load_journal(out_dir)
     return build(recs, meta)
 
@@ -209,7 +230,7 @@ def attribute(tr: Trace) -> None:
     api = np.sort(tr.api, order="corr")
     idx = np.searchsorted(api["corr"], tr.ops["corr"])
     idx = np.clip(idx, 0, len(api) - 1)
-    hit = api["corr"][idx] == tr.ops["corr"]
+    hit = (tr.ops["corr"] != 0) & (api["corr"][idx] == tr.ops["corr"])
     tr.op_tid[hit] = api["tid"][idx[hit]]
     tr.op_enter[hit] = api["enter"][idx[hit]]
 
@@ -261,6 +282,19 @@ def validate(tr: Trace) -> dict:
         out["ops_attributed"] = int((tr.op_range >= 0).sum())
     bad = tr.ops["end"] < tr.ops["begin"]
     out["negative_durations"] = int(bad.sum())
+    if tr.meta.get("tracer") == "rocprofv3":
+        hit = (
+            tr.op_enter > 0
+            if tr.op_enter is not None
+            else np.zeros(len(tr.ops), dtype=bool)
+        )
+        out.update(
+            dropped=None,
+            ops_without_api=int((~hit).sum()),
+            unnamed_markers=tr.meta["unnamed_markers"],
+            process_ranges=tr.meta["process_ranges"],
+            missing_copy_sizes=tr.meta["missing_copy_sizes"],
+        )
     return out
 
 
@@ -391,12 +425,17 @@ def write_report(tr: Trace, out_dir: Path, top: int = 30) -> Path:
             f"WARNING: {v['dropped']} records were dropped (ring full); totals are low."
         )
     busy, span = s["gpu_busy_ns"], s["gpu_span_ns"]
-    lines.append(
-        f"GPU busy {busy / 1e6:.3f} ms over a {span / 1e6:.3f} ms span "
-        f"({100 * busy / span if span else 0:.1f}%); "
-        f"session setup (before the first range) {s['setup_gpu_ns'] / 1e6:.3f} ms; "
-        f"unattributed during the run {s['unattributed_gpu_ns'] / 1e6:.3f} ms"
-    )
+    if h.get("tracer") == "rocprofv3":
+        lines.append(
+            f"Sum of GPU activity durations {busy / 1e6:.3f} ms over a {span / 1e6:.3f} ms span"
+        )
+    else:
+        lines.append(
+            f"GPU busy {busy / 1e6:.3f} ms over a {span / 1e6:.3f} ms span "
+            f"({100 * busy / span if span else 0:.1f}%); "
+            f"session setup (before the first range) {s['setup_gpu_ns'] / 1e6:.3f} ms; "
+            f"unattributed during the run {s['unattributed_gpu_ns'] / 1e6:.3f} ms"
+        )
     lines += [
         "",
         "Op families (by GPU time)",
@@ -460,7 +499,8 @@ def write_dispatches(tr: Trace, path: Path) -> None:
     if tr.op_range is None:
         attribute(tr)
     t0 = int(tr.ops["begin"].min()) if len(tr.ops) else 0
-    with Path(path).open("w", newline="") as fh:
+    native = tr.meta.get("tracer") == "rocprofv3"
+    with Path(path).open("w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
         w.writerow(
             [
@@ -475,25 +515,65 @@ def write_dispatches(tr: Trace, path: Path) -> None:
                 "op_range",
                 "graph",
             ]
+            + (
+                [
+                    "pid",
+                    "native_corr",
+                    "dispatch_id",
+                    "device",
+                    "grid",
+                    "workgroup",
+                    "api_matched",
+                    "phase",
+                    "copy_direction",
+                ]
+                if native
+                else []
+            )
         )
         for i, o in enumerate(tr.ops):
             ri = int(tr.op_range[i])
             oi, gi = _innermost_op_range(tr, ri), _graph_range(tr, ri)
             what = tr.name(o["aux"]) if o["op"] == OP_DISPATCH else int(o["aux"])
-            w.writerow(
-                [
-                    i,
-                    OP_NAMES.get(int(o["op"]), int(o["op"])),
-                    int(o["queue"]),
-                    int(o["corr"]),
-                    f"{(int(o['begin']) - t0) / 1e3:.3f}",
-                    f"{(int(o['end']) - int(o['begin'])) / 1e3:.3f}",
-                    what,
-                    int(tr.op_tid[i]),
-                    tr.ranges[oi].name if oi >= 0 else "",
-                    op_family(tr.ranges[gi].name) if gi >= 0 else "",
+            fields = [
+                i,
+                OP_NAMES.get(int(o["op"]), int(o["op"])),
+                int(o["queue"]),
+                int(o["corr"]),
+                f"{(int(o['begin']) - t0) / 1e3:.3f}",
+                f"{(int(o['end']) - int(o['begin'])) / 1e3:.3f}",
+                what,
+                int(tr.op_tid[i]),
+                tr.ranges[oi].name if oi >= 0 else "",
+                op_family(tr.ranges[gi].name) if gi >= 0 else "",
+            ]
+            if native:
+                info = tr.activity[int(o["seq"])]
+                if o["op"] == OP_COPY:
+                    fields[6] = info.copy_bytes
+                phase = phase_range(tr, ri)
+                fields += [
+                    info.pid,
+                    info.correlation_id,
+                    info.dispatch_id,
+                    int(o["device"]) or None,
+                    json.dumps(info.grid) if info.grid is not None else None,
+                    json.dumps(info.workgroup) if info.workgroup is not None else None,
+                    bool(tr.op_enter[i]),
+                    phase.name if phase else None,
+                    info.copy_direction,
                 ]
-            )
+            w.writerow(fields)
+
+
+def phase_range(tr: Trace, index: int) -> Range | None:
+    """Find the workload's enclosing phase, if the driver marked one."""
+    while index >= 0:
+        rg = tr.ranges[index]
+        if rg.name.startswith("phase."):
+            return rg
+        index = rg.parent
+    return None
 
 
 # ---- rocprofv3 export ----------------------------------------------------------

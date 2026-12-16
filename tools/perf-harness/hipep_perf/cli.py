@@ -145,7 +145,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     s.add_argument("--json", type=Path)
 
-    t = sub.add_parser("trace", help="run under the trace shim / post-process")
+    t = sub.add_parser("trace", help="collect and analyze HIP traces")
     tsub = t.add_subparsers(dest="tcmd", required=True)
     tr = tsub.add_parser("run")
     tr.add_argument("metric", choices=("ttft", "tps"))
@@ -297,7 +297,11 @@ def main(argv: list[str] | None = None) -> int:
         from . import traced
 
         if a.tcmd == "report":
-            print(traced.postprocess(a.out, api_slices=a.api_slices).read_text())
+            try:
+                report = traced.postprocess(a.out, api_slices=a.api_slices)
+            except (OSError, ValueError) as exc:
+                ap.exit(1, f"{exc}\n")
+            print(report.read_text(encoding="utf-8"))
             return 0
         if a.tcmd == "finalize-ktrace":
             from . import ktrace_ref, rocprof
@@ -313,6 +317,40 @@ def main(argv: list[str] | None = None) -> int:
             )
             if a.json:
                 a.json.write_text(json.dumps(res, indent=2, default=list))
+            return 0
+        if sys.platform == "linux":
+            from . import rocprofv3
+
+            if a.tcmd != "cmd":
+                ap.error("Linux collection uses trace cmd --out DIR -- COMMAND")
+            if (
+                _fence(a)
+                or a.sqtt_marker
+                or a.fence_skip
+                or a.fence_after_runs
+                or a.fence_graph
+                or a.fence_ms != 200
+            ):
+                ap.error("rocprofv3 does not support Windows shim fencing or SQTT")
+            cmd = a.command[1:] if a.command[:1] == ["--"] else a.command
+            if not cmd:
+                ap.error("trace cmd needs a command after --")
+            meta = rocprofv3.run_command(env, cmd, a.out, api=not a.no_api)
+            rc = meta["exit_code"]
+            if rc:
+                ap.exit(
+                    rc if rc > 0 else 128 - rc,
+                    f"rocprofv3 exited with {rc}. See {a.out / 'target.log'}.\n",
+                )
+            if not meta["attached"]:
+                ap.exit(
+                    1, f"rocprofv3 produced no capture. See {a.out / 'target.log'}.\n"
+                )
+            try:
+                report = traced.postprocess(a.out)
+            except (OSError, ValueError) as exc:
+                ap.exit(1, f"{exc}\n")
+            print(report.read_text(encoding="utf-8"))
             return 0
         if a.tcmd == "cmd":
             cmd = a.command[1:] if a.command[:1] == ["--"] else a.command

@@ -2,12 +2,45 @@
 Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 Licensed under the MIT License.
 -->
-# perf-harness: the hip-ep performance toolkit (Windows)
+# perf-harness: the hip-ep performance toolkit
 
 Find the next thing worth optimising, size it before writing kernel code, and
 prove the change afterwards. Everything is Python (`hipep_perf`) except the
 trace shim, which only exists in profiling builds. Design and contracts:
 [docs/design/perf-toolkit.md](../../docs/design/perf-toolkit.md).
+
+## Linux activity tracing
+
+From `tools/perf-harness`, install the Python requirements and start the
+workload with its usual runtime environment:
+
+```bash
+python3 -m pip install -r requirements.txt
+python3 -m hipep_perf trace cmd --out ./capture -- python3 /path/to/workload.py
+python3 -m hipep_perf trace report ./capture
+```
+
+The collector selects `HIPEP_ROCPROFV3`, then `$THEROCK_DIST/bin/rocprofv3` if
+present, then `rocprofv3` on `PATH`. Use the profiler from the workload's ROCm
+installation. The collector sets `HIPDNN_EP_ROCTX=1` and selects that
+installation's ROCTx library. Use `HIPDNN_EP_ROCTX_LIB` for a custom library
+location. A normal hipEP build with ROCTx support can emit operator and graph
+labels. Other programs still get a GPU activity report. `--no-api` suppresses
+HIP API collection and therefore disables launch attribution.
+
+Use a fresh output directory for each capture. `raw/` holds native JSON and
+`target.log` holds the application and profiler logs. The report, dispatch CSV,
+and Perfetto timeline can be rebuilt from those captures. To get phase totals,
+wrap each phase in a ROCTx push/pop range on the thread launching the work.
+Names such as `phase.prefill.0` and `phase.prefill.8192` roll up under
+`prefill` in `trace_phases.json`, which includes GPU active time, kernel sums,
+operator coverage, and the byte counts of recorded HIP copies. Those bytes
+describe transfers seen by the profiler. Run throughput measurements directly
+without the profiler. See AMD's [rocprofv3 documentation][rocprofv3-docs].
+
+[rocprofv3-docs]: https://rocm.docs.amd.com/projects/rocprofiler-sdk/en/latest/how-to/using-rocprofv3.html
+
+## Windows setup
 
 ```powershell
 cd tools\perf-harness

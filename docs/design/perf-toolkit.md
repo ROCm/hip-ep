@@ -2,7 +2,20 @@
 Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 Licensed under the MIT License.
 -->
-# Performance toolkit design (Windows)
+# Performance toolkit design
+
+## Linux collection
+
+`trace cmd` runs the target under the ROCm installation's `rocprofv3`. The
+collector saves native JSON and a run manifest. The JSON reader feeds the
+shared trace parser and reports, using process-local correlation IDs to match
+HIP calls with asynchronous dispatches. Nested ROCTx thread intervals retain
+the hipEP graph and operator boundaries. Commands without a matching HIP call
+remain unattributed. Optional driver ranges named `phase.<name>` add a
+per-phase summary with interval unions and HIP copy payloads. The raw JSON
+retains the full native schema.
+
+## Windows collection
 
 `tools/perf-harness` is the performance toolkit for hip-ep on Windows. It is a
 Python package (`hipep_perf`) plus one native piece, the trace shim, which is

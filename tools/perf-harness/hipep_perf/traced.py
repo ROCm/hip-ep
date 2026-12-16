@@ -135,7 +135,12 @@ def postprocess(
         trace.write_chrome(tr, out_dir / "trace_chrome.json", api=api_slices)
     if pftrace:
         trace.write_pftrace(tr, out_dir / "trace.pftrace")
-    trace.write_rocprof(tr, out_dir)
+    if tr.meta.get("tracer") == "rocprofv3":
+        from . import rocprofv3
+
+        rocprofv3.write_phase_report(tr, out_dir, rep)
+    else:
+        trace.write_rocprof(tr, out_dir)
     (out_dir / "trace_validation.json").write_text(
         json.dumps(trace.validate(tr), indent=2)
     )
