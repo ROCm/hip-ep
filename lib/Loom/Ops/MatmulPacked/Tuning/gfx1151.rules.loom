@@ -107,6 +107,10 @@ func.decl pure @hip_decoder_qualified_f32_wide_qkv(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f32_wide_ffn(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f32_block_pair(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f32_block_pair_columns(%format: index) -> (i1)
+func.decl pure @hip_decoder_staged_codebook(%format: index) -> (i1)
+func.decl pure @hip_decoder_sign_codebook_columns(%format: index) -> (i1)
+func.decl pure @hip_decoder_grouped_scale_codebook(%format: index) -> (i1)
+func.decl pure @hip_decoder_block_caches(%format: index) -> (i1, i1)
 
 // One F16 row column per wave for every decoder: the paired-row preference
 // was slower on Strix Halo (T47 W2: 168 points, rule on / off 1.08).
@@ -145,6 +149,43 @@ func.def public pure inline @hip_matmul_f32_wmma_min_rows(%format: index, %n: in
   %narrow_rows = index.max %capped_rows, %default_rows : index
   %min_rows = scf.select %wide, %short_rows, %narrow_rows : index
   func.return %min_rows : index
+}
+
+// Rows up to which a square32 table choice yields to the built-in schedule
+// (0: never). The table was measured with Q4_K before the native-block row
+// tiles existed; its square32 entries at small M suit decoders without row
+// tiles (codebook decoders, which keep every entry) but not the others, up to
+// 4 rows when each row has at least 5 blocks (with fewer, most of each row
+// tile's lanes idle). Decoders whose block headers the cores cache stop at 2
+// rows from 65536 columns. Below 1536 columns nothing was measured.
+// Diff-timed on Strix Halo at all 757 changed points of Q4_0, Q1_0, Q2_K,
+// IQ4_XS, Q8_0, Q4_K, Q5_K and Q6_K (alternating processes, two each):
+// 0.61 of the square32 time (geomean), worst 0.99, none slower beyond noise.
+func.def public pure inline @hip_matmul_f32_row_tiles_over_square32(%format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index) -> (index) {
+  %zero = index.constant 0 : index
+  %staged = func.call pure @hip_decoder_staged_codebook(%format) : (index) -> (i1)
+  %signs = func.call pure @hip_decoder_sign_codebook_columns(%format) : (index) -> (i1)
+  %grouped = func.call pure @hip_decoder_grouped_scale_codebook(%format) : (index) -> (i1)
+  %staged_or_signs = scalar.ori %staged, %signs : i1
+  %codebook = scalar.ori %staged_or_signs, %grouped : i1
+  %header, %halves = func.call pure @hip_decoder_block_caches(%format) : (index) -> (i1, i1)
+  %cached = scalar.ori %header, %halves : i1
+  %very_wide_columns = index.constant 65536 : index
+  %very_wide = index.cmp uge, %n, %very_wide_columns : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %cached_rows = scf.select %very_wide, %c2, %c4 : index
+  %tiled_rows = scf.select %cached, %cached_rows, %c4 : index
+  %rows = scf.select %codebook, %zero, %tiled_rows : index
+  %min_columns = index.constant 1536 : index
+  %wide = index.cmp uge, %n, %min_columns : index
+  %blocks = index.div %k, %block_elements : index
+  %min_blocks = index.constant 5 : index
+  %enough_blocks = index.cmp uge, %blocks, %min_blocks : index
+  %measured = scalar.andi %wide, %enough_blocks : i1
+  %limit = scf.select %measured, %rows, %zero : index
+  func.return %limit : index
 }
 
 func.def pure inline @hip_gfx1151_prefill_measured_format(%format: index) -> (i1) {
