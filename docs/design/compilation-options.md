@@ -141,6 +141,59 @@ fusion skips. A complete specialization prints 0.
 The `hip-compiler` and `hip-rocmlir-compiler` CLIs take
 `--input-shape <name>:<d0>x<d1>x...` (repeatable).
 
+### Dynamic batch
+
+A model whose batch dimension is dynamic compiles, by default, once with the
+batch unknown. The rocMLIR fusion takes static shapes only, so that artifact
+runs every convolution on the generic kernels. Two provider options, with the
+names and meaning of the AMD GPU EP's MIGraphX backend, make the EP also
+compile static copies ("specializations") for chosen batch sizes. Off by
+default.
+
+| Provider option | Env var | Meaning |
+|-----------------|---------|---------|
+| `max_dynamic_batch` | `HIPDNN_EP_MAX_DYNAMIC_BATCH` | `N` > 0: buckets 1, 2, 4, ... up to the first power of two at or above `N`. `0` (default): off. |
+| `compile_batches` | `HIPDNN_EP_COMPILE_BATCHES` | Comma-separated buckets. With `max_dynamic_batch`, entries above it are dropped and the max is added; alone, its largest entry is the max. |
+
+Session creation (level-1 pass, `compile_batch_specializations` in
+`pass_main.cpp`) compiles the generic artifact as before and then, if the
+options are set, one artifact per bucket (`model_compiled_b<N>`) through
+`input_shapes`, fixing dim 0 of every input whose dim 0 is dynamic. It keeps
+the ONNX bytecode (`model_onnx.mlirbc`) in the session file system and lists
+the buckets in `Metadata.specializations`, with `Metadata.source_bytecode` and
+`Metadata.batch_independent`. With either option set, `GetCapability` copies
+every initializer into the serialized IR (the effect of a maximal
+`XLNX_ABI_2_0_CLONE_EXTERNAL_DATA_THRESHOLD`): an initializer referenced by
+address is released once the session is compiled, so a kept bytecode that
+pointed at one would compile garbage weights later. The options are ignored, with a warning, unless
+rocMLIR is on and every input's only dynamic dim is dim 0: a model with a
+symbolic sequence length or image size (an LLM) compiles exactly as without
+them.
+
+At run time `MlirCustomOp` serves batch `B` (dim 0 of the batch inputs):
+
+1. a specialization compiled for `B` runs as is;
+2. otherwise, when `Metadata.batch_independent` is set, the smallest bucket
+   above `B` runs with the inputs padded by zero rows, and ORT gets the first
+   `B` rows of each output;
+3. otherwise (above the largest bucket, or a model whose ops mix samples) an
+   exact specialization for `B` is compiled on that call, holding the
+   session's compute lock, and kept for the session;
+4. batch 0, batch inputs that disagree on the batch, and a failed compile run
+   the generic artifact, with a one-time warning per batch.
+
+`batch_independent` comes from `hip::compiler::isBatchIndependent` (pass
+`hip-check-batch-independence`), which follows the batch axis through an
+allow-list of ONNX ops and rejects anything else that reads a batched value.
+Each compile logs `dynamic batch: compiled batch <N> in <s> s` and, with
+`HIPDNN_EP_TIMING=1`, prints `[dynamic-batch] compiled batch <N>: <s>s`.
+
+Differences from the MIGraphX backend: it pads every batch without an
+independence check and repeats the last row; hip-ep pads only when the check
+passes, with zero rows, and compiles under the session's compute lock. The
+bucket compiles reuse autotune results only through the rocMLIR problem cache
+(`HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW`), so each bucket tunes its own kernels.
+
 ---
 
 ## Usage

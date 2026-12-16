@@ -1,0 +1,236 @@
+#
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# Licensed under the MIT License.
+#
+
+"""Dynamic batch: max_dynamic_batch / compile_batches (rocMLIR flow).
+
+A model with a dynamic batch normally compiles once with the batch unknown,
+which keeps every convolution off rocMLIR. With the options set, the EP also
+compiles one static copy per batch bucket. A batch between buckets runs padded
+up to the next bucket when no op mixes samples, and gets its own compile
+otherwise; a batch above the largest bucket is compiled on first use and kept.
+A model with any other symbolic input dim (a sequence length) is left alone.
+
+Each case runs in a child process with HIPDNN_EP_TIMING=1, which prints one
+"[dynamic-batch] compiled batch N" line per compile, and checks every output
+against ONNX Runtime's CPU EP.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+from onnx import TensorProto, helper, numpy_helper
+
+from framework.onnx_utils import make_model_from_nodes
+from framework.ort_ep_backend import _parse_ep_options
+
+# Child: one session, the given input shapes in order, each compared with the
+# CPU EP. Prints one JSON line with the max abs difference per run.
+_CHILD = r"""
+import json, sys
+import numpy as np
+import onnxruntime as ort
+model, ref, dll, name, options, config, shapes = json.loads(sys.argv[1])
+ort.register_execution_provider_library(name, dll)
+device = [d for d in ort.get_ep_devices() if d.ep_name == name]
+so = ort.SessionOptions()
+so.log_severity_level = 3
+so.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+for key, value in config.items():
+    so.add_session_config_entry(key, value)
+so.add_provider_for_devices(device, options)
+sess = ort.InferenceSession(model, sess_options=so)
+cpu = ort.InferenceSession(ref, providers=["CPUExecutionProvider"])
+inp = sess.get_inputs()[0].name
+diffs = []
+for i, shape in enumerate(shapes):
+    x = np.random.default_rng(i).standard_normal(shape).astype(np.float32)
+    got = sess.run(None, {inp: x})
+    want = cpu.run(None, {inp: x})
+    diffs.append(max(
+        float(np.abs(g - w).max()) if g.shape == w.shape else float("inf")
+        for g, w in zip(got, want)))
+print("RESULT " + json.dumps(diffs), flush=True)
+"""
+
+_COMPILED = re.compile(r"\[dynamic-batch\] compiled batch (\d+):")
+
+
+def _qdq_conv(tail: list | None = None):
+    """[batch, 8, 16, 16] -> Q/DQ -> Conv 3x3 -> Relu -> Q/DQ (-> tail)."""
+    s = numpy_helper.from_array(np.array(0.05, np.float32), "s")
+    z = numpy_helper.from_array(np.array(0, np.int8), "z")
+    rng = np.random.default_rng(3)
+    w = numpy_helper.from_array(rng.integers(-8, 8, [8, 8, 3, 3]).astype(np.int8), "w")
+    ws = numpy_helper.from_array(np.array(0.02, np.float32), "ws")
+    nodes = [
+        helper.make_node("QuantizeLinear", ["x", "s", "z"], ["xq"]),
+        helper.make_node("DequantizeLinear", ["xq", "s", "z"], ["xd"]),
+        helper.make_node("DequantizeLinear", ["w", "ws", "z"], ["wd"]),
+        helper.make_node("Conv", ["xd", "wd"], ["c"], pads=[1, 1, 1, 1]),
+        helper.make_node("Relu", ["c"], ["r"]),
+        helper.make_node("QuantizeLinear", ["r", "s", "z"], ["rq"]),
+        helper.make_node(
+            "DequantizeLinear", ["rq", "s", "z"], ["y" if not tail else "t"]
+        ),
+    ] + (tail or [])
+    return make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, ["batch", 8, 16, 16])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, ["batch", 8, 16, 16])],
+        [s, z, w, ws],
+    )
+
+
+def _run(request, model_runner, model, shapes, env, config=None, session_model=None):
+    """Run `shapes` through one EP session of `model` (or of `session_model`,
+    an EPContext model made from it) in a child process. Returns the max abs
+    difference from the CPU EP per run and the batches compiled."""
+    dll = request.config.getoption("--ep-dll")
+    if not dll:
+        pytest.skip("--ep-dll not given")
+    path = model_runner._next_subdir() / "model.onnx"
+    path.write_bytes(model.SerializeToString())
+    args = [
+        str(session_model or path),
+        str(path),
+        dll,
+        request.config.getoption("--ep-name"),
+        _parse_ep_options(request.config.getoption("--ep-option")),
+        config or {},
+        shapes,
+    ]
+    child_env = dict(os.environ, HIPDNN_EP_TIMING="1", HIPDNN_EP_STRICT="1", **env)
+    proc = subprocess.run(
+        [sys.executable, "-c", _CHILD, json.dumps(args)],
+        env=child_env,
+        capture_output=True,
+        text=True,
+        timeout=1800,
+    )
+    lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("RESULT ")]
+    assert proc.returncode == 0 and lines, proc.stdout[-2000:] + proc.stderr[-4000:]
+    compiled = [int(b) for b in _COMPILED.findall(proc.stderr)]
+    return json.loads(lines[0][7:]), compiled
+
+
+@pytest.mark.usefixtures("rocmlir_flow")
+def test_buckets_pad_and_compile_above_max(request, model_runner):
+    """Buckets 1 and 4 at session creation; 3 and 2 pad to 4; 6 is compiled
+    on its first run and reused on its second."""
+    shapes = [[b, 8, 16, 16] for b in (1, 4, 3, 2, 6, 6, 1)]
+    diffs, compiled = _run(
+        request,
+        model_runner,
+        _qdq_conv(),
+        shapes,
+        {"HIPDNN_EP_COMPILE_BATCHES": "1,4"},
+    )
+    assert compiled == [1, 4, 6]
+    assert max(diffs) <= 0.05 + 1e-6, diffs  # at most one quantization step
+
+
+@pytest.mark.usefixtures("rocmlir_flow")
+def test_max_dynamic_batch_power_of_two(request, model_runner):
+    """max_dynamic_batch=3 compiles 1, 2 and 4; batch 3 pads to 4."""
+    shapes = [[b, 8, 16, 16] for b in (3, 1, 2, 4)]
+    diffs, compiled = _run(
+        request,
+        model_runner,
+        _qdq_conv(),
+        shapes,
+        {"HIPDNN_EP_MAX_DYNAMIC_BATCH": "3"},
+    )
+    assert compiled == [1, 2, 4]
+    assert max(diffs) <= 0.05 + 1e-6, diffs
+
+
+@pytest.mark.usefixtures("rocmlir_flow")
+def test_batch_mixing_model_is_not_padded(request, model_runner):
+    """Subtracting the mean over the batch mixes samples, so padding batch 3
+    to 4 would change every row: batch 3 gets its own compile instead."""
+    tail = [
+        helper.make_node("ReduceMean", ["t"], ["m"], axes=[0], keepdims=1),
+        helper.make_node("Sub", ["t", "m"], ["y"]),
+    ]
+    shapes = [[b, 8, 16, 16] for b in (3, 4)]
+    diffs, compiled = _run(
+        request,
+        model_runner,
+        _qdq_conv(tail),
+        shapes,
+        {"HIPDNN_EP_COMPILE_BATCHES": "1,4"},
+    )
+    assert compiled == [1, 4, 3]
+    assert max(diffs) <= 0.05 + 1e-6, diffs  # one quantization step
+
+
+@pytest.mark.usefixtures("rocmlir_flow")
+def test_sequence_dim_is_not_specialized(request, model_runner):
+    """Batch plus a symbolic sequence length, as an LLM has: the options must
+    change nothing, so no batch is ever compiled."""
+    w = numpy_helper.from_array(
+        np.random.default_rng(5).standard_normal([16, 16]).astype(np.float32), "w"
+    )
+    model = make_model_from_nodes(
+        [
+            helper.make_node("MatMul", ["x", "w"], ["m"]),
+            helper.make_node("Relu", ["m"], ["y"]),
+        ],
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, ["batch", "seq", 16])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, ["batch", "seq", 16])],
+        [w],
+    )
+    diffs, compiled = _run(
+        request,
+        model_runner,
+        model,
+        [[2, 5, 16], [3, 7, 16]],
+        {"HIPDNN_EP_MAX_DYNAMIC_BATCH": "4"},
+    )
+    assert compiled == []
+    assert max(diffs) <= 1e-3, diffs
+
+
+@pytest.mark.usefixtures("rocmlir_flow")
+def test_off_by_default(request, model_runner):
+    """Without the options the model compiles once for its dynamic shapes."""
+    env = {k: "" for k in ("HIPDNN_EP_MAX_DYNAMIC_BATCH", "HIPDNN_EP_COMPILE_BATCHES")}
+    diffs, compiled = _run(request, model_runner, _qdq_conv(), [[2, 8, 16, 16]], env)
+    assert compiled == []
+    assert max(diffs) <= 0.05 + 1e-6, diffs
+
+
+@pytest.mark.usefixtures("rocmlir_flow")
+def test_epcontext_keeps_buckets(request, model_runner, tmp_path):
+    """An EPContext model carries every bucket: a fresh process loads it
+    without compiling, and still pads batch 3 to the stored bucket 4."""
+    ctx = tmp_path / "model_ctx.onnx"
+    _, compiled = _run(
+        request,
+        model_runner,
+        _qdq_conv(),
+        [[1, 8, 16, 16]],
+        {"HIPDNN_EP_COMPILE_BATCHES": "1,4"},
+        config={"ep.context_enable": "1", "ep.context_file_path": str(ctx)},
+    )
+    assert compiled == [1, 4]
+    assert ctx.exists()
+    diffs, compiled = _run(
+        request,
+        model_runner,
+        _qdq_conv(),
+        [[b, 8, 16, 16] for b in (1, 3, 4)],
+        {},
+        session_model=ctx,
+    )
+    assert compiled == []
+    assert max(diffs) <= 0.05 + 1e-6, diffs
