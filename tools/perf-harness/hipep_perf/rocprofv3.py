@@ -344,6 +344,8 @@ def load(out_dir: Path, meta: dict) -> trace.Trace:
             "process_ranges": 0,
             "unnamed_markers": 0,
             "missing_copy_sizes": 0,
+            "raw_dispatches": 0,
+            "raw_kernel_ns": 0,
         },
         names={},
         ops=np.empty(0, dtype=trace._OPS),
@@ -356,6 +358,11 @@ def load(out_dir: Path, meta: dict) -> trace.Trace:
             with path.open(encoding="utf-8") as fh:
                 documents = json.load(fh)["rocprofiler-sdk-tool"]
             for document in documents:
+                dispatches = document["buffer_records"].get("kernel_dispatch", [])
+                result.meta["raw_dispatches"] += len(dispatches)
+                result.meta["raw_kernel_ns"] += sum(
+                    row["end_timestamp"] - row["start_timestamp"] for row in dispatches
+                )
                 api, activities, corr_base = _read_process(
                     result, document, corr_base, seq_base
                 )

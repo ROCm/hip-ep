@@ -22,6 +22,7 @@ ANALYSES = (
     "decode_model",
     "expert_blocks",
     "headroom",
+    "kernel_ab",
     "host_timeline",
     "inspect_capture",
     "lut_query",

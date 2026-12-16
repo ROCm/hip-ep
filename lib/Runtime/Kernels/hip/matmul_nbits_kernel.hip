@@ -7817,6 +7817,46 @@ extern "C" int hip_matmul_nbits_u4_prepack_padrow(
  * launches and into the cache key, the winner is chosen for the layout that
  * will actually be used. Returns -1 when no fused config can serve the shape,
  * which lets the caller fall back to the arrival-layout path. */
+#ifdef HIPDNN_EP_KERNEL_REPLAY
+static bool wmmaReplayDevice() {
+    static const bool enabled = [] {
+        int device = 0;
+        hipDeviceProp_t props{};
+        if (hipGetDevice(&device) != hipSuccess ||
+            hipGetDeviceProperties(&props, device) != hipSuccess)
+            return false;
+        return std::strncmp(props.gcnArchName, "gfx1201", 7) == 0 &&
+               (props.gcnArchName[7] == '\0' || props.gcnArchName[7] == ':');
+    }();
+    return enabled;
+}
+
+// Pin a configuration only for the exact qualified layout. The three strides
+// in the override are A/C elements and packed B bytes respectively.
+static int replayWmmaConfig(int cfg, int M, int N, int K, int gs, int lda,
+                            int ldc, int b_row, bool zp) {
+    if (!wmmaReplayDevice() || M != 8192 || K != 2048 || gs != 32 || zp ||
+        (N != 8192 && N != 4096))
+        return cfg;
+    b_row = b_row ? b_row : K / 2;
+    const char* override = std::getenv(N == 8192 ? "HIPDNN_EP_REPLAY_WMMA_8192"
+                                                : "HIPDNN_EP_REPLAY_WMMA_4096");
+    int id, a, c, b;
+    char tail;
+    if (override &&
+        std::sscanf(override, "%d:%d:%d:%d%c", &id, &a, &c, &b, &tail) == 4 &&
+        a == lda && c == ldc && b == b_row && id >= 0 && id < kNumWmmaConfigs &&
+        kWmmaConfigs[id].fused && wmmaConfigSupported(kWmmaConfigs[id], N, K, gs))
+        cfg = id;
+    const char* log = std::getenv("HIPDNN_EP_REPLAY_LOG");
+    if (log && log[0] == '1')
+        std::fprintf(stderr, "[kernel-replay] wmma m=%d n=%d k=%d gs=%d lda=%d "
+                             "ldc=%d b_row=%d zp=%d cfg=%d\n",
+                     M, N, K, gs, lda, ldc, b_row, zp, cfg);
+    return cfg;
+}
+#endif
+
 extern "C" int hip_matmul_nbits_u4_wmma_stride(
     void* stream, int cfg, int M, int N, int K, int group_size,
     const void* A, int lda, const void* B, const void* scales,
@@ -7837,6 +7877,10 @@ extern "C" int hip_matmul_nbits_u4_wmma_stride(
         id = getOrTuneWmmaConfig(s, M, N, K, ap, lda, bp, sp, zp, group_size,
                                  ngk, cp, ldc, has_zp, b_row_bytes);
 
+#ifdef HIPDNN_EP_KERNEL_REPLAY
+    id = replayWmmaConfig(id, M, N, K, group_size, lda, ldc, b_row_bytes,
+                          has_zp);
+#endif
     // Only fused configs read B directly; a separate-dequant config would need
     // the dequant pass taught about the stride too.
     if (!kWmmaConfigs[id].fused) return -1;
@@ -7884,7 +7928,11 @@ extern "C" int hip_matmul_nbits_u4_wmma_run_config(
     // Forced launches serve the extended-entry test and offline measurement,
     // both gfx1151 only. Elsewhere, including devices whose WMMA kernels
     // compile to a trap (CDNA, gfx10), it launches nothing.
-    if (!wmmaExtDevice()) return -2;
+    if (!wmmaExtDevice()
+#ifdef HIPDNN_EP_KERNEL_REPLAY
+        && !wmmaReplayDevice()
+#endif
+    ) return -2;
     const WmmaConfig& c = kWmmaConfigs[cfg];
     if (!c.fused || !wmmaConfigSupported(c, N, K, group_size)) return -2;
     (void)hipGetLastError();
@@ -11092,6 +11140,9 @@ extern "C" int hip_matmul_nbits(
         hip_stream, iM, iN, iK, a_ptr, lda, b_ptr,
         s_ptr, z_ptr, gs, ngk, out_ptr, ldc, has_zp);
 
+#ifdef HIPDNN_EP_KERNEL_REPLAY
+    wmma_cfg = replayWmmaConfig(wmma_cfg, iM, iN, iK, gs, lda, ldc, 0, has_zp);
+#endif
     _Float16* dq_buf = kWmmaConfigs[wmma_cfg].fused
                            ? nullptr : ensureDqBuffer(iN, iK);
     launchWmmaConfig(wmma_cfg, hip_stream,

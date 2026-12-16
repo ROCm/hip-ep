@@ -231,6 +231,13 @@ def decode_main(argv) -> None:
 def main() -> None:
     import sys
 
+    if any(
+        arg == "--linux-trace" or arg.startswith("--linux-trace=")
+        for arg in sys.argv[1:]
+    ):
+        from . import linux_headroom
+
+        return linux_headroom.main(sys.argv[1:])
     if "--decode" in sys.argv[1:]:
         return decode_main(sys.argv[1:])
     ap = argparse.ArgumentParser(

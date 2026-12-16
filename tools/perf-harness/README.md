@@ -40,6 +40,73 @@ without the profiler. See AMD's [rocprofv3 documentation][rocprofv3-docs].
 
 [rocprofv3-docs]: https://rocm.docs.amd.com/projects/rocprofiler-sdk/en/latest/how-to/using-rocprofv3.html
 
+### Linux kernel headroom
+
+Point the analysis at a complete native capture directory.
+
+```sh
+python -m hipep_perf analysis headroom --linux-trace trace-dir --out inventory.json
+```
+
+The inventory counts every recorded dispatch, including setup and activity
+without a phase, operator, or launch geometry. The HIP launch correlation gives
+each kernel its phase and operator, even when it executes after a range closes.
+Phase shares use summed dispatch durations. Overlapping dispatches can make
+that sum differ from wall time.
+
+To replay the Qwen4 gfx1201 `MatMulNBits` projections and decode QMoE FC2,
+build the custom kernel library with `-DHIPDNN_EP_KERNEL_REPLAY=ON`. Link the
+event-based runner against the same instrumented library used by the provider:
+
+```sh
+hipcc --offload-arch=gfx1201 -O2 -std=c++17 \
+    -I lib/Runtime/Kernels/include tools/perf-harness/calib/kernel_replay.hip \
+    -L "$KERNEL_LIB_DIR" -lcustom_kernels_gfx1201 -o kernel-replay
+export LD_LIBRARY_PATH="$KERNEL_LIB_DIR:$LD_LIBRARY_PATH"
+./kernel-replay configs
+python -m hipep_perf analysis kernel-ab \
+    --executable ./kernel-replay --spec replay-spec.json --out replay-evidence
+```
+
+Set `HIPDNN_EP_REPLAY_LOG=1` in a diagnostic model run to record the actual
+configuration IDs and strides. Verify model attributes and runtime shape
+against each dispatch group. For a grouped operator, bind the member launches
+individually using their kernel name and grid/workgroup. The runner supports
+the Qwen4 qualification signatures and checks dimensions, layout, precision,
+zero-point mode, configuration, and executable hash. It warms each arm before
+collecting 30 alternating HIP event pairs for each cache condition. The fresh
+confirmation runs must repeat the gain observed during screening.
+
+```sh
+python -m hipep_perf analysis headroom --linux-trace trace-dir \
+    --qualification qualification.json --calibration calibration.json \
+    --out headroom.json
+```
+
+The qualification JSON has schema `1`, `capture_sha256`, `scope`, and
+`bindings`. Each binding holds `case`, `groups` (dispatch group IDs),
+`signature`, `baseline`, `runtime_evidence`, `model_evidence`, and the
+runner's `trial.json` as `trial`. A grouped replay can be marked
+`corroborating` to avoid counting the member launch savings twice. A candidate
+must win at least 21 pairs with a median saving of at least 1% in each cache
+condition, both during screening and confirmation. Its estimated phase
+opportunity uses the smaller confirmed saving times the matched dispatch count.
+
+For native confirmation, collect expert IDs in separate diagnostic runs with
+`HIPDNN_EP_REPLAY_ROUTES=/absolute/path/to/routes.bin`. The file appends a
+two-int64 header (token count and top-k), then the ordered int32 expert IDs
+for each routing call. Time the native arms with route logging disabled.
+The benchmark-only switches are `HIPDNN_EP_REPLAY_FC2=1` and
+`HIPDNN_EP_REPLAY_WMMA_8192` or `HIPDNN_EP_REPLAY_WMMA_4096` with value
+`config:lda:ldc:packed_b_row_bytes`. Native confirmation needs three
+interleaved pairs and matching output tokens, routing, and residency.
+
+Calibration is optional. Compile `calib/gfx1201_calibration.hip` with hipcc
+for known memory payload and wave32 FP16 WMMA workloads. Record the metric,
+interface, raw evidence, device, runtime, and clock policy. A limit requires
+scoped evidence for every validation check. Track logical payload, cache
+interface counters, and physical DRAM counters separately.
+
 ## Windows setup
 
 ```powershell

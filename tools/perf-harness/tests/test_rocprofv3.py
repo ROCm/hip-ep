@@ -8,6 +8,7 @@ import csv
 import json
 
 from hipep_perf import trace, traced
+from hipep_perf.analysis import linux_headroom
 
 
 def record(kind, op, corr, start, end, tid=9, **fields):
@@ -139,3 +140,19 @@ def test_missing_markers_and_api_are_visible(tmp_path):
     assert validation["ops_without_api"] == 3
     assert validation["missing_copy_sizes"] == 1
     assert not tr.marks
+
+
+def test_headroom_reconciles_asynchronous_and_unmatched_dispatches(tmp_path):
+    (tmp_path / "metadata.json").write_text('{"tracer":"rocprofv3"}', encoding="utf-8")
+    capture(tmp_path, 100, "projection", 0)
+    ledger = linux_headroom.inventory(trace.load(tmp_path))
+    assert ledger["raw_dispatches"] == 2
+    assert ledger["raw_kernel_ns"] == 35
+    assert ledger["unmatched_dispatches"] == ledger["unclassified_dispatches"] == 1
+    # The dispatch executes after its operator range closes. It is attributed by
+    # its host launch, while the uncorrelated dispatch stays visible.
+    (row,) = [row for row in ledger["groups"] if row["classified"]]
+    assert row["op_shape"] == "hip_ep.op.projection"
+    assert row["phase"] == "prefill"
+    assert row["phase_share_pct"] == 100
+    assert row["sum_ns"] == 30

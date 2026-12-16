@@ -19,6 +19,34 @@
 #include <mutex>
 #include <unordered_map>
 
+#ifdef HIPDNN_EP_KERNEL_REPLAY
+#include <vector>
+
+// Diagnostic runs only. Save the ordered expert IDs outside the timed runs.
+static hipError_t saveReplayRoutes(hipStream_t stream, const void* indices,
+                                   int64_t tokens, int64_t top_k) {
+  static const char* path = std::getenv("HIPDNN_EP_REPLAY_ROUTES");
+  if (!path || !*path) return hipSuccess;
+  std::vector<int32_t> routes(static_cast<size_t>(tokens * top_k));
+  hipError_t err = hipMemcpyAsync(routes.data(), indices,
+                                 routes.size() * sizeof(int32_t),
+                                 hipMemcpyDeviceToHost, stream);
+  if (err != hipSuccess) return err;
+  err = hipStreamSynchronize(stream);
+  if (err != hipSuccess) return err;
+  static std::mutex lock;
+  std::lock_guard<std::mutex> guard(lock);
+  FILE* out = std::fopen(path, "ab");
+  if (!out) return hipErrorUnknown;
+  const int64_t header[] = {tokens, top_k};
+  bool written = std::fwrite(header, sizeof(int64_t), 2, out) == 2 &&
+                 std::fwrite(routes.data(), sizeof(int32_t), routes.size(),
+                             out) == routes.size();
+  const int closed = std::fclose(out);
+  return written && closed == 0 ? hipSuccess : hipErrorUnknown;
+}
+#endif
+
 static constexpr int kBlock = 256;
 static_assert(HIP_QMOE_MAX_TOP_K <= 32,
               "topk_routing_wave_kernel keeps selected expert i "
@@ -858,6 +886,10 @@ extern "C" int hip_qmoe_topk_routing(
   }
 
   hipError_t err = hipGetLastError();
+#ifdef HIPDNN_EP_KERNEL_REPLAY
+  if (err == hipSuccess)
+    err = saveReplayRoutes(s, expert_indices, num_tokens, k);
+#endif
   if (err != hipSuccess)
     fprintf(stderr, "[custom_kernels] hip_qmoe_topk_routing failed: %s\n",
             hipGetErrorString(err));
@@ -922,6 +954,10 @@ extern "C" int hip_qmoe_sigmoid_bias_routing(
                        num_tokens, num_experts, k, normalize, scale, norm_eps);
   }
   hipError_t err = hipGetLastError();
+#ifdef HIPDNN_EP_KERNEL_REPLAY
+  if (err == hipSuccess)
+    err = saveReplayRoutes(s, expert_indices, num_tokens, k);
+#endif
   if (err != hipSuccess)
     fprintf(stderr,
             "[custom_kernels] hip_qmoe_sigmoid_bias_routing failed: %s\n",
@@ -3283,6 +3319,22 @@ static hipError_t launch_qmoe_fc2_reduce_dp4a(
   return hipGetLastError();
 }
 
+#ifdef HIPDNN_EP_KERNEL_REPLAY
+// Replay the same launchers used by the inference dispatch below.
+extern "C" HIP_KERNEL_API int hip_qmoe_replay_fc2(
+    void* stream, int variant, const void* a_qb, const void* a_scale,
+    const void* expert_indices, const void* expert_weights, const void* weights,
+    const void* scales, const void* bias, void* output) {
+  if (variant < 0 || variant > 1 || hipdnn_device_wave_size() != 32)
+    return -2;
+  auto launch = variant == 0 ? &launch_qmoe_fc2_reduce_dp4a<128, 2, 32>
+                             : &launch_qmoe_fc2_reduce_dp4a<64, 2, 32>;
+  return launch(static_cast<hipStream_t>(stream), 1, 8, a_qb, a_scale,
+                expert_indices, expert_weights, weights, scales, nullptr,
+                bias, output, 512, 2048, 16, 32);
+}
+#endif
+
 // Separate online-autotune state for the dp4a kernels (their per-config
 // ranking differs from the fp path; sharing keys would cross-contaminate).
 static std::unordered_map<uint64_t, QmoeTuneState> g_qmoe_fc1_dp4a_state;
@@ -3480,6 +3532,19 @@ static int qmoe_decode_fused_dp4a_impl(
     auto fc2 = k % 4 != 0 && k % 2 == 0 && inter_size <= 768
                    ? &launch_qmoe_fc2_reduce_dp4a<64, 2, 32>
                    : &launch_qmoe_fc2_reduce_dp4a<128, 2, 32>;
+#ifdef HIPDNN_EP_KERNEL_REPLAY
+    if (single && k == 8 && inter_size == 512 && hidden_size == 2048 &&
+        block_size == 32 && !fc2_zero_points) {
+      static const int control = qmoeEnvInt("HIPDNN_EP_REPLAY_FC2", 0);
+      static const bool log = qmoeEnvInt("HIPDNN_EP_REPLAY_LOG", 0) == 1;
+      if (control == 1)
+        fc2 = &launch_qmoe_fc2_reduce_dp4a<64, 2, 32>;
+      if (log)
+        std::fprintf(stderr, "[kernel-replay] fc2 m=1 h=2048 i=512 k=8 gs=32 "
+                             "zp=0 bias=%d cfg=%d\n", fc2_bias != nullptr,
+                     control == 1 ? 1 : 0);
+    }
+#endif
     hipError_t e = fc2(
         s, T, static_cast<int>(k), a_qb_mid, a_scale_mid, expert_indices,
         expert_weights, fc2_weights, fc2_scales, fc2_zero_points, fc2_bias,
