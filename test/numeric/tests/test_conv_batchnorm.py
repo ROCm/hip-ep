@@ -31,10 +31,11 @@ session with ORT graph optimizations disabled (so ORT fuses nothing), CPU
 fallback disabled, and every constant inline, against an ORT CPU reference
 with optimizations disabled as well. It checks the compiler's IR dump around
 hip-fold-into-conv, so it shows that the pass folded a Conv (with or without
-a bias) followed by a BatchNormalization, or a Mul and an Add, and that it
-left two cases unfolded that its precision rules decline: a scale that rounds
-every f16 weight of a channel to zero, and a shift that a larger f16 conv bias
-absorbs.
+a bias) followed by a BatchNormalization, or a Mul and an Add, and a zero Pad
+in front of a Conv into the conv's pads (ORT would otherwise fuse that Pad into
+the Conv itself). It also shows that the pass left two cases unfolded that its
+precision rules decline: a scale that rounds every f16 weight of a channel to
+zero, and a shift that a larger f16 conv bias absorbs.
 
 test_decomposed_bn_graph_inputs covers a BatchNormalization exported as
 elementwise ops (Sub, Mul, Mul, Add over Unsqueeze'd per-channel vectors and
@@ -413,6 +414,44 @@ class TestFoldIntoConvDeterministic:
         before, after = _ir_around_fold(ir_dump)[0]
         assert _hip_ops(before, folded) == set(folded), "ops did not reach HIP"
         assert not _hip_ops(after, folded), "hip-fold-into-conv did not fold"
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float16])
+    def test_pad_fold(self, model_runner, ir_dump, dtype):
+        """An end-only zero Pad before a stride-2 Conv becomes the conv's pads.
+
+        This is how a frontend spells "same" padding of a stride-2 conv on an
+        even input: 8x8 padded to 9x9, then 3x3 with stride 2 gives 4x4. The
+        folded conv reads x directly with pads [0, 0, 1, 1].
+        """
+        in_c = 16
+        tp = np_to_onnx_type(dtype)
+        rng = np.random.default_rng(43)
+        pads = np.array([0, 0, 0, 0, 0, 0, 1, 1], np.int64)
+        model = make_model_from_nodes(
+            [
+                helper.make_node("Pad", ["x", "pads"], ["p"], mode="constant"),
+                helper.make_node(
+                    "Conv", ["p", "w"], ["y"], kernel_shape=[3, 3], strides=[2, 2]
+                ),
+            ],
+            [helper.make_tensor_value_info("x", tp, [1, in_c, SPATIAL, SPATIAL])],
+            [
+                helper.make_tensor_value_info(
+                    "y", tp, [1, CHANNELS, SPATIAL // 2, SPATIAL // 2]
+                )
+            ],
+            initializers=[
+                _weight(rng, dtype, "w", in_c),
+                numpy_helper.from_array(pads, "pads"),
+            ],
+        )
+        x = rng.uniform(-1.0, 1.0, [1, in_c, SPATIAL, SPATIAL]).astype(dtype)
+        actual, expected = _run_without_ort_fusions(model_runner, model, [x])
+        compare_outputs(actual, expected, **_TOLERANCE[dtype])
+        before, after = _ir_around_fold(ir_dump)[0]
+        assert _hip_ops(before, ["pad"]) == {"pad"}, "Pad did not reach HIP"
+        assert not _hip_ops(after, ["pad"]), "hip-fold-into-conv did not fold"
+        assert re.search(r"pads = \[0, 0, 1, 1\]", after), "conv pads not set"
 
     def test_f16_scale_underflow_not_folded(self, model_runner, ir_dump):
         """Conv(64 channels of 8 * 0.02, 3x3) * 1e-6 in f16 is about 9.3e-5.
