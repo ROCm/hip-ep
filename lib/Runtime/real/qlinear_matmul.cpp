@@ -55,14 +55,19 @@ int wrap_qlinear_matmul(RuntimeState *state, const void *a, const void *a_scale,
       },
       state);
 
+  // K and N are b's extents (K is 0 when a's K differs from b's rows), so they
+  // must be positive. M may be 0, as when a detector selects no boxes.
+  if (m < 0 || k < 1 || n < 1) {
+    fprintf(stderr, "error: [REAL] wrap_qlinear_matmul: non-positive geometry "
+                    "(or a's K differs from b's rows)\n");
+    return -1;
+  }
+  // An empty M writes nothing, and the empty a and y may carry no pointer.
+  if (m == 0)
+    return 0;
   if (!state || !a || !a_scale || !a_zero_point || !b || !b_scale ||
       !b_zero_point || !y_scale || !y_zero_point || !y) {
     fprintf(stderr, "error: [REAL] wrap_qlinear_matmul: null argument\n");
-    return -1;
-  }
-  if (m < 1 || k < 1 || n < 1) {
-    fprintf(stderr,
-            "error: [REAL] wrap_qlinear_matmul: non-positive geometry\n");
     return -1;
   }
 

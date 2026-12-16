@@ -1297,18 +1297,25 @@ LogicalResult QLinearMatMulOp::verify() {
       !yType.hasRank() || aType.getRank() != 2 || bType.getRank() != 2 ||
       yType.getRank() != 2)
     return emitOpError("a, b, and output must be rank 2");
-  if (!aType.hasStaticShape() || !bType.hasStaticShape() ||
-      !yType.hasStaticShape())
-    return emitOpError("a, b, and output must have static shapes");
+  // b is the weight and must be static: N and K come from it. a's M and K and
+  // the output's M may be dynamic; the runtime reads them from the memref.
+  if (!bType.hasStaticShape())
+    return emitOpError("b must have a static shape");
 
-  int64_t m = aType.getDimSize(0);
-  int64_t k = aType.getDimSize(1);
+  int64_t k = bType.getDimSize(0);
   int64_t n = bType.getDimSize(1);
-  if (m < 1 || k < 1 || n < 1)
-    return emitOpError("M, K, and N must be positive");
-  if (bType.getDimSize(0) != k)
+  if (k < 1 || n < 1)
+    return emitOpError("K and N must be positive");
+  if (!aType.isDynamicDim(0) && aType.getDimSize(0) < 1)
+    return emitOpError("M must be positive");
+  if (!aType.isDynamicDim(1) && aType.getDimSize(1) != k)
     return emitOpError("b rows must equal a columns");
-  if (yType.getDimSize(0) != m || yType.getDimSize(1) != n)
+  if (yType.getDimSize(1) != n)
+    return emitOpError("output shape must be [M, N]");
+  // A dynamic M of a with a static output M cannot be checked at run time.
+  if (aType.isDynamicDim(0) ? !yType.isDynamicDim(0)
+                            : (!yType.isDynamicDim(0) &&
+                               aType.getDimSize(0) != yType.getDimSize(0)))
     return emitOpError("output shape must be [M, N]");
 
   if (!isEightBitInt(aType.getElementType()) ||
