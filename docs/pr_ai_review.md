@@ -74,6 +74,16 @@ this repository. A fork pull request gets the `test` job only. The privileged
 triggers (`pull_request_target`, `workflow_dispatch`) never pass `scripts_ref`, so
 they still check out the default branch.
 
+The same-repository check is not a defense against a collaborator. The called
+workflow file is the pull request's own, so its author can add a step that reads
+or sends the job token of that run before the script drops it. The exposure is
+accepted because only people with write access can push a branch to this
+repository, and they can already add any workflow with the same permissions to
+that branch. The token belongs to one run, expires when the job ends, and the job
+holds no secrets. If the repository stops treating write access as trusted for
+pull request workflows, remove the `facts-selftest` job and keep the read-only
+`test` job.
+
 ## Security model
 
 The workflow runs from the default branch with a write-scoped job token, so it

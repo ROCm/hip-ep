@@ -19,7 +19,10 @@
 # request, and posts a real comment under a separate marker. That is the only way to
 # exercise the posting step before the workflow reaches the default branch. It runs
 # the pull request's own scripts with a write-scoped token, so it is limited to pull
-# requests from this repository; a fork never gets it.
+# requests from this repository; a fork never gets it. That limit is not a defense
+# against a collaborator: the called workflow file is the pull request's own, and
+# anyone who can push a branch here can already add a workflow with the same
+# permissions. See "facts-selftest" in docs/pr_ai_review.md.
 
 name: PR review tools test
 
