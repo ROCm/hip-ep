@@ -128,8 +128,14 @@ def test_prelu_in_conv_kernel(
     # a named binary. A fused PRelu is in the name of the convolution's
     # kernel, and no prelu op is left.
     in_epilogue = re.search(r"@mlir_conv_(add_)?prelu_\d+", ir) is not None
+    # A 3x3 fp16 convolution that the Winograd rewrite takes is no rocMLIR
+    # kernel and has no epilogue; the PRelu then goes into the kernel of the
+    # convolution that reads it.
+    winograd = "hip.winograd_conv" in ir
+    if winograd and fused:
+        in_epilogue = re.search(r"@mlir_(add_)?prelu_conv_\d+", ir) is not None
     if fused and not in_epilogue:
-        pytest.fail("no conv kernel took the PRelu into its epilogue")
+        pytest.fail("no conv kernel took the PRelu")
     if fused and ("hip.prelu" in ir or "hip_prelu" in ir):
         pytest.fail("compiled IR still contains a prelu op")
     if not fused and in_epilogue:
