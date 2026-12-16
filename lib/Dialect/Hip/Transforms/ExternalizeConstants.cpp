@@ -436,16 +436,12 @@ private:
     if (!skipData || !qmoeExpertOffload || minElements <= 0) {
       return;
     }
-    SmallVector<Type, 6> layout;
-    SmallVector<Operation *> carriers;
+    SmallVector<hip::QMoEOp> candidates;
     llvm::DenseSet<Operation *> eligibleQMoEs;
-    bool uniform = true;
     module.walk([&](hip::QMoEOp qmoe) {
       if (qmoe.getFc1ZeroPoints() || qmoe.getFc2ZeroPoints()) {
         return;
       }
-      SmallVector<Type, 6> types;
-      SmallVector<Operation *, 6> own;
       for (OpOperand &operand : qmoe->getOpOperands()) {
         if (!qmoe.isExpertOperand(operand)) {
           continue;
@@ -454,29 +450,72 @@ private:
         if (!carrier || carrier.getSourceKind() != SourceKind::File) {
           return;
         }
-        types.push_back(carrier.getType());
-        own.push_back(carrier);
+      }
+      candidates.push_back(qmoe);
+      eligibleQMoEs.insert(qmoe.getOperation());
+    });
+
+    // Reject a candidate when a consumer needs its GPU copy. Propagate
+    // rejection through shared operands so the other consumers keep their
+    // copies too. Independent QMoEs can still use the offload cache.
+    SmallVector<hip::QMoEOp> rejected;
+    auto reject = [&](hip::QMoEOp op) {
+      if (eligibleQMoEs.erase(op.getOperation())) {
+        rejected.push_back(op);
+      }
+    };
+    for (auto qmoe : candidates) {
+      for (OpOperand &operand : qmoe->getOpOperands()) {
+        if (!qmoe.isExpertOperand(operand)) {
+          continue;
+        }
+        if (llvm::any_of(operand.get().getUses(), [&](OpOperand &use) {
+              auto user = dyn_cast<hip::QMoEOp>(use.getOwner());
+              return !user || !user.isExpertOperand(use) ||
+                     !eligibleQMoEs.contains(user.getOperation());
+            })) {
+          reject(qmoe);
+          break;
+        }
+      }
+    }
+    while (!rejected.empty()) {
+      auto qmoe = rejected.pop_back_val();
+      for (OpOperand &operand : qmoe->getOpOperands()) {
+        if (!qmoe.isExpertOperand(operand)) {
+          continue;
+        }
+        for (OpOperand &use : operand.get().getUses()) {
+          if (auto user = dyn_cast<hip::QMoEOp>(use.getOwner());
+              user && user.isExpertOperand(use)) {
+            reject(user);
+          }
+        }
+      }
+    }
+
+    SmallVector<Type, 6> layout;
+    SmallVector<Operation *> carriers;
+    bool uniform = true;
+    for (auto qmoe : candidates) {
+      if (!eligibleQMoEs.contains(qmoe.getOperation())) {
+        continue;
+      }
+      SmallVector<Type, 6> types;
+      for (OpOperand &operand : qmoe->getOpOperands()) {
+        if (qmoe.isExpertOperand(operand)) {
+          types.push_back(operand.get().getType());
+          carriers.push_back(operand.get().getDefiningOp());
+        }
       }
       if (layout.empty()) {
         layout = types;
       } else if (layout != types) {
         uniform = false;
+        break;
       }
-      carriers.append(own.begin(), own.end());
-      eligibleQMoEs.insert(qmoe.getOperation());
-    });
-    // Shared expert constants are safe only when every consumer is another
-    // QMoE selected for the same offload cache. A non-expert or resident use
-    // still needs a GPU copy, so reject the whole candidate set in that case.
-    bool allUsesEligible = llvm::all_of(carriers, [&](Operation *op) {
-      auto carrier = cast<hip::ConstantOp>(op);
-      return llvm::all_of(carrier.getResult().getUses(), [&](OpOperand &use) {
-        auto user = dyn_cast<hip::QMoEOp>(use.getOwner());
-        return user && eligibleQMoEs.contains(user.getOperation()) &&
-               user.isExpertOperand(use);
-      });
-    });
-    if (uniform && allUsesEligible) {
+    }
+    if (uniform) {
       offloadedQMoEExperts.insert(carriers.begin(), carriers.end());
     } else {
       LLVM_DEBUG(llvm::dbgs() << "hip.qmoe expert layouts differ; expert "
