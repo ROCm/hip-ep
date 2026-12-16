@@ -34,11 +34,13 @@
 //     through device copies totalling at least <cold bytes> (so each launch
 //     reads them from memory), <warmups> launches bring the clocks up, and
 //     each of <samples> launches is timed with HIP events on the stream.
-//     Prints one JSON line per M. The event time includes the host work of
-//     each launch (the grid function, kernel argument packing and launch
-//     latency); for kernel time, trace the run with rocprofv3: each M idles
-//     250 ms before its launches so its dispatches form one segment of
-//     1 + <warmups> + <samples> launches.
+//     The rotation continues across the M values, so no M starts on a copy
+//     the previous M left in the cache. Prints one JSON line per M, with
+//     the bytes one launch reads (weights, activations) and writes (output).
+//     The event time includes the host work of each launch (the grid function,
+//     kernel argument packing and launch latency); for kernel time, trace the
+//     run with rocprofv3: each M idles 250 ms before its launches so its
+//     dispatches form one segment of 1 + <warmups> + <samples> launches.
 
 #include "PackedDeviceProfile.h"
 #include "packed_matmul_image.h"
@@ -456,6 +458,8 @@ int timeFiles(char **argv, int argc) {
   HIP_OK(hipEventCreate(&start));
   HIP_OK(hipEventCreate(&stop));
   int failures = 0;
+  // The next weight copy to launch on, carried from one M to the next.
+  int64_t nextCopy = 0;
   for (int arg = 11; arg < argc; ++arg) {
     const int64_t m = std::atoll(argv[arg]);
     const std::string suffix = "_" + std::string(argv[arg]);
@@ -483,10 +487,10 @@ int timeFiles(char **argv, int argc) {
     HIP_OK(hipMalloc(&dy, m * n * element));
     HIP_OK(hipMemcpy(da, a.data(), a.size(), hipMemcpyHostToDevice));
     auto run = [&](int64_t i) {
-      return wrap_packed_matmul(state, arg, compiled.image.data(),
-                                compiled.bytes,
-                                reinterpret_cast<void *>(compiled.grid), da,
-                                deviceWeights[i % copies], dy, m, m);
+      return wrap_packed_matmul(
+          state, arg, compiled.image.data(), compiled.bytes,
+          reinterpret_cast<void *>(compiled.grid), da,
+          deviceWeights[(nextCopy + i) % copies], dy, m, m);
     };
     int32_t status = 0;
     for (int i = 0; i < warmups; ++i)
@@ -501,6 +505,8 @@ int timeFiles(char **argv, int argc) {
       HIP_OK(hipEventElapsedTime(&ms, start, stop));
       times.push_back(1000.0 * ms);
     }
+    const int64_t firstCopy = nextCopy % copies;
+    nextCopy += warmups + samples;
     HIP_OK(hipFree(da));
     HIP_OK(hipFree(dy));
     if (status != 0 || packed_test::errorFlag != 0) {
@@ -518,8 +524,14 @@ int timeFiles(char **argv, int argc) {
     for (size_t i = 0; i < times.size(); ++i)
       std::printf("%s%.3f", i ? ", " : "", times[i]);
     std::printf("], \"warmups\": %d, \"samples\": %d, \"weight_copies\": %lld, "
+                "\"first_copy\": %lld, \"weight_bytes\": %lld, "
+                "\"activation_bytes\": %lld, \"output_bytes\": %lld, "
                 "\"timing\": \"hip-events-including-host-launch\"}\n",
-                warmups, samples, static_cast<long long>(copies));
+                warmups, samples, static_cast<long long>(copies),
+                static_cast<long long>(firstCopy),
+                static_cast<long long>(weights.size()),
+                static_cast<long long>(a.size()),
+                static_cast<long long>(m * n * element));
   }
   for (void *copy : deviceWeights)
     HIP_OK(hipFree(copy));
