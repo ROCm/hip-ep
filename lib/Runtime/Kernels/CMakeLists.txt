@@ -460,3 +460,11 @@ set(HIP_CUSTOM_KERNELS_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include" PARENT_
 if(BUILD_HIP_KERNEL_UNIT_TESTS)
     add_subdirectory(unit_test)
 endif()
+
+if(HIP_EP_BATCH_FUSIONS)
+    hip_add_library(hip_batch_fusions STATIC
+        batch/decode_qk.hip
+        OFFLOAD_ARCHS ${HIP_ARCHITECTURES}
+        COMPILE_OPTIONS -O3 -ffp-contract=off -std=c++17
+    )
+endif()
