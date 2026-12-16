@@ -113,6 +113,9 @@ struct RuntimeState {
   // operation must not reuse or grow the buffer while they are live.
   void *workspace;
   size_t workspace_size;
+  // Size of the last hipdnn_ep_state_ensure_workspace request that could not
+  // be allocated; 0 after one that succeeds.
+  size_t workspace_unmet;
 
   // Host-mapped scratch buffer for tiny host-fed scalars routed away from the
   // GPU pool by hip-materialize-host-scalars.
@@ -408,16 +411,30 @@ struct RuntimeState {
   void *qmoe_expert_cache;
   void (*qmoe_expert_cache_destroy)(RuntimeState *state);
   bool qmoe_expert_cache_failed;
+  // Set while a wrap_qmoe call holds the tables or slot hook it bound, when
+  // releasing the cache would free memory the call still uses.
+  bool qmoe_expert_cache_busy;
 };
 
 // Every session-owned device transient (pools, workspace, op scratch) must be
 // allocated and freed through these, never with raw hipMalloc/hipFree, so it
 // is served from the transient arena when one exists and has room. Both keep
 // hipMalloc/hipFree semantics, including the device synchronization on free.
-// The QMoE expert slot pools and resident tables live for the whole session
-// and are hipMalloc'd directly, not through these.
+// When the device is out of memory, the allocation releases the QMoE expert
+// cache (unless a wrap_qmoe call is using it) and is retried once.
+// The QMoE expert slot pools and resident tables are sized from a memory
+// budget and are hipMalloc'd directly, not through these.
 hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
                                         size_t size);
 hipError_t hipdnn_ep_state_device_free(RuntimeState *state, void *ptr);
+
+// The QMoE expert cache sizes itself from the device memory free at its first
+// call, so transients of a later, larger shape may find no room. The cache
+// yields to them: this releases it so that the next offloaded wrap_qmoe
+// rebuilds it from the memory then free. Returns false, releasing nothing,
+// when there is no cache or a wrap_qmoe call is using it. `bytes` is the
+// allocation it makes room for, for the notice it prints.
+bool hipdnn_ep_state_release_qmoe_expert_cache(RuntimeState *state,
+                                               size_t bytes);
 
 #endif // HIPDNN_EP_RUNTIME_STATE_INTERNAL_H

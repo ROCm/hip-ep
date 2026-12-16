@@ -182,20 +182,47 @@ void destroy_transient_arena(RuntimeState *state) {
   delete a;
   state->transient_arena = nullptr;
 }
+
+hipError_t device_malloc(RuntimeState *state, void **ptr, size_t size) {
+  hipError_t err = hipMalloc(ptr, size);
+  if (err == hipErrorOutOfMemory &&
+      hipdnn_ep_state_release_qmoe_expert_cache(state, size))
+    err = hipMalloc(ptr, size);
+  return err;
+}
 } // namespace
+
+bool hipdnn_ep_state_release_qmoe_expert_cache(RuntimeState *state,
+                                               size_t bytes) {
+  if (!state || !state->qmoe_expert_cache_destroy ||
+      state->qmoe_expert_cache_busy)
+    return false;
+  // Kernels of earlier QMoE calls may still read the slot pools.
+  if (state->stream)
+    HIP_CLEANUP(hipStreamSynchronize(state->stream));
+  // Unconditional: the rebuilt cache may serve experts from fewer slots.
+  fprintf(stderr,
+          "[QMoE offload] releasing the expert cache to make room for %zu "
+          "bytes; the next QMoE call rebuilds it\n",
+          bytes);
+  state->qmoe_expert_cache_destroy(state);
+  // Clear the out-of-memory error that led here.
+  (void)hipGetLastError();
+  return true;
+}
 
 hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
                                         size_t size) {
   auto *a =
       state ? static_cast<TransientArena *>(state->transient_arena) : nullptr;
   if (!a)
-    return hipMalloc(ptr, size);
+    return device_malloc(state, ptr, size);
   if (std::optional<size_t> offset = a->blocks.allocate(size)) {
     *ptr = a->base + *offset;
     a->track(state, a->blocks.blockBytes(*offset), true);
     return hipSuccess;
   }
-  const hipError_t err = hipMalloc(ptr, size);
+  const hipError_t err = device_malloc(state, ptr, size);
   if (err == hipSuccess) {
     a->direct_live[*ptr] = size;
     a->track(state, size, false);
@@ -580,6 +607,7 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->num_buffers = 0;
   state->workspace = nullptr;
   state->workspace_size = 0;
+  state->workspace_unmet = 0;
   state->host_scratch_base = nullptr;
   state->host_scratch_size = 0;
   // Start with no output allocator (null context + callback). The EP installs
@@ -591,6 +619,7 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->qmoe_expert_cache = nullptr;
   state->qmoe_expert_cache_destroy = nullptr;
   state->qmoe_expert_cache_failed = false;
+  state->qmoe_expert_cache_busy = false;
   state->qmoe_host_scratch = nullptr;
   state->qmoe_host_scratch_size = 0;
   state->qmoe_amd_scratch = nullptr;
@@ -1989,16 +2018,26 @@ int hipdnn_ep_state_ensure_workspace(RuntimeState *state, size_t needed_size) {
     state->workspace_size = 0;
   }
 
-  if (hipdnn_ep_state_device_alloc(state, &state->workspace, alloc_size) !=
-      hipSuccess) {
-    fprintf(
-        stderr,
-        "hipdnn_ep_state_ensure_workspace: hipMalloc failed for %zu bytes\n",
-        alloc_size);
+  hipError_t err =
+      hipdnn_ep_state_device_alloc(state, &state->workspace, alloc_size);
+  if (err != hipSuccess && alloc_size > needed_size) {
+    alloc_size = needed_size;
+    err = hipdnn_ep_state_device_alloc(state, &state->workspace, alloc_size);
+  }
+  if (err != hipSuccess) {
+    state->workspace = nullptr;
+    state->workspace_unmet = needed_size;
+    // A busy expert cache could not yield; wrap_qmoe releases it and retries.
+    if (!state->qmoe_expert_cache_busy)
+      fprintf(
+          stderr,
+          "hipdnn_ep_state_ensure_workspace: hipMalloc failed for %zu bytes\n",
+          alloc_size);
     return -1;
   }
 
   state->workspace_size = alloc_size;
+  state->workspace_unmet = 0;
   RUNTIME_DEBUG_LOG(
       "[workspace] Allocated shared workspace: %zu bytes (requested %zu)\n",
       alloc_size, needed_size);

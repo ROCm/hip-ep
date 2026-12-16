@@ -297,13 +297,22 @@ Every session-owned device transient goes through
   immediately.
 - If reserving the arena fails, the session runs without one.
 
-Allocations that live for the whole session and whose size comes from a
-memory budget rather than from the graph are allocated with `hipMalloc` /
-`hipFree` directly. Today these are the QMoE expert slot pools and resident
-expert tables (`real/qmoe_expert_cache.cpp`), sized from free device memory or
-`qmoe_expert_gpu_budget_mb`. They are not transients: they take as much of
-the budget as the expert tables need and stay allocated until
-`hipdnn_ep_state_cleanup`, so they do not go through the transient arena.
+Allocations whose size comes from a memory budget rather than from the graph
+are allocated with `hipMalloc` / `hipFree` directly. Today these are the QMoE
+expert slot pools and resident expert tables (`real/qmoe_expert_cache.cpp`),
+sized from free device memory or `qmoe_expert_gpu_budget_mb` at the first
+QMoE call. They are not transients: they take as much of the budget as the
+expert tables need, so they do not go through the transient arena.
+
+Because the expert cache is sized before a later, larger shape has grown the
+pools and workspace, it yields to transients. When `hipMalloc` in
+`hipdnn_ep_state_device_alloc` runs out of memory, the cache is released and
+the allocation retried; the next QMoE call rebuilds the cache from the memory
+then free. A QMoE call holds pointers into the cache, so it is not released
+during one: if the workspace the call needs does not fit, `wrap_qmoe` releases
+the cache after the failed attempt, grows the workspace, and binds again. Each release
+prints a `[QMoE offload]` line. Otherwise the cache stays allocated until
+`hipdnn_ep_state_cleanup`.
 
 The arena is released in `hipdnn_ep_state_cleanup` after every transient and
 before the constants blob.
