@@ -1,6 +1,9 @@
+#
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # Licensed under the MIT License.
+#
 """Check batched decoder logits and recurrent state on Windows."""
+
 import argparse
 import ctypes
 import hashlib
@@ -43,8 +46,10 @@ def loaded_stack_hashes(package, native_kernel="custom_kernels_gfx11-generic.dll
     return libraries
 
 
-
-STAGES = [line.split() for line in """LA_SINGLE_ROW LA_PAIR_COLUMNS LA_QUAD_COLUMNS""".splitlines()]
+STAGES = [
+    line.split()
+    for line in """LA_SINGLE_ROW LA_PAIR_COLUMNS LA_QUAD_COLUMNS""".splitlines()
+]
 
 
 def main():
@@ -52,8 +57,13 @@ def main():
     parser.add_argument("package", type=Path)
     parser.add_argument("model", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--stage", type=int, choices=range(len(STAGES) + 1), default=0,
-                        help="Enable consecutive feature groups, zero for the reference")
+    parser.add_argument(
+        "--stage",
+        type=int,
+        choices=range(len(STAGES) + 1),
+        default=0,
+        help="Enable consecutive feature groups, zero for the reference",
+    )
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--batch", type=int, default=2)
     parser.add_argument("--length", type=int, default=17)
@@ -72,7 +82,7 @@ def main():
     os.environ.update(HIPEP_PKG_ROOT=str(package), HIPDNN_EP_STRICT="1")
     os.environ["PATH"] = str(package) + os.pathsep + os.environ["PATH"]
     directory = os.add_dll_directory(str(package))
-    hip_runtime = ctypes.WinDLL(str(package / "amdhip64_7.dll"))
+    _hip_runtime = ctypes.WinDLL(str(package / "amdhip64_7.dll"))
     core = ort.capi._pybind_state
     core.register_execution_provider_library("hipgpu", str(package / "hipgpu.dll"))
     device = next(d for d in core.get_ep_devices() if d.ep_name == "hipgpu")
@@ -80,41 +90,73 @@ def main():
     options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
     options.add_provider_for_devices([device], {})
     decoder = ort.InferenceSession(str(model), sess_options=options)
-    embedding = ort.InferenceSession(str(root / "embedding/model.onnx"), sess_options=options)
+    embedding = ort.InferenceSession(
+        str(root / "embedding/model.onnx"), sess_options=options
+    )
     feature = next(i for i in embedding.get_inputs() if i.name == "image_features")
     empty = np.empty((0, feature.shape[-1]), np.float16)
-    input_info = [item for item in decoder.get_inputs() if item.name.startswith("past_key_values.")]
+    input_info = [
+        item
+        for item in decoder.get_inputs()
+        if item.name.startswith("past_key_values.")
+    ]
     output_names = [item.name for item in decoder.get_outputs()]
     receipts = {}
     rows = args.batch
     ids = np.arange(rows * args.length, dtype=np.int64).reshape(rows, args.length) % 127
     row_ids = list(range(rows))
-    states = {i.name: np.zeros([axis if isinstance(axis, int) else (rows if k == 0 else args.capacity)
-                                   for k, axis in enumerate(i.shape)],
-                                  dtype=np.float32 if i.type == "tensor(float)" else np.float16)
-                  for i in input_info}
+    states = {
+        i.name: np.zeros(
+            [
+                axis if isinstance(axis, int) else (rows if k == 0 else args.capacity)
+                for k, axis in enumerate(i.shape)
+            ],
+            dtype=np.float32 if i.type == "tensor(float)" else np.float16,
+        )
+        for i in input_info
+    }
     elapsed = 0
     frames = []
     for step in range(4):
         embeddings = embedding.run(None, {"input_ids": ids, "image_features": empty})[0]
-        positions = np.broadcast_to(np.arange(elapsed, elapsed + ids.shape[1], dtype=np.int64), ids.shape).copy()
+        positions = np.broadcast_to(
+            np.arange(elapsed, elapsed + ids.shape[1], dtype=np.int64), ids.shape
+        ).copy()
         elapsed += ids.shape[1]
         attention = np.ones((rows, elapsed), dtype=np.int64)
-        output_values = decoder.run(None, dict(states, inputs_embeds=embeddings,
-                                               position_ids=positions, attention_mask=attention))
+        output_values = decoder.run(
+            None,
+            dict(
+                states,
+                inputs_embeds=embeddings,
+                position_ids=positions,
+                attention_mask=attention,
+            ),
+        )
         values = dict(zip(output_names, output_values, strict=True))
-        states = {"past_key_values." + n.removeprefix("present."): v for n, v in values.items() if n.startswith("present.")}
+        states = {
+            "past_key_values." + n.removeprefix("present."): v
+            for n, v in values.items()
+            if n.startswith("present.")
+        }
         ids = np.argmax(values["logits"][:, -1:, :], axis=-1).astype(np.int64)
         frame = {"elapsed": elapsed, "next_ids": ids[:, 0].tolist(), "taps": []}
         frame.update(active_rows=row_ids.copy(), input_length=positions.shape[1])
         if step == 0:
             frame["valid_prefill_tokens_per_row"] = [elapsed] * rows
-        frame["outputs"] = {n: tensor_hash(v[:, :, :elapsed, :] if n.endswith((".key", ".value")) else v)
-                            for n, v in values.items() if n.startswith("present.") or n == "logits"}
+        frame["outputs"] = {
+            n: tensor_hash(
+                v[:, :, :elapsed, :] if n.endswith((".key", ".value")) else v
+            )
+            for n, v in values.items()
+            if n.startswith("present.") or n == "logits"
+        }
         frames.append(frame)
     receipts["batch"] = frames
     (output / "capture.json").write_text(json.dumps(receipts, indent=2))
-    (output / "runtime.json").write_text(json.dumps(loaded_stack_hashes(package), indent=2))
+    (output / "runtime.json").write_text(
+        json.dumps(loaded_stack_hashes(package), indent=2)
+    )
     directory.close()
     if args.reference:
         reference = json.loads(args.reference.read_text())
