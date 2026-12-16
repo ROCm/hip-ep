@@ -1,10 +1,10 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
-// RUN: hip-mlir-opt --canonicalize --split-input-file %s | FileCheck %s
+// RUN: hip-mlir-opt --pass-pipeline="builtin.module(func.func(hip-fold-transpose-into-matmul))" --split-input-file %s | FileCheck %s
 
 // A last-two-dims hip.transpose feeding hip.matmul / hip.gemm becomes the
-// operand's transA / transB flag. See lib/Dialect/Hip/IR/HipMatmulCanonicalize.cpp.
+// operand's transA / transB flag. See lib/Dialect/Hip/IR/HipMatmulTransposeFold.cpp.
 
 // CHECK-LABEL: func.func @fold_b
 // CHECK-NOT:     hip.transpose
