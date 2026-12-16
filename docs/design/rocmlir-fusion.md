@@ -17,7 +17,6 @@ fusion for the EP, `hip-rocmlir-compiler`, `rocmlir-pipeline` and the
 `hip-rocmlir-fusion` pipeline of `hip-mlir-opt`:
 
 ```
-func.func(hip-decompose-pow)
 func.func(hip-merge-sibling-matmuls)
 func.func(hip-hoist-pointwise-over-views)
 func.func(hip-rocmlir-prepare-quant)
@@ -27,9 +26,6 @@ func.func(hip-fuse-rocmlir-anchor)
 duplicate-function-elimination
 hip-rocmlir-fusion-report        (only with a report file)
 ```
-
-`hip-decompose-pow` turns constant-exponent `hip.pow` into ops the fusion can
-take.
 
 The passes change only `main_graph`. `hip-decompose-conv-transpose` runs
 before the fusion, because rocMLIR has no transposed-convolution anchor.

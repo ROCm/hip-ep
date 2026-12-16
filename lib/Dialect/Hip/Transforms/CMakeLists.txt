@@ -44,7 +44,7 @@ add_library(HipDialectTransforms STATIC
   AssignOpStateSlots.cpp
   BufferUtils.cpp
   DecomposeConvTranspose.cpp
-  DecomposePow.cpp
+  Normalize.cpp
   DecomposeMatMulNBits.cpp
   ExternalizeConstants.cpp
   FixLoopAccumulatorOffset.cpp

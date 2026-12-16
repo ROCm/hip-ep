@@ -5,8 +5,10 @@
 
 """Pow with a constant scalar exponent.
 
-Integer exponents up to 16 in magnitude and +-0.5 decompose into Mul / Sqrt /
-Reciprocal. Other finite scalar exponents use hip.pow.
+The ONNX front end decomposes integer exponents up to 16 in magnitude, 0.5,
+-0.5 and -1 into Mul / Sqrt / Reciprocal. Other finite scalar exponents lower
+to hip.pow; hip-normalize turns 0 into a fill of ones and the rest run the
+hip.pow kernel.
 """
 
 import numpy as np
@@ -61,7 +63,10 @@ class TestPow:
 
     @pytest.mark.parametrize(
         "dtype,exponent,atol",
-        [(np.float32, e, 1e-5) for e in (-1, -2, -3, -0.5, 0.5, 3, -17, 17, 2.5)]
+        [
+            (np.float32, e, 1e-5)
+            for e in (-1, -2, -3, -0.5, 0.5, 3, -17, 17, 2.5, 0, 5, 16, -16)
+        ]
         + [(np.float16, -2.0, 1e-2), (np.float16, 0.5, 1e-2)],
     )
     def test_signed_base(self, model_runner, dtype, exponent, atol):
@@ -73,3 +78,13 @@ class TestPow:
         actual, expected = model_runner.run_sample(model, [x])
         for a, e in zip(actual, expected):
             _assert_close_nan_aware(a, e, atol)
+
+    @pytest.mark.parametrize("exponent", [2, 3])
+    def test_integer_base(self, model_runner, exponent):
+        """x**2 and x**3 multiply in int32."""
+        shape = [2, 5]
+        model = _make_pow_model(np.int32, shape, exponent)
+        x = np.array([[-3, -2, -1, 0, 1], [2, 3, 4, 5, 6]], dtype=np.int32)
+        actual, expected = model_runner.run_sample(model, [x])
+        for a, e in zip(actual, expected):
+            np.testing.assert_array_equal(a, e)

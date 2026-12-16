@@ -151,10 +151,6 @@ void mlir::hip::buildOnnxToHipPipelineTail(
   // inline and file-backed parameters it reads into memory-backed ones.
   pm.addNestedPass<func::FuncOp>(mlir::hip::createFoldBatchNormPass());
 
-  // Rewrite constant-exponent hip.pow after the fusion passes that match
-  // hip.pow exponents, so every front end gets the ONNX decomposition.
-  pm.addNestedPass<func::FuncOp>(mlir::hip::createDecomposePowPass());
-
   // Apply constant storage policy only after HIP shape inference has consumed
   // every inspectable dense carrier payload. This keeps compile-time shape
   // values visible through conversion and reification while still replacing
@@ -397,6 +393,7 @@ void mlir::hip::buildGgmlToHipPipeline(OpPassManager &pm,
                                        morphizen::FileSystem *fs) {
   pm.addPass(createHipAddContextArgPass());
   pm.addPass(createConvertGgmlToHipPass());
+  pm.addNestedPass<func::FuncOp>(createNormalizePass());
   buildOnnxToHipPipelineTail(pm, options, fs);
 }
 #endif
@@ -457,6 +454,9 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm) {
                          ::hip::compiler::PipelineSlot::AfterOnnxLoopOutline);
 
   pm.addPass(createConvertOnnxToHipPass());
+  // Front-end-neutral rewrites, right after conversion: torch converts at the
+  // AfterOnnxLoopOutline slot above, so its hip IR gets them here too.
+  pm.addNestedPass<func::FuncOp>(createNormalizePass());
 
   // Fold constant-parameter BatchNorm into the producing convolutions while
   // the conv -> add -> batch_norm chain is still as converted: this head is
@@ -604,11 +604,6 @@ void mlir::hip::buildRocMlirPipeline(
 void mlir::hip::addRocMlirFusionPasses(
     OpPassManager &pm, const FuseRocMlirAnchorPassOptions &fuseOptions,
     llvm::StringRef reportPath) {
-  // hip.pow is not a fusable pointwise op (isFusablePointwise), so decompose
-  // constant exponents into hip.mul/hip.sqrt/hip.reciprocal first; the head's
-  // hip-fold-layer-norm has already read them, and the tail's GELU and
-  // batch-norm fusions accept the decomposed forms.
-  pm.addNestedPass<func::FuncOp>(mlir::hip::createDecomposePowPass());
   // Before the quantize preparation, which splits hip.matmul_nbits into the
   // chain the anchor fusion outlines: the merged op is split the same way.
   pm.addNestedPass<func::FuncOp>(createMergeSiblingMatmulsPass());
