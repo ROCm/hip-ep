@@ -46,9 +46,6 @@ public:
                                               const OrtRunOptions *run_options,
                                               bool sync_stream) noexcept;
 
-  static OrtStatus *ORT_API_CALL
-  IsConcurrentRunSupportedImpl(OrtEp *this_ptr, bool *is_supported) noexcept;
-
 private:
   bool dynamic_batch_applies(OrtGraphWrapper &graph_viewer) const;
   OrtStatus *GetCapability(OrtGraphWrapper &graph_wrapper,

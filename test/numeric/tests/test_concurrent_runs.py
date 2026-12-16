@@ -10,6 +10,11 @@ pools and stream are shared by every caller. Two Run calls on one session used
 to install and clear each other's output allocator, so one thread failed with
 "was never allocated by the model.dll" and the other got another call's data.
 Each thread here must get exactly what a serial run of the same input gives.
+
+The EP leaves OrtEp::IsConcurrentRunSupported unset (the AMD GPU EP that wraps
+it does not forward it anyway), so ORT lets both threads in and the mutex in
+MlirCustomOp::Compute is the only guard. Without that mutex this test fails
+with "inference_compute (allocator) failed" on the first runs.
 """
 
 from __future__ import annotations

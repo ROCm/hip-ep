@@ -128,7 +128,6 @@ MorphiZenEP::MorphiZenEP(ApiPtrs apis, const std::string &name,
       GetCompiledModelCompatibilityInfoImpl;
   OrtEp::OnRunStart = OnRunStartImpl;
   OrtEp::OnRunEnd = OnRunEndImpl;
-  OrtEp::IsConcurrentRunSupported = IsConcurrentRunSupportedImpl;
   ir_converter = morphizen::IRConverter::to_onnx_model;
 }
 MorphiZenEP::~MorphiZenEP() {}
@@ -405,16 +404,6 @@ bool MorphiZenEP::dynamic_batch_applies(OrtGraphWrapper &graph_viewer) const {
             << (refusal.empty() ? "weights are copied into the IR"
                                 : "not applied (" + refusal + ")");
   return refusal.empty();
-}
-
-// A compiled subgraph has one runtime state (output allocator slot, pools,
-// stream) that concurrent Run calls on one session would share, so ORT must
-// serialize them. MlirCustomOp::Compute also locks, for hosts that wrap this EP
-// and do not forward this callback.
-OrtStatus *ORT_API_CALL MorphiZenEP::IsConcurrentRunSupportedImpl(
-    OrtEp * /*this_ptr*/, bool *is_supported) noexcept {
-  *is_supported = false;
-  return nullptr;
 }
 
 OrtStatus *
