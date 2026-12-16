@@ -42,7 +42,7 @@ class IntegerComparison : public OpConversionPattern<TorchOp> {
                   ConversionPatternRewriter &rewriter) const override {
     ValueRange args = adaptor.getOperands();
     rewriter.template replaceOpWithNewOp<arith::CmpIOp>(op, Predicate, args[0],
-                                                      args[1]);
+                                                        args[1]);
     return success();
   }
 };
@@ -50,12 +50,14 @@ class IntegerComparison : public OpConversionPattern<TorchOp> {
 class FloorDivide : public OpConversionPattern<Torch::AtenFloordivIntOp> {
   using OpConversionPattern::OpConversionPattern;
 
-  LogicalResult matchAndRewrite(Torch::AtenFloordivIntOp op, OpAdaptor adaptor,
-                                ConversionPatternRewriter &rewriter) const override {
+  LogicalResult
+  matchAndRewrite(Torch::AtenFloordivIntOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
     int64_t divisor;
     if (!matchPattern(op->getOperand(1), Torch::m_TorchConstantInt(&divisor)) ||
         divisor == 0 || divisor == -1)
-      return rewriter.notifyMatchFailure(op, "requires a safe nonzero constant divisor");
+      return rewriter.notifyMatchFailure(
+          op, "requires a safe nonzero constant divisor");
 
     Location loc = op.getLoc();
     Value lhs = adaptor.getOperands()[0];
@@ -63,10 +65,12 @@ class FloorDivide : public OpConversionPattern<Torch::AtenFloordivIntOp> {
     Value quotient = arith::DivSIOp::create(rewriter, loc, lhs, rhs);
     Value remainder = arith::RemSIOp::create(rewriter, loc, lhs, rhs);
     Value zero = arith::ConstantIntOp::create(rewriter, loc, 0, 64);
-    auto predicate = divisor > 0 ? arith::CmpIPredicate::slt
-                                 : arith::CmpIPredicate::sgt;
-    Value adjust = arith::CmpIOp::create(rewriter, loc, predicate, remainder, zero);
-    Value adjustment = arith::ExtUIOp::create(rewriter, loc, lhs.getType(), adjust);
+    auto predicate =
+        divisor > 0 ? arith::CmpIPredicate::slt : arith::CmpIPredicate::sgt;
+    Value adjust =
+        arith::CmpIOp::create(rewriter, loc, predicate, remainder, zero);
+    Value adjustment =
+        arith::ExtUIOp::create(rewriter, loc, lhs.getType(), adjust);
     rewriter.replaceOpWithNewOp<arith::SubIOp>(op, quotient, adjustment);
     return success();
   }
@@ -74,8 +78,9 @@ class FloorDivide : public OpConversionPattern<Torch::AtenFloordivIntOp> {
 
 class IntToBool : public OpConversionPattern<Torch::AtenBoolIntOp> {
   using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(Torch::AtenBoolIntOp op, OpAdaptor adaptor,
-                                ConversionPatternRewriter &rewriter) const override {
+  LogicalResult
+  matchAndRewrite(Torch::AtenBoolIntOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
     Value zero = arith::ConstantIntOp::create(rewriter, op.getLoc(), 0, 64);
     rewriter.replaceOpWithNewOp<arith::CmpIOp>(
         op, arith::CmpIPredicate::ne, adaptor.getOperands().front(), zero);
@@ -85,19 +90,22 @@ class IntToBool : public OpConversionPattern<Torch::AtenBoolIntOp> {
 
 class BoolToInt : public OpConversionPattern<Torch::AtenIntBoolOp> {
   using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(Torch::AtenIntBoolOp op, OpAdaptor adaptor,
-                                ConversionPatternRewriter &rewriter) const override {
-    rewriter.replaceOpWithNewOp<arith::ExtUIOp>(
-        op, rewriter.getI64Type(), adaptor.getOperands().front());
+  LogicalResult
+  matchAndRewrite(Torch::AtenIntBoolOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    rewriter.replaceOpWithNewOp<arith::ExtUIOp>(op, rewriter.getI64Type(),
+                                                adaptor.getOperands().front());
     return success();
   }
 };
 
 class SizeInt : public OpConversionPattern<Torch::AtenSizeIntOp> {
   using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(Torch::AtenSizeIntOp op, OpAdaptor adaptor,
-                                ConversionPatternRewriter &rewriter) const override {
-    auto input = dyn_cast<RankedTensorType>(adaptor.getOperands().front().getType());
+  LogicalResult
+  matchAndRewrite(Torch::AtenSizeIntOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto input =
+        dyn_cast<RankedTensorType>(adaptor.getOperands().front().getType());
     int64_t axis;
     if (!input ||
         !matchPattern(op->getOperand(1), Torch::m_TorchConstantInt(&axis)))
@@ -105,17 +113,19 @@ class SizeInt : public OpConversionPattern<Torch::AtenSizeIntOp> {
     if (axis < 0)
       axis += input.getRank();
     if (axis < 0 || axis >= input.getRank() || input.isDynamicDim(axis))
-      return rewriter.notifyMatchFailure(op, "requires a known size at the axis");
-    rewriter.replaceOpWithNewOp<arith::ConstantIntOp>(op, input.getDimSize(axis), 64);
+      return rewriter.notifyMatchFailure(op,
+                                         "requires a known size at the axis");
+    rewriter.replaceOpWithNewOp<arith::ConstantIntOp>(
+        op, input.getDimSize(axis), 64);
     return success();
   }
 };
 
-
 class FoldItem : public OpConversionPattern<Torch::AtenItemOp> {
   using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(Torch::AtenItemOp op, OneToNOpAdaptor,
-                                ConversionPatternRewriter &rewriter) const override {
+  LogicalResult
+  matchAndRewrite(Torch::AtenItemOp op, OneToNOpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
     auto literal = op.getSelf().getDefiningOp<Torch::ValueTensorLiteralOp>();
     auto data = literal ? dyn_cast<DenseIntElementsAttr>(literal.getValue())
                         : DenseIntElementsAttr();
@@ -123,7 +133,8 @@ class FoldItem : public OpConversionPattern<Torch::AtenItemOp> {
         !isa<Torch::IntType>(op.getResult().getType()) ||
         !cast<IntegerType>(data.getElementType()).isSigned() ||
         cast<IntegerType>(data.getElementType()).getWidth() > 64)
-      return rewriter.notifyMatchFailure(op, "requires one constant signed integer element");
+      return rewriter.notifyMatchFailure(
+          op, "requires one constant signed integer element");
     int64_t value = (*data.getValues<APInt>().begin()).getSExtValue();
     rewriter.replaceOpWithNewOp<arith::ConstantIntOp>(op, value, 64);
     return success();
@@ -132,13 +143,15 @@ class FoldItem : public OpConversionPattern<Torch::AtenItemOp> {
 
 class AssertScalar : public OpConversionPattern<Torch::Aten_AssertScalarOp> {
   using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(Torch::Aten_AssertScalarOp op, OneToNOpAdaptor,
-                                ConversionPatternRewriter &rewriter) const override {
+  LogicalResult
+  matchAndRewrite(Torch::Aten_AssertScalarOp op, OneToNOpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
     bool condition;
     int64_t integer;
     if (!matchPattern(op.getSelf(), Torch::m_TorchConstantBool(&condition))) {
       if (!matchPattern(op.getSelf(), Torch::m_TorchConstantInt(&integer)))
-        return rewriter.notifyMatchFailure(op, "cannot prove the scalar assertion");
+        return rewriter.notifyMatchFailure(op,
+                                           "cannot prove the scalar assertion");
       condition = integer != 0;
     }
     if (!condition) {
@@ -162,14 +175,17 @@ class AssertTensorMetadata
     auto type = dyn_cast<Torch::ValueTensorType>(op.getA().getType());
     if (!type || !type.hasSizes() || !type.hasDtype() ||
         !isa<Torch::NoneType>(op.getDevice().getType()))
-      return rewriter.notifyMatchFailure(op, "cannot prove requested device metadata");
+      return rewriter.notifyMatchFailure(
+          op, "cannot prove requested device metadata");
 
     if (!isa<Torch::NoneType>(op.getStride().getType())) {
       SmallVector<int64_t> strides;
       if (!isa<BlockArgument>(op.getA()) ||
-          !matchPattern(op.getStride(), Torch::m_TorchListOfConstantInts(strides)) ||
+          !matchPattern(op.getStride(),
+                        Torch::m_TorchListOfConstantInts(strides)) ||
           strides.size() != type.getSizes().size())
-        return rewriter.notifyMatchFailure(op, "can only prove strides at a dense tensor boundary");
+        return rewriter.notifyMatchFailure(
+            op, "can only prove strides at a dense tensor boundary");
       int64_t expected = 1;
       for (size_t axis = strides.size(); axis > 0; --axis) {
         int64_t extent = type.getSizes()[axis - 1];
@@ -184,7 +200,8 @@ class AssertTensorMetadata
 
     if (!isa<Torch::NoneType>(op.getSize().getType())) {
       SmallVector<int64_t> sizes;
-      if (!matchPattern(op.getSize(), Torch::m_TorchListOfConstantInts(sizes)) ||
+      if (!matchPattern(op.getSize(),
+                        Torch::m_TorchListOfConstantInts(sizes)) ||
           llvm::any_of(sizes, [](int64_t size) { return size < 0; }) ||
           sizes != type.getSizes())
         return op.emitOpError("cannot prove asserted tensor size");
@@ -203,7 +220,8 @@ class AssertTensorMetadata
       int64_t layout;
       if (!matchPattern(op.getLayout(), Torch::m_TorchConstantInt(&layout)) ||
           layout != 0 || !isa<BlockArgument>(op.getA()))
-        return rewriter.notifyMatchFailure(op, "cannot prove asserted tensor layout");
+        return rewriter.notifyMatchFailure(
+            op, "cannot prove asserted tensor layout");
     }
     rewriter.eraseOp(op);
     return success();
@@ -212,14 +230,15 @@ class AssertTensorMetadata
 
 } // namespace
 
-void hip::pytorch::populateStaticScalarPatterns(RewritePatternSet &patterns,
-                                                const TypeConverter &converter) {
+void hip::pytorch::populateStaticScalarPatterns(
+    RewritePatternSet &patterns, const TypeConverter &converter) {
   patterns.add<IntegerArithmetic<Torch::AtenAddIntOp, arith::AddIOp>,
                IntegerArithmetic<Torch::AtenSubIntOp, arith::SubIOp>,
                IntegerArithmetic<Torch::AtenMulIntOp, arith::MulIOp>,
                IntegerComparison<Torch::AtenEqIntOp, arith::CmpIPredicate::eq>,
                IntegerComparison<Torch::AtenGeIntOp, arith::CmpIPredicate::sge>,
                IntegerComparison<Torch::AtenLeIntOp, arith::CmpIPredicate::sle>,
-               FloorDivide, IntToBool, BoolToInt, SizeInt, FoldItem, AssertScalar, AssertTensorMetadata>(converter,
-                                                          patterns.getContext());
+               FloorDivide, IntToBool, BoolToInt, SizeInt, FoldItem,
+               AssertScalar, AssertTensorMetadata>(converter,
+                                                   patterns.getContext());
 }

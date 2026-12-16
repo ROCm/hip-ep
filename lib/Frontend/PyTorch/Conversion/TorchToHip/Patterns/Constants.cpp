@@ -77,7 +77,8 @@ class FloatConstantLowering
   }
 };
 
-class ArangeLowering : public OpConversionPattern<Torch::AtenArangeStartStepOp> {
+class ArangeLowering
+    : public OpConversionPattern<Torch::AtenArangeStartStepOp> {
   using OpConversionPattern::OpConversionPattern;
 
   LogicalResult
@@ -128,7 +129,8 @@ class ArangeLowering : public OpConversionPattern<Torch::AtenArangeStartStepOp> 
         !matchPattern(op.getEnd(), Torch::m_TorchConstantInt(&end)) ||
         !matchPattern(op.getStep(), Torch::m_TorchConstantInt(&step)) ||
         step == 0 || (step > 0 ? start >= end : start <= end))
-      return op.emitOpError("requires constant integer bounds and a valid step");
+      return op.emitOpError(
+          "requires constant integer bounds and a valid step");
 
     auto widen = [](int64_t value) {
       return APInt(64, static_cast<uint64_t>(value)).sext(128);
@@ -183,9 +185,9 @@ class ArangeLowering : public OpConversionPattern<Torch::AtenArangeStartStepOp> 
     Value deltaTensor = scalarTensor(delta);
     Value init =
         tensor::EmptyOp::create(rewriter, loc, type.getShape(), element);
-    auto range = hip::RangeOp::create(rewriter, loc, function.getArgument(0),
-                                      startTensor, limitTensor, deltaTensor,
-                                      init);
+    auto range =
+        hip::RangeOp::create(rewriter, loc, function.getArgument(0),
+                             startTensor, limitTensor, deltaTensor, init);
     rewriter.replaceOp(op, range->getResults());
     return success();
   }

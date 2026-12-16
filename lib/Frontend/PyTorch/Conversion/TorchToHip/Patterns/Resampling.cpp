@@ -40,19 +40,22 @@ class BilinearLowering : public OpConversionPattern<TorchOp> {
       convertedInput = adaptor.getSelf();
       if (!isa<Torch::NoneType>(op.getScalesH().getType()) ||
           !isa<Torch::NoneType>(op.getScalesW().getType()))
-        return rewriter.notifyMatchFailure(op, "requires size-based interpolation");
+        return rewriter.notifyMatchFailure(op,
+                                           "requires size-based interpolation");
     } else {
       convertedInput = adaptor.getInput();
       if (!isa<Torch::NoneType>(op.getScaleFactors().getType()))
-        return rewriter.notifyMatchFailure(op, "requires size-based interpolation");
+        return rewriter.notifyMatchFailure(op,
+                                           "requires size-based interpolation");
     }
 
     if (convertedInput.size() != 1)
       return failure();
     Value input = convertedInput.front();
     auto source = dyn_cast<RankedTensorType>(input.getType());
-    auto result = this->getTypeConverter()->template convertType<RankedTensorType>(
-        op.getResult());
+    auto result =
+        this->getTypeConverter()->template convertType<RankedTensorType>(
+            op.getResult());
     if (!isResizeTensor(source, 4) || !isResizeTensor(result, 4) ||
         source.getShape().take_front(2) != result.getShape().take_front(2))
       return rewriter.notifyMatchFailure(op, "requires static NCHW tensors");
@@ -63,11 +66,13 @@ class BilinearLowering : public OpConversionPattern<TorchOp> {
 
     SmallVector<int64_t> size;
     bool alignCorners;
-    if (!matchPattern(op.getOutputSize(), Torch::m_TorchListOfConstantInts(size)) ||
+    if (!matchPattern(op.getOutputSize(),
+                      Torch::m_TorchListOfConstantInts(size)) ||
         size != result.getShape().drop_front(2) ||
         !matchPattern(op.getAlignCorners(),
                       Torch::m_TorchConstantBool(&alignCorners)))
-      return rewriter.notifyMatchFailure(op, "requires constant size and alignment");
+      return rewriter.notifyMatchFailure(
+          op, "requires constant size and alignment");
 
     auto function = op->template getParentOfType<func::FuncOp>();
     if (!function || function.getNumArguments() == 0 ||
@@ -75,7 +80,8 @@ class BilinearLowering : public OpConversionPattern<TorchOp> {
       return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
 
     Location loc = op.getLoc();
-    auto init = tensor::EmptyOp::create(rewriter, loc, result.getShape(), element);
+    auto init =
+        tensor::EmptyOp::create(rewriter, loc, result.getShape(), element);
     auto resize = hip::ResizeOp::create(
         rewriter, loc, TypeRange{result}, function.getArgument(0), input,
         ValueRange{}, init, rewriter.getI64IntegerAttr(1),
@@ -85,8 +91,6 @@ class BilinearLowering : public OpConversionPattern<TorchOp> {
     return success();
   }
 };
-
-
 
 LogicalResult lowerLinear1d(Operation *op, Value input, Value outputSize,
                             RankedTensorType result, bool align,
@@ -99,14 +103,15 @@ LogicalResult lowerLinear1d(Operation *op, Value input, Value outputSize,
       (!source.getElementType().isF32() && !source.getElementType().isF16()) ||
       !matchPattern(outputSize, Torch::m_TorchListOfConstantInts(size)) ||
       size != result.getShape().drop_front(2))
-    return rewriter.notifyMatchFailure(op, "requires matching static NCW tensors and an explicit size");
+    return rewriter.notifyMatchFailure(
+        op, "requires matching static NCW tensors and an explicit size");
   auto function = op->getParentOfType<func::FuncOp>();
   if (!function || function.getNumArguments() == 0 ||
       !isa<hip::ContextType>(function.getArgument(0).getType()))
     return failure();
   Location loc = op->getLoc();
   auto init = tensor::EmptyOp::create(rewriter, loc, result.getShape(),
-                                     result.getElementType());
+                                      result.getElementType());
   auto resize = hip::ResizeOp::create(
       rewriter, loc, TypeRange{result}, function.getArgument(0), input,
       ValueRange{}, init, rewriter.getI64IntegerAttr(1),
@@ -115,7 +120,6 @@ LogicalResult lowerLinear1d(Operation *op, Value input, Value outputSize,
   rewriter.replaceOp(op, resize.getResultTensors());
   return success();
 }
-
 
 class LinearInterpolationLowering
     : public OpConversionPattern<Torch::Aten__InterpolateSizeListScaleListOp> {
@@ -129,22 +133,26 @@ class LinearInterpolationLowering
     if (!mode || mode.getValue() != "linear" ||
         !isa<Torch::NoneType>(op.getScaleFactor().getType()) ||
         !isa<Torch::NoneType>(op.getRecomputeScaleFactor().getType()) ||
-        !matchPattern(op.getAlignCorners(), Torch::m_TorchConstantBool(&align)) ||
-        !matchPattern(op.getAntialias(), Torch::m_TorchConstantBool(&antialias)) ||
+        !matchPattern(op.getAlignCorners(),
+                      Torch::m_TorchConstantBool(&align)) ||
+        !matchPattern(op.getAntialias(),
+                      Torch::m_TorchConstantBool(&antialias)) ||
         antialias || adaptor.getInput().size() != 1)
-      return rewriter.notifyMatchFailure(op, "requires size-based 1-D linear interpolation");
+      return rewriter.notifyMatchFailure(
+          op, "requires size-based 1-D linear interpolation");
 
     return lowerLinear1d(
         op, adaptor.getInput().front(), op.getSize(),
-        getTypeConverter()->convertType<RankedTensorType>(op.getResult()), align,
-        rewriter);
+        getTypeConverter()->convertType<RankedTensorType>(op.getResult()),
+        align, rewriter);
   }
 };
 
 class Linear1dOperatorLowering : public OpConversionPattern<Torch::OperatorOp> {
   using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(Torch::OperatorOp op, OneToNOpAdaptor adaptor,
-                                ConversionPatternRewriter &rewriter) const override {
+  LogicalResult
+  matchAndRewrite(Torch::OperatorOp op, OneToNOpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
     if ((op.getName() != "aten.upsample_linear1d" &&
          op.getName() != "aten.upsample_linear1d.vec") ||
         op->getNumOperands() != 4 || op->getNumResults() != 1 ||
@@ -153,59 +161,73 @@ class Linear1dOperatorLowering : public OpConversionPattern<Torch::OperatorOp> {
     bool align;
     if (!matchPattern(op->getOperand(2), Torch::m_TorchConstantBool(&align)) ||
         !isa<Torch::NoneType>(op->getOperand(3).getType()))
-      return rewriter.notifyMatchFailure(op, "requires size-based 1-D linear interpolation");
+      return rewriter.notifyMatchFailure(
+          op, "requires size-based 1-D linear interpolation");
     ValueRange input = adaptor.getODSOperands(0).front();
     if (input.size() != 1)
       return failure();
-    auto result = getTypeConverter()->convertType<RankedTensorType>(op->getResult(0));
+    auto result =
+        getTypeConverter()->convertType<RankedTensorType>(op->getResult(0));
     return lowerLinear1d(op, input.front(), op->getOperand(1), result, align,
                          rewriter);
   }
 };
 
-class LiteralGridSampler : public OpConversionPattern<Torch::AtenGridSamplerOp> {
+class LiteralGridSampler
+    : public OpConversionPattern<Torch::AtenGridSamplerOp> {
   using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(Torch::AtenGridSamplerOp op, OpAdaptor adaptor,
-                                ConversionPatternRewriter &rewriter) const override {
+  LogicalResult
+  matchAndRewrite(Torch::AtenGridSamplerOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
     int64_t mode, padding;
     bool align;
-    if (!matchPattern(op.getInterpolationMode(), Torch::m_TorchConstantInt(&mode)) ||
+    if (!matchPattern(op.getInterpolationMode(),
+                      Torch::m_TorchConstantInt(&mode)) ||
         mode != 1 ||
-        !matchPattern(op.getPaddingMode(), Torch::m_TorchConstantInt(&padding)) ||
+        !matchPattern(op.getPaddingMode(),
+                      Torch::m_TorchConstantInt(&padding)) ||
         padding != 0 ||
         !matchPattern(op.getAlignCorners(), Torch::m_TorchConstantBool(&align)))
-      return rewriter.notifyMatchFailure(op, "requires nearest sampling and zero padding");
+      return rewriter.notifyMatchFailure(
+          op, "requires nearest sampling and zero padding");
 
     Value input = adaptor.getInput();
     Value grid = adaptor.getGrid();
     auto source = dyn_cast<RankedTensorType>(input.getType());
     auto gridType = dyn_cast<RankedTensorType>(grid.getType());
-    auto result = getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    auto result =
+        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     if (!isResizeTensor(source, 4) || !isResizeTensor(gridType, 4) ||
         !isResizeTensor(result, 4) || !source.getElementType().isF32() ||
-        !gridType.getElementType().isF32() || !result.getElementType().isF32() ||
+        !gridType.getElementType().isF32() ||
+        !result.getElementType().isF32() ||
         source.getDimSize(0) != gridType.getDimSize(0) ||
         gridType.getDimSize(3) != 2 ||
         result.getShape().take_front(2) != source.getShape().take_front(2) ||
         result.getShape().drop_front(2) != gridType.getShape().slice(1, 2) ||
         (!align && (source.getDimSize(2) == 1 || source.getDimSize(3) == 1)))
-      return rewriter.notifyMatchFailure(op, "requires static FP32 NCHW tensors with supported extents");
+      return rewriter.notifyMatchFailure(
+          op, "requires static FP32 NCHW tensors with supported extents");
 
     auto literal = op.getGrid().getDefiningOp<Torch::ValueTensorLiteralOp>();
     auto values = literal ? dyn_cast<DenseFPElementsAttr>(literal.getValue())
                           : DenseFPElementsAttr();
     if (!values || values.getType() != gridType ||
-        llvm::any_of(values.getValues<APFloat>(), [](const APFloat &coordinate) {
-          return !coordinate.isFinite() || std::abs(coordinate.convertToFloat()) > 1.0f;
-        }))
-      return rewriter.notifyMatchFailure(op, "requires finite literal grid coordinates in [-1, 1]");
+        llvm::any_of(values.getValues<APFloat>(),
+                     [](const APFloat &coordinate) {
+                       return !coordinate.isFinite() ||
+                              std::abs(coordinate.convertToFloat()) > 1.0f;
+                     }))
+      return rewriter.notifyMatchFailure(
+          op, "requires finite literal grid coordinates in [-1, 1]");
 
     auto function = op->getParentOfType<func::FuncOp>();
     if (!function || function.getNumArguments() == 0 ||
         !isa<hip::ContextType>(function.getArgument(0).getType()))
       return failure();
     Location loc = op.getLoc();
-    Value init = tensor::EmptyOp::create(rewriter, loc, result.getShape(), rewriter.getF32Type());
+    Value init = tensor::EmptyOp::create(rewriter, loc, result.getShape(),
+                                         rewriter.getF32Type());
     auto sampled = hip::GridSampleOp::create(
         rewriter, loc, function.getArgument(0), input, grid, init,
         rewriter.getI64IntegerAttr(0), rewriter.getI64IntegerAttr(0),
@@ -221,6 +243,6 @@ void hip::pytorch::populateResamplingPatterns(RewritePatternSet &patterns,
                                               const TypeConverter &converter) {
   patterns.add<BilinearLowering<Torch::AtenUpsampleBilinear2dOp>,
                BilinearLowering<Torch::AtenUpsampleBilinear2dVecOp>,
-               LinearInterpolationLowering, Linear1dOperatorLowering, LiteralGridSampler>(
-      converter, patterns.getContext());
+               LinearInterpolationLowering, Linear1dOperatorLowering,
+               LiteralGridSampler>(converter, patterns.getContext());
 }

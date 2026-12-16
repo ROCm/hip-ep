@@ -32,23 +32,24 @@ public:
     auto scalarType = RankedTensorType::get({}, type.getElementType());
     return hip::ConstantOp::create(
                builder, loc, scalarType,
-               DenseElementsAttr::get(scalarType, builder.getF32FloatAttr(value)))
+               DenseElementsAttr::get(scalarType,
+                                      builder.getF32FloatAttr(value)))
         ->getResult(0);
   }
 
-  template <typename Op>
-  Value unary(Value value) {
-    return Op::create(builder, loc, type, context, value, empty(type))->getResult(0);
+  template <typename Op> Value unary(Value value) {
+    return Op::create(builder, loc, type, context, value, empty(type))
+        ->getResult(0);
   }
 
-  template <typename Op>
-  Value binary(Value lhs, Value rhs) {
-    return Op::create(builder, loc, context, lhs, rhs, empty(type))->getResult(0);
+  template <typename Op> Value binary(Value lhs, Value rhs) {
+    return Op::create(builder, loc, context, lhs, rhs, empty(type))
+        ->getResult(0);
   }
 
-  template <typename Op>
-  Value mask(Value lhs, Value rhs) {
-    return Op::create(builder, loc, context, lhs, rhs, empty(maskType))->getResult(0);
+  template <typename Op> Value mask(Value lhs, Value rhs) {
+    return Op::create(builder, loc, context, lhs, rhs, empty(maskType))
+        ->getResult(0);
   }
 
   Value isNaN(Value value) {
@@ -57,7 +58,8 @@ public:
   }
 
   Value select(Value condition, Value yes, Value no) {
-    return hip::WhereOp::create(builder, loc, context, condition, yes, no, empty(type))
+    return hip::WhereOp::create(builder, loc, context, condition, yes, no,
+                                empty(type))
         ->getResult(0);
   }
 
@@ -71,15 +73,17 @@ public:
     Value ratio = binary<hip::DivOp>(x, denominator);
     Value corrected = binary<hip::MulOp>(log, ratio);
     Value positive = mask<hip::LessOp>(scalar(0.0f), u);
-    Value finite = mask<hip::LessOp>(u, scalar(std::numeric_limits<float>::infinity()));
+    Value finite =
+        mask<hip::LessOp>(u, scalar(std::numeric_limits<float>::infinity()));
     Value regular = mask<hip::AndOp>(positive, finite);
-    return select(mask<hip::EqualOp>(u, one), x, select(regular, corrected, log));
+    return select(mask<hip::EqualOp>(u, one), x,
+                  select(regular, corrected, log));
   }
 
 private:
   Value empty(RankedTensorType result) {
     return tensor::EmptyOp::create(builder, loc, result.getShape(),
-                                    result.getElementType());
+                                   result.getElementType());
   }
 
   ConversionPatternRewriter &builder;
@@ -110,13 +114,17 @@ class StableMathLowering : public OpConversionPattern<TorchOp> {
                   ConversionPatternRewriter &rewriter) const override {
     Value input = adaptor.getSelf();
     auto type = dyn_cast<RankedTensorType>(input.getType());
-    auto result = this->getTypeConverter()->template convertType<RankedTensorType>(
-        op.getResult());
+    auto result =
+        this->getTypeConverter()->template convertType<RankedTensorType>(
+            op.getResult());
     constexpr bool close = std::is_same_v<TorchOp, Torch::AtenIscloseOp>;
     if (!type || !result || !type.hasStaticShape() || type.getRank() > 4 ||
-        !type.getElementType().isF32() || type.getShape() != result.getShape() ||
-        (close ? !result.getElementType().isSignlessInteger(1) : type != result))
-      return rewriter.notifyMatchFailure(op, "requires a static FP32 tensor of rank at most four");
+        !type.getElementType().isF32() ||
+        type.getShape() != result.getShape() ||
+        (close ? !result.getElementType().isSignlessInteger(1)
+               : type != result))
+      return rewriter.notifyMatchFailure(
+          op, "requires a static FP32 tensor of rank at most four");
     auto function = op->template getParentOfType<func::FuncOp>();
     if (!function || function.getNumArguments() == 0 ||
         !isa<hip::ContextType>(function.getArgument(0).getType()))
@@ -129,59 +137,77 @@ class StableMathLowering : public OpConversionPattern<TorchOp> {
       float beta, threshold;
       if (!getFiniteScalar(op.getBeta(), beta) || beta <= 0.0f ||
           !getFiniteScalar(op.getThreshold(), threshold))
-        return rewriter.notifyMatchFailure(op, "requires a positive finite beta and finite threshold");
+        return rewriter.notifyMatchFailure(
+            op, "requires a positive finite beta and finite threshold");
       Value betaTensor = math.scalar(beta);
       Value scaled = math.binary<hip::MulOp>(input, betaTensor);
       Value zero = math.scalar(0.0f);
-      Value positive = math.select(math.mask<hip::LessOp>(scaled, zero), zero, scaled);
+      Value positive =
+          math.select(math.mask<hip::LessOp>(scaled, zero), zero, scaled);
       Value magnitude = math.unary<hip::AbsOp>(scaled);
-      Value exponential = math.unary<hip::ExpOp>(math.unary<hip::NegOp>(magnitude));
+      Value exponential =
+          math.unary<hip::ExpOp>(math.unary<hip::NegOp>(magnitude));
       Value stable = math.binary<hip::DivOp>(
-          math.binary<hip::AddOp>(positive, math.log1p(exponential)), betaTensor);
+          math.binary<hip::AddOp>(positive, math.log1p(exponential)),
+          betaTensor);
       Value useLinear = math.mask<hip::LessOp>(math.scalar(threshold), scaled);
       rewriter.replaceOp(op, math.select(useLinear, input, stable));
     } else {
       Value other = adaptor.getOther();
       if (other.getType() != type)
-        return rewriter.notifyMatchFailure(op, "requires identical static FP32 inputs");
+        return rewriter.notifyMatchFailure(
+            op, "requires identical static FP32 inputs");
       if constexpr (close) {
         float rtol, atol;
         bool equalNaN;
         if (!getFiniteScalar(op.getRtol(), rtol) || rtol < 0.0f ||
             !getFiniteScalar(op.getAtol(), atol) || atol < 0.0f ||
-            !matchPattern(op.getEqualNan(), Torch::m_TorchConstantBool(&equalNaN)))
-          return rewriter.notifyMatchFailure(op, "requires nonnegative constant tolerances and constant equal_nan");
+            !matchPattern(op.getEqualNan(),
+                          Torch::m_TorchConstantBool(&equalNaN)))
+          return rewriter.notifyMatchFailure(
+              op, "requires nonnegative constant tolerances and constant "
+                  "equal_nan");
         Value equal = math.mask<hip::EqualOp>(input, other);
         if (equalNaN)
-          equal = math.mask<hip::OrOp>(equal, math.mask<hip::AndOp>(
-                                                  math.isNaN(input), math.isNaN(other)));
-        Value delta = math.unary<hip::AbsOp>(math.binary<hip::SubOp>(input, other));
-        Value tolerance = math.binary<hip::AddOp>(math.scalar(atol),
-            math.unary<hip::AbsOp>(math.binary<hip::MulOp>(math.scalar(rtol), other)));
-        Value within = math.mask<hip::OrOp>(math.mask<hip::LessOp>(delta, tolerance),
-                                            math.mask<hip::EqualOp>(delta, tolerance));
+          equal = math.mask<hip::OrOp>(
+              equal,
+              math.mask<hip::AndOp>(math.isNaN(input), math.isNaN(other)));
+        Value delta =
+            math.unary<hip::AbsOp>(math.binary<hip::SubOp>(input, other));
+        Value tolerance = math.binary<hip::AddOp>(
+            math.scalar(atol), math.unary<hip::AbsOp>(math.binary<hip::MulOp>(
+                                   math.scalar(rtol), other)));
+        Value within =
+            math.mask<hip::OrOp>(math.mask<hip::LessOp>(delta, tolerance),
+                                 math.mask<hip::EqualOp>(delta, tolerance));
         Value finite = math.mask<hip::LessOp>(
             delta, math.scalar(std::numeric_limits<float>::infinity()));
-        rewriter.replaceOp(op, math.mask<hip::OrOp>(equal,
-                                math.mask<hip::AndOp>(finite, within)));
+        rewriter.replaceOp(
+            op,
+            math.mask<hip::OrOp>(equal, math.mask<hip::AndOp>(finite, within)));
       } else {
-        Value maximum = math.select(math.mask<hip::LessOp>(input, other), other, input);
-        Value distance = math.unary<hip::AbsOp>(math.binary<hip::SubOp>(input, other));
-        constexpr bool baseTwo = std::is_same_v<TorchOp, Torch::AtenLogaddexp2Op>;
+        Value maximum =
+            math.select(math.mask<hip::LessOp>(input, other), other, input);
+        Value distance =
+            math.unary<hip::AbsOp>(math.binary<hip::SubOp>(input, other));
+        constexpr bool baseTwo =
+            std::is_same_v<TorchOp, Torch::AtenLogaddexp2Op>;
         Value ln2;
         if constexpr (baseTwo) {
           ln2 = math.scalar(0.6931471805599453f);
           distance = math.binary<hip::MulOp>(distance, ln2);
         }
-        Value exponential = math.unary<hip::ExpOp>(math.unary<hip::NegOp>(distance));
+        Value exponential =
+            math.unary<hip::ExpOp>(math.unary<hip::NegOp>(distance));
         Value correction = math.log1p(exponential);
         if constexpr (baseTwo)
           correction = math.binary<hip::DivOp>(correction, ln2);
         Value combined = math.binary<hip::AddOp>(maximum, correction);
         Value infinity = math.scalar(std::numeric_limits<float>::infinity());
-        Value inputInfinite = math.mask<hip::EqualOp>(math.unary<hip::AbsOp>(input), infinity);
-        Value sameInfinity = math.mask<hip::AndOp>(inputInfinite,
-                                                   math.mask<hip::EqualOp>(input, other));
+        Value inputInfinite =
+            math.mask<hip::EqualOp>(math.unary<hip::AbsOp>(input), infinity);
+        Value sameInfinity = math.mask<hip::AndOp>(
+            inputInfinite, math.mask<hip::EqualOp>(input, other));
         combined = math.select(sameInfinity, input, combined);
         combined = math.select(math.isNaN(other), other, combined);
         rewriter.replaceOp(op, math.select(math.isNaN(input), input, combined));
@@ -199,5 +225,6 @@ void hip::pytorch::populateStableMathPatterns(RewritePatternSet &patterns,
                StableMathLowering<Torch::AtenLogaddexpOp>,
                StableMathLowering<Torch::AtenLogaddexp2Op>,
                StableMathLowering<Torch::AtenSoftplusOp>,
-               StableMathLowering<Torch::AtenIscloseOp>>(converter, patterns.getContext());
+               StableMathLowering<Torch::AtenIscloseOp>>(converter,
+                                                         patterns.getContext());
 }

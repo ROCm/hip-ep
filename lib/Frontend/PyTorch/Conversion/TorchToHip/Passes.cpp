@@ -12,7 +12,6 @@
 #include "llvm/Support/SHA256.h"
 #include "llvm/Support/raw_ostream.h"
 
-#include <set>
 #include "TargetDialects.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -24,6 +23,7 @@
 #include "mlir/Transforms/DialectConversion.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchDialect.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
+#include <set>
 
 using namespace mlir;
 namespace Torch = mlir::torch::Torch;
@@ -99,7 +99,6 @@ class IntListLowering : public OpConversionPattern<Torch::PrimListConstructOp> {
   }
 };
 
-
 constexpr llvm::StringLiteral keepWholeOp = "aten.scaled_dot_product_attention";
 constexpr llvm::StringLiteral keepWholeAttr = "torch_hip.keep_whole_sha256";
 
@@ -152,7 +151,8 @@ public:
     if (Attribute stamp = module->getAttr(keepWholeAttr)) {
       auto digest = dyn_cast<StringAttr>(stamp);
       if (!digest || digest.getValue() != keepWholeHash()) {
-        module.emitError("Torch importer keep-whole digest does not match this frontend");
+        module.emitError(
+            "Torch importer keep-whole digest does not match this frontend");
         signalPassFailure();
         return;
       }

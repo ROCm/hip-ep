@@ -19,47 +19,66 @@ namespace {
 
 class TopkLowering : public OpConversionPattern<Torch::AtenTopkOp> {
   using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(Torch::AtenTopkOp op, OpAdaptor adaptor,
-                                ConversionPatternRewriter &rewriter) const override {
+  LogicalResult
+  matchAndRewrite(Torch::AtenTopkOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
     Value input = adaptor.getSelf();
     auto type = dyn_cast<RankedTensorType>(input.getType());
-    auto valuesType = getTypeConverter()->convertType<RankedTensorType>(op->getResult(0));
-    auto indicesType = getTypeConverter()->convertType<RankedTensorType>(op->getResult(1));
+    auto valuesType =
+        getTypeConverter()->convertType<RankedTensorType>(op->getResult(0));
+    auto indicesType =
+        getTypeConverter()->convertType<RankedTensorType>(op->getResult(1));
     if (!type || !type.hasStaticShape() || type != valuesType || !indicesType ||
-        indicesType.getShape() != type.getShape() || !indicesType.getElementType().isSignlessInteger(64) ||
+        indicesType.getShape() != type.getShape() ||
+        !indicesType.getElementType().isSignlessInteger(64) ||
         (!type.getElementType().isF16() && !type.getElementType().isF32()) ||
         llvm::any_of(type.getShape(), [](int64_t d) { return d <= 0; }))
-      return rewriter.notifyMatchFailure(op, "requires static FP16/FP32 full-axis result and i64 indices");
-    int64_t k, axis; bool largest, sorted;
+      return rewriter.notifyMatchFailure(
+          op, "requires static FP16/FP32 full-axis result and i64 indices");
+    int64_t k, axis;
+    bool largest, sorted;
     if (!matchPattern(op.getK(), Torch::m_TorchConstantInt(&k)) ||
         !matchPattern(op.getDim(), Torch::m_TorchConstantInt(&axis)) ||
         !matchPattern(op.getLargest(), Torch::m_TorchConstantBool(&largest)) ||
         !matchPattern(op.getSorted(), Torch::m_TorchConstantBool(&sorted)))
-      return rewriter.notifyMatchFailure(op, "requires constant topk arguments");
+      return rewriter.notifyMatchFailure(op,
+                                         "requires constant topk arguments");
     int64_t rank = type.getRank();
-    if (axis < 0) axis += rank;
-    if (rank < 1 || rank > 8 || axis != rank - 1 || k != type.getDimSize(axis) ||
-        k <= 256 || k > (int64_t{1} << 30))
-      return rewriter.notifyMatchFailure(op, "requires full last axis supported by GPU sorter");
+    if (axis < 0)
+      axis += rank;
+    if (rank < 1 || rank > 8 || axis != rank - 1 ||
+        k != type.getDimSize(axis) || k <= 256 || k > (int64_t{1} << 30))
+      return rewriter.notifyMatchFailure(
+          op, "requires full last axis supported by GPU sorter");
     auto function = op->getParentOfType<func::FuncOp>();
     if (!function || function.getNumArguments() == 0 ||
         !isa<hip::ContextType>(function.getArgument(0).getType()))
       return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
-    Location loc = op.getLoc(); Value context = function.getArgument(0);
+    Location loc = op.getLoc();
+    Value context = function.getArgument(0);
     auto kType = RankedTensorType::get({}, rewriter.getI64Type());
-    Value kValue = hip::ConstantOp::create(rewriter, loc, kType,
-        DenseElementsAttr::get(kType, APInt(64, k))).getResult();
+    Value kValue =
+        hip::ConstantOp::create(rewriter, loc, kType,
+                                DenseElementsAttr::get(kType, APInt(64, k)))
+            .getResult();
     auto empty = [&](RankedTensorType t) -> Value {
-      return tensor::EmptyOp::create(rewriter, loc, t.getShape(), t.getElementType());
+      return tensor::EmptyOp::create(rewriter, loc, t.getShape(),
+                                     t.getElementType());
     };
-    auto ordered = hip::TopKOp::create(rewriter, loc, TypeRange{valuesType, indicesType},
-        context, input, kValue, empty(valuesType), empty(indicesType),
-        rewriter.getI64IntegerAttr(axis), rewriter.getBoolAttr(false), rewriter.getBoolAttr(true));
+    auto ordered = hip::TopKOp::create(
+        rewriter, loc, TypeRange{valuesType, indicesType}, context, input,
+        kValue, empty(valuesType), empty(indicesType),
+        rewriter.getI64IntegerAttr(axis), rewriter.getBoolAttr(false),
+        rewriter.getBoolAttr(true));
     Value values = ordered->getResult(0), indices = ordered->getResult(1);
     if (largest) {
       auto axes = rewriter.getI64ArrayAttr({axis});
-      values = hip::ReverseOp::create(rewriter, loc, context, values, empty(valuesType), axes)->getResult(0);
-      indices = hip::ReverseOp::create(rewriter, loc, context, indices, empty(indicesType), axes)->getResult(0);
+      values = hip::ReverseOp::create(rewriter, loc, context, values,
+                                      empty(valuesType), axes)
+                   ->getResult(0);
+      indices = hip::ReverseOp::create(rewriter, loc, context, indices,
+                                       empty(indicesType), axes)
+                    ->getResult(0);
     }
     rewriter.replaceOp(op, ValueRange{values, indices});
     return success();
@@ -149,6 +168,6 @@ class SortLowering : public OpConversionPattern<Torch::AtenSortOp> {
 } // namespace
 
 void hip::pytorch::populateSortPatterns(RewritePatternSet &patterns,
-                                       const TypeConverter &converter) {
+                                        const TypeConverter &converter) {
   patterns.add<TopkLowering, SortLowering>(converter, patterns.getContext());
 }
