@@ -78,6 +78,56 @@ size_t physicalMemoryBytes() {
   return 0;
 }
 
+// 0 when unknown.
+size_t availablePhysicalMemoryBytes() {
+#ifdef _WIN32
+  MEMORYSTATUSEX status = {};
+  status.dwLength = sizeof(status);
+  if (GlobalMemoryStatusEx(&status)) {
+    return static_cast<size_t>(status.ullAvailPhys);
+  }
+#endif
+  return 0;
+}
+
+bool deviceIsIntegrated() {
+  int device = 0;
+  int integrated = 0;
+  return hipGetDevice(&device) == hipSuccess &&
+         hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated,
+                               device) == hipSuccess &&
+         integrated != 0;
+}
+
+// Bytes of pinned host memory for the expert tables of nodes served by the
+// slot cache. The provider option qmoe_expert_pinned_budget_mb sets it and 0
+// turns it off; otherwise it is the available physical memory, measured after
+// the slot pools are allocated, minus the larger of 4 GiB and a quarter of
+// physical memory. host_budget (qmoe_expert_host_budget_mb) caps it, and on an
+// iGPU the slot pools count against that cap.
+int64_t pinnedBudget(RuntimeState *state, int64_t host_budget,
+                     size_t pool_bytes) {
+  const char *v = hipdnn_ep_runtime_get_provider_option(
+      state, "qmoe_expert_pinned_budget_mb");
+  if (v && std::strcmp(v, "0") == 0) {
+    return 0;
+  }
+  int64_t budget = optionBytes(state, "qmoe_expert_pinned_budget_mb");
+  if (budget <= 0) {
+    const int64_t physical = static_cast<int64_t>(physicalMemoryBytes());
+    const int64_t keep = std::max<int64_t>(4ll << 30, physical / 4);
+    budget = static_cast<int64_t>(availablePhysicalMemoryBytes()) - keep;
+  }
+  if (host_budget > 0) {
+    int64_t cap = host_budget - kReserveBytes;
+    if (deviceIsIntegrated()) {
+      cap -= static_cast<int64_t>(pool_bytes);
+    }
+    budget = std::min(budget, cap);
+  }
+  return std::max<int64_t>(budget, 0);
+}
+
 // Largest single hipMalloc that succeeds right now. Each attempt is freed, so
 // the result is a budget, not a held allocation. hipMemGetInfo reports 0 free
 // on some iGPUs that can still allocate.
@@ -190,6 +240,13 @@ struct Cache {
   std::vector<void *> node_base;
   std::vector<std::array<char *, kSegments>> node_seg;
 
+  // Pinned host copy of a node's expert tables, laid out like the resident
+  // tables; null for nodes that read misses from the file. An expert's rows
+  // are read from the file on its first miss and marked in host_filled.
+  std::vector<uint8_t *> node_host;
+  size_t host_seg_off[kSegments] = {};
+  std::vector<uint8_t> host_filled;
+
   int32_t *host_idx = nullptr;
   size_t host_idx_cap = 0;
   uint8_t *staging = nullptr;
@@ -211,6 +268,11 @@ void destroyCache(RuntimeState *state) {
   for (void *base : c->node_base) {
     if (base) {
       (void)hipFree(base);
+    }
+  }
+  for (uint8_t *host : c->node_host) {
+    if (host) {
+      (void)hipHostFree(host);
     }
   }
   if (c->host_idx) {
@@ -384,6 +446,7 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
     c->misses.reserve(num_experts);
   }
   c->pools.resize(n_pools);
+  size_t pool_bytes = 0;
   int64_t node = 0;
   for (int64_t p = 0; p < n_pools; ++p) {
     const int64_t nodes_in_pool =
@@ -404,6 +467,7 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
       destroyCache(state);
       return nullptr;
     }
+    pool_bytes += bytes;
     char *cursor = static_cast<char *>(pool.base);
     for (int j = 0; j < kSegments; ++j) {
       if (c->seg_bytes[j] > 0) {
@@ -418,14 +482,40 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
     }
   }
   if (!c->resident) {
+    const size_t node_table_bytes = resident_bytes / num_nodes;
+    size_t off = 0;
+    for (int j = 0; j < kSegments; ++j) {
+      c->host_seg_off[j] = off;
+      off += alignUp(static_cast<size_t>(num_experts * c->seg_bytes[j]));
+    }
+    c->node_host.assign(num_nodes, nullptr);
+    c->host_filled.assign(all, 0);
+    int64_t pinned_left = pinnedBudget(state, host_budget, pool_bytes);
+    int64_t pinned_nodes = 0;
+    // A failed allocation leaves the remaining nodes on the file path.
+    for (int64_t n = 0;
+         n < num_nodes && pinned_left >= static_cast<int64_t>(node_table_bytes);
+         ++n) {
+      void *host = nullptr;
+      if (hipHostMalloc(&host, node_table_bytes, hipHostMallocDefault) !=
+          hipSuccess) {
+        break;
+      }
+      c->node_host[n] = static_cast<uint8_t *>(host);
+      pinned_left -= static_cast<int64_t>(node_table_bytes);
+      ++pinned_nodes;
+    }
     // Unconditional: decode through the slot cache is much slower than with
     // resident experts, and nothing else tells the user which one ran.
     fprintf(stderr,
             "[QMoE offload] warning: expert tables need %zu bytes but %lld "
             "bytes are available; serving %lld experts from %lld slots in "
-            "%lld pools\n",
+            "%lld pools; %lld of %lld nodes keep their tables in %zu bytes "
+            "of pinned host memory\n",
             resident_bytes, (long long)std::max<int64_t>(budget, 0),
-            (long long)all, (long long)total, (long long)n_pools);
+            (long long)all, (long long)total, (long long)n_pools,
+            (long long)pinned_nodes, (long long)num_nodes,
+            static_cast<size_t>(pinned_nodes) * node_table_bytes);
   }
 
   state->qmoe_expert_cache = c;
@@ -563,11 +653,79 @@ int loadBatch(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
   return 0;
 }
 
+// Pinned rows are written once, before their first copy, and never reused for
+// another expert, so in-flight copies need no synchronization.
+int loadFromHost(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
+                 hipStream_t stream) {
+  uint8_t *host = c->node_host[node];
+  const int64_t base = node * c->num_experts;
+  const auto &misses = c->misses;
+  const size_t nm = misses.size();
+  for (int j = 0; j < kSegments; ++j) {
+    const size_t sb = static_cast<size_t>(c->seg_bytes[j]);
+    if (sb == 0) {
+      continue;
+    }
+    const DiskConstant &dc = state->disk_constants[c->node_constants[node][j]];
+    uint8_t *table = host + c->host_seg_off[j];
+    for (size_t m = 0; m < nm;) {
+      const int32_t e = misses[m].second;
+      if (c->host_filled[base + e]) {
+        ++m;
+        continue;
+      }
+      size_t run = 1;
+      while (m + run < nm &&
+             misses[m + run].second == e + static_cast<int32_t>(run) &&
+             !c->host_filled[base + e + static_cast<int64_t>(run)]) {
+        ++run;
+      }
+      if (readTable(c, dc, static_cast<int64_t>(e) * sb, table + e * sb,
+                    run * sb) != 0) {
+        return -1;
+      }
+      m += run;
+    }
+  }
+  for (const auto &miss : misses) {
+    c->host_filled[base + miss.second] = 1;
+  }
+  for (size_t m = 0; m < nm;) {
+    size_t run = 1;
+    while (m + run < nm &&
+           misses[m + run].first ==
+               misses[m].first + static_cast<int32_t>(run) &&
+           misses[m + run].second ==
+               misses[m].second + static_cast<int32_t>(run)) {
+      ++run;
+    }
+    for (int j = 0; j < kSegments; ++j) {
+      const size_t sb = static_cast<size_t>(c->seg_bytes[j]);
+      if (sb == 0) {
+        continue;
+      }
+      if (hipMemcpyAsync(
+              pool.seg[j] + static_cast<size_t>(misses[m].first) * sb,
+              host + c->host_seg_off[j] +
+                  static_cast<size_t>(misses[m].second) * sb,
+              run * sb, hipMemcpyHostToDevice, stream) != hipSuccess) {
+        fprintf(stderr, "[QMoE offload] expert upload failed\n");
+        return -1;
+      }
+    }
+    m += run;
+  }
+  return 0;
+}
+
 int loadMisses(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
                hipStream_t stream) {
   // Expert order makes adjacent misses one contiguous read per segment.
   std::sort(c->misses.begin(), c->misses.end(),
             [](const auto &a, const auto &b) { return a.second < b.second; });
+  if (c->node_host[node]) {
+    return loadFromHost(state, c, node, pool, stream);
+  }
   const size_t nm = c->misses.size();
   const size_t batch =
       std::max<size_t>(1, kUploadChunk / static_cast<size_t>(c->expert_bytes));
