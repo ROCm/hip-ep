@@ -743,7 +743,8 @@ MlirCustomOp::MlirCustomOp(
   inference_state_ = load_state(artifact_bytes);
 
   // Dynamic batch: the artifacts compiled for one batch each.
-  if (!metadata_.source_bytecode().empty()) {
+  if (!metadata_.source_bytecode().empty() ||
+      !metadata_.specializations().empty()) {
     for (int i = 0; i < meta_def->inputs_size(); ++i)
       for (const auto &input : metadata_.inputs())
         if (input.name() == meta_def->inputs(i) && input.shape_size() > 0 &&
@@ -1048,6 +1049,10 @@ MlirCustomOp::select_state(OrtKernelContext *context, int64_t &batch,
 // result, null on failure, is kept for the session.
 const customop::InferenceState *
 MlirCustomOp::compile_batch(int64_t batch) const {
+  // No kept bytecode: the model holds ORT-memory initializers (see
+  // compile_batch_specializations), or only the buckets were asked for.
+  if (metadata_.source_bytecode().empty())
+    return nullptr;
   std::unique_ptr<customop::InferenceState> &slot = specializations_[batch];
   const auto start = std::chrono::steady_clock::now();
   if (!context_->open_file_for_read(metadata_.source_bytecode())) {

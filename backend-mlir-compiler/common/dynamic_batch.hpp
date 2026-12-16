@@ -154,6 +154,14 @@ inline std::string dynamicBatchRefusal(bool rocmlirEnabled,
   return anyBatch ? "" : "no input has a dynamic dim 0";
 }
 
+// True when the ONNX-dialect bytecode holds an initializer by the address of
+// ORT-owned memory, the "_ORT_MEM_ADDR_" location the IR converter gives every
+// INT4 initializer and every initializer above the copy threshold. Compiling
+// such bytecode later reads freed memory (or another process's address).
+inline bool referencesOrtMemory(const std::string &bytecode) {
+  return bytecode.find("_ORT_MEM_ADDR_") != std::string::npos;
+}
+
 // The smallest bucket >= requested, or 0 when every bucket is smaller.
 inline size_t nearestCompiledBatchSize(size_t requested,
                                        const std::vector<size_t> &sorted) {

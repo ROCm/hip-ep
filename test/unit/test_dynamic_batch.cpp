@@ -146,6 +146,14 @@ int main() {
          "input 'x' has an unknown shape");
   expect("rocmlir off", refusal(false, {{"x", true, {-1, 3}}}).substr(0, 20),
          "they need the rocMLI");
+  // Bytecode that holds an initializer by ORT memory address cannot be
+  // compiled again after the session is built.
+  expect("copied weights",
+         std::to_string(referencesOrtMemory("onnx.Constant value dense")), "0");
+  expect("mem-addr weights",
+         std::to_string(referencesOrtMemory(
+             "onnx.Constant location=\"*/_ORT_MEM_ADDR_/*\" offset=1")),
+         "1");
   expect("spec", inputShapeSpec("images", {-1, 3, 640, 640}, 4),
          "images:4x3x640x640");
   expect("spec rank 1", inputShapeSpec("x", {-1}, 2), "x:2");

@@ -65,17 +65,24 @@ _COMPILED = re.compile(r"\[dynamic-batch\] compiled batch (\d+):")
 _THRESHOLD = re.compile(r"IRConverter external_data_threshold: (\d+)")
 
 
-def _qdq_conv(tail: list | None = None):
-    """[batch, 8, 16, 16] -> Q/DQ -> Conv 3x3 -> Relu -> Q/DQ (-> tail)."""
+def _qdq_conv(tail: list | None = None, int4: bool = False):
+    """[batch, 8, 16, 16] -> Q/DQ -> Conv 3x3 -> Relu -> Q/DQ (-> tail).
+    `int4` stores the weights as INT4, which the IR converter always hands to
+    the compiler by address of ORT memory."""
     s = numpy_helper.from_array(np.array(0.05, np.float32), "s")
     z = numpy_helper.from_array(np.array(0, np.int8), "z")
     rng = np.random.default_rng(3)
-    w = numpy_helper.from_array(rng.integers(-8, 8, [8, 8, 3, 3]).astype(np.int8), "w")
+    wq = rng.integers(-8, 8, [8, 8, 3, 3]).astype(np.int8)
+    w = numpy_helper.from_array(wq, "w")
     ws = numpy_helper.from_array(np.array(0.02, np.float32), "ws")
+    if int4:
+        w = helper.make_tensor("w", TensorProto.INT4, [8, 8, 3, 3], wq.ravel().tolist())
     nodes = [
         helper.make_node("QuantizeLinear", ["x", "s", "z"], ["xq"]),
         helper.make_node("DequantizeLinear", ["xq", "s", "z"], ["xd"]),
-        helper.make_node("DequantizeLinear", ["w", "ws", "z"], ["wd"]),
+        helper.make_node(
+            "DequantizeLinear", ["w", "ws"] + ([] if int4 else ["z"]), ["wd"]
+        ),
         helper.make_node("Conv", ["xd", "wd"], ["c"], pads=[1, 1, 1, 1]),
         helper.make_node("Relu", ["c"], ["r"]),
         helper.make_node("QuantizeLinear", ["r", "s", "z"], ["rq"]),
@@ -88,6 +95,7 @@ def _qdq_conv(tail: list | None = None):
         [helper.make_tensor_value_info("x", TensorProto.FLOAT, ["batch", 8, 16, 16])],
         [helper.make_tensor_value_info("y", TensorProto.FLOAT, ["batch", 8, 16, 16])],
         [s, z, w, ws],
+        opset=21 if int4 else 17,
     )
 
 
@@ -181,6 +189,24 @@ def test_unusable_max_dynamic_batch_changes_nothing(request, model_runner, value
     )
     assert compiled == []
     assert _THRESHOLD.findall(log[0]) == ["127"], log[0][-2000:]
+    assert max(diffs) <= 0.05 + 1e-6, diffs
+
+
+@pytest.mark.usefixtures("rocmlir_flow")
+def test_int4_weights_are_not_compiled_at_run_time(request, model_runner):
+    """INT4 initializers reach the compiler by address of ORT memory, which ORT
+    frees once the session is built: a run-time compile of batch 6 would read
+    freed memory (it did: results off by up to 32). The model keeps its
+    buckets, pads 3 to 4, and runs 6 on the generic artifact."""
+    shapes = [[b, 8, 16, 16] for b in (3, 1, 4, 6)]
+    diffs, compiled = _run(
+        request,
+        model_runner,
+        _qdq_conv(int4=True),
+        shapes,
+        {"HIPDNN_EP_COMPILE_BATCHES": "1,4"},
+    )
+    assert compiled == [1, 4]
     assert max(diffs) <= 0.05 + 1e-6, diffs
 
 

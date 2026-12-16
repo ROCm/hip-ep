@@ -27,7 +27,9 @@ message Metadata {
   repeated Specialization specializations = 6;
   // The ONNX-dialect bytecode the artifacts were compiled from, kept in the
   // file system so a batch above the largest bucket can be compiled at run
-  // time. Empty when dynamic batch is off.
+  // time. Empty when dynamic batch is off, and when the model has initializers
+  // held by address of ORT memory, which a later compile could not read (the
+  // batches outside the buckets then run the generic artifact).
   string source_bytecode = 7;
   // No op mixes the samples of a batch (mlir::hip::isBatchIndependent), so
   // a batch may run padded up to a larger specialization.
