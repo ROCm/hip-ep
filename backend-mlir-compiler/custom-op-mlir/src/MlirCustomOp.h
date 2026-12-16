@@ -62,14 +62,17 @@ private:
 
   // Loads an artifact into a runtime state with this session's file system
   // and provider options.
+  // Null with the reason in `*error` when given; fatal otherwise.
   std::unique_ptr<customop::InferenceState>
-  load_state(const std::vector<uint8_t> &artifact_bytes) const;
+  load_state(const std::vector<uint8_t> &artifact_bytes,
+             std::string *error = nullptr) const;
 
   // Dynamic batch: the state this call runs. A specialization compiled for
   // the batch; else, when the ops keep samples apart, the nearest larger
   // bucket with `padded` set; else an exact specialization compiled now and
-  // kept; else (batch 0, inputs that disagree, a failed compile) the generic
-  // artifact, with a one-time warning per batch.
+  // kept (up to kMaxRuntimeSpecializations); else (batch 0, inputs that
+  // disagree, a failed or refused compile) the generic artifact, with a
+  // one-time warning per reason.
   const customop::InferenceState &select_state(OrtKernelContext *context,
                                                int64_t &batch,
                                                int64_t &padded) const;
@@ -120,13 +123,22 @@ private:
     std::vector<int64_t> dims;
   };
   std::vector<BatchInput> batch_inputs_;
-  // Batch sizes compiled at session creation (sorted): the padding targets.
-  std::vector<size_t> buckets_;
-  // Batch -> its state: the buckets plus batches compiled on first use. A
-  // null entry is a batch whose compile failed; it runs the generic artifact.
-  mutable std::map<int64_t, std::unique_ptr<customop::InferenceState>>
-      specializations_;
-  mutable std::set<int64_t> generic_warned_;
+  // Batch -> its state: the buckets compiled at session creation (`bucket`,
+  // the padding targets) plus batches compiled on first use. A null state is
+  // a bucket that failed to load or a batch whose compile failed (not
+  // retried); it runs the generic artifact or another bucket.
+  struct Specialization {
+    std::unique_ptr<customop::InferenceState> state;
+    bool bucket = false;
+  };
+  mutable std::map<int64_t, Specialization> specializations_;
+  // Each run-time compile keeps a full copy of the weights and takes seconds
+  // with the session locked, so a model whose batches are all new (every
+  // batch a padding refusal sends here) stops at this many; later ones run
+  // the generic artifact.
+  static constexpr size_t kMaxRuntimeSpecializations = 4;
+  mutable size_t runtime_compiled_ = 0;
+  mutable std::set<std::string> generic_warned_;
   // Grow-only device scratch for padded inputs (one per batch input) and
   // padded outputs (one per output index).
   mutable std::vector<HostOutputScratch> pad_in_scratch_;

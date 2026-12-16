@@ -42,7 +42,7 @@ model, ref, dll, name, options, config, shapes = json.loads(sys.argv[1])
 ort.register_execution_provider_library(name, dll)
 device = [d for d in ort.get_ep_devices() if d.ep_name == name]
 so = ort.SessionOptions()
-so.log_severity_level = 3
+so.log_severity_level = 2  # warnings: the tests read the EP's
 so.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
 for key, value in config.items():
     so.add_session_config_entry(key, value)
@@ -228,6 +228,31 @@ def test_batch_mixing_model_is_not_padded(request, model_runner):
     )
     assert compiled == [1, 4, 3]
     assert max(diffs) <= 0.05 + 1e-6, diffs  # one quantization step
+
+
+@pytest.mark.usefixtures("rocmlir_flow")
+def test_runtime_compiles_are_capped(request, model_runner):
+    """Every batch of a model that cannot be padded is compiled when it first
+    runs, taking seconds with the session locked and keeping a copy of the
+    weights. After 4 of them the next new batches run the generic artifact,
+    still correct, with one warning each."""
+    tail = [
+        helper.make_node("ReduceMean", ["t"], ["m"], axes=[0], keepdims=1),
+        helper.make_node("Sub", ["t", "m"], ["y"]),
+    ]
+    log: list[str] = []
+    diffs, compiled = _run(
+        request,
+        model_runner,
+        _qdq_conv(tail),
+        [[b, 8, 16, 16] for b in (3, 5, 6, 7, 8, 9, 3, 8)],
+        {"HIPDNN_EP_COMPILE_BATCHES": "1,4"},
+        log=log,
+    )
+    assert compiled == [1, 4, 3, 5, 6, 7]
+    notes = "\n".join(ln for ln in log[0].splitlines() if "dynamic batch" in ln)
+    assert notes.count("compiles at run time is reached") == 2, notes  # 8, 9
+    assert max(diffs) <= 0.05 + 1e-6, diffs
 
 
 @pytest.mark.usefixtures("rocmlir_flow")

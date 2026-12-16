@@ -162,15 +162,6 @@ inline bool referencesOrtMemory(const std::string &bytecode) {
   return bytecode.find("_ORT_MEM_ADDR_") != std::string::npos;
 }
 
-// The smallest bucket >= requested, or 0 when every bucket is smaller.
-inline size_t nearestCompiledBatchSize(size_t requested,
-                                       const std::vector<size_t> &sorted) {
-  for (size_t b : sorted)
-    if (b >= requested)
-      return b;
-  return 0;
-}
-
 // "<name>:<d0>x<d1>x...", the CompilationOptions.input_shapes entry for one
 // input of shape `dims` with the batch (dim 0) set to `batch`.
 inline std::string inputShapeSpec(const std::string &name,

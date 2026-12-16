@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <glog/logging.h>
+#include <string>
 #include <utility>
 
 // Environment parameters (global scope, before namespace)
@@ -23,18 +24,27 @@ namespace mlir_compilation::customop {
 
 namespace {
 // Resolve inference_init from the loaded artifact, call it with the session's
-// init config, and return the opaque state. FATALs (like the rest of create())
-// on a missing symbol or non-zero return.
+// init config, and return the opaque state. On a missing symbol or non-zero
+// return it FATALs (like the rest of create()), or with `error` set returns
+// null and describes the failure there.
 void *runInit(const LoadedArtifact &artifact, morphizen::FileSystem *fs,
-              const hipdnn_ep_init_config *config) {
+              const hipdnn_ep_init_config *config, std::string *error) {
   auto init_fn = artifact.get_method<int, void **, void *, const void *>(
       hipdnn::abi::kInferenceInit);
   if (!init_fn) {
+    if (error) {
+      *error = "inference_init not found in artifact.";
+      return nullptr;
+    }
     LOG(FATAL) << "inference_init not found in artifact.";
   }
   void *state = nullptr;
   int ret = init_fn(&state, static_cast<void *>(fs), config);
   if (ret != 0) {
+    if (error) {
+      *error = "inference_init() failed with code: " + std::to_string(ret);
+      return nullptr;
+    }
     LOG(FATAL) << "inference_init() failed with code: " << ret;
   }
   return state;
@@ -105,7 +115,8 @@ InferenceState::InferenceState(PrivateTag, void *state,
 std::unique_ptr<InferenceState>
 InferenceState::create(const std::vector<uint8_t> &artifact_bytes,
                        morphizen::FileSystem *fs,
-                       const hipdnn_ep_init_config *config, ArtifactKind kind) {
+                       const hipdnn_ep_init_config *config, ArtifactKind kind,
+                       std::string *error) {
   auto t0 = timing_now();
   auto t_prev = t0;
 
@@ -120,11 +131,17 @@ InferenceState::create(const std::vector<uint8_t> &artifact_bytes,
   auto artifact = LoadedArtifact::createInMemory(artifact_bytes, kind,
                                                  "model_compiled", &load_err);
   if (!artifact) {
-    LOG(FATAL) << "InferenceState::create: failed to load " << kind_name
-               << " artifact: " << load_err
-               << " (per-model artifact malformed, or required external "
-                  "symbols -- kernels / HIP runtime / CRT -- could not be "
-                  "resolved in the EP DLL process).";
+    const std::string message =
+        std::string("InferenceState::create: failed to load ") + kind_name +
+        " artifact: " + load_err +
+        " (per-model artifact malformed, or required external symbols -- "
+        "kernels / HIP runtime / CRT -- could not be resolved in the EP DLL "
+        "process).";
+    if (error) {
+      *error = message;
+      return nullptr;
+    }
+    LOG(FATAL) << message;
   }
 
   TIMING_LOG("[Session] LoadedArtifact::createInMemory (parse + JIT-init / "
@@ -133,7 +150,9 @@ InferenceState::create(const std::vector<uint8_t> &artifact_bytes,
 
   // The inference_init lookup also triggers ORC's lazy codegen for the host
   // wrappers (LLVM IR), so this also covers first-symbol materialization.
-  void *state = runInit(*artifact, fs, config);
+  void *state = runInit(*artifact, fs, config, error);
+  if (!state && error)
+    return nullptr;
 
   TIMING_LOG("[Session] inference_init (lookup + lazy codegen): %.3fs\n",
              record_elapsed(t_prev));
