@@ -35,6 +35,9 @@ if(ENABLE_ROCMLIRTRITON)
   )
   target_include_directories(LibHipCompiler PRIVATE
     ${CMAKE_SOURCE_DIR}/tools/problem-cache)
+  # hip.winograd_conv configuration. The kernels themselves are compiled ahead
+  # of time into custom_kernels_<arch> (lib/Runtime/Kernels/hip/winograd).
+  target_sources(LibHipCompiler PRIVATE WinogradKernel.cpp)
   # Benchmarking calls HIP host APIs, so the file compiles to a stub unless
   # this build both permits them and knows the runtime library name to resolve
   # them from. Published rather than left implicit because hip-rocmlir-compiler
@@ -221,9 +224,6 @@ endif()
 target_link_libraries(LibHipCompiler PUBLIC
   HipConversion
   HipDialectIR
-  HipsrDialectIR
-  HipsrDialectTransforms
-  HipsrDialectPipelines
   HipDialectTransforms
   HipTargetLLVM
   MLIRIR
@@ -304,18 +304,6 @@ if(TARGET hipdnn-ep-tls)
         "HIPDNN_EP_TLS_LIB_DIR=\"$<TARGET_LINKER_FILE_DIR:hipdnn-ep-tls>\""
         "HIPDNN_EP_TLS_LIB_NAME=\"$<TARGET_LINKER_FILE_BASE_NAME:hipdnn-ep-tls>\""
     )
-endif()
-
-# OnnxToHipDNN provides the OutlineOnnxToHipDNN / CompileHipDNNGraphs passes,
-# which CompilerDriver uses when a hipDNN handle is set. Gated on the runtime
-# target so a hipDNN-less build (no TheRock SDK) still configures.
-# The native path also links hipdnn_graph_runtime into the model DLL; pass its
-# import-library path via a generator expression.
-if(TARGET hipdnn_graph_runtime)
-    target_compile_definitions(LibHipCompiler PRIVATE
-        "HIPDNN_GRAPH_RUNTIME_LIB_PATH=\"$<TARGET_LINKER_FILE:hipdnn_graph_runtime>\""
-    )
-    target_link_libraries(LibHipCompiler PUBLIC OnnxToHipDNN)
 endif()
 
 # Final binaries take the Triton objects and the non-object closure. Static

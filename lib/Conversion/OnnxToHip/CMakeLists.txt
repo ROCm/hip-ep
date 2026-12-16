@@ -79,6 +79,7 @@ add_library(OnnxToHip STATIC
   ProjectorOpsRewrites.cpp
   LpNormalizationConversion.cpp
   ReduceSumSquareConversion.cpp
+  ReduceL1LogSumConversion.cpp
   EqualConversion.cpp
   DivConversion.cpp
   ReduceMaxConversion.cpp
@@ -115,6 +116,7 @@ add_library(OnnxToHip STATIC
   IdentityConversion.cpp
   OrConversion.cpp
   AndConversion.cpp
+  XorConversion.cpp
   AbsConversion.cpp
   SizeConversion.cpp
   NonZeroConversion.cpp
@@ -147,6 +149,7 @@ add_library(OnnxToHip STATIC
   SwishConversion.cpp
   ClipConversion.cpp
   HardSigmoidConversion.cpp
+  LogSoftmaxConversion.cpp
 )
 
 add_dependencies(OnnxToHip

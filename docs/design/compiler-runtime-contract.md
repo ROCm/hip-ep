@@ -235,6 +235,10 @@ Dynamic dimensions are encoded as `-1`.
 
 ## Generated-Code Runtime Inputs
 
+A constant-only graph can have zero runtime inputs. Graph input enumeration must
+return an empty list in that case; constants remain initializers and graph
+outputs retain the usual allocation contract.
+
 Some compiler/runtime coupling is encoded directly in generated LLVM calls
 rather than serialized in `model_metadata.fbs`. These contracts are internal to
 the compiled model and are documented by the design that owns the lowering.
@@ -328,8 +332,8 @@ checked by this mechanism.
 
 The failure path stops submitting graph operations; it does not cancel work
 already queued on the GPU. It drains that work before returning input buffers
-to the pool. HIPSR also tracks its graph-local host heap temporaries so the
-early exit can release any whose normal deallocations were skipped. Device
+to the pool. Graph-local host heap temporaries are also tracked, so the early
+exit can release any whose normal deallocations were skipped. Device
 errors that occur after a successful launch still use the final stream sync
 and device error flag checks.
 

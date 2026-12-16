@@ -35,16 +35,16 @@ env:
   # external/llvm-project is not built.
   ONNXRUNTIME_VERSION: "1.31.0"
   ONNXRUNTIME_PR_PATCHES: ""
-  OGA_VERSION: "0.19.0"
+  OGA_VERSION: "0.20.0"
   # Space-separated microsoft/onnxruntime-genai PR numbers fetched from
   # pull/<n>.diff and applied on top of v<OGA_VERSION>. Part of the OGA cache
   # key. Remove a PR once it lands in the pinned OGA release.
-  OGA_PR_PATCHES: "2875"
+  OGA_PR_PATCHES: "3031 3032 3033"
   ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: "true"
   AMDGPU_EP_REF: "f3dccce2a142567da050da1032617fb39db4086a"
   # Space-separated onnxruntime/onnxruntime-ep-amdgpu PR numbers applied on top
   # of AMDGPU_EP_REF.
-  AMDGPU_PR_PATCHES: ""
+  AMDGPU_PR_PATCHES: "192"
   SCCACHE_CACHE_SIZE: "200M"
 
 jobs:
@@ -408,10 +408,10 @@ jobs:
           }
           foreach ($pr in $prs -split '\s+') {
             if (-not $pr) { continue }
-            $url = "https://github.com/onnxruntime/onnxruntime-ep-amdgpu/pull/$pr.patch"
-            $tmp = Join-Path $env:RUNNER_TEMP "amdgpu-pr-$pr.patch"
+            $url = "https://github.com/onnxruntime/onnxruntime-ep-amdgpu/pull/$pr.diff"
+            $tmp = Join-Path $env:RUNNER_TEMP "amdgpu-pr-$pr.diff"
             Write-Host "Fetching $url"
-            Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing
+            Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing -MaximumRetryCount 6 -RetryIntervalSec 10
             Write-Host "Applying PR #$pr"
             git apply --whitespace=nowarn $tmp
             if ($LASTEXITCODE -ne 0) {

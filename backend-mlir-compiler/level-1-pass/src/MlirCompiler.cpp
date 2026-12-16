@@ -80,6 +80,8 @@ std::string build_compiler_options_json(const CompilationConfig &config) {
        << ", \"autotune\": " << json_string(config.rocMlir.autotune)
        << ", \"autotune_from_option\": "
        << (config.rocMlir.autotuneFromOption ? "true" : "false") << "}";
+  json << ", \"qmoe_expert_offload\": "
+       << (config.qmoeExpertOffload ? "true" : "false");
   json << "}";
   return json.str();
 }
