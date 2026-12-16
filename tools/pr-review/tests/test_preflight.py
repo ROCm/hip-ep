@@ -87,12 +87,27 @@ def test_artifact_sensitive_only_returns_abi_and_artifact_paths():
         "lib/Runtime/hipdnn_ep_runtime.h",
         "lib/Runtime/Kernels/softmax.hip",
         "docs/foo.md",
-        "lib/Conversion/OnnxToHip/Softmax.cpp",
+        "test/lit/foo.mlir",
+        "tools/pr-review/preflight.py",
     ]
     assert preflight.artifact_sensitive(files) == [
         "lib/Runtime/Kernels/softmax.hip",
         "lib/Runtime/hipdnn_ep_runtime.h",
     ]
+
+
+def test_artifact_sensitive_covers_the_compiler_that_produces_the_artifact():
+    # The compiled-model cache is keyed on the ONNX graph, so a converter, dialect
+    # or driver change can leave a cached model stale just as a lowering change can.
+    files = [
+        "lib/Conversion/OnnxToHip/Softmax.cpp",
+        "lib/Conversion/HipToLLVM/SoftmaxLowering.cpp",
+        "lib/Dialect/Hip/Transforms/PoolAllocs.cpp",
+        "lib/Dialect/Transforms/Pipelines.cpp",
+        "lib/Compiler/Driver.cpp",
+        "include/hip/Dialect/Hip/IR/HipOps.td",
+    ]
+    assert preflight.artifact_sensitive(files) == sorted(files)
 
 
 def test_parse_merge_tree_clean():
@@ -135,6 +150,39 @@ def test_summarize_checks_classifies_runs_and_accepts_wrapped_payload():
     assert summary.passing == 2
     assert summary.failing == ["build"]
     assert summary.pending == ["e2e"]
+
+
+@pytest.mark.parametrize(
+    "conclusion",
+    ["stale", "timed_out", "cancelled", "action_required", "a_future_value", None],
+)
+def test_summarize_checks_counts_every_non_passing_completion_as_failing(conclusion):
+    # A completed run that is not a pass must land in `failing`. Otherwise it is in
+    # `total` but in no other bucket, and a head or main with only such runs would
+    # be rendered as having no failing checks.
+    payload = [
+        {"name": "ok", "status": "completed", "conclusion": "success"},
+        {"name": "odd", "status": "completed", "conclusion": conclusion},
+    ]
+    summary = preflight.summarize_checks(payload)
+    assert summary.failing == ["odd"]
+    assert summary.passing == 1
+    assert (
+        summary.total == len(summary.pending) + len(summary.failing) + summary.passing
+    )
+
+
+def test_stale_main_check_is_not_reported_as_no_failing_checks(repo: Path):
+    if not _merge_tree_supported(repo):
+        pytest.skip("git merge-tree --write-tree requires git >= 2.38")
+    _git(repo, "checkout", "-q", "-b", "feature")
+    head = _commit_file(repo, "lib/Runtime/new.cpp", "x\n", "feature")
+    _git(repo, "checkout", "-q", "main")
+    stale = [{"name": "build", "status": "completed", "conclusion": "stale"}]
+    facts = preflight.compute_facts(repo, "main", head, main_checks=stale)
+    text = preflight.render_markdown(facts)
+    assert "has failing check(s)" in text
+    assert "no failing checks" not in text
 
 
 def test_compute_facts_clean_merge_and_behind_count(repo: Path):

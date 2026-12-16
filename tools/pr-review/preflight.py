@@ -57,22 +57,24 @@ AREA_PREFIXES: list[tuple[str, str]] = [
 ]
 
 # Paths whose change can alter the wrapper ABI or the compiled artifact, which
-# makes the compiled-model cache key relevant.
+# makes the compiled-model cache key relevant. The cache is keyed on the ONNX
+# graph, not on the compiler build, so a change anywhere in the conversion,
+# dialect, or compiler driver can leave an existing cached model stale, not only a
+# change to the lowering or the runtime ABI.
 ARTIFACT_SENSITIVE_PREFIXES = (
     "lib/Runtime/hipdnn_ep_runtime.h",
     "lib/Runtime/Kernels/",
-    "lib/Conversion/HipToLLVM/",
-    "lib/Dialect/Transforms/Pipelines.cpp",
+    "lib/Conversion/",
+    "lib/Dialect/",
+    "lib/Compiler/",
     "include/hip/Dialect/",
 )
 
-FAILING_CONCLUSIONS = {
-    "failure",
-    "timed_out",
-    "cancelled",
-    "action_required",
-    "startup_failure",
-}
+# A completed check run counts as passing only with one of these conclusions. Any
+# other completed conclusion (failure, timed_out, cancelled, action_required,
+# stale, or a value GitHub adds later) is reported as failing, so a run can never
+# fall out of the pending, failing, and passing counts.
+PASSING_CONCLUSIONS = {"success", "neutral", "skipped"}
 
 
 @dataclass
@@ -226,10 +228,10 @@ def summarize_checks(
         conclusion = run.get("conclusion")
         if status != "completed":
             summary.pending.append(name)
-        elif conclusion in FAILING_CONCLUSIONS:
-            summary.failing.append(name)
-        elif conclusion in ("success", "neutral", "skipped"):
+        elif conclusion in PASSING_CONCLUSIONS:
             summary.passing += 1
+        else:
+            summary.failing.append(name)
     summary.pending = sorted(set(summary.pending))
     summary.failing = sorted(set(summary.failing))
     return summary
