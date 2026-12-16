@@ -436,15 +436,12 @@ private:
     if (!skipData || !qmoeExpertOffload || minElements <= 0) {
       return;
     }
-    SmallVector<Type, 6> layout;
+    SmallVector<Type, 8> layout;
     SmallVector<Operation *> carriers;
     bool uniform = true;
     module.walk([&](hip::QMoEOp qmoe) {
-      if (qmoe.getFc1ZeroPoints() || qmoe.getFc2ZeroPoints()) {
-        return;
-      }
-      SmallVector<Type, 6> types;
-      SmallVector<Operation *, 6> own;
+      SmallVector<Type, 8> types;
+      SmallVector<Operation *, 8> own;
       for (OpOperand &operand : qmoe->getOpOperands()) {
         if (!qmoe.isExpertOperand(operand)) {
           continue;

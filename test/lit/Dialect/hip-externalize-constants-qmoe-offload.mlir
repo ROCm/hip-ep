@@ -15,8 +15,8 @@
 // MIXED-SAME: hipdnn.constant_source_kinds = array<i32: 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2>
 
 //--- experts.mlir
-// @b has zero points, and @c also returns its fc1 weights, so both keep all
-// of their experts on the GPU.
+// @b receives zero points as non-file inputs, and @c also returns its fc1
+// weights, so neither offloads its expert table.
 func.func @experts(%ctx: !hip.context, %x: tensor<1x2x64xf16>,
                    %r: tensor<2x4xf16>, %zp1: tensor<4x64x1xui8>,
                    %zp2: tensor<4x64x1xui8>, %out: tensor<1x2x64xf16>)

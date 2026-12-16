@@ -2031,13 +2031,13 @@ int wrap_dequantize_linear(
 // divided by their sum plus routing_norm_eps when normalize_routing_weights,
 // times routed_scaling_factor.
 
-// Expert offload for one wrap_qmoe call: the fc1/fc2 weights, scales, and bias
-// are disk-resident constant indices (-1 for an absent bias), and `node` is
-// this call's position among the num_nodes offloaded QMoE calls. When all of
-// their experts fit in device memory, each node uploads its tables once;
-// otherwise experts are served from a bounded slot cache.
+// Expert offload for one wrap_qmoe call: the fc1/fc2 weights, scales, bias,
+// and zero-points are disk-resident constant indices (-1 for an absent
+// operand), and `node` is this call's position among the num_nodes offloaded
+// QMoE calls. When all experts fit in device memory, each node uploads its
+// tables once; otherwise experts are served from a bounded slot cache.
 typedef struct {
-  int64_t constants[6]; // fc1 weights, scales, bias, fc2 weights, scales, bias
+  int64_t constants[8]; // fc1 (weights, scales, bias, zp), then fc2
   int64_t node;
   int64_t num_nodes;
 } hipdnn_qmoe_offload_t;

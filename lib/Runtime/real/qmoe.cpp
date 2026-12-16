@@ -380,7 +380,7 @@ static int hipdnn_ep_qmoe_run(
   }
 
   if (hook) {
-    const void *pools[6] = {};
+    const void *pools[8] = {};
     if (hook->prepare(hook->ctx, d_expert_indices, d_order_ids, num_tokens, k,
                       pools) != 0) {
       fprintf(stderr, "wrap_qmoe: expert offload prepare failed\n");
@@ -389,9 +389,11 @@ static int hipdnn_ep_qmoe_run(
     fc1_weights = pools[0];
     fc1_scales = pools[1];
     fc1_bias = pools[2];
-    fc2_weights = pools[3];
-    fc2_scales = pools[4];
-    fc2_bias = pools[5];
+    fc1_zero_points = pools[3];
+    fc2_weights = pools[4];
+    fc2_scales = pools[5];
+    fc2_bias = pools[6];
+    fc2_zero_points = pools[7];
   }
 
   if (geglu_fused) {
@@ -705,7 +707,7 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
               const hipdnn_qmoe_offload_t *offload) {
   const QMoEExpertHook *hook = nullptr;
   if (offload) {
-    const void *tables[6] = {};
+    const void *tables[8] = {};
     const int rc =
         qmoe_expert_cache_bind(state, offload, num_experts, tables, &hook);
     if (rc != 0) {
@@ -714,9 +716,11 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
     fc1_weights = tables[0];
     fc1_scales = tables[1];
     fc1_bias = tables[2];
-    fc2_weights = tables[3];
-    fc2_scales = tables[4];
-    fc2_bias = tables[5];
+    fc1_zero_points = tables[3];
+    fc2_weights = tables[4];
+    fc2_scales = tables[5];
+    fc2_bias = tables[6];
+    fc2_zero_points = tables[7];
   }
   const int rc = hipdnn_ep_qmoe_run(
       state, input, router_probs, router_weights, fc1_weights, fc1_scales,

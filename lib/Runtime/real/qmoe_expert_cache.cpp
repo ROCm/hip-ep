@@ -27,7 +27,7 @@
 
 namespace {
 
-constexpr int kSegments = 6;
+constexpr int kSegments = 8;
 // hip_qmoe_bucket_tokens_ragged keeps a num_experts-entry LDS histogram and
 // rejects more than this many experts.
 constexpr int64_t kMaxPoolSlots = 1024;
@@ -605,7 +605,7 @@ int loadMisses(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
 }
 
 int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
-                 int64_t num_tokens, int64_t k, const void *pools_out[6]) {
+                 int64_t num_tokens, int64_t k, const void *pools_out[8]) {
   RuntimeState *state = ctx->state;
   Cache *c = ctx->cache;
   const int64_t node = ctx->node;
@@ -684,7 +684,7 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
 // A failed prepare can leave its misses owning slots whose rows were never
 // written, so they are released; only this call fails.
 int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
-            int64_t num_tokens, int64_t k, const void *pools_out[6]) {
+            int64_t num_tokens, int64_t k, const void *pools_out[8]) {
   auto *ctx = static_cast<PrepareCtx *>(ctx_ptr);
   const int rc = prepareSlots(ctx, d_expert_indices, d_order_ids, num_tokens, k,
                               pools_out);
