@@ -7,6 +7,7 @@ message(STATUS "Building Compiler Library")
 
 # Create compiler library
 add_library(LibHipCompiler STATIC
+  BatchIndependence.cpp
   CompilerDriver.cpp
   PluginRegistry.cpp
   # Static compiler-plugin dispatch. Includes the CMake-generated

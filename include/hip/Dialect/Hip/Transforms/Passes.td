@@ -1603,4 +1603,23 @@ def ReportResidualDynamicPass
   }];
 }
 
+def CheckBatchIndependencePass
+    : Pass<"hip-check-batch-independence", "mlir::ModuleOp"> {
+  let summary = "Check that no op of @main_graph mixes the samples of a "
+                "batch";
+  let description = [{
+    Sets the module attribute `hip.batch_independent` to whether a batch can
+    be padded with filler rows up to a larger compiled batch and the first
+    rows of the result kept. Runs on the ONNX IR (`isBatchIndependent`):
+    starting from dim 0 of every `@main_graph` argument whose dim 0 is
+    dynamic, it follows the batch axis through an allow-list of ONNX ops that
+    keep it apart (element-wise ops, Q/DQ, convolutions and pools on axis 0,
+    reductions, softmax and concatenations on other axes, transposes,
+    reshapes that keep the rows, matrix products that do not contract it).
+    Any other op that reads a batched value, a value computed from the batch
+    size, or a graph output without the batch at dim 0 makes it false, and a
+    remark names the op.
+  }];
+}
+
 #endif // HIP_PASSES
