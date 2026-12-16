@@ -156,6 +156,8 @@ void ResolveExternConstantsPass::runOnOperation() {
     Operation *user = use.getOwner();
     if (auto gather = dyn_cast<hip::GatherOp>(user))
       return use.get() == gather.getData();
+    if (auto qmoe = dyn_cast<hip::QMoEOp>(user))
+      return qmoe.isExpertOperand(use);
     auto gbq = dyn_cast<hip::GatherBlockQuantizedOp>(user);
     if (!gbq)
       return false;
@@ -170,11 +172,27 @@ void ResolveExternConstantsPass::runOnOperation() {
     for (OpOperand &use : diskConstant.getResult().getUses())
       if (!isAllowedDiskUse(use)) {
         use.getOwner()->emitError(
-            "disk-resident constant has no GPU copy; only axis-0 Gather data "
-            "or GBQ data/scales/zero_points associated with disk-resident "
-            "GBQ data may use it");
+            "disk-resident constant has no GPU copy; only Gather data, GBQ "
+            "data/scales/zero_points associated with disk-resident GBQ data, "
+            "or QMoE expert operands may use it");
         return signalPassFailure();
       }
+
+  SmallVector<hip::QMoEOp> offloaded;
+  module.walk([&](hip::QMoEOp qmoe) {
+    auto source =
+        qmoe.getFc1ExpertsWeights().getDefiningOp<hip::GetConstantOp>();
+    if (source && source->hasAttr("hip.disk_resident")) {
+      offloaded.push_back(qmoe);
+    }
+  });
+  for (auto [node, qmoe] : llvm::enumerate(offloaded)) {
+    qmoe->setAttr(
+        "hip.expert_offload_node",
+        DenseI64ArrayAttr::get(module.getContext(),
+                               {static_cast<int64_t>(node),
+                                static_cast<int64_t>(offloaded.size())}));
+  }
 
   // Clean up -- erase extern globals and strip module attribute.
   for (auto &info : externGlobals)

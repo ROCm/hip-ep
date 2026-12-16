@@ -926,6 +926,11 @@ def Hip_MatMulNBitsOp : Hip_DpsOp_WithInfer<"matmul_nbits", "Output", [AttrSized
       g_idx: GPTQ group ordering indices (deprecated)
       bias: output bias vector [N]
 
+    `row_offset` (default 0) uses rows [row_offset, row_offset + N) of B,
+    scales, zero_points and bias, so one weight can serve several GEMMs over
+    disjoint row ranges (see MatMulNBitsSplitSlicedOutput). A nonzero offset
+    needs static weight shapes with at least row_offset + N rows and no g_idx.
+
     Uses destination-passing style: output buffer is provided as argument.
 
     Example:
@@ -953,7 +958,8 @@ def Hip_MatMulNBitsOp : Hip_DpsOp_WithInfer<"matmul_nbits", "Output", [AttrSized
     I64Attr:$block_size,
     I64Attr:$accuracy_level,
     I64Attr:$zp_elem_size,  // zero_points element size: 1=uint8 packed, 2=fp16
-    DefaultValuedAttr<I64Attr, "2">:$scale_elem_size // scales element size in bytes: 2=fp16, 4=fp32
+    DefaultValuedAttr<I64Attr, "2">:$scale_elem_size, // scales element size in bytes: 2=fp16, 4=fp32
+    DefaultValuedAttr<I64Attr, "0">:$row_offset // first weight row used
   );
 
   let assemblyFormat = [{
@@ -965,6 +971,7 @@ def Hip_MatMulNBitsOp : Hip_DpsOp_WithInfer<"matmul_nbits", "Output", [AttrSized
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+  let hasVerifier = 1;
 
   // OpStateOpInterface: construct this MatMulNBits instance's per-session
   // zero_points unpack cache (MatmulNbitsState). No compile-time params — the
@@ -1242,18 +1249,25 @@ def Hip_QMoEOp : Hip_DpsOp_WithInfer<"qmoe", "Output", [AttrSizedOperandSegments
   let summary = "Quantized Mixture-of-Experts (com.microsoft QMoE)";
   let description = [{
     Implements the com.microsoft QMoE operator (ONNX v1.25+ compatible): quantized
-    Mixture-of-Experts with top-k expert routing and optional SwiGLU activation.
+    Mixture-of-Experts with top-k expert routing and expert activation.
 
     Routes each token to its top-k experts, performs quantized linear
     projections (fc1 gate+up, fc2 down) per expert with 2-bit or 4-bit
-    dequantization,
-    applies activation (SwiGLU by default), and combines expert outputs.
+    dequantization, applies the selected activation, and combines expert outputs.
 
-    SwiGLU formula (when swiglu_fusion=1, interleaved in fc1 output):
+    SwiGLU (swiglu_fusion=1, activation_type="swiglu", interleaved FC1 output):
       g, l = interleaved_split(fc1_out)
       G = clamp(g, max=swiglu_limit)
       L = clamp(l, -swiglu_limit, swiglu_limit)
       result = G * sigmoid(activation_alpha * G) * (L + activation_beta)
+
+    GeGLU (swiglu_fusion=1, activation_type="geglu") uses the same
+    interleaved gate/up layout and computes GELU_tanh(gate) * up. The
+    activation_alpha, activation_beta and swiglu_limit attributes apply only
+    to SwiGLU.
+    Gemma decode rounds FC1, the activation and FC2 to FP16, then accumulates
+    weighted expert outputs in ascending expert-ID order with FP16 rounding.
+    Dense hip.geglu uses contiguous value/gate halves and exact erf GELU.
 
     relu2 formula (when swiglu_fusion=0 and activation_type="relu2", so fc1
     has no gate/linear split):
@@ -1328,6 +1342,12 @@ def Hip_QMoEOp : Hip_DpsOp_WithInfer<"qmoe", "Output", [AttrSizedOperandSegments
     DefaultValuedAttr<F32Attr, "0.0f">:$routing_norm_eps
   );
   let hasVerifier = 1;
+
+  let extraClassDeclaration = [{
+    /// True for the fc1 / fc2 weights, scales, biases, and zero-points, whose
+    /// leading dimension indexes the expert.
+    bool isExpertOperand(::mlir::OpOperand &operand);
+  }];
 
   let assemblyFormat = [{
     `(` $handle `)` `ins` `(`

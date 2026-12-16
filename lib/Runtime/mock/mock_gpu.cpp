@@ -2617,7 +2617,8 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
               float activation_alpha, float activation_beta, float swiglu_limit,
               int64_t normalize_routing_weights, int64_t elem_size,
               const void *correction_bias, int64_t routing_type,
-              float routed_scaling_factor, float routing_norm_eps) {
+              float routed_scaling_factor, float routing_norm_eps,
+              const hipdnn_qmoe_offload_t *offload) {
   if (!state) {
     fprintf(stderr, "Invalid state in wrap_qmoe\n");
     return -1;
@@ -2648,6 +2649,15 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
              "routed_scaling_factor=%f, routing_norm_eps=%g\n",
              (long long)routing_type, correction_bias ? "yes" : "null",
              (double)routed_scaling_factor, (double)routing_norm_eps);
+  if (offload) {
+    MOCK_PRINT(
+        "[MOCK]   offload node=%lld/%lld, constants=%lld,%lld,%lld,"
+        "%lld,%lld,%lld\n",
+        (long long)offload->node, (long long)offload->num_nodes,
+        (long long)offload->constants[0], (long long)offload->constants[1],
+        (long long)offload->constants[2], (long long)offload->constants[3],
+        (long long)offload->constants[4], (long long)offload->constants[5]);
+  }
 
   return 0;
 }

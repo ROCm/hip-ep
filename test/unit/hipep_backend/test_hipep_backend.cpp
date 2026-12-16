@@ -106,6 +106,12 @@ struct Context {
     r->src[0] = a, r->src[1] = b;
     return r;
   }
+  Tensor *mulMatId(const Tensor *as, const Tensor *b, const Tensor *ids) {
+    Tensor *r = tensor(kF32, {as->ne[1], ids->ne[0], b->ne[2], 1});
+    r->op = "MUL_MAT_ID";
+    r->src[0] = as, r->src[1] = b, r->src[2] = ids;
+    return r;
+  }
   Tensor *add(const Tensor *a, const Tensor *b) {
     Tensor *r = like(a);
     r->op = "ADD";
@@ -745,6 +751,15 @@ void testSupportedOps() {
   };
   check(supported(c.mulMat(a, b)), "a product by a packed weight");
   check(!supported(c.mulMat(b, a)), "no product of a packed activation");
+  Tensor *experts = c.tensor(kQ4K, {256, 8, 4});
+  Tensor *routed = c.tensor(kF32, {256, 1, 3});
+  Tensor *ids = c.tensor(kI32, {2, 3});
+  check(supported(c.mulMatId(experts, routed, ids)),
+        "the experts' products by packed experts");
+  check(!supported(c.mulMatId(c.tensor(kF16, {256, 8, 4}), routed, ids)),
+        "none by f16 experts (no lowering takes them)");
+  check(!supported(c.mulMatId(experts, c.tensor(kF16, {256, 1, 3}), ids)),
+        "none of f16 activations");
   check(supported(c.add(b, b)), "a sum");
   Tensor *h = c.tensor(kBF16, {256, 4});
   check(!supported(c.add(h, h)), "no bf16 sum (the runtime has none)");
