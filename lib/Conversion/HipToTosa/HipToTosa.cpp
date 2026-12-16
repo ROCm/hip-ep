@@ -666,8 +666,9 @@ struct MatMulConverter final : public OpConversionPattern<hip::MatmulOp> {
     // dims differs, so they cannot be spelled as one case.
     int64_t batch = 1;
     int64_t m = aShape[aShape.size() - (transA ? 1 : 2)];
-    bool bHasOnlyUnitBatchDims = llvm::all_of(
-        bShape.drop_back(2), [](int64_t dimension) { return dimension == 1; });
+    auto isUnit = [](int64_t dimension) { return dimension == 1; };
+    bool bHasOnlyUnitBatchDims = llvm::all_of(bShape.drop_back(2), isUnit);
+    bool foldBatchIntoN = false;
     if (bHasOnlyUnitBatchDims) {
       // B is the same matrix for every batch element when it is unbatched or
       // has only unit batch dimensions. Flattening A's leading dims into M
@@ -680,6 +681,21 @@ struct MatMulConverter final : public OpConversionPattern<hip::MatmulOp> {
       //   result      -> [.., M, N]   (original result shape)
       for (int64_t d : aShape.drop_back(2))
         m *= d;
+    } else if (llvm::all_of(aShape.drop_back(2), isUnit)) {
+      // The mirror case: A is one matrix shared by every B in the batch, so
+      // B's leading dims fold into N. That needs the batch moved next to N
+      // on both sides, which two transposes do, rather than A copied once per
+      // batch element:
+      //
+      //   B[.., K, N] -> [prod(..), K, N] -> [K, prod(..), N]
+      //               -> [1, K, prod(..)*N]
+      //   A[1,..,1,M,K] -> [1, M, K]
+      //   matmul      -> [1, M, prod(..)*N] -> [M, prod(..), N]
+      //               -> [prod(..), M, N]
+      //   result      -> [.., M, N]   (original result shape)
+      foldBatchIntoN = true;
+      for (int64_t d : bShape.drop_back(2))
+        batch *= d;
     } else {
       // A batched B -- attention's Q@K^T and attn@V, where every (batch, head)
       // pair has its own matrix -- cannot be flattened into M that way. The
@@ -697,38 +713,49 @@ struct MatMulConverter final : public OpConversionPattern<hip::MatmulOp> {
       for (int64_t d : aShape.drop_back(2))
         batch *= d;
     }
+    if (resultType.getNumElements() != batch * m * n)
+      return rewriter.notifyMatchFailure(op, "result shape disagrees");
 
-    Value aVal =
-        transA ? transposeTrailingDims(adaptor.getA(), rewriter, op.getLoc())
-               : adaptor.getA();
-    Value bVal =
-        transB ? transposeTrailingDims(adaptor.getB(), rewriter, op.getLoc())
-               : adaptor.getB();
+    Location loc = op.getLoc();
+    Value aVal = transA ? transposeTrailingDims(adaptor.getA(), rewriter, loc)
+                        : adaptor.getA();
+    Value bVal = transB ? transposeTrailingDims(adaptor.getB(), rewriter, loc)
+                        : adaptor.getB();
 
-    Value a = reshapeTo(aVal, {batch, m, k}, rewriter);
-    Value b = reshapeTo(bVal, {batch, k, n}, rewriter);
-
-    auto matmulType = resultType.clone({batch, m, n});
-    Value matmul;
-    if (aType.getElementType().isInteger(32)) {
-      // The quant-info builder returns empty zero points for a non-quantized
-      // integer, which leaves tosa.matmul with missing operands.
-      auto zpType = RankedTensorType::get({1}, aType.getElementType());
-      Value zp = tosa::ConstOp::create(
-          rewriter, op.getLoc(), zpType,
-          DenseElementsAttr::get(zpType,
-                                 rewriter.getZeroAttr(aType.getElementType())));
-      matmul = tosa::MatMulOp::create(rewriter, op.getLoc(), matmulType, a, b,
-                                      zp, zp)
-                   .getResult();
-    } else {
+    auto createMatmul = [&](Value a, Value b, RankedTensorType type) -> Value {
+      if (aType.getElementType().isInteger(32)) {
+        // The quant-info builder returns empty zero points for a
+        // non-quantized integer, which leaves tosa.matmul with missing
+        // operands.
+        auto zpType = RankedTensorType::get({1}, aType.getElementType());
+        Value zp = tosa::ConstOp::create(
+            rewriter, loc, zpType,
+            DenseElementsAttr::get(
+                zpType, rewriter.getZeroAttr(aType.getElementType())));
+        return tosa::MatMulOp::create(rewriter, loc, type, a, b, zp, zp)
+            .getResult();
+      }
       // The quant-info builder appends the (zero) zero-point operands that
       // tosa.matmul requires for float inputs.
-      matmul = tosa::MatMulOp::create(rewriter, op.getLoc(), matmulType, a, b)
-                   .getResult();
+      return tosa::MatMulOp::create(rewriter, loc, type, a, b).getResult();
+    };
+
+    Value result;
+    if (foldBatchIntoN) {
+      Value b = reshapeTo(bVal, {batch, k, n}, rewriter);
+      b = transposeTo(b, {k, batch, n}, {1, 0, 2}, rewriter, loc);
+      b = reshapeTo(b, {1, k, batch * n}, rewriter);
+      Value a = reshapeTo(aVal, {1, m, k}, rewriter);
+      Value product = createMatmul(a, b, resultType.clone({1, m, batch * n}));
+      product = reshapeTo(product, {m, batch, n}, rewriter);
+      result = transposeTo(product, {batch, m, n}, {1, 0, 2}, rewriter, loc);
+    } else {
+      Value a = reshapeTo(aVal, {batch, m, k}, rewriter);
+      Value b = reshapeTo(bVal, {batch, k, n}, rewriter);
+      result = createMatmul(a, b, resultType.clone({batch, m, n}));
     }
 
-    rewriter.replaceOp(op, reshapeTo(matmul, resultType.getShape(), rewriter));
+    rewriter.replaceOp(op, reshapeTo(result, resultType.getShape(), rewriter));
     return success();
   }
 };
