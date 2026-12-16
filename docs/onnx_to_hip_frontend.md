@@ -59,7 +59,7 @@ existing `--convert-hip-to-llvm` pipeline.
 |---|---|---|
 | `MatMul`, `Gemm` | `hip.hipblaslt.matmul` | hipBLASLt |
 | `NhwcConv` (`com.microsoft`) | transpose + `hip.conv` | rank-4 NHWC; static weights `[M, kH, kW, C/group]` are permuted at compile time |
-| `Einsum` | transpose / reshape + `hip.matmul` | binary contraction, static shapes, hipBLASLt |
+| `Einsum` | transpose / reshape / strided slice + `hip.reduce_sum` + `hip.matmul` or `hip.mul` | static shapes; any operand count, implicit outputs, ellipsis, repeated letters; hipBLASLt |
 
 ### Normalization
 
@@ -83,6 +83,7 @@ existing `--convert-hip-to-llvm` pipeline.
 | `HyperConnectionPreMix` (`com.microsoft`) | `hip.hyper_connection_pre_mix` | `hyper_connection_kernel.hip` |
 | `HyperConnectionPostMix` (`com.microsoft`) | `hip.hyper_connection_post_mix` | `hyper_connection_kernel.hip` |
 | `HyperConnectionPostMix` + `BranchwiseRMSNorm` | `hip.hyper_connection_post_mix_norm` | `hyper_connection_kernel.hip` |
+| `MatMulNBits` + `Sigmoid` + `HyperConnectionPreMix` | `hip.matmul_nbits_hc_pre_mix` (formed by `hip-fusion-transform`) | `matmul_nbits_kernel.hip` (`dequant_u4_to_fp16`, then `MatMulNBitsWMMA_HcPreMix`), two-op fallback below 1024 rows |
 | LpNorm+Mul pattern (fused) | `hip.rms_norm` | `rms_norm_kernel.hip` |
 
 `SkipSimplifiedLayerNormalization` fuses Add + RMSNorm into one kernel:
@@ -97,7 +98,12 @@ then `Div` by `Sqrt` / `Pow(., 0.5)` or `Mul` by `Reciprocal(Sqrt)` /
 `Pow(., -0.5)` / `Div(1, Sqrt)`, with an optional per-channel scale and bias)
 in f16 or f32 lowers to those HIP ops, and `hip-fold-layer-norm` folds the
 chain into one `hip.layer_norm`, redirecting shape queries on the intermediates
-to the input; a rank above 4 is matched through its collapse/expand pack. The
+to the input; a rank above 4 is matched through its collapse/expand pack. A
+chain over one axis in front of the last one, such as LayerNorm2d over the
+channels of an NCHW tensor with its scale and bias as `[C, 1, 1]`, is folded
+into `hip.transpose`, `hip.layer_norm` over the last axis and the inverse
+`hip.transpose`; on the rocMLIR path a neighbouring conv kernel takes the
+transpose as a view. The
 pass works on HIP ops and runs in the shared ONNX->HIP head right after
 `hip-fold-batchnorm`, so any frontend that emits these ops gets it, and on the
 rocMLIR path it runs before the fusion outlines the chain into kernels. The
@@ -131,6 +137,7 @@ shifted two-pass FP32 statistics.
 | `QLinearGlobalAveragePool` (`com.microsoft`) | DQ + `hip.global_pool` + Q | `channels_last` transposed around the pool |
 | `QLinearAveragePool` (`com.microsoft`) | DQ + `hip.pool` + Q | `channels_last` transposed around the pool |
 | `QLinearLeakyRelu` (`com.microsoft`) | DQ + `hip.leaky_relu` + Q | int8 or uint8, then the f32 LeakyRelu kernel |
+| `QLinearSigmoid` (`com.microsoft`) | DQ + `hip.sigmoid` + Q | int8 or uint8, then the f32 Sigmoid kernel |
 | `QLinearMatMul` | `hip.qlinear_matmul` | `qlinear_matmul_kernel.hip` |
 
 `QLinearMatMul` is the native ONNX op: rank-2 8-bit `a` of shape `[M, K]` times

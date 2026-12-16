@@ -67,6 +67,7 @@ inline constexpr const char *kWrapConvTranspose = "wrap_conv_transpose";
 inline constexpr const char *kWrapHipblasltMatmul = "wrap_hipblasLtMatmul";
 inline constexpr const char *kWrapMatmulI32 = "wrap_matmul_i32";
 inline constexpr const char *kWrapRocMlir = "wrap_rocmlir";
+inline constexpr const char *kWrapWinogradConv = "wrap_winograd_conv";
 inline constexpr const char *kWrapRocMlirPrefill = "wrap_rocmlir_prefill";
 inline constexpr const char *kWrapRmsNorm = "wrap_rms_norm";
 inline constexpr const char *kWrapSkipSimplifiedLayerNorm =
@@ -85,6 +86,8 @@ inline constexpr const char *kWrapGatedRmsNorm = "wrap_gated_rms_norm";
 inline constexpr const char *kWrapEngramGate = "wrap_engram_gate";
 inline constexpr const char *kWrapHyperConnectionPreMix =
     "wrap_hyper_connection_pre_mix";
+inline constexpr const char *kWrapHyperConnectionUpPreMix =
+    "wrap_hyper_connection_up_pre_mix";
 inline constexpr const char *kWrapHyperConnectionPostMix =
     "wrap_hyper_connection_post_mix";
 inline constexpr const char *kWrapHyperConnectionPostMixNorm =
@@ -136,10 +139,14 @@ inline constexpr const char *kWrapGQAHostLength =
     "wrap_group_query_attention_host_length";
 inline constexpr const char *kWrapGQARingF16 =
     "wrap_group_query_attention_ring_f16";
+inline constexpr const char *kWrapMlaAttention = "wrap_mla_attention";
+inline constexpr const char *kWrapGqaCached = "wrap_gqa_cached";
 inline constexpr const char *kWrapMultiHeadAttention =
     "wrap_multi_head_attention";
 inline constexpr const char *kWrapPagedAttention = "wrap_paged_attention";
 inline constexpr const char *kWrapMatMulNBits = "wrap_matmul_nbits";
+inline constexpr const char *kWrapMatMulNBitsHcPreMix =
+    "wrap_matmul_nbits_hc_pre_mix";
 inline constexpr const char *kWrapDequantBnb4 = "wrap_dequant_bnb4";
 inline constexpr const char *kWrapMatMulNBitsGroup = "wrap_matmul_nbits_group";
 inline constexpr const char *kWrapQMoE = "wrap_qmoe";
@@ -164,13 +171,17 @@ inline constexpr const char *kWrapKQuantMulMatIdSwigluQ8_1 =
     "wrap_kquant_mul_mat_id_swiglu_q8_1";
 inline constexpr const char *kWrapKQuantMulMatIdWeightedSumQ8_1 =
     "wrap_kquant_mul_mat_id_weighted_sum_q8_1";
+inline constexpr const char *kWrapGatedDeltaNetGgml =
+    "wrap_gated_delta_net_ggml";
+inline constexpr const char *kWrapGatedDeltaNetGgmlCache =
+    "wrap_gated_delta_net_ggml_cache";
+inline constexpr const char *kWrapStridedGather = "wrap_strided_gather";
 inline constexpr const char *kWrapTokenMajorGqa = "wrap_token_major_gqa";
 inline constexpr const char *kWrapDynamicSparseAttention =
     "wrap_dynamic_sparse_attention";
 inline constexpr const char *kWrapSparseAttentionIndexer =
     "wrap_sparse_attention_indexer";
 inline constexpr const char *kHipGetConstant = "hipdnn_ep_constant_get";
-inline constexpr const char *kHipDNNGraphExecute = "hipdnn_graph_execute";
 inline constexpr const char *kWrapCausalConvWithState =
     "wrap_causal_conv_with_state";
 inline constexpr const char *kWrapVarlenCausalConvWithState =
@@ -245,20 +256,6 @@ inline constexpr int64_t kOffsetIdx = 2;
 inline constexpr int64_t kSizesIdx = 3;
 inline constexpr int64_t kStridesIdx = 4;
 
-// com.amd QMoE (hip.qmoe_amd / wrap_qmoe_amd) activation and routing modes.
-// Values must match HIPDNN_EP_QMOE_AMD_* in lib/Runtime/hipdnn_ep_runtime.h.
-inline constexpr int64_t kQMoEAmdActivationRelu2 = 0;
-inline constexpr int64_t kQMoEAmdRoutingSigmoid = 0;
-
-// hip.qmoe / wrap_qmoe relu2 activation. Must match
-// HIPDNN_EP_QMOE_ACTIVATION_RELU2 in lib/Runtime/hipdnn_ep_runtime.h.
-inline constexpr int64_t kQMoEActivationRelu2 = 5;
-
-// hip.qmoe / wrap_qmoe routing_type. Must match HIPDNN_EP_QMOE_ROUTING_* in
-// lib/Runtime/hipdnn_ep_runtime.h.
-inline constexpr int64_t kQMoERoutingSoftmax = 0;
-inline constexpr int64_t kQMoERoutingSigmoidBias = 1;
-
 // The window-pool modes (hip.pool / wrap_pool), kPoolAverage, kPoolMax and
 // kPoolLp, are defined in hip/Dialect/Hip/IR/HipDialect.h.
 // Global-pool reduction mode constants.
@@ -267,6 +264,13 @@ inline constexpr int64_t kQMoERoutingSigmoidBias = 1;
 inline constexpr int64_t kGlobalPoolAverage = 0;
 inline constexpr int64_t kGlobalPoolMax = 1;
 inline constexpr int64_t kGlobalPoolLp = 2;
+
+// Bytes one element occupies in a runtime buffer. The runtime stores a
+// sub-byte element (i1 masks) as one whole byte, so the copy kernels that take
+// an element size move it like ui8.
+inline int64_t getElementSizeBytes(Type elemType) {
+  return (elemType.getIntOrFloatBitWidth() + 7) / 8;
+}
 
 // Maps MLIR element type to the runtime data type identifier shared through
 // hip/datatype_abi.h. Returns HIPDNN_EP_DATATYPE_UNSUPPORTED for types the
@@ -282,7 +286,7 @@ inline int64_t getHipdnnDataType(Type elemType) {
     return HIPDNN_EP_DATATYPE_INT32;
   if (elemType.isInteger(64))
     return HIPDNN_EP_DATATYPE_INT64;
-  if (elemType.isUnsignedInteger(8))
+  if (elemType.isUnsignedInteger(8) || elemType.isInteger(1))
     return HIPDNN_EP_DATATYPE_UINT8;
   if (elemType.isSignedInteger(8) || elemType.isSignlessInteger(8))
     return HIPDNN_EP_DATATYPE_INT8;
@@ -449,6 +453,57 @@ inline Value computeNumElements(MemRefType type, Value descriptor,
   return num;
 }
 
+// Runtime comparisons of memref dims that a verifier skipped because one side
+// is dynamic, ORed into the i64 `shape_mismatch` argument (0 or 1) of a
+// runtime wrapper. Dims static on both sides emit nothing. Each memref is
+// passed as the op's operand (for its type) and its lowered descriptor.
+class RuntimeDimCheck {
+public:
+  RuntimeDimCheck(ConversionPatternRewriter &rewriter, Location loc)
+      : rewriter(rewriter), loc(loc) {}
+
+  // Dim d of memref equals dim refD of ref.
+  void equal(Value memref, Value desc, unsigned d, Value ref, Value refDesc,
+             unsigned refD) {
+    auto type = cast<MemRefType>(memref.getType());
+    auto refType = cast<MemRefType>(ref.getType());
+    if (!type.isDynamicDim(d) && !refType.isDynamicDim(refD))
+      return;
+    Value size = getMemRefDimSize(type, d, desc, rewriter, loc);
+    orNe(size, getMemRefDimSize(refType, refD, refDesc, rewriter, loc));
+  }
+
+  // Dim d of memref equals want.
+  void equal(Value memref, Value desc, unsigned d, int64_t want) {
+    auto type = cast<MemRefType>(memref.getType());
+    if (!type.isDynamicDim(d))
+      return;
+    Value size = getMemRefDimSize(type, d, desc, rewriter, loc);
+    orNe(size, i64(want));
+  }
+
+  Value result() {
+    return mismatch ? LLVM::ZExtOp::create(rewriter, loc, rewriter.getI64Type(),
+                                           mismatch)
+                    : i64(0);
+  }
+
+private:
+  Value i64(int64_t value) {
+    return LLVM::ConstantOp::create(rewriter, loc, rewriter.getI64Type(),
+                                    rewriter.getI64IntegerAttr(value));
+  }
+  void orNe(Value size, Value want) {
+    Value ne = LLVM::ICmpOp::create(rewriter, loc, LLVM::ICmpPredicate::ne,
+                                    size, want);
+    mismatch = mismatch ? LLVM::OrOp::create(rewriter, loc, mismatch, ne) : ne;
+  }
+
+  ConversionPatternRewriter &rewriter;
+  Location loc;
+  Value mismatch;
+};
+
 // Extract the 4D shape (N, C, H, W) of a memref as LLVM i64 values.
 // miopenSetNdTensorDescriptorWithLayout requires exactly 4 dimensions, so
 // ranks 1-3 are left-padded with 1:
@@ -505,6 +560,12 @@ void populateMatmulLoweringPatterns(const LLVMTypeConverter &converter,
                                     RewritePatternSet &patterns);
 void populateRocMlirLoweringPatterns(const LLVMTypeConverter &converter,
                                      RewritePatternSet &patterns);
+void populateWinogradConvLoweringPatterns(const LLVMTypeConverter &converter,
+                                          RewritePatternSet &patterns);
+/// Fails, with an error on \p op, when it has input_guard_bytes > 0 and its
+/// input is not a view of a hip.get_pool result. Run on the unconverted IR,
+/// before the dialect conversion.
+LogicalResult verifyWinogradConvInputGuard(WinogradConvOp op);
 void populateElementwiseLoweringPatterns(const LLVMTypeConverter &converter,
                                          RewritePatternSet &patterns);
 void populatePowerLoweringPatterns(const LLVMTypeConverter &converter,
@@ -554,6 +615,10 @@ void populateRopeLoweringPatterns(const LLVMTypeConverter &converter,
 void populateGqaLoweringPatterns(
     const LLVMTypeConverter &converter, RewritePatternSet &patterns,
     const DenseMap<Operation *, Value> &hostScalars);
+void populateMlaAttentionLoweringPatterns(const LLVMTypeConverter &converter,
+                                          RewritePatternSet &patterns);
+void populateGqaCachedLoweringPatterns(const LLVMTypeConverter &converter,
+                                       RewritePatternSet &patterns);
 void populateMultiHeadAttentionLoweringPatterns(
     const LLVMTypeConverter &converter, RewritePatternSet &patterns);
 void populatePagedAttentionLoweringPatterns(const LLVMTypeConverter &converter,

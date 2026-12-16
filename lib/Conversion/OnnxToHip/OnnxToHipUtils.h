@@ -16,6 +16,7 @@
 
 #include "hip/Conversion/HipConversionUtils.h"
 #include "hip/Conversion/OnnxToHip/Passes.h"
+#include "hip/Dialect/Hip/IR/HipConstantData.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/IR/HipShapeUtils.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
@@ -71,6 +72,95 @@ inline mlir::Value createEmptyTensor(mlir::OpBuilder &builder,
   }
   return mlir::tensor::EmptyOp::create(builder, loc, resultType.getShape(),
                                        resultType.getElementType(), dynSizes);
+}
+
+/// FuseRocMlirAnchorPass outlines anchors only from @main_graph's entry
+/// block. A hip.quant_conv or hip.quant_matmul left in any other function,
+/// including an outlined Loop, Scan, or If body, has no lowering.
+inline bool inMainGraphEntry(mlir::Operation *op) {
+  auto func = op->getParentOfType<mlir::func::FuncOp>();
+  return func && func.getSymName() == "main_graph" && !func.getBody().empty() &&
+         op->getBlock() == &func.getBody().front();
+}
+
+/// True when every element of a constant 8-bit zero point is the rebase
+/// offset (128 for ui8, 0 for i8), so its correction term is the zero tensor.
+/// The payload may be inline or file-backed, as for any importer-externalized
+/// initializer. A non-constant zero point, or one whose data cannot be read
+/// (including a memory-backed one), is not known to be zero.
+inline bool rebasedZeroPointIsZero(mlir::Value zp) {
+  auto cst = zp.getDefiningOp<mlir::hip::ConstantOp>();
+  auto type = mlir::dyn_cast<mlir::RankedTensorType>(zp.getType());
+  if (!cst || !type || !type.hasStaticShape())
+    return false;
+  const mlir::Type elem = type.getElementType();
+  const bool ui8 = elem.isUnsignedInteger(8);
+  if (!ui8 && !elem.isSignlessInteger(8))
+    return false;
+  mlir::FailureOr<mlir::DenseElementsAttr> attr =
+      mlir::hip::readConstantData(cst, type);
+  if (mlir::failed(attr))
+    return false;
+  for (const llvm::APInt &value : attr->getValues<llvm::APInt>()) {
+    const int64_t n =
+        ui8 ? static_cast<int64_t>(value.getZExtValue()) : value.getSExtValue();
+    if (n != (ui8 ? 128 : 0))
+      return false;
+  }
+  return true;
+}
+
+/// Largest number of elements an integer lowering reads from a constant
+/// operand to fold its zero-point terms at compile time, and the largest
+/// constant it materializes in place of a runtime rebase or broadcast.
+/// Beyond it the lowering keeps the runtime ops.
+inline constexpr int64_t kMaxFoldedIntegerElements = int64_t{1} << 26;
+
+/// Elements of a constant 8-bit integer tensor, zero-extended for ui8 and
+/// sign-extended for signless i8. The payload may be inline or file-backed.
+/// Returns nullopt for a non-constant, a memory-backed or unreadable payload,
+/// a non-8-bit element type, a dynamic shape, or more than
+/// kMaxFoldedIntegerElements elements, so the caller keeps its runtime path.
+inline std::optional<llvm::SmallVector<int16_t>>
+readConstantInts8(mlir::Value value) {
+  auto cst = value.getDefiningOp<mlir::hip::ConstantOp>();
+  auto type = mlir::dyn_cast<mlir::RankedTensorType>(value.getType());
+  if (!cst || !type || !type.hasStaticShape() ||
+      type.getNumElements() > kMaxFoldedIntegerElements)
+    return std::nullopt;
+  const mlir::Type elem = type.getElementType();
+  const bool ui8 = elem.isUnsignedInteger(8);
+  if (!ui8 && !elem.isSignlessInteger(8))
+    return std::nullopt;
+  mlir::FailureOr<mlir::DenseElementsAttr> attr =
+      mlir::hip::readConstantData(cst, type);
+  if (mlir::failed(attr))
+    return std::nullopt;
+  llvm::SmallVector<int16_t> out;
+  out.reserve(type.getNumElements());
+  for (const llvm::APInt &v : attr->getValues<llvm::APInt>())
+    out.push_back(static_cast<int16_t>(
+        ui8 ? static_cast<int64_t>(v.getZExtValue()) : v.getSExtValue()));
+  if (static_cast<int64_t>(out.size()) != type.getNumElements())
+    return std::nullopt;
+  return out;
+}
+
+/// A hip.constant of \p type holding \p values (row-major). \p type must be a
+/// static ranked tensor with \p values.size() elements of an integer type.
+template <typename T>
+inline mlir::Value
+createIntConstant(mlir::OpBuilder &builder, mlir::Location loc,
+                  mlir::RankedTensorType type, llvm::ArrayRef<T> values) {
+  const unsigned width = type.getElementType().getIntOrFloatBitWidth();
+  llvm::SmallVector<llvm::APInt> elements;
+  elements.reserve(values.size());
+  for (T value : values)
+    elements.push_back(
+        llvm::APInt(width, static_cast<uint64_t>(static_cast<int64_t>(value)),
+                    /*isSigned=*/true));
+  return mlir::hip::ConstantOp::create(
+      builder, loc, type, mlir::DenseElementsAttr::get(type, elements));
 }
 
 /// Resolve the ranked result type of an ONNX reduction op (ReduceMax / Sum /
@@ -569,6 +659,8 @@ void populateOrConversionPatterns(RewritePatternSet &patterns,
                                   MLIRContext *ctx);
 void populateAndConversionPatterns(RewritePatternSet &patterns,
                                    MLIRContext *ctx);
+void populateXorConversionPatterns(RewritePatternSet &patterns,
+                                   MLIRContext *ctx);
 void populateAbsConversionPatterns(RewritePatternSet &patterns,
                                    MLIRContext *ctx);
 void populateSizeConversionPatterns(RewritePatternSet &patterns,
@@ -863,6 +955,12 @@ void populateProjectorOpsRewritePatterns(RewritePatternSet &patterns,
 void populateHardSigmoidConversionPatterns(RewritePatternSet &patterns,
                                            MLIRContext *ctx);
 
+/// onnx.LogSoftmax over the last axis -> ReduceMax / Sub / Exp / ReduceSum /
+/// Log / Sub, the form that keeps every intermediate in range. Pre-lowering,
+/// for the same reason as PowDecompose. See LogSoftmaxConversion.cpp.
+void populateLogSoftmaxConversionPatterns(RewritePatternSet &patterns,
+                                          MLIRContext *ctx);
+
 /// Pre-lowering pattern set: decompose `onnx.LpNormalization` into a small
 /// chain of already-supported ONNX primitives (Mul / Sqrt / ReduceSum /
 /// Div). Lives in the pre-lowering loop next to FastGeluFusion /
@@ -878,6 +976,12 @@ void populateLpNormalizationConversionPatterns(RewritePatternSet &patterns,
 /// ReduceSumSquareConversion.cpp.
 void populateReduceSumSquareConversionPatterns(RewritePatternSet &patterns,
                                                MLIRContext *ctx);
+
+/// Pre-lowering pattern set: decompose `onnx.ReduceL1` (ReduceSum of Abs),
+/// `onnx.ReduceLogSum` (Log of ReduceSum) and `onnx.ReduceLogSumExp` (with the
+/// maximum subtracted first). See ReduceL1LogSumConversion.cpp.
+void populateReduceL1LogSumConversionPatterns(RewritePatternSet &patterns,
+                                              MLIRContext *ctx);
 
 } // namespace hip
 } // namespace mlir

@@ -1,0 +1,326 @@
+/*
+ * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+ * Licensed under the MIT License.
+ */
+//===- KQuantMoeFusion.cpp - Packed routed MoE fusions ---------*- C++ -*-===//
+//
+// A mixture of experts' down projections, each route times its routing
+// weight, and the routes added in order, as hip.kquant_mul_mat_id_weighted_
+// sum_q8_1: one call instead of a projection, a product and a chain of sums
+// over planes of it.
+//
+//===----------------------------------------------------------------------===//
+
+#include "GgmlToHipUtils.h"
+
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
+#include "llvm/ADT/Sequence.h"
+
+namespace mlir {
+namespace hip {
+namespace {
+
+constexpr int64_t kMaximumSelectedExperts = 16;
+
+static bool hasOnlySemanticUseBy(Value value, Operation *consumer) {
+  bool foundConsumer = false;
+  for (OpOperand &use : value.getUses()) {
+    if (use.getOwner() == consumer) {
+      if (foundConsumer)
+        return false;
+      foundConsumer = true;
+      continue;
+    }
+    auto dim = dyn_cast<tensor::DimOp>(use.getOwner());
+    if (!dim || dim.getSource() != value ||
+        !getConstantIntValue(dim.getIndex()))
+      return false;
+  }
+  return foundConsumer;
+}
+
+static bool hasSingleNonShapeUse(Value value) {
+  unsigned count = 0;
+  for (OpOperand &use : value.getUses()) {
+    auto dim = dyn_cast<tensor::DimOp>(use.getOwner());
+    if (dim && dim.getSource() == value && getConstantIntValue(dim.getIndex()))
+      continue;
+    ++count;
+  }
+  return count == 1;
+}
+
+static bool hasNonShapeUseCount(Value value, unsigned expected) {
+  unsigned count = 0;
+  for (OpOperand &use : value.getUses()) {
+    auto dim = dyn_cast<tensor::DimOp>(use.getOwner());
+    if (dim && dim.getSource() == value && getConstantIntValue(dim.getIndex()))
+      continue;
+    ++count;
+  }
+  return count == expected;
+}
+
+static void replaceShapeOnlyUses(PatternRewriter &rewriter, Value value,
+                                 Value tokenSource) {
+  SmallVector<tensor::DimOp> dimensions;
+  for (OpOperand &use : value.getUses()) {
+    if (auto dim = dyn_cast<tensor::DimOp>(use.getOwner()))
+      dimensions.push_back(dim);
+  }
+  auto type = cast<RankedTensorType>(value.getType());
+  for (tensor::DimOp dim : dimensions) {
+    const int64_t dimension = *getConstantIntValue(dim.getIndex());
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPoint(dim);
+    Value replacement;
+    if (type.isDynamicDim(dimension)) {
+      replacement = tensor::DimOp::create(rewriter, dim.getLoc(), tokenSource,
+                                          /*index=*/1);
+    } else {
+      replacement = arith::ConstantIndexOp::create(rewriter, dim.getLoc(),
+                                                   type.getDimSize(dimension));
+    }
+    rewriter.replaceOp(dim, replacement);
+  }
+}
+
+static FailureOr<SmallVector<Value>>
+collectOrderedAddLeaves(AddOp root, SmallVectorImpl<AddOp> &adds) {
+  SmallVector<Value> reverseTail;
+  AddOp current = root;
+  while (true) {
+    adds.push_back(current);
+    auto lhsAdd = current.getLhs().getDefiningOp<AddOp>();
+    if (!lhsAdd) {
+      SmallVector<Value> leaves{current.getLhs(), current.getRhs()};
+      leaves.append(reverseTail.rbegin(), reverseTail.rend());
+      return leaves;
+    }
+    if (!hasOnlySemanticUseBy(lhsAdd.getResultTensors().front(), current))
+      return failure();
+    reverseTail.push_back(current.getRhs());
+    current = lhsAdd;
+  }
+}
+
+static bool isCanonicalRouteSlice(Value value, Value weighted, int64_t route,
+                                  RankedTensorType resultType) {
+  auto expand = value.getDefiningOp<tensor::ExpandShapeOp>();
+  if (!expand || expand.getResult().getType() != resultType ||
+      !hasSingleNonShapeUse(expand.getResult()))
+    return false;
+  auto slice = expand.getSrc().getDefiningOp<tensor::ExtractSliceOp>();
+  if (!slice || slice.getSource() != weighted ||
+      !hasOnlySemanticUseBy(slice.getResult(), expand))
+    return false;
+  // [T, N], or [N] when the token extent is statically one (a decode step
+  // compiled for its sizes drops it).
+  auto sliceType = dyn_cast<RankedTensorType>(slice.getResult().getType());
+  const bool oneToken = sliceType && sliceType.getRank() == 1 &&
+                        resultType.getDimSize(2) == 1 &&
+                        sliceType.getDimSize(0) == resultType.getDimSize(3);
+  if (!sliceType || sliceType.getElementType() != resultType.getElementType() ||
+      (!oneToken && (sliceType.getRank() != 2 ||
+                     sliceType.getDimSize(0) != resultType.getDimSize(2) ||
+                     sliceType.getDimSize(1) != resultType.getDimSize(3))))
+    return false;
+
+  ArrayRef<int64_t> offsets = slice.getStaticOffsets();
+  ArrayRef<int64_t> sizes = slice.getStaticSizes();
+  ArrayRef<int64_t> strides = slice.getStaticStrides();
+  if (offsets.size() != 4 || offsets[0] != 0 || offsets[1] != 0 ||
+      offsets[2] != route || offsets[3] != 0 || sizes.size() != 4 ||
+      sizes[0] != 1 || sizes[2] != 1 || sizes[3] != resultType.getDimSize(3) ||
+      strides.size() != 4 ||
+      !llvm::all_of(strides, [](int64_t stride) { return stride == 1; })) {
+    return false;
+  }
+
+  // A dynamic result type alone does not prove that the slice covers every
+  // token. Require the dynamic size operand to be the source tensor's token
+  // extent; otherwise a proper prefix could be incorrectly fused as a full
+  // routed reduction.
+  if (!ShapedType::isDynamic(sizes[1]))
+    return sizes[1] == cast<RankedTensorType>(weighted.getType()).getDimSize(1);
+  ArrayRef<OpFoldResult> mixedSizes = slice.getMixedSizes();
+  if (mixedSizes.size() != 4)
+    return false;
+  Value dynamicTokenSize = llvm::dyn_cast_if_present<Value>(mixedSizes[1]);
+  auto tokenDim = dynamicTokenSize
+                      ? dynamicTokenSize.getDefiningOp<tensor::DimOp>()
+                      : tensor::DimOp{};
+  return tokenDim && tokenDim.getSource() == weighted &&
+         getConstantIntValue(tokenDim.getIndex()) == 1;
+}
+
+/// The routing weights [1, 1, T, S] the product reads as [1, T, S, 1]: the
+/// value a reshape-like op made that from, else that value regrouped.
+static Value routeWeightsOf(PatternRewriter &rewriter, Value reshaped,
+                            RankedTensorType idsType) {
+  auto wanted =
+      RankedTensorType::get(idsType.getShape(), rewriter.getF32Type());
+  Operation *producer = reshaped.getDefiningOp();
+  if (producer &&
+      isa<tensor::ReshapeOp, tensor::ExpandShapeOp, tensor::CollapseShapeOp>(
+          producer) &&
+      producer->getOperand(0).getType() == wanted)
+    return producer->getOperand(0);
+  auto type = cast<RankedTensorType>(reshaped.getType());
+  Location loc = reshaped.getLoc();
+  // [1, T, S, 1] -> [T, S] -> [1, 1, T, S]: the same elements in order.
+  auto flat = RankedTensorType::get({type.getDimSize(1), type.getDimSize(2)},
+                                    rewriter.getF32Type());
+  Value collapsed = tensor::CollapseShapeOp::create(
+      rewriter, loc, flat, reshaped,
+      SmallVector<ReassociationIndices>{{0, 1}, {2, 3}});
+  SmallVector<OpFoldResult> shape = {rewriter.getIndexAttr(1),
+                                     rewriter.getIndexAttr(1)};
+  shape.push_back(
+      type.isDynamicDim(1)
+          ? OpFoldResult(
+                tensor::DimOp::create(rewriter, loc, reshaped, 1).getResult())
+          : OpFoldResult(rewriter.getIndexAttr(type.getDimSize(1))));
+  shape.push_back(rewriter.getIndexAttr(type.getDimSize(2)));
+  return tensor::ExpandShapeOp::create(
+      rewriter, loc, wanted, collapsed,
+      SmallVector<ReassociationIndices>{{0, 1, 2}, {3}}, shape);
+}
+
+/// Recognize the left-associated reduction over the selected experts emitted
+/// by the captured GGML graph. The fused target keeps the same slot ordering;
+/// it is not a reassociative reduction.
+struct FuseKQuantMoeWeightedSum final : OpRewritePattern<AddOp> {
+  explicit FuseKQuantMoeWeightedSum(MLIRContext *context)
+      : OpRewritePattern<AddOp>(context, PatternBenefit(2)) {}
+
+  LogicalResult matchAndRewrite(AddOp root,
+                                PatternRewriter &rewriter) const override {
+    if (root.getResultTensors().size() != 1)
+      return failure();
+    auto outputType =
+        dyn_cast<RankedTensorType>(root.getResultTensors().front().getType());
+    if (!outputType || outputType.getRank() != 4 ||
+        !outputType.getElementType().isF32() || outputType.getDimSize(0) != 1 ||
+        outputType.getDimSize(1) != 1)
+      return failure();
+
+    SmallVector<AddOp> adds;
+    FailureOr<SmallVector<Value>> leaves = collectOrderedAddLeaves(root, adds);
+    if (failed(leaves) || leaves->size() < 2 ||
+        static_cast<int64_t>(leaves->size()) > kMaximumSelectedExperts ||
+        adds.size() != leaves->size() - 1)
+      return failure();
+    const int64_t selectedExperts = static_cast<int64_t>(leaves->size());
+    for (AddOp add : adds) {
+      if (add.getCtx() != root.getCtx() || add.getResultTensors().size() != 1 ||
+          add.getResultTensors().front().getType() != outputType)
+        return failure();
+    }
+
+    auto firstExpand = (*leaves)[0].getDefiningOp<tensor::ExpandShapeOp>();
+    auto firstSlice =
+        firstExpand
+            ? firstExpand.getSrc().getDefiningOp<tensor::ExtractSliceOp>()
+            : tensor::ExtractSliceOp{};
+    if (!firstSlice)
+      return failure();
+    Value weighted = firstSlice.getSource();
+    auto weightedType = dyn_cast<RankedTensorType>(weighted.getType());
+    if (!weightedType || weightedType.getRank() != 4 ||
+        !weightedType.getElementType().isF32() ||
+        weightedType.getDimSize(0) != 1 ||
+        weightedType.getDimSize(1) != outputType.getDimSize(2) ||
+        weightedType.getDimSize(2) != selectedExperts ||
+        weightedType.getDimSize(3) != outputType.getDimSize(3))
+      return failure();
+    for (int64_t route : llvm::seq<int64_t>(selectedExperts)) {
+      if (!isCanonicalRouteSlice((*leaves)[route], weighted, route, outputType))
+        return failure();
+    }
+
+    auto multiply = weighted.getDefiningOp<MulOp>();
+    if (!multiply || multiply.getCtx() != root.getCtx() ||
+        multiply.getResultTensors().size() != 1 ||
+        !hasNonShapeUseCount(weighted, selectedExperts))
+      return failure();
+    // One factor is the experts' projection, the other the routing weights
+    // [1, T, S, 1].
+    Value projected = multiply.getLhs();
+    Value reshapedWeights = multiply.getRhs();
+    if (!projected.getDefiningOp<KQuantMulMatIdQ8_1Op>())
+      std::swap(projected, reshapedWeights);
+    auto down = projected.getDefiningOp<KQuantMulMatIdQ8_1Op>();
+    auto reshapedWeightsType =
+        dyn_cast<RankedTensorType>(reshapedWeights.getType());
+    if (!down || down.getCtx() != root.getCtx() ||
+        down.getResultTensors().size() != 1 ||
+        down.getResultTensors().front().getType() != weightedType ||
+        !hasOnlySemanticUseBy(projected, multiply) || !reshapedWeightsType ||
+        reshapedWeightsType.getRank() != 4 ||
+        !reshapedWeightsType.getElementType().isF32() ||
+        reshapedWeightsType.getDimSize(0) != 1 ||
+        reshapedWeightsType.getDimSize(1) != outputType.getDimSize(2) ||
+        reshapedWeightsType.getDimSize(2) != selectedExperts ||
+        reshapedWeightsType.getDimSize(3) != 1)
+      return failure();
+    if (outputType.getDimSize(3) != static_cast<int64_t>(down.getN()))
+      return failure();
+    // A row per route: the down projection reads the routes' own activations.
+    auto idsType = dyn_cast<RankedTensorType>(down.getExpertIds().getType());
+    auto q8Type =
+        dyn_cast<RankedTensorType>(down.getQuantizedActivation().getType());
+    if (!idsType || !q8Type || q8Type.getRank() != 4 ||
+        q8Type.getDimSize(1) != outputType.getDimSize(2) ||
+        q8Type.getDimSize(2) != selectedExperts ||
+        idsType.getDimSize(3) != selectedExperts)
+      return failure();
+
+    Value quantizedActivation = down.getQuantizedActivation();
+    Value routeWeights = routeWeightsOf(rewriter, reshapedWeights, idsType);
+    auto fused = KQuantMulMatIdWeightedSumQ8_1Op::create(
+        rewriter, root.getLoc(), root.getCtx(), quantizedActivation,
+        down.getPackedWeights(), down.getExpertIds(), routeWeights,
+        root.getOutput(), down.getKAttr(), down.getNAttr(),
+        down.getExpertCountAttr(), down.getFormatAttr());
+    for (NamedAttribute attribute : root->getAttrs()) {
+      if (attribute.getName().getValue().starts_with("ggml."))
+        fused->setAttr(attribute.getName(), attribute.getValue());
+    }
+    rewriter.replaceOp(root, fused.getResultTensors());
+
+    // Destination-style operations retain write effects even after their
+    // tensor results become dead. The match above proves this complete region,
+    // so erase its consumers before its producers instead of relying on DCE.
+    for (size_t index : llvm::seq<size_t>(1, adds.size())) {
+      replaceShapeOnlyUses(rewriter, adds[index].getResultTensors().front(),
+                           quantizedActivation);
+      rewriter.eraseOp(adds[index]);
+    }
+    for (Value leaf : *leaves) {
+      auto expand = leaf.getDefiningOp<tensor::ExpandShapeOp>();
+      auto slice = expand.getSrc().getDefiningOp<tensor::ExtractSliceOp>();
+      replaceShapeOnlyUses(rewriter, expand.getResult(), quantizedActivation);
+      rewriter.eraseOp(expand);
+      replaceShapeOnlyUses(rewriter, slice.getResult(), quantizedActivation);
+      rewriter.eraseOp(slice);
+    }
+    replaceShapeOnlyUses(rewriter, multiply.getResultTensors().front(),
+                         quantizedActivation);
+    rewriter.eraseOp(multiply);
+    replaceShapeOnlyUses(rewriter, down.getResultTensors().front(),
+                         quantizedActivation);
+    rewriter.eraseOp(down);
+    return success();
+  }
+};
+
+} // namespace
+
+void populateHipKQuantMoeFusionPatterns(RewritePatternSet &patterns) {
+  patterns.add<FuseKQuantMoeWeightedSum>(patterns.getContext());
+}
+
+} // namespace hip
+} // namespace mlir

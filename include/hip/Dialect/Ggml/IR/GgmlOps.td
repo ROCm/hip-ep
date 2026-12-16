@@ -130,6 +130,28 @@ def Ggml_MulMatOp : Ggml_Op<"mul_mat", [Pure]> {
   ];
 }
 
+def Ggml_MulMatIdOp : Ggml_Op<"mul_mat_id", [Pure]> {
+  let summary = "Indirect matrix multiplication selected by expert IDs";
+  let description = [{
+    A mixture of experts' products: each route of each token by the matrix of
+    the expert `expert_ids` chose for it (weights [K, N, experts],
+    activations [K, routes, tokens], ids [selected, tokens] in GGML's order).
+  }];
+  let arguments = (ins
+    AnyRankedTensor:$weights,
+    AnyRankedTensor:$activations,
+    AnyRankedTensor:$expert_ids
+  );
+  let results = (outs AnyRankedTensor:$result);
+  // What GGML asserts of its operands, said where the two were captured
+  // equal.
+  let extraClassDeclaration = [{
+    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
+  }];
+
+  let ggmlOperation = "MUL_MAT_ID";
+}
+
 def Ggml_AddOp : Ggml_BinaryTensorOp<"add"> {
   let summary = "Add tensors using GGML repeat semantics";
 
@@ -388,6 +410,28 @@ def Ggml_PadOp : Ggml_Op<"pad", [Pure]> {
   ];
 }
 
+def Ggml_ConcatOp : Ggml_Op<"concat", [Pure]> {
+  let summary = "Join two tensors along one GGML dimension";
+  let description = [{
+    GGML's CONCAT (`ggml_concat`): `rhs` after `lhs` along GGML dimension
+    `dimension`, every other extent the two share.
+  }];
+  let arguments = (ins AnyRankedTensor:$lhs, AnyRankedTensor:$rhs,
+                       I64Attr:$dimension);
+  let results = (outs AnyRankedTensor:$result);
+  // GGML asserts the extents the two do not join along are equal, which
+  // says so where they were captured equal.
+  let extraClassDeclaration = [{
+    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
+  }];
+
+  let ggmlOperation = "CONCAT";
+  let ggmlParameters = "ConcatParameters";
+  let ggmlSources = [
+    FromI32<"dimension", 0>
+  ];
+}
+
 def Ggml_FlashAttentionExtOp : Ggml_Op<"flash_attention_ext", [Pure, AttrSizedOperandSegments]> {
   let arguments = (ins
     AnyRankedTensor:$query,
@@ -448,6 +492,65 @@ def Ggml_GluOp : Ggml_Op<"glu", [Pure]> {
     FromF32<"alpha", 2>,
     FromF32<"limit", 3>
   ];
+}
+
+def Ggml_Dsv4HcPreOp : Ggml_Op<"dsv4_hc_pre", [Pure]> {
+  let summary = "Hyper-connections' streams reduced to one";
+  let description = [{
+    GGML's DSV4_HC_PRE (`ggml_dsv4_hc_pre`, `ggml_dsv4_hc_pre_gated`): of
+    `x` [n_embd, streams, tokens], `scale` times the sum over the streams of
+    each stream weighted by `weights` [streams, tokens] - or, `gated`, by the
+    sigmoid of `weights` [n_embd, streams, tokens] - to [n_embd, tokens].
+  }];
+  let arguments = (ins
+    AnyRankedTensor:$x,
+    AnyRankedTensor:$weights,
+    F32Attr:$scale,
+    BoolAttr:$gated
+  );
+  let results = (outs AnyRankedTensor:$result);
+
+  // What GGML asserts of its operands, said where the two were captured
+  // equal.
+  let extraClassDeclaration = [{
+    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
+  }];
+
+  let ggmlOperation = "DSV4_HC_PRE";
+  let ggmlParameters = "HcPreParameters";
+  let ggmlSources = [
+    FromF32<"scale", 0>,
+    FromI32Flag<"gated", 1>
+  ];
+}
+
+def Ggml_Dsv4HcPostOp : Ggml_Op<"dsv4_hc_post", [Pure]> {
+  let summary = "A block's output written back into hyper-connections' streams";
+  let description = [{
+    GGML's DSV4_HC_POST (`ggml_dsv4_hc_post`): stream `d` of the result
+    [n_embd, streams, tokens] is `x` [n_embd, tokens] times `post` [streams,
+    tokens] at `d`, plus the `residual` streams mixed by `comb` [streams
+    (to), streams (from), tokens] - without it, `residual`'s stream `d`.
+  }];
+  let arguments = (ins
+    AnyRankedTensor:$x,
+    AnyRankedTensor:$residual,
+    AnyRankedTensor:$post,
+    Optional<AnyRankedTensor>:$comb
+  );
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = [{
+    $x `,` $residual `,` $post (`comb` $comb^)? attr-dict
+    `:` functional-type(operands, results)
+  }];
+
+  // What GGML asserts of its operands, said where the two were captured
+  // equal.
+  let extraClassDeclaration = [{
+    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
+  }];
+
+  let ggmlOperation = "DSV4_HC_POST";
 }
 
 #endif // HIP_DIALECT_GGML_IR_GGMLOPS_TD

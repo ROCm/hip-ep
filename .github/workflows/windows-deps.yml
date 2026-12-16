@@ -35,16 +35,16 @@ env:
   # external/llvm-project is not built.
   ONNXRUNTIME_VERSION: "1.31.0"
   ONNXRUNTIME_PR_PATCHES: ""
-  OGA_VERSION: "0.19.0"
+  OGA_VERSION: "0.20.0"
   # Space-separated microsoft/onnxruntime-genai PR numbers fetched from
   # pull/<n>.diff and applied on top of v<OGA_VERSION>. Part of the OGA cache
   # key. Remove a PR once it lands in the pinned OGA release.
-  OGA_PR_PATCHES: "2875"
+  OGA_PR_PATCHES: "3031 3032 3033"
   ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: "true"
-  AMDGPU_EP_REF: "f3dccce2a142567da050da1032617fb39db4086a"
+  AMDGPU_EP_REF: "81e33904c7d652a54b07009d2d0eeeab741ebe2b"
   # Space-separated onnxruntime/onnxruntime-ep-amdgpu PR numbers applied on top
   # of AMDGPU_EP_REF.
-  AMDGPU_PR_PATCHES: ""
+  AMDGPU_PR_PATCHES: "187 188"
   SCCACHE_CACHE_SIZE: "200M"
 
 jobs:
@@ -408,10 +408,10 @@ jobs:
           }
           foreach ($pr in $prs -split '\s+') {
             if (-not $pr) { continue }
-            $url = "https://github.com/onnxruntime/onnxruntime-ep-amdgpu/pull/$pr.patch"
-            $tmp = Join-Path $env:RUNNER_TEMP "amdgpu-pr-$pr.patch"
+            $url = "https://github.com/onnxruntime/onnxruntime-ep-amdgpu/pull/$pr.diff"
+            $tmp = Join-Path $env:RUNNER_TEMP "amdgpu-pr-$pr.diff"
             Write-Host "Fetching $url"
-            Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing
+            Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing -MaximumRetryCount 6 -RetryIntervalSec 10
             Write-Host "Applying PR #$pr"
             git apply --whitespace=nowarn $tmp
             if ($LASTEXITCODE -ne 0) {
@@ -529,7 +529,7 @@ jobs:
       - name: Compute cache key
         id: key
         shell: bash
-        run: echo "value=windows-oga-${{ env.OGA_VERSION }}-pr${{ env.OGA_PR_PATCHES }}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}" >> "$GITHUB_OUTPUT"
+        run: echo "value=windows-oga-${{ env.OGA_VERSION }}-engbench-pr${{ env.OGA_PR_PATCHES }}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}" >> "$GITHUB_OUTPUT"
 
       # Same as amdgpu: materialize a cache hit so the upload below always
       # publishes this run's copy. A later eviction must not strand the build.
@@ -669,11 +669,12 @@ jobs:
           # ENABLE_TESTS=OFF is not redundant with --skip_tests: build.py only
           # turns the option off for mobile targets, so on desktop --skip_tests
           # skips *running* the tests while still building them. This job needs
-          # only the DLL, model_benchmark and the wheel.
+          # only the DLL, model_benchmark, engine_benchmark and the wheel.
           python "${{ github.workspace }}/source-oga/build.py" \
             --config Release \
             --cmake_generator Ninja \
             --use_dml \
+            --build_engine_benchmark \
             --no_telemetry \
             --ort_home "$ORT_HOME" \
             --skip_tests --skip_examples \
@@ -688,6 +689,12 @@ jobs:
           OGA_OUT="${{ runner.workspace }}/build-oga/Release"
           cp "$OGA_OUT/benchmark/c/model_benchmark.exe" "${{ runner.workspace }}/oga-artifacts/"
           cp "$OGA_OUT/onnxruntime-genai.dll" "${{ runner.workspace }}/oga-artifacts/"
+          ENGINE_BENCH=$(find "$OGA_OUT" -name engine_benchmark.exe -type f | head -1)
+          if [ -z "$ENGINE_BENCH" ]; then
+            echo "ERROR: engine_benchmark.exe not found under $OGA_OUT"
+            exit 1
+          fi
+          cp "$ENGINE_BENCH" "${{ runner.workspace }}/oga-artifacts/"
           # Cache the cp314 OGA Python wheel alongside the other OGA artifacts.
           # Output path: build-oga/Release/wheel/onnxruntime_genai_directml-0.13.0.dev0-cp314-cp314-win_amd64.whl
           OGA_WHEEL=$(find "${{ runner.workspace }}/build-oga" \
