@@ -101,8 +101,6 @@ func.decl pure @hip_decoder_qualified_f16_prefill_tiles(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f16_deep_geometry(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f32_rectangle_ffn(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f32_rectangle_up(%format: index) -> (i1)
-func.decl pure @hip_decoder_qualified_f32_iq_pair(%format: index) -> (i1)
-func.decl pure @hip_decoder_qualified_f32_iq_pair_qkv(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f32_wide_qkv(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f32_wide_ffn(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f32_block_pair(%format: index) -> (i1)
@@ -381,15 +379,15 @@ func.def public pure inline @hip_matmul_f32_short_square(%format: index, %n: ind
   func.return %eligible : i1
 }
 
-// Pair output columns only on shapes whose resident row measurements improve.
-// The command pairs them for a single row; from two rows the codebook batch
-// runs. The command program retains the M16 WMMA cutoff and the plain F32 route.
+// Pair output columns on the FFN and QKV-input projections, where paired
+// resident rows measured faster for every decoder whose codebook the row
+// kernel stages (the command launches the pair only for those, and only for a
+// single row; from two rows the codebook batch runs). The command program
+// retains the M16 WMMA cutoff and the plain F32 route.
 func.def public pure inline @hip_matmul_f32_iq_pair(%format: index, %n: index, %k: index) -> (i1) {
   %hidden = index.constant 5120 : index
   %intermediate = index.constant 17408 : index
   %qkv = index.constant 10240 : index
-  %is_iq2 = func.call pure @hip_decoder_qualified_f32_iq_pair(%format) : (index) -> (i1)
-  %is_iq3 = func.call pure @hip_decoder_qualified_f32_iq_pair_qkv(%format) : (index) -> (i1)
   %n_hidden = index.cmp eq, %n, %hidden : index
   %k_hidden = index.cmp eq, %k, %hidden : index
   %n_intermediate = index.cmp eq, %n, %intermediate : index
@@ -397,11 +395,9 @@ func.def public pure inline @hip_matmul_f32_iq_pair(%format: index, %n: index, %
   %up = scalar.andi %n_intermediate, %k_hidden : i1
   %down = scalar.andi %n_hidden, %k_intermediate : i1
   %ffn = scalar.ori %up, %down : i1
-  %iq2_pair = scalar.andi %is_iq2, %ffn : i1
   %n_qkv = index.cmp eq, %n, %qkv : index
   %qkv_input = scalar.andi %n_qkv, %k_hidden : i1
-  %iq3_pair = scalar.andi %is_iq3, %qkv_input : i1
-  %paired = scalar.ori %iq2_pair, %iq3_pair : i1
+  %paired = scalar.ori %ffn, %qkv_input : i1
   func.return %paired : i1
 }
 

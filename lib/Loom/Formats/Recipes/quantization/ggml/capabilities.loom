@@ -191,20 +191,6 @@ func.def public pure inline @hip_decoder_qualified_f32_block_pair_columns(%forma
   func.return %match0 : i1
 }
 
-// F32 paired IQ columns measured for this decoder on FFN shapes (gfx1151).
-func.def public pure inline @hip_decoder_qualified_f32_iq_pair(%format: index) -> (i1) {
-  %id0 = index.constant 16 : index
-  %match0 = index.cmp eq, %format, %id0 : index
-  func.return %match0 : i1
-}
-
-// F32 paired IQ columns measured for this decoder on QKV shapes (gfx1151).
-func.def public pure inline @hip_decoder_qualified_f32_iq_pair_qkv(%format: index) -> (i1) {
-  %id0 = index.constant 21 : index
-  %match0 = index.cmp eq, %format, %id0 : index
-  func.return %match0 : i1
-}
-
 // F32 wide tile measured for this decoder on QKV shapes (gfx1151).
 func.def public pure inline @hip_decoder_qualified_f32_wide_qkv(%format: index) -> (i1) {
   %id0 = index.constant 21 : index
