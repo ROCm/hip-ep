@@ -214,7 +214,10 @@ __global__ void gather_block_quantized_kernel(
     if (d == quantize_axis) {
       sc_coord = coord / block_size;
     } else {
-      sc_coord = scales_shape.v[d] == 1 ? 0 : coord;
+      // Mode 2 stages scales and packed zero points in the same order as
+      // data. The original index above still determines bounds and wrapping.
+      sc_coord =
+          compact_rows == 2 ? data_coord : (scales_shape.v[d] == 1 ? 0 : coord);
     }
     scales_lin = scales_lin * scales_shape.v[d] + sc_coord;
   }
@@ -326,6 +329,12 @@ extern "C" int hip_gather_block_quantized(
             "[custom_kernels] hip_gather_block_quantized: compact_rows "
             "requires gather_axis == 0, got %d\n",
             gather_axis);
+    return -1;
+  }
+  if (compact_rows == 2 &&
+      (quantize_axis == 0 || scales_shape[0] != data_shape[0])) {
+    fprintf(stderr,
+            "[custom_kernels] compact parameters require per-row scales\n");
     return -1;
   }
   if (bits != 4 && bits != 8) {

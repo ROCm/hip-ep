@@ -35,6 +35,7 @@
 #include "mlir/Pass/Pass.h"
 
 #include "llvm/ADT/APInt.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
@@ -310,10 +311,18 @@ public:
     if (failed(constants))
       return failure();
 
+    for (hip::ConstantOp op : *constants)
+      if (failed(planConstant(op)))
+        return failure();
+
+    // Quantization parameters may precede their table in serialization order.
+    if (skipData)
+      planDiskGatherParameters();
     llvm::StringSet<> plannedSymbols;
     int64_t currentOffset = 0;
-    for (hip::ConstantOp op : *constants)
-      if (failed(planConstant(op, currentOffset, plannedSymbols)))
+    for (ConstantPlan &plan : plans)
+      if (plan.externalize &&
+          failed(assignExternalStorage(plan, currentOffset, plannedSymbols)))
         return failure();
 
     totalBlobSize = currentOffset;
@@ -341,8 +350,7 @@ public:
   }
 
 private:
-  LogicalResult planConstant(hip::ConstantOp op, int64_t &currentOffset,
-                             llvm::StringSet<> &plannedSymbols) {
+  LogicalResult planConstant(hip::ConstantOp op) {
     ConstantPlan plan;
     plan.op = op;
     plan.type = op.getResult().getType();
@@ -376,11 +384,54 @@ private:
     }
 
     plan.diskResident = isDiskResidentGatherTable(plan);
-    if (plan.externalize &&
-        failed(assignExternalStorage(plan, currentOffset, plannedSymbols)))
-      return failure();
     plans.push_back(std::move(plan));
     return success();
+  }
+
+  void planDiskGatherParameters() {
+    llvm::DenseMap<Value, ConstantPlan *> files;
+    for (ConstantPlan &plan : plans)
+      if (plan.externalize && plan.source == SourceKind::File)
+        files[plan.op.getResult()] = &plan;
+
+    // Only independently addressable rows of packed 4-bit tables qualify.
+    // Keep the original data-only path if either parameter is shared, packed
+    // across rows, broadcast, or not backed by a file.
+    module.walk([&](hip::GatherBlockQuantizedOp op) {
+      auto *data = files.lookup(op.getData());
+      int64_t axis = op.getQuantizeAxis();
+      if (!data || !data->diskResident || op.getBits() != 4 ||
+          data->type.getRank() != 2 || data->size != data->numElements ||
+          !data->type.getElementType().isInteger(8) ||
+          (axis != 1 && axis != -1))
+        return;
+      auto *scales = files.lookup(op.getScales());
+      if (!scales || !op.getScales().hasOneUse() ||
+          scales->type.getRank() != 2 ||
+          scales->type.getDimSize(0) != data->type.getDimSize(0))
+        return;
+      Type scaleType = scales->type.getElementType();
+      if (!scaleType.isF16() && !scaleType.isBF16() && !scaleType.isF32())
+        return;
+      int64_t blocks = scales->type.getDimSize(1);
+      int64_t blockSize = op.getBlockSize();
+      if (blocks <= 0 || blockSize < 16 || blockSize % 2 ||
+          data->type.getDimSize(1) % (blockSize / 2) ||
+          data->type.getDimSize(1) / (blockSize / 2) != blocks)
+        return;
+      if (Value zp = op.getZeroPoints()) {
+        auto *zeros = files.lookup(zp);
+        if (!zeros || !zp.hasOneUse() || blocks % 2 ||
+            zeros->type.getRank() != 2 ||
+            !zeros->type.getElementType().isInteger(8) ||
+            zeros->type.getDimSize(0) != data->type.getDimSize(0) ||
+            zeros->type.getDimSize(1) != blocks / 2 ||
+            zeros->size != zeros->numElements)
+          return;
+        zeros->diskResident = true;
+      }
+      scales->diskResident = true;
+    });
   }
 
   bool isDiskResidentGatherTable(ConstantPlan &plan) const {

@@ -1947,6 +1947,17 @@ int wrap_gather_block_quantized_from_file(
     int64_t block_size, int64_t gather_axis, int64_t quantize_axis,
     int64_t data_dtype, int64_t indices_dtype, int64_t scales_dtype);
 
+// Packed 4-bit rows with file-backed per-row parameters. A zero-point index
+// of -1 selects the default zero point. Keep the data-only ABI separate.
+int wrap_gather_block_quantized_tables_from_file(
+    RuntimeState *state, int64_t constant_index, const void *indices,
+    int64_t scales_index, int64_t zero_points_index, void *output,
+    const int64_t *data_shape, int64_t data_rank, const int64_t *indices_shape,
+    int64_t indices_rank, const int64_t *scales_shape, int64_t scales_rank,
+    const int64_t *output_shape, int64_t output_rank, int64_t bits,
+    int64_t block_size, int64_t gather_axis, int64_t quantize_axis,
+    int64_t data_dtype, int64_t indices_dtype, int64_t scales_dtype);
+
 // QuantizeLinear / DequantizeLinear wrappers (ONNX opset 23).
 //
 //   quantize:   output = saturate((input / scale) + zero_point)

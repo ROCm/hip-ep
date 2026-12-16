@@ -1201,7 +1201,9 @@ def ExternalizeConstantsPass
     byte) whose every use is the `data` operand of an axis-0 `hip.gather` or
     `hip.gather_block_quantized` gets a `disk_resident` unit entry in its
     `hip.external_data`, takes no range in the GPU constants layout, and is
-    recorded with source kind `DiskFile`.
+    recorded with source kind `DiskFile`. For packed 4-bit matrices, also
+    stream single-use file-backed scales and optional packed zero points
+    when their rows can be read independently with the same indices.
 
     This pass preserves full-sidecar, streaming, and hybrid skip-data behavior.
     It must run after all constant producers and shape inference, and before

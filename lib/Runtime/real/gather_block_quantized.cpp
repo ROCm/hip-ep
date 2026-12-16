@@ -64,7 +64,7 @@ int gather_block_quantized(RuntimeState *state, const void *data,
                            int64_t bits, int64_t block_size,
                            int64_t gather_axis, int64_t quantize_axis,
                            int64_t data_dtype, int64_t indices_dtype,
-                           int64_t scales_dtype, bool compact_rows) {
+                           int64_t scales_dtype, int compact_rows) {
   if (!state || !data || !indices || !scales || !output || !data_shape ||
       !indices_shape || !scales_shape || !output_shape) {
     fprintf(stderr,
@@ -204,7 +204,7 @@ int gather_block_quantized(RuntimeState *state, const void *data,
       static_cast<int>(output_rank), static_cast<int>(bits),
       static_cast<int>(block_size), gather_axis_n, quantize_axis_n, default_zp,
       is_signed_data ? 1 : 0, is_float8_data ? 1 : 0, indices_is_int64,
-      compact_rows ? 1 : 0, hip_out_dtype);
+      compact_rows, hip_out_dtype);
 }
 
 } // namespace
@@ -231,7 +231,7 @@ extern "C" int wrap_gather_block_quantized(
       state, data, indices, scales, zero_points, output, data_shape, data_rank,
       indices_shape, indices_rank, scales_shape, scales_rank, output_shape,
       output_rank, bits, block_size, gather_axis, quantize_axis, data_dtype,
-      indices_dtype, scales_dtype, /*compact_rows=*/false);
+      indices_dtype, scales_dtype, /*compact_rows=*/0);
 }
 
 extern "C" int wrap_gather_block_quantized_from_file(
@@ -294,5 +294,69 @@ extern "C" int wrap_gather_block_quantized_from_file(
       state, rows, indices, scales, zero_points, output, data_shape, data_rank,
       indices_shape, indices_rank, scales_shape, scales_rank, output_shape,
       output_rank, bits, block_size, gather_axis, quantize_axis, data_dtype,
-      indices_dtype, scales_dtype, /*compact_rows=*/true);
+      indices_dtype, scales_dtype, /*compact_rows=*/1);
+}
+
+extern "C" int wrap_gather_block_quantized_tables_from_file(
+    RuntimeState *state, int64_t constant_index, const void *indices,
+    int64_t scales_index, int64_t zero_points_index, void *output,
+    const int64_t *data_shape, int64_t data_rank, const int64_t *indices_shape,
+    int64_t indices_rank, const int64_t *scales_shape, int64_t scales_rank,
+    const int64_t *output_shape, int64_t output_rank, int64_t bits,
+    int64_t block_size, int64_t gather_axis, int64_t quantize_axis,
+    int64_t data_dtype, int64_t indices_dtype, int64_t scales_dtype) {
+  OP_PROFILE(
+      "gather_block_quantized_tables_from_file",
+      [&] { return std::string("bits=4"); }, state);
+  const bool has_zp = zero_points_index >= 0;
+  if (!state || !data_shape || !indices_shape || !scales_shape ||
+      data_rank != 2 || scales_rank != 2 || indices_rank < 0 || bits != 4 ||
+      (gather_axis != 0 && gather_axis != -2) ||
+      (quantize_axis != 1 && quantize_axis != -1) || data_shape[0] <= 0 ||
+      scales_shape[0] != data_shape[0] || block_size < 16 || block_size % 2 ||
+      data_shape[1] <= 0 || data_shape[1] > INT64_MAX / 2 ||
+      data_shape[1] % (block_size / 2) ||
+      scales_shape[1] != data_shape[1] / (block_size / 2) ||
+      zero_points_index < -1 || (has_zp && scales_shape[1] % 2) ||
+      (indices_dtype != HIPDNN_EP_DATATYPE_INT32 &&
+       indices_dtype != HIPDNN_EP_DATATYPE_INT64) ||
+      (scales_dtype != HIPDNN_EP_DATATYPE_FLOAT &&
+       scales_dtype != HIPDNN_EP_DATATYPE_HALF &&
+       scales_dtype != HIPDNN_EP_DATATYPE_BFLOAT16)) {
+    fprintf(stderr, "Invalid disk-resident packed gather tables\n");
+    return -1;
+  }
+
+  int64_t count = 1;
+  for (int64_t i = 0; i < indices_rank; ++i) {
+    if (!indices_shape[i])
+      return 0;
+    if (indices_shape[i] < 0 || count > INT64_MAX / indices_shape[i])
+      return -1;
+    count *= indices_shape[i];
+  }
+  // Place scales first to preserve alignment regardless of the index count.
+  const int64_t scale_bytes =
+      scales_shape[1] * (scales_dtype == HIPDNN_EP_DATATYPE_FLOAT ? 4 : 2);
+  const int64_t data_bytes = data_shape[1];
+  const int64_t zp_bytes = has_zp ? scales_shape[1] / 2 : 0;
+  const int64_t row_bytes = scale_bytes + data_bytes + zp_bytes;
+  if (count > INT64_MAX / row_bytes ||
+      hipdnn_ep_state_ensure_workspace(state, count * row_bytes) != 0)
+    return -1;
+  auto *scales = static_cast<uint8_t *>(hipdnn_ep_state_get_workspace(state));
+  const DiskGatherTable tables[] = {{scales_index, scale_bytes},
+                                    {constant_index, data_bytes},
+                                    {zero_points_index, zp_bytes}};
+  const int64_t index_bytes = indices_dtype == HIPDNN_EP_DATATYPE_INT64 ? 8 : 4;
+  if (hipdnn_ep_disk_gather_tables(state, tables, has_zp ? 3 : 2, indices,
+                                   count, index_bytes, data_shape[0], scales))
+    return -1;
+  const uint8_t *data = scales + count * scale_bytes;
+  const uint8_t *zp = has_zp ? data + count * data_bytes : nullptr;
+  return gather_block_quantized(
+      state, data, indices, scales, zp, output, data_shape, data_rank,
+      indices_shape, indices_rank, scales_shape, scales_rank, output_shape,
+      output_rank, bits, block_size, gather_axis, quantize_axis, data_dtype,
+      indices_dtype, scales_dtype, /*compact_rows=*/2);
 }

@@ -34,6 +34,18 @@ struct DiskConstant {
   int64_t size;
 };
 
+struct DiskGatherTable {
+  int64_t index;
+  int64_t row_bytes;
+};
+
+// Concatenate selected rows table-by-table with one readback and one upload.
+int hipdnn_ep_disk_gather_tables(RuntimeState *state,
+                                 const DiskGatherTable *tables, size_t count,
+                                 const void *indices, int64_t num_indices,
+                                 int64_t index_bytes, int64_t num_rows,
+                                 void *dst);
+
 // Copies the rows of disk-resident constant `constant_index` selected by device
 // `indices` into device `dst`, in index order, and synchronizes state->stream.
 // Negative indices wrap; an out-of-range index yields a zero row.

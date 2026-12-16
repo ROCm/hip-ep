@@ -62,7 +62,7 @@ constexpr Shape kShapes[] = {
 };
 
 struct Category {
-  bool compact;
+  int compact;
   bool zero_points;
   bool is_signed;
   int indices_rank;
@@ -318,12 +318,14 @@ std::string case_shape(const Shape& shape, const Category& category) {
     indices += "x" + std::to_string(dims[i]);
   }
   char buffer[160];
-  std::snprintf(buffer, sizeof(buffer), "R%lld_C%lld_bs%d_I%s%s%s%s",
-                static_cast<long long>(shape.rows),
-                static_cast<long long>(shape.cols), shape.block_size,
-                indices.c_str(), category.compact ? "_compact" : "",
-                category.zero_points ? "_zp" : "",
-                category.is_signed ? "_signed" : "");
+  std::snprintf(
+      buffer, sizeof(buffer), "R%lld_C%lld_bs%d_I%s%s%s%s",
+      static_cast<long long>(shape.rows), static_cast<long long>(shape.cols),
+      shape.block_size, indices.c_str(),
+      category.compact == 2 ? "_compact_params"
+      : category.compact    ? "_compact"
+                            : "",
+      category.zero_points ? "_zp" : "", category.is_signed ? "_signed" : "");
   return buffer;
 }
 
@@ -384,6 +386,22 @@ bool run_case(const Shape& shape, uint64_t seed, const Category& category,
     data = std::move(table);
   }
 
+  if (category.compact == 2) {
+    std::vector<uint16_t> selected_scales(shape.indices * blocks);
+    std::vector<uint8_t> selected_zp(shape.indices * blocks / 2);
+    for (int64_t k = 0; k < shape.indices; ++k) {
+      const int64_t row = wrap_index(indices[k], shape.rows);
+      if (row < 0)
+        continue;
+      std::memcpy(selected_scales.data() + k * blocks,
+                  scales.data() + row * blocks, blocks * sizeof(uint16_t));
+      std::memcpy(selected_zp.data() + k * blocks / 2,
+                  zero_points.data() + row * blocks / 2, blocks / 2);
+    }
+    scales.swap(selected_scales);
+    zero_points.swap(selected_zp);
+  }
+
   DeviceBuffer<uint8_t> d_data(data.size());
   DeviceBuffer<int64_t> d_indices(indices.size());
   DeviceBuffer<uint16_t> d_scales(scales.size());
@@ -404,16 +422,16 @@ bool run_case(const Shape& shape, uint64_t seed, const Category& category,
   const int64_t data_dims[2] = {shape.rows, shape.cols};
   const int64_t scale_dims[2] = {shape.rows, blocks};
   const int status = hip_gather_block_quantized(
-      reinterpret_cast<void*>(stream), d_data.get(), d_indices.get(),
+      reinterpret_cast<void *>(stream), d_data.get(), d_indices.get(),
       d_scales.get(),
-      category.zero_points ? static_cast<const void*>(d_zero_points.get())
+      category.zero_points ? static_cast<const void *>(d_zero_points.get())
                            : nullptr,
       d_output.get() + kGuardElements, data_dims, 2, index_dims.data(),
       static_cast<int>(index_dims.size()), scale_dims, 2, output_dims.data(),
       static_cast<int>(output_dims.size()), kBits, shape.block_size,
       /*gather_axis=*/0, /*quantize_axis=*/1, default_zp,
       category.is_signed ? 1 : 0, /*is_float8_data=*/0,
-      /*indices_is_int64=*/1, category.compact ? 1 : 0, HIP_DTYPE_FLOAT16);
+      /*indices_is_int64=*/1, category.compact, HIP_DTYPE_FLOAT16);
   if (status != static_cast<int>(hipSuccess)) {
     std::cout << "FAIL launch status=" << status << " shape=" << name << '\n';
     return false;
@@ -476,7 +494,7 @@ int main(int argc, char** argv) {
   for (const Shape& shape : kShapes) {
     shape_count += shape.min_coverage <= coverage ? 1 : 0;
   }
-  constexpr int category_count = 2 * 2 * 2 * 2;
+  constexpr int category_count = 3 * 2 * 2 * 2;
   std::cout << "gather_block_quantized coverage=" << coverage
             << " cases=" << shape_count * category_count << '\n';
 
@@ -489,7 +507,7 @@ int main(int argc, char** argv) {
     if (shape.min_coverage > coverage) {
       continue;
     }
-    for (bool compact : {false, true}) {
+    for (int compact : {0, 1, 2}) {
       for (bool zero_points : {false, true}) {
         for (bool is_signed : {false, true}) {
           for (int indices_rank : {1, 2}) {

@@ -76,36 +76,47 @@ struct GatherBlockQuantizedOpLowering
           op, "unsupported element type on data/indices/scales");
 
     Value statePtr = adaptor.getCtx();
-    std::optional<int64_t> diskConstantIndex;
-    if (auto getConst = op.getData().getDefiningOp<GetConstantOp>();
-        getConst && getConst->hasAttr("hip.disk_resident")) {
-      llvm::APInt index;
-      if (!matchPattern(getConst.getIndex(), m_ConstantInt(&index))) {
-        return rewriter.notifyMatchFailure(
-            op, "disk-resident constant index is not a constant");
-      }
-      diskConstantIndex = index.getSExtValue();
-    }
-    Value dataPtr =
-        diskConstantIndex
-            ? LLVM::ConstantOp::create(
-                  rewriter, loc, i64Type,
-                  rewriter.getI64IntegerAttr(*diskConstantIndex))
-                  .getResult()
-            : extractContiguousMemRefPtr(adaptor.getData(), rewriter, loc);
-    Value indicesPtr =
-        extractContiguousMemRefPtr(adaptor.getIndices(), rewriter, loc);
-    Value scalesPtr =
-        extractContiguousMemRefPtr(adaptor.getScales(), rewriter, loc);
-    Value zpPtr =
-        extractOptionalMemRefPtr(adaptor.getZeroPoints(), rewriter, loc);
-    Value outPtr =
-        extractContiguousMemRefPtr(adaptor.getOutput(), rewriter, loc);
-
     auto createI64Const = [&](int64_t v) -> Value {
       return LLVM::ConstantOp::create(rewriter, loc, i64Type,
                                       rewriter.getI64IntegerAttr(v));
     };
+    auto diskIndex = [&](Value operand, Value &result) -> LogicalResult {
+      if (!operand)
+        return success();
+      auto getConst = operand.getDefiningOp<GetConstantOp>();
+      if (!getConst || !getConst->hasAttr("hip.disk_resident"))
+        return success();
+      llvm::APInt index;
+      if (!matchPattern(getConst.getIndex(), m_ConstantInt(&index)))
+        return rewriter.notifyMatchFailure(
+            op, "disk-resident constant index is not a constant");
+      result = createI64Const(index.getSExtValue());
+      return success();
+    };
+    Value dataIndex, scalesIndex, zpIndex;
+    if (failed(diskIndex(op.getData(), dataIndex)) ||
+        failed(diskIndex(op.getScales(), scalesIndex)) ||
+        failed(diskIndex(op.getZeroPoints(), zpIndex)))
+      return failure();
+    if ((scalesIndex && (!dataIndex || (op.getZeroPoints() && !zpIndex))) ||
+        (zpIndex && !scalesIndex))
+      return rewriter.notifyMatchFailure(op, "incomplete disk-resident tables");
+    Value dataPtr = dataIndex ? dataIndex
+                              : extractContiguousMemRefPtr(adaptor.getData(),
+                                                           rewriter, loc);
+    Value indicesPtr =
+        extractContiguousMemRefPtr(adaptor.getIndices(), rewriter, loc);
+    Value scalesPtr =
+        scalesIndex
+            ? scalesIndex
+            : extractContiguousMemRefPtr(adaptor.getScales(), rewriter, loc);
+    Value zpPtr =
+        scalesIndex
+            ? (zpIndex ? zpIndex : createI64Const(-1))
+            : extractOptionalMemRefPtr(adaptor.getZeroPoints(), rewriter, loc);
+    Value outPtr =
+        extractContiguousMemRefPtr(adaptor.getOutput(), rewriter, loc);
+
     Value one = createI64Const(1);
 
     // Materialise an i64[rank] shape array on the stack. For each dim, use
@@ -163,15 +174,18 @@ struct GatherBlockQuantizedOpLowering
         i64Type, i64Type, i64Type           // data_dtype, indices_dtype,
                                             // scales_dtype
     };
-    if (diskConstantIndex) {
+    const char *wrapper = kWrapGatherBlockQuantized;
+    if (dataIndex) {
       paramTypes[1] = i64Type;
+      wrapper = kWrapGatherBlockQuantizedFromFile;
+    }
+    if (scalesIndex) {
+      paramTypes[3] = paramTypes[4] = i64Type;
+      wrapper = kWrapGatherBlockQuantizedTablesFromFile;
     }
 
-    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
-        rewriter, module,
-        diskConstantIndex ? kWrapGatherBlockQuantizedFromFile
-                          : kWrapGatherBlockQuantized,
-        paramTypes, i32Type);
+    FailureOr<LLVM::LLVMFuncOp> funcOp =
+        LLVM::lookupOrCreateFn(rewriter, module, wrapper, paramTypes, i32Type);
     if (failed(funcOp))
       return failure();
 

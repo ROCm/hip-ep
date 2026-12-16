@@ -138,23 +138,25 @@ void ResolveExternConstantsPass::runOnOperation() {
       auto getConstOp = hip::GetConstantOp::create(builder, loc, origMemRefType,
                                                    ctxArg, indexVal);
       if (info.diskResident) {
-        auto isGatherData = [](OpOperand &use) {
+        auto isGatherTable = [](OpOperand &use) {
           Operation *user = use.getOwner();
           if (auto gather = dyn_cast<hip::GatherOp>(user)) {
             return use.getOperandNumber() ==
                    gather.getDataMutable().getOperandNumber();
           }
           if (auto gbq = dyn_cast<hip::GatherBlockQuantizedOp>(user)) {
-            return use.getOperandNumber() ==
-                   gbq.getDataMutable().getOperandNumber();
+            return &use == &gbq.getDataMutable() ||
+                   &use == &gbq.getScalesMutable() ||
+                   (gbq.getZeroPoints() &&
+                    &use == &gbq.getZeroPointsMutable()[0]);
           }
           return false;
         };
         for (OpOperand &use : getGlobalOp.getResult().getUses()) {
-          if (!isGatherData(use)) {
+          if (!isGatherTable(use)) {
             use.getOwner()->emitError(
                 "disk-resident constant has no GPU copy; only hip.gather / "
-                "hip.gather_block_quantized data may use it");
+                "hip.gather_block_quantized tables may use it");
             return signalPassFailure();
           }
         }

@@ -1414,27 +1414,41 @@ int hipdnn_ep_disk_constant_gather_rows(RuntimeState *state,
                                         int64_t num_indices,
                                         int64_t index_bytes, int64_t num_rows,
                                         int64_t row_bytes, void *dst) {
-  if (!state || !state->disk_constants || constant_index < 0 ||
-      (size_t)constant_index >= state->num_constants || !indices || !dst ||
-      (index_bytes != 4 && index_bytes != 8)) {
-    fprintf(stderr, "disk-resident gather: invalid arguments (index=%lld)\n",
-            (long long)constant_index);
-    return -1;
-  }
-  const DiskConstant &table = state->disk_constants[constant_index];
-  if (!table.data || num_rows <= 0 || row_bytes <= 0 ||
-      row_bytes * num_rows != table.size) {
-    fprintf(stderr,
-            "disk-resident gather: constant %lld is not a disk-resident table "
-            "of %lld rows x %lld bytes\n",
-            (long long)constant_index, (long long)num_rows,
-            (long long)row_bytes);
-    return -1;
-  }
+  const DiskGatherTable table{constant_index, row_bytes};
+  return hipdnn_ep_disk_gather_tables(state, &table, 1, indices, num_indices,
+                                      index_bytes, num_rows, dst);
+}
 
+int hipdnn_ep_disk_gather_tables(RuntimeState *state,
+                                 const DiskGatherTable *tables, size_t count,
+                                 const void *indices, int64_t num_indices,
+                                 int64_t index_bytes, int64_t num_rows,
+                                 void *dst) {
+  if (!state || !state->disk_constants || !tables || !count || !indices ||
+      !dst || num_rows <= 0 || num_indices < 0 ||
+      (index_bytes != 4 && index_bytes != 8) ||
+      num_indices > (INT64_MAX - 63) / index_bytes) {
+    fprintf(stderr, "disk-resident gather: invalid arguments\n");
+    return -1;
+  }
+  if (!num_indices)
+    return 0;
   const size_t indices_size = (size_t)(num_indices * index_bytes);
   const size_t indices_region = (indices_size + 63) & ~size_t(63);
-  const size_t rows_size = (size_t)(num_indices * row_bytes);
+  size_t rows_size = 0;
+  for (size_t i = 0; i < count; ++i) {
+    const auto [index, bytes] = tables[i];
+    if (index < 0 || (size_t)index >= state->num_constants || bytes <= 0 ||
+        bytes > INT64_MAX / num_rows || !state->disk_constants[index].data ||
+        state->disk_constants[index].size != num_rows * bytes ||
+        (size_t)bytes > (SIZE_MAX - indices_region - rows_size) / num_indices) {
+      fprintf(stderr,
+              "disk-resident gather: invalid table %lld (%lld x %lld)\n",
+              (long long)index, (long long)num_rows, (long long)bytes);
+      return -1;
+    }
+    rows_size += (size_t)num_indices * bytes;
+  }
   if (ensure_disk_gather_staging(state, indices_region + rows_size) != 0) {
     return -1;
   }
@@ -1449,18 +1463,23 @@ int hipdnn_ep_disk_constant_gather_rows(RuntimeState *state,
   }
 
   std::vector<const uint8_t *> rows((size_t)num_indices);
-  for (int64_t k = 0; k < num_indices; ++k) {
-    int64_t row = index_bytes == 8
-                      ? reinterpret_cast<const int64_t *>(host_indices)[k]
-                      : reinterpret_cast<const int32_t *>(host_indices)[k];
-    if (row < 0) {
-      row += num_rows;
+  uint8_t *next = host_rows;
+  for (size_t i = 0; i < count; ++i) {
+    const auto [index, bytes] = tables[i];
+    const DiskConstant &table = state->disk_constants[index];
+    for (int64_t k = 0; k < num_indices; ++k) {
+      int64_t row = index_bytes == 8
+                        ? reinterpret_cast<const int64_t *>(host_indices)[k]
+                        : reinterpret_cast<const int32_t *>(host_indices)[k];
+      if (row < 0)
+        row += num_rows;
+      rows[(size_t)k] = row < 0 || row >= num_rows
+                            ? nullptr
+                            : table.data + (size_t)row * bytes;
     }
-    rows[(size_t)k] = row < 0 || row >= num_rows
-                          ? nullptr
-                          : table.data + (size_t)row * (size_t)row_bytes;
+    gather_rows(rows, (size_t)bytes, next);
+    next += (size_t)num_indices * bytes;
   }
-  gather_rows(rows, (size_t)row_bytes, host_rows);
 
   if (hipMemcpyAsync(dst, host_rows, rows_size, hipMemcpyHostToDevice,
                      state->stream) != hipSuccess ||
