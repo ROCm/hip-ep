@@ -278,6 +278,9 @@ ONNX-to-HIP tail; the others do not. The fusion design is in
 | `hip-rocmlir-fusion-report` | module | Append one JSON line for each kernel and host function to the `report` file. |
 | `convert-hip-to-tosa` | func.func | Lower the outlined kernel bodies from HIP ops to TOSA. An attention (`hip.multi_head_attention`, `hip.rocmlir_attention`) becomes one `tosa.custom` op named `attention` in the domain `hip`, with its settings in `implementation_attrs`, and TOSA ops around it. |
 | `tosa-attention-to-rock` | func.func | Replace the `tosa.custom` attention op of `convert-hip-to-tosa` with the `rock.attention` it describes. Runs in the rocMLIR kernel compile, directly in front of rocMLIR's high-level pipeline; registered only in a build with rocMLIR (`ENABLE_ROCMLIRTRITON`). |
+| `hip-specialize-main-graph-inputs` | module | Give `@main_graph` arguments the static shapes of `input-shapes` (`<name>:<d0>x<d1>x...`, by `onnx.name`) with a `tensor.cast` back to the old type. Runs before any pipeline when `CompilationOptions.input_shapes` is set; see [compilation-options.md](design/compilation-options.md#input-shape-specialization). |
+| `hip-refine-static-reshapes` | func.func | Give a `tensor.reshape` with a constant, nonnegative shape operand its static result type, casting back for its readers. Runs after the rocMLIR head of a specialized compile only. |
+| `hip-report-residual-dynamic` | module | Count the conv / gemm / matmul ops of `@main_graph` left with a dynamic operand, set `hip.residual_dynamic` and print it. Runs before the fusion of a specialized compile only. |
 
 Order matters: `hip-decompose-conv-transpose` must run **before** the fusion,
 because rocMLIR has no transposed-convolution anchor and would otherwise refuse

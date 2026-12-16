@@ -275,6 +275,13 @@ does not run general folding or change the pipeline order.
 
 The changes run within `convert-onnx-to-hip`; they do not add a pass.
 
+The converted `tensor.reshape` keeps the ONNX result type. When a compile
+fixes the input shapes (`input_shapes`, see
+[compilation-options.md](compilation-options.md#input-shape-specialization)),
+the shape operand folds to constants but the result type still says `?`;
+`hip-refine-static-reshapes`, which runs only for such a compile, gives it the
+static type and casts back for its readers.
+
 ### Pass order
 
 [pipeline_pass_menu.md](../pipeline_pass_menu.md) documents pass names and extension anchors. The order source of truth is `lib/Dialect/Hip/Transforms/Pipelines.cpp`; the relevant segment is:
