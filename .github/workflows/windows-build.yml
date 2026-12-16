@@ -140,9 +140,11 @@ jobs:
       pull-requests: write
       actions: read
 
+  # Runs in the merge queue too. The callee's job is continue-on-error, so an
+  # RMT failure is reported as a warning and does not fail the group. A
+  # destroyed group skips it through build_required -> prebuild.
   build_rmt:
     needs: prebuild
-    if: github.event_name != 'merge_group'
     uses: ./.github/workflows/windows-rmt.yml
     with:
       llvm_cache_key: ${{ needs.prebuild.outputs.llvm_cache_key }}
