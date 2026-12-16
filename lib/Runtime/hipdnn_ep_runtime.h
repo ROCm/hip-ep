@@ -6,6 +6,7 @@
 #define HIP_EP_RUNTIME_H
 
 #include "hip/datatype_abi.h"
+#include "hip/qmoe_abi.h"
 #include "hipdnn_ep_errors.h"
 #include <stdbool.h>
 #include <stddef.h>
@@ -380,12 +381,13 @@ void *hipdnn_ep_state_get_qmoe_amd_host_scratch(RuntimeState *state);
 int hipdnn_ep_state_ensure_qmoe_amd_host_scratch(RuntimeState *state,
                                                  size_t needed_size);
 
-// Per-session convolution workspace pool. No wrapper allocates from it today
-// -- MIOpen's Find API owns its own per-problem workspace, and forward Conv
-// runs on hip_conv, which needs none. Lazily grown via
+// Per-session convolution workspace pool. wrap_conv takes the partial-sum
+// workspace for split-K plans of hip_conv from it, through an allocation
+// callback, only for the shapes that use one. Lazily grown via
 // hipdnn_ep_state_ensure_conv_scratch (same policy as qmoe_scratch above:
-// never shrinks, freed in hipdnn_ep_state_cleanup). See
-// runtime_state_internal.h.
+// never shrinks, freed in hipdnn_ep_state_cleanup). Single buffer reused across
+// all convolutions in the session -- safe because the stream is serialised.
+// See runtime_state_internal.h.
 void *hipdnn_ep_state_get_conv_scratch(RuntimeState *state);
 int hipdnn_ep_state_ensure_conv_scratch(RuntimeState *state,
                                         size_t needed_size);
@@ -923,6 +925,30 @@ int wrap_matmul_i32(RuntimeState *state, const void *A, const void *B,
 int wrap_rocmlir(RuntimeState *state, const char *kernel_binary,
                  char *func_name, int64_t block_size, int64_t grid_size,
                  void *kernargs, size_t size);
+
+// Winograd F(2x2, 3x3) conv dispatch (hip.winograd_conv). The conv kernels
+// are compiled ahead of time into custom_kernels_<arch> with the shape as
+// arguments; the compiler picks the instance (configuration). This entry
+// builds the filter store from `weights` once per op state, then launches
+// that instance (hip_winograd_f23_conv_f16). `input` must point into a
+// runtime memory pool: the kernel reads up to 16 bytes before and after it.
+//   N, C, H, W, K : input [N, C, H, W], output [N, K, H, W]
+//   waves, fold_at_end, full_transform: the configuration; full_transform
+//                   1 = the kernel reads the raw filter g, 0 = T = G g
+//   act, alpha    : act != 0 applies max(s, s * alpha) after the bias
+//                   (alpha 0 = ReLU)
+//   residual      : null, or [N, K, H, W] like the output, read only:
+//                   output = post_act(act(conv + bias) * post_scale +
+//                   residual), post_act max(t, t * post_alpha) when
+//                   post_act != 0 (ignored without a residual)
+//   shape_class   : 1 = allow the instance built for the shape's class
+int wrap_winograd_conv(RuntimeState *state, int32_t op_state_slot,
+                       const void *input, const void *weights, const void *bias,
+                       const void *residual, void *output, int64_t N, int64_t C,
+                       int64_t H, int64_t W, int64_t K, int64_t waves,
+                       int64_t fold_at_end, int64_t full_transform, int64_t act,
+                       double alpha, double post_scale, int64_t post_act,
+                       double post_alpha, int64_t shape_class);
 
 // Fills `count` elements of `element_bytes` (1, 2 or 4) at `buffer` with the
 // low bits of `pattern`, on the state's stream. The generated IR calls it
@@ -2021,17 +2047,25 @@ int wrap_dequantize_linear(
 
 // QMoE operation wrapper (quantized Mixture-of-Experts)
 // Routes tokens to top-k experts, performs quantized MLP per expert,
-// applies activation (SwiGLU, or relu2 with swiglu_fusion=0), and combines
-// results.
+// applies activation (SwiGLU/GeGLU, or relu2 with swiglu_fusion=0), and
+// combines results.
 // Optional pointer args: pass nullptr if the corresponding input is absent.
-#define HIPDNN_EP_QMOE_ACTIVATION_RELU2 5
 // routing_type: SOFTMAX routes by softmax(router_probs) (or router_weights);
 // SIGMOID_BIAS reads fp32 logits in router_probs, selects the top-k of
 // sigmoid + correction_bias, and weights by the selected sigmoid scores,
 // divided by their sum plus routing_norm_eps when normalize_routing_weights,
 // times routed_scaling_factor.
-#define HIPDNN_EP_QMOE_ROUTING_SOFTMAX 0
-#define HIPDNN_EP_QMOE_ROUTING_SIGMOID_BIAS 1
+
+// Expert offload for one wrap_qmoe call: the fc1/fc2 weights, scales, and bias
+// are disk-resident constant indices (-1 for an absent bias), and `node` is
+// this call's position among the num_nodes offloaded QMoE calls. When all of
+// their experts fit in device memory, each node uploads its tables once;
+// otherwise experts are served from a bounded slot cache.
+typedef struct {
+  int64_t constants[6]; // fc1 weights, scales, bias, fc2 weights, scales, bias
+  int64_t node;
+  int64_t num_nodes;
+} hipdnn_qmoe_offload_t;
 
 int wrap_qmoe(
     RuntimeState *state,
@@ -2054,13 +2088,14 @@ int wrap_qmoe(
     int64_t num_tokens, int64_t hidden_size, int64_t inter_size,
     int64_t num_experts, int64_t k, int64_t expert_weight_bits,
     int64_t block_size, int64_t swiglu_fusion,
-    int64_t activation_type, // 0=relu,1=gelu,2=silu,3=swiglu,4=identity,
-                             // 5=relu2
+    int64_t activation_type, // HIPDNN_EP_QMOE_ACTIVATION_*
     float activation_alpha, float activation_beta, float swiglu_limit,
     int64_t normalize_routing_weights, int64_t elem_size,
     const void *correction_bias, // (nullable) [num_experts] fp32
     int64_t routing_type,        // HIPDNN_EP_QMOE_ROUTING_*
-    float routed_scaling_factor, float routing_norm_eps);
+    float routed_scaling_factor, float routing_norm_eps,
+    // (nullable) when set, the six fc1/fc2 expert pointers are ignored
+    const hipdnn_qmoe_offload_t *offload);
 
 // com.amd QMoE operation wrapper (LatentMoE).
 //
@@ -2078,8 +2113,6 @@ int wrap_qmoe(
 // Weight packing matches MatMulNBits convention: uint8 packed int4,
 // dequantized = (quantized - 8) * scale, always symmetric (no zero_points
 // input for this op).
-#define HIPDNN_EP_QMOE_AMD_ACTIVATION_RELU2 0
-#define HIPDNN_EP_QMOE_AMD_ROUTING_SIGMOID 0
 
 int wrap_qmoe_amd(
     RuntimeState *state,
