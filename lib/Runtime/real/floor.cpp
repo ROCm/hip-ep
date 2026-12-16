@@ -10,23 +10,7 @@
 #include "../op_profile.h"
 #include "hip_custom_kernels.h"
 
-#include <hip/hip_runtime.h>
-
 #include <cstdio>
-
-static bool floor_is_integer(int64_t hipdnn_type) {
-  switch (hipdnn_type) {
-  case HIPDNN_EP_DATATYPE_INT8:
-  case HIPDNN_EP_DATATYPE_UINT8:
-  case HIPDNN_EP_DATATYPE_INT16:
-  case HIPDNN_EP_DATATYPE_UINT16:
-  case HIPDNN_EP_DATATYPE_INT32:
-  case HIPDNN_EP_DATATYPE_INT64:
-    return true;
-  default:
-    return false;
-  }
-}
 
 static int floor_hipdnn_to_hip_dtype(int64_t hipdnn_type) {
   switch (hipdnn_type) {
@@ -59,23 +43,13 @@ int wrap_floor(RuntimeState *state, void *input, void *output,
     return 0;
   }
 
-  if (floor_is_integer(data_type)) {
+  if (hipdnn_ep_datatype_is_integer(data_type)) {
     if (input == output) {
       return 0;
     }
     size_t bytes = static_cast<size_t>(num_elements) *
                    static_cast<size_t>(hipdnn_ep_datatype_size(data_type));
-    hipError_t err = hipMemcpyAsync(output, input, bytes,
-                                    hipMemcpyDeviceToDevice,
-                                    static_cast<hipStream_t>(
-                                        hipdnn_ep_state_get_stream(state)));
-    if (err != hipSuccess) {
-      fprintf(stderr,
-              "error: [REAL] wrap_floor integer copy failed: %s (n=%lld)\n",
-              hipGetErrorString(err), (long long)num_elements);
-      return -1;
-    }
-    return 0;
+    return wrap_hipMemcpyAsync(state, output, input, bytes);
   }
 
   int hip_dtype = floor_hipdnn_to_hip_dtype(data_type);
