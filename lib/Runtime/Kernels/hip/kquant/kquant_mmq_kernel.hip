@@ -578,6 +578,9 @@ extern "C" int hip_kquant_mmq_moe_is_supported(int64_t token_count,
       expert_count <= 0 || rows > std::numeric_limits<int>::max() / 2 ||
       (rows + 15) / 16 + expert_count > 65535)
     return 0;
+  // moeTileTableKernel lists a pair as a non-negative `expert << 16 | tile`.
+  if (expert_count > 32767)
+    return 0;
   // The tile width is chosen for the rows an expert sees on average, as
   // llama.cpp does on RDNA 3; any width runs any row count.
   if (!hip_kquant_mmq_is_supported(
