@@ -27,7 +27,7 @@ func.def public pure inline @hip_matmul_f32_wmma_min_rows(%format: index, %n: in
   func.return %min_rows : index
 }
 
-func.def public pure inline @hip_f16_exact_tile_columns(%format: index, %n: index, %k: index) -> (index) {
+func.def public pure inline @hip_f16_exact_tile_columns(%format: index, %n: index, %k: index, %block_elements: index) -> (index) {
   %zero = index.constant 0 : index
   func.return %zero : index
 }
@@ -37,7 +37,7 @@ func.def public pure inline @hip_f16_rectangle_min_rows(%format: index, %n: inde
   func.return %zero : index
 }
 
-func.def public pure inline @hip_f16_wide_min_rows(%format: index, %n: index, %k: index) -> (index) {
+func.def public pure inline @hip_f16_wide_min_rows(%format: index, %n: index, %k: index, %block_elements: index) -> (index) {
   %zero = index.constant 0 : index
   func.return %zero : index
 }

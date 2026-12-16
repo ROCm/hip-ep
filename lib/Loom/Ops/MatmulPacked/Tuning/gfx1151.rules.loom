@@ -97,16 +97,15 @@ func.def pure inline @hip_gfx1151_gate_in(%n: index, %k: index) -> (i1) {
   func.return %matches : i1
 }
 
-func.decl pure @hip_decoder_qualified_f16_prefill_tiles(%format: index) -> (i1)
+func.decl pure @hip_decoder_staged_codebook(%format: index) -> (i1)
+func.decl pure @hip_decoder_sign_codebook_columns(%format: index) -> (i1)
+func.decl pure @hip_decoder_grouped_scale_codebook(%format: index) -> (i1)
+func.decl pure @hip_decoder_block_caches(%format: index) -> (i1, i1)
 func.decl pure @hip_decoder_qualified_f32_rectangle_ffn(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f32_wide_qkv(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f32_wide_ffn(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f32_block_pair(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f32_block_pair_columns(%format: index) -> (i1)
-func.decl pure @hip_decoder_staged_codebook(%format: index) -> (i1)
-func.decl pure @hip_decoder_sign_codebook_columns(%format: index) -> (i1)
-func.decl pure @hip_decoder_grouped_scale_codebook(%format: index) -> (i1)
-func.decl pure @hip_decoder_block_caches(%format: index) -> (i1, i1)
 func.decl pure @hip_decoder_cached_two_bit_scales(%format: index) -> (i1)
 
 // One F16 row column per wave for every decoder: the paired-row preference
@@ -239,20 +238,45 @@ func.def public pure inline @hip_matmul_f32_row_tiles_over_square32(%format: ind
   func.return %limit : index
 }
 
-func.def pure inline @hip_gfx1151_prefill_measured_format(%format: index) -> (i1) {
-  %supported = func.call pure @hip_decoder_qualified_f16_prefill_tiles(%format) : (index) -> (i1)
-  func.return %supported : i1
+// Decoders that read native blocks: no codebook (staged, sign or grouped
+// scale) and no block header the WMMA cores cache. The FP16 prefill tiles
+// below measured faster for all of them; codebook and cached-header
+// decoders lost at the gate and FFN-down projections.
+func.def pure inline @hip_gfx1151_native_block_decoder(%format: index) -> (i1) {
+  %staged = func.call pure @hip_decoder_staged_codebook(%format) : (index) -> (i1)
+  %signs = func.call pure @hip_decoder_sign_codebook_columns(%format) : (index) -> (i1)
+  %grouped = func.call pure @hip_decoder_grouped_scale_codebook(%format) : (index) -> (i1)
+  %header, %halves = func.call pure @hip_decoder_block_caches(%format) : (index) -> (i1, i1)
+  %codebook_a = scalar.ori %staged, %signs : i1
+  %codebook = scalar.ori %codebook_a, %grouped : i1
+  %cached = scalar.ori %header, %halves : i1
+  %other = scalar.ori %codebook, %cached : i1
+  %yes = scalar.constant true : i1
+  %native = scalar.xori %other, %yes : i1
+  func.return %native : i1
 }
 
 // Preferred width for exactly one 128-row tile. Only one entry owns that M.
-func.def public pure inline @hip_f16_exact_tile_columns(%format: index, %n: index, %k: index) -> (index) {
+// The FP16 prefill tiles measured faster for native decoders with blocks of
+// at most 128 elements. With 256-element native blocks (Q2_K, Q3_K, Q8_K,
+// IQ4_XS, TQ1_0) they lost at the gate projection and, for Q8_K, at the
+// attention output.
+func.def pure inline @hip_gfx1151_prefill_decoder(%format: index, %block_elements: index) -> (i1) {
+  %native = func.call pure @hip_gfx1151_native_block_decoder(%format) : (index) -> (i1)
+  %c128 = index.constant 128 : index
+  %small_blocks = index.cmp ule, %block_elements, %c128 : index
+  %selected = scalar.andi %native, %small_blocks : i1
+  func.return %selected : i1
+}
+
+func.def public pure inline @hip_f16_exact_tile_columns(%format: index, %n: index, %k: index, %block_elements: index) -> (index) {
   %ffn_up = func.call pure @hip_gfx1151_ffn_up(%n, %k) : (index, index) -> (i1)
   %recurrent_in = func.call pure @hip_gfx1151_recurrent_in(%n, %k) : (index, index) -> (i1)
   %attention_out = func.call pure @hip_gfx1151_attention_out(%n, %k) : (index, index) -> (i1)
   %qkv_in = func.call pure @hip_gfx1151_qkv_in(%n, %k) : (index, index) -> (i1)
   %ffn_down = func.call pure @hip_gfx1151_ffn_down(%n, %k) : (index, index) -> (i1)
   %attention_in = func.call pure @hip_gfx1151_attention_in(%n, %k) : (index, index) -> (i1)
-  %qualified = func.call pure @hip_gfx1151_prefill_measured_format(%format) : (index) -> (i1)
+  %qualified = func.call pure @hip_gfx1151_prefill_decoder(%format, %block_elements) : (index, index) -> (i1)
   %short_input = scalar.ori %ffn_up, %recurrent_in : i1
   %use256 = scalar.ori %short_input, %attention_out : i1
   %use128 = scalar.ori %qkv_in, %ffn_down : i1
@@ -272,12 +296,12 @@ func.def public pure inline @hip_f16_rectangle_min_rows(%format: index, %n: inde
   func.return %zero : index
 }
 
-func.def public pure inline @hip_f16_wide_min_rows(%format: index, %n: index, %k: index) -> (index) {
+func.def public pure inline @hip_f16_wide_min_rows(%format: index, %n: index, %k: index, %block_elements: index) -> (index) {
   %gate_in = func.call pure @hip_gfx1151_gate_in(%n, %k) : (index, index) -> (i1)
-  %exact = func.call pure @hip_f16_exact_tile_columns(%format, %n, %k) : (index, index, index) -> (index)
+  %exact = func.call pure @hip_f16_exact_tile_columns(%format, %n, %k, %block_elements) : (index, index, index, index) -> (index)
   %zero = index.constant 0 : index
   %matched = index.cmp ne, %exact, %zero : index
-  %qualified = func.call pure @hip_gfx1151_prefill_measured_format(%format) : (index) -> (i1)
+  %qualified = func.call pure @hip_gfx1151_prefill_decoder(%format, %block_elements) : (index, index) -> (i1)
   %gate = scalar.andi %qualified, %gate_in : i1
   %use = scalar.ori %matched, %gate : i1
   %min = index.constant 512 : index
