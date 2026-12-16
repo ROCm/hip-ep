@@ -244,7 +244,8 @@ inline llvm::Error installPlatformSymbolShims(llvm::orc::LLJIT & /*jit*/) {
 // export-table/process-generator quirks, and the references force their archive
 // objects into the host image (EP DLL / hip-test / hip-inspect).
 #ifdef HIP_EP_BATCH_FUSIONS
-extern "C" int hipdnn_ep_try_gdn_qk(void *, const void *, const void *, void *, void *, int64_t, int64_t);
+extern "C" int hipdnn_ep_try_gdn_qk(void *, const void *, const void *, void *,
+                                    void *, int64_t, int64_t);
 #endif
 extern "C" void *hipdnn_ep_get_current_stream(void);
 extern "C" void hipdnn_ep_set_current_stream(void *stream);

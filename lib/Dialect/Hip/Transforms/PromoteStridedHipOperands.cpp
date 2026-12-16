@@ -71,15 +71,15 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Interfaces/DestinationStyleOpInterface.h"
 
-#include <optional>
-#include "mlir/IR/IRMapping.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
-#include "llvm/ADT/SmallPtrSet.h"
+#include "mlir/IR/IRMapping.h"
 #include "llvm/ADT/DenseMap.h"
-#include "llvm/Support/Process.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/Process.h"
+#include <optional>
 
 #define DEBUG_TYPE "hip-promote-strided-operands"
 
@@ -295,8 +295,8 @@ static void fuseGdnQk(func::FuncOp function) {
   unsigned sequences = 0, slices = 0, scalars = 0, matchesCount = 0;
   for (auto conv : convs) {
     static constexpr llvm::StringLiteral names[] = {
-        "memref.copy", "hip.mul", "hip.reduce_sum", "hip.add",
-        "hip.sqrt", "hip.reciprocal", "hip.mul", "hip.cast"};
+        "memref.copy", "hip.mul",        "hip.reduce_sum", "hip.add",
+        "hip.sqrt",    "hip.reciprocal", "hip.mul",        "hip.cast"};
     SmallVector<Operation *, 16> ops;
     SmallVector<Operation *> frees;
     Operation *cursor = conv->getNextNode();
@@ -310,8 +310,9 @@ static void fuseGdnQk(func::FuncOp function) {
                     arith::ConstantOp>(cursor))
         break;
     }
-    if (ops.size() != 16 ||
-        !llvm::all_of(ops, [](Operation *op) { return op->getNumResults() == 0; }))
+    if (ops.size() != 16 || !llvm::all_of(ops, [](Operation *op) {
+          return op->getNumResults() == 0;
+        }))
       continue;
     ++sequences;
 
@@ -332,27 +333,35 @@ static void fuseGdnQk(func::FuncOp function) {
     Value source = qSlice.getSource();
     auto sourceType = cast<MemRefType>(source.getType());
     if (!sourceType.getLayout().isIdentity() || sourceType.getRank() != 3 ||
-        sourceType.getDimSize(2) != 6144 || !sourceType.getElementType().isF16())
+        sourceType.getDimSize(2) != 6144 ||
+        !sourceType.getElementType().isF16())
       continue;
     ++slices;
 
-    auto operand = [&](unsigned op, unsigned idx) { return ops[op]->getOperand(idx); };
-    auto destination = [&](unsigned op) { return ops[op]->getOperands().back(); };
+    auto operand = [&](unsigned op, unsigned idx) {
+      return ops[op]->getOperand(idx);
+    };
+    auto destination = [&](unsigned op) {
+      return ops[op]->getOperands().back();
+    };
     Value epsilon = operand(3, 2);
     auto epsType = dyn_cast<MemRefType>(epsilon.getType());
-    if (!epsType || epsType.getRank() != 0 || !epsType.getElementType().isF16() ||
+    if (!epsType || epsType.getRank() != 0 ||
+        !epsType.getElementType().isF16() ||
         !epsilon.getDefiningOp<memref::GetGlobalOp>())
       continue;
     ++scalars;
     bool matches = true;
     llvm::SmallPtrSet<Operation *, 16> removed(ops.begin(), ops.end());
-    auto localBuffer = [&](Value value, Operation *allowed = nullptr, bool keepViews = false) {
+    auto localBuffer = [&](Value value, Operation *allowed = nullptr,
+                           bool keepViews = false) {
       return value.getDefiningOp<memref::AllocOp>() &&
              llvm::all_of(value.getUsers(), [&](Operation *user) {
                if (keepViews)
                  if (auto view = dyn_cast<memref::CollapseShapeOp>(user))
-                   return llvm::all_of(view.getResult().getUsers(),
-                                       [&](Operation *op) { return removed.contains(op); });
+                   return llvm::all_of(
+                       view.getResult().getUsers(),
+                       [&](Operation *op) { return removed.contains(op); });
                return removed.contains(user) || user == allowed ||
                       isa<memref::DeallocOp, memref::DimOp>(user);
              });
@@ -362,23 +371,27 @@ static void fuseGdnQk(func::FuncOp function) {
       Value square = destination(off + 1), sum = destination(off + 2);
       Value shifted = destination(off + 3), root = destination(off + 4);
       Value inverse = destination(off + 5), normalized = destination(off + 6);
-      auto flattened = operand(off + 7, 1).getDefiningOp<memref::CollapseShapeOp>();
-      auto axes = ops[off + 2]->getAttrOfType<DenseI64ArrayAttr>("reduced_axes");
+      auto flattened =
+          operand(off + 7, 1).getDefiningOp<memref::CollapseShapeOp>();
+      auto axes =
+          ops[off + 2]->getAttrOfType<DenseI64ArrayAttr>("reduced_axes");
       auto dtype = ops[off + 7]->getAttrOfType<IntegerAttr>("to");
-      matches &= operand(off + 1, 1) == packed && operand(off + 1, 2) == packed &&
-                 operand(off + 2, 1) == square && operand(off + 3, 1) == sum &&
-                 operand(off + 3, 2) == epsilon && operand(off + 4, 1) == shifted &&
-                 operand(off + 5, 1) == root && operand(off + 6, 1) == packed &&
-                 operand(off + 6, 2) == inverse && flattened &&
-                 flattened.getSrc() == normalized && axes &&
-                 axes.asArrayRef() == ArrayRef<int64_t>({3}) && dtype &&
-                 dtype.getInt() == 1 && localBuffer(packed) &&
-                 localBuffer(square, nullptr, square == normalized) &&
-                 localBuffer(sum) && localBuffer(shifted) && localBuffer(root) &&
-                 localBuffer(inverse) && localBuffer(normalized, nullptr, true);
+      matches &=
+          operand(off + 1, 1) == packed && operand(off + 1, 2) == packed &&
+          operand(off + 2, 1) == square && operand(off + 3, 1) == sum &&
+          operand(off + 3, 2) == epsilon && operand(off + 4, 1) == shifted &&
+          operand(off + 5, 1) == root && operand(off + 6, 1) == packed &&
+          operand(off + 6, 2) == inverse && flattened &&
+          flattened.getSrc() == normalized && axes &&
+          axes.asArrayRef() == ArrayRef<int64_t>({3}) && dtype &&
+          dtype.getInt() == 1 && localBuffer(packed) &&
+          localBuffer(square, nullptr, square == normalized) &&
+          localBuffer(sum) && localBuffer(shifted) && localBuffer(root) &&
+          localBuffer(inverse) && localBuffer(normalized, nullptr, true);
       if (flattened)
-        matches &= llvm::all_of(flattened.getResult().getUsers(),
-                                [&](Operation *op) { return removed.contains(op); });
+        matches &=
+            llvm::all_of(flattened.getResult().getUsers(),
+                         [&](Operation *op) { return removed.contains(op); });
     }
     Value q = destination(7), k = destination(15);
     auto shape = [](Value value) {
@@ -405,13 +418,16 @@ static void fuseGdnQk(func::FuncOp function) {
     Type ptr = LLVM::LLVMPointerType::get(b.getContext());
     Type i32 = b.getI32Type(), i64 = b.getI64Type();
     auto lowerPointer = [&](Value value) -> Value {
-      auto index = memref::ExtractAlignedPointerAsIndexOp::create(b, loc, value);
+      auto index =
+          memref::ExtractAlignedPointerAsIndexOp::create(b, loc, value);
       auto offset = arith::IndexCastOp::create(b, loc, i64, index);
-      return LLVM::IntToPtrOp::create(b, loc, ptr, offset.getResult()).getResult();
+      return LLVM::IntToPtrOp::create(b, loc, ptr, offset.getResult())
+          .getResult();
     };
     auto dimension = [&](Value value, int64_t i) -> Value {
       auto dim = memref::DimOp::create(b, loc, value, i);
-      return arith::IndexCastOp::create(b, loc, i64, dim.getResult()).getResult();
+      return arith::IndexCastOp::create(b, loc, i64, dim.getResult())
+          .getResult();
     };
     auto fn = [&](StringRef name, Type result, ArrayRef<Type> args) {
       auto type = LLVM::LLVMFunctionType::get(result, args);
@@ -421,34 +437,44 @@ static void fuseGdnQk(func::FuncOp function) {
       b.setInsertionPointToStart(module.getBody());
       return LLVM::LLVMFuncOp::create(b, loc, name, type);
     };
-    Value ctx = UnrealizedConversionCastOp::create(
-                    b, loc, TypeRange{ptr}, ValueRange{conv.getCtx()})
+    Value ctx = UnrealizedConversionCastOp::create(b, loc, TypeRange{ptr},
+                                                   ValueRange{conv.getCtx()})
                     .getResult(0);
     auto streamFn = fn("hipdnn_ep_state_get_stream", ptr, {ptr});
-    Value stream = LLVM::CallOp::create(b, loc, streamFn, ValueRange{ctx}).getResult();
-    auto launch = fn("hipdnn_ep_try_gdn_qk",
-                     i32, {ptr, ptr, ptr, ptr, ptr, i64, i64});
+    Value stream =
+        LLVM::CallOp::create(b, loc, streamFn, ValueRange{ctx}).getResult();
+    auto launch =
+        fn("hipdnn_ep_try_gdn_qk", i32, {ptr, ptr, ptr, ptr, ptr, i64, i64});
     Value convPtr = lowerPointer(source), epsPtr = lowerPointer(epsilon);
     Value qPtr = lowerPointer(q), kPtr = lowerPointer(k);
     Value batch = dimension(source, 0), length = dimension(source, 1);
     Value empty = arith::ConstantIntOp::create(b, loc, 0, 64).getResult();
     for (Value output : {q, k}) {
-      Value sameBatch = arith::CmpIOp::create(
-          b, loc, arith::CmpIPredicate::eq, batch, dimension(output, 0)).getResult();
-      Value sameLength = arith::CmpIOp::create(
-          b, loc, arith::CmpIPredicate::eq, length, dimension(output, 1)).getResult();
-      Value exact = arith::AndIOp::create(b, loc, sameBatch, sameLength).getResult();
+      Value sameBatch = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq,
+                                              batch, dimension(output, 0))
+                            .getResult();
+      Value sameLength = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq,
+                                               length, dimension(output, 1))
+                             .getResult();
+      Value exact =
+          arith::AndIOp::create(b, loc, sameBatch, sameLength).getResult();
       batch = arith::SelectOp::create(b, loc, exact, batch, empty).getResult();
     }
     Value status = LLVM::CallOp::create(b, loc, launch,
-                      ValueRange{stream, convPtr, epsPtr, qPtr, kPtr, batch, length}).getResult();
+                                        ValueRange{stream, convPtr, epsPtr,
+                                                   qPtr, kPtr, batch, length})
+                       .getResult();
     Value zero = arith::ConstantIntOp::create(b, loc, 0, 32).getResult();
-    Value fallback = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::sle, status, zero).getResult();
+    Value fallback =
+        arith::CmpIOp::create(b, loc, arith::CmpIPredicate::sle, status, zero)
+            .getResult();
     auto branch = scf::IfOp::create(b, loc, fallback, false);
     {
       OpBuilder::InsertionGuard guard(b);
       b.setInsertionPointToStart(&branch.getThenRegion().front());
-      Value failed = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::slt, status, zero).getResult();
+      Value failed =
+          arith::CmpIOp::create(b, loc, arith::CmpIPredicate::slt, status, zero)
+              .getResult();
       auto markError = scf::IfOp::create(b, loc, failed, false);
       b.setInsertionPointToStart(&markError.getThenRegion().front());
       auto signal = fn("hipdnn_ep_state_set_error_flag", i32, {ptr, i32});
@@ -464,10 +490,12 @@ static void fuseGdnQk(func::FuncOp function) {
     }
   }
   if (!convs.empty() &&
-      llvm::sys::Process::GetEnv("HIPDNN_EP_QK_MATCH_AUDIT").value_or("") == "1")
-    llvm::errs() << "[qk-norm] conv=" << convs.size() << " sequence=" << sequences
-                 << " slice=" << slices << " epsilon=" << scalars
-                 << " matched=" << matchesCount << "\n";
+      llvm::sys::Process::GetEnv("HIPDNN_EP_QK_MATCH_AUDIT").value_or("") ==
+          "1")
+    llvm::errs() << "[qk-norm] conv=" << convs.size()
+                 << " sequence=" << sequences << " slice=" << slices
+                 << " epsilon=" << scalars << " matched=" << matchesCount
+                 << "\n";
 }
 #endif
 
@@ -476,7 +504,8 @@ struct PromoteStridedHipOperandsPass
           PromoteStridedHipOperandsPass> {
 
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<memref::MemRefDialect, scf::SCFDialect, LLVM::LLVMDialect>();
+    registry
+        .insert<memref::MemRefDialect, scf::SCFDialect, LLVM::LLVMDialect>();
   }
 
   void runOnOperation() override;
@@ -493,7 +522,6 @@ void PromoteStridedHipOperandsPass::runOnOperation() {
   funcOp.walk(
       [&](DestinationStyleOpInterface dpsOp) { consumers.push_back(dpsOp); });
 
-
   struct SharedPack {
     Value temporary;
     Operation *lastRead;
@@ -501,7 +529,8 @@ void PromoteStridedHipOperandsPass::runOnOperation() {
   llvm::DenseMap<Value, SharedPack> packs;
   const bool reuseGdnPacks =
 #ifdef HIP_EP_BATCH_FUSIONS
-      llvm::sys::Process::GetEnv("HIPDNN_EP_GDN_REUSE_PACK").value_or("") == "1";
+      llvm::sys::Process::GetEnv("HIPDNN_EP_GDN_REUSE_PACK").value_or("") ==
+      "1";
 #else
       false;
 #endif
@@ -533,8 +562,9 @@ void PromoteStridedHipOperandsPass::runOnOperation() {
       if (reuseGdnPacks && canReuseGdnSlice(source, consumer)) {
         auto prior = packs.find(source);
         if (prior == packs.end()) {
-          packs.try_emplace(source, SharedPack{
-              materializeIdentityLayoutCopy(*input, consumer), consumer});
+          packs.try_emplace(source, SharedPack{materializeIdentityLayoutCopy(
+                                                   *input, consumer),
+                                               consumer});
         } else {
           input->set(prior->second.temporary);
           prior->second.lastRead = consumer;
@@ -567,7 +597,6 @@ void PromoteStridedHipOperandsPass::runOnOperation() {
   if (reuseGdnPacks)
     fuseGdnQk(funcOp);
 #endif
-
 }
 
 } // namespace
