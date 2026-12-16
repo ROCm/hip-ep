@@ -19,6 +19,8 @@
 // 2. Cross-attention with explicit K/V from encoder (single output)
 // 3. With KV cache (past_key/past_value -> present_key/present_value)
 // 4. Causal masking (unidirectional = 1)
+// 5. Dynamic FP16 self-attention
+// 6. Dynamic FP32 attention with an additive mask
 // ============================================================================
 
 // RUN: hip-mlir-opt %s --hip-add-context-arg --convert-onnx-to-hip | FileCheck %s
@@ -188,5 +190,30 @@ module {
     // CHECK-SAME: num_heads = 32
 
     return %out : tensor<?x?x4096xf16>
+  }
+
+  // The vision encoder shares a [1,1,S,S] additive mask across all heads.
+  func.func @fp32_attention_bias(
+      %q: tensor<1x?x1024xf32>, %k: tensor<1x?x1024xf32>,
+      %v: tensor<1x?x1024xf32>, %mask: tensor<1x1x?x?xf32>)
+      -> tensor<1x?x1024xf32> {
+    // CHECK-LABEL: func.func @fp32_attention_bias
+    // CHECK-SAME: %[[K:[a-zA-Z0-9_]+]]: tensor<1x?x1024xf32>, %{{[^:]+}}: tensor<1x?x1024xf32>, %[[MASK:[a-zA-Z0-9_]+]]: tensor<1x1x?x?xf32>
+    %none = "onnx.NoValue"() {value} : () -> none
+    %out = "onnx.Custom"(%q, %k, %v, %none, %none, %mask)
+        <{function_name = "MultiHeadAttention"}>
+        {domain_name = "com.microsoft", num_heads = 16 : si64}
+        : (tensor<1x?x1024xf32>, tensor<1x?x1024xf32>, tensor<1x?x1024xf32>,
+           none, none, tensor<1x1x?x?xf32>) -> tensor<1x?x1024xf32>
+
+    // CHECK: %[[SKV:.*]] = tensor.dim %[[K]], %{{.*}} : tensor<1x?x1024xf32>
+    // CHECK: tensor.empty(%[[SKV]]) : tensor<1x16x?x64xf32>
+    // CHECK: hip.gqa(
+    // CHECK-SAME: %[[MASK]] :
+    // CHECK-SAME: tensor<1x1x?x?xf32>) outs
+    // CHECK-SAME: kv_num_heads = 16
+    // CHECK-SAME: no_causal = true
+    // CHECK-SAME: num_heads = 16
+    return %out : tensor<1x?x1024xf32>
   }
 }

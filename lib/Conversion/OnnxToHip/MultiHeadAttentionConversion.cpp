@@ -36,8 +36,10 @@ namespace {
 ///      seqlens_k and the total length taken from the past's and the step's
 ///      shapes, causal when `unidirectional`.
 ///
-///   4. Everything else (8-input pre-surgery decoder self-attn, plain 3-input
-///      MHA, models with bias / mask / attention_bias, etc.) — keep the
+///   4. Bidirectional FP32 attention with separate BSH inputs and an optional
+///      additive attention bias uses the chunked hip.gqa path with H == G.
+///
+///   5. Everything else (including plain FP16 self-attention) — keep the
 ///      existing `hip.multi_head_attention` lowering.  This preserves Llama
 ///      and gpt-oss behaviour and gives the unmodified Whisper self-attn form
 ///      a working (if slower) CPU-fallback path.
@@ -393,8 +395,6 @@ mlir::LogicalResult MultiHeadAttentionToHip::matchAndRewrite(
         /*noCausal=*/true, outputType, presentKType, presentVType);
   }
 
-  // === Default: existing hip.multi_head_attention lowering (unchanged) =====
-
   // === Check Outputs (1-4: output, [present_key, present_value, qk]) ===
 
   size_t numResults = op->getNumResults();
@@ -404,6 +404,69 @@ mlir::LogicalResult MultiHeadAttentionToHip::matchAndRewrite(
 
   auto outputType =
       mlir::cast<mlir::RankedTensorType>(op->getResult(0).getType());
+
+  // The native MHA kernel is FP16-only. GQA with one query head per KV head
+  // implements the same attention in FP32 and tiles long score matrices.
+  auto qType = mlir::dyn_cast<mlir::RankedTensorType>(query.getType());
+  if (numResults == 1 && qType && qType.getRank() == 3 &&
+      qType.getElementType().isF32() && key && value && !bias &&
+      !keyPaddingMask && !pastKey && !pastValue && !pastSequenceLength &&
+      !cacheIndirection && unidirectionalAttr.getInt() == 0) {
+    auto kType = mlir::dyn_cast<mlir::RankedTensorType>(key.getType());
+    const int64_t heads = numHeadsAttr.getInt();
+    const int64_t batch = qType.getDimSize(0);
+    const int64_t hidden = qType.getDimSize(2);
+    if (!kType || kType.getRank() != 3 || kType != value.getType() ||
+        kType.getElementType() != qType.getElementType() ||
+        kType.getDimSize(0) != batch || kType.getDimSize(2) != hidden ||
+        outputType != qType || heads <= 0 || hidden <= 0 || hidden % heads)
+      return rewriter.notifyMatchFailure(op,
+                                         "expected matching FP32 BSH inputs");
+
+    // Only the batch and head axes broadcast in the biased softmax kernel.
+    if (attentionBias) {
+      auto mask =
+          mlir::dyn_cast<mlir::RankedTensorType>(attentionBias.getType());
+      if (!mask || mask.getRank() != 4 || !mask.getElementType().isF32() ||
+          (mask.getDimSize(0) != 1 && mask.getDimSize(0) != batch) ||
+          (mask.getDimSize(1) != 1 && mask.getDimSize(1) != heads) ||
+          mask.getDimSize(2) != qType.getDimSize(1) ||
+          mask.getDimSize(3) != kType.getDimSize(1))
+        return rewriter.notifyMatchFailure(op,
+                                           "expected [B/1,N/1,Sq,Skv] bias");
+    }
+
+    // No past: every key is valid. Size the temporary BNSH buffers from K,
+    // not Q, since the two sequence lengths can differ at run time.
+    auto i32 = rewriter.getI32Type();
+    Value skv = tensor::DimOp::create(rewriter, loc, key, 1);
+    Value length = arith::IndexCastOp::create(rewriter, loc, i32, skv);
+    Value total = tensor::FromElementsOp::create(
+        rewriter, loc, RankedTensorType::get({}, i32), ValueRange{length});
+    Value lengths = tensor::FromElementsOp::create(
+        rewriter, loc, RankedTensorType::get({1}, i32), ValueRange{length});
+    if (batch != 1) {
+      // Broadcast on the device rather than filling device memory on the host.
+      Value b = tensor::DimOp::create(rewriter, loc, query, 0);
+      auto i64 = rewriter.getI64Type();
+      Value size = arith::IndexCastOp::create(rewriter, loc, i64, b);
+      Value shape = tensor::FromElementsOp::create(
+          rewriter, loc, RankedTensorType::get({1}, i64), ValueRange{size});
+      Value init = tensor::EmptyOp::create(
+          rewriter, loc, ArrayRef<int64_t>{batch}, i32,
+          qType.isDynamicDim(0) ? ValueRange{b} : ValueRange{});
+      lengths =
+          hip::ExpandOp::create(rewriter, loc, context, lengths, shape, init)
+              ->getResult(0);
+    }
+    auto present = RankedTensorType::get(
+        {batch, heads, kType.getDimSize(1), hidden / heads},
+        qType.getElementType());
+    return buildHipGqaCall(
+        op, rewriter, context, query, key, value, nullptr, nullptr, lengths,
+        total, heads, scaleAttr.getValue().convertToFloat(),
+        /*noCausal=*/true, outputType, present, present, attentionBias, skv);
+  }
 
   mlir::RankedTensorType presentKeyType = nullptr;
   mlir::RankedTensorType presentValueType = nullptr;
