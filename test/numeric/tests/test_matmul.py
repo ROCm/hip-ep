@@ -319,3 +319,60 @@ class TestMatMul:
         actual, expected = model_runner.run_sample(model, [x], reference="cpu")
         assert actual[0].shape == (batch, group, n)
         compare_outputs(actual, expected, atol=1e-3)
+
+
+def _make_transposed_matmul_model(a_shape, b_shape, transpose_a, transpose_b):
+    """MatMul whose operands are runtime inputs, each optionally behind a
+    last-two-dims Transpose. The transpose is a separate node in the graph."""
+    rank_a, rank_b = len(a_shape), len(b_shape)
+    a_logical = list(a_shape)
+    b_logical = list(b_shape)
+    if transpose_a:
+        a_logical[-2:] = a_logical[-2:][::-1]
+    if transpose_b:
+        b_logical[-2:] = b_logical[-2:][::-1]
+    out_shape = list(a_logical[:-2]) + [a_logical[-2], b_logical[-1]]
+
+    tp = TensorProto.FLOAT16
+    A = helper.make_tensor_value_info("A", tp, a_shape)
+    B = helper.make_tensor_value_info("B", tp, b_shape)
+    Y = helper.make_tensor_value_info("Y", tp, out_shape)
+    nodes, a_in, b_in = [], "A", "B"
+    if transpose_a:
+        perm = list(range(rank_a - 2)) + [rank_a - 1, rank_a - 2]
+        nodes.append(helper.make_node("Transpose", ["A"], ["At"], perm=perm))
+        a_in = "At"
+    if transpose_b:
+        perm = list(range(rank_b - 2)) + [rank_b - 1, rank_b - 2]
+        nodes.append(helper.make_node("Transpose", ["B"], ["Bt"], perm=perm))
+        b_in = "Bt"
+    nodes.append(helper.make_node("MatMul", [a_in, b_in], ["Y"]))
+    return make_model_from_nodes(nodes, [A, B], [Y])
+
+
+class TestMatMulFoldedTranspose:
+    """A Transpose feeding MatMul is folded into the matmul's transA/transB."""
+
+    @pytest.mark.parametrize(
+        "a_shape,b_shape,transpose_a,transpose_b",
+        [
+            ([1, 12, 8, 64], [1, 12, 8, 64], False, True),  # Q @ K^T
+            ([2, 4, 16, 32], [2, 4, 24, 32], False, True),
+            ([2, 4, 32, 16], [2, 4, 32, 24], True, False),
+            ([2, 4, 32, 16], [2, 4, 24, 32], True, True),
+            ([16, 32], [24, 32], False, True),
+            ([32, 16], [32, 24], True, False),
+        ],
+        ids=["qkt", "b_t", "a_t", "ab_t", "rank2_b_t", "rank2_a_t"],
+    )
+    def test_transposed_operands(
+        self, model_runner, a_shape, b_shape, transpose_a, transpose_b
+    ):
+        model = _make_transposed_matmul_model(
+            a_shape, b_shape, transpose_a, transpose_b
+        )
+        rng = np.random.default_rng(7)
+        a = rng.uniform(-1, 1, a_shape).astype(np.float16)
+        b = rng.uniform(-1, 1, b_shape).astype(np.float16)
+        actual, expected = model_runner.run_sample(model, [a, b], reference="cpu")
+        compare_outputs(actual, expected, atol=1e-2)
