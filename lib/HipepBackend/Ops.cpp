@@ -61,6 +61,9 @@ const std::set<std::string> &supportedOps() {
         "CLAMP",
         // Its experts' products.
         "MUL_MAT_ID",
+        // DeepSeek-V4's and Qwen3.8's hyper-connections.
+        "DSV4_HC_PRE",
+        "DSV4_HC_POST",
         // Logits padded by a row (llama.cpp's backend sampling).
         "PAD",
     };
