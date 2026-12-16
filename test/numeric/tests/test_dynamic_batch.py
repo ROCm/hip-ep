@@ -61,7 +61,9 @@ for i, shape in enumerate(shapes):
     got = sess.run(None, feed)
     want = cpu.run(None, feed)
     diffs.append(max(
-        float(np.abs(g - w).max()) if g.shape == w.shape else float("inf")
+        (float(np.abs(g - w).max()) if g.size else 0.0)
+        if g.shape == w.shape
+        else float("inf")
         for g, w in zip(got, want)))
 print("RESULT " + json.dumps(diffs), flush=True)
 """
@@ -365,6 +367,27 @@ def test_two_batch_inputs(request, model_runner):
     assert compiled == [1, 4]
     assert "disagree on the batch (x=1, x2=4)" in log[0], log[0][-2000:]
     assert "batch -1" not in log[0]
+    assert max(diffs) <= 0.05 + 1e-6, diffs
+
+
+@pytest.mark.usefixtures("rocmlir_flow")
+def test_batch_zero_gives_empty_outputs(request, model_runner):
+    """Batch 0 is never specialized or padded and has nothing to compute (the
+    generic kernels reject an empty buffer): a model whose ops keep samples
+    apart and whose output dims are otherwise static returns the empty output
+    ONNX Runtime's CPU EP returns, without compiling a batch for it."""
+    log: list[str] = []
+    diffs, compiled = _run(
+        request,
+        model_runner,
+        _qdq_conv(),
+        [[0, 8, 16, 16], [2, 8, 16, 16], [0, 8, 16, 16]],
+        {"HIPDNN_EP_COMPILE_BATCHES": "1,4"},
+        log=log,
+    )
+    assert compiled == [1, 4]
+    assert "batch 0" not in log[0]
+    assert diffs[0] == diffs[2] == 0.0
     assert max(diffs) <= 0.05 + 1e-6, diffs
 
 
