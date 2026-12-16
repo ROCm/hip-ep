@@ -15,6 +15,10 @@
 #include <string>
 #include <vector>
 
+namespace llvm {
+class raw_ostream;
+}
+
 namespace hipdnn {
 
 // LLVM Backend: MLIR -> LLVM IR, then one of two artifact backends selected
@@ -45,6 +49,7 @@ public:
   // Emits OS-portable LLVM bitcode (triple + data layout stripped). Consumed
   // by LlvmIrJit in the EP DLL.
   bool emitLlvmIr(llvm::Module *module, const std::string &outputPath);
+  void emitLlvmIr(llvm::Module &module, llvm::raw_ostream &out);
 
   // ---- Native backend ------------------------------------------------------
   // Compile LLVM IR to a host object file (.obj on Windows, .o on Linux) using

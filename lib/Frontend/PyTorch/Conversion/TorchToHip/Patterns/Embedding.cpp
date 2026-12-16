@@ -1,0 +1,89 @@
+/*
+ * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+ * Licensed under the MIT License.
+ */
+
+#include "Patterns.h"
+
+#include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Transforms/DialectConversion.h"
+#include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
+#include "llvm/ADT/STLExtras.h"
+
+using namespace mlir;
+namespace Torch = mlir::torch::Torch;
+
+namespace {
+
+class EmbeddingLowering : public OpConversionPattern<Torch::AtenEmbeddingOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(Torch::AtenEmbeddingOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Value weight = adaptor.getWeight();
+    Value indices = adaptor.getIndices();
+    auto weightType = dyn_cast<RankedTensorType>(weight.getType());
+    auto indicesType = dyn_cast<RankedTensorType>(indices.getType());
+    auto resultType =
+        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    if (!weightType || !weightType.hasStaticShape() ||
+        weightType.getRank() != 2 || !weightType.getElementType().isF32() ||
+        weightType.getDimSize(0) == 0 || weightType.getDimSize(1) == 0 ||
+        !indicesType || !indicesType.hasStaticShape() ||
+        !indicesType.getElementType().isSignlessInteger(64) ||
+        llvm::is_contained(indicesType.getShape(), 0) || !resultType ||
+        resultType.getElementType() != weightType.getElementType())
+      return rewriter.notifyMatchFailure(
+          op, "requires a static FP32 weight matrix and static i64 indices");
+
+    SmallVector<int64_t> shape(indicesType.getShape());
+    shape.push_back(weightType.getDimSize(1));
+    if (resultType.getShape() != ArrayRef<int64_t>(shape))
+      return rewriter.notifyMatchFailure(
+          op, "result must append the embedding width to the indices shape");
+
+    int64_t paddingIdx;
+    bool scaleGradByFreq;
+    bool sparse;
+    if (!matchPattern(op.getPaddingIdx(),
+                      Torch::m_TorchConstantInt(&paddingIdx)) ||
+        paddingIdx < -1 || paddingIdx >= weightType.getDimSize(0) ||
+        !matchPattern(op.getScaleGradByFreq(),
+                      Torch::m_TorchConstantBool(&scaleGradByFreq)) ||
+        scaleGradByFreq ||
+        !matchPattern(op.getSparse(), Torch::m_TorchConstantBool(&sparse)) ||
+        sparse)
+      return rewriter.notifyMatchFailure(
+          op, "requires a constant padding index and default gradient options");
+
+    auto function = op->getParentOfType<func::FuncOp>();
+    if (!function || function.getNumArguments() == 0 ||
+        !isa<hip::ContextType>(function.getArgument(0).getType()))
+      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+
+    // Forward embedding reads the padding row like any other row. This
+    // prototype requires IDs within the weight table.
+    Location loc = op.getLoc();
+    Value init = tensor::EmptyOp::create(rewriter, loc, shape,
+                                         resultType.getElementType());
+    auto gather =
+        hip::GatherOp::create(rewriter, loc, function.getArgument(0), weight,
+                              indices, init, rewriter.getI64IntegerAttr(0));
+    rewriter.replaceOp(op, gather->getResults());
+    return success();
+  }
+};
+
+} // namespace
+
+namespace mlir::hip::pytorch {
+
+void populateEmbeddingPatterns(RewritePatternSet &patterns,
+                               const TypeConverter &converter) {
+  patterns.add<EmbeddingLowering>(converter, patterns.getContext());
+}
+
+} // namespace mlir::hip::pytorch

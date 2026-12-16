@@ -1,0 +1,46 @@
+##
+# ** Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# ** Licensed under the MIT License.
+##
+
+add_library(HipTorchToHip STATIC
+  Passes.cpp
+  Patterns/Activations.cpp
+  Patterns/Arithmetic.cpp
+  Patterns/Attention.cpp
+  Patterns/Constants.cpp
+  Patterns/Convolution.cpp
+  Patterns/Copy.cpp
+  Patterns/Elementwise.cpp
+  Patterns/Embedding.cpp
+  Patterns/Indexing.cpp
+  Patterns/LayerNorm.cpp
+  Patterns/Layout.cpp
+  Patterns/Matmul.cpp
+  Patterns/Pooling.cpp
+  Patterns/Reductions.cpp
+  Patterns/Resampling.cpp
+  Patterns/Sort.cpp
+  Patterns/StaticCoordinates.cpp
+  Patterns/StaticScalar.cpp
+  Patterns/Creation.cpp
+  Patterns/StableMath.cpp
+  Patterns/Tensor.cpp
+  SourceDialects.cpp
+  TargetDialects.cpp
+)
+add_dependencies(HipTorchToHip HipDialectIR)
+target_compile_features(HipTorchToHip PRIVATE cxx_std_17)
+target_include_directories(HipTorchToHip PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(HipTorchToHip PRIVATE
+  HipDialectIR
+  MLIRArithDialect
+  MLIRFuncDialect
+  MLIRFuncTransforms
+  MLIRPass
+  MLIRTensorDialect
+  MLIRTransformUtils
+  TorchMLIRTorchDialect
+  TorchMLIRTorchUtils
+)
+set_target_properties(HipTorchToHip PROPERTIES POSITION_INDEPENDENT_CODE ON)

@@ -1525,6 +1525,13 @@ int hipdnn_ep_disk_constant_gather_rows(RuntimeState *state,
   return 0;
 }
 
+HIPDNN_EP_RT_EXPORT void *hipdnn_ep_runtime_exchange_stream(RuntimeState *state,
+                                                            void *stream) {
+  auto previous = state->stream;
+  state->stream = static_cast<hipStream_t>(stream);
+  return static_cast<void *>(previous);
+}
+
 void *hipdnn_ep_state_get_stream(RuntimeState *state) {
   return state ? static_cast<void *>(state->stream) : nullptr;
 }

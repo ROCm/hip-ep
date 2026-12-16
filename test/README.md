@@ -44,6 +44,9 @@ ctest --test-dir ../build/$(basename $PWD) -R "^E2E_" --verbose
 llvm-lit -v ../build/$(basename $PWD)/test/lit/ --filter onnx-to-hip/test_gemm
 ```
 
+PyTorch frontend tests have a separate, opt-in CTest suite. See the
+[PyTorch frontend test guide](pytorch/README.md) for the build flags and commands.
+
 ## Prerequisites
 
 See [docs/quick_start.md](../docs/quick_start.md) for build prerequisites.
