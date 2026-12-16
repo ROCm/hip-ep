@@ -87,6 +87,12 @@ int main(int argc, char **argv) {
       });
       if (llvm::StringRef(argv[2]) == "--lower" && found)
         return 0;
+      std::string text;
+      llvm::raw_string_ostream os(text);
+      module->print(os);
+      if (llvm::StringRef(argv[2]) == "--expect-ir" &&
+          llvm::StringRef(text).contains(argv[3]))
+        return 0;
     } else if (llvm::StringRef(argv[2]) == "--reject-lowering" &&
                messages.str().contains(argv[3])) {
       return 0;

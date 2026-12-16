@@ -322,3 +322,41 @@ set_tests_properties(HipPyTorch.LowerVarianceSplat PROPERTIES LABELS pytorch)
 add_test(NAME HipPyTorch.LowerRemainingArithmetic COMMAND test-pytorch-target-dialects
   "${CMAKE_CURRENT_SOURCE_DIR}/torch-port-arithmetic.mlir" --lower hip.mod)
 set_tests_properties(HipPyTorch.LowerRemainingArithmetic PROPERTIES LABELS pytorch)
+
+add_test(NAME HipPyTorch.LowerSplitDim COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-split-dim.mlir" --lower "tensor.expand_shape")
+add_test(NAME HipPyTorch.LowerSplitDimGroups COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-split-dim.mlir" --expect-ir "[[0], [1, 2], [3]]")
+add_test(NAME HipPyTorch.LowerPixelShuffle COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-pixel-shuffle.mlir" --lower "hip.transpose")
+add_test(NAME HipPyTorch.LowerPixelShuffleRank3 COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-pixel-shuffle.mlir" --expect-ir "perm = [0, 3, 1, 4, 2]")
+add_test(NAME HipPyTorch.LowerPixelShuffleRank4 COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-pixel-shuffle.mlir" --expect-ir "perm = [0, 1, 4, 2, 5, 3]")
+add_test(NAME HipPyTorch.LowerPixelShuffleLeadingDims COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-pixel-shuffle.mlir" --expect-ir "perm = [0, 1, 2, 5, 3, 6, 4]")
+add_test(NAME HipPyTorch.LowerPixelShuffleCollapse COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-pixel-shuffle.mlir" --expect-ir "[[0], [1], [2, 3], [4, 5]]")
+add_test(NAME HipPyTorch.LowerDecomposedPixelShuffle COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-pixel-shuffle-decomposed.mlir" --lower "hip.transpose")
+add_test(NAME HipPyTorch.RejectPixelShuffleChannels COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-pixel-shuffle-invalid.mlir" --reject-lowering "failed to legalize operation 'torch.aten.pixel_shuffle'")
+add_test(NAME HipPyTorch.RejectSplitDimExtent COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-split-dim-invalid.mlir" --reject-lowering "failed to legalize operation 'torch.prims.split_dim'")
+add_test(NAME HipPyTorch.RejectPixelShuffleShape COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-pixel-shuffle-shape-invalid.mlir" --reject-lowering "failed to legalize operation 'torch.aten.pixel_shuffle'")
+add_test(NAME HipPyTorch.RejectSplitDimShape COMMAND test-pytorch-target-dialects
+  "${CMAKE_CURRENT_SOURCE_DIR}/torch-split-dim-shape-invalid.mlir" --reject-lowering "failed to legalize operation 'torch.prims.split_dim'")
+set_tests_properties(HipPyTorch.LowerSplitDim
+  HipPyTorch.LowerSplitDimGroups
+  HipPyTorch.LowerPixelShuffle
+  HipPyTorch.LowerPixelShuffleRank3
+  HipPyTorch.LowerPixelShuffleRank4
+  HipPyTorch.LowerPixelShuffleLeadingDims
+  HipPyTorch.LowerPixelShuffleCollapse
+  HipPyTorch.LowerDecomposedPixelShuffle
+  HipPyTorch.RejectPixelShuffleChannels
+  HipPyTorch.RejectSplitDimExtent
+  HipPyTorch.RejectPixelShuffleShape
+  HipPyTorch.RejectSplitDimShape
+  PROPERTIES LABELS pytorch)
