@@ -524,6 +524,25 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
     return hip_gemv_f32_nk(stream, A, B, output, K, N) == 0 ? 0 : -1;
   }
 
+  // An untransposed fp16 MatMul against one shared weight is the dense
+  // [batch * M, K] @ [K, N]; it runs on the WMMA kernel where that has a
+  // measured point (-1 means it has none).
+  if (elem_size == 2 && !transA && !transB &&
+      (batch_count == 1 || b_batch_stride == 0) &&
+      hipdnn_ep_gemm_kn_wmma_enabled()) {
+    const int rc = hip_gemm_kn_wmma_f16(stream, A, B, nullptr, output,
+                                        batch_count * M, N, K);
+    if (rc > 0) {
+      fprintf(stderr, "error: wrap_hipblasLtMatmul: WMMA launch failed: %s\n",
+              hipGetErrorString(static_cast<hipError_t>(rc)));
+      return -1;
+    }
+    if (rc == 0) {
+      OP_ROCTX_MARK("hip_ep.op.matmul.run.wmma");
+      return 0;
+    }
+  }
+
   const char *type_name = (elem_size == 2) ? "f16" : "f32";
   RUNTIME_DEBUG_LOG("[REAL] wrap_hipblasLtMatmul: M=%lld, N=%lld, K=%lld, "
                     "batch=%lld, b_batch_stride=%lld, transA=%lld, "

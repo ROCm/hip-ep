@@ -7,6 +7,7 @@
 #include "../op_profile.h"
 #include "../op_state.h"
 #include "error_check_macros.h"
+#include "hip_custom_kernels.h"
 #include "runtime_types.h"
 
 #include <hipblaslt/hipblaslt-ext.hpp>
@@ -768,6 +769,22 @@ int wrap_gemm(RuntimeState *state, int op_state_slot, const void *A,
   if (!handle || !stream) {
     fprintf(stderr, "error: wrap_gemm: null handle or stream\n");
     return -1;
+  }
+
+  // An untransposed f16 Gemm with no C or a column bias runs on the WMMA
+  // kernel where it has a measured point; -1 means it has none.
+  const bool column_bias = C && beta == 1.0f && cDim0 == 1 && cDim1 == N;
+  if (typeCode == kTypeFloat16 && !transA && !transB && alpha == 1.0f &&
+      (!C || beta == 0.0f || column_bias) && hipdnn_ep_gemm_kn_wmma_enabled()) {
+    const int rc = hip_gemm_kn_wmma_f16(stream, A, B, column_bias ? C : nullptr,
+                                        output, M, N, K);
+    if (rc > 0) {
+      fprintf(stderr, "error: wrap_gemm: WMMA launch failed: %s\n",
+              hipGetErrorString(static_cast<hipError_t>(rc)));
+      return -1;
+    }
+    if (rc == 0)
+      return 0;
   }
 
   GemmState *gs = GemmState::get_op_state(state, op_state_slot);

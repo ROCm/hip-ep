@@ -57,7 +57,7 @@ existing `--convert-hip-to-llvm` pipeline.
 
 | ONNX | HIP | Backend |
 |---|---|---|
-| `MatMul`, `Gemm` | `hip.hipblaslt.matmul` | hipBLASLt |
+| `MatMul`, `Gemm` | `hip.hipblaslt.matmul` | hipBLASLt; on gfx1151 the f16 problems in `gemm_kn_wmma_kernel.hip`'s measured table run its WMMA kernel (`HIPDNN_EP_GEMM_KN_WMMA=0` keeps hipBLASLt) |
 | `NhwcConv` (`com.microsoft`) | transpose + `hip.conv` | rank-4 NHWC; static weights `[M, kH, kW, C/group]` are permuted at compile time |
 | `Einsum` | transpose / reshape / strided slice + `hip.reduce_sum` + `hip.matmul` or `hip.mul` | static shapes; any operand count, implicit outputs, ellipsis, repeated letters; hipBLASLt |
 

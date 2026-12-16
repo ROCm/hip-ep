@@ -158,6 +158,16 @@ inline bool hipdnn_ep_matmul_fold_batch_rows_enabled() {
   return enabled;
 }
 
+// Run the f16 Gemm / MatMul problems that hip_gemm_kn_wmma_f16 has measured
+// points for on its WMMA kernel instead of hipBLASLt (see wrap_gemm and
+// wrap_hipblasLtMatmul). Default on; HIPDNN_EP_GEMM_KN_WMMA=0 keeps hipBLASLt,
+// which is the A/B control.
+inline bool hipdnn_ep_gemm_kn_wmma_enabled() {
+  static const bool enabled =
+      hipdnn_ep::env_enabled_default_on("HIPDNN_EP_GEMM_KN_WMMA");
+  return enabled;
+}
+
 // Largest ratio between a Gemm's M and the M an algo was benchmarked at for
 // which wrap_gemm takes that algo over instead of benchmarking again (same N,
 // K, transposes, type and bias epilogue; see reuseFamilyAlgo in gemm.cpp).

@@ -5111,6 +5111,17 @@ HIP_KERNEL_API int hip_gemv_f32_nk(void* stream, const void* a, const void* B,
 HIP_KERNEL_API int hip_gemm_wmma_fp16(void* stream, const void* A, const void* B,
                        void* C, int M, int K, int N);
 
+/* hip_gemm_kn_wmma_f16: C[M, N] = A[M, K] @ B[K, N] (+ bias[N] when bias is
+ * not null), contiguous row-major f16 with f32 accumulation, for the
+ * (M, N, K) points where it is measured faster than hipBLASLt on the device.
+ * A, B and C must be 16-byte aligned. Returns -1 without launching for every
+ * other problem or device, so the caller can run hipBLASLt instead. After
+ * launch, returns 0 or the positive hipError_t of the launch. */
+HIP_KERNEL_API int hip_gemm_kn_wmma_f16(void *stream, const void *A,
+                                        const void *B, const void *bias,
+                                        void *C, int64_t M, int64_t N,
+                                        int64_t K);
+
 /* ==================================================================
  * KV-Pareto KV-cache codecs (hip/kv_pareto/). Experimental: compiled by
  * default (HIP_EP_ENABLE_KV_PARETO=ON), inference opt-in through
