@@ -7,6 +7,10 @@
 // RUN: hip-mlir-opt %t/top-k.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=TOP-K
 // RUN: hip-mlir-opt %t/top-k-whole.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=TOP-K-WHOLE
 // RUN: hip-mlir-opt %t/top-k-sort.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=TOP-K-SORT
+// RUN: hip-mlir-opt %t/top-k-whole-varying.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=TOP-K-WHOLE-VARYING
+// RUN: hip-mlir-opt %t/top-k-sort-varying.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=TOP-K-SORT-VARYING
+// RUN: not hip-mlir-opt %t/top-k-short.mlir --hip-add-context-arg --convert-ggml-to-hip 2>&1 | FileCheck %s --check-prefix=TOP-K-SHORT
+// RUN: not hip-mlir-opt %t/top-k-varying-k.mlir --hip-add-context-arg --convert-ggml-to-hip 2>&1 | FileCheck %s --check-prefix=TOP-K-VARYING-K
 // RUN: hip-mlir-opt %t/sub.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=SUB
 // RUN: hip-mlir-opt %t/gate.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=GATE
 // RUN: not hip-mlir-opt %t/partial-repeat.mlir --hip-add-context-arg --convert-ggml-to-hip 2>&1 | FileCheck %s --check-prefix=PARTIAL-REPEAT
@@ -125,15 +129,15 @@ func.func @top_k_whole(%input: tensor<1x1x4x8xf32>) -> tensor<1x1x4x8xi32> {
   return %top : tensor<1x1x4x8xi32>
 }
 
-// More than hip.top_k selects in one pass, from a row too short for two: the
-// row sorted whole, its first k indices gathered.
+// More than hip.top_k selects in one pass, from a row of more than 256 too
+// short for two: the row sorted whole, its first k indices gathered.
 
 // TOP-K-SORT-LABEL: func.func @top_k_sort(
 // TOP-K-SORT: %[[SORTED:.*]]:2 = hip.top_k
-// TOP-K-SORT-SAME: tensor<1x1x4x48xf32>, tensor<1x1x4x48xi64>
+// TOP-K-SORT-SAME: tensor<1x1x4x300xf32>, tensor<1x1x4x300xi64>
 // TOP-K-SORT: %[[COLUMNS:.*]] = hip.range
 // TOP-K-SORT-SAME: : tensor<40xi64>
-// TOP-K-SORT: %[[FIRST:.*]] = hip.gather(%{{.*}}) ins(%[[SORTED]]#1, %[[COLUMNS]] : tensor<1x1x4x48xi64>, tensor<40xi64>)
+// TOP-K-SORT: %[[FIRST:.*]] = hip.gather(%{{.*}}) ins(%[[SORTED]]#1, %[[COLUMNS]] : tensor<1x1x4x300xi64>, tensor<40xi64>)
 // TOP-K-SORT-SAME: {axis = 3 : i64}
 // TOP-K-SORT-NOT: tensor.extract_slice
 // TOP-K-SORT: hip.cast
@@ -141,11 +145,93 @@ func.func @top_k_whole(%input: tensor<1x1x4x8xf32>) -> tensor<1x1x4x8xi32> {
 // TOP-K-SORT-NOT: ggml.
 
 //--- top-k-sort.mlir
-func.func @top_k_sort(%input: tensor<1x1x4x48xf32>) -> tensor<1x1x4x40xi32> {
+func.func @top_k_sort(%input: tensor<1x1x4x300xf32>) -> tensor<1x1x4x40xi32> {
+  %top = "ggml.top_k"(%input) {
+    ggml.contiguous = true, ggml.nb = [4, 160, 640, 640], ggml.ne = [40, 4, 1, 1]
+  } : (tensor<1x1x4x300xf32>) -> tensor<1x1x4x40xi32>
+  return %top : tensor<1x1x4x40xi32>
+}
+
+// A top-k as long as its varying row (llama.cpp's min(blocks, budget) while
+// the blocks are fewer): the row's indices, as many as the row holds.
+
+// TOP-K-WHOLE-VARYING-LABEL: func.func @top_k_whole_varying(
+// TOP-K-WHOLE-VARYING-NOT: hip.top_k
+// TOP-K-WHOLE-VARYING: %[[LENGTH:.*]] = tensor.dim
+// TOP-K-WHOLE-VARYING: %[[INIT:.*]] = tensor.empty(%[[LENGTH]]) : tensor<?xi64>
+// TOP-K-WHOLE-VARYING: hip.range
+// TOP-K-WHOLE-VARYING-SAME: outs(%[[INIT]] : tensor<?xi64>)
+// TOP-K-WHOLE-VARYING: hip.expand
+// TOP-K-WHOLE-VARYING-SAME: tensor<1x1x2x?xi32>
+// TOP-K-WHOLE-VARYING-NOT: ggml.
+
+//--- top-k-whole-varying.mlir
+#blocks = #ggml.layout<ne = [1*blocks, 2, 1, 1], nb = [4, 4*blocks, 8*blocks, 8*blocks], offset = 0>
+
+module attributes {ggml.symbols = [{inputs = [{dimension = 0 : i64, input = "scores", scale = 1 : i64}], maximum = 4096 : i64, minimum = 1 : i64, name = "blocks", type = "index"}]} {
+func.func @top_k_whole_varying(%scores: tensor<1x1x2x?xf32, #blocks> {ggml.source_name = "scores"})
+    -> tensor<1x1x2x?xi32, #blocks> {
+  %picks = "ggml.top_k"(%scores)
+      : (tensor<1x1x2x?xf32, #blocks>) -> tensor<1x1x2x?xi32, #blocks>
+  return %picks : tensor<1x1x2x?xi32, #blocks>
+}
+}
+
+// A budget of more than 256 from a varying row (the blocks more than the
+// budget): the row, longer than the budget, sorted whole on the device.
+
+// TOP-K-SORT-VARYING-LABEL: func.func @top_k_sort_varying(
+// TOP-K-SORT-VARYING: %[[SORTED:.*]]:2 = hip.top_k
+// TOP-K-SORT-VARYING-SAME: tensor<1x1x2x?xf32>, tensor<1x1x2x?xi64>
+// TOP-K-SORT-VARYING: %[[COLUMNS:.*]] = hip.range
+// TOP-K-SORT-VARYING-SAME: : tensor<512xi64>
+// TOP-K-SORT-VARYING: hip.gather(%{{.*}}) ins(%[[SORTED]]#1, %[[COLUMNS]] : tensor<1x1x2x?xi64>, tensor<512xi64>)
+// TOP-K-SORT-VARYING: hip.cast
+// TOP-K-SORT-VARYING-SAME: tensor<1x1x2x512xi32>
+// TOP-K-SORT-VARYING-NOT: ggml.
+
+//--- top-k-sort-varying.mlir
+#blocks = #ggml.layout<ne = [1*blocks, 2, 1, 1], nb = [4, 4*blocks, 8*blocks, 8*blocks], offset = 0>
+#budget = #ggml.layout<ne = [512, 2, 1, 1], nb = [4, 2048, 4096, 4096], offset = 0>
+
+module attributes {ggml.symbols = [{inputs = [{dimension = 0 : i64, input = "scores", scale = 1 : i64}], maximum = 4096 : i64, minimum = 513 : i64, name = "blocks", type = "index"}]} {
+func.func @top_k_sort_varying(%scores: tensor<1x1x2x?xf32, #blocks> {ggml.source_name = "scores"})
+    -> tensor<1x1x2x512xi32, #budget> {
+  %picks = "ggml.top_k"(%scores)
+      : (tensor<1x1x2x?xf32, #blocks>) -> tensor<1x1x2x512xi32, #budget>
+  return %picks : tensor<1x1x2x512xi32, #budget>
+}
+}
+
+// From a row of at most 256, more than 32 would take hip.top_k's one thread
+// per row: left to ggml-hip.
+
+// TOP-K-SHORT: HIP top-k selects more than 32 per row only from rows of more than 256
+
+//--- top-k-short.mlir
+func.func @top_k_short(%input: tensor<1x1x4x48xf32>) -> tensor<1x1x4x40xi32> {
   %top = "ggml.top_k"(%input) {
     ggml.contiguous = true, ggml.nb = [4, 160, 640, 640], ggml.ne = [40, 4, 1, 1]
   } : (tensor<1x1x4x48xf32>) -> tensor<1x1x4x40xi32>
   return %top : tensor<1x1x4x40xi32>
+}
+
+// A varying k is the row's length; one whose extent is not the row's is left
+// to ggml-hip rather than selected as a constant.
+
+// TOP-K-VARYING-K: HIP top-k takes a varying k only as the row's length
+
+//--- top-k-varying-k.mlir
+#rows = #ggml.layout<ne = [2*blocks, 2, 1, 1], nb = [4, 8*blocks, 16*blocks, 16*blocks], offset = 0>
+#half = #ggml.layout<ne = [1*blocks, 2, 1, 1], nb = [4, 4*blocks, 8*blocks, 8*blocks], offset = 0>
+
+module attributes {ggml.symbols = [{inputs = [{dimension = 0 : i64, input = "scores", scale = 2 : i64}], maximum = 4096 : i64, minimum = 1 : i64, name = "blocks", type = "index"}]} {
+func.func @top_k_varying_k(%scores: tensor<1x1x2x?xf32, #rows> {ggml.source_name = "scores"})
+    -> tensor<1x1x2x?xi32, #half> {
+  %picks = "ggml.top_k"(%scores)
+      : (tensor<1x1x2x?xf32, #rows>) -> tensor<1x1x2x?xi32, #half>
+  return %picks : tensor<1x1x2x?xi32, #half>
+}
 }
 
 // SUB-LABEL: func.func @sub(

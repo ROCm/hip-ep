@@ -386,9 +386,10 @@ struct ArgsortToHip final : OpRewritePattern<ggml::ArgsortOp> {
 struct TopKToHip final : OpRewritePattern<ggml::TopKOp> {
   using OpRewritePattern::OpRewritePattern;
 
-  /// More than hip.top_k's one-pass selection from a row too short for its
-  /// two passes (a sparse attention's picks among its blocks): each row
-  /// sorted whole, its first k kept.
+  /// More than hip.top_k's one-pass selection from a row of more than 256 too
+  /// short for its two passes (a sparse attention's picks among its blocks):
+  /// each row sorted whole, which hip.top_k does on the device for such a
+  /// row, its first k kept.
   static LogicalResult lowerBySort(ggml::TopKOp op, PatternRewriter &rewriter,
                                    int64_t axis, int64_t k) {
     FailureOr<Value> context = getHipContext(op, rewriter);
@@ -461,9 +462,10 @@ struct TopKToHip final : OpRewritePattern<ggml::TopKOp> {
     const int64_t axis = inputType.getRank() - 1;
     const int64_t k = resultType.getDimSize(axis);
     // hip.top_k selects up to 32 per row in one pass over a row of any
-    // length, and up to 256 in two from a row of more than two 4096-element
-    // chunks whose candidates fit one block; any other selection takes one
-    // thread per row, far slower than what it would replace.
+    // length, up to 256 in two from a row of more than two 4096-element
+    // chunks whose candidates fit one block, and sorts a whole row of more
+    // than 256; any other selection takes one thread per row, far slower than
+    // what it would replace.
     const int64_t count = inputType.getDimSize(axis);
     // Every element of a row is its top k when k is the row's length, in any
     // order (GGML's top-k is unordered): each row's indices in order.
@@ -511,10 +513,21 @@ struct TopKToHip final : OpRewritePattern<ggml::TopKOp> {
                   ->getResult(0));
       return success();
     }
+    // The verifier takes a varying k as the row's length; one the extents do
+    // not show to be is no constant to select.
+    if (ShapedType::isDynamic(k))
+      return op.emitOpError(
+          "HIP top-k takes a varying k only as the row's length");
     const bool twoPass = !ShapedType::isDynamic(count) && count > 2 * 4096 &&
                          k <= 256 && (count + 4095) / 4096 * k <= 256 * 32;
-    if (k > 32 && !twoPass)
+    if (k > 32 && !twoPass) {
+      // A row holds at least k, so a k of more than 256 is a row long enough
+      // to be sorted whole on the device.
+      if (k <= 256 && (ShapedType::isDynamic(count) || count <= 256))
+        return op.emitOpError("HIP top-k selects more than 32 per row only "
+                              "from rows of more than 256");
       return lowerBySort(op, rewriter, axis, k);
+    }
     FailureOr<Value> context = getHipContext(op, rewriter);
     if (failed(context))
       return failure();
