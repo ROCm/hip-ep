@@ -7635,6 +7635,55 @@ def Hip_QLpNormalizationOp : Hip_DpsOp_AutoReifyInfer<"qlpnormalization"> {
   }];
 }
 
+def Hip_ReduceProductOp : Hip_DpsOp_AutoReifyInfer<"reduce_product"> {
+  let summary = "Sum or mean of an elementwise product along axes";
+  let description = [{
+    The reduction of `lhs * rhs` along `reduced_axes`:
+
+      output = sum (mean = 0) or mean (mean = 1) over reduced_axes of
+               broadcast(lhs) * broadcast(rhs)
+
+    It stands for a `hip.mul` read only by a `hip.reduce_sum` or
+    `hip.reduce_mean` (`hip-fuse-reduce-of-product`): one kernel reads the two
+    operands and writes the reduced tensor, and the product tensor is never
+    written. `lhs` and `rhs` may be one value (a sum of squares).
+
+    The operands have static shapes, broadcast against each other under the
+    NumPy rules, and have one element type, f16 or f32; the products are
+    accumulated in fp32. `reduced_axes` are axes of the broadcast shape,
+    ascending and adjacent (one run). Along that run each operand has either
+    the extents of the broadcast shape or extent 1 throughout. With
+    `keepdims = 1` the output keeps the reduced axes with extent 1, otherwise
+    it drops them.
+
+    Example (a blend of two planes with per-pixel weights):
+    ```mlir
+    hip.reduce_product(%ctx) ins(%planes, %weights : tensor<1x2x32x32x32xf32>,
+                                 tensor<1x2x1x32x32xf32>)
+                             outs(%init : tensor<1x32x32x32xf32>)
+                             {reduced_axes = array<i64: 1>, keepdims = 0 : i64,
+                              mean = 0 : i64}
+    ```
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$lhs,
+    Hip_TensorOrMemRef:$rhs,
+    Hip_TensorOrMemRef:$output,
+    DenseI64ArrayAttr:$reduced_axes,
+    DefaultValuedAttr<I64Attr, "1">:$keepdims,
+    DefaultValuedAttr<I64Attr, "0">:$mean
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $lhs `,` $rhs `:` type($lhs) `,` type($rhs) `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
 def Hip_QSigmoidOp : Hip_DpsOp_AutoReifyInfer<"qsigmoid"> {
   let summary = "Quantized Sigmoid with integrated QDQ";
   let description = [{

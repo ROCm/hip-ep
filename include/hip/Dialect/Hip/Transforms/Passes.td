@@ -521,6 +521,33 @@ def FoldSliceStackTransposePass
   }];
 }
 
+def FuseReduceOfProductPass
+    : Pass<"hip-fuse-reduce-of-product", "mlir::func::FuncOp"> {
+  let summary = "Reduce an elementwise product without writing the product tensor";
+  let description = [{
+    A hip.mul whose only reader is a hip.reduce_sum or hip.reduce_mean becomes
+    one hip.reduce_product: its kernel reads the two operands and writes the
+    reduced tensor, so the product tensor is neither written nor read back. A
+    square (hip.mul(x, x), which a ReduceSumSquare and a constant Pow(x, 2)
+    convert to) is the same with one value twice.
+
+    The operands, the product and the result need static shapes and one
+    element type, f16 or f32. The reduced axes must be constant and one run of
+    adjacent axes, and along that run each operand must have the product's
+    extents or be broadcast along all of it. A product with another reader
+    stays. The fused kernel accumulates the products in fp32, so an f16 result
+    can differ in the last place from the two ops, which round the product to
+    f16 first.
+
+    It runs in the shared ONNX->HIP head behind hip-fold-layer-norm, so the
+    squares of a primitive LayerNorm fold into the norm first.
+  }];
+  let dependentDialects = [
+    "mlir::hip::HipDialect",
+    "mlir::tensor::TensorDialect"
+  ];
+}
+
 def FoldLayerNormPass
     : Pass<"hip-fold-layer-norm", "mlir::func::FuncOp"> {
   let summary = "Fold primitive single-axis LayerNorm chains and residual adds into one norm op";

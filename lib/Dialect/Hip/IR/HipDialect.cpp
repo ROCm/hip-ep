@@ -15,6 +15,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Dialect/Traits.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/DialectImplementation.h"
 #include "mlir/IR/Matchers.h"
@@ -932,6 +933,79 @@ void ConvTransposeOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {
   emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+//===----------------------------------------------------------------------===//
+// ReduceProductOp: ins(lhs, rhs), outs(output)
+// Sum or mean of lhs * rhs along one run of axes
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange ReduceProductOp::getDpsInitsMutable() {
+  return getOutputMutable();
+}
+
+void ReduceProductOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult ReduceProductOp::verify() {
+  if (failed(verifyDpsComputeOp(*this, {getLhs(), getRhs(), getOutput()},
+                                /*numInits=*/1)))
+    return failure();
+  auto lhsType = cast<ShapedType>(getLhs().getType());
+  auto rhsType = cast<ShapedType>(getRhs().getType());
+  auto outputType = cast<ShapedType>(getOutput().getType());
+  Type elementType = lhsType.getElementType();
+  if ((!elementType.isF16() && !elementType.isF32()) ||
+      rhsType.getElementType() != elementType ||
+      outputType.getElementType() != elementType)
+    return emitOpError("expected lhs, rhs and output of one element type, "
+                       "f16 or f32");
+  if (!lhsType.hasStaticShape() || !rhsType.hasStaticShape() ||
+      !outputType.hasStaticShape())
+    return emitOpError("expected static shapes");
+  if (getMean() != 0 && getMean() != 1)
+    return emitOpError("mean must be 0 (sum) or 1 (mean)");
+
+  SmallVector<int64_t> shape;
+  if (!OpTrait::util::getBroadcastedShape(lhsType.getShape(),
+                                          rhsType.getShape(), shape))
+    return emitOpError("lhs and rhs do not broadcast");
+  int64_t rank = static_cast<int64_t>(shape.size());
+  ArrayRef<int64_t> axes = getReducedAxes();
+  if (axes.empty())
+    return emitOpError("reduced_axes must not be empty");
+  for (auto [index, axis] : llvm::enumerate(axes))
+    if (axis < 0 || axis >= rank ||
+        axis != axes.front() + static_cast<int64_t>(index))
+      return emitOpError("reduced_axes must be ascending, adjacent axes of "
+                         "the broadcast shape");
+  // Along the reduced run an operand is either the broadcast shape or 1s.
+  for (ShapedType type : {lhsType, rhsType}) {
+    int64_t lead = rank - type.getRank();
+    bool full = true, unit = true;
+    for (int64_t axis : axes) {
+      int64_t extent = axis < lead ? 1 : type.getDimSize(axis - lead);
+      full &= extent == shape[axis];
+      unit &= extent == 1;
+    }
+    if (!full && !unit)
+      return emitOpError("along reduced_axes an operand has the broadcast "
+                         "extents or extent 1 throughout");
+  }
+  SmallVector<int64_t> expected;
+  for (int64_t axis = 0; axis < rank; ++axis) {
+    if (!llvm::is_contained(axes, axis))
+      expected.push_back(shape[axis]);
+    else if (getKeepdims() != 0)
+      expected.push_back(1);
+  }
+  if (outputType.getShape() != ArrayRef<int64_t>(expected))
+    return emitOpError("output shape does not match the reduced broadcast "
+                       "shape");
+  return success();
 }
 
 //===----------------------------------------------------------------------===//

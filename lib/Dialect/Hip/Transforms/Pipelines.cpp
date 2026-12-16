@@ -475,6 +475,9 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm) {
   // Fold primitive LayerNorm chains here too: in the tail, the rocMLIR flow
   // has already outlined their elementwise ops into kernels.
   pm.addNestedPass<func::FuncOp>(createFoldLayerNormPass());
+  // What is left of a product read only by a sum or a mean becomes one
+  // kernel. Behind the layer norm fold, which takes its squares first.
+  pm.addNestedPass<func::FuncOp>(createFuseReduceOfProductPass());
   // Read a slice of an assembled tensor (a Slice or Split of a Concat operand)
   // from the part it reads, before either flow fuses around the concatenation.
   pm.addNestedPass<func::FuncOp>(createFoldExtractSlicesPass());
