@@ -41,6 +41,8 @@ constexpr int64_t kMaxPoolSlots = 1024;
 constexpr size_t kAlign = 256;
 constexpr int64_t kReserveBytes = 1024ll << 20;
 constexpr size_t kUploadChunk = 64u << 20;
+constexpr int kRingChunks = 4;
+constexpr size_t kRingChunkBytes = 8u << 20;
 
 size_t alignUp(size_t v) { return (v + kAlign - 1) & ~(kAlign - 1); }
 
@@ -271,7 +273,40 @@ struct Cache {
   size_t staging_cap = 0;
   std::vector<std::pair<int32_t, int32_t>> misses; // (slot, expert)
   std::vector<std::pair<const char *, std::FILE *>> files;
+
+  // Slot uploads go through a ring of pinned chunks on copy_stream, so the
+  // read of one chunk overlaps the upload of the previous one. A chunk's event
+  // marks when its last upload has read it.
+  struct RingChunk {
+    uint8_t *buf = nullptr;
+    hipEvent_t uploaded = nullptr;
+    bool pending = false;
+  };
+  hipStream_t copy_stream = nullptr;
+  std::array<RingChunk, kRingChunks> ring;
+  size_t ring_bytes = 0;
+  int ring_next = 0;
 };
+
+void destroyRing(Cache *c) {
+  if (c->copy_stream) {
+    (void)hipStreamSynchronize(c->copy_stream);
+  }
+  for (Cache::RingChunk &chunk : c->ring) {
+    if (chunk.uploaded) {
+      (void)hipEventDestroy(chunk.uploaded);
+    }
+    if (chunk.buf) {
+      (void)hipHostFree(chunk.buf);
+    }
+    chunk = {};
+  }
+  if (c->copy_stream) {
+    (void)hipStreamDestroy(c->copy_stream);
+    c->copy_stream = nullptr;
+  }
+  c->ring_next = 0;
+}
 
 void destroyCache(RuntimeState *state) {
   auto *c = static_cast<Cache *>(state->qmoe_expert_cache);
@@ -289,6 +324,7 @@ void destroyCache(RuntimeState *state) {
     pthread_join(c->pin_thread, nullptr);
   }
 #endif
+  destroyRing(c);
   for (Pool &p : c->pools) {
     if (p.base) {
       (void)hipFree(p.base);
@@ -661,60 +697,82 @@ int registerNode(RuntimeState *state, Cache *c, int64_t node,
   return 0;
 }
 
-int loadBatch(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
-              hipStream_t stream, const std::pair<int32_t, int32_t> *misses,
-              size_t nm) {
-  size_t seg_off[kSegments] = {};
-  size_t need = 0;
-  for (int j = 0; j < kSegments; ++j) {
-    seg_off[j] = need;
-    need += alignUp(nm * static_cast<size_t>(c->seg_bytes[j]));
+// Creates the copy stream and the staging ring on the first slot upload.
+int ensureRing(Cache *c) {
+  if (c->copy_stream) {
+    return 0;
   }
-  if (growPinned(reinterpret_cast<void **>(&c->staging), &c->staging_cap,
-                 need) != 0) {
-    fprintf(stderr, "[QMoE offload] staging alloc of %zu bytes failed\n", need);
+  size_t widest = 0;
+  for (int j = 0; j < kSegments; ++j) {
+    widest = std::max(widest, static_cast<size_t>(c->seg_bytes[j]));
+  }
+  c->ring_bytes = std::max(kRingChunkBytes, alignUp(widest));
+  if (hipStreamCreateWithFlags(&c->copy_stream, hipStreamNonBlocking) !=
+      hipSuccess) {
+    c->copy_stream = nullptr;
+    fprintf(stderr, "[QMoE offload] copy stream creation failed\n");
     return -1;
   }
-  for (int j = 0; j < kSegments; ++j) {
-    const size_t sb = static_cast<size_t>(c->seg_bytes[j]);
-    if (sb == 0) {
-      continue;
-    }
-    const DiskConstant &dc = state->disk_constants[c->node_constants[node][j]];
-    for (size_t m = 0; m < nm;) {
-      size_t run = 1;
-      while (m + run < nm && misses[m + run].second ==
-                                 misses[m].second + static_cast<int32_t>(run)) {
-        ++run;
-      }
-      if (readTable(c, dc, static_cast<int64_t>(misses[m].second) * sb,
-                    c->staging + seg_off[j] + m * sb, run * sb) != 0) {
-        return -1;
-      }
-      m += run;
+  for (Cache::RingChunk &chunk : c->ring) {
+    if (hipHostMalloc(reinterpret_cast<void **>(&chunk.buf), c->ring_bytes,
+                      hipHostMallocDefault) != hipSuccess ||
+        hipEventCreateWithFlags(&chunk.uploaded, hipEventDisableTiming) !=
+            hipSuccess) {
+      fprintf(stderr, "[QMoE offload] staging alloc of %zu bytes failed\n",
+              c->ring_bytes);
+      destroyRing(c);
+      return -1;
     }
   }
-  for (size_t m = 0; m < nm;) {
+  return 0;
+}
+
+// Reads misses [first, first + n) of segment j into the next ring chunk and
+// queues their uploads to the slots on the copy stream.
+int uploadPiece(RuntimeState *state, Cache *c, int64_t node, Pool &pool, int j,
+                size_t first, size_t n) {
+  const size_t sb = static_cast<size_t>(c->seg_bytes[j]);
+  const std::pair<int32_t, int32_t> *misses = c->misses.data() + first;
+  Cache::RingChunk &chunk = c->ring[c->ring_next];
+  c->ring_next = (c->ring_next + 1) % kRingChunks;
+  // The chunk's previous upload may still read it.
+  if (chunk.pending && hipEventSynchronize(chunk.uploaded) != hipSuccess) {
+    fprintf(stderr, "[QMoE offload] expert upload failed\n");
+    return -1;
+  }
+  chunk.pending = false;
+  const DiskConstant &dc = state->disk_constants[c->node_constants[node][j]];
+  for (size_t m = 0; m < n;) {
     size_t run = 1;
-    while (m + run < nm && misses[m + run].first ==
-                               misses[m].first + static_cast<int32_t>(run)) {
+    while (m + run < n && misses[m + run].second ==
+                              misses[m].second + static_cast<int32_t>(run)) {
       ++run;
     }
-    for (int j = 0; j < kSegments; ++j) {
-      const size_t sb = static_cast<size_t>(c->seg_bytes[j]);
-      if (sb == 0) {
-        continue;
-      }
-      if (hipMemcpyAsync(pool.seg[j] +
-                             static_cast<size_t>(misses[m].first) * sb,
-                         c->staging + seg_off[j] + m * sb, run * sb,
-                         hipMemcpyHostToDevice, stream) != hipSuccess) {
-        fprintf(stderr, "[QMoE offload] expert upload failed\n");
-        return -1;
-      }
+    if (readTable(c, dc, static_cast<int64_t>(misses[m].second) * sb,
+                  chunk.buf + m * sb, run * sb) != 0) {
+      return -1;
     }
     m += run;
   }
+  for (size_t m = 0; m < n;) {
+    size_t run = 1;
+    while (m + run < n && misses[m + run].first ==
+                              misses[m].first + static_cast<int32_t>(run)) {
+      ++run;
+    }
+    if (hipMemcpyAsync(pool.seg[j] + static_cast<size_t>(misses[m].first) * sb,
+                       chunk.buf + m * sb, run * sb, hipMemcpyHostToDevice,
+                       c->copy_stream) != hipSuccess) {
+      fprintf(stderr, "[QMoE offload] expert upload failed\n");
+      return -1;
+    }
+    m += run;
+  }
+  if (hipEventRecord(chunk.uploaded, c->copy_stream) != hipSuccess) {
+    fprintf(stderr, "[QMoE offload] expert upload failed\n");
+    return -1;
+  }
+  chunk.pending = true;
   return 0;
 }
 
@@ -782,8 +840,13 @@ int loadFromHost(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
   return 0;
 }
 
+// Uploads the misses to their slots and makes `stream` wait for them. The host
+// waits only to reuse a ring chunk, never for the last uploads.
 int loadMisses(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
                hipStream_t stream) {
+  if (ensureRing(c) != 0) {
+    return -1;
+  }
   // Expert order makes adjacent misses one contiguous read per segment.
   std::sort(c->misses.begin(), c->misses.end(),
             [](const auto &a, const auto &b) { return a.second < b.second; });
@@ -794,18 +857,25 @@ int loadMisses(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
     return loadFromHost(state, c, node, pool, stream, host);
   }
   const size_t nm = c->misses.size();
-  const size_t batch =
-      std::max<size_t>(1, kUploadChunk / static_cast<size_t>(c->expert_bytes));
-  for (size_t first = 0; first < nm; first += batch) {
-    // The previous batch's uploads still read the staging buffer.
-    if (first > 0 && hipStreamSynchronize(stream) != hipSuccess) {
-      fprintf(stderr, "[QMoE offload] expert upload failed\n");
-      return -1;
+  const Cache::RingChunk *last = nullptr;
+  for (int j = 0; j < kSegments; ++j) {
+    const size_t sb = static_cast<size_t>(c->seg_bytes[j]);
+    if (sb == 0) {
+      continue;
     }
-    if (loadBatch(state, c, node, pool, stream, c->misses.data() + first,
-                  std::min(batch, nm - first)) != 0) {
-      return -1;
+    const size_t per_chunk = c->ring_bytes / sb;
+    for (size_t first = 0; first < nm; first += per_chunk) {
+      last = &c->ring[c->ring_next];
+      if (uploadPiece(state, c, node, pool, j, first,
+                      std::min(per_chunk, nm - first)) != 0) {
+        return -1;
+      }
     }
+  }
+  // The copy stream is in order, so its last event covers every upload.
+  if (last && hipStreamWaitEvent(stream, last->uploaded, 0) != hipSuccess) {
+    fprintf(stderr, "[QMoE offload] expert upload failed\n");
+    return -1;
   }
   return 0;
 }
