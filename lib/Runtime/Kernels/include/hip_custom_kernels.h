@@ -1873,7 +1873,9 @@ HIP_KERNEL_API int hip_scatter_elements(
     const int64_t* indices_shape,
     int64_t num_updates,
     int element_size_bytes,
-    int indices_element_size_bytes);
+    int indices_element_size_bytes,
+    void* workspace,
+    size_t workspace_bytes);
 
 HIP_KERNEL_API int hip_compress(
     void* stream,
