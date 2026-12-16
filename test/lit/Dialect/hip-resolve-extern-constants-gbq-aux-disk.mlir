@@ -12,7 +12,8 @@
 // CHECK: hip.gather_block_quantized({{.*}}) ins(%[[DATA]], {{.*}}, %[[SCALES]]
 // CHECK-SAME: zero_points(%[[ZP]] : memref<16x1xui8>)
 
-// ERR: disk-resident constant has no GPU copy; only axis-0 Gather data or GBQ data/scales/zero_points associated with disk-resident GBQ data may use it
+// ERR: error: disk-resident constant has no GPU copy
+// ERR-SAME: GBQ data/scales/zero_points associated with disk-resident GBQ data
 
 //--- valid.mlir
 module {

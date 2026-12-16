@@ -175,7 +175,13 @@ module {
 // CHECK: llvm.call @hipdnn_ep_constant_get
 // CHECK: %[[IDX:.*]] = llvm.mlir.constant(3 : i64) : i64
 // CHECK-NOT: llvm.call @wrap_gather_block_quantized(
-// CHECK: llvm.call @wrap_gather_block_quantized_from_file(%arg0, %[[IDX]], {{.*}}) : (!llvm.ptr, i64, i64, i64, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, !llvm.ptr, i64, !llvm.ptr, i64, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64) -> i32
+// CHECK-NEXT: %[[NO_SCALE:.*]] = llvm.mlir.constant(-1 : i64) : i64
+// CHECK-NEXT: %[[NO_ZP:.*]] = llvm.mlir.constant(-1 : i64) : i64
+// CHECK-NEXT: llvm.call @wrap_gather_block_quantized_from_file(%arg0, %[[IDX]], %[[NO_SCALE]], %[[NO_ZP]], {{.*}}) : (!llvm.ptr, i64, i64, i64, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, !llvm.ptr, i64, !llvm.ptr, i64, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64) -> i32
 
 // CHECK-LABEL: llvm.func @test_gbq_disk_resident_aux
-// CHECK: llvm.call @wrap_gather_block_quantized_from_file({{.*}}) : (!llvm.ptr, i64, i64, i64, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, !llvm.ptr, i64, !llvm.ptr, i64, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64) -> i32
+// CHECK-COUNT-3: llvm.call @hipdnn_ep_constant_get
+// CHECK: %[[DATA_IDX:.*]] = llvm.mlir.constant(3 : i64) : i64
+// CHECK-NEXT: %[[SCALE_IDX:.*]] = llvm.mlir.constant(4 : i64) : i64
+// CHECK-NEXT: %[[ZP_IDX:.*]] = llvm.mlir.constant(5 : i64) : i64
+// CHECK-NEXT: llvm.call @wrap_gather_block_quantized_from_file(%arg0, %[[DATA_IDX]], %[[SCALE_IDX]], %[[ZP_IDX]], {{.*}}) : (!llvm.ptr, i64, i64, i64, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, !llvm.ptr, i64, !llvm.ptr, i64, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64) -> i32

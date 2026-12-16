@@ -21,6 +21,17 @@ struct MultiHeadAttentionOpLowering
   LogicalResult
   matchAndRewrite(MultiHeadAttentionOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    MemRefType biasType;
+    if (Value bias = op.getAttentionBias()) {
+      biasType = dyn_cast<MemRefType>(bias.getType());
+      if (!biasType || biasType.getRank() > 4 ||
+          !(biasType.getElementType().isF16() ||
+            biasType.getElementType().isF32()) ||
+          !biasType.getLayout().isIdentity())
+        return rewriter.notifyMatchFailure(
+            op, "attention bias requires contiguous rank <= 4 f16/f32");
+    }
+
     Location loc = op.getLoc();
     ModuleOp module = op->getParentOfType<ModuleOp>();
     Type ptrType = getPtrType();
@@ -162,6 +173,27 @@ struct MultiHeadAttentionOpLowering
     Value elemSizeVal = createI64Const(elementSizeBytes);
     Value queryRankVal = createI64Const(queryRank);
 
+    // Right-align bias dimensions to [B, N, Sq, Skv], followed by byte width.
+    Value biasInfo = nullPtr;
+    if (biasType) {
+      auto arrayType = LLVM::LLVMArrayType::get(i64Type, 5);
+      Value one = createI64Const(1);
+      biasInfo =
+          LLVM::AllocaOp::create(rewriter, loc, ptrType, arrayType, one, 8);
+      int64_t pad = 4 - biasType.getRank();
+      for (int32_t i = 0; i < 5; ++i) {
+        Value field =
+            i == 4 ? createI64Const(biasType.getElementType().isF16() ? 2 : 4)
+            : i < pad
+                ? one
+                : getMemRefDimSize(biasType, i - pad,
+                                   adaptor.getAttentionBias(), rewriter, loc);
+        Value slot = LLVM::GEPOp::create(rewriter, loc, ptrType, i64Type,
+                                         biasInfo, ArrayRef<LLVM::GEPArg>{i});
+        LLVM::StoreOp::create(rewriter, loc, field, slot);
+      }
+    }
+
     // === Build call ===
     // wrap_multi_head_attention signature (declared in hipdnn_ep_runtime.h).
     SmallVector<Type> paramTypes = {
@@ -201,7 +233,8 @@ struct MultiHeadAttentionOpLowering
         i64Type, // query_rank
         i64Type, // element_size_bytes
         i64Type, // row_ids_len
-        i64Type  // col_ids_len
+        i64Type, // col_ids_len
+        ptrType  // attention_bias_info (nullable)
     };
 
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
@@ -226,7 +259,7 @@ struct MultiHeadAttentionOpLowering
         numHeads, maskFilterValue, scale, unidirectional,
         // Shape info (10)
         batchSize, seqLenQ, seqLenKV, queryHidden, vHidden, headSize,
-        queryRankVal, elemSizeVal, rowIdsLen, colIdsLen};
+        queryRankVal, elemSizeVal, rowIdsLen, colIdsLen, biasInfo};
 
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
 

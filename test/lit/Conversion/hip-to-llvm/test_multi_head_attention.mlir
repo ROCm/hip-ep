@@ -3,7 +3,7 @@
 
 // RUN: hip-mlir-opt --assign-op-state-slots --convert-hip-to-llvm %s | FileCheck %s
 //
-// The trailing i32 on each wrap_multi_head_attention call is op_state_slot,
+// The second parameter on each wrap_multi_head_attention call is op_state_slot,
 // threaded by --assign-op-state-slots. It selects this MHA instance's
 // per-instance MhaState (hipBLASLt GEMM descriptor cache), replacing the
 // former shared RuntimeState::mha_gemm_cache.
@@ -113,4 +113,4 @@ module {
 // CHECK: %[[CLEN:.*]] = llvm.mlir.constant(1 : i64) : i64
 // CHECK: llvm.call @wrap_multi_head_attention(
 // CHECK-SAME: %[[NULL]], %[[NULL]], %[[NULL]], %[[NULL]], %[[NULL]], %[[NULL]], %[[NULL]], %[[RID]], %[[CID]], %{{[^,]*}}, %[[NULL]], %[[NULL]], %[[NULL]],
-// CHECK-SAME: %[[RLEN]], %[[CLEN]]) :
+// CHECK-SAME: %[[RLEN]], %[[CLEN]], %[[NULL]]) :

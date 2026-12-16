@@ -1172,9 +1172,9 @@ __global__ void add_attention_bias_kernel(
     int score_cols, int score_batch_stride, int bias_sq, int bias_row_offset,
     int bias_total_seq, int bias_col_offset) {
   int head = blockIdx.y;
-  int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  unsigned tid = blockIdx.x * blockDim.x + threadIdx.x;
   int n = sq * score_cols;
-  if (tid >= n)
+  if (tid >= static_cast<unsigned>(n))
     return;
   int row = tid / score_cols;
   int col = tid % score_cols;
@@ -1182,11 +1182,12 @@ __global__ void add_attention_bias_kernel(
   int h = head % num_heads;
   int bias_b = (bias_batch == 1) ? 0 : b;
   int bias_h = (bias_heads == 1) ? 0 : h;
+  int bias_q = bias_sq == 1 ? 0 : bias_row_offset + row;
+  int bias_k = bias_total_seq == 1 ? 0 : bias_col_offset + col;
   size_t bias_plane = static_cast<size_t>(bias_sq) * bias_total_seq;
   size_t bias_idx = static_cast<size_t>(bias_b) * bias_heads * bias_plane +
                     static_cast<size_t>(bias_h) * bias_plane +
-                    static_cast<size_t>(bias_row_offset + row) * bias_total_seq +
-                    (bias_col_offset + col);
+                    static_cast<size_t>(bias_q) * bias_total_seq + bias_k;
   scores[static_cast<size_t>(head) * score_batch_stride + tid] +=
       static_cast<float>(bias[bias_idx]);
 }
@@ -1204,7 +1205,7 @@ extern "C" int hip_gqa_add_attention_bias_f32(
   if (bias_total_seq <= 0)
     bias_total_seq = score_cols;
   int n = sq * score_cols;
-  int blocksX = (n + GQA_THREADS - 1) / GQA_THREADS;
+  int blocksX = 1 + (n - 1) / GQA_THREADS;
   (void)hipGetLastError();
   if (bias_element_size_bytes == 2) {
     add_attention_bias_kernel<__half>

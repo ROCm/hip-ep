@@ -1080,6 +1080,8 @@ int wrap_group_query_attention_ring_f16(
 //   row_ids_len / col_ids_len = lengths of the optional i64 id mask (query q
 //                     keeps key k only when row_ids[q] == col_ids[k]; a length
 //                     of 1 broadcasts); 0 with null ids when there is no mask
+//   attention_bias_info = host [B, N, Sq, Skv, element_bytes] for bias,
+//                         with 1 on each broadcast dimension
 int wrap_multi_head_attention(
     RuntimeState *state,
     int op_state_slot, // per-instance op-state slot (GEMM descriptor cache)
@@ -1099,7 +1101,7 @@ int wrap_multi_head_attention(
     int64_t batch_size, int64_t seq_len_q, int64_t seq_len_kv,
     int64_t query_hidden, int64_t v_hidden, int64_t head_size,
     int64_t query_rank, int64_t element_size_bytes, int64_t row_ids_len,
-    int64_t col_ids_len);
+    int64_t col_ids_len, const int64_t *attention_bias_info);
 
 // PagedAttention (com.microsoft), fp16 only. The caches are updated in
 // key_cache_out / value_cache_out. An output that is the input buffer is

@@ -741,7 +741,7 @@ int wrap_multi_head_attention(
     int64_t batch_size, int64_t seq_len_q, int64_t seq_len_kv,
     int64_t query_hidden, int64_t v_hidden, int64_t head_size,
     int64_t query_rank, int64_t element_size_bytes, int64_t row_ids_len,
-    int64_t col_ids_len) {
+    int64_t col_ids_len, const int64_t *attention_bias_info) {
   if (!state) {
     fprintf(stderr, "Invalid state in wrap_multi_head_attention\n");
     return -1;
@@ -754,6 +754,7 @@ int wrap_multi_head_attention(
   (void)bias;
   (void)key_padding_mask;
   (void)attention_bias;
+  (void)attention_bias_info;
   (void)past_key;
   (void)past_value;
   (void)past_sequence_length;

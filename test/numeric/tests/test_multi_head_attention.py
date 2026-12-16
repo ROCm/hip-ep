@@ -19,7 +19,7 @@ implements:
     unidirectional  (0 = no mask, 1 = causal mask)
 
   not yet exercised here (validated by runtime to fail loudly):
-    bias / key_padding_mask / attention_bias
+    projection bias / key_padding_mask
     past_key / past_value / past_sequence_length / cache_indirection
     present_key / present_value / qk outputs
     packed QKV layouts (rank-5 query, rank-5 key)
@@ -47,6 +47,7 @@ def _make_mha_model(
     head_dim: int,
     scale: float = 0.0,
     unidirectional: int = 0,
+    attention_bias_shape: tuple[int, ...] | None = None,
 ):
     """Build a self-/cross-attention MHA ONNX model (Q_K_V_BSNH fp16).
 
@@ -74,9 +75,19 @@ def _make_mha_model(
     # default the lowering propagates when the attribute is absent).
     eff_scale = scale if scale != 0.0 else float(1.0 / np.sqrt(head_dim))
 
+    inputs = [query, key, value]
+    names = ["query", "key", "value"]
+    if attention_bias_shape is not None:
+        inputs.append(
+            helper.make_tensor_value_info(
+                "attention_bias", TensorProto.FLOAT16, attention_bias_shape
+            )
+        )
+        names += ["", "", "attention_bias"]
+
     node = helper.make_node(
         "MultiHeadAttention",
-        ["query", "key", "value"],
+        names,
         ["output"],
         domain="com.microsoft",
         num_heads=num_heads,
@@ -87,7 +98,7 @@ def _make_mha_model(
     ms_opset = helper.make_opsetid("com.microsoft", 1)
     return make_model_from_nodes(
         [node],
-        [query, key, value],
+        inputs,
         [output],
         extra_opsets=[ms_opset],
     )
@@ -109,6 +120,17 @@ def _qkv_inputs(batch, seq_q, seq_kv, num_heads, head_dim, seed=42, scale=1.0):
 
 class TestMultiHeadAttention:
     """End-to-end correctness for the Q_K_V_BSNH MHA path."""
+
+    @pytest.mark.parametrize("bias_shape", [(1, 1, 4, 6), (2, 4, 4, 6)])
+    def test_attention_bias(self, model_runner, monkeypatch, bias_shape):
+        monkeypatch.setenv("HIPDNN_EP_STRICT", "1")
+        model = _make_mha_model(2, 4, 6, 4, 16, attention_bias_shape=bias_shape)
+        q, k, v = _qkv_inputs(2, 4, 6, 4, 16)
+        rng = np.random.default_rng(128)
+        bias = rng.uniform(-0.75, 0.75, bias_shape).astype(np.float16)
+        bias[..., 0] = -np.inf
+        actual, expected = model_runner.run_sample(model, [q, k, v, bias])
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
 
     @pytest.mark.parametrize("seq_q", SEQ_LENS)
     def test_self_attention_small(self, model_runner, seq_q):

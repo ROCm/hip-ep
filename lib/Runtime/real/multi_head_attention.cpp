@@ -43,7 +43,7 @@
 //   2. K transpose [B, S_kv, N, H] -> [B, N, S_kv, H]   (skipped when S_kv==1)
 //   3. V transpose [B, S_kv, N, H] -> [B, N, S_kv, H]   (skipped when S_kv==1)
 //   4. Score GEMM: S_f32 = (Q @ K^T) * scale   (fp16->fp32, batched B*N)
-//   5. Causal mask  (only if unidirectional == 1)
+//   5. Optional additive attention bias, then causal / ID masks
 //   6. Softmax:    P_f16 = softmax(S_f32)      (fp32->fp16)
 //   7. Value GEMM: O_BNSH = P_f16 @ V          (fp16, batched B*N)
 //   8. O transpose [B, N, S_q, H] -> [B, S_q, N, H]    (skipped when S_q==1)
@@ -60,7 +60,6 @@
 //   * BNSH past_key / past_value (KV cache)
 //   * bias (per-head input projection bias - q_bias|k_bias|v_bias)
 //   * key_padding_mask
-//   * attention_bias
 //   * cache_indirection (beam search)
 //   * present_key / present_value / qk outputs
 //   * Non-fp16 element types
@@ -324,7 +323,8 @@ extern "C" int wrap_multi_head_attention(
     float scale, int64_t unidirectional, int64_t batch_size, int64_t seq_len_q,
     int64_t seq_len_kv, int64_t query_hidden, int64_t v_hidden,
     int64_t head_size, int64_t query_rank, int64_t element_size_bytes,
-    int64_t row_ids_len, int64_t col_ids_len) {
+    int64_t row_ids_len, int64_t col_ids_len,
+    const int64_t *attention_bias_info) {
   (void)mask_filter_value; // currently unused (causal mask uses the -inf/-65504
                            // sentinel from hip_gqa_causal_mask_f32)
 
@@ -389,11 +389,11 @@ extern "C" int wrap_multi_head_attention(
             key, value);
     return -1;
   }
-  if (bias || key_padding_mask || attention_bias || past_key || past_value ||
+  if (bias || key_padding_mask || past_key || past_value ||
       past_sequence_length || cache_indirection) {
     fprintf(stderr,
             "error: [multi_head_attention] bias / key_padding_mask / "
-            "attention_bias / past KV / cache_indirection are not yet "
+            "past KV / cache_indirection are not yet "
             "implemented (bias=%p mask=%p attn_bias=%p past_k=%p past_v=%p "
             "past_seq=%p cache_ind=%p)\n",
             bias, key_padding_mask, attention_bias, past_key, past_value,
@@ -479,6 +479,34 @@ extern "C" int wrap_multi_head_attention(
     scale = 1.0f / sqrtf(static_cast<float>(H));
   }
 
+  if (attention_bias) {
+    const int64_t score_shape[] = {B, N, Sq, Skv};
+    if (!attention_bias_info) {
+      fprintf(stderr,
+              "error: [multi_head_attention] missing attention bias shape\n");
+      return -1;
+    }
+    for (int i = 0; i < 4; ++i) {
+      if (attention_bias_info[i] != 1 &&
+          attention_bias_info[i] != score_shape[i]) {
+        fprintf(stderr,
+                "error: [multi_head_attention] attention bias axis %d "
+                "has extent %lld; expected 1 or %lld\n",
+                i, (long long)attention_bias_info[i],
+                (long long)score_shape[i]);
+        return -1;
+      }
+    }
+    // The bias kernel uses a 2-D grid with one y block per batch/head.
+    // The score and softmax kernels also take 32-bit plane/row counts.
+    if ((attention_bias_info[4] != 2 && attention_bias_info[4] != 4) ||
+        B > 65535 / N || Sq > INT32_MAX / Skv || Sq > INT32_MAX / (B * N)) {
+      fprintf(stderr, "error: [multi_head_attention] unsupported biased score "
+                      "geometry or dtype\n");
+      return -1;
+    }
+  }
+
   // ---- Runtime resources ----
   hipStream_t stream =
       reinterpret_cast<hipStream_t>(hipdnn_ep_state_get_stream(state));
@@ -507,7 +535,7 @@ extern "C" int wrap_multi_head_attention(
   // The kernel is built on the RDNA-only wave32 WMMA intrinsic, which compiles
   // to __builtin_trap() on CDNA (wave64, e.g. MI350) and aborts the HSA queue
   // on launch, so wave64 takes the decomposed path instead.
-  if (Sq > 1 && unidirectional != 1 &&
+  if (!attention_bias && Sq > 1 && unidirectional != 1 &&
       hip_mha_flash_prefill_supports_head_dim(static_cast<int>(H)) &&
       !hipdnn_device_is_wave64()) {
     const size_t fa_align = 64;
@@ -716,8 +744,19 @@ extern "C" int wrap_multi_head_attention(
         scoreState->layD, &sAlgo, gemm_ws, gemm_ws_bytes, stream));
   }
 
-  // ---- Step 5: Optional causal mask (fp32) ------------------------------
+  // ---- Step 5: Optional additive bias and masks (fp32) ------------------
   // S has logical shape [B*N, Sq, Skv]; head_stride = Sq*Skv.
+  if (attention_bias) {
+    OP_ROCTX_MARK("hip_ep.op.multi_head_attention.attn.add_bias");
+    HIP_CHECK(hip_gqa_add_attention_bias_f32(
+        stream, d_S_f32, attention_bias, static_cast<int>(B * N),
+        static_cast<int>(N), static_cast<int>(attention_bias_info[0]),
+        static_cast<int>(attention_bias_info[1]), static_cast<int>(Sq),
+        static_cast<int>(Skv), static_cast<int>(Sq * Skv),
+        static_cast<int>(attention_bias_info[4]),
+        static_cast<int>(attention_bias_info[2]), /*bias_row_offset=*/0,
+        static_cast<int>(attention_bias_info[3]), /*bias_col_offset=*/0));
+  }
   if (unidirectional == 1) {
     OP_ROCTX_MARK("hip_ep.op.multi_head_attention.attn.mask");
     HIP_CHECK(hip_gqa_causal_mask_f32(
