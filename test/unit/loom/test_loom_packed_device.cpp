@@ -12,9 +12,9 @@
 //     when there is no HIP device.
 //   test-loom-packed-device grid <image.bin> <grid.so> <m>...
 //     Without a GPU: for each M, the dispatch the launcher would select
-//     (exactly one with a nonzero grid): "<m> <x> <y> <z>" when its grid is
-//     within HIP's launch limits, "<m> over" when it is not. Exits 2 when the
-//     grid function refuses M or does not select exactly one dispatch.
+//     (exactly one with a nonzero grid): "<m> <x> <y> <z> <entry>" when its
+//     grid is within HIP's launch limits, "<m> over" when it is not. Exits 2
+//     when the grid function refuses M or does not select exactly one dispatch.
 //   test-loom-packed-device run <image.bin> <grid.so> <encoding> <storage>
 //                           <n> <k> <m>...
 //     Launches the image with the grid function from grid.so on random
@@ -566,6 +566,7 @@ int selectGrids(char **argv, int argc) {
     }
     const uint64_t *selected = nullptr;
     const flatbuffers::Vector<uint32_t> *selectedWorkgroup = nullptr;
+    const char *selectedEntry = "";
     for (const auto *dispatch : *image->dispatches()) {
       const uint64_t *tuple = results.data() + dispatch->grid_result();
       if (!tuple[0] || !tuple[1] || !tuple[2])
@@ -577,6 +578,7 @@ int selectGrids(char **argv, int argc) {
       }
       selected = tuple;
       selectedWorkgroup = dispatch->workgroup();
+      selectedEntry = dispatch->entry()->c_str();
     }
     if (!selected) {
       std::fprintf(stderr, "M=%lld selects no dispatch\n",
@@ -589,10 +591,10 @@ int selectGrids(char **argv, int argc) {
     if (!hip::packed::launchFits(selected, workgroup))
       std::printf("%lld over\n", static_cast<long long>(m));
     else
-      std::printf("%lld %llu %llu %llu\n", static_cast<long long>(m),
+      std::printf("%lld %llu %llu %llu %s\n", static_cast<long long>(m),
                   static_cast<unsigned long long>(selected[0]),
                   static_cast<unsigned long long>(selected[1]),
-                  static_cast<unsigned long long>(selected[2]));
+                  static_cast<unsigned long long>(selected[2]), selectedEntry);
   }
   return 0;
 }
