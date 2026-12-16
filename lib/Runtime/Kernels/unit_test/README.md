@@ -218,6 +218,7 @@ unit_test/
   div/Xbf16_Wbf16_Ybf16/
   group_norm/X{fp16,bf16,fp32,fp64}_W<same>_Y<same>/
   conv/Xfp16_Wfp16_Yfp16/
+  winograd_conv/Xfp16_Wfp16_Yfp16/
 ```
 
 `unit_test/` holds one directory per op and nothing else besides the files
@@ -553,6 +554,12 @@ conv writes `N2_Ci128_Co128_H8_W8_k3_s1_p1_g1` (batch, input and output
 channels, height, width, kernel, stride, pad, group) with `_nobias` and
 `_misaligned` when set; its `config` is `fixed:<pick>`, the kernel `hip_conv`
 reports it ran (`fixed:window3x3`).
+winograd_conv writes `N1_C64_H64_W64_K64` (batch, input channels, height,
+width, output channels); its `config` is
+`fixed:nw<waves>:fe1:ft0:<instance>:<inputs>:bias<0|1>:<act>[:res*<scale>:<post act>]`,
+the configuration and the instance (`general`, `class`, `class_c16`, `res`,
+`res_c16`) being those the launcher reports for the case's launch
+(`hip_winograd_f23_conv_f16_last_config`).
 
 `time_ms` is the **mean per-launch** time of that case's timed launches (the
 leaf's fixed count of launches between two HIP events), not a total, and it is

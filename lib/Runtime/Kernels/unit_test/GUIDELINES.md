@@ -225,6 +225,17 @@ COVERAGE=N` (any leaf, or the top-level aggregator) builds and runs it.
   tier3 = 24 with SD and yolov5lu layers). Every case checks the kernel
   `hip_conv` reports it picked, guard regions and bitwise-identical output
   over two launches.
+- **winograd_conv** (`Xfp16_Wfp16_Yfp16`): the 9 fused epilogues (bias
+  `{off,on}`, ReLU, LeakyRelu, the general instance on a class shape, and three
+  residual tails with scale and post-activation) x waves `{4,8}`, so every
+  compiled instance runs, on a shape list COVERAGE thins (tier1 = 5 shapes,
+  tier2 = 10, tier3 = 14) that covers odd C, C % 16 != 0, K % 8 != 0 and
+  K % 16 != 0, odd H and W, H = W = 1, N > 1 and the shape the rule gives 8
+  waves. Every tier also runs inputs at the edge of the kernel's fp16 value
+  range, a -inf bias under ReLU and the launcher's argument contract, and
+  checks that every compiled instance ran; every case launches twice with
+  different input guard values and compares the outputs bitwise, and reports
+  the instance the launcher read back.
 
 A new op's test cpp should follow whichever of the above shapes fit it best:
 if the kernel's dispatch paths are better covered by a small hand-picked

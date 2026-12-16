@@ -244,6 +244,9 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
   add_kernel_package_ut(${_arch}
     hipdnn-kernel-ut-conv-xfp16-wfp16-yfp16
     conv/Xfp16_Wfp16_Yfp16/test_conv.cpp)
+  add_kernel_package_ut(${_arch}
+    hipdnn-kernel-ut-winograd-conv-xfp16-wfp16-yfp16
+    winograd_conv/Xfp16_Wfp16_Yfp16/test_winograd_conv.cpp)
 endforeach()
 
 # One package-facing entry point finds the live GPU arch, invokes every leaf
