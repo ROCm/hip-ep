@@ -4,17 +4,15 @@
 //===----------------------------------------------------------------------===//
 // FileCheck tests for --hip-relax-multi-dyn-expand-shape.
 //
-// Verifies that the pass rewrites memref.expand_shape ops whose reassociation
-// has any group with MORE THAN ONE dynamic output dim into
-// memref.reinterpret_cast with explicit sizes/strides — and leaves every
-// other shape op (single-dyn-per-group expand_shape, all-static expand_shape,
-// and every collapse_shape) untouched.
+// Cover multi-dynamic groups and folded extents that would turn a dynamic
+// stride into a static attribute. Other expansions stay with upstream.
 //
 // Workaround for upstream `expand-strided-metadata` asserting on multi-dyn
 // groups; see RelaxMultiDynExpandShape.cpp header for context.
 //===----------------------------------------------------------------------===//
 
 // RUN: hip-mlir-opt --hip-relax-multi-dyn-expand-shape %s 2>&1 | FileCheck %s
+// RUN: hip-mlir-opt --hip-relax-multi-dyn-expand-shape --expand-strided-metadata %s -o %t
 
 // --- Canonical case: ONNX `Range -> Reshape([bs, ss])` materialising 2-D
 //     position_ids.  Source memref<?xi64> is identity-layout (stride 1).
@@ -119,6 +117,35 @@ func.func @nonzero_static_offset(%src: memref<?xi64, strided<[1], offset: 8>>,
             : memref<?xi64, strided<[1], offset: 8>>
               into memref<?x?xi64, strided<[?, 1], offset: 8>>
   return %expand : memref<?x?xi64, strided<[?, 1], offset: 8>>
+}
+
+// A prior fold resolved the last extent, but its type is still dynamic.
+// Preserve the outer source strides and pass the folded stride as SSA.
+// CHECK-LABEL: func.func @folded_inner_extent
+// CHECK: %[[WIDTH:.*]] = arith.constant 5120 : index
+// CHECK: %[[STRIDES:[a-zA-Z0-9_]+]]:3 = memref.extract_strided_metadata
+// CHECK: memref.reinterpret_cast
+// CHECK-SAME: sizes: [%{{.*}}, %{{.*}}, 1, %[[WIDTH]]], strides: [%[[STRIDES]]#0, %[[STRIDES]]#1, %[[WIDTH]], 1]
+// CHECK-SAME: to memref<?x?x1x?xf32>
+func.func @folded_inner_extent(%src: memref<?x?x?xf32>, %b: index, %s: index)
+    -> memref<?x?x1x?xf32> {
+  %width = arith.constant 5120 : index
+  %expand = memref.expand_shape %src [[0], [1], [2, 3]]
+            output_shape [%b, %s, 1, %width]
+            : memref<?x?x?xf32> into memref<?x?x1x?xf32>
+  return %expand : memref<?x?x1x?xf32>
+}
+
+// No folded stride when the same inner extent is a runtime value.
+// CHECK-LABEL: func.func @runtime_inner_extent
+// CHECK: memref.expand_shape
+// CHECK-NOT: memref.reinterpret_cast
+func.func @runtime_inner_extent(%src: memref<?x?x?xf32>, %b: index, %s: index,
+                                %width: index) -> memref<?x?x1x?xf32> {
+  %expand = memref.expand_shape %src [[0], [1], [2, 3]]
+            output_shape [%b, %s, 1, %width]
+            : memref<?x?x?xf32> into memref<?x?x1x?xf32>
+  return %expand : memref<?x?x1x?xf32>
 }
 
 // --- Negative: single-dyn-per-group expand_shape.  Upstream

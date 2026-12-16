@@ -777,8 +777,8 @@ def LowerAllocsPass : Pass<"hip-lower-allocs", "mlir::func::FuncOp"> {
 
 def RelaxMultiDynExpandShapePass
     : Pass<"hip-relax-multi-dyn-expand-shape", "mlir::func::FuncOp"> {
-  let summary = "Rewrite memref.expand_shape ops with multiple dynamic output "
-                "dims per reassociation group into memref.reinterpret_cast";
+  let summary = "Lower memref.expand_shape with multi-dynamic groups or "
+                "folded inner extents to memref.reinterpret_cast";
   let description = [{
     Workaround for upstream `expand-strided-metadata` (LLVM as of our
     prebuilt) asserting "There must be at most one dynamic size per group"
@@ -786,14 +786,10 @@ def RelaxMultiDynExpandShapePass
     more than one dynamic output dim — even though the op carries explicit
     `output_shape` operands that fully determine every dim's size.
 
-    This pass matches exactly that case and rewrites the op into a
-    `memref.reinterpret_cast` with explicit sizes/strides computed from the
-    `output_shape` operands and the source's static layout.  The resulting
-    `memref.reinterpret_cast` is already lowerable by the existing
-    downstream LLVM-conversion patterns.
-
-    Single-dyn-per-group `memref.expand_shape` and all `memref.collapse_shape`
-    are left untouched — upstream handles those correctly.
+    Also handle a constant SSA extent that would fold an inner stride
+    without refining the result type. Keep dynamically typed strides as
+    SSA values and preserve the source layout. Leave other expansions
+    and all `memref.collapse_shape` operations to upstream.
 
     Canonical IR pattern that triggers a match (ONNX `Range -> Reshape`
     materialising 2-D position_ids):
@@ -811,11 +807,10 @@ def RelaxMultiDynExpandShapePass
     Pipeline placement: very first sub-pass of `buildHipToLLVMPipeline`,
     immediately before `memref::createExpandStridedMetadataPass()`.
 
-    Retirement: when upstream `expand-strided-metadata` is upgraded to
-    consult `output_shape`, this pass becomes a no-op and can be deleted.
   }];
   let dependentDialects = [
     "mlir::affine::AffineDialect",
+    "mlir::arith::ArithDialect",
     "mlir::memref::MemRefDialect"
   ];
 }

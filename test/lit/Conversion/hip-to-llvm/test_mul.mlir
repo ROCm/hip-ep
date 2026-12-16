@@ -108,4 +108,28 @@ module {
 
     return
   }
+
+  // The 5D descriptors keep their original indices. Only the common trailing
+  // unit axis disappears from the runtime's four shape arguments per operand.
+  // CHECK-LABEL: llvm.func @dynamic_trailing_unit
+  // CHECK: llvm.extractvalue {{.*}}[3, 0]
+  // CHECK-NEXT: llvm.extractvalue {{.*}}[3, 1]
+  // CHECK-NEXT: llvm.mlir.constant(64 : i64)
+  // CHECK-NEXT: llvm.mlir.constant(32 : i64)
+  // CHECK-NEXT: llvm.mlir.constant(1 : i64)
+  // CHECK-NEXT: llvm.extractvalue {{.*}}[3, 1]
+  // CHECK-NEXT: llvm.mlir.constant(1 : i64)
+  // CHECK-NEXT: llvm.mlir.constant(32 : i64)
+  // CHECK: llvm.call @wrap_elementwise(
+  // CHECK: llvm.call @wrap_elementwise_sub(
+  func.func @dynamic_trailing_unit(
+      %ctx: !hip.context, %a: memref<?x?x64x32x1xf32>,
+      %b: memref<1x?x1x32x1xf32>, %c: memref<?x?x64x32x1xf32>,
+      %d: memref<?x?x64x32x1xf32>) {
+    hip.mul(%ctx) ins(%a, %b : memref<?x?x64x32x1xf32>, memref<1x?x1x32x1xf32>)
+                  outs(%c : memref<?x?x64x32x1xf32>)
+    hip.sub(%ctx) ins(%c, %a : memref<?x?x64x32x1xf32>, memref<?x?x64x32x1xf32>)
+                  outs(%d : memref<?x?x64x32x1xf32>)
+    return
+  }
 }

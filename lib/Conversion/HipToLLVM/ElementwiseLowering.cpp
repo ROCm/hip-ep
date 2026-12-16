@@ -71,6 +71,26 @@ struct MiopenBinaryOpLowering : public ConvertOpToLLVMPattern<OpTy> {
   }
 };
 
+// Dropping a common suffix of unit dimensions preserves the flat storage
+// and every broadcast axis. Only project the shapes passed to the runtime:
+// the original descriptors still supply the pointers and dynamic sizes.
+static bool fitElementwiseShapes4D(MemRefType &lhs, MemRefType &rhs,
+                                   MemRefType &out) {
+  if (lhs.getRank() <= 4 && rhs.getRank() <= 4 && out.getRank() <= 4)
+    return true;
+  if (lhs.getRank() != out.getRank() || rhs.getRank() != out.getRank())
+    return false;
+  for (MemRefType type : {lhs, rhs, out})
+    for (int64_t dim : type.getShape().drop_front(4))
+      if (dim != 1)
+        return false;
+
+  for (MemRefType *type : {&lhs, &rhs, &out})
+    *type =
+        MemRefType::get(type->getShape().take_front(4), type->getElementType());
+  return true;
+}
+
 // Unified lowering for elementwise binary ops (hip.mul, hip.add, hip.min,
 // hip.max, hip.bitwise_xor)
 //   -> wrap_elementwise(state, lhs_ptr, rhs_ptr, out_ptr,
@@ -100,10 +120,9 @@ struct ElementwiseOpLowering : public ConvertOpToLLVMPattern<OpTy> {
     auto rhsType = cast<MemRefType>(op.getRhs().getType());
     auto outputType = cast<MemRefType>(op.getOutput().getType());
 
-    if (lhsType.getRank() > 4 || rhsType.getRank() > 4 ||
-        outputType.getRank() > 4)
+    if (!fitElementwiseShapes4D(lhsType, rhsType, outputType))
       return rewriter.notifyMatchFailure(
-          op, "rank > 4 unsupported by the 4D shape-passing ABI");
+          op, "broadcast shape cannot be represented by the 4D ABI");
 
     auto lhsDims =
         extractShape4D(lhsType, adaptor.getLhs(), rewriter, loc, i64Type);
@@ -172,10 +191,9 @@ struct SubOpLowering : public ConvertOpToLLVMPattern<SubOp> {
     auto rhsType = cast<MemRefType>(op.getRhs().getType());
     auto outputType = cast<MemRefType>(op.getOutput().getType());
 
-    if (lhsType.getRank() > 4 || rhsType.getRank() > 4 ||
-        outputType.getRank() > 4)
+    if (!fitElementwiseShapes4D(lhsType, rhsType, outputType))
       return rewriter.notifyMatchFailure(
-          op, "rank > 4 unsupported by 4D broadcast descriptor API");
+          op, "broadcast shape cannot be represented by the 4D ABI");
 
     auto lhsDims =
         extractShape4D(lhsType, adaptor.getLhs(), rewriter, loc, i64Type);
