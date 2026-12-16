@@ -8,6 +8,7 @@
 // keeps cheap (a radix selection of each row's k largest); and TOP_K_MASK,
 // the mask of the cells the picks keep.
 
+#include "hip_arch_compat.h"
 #include "hip_custom_kernels.h"
 
 #include <hip/hip_fp16.h>
@@ -159,7 +160,10 @@ __global__ void __launch_bounds__(kFewThreads)
   }
 }
 
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+// The gfx11 WMMA encoding (16-half fragments): gfx117x is numbered gfx11 but
+// only has the gfx12-style encoding (hip_arch_compat.h), so it keeps the
+// generic kernel, as on the host side (wmmaDevice).
+#if defined(__HIP_DEVICE_COMPILE__) && HIPDNN_HAS_WMMA && !HIPDNN_WMMA_GFX12
 #define HIP_INDEXER_WMMA 1
 #endif
 
@@ -345,14 +349,16 @@ __global__ void __launch_bounds__(kTileThreads)
 // Tokens up to this take the few-tokens kernel.
 constexpr int64_t kFewTokens = 4;
 
-/// Whether the current device runs RDNA3's WMMA (gfx11).
+/// Whether the current device runs RDNA3's WMMA encoding (gfx11 but not
+/// gfx117x, which has only the gfx12-style one).
 bool wmmaDevice() {
   int device = 0;
   hipDeviceProp_t properties;
   if (hipGetDevice(&device) != hipSuccess ||
       hipGetDeviceProperties(&properties, device) != hipSuccess)
     return false;
-  return std::strncmp(properties.gcnArchName, "gfx11", 5) == 0;
+  return std::strncmp(properties.gcnArchName, "gfx11", 5) == 0 &&
+         std::strncmp(properties.gcnArchName, "gfx117", 6) != 0;
 }
 
 template <typename K, typename M>
