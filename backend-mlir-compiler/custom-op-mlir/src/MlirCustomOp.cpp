@@ -599,6 +599,8 @@ struct OutputAllocatorCtx {
   int64_t rows = 0;
   int64_t padded_rows = 0;
   std::vector<HostOutputScratch> *pad_out_scratch = nullptr;
+  // First failure found inside the callback; thrown after the compute.
+  std::string error;
 };
 
 #ifdef HIPDNN_EP_LINK_HIP_HOST
@@ -656,19 +658,28 @@ void *output_allocate_cb(void *self, int64_t out_idx, const int64_t *shape,
     if (octx->padded_rows > 0) {
       // A padded batch: the DLL writes all padded rows into EP scratch and
       // ORT gets the real rows, which come first.
-      if (rank < 1 || shape[0] != octx->padded_rows)
-        LOG(FATAL) << "dynamic batch: output idx " << out_idx
-                   << " has dim 0 = " << (rank < 1 ? -1 : shape[0])
-                   << ", expected the padded "
-                   << "batch " << octx->padded_rows;
       size_t padded_bytes = static_cast<size_t>(elem_size);
       for (int64_t d : out_shape)
         padded_bytes *= static_cast<size_t>(d);
-      out_shape[0] = octx->rows;
-      auto out_tensor = octx->ctx->GetOutput(ort_idx, out_shape);
-      octx->allocated[static_cast<size_t>(out_idx)] = true;
       void *gpu = ensure_host_out_slot(
           *octx->pad_out_scratch, static_cast<size_t>(out_idx), padded_bytes);
+      octx->allocated[static_cast<size_t>(out_idx)] = true;
+      if (rank < 1 || shape[0] != octx->padded_rows) {
+        // The batch axis did not reach this output, which the independence
+        // analysis should have refused. A C callback cannot throw through the
+        // generated code, so let the model finish into scratch and fail the
+        // call afterwards (compute_with_output_allocator); the data is never
+        // copied out.
+        if (octx->error.empty())
+          octx->error =
+              "dynamic batch: output idx " + std::to_string(out_idx) +
+              " has dim 0 = " + std::to_string(rank < 1 ? -1 : shape[0]) +
+              ", expected the padded batch " +
+              std::to_string(octx->padded_rows);
+        return gpu;
+      }
+      out_shape[0] = octx->rows;
+      auto out_tensor = octx->ctx->GetOutput(ort_idx, out_shape);
       octx->pending_d2h.push_back(
           {gpu, out_tensor.GetTensorMutableRawData(),
            padded_bytes / static_cast<size_t>(octx->padded_rows) *
@@ -923,6 +934,8 @@ void MlirCustomOp::compute_with_output_allocator(
   // a later call (e.g. the next Compute() before it reinstalls its own ctx).
   state.set_output_allocator(nullptr);
 
+  if (!octx.error.empty())
+    throw std::runtime_error(octx.error);
   if (ret != 0) {
     // Do not copy or publish outputs after a runtime admission/kernel failure.
     // The EP Compute callback converts this exception to an OrtStatus.

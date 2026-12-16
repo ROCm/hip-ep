@@ -154,3 +154,122 @@ func.func @main_graph(%x: tensor<?x10xf32> {onnx.name = "x"}) -> (tensor<?x2xf32
   return %y : tensor<?x2xf32>
 }
 }
+
+// -----
+
+// Flatten with axis 2 folds the batch into dim 0 together with the channels:
+// [N,3,8,8] -> [N*3,64]. Only axis 1 keeps the batch as dim 0.
+// CHECK: module attributes {hip.batch_independent = false}
+// expected-remark @below {{not batch-independent: onnx.Flatten: merges the batch with another dim}}
+module {
+func.func @main_graph(%x: tensor<?x3x8x8xf32> {onnx.name = "x"}) -> (tensor<?x64xf32> {onnx.name = "y"}) {
+  %y = "onnx.Flatten"(%x) {axis = 2 : si64} : (tensor<?x3x8x8xf32>) -> tensor<?x64xf32>
+  return %y : tensor<?x64xf32>
+}
+}
+
+// -----
+
+// Flatten with axis 0 puts the whole batch in dim 1.
+// CHECK: module attributes {hip.batch_independent = false}
+// expected-remark @below {{not batch-independent: onnx.Flatten: merges the batch with another dim}}
+module {
+func.func @main_graph(%x: tensor<?x3x8x8xf32> {onnx.name = "x"}) -> (tensor<1x?xf32> {onnx.name = "y"}) {
+  %y = "onnx.Flatten"(%x) {axis = 0 : si64} : (tensor<?x3x8x8xf32>) -> tensor<1x?xf32>
+  return %y : tensor<1x?xf32>
+}
+}
+
+// -----
+
+// Flatten with axis 1 and a resize that leaves the batch scale at 1 keep the
+// samples apart.
+// CHECK: module attributes {hip.batch_independent = true}
+func.func @main_graph(%x: tensor<?x3x8x8xf32> {onnx.name = "x"}) -> (tensor<?x768xf32> {onnx.name = "y"}) {
+  %none = "onnx.NoValue"() {value} : () -> none
+  %sc = "onnx.Constant"() {value = dense<[1.0, 1.0, 2.0, 2.0]> : tensor<4xf32>} : () -> tensor<4xf32>
+  %r = "onnx.Resize"(%x, %none, %sc, %none) {mode = "nearest"} : (tensor<?x3x8x8xf32>, none, tensor<4xf32>, none) -> tensor<?x3x16x16xf32>
+  %y = "onnx.Flatten"(%r) {axis = 1 : si64} : (tensor<?x3x16x16xf32>) -> tensor<?x768xf32>
+  return %y : tensor<?x768xf32>
+}
+
+// -----
+
+// Resize that rescales axis 0 reads other samples (or repeats them): the
+// output's dim 0 is no longer the input's.
+// CHECK: module attributes {hip.batch_independent = false}
+// expected-remark @below {{not batch-independent: onnx.Resize: rescales the batch axis or its scale is not a constant 1}}
+module {
+func.func @main_graph(%x: tensor<?x3x8x8xf32> {onnx.name = "x"}) -> (tensor<?x3x8x8xf32> {onnx.name = "y"}) {
+  %none = "onnx.NoValue"() {value} : () -> none
+  %sc = "onnx.Constant"() {value = dense<[2.0, 1.0, 1.0, 1.0]> : tensor<4xf32>} : () -> tensor<4xf32>
+  %y = "onnx.Resize"(%x, %none, %sc, %none) {mode = "nearest"} : (tensor<?x3x8x8xf32>, none, tensor<4xf32>, none) -> tensor<?x3x8x8xf32>
+  return %y : tensor<?x3x8x8xf32>
+}
+}
+
+// -----
+
+// A constant `sizes` cannot equal the dynamic batch.
+// CHECK: module attributes {hip.batch_independent = false}
+// expected-remark @below {{not batch-independent: onnx.Resize: rescales the batch axis or its scale is not a constant 1}}
+module {
+func.func @main_graph(%x: tensor<?x3x8x8xf32> {onnx.name = "x"}) -> (tensor<4x3x16x16xf32> {onnx.name = "y"}) {
+  %none = "onnx.NoValue"() {value} : () -> none
+  %sz = "onnx.Constant"() {value = dense<[4, 3, 16, 16]> : tensor<4xi64>} : () -> tensor<4xi64>
+  %y = "onnx.Resize"(%x, %none, %none, %sz) {mode = "nearest"} : (tensor<?x3x8x8xf32>, none, none, tensor<4xi64>) -> tensor<4x3x16x16xf32>
+  return %y : tensor<4x3x16x16xf32>
+}
+}
+
+// -----
+
+// Upsample with a batch scale other than 1.
+// CHECK: module attributes {hip.batch_independent = false}
+// expected-remark @below {{not batch-independent: onnx.Upsample: rescales the batch axis or its scale is not a constant 1}}
+module {
+func.func @main_graph(%x: tensor<?x3x8x8xf32> {onnx.name = "x"}) -> (tensor<?x3x8x8xf32> {onnx.name = "y"}) {
+  %sc = "onnx.Constant"() {value = dense<[0.5, 1.0, 1.0, 1.0]> : tensor<4xf32>} : () -> tensor<4xf32>
+  %y = "onnx.Upsample"(%x, %sc) {mode = "nearest"} : (tensor<?x3x8x8xf32>, tensor<4xf32>) -> tensor<?x3x8x8xf32>
+  return %y : tensor<?x3x8x8xf32>
+}
+}
+
+// -----
+
+// Gather along the batch axis picks rows across samples.
+// CHECK: module attributes {hip.batch_independent = false}
+// expected-remark @below {{not batch-independent: onnx.Gather: gathers along the batch axis}}
+module {
+func.func @main_graph(%x: tensor<?x10xf32> {onnx.name = "x"}) -> (tensor<2x10xf32> {onnx.name = "y"}) {
+  %i = "onnx.Constant"() {value = dense<[1, 0]> : tensor<2xi64>} : () -> tensor<2xi64>
+  %y = "onnx.Gather"(%x, %i) {axis = 0 : si64} : (tensor<?x10xf32>, tensor<2xi64>) -> tensor<2x10xf32>
+  return %y : tensor<2x10xf32>
+}
+}
+
+// -----
+
+// x^T * x contracts over the batch.
+// CHECK: module attributes {hip.batch_independent = false}
+// expected-remark @below {{not batch-independent: onnx.MatMul: contracts over the batch axis}}
+module {
+func.func @main_graph(%x: tensor<?x10xf32> {onnx.name = "x"}) -> (tensor<10x10xf32> {onnx.name = "y"}) {
+  %t = "onnx.Transpose"(%x) {perm = [1, 0]} : (tensor<?x10xf32>) -> tensor<10x?xf32>
+  %y = "onnx.MatMul"(%t, %x) : (tensor<10x?xf32>, tensor<?x10xf32>) -> tensor<10x10xf32>
+  return %y : tensor<10x10xf32>
+}
+}
+
+// -----
+
+// BatchNormalization in training mode normalizes with batch statistics.
+// CHECK: module attributes {hip.batch_independent = false}
+// expected-remark @below {{not batch-independent: onnx.BatchNormalization: training mode averages over the batch}}
+module {
+func.func @main_graph(%x: tensor<?x3x8x8xf32> {onnx.name = "x"}) -> (tensor<?x3x8x8xf32> {onnx.name = "y"}) {
+  %g = "onnx.Constant"() {value = dense<1.0> : tensor<3xf32>} : () -> tensor<3xf32>
+  %y = "onnx.BatchNormalization"(%x, %g, %g, %g, %g) {training_mode = 1 : si64} : (tensor<?x3x8x8xf32>, tensor<3xf32>, tensor<3xf32>, tensor<3xf32>, tensor<3xf32>) -> tensor<?x3x8x8xf32>
+  return %y : tensor<?x3x8x8xf32>
+}
+}
