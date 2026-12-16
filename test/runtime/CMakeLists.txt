@@ -46,6 +46,14 @@ target_include_directories(test-transient-arena PRIVATE
 add_test(NAME TransientArenaUnitTest COMMAND test-transient-arena)
 set_target_properties(test-transient-arena PROPERTIES FOLDER "runtime-tests")
 
+add_executable(test-constant-chunks test_constant_chunks.cpp)
+target_compile_features(test-constant-chunks PRIVATE cxx_std_17)
+target_include_directories(test-constant-chunks PRIVATE
+    ${CMAKE_SOURCE_DIR}/lib/Runtime
+)
+add_test(NAME ConstantChunksUnitTest COMMAND test-constant-chunks)
+set_target_properties(test-constant-chunks PROPERTIES FOLDER "runtime-tests")
+
 # GQA offline autotune tests are GPU-free: they link the real embedded table
 # (lut/gfx1151.fb) and drive the same resolver that ships in
 # custom_kernels_<arch>, through the exported extern "C" shims. The resolver's

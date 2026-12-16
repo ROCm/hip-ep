@@ -433,7 +433,7 @@ int hipdnn_ep_state_init_with_fs(RuntimeState **out_state, void *fs,
     return rc;
   }
 
-  // 2. Allocate the VRAM blob and fix up gpu_constants[i].
+  // 2. Allocate the device constants and fix up gpu_constants[i].
   size_t total_size = compute_constants_total_size(meta);
   if (int rc = hipmalloc_and_fixup(*out_state, meta, total_size); rc != 0) {
     hipdnn_ep_state_cleanup(*out_state);
@@ -475,10 +475,10 @@ int hipdnn_ep_state_init_with_fs(RuntimeState **out_state, void *fs,
   // occupy -- handy to confirm at a glance the constants blob size loaded for
   // this session.
   RUNTIME_DEBUG_LOG("[CONSTANTS] Loaded constants blob: %zu bytes\n",
-                    total_size);
+                    (*out_state)->gpu_constants_blob_size);
 
   // After the constants blob, so the weights keep their placement priority.
-  create_transient_arena(*out_state, total_size);
+  create_transient_arena(*out_state, (*out_state)->gpu_constants_blob_size);
 
   TIMING_LOG("[Session] hipdnn_ep_state_init_with_fs total: %.3fs\n",
              elapsed_since(t0));
@@ -526,7 +526,9 @@ static int initialize_state_handles(RuntimeState **out_state) {
 
   state->stream = nullptr;
   state->hipblas_handle = nullptr;
-  state->gpu_constants_blob = nullptr;
+  state->single_constant_chunk = {};
+  state->constant_chunks = &state->single_constant_chunk;
+  state->num_constant_chunks = 0;
   state->gpu_constants_blob_size = 0;
   state->gpu_constants = nullptr;
   state->num_constants = 0;
@@ -695,8 +697,7 @@ static int prepare_constants_array(RuntimeState *state,
   return 0;
 }
 
-// Sum of max(end = offset + size) across all constants -- this is the
-// size of the single VRAM blob that backs gpu_constants_blob.
+// Logical extent of the device constants, including alignment padding.
 static size_t
 compute_constants_total_size(const mlir::hip::HipModelMetaInfo *meta) {
   auto *constants = meta ? meta->constants() : nullptr;
@@ -715,36 +716,82 @@ compute_constants_total_size(const mlir::hip::HipModelMetaInfo *meta) {
   return total;
 }
 
-// hipMalloc the VRAM blob and fix up gpu_constants[i] to point inside it.
-// Caller must have already invoked prepare_constants_array.
+static void log_constant_alloc_failure(hipError_t error, size_t bytes,
+                                       size_t allocated) {
+  (void)hipGetLastError();
+  char info[96] = "";
+#if defined(HIPDNN_EP_REAL_RUNTIME)
+  size_t available = 0, total = 0;
+  if (hipMemGetInfo(&available, &total) == hipSuccess)
+    snprintf(info, sizeof(info), " free_mb=%.1f total_mb=%.1f",
+             available / kMiB, total / kMiB);
+  else
+    (void)hipGetLastError();
+#endif
+  fprintf(
+      stderr,
+      "[CONSTANTS] hipMalloc failed: %s (%d), requested=%zu allocated=%zu%s\n",
+      hipGetErrorString(error), static_cast<int>(error), bytes, allocated,
+      info);
+}
+
+// Keep the single allocation fast path. Some devices reject a single large
+// allocation even though the combined size fits in the available memory.
 static int hipmalloc_and_fixup(RuntimeState *state,
                                const mlir::hip::HipModelMetaInfo *meta,
                                size_t total_size) {
+  if (!total_size)
+    return 0;
+  constexpr size_t kChunkTarget = size_t{4} << 30;
   auto t_prev = timing_now();
-  if (hipMalloc(&state->gpu_constants_blob, total_size) != hipSuccess) {
-    fprintf(stderr, "hipMalloc failed for constants blob (%zu bytes)\n",
-            total_size);
-    return 1;
-  }
-  state->gpu_constants_blob_size = total_size;
-  TIMING_LOG("[Session] hipMalloc VRAM: %.3fs (%zu bytes)\n",
-             record_elapsed(t_prev), total_size);
   auto *constants = meta->constants();
-  for (int64_t i = 0, n = (int64_t)constants->size(); i < n; ++i) {
-    if (constants->Get(i)->disk_resident()) {
-      continue;
+  void *base = nullptr;
+  hipError_t error = hipMalloc(&base, total_size);
+  if (error == hipSuccess) {
+    state->single_constant_chunk = {0, total_size, base};
+    state->num_constant_chunks = 1;
+    state->gpu_constants_blob_size = total_size;
+  } else {
+    log_constant_alloc_failure(error, total_size, 0);
+    if (total_size <= kChunkTarget)
+      return 1;
+    auto *chunks = static_cast<hipdnn_ep::ConstantChunk *>(
+        calloc(state->num_constants, sizeof(hipdnn_ep::ConstantChunk)));
+    if (!chunks)
+      return 1;
+    state->constant_chunks = chunks;
+    const size_t count =
+        hipdnn_ep::planConstantChunks(*constants, kChunkTarget, chunks);
+    if (!count || (count == 1 && chunks[0].size == total_size)) {
+      fprintf(stderr,
+              "[CONSTANTS] No smaller tensor-aligned allocation possible\n");
+      return 1;
     }
-    size_t offset = static_cast<size_t>(constants->Get(i)->offset());
-    state->gpu_constants[i] =
-        static_cast<char *>(state->gpu_constants_blob) + offset;
+    fprintf(stderr, "[CONSTANTS] Retrying with %zu chunks (target=%zu bytes)\n",
+            count, kChunkTarget);
+    for (size_t i = 0; i < count; ++i) {
+      error = hipMalloc(&chunks[i].base, chunks[i].size);
+      if (error != hipSuccess) {
+        log_constant_alloc_failure(error, chunks[i].size,
+                                   state->gpu_constants_blob_size);
+        return 1;
+      }
+      // Cleanup owns each successful allocation even if a later one fails.
+      ++state->num_constant_chunks;
+      state->gpu_constants_blob_size += chunks[i].size;
+    }
   }
+  TIMING_LOG("[Session] hipMalloc VRAM: %.3fs (%zu bytes)\n",
+             record_elapsed(t_prev), state->gpu_constants_blob_size);
+  hipdnn_ep::fixupConstantPointers(*constants, state->constant_chunks,
+                                   state->num_constant_chunks,
+                                   state->gpu_constants);
   return 0;
 }
 
-// Load the entire constants file as one blob and hipMemcpy it into the
-// pre-allocated gpu_constants_blob. Used when OnnxToHip wrote
-// model.constants.bin (non-streaming path: hip-compiler CLI, EPContext
-// import, mem-addr downgrade).
+// Copy file ranges to their device allocations for the non-streaming
+// model.constants.bin path (hip-compiler CLI, EPContext import, mem-addr
+// downgrade).
 static int bulk_load_constants(RuntimeState *state, morphizen::FileSystem *fs,
                                const char *constants_filename) {
   auto t_prev = timing_now();
@@ -784,11 +831,16 @@ static int bulk_load_constants(RuntimeState *state, morphizen::FileSystem *fs,
                record_elapsed(t_prev), total_size);
   }
 
-  if (hipMemcpy(state->gpu_constants_blob, src, total_size,
-                hipMemcpyHostToDevice) != hipSuccess) {
-    fprintf(stderr, "hipMemcpy failed for constants blob\n");
-    free(cpu_buf);
-    return 1;
+  for (size_t i = 0; i < state->num_constant_chunks; ++i) {
+    const auto &chunk = state->constant_chunks[i];
+    if (chunk.offset > total_size || chunk.size > total_size - chunk.offset ||
+        hipMemcpy(chunk.base, static_cast<const char *>(src) + chunk.offset,
+                  chunk.size, hipMemcpyHostToDevice) != hipSuccess) {
+      fprintf(stderr, "Failed to upload constants file range %zu + %zu\n",
+              chunk.offset, chunk.size);
+      free(cpu_buf);
+      return 1;
+    }
   }
 
   TIMING_LOG("[Session] hipMemcpy H2D bulk: %.3fs (%zu bytes)\n",
@@ -957,8 +1009,8 @@ static int constants_file_fetch(ConstantsFileReaderCache *c, int64_t offset,
 // Per-entry path: upload constants one tensor at a time driven by the
 // ConstantSource union embedded in __metadata_blob. Called when the
 // dispatch in hipdnn_ep_state_init_with_fs detected any constant with a
-// non-NONE source. gpu_constants_blob is already allocated by
-// allocate_constants_blob; this function just fills it tensor-by-tensor
+// non-NONE source. hipmalloc_and_fixup has set up the device pointers;
+// this function fills them tensor-by-tensor
 // through a single reusable staging buffer, bounding host memory to the
 // largest single tensor.
 //
@@ -1043,7 +1095,9 @@ static int per_entry_load_constants(RuntimeState *state,
       continue;
     }
 
-    void *dst = static_cast<char *>(state->gpu_constants_blob) + c->offset();
+    if (!sz)
+      continue;
+    void *dst = state->gpu_constants[i];
 
     switch (c->source_type()) {
     case mlir::hip::ConstantSource::SplatSource: {
@@ -1309,10 +1363,10 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
 
   destroy_transient_arena(state);
 
-  // Free the single constants blob and the pointer array.
-  if (state->gpu_constants_blob) {
-    HIP_CLEANUP(hipFree(state->gpu_constants_blob));
-  }
+  for (size_t i = 0; i < state->num_constant_chunks; ++i)
+    HIP_CLEANUP(hipFree(state->constant_chunks[i].base));
+  if (state->constant_chunks != &state->single_constant_chunk)
+    free(state->constant_chunks);
   if (state->gpu_constants)
     free(state->gpu_constants);
   if (state->disk_constants) {

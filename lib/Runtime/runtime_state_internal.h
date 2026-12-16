@@ -17,6 +17,7 @@
 #ifndef HIPDNN_EP_RUNTIME_STATE_INTERNAL_H
 #define HIPDNN_EP_RUNTIME_STATE_INTERNAL_H
 
+#include "constant_chunks.h"
 #include "runtime_types.h"
 // For hipdnn_output_allocator_t (the output_allocator field below). Acyclic:
 // hipdnn_ep_runtime.h only forward-declares RuntimeState; it does not include
@@ -69,11 +70,11 @@ struct RuntimeState {
   hipStream_t stream;
   hipblasLtHandle_t hipblas_handle;
 
-  // Single allocation holding all constants as one blob.
-  // gpu_constants[i] points into gpu_constants_blob at the offset stored in
-  // ConstantInfo, so only one allocation/copy is needed at init time.
-  // Always hipMalloc (VRAM) for both dGPU and iGPU.
-  void *gpu_constants_blob;
+  // Normally a single allocation. Only a failed large allocation needs
+  // a separate chunk array. gpu_constants[i] always points to a whole tensor.
+  hipdnn_ep::ConstantChunk single_constant_chunk;
+  hipdnn_ep::ConstantChunk *constant_chunks;
+  size_t num_constant_chunks;
   size_t gpu_constants_blob_size;
   void **gpu_constants;
   size_t num_constants;
