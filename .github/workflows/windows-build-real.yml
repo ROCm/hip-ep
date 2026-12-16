@@ -306,6 +306,11 @@ jobs:
             echo "Native artifacts disabled; GPU native smoke tests will skip"
           fi
 
+          # Size of every staged file, checked after download by
+          # .github/actions/download-gpu-test-package to catch a partial
+          # extraction. Keep this the last write into staging/.
+          python -c 'import os; r="staging"; m="package-manifest.tsv"; rows=sorted((os.path.relpath(os.path.join(d,f),r).replace(os.sep,"/"), os.path.getsize(os.path.join(d,f))) for d,_,fs in os.walk(r) for f in fs if not (d==r and f==m)); open(os.path.join(r,m),"w",encoding="utf-8",newline="\n").writelines(f"{s}\t{p}\n" for p,s in rows); print(f"{m}: {len(rows)} files")'
+
           echo "=== Staged package contents ==="
           find staging/ -type f | sort
 

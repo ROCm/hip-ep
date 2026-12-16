@@ -512,7 +512,8 @@ int launch_conv(hipStream_t stream, const Shape &s, const void *x,
   const int64_t ow = out_extent(s.w, s.k, s.stride, s.pad);
   return hip_conv(stream, x, w, bias, y, HIP_DTYPE_FLOAT16, 2, s.n, s.cin,
                   s.cout, s.h, s.w, 1, oh, ow, 1, s.k, s.k, 1, s.stride,
-                  s.stride, 1, s.pad, s.pad, 0, 1, 1, 1, s.group);
+                  s.stride, 1, s.pad, s.pad, 0, 1, 1, 1, s.group, nullptr,
+                  nullptr);
 }
 
 bool run_case(const Shape &s, const ShapeData &d, int with_bias,

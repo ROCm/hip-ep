@@ -12,6 +12,8 @@
 #include <hip/hip_bfloat16.h>
 #include <cstdint>
 #include <cstdio>
+#include <type_traits>
+#include <utility>
 
 // =============================================================================
 // Conv — general forward convolution (1D / 2D / 3D spatial)
@@ -199,6 +201,15 @@ struct ConvParams {
   // has to split back into a row and a column of that 2-D grid.
   int32_t nBlkW;
   FastDiv rBlkW;
+
+  // Split-K: the reduction is cut into kSplit slices of kChunk taps (a
+  // multiple of the tile's BK), one per blockIdx.y. Each writes a partial sum
+  // to the workspace and conv_splitk_reduce_kernel adds them. 0 or 1 = no
+  // split. Honoured by conv_tiled_kernel and conv_wmma_kernel, and by
+  // conv_window_kernel, whose chunk counts input channels (a multiple of the
+  // WMMA depth) rather than taps.
+  int32_t kSplit;
+  int64_t kChunk;
 };
 
 // The input coordinate that kernel tap (0,0,0) of an output position reads.
@@ -474,11 +485,29 @@ static inline ConvParams withWindowGrid(ConvParams pr, int64_t bm, int64_t th,
 // loop wants: a fixed k, contiguous in the tile index, so TM and TN reads
 // vectorise.
 
+// One im2col element with no data-dependent branch: the load is always issued
+// (the address is clamped to 0 when the tap is padding or the column is past
+// the end) and the result selected, so a group of these can be in flight
+// together instead of each waiting on its own bounds test.
+template <typename T>
+__device__ __forceinline__ float
+gatherMasked(const T *__restrict__ xChan, const ConvParams &pr,
+             const PosOrigin &org, const KSlice &ks, bool colValid) {
+  const int32_t x0 = org.x0 + ks.c0;
+  const int32_t x1 = org.x1 + ks.c1;
+  const int32_t x2 = org.x2 + ks.c2;
+  const bool ok = colValid & (x0 >= 0) & (x0 < pr.in0i) & (x1 >= 0) &
+                  (x1 < pr.in1i) & (x2 >= 0) & (x2 < pr.in2i);
+  const int64_t addr = ok ? (org.lin + ks.off) : 0;
+  const float v = to_float<T>(xChan[addr]);
+  return ok ? v : 0.0f;
+}
+
 template <typename T, int BM, int BN, int BK, int TM, int TN>
 __global__ __launch_bounds__((BM / TM) * (BN / TN)) void
 conv_tiled_kernel(const T *__restrict__ x, const T *__restrict__ w,
                   const T *__restrict__ bias, T *__restrict__ y,
-                  ConvParams pr) {
+                  float *__restrict__ ws, ConvParams pr) {
   constexpr int kThreads = (BM / TM) * (BN / TN);
   static_assert(kThreads % BN == 0, "B column tiling");
   static_assert((BK * BM) % kThreads == 0 && (BK * BN) % kThreads == 0,
@@ -490,11 +519,15 @@ conv_tiled_kernel(const T *__restrict__ x, const T *__restrict__ w,
   constexpr int kRowThreadsA = BK / kVecA;
   static_assert(kVecA <= BK && BK % kVecA == 0, "filter run divides BK");
 
-  __shared__ float As[BK][BM]; // filter slice, k-major for the inner loop
-  __shared__ float Bs[BK][BN]; // im2col slice
+  // Both tiles are double-buffered: one half is read by the arithmetic while the
+  // other is written with the next slice, so a slice costs one barrier. 16-byte
+  // aligned so the inner loop's TM/TN-wide reads compile to ds_load_b128 rather
+  // than pairs of ds_load_2addr_b32.
+  __shared__ __attribute__((aligned(16))) float As[2][BK][BM]; // filter, k-major
+  __shared__ __attribute__((aligned(16))) float Bs[2][BK][BN]; // im2col
   // The contraction half of the im2col address, one entry per k in the slice,
-  // decoded once for the whole block. Double-buffered so the next slice's
-  // decode overlaps this slice's arithmetic and costs no extra barrier.
+  // decoded once for the whole block. Slice s uses ks[s & 1], so the decode of
+  // the slice after next overlaps this slice's arithmetic.
   __shared__ KSlice ks[2][BK];
 
   const int tid = threadIdx.x;
@@ -504,6 +537,13 @@ conv_tiled_kernel(const T *__restrict__ x, const T *__restrict__ w,
   const int64_t m0 = static_cast<int64_t>(blkM) * BM; // first channel
   int64_t nbatch, g;
   blockBases(pr, blockIdx.z, nbatch, g);
+  // The slice of the reduction this block covers. Chunks are multiples of BK,
+  // so no slice straddles two blocks' ranges and nothing is summed twice.
+  const bool split = pr.kSplit > 1;
+  const int splitIdx = split ? static_cast<int>(blockIdx.y) : 0;
+  const int64_t kBeg = split ? splitIdx * pr.kChunk : 0;
+  const int64_t kEnd =
+      split ? (kBeg + pr.kChunk < pr.K ? kBeg + pr.kChunk : pr.K) : pr.K;
 
   // Filter staging: one contiguous run of K per thread, resolved once.
   const int rowA = tid / kRowThreadsA;
@@ -533,73 +573,105 @@ conv_tiled_kernel(const T *__restrict__ x, const T *__restrict__ w,
 #pragma unroll
     for (int j = 0; j < TN; ++j) acc[i][j] = 0.0f;
 
-  int cur = 0;
-  if (tid < BK) ks[0][tid] = makeKSlice(pr, tid);
-  __syncthreads();
+  // Software pipeline. The next slice is fetched into registers before the
+  // arithmetic on this one starts and written to the other half of LDS after
+  // it, so the global-load latency that used to sit exposed at the top of every
+  // iteration overlaps the multiply-adds. Loads past the end of the reduction
+  // are masked rather than skipped (see gatherMasked), so they carry no branch.
+  float aReg[kVecA];
+  float bReg[kLoadsB];
+  const int64_t nSlices = (kEnd - kBeg + BK - 1) / BK;
 
-  for (int64_t kBase = 0; kBase < pr.K; kBase += BK) {
+  const auto loadSlice = [&](int64_t kBase, int ksBuf) {
     const int64_t wBase = wRowBase + kBase + kOffA;
     const int64_t kRem = pr.K - kBase - kOffA; // taps left in this thread's run
 #pragma unroll
-    for (int i = 0; i < kVecA; ++i)
-      As[kOffA + i][rowA] =
-          (rowValidA && i < kRem) ? to_float<T>(w[wBase + i]) : 0.0f;
-
-#pragma unroll
-    for (int l = 0; l < kLoadsB; ++l) {
-      const int kk = kkB + l * kStepB;
-      Bs[kk][colB] =
-          colValid ? gatherSplit<T>(xChan, pr, org, ks[cur][kk]) : 0.0f;
+    for (int i = 0; i < kVecA; ++i) {
+      const bool ok = rowValidA && i < kRem;
+      const float v = to_float<T>(w[ok ? wBase + i : 0]);
+      aReg[i] = ok ? v : 0.0f;
     }
-    __syncthreads();
+#pragma unroll
+    for (int l = 0; l < kLoadsB; ++l)
+      bReg[l] = gatherMasked<T>(xChan, pr, org, ks[ksBuf][kkB + l * kStepB],
+                                colValid);
+  };
+  const auto storeSlice = [&](int buf) {
+#pragma unroll
+    for (int i = 0; i < kVecA; ++i) As[buf][kOffA + i][rowA] = aReg[i];
+#pragma unroll
+    for (int l = 0; l < kLoadsB; ++l) Bs[buf][kkB + l * kStepB][colB] = bReg[l];
+  };
 
-    // Unrolled by four, not fully. The bound is a compile-time BK=16, so the
-    // default here was a full unroll -- and that is what made the widest tile
-    // the slowest one.
-    //
-    // Each unrolled step needs TM+TN live LDS reads, and the scheduler hoists
-    // them to cover the ds_read latency, so peak pressure is the unroll factor
-    // times TM+TN on top of the TM*TN accumulator. At 8x8 a full unroll asks
-    // for 16*(8+8) + 64 values at once, which does not fit: the tile compiled
-    // to 256 VGPRs with 100 of them spilled to 396 bytes of scratch per lane,
-    // and 5 waves/SIMD. Every multiply-add in the hottest loop of the kernel
-    // was then a private-memory round trip.
-    //
-    // Four steps is enough to hide LDS latency and cheap enough to keep the
-    // accumulator resident: <float,128,128,16,8,8> becomes 135 VGPRs, no
-    // scratch and 10 waves/SIMD. Measured across the whole shape census,
-    // simplebev's convolution goes from 875 ms to 340 ms.
-    //
-    // The factor is measured, not assumed. Two costs a little throughput for
-    // registers nothing needs (345 ms). Eight leaves the 8x8 tile exactly where
-    // four does, but pushes the narrow tiles that were comfortable -- 64x64
-    // from 71 VGPRs to 103, 32x128 from 79 to 119, both dropping from 16
-    // waves/SIMD to 12 -- and measures worst of the three (398 ms).
-#pragma unroll 4
+  if (tid < BK) {
+    ks[0][tid] = makeKSlice(pr, kBeg + tid);
+    ks[1][tid] = makeKSlice(pr, kBeg + BK + tid);
+  }
+  __syncthreads();
+  loadSlice(kBeg, 0);
+  storeSlice(0);
+  __syncthreads();
+
+  for (int64_t s = 0; s < nSlices; ++s) {
+    const int cur = static_cast<int>(s & 1);
+    const bool hasNext = s + 1 < nSlices;
+    if (hasNext) loadSlice(kBeg + (s + 1) * BK, cur ^ 1);
+
+    // Unrolled by eight, not fully. Each unrolled step needs TM+TN live LDS
+    // reads, and the scheduler hoists them to cover the ds_read latency, so
+    // peak pressure is the unroll factor times TM+TN on top of the TM*TN
+    // accumulator and the prefetch registers. A full unroll of the 8x8 tile
+    // does not fit and spills the accumulator to scratch.
+#pragma unroll 8
     for (int kk = 0; kk < BK; ++kk) {
       float a[TM], b[TN];
 #pragma unroll
-      for (int i = 0; i < TM; ++i) a[i] = As[kk][aOff + i];
+      for (int i = 0; i < TM; ++i) a[i] = As[cur][kk][aOff + i];
 #pragma unroll
-      for (int j = 0; j < TN; ++j) b[j] = Bs[kk][bOff + j];
+      for (int j = 0; j < TN; ++j) b[j] = Bs[cur][kk][bOff + j];
 #pragma unroll
       for (int i = 0; i < TM; ++i)
 #pragma unroll
         for (int j = 0; j < TN; ++j) acc[i][j] += a[i] * b[j];
     }
-    if (tid < BK) ks[cur ^ 1][tid] = makeKSlice(pr, kBase + BK + tid);
+    if (tid < BK) ks[cur][tid] = makeKSlice(pr, kBeg + (s + 2) * BK + tid);
+    if (hasNext) storeSlice(cur ^ 1);
     __syncthreads();
-    cur ^= 1;
   }
 
-  // Store, folding in the bias.
+  if (split) {
+    // Partial sum, no bias: ws is [split][N][Cout][Nout]. The reduce kernel
+    // adds the slices in a fixed order, so the result is deterministic.
+    const int64_t total = pr.N * pr.Cout * pr.Nout;
+    float *wsb = ws + splitIdx * total + nbatch * pr.Cout * pr.Nout;
+#pragma unroll
+    for (int i = 0; i < TM; ++i) {
+      const int64_t m = m0 + aOff + i;
+      if (m >= pr.MPerGroup) break;
+      float *row = wsb + (g * pr.MPerGroup + m) * pr.Nout;
+#pragma unroll
+      for (int j = 0; j < TN; ++j) {
+        const int64_t o = n0 + bOff + j;
+        if (o >= pr.Nout) break;
+        row[o] = acc[i][j];
+      }
+    }
+    return;
+  }
+
+  // Store, folding in the bias. Both loops are unrolled so that acc[i][j] is
+  // indexed statically: with the early-exit `break`s the compiler otherwise
+  // keeps the loops rolled, addresses the accumulator tile dynamically, and
+  // moves all of it to scratch memory.
   const int64_t yBatchBase = nbatch * pr.Cout * pr.Nout;
+#pragma unroll
   for (int i = 0; i < TM; ++i) {
     const int64_t m = m0 + aOff + i;
     if (m >= pr.MPerGroup) break;
     const int64_t oc = g * pr.MPerGroup + m;
     const float bv = bias ? to_float<T>(bias[oc]) : 0.0f;
     T *row = y + yBatchBase + oc * pr.Nout;
+#pragma unroll
     for (int j = 0; j < TN; ++j) {
       const int64_t o = n0 + bOff + j;
       if (o >= pr.Nout) break;
@@ -696,7 +768,7 @@ __global__ __launch_bounds__((BM / (WM * kWmma)) * (BN / (WN * kWmma)) * 32)
 void conv_wmma_kernel(const __half *__restrict__ x,
                       const __half *__restrict__ w,
                       const __half *__restrict__ bias, __half *__restrict__ y,
-                      ConvParams pr) {
+                      float *__restrict__ ws, ConvParams pr) {
   constexpr int kWavesM = BM / (WM * kWmma);
   constexpr int kWavesN = BN / (WN * kWmma);
   constexpr int kThreads = kWavesM * kWavesN * 32;
@@ -751,6 +823,12 @@ void conv_wmma_kernel(const __half *__restrict__ x,
   const int64_t m0 = static_cast<int64_t>(blkM) * BM;
   int64_t nbatch, g;
   blockBases(pr, blockIdx.z, nbatch, g);
+  // This block's slice of the reduction (split-K). Chunks are multiples of the
+  // 16-tap WMMA depth, so slices never overlap.
+  const bool split = pr.kSplit > 1;
+  const int64_t kBeg = split ? static_cast<int64_t>(blockIdx.y) * pr.kChunk : 0;
+  const int64_t kEnd =
+      split ? (kBeg + pr.kChunk < pr.K ? kBeg + pr.kChunk : pr.K) : pr.K;
 
   // Filter staging: contiguous run of K per row, as in the scalar kernel.
   constexpr int kVecA = (BM * kWmma) / kThreads;
@@ -808,10 +886,10 @@ void conv_wmma_kernel(const __half *__restrict__ x,
     for (int j = 0; j < WN; ++j) acc[i][j] = (float8)0.0f;
 
   int cur = 0;
-  if (tid < kWmma) ks[0][tid] = makeKSlice(pr, tid);
+  if (tid < kWmma) ks[0][tid] = makeKSlice(pr, kBeg + tid);
   __syncthreads();
 
-  for (int64_t kBase = 0; kBase < pr.K; kBase += kWmma) {
+  for (int64_t kBase = kBeg; kBase < kEnd; kBase += kWmma) {
     const int64_t wBase = wRowBase + kBase + kOffA;
     const int64_t kRem = pr.K - kBase - kOffA;
 #pragma unroll
@@ -886,6 +964,30 @@ void conv_wmma_kernel(const __half *__restrict__ x,
     cur ^= 1;
   }
 
+  if (split) {
+    // Partial sum, no bias: ws is [split][N][Cout][Nout], added by
+    // conv_splitk_reduce_kernel.
+    const int64_t total = pr.N * pr.Cout * pr.Nout;
+    float *wsb = ws + static_cast<int64_t>(blockIdx.y) * total +
+                 nbatch * pr.Cout * pr.Nout;
+#pragma unroll
+    for (int i = 0; i < WM; ++i) {
+#pragma unroll
+      for (int j = 0; j < WN; ++j) {
+        const int64_t o = n0 + waveN * WN * kWmma + j * kWmma + lane16;
+        if (o >= pr.Nout) continue;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          const int64_t m = m0 + waveM * WM * kWmma + i * kWmma +
+                            hipdnn_wmma_acc_row(pair, e);
+          if (m >= pr.MPerGroup) continue;
+          wsb[(g * pr.MPerGroup + m) * pr.Nout + o] = acc[i][j][e];
+        }
+      }
+    }
+    return;
+  }
+
   const int64_t yBatchBase = nbatch * pr.Cout * pr.Nout;
 #pragma unroll
   for (int i = 0; i < WM; ++i) {
@@ -950,7 +1052,7 @@ __global__
 __launch_bounds__((BM / (WM * kWmma)) * ((TH * TW) / (WN * kWmma)) * 32) void
 conv_window_kernel(const __half *__restrict__ x, const __half *__restrict__ w,
                    const __half *__restrict__ bias, __half *__restrict__ y,
-                   ConvParams pr) {
+                   float *__restrict__ ws, ConvParams pr) {
   constexpr int BN = TH * TW;
   constexpr int kWavesM = BM / (WM * kWmma);
   constexpr int kWavesN = BN / (WN * kWmma);
@@ -995,6 +1097,15 @@ conv_window_kernel(const __half *__restrict__ x, const __half *__restrict__ w,
   const int64_t ow0 = static_cast<int64_t>(bw) * TW;
   int64_t nbatch, g;
   blockBases(pr, blockIdx.z, nbatch, g);
+  // This block's slice of the reduction (split-K). The window kernel's outer
+  // loop runs over channel slices, so here kChunk counts input channels, in
+  // multiples of the 16-channel WMMA depth.
+  const bool split = pr.kSplit > 1;
+  const int64_t cBeg = split ? static_cast<int64_t>(blockIdx.y) * pr.kChunk : 0;
+  const int64_t cEnd = split ? (cBeg + pr.kChunk < pr.CinPerGroup
+                                    ? cBeg + pr.kChunk
+                                    : pr.CinPerGroup)
+                              : pr.CinPerGroup;
 
   // Input window origin. Unit stride and dilation, so an output at (oh, ow)
   // reads input rows oh - p0 + tr for tr in [0, k0), and the whole tile's
@@ -1031,7 +1142,7 @@ conv_window_kernel(const __half *__restrict__ x, const __half *__restrict__ w,
   const int32_t ww = TW + k1 - 1;
 
   int buf = 0;
-  for (int64_t c0 = 0; c0 < pr.CinPerGroup; c0 += kWmma) {
+  for (int64_t c0 = cBeg; c0 < cEnd; c0 += kWmma) {
     // Stage the window for this channel slice. Out-of-input elements are
     // written as zero, which is what padding means and what removes the bounds
     // test from every tap below.
@@ -1087,6 +1198,32 @@ conv_window_kernel(const __half *__restrict__ x, const __half *__restrict__ w,
               HIPDNN_WMMA_F32_16X16X16_F16(aFrag[i], bFrag[j], acc[i][j]);
       buf ^= 1; // next tap stages the buffer this one is not reading
     }
+  }
+
+  if (split) {
+    // Partial sum, no bias: ws is [split][N][Cout][Nout], added by
+    // conv_splitk_reduce_kernel.
+    const int64_t total = pr.N * pr.Cout * pr.Nout;
+    float *wsb = ws + static_cast<int64_t>(blockIdx.y) * total +
+                 nbatch * pr.Cout * pr.Nout;
+#pragma unroll
+    for (int j = 0; j < WN; ++j) {
+      const int n = waveN * WN * kWmma + j * kWmma + lane16;
+      const int64_t oh = oh0 + n / TW, ow = ow0 + (n % TW);
+      if (oh >= pr.out0 || ow >= pr.out1) continue;
+      const int64_t o = oh * pr.out1 + ow;
+#pragma unroll
+      for (int i = 0; i < WM; ++i) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          const int64_t m = m0 + waveM * WM * kWmma + i * kWmma +
+                            hipdnn_wmma_acc_row(pair, e);
+          if (m >= pr.MPerGroup) continue;
+          wsb[(g * pr.MPerGroup + m) * pr.Nout + o] = acc[i][j][e];
+        }
+      }
+    }
+    return;
   }
 
   const int64_t yBatchBase = nbatch * pr.Cout * pr.Nout;
@@ -1252,6 +1389,194 @@ conv_window3x3_kernel(const __half *__restrict__ x,
       if (m >= pr.MPerGroup) continue;
       const float bv = bias ? to_float<__half>(bias[m]) : 0.0f;
       y[(nb * pr.Cout + m) * pr.Nout + o] = from_float<__half>(acc[j][e] + bv);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 1x1 convolution as a GEMM (fp16)
+// ---------------------------------------------------------------------------
+//
+// A unit-stride, unpadded 1x1 convolution in NCHW is, per image, the matrix
+// product Y[M = Cout][N = H*W] = W[M][K = Cin] * X[K][N]; X is already the B
+// matrix, so there is no im2col to build and a GEMM-style kernel fits: a 64x64
+// output tile, four waves of 2x2 WMMA fragments, K walked 64 taps at a time
+// (one barrier per step), and the next step's global loads in flight in
+// registers while the matrix cores work on this one, then written to the other
+// half of a double-buffered LDS tile.
+//
+// A is [M][K] with K contiguous, which is the layout a fragment wants, so it is
+// copied as 16-byte vectors. B is [K][N] with N contiguous, and a fragment
+// wants K contiguous for one column, so B is transposed on the way in: each
+// thread loads VECB adjacent columns from two consecutive K rows and packs the
+// pairs (k, k+1) into one 32-bit LDS word per column. VECB is 8, 4 or 1 as the
+// row length N is a multiple of 8, 4 or neither. Rows past M, columns past N
+// and taps past K are zero-filled.
+template <int BM, int BN, int BK, int WAVES_M, int WAVES_N, int VECB>
+__global__ __launch_bounds__(WAVES_M *WAVES_N * 32) void conv1x1_wmma_kernel(
+    const __half *__restrict__ x, const __half *__restrict__ w,
+    const __half *__restrict__ bias, __half *__restrict__ y, ConvParams pr) {
+  constexpr int kThreads = WAVES_M * WAVES_N * 32;
+  constexpr int WM = BM / (WAVES_M * kWmma);
+  constexpr int WN = BN / (WAVES_N * kWmma);
+  // Row pitch in halves: 16-byte aligned for the fragment reads, and off the
+  // LDS bank period so the lanes of a fragment read land on distinct banks.
+  constexpr int LDK = BK + 8;
+  constexpr int kVecA = 8; // halves per 16-byte load of A
+  constexpr int kALoads = BM * BK / kVecA / kThreads;
+  constexpr int kBItems = (BK / 2) * (BN / VECB) / kThreads;
+  static_assert(BM * BK / kVecA % kThreads == 0, "A tiling");
+  static_assert((BK / 2) * (BN / VECB) % kThreads == 0, "B tiling");
+  static_assert(BK % kWmma == 0, "BK is a whole number of WMMA steps");
+
+  __shared__ __align__(16) _Float16 As[2][BM * LDK];
+  __shared__ __align__(16) _Float16 Bs[2][BN * LDK];
+
+  const int tid = threadIdx.x;
+  const int wave = tid / 32;
+  const int lane16 = tid % kWmma;
+  const int pair = (tid % 32) / kWmma;
+  const int waveM = wave / WAVES_N;
+  const int waveN = wave % WAVES_N;
+
+  const int64_t n0 = static_cast<int64_t>(blockIdx.x) * BN;
+  const int64_t m0 = static_cast<int64_t>(blockIdx.y) * BM;
+  int64_t nbatch, g;
+  blockBases(pr, blockIdx.z, nbatch, g);
+  const int64_t K = pr.CinPerGroup, M = pr.MPerGroup, N = pr.Nout;
+  const _Float16 *xb = reinterpret_cast<const _Float16 *>(x) +
+                       (nbatch * pr.Cin + g * K) * pr.inPlane;
+  const _Float16 *wb = reinterpret_cast<const _Float16 *>(w) + g * M * K;
+
+  typedef unsigned int u32x4 __attribute__((ext_vector_type(4)));
+  typedef unsigned int u32x2 __attribute__((ext_vector_type(2)));
+  u32x4 aReg[kALoads];
+  u32x4 bRegLo[kBItems], bRegHi[kBItems]; // two consecutive K rows of B
+
+  const int aKv = (tid % (BK / kVecA)) * kVecA;
+  const int aRow0 = tid / (BK / kVecA);
+  constexpr int aRowStep = kThreads / (BK / kVecA);
+  const int bNv = tid % (BN / VECB);
+  const int bKp0 = tid / (BN / VECB);
+  constexpr int bKpStep = kThreads / (BN / VECB);
+
+  const auto loadChunk = [&](int64_t kBase) {
+#pragma unroll
+    for (int i = 0; i < kALoads; ++i) {
+      const int64_t row = m0 + aRow0 + i * aRowStep;
+      const int64_t k = kBase + aKv;
+      u32x4 v = {0u, 0u, 0u, 0u};
+      if (row < M && k < K)
+        v = *reinterpret_cast<const u32x4 *>(wb + row * K + k);
+      aReg[i] = v;
+    }
+#pragma unroll
+    for (int i = 0; i < kBItems; ++i) {
+      const int64_t k = kBase + 2 * (bKp0 + i * bKpStep);
+      const int64_t n = n0 + bNv * VECB;
+      u32x4 v0 = {0u, 0u, 0u, 0u}, v1 = {0u, 0u, 0u, 0u};
+      if (n < N) {
+        const _Float16 *p0 = xb + k * pr.inPlane + n;
+        const _Float16 *p1 = p0 + pr.inPlane;
+        if constexpr (VECB == 8) {
+          if (k < K) v0 = *reinterpret_cast<const u32x4 *>(p0);
+          if (k + 1 < K) v1 = *reinterpret_cast<const u32x4 *>(p1);
+        } else if constexpr (VECB == 4) {
+          if (k < K) {
+            const u32x2 t = *reinterpret_cast<const u32x2 *>(p0);
+            v0[0] = t[0];
+            v0[1] = t[1];
+          }
+          if (k + 1 < K) {
+            const u32x2 t = *reinterpret_cast<const u32x2 *>(p1);
+            v1[0] = t[0];
+            v1[1] = t[1];
+          }
+        } else {
+          if (k < K) v0[0] = *reinterpret_cast<const unsigned short *>(p0);
+          if (k + 1 < K) v1[0] = *reinterpret_cast<const unsigned short *>(p1);
+        }
+      }
+      bRegLo[i] = v0;
+      bRegHi[i] = v1;
+    }
+  };
+  const auto storeChunk = [&](int buf) {
+#pragma unroll
+    for (int i = 0; i < kALoads; ++i)
+      *reinterpret_cast<u32x4 *>(
+          &As[buf][(aRow0 + i * aRowStep) * LDK + aKv]) = aReg[i];
+#pragma unroll
+    for (int i = 0; i < kBItems; ++i) {
+      const int kp = bKp0 + i * bKpStep;
+#pragma unroll
+      for (int j = 0; j < VECB; ++j) {
+        // Column j of the vector is half j % 2 of word j / 2 in each row.
+        const unsigned lo = (bRegLo[i][j >> 1] >> ((j & 1) * 16)) & 0xffffu;
+        const unsigned hi = (bRegHi[i][j >> 1] >> ((j & 1) * 16)) & 0xffffu;
+        *reinterpret_cast<unsigned *>(
+            &Bs[buf][(bNv * VECB + j) * LDK + 2 * kp]) = lo | (hi << 16);
+      }
+    }
+  };
+
+  float8 acc[WM][WN];
+#pragma unroll
+  for (int i = 0; i < WM; ++i)
+#pragma unroll
+    for (int j = 0; j < WN; ++j) acc[i][j] = (float8)0.0f;
+
+  const int64_t nChunks = (K + BK - 1) / BK;
+  loadChunk(0);
+  storeChunk(0);
+  __syncthreads();
+
+  for (int64_t c = 0; c < nChunks; ++c) {
+    const int buf = static_cast<int>(c & 1);
+    if (c + 1 < nChunks) loadChunk((c + 1) * BK);
+#pragma unroll
+    for (int ks = 0; ks < BK / kWmma; ++ks) {
+      half16 aFrag[WM], bFrag[WN];
+#pragma unroll
+      for (int i = 0; i < WM; ++i)
+        aFrag[i] = loadWmmaFrag(
+            &As[buf][(waveM * WM * kWmma + i * kWmma + lane16) * LDK +
+                     ks * kWmma],
+            pair);
+#pragma unroll
+      for (int j = 0; j < WN; ++j)
+        bFrag[j] = loadWmmaFrag(
+            &Bs[buf][(waveN * WN * kWmma + j * kWmma + lane16) * LDK +
+                     ks * kWmma],
+            pair);
+#pragma unroll
+      for (int i = 0; i < WM; ++i)
+#pragma unroll
+        for (int j = 0; j < WN; ++j)
+          acc[i][j] =
+              HIPDNN_WMMA_F32_16X16X16_F16(aFrag[i], bFrag[j], acc[i][j]);
+    }
+    // The next chunk goes to the half nobody is reading; one barrier both
+    // publishes it and retires this chunk's reads.
+    if (c + 1 < nChunks) storeChunk(buf ^ 1);
+    __syncthreads();
+  }
+
+  const int64_t yBase = (nbatch * pr.Cout + g * M) * N;
+#pragma unroll
+  for (int i = 0; i < WM; ++i) {
+#pragma unroll
+    for (int j = 0; j < WN; ++j) {
+      const int64_t o = n0 + waveN * WN * kWmma + j * kWmma + lane16;
+      if (o >= N) continue;
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const int64_t m = m0 + waveM * WM * kWmma + i * kWmma +
+                          hipdnn_wmma_acc_row(pair, e);
+        if (m >= M) continue;
+        const float bv = bias ? to_float<__half>(bias[g * M + m]) : 0.0f;
+        y[yBase + m * N + o] = from_float<__half>(acc[i][j][e] + bv);
+      }
     }
   }
 }
@@ -1446,26 +1771,152 @@ static inline void logPick(const char *what, const ConvParams &pr) {
       (long long)pr.k1, (long long)pr.s0, (long long)pr.s1);
 }
 
+// Split-K limits shared by the scalar and the WMMA kernels: the fewest taps a
+// slice may have, and the largest workspace a split may ask for. Both were tuned
+// on one 40-CU gfx1151 only, and the cap is a footprint limit rather than a
+// tuned value. docs/design/conv-split-k.md has the measurements behind them.
+//
+// TODO: re-derive both per architecture (other gfx11.5 parts, gfx12, CDNA)
+// before relying on them elsewhere; see "Constants" in that document.
+constexpr int64_t kSplitMinTaps = 256;
+constexpr int64_t kSplitMaxWorkspace = 32ll << 20;
+
+// Splits a reduction of `total` units across blocks. It starts from enough
+// slices to take a grid of `blocks` up to `target`, caps the count so a slice
+// keeps at least `minLen` units and the partial sums (`bytesPerSlice` each) fit
+// in kSplitMaxWorkspace, then rounds the slice length up to a multiple of
+// `granule` and recomputes the count that length implies. split == 1 means the
+// reduction is not worth cutting.
+struct SliceSplit {
+  int split;
+  int64_t chunk;
+};
+
+static SliceSplit sliceSplit(int64_t blocks, int64_t total, int64_t granule,
+                             int64_t minLen, int64_t target,
+                             int64_t bytesPerSlice) {
+  int64_t s = (target + blocks - 1) / blocks;
+  const int64_t maxSplit = total / minLen > 1 ? total / minLen : 1;
+  if (s > maxSplit) s = maxSplit;
+  while (s > 1 && s * bytesPerSlice > kSplitMaxWorkspace) --s;
+  int64_t chunk = (total + s - 1) / s;
+  chunk = (chunk + granule - 1) / granule * granule;
+  s = (total + chunk - 1) / chunk;
+  return {static_cast<int>(s), chunk};
+}
+
+// Source of the partial-sum workspace: the caller's allocation callback, or
+// nothing, in which case split-K is simply not used.
+struct WorkspaceSource {
+  hip_conv_workspace_fn fn;
+  void *ctx;
+  float *get(size_t bytes) const {
+    return fn ? static_cast<float *>(fn(ctx, bytes)) : nullptr;
+  }
+};
+
+// y = bias + sum over the split-K slices, one thread per output element so the
+// reads and the write are coalesced. The slices are added in index order, so the
+// result does not depend on which block finished first.
+template <typename T>
+__global__ void conv_splitk_reduce_kernel(const float *__restrict__ ws,
+                                          const T *__restrict__ bias,
+                                          T *__restrict__ y, int64_t total,
+                                          int split, int64_t Cout,
+                                          int64_t Nout) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= total) return;
+  float acc = 0.0f;
+  for (int s = 0; s < split; ++s) acc += ws[s * total + i];
+  if (bias) acc += to_float<T>(bias[(i / Nout) % Cout]);
+  y[i] = from_float<T>(acc);
+}
+
+// Launches one scalar tile. With split > 1 the reduction is cut across
+// blockIdx.y into slices of `chunk` taps whose partial sums go to `ws`, and a
+// reduce kernel finishes the job.
 template <typename T, int BM, int BN, int TM, int TN>
 static void launchTile(hipStream_t stream, const void *x, const void *w,
-                       const void *bias, void *y, const ConvParams &base) {
-  const ConvParams pr = withTileGrid(base, BM, BN);
-  logPick("tiled", pr);
-  dim3 grid(swizzledGridX(pr), 1u,
+                       const void *bias, void *y, const ConvParams &base,
+                       int split = 0, int64_t chunk = 0, float *ws = nullptr) {
+  ConvParams pr = withTileGrid(base, BM, BN);
+  pr.kSplit = split;
+  pr.kChunk = chunk;
+  logPick(split > 1 ? "tiled+splitk" : "tiled", pr);
+  dim3 grid(swizzledGridX(pr), split > 1 ? static_cast<unsigned>(split) : 1u,
             static_cast<unsigned>(pr.N * pr.group));
   hipLaunchKernelGGL((conv_tiled_kernel<T, BM, BN, kBK, TM, TN>), grid,
                      dim3((BM / TM) * (BN / TN)), 0, stream,
                      static_cast<const T *>(x), static_cast<const T *>(w),
-                     static_cast<const T *>(bias), static_cast<T *>(y), pr);
+                     static_cast<const T *>(bias), static_cast<T *>(y), ws, pr);
+  if (split > 1) {
+    const int64_t total = pr.N * pr.Cout * pr.Nout;
+    hipLaunchKernelGGL(conv_splitk_reduce_kernel<T>,
+                       dim3(static_cast<unsigned>((total + 255) / 256)),
+                       dim3(256), 0, stream, ws, static_cast<const T *>(bias),
+                       static_cast<T *>(y), total, split, pr.Cout, pr.Nout);
+  }
+}
+
+// What the fp16 launchers need to decide on a split: the workspace source and
+// the device's CU count.
+struct SplitEnv {
+  WorkspaceSource wsrc;
+  int64_t cus;
+};
+
+// Split-K for the WMMA kernels, applied to whatever tile the ladder chose. The
+// reduction (`total` units: taps for conv_wmma_kernel, input channels for
+// conv_window_kernel) is cut into `split` chunks of `chunk` units, a multiple of
+// `granule` (the WMMA depth), when the tile's grid has at most one block per CU
+// and the reduction is long enough that each chunk keeps at least `minLen`
+// units.
+// Not swept for fp16.
+static bool planFp16Split(const ConvParams &pr, int64_t blocks, int64_t total,
+                          int64_t granule, int64_t minLen, int64_t cus,
+                          int &split, int64_t &chunk) {
+  split = 1;
+  chunk = 0;
+  if (blocks > cus) return false;
+  const SliceSplit sp = sliceSplit(blocks, total, granule, minLen, 2 * cus,
+                                   pr.N * pr.Cout * pr.Nout * 4);
+  if (sp.split <= 1) return false;
+  split = sp.split;
+  chunk = sp.chunk;
+  return true;
+}
+
+// Adds the split-K slices (and the bias) into y, as for the scalar tiles.
+static void launchFp16SplitReduce(hipStream_t stream, const void *bias, void *y,
+                                  float *ws, const ConvParams &pr, int split) {
+  const int64_t total = pr.N * pr.Cout * pr.Nout;
+  hipLaunchKernelGGL(conv_splitk_reduce_kernel<__half>,
+                     dim3(static_cast<unsigned>((total + 255) / 256)),
+                     dim3(256), 0, stream, ws,
+                     static_cast<const __half *>(bias), static_cast<__half *>(y),
+                     total, split, pr.Cout, pr.Nout);
 }
 
 template <int BM, int BN, int WM, int WN>
 static void launchWmma(hipStream_t stream, const void *x, const void *w,
-                       const void *bias, void *y, const ConvParams &base) {
+                       const void *bias, void *y, const ConvParams &base,
+                       const SplitEnv &env) {
   constexpr int threads = (BM / (WM * kWmma)) * (BN / (WN * kWmma)) * 32;
-  const ConvParams pr = withTileGrid(base, BM, BN);
-  logPick("wmma", pr);
-  dim3 grid(swizzledGridX(pr), 1u,
+  ConvParams pr = withTileGrid(base, BM, BN);
+  int split = 1;
+  int64_t chunk = 0;
+  float *ws = nullptr;
+  const int64_t blocks =
+      static_cast<int64_t>(swizzledGridX(pr)) * pr.N * pr.group;
+  if (planFp16Split(pr, blocks, pr.K, kWmma, kSplitMinTaps, env.cus, split,
+                    chunk)) {
+    ws = env.wsrc.get(static_cast<size_t>(split) * pr.N * pr.Cout * pr.Nout * 4);
+    if (!ws) split = 1;
+  }
+  pr.kSplit = split;
+  pr.kChunk = chunk;
+  logPick(split > 1 ? "wmma+splitk" : "wmma", pr);
+  dim3 grid(swizzledGridX(pr), split > 1 ? static_cast<unsigned>(split) : 1u,
             static_cast<unsigned>(pr.N * pr.group));
   // The vectorised stage needs a whole wave's worth of column groups, so it is
   // only instantiated for the tiles wide enough to supply them.
@@ -1478,7 +1929,8 @@ static void launchWmma(hipStream_t stream, const void *x, const void *w,
                          static_cast<const __half *>(x),
                          static_cast<const __half *>(w),
                          static_cast<const __half *>(bias),
-                         static_cast<__half *>(y), pr);
+                         static_cast<__half *>(y), ws, pr);
+      if (split > 1) launchFp16SplitReduce(stream, bias, y, ws, pr, split);
       return;
     }
   }
@@ -1486,31 +1938,50 @@ static void launchWmma(hipStream_t stream, const void *x, const void *w,
                      dim3(threads), 0, stream, static_cast<const __half *>(x),
                      static_cast<const __half *>(w),
                      static_cast<const __half *>(bias),
-                     static_cast<__half *>(y), pr);
+                     static_cast<__half *>(y), ws, pr);
+  if (split > 1) launchFp16SplitReduce(stream, bias, y, ws, pr, split);
 }
 
 constexpr int kWinKMax = 3; // largest kernel extent the window kernel stages
 
-// deviceUnitCount() reports WGPs, and a WGP is two CUs, so a coverage test
-// stated in units of real compute has to double it. Kept as a named constant
-// because the two ladders below disagree about whether they want WGPs or CUs
-// and the difference is otherwise invisible at the call site.
-constexpr int kUnitsPerWgp = 2;
+// How many CUs one unit of deviceUnitCount() stands for. RDNA (wave32) reports
+// WGPs, which are two CUs each, so a coverage test stated in units of real
+// compute has to double it; CDNA (wave64) reports CUs already. Kept as a named
+// function because the two ladders below disagree about whether they want WGPs
+// or CUs and the difference is otherwise invisible at the call site.
+static int cusPerUnit() { return hipdnn_device_is_wave64() ? 1 : 2; }
 
 template <int BM, int TH, int TW, int WM, int WN>
 static void launchWindow(hipStream_t stream, const void *x, const void *w,
-                         const void *bias, void *y, const ConvParams &base) {
+                         const void *bias, void *y, const ConvParams &base,
+                         const SplitEnv &env) {
   constexpr int threads =
       (BM / (WM * kWmma)) * ((TH * TW) / (WN * kWmma)) * 32;
-  const ConvParams pr = withWindowGrid(base, BM, TH, TW);
-  logPick("window", pr);
-  dim3 grid(swizzledGridX(pr), 1u, static_cast<unsigned>(pr.N * pr.group));
+  ConvParams pr = withWindowGrid(base, BM, TH, TW);
+  int split = 1;
+  int64_t chunk = 0;
+  float *ws = nullptr;
+  const int64_t blocks =
+      static_cast<int64_t>(swizzledGridX(pr)) * pr.N * pr.group;
+  // The window kernel's reduction is over input channels, 16 at a time; keep at
+  // least two such slices (32 channels) in a chunk.
+  if (planFp16Split(pr, blocks, pr.CinPerGroup, kWmma, 2 * kWmma, env.cus,
+                    split, chunk)) {
+    ws = env.wsrc.get(static_cast<size_t>(split) * pr.N * pr.Cout * pr.Nout * 4);
+    if (!ws) split = 1;
+  }
+  pr.kSplit = split;
+  pr.kChunk = chunk;
+  logPick(split > 1 ? "window+splitk" : "window", pr);
+  dim3 grid(swizzledGridX(pr), split > 1 ? static_cast<unsigned>(split) : 1u,
+            static_cast<unsigned>(pr.N * pr.group));
   hipLaunchKernelGGL((conv_window_kernel<BM, TH, TW, WM, WN, kWinKMax>), grid,
                      dim3(threads), 0, stream,
                      static_cast<const __half *>(x),
                      static_cast<const __half *>(w),
                      static_cast<const __half *>(bias),
-                     static_cast<__half *>(y), pr);
+                     static_cast<__half *>(y), ws, pr);
+  if (split > 1) launchFp16SplitReduce(stream, bias, y, ws, pr, split);
 }
 
 template <int BM, int TH, int TW, int IMGS, int WN>
@@ -1568,6 +2039,12 @@ static bool windowCovers(const ConvParams &pr, int64_t bm, int64_t th,
   return blocks >= units;
 }
 
+// How many blocks a bm x bn tile makes for this convolution.
+static int64_t tileBlocks(const ConvParams &pr, int64_t bm, int64_t bn) {
+  return ((pr.MPerGroup + bm - 1) / bm) * ((pr.Nout + bn - 1) / bn) * pr.N *
+         pr.group;
+}
+
 // Whether a tile shape is worth using: its row block has to be fully live (a
 // block computes its whole tile whether or not the rows exist) and the grid it
 // produces has to cover the device.
@@ -1579,9 +2056,7 @@ static bool windowCovers(const ConvParams &pr, int64_t bm, int64_t th,
 // choose and this only does the arithmetic.
 static bool tileCovers(const ConvParams &pr, int64_t bm, int64_t bn,
                        int64_t units) {
-  const int64_t blocks = ((pr.MPerGroup + bm - 1) / bm) *
-                         ((pr.Nout + bn - 1) / bn) * pr.N * pr.group;
-  return blocks >= units;
+  return tileBlocks(pr, bm, bn) >= units;
 }
 
 static bool tileFits(const ConvParams &pr, int64_t bm, int64_t bn,
@@ -1589,19 +2064,27 @@ static bool tileFits(const ConvParams &pr, int64_t bm, int64_t bn,
   return pr.MPerGroup >= bm && tileCovers(pr, bm, bn, units);
 }
 
+// The WMMA kernels use the gfx11 and gfx12 matrix instructions, which are
+// wave32; on any other target they compile to a trap (HIPDNN_HAS_WMMA). Every
+// dispatch to one of them has to check this, so that fp16 falls to the scalar
+// rungs, which are templated on the element type.
+static bool wmmaSupported() { return hipdnn_device_has_wmma(); }
+
 // fp16 gets first refusal on the matrix cores; everything else, and every fp16
 // shape too small for a WMMA tile, falls through to the scalar ladder.
 template <typename T>
 static bool launchWmmaIfProfitable(hipStream_t, const void *, const void *,
                                    const void *, void *, const ConvParams &,
-                                   int64_t) {
+                                   int64_t, const WorkspaceSource &) {
   return false;
 }
 
 template <>
 bool launchWmmaIfProfitable<__half>(hipStream_t stream, const void *x,
                                     const void *w, const void *bias, void *y,
-                                    const ConvParams &pr, int64_t units) {
+                                    const ConvParams &pr, int64_t units,
+                                    const WorkspaceSource &wsrc) {
+  if (!wmmaSupported()) return false;
   // Every coverage test below is in CUs. The rungs were originally calibrated
   // against deviceUnitCount()'s WGPs, which asked each tile for half the grid
   // the test was written to demand, and the effect was not that tiles were
@@ -1621,7 +2104,8 @@ bool launchWmmaIfProfitable<__half>(hipStream_t stream, const void *x,
   // caller's second pass and its scalar rungs are now unreachable for __half.
   // That is the intent: the second pass exists to keep small shapes off
   // conv_direct, and a WMMA tile does that better than a scalar one.
-  const int64_t cus = units * kUnitsPerWgp;
+  const int64_t cus = units * cusPerUnit();
+  const SplitEnv env{wsrc, cus};
   // The 3x3 "same" convolutions take the specialised window kernel, with the
   // tile picked by map width so few of its columns fall off the map; maps up
   // to 8 wide pack two images into one 8x8 tile when there are two, and the
@@ -1665,11 +2149,11 @@ bool launchWmmaIfProfitable<__half>(hipStream_t stream, const void *x,
   // output tile makes few blocks on a 20x20 feature map.
   if (windowEligible(pr) && pr.CinPerGroup >= kWmma) {
     if (pr.MPerGroup >= 64 && windowCovers(pr, 64, 16, 16, cus)) {
-      launchWindow<64, 16, 16, 2, 4>(stream, x, w, bias, y, pr);
+      launchWindow<64, 16, 16, 2, 4>(stream, x, w, bias, y, pr, env);
       return true;
     }
     if (pr.MPerGroup >= 32) {
-      launchWindow<32, 8, 32, 2, 2>(stream, x, w, bias, y, pr);
+      launchWindow<32, 8, 32, 2, 2>(stream, x, w, bias, y, pr, env);
       return true;
     }
   }
@@ -1686,7 +2170,7 @@ bool launchWmmaIfProfitable<__half>(hipStream_t stream, const void *x,
   // reduction is long enough that hiding the filter loads is what matters, and
   // the lost occupancy dominates (whisper_l1 loses 33%).
   if (pr.MPerGroup <= 512 && tileFits(pr, 128, 256, cus)) {
-    launchWmma<128, 256, 4, 4>(stream, x, w, bias, y, pr);
+    launchWmma<128, 256, 4, 4>(stream, x, w, bias, y, pr, env);
     return true;
   }
   // A taller row tile, for the shapes with many output channels. What this buys
@@ -1697,7 +2181,7 @@ bool launchWmmaIfProfitable<__half>(hipStream_t stream, const void *x,
   // 21 MB of unique data at close to what the memory system can deliver, so
   // there is nothing to win by making it faster, only by doing less of it.
   if (tileFits(pr, 256, 128, cus)) {
-    launchWmma<256, 128, 4, 2>(stream, x, w, bias, y, pr);
+    launchWmma<256, 128, 4, 2>(stream, x, w, bias, y, pr, env);
     return true;
   }
   // No coverage test on this one, deliberately. It is the general-purpose tile
@@ -1707,7 +2191,7 @@ bool launchWmmaIfProfitable<__half>(hipStream_t stream, const void *x,
   // even at 8 blocks on a 40-CU device. Gating it only pushes those shapes onto
   // the narrow rungs, which is where the 1.3x-1.7x losses were.
   if (pr.MPerGroup >= 128) {
-    launchWmma<128, 128, 4, 2>(stream, x, w, bias, y, pr);
+    launchWmma<128, 128, 4, 2>(stream, x, w, bias, y, pr, env);
     return true;
   }
   // 64 rows, for the shapes with too few output channels for a 128-row tile but
@@ -1728,14 +2212,14 @@ bool launchWmmaIfProfitable<__half>(hipStream_t stream, const void *x,
   // esrgan is the shape that wants it: 69 of its convs are 192->64 at 250x250,
   // its most expensive by a wide margin, and they sit exactly on this rung.
   if (tileFits(pr, 64, 256, cus)) {
-    launchWmma<64, 256, 2, 4>(stream, x, w, bias, y, pr);
+    launchWmma<64, 256, 2, 4>(stream, x, w, bias, y, pr, env);
     return true;
   }
   // Narrow row block for the grouped and low-channel-count shapes -- the audio
   // encoder's second conv has 32 output channels and would throw away three
   // quarters of a 128-row tile.
   if (tileFits(pr, 32, 256, cus)) {
-    launchWmma<32, 256, 2, 2>(stream, x, w, bias, y, pr);
+    launchWmma<32, 256, 2, 2>(stream, x, w, bias, y, pr, env);
     return true;
   }
   // Fewer output channels than any tile above has rows. The alternative is
@@ -1753,17 +2237,195 @@ bool launchWmmaIfProfitable<__half>(hipStream_t stream, const void *x,
   // With the tests above stated in CUs two yolov5lu shapes fell off the end,
   // and the scalar path is not what a shape the matrix cores can take should
   // get -- a tile that wastes most of its rows still beats conv_direct.
-  launchWmma<16, 256, 1, 2>(stream, x, w, bias, y, pr);
+  launchWmma<16, 256, 1, 2>(stream, x, w, bias, y, pr, env);
   return true;
+}
+
+// ---------------------------------------------------------------------------
+// Split-K for the scalar tiles
+// ---------------------------------------------------------------------------
+//
+// A convolution with few output positions and a long reduction -- a 3x3 over
+// 512 channels at 7x7 is K = 4608 for only 49 columns -- makes a handful of
+// blocks under every tile, so most of the device idles while each block walks
+// the whole reduction. Cutting the reduction across blockIdx.y turns that
+// length into parallelism: each slice writes a partial sum to the workspace and
+// a small reduce kernel adds them (and the bias).
+//
+// The cost is a round trip through the workspace and a second launch, so it is
+// only worth it when the tile grid is badly short of the device, and the slices
+// must stay long enough to amortise their own prologue.
+
+// The tiles split-K may use, widest first. The planner reads bm and bn from a
+// row and launchSplitK instantiates the kernel with all four from the same row,
+// so the two cannot drift apart.
+struct SplitTile {
+  int bm, bn, tm, tn;
+};
+constexpr SplitTile kSplitTiles[] = {
+    {128, 128, 8, 8}, {64, 64, 4, 4}, {32, 128, 2, 8}, {32, 32, 2, 2}};
+constexpr int kSplitTileCount =
+    static_cast<int>(sizeof(kSplitTiles) / sizeof(kSplitTiles[0]));
+
+struct SplitPlan {
+  int tile = -1; // index into kSplitTiles; -1 = do not split
+  int split = 1;
+  int64_t chunk = 0;
+};
+
+// Picks a tile and a split for a grid short of `target`, two blocks per CU. The
+// ladder asks one per unit, so some shapes it would accept split here. Tiles are
+// tried widest first, and the first that reaches `target` blocks wins -- a wider
+// tile does more FMAs per LDS read -- otherwise the one that gets closest.
+// Tiles more than twice as wide as the output are skipped: a 128-column tile on
+// a 49-column output spends most of every block on columns that do not exist.
+// `*outBytes` is the workspace the returned plan needs.
+static SplitPlan planSplitK(const ConvParams &pr, int64_t cus,
+                            int64_t *outBytes) {
+  SplitPlan best;
+  *outBytes = 0;
+  if (pr.MPerGroup < 32 || pr.K < 2 * kSplitMinTaps) return best;
+  const int64_t target = 2 * cus;
+  const int64_t bytesPerSlice = pr.N * pr.Cout * pr.Nout * 4;
+  int64_t bestBlocks = 0;
+  for (int id = 0; id < kSplitTileCount; ++id) {
+    const SplitTile &c = kSplitTiles[id];
+    if (pr.MPerGroup < c.bm) continue;
+    if (c.bn > 2 * pr.Nout) continue;
+    const int64_t blocks = tileBlocks(pr, c.bm, c.bn);
+    // A chunk is a multiple of BK: see the kernel.
+    const SliceSplit sp = sliceSplit(blocks, pr.K, kBK, kSplitMinTaps, target,
+                                     bytesPerSlice);
+    if (blocks * sp.split > bestBlocks) {
+      bestBlocks = blocks * sp.split;
+      best.tile = id;
+      best.split = sp.split;
+      best.chunk = sp.chunk;
+    }
+    if (blocks * sp.split >= target) break;
+  }
+  if (best.tile < 0 || best.split <= 1) return SplitPlan{};
+  *outBytes = best.split * bytesPerSlice;
+  return best;
+}
+
+// The element types the scalar split-K path may run for. A type is added here
+// together with a numeric test that reaches it, not because the shared
+// template happens to compile for it: the path is correct only for the types it
+// has been run on. bf16 is left out because no bf16 convolution can reach the
+// runtime from a model yet, so nothing could exercise it.
+template <typename T>
+struct SplitKValidated : std::false_type {};
+template <>
+struct SplitKValidated<float> : std::true_type {};
+
+template <typename T, int Id>
+static void launchSplitTile(hipStream_t stream, const void *x, const void *w,
+                            const void *bias, void *y, const ConvParams &pr,
+                            const SplitPlan &plan, float *ws) {
+  constexpr SplitTile t = kSplitTiles[Id];
+  launchTile<T, t.bm, t.bn, t.tm, t.tn>(stream, x, w, bias, y, pr, plan.split,
+                                        plan.chunk, ws);
+}
+
+// Launches the row of kSplitTiles that `plan.tile` names; false if there is no
+// such row.
+template <typename T, int... Ids>
+static bool dispatchSplitTile(std::integer_sequence<int, Ids...>,
+                              hipStream_t stream, const void *x, const void *w,
+                              const void *bias, void *y, const ConvParams &pr,
+                              const SplitPlan &plan, float *ws) {
+  return ((plan.tile == Ids
+               ? (launchSplitTile<T, Ids>(stream, x, w, bias, y, pr, plan, ws),
+                  true)
+               : false) ||
+          ...);
+}
+
+template <typename T>
+static hipError_t launchSplitK(hipStream_t stream, const void *x,
+                               const void *w, const void *bias, void *y,
+                               const ConvParams &pr, const SplitPlan &plan,
+                               float *ws) {
+  static_assert(SplitKValidated<T>::value,
+                "split-K is enabled per element type; add this one to "
+                "SplitKValidated together with a test that reaches it");
+  if (!dispatchSplitTile<T>(std::make_integer_sequence<int, kSplitTileCount>{},
+                            stream, x, w, bias, y, pr, plan, ws)) {
+    // The planner only returns rows of kSplitTiles, so this is a bug, and
+    // running any other tile would give a result nobody planned for.
+    fprintf(stderr,
+            "[custom_kernels] hip_conv: split-K plan names tile %d of %d\n",
+            plan.tile, kSplitTileCount);
+    return hipErrorInvalidValue;
+  }
+  return hipSuccess;
+}
+
+// Whether a convolution is the plain GEMM conv1x1_wmma_kernel computes: unit
+// stride, no padding, so the output grid is the input grid and X is the B
+// matrix as it lies. A is read with 16-byte loads and B with up to 16-byte ones,
+// so the reduction must be a multiple of 8 and both tensors 16-byte aligned.
+//
+// It also wants a reduction deep enough to use its 64-tap step: with K = 64 the
+// pipeline never gets going (one chunk, nothing to overlap) and with 32 half of
+// it is padding, and the general kernel is as fast or faster there.
+constexpr int64_t kConv1x1MinK = 128;
+
+static bool conv1x1Eligible(const ConvParams &pr, const void *x,
+                            const void *w) {
+  return pr.kvol == 1 && pr.s0 == 1 && pr.s1 == 1 && pr.s2 == 1 && pr.p0 == 0 &&
+         pr.p1 == 0 && pr.p2 == 0 && pr.Nout == pr.inPlane &&
+         pr.CinPerGroup % 8 == 0 && pr.CinPerGroup >= kConv1x1MinK &&
+         ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w)) &
+          15) == 0;
+}
+
+template <int VECB>
+static void launchConv1x1Vec(hipStream_t stream, const void *x, const void *w,
+                             const void *bias, void *y, const ConvParams &pr) {
+  constexpr int kBM = 64, kBN = 64, kBKDepth = 64, kWavesM = 2, kWavesN = 2;
+  logPick("1x1", pr);
+  dim3 grid(static_cast<unsigned>((pr.Nout + kBN - 1) / kBN),
+            static_cast<unsigned>((pr.MPerGroup + kBM - 1) / kBM),
+            static_cast<unsigned>(pr.N * pr.group));
+  hipLaunchKernelGGL(
+      (conv1x1_wmma_kernel<kBM, kBN, kBKDepth, kWavesM, kWavesN, VECB>), grid,
+      dim3(kWavesM * kWavesN * 32), 0, stream, static_cast<const __half *>(x),
+      static_cast<const __half *>(w), static_cast<const __half *>(bias),
+      static_cast<__half *>(y), pr);
+}
+
+static void launchConv1x1(hipStream_t stream, const void *x, const void *w,
+                          const void *bias, void *y, const ConvParams &pr) {
+  if (pr.Nout % 8 == 0)
+    launchConv1x1Vec<8>(stream, x, w, bias, y, pr);
+  else if (pr.Nout % 4 == 0)
+    launchConv1x1Vec<4>(stream, x, w, bias, y, pr);
+  else
+    launchConv1x1Vec<1>(stream, x, w, bias, y, pr);
+}
+
+// Whether a convolution too narrow for every scalar tile is big enough for a
+// tile to beat conv_direct. Below about a million multiply-accumulates the
+// whole problem is a few microseconds and launch overhead decides, so the
+// simple kernel stays.
+static bool smallMTileWorthwhile(const ConvParams &pr) {
+  constexpr int64_t kMinMacs = int64_t(1) << 20;
+  return pr.N * pr.Cout * pr.Nout * pr.K >= kMinMacs;
 }
 
 template <typename T>
 static int launch(hipStream_t stream, const void *x, const void *w,
-                  const void *bias, void *y, const ConvParams &pr) {
+                  const void *bias, void *y, const ConvParams &pr,
+                  const WorkspaceSource &wsrc) {
   const int64_t totalOut = pr.N * pr.Cout * pr.Nout;
   if (totalOut <= 0 || pr.K <= 0) return 0;
+  (void)hipGetLastError(); // so the check after the launch sees only ours
 
   const int64_t units = deviceUnitCount();
+
+  (void)hipGetLastError();
 
   // Depthwise first: M == 1 per group clears no tile in the ladder, and the
   // contraction is shared by the whole block, which neither tiled kernel can
@@ -1779,9 +2441,41 @@ static int launch(hipStream_t stream, const void *x, const void *w,
     return static_cast<int>(derr);
   }
 
+  if constexpr (std::is_same<T, __half>::value) {
+    // A WMMA kernel like the ladder's, so it needs the same device check.
+    if (wmmaSupported() && conv1x1Eligible(pr, x, w)) {
+      launchConv1x1(stream, x, w, bias, y, pr);
+      const hipError_t cerr = hipGetLastError();
+      if (cerr != hipSuccess)
+        fprintf(stderr, "[custom_kernels] hip_conv 1x1 launch failed: %s\n",
+                hipGetErrorString(cerr));
+      return static_cast<int>(cerr);
+    }
+  }
+
+  // Split-K, for grids short of two blocks per CU. fp16 has its own kernels
+  // below.
+  if constexpr (SplitKValidated<T>::value) {
+    int64_t wsBytes = 0;
+    const SplitPlan plan = planSplitK(pr, units * cusPerUnit(), &wsBytes);
+    if (plan.tile >= 0) {
+      if (float *ws = wsrc.get(static_cast<size_t>(wsBytes))) {
+        hipError_t serr = launchSplitK<T>(stream, x, w, bias, y, pr, plan, ws);
+        if (serr == hipSuccess)
+          serr = hipGetLastError();
+        if (serr != hipSuccess)
+          fprintf(stderr, "[custom_kernels] hip_conv split-K launch failed: %s\n",
+                  hipGetErrorString(serr));
+        return static_cast<int>(serr);
+      }
+    }
+  }
+
   // Two passes over the ladder. The first asks a tile shape to cover the
-  // device; the second takes the widest tile whose rows are live and accepts
-  // whatever grid that gives.
+  // device. The second accepts whatever grid it gets: the 32x128 or 32x32 tile
+  // by block count, or for outputs narrower than any tile the 64x64 tile with
+  // dead rows (once the problem is large enough to beat it) and conv_direct
+  // below that.
   //
   // The second pass exists because coverage is the wrong thing to insist on
   // when the problem is small. A shape with few output channels over a small
@@ -1796,19 +2490,19 @@ static int launch(hipStream_t stream, const void *x, const void *w,
   // running a kernel without it.
   for (int pass = 0; pass < 2; ++pass) {
     const int64_t need = pass == 0 ? units : 1;
-    if (launchWmmaIfProfitable<T>(stream, x, w, bias, y, pr, need)) {
+    if (launchWmmaIfProfitable<T>(stream, x, w, bias, y, pr, need, wsrc)) {
       hipError_t err = hipGetLastError();
       if (err != hipSuccess)
         fprintf(stderr, "[custom_kernels] hip_conv launch failed: %s\n",
                 hipGetErrorString(err));
       return static_cast<int>(err);
     }
-    // Widest scalar tile that fits, then narrower ones. A wider tile does more
-    // FMAs per LDS read -- 8x8 does 64 per 16, where 4x4 does 16 per 8 -- and
-    // measured across simplebev's 31 shapes the widest one that fits is indeed
-    // the fastest: 277 ms on 128x128 against 335 on 64x64 and 612 on 32x128,
-    // and the ladder lands within noise of picking the best tile for every
-    // shape individually.
+    // Pass 0: widest scalar tile that covers the device, then narrower ones. A
+    // wider tile does more FMAs per LDS read -- 8x8 does 64 per 16, where 4x4
+    // does 16 per 8 -- and measured across simplebev's 31 shapes the widest one
+    // that fits is indeed the fastest: 277 ms on 128x128 against 335 on 64x64
+    // and 612 on 32x128, and the ladder lands within noise of picking the best
+    // tile for every shape individually.
     //
     // That ordering was wrong for as long as the register tile spilled. With
     // the contraction loop fully unrolled the 8x8 tile ran at 5 waves/SIMD out
@@ -1816,29 +2510,51 @@ static int launch(hipStream_t stream, const void *x, const void *w,
     // tile is better" and is really "the wide tile is broken". The unroll
     // comment in conv_tiled_kernel has the numbers. Reorder these rungs only
     // against a sweep taken with a kernel that does not spill.
-    if (tileFits(pr, 128, 128, need)) {
-      launchTile<T, 128, 128, 8, 8>(stream, x, w, bias, y, pr);
+    if (pass == 0) {
+      if (tileFits(pr, 128, 128, units)) {
+        launchTile<T, 128, 128, 8, 8>(stream, x, w, bias, y, pr);
+        break;
+      }
+      if (tileFits(pr, 64, 64, units)) {
+        launchTile<T, 64, 64, 4, 4>(stream, x, w, bias, y, pr);
+        break;
+      }
+      if (tileFits(pr, 32, 128, units)) {
+        launchTile<T, 32, 128, 2, 8>(stream, x, w, bias, y, pr);
+        break;
+      }
+      continue;
+    }
+
+    // Pass 1: no tile covers the device, so the widest-first order above would
+    // leave most of it idle: a 256-channel 14x14 output is 4 blocks at 128x128
+    // but 56 at 32x32. Take the 32x128 tile, or the 32x32 tile when it makes
+    // more than twice as many blocks, since its register tile does half the
+    // FMAs per LDS read. A 64x64 or 128x128 tile never makes more blocks than
+    // 32x32, since each of its sides is at least as long, so they are not
+    // candidates here.
+    if (pr.MPerGroup >= 32) {
+      if (tileBlocks(pr, 32, 32) > 2 * tileBlocks(pr, 32, 128)) {
+        launchTile<T, 32, 32, 2, 2>(stream, x, w, bias, y, pr);
+      } else {
+        launchTile<T, 32, 128, 2, 8>(stream, x, w, bias, y, pr);
+      }
       break;
     }
-    if (tileFits(pr, 64, 64, need)) {
+    if (smallMTileWorthwhile(pr)) {
+      // Fewer output channels than the smallest tile has rows. The tile still
+      // reuses each staged input slice across its block, which conv_direct does
+      // not, and its dead rows are zero-filled on load and skipped on store.
       launchTile<T, 64, 64, 4, 4>(stream, x, w, bias, y, pr);
       break;
     }
-    if (pr.MPerGroup >= 24 && tileFits(pr, 32, 128, need)) {
-      launchTile<T, 32, 128, 2, 8>(stream, x, w, bias, y, pr);
-      break;
-    }
-    if (pass == 1) {
-      logPick("direct", pr);
-      const int block = 256;
-      const int64_t grid = (totalOut + block - 1) / block;
-      hipLaunchKernelGGL(conv_direct_kernel<T>,
-                         dim3(static_cast<unsigned>(grid)), dim3(block), 0,
-                         stream, static_cast<const T *>(x),
-                         static_cast<const T *>(w),
-                         static_cast<const T *>(bias), static_cast<T *>(y), pr,
-                         totalOut);
-    }
+    logPick("direct", pr);
+    const int block = 256;
+    const int64_t grid = (totalOut + block - 1) / block;
+    hipLaunchKernelGGL(conv_direct_kernel<T>, dim3(static_cast<unsigned>(grid)),
+                       dim3(block), 0, stream, static_cast<const T *>(x),
+                       static_cast<const T *>(w), static_cast<const T *>(bias),
+                       static_cast<T *>(y), pr, totalOut);
   }
 
   hipError_t err = hipGetLastError();
@@ -1951,7 +2667,8 @@ extern "C" int hip_conv(void *stream, const void *input, const void *weights,
                         int64_t k0, int64_t k1, int64_t k2, int64_t s0,
                         int64_t s1, int64_t s2, int64_t p0, int64_t p1,
                         int64_t p2, int64_t dil0, int64_t dil1, int64_t dil2,
-                        int64_t group) {
+                        int64_t group, hip_conv_workspace_fn workspace_fn,
+                        void *workspace_ctx) {
   if (spatial_rank < 1 || spatial_rank > 3) {
     fprintf(stderr, "[custom_kernels] hip_conv: unsupported spatial_rank=%d\n",
             spatial_rank);
@@ -2033,13 +2750,15 @@ extern "C" int hip_conv(void *stream, const void *input, const void *weights,
       bias ? "yes" : "null");
 
   hipStream_t hip_stream = static_cast<hipStream_t>(stream);
+  const WorkspaceSource wsrc{workspace_fn, workspace_ctx};
   switch (hip_dtype) {
     case HIP_DTYPE_FLOAT32:
-      return launch<float>(hip_stream, input, weights, bias, output, pr);
+      return launch<float>(hip_stream, input, weights, bias, output, pr, wsrc);
     case HIP_DTYPE_FLOAT16:
-      return launch<__half>(hip_stream, input, weights, bias, output, pr);
+      return launch<__half>(hip_stream, input, weights, bias, output, pr, wsrc);
     case HIP_DTYPE_BFLOAT16:
-      return launch<hip_bfloat16>(hip_stream, input, weights, bias, output, pr);
+      return launch<hip_bfloat16>(hip_stream, input, weights, bias, output, pr,
+                                  wsrc);
     default:
       fprintf(stderr, "[custom_kernels] hip_conv: unsupported dtype=%d\n",
               hip_dtype);
