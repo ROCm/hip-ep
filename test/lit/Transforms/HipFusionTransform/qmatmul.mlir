@@ -158,3 +158,57 @@ func.func @qmatmul_w8_per_column(%ctx: !hip.context,
 
   return %q : tensor<4x6xui16>
 }
+
+
+// -----
+
+// A Transpose on the dequantized B is folded into transB first, so the qmatmul
+// still fuses and carries the flag.
+// CHECK-LABEL: func.func @qmatmul_transposed_b
+// CHECK-NOT:     hip.transpose
+// CHECK:         hip.qmatmul(%{{.*}}) ins(%{{.*}}, %{{.*}} : tensor<64x128xi8>, tensor<32x128xi8>)
+// CHECK-SAME:    transB = 1 : i64
+func.func @qmatmul_transposed_b(%ctx: !hip.context,
+                                %a: tensor<64x128xi8>,
+                                %b: tensor<32x128xi8>) -> tensor<64x32xi8> {
+  %a_scale = hip.constant {value = dense<0.25> : tensor<f32>} : tensor<f32>
+  %a_zp = hip.constant {value = dense<-5> : tensor<i8>} : tensor<i8>
+  %b_scale = hip.constant {value = dense<0.125> : tensor<f32>} : tensor<f32>
+  %b_zp = hip.constant {value = dense<3> : tensor<i8>} : tensor<i8>
+  %y_scale = hip.constant {value = dense<0.5> : tensor<f32>} : tensor<f32>
+  %y_zp = hip.constant {value = dense<7> : tensor<i8>} : tensor<i8>
+
+  %e0 = tensor.empty() : tensor<64x128xf32>
+  %dq_a = hip.dequantize_linear(%ctx)
+      ins(%a, %a_scale : tensor<64x128xi8>, tensor<f32>)
+      zero_point(%a_zp : tensor<i8>)
+      outs(%e0 : tensor<64x128xf32>)
+      {axis = 1 : i64, block_size = 0 : i64} : tensor<64x128xf32>
+
+  %e1 = tensor.empty() : tensor<32x128xf32>
+  %dq_b = hip.dequantize_linear(%ctx)
+      ins(%b, %b_scale : tensor<32x128xi8>, tensor<f32>)
+      zero_point(%b_zp : tensor<i8>)
+      outs(%e1 : tensor<32x128xf32>)
+      {axis = 1 : i64, block_size = 0 : i64} : tensor<32x128xf32>
+
+  %et = tensor.empty() : tensor<128x32xf32>
+  %bt = hip.transpose(%ctx) ins(%dq_b : tensor<32x128xf32>)
+      outs(%et : tensor<128x32xf32>) {perm = [1, 0]} : tensor<128x32xf32>
+
+  %e2 = tensor.empty() : tensor<64x32xf32>
+  %prod = hip.matmul(%ctx)
+    ins(%dq_a, %bt : tensor<64x128xf32>, tensor<128x32xf32>)
+    outs(%e2 : tensor<64x32xf32>)
+    {transA = 0 : i64, transB = 0 : i64} : tensor<64x32xf32>
+
+  %e3 = tensor.empty() : tensor<64x32xi8>
+  %q = hip.quantize_linear(%ctx)
+      ins(%prod, %y_scale : tensor<64x32xf32>, tensor<f32>)
+      zero_point(%y_zp : tensor<i8>)
+      outs(%e3 : tensor<64x32xi8>)
+      {axis = 1 : i64, block_size = 0 : i64, precision = 8 : i64,
+       saturate = 1 : i64} : tensor<64x32xi8>
+
+  return %q : tensor<64x32xi8>
+}
