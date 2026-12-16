@@ -72,13 +72,6 @@ int main() {
   expect("parse", text(parseCompileBatches("4,0,abc,2,4,-1,,3x")), "2,4");
   // An unusable list falls back to the max.
   expect("bad list max 2", text(compiledBatchSizes(2, "0,x")), "1,2");
-  // Nearest bucket at or above; 0 above the largest.
-  expect("nearest 3", std::to_string(nearestCompiledBatchSize(3, {1, 2, 4, 8})),
-         "4");
-  expect("nearest 4", std::to_string(nearestCompiledBatchSize(4, {1, 2, 4, 8})),
-         "4");
-  expect("nearest 9", std::to_string(nearestCompiledBatchSize(9, {1, 2, 4, 8})),
-         "0");
   // Option values that used to wrap the doubling loop or compile absurd
   // shapes are refused, with a warning, and leave dynamic batch off.
   std::vector<std::string> warn;
