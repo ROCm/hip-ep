@@ -155,17 +155,25 @@ jobs:
   # The merge queue waits only for required status checks. This job is the
   # one to require for the RMT build: unlike build_rmt / build it reports on
   # every run, including a documentation-only diff where build_rmt is
-  # skipped, and it fails only when build_rmt failed, which is only possible
-  # in a merge group (see windows-rmt.yml).
+  # skipped. In a merge group it passes only when build_rmt succeeded or was
+  # skipped: a failed job, and one that timed out or was cancelled (reported
+  # as cancelled), must not let the group merge without an RMT build.
+  # Elsewhere build_rmt is optional (see windows-rmt.yml), so only a failure
+  # counts.
   windows_rmt_gate:
     needs: build_rmt
     if: always() && github.event.action != 'destroyed'
     runs-on: ubuntu-latest
     steps:
-      - name: Fail when the RMT build failed
+      - name: Fail when the RMT build did not pass
         shell: bash
         env:
           RMT_RESULT: ${{ needs.build_rmt.result }}
+          EVENT: ${{ github.event_name }}
         run: |
-          echo "build_rmt: $RMT_RESULT"
-          [ "$RMT_RESULT" != "failure" ]
+          echo "build_rmt: $RMT_RESULT ($EVENT)"
+          if [ "$EVENT" = "merge_group" ]; then
+            case "$RMT_RESULT" in success | skipped) ;; *) exit 1 ;; esac
+          else
+            [ "$RMT_RESULT" != "failure" ]
+          fi
