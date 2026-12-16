@@ -3726,7 +3726,8 @@ int wrap_group_query_attention_ring_f16(
                                 past_buf_seq, host_length);
       // Only the fallback below runs the ordinary GQA mirror hook.
       if (rc == 0) {
-        const KvMirrorOnReturn kv_mirror{state, present_key, present_value, true};
+        const KvMirrorOnReturn kv_mirror{state, present_key, present_value,
+                                         true};
         return 0;
       }
       if (rc != 1)
