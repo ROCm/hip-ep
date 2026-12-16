@@ -27,6 +27,14 @@ CASES = [
     ("bhwc,hkc->bhwk", [2, 3, 4, 8], [3, 5, 8], [2, 3, 4, 5]),
     ("bhwc,wkc->bhwk", [2, 3, 4, 8], [4, 5, 8], [2, 3, 4, 5]),
     ("ij,jk->ik", [4, 8], [8, 6], [4, 6]),
+    ("bhk,bhkv->bhv", [1, 8, 32], [1, 8, 32, 16], [1, 8, 16]),
+    ("bhmk,bhk->bhm", [2, 4, 6, 5], [2, 4, 5], [2, 4, 6]),
+    # Multi-letter free group on the result.
+    ("bk,bkvw->bvw", [2, 8], [2, 8, 3, 4], [2, 3, 4]),
+    # Multi-letter contracted group.
+    ("bhkl,bhklv->bhv", [2, 3, 4, 5], [2, 3, 4, 5, 6], [2, 3, 6]),
+    # No batch letter.
+    ("k,kv->v", [8], [8, 6], [6]),
 ]
 
 
