@@ -468,10 +468,19 @@ struct PlainRows {
   /// The T at byte `byte` of row i's block `block0`, from the blocks' base
   /// and a 32-bit offset: `x` is the tile's first row's blocks and block0 a
   /// step's, so a tile's offsets stay under 4 GiB.
+  /// The address of byte `byte` of row i's block `block0` (as load's).
+  template <typename Block>
+  __device__ __forceinline__ const char *at(int block0, int i, int rowBlocks,
+                                            unsigned byte) const {
+    return x + (static_cast<unsigned>(i) * static_cast<unsigned>(rowBlocks) *
+                    sizeof(Block) +
+                static_cast<unsigned>(block0) * sizeof(Block) + byte);
+  }
   template <typename Block, typename T>
   __device__ __forceinline__ T load(int block0, int i, int rowBlocks,
                                     unsigned byte) const {
-    return loadAt<T>(x, static_cast<unsigned>(i * rowBlocks) * sizeof(Block) +
+    return loadAt<T>(x, static_cast<unsigned>(i) *
+                                static_cast<unsigned>(rowBlocks) * sizeof(Block) +
                             static_cast<unsigned>(block0) * sizeof(Block) +
                             byte);
   }
@@ -490,14 +499,22 @@ template <int Split> struct GatedRows {
     return reinterpret_cast<const Block *>(isGate ? gate : up) + block0 +
            (isGate ? i : i - Split) * rowBlocks;
   }
+  template <typename Block>
+  __device__ __forceinline__ const char *at(int block0, int i, int rowBlocks,
+                                            unsigned byte) const {
+    const bool isGate = i < Split;
+    return (isGate ? gate : up) +
+           (static_cast<unsigned>(isGate ? i : i - Split) *
+                static_cast<unsigned>(rowBlocks) * sizeof(Block) +
+            static_cast<unsigned>(block0) * sizeof(Block) + byte);
+  }
   template <typename Block, typename T>
   __device__ __forceinline__ T load(int block0, int i, int rowBlocks,
                                     unsigned byte) const {
     const bool isGate = i < Split;
     return loadAt<T>(isGate ? gate : up,
-                     static_cast<unsigned>((isGate ? i : i - Split) *
-                                           rowBlocks) *
-                             sizeof(Block) +
+                     static_cast<unsigned>(isGate ? i : i - Split) *
+                             static_cast<unsigned>(rowBlocks) * sizeof(Block) +
                          static_cast<unsigned>(block0) * sizeof(Block) + byte);
   }
 };
@@ -1230,11 +1247,14 @@ struct Halves {
   __device__ __forceinline__ void fetch(const Rows &x, int block0, int i,
                                         int rowBlocks, unsigned byte,
                                         int index) {
-    // One 32-bit read at a 2-byte boundary (as the compiler merges the two
-    // halves' reads): its halves split by bits, with no arithmetic on it.
+    // One 32-bit read at a 2-byte boundary (Q6_K's and Q8_0's words), its
+    // halves split by bits. The reduced alignment is the dereferenced
+    // typedef's own, not passed through a template argument (where it would
+    // not survive substitution); two 16-bit reads cost these formats up to
+    // 1.5x.
     using Word2 = int __attribute__((aligned(2)));
-    const Word2 w = x.template load<Block, Word2>(block0, i, rowBlocks,
-                                                  byte + 4 * index);
+    const Word2 w = *reinterpret_cast<const Word2 *>(
+        x.template at<Block>(block0, i, rowBlocks, byte + 4 * index));
     lo = static_cast<uint16_t>(w);
     hi = static_cast<uint16_t>(static_cast<unsigned>(w) >> 16);
   }
@@ -1247,7 +1267,12 @@ struct Halves {
 /// fence waits for every global read in flight (vmcnt(0) in WGP mode), which
 /// would drain the next step's prefetched reads at each barrier.
 __device__ __forceinline__ void ldsBarrier() {
+#if defined(__GFX11__) && !defined(__GFX12__)
+  // RDNA 3 / 3.5 (validated on gfx1151): s_barrier after the LDS counter.
   asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#else
+  __syncthreads();
+#endif
 }
 
 template <int Format, int I, int Warps, bool Checked> struct WeightStage {
@@ -1924,8 +1949,12 @@ __global__ void __launch_bounds__(tileThreads(Format, J), 2)
       int4 q[2][yQuadSlots];
       int w[2][yWordSlots];
     };
-    YRegs yCur;
-    YRegs yNext;
+    // Value-initialized, so the copy after each step (a half-only last fetch
+    // fills one half; the last step fetches nothing) copies no indeterminate
+    // register. The copy stays unconditional: a guarded or per-half copy
+    // costs Q5_1's narrow routed tiles ~12%.
+    YRegs yCur{};
+    YRegs yNext{};
     const auto fetch = [&](int s, YRegs &yRegs) {
       const bool shifted = partBlocks != 0 && s == steps - 1;
       const bool halfOnly = shifted && partBlocks <= halfStepBlocks;

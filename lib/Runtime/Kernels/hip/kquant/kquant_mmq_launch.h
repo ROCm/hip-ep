@@ -80,6 +80,16 @@ int launchMmqTile(hipStream_t stream, const MmqProblem &p) {
   else {
     constexpr int I = tileRows(Format, J);
     constexpr int qk = blockValues(Format);
+    // The routed loaders address a tile's rows by 32-bit byte offsets from its
+    // first row's blocks: refused when a tile's span reaches 4 GiB.
+    if (static_cast<int64_t>(I + 1) * (p.rowLength / qk) *
+            static_cast<int64_t>(blockBytes(Format)) >=
+        (int64_t{1} << 32))
+      return -1;
+    // A routed tile's table entry is (expert << 16) | tile in an int32_t,
+    // negative ones marking no tile: at most 32767 experts.
+    if (p.idsDst && p.channels > 32767)
+      return -1;
     constexpr size_t bytes = sharedBytes(Format, J);
     static bool limitRaised = false;
     if (!limitRaised) {

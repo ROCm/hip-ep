@@ -1015,12 +1015,24 @@ __global__ void __launch_bounds__(kPrepareThreads)
 /// Whether moePrepareKernel runs a routed product's prepare (its shared
 /// tables and 32-bit indices fit) - and lists the tile tables of 16 and 32
 /// columns the products then read - for `rows` routed rows of K values.
+/// The shared memory a workgroup may take on the current device (the fused
+/// preparation does not raise the kernel's limit).
+int64_t sharedMemoryPerBlock() {
+  int device = 0, bytes = 0;
+  if (hipGetDevice(&device) != hipSuccess ||
+      hipDeviceGetAttribute(&bytes, hipDeviceAttributeMaxSharedMemoryPerBlock,
+                            device) != hipSuccess)
+    return 0;
+  return bytes;
+}
+
 bool preparesInOneLaunch(int64_t rows, int64_t expertCount, int64_t K,
                          int formatId) {
   const int64_t packed = packedValues(mmqValues(K, formatId));
+  static const int64_t sharedLimit = sharedMemoryPerBlock();
   return packed > 0 &&
          (expertCount + 3 * kPrepareThreads) * int64_t{sizeof(int)} <=
-             64 * 1024 &&
+             std::min<int64_t>(64 * 1024, sharedLimit) &&
          rows * (K / HIP_Q8_1_BLOCK_ELEMENTS) * HIP_Q8_1_BLOCK_SIZE /
                  int64_t{sizeof(int)} <=
              std::numeric_limits<int>::max() &&
