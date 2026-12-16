@@ -231,6 +231,11 @@ static void printUsage(llvm::raw_ostream &os, const char *prog) {
      << "  --dump-tosa <file>   Write the TOSA MLIR handed to the rocMLIR "
         "pipeline,\n"
      << "                       then keep going.\n"
+     << "  --input-shape <name>:<d0>x<d1>x...\n"
+     << "                       Compile an ONNX input for that static shape "
+        "(as the\n"
+     << "                       EP's dynamic-batch specializations do). "
+        "Repeatable.\n"
      << "  --dump-high-level    Stop after the rocMLIR high-level pipeline "
         "and\n"
      << "                       write the rock MLIR (text) to <output> "
@@ -273,6 +278,7 @@ int main(int argc, char **argv) {
   std::string outputPath;
   std::string dumpHipPath;
   std::string dumpTosaPath;
+  std::vector<std::string> inputShapes;
   bool dumpHighLevel = false;
   std::optional<int64_t> attentionF32MinScoreBytes;
   bool autotuneFlagSeen = false;
@@ -294,6 +300,8 @@ int main(int argc, char **argv) {
       dumpHipPath = argv[++i];
     } else if (arg == "--dump-tosa" && i + 1 < argc) {
       dumpTosaPath = argv[++i];
+    } else if (arg == "--input-shape" && i + 1 < argc) {
+      inputShapes.push_back(argv[++i]);
     } else if (arg == "--dump-high-level") {
       dumpHighLevel = true;
     } else if (arg == "--verbose") {
@@ -443,6 +451,11 @@ int main(int argc, char **argv) {
                << (isOnnxInput ? "onnx" : "hip") << "\n";
   mlir::PassManager pm(module->getContext());
   if (isOnnxInput) {
+    if (!inputShapes.empty()) {
+      mlir::hip::SpecializeMainGraphInputsPassOptions specOpts;
+      specOpts.inputShapes.assign(inputShapes.begin(), inputShapes.end());
+      pm.addPass(mlir::hip::createSpecializeMainGraphInputsPass(specOpts));
+    }
     pm.addPass(mlir::hip::createSimplifyOnnxPass());
     pm.addPass(mlir::hip::createHipAddContextArgPass());
     pm.addPass(mlir::hip::createOnnxLoopOutlinePass());
@@ -450,11 +463,19 @@ int main(int argc, char **argv) {
     pm.addPass(mlir::hip::createOnnxIfOutlinePass());
     pm.addPass(mlir::hip::createInferLoopBodyShapesPass());
     pm.addPass(mlir::hip::createConvertOnnxToHipPass());
+    if (!inputShapes.empty()) {
+      pm.addPass(mlir::createCanonicalizerPass());
+      pm.addNestedPass<mlir::func::FuncOp>(
+          mlir::hip::createRefineStaticReshapesPass());
+    }
   }
   // rocMLIR has no transposed-convolution anchor, so split conv_transpose into
   // plain convolutions before the rocMLIR fusion outlines a kernel around it.
   pm.addNestedPass<mlir::func::FuncOp>(
       mlir::hip::createDecomposeConvTransposePass());
+  pm.addPass(mlir::createCanonicalizerPass());
+  if (!inputShapes.empty())
+    pm.addPass(mlir::hip::createReportResidualDynamicPass());
   // The same arch and gemm accelerated types as CompilerDriver, so an offline
   // compile forms the same kernels (gemm-elementwise-gemm needs the types).
   const std::string arch = mlir::hip::resolveRocMlirArch();

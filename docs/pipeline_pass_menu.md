@@ -261,6 +261,9 @@ ONNX-to-HIP tail; the others do not. The fusion design is in
 | `hip-inline-rocmlir-elementwise` | func.func | Put the body of each `hip.rocmlir_elementwise` back in its block. For tests and replays. |
 | `hip-rocmlir-fusion-report` | module | Append one JSON line for each kernel and host function to the `report` file. |
 | `convert-hip-to-tosa` | func.func | Lower the outlined kernel bodies from HIP ops to TOSA. |
+| `hip-specialize-main-graph-inputs` | module | Give `@main_graph` arguments the static shapes of `input-shapes` (`<name>:<d0>x<d1>x...`, by `onnx.name`) with a `tensor.cast` back to the old type. Runs before any pipeline when `CompilationOptions.input_shapes` is set; see [compilation-options.md](design/compilation-options.md#input-shape-specialization). |
+| `hip-refine-static-reshapes` | func.func | Give a `tensor.reshape` with a constant, nonnegative shape operand its static result type, casting back for its readers. Runs after the rocMLIR head of a specialized compile only. |
+| `hip-report-residual-dynamic` | module | Count the conv / gemm / matmul ops of `@main_graph` left with a dynamic operand, set `hip.residual_dynamic` and print it. Runs before the fusion of a specialized compile only. |
 
 Order matters: `hip-decompose-conv-transpose` and
 `hip-decompose-multi-head-attention` must run **before** the fusion.

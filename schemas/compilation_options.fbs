@@ -31,6 +31,10 @@ table CompilationOptions {
   // HIPDNN_EP_ROCMLIR and HIPDNN_EP_ROCMLIR_AUTOTUNE (hip-compiler and other
   // callers without provider options).
   rocmlir: RocMlirSelection;
+  // Compile for these static input shapes, each "<name>:<d0>x<d1>x..." with
+  // <name> the @main_graph argument's onnx.name (hip-specialize-main-graph-
+  // inputs). Empty: compile the shapes the model declares.
+  input_shapes: [string];
 }
 
 root_type CompilationOptions;

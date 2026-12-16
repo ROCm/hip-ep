@@ -497,6 +497,22 @@ bool CompilerDriver::runMLIRPasses(
   // space and the LUT decision all see the same session values.
   const RocMlirSettings rocMlir = rocMlirSettingsFor(options);
 
+  // input_shapes: compile for those static shapes. It runs on the ONNX IR
+  // before any pipeline, so every arm (and a HIPDNN_EP_PIPELINE override)
+  // sees the static argument types.
+  const bool specialize = !options.input_shapes.empty();
+  if (specialize) {
+    mlir::PassManager specPm(module.getContext());
+    mlir::hip::SpecializeMainGraphInputsPassOptions specOpts;
+    specOpts.inputShapes.assign(options.input_shapes.begin(),
+                                options.input_shapes.end());
+    specPm.addPass(mlir::hip::createSpecializeMainGraphInputsPass(specOpts));
+    if (mlir::failed(specPm.run(module))) {
+      error_message = "hip-specialize-main-graph-inputs failed";
+      return false;
+    }
+  }
+
   if (hipdnn_ep_timing_enabled())
     pm.enableTiming();
 
@@ -587,6 +603,16 @@ bool CompilerDriver::runMLIRPasses(
     {
       mlir::PassManager headPm(module.getContext());
       mlir::hip::buildOnnxToHipPipelineHead(headPm);
+      // A specialized compile: canonicalization folds the converted Reshape
+      // shape arithmetic to constants, those Reshapes (still typed with the
+      // model's dynamic result) become static, and a second canonicalization
+      // carries the static sizes on to the ops the fusion anchors on.
+      if (specialize) {
+        headPm.addPass(mlir::createCanonicalizerPass());
+        headPm.addNestedPass<mlir::func::FuncOp>(
+            mlir::hip::createRefineStaticReshapesPass());
+        headPm.addPass(mlir::createCanonicalizerPass());
+      }
       // rocMLIR convolutions run in proportion to their outputs, so here a
       // slice that steps over output positions also becomes the stride of
       // the convolution it reads (the shared head leaves the step).
@@ -597,6 +623,9 @@ bool CompilerDriver::runMLIRPasses(
       // outline a kernel around it.
       headPm.addNestedPass<mlir::func::FuncOp>(
           mlir::hip::createDecomposeConvTransposePass());
+      headPm.addPass(mlir::createCanonicalizerPass());
+      if (specialize)
+        headPm.addPass(mlir::hip::createReportResidualDynamicPass());
       // rocMLIR never sees hip.multi_head_attention: HipToTosa's converter
       // runs only inside an outlined kernel, and this op is not an anchor.
       // Split the static separate-QKV form into matmuls first. A large f16

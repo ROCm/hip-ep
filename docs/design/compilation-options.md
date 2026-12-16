@@ -33,6 +33,7 @@ Callers may pass `NULL` for `options_json` to accept all defaults when using the
 | `verbose` | `bool` | `false` | Enable verbose diagnostic output |
 | `constants_file` | `string` | `"constants.bin"` | Filename (relative to the `FileSystem` root) where constant weight data is written during compilation and read back at `inference_init` time. See [constant-handling-design.md](constant-handling-design.md). |
 | `rocmlir` | `RocMlirSelection` table | absent | The session's resolved rocMLIR selection (`enabled`, `autotune`, `autotune_from_option`). Absent: resolved from `HIPDNN_EP_ROCMLIR` / `HIPDNN_EP_ROCMLIR_AUTOTUNE`. See [rocMLIR selection](#rocmlir-selection). |
+| `input_shapes` | `[string]` | empty | Compile for these static input shapes, each `"<name>:<d0>x<d1>x..."`. See [Input-shape specialization](#input-shape-specialization). |
 | `output_mode` | `OutputMode` enum | `LLVM_IR` | Per-model artifact format. `LLVM_IR` (default) emits OS-portable LLVM IR (serialized as `.bc`), JIT-loaded in-process by `LlvmIrJit`. `NATIVE` emits a per-OS native `.dll`/`.so` (runtime merged at producer time, linked via `DLLLinker`) loaded via `morphizen::Plugin` (`LoadLibrary`/`dlopen`). `NATIVE` requires the CMake option `HIPDNN_EP_ENABLE_NATIVE_ARTIFACTS` (default `OFF`). See [native-vs-ir-comparison.md](../native-vs-ir-comparison.md). |
 
 The default `LLVM_IR` format produces a single OS-portable `.bc` consumed by
@@ -88,6 +89,32 @@ onnxruntime_perf_test --plugin_ep_libs "hipgpu|<install>/lib/libhipgpu.so" \
   -I -m times -r 100 model.onnx
 ```
 
+### Input-shape specialization
+
+`input_shapes` compiles a model whose inputs have dynamic dims for one static
+shape, for example a dynamic-batch model for one batch size. Each entry names a
+`@main_graph` argument by its `onnx.name` (the ONNX input name) and gives every
+dimension, for example `"images:4x3x640x640"`. Before any pipeline runs,
+`hip-specialize-main-graph-inputs` gives the argument that static type and
+feeds its readers through a `tensor.cast` back to the old type; conversion and
+canonicalization then carry the sizes through the graph. A wrong rank, a size
+that contradicts a static dim, or an unknown name fails the compile. The module
+is named `model_<shape>` so the constant files of several specializations
+compiled into one `FileSystem` stay apart.
+
+On the rocMLIR path two more passes run after the ONNX-to-HIP head, only for a
+specialized compile: after a canonicalization folds the converted shape
+arithmetic, `hip-refine-static-reshapes` gives a `tensor.reshape` with
+a constant shape its static result (an ONNX Reshape that keeps the batch as
+`-1` is converted with the model's dynamic result type), and
+`hip-report-residual-dynamic` prints
+`[hip-specialize] residual_dynamic=<n>` to stderr: the number of convolutions
+and matrix products still left with a dynamic operand, which the rocMLIR
+fusion skips. A complete specialization prints 0.
+
+The `hip-compiler` and `hip-rocmlir-compiler` CLIs take
+`--input-shape <name>:<d0>x<d1>x...` (repeatable).
+
 ---
 
 ## Usage
@@ -104,6 +131,7 @@ hip-compiler --constants-file weights.bin --constants-dir ./out -O 2 model.mlir 
 | `-O <level>` | `opt_level` |
 | `-v / --verbose` | `verbose` |
 | `--mode {LLVM_IR,NATIVE}` | `output_mode` |
+| `--input-shape <name>:<dims>` | `input_shapes` (repeatable) |
 
 `--constants-dir` is CLI-only — it sets the `DiskFileSystem` root directory and
 is never embedded in compilation options or the bitcode metadata.

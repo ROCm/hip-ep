@@ -92,6 +92,7 @@ add_library(HipDialectTransforms STATIC
   ResolveTensorDims.cpp
   RecognizePermutation.cpp
   SinkQuantize.cpp
+  SpecializeMainGraphInputs.cpp
   SplitDuplicateDpsInits.cpp
   UseOutputAllocator.cpp
 )
