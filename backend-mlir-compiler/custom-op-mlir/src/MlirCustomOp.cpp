@@ -776,7 +776,32 @@ MlirCustomOp::MlirCustomOp(
               << batch_inputs_.size() << " batch inputs, "
               << (metadata_.batch_independent() ? "padding allowed"
                                                 : "no padding");
+    warn_if_buckets_differ_from_options();
   }
+}
+
+// An EPContext model carries the buckets it was built with, whatever this
+// session asks for: a session that sets max_dynamic_batch / compile_batches
+// and loads a model built with other buckets would otherwise serve its
+// batches differently without a word. (ORT's compatibility-info hook cannot
+// report it: MorphiZen's validation only asks backend plugins, and this
+// backend has none.)
+void MlirCustomOp::warn_if_buckets_differ_from_options() const {
+  const auto request = mlir_compiler_utils::readDynamicBatchRequest(
+      [&](const char *option, const char *env) {
+        auto value = context_->get_provider_option(option);
+        return value ? *value : hipdnn_ep::env_string(env);
+      });
+  std::string compiled, wanted;
+  for (const auto &[batch, spec] : specializations_)
+    if (spec.bucket)
+      compiled += (compiled.empty() ? "" : ",") + std::to_string(batch);
+  for (size_t batch : request.buckets)
+    wanted += (wanted.empty() ? "" : ",") + std::to_string(batch);
+  if (!wanted.empty() && wanted != compiled)
+    LOG(WARNING) << "dynamic batch: this session asks for buckets " << wanted
+                 << " but the compiled model holds " << compiled
+                 << "; the model's buckets are used";
 }
 
 std::unique_ptr<customop::InferenceState>
@@ -1073,7 +1098,7 @@ MlirCustomOp::select_state(OrtKernelContext *context, int64_t &batch,
   }
   if (generic_warned_.insert(generic).second)
     LOG(WARNING) << "dynamic batch: " << generic
-                 << " runs the artifact compiled for dynamic shapes, which "
+                 << ": running the artifact compiled for dynamic shapes, which "
                     "has no rocMLIR kernels and is much slower";
   return *inference_state_;
 }
