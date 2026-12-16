@@ -996,7 +996,15 @@ template <typename BlockType,
                                float)>
 struct WeightFormat {
   using Block = BlockType;
-  static constexpr auto Dot = DotFunction;
+  // A function, not a pointer constant: before C++17 (the Windows kernel
+  // build) a pointer template argument must name a function.
+  __device__ __forceinline__ static float Dot(const Block &weight, int group,
+                                              const int *activationWords,
+                                              float activationScale,
+                                              float activationSum) {
+    return DotFunction(weight, group, activationWords, activationScale,
+                       activationSum);
+  }
 };
 
 template <typename Block>

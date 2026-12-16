@@ -215,7 +215,9 @@ struct Iq1SPackedGrid {
   uint32_t points[2048];
 };
 constexpr uint64_t kIq1SGridValues[2048] = {HIP_KQUANT_IQ1_S_GRID};
-constexpr Iq1SPackedGrid packIq1SGrid() {
+// Explicitly host and device: the Windows kernel build passes
+// -fno-cuda-host-device-constexpr, and a __device__ initializer calls it.
+__host__ __device__ constexpr Iq1SPackedGrid packIq1SGrid() {
   Iq1SPackedGrid grid{};
   for (int point = 0; point < 2048; ++point) {
     uint32_t packed = 0;
