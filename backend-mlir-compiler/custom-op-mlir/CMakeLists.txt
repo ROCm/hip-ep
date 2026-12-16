@@ -162,3 +162,8 @@ endif()
 set_target_properties(${LIB_NAME} PROPERTIES
   FOLDER "mlir"
 )
+
+if(HIP_EP_BATCH_FUSIONS)
+  target_compile_definitions(morphizen-custom-op-mlir PRIVATE HIP_EP_BATCH_FUSIONS)
+  target_link_libraries(morphizen-custom-op-mlir PRIVATE hip_batch_fusions)
+endif()

@@ -38,6 +38,9 @@ config.hip_ggml = @HIPDNN_GGML_LIT_FEATURE@
 if "@HIP_EP_RING_ENABLED@" == "1":
     config.available_features.add("ring-gqa")
 
+if "@HIP_EP_BATCH_FUSIONS@" == "ON":
+    config.available_features.add("hip-batch-fusions")
+
 lit.llvm.initialize(lit_config, config)
 
 # Resolve %(build_mode)s for VS multi-config generators. No-op for single-config.
