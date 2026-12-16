@@ -34,9 +34,9 @@ public:
       throw std::runtime_error("split node '" + t->name +
                                "' is read before it is made");
     // From outside: a view of an outside tensor stays a view of that
-    // tensor's own leaf (a cache read through a window), anything else is a
-    // leaf.
-    if (t->viewSrc != nullptr && t->op != "NONE")
+    // tensor's own leaf (a cache read through a window, or ggml_view_tensor's
+    // alias of it, whose op is NONE), anything else is a leaf.
+    if (t->viewSrc != nullptr)
       return addTensor(t, /*node=*/false, false);
     SplitDescription::Tensor d = tensorMetadata(t);
     d.op = "NONE";

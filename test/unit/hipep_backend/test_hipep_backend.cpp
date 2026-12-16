@@ -328,7 +328,9 @@ struct SplitDescBuilder {
       return -1;
     if (auto found = index.find(t); found != index.end())
       return found->second;
-    if (t->viewSrc != nullptr && t->op != "NONE" && nodes.count(t) == 0)
+    // ggml-hipep's rule: any view of an outside tensor, ggml_view_tensor's
+    // op-NONE alias included, stays a view.
+    if (t->viewSrc != nullptr && nodes.count(t) == 0)
       return addTensor(t, nodes, false);
     return push(t, leafDesc(t));
   }
