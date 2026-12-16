@@ -68,7 +68,7 @@ func.def public pure inline @hip_f32_layout_fits(%m: index, %n: index, %layout: 
   func.return %fits : i1
 }
 template.decl @hip.packed.codebook_columns.min_groups_per_cu() -> (index)
-func.decl pure @hip_use_codebook_columns(%n: index, %k: index, %groups_per_cu: index) -> (i1)
+func.decl pure @hip_use_codebook_columns(%format: index, %n: index, %k: index, %groups_per_cu: index) -> (i1)
 kernel.decl @packed_matmul_rows_f32_codebook_columns(%m: index, %n: index) launch(%format: index, %n: index, %k: index, %bs: index,
     %packed_size: index, %table_size: index, %a: buffer, %b: view<[%packed_size]xi8>,
     %tables: view<[%table_size]xi8>, %y: buffer)
@@ -121,10 +121,8 @@ command.def public @packed_matmul_f32_measured(%format: index, %n: index, %k: in
     %rows = scf.select %selected, %m, %zero : index
     // The FP32 row preference is legal only at M=1. The selected launch
     // receives either that one row or zero when another layout is active.
-    %staged = func.call pure @hip_decoder_staged_codebook(%format) : (index) -> (i1)
     %groups_per_cu = template.apply<@hip.packed.codebook_columns.min_groups_per_cu>() : () -> (index)
-    %enough_work = func.call pure @hip_use_codebook_columns(%n, %k, %groups_per_cu) : (index, index, index) -> (i1)
-    %use_columns = scalar.andi %staged, %enough_work : i1
+    %use_columns = func.call pure @hip_use_codebook_columns(%format, %n, %k, %groups_per_cu) : (index, index, index, index) -> (i1)
     scf.if %use_columns {
       kernel.launch @packed_matmul_rows_f32_codebook_columns[%rows, %n](%format, %n, %k, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
     } else {

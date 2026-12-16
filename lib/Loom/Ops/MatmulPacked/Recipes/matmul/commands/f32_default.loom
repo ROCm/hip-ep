@@ -41,7 +41,7 @@ func.decl pure @hip_codebook_row_tile_counts(%rows: index, %n: index, %column_gr
 kernel.decl @packed_matmul_rows_f32_codebook_batch(%active: index, %n: index) launch(%half_storage: i1, %m: index, %format: index, %n: index, %k: index, %bs: index, %ps: index, %ts: index, %a: buffer, %b: view<[%ps]xi8>, %tables: view<[%ts]xi8>, %y: buffer)
 kernel.decl @packed_matmul_rows_f32_codebook_narrow(%active: index, %n: index) launch(%half_storage: i1, %m: index, %format: index, %n: index, %k: index, %bs: index, %ps: index, %ts: index, %a: buffer, %b: view<[%ps]xi8>, %tables: view<[%ts]xi8>, %y: buffer)
 template.decl @hip.packed.codebook_columns.min_groups_per_cu() -> (index)
-func.decl pure @hip_use_codebook_columns(%n: index, %k: index, %groups_per_cu: index) -> (i1)
+func.decl pure @hip_use_codebook_columns(%format: index, %n: index, %k: index, %groups_per_cu: index) -> (i1)
 kernel.decl @packed_matmul_rows_f32_f16(%m: index, %n: index) launch(%half_storage: i1, %defer_scale: i1, %format: index, %n: index, %k: index,
     %block_elements: index, %block_bytes: index,
     %packed_size: index, %table_size: index,
@@ -117,8 +117,7 @@ command.def public @packed_matmul_f32_default(%format: index, %n: index, %k: ind
     } else {
       %one = index.constant 1 : index
       %groups_per_cu = template.apply<@hip.packed.codebook_columns.min_groups_per_cu>() : () -> (index)
-      %enough_work = func.call pure @hip_use_codebook_columns(%n, %k, %groups_per_cu) : (index, index, index) -> (i1)
-      %eligible = scalar.andi %staged_codebook, %enough_work : i1
+      %eligible = func.call pure @hip_use_codebook_columns(%format, %n, %k, %groups_per_cu) : (index, index, index, index) -> (i1)
       %full_storage = scalar.xori %half_storage, %enabled : i1
       %ordinary = scalar.andi %eligible, %full_storage : i1
       %decode = index.cmp eq, %row_m, %one : index

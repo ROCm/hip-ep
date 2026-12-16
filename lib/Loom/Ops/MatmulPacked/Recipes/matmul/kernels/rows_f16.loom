@@ -15,7 +15,7 @@
 target.decl @hip_wave64
 func.decl @hip_decode(%format: index, %s: index, %b: view<[%s]xi8>,
     %e: index, %ts: index, %t: view<[%ts]xi8>) -> (f32)
-func.decl @hip_dot_native_block(%format: index, %large_grid: i1, %k: index, %row: index, %col: index,
+func.decl @hip_dot_native_block(%format: index, %large_grid: i1, %full_column_group: i1, %k: index, %row: index, %col: index,
     %lane: index, %wave_width: index, %as: index, %ps: index, %bs: index, %ts: index, %be: index,
     %outer_unroll: index, %half_storage: i1, %half_operands: i1,
     %a: buffer, %b: view<[%ps]xi8>, %t: view<[%ts]xi8>) -> (f32)
@@ -62,7 +62,9 @@ kernel.def target(@hip_wave64) @packed_matmul_rows_f16(%m: index, %n: index) {
       // activation storage and explicit operand policy vary; sums stay F32.
       // Keep that policy bit even when Q1 scales need no extra rounding.
       %half_storage = scalar.constant true : i1
-      %partial = func.call @hip_dot_native_block(%format, %half_storage, %k, %row, %col, %lane, %width, %k, %packed_size, %block_bytes, %table_size, %block_elements, %one, %half_storage, %round_operands, %a, %b, %tables) : (index, i1, index, index, index, index, index, index, index, index, index, index, index, i1, i1, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>) -> (f32)
+      // With fewer columns than waves, use ordinary packets for the independent row.
+      %full_column_group = index.cmp uge, %n, %four : index
+      %partial = func.call @hip_dot_native_block(%format, %half_storage, %full_column_group, %k, %row, %col, %lane, %width, %k, %packed_size, %block_bytes, %table_size, %block_elements, %one, %half_storage, %round_operands, %a, %b, %tables) : (index, i1, i1, index, index, index, index, index, index, index, index, index, index, index, i1, i1, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>) -> (f32)
       %combined = kernel.subgroup.reduce<addf> %partial : f32
       scf.yield %combined : f32
     } else {

@@ -18,8 +18,9 @@ func.decl pure @hip_decoder_one_bit_codes(%format: index) -> (i1)
 func.decl pure @hip_decoder_cached_two_bit_scales(%format: index) -> (i1)
 func.decl pure @hip_decoder_preloads_activation(%format: index) -> (i1)
 func.decl pure @hip_decoder_f16_rounded_weights(%format: index) -> (i1)
-func.decl @hip_decode4(%format: index, %s: index, %b: view<[%s]xi8>, %e: index,
-    %ts: index, %t: view<[%ts]xi8>) -> (vector<4xf32>)
+func.decl pure @hip_decoder_adjacent_row_packets(%format: index, %half_storage: i1, %use_row_packets: i1) -> (i1)
+func.decl @hip_decode_row_packets(%format: index, %half_storage: i1, %packed_coefficients: i1, %use_row_packets: i1, %single_column: i1, %adjacent: i1, %s: index, %b: view<[%s]xi8>,
+    %e0: index, %e1: index, %ts: index, %t: view<[%ts]xi8>) -> (vector<4xf32>, vector<4xf32>)
 func.decl @hip_decode4_f16_rounded(%s: index, %b: view<[%s]xi8>,
     %e: index) -> (vector<4xf32>)
 func.decl @hip_scale_min_header(%format: index, %s: index,
@@ -188,14 +189,14 @@ func.def public inline @hip_accumulate4(%half_operands: i1,
   func.return %sum : vector<4xf32>
 }
 
-func.def public inline @hip_dot_native_block(%format: index, %large_grid: i1, %k: index, %row: index, %col: index,
+func.def public inline @hip_dot_native_block(%format: index, %large_grid: i1, %full_column_group: i1, %k: index, %row: index, %col: index,
     %lane: index, %wave_width: index, %as: index, %ps: index, %bs: index, %ts: index, %be: index,
     %outer_unroll: index, %half_storage: i1, %half_operands: i1,
     %a: buffer, %b: view<[%ps]xi8>, %t: view<[%ts]xi8>) -> (f32) {
   %eight = index.constant 8 : index
-  %sum = func.call @hip_dot_native_block_scheduled(%format, %large_grid, %k, %row, %col, %lane,
+  %sum = func.call @hip_dot_native_block_scheduled(%format, %large_grid, %full_column_group, %k, %row, %col, %lane,
       %wave_width, %as, %ps, %bs, %ts, %be, %outer_unroll, %eight, %half_storage,
-      %half_operands, %a, %b, %t) : (index, i1, index, index, index, index, index, index,
+      %half_operands, %a, %b, %t) : (index, i1, i1, index, index, index, index, index, index,
       index, index, index, index, index, index, i1, i1, buffer, view<[%ps]xi8>, view<[%ts]xi8>) -> (f32)
   func.return %sum : f32
 }
@@ -206,7 +207,7 @@ func.def public inline @hip_dot_native_block(%format: index, %large_grid: i1, %k
 // Lane groups advance through blocks in ascending tiles, skipping absent blocks in the last tile.
 // Each lane accumulates four component chains. Return (c0+c1)+(c2+c3) before the kernel's subgroup reduction.
 // outer_unroll is a static schedule choice; it does not change accumulator order.
-func.def public inline @hip_dot_native_block_scheduled(%format: index, %large_grid: i1, %k: index, %row: index, %col: index,
+func.def public inline @hip_dot_native_block_scheduled(%format: index, %large_grid: i1, %full_column_group: i1, %k: index, %row: index, %col: index,
     %lane: index, %wave_width: index, %as: index, %ps: index, %bs: index, %ts: index, %be: index,
     %outer_unroll: index, %large_block_lanes: index, %half_storage: i1, %half_operands: i1,
     %a: buffer, %b: view<[%ps]xi8>, %t: view<[%ts]xi8>) -> (f32) {
@@ -229,7 +230,14 @@ func.def public inline @hip_dot_native_block_scheduled(%format: index, %large_gr
   // A short reduction or a narrow column grid favors individual packet
   // reads. Longer traversals on a full grid can amortize a whole-block load.
   %multiple_tiles = index.cmp ugt, %tiles, %c1 : index
+  %single_column = scalar.constant true : i1
   %reuse_row_block = scalar.andi %large_grid, %multiple_tiles : i1
+  // This traversal must carry a lane-validity mask when its last wave is
+  // incomplete. The decoder can select compact packets for these reductions.
+  %residual = index.rem %blocks, %blocks_per_wave : index
+  %partial = index.cmp ne, %residual, %c0 : index
+  %mixed_tiles = scalar.andi %multiple_tiles, %partial : i1
+  %packed_coefficients = scalar.andi %half_operands, %mixed_tiles : i1
   %zero = vector.splatf 0.0 : vector<4xf32>
   %sum = scf.for %tile = [%c0 to %tiles step %c1](%acc = %zero : vector<4xf32>) -> (vector<4xf32>) unroll(%outer_unroll) {
     %packet = index.madd %tile, %blocks_per_wave, %lane_block : index
@@ -238,7 +246,7 @@ func.def public inline @hip_dot_native_block_scheduled(%format: index, %large_gr
       %block_index = index.madd %col, %blocks, %packet : index
       %offset = index.mul %block_index, %bs : index
       %packed = view.subview %b[%offset] : view<[%ps]xi8> -> view<[%bs]xi8>
-      %block_sum = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %reuse_row_block, %row_origin, %packed, %t, %a, %acc) : (index, index, index, index, index, index, index, index, i1, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
+      %block_sum = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %full_column_group, %single_column, %reuse_row_block, %packed_coefficients, %row_origin, %packed, %t, %a, %acc) : (index, index, index, index, index, index, index, index, i1, i1, i1, i1, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
       scf.yield %block_sum : vector<4xf32>
     } else { scf.yield %acc : vector<4xf32> }
     scf.yield %next : vector<4xf32>
@@ -273,7 +281,9 @@ func.def public inline @hip_dot_native_block_rows(%format: index, %k: index, %ti
   %c1 = index.constant 1 : index
   %c4 = index.constant 4 : index
   %c32 = index.constant 32 : index
-  %reuse_row_block = index.cmp eq, %tile_rows, %c1 : index
+  %single_column = scalar.constant true : i1
+  %single_row = index.cmp eq, %tile_rows, %c1 : index
+  %packed_coefficients = scalar.constant false : i1
   %index1 = index.constant 1 : index
   %slot1_static = index.cmp ult, %index1, %tile_rows : index
   %slot1_live = index.cmp ult, %index1, %live_rows : index
@@ -329,45 +339,45 @@ func.def public inline @hip_dot_native_block_rows(%format: index, %k: index, %ti
       %block_index = index.madd %col, %blocks, %packet : index
       %offset = index.mul %block_index, %bs : index
       %packed = view.subview %b[%offset] : view<[%ps]xi8> -> view<[%bs]xi8>
-      %block0 = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %reuse_row_block, %origin0, %packed, %t, %a, %acc0) : (index, index, index, index, index, index, index, index, i1, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
+      %block0 = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %single_row, %single_column, %single_row, %packed_coefficients, %origin0, %packed, %t, %a, %acc0) : (index, index, index, index, index, index, index, index, i1, i1, i1, i1, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
       %block1 = scf.if %slot1 -> (vector<4xf32>) {
-        %value = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %reuse_row_block, %origin1, %packed, %t, %a, %acc1) : (index, index, index, index, index, index, index, index, i1, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
+        %value = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %single_row, %single_column, %single_row, %packed_coefficients, %origin1, %packed, %t, %a, %acc1) : (index, index, index, index, index, index, index, index, i1, i1, i1, i1, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
         scf.yield %value : vector<4xf32>
       } else {
         scf.yield %acc1 : vector<4xf32>
       }
       %block2 = scf.if %slot2 -> (vector<4xf32>) {
-        %value = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %reuse_row_block, %origin2, %packed, %t, %a, %acc2) : (index, index, index, index, index, index, index, index, i1, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
+        %value = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %single_row, %single_column, %single_row, %packed_coefficients, %origin2, %packed, %t, %a, %acc2) : (index, index, index, index, index, index, index, index, i1, i1, i1, i1, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
         scf.yield %value : vector<4xf32>
       } else {
         scf.yield %acc2 : vector<4xf32>
       }
       %block3 = scf.if %slot3 -> (vector<4xf32>) {
-        %value = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %reuse_row_block, %origin3, %packed, %t, %a, %acc3) : (index, index, index, index, index, index, index, index, i1, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
+        %value = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %single_row, %single_column, %single_row, %packed_coefficients, %origin3, %packed, %t, %a, %acc3) : (index, index, index, index, index, index, index, index, i1, i1, i1, i1, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
         scf.yield %value : vector<4xf32>
       } else {
         scf.yield %acc3 : vector<4xf32>
       }
       %block4 = scf.if %slot4 -> (vector<4xf32>) {
-        %value = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %reuse_row_block, %origin4, %packed, %t, %a, %acc4) : (index, index, index, index, index, index, index, index, i1, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
+        %value = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %single_row, %single_column, %single_row, %packed_coefficients, %origin4, %packed, %t, %a, %acc4) : (index, index, index, index, index, index, index, index, i1, i1, i1, i1, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
         scf.yield %value : vector<4xf32>
       } else {
         scf.yield %acc4 : vector<4xf32>
       }
       %block5 = scf.if %slot5 -> (vector<4xf32>) {
-        %value = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %reuse_row_block, %origin5, %packed, %t, %a, %acc5) : (index, index, index, index, index, index, index, index, i1, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
+        %value = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %single_row, %single_column, %single_row, %packed_coefficients, %origin5, %packed, %t, %a, %acc5) : (index, index, index, index, index, index, index, index, i1, i1, i1, i1, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
         scf.yield %value : vector<4xf32>
       } else {
         scf.yield %acc5 : vector<4xf32>
       }
       %block6 = scf.if %slot6 -> (vector<4xf32>) {
-        %value = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %reuse_row_block, %origin6, %packed, %t, %a, %acc6) : (index, index, index, index, index, index, index, index, i1, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
+        %value = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %single_row, %single_column, %single_row, %packed_coefficients, %origin6, %packed, %t, %a, %acc6) : (index, index, index, index, index, index, index, index, i1, i1, i1, i1, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
         scf.yield %value : vector<4xf32>
       } else {
         scf.yield %acc6 : vector<4xf32>
       }
       %block7 = scf.if %slot7 -> (vector<4xf32>) {
-        %value = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %reuse_row_block, %origin7, %packed, %t, %a, %acc7) : (index, index, index, index, index, index, index, index, i1, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
+        %value = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %single_row, %single_column, %single_row, %packed_coefficients, %origin7, %packed, %t, %a, %acc7) : (index, index, index, index, index, index, index, index, i1, i1, i1, i1, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
         scf.yield %value : vector<4xf32>
       } else {
         scf.yield %acc7 : vector<4xf32>
@@ -408,7 +418,7 @@ func.def inline @hip_reduce_lane4(%sum: vector<4xf32>) -> (f32) {
 // Cached headers remain local to this call; no state persists between blocks.
 func.def public inline @hip_dot_block(%format: index, %as: index, %bs: index, %ts: index,
     %be: index, %packet: index, %within: index, %stride: index,
-    %half_storage: i1, %half_operands: i1, %reuse_row_block: i1, %row_origin: index,
+    %half_storage: i1, %half_operands: i1, %use_row_packets: i1, %single_column: i1, %reuse_row_block: i1, %packed_coefficients: i1, %row_origin: index,
     %packed: view<[%bs]xi8>, %t: view<[%ts]xi8>,
     %a: buffer, %accumulator: vector<4xf32>) -> (vector<4xf32>) {
   %c0 = index.constant 0 : index
@@ -494,11 +504,21 @@ func.def public inline @hip_dot_block(%format: index, %as: index, %bs: index, %t
         // products and accumulator updates in their existing order.
         // This fence orders compiler scheduling; it does not wait on the GPU.
         %is_q2_k = func.call pure @hip_decoder_cached_two_bit_scales(%format) : (index) -> (i1)
+        // Adjacent packets apply only to rows traversing several tiles on a
+        // large column grid. Narrow grids also run independent rows for M > 1,
+        // and they keep the four-value packets.
+        %whole_row_traversal = scalar.andi %use_row_packets, %reuse_row_block : i1
+        %adjacent = func.call pure @hip_decoder_adjacent_row_packets(%format, %half_storage, %whole_row_traversal) : (index, i1, i1) -> (i1)
+        // The four lanes of a 32-element block each own one adjacent octet.
+        // Each four-value activation packet uses the same origin as its weights.
+        %octet_start = index.mul %within, %c2 : index
+        %packet_within = scf.select %adjacent, %octet_start, %within : index
+        %packet_stride = scf.select %adjacent, %c4, %stride : index
         %preload_k = func.call pure @hip_decoder_preloads_activation(%format) : (index) -> (i1)
         %preload_activation = scalar.ori %half_operands, %preload_k : i1
         %first_a0, %first_a1 = scf.if %preload_activation -> (vector<4xf32>, vector<4xf32>) {
-          %first_at = index.madd %packet, %be, %within : index
-          %first_high = index.add %first_at, %stride : index
+          %first_at = index.madd %packet, %be, %packet_within : index
+          %first_high = index.add %first_at, %packet_stride : index
           %a0 = func.call @hip_load_activation_row4(%half_storage, %as, %row_origin, %first_at, %a) : (i1, index, index, index, buffer) -> (vector<4xf32>)
           %a1 = func.call @hip_load_activation_row4(%half_storage, %as, %row_origin, %first_high, %a) : (i1, index, index, index, buffer) -> (vector<4xf32>)
           scf.schedule.fence
@@ -518,8 +538,8 @@ func.def public inline @hip_dot_block(%format: index, %as: index, %bs: index, %t
         }
         %pair_stride = index.mul %stride, %c2 : index
         %block_sum = scf.for %stage = [%c0 to %be step %pair_stride](%partial = %accumulator : vector<4xf32>) -> (vector<4xf32>) unroll {
-          %e = index.add %within, %stage : index
-          %e1 = index.add %e, %stride : index
+          %e = index.add %packet_within, %stage : index
+          %e1 = index.add %e, %packet_stride : index
           %is_q4_0 = func.call pure @hip_decoder_f16_rounded_weights(%format) : (index) -> (i1)
           %half_q4_0 = scalar.andi %half_operands, %is_q4_0 : i1
           %w, %w1 = scf.if %is_q2_k -> (vector<4xf32>, vector<4xf32>) {
@@ -532,14 +552,13 @@ func.def public inline @hip_dot_block(%format: index, %as: index, %bs: index, %t
               %second = func.call @hip_decode4_f16_rounded(%bs, %packed, %e1) : (index, view<[%bs]xi8>, index) -> (vector<4xf32>)
               scf.yield %first, %second : vector<4xf32>, vector<4xf32>
             } else {
-              %first = func.call @hip_decode4(%format, %bs, %packed, %e, %ts, %t) : (index, index, view<[%bs]xi8>, index, index, view<[%ts]xi8>) -> (vector<4xf32>)
-              %second = func.call @hip_decode4(%format, %bs, %packed, %e1, %ts, %t) : (index, index, view<[%bs]xi8>, index, index, view<[%ts]xi8>) -> (vector<4xf32>)
+              %first, %second = func.call @hip_decode_row_packets(%format, %half_storage, %packed_coefficients, %use_row_packets, %single_column, %adjacent, %bs, %packed, %e, %e1, %ts, %t) : (index, i1, i1, i1, i1, i1, index, view<[%bs]xi8>, index, index, index, view<[%ts]xi8>) -> (vector<4xf32>, vector<4xf32>)
               scf.yield %first, %second : vector<4xf32>, vector<4xf32>
             }
             scf.yield %v, %v1 : vector<4xf32>, vector<4xf32>
           }
           %i = index.madd %packet, %be, %e : index
-          %i1 = index.add %i, %stride : index
+          %i1 = index.add %i, %packet_stride : index
           %first_stage = index.cmp eq, %stage, %c0 : index
           %reuse_first = scalar.andi %preload_activation, %first_stage : i1
           %a_values, %a_values1 = scf.if %reuse_first -> (vector<4xf32>, vector<4xf32>) {

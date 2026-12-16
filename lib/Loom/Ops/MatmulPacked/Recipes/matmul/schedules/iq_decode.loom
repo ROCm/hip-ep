@@ -89,7 +89,10 @@ template.def<@hip.packed.codebook_columns.min_groups_per_cu> priority(1) @hip_de
   template.return %groups : index
 }
 
-func.def public pure inline @hip_use_codebook_columns(%n: index, %k: index, %groups_per_cu: index) -> (i1) {
+func.decl pure @hip_decoder_staged_codebook(%format: index) -> (i1)
+func.decl pure @hip_decoder_grouped_scale_codebook(%format: index) -> (i1)
+
+func.def public pure inline @hip_use_codebook_columns(%format: index, %n: index, %k: index, %groups_per_cu: index) -> (i1) {
   %one = index.constant 1 : index
   %capacity = index.constant 16384 : index
   %fits = index.cmp ule, %k, %capacity : index
@@ -99,7 +102,11 @@ func.def public pure inline @hip_use_codebook_columns(%n: index, %k: index, %gro
   // Underfilled grids favor the ordinary row kernel.
   %minimum_groups = index.mul %cus, %groups_per_cu : index
   %enough = index.cmp uge, %groups, %minimum_groups : index
-  %use = scalar.andi %enough, %fits : i1
+  %staged = func.call pure @hip_decoder_staged_codebook(%format) : (index) -> (i1)
+  %grouped_scale = func.call pure @hip_decoder_grouped_scale_codebook(%format) : (index) -> (i1)
+  %can_decode = scalar.ori %staged, %grouped_scale : i1
+  %fits_device = scalar.andi %enough, %fits : i1
+  %use = scalar.andi %fits_device, %can_decode : i1
   func.return %use : i1
 }
 

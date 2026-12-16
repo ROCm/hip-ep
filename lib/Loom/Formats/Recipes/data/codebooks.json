@@ -1,9 +1,10 @@
 {
   "schema_version": 1,
   "byte_order": "little",
-  "bytes": 38656,
+  "bytes": 56064,
   "source": "ggml/src/ggml-common.h",
   "source_sha256": "af255601767325f087313fa84b9435cb77aeec37df6b61b98d9ecc65f29fb4a0",
+  "sha256": "7927883af3c68146ba9918f57b28929618fa7d95eeeb9a47ee54d976ee60692c",
   "tables": {
     "ksigns_iq2xs": {
       "offset": 0,
@@ -76,7 +77,23 @@
       "sha256": "1d82676b00b2685044664a7ec621060629bae148f0b360af528814ee91702e8b",
       "derived_from": "iq1s_grid",
       "encoding": "eight signed two-bit components, least significant first"
+    },
+    "iq1s_grid_half_high": {
+      "offset": 38656,
+      "bytes": 16384,
+      "entries": 16384,
+      "element_bytes": 1,
+      "sha256": "95a557d399cc4172ad1e38bd90a86bbf8cf46e24e91b4174188f9c69292f72ca",
+      "derived_from": "iq1s_grid",
+      "encoding": "binary16 high byte per signed component"
+    },
+    "q3k_half_coefficients": {
+      "offset": 55040,
+      "bytes": 1024,
+      "entries": 1024,
+      "element_bytes": 1,
+      "sha256": "ba0c9b30280b5e26c6a3f4b93f26b0e48e75cca6e575285b06c05346a7e98f42",
+      "encoding": "binary16 byte planes of six-bit group scale times signed three-bit code"
     }
-  },
-  "sha256": "f0ed3a0d5c270f020c85b63632c1cb4ffb1419913f70ae6d332a412ada389db3"
+  }
 }
