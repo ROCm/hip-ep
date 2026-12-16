@@ -6,13 +6,13 @@
 #include "Patterns.h"
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
-#include "llvm/ADT/STLExtras.h"
-#include "llvm/Support/CheckedArithmetic.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 #include "torch-mlir/Dialect/Torch/Utils/Utils.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/CheckedArithmetic.h"
 
 #include <algorithm>
 #include <type_traits>
@@ -35,20 +35,22 @@ bool denseFormat(Value value) {
 }
 
 bool supportedElement(Type element) {
-  return element.isF16() || element.isF32() ||
-         element.isSignlessInteger(1) || element.isSignlessInteger(32) ||
-         element.isSignlessInteger(64);
+  return element.isF16() || element.isF32() || element.isSignlessInteger(1) ||
+         element.isSignlessInteger(32) || element.isSignlessInteger(64);
 }
 
 template <typename TorchOp>
 bool allocationOptions(TorchOp op, RankedTensorType type, bool inheritsDevice) {
   bool pin;
-  auto device = op.getDevice().template getDefiningOp<Torch::ConstantDeviceOp>();
-  if ((device && device.getValue() != "cuda" && device.getValue() != "cuda:0") ||
+  auto device =
+      op.getDevice().template getDefiningOp<Torch::ConstantDeviceOp>();
+  if ((device && device.getValue() != "cuda" &&
+       device.getValue() != "cuda:0") ||
       (!device && !(inheritsDevice && isNone(op.getDevice()))) ||
       (!isNone(op.getLayout()) && !isInteger(op.getLayout(), 0)) ||
       (!isNone(op.getPinMemory()) &&
-       (!matchPattern(op.getPinMemory(), Torch::m_TorchConstantBool(&pin)) || pin)))
+       (!matchPattern(op.getPinMemory(), Torch::m_TorchConstantBool(&pin)) ||
+        pin)))
     return false;
 
   Type torchElement =
@@ -58,15 +60,18 @@ bool allocationOptions(TorchOp op, RankedTensorType type, bool inheritsDevice) {
       (torchElement.isInteger(64) && !torchElement.isSignedInteger(64)))
     return false;
   return isNone(op.getDtype()) ||
-         isInteger(op.getDtype(), static_cast<int64_t>(
-                                     Torch::getScalarTypeForType(torchElement)));
+         isInteger(
+             op.getDtype(),
+             static_cast<int64_t>(Torch::getScalarTypeForType(torchElement)));
 }
 
 Attribute scalarLiteral(Value value, Type target, Builder &builder) {
   int64_t integer;
   bool boolean;
-  bool isIntegerLiteral = matchPattern(value, Torch::m_TorchConstantInt(&integer));
-  if (!isIntegerLiteral && matchPattern(value, Torch::m_TorchConstantBool(&boolean))) {
+  bool isIntegerLiteral =
+      matchPattern(value, Torch::m_TorchConstantInt(&integer));
+  if (!isIntegerLiteral &&
+      matchPattern(value, Torch::m_TorchConstantBool(&boolean))) {
     integer = boolean ? 1 : 0;
     isIntegerLiteral = true;
   }
@@ -76,7 +81,8 @@ Attribute scalarLiteral(Value value, Type target, Builder &builder) {
         return builder.getBoolAttr(integer != 0);
       APInt bits(64, integer, /*isSigned=*/true);
       if (bits.isSignedIntN(integral.getWidth()))
-        return builder.getIntegerAttr(integral, bits.sextOrTrunc(integral.getWidth()));
+        return builder.getIntegerAttr(integral,
+                                      bits.sextOrTrunc(integral.getWidth()));
       return {};
     }
     auto floating = cast<FloatType>(target);
@@ -110,13 +116,15 @@ class ValueIdentity : public OpConversionPattern<TorchOp> {
   matchAndRewrite(TorchOp op, typename Base::OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     ValueRange input = adaptor.getOperands().front();
-    if (input.size() != 1 || input.front().getType() !=
+    if (input.size() != 1 ||
+        input.front().getType() !=
             this->getTypeConverter()->convertType(op.getResult().getType()))
       return rewriter.notifyMatchFailure(op, "requires matching value tensors");
 
     if constexpr (std::is_same_v<TorchOp, Torch::AtenDropoutOp>) {
       bool train;
-      if (!matchPattern(op.getTrain(), Torch::m_TorchConstantBool(&train)) || train)
+      if (!matchPattern(op.getTrain(), Torch::m_TorchConstantBool(&train)) ||
+          train)
         return rewriter.notifyMatchFailure(op, "requires inference dropout");
     } else if constexpr (!std::is_same_v<TorchOp, Torch::AtenAliasOp>) {
       constexpr bool clone = std::is_same_v<TorchOp, Torch::AtenCloneOp>;
@@ -124,7 +132,8 @@ class ValueIdentity : public OpConversionPattern<TorchOp> {
       bool denseInput = isa<BlockArgument>(op.getSelf());
       if (!explicitContiguous &&
           !(clone && denseInput && denseFormat(op.getMemoryFormat())))
-        return rewriter.notifyMatchFailure(op, "requires contiguous layout or a proven dense clone source");
+        return rewriter.notifyMatchFailure(
+            op, "requires contiguous layout or a proven dense clone source");
       if (clone || !denseInput) {
         auto type = dyn_cast<RankedTensorType>(input.front().getType());
         auto function = op->template getParentOfType<func::FuncOp>();
@@ -132,7 +141,8 @@ class ValueIdentity : public OpConversionPattern<TorchOp> {
             type.getRank() > 8 || !supportedElement(type.getElementType()) ||
             !function || function.getNumArguments() == 0 ||
             !isa<hip::ContextType>(function.getArgument(0).getType()))
-          return rewriter.notifyMatchFailure(op, "requires a supported static ranked device tensor");
+          return rewriter.notifyMatchFailure(
+              op, "requires a supported static ranked device tensor");
         Location loc = op.getLoc();
         Value init = tensor::EmptyOp::create(rewriter, loc, type.getShape(),
                                              type.getElementType());
@@ -160,38 +170,50 @@ class AllocateTensor : public OpConversionPattern<TorchOp> {
     constexpr bool like = std::is_same_v<TorchOp, Torch::AtenEmptyLikeOp> ||
                           std::is_same_v<TorchOp, Torch::AtenFullLikeOp>;
     constexpr bool fill = std::is_same_v<TorchOp, Torch::AtenFillScalarOp>;
-    auto type = this->getTypeConverter()->template convertType<RankedTensorType>(
-        op.getResult());
-    if (!type || !type.hasStaticShape() || !supportedElement(type.getElementType()))
-      return rewriter.notifyMatchFailure(op, "requires a static supported result");
+    auto type =
+        this->getTypeConverter()->template convertType<RankedTensorType>(
+            op.getResult());
+    if (!type || !type.hasStaticShape() ||
+        !supportedElement(type.getElementType()))
+      return rewriter.notifyMatchFailure(op,
+                                         "requires a static supported result");
     if constexpr (!fill) {
       if (!allocationOptions(op, type, like))
-        return rewriter.notifyMatchFailure(op, "unsupported allocation options");
+        return rewriter.notifyMatchFailure(op,
+                                           "unsupported allocation options");
     }
     if constexpr (like || fill) {
       auto inputs = adaptor.getSelf();
       auto input = inputs.size() == 1
                        ? dyn_cast<RankedTensorType>(inputs.front().getType())
                        : RankedTensorType();
-      if (!input || input.getShape() != type.getShape() || (fill && input != type))
-        return rewriter.notifyMatchFailure(op, "allocation result shape disagrees with input");
+      if (!input || input.getShape() != type.getShape() ||
+          (fill && input != type))
+        return rewriter.notifyMatchFailure(
+            op, "allocation result shape disagrees with input");
       if constexpr (like) {
         if (!denseFormat(op.getMemoryFormat()))
-          return rewriter.notifyMatchFailure(op, "requires dense or preserve memory format");
+          return rewriter.notifyMatchFailure(
+              op, "requires dense or preserve memory format");
       }
     }
 
     if constexpr (std::is_same_v<TorchOp, Torch::AtenEmptyStridedOp>) {
       SmallVector<int64_t> shape, strides;
-      if (!matchPattern(op.getSize(), Torch::m_TorchListOfConstantInts(shape)) ||
-          !matchPattern(op.getStride(), Torch::m_TorchListOfConstantInts(strides)) ||
+      if (!matchPattern(op.getSize(),
+                        Torch::m_TorchListOfConstantInts(shape)) ||
+          !matchPattern(op.getStride(),
+                        Torch::m_TorchListOfConstantInts(strides)) ||
           shape != type.getShape() || strides.size() != shape.size())
-        return rewriter.notifyMatchFailure(op, "requires constant size and stride");
+        return rewriter.notifyMatchFailure(op,
+                                           "requires constant size and stride");
       int64_t stride = 1;
       for (size_t axis = shape.size(); axis > 0; --axis) {
         if (strides[axis - 1] != stride)
-          return rewriter.notifyMatchFailure(op, "requires canonical contiguous strides");
-        auto next = llvm::checkedMul(stride, std::max<int64_t>(shape[axis - 1], 1));
+          return rewriter.notifyMatchFailure(
+              op, "requires canonical contiguous strides");
+        auto next =
+            llvm::checkedMul(stride, std::max<int64_t>(shape[axis - 1], 1));
         if (!next)
           return rewriter.notifyMatchFailure(op, "stride overflow");
         stride = *next;
@@ -207,12 +229,14 @@ class AllocateTensor : public OpConversionPattern<TorchOp> {
         value = op.getFillValue();
       else {
         if (type.getRank() != 0)
-          return rewriter.notifyMatchFailure(op, "scalar_tensor must produce rank zero");
+          return rewriter.notifyMatchFailure(
+              op, "scalar_tensor must produce rank zero");
         value = op.getS();
       }
       auto scalar = scalarLiteral(value, type.getElementType(), rewriter);
       if (!scalar)
-        return rewriter.notifyMatchFailure(op, "requires a representable constant fill");
+        return rewriter.notifyMatchFailure(
+            op, "requires a representable constant fill");
       rewriter.template replaceOpWithNewOp<hip::ConstantOp>(
           op, type, DenseElementsAttr::get(type, scalar));
     } else {
@@ -231,21 +255,25 @@ class EyeLowering : public OpConversionPattern<TorchOp> {
   LogicalResult
   matchAndRewrite(TorchOp op, typename Base::OneToNOpAdaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto type = this->getTypeConverter()->template convertType<RankedTensorType>(
-        op.getResult());
+    auto type =
+        this->getTypeConverter()->template convertType<RankedTensorType>(
+            op.getResult());
     if (!type || type.getRank() != 2 || !type.hasStaticShape() ||
         !allocationOptions(op, type, false) ||
         !isInteger(op.getN(), type.getDimSize(0)))
-      return rewriter.notifyMatchFailure(op, "requires a supported static eye tensor");
+      return rewriter.notifyMatchFailure(
+          op, "requires a supported static eye tensor");
     if constexpr (std::is_same_v<TorchOp, Torch::AtenEyeMOp>) {
       if (!isInteger(op.getM(), type.getDimSize(1)))
-        return rewriter.notifyMatchFailure(op, "column count disagrees with result");
+        return rewriter.notifyMatchFailure(
+            op, "column count disagrees with result");
     } else if (type.getDimSize(0) != type.getDimSize(1)) {
       return rewriter.notifyMatchFailure(op, "requires a square eye tensor");
     }
     auto count = llvm::checkedMul(type.getDimSize(0), type.getDimSize(1));
     if (!count || *count > (1 << 20))
-      return rewriter.notifyMatchFailure(op, "eye tensor exceeds the constant materialization limit");
+      return rewriter.notifyMatchFailure(
+          op, "eye tensor exceeds the constant materialization limit");
 
     Type elem = type.getElementType();
     auto bit = [&](bool one) -> Attribute {
@@ -254,7 +282,8 @@ class EyeLowering : public OpConversionPattern<TorchOp> {
       return rewriter.getIntegerAttr(elem, one ? 1 : 0);
     };
     SmallVector<Attribute> data(*count, bit(false));
-    for (int64_t i = 0; i < std::min(type.getDimSize(0), type.getDimSize(1)); ++i)
+    for (int64_t i = 0; i < std::min(type.getDimSize(0), type.getDimSize(1));
+         ++i)
       data[i * type.getDimSize(1) + i] = bit(true);
     rewriter.template replaceOpWithNewOp<hip::ConstantOp>(
         op, type, DenseElementsAttr::get(type, data));
@@ -265,14 +294,16 @@ class EyeLowering : public OpConversionPattern<TorchOp> {
 } // namespace
 
 void hip::pytorch::populateCreationPatterns(RewritePatternSet &patterns,
-                                             const TypeConverter &converter) {
-  patterns.add<ValueIdentity<Torch::AtenAliasOp>, ValueIdentity<Torch::AtenCloneOp>,
-               ValueIdentity<Torch::AtenContiguousOp>, ValueIdentity<Torch::AtenDropoutOp>,
-               AllocateTensor<Torch::AtenEmptyLikeOp>,
-               AllocateTensor<Torch::AtenEmptyStridedOp>,
-               AllocateTensor<Torch::AtenFillScalarOp>,
-               AllocateTensor<Torch::AtenFullLikeOp>,
-               AllocateTensor<Torch::AtenScalarTensorOp>,
-               EyeLowering<Torch::AtenEyeOp>, EyeLowering<Torch::AtenEyeMOp>>(
-      converter, patterns.getContext());
+                                            const TypeConverter &converter) {
+  patterns
+      .add<ValueIdentity<Torch::AtenAliasOp>, ValueIdentity<Torch::AtenCloneOp>,
+           ValueIdentity<Torch::AtenContiguousOp>,
+           ValueIdentity<Torch::AtenDropoutOp>,
+           AllocateTensor<Torch::AtenEmptyLikeOp>,
+           AllocateTensor<Torch::AtenEmptyStridedOp>,
+           AllocateTensor<Torch::AtenFillScalarOp>,
+           AllocateTensor<Torch::AtenFullLikeOp>,
+           AllocateTensor<Torch::AtenScalarTensorOp>,
+           EyeLowering<Torch::AtenEyeOp>, EyeLowering<Torch::AtenEyeMOp>>(
+          converter, patterns.getContext());
 }

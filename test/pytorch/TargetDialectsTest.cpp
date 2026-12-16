@@ -18,14 +18,14 @@
 #include "mlir/Parser/Parser.h"
 
 #include "llvm/ADT/SmallString.h"
-#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/JSON.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/raw_ostream.h"
 
 int main(int argc, char **argv) {
   if (argc == 2 && llvm::StringRef(argv[1]) == "--capabilities") {
-    auto document = llvm::json::parse(
-        mlir::hip::pytorch::buildTorchCapabilityDocument());
+    auto document =
+        llvm::json::parse(mlir::hip::pytorch::buildTorchCapabilityDocument());
     if (!document) {
       llvm::errs() << llvm::toString(document.takeError()) << '\n';
       return 1;
@@ -36,9 +36,9 @@ int main(int argc, char **argv) {
     auto *lowered = root->getArray("lowered");
     auto *keepWhole = root->getArray("keep_whole");
     auto hash = root->getString("keep_whole_sha256");
-    if (!lowered || lowered->empty() || !keepWhole ||
-        keepWhole->size() != 1 ||
-        keepWhole->front().getAsString() != "aten.scaled_dot_product_attention" ||
+    if (!lowered || lowered->empty() || !keepWhole || keepWhole->size() != 1 ||
+        keepWhole->front().getAsString() !=
+            "aten.scaled_dot_product_attention" ||
         !hash || hash->size() != 64)
       return 1;
     for (const auto &op : *lowered)

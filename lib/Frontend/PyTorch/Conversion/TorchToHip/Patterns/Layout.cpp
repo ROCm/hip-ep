@@ -50,7 +50,7 @@ FailureOr<int64_t> getAxis(Value value, int64_t rank) {
 Value makeEmpty(ConversionPatternRewriter &rewriter, Location loc,
                 RankedTensorType type) {
   return tensor::EmptyOp::create(rewriter, loc, type.getShape(),
-                                  type.getElementType());
+                                 type.getElementType());
 }
 
 Value makeIntVector(ConversionPatternRewriter &rewriter, Location loc,
@@ -58,7 +58,7 @@ Value makeIntVector(ConversionPatternRewriter &rewriter, Location loc,
   auto type = RankedTensorType::get({static_cast<int64_t>(values.size())},
                                     rewriter.getI64Type());
   return hip::ConstantOp::create(rewriter, loc, type,
-                                  DenseIntElementsAttr::get(type, values))
+                                 DenseIntElementsAttr::get(type, values))
       ->getResult(0);
 }
 
@@ -109,8 +109,8 @@ FailureOr<StaticSlice> getStaticSlice(TorchOp op, ArrayRef<int64_t> shape) {
 
 SmallVector<OpFoldResult> asIndexAttrs(ConversionPatternRewriter &rewriter,
                                        ArrayRef<int64_t> values) {
-  return llvm::to_vector(llvm::map_range(
-      values, [&](int64_t value) -> OpFoldResult {
+  return llvm::to_vector(
+      llvm::map_range(values, [&](int64_t value) -> OpFoldResult {
         return rewriter.getIndexAttr(value);
       }));
 }
@@ -138,8 +138,9 @@ class SingletonDimLowering : public OpConversionPattern<TorchOp> {
                   ConversionPatternRewriter &rewriter) const override {
     Value input = adaptor.getSelf();
     auto source = staticTensor(input);
-    auto result = this->getTypeConverter()->template convertType<RankedTensorType>(
-        op.getResult());
+    auto result =
+        this->getTypeConverter()->template convertType<RankedTensorType>(
+            op.getResult());
     if (!source || !result || !result.hasStaticShape() ||
         source.getElementType() != result.getElementType())
       return rewriter.notifyMatchFailure(op, "requires static tensor types");
@@ -160,7 +161,8 @@ class SingletonDimLowering : public OpConversionPattern<TorchOp> {
       shape.erase(shape.begin() + *axis);
     }
     if (shape != result.getShape())
-      return rewriter.notifyMatchFailure(op, "result shape disagrees with axis");
+      return rewriter.notifyMatchFailure(op,
+                                         "result shape disagrees with axis");
 
     int64_t baseRank = Expand ? source.getRank() : result.getRank();
     auto groups = singletonReassociation(baseRank, *axis);
@@ -174,7 +176,8 @@ class SingletonDimLowering : public OpConversionPattern<TorchOp> {
   }
 };
 
-class StaticSliceLowering : public OpConversionPattern<Torch::AtenSliceTensorOp> {
+class StaticSliceLowering
+    : public OpConversionPattern<Torch::AtenSliceTensorOp> {
   using OpConversionPattern::OpConversionPattern;
 
   LogicalResult
@@ -184,7 +187,8 @@ class StaticSliceLowering : public OpConversionPattern<Torch::AtenSliceTensorOp>
       return failure();
     Value input = adaptor.getSelf().front();
     auto source = staticTensor(input);
-    auto result = getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    auto result =
+        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     if (!source || !result)
       return rewriter.notifyMatchFailure(op, "requires ranked tensors");
     auto slice = getStaticSlice(op, source.getShape());
@@ -216,7 +220,8 @@ class SliceScatterLowering
     Value update = adaptor.getSrc().front();
     auto source = staticTensor(input);
     auto patch = staticTensor(update);
-    auto result = getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    auto result =
+        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     if (!source || !patch || source != result ||
         source.getElementType() != patch.getElementType())
       return rewriter.notifyMatchFailure(op, "requires static tensor types");
@@ -239,14 +244,17 @@ class SelectLowering : public OpConversionPattern<Torch::AtenSelectIntOp> {
                   ConversionPatternRewriter &rewriter) const override {
     Value input = adaptor.getSelf();
     auto source = staticTensor(input);
-    auto result = getTypeConverter()->convertType<RankedTensorType>(op.getResult());
-    if (!source || !result || source.getElementType() != result.getElementType())
+    auto result =
+        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    if (!source || !result ||
+        source.getElementType() != result.getElementType())
       return rewriter.notifyMatchFailure(op, "requires static tensor types");
     auto axis = getAxis(op.getDim(), source.getRank());
     int64_t index;
     if (failed(axis) ||
         !matchPattern(op.getIndex(), Torch::m_TorchConstantInt(&index)))
-      return rewriter.notifyMatchFailure(op, "requires an axis and constant index");
+      return rewriter.notifyMatchFailure(op,
+                                         "requires an axis and constant index");
     index = Torch::toPositiveDim(index, source.getDimSize(*axis));
     if (!Torch::isValidDim(index, source.getDimSize(*axis)))
       return rewriter.notifyMatchFailure(op, "selection index out of range");
@@ -265,8 +273,9 @@ class SelectLowering : public OpConversionPattern<Torch::AtenSelectIntOp> {
     // are retained even when the result shape cannot distinguish them.
     auto sliceType = RankedTensorType::get(sizes, source.getElementType());
     Value slice = tensor::ExtractSliceOp::create(
-        rewriter, op.getLoc(), sliceType, input, asIndexAttrs(rewriter, offsets),
-        asIndexAttrs(rewriter, sizes), asIndexAttrs(rewriter, strides));
+        rewriter, op.getLoc(), sliceType, input,
+        asIndexAttrs(rewriter, offsets), asIndexAttrs(rewriter, sizes),
+        asIndexAttrs(rewriter, strides));
     auto groups = singletonReassociation(result.getRank(), *axis);
     rewriter.replaceOpWithNewOp<tensor::CollapseShapeOp>(op, result, slice,
                                                          groups);
@@ -284,20 +293,24 @@ class BroadcastLowering : public OpConversionPattern<TorchOp> {
                   ConversionPatternRewriter &rewriter) const override {
     if constexpr (std::is_same_v<TorchOp, Torch::AtenExpandOp>) {
       bool implicit;
-      if (!matchPattern(op.getImplicit(), Torch::m_TorchConstantBool(&implicit)) ||
+      if (!matchPattern(op.getImplicit(),
+                        Torch::m_TorchConstantBool(&implicit)) ||
           implicit)
         return rewriter.notifyMatchFailure(op, "requires an explicit expand");
     }
     Value input = adaptor.getSelf();
     auto source = staticTensor(input);
-    auto result = this->getTypeConverter()->template convertType<RankedTensorType>(op.getResult());
+    auto result =
+        this->getTypeConverter()->template convertType<RankedTensorType>(
+            op.getResult());
     SmallVector<int64_t> shape;
     if (!source || !result || !result.hasStaticShape() ||
         source.getElementType() != result.getElementType() ||
         !matchPattern(op.getSize(), Torch::m_TorchListOfConstantInts(shape)) ||
         static_cast<int64_t>(shape.size()) != result.getRank() ||
         source.getRank() > result.getRank() || result.getRank() > 8)
-      return rewriter.notifyMatchFailure(op, "requires a constant broadcast shape");
+      return rewriter.notifyMatchFailure(op,
+                                         "requires a constant broadcast shape");
 
     int64_t leading = result.getRank() - source.getRank();
     for (auto [axis, dim] : llvm::enumerate(shape)) {
@@ -306,7 +319,8 @@ class BroadcastLowering : public OpConversionPattern<TorchOp> {
       if (dim == -1 && inputDim >= 0)
         dim = extent;
       if (dim != result.getDimSize(axis) || (extent != 1 && extent != dim))
-        return rewriter.notifyMatchFailure(op, "incompatible broadcast dimensions");
+        return rewriter.notifyMatchFailure(op,
+                                           "incompatible broadcast dimensions");
     }
     if (source == result) {
       rewriter.replaceOp(op, input);
@@ -317,9 +331,9 @@ class BroadcastLowering : public OpConversionPattern<TorchOp> {
     if (!context)
       return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
     Location loc = op.getLoc();
-    auto expand = hip::ExpandOp::create(
-        rewriter, loc, context, input, makeIntVector(rewriter, loc, shape),
-        makeEmpty(rewriter, loc, result));
+    auto expand = hip::ExpandOp::create(rewriter, loc, context, input,
+                                        makeIntVector(rewriter, loc, shape),
+                                        makeEmpty(rewriter, loc, result));
     rewriter.replaceOp(op, expand.getResultTensors());
     return success();
   }
@@ -335,7 +349,9 @@ class RepeatLowering : public OpConversionPattern<TorchOp> {
                   ConversionPatternRewriter &rewriter) const override {
     Value input = adaptor.getSelf();
     auto source = staticTensor(input);
-    auto result = this->getTypeConverter()->template convertType<RankedTensorType>(op.getResult());
+    auto result =
+        this->getTypeConverter()->template convertType<RankedTensorType>(
+            op.getResult());
     SmallVector<int64_t> repeats;
     Value counts;
     if constexpr (std::is_same_v<TorchOp, Torch::AtenTileOp>)
@@ -352,7 +368,8 @@ class RepeatLowering : public OpConversionPattern<TorchOp> {
         repeats.insert(repeats.begin(), source.getRank() - repeats.size(), 1);
     }
     if (static_cast<int64_t>(repeats.size()) != result.getRank())
-      return rewriter.notifyMatchFailure(op, "repeat counts disagree with rank");
+      return rewriter.notifyMatchFailure(op,
+                                         "repeat counts disagree with rank");
 
     int64_t leading = result.getRank() - source.getRank();
     SmallVector<int64_t> split, expanded;
@@ -361,7 +378,8 @@ class RepeatLowering : public OpConversionPattern<TorchOp> {
       int64_t inputAxis = static_cast<int64_t>(axis) - leading;
       int64_t extent = inputAxis < 0 ? 1 : source.getDimSize(inputAxis);
       auto size = llvm::checkedMul(extent, count);
-      if (!size || extent <= 0 || count <= 0 || *size != result.getDimSize(axis))
+      if (!size || extent <= 0 || count <= 0 ||
+          *size != result.getDimSize(axis))
         return rewriter.notifyMatchFailure(op, "invalid repeat result shape");
 
       ReassociationIndices group;
@@ -405,9 +423,9 @@ class RepeatLowering : public OpConversionPattern<TorchOp> {
           inputGroups);
     }
     auto expandedType = RankedTensorType::get(expanded, element);
-    auto output = hip::ExpandOp::create(
-        rewriter, loc, context, input, makeIntVector(rewriter, loc, expanded),
-        makeEmpty(rewriter, loc, expandedType));
+    auto output = hip::ExpandOp::create(rewriter, loc, context, input,
+                                        makeIntVector(rewriter, loc, expanded),
+                                        makeEmpty(rewriter, loc, expandedType));
     if (expandedType == result)
       rewriter.replaceOp(op, output.getResultTensors());
     else
@@ -423,9 +441,11 @@ class CatLowering : public OpConversionPattern<Torch::AtenCatOp> {
   matchAndRewrite(Torch::AtenCatOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     ValueRange inputs = adaptor.getTensors();
-    auto result = getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    auto result =
+        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     if (!result || !result.hasStaticShape() || inputs.empty())
-      return rewriter.notifyMatchFailure(op, "requires static result and tensor list");
+      return rewriter.notifyMatchFailure(
+          op, "requires static result and tensor list");
 
     auto axis = getAxis(op.getDim(), result.getRank());
     if (failed(axis))
@@ -435,10 +455,12 @@ class CatLowering : public OpConversionPattern<Torch::AtenCatOp> {
       auto type = staticTensor(input);
       if (!type || type.getElementType() != result.getElementType() ||
           type.getRank() != result.getRank())
-        return rewriter.notifyMatchFailure(op, "incompatible concatenation input");
+        return rewriter.notifyMatchFailure(op,
+                                           "incompatible concatenation input");
       for (int64_t dim = 0; dim < type.getRank(); ++dim)
         if (dim != *axis && type.getDimSize(dim) != result.getDimSize(dim))
-          return rewriter.notifyMatchFailure(op, "incompatible concatenation shape");
+          return rewriter.notifyMatchFailure(
+              op, "incompatible concatenation shape");
       auto total = llvm::checkedAdd(extent, type.getDimSize(*axis));
       if (!total)
         return rewriter.notifyMatchFailure(op, "concatenation extent overflow");
@@ -451,9 +473,9 @@ class CatLowering : public OpConversionPattern<Torch::AtenCatOp> {
     if (!context)
       return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
     Location loc = op.getLoc();
-    auto concat = hip::ConcatOp::create(
-        rewriter, loc, context, inputs, makeEmpty(rewriter, loc, result),
-        rewriter.getI64IntegerAttr(*axis));
+    auto concat = hip::ConcatOp::create(rewriter, loc, context, inputs,
+                                        makeEmpty(rewriter, loc, result),
+                                        rewriter.getI64IntegerAttr(*axis));
     rewriter.replaceOp(op, concat->getResults());
     return success();
   }
@@ -466,19 +488,24 @@ class StackLowering : public OpConversionPattern<Torch::AtenStackOp> {
   matchAndRewrite(Torch::AtenStackOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     ValueRange inputs = adaptor.getTensors();
-    auto result = getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    auto result =
+        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     if (inputs.empty() || !result || !result.hasStaticShape())
       return rewriter.notifyMatchFailure(op, "requires static stack inputs");
     auto axis = getAxis(op.getDim(), result.getRank());
-    if (failed(axis) || static_cast<int64_t>(inputs.size()) != result.getDimSize(*axis))
-      return rewriter.notifyMatchFailure(op, "invalid stack axis or result extent");
+    if (failed(axis) ||
+        static_cast<int64_t>(inputs.size()) != result.getDimSize(*axis))
+      return rewriter.notifyMatchFailure(op,
+                                         "invalid stack axis or result extent");
 
     SmallVector<int64_t> shape(result.getShape());
     shape.erase(shape.begin() + *axis);
     Type element = result.getElementType();
     auto source = RankedTensorType::get(shape, element);
-    if (!llvm::all_of(inputs, [&](Value input) { return input.getType() == source; }))
-      return rewriter.notifyMatchFailure(op, "requires equally shaped stack inputs");
+    if (!llvm::all_of(inputs,
+                      [&](Value input) { return input.getType() == source; }))
+      return rewriter.notifyMatchFailure(
+          op, "requires equally shaped stack inputs");
     Value context = getHipContext(op);
     if (!context)
       return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
@@ -491,9 +518,9 @@ class StackLowering : public OpConversionPattern<Torch::AtenStackOp> {
     for (Value input : inputs)
       slices.push_back(
           tensor::ExpandShapeOp::create(rewriter, loc, single, input, groups));
-    auto concat = hip::ConcatOp::create(
-        rewriter, loc, context, slices, makeEmpty(rewriter, loc, result),
-        rewriter.getI64IntegerAttr(*axis));
+    auto concat = hip::ConcatOp::create(rewriter, loc, context, slices,
+                                        makeEmpty(rewriter, loc, result),
+                                        rewriter.getI64IntegerAttr(*axis));
     rewriter.replaceOp(op, concat->getResults());
     return success();
   }
@@ -507,14 +534,17 @@ class ConstantPadLowering
                   ConversionPatternRewriter &rewriter) const override {
     Value input = adaptor.getSelf();
     auto source = staticTensor(input);
-    auto result = getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    auto result =
+        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     SmallVector<int64_t> torchPads;
     if (!source || !result || !result.hasStaticShape() ||
         source.getRank() != result.getRank() ||
         source.getElementType() != result.getElementType() ||
-        !matchPattern(op.getPad(), Torch::m_TorchListOfConstantInts(torchPads)) ||
+        !matchPattern(op.getPad(),
+                      Torch::m_TorchListOfConstantInts(torchPads)) ||
         torchPads.size() % 2 || torchPads.size() / 2 > source.getRank())
-      return rewriter.notifyMatchFailure(op, "requires consistent static padding");
+      return rewriter.notifyMatchFailure(op,
+                                         "requires consistent static padding");
 
     Type element = source.getElementType();
     Attribute fill;
@@ -524,7 +554,8 @@ class ConstantPadLowering
       int64_t integer;
       if (!matchPattern(op.getValue(), Torch::m_TorchConstantFloat(&value))) {
         if (!matchPattern(op.getValue(), Torch::m_TorchConstantInt(&integer)))
-          return rewriter.notifyMatchFailure(op, "requires a constant fill value");
+          return rewriter.notifyMatchFailure(op,
+                                             "requires a constant fill value");
         value = static_cast<double>(integer);
       }
       fill = rewriter.getFloatAttr(floating, value);
@@ -532,7 +563,8 @@ class ConstantPadLowering
       int64_t value;
       if (!matchPattern(op.getValue(), Torch::m_TorchConstantInt(&value)) ||
           !APInt(64, value).isSignedIntN(element.getIntOrFloatBitWidth()))
-        return rewriter.notifyMatchFailure(op, "requires a representable integer fill");
+        return rewriter.notifyMatchFailure(
+            op, "requires a representable integer fill");
       fill = rewriter.getIntegerAttr(element, value);
     } else {
       return rewriter.notifyMatchFailure(op, "unsupported pad type");
@@ -547,12 +579,13 @@ class ConstantPadLowering
     for (int64_t dim = 0; dim < rank; ++dim) {
       const int64_t lower = pads[dim];
       const int64_t upper = pads[rank + dim];
-      auto cropped = llvm::checkedAdd(source.getDimSize(dim),
-                                      std::min<int64_t>(lower, 0));
+      auto cropped =
+          llvm::checkedAdd(source.getDimSize(dim), std::min<int64_t>(lower, 0));
       if (cropped)
         cropped = llvm::checkedAdd(*cropped, std::min<int64_t>(upper, 0));
       if (!cropped || *cropped < 0)
-        return rewriter.notifyMatchFailure(op, "crop exceeds the source extent");
+        return rewriter.notifyMatchFailure(op,
+                                           "crop exceeds the source extent");
 
       auto padded = llvm::checkedAdd(*cropped, std::max<int64_t>(lower, 0));
       if (padded)
@@ -586,12 +619,14 @@ class EmptyLowering
       rewriter.eraseOp(op);
       return success();
     }
-    auto result = getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    auto result =
+        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     SmallVector<int64_t> shape;
     if (!result || !result.hasStaticShape() ||
         !matchPattern(op.getSize(), Torch::m_TorchListOfConstantInts(shape)) ||
         shape != result.getShape() || !adaptor.getMemoryFormat().empty())
-      return rewriter.notifyMatchFailure(op, "requires a static contiguous empty tensor");
+      return rewriter.notifyMatchFailure(
+          op, "requires a static contiguous empty tensor");
 
     int64_t layout = 0;
     bool pinned = false;
@@ -599,9 +634,11 @@ class EmptyLowering
          (!matchPattern(op.getLayout(), Torch::m_TorchConstantInt(&layout)) ||
           layout != 0)) ||
         (!isa<Torch::NoneType>(op.getPinMemory().getType()) &&
-         (!matchPattern(op.getPinMemory(), Torch::m_TorchConstantBool(&pinned)) ||
+         (!matchPattern(op.getPinMemory(),
+                        Torch::m_TorchConstantBool(&pinned)) ||
           pinned)))
-      return rewriter.notifyMatchFailure(op, "requires an unpinned strided tensor");
+      return rewriter.notifyMatchFailure(op,
+                                         "requires an unpinned strided tensor");
     auto device = op.getDevice().getDefiningOp<Torch::ConstantDeviceOp>();
     if (!device || !(device.getValue() == "cuda" ||
                      device.getValue().starts_with("cuda:")))
@@ -611,13 +648,13 @@ class EmptyLowering
         (!matchPattern(op.getDtype(), Torch::m_TorchConstantInt(&dtype)) ||
          dtype != static_cast<int64_t>(
                       Torch::getScalarTypeForType(result.getElementType()))))
-      return rewriter.notifyMatchFailure(op, "dtype disagrees with result type");
+      return rewriter.notifyMatchFailure(op,
+                                         "dtype disagrees with result type");
 
     rewriter.replaceOp(op, makeEmpty(rewriter, op.getLoc(), result));
     return success();
   }
 };
-
 
 bool normalizeAxis(int64_t &axis, int64_t rank) {
   if (axis < 0)
@@ -627,15 +664,18 @@ bool normalizeAxis(int64_t &axis, int64_t rank) {
 
 class FlipLowering : public OpConversionPattern<Torch::AtenFlipOp> {
   using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(Torch::AtenFlipOp op, OpAdaptor adaptor,
-                                ConversionPatternRewriter &rewriter) const override {
+  LogicalResult
+  matchAndRewrite(Torch::AtenFlipOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
     Value input = adaptor.getSelf();
     auto type = staticTensor(input);
-    auto result = getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    auto result =
+        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     SmallVector<int64_t> axes;
     if (!type || type != result || type.getRank() > 8 ||
         !matchPattern(op.getDims(), Torch::m_TorchListOfConstantInts(axes)))
-      return rewriter.notifyMatchFailure(op, "requires static layout and constant axes");
+      return rewriter.notifyMatchFailure(
+          op, "requires static layout and constant axes");
     for (int64_t &axis : axes)
       if (!normalizeAxis(axis, type.getRank()))
         return rewriter.notifyMatchFailure(op, "flip axis out of range");
@@ -651,8 +691,8 @@ class FlipLowering : public OpConversionPattern<Torch::AtenFlipOp> {
       return failure();
     Location loc = op.getLoc();
     auto flip = hip::ReverseOp::create(rewriter, loc, context, input,
-                                      makeEmpty(rewriter, loc, result),
-                                      rewriter.getI64ArrayAttr(axes));
+                                       makeEmpty(rewriter, loc, result),
+                                       rewriter.getI64ArrayAttr(axes));
     rewriter.replaceOp(op, flip->getResults());
     return success();
   }
@@ -660,18 +700,22 @@ class FlipLowering : public OpConversionPattern<Torch::AtenFlipOp> {
 
 class RollLowering : public OpConversionPattern<Torch::AtenRollOp> {
   using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(Torch::AtenRollOp op, OpAdaptor adaptor,
-                                ConversionPatternRewriter &rewriter) const override {
+  LogicalResult
+  matchAndRewrite(Torch::AtenRollOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
     Value input = adaptor.getSelf();
     auto type = staticTensor(input);
-    auto result = getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    auto result =
+        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     SmallVector<int64_t> shifts, axes;
     if (!type || type != result || type.getRank() > 8 ||
-        !matchPattern(op.getShifts(), Torch::m_TorchListOfConstantInts(shifts)) ||
+        !matchPattern(op.getShifts(),
+                      Torch::m_TorchListOfConstantInts(shifts)) ||
         !matchPattern(op.getDims(), Torch::m_TorchListOfConstantInts(axes)) ||
         axes.empty() || shifts.size() != axes.size() ||
         llvm::any_of(type.getShape(), [](int64_t size) { return size <= 0; }))
-      return rewriter.notifyMatchFailure(op, "requires positive static extents and explicit axes and shifts");
+      return rewriter.notifyMatchFailure(
+          op, "requires positive static extents and explicit axes and shifts");
     for (int64_t &axis : axes)
       if (!normalizeAxis(axis, type.getRank()))
         return rewriter.notifyMatchFailure(op, "roll axis out of range");
@@ -699,10 +743,11 @@ class RollLowering : public OpConversionPattern<Torch::AtenRollOp> {
       };
       Value tail = slice(extent - shift, shift);
       Value head = slice(0, extent - shift);
-      input = hip::ConcatOp::create(rewriter, loc, context, ValueRange{tail, head},
-                                    makeEmpty(rewriter, loc, type),
-                                    rewriter.getI64IntegerAttr(axis))
-                  ->getResult(0);
+      input =
+          hip::ConcatOp::create(rewriter, loc, context, ValueRange{tail, head},
+                                makeEmpty(rewriter, loc, type),
+                                rewriter.getI64IntegerAttr(axis))
+              ->getResult(0);
     }
     rewriter.replaceOp(op, input);
     return success();
@@ -719,11 +764,13 @@ class PrimsShapeLowering : public OpConversionPattern<TorchOp> {
                   ConversionPatternRewriter &rewriter) const override {
     Value input = adaptor.getA();
     auto source = staticTensor(input);
-    auto result = this->getTypeConverter()->template convertType<RankedTensorType>(
-        op.getResult());
+    auto result =
+        this->getTypeConverter()->template convertType<RankedTensorType>(
+            op.getResult());
     if (!source || !result || !result.hasStaticShape() ||
         source.getElementType() != result.getElementType())
-      return rewriter.notifyMatchFailure(op, "requires matching static element types");
+      return rewriter.notifyMatchFailure(
+          op, "requires matching static element types");
 
     SmallVector<ReassociationIndices> groups;
     SmallVector<int64_t> shape;
@@ -732,7 +779,8 @@ class PrimsShapeLowering : public OpConversionPattern<TorchOp> {
       auto start = getAxis(op.getStart(), rank);
       auto end = getAxis(op.getEnd(), rank);
       if (failed(start) || failed(end) || *end < *start)
-        return rewriter.notifyMatchFailure(op, "requires an ordered collapse axis range");
+        return rewriter.notifyMatchFailure(
+            op, "requires an ordered collapse axis range");
       for (int64_t i = 0; i < rank; ++i) {
         if (i <= *start || i > *end) {
           groups.push_back({i});
@@ -747,13 +795,16 @@ class PrimsShapeLowering : public OpConversionPattern<TorchOp> {
       }
     } else {
       SmallVector<int64_t> axes;
-      if (!matchPattern(op.getDimensions(), Torch::m_TorchListOfConstantInts(axes)))
-        return rewriter.notifyMatchFailure(op, "requires constant squeeze axes");
+      if (!matchPattern(op.getDimensions(),
+                        Torch::m_TorchListOfConstantInts(axes)))
+        return rewriter.notifyMatchFailure(op,
+                                           "requires constant squeeze axes");
       SmallVector<bool> removed(rank, false);
       for (int64_t axis : axes) {
         if (!normalizeAxis(axis, rank) || removed[axis] ||
             source.getDimSize(axis) != 1)
-          return rewriter.notifyMatchFailure(op, "squeeze expects unique singleton axes");
+          return rewriter.notifyMatchFailure(
+              op, "squeeze expects unique singleton axes");
         removed[axis] = true;
       }
       ReassociationIndices leading;
@@ -770,7 +821,8 @@ class PrimsShapeLowering : public OpConversionPattern<TorchOp> {
       }
     }
     if (shape != result.getShape())
-      return rewriter.notifyMatchFailure(op, "result shape disagrees with the requested transform");
+      return rewriter.notifyMatchFailure(
+          op, "result shape disagrees with the requested transform");
     if (source == result)
       rewriter.replaceOp(op, input);
     else
@@ -782,29 +834,36 @@ class PrimsShapeLowering : public OpConversionPattern<TorchOp> {
 
 class UnfoldLowering : public OpConversionPattern<Torch::AtenUnfoldOp> {
   using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(Torch::AtenUnfoldOp op, OpAdaptor adaptor,
-                                ConversionPatternRewriter &rewriter) const override {
+  LogicalResult
+  matchAndRewrite(Torch::AtenUnfoldOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
     Value input = adaptor.getSelf();
     auto type = staticTensor(input);
-    auto result = getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    auto result =
+        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     if (!type || !result || type.getRank() > 7 ||
         result.getElementType() != type.getElementType())
-      return rewriter.notifyMatchFailure(op, "requires supported static input rank and element type");
+      return rewriter.notifyMatchFailure(
+          op, "requires supported static input rank and element type");
     auto axis = getAxis(op.getDimension(), type.getRank());
     int64_t size, step;
-    if (failed(axis) || !matchPattern(op.getSize(), Torch::m_TorchConstantInt(&size)) ||
+    if (failed(axis) ||
+        !matchPattern(op.getSize(), Torch::m_TorchConstantInt(&size)) ||
         !matchPattern(op.getStep(), Torch::m_TorchConstantInt(&step)) ||
         size <= 0 || step <= 0 || size > type.getDimSize(*axis))
-      return rewriter.notifyMatchFailure(op, "requires constant in-bounds window geometry");
+      return rewriter.notifyMatchFailure(
+          op, "requires constant in-bounds window geometry");
     int64_t windows = (type.getDimSize(*axis) - size) / step + 1;
     auto count = llvm::checkedMul(windows, size);
     if (!count || *count > (1 << 20))
-      return rewriter.notifyMatchFailure(op, "unfold index tensor exceeds the materialization limit");
+      return rewriter.notifyMatchFailure(
+          op, "unfold index tensor exceeds the materialization limit");
     SmallVector<int64_t> shape(type.getShape());
     shape[*axis] = windows;
     shape.push_back(size);
     if (shape != result.getShape())
-      return rewriter.notifyMatchFailure(op, "result shape disagrees with the window sizes");
+      return rewriter.notifyMatchFailure(
+          op, "result shape disagrees with the window sizes");
 
     Value context = getHipContext(op);
     if (!context)
@@ -815,19 +874,20 @@ class UnfoldLowering : public OpConversionPattern<Torch::AtenUnfoldOp> {
     for (int64_t window = 0; window < windows; ++window)
       for (int64_t offset = 0; offset < size; ++offset)
         indices.push_back(window * step + offset);
-    auto idxType = RankedTensorType::get({windows, size}, rewriter.getI64Type());
-    Value index = hip::ConstantOp::create(
-                      rewriter, loc, idxType,
-                      DenseIntElementsAttr::get(idxType, indices))
-                      ->getResult(0);
+    auto idxType =
+        RankedTensorType::get({windows, size}, rewriter.getI64Type());
+    Value index =
+        hip::ConstantOp::create(rewriter, loc, idxType,
+                                DenseIntElementsAttr::get(idxType, indices))
+            ->getResult(0);
     shape.pop_back();
     shape.insert(shape.begin() + *axis + 1, size);
     auto gatheredType = RankedTensorType::get(shape, type.getElementType());
-    Value gathered = hip::GatherOp::create(
-                         rewriter, loc, context, input, index,
-                         makeEmpty(rewriter, loc, gatheredType),
-                         rewriter.getI64IntegerAttr(*axis))
-                         ->getResult(0);
+    Value gathered =
+        hip::GatherOp::create(rewriter, loc, context, input, index,
+                              makeEmpty(rewriter, loc, gatheredType),
+                              rewriter.getI64IntegerAttr(*axis))
+            ->getResult(0);
     if (*axis == type.getRank() - 1) {
       rewriter.replaceOp(op, gathered);
       return success();
@@ -845,7 +905,6 @@ class UnfoldLowering : public OpConversionPattern<Torch::AtenUnfoldOp> {
   }
 };
 
-
 FailureOr<SmallVector<RankedTensorType>>
 getSplitTypes(Torch::AtenSplitWithSizesOp op, RankedTensorType source) {
   if (!source || !source.hasStaticShape())
@@ -853,7 +912,8 @@ getSplitTypes(Torch::AtenSplitWithSizesOp op, RankedTensorType source) {
   auto axis = getAxis(op.getDim(), source.getRank());
   SmallVector<int64_t> sizes;
   if (failed(axis) ||
-      !matchPattern(op.getSplitSizes(), Torch::m_TorchListOfConstantInts(sizes)) ||
+      !matchPattern(op.getSplitSizes(),
+                    Torch::m_TorchListOfConstantInts(sizes)) ||
       sizes.empty())
     return failure();
   SmallVector<RankedTensorType> types;
@@ -880,7 +940,8 @@ class SplitLowering : public OpConversionPattern<Torch::AtenSplitWithSizesOp> {
     auto source = staticTensor(input);
     auto types = getSplitTypes(op, source);
     if (failed(types))
-      return rewriter.notifyMatchFailure(op, "requires positive static split sizes");
+      return rewriter.notifyMatchFailure(
+          op, "requires positive static split sizes");
     int64_t axis = *getAxis(op.getDim(), source.getRank());
     SmallVector<int64_t> offsets(source.getRank(), 0);
     SmallVector<int64_t> strides(source.getRank(), 1);
@@ -888,7 +949,8 @@ class SplitLowering : public OpConversionPattern<Torch::AtenSplitWithSizesOp> {
     for (RankedTensorType type : *types) {
       slices.push_back(tensor::ExtractSliceOp::create(
           rewriter, op.getLoc(), type, input, asIndexAttrs(rewriter, offsets),
-          asIndexAttrs(rewriter, type.getShape()), asIndexAttrs(rewriter, strides)));
+          asIndexAttrs(rewriter, type.getShape()),
+          asIndexAttrs(rewriter, strides)));
       offsets[axis] += type.getDimSize(axis);
     }
     rewriter.replaceOpWithMultiple(op, {ValueRange(slices)});
@@ -898,14 +960,17 @@ class SplitLowering : public OpConversionPattern<Torch::AtenSplitWithSizesOp> {
 
 class StaticListUnpack : public OpConversionPattern<Torch::PrimListUnpackOp> {
   using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(Torch::PrimListUnpackOp op, OneToNOpAdaptor adaptor,
-                                ConversionPatternRewriter &rewriter) const override {
+  LogicalResult
+  matchAndRewrite(Torch::PrimListUnpackOp op, OneToNOpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
     ValueRange values = adaptor.getOperands().front();
     if (values.size() != op->getNumResults())
-      return rewriter.notifyMatchFailure(op, "list arity must match the unpack");
+      return rewriter.notifyMatchFailure(op,
+                                         "list arity must match the unpack");
     for (auto [value, result] : llvm::zip_equal(values, op->getResults()))
       if (value.getType() != getTypeConverter()->convertType(result.getType()))
-        return rewriter.notifyMatchFailure(op, "unpack result type disagrees with list");
+        return rewriter.notifyMatchFailure(
+            op, "unpack result type disagrees with list");
     rewriter.replaceOp(op, values);
     return success();
   }
@@ -921,12 +986,15 @@ class UniqueConsecutiveLowering
     auto type = staticTensor(input);
     bool inverse, counts;
     if (!type || type.getRank() != 1 || type.getDimSize(0) != 1 ||
-        !matchPattern(op.getReturnInverse(), Torch::m_TorchConstantBool(&inverse)) ||
-        !matchPattern(op.getReturnCounts(), Torch::m_TorchConstantBool(&counts)) ||
+        !matchPattern(op.getReturnInverse(),
+                      Torch::m_TorchConstantBool(&inverse)) ||
+        !matchPattern(op.getReturnCounts(),
+                      Torch::m_TorchConstantBool(&counts)) ||
         inverse || counts || !isa<Torch::NoneType>(op.getDim().getType()) ||
         !op->getResult(1).use_empty() || !op->getResult(2).use_empty() ||
         type != getTypeConverter()->convertType(op->getResult(0).getType()))
-      return rewriter.notifyMatchFailure(op, "requires one element and unused inverse and counts");
+      return rewriter.notifyMatchFailure(
+          op, "requires one element and unused inverse and counts");
     rewriter.replaceOpWithMultiple(
         op, {ValueRange(input), ValueRange(), ValueRange()});
     return success();
@@ -936,20 +1004,20 @@ class UniqueConsecutiveLowering
 } // namespace
 
 void hip::pytorch::addStaticLayoutTypeConversions(TypeConverter &converter) {
-  converter.addConversion([&converter](Value value, SmallVectorImpl<Type> &types)
-                               -> std::optional<LogicalResult> {
-    auto split = value.getDefiningOp<Torch::AtenSplitWithSizesOp>();
-    if (!split)
-      return std::nullopt;
-    auto source = converter.convertType<RankedTensorType>(split.getSelf());
-    auto splitTypes = getSplitTypes(split, source);
-    if (failed(splitTypes))
-      return failure();
-    llvm::append_range(types, *splitTypes);
-    return success();
-  });
+  converter.addConversion(
+      [&converter](Value value, SmallVectorImpl<Type> &types)
+          -> std::optional<LogicalResult> {
+        auto split = value.getDefiningOp<Torch::AtenSplitWithSizesOp>();
+        if (!split)
+          return std::nullopt;
+        auto source = converter.convertType<RankedTensorType>(split.getSelf());
+        auto splitTypes = getSplitTypes(split, source);
+        if (failed(splitTypes))
+          return failure();
+        llvm::append_range(types, *splitTypes);
+        return success();
+      });
 }
-
 
 void hip::pytorch::refineStaticSliceShapes(ModuleOp module) {
   // Torch-MLIR may leave an extent dynamic when a slice bound is None.
@@ -964,7 +1032,8 @@ void hip::pytorch::refineStaticSliceShapes(ModuleOp module) {
         !llvm::is_contained(result.getSizes(), Torch::kUnknownSize))
       return;
     auto slice = getStaticSlice(op, source.getSizes());
-    if (failed(slice) || llvm::is_contained(slice->sizes, Torch::kUnknownSize) ||
+    if (failed(slice) ||
+        llvm::is_contained(slice->sizes, Torch::kUnknownSize) ||
         slice->sizes.size() != result.getSizes().size())
       return;
     for (auto [computed, declared] :
@@ -984,16 +1053,17 @@ void hip::pytorch::refineStaticSliceShapes(ModuleOp module) {
 }
 
 void hip::pytorch::populateLayoutPatterns(RewritePatternSet &patterns,
-                                         const TypeConverter &converter) {
+                                          const TypeConverter &converter) {
   patterns.add<SingletonDimLowering<Torch::AtenUnsqueezeOp, true>,
                SingletonDimLowering<Torch::AtenSqueezeDimOp, false>,
                StaticSliceLowering, SliceScatterLowering, SelectLowering,
                BroadcastLowering<Torch::AtenBroadcastToOp>,
                BroadcastLowering<Torch::AtenExpandOp>,
                RepeatLowering<Torch::AtenRepeatOp>,
-               RepeatLowering<Torch::AtenTileOp>, CatLowering, StackLowering, ConstantPadLowering,
-               FlipLowering, RollLowering, UnfoldLowering,
+               RepeatLowering<Torch::AtenTileOp>, CatLowering, StackLowering,
+               ConstantPadLowering, FlipLowering, RollLowering, UnfoldLowering,
                PrimsShapeLowering<Torch::PrimsCollapseOp>,
                PrimsShapeLowering<Torch::PrimsSqueezeOp>, SplitLowering,
-               StaticListUnpack, UniqueConsecutiveLowering, EmptyLowering>(converter, patterns.getContext());
+               StaticListUnpack, UniqueConsecutiveLowering, EmptyLowering>(
+      converter, patterns.getContext());
 }

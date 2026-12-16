@@ -5,14 +5,14 @@
 
 #include "Patterns.h"
 
-#include "llvm/ADT/DenseSet.h"
-#include "llvm/ADT/STLExtras.h"
-#include "llvm/Support/CheckedArithmetic.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/PatternMatch.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 #include "torch-mlir/Dialect/Torch/Utils/Utils.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/CheckedArithmetic.h"
 
 #include <cmath>
 #include <optional>
@@ -66,7 +66,8 @@ bool defaultOrFalse(Value value) {
 
 bool defaultOrType(Value value, Type element) {
   int64_t dtype;
-  return (isa<Torch::NoneType>(value.getType()) && element.isSignedInteger(64)) ||
+  return (isa<Torch::NoneType>(value.getType()) &&
+          element.isSignedInteger(64)) ||
          (matchPattern(value, Torch::m_TorchConstantInt(&dtype)) &&
           dtype == static_cast<int64_t>(Torch::getScalarTypeForType(element)));
 }
@@ -139,7 +140,8 @@ DenseElementsAttr foldReshape(Operation *op, DenseElementsAttr input,
     return {};
   if (auto view = dyn_cast<Torch::AtenViewOp>(op)) {
     SmallVector<int64_t> shape;
-    if (!matchPattern(view.getSize(), Torch::m_TorchListOfConstantInts(shape)) ||
+    if (!matchPattern(view.getSize(),
+                      Torch::m_TorchListOfConstantInts(shape)) ||
         shape != type.getShape())
       return {};
   } else {
@@ -208,8 +210,8 @@ DenseElementsAttr foldScalarOp(Operation *op, DenseElementsAttr input,
     }
   } else {
     auto other = scalar<T>(op->getOperand(1));
-    if (!other || (op->getNumOperands() == 3 &&
-                   scalar<T>(op->getOperand(2)) != 1))
+    if (!other ||
+        (op->getNumOperands() == 3 && scalar<T>(op->getOperand(2)) != 1))
       return {};
     for (T value : input.getValues<T>()) {
       if constexpr (std::is_same_v<T, int64_t>) {
@@ -246,8 +248,8 @@ DenseElementsAttr subtractCoordinates(Torch::AtenSubTensorOp op,
       scalar<int64_t>(op.getAlpha()) != 1)
     return {};
   SmallVector<float> values;
-  for (auto [left, right] : llvm::zip_equal(lhs.getValues<float>(),
-                                           rhs.getValues<int64_t>()))
+  for (auto [left, right] :
+       llvm::zip_equal(lhs.getValues<float>(), rhs.getValues<int64_t>()))
     values.push_back(left - static_cast<float>(right));
   return DenseFPElementsAttr::get(type, ArrayRef<float>(values));
 }
@@ -265,7 +267,7 @@ DenseElementsAttr foldCoordinates(Operation *op, RankedTensorType type) {
   if (auto sub = dyn_cast<Torch::AtenSubTensorOp>(op))
     return subtractCoordinates(sub, input, type);
   return type.getElementType().isF32() ? foldScalarOp<float>(op, input, type)
-                                      : foldScalarOp<int64_t>(op, input, type);
+                                       : foldScalarOp<int64_t>(op, input, type);
 }
 
 } // namespace
@@ -284,12 +286,13 @@ void hip::pytorch::foldStaticIndexCoordinates(ModuleOp module) {
         auto type = getCoordinateType(result);
         if (!type)
           continue;
-        auto literal = range ? foldRange(range, type)
-                             : foldCoordinates(&op, type);
+        auto literal =
+            range ? foldRange(range, type) : foldCoordinates(&op, type);
         if (literal) {
           rewriter.setInsertionPoint(&op);
-          auto constant = rewriter.replaceOpWithNewOp<Torch::ValueTensorLiteralOp>(
-              &op, result.getType(), literal);
+          auto constant =
+              rewriter.replaceOpWithNewOp<Torch::ValueTensorLiteralOp>(
+                  &op, result.getType(), literal);
           foldedCoordinates.insert(constant.getResult());
         }
       }

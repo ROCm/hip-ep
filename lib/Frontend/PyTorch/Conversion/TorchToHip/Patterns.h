@@ -24,7 +24,8 @@ void populateElementwisePatterns(RewritePatternSet &patterns,
                                  const TypeConverter &converter);
 void populateMatmulPatterns(RewritePatternSet &patterns,
                             const TypeConverter &converter);
-void populateStaticScalarPatterns(mlir::RewritePatternSet &, const mlir::TypeConverter &);
+void populateStaticScalarPatterns(mlir::RewritePatternSet &,
+                                  const mlir::TypeConverter &);
 void populateCreationPatterns(RewritePatternSet &, const TypeConverter &);
 void populateStableMathPatterns(RewritePatternSet &, const TypeConverter &);
 void populateTensorPatterns(RewritePatternSet &patterns,
@@ -48,13 +49,13 @@ void populateIndexingPatterns(RewritePatternSet &patterns,
 void foldStaticIndexCoordinates(ModuleOp module);
 void refineStaticSliceShapes(ModuleOp module);
 void populateLayoutPatterns(RewritePatternSet &patterns,
-                             const TypeConverter &converter);
+                            const TypeConverter &converter);
 void populatePoolingPatterns(RewritePatternSet &patterns,
                              const TypeConverter &converter);
 void populateResamplingPatterns(RewritePatternSet &patterns,
                                 const TypeConverter &converter);
 void populateReductionPatterns(RewritePatternSet &patterns,
-                                const TypeConverter &converter);
+                               const TypeConverter &converter);
 void populateLayerNormPatterns(RewritePatternSet &patterns,
                                const TypeConverter &converter);
 

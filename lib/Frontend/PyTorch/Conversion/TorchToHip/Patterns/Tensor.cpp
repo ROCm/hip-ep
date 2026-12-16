@@ -59,8 +59,8 @@ template <typename TorchOp> bool matchesDefaultCast(TorchOp op, Type target) {
          matchPattern(op.getCopy(), Torch::m_TorchConstantBool(&copy)) && !copy;
 }
 
-Value emitCast(ConversionPatternRewriter &rewriter, Location loc,
-               Value context, Value input, Value init, Type target) {
+Value emitCast(ConversionPatternRewriter &rewriter, Location loc, Value context,
+               Value input, Value init, Type target) {
   // hip.cast uses ONNX TensorProto element codes.
   constexpr int64_t float32Code = 1;
   constexpr int64_t float16Code = 10;
@@ -71,7 +71,8 @@ Value emitCast(ConversionPatternRewriter &rewriter, Location loc,
   else if (target.isSignlessInteger(32))
     code = int32Code;
   return hip::CastOp::create(rewriter, loc, context, input, init,
-                             rewriter.getI64IntegerAttr(code))->getResult(0);
+                             rewriter.getI64IntegerAttr(code))
+      ->getResult(0);
 }
 
 class ToDtypeLowering : public OpConversionPattern<Torch::AtenToDtypeOp> {
@@ -101,21 +102,25 @@ class ToDtypeLowering : public OpConversionPattern<Torch::AtenToDtypeOp> {
         (sourceElement.isSignlessInteger(64) || sourceElement.isF32()) &&
         targetElement.isSignlessInteger(1) && inputType.getRank() <= 4;
     const bool isBoolToFloat = sourceElement.isSignlessInteger(1) &&
-                               targetElement.isF32() && inputType.getRank() <= 4;
+                               targetElement.isF32() &&
+                               inputType.getRank() <= 4;
     const bool isInt64ToFloat =
         sourceElement.isSignlessInteger(64) && targetElement.isF32();
     if (sourceElement.isF64() || targetElement.isF64())
-      return op.emitOpError("FP64 tensor casts are unsupported by the existing HIP runtime");
+      return op.emitOpError(
+          "FP64 tensor casts are unsupported by the existing HIP runtime");
     const bool isFloat32ToInt32 =
         sourceElement.isF32() &&
         cast<Torch::ValueTensorType>(op.getResult().getType())
-            .getDtype().isSignedInteger(32);
+            .getDtype()
+            .isSignedInteger(32);
     if (!isFloatCast && !isNumericToBool && !isBoolToFloat && !isInt64ToFloat &&
         !isFloat32ToInt32)
       return rewriter.notifyMatchFailure(op, "unsupported cast types or rank");
 
     if (!matchesDefaultCast(
-            op, cast<Torch::ValueTensorType>(op.getResult().getType()).getDtype()))
+            op,
+            cast<Torch::ValueTensorType>(op.getResult().getType()).getDtype()))
       return rewriter.notifyMatchFailure(
           op, "requires a constant dtype and default copy flags");
 
@@ -137,8 +142,9 @@ class ToDtypeLowering : public OpConversionPattern<Torch::AtenToDtypeOp> {
       Attribute zeroAttr = sourceElement.isF32()
                                ? Attribute(rewriter.getF32FloatAttr(0.0))
                                : Attribute(rewriter.getI64IntegerAttr(0));
-      auto zero = hip::ConstantOp::create(
-          rewriter, loc, scalarType, DenseElementsAttr::get(scalarType, zeroAttr));
+      auto zero =
+          hip::ConstantOp::create(rewriter, loc, scalarType,
+                                  DenseElementsAttr::get(scalarType, zeroAttr));
       auto equal = hip::EqualOp::create(rewriter, loc, context, input,
                                         zero->getResult(0), init);
       Value invertedInit = tensor::EmptyOp::create(
@@ -157,8 +163,9 @@ class ToDtypeLowering : public OpConversionPattern<Torch::AtenToDtypeOp> {
       auto one = hip::ConstantOp::create(
           rewriter, loc, scalarType,
           DenseElementsAttr::get(scalarType, rewriter.getF32FloatAttr(1.0)));
-      auto cast = hip::WhereOp::create(rewriter, loc, context, input,
-                                       one->getResult(0), zero->getResult(0), init);
+      auto cast =
+          hip::WhereOp::create(rewriter, loc, context, input, one->getResult(0),
+                               zero->getResult(0), init);
       rewriter.replaceOp(op, cast->getResults());
       return success();
     }
@@ -169,7 +176,6 @@ class ToDtypeLowering : public OpConversionPattern<Torch::AtenToDtypeOp> {
   }
 };
 
-
 class PrimsCastLowering
     : public OpConversionPattern<Torch::PrimsConvertElementTypeOp> {
   using OpConversionPattern::OpConversionPattern;
@@ -179,23 +185,26 @@ class PrimsCastLowering
                   ConversionPatternRewriter &rewriter) const override {
     Value input = adaptor.getA();
     auto source = dyn_cast<RankedTensorType>(input.getType());
-    auto result = getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    auto result =
+        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     if (!getStaticElementCount(source) || !result ||
         source.getShape() != result.getShape())
       return rewriter.notifyMatchFailure(op, "requires matching static shapes");
     Type from = source.getElementType();
     Type to = result.getElementType();
-    Type torchDtype = cast<Torch::ValueTensorType>(op.getResult().getType()).getDtype();
-    bool bothFloat = (from.isF16() || from.isF32()) && (to.isF16() || to.isF32());
-    if (!bothFloat &&
-        !(from.isSignlessInteger(64) && to.isF32()) &&
+    Type torchDtype =
+        cast<Torch::ValueTensorType>(op.getResult().getType()).getDtype();
+    bool bothFloat =
+        (from.isF16() || from.isF32()) && (to.isF16() || to.isF32());
+    if (!bothFloat && !(from.isSignlessInteger(64) && to.isF32()) &&
         !(from.isF32() && torchDtype.isSignedInteger(32)))
       return rewriter.notifyMatchFailure(op, "unsupported cast pair");
 
     int64_t dtype;
     if (!matchPattern(op.getDtype(), Torch::m_TorchConstantInt(&dtype)) ||
         dtype != static_cast<int64_t>(Torch::getScalarTypeForType(torchDtype)))
-      return rewriter.notifyMatchFailure(op, "requires a matching constant dtype");
+      return rewriter.notifyMatchFailure(op,
+                                         "requires a matching constant dtype");
     if (source == result) {
       rewriter.replaceOp(op, input);
       return success();
@@ -221,7 +230,8 @@ class ToDeviceLowering : public OpConversionPattern<Torch::AtenToDeviceOp> {
     if (!device || device.getValueAttr().getValue() != "cuda:0" ||
         !adaptor.getDevice().empty() || !adaptor.getMemoryFormat().empty() ||
         adaptor.getSelf().size() != 1 || !literal)
-      return rewriter.notifyMatchFailure(op, "requires a literal transfer to ROCm device 0");
+      return rewriter.notifyMatchFailure(
+          op, "requires a literal transfer to ROCm device 0");
 
     Value input = adaptor.getSelf().front();
     auto inputType = dyn_cast<RankedTensorType>(input.getType());
@@ -234,14 +244,16 @@ class ToDeviceLowering : public OpConversionPattern<Torch::AtenToDeviceOp> {
         (!torchDtype.isF32() && !torchDtype.isF16() &&
          !torchDtype.isSignedInteger(32)) ||
         !matchesDefaultCast(op, torchDtype))
-      return rewriter.notifyMatchFailure(op, "requires a scalar literal and default copy flags");
+      return rewriter.notifyMatchFailure(
+          op, "requires a scalar literal and default copy flags");
 
     if (inputType.getElementType().isSignlessInteger(64) &&
         (torchDtype.isSignedInteger(32) || torchDtype.isF32())) {
       auto payload = dyn_cast<DenseIntElementsAttr>(literal.getValue());
       if (!payload || payload.getNumElements() != 1 ||
           !payload.getElementType().isSignedInteger(64))
-        return rewriter.notifyMatchFailure(op, "requires an inline signed I64 literal");
+        return rewriter.notifyMatchFailure(
+            op, "requires an inline signed I64 literal");
       APInt value = *payload.getValues<APInt>().begin();
       if (torchDtype.isF32()) {
         APFloat converted(APFloat::IEEEsingle());
@@ -259,13 +271,15 @@ class ToDeviceLowering : public OpConversionPattern<Torch::AtenToDeviceOp> {
 
     if (!inputType.getElementType().isF64() ||
         (!torchDtype.isF32() && !torchDtype.isF16()))
-      return rewriter.notifyMatchFailure(op, "requires an FP64 scalar cast to FP32 or FP16");
+      return rewriter.notifyMatchFailure(
+          op, "requires an FP64 scalar cast to FP32 or FP16");
 
     auto element = cast<FloatType>(resultType.getElementType());
     auto payload = dyn_cast<DenseFPElementsAttr>(literal.getValue());
     if (!payload || payload.getNumElements() != 1 ||
         !payload.getElementType().isF64())
-      return rewriter.notifyMatchFailure(op, "requires an inline FP64 scalar payload");
+      return rewriter.notifyMatchFailure(
+          op, "requires an inline FP64 scalar payload");
 
     APFloat value = *payload.getValues<APFloat>().begin();
     bool losesPrecision;
@@ -274,8 +288,10 @@ class ToDeviceLowering : public OpConversionPattern<Torch::AtenToDeviceOp> {
     // The FP32 result requires a single rounding. For FP16, keep only
     // literals that also agree with a transfer through FP32.
     if ((element.isF16() && losesPrecision) || value.isNaN())
-      return rewriter.notifyMatchFailure(op, "unsupported FP64 scalar rounding");
-    auto folded = DenseElementsAttr::get(resultType, FloatAttr::get(element, value));
+      return rewriter.notifyMatchFailure(op,
+                                         "unsupported FP64 scalar rounding");
+    auto folded =
+        DenseElementsAttr::get(resultType, FloatAttr::get(element, value));
     rewriter.replaceOpWithNewOp<hip::ConstantOp>(op, resultType, folded);
     return success();
   }
@@ -302,7 +318,8 @@ class ViewLowering : public OpConversionPattern<TorchOp> {
     Value input = adaptor.getSelf();
     auto inputType = dyn_cast<RankedTensorType>(input.getType());
     auto resultType =
-        this->getTypeConverter()->template convertType<RankedTensorType>(op.getResult());
+        this->getTypeConverter()->template convertType<RankedTensorType>(
+            op.getResult());
     auto elementCount = getStaticElementCount(inputType);
     if (!elementCount || getStaticElementCount(resultType) != elementCount ||
         inputType.getElementType() != resultType.getElementType())
@@ -464,10 +481,10 @@ namespace mlir::hip::pytorch {
 void populateTensorPatterns(RewritePatternSet &patterns,
                             const TypeConverter &converter) {
   patterns
-      .add<ToDtypeLowering, PrimsCastLowering, ToDeviceLowering, ViewLowering<Torch::AtenViewOp>,
-           ViewLowering<Torch::AtenReshapeOp>, PermuteLowering,
-           TransposeLowering>(
-          converter, patterns.getContext());
+      .add<ToDtypeLowering, PrimsCastLowering, ToDeviceLowering,
+           ViewLowering<Torch::AtenViewOp>, ViewLowering<Torch::AtenReshapeOp>,
+           PermuteLowering, TransposeLowering>(converter,
+                                               patterns.getContext());
 }
 
 } // namespace mlir::hip::pytorch

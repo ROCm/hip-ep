@@ -84,26 +84,33 @@ class LinearLowering : public OpConversionPattern<Torch::AtenLinearOp> {
                   ConversionPatternRewriter &rewriter) const override {
     if (adaptor.getInput().size() != 1 || adaptor.getWeight().size() != 1 ||
         adaptor.getBias().size() > 1)
-      return rewriter.notifyMatchFailure(op, "requires tensors and optional bias");
+      return rewriter.notifyMatchFailure(op,
+                                         "requires tensors and optional bias");
     Value input = adaptor.getInput().front();
     Value weight = adaptor.getWeight().front();
     auto inputType = dyn_cast<RankedTensorType>(input.getType());
     auto weightType = dyn_cast<RankedTensorType>(weight.getType());
-    auto outputType = getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    auto outputType =
+        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     if (!inputType || !weightType || !outputType || inputType.getRank() != 2 ||
         weightType.getRank() != 2 || outputType.getRank() != 2 ||
         !inputType.hasStaticShape() || !weightType.hasStaticShape() ||
         !outputType.hasStaticShape() ||
-        !llvm::all_of(inputType.getShape(), [](int64_t dim) { return dim > 0; }) ||
-        !llvm::all_of(weightType.getShape(), [](int64_t dim) { return dim > 0; }))
-      return rewriter.notifyMatchFailure(op, "requires positive static rank-two tensors");
+        !llvm::all_of(inputType.getShape(),
+                      [](int64_t dim) { return dim > 0; }) ||
+        !llvm::all_of(weightType.getShape(),
+                      [](int64_t dim) { return dim > 0; }))
+      return rewriter.notifyMatchFailure(
+          op, "requires positive static rank-two tensors");
     Type element = inputType.getElementType();
     if ((!element.isF16() && !element.isF32()) ||
-        weightType.getElementType() != element || outputType.getElementType() != element ||
+        weightType.getElementType() != element ||
+        outputType.getElementType() != element ||
         inputType.getDimSize(1) != weightType.getDimSize(1) ||
         outputType.getDimSize(0) != inputType.getDimSize(0) ||
         outputType.getDimSize(1) != weightType.getDimSize(0))
-      return rewriter.notifyMatchFailure(op, "incompatible linear shapes or dtype");
+      return rewriter.notifyMatchFailure(op,
+                                         "incompatible linear shapes or dtype");
     auto function = op->getParentOfType<func::FuncOp>();
     if (!function || function.getNumArguments() == 0 ||
         !isa<hip::ContextType>(function.getArgument(0).getType()))
@@ -115,11 +122,12 @@ class LinearLowering : public OpConversionPattern<Torch::AtenLinearOp> {
       if (!biasType || biasType.getRank() != 1 || !biasType.hasStaticShape() ||
           biasType.getDimSize(0) != weightType.getDimSize(0) ||
           biasType.getElementType() != element)
-        return rewriter.notifyMatchFailure(op, "bias must match the output features");
+        return rewriter.notifyMatchFailure(
+            op, "bias must match the output features");
       operands.push_back(bias);
     }
     operands.push_back(tensor::EmptyOp::create(rewriter, op.getLoc(),
-                                                outputType.getShape(), element));
+                                               outputType.getShape(), element));
     SmallVector<NamedAttribute> attrs{
         rewriter.getNamedAttr("alpha", rewriter.getF32FloatAttr(1.0f)),
         rewriter.getNamedAttr("beta", rewriter.getF32FloatAttr(1.0f)),
@@ -138,5 +146,5 @@ void hip::pytorch::populateMatmulPatterns(RewritePatternSet &patterns,
                MatmulLowering<Torch::AtenBmmOp, 3>,
                MatmulLowering<Torch::AtenMatmulOp, 2>,
                MatmulLowering<Torch::AtenMatmulOp, 3>>(converter,
-                                                    patterns.getContext());
+                                                       patterns.getContext());
 }

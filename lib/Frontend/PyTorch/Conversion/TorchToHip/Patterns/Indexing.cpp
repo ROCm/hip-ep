@@ -66,9 +66,9 @@ class TensorListLowering
 // before emitting any gather, since arbitrary GatherND tuples require runtime
 // bounds checks and are outside this path.
 LogicalResult lowerSeparableIndices(Operation *op, Value data,
-                                   Torch::PrimListConstructOp list,
-                                   RankedTensorType resultType, Value context,
-                                   ConversionPatternRewriter &rewriter) {
+                                    Torch::PrimListConstructOp list,
+                                    RankedTensorType resultType, Value context,
+                                    ConversionPatternRewriter &rewriter) {
   auto inputType = cast<RankedTensorType>(data.getType());
   int64_t rank = inputType.getRank();
   if (list.getElements().size() != static_cast<size_t>(rank) ||
@@ -116,13 +116,14 @@ LogicalResult lowerSeparableIndices(Operation *op, Value data,
       continue;
     shape[axis] = count;
     auto indexType = RankedTensorType::get({count}, rewriter.getI64Type());
-    Value index = hip::ConstantOp::create(
-                      rewriter, loc, indexType,
-                      DenseIntElementsAttr::get(indexType, ArrayRef<int64_t>(vector)))
-                      .getResult();
+    Value index =
+        hip::ConstantOp::create(
+            rewriter, loc, indexType,
+            DenseIntElementsAttr::get(indexType, ArrayRef<int64_t>(vector)))
+            .getResult();
     Value init = tensor::EmptyOp::create(rewriter, loc, shape, element);
     data = hip::GatherOp::create(rewriter, loc, context, data, index, init,
-                                rewriter.getI64IntegerAttr(axis))
+                                 rewriter.getI64IntegerAttr(axis))
                ->getResult(0);
   }
   rewriter.replaceOp(op, data);
@@ -213,31 +214,39 @@ class IndexLowering : public OpConversionPattern<TorchOp> {
 
 // Gather's out-of-range behavior differs from index_select, so only accept
 // literal, nonnegative indices whose bounds can be checked here.
-class IndexSelectLowering : public OpConversionPattern<Torch::AtenIndexSelectOp> {
+class IndexSelectLowering
+    : public OpConversionPattern<Torch::AtenIndexSelectOp> {
   using OpConversionPattern::OpConversionPattern;
 
-  LogicalResult matchAndRewrite(Torch::AtenIndexSelectOp op, OpAdaptor adaptor,
-                                ConversionPatternRewriter &rewriter) const override {
+  LogicalResult
+  matchAndRewrite(Torch::AtenIndexSelectOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
     Value data = adaptor.getSelf();
     auto dataType = dyn_cast<RankedTensorType>(data.getType());
     auto indexType = dyn_cast<RankedTensorType>(adaptor.getIndex().getType());
-    auto resultType = getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    auto resultType =
+        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     auto literal = op.getIndex().getDefiningOp<Torch::ValueTensorLiteralOp>();
     auto values = literal ? dyn_cast<DenseIntElementsAttr>(literal.getValue())
                           : DenseIntElementsAttr{};
     int64_t axis;
     if (!isPositiveStatic(dataType) || dataType.getRank() == 0 ||
-        !isPositiveStatic(indexType) || indexType.getRank() != 1 || !resultType ||
-        !values || (!indexType.getElementType().isSignlessInteger(32) &&
-                    !indexType.getElementType().isSignlessInteger(64)) ||
-        (!dataType.getElementType().isF16() && !dataType.getElementType().isF32()) ||
+        !isPositiveStatic(indexType) || indexType.getRank() != 1 ||
+        !resultType || !values ||
+        (!indexType.getElementType().isSignlessInteger(32) &&
+         !indexType.getElementType().isSignlessInteger(64)) ||
+        (!dataType.getElementType().isF16() &&
+         !dataType.getElementType().isF32()) ||
         !matchPattern(op.getDim(), Torch::m_TorchConstantInt(&axis)))
-      return rewriter.notifyMatchFailure(op, "requires static data and literal rank-one indices");
+      return rewriter.notifyMatchFailure(
+          op, "requires static data and literal rank-one indices");
     axis = Torch::toPositiveDim(axis, dataType.getRank());
     if (!Torch::isValidDim(axis, dataType.getRank()))
       return rewriter.notifyMatchFailure(op, "axis out of range");
     for (const APInt &value : values.getValues<APInt>())
-      if (value.isNegative() || value.getLimitedValue() >= static_cast<uint64_t>(dataType.getDimSize(axis)))
+      if (value.isNegative() ||
+          value.getLimitedValue() >=
+              static_cast<uint64_t>(dataType.getDimSize(axis)))
         return rewriter.notifyMatchFailure(op, "index out of bounds");
     SmallVector<int64_t> shape(dataType.getShape());
     shape[axis] = indexType.getDimSize(0);
@@ -247,28 +256,36 @@ class IndexSelectLowering : public OpConversionPattern<Torch::AtenIndexSelectOp>
     Value context = getContextArgument(op);
     if (!context)
       return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
-    Value init = tensor::EmptyOp::create(rewriter, op.getLoc(), shape, dataType.getElementType());
-    rewriter.replaceOp(op, hip::GatherOp::create(rewriter, op.getLoc(), context, data,
-        adaptor.getIndex(), init, rewriter.getI64IntegerAttr(axis))->getResults());
+    Value init = tensor::EmptyOp::create(rewriter, op.getLoc(), shape,
+                                         dataType.getElementType());
+    rewriter.replaceOp(op,
+                       hip::GatherOp::create(rewriter, op.getLoc(), context,
+                                             data, adaptor.getIndex(), init,
+                                             rewriter.getI64IntegerAttr(axis))
+                           ->getResults());
     return success();
   }
 };
 // Literal indices make both Torch's bounds checks and inferred depth provable.
 class OneHotLowering : public OpConversionPattern<Torch::AtenOneHotOp> {
   using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(Torch::AtenOneHotOp op, OpAdaptor adaptor,
-                                ConversionPatternRewriter &rewriter) const override {
+  LogicalResult
+  matchAndRewrite(Torch::AtenOneHotOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
     auto indexType = dyn_cast<RankedTensorType>(adaptor.getSelf().getType());
-    auto resultType = getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    auto resultType =
+        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     auto literal = op.getSelf().getDefiningOp<Torch::ValueTensorLiteralOp>();
     auto indices = literal ? dyn_cast<DenseIntElementsAttr>(literal.getValue())
                            : DenseIntElementsAttr{};
     int64_t depth;
     if (!isPositiveStatic(indexType) || !indices ||
         !indexType.getElementType().isSignlessInteger(64) || !resultType ||
-        !resultType.hasStaticShape() || !resultType.getElementType().isSignlessInteger(64) ||
+        !resultType.hasStaticShape() ||
+        !resultType.getElementType().isSignlessInteger(64) ||
         !matchPattern(op.getNumClasses(), Torch::m_TorchConstantInt(&depth)))
-      return rewriter.notifyMatchFailure(op, "requires literal i64 indices and constant depth");
+      return rewriter.notifyMatchFailure(
+          op, "requires literal i64 indices and constant depth");
     int64_t maxIndex = -1;
     for (const APInt &value : indices.getValues<APInt>()) {
       if (value.isNegative() || value.getActiveBits() > 62)
@@ -277,15 +294,19 @@ class OneHotLowering : public OpConversionPattern<Torch::AtenOneHotOp> {
     }
     if (depth == -1)
       depth = maxIndex + 1;
-    if (depth <= maxIndex || depth <= 0 || resultType.getRank() != indexType.getRank() + 1 ||
+    if (depth <= maxIndex || depth <= 0 ||
+        resultType.getRank() != indexType.getRank() + 1 ||
         resultType.getShape().drop_back() != indexType.getShape() ||
-        resultType.getShape().back() != depth || resultType.getNumElements() > 1048576)
-      return rewriter.notifyMatchFailure(op, "invalid depth, shape, or oversized constant");
+        resultType.getShape().back() != depth ||
+        resultType.getNumElements() > 1048576)
+      return rewriter.notifyMatchFailure(
+          op, "invalid depth, shape, or oversized constant");
     SmallVector<int64_t> output(resultType.getNumElements(), 0);
     int64_t row = 0;
     for (const APInt &value : indices.getValues<APInt>())
       output[row++ * depth + value.getSExtValue()] = 1;
-    rewriter.replaceOpWithNewOp<hip::ConstantOp>(op, resultType,
+    rewriter.replaceOpWithNewOp<hip::ConstantOp>(
+        op, resultType,
         DenseIntElementsAttr::get(resultType, ArrayRef<int64_t>(output)));
     return success();
   }
@@ -296,31 +317,47 @@ template <typename TorchOp>
 class IndexPutLowering : public OpConversionPattern<TorchOp> {
   using Base = OpConversionPattern<TorchOp>;
   using Base::Base;
-  LogicalResult matchAndRewrite(TorchOp op, typename Base::OneToNOpAdaptor adaptor,
-                                ConversionPatternRewriter &rewriter) const override {
-    auto list = op.getIndices().template getDefiningOp<Torch::PrimListConstructOp>();
+  LogicalResult
+  matchAndRewrite(TorchOp op, typename Base::OneToNOpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto list =
+        op.getIndices().template getDefiningOp<Torch::PrimListConstructOp>();
     bool accumulate;
-    if (!list || adaptor.getSelf().size() != 1 || adaptor.getValues().size() != 1 ||
-        !matchPattern(op.getAccumulate(), Torch::m_TorchConstantBool(&accumulate)) || accumulate)
-      return rewriter.notifyMatchFailure(op, "requires nonaccumulating literal coordinates");
-    Value data = adaptor.getSelf().front(), updates = adaptor.getValues().front();
+    if (!list || adaptor.getSelf().size() != 1 ||
+        adaptor.getValues().size() != 1 ||
+        !matchPattern(op.getAccumulate(),
+                      Torch::m_TorchConstantBool(&accumulate)) ||
+        accumulate)
+      return rewriter.notifyMatchFailure(
+          op, "requires nonaccumulating literal coordinates");
+    Value data = adaptor.getSelf().front(),
+          updates = adaptor.getValues().front();
     auto dataType = dyn_cast<RankedTensorType>(data.getType());
     auto updateType = dyn_cast<RankedTensorType>(updates.getType());
-    auto resultType = this->getTypeConverter()->template convertType<RankedTensorType>(op.getResult());
-    if (!isPositiveStatic(dataType) || dataType.getRank() == 0 || dataType.getRank() > 8 ||
-        !isPositiveStatic(updateType) || updateType.getRank() != 1 || resultType != dataType ||
+    auto resultType =
+        this->getTypeConverter()->template convertType<RankedTensorType>(
+            op.getResult());
+    if (!isPositiveStatic(dataType) || dataType.getRank() == 0 ||
+        dataType.getRank() > 8 || !isPositiveStatic(updateType) ||
+        updateType.getRank() != 1 || resultType != dataType ||
         updateType.getElementType() != dataType.getElementType() ||
-        (!dataType.getElementType().isF16() && !dataType.getElementType().isF32()) ||
+        (!dataType.getElementType().isF16() &&
+         !dataType.getElementType().isF32()) ||
         list.getElements().size() != static_cast<size_t>(dataType.getRank()))
-      return rewriter.notifyMatchFailure(op, "requires static full-rank coordinate vectors");
+      return rewriter.notifyMatchFailure(
+          op, "requires static full-rank coordinate vectors");
     int64_t count = updateType.getDimSize(0), rank = dataType.getRank();
     SmallVector<int64_t> tuples(count * rank);
     for (auto [axis, element] : llvm::enumerate(list.getElements())) {
-      auto literal = element.template getDefiningOp<Torch::ValueTensorLiteralOp>();
-      auto values = literal ? dyn_cast<DenseIntElementsAttr>(literal.getValue()) : DenseIntElementsAttr{};
-      if (!values || values.getType().getRank() != 1 || values.getNumElements() != count ||
+      auto literal =
+          element.template getDefiningOp<Torch::ValueTensorLiteralOp>();
+      auto values = literal ? dyn_cast<DenseIntElementsAttr>(literal.getValue())
+                            : DenseIntElementsAttr{};
+      if (!values || values.getType().getRank() != 1 ||
+          values.getNumElements() != count ||
           values.getElementType().getIntOrFloatBitWidth() != 64)
-        return rewriter.notifyMatchFailure(op, "requires equal-length literal i64 vectors");
+        return rewriter.notifyMatchFailure(
+            op, "requires equal-length literal i64 vectors");
       int64_t row = 0, extent = dataType.getDimSize(axis);
       for (const APInt &value : values.template getValues<APInt>()) {
         int64_t index = value.getSExtValue();
@@ -331,45 +368,61 @@ class IndexPutLowering : public OpConversionPattern<TorchOp> {
     }
     std::set<SmallVector<int64_t>> unique;
     for (int64_t row = 0; row < count; ++row) {
-      SmallVector<int64_t> tuple(tuples.begin() + row * rank, tuples.begin() + (row + 1) * rank);
+      SmallVector<int64_t> tuple(tuples.begin() + row * rank,
+                                 tuples.begin() + (row + 1) * rank);
       if (!unique.insert(tuple).second)
-        return rewriter.notifyMatchFailure(op, "duplicate index_put destination");
+        return rewriter.notifyMatchFailure(op,
+                                           "duplicate index_put destination");
     }
     Value context = getContextArgument(op);
     if (!context)
       return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
-    auto tupleType = RankedTensorType::get({count, rank}, rewriter.getI64Type());
-    Value coordinates = hip::ConstantOp::create(rewriter, op.getLoc(), tupleType,
-        DenseIntElementsAttr::get(tupleType, ArrayRef<int64_t>(tuples))).getResult();
-    Value init = tensor::EmptyOp::create(rewriter, op.getLoc(), dataType.getShape(), dataType.getElementType());
-    rewriter.replaceOp(op, hip::ScatterNDOp::create(rewriter, op.getLoc(), context, data,
-        coordinates, updates, init, rewriter.getStringAttr("none"))->getResults());
+    auto tupleType =
+        RankedTensorType::get({count, rank}, rewriter.getI64Type());
+    Value coordinates =
+        hip::ConstantOp::create(
+            rewriter, op.getLoc(), tupleType,
+            DenseIntElementsAttr::get(tupleType, ArrayRef<int64_t>(tuples)))
+            .getResult();
+    Value init = tensor::EmptyOp::create(
+        rewriter, op.getLoc(), dataType.getShape(), dataType.getElementType());
+    rewriter.replaceOp(
+        op, hip::ScatterNDOp::create(rewriter, op.getLoc(), context, data,
+                                     coordinates, updates, init,
+                                     rewriter.getStringAttr("none"))
+                ->getResults());
     return success();
   }
 };
 class ScatterSrcLowering : public OpConversionPattern<Torch::AtenScatterSrcOp> {
   using OpConversionPattern::OpConversionPattern;
 
-  LogicalResult matchAndRewrite(Torch::AtenScatterSrcOp op, OpAdaptor adaptor,
-                                ConversionPatternRewriter &rewriter) const override {
-    Value data = adaptor.getSelf(), index = adaptor.getIndex(), src = adaptor.getSrc();
+  LogicalResult
+  matchAndRewrite(Torch::AtenScatterSrcOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Value data = adaptor.getSelf(), index = adaptor.getIndex(),
+          src = adaptor.getSrc();
     auto dataType = dyn_cast<RankedTensorType>(data.getType());
     auto indexType = dyn_cast<RankedTensorType>(index.getType());
     auto srcType = dyn_cast<RankedTensorType>(src.getType());
-    auto resultType = getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    auto resultType =
+        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     auto literal = op.getIndex().getDefiningOp<Torch::ValueTensorLiteralOp>();
     auto values = literal ? dyn_cast<DenseIntElementsAttr>(literal.getValue())
                           : DenseIntElementsAttr{};
     int64_t axis;
     if (!isPositiveStatic(dataType) || dataType.getRank() == 0 ||
-        dataType.getRank() > 8 || !isPositiveStatic(indexType) || !isPositiveStatic(srcType) ||
+        dataType.getRank() > 8 || !isPositiveStatic(indexType) ||
+        !isPositiveStatic(srcType) ||
         indexType.getRank() != dataType.getRank() ||
         indexType.getShape() != srcType.getShape() || resultType != dataType ||
         srcType.getElementType() != dataType.getElementType() ||
-        (!dataType.getElementType().isF16() && !dataType.getElementType().isF32()) ||
+        (!dataType.getElementType().isF16() &&
+         !dataType.getElementType().isF32()) ||
         !indexType.getElementType().isSignlessInteger(64) || !values ||
         !matchPattern(op.getDim(), Torch::m_TorchConstantInt(&axis)))
-      return rewriter.notifyMatchFailure(op, "requires static matching source and literal i64 indices");
+      return rewriter.notifyMatchFailure(
+          op, "requires static matching source and literal i64 indices");
     axis = Torch::toPositiveDim(axis, dataType.getRank());
     if (!Torch::isValidDim(axis, dataType.getRank()))
       return rewriter.notifyMatchFailure(op, "axis out of range");
@@ -379,7 +432,9 @@ class ScatterSrcLowering : public OpConversionPattern<Torch::AtenScatterSrcOp> {
     std::set<SmallVector<int64_t>> destinations;
     int64_t linear = 0;
     for (const APInt &value : values.getValues<APInt>()) {
-      if (value.isNegative() || value.getLimitedValue() >= static_cast<uint64_t>(dataType.getDimSize(axis)))
+      if (value.isNegative() ||
+          value.getLimitedValue() >=
+              static_cast<uint64_t>(dataType.getDimSize(axis)))
         return rewriter.notifyMatchFailure(op, "index out of bounds");
       int64_t position = linear++;
       SmallVector<int64_t> coordinate(dataType.getRank());
@@ -394,10 +449,13 @@ class ScatterSrcLowering : public OpConversionPattern<Torch::AtenScatterSrcOp> {
     Value context = getContextArgument(op);
     if (!context)
       return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
-    Value init = tensor::EmptyOp::create(rewriter, op.getLoc(), dataType.getShape(), dataType.getElementType());
+    Value init = tensor::EmptyOp::create(
+        rewriter, op.getLoc(), dataType.getShape(), dataType.getElementType());
     rewriter.replaceOp(op, hip::ScatterElementsOp::create(
-        rewriter, op.getLoc(), context, data, index, src, init,
-        rewriter.getI64IntegerAttr(axis), rewriter.getStringAttr("none"))->getResults());
+                               rewriter, op.getLoc(), context, data, index, src,
+                               init, rewriter.getI64IntegerAttr(axis),
+                               rewriter.getStringAttr("none"))
+                               ->getResults());
     return success();
   }
 };
@@ -550,12 +608,12 @@ class NearestResizeVecLowering
   using OpConversionPattern::OpConversionPattern;
 
   LogicalResult
-  matchAndRewrite(Torch::AtenUpsampleNearest2dVecOp op,
-                  OneToNOpAdaptor adaptor,
+  matchAndRewrite(Torch::AtenUpsampleNearest2dVecOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     if (!isa<Torch::NoneType>(op.getScaleFactors().getType()) ||
         adaptor.getInput().size() != 1)
-      return rewriter.notifyMatchFailure(op, "requires explicit output size and no scales");
+      return rewriter.notifyMatchFailure(
+          op, "requires explicit output size and no scales");
     Value input = adaptor.getInput().front();
     auto inputType = dyn_cast<RankedTensorType>(input.getType());
     auto resultType =
@@ -566,7 +624,8 @@ class NearestResizeVecLowering
         inputType.getElementType() != resultType.getElementType() ||
         (!inputType.getElementType().isF16() &&
          !inputType.getElementType().isF32()) ||
-        !matchPattern(op.getOutputSize(), Torch::m_TorchListOfConstantInts(size)) ||
+        !matchPattern(op.getOutputSize(),
+                      Torch::m_TorchListOfConstantInts(size)) ||
         ArrayRef<int64_t>(size) != resultType.getShape().drop_front(2) ||
         inputType.getShape().take_front(2) !=
             resultType.getShape().take_front(2))
@@ -651,10 +710,14 @@ void addIndexingTypeConversions(TypeConverter &converter) {
 
 void populateIndexingPatterns(RewritePatternSet &patterns,
                               const TypeConverter &converter) {
-  patterns.add<TensorListLowering, IndexLowering<Torch::AtenIndexTensorOp>,
-               IndexLowering<Torch::AtenIndexTensorHackedTwinOp>,
-               GatherElementsLowering, IndexSelectLowering, OneHotLowering, IndexPutLowering<Torch::AtenIndexPutOp>, IndexPutLowering<Torch::AtenIndexPutHackedTwinOp>, ScatterSrcLowering, NearestResizeLowering, NearestResizeVecLowering>(
-      converter, patterns.getContext());
+  patterns
+      .add<TensorListLowering, IndexLowering<Torch::AtenIndexTensorOp>,
+           IndexLowering<Torch::AtenIndexTensorHackedTwinOp>,
+           GatherElementsLowering, IndexSelectLowering, OneHotLowering,
+           IndexPutLowering<Torch::AtenIndexPutOp>,
+           IndexPutLowering<Torch::AtenIndexPutHackedTwinOp>,
+           ScatterSrcLowering, NearestResizeLowering, NearestResizeVecLowering>(
+          converter, patterns.getContext());
 }
 
 } // namespace mlir::hip::pytorch

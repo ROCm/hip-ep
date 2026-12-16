@@ -32,12 +32,13 @@ Value enforceBound(ConversionPatternRewriter &rewriter, Location loc,
                                       rewriter.getI1Type());
   // Ordered comparison retains NaN and signed zero whenever the bound does
   // not apply. The same lower-bound rule implements ReLU.
-  Value outside = hip::LessOp::create(rewriter, loc, context,
-                                     lower ? input : bound,
-                                     lower ? bound : input, mask)
-                      ->getResult(0);
+  Value outside =
+      hip::LessOp::create(rewriter, loc, context, lower ? input : bound,
+                          lower ? bound : input, mask)
+          ->getResult(0);
   Value init = tensor::EmptyOp::create(rewriter, loc, type.getShape(), element);
-  return hip::WhereOp::create(rewriter, loc, context, outside, bound, input, init)
+  return hip::WhereOp::create(rewriter, loc, context, outside, bound, input,
+                              init)
       ->getResult(0);
 }
 
@@ -83,12 +84,12 @@ class ActivationLowering : public OpConversionPattern<TorchOp> {
       if (type.getRank() > 4)
         return op.emitOpError("requires a ReLU tensor of rank up to four");
       rewriter.replaceOp(op, enforceBound(rewriter, loc, context, input, type,
-                                         0, /*lower=*/true));
+                                          0, /*lower=*/true));
     } else {
       Value init =
           tensor::EmptyOp::create(rewriter, loc, type.getShape(), element);
-      rewriter.template replaceOpWithNewOp<HipOp>(
-          op, TypeRange{type}, context, input, init);
+      rewriter.template replaceOpWithNewOp<HipOp>(op, TypeRange{type}, context,
+                                                  input, init);
     }
     return success();
   }
@@ -97,15 +98,20 @@ class ActivationLowering : public OpConversionPattern<TorchOp> {
 class SiluLowering : public OpConversionPattern<Torch::AtenSiluOp> {
   using OpConversionPattern::OpConversionPattern;
 
-  LogicalResult matchAndRewrite(Torch::AtenSiluOp op, OpAdaptor adaptor,
-                                ConversionPatternRewriter &rewriter) const override {
+  LogicalResult
+  matchAndRewrite(Torch::AtenSiluOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
     Value input = adaptor.getSelf();
     auto inputType = dyn_cast<RankedTensorType>(input.getType());
-    auto resultType = getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    auto resultType =
+        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     if (!inputType || !resultType || !inputType.hasStaticShape() ||
         inputType != resultType || inputType.getRank() > 4 ||
-        (!inputType.getElementType().isF16() && !inputType.getElementType().isF32()))
-      return rewriter.notifyMatchFailure(op, "requires matching static FP16 or FP32 tensors of rank at most four");
+        (!inputType.getElementType().isF16() &&
+         !inputType.getElementType().isF32()))
+      return rewriter.notifyMatchFailure(
+          op,
+          "requires matching static FP16 or FP32 tensors of rank at most four");
     auto function = op->getParentOfType<func::FuncOp>();
     if (!function || function.getNumArguments() == 0 ||
         !isa<hip::ContextType>(function.getArgument(0).getType()))
@@ -113,24 +119,29 @@ class SiluLowering : public OpConversionPattern<Torch::AtenSiluOp> {
 
     Location loc = op.getLoc();
     Value context = function.getArgument(0);
-    auto computeType = RankedTensorType::get(inputType.getShape(), rewriter.getF32Type());
+    auto computeType =
+        RankedTensorType::get(inputType.getShape(), rewriter.getF32Type());
     auto empty = [&]() -> Value {
       return tensor::EmptyOp::create(rewriter, loc, computeType.getShape(),
-                                    computeType.getElementType());
+                                     computeType.getElementType());
     };
     bool half = inputType.getElementType().isF16();
     if (half)
       input = hip::CastOp::create(rewriter, loc, context, input, empty(),
-                                  rewriter.getI64IntegerAttr(1)).getResult(0);
+                                  rewriter.getI64IntegerAttr(1))
+                  .getResult(0);
     Value gate = hip::SigmoidOp::create(rewriter, loc, TypeRange{computeType},
-                                        context, input, empty()).getResult(0);
-    Value product = hip::MulOp::create(rewriter, loc, context, input, gate,
-                                       empty()).getResult(0);
+                                        context, input, empty())
+                     .getResult(0);
+    Value product =
+        hip::MulOp::create(rewriter, loc, context, input, gate, empty())
+            .getResult(0);
     if (half) {
-      Value output = tensor::EmptyOp::create(rewriter, loc, resultType.getShape(),
-                                              resultType.getElementType());
+      Value output = tensor::EmptyOp::create(
+          rewriter, loc, resultType.getShape(), resultType.getElementType());
       product = hip::CastOp::create(rewriter, loc, context, product, output,
-                                    rewriter.getI64IntegerAttr(10)).getResult(0);
+                                    rewriter.getI64IntegerAttr(10))
+                    .getResult(0);
     }
     rewriter.replaceOp(op, product);
     return success();
@@ -151,8 +162,8 @@ class ClampLowering : public OpConversionPattern<Torch::AtenClampOp> {
     auto lower = readBound(op.getMin());
     auto upper = readBound(op.getMax());
     if (!function || function.getNumArguments() == 0 ||
-        !isa<hip::ContextType>(function.getArgument(0).getType()) ||
-        !type || !type.hasStaticShape() || type != input.getType() ||
+        !isa<hip::ContextType>(function.getArgument(0).getType()) || !type ||
+        !type.hasStaticShape() || type != input.getType() ||
         (!type.getElementType().isF16() && !type.getElementType().isF32()) ||
         type.getRank() > 4 || failed(lower) || failed(upper) ||
         (!*lower && !*upper))
@@ -174,21 +185,27 @@ class ClampLowering : public OpConversionPattern<Torch::AtenClampOp> {
 class HardtanhLowering : public OpConversionPattern<Torch::AtenHardtanhOp> {
   using OpConversionPattern::OpConversionPattern;
 
-  LogicalResult matchAndRewrite(Torch::AtenHardtanhOp op, OpAdaptor adaptor,
-                                ConversionPatternRewriter &rewriter) const override {
+  LogicalResult
+  matchAndRewrite(Torch::AtenHardtanhOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
     auto function = op->getParentOfType<func::FuncOp>();
-    auto type = getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    auto type =
+        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     auto lower = readBound(op.getMinVal());
     auto upper = readBound(op.getMaxVal());
     if (!function || function.getNumArguments() == 0 ||
         !isa<hip::ContextType>(function.getArgument(0).getType()) || !type ||
         !type.hasStaticShape() || type != adaptor.getSelf().getType() ||
         (!type.getElementType().isF16() && !type.getElementType().isF32()) ||
-        type.getRank() > 4 || failed(lower) || failed(upper) || !*lower || !*upper)
-      return rewriter.notifyMatchFailure(op, "requires static FP16 or FP32 and constant bounds");
+        type.getRank() > 4 || failed(lower) || failed(upper) || !*lower ||
+        !*upper)
+      return rewriter.notifyMatchFailure(
+          op, "requires static FP16 or FP32 and constant bounds");
     Value context = function.getArgument(0);
-    Value input = enforceBound(rewriter, op.getLoc(), context, adaptor.getSelf(), type, **lower, true);
-    input = enforceBound(rewriter, op.getLoc(), context, input, type, **upper, false);
+    Value input = enforceBound(rewriter, op.getLoc(), context,
+                               adaptor.getSelf(), type, **lower, true);
+    input = enforceBound(rewriter, op.getLoc(), context, input, type, **upper,
+                         false);
     rewriter.replaceOp(op, input);
     return success();
   }
@@ -196,20 +213,25 @@ class HardtanhLowering : public OpConversionPattern<Torch::AtenHardtanhOp> {
 
 class LeakyReluLowering : public OpConversionPattern<Torch::AtenLeakyReluOp> {
   using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(Torch::AtenLeakyReluOp op, OpAdaptor adaptor,
-                                ConversionPatternRewriter &rewriter) const override {
+  LogicalResult
+  matchAndRewrite(Torch::AtenLeakyReluOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
     auto function = op->getParentOfType<func::FuncOp>();
-    auto type = getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    auto type =
+        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     auto slope = readBound(op.getNegativeSlope());
     if (!function || function.getNumArguments() == 0 ||
         !isa<hip::ContextType>(function.getArgument(0).getType()) || !type ||
         !type.hasStaticShape() || type != adaptor.getSelf().getType() ||
         (!type.getElementType().isF16() && !type.getElementType().isF32()) ||
         failed(slope) || !*slope || !std::isfinite(**slope) || **slope < 0)
-      return rewriter.notifyMatchFailure(op, "requires static FP16/FP32 and a finite nonnegative slope");
-    Value init = tensor::EmptyOp::create(rewriter, op.getLoc(), type.getShape(), type.getElementType());
-    auto result = hip::LeakyReluOp::create(rewriter, op.getLoc(), type,
-        function.getArgument(0), adaptor.getSelf(), init, rewriter.getF64FloatAttr(**slope));
+      return rewriter.notifyMatchFailure(
+          op, "requires static FP16/FP32 and a finite nonnegative slope");
+    Value init = tensor::EmptyOp::create(rewriter, op.getLoc(), type.getShape(),
+                                         type.getElementType());
+    auto result = hip::LeakyReluOp::create(
+        rewriter, op.getLoc(), type, function.getArgument(0), adaptor.getSelf(),
+        init, rewriter.getF64FloatAttr(**slope));
     rewriter.replaceOp(op, result->getResults());
     return success();
   }
@@ -218,13 +240,14 @@ class LeakyReluLowering : public OpConversionPattern<Torch::AtenLeakyReluOp> {
 } // namespace
 
 void hip::pytorch::populateActivationPatterns(RewritePatternSet &patterns,
-                                             const TypeConverter &converter) {
-  patterns.add<SiluLowering, ActivationLowering<Torch::AtenReluOp, hip::WhereOp>,
-               ActivationLowering<Torch::AtenSigmoidOp, hip::SigmoidOp>,
-               ActivationLowering<Torch::AtenFloorOp, hip::FloorOp>,
-               ActivationLowering<Torch::AtenCeilOp, hip::CeilOp>,
-               ActivationLowering<Torch::AtenReciprocalOp, hip::ReciprocalOp>,
-               ActivationLowering<Torch::AtenLogOp, hip::LogOp>,
-               ClampLowering, HardtanhLowering, LeakyReluLowering>(
-      converter, patterns.getContext());
+                                              const TypeConverter &converter) {
+  patterns
+      .add<SiluLowering, ActivationLowering<Torch::AtenReluOp, hip::WhereOp>,
+           ActivationLowering<Torch::AtenSigmoidOp, hip::SigmoidOp>,
+           ActivationLowering<Torch::AtenFloorOp, hip::FloorOp>,
+           ActivationLowering<Torch::AtenCeilOp, hip::CeilOp>,
+           ActivationLowering<Torch::AtenReciprocalOp, hip::ReciprocalOp>,
+           ActivationLowering<Torch::AtenLogOp, hip::LogOp>, ClampLowering,
+           HardtanhLowering, LeakyReluLowering>(converter,
+                                                patterns.getContext());
 }
