@@ -9,14 +9,20 @@
 // from the session, and the MMQ tile product chosen where it takes the shape.
 
 #include "../hipdnn_ep_runtime.h"
+#include "../runtime_state_internal.h"
 #include "hip/kquant_abi.h"
 #include "hip_custom_kernels.h"
 #include "kquant_contract.h"
 
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 #include <limits>
 
@@ -394,6 +400,111 @@ int wrap_kquant_swiglu_q8_1(RuntimeState *state,
   }());
 }
 
+namespace {
+
+/// Whether the current device is gfx11 (RDNA3 / 3.5), where the binary16
+/// path was measured (gfx1151): its WMMA has no f32 GEMM, and hipBLASLt's
+/// f32 GEMM runs at a small fraction of its binary16 rate.
+bool deviceIsGfx11() {
+  constexpr int kDevices = 16;
+  static std::atomic<int> cached[kDevices] = {}; // 0 unknown, 1 yes, 2 no
+  int device = 0;
+  if (hipGetDevice(&device) != hipSuccess || device < 0)
+    return false;
+  auto probe = [](int d) {
+    hipDeviceProp_t properties;
+    return hipGetDeviceProperties(&properties, d) == hipSuccess &&
+           std::strncmp(properties.gcnArchName, "gfx11", 5) == 0;
+  };
+  if (device >= kDevices)
+    return probe(device);
+  int known = cached[device].load(std::memory_order_relaxed);
+  if (known == 0) {
+    known = probe(device) ? 1 : 2;
+    cached[device].store(known, std::memory_order_relaxed);
+  }
+  return known == 1;
+}
+
+/// Rows from which a binary16 matrix multiplies binary16 rows (the f32 rows
+/// rounded, the products rounded back), as ggml's HIP backend multiplies
+/// them: 256 on gfx11, never elsewhere (unmeasured).
+/// HIPDNN_EP_DENSE_HALF_MIN_ROWS sets it on any device: a positive count,
+/// or 0 for never; anything else is never, with a warning.
+int64_t denseHalfMinRows() {
+  constexpr int64_t kNever = std::numeric_limits<int64_t>::max();
+  static const int64_t configured = [] {
+    const char *value = std::getenv("HIPDNN_EP_DENSE_HALF_MIN_ROWS");
+    if (value == nullptr || *value == 0)
+      return int64_t{-1}; // the device's default
+    errno = 0;
+    char *end = nullptr;
+    const long long parsed = std::strtoll(value, &end, 10);
+    if (errno != 0 || end == value || *end != 0 || parsed < 0) {
+      std::fprintf(stderr,
+                   "warning: HIPDNN_EP_DENSE_HALF_MIN_ROWS='%s' is not a "
+                   "row count; the binary16 path is off\n",
+                   value);
+      return kNever;
+    }
+    return parsed == 0 ? kNever : static_cast<int64_t>(parsed);
+  }();
+  if (configured >= 0)
+    return configured;
+  return deviceIsGfx11() ? int64_t{256} : kNever;
+}
+
+/// The scratch of `rows` binary16 rows of K (aligned to 256 bytes) and of
+/// their N products; false when it does not fit size_t.
+bool halfScratchBytes(int64_t rows, int64_t N, int64_t K, size_t &inputBytes,
+                      size_t &bytes) {
+  size_t rowElements = 0, productElements = 0, aligned = 0;
+  if (__builtin_mul_overflow(static_cast<size_t>(rows), static_cast<size_t>(K),
+                             &rowElements) ||
+      __builtin_mul_overflow(static_cast<size_t>(rows), static_cast<size_t>(N),
+                             &productElements) ||
+      __builtin_mul_overflow(rowElements, size_t{2}, &inputBytes) ||
+      __builtin_add_overflow(inputBytes, size_t{255}, &aligned))
+    return false;
+  inputBytes = aligned / 256 * 256;
+  size_t productBytes = 0;
+  return !__builtin_mul_overflow(productElements, size_t{2}, &productBytes) &&
+         !__builtin_add_overflow(inputBytes, productBytes, &bytes);
+}
+
+/// state->dense_half_scratch of at least `bytes` (grown by half again).
+int ensureDenseHalfScratch(RuntimeState *state, size_t bytes) {
+  if (state->dense_half_scratch_size >= bytes)
+    return 0;
+  size_t grown = 0;
+  if (__builtin_add_overflow(state->dense_half_scratch_size,
+                             state->dense_half_scratch_size / 2, &grown))
+    grown = bytes;
+  const size_t size = std::max(bytes, grown);
+  if (state->dense_half_scratch) {
+    if (state->stream && hipStreamSynchronize(state->stream) != hipSuccess)
+      return -1;
+    if (hipdnn_ep_state_device_free(state, state->dense_half_scratch) !=
+        hipSuccess)
+      return -1;
+    state->dense_half_scratch = nullptr;
+    state->dense_half_scratch_size = 0;
+  }
+  if (hipdnn_ep_state_device_alloc(state, &state->dense_half_scratch, size) !=
+      hipSuccess) {
+    std::fprintf(
+        stderr,
+        "warning: wrap_ggml_dense_matmul: no scratch of %zu bytes; the "
+        "f32 path instead\n",
+        size);
+    return -1;
+  }
+  state->dense_half_scratch_size = size;
+  return 0;
+}
+
+} // namespace
+
 int wrap_ggml_dense_matmul(RuntimeState *state, const float *input,
                            const void *weight, float *output, float *widened,
                            int64_t rows, int64_t N, int64_t K,
@@ -425,6 +536,25 @@ int wrap_ggml_dense_matmul(RuntimeState *state, const float *input,
     if (hip_ggml_narrow_matmul_supported(input, weight, rows, N, K, format))
       return hip_ggml_narrow_matmul(stream, input, weight, output, rows, N, K,
                                     format);
+    // Many rows by a binary16 matrix: binary16 rows and products, the
+    // products widened into the result. (Without its scratch - sizes past
+    // size_t, no memory - the f32 path below.)
+    size_t inputBytes = 0, bytes = 0;
+    if (weight_type == HIPDNN_EP_DATATYPE_HALF && rows >= denseHalfMinRows() &&
+        halfScratchBytes(rows, N, K, inputBytes, bytes) &&
+        ensureDenseHalfScratch(state, bytes) == 0) {
+      char *rowsHalf = static_cast<char *>(state->dense_half_scratch);
+      char *productsHalf = rowsHalf + inputBytes;
+      if (wrap_cast(state, const_cast<float *>(input), rowsHalf, rows * K,
+                    HIPDNN_EP_DATATYPE_FLOAT, HIPDNN_EP_DATATYPE_HALF) != 0 ||
+          wrap_hipblasLtMatmul(state, op_state_slot, rowsHalf, weight,
+                               productsHalf, rows, N, K, /*batch_count=*/1,
+                               /*elem_size=*/2, /*b_batch_stride=*/0,
+                               /*transA=*/0, /*transB=*/1) != 0)
+        return -1;
+      return wrap_cast(state, productsHalf, output, rows * N,
+                       HIPDNN_EP_DATATYPE_HALF, HIPDNN_EP_DATATYPE_FLOAT);
+    }
     const void *matrix = weight;
     if (!f32) {
       if (wrap_cast(state, const_cast<void *>(weight), widened, N * K,

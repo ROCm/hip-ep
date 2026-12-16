@@ -215,7 +215,7 @@ and lowered to the runtime (`lib/Runtime/real/kquant.cpp`,
 | `hip.skip_rms_norm_q8_1` | `hip.skip_rms_norm` whose normalized value only projections read, in Q8_1 |
 | `hip.kquant_matmul_q8_1` | a projection of a Q8_1 activation (MMVQ, or llama.cpp's MMQ tiles) |
 | `hip.kquant_swiglu_q8_1` | the gate and up projections of a Q8_1 activation and their SwiGLU |
-| `hip.ggml_dense_matmul` | F32 rows by one dense f32, f16 or bf16 matrix: a decode step's few rows read it as stored (`hip_ggml_gemv`), a prompt's by a matrix of at most 8 outputs in one kernel that reads the rows in order (`hip_ggml_narrow_matmul`), wider ones by hipBLASLt, the weight widened first |
+| `hip.ggml_dense_matmul` | F32 rows by one dense f32, f16 or bf16 matrix: a decode step's few rows read it as stored (`hip_ggml_gemv`), a prompt's by a matrix of at most 8 outputs in one kernel that reads the rows in order (`hip_ggml_narrow_matmul`), wider ones by hipBLASLt, the weight widened first; on gfx11, at least 256 rows by an f16 matrix in f16 as ggml's HIP backend computes them (rows rounded, hipBLASLt f16 with f32 accumulation, products widened; the f32 path without its scratch): gfx11 has no f32 WMMA. `HIPDNN_EP_DENSE_HALF_MIN_ROWS` sets the rows on any device, 0 never |
 | `hip.strided_gather` | a strided read of a buffer made dense, offset and strides at run time: a view no slice of its storage is |
 | `hip.token_major_gqa` | grouped-query attention over a token-major F16 KV cache under an additive mask (llama.cpp's tile kernel) |
 
