@@ -1258,6 +1258,12 @@ def ResolveExternConstantsPass
     via morphizen::FileSystem, uploading constants to GPU memory, and
     returning GPU pointers via hipdnn_ep_constant_get(state, index).
 
+    A `disk_resident` global becomes a hip.get_constant carrying
+    `hip.disk_resident`; its uses must be hip.gather / hip.gather_block_quantized
+    data or hip.qmoe expert operands. Each hip.qmoe whose fc1 weights are
+    disk-resident gets `hip.expert_offload_node = array<i64: node, num_nodes>`,
+    numbered in module walk order.
+
     This pass should run after all buffer optimizations (hip-pool-allocs,
     hip-lower-allocs) and before --convert-hip-to-llvm.
   }];
@@ -1293,6 +1299,13 @@ def ExternalizeConstantsPass
     `hip.external_data`, takes no range in the GPU constants layout, and is
     recorded with source kind `DiskFile`.
 
+    With `skip-constant-data`, the same applies to the fc1 / fc2 weights,
+    scales, and bias of a `hip.qmoe` that has no zero points, when each of
+    them is a file-backed carrier used only by that `hip.qmoe` as expert data.
+    A `hip.qmoe` gets all of them disk-resident or none. `qmoe-expert-offload`
+    set to false keeps every `hip.qmoe` expert table in the GPU constants
+    layout.
+
     This pass preserves full-sidecar, streaming, and hybrid skip-data behavior.
     It must run after all constant producers and shape inference, and before
     canonicalization and bufferization.
@@ -1307,7 +1320,11 @@ def ExternalizeConstantsPass
     Option<"skipConstantData", "skip-constant-data", "bool",
            /*default=*/"false",
            "Use existing streaming/hybrid source metadata instead of writing "
-           "all constant bytes to constants.bin">
+           "all constant bytes to constants.bin">,
+    Option<"qmoeExpertOffload", "qmoe-expert-offload", "bool",
+           /*default=*/"true",
+           "With skip-constant-data, serve eligible hip.qmoe expert tables "
+           "from disk through the runtime expert cache">
   ];
   let dependentDialects = [
     "mlir::hip::HipDialect",
