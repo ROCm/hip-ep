@@ -73,6 +73,45 @@ def _qdq_linear(x_dtype, x_zp, w_scale, gemm, bias=True):
     )
 
 
+_BATCH, _HEADS, _SEQ, _DEPTH = 2, 4, 16, 32
+
+
+def _qdq_batched():
+    """Attention-like matmul of two int8 activations, [B, H, S, D] x [B, H, D, S]."""
+    nodes = [
+        helper.make_node("DequantizeLinear", ["x", "xs", "xz"], ["xf"]),
+        helper.make_node("DequantizeLinear", ["y", "ys", "yz"], ["yf"]),
+        helper.make_node("MatMul", ["xf", "yf"], ["g"]),
+        helper.make_node("QuantizeLinear", ["g", "os", "oz"], ["o"]),
+    ]
+    inits = [
+        _scalar("xs", 0.0123, np.float32),
+        _scalar("xz", 0, np.int8),
+        _scalar("ys", 0.0097, np.float32),
+        _scalar("yz", 0, np.int8),
+        _scalar("os", 0.21, np.float32),
+        _scalar("oz", 0, np.int8),
+    ]
+    return make_model_from_nodes(
+        nodes,
+        [
+            helper.make_tensor_value_info(
+                "x", TensorProto.INT8, [_BATCH, _HEADS, _SEQ, _DEPTH]
+            ),
+            helper.make_tensor_value_info(
+                "y", TensorProto.INT8, [_BATCH, _HEADS, _DEPTH, _SEQ]
+            ),
+        ],
+        [
+            helper.make_tensor_value_info(
+                "o", TensorProto.INT8, [_BATCH, _HEADS, _SEQ, _SEQ]
+            )
+        ],
+        initializers=inits,
+        opset=13,
+    )
+
+
 def _input(dtype):
     info = np.iinfo(dtype)
     return _RNG.integers(info.min, info.max + 1, size=(_M, _K), dtype=dtype)
@@ -101,4 +140,12 @@ class TestQdqMatMul:
         """A nonzero input zero point needs the column-sum correction."""
         model = _qdq_linear(np.int8, -5, 0.0041, gemm=gemm, bias=False)
         actual, expected = model_runner.run_sample(model, [_input(np.int8)])
+        compare_outputs(actual, expected, atol=1, rtol=0)
+
+    def test_batched_activations(self, model_runner):
+        """The attention matmuls: rank 4, both operands int8 activations."""
+        model = _qdq_batched()
+        x = _RNG.integers(-128, 128, size=(_BATCH, _HEADS, _SEQ, _DEPTH), dtype=np.int8)
+        y = _RNG.integers(-128, 128, size=(_BATCH, _HEADS, _DEPTH, _SEQ), dtype=np.int8)
+        actual, expected = model_runner.run_sample(model, [x, y])
         compare_outputs(actual, expected, atol=1, rtol=0)
