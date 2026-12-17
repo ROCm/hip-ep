@@ -1353,10 +1353,11 @@ def ExternalizeConstantsPass
 
     With `skip-constant-data`, the same applies to the fc1 / fc2 weights,
     scales, and bias of a `hip.qmoe` that has no zero points, when each of
-    them is a file-backed carrier used only by that `hip.qmoe` as expert data.
-    A `hip.qmoe` gets all of them disk-resident or none. `qmoe-expert-offload`
-    set to false keeps every `hip.qmoe` expert table in the GPU constants
-    layout.
+    them is a file-backed carrier whose every use is expert data of a
+    `hip.qmoe`. A `hip.qmoe` gets all of them disk-resident or none, and
+    `hip.qmoe` ops that share such a carrier are decided together.
+    `qmoe-expert-offload` set to false keeps every `hip.qmoe` expert table in
+    the GPU constants layout.
 
     This pass preserves full-sidecar, streaming, and hybrid skip-data behavior.
     It must run after all constant producers and shape inference, and before
