@@ -700,3 +700,33 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<8x2x32xf16>,
       tensor<32x16xf16>) outs(%em : tensor<2x8x16xf16>) : tensor<2x8x16xf16>
   return %r : tensor<2x8x16xf16>
 }
+
+// -----
+
+// The same for an attention that arrives as separate ops (matmul, softmax,
+// matmul): a static crop of its result stays outside the attention kernel.
+
+// CHECK-LABEL: func.func @mlir_attention_0(
+// CHECK-NOT: tensor.extract_slice
+// CHECK: return
+// CHECK-LABEL: func.func @main_graph
+// CHECK: %[[A:.*]] = hip.rocmlir(%{{.*}}) @mlir_attention_0
+// CHECK-SAME: : tensor<2x8x32xf16>
+// CHECK: %[[S:.*]] = tensor.extract_slice %[[A]][0, 1, 0] [2, 7, 32] [1, 1, 1]
+// CHECK: return %[[S]]
+
+func.func @main_graph(%ctx: !hip.context, %q: tensor<2x8x32xf16>,
+      %kt: tensor<2x32x8xf16>, %v: tensor<2x8x32xf16>) -> tensor<2x7x32xf16> {
+  %e1 = tensor.empty() : tensor<2x8x8xf16>
+  %s = hip.matmul(%ctx) ins(%q, %kt : tensor<2x8x32xf16>, tensor<2x32x8xf16>)
+      outs(%e1 : tensor<2x8x8xf16>) : tensor<2x8x8xf16>
+  %e3 = tensor.empty() : tensor<2x8x8xf16>
+  %p = hip.miopen.softmax(%ctx) ins(%s : tensor<2x8x8xf16>)
+      outs(%e3 : tensor<2x8x8xf16>) -> tensor<2x8x8xf16>
+  %e4 = tensor.empty() : tensor<2x8x32xf16>
+  %r = hip.matmul(%ctx) ins(%p, %v : tensor<2x8x8xf16>, tensor<2x8x32xf16>)
+      outs(%e4 : tensor<2x8x32xf16>) : tensor<2x8x32xf16>
+  %c = tensor.extract_slice %r[0, 1, 0] [2, 7, 32] [1, 1, 1]
+      : tensor<2x8x32xf16> to tensor<2x7x32xf16>
+  return %c : tensor<2x7x32xf16>
+}

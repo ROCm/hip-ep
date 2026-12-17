@@ -149,6 +149,25 @@ static bool feedsGemmA(BlockArgument arg, Operation *anchor) {
   return false;
 }
 
+// The static crop the second kernel returns, when the anchor fusion took one
+// into its epilogue (a sole-reader crop of the result). The merged kernel
+// stores the uncropped value and the crop runs after it: a store through an
+// inverted slice is not established for rock.gemm_elementwise_gemm. Any other
+// slice in the kernel keeps the pair apart.
+static FailureOr<tensor::ExtractSliceOp> getReturnedCrop(func::FuncOp kernel) {
+  auto ret = cast<func::ReturnOp>(kernel.getBody().front().getTerminator());
+  auto crop = ret.getNumOperands() == 1
+                  ? ret.getOperand(0).getDefiningOp<tensor::ExtractSliceOp>()
+                  : tensor::ExtractSliceOp();
+  for (auto slice : kernel.getBody().front().getOps<tensor::ExtractSliceOp>())
+    if (slice != crop)
+      return failure();
+  if (crop &&
+      (!crop.getSourceType().hasStaticShape() || !crop.getResult().hasOneUse()))
+    return failure();
+  return crop;
+}
+
 // Gemm-pointwise-gemm: merge two outlined kernels when the first kernel's
 // only result feeds the second kernel's gemm A operand, so rocMLIR lowers the
 // pair to one rock.gemm_elementwise_gemm. Convolutions stay out.
@@ -168,6 +187,15 @@ static bool fuseGemmGemmPair(RocMlirOp second, int &counter,
   Operation *secondAnchor = getSoleGemmAnchor(secondKernel);
   if (!secondAnchor || !isGemmGemmSupported(secondAnchor, accelTypes))
     return false;
+  FailureOr<tensor::ExtractSliceOp> crop = getReturnedCrop(secondKernel);
+  if (failed(crop))
+    return false;
+  TypeRange mergedResults = secondKernel.getFunctionType().getResults();
+  Type uncropped;
+  if (*crop) {
+    uncropped = crop->getSourceType();
+    mergedResults = TypeRange(ArrayRef<Type>(uncropped));
+  }
 
   for (auto [index, input] : llvm::enumerate(second.getInputs())) {
     auto first = input.getDefiningOp<RocMlirOp>();
@@ -222,12 +250,12 @@ static bool fuseGemmGemmPair(RocMlirOp second, int &counter,
       SmallVector<Operation *> fusedOps;
       for (func::FuncOp kernel : {firstKernel, secondKernel})
         for (Operation &op : kernel.getBody().front())
-          fusedOps.push_back(&op);
+          if (&op != crop->getOperation())
+            fusedOps.push_back(&op);
       merged = func::FuncOp::create(
           builder, secondKernel.getLoc(),
           rocMlirKernelName(module, fusedOps, counter),
-          builder.getFunctionType(argTypes,
-                                  secondKernel.getFunctionType().getResults()));
+          builder.getFunctionType(argTypes, mergedResults));
       merged->setAttrs(secondKernel->getDiscardableAttrDictionary());
       Block *body = merged.addEntryBlock();
       builder.setInsertionPointToStart(body);
@@ -251,15 +279,36 @@ static bool fuseGemmGemmPair(RocMlirOp second, int &counter,
         mapping.map(arg, arg.getArgNumber() == index
                              ? intermediate
                              : body->getArgument(next++));
-      for (Operation &op : secondKernel.getBody().front())
+      for (Operation &op : secondKernel.getBody().front()) {
+        if (&op == crop->getOperation())
+          continue;
+        if (*crop && isa<func::ReturnOp>(op)) {
+          func::ReturnOp::create(builder, op.getLoc(),
+                                 mapping.lookup(crop->getSource()));
+          continue;
+        }
         builder.clone(op, mapping);
+      }
     }
 
-    auto fused =
-        RocMlirOp::create(builder, second.getLoc(), second->getResultTypes(),
-                          SymbolRefAttr::get(merged), second.getCtx(), operands,
-                          SmallVector<Value>(second.getOutputs()));
-    second->replaceAllUsesWith(fused);
+    SmallVector<Value> outputs(second.getOutputs());
+    if (*crop)
+      outputs = {tensor::EmptyOp::create(
+          builder, second.getLoc(),
+          cast<RankedTensorType>(uncropped).getShape(),
+          cast<RankedTensorType>(uncropped).getElementType())};
+    auto fused = RocMlirOp::create(builder, second.getLoc(), mergedResults,
+                                   SymbolRefAttr::get(merged), second.getCtx(),
+                                   operands, outputs);
+    if (*crop) {
+      Value result = tensor::ExtractSliceOp::create(
+          builder, second.getLoc(), crop->getType(), fused->getResult(0),
+          crop->getMixedOffsets(), crop->getMixedSizes(),
+          crop->getMixedStrides());
+      second->getResult(0).replaceAllUsesWith(result);
+    } else {
+      second->replaceAllUsesWith(fused);
+    }
     second->erase();
     first->erase();
     firstKernel->erase();

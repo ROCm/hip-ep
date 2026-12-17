@@ -1120,8 +1120,11 @@ private:
         if (!end)
           continue;
         auto module = dyn_cast<RocMlirElementwiseOp>(end);
-        // An attention kernel takes no crop of its result: it would compute
-        // the rows the crop drops (hip-fuse-rocmlir-attention-neighbours).
+        // An attention kernel keeps a crop of its result outside: storing
+        // through an inverted slice is unproven for rock.attention, and the
+        // cheaper form, narrowing its queries or values to the kept region,
+        // belongs to the attention planning
+        // (hip-fuse-rocmlir-attention-neighbours).
         bool crop =
             !module &&
             !isa<MultiHeadAttentionOp, RocMlirAttentionOp>(plan.anchor) &&
