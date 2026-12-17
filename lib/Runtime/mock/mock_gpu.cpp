@@ -1289,6 +1289,90 @@ int wrap_sparse_attention_indexer(
   return 0;
 }
 
+int wrap_packed_sparse_attention_indexer(
+    RuntimeState *state, const void *query, const void *key,
+    const void *query_norm_weight, const void *key_norm_weight,
+    const void *cos_cache, const void *sin_cache,
+    const void *cumulative_sequence_lengths, const void *past_sequence_lengths,
+    const void *past_key_state, const void *past_kv_buffer,
+    const void *past_state_lengths, void *selected_indices,
+    void *selected_counts, void *present_key_state, void *present_kv_buffer,
+    void *present_state_lengths, int64_t tokens, int64_t batch,
+    int64_t num_heads, int64_t head_size, int64_t packed_key,
+    int64_t rotary_width, int64_t rotary_rows, int64_t rotary_batched,
+    int64_t cos_batch, int64_t sin_batch, int64_t sin_rows, int64_t cu_len,
+    int64_t past_lengths_len, int64_t state_capacity, int64_t present_batch,
+    int64_t present_capacity, int64_t buffer_batch,
+    int64_t present_buffer_batch, int64_t lengths_batch,
+    int64_t present_lengths_batch, int64_t compress_ratio, int64_t token_budget,
+    int64_t element_size_bytes, float epsilon, float scale) {
+  if (!state || !query || (!key && !packed_key) || !query_norm_weight ||
+      !key_norm_weight || !cos_cache || !sin_cache ||
+      !cumulative_sequence_lengths || !past_sequence_lengths ||
+      !past_key_state || !past_kv_buffer || !past_state_lengths ||
+      !selected_indices || !selected_counts || !present_key_state ||
+      !present_kv_buffer || !present_state_lengths) {
+    fprintf(stderr, "Invalid required argument in "
+                    "wrap_packed_sparse_attention_indexer\n");
+    return -1;
+  }
+  (void)sin_batch;
+  (void)sin_rows;
+  (void)cu_len;
+  (void)past_lengths_len;
+  (void)present_batch;
+  (void)present_capacity;
+  (void)buffer_batch;
+  (void)present_buffer_batch;
+  (void)lengths_batch;
+  (void)present_lengths_batch;
+  MOCK_PRINT("[MOCK] wrap_packed_sparse_attention_indexer(T=%lld, B=%lld, "
+             "N=%lld, D=%lld, packed_key=%lld, R=%lld, X=%lld, batched=%lld, "
+             "cos_batch=%lld, capacity=%lld, r=%lld, budget=%lld, elem=%lld, "
+             "eps=%g, scale=%f)\n",
+             (long long)tokens, (long long)batch, (long long)num_heads,
+             (long long)head_size, (long long)packed_key,
+             (long long)rotary_width, (long long)rotary_rows,
+             (long long)rotary_batched, (long long)cos_batch,
+             (long long)state_capacity, (long long)compress_ratio,
+             (long long)token_budget, (long long)element_size_bytes,
+             (double)epsilon, (double)scale);
+  return 0;
+}
+
+int wrap_sparse_paged_attention(
+    RuntimeState *state, const void *query, const void *key, const void *value,
+    const void *key_cache, const void *value_cache,
+    const void *cumulative_sequence_length, const void *past_seqlens,
+    const void *block_table, const void *selected_indices,
+    const void *selected_counts, void *output, void *key_cache_out,
+    void *value_cache_out, int64_t tokens, int64_t batch, int64_t num_heads,
+    int64_t kv_num_heads, int64_t head_size, int64_t num_blocks,
+    int64_t block_size, int64_t max_blocks, int64_t max_selected,
+    int64_t element_size_bytes, float scale) {
+  (void)query;
+  (void)key;
+  (void)value;
+  (void)selected_indices;
+  (void)selected_counts;
+  (void)output;
+  if (!state || !key_cache || !value_cache || !cumulative_sequence_length ||
+      !past_seqlens || !block_table || !key_cache_out || !value_cache_out) {
+    fprintf(stderr, "Invalid required argument in "
+                    "wrap_sparse_paged_attention\n");
+    return -1;
+  }
+  MOCK_PRINT("[MOCK] wrap_sparse_paged_attention(T=%lld, B=%lld, N=%lld, "
+             "kvN=%lld, D=%lld, blocks=%lld, block_size=%lld, "
+             "max_blocks=%lld, max_selected=%lld, elem=%lld, scale=%f)\n",
+             (long long)tokens, (long long)batch, (long long)num_heads,
+             (long long)kv_num_heads, (long long)head_size,
+             (long long)num_blocks, (long long)block_size,
+             (long long)max_blocks, (long long)max_selected,
+             (long long)element_size_bytes, (double)scale);
+  return 0;
+}
+
 int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
                      void *rhs, void *output, int64_t lhs_n, int64_t lhs_c,
                      int64_t lhs_h, int64_t lhs_w, int64_t rhs_n, int64_t rhs_c,

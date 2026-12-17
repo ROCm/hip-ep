@@ -181,6 +181,10 @@ inline constexpr const char *kWrapDynamicSparseAttention =
     "wrap_dynamic_sparse_attention";
 inline constexpr const char *kWrapSparseAttentionIndexer =
     "wrap_sparse_attention_indexer";
+inline constexpr const char *kWrapPackedSparseAttentionIndexer =
+    "wrap_packed_sparse_attention_indexer";
+inline constexpr const char *kWrapSparsePagedAttention =
+    "wrap_sparse_paged_attention";
 inline constexpr const char *kHipGetConstant = "hipdnn_ep_constant_get";
 inline constexpr const char *kWrapCausalConvWithState =
     "wrap_causal_conv_with_state";
@@ -659,6 +663,10 @@ void populateKQuantLoweringPatterns(const LLVMTypeConverter &converter,
 void populateDynamicSparseAttentionLoweringPatterns(
     const LLVMTypeConverter &converter, RewritePatternSet &patterns);
 void populateSparseAttentionIndexerLoweringPatterns(
+    const LLVMTypeConverter &converter, RewritePatternSet &patterns);
+void populatePackedSparseAttentionIndexerLoweringPatterns(
+    const LLVMTypeConverter &converter, RewritePatternSet &patterns);
+void populateSparsePagedAttentionLoweringPatterns(
     const LLVMTypeConverter &converter, RewritePatternSet &patterns);
 void populateEqualLoweringPatterns(const LLVMTypeConverter &converter,
                                    RewritePatternSet &patterns);
