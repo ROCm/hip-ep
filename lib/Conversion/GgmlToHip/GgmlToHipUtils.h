@@ -72,17 +72,11 @@ inline std::optional<int64_t> getHipCastElementTypeCode(Type type) {
 /// The weight formats the native kernels read where llama.cpp loaded them.
 inline std::optional<GgmlKQuantFormatInfo>
 getGgmlKQuantFormatInfo(StringRef encoding) {
-  auto kQuant = [](kquant::Format format) {
-    return GgmlKQuantFormatInfo{format, kquant::kBlockElements,
-                                kquant::getBlockBytes(format)};
-  };
-  if (encoding == "q4_K")
-    return kQuant(kquant::Format::Q4K);
-  if (encoding == "q5_K")
-    return kQuant(kquant::Format::Q5K);
-  if (encoding == "q6_K")
-    return kQuant(kquant::Format::Q6K);
-  return std::nullopt;
+  std::optional<kquant::Format> format = kquant::parseGgmlTypeName(encoding);
+  if (!format)
+    return std::nullopt;
+  return GgmlKQuantFormatInfo{*format, kquant::getBlockElements(*format),
+                              kquant::getBlockBytes(*format)};
 }
 
 /// Return the runtime context threaded through argument zero by
@@ -468,6 +462,8 @@ void populateHipKQuantMoeFusionPatterns(RewritePatternSet &patterns);
 void populateGgmlLayoutConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlComputeConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlMatmulConversionPatterns(RewritePatternSet &patterns);
+void populateGgmlSparseAttentionConversionPatterns(RewritePatternSet &patterns);
+void populateGgmlHyperConnectionConversionPatterns(RewritePatternSet &patterns);
 
 /// A rank-1 i64 shape tensor of `dimensions`, static or not.
 inline Value shapeTensor(PatternRewriter &rewriter, Location loc,

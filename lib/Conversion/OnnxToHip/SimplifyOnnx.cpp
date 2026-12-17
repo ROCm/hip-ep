@@ -78,8 +78,13 @@ static void simplifyCastLike(mlir::func::FuncOp funcOp) {
     if (!resultType)
       continue;
 
+    // The importer marks a BOOL donor with `to = i1`. BOOL is stored as ui8, so
+    // such a cast is not an identity on a ui8 input: it computes `x != 0`.
+    auto toAttr = op->getAttrOfType<mlir::TypeAttr>("to");
+    bool toBool = toAttr && toAttr.getValue().isInteger(1);
+
     // Identity short-circuit.
-    if (inputType &&
+    if (!toBool && inputType &&
         inputType.getElementType() == resultType.getElementType()) {
       op->getResult(0).replaceAllUsesWith(input);
       op->erase();
@@ -92,6 +97,8 @@ static void simplifyCastLike(mlir::func::FuncOp funcOp) {
     state.addTypes({resultType});
     if (auto nodeName = op->getAttrOfType<mlir::StringAttr>("onnx_node_name"))
       state.addAttribute("onnx_node_name", nodeName);
+    if (toBool)
+      state.addAttribute("to", toAttr);
     mlir::Operation *castOp = builder.create(state);
     op->getResult(0).replaceAllUsesWith(castOp->getResult(0));
     op->erase();

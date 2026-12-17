@@ -8,7 +8,10 @@
 // its expert's matrix, their SwiGLU, and the routes' weighted sum, for every
 // format and SwiGLU format pair the entry points dispatch. One token and one
 // route (integer Q8_1 sums), a few tokens, and a prompt's 130 (two output
-// columns a lane group); an expert id out of range sets the error flag.
+// columns a lane group, and the expert-sorted MMQ path, also with duplicate
+// expert ids: one expert taking more rows than there are tokens); an expert
+// id out of range sets the error flag and makes its route NaN, on either
+// path.
 
 #include "KQuantTestSupport.h"
 #include "HipTestSupport.h"
@@ -17,9 +20,11 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -261,6 +266,149 @@ bool weightedSum(hipStream_t stream, int format, int64_t tokens,
   return true;
 }
 
+/// The expert ids of a routed MMQ test: spread over the experts, duplicated,
+/// or some out of range.
+enum class MmqIds { Spread, Duplicate, OutOfRange };
+
+/// A prompt's routed products by MMQ: the rows sorted by expert, then each
+/// expert's tile products, against the host's dot products.
+template <typename Block>
+bool mmqMulMatId(hipStream_t stream, int format, int64_t tokens, int64_t routes,
+                 const char *name, MmqIds idCase = MmqIds::Spread) {
+  constexpr int64_t kMmqN = 128;
+  if (!hip_kquant_mmq_moe_is_supported(tokens, kSelected, kExperts, kMmqN, kK,
+                                       format)) {
+    std::printf("%s: %s: MMQ not supported here, skipped\n", kTestName, name);
+    return true;
+  }
+  const std::vector<Block> weights =
+      makeKQuantWeights<Block>(kExperts * kMmqN * kBlocksPerRow, 31);
+  Activations activations(stream, tokens * routes);
+  std::vector<int32_t> ids = makeExpertIds(tokens);
+  // Expert 0 for two routes of every token: twice the tokens' rows.
+  if (idCase == MmqIds::Duplicate)
+    for (int64_t t = 0; t < tokens; ++t)
+      ids[t * kSelected] = ids[t * kSelected + 1] = 0;
+  // Past the last expert or negative, on every seventh token's last route.
+  if (idCase == MmqIds::OutOfRange)
+    for (int64_t t = 0; t < tokens; t += 7)
+      ids[(t + 1) * kSelected - 1] =
+          t % 2 ? -1 : static_cast<int32_t>(kExperts);
+  std::vector<float> actual(static_cast<size_t>(tokens * kSelected * kMmqN));
+  DeviceBuffer weightDevice(weights.size() * sizeof(Block));
+  DeviceBuffer idDevice(ids.size() * sizeof(int32_t));
+  DeviceBuffer outputDevice(actual.size() * sizeof(float));
+  const size_t workspaceBytes =
+      hip_kquant_mmq_moe_workspace_bytes(tokens, kSelected, kExperts, kK);
+  DeviceBuffer workspace(workspaceBytes);
+  ErrorFlag flag;
+  // The workspace holds stale bytes, as a session's does: a slot prepare did
+  // not write would send the packing to an address far outside the
+  // activations.
+  if (activations.host.empty() || !upload(weightDevice, weights) ||
+      !upload(idDevice, ids) || !outputDevice.get() || !workspace.get() ||
+      !checkHip(hipMemset(workspace.get(), 0x7f, workspaceBytes),
+                "workspace fill") ||
+      !flag.clear())
+    return false;
+  if (hip_kquant_mmq_moe_prepare(stream, activations.device.get(),
+                                 static_cast<const int32_t *>(idDevice.get()),
+                                 tokens, routes, kSelected, kExperts, kK,
+                                 format, workspace.get(),
+                                 flag.device.get()) != 0 ||
+      hip_kquant_mmq_moe_matmul(stream, workspace.get(),
+                                activations.device.get(), weightDevice.get(),
+                                static_cast<float *>(outputDevice.get()),
+                                tokens, kSelected, kExperts, kMmqN, kK,
+                                format) != 0 ||
+      !checkHip(hipStreamSynchronize(stream), "mmq moe") ||
+      !download(actual, outputDevice)) {
+    std::fprintf(stderr, "%s: %s did not run\n", kTestName, name);
+    return false;
+  }
+  if ((flag.read() != 0) != (idCase == MmqIds::OutOfRange)) {
+    std::fprintf(stderr, "%s: %s: error flag %d\n", kTestName, name,
+                 flag.read());
+    return false;
+  }
+  // A route whose expert id is out of range is NaN, as on the MMVQ path.
+  std::vector<float> expected(actual.size());
+  for (int64_t t = 0; t < tokens; ++t)
+    for (int64_t s = 0; s < kSelected; ++s)
+      for (int64_t n = 0; n < kMmqN; ++n) {
+        const int32_t expert = ids[t * kSelected + s];
+        float &value = expected[(t * kSelected + s) * kMmqN + n];
+        if (expert < 0 || expert >= kExperts) {
+          value = std::numeric_limits<float>::quiet_NaN();
+          continue;
+        }
+        const Q8_1Block *row =
+            activations.host.data() + (t * routes + s % routes) * kGroupsPerRow;
+        value = referenceDotQ8_1(
+            weights.data() +
+                (static_cast<int64_t>(expert) * kMmqN + n) * kBlocksPerRow,
+            static_cast<size_t>(kBlocksPerRow), row);
+      }
+  // As kquant_matmul_test bounds MMQ: Q4_K and Q5_K round their scale and
+  // minimum coefficients to F16, whose error on a large minimum term can
+  // exceed a small result's own bound, so they are held to the outputs'
+  // scale; each output also has to be the one its route and expert chose
+  // (cosine over all of them).
+  const bool readsSums = format != HIP_KQUANT_FORMAT_Q6_K;
+  double largest = 0.0, dot = 0.0, actualNorm = 0.0, expectedNorm = 0.0;
+  for (float value : expected)
+    if (!std::isnan(value))
+      largest = std::max(largest, static_cast<double>(std::fabs(value)));
+  for (size_t i = 0; i < actual.size(); ++i) {
+    if (std::isnan(expected[i])) {
+      if (!std::isnan(actual[i])) {
+        std::fprintf(stderr, "%s: %s output %zu = %g, expected NaN\n",
+                     kTestName, name, i, actual[i]);
+        return false;
+      }
+      continue;
+    }
+    const double difference = std::fabs(actual[i] - expected[i]);
+    const double tolerance =
+        readsSums ? 1.0e-2 * largest
+                  : 0.03 + 5.0e-4 * std::fabs(expected[i]);
+    if (!(difference <= tolerance)) {
+      std::fprintf(stderr, "%s: %s output %zu = %g, expected %g\n", kTestName,
+                   name, i, actual[i], expected[i]);
+      return false;
+    }
+    dot += static_cast<double>(actual[i]) * expected[i];
+    actualNorm += static_cast<double>(actual[i]) * actual[i];
+    expectedNorm += static_cast<double>(expected[i]) * expected[i];
+  }
+  if (!(dot / std::sqrt(actualNorm * expectedNorm) >= 0.99999)) {
+    std::fprintf(stderr, "%s: %s cosine %g\n", kTestName, name,
+                 dot / std::sqrt(actualNorm * expectedNorm));
+    return false;
+  }
+  return true;
+}
+
+/// A prompt whose routed outputs (rows x N) overflow int: refused, so the
+/// routed wrappers take MMVQ; with fewer tokens, taken.
+bool mmqTooLarge() {
+  const auto supported = [](int64_t tokens) {
+    return hip_kquant_mmq_moe_is_supported(tokens, 8, 128, 7168, 2048,
+                                           HIP_KQUANT_FORMAT_Q4_K) != 0;
+  };
+  if (!supported(30000)) {
+    std::printf("%s: MMQ not supported here, overflow check skipped\n",
+                kTestName);
+    return true;
+  }
+  if (supported(40000)) {
+    std::fprintf(stderr, "%s: a routed product overflowing int was taken\n",
+                 kTestName);
+    return false;
+  }
+  return true;
+}
+
 /// An expert id the model does not have: the flag set, NaN written.
 bool outOfRange(hipStream_t stream) {
   const std::vector<Q4KBlock> weights =
@@ -356,6 +504,23 @@ int main() {
   passed &= weightedSum<Q6KBlock>(stream, HIP_KQUANT_FORMAT_Q6_K, 1, 1,
                                   "weighted sum Q6_K, one route");
   passed &= invalidFormat(stream);
+  passed &= mmqMulMatId<Q4KBlock>(stream, HIP_KQUANT_FORMAT_Q4_K, 130, 1,
+                                  "MMQ Q4_K, one route");
+  passed &= mmqMulMatId<Q6KBlock>(stream, HIP_KQUANT_FORMAT_Q6_K, 130,
+                                  kSelected, "MMQ Q6_K, a row per route");
+  passed &= mmqMulMatId<Q5KBlock>(stream, HIP_KQUANT_FORMAT_Q5_K, 40, 1,
+                                  "MMQ Q5_K, one route");
+  passed &= mmqMulMatId<Q4KBlock>(stream, HIP_KQUANT_FORMAT_Q4_K, 130,
+                                  kSelected, "MMQ Q4_K, a row per route");
+  passed &= mmqMulMatId<Q6KBlock>(stream, HIP_KQUANT_FORMAT_Q6_K, 130, 1,
+                                  "MMQ Q6_K, one route");
+  passed &= mmqMulMatId<Q4KBlock>(stream, HIP_KQUANT_FORMAT_Q4_K, 130, 1,
+                                  "MMQ Q4_K, duplicate expert ids",
+                                  MmqIds::Duplicate);
+  passed &= mmqMulMatId<Q5KBlock>(stream, HIP_KQUANT_FORMAT_Q5_K, 130,
+                                  kSelected, "MMQ Q5_K, ids out of range",
+                                  MmqIds::OutOfRange);
+  passed &= mmqTooLarge();
   passed &= outOfRange(stream);
   (void)hipStreamDestroy(stream);
   std::printf("%s: %s\n", kTestName, passed ? "passed" : "FAILED");

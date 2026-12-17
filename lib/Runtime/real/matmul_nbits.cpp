@@ -16,6 +16,7 @@
 #include <hip/hip_runtime.h>
 #include <hipblaslt/hipblaslt-ext.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -223,6 +224,10 @@ struct MatmulNbitsState : OpStateT<MatmulNbitsState> {
     hipblasLtMatmulAlgo_t algo;
     size_t ws;
     bool has_algo; // false => fall back to default algo (nullptr)
+    // true => no candidate algo existed for this shape (heuristic and full
+    // enumeration both empty). Unlike has_algo == false, this excludes the
+    // case where the default kernel simply won the benchmark.
+    bool no_candidates;
   };
   std::mutex algo_mu;
   std::unordered_map<uint64_t, PrefillAlgo> prefill_algos;
@@ -430,6 +435,7 @@ int matmul_nbits_prefill_hipblaslt(MatmulNbitsState *mst, RuntimeState *state,
   uint64_t key = prefill_shape_key(M, N, K);
   MatmulNbitsState::PrefillAlgo chosen{};
   bool have_algo = false;
+  hipblasStatus_t mm_status = HIPBLAS_STATUS_SUCCESS;
   int result = 0;
 
   HIPBLAS_CHECK(hipblasLtMatrixLayoutCreate(&matA, HIP_R_16F, K, N, K));
@@ -502,6 +508,8 @@ int matmul_nbits_prefill_hipblaslt(MatmulNbitsState *mst, RuntimeState *state,
           }
         }
       }
+
+      chosen.no_candidates = cands.empty();
 
       // Time every candidate (warmup + 3 iters), plus the default kernel
       // (algo=nullptr), and keep the fastest.
@@ -582,9 +590,21 @@ int matmul_nbits_prefill_hipblaslt(MatmulNbitsState *mst, RuntimeState *state,
     ws_size = hipdnn_ep_state_get_workspace_size(state);
   }
 
-  HIPBLAS_CHECK(hipblasLtMatmul(
+  mm_status = hipblasLtMatmul(
       handle, desc, &alpha, Bfp16, matA, A, matB, &beta, Y, matD, Y, matD,
-      have_algo ? &chosen.algo : nullptr, ws, ws_size, stream));
+      have_algo ? &chosen.algo : nullptr, ws, ws_size, stream);
+  if (mm_status != HIPBLAS_STATUS_SUCCESS) {
+    fprintf(stderr,
+            "hipBLAS error: hipblasLtMatmul failed at %s:%d (status=%d)\n",
+            __FILE__, __LINE__, mm_status);
+    // Explain the failure only when the default algorithm was used because no
+    // candidate existed, not when it won the benchmark.
+    if (!have_algo && chosen.no_candidates)
+      hipep_report_default_algo_failure("matmul_nbits prefill", (long long)M,
+                                        (long long)N, (long long)K, mm_status);
+    result = -1;
+    goto cleanup;
+  }
 
 cleanup:
   if (matA)
@@ -1137,7 +1157,45 @@ int wrap_matmul_nbits_group(
   }
 
   if (!silu) {
+    // A group split from one projection's column slices can hold a member a
+    // few columns wide, e.g. the 4-column branch gate next to the mix weights
+    // of a hyper-connection. On its own it re-reads all of A for those columns,
+    // so a prefill runs it together with the member whose weight rows it
+    // continues, into scratch, and copies the two column ranges out.
+    constexpr int64_t kGroupMergeMinRows = 16;
+    constexpr int64_t kGroupMergeMaxNarrowN = 16;
+    const int64_t k_blocks = (K + block_size - 1) / block_size;
+    const int64_t b_row = k_blocks * block_size * bits / 8;
+    const int64_t s_row = k_blocks * scale_elem_size;
+    auto continues = [&](int64_t s) {
+      return static_cast<const char *>(Bs[s + 1]) ==
+                 static_cast<const char *>(Bs[s]) + Ns[s] * b_row &&
+             static_cast<const char *>(Ss[s + 1]) ==
+                 static_cast<const char *>(Ss[s]) + Ns[s] * s_row;
+    };
     for (int64_t s = 0; s < nseg; ++s) {
+      if (M >= kGroupMergeMinRows && batch_count == 1 && !has_zp &&
+          s + 1 < nseg && std::min(Ns[s], Ns[s + 1]) < kGroupMergeMaxNarrowN &&
+          continues(s)) {
+        const int64_t n = Ns[s] + Ns[s + 1];
+        void *both = nullptr;
+        if (hipdnn_ep_state_ensure_matmul_group_scratch(
+                state, static_cast<size_t>(M * n * elem_size)) == 0)
+          both = hipdnn_ep_state_get_matmul_group_scratch(state);
+        if (both &&
+            run_matmul_nbits(state, op_state_slot, A, Bs[s], Ss[s], nullptr,
+                             nullptr, nullptr, both, M, n, K, batch_count, bits,
+                             block_size, elem_size, /*zp_elem_size=*/1,
+                             scale_elem_size) == 0 &&
+            wrap_strided_copy(state, Os[s], both, elem_size, M, n, Ns[s],
+                              Ns[s]) == 0 &&
+            wrap_strided_copy(state, Os[s + 1],
+                              static_cast<char *>(both) + Ns[s] * elem_size,
+                              elem_size, M, n, Ns[s + 1], Ns[s + 1]) == 0) {
+          ++s;
+          continue;
+        }
+      }
       int rc = run_matmul_nbits(state, op_state_slot, A, Bs[s], Ss[s], Zs[s],
                                 nullptr, nullptr, Os[s], M, Ns[s], K,
                                 batch_count, bits, block_size, elem_size,
