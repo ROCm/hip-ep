@@ -100,6 +100,15 @@
 /docs/design/                   @fhanuman @amd-mingw @edelaye @wcy123 @qianglin-amd @amd-bqiao @asparkhi @sambanerxilinxamd @CaymanYang @pschlan-amd @akj10 @ayanshul-amd @Vandana9628 @mingyueliuh
 
 # ---------------------------------------------------------------------------
+# PyTorch frontend: Torch dialect import, its tests, and its design docs. The
+# code is shared with the compiler owners; the design docs override the
+# /docs/design/ rule above, so keep this section below it.
+# ---------------------------------------------------------------------------
+/lib/Frontend/PyTorch/          @akj10 @jandre-amd @noors-amd @guwacAMD @fhanuman @amd-mingw @edelaye @wcy123 @qianglin-amd @amd-bqiao @asparkhi @sambanerxilinxamd @CaymanYang @pschlan-amd @ayanshul-amd @Vandana9628 @mingyueliuh
+/test/pytorch/                  @akj10 @jandre-amd @noors-amd @guwacAMD @fhanuman @amd-mingw @edelaye @wcy123 @qianglin-amd @amd-bqiao @asparkhi @sambanerxilinxamd @CaymanYang @pschlan-amd @ayanshul-amd @Vandana9628 @mingyueliuh
+/docs/design/pytorch-*          @akj10 @jandre-amd @noors-amd @guwacAMD
+
+# ---------------------------------------------------------------------------
 # Automated PR review: the merge-state facts workflow, its scripts, the Copilot
 # instructions, and the rubric. Changing the instructions changes what the review
 # checks. Owned by the same group as this file.
