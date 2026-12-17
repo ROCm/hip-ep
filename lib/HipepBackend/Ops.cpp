@@ -17,6 +17,17 @@
 #include <sstream>
 #include <string>
 
+namespace {
+// a * b for positive a and b, false on int64_t overflow (portable: MSVC has no
+// __builtin_mul_overflow).
+bool mulPositive(int64_t a, int64_t b, int64_t &out) {
+  if (a > std::numeric_limits<int64_t>::max() / b)
+    return false;
+  out = a * b;
+  return true;
+}
+} // namespace
+
 namespace hipep_backend {
 namespace {
 
@@ -209,8 +220,8 @@ bool supports(const hipep_backend_split_desc &desc, bool wave64) {
         kernel.ne[0] <= 0 || kernel.ne[1] <= 0 || kernel.ne[2] <= 0 ||
         kernel.ne[2] != input.ne[2] || input.ne[0] < kernel.ne[0] ||
         input.ne[1] < kernel.ne[1] ||
-        __builtin_mul_overflow(kernel.ne[0], kernel.ne[1], &window) ||
-        __builtin_mul_overflow(window, kernel.ne[2], &window) ||
+        !mulPositive(kernel.ne[0], kernel.ne[1], window) ||
+        !mulPositive(window, kernel.ne[2], window) ||
         node.ne[0] != window || node.ne[1] != input.ne[0] / kernel.ne[0] ||
         node.ne[2] != input.ne[1] / kernel.ne[1] || node.ne[3] != input.ne[3])
       return false;
