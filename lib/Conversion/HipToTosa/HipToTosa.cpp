@@ -8824,12 +8824,20 @@ class HipToTosaPass : public impl::ConvertHipToTosaPassBase<HipToTosaPass> {
         SubOp, MinOp, MaxOp, MulOp, DivOp, AbsOp, NegOp, CeilOp, FloorOp, ExpOp,
         LogOp, SinOp, CosOp, TanhOp, ErfOp, SigmoidOp, ReciprocalOp, SqrtOp,
         SoftplusOp, GeluOp, BiasGeluOp, FastGeluOp, SiluOp, SwishOp, WhereOp,
-        LeakyReluOp, PReluOp, MiopenSoftmaxOp, ReduceSumOp, ReduceMeanOp,
-        CastOp, QuantizeLinearOp, DequantizeLinearOp, QuantConvOp,
-        QuantMatmulOp, MatMulNBitsOp, UnpackInt4Op, DequantBnb4Op, GatherOp,
-        GatherElementsOp, GatherNDOp, GridSampleOp, SizeOp, OneHotOp, RangeOp,
-        RopeOp, GqaOp, MultiHeadAttentionOp, IfOp, LoopOp, RoundOp, ModOp,
-        AtanOp, RmsNormOp, LayerNormOp, InstanceNormOp, SkipRmsNormOp>();
+        LeakyReluOp, PReluOp, CastOp, QuantizeLinearOp, DequantizeLinearOp,
+        QuantConvOp, QuantMatmulOp, MatMulNBitsOp, UnpackInt4Op, DequantBnb4Op,
+        GatherOp, GatherElementsOp, GatherNDOp, GridSampleOp, SizeOp, OneHotOp,
+        RangeOp, RopeOp, GqaOp, MultiHeadAttentionOp, IfOp, LoopOp, RoundOp,
+        ModOp, AtanOp, RmsNormOp, SkipRmsNormOp>();
+    // These convert as well, except with quantized I/O (the qdq_* attributes):
+    // the converters work on the tensor as it is and would drop the
+    // parameters of the two ends. Such an op stays a hip op, as a
+    // quantized-I/O pool does (getTosaPoolWindow).
+    conversion.addDynamicallyLegalOp<MiopenSoftmaxOp, ReduceSumOp, ReduceMeanOp,
+                                     LayerNormOp, InstanceNormOp>(
+        [](Operation *op) -> std::optional<bool> {
+          return getQdqIo(op).has_value();
+        });
     // tosa.matmul (and other tosa ops) are not destination-passing, so
     // MatMulConverter drops each hip op's DPS `outs` operand. The
     // `tensor.empty` that fed it is then dead, but a full conversion still

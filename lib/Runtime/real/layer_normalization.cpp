@@ -156,9 +156,11 @@ int wrap_layer_normalization_qdq(
   (void)stash_type;
   (void)element_size_bytes;
 
-  if (!state || !input || !scale || !output) {
-    fprintf(stderr,
-            "error: [REAL] wrap_layer_normalization_qdq: null required arg\n");
+  // The buffers of an empty tensor may be null, so the arguments that do not
+  // depend on the data are checked first and an empty tensor returns before
+  // the data pointers are looked at.
+  if (!state) {
+    fprintf(stderr, "error: [REAL] wrap_layer_normalization_qdq: null state\n");
     return -1;
   }
   if (mean || inv_std) {
@@ -179,6 +181,17 @@ int wrap_layer_normalization_qdq(
             "error: [REAL] wrap_layer_normalization_qdq: unsupported "
             "data_type %lld (%s)\n",
             (long long)data_type, hipdnn_ep_datatype_name(data_type));
+    return -1;
+  }
+  if (!scale) {
+    fprintf(stderr, "error: [REAL] wrap_layer_normalization_qdq: null scale\n");
+    return -1;
+  }
+  if (input_num_elements == 0)
+    return 0;
+  if (!input || !output) {
+    fprintf(stderr, "error: [REAL] wrap_layer_normalization_qdq: null input or "
+                    "output\n");
     return -1;
   }
 

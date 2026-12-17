@@ -176,8 +176,11 @@ int wrap_pool_qdq(RuntimeState *state, void *input, void *output, void *indices,
       },
       state);
 
-  if (!state || !input || !output) {
-    fprintf(stderr, "error: [REAL] wrap_pool_qdq: null argument\n");
+  // The buffers of an empty tensor may be null, so the arguments that do not
+  // depend on the data are checked first and an empty tensor returns before
+  // the data pointers are looked at.
+  if (!state) {
+    fprintf(stderr, "error: [REAL] wrap_pool_qdq: null state\n");
     return -1;
   }
   if (indices || has_indices) {
@@ -212,6 +215,17 @@ int wrap_pool_qdq(RuntimeState *state, void *input, void *output, void *indices,
     fprintf(stderr,
             "error: [REAL] wrap_pool_qdq: unsupported data_type %lld (%s)\n",
             (long long)data_type, hipdnn_ep_datatype_name(data_type));
+    return -1;
+  }
+  const int64_t in_dims[3] = {in0, in1, in2};
+  const int64_t out_dims[3] = {out0, out1, out2};
+  bool empty = N <= 0 || C <= 0;
+  for (int64_t i = 0; i < spatial_rank && i < 3; ++i)
+    empty = empty || in_dims[i] <= 0 || out_dims[i] <= 0;
+  if (empty)
+    return 0;
+  if (!input || !output) {
+    fprintf(stderr, "error: [REAL] wrap_pool_qdq: null input or output\n");
     return -1;
   }
 

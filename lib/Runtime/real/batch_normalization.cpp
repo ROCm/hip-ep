@@ -95,13 +95,13 @@ HIPDNN_EP_RT_EXPORT int wrap_batch_normalization_qdq(
       },
       state);
 
-  if (!state || !input || !scale || !bias || !mean || !variance || !output) {
-    fprintf(stderr, "error: [REAL] wrap_batch_normalization_qdq: null "
-                    "required arg\n");
+  // The buffers of an empty tensor may be null, so the arguments that do not
+  // depend on the data are checked first and an empty tensor returns before
+  // the data pointers are looked at.
+  if (!state) {
+    fprintf(stderr, "error: [REAL] wrap_batch_normalization_qdq: null state\n");
     return -1;
   }
-  if (n <= 0 || c <= 0 || spatial <= 0)
-    return 0;
 
   int hip_dtype = -1;
   switch (data_type) {
@@ -122,6 +122,19 @@ HIPDNN_EP_RT_EXPORT int wrap_batch_normalization_qdq(
             "error: [REAL] wrap_batch_normalization_qdq: unsupported "
             "data_type=%lld (%s)\n",
             (long long)data_type, hipdnn_ep_datatype_name(data_type));
+    return -1;
+  }
+  if (c > 0 && (!scale || !bias || !mean || !variance)) {
+    fprintf(stderr, "error: [REAL] wrap_batch_normalization_qdq: null scale, "
+                    "bias, mean or variance\n");
+    return -1;
+  }
+  if (n <= 0 || c <= 0 || spatial <= 0)
+    return 0;
+  if (!input || !output) {
+    fprintf(
+        stderr,
+        "error: [REAL] wrap_batch_normalization_qdq: null input or output\n");
     return -1;
   }
   hip_qdq_io_t io = {input_scale, static_cast<int32_t>(input_zp), output_scale,

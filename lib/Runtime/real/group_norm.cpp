@@ -138,13 +138,15 @@ wrap_group_norm_qdq(RuntimeState *state, void *input, void *scale, void *bias,
       },
       state);
 
-  if (!state || !input || !scale || !bias || !output) {
-    fprintf(stderr, "error: [REAL] wrap_group_norm_qdq: null required arg\n");
+  // The buffers of an empty tensor may be null, so the arguments that do not
+  // depend on the data are checked first and an empty tensor returns before
+  // the data pointers are looked at.
+  if (!state) {
+    fprintf(stderr, "error: [REAL] wrap_group_norm_qdq: null state\n");
     return -1;
   }
-  if (n <= 0 || c <= 0 || spatial <= 0)
-    return 0;
-  if (groups <= 0 || c % groups != 0 ||
+  const bool empty = n <= 0 || c <= 0 || spatial <= 0;
+  if (groups <= 0 || (c > 0 && c % groups != 0) ||
       (channels_last != 0 && channels_last != 1) ||
       (activation != 0 && activation != 1)) {
     fprintf(stderr,
@@ -160,6 +162,17 @@ wrap_group_norm_qdq(RuntimeState *state, void *input, void *scale, void *bias,
             "error: [REAL] wrap_group_norm_qdq: unsupported data_type=%lld "
             "(%s)\n",
             (long long)data_type, hipdnn_ep_datatype_name(data_type));
+    return -1;
+  }
+  if (c > 0 && (!scale || !bias)) {
+    fprintf(stderr, "error: [REAL] wrap_group_norm_qdq: null scale or bias\n");
+    return -1;
+  }
+  if (empty)
+    return 0;
+  if (!input || !output) {
+    fprintf(stderr,
+            "error: [REAL] wrap_group_norm_qdq: null input or output\n");
     return -1;
   }
 
