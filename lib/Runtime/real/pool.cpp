@@ -217,14 +217,13 @@ int wrap_pool_qdq(RuntimeState *state, void *input, void *output, void *indices,
             (long long)data_type, hipdnn_ep_datatype_name(data_type));
     return -1;
   }
-  const int64_t in_dims[3] = {in0, in1, in2};
-  const int64_t out_dims[3] = {out0, out1, out2};
-  bool empty = N <= 0 || C <= 0;
-  for (int64_t i = 0; i < spatial_rank && i < 3; ++i)
-    empty = empty || in_dims[i] <= 0 || out_dims[i] <= 0;
-  if (empty)
+  // An empty output has nothing to write. A non-empty output of an empty
+  // input holds windows of padding only: the kernel skips the taps outside
+  // the input, so it runs without an input buffer.
+  if (N <= 0 || C <= 0 || out0 <= 0 || out1 <= 0 || out2 <= 0)
     return 0;
-  if (!input || !output) {
+  const bool input_empty = in0 <= 0 || in1 <= 0 || in2 <= 0;
+  if (!output || (!input && !input_empty)) {
     fprintf(stderr, "error: [REAL] wrap_pool_qdq: null input or output\n");
     return -1;
   }
