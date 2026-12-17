@@ -8282,7 +8282,9 @@ def Hip_KQuantMatmulQ8_1Op : Hip_DpsOp_AutoReifyInfer<"kquant_matmul_q8_1"> {
   let description = [{
     `hip.kquant_matmul` of an activation already in Q8_1
     (`[..., M, (K / 32) * 36]`, from `hip.quantize_q8_1` or
-    `hip.skip_rms_norm_q8_1`). The leading dimensions are 1.
+    `hip.skip_rms_norm_q8_1`). The leading dimensions are 1. The product
+    reads `packed_weights`' rows `row_offset` to `row_offset + N` (a part of a
+    fused projection's weight); the weight holds whole rows of K values.
 
     Example:
     ```mlir
@@ -8299,7 +8301,8 @@ def Hip_KQuantMatmulQ8_1Op : Hip_DpsOp_AutoReifyInfer<"kquant_matmul_q8_1"> {
     Hip_TensorOrMemRef:$output,
     I64Attr:$K,
     I64Attr:$N,
-    StrAttr:$format
+    StrAttr:$format,
+    DefaultValuedAttr<I64Attr, "0">:$row_offset
   );
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $quantized_activation `,` $packed_weights `:`
@@ -8311,12 +8314,15 @@ def Hip_KQuantMatmulQ8_1Op : Hip_DpsOp_AutoReifyInfer<"kquant_matmul_q8_1"> {
 }
 
 def Hip_KQuantSwigluQ8_1Op : Hip_DpsOp_AutoReifyInfer<"kquant_swiglu_q8_1"> {
-  let summary = "Gate and up packed projections of a Q8_1 activation, SwiGLU";
+  let summary = "Gate and up packed projections of a Q8_1 activation, gated";
   let description = [{
     Projects one rank-4 Q8_1 activation by `gate_weights` and `up_weights`
     (each `[N, K]`; one format for both, or "q4_k" with "q6_k") and returns
-    `(gate * sigmoid(gate)) * up` as F32 `[D0, D1, M, N]`: a feed-forward
-    block's first half in one call. The leading dimensions are 1.
+    `activation(gate) * up` as F32 `[D0, D1, M, N]`: a feed-forward block's
+    first half in one call. The leading dimensions are 1. `activation` is
+    "silu" (SwiGLU, `gate * sigmoid(gate)`) or "gelu_tanh" (GEGLU, hip.gelu's
+    tanh approximation). Each weight's rows are read from `gate_row_offset`
+    and `up_row_offset` (gate and up halves of one fused weight).
 
     Example:
     ```mlir
@@ -8337,7 +8343,10 @@ def Hip_KQuantSwigluQ8_1Op : Hip_DpsOp_AutoReifyInfer<"kquant_swiglu_q8_1"> {
     I64Attr:$K,
     I64Attr:$N,
     StrAttr:$gate_format,
-    StrAttr:$up_format
+    StrAttr:$up_format,
+    DefaultValuedAttr<StrAttr, "\"silu\"">:$activation,
+    DefaultValuedAttr<I64Attr, "0">:$gate_row_offset,
+    DefaultValuedAttr<I64Attr, "0">:$up_row_offset
   );
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $quantized_activation `,` $gate_weights `,`
@@ -8358,8 +8367,10 @@ def Hip_KQuantMulMatIdQ8_1Op :
     token. Route `s` of token `t` multiplies Q8_1 activation row
     `(t, s % R)` of `quantized_activation` `[1, T, R, (K / 32) * 36]` by
     its expert's matrix into F32 `output` `[1, T, S, N]`; `S` is a multiple
-    of `R` (one activation for every route, or one for each). An expert id
-    out of range sets the runtime's error flag.
+    of `R` (one activation for every route, or one for each). `bias`,
+    optional F32 with `E * N` elements, adds each expert's row to its
+    products (GGML's ADD_ID). An expert id out of range sets the runtime's
+    error flag.
 
     Example:
     ```mlir
@@ -8376,6 +8387,7 @@ def Hip_KQuantMulMatIdQ8_1Op :
     Hip_TensorOrMemRef:$quantized_activation,
     Hip_TensorOrMemRef:$packed_weights,
     Hip_TensorOrMemRef:$expert_ids,
+    Optional<Hip_TensorOrMemRef>:$bias,
     Hip_TensorOrMemRef:$output,
     I64Attr:$K,
     I64Attr:$N,
@@ -8385,14 +8397,16 @@ def Hip_KQuantMulMatIdQ8_1Op :
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $quantized_activation `,` $packed_weights `,`
     $expert_ids `:` type($quantized_activation) `,` type($packed_weights) `,`
-    type($expert_ids) `)` `outs` `(` $output `:` type($output) `)`
+    type($expert_ids) `)` (`bias` `(` $bias^ `:` type($bias) `)`)?
+    `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
   let hasVerifier = 1;
 }
 
 def Hip_KQuantMulMatIdSwigluQ8_1Op :
-    Hip_DpsOp_AutoReifyInfer<"kquant_mul_mat_id_swiglu_q8_1"> {
+    Hip_DpsOp_AutoReifyInfer<"kquant_mul_mat_id_swiglu_q8_1", "Output",
+                             [AttrSizedOperandSegments]> {
   let summary = "Expert-indexed gate and up packed projections, SwiGLU";
   let description = [{
     `hip.kquant_mul_mat_id_q8_1` by an expert's gate and up matrices
@@ -8400,6 +8414,10 @@ def Hip_KQuantMulMatIdSwigluQ8_1Op :
     "q4_k" with "q6_k") of
     the same route, returning `(gate * sigmoid(gate)) * up` as F32
     `[1, T, S, N]`: an expert feed-forward block's first half in one call.
+    `gate_bias` and `up_bias`, optional F32 with `E * N` elements, add each
+    expert's rows to its projections first (GGML's ADD_ID), and
+    `activation_alpha`, `activation_beta` and `swiglu_limit` select
+    `hip.swiglu`'s clamped form (GGML's SWIGLU_OAI) as they do there.
   }];
   let arguments = (ins
     Hip_ContextType:$ctx,
@@ -8407,17 +8425,24 @@ def Hip_KQuantMulMatIdSwigluQ8_1Op :
     Hip_TensorOrMemRef:$gate_weights,
     Hip_TensorOrMemRef:$up_weights,
     Hip_TensorOrMemRef:$expert_ids,
+    Optional<Hip_TensorOrMemRef>:$gate_bias,
+    Optional<Hip_TensorOrMemRef>:$up_bias,
     Hip_TensorOrMemRef:$output,
     I64Attr:$K,
     I64Attr:$N,
     I64Attr:$expert_count,
     StrAttr:$gate_format,
-    StrAttr:$up_format
+    StrAttr:$up_format,
+    DefaultValuedAttr<F32Attr, "1.0f">:$activation_alpha,
+    DefaultValuedAttr<F32Attr, "0.0f">:$activation_beta,
+    DefaultValuedAttr<F32Attr, "0.0f">:$swiglu_limit
   );
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $quantized_activation `,` $gate_weights `,`
     $up_weights `,` $expert_ids `:` type($quantized_activation) `,`
     type($gate_weights) `,` type($up_weights) `,` type($expert_ids) `)`
+    (`gate_bias` `(` $gate_bias^ `:` type($gate_bias) `)`)?
+    (`up_bias` `(` $up_bias^ `:` type($up_bias) `)`)?
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
@@ -8433,7 +8458,9 @@ def Hip_KQuantMulMatIdWeightedSumQ8_1Op :
     `route_weights` `[1, 1, T, S]` (f32), added in route order into F32
     `output` `[1, 1, T, N]`: an expert feed-forward block's second half and
     the experts' combination in one call. The order of the additions is part
-    of the operation: it is GGML's.
+    of the operation: it is GGML's. `bias`, optional F32 with `E * N`
+    elements, adds each expert's row to its projections before their weights
+    (GGML's ADD_ID).
   }];
   let arguments = (ins
     Hip_ContextType:$ctx,
@@ -8441,6 +8468,7 @@ def Hip_KQuantMulMatIdWeightedSumQ8_1Op :
     Hip_TensorOrMemRef:$packed_weights,
     Hip_TensorOrMemRef:$expert_ids,
     Hip_TensorOrMemRef:$route_weights,
+    Optional<Hip_TensorOrMemRef>:$bias,
     Hip_TensorOrMemRef:$output,
     I64Attr:$K,
     I64Attr:$N,
@@ -8451,6 +8479,41 @@ def Hip_KQuantMulMatIdWeightedSumQ8_1Op :
     `(` $ctx `)` `ins` `(` $quantized_activation `,` $packed_weights `,`
     $expert_ids `,` $route_weights `:` type($quantized_activation) `,`
     type($packed_weights) `,` type($expert_ids) `,` type($route_weights) `)`
+    (`bias` `(` $bias^ `:` type($bias) `)`)?
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
+def Hip_KQuantGetRowsOp : Hip_DpsOp_AutoReify<"kquant_get_rows"> {
+  let summary = "Rows of a packed table, decoded";
+  let description = [{
+    GGML's GET_ROWS of a packed table: `table`, the bytes of `N` rows of
+    `K` values in `format`'s blocks, and I32 `indices` (any shape, each
+    below `N`); `output` F32 `[..., K]` holds row `indices[i]` as its row i,
+    its leading dimensions as many rows as `indices` has elements. An index
+    out of range sets the run's error flag.
+
+    ```mlir
+    hip.kquant_get_rows(%ctx) ins(%table, %ids : memref<2176000xui8, 1>,
+                                  memref<96xi32, 1>)
+        outs(%rows : memref<1x1x96x256xf32, 1>)
+        {K = 256 : i64, N = 8000 : i64, format = "q8_0"}
+    ```
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$table,
+    Hip_TensorOrMemRef:$indices,
+    Hip_TensorOrMemRef:$output,
+    I64Attr:$K,
+    I64Attr:$N,
+    StrAttr:$format
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $table `,` $indices `:` type($table) `,`
+    type($indices) `)`
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
@@ -8579,7 +8642,8 @@ def Hip_StridedGatherOp : Hip_DpsOp_AutoReify<"strided_gather"> {
   let hasVerifier = 1;
 }
 
-def Hip_TokenMajorGqaOp : Hip_DpsOp_AutoReifyInfer<"token_major_gqa"> {
+def Hip_TokenMajorGqaOp : Hip_DpsOp_AutoReifyInfer<"token_major_gqa", "Output",
+                                                   [AttrSizedOperandSegments]> {
   let summary = "Grouped-query attention over a cached token-major KV state";
   let description = [{
     Attention of F32 `query` `[B, S, H, D]` over F16 `key_cache` and
@@ -8596,6 +8660,10 @@ def Hip_TokenMajorGqaOp : Hip_DpsOp_AutoReifyInfer<"token_major_gqa"> {
     not read. Without it every row is read and the mask excludes the
     unwritten ones.
 
+    `sinks`, optional F32 with `H` elements, are attention sinks (gpt-oss's):
+    a logit per query head that joins every query's softmax and attends to
+    nothing.
+
     Example:
     ```mlir
     hip.token_major_gqa(%ctx) ins(%q, %k, %v, %mask : memref<1x?x24x128xf32, 1>,
@@ -8611,6 +8679,7 @@ def Hip_TokenMajorGqaOp : Hip_DpsOp_AutoReifyInfer<"token_major_gqa"> {
     Hip_TensorOrMemRef:$key_cache,
     Hip_TensorOrMemRef:$value_cache,
     Hip_TensorOrMemRef:$mask,
+    Optional<Hip_TensorOrMemRef>:$sinks,
     Optional<Hip_TensorOrMemRef>:$written_rows,
     Hip_TensorOrMemRef:$output,
     F32Attr:$scale
@@ -8619,6 +8688,7 @@ def Hip_TokenMajorGqaOp : Hip_DpsOp_AutoReifyInfer<"token_major_gqa"> {
     `(` $ctx `)` `ins` `(` $query `,` $key_cache `,` $value_cache `,` $mask
     `:` type($query) `,` type($key_cache) `,` type($value_cache) `,`
     type($mask) `)`
+    (`sinks` `(` $sinks^ `:` type($sinks) `)`)?
     (`rows` `(` $written_rows^ `:` type($written_rows) `)`)?
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?

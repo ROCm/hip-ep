@@ -64,8 +64,9 @@ const std::set<std::string> &supportedOps() {
         // Sparse attention's indexer and mask (Qwen3.8, DeepSeek-V4).
         "LIGHTNING_INDEXER",
         "TOP_K_MASK",
-        // Its experts' products.
+        // Its experts' products, and their biases.
         "MUL_MAT_ID",
+        "ADD_ID",
         // DeepSeek-V4's and Qwen3.8's hyper-connections.
         "DSV4_HC_PRE",
         "DSV4_HC_POST",
