@@ -1,6 +1,19 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
+// RUN: hip-mlir-opt %s --hip-add-context-arg --convert-torch-to-hip | FileCheck %s
+
+// Lowering check: port static shape.
+// CHECK-LABEL: func.func @main(
+// CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context
+// CHECK: hip.reverse([[CTX]]) ins({{.*}} : tensor<1x2x4xf32>) outs({{.*}} : tensor<1x2x4xf32>) {axes = [2]} : tensor<1x2x4xf32>
+// CHECK: hip.concat([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2x1xf32>, tensor<1x2x3xf32>) outs({{.*}} : tensor<1x2x4xf32>) {axis = 2 : i64} : tensor<1x2x4xf32>
+// CHECK: hip.constant {value = dense<[{{\[}}0, 1, 2], [1, 2, 3]]> : tensor<2x3xi64>} : tensor<2x3xi64>
+// CHECK: hip.gather([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2x4xf32>, tensor<2x3xi64>) outs({{.*}} : tensor<1x2x2x3xf32>) {axis = 2 : i64} : tensor<1x2x2x3xf32>
+// CHECK: hip.cast([[CTX]]) ins({{.*}} : tensor<2x2xf32>) outs({{.*}} : tensor<2x2xf16>) {to = 10 : i64} : tensor<2x2xf16>
+// CHECK: return {{.*}}, {{.*}} : tensor<1x2x2x3xf32>, tensor<2x2xf16>
+// CHECK-NOT: torch.
+
 module {
   func.func @main(%a: !torch.vtensor<[1,2,4],f32>) -> (!torch.vtensor<[1,2,2,3],f32>, !torch.vtensor<[2,2],f16>) {
     %one = torch.constant.int 1

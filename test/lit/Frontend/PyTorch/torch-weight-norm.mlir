@@ -1,6 +1,46 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
+// RUN: hip-mlir-opt %s --hip-add-context-arg --convert-torch-to-hip | FileCheck %s
+
+// Lowering check: weight norm.
+// CHECK-LABEL: func.func @dim0(
+// CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context
+// CHECK: hip.mul([[CTX]]) ins({{.*}}, {{.*}} : tensor<4x3x2xf32>, tensor<4x3x2xf32>) outs({{.*}} : tensor<4x3x2xf32>) -> tensor<4x3x2xf32>
+// CHECK: hip.reduce_sum([[CTX]]) ins({{.*}}, {{.*}} : tensor<4x3x2xf32>, tensor<2xi64>) outs({{.*}} : tensor<4x1x1xf32>) {reduced_axes = array<i64: 1, 2>} : tensor<4x1x1xf32>
+// CHECK: hip.sqrt([[CTX]]) ins({{.*}} : tensor<4x1x1xf32>) outs({{.*}} : tensor<4x1x1xf32>) : tensor<4x1x1xf32>
+// CHECK: hip.div([[CTX]]) ins({{.*}}, {{.*}} : tensor<4x1x1xf32>, tensor<4x1x1xf32>) outs({{.*}} : tensor<4x1x1xf32>) : tensor<4x1x1xf32>
+// CHECK: hip.mul([[CTX]]) ins({{.*}}, {{.*}} : tensor<4x3x2xf32>, tensor<4x1x1xf32>) outs({{.*}} : tensor<4x3x2xf32>) -> tensor<4x3x2xf32>
+// CHECK: return {{.*}} : tensor<4x3x2xf32>
+// CHECK-NOT: torch.
+// CHECK-LABEL: func.func @middle(
+// CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context
+// CHECK: hip.mul([[CTX]]) ins({{.*}}, {{.*}} : tensor<2x3x4xf32>, tensor<2x3x4xf32>) outs({{.*}} : tensor<2x3x4xf32>) -> tensor<2x3x4xf32>
+// CHECK: hip.reduce_sum([[CTX]]) ins({{.*}}, {{.*}} : tensor<2x3x4xf32>, tensor<1xi64>) outs({{.*}} : tensor<1x3x4xf32>) {reduced_axes = array<i64: 0>} : tensor<1x3x4xf32>
+// CHECK: hip.reduce_sum([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x3x4xf32>, tensor<1xi64>) outs({{.*}} : tensor<1x3x1xf32>) {reduced_axes = array<i64: 2>} : tensor<1x3x1xf32>
+// CHECK: hip.sqrt([[CTX]]) ins({{.*}} : tensor<1x3x1xf32>) outs({{.*}} : tensor<1x3x1xf32>) : tensor<1x3x1xf32>
+// CHECK: hip.div([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x3x1xf32>, tensor<1x3x1xf32>) outs({{.*}} : tensor<1x3x1xf32>) : tensor<1x3x1xf32>
+// CHECK: hip.mul([[CTX]]) ins({{.*}}, {{.*}} : tensor<2x3x4xf32>, tensor<1x3x1xf32>) outs({{.*}} : tensor<2x3x4xf32>) -> tensor<2x3x4xf32>
+// CHECK: return {{.*}} : tensor<2x3x4xf32>
+// CHECK-NOT: torch.
+// CHECK-LABEL: func.func @whole(
+// CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context
+// CHECK: hip.mul([[CTX]]) ins({{.*}}, {{.*}} : tensor<3x4xf32>, tensor<3x4xf32>) outs({{.*}} : tensor<3x4xf32>) -> tensor<3x4xf32>
+// CHECK: hip.reduce_sum([[CTX]]) ins({{.*}}, {{.*}} : tensor<3x4xf32>, tensor<2xi64>) outs({{.*}} : tensor<1x1xf32>) {reduced_axes = array<i64: 0, 1>} : tensor<1x1xf32>
+// CHECK: hip.sqrt([[CTX]]) ins({{.*}} : tensor<1x1xf32>) outs({{.*}} : tensor<1x1xf32>) : tensor<1x1xf32>
+// CHECK: hip.div([[CTX]]) ins({{.*}}, {{.*}} : tensor<f32>, tensor<1x1xf32>) outs({{.*}} : tensor<1x1xf32>) : tensor<1x1xf32>
+// CHECK: hip.mul([[CTX]]) ins({{.*}}, {{.*}} : tensor<3x4xf32>, tensor<1x1xf32>) outs({{.*}} : tensor<3x4xf32>) -> tensor<3x4xf32>
+// CHECK: return {{.*}} : tensor<3x4xf32>
+// CHECK-NOT: torch.
+// CHECK-LABEL: func.func @vector(
+// CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context
+// CHECK: hip.mul([[CTX]]) ins({{.*}}, {{.*}} : tensor<5xf32>, tensor<5xf32>) outs({{.*}} : tensor<5xf32>) -> tensor<5xf32>
+// CHECK: hip.sqrt([[CTX]]) ins({{.*}} : tensor<5xf32>) outs({{.*}} : tensor<5xf32>) : tensor<5xf32>
+// CHECK: hip.div([[CTX]]) ins({{.*}}, {{.*}} : tensor<5xf32>, tensor<5xf32>) outs({{.*}} : tensor<5xf32>) : tensor<5xf32>
+// CHECK: hip.mul([[CTX]]) ins({{.*}}, {{.*}} : tensor<5xf32>, tensor<5xf32>) outs({{.*}} : tensor<5xf32>) -> tensor<5xf32>
+// CHECK: return {{.*}} : tensor<5xf32>
+// CHECK-NOT: torch.
+
 module {
   func.func @dim0(%v: !torch.vtensor<[4,3,2],f32>, %g: !torch.vtensor<[4,1,1],f32>) -> !torch.vtensor<[4,3,2],f32> {
     %dim = torch.constant.int 0

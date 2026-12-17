@@ -1,6 +1,34 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
+// RUN: hip-mlir-opt %s --hip-add-context-arg --convert-torch-to-hip | FileCheck %s
+
+// Lowering check: elementwise math.
+// CHECK-LABEL: func.func @main(
+// CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context
+// CHECK: hip.cast([[CTX]]) ins({{.*}} : tensor<1x4xf16>) outs({{.*}} : tensor<1x4xf32>) {to = 1 : i64} : tensor<1x4xf32>
+// CHECK: hip.constant {value = dense<5.65685415> : tensor<f32>} : tensor<f32>
+// CHECK: hip.div([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x4xf32>, tensor<f32>) outs({{.*}} : tensor<1x4xf32>) : tensor<1x4xf32>
+// CHECK: hip.cast([[CTX]]) ins({{.*}} : tensor<1x4xf32>) outs({{.*}} : tensor<1x4xf16>) {to = 10 : i64} : tensor<1x4xf16>
+// CHECK: hip.gelu([[CTX]]) ins({{.*}} : tensor<1x4xf16>) outs({{.*}} : tensor<1x4xf16>) : tensor<1x4xf16>
+// CHECK: hip.cast([[CTX]]) ins({{.*}} : tensor<1x4xi1>) outs({{.*}} : tensor<1x4xf32>) {to = 1 : i64} : tensor<1x4xf32>
+// CHECK: hip.cast([[CTX]]) ins({{.*}} : tensor<1x4xi64>) outs({{.*}} : tensor<1x4xf32>) {to = 1 : i64} : tensor<1x4xf32>
+// CHECK: hip.add([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x4xf32>, tensor<1x4xf32>) outs({{.*}} : tensor<1x4xf32>) -> tensor<1x4xf32>
+// CHECK: hip.cast([[CTX]]) ins({{.*}} : tensor<1x4xf32>) outs({{.*}} : tensor<1x4xi1>) {to = 9 : i64} : tensor<1x4xi1>
+// CHECK: hip.sin([[CTX]]) ins({{.*}} : tensor<1x4xf32>) outs({{.*}} : tensor<1x4xf32>) : tensor<1x4xf32>
+// CHECK: hip.cos([[CTX]]) ins({{.*}} : tensor<1x4xf32>) outs({{.*}} : tensor<1x4xf32>) : tensor<1x4xf32>
+// CHECK: hip.exp([[CTX]]) ins({{.*}} : tensor<1x4xf32>) outs({{.*}} : tensor<1x4xf32>) : tensor<1x4xf32>
+// CHECK: return {{.*}}, {{.*}}, {{.*}} : tensor<1x4xf16>, tensor<1x4xf32>, tensor<1x4xi1>
+// CHECK-NOT: torch.
+// CHECK-LABEL: func.func @mixed_add(
+// CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context
+// CHECK: hip.cast([[CTX]]) ins({{.*}} : tensor<1x4xf16>) outs({{.*}} : tensor<1x4xf32>) {to = 1 : i64} : tensor<1x4xf32>
+// CHECK: hip.add([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x4xf32>, tensor<1x4xf32>) outs({{.*}} : tensor<1x4xf32>) -> tensor<1x4xf32>
+// CHECK: hip.cast([[CTX]]) ins({{.*}} : tensor<1x4xf16>) outs({{.*}} : tensor<1x4xf32>) {to = 1 : i64} : tensor<1x4xf32>
+// CHECK: hip.add([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x4xf32>, tensor<1x4xf32>) outs({{.*}} : tensor<1x4xf32>) -> tensor<1x4xf32>
+// CHECK: return {{.*}} : tensor<1x4xf32>
+// CHECK-NOT: torch.
+
 module {
   func.func @main(%x: !torch.vtensor<[1,4],f16>, %mask: !torch.vtensor<[1,4],i1>, %ids: !torch.vtensor<[1,4],si64>) -> (!torch.vtensor<[1,4],f16>, !torch.vtensor<[1,4],f32>, !torch.vtensor<[1,4],i1>) {
     %divisor = torch.constant.float 5.656854249492381

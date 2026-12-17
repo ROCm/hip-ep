@@ -1,6 +1,34 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
+// RUN: hip-mlir-opt %s --hip-add-context-arg --convert-torch-to-hip | FileCheck %s
+
+// Lowering check: diff bool.
+// CHECK-LABEL: func.func @diff(
+// CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context
+// CHECK: hip.equal([[CTX]]) ins({{.*}}, {{.*}} : tensor<2x3xi1>, tensor<2x3xi1>) outs({{.*}} : tensor<2x3xi1>) : tensor<2x3xi1>
+// CHECK: hip.not([[CTX]]) ins({{.*}} : tensor<2x3xi1>) outs({{.*}} : tensor<2x3xi1>) : tensor<2x3xi1>
+// CHECK: return {{.*}} : tensor<2x3xi1>
+// CHECK-NOT: torch.
+// CHECK-LABEL: func.func @xor(
+// CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context
+// CHECK: hip.equal([[CTX]]) ins({{.*}}, {{.*}} : tensor<2x3xi1>, tensor<2x3xi1>) outs({{.*}} : tensor<2x3xi1>) : tensor<2x3xi1>
+// CHECK: hip.not([[CTX]]) ins({{.*}} : tensor<2x3xi1>) outs({{.*}} : tensor<2x3xi1>) : tensor<2x3xi1>
+// CHECK: return {{.*}} : tensor<2x3xi1>
+// CHECK-NOT: torch.
+// CHECK-LABEL: func.func @bitwise_xor(
+// CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context
+// CHECK: hip.equal([[CTX]]) ins({{.*}}, {{.*}} : tensor<2x3xi1>, tensor<2x3xi1>) outs({{.*}} : tensor<2x3xi1>) : tensor<2x3xi1>
+// CHECK: hip.not([[CTX]]) ins({{.*}} : tensor<2x3xi1>) outs({{.*}} : tensor<2x3xi1>) : tensor<2x3xi1>
+// CHECK: return {{.*}} : tensor<2x3xi1>
+// CHECK-NOT: torch.
+// CHECK-LABEL: func.func @xor_broadcast(
+// CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context
+// CHECK: hip.equal([[CTX]]) ins({{.*}}, {{.*}} : tensor<2x3xi1>, tensor<1x3xi1>) outs({{.*}} : tensor<2x3xi1>) : tensor<2x3xi1>
+// CHECK: hip.not([[CTX]]) ins({{.*}} : tensor<2x3xi1>) outs({{.*}} : tensor<2x3xi1>) : tensor<2x3xi1>
+// CHECK: return {{.*}} : tensor<2x3xi1>
+// CHECK-NOT: torch.
+
 module {
   func.func @diff(%x: !torch.vtensor<[2,4],i1>) -> !torch.vtensor<[2,3],i1> {
     %none = torch.constant.none

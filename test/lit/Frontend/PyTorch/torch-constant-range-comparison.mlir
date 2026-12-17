@@ -1,6 +1,32 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
+// RUN: hip-mlir-opt %s --hip-add-context-arg --convert-torch-to-hip | FileCheck %s
+
+// Lowering check: constant range comparison.
+// CHECK-LABEL: func.func @main(
+// CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context
+// CHECK: hip.constant {value = dense<0.000000e+00> : tensor<f32>} : tensor<f32>
+// CHECK: hip.constant {value = dense<8.000000e+00> : tensor<f32>} : tensor<f32>
+// CHECK: hip.constant {value = dense<2.000000e+00> : tensor<f32>} : tensor<f32>
+// CHECK: hip.range([[CTX]]) ins({{.*}}, {{.*}}, {{.*}} : tensor<f32>, tensor<f32>, tensor<f32>) outs({{.*}} : tensor<4xf32>) : tensor<4xf32>
+// CHECK: hip.constant {value = dense<7> : tensor<i64>} : tensor<i64>
+// CHECK: hip.constant {value = dense<-1> : tensor<i64>} : tensor<i64>
+// CHECK: hip.constant {value = dense<-2> : tensor<i64>} : tensor<i64>
+// CHECK: hip.range([[CTX]]) ins({{.*}}, {{.*}}, {{.*}} : tensor<i64>, tensor<i64>, tensor<i64>) outs({{.*}} : tensor<4xi64>) : tensor<4xi64>
+// CHECK: hip.constant {value = dense<9.99999974E-6> : tensor<f32>} : tensor<f32>
+// CHECK: hip.less([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x4xf32>, tensor<f32>) outs({{.*}} : tensor<1x4xi1>) : tensor<1x4xi1>
+// CHECK: hip.constant {value = dense<0.999989986> : tensor<f32>} : tensor<f32>
+// CHECK: hip.less([[CTX]]) ins({{.*}}, {{.*}} : tensor<f32>, tensor<1x4xf32>) outs({{.*}} : tensor<1x4xi1>) : tensor<1x4xi1>
+// CHECK: hip.constant {value = dense<-1> : tensor<i64>} : tensor<i64>
+// CHECK: hip.less([[CTX]]) ins({{.*}}, {{.*}} : tensor<4xi64>, tensor<i64>) outs({{.*}} : tensor<4xi1>) : tensor<4xi1>
+// CHECK: hip.constant {value = dense<0.000000e+00> : tensor<f32>} : tensor<f32>
+// CHECK: hip.less([[CTX]]) ins({{.*}}, {{.*}} : tensor<f32>, tensor<1x4xf32>) outs({{.*}} : tensor<1x4xi1>) : tensor<1x4xi1>
+// CHECK: hip.equal([[CTX]]) ins({{.*}}, {{.*}} : tensor<f32>, tensor<1x4xf32>) outs({{.*}} : tensor<1x4xi1>) : tensor<1x4xi1>
+// CHECK: hip.or([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x4xi1>, tensor<1x4xi1>) outs({{.*}} : tensor<1x4xi1>) : tensor<1x4xi1>
+// CHECK: return {{.*}}, {{.*}}, {{.*}}, {{.*}}, {{.*}}, {{.*}} : tensor<4xf32>, tensor<4xi64>, tensor<1x4xi1>, tensor<1x4xi1>, tensor<4xi1>, tensor<1x4xi1>
+// CHECK-NOT: torch.
+
 module {
   func.func @main(%boxes: !torch.vtensor<[1,4],f32>, %ids: !torch.vtensor<[4],si64>) -> (!torch.vtensor<[4],f32>, !torch.vtensor<[4],si64>, !torch.vtensor<[1,4],i1>, !torch.vtensor<[1,4],i1>, !torch.vtensor<[4],i1>, !torch.vtensor<[1,4],i1>) {
     %none = torch.constant.none

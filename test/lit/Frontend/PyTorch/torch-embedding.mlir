@@ -1,6 +1,17 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
+// RUN: hip-mlir-opt %s --hip-add-context-arg --convert-torch-to-hip | FileCheck %s
+
+// Lowering check: embedding.
+// CHECK-LABEL: func.func @main(
+// CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context
+// CHECK: hip.cast([[CTX]]) ins({{.*}} : tensor<1x11xi64>) outs({{.*}} : tensor<1x11xi1>) {to = 9 : i64} : tensor<1x11xi1>
+// CHECK: hip.gather([[CTX]]) ins({{.*}}, {{.*}} : tensor<3x4xf32>, tensor<1x11xi64>) outs({{.*}} : tensor<1x11x4xf32>) : tensor<1x11x4xf32>
+// CHECK: hip.gather([[CTX]]) ins({{.*}}, {{.*}} : tensor<3x4xf32>, tensor<1x11xi64>) outs({{.*}} : tensor<1x11x4xf32>) : tensor<1x11x4xf32>
+// CHECK: return {{.*}}, {{.*}}, {{.*}} : tensor<1x11xi1>, tensor<1x11x4xf32>, tensor<1x11x4xf32>
+// CHECK-NOT: torch.
+
 module {
   func.func @main(%weight: !torch.vtensor<[3,4],f32>, %ids: !torch.vtensor<[1,11],si64>) -> (!torch.vtensor<[1,11],i1>, !torch.vtensor<[1,11,4],f32>, !torch.vtensor<[1,11,4],f32>) {
     %none = torch.constant.none

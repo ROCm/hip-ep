@@ -1,6 +1,25 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
+// RUN: hip-mlir-opt %s --hip-add-context-arg --convert-torch-to-hip | FileCheck %s
+
+// Lowering check: verified conv transpose.
+// CHECK-LABEL: func.func @conv_f32(
+// CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context
+// CHECK: hip.conv_transpose([[CTX]]) ins({{.*}} : tensor<2x8x8x8xf32>, tensor<8x16x2x2xf32>) outs({{.*}} : tensor<2x16x16x16xf32>) {dilations = [1, 1], group = 1 : i64, kernel_shape = [2, 2], output_padding = [0, 0], pads = [0, 0, 0, 0], strides = [2, 2]} : tensor<2x16x16x16xf32>
+// CHECK: return {{.*}} : tensor<2x16x16x16xf32>
+// CHECK-NOT: torch.
+// CHECK-LABEL: func.func @conv_f16(
+// CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context
+// CHECK: hip.conv_transpose([[CTX]]) ins({{.*}} : tensor<2x8x8x8xf16>, tensor<8x16x2x2xf16>) outs({{.*}} : tensor<2x16x16x16xf16>) {dilations = [1, 1], group = 1 : i64, kernel_shape = [2, 2], output_padding = [0, 0], pads = [0, 0, 0, 0], strides = [2, 2]} : tensor<2x16x16x16xf16>
+// CHECK: return {{.*}} : tensor<2x16x16x16xf16>
+// CHECK-NOT: torch.
+// CHECK-LABEL: func.func @conv_bf16(
+// CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context
+// CHECK: hip.conv_transpose([[CTX]]) ins({{.*}} : tensor<2x8x8x8xbf16>, tensor<8x16x2x2xbf16>) outs({{.*}} : tensor<2x16x16x16xbf16>) {dilations = [1, 1], group = 1 : i64, kernel_shape = [2, 2], output_padding = [0, 0], pads = [0, 0, 0, 0], strides = [2, 2]} : tensor<2x16x16x16xbf16>
+// CHECK: return {{.*}} : tensor<2x16x16x16xbf16>
+// CHECK-NOT: torch.
+
 module {
   func.func @conv_f32(%x: !torch.vtensor<[2,8,8,8],f32>, %w: !torch.vtensor<[8,16,2,2],f32>) -> !torch.vtensor<[2,16,16,16],f32> {
     %true = torch.constant.bool true
