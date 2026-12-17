@@ -70,6 +70,17 @@ bool feedsPlannedDequantizedConv(Operation *op) {
          });
 }
 
+// Whether every reader of `op` is a convolution that reads it as its input
+// or its weights.
+bool onlyFeedsConvOperands(Operation *op) {
+  return !op->use_empty() &&
+         llvm::all_of(op->getUses(), [](OpOperand &use) {
+           auto conv = dyn_cast<ConvOp>(use.getOwner());
+           return conv && (use.get() == conv.getInput() ||
+                           use.get() == conv.getWeights());
+         });
+}
+
 // R1, R2: what a module may hold. A DPS op writes a tensor.empty init, which
 // the module clones. A broadcast, a slice or a dynamic reshape gets no role
 // and stays outside, as a module input. So does a rank-0 value, such as the
@@ -89,9 +100,15 @@ std::optional<Role> getRole(Operation *op) {
     if (!emptyInits)
       return std::nullopt;
   }
+  // R9: a transpose that only convolution inputs or weights read stays
+  // outside, so each convolution reads it as an input view (claimInputViews
+  // in the anchor pass) and the value keeps the layout its producer writes.
+  // In a module, it would go to the producer's epilogue, which then stores
+  // the convolution's layout as well.
   if (isa<TransposeOp>(op))
-    return isTosaExpressiblePointwiseOp(op) ? std::optional(Role::View)
-                                            : std::nullopt;
+    return isTosaExpressiblePointwiseOp(op) && !onlyFeedsConvOperands(op)
+               ? std::optional(Role::View)
+               : std::nullopt;
   if (isTosaLowerableReshape(op))
     return Role::View;
   if (isa<DequantizeLinearOp, QuantizeLinearOp>(op)) {
@@ -389,6 +406,28 @@ RocMlirElementwiseOp groupIntoRocMlirElementwise(ArrayRef<Operation *> opList,
 
 namespace {
 
+// A transpose that several convolutions read as their input or weights: one
+// copy per convolution, since an input view is claimed only by an anchor that
+// reads it alone (R9).
+void splitConvInputTransposes(Block &block, RewriterBase &rewriter) {
+  for (auto transpose : llvm::make_early_inc_range(block.getOps<TransposeOp>())) {
+    if (transpose->hasOneUse() || !onlyFeedsConvOperands(transpose))
+      continue;
+    SmallVector<OpOperand *> uses = llvm::map_to_vector(
+        llvm::drop_begin(transpose->getUses()), [](OpOperand &u) { return &u; });
+    for (OpOperand *use : uses) {
+      rewriter.setInsertionPoint(transpose);
+      Operation *init = transpose.getOutput().getDefiningOp();
+      IRMapping mapping;
+      if (init)
+        mapping.map(init->getResult(0), rewriter.clone(*init)->getResult(0));
+      Operation *copy = rewriter.clone(*transpose, mapping);
+      rewriter.modifyOpInPlace(use->getOwner(),
+                               [&] { use->set(copy->getResult(0)); });
+    }
+  }
+}
+
 void materialize(const Module &module, RewriterBase &rewriter) {
   groupIntoRocMlirElementwise(
       SmallVector<Operation *>(module.ops.begin(), module.ops.end()), rewriter);
@@ -403,9 +442,10 @@ struct FuseRocMlirElementwisePass
     func::FuncOp funcOp = getOperation();
     if (funcOp.getSymName() != "main_graph" || funcOp.isExternal())
       return;
+    IRRewriter rewriter(&getContext());
+    splitConvInputTransposes(funcOp.getBody().front(), rewriter);
     SmallVector<Module> modules =
         ModulePlanner(funcOp.getBody().front()).plan();
-    IRRewriter rewriter(&getContext());
     for (const Module &module : modules)
       materialize(module, rewriter);
   }

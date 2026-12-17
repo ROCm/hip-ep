@@ -383,3 +383,41 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x1x16xf16>,
       outs(%te : tensor<1x2x16xf16>) : tensor<1x2x16xf16>
   return %t : tensor<1x2x16xf16>
 }
+
+// -----
+
+// R9: a transpose that only convolution inputs read stays out of the module
+// of its producer, one copy for each convolution, so the module keeps its
+// layout and each convolution reads its copy as an input view.
+
+// CHECK-LABEL: func.func @main_graph
+// CHECK: %[[M:.*]] = hip.rocmlir_elementwise
+// CHECK-SAME: -> tensor<1x4x4x8xf16>
+// CHECK-NOT: hip.transpose
+// CHECK: hip.yield
+// CHECK: %[[T0:.*]] = hip.transpose(%{{.*}}) ins(%[[M]] :
+// CHECK: %[[T1:.*]] = hip.transpose(%{{.*}}) ins(%[[M]] :
+// CHECK: hip.conv(%{{.*}}) ins(%[[T0]],
+// CHECK: hip.conv(%{{.*}}) ins(%[[T1]],
+func.func @main_graph(%ctx: !hip.context, %in: tensor<1x4x4x8xf16>,
+                      %w: tensor<16x8x3x3xf16>)
+    -> (tensor<1x16x4x4xf16>, tensor<1x16x4x4xf16>) {
+  %zero = hip.constant {value = dense<0.000000e+00> : tensor<f16>} : tensor<f16>
+  %re = tensor.empty() : tensor<1x4x4x8xf16>
+  %r = hip.max(%ctx) ins(%in, %zero : tensor<1x4x4x8xf16>, tensor<f16>)
+      outs(%re : tensor<1x4x4x8xf16>) : tensor<1x4x4x8xf16>
+  %te = tensor.empty() : tensor<1x8x4x4xf16>
+  %t = hip.transpose(%ctx) ins(%r : tensor<1x4x4x8xf16>)
+      outs(%te : tensor<1x8x4x4xf16>) {perm = [0, 3, 1, 2]} : tensor<1x8x4x4xf16>
+  %e0 = tensor.empty() : tensor<1x16x4x4xf16>
+  %c0 = hip.conv(%ctx) ins(%t, %w : tensor<1x8x4x4xf16>, tensor<16x8x3x3xf16>)
+      outs(%e0 : tensor<1x16x4x4xf16>)
+      {dilations = [1, 1], group = 1 : i64, kernel_shape = [3, 3],
+       pads = [1, 1, 1, 1], strides = [1, 1]} : tensor<1x16x4x4xf16>
+  %e1 = tensor.empty() : tensor<1x16x4x4xf16>
+  %c1 = hip.conv(%ctx) ins(%t, %w : tensor<1x8x4x4xf16>, tensor<16x8x3x3xf16>)
+      outs(%e1 : tensor<1x16x4x4xf16>)
+      {dilations = [1, 1], group = 1 : i64, kernel_shape = [3, 3],
+       pads = [1, 1, 1, 1], strides = [1, 1]} : tensor<1x16x4x4xf16>
+  return %c0, %c1 : tensor<1x16x4x4xf16>, tensor<1x16x4x4xf16>
+}

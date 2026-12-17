@@ -227,6 +227,30 @@ def HoistPointwiseOverUpsamplePass
   let dependentDialects = ["mlir::tensor::TensorDialect"];
 }
 
+def RocMlirConvChannelsLastPass
+    : Pass<"hip-rocmlir-conv-channels-last", "mlir::func::FuncOp"> {
+  let summary = "Give wide-reduction convolutions a channels-last input";
+  let description = [{
+    Runs on the rocMLIR path right before hip-fuse-rocmlir-elementwise, on
+    the top-level block of main_graph. A static fp16 hip.conv with a kernel
+    larger than 1x1, a reduction C * kh * kw of at least 4608 and at most
+    196 output pixels, whose input only it reads and some op produces, reads
+    that input through a transpose pair to NHWC and back. The fusion splits
+    the pair: the producer's kernel stores the NHWC transpose in its
+    epilogue, and the convolution reads the transpose back as its input
+    view, which rocMLIR folds into a channels-last input layout. Constant
+    weights that only the convolution reads are stored K x kh x kw x C and
+    read back through a transpose view the same way.
+  }];
+  let options = [
+    Option<"minReduction", "min-reduction", "int64_t", "4608",
+           "Smallest reduction C * kh * kw that is rewritten">,
+    Option<"maxOutputPixels", "max-output-pixels", "int64_t", "196",
+           "Largest output image, in pixels, that is rewritten">
+  ];
+  let dependentDialects = ["mlir::tensor::TensorDialect"];
+}
+
 def RocMlirPreFusionPass
     : Pass<"hip-rocmlir-pre-fusion", "mlir::func::FuncOp"> {
   let summary = "Rewrite main_graph into forms the rocMLIR fusion can take";

@@ -3934,6 +3934,9 @@
     },
     {
       "perf_config": "gemm:mPerBlock=1,nPerBlock=8,kPerBlock=256,numWaves=2,numStages=2"
+    },
+    {
+      "perf_config": "gemm:mPerBlock=32,nPerBlock=32,kPerBlock=256,kpack=1,numCTAs=1,numWaves=4,matrixInstrNonkdim=0,splitKFactor=1,numStages=2,wavesPerEU=0,gridGroupSize=0,useAsyncCopy=-1,useBlockPingpong=-1,useInThreadTranspose=-1,useBufferOps=-1,useBufferAtomics=-1,useReductionLayout=-1,useOptimizeEpilogue=-1,useBf16x3ForF32=-1"
     }
   ],
   "points": [
@@ -66775,6 +66778,20 @@
       "m": 8,
       "n": 4096,
       "problem": "gfx1151\t20\t1\tconvfp16 -F 1 -f NC0G1 -I 01NGC -O NGC01 -n 1 -c 512 -H 64 -W 64 -k 8 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf -supportsSplitK true"
+    },
+    {
+      "config": 1309,
+      "k": 4608,
+      "m": 512,
+      "n": 49,
+      "problem": "gfx1151\t20\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 512 -H 14 -W 14 -k 512 -y 3 -x 3 -p 1 -q 1 -u 2 -v 2 -l 1 -j 1 -g 1 -outputFusions=addf,maximumf -supportsSplitK false"
+    },
+    {
+      "config": 129,
+      "k": 4608,
+      "m": 512,
+      "n": 49,
+      "problem": "gfx1151\t20\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 512 -H 7 -W 7 -k 512 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,maximumf -supportsSplitK false"
     }
   ],
   "fallbacks": []

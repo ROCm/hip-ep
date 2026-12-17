@@ -632,6 +632,8 @@ void mlir::hip::addRocMlirFusionPasses(
     pm.addNestedPass<func::FuncOp>(createWinogradConvPass());
   pm.addNestedPass<func::FuncOp>(createHoistPointwiseOverViewsPass());
   pm.addNestedPass<func::FuncOp>(createRocMlirPrepareQuantPass());
+  // Right before the elementwise grouping, which splits its transpose pairs.
+  pm.addNestedPass<func::FuncOp>(createRocMlirConvChannelsLastPass());
   pm.addNestedPass<func::FuncOp>(createFuseRocMlirElementwisePass());
   pm.addNestedPass<func::FuncOp>(createRocMlirPreFusionPass());
   pm.addNestedPass<func::FuncOp>(createFuseRocMlirAnchorPass(fuseOptions));
