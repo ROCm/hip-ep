@@ -317,8 +317,8 @@ routing in `qmoe_kernel.hip`):
 | `hip.skip_rms_norm_q8_1` | `hip.skip_rms_norm` whose normalized value projections read, in Q8_1, and in F32 too for its other readers; its addend optionally RMS-normalized first (a sandwich norm's post-norm) |
 | `hip.quantize_q8_1_row_scaled` | each row divided by a power of two of its largest magnitude, in Q8_1 blocks, and the divisors (llama.cpp's rescaling before an expert's down projection) |
 | `hip.kquant_matmul_q8_1` | a projection of a Q8_1 activation (MMVQ, or llama.cpp's MMQ tiles), of rows from `row_offset` of its weight |
-| `hip.kquant_matmul_q8_1_parts` | two to four projections of one Q8_1 activation and format (a layer's Q, K and V; the parts of a fused projection), one launch for a decode step's row (`ProjectionMerging.cpp`) |
-| `hip.kquant_swiglu_q8_1` | the gate and up projections of a Q8_1 activation and their SwiGLU or GEGLU |
+| `hip.kquant_matmul_q8_1_parts` | two to four projections of one Q8_1 activation and format, or of mixed K-quant formats when they are all of the activation's products (a layer's Q, K and V; the parts of a fused projection), one launch for a decode step's row (mixed formats: on gfx1151 only, else one launch per format), and on gfx1151 for two to eight rows too (`ProjectionMerging.cpp`) |
+| `hip.kquant_swiglu_q8_1` | the gate and up projections of a Q8_1 activation and their SwiGLU or GEGLU; on gfx1151 one launch for four to eight rows of a Q4_K SwiGLU (three for N ≤ 16384) |
 | `hip.kquant_mul_mat_id_q8_1` | each route by its expert's matrix (MUL_MAT_ID; MMQ over expert-sorted rows for a prompt), with the expert's bias (ADD_ID) |
 | `hip.kquant_mul_mat_id_swiglu_q8_1` | the experts' gate and up projections, their biases and their SwiGLU, SWIGLU_OAI or GEGLU; the gate and up rows of one fused gate-up weight too |
 | `hip.kquant_mul_mat_id_weighted_sum_q8_1` | the experts' down projections and biases summed by the routes' weights, plus a shared expert's output - or its down projection (Q8_0), made here |
@@ -427,3 +427,4 @@ with every split run by compiled code.
 | `HIPEP_BACKEND_VISION=1` | also a vision encoder's operations (`NORM`, `IM2COL`, `UPSCALE`, vision `ROPE`, `MUL_MAT` of F16 activations) |
 | `HIPEP_BACKEND_PROFILE=1` | where the time went (ggml-hip) |
 | `HIPEP_BACKEND_COMPILE=0` | code from the cache only |
+| `HIPEP_KQUANT_PARTS_FUSE=0` | a product of parts of mixed formats, or of several rows, and a several-row Q4_K SwiGLU in separate launches, as off gfx1151 (read once per process) |

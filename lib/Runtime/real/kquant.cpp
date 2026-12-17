@@ -519,69 +519,118 @@ int wrap_kquant_matmul_q8_1_parts(
     RuntimeState *state, const void *quantized_activation, const void *weights0,
     const void *weights1, const void *weights2, const void *weights3,
     float *output0, float *output1, float *output2, float *output3, int64_t M,
-    int64_t K, int64_t batch_count, int64_t format_id, int64_t parts,
-    int64_t N0, int64_t N1, int64_t N2, int64_t N3) {
+    int64_t K, int64_t batch_count, int64_t parts, int64_t N0, int64_t N1,
+    int64_t N2, int64_t N3, int64_t format_id0, int64_t format_id1,
+    int64_t format_id2, int64_t format_id3) {
   const void *weights[HIP_KQUANT_MAX_PARTS] = {weights0, weights1, weights2,
                                                weights3};
   float *outputs[HIP_KQUANT_MAX_PARTS] = {output0, output1, output2, output3};
   const int64_t Ns[HIP_KQUANT_MAX_PARTS] = {N0, N1, N2, N3};
+  const int64_t formats[HIP_KQUANT_MAX_PARTS] = {format_id0, format_id1,
+                                                 format_id2, format_id3};
   if (parts < 1 || parts > HIP_KQUANT_MAX_PARTS) {
     std::fprintf(stderr, "error: wrap_kquant_matmul_q8_1_parts: %lld parts\n",
                  static_cast<long long>(parts));
     return flagFailure(state, -1);
   }
-  // A single row: one launch. More: each part as its own product.
-  if (M == 1 && batch_count == 1) {
-    const int mappedFormat = kernelFormat(format_id);
-    void *stream = state ? hipdnn_ep_state_get_stream(state) : nullptr;
-    return flagFailure(state,
-                       mappedFormat < 0 || !stream
-                           ? -1
-                           : hip_kquant_matmul_q8_1_parts(
-                                 stream, quantized_activation, weights, outputs,
-                                 Ns, static_cast<int>(parts), K, mappedFormat));
-  }
-  // A prompt's parts in MMQ over the activation packed once, where MMQ takes
-  // them all.
-  if (batch_count == 1 && state && quantized_activation) {
-    const int mappedFormat = kernelFormat(format_id);
-    void *stream = hipdnn_ep_state_get_stream(state);
-    bool mmq = mappedFormat >= 0 && stream;
-    for (int64_t p = 0; p < parts && mmq; ++p)
-      mmq = weights[p] && outputs[p] &&
-            hip_kquant_mmq_is_supported(M, Ns[p], K, 1, mappedFormat);
-    size_t q8Bytes = 0, weightBytes = 0, outputBytes = 0, workspaceBytes = 0;
-    void *workspace = nullptr;
-    if (mmq &&
-        getMatmulBufferBytes(M, Ns[0], K, 1, format_id, q8Bytes, weightBytes,
-                             outputBytes) &&
-        getPartsMmqWorkspaceBytes(M, Ns, parts, K, mappedFormat,
-                                  workspaceBytes))
-      workspace =
-          getMmqWorkspace(state, workspaceBytes, quantized_activation, q8Bytes,
-                          weights[0], weightBytes, outputs[0], outputBytes);
-    for (int64_t p = 1; p < parts && workspace; ++p) {
-      size_t partWeightBytes = 0, partOutputBytes = 0, ignored = 0;
-      if (!getMatmulBufferBytes(M, Ns[p], K, 1, format_id, ignored,
-                                partWeightBytes, partOutputBytes) ||
-          hipdnn_ep::kquant::rangesOverlap(workspace, workspaceBytes,
-                                           weights[p], partWeightBytes) ||
-          hipdnn_ep::kquant::rangesOverlap(workspace, workspaceBytes,
-                                           outputs[p], partOutputBytes))
-        workspace = nullptr;
-    }
-    if (workspace &&
-        hip_kquant_mmq_parts_from_q8_1(
-            stream, quantized_activation, workspace, weights, outputs, Ns,
-            static_cast<int>(parts), M, K, mappedFormat) == 0)
-      return 0;
-  }
+  int kernelFormats[HIP_KQUANT_MAX_PARTS];
   for (int64_t p = 0; p < parts; ++p)
-    if (int status = wrap_kquant_matmul_q8_1(
-            state, quantized_activation, weights[p], outputs[p], M, Ns[p], K,
-            batch_count, format_id, /*quantizedOutput=*/nullptr, 0, 0,
-            /*values=*/nullptr, 0))
-      return status;
+    if ((kernelFormats[p] = kernelFormat(formats[p])) < 0)
+      return flagFailure(state, -1);
+  void *stream = state ? hipdnn_ep_state_get_stream(state) : nullptr;
+  if (!stream)
+    return flagFailure(state, -1);
+  const int count = static_cast<int>(parts);
+  // A single row: one launch, which for mixed formats only some devices take
+  // (-2).
+  if (M == 1 && batch_count == 1) {
+    const int status =
+        hip_kquant_matmul_q8_1_parts(stream, quantized_activation, weights,
+                                     outputs, Ns, count, K, kernelFormats);
+    if (status != -2)
+      return flagFailure(state, status);
+  }
+  // Two to eight rows: one launch of the multi-row MMVQ over every part where
+  // measured (-2 otherwise).
+  if (M >= 2 && M <= 8 && batch_count >= 1) {
+    const int status = hip_kquant_matmul_q8_1_parts_columns(
+        stream, quantized_activation, weights, outputs, Ns, count, M, K,
+        batch_count, kernelFormats);
+    if (status != -2)
+      return flagFailure(state, status);
+  }
+  // Otherwise each format's parts on their own, as merging by format would
+  // have left them: one row's in one launch, a prompt's in MMQ over the
+  // activation packed once where MMQ takes them all, else each part's
+  // product.
+  bool done[HIP_KQUANT_MAX_PARTS] = {};
+  for (int p = 0; p < count; ++p) {
+    if (done[p])
+      continue;
+    const void *formatWeights[HIP_KQUANT_MAX_PARTS];
+    float *formatOutputs[HIP_KQUANT_MAX_PARTS];
+    int64_t formatNs[HIP_KQUANT_MAX_PARTS];
+    int n = 0;
+    for (int q = p; q < count; ++q) {
+      if (done[q] || kernelFormats[q] != kernelFormats[p])
+        continue;
+      done[q] = true;
+      formatWeights[n] = weights[q];
+      formatOutputs[n] = outputs[q];
+      formatNs[n++] = Ns[q];
+    }
+    const int64_t formatId = formats[p];
+    const int mappedFormat = kernelFormats[p];
+    if (n > 1 && M == 1 && batch_count == 1) {
+      const int formatIds[HIP_KQUANT_MAX_PARTS] = {mappedFormat, mappedFormat,
+                                                   mappedFormat, mappedFormat};
+      if (int status = flagFailure(
+              state, hip_kquant_matmul_q8_1_parts(
+                         stream, quantized_activation, formatWeights,
+                         formatOutputs, formatNs, n, K, formatIds)))
+        return status;
+      continue;
+    }
+    if (n > 1 && batch_count == 1 && quantized_activation) {
+      bool mmq = true;
+      for (int q = 0; q < n && mmq; ++q)
+        mmq = formatWeights[q] && formatOutputs[q] &&
+              hip_kquant_mmq_is_supported(M, formatNs[q], K, 1, mappedFormat);
+      size_t q8Bytes = 0, weightBytes = 0, outputBytes = 0, workspaceBytes = 0;
+      void *workspace = nullptr;
+      if (mmq &&
+          getMatmulBufferBytes(M, formatNs[0], K, 1, formatId, q8Bytes,
+                               weightBytes, outputBytes) &&
+          getPartsMmqWorkspaceBytes(M, formatNs, n, K, mappedFormat,
+                                    workspaceBytes))
+        workspace = getMmqWorkspace(state, workspaceBytes, quantized_activation,
+                                    q8Bytes, formatWeights[0], weightBytes,
+                                    formatOutputs[0], outputBytes);
+      for (int q = 1; q < n && workspace; ++q) {
+        size_t partWeightBytes = 0, partOutputBytes = 0, ignored = 0;
+        if (!getMatmulBufferBytes(M, formatNs[q], K, 1, formatId, ignored,
+                                  partWeightBytes, partOutputBytes) ||
+            hipdnn_ep::kquant::rangesOverlap(workspace, workspaceBytes,
+                                             formatWeights[q],
+                                             partWeightBytes) ||
+            hipdnn_ep::kquant::rangesOverlap(workspace, workspaceBytes,
+                                             formatOutputs[q],
+                                             partOutputBytes))
+          workspace = nullptr;
+      }
+      if (workspace &&
+          hip_kquant_mmq_parts_from_q8_1(
+              stream, quantized_activation, workspace, formatWeights,
+              formatOutputs, formatNs, n, M, K, mappedFormat) == 0)
+        continue;
+    }
+    for (int q = 0; q < n; ++q)
+      if (int status = wrap_kquant_matmul_q8_1(
+              state, quantized_activation, formatWeights[q], formatOutputs[q],
+              M, formatNs[q], K, batch_count, formatId,
+              /*quantizedOutput=*/nullptr, 0, 0, /*values=*/nullptr, 0))
+        return status;
+  }
   return 0;
 }
 

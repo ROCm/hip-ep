@@ -422,8 +422,8 @@ struct KQuantMatmulQ8_1OpLowering
 };
 
 /// HIP_KQUANT_MAX_PARTS parts' weights (their rows from the offset) and
-/// outputs, null past the op's, then the rows, K, the batch, the format, the
-/// parts and their Ns.
+/// outputs, null past the op's, then the rows, K, the batch, the parts, their
+/// Ns and their formats (0 past the op's).
 struct KQuantMatmulQ8_1PartsOpLowering
     : public ConvertOpToLLVMPattern<KQuantMatmulQ8_1PartsOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
@@ -436,23 +436,28 @@ struct KQuantMatmulQ8_1PartsOpLowering
         getRowsAndBatch(cast<MemRefType>(op.getQuantizedActivation().getType()),
                         adaptor.getQuantizedActivation(), rewriter, loc);
     const size_t parts = op.getOutputs().size();
+    auto format = [&](size_t p) {
+      return cast<StringAttr>(op.getFormats()[p]).getValue();
+    };
     Value null = LLVM::ZeroOp::create(
         rewriter, loc, LLVM::LLVMPointerType::get(rewriter.getContext()));
     SmallVector<Value> pointers{adaptor.getQuantizedActivation()};
     for (size_t p : llvm::seq<size_t>(HIP_KQUANT_MAX_PARTS))
       pointers.push_back(
           p < parts ? packedWeightPointer(adaptor.getPackedWeights()[p],
-                                          op.getFormat(), op.getK(),
+                                          format(p), op.getK(),
                                           op.getRowOffsets()[p], rewriter, loc)
                     : null);
     for (size_t p : llvm::seq<size_t>(HIP_KQUANT_MAX_PARTS))
       pointers.push_back(p < parts ? adaptor.getOutputs()[p] : null);
     SmallVector<Value> scalars{rows, createI64(rewriter, loc, op.getK()), batch,
-                               createFormatId(rewriter, loc, op.getFormat()),
                                createI64(rewriter, loc, parts)};
     for (size_t p : llvm::seq<size_t>(HIP_KQUANT_MAX_PARTS))
       scalars.push_back(
           createI64(rewriter, loc, p < parts ? op.getNs()[p] : 0));
+    for (size_t p : llvm::seq<size_t>(HIP_KQUANT_MAX_PARTS))
+      scalars.push_back(p < parts ? createFormatId(rewriter, loc, format(p))
+                                  : createI64(rewriter, loc, 0));
     return callWrapper(op, kWrapKQuantMatmulQ8_1Parts, adaptor.getCtx(),
                        pointers, scalars, rewriter);
   }

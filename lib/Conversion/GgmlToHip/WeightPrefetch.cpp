@@ -98,7 +98,8 @@ SmallVector<WeightRead> weightReads(Operation *op) {
                    matmul.getN(), 0));
   else if (auto parts = dyn_cast<KQuantMatmulQ8_1PartsOp>(op))
     // The launch's first rows are the first part's.
-    add(packedRows(parts.getPackedWeights().front(), parts.getFormat(),
+    add(packedRows(parts.getPackedWeights().front(),
+                   cast<StringAttr>(parts.getFormats()[0]).getValue(),
                    parts.getK(), parts.getNs().front(),
                    parts.getRowOffsets().front()));
   else if (auto glu = dyn_cast<KQuantSwigluQ8_1Op>(op)) {

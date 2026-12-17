@@ -7846,10 +7846,11 @@ def Hip_KQuantMatmulQ8_1PartsOp
   let summary = "Several packed projections of one Q8_1 activation";
   let description = [{
     `hip.kquant_matmul_q8_1` of one activation by up to four weights of one
-    format and K, each part `p` its weight's rows `row_offsets[p]` to
-    `row_offsets[p] + Ns[p]` into `outputs[p]`: a layer's projections of the
-    same input (query, key and value; the parts of a fused projection), one
-    launch for a single row.
+    K, each part `p` its weight's rows `row_offsets[p]` to
+    `row_offsets[p] + Ns[p]`, of format `formats[p]`, into `outputs[p]`: a
+    layer's projections of the same input (query, key and value; the parts
+    of a fused projection), one launch for a single row. Parts of different
+    formats are K-quants (q4_k, q5_k, q6_k).
   }];
   let arguments = (ins
     Hip_ContextType:$ctx,
@@ -7857,7 +7858,7 @@ def Hip_KQuantMatmulQ8_1PartsOp
     Variadic<Hip_TensorOrMemRef>:$packed_weights,
     Variadic<Hip_TensorOrMemRef>:$outputs,
     I64Attr:$K,
-    StrAttr:$format,
+    StrArrayAttr:$formats,
     DenseI64ArrayAttr:$Ns,
     DenseI64ArrayAttr:$row_offsets
   );

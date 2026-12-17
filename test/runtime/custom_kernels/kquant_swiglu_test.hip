@@ -309,11 +309,44 @@ int main() {
   const bool gegluPrefill = runCase<Q4KBlock, Q4KBlock>(
       stream, 40, 67, 1, HIP_KQUANT_FORMAT_Q4_K, HIP_KQUANT_FORMAT_Q4_K,
       "Q4/Q4 GEGLU prefill fallback", HIP_KQUANT_GLU_GELU_TANH);
+  // Several sequences decoding: two rows run the separate products, three to
+  // eight the fused Q4_K SwiGLU kernel on gfx1151 (HIPEP_KQUANT_PARTS_FUSE);
+  // GEGLU keeps the separate products.
+  const bool q4TwoRows = runCase<Q4KBlock, Q4KBlock>(
+      stream, 2, 67, 1, HIP_KQUANT_FORMAT_Q4_K, HIP_KQUANT_FORMAT_Q4_K,
+      "Q4/Q4 two rows");
+  const bool q4ThreeRows = runCase<Q4KBlock, Q4KBlock>(
+      stream, 3, 67, 1, HIP_KQUANT_FORMAT_Q4_K, HIP_KQUANT_FORMAT_Q4_K,
+      "Q4/Q4 three rows");
+  const bool q4FourRowsBatched = runCase<Q4KBlock, Q4KBlock>(
+      stream, 4, 33, 2, HIP_KQUANT_FORMAT_Q4_K, HIP_KQUANT_FORMAT_Q4_K,
+      "Q4/Q4 four rows, two batches");
+  const bool q4EightRows = runCase<Q4KBlock, Q4KBlock>(
+      stream, 8, 129, 1, HIP_KQUANT_FORMAT_Q4_K, HIP_KQUANT_FORMAT_Q4_K,
+      "Q4/Q4 eight rows");
+  bool q4FiveToSevenRows = true;
+  for (int64_t m = 5; m <= 7; ++m)
+    q4FiveToSevenRows &= runCase<Q4KBlock, Q4KBlock>(
+        stream, m, 97, m == 6 ? 2 : 1, HIP_KQUANT_FORMAT_Q4_K,
+        HIP_KQUANT_FORMAT_Q4_K, "Q4/Q4 five to seven rows");
+  // Three rows either side of the N = 16384 cut-off (fused at or below it).
+  const bool q4ThreeRowsCutoff =
+      runCase<Q4KBlock, Q4KBlock>(stream, 3, 16384, 1, HIP_KQUANT_FORMAT_Q4_K,
+                                  HIP_KQUANT_FORMAT_Q4_K,
+                                  "Q4/Q4 three rows N=16384") &&
+      runCase<Q4KBlock, Q4KBlock>(stream, 3, 16385, 1, HIP_KQUANT_FORMAT_Q4_K,
+                                  HIP_KQUANT_FORMAT_Q4_K,
+                                  "Q4/Q4 three rows N=16385");
+  const bool gegluFourRows = runCase<Q4KBlock, Q4KBlock>(
+      stream, 4, 67, 1, HIP_KQUANT_FORMAT_Q4_K, HIP_KQUANT_FORMAT_Q4_K,
+      "Q4/Q4 GEGLU four rows", HIP_KQUANT_GLU_GELU_TANH);
 
   const bool destroyed = checkHip(hipStreamDestroy(stream), "stream destroy");
   return q4Decode && mixedBatchedDecode && reverseMixedDecode && q6Decode &&
                  q4Prefill && mixedBatchedPrefill && q6Prefill &&
-                 gegluDecode && gegluPrefill && destroyed
+                 gegluDecode && gegluPrefill && q4TwoRows && q4ThreeRows &&
+                 q4FourRowsBatched && q4EightRows && q4FiveToSevenRows &&
+                 gegluFourRows && q4ThreeRowsCutoff && destroyed
              ? 0
              : 1;
 }
