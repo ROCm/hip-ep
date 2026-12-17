@@ -10,10 +10,8 @@
 // CHECK-NOT: torch.
 // CHECK-LABEL: func.func @main
 // CHECK-SAME: (%{{.*}}: !hip.context, %{{.*}}: tensor<2x2xf32>) -> (tensor<2x2xf32>, tensor<2x2xf32>, tensor<i64>)
-// FIXME(review): clone and contiguous are expected to copy (the pattern emits
-// a hip.reverse with no axes as strided copy), but only one dead
-// hip.reverse survives for the clone/contiguous pair, and it is unused.
-// CHECK: hip.reverse(%{{.*}}) ins(%{{.*}} : tensor<2x2xf32>) outs(%{{.*}} : tensor<2x2xf32>) {axes = []} : tensor<2x2xf32>
+// Clone and contiguous are value identities: no copy is emitted.
+// CHECK-NOT: hip.reverse
 // full_like(x, 2) with dtype f32.
 // CHECK: [[FULL:%.*]] = hip.constant {value = dense<2.000000e+00> : tensor<2x2xf32>} : tensor<2x2xf32>
 // CHECK: [[EYE:%.*]] = hip.constant {value = dense<{{\[\[1.000000e\+00, 0.000000e\+00\], \[0.000000e\+00, 1.000000e\+00\]\]}}> : tensor<2x2xf32>} : tensor<2x2xf32>

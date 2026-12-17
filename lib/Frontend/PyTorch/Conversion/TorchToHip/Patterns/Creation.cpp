@@ -127,32 +127,16 @@ class ValueIdentity : public OpConversionPattern<TorchOp> {
           train)
         return rewriter.notifyMatchFailure(op, "requires inference dropout");
     } else if constexpr (!std::is_same_v<TorchOp, Torch::AtenAliasOp>) {
-      constexpr bool clone = std::is_same_v<TorchOp, Torch::AtenCloneOp>;
-      bool explicitContiguous = isInteger(op.getMemoryFormat(), 0);
-      bool denseInput = isa<BlockArgument>(op.getSelf());
-      if (!explicitContiguous &&
-          !(clone && denseInput && denseFormat(op.getMemoryFormat())))
-        return rewriter.notifyMatchFailure(
-            op, "requires contiguous layout or a proven dense clone source");
-      if (clone || !denseInput) {
-        auto type = dyn_cast<RankedTensorType>(input.front().getType());
-        auto function = op->template getParentOfType<func::FuncOp>();
-        if (!type || !type.hasStaticShape() || type.getRank() < 1 ||
-            type.getRank() > 8 || !supportedElement(type.getElementType()) ||
-            !function || function.getNumArguments() == 0 ||
-            !isa<hip::ContextType>(function.getArgument(0).getType()))
-          return rewriter.notifyMatchFailure(
-              op, "requires a supported static ranked device tensor");
-        Location loc = op.getLoc();
-        Value init = tensor::EmptyOp::create(rewriter, loc, type.getShape(),
-                                             type.getElementType());
-        // Reverse with no axes is the existing HIP strided-copy path.
-        auto copied = hip::ReverseOp::create(
-            rewriter, loc, function.getArgument(0), input.front(), init,
-            rewriter.getI64ArrayAttr({}));
-        rewriter.replaceOp(op, copied->getResults());
-        return success();
-      }
+      // Value tensors are always dense, so every accepted memory format is the
+      // identity. Clone is normally folded away by the conversion driver
+      // (folding runs before patterns and torch-mlir folds aten.clone to its
+      // operand), so only contiguous reaches this pattern in practice. No copy
+      // is needed either way: values are immutable and the output allocator
+      // gives each graph output its own buffer, so returning an input or one
+      // value twice is safe.
+      if (!denseFormat(op.getMemoryFormat()))
+        return rewriter.notifyMatchFailure(op,
+                                           "requires a dense memory format");
     }
     rewriter.replaceOp(op, input.front());
     return success();
