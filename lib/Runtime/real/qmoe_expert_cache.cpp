@@ -624,7 +624,9 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
     missing += c->key_slot[base + e] < 0;
   }
 
-  c->eviction->observe(node, k, c->demand);
+  // The slot hook knows the row count. A single row supplies decode
+  // evidence, while multi-row calls still advance the layer visit clock.
+  c->eviction->observe(node, k, num_tokens == 1, c->demand);
   const size_t evictions = missing - std::min(missing, pool.free_slots.size());
   if (!c->eviction->selectVictims(node, k, pool.owner, c->demanded, evictions,
                                   c->victims)) {
