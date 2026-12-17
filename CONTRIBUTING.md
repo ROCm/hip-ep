@@ -148,9 +148,11 @@ The default branch is protected by a merge queue. Once a PR is approved and its 
 
 Workflows that report a required status check must trigger on the `merge_group` event as well as `pull_request`; otherwise the queue waits on a check that never runs.
 
+The required check `gpu_test / test` stands for the whole GPU test workflow: it passes only when `gpu_suites`, `vlm_benchmark`, `perf_summary` and `genai_accuracy_gate` all passed, so a TTFT / TPS regression against main or a failed VLM benchmark also removes the PR from the queue.
+
 ## Priority GPU runner
 
-GPU jobs on the shared `StrixHalo` runners queue in arrival order, and GitHub has no job priority for self-hosted runners. A maintainer can label an urgent PR `ci-priority` so that its `StrixHalo` jobs (`gpu_test / test`, `vlm_benchmark` and `kernel_ut / run`) run on the reserved `StrixHalo-PQ` runner instead. Merge-queue runs already use the reserved `StrixHalo-MQ` runner in the same way.
+GPU jobs on the shared `StrixHalo` runners queue in arrival order, and GitHub has no job priority for self-hosted runners. A maintainer can label an urgent PR `ci-priority` so that its `StrixHalo` jobs (`gpu_test / gpu_suites`, `vlm_benchmark` and `kernel_ut / run`) run on the reserved `StrixHalo-PQ` runner instead. Merge-queue runs already use the reserved `StrixHalo-MQ` runner in the same way.
 
 - Adding the label starts a new `Windows Build` run and cancels the PR's older one, so a PR stuck in the shared queue moves to the reserved runner. Any other label shows a `Windows Build` run with every job skipped; it builds nothing and cancels nothing.
 - Removing the label does not cancel or move the current run. The next run, started by a new commit, goes back to `StrixHalo`.
