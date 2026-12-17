@@ -28,7 +28,8 @@ The tests parse and verify Torch dialect Conv2d and single-token decode IR
 captured with PyTorch 2.15 and torch-mlir 20261101. The decode fixture preserves
 Linear and scaled dot-product attention. The suite also checks the diagnostic
 for an invalid Torch graph and parses a tensor-mode HIP Conv2d fixture.
-The sort fixtures check that `aten.topk` and every sort and argsort overload lower
+The sort fixtures check that `aten.topk`, `aten.sort`, `aten.argsort`, `aten.sort.stable` and
+`aten.argsort.stable` lower
 to one `hip.top_k` with the Torch op's k, axis, largest and sorted, `stable=True`
 included.
 It can run with the mock runtime and independently of `BUILD_HIP_UNIT_TESTS`.

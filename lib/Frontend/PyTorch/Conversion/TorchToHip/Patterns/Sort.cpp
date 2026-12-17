@@ -137,6 +137,16 @@ FailureOr<hip::TopKOp> createFullSort(Operation *op, Value input, Value dim,
                     indicesType, rewriter);
 }
 
+/// The values type of an argsort, which has no values result: the indices
+/// shape with the input element type. Null when either type is unranked.
+RankedTensorType argsortValuesType(Value input, RankedTensorType indicesType) {
+  auto inputType = dyn_cast<RankedTensorType>(input.getType());
+  if (!inputType || !indicesType)
+    return RankedTensorType();
+  return RankedTensorType::get(indicesType.getShape(),
+                               inputType.getElementType());
+}
+
 class TopkLowering : public OpConversionPattern<Torch::AtenTopkOp> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult
