@@ -154,11 +154,11 @@ hipep_pytorch_dtype abiDtype(mlir::Type type) {
     return HIPEP_PYTORCH_FLOAT32;
   if (type.isF16())
     return HIPEP_PYTORCH_FLOAT16;
-  if (type.isInteger(64))
+  if (type.isSignlessInteger(64))
     return HIPEP_PYTORCH_INT64;
-  if (type.isInteger(32))
+  if (type.isSignlessInteger(32))
     return HIPEP_PYTORCH_INT32;
-  if (type.isInteger(1))
+  if (type.isSignlessInteger(1))
     return HIPEP_PYTORCH_BOOL;
   if (type.isBF16())
     return HIPEP_PYTORCH_BFLOAT16;
