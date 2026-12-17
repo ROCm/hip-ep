@@ -18,7 +18,7 @@
 //   %lower = torch.aten.slice.Tensor %x, %dim, %c0, %c4, %c1
 //   %0 = torch.aten.sub.Tensor %upper, %lower, %c1
 
-#include "Patterns.h"
+#include "Conversion/TorchToHip/Patterns.h"
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -40,7 +40,12 @@ namespace {
 // The `torch.operator` names this file lowers; the capability document
 // publishes the same list. Sorted.
 constexpr llvm::StringLiteral loweredTorchOperators[] = {
-    "aten._weight_norm", "aten.concat", "aten.diff", "aten.upsample_linear1d",
+    "aten._weight_norm",
+    "aten.argsort.stable",
+    "aten.concat",
+    "aten.diff",
+    "aten.sort.stable",
+    "aten.upsample_linear1d",
     "aten.upsample_linear1d.vec"};
 
 Torch::ValueTensorType staticTorchTensor(Value value) {
@@ -202,6 +207,19 @@ class DiffOperatorLowering : public OpConversionPattern<Torch::OperatorOp> {
     dim = Torch::toPositiveDim(dim, rank);
     if (!Torch::isValidDim(dim, rank))
       return rewriter.notifyMatchFailure(op, "dim is out of range");
+
+    // ATen returns self unchanged for n == 0, ignoring prepend and append, so
+    // the result is self's type even when padding operands are present.
+    if (order == 0) {
+      if (op->getResult(0).getType() != self.getType())
+        return rewriter.notifyMatchFailure(
+            op, "result type differs from the unchanged input");
+      ValueRange converted = adaptor.getODSOperands(0).front();
+      if (converted.size() != 1)
+        return failure();
+      rewriter.replaceOp(op, converted);
+      return success();
+    }
 
     // Operands 3 and 4 are prepend and append; each is none or a tensor that
     // matches self everywhere except along dim.

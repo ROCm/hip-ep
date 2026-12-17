@@ -3,8 +3,9 @@
  * Licensed under the MIT License.
  */
 
-#include "Patterns.h"
+#include "Conversion/TorchToHip/Patterns.h"
 
+#include "hip/Conversion/HipConversionUtils.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -49,10 +50,9 @@ class ConvolutionLowering
   LogicalResult
   matchAndRewrite(Torch::AtenConvolutionOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto function = op->getParentOfType<func::FuncOp>();
-    if (!function || function.getNumArguments() == 0 ||
-        !isa<hip::ContextType>(function.getArgument(0).getType()))
-      return op.emitOpError("requires a leading HIP context argument");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
 
     Value input = adaptor.getInput().front();
     Value weight = adaptor.getWeight().front();
@@ -62,42 +62,52 @@ class ConvolutionLowering
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     if (!isStaticNchw(inputType) || !isStaticNchw(weightType) ||
         !isStaticNchw(resultType))
-      return op.emitOpError("requires static, positive NCHW tensors");
+      return rewriter.notifyMatchFailure(
+          op, "requires static, positive NCHW tensors");
 
     Type element = inputType.getElementType();
     auto transposed = op.getTransposed().getDefiningOp<Torch::ConstantBoolOp>();
     if (!transposed)
-      return op.emitOpError("requires a constant transposed flag");
+      return rewriter.notifyMatchFailure(op,
+                                         "requires a constant transposed flag");
     const bool isTransposed = transposed.getValue();
     if ((!element.isF32() && !element.isF16() && !element.isBF16()) ||
         weightType.getElementType() != element ||
         resultType.getElementType() != element)
-      return op.emitOpError(
-          "requires matching FP16, BF16, or FP32 tensor types");
+      return rewriter.notifyMatchFailure(
+          op, "requires matching FP16, BF16, or FP32 tensor types");
 
     auto groups = op.getGroups().getDefiningOp<Torch::ConstantIntOp>();
     if (!groups)
-      return op.emitOpError("requires constant groups");
+      return rewriter.notifyMatchFailure(op, "requires constant groups");
     int64_t group = groups.getValueAttr().getValue().getSExtValue();
     if (group < 1 || inputType.getDimSize(1) % group ||
         (isTransposed
              ? inputType.getDimSize(1) != weightType.getDimSize(0)
              : inputType.getDimSize(1) / group != weightType.getDimSize(1)) ||
         (!isTransposed && weightType.getDimSize(0) % group))
-      return op.emitOpError("has incompatible convolution groups or channels");
+      return rewriter.notifyMatchFailure(
+          op, "has incompatible convolution groups or channels");
 
     auto strides = readWindow(op.getStride(), 1);
     auto padding = readWindow(op.getPadding(), 0);
     auto dilations = readWindow(op.getDilation(), 1);
     if (failed(strides) || failed(padding) || failed(dilations))
-      return op.emitOpError(
-          "requires constant 2D strides, padding, and dilation");
+      return rewriter.notifyMatchFailure(
+          op, "requires constant 2D strides, padding, and dilation");
 
     auto outputPadding = readWindow(op.getOutputPadding(), 0);
-    if (isTransposed && (failed(outputPadding) || (*outputPadding)[0] != 0 ||
-                         (*outputPadding)[1] != 0))
-      return op.emitOpError(
-          "requires zero output padding for transposed convolution");
+    // ATen requires output padding to stay below the stride or the dilation of
+    // its axis; it only extends the result, so it is validated, not clamped.
+    if (isTransposed &&
+        (failed(outputPadding) ||
+         llvm::any_of(llvm::seq<int64_t>(0, 2), [&](int64_t axis) {
+           return (*outputPadding)[axis] < 0 ||
+                  (*outputPadding)[axis] >=
+                      std::max((*strides)[axis], (*dilations)[axis]);
+         })))
+      return rewriter.notifyMatchFailure(
+          op, "requires constant output padding below the stride or dilation");
     ArrayRef<int64_t> kernel = weightType.getShape().drop_front(2);
     if (isTransposed &&
         (weightType.getDimSize(1) >
@@ -122,7 +132,8 @@ class ConvolutionLowering
       int64_t expected =
           isTransposed
               ? (inputType.getDimSize(axis + 2) - 1) * (*strides)[axis] -
-                    2 * (*padding)[axis] + effectiveKernel
+                    2 * (*padding)[axis] + effectiveKernel +
+                    (*outputPadding)[axis]
               : (paddedExtent < effectiveKernel
                      ? -1
                      : 1 + (paddedExtent - effectiveKernel) / (*strides)[axis]);
@@ -130,15 +141,15 @@ class ConvolutionLowering
         return op.emitOpError("has an inconsistent convolution spatial extent");
     }
 
-    SmallVector<Value> operands{function.getArgument(0), input, weight};
+    SmallVector<Value> operands{*ctxOrFailure, input, weight};
     if (!adaptor.getBias().empty()) {
       Value bias = adaptor.getBias().front();
       auto type = dyn_cast<RankedTensorType>(bias.getType());
       if (!type || type.getRank() != 1 ||
           type.getDimSize(0) != outputChannels ||
           type.getElementType() != element)
-        return op.emitOpError(
-            "requires a bias vector matching the output channels");
+        return rewriter.notifyMatchFailure(
+            op, "requires a bias vector matching the output channels");
       operands.push_back(bias);
     }
 
