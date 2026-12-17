@@ -606,3 +606,44 @@ func.func @reuse_after_last_alias(
   memref.copy %a2, %a3 : memref<?x16xf32> to memref<?x16xf32>
   return %a3 : memref<?x16xf32>
 }
+
+// The mask survives both later workspaces through its cast. Forward first-fit
+// would pin the first workspace's slot and grow a second large pool.
+// CHECK-LABEL: func.func @workspace_around_long_lived_mask
+// CHECK: hip.get_pool({{.*}}) : memref<?xi8>
+// CHECK: %[[FIRST:.*]] = hip.get_pool({{.*}}) {domain_id = 1 : i64}
+// CHECK: memref.view %[[FIRST]][{{.*}} to memref<?x1024xf32>
+// CHECK: %[[MASK:.*]] = hip.get_pool({{.*}}) {domain_id = 2 : i64}
+// CHECK: %[[MV:.*]] = memref.view %[[MASK]][{{.*}} to memref<?x1xi8>
+// CHECK: %[[MA:.*]] = memref.cast %[[MV]]
+// CHECK: %[[SECOND:.*]] = hip.get_pool({{.*}}) {domain_id = 1 : i64}
+// CHECK: memref.view %[[SECOND]][{{.*}} to memref<?x1024xf32>
+// CHECK: %[[THIRD:.*]] = hip.get_pool({{.*}}) {domain_id = 1 : i64}
+// CHECK: memref.view %[[THIRD]][{{.*}} to memref<?x1024xf32>
+// CHECK: memref.copy %[[MA]],
+func.func @workspace_around_long_lived_mask(
+    %ctx: !hip.context, %sizes: memref<4xindex>, %data: memref<?x1024xf32>,
+    %flags: memref<?x1xi8>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c2 = arith.constant 2 : index
+  %c3 = arith.constant 3 : index
+  %n = memref.dim %flags, %c0 : memref<?x1xi8>
+  %seed = memref.alloc(%n) : memref<?x1xi8>
+  memref.copy %flags, %seed : memref<?x1xi8> to memref<?x1xi8>
+  %d1 = memref.load %sizes[%c0] : memref<4xindex>
+  %first = memref.alloc(%d1) : memref<?x1024xf32>
+  memref.copy %data, %first : memref<?x1024xf32> to memref<?x1024xf32>
+  %d2 = memref.load %sizes[%c1] : memref<4xindex>
+  %mask = memref.alloc(%d2) : memref<?x1xi8>
+  memref.copy %seed, %mask : memref<?x1xi8> to memref<?x1xi8>
+  %alias = memref.cast %mask : memref<?x1xi8> to memref<?x?xi8>
+  %d3 = memref.load %sizes[%c2] : memref<4xindex>
+  %second = memref.alloc(%d3) : memref<?x1024xf32>
+  memref.copy %data, %second : memref<?x1024xf32> to memref<?x1024xf32>
+  %d4 = memref.load %sizes[%c3] : memref<4xindex>
+  %third = memref.alloc(%d4) : memref<?x1024xf32>
+  memref.copy %data, %third : memref<?x1024xf32> to memref<?x1024xf32>
+  memref.copy %alias, %flags : memref<?x?xi8> to memref<?x1xi8>
+  return
+}

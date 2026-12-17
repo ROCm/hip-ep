@@ -29,7 +29,7 @@
 //   Phase 1.5 - Domain partition: greedy textual-order clustering of allocs
 //               by dominance feasibility. Allocs whose dyn-operand chain is
 //               defined below the earliest alloc of every existing domain
-//               open a new domain.
+//               open a new domain. Plan pool reuse backwards from last uses.
 //   Phase 2..5 (PER DOMAIN):
 //     Phase 2 - Partition: split this domain's allocs into static and dynamic.
 //     Phase 3 - Static packing: greedy best-fit offset assignment within
@@ -338,6 +338,56 @@ partitionByDominanceDomain(MutableArrayRef<AllocInfo> allInfos, Block &block) {
     }
   }
   return domains;
+}
+
+/// Color whole-domain lifetimes backwards. Forward first-fit can give a
+/// recently vacated large workspace to a long-lived mask, forcing subsequent
+/// workspaces to grow other pools. Planning from the right sees those later
+/// conflicts first, without guessing dynamic byte sizes or adding more slots.
+static SmallVector<unsigned> planPoolSlots(ArrayRef<Domain> domains) {
+  SmallVector<unsigned> slots(domains.size(), 0);
+  if (domains.size() < 2)
+    return slots;
+
+  // Only domain starts matter for overlap. Bucket each inclusive last use
+  // at the last start it covers. Keep domain 0 on its private legacy slot.
+  SmallVector<SmallVector<unsigned, 1>> endingAt(domains.size());
+  for (unsigned i = 1; i < domains.size(); ++i) {
+    unsigned lastUse = domains[i].allocs.front()->defIndex;
+    for (const AllocInfo *info : domains[i].allocs)
+      lastUse = std::max(lastUse, info->lastUseIndex);
+    auto after = llvm::upper_bound(
+        domains, lastUse, [](unsigned index, const Domain &domain) {
+          return index < domain.allocs.front()->defIndex;
+        });
+    endingAt[after - domains.begin() - 1].push_back(i);
+  }
+
+  // Within a bucket, give the later (shorter) intervals first choice.
+  // A slot is safe only if its next occupant starts strictly after this end.
+  SmallVector<unsigned> nextStart;
+  for (size_t end = domains.size() - 1; end > 0; --end) {
+    for (unsigned i : llvm::reverse(endingAt[end])) {
+      unsigned slot = 0;
+      while (slot < nextStart.size() && nextStart[slot] <= end)
+        ++slot;
+      if (slot == nextStart.size())
+        nextStart.push_back(i);
+      else
+        nextStart[slot] = i;
+      slots[i] = slot;
+    }
+  }
+
+  // Number runtime slots in first-acquisition order, as before.
+  SmallVector<unsigned> ids(nextStart.size(), 0);
+  unsigned nextId = 1;
+  for (unsigned &slot : llvm::drop_begin(slots)) {
+    if (!ids[slot])
+      ids[slot] = nextId++;
+    slot = ids[slot];
+  }
+  return slots;
 }
 
 //===----------------------------------------------------------------------===//
@@ -810,7 +860,7 @@ void PoolAllocsPass::runOnOperation() {
   SmallVector<unsigned> bufferDomains(allInfos.size(), 0);
   // Runtime slots are independent of the dominance domains that determine
   // where sizes become available. Slot 0 keeps the legacy static layout.
-  SmallVector<unsigned> poolLastUse;
+  const auto poolSlots = planPoolSlots(domains);
   SmallVector<int64_t> poolStaticSizes;
 
   // ----- Phases 2..5 (per domain) --------------------------------------
@@ -936,20 +986,10 @@ void PoolAllocsPass::runOnOperation() {
       }
     }
 
-    // Domains arrive in first-definition order. Reuse a slot only after the
-    // last use of every allocation and its aliases in the previous domain.
-    // A growing pool invalidates the entire old base, not just one view.
-    const unsigned firstDef = domain.allocs.front()->defIndex;
-    unsigned poolId = domainId == 0 ? 0 : 1;
-    while (poolId < poolLastUse.size() && poolLastUse[poolId] >= firstDef)
-      ++poolId;
-    const bool reusePool = poolId < poolLastUse.size();
-    if (!reusePool) {
-      poolLastUse.push_back(0);
+    const unsigned poolId = poolSlots[domainId];
+    const bool reusePool = poolId < poolStaticSizes.size();
+    if (!reusePool)
       poolStaticSizes.push_back(0);
-    }
-    for (const AllocInfo *info : domain.allocs)
-      poolLastUse[poolId] = std::max(poolLastUse[poolId], info->lastUseIndex);
     poolStaticSizes[poolId] = std::max(poolStaticSizes[poolId], staticPoolSize);
 
     if (!hasDynamic && staticPoolSize == 0)
