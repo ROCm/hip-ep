@@ -1024,6 +1024,8 @@ __global__ void ew_bcast4d_kernel(const T *__restrict__ lhs,
 }
 
 // f64 cannot go through the kernels above: they compute in f32.
+// Min/Max match the ORT CPU EP: a NaN in either operand is returned, and a tie
+// returns rhs, so Min(+0, -0) = -0 and Min(-0, +0) = +0.
 __device__ __forceinline__ double ew_apply_f64(int op, double a, double b) {
   switch (op) {
   case 0:
@@ -1031,9 +1033,9 @@ __device__ __forceinline__ double ew_apply_f64(int op, double a, double b) {
   case 1:
     return a * b;
   case 2:
-    return a < b ? a : b;
+    return (__builtin_isnan(a) || a < b) ? a : b;
   default:
-    return a > b ? a : b;
+    return (__builtin_isnan(a) || a > b) ? a : b;
   }
 }
 

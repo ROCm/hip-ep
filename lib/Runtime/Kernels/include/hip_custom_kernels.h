@@ -856,8 +856,10 @@ HIP_KERNEL_API int hip_elementwise_mod(
  *   op: 0 = add, 1 = mul, 2 = min, 3 = max
  *
  * Supported hip_dtype: HIP_DTYPE_FLOAT32, HIP_DTYPE_FLOAT16,
- * HIP_DTYPE_BFLOAT16. f16/bf16 are computed in float and rounded to nearest
- * even on store.
+ * HIP_DTYPE_BFLOAT16, HIP_DTYPE_FLOAT64. f16/bf16 are computed in float and
+ * rounded to nearest even on store; f64 is computed in double. f64 Min/Max
+ * return a NaN from either operand and rhs on a tie (Min(+0, -0) = -0), as
+ * the ORT CPU EP does.
  * Returns: 0 on success, -1 on unsupported dtype / launch error, -2 when the
  * output volume exceeds the 32-bit index range (caller should fall back).
  */
@@ -1813,11 +1815,11 @@ HIP_KERNEL_API int hip_gqa_flash_decode_fused_copy(
  *   FLOAT32 <-> FLOAT16; FLOAT32 -> INT64, INT32
  *   FLOAT16 -> INT64, INT32, UINT8; INT64/INT32/UINT8 -> FLOAT16, FLOAT32
  *   BFLOAT16 <-> FLOAT32, FLOAT16, FLOAT64, INT64, INT32, INT16, INT8, UINT8
- *   (FLOAT64 is kernel-only for now: wrap_cast does not map
- *   HIPDNN_EP_DATATYPE_DOUBLE yet, so model graphs cannot reach it.)
+ *   FLOAT32 <-> FLOAT64
  * bf16 conversions go through fp32: fp32 -> bf16 rounds to nearest even
  * (same as PyTorch and ONNX), bf16 -> fp32 is exact, float -> integer
- * truncates toward zero.
+ * truncates toward zero. FLOAT32 -> FLOAT64 is exact; FLOAT64 -> FLOAT32
+ * rounds once to nearest even.
  * Returns: 0 on success, non-zero on failure (-1 for an unsupported pair)
  */
 HIP_KERNEL_API int hip_cast(

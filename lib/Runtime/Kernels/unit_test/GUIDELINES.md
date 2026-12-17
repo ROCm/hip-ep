@@ -207,6 +207,17 @@ COVERAGE=N` (any leaf, or the top-level aggregator) builds and runs it.
   f64, i64, i32, i16, i8, u8} and three unsupported pairs, on sizes COVERAGE
   thins (tier1 = 2 sizes, tier2 = 3, tier3 = 4, up to ~1M elements). Outputs
   are compared bit-exactly with a CPU reference.
+- **cast** (`Xfp32_Yfp64`, both directions): f32 -> f64 (exact) and f64 -> f32
+  (round to nearest even, including halfway values, overflow to inf and
+  underflow to a signed zero), plus one unsupported pair, on sizes COVERAGE
+  thins (tier1 = 2 sizes, tier2 = 3, tier3 = 4). Outputs are compared
+  bit-exactly with a CPU reference.
+- **elementwise_binary** (`Xfp64_Wfp64_Yfp64`): f64 Add / Mul / Min / Max on
+  every special-value pair plus random full-mantissa values, on equal shapes
+  (flat kernel) and scalar, one-axis, last-axis and two-sided broadcasts (4-D
+  kernel), plus one unsupported dtype; COVERAGE thins the shapes (tier1 = 8,
+  tier2 = 9, tier3 = 11). Outputs are compared bit-exactly with a double CPU
+  reference; Min/Max follow the ORT CPU EP for NaN and signed zeros.
 - **div** (`Xbf16_Wbf16_Ybf16`): bf16 division over every pair of bf16 special
   values plus seeded random values, and one unsupported dtype, on sizes
   COVERAGE thins (tier1 = 2 sizes, tier2 = 3, tier3 = 4). Outputs are
