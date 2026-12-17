@@ -99,15 +99,6 @@ class IntListLowering : public OpConversionPattern<Torch::PrimListConstructOp> {
   }
 };
 
-constexpr llvm::StringLiteral keepWholeOp = "aten.scaled_dot_product_attention";
-constexpr llvm::StringLiteral keepWholeAttr = "torch_hip.keep_whole_sha256";
-
-std::string keepWholeHash() {
-  llvm::SHA256 hash;
-  hash.update(keepWholeOp);
-  return llvm::toHex(hash.final(), /*LowerCase=*/true);
-}
-
 void populateFrontendPatterns(RewritePatternSet &patterns,
                               const TypeConverter &converter) {
   auto &context = *patterns.getContext();
@@ -151,17 +142,7 @@ public:
   }
 
   void runOnOperation() override {
-    auto module = getOperation();
-    if (Attribute stamp = module->getAttr(keepWholeAttr)) {
-      auto digest = dyn_cast<StringAttr>(stamp);
-      if (!digest || digest.getValue() != keepWholeHash()) {
-        module.emitError(
-            "Torch importer keep-whole digest does not match this frontend");
-        signalPassFailure();
-        return;
-      }
-    }
-    hip::pytorch::refineStaticSliceShapes(module);
+    hip::pytorch::refineStaticSliceShapes(getOperation());
     hip::pytorch::foldStaticIndexCoordinates(getOperation());
     auto &context = getContext();
     TypeConverter converter;
@@ -275,7 +256,9 @@ std::string hip::pytorch::buildTorchCapabilityDocument() {
   for (llvm::StringRef name : hip::pytorch::getLoweredTorchOperators())
     operators.push_back(name);
   llvm::json::Array keepWhole;
-  keepWhole.push_back(keepWholeOp);
+  // SDPA stays whole so the importer does not decompose it into ops this
+  // frontend would then need to lower one by one.
+  keepWhole.push_back("aten.scaled_dot_product_attention");
   llvm::json::Object document{{"schema", 3},
                               {"lowered", std::move(lowered)},
                               {"keep_whole", std::move(keepWhole)},

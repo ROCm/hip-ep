@@ -3,8 +3,9 @@
  * Licensed under the MIT License.
  */
 
-#include "Patterns.h"
+#include "Conversion/TorchToHip/Patterns.h"
 
+#include "hip/Conversion/HipConversionUtils.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -27,16 +28,16 @@ class LayerNormLowering : public OpConversionPattern<TorchOp> {
   LogicalResult
   matchAndRewrite(TorchOp op, typename Base::OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto function = op->template getParentOfType<func::FuncOp>();
-    if (!function || function.getNumArguments() == 0 ||
-        !isa<hip::ContextType>(function.getArgument(0).getType()))
-      return op.emitOpError("requires a leading HIP context argument");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
 
     constexpr bool isNative =
         std::is_same_v<TorchOp, Torch::AtenNativeLayerNormOp>;
     if constexpr (isNative) {
       if (!op.getResult1().use_empty() || !op.getResult2().use_empty())
-        return op.emitOpError("requires unused mean and inverse std results");
+        return rewriter.notifyMatchFailure(
+            op, "requires unused mean and inverse std results");
     }
 
     Value input = adaptor.getInput().front();
@@ -48,52 +49,56 @@ class LayerNormLowering : public OpConversionPattern<TorchOp> {
         inputType != resultType ||
         llvm::any_of(inputType.getShape(),
                      [](int64_t size) { return size <= 0; }))
-      return op.emitOpError(
-          "requires matching, positive static input and output tensors");
+      return rewriter.notifyMatchFailure(
+          op, "requires matching, positive static input and output tensors");
 
     Type elementType = inputType.getElementType();
     if (!elementType.isF16() && !elementType.isF32())
-      return op.emitOpError("requires FP16 or FP32 tensors");
+      return rewriter.notifyMatchFailure(op, "requires FP16 or FP32 tensors");
 
     auto shape = op.getNormalizedShape()
                      .template getDefiningOp<Torch::PrimListConstructOp>();
     if (!shape || shape.getElements().empty() ||
         static_cast<int64_t>(shape.getElements().size()) > inputType.getRank())
-      return op.emitOpError("requires a nonempty constant normalized shape");
+      return rewriter.notifyMatchFailure(
+          op, "requires a nonempty constant normalized shape");
 
     ArrayRef<int64_t> trailingShape =
         inputType.getShape().take_back(shape.getElements().size());
     for (auto [dim, extent] : llvm::zip(shape.getElements(), trailingShape)) {
       auto constant = dim.template getDefiningOp<Torch::ConstantIntOp>();
       if (!constant || constant.getValue() != extent)
-        return op.emitOpError(
-            "requires normalization over the trailing input shape");
+        return rewriter.notifyMatchFailure(
+            op, "requires normalization over the trailing input shape");
     }
 
     if (adaptor.getWeight().size() != 1)
-      return op.emitOpError("requires a layer norm weight");
+      return rewriter.notifyMatchFailure(op, "requires a layer norm weight");
     Value weight = adaptor.getWeight().front();
     auto affineType = RankedTensorType::get(trailingShape, elementType);
     Value bias =
         adaptor.getBias().empty() ? Value{} : adaptor.getBias().front();
     if (weight.getType() != affineType ||
         (bias && bias.getType() != affineType))
-      return op.emitOpError("requires weight and bias matching the normalized "
-                            "shape and input dtype");
+      return rewriter.notifyMatchFailure(
+          op, "requires weight and bias matching the normalized "
+              "shape and input dtype");
 
     auto eps = op.getEps().template getDefiningOp<Torch::ConstantFloatOp>();
     if (!eps)
-      return op.emitOpError("requires constant epsilon");
-    const float epsilon = eps.getValueAttr().getValue().convertToFloat();
+      return rewriter.notifyMatchFailure(op, "requires constant epsilon");
+    const float epsilon =
+        static_cast<float>(eps.getValueAttr().getValueAsDouble());
     if (!std::isfinite(epsilon) || epsilon < 0)
-      return op.emitOpError("requires a finite, nonnegative FP32 epsilon");
+      return rewriter.notifyMatchFailure(
+          op, "requires a finite, nonnegative FP32 epsilon");
 
     Value init = tensor::EmptyOp::create(rewriter, op.getLoc(),
                                          resultType.getShape(), elementType);
     int64_t axis = inputType.getRank() - trailingShape.size();
     auto norm = hip::LayerNormOp::create(
-        rewriter, op.getLoc(), TypeRange{resultType}, function.getArgument(0),
-        input, weight, bias, ValueRange{init}, rewriter.getI64IntegerAttr(axis),
+        rewriter, op.getLoc(), TypeRange{resultType}, *ctxOrFailure, input,
+        weight, bias, ValueRange{init}, rewriter.getI64IntegerAttr(axis),
         rewriter.getF32FloatAttr(epsilon), rewriter.getI64IntegerAttr(1));
     if constexpr (isNative)
       rewriter.replaceOpWithMultiple(op, {norm->getResults(), {}, {}});
@@ -143,19 +148,18 @@ class BatchNormLowering
     auto eps = op.getEps().getDefiningOp<Torch::ConstantFloatOp>();
     if (!eps)
       return rewriter.notifyMatchFailure(op, "requires constant epsilon");
-    float epsilon = eps.getValueAttr().getValue().convertToFloat();
+    float epsilon = static_cast<float>(eps.getValueAttr().getValueAsDouble());
     if (!std::isfinite(epsilon) || epsilon < 0)
       return rewriter.notifyMatchFailure(op,
                                          "requires finite nonnegative epsilon");
-    auto function = op->getParentOfType<func::FuncOp>();
-    if (!function || function.getNumArguments() == 0 ||
-        !isa<hip::ContextType>(function.getArgument(0).getType()))
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
     Value init = tensor::EmptyOp::create(rewriter, op.getLoc(), type.getShape(),
                                          type.getElementType());
     auto norm = hip::BatchNormOp::create(
-        rewriter, op.getLoc(), function.getArgument(0), input, weight, bias,
-        mean, variance, init, rewriter.getF32FloatAttr(epsilon));
+        rewriter, op.getLoc(), *ctxOrFailure, input, weight, bias, mean,
+        variance, init, rewriter.getF32FloatAttr(epsilon));
     rewriter.replaceOpWithMultiple(op, {norm->getResults(), {}, {}});
     return success();
   }
@@ -198,18 +202,17 @@ class RmsNormLowering : public OpConversionPattern<Torch::AtenRmsNormOp> {
     if (!eps)
       return rewriter.notifyMatchFailure(op,
                                          "requires explicit constant epsilon");
-    float epsilon = eps.getValueAttr().getValue().convertToFloat();
+    float epsilon = static_cast<float>(eps.getValueAttr().getValueAsDouble());
     if (!std::isfinite(epsilon) || epsilon < 0)
       return rewriter.notifyMatchFailure(op,
                                          "requires finite nonnegative epsilon");
-    auto function = op->getParentOfType<func::FuncOp>();
-    if (!function || function.getNumArguments() == 0 ||
-        !isa<hip::ContextType>(function.getArgument(0).getType()))
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
     Value init = tensor::EmptyOp::create(rewriter, op.getLoc(), type.getShape(),
                                          type.getElementType());
     auto norm = hip::RmsNormOp::create(
-        rewriter, op.getLoc(), function.getArgument(0), input, weight, init,
+        rewriter, op.getLoc(), *ctxOrFailure, input, weight, init,
         rewriter.getI64IntegerAttr(type.getRank() - tail.size()),
         rewriter.getF32FloatAttr(epsilon), rewriter.getI64IntegerAttr(1));
     rewriter.replaceOp(op, norm->getResult(0));
@@ -247,19 +250,18 @@ class GroupNormLowering : public OpConversionPattern<Torch::AtenGroupNormOp> {
         type.getDimSize(1) % groups.getValue() || !eps)
       return rewriter.notifyMatchFailure(
           op, "requires valid groups and constant epsilon");
-    float epsilon = eps.getValueAttr().getValue().convertToFloat();
+    float epsilon = static_cast<float>(eps.getValueAttr().getValueAsDouble());
     if (!std::isfinite(epsilon) || epsilon < 0)
       return rewriter.notifyMatchFailure(op,
                                          "requires finite nonnegative epsilon");
-    auto function = op->getParentOfType<func::FuncOp>();
-    if (!function || function.getNumArguments() == 0 ||
-        !isa<hip::ContextType>(function.getArgument(0).getType()))
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
     Value init = tensor::EmptyOp::create(rewriter, op.getLoc(), type.getShape(),
                                          type.getElementType());
     auto result = hip::GroupNormOp::create(
-        rewriter, op.getLoc(), function.getArgument(0), input, weight, bias,
-        Value{}, init, rewriter.getI64IntegerAttr(groups.getValue()),
+        rewriter, op.getLoc(), *ctxOrFailure, input, weight, bias, Value{},
+        init, rewriter.getI64IntegerAttr(groups.getValue()),
         rewriter.getI64IntegerAttr(0), rewriter.getI64IntegerAttr(0),
         rewriter.getF32FloatAttr(epsilon), rewriter.getF32FloatAttr(0.01f));
     rewriter.replaceOp(op, result.getResultTensors());

@@ -3,8 +3,10 @@
  * Licensed under the MIT License.
  */
 
-#include "Patterns.h"
+#include "Conversion/TorchToHip/Patterns.h"
 
+#include "Conversion/TorchToHip/CastCodes.h"
+#include "hip/Conversion/HipConversionUtils.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -16,6 +18,7 @@
 
 #include <cmath>
 #include <limits>
+#include <optional>
 
 using namespace mlir;
 namespace Torch = mlir::torch::Torch;
@@ -40,13 +43,24 @@ class ScaledDotProductAttentionLowering
     bool enableGqa;
     if (!dropout || !dropout.getValueAttr().getValue().isZero() ||
         !matchPattern(op.getIsCausal(), Torch::m_TorchConstantBool(&causal)) ||
-        causal ||
         !matchPattern(op.getEnableGqa(),
                       Torch::m_TorchConstantBool(&enableGqa)) ||
-        enableGqa || !adaptor.getScale().empty())
+        enableGqa)
       return rewriter.notifyMatchFailure(
-          op, "requires zero dropout, default scaling and matching noncausal "
-              "heads");
+          op, "requires zero dropout and matching heads");
+
+    // A missing scale means 1/sqrt(head_dim); anything but a literal is
+    // rejected because the factor is folded into a constant.
+    std::optional<double> explicitScale;
+    if (!isa<Torch::NoneType>(op.getScale().getType())) {
+      auto scaleConstant =
+          op.getScale().getDefiningOp<Torch::ConstantFloatOp>();
+      if (!scaleConstant ||
+          !std::isfinite(scaleConstant.getValueAttr().getValueAsDouble()))
+        return rewriter.notifyMatchFailure(op,
+                                           "requires a constant finite scale");
+      explicitScale = scaleConstant.getValueAttr().getValueAsDouble();
+    }
 
     if (adaptor.getQuery().size() != 1 || adaptor.getKey().size() != 1 ||
         adaptor.getValue().size() != 1 || adaptor.getAttnMask().size() > 1)
@@ -75,7 +89,7 @@ class ScaledDotProductAttentionLowering
     auto valueShape = valueType.getShape();
     SmallVector<int64_t> resultShape{queryShape[0], queryShape[1],
                                      queryShape[2], valueShape[3]};
-    if ((!element.isF16() && !element.isF32()) ||
+    if ((!element.isF16() && !element.isF32() && !element.isBF16()) ||
         keyType.getElementType() != element ||
         valueType.getElementType() != element ||
         resultType.getElementType() != element ||
@@ -83,14 +97,23 @@ class ScaledDotProductAttentionLowering
         keyShape.take_front(3) != valueShape.take_front(3) ||
         queryShape[3] != keyShape[3] ||
         resultType.getShape() != ArrayRef<int64_t>(resultShape))
-      return rewriter.notifyMatchFailure(
-          op, "requires matching FP16 or FP32 Q/K/V topology and output shape");
+      return rewriter.notifyMatchFailure(op,
+                                         "requires matching FP16, BF16 or FP32 "
+                                         "Q/K/V topology and output shape");
 
     SmallVector<int64_t> scoreShape{queryShape[0], queryShape[1], queryShape[2],
                                     keyShape[2]};
     Value mask;
     RankedTensorType maskType;
-    if (!adaptor.getAttnMask().empty()) {
+    if (causal && !adaptor.getAttnMask().empty())
+      return rewriter.notifyMatchFailure(
+          op, "is_causal and an explicit mask are mutually exclusive");
+    if (causal) {
+      // PyTorch aligns the causal mask to the top-left corner, so query row i
+      // sees keys 0..i even when the query and key lengths differ.
+      maskType = RankedTensorType::get({scoreShape[2], scoreShape[3]},
+                                       rewriter.getI1Type());
+    } else if (!adaptor.getAttnMask().empty()) {
       mask = adaptor.getAttnMask().front();
       maskType = dyn_cast<RankedTensorType>(mask.getType());
       SmallVector<int64_t> broadcastShape;
@@ -107,13 +130,23 @@ class ScaledDotProductAttentionLowering
                 "scores");
     }
 
-    auto function = op->getParentOfType<func::FuncOp>();
-    if (!function || function.getNumArguments() == 0 ||
-        !isa<hip::ContextType>(function.getArgument(0).getType()))
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
 
     Location loc = op.getLoc();
-    Value context = function.getArgument(0);
+    Value context = *ctxOrFailure;
+    if (causal) {
+      SmallVector<bool> lowerTriangle;
+      for (int64_t row : llvm::seq<int64_t>(0, scoreShape[2]))
+        for (int64_t column : llvm::seq<int64_t>(0, scoreShape[3]))
+          lowerTriangle.push_back(column <= row);
+      mask =
+          hip::ConstantOp::create(
+              rewriter, loc, maskType,
+              DenseElementsAttr::get(maskType, ArrayRef<bool>(lowerTriangle)))
+              ->getResult(0);
+    }
     auto f32 = rewriter.getF32Type();
     auto i1 = rewriter.getI1Type();
     auto empty = [&](ArrayRef<int64_t> shape, Type type) -> Value {
@@ -154,7 +187,8 @@ class ScaledDotProductAttentionLowering
     // Compute logits, softmax and the value product in FP32 for both input
     // types.
     Value scores = matmul(asFloat(query), asFloat(key), scoreShape, true);
-    Value scale = scalar(1.0 / std::sqrt(static_cast<double>(queryShape[3])));
+    Value scale = scalar(explicitScale.value_or(
+        1.0 / std::sqrt(static_cast<double>(queryShape[3]))));
     scores = hip::MulOp::create(rewriter, loc, context, scores, scale,
                                 empty(scoreShape, f32))
                  ->getResult(0);
@@ -200,12 +234,12 @@ class ScaledDotProductAttentionLowering
     probabilities = select(allMasked, zero, probabilities, scoreShape);
 
     Value result = matmul(probabilities, asFloat(value), resultShape, false);
-    if (element.isF16()) {
-      constexpr int64_t float16Code = 10;
-      result = hip::CastOp::create(rewriter, loc, context, result,
-                                   empty(resultShape, element),
-                                   rewriter.getI64IntegerAttr(float16Code))
-                   ->getResult(0);
+    if (!element.isF32()) {
+      result =
+          hip::CastOp::create(
+              rewriter, loc, context, result, empty(resultShape, element),
+              rewriter.getI64IntegerAttr(*hip::pytorch::getCastCode(element)))
+              ->getResult(0);
     }
     rewriter.replaceOp(op, result);
     return success();

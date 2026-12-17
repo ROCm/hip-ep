@@ -3,8 +3,9 @@
  * Licensed under the MIT License.
  */
 
-#include "Patterns.h"
+#include "Conversion/TorchToHip/Patterns.h"
 
+#include "hip/Conversion/HipConversionUtils.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -91,17 +92,16 @@ class BilinearLowering : public OpConversionPattern<TorchOp> {
       return rewriter.notifyMatchFailure(
           op, "requires constant size and alignment");
 
-    auto function = op->template getParentOfType<func::FuncOp>();
-    if (!function || function.getNumArguments() == 0 ||
-        !isa<hip::ContextType>(function.getArgument(0).getType()))
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
 
     Location loc = op.getLoc();
     auto init =
         tensor::EmptyOp::create(rewriter, loc, result.getShape(), element);
     auto resize = hip::ResizeOp::create(
-        rewriter, loc, TypeRange{result}, function.getArgument(0), input,
-        ValueRange{}, init, rewriter.getI64IntegerAttr(1),
+        rewriter, loc, TypeRange{result}, *ctxOrFailure, input, ValueRange{},
+        init, rewriter.getI64IntegerAttr(1),
         rewriter.getI64IntegerAttr(alignCorners ? 2 : 0),
         rewriter.getI64IntegerAttr(0), ArrayAttr{});
     rewriter.replaceOp(op, resize.getResultTensors());
@@ -122,16 +122,15 @@ LogicalResult lowerLinear1d(Operation *op, Value input, Value outputSize,
       size != result.getShape().drop_front(2))
     return rewriter.notifyMatchFailure(
         op, "requires matching static NCW tensors and an explicit size");
-  auto function = op->getParentOfType<func::FuncOp>();
-  if (!function || function.getNumArguments() == 0 ||
-      !isa<hip::ContextType>(function.getArgument(0).getType()))
+  FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+  if (failed(ctxOrFailure))
     return failure();
   Location loc = op->getLoc();
   auto init = tensor::EmptyOp::create(rewriter, loc, result.getShape(),
                                       result.getElementType());
   auto resize = hip::ResizeOp::create(
-      rewriter, loc, TypeRange{result}, function.getArgument(0), input,
-      ValueRange{}, init, rewriter.getI64IntegerAttr(1),
+      rewriter, loc, TypeRange{result}, *ctxOrFailure, input, ValueRange{},
+      init, rewriter.getI64IntegerAttr(1),
       rewriter.getI64IntegerAttr(align ? 2 : 0), rewriter.getI64IntegerAttr(0),
       ArrayAttr{});
   rewriter.replaceOp(op, resize.getResultTensors());
@@ -176,18 +175,16 @@ class NearestScaleTwoLowering
       return rewriter.notifyMatchFailure(
           op, "requires matching static NCHW tensors and doubled spatial "
               "dimensions");
-    auto function = op->getParentOfType<func::FuncOp>();
-    if (!function || function.getNumArguments() == 0 ||
-        !isa<hip::ContextType>(function.getArgument(0).getType()))
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
       return failure();
     Location loc = op.getLoc();
     Value init = tensor::EmptyOp::create(rewriter, loc, result.getShape(),
                                          result.getElementType());
     auto resize = hip::ResizeOp::create(
-        rewriter, loc, TypeRange{result}, function.getArgument(0), input,
-        ValueRange{}, init, rewriter.getI64IntegerAttr(0),
-        rewriter.getI64IntegerAttr(1), rewriter.getI64IntegerAttr(2),
-        ArrayAttr{});
+        rewriter, loc, TypeRange{result}, *ctxOrFailure, input, ValueRange{},
+        init, rewriter.getI64IntegerAttr(0), rewriter.getI64IntegerAttr(1),
+        rewriter.getI64IntegerAttr(2), ArrayAttr{});
     rewriter.replaceOp(op, resize.getResultTensors());
     return success();
   }
@@ -293,15 +290,14 @@ class LiteralGridSampler
       return rewriter.notifyMatchFailure(
           op, "requires finite literal grid coordinates in [-1, 1]");
 
-    auto function = op->getParentOfType<func::FuncOp>();
-    if (!function || function.getNumArguments() == 0 ||
-        !isa<hip::ContextType>(function.getArgument(0).getType()))
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
       return failure();
     Location loc = op.getLoc();
     Value init = tensor::EmptyOp::create(rewriter, loc, result.getShape(),
                                          rewriter.getF32Type());
     auto sampled = hip::GridSampleOp::create(
-        rewriter, loc, function.getArgument(0), input, grid, init,
+        rewriter, loc, *ctxOrFailure, input, grid, init,
         rewriter.getI64IntegerAttr(0), rewriter.getI64IntegerAttr(0),
         rewriter.getI64IntegerAttr(align));
     rewriter.replaceOp(op, sampled->getResults());

@@ -3,8 +3,9 @@
  * Licensed under the MIT License.
  */
 
-#include "Patterns.h"
+#include "Conversion/TorchToHip/Patterns.h"
 
+#include "hip/Conversion/HipConversionUtils.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -79,12 +80,11 @@ class AdaptiveMaxPoolLowering
           op, "requires static FP16 equal-sized pooling bins");
     SmallVector<int64_t> kernel{type.getDimSize(2) / sizes[0],
                                 type.getDimSize(3) / sizes[1]};
-    auto function = op->getParentOfType<func::FuncOp>();
-    if (!function || function.getNumArguments() == 0 ||
-        !isa<hip::ContextType>(function.getArgument(0).getType()))
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
     Location loc = op.getLoc();
-    Value context = function.getArgument(0);
+    Value context = *ctxOrFailure;
     SmallVector<NamedAttribute> attrs{
         rewriter.getNamedAttr("pool_mode", rewriter.getI64IntegerAttr(1)),
         rewriter.getNamedAttr("kernel_shape", rewriter.getI64ArrayAttr(kernel)),
@@ -153,11 +153,12 @@ class PoolLowering : public OpConversionPattern<TorchOp> {
         resultType.getElementType() != inputType.getElementType() ||
         inputType.getShape().take_front(2) !=
             resultType.getShape().take_front(2))
-      return op.emitOpError(
-          "requires static pooling with matching N/C and dtype");
+      return rewriter.notifyMatchFailure(
+          op, "requires static pooling with matching N/C and dtype");
     Type element = inputType.getElementType();
     if (!element.isF16() && (Max || !element.isF32()))
-      return op.emitOpError("unsupported pooling element type");
+      return rewriter.notifyMatchFailure(op,
+                                         "unsupported pooling element type");
 
     SmallVector<int64_t> kernel, strides, padding, dilation;
     bool ceilMode;
@@ -167,17 +168,21 @@ class PoolLowering : public OpConversionPattern<TorchOp> {
                     /*allowEmpty=*/true) ||
         !readWindow(op.getPadding(), padding, Dimensions, 0) ||
         !matchPattern(op.getCeilMode(), Torch::m_TorchConstantBool(&ceilMode)))
-      return op.emitOpError("requires constant pooling geometry");
+      return rewriter.notifyMatchFailure(op,
+                                         "requires constant pooling geometry");
     if constexpr (Max) {
       if (!readWindow(op.getDilation(), dilation, Dimensions, 1))
-        return op.emitOpError("requires constant pooling dilation");
+        return rewriter.notifyMatchFailure(
+            op, "requires constant pooling dilation");
     } else {
       if constexpr (std::is_same_v<TorchOp, Torch::AtenAvgPool2dOp>)
         if (!isa<Torch::NoneType>(op.getDivisorOverride().getType()))
-          return op.emitOpError("divisor_override is unsupported");
+          return rewriter.notifyMatchFailure(op,
+                                             "divisor_override is unsupported");
       if (!matchPattern(op.getCountIncludePad(),
                         Torch::m_TorchConstantBool(&countIncludePad)))
-        return op.emitOpError("requires constant count_include_pad");
+        return rewriter.notifyMatchFailure(
+            op, "requires constant count_include_pad");
       dilation.assign(Dimensions, 1);
     }
     if (strides.empty())
@@ -200,18 +205,17 @@ class PoolLowering : public OpConversionPattern<TorchOp> {
       if (countIncludePad && ceilMode &&
           (expected - 1) * strides[axis] + effective >
               extent + 2 * padding[axis])
-        return op.emitOpError(
-            "ceil-mode average pooling crosses the explicit padding");
+        return rewriter.notifyMatchFailure(
+            op, "ceil-mode average pooling crosses the explicit padding");
       if (resultType.getDimSize(axis + 2) != expected)
         return op.emitOpError("output shape disagrees with pooling geometry");
     }
 
-    auto function = op->template getParentOfType<func::FuncOp>();
-    if (!function || function.getNumArguments() == 0 ||
-        !isa<hip::ContextType>(function.getArgument(0).getType()))
-      return op.emitOpError("requires a leading HIP context argument");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
 
-    Value context = function.getArgument(0);
+    Value context = *ctxOrFailure;
     Location loc = op.getLoc();
     SmallVector<int64_t> symmetricPads(padding);
     symmetricPads.append(padding.begin(), padding.end());
