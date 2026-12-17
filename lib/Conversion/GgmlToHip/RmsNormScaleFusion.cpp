@@ -187,15 +187,198 @@ struct RmsNormToHip final : OpRewritePattern<ggml::RmsNormOp> {
   }
 };
 
+/// hip.layer_norm(input, scale[, bias]) over GGML dimension zero (the last
+/// tensor axis): GGML NORM's mean and variance, then the scale and bias a
+/// model applies as MUL and ADD. `scale` and `bias` are [H] f32.
+static Value createLayerNorm(PatternRewriter &rewriter, Operation *op,
+                             Value context, ggml::NormOp norm, Value scale,
+                             Value bias, RankedTensorType resultType) {
+  Value init = createGgmlEmptyTensor(rewriter, op->getLoc(), resultType,
+                                     norm.getInput());
+  if (!init)
+    return Value();
+  SmallVector<Value> operands{context, norm.getInput(), scale};
+  if (bias)
+    operands.push_back(bias);
+  operands.push_back(init);
+  // hip.layer_norm's segments: ctx, input, scale, the optional bias, outputs.
+  OperationState state(op->getLoc(), hip::LayerNormOp::getOperationName());
+  state.addOperands(operands);
+  state.addTypes(resultType);
+  state.addAttribute("axis", rewriter.getI64IntegerAttr(-1));
+  state.addAttribute("epsilon", norm.getEpsilonAttr());
+  state.addAttribute("stash_type", rewriter.getI64IntegerAttr(1));
+  state.addAttribute("operand_segment_sizes",
+                     rewriter.getDenseI32ArrayAttr({1, 1, 1, bias ? 1 : 0, 1}));
+  Operation *layerNorm = rewriter.create(state);
+  copyGgmlResultProvenanceAttrs(op, layerNorm);
+  return layerNorm->getResult(0);
+}
+
+/// The row width of a NORM the rewrites below can fold: rank-4 f32 input and
+/// result of one shape, a static row, and shape-preserving provenance.
+static std::optional<int64_t> foldableNormWidth(ggml::NormOp norm,
+                                                Value result) {
+  auto type = dyn_cast<RankedTensorType>(norm.getResult().getType());
+  if (!type || type.getRank() != 4 || !type.getElementType().isF32() ||
+      norm.getInput().getType() != type || result.getType() != type)
+    return std::nullopt;
+  const int64_t width = type.getDimSize(3);
+  if (ShapedType::isDynamic(width) || width <= 0 ||
+      !haveEquivalentShape(norm.getInput(), norm.getResult()) ||
+      !haveEquivalentShape(norm.getResult(), result))
+    return std::nullopt;
+  return width;
+}
+
+/// A [1, 1, 1, H] f32 operand of GGML's broadcast, read as hip.layer_norm's
+/// [H] scale or bias; null when it is not one.
+static Value perFeatureVector(PatternRewriter &rewriter, Location loc,
+                              Value operand, int64_t width) {
+  if (!isExactRmsGamma(operand, /*groups=*/1, width) ||
+      cast<RankedTensorType>(operand.getType()).getDimSize(2) != 1)
+    return Value();
+  return tensor::CollapseShapeOp::create(
+      rewriter, loc, RankedTensorType::get({width}, rewriter.getF32Type()),
+      operand, SmallVector<ReassociationIndices>{{0, 1, 2, 3}});
+}
+
+/// The NORM a MUL scales, and the scale: one operand is an exclusively used
+/// NORM, the other a per-feature vector.
+static std::optional<std::pair<ggml::NormOp, Value>>
+scaledNorm(ggml::MulOp mul) {
+  auto lhs = mul.getLhs().getDefiningOp<ggml::NormOp>();
+  auto rhs = mul.getRhs().getDefiningOp<ggml::NormOp>();
+  if (static_cast<bool>(lhs) == static_cast<bool>(rhs))
+    return std::nullopt;
+  ggml::NormOp norm = lhs ? lhs : rhs;
+  if (!norm->hasOneUse())
+    return std::nullopt;
+  return std::make_pair(norm, lhs ? mul.getRhs() : mul.getLhs());
+}
+
+/// Fold GGML's affine layer norm,
+///
+///   add(mul(norm(x), scale), bias)
+///
+/// into hip.layer_norm(x, scale, bias). The scale and bias must be exact
+/// [1, 1, 1, H] f32 vectors, so that GGML's broadcast is the per-feature
+/// affine part; the NORM and the MUL must have no other readers.
+struct FuseNormScaleBias final : OpRewritePattern<ggml::AddOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ggml::AddOp op,
+                                PatternRewriter &rewriter) const override {
+    auto lhsMul = op.getLhs().getDefiningOp<ggml::MulOp>();
+    auto rhsMul = op.getRhs().getDefiningOp<ggml::MulOp>();
+    std::optional<std::pair<ggml::NormOp, Value>> lhs =
+        lhsMul ? scaledNorm(lhsMul) : std::nullopt;
+    std::optional<std::pair<ggml::NormOp, Value>> rhs =
+        rhsMul ? scaledNorm(rhsMul) : std::nullopt;
+    if (static_cast<bool>(lhs) == static_cast<bool>(rhs))
+      return rewriter.notifyMatchFailure(
+          op, "requires exactly one scaled NORM operand");
+    ggml::MulOp mul = lhs ? lhsMul : rhsMul;
+    auto [norm, scale] = lhs ? *lhs : *rhs;
+    Value bias = lhs ? op.getRhs() : op.getLhs();
+    if (!mul->hasOneUse())
+      return rewriter.notifyMatchFailure(op, "requires an exclusive MUL");
+    std::optional<int64_t> width = foldableNormWidth(norm, op.getResult());
+    if (!width || !haveEquivalentShape(mul.getResult(), op.getResult()))
+      return rewriter.notifyMatchFailure(
+          op, "requires a shape-preserving rank-4 f32 NORM");
+    const Location loc = op.getLoc();
+    if (!isExactRmsGamma(scale, 1, *width) || !isExactRmsGamma(bias, 1, *width))
+      return rewriter.notifyMatchFailure(
+          op, "requires [1,1,1,H] f32 scale and bias");
+    FailureOr<Value> context = getHipContext(op, rewriter);
+    if (failed(context))
+      return failure();
+    Value scaleVector = perFeatureVector(rewriter, loc, scale, *width);
+    Value biasVector = perFeatureVector(rewriter, loc, bias, *width);
+    Value fused =
+        createLayerNorm(rewriter, op, *context, norm, scaleVector, biasVector,
+                        cast<RankedTensorType>(op.getResult().getType()));
+    if (!fused)
+      return failure();
+    rewriter.replaceOp(op, fused);
+    rewriter.eraseOp(mul);
+    rewriter.eraseOp(norm);
+    return success();
+  }
+};
+
+/// Fold mul(norm(x), scale) into hip.layer_norm(x, scale), unless an ADD of a
+/// bias reads it (FuseNormScaleBias folds that one whole).
+struct FuseNormScale final : OpRewritePattern<ggml::MulOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ggml::MulOp op,
+                                PatternRewriter &rewriter) const override {
+    std::optional<std::pair<ggml::NormOp, Value>> scaled = scaledNorm(op);
+    if (!scaled)
+      return rewriter.notifyMatchFailure(
+          op, "requires one exclusively used NORM operand");
+    auto [norm, scale] = *scaled;
+    if (op->hasOneUse() && isa<ggml::AddOp>(*op->getUsers().begin()))
+      return rewriter.notifyMatchFailure(
+          op, "an ADD of a bias reads it: the whole affine norm folds there");
+    std::optional<int64_t> width = foldableNormWidth(norm, op.getResult());
+    if (!width || !isExactRmsGamma(scale, 1, *width))
+      return rewriter.notifyMatchFailure(
+          op, "requires a shape-preserving rank-4 f32 NORM and [1,1,1,H] "
+              "f32 scale");
+    FailureOr<Value> context = getHipContext(op, rewriter);
+    if (failed(context))
+      return failure();
+    Value scaleVector = perFeatureVector(rewriter, op.getLoc(), scale, *width);
+    Value fused =
+        createLayerNorm(rewriter, op, *context, norm, scaleVector, Value(),
+                        cast<RankedTensorType>(op.getResult().getType()));
+    if (!fused)
+      return failure();
+    rewriter.replaceOp(op, fused);
+    rewriter.eraseOp(norm);
+    return success();
+  }
+};
+
+/// A NORM nothing scales: hip.layer_norm with a scale of ones.
+struct NormToHip final : OpRewritePattern<ggml::NormOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ggml::NormOp op,
+                                PatternRewriter &rewriter) const override {
+    std::optional<int64_t> width = foldableNormWidth(op, op.getResult());
+    if (!width)
+      return op.emitOpError("HIP lowering requires a shape-preserving rank-4 "
+                            "f32 NORM with a static row");
+    FailureOr<Value> context = getHipContext(op, rewriter);
+    if (failed(context))
+      return failure();
+    auto scaleType = RankedTensorType::get({*width}, rewriter.getF32Type());
+    Value ones = hip::ConstantOp::create(
+        rewriter, op.getLoc(), scaleType,
+        DenseElementsAttr::get(scaleType, rewriter.getF32FloatAttr(1.0f)));
+    Value lowered =
+        createLayerNorm(rewriter, op, *context, op, ones, Value(),
+                        cast<RankedTensorType>(op.getResult().getType()));
+    if (!lowered)
+      return failure();
+    rewriter.replaceOp(op, lowered);
+    return success();
+  }
+};
+
 } // namespace
 
 void populateGgmlRmsNormScaleFusionPatterns(RewritePatternSet &patterns) {
-  patterns.add<FuseRmsNormScale, FuseRmsNormConstantScale>(
-      patterns.getContext());
+  patterns.add<FuseRmsNormScale, FuseRmsNormConstantScale, FuseNormScaleBias,
+               FuseNormScale>(patterns.getContext());
 }
 
 void populateGgmlRmsNormConversionPatterns(RewritePatternSet &patterns) {
-  patterns.add<RmsNormToHip>(patterns.getContext());
+  patterns.add<RmsNormToHip, NormToHip>(patterns.getContext());
 }
 
 } // namespace hip

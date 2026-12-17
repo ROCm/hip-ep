@@ -99,6 +99,17 @@ selector embeddings, a batched product). Whatever it does not
 compile, ggml-hip runs (`HIPEP_BACKEND_OPS` narrows what it compiles, as a
 model it takes in part).
 
+With `HIPEP_BACKEND_VISION=1` (opt-in: the encoder is faster than on ggml-hip
+only together with its attention, its F16 projections in F16 and its
+unread result exported), a ViT-style vision encoder (llama.cpp's mtmd) adds `NORM` (F32: a layer norm,
+with the MUL and ADD of its affine part as one `hip.layer_norm`), `IM2COL`
+(2-D, strides equal to the kernel, no padding or dilation, F32 or F16 input:
+a patch embedding, of GGML's static window grid), `MUL_MAT` of F16
+activations (the unfold's columns) by one dense matrix, widened, the vision
+`ROPE` (its pairs over the whole row, two sections, no YaRN) and `UPSCALE`
+(F32, bilinear with aligned corners: a position table resized to the grid,
+`hip.resize`).
+
 ## The library
 
 | call | |
@@ -120,6 +131,11 @@ whether the split computes it, whether it is read after the split
 (`HIPEP_BACKEND_ABI_VERSION` 6). The library rebuilds the description as ggml tensors of its own
 (`lib/HipepBackend/Graph.cpp`, metadata only). A description is the
 caller's, valid during the call: a compile in the background works on a copy.
+A node nothing in the split reads (or the node an unread view of it views)
+counts as read after the split even when the caller does not mark it: ggml
+builds a graph of what its results need, so such a node is a result the
+caller reads (mtmd reads an encoder's last node without marking it an
+output). Writes into memory outside the split stay the caller's to mark.
 
 The split's tensors are numbered sources first - for each node in order, the
 tensors it reads not described yet (a view of a tensor outside the split with
@@ -312,5 +328,6 @@ with every split run by compiled code.
 | `GGML_HIP_HIPEP=0` | ggml-hip runs every split alone |
 | `HIPEP_BACKEND_WAIT=1` | compiles on the calling thread (ggml-hip) |
 | `HIPEP_BACKEND_OPS=MUL_MAT,ADD` | only these operations (bisecting) |
+| `HIPEP_BACKEND_VISION=1` | also a vision encoder's operations (`NORM`, `IM2COL`, `UPSCALE`, vision `ROPE`, `MUL_MAT` of F16 activations) |
 | `HIPEP_BACKEND_PROFILE=1` | where the time went (ggml-hip) |
 | `HIPEP_BACKEND_COMPILE=0` | code from the cache only |

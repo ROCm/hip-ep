@@ -96,6 +96,39 @@ Graph::Graph(const hipep_backend_split_desc &desc) {
     if (t.role == HIPEP_BACKEND_ROLE_KV_CACHE)
       tensors.caches.insert(&x);
   }
+  // A node that nothing in the split reads is a result its caller reads,
+  // whether or not the caller marked it: ggml builds a graph of what its
+  // results need, so such a node is one of them. (An encoder's caller may
+  // read its last node without marking it an output; unexported, the code
+  // would compute nothing of it.) A view's result is the node it views; a
+  // write into outside memory (a cache's rows) is the caller's to mark.
+  {
+    std::set<const hip::ggml::Tensor *> read;
+    for (const hip::ggml::Tensor *node : split.nodes)
+      for (const hip::ggml::Tensor *source : node->src)
+        // An operation that is its own operand (a cast's destination) does
+        // not read itself.
+        if (source != nullptr && source != node)
+          read.insert(source);
+    std::map<const hip::ggml::Tensor *, size_t> position;
+    for (size_t i = 0; i < split.nodes.size(); ++i)
+      position.emplace(split.nodes[i], i);
+    auto isView = [](const hip::ggml::Tensor *t) {
+      return t->op == "VIEW" || t->op == "RESHAPE" || t->op == "PERMUTE" ||
+             t->op == "TRANSPOSE";
+    };
+    for (const hip::ggml::Tensor *node : split.nodes) {
+      if (read.count(node) != 0)
+        continue;
+      const hip::ggml::Tensor *viewed = node;
+      while (isView(viewed) && viewed->src[0] != nullptr)
+        viewed = viewed->src[0];
+      auto found = position.find(viewed);
+      if (found != position.end() && !isView(viewed) &&
+          viewed->viewSrc == nullptr)
+        split.exported[found->second] = true;
+    }
+  }
   // Tensors of no elements (a chunk's rows of no logits, and all made of
   // them): one row, the code of one row's. The split is computable only when
   // nothing of elements reads them.

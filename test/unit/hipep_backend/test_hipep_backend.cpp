@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -230,6 +231,37 @@ struct Context {
   Tensor *repeat(const Tensor *a, std::initializer_list<int64_t> ne) {
     Tensor *r = tensor(a->type, ne);
     r->op = "REPEAT";
+    r->src[0] = a;
+    return r;
+  }
+  /// ggml_im2col of `input` by `kernel`, 2-D, strides s0 / s1, no padding or
+  /// dilation, into F16 columns.
+  Tensor *im2col(const Tensor *kernel, const Tensor *input, int32_t s0,
+                 int32_t s1) {
+    Tensor *r =
+        tensor(kF16, {kernel->ne[0] * kernel->ne[1] * kernel->ne[2],
+                      (input->ne[0] - kernel->ne[0]) / s0 + 1,
+                      (input->ne[1] - kernel->ne[1]) / s1 + 1, input->ne[3]});
+    r->opParams[0] = s0, r->opParams[1] = s1, r->opParams[2] = 0,
+    r->opParams[3] = 0, r->opParams[4] = 1, r->opParams[5] = 1,
+    r->opParams[6] = 1;
+    r->op = "IM2COL";
+    r->src[0] = kernel;
+    r->src[1] = input;
+    return r;
+  }
+  /// A one-source operation `op` of `a`, of `a`'s type and shape (ggml_norm).
+  Tensor *function(const char *op, const Tensor *a) {
+    Tensor *r = like(a);
+    r->op = op;
+    r->src[0] = a;
+    return r;
+  }
+  /// ggml_interpolate of `a` to `ne0` x `ne1` in GGML scale mode `mode`.
+  Tensor *upscale(const Tensor *a, int64_t ne0, int64_t ne1, int32_t mode) {
+    Tensor *r = tensor(a->type, {ne0, ne1, a->ne[2], a->ne[3]});
+    r->opParams[0] = mode;
+    r->op = "UPSCALE";
     r->src[0] = a;
     return r;
   }
@@ -708,6 +740,83 @@ void testCastIsItsOwnDestination() {
         "a cast makes its own destination");
 }
 
+/// Whether `graph` exports the node of `t`'s name.
+bool isExported(const hipep_backend::Graph &graph, const Tensor *t) {
+  for (size_t i = 0; i < graph.split.nodes.size(); ++i)
+    if (graph.split.nodes[i]->name == t->name)
+      return graph.split.exported[i];
+  return false;
+}
+
+/// A split's last node that its caller reads without marking it an output
+/// (an encoder's embeddings, read as the graph's last node): nothing in the
+/// split reads it, so it is a result all the same, and a view of it makes
+/// the node it views one. Without that, the code would compute nothing.
+void testUnmarkedResults() {
+  Context c;
+  Tensor *x = c.named(c.tensor(kF32, {8, 3}), "ROCm0#x#0");
+  Tensor *sum = c.named(c.add(x, x), "sum");
+  Tensor *last = c.named(c.add(sum, x), "last");
+  Tensor *viewed = c.named(c.add(x, sum), "viewed");
+  Tensor *view = c.named(c.reshape2d(viewed, 4, 6), "view");
+  SplitDescBuilder split(Context::forward({last, view}), {});
+  for (const Tensor *t : {sum, last, viewed, view})
+    split.tensors[static_cast<size_t>(split.indexOf(t))].exported = false;
+  hipep_backend::Graph graph(split.desc());
+  auto exported = [&](const Tensor *t) { return isExported(graph, t); };
+  check(exported(last), "an unread last node is a result");
+  check(exported(viewed), "the node an unread view views is a result");
+  check(!exported(sum), "a node the split reads stays internal");
+  // And the code computes them: the module keeps every ADD, and both results
+  // leave it.
+  Emitted module;
+  bool emitted = true;
+  try {
+    module = emit(split);
+  } catch (const std::exception &e) {
+    std::printf("    %s\n", e.what());
+    emitted = false;
+  }
+  check(emitted, "a split of unmarked results is emitted");
+  check(module.count("ggml.add ") == 3, "its three additions are computed");
+  check(module.count("ggml.io_kind = \"model\"") == 2,
+        "the unread last node and the viewed node are its results");
+
+  // Through a chain of views (a reshape, then a permute) to the node they
+  // view; a write into memory outside the split (a copy into another tensor)
+  // is not made one; a node its caller marks stays marked.
+  Context d;
+  Tensor *y = d.named(d.tensor(kF32, {8, 3}), "ROCm0#y#0");
+  Tensor *outside = d.named(d.tensor(kF32, {8, 3}), "ROCm0#outside#0");
+  Tensor *chained = d.named(d.add(y, y), "chained");
+  Tensor *permuted =
+      d.named(d.permute(d.reshape3d(chained, 4, 2, 3), 1, 0, 2, 3), "permuted");
+  Tensor *copied = d.named(d.cpy(d.add(y, y), outside), "copied");
+  Tensor *marked = d.named(d.add(y, y), "marked");
+  SplitDescBuilder more(Context::forward({permuted, copied, marked}), {});
+  for (const Tensor *t : {chained, permuted, copied})
+    more.tensors[static_cast<size_t>(more.indexOf(t))].exported = false;
+  hipep_backend::Graph moreGraph(more.desc());
+  auto moreExported = [&](const Tensor *t) { return isExported(moreGraph, t); };
+  check(moreExported(chained), "the node a chain of views views is a result");
+  check(!moreExported(permuted) && !moreExported(copied),
+        "neither the view itself nor a copy into another tensor");
+  check(moreExported(marked), "a marked result stays one");
+
+  // An operation that names itself as an operand (ggml_cast's destination)
+  // is still unread.
+  Context e;
+  Tensor *z = e.named(e.tensor(kF32, {8, 3}), "ROCm0#z#0");
+  Tensor *self = e.named(e.add(z, z), "self");
+  self->src[1] = self;
+  SplitDescBuilder selfSplit(Context::forward({self}), {});
+  selfSplit.tensors[static_cast<size_t>(selfSplit.indexOf(self))].exported =
+      false;
+  hipep_backend::Graph selfGraph(selfSplit.desc());
+  check(isExported(selfGraph, self),
+        "an unread node that is its own operand is a result");
+}
+
 void testDescriptionOrder() {
   const AttentionLayer layer(6, 256);
   SplitDescBuilder split = layer.splitDesc();
@@ -858,6 +967,94 @@ void testSupportedOps() {
   Tensor *circular = c.padRows(b, 1);
   circular->opParams[8] = 1;
   check(!supported(circular), "no circular pad");
+  {
+    // The vision encoder's operations are opt-in (main turns them on).
+#ifdef _WIN32
+    _putenv_s("HIPEP_BACKEND_VISION", "");
+#else
+    unsetenv("HIPEP_BACKEND_VISION");
+#endif
+    Tensor *kernel = c.tensor(kF16, {16, 16, 3, 1152});
+    Tensor *image = c.tensor(kF32, {64, 48, 3, 1});
+    Tensor *rows = c.tensor(kF32, {72, 16, 7});
+    Tensor *vision = c.rope(rows, c.tensor(kI32, {28}), 36, 24, 0, 10000.0f);
+    vision->opParams[11] = 18, vision->opParams[12] = 18;
+    check(!supported(c.function("NORM", b)) &&
+              !supported(c.im2col(kernel, image, 16, 16)) &&
+              !supported(c.upscale(c.tensor(kF32, {48, 48, 1152, 1}), 96, 76,
+                                   1 | (1 << 8))) &&
+              !supported(vision) &&
+              !supported(c.mulMat(c.tensor(kF16, {768, 1152}),
+                                  c.im2col(kernel, image, 16, 16))),
+          "no vision operation by default");
+#ifdef _WIN32
+    _putenv_s("HIPEP_BACKEND_VISION", "1");
+#else
+    setenv("HIPEP_BACKEND_VISION", "1", 1);
+#endif
+  }
+  check(supported(c.function("NORM", b)), "a layer norm (NORM)");
+  check(!supported(c.function("NORM", c.tensor(kF16, {256, 4}))),
+        "no f16 layer norm");
+  {
+    Tensor *kernel = c.tensor(kF16, {16, 16, 3, 1152});
+    Tensor *image = c.tensor(kF32, {64, 48, 3, 1});
+    check(supported(c.im2col(kernel, image, 16, 16)),
+          "an unfold whose windows tile the input (a patch embedding)");
+    check(!supported(c.im2col(kernel, image, 8, 8)),
+          "no unfold of overlapping windows");
+    Tensor *padded = c.im2col(kernel, image, 16, 16);
+    padded->opParams[2] = 1;
+    check(!supported(padded), "no padded unfold");
+    Tensor *remainder =
+        c.im2col(kernel, c.tensor(kF32, {70, 50, 3, 1}), 16, 16);
+    check(supported(remainder),
+          "an unfold that leaves a partial window's rows and columns");
+    Tensor *shortGrid = c.im2col(kernel, image, 16, 16);
+    shortGrid->ne[1] = 3;
+    check(!supported(shortGrid), "no unfold of fewer windows than GGML's");
+    check(!supported(c.im2col(kernel, c.tensor(kF32, {64, 48, 4, 1}), 16, 16)),
+          "no unfold of other channels than the kernel's");
+    check(!supported(c.im2col(kernel, c.tensor(kBF16, {64, 48, 3, 1}), 16, 16)),
+          "no unfold of a bf16 input");
+    check(supported(c.mulMat(c.tensor(kF16, {768, 1152}),
+                             c.im2col(kernel, image, 16, 16))),
+          "a product of an unfold's f16 columns by one dense matrix");
+    check(!supported(c.mulMat(c.tensor(kF16, {768, 1152, 2}),
+                              c.im2col(kernel, image, 16, 16))),
+          "none by a batch of matrices");
+    check(!supported(c.im2col(c.tensor(kF16, {16, 16, 0, 1152}),
+                              c.tensor(kF32, {64, 48, 0, 1}), 16, 16)),
+          "no unfold of no channels");
+  }
+  {
+    // Vision RoPE: 16 heads of 72 over 7 rows, 36 pairs, sections 18 / 18.
+    Tensor *rows = c.tensor(kF32, {72, 16, 7});
+    auto vision = [&](const Tensor *positions) {
+      Tensor *r = c.rope(rows, positions, 36, 24, 0, 10000.0f);
+      r->opParams[11] = 18, r->opParams[12] = 18;
+      return r;
+    };
+    check(supported(vision(c.tensor(kI32, {28}))), "a vision RoPE");
+    check(!supported(vision(c.tensor(kI32, {28, 2}))),
+          "none of a batch of positions");
+    Tensor *offset = vision(c.tensor(kI32, {28}));
+    offset->opParams[15] = 1;
+    check(!supported(offset), "none with offsets");
+    Tensor *half = vision(c.tensor(kI32, {28}));
+    half->opParams[1] = 18;
+    check(!supported(half), "none whose pairs do not span the row");
+  }
+  {
+    Tensor *table = c.tensor(kF32, {48, 48, 1152, 1});
+    check(supported(c.upscale(table, 96, 76, 1 | (1 << 8))),
+          "a bilinear resize with aligned corners");
+    check(!supported(c.upscale(table, 96, 76, 1)),
+          "no bilinear resize with half-pixel corners");
+    check(!supported(c.upscale(table, 96, 76, 0)), "no nearest resize");
+    check(!supported(c.upscale(table, 96, 76, 1 | (1 << 8) | (1 << 9))),
+          "no antialiased resize");
+  }
   check(supported(c.softMax(b)) && supported(c.argsortDescending(b)) &&
             supported(c.sumRows(b)) && supported(c.div(b, c.sumRows(b))),
         "a router's softmax, sort, sum and division");
@@ -918,6 +1115,12 @@ void testTypeTable() {
 } // namespace
 
 int main() {
+  // The vision encoder's operations are opt-in; their cases below need them.
+#ifdef _WIN32
+  _putenv_s("HIPEP_BACKEND_VISION", "1");
+#else
+  setenv("HIPEP_BACKEND_VISION", "1", 1);
+#endif
   std::printf("hipep_backend:\n");
   testAttentionLayerSymbols();
   testEqualExtentsAreSeparateSymbols();
@@ -930,6 +1133,7 @@ int main() {
   testRecurrentStateWrites();
   testRearrangedStateRows();
   testCastIsItsOwnDestination();
+  testUnmarkedResults();
   testPartialRowWrites();
   testDescriptionOrder();
   testDynamicSignature();
