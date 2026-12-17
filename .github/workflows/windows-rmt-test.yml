@@ -229,7 +229,7 @@ jobs:
           foreach ($f in (Get-ChildItem "rmt-results/*.txt" -ErrorAction SilentlyContinue | Sort-Object Name)) {
             $model = $f.BaseName
             $content = Get-Content $f.FullName -Raw
-            $qpsM = [regex]::Match($content, 'Number of inferences per second:\s+([\d.]+)')
+            $qpsM = [regex]::Match($content, 'Number of inferences per second:\s+([\d.]+(?:[eE][+-]?\d+)?)')
             $sessM = [regex]::Match($content, 'Session creation time cost:\s+([\d.]+)\s+s')
             $firstM = [regex]::Match($content, 'First inference time cost:\s+(\d+)\s+ms')
             $cpuM = [regex]::Match($content, 'Avg CPU usage:\s+(\d+)\s+%')
