@@ -136,9 +136,11 @@ a manual-reification family define their member functions in
 
 Frontend-neutral destination construction lives in
 `hip/Conversion/HipConversionUtils.h`: result-shape compatibility, broadcast,
-reduction and matmul destination construction, and HIP context
-lookup. `OnnxToHipUtils` retains only ONNX import semantics and wrappers, so a
-future frontend can target HIP without depending on the ONNX conversion layer.
+reduction and matmul destination construction, HIP context lookup, and the
+`hip.resize` rule for whether constant `scales` must reach the kernel, shared by
+every frontend. `OnnxToHipUtils` retains only ONNX import semantics and
+wrappers, so a future frontend can target HIP without depending on the ONNX
+conversion layer.
 
 Pure descriptor transformations such as Reshape, Squeeze, and Unsqueeze generally lower to standard tensor operations rather than HIP DPS compute operations. Their shape inference and dim folding use MLIR's standard tensor interfaces and external models, not a second HIP-specific contract.
 
