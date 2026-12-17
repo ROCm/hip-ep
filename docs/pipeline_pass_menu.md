@@ -211,6 +211,7 @@ the selected perfConfig string are printed only with `--verbose`.
 | `hip-fold-space-to-depth-into-conv` | func.func | Fold a space-to-depth of block r (strided slices and a concatenation, as in a YOLOv5 Focus layer, or reshape / transpose / reshape) in front of an ungrouped, undilated 2-D `hip.conv` into a convolution of the original tensor with kernel r*k, stride r*s and pads r*p and a rearranged constant filter, when every phase of every channel is read and the moves have no other reader. Proven by applying the moves to element numbers at compile time; static shapes, at most 2^24 elements, readable filter. Runs at the end of the shared head. |
 | `hip-fold-extract-slices` | func.func | Read a static, unit-stride `tensor.extract_slice` of a `tensor.insert_slice` chain from the value it reads: the inserted value when the slice lies inside what one `insert_slice` wrote, the tensor written into when that `insert_slice` did not touch it. The slice is replaced by that value, or by a slice of it, and the producers this leaves without a reader are erased. The usual source is an ONNX `Slice` or `Split` that reads back an operand of a `Concat`; the upstream folder resolves only a read of the last operand. A slice that reads from more than one inserted value stays. Runs right after `hip-fold-layer-norm` in the shared head, before the fusion passes of either flow. |
 | `hip-fold-slice-into-conv` | func.func | A static `tensor.extract_slice` that is the only reader of an ungrouped, undilated 2-D `hip.conv` becomes a convolution of only the sliced outputs: an output-channel slice slices the filter and bias at compile time (readable constants), a batch slice slices the input, and a spatial crop convolves the matching input crop with the step folded into the stride and recomputed pads (taken only when it keeps at most half of the output positions). Runs right after `hip-fold-batchnorm` in the shared head with `fold-steps=false`, where a slice that steps over positions stays a slice (the default flow's library convolutions are not faster at every larger stride); the rocMLIR flow runs it again right after the head with the step folded into the stride. |
+| `hip-fold-norm-epilogue` | func.func | Fold `hip.add(norm, r)`, in either operand order, over a single-use `hip.group_norm` or `hip.instance_norm` into one `hip.group_norm` with residual `r`, and a `hip.max(norm, +0)` or a `hip.leaky_relu` over such a norm into its activation. `hip.max(+0, norm)`, which returns a NaN or -0 norm, and an f64 `hip.leaky_relu` whose slope is not an f32 value stay. `r` must have the norm's type and every dynamic axis must trace to the norm's extent, through destination sizes and constant offsets; an add that broadcasts or is not proven stays. `hip.instance_norm` needs a static C of at least 1. `convert-onnx-to-hip` folds a LeakyRelu and the static-type residuals; this pass adds the dynamic ones and every Relu. Runs after `hip-fold-layer-norm` in the shared head with `relu=false`, before the rocMLIR fusion outlines the add, and again first in the tail with `relu` (default true): as a HIP kernel `hip.max(norm, +0)` gives +0 for a NaN norm, which is the norm's ReLU, but a `hip.max` that the rocMLIR fusion outlines returns the NaN, so the Relu folds only after that fusion. A `hip.leaky_relu` folds in both runs and keeps the f32 slope of its HIP kernel; inside a rocMLIR kernel the slope is rounded to the element type, which in fp16 and bf16 can change the last place. |
 | `hip-externalize-constants` | module | Validate explicit serialization order, append unordered carriers deterministically, plan/serialize, then replace `hip.constant` using the existing inline/full/streaming/hybrid metadata contract. Direct threshold default: 0. |
 | `hip-fold-constant-extracts` | func.func | Resolve constant-index `tensor.extract` of vectors assembled with `tensor.insert_slice` (ONNX shape vectors) to the `from_elements` operand or integer constant element they read. |
 | `hip-infer-shapes` | module | Refine `?` dims on HIP DPS result types via `ReifyRankedShapedTypeOpInterface`. |
@@ -238,9 +239,7 @@ the selected perfConfig string are printed only with `--verbose`.
 
 ### rocMLIR offload passes
 
-Each pass runs on the anchor its row lists. Most are `func.func` passes, whose
-textual form needs `func.func(...)`; `hip-fuse-rocmlir-anchor` is a
-`builtin.module` pass and goes in without it. These run
+Anchored on `func.func`, so the textual form needs `func.func(...)`. These run
 against HIP **tensor** IR (before bufferization) and are reached through
 `rocmlir-pipeline`. `hip-decompose-conv-transpose` also runs in the default
 ONNX-to-HIP tail; the others do not. The fusion design is in
@@ -249,23 +248,20 @@ ONNX-to-HIP tail; the others do not. The fusion design is in
 | Name | Anchor | One-liner |
 |---|---|---|
 | `hip-decompose-conv-transpose` | func.func | Rewrite `hip.conv_transpose` into stride-1 `hip.conv`s, one per stride residue (MIOpen backward-data v4r1). Residues with equal tap counts, or unequal ones whose zero-padded filters cost at most twice the real taps, stack on the output-channel axis into one convolution with the constant bias tiled into it (a single-use `hip.add` of a per-channel constant after the op folds into that bias too); its result is interleaved by an expand, a transpose (DepthToSpace) and a collapse, then cropped. Other residues are one convolution each, with the bias, reassembled with `tensor.insert_slice`. Reads the filter from an inline or file-backed `hip.constant`. Rank-3 inputs expand to a unit-height rank-4 conv so dynamic batch and width stay legal. A rank-4 grouped transposed convolution becomes grouped residue convolutions with the same `group` (depthwise for a depthwise one), the stacked filter keeping each group's residues together. Leaves unsupported cases (rank-3 grouped, dilated, rank-4 dynamic, non-constant, memory-address-backed or non-f16/bf16/f32 weights, stride > kernel, > 64 residues) for the MIOpen path. Also runs in the ONNX-to-HIP tail, before shape inference. A transposed convolution that only copies (rank 4, one group per channel, `stride == kernel`, no padding, output padding, dilation or bias, every tap of a readable filter 1) becomes a nearest `hip.resize` instead. |
-| `hip-decompose-multi-head-attention` | func.func | Rewrite a static f32 `hip.multi_head_attention`, or a static f16 one that is decode (query sequence 1) or whose padded head dim is above 256, with separate query, key, and value into two `hip.matmul`s, a scale `hip.mul`, and `hip.miopen.softmax`. f16 prefill with a padded head dim of at most 256 stays on the runtime kernel so wave32 can take the flash path, unless its query sequence times key sequence reaches the `prefill-min-scores` option (default 0, off; the EP sets `HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES`, else 0), in which case it is split so the fusion can merge it into one attention kernel. The `decompose-f16` option (default true; the EP sets it false without the attention merge or an f16-accelerated target) keeps every f16 op on the runtime kernel, whose scores stay in fp32. The pass splits f16 only in `main_graph` (the fusion does not run in other functions), and only when f16 holds the scale exactly as a normal number (the default 1/sqrt(head_dim) only for head dims that are powers of four, such as 64). Packed QKV, bias, masks, past key or value, causal masking, dynamic shapes, and any other float type stay there too. bf16 is an error: the runtime kernel would read it as f16. |
 | `hip-merge-sibling-matmuls` | func.func | Merge `hip.matmul` / `hip.gemm` / `hip.matmul_nbits` / `hip.conv` ops that apply constant weights to one activation into one op over the weights concatenated along N (a conv's output channels), with a `tensor.extract_slice` per result. By default (`require-kernel-readers`) a sibling joins only when its one reader is an anchor, through fusable views and pointwise ops with one reader each. The rocMLIR fusion runs it first. |
 | `hip-winograd-conv` | func.func | Rewrite an eligible fp16 3x3 stride-1 pad-1 group-1 `hip.conv` with a constant filter, and the LeakyRelu or ReLU that alone consumes it, into `hip.winograd_conv` when the shape rule admits it. Runs first in the rocMLIR fusion passes when Winograd is on (by default on gfx1151; `HIPDNN_EP_WINOGRAD=0/1`); see [winograd-conv.md](design/winograd-conv.md). |
 | `hip-hoist-pointwise-over-views` | func.func | Move a pointwise op whose other inputs are constant scalars above a chain of single-use element-move views over a single-use conv, matmul or gemm result, so the anchor fusion takes it into the epilogue. The anchor result may have at most 50% more elements than the op's input. |
 | `hip-rocmlir-prepare-quant` | func.func | Split each static 4-bit `hip.matmul_nbits` into unpack, blocked dequantize and `hip.matmul`, then sink each per-tensor `hip.quantize_linear` back through element-move ops to its dequantizes, replace each QLinearConv / QLinearMatMul whose channels all have a requantize multiplier below 2^-33 with a constant of its output zero point, split each QLinearConv / QLinearMatMul with ui8 weights or a non-zero weight zero point into integer ops on `w - offset` and over the shifted zero point, then rebias each ui8 tree that reaches an integer anchor to i8. |
 | `hip-fuse-rocmlir-elementwise` | func.func | Group the pointwise ops, transposes, static reshapes and per-tensor quantizes and dequantizes into `hip.rocmlir_elementwise` modules that an anchor can take whole. |
 | `hip-rocmlir-pre-fusion` | func.func | Apply the pre-fusion patterns to main_graph's top-level block, without folding. A `hip.gather` of one constant index, or of a 1-D constant of consecutive indices, on static float data becomes a `tensor.extract_slice` of those positions (plus a `tensor.collapse_shape` for a scalar index) when its one reader will likely run in a rocMLIR kernel: an anchor, a module next to an anchor, a module the anchor pass makes into a kernel of its own (its `outlinesAlone` test), or a fusable view with such a reader; inside a module, one op must read it. A gather with an identical sibling is skipped. |
-| `hip-fuse-rocmlir-anchor` | builtin.module | Plan an epilogue and a prologue of modules for each conv, matmul and gemm anchor, and outline each plan into a `rock.kernel` function (stamped with `rock.arch` from the `arch` option when set) behind `hip.rocmlir`. A module that no plan takes and that saves a launch becomes a `rock.nongemm` kernel when `standalone-elementwise` is on (the default; `HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE=1` turns it off in the EP), after its boundary transposes that move the innermost dimension are peeled into HIP transposes and the slice chains of its inputs are copied into it; the other modules are inlined. Decomposes the QLinear ops and dequantized convs that become integer anchors, then merges gemm-elementwise-gemm pairs. With `attention` on (the default; `HIPDNN_EP_ROCMLIR_NO_ATTENTION=1` turns it off in the EP) it also merges a matmul, scale, softmax and matmul chain into one attention kernel, subject to the `gemm-gemm-accel-types` list. When that list lacks f32, `attention-f32-min-score-bytes` sets the score size above which an f32 chain merges (the EP's value is `HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES`, else the L2 size of the current HIP device when it is the target arch, else 0, which keeps f32 apart). |
+| `hip-fuse-rocmlir-anchor` | func.func | Plan an epilogue and a prologue of modules for each conv, matmul and gemm anchor, and outline each plan into a `rock.kernel` function (stamped with `rock.arch` from the `arch` option when set) behind `hip.rocmlir`. A module that no plan takes and that saves a launch becomes a `rock.nongemm` kernel when `standalone-elementwise` is on (the default; `HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE=1` turns it off in the EP), after its boundary transposes that move the innermost dimension are peeled into HIP transposes and the slice chains of its inputs are copied into it; the other modules are inlined. Decomposes the QLinear ops and dequantized convs that become integer anchors, then merges gemm-elementwise-gemm pairs. |
 | `hip-inline-rocmlir-elementwise` | func.func | Put the body of each `hip.rocmlir_elementwise` back in its block. For tests and replays. |
 | `hip-rocmlir-fusion-report` | module | Append one JSON line for each kernel and host function to the `report` file. |
 | `convert-hip-to-tosa` | func.func | Lower the outlined kernel bodies from HIP ops to TOSA. |
 
-Order matters: `hip-decompose-conv-transpose` and
-`hip-decompose-multi-head-attention` must run **before** the fusion.
-rocMLIR has no transposed-convolution anchor, and
-`hip.multi_head_attention` is not an outlining anchor, so both would otherwise
-stay outside a `rock.kernel`. `hip-hoist-pointwise-over-views` then moves the
+Order matters: `hip-decompose-conv-transpose` must run **before** the fusion,
+because rocMLIR has no transposed-convolution anchor and would otherwise refuse
+to outline the op at all. `hip-hoist-pointwise-over-views` then moves the
 activation after the interleave and crop onto the convolution's result.
 `hip-rocmlir-prepare-quant` fixes the quantize trees
 before the elementwise pass groups them, and the anchor pass plans its kernels
@@ -277,13 +273,12 @@ The registered pipeline runs
 
 ```
 func.func(hip-decompose-conv-transpose)
-func.func(hip-decompose-multi-head-attention)
 func.func(hip-merge-sibling-matmuls)
 func.func(hip-hoist-pointwise-over-views)
 func.func(hip-rocmlir-prepare-quant)
 func.func(hip-fuse-rocmlir-elementwise)
 func.func(hip-rocmlir-pre-fusion)
-hip-fuse-rocmlir-anchor
+func.func(hip-fuse-rocmlir-anchor)
 duplicate-function-elimination
 func.func(convert-hip-to-tosa)
 canonicalize
@@ -356,10 +351,16 @@ ONNX → HIP  (buildOnnxToHipPipeline)
                                       sees one hip.layer_norm, not the chain)
   func.func(hip-fold-extract-slices)  (shared head as well: a Slice or Split of a
                                       Concat operand reads the operand)
+  func.func(hip-fold-norm-epilogue{relu=false})
+                                     (shared head as well, before the rocMLIR
+                                      fusion outlines the residual add)
   «slot: AfterConvertOnnxToHip»  (supported hip.constant producer boundary)
   func.func(hip-recognize-permutation)  (shared head as well: one transpose
                                       instead of slices and a concatenation)
   func.func(hip-fold-space-to-depth-into-conv)  (end of the shared head)
+  func.func(hip-fold-norm-epilogue)  (first in the tail, so on the rocMLIR path
+                                      after the fusion: folds a Relu that is
+                                      still a HIP op)
   func.func(hip-decompose-conv-transpose)  (rank-3 -> rank-4 hip.conv before
                                            the MIOpen lowering; rocmlir-pipeline
                                            runs the same pass in its own head)

@@ -115,6 +115,12 @@ std::unique_ptr<Pass> createVerifyNoConstantCarriersPass() {
 void mlir::hip::buildOnnxToHipPipelineTail(
     OpPassManager &pm, const mlir::hip::OnnxToHipPipelineOptions &options,
     morphizen::FileSystem *fs) {
+  // Fold a Relu, hip.max(norm, +0), into the norm that feeds it. First in the
+  // tail because on the rocMLIR path the tail follows the fusion: the norm's
+  // ReLU gives +0 for a NaN, as the hip.max that is still a HIP op does, where
+  // a hip.max the fusion outlined returns the NaN.
+  pm.addNestedPass<func::FuncOp>(createFoldNormEpiloguePass());
+
   // hip.conv_transpose only has a rank-4 MIOpen lowering. Decompose supported
   // rank-3 transposed convolutions while they are still tensor ops so the
   // regular HIP-to-LLVM pipeline can lower their rank-4 hip.conv residues.
@@ -157,13 +163,15 @@ void mlir::hip::buildOnnxToHipPipelineTail(
   // every carrier before canonicalization, CSE, and bufferization.
   if (fs) {
     pm.addPass(mlir::hip::createExternalizeConstantsPass(
-        fs, options.externalizeMinNumElements, options.skipConstantData));
+        fs, options.externalizeMinNumElements, options.skipConstantData,
+        options.qmoeExpertOffload));
   } else {
     mlir::hip::ExternalizeConstantsPassOptions externalizeOptions;
     externalizeOptions.externalizeOutputDir = options.externalizeOutputDir;
     externalizeOptions.externalizeMinNumElements =
         options.externalizeMinNumElements;
     externalizeOptions.skipConstantData = options.skipConstantData;
+    externalizeOptions.qmoeExpertOffload = options.qmoeExpertOffload;
     pm.addPass(mlir::hip::createExternalizeConstantsPass(
         std::move(externalizeOptions)));
   }
@@ -486,6 +494,15 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm) {
   // from the part it reads, before either flow fuses around the concatenation.
   pm.addNestedPass<func::FuncOp>(createFoldExtractSlicesPass());
 
+  // Fold a residual add of a dynamic type into the norm that feeds it, once
+  // its extents are proven equal. Here for the same reason: the rocMLIR flow
+  // outlines the add into an elementwise kernel. Not a Relu, which the tail
+  // folds after that flow has outlined the ones it takes.
+  FoldNormEpiloguePassOptions foldEpilogueOptions;
+  foldEpilogueOptions.relu = false;
+  pm.addNestedPass<func::FuncOp>(
+      createFoldNormEpiloguePass(foldEpilogueOptions));
+
   // Concat lowering builds a channel stack with insert_slice. A transpose that
   // reads such a stack composes with a view of its source. Runs in the same
   // head, before any rocMLIR fusion sees the transpose.
@@ -598,21 +615,9 @@ void mlir::hip::buildRocMlirPipeline(
     OpPassManager &pm, const mlir::hip::RocMlirPipelineOptions &options) {
   // rocMLIR has no transposed-convolution anchor, so split conv_transpose into
   // plain convolutions before anything tries to outline a kernel around it.
-  // The pipeline is registered on builtin.module and these passes are anchored
-  // on func.func. Nest them here, the same way the compiler driver does.
-  // hip-mlir-opt's implicit nesting would paper over addPass, but the default
-  // PassManager rejects that anchor mismatch.
-  pm.addNestedPass<func::FuncOp>(mlir::hip::createDecomposeConvTransposePass());
-  // This pipeline hands the fusion an empty accel-types list, so the attention
-  // fusion merges no f16 pair. Splitting f16 attention here would leave f16
-  // scores in memory, where a large dot product overflows. Keep f16 on the
-  // runtime kernel; f32 still splits.
-  DecomposeMultiHeadAttentionPassOptions mhaOptions;
-  mhaOptions.decomposeF16 = false;
-  pm.addNestedPass<func::FuncOp>(
-      mlir::hip::createDecomposeMultiHeadAttentionPass(mhaOptions));
+  pm.addPass(mlir::hip::createDecomposeConvTransposePass());
   addRocMlirFusionPasses(pm, FuseRocMlirAnchorPassOptions());
-  pm.addNestedPass<func::FuncOp>(mlir::hip::createConvertHipToTosaPass());
+  pm.addPass(mlir::hip::createConvertHipToTosaPass());
   pm.addPass(mlir::createCanonicalizerPass());
 }
 
@@ -629,7 +634,7 @@ void mlir::hip::addRocMlirFusionPasses(
   pm.addNestedPass<func::FuncOp>(createRocMlirPrepareQuantPass());
   pm.addNestedPass<func::FuncOp>(createFuseRocMlirElementwisePass());
   pm.addNestedPass<func::FuncOp>(createRocMlirPreFusionPass());
-  pm.addPass(createFuseRocMlirAnchorPass(fuseOptions));
+  pm.addNestedPass<func::FuncOp>(createFuseRocMlirAnchorPass(fuseOptions));
   pm.addPass(func::createDuplicateFunctionEliminationPass());
   if (!reportPath.empty()) {
     FuseROCMlirReportPassOptions reportOptions;
@@ -646,8 +651,6 @@ void mlir::hip::buildRocMlirFusionPipeline(
                                         options.gemmGemmAccelTypes.end());
   fuseOptions.standaloneElementwise = options.standaloneElementwise;
   fuseOptions.int4Weights = options.int4Weights;
-  fuseOptions.attention = options.attention;
-  fuseOptions.attentionF32MinScoreBytes = options.attentionF32MinScoreBytes;
   addRocMlirFusionPasses(pm, fuseOptions, options.report);
 }
 

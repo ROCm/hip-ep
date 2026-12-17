@@ -2266,31 +2266,19 @@ struct SoftmaxConverter final : public OpConversionPattern<MiopenSoftmaxOp> {
       return rewriter.notifyMatchFailure(
           op, "tosa softmax requires a float tensor");
 
-    // A half-precision softmax is computed in f32: an f16 exp and row sum over
-    // a long row lose accuracy. rocMLIR's attention matcher reads the casts
-    // around it as the softmax type.
-    Type elemType = resultType.getElementType();
-    bool widen = elemType.isF16() || elemType.isBF16();
-    Location loc = op.getLoc();
-    auto workType =
-        widen ? resultType.clone(rewriter.getF32Type()) : resultType;
-    Value x = widen ? emitTosaCast(rewriter, loc, input, rewriter.getF32Type())
-                    : input;
     int32_t axis = static_cast<int32_t>(resultType.getRank() - 1);
-    auto reducedTy = keepdimsReduceType(workType, axis);
+    auto reducedTy = keepdimsReduceType(resultType, axis);
+    Location loc = op.getLoc();
     IntegerAttr axisAttr = rewriter.getI32IntegerAttr(axis);
     auto rmax =
-        tosa::ReduceMaxOp::create(rewriter, loc, reducedTy, x, axisAttr);
-    auto sub = tosa::SubOp::create(rewriter, loc, workType, x, rmax);
-    auto exp = tosa::ExpOp::create(rewriter, loc, workType, sub);
+        tosa::ReduceMaxOp::create(rewriter, loc, reducedTy, input, axisAttr);
+    auto sub = tosa::SubOp::create(rewriter, loc, resultType, input, rmax);
+    auto exp = tosa::ExpOp::create(rewriter, loc, resultType, sub);
     auto rsum =
         tosa::ReduceSumOp::create(rewriter, loc, reducedTy, exp, axisAttr);
     auto rec = tosa::ReciprocalOp::create(rewriter, loc, reducedTy, rsum);
-    Value result = tosa::MulOp::create(rewriter, loc, workType, exp, rec,
-                                       createZeroMulShift(rewriter, loc));
-    if (widen)
-      result = emitTosaCast(rewriter, loc, result, elemType);
-    rewriter.replaceOp(op, result);
+    rewriter.replaceOpWithNewOp<tosa::MulOp>(op, resultType, exp, rec,
+                                             createZeroMulShift(rewriter, loc));
     return success();
   }
 };
@@ -9152,6 +9140,10 @@ bool isTosaExpressiblePointwiseOp(Operation *op) {
                broadcasts(where.getX()) && broadcasts(where.getY());
       })
       .Case([&](CastOp cast) {
+        // CastConverter casts by value; a bool target needs `x != 0`, which
+        // only the runtime cast kernel provides.
+        if (cast.getTo() == 9)
+          return false;
         RankedTensorType inputType = staticRankedInput(cast.getInput());
         return inputType && inputType.getShape() == resultType.getShape();
       })
@@ -9180,6 +9172,8 @@ bool isTosaLowerableInKernel(Operation *op) {
       element.isUnsignedInteger(8) || element.isUnsignedInteger(16);
   // CastConverter: unsigned_cast carries an unsigned side.
   if (auto cast = dyn_cast<CastOp>(op)) {
+    if (cast.getTo() == 9)
+      return false;
     auto inputType = dyn_cast<RankedTensorType>(cast.getInput().getType());
     return inputType && inputType.hasStaticShape() &&
            inputType.getShape() == resultType.getShape() &&

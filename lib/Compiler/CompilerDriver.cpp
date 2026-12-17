@@ -126,10 +126,7 @@ void dumpPreFusionIR(mlir::ModuleOp module,
      << llvm::join(fuseOpts.gemmGemmAccelTypes, ",")
      << " standalone-elementwise="
      << (fuseOpts.standaloneElementwise ? "true" : "false")
-     << " int4-weights=" << (fuseOpts.int4Weights ? "true" : "false")
-     << " attention=" << (fuseOpts.attention ? "true" : "false")
-     << " attention-f32-min-score-bytes=" << fuseOpts.attentionF32MinScoreBytes
-     << "\n";
+     << " int4-weights=" << (fuseOpts.int4Weights ? "true" : "false") << "\n";
   module->print(os);
 }
 
@@ -263,27 +260,6 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
     if (!target.empty() &&
         hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE"))
       target += "+no-standalone-ew";
-    // A static f32 attention is split into matmuls and a softmax in every
-    // rocMLIR session, with or without the attention merge, because the
-    // runtime kernel is fp16-only. Artifacts from before the split call that
-    // kernel for f32 and fail, so the split has its own marker, independent
-    // of the attention suffix below.
-    if (!target.empty())
-      target += "+mha-split";
-    // Whether attention was fused, and above which f32 score size, is baked
-    // into the kernels the same way. Artifacts from before the attention
-    // merge carry neither suffix, like a NO_ATTENTION session.
-    if (!target.empty() && !hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_ATTENTION")) {
-      target += "+attention";
-      if (int64_t f32MinBytes =
-              mlir::hip::resolveRocMlirAttentionF32MinScoreBytes(
-                  mlir::hip::resolveRocMlirArch()))
-        target += "-f32=" + std::to_string(f32MinBytes);
-      // Which f16 prefills were split into this attention kernel instead of
-      // the runtime flash kernel.
-      if (int64_t mhaMinScores = mlir::hip::resolveRocMlirMhaPrefillMinScores())
-        target += "-mha=" + std::to_string(mhaMinScores);
-    }
     // Winograd changes which convs run as rocMLIR kernels, so it is a
     // different artifact.
     if (!target.empty() && winogradRequested(mlir::hip::resolveRocMlirArch()))
@@ -597,23 +573,12 @@ bool CompilerDriver::runMLIRPasses(
       // outline a kernel around it.
       headPm.addNestedPass<mlir::func::FuncOp>(
           mlir::hip::createDecomposeConvTransposePass());
-      // rocMLIR never sees hip.multi_head_attention: HipToTosa's converter
-      // runs only inside an outlined kernel, and this op is not an anchor.
-      // Split the static separate-QKV form into matmuls first. A large f16
-      // prefill is split too, so it becomes one rocMLIR attention kernel. f16
-      // is split only where that fusion will run, so its scores stay in fp32
-      // as they do in the runtime kernel.
+      headPm.addPass(mlir::createCanonicalizerPass());
       mlir::hip::FuseRocMlirAnchorPassOptions fuseOpts;
       fuseOpts.arch = mlir::hip::resolveRocMlirArch();
       std::vector<std::string> accelTypes = mlir::hip::getRocMlirGemmAccelTypes(
           *module.getContext(), fuseOpts.arch);
       fuseOpts.gemmGemmAccelTypes.assign(accelTypes.begin(), accelTypes.end());
-      mlir::hip::DecomposeMultiHeadAttentionPassOptions mhaOpts;
-      mhaOpts.prefillMinScores = mlir::hip::resolveRocMlirMhaPrefillMinScores();
-      mhaOpts.decomposeF16 = mlir::hip::rocMlirMhaDecomposesF16(accelTypes);
-      headPm.addNestedPass<mlir::func::FuncOp>(
-          mlir::hip::createDecomposeMultiHeadAttentionPass(mhaOpts));
-      headPm.addPass(mlir::createCanonicalizerPass());
       // HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE=1 runs every elementwise
       // module that no anchor takes as HIP ops, to compare the two paths.
       fuseOpts.standaloneElementwise =
@@ -623,7 +588,6 @@ bool CompilerDriver::runMLIRPasses(
       mlir::hip::AutotuneSpace int4Space;
       fuseOpts.int4Weights =
           mlir::hip::rocMlirAutotuneSpace(rocMlir, int4Space);
-      mlir::hip::setRocMlirAttentionOptions(fuseOpts);
       if (mlir::failed(headPm.run(module))) {
         error_message = "ONNX->HIP passes before the rocMLIR fusion failed";
         return false;
@@ -795,6 +759,7 @@ bool CompilerDriver::runMLIRPasses(
     tailOpts.externalizeMinNumElements =
         mlir::hip::kDefaultExternalizeMinNumElements;
     tailOpts.skipConstantData = options.skip_constant_data;
+    tailOpts.qmoeExpertOffload = options.qmoe_expert_offload;
     mlir::hip::buildOnnxToHipPipelineTail(pm, tailOpts, fileSystem_);
 
     mlir::hip::HipToLLVMPipelineOptions rocMlirLlvmOpts;
@@ -818,6 +783,7 @@ bool CompilerDriver::runMLIRPasses(
     ggmlOpts.externalizeMinNumElements =
         mlir::hip::kDefaultExternalizeMinNumElements;
     ggmlOpts.skipConstantData = options.skip_constant_data;
+    ggmlOpts.qmoeExpertOffload = options.qmoe_expert_offload;
     mlir::hip::buildGgmlToHipPipeline(pm, ggmlOpts, fileSystem_);
 
     mlir::hip::HipToLLVMPipelineOptions hipToLlvmOpts;
@@ -829,6 +795,7 @@ bool CompilerDriver::runMLIRPasses(
     onnxToHipOpts.externalizeMinNumElements =
         mlir::hip::kDefaultExternalizeMinNumElements;
     onnxToHipOpts.skipConstantData = options.skip_constant_data;
+    onnxToHipOpts.qmoeExpertOffload = options.qmoe_expert_offload;
 
     mlir::hip::buildOnnxToHipPipeline(pm, onnxToHipOpts, fileSystem_);
 

@@ -61,6 +61,11 @@ struct OnnxToHipPipelineOptions
       llvm::cl::desc("Skip writing constant data to constants.bin (metadata "
                      "only). Used for ORT EP live-compile path."),
       llvm::cl::init(false)};
+  Option<bool> qmoeExpertOffload{
+      *this, "qmoe-expert-offload",
+      llvm::cl::desc("With skip-constant-data, serve eligible hip.qmoe expert "
+                     "tables from disk through the runtime expert cache"),
+      llvm::cl::init(true)};
 };
 
 /// Pipeline options for the HIP-to-LLVM lowering pipeline.
@@ -184,17 +189,6 @@ struct RocMlirFusionPipelineOptions
       *this, "int4-weights",
       llvm::cl::desc("Take packed-int4 weight dequantizes into the kernel"),
       llvm::cl::init(false)};
-  Option<bool> attention{
-      *this, "attention",
-      llvm::cl::desc("Merge gemm -> softmax -> gemm into one attention "
-                     "kernel"),
-      llvm::cl::init(true)};
-  Option<int64_t> attentionF32MinScoreBytes{
-      *this, "attention-f32-min-score-bytes",
-      llvm::cl::desc("Without f32 matrix acceleration, f32 attention "
-                     "merges only above this many score bytes; 0 keeps it "
-                     "unmerged. Accelerated f32 merges at any size"),
-      llvm::cl::init(0)};
   Option<std::string> report{
       *this, "report",
       llvm::cl::desc("Append the fusion report records to this file"),

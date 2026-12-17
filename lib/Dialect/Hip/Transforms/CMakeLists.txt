@@ -45,7 +45,6 @@ add_library(HipDialectTransforms STATIC
   BufferUtils.cpp
   DecomposeConvTranspose.cpp
   DecomposeMatMulNBits.cpp
-  DecomposeMultiHeadAttention.cpp
   ExternalizeConstants.cpp
   FixLoopAccumulatorOffset.cpp
   FoldBatchNorm.cpp
@@ -54,6 +53,7 @@ add_library(HipDialectTransforms STATIC
   FoldSliceIntoConv.cpp
   FoldPointwiseConvPair.cpp
   FoldSpaceToDepthIntoConv.cpp
+  FoldNormEpilogue.cpp
   FoldConstantExtracts.cpp
   FoldExtractSlices.cpp
   ForwardConcatSlots.cpp
