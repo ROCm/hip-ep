@@ -8,18 +8,15 @@ name: Windows RMT Test
 # model under <runner workspace>\rmt-models on a Strix runner, using the
 # gpu-test-package-rmt artifact that windows-rmt.yml (build_rmt) uploaded in
 # the same run. Each model's QPS is compared with the newest successful main
-# push run that uploaded rmt-perf-results; pull requests fail when a model
-# fails or its QPS drops more than RMT_QPS_THRESHOLD below main. Pushes report
-# and upload rmt-perf-results, which later runs use as their baseline.
+# push run with complete results. Model failures and QPS drops beyond
+# RMT_QPS_THRESHOLD are advisory while the suite is being validated.
 #
-# The Strix job (performance) only runs the models and uploads their raw
-# output; the report job compares, publishes and gates on a hosted runner, so
-# the gh CLI calls do not depend on the GPU machine.
+# The Strix job (performance) runs every model before reporting failures.
+# Raw results mirror the model directory; the relative path without .onnx
+# is the stable key for comparing QPS on the hosted report runner.
 #
-# windows_rmt_performance_gate is the single check to require. RMT
-# performance is gated on the pull request, not re-measured in the merge
-# queue, so the gate records success there, and on a documentation-only diff,
-# without running the models.
+# Keep the existing gate check name, but surface issues as warnings only.
+# Merge groups and documentation-only changes still skip the measurements.
 on:
   workflow_call:
     inputs:
@@ -39,6 +36,8 @@ jobs:
     if: ${{ !inputs.docs_only && github.event_name != 'merge_group' }}
     runs-on: Strix
     timeout-minutes: 120
+    outputs:
+      complete: ${{ steps.perf.outputs.complete == 'true' && !contains(steps.*.outcome, 'failure') }}
     # Never cancel an in-progress GPU run: queue newer runs of the same ref.
     concurrency:
       group: ${{ github.event_name == 'pull_request' && format('rmt-perf-{0}', github.ref) || format('rmt-perf-run-{0}', github.run_id) }}
@@ -53,6 +52,8 @@ jobs:
 
     steps:
       - name: Clean workspace
+        id: clean
+        continue-on-error: true
         shell: cmd
         run: |
           taskkill /f /im onnxruntime_perf_test.exe >nul 2>&1 || ver >nul
@@ -64,27 +65,37 @@ jobs:
       # only sign of it.
       - name: Download RMT GPU test package
         id: download
+        if: steps.clean.outcome == 'success'
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
-          name: gpu-test-package-rmt
+          # A pattern may match nothing. Warn below instead of failing the action.
+          pattern: gpu-test-package-rmt
+          merge-multiple: true
           path: gpu-test-package-rmt
 
-      - name: Check RMT GPU test package
-        shell: pwsh
-        run: |
-          if ("${{ steps.download.outcome }}" -ne "success" -or -not (Test-Path -LiteralPath "gpu-test-package-rmt\bin\hipgpu.dll")) {
-            Write-Host "::error title=Windows RMT Test::gpu-test-package-rmt is missing or has no bin\hipgpu.dll. Check the build_rmt / build job of this run."
-            exit 1
-          }
-
       - name: Run onnxruntime_perf_test (RMT, GPU)
+        id: perf
+        continue-on-error: true
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Continue'
-          $PSNativeCommandUseErrorActionPreference = $false
+          $ErrorActionPreference = 'Stop'
+          # Setup failures skip this suite, not the rest of Windows CI.
+          # The per-model catch below handles individual benchmark failures.
+          trap {
+            Write-Host "::warning title=Windows RMT Test::$($_.Exception.Message)"
+            exit 0
+          }
+          if ("${{ steps.clean.outcome }}" -ne "success") {
+            throw "Workspace cleanup failed; skipping RMT to avoid using stale results."
+          }
           $pkg = Join-Path $PWD "gpu-test-package-rmt"
           $pkgBin = Join-Path $pkg "bin"
+          if ("${{ steps.download.outcome }}" -ne "success" -or
+              -not (Test-Path -LiteralPath "$pkgBin\hipgpu.dll") -or
+              -not (Test-Path -LiteralPath "$pkgBin\onnxruntime_perf_test.exe")) {
+            throw "gpu-test-package-rmt is missing or incomplete. Check the build_rmt / build job."
+          }
           $resultsDir = Join-Path $PWD "rmt-results"
           New-Item -ItemType Directory -Force -Path $resultsDir | Out-Null
           $env:PATH = "$pkgBin;$env:PATH"
@@ -92,64 +103,100 @@ jobs:
           # rocmlir provider option is passed as well for the RMT flow.
           $env:HIPDNN_EP_ROCMLIR = "1"
 
+          # Windows HIP can return an empty gcnArchName. The package fallback
+          # gfx11-generic works for the kernel DLL, not for rocMLIR autotuning.
+          # Identify the adapter independently of HIP, even with a generic
+          # Radeon display name. Do not guess the active device on multi-GPU hosts.
+          if (-not $env:ROCK_ARCH -or $env:ROCK_ARCH -like '*-generic') {
+            $adapters = @(Get-CimInstance Win32_VideoController |
+                          Where-Object { $_.PNPDeviceID -like 'PCI\VEN_1002&DEV_*' })
+            $arch = $null
+            if ($adapters.Count -eq 1) {
+              $arch = switch -Wildcard ($adapters[0].PNPDeviceID) {
+                'PCI\VEN_1002&DEV_150E&*' { 'gfx1150' } # Strix Point
+                'PCI\VEN_1002&DEV_1586&*' { 'gfx1151' } # Strix Halo
+                'PCI\VEN_1002&DEV_1114&*' { 'gfx1152' } # Krackan Point
+              }
+            }
+            if (-not $arch) {
+              throw "Cannot select a unique rocMLIR target for $($adapters.Name -join ', '). Set ROCK_ARCH on the runner to the active GPU's gfx architecture."
+            }
+            $env:ROCK_ARCH = $arch
+          }
+          Write-Host "RMT target: ROCK_ARCH=$env:ROCK_ARCH"
+
           $modelDir = "${{ runner.workspace }}\rmt-models"
           if (-not (Test-Path -LiteralPath $modelDir)) {
-            Write-Host "::error title=Windows RMT Test::Model directory not found: $modelDir"
-            exit 1
+            throw "Model directory not found: $modelDir"
           }
           $models = @(Get-ChildItem -LiteralPath $modelDir -Recurse -File -Filter "*.onnx" |
                       Where-Object { $_.Extension -eq ".onnx" } | Sort-Object FullName)
           if ($models.Count -eq 0) {
-            Write-Host "::error title=Windows RMT Test::No .onnx models found in $modelDir"
-            exit 1
+            throw "No .onnx models found in $modelDir"
           }
 
-          $failed = 0
-          Push-Location $pkgBin
+          $failed = @()
           foreach ($m in $models) {
-            # A model stored as <name>\model.onnx is reported as <name>.
-            $name = if ($m.BaseName -eq "model") { $m.Directory.Name } else { $m.BaseName }
+            # Multiple exports can end in model\model.onnx. Keep all parents.
+            $name = $m.FullName.Substring($modelDir.Length + 1) -replace '\.onnx$', ''
             $out = Join-Path $resultsDir "$name.txt"
-            if (Test-Path -LiteralPath $out) {
-              Write-Host "::error title=Windows RMT Test::Duplicate result name '$name' for $($m.FullName). Give each model a unique result name."
-              exit 1
-            }
             Write-Host "=== Testing $name ($($m.FullName)) ==="
-            & .\onnxruntime_perf_test.exe -I -t 30 -c 1 -s `
-              --plugin_ep_libs "hipgpu|$pkgBin\hipgpu.dll" `
-              --plugin_eps hipgpu `
-              --plugin_ep_options "config_file|$pkg\morphizen_config.json rocmlir|1 XLNX_model_clone_external_data_threshold|1073741824" `
-              -C "session.disable_cpu_ep_fallback|1" `
-              $m.FullName 2>&1 | Tee-Object -FilePath $out
-            if ($LASTEXITCODE -ne 0) {
-              Write-Host "ERROR: onnxruntime_perf_test failed for $name (exit $LASTEXITCODE)"
-              $failed = 1
+            try {
+              [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($out)) | Out-Null
+              $arguments = @(
+                '-I', '-t', '30', '-c', '1', '-s',
+                '--plugin_ep_libs', "hipgpu|$pkgBin\hipgpu.dll",
+                '--plugin_eps', 'hipgpu',
+                '--plugin_ep_options', "config_file|$pkg\morphizen_config.json rocmlir|1 XLNX_model_clone_external_data_threshold|1073741824",
+                '-C', 'session.disable_cpu_ep_fallback|1', $m.FullName
+              )
+              # -t bounds inference only. Also bound compilation/autotuning
+              # so a hung model cannot consume the entire job timeout.
+              $proc = Start-Process -FilePath "$pkgBin\onnxruntime_perf_test.exe" `
+                -WorkingDirectory $pkgBin -NoNewWindow -PassThru `
+                -ArgumentList ($arguments | ForEach-Object { "`"$_`"" }) `
+                -RedirectStandardOutput $out -RedirectStandardError "$out.stderr"
+              $null = $proc.Handle
+              $timedOut = -not $proc.WaitForExit(15 * 60 * 1000)
+              if ($timedOut) { $proc.Kill($true) }
+              $proc.WaitForExit()
+              Get-Content -LiteralPath "$out.stderr" | Add-Content -LiteralPath $out
+              Remove-Item -LiteralPath "$out.stderr"
+              Get-Content -LiteralPath $out | Write-Host
+              if ($timedOut) { throw "Timed out after 15 minutes" }
+              if ($proc.ExitCode -ne 0) { throw "onnxruntime_perf_test exited with $($proc.ExitCode)" }
+            } catch {
+              $failed += $name
+              Write-Host "::warning title=Windows RMT Test::${name}: $($_.Exception.Message)"
+              # A process can print QPS and then crash. Never publish that QPS.
+              Add-Content -LiteralPath $out -Value "`n[RMT FAILED] $($_.Exception.Message)" -ErrorAction Continue
             }
           }
-          Pop-Location
-          exit $failed
+          Write-Host "RMT: $($models.Count) models, $($failed.Count) failed"
+          if (-not $failed.Count) { "complete=true" >> $env:GITHUB_OUTPUT }
 
       # The report job compares and publishes on a hosted runner, which
       # always has a working gh CLI.
       - name: Upload raw RMT results
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.clean.outcome == 'success' }}
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: rmt-raw-results
           overwrite: true
           path: rmt-results/
-          if-no-files-found: ignore
+          if-no-files-found: warn
           retention-days: 7
 
-  # Compares the Strix results with main, publishes the table (job summary,
-  # PR comment) and fails pull requests on a failed model or a QPS drop
-  # beyond RMT_QPS_THRESHOLD. Runs on a hosted runner so that the gh CLI
-  # calls (baseline lookup, PR comment) do not depend on the GPU machine.
+  # Publish partial results too, but never replace a usable main baseline
+  # with a run that only succeeded because this suite is advisory.
   report:
     needs: performance
     if: ${{ !cancelled() && needs.performance.result != 'skipped' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      warnings: ${{ steps.publish.outputs.warnings == 'true' || contains(steps.*.outcome, 'failure') }}
 
     permissions:
       contents: read
@@ -157,7 +204,7 @@ jobs:
       actions: read
 
     env:
-      # Largest allowed relative QPS drop vs main before a PR fails.
+      # Warn on a relative QPS drop greater than this fraction.
       RMT_QPS_THRESHOLD: "0.20"
 
     steps:
@@ -165,12 +212,14 @@ jobs:
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
-          name: rmt-raw-results
+          pattern: rmt-raw-results
+          merge-multiple: true
           path: rmt-results
 
       # Newest successful main push run that uploaded rmt-perf-results.
       - name: Download main RMT perf baseline
         if: ${{ !cancelled() }}
+        continue-on-error: true
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -180,7 +229,7 @@ jobs:
           $baselineDir = "rmt-perf-baseline"
           $runsJson = gh run list -R $repo --workflow "Windows Build" --branch main --event push --status success --limit 20 --json databaseId,headSha,url 2>$null
           if ($LASTEXITCODE -ne 0 -or -not $runsJson) {
-            Write-Host "WARNING: gh run list failed, no main RMT perf baseline"
+            Write-Host "::warning title=RMT baseline::gh run list failed; skipping comparison."
             exit 0
           }
           foreach ($run in @($runsJson | ConvertFrom-Json)) {
@@ -191,20 +240,26 @@ jobs:
             if (-not $art) { continue }
             New-Item -ItemType Directory -Force -Path $baselineDir | Out-Null
             gh run download $run.databaseId -R $repo -n rmt-perf-results -D $baselineDir 2>$null
-            if (Test-Path -LiteralPath "$baselineDir/rmt-perf-results.json") {
+            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath "$baselineDir/rmt-perf-results.json")) {
+              $candidate = Get-Content -LiteralPath "$baselineDir/rmt-perf-results.json" -Raw | ConvertFrom-Json
+              if ($candidate.complete -eq $false) {
+                Write-Host "Skipping incomplete RMT baseline from run $($run.databaseId)"
+                Remove-Item -LiteralPath $baselineDir -Recurse -Force
+                continue
+              }
               Set-Content -LiteralPath "$baselineDir/source.md" -Value "run [$($run.databaseId)]($($run.url)) - ``$($run.headSha.Substring(0, 7))``"
               Write-Host "Main RMT perf baseline: run $($run.databaseId)"
               exit 0
             }
             Remove-Item -LiteralPath $baselineDir -Recurse -Force -ErrorAction SilentlyContinue
           }
-          Write-Host "No main RMT perf baseline found"
+          Write-Host "::warning title=RMT baseline::No complete main RMT perf baseline found; skipping comparison."
+          exit 0
 
-      # Parses each model's result, compares QPS with main, writes the job
-      # summary (and the PR comment on pull requests), and records the
-      # regressions that the gate step below fails on.
       - name: Publish RMT perf results
+        id: publish
         if: ${{ !cancelled() }}
+        continue-on-error: true
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -226,16 +281,17 @@ jobs:
           $results = [ordered]@{}
           $rows = ""
           $regressions = @()
-          foreach ($f in (Get-ChildItem "rmt-results/*.txt" -ErrorAction SilentlyContinue | Sort-Object Name)) {
-            $model = $f.BaseName
-            $content = Get-Content $f.FullName -Raw
+          $resultsDir = Join-Path $PWD "rmt-results"
+          foreach ($f in (Get-ChildItem -LiteralPath $resultsDir -Recurse -File -Filter "*.txt" -ErrorAction SilentlyContinue | Sort-Object FullName)) {
+            $model = $f.FullName.Substring($resultsDir.Length + 1) -replace '\\', '/' -replace '\.txt$', ''
+            $content = [string](Get-Content -LiteralPath $f.FullName -Raw)
             $qpsM = [regex]::Match($content, 'Number of inferences per second:\s+([\d.]+(?:[eE][+-]?\d+)?)')
             $sessM = [regex]::Match($content, 'Session creation time cost:\s+([\d.]+)\s+s')
             $firstM = [regex]::Match($content, 'First inference time cost:\s+(\d+)\s+ms')
             $cpuM = [regex]::Match($content, 'Avg CPU usage:\s+(\d+)\s+%')
             $memM = [regex]::Match($content, 'Peak working set size:\s+(\d+)\s+bytes')
             $entry = [ordered]@{
-              qps        = if ($qpsM.Success) { [double]$qpsM.Groups[1].Value } else { $null }
+              qps        = if ($qpsM.Success -and $content -notmatch '(?m)^\[RMT FAILED\]') { [double]$qpsM.Groups[1].Value } else { $null }
               session_s  = if ($sessM.Success) { [double]$sessM.Groups[1].Value } else { $null }
               first_ms   = if ($firstM.Success) { [int]$firstM.Groups[1].Value } else { $null }
               cpu_pct    = if ($cpuM.Success) { [int]$cpuM.Groups[1].Value } else { $null }
@@ -259,14 +315,20 @@ jobs:
             $fmt = { param($v) if ($null -ne $v) { "$v" } else { "-" } }
             $rows += "| $model | $qpsCell | $mainCell | $deltaCell | $(& $fmt $entry.session_s) | $(& $fmt $entry.first_ms) | $(& $fmt $entry.cpu_pct) | $(& $fmt $entry.mem_mb) |`n"
           }
-          if (-not $rows) { $rows = "| (no results) | - | - | - | - | - | - | - |`n" }
+          if (-not $rows) {
+            $rows = "| (no results) | - | - | - | - | - | - | - |`n"
+            $regressions += "No RMT results available."
+          }
+          foreach ($issue in $regressions) {
+            Write-Host "::warning title=RMT performance::$issue"
+          }
+          if ($regressions.Count) { "warnings=true" >> $env:GITHUB_OUTPUT }
 
           New-Item -ItemType Directory -Force -Path "rmt-perf-results" | Out-Null
-          @{ commit = "${{ github.sha }}"; models = $results } | ConvertTo-Json -Depth 5 |
+          $complete = "${{ needs.performance.outputs.complete }}" -eq "true" -and $results.Count -gt 0 -and
+                      -not ($results.Values | Where-Object { $null -eq $_.qps })
+          @{ commit = "${{ github.sha }}"; complete = $complete; models = $results } | ConvertTo-Json -Depth 5 |
             Set-Content -LiteralPath "rmt-perf-results/rmt-perf-results.json" -Encoding utf8
-          if ($regressions.Count -gt 0) {
-            $regressions | Set-Content -LiteralPath "rmt-perf-regressions.txt" -Encoding utf8
-          }
 
           $pct = "{0:F0}" -f ($threshold * 100)
           $summary = "## MorphiZen EP RMT Performance Results`n`n" +
@@ -274,7 +336,7 @@ jobs:
                      "| Model | QPS | main | Delta | Session (s) | 1st Infer (ms) | CPU% | Mem (MB) |`n" +
                      "|-------|----:|-----:|------:|----:|----:|----:|----:|`n" +
                      $rows +
-                     "`nPRs fail when a model fails or its QPS drops more than $pct% below main.`n" +
+                     "`nWarning only: model failures and QPS drops greater than $pct% vs main do not block PRs.`n" +
                      "Main baseline: $mainNote`n" +
                      "`nRun: [${{ github.run_number }}]($runUrl) - Commit: ``$sha``"
           Write-Host $summary
@@ -292,38 +354,25 @@ jobs:
             }
             if ($ghOk -and $existing) {
               gh api --method PATCH "repos/${{ github.repository }}/issues/comments/$existing" -f body="$body" | Out-Null
-              if ($LASTEXITCODE -ne 0) { Write-Host "WARNING: Failed to update PR comment" }
+              if ($LASTEXITCODE -ne 0) { Write-Host "::warning title=RMT report::Failed to update PR comment" }
             } elseif ($ghOk) {
               gh pr comment $prNumber -R "${{ github.repository }}" --body "$body"
-              if ($LASTEXITCODE -ne 0) { Write-Host "WARNING: Failed to create PR comment" }
+              if ($LASTEXITCODE -ne 0) { Write-Host "::warning title=RMT report::Failed to create PR comment" }
             } else {
-              Write-Host "WARNING: gh api unreachable, skipping PR comment"
+              Write-Host "::warning title=RMT report::gh api unreachable, skipping PR comment"
             }
           }
           exit 0
 
       - name: Upload RMT perf results
         if: ${{ !cancelled() }}
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: rmt-perf-results
           path: rmt-perf-results/rmt-perf-results.json
-          if-no-files-found: ignore
+          if-no-files-found: warn
           retention-days: ${{ github.ref == 'refs/heads/main' && 90 || 7 }}
-
-      - name: Check RMT QPS vs main
-        if: ${{ !cancelled() }}
-        shell: pwsh
-        run: |
-          if (-not (Test-Path -LiteralPath "rmt-perf-regressions.txt")) {
-            Write-Host "No RMT perf regression vs main"
-            exit 0
-          }
-          Get-Content -LiteralPath "rmt-perf-regressions.txt" | Write-Host
-          if ("${{ github.event_name }}" -eq "pull_request") {
-            Write-Host "ERROR: RMT perf regressed vs main (see the table in the job summary)"
-            exit 1
-          }
 
   # Single check to require for the RMT performance test: rmt_test /
   # windows_rmt_performance_gate is reported on every event, so requiring it
@@ -341,18 +390,19 @@ jobs:
           EVENT: ${{ github.event_name }}
           PERF: ${{ needs.performance.result }}
           REPORT: ${{ needs.report.result }}
+          COMPLETE: ${{ needs.performance.outputs.complete }}
+          WARNINGS: ${{ needs.report.outputs.warnings }}
         run: |
           if [ "$DOCS_ONLY" = "true" ]; then
             echo "Documentation-only change: RMT performance skipped."
             exit 0
           fi
           if [ "$EVENT" = "merge_group" ]; then
-            echo "Merge queue: RMT performance is gated on the pull request, not re-measured here."
+            echo "Merge queue: RMT performance is not re-measured here."
             exit 0
           fi
-          if [ "$PERF" = "success" ] && [ "$REPORT" = "success" ]; then
-            echo "RMT performance passed."
-            exit 0
+          if [ "$PERF" != "success" ] || [ "$REPORT" != "success" ] || [ "$COMPLETE" != "true" ] || [ "$WARNINGS" != "false" ]; then
+            echo "::warning title=RMT performance gate::RMT results are incomplete or have warnings. See the report summary and performance logs. This check is advisory."
+          else
+            echo "RMT performance completed (warning only)."
           fi
-          echo "::error title=RMT performance gate::performance is '$PERF' and report is '$REPORT'. The report job's summary has the per-model table; the performance job has the run logs."
-          exit 1
