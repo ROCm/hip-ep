@@ -420,16 +420,24 @@ constexpr int64_t kReduceSplitMaxRows = 256;
 constexpr int64_t kReduceTargetBlocks = 512;
 constexpr int64_t kReduceMinChunk = 4096;
 
+// Power-of-two rounding of a thread or lane count. Every caller applies a cap of
+// at most 1024 threads afterwards, so the input is clamped first: that keeps the
+// shift within int range for any int64 extent (an unclamped int64 reaches 2^31
+// and overflows, and the ceil loop never terminates).
+constexpr int64_t kReducePow2Clamp = 1024;
+
 int reduce_pow2_floor(int64_t v) {
+  const int64_t c = std::min<int64_t>(v, kReducePow2Clamp);
   int p = 1;
-  while ((static_cast<int64_t>(p) << 1) <= v)
+  while ((static_cast<int64_t>(p) << 1) <= c)
     p <<= 1;
   return p;
 }
 
 int reduce_pow2_ceil(int64_t v) {
+  const int64_t c = std::min<int64_t>(v, kReducePow2Clamp);
   int p = 1;
-  while (p < v)
+  while (p < c)
     p <<= 1;
   return p;
 }
@@ -533,9 +541,12 @@ int launch_reduce_rows(hipStream_t stream, const T* x, T* y, float* scratch,
     chunks = 1;
     chunk_len = R;
   }
+  // The shuffle reductions use warpSize (32 or 64 depending on the device), so a
+  // block must span at least one full 64-lane wave; fewer threads would make
+  // the offset-32 step read lanes that do not exist on wave64 devices.
   const int block =
       chunks > 1 ? 256
-                 : std::max(32, std::min<int>(256, reduce_pow2_ceil((R + VEC - 1) /
+                 : std::max(64, std::min<int>(256, reduce_pow2_ceil((R + VEC - 1) /
                                                                   VEC)));
   CUSTOM_KERNELS_DEBUG_LOG("[custom_kernels] reduce: rows vec=%d "
                            "block=%d chunks=%lld outer=%lld\n",

@@ -265,7 +265,9 @@ class TestReduceMean:
     def test_reduce_mean_kernel_paths(self, model_runner, dtype, shape, axes):
         model = _make_reduce_model("ReduceMean", dtype, shape, axes, 1)
         rng = np.random.default_rng(404)
-        x = rng.uniform(-2.0, 2.0, shape).astype(dtype)
+        # Offset so the means are near 1, not 0: a centered mean over a long row
+        # is ~1e-3 and a wrong divisor would pass the absolute tolerance.
+        x = (rng.uniform(-2.0, 2.0, shape) + 1.0).astype(dtype)
         actual, expected = model_runner.run_sample(model, [x])
         if dtype == np.float16:
             compare_outputs(actual, expected, atol=2e-2, rtol=1e-2)
