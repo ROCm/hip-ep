@@ -48,7 +48,8 @@ func.func @plain_norm(%x: tensor<1x1x2x8xf32, #rows>) -> tensor<1x1x2x8xf32, #ro
 // -----
 
 // A convolution's columns arrive as F16 (IM2COL's result): widened, then the
-// f32 product by the widened F16 kernel.
+// f32 product by the F16 kernel (on this branch the dense matmul path, which
+// reads the F16 kernel as stored).
 
 #cols = #ggml.layout<ne = [12, 6, 1, 1], nb = [2, 24, 144, 144], offset = 0>
 #kernel = #ggml.layout<ne = [12, 4, 1, 1], nb = [2, 24, 96, 96], offset = 0>
@@ -56,7 +57,7 @@ func.func @plain_norm(%x: tensor<1x1x2x8xf32, #rows>) -> tensor<1x1x2x8xf32, #ro
 
 // CHECK-LABEL: func.func @f16_columns(
 // CHECK: hip.cast{{.*}}outs(%{{.*}} : tensor<1x1x6x12xf32>)
-// CHECK: hip.matmul{{.*}}transB = 1
+// CHECK: hip.ggml_dense_matmul{{.*}}ins(%{{.*}}, %{{.*}} : tensor<1x1x6x12xf32>, tensor<1x1x4x12xf16>)
 // CHECK-NOT: ggml.
 func.func @f16_columns(%kernel: tensor<1x1x4x12xf16, #kernel>,
                        %cols: tensor<1x1x6x12xf16, #cols>) -> tensor<1x1x6x4xf32, #out> {
