@@ -10,7 +10,10 @@ add_library(HipTorchToHip STATIC
 )
 add_dependencies(HipTorchToHip HipDialectIR)
 target_compile_features(HipTorchToHip PRIVATE cxx_std_17)
-target_include_directories(HipTorchToHip PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+# Consumers include "Conversion/TorchToHip/<header>.h", so the headers' generic
+# names (Passes.h, Patterns.h) never collide with other targets' headers.
+target_include_directories(HipTorchToHip PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/../..")
 target_link_libraries(HipTorchToHip PRIVATE
   HipDialectIR
   MLIRArithDialect
@@ -19,7 +22,6 @@ target_link_libraries(HipTorchToHip PRIVATE
   MLIRPass
   MLIRTensorDialect
   MLIRTransformUtils
-  TorchMLIRTorchDialect
-  TorchMLIRTorchUtils
+  HipTorchMLIR
 )
 set_target_properties(HipTorchToHip PROPERTIES POSITION_INDEPENDENT_CODE ON)

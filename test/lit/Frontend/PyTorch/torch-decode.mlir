@@ -1,6 +1,15 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
+// RUN: hip-mlir-opt %s | FileCheck %s
+
+// A single-token decode step keeps Linear and scaled dot-product attention as
+// whole Torch operations rather than their decompositions.
+
+// CHECK-LABEL: func.func @main
+// CHECK: torch.aten.linear
+// CHECK: torch.aten.scaled_dot_product_attention
+
 module {
   func.func @main(%arg0: !torch.vtensor<[16,16],f32>, %arg1: !torch.vtensor<[1,1,16],f32>, %arg2: !torch.vtensor<[16,16],f32>, %arg3: !torch.vtensor<[16,16],f32>, %arg4: !torch.vtensor<[4],si64>, %arg5: !torch.vtensor<[1],si64>, %arg6: !torch.vtensor<[1,2,4,8],f32>, %arg7: !torch.vtensor<[1,2,4,8],f32>, %arg8: !torch.vtensor<[32,16],f32>) -> (!torch.vtensor<[1,1,32],f32>, !torch.vtensor<[1,2,4,8],f32>, !torch.vtensor<[1,2,4,8],f32>) {
     %int16 = torch.constant.int 16

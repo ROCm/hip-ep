@@ -147,12 +147,6 @@ option(HIPDNN_EP_BUILD_GGML
 
 option(HIPDNN_EP_BUILD_PYTORCH
   "Build the native PyTorch frontend for hip-ep" OFF)
-option(HIPDNN_EP_BUILD_PYTORCH_TESTS
-  "Build and register the dedicated PyTorch frontend tests with CTest" OFF)
-if(HIPDNN_EP_BUILD_PYTORCH_TESTS AND NOT HIPDNN_EP_BUILD_PYTORCH)
-  message(FATAL_ERROR
-    "HIPDNN_EP_BUILD_PYTORCH_TESTS requires HIPDNN_EP_BUILD_PYTORCH=ON")
-endif()
 
 # Build rocMLIR/Triton (rocmlirTriton) in-tree as a subdirectory, reusing the
 # same LLVM/MLIR this project already resolves (see cmake/deps.cmake). When ON,
@@ -334,10 +328,6 @@ endif()
 
 if(HIPDNN_EP_BUILD_PYTORCH)
   add_subdirectory(lib/Frontend/PyTorch)
-endif()
-if(HIPDNN_EP_BUILD_PYTORCH_TESTS)
-  enable_testing()
-  add_subdirectory(test/pytorch)
 endif()
 
 # Finalize static compiler plugins: generate the registrar include and link

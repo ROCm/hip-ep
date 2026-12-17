@@ -18,6 +18,10 @@ namespace mlir::hip::pytorch {
 /// context. Fail if any operation or type remains outside the target.
 std::unique_ptr<Pass> createConvertTorchToHipPass();
 
+/// Register `convert-torch-to-hip` by name so hip-mlir-opt, and with it the
+/// PyTorch lit tests, can run the same lowering the Execution Provider runs.
+void registerConvertTorchToHipPass();
+
 /// Describe the registered ATen lowerings and the tested import policy.
 std::string buildTorchCapabilityDocument();
 
