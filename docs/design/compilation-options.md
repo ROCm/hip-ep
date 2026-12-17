@@ -36,20 +36,17 @@ Callers may pass `NULL` for `options_json` to accept all defaults when using the
 | `qmoe_expert_offload` | `bool` | `true` | With `skip_constant_data`, the fc1 / fc2 expert tables of every eligible QMoE stay on disk and the runtime serves them through the expert cache: all resident on the GPU when they fit in free memory, otherwise from a GPU slot cache. The EP sets it from the provider option `qmoe_expert_offload` (default on; `0`, `false`, `off`, `no` turn it off, which keeps the expert tables in the GPU constants like any other weight). At run time the provider option `qmoe_expert_gpu_budget_mb` replaces the free device memory budget, and `qmoe_expert_host_budget_mb` replaces the physical memory size and caps the budget at it minus 1 GB; together they simulate a smaller GPU and host on a larger machine. The host budget does not limit the OS file cache. |
 | `output_mode` | `OutputMode` enum | `LLVM_IR` | Per-model artifact format. `LLVM_IR` (default) emits OS-portable LLVM IR (serialized as `.bc`), JIT-loaded in-process by `LlvmIrJit`. `NATIVE` emits a per-OS native `.dll`/`.so` (runtime merged at producer time, linked via `DLLLinker`) loaded via `morphizen::Plugin` (`LoadLibrary`/`dlopen`). `NATIVE` requires the CMake option `HIPDNN_EP_ENABLE_NATIVE_ARTIFACTS` (default `OFF`). See [native-vs-ir-comparison.md](../native-vs-ir-comparison.md). |
 
-The QMoE slot cache uses prefill-aware Layer-Cycle Next-Use (LCNU-p). It
+The QMoE slot cache uses Layer-Cycle Next-Use (LCNU). It
 estimates an expert's next use from the cyclic MoE layer order and recent and
 cumulative routing frequency. On a miss, it fills any vacant slots first and
 then evicts the experts estimated to be needed farthest in the future. Every
 expert requested by the current callback is protected before eviction. The
 predictor lives in host memory and does not change slot capacity.
 
-The slot hook uses single-row callbacks as decode evidence. Multi-row
-callbacks advance the visit counters and contribute zero positive routing
-evidence. This estimates phases from shape, so single-token prefills and
-multi-token decode calls, including speculative or batched decode, can
-contribute different evidence than their application phases imply. History is
-local to the runtime session. See the [MoE-Infinity LCNU-p
-study](https://github.com/EfficientMoE/MoE-Infinity/blob/a306c25df26f0669d3d3636cf1e417e48bf057c1/benchmarks/cache_simulator/research/default_policy_study.md#2-eviction-prefill-aware-lcnu).
+Each callback advances the layer visit counter and contributes one hit per
+unique routed expert across all its rows. This applies in prefill and decode.
+History is local to the runtime session. See the [MoE-Infinity LCNU
+study](https://github.com/EfficientMoE/MoE-Infinity/blob/a306c25df26f0669d3d3636cf1e417e48bf057c1/benchmarks/cache_simulator/research/decode_policy_study.md#4-lcnu-layer-cycle-next-use).
 
 The default `LLVM_IR` format produces a single OS-portable `.bc` consumed by
 `LlvmIrJit`. The opt-in `NATIVE` format is per-OS and is intended for
