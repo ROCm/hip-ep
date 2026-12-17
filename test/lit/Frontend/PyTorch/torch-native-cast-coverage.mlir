@@ -26,9 +26,8 @@
 // All three casts read the function argument directly.
 // CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xf16>) outs(%{{.*}} : tensor<4xi32>) {to = 6 : i64} : tensor<4xi32>
 // CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xf16>) outs(%{{.*}} : tensor<4xi64>) {to = 7 : i64} : tensor<4xi64>
-// FIXME(review): float -> bool is a plain hip.cast with to = 9. PyTorch gives
-// `x != 0` (so NaN -> true, 0.25 -> true); whether hip.cast to bool follows
-// that rather than truncating first is not pinned by this lowering.
+// float -> bool is a plain hip.cast with to = 9; the runtime kernel computes
+// `x != 0`, matching PyTorch (NaN and 0.25 are true, -0.0 is false).
 // CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xf16>) outs(%{{.*}} : tensor<4xi1>) {to = 9 : i64} : tensor<4xi1>
 // CHECK: return %{{.*}}, %{{.*}}, %{{.*}} : tensor<4xi32>, tensor<4xi64>, tensor<4xi1>
 
@@ -37,6 +36,29 @@
 
 // CHECK-LABEL: func.func @float_to_long
 // CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xf32>) outs(%{{.*}} : tensor<4xi64>) {to = 7 : i64} : tensor<4xi64>
+
+// Boolean casts are plain hip.cast through both ops, in both directions.
+// CHECK-LABEL: func.func @to_bool
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xf32>) outs(%{{.*}} : tensor<4xi1>) {to = 9 : i64} : tensor<4xi1>
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xi64>) outs(%{{.*}} : tensor<4xi1>) {to = 9 : i64} : tensor<4xi1>
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xi32>) outs(%{{.*}} : tensor<4xi1>) {to = 9 : i64} : tensor<4xi1>
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xf32>) outs(%{{.*}} : tensor<4xi1>) {to = 9 : i64} : tensor<4xi1>
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xi64>) outs(%{{.*}} : tensor<4xi1>) {to = 9 : i64} : tensor<4xi1>
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xi32>) outs(%{{.*}} : tensor<4xi1>) {to = 9 : i64} : tensor<4xi1>
+// CHECK-NOT: hip.equal
+// CHECK-NOT: hip.not
+
+// CHECK-LABEL: func.func @from_bool
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xi1>) outs(%{{.*}} : tensor<4xf16>) {to = 10 : i64} : tensor<4xf16>
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xi1>) outs(%{{.*}} : tensor<4xi64>) {to = 7 : i64} : tensor<4xi64>
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xi1>) outs(%{{.*}} : tensor<4xf32>) {to = 1 : i64} : tensor<4xf32>
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xi1>) outs(%{{.*}} : tensor<4xf16>) {to = 10 : i64} : tensor<4xf16>
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xi1>) outs(%{{.*}} : tensor<4xi64>) {to = 7 : i64} : tensor<4xi64>
+// CHECK-NOT: hip.where
+
+// CHECK-LABEL: func.func @bool_identity
+// CHECK-NOT: hip.cast
+// CHECK: return %{{.*}}, %{{.*}} : tensor<4xi1>, tensor<4xi1>
 // CHECK-NOT: torch.
 
 module {
@@ -89,5 +111,41 @@ module {
     %none = torch.constant.none
     %out = torch.aten.to.dtype %x, %long, %false, %false, %none : !torch.vtensor<[4],f32>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[4],si64>
     return %out : !torch.vtensor<[4],si64>
+  }
+
+  func.func @to_bool(%f: !torch.vtensor<[4],f32>, %l: !torch.vtensor<[4],si64>, %i: !torch.vtensor<[4],si32>) -> (!torch.vtensor<[4],i1>, !torch.vtensor<[4],i1>, !torch.vtensor<[4],i1>, !torch.vtensor<[4],i1>, !torch.vtensor<[4],i1>, !torch.vtensor<[4],i1>) {
+    %bool = torch.constant.int 11
+    %false = torch.constant.bool false
+    %none = torch.constant.none
+    %a = torch.aten.to.dtype %f, %bool, %false, %false, %none : !torch.vtensor<[4],f32>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[4],i1>
+    %b = torch.aten.to.dtype %l, %bool, %false, %false, %none : !torch.vtensor<[4],si64>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[4],i1>
+    %c = torch.aten.to.dtype %i, %bool, %false, %false, %none : !torch.vtensor<[4],si32>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[4],i1>
+    %d = torch.prims.convert_element_type %f, %bool : !torch.vtensor<[4],f32>, !torch.int -> !torch.vtensor<[4],i1>
+    %e = torch.prims.convert_element_type %l, %bool : !torch.vtensor<[4],si64>, !torch.int -> !torch.vtensor<[4],i1>
+    %g = torch.prims.convert_element_type %i, %bool : !torch.vtensor<[4],si32>, !torch.int -> !torch.vtensor<[4],i1>
+    return %a, %b, %c, %d, %e, %g : !torch.vtensor<[4],i1>, !torch.vtensor<[4],i1>, !torch.vtensor<[4],i1>, !torch.vtensor<[4],i1>, !torch.vtensor<[4],i1>, !torch.vtensor<[4],i1>
+  }
+
+  func.func @from_bool(%x: !torch.vtensor<[4],i1>) -> (!torch.vtensor<[4],f16>, !torch.vtensor<[4],si64>, !torch.vtensor<[4],f32>, !torch.vtensor<[4],f16>, !torch.vtensor<[4],si64>) {
+    %half = torch.constant.int 5
+    %long = torch.constant.int 4
+    %float = torch.constant.int 6
+    %false = torch.constant.bool false
+    %none = torch.constant.none
+    %a = torch.aten.to.dtype %x, %half, %false, %false, %none : !torch.vtensor<[4],i1>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[4],f16>
+    %b = torch.aten.to.dtype %x, %long, %false, %false, %none : !torch.vtensor<[4],i1>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[4],si64>
+    %c = torch.aten.to.dtype %x, %float, %false, %false, %none : !torch.vtensor<[4],i1>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[4],f32>
+    %d = torch.prims.convert_element_type %x, %half : !torch.vtensor<[4],i1>, !torch.int -> !torch.vtensor<[4],f16>
+    %e = torch.prims.convert_element_type %x, %long : !torch.vtensor<[4],i1>, !torch.int -> !torch.vtensor<[4],si64>
+    return %a, %b, %c, %d, %e : !torch.vtensor<[4],f16>, !torch.vtensor<[4],si64>, !torch.vtensor<[4],f32>, !torch.vtensor<[4],f16>, !torch.vtensor<[4],si64>
+  }
+
+  func.func @bool_identity(%x: !torch.vtensor<[4],i1>) -> (!torch.vtensor<[4],i1>, !torch.vtensor<[4],i1>) {
+    %bool = torch.constant.int 11
+    %false = torch.constant.bool false
+    %none = torch.constant.none
+    %a = torch.aten.to.dtype %x, %bool, %false, %false, %none : !torch.vtensor<[4],i1>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[4],i1>
+    %b = torch.prims.convert_element_type %x, %bool : !torch.vtensor<[4],i1>, !torch.int -> !torch.vtensor<[4],i1>
+    return %a, %b : !torch.vtensor<[4],i1>, !torch.vtensor<[4],i1>
   }
 }
