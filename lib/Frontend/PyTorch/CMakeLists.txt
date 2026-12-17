@@ -50,6 +50,11 @@ if(UNIX AND NOT APPLE)
     "${CMAKE_CURRENT_SOURCE_DIR}/exports.map")
 endif()
 
-install(TARGETS hipep_pytorch RUNTIME DESTINATION bin LIBRARY DESTINATION lib)
+# ARCHIVE installs the Windows import library that consumers of the dllimport
+# header link against.
+install(TARGETS hipep_pytorch
+  RUNTIME DESTINATION bin
+  LIBRARY DESTINATION lib
+  ARCHIVE DESTINATION lib)
 install(FILES "${PROJECT_SOURCE_DIR}/include/hip-c/pytorch_backend.h"
   DESTINATION include/hip-c)
