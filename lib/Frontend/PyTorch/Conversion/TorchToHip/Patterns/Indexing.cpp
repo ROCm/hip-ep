@@ -600,8 +600,9 @@ LogicalResult lowerNearest(Operation *op, Value input, Value size,
     }
     auto indexType =
         RankedTensorType::get({outputExtent}, rewriter.getI64Type());
-    auto index = hip::ConstantOp::create(
-        rewriter, loc, indexType, DenseIntElementsAttr::get(indexType, indices));
+    auto index =
+        hip::ConstantOp::create(rewriter, loc, indexType,
+                                DenseIntElementsAttr::get(indexType, indices));
     shape[axis] = outputExtent;
     Value init = tensor::EmptyOp::create(rewriter, loc, shape,
                                          resultType.getElementType());

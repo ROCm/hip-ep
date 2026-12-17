@@ -251,10 +251,10 @@ class AxisExtremaLowering : public OpConversionPattern<TorchOp> {
         rewriter, loc, axesType, DenseIntElementsAttr::get(axesType, axes));
     Value init =
         tensor::EmptyOp::create(rewriter, loc, shape, result.getElementType());
-    auto reduced = HipOp::create(
-        rewriter, loc, context, input, axesValue, init,
-        rewriter.getI64IntegerAttr(keep), rewriter.getI64IntegerAttr(0),
-        rewriter.getDenseI64ArrayAttr(axes));
+    auto reduced = HipOp::create(rewriter, loc, context, input, axesValue, init,
+                                 rewriter.getI64IntegerAttr(keep),
+                                 rewriter.getI64IntegerAttr(0),
+                                 rewriter.getDenseI64ArrayAttr(axes));
     rewriter.replaceOp(op, reduced.getResultTensors());
     return success();
   }
@@ -308,8 +308,8 @@ class MaxAllLowering : public OpConversionPattern<TorchOp> {
     // The shared FP16/FP32 maximum reduction propagates NaNs. Producing the
     // scalar directly also keeps the result shape consistent with the ABI.
     auto maximum =
-        HipOp::create(rewriter, loc, context, input, axesValue,
-                      init, zero, zero, rewriter.getDenseI64ArrayAttr(axes));
+        HipOp::create(rewriter, loc, context, input, axesValue, init, zero,
+                      zero, rewriter.getDenseI64ArrayAttr(axes));
     rewriter.replaceOp(op, maximum.getResultTensors());
     return success();
   }
@@ -713,12 +713,11 @@ class ArgmaxLowering : public OpConversionPattern<Torch::AtenArgmaxOp> {
     Location loc = op.getLoc();
     Value init =
         tensor::EmptyOp::create(rewriter, loc, shape, rewriter.getI64Type());
-    Value result =
-        hip::ArgMaxOp::create(rewriter, loc, context, input,
-                              init, rewriter.getI64IntegerAttr(axis),
-                              rewriter.getI64IntegerAttr(keepDim),
-                              rewriter.getI64IntegerAttr(0))
-            ->getResult(0);
+    Value result = hip::ArgMaxOp::create(rewriter, loc, context, input, init,
+                                         rewriter.getI64IntegerAttr(axis),
+                                         rewriter.getI64IntegerAttr(keepDim),
+                                         rewriter.getI64IntegerAttr(0))
+                       ->getResult(0);
     rewriter.replaceOp(op, result);
     return success();
   }
@@ -765,8 +764,9 @@ class SoftmaxLowering : public OpConversionPattern<Torch::Aten_SoftmaxOp> {
     if (halfToFloat) {
       Value init = tensor::EmptyOp::create(rewriter, loc, result.getShape(),
                                            outputElement);
-      input = hip::CastOp::create(rewriter, loc, context, input, init,
-                                  rewriter.getI64IntegerAttr(hip::pytorch::kCastFloat32))
+      input = hip::CastOp::create(
+                  rewriter, loc, context, input, init,
+                  rewriter.getI64IntegerAttr(hip::pytorch::kCastFloat32))
                   ->getResult(0);
     }
     Value init = tensor::EmptyOp::create(rewriter, loc, result.getShape(),
@@ -820,9 +820,9 @@ class SoftmaxIntLowering : public OpConversionPattern<Torch::AtenSoftmaxIntOp> {
     if (inElement != outElement) {
       Value init =
           tensor::EmptyOp::create(rewriter, loc, result.getShape(), outElement);
-      input = hip::CastOp::create(rewriter, loc, context, input, init,
-                                  rewriter.getI64IntegerAttr(
-                                      hip::pytorch::kCastFloat32))
+      input = hip::CastOp::create(
+                  rewriter, loc, context, input, init,
+                  rewriter.getI64IntegerAttr(hip::pytorch::kCastFloat32))
                   ->getResult(0);
     }
     Value init =
