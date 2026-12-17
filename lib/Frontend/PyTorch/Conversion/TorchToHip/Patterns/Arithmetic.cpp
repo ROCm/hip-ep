@@ -14,6 +14,7 @@
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 #include "llvm/ADT/STLExtras.h"
 
+#include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -577,14 +578,86 @@ class DivFloorLowering
                                 rewriter.getI64IntegerAttr(float32Code))
                 ->getResult(0);
     }
-    Value divInit = tensor::EmptyOp::create(rewriter, loc, shape, f32);
-    Value quotient =
-        hip::DivOp::create(rewriter, loc, context, lhs, rhs, divInit)
-            ->getResult(0);
-    Value floorInit = tensor::EmptyOp::create(rewriter, loc, shape, f32);
-    auto floor = hip::FloorOp::create(rewriter, loc, resultType, context,
-                                      quotient, floorInit);
-    rewriter.replaceOp(op, floor->getResult(0));
+    // floor(a / b) is wrong in f32: the division rounds first, so 1.0 // 0.1
+    // gives 10.0 where PyTorch (div_floor_floating in ATen's BinaryOpsKernel)
+    // gives 9.0, because the exact quotient of the stored operands is just
+    // below 10. Following PyTorch, derive the quotient from the exact
+    // remainder (C fmod) instead, then fix up the sign, rounding and the
+    // zero/inf/NaN cases.
+    auto i1 = rewriter.getI1Type();
+    auto scalarType = RankedTensorType::get({}, f32);
+    auto constant = [&](float value) -> Value {
+      return hip::ConstantOp::create(
+                 rewriter, loc, scalarType,
+                 DenseElementsAttr::get(scalarType,
+                                        rewriter.getF32FloatAttr(value)))
+          ->getResult(0);
+    };
+    // Result extents of a broadcast between two values; every intermediate
+    // below is either full-shape or a rank-compatible operand of one.
+    auto broadcastShape = [&](Value x, Value y) {
+      SmallVector<int64_t> out;
+      bool ok = OpTrait::util::getBroadcastedShape(
+          cast<RankedTensorType>(x.getType()).getShape(),
+          cast<RankedTensorType>(y.getType()).getShape(), out);
+      assert(ok && "operands were validated as broadcast compatible");
+      (void)ok;
+      return out;
+    };
+    auto binary = [&](auto tag, Value x, Value y, Type element) -> Value {
+      using OpTy = decltype(tag);
+      Value init =
+          tensor::EmptyOp::create(rewriter, loc, broadcastShape(x, y), element);
+      return OpTy::create(rewriter, loc, context, x, y, init)->getResult(0);
+    };
+    auto unary = [&](auto tag, Value x, Type element) -> Value {
+      using OpTy = decltype(tag);
+      Value init = tensor::EmptyOp::create(
+          rewriter, loc, cast<RankedTensorType>(x.getType()).getShape(),
+          element);
+      return OpTy::create(rewriter, loc, context, x, init)->getResult(0);
+    };
+    auto select = [&](Value condition, Value yes, Value no) -> Value {
+      Value init = tensor::EmptyOp::create(rewriter, loc, shape, f32);
+      return hip::WhereOp::create(rewriter, loc, context, condition, yes, no,
+                                  init)
+          ->getResult(0);
+    };
+
+    Value zero = constant(0.0f);
+    Value one = constant(1.0f);
+    Value half = constant(0.5f);
+
+    Value quotient = binary(hip::DivOp(), lhs, rhs, f32);
+    Value modInit = tensor::EmptyOp::create(rewriter, loc, shape, f32);
+    Value mod = hip::ModOp::create(rewriter, loc, context, lhs, rhs, modInit,
+                                   rewriter.getI64IntegerAttr(1))
+                    ->getResult(0);
+    Value div =
+        binary(hip::DivOp(), binary(hip::SubOp(), lhs, mod, f32), rhs, f32);
+    // A non-zero remainder whose sign differs from the divisor's means the
+    // truncated quotient is one too high for floor.
+    Value signsDiffer =
+        unary(hip::NotOp(),
+              binary(hip::EqualOp(), binary(hip::LessOp(), rhs, zero, i1),
+                     binary(hip::LessOp(), mod, zero, i1), i1),
+              i1);
+    Value adjust =
+        binary(hip::AndOp(),
+               unary(hip::NotOp(), binary(hip::EqualOp(), mod, zero, i1), i1),
+               signsDiffer, i1);
+    div = select(adjust, binary(hip::SubOp(), div, one, f32), div);
+    Value floored = unary(hip::FloorOp(), div, f32);
+    Value roundUp = binary(hip::LessOp(), half,
+                           binary(hip::SubOp(), div, floored, f32), i1);
+    floored = select(roundUp, binary(hip::AddOp(), floored, one, f32), floored);
+    // A zero quotient keeps the sign of a / b (q * 0 is a signed zero).
+    floored = select(binary(hip::EqualOp(), div, zero, i1),
+                     binary(hip::MulOp(), quotient, zero, f32), floored);
+    // Division by zero follows the plain quotient (+-inf or NaN).
+    Value result =
+        select(binary(hip::EqualOp(), rhs, zero, i1), quotient, floored);
+    rewriter.replaceOp(op, result);
     return success();
   }
 };
