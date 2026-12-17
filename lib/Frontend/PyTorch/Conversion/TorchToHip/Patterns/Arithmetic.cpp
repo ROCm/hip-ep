@@ -139,12 +139,13 @@ class BinaryLowering : public OpConversionPattern<TorchOp> {
     if constexpr (std::is_same_v<TorchOp, Torch::AtenAddTensorOp> ||
                   std::is_same_v<TorchOp, Torch::AtenSubTensorOp>) {
       if (!isUnitAlpha(op.getAlpha()))
-        return op.emitOpError("requires a constant alpha of 1");
+        return rewriter.notifyMatchFailure(op,
+                                           "requires a constant alpha of 1");
     }
 
     FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
     if (failed(ctxOrFailure))
-      return op.emitOpError("requires a leading HIP context argument");
+      return failure();
     Value lhs = adaptor.getSelf();
     Value rhs = adaptor.getOther();
     auto lhsType = dyn_cast<RankedTensorType>(lhs.getType());
@@ -154,7 +155,7 @@ class BinaryLowering : public OpConversionPattern<TorchOp> {
             op.getResult());
     if (!lhsType || !rhsType || !resultType || !lhsType.hasStaticShape() ||
         !rhsType.hasStaticShape() || !resultType.hasStaticShape())
-      return op.emitOpError("requires static tensors");
+      return rewriter.notifyMatchFailure(op, "requires static tensors");
     Type element = resultType.getElementType();
     auto canPromote = [element](Type source) {
       return source == element ||
@@ -178,12 +179,14 @@ class BinaryLowering : public OpConversionPattern<TorchOp> {
          !isIntegerSub && !isBFloatBinary) ||
         !canPromote(lhsType.getElementType()) ||
         (!canPromote(rhsType.getElementType()) && !isHalfDivInteger))
-      return op.emitOpError("unsupported result type or operand promotion");
+      return rewriter.notifyMatchFailure(
+          op, "unsupported result type or operand promotion");
     FailureOr<SmallVector<int64_t>> broadcast = hip::pytorch::inferBroadcast(
         op.getLoc(), lhsType.getShape(), rhsType.getShape());
     if (failed(broadcast) ||
         ArrayRef<int64_t>(*broadcast) != resultType.getShape())
-      return op.emitOpError("has incompatible broadcast shapes");
+      return rewriter.notifyMatchFailure(op,
+                                         "has incompatible broadcast shapes");
     ArrayRef<int64_t> shape = *broadcast;
     // Validate the whole broadcast up front: nothing below may fail once the
     // first op is created, and a zero extent must not be reported as a volume

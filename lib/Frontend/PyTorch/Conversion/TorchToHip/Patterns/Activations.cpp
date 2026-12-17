@@ -72,25 +72,28 @@ class ActivationLowering : public OpConversionPattern<TorchOp> {
                   ConversionPatternRewriter &rewriter) const override {
     FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
     if (failed(ctxOrFailure))
-      return op.emitOpError("requires a leading HIP context argument");
+      return failure();
 
     Value input = adaptor.getSelf();
     auto type =
         this->getTypeConverter()->template convertType<RankedTensorType>(
             op.getResult());
     if (!type || !type.hasStaticShape() || type != input.getType())
-      return op.emitOpError("requires matching static input and result shapes");
+      return rewriter.notifyMatchFailure(
+          op, "requires matching static input and result shapes");
     Type element = type.getElementType();
     const bool isBFloatActivation =
         element.isBF16() && (std::is_same_v<TorchOp, Torch::AtenSigmoidOp> ||
                              std::is_same_v<TorchOp, Torch::AtenReluOp>);
     if (!element.isF16() && !element.isF32() && !isBFloatActivation)
-      return op.emitOpError("unsupported activation tensor dtype");
+      return rewriter.notifyMatchFailure(op,
+                                         "unsupported activation tensor dtype");
     Location loc = op.getLoc();
     Value context = *ctxOrFailure;
     if constexpr (std::is_same_v<TorchOp, Torch::AtenReluOp>) {
       if (type.getRank() > 4)
-        return op.emitOpError("requires a ReLU tensor of rank up to four");
+        return rewriter.notifyMatchFailure(
+            op, "requires a ReLU tensor of rank up to four");
       if (element.isBF16()) {
         // BF16 to FP32 is exact. Compare in FP32, then select the original
         // BF16 input so NaN payloads and signed zero are retained.
