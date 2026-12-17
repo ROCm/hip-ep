@@ -21,6 +21,7 @@ extern "C" {
 #define HIPEP_PYTORCH_API __attribute__((visibility("default")))
 #endif
 
+/* Matches the "schema" of the capabilities document; bump both together. */
 #define HIPEP_PYTORCH_ABI_VERSION 3u
 
 enum hipep_pytorch_status {
@@ -61,13 +62,23 @@ HIPEP_PYTORCH_API const char *hipep_pytorch_capabilities_json(void);
  * Compile UTF-8 textual Torch MLIR from torch-mlir (or tensor HIP MLIR). Input
  * order is the entry function's argument order. The caller retains ownership
  * of the source buffer. On success, out receives an owned executable.
+ * Malformed MLIR returns HIPEP_PYTORCH_INVALID_ARGUMENT; a graph the frontend
+ * cannot lower or compile returns HIPEP_PYTORCH_UNSUPPORTED.
  */
 HIPEP_PYTORCH_API int32_t
 hipep_pytorch_compile_mlir(const char *data, size_t size, int32_t device,
                            hipep_pytorch_executable **out);
 
-/* Return the compiled output descriptor. Its arrays live with the executable.
+/*
+ * Return the compiled input or output descriptor. Indices follow the entry
+ * function's arguments and results; its arrays live with the executable.
+ * Every tensor is contiguous (row-major) with static sizes. run_graph's
+ * buffers must have exactly these dtypes, sizes and layout.
  */
+HIPEP_PYTORCH_API int32_t
+hipep_pytorch_get_input_desc(const hipep_pytorch_executable *executable,
+                             uint32_t index, hipep_pytorch_tensor_desc *out);
+
 HIPEP_PYTORCH_API int32_t
 hipep_pytorch_get_output_desc(const hipep_pytorch_executable *executable,
                               uint32_t index, hipep_pytorch_tensor_desc *out);
