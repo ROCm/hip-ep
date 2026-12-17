@@ -382,6 +382,13 @@ HIP_KERNEL_API int hip_elementwise_where(
     const int64_t* out_shape,  int64_t out_rank,
     int hip_dtype);
 
+/* Shapes are host arrays of length rank, with binary inputs left-padded
+ * with ones. Kind values are defined in hip/bitwise_abi.h. */
+HIP_KERNEL_API int hip_elementwise_bitwise(
+    void *stream, const void *a, const void *b, void *output,
+    const int64_t *a_shape, const int64_t *b_shape, const int64_t *out_shape,
+    int64_t rank, int32_t element_bytes, int32_t kind);
+
 /* =========================================================================
  * Quantized elementwise (Q(DQ(A) [OP] DQ(B))), OP belongs to {+,-,*,/}
  * =========================================================================

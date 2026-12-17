@@ -56,6 +56,10 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | And | Custom HIP kernel |
 | Or | Custom HIP kernel |
 | Xor | Decomposed to `Not(Equal(A, B))` on boolean operands |
+| BitwiseAnd | custom HIP kernel |
+| BitwiseOr | custom HIP kernel |
+| BitwiseXor | custom HIP kernel |
+| BitwiseNot | custom HIP kernel  |
 | Abs | Custom HIP kernel |
 | Cos | Custom HIP kernel |
 | Erf | Custom HIP kernel |
