@@ -363,9 +363,11 @@ kind. The pass makes a plan for every anchor
 first, and then outlines the plans. Every anchor goes through the same
 planning steps below.
 
-A rank-2 `hip.matmul` or `hip.gemm` of dequantizes becomes `hip.quant_matmul`
-on the quantized operands (`planDequantizedMatMul`), as the conv does. The
-input is a per-tensor i8 or u8 dequantize with inline parameters, and B an
+A `hip.matmul` or `hip.gemm` of dequantizes becomes `hip.quant_matmul` on the
+quantized operands (`planDequantizedMatMul`), as the conv does. The matmul
+has rank 2, or rank 3 or 4 with equal batch dimensions and no broadcast, as in
+attention; a batched matmul has per-tensor scales and no zero-point correction.
+The input is a per-tensor i8 or u8 dequantize with inline parameters, and B an
 i8 dequantize with zero point 0 and inline per-tensor or per-column scales. A
 gemm has alpha = beta = 1, no transA, and a constant C (an f32 constant or a
 dequantize of inline integers). The kernel adds the zero-point correction
@@ -373,7 +375,7 @@ dequantize of inline integers). The kernel adds the zero-point correction
 `a_scale * b_scale`, and adds C in f32. With transB, an inline B is transposed
 at compile time, and any other B by a `hip.transpose` that the kernel reads as
 an input view, because `hip.quant_matmul` has no transB. Anything
-else, and any operand of rank above 2, keeps the float matmul.
+else keeps the float matmul.
 
 ### Input views
 

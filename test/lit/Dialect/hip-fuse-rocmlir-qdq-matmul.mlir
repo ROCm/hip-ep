@@ -304,3 +304,75 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<4x8xi8>, %w: tensor<6x8xi8>
           saturate = 1 : i64} : tensor<4x6xi8>
   return %y : tensor<4x6xi8>
 }
+
+// -----
+
+// Attention matmuls of two activations, with batch dimensions: the integer
+// matmul keeps the batches, and both operands are kernel inputs.
+
+// CHECK-LABEL: func.func @mlir_quant_matmul_{{[a-z0-9_]+}}
+// CHECK-SAME: %[[X:[^:]*]]: tensor<2x3x4x8xi8>, %[[W:[^:]*]]: tensor<2x3x8x5xi8>)
+// CHECK: hip.quant_matmul(%{{.*}}) ins(%[[X]], %[[W]] : tensor<2x3x4x8xi8>, tensor<2x3x8x5xi8>) outs(%{{.*}} : tensor<2x3x4x5xi32>)
+// CHECK: hip.quantize_linear
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.matmul
+func.func @main_graph(%ctx: !hip.context, %x: tensor<2x3x4x8xi8>, %w: tensor<2x3x8x5xi8>)
+    -> tensor<2x3x4x5xi8> {
+  %as = hip.constant {value = dense<0.5> : tensor<f32>} : tensor<f32>
+  %az = hip.constant {value = dense<0> : tensor<i8>} : tensor<i8>
+  %ae = tensor.empty() : tensor<2x3x4x8xf32>
+  %ad = hip.dequantize_linear(%ctx) ins(%x, %as : tensor<2x3x4x8xi8>, tensor<f32>)
+          zero_point(%az : tensor<i8>) outs(%ae : tensor<2x3x4x8xf32>)
+          {axis = 1 : i64, block_size = 0 : i64} : tensor<2x3x4x8xf32>
+  %bs = hip.constant {value = dense<0.25> : tensor<f32>} : tensor<f32>
+  %bz = hip.constant {value = dense<0> : tensor<i8>} : tensor<i8>
+  %be = tensor.empty() : tensor<2x3x8x5xf32>
+  %bd = hip.dequantize_linear(%ctx) ins(%w, %bs : tensor<2x3x8x5xi8>, tensor<f32>)
+          zero_point(%bz : tensor<i8>) outs(%be : tensor<2x3x8x5xf32>)
+          {axis = 1 : i64, block_size = 0 : i64} : tensor<2x3x8x5xf32>
+  %ge = tensor.empty() : tensor<2x3x4x5xf32>
+  %g = hip.matmul(%ctx) ins(%ad, %bd : tensor<2x3x4x8xf32>, tensor<2x3x8x5xf32>)
+         outs(%ge : tensor<2x3x4x5xf32>) : tensor<2x3x4x5xf32>
+  %ys = hip.constant {value = dense<0.25> : tensor<f32>} : tensor<f32>
+  %yz = hip.constant {value = dense<0> : tensor<i8>} : tensor<i8>
+  %ye = tensor.empty() : tensor<2x3x4x5xi8>
+  %y = hip.quantize_linear(%ctx) ins(%g, %ys : tensor<2x3x4x5xf32>, tensor<f32>)
+         zero_point(%yz : tensor<i8>) outs(%ye : tensor<2x3x4x5xi8>)
+         {axis = 1 : i64, block_size = 0 : i64, precision = 0 : i64,
+          saturate = 1 : i64} : tensor<2x3x4x5xi8>
+  return %y : tensor<2x3x4x5xi8>
+}
+
+// -----
+
+// A batched matmul has no per-column correction, so a non-zero input zero
+// point keeps the float matmul.
+
+// CHECK: hip.matmul(
+// CHECK-NOT: hip.quant_matmul
+func.func @main_graph(%ctx: !hip.context, %x: tensor<2x3x4x8xi8>, %w: tensor<2x3x8x5xi8>)
+    -> tensor<2x3x4x5xi8> {
+  %as = hip.constant {value = dense<0.5> : tensor<f32>} : tensor<f32>
+  %az = hip.constant {value = dense<3> : tensor<i8>} : tensor<i8>
+  %ae = tensor.empty() : tensor<2x3x4x8xf32>
+  %ad = hip.dequantize_linear(%ctx) ins(%x, %as : tensor<2x3x4x8xi8>, tensor<f32>)
+          zero_point(%az : tensor<i8>) outs(%ae : tensor<2x3x4x8xf32>)
+          {axis = 1 : i64, block_size = 0 : i64} : tensor<2x3x4x8xf32>
+  %bs = hip.constant {value = dense<0.25> : tensor<f32>} : tensor<f32>
+  %bz = hip.constant {value = dense<0> : tensor<i8>} : tensor<i8>
+  %be = tensor.empty() : tensor<2x3x8x5xf32>
+  %bd = hip.dequantize_linear(%ctx) ins(%w, %bs : tensor<2x3x8x5xi8>, tensor<f32>)
+          zero_point(%bz : tensor<i8>) outs(%be : tensor<2x3x8x5xf32>)
+          {axis = 1 : i64, block_size = 0 : i64} : tensor<2x3x8x5xf32>
+  %ge = tensor.empty() : tensor<2x3x4x5xf32>
+  %g = hip.matmul(%ctx) ins(%ad, %bd : tensor<2x3x4x8xf32>, tensor<2x3x8x5xf32>)
+         outs(%ge : tensor<2x3x4x5xf32>) : tensor<2x3x4x5xf32>
+  %ys = hip.constant {value = dense<0.25> : tensor<f32>} : tensor<f32>
+  %yz = hip.constant {value = dense<0> : tensor<i8>} : tensor<i8>
+  %ye = tensor.empty() : tensor<2x3x4x5xi8>
+  %y = hip.quantize_linear(%ctx) ins(%g, %ys : tensor<2x3x4x5xf32>, tensor<f32>)
+         zero_point(%yz : tensor<i8>) outs(%ye : tensor<2x3x4x5xi8>)
+         {axis = 1 : i64, block_size = 0 : i64, precision = 0 : i64,
+          saturate = 1 : i64} : tensor<2x3x4x5xi8>
+  return %y : tensor<2x3x4x5xi8>
+}
