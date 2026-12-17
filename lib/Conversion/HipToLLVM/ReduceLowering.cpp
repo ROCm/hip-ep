@@ -139,7 +139,14 @@ struct ReduceOpLowering : public ConvertOpToLLVMPattern<OpTy> {
     auto axesType = cast<MemRefType>(op.getAxes().getType());
     auto outputType = cast<MemRefType>(op.getOutput().getType());
 
-    int64_t dataTypeEnum = getHipdnnDataType(dataType.getElementType());
+    // A bool (i1) buffer holds one byte per element, so min (logical and) and
+    // max (logical or) reduce it as ui8.
+    Type elementType = dataType.getElementType();
+    bool boolMinMax =
+        elementType.isInteger(1) && (StringRef(opName) == "reduce_min" ||
+                                     StringRef(opName) == "reduce_max");
+    int64_t dataTypeEnum = boolMinMax ? int64_t(HIPDNN_EP_DATATYPE_UINT8)
+                                      : getHipdnnDataType(elementType);
     if (dataTypeEnum < 0) {
       std::string msg = "unsupported element type for hip.";
       msg += opName;
