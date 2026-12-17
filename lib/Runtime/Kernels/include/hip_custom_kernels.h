@@ -879,7 +879,7 @@ HIP_KERNEL_API int hip_elementwise_mod(
     int hip_dtype,
     int fmod_flag);
 
-/* Broadcasting binary elementwise (Add / Mul / Min / Max), 4-D operands.
+/* Broadcasting binary elementwise (Add / Mul / Min / Max / Div), 4-D operands.
  *
  * Each operand is described by a 4-element int64 shape array (the lowering
  * left-pads ranks < 4 with leading 1s). NumPy/ONNX broadcasting is applied
@@ -889,7 +889,7 @@ HIP_KERNEL_API int hip_elementwise_mod(
  * Replaces MIOpen's miopenOpTensor for the float/half path, which is
  * pathologically slow on gfx1151 for vision-encoder elementwise shapes.
  *
- *   op: 0 = add, 1 = mul, 2 = min, 3 = max
+ *   op: 0 = add, 1 = mul, 2 = min, 3 = max, 4 = div
  *
  * Supported hip_dtype: HIP_DTYPE_FLOAT32, HIP_DTYPE_FLOAT16,
  * HIP_DTYPE_BFLOAT16. f16/bf16 are computed in float and rounded to nearest
