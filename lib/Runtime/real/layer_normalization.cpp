@@ -202,3 +202,109 @@ int wrap_skip_layer_norm(RuntimeState *state, void *input, void *skip,
       stream, input, skip, gamma, beta, bias, output, input_skip_bias_sum,
       outer, skip_rows, gamma_num_elements, epsilon, round_sum, hip_dtype));
 }
+
+// hip.qskip_layer_norm: wrap_skip_layer_norm with a quantized `skip`
+// (DequantizeLinear folded in) and, when output_scale != 0, a quantized
+// `output` (QuantizeLinear folded in). fp32 only, per-tensor 8-bit parameters.
+int wrap_qskip_layer_norm(RuntimeState *state, void *input, void *skip,
+                          void *gamma, void *beta, void *bias, void *output,
+                          void *input_skip_bias_sum, int64_t input_num_elements,
+                          int64_t skip_num_elements, int64_t gamma_num_elements,
+                          float epsilon, int32_t round_sum, float skip_scale,
+                          int64_t skip_zp, int64_t skip_unsigned,
+                          float output_scale, int64_t output_zp,
+                          int64_t output_unsigned) {
+  OP_PROFILE(
+      "qskip_layernorm",
+      [&] {
+        char b[64];
+        int64_t outer = gamma_num_elements > 0
+                            ? input_num_elements / gamma_num_elements
+                            : 0;
+        snprintf(b, sizeof(b), "%lldx%lld:%s", (long long)outer,
+                 (long long)gamma_num_elements,
+                 output_scale != 0.0f ? "q" : "f32");
+        return std::string(b);
+      },
+      state);
+
+  auto finish = [&](int status) {
+    if (status != 0)
+      hipdnn_ep_state_set_error_flag(state, status);
+    return status;
+  };
+  if (input_num_elements == 0)
+    return 0;
+  if (!state || !input || !skip || !gamma || !output) {
+    RUNTIME_DEBUG_LOG("[REAL] wrap_qskip_layer_norm: null required arg\n");
+    return finish(-1);
+  }
+  if (gamma_num_elements <= 0 || input_num_elements % gamma_num_elements != 0 ||
+      skip_num_elements <= 0 || skip_num_elements % gamma_num_elements != 0 ||
+      input_num_elements % skip_num_elements != 0) {
+    fprintf(stderr,
+            "[REAL] wrap_qskip_layer_norm: input_num(%lld), skip_num(%lld) "
+            "and gamma_num(%lld) do not tile\n",
+            (long long)input_num_elements, (long long)skip_num_elements,
+            (long long)gamma_num_elements);
+    return finish(-1);
+  }
+  void *stream = hipdnn_ep_state_get_stream(state);
+  return finish(hip_qskip_layer_norm(
+      stream, input, skip, gamma, beta, bias, output, input_skip_bias_sum,
+      input_num_elements / gamma_num_elements,
+      skip_num_elements / gamma_num_elements, gamma_num_elements, epsilon,
+      round_sum, skip_scale, static_cast<int>(skip_zp),
+      static_cast<int>(skip_unsigned), output_scale,
+      static_cast<int>(output_zp), static_cast<int>(output_unsigned)));
+}
+
+// hip.qlayer_norm: wrap_layer_normalization (fp32) with an 8-bit per-tensor
+// quantized input (DequantizeLinear folded in) and, when output_scale != 0, an
+// 8-bit quantized output (QuantizeLinear folded in).
+int wrap_qlayer_norm(RuntimeState *state, void *input, void *gamma, void *beta,
+                     void *output, int64_t input_num_elements,
+                     int64_t gamma_num_elements, float epsilon,
+                     float input_scale, int64_t input_zp,
+                     int64_t input_unsigned, float output_scale,
+                     int64_t output_zp, int64_t output_unsigned) {
+  OP_PROFILE(
+      "qlayernorm",
+      [&] {
+        char b[64];
+        int64_t outer = gamma_num_elements > 0
+                            ? input_num_elements / gamma_num_elements
+                            : 0;
+        snprintf(b, sizeof(b), "%lldx%lld:%s", (long long)outer,
+                 (long long)gamma_num_elements,
+                 output_scale != 0.0f ? "q" : "f32");
+        return std::string(b);
+      },
+      state);
+
+  auto finish = [&](int status) {
+    if (status != 0)
+      hipdnn_ep_state_set_error_flag(state, status);
+    return status;
+  };
+  if (input_num_elements == 0)
+    return 0;
+  if (!state || !input || !gamma || !output) {
+    RUNTIME_DEBUG_LOG("[REAL] wrap_qlayer_norm: null required arg\n");
+    return finish(-1);
+  }
+  if (gamma_num_elements <= 0 || input_num_elements % gamma_num_elements != 0) {
+    fprintf(stderr,
+            "[REAL] wrap_qlayer_norm: input_num(%lld) not a multiple of "
+            "gamma_num(%lld)\n",
+            (long long)input_num_elements, (long long)gamma_num_elements);
+    return finish(-1);
+  }
+  void *stream = hipdnn_ep_state_get_stream(state);
+  return finish(hip_qlayer_norm(
+      stream, input, gamma, beta, output,
+      input_num_elements / gamma_num_elements, gamma_num_elements, epsilon,
+      input_scale, static_cast<int>(input_zp), static_cast<int>(input_unsigned),
+      output_scale, static_cast<int>(output_zp),
+      static_cast<int>(output_unsigned)));
+}

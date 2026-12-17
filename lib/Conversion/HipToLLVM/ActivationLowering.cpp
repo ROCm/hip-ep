@@ -713,6 +713,73 @@ struct MiopenSoftmaxOpLowering
   }
 };
 
+// hip.qsoftmax(%ctx) ins(%input) outs(%output) {scales, zero points}
+//   -> wrap_qsoftmax(state, input, output, rows, cols, input_scale, input_zp,
+//                    input_unsigned, output_scale, output_zp, output_unsigned)
+// Rows and columns as for hip.miopen.softmax (softmax over the last axis).
+struct QSoftmaxOpLowering : public ConvertOpToLLVMPattern<QSoftmaxOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(QSoftmaxOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    ModuleOp module = op->getParentOfType<ModuleOp>();
+    Type ptrType = getPtrType();
+    Type indexType = getIndexType();
+    Type i32Type = rewriter.getI32Type();
+    Type f32Type = rewriter.getF32Type();
+
+    auto inputType = cast<MemRefType>(op.getInput().getType());
+    auto outputType = cast<MemRefType>(op.getOutput().getType());
+    int rank = inputType.getRank();
+    if (rank < 1)
+      return op.emitOpError("expected rank >= 1");
+
+    SmallVector<Type> paramTypes = {ptrType,   ptrType,   ptrType,   indexType,
+                                    indexType, f32Type,   indexType, indexType,
+                                    f32Type,   indexType, indexType};
+    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+        rewriter, module, kWrapQSoftmax, paramTypes, i32Type);
+    if (failed(funcOp))
+      return failure();
+
+    MemRefDescriptor inputDesc(adaptor.getInput());
+    Value cols = inputDesc.size(rewriter, loc, rank - 1);
+    Value rows = LLVM::ConstantOp::create(
+        rewriter, loc, indexType, rewriter.getIntegerAttr(indexType, 1));
+    for (int i : llvm::seq(0, rank - 1))
+      rows = LLVM::MulOp::create(rewriter, loc, rows,
+                                 inputDesc.size(rewriter, loc, i));
+
+    auto indexConst = [&](int64_t v) -> Value {
+      return LLVM::ConstantOp::create(rewriter, loc, indexType,
+                                      rewriter.getIntegerAttr(indexType, v));
+    };
+    auto f32Const = [&](llvm::APFloat v) -> Value {
+      return LLVM::ConstantOp::create(
+          rewriter, loc, f32Type, rewriter.getF32FloatAttr(v.convertToFloat()));
+    };
+
+    SmallVector<Value> args = {
+        adaptor.getCtx(),
+        extractContiguousMemRefPtr(adaptor.getInput(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getOutput(), rewriter, loc),
+        rows,
+        cols,
+        f32Const(op.getInputScale()),
+        indexConst(op.getInputZp()),
+        indexConst(inputType.getElementType().isUnsignedInteger() ? 1 : 0),
+        f32Const(op.getOutputScale()),
+        indexConst(op.getOutputZp()),
+        indexConst(outputType.getElementType().isUnsignedInteger() ? 1 : 0)};
+
+    LLVM::CallOp::create(rewriter, loc, *funcOp, args);
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 // hip.scaled_masked_softmax(ctx, input, row_ids, col_ids, output)
 //   -> hip_scaled_masked_softmax(state, input, row_ids, col_ids, output,
 //                                outer, R, C, row_ids_len, col_ids_len,
@@ -879,8 +946,8 @@ void populateActivationLoweringPatterns(const LLVMTypeConverter &converter,
   patterns.add<SoftplusOpLowering, GeluOpLowering, LeakyReluOpLowering,
                PReluOpLowering, LRNOpLowering, SwishOpLowering, PowOpLowering,
                SwigluOpLowering, GegluOpLowering, SiluOpLowering,
-               MiopenSoftmaxOpLowering, ScaledMaskedSoftmaxOpLowering>(
-      converter);
+               MiopenSoftmaxOpLowering, QSoftmaxOpLowering,
+               ScaledMaskedSoftmaxOpLowering>(converter);
 }
 
 } // namespace hip

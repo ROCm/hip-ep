@@ -1775,6 +1775,29 @@ int wrap_skip_layer_norm(RuntimeState *state, void *input, void *skip,
                          int64_t element_size_bytes, float epsilon,
                          int32_t round_sum);
 
+// hip.qskip_layer_norm: wrap_skip_layer_norm (fp32) with an 8-bit per-tensor
+// quantized skip (DequantizeLinear folded in) and, when output_scale != 0, an
+// 8-bit quantized output (QuantizeLinear folded in). The unsigned flags select
+// uint8 over int8.
+int wrap_qskip_layer_norm(RuntimeState *state, void *input, void *skip,
+                          void *gamma, void *beta, void *bias, void *output,
+                          void *input_skip_bias_sum, int64_t input_num_elements,
+                          int64_t skip_num_elements, int64_t gamma_num_elements,
+                          float epsilon, int32_t round_sum, float skip_scale,
+                          int64_t skip_zp, int64_t skip_unsigned,
+                          float output_scale, int64_t output_zp,
+                          int64_t output_unsigned);
+
+// hip.qlayer_norm: wrap_layer_normalization (fp32, output only) with an 8-bit
+// per-tensor quantized input (DequantizeLinear folded in) and, when
+// output_scale != 0, an 8-bit quantized output (QuantizeLinear folded in).
+int wrap_qlayer_norm(RuntimeState *state, void *input, void *gamma, void *beta,
+                     void *output, int64_t input_num_elements,
+                     int64_t gamma_num_elements, float epsilon,
+                     float input_scale, int64_t input_zp,
+                     int64_t input_unsigned, float output_scale,
+                     int64_t output_zp, int64_t output_unsigned);
+
 // InstanceNormalization: y = scale * (x - mean) / sqrt(var + epsilon) + B
 // with mean/var over spatial axes of each (N, C) slice. Input is (N,C,D1..Dn).
 int wrap_instance_normalization(RuntimeState *state, void *input, void *scale,
@@ -2575,6 +2598,14 @@ int wrap_tanh(RuntimeState *state, void *input, void *output,
 // data_type: HIPDNN_EP_DATATYPE_* (supports FLOAT, HALF, BFLOAT16)
 int hip_softmax_typed(RuntimeState *state, const void *input, void *output,
                       int64_t rows, int64_t cols, int64_t data_type);
+
+// DequantizeLinear -> softmax over the last axis -> QuantizeLinear in one
+// kernel (hip.qsoftmax): 8-bit per-tensor parameters on both sides over a
+// contiguous [rows, cols] buffer. The unsigned flags select uint8 over int8.
+int wrap_qsoftmax(RuntimeState *state, const void *input, void *output,
+                  int64_t rows, int64_t cols, float input_scale,
+                  int64_t input_zp, int64_t input_unsigned, float output_scale,
+                  int64_t output_zp, int64_t output_unsigned);
 
 int wrap_log(RuntimeState *state, void *input, void *output,
              int64_t num_elements, int64_t data_type);

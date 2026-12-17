@@ -40,6 +40,7 @@
 #include "matmul_nbits_group.hpp"
 #include "pad_pad_fusion.hpp"
 #include "patch_embed_conv_to_gemm.hpp"
+#include "qdq_norm_softmax_fusion.hpp"
 #include "reduce_chain_fusion.hpp"
 #include "scaled_masked_softmax_fusion.hpp"
 #include "swiglu_fusion.hpp"
@@ -1377,6 +1378,11 @@ constexpr unsigned kPadPadFusionBenefit = 1;
 /// The only pattern rooted at `hip.miopen.softmax`.
 constexpr unsigned kScaledMaskedSoftmaxFusionBenefit = 1;
 
+/// Rooted at `hip.miopen.softmax` and `hip.skip_layer_norm`. Disjoint from
+/// the scaled-masked-softmax pattern: that one needs a `hip.where` behind the
+/// softmax's input, this one a `hip.dequantize_linear`.
+constexpr unsigned kQdqNormSoftmaxFusionBenefit = 1;
+
 /// The only pattern rooted at `hip.reduce_sum`, `hip.reduce_mean`,
 /// `hip.reduce_max` and `hip.reduce_min`.
 constexpr unsigned kReduceChainFusionBenefit = 1;
@@ -1419,6 +1425,8 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
       patterns, mlir::PatternBenefit(kLinearAttentionGroupFoldBenefit));
   populateScaledMaskedSoftmaxFusionPattern(
       patterns, mlir::PatternBenefit(kScaledMaskedSoftmaxFusionBenefit));
+  populateQdqNormSoftmaxFusionPatterns(
+      patterns, mlir::PatternBenefit(kQdqNormSoftmaxFusionBenefit));
   populatePadPadFusionPattern(patterns,
                               mlir::PatternBenefit(kPadPadFusionBenefit));
   populateVisionAttentionFusionPattern(

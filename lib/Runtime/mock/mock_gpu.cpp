@@ -2072,6 +2072,29 @@ extern "C" int hip_softmax_typed(RuntimeState *state, const void *input,
 }
 
 // Signature must match lib/Runtime/real/activation.cpp.
+extern "C" int wrap_qsoftmax(RuntimeState *state, const void *input,
+                             void *output, int64_t rows, int64_t cols,
+                             float input_scale, int64_t input_zp,
+                             int64_t input_unsigned, float output_scale,
+                             int64_t output_zp, int64_t output_unsigned) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_qsoftmax\n");
+    return -1;
+  }
+  (void)input;
+  (void)output;
+  (void)input_scale;
+  (void)input_zp;
+  (void)input_unsigned;
+  (void)output_scale;
+  (void)output_zp;
+  (void)output_unsigned;
+  MOCK_PRINT("[MOCK] wrap_qsoftmax(rows=%lld, cols=%lld)\n", (long long)rows,
+             (long long)cols);
+  return 0;
+}
+
+// Signature must match lib/Runtime/real/activation.cpp.
 extern "C" int hip_scaled_masked_softmax(
     RuntimeState *state, const void *input, const void *row_ids,
     const void *col_ids, void *output, int64_t outer, int64_t rows,
@@ -3751,6 +3774,65 @@ int wrap_skip_layer_norm(RuntimeState *state, void *input, void *skip,
              epsilon, beta ? "yes" : "null", bias ? "yes" : "null",
              input_skip_bias_sum ? "yes" : "null");
 
+  return 0;
+}
+
+int wrap_qskip_layer_norm(RuntimeState *state, void *input, void *skip,
+                          void *gamma, void *beta, void *bias, void *output,
+                          void *input_skip_bias_sum, int64_t input_num_elements,
+                          int64_t skip_num_elements, int64_t gamma_num_elements,
+                          float epsilon, int32_t round_sum, float skip_scale,
+                          int64_t skip_zp, int64_t skip_unsigned,
+                          float output_scale, int64_t output_zp,
+                          int64_t output_unsigned) {
+  (void)input;
+  (void)skip;
+  (void)gamma;
+  (void)beta;
+  (void)bias;
+  (void)output;
+  (void)input_skip_bias_sum;
+  (void)round_sum;
+  (void)skip_scale;
+  (void)skip_zp;
+  (void)skip_unsigned;
+  (void)output_zp;
+  (void)output_unsigned;
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_qskip_layer_norm\n");
+    return -1;
+  }
+  MOCK_PRINT("[MOCK] wrap_qskip_layer_norm(input_num_elements=%lld, "
+             "skip_num_elements=%lld, gamma_num_elements=%lld, epsilon=%f, "
+             "output_scale=%f)\n",
+             (long long)input_num_elements, (long long)skip_num_elements,
+             (long long)gamma_num_elements, epsilon, output_scale);
+  return 0;
+}
+
+int wrap_qlayer_norm(RuntimeState *state, void *input, void *gamma, void *beta,
+                     void *output, int64_t input_num_elements,
+                     int64_t gamma_num_elements, float epsilon,
+                     float input_scale, int64_t input_zp,
+                     int64_t input_unsigned, float output_scale,
+                     int64_t output_zp, int64_t output_unsigned) {
+  (void)input;
+  (void)gamma;
+  (void)beta;
+  (void)output;
+  (void)input_scale;
+  (void)input_zp;
+  (void)input_unsigned;
+  (void)output_zp;
+  (void)output_unsigned;
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_qlayer_norm\n");
+    return -1;
+  }
+  MOCK_PRINT("[MOCK] wrap_qlayer_norm(input_num_elements=%lld, "
+             "gamma_num_elements=%lld, epsilon=%f, output_scale=%f)\n",
+             (long long)input_num_elements, (long long)gamma_num_elements,
+             epsilon, output_scale);
   return 0;
 }
 

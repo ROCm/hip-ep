@@ -1389,6 +1389,34 @@ void QLpNormalizationOp::getEffects(
 }
 
 //===----------------------------------------------------------------------===//
+// QSoftmaxOp: quantized ins(input), outs(output)
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange QSoftmaxOp::getDpsInitsMutable() {
+  return getOutputMutable();
+}
+
+void QSoftmaxOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult QSoftmaxOp::verify() {
+  auto inType = cast<ShapedType>(getInput().getType());
+  auto outType = cast<ShapedType>(getOutput().getType());
+  if (!inType.getElementType().isInteger(8) ||
+      !outType.getElementType().isInteger(8))
+    return emitOpError("expected 8-bit integer input and output");
+  if (inType.hasRank() && inType.getRank() < 1)
+    return emitOpError("expected rank >= 1");
+  if (inType.hasRank() && outType.hasRank() &&
+      failed(verifyCompatibleShape(inType.getShape(), outType.getShape())))
+    return emitOpError("expected the output to have the input shape");
+  return verifyDpsComputeOp(*this, {getInput(), getOutput()}, /*numInits=*/1);
+}
+
+//===----------------------------------------------------------------------===//
 // QSigmoidOp: quantized ins(input), outs(output)
 //===----------------------------------------------------------------------===//
 
@@ -1784,6 +1812,139 @@ LogicalResult SkipLayerNormOp::verify() {
     }
   }
   return verifyDpsComputeOp(*this, dataOperands, /*numInits=*/numOutputs);
+}
+
+//===----------------------------------------------------------------------===//
+// QSkipLayerNormOp: like SkipLayerNormOp with a quantized skip / output
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange QSkipLayerNormOp::getDpsInitsMutable() {
+  return getOutputsMutable();
+}
+
+void QSkipLayerNormOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+static bool isByteQuantType(Type type) {
+  auto elem = cast<ShapedType>(type).getElementType();
+  return elem.isInteger(8);
+}
+
+LogicalResult QSkipLayerNormOp::verify() {
+  unsigned numOutputs = getOutputs().size();
+  if (numOutputs < 1 || numOutputs > 2)
+    return emitOpError("expected 1 or 2 output buffers (output, "
+                       "[input_skip_bias_sum]), got ")
+           << numOutputs;
+  SmallVector<Value> dataOperands{getInput(), getSkip(), getGamma()};
+  SmallVector<Value> floatOperands{getInput(), getGamma()};
+  for (Value b : {getBeta(), getBias()})
+    if (b) {
+      dataOperands.push_back(b);
+      floatOperands.push_back(b);
+    }
+  for (Value out : getOutputs())
+    dataOperands.push_back(out);
+
+  if (!cast<ShapedType>(getInput().getType()).getElementType().isF32())
+    return emitOpError("expected an f32 input");
+  for (Value v : floatOperands)
+    if (!cast<ShapedType>(v.getType()).getElementType().isF32())
+      return emitOpError("expected f32 input, gamma, beta and bias");
+  if (!isByteQuantType(getSkip().getType()))
+    return emitOpError("expected an 8-bit integer skip");
+  const bool quantOut = getOutputScale().has_value();
+  if (quantOut != getOutputZp().has_value())
+    return emitOpError("output_scale and output_zp go together");
+  Value out0 = getOutputs()[0];
+  if (quantOut ? !isByteQuantType(out0.getType())
+               : !cast<ShapedType>(out0.getType()).getElementType().isF32())
+    return emitOpError(quantOut ? "expected an 8-bit integer output"
+                                : "expected an f32 output");
+  if (numOutputs == 2 &&
+      !cast<ShapedType>(getOutputs()[1].getType()).getElementType().isF32())
+    return emitOpError("expected an f32 input_skip_bias_sum");
+
+  auto inputType = cast<ShapedType>(getInput().getType());
+  if (inputType.hasRank()) {
+    for (Value out : getOutputs()) {
+      auto type = cast<ShapedType>(out.getType());
+      if (!type.hasRank() ||
+          failed(verifyCompatibleShape(inputType.getShape(), type.getShape())))
+        return emitOpError("expected the outputs to have the input shape");
+    }
+  }
+  if (inputType.hasRank() && inputType.getRank() >= 1) {
+    int64_t hidden = inputType.getDimSize(inputType.getRank() - 1);
+    for (Value v : {getGamma(), getBeta(), getBias()}) {
+      if (!v)
+        continue;
+      auto type = cast<ShapedType>(v.getType());
+      if (!ShapedType::isDynamic(hidden) && type.hasStaticShape() &&
+          type.getNumElements() != hidden)
+        return emitOpError("expected gamma / beta / bias to hold ")
+               << hidden << " elements (the last input dimension)";
+    }
+  }
+  return verifyDpsComputeOp(*this, dataOperands, /*numInits=*/numOutputs);
+}
+
+//===----------------------------------------------------------------------===//
+// QLayerNormOp: layer norm with a quantized input / output
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange QLayerNormOp::getDpsInitsMutable() {
+  return getOutputMutable();
+}
+
+void QLayerNormOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult QLayerNormOp::verify() {
+  if (!isByteQuantType(getInput().getType()))
+    return emitOpError("expected an 8-bit integer input");
+  SmallVector<Value> dataOperands{getInput(), getGamma()};
+  if (Value b = getBeta()) {
+    dataOperands.push_back(b);
+    if (!cast<ShapedType>(b.getType()).getElementType().isF32())
+      return emitOpError("expected an f32 beta");
+  }
+  dataOperands.push_back(getOutput());
+  if (!cast<ShapedType>(getGamma().getType()).getElementType().isF32())
+    return emitOpError("expected an f32 gamma");
+  const bool quantOut = getOutputScale().has_value();
+  if (quantOut != getOutputZp().has_value())
+    return emitOpError("output_scale and output_zp go together");
+  auto outType = cast<ShapedType>(getOutput().getType());
+  if (quantOut ? !isByteQuantType(getOutput().getType())
+               : !outType.getElementType().isF32())
+    return emitOpError(quantOut ? "expected an 8-bit integer output"
+                                : "expected an f32 output");
+  auto inputType = cast<ShapedType>(getInput().getType());
+  if (inputType.hasRank()) {
+    if (!outType.hasRank() ||
+        failed(verifyCompatibleShape(inputType.getShape(), outType.getShape())))
+      return emitOpError("expected the output to have the input shape");
+    if (inputType.getRank() >= 1) {
+      int64_t hidden = inputType.getDimSize(inputType.getRank() - 1);
+      for (Value v : {getGamma(), getBeta()}) {
+        if (!v)
+          continue;
+        auto type = cast<ShapedType>(v.getType());
+        if (!ShapedType::isDynamic(hidden) && type.hasStaticShape() &&
+            type.getNumElements() != hidden)
+          return emitOpError("expected gamma / beta to hold ")
+                 << hidden << " elements (the last input dimension)";
+      }
+    }
+  }
+  return verifyDpsComputeOp(*this, dataOperands, /*numInits=*/1);
 }
 
 //===----------------------------------------------------------------------===//

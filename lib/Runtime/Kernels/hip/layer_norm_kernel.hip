@@ -57,11 +57,13 @@
 
 #include "hip_custom_kernels.h"
 #include "debug_log.h"
+#include "qdq8_device.h"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include <cstdint>
 #include <cstdio>
+#include <utility>
 
 static constexpr int kLayerNormBlockSize = 256;
 
@@ -361,6 +363,152 @@ __global__ __launch_bounds__(RowBlock<G>::BS) void hip_layer_norm_row_kernel(
   }
 }
 
+//===----------------------------------------------------------------------===//
+// Quantized layer norms: DequantizeLinear folded into the load of the skip (skip
+// layer norm) or of the input (plain layer norm), QuantizeLinear folded into
+// the output store (optional).
+//===----------------------------------------------------------------------===//
+//
+// hip_layer_norm_row_kernel<float, G, C> with an 8-bit per-tensor quantized
+// `skip` (XQ false) or quantized `input` without a skip (XQ true) and, when
+// out_q is set, an 8-bit quantized `output`. A chunk is four elements, as for
+// fp32, so each lane sums the same elements in the same order and the result
+// is bit-identical to the standalone DequantizeLinear, layer norm and
+// QuantizeLinear kernels. Row kernel only: the callers check the shape and
+// alignment (hip_qskip_layer_norm, hip_qlayer_norm).
+
+struct QLnParams {
+  float in_scale; // of the quantized operand: skip, or input when XQ
+  float out_scale;
+  int in_zp;
+  int out_zp;
+  int in_unsigned;
+  int out_unsigned;
+};
+
+__device__ inline void ln_ldq4(const uint8_t *p, int64_t c,
+                               const QLnParams &q, float (&o)[4]) {
+  const uint32_t w = reinterpret_cast<const uint32_t *>(p)[c];
+#pragma unroll
+  for (int k = 0; k < 4; ++k)
+    o[k] = qdq8_dequantize(w >> (8 * k), q.in_scale, q.in_zp, q.in_unsigned);
+}
+
+template <int G, int C, bool XQ>
+__global__ __launch_bounds__(RowBlock<G>::BS) void hip_qln_row_kernel(
+    const void *__restrict__ input, const uint8_t *__restrict__ skip,
+    const float *__restrict__ skip_bias, const float *__restrict__ scale,
+    const float *__restrict__ bias, void *__restrict__ output,
+    float *__restrict__ sum_out, bool out_q, int64_t outer, int64_t skip_rows,
+    int64_t norm_size, float epsilon, QLnParams q) {
+  constexpr int N = 4;
+  constexpr int BS = RowBlock<G>::BS;
+  __shared__ float s_wave[BS / kRowWave];
+
+  const int lane = threadIdx.x % G;
+  const int64_t row =
+      static_cast<int64_t>(blockIdx.x) * RowBlock<G>::Rows + threadIdx.x / G;
+  const bool active = row < outer;
+  const int64_t nchunks = norm_size / N;
+  const int64_t base = (active ? row : 0) * norm_size;
+  const float *x = static_cast<const float *>(input) + base;
+  const uint8_t *xq = static_cast<const uint8_t *>(input) + base;
+  const uint8_t *s =
+      XQ ? nullptr : skip + ((active ? row : 0) % skip_rows) * norm_size;
+  const float n = static_cast<float>(norm_size);
+  const float inv_n = 1.0f / n;
+  float t0;
+  if constexpr (XQ) {
+    t0 = qdq8_dequantize(xq[0], q.in_scale, q.in_zp, q.in_unsigned);
+  } else {
+    t0 = x[0];
+    t0 += qdq8_dequantize(s[0], q.in_scale, q.in_zp, q.in_unsigned);
+    if (skip_bias)
+      t0 += skip_bias[0];
+  }
+
+  float v[C][N];
+  float sum = 0.0f;
+#pragma unroll
+  for (int c = 0; c < C; ++c) {
+    const int64_t idx = lane + static_cast<int64_t>(c) * G;
+    if (active && idx < nchunks) {
+      if constexpr (XQ) {
+        ln_ldq4(xq, idx, q, v[c]);
+      } else {
+        ln_ld16(x, idx, v[c]);
+        float o[N];
+        ln_ldq4(s, idx, q, o);
+#pragma unroll
+        for (int k = 0; k < N; ++k)
+          v[c][k] += o[k];
+        if (skip_bias) {
+          ln_ld16(skip_bias, idx, o);
+#pragma unroll
+          for (int k = 0; k < N; ++k)
+            v[c][k] += o[k];
+        }
+        if (sum_out)
+          ln_st16(sum_out + base, idx, v[c]);
+      }
+#pragma unroll
+      for (int k = 0; k < N; ++k)
+        sum += (v[c][k] - t0) * inv_n;
+    }
+  }
+  const float m0 = t0 + ln_group_sum<G>(sum, s_wave);
+
+  float dsum = 0.0f;
+  float dsq = 0.0f;
+#pragma unroll
+  for (int c = 0; c < C; ++c) {
+    const int64_t idx = lane + static_cast<int64_t>(c) * G;
+    if (active && idx < nchunks) {
+#pragma unroll
+      for (int k = 0; k < N; ++k) {
+        v[c][k] -= m0;
+        dsum += v[c][k] * inv_n;
+        dsq += v[c][k] * v[c][k];
+      }
+    }
+  }
+  const float corr = ln_group_sum<G>(dsum, s_wave);
+  const float mean_dsq = ln_group_sum<G>(dsq, s_wave) / n;
+  if (!active)
+    return;
+  const float inv_std = rsqrtf(ln_var(mean_dsq, corr) + epsilon);
+
+#pragma unroll
+  for (int c = 0; c < C; ++c) {
+    const int64_t idx = lane + static_cast<int64_t>(c) * G;
+    if (idx < nchunks) {
+      float g[N], b[N];
+      ln_ld16(scale, idx, g);
+      if (bias) {
+        ln_ld16(bias, idx, b);
+      } else {
+#pragma unroll
+        for (int k = 0; k < N; ++k)
+          b[k] = 0.0f;
+      }
+#pragma unroll
+      for (int k = 0; k < N; ++k)
+        v[c][k] = (v[c][k] - corr) * inv_std * g[k] + b[k];
+      if (out_q) {
+        uint32_t w = 0;
+#pragma unroll
+        for (int k = 0; k < N; ++k)
+          w |= qdq8_quantize(v[c][k], q.out_scale, q.out_zp, q.out_unsigned)
+               << (8 * k);
+        reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(output) + base)[idx] =
+            w;
+      } else {
+        ln_st16(static_cast<float *>(output) + base, idx, v[c]);
+      }
+    }
+  }
+}
+
 struct LayerNormArgs {
   const void *input;
   const void *skip;
@@ -500,6 +648,99 @@ int dispatch_layer_norm(void *stream, const LayerNormArgs &a, int hip_dtype,
   return -1;
 }
 
+template <int G, int C, bool XQ>
+void launch_qln_row(hipStream_t stream, const void *input,
+                    const uint8_t *skip, const float *skip_bias,
+                    const float *scale, const float *bias, void *output,
+                    float *sum_out, bool out_q, int64_t outer,
+                    int64_t skip_rows, int64_t norm_size, float epsilon,
+                    const QLnParams &q) {
+  const int64_t blocks = (outer + RowBlock<G>::Rows - 1) / RowBlock<G>::Rows;
+  hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_qln_row_kernel<G, C, XQ>),
+                     dim3(static_cast<unsigned int>(blocks)),
+                     dim3(RowBlock<G>::BS), 0, stream, input, skip, skip_bias,
+                     scale, bias, output, sum_out, out_q, outer, skip_rows,
+                     norm_size, epsilon, q);
+}
+
+// Same chunk counts per thread as launch_row_group.
+template <int G, bool XQ, typename... Args>
+void launch_qln_group(int64_t nchunks, Args &&...args) {
+  const int64_t c = (nchunks + G - 1) / G;
+  if constexpr (G == kRowWave) {
+    if (c <= 1)
+      return launch_qln_row<G, 1, XQ>(std::forward<Args>(args)...);
+    if (c <= 2)
+      return launch_qln_row<G, 2, XQ>(std::forward<Args>(args)...);
+    if (c <= 4)
+      return launch_qln_row<G, 4, XQ>(std::forward<Args>(args)...);
+  }
+  if (c <= 6)
+    return launch_qln_row<G, 6, XQ>(std::forward<Args>(args)...);
+  return launch_qln_row<G, 8, XQ>(std::forward<Args>(args)...);
+}
+
+// Shape and alignment the row kernel needs; false means the caller must not
+// launch it. `quantized_in` is the 8-bit operand (skip, or input when XQ).
+bool qln_supported(int64_t outer, int64_t norm_size, const void *input,
+                   const void *quantized_in, const void *gamma,
+                   const void *beta, const void *bias, const void *output,
+                   const void *sum, bool out_q, bool xq) {
+  auto aligned = [](const void *p, uintptr_t a) {
+    return p == nullptr || (reinterpret_cast<uintptr_t>(p) % a) == 0;
+  };
+  const int64_t nchunks = norm_size / 4;
+  return outer > 0 && norm_size > 0 && input && quantized_in && gamma &&
+         output && norm_size % 4 == 0 &&
+         nchunks <= int64_t(kRowMaxGroup) * kRowMaxChunks &&
+         aligned(input, xq ? 4 : 16) && aligned(bias, 16) &&
+         aligned(gamma, 16) && aligned(beta, 16) && aligned(sum, 16) &&
+         aligned(quantized_in, 4) && aligned(output, out_q ? 4 : 16);
+}
+
+template <bool XQ>
+int launch_qln(void *stream, const void *input, const uint8_t *skip,
+               const void *gamma, const void *beta, const void *bias,
+               void *output, void *sum, int64_t outer, int64_t skip_rows,
+               int64_t norm_size, float epsilon, const QLnParams &q,
+               bool out_q, const char *name) {
+  hipStream_t hs = static_cast<hipStream_t>(stream);
+  (void)hipGetLastError();
+  const int64_t nchunks = norm_size / 4;
+  const float *sb = static_cast<const float *>(bias);
+  const float *ga = static_cast<const float *>(gamma);
+  const float *be = static_cast<const float *>(beta);
+  float *sm = static_cast<float *>(sum);
+  // The kernel's `skip_bias` is hip.skip_layer_norm's `bias`, its `bias` the beta.
+  for (int g = kRowWave; g <= kRowMaxGroup; g *= 2) {
+    if (nchunks > static_cast<int64_t>(g) * kRowMaxChunks)
+      continue;
+    switch (g) {
+    case 32:
+      launch_qln_group<32, XQ>(nchunks, hs, input, skip, sb, ga, be, output, sm, out_q, outer, skip_rows, norm_size, epsilon, q);
+      break;
+    case 64:
+      launch_qln_group<64, XQ>(nchunks, hs, input, skip, sb, ga, be, output, sm, out_q, outer, skip_rows, norm_size, epsilon, q);
+      break;
+    case 128:
+      launch_qln_group<128, XQ>(nchunks, hs, input, skip, sb, ga, be, output, sm, out_q, outer, skip_rows, norm_size, epsilon, q);
+      break;
+    case 256:
+      launch_qln_group<256, XQ>(nchunks, hs, input, skip, sb, ga, be, output, sm, out_q, outer, skip_rows, norm_size, epsilon, q);
+      break;
+    default:
+      launch_qln_group<512, XQ>(nchunks, hs, input, skip, sb, ga, be, output, sm, out_q, outer, skip_rows, norm_size, epsilon, q);
+      break;
+    }
+    break;
+  }
+  const hipError_t err = hipGetLastError();
+  if (err != hipSuccess)
+    fprintf(stderr, "[custom_kernels] %s launch failed: %s\n", name,
+            hipGetErrorString(err));
+  return static_cast<int>(err);
+}
+
 } // namespace
 
 extern "C" int hip_layer_norm(void *stream, const void *input,
@@ -557,4 +798,54 @@ extern "C" int hip_skip_layer_norm(void *stream, const void *input,
                   norm_size,
                   epsilon};
   return dispatch_layer_norm(stream, a, hip_dtype, "hip_skip_layer_norm");
+}
+
+extern "C" int hip_qskip_layer_norm(
+    void *stream, const void *input, const void *skip, const void *gamma,
+    const void *beta, const void *bias, void *output,
+    void *input_skip_bias_sum, int64_t outer, int64_t skip_rows,
+    int64_t norm_size, float epsilon, int round_sum, float skip_scale,
+    int skip_zp, int skip_unsigned, float output_scale, int output_zp,
+    int output_unsigned) {
+  (void)round_sum; // an fp32 sum is never rounded
+  if (outer <= 0 || norm_size <= 0)
+    return 0;
+  const bool out_q = output_scale != 0.0f;
+  if (skip_rows <= 0 ||
+      !qln_supported(outer, norm_size, input, skip, gamma, beta, bias, output,
+                     input_skip_bias_sum, out_q, /*xq=*/false)) {
+    fprintf(stderr, "[custom_kernels] hip_qskip_layer_norm: unsupported "
+                    "shape or alignment (norm_size=%lld)\n",
+            (long long)norm_size);
+    return -1;
+  }
+  const QLnParams q{skip_scale, output_scale, skip_zp,
+                    output_zp,  skip_unsigned, output_unsigned};
+  return launch_qln<false>(stream, input, static_cast<const uint8_t *>(skip),
+                           gamma, beta, bias, output, input_skip_bias_sum,
+                           outer, skip_rows, norm_size, epsilon, q, out_q,
+                           "hip_qskip_layer_norm");
+}
+
+extern "C" int hip_qlayer_norm(void *stream, const void *input,
+                               const void *gamma, const void *beta,
+                               void *output, int64_t outer, int64_t norm_size,
+                               float epsilon, float input_scale, int input_zp,
+                               int input_unsigned, float output_scale,
+                               int output_zp, int output_unsigned) {
+  if (outer <= 0 || norm_size <= 0)
+    return 0;
+  const bool out_q = output_scale != 0.0f;
+  if (!qln_supported(outer, norm_size, input, input, gamma, beta, nullptr,
+                     output, nullptr, out_q, /*xq=*/true)) {
+    fprintf(stderr, "[custom_kernels] hip_qlayer_norm: unsupported shape or "
+                    "alignment (norm_size=%lld)\n",
+            (long long)norm_size);
+    return -1;
+  }
+  const QLnParams q{input_scale, output_scale, input_zp,
+                    output_zp,   input_unsigned, output_unsigned};
+  return launch_qln<true>(stream, input, nullptr, gamma, beta, nullptr, output,
+                          nullptr, outer, /*skip_rows=*/1, norm_size, epsilon,
+                          q, out_q, "hip_qlayer_norm");
 }

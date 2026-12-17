@@ -462,6 +462,160 @@ struct SkipLayerNormOpLowering
   }
 };
 
+// hip.qskip_layer_norm(%ctx) ins(%input, %skip, %gamma, [beta], [bias])
+//                            outs(%output, [%sum]) {quantization attributes}
+//   -> wrap_qskip_layer_norm(state, input, skip, gamma, beta_or_null,
+//        bias_or_null, output, sum_or_null, input_num_elements,
+//        skip_num_elements, gamma_num_elements, epsilon, round_sum,
+//        skip_scale, skip_zp, skip_unsigned, output_scale, output_zp,
+//        output_unsigned)
+// output_scale is 0 when the output stays fp32.
+struct QSkipLayerNormOpLowering
+    : public ConvertOpToLLVMPattern<QSkipLayerNormOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(QSkipLayerNormOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    ModuleOp module = op->getParentOfType<ModuleOp>();
+    Type ptrType = getPtrType();
+    Type i64Type = rewriter.getI64Type();
+    Type f32Type = rewriter.getF32Type();
+    Type i32Type = rewriter.getI32Type();
+
+    auto outputs = adaptor.getOutputs();
+    Value sumPtr = outputs.size() > 1
+                       ? extractContiguousMemRefPtr(outputs[1], rewriter, loc)
+                       : LLVM::ZeroOp::create(rewriter, loc, ptrType);
+
+    auto inputType = cast<MemRefType>(op.getInput().getType());
+    auto skipType = cast<MemRefType>(op.getSkip().getType());
+    auto gammaType = cast<MemRefType>(op.getGamma().getType());
+    auto outType = cast<MemRefType>(op.getOutputs()[0].getType());
+
+    SmallVector<Type> paramTypes = {
+        ptrType, ptrType, ptrType, ptrType, ptrType, ptrType,
+        ptrType, ptrType, i64Type, i64Type, i64Type, // element counts
+        f32Type,                                     // epsilon
+        i32Type,                                     // round_sum
+        f32Type, i64Type, i64Type,                   // skip scale, zp, unsigned
+        f32Type, i64Type, i64Type // output scale, zp, unsigned
+    };
+    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+        rewriter, module, kWrapQSkipLayerNorm, paramTypes, i32Type);
+    if (failed(funcOp))
+      return failure();
+
+    auto i64Const = [&](int64_t v) -> Value {
+      return LLVM::ConstantOp::create(rewriter, loc, i64Type,
+                                      rewriter.getI64IntegerAttr(v));
+    };
+    auto f32Const = [&](float v) -> Value {
+      return LLVM::ConstantOp::create(rewriter, loc, f32Type,
+                                      rewriter.getF32FloatAttr(v));
+    };
+    const bool quantOut = op.getOutputScale().has_value();
+
+    SmallVector<Value> args = {
+        adaptor.getCtx(),
+        extractContiguousMemRefPtr(adaptor.getInput(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getSkip(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getGamma(), rewriter, loc),
+        getNullableMemRefPtr(adaptor.getBeta(), rewriter, loc),
+        getNullableMemRefPtr(adaptor.getBias(), rewriter, loc),
+        extractContiguousMemRefPtr(outputs[0], rewriter, loc),
+        sumPtr,
+        computeNumElements(inputType, adaptor.getInput(), rewriter, loc),
+        computeNumElements(skipType, adaptor.getSkip(), rewriter, loc),
+        computeNumElements(gammaType, adaptor.getGamma(), rewriter, loc),
+        LLVM::ConstantOp::create(rewriter, loc, f32Type, op.getEpsilonAttr()),
+        LLVM::ConstantOp::create(
+            rewriter, loc, i32Type,
+            rewriter.getI32IntegerAttr(op.getRoundSum() ? 1 : 0)),
+        f32Const(op.getSkipScale().convertToFloat()),
+        i64Const(op.getSkipZp()),
+        i64Const(skipType.getElementType().isUnsignedInteger() ? 1 : 0),
+        f32Const(quantOut ? op.getOutputScaleAttr().getValue().convertToFloat()
+                          : 0.0f),
+        i64Const(quantOut ? *op.getOutputZp() : 0),
+        i64Const(outType.getElementType().isUnsignedInteger() ? 1 : 0)};
+
+    LLVM::CallOp::create(rewriter, loc, *funcOp, args);
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
+// hip.qlayer_norm(%ctx) ins(%input, %gamma, [beta]) outs(%output)
+//                       {quantization attributes}
+//   -> wrap_qlayer_norm(state, input, gamma, beta_or_null, output,
+//        input_num_elements, gamma_num_elements, epsilon, input_scale,
+//        input_zp, input_unsigned, output_scale, output_zp, output_unsigned)
+// output_scale is 0 when the output stays fp32.
+struct QLayerNormOpLowering : public ConvertOpToLLVMPattern<QLayerNormOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(QLayerNormOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    ModuleOp module = op->getParentOfType<ModuleOp>();
+    Type ptrType = getPtrType();
+    Type i64Type = rewriter.getI64Type();
+    Type f32Type = rewriter.getF32Type();
+    Type i32Type = rewriter.getI32Type();
+
+    auto inputType = cast<MemRefType>(op.getInput().getType());
+    auto gammaType = cast<MemRefType>(op.getGamma().getType());
+    auto outType = cast<MemRefType>(op.getOutput().getType());
+
+    SmallVector<Type> paramTypes = {
+        ptrType, ptrType, ptrType,
+        ptrType, ptrType,          // state, input, gamma, beta, output
+        i64Type, i64Type,          // element counts
+        f32Type,                   // epsilon
+        f32Type, i64Type, i64Type, // input scale, zp, unsigned
+        f32Type, i64Type, i64Type  // output scale, zp, unsigned
+    };
+    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+        rewriter, module, kWrapQLayerNorm, paramTypes, i32Type);
+    if (failed(funcOp))
+      return failure();
+
+    auto i64Const = [&](int64_t v) -> Value {
+      return LLVM::ConstantOp::create(rewriter, loc, i64Type,
+                                      rewriter.getI64IntegerAttr(v));
+    };
+    auto f32Const = [&](float v) -> Value {
+      return LLVM::ConstantOp::create(rewriter, loc, f32Type,
+                                      rewriter.getF32FloatAttr(v));
+    };
+    const bool quantOut = op.getOutputScale().has_value();
+
+    SmallVector<Value> args = {
+        adaptor.getCtx(),
+        extractContiguousMemRefPtr(adaptor.getInput(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getGamma(), rewriter, loc),
+        getNullableMemRefPtr(adaptor.getBeta(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getOutput(), rewriter, loc),
+        computeNumElements(inputType, adaptor.getInput(), rewriter, loc),
+        computeNumElements(gammaType, adaptor.getGamma(), rewriter, loc),
+        LLVM::ConstantOp::create(rewriter, loc, f32Type, op.getEpsilonAttr()),
+        f32Const(op.getInputScale().convertToFloat()),
+        i64Const(op.getInputZp()),
+        i64Const(inputType.getElementType().isUnsignedInteger() ? 1 : 0),
+        f32Const(quantOut ? op.getOutputScaleAttr().getValue().convertToFloat()
+                          : 0.0f),
+        i64Const(quantOut ? *op.getOutputZp() : 0),
+        i64Const(outType.getElementType().isUnsignedInteger() ? 1 : 0)};
+
+    LLVM::CallOp::create(rewriter, loc, *funcOp, args);
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 // hip.instance_norm(%ctx) ins(%input, %scale, %bias) outs(%output)
 //   -> wrap_instance_normalization(state, input, scale, bias, output,
 //        n, c, spatial, data_type, epsilon)
@@ -1094,7 +1248,8 @@ void populateNormLoweringPatterns(const LLVMTypeConverter &converter,
                                   RewritePatternSet &patterns) {
   patterns
       .add<RmsNormOpLowering, SkipRmsNormOpLowering, LayerNormOpLowering,
-           SkipLayerNormOpLowering, InstanceNormOpLowering, BatchNormOpLowering,
+           SkipLayerNormOpLowering, QSkipLayerNormOpLowering,
+           QLayerNormOpLowering, InstanceNormOpLowering, BatchNormOpLowering,
            GroupNormOpLowering, GatedRmsNormOpLowering, EngramGateOpLowering,
            HyperConnectionPreMixOpLowering, HyperConnectionUpPreMixOpLowering,
            HyperConnectionPostMixOpLowering,

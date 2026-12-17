@@ -59,6 +59,7 @@
 // artifact link resolves them via the import lib).
 #include "hip_custom_kernels.h"
 #include "hip_arch_compat.h"
+#include "qdq8_device.h"
 
 #ifndef LOG2E
 #define LOG2E 1.44269504088896340736f
@@ -511,6 +512,226 @@ __global__ void __launch_bounds__(MAXT)
   }
 }
 
+// --- DequantizeLinear -> softmax -> QuantizeLinear in one kernel --------
+//
+// The int8/uint8 attention scores of a QDQ model go through a standalone
+// DequantizeLinear, the fp32 softmax and a standalone QuantizeLinear, which
+// moves the score matrix as fp32 four times. These kernels read the quantized
+// scores once and write the quantized probabilities once.
+//
+// They mirror the fp32 kernels above statement by statement: the same launch
+// shape per row width, the same element-to-lane assignment (a vector is four
+// elements, the width of an fp32 16-byte access), the same reductions and the
+// same exp2f, with the dequantize applied to each loaded byte and the quantize
+// to each stored value. The result is therefore bit-identical to the three
+// separate kernels. The dequantize and quantize formulas are the ones in
+// qdq_kernel.hip: (x - zp) * scale with the subtraction in integers, and
+// saturate(rintf(y / scale) + zp).
+//
+// Per-tensor scale and zero point, passed by value.
+struct QSoftmaxParams {
+  float in_scale;
+  float out_scale;
+  int in_zp;
+  int out_zp;
+  int in_unsigned;
+  int out_unsigned;
+  int aligned; // cols % 4 == 0 and both buffers 4-byte aligned
+};
+
+__device__ inline float qs_dq(uint32_t b, const QSoftmaxParams& q) {
+  return qdq8_dequantize(b, q.in_scale, q.in_zp, q.in_unsigned);
+}
+
+__device__ inline uint32_t qs_q(float y, const QSoftmaxParams& q) {
+  return qdq8_quantize(y, q.out_scale, q.out_zp, q.out_unsigned);
+}
+
+// Elements v*VEC .. v*VEC+VEC-1 of a row, one byte each.
+template <int VEC>
+__device__ inline void qs_load(const uint8_t* row, int v, bool aligned,
+                               uint32_t (&b)[VEC]) {
+  if constexpr (VEC == 4) {
+    if (aligned) {
+      const uint32_t w = reinterpret_cast<const uint32_t*>(row)[v];
+#pragma unroll
+      for (int e = 0; e < 4; ++e)
+        b[e] = (w >> (8 * e)) & 0xFFu;
+      return;
+    }
+  }
+#pragma unroll
+  for (int e = 0; e < VEC; ++e)
+    b[e] = row[v * VEC + e];
+}
+
+template <int VEC>
+__device__ inline void qs_store(uint8_t* row, int v, bool aligned,
+                                const uint32_t (&b)[VEC]) {
+  if constexpr (VEC == 4) {
+    if (aligned) {
+      reinterpret_cast<uint32_t*>(row)[v] =
+          b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24);
+      return;
+    }
+  }
+#pragma unroll
+  for (int e = 0; e < VEC; ++e)
+    row[v * VEC + e] = static_cast<uint8_t>(b[e]);
+}
+
+// softmax_row_2d_wave_kernel for cols == wave * ELEMS.
+template <int ELEMS>
+__global__ void qsoftmax_row_2d_wave_kernel(const uint8_t* in, uint8_t* out,
+                                            int rows, int cols,
+                                            QSoftmaxParams q) {
+  constexpr int kVecs = ELEMS / 4;
+  const int lane = threadIdx.x % HIPDNN_WAVE_SIZE;
+  const int wave = threadIdx.x / HIPDNN_WAVE_SIZE;
+  const int row = blockIdx.x * (int)(blockDim.x / HIPDNN_WAVE_SIZE) + wave;
+  if (row >= rows)
+    return;
+  const uint8_t* in_row = in + (size_t)row * cols;
+  uint8_t* out_row = out + (size_t)row * cols;
+
+  float x[ELEMS];
+  float local_max = -INFINITY;
+#pragma unroll
+  for (int v = 0; v < kVecs; ++v) {
+    uint32_t b[4];
+    qs_load<4>(in_row, lane + v * HIPDNN_WAVE_SIZE, q.aligned, b);
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      const float val = qs_dq(b[e], q);
+      x[v * 4 + e] = val;
+      local_max = fmaxf(local_max, val);
+    }
+  }
+  const float row_max = warp_reduce_max_f(local_max);
+
+  float local_sum = 0.0f;
+#pragma unroll
+  for (int i = 0; i < ELEMS; ++i) {
+    x[i] = exp2f((x[i] - row_max) * LOG2E);
+    local_sum += x[i];
+  }
+  const float inv = 1.0f / warp_reduce_sum_f(local_sum);
+
+#pragma unroll
+  for (int v = 0; v < kVecs; ++v) {
+    uint32_t b[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e)
+      b[e] = qs_q(x[v * 4 + e] * inv, q);
+    qs_store<4>(out_row, lane + v * HIPDNN_WAVE_SIZE, q.aligned, b);
+  }
+}
+
+// softmax_row_2d_masked_wave_kernel.
+template <int ELEMS>
+__global__ __launch_bounds__(kWavesPerBlock *HIPDNN_WAVE_SIZE) void
+qsoftmax_row_2d_masked_wave_kernel(const uint8_t* in, uint8_t* out, int rows,
+                                   int cols, QSoftmaxParams q) {
+  const int lane = threadIdx.x % HIPDNN_WAVE_SIZE;
+  const int row = blockIdx.x * (int)(blockDim.x / HIPDNN_WAVE_SIZE) +
+                  threadIdx.x / HIPDNN_WAVE_SIZE;
+  if (row >= rows)
+    return;
+  const uint8_t* in_row = in + (size_t)row * cols;
+  uint8_t* out_row = out + (size_t)row * cols;
+
+  float x[ELEMS];
+  float local_max = -INFINITY;
+#pragma unroll
+  for (int i = 0; i < ELEMS; ++i) {
+    const int j = lane + i * HIPDNN_WAVE_SIZE;
+    x[i] = (j < cols) ? qs_dq(in_row[j], q) : -INFINITY;
+    local_max = fmaxf(local_max, x[i]);
+  }
+  const float row_max = warp_reduce_max_f(local_max);
+
+  float local_sum = 0.0f;
+#pragma unroll
+  for (int i = 0; i < ELEMS; ++i) {
+    const int j = lane + i * HIPDNN_WAVE_SIZE;
+    x[i] = (j < cols) ? exp2f((x[i] - row_max) * LOG2E) : 0.0f;
+    local_sum += x[i];
+  }
+  const float inv = 1.0f / warp_reduce_sum_f(local_sum);
+
+#pragma unroll
+  for (int i = 0; i < ELEMS; ++i) {
+    const int j = lane + i * HIPDNN_WAVE_SIZE;
+    if (j < cols)
+      out_row[j] = static_cast<uint8_t>(qs_q(x[i] * inv, q));
+  }
+}
+
+// softmax_row_2d_block_kernel.
+template <int MAXT, int ELEMS, int VEC>
+__global__ void __launch_bounds__(MAXT)
+    qsoftmax_row_2d_block_kernel(const uint8_t* in, uint8_t* out, int rows,
+                                 int cols, QSoftmaxParams q) {
+  static_assert(ELEMS % VEC == 0, "ELEMS must fill whole vectors");
+  constexpr int kVecs = ELEMS / VEC;
+
+  const int row = blockIdx.x;
+  if (row >= rows)
+    return;
+  const uint8_t* in_row = in + (size_t)row * cols;
+  uint8_t* out_row = out + (size_t)row * cols;
+
+  const int tid = threadIdx.x;
+  const int num_waves = blockDim.x / HIPDNN_WAVE_SIZE;
+  const int row_vecs = cols / VEC;
+
+  extern __shared__ float smem[];
+
+  float x[ELEMS];
+  float local_max = -INFINITY;
+#pragma unroll
+  for (int k = 0; k < kVecs; ++k) {
+    const int v = tid + k * (int)blockDim.x;
+    if (v < row_vecs) {
+      uint32_t b[VEC];
+      qs_load<VEC>(in_row, v, q.aligned, b);
+#pragma unroll
+      for (int e = 0; e < VEC; ++e) {
+        const float val = qs_dq(b[e], q);
+        x[k * VEC + e] = val;
+        local_max = fmaxf(local_max, val);
+      }
+    } else {
+#pragma unroll
+      for (int e = 0; e < VEC; ++e)
+        x[k * VEC + e] = -INFINITY;
+    }
+  }
+  const float row_max =
+      block_reduce_max_f(local_max, smem, tid, num_waves, num_waves);
+
+  float local_sum = 0.0f;
+#pragma unroll
+  for (int i = 0; i < ELEMS; ++i) {
+    x[i] = exp2f((x[i] - row_max) * LOG2E);
+    local_sum += x[i];
+  }
+  const float inv =
+      1.0f / block_reduce_sum_f(local_sum, smem, tid, num_waves, num_waves + 1);
+
+#pragma unroll
+  for (int k = 0; k < kVecs; ++k) {
+    const int v = tid + k * (int)blockDim.x;
+    if (v < row_vecs) {
+      uint32_t b[VEC];
+#pragma unroll
+      for (int e = 0; e < VEC; ++e)
+        b[e] = qs_q(x[k * VEC + e] * inv, q);
+      qs_store<VEC>(out_row, v, q.aligned, b);
+    }
+  }
+}
+
 // --- Host dispatch ------------------------------------------------------
 
 size_t smem_bytes_for(int threads, int wave) {
@@ -697,6 +918,104 @@ int launch_softmax(void* stream_ptr, const void* input, void* output, int rows,
   return hipGetLastError();
 }
 
+// Launch shapes of launch_softmax<float>, chosen from `cols` alone (the fp32
+// buffers the unfused chain would use are always 16-byte aligned).
+template <int MAXT, int ELEMS>
+int launch_qblock_vec(hipStream_t stream, const uint8_t* in, uint8_t* out,
+                      int rows, int cols, int threads, int wave,
+                      const QSoftmaxParams& q) {
+  const size_t smem = smem_bytes_for(threads, wave);
+  const int vec = (cols % 4 == 0) ? 4 : (cols % 2 == 0) ? 2 : 1;
+  switch (vec) {
+  case 4:
+    qsoftmax_row_2d_block_kernel<MAXT, ELEMS, 4>
+        <<<rows, threads, smem, stream>>>(in, out, rows, cols, q);
+    break;
+  case 2:
+    qsoftmax_row_2d_block_kernel<MAXT, ELEMS, 2>
+        <<<rows, threads, smem, stream>>>(in, out, rows, cols, q);
+    break;
+  default:
+    qsoftmax_row_2d_block_kernel<MAXT, ELEMS, 1>
+        <<<rows, threads, smem, stream>>>(in, out, rows, cols, q);
+    break;
+  }
+  return hipGetLastError();
+}
+
+int launch_qsoftmax(void* stream_ptr, const void* input, void* output,
+                    int rows, int cols, float in_scale, int in_zp,
+                    int in_unsigned, float out_scale, int out_zp,
+                    int out_unsigned) {
+  if (rows == 0 || cols == 0)
+    return 0;
+  if (!input || !output || rows < 0 || cols < 0 || out_scale == 0.0f)
+    return -1;
+  hipStream_t stream = static_cast<hipStream_t>(stream_ptr);
+  (void)hipGetLastError();
+
+  const uint8_t* in = static_cast<const uint8_t*>(input);
+  uint8_t* out = static_cast<uint8_t*>(output);
+  const int wave = hipdnn_device_wave_size();
+  QSoftmaxParams q{in_scale, out_scale, in_zp,       out_zp,
+                   in_unsigned, out_unsigned, 0};
+  q.aligned = (cols % 4 == 0) &&
+              ((reinterpret_cast<uintptr_t>(in) |
+                reinterpret_cast<uintptr_t>(out)) % 4 == 0);
+
+  if (cols == wave * 4 || cols == wave * 8 || cols == wave * 16) {
+    const int grid = (rows + kWavesPerBlock - 1) / kWavesPerBlock;
+    const int block = kWavesPerBlock * wave;
+    if (cols == wave * 4)
+      qsoftmax_row_2d_wave_kernel<4><<<grid, block, 0, stream>>>(in, out, rows, cols, q);
+    else if (cols == wave * 8)
+      qsoftmax_row_2d_wave_kernel<8><<<grid, block, 0, stream>>>(in, out, rows, cols, q);
+    else
+      qsoftmax_row_2d_wave_kernel<16><<<grid, block, 0, stream>>>(in, out, rows, cols, q);
+    return hipGetLastError();
+  }
+
+  if (cols <= wave * kMaskedMaxPerLane) {
+    const int grid = 1 + (rows - 1) / kWavesPerBlock;
+    const int block = kWavesPerBlock * wave;
+    switch (softmax_pow2_ceil((cols + wave - 1) / wave)) {
+    case 1:
+      qsoftmax_row_2d_masked_wave_kernel<1><<<grid, block, 0, stream>>>(in, out, rows, cols, q);
+      break;
+    case 2:
+      qsoftmax_row_2d_masked_wave_kernel<2><<<grid, block, 0, stream>>>(in, out, rows, cols, q);
+      break;
+    default:
+      qsoftmax_row_2d_masked_wave_kernel<kMaxWaveElems><<<grid, block, 0, stream>>>(in, out, rows, cols, q);
+      break;
+    }
+    return hipGetLastError();
+  }
+
+  if (cols <= kRowCols) {
+    for (int elems : {8, 16, kBlockMaxElems}) {
+      for (int t = wave; t <= kMaxThreads; t *= 2) {
+        if (t * elems < cols)
+          continue;
+        switch (elems) {
+        case 8:
+          return launch_qblock_vec<kMaxThreads, 8>(stream, in, out, rows, cols, t, wave, q);
+        case 16:
+          return launch_qblock_vec<kMaxThreads, 16>(stream, in, out, rows, cols, t, wave, q);
+        default:
+          return launch_qblock_vec<kMaxThreads, kBlockMaxElems>(stream, in, out, rows, cols, t, wave, q);
+        }
+      }
+    }
+  } else if (cols <= kWideRowThreads * 16) {
+    return launch_qblock_vec<kWideRowThreads, 16>(stream, in, out, rows, cols, kWideRowThreads, wave, q);
+  } else if (cols <= kWideRowCols) {
+    return launch_qblock_vec<kWideRowThreads, kBlockMaxElems>(stream, in, out, rows, cols, kWideRowThreads, wave, q);
+  }
+  // Wider rows are not fused (the compiler keeps the three kernels).
+  return -1;
+}
+
 } // namespace
 
 extern "C" int hip_softmax_row_2d(void* stream_ptr, const void* input,
@@ -724,4 +1043,15 @@ extern "C" int hip_softmax_row_2d_inplace(void* stream_ptr, void* data,
 extern "C" int hip_softmax_row_2d_inplace_fp32(void* stream_ptr, void* data,
                                                  int rows, int cols) {
   return hip_softmax_row_2d_fp32(stream_ptr, data, data, rows, cols);
+}
+
+// DequantizeLinear -> softmax over the last axis -> QuantizeLinear for 8-bit
+// per-tensor quantization, in one kernel. See launch_qsoftmax.
+extern "C" int hip_qsoftmax_row_2d(void* stream_ptr, const void* input,
+                                   void* output, int rows, int cols,
+                                   float in_scale, int in_zp, int in_unsigned,
+                                   float out_scale, int out_zp,
+                                   int out_unsigned) {
+  return launch_qsoftmax(stream_ptr, input, output, rows, cols, in_scale,
+                         in_zp, in_unsigned, out_scale, out_zp, out_unsigned);
 }

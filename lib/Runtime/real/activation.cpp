@@ -113,6 +113,46 @@ extern "C" int hip_softmax_typed(RuntimeState *state, const void *input,
   }
 }
 
+// hip.qsoftmax: DequantizeLinear -> softmax over the last axis ->
+// QuantizeLinear on a contiguous [rows, cols] byte buffer, per-tensor 8-bit
+// parameters, one kernel (hip_qsoftmax_row_2d). The unsigned flags select
+// uint8 over int8 on the input and on the output.
+extern "C" int wrap_qsoftmax(RuntimeState *state, const void *input,
+                             void *output, int64_t rows, int64_t cols,
+                             float input_scale, int64_t input_zp,
+                             int64_t input_unsigned, float output_scale,
+                             int64_t output_zp, int64_t output_unsigned) {
+  OP_PROFILE(
+      "qsoftmax",
+      [&] {
+        char b[64];
+        snprintf(b, sizeof(b), "%lldx%lld", (long long)rows, (long long)cols);
+        return std::string(b);
+      },
+      state);
+  auto finish = [&](int status) {
+    if (status != 0)
+      hipdnn_ep_state_set_error_flag(state, status);
+    return status;
+  };
+  if (rows == 0 || cols == 0)
+    return 0;
+  if (!state || !input || !output || rows < 0 || cols < 0 || rows > INT_MAX ||
+      cols > INT_MAX || output_scale == 0.0f) {
+    fprintf(stderr,
+            "[REAL] wrap_qsoftmax: invalid arguments rows=%lld "
+            "cols=%lld\n",
+            (long long)rows, (long long)cols);
+    return finish(-1);
+  }
+  void *stream = hipdnn_ep_state_get_stream(state);
+  return finish(hip_qsoftmax_row_2d(
+      stream, input, output, static_cast<int>(rows), static_cast<int>(cols),
+      input_scale, static_cast<int>(input_zp), static_cast<int>(input_unsigned),
+      output_scale, static_cast<int>(output_zp),
+      static_cast<int>(output_unsigned)));
+}
+
 // hip.scaled_masked_softmax: softmax over the last axis of [outer, R, C]
 // scores after the scale and the row_ids[r] == col_ids[c] mask (masked
 // elements take `fill`). The ids stay on the device; the kernel compares them

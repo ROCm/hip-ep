@@ -301,6 +301,10 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     QLpNormalizationOp::attachInterface<
         HipDstBufferizableModel<QLpNormalizationOp>>(*ctx);
     QSigmoidOp::attachInterface<HipDstBufferizableModel<QSigmoidOp>>(*ctx);
+    QSoftmaxOp::attachInterface<HipDstBufferizableModel<QSoftmaxOp>>(*ctx);
+    QLayerNormOp::attachInterface<HipDstBufferizableModel<QLayerNormOp>>(*ctx);
+    QSkipLayerNormOp::attachInterface<
+        HipDstBufferizableModel<QSkipLayerNormOp>>(*ctx);
     // hip.random_normal_like is a DPS op. Without this model one-shot-bufferize
     // aborts with "op was not bufferized" and attributes the failure to the
     // ONNX source location inherited by the lowered op.

@@ -1489,6 +1489,17 @@ HIP_KERNEL_API int hip_softmax_row_2d_bf16(void* stream, const void* input, void
 HIP_KERNEL_API int hip_softmax_row_2d_inplace(void* stream, void* data, int rows, int cols);
 HIP_KERNEL_API int hip_softmax_row_2d_inplace_fp32(void* stream, void* data, int rows, int cols);
 
+/* DequantizeLinear -> softmax over the last axis -> QuantizeLinear in one
+ * kernel, for 8-bit per-tensor quantization of both sides (in_unsigned /
+ * out_unsigned select uint8 over int8). Bit-identical to the three separate
+ * kernels. `input` and `output` are [rows, cols] row-major byte buffers.
+ * Returns -1 when cols is too wide for a one-row-per-block kernel (32768) or
+ * on invalid arguments; the compiler only fuses static widths it supports. */
+HIP_KERNEL_API int hip_qsoftmax_row_2d(void* stream, const void* input, void* output,
+                                       int rows, int cols, float in_scale, int in_zp,
+                                       int in_unsigned, float out_scale, int out_zp,
+                                       int out_unsigned);
+
 /* Last-axis softmax over [outer, R, C] scores with the scale and an id mask
  * applied on the way in:
  *   out[o,r,c] = softmax_c(row_ids[r] == col_ids[c] ? x[o,r,c] * scale : fill)
@@ -2625,6 +2636,47 @@ HIP_KERNEL_API int hip_skip_layer_norm(
     float epsilon,
     int round_sum,
     int hip_dtype);
+
+/* hip_skip_layer_norm whose `skip` is an 8-bit per-tensor quantized tensor
+ * (DequantizeLinear folded in: (skip - skip_zp) * skip_scale) and whose
+ * `output` is optionally quantized (QuantizeLinear folded in, when
+ * output_scale != 0). fp32 only; norm_size must be a multiple of 4 and at most
+ * 16384, input/gamma/beta/bias/input_skip_bias_sum 16-byte aligned. Returns -1
+ * otherwise. Bit-identical to the unfused DequantizeLinear, skip layer norm and
+ * QuantizeLinear kernels. */
+HIP_KERNEL_API int hip_qskip_layer_norm(
+    void* stream,
+    const void* input,
+    const void* skip,
+    const void* gamma,
+    const void* beta,                 // optional
+    const void* bias,                 // optional
+    void* output,                     // fp32, or 8-bit when output_scale != 0
+    void* input_skip_bias_sum,        // optional
+    int64_t outer,
+    int64_t skip_rows,
+    int64_t norm_size,
+    float epsilon,
+    int round_sum,
+    float skip_scale, int skip_zp, int skip_unsigned,
+    float output_scale, int output_zp, int output_unsigned);
+
+/* hip_layer_norm whose `input` is an 8-bit per-tensor quantized tensor
+ * (DequantizeLinear folded in) and whose `output` is optionally quantized
+ * (QuantizeLinear folded in, when output_scale != 0). Same limits and
+ * bit-identity as hip_qskip_layer_norm; no mean / inv_std outputs. */
+HIP_KERNEL_API int hip_qlayer_norm(
+    void* stream,
+    const void* input,
+    const void* gamma,
+    const void* beta,                 // optional
+    void* output,                     // fp32, or 8-bit when output_scale != 0
+    int64_t outer,
+    int64_t norm_size,
+    float epsilon,
+    float input_scale, int input_zp, int input_unsigned,
+    float output_scale, int output_zp, int output_unsigned);
+
 
 /* =========================================================================
  * InstanceNormalization

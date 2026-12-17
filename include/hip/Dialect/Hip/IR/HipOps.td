@@ -2519,6 +2519,129 @@ def Hip_SkipLayerNormOp :
   let hasVerifier = 1;
 }
 
+def Hip_QSkipLayerNormOp :
+    Hip_DpsOp_AutoReify<"qskip_layer_norm", [AttrSizedOperandSegments]> {
+  let summary = "Skip layer norm with a quantized skip and an optional quantized output";
+  let description = [{
+    Fuses DequantizeLinear -> hip.skip_layer_norm -> [QuantizeLinear]:
+
+      skip_f32           = (skip - skip_zp) * skip_scale
+      input_skip_bias_sum = input + skip_f32 [+ bias]
+      output = (sum - mean(sum)) / sqrt(var(sum) + epsilon) * gamma [+ beta]
+      output = saturate(round(output / output_scale) + output_zp)
+                                         (only with output_scale)
+
+    The standalone dequantize and quantize kernels move the activations as
+    fp32 through memory; this op reads `skip` and writes `output` as bytes and
+    is bit-identical to the three ops it replaces.
+
+    `skip` is i8 or ui8 with per-tensor scale and zero point, every other
+    input and `input_skip_bias_sum` are f32. `output` is f32, or i8 / ui8 when
+    `output_scale` is present (then `output_zp` is too, and the signedness of
+    the output type selects the saturation range). The row length is a
+    multiple of 4 and at most 16384; the runtime rejects anything else, so the
+    fusion only forms this op for static shapes it supports.
+
+    Example:
+    ```mlir
+    hip.qskip_layer_norm(%ctx)
+        ins(%input, %skip, %gamma : memref<1x4096x576xf32, 1>,
+            memref<1x4096x576xi8, 1>, memref<576xf32, 1>,
+            beta %beta : memref<576xf32, 1>)
+        outs(%output, %sum : memref<1x4096x576xi8, 1>,
+                             memref<1x4096x576xf32, 1>)
+        {epsilon = 9.99999997E-7 : f32, round_sum, skip_scale = 0.05 : f32,
+         skip_zp = 0 : i64, output_scale = 0.1 : f32, output_zp = 0 : i64}
+    ```
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$input,
+    Hip_TensorOrMemRef:$skip,
+    Hip_TensorOrMemRef:$gamma,
+    Optional<Hip_TensorOrMemRef>:$beta,
+    Optional<Hip_TensorOrMemRef>:$bias,
+
+    // DPS output buffers: [output] or [output, input_skip_bias_sum]
+    Variadic<Hip_TensorOrMemRef>:$outputs,
+
+    F32Attr:$epsilon,
+    UnitAttr:$round_sum,
+    F32Attr:$skip_scale,
+    I64Attr:$skip_zp,
+    OptionalAttr<F32Attr>:$output_scale,
+    OptionalAttr<I64Attr>:$output_zp
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(`
+        $input `,` $skip `,` $gamma
+        `:` type($input) `,` type($skip) `,` type($gamma)
+        ( `,` `beta` $beta^ `:` type($beta) )?
+        ( `,` `bias` $bias^ `:` type($bias) )?
+    `)`
+    `outs` `(` $outputs `:` type($outputs) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+
+  let hasVerifier = 1;
+}
+
+def Hip_QLayerNormOp : Hip_DpsOp_AutoReifyInfer<"qlayer_norm"> {
+  let summary = "Layer norm with a quantized input and an optional quantized output";
+  let description = [{
+    Fuses DequantizeLinear -> hip.layer_norm -> [QuantizeLinear] over the last
+    axis:
+
+      x      = (input - input_zp) * input_scale
+      output = (x - mean(x)) / sqrt(var(x) + epsilon) * gamma [+ beta]
+      output = saturate(round(output / output_scale) + output_zp)
+                                         (only with output_scale)
+
+    `input` is i8 or ui8 with per-tensor scale and zero point, gamma and beta
+    are f32 vectors of the row length. `output` is f32, or i8 / ui8 when
+    `output_scale` is present (then `output_zp` is too). The row length is a
+    multiple of 4 and at most 16384, which the runtime enforces; the fusion
+    only forms this op for static shapes it supports. Bit-identical to the
+    three ops it replaces.
+
+    Example:
+    ```mlir
+    hip.qlayer_norm(%ctx) ins(%x, %gamma : memref<4096x576xi8, 1>, memref<576xf32, 1>,
+                              beta %beta : memref<576xf32, 1>)
+        outs(%y : memref<4096x576xi8, 1>)
+        {epsilon = 9.99999997E-7 : f32, input_scale = 0.05 : f32, input_zp = 0 : i64,
+         output_scale = 0.1 : f32, output_zp = 0 : i64}
+    ```
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$input,
+    Hip_TensorOrMemRef:$gamma,
+    Optional<Hip_TensorOrMemRef>:$beta,
+    Hip_TensorOrMemRef:$output,
+    F32Attr:$epsilon,
+    F32Attr:$input_scale,
+    I64Attr:$input_zp,
+    OptionalAttr<F32Attr>:$output_scale,
+    OptionalAttr<I64Attr>:$output_zp
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(`
+        $input `,` $gamma
+        `:` type($input) `,` type($gamma)
+        ( `,` `beta` $beta^ `:` type($beta) )?
+    `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+
+  let hasVerifier = 1;
+}
+
 def Hip_RopeOp : Hip_DpsOp_WithInfer<"rope"> {
   let summary = "Rotary position embedding (RoPE)";
   let description = [{
@@ -7786,6 +7909,49 @@ def Hip_QSigmoidOp : Hip_DpsOp_AutoReifyInfer<"qsigmoid"> {
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+}
+
+def Hip_QSoftmaxOp : Hip_DpsOp_AutoReifyInfer<"qsoftmax"> {
+  let summary = "Quantized softmax over the last axis with integrated QDQ";
+  let description = [{
+    Fuses DequantizeLinear -> hip.miopen.softmax -> QuantizeLinear for 8-bit
+    per-tensor quantization:
+
+      y = saturate(round(softmax((x - input_zp) * input_scale) / output_scale)
+                   + output_zp)
+
+    Input and output are i8 or ui8 (each independently) of the same shape and
+    the softmax runs over the last axis in fp32. The runtime kernel mirrors the
+    fp32 softmax kernel and is bit-identical to the three ops it replaces, but
+    reads and writes the scores as bytes. It supports rows of up to 32768
+    columns; the fusion only forms the op for static widths it supports.
+
+    Example:
+    ```mlir
+    hip.qsoftmax(%ctx) ins(%x : memref<16x8x256x256xi8, 1>)
+        outs(%y : memref<16x8x256x256xi8, 1>)
+        {input_scale = 0.2 : f32, input_zp = 0 : i64,
+         output_scale = 0.00392157 : f32, output_zp = -128 : i64}
+    ```
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$input,
+    Hip_TensorOrMemRef:$output,
+    F32Attr:$input_scale,
+    I64Attr:$input_zp,
+    F32Attr:$output_scale,
+    I64Attr:$output_zp
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $input `:` type($input) `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+
+  let hasVerifier = 1;
 }
 
 //===----------------------------------------------------------------------===//
