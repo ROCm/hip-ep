@@ -6,9 +6,12 @@ Licensed under the MIT License.
 
 The rocMLIR path outlines each convolution, matmul and gemm of `main_graph`,
 together with the pointwise ops and views around it, into one `rock.kernel`
-function. `main_graph` calls the kernel through `hip.rocmlir`, and
-`convert-hip-to-tosa` lowers the kernel body for the rocMLIR compiler. This
-document describes how the fusion chooses the ops of each kernel.
+function. A `hip.multi_head_attention` is an anchor of the same kind, and so
+is an attention that reaches the compiler as separate ops.
+`main_graph` calls the kernel through `hip.rocmlir`, and `convert-hip-to-tosa`
+lowers the kernel body to TOSA for the rocMLIR compiler (an attention becomes
+one `tosa.custom` op, see [Kernel lowering and fallback](#kernel-lowering-and-fallback)).
+This document describes how the fusion chooses the ops of each kernel.
 
 ## Pipeline
 
@@ -17,7 +20,9 @@ fusion for the EP, `hip-rocmlir-compiler`, `rocmlir-pipeline` and the
 `hip-rocmlir-fusion` pipeline of `hip-mlir-opt`:
 
 ```
+func.func(hip-fuse-rocmlir-attention)   (only with attention=true; chooses the attention anchors)
 func.func(hip-merge-sibling-matmuls)
+func.func(hip-rocmlir-max-pool-as-views)
 func.func(hip-hoist-pointwise-over-views)
 func.func(hip-rocmlir-prepare-quant)
 func.func(hip-fuse-rocmlir-elementwise)
@@ -41,7 +46,8 @@ result becomes a `tensor.extract_slice` of the merged result (a channel slice
 for a convolution). Convolutions must have equal kernel shape, strides, pads and
 dilations. The slices are strided views, so the merge pays only when the
 readers take them in place. A sibling therefore joins only in the entry block of
-`main_graph`, and only when its one reader is an anchor, through fusable views
+`main_graph`, and only when its one reader is an anchor (an attention anchor
+included, see [Around the operation](#around-the-operation)), through fusable views
 and pointwise ops that each have one reader. Each pointwise op lowers inside a
 kernel (a floating-point mod does not) and takes the slice as an input; its other
 tensor inputs (a bias, say) must be static, since the prologue module takes them
@@ -70,6 +76,46 @@ otherwise the op and the ops after it stay on the slices. A float matmul or
 gemm that the merge widens to at most 64 columns over a reduction at least 16
 times as deep relies on split-K (see the anchor planning below), so only the
 leading ops it keeps under split-K move.
+
+The merge leaves no pointwise work on a slice that the member's own kernel
+would have computed once. An op that only one member applies cannot be the
+epilogue of the wide op (an epilogue keeps the result's shape), so on the slice
+it becomes a prologue of the reader, which recomputes it on every reload of
+that operand. A member's own multiply, divide or negate by a scalar constant,
+such as the scale on the Q projection in front of an attention, is therefore
+folded into that member's rows of the merged weights (its output channels for
+a convolution) and into its part of the merged bias. The exact condition:
+
+- A scale op is a `hip.neg`, a `hip.mul` of the data by a scalar factor on
+  either side, or a `hip.div` of the data by a scalar factor, in the member's
+  element type. A scalar factor (`getScalarFactor`, shared with the attention
+  region reader) is a rank-0 constant, or the `hip.reciprocal` of one, which
+  is how an imported division by a constant arrives: a multiply by the
+  reciprocal of c folds as a division of the weights by c. The constant must
+  be finite and non-zero. A reciprocal left with no reader is removed.
+- Position: a scalar scale commutes with every op that only moves elements.
+  From the member's result, the pass walks the chain of single-reader ops:
+  `tensor.expand_shape`, `tensor.collapse_shape` and `hip.transpose` are
+  passed over and stay where they are, scale ops are folded, and the first
+  other op, or a value with a second reader, ends the walk. A 3-D projection
+  that the import gives as a 2-D gemm and a reshape thus folds the scale
+  behind the reshape.
+- The ops shared by all members still run on the merged result. The walk
+  starts after them, and only when every shared op is a scale op too. Scalar
+  scales commute, so scaling the member's rows is then the same as scaling
+  after the shared ops. After a shared op that is not a scale (an add, a
+  Relu), nothing folds: the member's ops stay on its slice as before.
+- The ops that end the walk stay on the slice, unless, with the scales gone,
+  every member now applies them the same way (a member's scale before a Relu
+  that all members apply): then they run on the merged result.
+- A member whose scaled weights or bias would overflow to infinity keeps its
+  ops. Members of `hip.matmul_nbits` (packed integer weights) never fold.
+
+The new weights are computed in double and rounded once to the element type;
+a divide divides each weight rather than multiplying it by a rounded
+reciprocal. When the scale is a power of two the result is exact; otherwise
+the merged product can differ from the unmerged one in the last bit, because
+the rounding happens on the weights and not on the product.
 
 The pass runs first so that `hip-rocmlir-prepare-quant` splits a merged
 matmul_nbits like any other.
@@ -180,6 +226,12 @@ every init is a `tensor.empty`:
   becomes an integer anchor gets no role, because the anchor pass reads its
   integer operand directly.
 
+`hip.prelu` is such a compute op: its slope, one value per channel
+(`1xCx1x1` or `Cx1x1`) or one value in all, broadcasts onto its input and
+becomes a kernel argument, so a convolution takes a per-channel PRelu into
+its epilogue like a LeakyRelu, unless it keeps the PRelu outside for split-K
+(see the epilogue rules below).
+
 A broadcast, a slice, a dynamic reshape and a rank-0 value get no role and
 stay outside as module inputs. A rank-0 value, such as the dequantize of a
 scalar constant, is recomputed in each kernel that reads it. Inline scalar
@@ -220,7 +272,7 @@ graph becomes a copy for each HIP reader instead, which costs more than the
 gather once there are two, so the pattern rewrites a gather only when its one
 reader will likely run in a rocMLIR kernel:
 
-- an anchor;
+- an anchor (an attention anchor included);
 - a module whose input comes from an anchor or whose result an anchor reads,
   so that it is likely its prologue or epilogue;
 - a module that the anchor pass makes into a kernel of its own when no plan
@@ -244,8 +296,15 @@ slices only.
 
 The anchors are `hip.conv`, `hip.matmul`, `hip.gemm`, a `hip.qlinear_conv`
 and a `hip.qlinear_matmul` that can become integer anchors, and a `hip.conv`
-of dequantizes. An anchor has static shapes and no i32 input. The pass makes
-a plan for every anchor first, and then outlines the plans.
+of dequantizes. Such an anchor has static shapes and no i32 input. A
+`hip.multi_head_attention` that `convert-hip-to-tosa` converts and that
+`hip-fuse-rocmlir-attention` chose is an anchor too
+(see [Attention in a kernel](#attention-in-a-kernel)); its i32
+`key_padding_mask` is a kernel input. A `hip.rocmlir_attention` (see
+[Attention in pieces](#attention-in-pieces)) is an attention anchor of the same
+kind. The pass makes a plan for every anchor
+first, and then outlines the plans. Every anchor goes through the same
+planning steps below.
 
 ### Input views
 
@@ -287,6 +346,12 @@ kernel when these conditions are true:
   kernel value once. A quantize after a low-rank projection (N = 32,
   K = 2048) thus stays outside, and the matmul keeps its split-K
   configurations.
+- A float `hip.conv` whose reduction (input channels of a group times the
+  kernel window) has at least 256 products, and whose output has at most 256
+  elements per group for each of them, keeps a `hip.prelu` out of its
+  epilogue for the same reason: its bare kernel usually wins with split-K.
+  The PRelu stays a HIP op, or goes in front of the convolution that reads
+  it. Other nonlinear epilogue ops of a convolution are taken as before.
 
 A transpose or a static reshape outside any module that reads the kernel is
 also an epilogue op, unless another anchor claimed it as an input view. So is a
@@ -319,8 +384,17 @@ kernel redoes the conversion on every reload, which costs more than one
 separate pass. The outline step applies the same limit when it absorbs single
 input ops. A wide 1x1 conv of a dequantized uint16 activation (8192 output
 columns, about 64 reloads) thus keeps the dequantize outside. The activation
-operands are the conv input and the matmul and gemm A and B operands, not the
-conv filter or the gemm C operand. For a conv of dequantizes they are the
+operands are the conv input, the matmul and gemm A and B operands, and the
+query, key and value of an attention, not the conv filter or the gemm C
+operand. An attention kernel runs one workgroup for each tile of queries, and
+each workgroup reads every key and value, so K and V are reloaded once for
+each query tile. The planner counts this as the number of query tiles of 128
+(1 for up to 128 queries). Q is a different case: a workgroup loads its
+query tile again for each tile of keys, unless rocMLIR holds the tile in
+registers, which it does only when the head dim equals the tuned `kPerBlock`
+(`prefetchQTile` in rocMLIR's `GridwiseAttnToBlockwise.cpp`). A prologue on Q
+is thus free when the tile is held and repeated once per key tile when it is
+not. For a conv of dequantizes they are the
 integer input and weights. The search continues through the input views and
 the producer modules of each module input.
 
@@ -350,8 +424,9 @@ take its argument slot, so the kernel signature keeps the operand order of the
 anchor. View absorption uses the legality of HIP-to-TOSA
 (`HipToTosaLegality.h`), so an absorbed view always lowers.
 
-A static integer nearest upsample whose only user is a `hip.conv` input, or
-an op of the kernel's epilogue (the upsampled operand of the Add that joins a
+A static integer nearest upsample whose only user is a `hip.conv` input (or a
+view the kernel absorbed in front of it, such as a crop of the upsampled
+rows), or an op of the kernel's epilogue (the upsampled operand of the Add that joins a
 lateral convolution and the coarser level in a feature pyramid, say), is
 absorbed the same way when it is a repeated read: nearest mode, asymmetric
 coordinates, floor rounding (or `round_prefer_floor` with every ratio at most
@@ -430,6 +505,13 @@ as HIP transposes when the input innermost dimension has at least 8 elements
 (`peel-min-output-elements`). These limits are where peeling starts to win in a
 sweep of 2 to 256 elements on gfx1151; the crossover was the same for f16, f32
 and i8.
+A transpose that reads its source through an `expand_shape` is judged on the
+input side by the stride at which it reads its output innermost dimension
+instead of by the input innermost extent. This is the form the canonicalizer
+gives two transposes separated by a reshape once it composes them into one
+(`lib/Dialect/IR/HipTransposeReshapeCanonicalize.cpp`): the input innermost
+dimension is often a short fragment left in place, while the output innermost
+dimension is gathered at a large stride.
 The peeled transposes are:
 
 - a result transpose, with the static reshapes around it, that only module
@@ -460,8 +542,8 @@ when it reads the condition directly.
 
 The inline scalar constants that the module reads are cloned into the kernel.
 Any other module is inlined back. The rocMLIR compile does not autotune an
-elementwise kernel, and outside strict mode a kernel that fails to compile
-falls back to its HIP ops.
+elementwise kernel, and outside strict mode (`HIPDNN_EP_STRICT`) a kernel that
+fails to compile falls back to its HIP ops.
 
 ### Integer anchors
 
@@ -535,10 +617,566 @@ the A operand of the second gemm through pointwise ops and row-only reshapes
   g <= 64) or a skinny-k MLP bottom (m >= 98304, n >= 512, k <= 13,
   g <= 256).
 
+## Attention in a kernel
+
+An attention reaches the fusion in one of two forms: as a
+`hip.multi_head_attention`, or as the separate ops an exporter emitted, which
+`hip-fuse-rocmlir-attention` wraps in one `hip.rocmlir_attention` (see
+[Attention in pieces](#attention-in-pieces)). Both are read into one record,
+`AttentionDesc` (`include/hip/Dialect/Hip/IR/AttentionDesc.h`), and everything
+after that reads the record only: the support rule, the anchor planning, and
+the conversion to TOSA.
+
+A `hip.multi_head_attention` has two outcomes on the rocMLIR path. Either it
+becomes one rocMLIR kernel that holds one `rock.attention`, or it
+stays in `main_graph` and the HIP runtime kernel runs it, as without rocMLIR.
+The support rule alone decides which. The fusion never splits the operation into matmuls and a softmax.
+
+`describeRockAttention`
+(`include/hip/Conversion/HipToTosa/HipToTosaLegality.h`, beside the other
+rules of what `convert-hip-to-tosa` converts) is the one statement of the
+supported set. It reads the operation through
+`describeAttention` and then applies `rockAttentionUnsupportedReason`: all
+shapes static; one result (no `present_key`, `present_value` or `qk`); no past,
+`cache_indirection` or id mask; a rank-1 `key_padding_mask` of lengths only
+(not lengths and offsets); `unidirectional` only with as many queries as keys.
+The rule reads nothing of rocMLIR, so the fusion and `convert-hip-to-tosa`
+both call it.
+
+Not every ONNX `MultiHeadAttention` reaches the fusion as a
+`hip.multi_head_attention`. The import turns the decoder forms of
+`lib/Conversion/OnnxToHip/MultiHeadAttentionConversion.cpp` into `hip.gqa`:
+the forms with a past, and the full-history form (a rank-4 `attention_bias`
+of the element type of the query, rank-3 key and value of one type, no
+projection bias, `key_padding_mask` or past, one result, not
+`unidirectional`). `hip.gqa` is not an anchor, so these run on its runtime
+kernel on the rocMLIR path as well, also where the shapes are static and a
+`rock.attention` could compute them. `GQA_FORMS` in
+`test/numeric/tests/test_mha_rocmlir.py` pins that route.
+
+`hip-fuse-rocmlir-attention` chooses the attention anchors, once, before any
+other pass of the fusion, and states the choice in the IR: an attention in
+pieces becomes a `hip.rocmlir_attention`, and a `hip.multi_head_attention`
+gets the unit attribute `hip.rocmlir_anchor` when `describeRockAttention`
+accepts it and its result buffer is a `tensor.empty`. Every such operation
+is taken. Of the attentions in pieces it chooses the ones for which a kernel
+pays (see [When an attention kernel pays](#when-an-attention-kernel-pays)); a
+declined attention in pieces keeps its ops.
+`isAnchorOp`
+(`lib/Dialect/Hip/Transforms/KernelOutline.h`) is the one notion of an anchor
+for every pass after it, and it counts these two. `hip-fuse-rocmlir-anchor`
+outlines them with the `attention` option on, and removes the attribute: it is
+on no operation after the fusion. The kernel arguments keep the operand order,
+each value once (one value read as query, key and value is one argument), and
+the i32 `key_padding_mask` is a kernel argument. The kernel is named after
+its ops, for example `mlir_transpose_multi_head_attention_add_<n>`; a
+`hip.rocmlir_attention` contributes the one name `attention`.
+
+### When an attention kernel pays
+
+The support rule says which attentions a kernel can compute. For a
+`hip.multi_head_attention` it is the whole choice: every operation the
+support rule accepts becomes a kernel, and every other one stays a HIP op for
+the HIP runtime kernel, as without rocMLIR. Which forms the runtime kernel
+runs plays no part in the choice.
+
+For an attention in pieces, whether the kernel is the faster way is a second,
+separate rule: `chooseAttentionKernel`
+(`include/hip/Dialect/Hip/Transforms/RocMlirAttentionProfit.h`), a function of
+the `AttentionDesc` and of two facts of the target. `hip-fuse-rocmlir-attention`
+asks it once for each attention a kernel can take; for a
+`hip.multi_head_attention` it answers "taken" with the reason `supported`,
+and for an attention in pieces it applies the rule below.
+
+A kernel pays when both conditions hold (`attentionKernelProfit`):
+
+1. **Its workgroups fill the device.** An attention kernel runs one workgroup
+   for each tile of 32 queries of each group (`G` = batch entries times
+   heads), and each workgroup walks every key:
+   `workgroups = G * ceil(S / 32)`. The kernel pays when
+   `workgroups >= compute units`: one workgroup for each compute unit at
+   least. With fewer, part of the device is idle
+   while each workgroup walks all `T` keys, and the alternative (two products
+   that tile over `S` and `T`, and a softmax) uses the whole device.
+2. **Its scores are half precision, or do not fit the cache.** What the
+   kernel saves is the memory traffic of the scores `[G, S, T]`, which it
+   never stores and the alternative writes once and reads twice. For f32 the
+   kernel pays when `G * S * T * 4 bytes > last-level cache`; f32 scores that
+   stay in the cache cost the alternative little, and its f32 products are
+   the faster ones. f16 and bf16 always pass this condition.
+
+The target facts are the compute units of the device (the count stamped as
+`rock.num_cu`) and the last-level cache of the arch (rocMLIR's chip table,
+`getRocMlirLastLevelCacheBytes`). A fact that is not known is 0, and its
+condition then declines nothing: with no device, or a compile for another
+chip than the device, the compute units are unknown and only the cache
+condition applies. The rule declines a kernel only on evidence that the
+alternative is faster on this target.
+
+**Profitability only chooses between two alternatives that both work.**
+The ops of an attention in pieces always run without the kernel (two matmul
+kernels and a softmax), so a kernel that does not pay is declined, and the
+graph is planned exactly as with `attention=false` for that attention.
+
+- `force-attention` (`HIPDNN_EP_ROCMLIR_FORCE_ATTENTION=1`) takes every
+  attention in pieces a kernel can take. It changes nothing for a
+  `hip.multi_head_attention`, which is taken without it.
+- `attention=false` (`HIPDNN_EP_ROCMLIR_NO_ATTENTION=1`) stays the master
+  switch: no attention kernel at all, every `hip.multi_head_attention` on the
+  HIP runtime kernel and every attention in pieces as its ops.
+
+The fusion report holds one record for each attention a kernel can take,
+before the `main_graph` record of the compile:
+
+```json
+{"kind":"attention","op":"hip.rocmlir_attention","decision":"declined",
+ "reason":"its 8 workgroups do not fill 20 compute units",
+ "groups":8,"queries":1,"keys":1500,"head":64,"type":"f32",
+ "workgroups":8,"score_bytes":48000,"compute_units":20,"cache_bytes":33554432}
+```
+
+#### Measurements behind the rule
+
+The rule was measured on both anchors; it now applies to the attentions in
+pieces only, and every supported `hip.multi_head_attention` is taken whatever
+its row says. All on one device: gfx1151, 20 compute units (`rock.num_cu`),
+32 MiB last-level cache. Each row is one model, timed with every attention
+forced into a kernel and with `attention=false` (quick tuning in both, two repeats
+in both orders, spread at most 1.4%). The ratio is the latency without
+attention kernels over the latency with them, so above 1 the kernels win.
+
+| Attentions of the model (G, S, T, type) | Workgroups | f32 scores | Ratio, all forced | Rule |
+|---|---|---|---|---|
+| 12, 128, 128, f16 (text encoder) | 48 | | 1.07 | pays |
+| 12, 77, 77, f16 (text encoder) | 36 | | 1.07 | pays |
+| 12, 197, 197, f16 (image encoder) | 84 | | 1.11 | pays |
+| 12, 50, 50 and 80, 77, 77, f16 (image and text encoder) | 24, 240 | | 1.09 | pays |
+| 12, 4096, 4096 and 300, 196, 196, f16 (image encoder) | 1536, 2100 | | 1.66 | pays |
+| 20, 1500, 1500, f16 (speech encoder) | 940 | | 1.45 | pays |
+| 20, 1500, 1500, f32 (speech encoder) | 940 | 180 MB | 1.12 | pays |
+| 12, 1, 1 and 12, 1, 1500, f16 (decoder) | 12 | | 0.98 | condition 1 |
+| 8, 1, 1 and 8, 1, 1500, f32 (decoder) | 8 | | 0.90 | condition 1 |
+| 8, 12, 12 and 8, 12, 4096, f32 (mask decoder) | 8 | | 0.89 | condition 1 |
+| 12, 30, 30 and 12, 30, 577, f32 (text decoder) | 12 | | 0.98 | condition 1 |
+| 16, 384, 384, f32 (text encoder) | 192 | 9 MB | 0.97 | condition 2 |
+| 12, 577, 577, f32 (image encoder) | 228 | 16 MB | 0.97 | condition 2 |
+| 8, 625, 625 and 8, 100, 625, f32 (detection) | 160, 32 | 12 MB | 1.02 | condition 2 |
+| 1, 9216, 9216, f16 (one attention in a decoder of convolutions) | 288 | | 0.99 | pays |
+
+In kernel traces of single attentions the kernel took 5.2 us against 11.1 us
+for 12, 128, 128 in f16, 90 us against 22 us for 8, 1, 1500 in f32, and 164.7
+us against 122.7 us for 12, 384, 384 in f32.
+
+With the rule, no model of this set is more than 2% slower than without
+attention kernels (the slowest are 0.987, 0.993 and 0.996), and the geometric
+mean of the ratio over 19 models is 1.093, against 1.070 with every attention
+forced.
+
+What is measured and what is not:
+
+- Measured: every model whose kernels have 12 workgroups or fewer lost and
+  every half-precision model with 24 or more won, on 20 compute units; f32
+  kernels lost with scores of 9 MB and 16 MB and won with 180 MB, on a 32 MiB
+  cache. Wider tuning of both arms did not move either boundary.
+- Against the rule in this set: the detection model, which condition 2
+  declines although forced kernels gain 2%, and the single f16 attention over
+  9216 tokens, which the rule takes at a loss of 1%.
+- Extrapolated: the position of each boundary inside its unmeasured gap (one
+  workgroup for each compute unit lies between 12 and 24 on 20; the cache
+  size lies between 16 MB and 180 MB); that the workgroup boundary scales
+  with the compute units and the score boundary with the cache of another
+  device; that bf16 behaves as f16; the query tile of 32, which tuning can
+  change. No other device was measured.
+- The key count `T` is not in condition 1. The measured losers hold an
+  attention over 577 keys or more; a kernel with few workgroups over few keys
+  alone was not measured.
+- Condition 2 for f32 and both misclassifications are bound to how rocMLIR
+  tunes the kernel, not to the cache alone. The kernel holds the Q tile in
+  registers only when the head dim equals the tuned `kPerBlock` (see
+  [Prologue](#prologue)); the f32 configurations of the measured kernels use
+  a smaller `kPerBlock` than the head dim and reload Q for each key tile,
+  where the f16 ones hold it. The f32 detection model with a small head is
+  declined although its kernels win, and the f16 attention with a very wide
+  head is taken although it loses. A change of that tuning moves both.
+- The rule has no condition on the head dimension. With f32 the kernel holds
+  the Q tile in registers only when the head dimension equals the tuned
+  `kPerBlock`; lifting that limit is a request to rocMLIR, not a condition
+  of this rule.
+
+### Attention in pieces
+
+Many exporters emit no attention operator. The graph then holds
+
+```text
+MatMul(Q, K) -> scale, biases, masks -> Softmax(last axis) -> MatMul(., V)
+```
+
+`hip-fuse-rocmlir-attention` runs first in the fusion, with `attention` on.
+From each `hip.miopen.softmax` of `main_graph` it collects the ops that can
+form one attention: up through the ops on the scores to a `hip.matmul`, and
+down through reshapes and a cast to the `hip.matmul` that reads the
+probabilities, where each value has one reader. It moves these ops, unchanged
+and in their order, into the body of one `hip.rocmlir_attention`. The inputs
+of the op are Q, K, the tensors the scores read, and V. The scalar constants
+(a scale, also as the `hip.reciprocal` of a constant, which is how a division
+by a constant arrives; a fill value) and a causal mask constant are in the
+body. Any other constant, a position-bias table say, stays outside and is an
+input.
+
+The pass does not decide what an attention is. It asks
+`describeRockAttention` on the wrapped op, and when the answer is no it puts
+the body back, so `main_graph` is as it was. `describeAttention` for
+`hip.rocmlir_attention` (`lib/Dialect/Hip/IR/AttentionRegionDesc.cpp`) is the
+one statement of the rule, and `convert-hip-to-tosa` asks it again on the
+same op. The rule:
+
+| Part | Accepted | Becomes |
+|---|---|---|
+| Q, K, V | Rank 3 `[G, S, H]` or rank 4 `[B, N, S, H]`; f16, bf16 or f32, one type; static. Q and K of the first product, and the probabilities and V of the second, have equal batch dimensions. K is `[.., H, T]`, or `[.., T, H]` with `transB`. | Heads-major layout (`queryLayout`, `keyColumns`). |
+| Scale | A multiplication or division of the scores by a scalar constant, before any other op on them; the same on Q or on K, directly in front of the product. Not 0, finite. | `scale`, the product of the constants. |
+| Tensor scale | A multiplication of the scores by a tensor (a logit scale for each head), before any addition. | `scoreScale`, an input of the pre-softmax body. |
+| Added tensors | An addition of a tensor that broadcasts to the scores, also to a reshape of them (a window mask on `[B/W, W, N, S, T]`, a decomposed position bias on `[G, h, w, h, w]`). The addition must not broadcast the scores. | `scoreTerms`, in order; each is its own input of the body, also when two terms read one tensor. |
+| Mask by selection | A `hip.where` between the scores and the scalar constant -inf, with a byte condition `[B\|1, 1, S\|1, T]`. | Key padding flags (`keyPaddingMask`, `keyPaddingShape`, `keyPaddingDrops`). |
+| Causal mask | A constant `[1.., S, S]`, S = T: added to the scores (0 on and below the diagonal, a masking fill above), or the condition of a `hip.where` with a masking fill. A masking fill (`isMaskingFill`) is -inf, the lowest value of the type, or at most -10000. | `causal`, the native attribute; the constant is not a kernel input. |
+| f32 softmax | In a half-precision graph, one cast of the scores to f32 and the cast of the probabilities back. | Nothing: the scores are f32 in the kernel for every type. |
+| Softmax | Over a last dimension of T elements; reshapes of the scores and of the probabilities are allowed while the second product reads `[.., S, T]`. | |
+
+Everything else stays as the ops it is: a scale after an added tensor or a
+tensor multiplied in after one (a multiplicative mask), a `hip.where` on
+run-time flags with a finite fill value or with flags for each head, a
+constant causal mask with a finite fill next to such flags, a
+transposed first operand, a
+transposed or second-operand use of the probabilities, any other op on the
+probabilities, a second reader of the scores or the probabilities, a softmax
+over another axis (it reaches HIP between two transposes), a K or a V shared
+by the batch entries, a reshape that regroups the rows between the products,
+operands of rank 2 or above 4, and a dynamic shape.
+
+Three choices follow from keeping the original ops:
+
+- A mask that a `hip.where` computes outside the scores and that is then
+  added to them is a score term; the `hip.where` runs outside the kernel.
+- A scalar scale on Q in front of the views that split the heads is not next
+  to the product. It stays where it is and runs in the epilogue of the Q
+  projection, as in front of a matmul anchor.
+- A triangle constant that is not a causal mask by the rule above (a fill of
+  -100, or more queries than keys) is a score term.
+
+A `hip.where` replaces a score where the mask of the operation adds its
+filter value to it. The two are the same value only for -inf, so run-time
+flags need that fill value: with a finite one, even the lowest value of the
+type, a kept score that is as low as the fill would get a share of the
+softmax that the kernel does not give it. A constant causal mask takes any
+masking fill (`isMaskingFill`, the rule of rocMLIR for its own masks) as
+`causal`, also next to run-time flags or added tensors: the kernel drops the
+keys behind the query and skips their tiles. A finite fill differs from a
+dropped key only where a score behind the query is above the visible ones by
+about the size of the fill, or in a row whose every visible key is masked by
+the flags or by an added tensor; that row is a known difference, the same as
+for the operation (see "Rows without a visible key" in
+[What is in the op and what is around it](#what-is-in-the-op-and-what-is-around-it)).
+The kernel computes scale, tensor scale,
+terms and masks in f32, where a half-precision graph computes them in its own
+type. The first product itself has the element type of Q in `rock.attention`.
+
+The anchor planning treats the op like a `hip.multi_head_attention`: Q, K and
+V are activation operands (views and a pointwise prologue), the score tensors
+and the flags are side inputs (views only), and the result takes an epilogue.
+The views that split the heads in front of Q, K and V and join them after the
+result are therefore part of the attention kernel by the planning of every
+anchor; the region itself holds none of them.
+
+Outside a kernel a `hip.rocmlir_attention` has no lowering. The anchor
+pass replaces every one that it does not outline by the ops of its body:
+before the planning when the op is no anchor (`attention=false`), so that its
+products are planned as matmul anchors, and after the outline when the plan
+could not be outlined.
+
+### Around the operation
+
+An attention anchor is planned by the same steps as a convolution or a matmul
+anchor ([Input views](#input-views), [Epilogue](#epilogue),
+[Prologue](#prologue), [Outline](#outline)), with these operand roles:
+
+- The query, key and value are activation operands, also when one operand
+  packs two or three of them. Each takes input views (transposes, static
+  reshapes, unit-stride slices, constant expands) and a pointwise prologue: a
+  module that only the anchor reads, or a single unary op, a cast or a
+  dequantize included. rocMLIR computes it as an input fusion of
+  `rock.attention`.
+- The projection bias, the key padding mask and the attention bias take input
+  views only. A pointwise op on one of them stays outside the kernel.
+- The result takes the epilogue of any float anchor: transposes and static
+  reshapes, and the modules that keep its shape, such as a residual add with
+  another tensor, a bias add, an activation, a cast or a quantize. rocMLIR
+  computes them as output fusions; they are legal because the kernel never
+  splits the keys (`splitKV = 1`). A result with a reader outside the kernel
+  next to its epilogue is one more kernel result. A slice or a broadcast of
+  the result stays outside, as after any anchor.
+
+A projection matmul or gemm next to the operation is an anchor of its own:
+rocMLIR has no kernel of a gemm and an attention, and no kernel holds two
+anchors. The two plans share the ops between them by the rules above, which
+hold for any two anchors:
+
+- A view outside a module goes to the anchor that reads it, which reads it
+  through its transform maps at no cost. The attention kernel thus reads the
+  reshape and the transpose after a Q, K or V projection, and an output
+  projection reads the transpose of the attention result.
+- A pointwise module goes to the epilogue of the anchor that produces its
+  input, which computes it once, and not to the prologue of the anchor that
+  reads it. A bias add after a projection is in the projection kernel, and a
+  residual add after an output projection is in that kernel. A view inside
+  such a module goes with it.
+- The attention kernel takes a pointwise prologue only when no anchor
+  produces its input, or when that anchor declined it (a matmul that relies
+  on split-K takes only linear ops).
+
+The prologue load budget is the one of every anchor, with the reload count of
+an attention: one for each tile of 128 queries. That count is the reloads of
+K and V. Q is reloaded once for each key tile unless rocMLIR holds the Q tile
+in registers (head dim equal to the tuned `kPerBlock`; see
+[Prologue](#prologue)), which the count does not model. A pointwise op that
+only the Q projection applies therefore goes to the projection, not to the
+attention: into its epilogue when the projection stands alone, and, for a
+scalar scale, into its columns of the merged weights when
+`hip-merge-sibling-matmuls` merges it with K and V. An add of two full-size
+tensors on the key thus joins up to 512 queries (two loads on each of four
+reloads), and a dequantize or a quantize joins up to 1152 queries. A module
+with one input always joins.
+
+A view costs the kernel nothing in tuning. A pointwise prologue makes rocMLIR
+record `rock.input_fusions`, which excludes the kernel from rocMLIR's
+per-problem tuning table (`classifyQuickTuningFunction`). The operation alone
+is already outside that table when it has a projection bias (an add on each
+of Q, K and V, so an input fusion) or key lengths (`lastValidKVIndex`), as
+the attention of an encoder block has. The benchmark of the autotuner fills
+the kernel argument behind `lastValidKVIndex` with the number of keys
+(`autotuneKeyCountArguments`), so that every key tile runs; the small random
+integers of the other integer arguments would run no tile or only the first. The autotuner of the compile still
+searches the perfConfigs of the kernel by benchmark. A pointwise prologue is
+therefore taken under the load budget alone.
+
+The passes before the anchor fusion count an attention anchor as an anchor,
+as they count a matmul:
+
+- `hip-merge-sibling-matmuls` merges the Q, K and V projections of one
+  activation in front of an attention into one matmul or gemm (with the three
+  biases of a gemm in one). The attention kernel reads Q, K and V as slices of
+  the merged result: three views of one kernel argument, no copy. One wide
+  projection kernel fills the device where three narrow ones each leave part
+  of it idle and pay a launch each.
+- `hip-rocmlir-pre-fusion` turns a `hip.gather` of a constant index that an
+  attention reads into a slice. Q, K and V that an exporter takes with three
+  gathers from one packed `[3, B, N, S, H]` tensor are then three views of
+  that tensor in the attention kernel. Without this the three gathers stay
+  HIP kernels, each a copy.
+- `hip-hoist-pointwise-over-views` moves a pointwise op behind a view chain
+  onto the result of an attention, where the attention kernel takes it as its
+  epilogue. The reason is the one for every anchor: the kernel computes the
+  op where it stores the result, and no separate kernel reads a strided view.
+
+An attention that is no anchor (a form no kernel takes, or `attention=false`)
+is a HIP-op reader: its projections stay separate, because the operation
+would copy each slice.
+
+### Kernel lowering and fallback
+
+An attention kernel goes down the same ladder as every kernel, hip to TOSA to
+rock, in two steps:
+
+```text
+hip.multi_head_attention / hip.rocmlir_attention      (kernel from the fusion)
+  -> convert-hip-to-tosa      lib/Conversion/HipToTosa/AttentionToTosa.cpp
+tosa.custom "attention" + TOSA views and pointwise ops    (pure TOSA)
+  -> tosa-attention-to-rock   lib/Compiler/RocMlir/TosaAttentionToRock.cpp
+rock.attention + TOSA views
+  -> rocMLIR high-level pipeline
+```
+
+TOSA has no attention operator, and rocMLIR's own conversion finds an
+attention by matching the pattern of two matmuls around a softmax. A kernel of
+this fusion does not rely on that match: `convert-hip-to-tosa` states the
+attention in one `tosa.custom` op, and `tosa-attention-to-rock` turns that op
+into the `rock.attention` it describes. After `convert-hip-to-tosa` a kernel
+holds no hip op and no rock op. `tosa-attention-to-rock` runs in
+`runRocMlirHighLevelPipeline` (`RocMlirKernelCompiler.cpp`), directly in front
+of rocMLIR's high-level pipeline, and is built only with rocMLIR.
+
+`convert-hip-to-tosa` converts exactly the operations `describeRockAttention`
+accepts. Any other attention in a kernel fails the conversion; the fusion
+outlines no such operation. It is the one converter of
+`hip.multi_head_attention`, in every flow that runs `convert-hip-to-tosa`
+(the kernel compile, `rocmlir-pipeline`, `hip-mlir-opt --convert-hip-to-tosa`).
+
+#### The attention op
+
+The op and its attributes are the whole contract between the two steps
+(`include/hip/Conversion/HipToTosa/TosaAttention.h`). The second step reads
+nothing else: no hip op and no `AttentionDesc`. It can therefore move into
+rocMLIR as it is, if rocMLIR takes the op as an entry of its own.
+
+The op holds what one attention kernel computes, on groups `G` = batch times
+heads: the product of Q and K, the arithmetic on the scores, the softmax and
+the product with V. Everything that prepares an input or shapes the result is
+ordinary TOSA around the op.
+
+| | |
+|---|---|
+| `operator_name` | `attention` |
+| `domain_name` | `hip` |
+| `implementation_attrs` | `v1;scale=<number>;keys=rows\|columns;causal=0\|1;factor=none\|<shape>;terms=none\|<shape>,...;last_valid_key=0\|1` |
+| Result | `[G, S, Hv]`, the element type of the queries |
+
+| Input | Shape | Meaning |
+|---|---|---|
+| 1 | `[G, S, H]` | The queries. |
+| 2 | `[G, T, H]` with `keys=rows`, `[G, H, T]` with `keys=columns` | The keys. |
+| 3 | `[G, T, Hv]` | The values. |
+| next, when `factor` is a shape | broadcasts to that shape | A tensor the scores are multiplied by. |
+| next, one for each shape of `terms` | broadcasts to that shape | The tensors added to the scores, in order. |
+| last, when `last_valid_key=1` | `[G]`, i32 | The inclusive index of the last valid key of each group. |
+
+```text
+score  = f32(Q . K) * scale * factor + term_1 + term_2 + ...
+causal:          a key behind the query (t > s) is masked
+last valid key:  a key behind the index is masked
+result = softmax over the unmasked keys(score) . V
+```
+
+Q, K, V and the result have one float type (f16, bf16 or f32). The scores,
+the factor, the terms and the softmax are f32 for every one of them; this is
+part of version 1 and has no field. A factor or a term has any of these
+float types and is widened; the second step refuses a wider type (f64), which
+it would have to narrow.
+
+A `<shape>` is the extents joined by `x` (`2x4x8x6`). It is the view of the
+scores that the factor or term broadcasts to: the scores themselves
+`[G, S, T]`, the scores per batch entry and head `[B, N, S, T]`, or a window
+view such as `[B/W, W, N, S, T]`. The input has the rank of the shape, and
+each of its dimensions equals that of the shape or is 1. The shape is in the
+attributes because TOSA has no broadcast that is a view: the second step
+broadcasts with a `rock.transform`. A term that needs no broadcast is given as
+`[G, S, T]`.
+
+The text has exactly seven fields in this order, separated by `;`, without
+spaces, and each value has one spelling (`scale` is the shortest decimal
+number that reads back as the same f32). `TosaAttentionAttrs` in that header
+is the only encoder and decoder. The decoder refuses any other text: another
+version, a missing, repeated, reordered or unknown field, a second spelling of
+a value. `tosa-attention-to-rock` also checks the op against its attributes
+(the number of inputs, the shapes and element types) and fails with a
+diagnostic on the op, with the kernel unchanged, when they do not fit.
+
+#### What is in the op and what is around it
+
+| Feature of the description | In TOSA (`convert-hip-to-tosa`) | In rock (`tosa-attention-to-rock`) |
+|---|---|---|
+| Q, K, V (separate, packed QKV, packed KV, K/V split into heads) | Views to `[B*N, S, H]`, `[B*N, T, H]`, `[B*N, T, Hv]` in front of the op; a packed operand is sliced. | `keys=rows` sets `kTransposed`. |
+| Heads-major Q, K, V and result of an attention in pieces | Reshapes to `[G, S, H]`, `[G, H, T]` (`keys=columns`) or `[G, T, H]`, `[G, T, Hv]`, and of the result to its shape. | |
+| Projection bias | `tosa.add` of the bias slice on Q, K and V before the views to groups (Q only when K and V arrive split into heads). | |
+| Scale | `scale`. | Multiplication of the scores by a constant in the pre-softmax body. |
+| f16 / bf16 | | The body widens the scores to f32 before the scale; `softmaxType = f32`. |
+| Score terms (`attention_bias` `[B\|1, N\|1, S, T]`; the added tensors of an attention in pieces) | One term input each, reshaped to the rank of its view of the scores. | A broadcast view to that shape and on to `[G, S, T]`; one body input each, added after the scale in order. |
+| Tensor scale | The factor input. | Body input, multiplied in after the scale. |
+| `key_padding_mask` lengths `[B]` with a `mask_filter_value` that masks: at most -10000, which includes the default, the lowest float and -inf | `max(length, 1) - 1`, once per head: the last input. | `lastValidKVIndex`. |
+| Other `key_padding_mask` (`[B, T]`, `[B, S, T]`, lengths with a filter value above -10000; byte flags of an attention in pieces) | `tosa.select(keep, 0, mask_filter_value)` in f32, the last term. A finite filter value beyond 2^127 in magnitude is given as 2^127 with its sign. | As any term. |
+| `unidirectional` with more than one query; a constant causal mask of an attention in pieces | `causal=1`. | The `causal` attribute. |
+
+A flag mask is thus no feature of the op: it is a term that TOSA computes.
+The views to the groups are outside the op so that the anchor planning and
+rocMLIR treat them as the views of any kernel input.
+
+**Native masks.** The causal mask and the key lengths are the features of
+`rock.attention` that save work: the kernel skips the key tiles behind the
+last query of a block, and it ends its loop over the keys at the last valid
+one. Every `unidirectional` operation and every operation with key lengths
+and a masking filter value uses them, next to any other mask or score term.
+
+The kernel masks by dropping a key. The operation masks by arithmetic: it
+writes the lowest float in place of the mask value of a key behind the query,
+and it adds `mask_filter_value` to the score of a padded key. The two are the
+same attention in every row that keeps a key, that is, a key the query sees
+whose score stays above the masked ones:
+
+- A key behind the query holds the lowest float, and exp(lowest - s) is 0 for
+  every score s of a kept key.
+- A key behind the length holds its score plus the filter value. With a
+  filter value of at most -10000 its weight is 0 in f32 unless its score is
+  about 10000 above the best valid key, which no model that masks with such
+  a value produces. A filter value above -10000 is arithmetic on the scores
+  and stays a term.
+
+**Rows without a visible key.** The two differ only in a row whose every
+visible key is masked. The arithmetic of the operation then gives the weight
+of the row to keys that the masks exclude; the kernel does not. Such a row
+has no meaning in either result: it is the row of a padded position, or of a
+batch entry without a key. These are the known differences from ONNX
+Runtime, and `TestRowsWithoutAVisibleKey` in
+`test/numeric/tests/test_mha_rocmlir.py` holds one input for each:
+
+| Row | ONNX Runtime | Kernel |
+|---|---|---|
+| `unidirectional`; every key up to the query holds -inf, from an `attention_bias` or from flags with a -inf filter value | The keys behind the query take the weight: their lowest float is the highest score of the row. For S = T = 2, Q = K = 0, V = [1, 3] and a bias of [-inf, 0] in the first row, the first result is 3. | Zeros (the first result is 0). The kernel guards a fully masked row when it has a term. |
+| `unidirectional`; every key up to the query holds the lowest float, from an `attention_bias` or from flags with the lowest float as the filter value | Those keys and the keys behind the query share the weight. | The softmax of the keys up to the query. With an `attention_bias` at the lowest float: zeros, see the next paragraph. |
+| Key lengths; a batch entry of length 0 or below | The softmax of the unmasked scores over all keys, NaN with a -inf filter value. | The entry attends to key 0: the index is `max(length, 1) - 1`, because the kernel reads it as an unsigned number. |
+| Flags with a -inf filter value, not `unidirectional`; every key padded | NaN. | Zeros. |
+
+Matching the first two rows needs the causal mask as a term of the scores
+(-2^127 for a key behind the query) in place of the `causal` attribute. An
+`attention_bias` is a run-time tensor, so that would take the causal mask of
+the kernel from every `unidirectional` operation with an `attention_bias` or
+a key padding mask, and from the key lengths their index, to change rows
+that carry no information. The kernel's masks are kept, and every row with a
+visible key is exact.
+
+**Mask values at the top of the float range.** The kernel multiplies every
+score by log2(e) before it subtracts the row maximum, so a score beyond
+`FLT_MAX / log2(e)` is infinite there, and a row that holds only such scores
+is a fully masked row (zeros) and not a softmax of equal scores. The lowest
+float is a usual filter value. A finite mask value beyond 2^127 in magnitude
+is therefore given to the kernel as 2^127 with its sign (`kMaskLimit`). The
+result is the one of the operation for every row whose scores without the
+mask are below 2^102 in magnitude: f32 absorbs such a score in the mask value
+and in 2^127 alike, so the masked scores of a row are equal with both values,
+and they are more than 2^126 away from every unmasked score, which is a
+weight of zero with both. A row whose keys are all padded by flags is thus
+the uniform softmax that the operation gives. A score term from the model
+(`attention_bias`) is a run-time tensor and is not limited: a value of it
+beyond `FLT_MAX / log2(e)` masks its key as -inf does, which differs from
+the operation only in a row where every key holds such a value.
+
+**Features of `rock.attention` that are not used yet.**
+
+| Feature | What it would carry |
+|---|---|
+| `prefixOffset` with `causal` | `unidirectional` with `past_key` / `past_value`: the offset is the past length. The operation is refused today (a key/value cache). |
+| `lastValidKVIndex` on a cache buffer | A shared key/value buffer with `past_sequence_length`. |
+| `numHeadsQ` / `numHeadsKV` | Grouped-query attention. `hip.multi_head_attention` has one head count; `hip.gqa` is not an anchor. A `hip.gqa` anchor would also take the `MultiHeadAttention` forms that the import turns into `hip.gqa`. |
+| `slidingWindowLookBack`, `causalLookBack` | A window on the keys. The operation has no such attribute; a window arrives as a mask. |
+| `splitKV` and the `lse` result | Flash decoding of one query over a long cache. |
+| `qTransposed`, `vTransposed`, `oTransposed` | Only `kTransposed` is set; the other layouts are views around the op. |
+
+#### Fallback
+
+When rocMLIR rejects an attention kernel, every op of the kernel goes back to
+`main_graph` as the fusion found it: the operation, which the HIP runtime
+kernel then runs, or the ops of a `hip.rocmlir_attention`, which run as HIP
+ops (matmul, softmax and the pointwise ops between them), and the views and
+pointwise ops the kernel took, which run as HIP ops. This
+covers a failure of `tosa-attention-to-rock` or of the rocMLIR high-level
+pipeline, of the compile, and of a deferred compile of the autotuner (no
+candidate compiles or runs). The other kernels of the module keep their
+binaries. The fusion report gets a `{"kind":"fallback"}` record with the
+kernel name and the failed stage. In strict mode (`HIPDNN_EP_STRICT`) the
+failure fails the module instead.
+
 ## Options
 
 `arch` and `gemm-gemm-accel-types` describe the target.
-`standalone-elementwise` and `int4-weights` are the fusion switches.
+`standalone-elementwise`, `int4-weights`, `attention` and `force-attention`
+are the fusion switches. `num-cu` and `cache-bytes` are target facts that the
+choice of the attention kernels reads.
 
 | Option | EP value | Effect |
 |---|---|---|
@@ -546,6 +1184,10 @@ the A operand of the second gemm through pointwise ops and row-only reshapes
 | `gemm-gemm-accel-types=<types>` | detected | The element types for the gemm-gemm gate. |
 | `standalone-elementwise=<bool>` | `true`; `false` with `HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE=1` | Outlines a module that no anchor takes as an elementwise kernel. |
 | `int4-weights=<bool>` | on when rocMLIR autotuning is on | Takes packed-int4 weight dequantizes into the kernel. |
+| `attention=<bool>` | `true`; `false` with `HIPDNN_EP_ROCMLIR_NO_ATTENTION=1` | Outlines every supported `hip.multi_head_attention` into a rocMLIR kernel, and wraps and outlines an attention that arrives as separate ops where the kernel pays. `false` keeps every such operation on the HIP runtime kernel and the separate ops as two matmul kernels and a softmax, to compare the two paths. |
+| `force-attention=<bool>` | `false`; `true` with `HIPDNN_EP_ROCMLIR_FORCE_ATTENTION=1` | Takes every attention in pieces a kernel can take, also where the kernel does not pay, to measure the choice. No effect on a `hip.multi_head_attention`, or with `attention=false`. |
+| `num-cu=<n>` | detected; 0 when the device is not the target | The compute units, for the choice of the attention kernels in pieces. |
+| `cache-bytes=<n>` | from the arch | The last-level cache, for the choice of the attention kernels in pieces. |
 
 ## Tests and tools
 
@@ -554,6 +1196,73 @@ the A operand of the second gemm through pointwise ops and row-only reshapes
   test, and `hip-fuse-rocmlir-anchor.mlir` checks the planning rules.
   `hip-rocmlir-pre-fusion.mlir` checks each pre-fusion rule, and that
   the fusion absorbs the slices it makes.
+- `test/lit/Dialect/hip-fuse-rocmlir-attention.mlir` checks which attention
+  forms the fusion outlines, the kernel it makes, and the `attention` option.
+  `hip-fuse-rocmlir-attention-neighbours.mlir` checks each view, prologue and
+  epilogue the attention kernel takes or leaves, and how it shares the ops
+  with a projection matmul on each side.
+- `test/lit/Dialect/hip-fuse-rocmlir-attention-projections.mlir` checks that
+  the passes before the anchor fusion treat an attention anchor as an anchor:
+  the merged projections with their slices as views of one kernel argument,
+  the gathers that become slices, the hoisted epilogue op, and the
+  projections that must stay separate in front of an attention that is no
+  anchor.
+- `test/lit/Dialect/hip-fuse-rocmlir-attention-choice.mlir` checks the choice
+  of the attention kernels on a stated target: every supported operation
+  taken whatever its size, an attention in pieces taken or declined (the plan
+  of `attention=false` for that attention), the force, a target without
+  facts, and the decision records of the report.
+  `test/unit/test_rocmlir_attention_profit.cpp`
+  (`RocMlirAttentionProfitUnit`) checks the rule on the measured shapes, its
+  boundaries, unknown facts, and the choice: an operation always taken, an
+  attention in pieces by the rule or the force.
+- `test/lit/Dialect/hip-fuse-rocmlir-attention-pieces.mlir` has, for each rule
+  of an attention in pieces, a case that `hip-fuse-rocmlir-attention` wraps
+  and the nearest case that it leaves alone.
+  `hip-fuse-rocmlir-attention-pieces-kernel.mlir` checks the kernels of such
+  an attention through the whole fusion, the `attention` option, and that no
+  `hip.rocmlir_attention` is left in `main_graph`.
+- `test/unit/test_rocmlir_attention_pieces.cpp` (`RocMlirAttentionPiecesUnit`)
+  takes each form of an attention in pieces from the fusion to its binary:
+  the description, one `rock.attention` with the `causal` attribute and the
+  body inputs the form needs, and a rejected kernel that puts the ops of the
+  graph back exactly. It checks each refused form against its rule.
+- `test/lit/Conversion/hip-to-tosa/test_mha.mlir` and
+  `test_attention_pieces.mlir` check the TOSA that `convert-hip-to-tosa`
+  writes for each form of the operation and of an attention in pieces: the
+  inputs of the attention op in their order, its `implementation_attrs`, and
+  the ops around it. `test/lit/Conversion/tosa-to-rock/test_attention.mlir`
+  checks the `rock.attention` that `tosa-attention-to-rock` makes of the op
+  for each setting, and the diagnostic for each kind of op that breaks the
+  contract (it needs a build with rocMLIR: lit feature `hip_rocmlir`).
+- `test/unit/test_tosa_attention_attrs.cpp` (`TosaAttentionAttrsUnit`) checks
+  that the attributes of the attention op survive encode and decode, and that
+  the decoder refuses every other text.
+- `test/unit/test_rocmlir_attention_lowering.cpp` (`RocMlirAttentionLoweringUnit`)
+  takes each supported attention form to one TOSA attention op, one
+  `rock.attention` and a kernel binary without a GPU, and checks that each
+  unsupported form is refused.
+- `test/unit/test_rocmlir_attention_kernel.cpp` (`RocMlirAttentionKernelUnit`)
+  takes an attention, alone and with views, a prologue and an epilogue, from
+  the fusion to its embedded binary. It checks that the kernel reaches rocMLIR
+  as one `rock.attention` with the expected input and output fusions, and that
+  a rejected kernel puts every one of its ops back, or fails the module in
+  strict mode.
+- `test/numeric/tests/test_mha_rocmlir.py` runs each supported form on the GPU
+  against ONNX Runtime CPU and asserts from the fusion report that it ran as
+  one attention kernel, with the fusion's own choice: `TestChoice` checks the
+  decision record (taken, `supported`) on shapes that the rule for pieces
+  would decline, with and without `HIPDNN_EP_ROCMLIR_FORCE_ATTENTION=1`.
+  `TestScoresAndMasks` checks f16 scores past the range of f16, rows whose
+  keys are all masked, and a score tensor past 32-bit offsets.
+  `test_mha_rocmlir_neighbours.py` does the same for
+  graphs with views and pointwise ops around the operation and with projection
+  MatMuls on each side, and asserts which ops the attention kernel holds.
+- `test/numeric/tests/test_attention_pieces_rocmlir.py` runs one model for
+  each form of an attention in pieces, shaped after the model family that
+  exports it, against a float64 reference, and asserts from the fusion report
+  that the ops ran as one attention kernel; the forms that are not one
+  attention must stay apart and be right.
 - `HIPDNN_EP_ROCMLIR_PRE_FUSION_DUMP=<dir>` writes the IR that the fusion
   reads, with the fusion options on its first line, so that
   `hip-mlir-opt --hip-rocmlir-fusion` replays the fusion without a GPU.
@@ -567,24 +1276,34 @@ the A operand of the second gemm through pointwise ops and row-only reshapes
   session, so each compile that dumps takes the next sequence number `<N>`,
   counted across both kinds. Any other value is reported and ignored. A dump
   that cannot be written is reported and the compile goes on.
-- `HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW=<file.json>` is the provider's
-  counterpart of `hip-rocmlir-compiler --enable-problem-cache-rw`. The file is
-  the external problem cache for the compile's autotune, and once the kernels
-  are embedded the winners the search benchmarked are merged into it (tiles
-  borrowed from the file are not written back). It is one table across
-  compiles, so unlike the dumps its path is not numbered. It needs autotune on;
-  with `HIP_ROCMLIR_SKIP_BENCHMARKING` it is ignored and says so. The file is
-  checked before the compile: one the rewrite would refuse (not a LUT, another
-  `gpu_arch`, malformed, read-only, not a regular file, in a directory it
-  cannot write to, or a `.fb`) is reported, then neither read nor updated, and
-  the compile goes on. A failed write is reported the same way.
+- `HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW` is the provider's counterpart of
+  `hip-rocmlir-compiler --enable-problem-cache-rw[=value]`, and both turn the
+  external problem cache on or off. It is on by default; `0`, `false`, `off` or
+  `no` turn it off, and any other value (an empty one too) leaves it on with a
+  warning. It never names a file: the cache is one generated file per GPU arch,
+  `rocmlir_problem_cache_<arch>.json`, in `HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_DIR`
+  or, when that is unset, in `hipep/` under the user cache directory. The file
+  is the external problem cache for the compile's autotune, consulted after the
+  shipped LUT and the in-session winner and before the search, and once the
+  kernels are embedded the winners the search benchmarked are merged into it
+  (tiles borrowed from the file are not written back). A provided
+  `HIPDNN_EP_ROCMLIR_AUTOTUNE` skips the shipped LUT and the file for hits:
+  every problem is searched and its winner replaces that problem's row in the
+  file. It is one table across compiles, so unlike the dumps its path is not
+  numbered. It needs autotune on; with `HIP_ROCMLIR_SKIP_BENCHMARKING` it is
+  ignored and says so. The file is checked before the compile: one the rewrite
+  would refuse (not a LUT, another `gpu_arch`, malformed, read-only, not a
+  regular file, in a directory it cannot write to, or a `.fb`) is reported,
+  then neither read nor updated, and the compile goes on. A failed write is
+  reported the same way.
 - `HIPDNN_EP_ROCMLIR_NEAREST_CONFIG=1` lets a problem-cache miss borrow the
   tile of the nearest measured problem of the same kernel kind, instead of
   searching. It is off by default, so the shipped LUT and an external problem
   cache answer only for identical problem strings. `hip-rocmlir-compiler` reads
   the same variable and also takes `--enable-nearest-config` for one run.
 - `HIPDNN_EP_ROCMLIR_FUSION_REPORT=<file>` (pipeline option `report`)
-  appends one JSON line for each kernel and each host function. Two runs make
+  appends one JSON line for each kernel and each host function, after one
+  line for each decision on an attention kernel. Two runs make
   the same kernels when their records are equal as multisets.
 - `HIPDNN_EP_ROCMLIR_VERBOSE=1` prints the autotune progress to stderr: one line
   per candidate and kernel, the nearest-tune and compile summaries, and at the

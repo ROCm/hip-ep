@@ -153,6 +153,7 @@ add_library(OnnxToHip STATIC
   HardSigmoidConversion.cpp
   LogSoftmaxConversion.cpp
   HardSwishConversion.cpp
+  LstmConversion.cpp
 )
 
 add_dependencies(OnnxToHip

@@ -58,3 +58,20 @@ mlir::hip::readConstantData(ConstantOp constant, RankedTensorType type) {
     return failure();
   return value;
 }
+
+std::optional<ScalarFactor> mlir::hip::getScalarFactor(Value value) {
+  if (auto reciprocal = value.getDefiningOp<ReciprocalOp>()) {
+    std::optional<ScalarFactor> factor = getScalarFactor(reciprocal.getX());
+    if (factor)
+      factor->divide = !factor->divide;
+    return factor;
+  }
+  auto constant = value.getDefiningOp<ConstantOp>();
+  if (!constant || !constant.getValueAttr())
+    return std::nullopt;
+  auto values = dyn_cast<DenseElementsAttr>(constant.getValueAttr());
+  if (!values || values.getNumElements() != 1 ||
+      !isa<FloatType>(values.getElementType()))
+    return std::nullopt;
+  return ScalarFactor{*values.value_begin<APFloat>(), false};
+}

@@ -313,6 +313,22 @@ typedef enum {
     HIP_DTYPE_BOOL     = 10,
 } hip_dtype_t;
 
+/* Quantized I/O of a kernel that computes in float: the per-tensor
+ * parameters of the DequantizeLinear it reads through and of the
+ * QuantizeLinear it writes through. Both ends hold one 8- or 16-bit integer
+ * type (the entry's hip_dtype):
+ *
+ *   x   = (code_in - in_zp) * in_scale
+ *   out = saturate(round(y / out_scale) + out_zp)
+ *
+ * The device side is in hip_qdq_io.h. */
+typedef struct hip_qdq_io_t {
+    float   in_scale;
+    int32_t in_zp;
+    float   out_scale;
+    int32_t out_zp;
+} hip_qdq_io_t;
+
 /* =========================================================================
  * Elementwise Subtraction
  * =========================================================================
@@ -381,6 +397,26 @@ HIP_KERNEL_API int hip_elementwise_where(
     const int64_t* y_shape,    int64_t y_rank,
     const int64_t* out_shape,  int64_t out_rank,
     int hip_dtype);
+
+/* =========================================================================
+ * Reduction of an elementwise product
+ * =========================================================================
+ *
+ * output = sum (mean == 0) or mean (mean != 0) of lhs * rhs over the
+ * `num_axes` adjacent axes of their broadcast shape that start at
+ * `first_axis`. The operands (ranks up to 8) broadcast under the NumPy
+ * rules; along the reduced axes each has the broadcast extents or extent 1
+ * throughout. `output` holds the remaining axes in order, row-major. `lhs`
+ * and `rhs` may be one buffer.
+ *
+ * Supported hip_dtype: HIP_DTYPE_FLOAT32, HIP_DTYPE_FLOAT16 (both operands
+ * and the output); products are accumulated in fp32.
+ * Returns: 0 on success, non-zero on failure.
+ */
+HIP_KERNEL_API int hip_reduce_product(
+    void* stream, const void* lhs, const void* rhs, void* output,
+    const int64_t* lhs_shape, int lhs_rank, const int64_t* rhs_shape,
+    int rhs_rank, int first_axis, int num_axes, int mean, int hip_dtype);
 
 /* =========================================================================
  * Quantized elementwise (Q(DQ(A) [OP] DQ(B))), OP belongs to {+,-,*,/}
@@ -1501,10 +1537,32 @@ HIP_KERNEL_API int hip_softmax_row_2d(void* stream, const void* input, void* out
 HIP_KERNEL_API int hip_softmax_row_2d_fp32(void* stream, const void* input, void* output, int rows, int cols);
 HIP_KERNEL_API int hip_softmax_row_2d_bf16(void* stream, const void* input, void* output, int rows, int cols);
 
+/* Log softmax, x - max - log(sum(exp(x - max))) per row, with the same
+ * contract and types as the three softmax entry points above; used by
+ * `hip_log_softmax_typed`. */
+HIP_KERNEL_API int hip_log_softmax_row_2d(void* stream, const void* input, void* output, int rows, int cols);
+HIP_KERNEL_API int hip_log_softmax_row_2d_fp32(void* stream, const void* input, void* output, int rows, int cols);
+HIP_KERNEL_API int hip_log_softmax_row_2d_bf16(void* stream, const void* input, void* output, int rows, int cols);
+
+/* The same softmax with quantized I/O: `input` and `output` hold codes of
+ * hip_dtype (HIP_DTYPE_INT8, HIP_DTYPE_UINT8, HIP_DTYPE_INT16 or
+ * HIP_DTYPE_UINT16), which the kernel dequantizes and quantizes with `io`;
+ * the softmax itself is the fp32 one above. Returns -1 for another type or
+ * a scale that is not positive. */
+HIP_KERNEL_API int hip_softmax_row_2d_qdq(void* stream, const void* input, void* output, int rows, int cols, int hip_dtype, const hip_qdq_io_t* io);
+
 /* Single-buffer forms of the fp16 and fp32 kernels, for callers that softmax a buffer
  * in place. Equivalent to passing `data` as both source and destination. */
 HIP_KERNEL_API int hip_softmax_row_2d_inplace(void* stream, void* data, int rows, int cols);
 HIP_KERNEL_API int hip_softmax_row_2d_inplace_fp32(void* stream, void* data, int rows, int cols);
+
+/* Softmax over the middle axis of a contiguous [outer, axis_len, inner]
+ * buffer: each group of axis_len values is `inner` elements apart. `input`
+ * may equal `output`. inner == 1 is the row case and is routed to the
+ * row kernels above. */
+HIP_KERNEL_API int hip_softmax_strided_fp16(void* stream, const void* input, void* output, int64_t outer, int64_t axis_len, int64_t inner);
+HIP_KERNEL_API int hip_softmax_strided_bf16(void* stream, const void* input, void* output, int64_t outer, int64_t axis_len, int64_t inner);
+HIP_KERNEL_API int hip_softmax_strided_fp32(void* stream, const void* input, void* output, int64_t outer, int64_t axis_len, int64_t inner);
 
 /* Last-axis softmax over [outer, R, C] scores with the scale and an id mask
  * applied on the way in:
@@ -1679,6 +1737,25 @@ HIP_KERNEL_API int hip_mha_id_mask_f32(void* stream, void* S, int heads, int sq,
                                        int skv, const void* row_ids,
                                        const void* col_ids, int row_ids_len,
                                        int col_ids_len);
+
+/* hip_mha_add_bias: dst[r, c] = src[r, c] + bias[c] for a row-major fp16
+ * [rows, hidden] tensor (the MultiHeadAttention input-projection bias, one
+ * q / k / v slice per call). Returns 0 on success, -1 on launch failure. */
+HIP_KERNEL_API int hip_mha_add_bias(void *stream, const void *src,
+                                    const void *bias, void *dst, int64_t rows,
+                                    int hidden);
+
+/* hip_mha_key_padding_mask_f32: adds `fill` (the op's mask_filter_value, a
+ * penalty as in ORT) to the masked scores of the fp32 matrix S[B*N, sq, skv].
+ * int32 mask layouts:
+ *   mask_rank 1: [B] valid key length per batch; keys j >= len[b] are masked
+ *   mask_rank 2: [B, skv]     0 = masked key
+ *   mask_rank 3: [B, sq, skv] 0 = masked (query, key) pair
+ * Returns 0 on success, -1 on bad arguments or launch failure. */
+HIP_KERNEL_API int hip_mha_key_padding_mask_f32(void *stream, void *S,
+                                                const void *mask, int mask_rank,
+                                                int B, int N, int sq, int skv,
+                                                float fill);
 
 /* FA-2 split-K GQA decode (sq == 1, d in {64, 96, 128, 256},
  * HPG=H/G in {1,2,3,4,5,6,8,16}, and HPG=9 at d == 128):
@@ -2076,6 +2153,37 @@ HIP_KERNEL_API size_t hip_reduce_scratch_bytes(
     int64_t inner_size);
 
 /* =========================================================================
+ * Quantized ReduceSum / ReduceMean
+ * =========================================================================
+ *
+ * output = Q(reduce(DQ(data))) for per-tensor quantization, one kernel. The
+ * codes of each slice are added as 64-bit integers (exact) and converted
+ * once:
+ *   sum:  round(M * (SUM - n * input_zp)) + output_zp
+ *   mean: round(M * (SUM / n - input_zp)) + output_zp
+ * with M = input_scale / output_scale and n the slice length, saturated to
+ * the storage type. `mean` is 0 for the sum and 1 for the mean. The slice
+ * layout (num_input_elements, num_output_elements, inner_size) is that of
+ * hip_reduce_mean.
+ *
+ * Supported types: HIP_DTYPE_INT8, UINT8, INT16, UINT16. Others return -1.
+ * Returns: 0 on success, non-zero on failure
+ */
+HIP_KERNEL_API int hip_reduce_qdq(
+    void* stream,
+    const void* data,
+    void* output,
+    int64_t num_input_elements,
+    int64_t num_output_elements,
+    int64_t inner_size,
+    int hip_dtype,
+    int mean,
+    float input_scale,
+    int64_t input_zp,
+    float output_scale,
+    int64_t output_zp);
+
+/* =========================================================================
  * ReduceL2 (Parallel L2 Norm Reduction)
  * =========================================================================
  *
@@ -2149,6 +2257,21 @@ HIP_KERNEL_API int hip_pool(
     int64_t dil0, int64_t dil1, int64_t dil2,
     int count_include_pad,
     int p);
+
+/* hip_pool with quantized I/O: `input` and `output` hold codes of hip_dtype
+ * (HIP_DTYPE_INT8, HIP_DTYPE_UINT8, HIP_DTYPE_INT16 or HIP_DTYPE_UINT16),
+ * which the kernel dequantizes and quantizes with `io` around the float
+ * reduction of hip_pool. Every mode; no argmax indices. */
+HIP_KERNEL_API int hip_pool_qdq(
+    void* stream, const void* input, void* output, int hip_dtype, int mode,
+    int spatial_rank, int64_t N, int64_t C,
+    int64_t in_d0, int64_t in_d1, int64_t in_d2,
+    int64_t out_d0, int64_t out_d1, int64_t out_d2,
+    int64_t k0, int64_t k1, int64_t k2,
+    int64_t s0, int64_t s1, int64_t s2,
+    int64_t p0, int64_t p1, int64_t p2,
+    int64_t dil0, int64_t dil1, int64_t dil2,
+    int count_include_pad, int p, const hip_qdq_io_t* io);
 
 
  /* =========================================================================
@@ -2617,6 +2740,26 @@ HIP_KERNEL_API int hip_layer_norm(
     int hip_dtype,
     int mean_dtype);
 
+/* hip_layer_norm with quantized I/O: `input` and `output` hold codes of
+ * hip_dtype (HIP_DTYPE_INT8, HIP_DTYPE_UINT8, HIP_DTYPE_INT16 or
+ * HIP_DTYPE_UINT16), which the kernel dequantizes and quantizes with `io`;
+ * `scale` and `bias` (may be NULL) are fp32. No mean / inv_std outputs. */
+HIP_KERNEL_API int hip_layer_norm_qdq(
+    void* stream, const void* input, const void* scale, const void* bias,
+    void* output, int64_t outer, int64_t norm_size, float epsilon,
+    int hip_dtype, const hip_qdq_io_t* io);
+
+/* hip_skip_layer_norm with quantized I/O: `input`, `skip` and `output` hold
+ * codes of hip_dtype. The input is dequantized with io->in_*, the skip with
+ * skip_scale / skip_zp, and they are added in fp32; the normalized rows are
+ * quantized with io->out_*. gamma, beta and bias (the last two may be NULL)
+ * are fp32. No sum output. */
+HIP_KERNEL_API int hip_skip_layer_norm_qdq(
+    void* stream, const void* input, const void* skip, const void* gamma,
+    const void* beta, const void* bias, void* output, int64_t outer,
+    int64_t skip_rows, int64_t norm_size, float epsilon, int hip_dtype,
+    const hip_qdq_io_t* io, float skip_scale, int skip_zp);
+
 /* Residual add fused with LayerNormalization over the last axis:
  *
  *   sum = input + skip [+ bias]       (fp32)
@@ -2666,6 +2809,13 @@ HIP_KERNEL_API int hip_instance_norm(
     float epsilon,
     int hip_dtype);
 
+/* hip_instance_norm with quantized I/O: codes of hip_dtype in `input` and
+ * `output`, fp32 `scale` and `bias`. */
+HIP_KERNEL_API int hip_instance_norm_qdq(
+    void* stream, const void* input, const void* scale, const void* bias,
+    void* output, int64_t n, int64_t c, int64_t spatial, float epsilon,
+    int hip_dtype, const hip_qdq_io_t* io);
+
 /* =========================================================================
  * BatchNormalization (inference)
  * =========================================================================
@@ -2691,6 +2841,14 @@ HIP_KERNEL_API int hip_batch_norm(
     int64_t spatial,
     float epsilon,
     int hip_dtype);
+
+/* hip_batch_norm with quantized I/O: codes of hip_dtype in `input` and
+ * `output`; fp32 scale, bias, mean and variance. */
+HIP_KERNEL_API int hip_batch_norm_qdq(
+    void* stream, const void* input, const void* scale, const void* bias,
+    const void* mean, const void* variance, void* output, int64_t n,
+    int64_t c, int64_t spatial, float epsilon, int hip_dtype,
+    const hip_qdq_io_t* io);
 
 /* =========================================================================
  * GroupNorm (com.microsoft)
@@ -2766,6 +2924,17 @@ HIP_KERNEL_API int hip_group_norm_ex(
     void* workspace,
     size_t workspace_bytes,
     int hip_dtype);
+
+/* hip_group_norm with quantized I/O: `input` and `output` hold codes of
+ * hip_dtype (HIP_DTYPE_INT8, HIP_DTYPE_UINT8, HIP_DTYPE_INT16 or
+ * HIP_DTYPE_UINT16), which the kernels dequantize and quantize with `io`;
+ * `scale` and `bias` are fp32. The workspace is the one
+ * hip_group_norm_workspace_bytes gives for hip_dtype. */
+HIP_KERNEL_API int hip_group_norm_qdq(
+    void* stream, const void* input, const void* scale, const void* bias,
+    void* output, int64_t n, int64_t c, int64_t spatial, int64_t groups,
+    int channels_last, int activation, float epsilon, void* workspace,
+    size_t workspace_bytes, int hip_dtype, const hip_qdq_io_t* io);
 
 /* =========================================================================
  * RMS Normalization (ONNX RMSNormalization / SimplifiedLayerNormalization)

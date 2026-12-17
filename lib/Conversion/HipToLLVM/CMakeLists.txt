@@ -85,6 +85,7 @@ add_library(HipToLLVM STATIC
   RoiAlignLowering.cpp
   GlobalPoolLowering.cpp
   QElementwiseLowering.cpp
+  ReduceProductLowering.cpp
   QMatMulLowering.cpp
   QGemmLowering.cpp
   QConvLowering.cpp

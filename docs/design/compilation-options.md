@@ -67,7 +67,18 @@ default**. An option that is present wins even when its value is empty, so
 tuning off under either spelling. `rocmlir_autotune` has no effect unless
 rocMLIR is on.
 
-The level-1 pass resolves both once per session
+Three env vars switch parts of the rocMLIR kernel plan, to compare a part
+with the HIP kernels it replaces. They have no provider option, and each adds
+a suffix to `Metadata.rocmlir_arch`, so an artifact built with another setting
+is not reused.
+
+| Env var | Effect | Suffix |
+|---------|--------|--------|
+| `HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE=1` | Elementwise modules that no anchor takes run as HIP ops, not as rocMLIR kernels of their own. | `+no-standalone-ew` |
+| `HIPDNN_EP_ROCMLIR_NO_ATTENTION=1` | No rocMLIR attention kernel: every `hip.multi_head_attention` runs on the HIP runtime kernel, and an attention that arrives as separate ops keeps its two matmul kernels and its softmax. | `+no-attention` |
+| `HIPDNN_EP_ROCMLIR_FORCE_ATTENTION=1` | A rocMLIR attention kernel for every attention in pieces a kernel can take, also where the fusion would decline it because the kernel does not pay on the device (see [rocmlir-fusion.md](rocmlir-fusion.md#when-an-attention-kernel-pays)). A `hip.multi_head_attention` that a kernel supports is taken without it. For measurements. `HIPDNN_EP_ROCMLIR_NO_ATTENTION` wins over it. | `+force-attention` |
+
+The level-1 pass resolves both provider options once per session
 (`hip::compiler::resolveRocMlirSettings`) and sends the result to the compiler
 as the `rocmlir` table of `CompilationOptions` (`enabled`, `autotune`,
 `autotune_from_option`). The same resolved values choose the rocMLIR pipeline,
