@@ -323,6 +323,50 @@ add_test(NAME HipPyTorch.LowerRemainingArithmetic COMMAND test-pytorch-target-di
   "${CMAKE_CURRENT_SOURCE_DIR}/torch-port-arithmetic.mlir" --lower hip.mod)
 set_tests_properties(HipPyTorch.LowerRemainingArithmetic PROPERTIES LABELS pytorch)
 
+# Adds a test-pytorch-target-dialects test labelled pytorch. MODE is one of
+# --lower, --expect-ir, --reject-ir or --reject-lowering; ARGUMENT is the op
+# name, the IR text or the diagnostic the mode checks.
+function(add_pytorch_target_dialects_test name fixture mode argument)
+  add_test(NAME ${name}
+    COMMAND test-pytorch-target-dialects
+      "${CMAKE_CURRENT_SOURCE_DIR}/${fixture}" ${mode} "${argument}"
+  )
+  set_tests_properties(${name} PROPERTIES LABELS pytorch)
+endfunction()
+
+add_pytorch_target_dialects_test(HipPyTorch.LowerSplitDim
+  torch-split-dim.mlir --lower "tensor.expand_shape")
+add_pytorch_target_dialects_test(HipPyTorch.LowerSplitDimGroups
+  torch-split-dim.mlir --expect-ir "[[0], [1, 2], [3]]")
+add_pytorch_target_dialects_test(HipPyTorch.LowerPixelShuffle
+  torch-pixel-shuffle.mlir --lower "hip.transpose")
+add_pytorch_target_dialects_test(HipPyTorch.LowerPixelShuffleRank3
+  torch-pixel-shuffle.mlir --expect-ir "perm = [0, 3, 1, 4, 2]")
+add_pytorch_target_dialects_test(HipPyTorch.LowerPixelShuffleRank4
+  torch-pixel-shuffle.mlir --expect-ir "perm = [0, 1, 4, 2, 5, 3]")
+add_pytorch_target_dialects_test(HipPyTorch.LowerPixelShuffleLeadingDims
+  torch-pixel-shuffle.mlir --expect-ir "perm = [0, 1, 2, 5, 3, 6, 4]")
+add_pytorch_target_dialects_test(HipPyTorch.LowerPixelShuffleCollapse
+  torch-pixel-shuffle.mlir --expect-ir "[[0], [1], [2, 3], [4, 5]]")
+add_pytorch_target_dialects_test(HipPyTorch.LowerPixelShuffleExpandOrder
+  torch-pixel-shuffle.mlir --expect-ir "output_shape [1, 3, 2, 2, 3, 5]")
+add_pytorch_target_dialects_test(HipPyTorch.LowerPixelShuffleFactorOne
+  torch-pixel-shuffle-factor-one.mlir --reject-ir "hip.transpose")
+add_pytorch_target_dialects_test(HipPyTorch.LowerDecomposedPixelShuffle
+  torch-pixel-shuffle-decomposed.mlir --lower "hip.transpose")
+add_pytorch_target_dialects_test(HipPyTorch.RejectPixelShuffleChannels
+  torch-invalid-pixel-shuffle-channels.mlir --reject-lowering
+  "failed to legalize operation 'torch.aten.pixel_shuffle'")
+add_pytorch_target_dialects_test(HipPyTorch.RejectSplitDimExtent
+  torch-invalid-split-dim-extent.mlir --reject-lowering
+  "failed to legalize operation 'torch.prims.split_dim'")
+add_pytorch_target_dialects_test(HipPyTorch.RejectPixelShuffleShape
+  torch-invalid-pixel-shuffle-shape.mlir --reject-lowering
+  "failed to legalize operation 'torch.aten.pixel_shuffle'")
+add_pytorch_target_dialects_test(HipPyTorch.RejectSplitDimShape
+  torch-invalid-split-dim-shape.mlir --reject-lowering
+  "failed to legalize operation 'torch.prims.split_dim'")
+
 add_test(NAME HipPyTorch.LowerConcat COMMAND test-pytorch-target-dialects
   "${CMAKE_CURRENT_SOURCE_DIR}/torch-concat.mlir" --lower hip.concat)
 add_test(NAME HipPyTorch.LowerWeightNormReduceSum COMMAND test-pytorch-target-dialects
