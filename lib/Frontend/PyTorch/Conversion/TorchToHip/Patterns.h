@@ -17,6 +17,25 @@ class OperatorOp;
 } // namespace torch::Torch
 } // namespace mlir
 
-namespace mlir::hip::pytorch {} // namespace mlir::hip::pytorch
+namespace mlir::hip::pytorch {
+
+void populateCopyPatterns(RewritePatternSet &patterns,
+                          const TypeConverter &converter);
+void populateConstantPatterns(RewritePatternSet &patterns,
+                              const TypeConverter &converter);
+void populateElementwisePatterns(RewritePatternSet &patterns,
+                                 const TypeConverter &converter);
+void populateStaticScalarPatterns(mlir::RewritePatternSet &,
+                                  const mlir::TypeConverter &);
+void populateCreationPatterns(RewritePatternSet &, const TypeConverter &);
+void populateTensorPatterns(RewritePatternSet &patterns,
+                            const TypeConverter &converter);
+
+void populateActivationPatterns(RewritePatternSet &patterns,
+                                const TypeConverter &converter);
+void populateArithmeticPatterns(RewritePatternSet &patterns,
+                                const TypeConverter &converter);
+
+} // namespace mlir::hip::pytorch
 
 #endif // HIP_FRONTEND_PYTORCH_PATTERNS_H
