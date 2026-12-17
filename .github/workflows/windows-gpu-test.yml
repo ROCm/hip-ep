@@ -4,16 +4,23 @@
 ##
 name: Windows GPU Test
 
-# Runs the perf / smoke / OGA suites (job test, on StrixHalo), the VLM
-# benchmark (job vlm_benchmark, in parallel with test on its own runner) and
-# the GenAI accuracy suite (job genai_accuracy, on the runners in its matrix,
-# currently Strix and GptHalo) on the self-hosted AMD GPU boxes against the
-# gpu-test-package and hip-python-package artifacts of the same run.
-# perf_summary then combines the OGA and VLM results into one TTFT / TPS
+# Runs the perf / smoke / OGA suites (job gpu_suites, on StrixHalo), the VLM
+# benchmark (job vlm_benchmark, in parallel with gpu_suites on its own runner)
+# and the GenAI accuracy suite (job genai_accuracy, on the runners in its
+# matrix, currently Strix and GptHalo) on the self-hosted AMD GPU boxes
+# against the gpu-test-package and hip-python-package artifacts of the same
+# run. perf_summary then combines the OGA and VLM results into one TTFT / TPS
 # vs main report and gates on it.
 #
-# docs_only still runs the test job, on a hosted runner, and skips the suites;
-# vlm_benchmark, perf_summary and genai_accuracy are skipped.
+# The job named test is the single check that stands for all of them: it runs
+# last, on a hosted runner, and passes only when gpu_suites, vlm_benchmark,
+# perf_summary and genai_accuracy_gate all passed. It cannot be a dependency
+# of those jobs, because perf_summary already needs the OGA results, so the
+# suites live in gpu_suites and the aggregate keeps the name test.
+#
+# docs_only still runs gpu_suites, on a hosted runner, and skips the suites;
+# vlm_benchmark, perf_summary and genai_accuracy are skipped, and test
+# records success.
 # The required checks are gpu_test / test and gpu_test / genai_accuracy_gate.
 # A skipped caller never reports these inner names, so a documentation diff
 # has to record success here.
@@ -23,6 +30,13 @@ name: Windows GPU Test
 # runner a merge-queue job waits behind every queued pull-request job and can
 # hit the merge queue's check timeout before it starts. A StrixHalo-MQ runner
 # must have the same models staged as the StrixHalo runners.
+#
+# A pull request labelled ci-priority (input priority) uses the StrixHalo-PQ
+# runner label instead, so an urgent pull request does not wait behind the
+# whole StrixHalo queue. A StrixHalo-PQ runner must have the same models
+# staged as the StrixHalo runners. Register it with only the StrixHalo-PQ
+# label, as for StrixHalo-MQ, or ordinary jobs will fill it. Without a
+# StrixHalo-PQ runner online, a labelled pull request's GPU jobs never start.
 on:
   workflow_call:
     inputs:
@@ -30,6 +44,13 @@ on:
         description: >-
           Record success without the GPU suites. Set when the diff cannot
           change the build output.
+        type: boolean
+        default: false
+      priority:
+        description: >-
+          Run the StrixHalo jobs (gpu_suites and vlm_benchmark) on the StrixHalo-PQ
+          runner label. Set for a pull request labelled ci-priority. The
+          GenAI accuracy legs keep their own runners.
         type: boolean
         default: false
 
@@ -46,7 +67,8 @@ jobs:
   # (see windows-build.yml). Successful push runs still count, for commits
   # pushed to main without the queue. Runs without the needed artifact are
   # skipped by each consumer. Always runs (cheap, hosted) and never fails, so
-  # it cannot keep the required gpu_test / test from reporting.
+  # it cannot keep the required gpu_test / test from reporting (that check is
+  # the aggregate job at the end of this file).
   main_baselines:
     runs-on: ubuntu-latest
     outputs:
@@ -82,20 +104,23 @@ jobs:
           echo "Baseline candidates: $(jq length <<<"$runs")"
           echo "runs=$runs" >> "$GITHUB_OUTPUT"
 
-  test:
+  gpu_suites:
     needs: main_baselines
     # Run even if main_baselines somehow failed: the gates then just have no
     # baseline, while gpu_test / test must still report.
     if: ${{ !cancelled() }}
-    runs-on: ${{ inputs.docs_only && 'ubuntu-latest' || (github.event_name == 'merge_group' && 'StrixHalo-MQ' || 'StrixHalo') }}
+    runs-on: ${{ inputs.docs_only && 'ubuntu-latest' || (github.event_name == 'merge_group' && 'StrixHalo-MQ' || (inputs.priority && 'StrixHalo-PQ' || 'StrixHalo')) }}
     # Queue newer runs of the same ref behind an in-progress GPU run instead
     # of cancelling it from here. A superseded pull-request run is cancelled
     # as a whole by the Windows Build workflow's concurrency group.
     # The self-hosted StrixHalo runner already serializes physically, so
     # this group only adds explicit logical queueing for clarity. A
     # documentation run uses its own group so it does not wait on that queue.
+    # Push and merge-queue runs also get a group per run: a group holds one
+    # running and one pending job, so several main pushes sharing
+    # refs/heads/main would cancel each other's pending GPU jobs.
     concurrency:
-      group: ${{ inputs.docs_only && format('gpu-test-docs-{0}', github.run_id) || format('gpu-test-{0}', github.ref) }}
+      group: ${{ inputs.docs_only && format('gpu-test-docs-{0}', github.run_id) || (github.event_name == 'pull_request' && format('gpu-test-{0}', github.ref) || format('gpu-test-run-{0}', github.run_id)) }}
       cancel-in-progress: false
 
     permissions:
@@ -112,7 +137,7 @@ jobs:
         shell: bash
         run: |
           echo "Documentation and site changes only."
-          echo "gpu_test / test succeeded without the GPU suites."
+          echo "gpu_test / gpu_suites succeeded without the GPU suites."
 
       - name: Clean workspace
         if: ${{ !inputs.docs_only && success() }}
@@ -127,11 +152,19 @@ jobs:
           if exist oga-smoke-results rd /s /q oga-smoke-results
           if exist wheelpkg rd /s /q wheelpkg
 
+      # The composite action checks the package and downloads it again if it
+      # is incomplete; the GPU jobs do not otherwise check out the repository.
+      - name: Checkout CI actions
+        if: ${{ !inputs.docs_only && success() }}
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          path: hip-ep-ci
+          sparse-checkout: .github/actions
+
       - name: Download GPU test package
         if: ${{ !inputs.docs_only && success() }}
-        uses: actions/download-artifact@v4
+        uses: ./hip-ep-ci/.github/actions/download-gpu-test-package
         with:
-          name: gpu-test-package
           path: gpu-test-package
 
       - name: Download Python wheel package
@@ -526,6 +559,9 @@ jobs:
           name: oga-results
           path: oga-results/
           if-no-files-found: ignore
+          # A re-run keeps artifacts from earlier attempts of the same run;
+          # replace them so perf_summary never downloads a stale result.
+          overwrite: true
 
       # Parse QPS from result files and publish:
       #   - PR trigger  → post/update a PR comment via gh CLI (github-actions[bot])
@@ -861,9 +897,10 @@ jobs:
   # each model in its VLM_MODELS without a directory as missing.
   vlm_benchmark:
     if: ${{ !inputs.docs_only }}
-    runs-on: ${{ github.event_name == 'merge_group' && 'StrixHalo-MQ' || 'StrixHalo' }}
+    runs-on: ${{ github.event_name == 'merge_group' && 'StrixHalo-MQ' || (inputs.priority && 'StrixHalo-PQ' || 'StrixHalo') }}
+    # Per-ref group for pull requests only; see the gpu_suites job.
     concurrency:
-      group: gpu-test-vlm-${{ github.ref }}
+      group: ${{ github.event_name == 'pull_request' && format('gpu-test-vlm-{0}', github.ref) || format('gpu-test-vlm-run-{0}', github.run_id) }}
       cancel-in-progress: false
 
     permissions:
@@ -881,10 +918,17 @@ jobs:
           if exist vlm-venv rd /s /q vlm-venv
           if exist vlm-results rd /s /q vlm-results
 
-      - name: Download GPU test package
-        uses: actions/download-artifact@v4
+      # The composite action checks the package and downloads it again if it
+      # is incomplete; the GPU jobs do not otherwise check out the repository.
+      - name: Checkout CI actions
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          name: gpu-test-package
+          path: hip-ep-ci
+          sparse-checkout: .github/actions
+
+      - name: Download GPU test package
+        uses: ./hip-ep-ci/.github/actions/download-gpu-test-package
+        with:
           path: gpu-test-package
 
       # The venv needs Python 3.14 (the package wheels are cp314).
@@ -965,8 +1009,10 @@ jobs:
           name: vlm-results
           path: vlm-results/
           if-no-files-found: ignore
+          # See the oga-results upload: replace results from earlier attempts.
+          overwrite: true
 
-  # Combines the OGA (test) and VLM (vlm_benchmark) results into one report:
+  # Combines the OGA (gpu_suites) and VLM (vlm_benchmark) results into one report:
   # per-suite tables, the expected models that were not staged on the runner,
   # and TTFT / TPS vs the latest main push run. Uploads gpu-perf-results (the
   # baseline later runs compare against) and fails PRs and merge groups on a
@@ -978,7 +1024,7 @@ jobs:
   # name; the shortest matching directory wins. Directories that match no
   # name are still reported.
   perf_summary:
-    needs: [main_baselines, test, vlm_benchmark]
+    needs: [main_baselines, gpu_suites, vlm_benchmark]
     if: ${{ !inputs.docs_only && !cancelled() }}
     runs-on: ubuntu-latest
 
@@ -1288,7 +1334,7 @@ jobs:
             Set-Content -Path "perf-gate/regressions.txt" -Value $regressions -Encoding utf8
           }
 
-          $jobNote = "`nJobs: test ``${{ needs.test.result }}`` - vlm_benchmark ``${{ needs.vlm_benchmark.result }}```n"
+          $jobNote = "`nJobs: gpu_suites ``${{ needs.gpu_suites.result }}`` - vlm_benchmark ``${{ needs.vlm_benchmark.result }}```n"
           $footer = "`nRun: [${{ github.run_number }}]($runUrl) - Commit: ``$sha``"
           $summary = "# OGA / VLM TTFT / TPS`n" + $jobNote + $ogaSection + $vlmSection + $perfCmpSection + $footer
 
@@ -1296,7 +1342,7 @@ jobs:
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary
 
           # On pull_request events, also post/update a PR comment of its own
-          # (the test job owns the perf-results comment). Errors are non-fatal.
+          # (the gpu_suites job owns the perf-results comment). Errors are non-fatal.
           if ("${{ github.event_name }}" -eq "pull_request" -and $prNumber) {
             $marker = "<!-- morphizen-perf-summary -->"
             $body = "$marker`n$summary"
@@ -1325,6 +1371,8 @@ jobs:
           name: gpu-perf-results
           path: gpu-perf-results/perf-results.json
           if-no-files-found: ignore
+          # perf_summary is re-run on its own; keep one baseline artifact per run.
+          overwrite: true
 
       - name: Check TTFT / TPS vs main
         if: ${{ !cancelled() }}
@@ -1374,9 +1422,10 @@ jobs:
     # Queue newer runs of the same ref on the same runner behind an
     # in-progress accuracy run. A superseded pull-request run is cancelled as
     # a whole by the Windows Build workflow's concurrency group; an
-    # interrupted model download is redone by the next run.
+    # interrupted model download is redone by the next run. Push and
+    # merge-queue runs get a group per run; see the gpu_suites job.
     concurrency:
-      group: genai-accuracy-${{ matrix.runner }}-${{ github.ref }}
+      group: ${{ github.event_name == 'pull_request' && format('genai-accuracy-{0}-{1}', matrix.runner, github.ref) || format('genai-accuracy-{0}-run-{1}', matrix.runner, github.run_id) }}
       cancel-in-progress: false
 
     permissions:
@@ -1405,10 +1454,20 @@ jobs:
         with:
           python-version: "3.14"
 
-      - name: Download GPU test package
-        uses: actions/download-artifact@v4
+      # .github/actions holds the package download action: it checks the
+      # package and downloads it again if it is incomplete.
+      - name: Checkout GenAI accuracy script
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          name: gpu-test-package
+          path: hip-ep-src
+          sparse-checkout: |
+            test/genai_accuracy
+            .github/actions
+
+      - name: Download GPU test package
+        id: package
+        uses: ./hip-ep-src/.github/actions/download-gpu-test-package
+        with:
           path: gpu-test-package
 
       # -----------------------------------------------------------------------
@@ -1422,15 +1481,8 @@ jobs:
       # A model found nowhere is skipped.
       # See test/genai_accuracy/README.md.
       # -----------------------------------------------------------------------
-      - name: Checkout GenAI accuracy script
-        if: ${{ !cancelled() }}
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          path: hip-ep-src
-          sparse-checkout: test/genai_accuracy
-
       - name: Prepare GenAI accuracy (framework, venv, models)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.package.outcome != 'failure' }}
         timeout-minutes: 300
         shell: pwsh
         run: |
@@ -1450,7 +1502,7 @@ jobs:
           exit $LASTEXITCODE
 
       - name: Run GenAI accuracy
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.package.outcome != 'failure' }}
         timeout-minutes: 240
         shell: pwsh
         run: |
@@ -1471,19 +1523,22 @@ jobs:
 
       # One artifact; each model's results are in its own subdirectory.
       - name: Upload GenAI accuracy results
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.package.outcome != 'failure' }}
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact_name }}
           path: genai-accuracy-results/
           if-no-files-found: ignore
+          # Keep one artifact per run so a later run's baseline lookup never
+          # picks up results from an earlier attempt.
+          overwrite: true
 
       # Baseline: the run of the newest main commit (merge-group or push run,
       # see main_baselines) that uploaded this runner's artifact. Each model is compared against its own
       # <model>/result.json there. PRs and merge groups fail when perplexity
       # rises more than the tolerance; pushes only report.
       - name: Publish and gate GenAI accuracy results
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.package.outcome != 'failure' }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1611,3 +1666,44 @@ jobs:
           fi
           echo "::error title=GenAI accuracy gate::genai_accuracy result is '$RESULT'. Open the failed genai_accuracy job in this run for the regression report or error."
           exit 1
+
+  # The required check gpu_test / test. It stands for the whole GPU test
+  # workflow: the OGA / smoke suites (gpu_suites), the VLM benchmark, the
+  # TTFT / TPS comparison against main (perf_summary) and the GenAI accuracy
+  # gate, so a failure in any of them removes the pull request from the merge
+  # queue. It stays a cheap hosted job at the end because perf_summary needs
+  # the gpu_suites results, so gpu_suites cannot wait for it. On a docs_only
+  # run only gpu_suites runs, on a hosted runner, and the rest are skipped.
+  test:
+    needs: [gpu_suites, vlm_benchmark, perf_summary, genai_accuracy_gate]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Check the GPU test jobs
+        shell: bash
+        env:
+          DOCS_ONLY: ${{ inputs.docs_only }}
+          GPU_SUITES: ${{ needs.gpu_suites.result }}
+          VLM_BENCHMARK: ${{ needs.vlm_benchmark.result }}
+          PERF_SUMMARY: ${{ needs.perf_summary.result }}
+          GENAI_ACCURACY_GATE: ${{ needs.genai_accuracy_gate.result }}
+        run: |
+          failed=0
+          check() {
+            echo "$1: $2"
+            if [ "$2" != "success" ]; then
+              echo "::error title=GPU test::$1 result is '$2'. Open that job in this run for the failure."
+              failed=1
+            fi
+          }
+          check gpu_suites "$GPU_SUITES"
+          if [ "$DOCS_ONLY" = "true" ]; then
+            echo "Documentation-only change: the GPU suites were skipped."
+            exit "$failed"
+          fi
+          check vlm_benchmark "$VLM_BENCHMARK"
+          check perf_summary "$PERF_SUMMARY"
+          check genai_accuracy_gate "$GENAI_ACCURACY_GATE"
+          exit "$failed"

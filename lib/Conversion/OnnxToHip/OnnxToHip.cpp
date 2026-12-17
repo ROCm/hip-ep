@@ -302,6 +302,8 @@ static mlir::LogicalResult convertComputeOps(mlir::func::FuncOp funcOp,
   populateGatedDeltaNetConversionPatterns(patterns, ctx);
   populateDynamicSparseAttentionConversionPatterns(patterns, ctx);
   populateSparseAttentionIndexerConversionPatterns(patterns, ctx);
+  populatePackedSparseAttentionIndexerConversionPatterns(patterns, ctx);
+  populateSparsePagedAttentionConversionPatterns(patterns, ctx);
   populateRangeConversionPatterns(patterns, ctx);
   populateEqualConversionPatterns(patterns, ctx);
   populateDivConversionPatterns(patterns, ctx);
@@ -339,6 +341,7 @@ static mlir::LogicalResult convertComputeOps(mlir::func::FuncOp funcOp,
   populateIdentityConversionPatterns(patterns, ctx);
   populateOrConversionPatterns(patterns, ctx);
   populateAndConversionPatterns(patterns, ctx);
+  populateXorConversionPatterns(patterns, ctx);
   populateAbsConversionPatterns(patterns, ctx);
   populateSizeConversionPatterns(patterns, ctx);
   populateNonZeroConversionPatterns(patterns, ctx);
@@ -635,8 +638,11 @@ void ConvertOnnxToHipPass::runOnOperation() {
         populateProjectorOpsRewritePatterns(preLoweringPatterns, ctx);
         populateLpNormalizationConversionPatterns(preLoweringPatterns, ctx);
         populateReduceSumSquareConversionPatterns(preLoweringPatterns, ctx);
+        populateReduceL1LogSumConversionPatterns(preLoweringPatterns, ctx);
         populatePowDecompositionPatterns(preLoweringPatterns, ctx);
         populateHardSigmoidConversionPatterns(preLoweringPatterns, ctx);
+        populateLogSoftmaxConversionPatterns(preLoweringPatterns, ctx);
+        populateHardSwishConversionPatterns(preLoweringPatterns, ctx);
         ChangeFlagListener listener;
         mlir::GreedyRewriteConfig preLoweringConfig;
         preLoweringConfig.setStrictness(

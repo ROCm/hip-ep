@@ -21,6 +21,8 @@
 #include "hip/Frontend/Ggml/SplitCompiler.h"
 #include "hip/kquant_abi.h"
 
+#include "llvm/ADT/StringRef.h"
+
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -104,6 +106,12 @@ struct Context {
     Tensor *r = tensor(kF32, {a->ne[1], b->ne[1], b->ne[2], b->ne[3]});
     r->op = "MUL_MAT";
     r->src[0] = a, r->src[1] = b;
+    return r;
+  }
+  Tensor *mulMatId(const Tensor *as, const Tensor *b, const Tensor *ids) {
+    Tensor *r = tensor(kF32, {as->ne[1], ids->ne[0], b->ne[2], 1});
+    r->op = "MUL_MAT_ID";
+    r->src[0] = as, r->src[1] = b, r->src[2] = ids;
     return r;
   }
   Tensor *add(const Tensor *a, const Tensor *b) {
@@ -206,8 +214,10 @@ struct Context {
     r->src[0] = a;
     return r;
   }
+  /// ggml_get_rows: F32 rows, or I32 ones of an I32 table.
   Tensor *getRows(const Tensor *a, const Tensor *b) {
-    Tensor *r = tensor(kF32, {a->ne[0], b->ne[0], b->ne[1], b->ne[2]});
+    Tensor *r = tensor(a->type == kI32 ? kI32 : kF32,
+                       {a->ne[0], b->ne[0], b->ne[1], b->ne[2]});
     r->op = "GET_ROWS";
     r->src[0] = a, r->src[1] = b;
     return r;
@@ -547,6 +557,23 @@ void testRoutingSymbols() {
         "its width is the gate's");
 }
 
+/// llama.cpp's sampling reads each sampled row of the logits at a fixed
+/// offset: code of any number of rows is code of at least as many as the
+/// furthest row read needs, and only runs splits that have them.
+void testViewsBoundSymbol() {
+  Context c;
+  Tensor *x = c.named(c.tensor(kF32, {16, 5}), "ROCm0#result_norm#0");
+  Tensor *head = c.named(c.tensor(kF32, {16, 8}), "output.weight");
+  Tensor *logits = c.mulMat(head, x);
+  Tensor *row = c.view2d(logits, 8, 1, logits->nb[1], 3 * logits->nb[1]);
+  const SplitDescBuilder split(Context::forward({c.softMax(row)}),
+                               {"output.weight"});
+  const capture::SymbolSpec spec = deriveSymbols(split);
+  const auto *rows = symbolAt(spec, split.indexOf(x), 1);
+  check(rows != nullptr, "the step's rows are a symbol");
+  check(rows && rows->minimum == 4, "the fourth row read needs four rows");
+}
+
 /// Rows written by parts, each a column range of one state (llama.cpp's
 /// DFlash target writes each layer's input to its own range): one write of
 /// the joined rows, the state's whole.
@@ -680,6 +707,30 @@ void testDynamicSignature() {
   check(capture::dynamicSignature(attentionSplit(1, 256)) ==
             capture::dynamicSignature(attentionSplit(6, 256)),
         "a step of one token is one too (code of many runs it)");
+  // A sparse attention's bound on the cells a row keeps follows the context.
+  capture::SplitDescription small = attentionSplit(6, 256);
+  capture::SplitDescription large = attentionSplit(6, 512);
+  small.tensors[9].opParams[4] = 259;
+  large.tensors[9].opParams[4] = 2051;
+  check(capture::dynamicSignature(small) == capture::dynamicSignature(large),
+        "a sparse attention's cell bound is no other dynamic signature");
+  // A top-k of a whole row and one of a part of a row are other code.
+  const auto topK = [](int64_t row, int64_t k) {
+    capture::SplitDescription d;
+    d.tensors.push_back(leafTensor({row, 3}));
+    d.tensors.push_back(nodeTensor("TOP_K", {0}, {k, 3}));
+    d.tensors.back().type = 26;
+    return d;
+  };
+  check(capture::dynamicSignature(topK(64, 64)) ==
+            capture::dynamicSignature(topK(100, 100)),
+        "top-k of whole rows of any length is one dynamic signature");
+  check(capture::dynamicSignature(topK(600, 512)) ==
+            capture::dynamicSignature(topK(800, 512)),
+        "so is top-k of a part of rows of any length");
+  check(capture::dynamicSignature(topK(64, 64)) !=
+            capture::dynamicSignature(topK(600, 512)),
+        "a whole row's top-k and a part's are two");
 }
 
 void testCompiledShapesFit() {
@@ -726,6 +777,15 @@ void testSupportedOps() {
   };
   check(supported(c.mulMat(a, b)), "a product by a packed weight");
   check(!supported(c.mulMat(b, a)), "no product of a packed activation");
+  Tensor *experts = c.tensor(kQ4K, {256, 8, 4});
+  Tensor *routed = c.tensor(kF32, {256, 1, 3});
+  Tensor *ids = c.tensor(kI32, {2, 3});
+  check(supported(c.mulMatId(experts, routed, ids)),
+        "the experts' products by packed experts");
+  check(!supported(c.mulMatId(c.tensor(kF16, {256, 8, 4}), routed, ids)),
+        "none by f16 experts (no lowering takes them)");
+  check(!supported(c.mulMatId(experts, c.tensor(kF16, {256, 1, 3}), ids)),
+        "none of f16 activations");
   check(supported(c.add(b, b)), "a sum");
   Tensor *h = c.tensor(kBF16, {256, 4});
   check(!supported(c.add(h, h)), "no bf16 sum (the runtime has none)");
@@ -738,10 +798,20 @@ void testSupportedOps() {
   check(supported(c.softMax(b)) && supported(c.argsortDescending(b)) &&
             supported(c.sumRows(b)) && supported(c.div(b, c.sumRows(b))),
         "a router's softmax, sort, sum and division");
+  Tensor *indices = c.tensor(kI32, {3});
+  check(supported(c.getRows(b, indices)), "f32 rows");
+  check(!supported(c.getRows(c.tensor(kF16, {256, 8}), indices)),
+        "no f16 rows (the lowering has none)");
+  check(supported(c.getRows(c.tensor(kI32, {1, 8}), indices)),
+        "i32 rows (positions of the rows a step keeps)");
+  check(
+      !supported(c.getRows(c.tensor(kI32, {1, 8, 2}), c.tensor(kI32, {3, 2}))),
+      "no i32 rows per batch row");
 }
 
 /// ggml's type numbers (GgmlTensor.h) name types the dialect has a block
-/// layout of, and the K-quants' and Q8_1's layouts are the kernels'.
+/// layout of, and the packed weight formats' and Q8_1's layouts are the
+/// kernels'.
 void testTypeTable() {
   int named = 0;
   for (int32_t t = 0; t < 64; ++t) {
@@ -757,11 +827,23 @@ void testTypeTable() {
             !hip::ggml::typeName(4).has_value(),
         "q4_K is 12, i32 26, 4 a removed type");
   const auto layout = [](int32_t type) { return *hip::ggml::typeLayout(type); };
-  check(layout(12).typeSize == HIP_KQUANT_Q4_K_BLOCK_SIZE &&
-            layout(13).typeSize == HIP_KQUANT_Q5_K_BLOCK_SIZE &&
-            layout(14).typeSize == HIP_KQUANT_Q6_K_BLOCK_SIZE &&
-            layout(12).blockElements == HIP_KQUANT_BLOCK_ELEMENTS,
-        "the K-quants' blocks are the kernels'");
+  // Every packed weight format's block is the GGML type's of that name.
+  int formats = 0;
+  for (int32_t t = 0; t < 64; ++t) {
+    const std::optional<std::string> name = hip::ggml::typeName(t);
+    if (!name)
+      continue;
+#define CHECK_FORMAT(NAME, name_, id, values, bytes, alignment)                \
+  if (llvm::StringRef(*name).equals_insensitive(#name_)) {                     \
+    ++formats;                                                                 \
+    check(layout(t).typeSize == (bytes) &&                                     \
+              layout(t).blockElements == (values),                             \
+          *name + "'s blocks are the kernels'");                               \
+  }
+    HIP_KQUANT_FORMATS(CHECK_FORMAT)
+#undef CHECK_FORMAT
+  }
+  check(formats == 20, "every packed weight format is a GGML type");
   check(layout(9).typeSize == HIP_Q8_1_BLOCK_SIZE &&
             layout(9).blockElements == HIP_Q8_1_BLOCK_ELEMENTS,
         "Q8_1's blocks are the kernels'");
@@ -778,6 +860,7 @@ int main() {
   testReshapeFixesWidth();
   testMergedViewFixesHeads();
   testRoutingSymbols();
+  testViewsBoundSymbol();
   testPartialRowWrites();
   testDescriptionOrder();
   testDynamicSignature();

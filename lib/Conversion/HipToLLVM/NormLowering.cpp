@@ -89,7 +89,7 @@ struct RmsNormOpLowering : public ConvertOpToLLVMPattern<RmsNormOp> {
 
     // Compute element_size_bytes based on element type
     Type elementType = inputType.getElementType();
-    unsigned elementSizeBytes = elementType.getIntOrFloatBitWidth() / 8;
+    unsigned elementSizeBytes = getElementSizeBytes(elementType);
     Value elementSizeBytesVal = LLVM::ConstantOp::create(
         rewriter, loc, i64Type, rewriter.getI64IntegerAttr(elementSizeBytes));
 
@@ -171,7 +171,7 @@ struct SkipRmsNormOpLowering : public ConvertOpToLLVMPattern<SkipRmsNormOp> {
 
     // Compute element_size_bytes based on element type
     Type elementType = inputType.getElementType();
-    unsigned elementSizeBytes = elementType.getIntOrFloatBitWidth() / 8;
+    unsigned elementSizeBytes = getElementSizeBytes(elementType);
     Value elementSizeBytesVal = LLVM::ConstantOp::create(
         rewriter, loc, i64Type, rewriter.getI64IntegerAttr(elementSizeBytes));
 
@@ -185,7 +185,8 @@ struct SkipRmsNormOpLowering : public ConvertOpToLLVMPattern<SkipRmsNormOp> {
     // an fp16-only contract, so a mixed-dtype norm that also asks for them
     // is rejected rather than dropping the copy.
     auto elemBytes = [](Value v) -> unsigned {
-      return cast<MemRefType>(v.getType()).getElementTypeBitWidth() / 8;
+      return getElementSizeBytes(
+          cast<MemRefType>(v.getType()).getElementType());
     };
     const unsigned skipBytes = elemBytes(op.getSkip());
     const unsigned gammaBytes = elemBytes(op.getGamma());
@@ -341,7 +342,7 @@ struct LayerNormOpLowering : public ConvertOpToLLVMPattern<LayerNormOp> {
 
     // element_size_bytes derived from input element type.
     Type elementType = inputType.getElementType();
-    unsigned elementSizeBytes = elementType.getIntOrFloatBitWidth() / 8;
+    unsigned elementSizeBytes = getElementSizeBytes(elementType);
     Value elementSizeBytesVal = LLVM::ConstantOp::create(
         rewriter, loc, i64Type, rewriter.getI64IntegerAttr(elementSizeBytes));
 
@@ -414,7 +415,7 @@ struct SkipLayerNormOpLowering
     auto inputType = cast<MemRefType>(op.getInput().getType());
     auto skipType = cast<MemRefType>(op.getSkip().getType());
     auto gammaType = cast<MemRefType>(op.getGamma().getType());
-    unsigned elementSizeBytes = inputType.getElementTypeBitWidth() / 8;
+    unsigned elementSizeBytes = getElementSizeBytes(inputType.getElementType());
 
     SmallVector<Type> paramTypes = {
         ptrType, // state
@@ -616,8 +617,9 @@ struct BatchNormOpLowering : public ConvertOpToLLVMPattern<BatchNormOp> {
   }
 };
 
-// hip.group_norm -> wrap_group_norm(state, input, scale, bias, output,
-//   n, c, spatial, groups, channels_last, activation, data_type, epsilon)
+// hip.group_norm -> wrap_group_norm(state, input, scale, bias, residual,
+//   output, n, c, spatial, groups, channels_last, activation, data_type,
+//   alpha, epsilon). residual is null when the op has none.
 struct GroupNormOpLowering : public ConvertOpToLLVMPattern<GroupNormOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
 
@@ -637,6 +639,10 @@ struct GroupNormOpLowering : public ConvertOpToLLVMPattern<GroupNormOp> {
         extractContiguousMemRefPtr(adaptor.getScale(), rewriter, loc);
     Value biasPtr =
         extractContiguousMemRefPtr(adaptor.getBias(), rewriter, loc);
+    Value residualPtr =
+        adaptor.getResidual()
+            ? extractContiguousMemRefPtr(adaptor.getResidual(), rewriter, loc)
+            : LLVM::ZeroOp::create(rewriter, loc, ptrType).getResult();
     Value outputPtr =
         extractContiguousMemRefPtr(adaptor.getOutput(), rewriter, loc);
 
@@ -674,16 +680,18 @@ struct GroupNormOpLowering : public ConvertOpToLLVMPattern<GroupNormOp> {
     Value groupsVal = i64Const(op.getGroups());
     Value channelsLastVal = i64Const(op.getChannelsLast());
     Value activationVal = i64Const(op.getActivation());
+    Value alphaVal =
+        LLVM::ConstantOp::create(rewriter, loc, f32Type, op.getAlphaAttr());
     Value epsilonVal =
         LLVM::ConstantOp::create(rewriter, loc, f32Type, op.getEpsilonAttr());
 
     SmallVector<Type> paramTypes = {
         ptrType,                   // state
         ptrType, ptrType, ptrType, // input, scale, bias
-        ptrType,                   // output
+        ptrType, ptrType,          // residual, output
         i64Type, i64Type, i64Type, // n, c, spatial
         i64Type, i64Type, i64Type, // groups, channels_last, activation
-        i64Type, f32Type           // data_type, epsilon
+        i64Type, f32Type, f32Type  // data_type, alpha, epsilon
     };
 
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
@@ -695,6 +703,7 @@ struct GroupNormOpLowering : public ConvertOpToLLVMPattern<GroupNormOp> {
                                inputPtr,
                                scalePtr,
                                biasPtr,
+                               residualPtr,
                                outputPtr,
                                n,
                                c,
@@ -703,6 +712,7 @@ struct GroupNormOpLowering : public ConvertOpToLLVMPattern<GroupNormOp> {
                                channelsLastVal,
                                activationVal,
                                dataTypeVal,
+                               alphaVal,
                                epsilonVal};
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
@@ -747,7 +757,7 @@ struct GatedRmsNormOpLowering : public ConvertOpToLLVMPattern<GatedRmsNormOp> {
                                       rewriter.getI64IntegerAttr(v));
     };
     Value elementSize =
-        i64Const(inputType.getElementType().getIntOrFloatBitWidth() / 8);
+        i64Const(getElementSizeBytes(inputType.getElementType()));
     Value activation = i64Const(op.getActivation() == "silu" ? 1 : 0);
     Value epsilon =
         LLVM::ConstantOp::create(rewriter, loc, f32Type, op.getEpsilonAttr());
@@ -805,10 +815,10 @@ struct EngramGateOpLowering : public ConvertOpToLLVMPattern<EngramGateOp> {
     Value hc = getMemRefDimSize(keyType, 2, adaptor.getKey(), rewriter, loc);
     Value hidden =
         getMemRefDimSize(keyType, 3, adaptor.getKey(), rewriter, loc);
-    Value elementSize = LLVM::ConstantOp::create(
-        rewriter, loc, i64Type,
-        rewriter.getI64IntegerAttr(
-            keyType.getElementType().getIntOrFloatBitWidth() / 8));
+    Value elementSize =
+        LLVM::ConstantOp::create(rewriter, loc, i64Type,
+                                 rewriter.getI64IntegerAttr(getElementSizeBytes(
+                                     keyType.getElementType())));
     Value epsilon =
         LLVM::ConstantOp::create(rewriter, loc, f32Type, op.getEpsilonAttr());
 
@@ -866,7 +876,7 @@ struct HyperConnectionPreMixOpLowering
     };
 
     Value elementSize =
-        i64Const(streamsType.getElementType().getIntOrFloatBitWidth() / 8);
+        i64Const(getElementSizeBytes(streamsType.getElementType()));
     Value featureGate = i64Const(op.getGateLayout() == "feature" ? 1 : 0);
     Value gateSigmoid = i64Const(op.getGateSigmoid());
     Value scale = LLVM::ConstantOp::create(rewriter, loc, f32Type,
@@ -896,6 +906,91 @@ struct HyperConnectionPreMixOpLowering
         getNullableMemRefPtr(quant.empty() ? Value() : quant[0], rewriter, loc),
         getNullableMemRefPtr(quant.empty() ? Value() : quant[1], rewriter,
                              loc)};
+    LLVM::CallOp::create(rewriter, loc, *funcOp, args);
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
+// hip.hyper_connection_up_pre_mix -> wrap_hyper_connection_up_pre_mix
+struct HyperConnectionUpPreMixOpLowering
+    : public ConvertOpToLLVMPattern<HyperConnectionUpPreMixOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(HyperConnectionUpPreMixOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    ModuleOp module = op->getParentOfType<ModuleOp>();
+    Type ptrType = getPtrType();
+    Type i32Type = rewriter.getI32Type();
+    Type i64Type = rewriter.getI64Type();
+    Type f32Type = rewriter.getF32Type();
+    Type f64Type = rewriter.getF64Type();
+    auto i64Const = [&](int64_t v) -> Value {
+      return LLVM::ConstantOp::create(rewriter, loc, i64Type,
+                                      rewriter.getI64IntegerAttr(v));
+    };
+    auto f64Const = [&](FloatAttr attr) -> Value {
+      return LLVM::ConstantOp::create(
+          rewriter, loc, f64Type,
+          rewriter.getF64FloatAttr(attr.getValue().convertToDouble()));
+    };
+
+    // x is [..., M, K], as hip.matmul_nbits's A.
+    auto xType = cast<MemRefType>(op.getX().getType());
+    int64_t xRank = xType.getRank();
+    Value m = xRank >= 2 ? getMemRefDimSize(xType, xRank - 2, adaptor.getX(),
+                                            rewriter, loc)
+                         : i64Const(1);
+    Value batch = i64Const(1);
+    for (int64_t i = 0; i < xRank - 2; ++i)
+      batch = LLVM::MulOp::create(
+          rewriter, loc, batch,
+          getMemRefDimSize(xType, i, adaptor.getX(), rewriter, loc));
+    auto streamsType = cast<MemRefType>(op.getStreams().getType());
+
+    SmallVector<Type> paramTypes = {
+        ptrType, i32Type, ptrType, ptrType, ptrType, ptrType, ptrType, ptrType,
+        ptrType, ptrType, ptrType, ptrType, ptrType, i64Type, i64Type, i64Type,
+        i64Type, i64Type, i64Type, i64Type, i64Type, i64Type, f64Type, f64Type,
+        i64Type, i64Type, i64Type, i64Type, f32Type};
+    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+        rewriter, module, kWrapHyperConnectionUpPreMix, paramTypes, i32Type);
+    if (failed(funcOp))
+      return failure();
+    ValueRange quant = adaptor.getQuantOutputs();
+    SmallVector<Value> args = {
+        adaptor.getCtx(),
+        getOpStateSlotValue(op, rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getX(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getB(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getScales(), rewriter, loc),
+        extractOptionalMemRefPtr(adaptor.getZeroPoints(), rewriter, loc),
+        extractOptionalMemRefPtr(adaptor.getBias(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getStreams(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getSiluOut(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getGate(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getOutput(), rewriter, loc),
+        getNullableMemRefPtr(quant.empty() ? Value() : quant[0], rewriter, loc),
+        getNullableMemRefPtr(quant.empty() ? Value() : quant[1], rewriter, loc),
+        m,
+        batch,
+        i64Const(op.getK()),
+        i64Const(op.getN()),
+        i64Const(op.getBits()),
+        i64Const(op.getBlockSize()),
+        i64Const(op.getZpElemSize()),
+        i64Const(op.getScaleElemSize()),
+        i64Const(getHipdnnDataType(xType.getElementType())),
+        f64Const(op.getSiluAlphaAttr()),
+        f64Const(op.getSiluScaleAttr()),
+        computeNumElements(streamsType, adaptor.getStreams(), rewriter, loc),
+        i64Const(op.getBranches()),
+        i64Const(op.getHidden()),
+        i64Const(op.getGateSigmoid()),
+        LLVM::ConstantOp::create(rewriter, loc, f32Type,
+                                 op.getReductionScaleAttr())};
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
     return success();
@@ -939,7 +1034,7 @@ struct HyperConnectionPostMixOpLowering
         i64Const(op.getBranches()),
         i64Const(op.getHidden()),
         i64Const(op.getGateLayout() == "feature" ? 1 : 0),
-        i64Const(streamsType.getElementType().getIntOrFloatBitWidth() / 8)};
+        i64Const(getElementSizeBytes(streamsType.getElementType()))};
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
     return success();
@@ -992,7 +1087,7 @@ struct HyperConnectionPostMixNormOpLowering
         i64Const(op.getHidden()),
         i64Const(op.getGateLayout() == "feature" ? 1 : 0),
         i64Const(op.getGateActivation()),
-        i64Const(streamsType.getElementType().getIntOrFloatBitWidth() / 8),
+        i64Const(getElementSizeBytes(streamsType.getElementType())),
         epsilon,
         getNullableMemRefPtr(quant.empty() ? Value() : quant[0], rewriter, loc),
         getNullableMemRefPtr(quant.empty() ? Value() : quant[1], rewriter,
@@ -1011,7 +1106,8 @@ void populateNormLoweringPatterns(const LLVMTypeConverter &converter,
       .add<RmsNormOpLowering, SkipRmsNormOpLowering, LayerNormOpLowering,
            SkipLayerNormOpLowering, InstanceNormOpLowering, BatchNormOpLowering,
            GroupNormOpLowering, GatedRmsNormOpLowering, EngramGateOpLowering,
-           HyperConnectionPreMixOpLowering, HyperConnectionPostMixOpLowering,
+           HyperConnectionPreMixOpLowering, HyperConnectionUpPreMixOpLowering,
+           HyperConnectionPostMixOpLowering,
            HyperConnectionPostMixNormOpLowering>(converter);
 }
 

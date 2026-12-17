@@ -442,6 +442,38 @@ extern "C" int hip_pad(void *stream, const void *input, void *output,
                        num_output_elements);
     break;
   }
+  case HIP_DTYPE_INT8: {
+    int8_t pv = pad_value_host
+                     ? *static_cast<const int8_t *>(pad_value_host)
+                     : 0;
+    launchPad<int8_t>(hip_stream, input, output, p, pad_mode, pv,
+                       num_output_elements);
+    break;
+  }
+  case HIP_DTYPE_UINT8: {
+    uint8_t pv = pad_value_host
+                     ? *static_cast<const uint8_t *>(pad_value_host)
+                     : 0;
+    launchPad<uint8_t>(hip_stream, input, output, p, pad_mode, pv,
+                       num_output_elements);
+    break;
+  }
+  case HIP_DTYPE_INT16: {
+    int16_t pv = pad_value_host
+                     ? *static_cast<const int16_t *>(pad_value_host)
+                     : 0;
+    launchPad<int16_t>(hip_stream, input, output, p, pad_mode, pv,
+                       num_output_elements);
+    break;
+  }
+  case HIP_DTYPE_UINT16: {
+    uint16_t pv = pad_value_host
+                     ? *static_cast<const uint16_t *>(pad_value_host)
+                     : 0;
+    launchPad<uint16_t>(hip_stream, input, output, p, pad_mode, pv,
+                       num_output_elements);
+    break;
+  }
   default:
     fprintf(stderr, "[custom_kernels] hip_pad: unsupported dtype=%d\n",
             hip_dtype);

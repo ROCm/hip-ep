@@ -103,7 +103,7 @@ func.func @mha_attn_bias(%ctx: !hip.context, %q: tensor<1x4x16xf16>,
     -> tensor<1x4x16xf16>
     attributes {rock.kernel} {
   %r = "hip.multi_head_attention"(%ctx, %q, %k, %v, %ab, %o) {
-      operandSegmentSizes = array<i32: 1, 1, 1, 1, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0>,
+      operandSegmentSizes = array<i32: 1, 1, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0>,
       num_heads = 2 : i64
     } : (!hip.context, tensor<1x4x16xf16>, tensor<1x4x16xf16>, tensor<1x4x16xf16>, tensor<1x2x4x4xf16>, tensor<1x4x16xf16>) -> tensor<1x4x16xf16>
   return %r : tensor<1x4x16xf16>
@@ -120,7 +120,7 @@ func.func @mha_attn_bias_broadcast_batch(%ctx: !hip.context,
     %ab: tensor<1x2x4x4xf16>, %o: tensor<2x4x16xf16>) -> tensor<2x4x16xf16>
     attributes {rock.kernel} {
   %r = "hip.multi_head_attention"(%ctx, %q, %k, %v, %ab, %o) {
-      operandSegmentSizes = array<i32: 1, 1, 1, 1, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0>,
+      operandSegmentSizes = array<i32: 1, 1, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0>,
       num_heads = 2 : i64
     } : (!hip.context, tensor<2x4x16xf16>, tensor<2x4x16xf16>, tensor<2x4x16xf16>, tensor<1x2x4x4xf16>, tensor<2x4x16xf16>) -> tensor<2x4x16xf16>
   return %r : tensor<2x4x16xf16>
@@ -153,7 +153,7 @@ func.func @mha_past(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
     -> (tensor<1x1x16xf16>, tensor<1x2x4x8xf16>, tensor<1x2x4x8xf16>)
     attributes {rock.kernel} {
   %r:3 = "hip.multi_head_attention"(%ctx, %q, %k, %v, %past_k, %past_v, %o, %pk, %pv) {
-      operandSegmentSizes = array<i32: 1, 1, 1, 1, 0, 0, 0, 1, 1, 0, 0, 1, 1, 1, 0>,
+      operandSegmentSizes = array<i32: 1, 1, 1, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 1, 1, 1, 0>,
       num_heads = 2 : i64
     } : (!hip.context, tensor<1x1x16xf16>, tensor<1x1x16xf16>, tensor<1x1x16xf16>, tensor<1x2x3x8xf16>, tensor<1x2x3x8xf16>, tensor<1x1x16xf16>, tensor<1x2x4x8xf16>, tensor<1x2x4x8xf16>) -> (tensor<1x1x16xf16>, tensor<1x2x4x8xf16>, tensor<1x2x4x8xf16>)
   return %r#0, %r#1, %r#2 : tensor<1x1x16xf16>, tensor<1x2x4x8xf16>, tensor<1x2x4x8xf16>
@@ -197,7 +197,7 @@ func.func @share_buffer_rejected(%ctx: !hip.context, %q: tensor<1x1x16xf16>,
     attributes {rock.kernel} {
   // expected-error@+1 {{failed to legalize operation 'hip.multi_head_attention'}}
   %r:3 = "hip.multi_head_attention"(%ctx, %q, %k, %v, %past_k, %past_v, %o, %pk, %pv) {
-      operandSegmentSizes = array<i32: 1, 1, 1, 1, 0, 0, 0, 1, 1, 0, 0, 1, 1, 1, 0>,
+      operandSegmentSizes = array<i32: 1, 1, 1, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 1, 1, 1, 0>,
       num_heads = 2 : i64
     } : (!hip.context, tensor<1x1x16xf16>, tensor<1x1x16xf16>, tensor<1x1x16xf16>, tensor<1x2x4x8xf16>, tensor<1x2x4x8xf16>, tensor<1x1x16xf16>, tensor<1x2x4x8xf16>, tensor<1x2x4x8xf16>) -> (tensor<1x1x16xf16>, tensor<1x2x4x8xf16>, tensor<1x2x4x8xf16>)
   return %r#0, %r#1, %r#2 : tensor<1x1x16xf16>, tensor<1x2x4x8xf16>, tensor<1x2x4x8xf16>
@@ -212,7 +212,7 @@ func.func @cache_indirection_rejected(%ctx: !hip.context, %q: tensor<1x4x16xf16>
     attributes {rock.kernel} {
   // expected-error@+1 {{failed to legalize operation 'hip.multi_head_attention'}}
   %r = "hip.multi_head_attention"(%ctx, %q, %k, %v, %ind, %o) {
-      operandSegmentSizes = array<i32: 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0>,
+      operandSegmentSizes = array<i32: 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0>,
       num_heads = 2 : i64
     } : (!hip.context, tensor<1x4x16xf16>, tensor<1x4x16xf16>, tensor<1x4x16xf16>, tensor<1x1x4xi32>, tensor<1x4x16xf16>) -> tensor<1x4x16xf16>
   return %r : tensor<1x4x16xf16>

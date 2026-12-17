@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
-// A pointwise module that no anchor kernel takes becomes a rock.elementwise
+// A pointwise module that no anchor kernel takes becomes a rock.nongemm
 // kernel when it saves a launch. The second hip-mlir-opt re-parses and
 // re-verifies each module.
 
@@ -15,17 +15,17 @@
 // into the kernel, not passed as an argument. With standalone-elementwise=false
 // no module becomes a kernel of its own, in this case or any later one.
 
-// NOEW-NOT: rock.elementwise
+// NOEW-NOT: rock.nongemm
 // NOEW-LABEL: func.func @main_graph
 // NOEW-NOT: hip.rocmlir
 // NOEW: hip.add
 // NOEW: hip.max
 // NOEW: hip.neg
-// NOEW-NOT: rock.elementwise
+// NOEW-NOT: rock.nongemm
 
 // CHECK-LABEL: func.func @mlir_{{[a-z0-9_]+}}
 // CHECK-SAME: (%[[X:.*]]: tensor<4x8xf16>, %[[Y:.*]]: tensor<4x8xf16>) -> tensor<4x8xf16>
-// CHECK-SAME: attributes {rock.elementwise, rock.kernel}
+// CHECK-SAME: attributes {rock.kernel, rock.nongemm}
 // CHECK: %[[ZERO:.*]] = hip.constant
 // CHECK: %[[A:.*]] = hip.add({{.*}}) ins(%[[X]], %[[Y]] :
 // CHECK: %[[M:.*]] = hip.max({{.*}}) ins(%[[A]], %[[ZERO]] :
@@ -73,7 +73,7 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<4x8xf16>)
 // returns its result, becomes its own kernel after the conv kernel.
 
 // CHECK-LABEL: func.func @mlir_{{[a-z0-9_]+}}
-// CHECK-SAME: attributes {rock.elementwise, rock.kernel}
+// CHECK-SAME: attributes {rock.kernel, rock.nongemm}
 // CHECK: %[[N:.*]] = hip.neg
 // CHECK: %[[S:.*]] = hip.sigmoid({{.*}}) ins(%[[N]] :
 // CHECK: return %[[S]]
@@ -133,7 +133,7 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x8x8x3xf32>,
 
 // CHECK-LABEL: func.func @mlir_{{[a-z0-9_]+}}
 // CHECK-SAME: -> tensor<1x4x32x32xf16>
-// CHECK-SAME: attributes {rock.elementwise, rock.kernel}
+// CHECK-SAME: attributes {rock.kernel, rock.nongemm}
 // CHECK-NOT: hip.transpose
 // CHECK: return
 // CHECK-LABEL: func.func @main_graph
@@ -162,7 +162,7 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x4x32x32xf16>,
 
 // CHECK-LABEL: func.func @mlir_{{[a-z0-9_]+}}
 // CHECK-SAME: -> tensor<1x4x32x32xf16>
-// CHECK-SAME: attributes {rock.elementwise, rock.kernel}
+// CHECK-SAME: attributes {rock.kernel, rock.nongemm}
 // CHECK-NOT: hip.transpose
 // CHECK: return
 // CHECK-LABEL: func.func @main_graph
@@ -192,7 +192,7 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x4x32x32xf16>,
 
 // CHECK-LABEL: func.func @mlir_{{[a-z0-9_]+}}
 // CHECK-SAME: (%{{.*}}: tensor<1x32x4x32xf16>, %{{.*}}: tensor<1x32x4x32xf16>) -> tensor<1x32x4x32xf16>
-// CHECK-SAME: attributes {rock.elementwise, rock.kernel}
+// CHECK-SAME: attributes {rock.kernel, rock.nongemm}
 // CHECK-NOT: hip.transpose
 // CHECK: return
 // CHECK-LABEL: func.func @main_graph
@@ -220,7 +220,7 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x4x32x32xf16>,
 // transpose stays.
 
 // CHECK-LABEL: func.func @mlir_{{[a-z0-9_]+}}
-// CHECK-SAME: attributes {rock.elementwise, rock.kernel}
+// CHECK-SAME: attributes {rock.kernel, rock.nongemm}
 // CHECK: hip.transpose
 // CHECK-LABEL: func.func @main_graph
 // CHECK-NOT: hip.transpose
@@ -313,7 +313,7 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x1024x3xf16>,
 // tile reads two contiguous input planes, so the transpose stays.
 
 // CHECK-LABEL: func.func @mlir_{{[a-z0-9_]+}}
-// CHECK-SAME: attributes {rock.elementwise, rock.kernel}
+// CHECK-SAME: attributes {rock.kernel, rock.nongemm}
 // CHECK: hip.transpose
 // CHECK-LABEL: func.func @main_graph
 // CHECK-NOT: hip.transpose
@@ -340,7 +340,7 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x2x16x16xf16>,
 // peel-min-output-elements, so the transpose stays.
 
 // CHECK-LABEL: func.func @mlir_{{[a-z0-9_]+}}
-// CHECK-SAME: attributes {rock.elementwise, rock.kernel}
+// CHECK-SAME: attributes {rock.kernel, rock.nongemm}
 // CHECK: hip.transpose
 // CHECK-LABEL: func.func @main_graph
 // CHECK-NOT: hip.transpose
@@ -366,7 +366,7 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x16x32xf32>,
 // A transpose that keeps the innermost dimension in place stays in the kernel.
 
 // CHECK-LABEL: func.func @mlir_{{[a-z0-9_]+}}
-// CHECK-SAME: attributes {rock.elementwise, rock.kernel}
+// CHECK-SAME: attributes {rock.kernel, rock.nongemm}
 // CHECK: hip.transpose
 // CHECK-LABEL: func.func @main_graph
 // CHECK-NOT: hip.transpose
@@ -414,7 +414,7 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x4x32x32xf16>)
 
 // CHECK-LABEL: func.func @mlir_{{[a-z0-9_]+}}
 // CHECK-SAME: -> (tensor<1x128x32xf16>, tensor<1x4x32x32xf16>)
-// CHECK-SAME: attributes {rock.elementwise, rock.kernel}
+// CHECK-SAME: attributes {rock.kernel, rock.nongemm}
 // CHECK-NOT: hip.transpose
 // CHECK: return
 // CHECK-LABEL: func.func @main_graph
@@ -447,7 +447,7 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x128x32xf16>,
 
 // CHECK-LABEL: func.func @mlir_{{[a-z0-9_]+}}
 // CHECK-SAME: (%[[X:.*]]: tensor<1x8x10x10xf16>, %{{.*}}: tensor<1x8x1x1xf16>) -> tensor<1x8x8x8xf16>
-// CHECK-SAME: attributes {rock.elementwise, rock.kernel}
+// CHECK-SAME: attributes {rock.kernel, rock.nongemm}
 // CHECK: tensor.extract_slice %[[X]][0, 0, 1, 1] [1, 8, 8, 8] [1, 1, 1, 1]
 // CHECK: hip.add
 // CHECK: hip.leaky_relu
@@ -557,7 +557,7 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x8x8x8xf16>,
 // elementwise kernels do not cover i8. The transpose stays in the kernel.
 
 // CHECK-LABEL: func.func @mlir_{{[a-z0-9_]+}}
-// CHECK-SAME: attributes {rock.elementwise, rock.kernel}
+// CHECK-SAME: attributes {rock.kernel, rock.nongemm}
 // CHECK: hip.max
 // CHECK: hip.transpose
 // CHECK-LABEL: func.func @main_graph
@@ -581,7 +581,7 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x4x32x32xi8>,
 // the kernel.
 
 // CHECK-LABEL: func.func @mlir_{{[a-z0-9_]+}}
-// CHECK-SAME: attributes {rock.elementwise, rock.kernel}
+// CHECK-SAME: attributes {rock.kernel, rock.nongemm}
 // CHECK: hip.less
 // CHECK: hip.not
 // CHECK: hip.transpose
@@ -610,7 +610,7 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x32x64xf16>,
 
 // CHECK-LABEL: func.func @mlir_{{[a-z0-9_]+}}
 // CHECK-SAME: tensor<1x8x8x8xi8>
-// CHECK-SAME: attributes {rock.elementwise, rock.kernel}
+// CHECK-SAME: attributes {rock.kernel, rock.nongemm}
 // CHECK-NOT: tensor.extract_slice
 // CHECK: hip.where
 // CHECK: hip.neg

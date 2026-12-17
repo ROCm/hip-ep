@@ -68,18 +68,30 @@ split by ggml-hip alone.
 
 ## What it takes
 
-It takes what a Llama-style dense decoder needs with `-fa on`: weights Q4_K,
-Q5_K or Q6_K, F16 KV caches, and the operations `lib/HipepBackend/Ops.cpp`
-lists - `ADD`, `MUL`, `RMS_NORM`, `MUL_MAT`, `ROPE`, `GLU` (SwiGLU), `GET_ROWS`
-(F32), `SET_ROWS` (F32 rows into an F16 cache, or an F32 state),
-`FLASH_ATTN_EXT` (masked, head
-widths 40 to 128 and 256, on llama.cpp's tile kernel), the views (`VIEW`,
-`RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`,
-`SUM_ROWS`, `SUB`, `DIV`, `SCALE`, `CLAMP` and `PAD` (zeros; llama.cpp's
-backend sampling pads the logits by a row). Several sequences are taken over
-one KV cache (`-kvu`); a cache of a stream per sequence is refused. Whatever it
-does not compile, ggml-hip runs (`HIPEP_BACKEND_OPS` narrows what it compiles,
-as a model it takes in part).
+It takes what Llama-style dense decoders (Llama, Mistral, Gemma 3, Phi-4) and
+mixtures of experts (Qwen3-30B-A3B, granite MoE, gpt-oss) need with `-fa on`:
+weights in any of GGML's block formats but the ternary ones
+(`HIP_KQUANT_FORMATS` in `include/hip/kquant_abi.h`: the K-quants Q2_K to Q6_K,
+the I-quants IQ1_S to IQ4_XS, and Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL and
+MXFP4) or dense F32/F16 (experts: block formats only), F16 KV caches, and the
+operations `lib/HipepBackend/Ops.cpp` lists - `ADD`, `MUL`, `RMS_NORM`,
+`MUL_MAT`, `ROPE` (normal and NEOX, with YaRN), `GLU` (SwiGLU, SWIGLU_OAI,
+GEGLU and GEGLU_ERF, of two operands or the halves of one), `GET_ROWS` (F32 or
+I32), `SET_ROWS` (F32 rows into an F16 cache, or an F32 state),
+`FLASH_ATTN_EXT` (masked, with or without attention sinks, head widths 40 to
+128 and 256, on llama.cpp's tile kernel), the views (`VIEW`, `RESHAPE`,
+`PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`, `SUM_ROWS`,
+`SUB`, `DIV`, `SCALE`, `CLAMP` and `PAD` (zeros; llama.cpp's backend sampling
+pads the logits by a row), the experts' `MUL_MAT_ID` and their biases'
+`ADD_ID`, and sparse attention's `LIGHTNING_INDEXER` (the indexer's scores: two
+products around a ReLU, plus the mask) and `TOP_K_MASK` (a mask that keeps the
+picked blocks' cells, a scatter of the picks into each row), and
+hyper-connections' `DSV4_HC_PRE` and `DSV4_HC_POST` (the streams mixed into a
+block's input and its output back into them, as `hip.hyper_connection_pre_mix`
+and `hip.hyper_connection_post_mix`). Several sequences are taken over one KV
+cache (`-kvu`); a cache of a stream per sequence is refused. Whatever it does
+not compile, ggml-hip runs (`HIPEP_BACKEND_OPS` narrows what it compiles, as a
+model it takes in part).
 
 ## The library
 
@@ -114,7 +126,9 @@ what it views, depth first), then the node -, and the library checks it;
    description without the names: equal splits are one) in this process or
    the cache (`<signature>/`), else code compiled with dynamic shapes for its
    *dynamic signature* - the signature without extents, strides and view
-   offsets but for the weights' and the written caches' - in
+   offsets but for the weights' and the written caches', nor a flash
+   attention's bound on the cells a sparse attention keeps, and with whether
+   a top-k takes its whole row - in
    `d<dynamic signature>-<n>/`, its `n`th generation, when its shapes
    (`shapes.json`) fit and it hands out every node the split does. A dynamic
    signature keeps a code for each assignment of symbols it was compiled
@@ -175,7 +189,9 @@ reshape's elements make two guesses one size, or a guess the number the
 other side leaves it (a weight's, a cache's, one an operation makes: `24 *
 h = 3072`). What cannot be derived is fixed at what the capture saw. Each
 size left that an input carries is a symbol, bounded by the room a view of a
-cache has; the pass derives the rest from them, and the guard checks every
+cache has, and from below by what a view at a fixed offset reads (a row of the
+step's logits: code of as many rows as the furthest one read needs);
+the pass derives the rest from them, and the guard checks every
 extent before code runs another split. No name, and nothing outside the
 split, means anything to it. For Llama that is
 two symbols - the step's tokens and the KV cells it attends -, so prefill of
@@ -205,18 +221,38 @@ Built with `HIPDNN_EP_BUILD_GGML`, where hip-ep keeps the like of it:
 `scatter_nd` (a cache's new rows), the ggml splits use these, defined with the
 rest of the dialect (`include/hip/Dialect/Hip/IR/HipOps.td`, `HipKQuantOps.cpp`)
 and lowered to the runtime (`lib/Runtime/real/kquant.cpp`,
-`token_major_gqa.cpp`) and its kernels (`lib/Runtime/Kernels/hip/kquant`,
-`token_major_gqa`):
+`token_major_gqa.cpp`, `gated_delta_net_ggml.cpp`) and its kernels
+(`lib/Runtime/Kernels/hip/kquant`, `token_major_gqa`,
+`gated_delta_net_kernel.hip`):
 
 | op | |
 |---|---|
-| `hip.kquant_matmul` | an F32 activation times packed Q4_K/Q5_K/Q6_K weights read in place |
+| `hip.kquant_matmul` | an F32 activation times packed weights read in place |
 | `hip.quantize_q8_1` | an activation in Q8_1 blocks, for several projections to share |
 | `hip.skip_rms_norm_q8_1` | `hip.skip_rms_norm` whose normalized value only projections read, in Q8_1 |
-| `hip.kquant_matmul_q8_1` | a projection of a Q8_1 activation (MMVQ, or llama.cpp's MMQ tiles) |
-| `hip.kquant_swiglu_q8_1` | the gate and up projections of a Q8_1 activation and their SwiGLU |
+| `hip.kquant_matmul_q8_1` | a projection of a Q8_1 activation (MMVQ, or llama.cpp's MMQ tiles), of rows from `row_offset` of its weight |
+| `hip.kquant_swiglu_q8_1` | the gate and up projections of a Q8_1 activation and their SwiGLU or GEGLU |
+| `hip.kquant_mul_mat_id_q8_1` | each route by its expert's matrix (MUL_MAT_ID; MMQ over expert-sorted rows for a prompt), with the expert's bias (ADD_ID) |
+| `hip.kquant_mul_mat_id_swiglu_q8_1` | the experts' gate and up projections, their biases and their SwiGLU or SWIGLU_OAI |
+| `hip.kquant_mul_mat_id_weighted_sum_q8_1` | the experts' down projections and biases summed by the routes' weights |
+| `hip.token_major_gqa` | grouped-query attention over a token-major F16 KV cache under an additive mask, with attention sinks (llama.cpp's tile kernel) |
 | `hip.strided_gather` | a strided read of a buffer made dense, offset and strides at run time: a view no slice of its storage is |
-| `hip.token_major_gqa` | grouped-query attention over a token-major F16 KV cache under an additive mask (llama.cpp's tile kernel) |
+| `hip.gated_delta_net_ggml` | GGML's GATED_DELTA_NET with one gate per value head: the attention, then the states after the step's last `snapshots` tokens |
+| `hip.gated_delta_net_ggml_cache` | the same, with those states written directly into slots of a recurrent cache instead of after the attention |
+
+The packed-weight kernels read the K-quants Q4_K, Q5_K and Q6_K with products
+of their own and every other format through one decoder of 32 values
+(`kquant_group_view.h`); MMQ takes every format but IQ1_M, and a K of 32-value
+blocks that is no whole number of its 256-value steps with its last step
+shifted back to end with the rows (the activations packed shifted alike, the
+values the earlier steps hold zero; `hip_kquant_mmq_scratch_bytes` sizes the
+packing). An ADD_ID of an expert product's bias is converted to a gather and an
+add, which `KQuantMoeFusion.cpp` folds into the product; the fusions carry it
+from there. A projection read only in column ranges - a fused QKV or gate-up
+weight's parts, as views or a one-operand GLU's halves - becomes a projection
+of each range's rows of the weight (`row_offset`), read in place, so no part is
+copied out of the product and the gate-up halves fuse with their GLU
+(`KQuantSwiGluFusion.cpp`).
 
 ## Checking it
 
@@ -224,7 +260,8 @@ and lowered to the runtime (`lib/Runtime/real/kquant.cpp`,
 |---|---|
 | `MorphizenMLIRLitTests` (lit feature `hip_ggml`) | the `ggml` dialect, `convert-ggml-to-hip` and the `ggml-to-hip-pipeline` |
 | `HipepBackendUnitTest` | `hipep-backend-test`: descriptions of CPU-built graphs, the sizes their operations make one, dynamic signatures and fits |
-| `ctest -L custom-kernels-gpu` (`test/runtime/custom_kernels`) | the K-quant, Q8_1 and token-major GQA kernels on a gfx1151 GPU (built with hip-ep, without `HIPDNN_EP_BUILD_GGML`) |
+| `ctest -L custom-kernels-gpu` (`test/runtime/custom_kernels`) | the packed-weight, Q8_1, token-major GQA and gated delta rule kernels on a gfx1151 GPU (built with hip-ep, without `HIPDNN_EP_BUILD_GGML`) |
+| `test-backend-ops -b ROCm0 -o MUL_MAT` (llama.cpp, `HIPEP_BACKEND_WAIT=1`) | an operation against ggml's CPU backend, every case compiled |
 
 End to end, against ggml-hip in the same llama.cpp build: the same greedy
 text, and `llama-perplexity --kl-divergence` (`-b` equal to `-c`: one stream)

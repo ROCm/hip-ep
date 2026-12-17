@@ -13,6 +13,7 @@
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 
+#include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallVectorExtras.h>
 #include <llvm/Support/Debug.h>
 #include <mlir/Analysis/TopologicalSortUtils.h>
@@ -143,6 +144,16 @@ std::optional<Decomposition> getAnchorKind(Operation *op, bool int4Weights) {
                ? std::optional(Decomposition::QLinearMatMul)
                : std::nullopt;
   if (!isAnchorOp(op))
+    return std::nullopt;
+  // An f64 dot stays on hipBLASLt as HIP_R_64F. rocMLIR's blockwise load
+  // rejects f64.
+  auto elementIsF64 = [](Type type) {
+    auto shaped = dyn_cast<ShapedType>(type);
+    Type element = shaped ? shaped.getElementType() : type;
+    return element.isF64();
+  };
+  if (llvm::any_of(op->getOperandTypes(), elementIsF64) ||
+      llvm::any_of(op->getResultTypes(), elementIsF64))
     return std::nullopt;
   if (auto conv = dyn_cast<ConvOp>(op); conv && planDequantizedConv(conv))
     return Decomposition::DequantizedConv;
@@ -537,34 +548,39 @@ void KernelRegion::absorbInputProducers(
   operands = std::move(ordered);
 }
 
-// A nearest integer upsample in front of this convolution is a view of the
+// A nearest integer upsample that only this kernel reads is a view of the
 // smaller tensor. Pass that tensor in and rebuild the view inside the kernel;
-// leaving hip.resize outside would still write the expanded copy. Only the
-// convolution input is absorbed, and only when that resize has no other user.
+// leaving hip.resize outside would still write the expanded copy. This takes
+// the upsample in front of a convolution's input, and one that the epilogue
+// reads, such as the upsampled operand of the Add behind a convolution.
 void KernelRegion::absorbNearestUpsamples() {
-  auto conv = dyn_cast<ConvOp>(anchor);
-  if (!conv)
-    return;
-  Value input = conv.getInput();
-  if (!operands.contains(input))
-    return;
-  auto resize = input.getDefiningOp<ResizeOp>();
-  if (!resize || !resize->hasOneUse() || !isNearestRepeatResize(resize))
-    return;
-  if (!llvm::all_of(resize->getUsers(),
-                    [&](Operation *user) { return ops.contains(user); }))
-    return;
-  Value root = resize.getInput();
-  if (!isStaticTensor(root) || !isKernelIOValue(root))
-    return;
+  SmallVector<Value> candidates;
+  if (auto conv = dyn_cast<ConvOp>(anchor))
+    candidates.push_back(conv.getInput());
+  llvm::append_range(candidates, epilogueInputs);
 
-  SmallVector<Value> ordered(operands.begin(), operands.end());
-  for (Value &operand : ordered)
-    if (operand == input)
-      operand = root;
-  operands.clear();
-  operands.insert_range(ordered);
-  nearestUpsamples.push_back(resize);
+  for (Value input : candidates) {
+    if (!operands.contains(input))
+      continue;
+    auto resize = input.getDefiningOp<ResizeOp>();
+    if (!resize || !resize->hasOneUse() || !isNearestRepeatResize(resize) ||
+        llvm::is_contained(nearestUpsamples, resize))
+      continue;
+    if (!llvm::all_of(resize->getUsers(),
+                      [&](Operation *user) { return ops.contains(user); }))
+      continue;
+    Value root = resize.getInput();
+    if (!isStaticTensor(root) || !isKernelIOValue(root))
+      continue;
+
+    SmallVector<Value> ordered(operands.begin(), operands.end());
+    for (Value &operand : ordered)
+      if (operand == input)
+        operand = root;
+    operands.clear();
+    operands.insert_range(ordered);
+    nearestUpsamples.push_back(resize);
+  }
 }
 
 // `ops` is cloned into an IsolatedFromAbove func, so every value it reads has
@@ -733,7 +749,7 @@ RocMlirOp outline(const KernelParts &parts, bool elementwise,
         rocMlirKernelName(parentModule, ops.getArrayRef(), counter), funcType);
     kernel->setAttr("rock.kernel", rewriter.getUnitAttr());
     if (elementwise)
-      kernel->setAttr("rock.elementwise", rewriter.getUnitAttr());
+      kernel->setAttr("rock.nongemm", rewriter.getUnitAttr());
     if (!arch.empty())
       kernel->setAttr("rock.arch", rewriter.getStringAttr(arch));
     Block *body = kernel.addEntryBlock();
