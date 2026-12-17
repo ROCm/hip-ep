@@ -83,8 +83,10 @@ default GPU-free run) checks the committed tables through the same lookups.
 
 ## Coverage
 
-The tables hold the 34 problems of the CI models SD 1.5 at 512 x 512 with
-batch 2 and SDXL at 1024 x 1024 with batch 2 (UNet and second text encoder).
+The tables hold the 36 problems of the CI models SD 1.5 at 512 x 512 with
+batch 2, SDXL at 1024 x 1024 with batch 2 (UNet and second text encoder) and
+FLUX.2-klein at 1024 x 1024. FLUX.2's transformer has one biased Linear layer;
+its other MatMuls go to `wrap_hipblasLtMatmul`, not here.
 Other models, resolutions and batches miss the exact key and fall back to
 family reuse or the benchmark.
 
