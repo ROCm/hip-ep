@@ -28,18 +28,28 @@ set(TORCH_MLIR_SOURCE_DIR "${CMAKE_CURRENT_BINARY_DIR}/src/${_torch_mlir_tree}")
 set(TORCH_MLIR_BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 set(_torch_mlir_headers "include/torch-mlir/Dialect/Torch")
 set(_torch_mlir_library "lib/Dialect/Torch")
-if(NOT EXISTS "${TORCH_MLIR_SOURCE_DIR}/.native-extracted")
+set(_torch_mlir_patterns
+  "${_torch_mlir_tree}/${_torch_mlir_headers}/IR/*"
+  "${_torch_mlir_tree}/${_torch_mlir_headers}/Utils/*"
+  "${_torch_mlir_tree}/${_torch_mlir_library}/IR/*"
+  "${_torch_mlir_tree}/${_torch_mlir_library}/Utils/*"
+  "${_torch_mlir_tree}/LICENSE"
+)
+# The stamp records the extracted subset, so a build tree configured with an
+# older pattern list re-extracts instead of building from a partial tree.
+set(_torch_mlir_stamp "${TORCH_MLIR_SOURCE_DIR}/.native-extracted")
+set(_torch_mlir_stamp_content "${_torch_mlir_patterns}")
+set(_torch_mlir_stamp_current "")
+if(EXISTS "${_torch_mlir_stamp}")
+  file(READ "${_torch_mlir_stamp}" _torch_mlir_stamp_current)
+endif()
+if(NOT _torch_mlir_stamp_current STREQUAL _torch_mlir_stamp_content)
   file(ARCHIVE_EXTRACT
     INPUT "${_torch_mlir_archive}"
     DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/src"
-    PATTERNS
-      "${_torch_mlir_tree}/${_torch_mlir_headers}/IR/*"
-      "${_torch_mlir_tree}/${_torch_mlir_headers}/Utils/*"
-      "${_torch_mlir_tree}/${_torch_mlir_library}/IR/*"
-      "${_torch_mlir_tree}/${_torch_mlir_library}/Utils/*"
-      "${_torch_mlir_tree}/LICENSE"
+    PATTERNS ${_torch_mlir_patterns}
   )
-  file(TOUCH "${TORCH_MLIR_SOURCE_DIR}/.native-extracted")
+  file(WRITE "${_torch_mlir_stamp}" "${_torch_mlir_stamp_content}")
 endif()
 
 # Use the upstream dialect's CMake files with hip-ep's existing MLIR targets
@@ -64,6 +74,20 @@ add_subdirectory("${TORCH_MLIR_SOURCE_DIR}/${_torch_mlir_headers}/IR"
 add_subdirectory("${TORCH_MLIR_SOURCE_DIR}/${_torch_mlir_library}/IR"
   "${TORCH_MLIR_BINARY_DIR}/${_torch_mlir_library}/IR" EXCLUDE_FROM_ALL)
 
-# The Torch IR verifiers use the quantized dtype helpers in this library.
 add_subdirectory("${TORCH_MLIR_SOURCE_DIR}/${_torch_mlir_library}/Utils"
   "${TORCH_MLIR_BINARY_DIR}/${_torch_mlir_library}/Utils" EXCLUDE_FROM_ALL)
+
+# The Torch IR sources call helpers defined in TorchMLIRTorchUtils, while
+# upstream declares only the opposite edge (Utils -> Dialect). Adding the missing
+# edge is a CMake dependency cycle, because Utils is built through an OBJECT
+# library and cycles are only allowed between plain static libraries. Consumers
+# link this target instead: MSVC rescans static libraries by itself, and GNU ld
+# needs the two archives in a RESCAN group.
+add_library(HipTorchMLIR INTERFACE)
+if(CMAKE_LINK_GROUP_USING_RESCAN_SUPPORTED)
+  target_link_libraries(HipTorchMLIR INTERFACE
+    "$<LINK_GROUP:RESCAN,TorchMLIRTorchDialect,TorchMLIRTorchUtils>")
+else()
+  target_link_libraries(HipTorchMLIR INTERFACE
+    TorchMLIRTorchUtils TorchMLIRTorchDialect TorchMLIRTorchUtils)
+endif()
