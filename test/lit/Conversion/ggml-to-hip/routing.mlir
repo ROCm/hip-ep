@@ -3,6 +3,8 @@
 
 // RUN: split-file %s %t
 // RUN: hip-mlir-opt %t/route.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=ROUTE
+// RUN: hip-mlir-opt %t/fused.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FUSED
+// RUN: hip-mlir-opt %t/delayed.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=DELAYED
 // RUN: hip-mlir-opt %t/scale-clamp.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=SCALE-CLAMP
 // RUN: hip-mlir-opt %t/top-k.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=TOP-K
 // RUN: hip-mlir-opt %t/sub.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=SUB
@@ -60,6 +62,107 @@ func.func @route(%logits: tensor<1x1x4x8xf32>) -> tensor<1x1x4x2xf32> {
     ggml.contiguous = true, ggml.nb = [4, 8, 32, 32], ggml.ne = [2, 4, 1, 1]
   } : (tensor<1x1x4x2xf32>, tensor<1x1x4x1xf32>) -> tensor<1x1x4x2xf32>
   return %normalized : tensor<1x1x4x2xf32>
+}
+
+// The same routing with its sum floored (llama.cpp's clamp of the sum) and
+// the weights scaled: one hip.moe_route, the scale folded into it and its ids
+// the selection the graph reads.
+
+// FUSED-LABEL: func.func @fused(
+// FUSED: %[[FUSION:.*]]:2 = hip.moe_route
+// FUSED-SAME: ins(%{{.*}} : tensor<1x1x4x8xf32>)
+// FUSED-SAME: denominator_floor = 6.10351563E-5 : f32
+// FUSED-SAME: gate = "softmax"
+// FUSED-SAME: k = 2 : i64
+// FUSED-SAME: scale = 2.500000e+00 : f32
+// FUSED-NOT: hip.miopen.softmax
+// FUSED-NOT: hip.top_k
+// FUSED-NOT: hip.mul
+// FUSED: return %{{.*}}, %[[FUSION]]#1
+// FUSED-NOT: ggml.
+
+//--- fused.mlir
+func.func @fused(%logits: tensor<1x1x4x8xf32>)
+    -> (tensor<1x4x2x1xf32>, tensor<1x1x4x2xi32>) {
+  %probs = "ggml.soft_max"(%logits) <{
+    operandSegmentSizes = array<i32: 1, 0, 0>,
+    scale = 1.0 : f32, max_bias = 0.0 : f32
+  }> {
+    ggml.contiguous = true, ggml.nb = [4, 32, 128, 128], ggml.ne = [8, 4, 1, 1]
+  } : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x8xf32>
+  %sorted = "ggml.argsort"(%probs) <{order = #ggml.sort_order<descending>}> {
+    ggml.contiguous = true, ggml.nb = [4, 32, 128, 128], ggml.ne = [8, 4, 1, 1]
+  } : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x8xi32>
+  %selected = "ggml.view"(%sorted) <{
+    byte_offset = 0 : i64, byte_strides = [4, 32, 128, 128]
+  }> {
+    ggml.contiguous = false, ggml.nb = [4, 32, 128, 128], ggml.ne = [2, 4, 1, 1]
+  } : (tensor<1x1x4x8xi32>) -> tensor<1x1x4x2xi32>
+  %planes = "ggml.reshape"(%probs) {
+    ggml.contiguous = true, ggml.nb = [4, 4, 32, 128], ggml.ne = [1, 8, 4, 1]
+  } : (tensor<1x1x4x8xf32>) -> tensor<1x4x8x1xf32>
+  %weights = "ggml.get_rows"(%planes, %selected) {
+    ggml.contiguous = true, ggml.nb = [4, 4, 8, 32], ggml.ne = [1, 2, 4, 1]
+  } : (tensor<1x4x8x1xf32>, tensor<1x1x4x2xi32>) -> tensor<1x4x2x1xf32>
+  %rows = "ggml.reshape"(%weights) {
+    ggml.contiguous = true, ggml.nb = [4, 8, 32, 32], ggml.ne = [2, 4, 1, 1]
+  } : (tensor<1x4x2x1xf32>) -> tensor<1x1x4x2xf32>
+  %sum = "ggml.sum_rows"(%rows) {
+    ggml.contiguous = true, ggml.nb = [4, 4, 16, 16], ggml.ne = [1, 4, 1, 1]
+  } : (tensor<1x1x4x2xf32>) -> tensor<1x1x4x1xf32>
+  %floored = "ggml.clamp"(%sum) <{
+    minimum = 6.103515625e-05 : f32, maximum = 0x7F800000 : f32
+  }> {
+    ggml.contiguous = true, ggml.nb = [4, 4, 16, 16], ggml.ne = [1, 4, 1, 1]
+  } : (tensor<1x1x4x1xf32>) -> tensor<1x1x4x1xf32>
+  %normalized = "ggml.div"(%rows, %floored) {
+    ggml.contiguous = true, ggml.nb = [4, 8, 32, 32], ggml.ne = [2, 4, 1, 1]
+  } : (tensor<1x1x4x2xf32>, tensor<1x1x4x1xf32>) -> tensor<1x1x4x2xf32>
+  %routes = "ggml.reshape"(%normalized) {
+    ggml.contiguous = true, ggml.nb = [4, 4, 8, 32], ggml.ne = [1, 2, 4, 1]
+  } : (tensor<1x1x4x2xf32>) -> tensor<1x4x2x1xf32>
+  %scaled = "ggml.scale"(%routes) <{scale = 2.5 : f32, bias = 0.0 : f32}> {
+    ggml.contiguous = true, ggml.nb = [4, 4, 8, 32], ggml.ne = [1, 2, 4, 1]
+  } : (tensor<1x4x2x1xf32>) -> tensor<1x4x2x1xf32>
+  return %scaled, %selected : tensor<1x4x2x1xf32>, tensor<1x1x4x2xi32>
+}
+
+// Raw logits selected, then a softmax over the selection: the route's
+// delayed softmax.
+
+// DELAYED-LABEL: func.func @delayed(
+// DELAYED: hip.moe_route
+// DELAYED-SAME: delayed_softmax = true
+// DELAYED-SAME: gate = "none"
+// DELAYED-NOT: hip.miopen.softmax
+// DELAYED-NOT: ggml.
+
+//--- delayed.mlir
+func.func @delayed(%logits: tensor<1x1x4x8xf32>) -> tensor<1x1x4x2xf32> {
+  %sorted = "ggml.argsort"(%logits) <{order = #ggml.sort_order<descending>}> {
+    ggml.contiguous = true, ggml.nb = [4, 32, 128, 128], ggml.ne = [8, 4, 1, 1]
+  } : (tensor<1x1x4x8xf32>) -> tensor<1x1x4x8xi32>
+  %selected = "ggml.view"(%sorted) <{
+    byte_offset = 0 : i64, byte_strides = [4, 32, 128, 128]
+  }> {
+    ggml.contiguous = false, ggml.nb = [4, 32, 128, 128], ggml.ne = [2, 4, 1, 1]
+  } : (tensor<1x1x4x8xi32>) -> tensor<1x1x4x2xi32>
+  %planes = "ggml.reshape"(%logits) {
+    ggml.contiguous = true, ggml.nb = [4, 4, 32, 128], ggml.ne = [1, 8, 4, 1]
+  } : (tensor<1x1x4x8xf32>) -> tensor<1x4x8x1xf32>
+  %weights = "ggml.get_rows"(%planes, %selected) {
+    ggml.contiguous = true, ggml.nb = [4, 4, 8, 32], ggml.ne = [1, 2, 4, 1]
+  } : (tensor<1x4x8x1xf32>, tensor<1x1x4x2xi32>) -> tensor<1x4x2x1xf32>
+  %rows = "ggml.reshape"(%weights) {
+    ggml.contiguous = true, ggml.nb = [4, 8, 32, 32], ggml.ne = [2, 4, 1, 1]
+  } : (tensor<1x4x2x1xf32>) -> tensor<1x1x4x2xf32>
+  %probs = "ggml.soft_max"(%rows) <{
+    operandSegmentSizes = array<i32: 1, 0, 0>,
+    scale = 1.0 : f32, max_bias = 0.0 : f32
+  }> {
+    ggml.contiguous = true, ggml.nb = [4, 8, 32, 32], ggml.ne = [2, 4, 1, 1]
+  } : (tensor<1x1x4x2xf32>) -> tensor<1x1x4x2xf32>
+  return %probs : tensor<1x1x4x2xf32>
 }
 
 // A bound of infinity is no bound: only the finite one is applied. A scale
