@@ -567,6 +567,7 @@ struct QuantConvConverter final : public OpConversionPattern<hip::QuantConvOp> {
 // Before:
 //   %acc = hip.quant_matmul(%ctx) ins(%a, %b : tensor<4x64xui8>,
 //            tensor<64x16xi8>) outs(%e : tensor<4x16xi32>)
+// (a rank 3 or 4 operand has leading batch dimensions, folded into one)
 // After:
 //   %aw  = tosa.custom %a {operator_name = "unsigned_cast"} -> i32
 //   %as  = tosa.sub %aw, %c128 : tensor<4x64xi32>
@@ -590,30 +591,39 @@ struct QuantMatmulConverter final
     auto resultType = dyn_cast<RankedTensorType>(op.getResult(0).getType());
     if (!aType || !bType || !resultType || !aType.hasStaticShape() ||
         !bType.hasStaticShape() || !resultType.hasStaticShape() ||
-        aType.getRank() != 2 || bType.getRank() != 2 ||
-        resultType.getRank() != 2)
+        aType.getRank() < 2 || aType.getRank() > 4 ||
+        bType.getRank() != aType.getRank() ||
+        resultType.getRank() != aType.getRank())
       return rewriter.notifyMatchFailure(
-          op, "expected static rank-2 operands and result");
+          op, "expected static operands and result of one rank, 2 to 4");
     Type aElement = aType.getElementType();
     if (!(aElement.isUnsignedInteger(8) || aElement.isSignlessInteger(8)) ||
         !bType.getElementType().isSignlessInteger(8) ||
         !resultType.getElementType().isSignlessInteger(32))
       return rewriter.notifyMatchFailure(
           op, "expected an i8 or ui8 a, an i8 b, and an i32 result");
-    int64_t m = aType.getDimSize(0), k = aType.getDimSize(1);
-    int64_t n = bType.getDimSize(1);
-    if (bType.getDimSize(0) != k || resultType.getDimSize(0) != m ||
-        resultType.getDimSize(1) != n)
+    // Leading dimensions are batches, folded into one.
+    int64_t rank = aType.getRank();
+    int64_t batch = 1;
+    for (int64_t i : llvm::seq<int64_t>(rank - 2))
+      batch *= aType.getDimSize(i);
+    int64_t m = aType.getDimSize(rank - 2), k = aType.getDimSize(rank - 1);
+    int64_t n = bType.getDimSize(rank - 1);
+    if (bType.getShape().drop_back(2) != aType.getShape().drop_back(2) ||
+        resultType.getShape().drop_back(2) != aType.getShape().drop_back(2) ||
+        bType.getDimSize(rank - 2) != k ||
+        resultType.getDimSize(rank - 2) != m ||
+        resultType.getDimSize(rank - 1) != n)
       return rewriter.notifyMatchFailure(op, "shapes disagree");
 
     Location loc = op.getLoc();
     Value a = reshapeTo(rebiasToSignedByte(rewriter, loc, adaptor.getA()),
-                        {1, m, k}, rewriter);
-    Value b = reshapeTo(adaptor.getB(), {1, k, n}, rewriter);
+                        {batch, m, k}, rewriter);
+    Value b = reshapeTo(adaptor.getB(), {batch, k, n}, rewriter);
     Value zeroPoint = createZeroPoint(rewriter, loc, rewriter.getI8Type());
     Value product =
-        tosa::MatMulOp::create(rewriter, loc, resultType.clone({1, m, n}), a, b,
-                               zeroPoint, zeroPoint)
+        tosa::MatMulOp::create(rewriter, loc, resultType.clone({batch, m, n}),
+                               a, b, zeroPoint, zeroPoint)
             .getResult();
     rewriter.replaceOp(op, reshapeTo(product, resultType.getShape(), rewriter));
     return success();

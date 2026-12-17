@@ -701,12 +701,14 @@ planAsymmetricQLinearMatMul(QLinearMatMulOp op) {
 // both the product sum and the zero-point correction.
 static constexpr int64_t kMaxDequantizedMatMulDepth = 65535;
 
-// matmul(DQ(a), DQ(b)) or gemm(DQ(a), DQ(b), C) with static rank-2 shapes and
-// an f32 result, where DQ(a) is per-tensor with inline parameters on u8 or i8,
+// matmul(DQ(a), DQ(b)) or gemm(DQ(a), DQ(b), C) with static shapes and an f32
+// result, rank 2 or, for a matmul, rank 3 or 4 with equal batch dimensions,
+// where DQ(a) is per-tensor with inline parameters on u8 or i8,
 // and DQ(b) is i8 with a zero zero point and inline per-tensor or per-column
 // scales. A gemm has alpha = beta = 1, no transA, and a constant C. With an
-// input zero point that needs a correction, B must be inline. Anything else
-// keeps the float matmul.
+// input zero point that needs a correction, B must be inline and the matmul
+// rank 2, and a batched matmul has per-tensor B scales. Anything else keeps
+// the float matmul.
 std::optional<DequantizedMatMulPlan> planDequantizedMatMul(Operation *op) {
   Value a, b, c;
   bool transB = false;
@@ -729,10 +731,11 @@ std::optional<DequantizedMatMulPlan> planDequantizedMatMul(Operation *op) {
   auto resultType = dyn_cast<RankedTensorType>(op->getResult(0).getType());
   auto aDq = a.getDefiningOp<DequantizeLinearOp>();
   auto bDq = b.getDefiningOp<DequantizeLinearOp>();
-  if (!resultType || !resultType.hasStaticShape() ||
-      resultType.getRank() != 2 || !resultType.getElementType().isF32() ||
+  if (!resultType || !resultType.hasStaticShape() || resultType.getRank() < 2 ||
+      resultType.getRank() > 4 || !resultType.getElementType().isF32() ||
       !aDq || !bDq)
     return std::nullopt;
+  int64_t rank = resultType.getRank();
   for (DequantizeLinearOp dequantize : {aDq, bDq})
     if (dequantize.getPackedInt4() || dequantize.getBlockSize() != 0 ||
         dequantize->getNumResults() != 1)
@@ -740,14 +743,18 @@ std::optional<DequantizedMatMulPlan> planDequantizedMatMul(Operation *op) {
   auto aType = dyn_cast<RankedTensorType>(aDq.getInput().getType());
   auto bType = dyn_cast<RankedTensorType>(bDq.getInput().getType());
   if (!aType || !bType || !aType.hasStaticShape() || !bType.hasStaticShape() ||
-      aType.getRank() != 2 || bType.getRank() != 2 ||
+      aType.getRank() != rank || bType.getRank() != rank ||
       !isQuantizedByte(aType.getElementType()) ||
       !bType.getElementType().isSignlessInteger(8))
     return std::nullopt;
-  int64_t m = aType.getDimSize(0), k = aType.getDimSize(1);
-  int64_t n = transB ? bType.getDimSize(0) : bType.getDimSize(1);
-  if ((transB ? bType.getDimSize(1) : bType.getDimSize(0)) != k ||
-      resultType.getShape() != ArrayRef<int64_t>({m, n}) ||
+  // The leading dimensions are equal batches, with no broadcast.
+  int64_t m = aType.getDimSize(rank - 2), k = aType.getDimSize(rank - 1);
+  int64_t n = bType.getDimSize(transB ? rank - 2 : rank - 1);
+  SmallVector<int64_t> resultShape(aType.getShape().drop_back(2));
+  resultShape.append({m, n});
+  if (bType.getDimSize(transB ? rank - 1 : rank - 2) != k ||
+      bType.getShape().drop_back(2) != aType.getShape().drop_back(2) ||
+      resultType.getShape() != ArrayRef<int64_t>(resultShape) ||
       k > kMaxDequantizedMatMulDepth)
     return std::nullopt;
 
@@ -769,11 +776,13 @@ std::optional<DequantizedMatMulPlan> planDequantizedMatMul(Operation *op) {
         llvm::any_of(getIntValues(attr), [](int64_t v) { return v != 0; }))
       return std::nullopt;
   }
-  // B's columns are its axis 1, or axis 0 under transB.
+  // B's columns are its axis 1, or axis 0 under transB. A batched matmul has
+  // per-tensor scales only.
   SmallVector<float> bScales = llvm::to_vector(bScale.getValues<float>());
   int64_t axis = bDq.getAxis() < 0 ? bDq.getAxis() + 2 : bDq.getAxis();
   if (bScales.size() != 1 &&
-      (static_cast<int64_t>(bScales.size()) != n || axis != (transB ? 0 : 1)))
+      (rank != 2 || static_cast<int64_t>(bScales.size()) != n ||
+       axis != (transB ? 0 : 1)))
     return std::nullopt;
 
   DequantizedMatMulPlan plan;
@@ -790,7 +799,9 @@ std::optional<DequantizedMatMulPlan> planDequantizedMatMul(Operation *op) {
 
   int64_t zpShift = aZp - getSignedRebiasOffset(aType.getElementType());
   DenseElementsAttr bData = getInlineDense(plan.b);
-  if (zpShift != 0 && !bData)
+  // The correction is one value per column, which a batched matmul of
+  // activations does not have.
+  if (zpShift != 0 && (!bData || rank != 2))
     return std::nullopt;
   plan.transB = transB;
   if (transB && bData) {
