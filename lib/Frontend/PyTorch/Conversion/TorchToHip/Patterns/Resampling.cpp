@@ -12,6 +12,7 @@
 #include "mlir/Transforms/DialectConversion.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 
+#include <array>
 #include <cmath>
 #include <optional>
 #include <type_traits>
@@ -124,46 +125,53 @@ ArrayAttr resizeScales(RankedTensorType source, RankedTensorType result,
   return builder.getF64ArrayAttr(values);
 }
 
-// `outputSize` is null when the extent comes from `scale`.
-LogicalResult lowerLinear1d(Operation *op, Value input, Value outputSize,
-                            std::optional<double> scale,
-                            RankedTensorType result, bool align,
-                            ConversionPatternRewriter &rewriter) {
+// Shared tail of the linear and cubic resize lowerings. `scales` has one entry
+// per trailing spatial axis. `sizes` holds the constant output extents when the
+// op carries a size; otherwise every scale must be set and the result extents
+// must equal floor(in * scale).
+LogicalResult lowerResize(Operation *op, Value input, RankedTensorType result,
+                          int64_t mode, bool align,
+                          std::optional<ArrayRef<int64_t>> sizes,
+                          ArrayRef<std::optional<double>> scales,
+                          ConversionPatternRewriter &rewriter) {
   auto source = dyn_cast<RankedTensorType>(input.getType());
-  bool validExtent = false;
-  if (isResizeTensor(source, 3) && isResizeTensor(result, 3)) {
-    if (outputSize) {
-      SmallVector<int64_t> size;
-      validExtent =
-          matchPattern(outputSize, Torch::m_TorchListOfConstantInts(size)) &&
-          size == result.getShape().drop_front(2);
-    } else {
-      validExtent =
+  int64_t spatial = scales.size();
+  if (!isResizeTensor(source, spatial + 2) ||
+      !isResizeTensor(result, spatial + 2))
+    return rewriter.notifyMatchFailure(op, "requires static resize tensors");
+  bool validExtent = true;
+  if (sizes) {
+    validExtent = *sizes == result.getShape().drop_front(2);
+  } else {
+    for (auto [offset, scale] : llvm::enumerate(scales)) {
+      int64_t axis = 2 + offset;
+      validExtent &=
           scale &&
-          static_cast<double>(result.getDimSize(2)) ==
-              std::floor(static_cast<double>(source.getDimSize(2)) * *scale);
+          static_cast<double>(result.getDimSize(axis)) ==
+              std::floor(static_cast<double>(source.getDimSize(axis)) * *scale);
     }
   }
-  if (!validExtent ||
-      source.getShape().take_front(2) != result.getShape().take_front(2) ||
+  if (!validExtent)
+    return rewriter.notifyMatchFailure(
+        op, "requires a size or scale-derived output extent");
+  if (source.getShape().take_front(2) != result.getShape().take_front(2) ||
       source.getElementType() != result.getElementType() ||
       !isa<Float16Type, BFloat16Type, Float32Type, Float64Type>(
           source.getElementType()))
     return rewriter.notifyMatchFailure(
-        op, "requires matching static NCW float tensors and a size or "
-            "scale-derived extent");
+        op, "requires unchanged leading dims and a matching float type");
   auto function = op->getParentOfType<func::FuncOp>();
   if (!function || function.getNumArguments() == 0 ||
       !isa<hip::ContextType>(function.getArgument(0).getType()))
-    return failure();
+    return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
   Location loc = op->getLoc();
   auto init = tensor::EmptyOp::create(rewriter, loc, result.getShape(),
                                       result.getElementType());
   auto resize = hip::ResizeOp::create(
       rewriter, loc, TypeRange{result}, function.getArgument(0), input,
-      ValueRange{}, init, rewriter.getI64IntegerAttr(1),
+      ValueRange{}, init, rewriter.getI64IntegerAttr(mode),
       rewriter.getI64IntegerAttr(align ? 2 : 0), rewriter.getI64IntegerAttr(0),
-      resizeScales(source, result, {scale}, align, rewriter));
+      resizeScales(source, result, scales, align, rewriter));
   rewriter.replaceOp(op, resize.getResultTensors());
   return success();
 }
@@ -188,10 +196,13 @@ class LinearInterpolationLowering
       return rewriter.notifyMatchFailure(
           op, "requires size-based 1-D linear interpolation");
 
-    return lowerLinear1d(
-        op, adaptor.getInput().front(), op.getSize(), std::nullopt,
-        getTypeConverter()->convertType<RankedTensorType>(op.getResult()),
-        align, rewriter);
+    SmallVector<int64_t> sizes;
+    if (!matchPattern(op.getSize(), Torch::m_TorchListOfConstantInts(sizes)))
+      return rewriter.notifyMatchFailure(op, "requires a constant size");
+    return lowerResize(
+        op, adaptor.getInput().front(),
+        getTypeConverter()->convertType<RankedTensorType>(op.getResult()), 1,
+        align, ArrayRef<int64_t>(sizes), {std::nullopt}, rewriter);
   }
 };
 
@@ -239,8 +250,15 @@ class Linear1dOperatorLowering : public OpConversionPattern<Torch::OperatorOp> {
       return failure();
     auto result =
         getTypeConverter()->convertType<RankedTensorType>(op->getResult(0));
-    return lowerLinear1d(op, input.front(), size, scale, result, align,
-                         rewriter);
+    std::optional<ArrayRef<int64_t>> sizeRef;
+    SmallVector<int64_t> sizes;
+    if (size) {
+      if (!matchPattern(size, Torch::m_TorchListOfConstantInts(sizes)))
+        return rewriter.notifyMatchFailure(op, "requires a constant size");
+      sizeRef = ArrayRef<int64_t>(sizes);
+    }
+    return lowerResize(op, input.front(), result, 1, align, sizeRef, {scale},
+                       rewriter);
   }
 };
 
@@ -259,10 +277,11 @@ class BicubicOperatorLowering : public OpConversionPattern<Torch::OperatorOp> {
       return rewriter.notifyMatchFailure(op,
                                          "requires a constant align_corners");
     Value size = op->getOperand(1);
-    bool hasSize = !isa<Torch::NoneType>(size.getType());
-    std::optional<double> scaleH, scaleW;
+    // One entry per spatial axis (H, W).
+    std::array<std::optional<double>, 2> scales;
     if (vec) {
       Value factorsOperand = op->getOperand(3);
+      bool hasSize = !isa<Torch::NoneType>(size.getType());
       bool hasFactors = !isa<Torch::NoneType>(factorsOperand.getType());
       if (hasSize == hasFactors)
         return rewriter.notifyMatchFailure(
@@ -271,76 +290,40 @@ class BicubicOperatorLowering : public OpConversionPattern<Torch::OperatorOp> {
         SmallVector<double> factors;
         if (!matchPattern(factorsOperand,
                           Torch::m_TorchListOfConstantFloats(factors)) ||
-            factors.size() != 2)
+            factors.size() != scales.size())
           return rewriter.notifyMatchFailure(
               op, "requires two constant scale factors");
-        scaleH = factors[0];
-        scaleW = factors[1];
+        for (auto [i, scale] : llvm::enumerate(scales))
+          scale = factors[i];
         size = Value();
       }
     } else {
-      for (auto [index, scale] :
-           {std::pair<unsigned, std::optional<double> *>{3, &scaleH},
-            std::pair<unsigned, std::optional<double> *>{4, &scaleW}}) {
-        Value operand = op->getOperand(index);
+      for (auto [i, scale] : llvm::enumerate(scales)) {
+        Value operand = op->getOperand(3 + i);
         if (isa<Torch::NoneType>(operand.getType()))
           continue;
         double value;
         if (!matchPattern(operand, Torch::m_TorchConstantFloat(&value)))
           return rewriter.notifyMatchFailure(op, "requires constant scales");
-        *scale = value;
+        scale = value;
       }
-      if (!hasSize)
+      if (isa<Torch::NoneType>(size.getType()))
         size = Value();
+    }
+    std::optional<ArrayRef<int64_t>> sizeRef;
+    SmallVector<int64_t> sizes;
+    if (size) {
+      if (!matchPattern(size, Torch::m_TorchListOfConstantInts(sizes)))
+        return rewriter.notifyMatchFailure(op, "requires a constant size");
+      sizeRef = ArrayRef<int64_t>(sizes);
     }
     ValueRange input = adaptor.getODSOperands(0).front();
     if (input.size() != 1)
       return failure();
-    auto source = dyn_cast<RankedTensorType>(input.front().getType());
     auto result =
         getTypeConverter()->convertType<RankedTensorType>(op->getResult(0));
-    bool validExtent = false;
-    if (isResizeTensor(source, 4) && isResizeTensor(result, 4)) {
-      if (size) {
-        SmallVector<int64_t> sizes;
-        validExtent =
-            matchPattern(size, Torch::m_TorchListOfConstantInts(sizes)) &&
-            sizes == result.getShape().drop_front(2);
-      } else {
-        validExtent = scaleH && scaleW;
-        for (auto [axis, scale] :
-             {std::pair<int64_t, std::optional<double>>{2, scaleH},
-              std::pair<int64_t, std::optional<double>>{3, scaleW}})
-          validExtent =
-              validExtent &&
-              static_cast<double>(result.getDimSize(axis)) ==
-                  std::floor(static_cast<double>(source.getDimSize(axis)) *
-                             *scale);
-      }
-    }
-    if (!validExtent ||
-        source.getShape().take_front(2) != result.getShape().take_front(2) ||
-        source.getElementType() != result.getElementType() ||
-        !isa<Float16Type, BFloat16Type, Float32Type, Float64Type>(
-            source.getElementType()))
-      return rewriter.notifyMatchFailure(
-          op, "requires matching static NCHW float tensors and a size or "
-              "scale-derived extent");
-    auto function = op->getParentOfType<func::FuncOp>();
-    if (!function || function.getNumArguments() == 0 ||
-        !isa<hip::ContextType>(function.getArgument(0).getType()))
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
-    Location loc = op->getLoc();
-    auto init = tensor::EmptyOp::create(rewriter, loc, result.getShape(),
-                                        result.getElementType());
-    auto resize = hip::ResizeOp::create(
-        rewriter, loc, TypeRange{result}, function.getArgument(0),
-        input.front(), ValueRange{}, init, rewriter.getI64IntegerAttr(2),
-        rewriter.getI64IntegerAttr(align ? 2 : 0),
-        rewriter.getI64IntegerAttr(0),
-        resizeScales(source, result, {scaleH, scaleW}, align, rewriter));
-    rewriter.replaceOp(op, resize.getResultTensors());
-    return success();
+    return lowerResize(op, input.front(), result, 2, align, sizeRef, scales,
+                       rewriter);
   }
 };
 
