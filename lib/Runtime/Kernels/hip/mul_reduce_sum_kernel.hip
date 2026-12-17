@@ -19,16 +19,16 @@
 // buffers joined along the last axis; they are read in place, so the concat
 // that would join them is not run either.
 //
-// The host collapses the shapes to [outer groups (<= 4), R, I]: R is the
-// product of the reduced dims and I of the dims after them. Each outer group
-// is either matched or broadcast in `weights`, so its weights stride is the
-// group's own or 0.
-//  - I == 1: a thread sums a row of R products, with 16-byte loads when the
-//    row, the pointers and every buffer width allow it;
+// The host collapses the shapes to [outer groups (<= 4), R, inner groups
+// (<= 3)]: R is the product of the reduced dims. Each group is either matched
+// or broadcast in `weights`, so its weights stride is the group's own or 0.
+//  - I == 1 (no inner dims): a thread sums a row of R products, with 16-byte
+//    loads when the row, the pointers and every buffer width allow it;
 //  - I > 1: consecutive threads own consecutive inner positions and step over
 //    the reduced axis, so each of the R reads is coalesced.
 // The product is rounded to the element type, as the separate Mul would write
-// it, and summed in f32 in index order.
+// it, and summed in f32 in index order. With a count output, the number of
+// products with a non-zero magnitude is written as well, in the same pass.
 
 #include "debug_log.h"
 #include "hip_custom_kernels.h"
@@ -42,6 +42,7 @@ namespace {
 
 constexpr int kMrsMaxInputs = 16;
 constexpr int kMrsMaxOuter = 4;
+constexpr int kMrsMaxInner = 3;
 constexpr int kMrsBlock = 256;
 
 template <typename IdxT> struct MrsParams {
@@ -55,9 +56,11 @@ template <typename IdxT> struct MrsParams {
   IdxT outerSize[kMrsMaxOuter];
   IdxT outerWStride[kMrsMaxOuter];
   IdxT reduce;      // R
-  IdxT inner;       // I
+  IdxT inner;       // I, the product of the inner groups
   IdxT wReduceStep; // weights stride of the reduced axis
-  IdxT wInnerStep;  // weights stride of the inner position (0 or 1)
+  int numInner;
+  IdxT innerSize[kMrsMaxInner];
+  IdxT innerWStride[kMrsMaxInner];
 };
 
 __device__ __forceinline__ float mrsLoad(float v) { return v; }
@@ -91,17 +94,23 @@ template <typename T, int V> union MrsVec {
   T e[V];
 };
 
+// A product's contribution to the count: its magnitude is above zero, so a
+// zero or a NaN is not counted.
+__device__ __forceinline__ float mrsCounts(float p) {
+  return fabsf(p) > 0.0f ? 1.0f : 0.0f;
+}
+
 // I == 1: one thread per output, a row of R products.
-template <typename T, typename IdxT, bool kVector>
+template <typename T, typename IdxT, bool kVector, bool kCount>
 __global__ void __launch_bounds__(kMrsBlock)
-    mul_reduce_rows_kernel(T *__restrict__ out, const T *__restrict__ w,
-                           MrsParams<IdxT> p) {
+    mul_reduce_rows_kernel(T *__restrict__ out, T *__restrict__ count,
+                           const T *__restrict__ w, MrsParams<IdxT> p) {
   constexpr int V = 16 / sizeof(T);
   const IdxT stride = static_cast<IdxT>(gridDim.x) * kMrsBlock;
   for (IdxT o = static_cast<IdxT>(blockIdx.x) * kMrsBlock + threadIdx.x;
        o < p.numOut; o += stride) {
     const T *wrow = w + mrsWeightsOffset(p, o);
-    float acc = 0.0f;
+    float acc = 0.0f, nonZero = 0.0f;
     for (int j = 0; j < p.numInputs; ++j) {
       const IdxT begin = p.begins[j];
       const IdxT width = p.begins[j + 1] - begin;
@@ -113,35 +122,58 @@ __global__ void __launch_bounds__(kMrsBlock)
           xv.raw = *reinterpret_cast<const uint4 *>(xrow + c);
           wv.raw = *reinterpret_cast<const uint4 *>(wj + c);
 #pragma unroll
-          for (int i = 0; i < V; ++i)
-            acc += mrsLoad(T(mrsProduct(xv.e[i], wv.e[i])));
+          for (int i = 0; i < V; ++i) {
+            const float prod = mrsLoad(T(mrsProduct(xv.e[i], wv.e[i])));
+            acc += prod;
+            if (kCount)
+              nonZero += mrsCounts(prod);
+          }
         }
       } else {
-        for (IdxT c = 0; c < width; ++c)
-          acc += mrsLoad(T(mrsProduct(xrow[c], wj[c])));
+        for (IdxT c = 0; c < width; ++c) {
+          const float prod = mrsLoad(T(mrsProduct(xrow[c], wj[c])));
+          acc += prod;
+          if (kCount)
+            nonZero += mrsCounts(prod);
+        }
       }
     }
     mrsStore(out + o, acc);
+    if (kCount)
+      mrsStore(count + o, nonZero);
   }
 }
 
 // I > 1: consecutive threads own consecutive inner positions.
-template <typename T, typename IdxT>
+template <typename T, typename IdxT, bool kCount>
 __global__ void __launch_bounds__(kMrsBlock)
-    mul_reduce_strided_kernel(T *__restrict__ out, const T *__restrict__ w,
-                              MrsParams<IdxT> p) {
+    mul_reduce_strided_kernel(T *__restrict__ out, T *__restrict__ count,
+                              const T *__restrict__ w, MrsParams<IdxT> p) {
   const T *x = static_cast<const T *>(p.xs[0]);
   const IdxT stride = static_cast<IdxT>(gridDim.x) * kMrsBlock;
   for (IdxT o = static_cast<IdxT>(blockIdx.x) * kMrsBlock + threadIdx.x;
        o < p.numOut; o += stride) {
     const IdxT outer = o / p.inner;
-    const IdxT i = o - outer * p.inner;
-    const T *xp = x + outer * p.reduce * p.inner + i;
-    const T *wp = w + mrsWeightsOffset(p, outer) + i * p.wInnerStep;
-    float acc = 0.0f;
-    for (IdxT r = 0; r < p.reduce; ++r)
-      acc += mrsLoad(T(mrsProduct(xp[r * p.inner], wp[r * p.wReduceStep])));
+    IdxT i = o - outer * p.inner;
+    const IdxT xi = outer * p.reduce * p.inner + i;
+    IdxT wi = mrsWeightsOffset(p, outer);
+    for (int k = p.numInner - 1; k >= 0; --k) {
+      const IdxT c = i % p.innerSize[k];
+      i /= p.innerSize[k];
+      wi += c * p.innerWStride[k];
+    }
+    const T *xp = x + xi;
+    const T *wp = w + wi;
+    float acc = 0.0f, nonZero = 0.0f;
+    for (IdxT r = 0; r < p.reduce; ++r) {
+      const float prod = mrsLoad(T(mrsProduct(xp[r * p.inner], wp[r * p.wReduceStep])));
+      acc += prod;
+      if (kCount)
+        nonZero += mrsCounts(prod);
+    }
     mrsStore(out + o, acc);
+    if (kCount)
+      mrsStore(count + o, nonZero);
   }
 }
 
@@ -149,41 +181,61 @@ bool aligned16(const void *p) {
   return (reinterpret_cast<uintptr_t>(p) & 15) == 0;
 }
 
+template <typename T, typename IdxT, bool kCount>
+int launchKernels(hipStream_t stream, T *out, T *count, const T *w,
+                  MrsParams<IdxT> &p, bool vector, dim3 grid, dim3 block) {
+  if (p.inner > 1)
+    hipLaunchKernelGGL((mul_reduce_strided_kernel<T, IdxT, kCount>), grid,
+                       block, 0, stream, out, count, w, p);
+  else if (vector)
+    hipLaunchKernelGGL((mul_reduce_rows_kernel<T, IdxT, true, kCount>), grid,
+                       block, 0, stream, out, count, w, p);
+  else
+    hipLaunchKernelGGL((mul_reduce_rows_kernel<T, IdxT, false, kCount>), grid,
+                       block, 0, stream, out, count, w, p);
+  return 0;
+}
+
 template <typename T, typename IdxT>
-int launchMulReduceSum(hipStream_t stream, void *output, const void *weights,
-                       MrsParams<IdxT> &p, bool vector) {
+int launchMulReduceSum(hipStream_t stream, void *output, void *countOutput,
+                       const void *weights, MrsParams<IdxT> &p, bool vector) {
   int64_t blocks = (static_cast<int64_t>(p.numOut) + kMrsBlock - 1) / kMrsBlock;
   constexpr int64_t kMaxBlocks = int64_t{1} << 20;
   if (blocks > kMaxBlocks)
     blocks = kMaxBlocks;
   dim3 grid(static_cast<unsigned>(blocks)), block(kMrsBlock);
   T *out = static_cast<T *>(output);
+  T *count = static_cast<T *>(countOutput);
   const T *w = static_cast<const T *>(weights);
   (void)hipGetLastError();
-  if (p.inner > 1)
-    hipLaunchKernelGGL((mul_reduce_strided_kernel<T, IdxT>), grid, block, 0,
-                       stream, out, w, p);
-  else if (vector)
-    hipLaunchKernelGGL((mul_reduce_rows_kernel<T, IdxT, true>), grid, block, 0,
-                       stream, out, w, p);
+  if (count)
+    launchKernels<T, IdxT, true>(stream, out, count, w, p, vector, grid, block);
   else
-    hipLaunchKernelGGL((mul_reduce_rows_kernel<T, IdxT, false>), grid, block, 0,
-                       stream, out, w, p);
+    launchKernels<T, IdxT, false>(stream, out, count, w, p, vector, grid,
+                                  block);
   return hipGetLastError() == hipSuccess ? 0 : -3;
 }
 
+// The shape of one launch after the host has collapsed the axes.
+struct MrsShape {
+  int numOuter = 0;
+  int64_t outerSize[kMrsMaxOuter], outerWStride[kMrsMaxOuter];
+  int numInner = 0;
+  int64_t innerSize[kMrsMaxInner], innerWStride[kMrsMaxInner];
+  int64_t reduce = 1, inner = 1, wReduceStep = 1, numOut = 0, wElements = 1;
+};
+
 template <typename T>
-int dispatch(hipStream_t stream, void *output, const void *weights,
-             int numInputs, const void *const *xPtrs, const int64_t *widths,
-             int numOuter, const int64_t *outerSize, const int64_t *outerWStride,
-             int64_t reduce, int64_t inner, int64_t wReduceStep,
-             int64_t wInnerStep, int64_t numOut, int64_t wElements) {
+int dispatch(hipStream_t stream, void *output, void *countOutput,
+             const void *weights, int numInputs, const void *const *xPtrs,
+             const int64_t *widths, const MrsShape &sh) {
   // 32-bit indices when every x and weights offset, and the grid-stride step
   // past the last output, fit.
-  const bool narrow = numOut * reduce <= INT32_MAX && wElements <= INT32_MAX &&
-                      numOut + (int64_t{1} << 20) * kMrsBlock <= UINT32_MAX;
+  const bool narrow = sh.numOut * sh.reduce <= INT32_MAX &&
+                      sh.wElements <= INT32_MAX &&
+                      sh.numOut + (int64_t{1} << 20) * kMrsBlock <= UINT32_MAX;
   constexpr int V = 16 / sizeof(T);
-  bool vector = inner == 1 && reduce % V == 0 && aligned16(weights);
+  bool vector = sh.inner == 1 && sh.reduce % V == 0 && aligned16(weights);
   for (int j = 0; j < numInputs; ++j)
     vector = vector && widths[j] % V == 0 && aligned16(xPtrs[j]);
 
@@ -196,32 +248,65 @@ int dispatch(hipStream_t stream, void *output, const void *weights,
     }
     p.begins[numInputs] = begin;
     p.numInputs = numInputs;
-    p.numOut = numOut;
-    p.numOuter = numOuter;
-    for (int k = 0; k < numOuter; ++k) {
-      p.outerSize[k] = outerSize[k];
-      p.outerWStride[k] = outerWStride[k];
+    p.numOut = sh.numOut;
+    p.numOuter = sh.numOuter;
+    for (int k = 0; k < sh.numOuter; ++k) {
+      p.outerSize[k] = sh.outerSize[k];
+      p.outerWStride[k] = sh.outerWStride[k];
     }
-    p.reduce = reduce;
-    p.inner = inner;
-    p.wReduceStep = wReduceStep;
-    p.wInnerStep = wInnerStep;
+    p.reduce = sh.reduce;
+    p.inner = sh.inner;
+    p.wReduceStep = sh.wReduceStep;
+    p.numInner = sh.numInner;
+    for (int k = 0; k < sh.numInner; ++k) {
+      p.innerSize[k] = sh.innerSize[k];
+      p.innerWStride[k] = sh.innerWStride[k];
+    }
   };
   if (narrow) {
     MrsParams<uint32_t> p{};
     fill(p);
-    return launchMulReduceSum<T, uint32_t>(stream, output, weights, p, vector);
+    return launchMulReduceSum<T, uint32_t>(stream, output, countOutput,
+                                           weights, p, vector);
   }
   MrsParams<int64_t> p{};
   fill(p);
-  return launchMulReduceSum<T, int64_t>(stream, output, weights, p, vector);
+  return launchMulReduceSum<T, int64_t>(stream, output, countOutput, weights,
+                                        p, vector);
+}
+
+// Groups the axes in [from, to) that carry extent: neighbours the weights
+// treat alike (matched or broadcast) merge, and a size-1 axis is dropped. The
+// weights stride of a matched group is that of its last axis, of a broadcast
+// group 0. Returns the number of groups, or -1 past `capacity`.
+int groupAxes(const int64_t *x_shape, const int64_t *w_shape,
+              const int64_t *wStride, int from, int to, int64_t *size,
+              int64_t *stride, int capacity) {
+  int n = 0;
+  bool kind[kMrsMaxOuter + kMrsMaxInner];
+  for (int d = from; d < to; ++d) {
+    if (x_shape[d] == 1)
+      continue;
+    const bool same = w_shape[d] == x_shape[d];
+    if (n > 0 && kind[n - 1] == same) {
+      size[n - 1] *= x_shape[d];
+      stride[n - 1] = same ? wStride[d] : 0;
+      continue;
+    }
+    if (n == capacity)
+      return -1;
+    size[n] = x_shape[d];
+    stride[n] = same ? wStride[d] : 0;
+    kind[n++] = same;
+  }
+  return n;
 }
 
 } // namespace
 
 extern "C" int hip_mul_reduce_sum(void *stream, void *output,
-                                  const void *weights, int num_inputs,
-                                  const void *const *x_ptrs,
+                                  void *count_output, const void *weights,
+                                  int num_inputs, const void *const *x_ptrs,
                                   const int64_t *x_widths, int rank,
                                   const int64_t *x_shape,
                                   const int64_t *w_shape, int first_axis,
@@ -239,83 +324,57 @@ extern "C" int hip_mul_reduce_sum(void *stream, void *output,
   if (num_inputs > 1 && !(num_axes == 1 && a == rank - 1))
     return -2;
 
-  int64_t reduce = 1, inner = 1, numOutOuter = 1, wElements = 1;
+  MrsShape sh;
+  int64_t wStride[kMaxRank];
+  wStride[rank - 1] = 1;
   for (int d = 0; d < rank; ++d) {
     if (x_shape[d] < 0 || w_shape[d] < 0)
       return -1;
     if (w_shape[d] != x_shape[d] && w_shape[d] != 1)
       return -1;
-    wElements *= w_shape[d];
+    sh.wElements *= w_shape[d];
     if (d >= a && d < b)
-      reduce *= x_shape[d];
+      sh.reduce *= x_shape[d];
     else if (d >= b)
-      inner *= x_shape[d];
-  }
-  // The weights match x over the reduced axes and, over the axes after them,
-  // either throughout or not at all.
-  bool innerMatched = true, innerBroadcast = true;
-  for (int d = 0; d < rank; ++d) {
-    if (x_shape[d] == 1)
-      continue;
-    const bool same = w_shape[d] == x_shape[d];
-    if (d >= a && d < b && !same)
+      sh.inner *= x_shape[d];
+    // The weights match x over the reduced axes.
+    if (d >= a && d < b && w_shape[d] != x_shape[d] && x_shape[d] != 1)
       return -2;
-    if (d >= b) {
-      innerMatched &= same;
-      innerBroadcast &= !same;
-    }
   }
-  if (!innerMatched && !innerBroadcast)
-    return -2;
-  const int64_t wReduceStep = innerMatched ? inner : 1;
-  const int64_t wInnerStep = innerMatched ? 1 : 0;
-
-  // Outer axes, size-1 axes dropped and neighbours of one kind merged.
-  int numOuter = 0;
-  int64_t outerSize[kMrsMaxOuter], outerWStride[kMrsMaxOuter];
-  bool outerMatched[kMrsMaxOuter];
-  int64_t wStride[kMaxRank];
-  wStride[rank - 1] = 1;
   for (int d = rank - 2; d >= 0; --d)
     wStride[d] = wStride[d + 1] * w_shape[d + 1];
-  for (int d = 0; d < a; ++d) {
-    if (x_shape[d] == 1)
-      continue;
-    const bool same = w_shape[d] == x_shape[d];
-    if (numOuter > 0 && outerMatched[numOuter - 1] == same) {
-      outerSize[numOuter - 1] *= x_shape[d];
-      outerWStride[numOuter - 1] = same ? wStride[d] : 0;
-      continue;
-    }
-    if (numOuter == kMrsMaxOuter)
-      return -2;
-    outerSize[numOuter] = x_shape[d];
-    outerWStride[numOuter] = same ? wStride[d] : 0;
-    outerMatched[numOuter++] = same;
-  }
-  for (int k = 0; k < numOuter; ++k)
-    numOutOuter *= outerSize[k];
-  const int64_t numOut = numOutOuter * inner;
-  if (numOut == 0 || reduce == 0)
+  // The weights step of the reduced axis: their extent after the run.
+  for (int d = b; d < rank; ++d)
+    sh.wReduceStep *= w_shape[d];
+
+  sh.numOuter = groupAxes(x_shape, w_shape, wStride, 0, a, sh.outerSize,
+                          sh.outerWStride, kMrsMaxOuter);
+  sh.numInner = groupAxes(x_shape, w_shape, wStride, b, rank, sh.innerSize,
+                          sh.innerWStride, kMrsMaxInner);
+  if (sh.numOuter < 0 || sh.numInner < 0)
+    return -2;
+  int64_t outerCount = 1;
+  for (int k = 0; k < sh.numOuter; ++k)
+    outerCount *= sh.outerSize[k];
+  sh.numOut = outerCount * sh.inner;
+  if (sh.numOut == 0 || sh.reduce == 0)
     return 0;
 
   // The joined row is R wide; each buffer must account for its share.
   int64_t widthSum = 0;
   for (int j = 0; j < num_inputs; ++j)
     widthSum += x_widths[j];
-  if (num_inputs > 1 && widthSum != reduce)
+  if (num_inputs > 1 && widthSum != sh.reduce)
     return -1;
-  int64_t single = reduce;
+  int64_t single = sh.reduce;
   const int64_t *widths = x_widths;
   if (num_inputs == 1)
     widths = &single;
 
   hipStream_t hs = static_cast<hipStream_t>(stream);
   if (hip_dtype == HIP_DTYPE_FLOAT32)
-    return dispatch<float>(hs, output, weights, num_inputs, x_ptrs, widths,
-                           numOuter, outerSize, outerWStride, reduce, inner,
-                           wReduceStep, wInnerStep, numOut, wElements);
-  return dispatch<__half>(hs, output, weights, num_inputs, x_ptrs, widths,
-                          numOuter, outerSize, outerWStride, reduce, inner,
-                          wReduceStep, wInnerStep, numOut, wElements);
+    return dispatch<float>(hs, output, count_output, weights, num_inputs,
+                           x_ptrs, widths, sh);
+  return dispatch<__half>(hs, output, count_output, weights, num_inputs, x_ptrs,
+                          widths, sh);
 }

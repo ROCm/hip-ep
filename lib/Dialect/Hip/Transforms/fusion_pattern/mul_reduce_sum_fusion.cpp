@@ -52,40 +52,27 @@ namespace hip {
 namespace fusion_transform {
 namespace {
 
-// The kernel takes this many inputs and outer groups (hip_mul_reduce_sum).
+// The kernel takes this many inputs, outer groups and inner groups
+// (hip_mul_reduce_sum).
 constexpr int64_t kMaxInputs = 16;
 constexpr int64_t kMaxOuterGroups = 4;
+constexpr int64_t kMaxInnerGroups = 3;
 
-/// True when the runtime kernel handles weights `w` against a product of shape
-/// `x` reduced over `count` axes from `first`: `w` is 1 or `x` per axis, equal
-/// to `x` on the reduced axes, and over the axes after them equal throughout
-/// or 1 throughout; the axes before them merge into at most kMaxOuterGroups
-/// runs the weights treat alike. Mirrors the checks of hip_mul_reduce_sum.
-bool layoutSupported(llvm::ArrayRef<int64_t> x, llvm::ArrayRef<int64_t> w,
-                     int64_t first, int64_t count) {
-  const int64_t rank = x.size();
-  bool innerMatched = true, innerBroadcast = true;
+/// The number of groups the axes in [from, to) form: size-1 axes drop out and
+/// neighbours the weights treat alike (matched or 1) merge.
+int64_t countGroups(llvm::ArrayRef<int64_t> x, llvm::ArrayRef<int64_t> w,
+                    int64_t from, int64_t to) {
   int64_t groups = 0;
   std::optional<bool> lastKind;
-  for (int64_t d : llvm::seq<int64_t>(rank)) {
-    if (w[d] != x[d] && w[d] != 1)
-      return false;
+  for (int64_t d : llvm::seq<int64_t>(from, to)) {
     if (x[d] == 1)
       continue;
     const bool same = w[d] == x[d];
-    if (d < first) {
-      if (lastKind != same)
-        ++groups;
-      lastKind = same;
-    } else if (d < first + count) {
-      if (!same)
-        return false;
-    } else {
-      innerMatched &= same;
-      innerBroadcast &= !same;
-    }
+    if (lastKind != same)
+      ++groups;
+    lastKind = same;
   }
-  return (innerMatched || innerBroadcast) && groups <= kMaxOuterGroups;
+  return groups;
 }
 
 /// A value of `type` equal in memory to `value`: the source when `value` is
@@ -188,8 +175,8 @@ struct MulReduceSumFusion
         !weightsType.hasStaticShape())
       return rewriter.notifyMatchFailure(
           mul, "operands are not a product-shaped x and same-rank weights");
-    if (!layoutSupported(productType.getShape(), weightsType.getShape(),
-                         axes.front(), axes.size()))
+    if (!isMulReduceSumLayout(productType.getShape(), weightsType.getShape(),
+                              axes.front(), axes.size()))
       return rewriter.notifyMatchFailure(mul, "layout not handled by kernel");
 
     // x as the join of row buffers, when nothing else reads the join. The
@@ -249,6 +236,22 @@ struct MulReduceSumFusion
 };
 
 } // namespace
+
+bool isMulReduceSumLayout(llvm::ArrayRef<int64_t> x, llvm::ArrayRef<int64_t> w,
+                          int64_t first, int64_t count) {
+  const int64_t rank = x.size();
+  if (static_cast<int64_t>(w.size()) != rank)
+    return false;
+  for (int64_t d : llvm::seq<int64_t>(rank)) {
+    if (w[d] != x[d] && w[d] != 1)
+      return false;
+    // The weights match the product over the reduced axes.
+    if (d >= first && d < first + count && w[d] != x[d])
+      return false;
+  }
+  return countGroups(x, w, 0, first) <= kMaxOuterGroups &&
+         countGroups(x, w, first + count, rank) <= kMaxInnerGroups;
+}
 
 void populateMulReduceSumFusionPattern(mlir::RewritePatternSet &patterns,
                                        mlir::PatternBenefit benefit) {

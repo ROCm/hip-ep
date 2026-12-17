@@ -2046,7 +2046,7 @@ HIP_KERNEL_API int hip_reduce_sum(
     int hip_dtype);
 
 /* =========================================================================
- * Mul + ReduceSum (hip.mul_reduce_sum)
+ * Mul + ReduceSum (hip.mul_reduce_sum, hip.mul_reduce_sum_count)
  * =========================================================================
  *
  * output = reduce_sum(x * weights) over `num_axes` consecutive axes starting at
@@ -2055,16 +2055,19 @@ HIP_KERNEL_API int hip_reduce_sum(
  * [outer, x_widths[i]] and the joined row is their rows side by side. Joined
  * inputs need the last axis as the only reduced axis. x_shape is the shape of
  * the joined x; w_shape has the same rank, each dim 1 or x's. Over the reduced
- * axes the weights match x; over the axes after them they match x throughout
- * or are 1 throughout. At most 4 outer groups remain after merging
- * neighbouring axes the weights treat alike, and at most 16 inputs.
+ * axes the weights match x. The axes before and after the reduced ones merge
+ * into at most 4 and 3 groups of neighbours the weights treat alike (matched
+ * or 1), and at most 16 inputs are joined.
  * The product is rounded to the element type and summed in f32 in index order.
+ * `count_output`, when not null, receives in the same pass the number of
+ * products whose magnitude is above zero (a zero or a NaN is not counted).
  * Supported types: HIP_DTYPE_FLOAT16 and HIP_DTYPE_FLOAT32.
  * Returns: 0 on success, -1 on bad arguments, -2 on a layout not supported,
  * -3 on a failed launch. */
 HIP_KERNEL_API int hip_mul_reduce_sum(
     void* stream,
     void* output,
+    void* count_output,
     const void* weights,
     int num_inputs,
     const void* const* x_ptrs,

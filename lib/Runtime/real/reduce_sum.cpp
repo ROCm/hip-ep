@@ -109,8 +109,8 @@ int wrap_reduce_sum(RuntimeState *state, void *data, void *axes, void *output,
                         output_num_elements, inner_size, hip_dtype);
 }
 
-int wrap_mul_reduce_sum(RuntimeState *state, void *output, void *weights,
-                        int64_t num_inputs, void *const *x_ptrs,
+int wrap_mul_reduce_sum(RuntimeState *state, void *output, void *count_output,
+                        void *weights, int64_t num_inputs, void *const *x_ptrs,
                         const int64_t *x_widths, int64_t rank,
                         const int64_t *x_shape, const int64_t *w_shape,
                         int64_t first_axis, int64_t num_axes,
@@ -138,7 +138,7 @@ int wrap_mul_reduce_sum(RuntimeState *state, void *output, void *weights,
     return -1;
   }
   int rc = hip_mul_reduce_sum(
-      hipdnn_ep_state_get_stream(state), output, weights,
+      hipdnn_ep_state_get_stream(state), output, count_output, weights,
       static_cast<int>(num_inputs), const_cast<const void *const *>(x_ptrs),
       x_widths, static_cast<int>(rank), x_shape, w_shape,
       static_cast<int>(first_axis), static_cast<int>(num_axes), hip_dtype);

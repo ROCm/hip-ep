@@ -625,6 +625,9 @@ void mlir::hip::buildRocMlirPipeline(
 void mlir::hip::addRocMlirFusionPasses(
     OpPassManager &pm, const FuseRocMlirAnchorPassOptions &fuseOptions,
     llvm::StringRef reportPath, bool winograd) {
+  // Before the elementwise fusion, which would take the cast and the masked
+  // product of a masked weighted sum into a kernel of its own.
+  pm.addNestedPass<func::FuncOp>(createFuseMulReduceSumCountPass());
   // Before the quantize preparation, which splits hip.matmul_nbits into the
   // chain the anchor fusion outlines: the merged op is split the same way.
   // Before Winograd too, so a merged sibling conv group stays one rocMLIR conv.

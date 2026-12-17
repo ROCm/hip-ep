@@ -95,6 +95,7 @@ shapes -- broadcasting is resolved before conversion.
 | Op | DPS Syntax | Runtime entry |
 |---|---|---|
 | `hip.mul_reduce_sum` | `(%ctx) ins(%weights, %x... : ...) outs(%output : ...) {reduced_axes = [...]}` | `wrap_mul_reduce_sum` |
+| `hip.mul_reduce_sum_count` | `(%ctx) ins(%weights, %x : ...) outs(%sum, %count : ...) {reduced_axes = [...]}` | `wrap_mul_reduce_sum` |
 
 `output = reduce_sum(x * weights, reduced_axes)` in one launch, without writing
 the product. `x` is the single input or the several inputs joined along the
@@ -102,6 +103,9 @@ last axis, which are read in place. `weights` has the rank of `x` and each dim
 is 1 or the extent of `x`. The `hip-fusion-transform` pass forms it from a
 `hip.mul` read by a `hip.reduce_sum`; see
 `lib/Dialect/Hip/Transforms/fusion_pattern/mul_reduce_sum_fusion.cpp`.
+`hip.mul_reduce_sum_count` also writes the number of products with a magnitude
+above zero, from the same pass; the `hip-fuse-mul-reduce-sum-count` pass forms
+it from a masked weighted sum and the sum of its mask.
 
 ### Softmax
 

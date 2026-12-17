@@ -46,3 +46,27 @@ func.func @output_shape(%ctx: !hip.context, %w: memref<2x1x6x8xf32, 1>,
                            {reduced_axes = array<i64: 3>}
   return
 }
+
+// -----
+
+func.func @count_shapes_differ(%ctx: !hip.context, %w: memref<2x1x6x8xf32, 1>,
+    %x: memref<2x4x6x8xf32, 1>, %sum: memref<2x4x6xf32, 1>,
+    %count: memref<2x6x8xf32, 1>) {
+  // expected-error@+1 {{the sum and the count must have one shape}}
+  hip.mul_reduce_sum_count(%ctx) ins(%w, %x : memref<2x1x6x8xf32, 1>, memref<2x4x6x8xf32, 1>)
+                                 outs(%sum, %count : memref<2x4x6xf32, 1>, memref<2x6x8xf32, 1>)
+                                 {reduced_axes = array<i64: 3>}
+  return
+}
+
+// -----
+
+func.func @count_weights_wrong_dim(%ctx: !hip.context, %w: memref<2x3x6x8xf32, 1>,
+    %x: memref<2x4x6x8xf32, 1>, %sum: memref<2x4x6xf32, 1>,
+    %count: memref<2x4x6xf32, 1>) {
+  // expected-error@+1 {{weights dim 1 is neither 1 nor the extent of the product}}
+  hip.mul_reduce_sum_count(%ctx) ins(%w, %x : memref<2x3x6x8xf32, 1>, memref<2x4x6x8xf32, 1>)
+                                 outs(%sum, %count : memref<2x4x6xf32, 1>, memref<2x4x6xf32, 1>)
+                                 {reduced_axes = array<i64: 3>}
+  return
+}

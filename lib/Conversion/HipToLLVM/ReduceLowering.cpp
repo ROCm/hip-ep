@@ -8,6 +8,7 @@
 #include "mlir/IR/SymbolTable.h"
 
 #include <optional>
+#include <type_traits>
 
 namespace mlir {
 namespace hip {
@@ -258,21 +259,26 @@ struct ReduceOpLowering : public ConvertOpToLLVMPattern<OpTy> {
 };
 
 // hip.mul_reduce_sum(%ctx) ins(%w, %x0, ...) outs(%out) {reduced_axes = [...]}
-//   -> wrap_mul_reduce_sum(state, out, w, num_inputs, x_ptrs, x_widths, rank,
-//                          x_shape, w_shape, first_axis, num_axes, data_type)
+// hip.mul_reduce_sum_count(%ctx) ins(%w, %x) outs(%sum, %count) {...}
+//   -> wrap_mul_reduce_sum(state, out, count_out, w, num_inputs, x_ptrs,
+//                          x_widths, rank, x_shape, w_shape, first_axis,
+//                          num_axes, data_type)
 //
 // x_ptrs and x_widths are host arrays: input i is viewed [outer, width_i]
 // with width_i its last extent, and x_shape is the shape of the joined
 // product (the last extent is the sum of the widths). w_shape is the shape of
-// the weights; the runtime reads the broadcast off the two shapes.
-struct MulReduceSumOpLowering : public ConvertOpToLLVMPattern<MulReduceSumOp> {
-  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+// the weights; the runtime reads the broadcast off the two shapes. count_out
+// is null for hip.mul_reduce_sum.
+template <typename OpTy>
+struct MulReduceSumOpLowering : public ConvertOpToLLVMPattern<OpTy> {
+  using ConvertOpToLLVMPattern<OpTy>::ConvertOpToLLVMPattern;
+  static constexpr bool kCount = std::is_same_v<OpTy, MulReduceSumCountOp>;
 
   LogicalResult
-  matchAndRewrite(MulReduceSumOp op, OpAdaptor adaptor,
+  matchAndRewrite(OpTy op, typename OpTy::Adaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     Location loc = op.getLoc();
-    Type ptrType = getPtrType();
+    Type ptrType = this->getPtrType();
     Type i64Type = rewriter.getI64Type();
     auto i64Const = [&](int64_t value) -> Value {
       return LLVM::ConstantOp::create(rewriter, loc, i64Type,
@@ -292,25 +298,41 @@ struct MulReduceSumOpLowering : public ConvertOpToLLVMPattern<MulReduceSumOp> {
       return array;
     };
 
-    auto outputType = cast<MemRefType>(op.getOutput().getType());
-    int64_t dataType = getHipdnnDataType(outputType.getElementType());
+    // The data operands, in the one form both ops share.
+    SmallVector<Value> inputs, convertedInputs;
+    Value output, convertedOutput, convertedCount;
+    if constexpr (kCount) {
+      inputs = {op.getInput()};
+      convertedInputs = {adaptor.getInput()};
+      output = op.getSumOutput();
+      convertedOutput = adaptor.getSumOutput();
+      convertedCount = adaptor.getCountOutput();
+    } else {
+      inputs.assign(op.getInputs().begin(), op.getInputs().end());
+      convertedInputs.assign(adaptor.getInputs().begin(),
+                             adaptor.getInputs().end());
+      output = op.getOutput();
+      convertedOutput = adaptor.getOutput();
+    }
+
+    auto outputType = cast<MemRefType>(output.getType());
     if (!outputType.getElementType().isF16() &&
         !outputType.getElementType().isF32())
       return rewriter.notifyMatchFailure(op, "mul_reduce_sum supports f16/f32");
+    int64_t dataType = getHipdnnDataType(outputType.getElementType());
 
-    auto firstType = cast<MemRefType>(op.getInputs().front().getType());
+    auto firstType = cast<MemRefType>(inputs.front().getType());
     const int64_t rank = firstType.getRank();
     SmallVector<Value> srcPtrs, widths, xShape, wShape;
-    for (auto [input, converted] :
-         llvm::zip_equal(op.getInputs(), adaptor.getInputs())) {
+    for (auto [input, converted] : llvm::zip_equal(inputs, convertedInputs)) {
       auto inputType = cast<MemRefType>(input.getType());
       srcPtrs.push_back(extractContiguousMemRefPtr(converted, rewriter, loc));
       widths.push_back(
           getMemRefDimSize(inputType, rank - 1, converted, rewriter, loc));
     }
     for (int64_t d : llvm::seq<int64_t>(rank - 1))
-      xShape.push_back(getMemRefDimSize(
-          firstType, d, adaptor.getInputs().front(), rewriter, loc));
+      xShape.push_back(getMemRefDimSize(firstType, d, convertedInputs.front(),
+                                        rewriter, loc));
     Value lastExtent = i64Const(0);
     for (Value w : widths)
       lastExtent = LLVM::AddOp::create(rewriter, loc, lastExtent, w);
@@ -321,17 +343,18 @@ struct MulReduceSumOpLowering : public ConvertOpToLLVMPattern<MulReduceSumOp> {
                                         rewriter, loc));
 
     ArrayRef<int64_t> axes = op.getReducedAxes();
-    SmallVector<Type, 12> paramTypes = {ptrType, ptrType, ptrType, i64Type,
-                                        ptrType, ptrType, i64Type, ptrType,
-                                        ptrType, i64Type, i64Type, i64Type};
+    SmallVector<Type, 13> paramTypes = {
+        ptrType, ptrType, ptrType, ptrType, i64Type, ptrType, ptrType,
+        i64Type, ptrType, ptrType, i64Type, i64Type, i64Type};
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
-        rewriter, op->getParentOfType<ModuleOp>(), kWrapMulReduceSum,
+        rewriter, op->template getParentOfType<ModuleOp>(), kWrapMulReduceSum,
         paramTypes, rewriter.getI32Type());
     if (failed(funcOp))
       return failure();
-    SmallVector<Value, 12> args = {
+    SmallVector<Value, 13> args = {
         adaptor.getCtx(),
-        extractContiguousMemRefPtr(adaptor.getOutput(), rewriter, loc),
+        extractContiguousMemRefPtr(convertedOutput, rewriter, loc),
+        extractOptionalMemRefPtr(convertedCount, rewriter, loc),
         extractContiguousMemRefPtr(adaptor.getWeights(), rewriter, loc),
         i64Const(srcPtrs.size()),
         stackArray(ptrType, srcPtrs),
@@ -354,7 +377,8 @@ void populateReduceLoweringPatterns(const LLVMTypeConverter &converter,
                                     RewritePatternSet &patterns) {
   patterns.insert<ReduceOpLowering<ReduceSumOp>>(converter, kWrapReduceSum,
                                                  "reduce_sum");
-  patterns.insert<MulReduceSumOpLowering>(converter);
+  patterns.insert<MulReduceSumOpLowering<MulReduceSumOp>,
+                  MulReduceSumOpLowering<MulReduceSumCountOp>>(converter);
   patterns.insert<ReduceOpLowering<ReduceMeanOp>>(converter, kWrapReduceMean,
                                                   "reduce_mean");
   patterns.insert<ReduceOpLowering<ReduceL2Op>>(converter, kWrapReduceL2,

@@ -1655,8 +1655,8 @@ int wrap_reduce_sum(RuntimeState *state, void *data, void *axes, void *output,
   return 0;
 }
 
-int wrap_mul_reduce_sum(RuntimeState *state, void *output, void *weights,
-                        int64_t num_inputs, void *const *x_ptrs,
+int wrap_mul_reduce_sum(RuntimeState *state, void *output, void *count_output,
+                        void *weights, int64_t num_inputs, void *const *x_ptrs,
                         const int64_t *x_widths, int64_t rank,
                         const int64_t *x_shape, const int64_t *w_shape,
                         int64_t first_axis, int64_t num_axes,

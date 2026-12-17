@@ -315,11 +315,11 @@ func.func @weights_one_on_reduced_axis(%ctx: !hip.context,
 
 // -----
 
-// KEEP: after the reduced axis the weights are 1 on one axis and matched on
-// the other.
+// After the reduced axis the weights are 1 on one axis and matched on the
+// other: two inner groups, which the kernel takes.
 // CHECK-LABEL: func.func @weights_mixed_over_inner
-// CHECK: hip.mul(
-// CHECK-NOT: hip.mul_reduce_sum
+// CHECK-NOT: hip.mul(
+// CHECK: hip.mul_reduce_sum(%{{.*}}) ins(%{{.*}}, %{{.*}} : tensor<2x6x1x8xf32>, tensor<2x6x4x8xf32>)
 func.func @weights_mixed_over_inner(%ctx: !hip.context, %x: tensor<2x6x4x8xf32>,
     %w: tensor<2x6x1x8xf32>, %a: tensor<1xi64>) -> tensor<2x4x8xf32> {
   %ep = tensor.empty() : tensor<2x6x4x8xf32>
@@ -329,6 +329,25 @@ func.func @weights_mixed_over_inner(%ctx: !hip.context, %x: tensor<2x6x4x8xf32>,
   %y = hip.reduce_sum(%ctx) ins(%p, %a : tensor<2x6x4x8xf32>, tensor<1xi64>)
       outs(%e : tensor<2x4x8xf32>) {keepdims = 0 : i64, reduced_axes = array<i64: 1>} : tensor<2x4x8xf32>
   return %y : tensor<2x4x8xf32>
+}
+
+// -----
+
+// KEEP: the kernel takes at most three inner groups of axes the weights treat
+// alike; this one alternates four.
+// CHECK-LABEL: func.func @too_many_inner_groups
+// CHECK: hip.mul(
+// CHECK-NOT: hip.mul_reduce_sum
+func.func @too_many_inner_groups(%ctx: !hip.context,
+    %x: tensor<2x6x2x3x2x3xf32>, %w: tensor<2x6x2x1x2x1xf32>, %a: tensor<1xi64>)
+    -> tensor<2x2x3x2x3xf32> {
+  %ep = tensor.empty() : tensor<2x6x2x3x2x3xf32>
+  %p = hip.mul(%ctx) ins(%x, %w : tensor<2x6x2x3x2x3xf32>, tensor<2x6x2x1x2x1xf32>)
+      outs(%ep : tensor<2x6x2x3x2x3xf32>) -> tensor<2x6x2x3x2x3xf32>
+  %e = tensor.empty() : tensor<2x2x3x2x3xf32>
+  %y = hip.reduce_sum(%ctx) ins(%p, %a : tensor<2x6x2x3x2x3xf32>, tensor<1xi64>)
+      outs(%e : tensor<2x2x3x2x3xf32>) {keepdims = 0 : i64, reduced_axes = array<i64: 1>} : tensor<2x2x3x2x3xf32>
+  return %y : tensor<2x2x3x2x3xf32>
 }
 
 // -----

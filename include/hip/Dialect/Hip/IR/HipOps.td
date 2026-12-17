@@ -4767,6 +4767,51 @@ def Hip_MulReduceSumOp : Hip_DpsOp_AutoReifyInfer<"mul_reduce_sum"> {
   let hasVerifier = 1;
 }
 
+def Hip_MulReduceSumCountOp : Hip_DpsOp_AutoReify<"mul_reduce_sum_count"> {
+  let summary = "Sum of a broadcast product and the number of its non-zero terms";
+  let description = [{
+    Computes, in one pass over `input` and without writing the product,
+
+      sum   = reduce_sum(input * weights, reduced_axes)
+      count = reduce_sum(|input * weights| > 0, reduced_axes)
+
+    `count` is the number of products with a magnitude above zero: a zero or a
+    NaN is not counted. It is held in the element type, which is f16 or f32.
+    The operands follow hip.mul_reduce_sum with one input, and the two outputs
+    have one shape. The sum rounds each product to the element type before it
+    is summed, in f32 and in index order, as hip.mul_reduce_sum does.
+
+    The `hip-fuse-mul-reduce-sum-count` pass forms it from a product, the mask
+    `cast(less(0, abs(product)))` of its non-zero terms, the sum of the product
+    masked by it (which is the sum of the product) and the sum of the mask.
+
+    Example:
+    ```mlir
+    hip.mul_reduce_sum_count(%ctx) ins(%w, %x : memref<6x1x200x1600xf32, 1>,
+                                       memref<6x128x200x1600xf32, 1>)
+                                   outs(%sum, %count : memref<128x200x1600xf32, 1>,
+                                                       memref<128x200x1600xf32, 1>)
+                                   {reduced_axes = array<i64: 0>}
+    ```
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$weights,
+    Hip_TensorOrMemRef:$input,
+    Hip_TensorOrMemRef:$sum_output,
+    Hip_TensorOrMemRef:$count_output,
+    DenseI64ArrayAttr:$reduced_axes
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $weights `,` $input `:` type($weights) `,` type($input) `)`
+    `outs` `(` $sum_output `,` $count_output `:` type($sum_output) `,` type($count_output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
 def Hip_ReduceMeanOp : Hip_DpsOp_Reduction<"reduce_mean"> {
   let summary = "Reduce tensor by averaging along axes";
   let description = [{

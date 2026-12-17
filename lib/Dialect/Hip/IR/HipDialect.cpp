@@ -3699,6 +3699,59 @@ void ReduceSumOp::getEffects(
 }
 
 //===----------------------------------------------------------------------===//
+// Shared by hip.mul_reduce_sum and hip.mul_reduce_sum_count
+//===----------------------------------------------------------------------===//
+
+// The weights are 1 or the product's extent on each axis, and the output is
+// the product's shape without the reduced axes, or with them as extent 1.
+static LogicalResult verifyWeightedSumShapes(Operation *op, ArrayRef<int64_t> x,
+                                             ShapedType weights,
+                                             ShapedType output,
+                                             ArrayRef<int64_t> axes) {
+  const int64_t rank = x.size();
+  for (int64_t d : llvm::seq<int64_t>(rank)) {
+    int64_t w = weights.getDimSize(d);
+    if (!ShapedType::isDynamic(w) && w != 1 && !ShapedType::isDynamic(x[d]) &&
+        w != x[d])
+      return op->emitOpError("weights dim ")
+             << d << " is neither 1 nor the extent of the product";
+  }
+  for (bool keep : {false, true}) {
+    llvm::SmallVector<int64_t> expect;
+    for (int64_t d : llvm::seq<int64_t>(rank)) {
+      if (!llvm::is_contained(axes, d))
+        expect.push_back(x[d]);
+      else if (keep)
+        expect.push_back(1);
+    }
+    if (static_cast<int64_t>(expect.size()) != output.getRank())
+      continue;
+    bool same = true;
+    for (auto [e, o] : llvm::zip_equal(expect, output.getShape()))
+      same &= ShapedType::isDynamic(e) || ShapedType::isDynamic(o) || e == o;
+    if (same)
+      return success();
+  }
+  return op->emitOpError(
+      "output shape is not the input shape without the reduced axes");
+}
+
+// reduced_axes is one non-empty run of consecutive axes in range.
+static LogicalResult verifyReducedRun(Operation *op, ArrayRef<int64_t> axes,
+                                      int64_t rank) {
+  if (axes.empty())
+    return op->emitOpError("reduced_axes must not be empty");
+  for (auto [i, axis] : llvm::enumerate(axes)) {
+    if (axis < 0 || axis >= rank)
+      return op->emitOpError("reduced axis ") << axis << " is out of range";
+    if (i > 0 && axis != axes[i - 1] + 1)
+      return op->emitOpError(
+          "reduced_axes must be one run of consecutive axes");
+  }
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // MulReduceSumOp: ins(weights, inputs...), outs(output), attrs: reduced_axes
 //===----------------------------------------------------------------------===//
 
@@ -3733,14 +3786,8 @@ LogicalResult MulReduceSumOp::verify() {
     return emitOpError("element types must match");
 
   ArrayRef<int64_t> axes = getReducedAxes();
-  if (axes.empty())
-    return emitOpError("reduced_axes must not be empty");
-  for (auto [i, axis] : llvm::enumerate(axes)) {
-    if (axis < 0 || axis >= rank)
-      return emitOpError("reduced axis ") << axis << " is out of range";
-    if (i > 0 && axis != axes[i - 1] + 1)
-      return emitOpError("reduced_axes must be one run of consecutive axes");
-  }
+  if (failed(verifyReducedRun(*this, axes, rank)))
+    return failure();
 
   // The logical x shape: the inputs, joined along the last axis.
   llvm::SmallVector<int64_t> x(first.getShape());
@@ -3766,33 +3813,45 @@ LogicalResult MulReduceSumOp::verify() {
     x[rank - 1] = last;
   }
 
-  for (int64_t d : llvm::seq<int64_t>(rank)) {
-    int64_t w = weights.getDimSize(d);
-    if (!ShapedType::isDynamic(w) && w != 1 && !ShapedType::isDynamic(x[d]) &&
-        w != x[d])
-      return emitOpError("weights dim ")
-             << d << " is neither 1 nor the extent of the product";
-  }
+  return verifyWeightedSumShapes(*this, x, weights, output, axes);
+}
 
-  // The output drops the reduced axes or keeps them with extent 1.
-  for (bool keep : {false, true}) {
-    llvm::SmallVector<int64_t> expect;
-    for (int64_t d : llvm::seq<int64_t>(rank)) {
-      if (!llvm::is_contained(axes, d))
-        expect.push_back(x[d]);
-      else if (keep)
-        expect.push_back(1);
-    }
-    if (static_cast<int64_t>(expect.size()) != output.getRank())
-      continue;
-    bool same = true;
-    for (auto [e, o] : llvm::zip_equal(expect, output.getShape()))
-      same &= ShapedType::isDynamic(e) || ShapedType::isDynamic(o) || e == o;
-    if (same)
-      return success();
-  }
-  return emitOpError("output shape is not the input shape without the reduced "
-                     "axes");
+//===----------------------------------------------------------------------===//
+// MulReduceSumCountOp: ins(weights, input), outs(sum, count)
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange MulReduceSumCountOp::getDpsInitsMutable() {
+  return MutableOperandRange(*this, /*start=*/3, /*length=*/2);
+}
+
+void MulReduceSumCountOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult MulReduceSumCountOp::verify() {
+  if (failed(verifyDpsComputeOp(
+          *this, {getWeights(), getInput(), getSumOutput(), getCountOutput()},
+          /*numInits=*/2)))
+    return failure();
+  auto x = cast<ShapedType>(getInput().getType());
+  auto weights = cast<ShapedType>(getWeights().getType());
+  auto sum = cast<ShapedType>(getSumOutput().getType());
+  auto count = cast<ShapedType>(getCountOutput().getType());
+  const int64_t rank = x.getRank();
+  if (weights.getRank() != rank)
+    return emitOpError("weights must have the rank of the input");
+  if (weights.getElementType() != x.getElementType() ||
+      sum.getElementType() != x.getElementType() ||
+      count.getElementType() != x.getElementType())
+    return emitOpError("element types must match");
+  if (sum.getShape() != count.getShape())
+    return emitOpError("the sum and the count must have one shape");
+  ArrayRef<int64_t> axes = getReducedAxes();
+  if (failed(verifyReducedRun(*this, axes, rank)))
+    return failure();
+  return verifyWeightedSumShapes(*this, x.getShape(), weights, sum, axes);
 }
 
 //===----------------------------------------------------------------------===//

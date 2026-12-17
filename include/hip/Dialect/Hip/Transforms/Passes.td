@@ -233,6 +233,24 @@ def RocMlirMaxPoolAsViewsPass
   let dependentDialects = ["mlir::tensor::TensorDialect"];
 }
 
+def FuseMulReduceSumCountPass
+    : Pass<"hip-fuse-mul-reduce-sum-count", "mlir::func::FuncOp"> {
+  let summary = "Fuse a masked weighted sum and the count of its valid terms";
+  let description = [{
+    A product, the mask `cast(less(0, abs(product)))` of its non-zero terms,
+    the sum of the product masked by it and the sum of the mask become one
+    hip.mul_reduce_sum_count, a single pass over the product's operands that
+    writes the sum of the products and the number of non-zero ones. The masked
+    product is the product, so no product, abs, compare, cast or masked
+    product is written. The pass runs before hip-fuse-rocmlir-elementwise,
+    which would take the cast and the masked product into a kernel of its own
+    and leave the product, abs and compare to run on their own, and the
+    hip.mul that hip-fusion-transform fuses with its sum is not there yet; the
+    fusion pattern is in fusion_pattern/mul_reduce_sum_count_fusion.cpp.
+  }];
+  let dependentDialects = ["mlir::tensor::TensorDialect"];
+}
+
 def HoistPointwiseOverViewsPass
     : Pass<"hip-hoist-pointwise-over-views", "mlir::func::FuncOp"> {
   let summary = "Move pointwise ops above the views that follow an anchor";

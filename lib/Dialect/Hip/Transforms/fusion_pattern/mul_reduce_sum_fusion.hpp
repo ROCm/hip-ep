@@ -25,8 +25,18 @@
 
 #include "mlir/IR/PatternMatch.h"
 
+#include "llvm/ADT/ArrayRef.h"
+
 namespace hip {
 namespace fusion_transform {
+
+/// True when the runtime kernel handles weights `w` against a product of shape
+/// `x` reduced over `count` axes from `first`: `w` is 1 or `x` per axis, equal
+/// to `x` on the reduced axes, and the axes before and after them merge into at
+/// most 4 and 3 runs the weights treat alike (matched or 1). Mirrors
+/// hip_mul_reduce_sum.
+bool isMulReduceSumLayout(llvm::ArrayRef<int64_t> x, llvm::ArrayRef<int64_t> w,
+                          int64_t first, int64_t count);
 
 void populateMulReduceSumFusionPattern(mlir::RewritePatternSet &patterns,
                                        mlir::PatternBenefit benefit);

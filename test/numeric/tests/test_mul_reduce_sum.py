@@ -80,6 +80,50 @@ def _joined_levels_model(batch, heads, queries, levels, points, onnx_dtype):
     )
 
 
+def _masked_sum_model(shape, onnx_dtype, np_dtype, reshaped):
+    """Sum of a weighted value over axis 0 where it is non-zero, and the count.
+
+    The mask is Cast(Greater(Abs(product), 0)); the sum is of product * mask.
+    """
+    c, h, q, k = shape
+    w_shape = [c, 1, q, k]
+    out_shape = [h, q, k]
+    nodes = [helper.make_node("Mul", ["x", "w"], ["m"])]
+    value = "m"
+    if reshaped:
+        nodes.append(helper.make_node("Reshape", ["m", "flat"], ["m3"]))
+        value = "m3"
+    nodes += [
+        helper.make_node("Abs", [value], ["ab"]),
+        helper.make_node("Greater", ["ab", "zero"], ["gt"]),
+        helper.make_node("Cast", ["gt"], ["mask"], to=onnx_dtype),
+        helper.make_node("Mul", [value, "mask"], ["y"]),
+        helper.make_node("ReduceSum", ["y", "axes"], ["num"], keepdims=0),
+        helper.make_node("ReduceSum", ["mask", "axes"], ["den"], keepdims=0),
+        helper.make_node("Add", ["den", "eps"], ["den1"]),
+        helper.make_node("Div", ["num", "den1"], ["mean"]),
+    ]
+    out_dims = [h, q * k] if reshaped else out_shape
+    outputs = [
+        helper.make_tensor_value_info(name, onnx_dtype, out_dims)
+        for name in ("num", "den", "mean")
+    ]
+    return make_model_from_nodes(
+        nodes,
+        [
+            helper.make_tensor_value_info("x", onnx_dtype, shape),
+            helper.make_tensor_value_info("w", onnx_dtype, w_shape),
+        ],
+        outputs,
+        initializers=[
+            _const("axes", np.array([0], np.int64)),
+            _const("zero", np.array(0.0, np_dtype)),
+            _const("eps", np.array(1e-5, np_dtype)),
+            _const("flat", np.array([c, h, q * k], np.int64)),
+        ],
+    )
+
+
 class TestMulReduceSum:
     @pytest.mark.parametrize("onnx_dtype,np_dtype,atol", _DTYPES)
     @pytest.mark.parametrize(
@@ -93,6 +137,12 @@ class TestMulReduceSum:
             pytest.param([1, 6, 40, 70], [1, 6, 40, 70], 1, id="outer-axis-equal"),
             pytest.param([2, 6, 9, 11], [2, 6, 1, 1], 1, id="outer-axis-bcast-inner"),
             pytest.param([2, 6, 9, 11], [2, 6, 9, 11], 2, id="middle-axis"),
+            pytest.param(
+                [2, 6, 9, 4], [2, 6, 9, 1], 1, id="outer-axis-two-inner-groups"
+            ),
+            pytest.param(
+                [2, 6, 4, 8], [2, 6, 1, 8], 1, id="outer-axis-bcast-then-matched"
+            ),
         ],
     )
     def test_weighted_sum(
@@ -126,3 +176,22 @@ class TestMulReduceSum:
         feeds.append(rng.random([8, 1, 300, levels * points]).astype(np_dtype))
         actual, expected = model_runner.run_sample(model, feeds)
         compare_outputs(actual, expected, atol=atol, rtol=atol)
+
+    @pytest.mark.parametrize("reshaped", [False, True], ids=["plain", "reshaped"])
+    def test_masked_sum_and_count(self, model_runner, reshaped):
+        """The masked weighted sum and the count of valid terms, f32.
+
+        Zeros in x and in the weights make the product zero for some of the
+        sources at each position, so the count and the mean differ per element.
+        """
+        shape = [6, 4, 10, 16]
+        model = _masked_sum_model(
+            shape, TensorProto.FLOAT, np.float32, reshaped=reshaped
+        )
+        rng = np.random.default_rng(5)
+        x = rng.standard_normal(shape).astype(np.float32)
+        x[rng.random(shape) < 0.35] = 0.0
+        w = rng.random([6, 1, 10, 16]).astype(np.float32)
+        w[rng.random(w.shape) < 0.3] = 0.0
+        actual, expected = model_runner.run_sample(model, [x, w])
+        compare_outputs(actual, expected, atol=1e-5, rtol=1e-5)
