@@ -118,6 +118,15 @@ row in registers, several rows per block. Ragged or unaligned rows, and rows
 wider than the register budget, use a block-per-row fallback. Both use
 shifted two-pass FP32 statistics.
 
+An 8-bit per-tensor `DequantizeLinear` in front of a layer norm and the
+`QuantizeLinear` behind it are folded into the norm by hip-fusion-transform
+(`hip.qlayer_norm`, and `hip.qskip_layer_norm` when the dequantize feeds the
+skip of a `hip.skip_layer_norm`), for static fp32 rows that are a multiple of 4
+and at most 16384 elements. The kernels (`hip_qlayer_norm`,
+`hip_qskip_layer_norm` in `layer_norm_kernel.hip`) read and write the 8-bit
+tensors directly with the row kernel's chunking, so they are bit-identical to
+the three separate kernels.
+
 ### Attention
 
 | ONNX / ORT Contrib | HIP |
@@ -191,6 +200,14 @@ runtime coverage.
 | ONNX | HIP | Backend |
 |---|---|---|
 | `Softmax` | `hip.miopen.softmax` | `hip_softmax_typed`, custom HIP kernel. Any axis for imported schema 13+ at rank 8 or below; the last-axis and trailing-singleton cases do not need transposes and have no rank limit. The ORT bridge records `onnx.since_version` and materializes the schema-specific default axis. The converter swaps a non-last axis with the last dimension before Softmax and swaps back afterward. Static trailing singleton dimensions instead use collapse/expand reshapes, which also preserve older flatten-from-axis semantics. Dynamic dimensions are supported. Other non-last axes remain unsupported for older or unknown schemas; a missing axis with unknown schema requires rank 2. f16/f32; the kernel also takes bf16, but the MorphiZen importer maps ONNX BFLOAT16 to f32 today |
+
+A last-axis softmax between an 8-bit per-tensor `DequantizeLinear` and a
+`QuantizeLinear` (the attention scores of a QDQ transformer) is folded by
+hip-fusion-transform into `hip.qsoftmax` for static rows of up to 32768
+columns. `wrap_qsoftmax` runs `hip_qsoftmax_row_2d` (`softmax_kernel.hip`),
+which has the launch shapes and reductions of the fp32 softmax kernels with the
+dequantize on each loaded byte and the quantize on each stored value, so it is
+bit-identical to the three kernels it replaces and moves the scores as bytes.
 
 ### Element-wise Tensor Ops
 
