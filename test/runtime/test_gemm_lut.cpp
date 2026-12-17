@@ -7,7 +7,8 @@
  * the committed tables, compiled from lib/Runtime/real/gemm_lut/lut/*.json by
  * the same configure step that feeds the runtime bitcode, hold only rows
  * wrap_gemm can ask for, each found by its own key, and a table answers only
- * the GPU (arch and CU count) and hipBLASLt build it was measured on.
+ * the GPU (arch and CU count) and hipBLASLt build it is stamped with (the one
+ * it was measured on, or the SDK's when that ships the same Tensile library).
  */
 #include "gemm_lut.h"
 
@@ -27,7 +28,7 @@ static int failures = 0;
   } while (0)
 
 static void testKernelHash() {
-  // FNV-1a test vectors.
+  // FNV-1a test vectors; scripts/gemm_lut.py kernel_hash writes the same.
   CHECK(gemmLutKernelHash("", 0) == 0xcbf29ce484222325ULL, "empty string");
   CHECK(gemmLutKernelHash("a", 1) == 0xaf63dc4c8601ec8cULL, "\"a\"");
   CHECK(gemmLutKernelHash("foobar", 6) == 0x85944171f73967e8ULL, "\"foobar\"");

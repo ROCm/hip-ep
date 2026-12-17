@@ -33,7 +33,7 @@ struct GemmLutTable {
 #include "gemm_lut_tables.inc" // kGemmLutTables, kGemmLutTableCount
 
 // 64-bit FNV-1a. hipBLASLt kernel names run to a kilobyte, so a row carries
-// this hash of the name instead.
+// this hash of the name (scripts/gemm_lut.py writes the same) instead.
 inline uint64_t gemmLutKernelHash(const char *name, size_t len) {
   uint64_t h = 0xcbf29ce484222325ULL;
   for (size_t i = 0; i < len; ++i) {
