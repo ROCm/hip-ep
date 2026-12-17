@@ -60,7 +60,9 @@ FailureOr<std::optional<double>> readBound(Value bound) {
   return failure();
 }
 
-template <typename TorchOp, typename HipOp>
+// HipOp is the op a plain unary activation lowers to. ReLU is expanded through
+// enforceBound instead and leaves it at its default.
+template <typename TorchOp, typename HipOp = void>
 class ActivationLowering : public OpConversionPattern<TorchOp> {
   using Base = OpConversionPattern<TorchOp>;
   using typename Base::OpAdaptor;
@@ -170,6 +172,9 @@ class SiluLowering : public OpConversionPattern<Torch::AtenSiluOp> {
       return tensor::EmptyOp::create(rewriter, loc, computeType.getShape(),
                                      computeType.getElementType());
     };
+    // Evaluate x * sigmoid(x) in FP32 and round to FP16 once at the end, as
+    // PyTorch does for half inputs; an FP16 intermediate would round
+    // sigmoid(x) before the multiply.
     bool half = inputType.getElementType().isF16();
     if (half)
       input = hip::CastOp::create(
@@ -284,8 +289,8 @@ class LeakyReluLowering : public OpConversionPattern<Torch::AtenLeakyReluOp> {
 
 void hip::pytorch::populateActivationPatterns(RewritePatternSet &patterns,
                                               const TypeConverter &converter) {
-  patterns.add<ActivationLowering<Torch::AtenReluOp, hip::WhereOp>>(
-      converter, patterns.getContext());
+  patterns.add<ActivationLowering<Torch::AtenReluOp>>(converter,
+                                                      patterns.getContext());
   patterns.add<SiluLowering,
                ActivationLowering<Torch::AtenSigmoidOp, hip::SigmoidOp>,
                ActivationLowering<Torch::AtenFloorOp, hip::FloorOp>,

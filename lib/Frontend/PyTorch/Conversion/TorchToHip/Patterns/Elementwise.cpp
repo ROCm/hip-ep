@@ -250,6 +250,8 @@ class SignLowering : public OpConversionPattern<Torch::AtenSignOp> {
                             makeEmpty(rewriter, loc, output))
             ->getResult(0);
     if (floating) {
+      // torch.sign(NaN) is 0, so zero the NaN lanes explicitly rather than
+      // relying on hip.sign to propagate or clear them. Integers have no NaN.
       auto maskType =
           RankedTensorType::get(input.getShape(), rewriter.getI1Type());
       Value mask =

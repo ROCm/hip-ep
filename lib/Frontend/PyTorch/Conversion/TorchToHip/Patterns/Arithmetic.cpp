@@ -15,6 +15,7 @@
 #include "mlir/Transforms/DialectConversion.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Sequence.h"
 
 #include <cassert>
 #include <cmath>
@@ -44,9 +45,9 @@ struct BroadcastPacking {
     llvm::append_range(alignedShape, type.getShape());
     if (leading) {
       SmallVector<ReassociationIndices> padding(type.getRank());
-      for (int64_t dim = 0; dim <= leading; ++dim)
+      for (int64_t dim : llvm::seq_inclusive<int64_t>(0, leading))
         padding.front().push_back(dim);
-      for (int64_t dim = 1; dim < type.getRank(); ++dim)
+      for (int64_t dim : llvm::seq<int64_t>(1, type.getRank()))
         padding[dim].push_back(leading + dim);
       auto alignedType =
           RankedTensorType::get(alignedShape, type.getElementType());
@@ -97,7 +98,7 @@ FailureOr<BroadcastPacking> packBroadcast(ArrayRef<int64_t> resultShape,
   packing.shape.push_back(1);
   std::optional<unsigned> previousMask;
   int64_t rank = resultShape.size();
-  for (int64_t axis = 0; axis < rank; ++axis) {
+  for (int64_t axis : llvm::seq<int64_t>(0, rank)) {
     int64_t extent = resultShape[axis];
     if (extent != 1) {
       unsigned mask = 0;
@@ -243,7 +244,7 @@ class BinaryLowering : public OpConversionPattern<TorchOp> {
       BroadcastPacking materialized;
       materialized.shape.push_back(count);
       materialized.groups.emplace_back();
-      for (int64_t axis = 0; axis < static_cast<int64_t>(shape.size()); ++axis)
+      for (int64_t axis : llvm::seq<int64_t>(0, shape.size()))
         materialized.groups.front().push_back(axis);
       packing = std::move(materialized);
     }

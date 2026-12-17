@@ -10,6 +10,7 @@
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
+#include "llvm/ADT/Sequence.h"
 
 using namespace mlir;
 namespace Torch = mlir::torch::Torch;
@@ -34,7 +35,7 @@ class CopyLowering : public OpConversionPattern<Torch::AtenCopyOp> {
           op, "requires static tensors with matching element types");
 
     int64_t offset = resultType.getRank() - sourceType.getRank();
-    for (int64_t dim = 0; dim < sourceType.getRank(); ++dim) {
+    for (int64_t dim : llvm::seq<int64_t>(0, sourceType.getRank())) {
       int64_t extent = sourceType.getDimSize(dim);
       if (extent != 1 && extent != resultType.getDimSize(dim + offset))
         return rewriter.notifyMatchFailure(
