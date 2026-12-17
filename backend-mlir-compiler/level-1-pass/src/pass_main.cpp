@@ -3,9 +3,12 @@
  * Licensed under the MIT License.
  */
 
+#include "../../common/dynamic_batch.hpp"
 #include "MlirCompiler.h"
+#include "hip/Compiler/BatchIndependence.h"
 #include "hip/Compiler/RocMlir/RocMlirArtifactTarget.h"
 #include "hip/debug_log.h"
+#include "hip/env.h"
 
 // Morphizen headers
 #include "hip/native_artifacts.h"
@@ -13,6 +16,7 @@
 #include "morphizen/env_config.hpp"
 #include "morphizen/morphizen.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -43,78 +47,6 @@ namespace {
 // ============================================================================
 // Static Helper Functions
 // ============================================================================
-
-// Step 1: Load configuration from provider options
-static CompilationConfig load_config(PassContext *ctx) {
-  CompilationConfig config;
-  config.artifactFormat = ArtifactFormat::LLVM_IR;
-  config.optLevel = 2;
-
-  auto ep_ctx = ctx->get_session_config("ep.context_enable");
-  bool epctxExport = ep_ctx.has_value() && ep_ctx.value() == "1";
-  config.skipConstantData = !epctxExport;
-  const auto qmoe_offload = ctx->get_provider_option("qmoe_expert_offload");
-  config.qmoeExpertOffload =
-      !qmoe_offload.has_value() || hip_value_is_on(*qmoe_offload);
-
-  // Single compile option selecting the per-model artifact format.
-  //   "LLVM_IR" (default) -> OS-portable LLVM IR (.bc), JIT-loaded by the EP.
-  //   "NATIVE"            -> per-OS native .dll/.so loaded via LoadLibrary/
-  //                          dlopen. Requires HIPDNN_EP_ENABLE_NATIVE_ARTIFACTS
-  //                          (default OFF); otherwise this throws.
-  // Unknown values are logged and coerced to LLVM_IR.
-  std::string artifact_format_str = "LLVM_IR";
-  try {
-    artifact_format_str =
-        ctx->get_provider_option("artifact_format", "LLVM_IR");
-
-    std::string opt_level_str =
-        ctx->get_provider_option("optimization_level", "2");
-    config.optLevel = std::stoi(opt_level_str);
-
-  } catch (const std::exception &ex) {
-    MY_LOG(1) << "Failed to parse provider options: " << ex.what()
-              << ", using defaults";
-    artifact_format_str = "LLVM_IR";
-  }
-
-  // Thrown outside the parse try/catch so a disabled native build cannot
-  // swallow the failure and silently compile LLVM IR instead.
-  if (artifact_format_str == "NATIVE") {
-#if !HIPDNN_EP_ENABLE_NATIVE_ARTIFACTS
-    throw std::runtime_error(hipdnn::kNativeArtifactsDisabledMessage);
-#else
-    config.artifactFormat = ArtifactFormat::NATIVE;
-#endif
-  } else if (artifact_format_str != "LLVM_IR") {
-    MY_LOG(1) << "artifact_format=" << artifact_format_str
-              << " is not recognized; falling back to LLVM_IR.";
-  }
-
-  // Provider option > env var > default, resolved once for the session and
-  // then used for the compile and the artifact metadata alike.
-  config.rocMlir = hip::compiler::resolveRocMlirSettings(
-      ctx->get_provider_option(hip::compiler::kRocMlirOption),
-      ctx->get_provider_option(hip::compiler::kRocMlirAutotuneOption));
-  MY_LOG(1) << "rocMLIR: " << (config.rocMlir.enabled ? "on" : "off")
-            << "; autotune='" << config.rocMlir.autotune << "' (from "
-            << (config.rocMlir.autotuneFromOption
-                    ? hip::compiler::kRocMlirAutotuneOption
-                    : hip::compiler::kRocMlirAutotuneEnv)
-            << ")";
-
-  MY_LOG(1) << "Artifact format: "
-            << (config.artifactFormat == ArtifactFormat::NATIVE ? "NATIVE"
-                                                                : "LLVM_IR")
-            << "; skipConstantData="
-            << (config.skipConstantData ? "true" : "false")
-            << (epctxExport ? " (EPContext export -> constants file)"
-                            : " (streaming default)")
-            << "; qmoeExpertOffload="
-            << (config.qmoeExpertOffload ? "true" : "false");
-
-  return config;
-}
 
 // Step 2: Get MLIR bytecode from graph
 static std::string get_mlir_bytecode(PassContext *ctx, Graph &graph) {
@@ -177,13 +109,135 @@ static int64_t normalizeDim(int64_t dim) {
   return dim == kMLIRDynamic ? -1 : dim;
 }
 
+// Name of the ONNX-dialect bytecode kept for run-time batch compiles.
+static constexpr const char *kSourceBytecodeName = "model_onnx.mlirbc";
+
+// Provider option, else its env twin, else "".
+static std::string option_or_env(PassContext *ctx, const char *option,
+                                 const char *env) {
+  if (auto value = ctx->get_provider_option(option))
+    return *value;
+  return hipdnn_ep::env_string(env);
+}
+
+// Step 4b: dynamic batch (provider options max_dynamic_batch and
+// compile_batches, with the MIGraphX backend's meaning). Compiles one more
+// artifact per batch bucket, each with every dynamic-batch input fixed to
+// that batch, and returns the metadata that lists them; empty metadata when
+// the options are unset or the model does not qualify, which leaves the
+// session exactly as without the options. The options are read, and the model
+// qualified, by the same code as in the EP's GetCapability
+// (mlir_compiler_utils::readDynamicBatchRequest / dynamicBatchRefusal).
+static mlir_metadata::Metadata
+compile_batch_specializations(PassContext *ctx, const CompilationConfig &config,
+                              Graph &graph, const std::string &mlir_bytecode,
+                              morphizen::FileSystem *fs) {
+  mlir_metadata::Metadata out;
+  const auto request = mlir_compiler_utils::readDynamicBatchRequest(
+      [&](const char *option, const char *env) {
+        return option_or_env(ctx, option, env);
+      });
+  for (const std::string &warning : request.warnings)
+    LOG(WARNING) << warning;
+  const std::vector<size_t> &buckets = request.buckets;
+  if (buckets.empty())
+    return out;
+
+  auto skip = [&](const std::string &why) {
+    LOG(WARNING) << "max_dynamic_batch / compile_batches ignored: " << why
+                 << "; the model runs as compiled for its dynamic shapes";
+    return mlir_metadata::Metadata();
+  };
+  std::vector<mlir_compiler_utils::InputShape> shapes;
+  std::vector<std::pair<std::string, std::vector<int64_t>>> batch_inputs;
+  for (const auto &input : GraphRef(graph).inputs()) {
+    mlir_compiler_utils::InputShape in;
+    in.name = input.name();
+    auto shape = input.shape();
+    in.known = shape && !input.is_unknown_shape();
+    if (in.known)
+      for (int64_t dim : *shape)
+        in.dims.push_back(normalizeDim(dim));
+    if (in.known && !in.dims.empty() && in.dims[0] < 0)
+      batch_inputs.emplace_back(in.name, in.dims);
+    shapes.push_back(std::move(in));
+  }
+  const std::string refusal =
+      mlir_compiler_utils::dynamicBatchRefusal(config.rocMlir.enabled, shapes);
+  if (!refusal.empty())
+    return skip(refusal);
+
+  // The bytecode is kept for compiles at run time, after ORT has released the
+  // initializers and, from an EPContext model, in another process. A constant
+  // held by address of ORT's memory (INT4 weights always, any weight when
+  // they were not copied) would then be read from freed memory, so such a
+  // model keeps only the buckets compiled now.
+  bool keep_source = !mlir_compiler_utils::referencesOrtMemory(mlir_bytecode);
+  if (!keep_source)
+    LOG(WARNING) << "dynamic batch: the model has initializers held by "
+                    "address of ORT memory (e.g. INT4); a batch outside the "
+                    "compiled buckets runs the generic artifact and is not "
+                    "compiled at run time";
+  else if (auto source = ctx->open_file_for_write(kSourceBytecodeName);
+           !source ||
+           source->fwrite(mlir_bytecode.data(), mlir_bytecode.size()) !=
+               mlir_bytecode.size()) {
+    LOG(WARNING) << "dynamic batch: cannot write " << kSourceBytecodeName
+                 << "; a batch outside the compiled buckets is not compiled "
+                    "at run time";
+    keep_source = false;
+  }
+
+  std::string reason;
+  const bool independent =
+      hip::compiler::isBatchIndependent(mlir_bytecode, reason);
+  if (!independent)
+    LOG(INFO) << "dynamic batch: a batch between buckets gets its own compile "
+                 "rather than padding: "
+              << reason;
+
+  for (size_t batch : buckets) {
+    const auto start = std::chrono::steady_clock::now();
+    CompilationConfig spec_config = config;
+    for (const auto &[name, dims] : batch_inputs)
+      spec_config.inputShapes.push_back(mlir_compiler_utils::inputShapeSpec(
+          name, dims, static_cast<int64_t>(batch)));
+    auto artifact =
+        MlirCompiler::compileFromBytecode(mlir_bytecode, spec_config, fs);
+    if (!artifact) {
+      LOG(WARNING) << "dynamic batch: compiling batch " << batch
+                   << " failed; it will compile again on first use";
+      continue;
+    }
+    artifact->filename = "model_compiled_b" + std::to_string(batch);
+    if (!write_artifact_to_epcontext(ctx, *artifact))
+      continue;
+    auto *entry = out.add_specializations();
+    entry->set_batch(static_cast<int64_t>(batch));
+    entry->set_artifact_filename(artifact->filename);
+    const double seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
+            .count();
+    LOG(INFO) << "dynamic batch: compiled batch " << batch << " in " << seconds
+              << " s";
+    TIMING_LOG("[dynamic-batch] compiled batch %zu: %.3fs\n", batch, seconds);
+  }
+  if (keep_source)
+    out.set_source_bytecode(kSourceBytecodeName);
+  out.set_specialization_rocmlir(config.rocMlir.enabled);
+  out.set_specialization_autotune(config.rocMlir.autotune);
+  out.set_batch_independent(independent);
+  return out;
+}
+
 // Step 5: Build metadata JSON from graph inputs and outputs.
 // Output shapes are emitted verbatim (static extent or -1 for dynamic dims);
 // the DLL sizes dynamic outputs in-graph at runtime via the output-allocator
 // callback.
 static std::string build_metadata_json(const CompilationArtifact &artifact,
                                        const CompilationConfig &config,
-                                       Graph &graph) {
+                                       Graph &graph,
+                                       const mlir_metadata::Metadata &extra) {
   mlir_metadata::Metadata metadata;
   metadata.set_artifact_filename(artifact.filename);
   // Record the artifact format so the EP picks the matching loader before it
@@ -242,6 +296,8 @@ static std::string build_metadata_json(const CompilationArtifact &artifact,
     MY_LOG(2) << "Output " << output.name() << ": rank=" << output_proto->rank()
               << ", elem_type=" << output_proto->elem_type();
   }
+
+  metadata.MergeFrom(extra);
 
   std::string json;
   auto status = google::protobuf::util::MessageToJsonString(metadata, &json);
@@ -351,7 +407,7 @@ struct Level1MlirPass {
     auto t_prev = t0;
 
     // Step 1: Load configuration from provider options
-    auto config = load_config(self.get_context().get());
+    auto config = MlirCompiler::loadConfig(*self.get_context());
 
     TIMING_LOG("[Session] load_config: %.3fs\n", record_elapsed(t_prev));
 
@@ -385,8 +441,16 @@ struct Level1MlirPass {
     TIMING_LOG("[Session] Write artifact to EPContext: %.3fs\n",
                record_elapsed(t_prev));
 
+    // Step 4b: dynamic-batch specializations (no-op unless requested)
+    auto dynamic_batch = compile_batch_specializations(
+        self.get_context().get(), config, graph, mlir_bytecode, fs.get());
+
+    TIMING_LOG("[Session] Dynamic-batch specializations: %.3fs\n",
+               record_elapsed(t_prev));
+
     // Step 5: Build metadata JSON from graph outputs
-    auto metadata_json = build_metadata_json(artifact, config, graph);
+    auto metadata_json =
+        build_metadata_json(artifact, config, graph, dynamic_batch);
 
     TIMING_LOG("[Session] Build metadata JSON: %.3fs\n",
                record_elapsed(t_prev));

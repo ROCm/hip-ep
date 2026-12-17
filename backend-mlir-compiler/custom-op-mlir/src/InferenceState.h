@@ -53,13 +53,17 @@ public:
   // EPContext tar. `artifact_bytes` is the raw `.bc` (Bitcode) or native
   // `.dll`/`.so` (Native) blob; `kind` selects the loader. `fs` is the
   // morphizen FileSystem that resolves model constants and is forwarded
-  // to `inference_init`. Logs FATAL and terminates on failure.
+  // to `inference_init`. Logs FATAL and terminates on failure, unless `error`
+  // is given: then a failure to load the artifact or a non-zero
+  // `inference_init` returns null with the reason in `*error` (a failure
+  // inside the runtime, such as an allocation that aborts, still terminates).
   // `config` carries the session's provider options and may be null; it is
   // borrowed for the duration of `inference_init`.
   static std::unique_ptr<InferenceState>
   create(const std::vector<uint8_t> &artifact_bytes, morphizen::FileSystem *fs,
          const hipdnn_ep_init_config *config,
-         ArtifactKind kind = ArtifactKind::LLVM_IR);
+         ArtifactKind kind = ArtifactKind::LLVM_IR,
+         std::string *error = nullptr);
 
   ~InferenceState();
 

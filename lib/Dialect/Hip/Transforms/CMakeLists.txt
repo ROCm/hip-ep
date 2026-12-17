@@ -42,6 +42,7 @@ add_library(HipDialectTransforms STATIC
   fusion_pattern/hc_pre_mix_gemm_fusion.cpp
   AddHipContextArg.cpp
   AssignOpStateSlots.cpp
+  BatchIndependence.cpp
   BufferUtils.cpp
   DecomposeConvTranspose.cpp
   DecomposeMatMulNBits.cpp
@@ -91,6 +92,7 @@ add_library(HipDialectTransforms STATIC
   ResolveTensorDims.cpp
   RecognizePermutation.cpp
   SinkQuantize.cpp
+  SpecializeMainGraphInputs.cpp
   SplitDuplicateDpsInits.cpp
   UseOutputAllocator.cpp
 )

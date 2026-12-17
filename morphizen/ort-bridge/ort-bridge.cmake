@@ -38,6 +38,11 @@ add_library(ort-bridge
 target_include_directories(ort-bridge
   PRIVATE
   $<BUILD_INTERFACE:${MORPHIZEN_ORT_API_DIR}>
+  # morphizen-ep.cpp decides the dynamic-batch weight copy with the same
+  # option reader and rules as the hip-ep level-1 pass (dynamic_batch.hpp),
+  # and reads the rocMLIR switch through hip/Compiler/RocMlir.
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}/../../backend-mlir-compiler/common>
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}/../../include>
   $<INSTALL_INTERFACE:include>
 )
 

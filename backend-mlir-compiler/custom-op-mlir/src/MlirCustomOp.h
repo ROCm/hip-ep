@@ -6,10 +6,16 @@
 #define MLIR_CUSTOM_OP_H
 
 #include "InferenceState.h"
+#include "artifact_format.h"
 #include "metadata.pb.h"
 #include "morphizen/morphizen.hpp"
+#include <cstdint>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
+#include <string>
 #include <vector>
 
 namespace onnxruntime {
@@ -44,12 +50,40 @@ public:
   void Compute(const OrtApi *api, OrtKernelContext *context) const override;
 
 private:
-  // Output-allocator dispatch (2-arg inference_compute). Installs a per-Compute
-  // callback that allocates each graph output in-graph, then performs any
-  // host-output device->host copies.
-  void compute_with_output_allocator(OrtKernelContext *context) const;
+  // Output-allocator dispatch (2-arg inference_compute) on `state`. Installs a
+  // per-Compute callback that allocates each graph output in-graph, then
+  // performs any host-output device->host copies. `padded` > 0 runs `batch`
+  // rows padded up to `padded` (dynamic batch): the batch inputs are copied
+  // into zero-filled scratch of `padded` rows and only the first `batch` rows
+  // of each output reach ORT.
+  void compute_with_output_allocator(OrtKernelContext *context,
+                                     const customop::InferenceState &state,
+                                     int64_t batch, int64_t padded) const;
 
-  // Inference state owns the artifact (clear ownership via unique_ptr)
+  // Loads an artifact into a runtime state with this session's file system
+  // and provider options.
+  // Null with the reason in `*error` when given; fatal otherwise.
+  std::unique_ptr<customop::InferenceState>
+  load_state(const std::vector<uint8_t> &artifact_bytes,
+             std::string *error = nullptr) const;
+  void warn_if_buckets_differ_from_options() const;
+
+  // Dynamic batch: the state this call runs. A specialization compiled for
+  // the batch; else, when the ops keep samples apart, the nearest larger
+  // bucket with `padded` set; else an exact specialization compiled now and
+  // kept (up to kMaxRuntimeSpecializations); else (inputs that disagree, a
+  // batch 0 whose outputs are not known, a failed or refused compile) the
+  // generic artifact, with a one-time warning per reason.
+  // `empty` is set when the batch is 0 and the empty outputs were already
+  // written (nothing to run).
+  const customop::InferenceState &select_state(OrtKernelContext *context,
+                                               int64_t &batch, int64_t &padded,
+                                               bool &empty) const;
+  bool write_empty_outputs(OrtKernelContext *context) const;
+  const customop::InferenceState *compile_batch(int64_t batch) const;
+
+  // Inference state owns the artifact (clear ownership via unique_ptr). The
+  // generic artifact, compiled for the model's own (possibly dynamic) shapes.
   std::unique_ptr<customop::InferenceState> inference_state_;
 
   // Metadata from EPContext (contains output shapes)
@@ -81,6 +115,44 @@ private:
   // Mutable because Compute() is const but lazy-init writes these once.
   mutable void *ep_perf_ev_start_ = nullptr;
   mutable void *ep_perf_ev_stop_ = nullptr;
+
+  // ---- Dynamic batch (metadata_.specializations(); see select_state) ----
+  std::shared_ptr<const morphizen::PassContext> context_;
+  customop::ArtifactKind artifact_kind_ = customop::ArtifactKind::LLVM_IR;
+  // Every input whose dim 0 is the batch: compiler input index, ONNX name and
+  // the shape recorded at compile time. Empty when dynamic batch is off.
+  struct BatchInput {
+    int index;
+    std::string name;
+    std::vector<int64_t> dims;
+  };
+  std::vector<BatchInput> batch_inputs_;
+  // Batch -> its state: the buckets compiled at session creation (`bucket`,
+  // the padding targets) plus batches compiled on first use. A null state is
+  // a bucket that failed to load or a batch whose compile failed (not
+  // retried); it runs the generic artifact or another bucket.
+  struct Specialization {
+    std::unique_ptr<customop::InferenceState> state;
+    bool bucket = false;
+  };
+  mutable std::map<int64_t, Specialization> specializations_;
+  // Each run-time compile keeps a full copy of the weights and takes seconds
+  // with the session locked, so a model whose batches are all new (every
+  // batch a padding refusal sends here) stops at this many; later ones run
+  // the generic artifact.
+  static constexpr size_t kMaxRuntimeSpecializations = 4;
+  mutable size_t runtime_compiled_ = 0;
+  mutable std::set<std::string> generic_warned_;
+  // Grow-only device scratch for padded inputs (one per batch input) and
+  // padded outputs (one per output index).
+  mutable std::vector<HostOutputScratch> pad_in_scratch_;
+  mutable std::vector<HostOutputScratch> pad_out_scratch_;
+
+  // Held for a whole Compute(). The runtime state, its output-allocator slot,
+  // pools and stream, and host_out_scratch_ are shared by every caller, so
+  // two concurrent Run calls on one session would corrupt each other's
+  // outputs.
+  mutable std::mutex compute_mutex_;
 };
 
 } // namespace mlir_compilation

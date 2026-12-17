@@ -35,6 +35,10 @@ table CompilationOptions {
   // through the runtime expert cache. The EP sets it from the provider option
   // qmoe_expert_offload.
   qmoe_expert_offload: bool = true;
+  // Compile for these static input shapes, each "<name>:<d0>x<d1>x..." with
+  // <name> the @main_graph argument's onnx.name (hip-specialize-main-graph-
+  // inputs). Empty: compile the shapes the model declares.
+  input_shapes: [string];
 }
 
 root_type CompilationOptions;

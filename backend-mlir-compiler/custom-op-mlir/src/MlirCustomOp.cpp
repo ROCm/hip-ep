@@ -15,12 +15,15 @@
 #include "metadata.pb.h"
 
 // Component headers
+#include "../../common/dynamic_batch.hpp"
+#include "../../level-1-pass/src/MlirCompiler.h"
 #include "HipDevice.h"
 #include "InferenceState.h"
 #include "hip/Compiler/RocMlir/RocMlirArtifactTarget.h"
 #include "hip/env.h" // shared cross-platform env reader (single Win32 call)
 #include "hip/init_config_abi.h"
 #include "hip/native_artifacts.h"
+#include "hip/timing.h"
 
 // HIPDNN_EP_PERF instrumentation dependencies
 #ifdef HIPDNN_EP_LINK_HIP_HOST
@@ -564,11 +567,13 @@ PerfSummaryPrinter g_perf_printer;
 //                             D2H-copies it into ORT's host buffer afterwards.
 // ===========================================================================
 
-// One deferred device->host copy for a host (CPU) output.
+// One deferred copy out of EP GPU scratch: a host (CPU) output, or the first
+// rows of a padded dynamic-batch output.
 struct PendingD2H {
   void *gpu_src;  // EP GPU scratch the DLL wrote into
-  void *host_dst; // ORT host output buffer
+  void *host_dst; // ORT output buffer
   size_t nbytes;
+  bool to_device = false; // ORT buffer is GPU memory (device-to-device copy)
 };
 
 // Per-Compute() context passed to the C callback via output_allocator_t.self.
@@ -586,6 +591,13 @@ struct OutputAllocatorCtx {
   std::vector<PendingD2H> pending_d2h; // filled during compute, consumed after
   // Output-completeness guard: which metadata outputs received an alloc call.
   std::vector<bool> allocated;
+  // Dynamic batch padding: the model runs `padded_rows` rows, ORT gets the
+  // first `rows` of each output through `pad_out_scratch` (0 = no padding).
+  int64_t rows = 0;
+  int64_t padded_rows = 0;
+  std::vector<HostOutputScratch> *pad_out_scratch = nullptr;
+  // First failure found inside the callback; thrown after the compute.
+  std::string error;
 };
 
 #ifdef HIPDNN_EP_LINK_HIP_HOST
@@ -639,6 +651,41 @@ void *output_allocate_cb(void *self, int64_t out_idx, const int64_t *shape,
     std::vector<int64_t> out_shape(shape, shape + rank);
 
     int ort_idx = (*octx->output_index_map)[static_cast<int>(out_idx)];
+#ifdef HIPDNN_EP_LINK_HIP_HOST
+    if (octx->padded_rows > 0) {
+      // A padded batch: the DLL writes all padded rows into EP scratch and
+      // ORT gets the real rows, which come first.
+      size_t padded_bytes = static_cast<size_t>(elem_size);
+      for (int64_t d : out_shape)
+        padded_bytes *= static_cast<size_t>(d);
+      void *gpu = ensure_host_out_slot(
+          *octx->pad_out_scratch, static_cast<size_t>(out_idx), padded_bytes);
+      octx->allocated[static_cast<size_t>(out_idx)] = true;
+      if (rank < 1 || shape[0] != octx->padded_rows) {
+        // The batch axis did not reach this output, which the independence
+        // analysis should have refused. A C callback cannot throw through the
+        // generated code, so let the model finish into scratch and fail the
+        // call afterwards (compute_with_output_allocator); the data is never
+        // copied out.
+        if (octx->error.empty())
+          octx->error =
+              "dynamic batch: output idx " + std::to_string(out_idx) +
+              " has dim 0 = " + std::to_string(rank < 1 ? -1 : shape[0]) +
+              ", expected the padded batch " +
+              std::to_string(octx->padded_rows);
+        return gpu;
+      }
+      out_shape[0] = octx->rows;
+      auto out_tensor = octx->ctx->GetOutput(ort_idx, out_shape);
+      octx->pending_d2h.push_back(
+          {gpu, out_tensor.GetTensorMutableRawData(),
+           padded_bytes / static_cast<size_t>(octx->padded_rows) *
+               static_cast<size_t>(octx->rows),
+           static_cast<int>(out_tensor.GetTensorMemoryInfo().GetDeviceType()) ==
+               TENSOR_MEMORY_GPU});
+      return gpu;
+    }
+#endif
     auto out_tensor = octx->ctx->GetOutput(ort_idx, out_shape);
     int mem_type =
         static_cast<int>(out_tensor.GetTensorMemoryInfo().GetDeviceType());
@@ -696,13 +743,77 @@ MlirCustomOp::MlirCustomOp(
   // Precompute index mappings (compiler order -> ORT kernel context order)
   input_index_map_ = build_input_index_map(*meta_def);
   output_index_map_ = build_output_index_map(metadata_.outputs(), *meta_def);
+  context_ = context;
+  artifact_kind_ = determine_artifact_kind(metadata_.artifact_format());
+  auto artifact_bytes =
+      load_artifact_from_epcontext(context, metadata_.artifact_filename());
+  customop::useSelectedHipDevice();
+  inference_state_ = load_state(artifact_bytes);
+
+  // Dynamic batch: the artifacts compiled for one batch each.
+  if (!metadata_.source_bytecode().empty() ||
+      !metadata_.specializations().empty()) {
+    for (int i = 0; i < meta_def->inputs_size(); ++i)
+      for (const auto &input : metadata_.inputs())
+        if (input.name() == meta_def->inputs(i) && input.shape_size() > 0 &&
+            input.shape(0) == -1)
+          batch_inputs_.push_back(
+              {i, input.name(), {input.shape().begin(), input.shape().end()}});
+    for (const auto &spec : metadata_.specializations()) {
+      std::string error;
+      Specialization &slot = specializations_[spec.batch()];
+      slot.bucket = true;
+      slot.state = load_state(
+          load_artifact_from_epcontext(context, spec.artifact_filename()),
+          &error);
+      if (!slot.state)
+        LOG(WARNING) << "dynamic batch: bucket " << spec.batch()
+                     << " could not be loaded and runs the generic artifact "
+                        "or another bucket: "
+                     << error;
+    }
+    MY_LOG(1) << "dynamic batch: " << specializations_.size() << " buckets, "
+              << batch_inputs_.size() << " batch inputs, "
+              << (metadata_.batch_independent() ? "padding allowed"
+                                                : "no padding");
+    warn_if_buckets_differ_from_options();
+  }
+}
+
+// An EPContext model carries the buckets it was built with, whatever this
+// session asks for: a session that sets max_dynamic_batch / compile_batches
+// and loads a model built with other buckets would otherwise serve its
+// batches differently without a word. (ORT's compatibility-info hook cannot
+// report it: MorphiZen's validation only asks backend plugins, and this
+// backend has none.)
+void MlirCustomOp::warn_if_buckets_differ_from_options() const {
+  const auto request = mlir_compiler_utils::readDynamicBatchRequest(
+      [&](const char *option, const char *env) {
+        auto value = context_->get_provider_option(option);
+        return value ? *value : hipdnn_ep::env_string(env);
+      });
+  std::string compiled, wanted;
+  for (const auto &[batch, spec] : specializations_)
+    if (spec.bucket)
+      compiled += (compiled.empty() ? "" : ",") + std::to_string(batch);
+  for (size_t batch : request.buckets)
+    wanted += (wanted.empty() ? "" : ",") + std::to_string(batch);
+  if (!wanted.empty() && wanted != compiled)
+    LOG(WARNING) << "dynamic batch: this session asks for buckets " << wanted
+                 << " but the compiled model holds " << compiled
+                 << "; the model's buckets are used";
+}
+
+std::unique_ptr<customop::InferenceState>
+MlirCustomOp::load_state(const std::vector<uint8_t> &artifact_bytes,
+                         std::string *error) const {
   // Get FileSystem from PassContext for constants file resolution.
   // const_cast follows the established morphizen pattern (custom_op_imp.hpp).
   auto fs =
-      const_cast<morphizen::PassContext *>(context.get())->get_file_system();
+      const_cast<morphizen::PassContext *>(context_.get())->get_file_system();
   // The config borrows `options`, so it must outlive the create() call below.
   using ProviderOptionMap = std::map<std::string, std::string>;
-  auto options = context->get_all_provider_options();
+  auto options = context_->get_all_provider_options();
   hipdnn_ep_init_config config{
       &options,
       [](void *self) -> size_t {
@@ -721,21 +832,20 @@ MlirCustomOp::MlirCustomOp(
         *key = it->first.c_str();
         *value = it->second.c_str();
       }};
-  auto artifact_bytes =
-      load_artifact_from_epcontext(context, metadata_.artifact_filename());
-  auto kind = determine_artifact_kind(metadata_.artifact_format());
-  customop::useSelectedHipDevice();
-  inference_state_ =
-      customop::InferenceState::create(artifact_bytes, fs.get(), &config, kind);
+  return customop::InferenceState::create(artifact_bytes, fs.get(), &config,
+                                          artifact_kind_, error);
 }
 
 MlirCustomOp::~MlirCustomOp() {
 #ifdef HIPDNN_EP_LINK_HIP_HOST
-  // Free the host-output GPU scratch (one buffer per host output index).
-  // No-op when every output was GPU-aliased (the vector stays empty).
-  for (const HostOutputScratch &slot : host_out_scratch_)
-    if (slot.ptr)
-      (void)hipFree(slot.ptr);
+  // Free the host-output GPU scratch (one buffer per host output index) and the
+  // dynamic-batch padding scratch (inputs and outputs). No-op for a vector that
+  // stayed empty.
+  for (const std::vector<HostOutputScratch> *scratch :
+       {&host_out_scratch_, &pad_in_scratch_, &pad_out_scratch_})
+    for (const HostOutputScratch &slot : *scratch)
+      if (slot.ptr)
+        (void)hipFree(slot.ptr);
 
   // Release the lazy-allocated HIPDNN_EP_PERF event pair. Created on first
   // perf-enabled Compute() and reused for the session lifetime; nullptr here
@@ -761,7 +871,8 @@ MlirCustomOp::~MlirCustomOp() {
 // graph output an ORT (or GPU-scratch) buffer; host outputs are D2H-copied
 // afterwards. See the OutputAllocatorCtx / output_allocate_cb block above.
 void MlirCustomOp::compute_with_output_allocator(
-    OrtKernelContext *context) const {
+    OrtKernelContext *context, const customop::InferenceState &state,
+    int64_t batch, int64_t padded) const {
   MY_LOG(2) << "MlirCustomOp::compute_with_output_allocator()";
 
 #ifdef HIPDNN_EP_LINK_HIP_HOST
@@ -775,10 +886,45 @@ void MlirCustomOp::compute_with_output_allocator(
   EpPerfTimer::clock::time_point t_after_in{};
   if (perf)
     timer.emplace(ep_perf_ev_start_, ep_perf_ev_stop_,
-                  static_cast<hipStream_t>(inference_state_->get_stream_raw()));
+                  static_cast<hipStream_t>(state.get_stream_raw()));
 #endif
 
   auto inputs = marshal_input_tensors(context, input_index_map_);
+#ifdef HIPDNN_EP_LINK_HIP_HOST
+  // A padded batch: each batch input runs from device scratch holding its
+  // rows followed by zero rows. The 2-arg compute is synchronous, so the
+  // scratch is free again by the next call.
+  if (padded > 0) {
+    for (size_t k = 0; k < batch_inputs_.size(); ++k) {
+      const size_t idx = static_cast<size_t>(batch_inputs_[k].index);
+      tensor_t &t = inputs.tensors[idx];
+      std::vector<int64_t> &shape = inputs.shapes[idx];
+      size_t row = t.element_size;
+      for (size_t d = 1; d < shape.size(); ++d)
+        row *= static_cast<size_t>(shape[d]);
+      const size_t real = row * static_cast<size_t>(batch);
+      const size_t total = row * static_cast<size_t>(padded);
+      char *dst =
+          static_cast<char *>(ensure_host_out_slot(pad_in_scratch_, k, total));
+      hipError_t e =
+          hipMemcpy(dst, t.data, real,
+                    t.memory_type == TENSOR_MEMORY_GPU ? hipMemcpyDeviceToDevice
+                                                       : hipMemcpyHostToDevice);
+      if (e == hipSuccess)
+        e = hipMemset(dst + real, 0, total - real);
+      if (e != hipSuccess)
+        throw std::runtime_error(std::string("dynamic batch: padding input ") +
+                                 batch_inputs_[k].name +
+                                 " failed: " + hipGetErrorString(e));
+      t.data = dst;
+      t.memory_type = TENSOR_MEMORY_GPU;
+      shape[0] = padded;
+    }
+  }
+#else
+  (void)batch;
+  (void)padded;
+#endif
 #ifdef HIPDNN_EP_LINK_HIP_HOST
   if (perf)
     t_after_in = EpPerfTimer::clock::now();
@@ -791,18 +937,23 @@ void MlirCustomOp::compute_with_output_allocator(
   octx.output_index_map = &output_index_map_;
   octx.host_out_scratch = &host_out_scratch_;
   octx.allocated.assign(metadata_.outputs().size(), false);
+  if (padded > 0) {
+    octx.rows = batch;
+    octx.padded_rows = padded;
+    octx.pad_out_scratch = &pad_out_scratch_;
+  }
 
   output_allocator_t alloc;
   alloc.self = &octx;
   alloc.allocate = &output_allocate_cb;
-  inference_state_->set_output_allocator(&alloc);
+  state.set_output_allocator(&alloc);
 
 #ifdef HIPDNN_EP_LINK_HIP_HOST
   if (perf)
     timer->record_start();
 #endif
 
-  int ret = inference_state_->compute(&inputs.span);
+  int ret = state.compute(&inputs.span);
 
 #ifdef HIPDNN_EP_LINK_HIP_HOST
   if (perf)
@@ -811,8 +962,10 @@ void MlirCustomOp::compute_with_output_allocator(
 
   // Clear before octx leaves scope so a stale self pointer can never be used by
   // a later call (e.g. the next Compute() before it reinstalls its own ctx).
-  inference_state_->set_output_allocator(nullptr);
+  state.set_output_allocator(nullptr);
 
+  if (!octx.error.empty())
+    throw std::runtime_error(octx.error);
   if (ret != 0) {
     // Do not copy or publish outputs after a runtime admission/kernel failure.
     // The EP Compute callback converts this exception to an OrtStatus.
@@ -840,8 +993,9 @@ void MlirCustomOp::compute_with_output_allocator(
   // Deferred host-output copies. The 2-arg interface already stream-synced, so
   // the GPU scratch holds final data; a blocking hipMemcpy is safe.
   for (const auto &p : octx.pending_d2h) {
-    hipError_t e =
-        hipMemcpy(p.host_dst, p.gpu_src, p.nbytes, hipMemcpyDeviceToHost);
+    hipError_t e = hipMemcpy(p.host_dst, p.gpu_src, p.nbytes,
+                             p.to_device ? hipMemcpyDeviceToDevice
+                                         : hipMemcpyDeviceToHost);
     if (e != hipSuccess) {
       LOG(FATAL) << "output allocator: D2H copy of " << p.nbytes
                  << " bytes failed: " << hipGetErrorString(e);
@@ -859,11 +1013,10 @@ void MlirCustomOp::compute_with_output_allocator(
     const double outer_start_us = std::chrono::duration<double, std::micro>(
                                       timer->t_enter().time_since_epoch())
                                       .count();
-    inference_state_->add_cpu_profile("[outer] Compute", outer_start_us,
-                                      s.wall_ms);
+    state.add_cpu_profile("[outer] Compute", outer_start_us, s.wall_ms);
     // Resolve the per-op table AFTER the timing window closes (see the
     // flush_op_profile contract -- keeps the resolve cost out of wall_ms).
-    inference_state_->flush_op_profile();
+    state.flush_op_profile();
   }
 #endif
 
@@ -872,7 +1025,15 @@ void MlirCustomOp::compute_with_output_allocator(
 
 void MlirCustomOp::Compute(const OrtApi *api, OrtKernelContext *context) const {
   MY_LOG(2) << "MlirCustomOp::Compute() called";
+  std::lock_guard<std::mutex> lock(compute_mutex_);
   customop::useSelectedHipDevice();
+  int64_t batch = 0;
+  int64_t padded = 0;
+  bool empty = false;
+  const customop::InferenceState &state =
+      select_state(context, batch, padded, empty);
+  if (empty)
+    return;
 
   // Tell the runtime that a new forward pass is starting so per-Compute()
   // caches (currently the GQA seqlens_k cache) are invalidated. No-op if
@@ -882,13 +1043,159 @@ void MlirCustomOp::Compute(const OrtApi *api, OrtKernelContext *context) const {
   // passes. The mismatch is detected at session creation and produces a
   // LOG(WARNING). The call is a single cached indirect dispatch, so
   // leaving it on the fast path costs ~1 ns.
-  inference_state_->begin_compute();
+  state.begin_compute();
 
   // Does everything: input marshaling, in-graph output allocation via the
   // callback, post-compute host D2H, and (when HIPDNN_EP_PERF is set) its own
   // timing + per-op profile flush.
-  compute_with_output_allocator(context);
+  compute_with_output_allocator(context, state, batch, padded);
   MY_LOG(2) << "Compute completed successfully";
+}
+
+const customop::InferenceState &
+MlirCustomOp::select_state(OrtKernelContext *context, int64_t &batch,
+                           int64_t &padded, bool &empty) const {
+  if (batch_inputs_.empty())
+    return *inference_state_;
+  Ort::KernelContext ctx(context);
+  std::vector<int64_t> dims;
+  std::string listed; // "x=3, y=2", for the warning
+  for (const BatchInput &input : batch_inputs_) {
+    std::vector<int64_t> shape = ctx.GetInput(input_index_map_[input.index])
+                                     .GetTensorTypeAndShapeInfo()
+                                     .GetShape();
+    dims.push_back(shape.empty() ? -1 : shape[0]);
+    listed += (listed.empty() ? "" : ", ") + input.name + "=" +
+              std::to_string(dims.back());
+  }
+  const int64_t b = dims[0];
+  std::string generic; // why the generic artifact runs, when it does
+  if (b < 0 || std::any_of(dims.begin(), dims.end(),
+                           [&](int64_t d) { return d != b; })) {
+    generic = "the batch inputs disagree on the batch (" + listed + ")";
+  } else if (b == 0) {
+    // Nothing to compute, and the generic runtime kernels reject an empty
+    // buffer. When the outputs' shapes are known, the answer is empty outputs.
+    if (write_empty_outputs(context)) {
+      empty = true;
+      return *inference_state_;
+    }
+    generic = "batch 0";
+  } else {
+    auto exact = specializations_.find(b);
+    if (exact != specializations_.end() && exact->second.state)
+      return *exact->second.state;
+#ifdef HIPDNN_EP_LINK_HIP_HOST
+    // The smallest bucket above b, when no op mixes samples.
+    if (metadata_.batch_independent())
+      for (auto it = specializations_.upper_bound(b);
+           it != specializations_.end(); ++it)
+        if (it->second.bucket && it->second.state) {
+          batch = b;
+          padded = it->first;
+          return *it->second.state;
+        }
+#endif
+    generic = "batch " + std::to_string(b);
+    if (exact == specializations_.end()) {
+      if (runtime_compiled_ >= kMaxRuntimeSpecializations)
+        generic += " (the limit of " +
+                   std::to_string(kMaxRuntimeSpecializations) +
+                   " compiles at run time is reached)";
+      else if (const customop::InferenceState *compiled = compile_batch(b))
+        return *compiled;
+    }
+  }
+  if (generic_warned_.insert(generic).second)
+    LOG(WARNING) << "dynamic batch: " << generic
+                 << ": running the artifact compiled for dynamic shapes, which "
+                    "has no rocMLIR kernels and is much slower";
+  return *inference_state_;
+}
+
+// Gives every output the empty tensor a batch of 0 produces. Possible when the
+// ops keep samples apart (so every output's dim 0 is the batch, which
+// isBatchIndependent checks) and the other dims of every output are static.
+bool MlirCustomOp::write_empty_outputs(OrtKernelContext *context) const {
+  if (!metadata_.batch_independent())
+    return false;
+  std::vector<std::vector<int64_t>> shapes;
+  for (const auto &output : metadata_.outputs()) {
+    std::vector<int64_t> shape(output.shape().begin(), output.shape().end());
+    if (shape.empty() || shape[0] != -1 ||
+        std::any_of(shape.begin() + 1, shape.end(),
+                    [](int64_t d) { return d < 0; }))
+      return false;
+    shape[0] = 0;
+    shapes.push_back(std::move(shape));
+  }
+  Ort::KernelContext ctx(context);
+  for (size_t i = 0; i < shapes.size(); ++i)
+    ctx.GetOutput(output_index_map_[i], shapes[i]);
+  return true;
+}
+
+// Compile an exact specialization for `batch` from the kept bytecode, as the
+// buckets were compiled at session creation, with the rocMLIR settings the
+// buckets were built with (not this session's: an EPContext model can be
+// loaded under other ones). Blocks this call (and, through compute_mutex_,
+// every other call on the session) for the compile. Null when it cannot or
+// fails, which is not retried for that batch: the caller runs the generic
+// artifact, so a compile that fails (out of memory, a bad shape) does not take
+// the session down.
+const customop::InferenceState *
+MlirCustomOp::compile_batch(int64_t batch) const {
+  // No kept bytecode: the model holds ORT-memory initializers (see
+  // compile_batch_specializations), or only the buckets were asked for.
+  if (metadata_.source_bytecode().empty())
+    return nullptr;
+  Specialization &slot = specializations_[batch];
+  const auto start = std::chrono::steady_clock::now();
+  try {
+    if (!context_->open_file_for_read(metadata_.source_bytecode())) {
+      LOG(WARNING) << "dynamic batch: " << metadata_.source_bytecode()
+                   << " is missing; cannot compile batch " << batch;
+      return nullptr;
+    }
+    std::vector<uint8_t> source =
+        load_artifact_from_epcontext(context_, metadata_.source_bytecode());
+    hipdnn::level1pass::CompilationConfig config =
+        hipdnn::level1pass::MlirCompiler::loadConfig(*context_);
+    config.rocMlir.enabled = metadata_.specialization_rocmlir();
+    config.rocMlir.autotune = metadata_.specialization_autotune();
+    config.rocMlir.autotuneFromOption = true;
+    for (const BatchInput &input : batch_inputs_)
+      config.inputShapes.push_back(
+          mlir_compiler_utils::inputShapeSpec(input.name, input.dims, batch));
+    auto fs =
+        const_cast<morphizen::PassContext *>(context_.get())->get_file_system();
+    auto artifact = hipdnn::level1pass::MlirCompiler::compileFromBytecode(
+        std::string(source.begin(), source.end()), config, fs.get());
+    if (!artifact) {
+      LOG(WARNING) << "dynamic batch: compiling batch " << batch << " failed";
+      return nullptr;
+    }
+    std::string error;
+    slot.state = load_state(artifact->bytes, &error);
+    if (!slot.state) {
+      LOG(WARNING) << "dynamic batch: batch " << batch
+                   << " compiled but could not be loaded: " << error;
+      return nullptr;
+    }
+  } catch (const std::exception &e) {
+    LOG(WARNING) << "dynamic batch: compiling batch " << batch
+                 << " failed: " << e.what();
+    return nullptr;
+  }
+  ++runtime_compiled_;
+  const double seconds =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
+          .count();
+  LOG(INFO) << "dynamic batch: compiled batch " << batch << " on first use in "
+            << seconds << " s";
+  TIMING_LOG("[dynamic-batch] compiled batch %lld: %.3fs\n",
+             static_cast<long long>(batch), seconds);
+  return slot.state.get();
 }
 
 } // namespace mlir_compilation
