@@ -3,8 +3,9 @@
  * Licensed under the MIT License.
  */
 
-#include "Patterns.h"
+#include "Conversion/TorchToHip/Patterns.h"
 
+#include "hip/Conversion/HipConversionUtils.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -28,10 +29,9 @@ FailureOr<std::pair<Value, Value>>
 lowerFullAxisSort(Operation *op, Value input, Value dim, Value descending,
                   RankedTensorType valuesType, RankedTensorType indicesType,
                   ConversionPatternRewriter &rewriter) {
-  auto function = op->getParentOfType<func::FuncOp>();
-  if (!function || function.getNumArguments() == 0 ||
-      !isa<hip::ContextType>(function.getArgument(0).getType()))
-    return op->emitOpError("requires a leading HIP context argument");
+  FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+  if (failed(ctxOrFailure))
+    return failure();
 
   auto inputType = dyn_cast<RankedTensorType>(input.getType());
   if (!inputType || valuesType != inputType || !indicesType ||
@@ -40,28 +40,30 @@ lowerFullAxisSort(Operation *op, Value input, Value dim, Value descending,
       !llvm::all_of(inputType.getShape(), [](int64_t d) { return d > 0; }) ||
       (!inputType.getElementType().isF16() &&
        !inputType.getElementType().isF32()))
-    return op->emitOpError(
-        "requires static FP16 or FP32 values and i64 indices");
+    return rewriter.notifyMatchFailure(
+        op, "requires static FP16 or FP32 values and i64 indices");
 
   int64_t rank = inputType.getRank();
   int64_t axis;
   bool isDescending;
   if (!matchPattern(dim, Torch::m_TorchConstantInt(&axis)) ||
       !matchPattern(descending, Torch::m_TorchConstantBool(&isDescending)))
-    return op->emitOpError("requires a constant sort dim and descending flag");
+    return rewriter.notifyMatchFailure(
+        op, "requires a constant sort dim and descending flag");
   if (axis < 0)
     axis += rank;
   if (rank < 1 || rank > 8 || axis != rank - 1)
-    return op->emitOpError("requires a last-axis sort of rank up to eight");
+    return rewriter.notifyMatchFailure(
+        op, "requires a last-axis sort of rank up to eight");
   int64_t length = inputType.getDimSize(axis);
   // The full GPU sorter supports NaNs. The small TopK selector does not
   // order them, and the full sorter pads to a signed 32-bit power of two.
   if (length <= 256 || length > (int64_t{1} << 30))
-    return op->emitOpError(
-        "requires a last axis supported by the full GPU sorter");
+    return rewriter.notifyMatchFailure(
+        op, "requires a last axis supported by the full GPU sorter");
 
   Location loc = op->getLoc();
-  Value context = function.getArgument(0);
+  Value context = *ctxOrFailure;
   auto kType = RankedTensorType::get({}, rewriter.getI64Type());
   auto kAttr = DenseElementsAttr::get(kType, APInt(64, length));
   Value k = hip::ConstantOp::create(rewriter, loc, kType, kAttr).getResult();
@@ -110,13 +112,14 @@ class TopkLowering : public OpConversionPattern<Torch::AtenTopkOp> {
         !matchPattern(op.getDim(), Torch::m_TorchConstantInt(&axis)) ||
         !matchPattern(op.getLargest(), Torch::m_TorchConstantBool(&largest)) ||
         !matchPattern(op.getSorted(), Torch::m_TorchConstantBool(&sorted)))
-      return op.emitOpError("requires constant topk arguments");
+      return rewriter.notifyMatchFailure(op,
+                                         "requires constant topk arguments");
     if (!type ||
         !Torch::isValidDim(Torch::toPositiveDim(axis, type.getRank()),
                            type.getRank()) ||
         k != type.getDimSize(Torch::toPositiveDim(axis, type.getRank())))
-      return op.emitOpError(
-          "requires k equal to the length of the selected axis");
+      return rewriter.notifyMatchFailure(
+          op, "requires k equal to the length of the selected axis");
     auto result = lowerFullAxisSort(op, input, op.getDim(), op.getLargest(),
                                     valuesType, indicesType, rewriter);
     if (failed(result))
@@ -154,7 +157,7 @@ class ArgsortLowering : public OpConversionPattern<Torch::AtenArgsortOp> {
                   ConversionPatternRewriter &rewriter) const override {
     auto valuesType = dyn_cast<RankedTensorType>(adaptor.getSelf().getType());
     if (!valuesType)
-      return op.emitOpError("requires a ranked tensor input");
+      return rewriter.notifyMatchFailure(op, "requires a ranked tensor input");
     auto indicesType =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     auto result = lowerFullAxisSort(op, adaptor.getSelf(), op.getDim(),
@@ -178,10 +181,8 @@ class StableSortOperatorLowering
   LogicalResult
   matchAndRewrite(Torch::OperatorOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    StringRef name = op.getName();
-    name.consume_front("torch.");
-    bool isSort = name == "aten.sort.stable";
-    bool isArgsort = name == "aten.argsort.stable";
+    bool isSort = hip::pytorch::isAtenOperator(op, "aten.sort.stable");
+    bool isArgsort = hip::pytorch::isAtenOperator(op, "aten.argsort.stable");
     if ((!isSort && !isArgsort) || op->getNumOperands() != 4 ||
         op->getNumResults() != (isSort ? 2 : 1) || op->getNumRegions() != 0)
       return failure();
@@ -189,7 +190,7 @@ class StableSortOperatorLowering
     bool stable = false;
     if (!isa<Torch::NoneType>(op->getOperand(1).getType()) &&
         !matchPattern(op->getOperand(1), Torch::m_TorchConstantBool(&stable)))
-      return op->emitOpError("requires a constant stable flag");
+      return rewriter.notifyMatchFailure(op, "requires a constant stable flag");
     if (stable)
       return op->emitOpError(
           "stable=True is not supported: hip.top_k does not keep equal "

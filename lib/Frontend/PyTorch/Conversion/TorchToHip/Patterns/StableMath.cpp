@@ -3,8 +3,9 @@
  * Licensed under the MIT License.
  */
 
-#include "Patterns.h"
+#include "Conversion/TorchToHip/Patterns.h"
 
+#include "hip/Conversion/HipConversionUtils.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -125,11 +126,10 @@ class StableMathLowering : public OpConversionPattern<TorchOp> {
                : type != result))
       return rewriter.notifyMatchFailure(
           op, "requires a static FP32 tensor of rank at most four");
-    auto function = op->template getParentOfType<func::FuncOp>();
-    if (!function || function.getNumArguments() == 0 ||
-        !isa<hip::ContextType>(function.getArgument(0).getType()))
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
       return failure();
-    FloatMath math(rewriter, op.getLoc(), function.getArgument(0), type);
+    FloatMath math(rewriter, op.getLoc(), *ctxOrFailure, type);
 
     if constexpr (std::is_same_v<TorchOp, Torch::AtenLog1pOp>) {
       rewriter.replaceOp(op, math.log1p(input));

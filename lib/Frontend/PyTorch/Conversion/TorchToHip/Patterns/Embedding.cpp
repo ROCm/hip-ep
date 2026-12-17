@@ -3,8 +3,9 @@
  * Licensed under the MIT License.
  */
 
-#include "Patterns.h"
+#include "Conversion/TorchToHip/Patterns.h"
 
+#include "hip/Conversion/HipConversionUtils.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -59,10 +60,9 @@ class EmbeddingLowering : public OpConversionPattern<Torch::AtenEmbeddingOp> {
       return rewriter.notifyMatchFailure(
           op, "requires a constant padding index and default gradient options");
 
-    auto function = op->getParentOfType<func::FuncOp>();
-    if (!function || function.getNumArguments() == 0 ||
-        !isa<hip::ContextType>(function.getArgument(0).getType()))
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
 
     // Forward embedding reads the padding row like any other row. This
     // prototype requires IDs within the weight table.
@@ -70,8 +70,8 @@ class EmbeddingLowering : public OpConversionPattern<Torch::AtenEmbeddingOp> {
     Value init = tensor::EmptyOp::create(rewriter, loc, shape,
                                          resultType.getElementType());
     auto gather =
-        hip::GatherOp::create(rewriter, loc, function.getArgument(0), weight,
-                              indices, init, rewriter.getI64IntegerAttr(0));
+        hip::GatherOp::create(rewriter, loc, *ctxOrFailure, weight, indices,
+                              init, rewriter.getI64IntegerAttr(0));
     rewriter.replaceOp(op, gather->getResults());
     return success();
   }

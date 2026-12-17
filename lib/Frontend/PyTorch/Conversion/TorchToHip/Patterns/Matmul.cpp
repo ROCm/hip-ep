@@ -3,8 +3,9 @@
  * Licensed under the MIT License.
  */
 
-#include "Patterns.h"
+#include "Conversion/TorchToHip/Patterns.h"
 
+#include "hip/Conversion/HipConversionUtils.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -25,10 +26,9 @@ class MatmulLowering : public OpConversionPattern<TorchOp> {
   LogicalResult
   matchAndRewrite(TorchOp op, typename Base::OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto function = op->template getParentOfType<func::FuncOp>();
-    if (!function || function.getNumArguments() == 0 ||
-        !isa<hip::ContextType>(function.getArgument(0).getType()))
-      return op.emitOpError("requires a leading HIP context argument");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
 
     Value lhs = adaptor.getSelf();
     Value rhs;
@@ -43,25 +43,28 @@ class MatmulLowering : public OpConversionPattern<TorchOp> {
             op.getResult());
     if (!isSupportedShape(lhsType) || !isSupportedShape(rhsType) ||
         !isSupportedShape(resultType))
-      return op.emitOpError("requires positive static rank-")
-             << Rank << " tensors";
+      return rewriter.notifyMatchFailure(
+          op, "requires positive static tensors of the "
+              "pattern's rank");
 
     Type element = lhsType.getElementType();
     if ((!element.isF16() && !element.isF32()) ||
         rhsType.getElementType() != element ||
         resultType.getElementType() != element)
-      return op.emitOpError("requires matching FP16 or FP32 tensor types");
+      return rewriter.notifyMatchFailure(
+          op, "requires matching FP16 or FP32 tensor types");
 
     if (lhsType.getDimSize(Rank - 1) != rhsType.getDimSize(Rank - 2) ||
         resultType.getDimSize(Rank - 2) != lhsType.getDimSize(Rank - 2) ||
         resultType.getDimSize(Rank - 1) != rhsType.getDimSize(Rank - 1) ||
         lhsType.getShape().drop_back(2) != rhsType.getShape().drop_back(2) ||
         resultType.getShape().drop_back(2) != lhsType.getShape().drop_back(2))
-      return op.emitOpError("has incompatible matrix or batch dimensions");
+      return rewriter.notifyMatchFailure(
+          op, "has incompatible matrix or batch dimensions");
 
     Value init = tensor::EmptyOp::create(rewriter, op.getLoc(),
                                          resultType.getShape(), element);
-    SmallVector<Value> operands{function.getArgument(0), lhs, rhs, init};
+    SmallVector<Value> operands{*ctxOrFailure, lhs, rhs, init};
     SmallVector<NamedAttribute> attrs{
         rewriter.getNamedAttr("transA", rewriter.getI64IntegerAttr(0)),
         rewriter.getNamedAttr("transB", rewriter.getI64IntegerAttr(0))};
@@ -111,11 +114,10 @@ class LinearLowering : public OpConversionPattern<Torch::AtenLinearOp> {
         outputType.getDimSize(1) != weightType.getDimSize(0))
       return rewriter.notifyMatchFailure(op,
                                          "incompatible linear shapes or dtype");
-    auto function = op->getParentOfType<func::FuncOp>();
-    if (!function || function.getNumArguments() == 0 ||
-        !isa<hip::ContextType>(function.getArgument(0).getType()))
-      return rewriter.notifyMatchFailure(op, "requires leading HIP context");
-    SmallVector<Value> operands{function.getArgument(0), input, weight};
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    SmallVector<Value> operands{*ctxOrFailure, input, weight};
     if (!adaptor.getBias().empty()) {
       Value bias = adaptor.getBias().front();
       auto biasType = dyn_cast<RankedTensorType>(bias.getType());
