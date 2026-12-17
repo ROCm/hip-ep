@@ -1,5 +1,22 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
+
+// RUN: hip-mlir-opt %s --hip-add-context-arg --convert-torch-to-hip | FileCheck %s
+
+// Lowering check: cartesian index.
+// CHECK-LABEL: func.func @main(
+// CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context
+// CHECK: hip.constant {value = dense<[0, 1]> : tensor<2xi64>} : tensor<2xi64>
+// CHECK: hip.constant {value = dense<[{{\[}}0], [1]]> : tensor<2x1xi64>} : tensor<2x1xi64>
+// CHECK: hip.constant {value = dense<[0, 1, 2, 3, 4, 5]> : tensor<6xi64>} : tensor<6xi64>
+// CHECK: hip.constant {value = dense<[0.000000e+00, 1.000000e+00, 2.000000e+00, 3.000000e+00, 4.000000e+00, 5.000000e+00]> : tensor<6xf32>} : tensor<6xf32>
+// CHECK: hip.constant {value = dense<[0.000000e+00, 5.000000e-01, 1.000000e+00, 1.500000e+00, 2.000000e+00, 2.500000e+00]> : tensor<6xf32>} : tensor<6xf32>
+// CHECK: hip.constant {value = dense<[0, 0, 1, 1, 2, 2]> : tensor<6xi64>} : tensor<6xi64>
+// CHECK: hip.constant {value = dense<[0, 0, 1, 1, 2, 2]> : tensor<6xi64>} : tensor<6xi64>
+// CHECK: hip.gather([[CTX]]) ins({{.*}}, {{.*}} : tensor<2x3xf32>, tensor<6xi64>) outs({{.*}} : tensor<2x6xf32>) {axis = 1 : i64} : tensor<2x6xf32>
+// CHECK: return {{.*}} : tensor<2x6xf32>
+// CHECK-NOT: torch.
+
 module {
   func.func @main(%input: !torch.vtensor<[2,3],f32>) -> !torch.vtensor<[2,6],f32> {
     %cpu = torch.constant.device "cpu"
