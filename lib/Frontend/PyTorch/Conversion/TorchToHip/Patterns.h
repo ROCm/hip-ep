@@ -75,6 +75,12 @@ llvm::ArrayRef<llvm::StringLiteral> getLoweredTorchOperators();
 /// capability document omits.
 bool isAtenOperator(torch::Torch::OperatorOp op, llvm::StringRef name);
 
+/// True if `op` is the listed `torch.operator` called `name` (see
+/// isAtenOperator) with `numOperands` operands, `numResults` results and no
+/// regions. Every `torch.operator` pattern starts with this check.
+bool matchAtenOperator(torch::Torch::OperatorOp op, llvm::StringRef name,
+                       unsigned numOperands, unsigned numResults);
+
 /// Rewrites unregistered composite ATen operators (`torch.operator`) into
 /// registered Torch ops that the other patterns lower.
 void populateOperatorDecompositionPatterns(RewritePatternSet &patterns,

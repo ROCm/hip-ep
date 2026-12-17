@@ -153,10 +153,9 @@ class Linear1dOperatorLowering : public OpConversionPattern<Torch::OperatorOp> {
   LogicalResult
   matchAndRewrite(Torch::OperatorOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    if ((!hip::pytorch::isAtenOperator(op, "aten.upsample_linear1d") &&
-         !hip::pytorch::isAtenOperator(op, "aten.upsample_linear1d.vec")) ||
-        op->getNumOperands() != 4 || op->getNumResults() != 1 ||
-        op->getNumRegions() != 0)
+    if (!hip::pytorch::matchAtenOperator(op, "aten.upsample_linear1d", 4, 1) &&
+        !hip::pytorch::matchAtenOperator(op, "aten.upsample_linear1d.vec", 4,
+                                         1))
       return failure();
     bool align;
     if (!matchPattern(op->getOperand(2), Torch::m_TorchConstantBool(&align)) ||

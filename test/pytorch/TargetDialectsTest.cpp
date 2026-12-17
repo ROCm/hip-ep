@@ -17,14 +17,11 @@
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Parser/Parser.h"
 
-#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/raw_ostream.h"
-
-#include <iterator>
 
 int main(int argc, char **argv) {
   if (argc == 2 && llvm::StringRef(argv[1]) == "--capabilities") {
@@ -45,14 +42,23 @@ int main(int argc, char **argv) {
             "aten.scaled_dot_product_attention" ||
         !hash || hash->size() != 64)
       return 1;
+    // The table only has to be sorted, unique and list the names the
+    // fixtures use, so a change that adds a name does not edit this check.
     auto *operators = root->getArray("operators");
-    const llvm::StringRef expectedOperators[] = {
-        "aten._weight_norm", "aten.concat", "aten.diff",
-        "aten.upsample_linear1d", "aten.upsample_linear1d.vec"};
-    if (!operators || operators->size() != std::size(expectedOperators))
+    if (!operators)
       return 1;
-    for (auto [actual, expected] : llvm::zip(*operators, expectedOperators))
-      if (actual.getAsString() != expected)
+    llvm::StringSet<> operatorNames;
+    llvm::StringRef previous;
+    for (const auto &entry : *operators) {
+      auto name = entry.getAsString();
+      if (!name || *name <= previous)
+        return 1;
+      previous = *name;
+      operatorNames.insert(*name);
+    }
+    for (llvm::StringRef required : {"aten._weight_norm", "aten.concat",
+                                     "aten.diff", "aten.upsample_linear1d.vec"})
+      if (!operatorNames.contains(required))
         return 1;
     llvm::StringSet<> loweredNames;
     for (const auto &op : *lowered)

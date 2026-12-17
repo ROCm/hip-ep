@@ -4,9 +4,10 @@
  */
 
 // An unregistered composite ATen op arrives from the importer as
-// `torch.operator "torch.aten.<name>"`. Each such op listed in
-// `loweredTorchOperators` is rewritten here into registered Torch ops, and the
-// dialect conversion then legalizes those ops with their existing lowerings.
+// `torch.operator "torch.aten.<name>"`. The ops concat, _weight_norm and diff
+// (names listed in TorchOperators.cpp) are rewritten here into registered Torch
+// ops, and the dialect conversion then legalizes those ops with their existing
+// lowerings.
 // Dtype, shape and runtime-support checks therefore stay in one place; if any
 // created op is rejected, the rewrite is rolled back and the original
 // `torch.operator` is reported as not legalized.
@@ -36,12 +37,6 @@ using namespace mlir;
 namespace Torch = mlir::torch::Torch;
 
 namespace {
-
-// The `torch.operator` names this file lowers; the capability document
-// publishes the same list. Sorted.
-constexpr llvm::StringLiteral loweredTorchOperators[] = {
-    "aten._weight_norm", "aten.concat", "aten.diff", "aten.upsample_linear1d",
-    "aten.upsample_linear1d.vec"};
 
 Torch::ValueTensorType staticTorchTensor(Value value) {
   auto type = dyn_cast<Torch::ValueTensorType>(value.getType());
@@ -97,9 +92,7 @@ class ConcatOperatorLowering : public OpConversionPattern<Torch::OperatorOp> {
   LogicalResult
   matchAndRewrite(Torch::OperatorOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    if (!hip::pytorch::isAtenOperator(op, "aten.concat") ||
-        op->getNumOperands() != 2 || op->getNumResults() != 1 ||
-        op->getNumRegions() != 0 ||
+    if (!hip::pytorch::matchAtenOperator(op, "aten.concat", 2, 1) ||
         !isa<Torch::ListType>(op->getOperand(0).getType()))
       return failure();
     rewriter.replaceOpWithNewOp<Torch::AtenCatOp>(
@@ -116,9 +109,7 @@ class WeightNormOperatorLowering
   LogicalResult
   matchAndRewrite(Torch::OperatorOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    if (!hip::pytorch::isAtenOperator(op, "aten._weight_norm") ||
-        op->getNumOperands() != 3 || op->getNumResults() != 1 ||
-        op->getNumRegions() != 0)
+    if (!hip::pytorch::matchAtenOperator(op, "aten._weight_norm", 3, 1))
       return failure();
     Value v = op->getOperand(0);
     Value g = op->getOperand(1);
@@ -184,9 +175,7 @@ class DiffOperatorLowering : public OpConversionPattern<Torch::OperatorOp> {
   LogicalResult
   matchAndRewrite(Torch::OperatorOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    if (!hip::pytorch::isAtenOperator(op, "aten.diff") ||
-        op->getNumOperands() != 5 || op->getNumResults() != 1 ||
-        op->getNumRegions() != 0)
+    if (!hip::pytorch::matchAtenOperator(op, "aten.diff", 5, 1))
       return failure();
     Value self = op->getOperand(0);
     auto selfType = staticTorchTensor(self);
@@ -202,6 +191,28 @@ class DiffOperatorLowering : public OpConversionPattern<Torch::OperatorOp> {
     dim = Torch::toPositiveDim(dim, rank);
     if (!Torch::isValidDim(dim, rank))
       return rewriter.notifyMatchFailure(op, "dim is out of range");
+
+    auto matchesResult = [&](ArrayRef<int64_t> sizes) {
+      auto expected =
+          dyn_cast<Torch::ValueTensorType>(op->getResult(0).getType());
+      return expected && expected.hasSizes() && expected.hasDtype() &&
+             expected.getSizes() == sizes &&
+             expected.getDtype() == selfType.getDtype();
+    };
+    // ATen returns self unchanged for n = 0, ignoring prepend and append.
+    auto forwardSelf = [&]() -> LogicalResult {
+      ValueRange converted = adaptor.getODSOperands(0).front();
+      if (converted.size() != 1)
+        return failure();
+      rewriter.replaceOp(op, converted);
+      return success();
+    };
+    if (order == 0) {
+      if (!matchesResult(selfType.getSizes()))
+        return rewriter.notifyMatchFailure(
+            op, "result type differs from the decomposed diff");
+      return forwardSelf();
+    }
 
     // Operands 3 and 4 are prepend and append; each is none or a tensor that
     // matches self everywhere except along dim.
@@ -233,20 +244,11 @@ class DiffOperatorLowering : public OpConversionPattern<Torch::OperatorOp> {
     int64_t steps = std::min(order, extent);
     SmallVector<int64_t> resultSizes(selfType.getSizes());
     resultSizes[dim] = extent - steps;
-    auto expected =
-        dyn_cast<Torch::ValueTensorType>(op->getResult(0).getType());
-    if (!expected || !expected.hasSizes() || !expected.hasDtype() ||
-        expected.getSizes() != ArrayRef<int64_t>(resultSizes) ||
-        expected.getDtype() != selfType.getDtype())
+    if (!matchesResult(resultSizes))
       return rewriter.notifyMatchFailure(
           op, "result type differs from the decomposed diff");
-    if (!padded && steps == 0) {
-      ValueRange converted = adaptor.getODSOperands(0).front();
-      if (converted.size() != 1)
-        return failure();
-      rewriter.replaceOp(op, converted);
-      return success();
-    }
+    if (!padded && steps == 0)
+      return forwardSelf();
 
     Location loc = op.getLoc();
     Value value = self;
@@ -278,18 +280,6 @@ class DiffOperatorLowering : public OpConversionPattern<Torch::OperatorOp> {
 };
 
 } // namespace
-
-llvm::ArrayRef<llvm::StringLiteral>
-mlir::hip::pytorch::getLoweredTorchOperators() {
-  return loweredTorchOperators;
-}
-
-bool mlir::hip::pytorch::isAtenOperator(Torch::OperatorOp op,
-                                        llvm::StringRef name) {
-  llvm::StringRef actual = op.getName();
-  actual.consume_front("torch.");
-  return actual == name && llvm::is_contained(loweredTorchOperators, name);
-}
 
 void mlir::hip::pytorch::populateOperatorDecompositionPatterns(
     RewritePatternSet &patterns, const TypeConverter &converter) {
