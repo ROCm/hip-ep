@@ -30,7 +30,11 @@ Linear and scaled dot-product attention. The suite also checks the diagnostic
 for an invalid Torch graph and parses a tensor-mode HIP Conv2d fixture.
 It can run with the mock runtime and independently of `BUILD_HIP_UNIT_TESTS`.
 
-The test driver runs a fixture in one of three modes: `--lower <op>` checks
-that the lowered module contains an op, `--expect-ir <text>` checks that the
-printed module contains the text, and `--reject-lowering <diagnostic>` checks
-that lowering fails with the diagnostic.
+The test driver takes a fixture and an optional mode. Without a mode it checks
+that the fixture parses; with only a diagnostic it checks that parsing fails with
+that diagnostic. `--lower <op>` checks that the lowered module contains an op,
+`--expect-ir <text>` checks that the printed module contains the text,
+`--reject-ir <text>` checks that lowering succeeds and the printed module does
+not contain the text, and `--reject-lowering <diagnostic>` checks that lowering
+fails with the diagnostic. A failed check prints the diagnostics and, when
+lowering succeeded, the printed module.

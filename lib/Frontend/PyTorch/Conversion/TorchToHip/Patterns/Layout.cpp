@@ -863,12 +863,10 @@ class PrimsShapeLowering : public OpConversionPattern<TorchOp> {
 //   transpose perm lead ++ (n, n+3, n+1, n+4, n+2)
 //                                    -> [..., C/r^2, H, r, W, r]
 //   collapse                         -> [..., C/r^2, H*r, W*r]
-// Leading axes pass through unchanged. hip.transpose is limited to rank 8, so
-// the input rank is limited to 6.
+// Leading axes pass through unchanged.
 class PixelShuffleLowering
     : public OpConversionPattern<Torch::AtenPixelShuffleOp> {
   using OpConversionPattern::OpConversionPattern;
-  static constexpr int64_t kMaxTransposeRank = 8;
 
   LogicalResult
   matchAndRewrite(Torch::AtenPixelShuffleOp op, OpAdaptor adaptor,
@@ -880,12 +878,12 @@ class PixelShuffleLowering
     int64_t r;
     if (!source || !result || !result.hasStaticShape() ||
         source.getElementType() != result.getElementType() ||
-        source.getRank() < 3 || source.getRank() + 2 > kMaxTransposeRank ||
+        source.getRank() < 3 ||
         !matchPattern(op.getUpscaleFactor(), Torch::m_TorchConstantInt(&r)) ||
         r < 1)
       return rewriter.notifyMatchFailure(
-          op, "requires a static rank 3-6 tensor and a constant positive "
-              "upscale factor");
+          op, "requires a static tensor of rank 3 or more and a constant "
+              "positive upscale factor");
 
     int64_t n = source.getRank() - 3;
     int64_t channels = source.getDimSize(n);
@@ -960,10 +958,9 @@ class UnfoldLowering : public OpConversionPattern<Torch::AtenUnfoldOp> {
     auto type = staticTensor(input);
     auto result =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
-    if (!type || !result || type.getRank() > 7 ||
-        result.getElementType() != type.getElementType())
+    if (!type || !result || result.getElementType() != type.getElementType())
       return rewriter.notifyMatchFailure(
-          op, "requires supported static input rank and element type");
+          op, "requires a static input and a matching element type");
     auto axis = getAxis(op.getDimension(), type.getRank());
     int64_t size, step;
     if (failed(axis) ||
