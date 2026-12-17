@@ -122,11 +122,30 @@ def OnnxFp16ComputePass : Pass<"onnx-fp16-compute", "mlir::ModuleOp"> {
 
     Graph inputs and outputs stay f32. A constant with a finite value that does
     not fit in f16 keeps its consumer in f32. The pass does nothing on a module
-    that contains a quantization op (QuantizeLinear, DequantizeLinear, QLinear*,
-    *Integer) or any f16 / bf16 tensor.
+    that contains a quantization op other than QuantizeLinear / DequantizeLinear
+    (DynamicQuantizeLinear, QLinear*, *Integer) or any f16 / bf16 tensor.
+
+    A module with QuantizeLinear / DequantizeLinear (QDQ) ops keeps its int8
+    path exactly as it is. Every op that reads a DequantizeLinear result,
+    every op that writes a QuantizeLinear input (layout ops in between
+    included) and the Q / DQ ops themselves stay f32. The sweep above then
+    runs as a dry run on the other ops. The ops between the pinned ones form
+    float regions (connected through f32 / f16 tensors), and a region is
+    converted whole only when the time its f16 ops are estimated to save
+    (anchors by a compute / memory roofline, other ops by the bytes they no
+    longer move) is at least twice the cost of its casts, and at least 50 us.
+    A float tail too small to pay for its casts stays f32.
   }];
   let dependentDialects = [
     "mlir::func::FuncDialect"
+  ];
+  let statistics = [
+    Statistic<"anchorsConverted", "anchors-converted",
+              "Conv / ConvTranspose / MatMul / Gemm ops run in f16">,
+    Statistic<"regionsKept", "regions-kept",
+              "f16 regions kept in a module with QDQ ops">,
+    Statistic<"regionsSkipped", "regions-skipped",
+              "f16 regions left f32 because their casts cost too much">
   ];
 }
 

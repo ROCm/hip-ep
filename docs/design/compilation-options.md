@@ -86,8 +86,13 @@ rocMLIR is on.
 `rocmlir_precision=fp16` is opt-in and per model: it trades accuracy for speed
 and the user must validate the model. Weights are folded to f16 constants at
 compile time, softmax, normalization and reduction ops stay f32, a model with
-quantization ops or with f16/bf16 tensors is left untouched, and the artifact
-key gains `+fp16`.
+f16/bf16 tensors, or with a quantization op other than QuantizeLinear /
+DequantizeLinear, is left untouched, and the artifact key gains `+fp16`. A
+model with QuantizeLinear / DequantizeLinear keeps its int8 path as it is: the
+Q/DQ ops and every op next to them stay f32, and the fp32 anchors elsewhere
+convert only in float regions (the ops between those neighbours) whose
+estimated saving is at least twice the cost of their casts (and at least
+50 us), so a small float tail stays f32.
 
 Three env vars switch parts of the rocMLIR kernel plan, to compare a part
 with the HIP kernels it replaces. They have no provider option, and each adds
