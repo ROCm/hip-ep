@@ -9,6 +9,8 @@
 
 #include "decompose_constant_pow.hpp"
 
+#include "normalize_utils.hpp"
+
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 
 #include <mlir/Dialect/Arith/IR/Arith.h>
@@ -27,16 +29,10 @@
 namespace mlir::hip::normalize {
 namespace {
 
-
 /// Largest |n| of an integer exponent that is multiplied out. Squaring needs
 /// at most 6 hip.mul up to 16 (n = 15), and the rounding error of the product
 /// grows with |n|, while hip.pow is one powf kernel that rounds once.
 constexpr uint64_t kMaxDecomposedPower = 16;
-
-/// hip.add/sub/mul/div/max/min/and/or/equal/less/mod lower through the 4-D
-/// shape-passing broadcast ABI; hip.pow, hip.sqrt and hip.reciprocal pass an
-/// element count and take any rank.
-constexpr int64_t kMaxElementwiseRank = 4;
 
 /// x^e as reciprocal(base^power) with base = sqrt(x) or x. The reciprocal and
 /// the sqrt are optional; power 0 is a fill of ones and power 1 is the base.
