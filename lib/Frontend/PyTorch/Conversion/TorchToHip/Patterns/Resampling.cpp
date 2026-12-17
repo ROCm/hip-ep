@@ -307,8 +307,6 @@ class BicubicOperatorLowering : public OpConversionPattern<Torch::OperatorOp> {
           return rewriter.notifyMatchFailure(op, "requires constant scales");
         scale = value;
       }
-      if (isa<Torch::NoneType>(size.getType()))
-        size = Value();
     }
     std::optional<ArrayRef<int64_t>> sizeRef;
     SmallVector<int64_t> sizes;
