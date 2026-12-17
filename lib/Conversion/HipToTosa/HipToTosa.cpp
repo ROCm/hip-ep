@@ -9216,6 +9216,10 @@ bool isTosaExpressiblePointwiseOp(Operation *op) {
                broadcasts(where.getX()) && broadcasts(where.getY());
       })
       .Case([&](CastOp cast) {
+        // CastConverter casts by value; a bool target needs `x != 0`, which
+        // only the runtime cast kernel provides.
+        if (cast.getTo() == 9)
+          return false;
         RankedTensorType inputType = staticRankedInput(cast.getInput());
         return inputType && inputType.getShape() == resultType.getShape();
       })
@@ -9244,6 +9248,8 @@ bool isTosaLowerableInKernel(Operation *op) {
       element.isUnsignedInteger(8) || element.isUnsignedInteger(16);
   // CastConverter: unsigned_cast carries an unsigned side.
   if (auto cast = dyn_cast<CastOp>(op)) {
+    if (cast.getTo() == 9)
+      return false;
     auto inputType = dyn_cast<RankedTensorType>(cast.getInput().getType());
     return inputType && inputType.hasStaticShape() &&
            inputType.getShape() == resultType.getShape() &&

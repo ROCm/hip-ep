@@ -3,12 +3,17 @@
  * Licensed under the MIT License.
  *
  * com.microsoft GroupNorm. Mean and variance are computed in FP32 (FP64 for
- * f64) over each (n, group), then the per-channel affine is applied.
- * activation 1 is SiLU.
+ * f64) over each (n, group), then the per-channel affine and an optional
+ * epilogue are applied: y = act(d * a + b + residual), act being none, SiLU,
+ * ReLU or LeakyReLU (HIP_GROUP_NORM_ACT_*).
  *
  * channels_last 0: (N, C, spatial). channels_last 1: (N, spatial, C).
  *
- * Large groups use a split reduction so that the grid fills the device even
+ * Channels-first groups that fit in the registers of one block (up to
+ * kRowThreads * kRowMaxChunks vectors) use a single kernel, gn_row: the block
+ * loads its group once, reduces it in registers, and writes the output.
+ *
+ * Larger groups use a split reduction so that the grid fills the device even
  * when N * groups is small:
  *
  *   stats:    grid of (channel block, pixel block) tiles. Each block reduces
@@ -16,7 +21,7 @@
  *   finalize: one block per (n, group) merges its partials in a fixed order
  *             (Chan's parallel variance) into (mean, inv_std).
  *   apply:    a second, vectorized read that normalizes, applies gamma/beta
- *             and the optional SiLU. The grid is one vector per thread.
+ *             and the epilogue. The grid is one vector per thread.
  *             Channels-last keeps the statistics grid for a short pixel walk.
  *
  * Every stage carries a mean and a sum of squared deviations (M2), never a
@@ -33,7 +38,8 @@
  * 16-bit codes, dequantized as they are read and quantized as they are
  * written (hip_qdq_io.h), while scale and bias stay fp32. The kernels are
  * templates over the element type T of the tensor and P of scale and bias;
- * the float entries use P = T.
+ * the float entries use P = T. Codes take the split and the fused paths, with
+ * no residual.
  */
 
 #include "hip_custom_kernels.h"
@@ -65,6 +71,11 @@ constexpr int64_t kMinVectorsPerThread = 4;
 // Partials per group. Bounds the workspace and the finalize merge length.
 constexpr int64_t kMaxPartials = 1024;
 constexpr size_t kWorkspaceAlign = 256;
+// gn_row: at most kRowThreads threads, each holding up to kRowMaxChunks
+// vectors of the group in registers.
+constexpr int kRowThreads = 512;
+constexpr int kRowMaxChunks = 8;
+constexpr int kRowMinThreads = 64;
 
 template <typename T> struct GroupNormTraits;
 
@@ -104,6 +115,37 @@ template <> struct GroupNormTraits<double> {
   __device__ static inline Compute exp_fn(Compute v) { return exp(v); }
 };
 
+// An element H whose epilogue stands for a separate Add or LeakyRelu. Those
+// ops read their operand from a tensor of H, so the epilogue rounds to H
+// where that tensor was (see applyAffine). It is a type of its own, with H's
+// layout, so these epilogues get their own kernel instantiations and the
+// kernels of every other norm are the code they were without them.
+template <typename H> struct RoundedEpilogue {
+  H v;
+};
+
+template <typename H> struct GroupNormTraits<RoundedEpilogue<H>> {
+  using Base = GroupNormTraits<H>;
+  using Compute = typename Base::Compute;
+  __device__ static inline Compute load(RoundedEpilogue<H> e) {
+    return Base::load(e.v);
+  }
+  __device__ static inline RoundedEpilogue<H> store(Compute v) {
+    return RoundedEpilogue<H>{Base::store(v)};
+  }
+  __device__ static inline Compute round(Compute v) {
+    return Base::load(Base::store(v));
+  }
+  __device__ static inline Compute rsqrt_fn(Compute v) {
+    return Base::rsqrt_fn(v);
+  }
+  __device__ static inline Compute exp_fn(Compute v) { return Base::exp_fn(v); }
+};
+
+template <typename Tr> constexpr bool kRoundsEpilogue = false;
+template <typename H>
+constexpr bool kRoundsEpilogue<GroupNormTraits<RoundedEpilogue<H>>> = true;
+
 // Quantized codes are normalized in fp32. The codes themselves go through
 // GnIo; these supply the arithmetic.
 struct GnQuantizedMath {
@@ -138,17 +180,90 @@ template <typename T, int V> struct alignas(sizeof(T) * V) GnVec {
   T v[V];
 };
 
+template <typename T> struct Epilogue {
+  const T *residual; // same layout as the output; null for none
+  int activation;
+  float alpha;
+};
+
 // `d` is x - mean. Folding the mean into the bias instead (x * a + b) cancels
 // two terms of size |mean| * a, which costs accuracy when |mean| >> stddev.
+// `r` is the residual element, or -0 when there is none: y + -0 is y for
+// every y, where y + +0 turns a -0 norm into +0.
+//
+// A RoundedEpilogue element rounds the norm before the residual is added and
+// the sum before the LeakyRelu slope, which is where the separate ops read a
+// stored tensor. Without it a residual that cancels the norm leaves the bits
+// the element cannot hold (fp16: 1000.082 + -1000 gives 0.082, not the 0 of
+// the two ops). Relu commutes with the rounding.
+//
+// Relu is hip.max(y, +0), which keeps y only where y > 0: a NaN or -0 sum
+// gives +0, as it does from the separate op.
 template <typename Tr>
 __device__ inline typename Tr::Compute
 applyAffine(typename Tr::Compute d, typename Tr::Compute a,
-            typename Tr::Compute b, int activation) {
+            typename Tr::Compute b, typename Tr::Compute r, int activation,
+            float alpha) {
   using A = typename Tr::Compute;
-  A y = d * a + b;
-  if (activation)
-    y = y / (A(1) + Tr::exp_fn(-y));
-  return y;
+  if constexpr (kRoundsEpilogue<Tr>) {
+    A y = Tr::round(d * a + b) + r;
+    if (activation == HIP_GROUP_NORM_ACT_RELU)
+      return y > A(0) ? y : A(0);
+    if (activation == HIP_GROUP_NORM_ACT_LEAKY_RELU) {
+      y = Tr::round(y);
+      return y < A(0) ? A(alpha) * y : y;
+    }
+    return y;
+  } else {
+    A y = d * a + b + r;
+    switch (activation) {
+    case HIP_GROUP_NORM_ACT_SILU:
+      return y / (A(1) + Tr::exp_fn(-y));
+    case HIP_GROUP_NORM_ACT_RELU:
+      return y > A(0) ? y : A(0);
+    case HIP_GROUP_NORM_ACT_LEAKY_RELU:
+      return y < A(0) ? A(alpha) * y : y;
+    default:
+      return y;
+    }
+  }
+}
+
+// Loads V residual elements, or -0 (see applyAffine) when there is no
+// residual. Quantized codes never have one.
+template <typename T, int V>
+__device__ inline void loadResidual(const T *r, int64_t offset,
+                                    typename GroupNormTraits<T>::Compute (&out)[V]) {
+  using Tr = GroupNormTraits<T>;
+  using A = typename Tr::Compute;
+  if constexpr (std::is_integral_v<T>) {
+#pragma unroll
+    for (int k = 0; k < V; ++k)
+      out[k] = -A(0);
+  } else {
+    if (!r) {
+#pragma unroll
+      for (int k = 0; k < V; ++k)
+        out[k] = -A(0);
+      return;
+    }
+    GnVec<T, V> v = *reinterpret_cast<const GnVec<T, V> *>(r + offset);
+#pragma unroll
+    for (int k = 0; k < V; ++k)
+      out[k] = Tr::load(v.v[k]);
+  }
+}
+
+// One residual element, or -0.
+template <typename T>
+__device__ inline typename GroupNormTraits<T>::Compute
+loadResidualAt(const T *r, int64_t offset) {
+  using A = typename GroupNormTraits<T>::Compute;
+  if constexpr (std::is_integral_v<T>) {
+    return -A(0);
+  } else {
+    return r ? GroupNormTraits<T>::load(r[offset]) : -A(0);
+  }
 }
 
 // Chan et al. merge of (count, mean, M2) running statistics.
@@ -413,33 +528,43 @@ __global__ void __launch_bounds__(kBlock)
   }
 }
 
-// One block per (n, group): each thread merges a fixed strided subset of the
-// partials, then a tree merge combines the threads.
+// Merges group ng's partials into (mean, inv_std) in a fixed order: each
+// thread merges a strided subset, then a tree merge combines the threads.
+// Every block that calls it for the same group gets bitwise-identical
+// statistics.
 template <typename A>
-__global__ void __launch_bounds__(kBlock)
-    gn_finalize(Partials<A> p, int partialsPerGroup, float epsilon) {
+__device__ inline void mergePartials(const Partials<A> &p, int partialsPerGroup,
+                                     int64_t ng, float epsilon, A &mean,
+                                     A &invStd) {
   __shared__ int64_t sCount[kBlock];
   __shared__ A sMean[kBlock];
   __shared__ A sM2[kBlock];
-
-  const int64_t ng = blockIdx.x;
   int64_t cnt = 0;
-  A mean = A(0), m2 = A(0);
+  A m = A(0), m2 = A(0);
   for (int i = threadIdx.x; i < partialsPerGroup; i += blockDim.x) {
     int64_t slot = ng * partialsPerGroup + i;
-    chanMerge(cnt, mean, m2, p.count[slot], p.mean[slot], p.m2[slot]);
+    chanMerge(cnt, m, m2, p.count[slot], p.mean[slot], p.m2[slot]);
   }
   sCount[threadIdx.x] = cnt;
-  sMean[threadIdx.x] = mean;
+  sMean[threadIdx.x] = m;
   sM2[threadIdx.x] = m2;
   __syncthreads();
   blockChanReduce(sCount, sMean, sM2);
+  A var = sCount[0] > 0 ? sM2[0] / A(sCount[0]) : A(0);
+  mean = sMean[0];
+  invStd = A(1) / sqrt(A(epsilon) + var);
+}
 
+// Channels-last finalize: one block per (n, group).
+template <typename A>
+__global__ void __launch_bounds__(kBlock)
+    gn_finalize(Partials<A> p, int partialsPerGroup, float epsilon) {
+  const int64_t ng = blockIdx.x;
+  A mean, invStd;
+  mergePartials(p, partialsPerGroup, ng, epsilon, mean, invStd);
   if (threadIdx.x == 0) {
-    A var = sCount[0] > 0 ? sM2[0] / A(sCount[0]) : A(0);
-    A e = A(epsilon) + var;
-    p.stats[ng * 2] = sMean[0];
-    p.stats[ng * 2 + 1] = A(1) / sqrt(e);
+    p.stats[ng * 2] = mean;
+    p.stats[ng * 2 + 1] = invStd;
   }
 }
 
@@ -452,7 +577,7 @@ __global__ void __launch_bounds__(kBlock)
                         const P *__restrict__ bias, T *__restrict__ y,
                         const typename GroupNormTraits<T>::Compute *__restrict__ stats,
                         int64_t channels, int64_t spatial, int64_t groups,
-                        NhwcTile t, int activation, GnIoParams<T> io) {
+                        NhwcTile t, Epilogue<T> ep, GnIoParams<T> io) {
   using Tr = GroupNormTraits<T>;
   using A = typename Tr::Compute;
   const NhwcLane l = nhwcLane<V>(t, groups);
@@ -472,20 +597,20 @@ __global__ void __launch_bounds__(kBlock)
 
   const int64_t p0 = int64_t(blockIdx.y) * t.pixelsPerBlock;
   const int64_t p1 = std::min(spatial, p0 + t.pixelsPerBlock);
-  const int64_t offset = (l.n * spatial + p0 + l.ly) * channels + c0;
-  const T *src = x + offset;
-  T *dst = y + offset;
+  int64_t offset = (l.n * spatial + p0 + l.ly) * channels + c0;
   const int64_t step = int64_t(l.ty) * channels;
-  for (int64_t px = p0 + l.ly; px < p1; px += l.ty, src += step, dst += step) {
-    GnVec<T, V> v = *reinterpret_cast<const GnVec<T, V> *>(src);
+  for (int64_t px = p0 + l.ly; px < p1; px += l.ty, offset += step) {
+    GnVec<T, V> v = *reinterpret_cast<const GnVec<T, V> *>(x + offset);
+    A r[V];
+    loadResidual<T, V>(ep.residual, offset, r);
     GnVec<T, V> o;
 #pragma unroll
     for (int k = 0; k < V; ++k)
       o.v[k] = GnIo<T>::store(
-          applyAffine<Tr>(GnIo<T>::load(v.v[k], io) - mean, a[k], b[k],
-                          activation),
+          applyAffine<Tr>(GnIo<T>::load(v.v[k], io) - mean, a[k], b[k], r[k],
+                          ep.activation, ep.alpha),
           io);
-    *reinterpret_cast<GnVec<T, V> *>(dst) = o;
+    *reinterpret_cast<GnVec<T, V> *>(y + offset) = o;
   }
 }
 
@@ -502,7 +627,7 @@ __global__ void __launch_bounds__(kBlock)
                   const P *__restrict__ bias, T *__restrict__ y,
                   const typename GroupNormTraits<T>::Compute *__restrict__ stats,
                   int64_t channels, int64_t spatial, int64_t groups, NhwcTile t,
-                  int64_t applyRows, int activation, GnIoParams<T> io) {
+                  int64_t applyRows, Epilogue<T> ep, GnIoParams<T> io) {
   using Tr = GroupNormTraits<T>;
   using A = typename Tr::Compute;
   const NhwcLane l = nhwcLane<V>(t, groups);
@@ -528,12 +653,14 @@ __global__ void __launch_bounds__(kBlock)
       continue;
     const int64_t offset = (l.n * spatial + px) * channels + c0;
     GnVec<T, V> v = *reinterpret_cast<const GnVec<T, V> *>(x + offset);
+    A r[V];
+    loadResidual<T, V>(ep.residual, offset, r);
     GnVec<T, V> o;
 #pragma unroll
     for (int k = 0; k < V; ++k)
       o.v[k] = GnIo<T>::store(
-          applyAffine<Tr>(GnIo<T>::load(v.v[k], io) - mean, a[k], b[k],
-                          activation),
+          applyAffine<Tr>(GnIo<T>::load(v.v[k], io) - mean, a[k], b[k], r[k],
+                          ep.activation, ep.alpha),
           io);
     *reinterpret_cast<GnVec<T, V> *>(y + offset) = o;
   }
@@ -574,9 +701,10 @@ gnApplyNchwBlock(IndexT first, const T *__restrict__ x,
                  T *__restrict__ y,
                  const typename GroupNormTraits<T>::Compute *__restrict__ stats,
                  IndexT rowVecs, IndexT totalVecs, IndexT channels,
-                 IndexT groups, IndexT channelsPerGroup, int activation,
+                 IndexT groups, IndexT channelsPerGroup, Epilogue<T> ep,
                  const GnIoParams<T> &io) {
   using Tr = GroupNormTraits<T>;
+  using A = typename Tr::Compute;
   using Vec = GnVec<T, V>;
   const IndexT i = first + threadIdx.x;
 
@@ -603,12 +731,14 @@ gnApplyNchwBlock(IndexT first, const T *__restrict__ x,
     return;
 
   const Vec v = reinterpret_cast<const Vec *>(x)[i];
+  A r[V];
+  loadResidual<T, V>(ep.residual, int64_t(i) * V, r);
   Vec o;
 #pragma unroll
   for (int e = 0; e < V; ++e)
     o.v[e] = GnIo<T>::store(
-        applyAffine<Tr>(GnIo<T>::load(v.v[e], io) - k.mean, k.a, k.b,
-                        activation),
+        applyAffine<Tr>(GnIo<T>::load(v.v[e], io) - k.mean, k.a, k.b, r[e],
+                        ep.activation, ep.alpha),
         io);
   reinterpret_cast<Vec *>(y)[i] = o;
 }
@@ -622,7 +752,7 @@ __global__ void __launch_bounds__(kBlock)
                   const P *__restrict__ bias, T *__restrict__ y,
                   const typename GroupNormTraits<T>::Compute *__restrict__ stats,
                   IndexT rowVecs, IndexT totalVecs, IndexT channels,
-                  IndexT groups, IndexT channelsPerGroup, int activation,
+                  IndexT groups, IndexT channelsPerGroup, Epilogue<T> ep,
                   GnIoParams<T> io) {
   if constexpr (GridStride) {
     const IndexT step = IndexT(gridDim.x) * blockDim.x;
@@ -630,11 +760,105 @@ __global__ void __launch_bounds__(kBlock)
          first += step)
       gnApplyNchwBlock<T, P, V>(first, x, scale, bias, y, stats, rowVecs,
                                 totalVecs, channels, groups, channelsPerGroup,
-                                activation, io);
+                                ep, io);
   } else {
     gnApplyNchwBlock<T, P, V>(IndexT(blockIdx.x) * blockDim.x, x, scale, bias,
                               y, stats, rowVecs, totalVecs, channels, groups,
-                              channelsPerGroup, activation, io);
+                              channelsPerGroup, ep, io);
+  }
+}
+
+// Sum over a block of TPB threads. Lanes combine with an xor butterfly, then
+// every thread adds the per-wave sums in the same order, so all threads get
+// the same deterministic result. `sh` holds TPB / warpSize values and must
+// not be reused by a later call without a barrier.
+template <typename A, int TPB>
+__device__ inline A rowBlockSum(A v, A *sh) {
+  for (int o = warpSize / 2; o > 0; o >>= 1)
+    v += __shfl_xor(v, o);
+  if (threadIdx.x % warpSize == 0)
+    sh[threadIdx.x / warpSize] = v;
+  __syncthreads();
+  A r = A(0);
+  const int waves = TPB / warpSize;
+  for (int w = 0; w < waves; ++w)
+    r += sh[w];
+  return r;
+}
+
+// Channels-first, one block per (n, group), with the group held in registers:
+// thread t owns vectors t, t + TPB, ..., t + (C - 1) * TPB. The group is read
+// once; the mean and the sum of squared deviations are exact two-pass sums
+// over the registers, relative to the group's first value so the mean's
+// rounding stays at the scale of the spread.
+// groupSize <= TPB * C * V and spatial % V == 0, so a vector never crosses a
+// channel and all intra-group offsets fit in 32 bits.
+template <typename T, int V, int TPB, int C>
+__global__ void __launch_bounds__(TPB)
+    gn_row(const T *__restrict__ x, const T *__restrict__ scale,
+           const T *__restrict__ bias, T *__restrict__ y, int groupSize,
+           int spatial, int64_t groups, int channelsPerGroup, float epsilon,
+           Epilogue<T> ep) {
+  using Tr = GroupNormTraits<T>;
+  using A = typename Tr::Compute;
+  // warpSize is at least 32.
+  __shared__ A sSum[TPB / 32];
+  __shared__ A sSq[TPB / 32];
+
+  const int64_t ng = blockIdx.x;
+  const int64_t base = ng * groupSize;
+  const int vectors = groupSize / V;
+  const A shift = Tr::load(x[base]);
+
+  A v[C][V];
+  A s = A(0);
+#pragma unroll
+  for (int j = 0; j < C; ++j) {
+    const int idx = threadIdx.x + j * TPB;
+    if (idx < vectors) {
+      GnVec<T, V> in =
+          *reinterpret_cast<const GnVec<T, V> *>(x + base + idx * V);
+#pragma unroll
+      for (int k = 0; k < V; ++k) {
+        v[j][k] = Tr::load(in.v[k]);
+        s += v[j][k] - shift;
+      }
+    }
+  }
+  const A mean = shift + rowBlockSum<A, TPB>(s, sSum) / A(groupSize);
+
+  A q = A(0);
+#pragma unroll
+  for (int j = 0; j < C; ++j) {
+    if (threadIdx.x + j * TPB < vectors) {
+#pragma unroll
+      for (int k = 0; k < V; ++k) {
+        const A d = v[j][k] - mean;
+        q += d * d;
+      }
+    }
+  }
+  const A var = rowBlockSum<A, TPB>(q, sSq) / A(groupSize);
+  const A invStd = A(1) / sqrt(var + A(epsilon));
+
+  const int64_t c0 = (ng % groups) * channelsPerGroup;
+#pragma unroll
+  for (int j = 0; j < C; ++j) {
+    const int idx = threadIdx.x + j * TPB;
+    if (idx < vectors) {
+      const int64_t c = c0 + (idx * V) / spatial;
+      const A a = Tr::load(scale[c]) * invStd;
+      const A b = Tr::load(bias[c]);
+      const int64_t offset = base + idx * V;
+      A r[V];
+      loadResidual<T, V>(ep.residual, offset, r);
+      GnVec<T, V> o;
+#pragma unroll
+      for (int k = 0; k < V; ++k)
+        o.v[k] = Tr::store(applyAffine<Tr>(v[j][k] - mean, a, b, r[k],
+                                           ep.activation, ep.alpha));
+      *reinterpret_cast<GnVec<T, V> *>(y + offset) = o;
+    }
   }
 }
 
@@ -658,8 +882,8 @@ template <typename T, typename P>
 __global__ void __launch_bounds__(kBlock)
     gn_fused(const T *__restrict__ x, const P *__restrict__ scale,
              const P *__restrict__ bias, T *__restrict__ y, int64_t channels,
-             int64_t spatial, int64_t groups, int channelsLast, int activation,
-             float epsilon, GnIoParams<T> io) {
+             int64_t spatial, int64_t groups, int channelsLast, float epsilon,
+             Epilogue<T> ep, GnIoParams<T> io) {
   using Tr = GroupNormTraits<T>;
   using A = typename Tr::Compute;
   __shared__ A sBuf[kBlock];
@@ -707,20 +931,21 @@ __global__ void __launch_bounds__(kBlock)
     int64_t c;
     int64_t off = offsetOf(i, c);
     A a = GroupNormTraits<P>::load(scale[c]) * invStd;
+    A r = loadResidualAt<T>(ep.residual, off);
     y[off] = GnIo<T>::store(
         applyAffine<Tr>(GnIo<T>::load(x[off], io) - mean, a,
-                        GroupNormTraits<P>::load(bias[c]), activation),
+                        GroupNormTraits<P>::load(bias[c]), r, ep.activation,
+                        ep.alpha),
         io);
   }
 }
 
-// The number of split blocks that keeps the current device busy.
-hipError_t splitTargetBlocks(int64_t &blocks) {
+// Unit count and resident threads per unit of the current device.
+hipError_t deviceUnits(int &units, int &threadsPerUnit) {
   int dev = 0;
   hipError_t err = hipGetDevice(&dev);
   if (err != hipSuccess)
     return err;
-  int units = 0, threadsPerUnit = 0;
   err = hipDeviceGetAttribute(&units, hipDeviceAttributeMultiprocessorCount,
                               dev);
   if (err != hipSuccess)
@@ -730,8 +955,16 @@ hipError_t splitTargetBlocks(int64_t &blocks) {
                               dev);
   if (err != hipSuccess)
     return err;
-  if (units <= 0 || threadsPerUnit < kBlock)
+  if (units <= 0 || threadsPerUnit < kRowThreads)
     return hipErrorInvalidDevice;
+  return hipSuccess;
+}
+
+// The number of split blocks that keeps the current device busy.
+hipError_t splitTargetBlocks(int64_t &blocks) {
+  int units = 0, threadsPerUnit = 0;
+  if (hipError_t err = deviceUnits(units, threadsPerUnit); err != hipSuccess)
+    return err;
   blocks = int64_t(units) * (threadsPerUnit / kBlock) * kResidentRounds;
   return hipSuccess;
 }
@@ -802,6 +1035,11 @@ int maxVecOf(int hipDtype, int elemSize) {
   return 16 / elemSize;
 }
 
+bool isQuantizedDtype(int hipDtype) {
+  return hipDtype == HIP_DTYPE_INT8 || hipDtype == HIP_DTYPE_UINT8 ||
+         hipDtype == HIP_DTYPE_INT16 || hipDtype == HIP_DTYPE_UINT16;
+}
+
 int elemSizeOf(int hipDtype) {
   switch (hipDtype) {
   case HIP_DTYPE_FLOAT16:
@@ -826,6 +1064,10 @@ int accSizeOf(int hipDtype) { return hipDtype == HIP_DTYPE_FLOAT64 ? 8 : 4; }
 
 struct Plan {
   bool split = false;
+  // gn_row: rowThreads threads per block, rowChunks vectors per thread.
+  bool row = false;
+  int rowThreads = 0;
+  int rowChunks = 0;
   int vec = 1;
   int partials = 1; // pixel blocks (channels_last) or chunks per group
   // channels_last tiling
@@ -868,8 +1110,8 @@ void layoutPartials(Plan &plan, int64_t partials, int64_t spatial,
 // only when the device cannot be queried.
 template <typename AlignFn>
 hipError_t makePlan(int64_t n, int64_t c, int64_t spatial, int64_t groups,
-                    int channelsLast, int maxVec, AlignFn aligned,
-                    Plan &plan) {
+                    int channelsLast, int elemSize, int maxVec,
+                    bool rowKernels, AlignFn aligned, Plan &plan) {
   plan = Plan{};
   const int64_t cpg = c / groups;
   const int64_t groupSize = cpg * spatial;
@@ -878,6 +1120,34 @@ hipError_t makePlan(int64_t n, int64_t c, int64_t spatial, int64_t groups,
   while (vec > 1 && (divisor % vec != 0 || !aligned(vec)))
     vec /= 2;
   plan.vec = vec;
+
+  // A group that fits in one block's registers is read once instead of twice.
+  // Above the split size it still has to fill the device: at least half of
+  // the resident threads.
+  const int64_t vectors = groupSize / vec;
+  if (rowKernels && !channelsLast && vec == 16 / elemSize &&
+      vectors <= int64_t(kRowThreads) * kRowMaxChunks) {
+    int threads = kRowMinThreads;
+    while (threads < kRowThreads && threads < vectors)
+      threads *= 2;
+    int chunks = 1;
+    while (int64_t(threads) * chunks < vectors)
+      chunks *= 2;
+    bool useRow = groupSize < minSplitCount();
+    if (!useRow) {
+      int units = 0, threadsPerUnit = 0;
+      if (hipError_t err = deviceUnits(units, threadsPerUnit);
+          err != hipSuccess)
+        return err;
+      useRow = n * groups * threads >= int64_t(units) * threadsPerUnit / 2;
+    }
+    if (useRow) {
+      plan.row = true;
+      plan.rowThreads = threads;
+      plan.rowChunks = chunks;
+      return hipSuccess;
+    }
+  }
 
   if (groupSize < minSplitCount() || cpg > INT32_MAX)
     return hipSuccess;
@@ -964,7 +1234,7 @@ Partials<A> carvePartials(void *workspace, int64_t ng, int partials) {
 template <typename T, typename P, int V>
 void launchSplit(hipStream_t stream, const T *x, const P *scale, const P *bias,
                  T *y, int64_t n, int64_t c, int64_t spatial, int64_t groups,
-                 int channelsLast, int activation, float epsilon,
+                 int channelsLast, Epilogue<T> ep, float epsilon,
                  const Plan &plan, void *workspace, GnIoParams<T> io) {
   using A = typename GroupNormTraits<T>::Compute;
   const int64_t ng = n * groups;
@@ -990,7 +1260,7 @@ void launchSplit(hipStream_t stream, const T *x, const P *scale, const P *bias,
     if (t.pixelsPerBlock <= int64_t(ty) * kFlatMinIters) {
       hipLaunchKernelGGL(HIP_KERNEL_NAME(gn_apply_nhwc_tiled<T, P, V>), grid,
                          tile, 0, stream, x, scale, bias, y, parts.stats, c,
-                         spatial, groups, t, activation, io);
+                         spatial, groups, t, ep, io);
     } else {
       const auto gridCap = []() {
         int dev = 0, maxGridY = 0;
@@ -1008,14 +1278,14 @@ void launchSplit(hipStream_t stream, const T *x, const P *scale, const P *bias,
                            dim3(static_cast<unsigned>(applyX),
                                 static_cast<unsigned>(applyRows)),
                            tile, 0, stream, x, scale, bias, y, parts.stats, c,
-                           spatial, groups, t, applyRows, activation, io);
+                           spatial, groups, t, applyRows, ep, io);
       } else {
         const int64_t rows = std::min(applyRows, gridCap);
         hipLaunchKernelGGL(HIP_KERNEL_NAME(gn_apply_nhwc<T, P, V, true>),
                            dim3(static_cast<unsigned>(applyX),
                                 static_cast<unsigned>(rows)),
                            tile, 0, stream, x, scale, bias, y, parts.stats, c,
-                           spatial, groups, t, applyRows, activation, io);
+                           spatial, groups, t, applyRows, ep, io);
       }
     }
   } else {
@@ -1035,32 +1305,77 @@ void launchSplit(hipStream_t stream, const T *x, const P *scale, const P *bias,
           HIP_KERNEL_NAME(gn_apply_nchw<T, P, V, uint32_t, false>),
           dim3(static_cast<unsigned>(plan.applyBlocks)), block, 0, stream, x,
           scale, bias, y, parts.stats, uint32_t(rowVecs), uint32_t(totalVecs),
-          uint32_t(c), uint32_t(groups), uint32_t(cpg), activation, io);
+          uint32_t(c), uint32_t(groups), uint32_t(cpg), ep, io);
     else
       hipLaunchKernelGGL(
           HIP_KERNEL_NAME(gn_apply_nchw<T, P, V, uint64_t, true>),
           dim3(static_cast<unsigned>(std::min(plan.applyBlocks, maxBlocks))),
           block, 0, stream, x, scale, bias, y, parts.stats, uint64_t(rowVecs),
-          uint64_t(totalVecs), uint64_t(c), uint64_t(groups), uint64_t(cpg),
-          activation, io);
+          uint64_t(totalVecs), uint64_t(c), uint64_t(groups), uint64_t(cpg), ep,
+          io);
   }
+}
+
+template <typename T, int V, int TPB, int C>
+void launchRowKernel(hipStream_t stream, const T *x, const T *scale,
+                     const T *bias, T *y, int64_t n, int64_t c,
+                     int64_t spatial, int64_t groups, Epilogue<T> ep,
+                     float epsilon) {
+  const int cpg = static_cast<int>(c / groups);
+  hipLaunchKernelGGL(HIP_KERNEL_NAME(gn_row<T, V, TPB, C>),
+                     dim3(static_cast<unsigned>(n * groups)), dim3(TPB), 0,
+                     stream, x, scale, bias, y, static_cast<int>(cpg * spatial),
+                     static_cast<int>(spatial), groups, cpg, epsilon, ep);
+}
+
+// gn_row always uses the widest vector (16 bytes).
+template <typename T>
+void launchRow(hipStream_t stream, const T *x, const T *scale, const T *bias,
+               T *y, int64_t n, int64_t c, int64_t spatial, int64_t groups,
+               Epilogue<T> ep, float epsilon, const Plan &plan) {
+  constexpr int V = 16 / sizeof(T);
+#define GN_ROW_CASE(TPB, C)                                                    \
+  if (plan.rowThreads == TPB && plan.rowChunks == C) {                         \
+    launchRowKernel<T, V, TPB, C>(stream, x, scale, bias, y, n, c, spatial,    \
+                                  groups, ep, epsilon);                        \
+    return;                                                                    \
+  }
+  GN_ROW_CASE(64, 1)
+  GN_ROW_CASE(128, 1)
+  GN_ROW_CASE(256, 1)
+  GN_ROW_CASE(512, 1)
+  GN_ROW_CASE(512, 2)
+  GN_ROW_CASE(512, 4)
+  GN_ROW_CASE(512, 8)
+#undef GN_ROW_CASE
 }
 
 template <typename T, typename P = T>
 void launchGroupNorm(hipStream_t stream, const void *input, const void *scale,
-                     const void *bias, void *output, int64_t n, int64_t c,
-                     int64_t spatial, int64_t groups, int channelsLast,
-                     int activation, float epsilon, const Plan &plan,
-                     void *workspace, GnIoParams<T> io = {}) {
+                     const void *bias, const void *residual, void *output,
+                     int64_t n, int64_t c, int64_t spatial, int64_t groups,
+                     int channelsLast, int activation, float alpha,
+                     float epsilon, const Plan &plan, void *workspace,
+                     GnIoParams<T> io = {}) {
   const T *x = static_cast<const T *>(input);
   const P *s = static_cast<const P *>(scale);
   const P *b = static_cast<const P *>(bias);
   T *y = static_cast<T *>(output);
+  const Epilogue<T> ep{static_cast<const T *>(residual), activation, alpha};
+  // The register kernels exist for the float types only (makePlan does not
+  // plan them for codes).
+  if constexpr (!std::is_integral_v<T>) {
+    if (plan.row) {
+      launchRow<T>(stream, x, s, b, y, n, c, spatial, groups, ep, epsilon,
+                   plan);
+      return;
+    }
+  }
   if (!plan.split) {
     hipLaunchKernelGGL(HIP_KERNEL_NAME(gn_fused<T, P>),
                        dim3(static_cast<unsigned>(n * groups)), dim3(kBlock),
                        0, stream, x, s, b, y, c, spatial, groups, channelsLast,
-                       activation, epsilon, io);
+                       epsilon, ep, io);
     return;
   }
   // The vector widths exist once per element type; 16-bit codes take the
@@ -1071,32 +1386,28 @@ void launchGroupNorm(hipStream_t stream, const void *input, const void *scale,
   case 16:
     if constexpr (kMaxVec >= 16) {
       launchSplit<T, P, 16>(stream, x, s, b, y, n, c, spatial, groups,
-                            channelsLast, activation, epsilon, plan, workspace,
-                            io);
+                            channelsLast, ep, epsilon, plan, workspace, io);
       return;
     }
     break;
   case 8:
     if constexpr (kMaxVec >= 8) {
       launchSplit<T, P, 8>(stream, x, s, b, y, n, c, spatial, groups,
-                           channelsLast, activation, epsilon, plan, workspace,
-                           io);
+                           channelsLast, ep, epsilon, plan, workspace, io);
       return;
     }
     break;
   case 4:
     if constexpr (kMaxVec >= 4) {
       launchSplit<T, P, 4>(stream, x, s, b, y, n, c, spatial, groups,
-                           channelsLast, activation, epsilon, plan, workspace,
-                           io);
+                           channelsLast, ep, epsilon, plan, workspace, io);
       return;
     }
     break;
   case 2:
     if constexpr (kMaxVec >= 2) {
       launchSplit<T, P, 2>(stream, x, s, b, y, n, c, spatial, groups,
-                           channelsLast, activation, epsilon, plan, workspace,
-                           io);
+                           channelsLast, ep, epsilon, plan, workspace, io);
       return;
     }
     break;
@@ -1104,14 +1415,15 @@ void launchGroupNorm(hipStream_t stream, const void *input, const void *scale,
     break;
   }
   launchSplit<T, P, 1>(stream, x, s, b, y, n, c, spatial, groups, channelsLast,
-                       activation, epsilon, plan, workspace, io);
+                       ep, epsilon, plan, workspace, io);
 }
 
 bool validArgs(int64_t n, int64_t c, int64_t spatial, int64_t groups,
                int channelsLast, int activation) {
   if (groups <= 0 || c % groups != 0 ||
       (channelsLast != 0 && channelsLast != 1) ||
-      (activation != 0 && activation != 1))
+      activation < HIP_GROUP_NORM_ACT_NONE ||
+      activation > HIP_GROUP_NORM_ACT_LEAKY_RELU)
     return false;
   return n <= static_cast<int64_t>(UINT32_MAX) / groups &&
          n <= static_cast<int64_t>(UINT32_MAX) / c;
@@ -1133,21 +1445,32 @@ extern "C" size_t hip_group_norm_workspace_bytes(int64_t n, int64_t c,
   // A failed device query leaves the plan unsplit; hip_group_norm then
   // reports the same failure.
   Plan plan;
-  if (makePlan(n, c, spatial, groups, channels_last,
-               maxVecOf(hip_dtype, elemSize), [](int) { return true; },
-               plan) != hipSuccess)
+  if (makePlan(n, c, spatial, groups, channels_last, elemSize,
+               maxVecOf(hip_dtype, elemSize), !isQuantizedDtype(hip_dtype),
+               [](int) { return true; }, plan) != hipSuccess)
     return 0;
   return workspaceBytesFor(plan, n * groups, accSizeOf(hip_dtype));
+}
+
+extern "C" int hip_group_norm(void *stream, const void *input,
+                              const void *scale, const void *bias, void *output,
+                              int64_t n, int64_t c, int64_t spatial,
+                              int64_t groups, int channels_last, int activation,
+                              float epsilon, void *workspace,
+                              size_t workspace_bytes, int hip_dtype) {
+  return hip_group_norm_ex(stream, input, scale, bias, nullptr, output, n, c,
+                           spatial, groups, channels_last, activation, 0.0f,
+                           epsilon, workspace, workspace_bytes, hip_dtype);
 }
 
 namespace {
 
 // `io` is null for a float tensor; with it, hip_dtype is the storage type of
-// the codes and scale and bias are fp32.
+// the codes, scale and bias are fp32 and there is no residual.
 int groupNorm(void *stream, const void *input, const void *scale,
-              const void *bias, void *output, int64_t n, int64_t c,
-              int64_t spatial, int64_t groups, int channels_last,
-              int activation, float epsilon, void *workspace,
+              const void *bias, const void *residual, void *output, int64_t n,
+              int64_t c, int64_t spatial, int64_t groups, int channels_last,
+              int activation, float alpha, float epsilon, void *workspace,
               size_t workspace_bytes, int hip_dtype, const hip_qdq_io_t *io) {
   if (n <= 0 || c <= 0 || spatial <= 0)
     return 0;
@@ -1161,13 +1484,15 @@ int groupNorm(void *stream, const void *input, const void *scale,
   }
 
   // The NHWC apply kernels also load scale and bias vec elements at a time, so
-  // they need the same alignment as X and Y (a null pointer counts as aligned).
+  // they need the same alignment as X, Y and the residual (a null pointer
+  // counts as aligned).
   const int paramSize = io ? static_cast<int>(sizeof(float)) : elemSize;
   auto aligned = [&](int vec) {
     uintptr_t mask = static_cast<uintptr_t>(vec) * elemSize - 1;
     uintptr_t paramMask = static_cast<uintptr_t>(vec) * paramSize - 1;
     return ((reinterpret_cast<uintptr_t>(input) |
-             reinterpret_cast<uintptr_t>(output)) &
+             reinterpret_cast<uintptr_t>(output) |
+             reinterpret_cast<uintptr_t>(residual)) &
             mask) == 0 &&
            ((reinterpret_cast<uintptr_t>(scale) |
              reinterpret_cast<uintptr_t>(bias)) &
@@ -1175,7 +1500,8 @@ int groupNorm(void *stream, const void *input, const void *scale,
   };
   Plan plan;
   if (hipError_t err = makePlan(n, c, spatial, groups, channels_last,
-                                maxVecOf(hip_dtype, elemSize), aligned, plan);
+                                elemSize, maxVecOf(hip_dtype, elemSize),
+                                io == nullptr, aligned, plan);
       err != hipSuccess) {
     fprintf(stderr,
             "[custom_kernels] hip_group_norm: device query failed: %s\n",
@@ -1189,20 +1515,28 @@ int groupNorm(void *stream, const void *input, const void *scale,
 
   CUSTOM_KERNELS_DEBUG_LOG(
       "[custom_kernels] hip_group_norm: dtype=%d n=%lld c=%lld spatial=%lld "
-      "groups=%lld channels_last=%d activation=%d eps=%f split=%d vec=%d "
-      "partials=%d\n",
+      "groups=%lld channels_last=%d activation=%d alpha=%f residual=%d "
+      "eps=%f path=%s vec=%d partials=%d row=%dx%d\n",
       hip_dtype, (long long)n, (long long)c, (long long)spatial,
-      (long long)groups, channels_last, activation, epsilon, plan.split ? 1 : 0,
-      plan.vec, plan.partials);
+      (long long)groups, channels_last, activation, alpha,
+      residual ? 1 : 0, epsilon,
+      plan.row ? "row" : (plan.split ? "split" : "fused"), plan.vec,
+      plan.partials, plan.rowThreads, plan.rowChunks);
 
   hipStream_t hip_stream = static_cast<hipStream_t>(stream);
   (void)hipGetLastError();
+  // A residual and a LeakyRelu stand for separate ops over stored tensors
+  // (see RoundedEpilogue). SiLU belongs to the norm op and is not rounded.
+  // For float and double the rounding is the identity.
+  const bool rounded = activation == HIP_GROUP_NORM_ACT_LEAKY_RELU ||
+                       (residual && activation != HIP_GROUP_NORM_ACT_SILU);
   if (io) {
     int rc = hip_qdq_dispatch(hip_dtype, [&](auto tag) {
       using T = typename decltype(tag)::type;
-      launchGroupNorm<T, float>(hip_stream, input, scale, bias, output, n, c,
-                                spatial, groups, channels_last, activation,
-                                epsilon, plan, workspace, *io);
+      launchGroupNorm<T, float>(hip_stream, input, scale, bias, nullptr,
+                                output, n, c, spatial, groups, channels_last,
+                                activation, alpha, epsilon, plan, workspace,
+                                *io);
       return 0;
     });
     if (rc != 0) {
@@ -1214,24 +1548,37 @@ int groupNorm(void *stream, const void *input, const void *scale,
   } else
     switch (hip_dtype) {
   case HIP_DTYPE_FLOAT16:
-    launchGroupNorm<__half>(hip_stream, input, scale, bias, output, n, c,
-                            spatial, groups, channels_last, activation, epsilon,
-                            plan, workspace);
+    if (rounded) {
+      launchGroupNorm<RoundedEpilogue<__half>>(
+          hip_stream, input, scale, bias, residual, output, n, c, spatial,
+          groups, channels_last, activation, alpha, epsilon, plan, workspace);
+      break;
+    }
+    launchGroupNorm<__half>(hip_stream, input, scale, bias, residual, output,
+                            n, c, spatial, groups, channels_last, activation,
+                            alpha, epsilon, plan, workspace);
     break;
   case HIP_DTYPE_BFLOAT16:
-    launchGroupNorm<__hip_bfloat16>(hip_stream, input, scale, bias, output, n,
-                                    c, spatial, groups, channels_last,
-                                    activation, epsilon, plan, workspace);
+    if (rounded) {
+      launchGroupNorm<RoundedEpilogue<__hip_bfloat16>>(
+          hip_stream, input, scale, bias, residual, output, n, c, spatial,
+          groups, channels_last, activation, alpha, epsilon, plan, workspace);
+      break;
+    }
+    launchGroupNorm<__hip_bfloat16>(hip_stream, input, scale, bias, residual,
+                                    output, n, c, spatial, groups,
+                                    channels_last, activation, alpha, epsilon,
+                                    plan, workspace);
     break;
   case HIP_DTYPE_FLOAT32:
-    launchGroupNorm<float>(hip_stream, input, scale, bias, output, n, c,
-                           spatial, groups, channels_last, activation, epsilon,
-                           plan, workspace);
+    launchGroupNorm<float>(hip_stream, input, scale, bias, residual, output, n,
+                           c, spatial, groups, channels_last, activation,
+                           alpha, epsilon, plan, workspace);
     break;
   default:
-    launchGroupNorm<double>(hip_stream, input, scale, bias, output, n, c,
-                            spatial, groups, channels_last, activation, epsilon,
-                            plan, workspace);
+    launchGroupNorm<double>(hip_stream, input, scale, bias, residual, output,
+                            n, c, spatial, groups, channels_last, activation,
+                            alpha, epsilon, plan, workspace);
     break;
   }
 
@@ -1245,20 +1592,21 @@ int groupNorm(void *stream, const void *input, const void *scale,
 
 } // namespace
 
-extern "C" int hip_group_norm(void *stream, const void *input,
-                              const void *scale, const void *bias, void *output,
-                              int64_t n, int64_t c, int64_t spatial,
-                              int64_t groups, int channels_last, int activation,
-                              float epsilon, void *workspace,
-                              size_t workspace_bytes, int hip_dtype) {
+extern "C" int hip_group_norm_ex(void *stream, const void *input,
+                                 const void *scale, const void *bias,
+                                 const void *residual, void *output, int64_t n,
+                                 int64_t c, int64_t spatial, int64_t groups,
+                                 int channels_last, int activation, float alpha,
+                                 float epsilon, void *workspace,
+                                 size_t workspace_bytes, int hip_dtype) {
   switch (hip_dtype) {
   case HIP_DTYPE_FLOAT16:
   case HIP_DTYPE_BFLOAT16:
   case HIP_DTYPE_FLOAT32:
   case HIP_DTYPE_FLOAT64:
-    return groupNorm(stream, input, scale, bias, output, n, c, spatial, groups,
-                     channels_last, activation, epsilon, workspace,
-                     workspace_bytes, hip_dtype, nullptr);
+    return groupNorm(stream, input, scale, bias, residual, output, n, c,
+                     spatial, groups, channels_last, activation, alpha, epsilon,
+                     workspace, workspace_bytes, hip_dtype, nullptr);
   default:
     fprintf(stderr, "[custom_kernels] hip_group_norm: unsupported dtype=%d\n",
             hip_dtype);
@@ -1280,7 +1628,15 @@ extern "C" int hip_group_norm_qdq(void *stream, const void *input,
             "scale\n");
     return -1;
   }
-  return groupNorm(stream, input, scale, bias, output, n, c, spatial, groups,
-                   channels_last, activation, epsilon, workspace,
+  // The quantized form has the norm's own activations only.
+  if (activation != HIP_GROUP_NORM_ACT_NONE &&
+      activation != HIP_GROUP_NORM_ACT_SILU) {
+    fprintf(stderr,
+            "[custom_kernels] hip_group_norm_qdq: unsupported activation=%d\n",
+            activation);
+    return -1;
+  }
+  return groupNorm(stream, input, scale, bias, nullptr, output, n, c, spatial,
+                   groups, channels_last, activation, 0.0f, epsilon, workspace,
                    workspace_bytes, hip_dtype, io);
 }

@@ -1314,7 +1314,8 @@ inline bool hasQdqIoKernel(mlir::Operation *op) {
            (!norm.getBias() || isF32(norm.getBias()));
   }
   // Instance and group norm, channels first or last, with or without the
-  // fused SiLU: the kernels read scale and bias as fp32.
+  // fused SiLU: the kernels read scale and bias as fp32. A group norm with a
+  // residual or with another activation has the float kernel only.
   auto isF32 = [](mlir::Value value) {
     auto type = mlir::dyn_cast<mlir::ShapedType>(value.getType());
     return type && type.getElementType().isF32();
@@ -1322,7 +1323,8 @@ inline bool hasQdqIoKernel(mlir::Operation *op) {
   if (auto norm = mlir::dyn_cast<mlir::hip::InstanceNormOp>(op))
     return isF32(norm.getScale()) && isF32(norm.getBias());
   if (auto norm = mlir::dyn_cast<mlir::hip::GroupNormOp>(op))
-    return isF32(norm.getScale()) && isF32(norm.getBias());
+    return !norm.getResidual() && norm.getActivation() <= 1 &&
+           isF32(norm.getScale()) && isF32(norm.getBias());
   if (auto norm = mlir::dyn_cast<mlir::hip::BatchNormOp>(op))
     return isF32(norm.getScale()) && isF32(norm.getBias()) &&
            isF32(norm.getMean()) && isF32(norm.getVariance());
