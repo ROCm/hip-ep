@@ -1069,63 +1069,6 @@ def Hip_MatmulOp : Hip_DpsOp_WithInfer<"matmul", "Output", [OpStateOpInterface]>
   let hasVerifier = 1;
 }
 
-def Hip_MatmulGroupOp : Hip_DpsOp_AutoReify<"matmul_group",
-                                     /*traits=*/[AttrSizedOperandSegments,
-                                                 OpStateOpInterface]> {
-  let summary = "fp16 projections that read the same activation";
-  let description = [{
-    Formed by fusion from 1-4 hip.matmul ops that share `A` [..., M, K]
-    (fp16, no transposes) and each multiply it by a rank-2 fp16 weight
-    `weights[i]` [K, N_i].
-
-    `epilogue` selects how the projections are written:
-      0 (concat):   outputs[i] = A @ weights[i], one output per weight.
-      1 (silu_mul): two weights with equal N and a single output,
-                    outputs[0] = hip.swiglu(A @ weights[0], A @ weights[1]),
-                    each product rounded to fp16 first.
-
-    For a single activation row the runtime computes every projection in one
-    launch with the arithmetic of the single-row hip.matmul path; other
-    shapes run each projection as hip.matmul does.
-
-    Example:
-    ```mlir
-    hip.matmul_group(%ctx) ins(%A : memref<1x1x1024xf16, 1>)
-        weights(%Wq, %Wz : memref<1024x6144xf16, 1>, memref<1024x2048xf16, 1>)
-        outs(%q, %z : memref<1x1x6144xf16, 1>, memref<1x1x2048xf16, 1>)
-        {epilogue = 0}
-    ```
-  }];
-
-  let arguments = (ins
-    Hip_ContextType:$ctx,
-    Hip_TensorOrMemRef:$A,                  // activation [..., M, K]
-    Variadic<Hip_TensorOrMemRef>:$weights,  // [K, N_i]
-    Variadic<Hip_TensorOrMemRef>:$outputs,  // [..., M, N_i] (silu_mul: one)
-    DefaultValuedAttr<I64Attr, "0">:$epilogue // 0=concat, 1=silu_mul
-  );
-
-  let assemblyFormat = [{
-    `(` $ctx `)` `ins` `(` $A `:` type($A) `)`
-    `weights` `(` $weights `:` type($weights) `)`
-    `outs` `(` $outputs `:` type($outputs) `)`
-    attr-dict (`:` type($result_tensors)^)?
-  }];
-  let hasVerifier = 1;
-
-  // Shares hip.matmul's per-session state: the per-projection path goes
-  // through the same entry point, whose algo table is keyed by shape.
-  let extraClassDeclaration = [{
-    ::mlir::Value generateOpStateInit(::mlir::OpBuilder &builder,
-                                      ::mlir::Location loc,
-                                      ::mlir::Value statePtr, int32_t slot) {
-      return ::mlir::hip::emitOpStateConstruct(
-          builder, loc, statePtr, slot, "hipdnn_ep_op_state_construct_matmul",
-          {});
-    }
-  }];
-}
-
 //===----------------------------------------------------------------------===//
 // Quantized Operations
 //===----------------------------------------------------------------------===//

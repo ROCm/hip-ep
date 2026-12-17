@@ -27,7 +27,6 @@ add_library(HipDialectTransforms STATIC
   # instantiates the driver, only ever sees their populate declarations.
   fusion_pattern/linear_attention_cast_fold.cpp
   fusion_pattern/linear_attention_group_fold.cpp
-  fusion_pattern/matmul_group.cpp
   fusion_pattern/matmul_nbits_group.cpp
   fusion_pattern/pad_pad_fusion.cpp
   fusion_pattern/patch_embed_conv_to_gemm.cpp

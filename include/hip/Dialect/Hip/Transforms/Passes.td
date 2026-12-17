@@ -1503,13 +1503,22 @@ def MergeSiblingMatmulsPass
 
     Ops with a transposed A, dynamic K or N, non-constant weights, or siblings
     in another block are left unchanged.
+
+    With `require-kernel-readers=false` every sibling in every block joins,
+    whatever reads it; a reader that needs a dense operand gets a copy from
+    `hip-promote-strided-operands`, and one that reads a dense slice in place
+    (a single decode row) does not. The default ONNX-to-HIP pipeline runs it
+    this way with `matmul-only` ahead of `hip-fusion-transform`, so the
+    projections of a decode step are one wide GEMV.
   }];
   let options = [
     Option<"minSiblings", "min-siblings", "int64_t", "2",
            "Smallest number of sibling matmuls to merge">,
     Option<"requireKernelReaders", "require-kernel-readers", "bool", "true",
            "Merge only siblings whose one reader is an anchor, through "
-           "fusable views and pointwise ops">
+           "fusable views and pointwise ops">,
+    Option<"matmulOnly", "matmul-only", "bool", "false",
+           "Consider only hip.matmul siblings (no gemm, matmul_nbits or conv)">
   ];
   let dependentDialects = ["mlir::tensor::TensorDialect"];
 }

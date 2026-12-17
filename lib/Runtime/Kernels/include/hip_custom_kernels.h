@@ -5316,17 +5316,6 @@ HIP_KERNEL_API int hip_conv_transpose(
 HIP_KERNEL_API int hip_gemv_f16_kn(void* stream, const void* a, const void* B,
                                    void* out, int64_t K, int64_t N);
 
-// hip_gemv_f16_kn for 1-4 weights B[i] [K, N[i]] sharing `a`, in one launch;
-// out[i] is bit-identical to hip_gemv_f16_kn(a, B[i]). silu != 0 takes two
-// weights of equal N and writes out[0] = swiglu(a . B[0], a . B[1]) with fp16
-// products and hip_swiglu's plain fp16 arithmetic. Returns 1 when a segment
-// is unsupported (caller falls back), -1 on launch failure.
-HIP_KERNEL_API int hip_gemv_f16_kn_group(void* stream, const void* a,
-                                         int64_t K, int64_t nseg,
-                                         const void* const* B,
-                                         void* const* out, const int64_t* N,
-                                         int64_t silu);
-
 // fp32 GEMV out[n] = a[K] . B[n, :] with B row-major [N, K] (K contiguous),
 // fp32 accumulation: a one-row MatMul against a transposed B. float4 loads
 // when K is a multiple of 4 and a and B are 16-byte aligned.

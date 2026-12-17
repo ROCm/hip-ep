@@ -38,7 +38,6 @@
 #include "hyper_connection_up_pre_mix.hpp"
 #include "linear_attention_cast_fold.hpp"
 #include "linear_attention_group_fold.hpp"
-#include "matmul_group.hpp"
 #include "matmul_nbits_group.hpp"
 #include "pad_pad_fusion.hpp"
 #include "patch_embed_conv_to_gemm.hpp"
@@ -1458,18 +1457,11 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
   // per function.
   mlir::FrozenRewritePatternSet frozen(std::move(patterns));
 
-  // Grouping hip.matmul siblings would hide them from the patterns above, so
-  // it runs once they have settled.
-  mlir::RewritePatternSet latePatterns(ctx);
-  populateMatmulGroupPattern(latePatterns, mlir::PatternBenefit(1));
-  mlir::FrozenRewritePatternSet frozenLate(std::move(latePatterns));
-
   mlir::LogicalResult result = mlir::success();
   module.walk([&](mlir::func::FuncOp funcOp) {
     if (funcOp.isDeclaration())
       return;
-    if (mlir::failed(mlir::applyPatternsGreedily(funcOp, frozen)) ||
-        mlir::failed(mlir::applyPatternsGreedily(funcOp, frozenLate)))
+    if (mlir::failed(mlir::applyPatternsGreedily(funcOp, frozen)))
       result = mlir::failure();
   });
   return result;

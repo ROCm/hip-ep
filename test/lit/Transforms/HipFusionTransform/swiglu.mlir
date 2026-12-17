@@ -118,16 +118,15 @@ func.func @swiglu_dynamic_bf16(%ctx: !hip.context,
 
 // Dynamic export: convert-onnx-to-hip sizes the outer mul's init with
 // tensor.dim of the inner product. Those queries are not value uses. The
-// projections share one activation, which is what makes the dynamic axes
-// equal; the gate and up projections then fold with the SwiGLU into one
-// hip.matmul_group with the silu_mul epilogue.
+// fused op retargets them to the gate. The projections share one activation,
+// which is what makes the dynamic axes equal.
 // CHECK-LABEL: func.func @swiglu_dim_of_intermediate
 // CHECK-SAME: (%[[CTX:arg[0-9]+]]: !hip.context, %[[HIDDEN:arg[0-9]+]]: tensor<?x?x4096xf16>,
 // CHECK-NOT: hip.sigmoid
 // CHECK-NOT: {{hip\.mul\(}}
-// CHECK-NOT: hip.swiglu
-// CHECK: hip.matmul_group(%[[CTX]]) ins(%[[HIDDEN]] : tensor<?x?x4096xf16>)
-// CHECK-SAME: {epilogue = 1 : i64} : tensor<?x?x14336xf16>
+// CHECK: %[[GATE:.*]] = hip.matmul
+// CHECK: tensor.dim %[[GATE]]
+// CHECK: hip.swiglu(%[[CTX]]) ins(%[[GATE]], %{{.*}} : tensor<?x?x14336xf16>, tensor<?x?x14336xf16>)
 func.func @swiglu_dim_of_intermediate(%ctx: !hip.context,
                                       %hidden: tensor<?x?x4096xf16>,
                                       %wGate: tensor<4096x14336xf16>,
@@ -401,12 +400,11 @@ func.func @swiglu_keeps_side_effecting_init(%ctx: !hip.context,
 
 // The SiLU may already be one hip.swish op. With alpha = 1 and no input scale
 // swish(gate) * up is the same SwiGLU; the projections of one activation
-// prove the dynamic axes equal and fold with it into one hip.matmul_group.
+// prove the dynamic axes equal.
 // CHECK-LABEL: func.func @swish_swiglu_dynamic
 // CHECK-NOT: hip.swish
 // CHECK-NOT: {{hip\.mul\(}}
-// CHECK: hip.matmul_group
-// CHECK-SAME: {epilogue = 1 : i64}
+// CHECK: hip.swiglu
 func.func @swish_swiglu_dynamic(%ctx: !hip.context,
                                 %hidden: tensor<?x?x1024xf16>,
                                 %wGate: tensor<1024x3584xf16>,

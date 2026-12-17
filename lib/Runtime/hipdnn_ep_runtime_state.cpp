@@ -625,8 +625,6 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->la_mixed_scratch_size = 0;
   state->la_gate_scratch = nullptr;
   state->la_gate_scratch_size = 0;
-  state->dense_group_scratch = nullptr;
-  state->dense_group_scratch_size = 0;
   state->kv_seqlens = nullptr;
   state->kv_seqlens_cap = 0;
   state->zp_unpack_cache = nullptr;
@@ -1300,10 +1298,6 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
 
   if (state->la_gate_scratch) {
     HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->la_gate_scratch));
-  }
-
-  if (state->dense_group_scratch) {
-    HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->dense_group_scratch));
   }
 
   // Tear down per-op state slots. Each entry's deletor destroys its concrete

@@ -487,34 +487,6 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
   return 0;
 }
 
-int wrap_matmul_group(RuntimeState *state, int op_state_slot, const void *A,
-                      int64_t nseg, const void *B0, const void *B1,
-                      const void *B2, const void *B3, void *out0, void *out1,
-                      void *out2, void *out3, int64_t N0, int64_t N1,
-                      int64_t N2, int64_t N3, int64_t M, int64_t K,
-                      int64_t batch_count, int64_t epilogue) {
-  (void)op_state_slot;
-  (void)A;
-  (void)B0;
-  (void)B1;
-  (void)B2;
-  (void)B3;
-  (void)out0;
-  (void)out1;
-  (void)out2;
-  (void)out3;
-  if (!state) {
-    fprintf(stderr, "Invalid state in wrap_matmul_group\n");
-    return -1;
-  }
-  MOCK_PRINT("[MOCK] wrap_matmul_group(nseg=%lld, N=%lld+%lld+%lld+%lld, "
-             "M=%lld, K=%lld, batch=%lld, epilogue=%lld)\n",
-             (long long)nseg, (long long)N0, (long long)N1, (long long)N2,
-             (long long)N3, (long long)M, (long long)K, (long long)batch_count,
-             (long long)epilogue);
-  return 0;
-}
-
 int wrap_matmul_i32(RuntimeState *state, const void *A, const void *B,
                     void *output, int64_t M, int64_t N, int64_t K,
                     int64_t batch_count, int64_t b_batch_stride) {

@@ -906,17 +906,6 @@ int wrap_hipblasLtMatmul(
     int64_t transA,         // 1 = swap A's last two dims before multiply
     int64_t transB);        // 1 = swap B's last two dims before multiply
 
-// hip.matmul_group: 1-4 fp16 projections out_i = A @ B_i of one activation
-// A [batch_count, M, K] by row-major weights B_i [K, N_i] (unused slots are
-// null / 0). epilogue 0 writes every product; epilogue 1 takes two weights of
-// equal N and writes out_0 = swiglu(A @ B_0, A @ B_1) with fp16 products.
-int wrap_matmul_group(RuntimeState *state, int op_state_slot, const void *A,
-                      int64_t nseg, const void *B0, const void *B1,
-                      const void *B2, const void *B3, void *out0, void *out1,
-                      void *out2, void *out3, int64_t N0, int64_t N1,
-                      int64_t N2, int64_t N3, int64_t M, int64_t K,
-                      int64_t batch_count, int64_t epilogue);
-
 // Int32 matmul. hipBLASLt has no int32 GEMM, and feeding i32 bits to the f32
 // entry point reads them as floats. Neither operand is transposed. The kernel
 // accumulates in int64 and wraps to int32. b_batch_stride is 0 when B is one

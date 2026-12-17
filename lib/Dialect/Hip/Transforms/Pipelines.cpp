@@ -149,6 +149,21 @@ void mlir::hip::buildOnnxToHipPipelineTail(
   //     the reference cases.
   pm.addPass(mlir::hip::createInferShapesPass());
 
+  // 1b**. Sibling hip.matmul projections of one activation with constant
+  //      weights become one wider matmul plus slices, so a decode step reads
+  //      the activation once and launches one GEMV for all of them. Any reader
+  //      qualifies here (the rocMLIR path's own run, at the head of its fusion,
+  //      only takes anchor readers). It precedes hip-fusion-transform so the
+  //      fusions see the merged op, and precedes externalization, which hides
+  //      weights behind carriers this pass cannot read.
+  {
+    mlir::hip::MergeSiblingMatmulsPassOptions mergeOptions;
+    mergeOptions.requireKernelReaders = false;
+    mergeOptions.matmulOnly = true;
+    pm.addNestedPass<func::FuncOp>(
+        mlir::hip::createMergeSiblingMatmulsPass(mergeOptions));
+  }
+
   // 1b*. HIP-to-HIP pattern rewriting, Such as Q/DQ fusion
   pm.addPass(mlir::hip::createHipFusionTransformPass());
 

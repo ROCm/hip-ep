@@ -849,6 +849,8 @@ struct MergeSiblingMatmulsPass
     // Groups per block, in block order of their first member.
     llvm::MapVector<Block *, SmallVector<Group>> blocks;
     auto consider = [&](Operation *op) {
+      if (matmulOnly && !isa<MatmulOp>(op))
+        return;
       std::optional<Sibling> sibling = asSibling(op);
       if (!sibling)
         return;

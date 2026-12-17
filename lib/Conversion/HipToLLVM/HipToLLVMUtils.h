@@ -65,7 +65,6 @@ inline constexpr const char *kWrapConcat = "wrap_concat";
 inline constexpr const char *kWrapConv = "wrap_conv";
 inline constexpr const char *kWrapConvTranspose = "wrap_conv_transpose";
 inline constexpr const char *kWrapHipblasltMatmul = "wrap_hipblasLtMatmul";
-inline constexpr const char *kWrapMatmulGroup = "wrap_matmul_group";
 inline constexpr const char *kWrapMatmulI32 = "wrap_matmul_i32";
 inline constexpr const char *kWrapRocMlir = "wrap_rocmlir";
 inline constexpr const char *kWrapWinogradConv = "wrap_winograd_conv";

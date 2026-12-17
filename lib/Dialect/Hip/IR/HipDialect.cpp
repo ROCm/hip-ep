@@ -3860,65 +3860,6 @@ LogicalResult DequantBnb4Op::verify() {
 }
 
 //===----------------------------------------------------------------------===//
-// MatmulGroupOp
-//===----------------------------------------------------------------------===//
-
-MutableOperandRange MatmulGroupOp::getDpsInitsMutable() {
-  return getOutputsMutable();
-}
-
-void MatmulGroupOp::getEffects(
-    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
-        &effects) {
-  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
-}
-
-LogicalResult MatmulGroupOp::verify() {
-  size_t numWeights = getWeights().size();
-  if (numWeights < 1 || numWeights > 4)
-    return emitOpError("expected 1 to 4 weights, got ") << numWeights;
-  auto aType = cast<ShapedType>(getA().getType());
-  if (!aType.hasRank() || aType.getRank() < 2 ||
-      !aType.getElementType().isF16())
-    return emitOpError("A must be a ranked fp16 operand of rank >= 2");
-  int64_t k = aType.getDimSize(aType.getRank() - 1);
-  SmallVector<int64_t, 4> ns;
-  for (Value w : getWeights()) {
-    auto type = cast<ShapedType>(w.getType());
-    if (!type.hasRank() || type.getRank() != 2 ||
-        !type.getElementType().isF16())
-      return emitOpError("weights must be rank-2 fp16 operands");
-    if (!ShapedType::isDynamic(k) && !type.isDynamicDim(0) &&
-        type.getDimSize(0) != k)
-      return emitOpError("weight rows must equal K of A");
-    ns.push_back(type.getDimSize(1));
-  }
-  int64_t epilogue = getEpilogue();
-  if (epilogue == 0) {
-    if (getOutputs().size() != numWeights)
-      return emitOpError("concat epilogue expects one output per weight");
-  } else if (epilogue == 1) {
-    if (numWeights != 2 || getOutputs().size() != 1)
-      return emitOpError("silu_mul epilogue expects 2 weights and 1 output");
-    if (ns[0] != ns[1])
-      return emitOpError("silu_mul epilogue expects equal N");
-  } else {
-    return emitOpError("unknown epilogue ") << epilogue;
-  }
-  for (auto [i, out] : llvm::enumerate(getOutputs())) {
-    auto type = cast<ShapedType>(out.getType());
-    if (!type.hasRank() || type.getRank() != aType.getRank() ||
-        !type.getElementType().isF16())
-      return emitOpError("outputs must be fp16 with the rank of A");
-    int64_t n = type.getDimSize(type.getRank() - 1);
-    if (!ShapedType::isDynamic(n) && !ShapedType::isDynamic(ns[i]) &&
-        n != ns[i])
-      return emitOpError("output ") << i << " must have N columns";
-  }
-  return success();
-}
-
-//===----------------------------------------------------------------------===//
 // MatMulNBitsGroupOp
 //===----------------------------------------------------------------------===//
 

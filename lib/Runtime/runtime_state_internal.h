@@ -449,12 +449,6 @@ struct RuntimeState {
   // Same growth and lifetime policy as la_mixed_scratch.
   void *la_gate_scratch;
   size_t la_gate_scratch_size;
-
-  // Per-session scratch for hip.matmul_group's multi-row silu_mul path (the
-  // up projection before hip.swiglu), one block of rows long. Same growth and
-  // lifetime policy as la_mixed_scratch.
-  void *dense_group_scratch;
-  size_t dense_group_scratch_size;
 };
 
 // Every session-owned device transient (pools, workspace, op scratch) must be
