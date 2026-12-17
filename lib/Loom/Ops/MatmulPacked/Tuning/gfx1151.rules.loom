@@ -153,14 +153,24 @@ func.def public pure inline @hip_matmul_f32_wmma_min_rows(%format: index, %n: in
 
 // Rows up to which a square32 table choice yields to the built-in schedule
 // (0: never). The table was measured with Q4_K before the native-block row
-// tiles existed; its square32 entries at small M suit decoders without row
-// tiles (codebook decoders, which keep every entry) but not the others, up to
-// 4 rows when each row has at least 5 blocks (with fewer, most of each row
+// tiles and the codebook row batches existed, so at small M its square32
+// entries lose to the built-in row path, up to 4 rows for decoders with row
+// tiles when each row has at least 5 blocks (with fewer, most of each row
 // tile's lanes idle). Decoders whose block headers the cores cache stop at 2
 // rows from 65536 columns. Below 1536 columns nothing was measured.
 // Diff-timed on Strix Halo at all 757 changed points of Q4_0, Q1_0, Q2_K,
 // IQ4_XS, Q8_0, Q4_K, Q5_K and Q6_K (alternating processes, two each):
 // 0.61 of the square32 time (geomean), worst 0.99, none slower beyond noise.
+//
+// Codebook decoders: from 1536 columns a staged codebook batches its rows
+// (rows_f32_codebook_batch needs two four-column groups per CU, N >= 320 on
+// 40 CUs, and codebook_batch.min_rows above starts at 2 rows there), reading
+// each weight once for all of them, which beats square32 up to 7 rows. Where
+// hip_matmul_f32_iq_pair pairs output columns instead, each row reads the
+// weights again and square32 wins from 5 rows. Sign-column and grouped-scale
+// codebooks run the single-row kernel, which reads each weight once per row,
+// and keep every square32 entry: it lost to square32 on 8192 x 28672 from 2
+// rows and on several FFN projections from 3 or 4 rows.
 func.def public pure inline @hip_matmul_f32_row_tiles_over_square32(%format: index, %n: index, %k: index,
     %block_elements: index, %block_bytes: index) -> (index) {
   %zero = index.constant 0 : index
@@ -175,9 +185,13 @@ func.def public pure inline @hip_matmul_f32_row_tiles_over_square32(%format: ind
   %very_wide = index.cmp uge, %n, %very_wide_columns : index
   %c2 = index.constant 2 : index
   %c4 = index.constant 4 : index
+  %c7 = index.constant 7 : index
   %cached_rows = scf.select %very_wide, %c2, %c4 : index
   %tiled_rows = scf.select %cached, %cached_rows, %c4 : index
-  %rows = scf.select %codebook, %zero, %tiled_rows : index
+  %paired_columns = func.call pure @hip_matmul_f32_iq_pair(%format, %n, %k) : (index, index, index) -> (i1)
+  %staged_rows = scf.select %paired_columns, %c4, %c7 : index
+  %codebook_rows = scf.select %staged, %staged_rows, %zero : index
+  %rows = scf.select %codebook, %codebook_rows, %tiled_rows : index
   %min_columns = index.constant 1536 : index
   %wide = index.cmp uge, %n, %min_columns : index
   %blocks = index.div %k, %block_elements : index

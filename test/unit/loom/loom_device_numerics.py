@@ -287,6 +287,7 @@ PRODUCTION_KERNELS = {
         "packed_matmul_rows8_f32_f16",
         "packed_matmul_rows_f16",
         "packed_matmul_rows_f32_block_pair",
+        "packed_matmul_rows_f32_codebook_batch",
         "packed_matmul_rows_f32_f16",
         "packed_matmul_rows_f32_iq_pair",
         "packed_matmul_wmma_f16",
