@@ -1,6 +1,44 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
+// RUN: hip-mlir-opt %s --hip-add-context-arg --convert-torch-to-hip | FileCheck %s
+
+// Torch ScalarType codes (15 bf16, 5 f16, 6 f32, 3 i32, 4 i64, 11 bool) are
+// translated to ONNX element-type codes in hip.cast's `to` attribute
+// (16 bf16, 10 f16, 1 f32, 6 i32, 7 i64, 9 bool). Both aten.to.dtype and
+// prims.convert_element_type lower to the same hip.cast.
+
+// CHECK-NOT: torch.
+// CHECK-LABEL: func.func @bf16_casts
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xf32>) outs(%{{.*}} : tensor<4xbf16>) {to = 16 : i64} : tensor<4xbf16>
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xbf16>) outs(%{{.*}} : tensor<4xf16>) {to = 10 : i64} : tensor<4xf16>
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xf16>) outs(%{{.*}} : tensor<4xbf16>) {to = 16 : i64} : tensor<4xbf16>
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xbf16>) outs(%{{.*}} : tensor<4xf32>) {to = 1 : i64} : tensor<4xf32>
+// CHECK: return %{{.*}} : tensor<4xf32>
+
+// CHECK-LABEL: func.func @int_casts
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xi64>) outs(%{{.*}} : tensor<4xi32>) {to = 6 : i64} : tensor<4xi32>
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xi32>) outs(%{{.*}} : tensor<4xi64>) {to = 7 : i64} : tensor<4xi64>
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xi64>) outs(%{{.*}} : tensor<4xi32>) {to = 6 : i64} : tensor<4xi32>
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xi32>) outs(%{{.*}} : tensor<4xf32>) {to = 1 : i64} : tensor<4xf32>
+
+// CHECK-LABEL: func.func @half_to_int_and_bool
+// All three casts read the function argument directly.
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xf16>) outs(%{{.*}} : tensor<4xi32>) {to = 6 : i64} : tensor<4xi32>
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xf16>) outs(%{{.*}} : tensor<4xi64>) {to = 7 : i64} : tensor<4xi64>
+// FIXME(review): float -> bool is a plain hip.cast with to = 9. PyTorch gives
+// `x != 0` (so NaN -> true, 0.25 -> true); whether hip.cast to bool follows
+// that rather than truncating first is not pinned by this lowering.
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xf16>) outs(%{{.*}} : tensor<4xi1>) {to = 9 : i64} : tensor<4xi1>
+// CHECK: return %{{.*}}, %{{.*}}, %{{.*}} : tensor<4xi32>, tensor<4xi64>, tensor<4xi1>
+
+// CHECK-LABEL: func.func @bfloat_to_bool
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xbf16>) outs(%{{.*}} : tensor<4xi1>) {to = 9 : i64} : tensor<4xi1>
+
+// CHECK-LABEL: func.func @float_to_long
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xf32>) outs(%{{.*}} : tensor<4xi64>) {to = 7 : i64} : tensor<4xi64>
+// CHECK-NOT: torch.
+
 module {
   func.func @bf16_casts(%x: !torch.vtensor<[4],f32>) -> !torch.vtensor<[4],f32> {
     %bf16 = torch.constant.int 15

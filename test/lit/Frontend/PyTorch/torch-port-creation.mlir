@@ -1,6 +1,27 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
+// RUN: hip-mlir-opt %s --hip-add-context-arg --convert-torch-to-hip | FileCheck %s
+
+// Assertions and metadata checks are proven statically and dropped; alias,
+// dropout (inference) and contiguous are value identities, while full_like,
+// eye and scalar_tensor fold to constants.
+
+// CHECK-NOT: torch.
+// CHECK-LABEL: func.func @main
+// CHECK-SAME: (%{{.*}}: !hip.context, %{{.*}}: tensor<2x2xf32>) -> (tensor<2x2xf32>, tensor<2x2xf32>, tensor<i64>)
+// FIXME(review): clone and contiguous are expected to copy (the pattern emits
+// a hip.reverse with no axes as strided copy), but only one dead
+// hip.reverse survives for the clone/contiguous pair, and it is unused.
+// CHECK: hip.reverse(%{{.*}}) ins(%{{.*}} : tensor<2x2xf32>) outs(%{{.*}} : tensor<2x2xf32>) {axes = []} : tensor<2x2xf32>
+// full_like(x, 2) with dtype f32.
+// CHECK: [[FULL:%.*]] = hip.constant {value = dense<2.000000e+00> : tensor<2x2xf32>} : tensor<2x2xf32>
+// CHECK: [[EYE:%.*]] = hip.constant {value = dense<{{\[\[1.000000e\+00, 0.000000e\+00\], \[0.000000e\+00, 1.000000e\+00\]\]}}> : tensor<2x2xf32>} : tensor<2x2xf32>
+// scalar_tensor(2, dtype=int64).
+// CHECK: [[SCALAR:%.*]] = hip.constant {value = dense<2> : tensor<i64>} : tensor<i64>
+// CHECK: return [[FULL]], [[EYE]], [[SCALAR]] : tensor<2x2xf32>, tensor<2x2xf32>, tensor<i64>
+// CHECK-NOT: torch.
+
 module {
   func.func @main(%a: !torch.vtensor<[2,2],f32>) -> (!torch.vtensor<[2,2],f32>, !torch.vtensor<[2,2],f32>, !torch.vtensor<[],si64>) {
     %two = torch.constant.int 2
