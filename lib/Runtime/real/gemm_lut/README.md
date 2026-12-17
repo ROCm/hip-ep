@@ -52,6 +52,7 @@ outcome falls through to the selection above. A miss is never an error.
   "gpu_arch": "gfx1150",
   "hipblaslt_version": 100500,
   "hipblaslt_revision": "d0b176ed2",
+  "tensile_library_sha256": "<hash of the arch's Tensile library in that SDK>",
   "sdk": "<SDK package the table was measured with>",
   "entries": [
     {"m": 8192, "n": 320, "k": 320, "trans_a": 0, "trans_b": 0, "type": "f16", "bias": true,
@@ -62,9 +63,10 @@ outcome falls through to the selection above. A miss is never an error.
 
 `type` is one of `f16`, `f32`, `f64` and `bf16`; `bias` is whether the fused
 bias epilogue is used. The build reads only the key, `solution` and
-`kernel_hash`; any other entry field (timings, the model, the kernel name) is
-for review. A table with no entries is skipped. Without any table, wrap_gemm
-selects as before.
+`kernel_hash`; `tensile_library_sha256`, `sdk` and any other entry field
+(timings, the model, the kernel name) record the measurement for review. A
+table with no entries is skipped. Without any table, wrap_gemm selects as
+before.
 
 ## Files
 
@@ -78,6 +80,17 @@ configure time, with pure CMake (`string(JSON)`), so the build needs no Python
 and nothing generated is committed. Only `runtime_gemm.bc` depends on it.
 `test/runtime/test_gemm_lut.cpp` (`GemmLutUnitTest`, part of `build.py`'s
 default GPU-free run) checks the committed tables through the same lookups.
+
+## Coverage
+
+The tables hold the 34 problems of the CI models SD 1.5 at 512 x 512 with
+batch 2 and SDXL at 1024 x 1024 with batch 2 (UNet and second text encoder).
+Other models, resolutions and batches miss the exact key and fall back to
+family reuse or the benchmark.
+
+They are stamped for the hipBLASLt of the 7.18 SDK (1.5.0, `4ecc89381`), the
+`therock_windows` SDK of `cmake/deps.txt`. `lut/gfx1150.json` was measured on
+a Strix Point iGPU.
 
 ## Runtime controls
 
