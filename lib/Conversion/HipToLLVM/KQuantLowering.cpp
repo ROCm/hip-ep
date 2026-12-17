@@ -355,6 +355,30 @@ struct KQuantMulMatIdWeightedSumQ8_1OpLowering
   }
 };
 
+/// The rows the indices hold, as many as their elements.
+struct KQuantGetRowsOpLowering
+    : public ConvertOpToLLVMPattern<KQuantGetRowsOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(KQuantGetRowsOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto indicesType = cast<MemRefType>(op.getIndices().getType());
+    Value count = createI64(rewriter, loc, 1);
+    for (Value extent :
+         getDimensions(indicesType, adaptor.getIndices(), rewriter, loc))
+      count = LLVM::MulOp::create(rewriter, loc, count, extent);
+    return callWrapper(
+        op, kWrapKQuantGetRows, adaptor.getCtx(),
+        {adaptor.getTable(), adaptor.getIndices(), adaptor.getOutput()},
+        {count, createI64(rewriter, loc, op.getN()),
+         createI64(rewriter, loc, op.getK()),
+         createFormatId(rewriter, loc, op.getFormat())},
+        rewriter);
+  }
+};
+
 struct GatedDeltaNetGgmlOpLowering
     : public ConvertOpToLLVMPattern<GatedDeltaNetGgmlOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
@@ -501,7 +525,7 @@ void populateKQuantLoweringPatterns(const LLVMTypeConverter &converter,
                KQuantMatmulOpLowering, KQuantMatmulQ8_1OpLowering,
                KQuantSwigluQ8_1OpLowering, KQuantMulMatIdQ8_1OpLowering,
                KQuantMulMatIdSwigluQ8_1OpLowering,
-               KQuantMulMatIdWeightedSumQ8_1OpLowering,
+               KQuantMulMatIdWeightedSumQ8_1OpLowering, KQuantGetRowsOpLowering,
                GatedDeltaNetGgmlOpLowering, GatedDeltaNetGgmlCacheOpLowering,
                StridedGatherOpLowering, TokenMajorGqaOpLowering>(converter);
 }

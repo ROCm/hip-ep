@@ -2358,6 +2358,14 @@ int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
     int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
     int64_t format_id, const void *bias);
 
+// GGML's GET_ROWS of a packed table (hip_custom_kernels.h,
+// hip_kquant_get_rows): index_count rows of `width` values decoded into
+// `output`.
+int wrap_kquant_get_rows(RuntimeState *state, const void *table,
+                         const int32_t *indices, float *output,
+                         int64_t index_count, int64_t row_count, int64_t width,
+                         int64_t format_id);
+
 // GGML's gated delta rule (hip_custom_kernels.h, hip_gated_delta_net_ggml):
 // query and key [B, T, Hk, D], value [B, T, Hv, D], gate and beta
 // [B, T, Hv], initial_state [B, Hv, D, D]; output the attention [B, T, Hv, D]
