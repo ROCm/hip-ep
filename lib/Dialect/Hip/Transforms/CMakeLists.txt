@@ -45,6 +45,7 @@ add_library(HipDialectTransforms STATIC
   BufferUtils.cpp
   DecomposeConvTranspose.cpp
   Normalize.cpp
+  normalize_pattern/decompose_constant_pow.cpp
   DecomposeMatMulNBits.cpp
   ExternalizeConstants.cpp
   FixLoopAccumulatorOffset.cpp
