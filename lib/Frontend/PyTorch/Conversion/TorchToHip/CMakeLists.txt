@@ -35,6 +35,7 @@ add_dependencies(HipTorchToHip HipDialectIR)
 target_compile_features(HipTorchToHip PRIVATE cxx_std_17)
 target_include_directories(HipTorchToHip PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(HipTorchToHip PRIVATE
+  HipConversionUtils
   HipDialectIR
   MLIRArithDialect
   MLIRFuncDialect

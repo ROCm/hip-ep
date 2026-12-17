@@ -443,3 +443,51 @@ add_pytorch_target_dialects_test(HipPyTorch.RejectInterpolateScaleFactor
 add_pytorch_target_dialects_test(HipPyTorch.RejectNearestScaleFactors
   torch-unmapped-nearest-scale-factors.mlir --reject-lowering
   "failed to legalize operation 'torch.aten.upsample_nearest2d.vec'")
+add_pytorch_target_dialects_test(HipPyTorch.LowerLinear1dElementTypes
+  torch-upsample-linear1d-element-types.mlir --lower "hip.resize")
+add_pytorch_target_dialects_test(HipPyTorch.Linear1dElementTypesLinearMode
+  torch-upsample-linear1d-element-types.mlir --expect-ir "mode = 1 : i64")
+add_pytorch_target_dialects_test(HipPyTorch.Linear1dElementTypesHalfPixel
+  torch-upsample-linear1d-element-types.mlir --expect-ir "coord_transform = 0 : i64")
+add_pytorch_target_dialects_test(HipPyTorch.Linear1dElementTypesNoScales
+  torch-upsample-linear1d-element-types.mlir --reject-ir "scales =")
+add_pytorch_target_dialects_test(HipPyTorch.LowerLinear1dAlignCorners
+  torch-upsample-linear1d-align-corners.mlir --expect-ir "coord_transform = 2 : i64")
+add_pytorch_target_dialects_test(HipPyTorch.Linear1dAlignCornersOnly
+  torch-upsample-linear1d-align-corners.mlir --reject-ir "coord_transform = 0")
+add_pytorch_target_dialects_test(HipPyTorch.Linear1dAlignCornersNoScales
+  torch-upsample-linear1d-align-corners.mlir --reject-ir "scales =")
+add_pytorch_target_dialects_test(HipPyTorch.LowerLinear1dUnscaled
+  torch-upsample-linear1d-unscaled.mlir --expect-ir "coord_transform = 0 : i64")
+add_pytorch_target_dialects_test(HipPyTorch.Linear1dUnscaledNoScales
+  torch-upsample-linear1d-unscaled.mlir --reject-ir "scales =")
+add_pytorch_target_dialects_test(HipPyTorch.LowerLinear1dScaleFactors
+  torch-upsample-linear1d-scaled.mlir --expect-ir "scales = [1.000000e+00, 1.000000e+00, 1.500000e+00]")
+add_pytorch_target_dialects_test(HipPyTorch.LowerLinear1dScales
+  torch-upsample-linear1d-scaled.mlir --expect-ir "scales = [1.000000e+00, 1.000000e+00, 1.750000e+00]")
+add_pytorch_target_dialects_test(HipPyTorch.Linear1dScaledHalfPixel
+  torch-upsample-linear1d-scaled.mlir --reject-ir "coord_transform = 2")
+add_pytorch_target_dialects_test(HipPyTorch.RejectLinear1dAlignArgument
+  torch-unmapped-linear1d-align-argument.mlir --reject-lowering
+  "failed to legalize operation 'torch.operator'")
+add_pytorch_target_dialects_test(HipPyTorch.RejectLinear1dScaleArgument
+  torch-unmapped-linear1d-scale-argument.mlir --reject-lowering
+  "failed to legalize operation 'torch.operator'")
+add_pytorch_target_dialects_test(HipPyTorch.RejectLinear1dScaleFactorArgument
+  torch-unmapped-linear1d-scale-factor-argument.mlir --reject-lowering
+  "failed to legalize operation 'torch.operator'")
+add_pytorch_target_dialects_test(HipPyTorch.RejectLinear1dDynamic
+  torch-unmapped-linear1d-dynamic.mlir --reject-lowering
+  "failed to legalize operation 'torch.operator'")
+add_pytorch_target_dialects_test(HipPyTorch.RejectLinear1dSizeAndScale
+  torch-invalid-linear1d-size-and-scale.mlir --reject-lowering
+  "failed to legalize operation 'torch.operator'")
+add_pytorch_target_dialects_test(HipPyTorch.RejectLinear1dNoSizeOrScale
+  torch-invalid-linear1d-no-size-or-scale.mlir --reject-lowering
+  "failed to legalize operation 'torch.operator'")
+add_pytorch_target_dialects_test(HipPyTorch.RejectLinear1dScaleCount
+  torch-invalid-linear1d-scale-count.mlir --reject-lowering
+  "failed to legalize operation 'torch.operator'")
+add_pytorch_target_dialects_test(HipPyTorch.RejectLinear1dScaledLength
+  torch-invalid-linear1d-scaled-length.mlir --reject-lowering
+  "failed to legalize operation 'torch.operator'")

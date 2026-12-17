@@ -56,8 +56,9 @@ int main(int argc, char **argv) {
       previous = *name;
       operatorNames.insert(*name);
     }
-    for (llvm::StringRef required : {"aten._weight_norm", "aten.concat",
-                                     "aten.diff", "aten.upsample_linear1d.vec"})
+    for (llvm::StringRef required :
+         {"aten._weight_norm", "aten.concat", "aten.diff",
+          "aten.upsample_linear1d", "aten.upsample_linear1d.vec"})
       if (!operatorNames.contains(required))
         return 1;
     llvm::StringSet<> loweredNames;
