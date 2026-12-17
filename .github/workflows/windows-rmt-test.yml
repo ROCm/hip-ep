@@ -298,6 +298,7 @@ jobs:
               Write-Host "WARNING: gh api unreachable, skipping PR comment"
             }
           }
+          exit 0
 
       - name: Upload RMT perf results
         if: ${{ !cancelled() }}
