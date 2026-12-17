@@ -71,8 +71,12 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Interfaces/DestinationStyleOpInterface.h"
 
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/Process.h"
 
 #define DEBUG_TYPE "hip-promote-strided-operands"
 
@@ -209,12 +213,263 @@ static bool splitStridedConcat(ConcatOp concat) {
   return true;
 }
 
+#ifdef HIP_EP_BATCH_FUSIONS
+// The upper bounds keep all element offsets and grid dimensions representable.
+// Apply the same domain to producers, layout changes and consumers.
+static Value batchPrefillShape(OpBuilder &b, Location loc, Value batch,
+                               Value length) {
+  auto bound = [&](arith::CmpIPredicate pred, Value v, int64_t n) {
+    Value c =
+        arith::ConstantOp::create(b, loc, b.getIntegerAttr(v.getType(), n));
+    return arith::CmpIOp::create(b, loc, pred, v, c).getResult();
+  };
+  auto both = [&](Value x, Value y) {
+    return arith::AndIOp::create(b, loc, x, y).getResult();
+  };
+  using P = arith::CmpIPredicate;
+  Value valid = both(bound(P::sgt, batch, 0), bound(P::sle, batch, 16));
+  valid = both(valid,
+               both(bound(P::sge, length, 4096), bound(P::sle, length, 8192)));
+  Value rows = arith::MulIOp::create(b, loc, batch, length);
+  return both(valid, bound(P::sle, rows, 65536));
+}
+
+static bool denseShape(Value value, ArrayRef<int64_t> shape, bool half) {
+  auto type = dyn_cast<MemRefType>(value.getType());
+  return type && type.getShape() == shape && type.getLayout().isIdentity() &&
+         (half ? type.getElementType().isF16() : type.getElementType().isF32());
+}
+
+static void fuseBatchSwiGLU(func::FuncOp func) {
+  bool vectorize =
+      llvm::sys::Process::GetEnv("HIPDNN_EP_BATCH_SWIGLU").value_or("") == "1";
+  if (!vectorize)
+    return;
+  SmallVector<Operation *> list;
+  auto named = [](Operation *op, StringRef s) {
+    return op && op->getName().getStringRef() == s;
+  };
+  auto next = [](Operation *op, bool forward) {
+    do {
+      op = forward ? op->getNextNode() : op->getPrevNode();
+    } while (op && isa<memref::AllocOp>(op));
+    return op;
+  };
+  func.walk([&](Operation *o) {
+    if (!named(o, "hip.swish") || o->getNumOperands() != 3)
+      return;
+    auto t = dyn_cast<MemRefType>(o->getOperand(1).getType());
+    if (t && t.getRank() == 3 && t.getDimSize(2) > 0 &&
+        t.getElementType().isF16())
+      list.push_back(o);
+  });
+  for (Operation *sw : list) {
+    Operation *gate = next(sw, false), *up = next(sw, true);
+    if (!named(gate, "hip.matmul") || !named(up, "hip.matmul"))
+      continue;
+    Operation *mul = next(up, true);
+    if (!named(mul, "hip.mul"))
+      continue;
+    Operation *down = next(mul, true);
+    if (!named(down, "hip.matmul"))
+      continue;
+    if (gate->getNumOperands() != 4 || up->getNumOperands() != 4 ||
+        mul->getNumOperands() != 4 || down->getNumOperands() != 4)
+      continue;
+    Value x = gate->getOperand(1), g = gate->getOperand(3),
+          u = sw->getOperand(2), y = mul->getOperand(3);
+    constexpr int64_t d = ShapedType::kDynamic;
+    auto inputType = dyn_cast<MemRefType>(x.getType());
+    auto gateType = dyn_cast<MemRefType>(g.getType());
+    if (!inputType || !gateType || inputType.getRank() != 3 ||
+        gateType.getRank() != 3)
+      continue;
+    int64_t hidden = inputType.getDimSize(2), width = gateType.getDimSize(2);
+    if (hidden <= 0 || width <= 0 || width > 32760 || width % 8)
+      continue;
+    if (!denseShape(x, {d, d, hidden}, true) ||
+        !denseShape(g, {d, d, width}, true) ||
+        !denseShape(u, {d, d, width}, true) ||
+        !denseShape(y, {d, d, width}, true) ||
+        !denseShape(gate->getOperand(2), {hidden, width}, true) ||
+        !denseShape(up->getOperand(2), {hidden, width}, true) ||
+        !denseShape(down->getOperand(2), {width, hidden}, true) ||
+        sw->getOperand(1) != g || up->getOperand(1) != x ||
+        up->getOperand(3) != g || mul->getOperand(1) != u ||
+        mul->getOperand(2) != g || down->getOperand(1) != y ||
+        down->getOperand(3) != x || g == u || g == y || u == y)
+      continue;
+    if (x == g || x == u || x == y)
+      continue;
+    // The vector kernel implements the default sigmoid scale only.
+    bool safe = true;
+    for (auto key : {"alpha", "input_scale"}) {
+      auto attr = sw->getAttrOfType<FloatAttr>(key);
+      if (sw->hasAttr(key) && (!attr || attr.getValueAsDouble() != 1.0))
+        safe = false;
+    }
+    for (Operation *op : {sw, up, mul, down})
+      if (op->getOperand(0) != gate->getOperand(0))
+        safe = false;
+    for (Value v : {g, u, y}) {
+      auto a = v.getDefiningOp<memref::AllocOp>();
+      if (!a || a->getBlock() != gate->getBlock()) {
+        safe = false;
+        break;
+      }
+      for (Value size : a.getDynamicSizes()) {
+        auto *def = size.getDefiningOp();
+        if (def && def->getBlock() == gate->getBlock() &&
+            !def->isBeforeInBlock(gate))
+          safe = false;
+      }
+      for (Operation *r : v.getUsers()) {
+        if (r == gate || r == sw || r == up || r == mul || r == down ||
+            isa<memref::DeallocOp, memref::DimOp>(r))
+          continue;
+        Operation *ancestor = r;
+        while (ancestor && ancestor->getBlock() != gate->getBlock())
+          ancestor = ancestor->getParentOp();
+        if (ancestor && ancestor->isBeforeInBlock(gate)) {
+          // Do not let a view or an unknown call carry a live alias beyond
+          // the rewrite. Earlier direct arithmetic uses are non-escaping.
+          if (!named(r, "hip.matmul") && !named(r, "hip.swish") &&
+              !named(r, "hip.mul"))
+            safe = false;
+          continue;
+        }
+        if (r->getBlock() != down->getBlock() ||
+            (!r->isBeforeInBlock(gate) && !down->isBeforeInBlock(r)) ||
+            (!named(r, "hip.matmul") && !named(r, "hip.swish") &&
+             !named(r, "hip.mul")))
+          safe = false;
+      }
+    }
+    // The fused branch exchanges two temporary destinations. Their old
+    // contents must be dead until an unconditional full overwrite. In
+    // particular, a later matmul may read a buffer instead of defining it.
+    auto deadAfterProduct = [&](Value buffer) {
+      Operation *first = nullptr;
+      for (Operation *use : buffer.getUsers()) {
+        if (isa<memref::DimOp, memref::DeallocOp>(use))
+          continue;
+        if (use->getBlock() != down->getBlock()) {
+          auto *ancestor = down->getBlock()->findAncestorOpInBlock(*use);
+          if (!ancestor || !ancestor->isBeforeInBlock(gate))
+            return false;
+          continue;
+        }
+        if (down->isBeforeInBlock(use) &&
+            (!first || use->isBeforeInBlock(first)))
+          first = use;
+      }
+      if (!first)
+        return true;
+      if (!named(first, "hip.matmul") && !named(first, "hip.swish") &&
+          !named(first, "hip.mul"))
+        return false;
+      if (first->getNumOperands() < 3 ||
+          first->getOperand(0) != gate->getOperand(0) ||
+          first->getOperand(first->getNumOperands() - 1) != buffer)
+        return false;
+      for (Value operand : first->getOperands().drop_back())
+        if (operand == buffer)
+          return false;
+      return true;
+    };
+    if (!safe || !deadAfterProduct(g) || !deadAfterProduct(u))
+      continue;
+    for (Value v : {u, y})
+      if (gate->isBeforeInBlock(v.getDefiningOp()))
+        v.getDefiningOp()->moveBefore(gate);
+    OpBuilder b(gate);
+    Location loc = gate->getLoc();
+    auto i32 = b.getI32Type(), i64 = b.getI64Type();
+    auto ptr = LLVM::LLVMPointerType::get(b.getContext());
+    auto c = [&](int64_t v, int bits = 64) {
+      return arith::ConstantIntOp::create(b, loc, v, bits).getResult();
+    };
+    auto dim = [&](Value v, int n) {
+      return arith::IndexCastOp::create(b, loc, i64,
+                                        memref::DimOp::create(b, loc, v, n))
+          .getResult();
+    };
+    auto eq = [&](Value a, Value z) {
+      return arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq, a, z)
+          .getResult();
+    };
+    auto address = [&](Value v) {
+      Value i = memref::ExtractAlignedPointerAsIndexOp::create(b, loc, v);
+      return LLVM::IntToPtrOp::create(
+                 b, loc, ptr,
+                 arith::IndexCastOp::create(b, loc, i64, i).getResult())
+          .getResult();
+    };
+    auto fn = [&](StringRef name, Type result, ArrayRef<Type> args) {
+      auto module = gate->getParentOfType<ModuleOp>();
+      if (auto old = module.lookupSymbol<LLVM::LLVMFuncOp>(name))
+        return old;
+      OpBuilder::InsertionGuard save(b);
+      b.setInsertionPointToStart(module.getBody());
+      return LLVM::LLVMFuncOp::create(
+          b, loc, name, LLVM::LLVMFunctionType::get(result, args));
+    };
+    Value len = dim(x, 1);
+    Value ok = batchPrefillShape(b, loc, dim(x, 0), len);
+    for (Value v : {g, u, y}) {
+      ok = arith::AndIOp::create(b, loc, ok, eq(dim(v, 0), dim(x, 0)));
+      ok = arith::AndIOp::create(b, loc, ok, eq(dim(v, 1), len));
+    }
+    auto emit = [&]() {
+      Value ctx = UnrealizedConversionCastOp::create(
+                      b, loc, TypeRange{ptr}, ValueRange{gate->getOperand(0)})
+                      .getResult(0);
+      Value stream = LLVM::CallOp::create(
+                         b, loc, fn("hipdnn_ep_state_get_stream", ptr, {ptr}),
+                         ValueRange{ctx})
+                         .getResult();
+      auto kernel =
+          fn("hipdnn_ep_batch_swiglu", i32, {ptr, ptr, ptr, ptr, i64});
+      Value status =
+          LLVM::CallOp::create(
+              b, loc, kernel,
+              ValueRange{
+                  stream, address(g), address(u), address(y),
+                  arith::MulIOp::create(
+                      b, loc,
+                      arith::MulIOp::create(b, loc, dim(x, 0), len).getResult(),
+                      c(width))
+                      .getResult()})
+              .getResult();
+      Value failed = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::slt,
+                                           status, c(0, 32));
+      auto error = scf::IfOp::create(b, loc, failed, false);
+      b.setInsertionPoint(error.getThenRegion().front().getTerminator());
+      LLVM::CallOp::create(
+          b, loc, fn("hipdnn_ep_state_set_error_flag", i32, {ptr, i32}),
+          ValueRange{ctx, status});
+      b.setInsertionPointAfter(error);
+    };
+    b.setInsertionPoint(sw);
+    auto select = scf::IfOp::create(b, loc, ok, true);
+    b.setInsertionPoint(select.getThenRegion().front().getTerminator());
+    auto *other = b.clone(*up);
+    other->setOperand(3, u);
+    emit();
+    for (Operation *o : {sw, up, mul})
+      o->moveBefore(select.getElseRegion().front().getTerminator());
+  }
+}
+
+#endif
+
 struct PromoteStridedHipOperandsPass
     : public impl::PromoteStridedHipOperandsPassBase<
           PromoteStridedHipOperandsPass> {
 
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<memref::MemRefDialect>();
+    registry.insert<memref::MemRefDialect, scf::SCFDialect, LLVM::LLVMDialect,
+                    arith::ArithDialect>();
   }
 
   void runOnOperation() override;
@@ -269,6 +524,9 @@ void PromoteStridedHipOperandsPass::runOnOperation() {
           memref::DeallocOp::create(builder, consumer->getLoc(), temporary);
     }
   }
+#ifdef HIP_EP_BATCH_FUSIONS
+  fuseBatchSwiGLU(funcOp);
+#endif
 }
 
 } // namespace

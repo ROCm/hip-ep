@@ -148,3 +148,7 @@ target_link_libraries(HipDialectTransforms PUBLIC
 if(HIPDNN_EP_BUILD_GGML)
   target_link_libraries(HipDialectTransforms PUBLIC GgmlToHip)
 endif()
+
+if(HIP_EP_BATCH_FUSIONS)
+  target_compile_definitions(HipDialectTransforms PRIVATE HIP_EP_BATCH_FUSIONS)
+endif()

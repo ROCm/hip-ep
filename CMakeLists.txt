@@ -192,6 +192,13 @@ else()
   add_compile_definitions(HIPDNN_EP_ENABLE_NATIVE_ARTIFACTS=0)
 endif()
 
+option(HIP_EP_BATCH_FUSIONS "Build optional batch fusions for Windows gfx11" OFF)
+if(HIP_EP_BATCH_FUSIONS)
+  if(NOT WIN32 OR BUILD_MOCK_RUNTIME OR NOT HIPDNN_EP_LINK_HIP_HOST OR NOT HIP_ARCHITECTURES MATCHES "^gfx11[-a-z0-9]+$")
+    message(FATAL_ERROR "Batch fusions currently require a Windows gfx11 HIP host build")
+  endif()
+endif()
+
 # FlatBuffers schemas (HipSchemas). Added here rather than with the other
 # subdirectories below because lib/Runtime/Kernels (next) consumes it:
 # custom_kernels_<arch> compiles the matmul_nbits and gqa autotune resolvers,
