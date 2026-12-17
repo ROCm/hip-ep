@@ -11,6 +11,10 @@ Softmax stays f32; graph inputs and outputs stay f32. The reference is the ORT
 CPU EP running the same fp32 model, so the tolerance is that of an fp16 network
 rather than of an fp32 one. Each case also checks that f16 reached the compiled
 IR (the pre-fusion dump) with the option on and did not with it off.
+
+A QDQ model with an fp32 tail (an int8 conv followed by two big fp32 convs) is
+converted only in its fp32 part: the int8 conv keeps its integer path and the
+tail runs in f16.
 """
 
 import numpy as np
@@ -105,3 +109,67 @@ class TestFp16Compute:
             "f16 appeared with the option off"
         )
         compare_outputs(actual, expected, atol=1e-4, rtol=1e-4, cos_threshold=0.99999)
+
+
+def _qdq_with_fp32_tail(seed=7):
+    """x -> Q -> DQ -> Conv(DQ(int8 w)) -> Q -> DQ -> Relu -> Conv -> Relu -> Conv (fp32)."""
+    rng = np.random.default_rng(seed)
+    c = 128
+    w8 = numpy_helper.from_array(
+        rng.integers(-20, 20, (c, c, 1, 1)).astype(np.int8), "w8"
+    )
+    wf1 = numpy_helper.from_array(
+        rng.uniform(-0.03, 0.03, (c, c, 3, 3)).astype(np.float32), "wf1"
+    )
+    wf2 = numpy_helper.from_array(
+        rng.uniform(-0.03, 0.03, (c, c, 3, 3)).astype(np.float32), "wf2"
+    )
+    consts = [
+        numpy_helper.from_array(np.float32(0.05), "sx"),
+        numpy_helper.from_array(np.int8(0), "zx"),
+        numpy_helper.from_array(np.float32(0.01), "sw"),
+        numpy_helper.from_array(np.int8(0), "zw"),
+    ]
+    conv3 = dict(kernel_shape=[3, 3], pads=[1, 1, 1, 1])
+    nodes = [
+        helper.make_node("QuantizeLinear", ["x", "sx", "zx"], ["xq"]),
+        helper.make_node("DequantizeLinear", ["xq", "sx", "zx"], ["xdq"]),
+        helper.make_node("DequantizeLinear", ["w8", "sw", "zw"], ["wdq"]),
+        helper.make_node("Conv", ["xdq", "wdq"], ["c0"], kernel_shape=[1, 1]),
+        helper.make_node("QuantizeLinear", ["c0", "sx", "zx"], ["c0q"]),
+        helper.make_node("DequantizeLinear", ["c0q", "sx", "zx"], ["c0dq"]),
+        helper.make_node("Relu", ["c0dq"], ["r0"]),
+        helper.make_node("Conv", ["r0", "wf1"], ["c1"], **conv3),
+        helper.make_node("Relu", ["c1"], ["r1"]),
+        helper.make_node("Conv", ["r1", "wf2"], ["y"], **conv3),
+    ]
+    x = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, c, 64, 64])
+    y = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, c, 64, 64])
+    return make_model_from_nodes(
+        nodes, [x], [y], initializers=[w8, wf1, wf2, *consts], opset=13
+    )
+
+
+class TestFp16ComputeQdq:
+    def test_on_converts_only_the_fp32_tail(
+        self, rocmlir_session, monkeypatch, tmp_path
+    ):
+        monkeypatch.setenv("HIPDNN_EP_ROCMLIR_PRECISION", "fp16")
+        x = np.random.default_rng(1).uniform(-2.0, 2.0, [1, 128, 64, 64])
+        x = x.astype(np.float32)
+        actual, expected = rocmlir_session.run_sample(_qdq_with_fp32_tail(), [x])
+        assert all(a.dtype == np.float32 for a in actual), "graph outputs stay f32"
+        ir = _pre_fusion_ir(tmp_path)
+        assert "xf16" in ir, "the fp32 tail did not run in f16"
+        assert "xi8" in ir, "the int8 path is gone"
+        compare_outputs(actual, expected, atol=1e-1, rtol=5e-2, cos_threshold=0.999)
+
+    def test_off_is_fp32(self, rocmlir_session, monkeypatch, tmp_path):
+        monkeypatch.delenv("HIPDNN_EP_ROCMLIR_PRECISION", raising=False)
+        x = np.random.default_rng(1).uniform(-2.0, 2.0, [1, 128, 64, 64])
+        x = x.astype(np.float32)
+        actual, expected = rocmlir_session.run_sample(_qdq_with_fp32_tail(), [x])
+        assert "xf16" not in _pre_fusion_ir(tmp_path), (
+            "f16 appeared with the option off"
+        )
+        compare_outputs(actual, expected, atol=1e-1, rtol=5e-2, cos_threshold=0.999)
