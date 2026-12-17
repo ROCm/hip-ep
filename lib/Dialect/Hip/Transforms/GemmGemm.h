@@ -29,10 +29,11 @@ void fuseGemmGemmKernels(func::FuncOp funcOp, int &counter,
 /// kernel that reads the softmax as its A operand into one attention kernel.
 /// Both gemms must read a float type listed in `accelTypes`, or f32 with a
 /// score matrix larger than `f32MinScoreBytes` (0 disables that case), and have
-/// head dims of at most 256.
+/// head dims of at most 256. That f32 case also needs head dims of at most
+/// `f32MaxHeadDim` (0 for no limit).
 void fuseAttentionKernels(func::FuncOp funcOp, int &counter,
                           ArrayRef<std::string> accelTypes,
-                          int64_t f32MinScoreBytes);
+                          int64_t f32MinScoreBytes, int64_t f32MaxHeadDim);
 
 } // namespace mlir::hip
 

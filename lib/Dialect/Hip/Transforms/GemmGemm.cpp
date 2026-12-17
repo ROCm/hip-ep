@@ -15,6 +15,7 @@
 #include <mlir/IR/IRMapping.h>
 #include <mlir/IR/SymbolTable.h>
 
+#include <algorithm>
 #include <array>
 #include <optional>
 
@@ -525,7 +526,8 @@ static std::optional<SoftmaxLink> getSoftmaxLink(Value input, Block *block) {
 static bool fuseAttentionTriple(RocMlirOp second, int &counter,
                                 SymbolTable &symbols,
                                 ArrayRef<std::string> accelTypes,
-                                int64_t f32MinScoreBytes) {
+                                int64_t f32MinScoreBytes,
+                                int64_t f32MaxHeadDim) {
   Block *block = second->getBlock();
   if (llvm::none_of(second.getInputs(), [&](Value input) {
         return getSoftmaxLink(input, block).has_value();
@@ -610,6 +612,11 @@ static bool fuseAttentionTriple(RocMlirOp second, int &counter,
     if (qkHeadDim <= 0 || qkHeadDim > kMaxAttentionHeadDim || vHeadDim <= 0 ||
         vHeadDim > kMaxAttentionHeadDim)
       continue;
+    // Without matrix acceleration an f32 chain merges through the score
+    // cutoff only, and its kernel spills registers with wide heads.
+    if (f32MaxHeadDim > 0 && !isGemmGemmSupported(firstAnchor, accelTypes) &&
+        std::max(qkHeadDim, vHeadDim) > f32MaxHeadDim)
+      continue;
     if (closesCycle(first, second, index, link->ops))
       continue;
     mergeKernels(first, second, index, link->ops, counter, symbols,
@@ -636,10 +643,11 @@ static bool fuseAttentionTriple(RocMlirOp second, int &counter,
 // precedes the dispatch being visited.
 void fuseAttentionKernels(func::FuncOp funcOp, int &counter,
                           ArrayRef<std::string> accelTypes,
-                          int64_t f32MinScoreBytes) {
+                          int64_t f32MinScoreBytes, int64_t f32MaxHeadDim) {
   SymbolTable symbols(funcOp->getParentOfType<ModuleOp>());
   for (auto op : llvm::make_early_inc_range(funcOp.getOps<RocMlirOp>()))
-    fuseAttentionTriple(op, counter, symbols, accelTypes, f32MinScoreBytes);
+    fuseAttentionTriple(op, counter, symbols, accelTypes, f32MinScoreBytes,
+                        f32MaxHeadDim);
 }
 
 void fuseGemmGemmKernels(func::FuncOp funcOp, int &counter,

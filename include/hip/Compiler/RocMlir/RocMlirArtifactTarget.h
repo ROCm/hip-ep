@@ -69,8 +69,9 @@ RocMlirSettings resolveRocMlirSettings(
 ///
 /// The string is the GPU arch, plus `+autotune=<space>` when benchmarking is
 /// on, `+mha-split` (the static attention split, in every rocMLIR session),
-/// and `+attention[-f32=<bytes>][-mha=<scores>]` when attention merges: the
-/// f32 cutoff and the f16 prefill threshold follow in that order, and a zero
+/// and `+attention[-f32=<bytes>][-hd=<n>][-mha=<scores>]` when attention
+/// merges: the f32 cutoff, the f32 head dim limit and the f16 prefill
+/// threshold follow in that order, and a zero
 /// value omits its part, then `+fp16` when the fp16 compute pass is on. There
 /// is no `+lut=` suffix, whether or not the shipped problem-cache LUT was
 /// consulted. The model cache / EPContext identity is derived from the graph

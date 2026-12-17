@@ -130,6 +130,7 @@ void dumpPreFusionIR(mlir::ModuleOp module,
      << " int4-weights=" << (fuseOpts.int4Weights ? "true" : "false")
      << " attention=" << (fuseOpts.attention ? "true" : "false")
      << " attention-f32-min-score-bytes=" << fuseOpts.attentionF32MinScoreBytes
+     << " attention-f32-max-head-dim=" << fuseOpts.attentionF32MaxHeadDim
      << "\n";
   module->print(os);
 }
@@ -290,6 +291,10 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
               mlir::hip::resolveRocMlirAttentionF32MinScoreBytes(
                   mlir::hip::resolveRocMlirArch()))
         target += "-f32=" + std::to_string(f32MinBytes);
+      if (int64_t f32MaxHeadDim =
+              mlir::hip::resolveRocMlirAttentionF32MaxHeadDim(
+                  mlir::hip::resolveRocMlirArch()))
+        target += "-hd=" + std::to_string(f32MaxHeadDim);
       // Which f16 prefills were split into this attention kernel instead of
       // the runtime flash kernel.
       if (int64_t mhaMinScores = mlir::hip::resolveRocMlirMhaPrefillMinScores())

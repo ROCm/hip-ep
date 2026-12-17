@@ -545,7 +545,8 @@ lowers to `rock.attention`. The gates are:
 
 - Q, K and V share one float element type. Each gemm reads a type in
   `gemm-gemm-accel-types`, or f32 with a score matrix strictly larger than
-  `attention-f32-min-score-bytes`.
+  `attention-f32-min-score-bytes` and head dims of at most
+  `attention-f32-max-head-dim` (0: no limit).
 - Both head dims (k of Q·Kᵀ and g of P·V) are static and at most 256.
   rocMLIR tiles larger head dims, but none are tested, so they keep the
   three kernels.
@@ -586,12 +587,21 @@ features such as `:xnack-` are ignored). On a multi-GPU host the cutoff therefor
 with `HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES`. The `-f32=` artifact
 suffix records the value that was resolved. On a chip with a larger last-level cache behind L2,
 scores between the two sizes stay on chip unfused as well, so the L2 size is
-a lower bound and not a tuned threshold. gfx1151 is the one chip with a tuned
-default: 512 MiB, measured on sam2_tiny and sam2_large (f32), where the fused
-f32 kernel loses to the unfused gemms below that size
-(`defaultRocMlirAttentionF32MinScoreBytes`).
+a lower bound and not a tuned threshold.
 A target that accelerates f32 lists it in `gemm-gemm-accel-types` and never
 reaches the cutoff. f16 and bf16 merge at every score size.
+
+The f32 merge on gfx1151 is also limited by head dim (default 64,
+`defaultRocMlirAttentionF32MaxHeadDim`; `HIPDNN_EP_ROCMLIR_ATTENTION_F32_MAX_HEAD_DIM`
+overrides it and 0 lifts it; the artifact suffix records it as `-hd=`). With
+head dims of 32 and 64 the fused kernel uses 184 to 216 VGPRs and wins when the
+scores pass L2 (bevformer decoder, deimv2, ecdet, maptr). With head dims of 72
+and above, K and V read through the fused slice and transpose of a packed qkv
+tensor make rocMLIR pick a tile that needs all 256 VGPRs and spills about
+440 B of scratch per lane, and the kernel runs 1.2x to 2.6x slower than the
+unfused gemms and softmax (sam2_tiny head dim 96, sam2_large head dim 72). A
+score cutoff alone cannot separate the two: the cutoff that keeps sam2 unfused
+also unfuses the models that gain from the merge.
 
 An f16 `hip.multi_head_attention` with a query sequence above 1 reaches this
 merge through the `prefill-min-scores` option of
@@ -654,7 +664,8 @@ fp64 reference for that reason.
 
 ## Options
 
-`arch`, `gemm-gemm-accel-types` and `attention-f32-min-score-bytes` describe
+`arch`, `gemm-gemm-accel-types`, `attention-f32-min-score-bytes` and
+`attention-f32-max-head-dim` describe
 the target. `standalone-elementwise`, `int4-weights` and `attention` are the
 fusion switches.
 
@@ -665,7 +676,8 @@ fusion switches.
 | `standalone-elementwise=<bool>` | `true`; `false` with `HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE=1` | Outlines a module that no anchor takes as an elementwise kernel. |
 | `int4-weights=<bool>` | on when rocMLIR autotuning is on | Takes packed-int4 weight dequantizes into the kernel. |
 | `attention=<bool>` | on, off with `HIPDNN_EP_ROCMLIR_NO_ATTENTION=1` | Merges gemm -> softmax -> gemm into one attention kernel. |
-| `attention-f32-min-score-bytes=<n>` | `HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES`, else the L2 cache size of the current HIP device when it is the target arch (512 MiB on gfx1151), else 0 | When `gemm-gemm-accel-types` lacks f32, f32 attention merges only when its score matrix is strictly larger than `n` bytes, and `n = 0` keeps it apart. An f32 listed there merges at any size, like f16. |
+| `attention-f32-min-score-bytes=<n>` | `HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES`, else the L2 cache size of the current HIP device when it is the target arch, else 0 | When `gemm-gemm-accel-types` lacks f32, f32 attention merges only when its score matrix is strictly larger than `n` bytes, and `n = 0` keeps it apart. An f32 listed there merges at any size, like f16. |
+| `attention-f32-max-head-dim=<n>` | `HIPDNN_EP_ROCMLIR_ATTENTION_F32_MAX_HEAD_DIM`, else 64 on gfx1151 and 0 elsewhere | When `gemm-gemm-accel-types` lacks f32, f32 attention merges only when both head dims are at most `n`; `n = 0` sets no limit. An f32 listed there is never limited. |
 
 ## Tests and tools
 

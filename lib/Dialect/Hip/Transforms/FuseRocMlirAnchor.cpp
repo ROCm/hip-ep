@@ -1473,7 +1473,7 @@ public:
       return signalPassFailure();
     if (attention)
       fuseAttentionKernels(funcOp, counter, gemmGemmAccelTypes,
-                           attentionF32MinScoreBytes);
+                           attentionF32MinScoreBytes, attentionF32MaxHeadDim);
     fuseGemmGemmKernels(funcOp, counter, gemmGemmAccelTypes);
   }
 

@@ -655,6 +655,7 @@ void mlir::hip::buildRocMlirFusionPipeline(
   fuseOptions.int4Weights = options.int4Weights;
   fuseOptions.attention = options.attention;
   fuseOptions.attentionF32MinScoreBytes = options.attentionF32MinScoreBytes;
+  fuseOptions.attentionF32MaxHeadDim = options.attentionF32MaxHeadDim;
   addRocMlirFusionPasses(pm, fuseOptions, options.report);
 }
 

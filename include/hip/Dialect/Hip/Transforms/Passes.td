@@ -445,7 +445,13 @@ def FuseRocMlirAnchorPass
            "f32 attention whose gemms lack matrix acceleration merges only "
            "when its score matrix is strictly larger than this many bytes, "
            "normally the target's L2 cache size. 0 keeps that f32 attention "
-           "unmerged; f32 in gemm-gemm-accel-types merges at any size.">
+           "unmerged; f32 in gemm-gemm-accel-types merges at any size.">,
+    Option<"attentionF32MaxHeadDim", "attention-f32-max-head-dim",
+           "int64_t", /*default=*/"0",
+           "f32 attention whose gemms lack matrix acceleration merges only "
+           "when both head dims are at most this many; the merged kernel "
+           "spills registers with wider heads. 0 sets no limit; f32 in "
+           "gemm-gemm-accel-types is never limited.">
   ];
   let dependentDialects = [
     "mlir::arith::ArithDialect",

@@ -72,18 +72,29 @@ void testSelectNumCU() {
         "a device without a count leaves rock.num_cu unset");
 }
 
-void testAttentionF32DefaultCutoff() {
-  using mlir::hip::defaultRocMlirAttentionF32MinScoreBytes;
-  constexpr int64_t kL2 = 2 << 20;
-  check(defaultRocMlirAttentionF32MinScoreBytes("gfx1100", kL2) == kL2,
-        "other chips keep the L2 size as the f32 attention cutoff");
-  check(defaultRocMlirAttentionF32MinScoreBytes("gfx1151", kL2) == (512 << 20),
-        "gfx1151 fuses f32 attention only for scores beyond 512 MiB");
-  check(defaultRocMlirAttentionF32MinScoreBytes("gfx1151", 1 << 30) ==
-            (1 << 30),
-        "a larger L2 than the gfx1151 cutoff still wins");
-  check(defaultRocMlirAttentionF32MinScoreBytes("gfx1151", 0) == (512 << 20),
-        "a device that reports no L2 still gets the gfx1151 cutoff");
+void testAttentionF32MaxHeadDim() {
+  using mlir::hip::defaultRocMlirAttentionF32MaxHeadDim;
+  using mlir::hip::resolveRocMlirAttentionF32MaxHeadDim;
+  check(defaultRocMlirAttentionF32MaxHeadDim("gfx1151") == 64,
+        "gfx1151 merges f32 attention with head dims up to 64");
+  check(defaultRocMlirAttentionF32MaxHeadDim("gfx1151:xnack-") == 64,
+        "target features do not change the chip");
+  check(defaultRocMlirAttentionF32MaxHeadDim("gfx1100") == 0,
+        "other chips set no head dim limit");
+
+  setEnv("HIPDNN_EP_ROCMLIR_ATTENTION_F32_MAX_HEAD_DIM", nullptr);
+  check(resolveRocMlirAttentionF32MaxHeadDim("gfx1151") == 64,
+        "the default needs no device");
+  setEnv("HIPDNN_EP_ROCMLIR_ATTENTION_F32_MAX_HEAD_DIM", "128");
+  check(resolveRocMlirAttentionF32MaxHeadDim("gfx1151") == 128,
+        "the env var overrides the default");
+  setEnv("HIPDNN_EP_ROCMLIR_ATTENTION_F32_MAX_HEAD_DIM", "0");
+  check(resolveRocMlirAttentionF32MaxHeadDim("gfx1151") == 0,
+        "0 lifts the limit");
+  setEnv("HIPDNN_EP_ROCMLIR_ATTENTION_F32_MAX_HEAD_DIM", "wide");
+  check(resolveRocMlirAttentionF32MaxHeadDim("gfx1151") == 64,
+        "a malformed value is ignored");
+  setEnv("HIPDNN_EP_ROCMLIR_ATTENTION_F32_MAX_HEAD_DIM", nullptr);
 }
 
 void testResolveNumCU() {
@@ -115,11 +126,12 @@ void testArtifactTarget() {
   setEnv("HIP_ROCMLIR_SKIP_BENCHMARKING", nullptr);
   setEnv("ROCK_ARCH", "gfx9999");
   setEnv("HIPDNN_EP_ROCMLIR", "1");
-  // The attention suffix depends on these three, so pin them. The f32 score
+  // The attention suffix depends on these four, so pin them. The f32 score
   // threshold defaults to the device L2 size, which is 0 for an arch that is
   // not the device.
   setEnv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES", nullptr);
+  setEnv("HIPDNN_EP_ROCMLIR_ATTENTION_F32_MAX_HEAD_DIM", nullptr);
   setEnv("HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES", nullptr);
   // The f16 prefill threshold defaults to 1, recorded as -mha=1.
   const std::string attn = "+mha-split+attention-mha=1";
@@ -170,6 +182,11 @@ void testArtifactTarget() {
   expectEq(rocMlirArtifactTargetFor(&twentyCU),
            "gfx9999+cu=20+mha-split+attention-f32=1048576",
            "the f32 score threshold is recorded as -f32=");
+  setEnv("HIPDNN_EP_ROCMLIR_ATTENTION_F32_MAX_HEAD_DIM", "64");
+  expectEq(rocMlirArtifactTargetFor(&twentyCU),
+           "gfx9999+cu=20+mha-split+attention-f32=1048576-hd=64",
+           "the f32 head dim limit is recorded as -hd= after -f32=");
+  setEnv("HIPDNN_EP_ROCMLIR_ATTENTION_F32_MAX_HEAD_DIM", nullptr);
   setEnv("HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES", "4096");
   expectEq(rocMlirArtifactTargetFor(&twentyCU),
            "gfx9999+cu=20+mha-split+attention-f32=1048576-mha=4096",
@@ -266,7 +283,7 @@ void testArtifactTargetFromOptions() {
 
 int main() {
   testSelectNumCU();
-  testAttentionF32DefaultCutoff();
+  testAttentionF32MaxHeadDim();
   testResolveNumCU();
   testArtifactTarget();
   testArtifactTargetFromOptions();

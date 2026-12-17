@@ -198,6 +198,12 @@ struct RocMlirFusionPipelineOptions
                      "merges only above this many score bytes; 0 keeps it "
                      "unmerged. Accelerated f32 merges at any size"),
       llvm::cl::init(0)};
+  Option<int64_t> attentionF32MaxHeadDim{
+      *this, "attention-f32-max-head-dim",
+      llvm::cl::desc("Without f32 matrix acceleration, f32 attention "
+                     "merges only with head dims up to this; 0 sets no "
+                     "limit. Accelerated f32 is never limited"),
+      llvm::cl::init(0)};
   Option<std::string> report{
       *this, "report",
       llvm::cl::desc("Append the fusion report records to this file"),

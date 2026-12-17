@@ -128,9 +128,10 @@ follows in every rocMLIR session: a static f32 `hip.multi_head_attention` is
 split into matmuls and a softmax whether or not attention merges, because the
 runtime kernel is fp16-only, so an artifact from before the split (which calls
 that kernel for f32 and fails) never matches. A `+attention` suffix then
-follows when attention merges (the default), as `+attention[-f32=<bytes>][-mha=<scores>]`:
+follows when attention merges (the default), as `+attention[-f32=<bytes>][-hd=<n>][-mha=<scores>]`:
 `-f32=` when f32 attention merges above that score size
-(`resolveRocMlirAttentionF32MinScoreBytes`), then `-mha=` with the f16
+(`resolveRocMlirAttentionF32MinScoreBytes`), `-hd=` when it merges only up to
+that head dim (`resolveRocMlirAttentionF32MaxHeadDim`), then `-mha=` with the f16
 prefill threshold (`HIPDNN_EP_MHA_DECOMPOSE_PREFILL_MIN_SCORES`). A zero
 value omits its part, so the default records `+attention` alone. Whether and
 where attention was fused is baked into the code objects the same way.

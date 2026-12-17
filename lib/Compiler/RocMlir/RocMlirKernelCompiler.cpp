@@ -40,8 +40,6 @@
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
 
-#include <algorithm>
-
 #ifdef HIPDNN_EP_LINK_HIP_HOST
 // Headers only -- see loadHipRuntimeSymbol below for why the HIP runtime
 // is resolved at call time rather than linked. Reached through rocMLIR's
@@ -430,18 +428,15 @@ int64_t resolveRocMlirL2CacheBytes() {
   return device ? device->l2CacheBytes : 0;
 }
 
-int64_t defaultRocMlirAttentionF32MinScoreBytes(StringRef arch,
-                                                int64_t l2CacheBytes) {
-  // gfx1151 runs f32 without matrix acceleration, and its last-level cache
-  // keeps scores far larger than L2 on chip between the unfused kernels. The
-  // fused f32 kernel only wins when the scores are much larger still: sam2_tiny
-  // (halo06, f32) 93.1 ms with the L2 cutoff, 71.5 ms never fused, 70.3 ms
-  // with this one; sam2_large 315.2 / 290.3 / 289.6 ms, where this cutoff keeps
-  // its three global attentions fused.
-  constexpr int64_t kGfx1151F32MinScoreBytes = 512LL * 1024 * 1024;
-  if (arch == "gfx1151")
-    return std::max(l2CacheBytes, kGfx1151F32MinScoreBytes);
-  return l2CacheBytes;
+int64_t defaultRocMlirAttentionF32MaxHeadDim(StringRef arch) {
+  // gfx1151 runs f32 without matrix acceleration. Its fused f32 attention
+  // kernel fits the 256 VGPRs of a lane with head dims up to 64 and wins
+  // against the unfused kernels for scores past L2 (bevformer decoder,
+  // deimv2, ecdet, maptr: head dims 32 and 64). With head dims of 72 and 96 it
+  // spills (440 B of scratch) and runs 1.2x to 2.6x slower than unfused
+  // (sam2_tiny, sam2_large).
+  constexpr int64_t kGfx1151F32MaxHeadDim = 64;
+  return arch.split(':').first == "gfx1151" ? kGfx1151F32MaxHeadDim : 0;
 }
 
 int64_t resolveRocMlirAttentionF32MinScoreBytes(StringRef arch) {
@@ -460,8 +455,21 @@ int64_t resolveRocMlirAttentionF32MinScoreBytes(StringRef arch) {
   std::optional<RocMlirDevice> device = queryRocMlirDevice();
   if (!device || device->arch != arch.split(':').first)
     return 0;
-  return defaultRocMlirAttentionF32MinScoreBytes(device->arch,
-                                                 device->l2CacheBytes);
+  return device->l2CacheBytes;
+}
+
+int64_t resolveRocMlirAttentionF32MaxHeadDim(StringRef arch) {
+  std::string env = hip_get_env("HIPDNN_EP_ROCMLIR_ATTENTION_F32_MAX_HEAD_DIM");
+  if (!env.empty()) {
+    int64_t headDim = 0;
+    if (!StringRef(env).getAsInteger(10, headDim) && headDim >= 0)
+      return headDim;
+    llvm::errs() << "warning: ignoring "
+                    "HIPDNN_EP_ROCMLIR_ATTENTION_F32_MAX_HEAD_DIM='"
+                 << env << "' (expected a head dimension)\n";
+  }
+  // The kernel is compiled for the target, so no device is needed.
+  return defaultRocMlirAttentionF32MaxHeadDim(arch);
 }
 
 int64_t resolveRocMlirMhaPrefillMinScores() {
@@ -496,6 +504,8 @@ void setRocMlirAttentionOptions(FuseRocMlirAnchorPassOptions &options) {
   options.attention = !hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_ATTENTION");
   options.attentionF32MinScoreBytes =
       resolveRocMlirAttentionF32MinScoreBytes(options.arch);
+  options.attentionF32MaxHeadDim =
+      resolveRocMlirAttentionF32MaxHeadDim(options.arch);
 }
 
 int64_t selectRocMlirNumCU(StringRef targetArch,
