@@ -119,15 +119,24 @@ module {
 
 // -----
 
-// FIXME(review): PyTorch computes floor division as floor(x / y) with a
-// correction on the remainder so that 1.0 // 0.1 == 9.0 (the exact quotient of
-// the stored doubles is just below 10). Lowering as hip.div followed by
-// hip.floor rounds the quotient first and yields 10.0.
+// Floor division follows PyTorch's div_floor_floating: the quotient is derived
+// from the exact fmod remainder instead of flooring the rounded quotient, so
+// 1.0 // 0.1 is 9.0 rather than 10.0.
 // CHECK-LABEL: func.func @div_floor
 // CHECK-SAME: %[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<4xf32>, %[[Y:.*]]: tensor<4xf32>
 // CHECK: %[[Q:.*]] = hip.div(%[[CTX]]) ins(%[[X]], %[[Y]] : tensor<4xf32>, tensor<4xf32>) outs({{.*}} : tensor<4xf32>) : tensor<4xf32>
-// CHECK-NEXT: tensor.empty() : tensor<4xf32>
-// CHECK-NEXT: hip.floor(%[[CTX]]) ins(%[[Q]] : tensor<4xf32>) outs({{.*}} : tensor<4xf32>) : tensor<4xf32>
+// CHECK: %[[M:.*]] = hip.mod(%[[CTX]]) ins(%[[X]], %[[Y]] : tensor<4xf32>, tensor<4xf32>) outs({{.*}} : tensor<4xf32>) {fmod = 1 : i64} : tensor<4xf32>
+// CHECK: hip.sub(%[[CTX]]) ins(%[[X]], %[[M]] :
+// CHECK: hip.div(%[[CTX]])
+// CHECK: hip.less(%[[CTX]])
+// CHECK: hip.and(%[[CTX]])
+// CHECK: hip.where(%[[CTX]])
+// CHECK: hip.floor(%[[CTX]])
+// CHECK: hip.where(%[[CTX]])
+// CHECK: hip.mul(%[[CTX]]) ins(%[[Q]],
+// CHECK: hip.where(%[[CTX]])
+// CHECK: hip.equal(%[[CTX]]) ins(%[[Y]],
+// CHECK: hip.where(%[[CTX]]) ins({{.*}}, %[[Q]],
 // CHECK-NOT: torch.
 module {
   func.func @div_floor(%x: !torch.vtensor<[4],f32>, %y: !torch.vtensor<[4],f32>) -> !torch.vtensor<[4],f32> {
