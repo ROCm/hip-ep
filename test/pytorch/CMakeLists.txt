@@ -430,3 +430,16 @@ add_pytorch_target_dialects_test(HipPyTorch.RejectUnlistedOperator
 add_pytorch_target_dialects_test(HipPyTorch.RejectIntegerXor
   torch-unmapped-integer-xor.mlir --reject-lowering
   "failed to legalize operation 'torch.aten.bitwise_xor.Tensor'")
+add_pytorch_target_dialects_test(HipPyTorch.LowerFloatList
+  torch-float-list.mlir --expect-ir "tensor<3xf64>")
+add_pytorch_target_dialects_test(HipPyTorch.LowerIntListWithFloatList
+  torch-float-list.mlir --expect-ir "tensor<2xi64>")
+add_pytorch_target_dialects_test(HipPyTorch.RejectBilinearScaleFactors
+  torch-unmapped-bilinear-scale-factors.mlir --reject-lowering
+  "failed to legalize operation 'torch.aten.upsample_bilinear2d.vec'")
+add_pytorch_target_dialects_test(HipPyTorch.RejectInterpolateScaleFactor
+  torch-unmapped-interpolate-scale-factor.mlir --reject-lowering
+  "failed to legalize operation 'torch.aten.__interpolate.size_list_scale_list'")
+add_pytorch_target_dialects_test(HipPyTorch.RejectNearestScaleFactors
+  torch-unmapped-nearest-scale-factors.mlir --reject-lowering
+  "failed to legalize operation 'torch.aten.upsample_nearest2d.vec'")

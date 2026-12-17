@@ -80,19 +80,22 @@ class NoneLowering : public OpConversionPattern<Torch::ConstantNoneOp> {
   }
 };
 
-class IntListLowering : public OpConversionPattern<Torch::PrimListConstructOp> {
+class ScalarListLowering
+    : public OpConversionPattern<Torch::PrimListConstructOp> {
   using OpConversionPattern::OpConversionPattern;
 
   LogicalResult
   matchAndRewrite(Torch::PrimListConstructOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     auto list = dyn_cast<Torch::ListType>(op.getResult().getType());
-    if (!list || !isa<Torch::IntType>(list.getContainedType()))
+    if (!list ||
+        !isa<Torch::IntType, Torch::FloatType>(list.getContainedType()))
       return failure();
     auto type =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     if (!type)
-      return rewriter.notifyMatchFailure(op, "expected a list of integers");
+      return rewriter.notifyMatchFailure(
+          op, "expected a list of integers or floats");
     rewriter.replaceOpWithNewOp<tensor::FromElementsOp>(op, type,
                                                         adaptor.getElements());
     return success();
@@ -111,7 +114,7 @@ std::string keepWholeHash() {
 void populateFrontendPatterns(RewritePatternSet &patterns,
                               const TypeConverter &converter) {
   auto &context = *patterns.getContext();
-  patterns.add<ConstantIntLowering, ConstantBoolLowering, IntListLowering,
+  patterns.add<ConstantIntLowering, ConstantBoolLowering, ScalarListLowering,
                NoneLowering>(converter, &context);
   hip::pytorch::populateActivationPatterns(patterns, converter);
   hip::pytorch::populateArithmeticPatterns(patterns, converter);
@@ -191,11 +194,14 @@ public:
           if (!list)
             return std::nullopt;
           auto construct = value.getDefiningOp<Torch::PrimListConstructOp>();
-          if (!construct || !isa<Torch::IntType>(list.getContainedType()))
+          Type contained = list.getContainedType();
+          if (!construct || !isa<Torch::IntType, Torch::FloatType>(contained))
             return failure();
+          MLIRContext *ctx = value.getContext();
           types.push_back(RankedTensorType::get(
               {static_cast<int64_t>(construct.getElements().size())},
-              IntegerType::get(value.getContext(), 64)));
+              isa<Torch::IntType>(contained) ? Type(IntegerType::get(ctx, 64))
+                                             : Type(Float64Type::get(ctx))));
           return success();
         });
 
