@@ -41,7 +41,7 @@ jobs:
     timeout-minutes: 120
     # Never cancel an in-progress GPU run: queue newer runs of the same ref.
     concurrency:
-      group: rmt-perf-${{ github.ref }}
+      group: ${{ github.event_name == 'pull_request' && format('rmt-perf-{0}', github.ref) || format('rmt-perf-run-{0}', github.run_id) }}
       cancel-in-progress: false
 
     permissions:
