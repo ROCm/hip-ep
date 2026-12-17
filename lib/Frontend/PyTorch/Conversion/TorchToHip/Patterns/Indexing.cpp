@@ -3,8 +3,9 @@
  * Licensed under the MIT License.
  */
 
-#include "Patterns.h"
+#include "Conversion/TorchToHip/Patterns.h"
 
+#include "hip/Conversion/HipConversionUtils.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -36,12 +37,11 @@ bool isPositiveStatic(RankedTensorType type) {
          llvm::all_of(type.getShape(), [](int64_t dim) { return dim > 0; });
 }
 
-Value getContextArgument(Operation *op) {
-  auto function = op->getParentOfType<func::FuncOp>();
-  if (!function || function.getNumArguments() == 0)
-    return {};
-  Value context = function.getArgument(0);
-  return isa<hip::ContextType>(context.getType()) ? context : Value{};
+// Returns the integer values of `value` when it is a Torch tensor literal.
+DenseIntElementsAttr getLiteralIntegers(Value value) {
+  auto literal = value.getDefiningOp<Torch::ValueTensorLiteralOp>();
+  return literal ? dyn_cast<DenseIntElementsAttr>(literal.getValue())
+                 : DenseIntElementsAttr{};
 }
 
 class TensorListLowering
@@ -180,20 +180,32 @@ class IndexLowering : public OpConversionPattern<TorchOp> {
             op, "requires static i32 or i64 indices");
     }
 
-    Value context = getContextArgument(op);
-    if (!context)
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    Value context = *ctxOrFailure;
     if (indices.size() > 1) {
       if (succeeded(lowerSeparableIndices(op, data, list, resultType, context,
                                           rewriter)))
         return success();
-      return op.emitError(
-          "multiple advanced indices require constant in-bounds Cartesian "
-          "coordinates for the existing HIP gather");
+      return rewriter.notifyMatchFailure(
+          op, "multiple advanced indices require constant in-bounds Cartesian "
+              "coordinates for the existing HIP gather");
     }
 
     int64_t axis = axes.front();
     Value index = indices.front();
+    // HIP gather writes zero for an out-of-range index where PyTorch raises.
+    // A literal index can be checked here, so reject it when it is out of
+    // range; a runtime index tensor has no compile-time bound and keeps the
+    // runtime's wrap-negative, zero-fill behavior.
+    if (DenseIntElementsAttr literal =
+            getLiteralIntegers(list.getElements()[axis])) {
+      int64_t extent = dataType.getDimSize(axis);
+      for (const APInt &value : literal.getValues<APInt>())
+        if (value.getSExtValue() < -extent || value.getSExtValue() >= extent)
+          return rewriter.notifyMatchFailure(op, "index out of bounds");
+    }
     auto indexType = cast<RankedTensorType>(index.getType());
     auto inputShape = dataType.getShape();
     SmallVector<int64_t> shape(inputShape.take_front(axis));
@@ -253,9 +265,10 @@ class IndexSelectLowering
     if (resultType.getShape() != ArrayRef<int64_t>(shape) ||
         resultType.getElementType() != dataType.getElementType())
       return rewriter.notifyMatchFailure(op, "unexpected result type");
-    Value context = getContextArgument(op);
-    if (!context)
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    Value context = *ctxOrFailure;
     Value init = tensor::EmptyOp::create(rewriter, op.getLoc(), shape,
                                          dataType.getElementType());
     rewriter.replaceOp(op,
@@ -347,6 +360,12 @@ class IndexPutLowering : public OpConversionPattern<TorchOp> {
       return rewriter.notifyMatchFailure(
           op, "requires static full-rank coordinate vectors");
     int64_t count = updateType.getDimSize(0), rank = dataType.getRank();
+    // The coordinate table is allocated before any index is validated, so
+    // bound it first, as one_hot does for its constant.
+    constexpr int64_t maxCoordinates = 1048576;
+    if (count > maxCoordinates / rank)
+      return rewriter.notifyMatchFailure(
+          op, "coordinate table exceeds the supported size");
     SmallVector<int64_t> tuples(count * rank);
     for (auto [axis, element] : llvm::enumerate(list.getElements())) {
       auto literal =
@@ -374,9 +393,10 @@ class IndexPutLowering : public OpConversionPattern<TorchOp> {
         return rewriter.notifyMatchFailure(op,
                                            "duplicate index_put destination");
     }
-    Value context = getContextArgument(op);
-    if (!context)
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    Value context = *ctxOrFailure;
     auto tupleType =
         RankedTensorType::get({count, rank}, rewriter.getI64Type());
     Value coordinates =
@@ -446,9 +466,10 @@ class ScatterSrcLowering : public OpConversionPattern<Torch::AtenScatterSrcOp> {
       if (!destinations.insert(coordinate).second)
         return rewriter.notifyMatchFailure(op, "duplicate scatter destination");
     }
-    Value context = getContextArgument(op);
-    if (!context)
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    Value context = *ctxOrFailure;
     Value init = tensor::EmptyOp::create(
         rewriter, op.getLoc(), dataType.getShape(), dataType.getElementType());
     rewriter.replaceOp(op, hip::ScatterElementsOp::create(
@@ -499,10 +520,21 @@ class GatherElementsLowering : public OpConversionPattern<Torch::AtenGatherOp> {
     for (int64_t dim = 0; dim < dataType.getRank(); ++dim)
       if (dim != axis && indexType.getDimSize(dim) > dataType.getDimSize(dim))
         return rewriter.notifyMatchFailure(op, "index exceeds the data extent");
+    // torch.gather requires indices in [0, extent), but the HIP kernel wraps a
+    // negative index and writes zero for an out-of-range one. A literal index
+    // is checked here; a runtime index tensor cannot be, and keeps the
+    // runtime behavior.
+    if (DenseIntElementsAttr literal = getLiteralIntegers(op.getIndex())) {
+      uint64_t extent = dataType.getDimSize(axis);
+      for (const APInt &value : literal.getValues<APInt>())
+        if (value.isNegative() || value.getLimitedValue() >= extent)
+          return rewriter.notifyMatchFailure(op, "index out of bounds");
+    }
 
-    Value context = getContextArgument(op);
-    if (!context)
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    Value context = *ctxOrFailure;
     Location loc = op.getLoc();
     Value init = tensor::EmptyOp::create(rewriter, loc, resultType.getShape(),
                                          resultType.getElementType());
@@ -513,6 +545,74 @@ class GatherElementsLowering : public OpConversionPattern<Torch::AtenGatherOp> {
     return success();
   }
 };
+
+// Applies PyTorch's legacy nearest rule to the two spatial axes of `input`
+// and returns the rewritten value. Both interpolation entry points share it so
+// a fix to the index rule lands in one place.
+LogicalResult lowerNearest(Operation *op, Value input, Value size,
+                           RankedTensorType resultType,
+                           ConversionPatternRewriter &rewriter) {
+  auto inputType = dyn_cast<RankedTensorType>(input.getType());
+  SmallVector<int64_t> sizes;
+  if (!isPositiveStatic(inputType) || inputType.getRank() != 4 ||
+      !isPositiveStatic(resultType) || resultType.getRank() != 4 ||
+      inputType.getElementType() != resultType.getElementType() ||
+      (!inputType.getElementType().isF16() &&
+       !inputType.getElementType().isF32()) ||
+      !matchPattern(size, Torch::m_TorchListOfConstantInts(sizes)) ||
+      ArrayRef<int64_t>(sizes) != resultType.getShape().drop_front(2) ||
+      inputType.getShape().take_front(2) != resultType.getShape().take_front(2))
+    return rewriter.notifyMatchFailure(
+        op, "requires matching static FP16 or FP32 NCHW tensors and constant "
+            "height and width");
+
+  // Like HIP Resize, limit sampled dimensions to the range in which FP32
+  // can address every integer coordinate.
+  constexpr int64_t maxSampledExtent = 1 << 24;
+  for (int64_t axis : {2, 3}) {
+    if (inputType.getDimSize(axis) > maxSampledExtent ||
+        resultType.getDimSize(axis) > maxSampledExtent)
+      return rewriter.notifyMatchFailure(
+          op, "sampled extent exceeds FP32 index precision");
+  }
+
+  FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+  if (failed(ctxOrFailure))
+    return failure();
+  Value context = *ctxOrFailure;
+
+  Location loc = op->getLoc();
+  SmallVector<int64_t> shape(inputType.getShape());
+  for (int64_t axis : {2, 3}) {
+    int64_t inputExtent = shape[axis];
+    int64_t outputExtent = resultType.getDimSize(axis);
+    if (inputExtent == outputExtent)
+      continue;
+    // PyTorch's legacy nearest mode multiplies in FP32 before rounding
+    // down. Dividing by the reciprocal scale can select a different pixel.
+    float scale =
+        static_cast<float>(inputExtent) / static_cast<float>(outputExtent);
+    SmallVector<int64_t> indices;
+    indices.reserve(outputExtent);
+    for (int64_t i = 0; i < outputExtent; ++i) {
+      float coord = static_cast<float>(i) * scale;
+      indices.push_back(std::min(static_cast<int64_t>(coord), inputExtent - 1));
+    }
+    auto indexType =
+        RankedTensorType::get({outputExtent}, rewriter.getI64Type());
+    auto index = hip::ConstantOp::create(
+        rewriter, loc, indexType, DenseIntElementsAttr::get(indexType, indices));
+    shape[axis] = outputExtent;
+    Value init = tensor::EmptyOp::create(rewriter, loc, shape,
+                                         resultType.getElementType());
+    input = hip::GatherOp::create(rewriter, loc, context, input,
+                                  index->getResult(0), init,
+                                  rewriter.getI64IntegerAttr(axis))
+                ->getResult(0);
+  }
+  rewriter.replaceOp(op, input);
+  return success();
+}
 
 class NearestResizeLowering
     : public OpConversionPattern<Torch::Aten__InterpolateSizeListScaleListOp> {
@@ -534,72 +634,10 @@ class NearestResizeLowering
       return rewriter.notifyMatchFailure(
           op, "requires nearest interpolation with an explicit size and "
               "default options");
-
-    Value input = adaptor.getInput().front();
-    auto inputType = dyn_cast<RankedTensorType>(input.getType());
     auto resultType =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
-    SmallVector<int64_t> size;
-    if (!isPositiveStatic(inputType) || inputType.getRank() != 4 ||
-        !isPositiveStatic(resultType) || resultType.getRank() != 4 ||
-        inputType.getElementType() != resultType.getElementType() ||
-        (!inputType.getElementType().isF16() &&
-         !inputType.getElementType().isF32()) ||
-        !matchPattern(op.getSize(), Torch::m_TorchListOfConstantInts(size)) ||
-        ArrayRef<int64_t>(size) != resultType.getShape().drop_front(2) ||
-        inputType.getShape().take_front(2) !=
-            resultType.getShape().take_front(2))
-      return rewriter.notifyMatchFailure(
-          op, "requires matching static FP16 or FP32 NCHW tensors and constant "
-              "height and width");
-
-    // Like HIP Resize, limit sampled dimensions to the range in which FP32
-    // can address every integer coordinate.
-    constexpr int64_t maxSampledExtent = 1 << 24;
-    for (int64_t axis : {2, 3}) {
-      if (inputType.getDimSize(axis) > maxSampledExtent ||
-          resultType.getDimSize(axis) > maxSampledExtent)
-        return rewriter.notifyMatchFailure(
-            op, "sampled extent exceeds FP32 index precision");
-    }
-
-    Value context = getContextArgument(op);
-    if (!context)
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
-
-    Location loc = op.getLoc();
-    SmallVector<int64_t> shape(inputType.getShape());
-    for (int64_t axis : {2, 3}) {
-      int64_t inputExtent = shape[axis];
-      int64_t outputExtent = resultType.getDimSize(axis);
-      if (inputExtent == outputExtent)
-        continue;
-      // PyTorch's legacy nearest mode multiplies in FP32 before rounding
-      // down. Dividing by the reciprocal scale can select a different pixel.
-      float scale =
-          static_cast<float>(inputExtent) / static_cast<float>(outputExtent);
-      SmallVector<int64_t> indices;
-      indices.reserve(outputExtent);
-      for (int64_t i = 0; i < outputExtent; ++i) {
-        float coord = static_cast<float>(i) * scale;
-        indices.push_back(
-            std::min(static_cast<int64_t>(coord), inputExtent - 1));
-      }
-      auto indexType =
-          RankedTensorType::get({outputExtent}, rewriter.getI64Type());
-      auto index = hip::ConstantOp::create(
-          rewriter, loc, indexType,
-          DenseIntElementsAttr::get(indexType, indices));
-      shape[axis] = outputExtent;
-      Value init = tensor::EmptyOp::create(rewriter, loc, shape,
-                                           resultType.getElementType());
-      input = hip::GatherOp::create(rewriter, loc, context, input,
-                                    index->getResult(0), init,
-                                    rewriter.getI64IntegerAttr(axis))
-                  ->getResult(0);
-    }
-    rewriter.replaceOp(op, input);
-    return success();
+    return lowerNearest(op, adaptor.getInput().front(), op.getSize(),
+                        resultType, rewriter);
   }
 };
 
@@ -614,72 +652,10 @@ class NearestResizeVecLowering
         adaptor.getInput().size() != 1)
       return rewriter.notifyMatchFailure(
           op, "requires explicit output size and no scales");
-    Value input = adaptor.getInput().front();
-    auto inputType = dyn_cast<RankedTensorType>(input.getType());
     auto resultType =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
-    SmallVector<int64_t> size;
-    if (!isPositiveStatic(inputType) || inputType.getRank() != 4 ||
-        !isPositiveStatic(resultType) || resultType.getRank() != 4 ||
-        inputType.getElementType() != resultType.getElementType() ||
-        (!inputType.getElementType().isF16() &&
-         !inputType.getElementType().isF32()) ||
-        !matchPattern(op.getOutputSize(),
-                      Torch::m_TorchListOfConstantInts(size)) ||
-        ArrayRef<int64_t>(size) != resultType.getShape().drop_front(2) ||
-        inputType.getShape().take_front(2) !=
-            resultType.getShape().take_front(2))
-      return rewriter.notifyMatchFailure(
-          op, "requires matching static FP16 or FP32 NCHW tensors and constant "
-              "height and width");
-
-    // Like HIP Resize, limit sampled dimensions to the range in which FP32
-    // can address every integer coordinate.
-    constexpr int64_t maxSampledExtent = 1 << 24;
-    for (int64_t axis : {2, 3}) {
-      if (inputType.getDimSize(axis) > maxSampledExtent ||
-          resultType.getDimSize(axis) > maxSampledExtent)
-        return rewriter.notifyMatchFailure(
-            op, "sampled extent exceeds FP32 index precision");
-    }
-
-    Value context = getContextArgument(op);
-    if (!context)
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
-
-    Location loc = op.getLoc();
-    SmallVector<int64_t> shape(inputType.getShape());
-    for (int64_t axis : {2, 3}) {
-      int64_t inputExtent = shape[axis];
-      int64_t outputExtent = resultType.getDimSize(axis);
-      if (inputExtent == outputExtent)
-        continue;
-      // PyTorch's legacy nearest mode multiplies in FP32 before rounding
-      // down. Dividing by the reciprocal scale can select a different pixel.
-      float scale =
-          static_cast<float>(inputExtent) / static_cast<float>(outputExtent);
-      SmallVector<int64_t> indices;
-      indices.reserve(outputExtent);
-      for (int64_t i = 0; i < outputExtent; ++i) {
-        float coord = static_cast<float>(i) * scale;
-        indices.push_back(
-            std::min(static_cast<int64_t>(coord), inputExtent - 1));
-      }
-      auto indexType =
-          RankedTensorType::get({outputExtent}, rewriter.getI64Type());
-      auto index = hip::ConstantOp::create(
-          rewriter, loc, indexType,
-          DenseIntElementsAttr::get(indexType, indices));
-      shape[axis] = outputExtent;
-      Value init = tensor::EmptyOp::create(rewriter, loc, shape,
-                                           resultType.getElementType());
-      input = hip::GatherOp::create(rewriter, loc, context, input,
-                                    index->getResult(0), init,
-                                    rewriter.getI64IntegerAttr(axis))
-                  ->getResult(0);
-    }
-    rewriter.replaceOp(op, input);
-    return success();
+    return lowerNearest(op, adaptor.getInput().front(), op.getOutputSize(),
+                        resultType, rewriter);
   }
 };
 

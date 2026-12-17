@@ -3,8 +3,11 @@
  * Licensed under the MIT License.
  */
 
-#include "Patterns.h"
+#include "Conversion/TorchToHip/CompileDevice.h"
+#include "Conversion/TorchToHip/Patterns.h"
+#include "Conversion/TorchToHip/TorchDtype.h"
 
+#include "hip/Conversion/HipConversionUtils.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -27,14 +30,6 @@ namespace {
 RankedTensorType staticTensor(Value value) {
   auto type = dyn_cast<RankedTensorType>(value.getType());
   return type && type.hasStaticShape() ? type : RankedTensorType();
-}
-
-Value getHipContext(Operation *op) {
-  auto function = op->getParentOfType<func::FuncOp>();
-  if (!function || function.getNumArguments() == 0 ||
-      !isa<hip::ContextType>(function.getArgument(0).getType()))
-    return {};
-  return function.getArgument(0);
 }
 
 FailureOr<int64_t> getAxis(Value value, int64_t rank) {
@@ -327,9 +322,10 @@ class BroadcastLowering : public OpConversionPattern<TorchOp> {
       return success();
     }
 
-    Value context = getHipContext(op);
-    if (!context)
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    Value context = *ctxOrFailure;
     Location loc = op.getLoc();
     auto expand = hip::ExpandOp::create(rewriter, loc, context, input,
                                         makeIntVector(rewriter, loc, shape),
@@ -401,9 +397,10 @@ class RepeatLowering : public OpConversionPattern<TorchOp> {
     // pair copies whole slices, including Boolean values and signed zero.
     if (split.size() > 8)
       return rewriter.notifyMatchFailure(op, "repeat exceeds HIP expand rank");
-    Value context = getHipContext(op);
-    if (!context)
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    Value context = *ctxOrFailure;
 
     Location loc = op.getLoc();
     Type element = source.getElementType();
@@ -469,9 +466,10 @@ class CatLowering : public OpConversionPattern<Torch::AtenCatOp> {
     if (extent != result.getDimSize(*axis))
       return rewriter.notifyMatchFailure(op, "incorrect concatenation extent");
 
-    Value context = getHipContext(op);
-    if (!context)
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    Value context = *ctxOrFailure;
     Location loc = op.getLoc();
     auto concat = hip::ConcatOp::create(rewriter, loc, context, inputs,
                                         makeEmpty(rewriter, loc, result),
@@ -506,9 +504,10 @@ class StackLowering : public OpConversionPattern<Torch::AtenStackOp> {
                       [&](Value input) { return input.getType() == source; }))
       return rewriter.notifyMatchFailure(
           op, "requires equally shaped stack inputs");
-    Value context = getHipContext(op);
-    if (!context)
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    Value context = *ctxOrFailure;
 
     Location loc = op.getLoc();
     shape.insert(shape.begin() + *axis, 1);
@@ -594,9 +593,10 @@ class ConstantPadLowering
         return rewriter.notifyMatchFailure(op, "incorrect padded shape");
     }
 
-    Value context = getHipContext(op);
-    if (!context)
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    Value context = *ctxOrFailure;
     Location loc = op.getLoc();
     auto pad = hip::PadOp::create(
         rewriter, loc, context, input, makeIntVector(rewriter, loc, pads),
@@ -639,15 +639,12 @@ class EmptyLowering
           pinned)))
       return rewriter.notifyMatchFailure(op,
                                          "requires an unpinned strided tensor");
-    auto device = op.getDevice().getDefiningOp<Torch::ConstantDeviceOp>();
-    if (!device || !(device.getValue() == "cuda" ||
-                     device.getValue().starts_with("cuda:")))
-      return rewriter.notifyMatchFailure(op, "requires a ROCm device");
-    int64_t dtype;
-    if (!isa<Torch::NoneType>(op.getDtype().getType()) &&
-        (!matchPattern(op.getDtype(), Torch::m_TorchConstantInt(&dtype)) ||
-         dtype != static_cast<int64_t>(
-                      Torch::getScalarTypeForType(result.getElementType()))))
+    if (!hip::pytorch::isCompileDevice(op.getDevice(),
+                                       /*noneInheritsInput=*/false))
+      return rewriter.notifyMatchFailure(op, "requires the compile device");
+    // Compare against the Torch result dtype: the converted element type is
+    // signless and torch-mlir's dtype helper aborts on it.
+    if (!hip::pytorch::dtypeOperandMatchesResult(op.getDtype(), op.getResult()))
       return rewriter.notifyMatchFailure(op,
                                          "dtype disagrees with result type");
 
@@ -686,9 +683,10 @@ class FlipLowering : public OpConversionPattern<Torch::AtenFlipOp> {
       rewriter.replaceOp(op, input);
       return success();
     }
-    Value context = getHipContext(op);
-    if (!context)
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
       return failure();
+    Value context = *ctxOrFailure;
     Location loc = op.getLoc();
     auto flip = hip::ReverseOp::create(rewriter, loc, context, input,
                                        makeEmpty(rewriter, loc, result),
@@ -719,9 +717,10 @@ class RollLowering : public OpConversionPattern<Torch::AtenRollOp> {
     for (int64_t &axis : axes)
       if (!normalizeAxis(axis, type.getRank()))
         return rewriter.notifyMatchFailure(op, "roll axis out of range");
-    Value context = getHipContext(op);
-    if (!context)
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
       return failure();
+    Value context = *ctxOrFailure;
     Location loc = op.getLoc();
     for (auto [axis, shift] : llvm::zip_equal(axes, shifts)) {
       int64_t extent = type.getDimSize(axis);
@@ -910,9 +909,10 @@ class PixelShuffleLowering
       rewriter.replaceOp(op, input);
       return success();
     }
-    Value context = getHipContext(op);
-    if (!context)
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    Value context = *ctxOrFailure;
 
     Location loc = op.getLoc();
     auto leadGroups = [&] {
@@ -984,9 +984,10 @@ class UnfoldLowering : public OpConversionPattern<Torch::AtenUnfoldOp> {
       return rewriter.notifyMatchFailure(
           op, "result shape disagrees with the window sizes");
 
-    Value context = getHipContext(op);
-    if (!context)
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
       return failure();
+    Value context = *ctxOrFailure;
     Location loc = op.getLoc();
     SmallVector<int64_t> indices;
     indices.reserve(*count);
@@ -1099,9 +1100,13 @@ class UniqueConsecutiveLowering
     : public OpConversionPattern<Torch::AtenUniqueConsecutiveOp> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult
-  matchAndRewrite(Torch::AtenUniqueConsecutiveOp op, OpAdaptor adaptor,
+  matchAndRewrite(Torch::AtenUniqueConsecutiveOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    Value input = adaptor.getSelf();
+    // The one-to-one adaptor cannot represent the erased `dim=None` operand,
+    // so this pattern would otherwise never match the case it supports.
+    if (adaptor.getSelf().size() != 1)
+      return rewriter.notifyMatchFailure(op, "requires one tensor input");
+    Value input = adaptor.getSelf().front();
     auto type = staticTensor(input);
     bool inverse, counts;
     if (!type || type.getRank() != 1 || type.getDimSize(0) != 1 ||

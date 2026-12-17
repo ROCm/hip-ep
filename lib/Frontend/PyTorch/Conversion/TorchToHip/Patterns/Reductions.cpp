@@ -3,8 +3,12 @@
  * Licensed under the MIT License.
  */
 
-#include "Patterns.h"
+#include "Conversion/TorchToHip/CastCodes.h"
+#include "Conversion/TorchToHip/Patterns.h"
+#include "Conversion/TorchToHip/ReducedShape.h"
+#include "Conversion/TorchToHip/TorchDtype.h"
 
+#include "hip/Conversion/HipConversionUtils.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -99,39 +103,22 @@ class StaticReductionLowering : public OpConversionPattern<TorchOp> {
     SmallVector<int64_t> &axes = *constantAxes;
 
     const int64_t rank = inputType.getRank();
-    for (int64_t &axis : axes) {
-      if (axis < 0)
-        axis += rank;
-      if (axis < 0 || axis >= rank)
-        return rewriter.notifyMatchFailure(op,
-                                           "reduction axis is out of range");
-    }
-    llvm::sort(axes);
-    if (std::adjacent_find(axes.begin(), axes.end()) != axes.end())
-      return rewriter.notifyMatchFailure(op, "reduction axes must be unique");
-
-    SmallVector<int64_t> resultShape;
-    for (int64_t dim = 0; dim < rank; ++dim) {
-      if (llvm::is_contained(axes, dim)) {
-        if (keepDims)
-          resultShape.push_back(1);
-      } else {
-        int64_t extent = inputType.getDimSize(dim);
-
-        resultShape.push_back(extent);
-      }
-    }
+    auto reducedShape = hip::pytorch::inferReducedShape(
+        inputType.getShape(), axes, keepDims, /*requireContiguous=*/false);
+    if (failed(reducedShape))
+      return rewriter.notifyMatchFailure(
+          op, "reduction axes must be unique and in range");
+    SmallVector<int64_t> &resultShape = *reducedShape;
     if (resultType.getShape() != ArrayRef<int64_t>(resultShape))
       return rewriter.notifyMatchFailure(
           op, "result shape does not match the reduction axes");
 
-    auto function = op->template getParentOfType<func::FuncOp>();
-    if (!function || function.getNumArguments() == 0 ||
-        !isa<hip::ContextType>(function.getArgument(0).getType()))
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    Value context = *ctxOrFailure;
 
     Location loc = op.getLoc();
-    Value context = function.getArgument(0);
     if (countMask) {
       auto scalar = [&](int64_t number) {
         auto scalarType = RankedTensorType::get({}, element);
@@ -244,32 +231,19 @@ class AxisExtremaLowering : public OpConversionPattern<TorchOp> {
     if (axes.empty())
       for (int64_t axis = 0; axis < source.getRank(); ++axis)
         axes.push_back(axis);
-    for (int64_t &axis : axes) {
-      axis = Torch::toPositiveDim(axis, source.getRank());
-      if (!Torch::isValidDim(axis, source.getRank()))
-        return rewriter.notifyMatchFailure(op, "axis out of range");
-    }
-    llvm::sort(axes);
-    if (std::adjacent_find(axes.begin(), axes.end()) != axes.end() ||
-        axes.back() - axes.front() + 1 != static_cast<int64_t>(axes.size()))
-      return rewriter.notifyMatchFailure(op,
-                                         "requires distinct contiguous axes");
-    SmallVector<int64_t> shape;
-    for (int64_t axis = 0; axis < source.getRank(); ++axis) {
-      if (llvm::is_contained(axes, axis)) {
-        if (keep)
-          shape.push_back(1);
-      } else {
-        shape.push_back(source.getDimSize(axis));
-      }
-    }
+    auto reducedShape = hip::pytorch::inferReducedShape(
+        source.getShape(), axes, keep, /*requireContiguous=*/true);
+    if (failed(reducedShape))
+      return rewriter.notifyMatchFailure(
+          op, "requires distinct contiguous in-range axes");
+    SmallVector<int64_t> &shape = *reducedShape;
     if (result.getShape() != ArrayRef<int64_t>(shape))
       return rewriter.notifyMatchFailure(op,
                                          "result shape disagrees with axes");
-    auto function = op->template getParentOfType<func::FuncOp>();
-    if (!function || function.getNumArguments() == 0 ||
-        !isa<hip::ContextType>(function.getArgument(0).getType()))
-      return rewriter.notifyMatchFailure(op, "requires leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    Value context = *ctxOrFailure;
     Location loc = op.getLoc();
     auto axesType = RankedTensorType::get({static_cast<int64_t>(axes.size())},
                                           rewriter.getI64Type());
@@ -278,7 +252,7 @@ class AxisExtremaLowering : public OpConversionPattern<TorchOp> {
     Value init =
         tensor::EmptyOp::create(rewriter, loc, shape, result.getElementType());
     auto reduced = HipOp::create(
-        rewriter, loc, function.getArgument(0), input, axesValue, init,
+        rewriter, loc, context, input, axesValue, init,
         rewriter.getI64IntegerAttr(keep), rewriter.getI64IntegerAttr(0),
         rewriter.getDenseI64ArrayAttr(axes));
     rewriter.replaceOp(op, reduced.getResultTensors());
@@ -317,10 +291,10 @@ class MaxAllLowering : public OpConversionPattern<TorchOp> {
       elementCount = *total;
       axes.push_back(axis);
     }
-    auto function = op->template getParentOfType<func::FuncOp>();
-    if (!function || function.getNumArguments() == 0 ||
-        !isa<hip::ContextType>(function.getArgument(0).getType()))
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    Value context = *ctxOrFailure;
 
     Location loc = op.getLoc();
     auto axesType =
@@ -334,7 +308,7 @@ class MaxAllLowering : public OpConversionPattern<TorchOp> {
     // The shared FP16/FP32 maximum reduction propagates NaNs. Producing the
     // scalar directly also keeps the result shape consistent with the ABI.
     auto maximum =
-        HipOp::create(rewriter, loc, function.getArgument(0), input, axesValue,
+        HipOp::create(rewriter, loc, context, input, axesValue,
                       init, zero, zero, rewriter.getDenseI64ArrayAttr(axes));
     rewriter.replaceOp(op, maximum.getResultTensors());
     return success();
@@ -391,13 +365,12 @@ class MaxDimLowering : public OpConversionPattern<TorchOp> {
       return rewriter.notifyMatchFailure(op,
                                          "result shapes do not match the axis");
 
-    auto function = op->template getParentOfType<func::FuncOp>();
-    if (!function || function.getNumArguments() == 0 ||
-        !isa<hip::ContextType>(function.getArgument(0).getType()))
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    Value context = *ctxOrFailure;
 
     Location loc = op.getLoc();
-    Value context = function.getArgument(0);
     auto axisAttr = rewriter.getI64IntegerAttr(axis);
     Value indicesInit = tensor::EmptyOp::create(rewriter, loc, keptShape,
                                                 rewriter.getI64Type());
@@ -485,15 +458,12 @@ class ConstantVarianceLowering : public OpConversionPattern<TorchOp> {
     if (axes.empty())
       for (int64_t i = 0; i < input.getRank(); ++i)
         axes.push_back(i);
-    for (int64_t &axis : axes) {
-      if (axis < 0)
-        axis += input.getRank();
-      if (axis < 0 || axis >= input.getRank())
-        return rewriter.notifyMatchFailure(op, "axis is out of range");
-    }
-    llvm::sort(axes);
-    if (std::adjacent_find(axes.begin(), axes.end()) != axes.end())
-      return rewriter.notifyMatchFailure(op, "axes must be distinct");
+    auto reducedShape = hip::pytorch::inferReducedShape(
+        input.getShape(), axes, keep, /*requireContiguous=*/false);
+    if (failed(reducedShape))
+      return rewriter.notifyMatchFailure(op,
+                                         "axes must be distinct and in range");
+    SmallVector<int64_t> &shape = *reducedShape;
     int64_t count = 1;
     for (int64_t axis : axes) {
       auto product = llvm::checkedMul(count, input.getDimSize(axis));
@@ -504,14 +474,6 @@ class ConstantVarianceLowering : public OpConversionPattern<TorchOp> {
     if (correction >= count)
       return rewriter.notifyMatchFailure(
           op, "correction must be smaller than reduction count");
-    SmallVector<int64_t> shape;
-    for (int64_t i = 0; i < input.getRank(); ++i) {
-      if (llvm::is_contained(axes, i)) {
-        if (keep)
-          shape.push_back(1);
-      } else
-        shape.push_back(input.getDimSize(i));
-    }
     if (varianceType.getShape() != ArrayRef<int64_t>(shape))
       return rewriter.notifyMatchFailure(
           op, "variance shape does not match reduction");
@@ -599,38 +561,25 @@ class L2NormLowering : public OpConversionPattern<TorchOp> {
     if (axes.empty())
       for (int64_t i = 0; i < type.getRank(); ++i)
         axes.push_back(i);
-    for (auto &axis : axes) {
-      if (axis < 0)
-        axis += type.getRank();
-      if (axis < 0 || axis >= type.getRank())
-        return rewriter.notifyMatchFailure(op, "axis out of range");
-    }
-    llvm::sort(axes);
-    if (std::adjacent_find(axes.begin(), axes.end()) != axes.end() ||
-        axes.back() - axes.front() + 1 != static_cast<int64_t>(axes.size()))
-      return rewriter.notifyMatchFailure(op,
-                                         "requires distinct contiguous axes");
+    auto reducedShape = hip::pytorch::inferReducedShape(
+        type.getShape(), axes, keep, /*requireContiguous=*/true);
+    if (failed(reducedShape))
+      return rewriter.notifyMatchFailure(
+          op, "requires distinct contiguous in-range axes");
+    SmallVector<int64_t> &shape = *reducedShape;
     if constexpr (linalg) {
       if ((two && axes.size() != 1) || (noneOrd && axes.size() > 2))
         return rewriter.notifyMatchFailure(
             op,
             "matrix spectral norm or higher-rank linalg norm is unsupported");
     }
-    SmallVector<int64_t> shape;
-    for (int64_t i = 0; i < type.getRank(); ++i) {
-      if (llvm::is_contained(axes, i)) {
-        if (keep)
-          shape.push_back(1);
-      } else
-        shape.push_back(type.getDimSize(i));
-    }
     if (result.getShape() != ArrayRef<int64_t>(shape))
       return rewriter.notifyMatchFailure(
           op, "result shape does not match reduction");
-    auto function = op->template getParentOfType<func::FuncOp>();
-    if (!function || function.getNumArguments() == 0 ||
-        !isa<hip::ContextType>(function.getArgument(0).getType()))
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    Value context = *ctxOrFailure;
     Location loc = op.getLoc();
     auto axesType = RankedTensorType::get({static_cast<int64_t>(axes.size())},
                                           rewriter.getI64Type());
@@ -639,7 +588,7 @@ class L2NormLowering : public OpConversionPattern<TorchOp> {
     Value init =
         tensor::EmptyOp::create(rewriter, loc, shape, type.getElementType());
     auto norm = hip::ReduceL2Op::create(
-        rewriter, loc, function.getArgument(0), input, axesValue, init,
+        rewriter, loc, context, input, axesValue, init,
         rewriter.getI64IntegerAttr(keep), rewriter.getI64IntegerAttr(0),
         rewriter.getDenseI64ArrayAttr(axes));
     rewriter.replaceOp(op, norm.getResultTensors());
@@ -675,29 +624,21 @@ class AllLowering : public OpConversionPattern<TorchOp> {
           !matchPattern(op.getKeepdim(), Torch::m_TorchConstantBool(&keep)))
         return rewriter.notifyMatchFailure(op,
                                            "requires constant dim and keepdim");
-      if (axis < 0)
-        axis += type.getRank();
-      if (axis < 0 || axis >= type.getRank())
-        return rewriter.notifyMatchFailure(op, "axis out of range");
       axes.push_back(axis);
     }
-    SmallVector<int64_t> shape;
-    for (int64_t i = 0; i < type.getRank(); ++i) {
-      if (llvm::is_contained(axes, i)) {
-        if (keep)
-          shape.push_back(1);
-      } else
-        shape.push_back(type.getDimSize(i));
-    }
+    auto reducedShape = hip::pytorch::inferReducedShape(
+        type.getShape(), axes, keep, /*requireContiguous=*/false);
+    if (failed(reducedShape))
+      return rewriter.notifyMatchFailure(op, "axis out of range");
+    SmallVector<int64_t> &shape = *reducedShape;
     if (result.getShape() != ArrayRef<int64_t>(shape))
       return rewriter.notifyMatchFailure(
           op, "result shape does not match reduction");
-    auto function = op->template getParentOfType<func::FuncOp>();
-    if (!function || function.getNumArguments() == 0 ||
-        !isa<hip::ContextType>(function.getArgument(0).getType()))
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    Value context = *ctxOrFailure;
     Location loc = op.getLoc();
-    Value context = function.getArgument(0);
     auto scalarType = RankedTensorType::get({}, rewriter.getI64Type());
     auto constant = [&](int64_t n) -> Value {
       return hip::ConstantOp::create(rewriter, loc, scalarType,
@@ -765,15 +706,15 @@ class ArgmaxLowering : public OpConversionPattern<Torch::AtenArgmaxOp> {
     if (resultType.getShape() != ArrayRef<int64_t>(shape))
       return rewriter.notifyMatchFailure(
           op, "result shape does not match reduction");
-    auto function = op->getParentOfType<func::FuncOp>();
-    if (!function || function.getNumArguments() == 0 ||
-        !isa<hip::ContextType>(function.getArgument(0).getType()))
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    Value context = *ctxOrFailure;
     Location loc = op.getLoc();
     Value init =
         tensor::EmptyOp::create(rewriter, loc, shape, rewriter.getI64Type());
     Value result =
-        hip::ArgMaxOp::create(rewriter, loc, function.getArgument(0), input,
+        hip::ArgMaxOp::create(rewriter, loc, context, input,
                               init, rewriter.getI64IntegerAttr(axis),
                               rewriter.getI64IntegerAttr(keepDim),
                               rewriter.getI64IntegerAttr(0))
@@ -816,17 +757,16 @@ class SoftmaxLowering : public OpConversionPattern<Torch::Aten_SoftmaxOp> {
       return rewriter.notifyMatchFailure(
           op, "requires matching FP16 or FP32 types");
     }
-    auto function = op->getParentOfType<func::FuncOp>();
-    if (!function || function.getNumArguments() == 0 ||
-        !isa<hip::ContextType>(function.getArgument(0).getType()))
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
-    Value context = function.getArgument(0);
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    Value context = *ctxOrFailure;
     Location loc = op.getLoc();
     if (halfToFloat) {
       Value init = tensor::EmptyOp::create(rewriter, loc, result.getShape(),
                                            outputElement);
       input = hip::CastOp::create(rewriter, loc, context, input, init,
-                                  rewriter.getI64IntegerAttr(1))
+                                  rewriter.getI64IntegerAttr(hip::pytorch::kCastFloat32))
                   ->getResult(0);
     }
     Value init = tensor::EmptyOp::create(rewriter, loc, result.getShape(),
@@ -862,10 +802,8 @@ class SoftmaxIntLowering : public OpConversionPattern<Torch::AtenSoftmaxIntOp> {
         return rewriter.notifyMatchFailure(op,
                                            "default dtype must match input");
     } else {
-      int64_t dtype;
-      if (!matchPattern(op.getDtype(), Torch::m_TorchConstantInt(&dtype)) ||
-          dtype !=
-              static_cast<int64_t>(Torch::getScalarTypeForType(outElement)))
+      if (!hip::pytorch::dtypeOperandMatchesResult(op.getDtype(),
+                                                   op.getResult()))
         return rewriter.notifyMatchFailure(op, "dtype must match result");
     }
     if ((!inElement.isF16() && !inElement.isBF16() && !inElement.isF32()) ||
@@ -874,17 +812,17 @@ class SoftmaxIntLowering : public OpConversionPattern<Torch::AtenSoftmaxIntOp> {
          !(outElement.isF32() && (inElement.isF16() || inElement.isBF16()))))
       return rewriter.notifyMatchFailure(
           op, "unsupported softmax dtype conversion");
-    auto function = op->getParentOfType<func::FuncOp>();
-    if (!function || function.getNumArguments() == 0 ||
-        !isa<hip::ContextType>(function.getArgument(0).getType()))
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
-    Value context = function.getArgument(0);
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    Value context = *ctxOrFailure;
     Location loc = op.getLoc();
     if (inElement != outElement) {
       Value init =
           tensor::EmptyOp::create(rewriter, loc, result.getShape(), outElement);
       input = hip::CastOp::create(rewriter, loc, context, input, init,
-                                  rewriter.getI64IntegerAttr(1))
+                                  rewriter.getI64IntegerAttr(
+                                      hip::pytorch::kCastFloat32))
                   ->getResult(0);
     }
     Value init =
@@ -927,9 +865,8 @@ class CumsumLowering : public OpConversionPattern<Torch::AtenCumsumOp> {
       return rewriter.notifyMatchFailure(
           op, "unsupported scan input and output types");
     if (!adaptor.getDtype().empty()) {
-      int64_t dtype;
-      if (!matchPattern(op.getDtype(), Torch::m_TorchConstantInt(&dtype)) ||
-          dtype != static_cast<int64_t>(Torch::getScalarTypeForType(target)))
+      if (!hip::pytorch::dtypeOperandMatchesResult(op.getDtype(),
+                                                   op.getResult()))
         return rewriter.notifyMatchFailure(
             op, "scan dtype must match the result type");
     } else if (promoteBool) {
@@ -937,13 +874,12 @@ class CumsumLowering : public OpConversionPattern<Torch::AtenCumsumOp> {
           op, "Boolean-to-FP32 scan requires an explicit dtype");
     }
 
-    auto function = op->getParentOfType<func::FuncOp>();
-    if (!function || function.getNumArguments() == 0 ||
-        !isa<hip::ContextType>(function.getArgument(0).getType()))
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    Value context = *ctxOrFailure;
 
     Location loc = op.getLoc();
-    Value context = function.getArgument(0);
     auto shape = resultType.getShape();
     if (promoteBool) {
       auto scalarType = RankedTensorType::get({}, target);
