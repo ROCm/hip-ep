@@ -119,6 +119,23 @@ module {
 
 // -----
 
+// A base of one folds to ones: pow(1, NaN) is 1 in PyTorch, which
+// exp(x * ln(1)) cannot reproduce.
+// CHECK-LABEL: func.func @pow_scalar_base_one
+// CHECK-NOT: hip.exp
+// CHECK: [[ONES:%.*]] = hip.constant {value = dense<1.000000e+00> : tensor<4xf32>} : tensor<4xf32>
+// CHECK-NOT: hip.exp
+// CHECK: return [[ONES]] : tensor<4xf32>
+module {
+  func.func @pow_scalar_base_one(%e: !torch.vtensor<[4],f32>) -> !torch.vtensor<[4],f32> {
+    %one = torch.constant.float 1.0
+    %r = torch.aten.pow.Scalar %one, %e : !torch.float, !torch.vtensor<[4],f32> -> !torch.vtensor<[4],f32>
+    return %r : !torch.vtensor<[4],f32>
+  }
+}
+
+// -----
+
 // Floor division follows PyTorch's div_floor_floating: the quotient is derived
 // from the exact fmod remainder instead of flooring the rounded quotient, so
 // 1.0 // 0.1 is 9.0 rather than 10.0.
