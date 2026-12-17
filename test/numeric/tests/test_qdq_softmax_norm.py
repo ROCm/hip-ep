@@ -22,6 +22,7 @@ norm hidden sizes cover one wave per row up to the widest group.
 
 from __future__ import annotations
 
+import os
 import tempfile
 from pathlib import Path
 
@@ -32,6 +33,9 @@ from onnx import TensorProto, helper, numpy_helper
 from framework.onnx_utils import make_model_from_nodes
 
 _RNG = np.random.default_rng(31)
+# With HIPDNN_EP_ROCMLIR the chain is outlined differently (a small model's whole
+# chain can become one rocMLIR kernel), so the fusion is checked only without it.
+_ROCMLIR = os.environ.get("HIPDNN_EP_ROCMLIR", "0") not in ("", "0")
 _DUMP_HEADER = "// -----// IR Dump After"
 # Bufferization runs after hip-fusion-transform and always changes the module.
 _COMPILED_DUMP = _DUMP_HEADER + " OneShotBufferizePass"
@@ -54,6 +58,8 @@ def _compiled_ir(model_runner, monkeypatch, model, inputs):
         monkeypatch.setenv("HIPDNN_EP_IR_DUMP_PATH", str(Path(dump_dir) / "ir.mlir"))
         monkeypatch.setenv("HIPDNN_EP_IR_DUMP_AFTER_ONLY", "1")
         actual, expected = model_runner.run_sample(model, inputs)
+        if _ROCMLIR:
+            return actual, expected, None
         dumps = sorted(Path(dump_dir).glob("*.mlir"))
         if not dumps:
             pytest.fail("HIPDNN_EP_IR_DUMP_PATH produced no IR")
@@ -63,6 +69,15 @@ def _compiled_ir(model_runner, monkeypatch, model, inputs):
         pytest.fail("no IR dump after bufferization")
     end = ir.find(_DUMP_HEADER, start + len(_COMPILED_DUMP))
     return actual, expected, ir[start : end if end >= 0 else len(ir)]
+
+
+def _assert_sum(actual, expected):
+    """The fp32 residual sum: exact, except that a rocMLIR kernel may fuse the
+    dequantize into the add."""
+    if _ROCMLIR:
+        np.testing.assert_allclose(actual, expected, atol=1e-5, rtol=1e-6)
+    else:
+        np.testing.assert_array_equal(actual, expected)
 
 
 def _assert_codes(actual, expected, tolerance=1):
@@ -104,8 +119,9 @@ class TestQSoftmax:
         )
         x = _codes([3, 17, cols], np.int8)
         actual, expected, ir = _compiled_ir(model_runner, monkeypatch, model, [x])
-        assert "hip.qsoftmax" in ir, "the softmax was not fused"
-        assert "hip.dequantize_linear" not in ir and "hip.quantize_linear" not in ir
+        if ir is not None:
+            assert "hip.qsoftmax" in ir, "the softmax was not fused"
+            assert "hip.dequantize_linear" not in ir and "hip.quantize_linear" not in ir
         _assert_codes(actual[0], expected[0])
 
     @pytest.mark.parametrize(
@@ -124,7 +140,8 @@ class TestQSoftmax:
         model = _softmax_model(shape, in_type, out_type, in_params, out_params)
         x = _codes(shape, in_type)
         actual, expected, ir = _compiled_ir(model_runner, monkeypatch, model, [x])
-        assert "hip.qsoftmax" in ir
+        if ir is not None:
+            assert "hip.qsoftmax" in ir
         _assert_codes(actual[0], expected[0])
 
     def test_wider_than_the_kernel_is_not_fused(self, model_runner, monkeypatch):
@@ -132,7 +149,8 @@ class TestQSoftmax:
         model = _softmax_model(shape, np.int8, np.int8, (0.2, 0), (1 / 256, -128))
         x = _codes(shape, np.int8)
         actual, expected, ir = _compiled_ir(model_runner, monkeypatch, model, [x])
-        assert "hip.qsoftmax" not in ir
+        if ir is not None:
+            assert "hip.qsoftmax" not in ir
         _assert_codes(actual[0], expected[0])
 
 
@@ -178,17 +196,18 @@ class TestQSkipLayerNorm:
     def test_quantized_output(self, model_runner, monkeypatch, hidden):
         model, feeds = _skip_norm_model(hidden, True, np.int8, (3, -5))
         actual, expected, ir = _compiled_ir(model_runner, monkeypatch, model, feeds)
-        assert "hip.qskip_layer_norm" in ir, "the layer norm was not fused"
-        assert "hip.dequantize_linear" not in ir and "hip.quantize_linear" not in ir
-        # The residual sum is fp32 and exact.
-        np.testing.assert_array_equal(actual[0], expected[0])
+        if ir is not None:
+            assert "hip.qskip_layer_norm" in ir, "the layer norm was not fused"
+            assert "hip.dequantize_linear" not in ir and "hip.quantize_linear" not in ir
+        _assert_sum(actual[0], expected[0])
         _assert_codes(actual[1], expected[1])
 
     def test_unsigned(self, model_runner, monkeypatch):
         model, feeds = _skip_norm_model(576, True, np.uint8, (100, 128))
         actual, expected, ir = _compiled_ir(model_runner, monkeypatch, model, feeds)
-        assert "hip.qskip_layer_norm" in ir
-        np.testing.assert_array_equal(actual[0], expected[0])
+        if ir is not None:
+            assert "hip.qskip_layer_norm" in ir
+        _assert_sum(actual[0], expected[0])
         _assert_codes(actual[1], expected[1])
 
     @pytest.mark.parametrize("hidden", [128, 1152])
@@ -196,15 +215,17 @@ class TestQSkipLayerNorm:
         """No quantize behind the norm: only the dequantize is folded."""
         model, feeds = _skip_norm_model(hidden, False, np.int8, (-4, 0))
         actual, expected, ir = _compiled_ir(model_runner, monkeypatch, model, feeds)
-        assert "hip.qskip_layer_norm" in ir
-        assert "hip.dequantize_linear" not in ir
-        np.testing.assert_array_equal(actual[0], expected[0])
+        if ir is not None:
+            assert "hip.qskip_layer_norm" in ir
+            assert "hip.dequantize_linear" not in ir
+        _assert_sum(actual[0], expected[0])
         np.testing.assert_allclose(actual[1], expected[1], atol=2e-5, rtol=1e-4)
 
     def test_odd_hidden_is_not_fused(self, model_runner, monkeypatch):
         model, feeds = _skip_norm_model(130, True, np.int8, (3, -5))
         actual, expected, ir = _compiled_ir(model_runner, monkeypatch, model, feeds)
-        assert "hip.qskip_layer_norm" not in ir
+        if ir is not None:
+            assert "hip.qskip_layer_norm" not in ir
         _assert_codes(actual[1], expected[1])
 
 
@@ -243,19 +264,22 @@ class TestQLayerNorm:
     def test_quantized_output(self, model_runner, monkeypatch, hidden):
         model, feeds = _layer_norm_model(hidden, True, np.int8, (3, -5))
         actual, expected, ir = _compiled_ir(model_runner, monkeypatch, model, feeds)
-        assert "hip.qlayer_norm" in ir, "the layer norm was not fused"
-        assert "hip.dequantize_linear" not in ir and "hip.quantize_linear" not in ir
+        if ir is not None:
+            assert "hip.qlayer_norm" in ir, "the layer norm was not fused"
+            assert "hip.dequantize_linear" not in ir and "hip.quantize_linear" not in ir
         _assert_codes(actual[0], expected[0])
 
     def test_unsigned(self, model_runner, monkeypatch):
         model, feeds = _layer_norm_model(576, True, np.uint8, (100, 128))
         actual, expected, ir = _compiled_ir(model_runner, monkeypatch, model, feeds)
-        assert "hip.qlayer_norm" in ir
+        if ir is not None:
+            assert "hip.qlayer_norm" in ir
         _assert_codes(actual[0], expected[0])
 
     def test_float_output(self, model_runner, monkeypatch):
         model, feeds = _layer_norm_model(1152, False, np.int8, (-4, 0))
         actual, expected, ir = _compiled_ir(model_runner, monkeypatch, model, feeds)
-        assert "hip.qlayer_norm" in ir
-        assert "hip.dequantize_linear" not in ir
+        if ir is not None:
+            assert "hip.qlayer_norm" in ir
+            assert "hip.dequantize_linear" not in ir
         np.testing.assert_allclose(actual[0], expected[0], atol=2e-5, rtol=1e-4)
