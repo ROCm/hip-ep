@@ -10,6 +10,9 @@ add_library(HipTorchToHip STATIC
   Patterns/Constants.cpp
   Patterns/Copy.cpp
   Patterns/Elementwise.cpp
+  Patterns/Indexing.cpp
+  Patterns/Layout.cpp
+  Patterns/Reductions.cpp
   Patterns/StaticScalar.cpp
   Patterns/Creation.cpp
   Patterns/Tensor.cpp

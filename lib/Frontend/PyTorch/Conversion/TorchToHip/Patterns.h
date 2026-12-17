@@ -35,6 +35,15 @@ void populateActivationPatterns(RewritePatternSet &patterns,
                                 const TypeConverter &converter);
 void populateArithmeticPatterns(RewritePatternSet &patterns,
                                 const TypeConverter &converter);
+void addIndexingTypeConversions(TypeConverter &converter);
+void addStaticLayoutTypeConversions(TypeConverter &converter);
+void populateIndexingPatterns(RewritePatternSet &patterns,
+                              const TypeConverter &converter);
+void refineStaticSliceShapes(ModuleOp module);
+void populateLayoutPatterns(RewritePatternSet &patterns,
+                            const TypeConverter &converter);
+void populateReductionPatterns(RewritePatternSet &patterns,
+                               const TypeConverter &converter);
 
 } // namespace mlir::hip::pytorch
 
