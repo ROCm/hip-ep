@@ -6,8 +6,8 @@
 #define HIP_EP_RUNTIME_H
 
 #include "hip/datatype_abi.h"
-#include "hip/qmoe_abi.h"
 #include "hip/elementwise_abi.h"
+#include "hip/qmoe_abi.h"
 #include "hipdnn_ep_errors.h"
 #include <stdbool.h>
 #include <stddef.h>
