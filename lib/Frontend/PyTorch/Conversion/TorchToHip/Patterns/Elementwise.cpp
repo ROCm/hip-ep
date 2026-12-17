@@ -3,6 +3,7 @@
  * Licensed under the MIT License.
  */
 
+#include "Conversion/TorchToHip/BroadcastShape.h"
 #include "Conversion/TorchToHip/CastCodes.h"
 #include "Conversion/TorchToHip/Patterns.h"
 
@@ -10,7 +11,6 @@
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
-#include "mlir/Dialect/Traits.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 
@@ -77,12 +77,12 @@ class BooleanBinaryLowering : public OpConversionPattern<TorchOp> {
     auto output =
         this->getTypeConverter()->template convertType<RankedTensorType>(
             op.getResult());
-    SmallVector<int64_t> shape;
+    FailureOr<SmallVector<int64_t>> broadcast = failure();
     if (!isStaticBooleanTensor(lhs) || !isStaticBooleanTensor(rhs) ||
         !isStaticBooleanTensor(output) || output.getRank() > 4 ||
-        !OpTrait::util::getBroadcastedShape(lhs.getShape(), rhs.getShape(),
-                                            shape) ||
-        shape != output.getShape())
+        failed(broadcast = hip::pytorch::inferBroadcast(
+                   op.getLoc(), lhs.getShape(), rhs.getShape())) ||
+        *broadcast != output.getShape())
       return op.emitOpError(
           "requires static Boolean broadcast shapes of rank up to four");
 
@@ -114,12 +114,12 @@ class BooleanXorLowering : public OpConversionPattern<TorchOp> {
     auto output =
         this->getTypeConverter()->template convertType<RankedTensorType>(
             op.getResult());
-    SmallVector<int64_t> shape;
+    FailureOr<SmallVector<int64_t>> broadcast = failure();
     if (!isStaticBooleanTensor(lhs) || !isStaticBooleanTensor(rhs) ||
         !isStaticBooleanTensor(output) || output.getRank() > 4 ||
-        !OpTrait::util::getBroadcastedShape(lhs.getShape(), rhs.getShape(),
-                                            shape) ||
-        shape != output.getShape())
+        failed(broadcast = hip::pytorch::inferBroadcast(
+                   op.getLoc(), lhs.getShape(), rhs.getShape())) ||
+        *broadcast != output.getShape())
       return op.emitOpError(
           "requires static Boolean broadcast shapes of rank up to four");
 
@@ -157,7 +157,7 @@ class IntegerExtremumLowering : public OpConversionPattern<TorchOp> {
     auto output =
         this->getTypeConverter()->template convertType<RankedTensorType>(
             op.getResult());
-    SmallVector<int64_t> shape;
+    FailureOr<SmallVector<int64_t>> broadcast = failure();
     if (failed(ctxOrFailure) || !lhsType || !rhsType || !output ||
         !lhsType.hasStaticShape() || !rhsType.hasStaticShape() ||
         !output.hasStaticShape() || output.getRank() > 4 ||
@@ -165,9 +165,9 @@ class IntegerExtremumLowering : public OpConversionPattern<TorchOp> {
         lhsType.getElementType() != output.getElementType() ||
         !(output.getElementType().isSignlessInteger(32) ||
           output.getElementType().isSignlessInteger(64)) ||
-        !OpTrait::util::getBroadcastedShape(lhsType.getShape(),
-                                            rhsType.getShape(), shape) ||
-        shape != output.getShape())
+        failed(broadcast = hip::pytorch::inferBroadcast(
+                   op.getLoc(), lhsType.getShape(), rhsType.getShape())) ||
+        *broadcast != output.getShape())
       return rewriter.notifyMatchFailure(
           op, "requires same-dtype static I32/I64 broadcast tensors of rank at "
               "most four");
@@ -285,7 +285,7 @@ class TensorComparisonLowering : public OpConversionPattern<TorchOp> {
     auto output =
         this->getTypeConverter()->template convertType<RankedTensorType>(
             op.getResult());
-    SmallVector<int64_t> shape;
+    FailureOr<SmallVector<int64_t>> broadcast = failure();
     if (failed(ctxOrFailure) || !lhsType || !rhsType ||
         !lhsType.hasStaticShape() || !rhsType.hasStaticShape() ||
         !isStaticBooleanTensor(output) || output.getRank() > 4 ||
@@ -294,9 +294,9 @@ class TensorComparisonLowering : public OpConversionPattern<TorchOp> {
           lhsType.getElementType().isF32() ||
           lhsType.getElementType().isSignlessInteger(32) ||
           lhsType.getElementType().isSignlessInteger(64)) ||
-        !OpTrait::util::getBroadcastedShape(lhsType.getShape(),
-                                            rhsType.getShape(), shape) ||
-        shape != output.getShape())
+        failed(broadcast = hip::pytorch::inferBroadcast(
+                   op.getLoc(), lhsType.getShape(), rhsType.getShape())) ||
+        *broadcast != output.getShape())
       return rewriter.notifyMatchFailure(
           op,
           "requires same-dtype static broadcast tensors of rank at most four");
