@@ -16,6 +16,7 @@
 #include <hip/hip_runtime.h>
 #include <hipblaslt/hipblaslt-ext.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <mutex>
@@ -221,6 +222,10 @@ struct MatmulNbitsState : OpStateT<MatmulNbitsState> {
     hipblasLtMatmulAlgo_t algo;
     size_t ws;
     bool has_algo; // false => fall back to default algo (nullptr)
+    // true => no candidate algo existed for this shape (heuristic and full
+    // enumeration both empty). Unlike has_algo == false, this excludes the
+    // case where the default kernel simply won the benchmark.
+    bool no_candidates;
   };
   std::mutex algo_mu;
   std::unordered_map<uint64_t, PrefillAlgo> prefill_algos;
@@ -400,6 +405,7 @@ int matmul_nbits_prefill_hipblaslt(MatmulNbitsState *mst, RuntimeState *state,
   uint64_t key = prefill_shape_key(M, N, K);
   MatmulNbitsState::PrefillAlgo chosen{};
   bool have_algo = false;
+  hipblasStatus_t mm_status = HIPBLAS_STATUS_SUCCESS;
   int result = 0;
 
   HIPBLAS_CHECK(hipblasLtMatrixLayoutCreate(&matA, HIP_R_16F, K, N, K));
@@ -472,6 +478,8 @@ int matmul_nbits_prefill_hipblaslt(MatmulNbitsState *mst, RuntimeState *state,
           }
         }
       }
+
+      chosen.no_candidates = cands.empty();
 
       // Time every candidate (warmup + 3 iters), plus the default kernel
       // (algo=nullptr), and keep the fastest.
@@ -552,9 +560,21 @@ int matmul_nbits_prefill_hipblaslt(MatmulNbitsState *mst, RuntimeState *state,
     ws_size = hipdnn_ep_state_get_workspace_size(state);
   }
 
-  HIPBLAS_CHECK(hipblasLtMatmul(
+  mm_status = hipblasLtMatmul(
       handle, desc, &alpha, Bfp16, matA, A, matB, &beta, Y, matD, Y, matD,
-      have_algo ? &chosen.algo : nullptr, ws, ws_size, stream));
+      have_algo ? &chosen.algo : nullptr, ws, ws_size, stream);
+  if (mm_status != HIPBLAS_STATUS_SUCCESS) {
+    fprintf(stderr,
+            "hipBLAS error: hipblasLtMatmul failed at %s:%d (status=%d)\n",
+            __FILE__, __LINE__, mm_status);
+    // Explain the failure only when the default algorithm was used because no
+    // candidate existed, not when it won the benchmark.
+    if (!have_algo && chosen.no_candidates)
+      hipep_report_default_algo_failure("matmul_nbits prefill", (long long)M,
+                                        (long long)N, (long long)K, mm_status);
+    result = -1;
+    goto cleanup;
+  }
 
 cleanup:
   if (matA)
@@ -576,6 +596,76 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
                      int64_t zp_elem_size, int64_t scale_elem_size);
 
 } // namespace
+
+int wrap_matmul_nbits_hc_pre_mix(
+    RuntimeState *state, int op_state_slot, const void *A, const void *B,
+    const void *scales, const void *streams, void *output, int64_t rows,
+    int64_t N, int64_t K, int64_t bits, int64_t block_size, int64_t elem_size,
+    int64_t scale_elem_size, int64_t branches, int64_t hidden,
+    float reduction_scale, void *a_quant, void *a_scale) {
+  OP_PROFILE(
+      "matmul_nbits_hc_pre_mix",
+      [&] {
+        char b[64];
+        snprintf(b, sizeof(b), "m=%lld,h=%lld,k=%lld", (long long)rows,
+                 (long long)hidden, (long long)K);
+        return std::string(b);
+      },
+      state);
+  if (!state || !A || !B || !scales || !streams || !output || rows < 0 ||
+      branches <= 0 || hidden <= 0 || N != branches * hidden) {
+    fprintf(stderr,
+            "error: wrap_matmul_nbits_hc_pre_mix: invalid arguments (rows=%lld "
+            "N=%lld branches=%lld hidden=%lld)\n",
+            (long long)rows, (long long)N, (long long)branches,
+            (long long)hidden);
+    return -1;
+  }
+  if (rows == 0)
+    return 0;
+
+  // The fused kernel's fixed 128x128 tile and B dequant pass only pay off once
+  // the pair's pre_mix pass is large: at K=320, hidden=2560 on gfx1151 the two
+  // tie at 1024 rows (0.53 ms), the pair is faster below, and the fused kernel
+  // wins from there (0.69 vs 0.88 ms at 1536, 5.2 vs 9.0 ms at 18397).
+  constexpr int64_t kFusedMinRows = 1024;
+  if (bits == 4 && elem_size == 2 && scale_elem_size == 2 && branches == 4 &&
+      rows >= kFusedMinRows && rows <= INT32_MAX && hidden <= INT32_MAX &&
+      K <= INT32_MAX && block_size <= INT32_MAX) {
+    const size_t dequantBytes =
+        static_cast<size_t>(N) * static_cast<size_t>(K) * sizeof(uint16_t);
+    if (hipdnn_ep_state_ensure_hc_gate_scratch(state, dequantBytes) != 0)
+      return -1;
+    int rc = hip_matmul_nbits_u4_hc_pre_mix(
+        hipdnn_ep_state_get_stream(state), static_cast<int>(rows),
+        static_cast<int>(hidden), static_cast<int>(K),
+        static_cast<int>(block_size), A, B, scales, streams, output,
+        reduction_scale, hipdnn_ep_state_get_hc_gate_scratch(state));
+    if (rc > 0)
+      fprintf(stderr,
+              "error: wrap_matmul_nbits_hc_pre_mix: launch failed: %s\n",
+              hipGetErrorString(static_cast<hipError_t>(rc)));
+    if (rc != -1)
+      return rc;
+  }
+
+  const size_t gate_bytes = static_cast<size_t>(rows) * static_cast<size_t>(N) *
+                            static_cast<size_t>(elem_size);
+  if (hipdnn_ep_state_ensure_hc_gate_scratch(state, gate_bytes) != 0)
+    return -1;
+  void *gate = hipdnn_ep_state_get_hc_gate_scratch(state);
+  int rc = wrap_matmul_nbits(state, op_state_slot, A, B, scales, nullptr,
+                             nullptr, nullptr, gate, rows, N, K,
+                             /*batch_count=*/1, bits, block_size, elem_size,
+                             /*zp_elem_size=*/2, scale_elem_size);
+  if (rc != 0)
+    return rc;
+  return wrap_hyper_connection_pre_mix(state, const_cast<void *>(streams), gate,
+                                       output, rows * N, branches, hidden,
+                                       /*feature_gate=*/1, /*gate_sigmoid=*/1,
+                                       elem_size, reduction_scale, a_quant,
+                                       a_scale);
+}
 
 int wrap_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
                       const void *B, const void *scales,
@@ -725,6 +815,16 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
 
   int result = 0;
 
+  // A single row with short K skips the activation quantization below; the
+  // kernel library declines shapes it does not serve.
+  if (M == 1 && batch_count == 1 && bits == 4 && elem_size == 2 &&
+      (!zero_points || (zp_elem_size == 1 && pre_zp_u8)) &&
+      hip_matmul_nbits_m1_smallk(stream, A, B, scales, pre_zp_u8, bias, output,
+                                 N, K, block_size) == 0) {
+    result = 0;
+    goto cleanup;
+  }
+
   // Opt-in W4A8 dp4a fast path for narrow GEMV. Eligibility:
   //   - HIPDNN_EP_MATMUL_DP4A=1
   //   - 1 <= M <= HIPDNN_EP_MATMUL_DP4A_MAX_M && batch_count==1
@@ -873,8 +973,8 @@ cleanup:
 // activation, either all symmetric or all with packed uint8 zero points. A
 // single decode row takes the grouped dp4a kernel, which quantizes the row
 // once and runs every segment in one launch. The 2..8 rows of a speculative
-// verify call do the same for a concat group (hip_matmul_nbits_dp4a_group_rows,
-// up to hipdnn_ep_matmul_group_max_m rows). Anything else runs each segment
+// verify call do the same (hip_matmul_nbits_dp4a_group_rows, up to
+// hipdnn_ep_matmul_group_max_m rows). Anything else runs each segment
 // through the ordinary MatMulNBits path, so prefill keeps the kernels it had
 // before the grouping.
 int wrap_matmul_nbits_group(
@@ -941,10 +1041,9 @@ int wrap_matmul_nbits_group(
       block_size >= 32 && (block_size & (block_size - 1)) == 0 &&
       (K % block_size == 0) && elem_size == 2 && scale_elem_size == 2;
   const bool grouped_kernel = dp4a_shape && M == 1;
-  // The rows of a verify call. The producer's int8 copy (a_quant) holds one
-  // row only, so the rows are quantized here.
+  // The rows of a verify call.
   const bool rows_kernel =
-      dp4a_shape && !silu && M >= 2 && M <= hipdnn_ep_matmul_group_max_m() &&
+      dp4a_shape && M >= 2 && M <= hipdnn_ep_matmul_group_max_m() &&
       M <= hipdnn_ep_matmul_dp4a_max_m() &&
       hip_matmul_nbits_dp4a_group_rows_supported(M, K, block_size);
   if ((grouped_kernel || rows_kernel) && has_zp) {
@@ -990,6 +1089,17 @@ int wrap_matmul_nbits_group(
       }
     }
   }
+  if (rows_kernel && zp_ready && a_quant && a_scale &&
+      hip_norm_quant_supported(M, K, block_size)) {
+    int rc = hip_matmul_nbits_dp4a_group_rows(
+        stream, A, M, static_cast<int>(nseg), Bs, Ss, has_zp ? zp_u8 : nullptr,
+        Os, Ns, K, block_size, static_cast<int>(epilogue), /*quantize_a=*/0,
+        const_cast<void *>(a_quant), const_cast<void *>(a_scale));
+    if (rc == 0)
+      return 0;
+    RUNTIME_DEBUG_LOG(
+        "[REAL] matmul_nbits_group dp4a rows rc=%d, quantizing here\n", rc);
+  }
   if (rows_kernel && zp_ready) {
     // Same scratch layout as run_matmul_nbits: a_qb at offset 0 (M*K bytes),
     // a_scale after a 64-byte-rounded gap.
@@ -1004,7 +1114,8 @@ int wrap_matmul_nbits_group(
       if (base) {
         int rc = hip_matmul_nbits_dp4a_group_rows(
             stream, A, M, static_cast<int>(nseg), Bs, Ss,
-            has_zp ? zp_u8 : nullptr, Os, Ns, K, block_size, base,
+            has_zp ? zp_u8 : nullptr, Os, Ns, K, block_size,
+            static_cast<int>(epilogue), /*quantize_a=*/1, base,
             base + scale_off);
         if (rc == 0)
           return 0;
@@ -1016,7 +1127,45 @@ int wrap_matmul_nbits_group(
   }
 
   if (!silu) {
+    // A group split from one projection's column slices can hold a member a
+    // few columns wide, e.g. the 4-column branch gate next to the mix weights
+    // of a hyper-connection. On its own it re-reads all of A for those columns,
+    // so a prefill runs it together with the member whose weight rows it
+    // continues, into scratch, and copies the two column ranges out.
+    constexpr int64_t kGroupMergeMinRows = 16;
+    constexpr int64_t kGroupMergeMaxNarrowN = 16;
+    const int64_t k_blocks = (K + block_size - 1) / block_size;
+    const int64_t b_row = k_blocks * block_size * bits / 8;
+    const int64_t s_row = k_blocks * scale_elem_size;
+    auto continues = [&](int64_t s) {
+      return static_cast<const char *>(Bs[s + 1]) ==
+                 static_cast<const char *>(Bs[s]) + Ns[s] * b_row &&
+             static_cast<const char *>(Ss[s + 1]) ==
+                 static_cast<const char *>(Ss[s]) + Ns[s] * s_row;
+    };
     for (int64_t s = 0; s < nseg; ++s) {
+      if (M >= kGroupMergeMinRows && batch_count == 1 && !has_zp &&
+          s + 1 < nseg && std::min(Ns[s], Ns[s + 1]) < kGroupMergeMaxNarrowN &&
+          continues(s)) {
+        const int64_t n = Ns[s] + Ns[s + 1];
+        void *both = nullptr;
+        if (hipdnn_ep_state_ensure_matmul_group_scratch(
+                state, static_cast<size_t>(M * n * elem_size)) == 0)
+          both = hipdnn_ep_state_get_matmul_group_scratch(state);
+        if (both &&
+            run_matmul_nbits(state, op_state_slot, A, Bs[s], Ss[s], nullptr,
+                             nullptr, nullptr, both, M, n, K, batch_count, bits,
+                             block_size, elem_size, /*zp_elem_size=*/1,
+                             scale_elem_size) == 0 &&
+            wrap_strided_copy(state, Os[s], both, elem_size, M, n, Ns[s],
+                              Ns[s]) == 0 &&
+            wrap_strided_copy(state, Os[s + 1],
+                              static_cast<char *>(both) + Ns[s] * elem_size,
+                              elem_size, M, n, Ns[s + 1], Ns[s + 1]) == 0) {
+          ++s;
+          continue;
+        }
+      }
       int rc = run_matmul_nbits(state, op_state_slot, A, Bs[s], Ss[s], Zs[s],
                                 nullptr, nullptr, Os[s], M, Ns[s], K,
                                 batch_count, bits, block_size, elem_size,

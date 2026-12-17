@@ -228,16 +228,14 @@ void *hipRuntimeSymbol(const char *name) {
 #define HIPDNN_LOADER_STRINGIFY_(x) #x
 #define HIPDNN_LOADER_STRINGIFY(x) HIPDNN_LOADER_STRINGIFY_(x)
 
-// Each entry resolves the symbol the *header* names. Several HIP functions are
-// #defined to a versioned export (hipGetDeviceProperties ->
-// hipGetDevicePropertiesR0600), and stringifying through the macro picks up
-// whichever spelling this HIP version actually exports.
+// The unversioned hipGetDeviceProperties export fills the R0000 layout, not
+// the hipDeviceProp_t declared by the header.
 // Return type and parameter list stay separate so the same entry can spell
 // both a member declarator -- `ret (*name) params` -- and a cast target --
 // `ret (*) params`. A single function-pointer type cannot do both.
 #define HIPDNN_HIP_RUNTIME_FUNCTIONS(X)                                        \
   X(hipGetDevice, hipError_t, (int *))                                         \
-  X(hipGetDeviceProperties, hipError_t, (hipDeviceProp_t *, int))              \
+  X(hipGetDevicePropertiesR0600, hipError_t, (hipDeviceProp_t *, int))         \
   X(hipGetLastError, hipError_t, ())                                           \
   X(hipGetErrorString, const char *, (hipError_t))                             \
   X(hipStreamCreate, hipError_t, (hipStream_t *))                              \
@@ -707,7 +705,7 @@ bool RocMlirAutotuner::Impl::checkDevice() {
   int device = 0;
   hipDeviceProp_t properties{};
   if (!reportError(fns.hipGetDevice(&device), "hipGetDevice") ||
-      !reportError(fns.hipGetDeviceProperties(&properties, device),
+      !reportError(fns.hipGetDevicePropertiesR0600(&properties, device),
                    "hipGetDeviceProperties"))
     return false;
   StringRef requestedArch = StringRef(arch).split(':').first;
@@ -1110,13 +1108,26 @@ bool RocMlirAutotuner::Impl::autotuneKernel(ModuleOp module,
     return false;
   }
 
-  const unsigned numConfigs = space->tuningRange.size();
-  std::vector<CompiledCandidate> candidates(numConfigs);
+  std::vector<CompiledCandidate> candidates(space->tuningRange.size());
   for (auto [index, tuningAttr] : llvm::enumerate(space->tuningRange)) {
     llvm::SmallString<1024> perfConfig;
     tuningAttr.getPerfConfigStr(perfConfig);
     candidates[index].perfConfig = perfConfig.str().str();
   }
+  // A one-row gemm, such as a fully connected layer at batch 1, only streams
+  // its weights. Without matrix instructions, the tuning spaces have no K tile
+  // long enough to reach the memory bandwidth, so also try a few GEMV tiles.
+  module.walk([&](rock::GemmOp gemm) {
+    auto size = gemm.getGemmSize();
+    if (size.m != 1 || size.k < 256)
+      return;
+    for (const char *perfConfig :
+         {"gemm:mPerBlock=1,nPerBlock=8,kPerBlock=256,numWaves=2,numStages=2",
+          "gemm:mPerBlock=1,nPerBlock=8,kPerBlock=128,numWaves=2,numStages=3",
+          "gemm:mPerBlock=1,nPerBlock=16,kPerBlock=128,numWaves=2,numStages=3"})
+      candidates.emplace_back().perfConfig = perfConfig;
+  });
+  const unsigned numConfigs = static_cast<unsigned>(candidates.size());
 
   // The fallback path (deferCacheHits == false) compiles this kernel on its
   // own. The normal path queues every candidate and returns; one pool compiles

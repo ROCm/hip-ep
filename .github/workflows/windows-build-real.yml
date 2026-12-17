@@ -34,15 +34,19 @@ jobs:
     # (gsl/util C2220 warning-as-error). Pin to the VS 2022 image per
     # actions/runner-images#14017.
     runs-on: windows-2022
+    # Only pull-request runs share a group per ref (a newer commit replaces
+    # the older one). Push and merge-queue runs get a group per run: a group
+    # holds one running and one pending job, so several main pushes sharing
+    # refs/heads/main would cancel each other's pending jobs.
     concurrency:
-      group: build-windows-${{ github.ref }}
+      group: ${{ github.event_name == 'pull_request' && format('build-windows-{0}', github.ref) || format('build-windows-run-{0}', github.run_id) }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
     env:
       # ilammy/msvc-dev-cmd and mozilla-actions/sccache-action have no
       # Node.js 24 releases yet; allow Node.js 20 until they are updated.
       ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: "true"
-      HIP_ARCHITECTURES: "gfx11-generic;gfx11-7-generic"
+      HIP_ARCHITECTURES: "gfx11-generic;gfx11-7-generic;gfx12-generic"
       SCCACHE_CACHE_SIZE: "200M"
       VLM_BENCHMARK_REF: f02a82c8312224ef3e2f673c4c6569d487d47e64
 
@@ -120,13 +124,17 @@ jobs:
         shell: bash
         run: |
           echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> $GITHUB_ENV
-          echo "SCCACHE_KEY_DATE=$(date -u +'%Y%m%d')" >> $GITHUB_ENV
+          # A cache key can be saved only once, so the key decides how often the
+          # cache is refreshed. Use a 6-hour UTC slot (4 per day) instead of a
+          # whole day: after a change that invalidates many objects, builds
+          # stop missing them once the next slot's cache is saved.
+          echo "SCCACHE_KEY_SLOT=$(date -u +'%Y%m%d')-$(( 10#$(date -u +'%H') / 6 ))" >> $GITHUB_ENV
 
       - name: Restore sccache directory
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-real-v2-${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-windows-real-v2-${{ env.SCCACHE_KEY_SLOT }}
           restore-keys: |
             sccache-windows-real-v2-
 
@@ -253,8 +261,9 @@ jobs:
           done
 
           # ---------------------------------------------------------------
-          # OGA artifacts: model_benchmark.exe + onnxruntime-genai.dll, plus
-          # model_mm.exe + benchmark_multimodal.py for the VL model tests.
+          # OGA artifacts: model_benchmark.exe, engine_benchmark.exe and
+          # onnxruntime-genai.dll, plus model_mm.exe + benchmark_multimodal.py
+          # for the VL model tests.
           # ---------------------------------------------------------------
           cp "${{ runner.workspace }}/oga-artifacts/model_benchmark.exe" staging/bin/
           cp "${{ runner.workspace }}/oga-artifacts/onnxruntime-genai.dll" staging/bin/
@@ -262,6 +271,7 @@ jobs:
           cp "${{ runner.workspace }}/oga-artifacts/benchmark_multimodal.py" staging/bin/
           curl -fsSL --retry 3 -o staging/bin/vlm_benchmark.py \
             "https://raw.githubusercontent.com/amd/RyzenAI-SW/$VLM_BENCHMARK_REF/LLM-examples/VLM/vlm_benchmark.py"
+          cp "${{ runner.workspace }}/oga-artifacts/engine_benchmark.exe" staging/bin/
 
           # ---------------------------------------------------------------
           # Python wheels (ORT + OGA cp314) bundled into the artifact under
@@ -297,6 +307,11 @@ jobs:
           else
             echo "Native artifacts disabled; GPU native smoke tests will skip"
           fi
+
+          # Size of every staged file, checked after download by
+          # .github/actions/download-gpu-test-package to catch a partial
+          # extraction. Keep this the last write into staging/.
+          python -c 'import os; r="staging"; m="package-manifest.tsv"; rows=sorted((os.path.relpath(os.path.join(d,f),r).replace(os.sep,"/"), os.path.getsize(os.path.join(d,f))) for d,_,fs in os.walk(r) for f in fs if not (d==r and f==m)); open(os.path.join(r,m),"w",encoding="utf-8",newline="\n").writelines(f"{s}\t{p}\n" for p,s in rows); print(f"{m}: {len(rows)} files")'
 
           echo "=== Staged package contents ==="
           find staging/ -type f | sort
@@ -423,4 +438,4 @@ jobs:
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-real-v2-${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-windows-real-v2-${{ env.SCCACHE_KEY_SLOT }}

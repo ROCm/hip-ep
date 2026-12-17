@@ -4,7 +4,8 @@
  */
 
 // The gate and up K-quant projections of one Q8_1 activation feeding
-// hip.swiglu, as hip.kquant_swiglu_q8_1.
+// hip.swiglu, as hip.kquant_swiglu_q8_1, and the experts' gate and up
+// projections of one routed activation, as hip.kquant_mul_mat_id_swiglu_q8_1.
 
 #include "GgmlToHipUtils.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
@@ -21,15 +22,16 @@ static bool hasSupportedPackedWeight(Value value, int64_t n, int64_t k,
       !type.getElementType().isUnsignedInteger(8))
     return false;
   std::optional<kquant::Format> packedFormat = kquant::parseFormat(format);
-  if (packedFormat != kquant::Format::Q4K &&
-      packedFormat != kquant::Format::Q6K)
-    return false;
-  int64_t expectedBytes = 0;
-  return k > 0 && k % kquant::kBlockElements == 0 &&
-         !llvm::MulOverflow(n, k / kquant::kBlockElements, expectedBytes) &&
-         !llvm::MulOverflow(expectedBytes, kquant::getBlockBytes(*packedFormat),
-                            expectedBytes) &&
-         type.getNumElements() == expectedBytes;
+  std::optional<int64_t> bytes =
+      packedFormat ? kquant::getPackedBytes(*packedFormat, n, k) : std::nullopt;
+  return bytes && type.getNumElements() == *bytes;
+}
+
+/// Whether the projections' formats have a fused kernel.
+static bool isSupportedFormatPair(StringRef gateFormat, StringRef upFormat) {
+  std::optional<kquant::Format> gate = kquant::parseFormat(gateFormat);
+  std::optional<kquant::Format> up = kquant::parseFormat(upFormat);
+  return gate && up && kquant::isSwiGluFormatPair(*gate, *up);
 }
 
 static LogicalResult
@@ -124,7 +126,7 @@ struct FuseKQuantSwiGlu final : OpRewritePattern<SwigluOp> {
     const int64_t k = gate.getK();
     const int64_t n = gate.getN();
     int64_t q8RowBytes = 0;
-    if (k <= 0 || k % kquant::kBlockElements != 0 || n <= 0 ||
+    if (k <= 0 || k % kquant::kQ8_1BlockElements != 0 || n <= 0 ||
         llvm::MulOverflow(k / kquant::kQ8_1BlockElements,
                           kquant::kQ8_1BlockBytes, q8RowBytes) ||
         q8Type.getDimSize(3) != q8RowBytes || gateType.getDimSize(3) != n) {
@@ -137,7 +139,8 @@ struct FuseKQuantSwiGlu final : OpRewritePattern<SwigluOp> {
             swiglu, "requires matching prepared-Q8 and output prefixes");
       }
     }
-    if (!hasSupportedPackedWeight(gate.getPackedWeights(), n, k,
+    if (!isSupportedFormatPair(gate.getFormat(), up.getFormat()) ||
+        !hasSupportedPackedWeight(gate.getPackedWeights(), n, k,
                                   gate.getFormat()) ||
         !hasSupportedPackedWeight(up.getPackedWeights(), n, k,
                                   up.getFormat())) {
@@ -180,10 +183,111 @@ struct FuseKQuantSwiGlu final : OpRewritePattern<SwigluOp> {
   }
 };
 
+static void retargetRoutedShapeUses(PatternRewriter &rewriter,
+                                    ArrayRef<tensor::DimOp> shapeUses,
+                                    Value quantizedActivation, Value expertIds,
+                                    int64_t n) {
+  for (tensor::DimOp dim : shapeUses) {
+    const int64_t dimension = *getConstantIntValue(dim.getIndex());
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPoint(dim);
+    Value replacement;
+    if (dimension < 2) {
+      replacement = tensor::DimOp::create(rewriter, dim.getLoc(),
+                                          quantizedActivation, dimension);
+    } else if (dimension == 2) {
+      replacement = tensor::DimOp::create(rewriter, dim.getLoc(), expertIds, 3);
+    } else {
+      replacement = arith::ConstantIndexOp::create(rewriter, dim.getLoc(), n);
+    }
+    rewriter.replaceOp(dim, replacement);
+  }
+}
+
+/// The experts' gate and up projections of one routed Q8_1 activation, by
+/// the same expert ids, feeding a plain hip.swiglu.
+struct FuseKQuantMulMatIdSwiGlu final : OpRewritePattern<SwigluOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(SwigluOp swiglu,
+                                PatternRewriter &rewriter) const override {
+    if (swiglu.getResultTensors().size() != 1 || swiglu.isClamped() ||
+        swiglu.getPromoteActivation())
+      return rewriter.notifyMatchFailure(swiglu,
+                                         "requires one plain SwiGLU result");
+    auto gate = swiglu.getGate().getDefiningOp<KQuantMulMatIdQ8_1Op>();
+    auto up = swiglu.getUp().getDefiningOp<KQuantMulMatIdQ8_1Op>();
+    if (!gate || !up || gate == up || gate.getResultTensors().size() != 1 ||
+        up.getResultTensors().size() != 1)
+      return rewriter.notifyMatchFailure(
+          swiglu, "requires two distinct expert-indexed packed projections");
+    if (gate.getCtx() != swiglu.getCtx() || up.getCtx() != swiglu.getCtx() ||
+        gate.getQuantizedActivation() != up.getQuantizedActivation() ||
+        gate.getExpertIds() != up.getExpertIds() || gate.getK() != up.getK() ||
+        gate.getN() != up.getN() ||
+        gate.getExpertCount() != up.getExpertCount())
+      return rewriter.notifyMatchFailure(
+          swiglu, "requires a shared activation, expert ids and dimensions");
+
+    Value gateResult = gate.getResultTensors().front();
+    Value upResult = up.getResultTensors().front();
+    auto gateType = cast<RankedTensorType>(gateResult.getType());
+    auto outputType =
+        cast<RankedTensorType>(swiglu.getResultTensors().front().getType());
+    const int64_t k = gate.getK();
+    const int64_t n = gate.getN();
+    int64_t rows = 0;
+    if (upResult.getType() != gateType || outputType != gateType ||
+        llvm::MulOverflow(static_cast<int64_t>(gate.getExpertCount()), n,
+                          rows) ||
+        !isSupportedFormatPair(gate.getFormat(), up.getFormat()) ||
+        !hasSupportedPackedWeight(gate.getPackedWeights(), rows, k,
+                                  gate.getFormat()) ||
+        !hasSupportedPackedWeight(up.getPackedWeights(), rows, k,
+                                  up.getFormat()) ||
+        gate.getOutput().getType() != gateType ||
+        up.getOutput().getType() != gateType ||
+        swiglu.getOutput().getType() != outputType ||
+        swiglu.getOutput() == gateResult || swiglu.getOutput() == upResult)
+      return rewriter.notifyMatchFailure(
+          swiglu, "requires supported routed packed-weight geometry");
+
+    SmallVector<tensor::DimOp> gateShapeUses;
+    SmallVector<tensor::DimOp> upShapeUses;
+    if (failed(collectShapeOnlyUses(gateResult, swiglu, gateShapeUses,
+                                    /*swigluInputNumber=*/1, rewriter)) ||
+        failed(collectShapeOnlyUses(upResult, swiglu, upShapeUses,
+                                    /*swigluInputNumber=*/2, rewriter)))
+      return failure();
+
+    auto fused = KQuantMulMatIdSwigluQ8_1Op::create(
+        rewriter, swiglu.getLoc(), swiglu.getCtx(),
+        gate.getQuantizedActivation(), gate.getPackedWeights(),
+        up.getPackedWeights(), gate.getExpertIds(), swiglu.getOutput(),
+        gate.getKAttr(), gate.getNAttr(), gate.getExpertCountAttr(),
+        gate.getFormatAttr(), up.getFormatAttr());
+    for (NamedAttribute attribute : swiglu->getAttrs()) {
+      if (attribute.getName().getValue().starts_with("ggml."))
+        fused->setAttr(attribute.getName(), attribute.getValue());
+    }
+    retargetRoutedShapeUses(rewriter, gateShapeUses,
+                            gate.getQuantizedActivation(), gate.getExpertIds(),
+                            n);
+    retargetRoutedShapeUses(rewriter, upShapeUses,
+                            gate.getQuantizedActivation(), gate.getExpertIds(),
+                            n);
+    rewriter.replaceOp(swiglu, fused.getResultTensors());
+    rewriter.eraseOp(gate);
+    rewriter.eraseOp(up);
+    return success();
+  }
+};
+
 } // namespace
 
 void populateHipKQuantSwiGluFusionPatterns(RewritePatternSet &patterns) {
-  patterns.add<FuseKQuantSwiGlu>(patterns.getContext());
+  patterns.add<FuseKQuantSwiGlu, FuseKQuantMulMatIdSwiGlu>(
+      patterns.getContext());
 }
 
 } // namespace hip

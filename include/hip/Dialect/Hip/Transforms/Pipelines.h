@@ -61,6 +61,11 @@ struct OnnxToHipPipelineOptions
       llvm::cl::desc("Skip writing constant data to constants.bin (metadata "
                      "only). Used for ORT EP live-compile path."),
       llvm::cl::init(false)};
+  Option<bool> qmoeExpertOffload{
+      *this, "qmoe-expert-offload",
+      llvm::cl::desc("With skip-constant-data, serve eligible hip.qmoe expert "
+                     "tables from disk through the runtime expert cache"),
+      llvm::cl::init(true)};
 };
 
 /// Pipeline options for the HIP-to-LLVM lowering pipeline.
@@ -150,17 +155,21 @@ struct HipdnnPipelineOptions
 void buildHipdnnPipeline(OpPassManager &pm,
                          const HipdnnPipelineOptions &options);
 
-/// Add the rocMLIR kernel fusion to a module pass manager: the quantize
+/// Add the rocMLIR kernel fusion to a module pass manager: the merge of sibling
+/// matmuls, gemms and convolutions that read one activation, the quantize
 /// preparation, the grouping of the pointwise ops of main_graph into
 /// hip.rocmlir_elementwise modules, the outline of each anchor with its
 /// modules into a rock.kernel function, then the merge of duplicate kernels.
 /// A non-empty reportPath
 /// appends the --hip-rocmlir-fusion-report records to that file. Every caller
 /// builds the fusion through this function so that the pass order and the
-/// options stay the same across tools.
+/// options stay the same across tools. With `winograd`, hip-winograd-conv runs
+/// first and takes the convs that the shape rule gates in before the anchor
+/// fusion.
 void addRocMlirFusionPasses(OpPassManager &pm,
                             const FuseRocMlirAnchorPassOptions &fuseOptions,
-                            llvm::StringRef reportPath = "");
+                            llvm::StringRef reportPath = "",
+                            bool winograd = false);
 
 struct RocMlirFusionPipelineOptions
     : PassPipelineOptions<RocMlirFusionPipelineOptions> {

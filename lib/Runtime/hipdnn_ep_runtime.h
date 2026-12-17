@@ -6,6 +6,7 @@
 #define HIP_EP_RUNTIME_H
 
 #include "hip/datatype_abi.h"
+#include "hip/qmoe_abi.h"
 #include "hipdnn_ep_errors.h"
 #include <stdbool.h>
 #include <stddef.h>
@@ -86,6 +87,8 @@ static inline int64_t hipdnn_ep_datatype_size(int64_t data_type) {
     return 2;
   case HIPDNN_EP_DATATYPE_FLOAT8E4M3FN:
     return 1;
+  case HIPDNN_EP_DATATYPE_BOOL:
+    return 1;
   default:
     return -1;
   }
@@ -115,6 +118,8 @@ static inline const char *hipdnn_ep_datatype_name(int64_t data_type) {
     return "ui16";
   case HIPDNN_EP_DATATYPE_FLOAT8E4M3FN:
     return "f8E4M3FN";
+  case HIPDNN_EP_DATATYPE_BOOL:
+    return "bool";
   default:
     return "unknown";
   }
@@ -380,12 +385,13 @@ void *hipdnn_ep_state_get_qmoe_amd_host_scratch(RuntimeState *state);
 int hipdnn_ep_state_ensure_qmoe_amd_host_scratch(RuntimeState *state,
                                                  size_t needed_size);
 
-// Per-session convolution workspace pool. No wrapper allocates from it today
-// -- MIOpen's Find API owns its own per-problem workspace, and forward Conv
-// runs on hip_conv, which needs none. Lazily grown via
+// Per-session convolution workspace pool. wrap_conv takes the partial-sum
+// workspace for split-K plans of hip_conv from it, through an allocation
+// callback, only for the shapes that use one. Lazily grown via
 // hipdnn_ep_state_ensure_conv_scratch (same policy as qmoe_scratch above:
-// never shrinks, freed in hipdnn_ep_state_cleanup). See
-// runtime_state_internal.h.
+// never shrinks, freed in hipdnn_ep_state_cleanup). Single buffer reused across
+// all convolutions in the session -- safe because the stream is serialised.
+// See runtime_state_internal.h.
 void *hipdnn_ep_state_get_conv_scratch(RuntimeState *state);
 int hipdnn_ep_state_ensure_conv_scratch(RuntimeState *state,
                                         size_t needed_size);
@@ -436,8 +442,16 @@ int hipdnn_ep_state_ensure_la_scratch(RuntimeState *state, size_t needed_size);
 // shrunk, freed in hipdnn_ep_state_cleanup, shared by all attention layers
 // because the stream is serialised.
 void *hipdnn_ep_state_get_paged_attention_scratch(RuntimeState *state);
+void *hipdnn_ep_state_get_paged_attention_info_host(RuntimeState *state);
+void *hipdnn_ep_state_get_paged_attention_info_device(RuntimeState *state);
 int hipdnn_ep_state_ensure_paged_attention_scratch(RuntimeState *state,
                                                    size_t needed_size);
+
+// Per-session gate buffer for wrap_matmul_nbits_hc_pre_mix's unfused path
+// (same never-shrink policy as la_scratch, freed in hipdnn_ep_state_cleanup).
+void *hipdnn_ep_state_get_hc_gate_scratch(RuntimeState *state);
+int hipdnn_ep_state_ensure_hc_gate_scratch(RuntimeState *state,
+                                           size_t needed_size);
 
 // Per-op state slots (see docs/design/op-state-slots-design.md). The generated
 // @hipdnn_ep_op_states_init_fn (built by --generate-op-state-init) calls
@@ -517,6 +531,9 @@ void hipdnn_ep_runtime_flush_op_profile(RuntimeState *state);
 // is safe to call unconditionally.
 void hipdnn_ep_runtime_add_cpu_profile(RuntimeState *state, const char *name,
                                        double cpu_start_us, double cpu_ms);
+
+// No-op unless HIPDNN_EP_DEBUG=1; does not allocate.
+void hipdnn_ep_log_device_memory(RuntimeState *state);
 
 // Initialize memory pool in runtime state
 // Called by generated inference_init after creating RuntimeState
@@ -913,6 +930,30 @@ int wrap_rocmlir(RuntimeState *state, const char *kernel_binary,
                  char *func_name, int64_t block_size, int64_t grid_size,
                  void *kernargs, size_t size);
 
+// Winograd F(2x2, 3x3) conv dispatch (hip.winograd_conv). The conv kernels
+// are compiled ahead of time into custom_kernels_<arch> with the shape as
+// arguments; the compiler picks the instance (configuration). This entry
+// builds the filter store from `weights` once per op state, then launches
+// that instance (hip_winograd_f23_conv_f16). `input` must point into a
+// runtime memory pool: the kernel reads up to 16 bytes before and after it.
+//   N, C, H, W, K : input [N, C, H, W], output [N, K, H, W]
+//   waves, fold_at_end, full_transform: the configuration; full_transform
+//                   1 = the kernel reads the raw filter g, 0 = T = G g
+//   act, alpha    : act != 0 applies max(s, s * alpha) after the bias
+//                   (alpha 0 = ReLU)
+//   residual      : null, or [N, K, H, W] like the output, read only:
+//                   output = post_act(act(conv + bias) * post_scale +
+//                   residual), post_act max(t, t * post_alpha) when
+//                   post_act != 0 (ignored without a residual)
+//   shape_class   : 1 = allow the instance built for the shape's class
+int wrap_winograd_conv(RuntimeState *state, int32_t op_state_slot,
+                       const void *input, const void *weights, const void *bias,
+                       const void *residual, void *output, int64_t N, int64_t C,
+                       int64_t H, int64_t W, int64_t K, int64_t waves,
+                       int64_t fold_at_end, int64_t full_transform, int64_t act,
+                       double alpha, double post_scale, int64_t post_act,
+                       double post_alpha, int64_t shape_class);
+
 // Fills `count` elements of `element_bytes` (1, 2 or 4) at `buffer` with the
 // low bits of `pattern`, on the state's stream. The generated IR calls it
 // before wrap_rocmlir for each kernel argument that rocMLIR marks
@@ -1004,6 +1045,37 @@ int wrap_group_query_attention_v5(
     int64_t past_key_width, int64_t past_value_width, int64_t present_key_width,
     int64_t present_value_width, int32_t fp16_tensors);
 
+// hip.mla_attention: causal attention over a latent (MLA) cache
+// [B, 1, cache_seq, kv_lora_rank + qk_rope_dim]. k_b/v_b are fp16
+// [kv_lora_rank, num_heads * dim] when block_size == 0, else int4 MatMulNBits
+// [num_heads * dim, kv_lora_rank / block_size, block_size / 2] with fp16
+// scales. kv_seqlen (nullable, int64 [B]) is the number of valid rows of a
+// cache buffer; without it all cache_seq rows are valid. shape_mismatch is
+// nonzero when a runtime dim of cache, output or kv_seqlen disagrees with
+// the query or the geometry; the call then fails.
+int wrap_mla_attention(RuntimeState *state, int op_state_slot, void *query,
+                       void *cache, void *k_b, void *v_b, void *k_b_scales,
+                       void *v_b_scales, void *kv_seqlen, void *output,
+                       int64_t num_heads, int64_t kv_lora_rank,
+                       int64_t qk_nope_dim, int64_t qk_rope_dim, int64_t v_dim,
+                       float scale, int64_t block_size, int64_t batch,
+                       int64_t seq_len_q, int64_t cache_seq,
+                       int64_t shape_mismatch);
+
+// hip.gqa_cached: causal fp16 attention of query [B, seq_len_q,
+// num_heads * key_dim] over BNSH key [B, kv_num_heads, kv_rows, key_dim] and
+// value [B, kv_num_heads, kv_rows, value_dim] into output [B, seq_len_q,
+// num_heads * value_dim]. kv_seqlen (nullable, int64 [B]) is the number of
+// valid rows; without it all kv_rows rows are valid. The op-state slot holds
+// a GqaState, the descriptor cache of the decomposed path. shape_mismatch is
+// nonzero when a runtime dim of key, value, output or kv_seqlen disagrees
+// with the geometry above; the call then fails.
+int wrap_gqa_cached(RuntimeState *state, int op_state_slot, void *query,
+                    void *key, void *value, void *kv_seqlen, void *output,
+                    int64_t num_heads, int64_t kv_num_heads, float scale,
+                    int64_t batch, int64_t seq_len_q, int64_t kv_rows,
+                    int64_t key_dim, int64_t value_dim, int64_t shape_mismatch);
+
 int wrap_group_query_attention_ring_f16(
     RuntimeState *state, int op_state_slot,
     // Inputs 1-7 (core GQA)
@@ -1049,6 +1121,9 @@ int wrap_group_query_attention_ring_f16(
 //   seq_len_kv      = key.shape[1] when key is provided else 0
 //                     (self-attention: == seq_len_q at runtime)
 //   v_hidden        = value.shape[2] when value is provided else 0
+//   row_ids_len / col_ids_len = lengths of the optional i64 id mask (query q
+//                     keeps key k only when row_ids[q] == col_ids[k]; a length
+//                     of 1 broadcasts); 0 with null ids when there is no mask
 int wrap_multi_head_attention(
     RuntimeState *state,
     int op_state_slot, // per-instance op-state slot (GEMM descriptor cache)
@@ -1056,16 +1131,19 @@ int wrap_multi_head_attention(
     void *query, void *key, void *value, void *bias, void *key_padding_mask,
     void *attention_bias, void *past_key, void *past_value,
     void *past_sequence_length, void *cache_indirection,
+    // Optional id mask (both nullptr or both set)
+    void *row_ids, void *col_ids,
     // Outputs 1-4 (last 3 may be nullptr)
     void *output, void *present_key, void *present_value, void *qk,
     // Attributes (4)
     int64_t num_heads, float mask_filter_value, float scale,
     int64_t unidirectional,
-    // Shape info (8: batch, seq_q, seq_kv, query_hidden, v_hidden, head_size,
-    //              query_rank, element_size_bytes)
+    // Shape info (10: batch, seq_q, seq_kv, query_hidden, v_hidden, head_size,
+    //              query_rank, element_size_bytes, row_ids_len, col_ids_len)
     int64_t batch_size, int64_t seq_len_q, int64_t seq_len_kv,
     int64_t query_hidden, int64_t v_hidden, int64_t head_size,
-    int64_t query_rank, int64_t element_size_bytes);
+    int64_t query_rank, int64_t element_size_bytes, int64_t row_ids_len,
+    int64_t col_ids_len);
 
 // PagedAttention (com.microsoft), fp16 only. The caches are updated in
 // key_cache_out / value_cache_out. An output that is the input buffer is
@@ -1713,12 +1791,16 @@ int wrap_batch_normalization(RuntimeState *state, void *input, void *scale,
                              void *output, int64_t n, int64_t c,
                              int64_t spatial, int64_t data_type, float epsilon);
 
-// com.microsoft GroupNorm. channels_last 0 is NCHW, 1 is NHWC.
-// activation 0 is none, 1 is SiLU after the affine transform.
+// GroupNorm (also InstanceNorm with groups == c) with a fused epilogue:
+//   y = act(scale * (x - mean) * inv_std + bias + residual)
+// channels_last 0 is NCHW, 1 is NHWC. residual has the layout of output and
+// may be null. activation 0 is none, 1 SiLU, 2 ReLU, 3 LeakyReLU with slope
+// alpha.
 int wrap_group_norm(RuntimeState *state, void *input, void *scale, void *bias,
-                    void *output, int64_t n, int64_t c, int64_t spatial,
-                    int64_t groups, int64_t channels_last, int64_t activation,
-                    int64_t data_type, float epsilon);
+                    void *residual, void *output, int64_t n, int64_t c,
+                    int64_t spatial, int64_t groups, int64_t channels_last,
+                    int64_t activation, int64_t data_type, float alpha,
+                    float epsilon);
 
 // com.microsoft GatedRMSNorm:
 //   y = x * rsqrt(mean(x^2) + epsilon) * scale * act(gate)
@@ -1746,6 +1828,21 @@ int wrap_hyper_connection_pre_mix(
     int64_t stream_num_elements, int64_t branches, int64_t hidden,
     int64_t feature_gate, int64_t gate_sigmoid, int64_t element_size_bytes,
     float reduction_scale, void *a_quant, void *a_scale);
+// hip.hyper_connection_up_pre_mix (fp16): wrap_swish into silu_out,
+// wrap_matmul_nbits into gate, then wrap_hyper_connection_pre_mix with a
+// feature gate. Up to 4 rows with symmetric int4 weights run as one kernel
+// and leave silu_out and gate unwritten. Otherwise, without zero points or
+// bias and with a sigmoid gate, the matmul and pre-mix after the Swish are
+// wrap_matmul_nbits_hc_pre_mix. data_type is wrap_swish's.
+int wrap_hyper_connection_up_pre_mix(
+    RuntimeState *state, int op_state_slot, void *x, void *weights,
+    void *scales, void *zero_points, void *bias, void *streams, void *silu_out,
+    void *gate, void *output, void *a_quant, void *a_scale, int64_t M,
+    int64_t batch_count, int64_t K, int64_t N, int64_t bits, int64_t block_size,
+    int64_t zp_elem_size, int64_t scale_elem_size, int64_t data_type,
+    double silu_alpha, double silu_scale, int64_t stream_num_elements,
+    int64_t branches, int64_t hidden, int64_t gate_sigmoid,
+    float reduction_scale);
 
 // com.microsoft HyperConnectionPostMix. stream_mix may be null (identity).
 int wrap_hyper_connection_post_mix(RuntimeState *state, void *streams,
@@ -1814,6 +1911,21 @@ int wrap_matmul_nbits(
     int64_t elem_size,       // element size in bytes
     int64_t zp_elem_size,    // zero_points element size: 1=uint8 packed, 2=fp16
     int64_t scale_elem_size); // scales element size in bytes: 2=fp16, 4=fp32
+
+// MatMulNBits (no zero points / g_idx / bias) whose [rows, branches * hidden]
+// output is the sigmoid feature gate of a HyperConnectionPreMix, fused:
+//   output[r, h] = reduction_scale *
+//                  sum_c streams[r, c, h] * sigmoid((A @ dequant(B)^T)[r,
+//                  c*H+h])
+// A: [rows, K], streams: [rows, branches * hidden], output: [rows, hidden].
+// Prefill-sized int4 fp16 calls run one WMMA kernel; everything else runs
+// wrap_matmul_nbits into a session scratch, then the pre_mix kernel.
+int wrap_matmul_nbits_hc_pre_mix(
+    RuntimeState *state, int op_state_slot, const void *A, const void *B,
+    const void *scales, const void *streams, void *output, int64_t rows,
+    int64_t N, int64_t K, int64_t bits, int64_t block_size, int64_t elem_size,
+    int64_t scale_elem_size, int64_t branches, int64_t hidden,
+    float reduction_scale, void *a_quant, void *a_scale);
 
 // Bitsandbytes FP4/NF4 weight dequant. Writes row-major [N, K] f32.
 // quant_type 0 is FP4 and 1 is NF4. Even indices read the high nibble.
@@ -1960,17 +2072,25 @@ int wrap_dequantize_linear(
 
 // QMoE operation wrapper (quantized Mixture-of-Experts)
 // Routes tokens to top-k experts, performs quantized MLP per expert,
-// applies activation (SwiGLU, or relu2 with swiglu_fusion=0), and combines
-// results.
+// applies activation (SwiGLU/GeGLU, or relu2 with swiglu_fusion=0), and
+// combines results.
 // Optional pointer args: pass nullptr if the corresponding input is absent.
-#define HIPDNN_EP_QMOE_ACTIVATION_RELU2 5
 // routing_type: SOFTMAX routes by softmax(router_probs) (or router_weights);
 // SIGMOID_BIAS reads fp32 logits in router_probs, selects the top-k of
 // sigmoid + correction_bias, and weights by the selected sigmoid scores,
 // divided by their sum plus routing_norm_eps when normalize_routing_weights,
 // times routed_scaling_factor.
-#define HIPDNN_EP_QMOE_ROUTING_SOFTMAX 0
-#define HIPDNN_EP_QMOE_ROUTING_SIGMOID_BIAS 1
+
+// Expert offload for one wrap_qmoe call: the fc1/fc2 weights, scales, and bias
+// are disk-resident constant indices (-1 for an absent bias), and `node` is
+// this call's position among the num_nodes offloaded QMoE calls. When all of
+// their experts fit in device memory, each node uploads its tables once;
+// otherwise experts are served from a bounded slot cache.
+typedef struct {
+  int64_t constants[6]; // fc1 weights, scales, bias, fc2 weights, scales, bias
+  int64_t node;
+  int64_t num_nodes;
+} hipdnn_qmoe_offload_t;
 
 int wrap_qmoe(
     RuntimeState *state,
@@ -1993,13 +2113,14 @@ int wrap_qmoe(
     int64_t num_tokens, int64_t hidden_size, int64_t inter_size,
     int64_t num_experts, int64_t k, int64_t expert_weight_bits,
     int64_t block_size, int64_t swiglu_fusion,
-    int64_t activation_type, // 0=relu,1=gelu,2=silu,3=swiglu,4=identity,
-                             // 5=relu2
+    int64_t activation_type, // HIPDNN_EP_QMOE_ACTIVATION_*
     float activation_alpha, float activation_beta, float swiglu_limit,
     int64_t normalize_routing_weights, int64_t elem_size,
     const void *correction_bias, // (nullable) [num_experts] fp32
     int64_t routing_type,        // HIPDNN_EP_QMOE_ROUTING_*
-    float routed_scaling_factor, float routing_norm_eps);
+    float routed_scaling_factor, float routing_norm_eps,
+    // (nullable) when set, the six fc1/fc2 expert pointers are ignored
+    const hipdnn_qmoe_offload_t *offload);
 
 // com.amd QMoE operation wrapper (LatentMoE).
 //
@@ -2017,8 +2138,6 @@ int wrap_qmoe(
 // Weight packing matches MatMulNBits convention: uint8 packed int4,
 // dequantized = (quantized - 8) * scale, always symmetric (no zero_points
 // input for this op).
-#define HIPDNN_EP_QMOE_AMD_ACTIVATION_RELU2 0
-#define HIPDNN_EP_QMOE_AMD_ROUTING_SIGMOID 0
 
 int wrap_qmoe_amd(
     RuntimeState *state,
@@ -2147,16 +2266,16 @@ int wrap_linear_attention(
 // scale == 0 means 1 / sqrt(head_size_qk). qkv, decay, beta and output are
 // packed over total_tokens. With cumulative_sequence_length, request b owns
 // tokens [cu[b], cu[b+1]) and its own state slice; without it every request has
-// total_tokens / batch tokens.
-int wrap_gated_delta_net(RuntimeState *state, const void *qkv,
-                         const float *decay, const float *beta,
-                         const void *cumulative_sequence_length,
-                         const float *initial_state, const float *a_log,
-                         const float *dt_bias, void *output, float *final_state,
-                         int64_t total_tokens, int64_t batch,
-                         int64_t num_heads_qk, int64_t num_heads_v,
-                         int64_t head_size_qk, int64_t head_size_v, float scale,
-                         int64_t element_size_bytes);
+// total_tokens / batch tokens. decay and beta are f32 [.., num_heads_v], or
+// with gate_f16 f16 with token stride gate_stride, e.g. the two halves of one
+// [.., 2 * num_heads_v] projection.
+int wrap_gated_delta_net(
+    RuntimeState *state, const void *qkv, const void *decay, const void *beta,
+    const void *cumulative_sequence_length, const float *initial_state,
+    const float *a_log, const float *dt_bias, void *output, float *final_state,
+    int64_t total_tokens, int64_t batch, int64_t num_heads_qk,
+    int64_t num_heads_v, int64_t head_size_qk, int64_t head_size_v, float scale,
+    int64_t element_size_bytes, int64_t gate_f16, int64_t gate_stride);
 
 //===----------------------------------------------------------------------===//
 // K-quant projections and token-major GQA (hip.quantize_q8_1,
@@ -2231,6 +2350,38 @@ int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
     const float *route_weights, float *output, int64_t token_count,
     int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
     int64_t format_id);
+
+// GGML's gated delta rule (hip_custom_kernels.h, hip_gated_delta_net_ggml):
+// query and key [B, T, Hk, D], value [B, T, Hv, D], gate and beta
+// [B, T, Hv], initial_state [B, Hv, D, D]; output the attention [B, T, Hv, D]
+// and then `snapshots` states.
+int wrap_gated_delta_net_ggml(RuntimeState *state, const float *query,
+                              const float *key, const float *value,
+                              const float *gate, const float *beta,
+                              const float *initial_state, float *output,
+                              int64_t batch, int64_t seq_len,
+                              int64_t num_heads_qk, int64_t num_heads_v,
+                              int64_t head_size, int64_t snapshots);
+
+// The same, the states written into `cache_out` instead: slot n at element
+// first_element + n * slot_stride, for n below `snapshots`; the rest of
+// cache_out is `cache`'s cache_elements (nullable: as it is), copied unless
+// it is cache_out.
+int wrap_gated_delta_net_ggml_cache(
+    RuntimeState *state, const float *query, const float *key,
+    const float *value, const float *gate, const float *beta,
+    const float *initial_state, const float *cache, float *output,
+    float *cache_out, int64_t batch, int64_t seq_len, int64_t num_heads_qk,
+    int64_t num_heads_v, int64_t head_size, int64_t snapshots,
+    int64_t first_element, int64_t slot_stride, int64_t cache_elements);
+
+// A strided read made dense (hip_custom_kernels.h, hip_strided_gather):
+// output [n0, n1, n2, n3], element i of it source element
+// offset + sum(i_d * s_d).
+int wrap_strided_gather(RuntimeState *state, const void *source, void *output,
+                        int64_t element_bytes, int64_t n0, int64_t n1,
+                        int64_t n2, int64_t n3, int64_t offset, int64_t s0,
+                        int64_t s1, int64_t s2, int64_t s3);
 
 // query and output [B, S, H, D] f32; caches [B, C, G, D] f16; mask
 // [1|B, 1, S, C] f16. written_rows (nullable) holds written_row_count i64

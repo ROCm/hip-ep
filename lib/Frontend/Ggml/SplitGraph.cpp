@@ -274,6 +274,11 @@ std::string dynamicSignature(const SplitDescription &description) {
     // A view's offset is its parameters too.
     if (t.op == "VIEW")
       std::fill(std::begin(t.opParams), std::end(t.opParams), 0);
+    // So is the most cells a sparse attention's row keeps (its picks times
+    // their cells, which the step's context sets): a bound ggml-hip sizes
+    // its buffers by, which the code does not read.
+    if (t.op == "FLASH_ATTN_EXT")
+      t.opParams[4] = 0;
   }
   return signature(withoutSizes);
 }

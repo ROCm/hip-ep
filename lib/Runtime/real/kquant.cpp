@@ -13,6 +13,7 @@
 #include "hip_custom_kernels.h"
 #include "kquant_contract.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -31,14 +32,10 @@ static int flagFailure(RuntimeState *state, int status) {
 namespace {
 
 int kernelFormat(int64_t formatId) {
-  switch (formatId) {
-  case HIP_KQUANT_FORMAT_Q4_K:
-  case HIP_KQUANT_FORMAT_Q5_K:
-  case HIP_KQUANT_FORMAT_Q6_K:
-    return static_cast<int>(formatId);
-  default:
-    return -1;
-  }
+  int64_t ignored = 0;
+  return hipdnn_ep::kquant::getKQuantBlockElements(formatId, ignored)
+             ? static_cast<int>(formatId)
+             : -1;
 }
 
 bool hasPositiveRows(int64_t M, int64_t batchCount) {
@@ -86,12 +83,9 @@ bool getMatmulBufferBytes(int64_t M, int64_t N, int64_t K, int64_t batchCount,
   return true;
 }
 
-bool getMmqWorkspaceBytes(size_t q8Bytes, size_t &workspaceBytes) {
-  if (size_t{HIP_KQUANT_MMQ_PADDING_BYTES} >
-      std::numeric_limits<size_t>::max() - q8Bytes)
-    return false;
-  workspaceBytes = q8Bytes + HIP_KQUANT_MMQ_PADDING_BYTES;
-  return true;
+bool getMmqWorkspaceBytes(int64_t rows, int64_t K, size_t &workspaceBytes) {
+  workspaceBytes = hip_kquant_mmq_scratch_bytes(rows, K);
+  return workspaceBytes != 0;
 }
 
 void *getMmqWorkspace(RuntimeState *state, size_t bytes, const void *q8,
@@ -256,7 +250,7 @@ int wrap_kquant_matmul_q8_1(RuntimeState *state,
       size_t mmqWorkspaceBytes = 0;
       if (!getMatmulBufferBytes(M, N, K, batchCount, formatId, q8Bytes,
                                 packedWeightBytes, outputBytes) ||
-          !getMmqWorkspaceBytes(q8Bytes, mmqWorkspaceBytes)) {
+          !getMmqWorkspaceBytes(M * batchCount, K, mmqWorkspaceBytes)) {
         std::fprintf(stderr, "error: wrap_kquant_matmul_q8_1: buffer size "
                              "overflow\n");
         return -1;
@@ -290,10 +284,14 @@ int wrap_kquant_swiglu_q8_1(RuntimeState *state,
                    "error: wrap_kquant_swiglu_q8_1: null required argument\n");
       return -1;
     }
-    if (!hipdnn_ep::kquant::isKQuantSwiGluFormat(gateFormatId) ||
-        !hipdnn_ep::kquant::isKQuantSwiGluFormat(upFormatId)) {
-      std::fprintf(stderr, "error: wrap_kquant_swiglu_q8_1: only Q4_K and Q6_K "
-                           "weights are supported\n");
+    if (!hipdnn_ep::kquant::isKQuantSwiGluFormatPair(gateFormatId,
+                                                     upFormatId)) {
+      std::fprintf(
+          stderr,
+          "error: wrap_kquant_swiglu_q8_1: no fused kernel for formats "
+          "%lld and %lld\n",
+          static_cast<long long>(gateFormatId),
+          static_cast<long long>(upFormatId));
       return -1;
     }
     hipdnn_ep::kquant::KQuantSwiGluQ8Layout layout{};
@@ -357,7 +355,8 @@ int wrap_kquant_swiglu_q8_1(RuntimeState *state,
         hip_kquant_mmq_is_supported(layout.M, N, K, layout.batchCount,
                                     mappedGateFormat)) {
       size_t mmqWorkspaceBytes = 0;
-      if (!getMmqWorkspaceBytes(layout.q8Bytes, mmqWorkspaceBytes)) {
+      if (!getMmqWorkspaceBytes(layout.M * layout.batchCount, K,
+                                mmqWorkspaceBytes)) {
         std::fprintf(stderr,
                      "error: wrap_kquant_swiglu_q8_1: MMQ workspace size "
                      "overflow\n");
@@ -377,10 +376,17 @@ int wrap_kquant_swiglu_q8_1(RuntimeState *state,
             mappedGateFormat);
         if (status != 0)
           return status;
-        // The up product reuses the packed activations.
-        status = hip_kquant_mmq_packed_q8_1(stream, mmqWorkspace, upWeights,
-                                            output, layout.M, N, K,
-                                            layout.batchCount, mappedUpFormat);
+        // The up product reuses the packed activations, but for a tail past
+        // K's whole 256-value steps, which reads the Q8_1 rows again.
+        status =
+            K % 256 == 0
+                ? hip_kquant_mmq_packed_q8_1(stream, mmqWorkspace, upWeights,
+                                             output, layout.M, N, K,
+                                             layout.batchCount, mappedUpFormat)
+                : hip_kquant_mmq_from_q8_1(stream, quantizedActivation,
+                                           mmqWorkspace, upWeights, output,
+                                           layout.M, N, K, layout.batchCount,
+                                           mappedUpFormat);
         if (status != 0)
           return status;
         return hip_swiglu(stream, scratch, output, output,
@@ -440,7 +446,7 @@ int wrap_kquant_matmul(RuntimeState *state, const float *activation,
         hip_kquant_mmq_is_supported(M, N, K, batchCount, mappedFormat);
     // Products that read partial sums go through standard Q8_1 blocks; the
     // others quantize straight into the MMQ layout.
-    const bool mmqFromQ8 = useMmq && hip_kquant_mmq_reads_q8_1(mappedFormat);
+    const bool mmqFromQ8 = useMmq && hip_kquant_mmq_reads_q8_1(K, mappedFormat);
     if (useMmq && !mmqFromQ8 &&
         reinterpret_cast<uintptr_t>(activation) %
                 HIP_KQUANT_MMQ_F32_ALIGNMENT !=
@@ -452,7 +458,7 @@ int wrap_kquant_matmul(RuntimeState *state, const float *activation,
     }
     size_t q8ScratchBytes = q8DataBytes;
     if (useMmq && !mmqFromQ8) {
-      if (!getMmqWorkspaceBytes(q8DataBytes, q8ScratchBytes)) {
+      if (!getMmqWorkspaceBytes(M * batchCount, K, q8ScratchBytes)) {
         std::fprintf(stderr, "error: wrap_kquant_matmul: MMQ scratch size "
                              "overflow\n");
         return -1;
@@ -488,7 +494,7 @@ int wrap_kquant_matmul(RuntimeState *state, const float *activation,
     }
     if (useMmq && mmqFromQ8) {
       size_t mmqWorkspaceBytes = 0;
-      if (!getMmqWorkspaceBytes(q8DataBytes, mmqWorkspaceBytes)) {
+      if (!getMmqWorkspaceBytes(M * batchCount, K, mmqWorkspaceBytes)) {
         std::fprintf(stderr, "error: wrap_kquant_matmul: MMQ workspace size "
                              "overflow\n");
         return -1;
@@ -542,6 +548,73 @@ bool validRoutedCall(const char *name, RuntimeState *state, int64_t token_count,
   return valid;
 }
 
+/// The bytes a routed product's operands span: its Q8_1 activations
+/// [T, R, K], E packed [N, K] matrices of `format`, and `outputFloats`.
+struct RoutedBytes {
+  size_t q8 = 0;
+  size_t weights = 0;
+  size_t output = 0;
+};
+
+bool getRoutedBytes(int64_t tokenCount, int64_t activationRoutes,
+                    int64_t expertCount, int64_t N, int64_t K, int64_t format,
+                    int64_t outputFloats, RoutedBytes &bytes) {
+  int64_t blockElements = 0;
+  int64_t blockBytes = 0;
+  int64_t q8 = 0;
+  int64_t weights = 0;
+  int64_t output = 0;
+  using hipdnn_ep::kquant::checkedMultiply;
+  if (!hipdnn_ep::kquant::getKQuantBlockElements(format, blockElements) ||
+      !hipdnn_ep::kquant::getKQuantBlockBytes(format, blockBytes) ||
+      !checkedMultiply(tokenCount, activationRoutes, q8) ||
+      !checkedMultiply(q8, K / HIP_Q8_1_BLOCK_ELEMENTS * HIP_Q8_1_BLOCK_SIZE,
+                       q8) ||
+      !checkedMultiply(expertCount, N, weights) ||
+      !checkedMultiply(weights, K / blockElements * blockBytes, weights) ||
+      !checkedMultiply(outputFloats, int64_t{sizeof(float)}, output))
+    return false;
+  bytes = {static_cast<size_t>(q8), static_cast<size_t>(weights),
+           static_cast<size_t>(output)};
+  return true;
+}
+
+/// The routed MMQ path's buffers: the session workspace for the sorted rows
+/// and packed activations, and `scratchFloats` floats of F32 scratch, none
+/// overlapping the live operands; false when it cannot have them.
+bool getRoutedMmqBuffers(RuntimeState *state, int64_t tokenCount,
+                         int64_t selectedExperts, int64_t expertCount,
+                         int64_t K, const void *quantizedActivations,
+                         const void *weights, const void *otherWeights,
+                         const void *output, const RoutedBytes &bytes,
+                         size_t scratchFloats, void *&workspace,
+                         float *&scratch) {
+  const size_t workspaceBytes = hip_kquant_mmq_moe_workspace_bytes(
+      tokenCount, selectedExperts, expertCount, K);
+  workspace =
+      getMmqWorkspace(state, workspaceBytes, quantizedActivations, bytes.q8,
+                      weights, bytes.weights, output, bytes.output);
+  using hipdnn_ep::kquant::rangesOverlap;
+  if (!workspace ||
+      (otherWeights &&
+       rangesOverlap(workspace, workspaceBytes, otherWeights, bytes.weights)))
+    return false;
+  scratch = nullptr;
+  if (scratchFloats == 0)
+    return true;
+  const size_t scratchBytes = scratchFloats * sizeof(float);
+  if (hipdnn_ep_state_ensure_matmul_dp4a_scratch(state, scratchBytes) != 0)
+    return false;
+  void *candidate = hipdnn_ep_state_get_matmul_dp4a_scratch(state);
+  if (!candidate || !hipdnn_ep::kquant::hasF32Alignment(candidate) ||
+      rangesOverlap(candidate, scratchBytes, workspace, workspaceBytes) ||
+      rangesOverlap(candidate, scratchBytes, quantizedActivations, bytes.q8) ||
+      rangesOverlap(candidate, scratchBytes, output, bytes.output))
+    return false;
+  scratch = static_cast<float *>(candidate);
+  return true;
+}
+
 } // namespace
 
 int wrap_kquant_mul_mat_id_q8_1(RuntimeState *state,
@@ -561,10 +634,31 @@ int wrap_kquant_mul_mat_id_q8_1(RuntimeState *state,
     void *flag = hipdnn_ep_state_get_error_flag_device_ptr(state);
     if (!stream || !flag)
       return -1;
+    const int format = kernelFormat(format_id);
+    RoutedBytes bytes;
+    void *workspace = nullptr;
+    float *scratch = nullptr;
+    if (hip_kquant_mmq_moe_is_supported(token_count, selected_experts,
+                                        expert_count, N, K, format) &&
+        getRoutedBytes(token_count, activation_routes, expert_count, N, K,
+                       format_id, token_count * selected_experts * N, bytes) &&
+        getRoutedMmqBuffers(state, token_count, selected_experts, expert_count,
+                            K, quantized_activations, packed_weights, nullptr,
+                            output, bytes, 0, workspace, scratch)) {
+      const int status = hip_kquant_mmq_moe_prepare(
+          stream, quantized_activations, expert_ids, token_count,
+          activation_routes, selected_experts, expert_count, K, format,
+          workspace, flag);
+      if (status != 0)
+        return status;
+      return hip_kquant_mmq_moe_matmul(
+          stream, workspace, quantized_activations, packed_weights, output,
+          token_count, selected_experts, expert_count, N, K, format);
+    }
     return hip_kquant_mul_mat_id_q8_1(
         stream, quantized_activations, packed_weights, expert_ids, output,
         token_count, activation_routes, selected_experts, expert_count, N, K,
-        kernelFormat(format_id), flag);
+        format, flag);
   }());
 }
 
@@ -585,10 +679,44 @@ int wrap_kquant_mul_mat_id_swiglu_q8_1(
     void *flag = hipdnn_ep_state_get_error_flag_device_ptr(state);
     if (!stream || !flag)
       return -1;
+    const int gateFormat = kernelFormat(gate_format_id);
+    const int upFormat = kernelFormat(up_format_id);
+    const int64_t outputFloats = token_count * selected_experts * N;
+    RoutedBytes bytes;
+    void *workspace = nullptr;
+    float *scratch = nullptr;
+    // Gate and up of one format share the prepared activations.
+    if (gateFormat == upFormat &&
+        hip_kquant_mmq_moe_is_supported(token_count, selected_experts,
+                                        expert_count, N, K, gateFormat) &&
+        getRoutedBytes(token_count, activation_routes, expert_count, N, K,
+                       std::max(gate_format_id, up_format_id), outputFloats,
+                       bytes) &&
+        getRoutedMmqBuffers(state, token_count, selected_experts, expert_count,
+                            K, quantized_activations, gate_weights, up_weights,
+                            output, bytes, static_cast<size_t>(outputFloats),
+                            workspace, scratch)) {
+      int status = hip_kquant_mmq_moe_prepare(
+          stream, quantized_activations, expert_ids, token_count,
+          activation_routes, selected_experts, expert_count, K, gateFormat,
+          workspace, flag);
+      if (status == 0)
+        status = hip_kquant_mmq_moe_matmul(
+            stream, workspace, quantized_activations, gate_weights, scratch,
+            token_count, selected_experts, expert_count, N, K, gateFormat);
+      if (status == 0)
+        status = hip_kquant_mmq_moe_matmul(
+            stream, workspace, quantized_activations, up_weights, output,
+            token_count, selected_experts, expert_count, N, K, upFormat);
+      if (status != 0)
+        return status;
+      return hip_swiglu(stream, scratch, output, output, outputFloats,
+                        HIP_DTYPE_FLOAT32);
+    }
     return hip_kquant_mul_mat_id_swiglu_q8_1(
         stream, quantized_activations, gate_weights, up_weights, expert_ids,
         output, token_count, activation_routes, selected_experts, expert_count,
-        N, K, kernelFormat(gate_format_id), kernelFormat(up_format_id), flag);
+        N, K, gateFormat, upFormat, flag);
   }());
 }
 
@@ -609,9 +737,36 @@ int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
     void *flag = hipdnn_ep_state_get_error_flag_device_ptr(state);
     if (!stream || !flag)
       return -1;
+    const int format = kernelFormat(format_id);
+    const int64_t projectedFloats = token_count * selected_experts * N;
+    RoutedBytes bytes;
+    void *workspace = nullptr;
+    float *scratch = nullptr;
+    if (hip_kquant_mmq_moe_is_supported(token_count, selected_experts,
+                                        expert_count, N, K, format) &&
+        getRoutedBytes(token_count, selected_experts, expert_count, N, K,
+                       format_id, token_count * N, bytes) &&
+        getRoutedMmqBuffers(state, token_count, selected_experts, expert_count,
+                            K, quantized_activations, packed_weights, nullptr,
+                            output, bytes, static_cast<size_t>(projectedFloats),
+                            workspace, scratch)) {
+      int status = hip_kquant_mmq_moe_prepare(
+          stream, quantized_activations, expert_ids, token_count,
+          selected_experts, selected_experts, expert_count, K, format,
+          workspace, flag);
+      if (status == 0)
+        status = hip_kquant_mmq_moe_matmul(
+            stream, workspace, quantized_activations, packed_weights, scratch,
+            token_count, selected_experts, expert_count, N, K, format);
+      if (status != 0)
+        return status;
+      return hip_kquant_moe_weighted_sum_f32(
+          stream, scratch, expert_ids, route_weights, output, token_count,
+          selected_experts, N, expert_count, flag);
+    }
     return hip_kquant_mul_mat_id_weighted_sum_q8_1(
         stream, quantized_activations, packed_weights, expert_ids,
         route_weights, output, token_count, selected_experts, expert_count, N,
-        K, kernelFormat(format_id), flag);
+        K, format, flag);
   }());
 }

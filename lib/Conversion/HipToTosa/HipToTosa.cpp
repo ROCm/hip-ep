@@ -6120,6 +6120,8 @@ struct MatMulNBitsConverter final
       return rewriter.notifyMatchFailure(op, "expected tensor mode");
     if (adaptor.getGIdx())
       return rewriter.notifyMatchFailure(op, "g_idx is not supported");
+    if (op.getRowOffset() != 0)
+      return rewriter.notifyMatchFailure(op, "row_offset is not supported");
     if (op.getBits() != 4)
       return rewriter.notifyMatchFailure(op, "only bits=4 is supported");
 
@@ -7584,6 +7586,8 @@ struct MhaConverter final : public OpConversionPattern<MultiHeadAttentionOp> {
     if (adaptor.getCacheIndirection())
       return rewriter.notifyMatchFailure(op,
                                          "cache_indirection is unsupported");
+    if (adaptor.getRowIds())
+      return rewriter.notifyMatchFailure(op, "id mask is unsupported");
     if (adaptor.getPastSequenceLength())
       return rewriter.notifyMatchFailure(
           op, "past_sequence_length share-buffer is unsupported");
@@ -8175,8 +8179,8 @@ std::optional<QMoEPlan> planQMoE(hip::QMoEOp op) {
     return std::nullopt;
 
   // Only the runtime's interleaved-SwiGLU mode (no fc3) is modelled here.
-  // activation_type is ignored in that mode, so it is not gated.
-  if (op.getSwigluFusion() != 1 || op.getUseSparseMixer() != 0)
+  if (op.getActivationType() != "swiglu" || op.getSwigluFusion() != 1 ||
+      op.getUseSparseMixer() != 0)
     return std::nullopt;
   if (op.getFc3ExpertsWeights() || op.getFc3Scales() ||
       op.getFc3ExpertsBias() || op.getFc3ZeroPoints())
@@ -8635,13 +8639,21 @@ static Type getSignlessType(Type type) {
       type.getContext(), tensor.getElementType().getIntOrFloatBitWidth()));
 }
 
-// Ops whose meaning does not depend on integer signedness: they move bits, or
-// name their unsignedness in a rocmlir custom op.
+// Ops whose meaning does not depend on integer signedness: they move bits,
+// compare them for equality, or name their unsignedness in a rocmlir custom op.
 static bool isSignednessNeutral(Operation *op) {
   if (auto custom = dyn_cast<tosa::CustomOp>(op))
     return custom.getDomainName() == kRockCustomOpDomain;
   if (auto constant = dyn_cast<tosa::ConstOp>(op))
     return isa<DenseElementsAttr>(constant.getValues());
+  // Two equal bit patterns are equal as signed and as unsigned values. The
+  // Where converter tests a ui8 condition against zero this way. A condition
+  // computed inside the kernel (unlike a kernel argument, the fusion does not
+  // view it as i8) would otherwise keep the whole kernel unsigned only because
+  // of this compare, and rocMLIR rejects an unsigned_cast to a ui8 result.
+  if (auto equal = dyn_cast<tosa::EqualOp>(op))
+    return getElementTypeOrSelf(equal.getInput1().getType()) ==
+           getElementTypeOrSelf(equal.getInput2().getType());
   return isa<tosa::ReshapeOp, tosa::TransposeOp, tosa::SliceOp, tosa::ConcatOp,
              tosa::TileOp, tosa::IdentityOp, tensor::EmptyOp, func::ReturnOp>(
       op);
@@ -9128,6 +9140,10 @@ bool isTosaExpressiblePointwiseOp(Operation *op) {
                broadcasts(where.getX()) && broadcasts(where.getY());
       })
       .Case([&](CastOp cast) {
+        // CastConverter casts by value; a bool target needs `x != 0`, which
+        // only the runtime cast kernel provides.
+        if (cast.getTo() == 9)
+          return false;
         RankedTensorType inputType = staticRankedInput(cast.getInput());
         return inputType && inputType.getShape() == resultType.getShape();
       })
@@ -9156,6 +9172,8 @@ bool isTosaLowerableInKernel(Operation *op) {
       element.isUnsignedInteger(8) || element.isUnsignedInteger(16);
   // CastConverter: unsigned_cast carries an unsigned side.
   if (auto cast = dyn_cast<CastOp>(op)) {
+    if (cast.getTo() == 9)
+      return false;
     auto inputType = dyn_cast<RankedTensorType>(cast.getInput().getType());
     return inputType && inputType.hasStaticShape() &&
            inputType.getShape() == resultType.getShape() &&

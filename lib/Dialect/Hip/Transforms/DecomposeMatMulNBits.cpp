@@ -30,6 +30,9 @@ public:
       return rewriter.notifyMatchFailure(op, "only bits=4 is split");
     if (op.getGIdx())
       return rewriter.notifyMatchFailure(op, "g_idx stays on the HIP kernel");
+    if (op.getRowOffset() != 0)
+      return rewriter.notifyMatchFailure(op,
+                                         "row_offset stays on the HIP kernel");
 
     int64_t k = op.getK();
     int64_t n = op.getN();

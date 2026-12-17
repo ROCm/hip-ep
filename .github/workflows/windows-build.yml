@@ -7,8 +7,9 @@ name: Windows Build
 on:
   workflow_dispatch:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
   merge_group:
+    types: [checks_requested, destroyed]
   push:
     branches: [main, "release/**", "gpuep/releases/**"]
 
@@ -16,20 +17,44 @@ permissions:
   contents: read
 
 # A new commit on a pull request cancels that pull request's older Windows
-# Build run, builds and GPU tests included. Every other event gets a group of
-# its own, so push and merge-queue runs are never cancelled or replaced: their
+# Build run, builds and GPU tests included. A merge-queue group is keyed on
+# its queue branch, which GitHub names per group, so the run for a group is
+# cancelled when that group is destroyed: removal from the queue, or a rebuild
+# that replaces the group. The destroyed event reuses the same key, and its
+# own job is skipped below. GitHub does not cancel these runs itself. Merge
+# queue runs are not baselines: later runs read only push runs on main.
+# Push runs keep a group of their own and are never cancelled, because their
 # artifacts are the baselines later runs compare against. The callees run
 # their after-failure steps with !cancelled() rather than always() so that a
 # cancelled run stops instead of going on to the next GPU suite.
+#
+# A pull request labelled ci-priority runs its StrixHalo GPU jobs on the
+# StrixHalo-PQ runner; see windows-gpu-test.yml. Adding that label starts a new
+# run, which cancels the older one, so a pull request stuck in the StrixHalo
+# queue can jump to the reserved runner. Any other label also fires the
+# labeled event. Such a run gets a group of its own, so it cancels nothing, and
+# build_required below skips it, so it builds nothing.
 concurrency:
   group: >-
-    ${{ github.event_name == 'pull_request'
+    ${{ github.event_name == 'merge_group'
+    && format('{0}-queue-{1}', github.workflow, github.event.merge_group.head_ref)
+    || github.event_name == 'pull_request'
+    && (github.event.action != 'labeled' || github.event.label.name == 'ci-priority')
     && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number)
     || format('{0}-run-{1}', github.workflow, github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: >-
+    ${{ github.event_name == 'merge_group'
+    || github.event_name == 'pull_request'
+    && (github.event.action != 'labeled' || github.event.label.name == 'ci-priority') }}
 
 jobs:
   build_required:
+    # A destroyed merge group has nothing to build or test. Its run only
+    # exists to cancel the run of the group it replaces (see concurrency).
+    # A label other than ci-priority only fires the labeled event; see above.
+    if: >-
+      github.event.action != 'destroyed'
+      && (github.event.action != 'labeled' || github.event.label.name == 'ci-priority')
     uses: ./.github/workflows/build-required.yml
 
   prebuild:
@@ -53,19 +78,48 @@ jobs:
       llvm_cache_key: ${{ needs.prebuild.outputs.llvm_cache_key }}
       ort_cache_key: ${{ needs.prebuild.outputs.ort_cache_key }}
 
-  # The required check is the inner name gpu_test / test. Skipping this
-  # caller leaves that name unreported. A documentation-only diff still
-  # runs the callee, which records success without the GPU suites.
+  # A push of a commit that the merge queue already tested skips the GPU
+  # suites: the queue fast-forwards main to the exact commit its merge_group
+  # run tested, and that run's artifacts serve as the main baselines (see
+  # main_baselines in windows-gpu-test.yml). Commits pushed to main without
+  # the queue still run them.
+  queue_tested:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      tested: ${{ steps.check.outputs.tested }}
+    steps:
+      - name: Check for a merge-queue run of this commit
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          n=$(gh api "repos/${{ github.repository }}/actions/workflows/windows-build.yml/runs?event=merge_group&head_sha=${{ github.sha }}" \
+                --jq '[.workflow_runs[] | select(.conclusion != "cancelled")] | length') || n=0
+          if [ "${n:-0}" -gt 0 ]; then tested=true; else tested=false; fi
+          echo "Merge-queue runs of ${{ github.sha }}: ${n:-0} -> tested=$tested"
+          echo "tested=$tested" >> "$GITHUB_OUTPUT"
+
+  # The required check is the inner name gpu_test / test, the aggregate of
+  # the callee's GPU jobs. Skipping this caller leaves that name unreported.
+  # A documentation-only diff still runs the callee, which records success
+  # without the GPU suites.
   gpu_test:
-    needs: [build_required, build_real]
+    needs: [build_required, build_real, queue_tested]
     if: >-
       !cancelled() &&
+      needs.queue_tested.outputs.tested != 'true' &&
       (needs.build_real.result == 'success' ||
        (needs.build_required.result == 'success' &&
         needs.build_required.outputs.run == 'false'))
     uses: ./.github/workflows/windows-gpu-test.yml
     with:
       docs_only: ${{ needs.build_required.outputs.run == 'false' }}
+      priority: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci-priority') }}
     # A callee's GITHUB_TOKEN is capped by the caller job, and the GPU job
     # posts perf / GenAI accuracy results as PR comments.
     permissions:
@@ -74,19 +128,53 @@ jobs:
       actions: read
 
   kernel_ut:
-    needs: build_real
+    needs: [build_real, queue_tested]
+    if: >-
+      !cancelled() &&
+      needs.build_real.result == 'success' &&
+      needs.queue_tested.outputs.tested != 'true'
     uses: ./.github/workflows/windows-kernel-ut.yml
+    with:
+      priority: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci-priority') }}
     permissions:
       contents: read
       pull-requests: write
       actions: read
 
+  # Runs in the merge queue too. The callee is optional (continue-on-error)
+  # everywhere except a merge group, where a failure fails the job. A
+  # destroyed group is skipped through build_required -> prebuild.
   build_rmt:
     needs: prebuild
-    if: github.event_name != 'merge_group'
     uses: ./.github/workflows/windows-rmt.yml
     with:
       llvm_cache_key: ${{ needs.prebuild.outputs.llvm_cache_key }}
       ort_cache_key: ${{ needs.prebuild.outputs.ort_cache_key }}
       amdgpu_cache_key: ${{ needs.prebuild.outputs.amdgpu_cache_key }}
       oga_cache_key: ${{ needs.prebuild.outputs.oga_cache_key }}
+
+  # The merge queue waits only for required status checks. This job is the
+  # one to require for the RMT build: unlike build_rmt / build it reports on
+  # every run, including a documentation-only diff where build_rmt is
+  # skipped. In a merge group it passes only when build_rmt succeeded or was
+  # skipped: a failed job, and one that timed out or was cancelled (reported
+  # as cancelled), must not let the group merge without an RMT build.
+  # Elsewhere build_rmt is optional (see windows-rmt.yml), so only a failure
+  # counts.
+  windows_rmt_gate:
+    needs: build_rmt
+    if: always() && github.event.action != 'destroyed'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail when the RMT build did not pass
+        shell: bash
+        env:
+          RMT_RESULT: ${{ needs.build_rmt.result }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          echo "build_rmt: $RMT_RESULT ($EVENT)"
+          if [ "$EVENT" = "merge_group" ]; then
+            case "$RMT_RESULT" in success | skipped) ;; *) exit 1 ;; esac
+          else
+            [ "$RMT_RESULT" != "failure" ]
+          fi
