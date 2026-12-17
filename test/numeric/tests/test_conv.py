@@ -164,6 +164,9 @@ class TestConv:
             (1, 128, 64, 20, 56),  # 16x8 tiles, ragged rows
             (2, 128, 64, 8, 48),  # 16x16 tile taller than the map
             (1, 128, 64, 20, 64),  # ragged 8x32 strips
+            (1, 512, 64, 8, 8),  # one block, input channels split in two
+            (2, 528, 128, 8, 8),  # two images, split halves of 272 and 256
+            (1, 512, 128, 16, 16),  # 16x16 tile, split
         ],
     )
     def test_conv3x3_window(self, model_runner, batch, in_c, out_c, height, width):
