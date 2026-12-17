@@ -3,6 +3,7 @@
  * Licensed under the MIT License.
  */
 
+#include "Conversion/TorchToHip/BroadcastShape.h"
 #include "Conversion/TorchToHip/CastCodes.h"
 #include "Conversion/TorchToHip/Patterns.h"
 
@@ -10,7 +11,6 @@
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
-#include "mlir/Dialect/Traits.h"
 #include "mlir/Dialect/Utils/ReshapeOpsUtils.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
@@ -179,11 +179,12 @@ class BinaryLowering : public OpConversionPattern<TorchOp> {
         !canPromote(lhsType.getElementType()) ||
         (!canPromote(rhsType.getElementType()) && !isHalfDivInteger))
       return op.emitOpError("unsupported result type or operand promotion");
-    SmallVector<int64_t> shape;
-    if (!OpTrait::util::getBroadcastedShape(lhsType.getShape(),
-                                            rhsType.getShape(), shape) ||
-        ArrayRef<int64_t>(shape) != resultType.getShape())
+    FailureOr<SmallVector<int64_t>> broadcast = hip::pytorch::inferBroadcast(
+        op.getLoc(), lhsType.getShape(), rhsType.getShape());
+    if (failed(broadcast) ||
+        ArrayRef<int64_t>(*broadcast) != resultType.getShape())
       return op.emitOpError("has incompatible broadcast shapes");
+    ArrayRef<int64_t> shape = *broadcast;
     // Validate the whole broadcast up front: nothing below may fail once the
     // first op is created, and a zero extent must not be reported as a volume
     // overflow.
@@ -496,13 +497,13 @@ class WhereLowering : public OpConversionPattern<Torch::AtenWhereSelfOp> {
       return rewriter.notifyMatchFailure(
           op, "requires matching FP16, FP32, BF16, I32, or I64 values");
 
-    SmallVector<int64_t> valueShape;
-    SmallVector<int64_t> resultShape;
-    if (!OpTrait::util::getBroadcastedShape(yesType.getShape(),
-                                            noType.getShape(), valueShape) ||
-        !OpTrait::util::getBroadcastedShape(
-            valueShape, conditionType.getShape(), resultShape) ||
-        resultType.getShape() != ArrayRef<int64_t>(resultShape))
+    FailureOr<SmallVector<int64_t>> valueShape = hip::pytorch::inferBroadcast(
+        op.getLoc(), yesType.getShape(), noType.getShape());
+    FailureOr<SmallVector<int64_t>> resultShape = failure();
+    if (failed(valueShape) ||
+        failed(resultShape = hip::pytorch::inferBroadcast(
+                   op.getLoc(), *valueShape, conditionType.getShape())) ||
+        resultType.getShape() != ArrayRef<int64_t>(*resultShape))
       return rewriter.notifyMatchFailure(op,
                                          "has incompatible broadcast shapes");
 
@@ -511,7 +512,7 @@ class WhereLowering : public OpConversionPattern<Torch::AtenWhereSelfOp> {
       return failure();
     Value context = *ctxOrFailure;
     Location loc = op.getLoc();
-    Value init = tensor::EmptyOp::create(rewriter, loc, resultShape,
+    Value init = tensor::EmptyOp::create(rewriter, loc, *resultShape,
                                          resultType.getElementType());
     auto selected =
         hip::WhereOp::create(rewriter, loc, context, condition, yes, no, init);
@@ -540,18 +541,19 @@ class DivFloorLowering
     auto rhsType = dyn_cast<RankedTensorType>(rhs.getType());
     auto resultType =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
-    SmallVector<int64_t> shape;
+    FailureOr<SmallVector<int64_t>> broadcast = failure();
     if (!lhsType || !rhsType || !resultType || !lhsType.hasStaticShape() ||
         !rhsType.hasStaticShape() || resultType.getRank() > 4 ||
         !lhsType.getElementType().isF32() ||
         !resultType.getElementType().isF32() ||
         (!rhsType.getElementType().isSignlessInteger(64) &&
          !rhsType.getElementType().isF32()) ||
-        !OpTrait::util::getBroadcastedShape(lhsType.getShape(),
-                                            rhsType.getShape(), shape) ||
-        resultType.getShape() != ArrayRef<int64_t>(shape))
+        failed(broadcast = hip::pytorch::inferBroadcast(
+                   op.getLoc(), lhsType.getShape(), rhsType.getShape())) ||
+        resultType.getShape() != ArrayRef<int64_t>(*broadcast))
       return rewriter.notifyMatchFailure(
           op, "requires static broadcast-compatible FP32 or i64 inputs");
+    ArrayRef<int64_t> shape = *broadcast;
 
     FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
     if (failed(ctxOrFailure))
@@ -585,13 +587,12 @@ class DivFloorLowering
     // Result extents of a broadcast between two values; every intermediate
     // below is either full-shape or a rank-compatible operand of one.
     auto broadcastShape = [&](Value x, Value y) {
-      SmallVector<int64_t> out;
-      bool ok = OpTrait::util::getBroadcastedShape(
-          cast<RankedTensorType>(x.getType()).getShape(),
-          cast<RankedTensorType>(y.getType()).getShape(), out);
-      assert(ok && "operands were validated as broadcast compatible");
-      (void)ok;
-      return out;
+      FailureOr<SmallVector<int64_t>> out = hip::pytorch::inferBroadcast(
+          loc, cast<RankedTensorType>(x.getType()).getShape(),
+          cast<RankedTensorType>(y.getType()).getShape());
+      assert(succeeded(out) &&
+             "operands were validated as broadcast compatible");
+      return *out;
     };
     auto binary = [&](auto tag, Value x, Value y, Type element) -> Value {
       using OpTy = decltype(tag);
@@ -748,12 +749,12 @@ class TensorBasePowLowering : public OpConversionPattern<TorchOp> {
                             : DenseFPElementsAttr();
       auto exponentType =
           dyn_cast<RankedTensorType>(adaptor.getExponent().getType());
-      SmallVector<int64_t> broadcast;
+      FailureOr<SmallVector<int64_t>> broadcast = failure();
       if (!values || !values.isSplat() || !exponentType ||
           !exponentType.getElementType().isF32() ||
-          !OpTrait::util::getBroadcastedShape(
-              type.getShape(), exponentType.getShape(), broadcast) ||
-          broadcast != type.getShape())
+          failed(broadcast = hip::pytorch::inferBroadcast(
+                     op.getLoc(), type.getShape(), exponentType.getShape())) ||
+          *broadcast != type.getShape())
         return rewriter.notifyMatchFailure(
             op, "requires a constant splat FP32 exponent");
       exponent = values.getSplatValue<APFloat>().convertToDouble();
