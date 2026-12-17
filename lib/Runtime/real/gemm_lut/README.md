@@ -104,6 +104,22 @@ and nothing generated is committed. Only `runtime_gemm.bc` depends on it.
 `test/runtime/test_gemm_lut.cpp` (`GemmLutUnitTest`, part of `build.py`'s
 default GPU-free run) checks the committed tables through the same lookups.
 
+## Coverage
+
+The tables hold the 34 problems of the CI models SD 1.5 at 512 x 512 with
+batch 2 and SDXL at 1024 x 1024 with batch 2 (UNet and second text encoder).
+Other models, resolutions and batches miss the exact key and fall back to
+family reuse or the benchmark.
+
+Both tables apply to the hipBLASLt of the v0.5.4 SDK (1.5.0, `d0b176ed2`).
+`lut/gfx1151.json` was measured on a Strix Halo CI runner. `lut/gfx1150.json`
+was measured on a Strix Point iGPU with the v0.5.2 SDK (`d0b176ed`), whose
+gfx1150 Tensile library is byte for byte the one v0.5.4 ships, and restamped
+after every row was checked to hit on v0.5.4. Between the two SDKs only
+`Kernels.so-000-<arch>.hsaco` differs in `hipblaslt/library/gfx1150` and
+`gfx1151`, so both tables also apply to a v0.5.2 build through
+`tensile_library_sha256`.
+
 ## Runtime controls
 
 - `HIPDNN_EP_GEMM_LUT=0` skips the LUT. wrap_gemm then selects as before, which
