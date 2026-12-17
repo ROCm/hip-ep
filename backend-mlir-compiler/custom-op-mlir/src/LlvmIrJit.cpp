@@ -243,6 +243,10 @@ inline llvm::Error installPlatformSymbolShims(llvm::orc::LLJIT & /*jit*/) {
 // Register them as absolute symbols: this guarantees resolution without
 // export-table/process-generator quirks, and the references force their archive
 // objects into the host image (EP DLL / hip-test / hip-inspect).
+#ifdef HIP_EP_BATCH_FUSIONS
+extern "C" int hipdnn_ep_try_gdn_qk(void *, const void *, const void *, void *,
+                                    void *, int64_t, int64_t);
+#endif
 extern "C" void *hipdnn_ep_get_current_stream(void);
 extern "C" void hipdnn_ep_set_current_stream(void *stream);
 extern "C" int hipdnn_ep_roctx_range_push(const char *name);
@@ -257,6 +261,9 @@ llvm::Error installRuntimeNativeShims(llvm::orc::LLJIT &jit) {
         llvm::orc::ExecutorAddr(reinterpret_cast<uintptr_t>(addr)),
         llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Absolute);
   };
+#ifdef HIP_EP_BATCH_FUSIONS
+  add("hipdnn_ep_try_gdn_qk", reinterpret_cast<void *>(&hipdnn_ep_try_gdn_qk));
+#endif
   add("hipdnn_ep_get_current_stream",
       reinterpret_cast<void *>(&hipdnn_ep_get_current_stream));
   add("hipdnn_ep_set_current_stream",
