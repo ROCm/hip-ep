@@ -1587,7 +1587,9 @@ def ConvToGemmPass : Pass<"hip-conv-to-gemm", "mlir::func::FuncOp"> {
 
     Rewrites: PatchEmbedConvToGemm (stride equal to kernel, no padding or
     dilation, more than one element per patch unless the input is a single
-    patch).
+    patch), and PointwiseConvToGemm (a batch-1 1x1 f32 conv with a constant filter whose
+    activations are at most 4 times its size: a GEMM against the filter stored
+    once as [C, M], with a stride becoming a strided slice of the input).
   }];
   let dependentDialects = ["mlir::hip::HipDialect",
                            "mlir::tensor::TensorDialect"];
