@@ -333,6 +333,20 @@ void loadExecutable(hipep_pytorch_executable &executable,
            "complete PyTorch graph initialization");
 }
 
+int32_t describeTensor(const std::vector<TensorDesc> *descs, uint32_t index,
+                       hipep_pytorch_tensor_desc *out) {
+  lastError.clear();
+  if (!descs || !out || index >= descs->size()) {
+    lastError = "valid executable, tensor index and descriptor are required";
+    return HIPEP_PYTORCH_INVALID_ARGUMENT;
+  }
+  const auto &desc = (*descs)[index];
+  *out = {static_cast<uint32_t>(desc.dtype),
+          static_cast<uint32_t>(desc.sizes.size()), desc.sizes.data(),
+          desc.strides.data()};
+  return HIPEP_PYTORCH_OK;
+}
+
 } // namespace
 
 extern "C" {
@@ -386,9 +400,9 @@ int32_t hipep_pytorch_compile_mlir(const char *data, size_t size,
     auto source = mlir::parseSourceString<mlir::ModuleOp>(
         llvm::StringRef(data, size), &context);
     if (!source)
-      throw UnsupportedGraph(diagnostics.empty()
-                                 ? "could not parse the MLIR module"
-                                 : diagnostics);
+      throw std::invalid_argument(diagnostics.empty()
+                                      ? "could not parse the MLIR module"
+                                      : diagnostics);
 
     prepareEntryPoint(*source, *executable, diagnostics);
     llvm::SmallVector<char, 0> bitcode;
@@ -416,19 +430,17 @@ int32_t hipep_pytorch_compile_mlir(const char *data, size_t size,
   }
 }
 
+int32_t hipep_pytorch_get_input_desc(const hipep_pytorch_executable *executable,
+                                     uint32_t index,
+                                     hipep_pytorch_tensor_desc *out) {
+  return describeTensor(executable ? &executable->inputs : nullptr, index, out);
+}
+
 int32_t
 hipep_pytorch_get_output_desc(const hipep_pytorch_executable *executable,
                               uint32_t index, hipep_pytorch_tensor_desc *out) {
-  lastError.clear();
-  if (!executable || !out || index >= executable->outputs.size()) {
-    lastError = "valid executable, output index and descriptor are required";
-    return HIPEP_PYTORCH_INVALID_ARGUMENT;
-  }
-  const auto &desc = executable->outputs[index];
-  *out = {static_cast<uint32_t>(desc.dtype),
-          static_cast<uint32_t>(desc.sizes.size()), desc.sizes.data(),
-          desc.strides.data()};
-  return HIPEP_PYTORCH_OK;
+  return describeTensor(executable ? &executable->outputs : nullptr, index,
+                        out);
 }
 
 int32_t hipep_pytorch_run_graph(hipep_pytorch_executable *executable,
