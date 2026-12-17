@@ -101,11 +101,12 @@
 
 # ---------------------------------------------------------------------------
 # PyTorch frontend: Torch dialect import, its tests, and its design docs. The
-# code is shared with the compiler owners; the design docs override the
-# /docs/design/ rule above, so keep this section below it.
+# code is shared with the compiler owners. The PyTorch lit tests and the design
+# docs override the /test/lit/ and /docs/design/ rules above, so keep this
+# section below them.
 # ---------------------------------------------------------------------------
 /lib/Frontend/PyTorch/          @akj10 @jandre-amd @noors-amd @guwacAMD @fhanuman @amd-mingw @edelaye @wcy123 @qianglin-amd @amd-bqiao @asparkhi @sambanerxilinxamd @CaymanYang @pschlan-amd @ayanshul-amd @Vandana9628 @mingyueliuh
-/test/pytorch/                  @akj10 @jandre-amd @noors-amd @guwacAMD @fhanuman @amd-mingw @edelaye @wcy123 @qianglin-amd @amd-bqiao @asparkhi @sambanerxilinxamd @CaymanYang @pschlan-amd @ayanshul-amd @Vandana9628 @mingyueliuh
+/test/lit/Frontend/PyTorch/     @akj10 @jandre-amd @noors-amd @guwacAMD @fhanuman @amd-mingw @edelaye @wcy123 @qianglin-amd @amd-bqiao @asparkhi @sambanerxilinxamd @CaymanYang @pschlan-amd @ayanshul-amd @Vandana9628 @mingyueliuh
 /docs/design/pytorch-*          @akj10 @jandre-amd @noors-amd @guwacAMD
 
 # ---------------------------------------------------------------------------
