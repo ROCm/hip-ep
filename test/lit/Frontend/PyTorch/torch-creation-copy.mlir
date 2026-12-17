@@ -55,9 +55,9 @@
 // CHECK: [[I:%.*]] = arith.constant 7 : i64
 // CHECK: return [[I]] : i64
 
-// FIXME(review): Creation.cpp ValueIdentity emits a hip.reverse copy for clone
-// and contiguous, but when applied directly to a function argument neither
-// produces a copy and both results alias the argument.
+// The conversion driver folds aten.clone to its operand before patterns run,
+// and contiguous is a value identity on dense value tensors, so neither emits
+// a copy and both results are the argument itself.
 // CHECK-LABEL: func.func @clone_contiguous
 // CHECK-SAME: %[[X:[a-z0-9]+]]: tensor<2x3xf32>) -> (tensor<2x3xf32>, tensor<2x3xf32>)
 // CHECK-NOT: hip.reverse
