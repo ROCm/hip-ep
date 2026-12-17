@@ -33,7 +33,21 @@ hipdnn_ep::KquantMmqRequest autotuneRequest(int format, const MmqProblem &p) {
   hipdnn_ep::KquantMmqRequest request;
   request.format = format;
   request.routed = p.idsDst ? 1 : 0;
-  request.columns = p.idsDst ? p.columnsForTile : p.columns;
+  // A routed product's experts see Binomial(rows, 1 / experts) columns, not
+  // their mean: where the mean plus a standard deviation still fits the
+  // narrow tiles (32 columns), plan for that, so the width covers most
+  // experts in one tile and each streams its weights once (a mean of 16
+  // takes 32-column tiles, not 16 that four experts in ten need twice).
+  // Wider means keep the table's width for the mean.
+  int columns = p.idsDst ? p.columnsForTile : p.columns;
+  if (p.idsDst && kquant_mmq::fastRouted(format)) {
+    int spread = 0;
+    while ((spread + 1) * (spread + 1) <= p.columnsForTile)
+      ++spread;
+    if (p.columnsForTile + spread <= 32)
+      columns = p.columnsForTile + spread;
+  }
+  request.columns = columns;
   request.rows = p.upWeights ? 2 * p.rows : p.rows;
   request.k = p.rowLength;
   request.experts = p.idsDst ? p.channels : 1;
