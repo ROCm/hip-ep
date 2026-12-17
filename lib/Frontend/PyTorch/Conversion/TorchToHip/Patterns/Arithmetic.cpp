@@ -685,9 +685,21 @@ class ScalarBasePowLowering
     else if (!matchPattern(op.getSelf(), Torch::m_TorchConstantFloat(&base)))
       return rewriter.notifyMatchFailure(op, "requires a constant scalar base");
     const float floatBase = static_cast<float>(base);
-    if (!std::isfinite(floatBase) || floatBase <= 0.0f || floatBase == 1.0f)
-      return rewriter.notifyMatchFailure(
-          op, "requires a positive finite base other than one");
+    if (!std::isfinite(floatBase) || floatBase <= 0.0f)
+      return rewriter.notifyMatchFailure(op, "requires a positive finite base");
+
+    // hip.pow only takes an attribute exponent, so a tensor exponent is
+    // lowered as exp(x * log(b)). That is exact only for power-of-two bases
+    // (log(b) is then a single multiple of ln 2 in the exponent's range) and
+    // loses accuracy for other bases, e.g. several ulp for 10 ** x. A base of
+    // one is folded to ones instead because pow(1, NaN) is 1 in PyTorch while
+    // exp(NaN * log(1)) is NaN; the fold is exact for every exponent.
+    if (floatBase == 1.0f) {
+      rewriter.replaceOpWithNewOp<hip::ConstantOp>(
+          op, type,
+          DenseElementsAttr::get(type, rewriter.getF32FloatAttr(1.0f)));
+      return success();
+    }
 
     Value context = getMathContext(op);
     if (!context)
