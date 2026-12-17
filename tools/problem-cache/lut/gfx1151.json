@@ -4277,6 +4277,15 @@
     },
     {
       "perf_config": "gemm:mPerBlock=4,nPerBlock=256,kPerBlock=4,kpack=1,numCTAs=1,numWaves=4,matrixInstrNonkdim=0,splitKFactor=1,numStages=1,wavesPerEU=0,gridGroupSize=0,useAsyncCopy=-1,useBlockPingpong=-1,useInThreadTranspose=-1,useBufferOps=-1,useBufferAtomics=-1,useReductionLayout=-1,useOptimizeEpilogue=-1,useBf16x3ForF32=-1"
+    },
+    {
+      "perf_config": "gemm:mPerBlock=64,nPerBlock=64,kPerBlock=18,kpack=1,numCTAs=1,numWaves=4,matrixInstrNonkdim=0,splitKFactor=1,numStages=2,wavesPerEU=0,gridGroupSize=0,useAsyncCopy=-1,useBlockPingpong=-1,useInThreadTranspose=-1,useBufferOps=-1,useBufferAtomics=-1,useReductionLayout=-1,useOptimizeEpilogue=-1,useBf16x3ForF32=-1"
+    },
+    {
+      "perf_config": "gemm:mPerBlock=128,nPerBlock=64,kPerBlock=4,kpack=1,numCTAs=1,numWaves=4,matrixInstrNonkdim=0,splitKFactor=4,numStages=2,wavesPerEU=0,gridGroupSize=0,useAsyncCopy=-1,useBlockPingpong=-1,useInThreadTranspose=-1,useBufferOps=-1,useBufferAtomics=-1,useReductionLayout=-1,useOptimizeEpilogue=-1,useBf16x3ForF32=-1"
+    },
+    {
+      "perf_config": "gemm:mPerBlock=128,nPerBlock=32,kPerBlock=24,kpack=1,numCTAs=1,numWaves=4,matrixInstrNonkdim=0,splitKFactor=4,numStages=2,wavesPerEU=0,gridGroupSize=0,useAsyncCopy=-1,useBlockPingpong=-1,useInThreadTranspose=-1,useBufferOps=-1,useBufferAtomics=-1,useReductionLayout=-1,useOptimizeEpilogue=-1,useBf16x3ForF32=-1"
     }
   ],
   "fallbacks": [],
@@ -68207,6 +68216,48 @@
       "m": 16,
       "n": 518400,
       "problem": "gfx1151\t20\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 16 -H 540 -W 960 -k 16 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=sitofp,mulf,addf,mulf,roundeven,maxnumf,fptosi,cmpf,select,minsi,maxsi,trunci -supportsSplitK false"
+    },
+    {
+      "config": 16,
+      "k": 576,
+      "m": 64,
+      "n": 12544,
+      "problem": "gfx1151\t20\t1\tconv -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 64 -H 112 -W 112 -k 64 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,mulf,cmpf,select -supportsSplitK false"
+    },
+    {
+      "config": 288,
+      "k": 576,
+      "m": 128,
+      "n": 3136,
+      "problem": "gfx1151\t20\t1\tconv -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 64 -H 56 -W 56 -k 128 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,mulf,cmpf,select -supportsSplitK false"
+    },
+    {
+      "config": 1426,
+      "k": 576,
+      "m": 64,
+      "n": 3136,
+      "problem": "gfx1151\t20\t1\tconv -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 64 -H 56 -W 56 -k 64 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,mulf,cmpf,select -supportsSplitK false"
+    },
+    {
+      "config": 1427,
+      "k": 1152,
+      "m": 128,
+      "n": 784,
+      "problem": "gfx1151\t20\t1\tconv -F 1 -f NC0G1 -I NGC01 -O NGC01 -n 1 -c 128 -H 28 -W 28 -k 128 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=mulf,cmpf,select -outputFusions=addf,addf -supportsSplitK true"
+    },
+    {
+      "config": 1428,
+      "k": 2304,
+      "m": 256,
+      "n": 196,
+      "problem": "gfx1151\t20\t1\tconv -F 1 -f NC0G1 -I NGC01 -O NGC01 -n 1 -c 256 -H 28 -W 28 -k 256 -y 3 -x 3 -p 1 -q 1 -u 2 -v 2 -l 1 -j 1 -g 1 -inputFusions=mulf,cmpf,select -outputFusions=addf,addf -supportsSplitK true"
+    },
+    {
+      "config": 230,
+      "k": 27,
+      "m": 64,
+      "n": 12544,
+      "problem": "gfx1151\t20\t1\tconv -F 1 -f NC0G1 -I NGC01 -O NGC01 -n 1 -c 3 -H 112 -W 112 -k 64 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=subf,mulf -outputFusions=addf,mulf,cmpf,select -supportsSplitK false"
     }
   ],
   "rocm_version": 0,

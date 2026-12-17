@@ -652,6 +652,7 @@ struct SiluOpLowering : public ConvertOpToLLVMPattern<SiluOp> {
 
 // hip.miopen.softmax(%handle) ins(%input) outs(%output)
 //   -> hip_softmax_typed(handle, input, output, rows, cols, data_type)
+// or hip_log_softmax_typed with the same arguments when `log_output` is set.
 // Rank-generic: softmax over last dim. For 3D [B,S,D], rows = B*S, cols = D;
 // a rank-1 input is a single row. data_type is the HIPDNN_EP_DATATYPE_* code
 // of the element type: f16 and bf16 have the same size but need different
@@ -671,17 +672,17 @@ struct MiopenSoftmaxOpLowering
 
     SmallVector<Type> paramTypes = {ptrType,   ptrType,   ptrType,
                                     indexType, indexType, indexType};
-    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
-        rewriter, module, kSoftmaxTyped, paramTypes, voidType);
-    if (failed(funcOp))
-      return failure();
 
     auto inputMemrefType = cast<MemRefType>(op.getInput().getType());
     int rank = inputMemrefType.getRank();
     MemRefDescriptor inputDesc(adaptor.getInput());
 
+    // With quantized I/O the element type is the storage type of the codes
+    // (the verifier holds it to 8 or 16 bits) and the entry takes the
+    // parameters behind the float entry's arguments.
+    std::optional<QdqIo> qdqIo = getQdqIo(op.getOperation());
     Type elemType = inputMemrefType.getElementType();
-    if (!elemType.isF16() && !elemType.isBF16() && !elemType.isF32())
+    if (!qdqIo && !elemType.isF16() && !elemType.isBF16() && !elemType.isF32())
       return op.emitOpError("hip_softmax_typed: unsupported element type; "
                             "only fp16/bf16/fp32 are supported");
     if (rank < 1)
@@ -706,7 +707,17 @@ struct MiopenSoftmaxOpLowering
         rows,
         cols,
         dataType};
+    if (qdqIo)
+      appendQdqIoArgs(*qdqIo, rewriter, loc, paramTypes, args);
 
+    FailureOr<LLVM::LLVMFuncOp> funcOp =
+        LLVM::lookupOrCreateFn(rewriter, module,
+                               qdqIo               ? kSoftmaxTypedQdq
+                               : op.getLogOutput() ? kLogSoftmaxTyped
+                                                   : kSoftmaxTyped,
+                               paramTypes, voidType);
+    if (failed(funcOp))
+      return failure();
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
     return success();

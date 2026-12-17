@@ -50,6 +50,7 @@ add_library(HipDialectTransforms STATIC
   FoldBatchNorm.cpp
   FoldSliceStackTranspose.cpp
   FoldLayerNorm.cpp
+  FuseReduceOfProduct.cpp
   FoldSliceIntoConv.cpp
   FoldPointwiseConvPair.cpp
   FoldSpaceToDepthIntoConv.cpp
@@ -85,6 +86,7 @@ add_library(HipDialectTransforms STATIC
   QLinearPlan.cpp
   QuantizedEpilogue.cpp
   RebiasUnsignedQuantize.cpp
+  RecognizeNearestUpsample.cpp
   RelaxMultiDynExpandShape.cpp
   RocMlirMaxPoolAsViews.cpp
   RocMlirPreFusion.cpp
