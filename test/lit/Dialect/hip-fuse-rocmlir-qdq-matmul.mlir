@@ -266,11 +266,16 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<4x8xi8>)
 
 // -----
 
-// With transB the weights are transposed at compile time, so weights that are
-// not an inline constant keep the float gemm.
+// With transB and weights that are not an inline constant (a function
+// argument stands for a constant held outside the IR), the kernel transposes
+// the i8 weights itself, as an input view of hip.quant_matmul.
 
-// CHECK: hip.{{matmul|gemm}}(
-// CHECK-NOT: hip.quant_matmul
+// CHECK-LABEL: func.func @mlir_transpose_quant_matmul_{{[a-z0-9_]+}}
+// CHECK-SAME: %[[X:[^:]*]]: tensor<4x8xi8>, %[[W:[^:]*]]: tensor<6x8xi8>)
+// CHECK: %[[T:.*]] = hip.transpose(%{{.*}}) ins(%[[W]] : tensor<6x8xi8>)
+// CHECK: hip.quant_matmul(%{{.*}}) ins(%[[X]], %[[T]] :
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.gemm
 func.func @main_graph(%ctx: !hip.context, %x: tensor<4x8xi8>, %w: tensor<6x8xi8>)
     -> tensor<4x6xi8> {
   %as = hip.constant {value = dense<0.5> : tensor<f32>} : tensor<f32>
