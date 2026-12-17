@@ -3546,10 +3546,11 @@ HIP_KERNEL_API int hip_matmul_nbits_u4_wmma_stride(
  * returns 0, else -1. hip_matmul_nbits_u4_wmma_run_config is
  * hip_matmul_nbits_u4_wmma_stride with config `cfg` and no other: it returns
  * -2 and launches nothing when `cfg` is not a fused config that serves this
- * N, K and group_size, or the device is not gfx1151, instead of substituting
- * the tuned one. hip_matmul_nbits_u4_wmma_ext_device returns 1 when the
- * current device runs the extended entries (gfx1151 only, where they were
- * measured), else 0; elsewhere no path selects or launches one. */
+ * N, K and group_size, or the device is not gfx1151 or gfx1201, instead of
+ * substituting the tuned one. hip_matmul_nbits_u4_wmma_ext_device returns 1
+ * when the current device runs the extended entries (gfx1151 and gfx1201,
+ * where they were measured), else 0; elsewhere no path selects or launches
+ * one. */
 typedef struct HipMatmulNBitsWmmaConfigDesc {
     int bm, bn, wt_m, wt_n, bk, swizzle_n;
     int fused;   /* 1: dequant fused into the WMMA kernel */
