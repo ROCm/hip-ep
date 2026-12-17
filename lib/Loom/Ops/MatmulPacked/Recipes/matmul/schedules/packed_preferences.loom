@@ -81,6 +81,12 @@ func.def public pure inline @hip_matmul_f32_rectangle(%format: index, %n: index,
   func.return %no : i1
 }
 
+// No projection uses the short-square F32 WMMA tile on this target.
+func.def public pure inline @hip_matmul_f32_short_square(%format: index, %n: index) -> (i1) {
+  %no = scalar.constant false : i1
+  func.return %no : i1
+}
+
 func.def public pure inline @hip_matmul_f32_iq_pair(%format: index, %n: index, %k: index) -> (i1) {
   %no = scalar.constant false : i1
   func.return %no : i1

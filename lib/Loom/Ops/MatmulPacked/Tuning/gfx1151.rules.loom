@@ -366,6 +366,23 @@ func.def public pure inline @hip_matmul_f32_rectangle(%format: index, %n: index,
   func.return %selected : i1
 }
 
+// Projections whose 8-16 rows use the short-square F32 WMMA tile. Its
+// 16-column tiles fill the 40 CUs where the WMMA row tile launches too few
+// workgroups: up to 3328 columns, the midpoint of the widest projection
+// where every measured decoder gained (2816) and the first where some lost
+// (3840: Q3_K, TQ1_0, IQ3_S). Decoders whose blocks split into halves keep
+// the row tile (slower from 2112 columns). Timed on Strix Halo at M 8/12/16
+// on 26 corpus shapes and 18 decoders (T48 step 3b).
+func.def public pure inline @hip_matmul_f32_short_square(%format: index, %n: index) -> (i1) {
+  %header, %halves = func.call pure @hip_decoder_block_caches(%format) : (index) -> (i1, i1)
+  %limit = index.constant 3328 : index
+  %narrow = index.cmp ule, %n, %limit : index
+  %yes = scalar.constant true : i1
+  %whole_blocks = scalar.xori %halves, %yes : i1
+  %eligible = scalar.andi %narrow, %whole_blocks : i1
+  func.return %eligible : i1
+}
+
 // Pair output columns only on shapes whose resident row measurements improve.
 // The command program retains the M16 WMMA cutoff and the plain F32 route.
 func.def public pure inline @hip_matmul_f32_iq_pair(%format: index, %n: index, %k: index) -> (i1) {
