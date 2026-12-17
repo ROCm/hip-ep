@@ -3,6 +3,7 @@
  * Licensed under the MIT License.
  */
 
+#include "Conversion/TorchToHip/CompileDevice.h"
 #include "Conversion/TorchToHip/Patterns.h"
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
@@ -42,11 +43,7 @@ bool supportedElement(Type element) {
 template <typename TorchOp>
 bool allocationOptions(TorchOp op, RankedTensorType type, bool inheritsDevice) {
   bool pin;
-  auto device =
-      op.getDevice().template getDefiningOp<Torch::ConstantDeviceOp>();
-  if ((device && device.getValue() != "cuda" &&
-       device.getValue() != "cuda:0") ||
-      (!device && !(inheritsDevice && isNone(op.getDevice()))) ||
+  if (!hip::pytorch::isCompileDevice(op.getDevice(), inheritsDevice) ||
       (!isNone(op.getLayout()) && !isInteger(op.getLayout(), 0)) ||
       (!isNone(op.getPinMemory()) &&
        (!matchPattern(op.getPinMemory(), Torch::m_TorchConstantBool(&pin)) ||

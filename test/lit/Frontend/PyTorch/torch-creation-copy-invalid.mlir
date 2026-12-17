@@ -55,11 +55,9 @@ module {
 
 // -----
 
-// FIXME(review): arange accepts any "cuda:N" (Constants.cpp starts_with
-// "cuda:"), unlike to.device (Tensor.cpp, only "cuda:0") and eye/empty
-// (Creation.cpp, "cuda" or "cuda:0"). The result is a hip.range on the
-// compile device, silently ignoring the requested device index. This case
-//
+// Every device-taking lowering shares one compile-device check: "cuda" or
+// "cuda:0" is accepted and any other ordinal is rejected, because the backend
+// compiles for device 0 only.
 module {
   func.func @arange_cuda1() -> !torch.vtensor<[5],si64> {
     %start = torch.constant.int 0
@@ -69,6 +67,8 @@ module {
     %none = torch.constant.none
     %false = torch.constant.bool false
     %device = torch.constant.device "cuda:1"
+    // expected-error@+2 {{requires an unpinned strided ROCm range}}
+    // expected-error@+1 {{failed to legalize operation 'torch.aten.arange.start_step'}}
     %r = torch.aten.arange.start_step %start, %end, %step, %long, %none, %device, %false : !torch.int, !torch.int, !torch.int, !torch.int, !torch.none, !torch.Device, !torch.bool -> !torch.vtensor<[5],si64>
     return %r : !torch.vtensor<[5],si64>
   }
