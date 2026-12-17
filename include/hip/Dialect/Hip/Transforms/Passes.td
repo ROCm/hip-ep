@@ -719,7 +719,9 @@ def QMoENextRouterPass
     operand types), the router of the second, a `hip.matmul_nbits` reading
     the second op's input and possibly flattened by a `tensor.collapse_shape`
     into its `router_probs`, is cloned to read the first op's input instead,
-    and the clone feeds the first op's `next_router_probs`. The residual
+    and the clone feeds the first op's `next_router_probs`. A router merged
+    with other matmuls of that input, whose columns a `tensor.extract_slice`
+    of the last dimension takes, is cloned whole with the slice. The residual
     stream changes little across one layer, so its top-k is a good guess at
     the experts the second op will route to, known one layer early; the
     runtime expert cache copies the guessed experts it lacks while the first

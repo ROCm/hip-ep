@@ -26,21 +26,67 @@ namespace mlir::hip {
 namespace {
 
 /// The router feeding `qmoe`'s router_probs: a hip.matmul_nbits reading the
-/// op's input, and the collapse_shape flattening it, if any.
+/// op's input, the extract_slice taking the router's columns when the matmul
+/// is merged with others that read the same input, and the collapse_shape
+/// flattening it, each if any.
 struct Router {
   MatMulNBitsOp matmul;
+  tensor::ExtractSliceOp slice;
   tensor::CollapseShapeOp collapse;
 };
+
+/// Whether `slice` takes a static range of the last dimension of its source,
+/// all of every other dimension, with unit strides and the same rank. A
+/// dynamic size counts as all of a dimension when it is that dimension of the
+/// source or of `input`, whose leading dimensions are the source's.
+bool isLastDimSlice(tensor::ExtractSliceOp slice, Value input) {
+  auto src = dyn_cast<RankedTensorType>(slice.getSource().getType());
+  RankedTensorType res = slice.getResultType();
+  if (!src || src.getRank() != res.getRank() || src.getRank() == 0)
+    return false;
+  const int64_t last = src.getRank() - 1;
+  for (int64_t d = 0; d <= last; ++d) {
+    if (slice.getStaticStrides()[d] != 1)
+      return false;
+    const int64_t off = slice.getStaticOffsets()[d];
+    const int64_t size = slice.getStaticSizes()[d];
+    if (d == last) {
+      if (ShapedType::isDynamic(off) || ShapedType::isDynamic(size))
+        return false;
+      continue;
+    }
+    if (off != 0)
+      return false;
+    if (!ShapedType::isDynamic(size) && size != src.getDimSize(d))
+      return false;
+    if (ShapedType::isDynamic(size)) {
+      auto sizeValue = dyn_cast<Value>(slice.getMixedSizes()[d]);
+      auto dim = sizeValue ? sizeValue.getDefiningOp<tensor::DimOp>()
+                           : tensor::DimOp();
+      std::optional<int64_t> idx = dim ? dim.getConstantIndex() : std::nullopt;
+      if (!dim || idx != d ||
+          (dim.getSource() != slice.getSource() && dim.getSource() != input))
+        return false;
+    }
+  }
+  return true;
+}
 
 std::optional<Router> matchRouter(QMoEOp qmoe) {
   Value probs = qmoe.getRouterProbs();
   auto collapse = probs.getDefiningOp<tensor::CollapseShapeOp>();
   Value logits = collapse ? collapse.getSrc() : probs;
+  auto slice = logits.getDefiningOp<tensor::ExtractSliceOp>();
+  if (slice) {
+    if (!isLastDimSlice(slice, qmoe.getInput()))
+      return std::nullopt;
+    logits = slice.getSource();
+  }
   auto matmul = logits.getDefiningOp<MatMulNBitsOp>();
   if (!matmul || matmul->getNumResults() != 1 ||
       matmul.getA() != qmoe.getInput())
     return std::nullopt;
-  return Router{matmul, collapse};
+  return Router{matmul, slice, collapse};
 }
 
 /// Whether `qmoe` meets the conditions hip-externalize-constants checks
@@ -99,6 +145,24 @@ bool addNextRouter(QMoEOp cur, QMoEOp next, DominanceInfo &dom, OpBuilder &b) {
   map.map(mm.getA(), x);
   map.map(mm.getOutput(), init);
   Value logits = b.clone(*mm, map)->getResult(0);
+  if (tensor::ExtractSliceOp slice = router->slice) {
+    const int64_t rank = outType.getRank();
+    SmallVector<OpFoldResult> offsets(rank, b.getIndexAttr(0));
+    SmallVector<OpFoldResult> sizes;
+    SmallVector<OpFoldResult> strides(rank, b.getIndexAttr(1));
+    for (int64_t d = 0; d + 1 < rank; ++d) {
+      if (outType.isDynamicDim(d))
+        sizes.push_back(
+            tensor::DimOp::create(b, slice.getLoc(), logits, d).getResult());
+      else
+        sizes.push_back(b.getIndexAttr(outType.getDimSize(d)));
+    }
+    offsets.back() = b.getIndexAttr(slice.getStaticOffsets().back());
+    sizes.push_back(b.getIndexAttr(slice.getStaticSizes().back()));
+    logits =
+        tensor::ExtractSliceOp::create(b, slice.getLoc(), slice.getResultType(),
+                                       logits, offsets, sizes, strides);
+  }
   if (tensor::CollapseShapeOp collapse = router->collapse)
     logits = tensor::CollapseShapeOp::create(
         b, collapse.getLoc(), collapse.getResultType(), logits,
