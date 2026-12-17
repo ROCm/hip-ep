@@ -255,16 +255,24 @@ struct MultiHeadAttentionOpLowering
 
     // The runtime reads the bias as 3 * hidden elements of the query type.
     // Pass its length when it is a rank-1 tensor of that type, and -1 for
-    // anything else so the runtime rejects it.
+    // anything else so the runtime rejects it. 0 means absent, so an empty
+    // bias is also passed as -1: an empty tensor arrives with a null pointer,
+    // which would otherwise look like no bias at all.
     Value biasLen = createI64Const(0);
     if (op.getBias()) {
       auto biasType = cast<MemRefType>(op.getBias().getType());
       if (biasType.getRank() == 1 &&
-          biasType.getElementType() == queryType.getElementType())
+          biasType.getElementType() == queryType.getElementType()) {
         biasLen = getMemRefDimSize(biasType, /*dimIdx=*/0, adaptor.getBias(),
                                    rewriter, loc);
-      else
+        Value zeroLen = createI64Const(0);
+        Value biasIsEmpty = LLVM::ICmpOp::create(
+            rewriter, loc, LLVM::ICmpPredicate::eq, biasLen, zeroLen);
+        biasLen = LLVM::SelectOp::create(rewriter, loc, biasIsEmpty,
+                                         createI64Const(-1), biasLen);
+      } else {
         biasLen = createI64Const(-1);
+      }
     }
 
     // === Build call ===

@@ -1125,7 +1125,9 @@ int wrap_group_query_attention_ring_f16(
 //                     the rank are 0); all 0 when the mask is absent, rank -1
 //                     when it is not int32
 //   bias_len        = bias.shape[0] for a rank-1 bias of the query's element
-//                     type, -1 for any other bias, 0 when absent
+//                     type, -1 for any other bias or an empty one, 0 when
+//                     absent (an empty bias has a null pointer, so 0 alone
+//                     cannot mean empty)
 //   key_batch / key_hidden = key.shape[0] / key.shape[2] (0 without key)
 //   value_batch / value_seq_len = value.shape[0] / value.shape[1] (0 without
 //                     value)

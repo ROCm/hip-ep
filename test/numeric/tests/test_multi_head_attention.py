@@ -515,3 +515,73 @@ class TestMultiHeadAttentionBiasAndMask:
         with pytest.raises(Exception):
             model_runner.backend.run(str(path), feeds)
         assert "score matrix is too large" in capfd.readouterr().err
+
+    def test_empty_key_padding_mask_rejected(self, model_runner, capfd):
+        """An empty [B, 0] mask must fail, not run unmasked.
+
+        An empty tensor arrives with a null device pointer. The runtime must
+        still see that a mask was supplied, so the mask extents are checked
+        and the call is refused.
+        """
+        batch, seq_q, seq_kv, num_heads, head_dim = 1, 1, 4, 2, 16
+        q, k, v = _qkv_inputs(batch, seq_q, seq_kv, num_heads, head_dim)
+        model = _make_mha_model(
+            batch,
+            seq_q,
+            seq_kv,
+            num_heads,
+            head_dim,
+            mask_shape=[batch, 0],
+        )
+        feeds = [q, k, v, np.zeros((batch, 0), np.int32)]
+        sub = model_runner._next_subdir("empty_mask")
+        path = sub / "model.onnx"
+        path.write_bytes(model.SerializeToString())
+        capfd.readouterr()
+        with pytest.raises(Exception):
+            model_runner.backend.run(str(path), feeds)
+        assert "unsupported key_padding_mask" in capfd.readouterr().err
+
+    def test_empty_bias_rejected(self, model_runner, capfd):
+        """An empty bias must fail, not be taken as no bias.
+
+        An empty tensor arrives with a null pointer, the same as an absent
+        bias. The lowering sends its length as -1 so the runtime refuses it.
+        """
+        batch, seq_q, seq_kv, num_heads, head_dim = 1, 1, 4, 2, 16
+        q, k, v = _qkv_inputs(batch, seq_q, seq_kv, num_heads, head_dim)
+        model = _make_mha_model(batch, seq_q, seq_kv, num_heads, head_dim, bias_len=0)
+        feeds = [q, k, v, np.zeros((0,), np.float16)]
+        sub = model_runner._next_subdir("empty_bias")
+        path = sub / "model.onnx"
+        path.write_bytes(model.SerializeToString())
+        capfd.readouterr()
+        with pytest.raises(Exception):
+            model_runner.backend.run(str(path), feeds)
+        assert "bias must be a rank-1 tensor" in capfd.readouterr().err
+
+    def test_decode_batch_over_grid_limit(self, model_runner):
+        """A decode with B above 65535 runs: no transpose launches with grid.y=B.
+
+        Sq = Skv = 1 skips the flash kernel and all four transposes, so the
+        batch is not limited by the 65535 grid cap. With one key the softmax
+        is 1 and each output row is its value.
+        """
+        batch, num_heads, head_dim = 65536, 1, 16
+        model = _make_mha_model(batch, 1, 1, num_heads, head_dim)
+        q, k, v = _qkv_inputs(batch, 1, 1, num_heads, head_dim)
+        actual, expected = model_runner.run_sample(model, [q, k, v])
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
+    def test_prefill_batch_over_grid_limit_rejected(self, model_runner, capfd):
+        """A prefill with B above 65535 still fails: its transposes use grid.y=B."""
+        batch, seq, num_heads, head_dim = 65536, 2, 1, 16
+        model = _make_mha_model(batch, seq, seq, num_heads, head_dim)
+        feeds = list(_qkv_inputs(batch, seq, seq, num_heads, head_dim))
+        sub = model_runner._next_subdir("prefill_batch_grid")
+        path = sub / "model.onnx"
+        path.write_bytes(model.SerializeToString())
+        capfd.readouterr()
+        with pytest.raises(Exception):
+            model_runner.backend.run(str(path), feeds)
+        assert "transpose grid" in capfd.readouterr().err

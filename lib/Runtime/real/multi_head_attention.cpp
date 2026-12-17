@@ -410,8 +410,12 @@ static int multi_head_attention_impl(
   // A rank-1 mask of 2B / 3B elements carries start offsets as well and is
   // not implemented. The kernel indexes the mask with these extents, so every
   // one must match the problem, not only the batch.
-  if (key_padding_mask) {
-    bool mask_ok = key_padding_mask_rank >= 1 && key_padding_mask_rank <= 3 &&
+  // An empty mask arrives with a null pointer, so the rank decides whether one
+  // was supplied: the lowering passes 0 when there is no mask. A supplied mask
+  // must have a device pointer and a valid shape.
+  if (key_padding_mask || key_padding_mask_rank != 0) {
+    bool mask_ok = key_padding_mask != nullptr &&
+                   key_padding_mask_rank >= 1 && key_padding_mask_rank <= 3 &&
                    key_padding_mask_dim0 == batch_size;
     if (mask_ok && key_padding_mask_rank == 2)
       mask_ok = key_padding_mask_dim1 == seq_len_kv;
@@ -524,8 +528,10 @@ static int multi_head_attention_impl(
     return -1;
   }
   // The bias is read as 3 * hidden elements of the query's type (the lowering
-  // passes -1 for a bias of another rank or element type).
-  if (bias && bias_len != 3 * hidden) {
+  // passes -1 for a bias of another rank, element type or length 0). An empty
+  // bias has a null pointer, so the length decides whether one was supplied:
+  // 0 with no pointer is an absent bias.
+  if ((bias || bias_len != 0) && bias_len != 3 * hidden) {
     fprintf(stderr,
             "error: [multi_head_attention] bias must be a rank-1 tensor of "
             "3*hidden=%lld elements of the query type (got length %lld)\n",
@@ -537,12 +543,15 @@ static int multi_head_attention_impl(
   // transpose_mid_dims_kernel indexes with a signed int,
   // src_off = batch_idx * per_batch + idx, where per_batch is Seq * N * H, so
   // the full Q/output and K/V element counts have to fit, not just one batch.
-  // The same launch uses grid.y = B, which the device caps at 65535. A wider
-  // extent would wrap the offset or fail the launch, so reject it here, before
-  // any workspace is sized or any kernel is launched.
+  // The same launch uses grid.y = B, which the device caps at 65535. Only the
+  // transposes launch that way, and they run only when Sq > 1 or Skv > 1, so a
+  // decode is not limited by B. A wider extent would wrap the offset or fail
+  // the launch, so reject it here, before any workspace is sized or any kernel
+  // is launched.
   {
     constexpr int64_t kMaxInt32 = std::numeric_limits<int32_t>::max();
     constexpr int64_t kMaxGridY = 65535;
+    const bool transposes = Sq > 1 || Skv > 1;
     // True when a * b fits in signed 32 bits. A zero factor indexes nothing.
     auto fits32 = [&](int64_t a, int64_t b) {
       if (a < 0 || b < 0)
@@ -563,7 +572,8 @@ static int multi_head_attention_impl(
     auto transposeLaunchFits = [&](int64_t seq) {
       return seq <= 1 || seq * hidden <= kMaxInt32 - kTransposeRound;
     };
-    if (B > kMaxGridY || N > kMaxInt32 || Sq > kMaxInt32 || Skv > kMaxInt32 ||
+    if ((transposes && B > kMaxGridY) || N > kMaxInt32 || Sq > kMaxInt32 ||
+        Skv > kMaxInt32 ||
         H > kMaxInt32 || hidden > kMaxInt32 || !fitsBatched(Sq) ||
         !fitsBatched(Skv) || !transposeLaunchFits(Sq) ||
         !transposeLaunchFits(Skv)) {
