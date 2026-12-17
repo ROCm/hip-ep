@@ -4923,11 +4923,16 @@ HIP_KERNEL_API int hip_varlen_causal_conv(
 // request whose range is empty or out of bounds leaves its state unchanged.
 // When it is null every request has T / batch tokens.
 // dk must be 32, 64, 128 or 256 and Hv a multiple of Hqk.
+// gate_f16 = 0: decay and beta are fp32 [T, Hv] (gate_stride and
+// gate_scratch are unused). gate_f16 = 1: they are fp16 with token stride
+// gate_stride >= Hv, e.g. the two halves of one [T, 2 * Hv] projection; when
+// the chunked prefill kernel runs, gate_scratch (2 * T * Hv fp32, or null to
+// use the recurrent kernel instead) receives fp32 copies.
 HIP_KERNEL_API int hip_gated_delta_net(
     void* stream,
     const void* qkv,
-    const float* decay,
-    const float* beta,
+    const void* decay,
+    const void* beta,
     const void* cumulative_sequence_length,
     const float* initial_state,
     const float* a_log,
@@ -4941,7 +4946,10 @@ HIP_KERNEL_API int hip_gated_delta_net(
     int64_t head_size_qk,
     int64_t head_size_v,
     float scale,
-    int element_size_bytes);
+    int element_size_bytes,
+    int gate_f16,
+    int64_t gate_stride,
+    void* gate_scratch);
 
 // GGML's GATED_DELTA_NET (llama.cpp's graphs), on the same recurrence: q and
 // k as given, the gate exp(gate), beta as given, scale 1/sqrt(head_size).
@@ -5420,7 +5428,8 @@ HIP_KERNEL_API int hip_kquant_mul_mat_id_weighted_sum_q8_1(
  * rows sorted by expert into `workspace` (hip_kquant_mmq_moe_workspace_bytes
  * of it) with their activations packed for MMQ by _prepare, then each
  * expert's tile products by _matmul into output [T, S, N]; one prepare
- * serves several matmuls of the same activations and ids. As for
+ * serves several matmuls of the same activations and ids, in stream order (a
+ * matmul lists its column tiles in the workspace). As for
  * hip_kquant_mul_mat_id_q8_1, expert ids out of range set `device_error_flag`
  * (_prepare) and their routes' outputs are NaN (_matmul). */
 HIP_KERNEL_API int hip_kquant_mmq_moe_is_supported(int64_t token_count,
@@ -5437,9 +5446,11 @@ HIP_KERNEL_API int hip_kquant_mmq_moe_prepare(
     int64_t expert_count, int64_t K, int format_id, void *workspace,
     void *device_error_flag);
 HIP_KERNEL_API int hip_kquant_mmq_moe_matmul(
-    void *stream, const void *workspace, const void *packed_weights,
-    float *output, int64_t token_count, int64_t selected_experts,
-    int64_t expert_count, int64_t N, int64_t K, int format_id);
+    void *stream, const void *workspace, const void *quantized_activations,
+    const void *packed_weights, float *output, int64_t token_count,
+    int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
+    int format_id);
+
 
 /* projected [T, S, N] times route_weights [T, S], added in route order. */
 HIP_KERNEL_API int hip_kquant_moe_weighted_sum_f32(
@@ -5454,22 +5465,29 @@ HIP_KERNEL_API int hip_kquant_matmul(
     float *output, int64_t M, int64_t N, int64_t K, int64_t batch_count,
     int format_id, void *q8_1_scratch, size_t q8_1_scratch_size);
 
-/* llama.cpp's quantized tile product (MMQ) on gfx1151, for at least 9 rows and
- * N a multiple of the format's row tile; K is a multiple of 256. MMQ-layout
- * activations need HIP_KQUANT_MMQ_PADDING_BYTES of addressable padding past
- * the last input tile (a tile of 128 rows of four Q8_1 blocks), and
- * hip_kquant_mmq_f32's F32 ones HIP_KQUANT_MMQ_F32_ALIGNMENT alignment. */
+/* llama.cpp's quantized tile product (MMQ) on gfx1151, for at least 9 rows;
+ * K is a multiple of 256, or for a format of 32-value blocks at least 256 and
+ * a multiple of 32 (a last part of 256 values run as a step shifted back
+ * into the rows). MMQ-layout activations hold a row in whole 128-value
+ * blocks and need HIP_KQUANT_MMQ_PADDING_BYTES of addressable padding past
+ * the last input tile (a tile of 128 rows of four Q8_1 blocks):
+ * hip_kquant_mmq_scratch_bytes of them for `rows` rows of K (0 on overflow),
+ * the size of an `mmq_scratch` below. hip_kquant_mmq_f32's F32 activations
+ * need HIP_KQUANT_MMQ_F32_ALIGNMENT alignment. */
 #define HIP_KQUANT_MMQ_PADDING_BYTES (128 * 4 * 36)
 #define HIP_KQUANT_MMQ_F32_ALIGNMENT 16
+HIP_KERNEL_API size_t hip_kquant_mmq_scratch_bytes(int64_t rows, int64_t K);
 
 HIP_KERNEL_API int hip_kquant_mmq_is_supported(int64_t M, int64_t N, int64_t K,
                                                int64_t batch_count,
                                                int format_id);
 
 /* Whether the product must start from standard Q8_1 blocks
- * (hip_kquant_mmq_from_q8_1) because the format reads their sums; otherwise
- * F32 activations may be quantized straight into the MMQ layout. */
-HIP_KERNEL_API int hip_kquant_mmq_reads_q8_1(int format_id);
+ * (hip_kquant_mmq_from_q8_1): the format reads their sums, or K has values
+ * past its whole 256-value steps; otherwise F32 activations may be quantized
+ * straight into the MMQ layout. hip_kquant_mmq_packed_q8_1 runs only where
+ * K is whole steps. */
+HIP_KERNEL_API int hip_kquant_mmq_reads_q8_1(int64_t K, int format_id);
 
 HIP_KERNEL_API int hip_kquant_mmq_packed_q8_1(void *stream,
                                               const void *mmq_activation,

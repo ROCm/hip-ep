@@ -104,9 +104,10 @@ jobs:
           echo "Merge-queue runs of ${{ github.sha }}: ${n:-0} -> tested=$tested"
           echo "tested=$tested" >> "$GITHUB_OUTPUT"
 
-  # The required check is the inner name gpu_test / test. Skipping this
-  # caller leaves that name unreported. A documentation-only diff still
-  # runs the callee, which records success without the GPU suites.
+  # The required check is the inner name gpu_test / test, the aggregate of
+  # the callee's GPU jobs. Skipping this caller leaves that name unreported.
+  # A documentation-only diff still runs the callee, which records success
+  # without the GPU suites.
   gpu_test:
     needs: [build_required, build_real, queue_tested]
     if: >-

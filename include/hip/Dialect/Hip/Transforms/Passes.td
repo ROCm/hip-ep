@@ -781,6 +781,10 @@ def PromoteStridedHipOperandsPass
     `hip.reverse` is skipped: its lowering reads the input through the memref
     descriptor, so promoting it would only add a copy.
 
+    `hip.gated_delta_net` reads f16 decay and beta through offset pointers
+    and one token stride, so two views that slice only the last axis of
+    contiguous buffers of the same width are not promoted.
+
     `hip.concat` reads each input from an offset-aware pointer, so contiguous
     views (identity strides with any offset) are not promoted. When promoting
     its strided inputs would launch at least one copy per input, the concat
