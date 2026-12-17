@@ -586,7 +586,10 @@ features such as `:xnack-` are ignored). On a multi-GPU host the cutoff therefor
 with `HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES`. The `-f32=` artifact
 suffix records the value that was resolved. On a chip with a larger last-level cache behind L2,
 scores between the two sizes stay on chip unfused as well, so the L2 size is
-a lower bound and not a tuned threshold.
+a lower bound and not a tuned threshold. gfx1151 is the one chip with a tuned
+default: 512 MiB, measured on sam2_tiny and sam2_large (f32), where the fused
+f32 kernel loses to the unfused gemms below that size
+(`defaultRocMlirAttentionF32MinScoreBytes`).
 A target that accelerates f32 lists it in `gemm-gemm-accel-types` and never
 reaches the cutoff. f16 and bf16 merge at every score size.
 
@@ -662,7 +665,7 @@ fusion switches.
 | `standalone-elementwise=<bool>` | `true`; `false` with `HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE=1` | Outlines a module that no anchor takes as an elementwise kernel. |
 | `int4-weights=<bool>` | on when rocMLIR autotuning is on | Takes packed-int4 weight dequantizes into the kernel. |
 | `attention=<bool>` | on, off with `HIPDNN_EP_ROCMLIR_NO_ATTENTION=1` | Merges gemm -> softmax -> gemm into one attention kernel. |
-| `attention-f32-min-score-bytes=<n>` | `HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES`, else the L2 cache size of the current HIP device when it is the target arch, else 0 | When `gemm-gemm-accel-types` lacks f32, f32 attention merges only when its score matrix is strictly larger than `n` bytes, and `n = 0` keeps it apart. An f32 listed there merges at any size, like f16. |
+| `attention-f32-min-score-bytes=<n>` | `HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES`, else the L2 cache size of the current HIP device when it is the target arch (512 MiB on gfx1151), else 0 | When `gemm-gemm-accel-types` lacks f32, f32 attention merges only when its score matrix is strictly larger than `n` bytes, and `n = 0` keeps it apart. An f32 listed there merges at any size, like f16. |
 
 ## Tests and tools
 

@@ -112,10 +112,16 @@ std::string resolveRocMlirArch();
 // runtime or device to ask.
 int64_t resolveRocMlirL2CacheBytes();
 
+// The attention-f32-min-score-bytes default for a device of chip `arch` with
+// `l2CacheBytes` of L2: the L2 size, except on gfx1151 where fusing pays only
+// for far larger scores (512 MiB, measured).
+int64_t defaultRocMlirAttentionF32MinScoreBytes(StringRef arch,
+                                                int64_t l2CacheBytes);
+
 // The attention-f32-min-score-bytes option for `arch`:
-// HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES when set, else the L2 size
-// of the current device when that device is `arch`, else 0.
-// rocMlirArtifactTarget records the value.
+// HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES when set, else
+// defaultRocMlirAttentionF32MinScoreBytes for the current device when that
+// device is `arch`, else 0. rocMlirArtifactTarget records the value.
 int64_t resolveRocMlirAttentionF32MinScoreBytes(StringRef arch);
 
 // The prefill-min-scores option of hip-decompose-multi-head-attention: an f16

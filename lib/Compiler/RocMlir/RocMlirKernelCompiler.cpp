@@ -40,6 +40,8 @@
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
 
+#include <algorithm>
+
 #ifdef HIPDNN_EP_LINK_HIP_HOST
 // Headers only -- see loadHipRuntimeSymbol below for why the HIP runtime
 // is resolved at call time rather than linked. Reached through rocMLIR's
@@ -428,6 +430,20 @@ int64_t resolveRocMlirL2CacheBytes() {
   return device ? device->l2CacheBytes : 0;
 }
 
+int64_t defaultRocMlirAttentionF32MinScoreBytes(StringRef arch,
+                                                int64_t l2CacheBytes) {
+  // gfx1151 runs f32 without matrix acceleration, and its last-level cache
+  // keeps scores far larger than L2 on chip between the unfused kernels. The
+  // fused f32 kernel only wins when the scores are much larger still: sam2_tiny
+  // (halo06, f32) 93.1 ms with the L2 cutoff, 71.5 ms never fused, 70.3 ms
+  // with this one; sam2_large 315.2 / 290.3 / 289.6 ms, where this cutoff keeps
+  // its three global attentions fused.
+  constexpr int64_t kGfx1151F32MinScoreBytes = 512LL * 1024 * 1024;
+  if (arch == "gfx1151")
+    return std::max(l2CacheBytes, kGfx1151F32MinScoreBytes);
+  return l2CacheBytes;
+}
+
 int64_t resolveRocMlirAttentionF32MinScoreBytes(StringRef arch) {
   std::string env =
       hip_get_env("HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES");
@@ -444,7 +460,8 @@ int64_t resolveRocMlirAttentionF32MinScoreBytes(StringRef arch) {
   std::optional<RocMlirDevice> device = queryRocMlirDevice();
   if (!device || device->arch != arch.split(':').first)
     return 0;
-  return device->l2CacheBytes;
+  return defaultRocMlirAttentionF32MinScoreBytes(device->arch,
+                                                 device->l2CacheBytes);
 }
 
 int64_t resolveRocMlirMhaPrefillMinScores() {

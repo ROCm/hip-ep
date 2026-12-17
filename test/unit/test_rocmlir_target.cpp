@@ -72,6 +72,20 @@ void testSelectNumCU() {
         "a device without a count leaves rock.num_cu unset");
 }
 
+void testAttentionF32DefaultCutoff() {
+  using mlir::hip::defaultRocMlirAttentionF32MinScoreBytes;
+  constexpr int64_t kL2 = 2 << 20;
+  check(defaultRocMlirAttentionF32MinScoreBytes("gfx1100", kL2) == kL2,
+        "other chips keep the L2 size as the f32 attention cutoff");
+  check(defaultRocMlirAttentionF32MinScoreBytes("gfx1151", kL2) == (512 << 20),
+        "gfx1151 fuses f32 attention only for scores beyond 512 MiB");
+  check(defaultRocMlirAttentionF32MinScoreBytes("gfx1151", 1 << 30) ==
+            (1 << 30),
+        "a larger L2 than the gfx1151 cutoff still wins");
+  check(defaultRocMlirAttentionF32MinScoreBytes("gfx1151", 0) == (512 << 20),
+        "a device that reports no L2 still gets the gfx1151 cutoff");
+}
+
 void testResolveNumCU() {
   setEnv("ROCK_ARCH", "gfx9999");
   check(mlir::hip::resolveRocMlirNumCU() == 0,
@@ -232,6 +246,7 @@ void testArtifactTargetFromOptions() {
 
 int main() {
   testSelectNumCU();
+  testAttentionF32DefaultCutoff();
   testResolveNumCU();
   testArtifactTarget();
   testArtifactTargetFromOptions();
