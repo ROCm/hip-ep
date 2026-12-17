@@ -19,9 +19,13 @@ __device__ inline float qdq8_dequantize(uint32_t b, float scale, int zp,
                                         int is_unsigned) {
   const int v = is_unsigned ? static_cast<int>(b & 0xFFu)
                             : static_cast<int>(static_cast<int8_t>(b));
-  return static_cast<float>(static_cast<int64_t>(v) -
-                            static_cast<int64_t>(zp)) *
-         scale;
+  // __fmul_rn: the product is rounded before the caller uses it, as when the
+  // standalone kernel stores it. A plain `*` can be contracted into the
+  // caller's add or subtract (fma), which rounds once and differs in the last
+  // bit.
+  return __fmul_rn(static_cast<float>(static_cast<int64_t>(v) -
+                                      static_cast<int64_t>(zp)),
+                   scale);
 }
 
 // Returns the stored byte in the low 8 bits.
