@@ -775,6 +775,7 @@ class PrimsShapeLowering : public OpConversionPattern<TorchOp> {
     SmallVector<ReassociationIndices> groups;
     SmallVector<int64_t> shape;
     int64_t rank = source.getRank();
+    constexpr bool expands = std::is_same_v<TorchOp, Torch::PrimsSplitDimOp>;
     if constexpr (std::is_same_v<TorchOp, Torch::PrimsCollapseOp>) {
       auto start = getAxis(op.getStart(), rank);
       auto end = getAxis(op.getEnd(), rank);
@@ -793,7 +794,7 @@ class PrimsShapeLowering : public OpConversionPattern<TorchOp> {
           groups.back().push_back(i);
         }
       }
-    } else {
+    } else if constexpr (std::is_same_v<TorchOp, Torch::PrimsSqueezeOp>) {
       SmallVector<int64_t> axes;
       if (!matchPattern(op.getDimensions(),
                         Torch::m_TorchListOfConstantInts(axes)))
@@ -819,15 +820,131 @@ class PrimsShapeLowering : public OpConversionPattern<TorchOp> {
           leading.push_back(i);
         }
       }
+    } else {
+      auto dim = getAxis(op.getDim(), rank);
+      int64_t outer;
+      if (failed(dim) ||
+          !matchPattern(op.getOuterLength(),
+                        Torch::m_TorchConstantInt(&outer)) ||
+          outer <= 0 || source.getDimSize(*dim) % outer != 0)
+        return rewriter.notifyMatchFailure(
+            op, "requires a constant split that divides the extent");
+      for (int64_t i = 0; i < rank; ++i) {
+        if (i < *dim) {
+          groups.push_back({i});
+          shape.push_back(source.getDimSize(i));
+        } else if (i == *dim) {
+          groups.push_back({i, i + 1});
+          shape.push_back(outer);
+          shape.push_back(source.getDimSize(i) / outer);
+        } else {
+          groups.push_back({i + 1});
+          shape.push_back(source.getDimSize(i));
+        }
+      }
     }
     if (shape != result.getShape())
       return rewriter.notifyMatchFailure(
           op, "result shape disagrees with the requested transform");
-    if (source == result)
+    if constexpr (expands)
+      rewriter.template replaceOpWithNewOp<tensor::ExpandShapeOp>(
+          op, result, input, groups);
+    else if (source == result)
       rewriter.replaceOp(op, input);
     else
       rewriter.template replaceOpWithNewOp<tensor::CollapseShapeOp>(
           op, result, input, groups);
+    return success();
+  }
+};
+
+// Lowers aten.pixel_shuffle (CRD order) as the ONNX DepthToSpace lowering does:
+//   expand   [..., C, H, W]         -> [..., C/r^2, r, r, H, W]
+//   transpose perm lead ++ (n, n+3, n+1, n+4, n+2)
+//                                    -> [..., C/r^2, H, r, W, r]
+//   collapse                         -> [..., C/r^2, H*r, W*r]
+// Leading axes pass through unchanged.
+class PixelShuffleLowering
+    : public OpConversionPattern<Torch::AtenPixelShuffleOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(Torch::AtenPixelShuffleOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Value input = adaptor.getSelf();
+    auto source = staticTensor(input);
+    auto result =
+        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    int64_t r;
+    if (!source || !result || !result.hasStaticShape() ||
+        source.getElementType() != result.getElementType() ||
+        source.getRank() < 3 ||
+        !matchPattern(op.getUpscaleFactor(), Torch::m_TorchConstantInt(&r)) ||
+        r < 1)
+      return rewriter.notifyMatchFailure(
+          op, "requires a static tensor of rank 3 or more and a constant "
+              "positive upscale factor");
+
+    int64_t n = source.getRank() - 3;
+    int64_t channels = source.getDimSize(n);
+    int64_t height = source.getDimSize(n + 1);
+    int64_t width = source.getDimSize(n + 2);
+    auto blocks = llvm::checkedMul(r, r);
+    auto outHeight = llvm::checkedMul(height, r);
+    auto outWidth = llvm::checkedMul(width, r);
+    if (!blocks || !outHeight || !outWidth || channels % *blocks != 0)
+      return rewriter.notifyMatchFailure(
+          op, "channels must divide by the squared upscale factor");
+    int64_t outChannels = channels / *blocks;
+
+    SmallVector<int64_t> lead(source.getShape().take_front(n));
+    SmallVector<int64_t> expected = lead;
+    expected.append({outChannels, *outHeight, *outWidth});
+    if (expected != result.getShape())
+      return rewriter.notifyMatchFailure(
+          op, "result shape disagrees with the upscale factor");
+
+    if (r == 1) {
+      rewriter.replaceOp(op, input);
+      return success();
+    }
+    Value context = getHipContext(op);
+    if (!context)
+      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+
+    Location loc = op.getLoc();
+    auto leadGroups = [&] {
+      SmallVector<ReassociationIndices> groups;
+      for (int64_t i = 0; i < n; ++i)
+        groups.push_back({i});
+      return groups;
+    };
+    auto expandGroups = leadGroups();
+    expandGroups.append({{n, n + 1, n + 2}, {n + 3}, {n + 4}});
+    SmallVector<int64_t> expandedShape = lead;
+    expandedShape.append({outChannels, r, r, height, width});
+    auto expandedType =
+        RankedTensorType::get(expandedShape, source.getElementType());
+    Value expanded = tensor::ExpandShapeOp::create(rewriter, loc, expandedType,
+                                                   input, expandGroups);
+
+    SmallVector<int64_t> perm;
+    for (int64_t i = 0; i < n; ++i)
+      perm.push_back(i);
+    perm.append({n, n + 3, n + 1, n + 4, n + 2});
+    SmallVector<int64_t> transposedShape = lead;
+    transposedShape.append({outChannels, height, r, width, r});
+    auto transposedType =
+        RankedTensorType::get(transposedShape, source.getElementType());
+    auto transposed =
+        hip::TransposeOp::create(rewriter, loc, context, expanded,
+                                 makeEmpty(rewriter, loc, transposedType),
+                                 rewriter.getI64ArrayAttr(perm));
+
+    auto collapseGroups = leadGroups();
+    collapseGroups.append({{n}, {n + 1, n + 2}, {n + 3, n + 4}});
+    rewriter.replaceOpWithNewOp<tensor::CollapseShapeOp>(
+        op, result, transposed->getResult(0), collapseGroups);
     return success();
   }
 };
@@ -841,10 +958,9 @@ class UnfoldLowering : public OpConversionPattern<Torch::AtenUnfoldOp> {
     auto type = staticTensor(input);
     auto result =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
-    if (!type || !result || type.getRank() > 7 ||
-        result.getElementType() != type.getElementType())
+    if (!type || !result || result.getElementType() != type.getElementType())
       return rewriter.notifyMatchFailure(
-          op, "requires supported static input rank and element type");
+          op, "requires a static input and a matching element type");
     auto axis = getAxis(op.getDimension(), type.getRank());
     int64_t size, step;
     if (failed(axis) ||
@@ -1063,7 +1179,8 @@ void hip::pytorch::populateLayoutPatterns(RewritePatternSet &patterns,
                RepeatLowering<Torch::AtenTileOp>, CatLowering, StackLowering,
                ConstantPadLowering, FlipLowering, RollLowering, UnfoldLowering,
                PrimsShapeLowering<Torch::PrimsCollapseOp>,
-               PrimsShapeLowering<Torch::PrimsSqueezeOp>, SplitLowering,
-               StaticListUnpack, UniqueConsecutiveLowering, EmptyLowering>(
-      converter, patterns.getContext());
+               PrimsShapeLowering<Torch::PrimsSqueezeOp>,
+               PrimsShapeLowering<Torch::PrimsSplitDimOp>, PixelShuffleLowering,
+               SplitLowering, StaticListUnpack, UniqueConsecutiveLowering,
+               EmptyLowering>(converter, patterns.getContext());
 }

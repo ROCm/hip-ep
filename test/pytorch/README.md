@@ -31,3 +31,12 @@ for an invalid Torch graph and parses a tensor-mode HIP Conv2d fixture.
 The sort fixtures check that every sort and argsort overload lowers to `hip.top_k`
 and that `stable=True` is rejected.
 It can run with the mock runtime and independently of `BUILD_HIP_UNIT_TESTS`.
+
+The test driver takes a fixture and an optional mode. Without a mode it checks
+that the fixture parses; with only a diagnostic it checks that parsing fails with
+that diagnostic. `--lower <op>` checks that the lowered module contains an op,
+`--expect-ir <text>` checks that the printed module contains the text,
+`--reject-ir <text>` checks that lowering succeeds and the printed module does
+not contain the text, and `--reject-lowering <diagnostic>` checks that lowering
+fails with the diagnostic. A failed check prints the diagnostics and, when
+lowering succeeded, the printed module.

@@ -64,6 +64,28 @@ class BooleanNotLowering : public OpConversionPattern<TorchOp> {
   }
 };
 
+// The structural checks of the Boolean binary lowerings: static Boolean
+// operands whose broadcast is the converted result. Sets `output` to the
+// converted result type. Supported ranks are checked later by the HIP lowering.
+template <typename TorchOp>
+LogicalResult matchBooleanBinary(TorchOp op, Value lhsValue, Value rhsValue,
+                                 const TypeConverter &converter,
+                                 ConversionPatternRewriter &rewriter,
+                                 RankedTensorType &output) {
+  auto lhs = dyn_cast<RankedTensorType>(lhsValue.getType());
+  auto rhs = dyn_cast<RankedTensorType>(rhsValue.getType());
+  output = converter.convertType<RankedTensorType>(op.getResult());
+  SmallVector<int64_t> shape;
+  if (!isStaticBooleanTensor(lhs) || !isStaticBooleanTensor(rhs) ||
+      !isStaticBooleanTensor(output) ||
+      !OpTrait::util::getBroadcastedShape(lhs.getShape(), rhs.getShape(),
+                                          shape) ||
+      shape != output.getShape())
+    return rewriter.notifyMatchFailure(
+        op, "requires static Boolean broadcast shapes");
+  return success();
+}
+
 template <typename TorchOp, typename HipOp>
 class BooleanBinaryLowering : public OpConversionPattern<TorchOp> {
   using Base = OpConversionPattern<TorchOp>;
@@ -75,24 +97,47 @@ class BooleanBinaryLowering : public OpConversionPattern<TorchOp> {
                   ConversionPatternRewriter &rewriter) const override {
     Value context = getHipContext(op);
     if (!context)
-      return op.emitOpError("requires a leading HIP context argument");
-    auto lhs = dyn_cast<RankedTensorType>(adaptor.getSelf().getType());
-    auto rhs = dyn_cast<RankedTensorType>(adaptor.getOther().getType());
-    auto output =
-        this->getTypeConverter()->template convertType<RankedTensorType>(
-            op.getResult());
-    SmallVector<int64_t> shape;
-    if (!isStaticBooleanTensor(lhs) || !isStaticBooleanTensor(rhs) ||
-        !isStaticBooleanTensor(output) || output.getRank() > 4 ||
-        !OpTrait::util::getBroadcastedShape(lhs.getShape(), rhs.getShape(),
-                                            shape) ||
-        shape != output.getShape())
-      return op.emitOpError(
-          "requires static Boolean broadcast shapes of rank up to four");
+      return rewriter.notifyMatchFailure(
+          op, "requires a leading HIP context argument");
+    RankedTensorType output;
+    if (failed(matchBooleanBinary(op, adaptor.getSelf(), adaptor.getOther(),
+                                  *this->getTypeConverter(), rewriter, output)))
+      return failure();
 
     auto init = makeEmpty(rewriter, op.getLoc(), output);
     auto lowered = HipOp::create(rewriter, op.getLoc(), context,
                                  adaptor.getSelf(), adaptor.getOther(), init);
+    rewriter.replaceOp(op, lowered->getResults());
+    return success();
+  }
+};
+
+// i1 holds 0/1, so A xor B is not(A == B), the same rule as the ONNX Xor
+// decomposition.
+template <typename TorchOp>
+class BooleanXorLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
+  using typename Base::OpAdaptor;
+
+  LogicalResult
+  matchAndRewrite(TorchOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Value context = getHipContext(op);
+    if (!context)
+      return rewriter.notifyMatchFailure(
+          op, "requires a leading HIP context argument");
+    RankedTensorType output;
+    if (failed(matchBooleanBinary(op, adaptor.getSelf(), adaptor.getOther(),
+                                  *this->getTypeConverter(), rewriter, output)))
+      return failure();
+
+    auto equal = hip::EqualOp::create(rewriter, op.getLoc(), context,
+                                      adaptor.getSelf(), adaptor.getOther(),
+                                      makeEmpty(rewriter, op.getLoc(), output));
+    auto lowered =
+        hip::NotOp::create(rewriter, op.getLoc(), context, equal->getResult(0),
+                           makeEmpty(rewriter, op.getLoc(), output));
     rewriter.replaceOp(op, lowered->getResults());
     return success();
   }
@@ -409,6 +454,8 @@ void populateElementwisePatterns(RewritePatternSet &patterns,
       BooleanBinaryLowering<Torch::AtenBitwiseOrTensorOp, hip::OrOp>,
       BooleanBinaryLowering<Torch::AtenBitwiseAndTensorOp, hip::AndOp>,
       BooleanBinaryLowering<Torch::Aten__And__TensorOp, hip::AndOp>,
+      BooleanXorLowering<Torch::AtenLogicalXorOp>,
+      BooleanXorLowering<Torch::AtenBitwiseXorTensorOp>,
       TensorComparisonLowering<Torch::AtenEqTensorOp, ScalarComparison::Equal>,
       TensorComparisonLowering<Torch::AtenNeTensorOp,
                                ScalarComparison::NotEqual>,

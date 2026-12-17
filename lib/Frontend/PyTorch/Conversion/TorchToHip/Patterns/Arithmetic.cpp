@@ -159,13 +159,14 @@ class BinaryLowering : public OpConversionPattern<TorchOp> {
              (element.isF32() &&
               (source.isF16() || source.isSignlessInteger(64)));
     };
-    const bool isIntegerMul = std::is_same_v<TorchOp, Torch::AtenMulTensorOp> &&
-                              element.isSignlessInteger(64);
+    constexpr bool mulOrSub = std::is_same_v<TorchOp, Torch::AtenMulTensorOp> ||
+                              std::is_same_v<TorchOp, Torch::AtenSubTensorOp>;
+    const bool isIntegerMulOrSub = mulOrSub && element.isSignlessInteger(64);
     const bool isHalfDivInteger =
         std::is_same_v<TorchOp, Torch::AtenDivTensorOp> && element.isF16() &&
         lhsType.getElementType().isF16() &&
         rhsType.getElementType().isSignlessInteger(64);
-    if ((!element.isF32() && !element.isF16() && !isIntegerMul) ||
+    if ((!element.isF32() && !element.isF16() && !isIntegerMulOrSub) ||
         !canPromote(lhsType.getElementType()) ||
         (!canPromote(rhsType.getElementType()) && !isHalfDivInteger))
       return op.emitOpError("unsupported result type or operand promotion");

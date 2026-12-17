@@ -125,6 +125,7 @@ void populateFrontendPatterns(RewritePatternSet &patterns,
   hip::pytorch::populateLayerNormPatterns(patterns, converter);
   hip::pytorch::populateLayoutPatterns(patterns, converter);
   hip::pytorch::populateMatmulPatterns(patterns, converter);
+  hip::pytorch::populateOperatorDecompositionPatterns(patterns, converter);
   hip::pytorch::populatePoolingPatterns(patterns, converter);
   hip::pytorch::populateReductionPatterns(patterns, converter);
   hip::pytorch::populateResamplingPatterns(patterns, converter);
@@ -260,12 +261,15 @@ std::string hip::pytorch::buildTorchCapabilityDocument() {
   llvm::json::Array structural;
   for (const auto &name : structuralNames)
     structural.push_back(name);
+  llvm::json::Array operators;
+  for (llvm::StringRef name : hip::pytorch::getLoweredTorchOperators())
+    operators.push_back(name);
   llvm::json::Array keepWhole;
   keepWhole.push_back(keepWholeOp);
   llvm::json::Object document{{"schema", 3},
                               {"lowered", std::move(lowered)},
                               {"keep_whole", std::move(keepWhole)},
-                              {"operators", llvm::json::Array{}},
+                              {"operators", std::move(operators)},
                               {"structural", std::move(structural)},
                               {"keep_whole_sha256", keepWholeHash()}};
   std::string text;

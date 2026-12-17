@@ -17,6 +17,7 @@ add_library(HipTorchToHip STATIC
   Patterns/LayerNorm.cpp
   Patterns/Layout.cpp
   Patterns/Matmul.cpp
+  Patterns/OperatorDecompositions.cpp
   Patterns/Pooling.cpp
   Patterns/Reductions.cpp
   Patterns/Resampling.cpp
@@ -28,6 +29,7 @@ add_library(HipTorchToHip STATIC
   Patterns/Tensor.cpp
   SourceDialects.cpp
   TargetDialects.cpp
+  TorchOperators.cpp
 )
 add_dependencies(HipTorchToHip HipDialectIR)
 target_compile_features(HipTorchToHip PRIVATE cxx_std_17)
