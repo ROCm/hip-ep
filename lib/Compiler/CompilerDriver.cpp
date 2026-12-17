@@ -515,6 +515,11 @@ bool CompilerDriver::runMLIRPasses(
   const bool overridePipeline = !customPipeline.empty();
 
   if (hipInput) {
+    // HIP-dialect input has a single fixed pipeline; the override is for the
+    // ONNX flow, so say so instead of ignoring it silently.
+    if (overridePipeline)
+      llvm::errs() << "WARNING: HIPDNN_EP_PIPELINE is ignored for HIP-dialect "
+                      "input.\n";
     mlir::hip::OnnxToHipPipelineOptions hipOpts;
     hipOpts.externalizeMinNumElements =
         mlir::hip::kDefaultExternalizeMinNumElements;
