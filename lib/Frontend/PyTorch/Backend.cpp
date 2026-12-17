@@ -30,6 +30,7 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -37,6 +38,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -219,6 +221,19 @@ void collectTensorMetadata(mlir::ModuleOp module, mlir::TypeRange types,
   module->setAttr(typesName, builder.getArrayAttr(elementTypes));
 }
 
+size_t tensorBytes(const TensorDesc &desc) {
+  size_t bytes = desc.elementSize;
+  for (const int64_t extent : desc.sizes)
+    bytes *= static_cast<size_t>(extent);
+  return bytes;
+}
+
+bool rangesOverlap(const void *a, size_t aBytes, const void *b, size_t bBytes) {
+  const auto x = reinterpret_cast<uintptr_t>(a);
+  const auto y = reinterpret_cast<uintptr_t>(b);
+  return x < y + bBytes && y < x + aBytes;
+}
+
 struct OutputBinding {
   void *const *data;
   const std::vector<TensorDesc> &descriptors;
@@ -246,6 +261,9 @@ struct hipep_pytorch_executable {
   ~hipep_pytorch_executable() {
     if (state)
       cleanup(state);
+    for (const auto &buffer : staging)
+      if (buffer.first)
+        (void)hipFree(buffer.first);
   }
 
   int device;
@@ -258,6 +276,9 @@ struct hipep_pytorch_executable {
   void (*setOutputAllocator)(void *, const output_allocator_t *) = nullptr;
   void *(*exchangeStream)(void *, void *) = nullptr;
   void *state = nullptr;
+  // Per-output device buffers that stand in for caller outputs overlapping an
+  // input, grown on demand and reused between runs.
+  std::vector<std::pair<void *, size_t>> staging;
   std::mutex mutex;
 };
 
@@ -491,6 +512,41 @@ int32_t hipep_pytorch_run_graph(hipep_pytorch_executable *executable,
       if (!outputs[index])
         throw std::invalid_argument("null PyTorch output buffer");
 
+    // Outputs may not overlap each other. An output that overlaps an input is
+    // computed into a staging buffer and copied back, because the graph may
+    // still read the input while it writes the result.
+    std::vector<void *> boundOutputs(outputs, outputs + outputCount);
+    std::vector<bool> staged(outputCount, false);
+    for (uint32_t index = 0; index < outputCount; ++index) {
+      const size_t bytes = tensorBytes(executable->outputs[index]);
+      for (uint32_t other = index + 1; other < outputCount; ++other)
+        if (rangesOverlap(outputs[index], bytes, outputs[other],
+                          tensorBytes(executable->outputs[other])))
+          throw std::invalid_argument("PyTorch output buffers overlap");
+      for (uint32_t in = 0; in < inputCount; ++in)
+        if (rangesOverlap(outputs[index], bytes, inputs[in],
+                          tensorBytes(executable->inputs[in]))) {
+          staged[index] = true;
+          break;
+        }
+    }
+    executable->staging.resize(outputCount);
+    for (uint32_t index = 0; index < outputCount; ++index) {
+      if (!staged[index])
+        continue;
+      const size_t bytes = tensorBytes(executable->outputs[index]);
+      auto &buffer = executable->staging[index];
+      if (buffer.second < bytes) {
+        if (buffer.first)
+          checkHip(hipFree(buffer.first), "release a staging buffer");
+        buffer = {nullptr, 0};
+        checkHip(hipMalloc(&buffer.first, bytes),
+                 "allocate an output staging buffer");
+        buffer.second = bytes;
+      }
+      boundOutputs[index] = buffer.first;
+    }
+
     // The runtime's state stream is non-null. Use HIP's explicit legacy-stream
     // handle for callers using the default stream.
     const auto hipStream =
@@ -504,7 +560,7 @@ int32_t hipep_pytorch_run_graph(hipep_pytorch_executable *executable,
       hipdnn_ep_set_current_stream(threadStream);
     });
 
-    OutputBinding binding{outputs, executable->outputs};
+    OutputBinding binding{boundOutputs.data(), executable->outputs};
     const output_allocator_t allocator{&binding, &OutputBinding::allocate};
     executable->setOutputAllocator(executable->state, &allocator);
     mlir_compilation::span_t boundInputs{tensors.data(), tensors.size()};
@@ -517,6 +573,12 @@ int32_t hipep_pytorch_run_graph(hipep_pytorch_executable *executable,
     }
     // The runtime may enqueue work after its last synchronization, and the
     // header promises the caller's stream is complete on return.
+    for (uint32_t index = 0; index < outputCount; ++index)
+      if (staged[index])
+        checkHip(hipMemcpyAsync(outputs[index], boundOutputs[index],
+                                tensorBytes(executable->outputs[index]),
+                                hipMemcpyDeviceToDevice, hipStream),
+                 "copy a staged output back");
     checkHip(hipStreamSynchronize(hipStream),
              "synchronize the caller's stream");
     return HIPEP_PYTORCH_OK;
