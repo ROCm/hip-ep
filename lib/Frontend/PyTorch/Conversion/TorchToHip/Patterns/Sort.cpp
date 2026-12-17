@@ -6,91 +6,135 @@
 #include "Patterns.h"
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 #include "torch-mlir/Dialect/Torch/Utils/Utils.h"
-#include "llvm/ADT/STLExtras.h"
 
-#include <utility>
+// Each Torch sort-family op maps 1:1 to one `hip.top_k`, as the ONNX TopK
+// conversion does: sort is top-k over the whole axis (k = size(dim),
+// largest = descending, sorted), argsort keeps its indices, topk maps its
+// arguments. Only structural preconditions are checked here; `hip.top_k`'s
+// lowering checks runtime support. `stable` maps like stable=False.
 
 using namespace mlir;
 namespace Torch = mlir::torch::Torch;
 
 namespace {
 
-/// Lowers a full-axis sort to an ascending `hip.top_k` over the last axis, and
-/// to a `hip.reverse` of its results for a descending sort so that NaNs lead as
-/// in Torch. Equal elements keep no defined order. Returns the sorted values
-/// and their indices.
-FailureOr<std::pair<Value, Value>>
-lowerFullAxisSort(Operation *op, Value input, Value dim, Value descending,
-                  RankedTensorType valuesType, RankedTensorType indicesType,
-                  ConversionPatternRewriter &rewriter) {
+FailureOr<int64_t> matchSortAxis(Operation *op, Value input, Value dim,
+                                 RankedTensorType valuesType,
+                                 RankedTensorType indicesType,
+                                 ConversionPatternRewriter &rewriter) {
+  auto inputType = dyn_cast<RankedTensorType>(input.getType());
+  if (!inputType)
+    return rewriter.notifyMatchFailure(op, "requires a ranked tensor input");
+  int64_t axis;
+  if (!matchPattern(dim, Torch::m_TorchConstantInt(&axis)))
+    return rewriter.notifyMatchFailure(op, "requires a constant dim");
+  axis = Torch::toPositiveDim(axis, inputType.getRank());
+  if (!Torch::isValidDim(axis, inputType.getRank()))
+    return rewriter.notifyMatchFailure(op,
+                                       "requires a dim inside the input rank");
+  if (!valuesType || !indicesType ||
+      valuesType.getRank() != inputType.getRank() ||
+      valuesType.getShape() != indicesType.getShape() ||
+      valuesType.getElementType() != inputType.getElementType() ||
+      !indicesType.getElementType().isSignlessInteger(64))
+    return rewriter.notifyMatchFailure(
+        op, "requires values of the input element type and i64 indices of one "
+            "shape");
+  return axis;
+}
+
+Value createConstantK(Location loc, int64_t k,
+                      ConversionPatternRewriter &rewriter) {
+  auto kType = RankedTensorType::get({}, rewriter.getI64Type());
+  auto kAttr = DenseElementsAttr::get(kType, APInt(64, k));
+  return hip::ConstantOp::create(rewriter, loc, kType, kAttr).getResult();
+}
+
+/// Creates the `hip.top_k`. `k` is the rank-0 i64 operand; `axisExtent` is the
+/// result extent on `axis`, an index attribute or an index value.
+hip::TopKOp createTopK(Operation *op, Value context, Value input, Value k,
+                       OpFoldResult axisExtent, int64_t axis, bool largest,
+                       bool sorted, RankedTensorType valuesType,
+                       RankedTensorType indicesType,
+                       ConversionPatternRewriter &rewriter) {
+  Location loc = op->getLoc();
+  auto init = [&](RankedTensorType type) -> Value {
+    SmallVector<Value> dynamicSizes;
+    for (int64_t i = 0, e = type.getRank(); i != e; ++i) {
+      if (!type.isDynamicDim(i))
+        continue;
+      if (i != axis) {
+        dynamicSizes.push_back(
+            tensor::DimOp::create(rewriter, loc, input, i).getResult());
+      } else if (auto attr = dyn_cast<Attribute>(axisExtent)) {
+        dynamicSizes.push_back(arith::ConstantIndexOp::create(
+            rewriter, loc, cast<IntegerAttr>(attr).getInt()));
+      } else {
+        dynamicSizes.push_back(cast<Value>(axisExtent));
+      }
+    }
+    return tensor::EmptyOp::create(rewriter, loc, type.getShape(),
+                                   type.getElementType(), dynamicSizes);
+  };
+  return hip::TopKOp::create(
+      rewriter, loc, TypeRange{valuesType, indicesType}, context, input, k,
+      init(valuesType), init(indicesType), rewriter.getI64IntegerAttr(axis),
+      rewriter.getBoolAttr(largest), rewriter.getBoolAttr(sorted));
+}
+
+FailureOr<Value> getHipContextArg(Operation *op,
+                                  ConversionPatternRewriter &rewriter) {
   auto function = op->getParentOfType<func::FuncOp>();
   if (!function || function.getNumArguments() == 0 ||
       !isa<hip::ContextType>(function.getArgument(0).getType()))
-    return op->emitOpError("requires a leading HIP context argument");
+    return rewriter.notifyMatchFailure(
+        op, "requires a leading HIP context argument");
+  return function.getArgument(0);
+}
 
-  auto inputType = dyn_cast<RankedTensorType>(input.getType());
-  if (!inputType || valuesType != inputType || !indicesType ||
-      indicesType.getShape() != inputType.getShape() ||
-      !indicesType.getElementType().isSignlessInteger(64) ||
-      !llvm::all_of(inputType.getShape(), [](int64_t d) { return d > 0; }) ||
-      (!inputType.getElementType().isF16() &&
-       !inputType.getElementType().isF32()))
-    return op->emitOpError(
-        "requires static FP16 or FP32 values and i64 indices");
-
-  int64_t rank = inputType.getRank();
-  int64_t axis;
+/// Sort over the whole axis: k = size(dim), built at run time when the axis
+/// is dynamic.
+FailureOr<hip::TopKOp> createFullSort(Operation *op, Value input, Value dim,
+                                      Value descending,
+                                      RankedTensorType valuesType,
+                                      RankedTensorType indicesType,
+                                      ConversionPatternRewriter &rewriter) {
+  FailureOr<Value> context = getHipContextArg(op, rewriter);
+  if (failed(context))
+    return failure();
   bool isDescending;
-  if (!matchPattern(dim, Torch::m_TorchConstantInt(&axis)) ||
-      !matchPattern(descending, Torch::m_TorchConstantBool(&isDescending)))
-    return op->emitOpError("requires a constant sort dim and descending flag");
-  if (axis < 0)
-    axis += rank;
-  if (rank < 1 || rank > 8 || axis != rank - 1)
-    return op->emitOpError("requires a last-axis sort of rank up to eight");
-  int64_t length = inputType.getDimSize(axis);
-  // The full GPU sorter supports NaNs. The small TopK selector does not
-  // order them, and the full sorter pads to a signed 32-bit power of two.
-  if (length <= 256 || length > (int64_t{1} << 30))
-    return op->emitOpError(
-        "requires a last axis supported by the full GPU sorter");
-
+  if (!matchPattern(descending, Torch::m_TorchConstantBool(&isDescending)))
+    return rewriter.notifyMatchFailure(op,
+                                       "requires a constant descending flag");
+  FailureOr<int64_t> axis =
+      matchSortAxis(op, input, dim, valuesType, indicesType, rewriter);
+  if (failed(axis))
+    return failure();
   Location loc = op->getLoc();
-  Value context = function.getArgument(0);
-  auto kType = RankedTensorType::get({}, rewriter.getI64Type());
-  auto kAttr = DenseElementsAttr::get(kType, APInt(64, length));
-  Value k = hip::ConstantOp::create(rewriter, loc, kType, kAttr).getResult();
-  auto empty = [&](RankedTensorType type) -> Value {
-    return tensor::EmptyOp::create(rewriter, loc, type.getShape(),
-                                   type.getElementType());
-  };
-  Value valuesInit = empty(valuesType);
-  Value indicesInit = empty(indicesType);
-  auto sorted = hip::TopKOp::create(
-      rewriter, loc, TypeRange{valuesType, indicesType}, context, input, k,
-      valuesInit, indicesInit, rewriter.getI64IntegerAttr(axis),
-      /*largest=*/rewriter.getBoolAttr(false),
-      /*sorted=*/rewriter.getBoolAttr(true));
-
-  // The GPU sorter always puts NaNs last. Reversing ascending order puts
-  // them first for descending Torch sort.
-  Value values = sorted->getResult(0);
-  Value indices = sorted->getResult(1);
-  if (isDescending) {
-    auto axes = rewriter.getI64ArrayAttr({axis});
-    values = hip::ReverseOp::create(rewriter, loc, context, values,
-                                    empty(valuesType), axes)
-                 ->getResult(0);
-    indices = hip::ReverseOp::create(rewriter, loc, context, indices,
-                                     empty(indicesType), axes)
-                  ->getResult(0);
+  int64_t extent = cast<RankedTensorType>(input.getType()).getDimSize(*axis);
+  Value k;
+  OpFoldResult axisExtent;
+  if (!ShapedType::isDynamic(extent)) {
+    k = createConstantK(loc, extent, rewriter);
+    axisExtent = rewriter.getIndexAttr(extent);
+  } else {
+    Value size = tensor::DimOp::create(rewriter, loc, input, *axis);
+    Value sizeI64 =
+        arith::IndexCastOp::create(rewriter, loc, rewriter.getI64Type(), size);
+    k = tensor::FromElementsOp::create(
+        rewriter, loc, RankedTensorType::get({}, rewriter.getI64Type()),
+        ValueRange{sizeI64});
+    axisExtent = size;
   }
-  return std::make_pair(values, indices);
+  return createTopK(op, *context, input, k, axisExtent, *axis,
+                    /*largest=*/isDescending, /*sorted=*/true, valuesType,
+                    indicesType, rewriter);
 }
 
 class TopkLowering : public OpConversionPattern<Torch::AtenTopkOp> {
@@ -99,29 +143,33 @@ class TopkLowering : public OpConversionPattern<Torch::AtenTopkOp> {
   matchAndRewrite(Torch::AtenTopkOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     Value input = adaptor.getSelf();
-    auto type = dyn_cast<RankedTensorType>(input.getType());
     auto valuesType =
         getTypeConverter()->convertType<RankedTensorType>(op->getResult(0));
     auto indicesType =
         getTypeConverter()->convertType<RankedTensorType>(op->getResult(1));
-    int64_t k, axis;
+    int64_t k;
     bool largest, sorted;
     if (!matchPattern(op.getK(), Torch::m_TorchConstantInt(&k)) ||
-        !matchPattern(op.getDim(), Torch::m_TorchConstantInt(&axis)) ||
         !matchPattern(op.getLargest(), Torch::m_TorchConstantBool(&largest)) ||
         !matchPattern(op.getSorted(), Torch::m_TorchConstantBool(&sorted)))
-      return op.emitOpError("requires constant topk arguments");
-    if (!type ||
-        !Torch::isValidDim(Torch::toPositiveDim(axis, type.getRank()),
-                           type.getRank()) ||
-        k != type.getDimSize(Torch::toPositiveDim(axis, type.getRank())))
-      return op.emitOpError(
-          "requires k equal to the length of the selected axis");
-    auto result = lowerFullAxisSort(op, input, op.getDim(), op.getLargest(),
-                                    valuesType, indicesType, rewriter);
-    if (failed(result))
+      return rewriter.notifyMatchFailure(
+          op, "requires constant k, largest and sorted");
+    FailureOr<Value> context = getHipContextArg(op, rewriter);
+    if (failed(context))
       return failure();
-    rewriter.replaceOp(op, ValueRange{result->first, result->second});
+    FailureOr<int64_t> axis = matchSortAxis(op, input, op.getDim(), valuesType,
+                                            indicesType, rewriter);
+    if (failed(axis))
+      return failure();
+    int64_t extent = cast<RankedTensorType>(input.getType()).getDimSize(*axis);
+    if (k < 0 || (!ShapedType::isDynamic(extent) && k > extent))
+      return rewriter.notifyMatchFailure(op,
+                                         "requires 0 <= k <= the axis extent");
+    hip::TopKOp topK = createTopK(op, *context, input,
+                                  createConstantK(op.getLoc(), k, rewriter),
+                                  rewriter.getIndexAttr(k), *axis, largest,
+                                  sorted, valuesType, indicesType, rewriter);
+    rewriter.replaceOp(op, topK->getResults());
     return success();
   }
 };
@@ -136,12 +184,12 @@ class SortLowering : public OpConversionPattern<Torch::AtenSortOp> {
         getTypeConverter()->convertType<RankedTensorType>(op->getResult(0));
     auto indicesType =
         getTypeConverter()->convertType<RankedTensorType>(op->getResult(1));
-    auto result = lowerFullAxisSort(op, adaptor.getSelf(), op.getDim(),
-                                    op.getDescending(), valuesType, indicesType,
-                                    rewriter);
-    if (failed(result))
+    auto topK =
+        createFullSort(op, adaptor.getSelf(), op.getDim(), op.getDescending(),
+                       valuesType, indicesType, rewriter);
+    if (failed(topK))
       return failure();
-    rewriter.replaceOp(op, ValueRange{result->first, result->second});
+    rewriter.replaceOp(op, (*topK)->getResults());
     return success();
   }
 };
@@ -152,25 +200,28 @@ class ArgsortLowering : public OpConversionPattern<Torch::AtenArgsortOp> {
   LogicalResult
   matchAndRewrite(Torch::AtenArgsortOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto valuesType = dyn_cast<RankedTensorType>(adaptor.getSelf().getType());
-    if (!valuesType)
-      return op.emitOpError("requires a ranked tensor input");
     auto indicesType =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
-    auto result = lowerFullAxisSort(op, adaptor.getSelf(), op.getDim(),
-                                    op.getDescending(), valuesType, indicesType,
-                                    rewriter);
-    if (failed(result))
+    auto inputType = dyn_cast<RankedTensorType>(adaptor.getSelf().getType());
+    RankedTensorType valuesType =
+        inputType && indicesType
+            ? RankedTensorType::get(indicesType.getShape(),
+                                    inputType.getElementType())
+            : RankedTensorType();
+    auto topK =
+        createFullSort(op, adaptor.getSelf(), op.getDim(), op.getDescending(),
+                       valuesType, indicesType, rewriter);
+    if (failed(topK))
       return failure();
-    rewriter.replaceOp(op, result->second);
+    rewriter.replaceOp(op, (*topK)->getResult(1));
     return success();
   }
 };
 
 /// The pinned Torch dialect has no op for the `.stable` overloads, so they
-/// arrive as `torch.operator`. The FX importer names them fully qualified
-/// (`torch.aten.sort.stable`); the short form is accepted too. Operands are
-/// self, stable, dim, descending.
+/// arrive as `torch.operator`; matchAtenOperator accepts the importer's fully
+/// qualified name (`torch.aten.sort.stable`) and the short form. Operands are
+/// self, stable, dim, descending. `stable` maps like stable=False.
 class StableSortOperatorLowering
     : public OpConversionPattern<Torch::OperatorOp> {
   using OpConversionPattern::OpConversionPattern;
@@ -178,41 +229,34 @@ class StableSortOperatorLowering
   LogicalResult
   matchAndRewrite(Torch::OperatorOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    StringRef name = op.getName();
-    name.consume_front("torch.");
-    bool isSort = name == "aten.sort.stable";
-    bool isArgsort = name == "aten.argsort.stable";
-    if ((!isSort && !isArgsort) || op->getNumOperands() != 4 ||
-        op->getNumResults() != (isSort ? 2 : 1) || op->getNumRegions() != 0)
+    bool isSort = hip::pytorch::matchAtenOperator(op, "aten.sort.stable", 4, 2);
+    if (!isSort &&
+        !hip::pytorch::matchAtenOperator(op, "aten.argsort.stable", 4, 1))
       return failure();
-
-    bool stable = false;
-    if (!isa<Torch::NoneType>(op->getOperand(1).getType()) &&
-        !matchPattern(op->getOperand(1), Torch::m_TorchConstantBool(&stable)))
-      return op->emitOpError("requires a constant stable flag");
-    if (stable)
-      return op->emitOpError(
-          "stable=True is not supported: hip.top_k does not keep equal "
-          "elements in input order");
 
     ValueRange self = adaptor.getODSOperands(0).front();
     if (self.size() != 1)
-      return failure();
-    RankedTensorType valuesType =
-        isSort ? getTypeConverter()->convertType<RankedTensorType>(
-                     op->getResult(0))
-               : dyn_cast<RankedTensorType>(self.front().getType());
+      return rewriter.notifyMatchFailure(op,
+                                         "requires one converted self tensor");
     auto indicesType = getTypeConverter()->convertType<RankedTensorType>(
         op->getResult(isSort ? 1 : 0));
-    auto result =
-        lowerFullAxisSort(op, self.front(), op->getOperand(2),
-                          op->getOperand(3), valuesType, indicesType, rewriter);
-    if (failed(result))
+    auto inputType = dyn_cast<RankedTensorType>(self.front().getType());
+    RankedTensorType valuesType;
+    if (isSort)
+      valuesType =
+          getTypeConverter()->convertType<RankedTensorType>(op->getResult(0));
+    else if (inputType && indicesType)
+      valuesType = RankedTensorType::get(indicesType.getShape(),
+                                         inputType.getElementType());
+    auto topK =
+        createFullSort(op, self.front(), op->getOperand(2), op->getOperand(3),
+                       valuesType, indicesType, rewriter);
+    if (failed(topK))
       return failure();
     if (isSort)
-      rewriter.replaceOp(op, ValueRange{result->first, result->second});
+      rewriter.replaceOp(op, (*topK)->getResults());
     else
-      rewriter.replaceOp(op, result->second);
+      rewriter.replaceOp(op, (*topK)->getResult(1));
     return success();
   }
 };

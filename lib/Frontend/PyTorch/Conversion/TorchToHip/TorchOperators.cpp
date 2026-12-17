@@ -18,7 +18,12 @@ namespace {
 
 // Sorted. Each name is lowered by one of the patterns under Patterns/.
 constexpr llvm::StringLiteral loweredTorchOperators[] = {
-    "aten._weight_norm", "aten.concat", "aten.diff", "aten.upsample_linear1d",
+    "aten._weight_norm",
+    "aten.argsort.stable",
+    "aten.concat",
+    "aten.diff",
+    "aten.sort.stable",
+    "aten.upsample_linear1d",
     "aten.upsample_linear1d.vec"};
 
 } // namespace

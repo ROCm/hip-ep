@@ -97,13 +97,8 @@ add_test(NAME HipPyTorch.LowerActivations
   COMMAND test-pytorch-target-dialects
     "${CMAKE_CURRENT_SOURCE_DIR}/torch-activations.mlir" --lower hip.sigmoid
 )
-add_test(NAME HipPyTorch.LowerSort
-  COMMAND test-pytorch-target-dialects
-    "${CMAKE_CURRENT_SOURCE_DIR}/torch-sort.mlir" --lower hip.reverse
-)
 set_tests_properties(
   HipPyTorch.LowerActivations
-  HipPyTorch.LowerSort
   HipPyTorch.LowerElementwiseMath
   HipPyTorch.LowerPositionalMath
   HipPyTorch.LowerStaticLayouts
@@ -303,9 +298,6 @@ set_tests_properties(HipPyTorch.LowerMaxPoolUnusedIndices PROPERTIES LABELS pyto
 add_test(NAME HipPyTorch.LowerAdaptivePoolUnusedIndices COMMAND test-pytorch-target-dialects
   "${CMAKE_CURRENT_SOURCE_DIR}/torch-adaptive-maxpool-dead-indices.mlir" --lower hip.pool)
 set_tests_properties(HipPyTorch.LowerAdaptivePoolUnusedIndices PROPERTIES LABELS pytorch)
-add_test(NAME HipPyTorch.LowerTopkFullAxis COMMAND test-pytorch-target-dialects
-  "${CMAKE_CURRENT_SOURCE_DIR}/torch-topk-full-static.mlir" --lower hip.top_k)
-set_tests_properties(HipPyTorch.LowerTopkFullAxis PROPERTIES LABELS pytorch)
 add_test(NAME HipPyTorch.LowerStableMath COMMAND test-pytorch-target-dialects
   "${CMAKE_CURRENT_SOURCE_DIR}/torch-port-stable-math.mlir" --lower hip.log)
 set_tests_properties(HipPyTorch.LowerStableMath PROPERTIES LABELS pytorch)
@@ -431,28 +423,49 @@ add_pytorch_target_dialects_test(HipPyTorch.RejectIntegerXor
   torch-unmapped-integer-xor.mlir --reject-lowering
   "failed to legalize operation 'torch.aten.bitwise_xor.Tensor'")
 
-add_test(NAME HipPyTorch.LowerSortStable COMMAND test-pytorch-target-dialects
-  "${CMAKE_CURRENT_SOURCE_DIR}/torch-sort-stable.mlir" --lower hip.top_k)
-add_test(NAME HipPyTorch.LowerSortStableShortName COMMAND test-pytorch-target-dialects
-  "${CMAKE_CURRENT_SOURCE_DIR}/torch-sort-stable-short-name.mlir" --lower hip.top_k)
-add_test(NAME HipPyTorch.LowerArgsort COMMAND test-pytorch-target-dialects
-  "${CMAKE_CURRENT_SOURCE_DIR}/torch-argsort.mlir" --lower hip.top_k)
-add_test(NAME HipPyTorch.LowerSortStableDescending COMMAND test-pytorch-target-dialects
-  "${CMAKE_CURRENT_SOURCE_DIR}/torch-sort-stable.mlir" --lower hip.reverse)
-add_test(NAME HipPyTorch.LowerArgsortDescending COMMAND test-pytorch-target-dialects
-  "${CMAKE_CURRENT_SOURCE_DIR}/torch-argsort.mlir" --lower hip.reverse)
-add_test(NAME HipPyTorch.RejectStableSort COMMAND test-pytorch-target-dialects
-  "${CMAKE_CURRENT_SOURCE_DIR}/torch-sort-stable-true.mlir"
-  --reject-lowering "does not keep equal elements in input order")
-add_test(NAME HipPyTorch.RejectStableArgsort COMMAND test-pytorch-target-dialects
-  "${CMAKE_CURRENT_SOURCE_DIR}/torch-argsort-stable-true.mlir"
-  --reject-lowering "does not keep equal elements in input order")
-add_test(NAME HipPyTorch.RejectShortArgsort COMMAND test-pytorch-target-dialects
-  "${CMAKE_CURRENT_SOURCE_DIR}/torch-argsort-short-axis.mlir"
-  --reject-lowering "requires a last axis supported by the full GPU sorter")
-set_tests_properties(
-  HipPyTorch.LowerSortStable HipPyTorch.LowerSortStableShortName HipPyTorch.LowerArgsort
-  HipPyTorch.LowerSortStableDescending HipPyTorch.LowerArgsortDescending
-  HipPyTorch.RejectStableSort HipPyTorch.RejectStableArgsort
-  HipPyTorch.RejectShortArgsort
-  PROPERTIES LABELS pytorch)
+add_pytorch_target_dialects_test(HipPyTorch.LowerSort
+  torch-sort.mlir --lower "hip.top_k")
+add_pytorch_target_dialects_test(HipPyTorch.LowerSortDescending
+  torch-sort.mlir --expect-ir "{axis = 1 : i64}")
+add_pytorch_target_dialects_test(HipPyTorch.LowerSortK
+  torch-sort.mlir --expect-ir "dense<17821> : tensor<i64>")
+add_pytorch_target_dialects_test(HipPyTorch.LowerSortNoReverse
+  torch-sort.mlir --reject-ir "hip.reverse")
+add_pytorch_target_dialects_test(HipPyTorch.LowerSortStable
+  torch-sort-stable.mlir --lower "hip.top_k")
+add_pytorch_target_dialects_test(HipPyTorch.LowerSortStableAscending
+  torch-sort-stable.mlir --expect-ir "{axis = 1 : i64, largest = false}")
+add_pytorch_target_dialects_test(HipPyTorch.LowerSortStableDescending
+  torch-sort-stable.mlir --reject-ir "hip.reverse")
+add_pytorch_target_dialects_test(HipPyTorch.LowerSortStableShortName
+  torch-sort-stable-short-name.mlir --lower "hip.top_k")
+add_pytorch_target_dialects_test(HipPyTorch.LowerSortStableTrue
+  torch-sort-stable-true.mlir --lower "hip.top_k")
+add_pytorch_target_dialects_test(HipPyTorch.LowerArgsort
+  torch-argsort.mlir --lower "hip.top_k")
+add_pytorch_target_dialects_test(HipPyTorch.LowerArgsortDescending
+  torch-argsort.mlir --reject-ir "hip.reverse")
+add_pytorch_target_dialects_test(HipPyTorch.LowerArgsortLargest
+  torch-argsort.mlir --expect-ir "{axis = 1 : i64}")
+add_pytorch_target_dialects_test(HipPyTorch.LowerSortLeadingAxis
+  torch-sort-leading-axis.mlir --expect-ir "{axis = 0 : i64}")
+add_pytorch_target_dialects_test(HipPyTorch.LowerSortDtypes
+  torch-sort-dtypes.mlir --lower "hip.top_k")
+add_pytorch_target_dialects_test(HipPyTorch.LowerSortDynamic
+  torch-sort-dynamic.mlir --expect-ir "tensor.from_elements")
+add_pytorch_target_dialects_test(HipPyTorch.LowerArgsortStableTrue
+  torch-argsort-stable-true.mlir --lower "hip.top_k")
+add_pytorch_target_dialects_test(HipPyTorch.LowerArgsortShortAxis
+  torch-argsort-short-axis.mlir --lower "hip.top_k")
+add_pytorch_target_dialects_test(HipPyTorch.LowerTopkFullAxis
+  torch-topk-full-static.mlir --lower "hip.top_k")
+add_pytorch_target_dialects_test(HipPyTorch.LowerTopkPartial
+  torch-topk-partial.mlir --expect-ir "{axis = 1 : i64, largest = false, sorted = false}")
+add_pytorch_target_dialects_test(HipPyTorch.LowerTopkPartialK
+  torch-topk-partial.mlir --expect-ir "dense<5> : tensor<i64>")
+add_pytorch_target_dialects_test(HipPyTorch.LowerTopkDynamic
+  torch-topk-dynamic.mlir --expect-ir "tensor.dim")
+add_pytorch_target_dialects_test(HipPyTorch.RejectInvalidTopkK
+  torch-invalid-topk-k.mlir --reject-lowering "failed to legalize operation 'torch.aten.topk'")
+add_pytorch_target_dialects_test(HipPyTorch.RejectUnmappedSortDim
+  torch-unmapped-sort-dim.mlir --reject-lowering "failed to legalize operation 'torch.aten.sort'")
