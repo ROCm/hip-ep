@@ -3474,18 +3474,19 @@ HIP_KERNEL_API int hip_matmul_nbits_quant_act_i8(
  * hip_matmul_nbits_quant_act_i8's output for A at block size 32
  * (a_qb_scratch >= K bytes, a_scale_scratch >= K/32 floats).
  *   B[s]      : packed int4 [N[s], K/2]
- *   scales[s] : fp16 [N[s], ceil(K/block_size)]
+ *   scales[s] : fp16 [N[s], K/block_size[s]]
  *   zp_u8     : nullptr (symmetric, zero point 8), or per segment the
- *               unpacked uint8 zero points [N[s], ceil(K/block_size)]; every
+ *               unpacked uint8 zero points [N[s], K/block_size[s]]; every
  *               segment must then have one
  *   out[s]    : fp16 [N[s]] (SiLU epilogue: out[0] only)
- *   block_size: a power of two >= 32 that divides K
+ *   block_size[s]: a power of two >= 32 that divides K; segments may differ
+ *               except under the SiLU epilogue
  * Returns a hipError_t; hipErrorInvalidValue for an unsupported group.
  */
 HIP_KERNEL_API int hip_matmul_nbits_dp4a_group(
     void* stream, const void* A, int nseg, const void* const* B,
     const void* const* scales, const void* const* zp_u8, void* const* out,
-    const int64_t* N, int64_t K, int64_t block_size, int epilogue,
+    const int64_t* N, int64_t K, const int64_t* block_size, int epilogue,
     int quantize_a, void* a_qb_scratch, void* a_scale_scratch);
 
 /**
@@ -3509,7 +3510,7 @@ HIP_KERNEL_API int hip_matmul_nbits_dp4a_group(
 HIP_KERNEL_API int hip_matmul_nbits_dp4a_group_rows(
     void* stream, const void* A, int64_t M, int nseg, const void* const* B,
     const void* const* scales, const void* const* zp_u8, void* const* out,
-    const int64_t* N, int64_t K, int64_t block_size, int epilogue,
+    const int64_t* N, int64_t K, const int64_t* block_size, int epilogue,
     int quantize_a, void* a_qb_scratch, void* a_scale_scratch);
 
 /* 1 when hip_matmul_nbits_dp4a_group_rows takes this shape, else 0: 2..8

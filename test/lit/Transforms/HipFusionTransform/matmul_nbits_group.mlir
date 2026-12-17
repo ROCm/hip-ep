@@ -370,6 +370,110 @@ func.func @norm_feeds_group_padded_block(%ctx: !hip.context, %x: tensor<1x1x96xf
 
 // -----
 
+// Members with different block sizes, each a power of two >= 32 dividing K,
+// form one group that records every member's block size, and read the norm's
+// copy like any other group.
+// CHECK-LABEL: func.func @norm_feeds_mixed_block_group
+// CHECK:         %[[N:.*]]:4 = hip.skip_rms_norm
+// CHECK-SAME:      quant_block_size = 32
+// CHECK:         hip.matmul_nbits_group(%{{.*}}) ins(%[[N]]#0 : tensor<1x1x128xf16>)
+// CHECK-SAME:      weights(%arg4, %arg6 :
+// CHECK-SAME:      quantized(%[[N]]#2, %[[N]]#3 : tensor<1x1x128xi8>, tensor<1x1x4xf32>)
+// CHECK-SAME:      block_size = 64 : i64, block_sizes = array<i64: 64, 32>
+// CHECK-NOT:     hip.matmul_nbits(
+func.func @norm_feeds_mixed_block_group(%ctx: !hip.context, %x: tensor<1x1x128xf16>,
+                                        %r: tensor<1x1x128xf16>, %gamma: tensor<128xf16>,
+                                        %bq: tensor<64x2x32xui8>, %sq: tensor<64x2xf16>,
+                                        %bk: tensor<32x4x16xui8>, %sk: tensor<32x4xf16>)
+    -> (tensor<1x1x64xf16>, tensor<1x1x32xf16>, tensor<1x1x128xf16>) {
+  %ey = tensor.empty() : tensor<1x1x128xf16>
+  %es = tensor.empty() : tensor<1x1x128xf16>
+  %y, %sum = hip.skip_rms_norm(%ctx)
+      ins(%x, %r, %gamma : tensor<1x1x128xf16>, tensor<1x1x128xf16>, tensor<128xf16>)
+      outs(%ey, %es : tensor<1x1x128xf16>, tensor<1x1x128xf16>)
+      {epsilon = 1.0e-05 : f32} : tensor<1x1x128xf16>, tensor<1x1x128xf16>
+  %eq = tensor.empty() : tensor<1x1x64xf16>
+  %q = hip.matmul_nbits(%ctx) ins(%y, %bq, %sq :
+      tensor<1x1x128xf16>, tensor<64x2x32xui8>, tensor<64x2xf16>)
+      outs(%eq : tensor<1x1x64xf16>)
+      {K = 128 : i64, N = 64 : i64, bits = 4 : i64, block_size = 64 : i64,
+       accuracy_level = 4 : i64, zp_elem_size = 0 : i64} : tensor<1x1x64xf16>
+  %ek = tensor.empty() : tensor<1x1x32xf16>
+  %k = hip.matmul_nbits(%ctx) ins(%y, %bk, %sk :
+      tensor<1x1x128xf16>, tensor<32x4x16xui8>, tensor<32x4xf16>)
+      outs(%ek : tensor<1x1x32xf16>)
+      {K = 128 : i64, N = 32 : i64, bits = 4 : i64, block_size = 32 : i64,
+       accuracy_level = 4 : i64, zp_elem_size = 0 : i64} : tensor<1x1x32xf16>
+  return %q, %k, %sum : tensor<1x1x64xf16>, tensor<1x1x32xf16>, tensor<1x1x128xf16>
+}
+
+// -----
+
+// A block size that does not divide K keeps the members apart when the
+// other's block size differs.
+// CHECK-LABEL: func.func @mixed_block_padded_not_grouped
+// CHECK-NOT:     hip.matmul_nbits_group
+// CHECK:         hip.matmul_nbits(
+// CHECK:         hip.matmul_nbits(
+func.func @mixed_block_padded_not_grouped(%ctx: !hip.context, %x: tensor<1x1x96xf16>,
+                                          %bq: tensor<64x2x32xui8>, %sq: tensor<64x2xf16>,
+                                          %bk: tensor<32x3x16xui8>, %sk: tensor<32x3xf16>)
+    -> (tensor<1x1x64xf16>, tensor<1x1x32xf16>) {
+  %eq = tensor.empty() : tensor<1x1x64xf16>
+  %q = hip.matmul_nbits(%ctx) ins(%x, %bq, %sq :
+      tensor<1x1x96xf16>, tensor<64x2x32xui8>, tensor<64x2xf16>)
+      outs(%eq : tensor<1x1x64xf16>)
+      {K = 96 : i64, N = 64 : i64, bits = 4 : i64, block_size = 64 : i64,
+       accuracy_level = 4 : i64, zp_elem_size = 0 : i64} : tensor<1x1x64xf16>
+  %ek = tensor.empty() : tensor<1x1x32xf16>
+  %k = hip.matmul_nbits(%ctx) ins(%x, %bk, %sk :
+      tensor<1x1x96xf16>, tensor<32x3x16xui8>, tensor<32x3xf16>)
+      outs(%ek : tensor<1x1x32xf16>)
+      {K = 96 : i64, N = 32 : i64, bits = 4 : i64, block_size = 32 : i64,
+       accuracy_level = 4 : i64, zp_elem_size = 0 : i64} : tensor<1x1x32xf16>
+  return %q, %k : tensor<1x1x64xf16>, tensor<1x1x32xf16>
+}
+
+// -----
+
+// The SiLU epilogue computes both weights in one K step, so a gate/up pair
+// with different block sizes is grouped as two outputs and the SiLU chain
+// stays outside the group.
+// CHECK-LABEL: func.func @gate_up_mixed_block_concat
+// CHECK:         %[[G:.*]]:2 = hip.matmul_nbits_group
+// CHECK-SAME:      block_sizes = array<i64: 64, 32>
+// CHECK-NOT:     epilogue = 1
+// CHECK:         hip.swiglu(%{{.*}}) ins(%[[G]]#0, %[[G]]#1
+func.func @gate_up_mixed_block_concat(%ctx: !hip.context, %x: tensor<1x1x128xf16>,
+                                      %bg: tensor<128x2x32xui8>, %sg: tensor<128x2xf16>,
+                                      %bu: tensor<128x4x16xui8>, %su: tensor<128x4xf16>)
+    -> tensor<1x1x128xf16> {
+  %eg = tensor.empty() : tensor<1x1x128xf16>
+  %g = hip.matmul_nbits(%ctx) ins(%x, %bg, %sg :
+      tensor<1x1x128xf16>, tensor<128x2x32xui8>, tensor<128x2xf16>)
+      outs(%eg : tensor<1x1x128xf16>)
+      {K = 128 : i64, N = 128 : i64, bits = 4 : i64, block_size = 64 : i64,
+       accuracy_level = 4 : i64, zp_elem_size = 0 : i64} : tensor<1x1x128xf16>
+  %eu = tensor.empty() : tensor<1x1x128xf16>
+  %u = hip.matmul_nbits(%ctx) ins(%x, %bu, %su :
+      tensor<1x1x128xf16>, tensor<128x4x16xui8>, tensor<128x4xf16>)
+      outs(%eu : tensor<1x1x128xf16>)
+      {K = 128 : i64, N = 128 : i64, bits = 4 : i64, block_size = 32 : i64,
+       accuracy_level = 4 : i64, zp_elem_size = 0 : i64} : tensor<1x1x128xf16>
+  %es = tensor.empty() : tensor<1x1x128xf16>
+  %s = hip.sigmoid(%ctx) ins(%g : tensor<1x1x128xf16>)
+      outs(%es : tensor<1x1x128xf16>) : tensor<1x1x128xf16>
+  %em = tensor.empty() : tensor<1x1x128xf16>
+  %gs = hip.mul(%ctx) ins(%g, %s : tensor<1x1x128xf16>, tensor<1x1x128xf16>)
+      outs(%em : tensor<1x1x128xf16>) -> tensor<1x1x128xf16>
+  %ey = tensor.empty() : tensor<1x1x128xf16>
+  %y = hip.mul(%ctx) ins(%gs, %u : tensor<1x1x128xf16>, tensor<1x1x128xf16>)
+      outs(%ey : tensor<1x1x128xf16>) -> tensor<1x1x128xf16>
+  return %y : tensor<1x1x128xf16>
+}
+
+// -----
+
 // hip.hyper_connection_pre_mix feeding a group writes the quantized copy of
 // its output the same way.
 // CHECK-LABEL: func.func @pre_mix_feeds_group
@@ -645,6 +749,41 @@ func.func @sliced_group_member(%ctx: !hip.context, %x: tensor<1x1x64xf16>,
       tensor<1x1x64xf16>, tensor<64x2x16xui8>, tensor<64x2xf16>)
       outs(%e0 : tensor<1x1x64xf16>)
       {K = 64 : i64, N = 64 : i64, bits = 4 : i64, block_size = 32 : i64,
+       accuracy_level = 4 : i64, zp_elem_size = 0 : i64} : tensor<1x1x64xf16>
+  %e1 = tensor.empty() : tensor<1x1x16xf16>
+  %z = hip.matmul_nbits(%ctx) ins(%x, %b1, %s1 :
+      tensor<1x1x64xf16>, tensor<16x2x16xui8>, tensor<16x2xf16>)
+      outs(%e1 : tensor<1x1x16xf16>)
+      {K = 64 : i64, N = 16 : i64, bits = 4 : i64, block_size = 32 : i64,
+       accuracy_level = 4 : i64, zp_elem_size = 0 : i64} : tensor<1x1x16xf16>
+  %lo = tensor.extract_slice %y[0, 0, 0] [1, 1, 32] [1, 1, 1]
+      : tensor<1x1x64xf16> to tensor<1x1x32xf16>
+  %hi = tensor.extract_slice %y[0, 0, 32] [1, 1, 32] [1, 1, 1]
+      : tensor<1x1x64xf16> to tensor<1x1x32xf16>
+  return %lo, %hi, %z : tensor<1x1x32xf16>, tensor<1x1x32xf16>, tensor<1x1x16xf16>
+}
+
+// -----
+
+// Splitting a mixed-block group keeps each slice's block size.
+// CHECK-LABEL: func.func @sliced_mixed_block_group_member
+// CHECK:         %[[G:.*]]:3 = hip.matmul_nbits_group(
+// CHECK-SAME:      weights(%arg2, %arg2, %arg4 :
+// CHECK-SAME:      N = [32, 32, 16]
+// CHECK-SAME:      block_size = 64 : i64, block_sizes = array<i64: 64, 64, 32>
+// CHECK-SAME:      row_offsets = array<i64: 0, 32, 0>
+// CHECK-NOT:     tensor.extract_slice
+// CHECK:         return %[[G]]#0, %[[G]]#1, %[[G]]#2
+func.func @sliced_mixed_block_group_member(%ctx: !hip.context,
+                               %x: tensor<1x1x64xf16>,
+                               %b0: tensor<64x1x32xui8>, %s0: tensor<64x1xf16>,
+                               %b1: tensor<16x2x16xui8>, %s1: tensor<16x2xf16>)
+    -> (tensor<1x1x32xf16>, tensor<1x1x32xf16>, tensor<1x1x16xf16>) {
+  %e0 = tensor.empty() : tensor<1x1x64xf16>
+  %y = hip.matmul_nbits(%ctx) ins(%x, %b0, %s0 :
+      tensor<1x1x64xf16>, tensor<64x1x32xui8>, tensor<64x1xf16>)
+      outs(%e0 : tensor<1x1x64xf16>)
+      {K = 64 : i64, N = 64 : i64, bits = 4 : i64, block_size = 64 : i64,
        accuracy_level = 4 : i64, zp_elem_size = 0 : i64} : tensor<1x1x64xf16>
   %e1 = tensor.empty() : tensor<1x1x16xf16>
   %z = hip.matmul_nbits(%ctx) ins(%x, %b1, %s1 :

@@ -1604,9 +1604,9 @@ struct GroupRun {
   int rc_self = -1, rc_copy = -1;
   Bytes self, copy;
 };
-static GroupRun runGroup(const void* dA, const std::vector<Segment>& segs, int K, int gs,
-                         int epi, const void* copy_q = nullptr,
-                         const void* copy_s = nullptr) {
+static GroupRun runGroup(const void* dA, const std::vector<Segment>& segs, int K,
+                         const std::vector<int64_t>& gs, int epi,
+                         const void* copy_q = nullptr, const void* copy_s = nullptr) {
   const int nseg = static_cast<int>(segs.size());
   const void* B[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
   const void* S[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
@@ -1634,7 +1634,7 @@ static GroupRun runGroup(const void* dA, const std::vector<Segment>& segs, int K
   };
   GroupRun r;
   r.rc_self = hip_matmul_nbits_dp4a_group(nullptr, dA, nseg, B, S, zero ? Z : nullptr, O, N,
-                                          K, gs, epi, 1, q, s);
+                                          K, gs.data(), epi, 1, q, s);
   r.self = outputs();
   HIP_CHECK(hipMemset(q, 0, K));
   HIP_CHECK(hipMemset(s, 0, K / 32 * sizeof(float)));
@@ -1645,7 +1645,7 @@ static GroupRun runGroup(const void* dA, const std::vector<Segment>& segs, int K
     HIP_CHECK(static_cast<hipError_t>(hip_matmul_nbits_quant_act_i8(nullptr, dA, 1, K, 32, q, s)));
   }
   r.rc_copy = hip_matmul_nbits_dp4a_group(nullptr, dA, nseg, B, S, zero ? Z : nullptr, O, N,
-                                          K, gs, epi, 0, q, s);
+                                          K, gs.data(), epi, 0, q, s);
   r.copy = outputs();
   for (int i = 0; i < nseg; ++i) {
     HIP_CHECK(hipFree(const_cast<void*>(B[i])));
@@ -1718,7 +1718,8 @@ static void dp4aGroup() {
         std::vector<Segment> segs;
         for (int n : sh.N) segs.push_back(makeSegment(n, sh.K, gs, zero, ++seed, A));
         void* dA = upload(A);
-        const GroupRun r = runGroup(dA, segs, sh.K, gs, sh.epi);
+        const GroupRun r =
+            runGroup(dA, segs, sh.K, std::vector<int64_t>(segs.size(), gs), sh.epi);
         double rel_l2 = 0.0;
         const int errors = r.rc_self == 0 ? refErrors(r.self, segs, sh.epi, rel_l2) : -1;
         std::string widths;
@@ -1736,6 +1737,41 @@ static void dp4aGroup() {
         HIP_CHECK(hipFree(dA));
       }
 
+  // Segments with their own block sizes: a finer-grained small projection next
+  // to wider siblings.
+  {
+    struct Mixed { int K; std::vector<int> N; std::vector<int64_t> gs; };
+    const Mixed mixed[] = {
+        {2560, {8192, 4096, 32, 32}, {64, 64, 32, 32}},
+        {2560, {5120, 640, 4096}, {64, 32, 64}},
+        {1024, {512, 136, 264}, {128, 32, 64}},
+    };
+    for (const auto& mx : mixed)
+      for (bool zero : {false, true}) {
+        const auto A = randHalf(mx.K, ++seed, -0.5f, 0.5f);
+        std::vector<Segment> segs;
+        for (size_t i = 0; i < mx.N.size(); ++i)
+          segs.push_back(makeSegment(mx.N[i], mx.K, static_cast<int>(mx.gs[i]), zero, ++seed, A));
+        void* dA = upload(A);
+        const GroupRun r = runGroup(dA, segs, mx.K, mx.gs, HIP_MATMUL_GROUP_EPI_CONCAT);
+        double rel_l2 = 0.0;
+        const int errors =
+            r.rc_self == 0 ? refErrors(r.self, segs, HIP_MATMUL_GROUP_EPI_CONCAT, rel_l2) : -1;
+        std::string widths;
+        for (size_t i = 0; i < mx.N.size(); ++i)
+          widths += (i ? "+" : "") + std::to_string(mx.N[i]) + "/gs" + std::to_string(mx.gs[i]);
+        char what[192];
+        std::snprintf(what, sizeof(what),
+                      "dp4a_group mixed block sizes N=%s K=%d zp=%d rc=%d/%d relL2=%.3e copy %s",
+                      widths.c_str(), mx.K, zero, r.rc_self, r.rc_copy, rel_l2,
+                      r.self == r.copy ? "equal" : "DIFFERS");
+        verdict(r.rc_self == 0 && r.rc_copy == 0 && errors == 0 && rel_l2 < 2e-2 &&
+                    r.self == r.copy,
+                what);
+        HIP_CHECK(hipFree(dA));
+      }
+  }
+
   // A producer's copy fed to the group: the norm's output row is A.
   for (int epi : {HIP_MATMUL_GROUP_EPI_CONCAT, HIP_MATMUL_GROUP_EPI_SILU_MUL}) {
     constexpr int K = 2560;
@@ -1751,7 +1787,7 @@ static void dp4aGroup() {
     std::memcpy(A.data(), a.data(), a.size());
     std::vector<Segment> segs;
     for (int n : {768, 768}) segs.push_back(makeSegment(n, K, 32, false, ++seed, A));
-    const GroupRun r = runGroup(dA, segs, K, 32, epi, q, s);
+    const GroupRun r = runGroup(dA, segs, K, {32, 32}, epi, q, s);
     char what[160];
     std::snprintf(what, sizeof(what),
                   "dp4a_group %s from skip_rms_norm_quant copy K=%d rc=%d/%d/%d copy %s",
@@ -1765,17 +1801,21 @@ static void dp4aGroup() {
   {
     const void* B[2] = {};
     void* O[2] = {};
-    struct Bad { const char* why; int nseg; int64_t N0, N1, K, gs; int epi; };
+    struct Bad { const char* why; int nseg; int64_t N0, N1, K, gs0, gs1; int epi; };
     const Bad bad[] = {
-        {"silu_mul unequal N", 2, 640, 512, 1024, 32, HIP_MATMUL_GROUP_EPI_SILU_MUL},
-        {"block_size 48", 1, 640, 0, 960, 48, HIP_MATMUL_GROUP_EPI_CONCAT},
-        {"K not a multiple of block_size", 1, 640, 0, 1056, 64, HIP_MATMUL_GROUP_EPI_CONCAT},
-        {"5 segments", 5, 640, 640, 1024, 32, HIP_MATMUL_GROUP_EPI_CONCAT},
+        {"silu_mul unequal N", 2, 640, 512, 1024, 32, 32, HIP_MATMUL_GROUP_EPI_SILU_MUL},
+        {"silu_mul unequal block sizes", 2, 640, 640, 1024, 32, 64,
+         HIP_MATMUL_GROUP_EPI_SILU_MUL},
+        {"block_size 48", 1, 640, 0, 960, 48, 48, HIP_MATMUL_GROUP_EPI_CONCAT},
+        {"K not a multiple of block_size", 1, 640, 0, 1056, 64, 64, HIP_MATMUL_GROUP_EPI_CONCAT},
+        {"second block_size 16", 2, 640, 640, 1024, 32, 16, HIP_MATMUL_GROUP_EPI_CONCAT},
+        {"5 segments", 5, 640, 640, 1024, 32, 32, HIP_MATMUL_GROUP_EPI_CONCAT},
     };
     for (const auto& c : bad) {
       const int64_t N[2] = {c.N0, c.N1};
+      const int64_t gs[2] = {c.gs0, c.gs1};
       const int rc = hip_matmul_nbits_dp4a_group(nullptr, nullptr, c.nseg, B, B, nullptr, O, N,
-                                                 c.K, c.gs, c.epi, 0, nullptr, nullptr);
+                                                 c.K, gs, c.epi, 0, nullptr, nullptr);
       char what[128];
       std::snprintf(what, sizeof(what), "dp4a_group refuses %s rc=%d", c.why, rc);
       verdict(rc == hipErrorInvalidValue, what);
@@ -1827,19 +1867,24 @@ static void dp4aGroupRows() {
   const char* mode_env = std::getenv("HIPDNN_MATMUL_AUTOTUNE_MODE");
   const bool lookup = !mode_env || std::strcmp(mode_env, "lookup") == 0;
   unsigned seed = 12000;
+  // gs 0: segments alternate between block sizes 64 and 32.
   for (const auto& sh : shapes)
-    for (int gs : {32, 128})
+    for (int gs : {32, 128, 0})
       for (bool zero : {false, true}) {
         const int max_m = *std::max_element(sh.M.begin(), sh.M.end());
         const auto A = randHalf(static_cast<size_t>(max_m) * sh.K, ++seed, -0.5f, 0.5f);
+        const int nseg = static_cast<int>(sh.N.size());
+        std::vector<int64_t> gss(nseg);
+        for (int s = 0; s < nseg; ++s) gss[s] = gs ? gs : (s % 2 ? 32 : 64);
         std::vector<Segment> segs;
-        for (int n : sh.N) segs.push_back(makeSegment(n, sh.K, gs, zero, ++seed, A));
-        const int nseg = static_cast<int>(segs.size());
+        for (int s = 0; s < nseg; ++s)
+          segs.push_back(makeSegment(sh.N[s], sh.K, static_cast<int>(gss[s]), zero, ++seed, A));
         // refs[s][m]: segment s, row m.
         std::vector<std::vector<std::vector<float>>> refs(nseg);
         for (int s = 0; s < nseg; ++s)
           for (int m = 0; m < max_m; ++m)
-            refs[s].push_back(segmentRef(segs[s], sh.K, gs, A.data() + static_cast<size_t>(m) * sh.K));
+            refs[s].push_back(segmentRef(segs[s], sh.K, static_cast<int>(gss[s]),
+                                         A.data() + static_cast<size_t>(m) * sh.K));
         void* dA = upload(A);
         const void* B[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
         const void* S[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
@@ -1862,7 +1907,8 @@ static void dp4aGroupRows() {
           for (int s = 0; s < nseg; ++s)
             HIP_CHECK(hipMemset(O[s], 0xFF, static_cast<size_t>(max_m) * segs[s].N * sizeof(__half)));
           const int rc = hip_matmul_nbits_dp4a_group_rows(nullptr, dA, M, nseg, B, S,
-                                                          zero ? Z : nullptr, O, N, sh.K, gs,
+                                                          zero ? Z : nullptr, O, N, sh.K,
+                                                          gss.data(),
                                                           HIP_MATMUL_GROUP_EPI_CONCAT,
                                                           /*quantize_a=*/1, q, sc);
           std::vector<Bytes> got(nseg);
@@ -1880,7 +1926,7 @@ static void dp4aGroupRows() {
               HIP_CHECK(hipMemset(O[s], 0xFF, static_cast<size_t>(max_m) * segs[s].N * sizeof(__half)));
             if (rc_copy == 0)
               rc_copy = hip_matmul_nbits_dp4a_group_rows(nullptr, nullptr, M, nseg, B, S,
-                                                         zero ? Z : nullptr, O, N, sh.K, gs,
+                                                         zero ? Z : nullptr, O, N, sh.K, gss.data(),
                                                          HIP_MATMUL_GROUP_EPI_CONCAT, /*quantize_a=*/0, q2, s2);
             for (int s = 0; s < nseg; ++s)
               copy_same = copy_same &&
@@ -1904,18 +1950,20 @@ static void dp4aGroupRows() {
               }
             HIP_CHECK(hipMemset(O[s], 0xFF, static_cast<size_t>(max_m) * segs[s].N * sizeof(__half)));
             rc_single |= hip_matmul_nbits_dp4a(nullptr, dA, B[s], S[s], Z[s], nullptr, O[s], M,
-                                               segs[s].N, sh.K, gs, q, sc);
+                                               segs[s].N, sh.K, gss[s], q, sc);
             same = same &&
                    got[s] == download(O[s], static_cast<size_t>(M) * segs[s].N * sizeof(__half));
           }
           const double rel_l2 = ssr > 0.0 ? std::sqrt(ssd / ssr) : std::sqrt(ssd);
           char what[192];
           std::snprintf(what, sizeof(what),
-                        "dp4a_group_rows M=%d N=%s K=%d gs=%d zp=%d rc=%d/%d/%d relL2=%.3e "
+                        "dp4a_group_rows M=%d N=%s K=%d gs=%s zp=%d rc=%d/%d/%d relL2=%.3e "
                         "per-segment %s copy %s",
-                        M, widths.c_str(), sh.K, gs, zero, rc, rc_single, rc_copy, rel_l2,
+                        M, widths.c_str(), sh.K,
+                        gs == 32 ? "32" : gs == 128 ? "128" : "64/32", zero, rc, rc_single,
+                        rc_copy, rel_l2,
                         same ? "equal" : lookup ? "DIFFERS" : "differs (tuned config)",
-                        gs != 32 ? "n/a" : copy_same ? "equal" : "DIFFERS");
+                        copy_same ? "equal" : "DIFFERS");
           verdict(rc == 0 && rc_single == 0 && rc_copy == 0 && copy_same && errors == 0 &&
                       rel_l2 < 2e-2 && (same || !lookup),
                   what);
@@ -1945,8 +1993,9 @@ static void dp4aGroupRows() {
     };
     for (const auto& c : bad) {
       const int64_t N[2] = {640, 640};
+      const int64_t gs[2] = {c.gs, c.gs};
       const int rc = hip_matmul_nbits_dp4a_group_rows(nullptr, nullptr, c.M, c.nseg, B, B,
-                                                      nullptr, O, N, c.K, c.gs,
+                                                      nullptr, O, N, c.K, gs,
                                                       HIP_MATMUL_GROUP_EPI_CONCAT,
                                                       /*quantize_a=*/1, nullptr, nullptr);
       const bool takes = hip_matmul_nbits_dp4a_group_rows_supported(c.M, c.K, c.gs) != 0;
@@ -2007,6 +2056,7 @@ static void dp4aGroupRowsSilu() {
         const void* Z[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {zero ? upload(segs[0].zp) : nullptr,
                                                         zero ? upload(segs[1].zp) : nullptr};
         const int64_t N[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {sh.N, sh.N};
+        const int64_t gss[2] = {gs, gs};
         void* out = alloc(on * sizeof(__half));
         void* gate = alloc(on * sizeof(__half));
         void* up = alloc(on * sizeof(__half));
@@ -2017,7 +2067,7 @@ static void dp4aGroupRowsSilu() {
           void* O[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {out, nullptr};
           HIP_CHECK(hipMemset(out, 0xFF, on * sizeof(__half)));
           const int rc = hip_matmul_nbits_dp4a_group_rows(nullptr, dA, M, 2, B, S, zero ? Z : nullptr, O,
-                                                          N, sh.K, gs, HIP_MATMUL_GROUP_EPI_SILU_MUL,
+                                                          N, sh.K, gss, HIP_MATMUL_GROUP_EPI_SILU_MUL,
                                                           /*quantize_a=*/1, q, sc);
           const Bytes got = download(out, bytes);
           // The path it replaces.
@@ -2035,7 +2085,7 @@ static void dp4aGroupRowsSilu() {
             HIP_CHECK(hipMemset(out, 0xFF, on * sizeof(__half)));
             if (rc_copy == 0)
               rc_copy = hip_matmul_nbits_dp4a_group_rows(nullptr, nullptr, M, 2, B, S, zero ? Z : nullptr,
-                                                         O, N, sh.K, gs, HIP_MATMUL_GROUP_EPI_SILU_MUL,
+                                                         O, N, sh.K, gss, HIP_MATMUL_GROUP_EPI_SILU_MUL,
                                                          /*quantize_a=*/0, q, sc);
             copy_same = got == download(out, bytes);
           }
@@ -2076,12 +2126,16 @@ static void dp4aGroupRowsSilu() {
   {
     const void* B[3] = {};
     void* O[3] = {};
-    struct Bad { const char* why; int nseg; int64_t N0, N1; };
-    const Bad bad[] = {{"unequal N", 2, 640, 512}, {"3 segments", 3, 640, 640}, {"1 segment", 1, 640, 640}};
+    struct Bad { const char* why; int nseg; int64_t N0, N1, gs1; };
+    const Bad bad[] = {{"unequal N", 2, 640, 512, 32},
+                       {"unequal block sizes", 2, 640, 640, 64},
+                       {"3 segments", 3, 640, 640, 32},
+                       {"1 segment", 1, 640, 640, 32}};
     for (const auto& c : bad) {
       const int64_t N[3] = {c.N0, c.N1, c.N1};
+      const int64_t gs[3] = {32, c.gs1, c.gs1};
       const int rc = hip_matmul_nbits_dp4a_group_rows(nullptr, nullptr, 3, c.nseg, B, B, nullptr, O, N, 1024,
-                                                      32, HIP_MATMUL_GROUP_EPI_SILU_MUL,
+                                                      gs, HIP_MATMUL_GROUP_EPI_SILU_MUL,
                                                       /*quantize_a=*/1, nullptr, nullptr);
       char what[128];
       std::snprintf(what, sizeof(what), "dp4a_group_rows silu refuses %s rc=%d", c.why, rc);

@@ -1359,6 +1359,12 @@ def Hip_MatMulNBitsGroupOp : Hip_DpsOp_AutoReify<"matmul_nbits_group",
     becomes one member per slice, each writing its slice as a separate
     contiguous output.
 
+    Optional `block_sizes` (one per weight) gives each member its own
+    block_size when they differ; `block_size` is then member 0's. Every entry
+    is a power of two >= 32 dividing K, the block sizes the dp4a kernels read
+    from one 32-element activation quantization. The silu_mul epilogue keeps
+    a single block_size.
+
     Example:
     ```mlir
     hip.matmul_nbits_group(%handle) ins(%A : memref<1x1x5120xf16, 1>)
@@ -1389,7 +1395,8 @@ def Hip_MatMulNBitsGroupOp : Hip_DpsOp_AutoReify<"matmul_nbits_group",
     I64Attr:$accuracy_level,
     DefaultValuedAttr<I64Attr, "2">:$scale_elem_size, // 2=fp16, 4=fp32
     DefaultValuedAttr<I64Attr, "0">:$epilogue,         // 0=concat, 1=silu_mul
-    OptionalAttr<DenseI64ArrayAttr>:$row_offsets       // first weight row per member
+    OptionalAttr<DenseI64ArrayAttr>:$row_offsets,      // first weight row per member
+    OptionalAttr<DenseI64ArrayAttr>:$block_sizes       // block_size per member
   );
 
   let assemblyFormat = [{
@@ -1414,6 +1421,13 @@ def Hip_MatMulNBitsGroupOp : Hip_DpsOp_AutoReify<"matmul_nbits_group",
       return ::mlir::hip::emitOpStateConstruct(
           builder, loc, statePtr, slot,
           "hipdnn_ep_op_state_construct_matmul_nbits", {});
+    }
+
+    /// Member `i`'s block_size.
+    int64_t getMemberBlockSize(size_t i) {
+      if (std::optional<::llvm::ArrayRef<int64_t>> sizes = getBlockSizes())
+        return (*sizes)[i];
+      return getBlockSize();
     }
   }];
 }

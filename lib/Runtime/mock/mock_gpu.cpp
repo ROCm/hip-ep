@@ -2579,10 +2579,14 @@ int wrap_matmul_nbits_group(
     const void *scales3, const void *zero_points0, const void *zero_points1,
     const void *zero_points2, const void *zero_points3, void *out0, void *out1,
     void *out2, void *out3, int64_t N0, int64_t N1, int64_t N2, int64_t N3,
-    int64_t M, int64_t K, int64_t batch_count, int64_t bits, int64_t block_size,
-    int64_t elem_size, int64_t scale_elem_size, int64_t epilogue,
-    const void *a_quant, const void *a_scale) {
+    int64_t M, int64_t K, int64_t batch_count, int64_t bits,
+    int64_t block_size, int64_t block_size1, int64_t block_size2,
+    int64_t block_size3, int64_t elem_size, int64_t scale_elem_size,
+    int64_t epilogue, const void *a_quant, const void *a_scale) {
   (void)op_state_slot;
+  (void)block_size1;
+  (void)block_size2;
+  (void)block_size3;
   (void)zero_points1;
   (void)zero_points2;
   (void)zero_points3;

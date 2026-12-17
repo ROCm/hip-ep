@@ -12,8 +12,11 @@
 // activation quantization and one GEMV launch.
 //
 // Members must be fp16 int4 projections without g_idx or bias, with the same
-// K, block_size and scale type, and either all symmetric or all with packed
-// uint8 zero points (AWQ-style asymmetric weights). Declining is always safe:
+// K and scale type, the same block_size unless every one is a power of two
+// >= 32 dividing K (a mixed-precision checkpoint can give a small projection
+// a finer block than its siblings), and either all symmetric or all with
+// packed uint8 zero points (AWQ-style asymmetric weights). A SiLU gate/up
+// pair keeps one block_size. Declining is always safe:
 // the original ops are untouched and keep their own kernels.
 //
 // When the shared activation is the output of an all-fp16 hip.skip_rms_norm,

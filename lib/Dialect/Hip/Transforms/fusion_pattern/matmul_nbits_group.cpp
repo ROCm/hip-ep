@@ -91,9 +91,19 @@ bool isGroupable(mlir::hip::MatMulNBitsOp op) {
          outType.getElementType().isF16();
 }
 
+/// A block_size the dp4a kernels read from the 32-element activation
+/// quantization they share: a power of two >= 32 dividing K.
+bool dp4aBlockSize(int64_t bs, int64_t k) {
+  return bs >= 32 && (bs & (bs - 1)) == 0 && k % bs == 0;
+}
+
+/// Members may differ in block_size when every one is a dp4a block size.
 bool sameGrouping(mlir::hip::MatMulNBitsOp a, mlir::hip::MatMulNBitsOp b) {
-  return a.getK() == b.getK() && a.getBits() == b.getBits() &&
-         a.getBlockSize() == b.getBlockSize() &&
+  const int64_t k = a.getK();
+  return k == b.getK() && a.getBits() == b.getBits() &&
+         (a.getBlockSize() == b.getBlockSize() ||
+          (dp4aBlockSize(a.getBlockSize(), k) &&
+           dp4aBlockSize(b.getBlockSize(), k))) &&
          a.getScaleElemSize() == b.getScaleElemSize() &&
          a.getAccuracyLevel() == b.getAccuracyLevel() &&
          static_cast<bool>(a.getZeroPoints()) ==
@@ -286,9 +296,12 @@ struct MatMulNBitsGroup final
     if (group.size() < 2)
       return rewriter.notifyMatchFailure(root, "no sibling projections");
 
+    const bool mixedBlocks = llvm::any_of(group, [&](mlir::hip::MatMulNBitsOp mm) {
+      return mm.getBlockSize() != root.getBlockSize();
+    });
     std::optional<SiluMulChain> silu;
     mlir::hip::SwigluOp swiglu;
-    if (group.size() == 2) {
+    if (group.size() == 2 && !mixedBlocks) {
       silu = matchSiluMul(group[0], group[1]);
       if (!silu)
         silu = matchSiluMul(group[1], group[0]);
@@ -312,6 +325,7 @@ struct MatMulNBitsGroup final
              : group;
     llvm::SmallVector<mlir::Value> weights, scales, zeroPoints, outputs;
     llvm::SmallVector<mlir::Attribute> ns;
+    llvm::SmallVector<int64_t> blockSizes;
     llvm::SmallVector<mlir::Type> resultTypes;
     for (mlir::hip::MatMulNBitsOp mm : ordered) {
       weights.push_back(mm.getB());
@@ -319,6 +333,7 @@ struct MatMulNBitsGroup final
       if (mlir::Value zp = mm.getZeroPoints())
         zeroPoints.push_back(zp);
       ns.push_back(rewriter.getI64IntegerAttr(mm.getN()));
+      blockSizes.push_back(mm.getBlockSize());
       if (!silu || mm == silu->gate) {
         outputs.push_back(mm.getOutput());
         resultTypes.push_back(mm->getResult(0).getType());
@@ -330,10 +345,13 @@ struct MatMulNBitsGroup final
         rewriter, root.getLoc(), resultTypes, root.getHandle(), root.getA(),
         weights, scales, zeroPoints, /*a_quant=*/mlir::Value(),
         /*a_scale=*/mlir::Value(), outputs, root.getKAttr(),
-        rewriter.getArrayAttr(ns), root.getBitsAttr(), root.getBlockSizeAttr(),
+        rewriter.getArrayAttr(ns), root.getBitsAttr(),
+        rewriter.getI64IntegerAttr(blockSizes[0]),
         root.getAccuracyLevelAttr(), root.getScaleElemSizeAttr(),
         rewriter.getI64IntegerAttr(silu ? kEpilogueSiluMul : kEpilogueConcat),
-        /*row_offsets=*/mlir::DenseI64ArrayAttr());
+        /*row_offsets=*/mlir::DenseI64ArrayAttr(),
+        mixedBlocks ? rewriter.getDenseI64ArrayAttr(blockSizes)
+                    : mlir::DenseI64ArrayAttr());
 
     if (!silu) {
       for (auto [i, mm] : llvm::enumerate(group))
@@ -378,9 +396,12 @@ struct MatMulNBitsGroupReadsNormQuant final
   static constexpr int64_t kQuantBlockSize = 32;
 
   static bool canRead(mlir::hip::MatMulNBitsGroupOp group) {
-    const int64_t bs = group.getBlockSize();
-    return !group.getAQuant() && bs >= kQuantBlockSize && (bs & (bs - 1)) == 0 &&
-           group.getK() % bs == 0;
+    if (group.getAQuant())
+      return false;
+    for (size_t i = 0; i < group.getWeights().size(); ++i)
+      if (!dp4aBlockSize(group.getMemberBlockSize(i), group.getK()))
+        return false;
+    return true;
   }
 
   /// The norm kernel quantizes only on its uniform-fp16 entry; an fp32
@@ -616,7 +637,7 @@ llvm::SmallVector<Piece> columnPieces(mlir::Value result, int64_t n,
 /// One member of the group being built.
 struct SplitMember {
   mlir::Value weight, scales, zeroPoints;
-  int64_t n, rowOffset;
+  int64_t n, rowOffset, blockSize;
   mlir::Value result, init;
   llvm::SmallVector<Piece> pieces; // empty: kept whole
 };
@@ -644,10 +665,11 @@ mlir::LogicalResult splitByColumns(mlir::Operation *op,
   rewriter.setInsertionPoint(op);
   llvm::SmallVector<mlir::Value> weights, scales, zeroPoints, outputs;
   llvm::SmallVector<mlir::Attribute> ns;
-  llvm::SmallVector<int64_t> rowOffsets;
+  llvm::SmallVector<int64_t> rowOffsets, blockSizes;
   llvm::SmallVector<mlir::Type> resultTypes;
   auto addMember = [&](const SplitMember &m, int64_t offset, int64_t n,
                        mlir::Value init) {
+    blockSizes.push_back(m.blockSize);
     weights.push_back(m.weight);
     scales.push_back(m.scales);
     if (m.zeroPoints)
@@ -677,6 +699,10 @@ mlir::LogicalResult splitByColumns(mlir::Operation *op,
     }
   }
 
+  mlir::DenseI64ArrayAttr memberBlockSizes;
+  if (llvm::any_of(blockSizes,
+                   [&](int64_t bs) { return bs != blockSizes.front(); }))
+    memberBlockSizes = rewriter.getDenseI64ArrayAttr(blockSizes);
   mlir::hip::MatMulNBitsGroupOp groupOp;
   if (like) {
     groupOp = mlir::hip::MatMulNBitsGroupOp::create(
@@ -685,7 +711,7 @@ mlir::LogicalResult splitByColumns(mlir::Operation *op,
         like.getKAttr(), rewriter.getArrayAttr(ns), like.getBitsAttr(),
         like.getBlockSizeAttr(), like.getAccuracyLevelAttr(),
         like.getScaleElemSizeAttr(), like.getEpilogueAttr(),
-        rewriter.getDenseI64ArrayAttr(rowOffsets));
+        rewriter.getDenseI64ArrayAttr(rowOffsets), memberBlockSizes);
   } else {
     groupOp = mlir::hip::MatMulNBitsGroupOp::create(
         rewriter, loc, resultTypes, likeSingle.getHandle(), likeSingle.getA(),
@@ -695,7 +721,8 @@ mlir::LogicalResult splitByColumns(mlir::Operation *op,
         likeSingle.getBlockSizeAttr(), likeSingle.getAccuracyLevelAttr(),
         likeSingle.getScaleElemSizeAttr(),
         rewriter.getI64IntegerAttr(kEpilogueConcat),
-        rewriter.getDenseI64ArrayAttr(rowOffsets));
+        rewriter.getDenseI64ArrayAttr(rowOffsets),
+        /*block_sizes=*/mlir::DenseI64ArrayAttr());
   }
 
   unsigned next = 0;
@@ -842,8 +869,15 @@ struct MatMulNBitsSplitSlicedOutput final
       // group.
       if (joinsGroup(op))
         return rewriter.notifyMatchFailure(op, "joins a sibling group");
-      SplitMember m{op.getB(), op.getScales(),   op.getZeroPoints(), op.getN(),
-                    0,         op->getResult(0), op.getOutput(),     {}};
+      SplitMember m{op.getB(),
+                    op.getScales(),
+                    op.getZeroPoints(),
+                    op.getN(),
+                    0,
+                    op.getBlockSize(),
+                    op->getResult(0),
+                    op.getOutput(),
+                    {}};
       if (mlir::succeeded(splitByColumns(op, m, {}, op, rewriter)))
         return mlir::success();
     }
@@ -872,6 +906,7 @@ struct MatMulNBitsGroupSplitSlicedOutputs final
                                          : group.getZeroPoints()[i],
            mlir::cast<mlir::IntegerAttr>(group.getN()[i]).getInt(),
            offsets ? (*offsets)[i] : 0,
+           group.getMemberBlockSize(i),
            group->getResult(i),
            group.getOutputs()[i],
            {}});
