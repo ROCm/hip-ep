@@ -111,12 +111,52 @@ func.decl pure @hip_decoder_staged_codebook(%format: index) -> (i1)
 func.decl pure @hip_decoder_sign_codebook_columns(%format: index) -> (i1)
 func.decl pure @hip_decoder_grouped_scale_codebook(%format: index) -> (i1)
 func.decl pure @hip_decoder_block_caches(%format: index) -> (i1, i1)
+func.decl pure @hip_decoder_cached_two_bit_scales(%format: index) -> (i1)
 
 // One F16 row column per wave for every decoder: the paired-row preference
 // was slower on Strix Halo (T47 W2: 168 points, rule on / off 1.08).
 func.def public pure inline @hip_matmul_f16_paired_rows(%format: index, %n: index) -> (i1) {
   %no = scalar.constant false : i1
   func.return %no : i1
+}
+
+// Projections of 1536 to 4096 columns whose rows hold at least 5 blocks and
+// 512 values keep the row tiles through 7 rows, for decoders with row tiles
+// except those that cache split halves: there the row tiles took 0.52-0.71 of
+// square32's time at M = 5-7 (Q4_0, Q5_1, Q8_0, Q1_0, IQ4_XS, MXFP4, Q4_K,
+// Q5_K). Rows of 256 values leave half of each row tile's lanes idle and lost
+// there; split halves (Q6_K) lost at 8 rows in the source measurement; the
+// row tiles of decoders with cached two-bit scales (Q2_K) took up to 1.27x
+// square32's time on 4096-column projections with rows of 12288 values and
+// more; and from 7168 columns square32 is faster for the decoders with cached
+// block headers. No projection between 4096 and 7168 columns was measured.
+func.def pure inline @hip_gfx1151_mid_row_tiles(%format: index, %n: index, %k: index,
+    %block_elements: index) -> (i1) {
+  %staged = func.call pure @hip_decoder_staged_codebook(%format) : (index) -> (i1)
+  %signs = func.call pure @hip_decoder_sign_codebook_columns(%format) : (index) -> (i1)
+  %grouped = func.call pure @hip_decoder_grouped_scale_codebook(%format) : (index) -> (i1)
+  %staged_or_signs = scalar.ori %staged, %signs : i1
+  %codebook = scalar.ori %staged_or_signs, %grouped : i1
+  %header, %halves = func.call pure @hip_decoder_block_caches(%format) : (index) -> (i1, i1)
+  %two_bit_scales = func.call pure @hip_decoder_cached_two_bit_scales(%format) : (index) -> (i1)
+  %cached_tiles = scalar.ori %halves, %two_bit_scales : i1
+  %excluded = scalar.ori %codebook, %cached_tiles : i1
+  %enabled = scalar.constant true : i1
+  %row_tiles = scalar.xori %excluded, %enabled : i1
+  %min_columns = index.constant 1536 : index
+  %max_columns = index.constant 4096 : index
+  %wide_enough = index.cmp uge, %n, %min_columns : index
+  %narrow_enough = index.cmp ule, %n, %max_columns : index
+  %mid = scalar.andi %wide_enough, %narrow_enough : i1
+  %blocks = index.div %k, %block_elements : index
+  %min_blocks = index.constant 5 : index
+  %enough_blocks = index.cmp uge, %blocks, %min_blocks : index
+  %min_values = index.constant 512 : index
+  %long_rows = index.cmp uge, %k, %min_values : index
+  %row_shape = scalar.andi %enough_blocks, %long_rows : i1
+  %mid_rows = scalar.andi %mid, %row_shape : i1
+  %use = scalar.andi %mid_rows, %row_tiles : i1
+  func.return %use : i1
 }
 
 // Rows from which F32 output uses the WMMA kernel instead of row reductions.
@@ -157,7 +197,8 @@ func.def public pure inline @hip_matmul_f32_wmma_min_rows(%format: index, %n: in
 // entries lose to the built-in row path, up to 4 rows for decoders with row
 // tiles when each row has at least 5 blocks (with fewer, most of each row
 // tile's lanes idle). Decoders whose block headers the cores cache stop at 2
-// rows from 65536 columns. Below 1536 columns nothing was measured.
+// rows from 65536 columns, and projections that hip_gfx1151_mid_row_tiles keeps
+// on the row tiles extend to 7 rows. Below 1536 columns nothing was measured.
 // Diff-timed on Strix Halo at all 757 changed points of Q4_0, Q1_0, Q2_K,
 // IQ4_XS, Q8_0, Q4_K, Q5_K and Q6_K (alternating processes, two each):
 // 0.61 of the square32 time (geomean), worst 0.99, none slower beyond noise.
@@ -191,7 +232,9 @@ func.def public pure inline @hip_matmul_f32_row_tiles_over_square32(%format: ind
   %paired_columns = func.call pure @hip_matmul_f32_iq_pair(%format, %n, %k) : (index, index, index) -> (i1)
   %staged_rows = scf.select %paired_columns, %c4, %c7 : index
   %codebook_rows = scf.select %staged, %staged_rows, %zero : index
-  %rows = scf.select %codebook, %codebook_rows, %tiled_rows : index
+  %mid_row_tiles = func.call pure @hip_gfx1151_mid_row_tiles(%format, %n, %k, %block_elements) : (index, index, index, index) -> (i1)
+  %tile_limit = scf.select %mid_row_tiles, %c7, %tiled_rows : index
+  %rows = scf.select %codebook, %codebook_rows, %tile_limit : index
   %min_columns = index.constant 1536 : index
   %wide = index.cmp uge, %n, %min_columns : index
   %blocks = index.div %k, %block_elements : index
