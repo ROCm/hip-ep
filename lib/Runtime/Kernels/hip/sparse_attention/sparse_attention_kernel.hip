@@ -457,7 +457,8 @@ namespace {
 
 constexpr int kSelectThreads = 256;
 
-/// An F32's bits, ordered as the values are (NaN above infinity).
+/// An F32's bits, ordered as the values are: -0 below +0, positive NaNs above
+/// +infinity, negative NaNs below -infinity, NaN payloads distinct.
 __device__ inline uint32_t orderedBits(float value) {
   const uint32_t bits = __float_as_uint(value);
   return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
@@ -465,7 +466,10 @@ __device__ inline uint32_t orderedBits(float value) {
 
 /// Row blockIdx.x's k largest: the k-th largest's bits found a byte at a
 /// time from the top (a histogram of the elements that agree so far), then
-/// every larger element and as many equal ones as k leaves.
+/// every larger element and as many equal ones as k leaves - the equal ones of
+/// the lowest indices, and every pick at the slot of its index order, so the
+/// selection and its order do not depend on the order the threads run in (a
+/// tie at the k-th value otherwise picked a different set from run to run).
 __global__ void __launch_bounds__(kSelectThreads)
     selectTopKKernel(const float *__restrict__ input,
                      int32_t *__restrict__ output, int64_t n, int64_t k) {
@@ -473,7 +477,8 @@ __global__ void __launch_bounds__(kSelectThreads)
   int32_t *picks = output + static_cast<int64_t>(blockIdx.x) * k;
   __shared__ uint32_t histogram[256];
   __shared__ uint32_t sharedPrefix, sharedMask, sharedRemaining;
-  __shared__ uint32_t above, equal;
+  // one entry per wave (wave 32 or 64)
+  __shared__ uint32_t waveLarger[kSelectThreads / 32], waveEqual[kSelectThreads / 32];
   uint32_t prefix = 0, mask = 0, remaining = static_cast<uint32_t>(k);
   for (int shift = 24; shift >= 0; shift -= 8) {
     for (int i = threadIdx.x; i < 256; i += kSelectThreads)
@@ -496,8 +501,6 @@ __global__ void __launch_bounds__(kSelectThreads)
       sharedPrefix = prefix | (static_cast<uint32_t>(digit) << shift);
       sharedMask = mask | (255u << shift);
       sharedRemaining = remaining - taken;
-      above = 0;
-      equal = 0;
     }
     __syncthreads();
     prefix = sharedPrefix;
@@ -505,16 +508,52 @@ __global__ void __launch_bounds__(kSelectThreads)
     remaining = sharedRemaining;
   }
   // `prefix` is the k-th largest's bits; `remaining` of its equals are kept.
+  // A tile of kSelectThreads elements at a time, in index order: each wave's
+  // ballots of the larger and equal flags give a lane its rank in the wave,
+  // the waves' counts (one exchange through shared memory) the wave's offset,
+  // so every pick gets the slot of its index order.
   const uint32_t larger = static_cast<uint32_t>(k) - remaining;
-  for (int64_t i = threadIdx.x; i < n; i += kSelectThreads) {
-    const uint32_t bits = orderedBits(row[i]);
-    if (bits > prefix) {
-      picks[atomicAdd(&above, 1u)] = static_cast<int32_t>(i);
-    } else if (bits == prefix) {
-      const uint32_t slot = atomicAdd(&equal, 1u);
+  const int lane = static_cast<int>(threadIdx.x % warpSize);
+  const int wave = static_cast<int>(threadIdx.x / warpSize);
+  const int waves = static_cast<int>(kSelectThreads / warpSize);
+  const uint64_t lanesBelow = (uint64_t{1} << lane) - 1;
+  uint32_t aboveBase = 0, equalBase = 0;
+  for (int64_t tile = 0; tile < n; tile += kSelectThreads) {
+    const int64_t i = tile + threadIdx.x;
+    bool isLarger = false, isEqual = false;
+    if (i < n) {
+      const uint32_t bits = orderedBits(row[i]);
+      isLarger = bits > prefix;
+      isEqual = bits == prefix;
+    }
+    const uint64_t largerLanes = __ballot(isLarger);
+    const uint64_t equalLanes = __ballot(isEqual);
+    if (lane == 0) {
+      waveLarger[wave] = static_cast<uint32_t>(__popcll(largerLanes));
+      waveEqual[wave] = static_cast<uint32_t>(__popcll(equalLanes));
+    }
+    __syncthreads();
+    uint32_t largerBefore = static_cast<uint32_t>(__popcll(largerLanes & lanesBelow));
+    uint32_t equalBefore = static_cast<uint32_t>(__popcll(equalLanes & lanesBelow));
+    uint32_t largerTotal = 0, equalTotal = 0;
+    for (int w = 0; w < waves; ++w) {
+      if (w < wave) {
+        largerBefore += waveLarger[w];
+        equalBefore += waveEqual[w];
+      }
+      largerTotal += waveLarger[w];
+      equalTotal += waveEqual[w];
+    }
+    if (isLarger) {
+      picks[aboveBase + largerBefore] = static_cast<int32_t>(i);
+    } else if (isEqual) {
+      const uint32_t slot = equalBase + equalBefore;
       if (slot < remaining)
         picks[larger + slot] = static_cast<int32_t>(i);
     }
+    aboveBase += largerTotal;
+    equalBase += equalTotal;
+    __syncthreads();
   }
 }
 
