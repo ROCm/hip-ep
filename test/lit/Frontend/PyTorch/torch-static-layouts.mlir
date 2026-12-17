@@ -1,3 +1,26 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// RUN: hip-mlir-opt %s --hip-add-context-arg --convert-torch-to-hip | FileCheck %s
+
+// Slice, cat, select, pad, unsqueeze, squeeze, broadcast and slice_scatter on
+// static shapes become views plus hip.concat, hip.pad and hip.expand.
+// CHECK-LABEL: func.func @main(
+// CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context, [[IN:%[a-z0-9_]+]]: tensor<2x4xf32>) -> tensor<2x4xf32>
+// CHECK: [[PREFIX:%.*]] = tensor.extract_slice [[IN]][0, 0] [2, 2] [1, 1] : tensor<2x4xf32> to tensor<2x2xf32>
+// CHECK: [[SUFFIX:%.*]] = tensor.extract_slice [[IN]][0, 2] [2, 2] [1, 1] : tensor<2x4xf32> to tensor<2x2xf32>
+// CHECK: [[CAT:%.*]] = hip.concat([[CTX]]) ins([[SUFFIX]], [[PREFIX]] : tensor<2x2xf32>, tensor<2x2xf32>) outs({{.*}} : tensor<2x4xf32>) {axis = 1 : i64} : tensor<2x4xf32>
+// CHECK: [[ROW:%.*]] = tensor.extract_slice [[CAT]][0, 0] [1, 4] [1, 1] : tensor<2x4xf32> to tensor<1x4xf32>
+// CHECK: [[SEL:%.*]] = tensor.collapse_shape [[ROW]] {{\[\[}}0, 1{{\]\]}} : tensor<1x4xf32> into tensor<4xf32>
+// CHECK: [[PAD:%.*]] = hip.pad([[CTX]]) ins([[SEL]], {{.*}} : tensor<4xf32>, tensor<2xi64>) outs({{.*}} : tensor<7xf32>) {static_constant_value = -2.000000e+00 : f32, static_lower_pads = array<i64: 1>} : tensor<7xf32>
+// CHECK: [[UNSQ:%.*]] = tensor.expand_shape [[PAD]] {{\[\[}}0, 1{{\]\]}} output_shape [1, 7] : tensor<7xf32> into tensor<1x7xf32>
+// CHECK: [[SQ:%.*]] = tensor.collapse_shape [[UNSQ]] {{\[\[}}0, 1{{\]\]}} : tensor<1x7xf32> into tensor<7xf32>
+// CHECK: [[BC:%.*]] = hip.expand([[CTX]]) ins([[SQ]], {{.*}} : tensor<7xf32>, tensor<2xi64>) outs({{.*}} : tensor<2x7xf32>) : tensor<2x7xf32>
+// CHECK: [[PATCH:%.*]] = tensor.extract_slice [[BC]][0, 1] [2, 2] [1, 1] : tensor<2x7xf32> to tensor<2x2xf32>
+// CHECK: [[OUT:%.*]] = tensor.insert_slice [[PATCH]] into [[CAT]][0, 2] [2, 2] [1, 1] : tensor<2x2xf32> into tensor<2x4xf32>
+// CHECK: return [[OUT]] : tensor<2x4xf32>
+// CHECK-NOT: torch.
+
 // Static slices with an omitted end, including Torch-MLIR's partial shape.
 module {
   func.func @main(%input: !torch.vtensor<[2,4],f32>) -> !torch.vtensor<[2,4],f32> {
