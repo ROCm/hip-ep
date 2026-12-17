@@ -177,3 +177,73 @@ class TestPointwiseOverUpsample:
             model, _inputs(np.float32, [shape, shape])
         )
         compare_outputs(actual, expected, atol=0, rtol=0)
+
+
+def _depth_to_space_model(dtype, shape, block, mode, op, with_conv):
+    """op(DepthToSpace(a), DepthToSpace(b)): a is Neg(x0), or a 3x3 Conv of x0
+    when with_conv; b is Neg(x1)."""
+    tp = np_to_onnx_type(dtype)
+    n, c, h, w = shape
+    out_shape = [n, c // (block * block), h * block, w * block]
+    inits = []
+    if with_conv:
+        inits.append(
+            numpy_helper.from_array(
+                _RNG.uniform(-0.2, 0.2, [c, c, 3, 3]).astype(dtype), "w"
+            )
+        )
+        first = helper.make_node("Conv", ["x0", "w"], ["a"], pads=[1, 1, 1, 1])
+    else:
+        first = helper.make_node("Neg", ["x0"], ["a"])
+    nodes = [
+        first,
+        helper.make_node("Neg", ["x1"], ["b"]),
+        helper.make_node("DepthToSpace", ["a"], ["da"], blocksize=block, mode=mode),
+        helper.make_node("DepthToSpace", ["b"], ["db"], blocksize=block, mode=mode),
+        helper.make_node(op, ["da", "db"], ["y"]),
+    ]
+    return make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info(f"x{i}", tp, shape) for i in range(2)],
+        [helper.make_tensor_value_info("y", tp, out_shape)],
+        initializers=inits,
+        opset=18,
+    )
+
+
+class TestPointwiseOverDepthToSpace:
+    """Both operands of a pointwise op are the same DepthToSpace of two
+    tensors: the op runs on the DepthToSpace inputs and one DepthToSpace
+    rearranges its result. A rearrangement only copies, so without a Conv the
+    results are exact."""
+
+    @pytest.mark.parametrize("op", ["Add", "Mul"])
+    @pytest.mark.parametrize("mode", ["DCR", "CRD"])
+    @pytest.mark.parametrize("dtype", [np.float32, np.float16])
+    def test_two_depth_to_space(self, model_runner, op, mode, dtype):
+        shape = [1, 16, 6, 5]
+        model = _depth_to_space_model(dtype, shape, 2, mode, op, with_conv=False)
+        actual, expected = model_runner.run_sample(
+            model, _inputs(dtype, [shape, shape])
+        )
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    def test_block_of_three(self, model_runner):
+        shape = [2, 18, 4, 3]
+        model = _depth_to_space_model(np.float32, shape, 3, "DCR", "Add", False)
+        actual, expected = model_runner.run_sample(
+            model, _inputs(np.float32, [shape, shape])
+        )
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float16])
+    def test_conv_and_shortcut(self, model_runner, dtype):
+        """An upsampling block: a Conv and a shortcut, each through a
+        DepthToSpace, then added."""
+        shape = [1, 16, 10, 12]
+        model = _depth_to_space_model(dtype, shape, 2, "DCR", "Add", with_conv=True)
+        actual, expected = model_runner.run_sample(
+            model, _inputs(dtype, [shape, shape])
+        )
+        tol = 1e-4 if dtype == np.float32 else 3e-2
+        compare_outputs(actual, expected, atol=tol, rtol=tol)
