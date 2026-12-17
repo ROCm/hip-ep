@@ -7,7 +7,9 @@
 // Rewrite hip.pow with a constant exponent into ops that compute it exactly
 // for every input sign. Integer powers multiply by squaring:
 //
-//   hip.pow {0}    -> hip.expand of a one (a fill of ones)
+//   hip.pow {0}    -> a fill of ones at any rank: hip.expand of a rank-0 one
+//                     (rank >= 2: into the destination collapsed to 1-D, then
+//                     expanded back to the result shape)
 //   hip.pow {1}    -> x
 //   hip.pow {2}    -> x2 = hip.mul(x, x)
 //   hip.pow {3}    -> hip.mul(x2, x)

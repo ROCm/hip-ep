@@ -188,14 +188,18 @@ func.func @pow_1(%ctx: !hip.context, %arg1: tensor<4x8xf32>) -> tensor<4x8xf32> 
 // -----
 
 // x^0 is a fill of ones: a rank-0 one expanded into the pow's destination.
+// A rank of 2 or more packs to rank 1 around the hip.expand, which takes any
+// rank this way.
 
 // CHECK-LABEL: func.func @pow_0
 // CHECK-SAME: %[[CTX:[a-zA-Z0-9_]+]]: !hip.context
 // CHECK-NOT: hip.pow
 // CHECK-DAG: %[[E:.*]] = tensor.empty() : tensor<4x8xf32>
 // CHECK-DAG: %[[ONE:.*]] = hip.constant {value = dense<1.000000e+00> : tensor<f32>} : tensor<f32>
-// CHECK-DAG: %[[SHAPE:.*]] = arith.constant dense<[4, 8]> : tensor<2xi64>
-// CHECK: %[[R:.*]] = hip.expand(%[[CTX]]) ins(%[[ONE]], %[[SHAPE]] : tensor<f32>, tensor<2xi64>) outs(%[[E]] : tensor<4x8xf32>)
+// CHECK-DAG: %[[SHAPE:.*]] = arith.constant dense<32> : tensor<1xi64>
+// CHECK: %[[FLAT:.*]] = tensor.collapse_shape %[[E]] {{\[\[}}0, 1{{\]\]}} : tensor<4x8xf32> into tensor<32xf32>
+// CHECK: %[[F:.*]] = hip.expand(%[[CTX]]) ins(%[[ONE]], %[[SHAPE]] : tensor<f32>, tensor<1xi64>) outs(%[[FLAT]] : tensor<32xf32>)
+// CHECK: %[[R:.*]] = tensor.expand_shape %[[F]] {{\[\[}}0, 1{{\]\]}} output_shape [4, 8] : tensor<32xf32> into tensor<4x8xf32>
 // CHECK: return %[[R]]
 func.func @pow_0(%ctx: !hip.context, %X: tensor<4x8xf32>) -> tensor<4x8xf32> {
   %E = tensor.empty() : tensor<4x8xf32>
@@ -217,17 +221,21 @@ func.func @pow_0_i32(%ctx: !hip.context, %X: tensor<4xi32>) -> tensor<4xi32> {
 
 // -----
 
-// The shape of a dynamic fill is read from the input.
+// The element count of a dynamic fill is the product of the destination dims.
 
 // CHECK-LABEL: func.func @pow_0_dynamic
 // CHECK-SAME: %[[X:[a-zA-Z0-9_]+]]: tensor<?x8xf16>
 // CHECK-NOT: hip.pow
 // CHECK-DAG: %[[ONE:.*]] = hip.constant {value = dense<1.000000e+00> : tensor<f16>} : tensor<f16>
-// CHECK-DAG: %[[D:.*]] = tensor.dim %[[X]], %{{.*}} : tensor<?x8xf16>
-// CHECK-DAG: %[[D64:.*]] = arith.index_cast %{{.*}} : index to i64
-// CHECK-DAG: %[[C8:.*]] = arith.constant 8 : i64
-// CHECK: %[[SHAPE:.*]] = tensor.from_elements %[[D64]], %[[C8]] : tensor<2xi64>
-// CHECK: hip.expand({{.*}}) ins(%[[ONE]], %[[SHAPE]] : tensor<f16>, tensor<2xi64>) outs(%{{.*}} : tensor<?x8xf16>)
+// CHECK-DAG: %[[E:.*]] = tensor.empty(%{{.*}}) : tensor<?x8xf16>
+// CHECK-DAG: %[[C8:.*]] = arith.constant 8 : index
+// CHECK: %[[D:.*]] = tensor.dim %[[E]], %{{.*}} : tensor<?x8xf16>
+// CHECK: %[[FLAT:.*]] = tensor.collapse_shape %[[E]] {{\[\[}}0, 1{{\]\]}} : tensor<?x8xf16> into tensor<?xf16>
+// CHECK: %[[N:.*]] = arith.muli %[[D]], %[[C8]] : index
+// CHECK: %[[N64:.*]] = arith.index_cast %[[N]] : index to i64
+// CHECK: %[[SHAPE:.*]] = tensor.from_elements %[[N64]] : tensor<1xi64>
+// CHECK: %[[F:.*]] = hip.expand({{.*}}) ins(%[[ONE]], %[[SHAPE]] : tensor<f16>, tensor<1xi64>) outs(%[[FLAT]] : tensor<?xf16>)
+// CHECK: tensor.expand_shape %[[F]] {{\[\[}}0, 1{{\]\]}} output_shape [%[[D]], 8] : tensor<?xf16> into tensor<?x8xf16>
 func.func @pow_0_dynamic(%ctx: !hip.context, %X: tensor<?x8xf16>) -> tensor<?x8xf16> {
   %c0 = arith.constant 0 : index
   %D = tensor.dim %X, %c0 : tensor<?x8xf16>
@@ -238,15 +246,33 @@ func.func @pow_0_dynamic(%ctx: !hip.context, %X: tensor<?x8xf16>) -> tensor<?x8x
 
 // -----
 
-// f64 and rank 5: hip.expand copies any element type at any rank.
+// f64 and rank 5: the fill copies any element type.
 
 // CHECK-LABEL: func.func @pow_0_f64_rank5
 // CHECK-NOT: hip.pow
-// CHECK: hip.expand({{.*}}) ins(%{{.*}}, %{{.*}} : tensor<f64>, tensor<5xi64>) outs(%{{.*}} : tensor<1x2x3x4x5xf64>)
+// CHECK: tensor.collapse_shape %{{.*}} {{\[\[}}0, 1, 2, 3, 4{{\]\]}} : tensor<1x2x3x4x5xf64> into tensor<120xf64>
+// CHECK: hip.expand({{.*}}) ins(%{{.*}}, %{{.*}} : tensor<f64>, tensor<1xi64>) outs(%{{.*}} : tensor<120xf64>)
+// CHECK: tensor.expand_shape %{{.*}} {{\[\[}}0, 1, 2, 3, 4{{\]\]}} output_shape [1, 2, 3, 4, 5] : tensor<120xf64> into tensor<1x2x3x4x5xf64>
 func.func @pow_0_f64_rank5(%ctx: !hip.context, %X: tensor<1x2x3x4x5xf64>) -> tensor<1x2x3x4x5xf64> {
   %E = tensor.empty() : tensor<1x2x3x4x5xf64>
   %Y = hip.pow(%ctx) ins(%X : tensor<1x2x3x4x5xf64>) outs(%E : tensor<1x2x3x4x5xf64>) {exponent = 0.0 : f64} : tensor<1x2x3x4x5xf64>
   return %Y : tensor<1x2x3x4x5xf64>
+}
+
+// -----
+
+// Rank 9, above the rank limit of the hip.expand kernel: the fill still runs
+// at rank 1.
+
+// CHECK-LABEL: func.func @pow_0_rank9
+// CHECK-NOT: hip.pow
+// CHECK: tensor.collapse_shape %{{.*}} {{\[\[}}0, 1, 2, 3, 4, 5, 6, 7, 8{{\]\]}} : tensor<1x1x1x1x1x1x1x2x3xf32> into tensor<6xf32>
+// CHECK: hip.expand({{.*}}) ins(%{{.*}}, %{{.*}} : tensor<f32>, tensor<1xi64>) outs(%{{.*}} : tensor<6xf32>)
+// CHECK: tensor.expand_shape %{{.*}} {{\[\[}}0, 1, 2, 3, 4, 5, 6, 7, 8{{\]\]}} output_shape [1, 1, 1, 1, 1, 1, 1, 2, 3] : tensor<6xf32> into tensor<1x1x1x1x1x1x1x2x3xf32>
+func.func @pow_0_rank9(%ctx: !hip.context, %X: tensor<1x1x1x1x1x1x1x2x3xf32>) -> tensor<1x1x1x1x1x1x1x2x3xf32> {
+  %E = tensor.empty() : tensor<1x1x1x1x1x1x1x2x3xf32>
+  %Y = hip.pow(%ctx) ins(%X : tensor<1x1x1x1x1x1x1x2x3xf32>) outs(%E : tensor<1x1x1x1x1x1x1x2x3xf32>) {exponent = 0.0 : f64} : tensor<1x1x1x1x1x1x1x2x3xf32>
+  return %Y : tensor<1x1x1x1x1x1x1x2x3xf32>
 }
 
 // -----
