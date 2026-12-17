@@ -585,6 +585,8 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->paged_attention_info_device = nullptr;
   state->gqa_fp32_adapter_scratch = nullptr;
   state->gqa_fp32_adapter_scratch_size = 0;
+  state->dense_half_scratch = nullptr;
+  state->dense_half_scratch_size = 0;
   state->kv_seqlens = nullptr;
   state->kv_seqlens_cap = 0;
   state->zp_unpack_cache = nullptr;
@@ -1244,6 +1246,10 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
         hipdnn_ep_state_device_free(state, state->gqa_fp32_adapter_scratch));
   }
 
+  if (state->dense_half_scratch) {
+    HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->dense_half_scratch));
+  }
+
   if (state->kv_seqlens) {
     HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->kv_seqlens));
   }
@@ -1718,7 +1724,7 @@ void hipdnn_ep_log_device_memory(RuntimeState *state) {
       state->qlpnormalization_scratch_size + state->qsigmoid_scratch_size +
       state->matmul_dp4a_scratch_size + state->matmul_group_scratch_size +
       state->la_scratch_size + state->paged_attention_scratch_size +
-      state->gqa_fp32_adapter_scratch_size;
+      state->gqa_fp32_adapter_scratch_size + state->dense_half_scratch_size;
   const size_t disk = sum_disk_constant_bytes(state);
   const size_t pinned_host =
       state->host_scratch_size + state->disk_gather_staging_size +
