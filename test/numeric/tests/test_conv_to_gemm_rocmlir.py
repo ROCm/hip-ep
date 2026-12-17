@@ -12,10 +12,17 @@ the two was dispatched; the output is compared with ONNX Runtime's CPU EP.
 
 - A patch embedding (stride == kernel, no padding), f32 and f16, with and
   without a bias and with a batch of 2.
+- A 1x1 f32 convolution with a constant filter (a GEMM against the filter
+  stored as [C, M]): stride 1 and 2, with and without a bias, with a Relu after
+  it (when the filters are readable, see below), on shapes where the filter is
+  not dwarfed by the activations. A batch of 2, an f16 1x1 and an
+  activation-bound 1x1 stay convolution kernels.
 - A convolution of overlapping windows stays a convolution kernel.
 """
 
 from __future__ import annotations
+
+import os
 
 import numpy as np
 import pytest
@@ -27,7 +34,7 @@ from framework.onnx_utils import make_model_from_nodes, np_to_onnx_type
 _RNG = np.random.default_rng(7)
 
 
-def _conv_model(dtype, x_shape, w_shape, stride, bias):
+def _conv_model(dtype, x_shape, w_shape, stride, bias, relu=False):
     tp = np_to_onnx_type(dtype)
     n, _, h, w = x_shape
     m, _, kh, kw = w_shape
@@ -40,12 +47,20 @@ def _conv_model(dtype, x_shape, w_shape, stride, bias):
             numpy_helper.from_array(_RNG.uniform(-0.5, 0.5, [m]).astype(dtype), "B")
         )
         inputs.append("B")
-    node = helper.make_node(
-        "Conv", inputs, ["Y"], kernel_shape=[kh, kw], strides=[stride, stride]
-    )
+    nodes = [
+        helper.make_node(
+            "Conv",
+            inputs,
+            ["T" if relu else "Y"],
+            kernel_shape=[kh, kw],
+            strides=[stride, stride],
+        )
+    ]
+    if relu:
+        nodes.append(helper.make_node("Relu", ["T"], ["Y"]))
     out = [n, m, (h - kh) // stride + 1, (w - kw) // stride + 1]
     return make_model_from_nodes(
-        [node],
+        nodes,
         [helper.make_tensor_value_info("X", tp, x_shape)],
         [helper.make_tensor_value_info("Y", tp, out)],
         initializers=inits,
@@ -73,6 +88,14 @@ def _check(rocmlir_session, dtype, model, x_shape, expect_gemm):
     assert has_gemm == expect_gemm and has_conv != expect_gemm, ops
 
 
+# The 1x1 rewrite pre-transposes the filter, so it must read the constant at
+# compile time. The importer moves anything over 127 bytes out of reach unless
+# this variable (or the XLNX_model_clone_external_data_threshold EP option) is
+# set before the process starts, as test_pointwise_conv_pair.py notes; without
+# it the 1x1 convs are expected to stay convolution kernels.
+_FILTERS_READABLE = bool(os.environ.get("XLNX_ABI_2_0_CLONE_EXTERNAL_DATA_THRESHOLD"))
+
+
 class TestConvToGemm:
     @pytest.mark.parametrize("dtype", [np.float32, np.float16])
     @pytest.mark.parametrize("bias", [True, False])
@@ -86,3 +109,27 @@ class TestConvToGemm:
         x_shape = [1, 3, 32, 32]
         model = _conv_model(np.float32, x_shape, [8, 3, 4, 4], 2, True)
         _check(rocmlir_session, np.float32, model, x_shape, expect_gemm=False)
+
+    @pytest.mark.parametrize("stride", [1, 2])
+    @pytest.mark.parametrize("bias,relu", [(True, False), (False, False), (True, True)])
+    @pytest.mark.parametrize("n", [1, 2])
+    def test_pointwise_f32(self, rocmlir_session, stride, bias, relu, n):
+        x_shape = [n, 256, 6, 6]
+        model = _conv_model(np.float32, x_shape, [256, 256, 1, 1], stride, bias, relu)
+        _check(
+            rocmlir_session,
+            np.float32,
+            model,
+            x_shape,
+            expect_gemm=_FILTERS_READABLE and n == 1,
+        )
+
+    def test_pointwise_activation_bound_stays_conv(self, rocmlir_session):
+        x_shape = [1, 8, 40, 40]
+        model = _conv_model(np.float32, x_shape, [8, 8, 1, 1], 1, True)
+        _check(rocmlir_session, np.float32, model, x_shape, expect_gemm=False)
+
+    def test_pointwise_f16_stays_conv(self, rocmlir_session):
+        x_shape = [1, 64, 8, 8]
+        model = _conv_model(np.float16, x_shape, [64, 64, 1, 1], 1, True)
+        _check(rocmlir_session, np.float16, model, x_shape, expect_gemm=False)
