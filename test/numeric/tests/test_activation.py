@@ -285,6 +285,34 @@ class TestHardSwish:
         compare_outputs(actual, expected, atol=1e-3, rtol=4e-3)
 
 
+class TestElu:
+    """Elu(x) = x for x >= 0, alpha * (exp(x) - 1) otherwise (alpha default 1.0).
+
+    The range reaches x = 12 so exp(x) overflows f16 (65504): the result must
+    still be x, because exp is only selected for x < 0.
+    """
+
+    @pytest.mark.parametrize(
+        "dtype,alpha,atol,rtol",
+        [
+            (np.float16, None, 2e-3, 2e-3),
+            (np.float16, 0.5, 2e-3, 2e-3),
+            (np.float32, None, 1e-5, 1e-5),
+            (np.float32, 1.7, 1e-5, 1e-5),
+        ],
+    )
+    def test_elu(self, model_runner, dtype, alpha, atol, rtol):
+        attrs = {} if alpha is None else {"alpha": alpha}
+        model = _make_unary_model("Elu", dtype, [4, 17], **attrs)
+
+        rng = np.random.default_rng(31)
+        x = rng.uniform(-8, 12, [4, 17]).astype(dtype)
+        x[0, :3] = 0.0  # x == 0 takes the x branch: 0, not alpha * (1 - 1)
+
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=atol, rtol=rtol)
+
+
 def _make_quick_gelu_model(dtype, shape: list[int], alpha=None):
     """com.microsoft.QuickGelu: y = x * sigmoid(alpha * x), alpha default 1.702."""
     tp = np_to_onnx_type(dtype)
