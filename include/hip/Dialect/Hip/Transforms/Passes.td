@@ -51,6 +51,20 @@ def SimplifyOnnxPass : Pass<"simplify-onnx", "mlir::ModuleOp"> {
           frees up any function argument that was wired up only to feed
           that type-donor slot.
 
+      * f64 -> f32 demotion (option `demote-f64`, default on)
+          The GPU runtime has no f64 cast kernels, and double precision is
+          rarely meaningful for compute inside an f32/f16 graph (the usual
+          source is a mixed-precision normalization that casts to double,
+          reduces, and casts back). When a function's own signature has no
+          f64 tensor, every f64 tensor value in its body becomes f32:
+          result types, onnx.Constant / dense attribute payloads, and the
+          integer dtype attributes (`to`, `dtype`) that name f64. Casts that
+          become same-type identities are forwarded. A function is left
+          untouched when f64 crosses its boundary (arguments, results,
+          calls, regions) or a constant cannot be rewritten inline, so no
+          caller/callee type mismatch can result. Set `demote-f64=false` to
+          keep double precision.
+
     Future-friendly: additional simplifiers (e.g. onnx.EyeLike /
     onnx.RandomNormalLike, which are similar shape/type-donor patterns)
     can be added by writing one `static void simplify<Op>(func::FuncOp)`
@@ -64,6 +78,11 @@ def SimplifyOnnxPass : Pass<"simplify-onnx", "mlir::ModuleOp"> {
         contract asserted by test/lit/Pipeline/module-metadata.mlir
         stays intact.
   }];
+  let options = [
+    Option<"demoteF64", "demote-f64", "bool", /*default=*/"true",
+           "Demote f64 tensor values inside functions whose signature has "
+           "no f64 tensor to f32">
+  ];
   let dependentDialects = [
     "mlir::func::FuncDialect"
   ];
