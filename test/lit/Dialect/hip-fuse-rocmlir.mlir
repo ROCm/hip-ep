@@ -1916,3 +1916,77 @@ func.func @main_graph(%ctx: !hip.context, %in: tensor<1x4x8x8xf16>,
        pads = [1, 1, 1, 1], strides = [1, 1]} : tensor<1x8x8x8xf16>
   return %c : tensor<1x8x8x8xf16>
 }
+
+// -----
+
+// The upsample reaches the convolution through a crop (Slice [1:-1] on the
+// rows). The kernel takes the crop as an input view first, so the upsample is
+// no longer the convolution's operand but sits behind the view. It is still a
+// repeated read: the kernel receives the small tensor, and the crop reads the
+// rebuilt 2x view.
+
+// CHECK-LABEL: func.func @mlir_
+// CHECK-SAME: (%[[IN:.*]]: tensor<1x4x8x8xf16>, %[[W:.*]]: tensor<8x4x3x3xf16>, %[[B:.*]]: tensor<8xf16>)
+// CHECK: tensor.expand_shape %[[IN]]
+// CHECK: hip.expand
+// CHECK: tensor.collapse_shape
+// CHECK: tensor.extract_slice
+// CHECK: hip.conv
+// CHECK-NOT: hip.resize
+
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.resize
+// CHECK: hip.rocmlir
+// CHECK-SAME: tensor<1x4x8x8xf16>
+// CHECK-NOT: hip.resize
+// CHECK: return
+func.func @main_graph(%ctx: !hip.context, %in: tensor<1x4x8x8xf16>,
+                      %w: tensor<8x4x3x3xf16>, %b: tensor<8xf16>)
+    -> tensor<1x8x12x16xf16> {
+  %up = tensor.empty() : tensor<1x4x16x16xf16>
+  %r = hip.resize(%ctx) ins(%in : tensor<1x4x8x8xf16>)
+      outs(%up : tensor<1x4x16x16xf16>)
+      {mode = 0 : i64, coord_transform = 1 : i64, nearest_mode = 2 : i64}
+      : tensor<1x4x16x16xf16>
+  %crop = tensor.extract_slice %r[0, 0, 1, 0] [1, 4, 14, 16] [1, 1, 1, 1]
+      : tensor<1x4x16x16xf16> to tensor<1x4x14x16xf16>
+  %e = tensor.empty() : tensor<1x8x12x16xf16>
+  %c = hip.conv(%ctx) ins(%crop, %w, %b : tensor<1x4x14x16xf16>,
+                                         tensor<8x4x3x3xf16>, tensor<8xf16>)
+      outs(%e : tensor<1x8x12x16xf16>)
+      {dilations = [1, 1], group = 1 : i64, kernel_shape = [3, 3],
+       pads = [0, 1, 0, 1], strides = [1, 1]} : tensor<1x8x12x16xf16>
+  return %c : tensor<1x8x12x16xf16>
+}
+
+// -----
+
+// The upsample behind a crop also feeds another reader, so it is written out
+// either way and the kernel keeps reading the materialized tensor.
+
+// CHECK-LABEL: func.func @mlir_
+// CHECK-SAME: tensor<1x4x16x16xf16>
+// CHECK-NOT: tensor.expand_shape
+// CHECK: hip.conv
+
+// CHECK-LABEL: func.func @main_graph
+// CHECK: hip.resize
+// CHECK: hip.rocmlir
+func.func @main_graph(%ctx: !hip.context, %in: tensor<1x4x8x8xf16>,
+                      %w: tensor<8x4x3x3xf16>, %b: tensor<8xf16>)
+    -> (tensor<1x8x12x16xf16>, tensor<1x4x16x16xf16>) {
+  %up = tensor.empty() : tensor<1x4x16x16xf16>
+  %r = hip.resize(%ctx) ins(%in : tensor<1x4x8x8xf16>)
+      outs(%up : tensor<1x4x16x16xf16>)
+      {mode = 0 : i64, coord_transform = 1 : i64, nearest_mode = 2 : i64}
+      : tensor<1x4x16x16xf16>
+  %crop = tensor.extract_slice %r[0, 0, 1, 0] [1, 4, 14, 16] [1, 1, 1, 1]
+      : tensor<1x4x16x16xf16> to tensor<1x4x14x16xf16>
+  %e = tensor.empty() : tensor<1x8x12x16xf16>
+  %c = hip.conv(%ctx) ins(%crop, %w, %b : tensor<1x4x14x16xf16>,
+                                         tensor<8x4x3x3xf16>, tensor<8xf16>)
+      outs(%e : tensor<1x8x12x16xf16>)
+      {dilations = [1, 1], group = 1 : i64, kernel_shape = [3, 3],
+       pads = [0, 1, 0, 1], strides = [1, 1]} : tensor<1x8x12x16xf16>
+  return %c, %r : tensor<1x8x12x16xf16>, tensor<1x4x16x16xf16>
+}
