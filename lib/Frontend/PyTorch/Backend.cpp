@@ -515,6 +515,10 @@ int32_t hipep_pytorch_run_graph(hipep_pytorch_executable *executable,
       throw std::runtime_error("inference_compute failed: " +
                                std::to_string(status));
     }
+    // The runtime may enqueue work after its last synchronization, and the
+    // header promises the caller's stream is complete on return.
+    checkHip(hipStreamSynchronize(hipStream),
+             "synchronize the caller's stream");
     return HIPEP_PYTORCH_OK;
   } catch (const std::invalid_argument &error) {
     lastError = error.what();
