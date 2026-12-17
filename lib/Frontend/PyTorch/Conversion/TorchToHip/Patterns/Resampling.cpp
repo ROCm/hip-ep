@@ -96,15 +96,29 @@ class BilinearLowering : public OpConversionPattern<TorchOp> {
 
 // PyTorch samples with 1 / scale when align_corners is false and the scale is
 // positive; the kernel samples with the extent ratio unless `scales` is
-// supplied. An axis whose extent does not change is a copy on the GPU, so it
-// gets none.
-ArrayAttr linearScales(RankedTensorType source, RankedTensorType result,
-                       std::optional<double> scale, bool align,
+// supplied. `scales` covers the trailing axes; an axis without a positive scale
+// uses the extent ratio. When every trailing axis keeps its extent the resize
+// is a copy on the GPU and gets none.
+ArrayAttr resizeScales(RankedTensorType source, RankedTensorType result,
+                       ArrayRef<std::optional<double>> scales, bool align,
                        Builder &builder) {
-  if (!scale || *scale <= 0.0 || align ||
-      result.getDimSize(2) == source.getDimSize(2))
+  int64_t rank = source.getRank();
+  int64_t leading = rank - static_cast<int64_t>(scales.size());
+  bool anyScale = llvm::any_of(
+      scales, [](std::optional<double> s) { return s && *s > 0.0; });
+  bool anyExtentChange = false;
+  for (int64_t axis = leading; axis < rank; ++axis)
+    anyExtentChange |= source.getDimSize(axis) != result.getDimSize(axis);
+  if (align || !anyScale || !anyExtentChange)
     return {};
-  SmallVector<double> values{1.0, 1.0, *scale};
+  SmallVector<double> values(leading, 1.0);
+  for (auto [offset, scale] : llvm::enumerate(scales)) {
+    int64_t axis = leading + offset;
+    values.push_back(scale && *scale > 0.0
+                         ? *scale
+                         : static_cast<double>(result.getDimSize(axis)) /
+                               static_cast<double>(source.getDimSize(axis)));
+  }
   if (!hip::resizeScalesDifferFromExtents(source, result, values))
     return {};
   return builder.getF64ArrayAttr(values);
@@ -149,7 +163,7 @@ LogicalResult lowerLinear1d(Operation *op, Value input, Value outputSize,
       rewriter, loc, TypeRange{result}, function.getArgument(0), input,
       ValueRange{}, init, rewriter.getI64IntegerAttr(1),
       rewriter.getI64IntegerAttr(align ? 2 : 0), rewriter.getI64IntegerAttr(0),
-      linearScales(source, result, scale, align, rewriter));
+      resizeScales(source, result, {scale}, align, rewriter));
   rewriter.replaceOp(op, resize.getResultTensors());
   return success();
 }
@@ -230,6 +244,106 @@ class Linear1dOperatorLowering : public OpConversionPattern<Torch::OperatorOp> {
   }
 };
 
+class BicubicOperatorLowering : public OpConversionPattern<Torch::OperatorOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(Torch::OperatorOp op, OneToNOpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    bool vec = hip::pytorch::matchAtenOperator(
+        op, "aten.upsample_bicubic2d.vec", 4, 1);
+    if (!vec &&
+        !hip::pytorch::matchAtenOperator(op, "aten.upsample_bicubic2d", 5, 1))
+      return failure();
+    bool align;
+    if (!matchPattern(op->getOperand(2), Torch::m_TorchConstantBool(&align)))
+      return rewriter.notifyMatchFailure(op,
+                                         "requires a constant align_corners");
+    Value size = op->getOperand(1);
+    bool hasSize = !isa<Torch::NoneType>(size.getType());
+    std::optional<double> scaleH, scaleW;
+    if (vec) {
+      Value factorsOperand = op->getOperand(3);
+      bool hasFactors = !isa<Torch::NoneType>(factorsOperand.getType());
+      if (hasSize == hasFactors)
+        return rewriter.notifyMatchFailure(
+            op, "requires exactly one of output_size and scale_factors");
+      if (hasFactors) {
+        SmallVector<double> factors;
+        if (!matchPattern(factorsOperand,
+                          Torch::m_TorchListOfConstantFloats(factors)) ||
+            factors.size() != 2)
+          return rewriter.notifyMatchFailure(
+              op, "requires two constant scale factors");
+        scaleH = factors[0];
+        scaleW = factors[1];
+        size = Value();
+      }
+    } else {
+      for (auto [index, scale] :
+           {std::pair<unsigned, std::optional<double> *>{3, &scaleH},
+            std::pair<unsigned, std::optional<double> *>{4, &scaleW}}) {
+        Value operand = op->getOperand(index);
+        if (isa<Torch::NoneType>(operand.getType()))
+          continue;
+        double value;
+        if (!matchPattern(operand, Torch::m_TorchConstantFloat(&value)))
+          return rewriter.notifyMatchFailure(op, "requires constant scales");
+        *scale = value;
+      }
+      if (!hasSize)
+        size = Value();
+    }
+    ValueRange input = adaptor.getODSOperands(0).front();
+    if (input.size() != 1)
+      return failure();
+    auto source = dyn_cast<RankedTensorType>(input.front().getType());
+    auto result =
+        getTypeConverter()->convertType<RankedTensorType>(op->getResult(0));
+    bool validExtent = false;
+    if (isResizeTensor(source, 4) && isResizeTensor(result, 4)) {
+      if (size) {
+        SmallVector<int64_t> sizes;
+        validExtent =
+            matchPattern(size, Torch::m_TorchListOfConstantInts(sizes)) &&
+            sizes == result.getShape().drop_front(2);
+      } else {
+        validExtent = scaleH && scaleW;
+        for (auto [axis, scale] :
+             {std::pair<int64_t, std::optional<double>>{2, scaleH},
+              std::pair<int64_t, std::optional<double>>{3, scaleW}})
+          validExtent =
+              validExtent &&
+              static_cast<double>(result.getDimSize(axis)) ==
+                  std::floor(static_cast<double>(source.getDimSize(axis)) *
+                             *scale);
+      }
+    }
+    if (!validExtent ||
+        source.getShape().take_front(2) != result.getShape().take_front(2) ||
+        source.getElementType() != result.getElementType() ||
+        !isa<Float16Type, BFloat16Type, Float32Type, Float64Type>(
+            source.getElementType()))
+      return rewriter.notifyMatchFailure(
+          op, "requires matching static NCHW float tensors and a size or "
+              "scale-derived extent");
+    auto function = op->getParentOfType<func::FuncOp>();
+    if (!function || function.getNumArguments() == 0 ||
+        !isa<hip::ContextType>(function.getArgument(0).getType()))
+      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    Location loc = op->getLoc();
+    auto init = tensor::EmptyOp::create(rewriter, loc, result.getShape(),
+                                        result.getElementType());
+    auto resize = hip::ResizeOp::create(
+        rewriter, loc, TypeRange{result}, function.getArgument(0),
+        input.front(), ValueRange{}, init, rewriter.getI64IntegerAttr(2),
+        rewriter.getI64IntegerAttr(align ? 2 : 0),
+        rewriter.getI64IntegerAttr(0),
+        resizeScales(source, result, {scaleH, scaleW}, align, rewriter));
+    rewriter.replaceOp(op, resize.getResultTensors());
+    return success();
+  }
+};
+
 class LiteralGridSampler
     : public OpConversionPattern<Torch::AtenGridSamplerOp> {
   using OpConversionPattern::OpConversionPattern;
@@ -301,5 +415,6 @@ void hip::pytorch::populateResamplingPatterns(RewritePatternSet &patterns,
   patterns.add<BilinearLowering<Torch::AtenUpsampleBilinear2dOp>,
                BilinearLowering<Torch::AtenUpsampleBilinear2dVecOp>,
                LinearInterpolationLowering, Linear1dOperatorLowering,
-               LiteralGridSampler>(converter, patterns.getContext());
+               BicubicOperatorLowering, LiteralGridSampler>(
+      converter, patterns.getContext());
 }

@@ -491,3 +491,49 @@ add_pytorch_target_dialects_test(HipPyTorch.RejectLinear1dScaleCount
 add_pytorch_target_dialects_test(HipPyTorch.RejectLinear1dScaledLength
   torch-invalid-linear1d-scaled-length.mlir --reject-lowering
   "failed to legalize operation 'torch.operator'")
+add_pytorch_target_dialects_test(HipPyTorch.LowerBicubic2d
+  torch-upsample-bicubic2d.mlir --lower "hip.resize")
+add_pytorch_target_dialects_test(HipPyTorch.Bicubic2dCubicMode
+  torch-upsample-bicubic2d.mlir --expect-ir "mode = 2 : i64")
+add_pytorch_target_dialects_test(HipPyTorch.Bicubic2dHalfPixel
+  torch-upsample-bicubic2d.mlir --expect-ir "coord_transform = 0 : i64")
+add_pytorch_target_dialects_test(HipPyTorch.Bicubic2dAlignCorners
+  torch-upsample-bicubic2d.mlir --expect-ir "coord_transform = 2 : i64")
+add_pytorch_target_dialects_test(HipPyTorch.Bicubic2dSizeNoScales
+  torch-upsample-bicubic2d.mlir --reject-ir "scales =")
+add_pytorch_target_dialects_test(HipPyTorch.Bicubic2dNoCoeff
+  torch-upsample-bicubic2d.mlir --reject-ir "cubic_coeff_a")
+add_pytorch_target_dialects_test(HipPyTorch.Bicubic2dNoExcludeOutside
+  torch-upsample-bicubic2d.mlir --reject-ir "exclude_outside")
+add_pytorch_target_dialects_test(HipPyTorch.LowerBicubic2dElementTypes
+  torch-upsample-bicubic2d-element-types.mlir --lower "hip.resize")
+add_pytorch_target_dialects_test(HipPyTorch.LowerBicubic2dScales
+  torch-upsample-bicubic2d-scaled.mlir --expect-ir "scales = [1.000000e+00, 1.000000e+00, 1.500000e+00, 1.500000e+00]")
+add_pytorch_target_dialects_test(HipPyTorch.LowerBicubic2dUnscaled
+  torch-upsample-bicubic2d-unscaled.mlir --lower "hip.resize")
+add_pytorch_target_dialects_test(HipPyTorch.Bicubic2dUnscaledNoScales
+  torch-upsample-bicubic2d-unscaled.mlir --reject-ir "scales =")
+add_pytorch_target_dialects_test(HipPyTorch.RejectBicubic2dAlignArgument
+  torch-unmapped-bicubic2d-align-argument.mlir --reject-lowering
+  "failed to legalize operation 'torch.operator'")
+add_pytorch_target_dialects_test(HipPyTorch.RejectBicubic2dScaleArgument
+  torch-unmapped-bicubic2d-scale-argument.mlir --reject-lowering
+  "failed to legalize operation 'torch.operator'")
+add_pytorch_target_dialects_test(HipPyTorch.RejectBicubic2dDynamic
+  torch-unmapped-bicubic2d-dynamic.mlir --reject-lowering
+  "failed to legalize operation 'torch.operator'")
+add_pytorch_target_dialects_test(HipPyTorch.RejectBicubic2dSizeAndScale
+  torch-invalid-bicubic2d-size-and-scale.mlir --reject-lowering
+  "failed to legalize operation 'torch.operator'")
+add_pytorch_target_dialects_test(HipPyTorch.RejectBicubic2dNoSizeOrScale
+  torch-invalid-bicubic2d-no-size-or-scale.mlir --reject-lowering
+  "failed to legalize operation 'torch.operator'")
+add_pytorch_target_dialects_test(HipPyTorch.RejectBicubic2dScaleCount
+  torch-invalid-bicubic2d-scale-count.mlir --reject-lowering
+  "failed to legalize operation 'torch.operator'")
+add_pytorch_target_dialects_test(HipPyTorch.RejectBicubic2dScaledLength
+  torch-invalid-bicubic2d-scaled-length.mlir --reject-lowering
+  "failed to legalize operation 'torch.operator'")
+add_pytorch_target_dialects_test(HipPyTorch.RejectBicubic2dRank
+  torch-invalid-bicubic2d-rank.mlir --reject-lowering
+  "failed to legalize operation 'torch.operator'")
