@@ -1,0 +1,26 @@
+##
+## Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+## Licensed under the MIT License.
+##
+name: Board Queue Tests
+
+on:
+  pull_request:
+    paths:
+      - .github/board_queue/**
+      - .github/workflows/board-queue-tests.yml
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          sparse-checkout: .github/board_queue
+
+      - name: Run scheduler unit tests
+        run: python3 -m unittest discover -s .github/board_queue -v

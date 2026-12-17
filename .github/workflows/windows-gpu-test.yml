@@ -37,6 +37,13 @@ name: Windows GPU Test
 # staged as the StrixHalo runners. Register it with only the StrixHalo-PQ
 # label, as for StrixHalo-MQ, or ordinary jobs will fill it. Without a
 # StrixHalo-PQ runner online, a labelled pull request's GPU jobs never start.
+#
+# When the caller's board_route job sets board_queue_attempt to the current
+# run attempt, the board jobs of a run without ci-priority run on a request
+# label hipboard-<pool>-<run_id>-<run_attempt>-<job>, and the Board Queue
+# workflow gives each a runner of the pool in queue order: merge-queue runs
+# first, by queue position. In that case StrixHalo-MQ is just one more runner
+# of the StrixHalo pool. See docs/ci-board-queue.md.
 on:
   workflow_call:
     inputs:
@@ -53,6 +60,13 @@ on:
           GenAI accuracy legs keep their own runners.
         type: boolean
         default: false
+      board_queue_attempt:
+        description: >-
+          The run attempt whose board jobs use the board queue, set by the
+          caller's board_route job; empty when they use their runner labels
+          directly. A re-run has a new attempt and so bypasses the queue.
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -109,7 +123,7 @@ jobs:
     # Run even if main_baselines somehow failed: the gates then just have no
     # baseline, while gpu_test / test must still report.
     if: ${{ !cancelled() }}
-    runs-on: ${{ inputs.docs_only && 'ubuntu-latest' || (github.event_name == 'merge_group' && 'StrixHalo-MQ' || (inputs.priority && 'StrixHalo-PQ' || 'StrixHalo')) }}
+    runs-on: ${{ inputs.docs_only && 'ubuntu-latest' || (inputs.priority && 'StrixHalo-PQ') || (inputs.board_queue_attempt == format('{0}', github.run_attempt) && format('hipboard-StrixHalo-{0}-{1}-gpu_suites', github.run_id, github.run_attempt)) || (github.event_name == 'merge_group' && 'StrixHalo-MQ' || 'StrixHalo') }}
     # Queue newer runs of the same ref behind an in-progress GPU run instead
     # of cancelling it from here. A superseded pull-request run is cancelled
     # as a whole by the Windows Build workflow's concurrency group.
@@ -897,7 +911,7 @@ jobs:
   # each model in its VLM_MODELS without a directory as missing.
   vlm_benchmark:
     if: ${{ !inputs.docs_only }}
-    runs-on: ${{ github.event_name == 'merge_group' && 'StrixHalo-MQ' || (inputs.priority && 'StrixHalo-PQ' || 'StrixHalo') }}
+    runs-on: ${{ (inputs.priority && 'StrixHalo-PQ') || (inputs.board_queue_attempt == format('{0}', github.run_attempt) && format('hipboard-StrixHalo-{0}-{1}-vlm_benchmark', github.run_id, github.run_attempt)) || (github.event_name == 'merge_group' && 'StrixHalo-MQ' || 'StrixHalo') }}
     # Per-ref group for pull requests only; see the gpu_suites job.
     concurrency:
       group: ${{ github.event_name == 'pull_request' && format('gpu-test-vlm-{0}', github.ref) || format('gpu-test-vlm-run-{0}', github.run_id) }}
@@ -1418,7 +1432,7 @@ jobs:
             models: >-
               Qwen3.8-Flash-Next
               Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx
-    runs-on: ${{ github.event_name == 'merge_group' && matrix.merge_queue_runner || matrix.runner }}
+    runs-on: ${{ inputs.board_queue_attempt == format('{0}', github.run_attempt) && format('hipboard-{0}-{1}-{2}-genai_accuracy', matrix.runner, github.run_id, github.run_attempt) || (github.event_name == 'merge_group' && matrix.merge_queue_runner || matrix.runner) }}
     # Queue newer runs of the same ref on the same runner behind an
     # in-progress accuracy run. A superseded pull-request run is cancelled as
     # a whole by the Windows Build workflow's concurrency group; an
