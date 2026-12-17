@@ -3289,12 +3289,17 @@ def Hip_TopKOp : Hip_DpsOp<"top_k"> {
       values - same element type as x
       indices - int64
 
+    `k_value` is K when the producer knows it at compile time, that is when
+    `k` is a constant. The runtime then launches with it directly. Without it
+    the runtime reads `k` back from the device, which synchronizes the stream.
+    It must equal the value held by `k`.
+
     Example:
     ```mlir
     hip.top_k(%ctx)
         ins(%x, %k : memref<3x4xf32, 1>, memref<i64, 1>)
         outs(%values, %indices : memref<3x2xf32, 1>, memref<3x2xi64, 1>)
-        {axis = 1 : i64, largest = true, sorted = true}
+        {axis = 1 : i64, k_value = 2 : i64, largest = true, sorted = true}
     ```
   }];
   let arguments = (ins
@@ -3305,7 +3310,8 @@ def Hip_TopKOp : Hip_DpsOp<"top_k"> {
     Hip_TensorOrMemRef:$indices,
     DefaultValuedAttr<I64Attr, "-1">:$axis,
     DefaultValuedAttr<BoolAttr, "true">:$largest,
-    DefaultValuedAttr<BoolAttr, "true">:$sorted
+    DefaultValuedAttr<BoolAttr, "true">:$sorted,
+    OptionalAttr<ConfinedAttr<I64Attr, [IntNonNegative]>>:$k_value
   );
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $x `,` $k `:` type($x) `,` type($k) `)`
