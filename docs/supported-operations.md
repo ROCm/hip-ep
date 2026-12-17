@@ -61,7 +61,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | Erf | Custom HIP kernel |
 | Sin | Custom HIP kernel |
 | Atan | Custom HIP kernel |
-| Div | Custom HIP kernel. f16, bf16, f32, i32, and i64; rank 0–4 with NumPy broadcast. Same-shape f16 and bf16 divide in f32 and round once; broadcast f16/bf16/f32 Div lowers to `Reciprocal` + `Mul`, which rounds twice (and in f16 the reciprocal can overflow where a direct divide would not). Only integer broadcast Div reaches the kernel, which expands the operands via `hip_expand` in `wrap_div`; integers truncate toward zero |
+| Div | Custom HIP kernel. f16, bf16, f32, i32, and i64; rank 0–4 with NumPy broadcast. f16 and bf16 divide in f32 and round once. Broadcast bf16/f32 Div lowers to `Reciprocal` + `Mul`, which rounds twice; broadcast f16 Div does so only for a scalar constant divisor with a normal f16 reciprocal, because the f16 reciprocal of a divisor below 2^-16 overflows to inf (0 / eps would become NaN). Other broadcast float Div runs in the native broadcasting elementwise kernel. Inside a rocMLIR-fused kernel, float Div becomes `tosa.reciprocal` + `tosa.mul`, widened to f32 for f16 operands. Integer broadcast Div expands the operands via `hip_expand` in `wrap_div`; integers truncate toward zero |
 | Mod | Custom HIP kernel |
 | Sign | Custom HIP kernel |
 | Where | Custom HIP kernel |
