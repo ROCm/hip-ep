@@ -1576,6 +1576,23 @@ def FoldPointwiseConvPairPass
   let dependentDialects = ["mlir::hip::HipDialect"];
 }
 
+def ConvToGemmPass : Pass<"hip-conv-to-gemm", "mlir::func::FuncOp"> {
+  let summary = "Rewrite float hip.conv ops that are GEMMs into hip.gemm";
+  let description = [{
+    Runs in the rocMLIR flow before kernels are outlined, where the default
+    flow's hip-fusion-transform runs too late: by then rocMLIR has already
+    taken the conv as a convolution kernel. A conv that reads a
+    hip.dequantize_linear or feeds a hip.quantize_linear is left to the
+    integer anchors.
+
+    Rewrites: PatchEmbedConvToGemm (stride equal to kernel, no padding or
+    dilation, more than one element per patch unless the input is a single
+    patch).
+  }];
+  let dependentDialects = ["mlir::hip::HipDialect",
+                           "mlir::tensor::TensorDialect"];
+}
+
 def FoldSliceIntoConvPass
     : Pass<"hip-fold-slice-into-conv", "mlir::func::FuncOp"> {
   let summary = "Compute only the sliced outputs of a hip.conv";

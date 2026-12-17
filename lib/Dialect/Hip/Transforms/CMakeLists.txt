@@ -44,6 +44,7 @@ add_library(HipDialectTransforms STATIC
   AssignOpStateSlots.cpp
   BatchIndependence.cpp
   BufferUtils.cpp
+  ConvToGemm.cpp
   DecomposeConvTranspose.cpp
   DecomposeMatMulNBits.cpp
   DecomposeMultiHeadAttention.cpp
