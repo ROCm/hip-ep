@@ -60,6 +60,15 @@ func.def public pure inline @hip_matmul_f32_row_packet_decode() -> (i1) {
   func.return %yes : i1
 }
 
+// Grouped-scale rows keep their lane count unless a target measured four
+// lanes per group faster. On the RX 9070 XT the split helped one grouped-scale
+// decoder on long rows but slowed the other by up to 1.19x on rows of 49 to
+// 53 blocks, on held-out shapes beyond each measured limit.
+func.def public pure inline @hip_matmul_grouped_scale_long_row(%n: index, %blocks: index) -> (i1) {
+  %no = scalar.constant false : i1
+  func.return %no : i1
+}
+
 func.def public pure inline @hip_matmul_f32_rectangle(%format: index, %n: index, %k: index) -> (i1) {
   %no = scalar.constant false : i1
   func.return %no : i1

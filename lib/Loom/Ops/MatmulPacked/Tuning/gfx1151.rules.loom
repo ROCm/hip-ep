@@ -219,6 +219,15 @@ func.def public pure inline @hip_matmul_f32_row_packet_decode() -> (i1) {
   func.return %no : i1
 }
 
+// On Strix every grouped-scale row with more than 48 blocks on a large
+// column grid was faster with four lanes per group, including narrow grids
+// (held-out set 10: 896 to 12288 columns).
+func.def public pure inline @hip_matmul_grouped_scale_long_row(%n: index, %blocks: index) -> (i1) {
+  %min_blocks = index.constant 48 : index
+  %long = index.cmp ugt, %blocks, %min_blocks : index
+  func.return %long : i1
+}
+
 // F32 storage uses the same explicit F16 operand policy. The M128 x N64
 // schedule reduces decoded-weight staging on these measured projections.
 // The command program handles wide and square selections separately.
