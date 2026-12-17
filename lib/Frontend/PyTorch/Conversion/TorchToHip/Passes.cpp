@@ -9,7 +9,6 @@
 #include "SourceDialects.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/JSON.h"
-#include "llvm/Support/SHA256.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include "TargetDialects.h"
@@ -100,13 +99,6 @@ class IntListLowering : public OpConversionPattern<Torch::PrimListConstructOp> {
   }
 };
 
-constexpr llvm::StringLiteral keepWholeAttr = "torch_hip.keep_whole_sha256";
-
-std::string keepWholeHash() {
-  llvm::SHA256 hash;
-  return llvm::toHex(hash.final(), /*LowerCase=*/true);
-}
-
 void populateFrontendPatterns(RewritePatternSet &patterns,
                               const TypeConverter &converter) {
   auto &context = *patterns.getContext();
@@ -129,16 +121,6 @@ public:
   }
 
   void runOnOperation() override {
-    auto module = getOperation();
-    if (Attribute stamp = module->getAttr(keepWholeAttr)) {
-      auto digest = dyn_cast<StringAttr>(stamp);
-      if (!digest || digest.getValue() != keepWholeHash()) {
-        module.emitError(
-            "Torch importer keep-whole digest does not match this frontend");
-        signalPassFailure();
-        return;
-      }
-    }
     auto &context = getContext();
     TypeConverter converter;
     converter.addConversion([](Type type) -> Type {
@@ -250,8 +232,7 @@ std::string hip::pytorch::buildTorchCapabilityDocument() {
                               {"lowered", std::move(lowered)},
                               {"keep_whole", std::move(keepWhole)},
                               {"operators", std::move(operators)},
-                              {"structural", std::move(structural)},
-                              {"keep_whole_sha256", keepWholeHash()}};
+                              {"structural", std::move(structural)}};
   std::string text;
   llvm::raw_string_ostream os(text);
   os << llvm::json::Value(std::move(document));
