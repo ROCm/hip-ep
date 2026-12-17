@@ -1669,12 +1669,14 @@ int wrap_arg_max(RuntimeState *state, void *data, void *indices, int64_t axis,
   return 0;
 }
 
-int wrap_top_k(RuntimeState *state, void *x, void *k, void *values,
-               void *indices, int64_t axis, int64_t largest, int64_t sorted,
-               int64_t rank, const int64_t *x_shape, int64_t num_elements,
-               int64_t data_type) {
+int wrap_top_k_kvalue(RuntimeState *state, void *x, void *k, int64_t k_value,
+                      void *values, void *indices, int64_t axis,
+                      int64_t largest, int64_t sorted, int64_t rank,
+                      const int64_t *x_shape, int64_t num_elements,
+                      int64_t data_type) {
   (void)x;
   (void)k;
+  (void)k_value;
   (void)values;
   (void)indices;
   (void)x_shape;
@@ -1687,6 +1689,15 @@ int wrap_top_k(RuntimeState *state, void *x, void *k, void *values,
              (long long)axis, (long long)largest, (long long)sorted,
              (long long)rank, (long long)num_elements, (long long)data_type);
   return 0;
+}
+
+int wrap_top_k(RuntimeState *state, void *x, void *k, void *values,
+               void *indices, int64_t axis, int64_t largest, int64_t sorted,
+               int64_t rank, const int64_t *x_shape, int64_t num_elements,
+               int64_t data_type) {
+  return wrap_top_k_kvalue(state, x, k, /*k_value=*/-1, values, indices, axis,
+                           largest, sorted, rank, x_shape, num_elements,
+                           data_type);
 }
 
 int wrap_range(RuntimeState *state, void *start, void *limit, void *delta,
