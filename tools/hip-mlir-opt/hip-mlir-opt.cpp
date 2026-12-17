@@ -51,6 +51,11 @@
 #include "hip/Conversion/OnnxToHip/Passes.h"
 #include "hip/InitAllPasses.h"
 
+#ifdef HIPDNN_EP_BUILD_PYTORCH
+#include "Conversion/TorchToHip/Passes.h"
+#include "Conversion/TorchToHip/SourceDialects.h"
+#endif
+
 #ifdef HIPDNN_EP_INCLUDE_TEST_PASSES
 #include "Dialect/Hip/TestHipPasses.h"
 #endif
@@ -101,6 +106,15 @@ int main(int argc, char **argv) {
   // the EP share. Defined once (InitAllPasses.h) so the two never drift; see
   // that function for the set and docs/pipeline_pass_menu.md for the catalogue.
   hip::compiler::registerAllPasses();
+
+#ifdef HIPDNN_EP_BUILD_PYTORCH
+  // The Torch backend-contract dialect and convert-torch-to-hip, so the PyTorch
+  // frontend's lit tests (test/lit/Frontend/PyTorch) run the lowering the
+  // Execution Provider runs. Tool-only: the EP reaches it through
+  // hipep_pytorch.
+  mlir::hip::pytorch::registerSourceDialects(registry);
+  mlir::hip::pytorch::registerConvertTorchToHipPass();
+#endif
 
 #ifdef HIPDNN_EP_INCLUDE_TEST_PASSES
   mlir::hip::test::registerHipTestPasses(registry);

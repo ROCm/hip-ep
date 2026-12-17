@@ -67,6 +67,13 @@ if(HIPDNN_EP_BUILD_GGML)
 else()
     set(HIPDNN_GGML_LIT_FEATURE "False")
 endif()
+# The PyTorch frontend (HIPDNN_EP_BUILD_PYTORCH) is tested when it is built: the
+# `hip_pytorch` lit feature gates test/lit/Frontend/PyTorch.
+if(HIPDNN_EP_BUILD_PYTORCH)
+    set(HIPDNN_PYTORCH_LIT_FEATURE "True")
+else()
+    set(HIPDNN_PYTORCH_LIT_FEATURE "False")
+endif()
 if(CMAKE_CONFIGURATION_TYPES)
     # Multi-config (MSVC): mark the mode as a Python format placeholder so
     # lit.site.cfg.py resolves it at runtime from --param build_mode=<cfg>.

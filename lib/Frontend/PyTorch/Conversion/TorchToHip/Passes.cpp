@@ -120,6 +120,9 @@ public:
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ConvertTorchToHipPass)
 
   StringRef getArgument() const override { return "convert-torch-to-hip"; }
+  StringRef getDescription() const override {
+    return "Lower a Torch backend-contract module to tensor-mode HIP IR";
+  }
 
   void getDependentDialects(DialectRegistry &registry) const override {
     hip::pytorch::registerTargetDialects(registry);
@@ -206,6 +209,10 @@ public:
 
 std::unique_ptr<Pass> hip::pytorch::createConvertTorchToHipPass() {
   return std::make_unique<ConvertTorchToHipPass>();
+}
+
+void hip::pytorch::registerConvertTorchToHipPass() {
+  PassRegistration<ConvertTorchToHipPass>();
 }
 
 std::string hip::pytorch::buildTorchCapabilityDocument() {
