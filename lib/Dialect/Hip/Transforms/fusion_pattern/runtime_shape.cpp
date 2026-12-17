@@ -286,7 +286,10 @@ bool sameShape(mlir::Value lhs, mlir::Value rhs, int depth,
 // runtime shape to the same type with a single dynamic axis agree on that
 // axis whatever arithmetic produced their target shapes.
 bool reshapeExtentsMatch(const Extent &l, const Extent &r, int depth) {
-  if (depth <= 0 || l.isStatic || r.isStatic || l.dim < 0 || l.dim != r.dim)
+  // The proof is about the reshaped axes themselves, so extents that differ by
+  // a constant offset are different extents.
+  if (depth <= 0 || l.isStatic || r.isStatic || l.dim < 0 || l.dim != r.dim ||
+      l.offset != r.offset)
     return false;
   auto lhs = l.value.getDefiningOp<mlir::tensor::ReshapeOp>();
   auto rhs = r.value.getDefiningOp<mlir::tensor::ReshapeOp>();
@@ -395,20 +398,47 @@ private:
     return substitute(&t);
   }
 
+  // `base` plus a constant, spelled like the addi/subi `fold` builds so an
+  // extent traced through a pad or window matches the same arithmetic written
+  // out as scalars. nullptr when the offset cannot be expressed.
+  const Term *withOffset(const Term *base, int64_t offset) {
+    if (!base || offset == 0)
+      return base;
+    if (base->kind == Term::Const) {
+      int64_t sum = 0;
+      if (llvm::AddOverflow(base->constant, offset, sum))
+        return nullptr;
+      return constant(sum);
+    }
+    if (offset == std::numeric_limits<int64_t>::min())
+      return nullptr;
+    Term &t = arena.emplace_back();
+    t.kind = Term::Op;
+    t.op = offset > 0 ? "arith.addi" : "arith.subi";
+    t.operands = {base, constant(offset > 0 ? offset : -offset)};
+    return substitute(&t);
+  }
+
   const Term *expandExtent(mlir::Value value, int64_t dim) {
     llvm::SmallVector<Extent> chain = traceExtents(value, dim);
     if (chain.empty())
       return nullptr;
     const Extent &last = chain.back();
-    if (last.isStatic)
-      return constant(last.staticSize);
+    // traceExtents reports the extent as `offset` plus the anchor, so dropping
+    // the offset would equate extents that differ by a constant.
+    if (last.isStatic) {
+      int64_t size = 0;
+      if (llvm::AddOverflow(last.staticSize, last.offset, size))
+        return nullptr;
+      return constant(size);
+    }
     if (last.dim < 0)
-      return scalar(last.value);
+      return withOffset(scalar(last.value), last.offset);
     if (auto reshape = last.value.getDefiningOp<mlir::tensor::ReshapeOp>())
       if (auto shape =
               reshape.getShape().getDefiningOp<mlir::tensor::FromElementsOp>())
-        return scalar(shape.getElements()[last.dim]);
-    return atom(last.value, last.dim);
+        return withOffset(scalar(shape.getElements()[last.dim]), last.offset);
+    return withOffset(atom(last.value, last.dim), last.offset);
   }
 
   const Term *scalar(mlir::Value value) {
