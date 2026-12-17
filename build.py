@@ -387,7 +387,7 @@ def run_tests(args, build_dir):
             "MlirGraphInputs|"
             "StaticPlugins|OutputAllocator|LdsBarrierArchGate|AdaptiveBenchmark"
             "|RuntimeLoweringContractsUnit|MatMulNBitsAutotune|HipLegacyTableGen"
-            "|HipDeviceSelectionUnit",
+            "|HipDeviceSelectionUnit|GemmLut",
             "--output-on-failure",
         ]
     )
