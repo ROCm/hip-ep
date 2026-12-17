@@ -1788,10 +1788,10 @@ static std::vector<float> segmentRef(const Segment& s, int K, int gs, const __ha
   return ref;
 }
 
-// hip_matmul_nbits_dp4a_group_rows at 2..8 rows: every tile_m (2, 4, 8) with
-// rows that fill it and rows that do not, segments that end mid-tile, one of a
-// single column, every block size (at 2..4 rows 128 threads from K = 4096 and
-// 256 from 8192, else 64), group sizes 32 and 128, with and without zero
+// hip_matmul_nbits_dp4a_group_rows at 2..8 rows: every tile_m (2, 3, 4, 6, 7,
+// 8) filled and the 6-row one with 5 rows too, segments that end mid-tile, one
+// of a single column, every block size (at 2..4 rows 128 threads from K = 4096
+// and 256 from 8192, else 64), group sizes 32 and 128, with and without zero
 // points. Each output is checked against the CPU reference. In lookup mode it
 // must also equal, byte for byte, hip_matmul_nbits_dp4a run on that segment
 // alone, which is what the group ran before and launches the same block size;

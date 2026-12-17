@@ -4367,6 +4367,11 @@ static void launchDp4aGroupRowsKernel(hipStream_t stream, const int8_t* a_qb,
 // 5120 + 640 + 4096, 20.7 -> 18.8 on 256 + 512 + 512 + 1, 21.0 -> 18.8 on
 // 256 + 4 x 8192). SILU computes a column of both weights per output column,
 // so it takes tile_n 1 for the same accumulator count.
+//
+// 7 rows take a 7-row tile here. That rule runs them in the 8-row tile, whose
+// eighth row computes row 0 once more and drops it at the store. A row's sum
+// does not depend on the other rows of its tile, so the output is still the
+// per-segment path's bit for bit.
 template <int BS, bool SILU>
 static void launchDp4aGroupRowsTile(hipStream_t stream, const int8_t* a_qb,
                                     const float* a_sc, const Dp4aGroupArgs& g,
@@ -4382,6 +4387,8 @@ static void launchDp4aGroupRowsTile(hipStream_t stream, const int8_t* a_qb,
         launchDp4aGroupRowsKernel<BS, TN, 4, SILU>(stream, a_qb, a_sc, g, M, K, bs);
     else if (M <= 6)
         launchDp4aGroupRowsKernel<BS, TN, 6, SILU>(stream, a_qb, a_sc, g, M, K, bs);
+    else if (M == 7)
+        launchDp4aGroupRowsKernel<BS, TN, 7, SILU>(stream, a_qb, a_sc, g, M, K, bs);
     else
         launchDp4aGroupRowsKernel<BS, TN, 8, SILU>(stream, a_qb, a_sc, g, M, K, bs);
 }
