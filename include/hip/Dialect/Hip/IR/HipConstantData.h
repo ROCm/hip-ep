@@ -11,6 +11,10 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Support/LLVM.h"
 
+#include "llvm/ADT/APFloat.h"
+
+#include <optional>
+
 namespace mlir {
 namespace hip {
 
@@ -30,6 +34,20 @@ namespace hip {
 /// source cannot be read.
 FailureOr<DenseElementsAttr> readConstantData(ConstantOp constant,
                                               RankedTensorType type);
+
+/// The factor of a scale by a scalar constant. An imported division by a
+/// constant arrives as a multiplication by the hip.reciprocal of the constant;
+/// `divide` then says that `value` is the divisor, so that a caller can divide
+/// by it rather than multiply by a rounded reciprocal.
+struct ScalarFactor {
+  llvm::APFloat value;
+  bool divide;
+};
+
+/// `value` as a scalar factor: a one-element inline float constant (a
+/// multiplication by it), or the hip.reciprocal of a scalar factor (a
+/// division by it). Returns nullopt for any other value.
+std::optional<ScalarFactor> getScalarFactor(Value value);
 
 } // namespace hip
 } // namespace mlir
