@@ -59,6 +59,17 @@
 // CHECK-LABEL: func.func @bool_identity
 // CHECK-NOT: hip.cast
 // CHECK: return %{{.*}}, %{{.*}} : tensor<4xi1>, tensor<4xi1>
+
+// CHECK-LABEL: func.func @int_float_pairs
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xi32>) outs(%{{.*}} : tensor<4xf16>) {to = 10 : i64} : tensor<4xf16>
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xi64>) outs(%{{.*}} : tensor<4xbf16>) {to = 16 : i64} : tensor<4xbf16>
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xbf16>) outs(%{{.*}} : tensor<4xi32>) {to = 6 : i64} : tensor<4xi32>
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xbf16>) outs(%{{.*}} : tensor<4xi64>) {to = 7 : i64} : tensor<4xi64>
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xi64>) outs(%{{.*}} : tensor<4xf16>) {to = 10 : i64} : tensor<4xf16>
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xi32>) outs(%{{.*}} : tensor<4xbf16>) {to = 16 : i64} : tensor<4xbf16>
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xbf16>) outs(%{{.*}} : tensor<4xi32>) {to = 6 : i64} : tensor<4xi32>
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<4xbf16>) outs(%{{.*}} : tensor<4xi64>) {to = 7 : i64} : tensor<4xi64>
+
 // CHECK-NOT: torch.
 
 module {
@@ -147,5 +158,23 @@ module {
     %a = torch.aten.to.dtype %x, %bool, %false, %false, %none : !torch.vtensor<[4],i1>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[4],i1>
     %b = torch.prims.convert_element_type %x, %bool : !torch.vtensor<[4],i1>, !torch.int -> !torch.vtensor<[4],i1>
     return %a, %b : !torch.vtensor<[4],i1>, !torch.vtensor<[4],i1>
+  }
+
+  func.func @int_float_pairs(%i: !torch.vtensor<[4],si32>, %l: !torch.vtensor<[4],si64>, %b: !torch.vtensor<[4],bf16>) -> (!torch.vtensor<[4],f16>, !torch.vtensor<[4],bf16>, !torch.vtensor<[4],si32>, !torch.vtensor<[4],si64>, !torch.vtensor<[4],f16>, !torch.vtensor<[4],bf16>, !torch.vtensor<[4],si32>, !torch.vtensor<[4],si64>) {
+    %half = torch.constant.int 5
+    %bf16 = torch.constant.int 15
+    %int = torch.constant.int 3
+    %long = torch.constant.int 4
+    %false = torch.constant.bool false
+    %none = torch.constant.none
+    %a = torch.aten.to.dtype %i, %half, %false, %false, %none : !torch.vtensor<[4],si32>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[4],f16>
+    %c = torch.aten.to.dtype %l, %bf16, %false, %false, %none : !torch.vtensor<[4],si64>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[4],bf16>
+    %d = torch.aten.to.dtype %b, %int, %false, %false, %none : !torch.vtensor<[4],bf16>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[4],si32>
+    %e = torch.aten.to.dtype %b, %long, %false, %false, %none : !torch.vtensor<[4],bf16>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[4],si64>
+    %f = torch.prims.convert_element_type %l, %half : !torch.vtensor<[4],si64>, !torch.int -> !torch.vtensor<[4],f16>
+    %g = torch.prims.convert_element_type %i, %bf16 : !torch.vtensor<[4],si32>, !torch.int -> !torch.vtensor<[4],bf16>
+    %h = torch.prims.convert_element_type %b, %int : !torch.vtensor<[4],bf16>, !torch.int -> !torch.vtensor<[4],si32>
+    %k = torch.prims.convert_element_type %b, %long : !torch.vtensor<[4],bf16>, !torch.int -> !torch.vtensor<[4],si64>
+    return %a, %c, %d, %e, %f, %g, %h, %k : !torch.vtensor<[4],f16>, !torch.vtensor<[4],bf16>, !torch.vtensor<[4],si32>, !torch.vtensor<[4],si64>, !torch.vtensor<[4],f16>, !torch.vtensor<[4],bf16>, !torch.vtensor<[4],si32>, !torch.vtensor<[4],si64>
   }
 }

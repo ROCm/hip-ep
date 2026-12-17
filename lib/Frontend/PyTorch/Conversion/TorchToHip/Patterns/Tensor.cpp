@@ -16,6 +16,7 @@
 #include "llvm/Support/CheckedArithmetic.h"
 
 #include <numeric>
+#include <optional>
 #include <type_traits>
 
 using namespace mlir;
@@ -59,26 +60,32 @@ template <typename TorchOp> bool matchesDefaultCast(TorchOp op, Type target) {
          matchPattern(op.getCopy(), Torch::m_TorchConstantBool(&copy)) && !copy;
 }
 
-Value emitCast(ConversionPatternRewriter &rewriter, Location loc, Value context,
-               Value input, Value init, Type target) {
-  // hip.cast uses ONNX TensorProto element codes.
+// hip.cast uses ONNX TensorProto element codes. Returns nullopt for an element
+// type without a code so callers can fail the rewrite before creating any op.
+std::optional<int64_t> getCastCode(Type target) {
   constexpr int64_t float32Code = 1;
   constexpr int64_t float16Code = 10;
   constexpr int64_t int32Code = 6;
   constexpr int64_t int64Code = 7;
   constexpr int64_t boolCode = 9;
   constexpr int64_t bfloat16Code = 16;
-  int64_t code = float32Code;
+  if (target.isF32())
+    return float32Code;
   if (target.isF16())
-    code = float16Code;
-  else if (target.isSignlessInteger(1))
-    code = boolCode;
-  else if (target.isBF16())
-    code = bfloat16Code;
-  else if (target.isSignlessInteger(32))
-    code = int32Code;
-  else if (target.isSignlessInteger(64))
-    code = int64Code;
+    return float16Code;
+  if (target.isBF16())
+    return bfloat16Code;
+  if (target.isSignlessInteger(1))
+    return boolCode;
+  if (target.isSignlessInteger(32))
+    return int32Code;
+  if (target.isSignlessInteger(64))
+    return int64Code;
+  return std::nullopt;
+}
+
+Value emitCast(ConversionPatternRewriter &rewriter, Location loc, Value context,
+               Value input, Value init, int64_t code) {
   return hip::CastOp::create(rewriter, loc, context, input, init,
                              rewriter.getI64IntegerAttr(code))
       ->getResult(0);
@@ -100,8 +107,8 @@ bool isSupportedNumericCast(Type from, Type to, Type torchDtype) {
       torchDtype.isSignedInteger(32) || torchDtype.isSignedInteger(64);
   return (isFloat(from) && isFloat(to)) ||
          (isInteger(from) && isInteger(to) && signedTarget) ||
-         (isInteger(from) && to.isF32()) ||
-         ((from.isF16() || from.isF32()) && isInteger(to) && signedTarget) ||
+         (isInteger(from) && isFloat(to)) ||
+         (isFloat(from) && isInteger(to) && signedTarget) ||
          ((isFloat(from) || isInteger(from)) && isBool(to)) ||
          (isBool(from) && (isFloat(to) || (isInteger(to) && signedTarget))) ||
          (isBool(from) && isBool(to));
@@ -151,11 +158,15 @@ class ToDtypeLowering : public OpConversionPattern<Torch::AtenToDtypeOp> {
     if (!context)
       return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
 
+    std::optional<int64_t> code = getCastCode(targetElement);
+    if (!code)
+      return rewriter.notifyMatchFailure(op, "unsupported cast target type");
+
     Location loc = op.getLoc();
     Value init = tensor::EmptyOp::create(rewriter, loc, resultType.getShape(),
                                          targetElement);
-    rewriter.replaceOp(
-        op, emitCast(rewriter, loc, context, input, init, targetElement));
+    rewriter.replaceOp(op,
+                       emitCast(rewriter, loc, context, input, init, *code));
     return success();
   }
 };
@@ -193,9 +204,13 @@ class PrimsCastLowering
     Value context = getHipContext(op);
     if (!context)
       return failure();
+    std::optional<int64_t> code = getCastCode(to);
+    if (!code)
+      return rewriter.notifyMatchFailure(op, "unsupported cast target type");
     Location loc = op.getLoc();
     Value init = tensor::EmptyOp::create(rewriter, loc, result.getShape(), to);
-    rewriter.replaceOp(op, emitCast(rewriter, loc, context, input, init, to));
+    rewriter.replaceOp(op,
+                       emitCast(rewriter, loc, context, input, init, *code));
     return success();
   }
 };
