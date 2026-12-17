@@ -3,6 +3,7 @@
  * Licensed under the MIT License.
  */
 
+#include "Conversion/TorchToHip/CompileDevice.h"
 #include "Conversion/TorchToHip/Patterns.h"
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
@@ -221,9 +222,9 @@ class ToDeviceLowering : public OpConversionPattern<Torch::AtenToDeviceOp> {
   LogicalResult
   matchAndRewrite(Torch::AtenToDeviceOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto device = op.getDevice().getDefiningOp<Torch::ConstantDeviceOp>();
     auto literal = op.getSelf().getDefiningOp<Torch::ValueTensorLiteralOp>();
-    if (!device || device.getValueAttr().getValue() != "cuda:0" ||
+    if (!hip::pytorch::isCompileDevice(op.getDevice(),
+                                       /*noneInheritsInput=*/false) ||
         !adaptor.getDevice().empty() || !adaptor.getMemoryFormat().empty() ||
         adaptor.getSelf().size() != 1 || !literal)
       return rewriter.notifyMatchFailure(

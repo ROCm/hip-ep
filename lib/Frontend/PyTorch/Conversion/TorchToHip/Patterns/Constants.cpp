@@ -3,6 +3,7 @@
  * Licensed under the MIT License.
  */
 
+#include "Conversion/TorchToHip/CompileDevice.h"
 #include "Conversion/TorchToHip/Patterns.h"
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
@@ -112,10 +113,8 @@ class ArangeLowering
 
     int64_t layout;
     bool pin;
-    auto device = op.getDevice().getDefiningOp<Torch::ConstantDeviceOp>();
-    if (!device ||
-        (device.getValue() != "cuda" &&
-         !device.getValue().starts_with("cuda:")) ||
+    if (!hip::pytorch::isCompileDevice(op.getDevice(),
+                                       /*noneInheritsInput=*/false) ||
         (!isa<Torch::NoneType>(op.getLayout().getType()) &&
          (!matchPattern(op.getLayout(), Torch::m_TorchConstantInt(&layout)) ||
           layout != 0)) ||

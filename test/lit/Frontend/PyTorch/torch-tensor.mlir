@@ -108,4 +108,21 @@ module {
     %out = torch.aten.to.device %input, %device, %dtype, %false, %false, %none : !torch.vtensor<[],si64>, !torch.Device, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[],f32>
     return %out : !torch.vtensor<[],f32>
   }
+
+  func.func @device_cuda_literal_to_float() -> !torch.vtensor<[],f32> {
+    %input = torch.vtensor.literal(dense<0> : tensor<si64>) : !torch.vtensor<[],si64>
+    %device = torch.constant.device "cuda"
+    %dtype = torch.constant.int 6
+    %false = torch.constant.bool false
+    %none = torch.constant.none
+    %out = torch.aten.to.device %input, %device, %dtype, %false, %false, %none : !torch.vtensor<[],si64>, !torch.Device, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[],f32>
+    return %out : !torch.vtensor<[],f32>
+  }
 }
+
+// A bare "cuda" names the current (compile) device.
+// CHECK-LABEL: func.func @device_cuda_literal_to_float
+// CHECK-SAME: -> tensor<f32>
+// CHECK: hip.constant {value = dense<0> : tensor<i64>} : tensor<i64>
+// CHECK: [[C:%.*]] = hip.constant {value = dense<0.000000e+00> : tensor<f32>} : tensor<f32>
+// CHECK: return [[C]] : tensor<f32>
