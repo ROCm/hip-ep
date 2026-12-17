@@ -10,10 +10,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -26,6 +28,7 @@
 #endif
 #include <windows.h>
 #else
+#include <pthread.h>
 #include <unistd.h>
 #endif
 
@@ -243,12 +246,24 @@ struct Cache {
   std::vector<void *> node_base;
   std::vector<std::array<char *, kSegments>> node_seg;
 
-  // Pinned host copy of a node's expert tables, laid out like the resident
-  // tables; null for nodes that read misses from the file. An expert's rows
-  // are read from the file on its first miss and marked in host_filled.
-  std::vector<uint8_t *> node_host;
+  // Pinned host copy of each of the first host_nodes nodes' expert tables,
+  // laid out like the resident tables. The pin thread publishes a node's copy
+  // once allocated; until then, and for the other nodes, misses read the file.
+  // An expert's rows are read from the file on its first miss and marked in
+  // host_filled, which only the stream thread touches.
+  std::unique_ptr<std::atomic<uint8_t *>[]> node_host;
+  int64_t host_nodes = 0;
+  size_t host_table_bytes = 0;
   size_t host_seg_off[kSegments] = {};
   std::vector<uint8_t> host_filled;
+  int pin_device = 0;
+  std::atomic<bool> pin_stop{false};
+#ifdef _WIN32
+  HANDLE pin_thread = nullptr;
+#else
+  pthread_t pin_thread{};
+  bool pin_started = false;
+#endif
 
   int32_t *host_idx = nullptr;
   size_t host_idx_cap = 0;
@@ -263,6 +278,17 @@ void destroyCache(RuntimeState *state) {
   if (!c) {
     return;
   }
+  c->pin_stop.store(true, std::memory_order_relaxed);
+#ifdef _WIN32
+  if (c->pin_thread) {
+    WaitForSingleObject(c->pin_thread, INFINITE);
+    CloseHandle(c->pin_thread);
+  }
+#else
+  if (c->pin_started) {
+    pthread_join(c->pin_thread, nullptr);
+  }
+#endif
   for (Pool &p : c->pools) {
     if (p.base) {
       (void)hipFree(p.base);
@@ -273,8 +299,8 @@ void destroyCache(RuntimeState *state) {
       (void)hipFree(base);
     }
   }
-  for (uint8_t *host : c->node_host) {
-    if (host) {
+  for (int64_t n = 0; n < c->host_nodes; ++n) {
+    if (uint8_t *host = c->node_host[n].load(std::memory_order_acquire)) {
       (void)hipHostFree(host);
     }
   }
@@ -291,6 +317,41 @@ void destroyCache(RuntimeState *state) {
   state->qmoe_expert_cache = nullptr;
   state->qmoe_expert_cache_destroy = nullptr;
 }
+
+// Pinning a full set of tables takes seconds, so it runs off the stream thread.
+void pinTables(Cache *c) {
+  if (hipSetDevice(c->pin_device) != hipSuccess) {
+    fprintf(stderr, "[QMoE offload] pinned copy not started: hipSetDevice "
+                    "failed\n");
+    return;
+  }
+  for (int64_t n = 0;
+       n < c->host_nodes && !c->pin_stop.load(std::memory_order_relaxed); ++n) {
+    void *host = nullptr;
+    if (hipHostMalloc(&host, c->host_table_bytes, hipHostMallocDefault) !=
+        hipSuccess) {
+      fprintf(stderr,
+              "[QMoE offload] pinned copy stopped at node %lld of %lld: "
+              "hipHostMalloc of %zu bytes failed\n",
+              (long long)n, (long long)c->host_nodes, c->host_table_bytes);
+      return;
+    }
+    c->node_host[n].store(static_cast<uint8_t *>(host),
+                          std::memory_order_release);
+  }
+}
+
+#ifdef _WIN32
+DWORD WINAPI pinThread(LPVOID arg) {
+  pinTables(static_cast<Cache *>(arg));
+  return 0;
+}
+#else
+void *pinThread(void *arg) {
+  pinTables(static_cast<Cache *>(arg));
+  return nullptr;
+}
+#endif
 
 int growPinned(void **buf, size_t *cap, size_t need) {
   if (need <= *cap) {
@@ -477,28 +538,37 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
     }
   }
   if (!c->resident) {
-    const size_t node_table_bytes = resident_bytes / num_nodes;
+    c->host_table_bytes = resident_bytes / num_nodes;
     size_t off = 0;
     for (int j = 0; j < kSegments; ++j) {
       c->host_seg_off[j] = off;
       off += alignUp(static_cast<size_t>(num_experts * c->seg_bytes[j]));
     }
-    c->node_host.assign(num_nodes, nullptr);
-    c->host_filled.assign(all, 0);
-    int64_t pinned_left = ddrBudget(state);
-    int64_t pinned_nodes = 0;
-    // A failed allocation leaves the remaining nodes on the file path.
-    for (int64_t n = 0;
-         n < num_nodes && pinned_left >= static_cast<int64_t>(node_table_bytes);
-         ++n) {
-      void *host = nullptr;
-      if (hipHostMalloc(&host, node_table_bytes, hipHostMallocDefault) !=
-          hipSuccess) {
-        break;
+    c->host_nodes = std::min<int64_t>(
+        num_nodes,
+        ddrBudget(state) / static_cast<int64_t>(c->host_table_bytes));
+    if (c->host_nodes > 0) {
+      c->node_host.reset(new std::atomic<uint8_t *>[c->host_nodes]);
+      for (int64_t n = 0; n < c->host_nodes; ++n) {
+        c->node_host[n].store(nullptr, std::memory_order_relaxed);
       }
-      c->node_host[n] = static_cast<uint8_t *>(host);
-      pinned_left -= static_cast<int64_t>(node_table_bytes);
-      ++pinned_nodes;
+      c->host_filled.assign(c->host_nodes * num_experts, 0);
+      bool started = hipGetDevice(&c->pin_device) == hipSuccess;
+#ifdef _WIN32
+      if (started) {
+        c->pin_thread = CreateThread(nullptr, 0, pinThread, c, 0, nullptr);
+        started = c->pin_thread != nullptr;
+      }
+#else
+      if (started) {
+        c->pin_started =
+            pthread_create(&c->pin_thread, nullptr, pinThread, c) == 0;
+        started = c->pin_started;
+      }
+#endif
+      if (!started) {
+        fprintf(stderr, "[QMoE offload] pinned copy not started\n");
+      }
     }
     // Unconditional: decode through the slot cache is much slower than with
     // resident experts, and nothing else tells the user which one ran.
@@ -506,11 +576,11 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
             "[QMoE offload] warning: expert tables need %zu bytes but %lld "
             "bytes are available; serving %lld experts from %lld slots in "
             "%lld pools; %lld of %lld nodes keep their tables in %zu bytes "
-            "of pinned host memory\n",
+            "of pinned host memory, pinned in the background\n",
             resident_bytes, (long long)std::max<int64_t>(budget, 0),
             (long long)all, (long long)total, (long long)n_pools,
-            (long long)pinned_nodes, (long long)num_nodes,
-            static_cast<size_t>(pinned_nodes) * node_table_bytes);
+            (long long)c->host_nodes, (long long)num_nodes,
+            static_cast<size_t>(c->host_nodes) * c->host_table_bytes);
   }
 
   state->qmoe_expert_cache = c;
@@ -651,8 +721,7 @@ int loadBatch(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
 // Pinned rows are written once, before their first copy, and never reused for
 // another expert, so in-flight copies need no synchronization.
 int loadFromHost(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
-                 hipStream_t stream) {
-  uint8_t *host = c->node_host[node];
+                 hipStream_t stream, uint8_t *host) {
   const int64_t base = node * c->num_experts;
   const auto &misses = c->misses;
   const size_t nm = misses.size();
@@ -718,8 +787,11 @@ int loadMisses(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
   // Expert order makes adjacent misses one contiguous read per segment.
   std::sort(c->misses.begin(), c->misses.end(),
             [](const auto &a, const auto &b) { return a.second < b.second; });
-  if (c->node_host[node]) {
-    return loadFromHost(state, c, node, pool, stream);
+  uint8_t *host = node < c->host_nodes
+                      ? c->node_host[node].load(std::memory_order_acquire)
+                      : nullptr;
+  if (host) {
+    return loadFromHost(state, c, node, pool, stream, host);
   }
   const size_t nm = c->misses.size();
   const size_t batch =
