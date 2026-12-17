@@ -18,6 +18,14 @@ namespace mlir {
 namespace hip {
 namespace {
 
+// HIPDNN_EP_DATATYPE_* of a tensor the RMS norm kernels can run (fp16 or fp32),
+// or -1.
+static int64_t normKernelDatatype(Type elemType) {
+  int64_t dt = getHipdnnDataType(elemType);
+  return dt == HIPDNN_EP_DATATYPE_FLOAT || dt == HIPDNN_EP_DATATYPE_HALF ? dt
+                                                                         : -1;
+}
+
 // Returns the aligned data pointer for an optional memref operand, or a null
 // pointer of address space 0 when the operand is absent. Local equivalent of
 // extractOptionalMemRefPtr that explicitly takes the rewriter, kept here so
@@ -87,40 +95,21 @@ struct RmsNormOpLowering : public ConvertOpToLLVMPattern<RmsNormOp> {
           getMemRefDimSize(inputType, static_cast<unsigned>(dimIdx),
                            adaptor.getInput(), rewriter, loc));
 
-    // Compute element_size_bytes based on element type
+    // Each tensor carries its own dtype: casts folded into the norm leave a
+    // different scale or output type, and equal dtypes keep the fast paths.
     Type elementType = inputType.getElementType();
-    unsigned elementSizeBytes = getElementSizeBytes(elementType);
-    Value elementSizeBytesVal = LLVM::ConstantOp::create(
-        rewriter, loc, i64Type, rewriter.getI64IntegerAttr(elementSizeBytes));
-
-    // Casts folded into the norm leave per-tensor element types, which take
-    // the _mixed entry.
     Type scaleElem = scaleType.getElementType();
     Type outElem = cast<MemRefType>(op.getOutput().getType()).getElementType();
-    if (scaleElem != elementType || outElem != elementType) {
-      auto bytesOf = [&](Type t) -> Value {
-        return LLVM::ConstantOp::create(
-            rewriter, loc, i64Type,
-            rewriter.getI64IntegerAttr(t.getIntOrFloatBitWidth() / 8));
-      };
-      SmallVector<Type> mixedTypes = {ptrType, ptrType, ptrType, ptrType,
-                                      i64Type, i64Type, i64Type, i64Type,
-                                      i64Type, i64Type, f32Type};
-      FailureOr<LLVM::LLVMFuncOp> mixedFn =
-          LLVM::lookupOrCreateFn(rewriter, module, kWrapRmsNormMixed,
-                                 mixedTypes, rewriter.getI32Type());
-      if (failed(mixedFn))
-        return failure();
-      Value eps =
-          LLVM::ConstantOp::create(rewriter, loc, f32Type, op.getEpsilonAttr());
-      LLVM::CallOp::create(
-          rewriter, loc, *mixedFn,
-          ValueRange{statePtr, inputPtr, scalePtr, outputPtr, inputNumElements,
-                     scaleNumElements, normNumElements, elementSizeBytesVal,
-                     bytesOf(scaleElem), bytesOf(outElem), eps});
-      rewriter.eraseOp(op);
-      return success();
-    }
+    const int64_t inDt = normKernelDatatype(elementType);
+    const int64_t scaleDt = normKernelDatatype(scaleElem);
+    const int64_t outDt = normKernelDatatype(outElem);
+    if (inDt < 0 || scaleDt < 0 || outDt < 0)
+      return rewriter.notifyMatchFailure(
+          op, "hip.rms_norm requires f16 or f32 tensors");
+    auto i64Const = [&](int64_t v) -> Value {
+      return LLVM::ConstantOp::create(rewriter, loc, i64Type,
+                                      rewriter.getI64IntegerAttr(v));
+    };
 
     // Extract attributes
     Value axisVal = LLVM::ConstantOp::create(
@@ -130,12 +119,13 @@ struct RmsNormOpLowering : public ConvertOpToLLVMPattern<RmsNormOp> {
     Value stashTypeVal = LLVM::ConstantOp::create(
         rewriter, loc, i64Type, rewriter.getI64IntegerAttr(op.getStashType()));
 
-    // Runtime function signature (11 params)
+    // Runtime function signature (13 params)
     SmallVector<Type> paramTypes = {
         ptrType,                   // state
         ptrType, ptrType, ptrType, // input, scale, output
         i64Type, i64Type,          // input_num_elements, scale_num_elements
-        i64Type, i64Type,          // norm_num_elements, element_size_bytes
+        i64Type,                   // norm_num_elements
+        i64Type, i64Type, i64Type, // input, scale, output dtype
         i64Type, f32Type, i64Type  // axis, epsilon, stash_type
     };
 
@@ -144,12 +134,11 @@ struct RmsNormOpLowering : public ConvertOpToLLVMPattern<RmsNormOp> {
     if (failed(funcOp))
       return failure();
 
-    SmallVector<Value> args = {statePtr,         inputPtr,
-                               scalePtr,         outputPtr,
-                               inputNumElements, scaleNumElements,
-                               normNumElements,  elementSizeBytesVal,
-                               axisVal,          epsilonVal,
-                               stashTypeVal};
+    SmallVector<Value> args = {
+        statePtr,          inputPtr,         scalePtr,        outputPtr,
+        inputNumElements,  scaleNumElements, normNumElements, i64Const(inDt),
+        i64Const(scaleDt), i64Const(outDt),  axisVal,         epsilonVal,
+        stashTypeVal};
 
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
@@ -791,8 +780,6 @@ struct GatedRmsNormOpLowering : public ConvertOpToLLVMPattern<GatedRmsNormOp> {
       return LLVM::ConstantOp::create(rewriter, loc, i64Type,
                                       rewriter.getI64IntegerAttr(v));
     };
-    Value elementSize =
-        i64Const(getElementSizeBytes(inputType.getElementType()));
     Value activation = i64Const(op.getActivation() == "silu" ? 1 : 0);
     Value epsilon =
         LLVM::ConstantOp::create(rewriter, loc, f32Type, op.getEpsilonAttr());
@@ -804,33 +791,21 @@ struct GatedRmsNormOpLowering : public ConvertOpToLLVMPattern<GatedRmsNormOp> {
     Type scaleElem = scaleType.getElementType();
     Type gateElem = elemOf(op.getGate());
     Type outElem = elemOf(op.getOutput());
-    if (scaleElem != inElem || gateElem != inElem || outElem != inElem) {
-      auto bytesOf = [&](Type t) {
-        return i64Const(t.getIntOrFloatBitWidth() / 8);
-      };
-      SmallVector<Type> mixedTypes = {
-          ptrType, ptrType, ptrType, ptrType, ptrType, i64Type, i64Type,
-          i64Type, i64Type, i64Type, i64Type, i64Type, f32Type};
-      FailureOr<LLVM::LLVMFuncOp> mixedFn =
-          LLVM::lookupOrCreateFn(rewriter, module, kWrapGatedRmsNormMixed,
-                                 mixedTypes, rewriter.getI32Type());
-      if (failed(mixedFn))
-        return failure();
-      LLVM::CallOp::create(rewriter, loc, *mixedFn,
-                           ValueRange{statePtr, inputPtr, scalePtr, gatePtr,
-                                      outputPtr, inputNumElements, normSize,
-                                      elementSize, bytesOf(scaleElem),
-                                      bytesOf(gateElem), bytesOf(outElem),
-                                      activation, epsilon});
-      rewriter.eraseOp(op);
-      return success();
-    }
+    const int64_t inDt = normKernelDatatype(inElem);
+    const int64_t scaleDt = normKernelDatatype(scaleElem);
+    const int64_t gateDt = normKernelDatatype(gateElem);
+    const int64_t outDt = normKernelDatatype(outElem);
+    if (inDt < 0 || scaleDt < 0 || gateDt < 0 || outDt < 0)
+      return rewriter.notifyMatchFailure(
+          op, "hip.gated_rms_norm requires f16 or f32 tensors");
 
     SmallVector<Type> paramTypes = {
         ptrType,                   // state
         ptrType, ptrType, ptrType, // input, scale, gate
         ptrType,                   // output
-        i64Type, i64Type, i64Type, // input_num_elements, norm_size, elem size
+        i64Type, i64Type,          // input_num_elements, norm_size
+        i64Type, i64Type, i64Type, // input, scale, gate dtype
+        i64Type,                   // output dtype
         i64Type, f32Type           // activation, epsilon
     };
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
@@ -840,8 +815,11 @@ struct GatedRmsNormOpLowering : public ConvertOpToLLVMPattern<GatedRmsNormOp> {
     }
 
     SmallVector<Value> args = {
-        statePtr,         inputPtr, scalePtr,    gatePtr,    outputPtr,
-        inputNumElements, normSize, elementSize, activation, epsilon};
+        statePtr,         inputPtr,        scalePtr,
+        gatePtr,          outputPtr,       inputNumElements,
+        normSize,         i64Const(inDt),  i64Const(scaleDt),
+        i64Const(gateDt), i64Const(outDt), activation,
+        epsilon};
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
     return success();

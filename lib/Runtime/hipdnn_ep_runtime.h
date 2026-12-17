@@ -1750,18 +1750,14 @@ int wrap_mrotary_embedding(RuntimeState *state, void *input, void *position_ids,
 // norm_num_elements is the reduction width the lowering derived from `axis`
 // (the product of the input dims from `axis` on). It is independent of
 // scale_num_elements, which may cover several rows for a grouped norm.
+// Each tensor has its own HIPDNN_EP_DATATYPE_* (FLOAT or HALF), e.g. an fp16
+// input normalized with an fp32 scale into an fp16 output. Equal dtypes run
+// the packed and narrow fast paths.
 int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
                   int64_t input_num_elements, int64_t scale_num_elements,
-                  int64_t norm_num_elements, int64_t element_size_bytes,
-                  int64_t axis, float epsilon, int64_t stash_type);
-
-// Same op with an element size per tensor; emitted only when they differ,
-// e.g. an fp16 input normalized with an fp32 scale into an fp16 output.
-int wrap_rms_norm_mixed(RuntimeState *state, void *input, void *scale,
-                        void *output, int64_t input_num_elements,
-                        int64_t scale_num_elements, int64_t norm_num_elements,
-                        int64_t input_element_size, int64_t scale_element_size,
-                        int64_t output_element_size, float epsilon);
+                  int64_t norm_num_elements, int64_t input_dtype,
+                  int64_t scale_dtype, int64_t output_dtype, int64_t axis,
+                  float epsilon, int64_t stash_type);
 
 // LayerNormalization operation wrapper (standard ONNX opset 17+)
 // bias, mean, inv_std may be nullptr when optional inputs/outputs are absent
@@ -1816,15 +1812,10 @@ int wrap_group_norm(RuntimeState *state, void *input, void *scale, void *bias,
 // length. activation 0 is sigmoid, 1 is SiLU.
 int wrap_gated_rms_norm(RuntimeState *state, void *input, void *scale,
                         void *gate, void *output, int64_t input_num_elements,
-                        int64_t norm_size, int64_t element_size_bytes,
-                        int64_t activation, float epsilon);
-
-// Same op with an element size per tensor; emitted only when they differ.
-int wrap_gated_rms_norm_mixed(
-    RuntimeState *state, void *input, void *scale, void *gate, void *output,
-    int64_t input_num_elements, int64_t norm_size, int64_t input_element_size,
-    int64_t scale_element_size, int64_t gate_element_size,
-    int64_t output_element_size, int64_t activation, float epsilon);
+                        int64_t norm_size, int64_t input_dtype,
+                        int64_t scale_dtype, int64_t gate_dtype,
+                        int64_t output_dtype, int64_t activation,
+                        float epsilon);
 
 // com.microsoft EngramGate. key / query / output / normed are
 // (B, S, hc, hidden), value is (B, S, hidden), scales are (hc, hidden).
@@ -2253,8 +2244,17 @@ int wrap_varlen_causal_conv_with_state(
 // (Hq < Hkv, Hkv % Hq == 0).  The output tensor's last dim is max(Hq, Hkv)*d_v,
 // packed in Q-head order for standard GQA and KV-head order for inverse GQA.
 // Optional pointer args: pass nullptr if the corresponding input is absent.
-// Last arg `type` is HIPDNN_EP_DATATYPE_FLOAT (0), HIPDNN_EP_DATATYPE_HALF (1),
-// or HIPDNN_EP_DATATYPE_BFLOAT16 (2).
+// io_type types query/key/value/beta/output and state_type types
+// past_state/decay/present_state; each is HIPDNN_EP_DATATYPE_FLOAT (0),
+// HIPDNN_EP_DATATYPE_HALF (1) or HIPDNN_EP_DATATYPE_BFLOAT16 (2). They are
+// equal for an ordinary op; a mixed pair is an fp32 recurrence fed by
+// fp16/bf16 activations.
+// Optional gate prologue, applied on the fly: when decay_bias/decay_scale
+// ([Hkv] fp32) are non-null, decay is the raw per-head projection
+// [B, seq_len, Hkv] typed io_type and the log-decay is
+// decay_scale[h] * softplus(decay + decay_bias[h]) (state_type must be fp32);
+// beta_sigmoid != 0 reads beta as sigmoid(beta) rounded to io_type. Pass
+// nullptr / 0 when there is no gate prologue.
 //
 // decay_per_key_dim / beta_per_head describe the layout of the optional
 // decay / beta tensors so the runtime can pick the correct stride. Values
@@ -2278,32 +2278,9 @@ int wrap_linear_attention(
     int64_t Hq, int64_t Hkv, int64_t Nk, int64_t decay_per_key_dim,
     int64_t beta_per_head, float scale, int64_t chunk_size,
     int64_t update_rule, // 0=linear, 1=gated, 2=delta, 3=gated_delta
-    int64_t B, int64_t seq_len, int64_t dk, int64_t dv, int64_t type);
-
-// wrap_linear_attention with query/key/value/beta/output typed io_type and
-// past_state/decay/present_state typed state_type (an fp32 recurrence fed by
-// fp16/bf16 activations). Equal types forward to wrap_linear_attention.
-int wrap_linear_attention_mixed(
-    RuntimeState *state, const void *query, const void *key, const void *value,
-    const void *past_state, const void *decay, const void *beta, void *output,
-    void *present_state, int64_t Hq, int64_t Hkv, int64_t Nk,
-    int64_t decay_per_key_dim, int64_t beta_per_head, float scale,
-    int64_t chunk_size, int64_t update_rule, int64_t B, int64_t seq_len,
-    int64_t dk, int64_t dv, int64_t io_type, int64_t state_type);
-
-// wrap_linear_attention_mixed with the gate prologue applied on the fly.
-// When decay_bias/decay_scale ([Hkv] fp32) are non-null, decay is the raw
-// per-head projection [B, seq_len, Hkv] typed io_type and the log-decay is
-// decay_scale[h] * softplus(decay + decay_bias[h]); state_type must be fp32.
-// beta_sigmoid != 0 reads beta as sigmoid(beta) rounded to io_type.
-int wrap_linear_attention_gated(
-    RuntimeState *state, const void *query, const void *key, const void *value,
-    const void *past_state, const void *decay, const void *beta, void *output,
-    void *present_state, int64_t Hq, int64_t Hkv, int64_t Nk,
-    int64_t decay_per_key_dim, int64_t beta_per_head, float scale,
-    int64_t chunk_size, int64_t update_rule, int64_t B, int64_t seq_len,
-    int64_t dk, int64_t dv, int64_t io_type, int64_t state_type,
-    const float *decay_bias, const float *decay_scale, int64_t beta_sigmoid);
+    int64_t B, int64_t seq_len, int64_t dk, int64_t dv, int64_t io_type,
+    int64_t state_type, const float *decay_bias, const float *decay_scale,
+    int64_t beta_sigmoid);
 
 // scale == 0 means 1 / sqrt(head_size_qk). qkv, decay, beta and output are
 // packed over total_tokens. With cumulative_sequence_length, request b owns

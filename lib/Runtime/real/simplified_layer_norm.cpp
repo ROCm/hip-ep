@@ -28,10 +28,12 @@
 #include <cstdio>
 #include <cstdlib>
 
-static int floatDtypeForSize(int64_t element_size_bytes) {
-  if (element_size_bytes == 2)
+// Kernel dtype for a HIPDNN_EP_DATATYPE_* tensor; the norm kernels run FP16 and
+// FP32 only.
+static int floatDtypeForDatatype(int64_t datatype) {
+  if (datatype == HIPDNN_EP_DATATYPE_HALF)
     return HIP_DTYPE_FLOAT16;
-  if (element_size_bytes == 4)
+  if (datatype == HIPDNN_EP_DATATYPE_FLOAT)
     return HIP_DTYPE_FLOAT32;
   return -1;
 }
@@ -78,8 +80,9 @@ static bool rmsNormShapeOk(const char *who, int64_t input_num_elements,
 
 int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
                   int64_t input_num_elements, int64_t scale_num_elements,
-                  int64_t norm_num_elements, int64_t element_size_bytes,
-                  int64_t axis, float epsilon, int64_t stash_type) {
+                  int64_t norm_num_elements, int64_t input_dtype,
+                  int64_t scale_dtype, int64_t output_dtype, int64_t axis,
+                  float epsilon, int64_t stash_type) {
   OP_PROFILE(
       "layernorm",
       [&] {
@@ -107,12 +110,15 @@ int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
                       norm_num_elements))
     return -1;
 
-  const int hip_dtype = floatDtypeForSize(element_size_bytes);
-  if (hip_dtype < 0) {
+  const int in_dt = floatDtypeForDatatype(input_dtype);
+  const int scale_dt = floatDtypeForDatatype(scale_dtype);
+  const int out_dt = floatDtypeForDatatype(output_dtype);
+  if (in_dt < 0 || scale_dt < 0 || out_dt < 0) {
     fprintf(stderr,
-            "error: wrap_rms_norm: unsupported element_size %lld "
-            "(supported: 2=fp16, 4=fp32)\n",
-            (long long)element_size_bytes);
+            "error: wrap_rms_norm: unsupported dtype in/scale/out="
+            "%lld/%lld/%lld (supported: fp16, fp32)\n",
+            (long long)input_dtype, (long long)scale_dtype,
+            (long long)output_dtype);
     return -1;
   }
 
@@ -121,63 +127,24 @@ int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
   const int64_t scale_rows = scale_num_elements / norm_size;
 
   RUNTIME_DEBUG_LOG("[REAL] wrap_rms_norm: num_rows=%lld, norm_size=%lld, "
-                    "scale_rows=%lld, data_type=%s, epsilon=%e, "
-                    "total_bytes=%lld\n",
+                    "scale_rows=%lld, dtype in/scale/out=%lld/%lld/%lld, "
+                    "epsilon=%e\n",
                     (long long)num_rows, (long long)norm_size,
-                    (long long)scale_rows,
-                    (element_size_bytes == 2) ? "f16" : "f32", (double)epsilon,
-                    (long long)(input_num_elements * element_size_bytes));
+                    (long long)scale_rows, (long long)input_dtype,
+                    (long long)scale_dtype, (long long)output_dtype,
+                    (double)epsilon);
 
   return hip_rms_norm(hipdnn_ep_state_get_stream(state), input, scale, output,
-                      num_rows, norm_size, scale_rows, epsilon, hip_dtype);
-}
-
-int wrap_rms_norm_mixed(RuntimeState *state, void *input, void *scale,
-                        void *output, int64_t input_num_elements,
-                        int64_t scale_num_elements, int64_t norm_num_elements,
-                        int64_t input_element_size, int64_t scale_element_size,
-                        int64_t output_element_size, float epsilon) {
-  OP_PROFILE(
-      "layernorm",
-      [&] {
-        char b[64];
-        snprintf(b, sizeof(b), "%lldx%lld,mixed",
-                 (long long)(norm_num_elements > 0
-                                 ? input_num_elements / norm_num_elements
-                                 : 0),
-                 (long long)norm_num_elements);
-        return std::string(b);
-      },
-      state);
-
-  if (!state || !input || !scale || !output) {
-    fprintf(stderr, "Invalid arguments to wrap_rms_norm_mixed\n");
-    return -1;
-  }
-  if (!rmsNormShapeOk("wrap_rms_norm_mixed", input_num_elements,
-                      scale_num_elements, norm_num_elements))
-    return -1;
-  const int in_dt = floatDtypeForSize(input_element_size);
-  const int scale_dt = floatDtypeForSize(scale_element_size);
-  const int out_dt = floatDtypeForSize(output_element_size);
-  if (in_dt < 0 || scale_dt < 0 || out_dt < 0) {
-    fprintf(stderr,
-            "wrap_rms_norm_mixed: unsupported element sizes in/scale/out="
-            "%lld/%lld/%lld\n",
-            (long long)input_element_size, (long long)scale_element_size,
-            (long long)output_element_size);
-    return -1;
-  }
-  return hip_rms_norm_mixed(
-      hipdnn_ep_state_get_stream(state), input, scale, output,
-      input_num_elements / norm_num_elements, norm_num_elements,
-      scale_num_elements / norm_num_elements, epsilon, in_dt, scale_dt, out_dt);
+                      num_rows, norm_size, scale_rows, epsilon, in_dt, scale_dt,
+                      out_dt);
 }
 
 int wrap_gated_rms_norm(RuntimeState *state, void *input, void *scale,
                         void *gate, void *output, int64_t input_num_elements,
-                        int64_t norm_size, int64_t element_size_bytes,
-                        int64_t activation, float epsilon) {
+                        int64_t norm_size, int64_t input_dtype,
+                        int64_t scale_dtype, int64_t gate_dtype,
+                        int64_t output_dtype, int64_t activation,
+                        float epsilon) {
   OP_PROFILE(
       "layernorm",
       [&] {
@@ -203,76 +170,33 @@ int wrap_gated_rms_norm(RuntimeState *state, void *input, void *scale,
     return -1;
   }
 
-  int hip_dtype;
-  if (element_size_bytes == 2) {
-    hip_dtype = HIP_DTYPE_FLOAT16;
-  } else if (element_size_bytes == 4) {
-    hip_dtype = HIP_DTYPE_FLOAT32;
-  } else {
+  const int in_dt = floatDtypeForDatatype(input_dtype);
+  const int scale_dt = floatDtypeForDatatype(scale_dtype);
+  const int gate_dt = floatDtypeForDatatype(gate_dtype);
+  const int out_dt = floatDtypeForDatatype(output_dtype);
+  if (in_dt < 0 || scale_dt < 0 || gate_dt < 0 || out_dt < 0) {
     fprintf(stderr,
-            "error: wrap_gated_rms_norm: unsupported element_size %lld "
-            "(supported: 2=fp16, 4=fp32)\n",
-            (long long)element_size_bytes);
+            "error: wrap_gated_rms_norm: unsupported dtype in/scale/gate/out="
+            "%lld/%lld/%lld/%lld (supported: fp16, fp32)\n",
+            (long long)input_dtype, (long long)scale_dtype,
+            (long long)gate_dtype, (long long)output_dtype);
     return -1;
   }
 
   const int64_t num_rows = input_num_elements / norm_size;
   RUNTIME_DEBUG_LOG("[REAL] wrap_gated_rms_norm: num_rows=%lld, "
-                    "norm_size=%lld, activation=%lld, data_type=%s, "
+                    "norm_size=%lld, activation=%lld, "
+                    "dtype in/scale/gate/out=%lld/%lld/%lld/%lld, "
                     "epsilon=%e\n",
                     (long long)num_rows, (long long)norm_size,
-                    (long long)activation,
-                    (element_size_bytes == 2) ? "f16" : "f32", (double)epsilon);
+                    (long long)activation, (long long)input_dtype,
+                    (long long)scale_dtype, (long long)gate_dtype,
+                    (long long)output_dtype, (double)epsilon);
 
   return hip_gated_rms_norm(hipdnn_ep_state_get_stream(state), input, scale,
                             gate, output, num_rows, norm_size,
-                            static_cast<int>(activation), epsilon, hip_dtype);
-}
-
-int wrap_gated_rms_norm_mixed(
-    RuntimeState *state, void *input, void *scale, void *gate, void *output,
-    int64_t input_num_elements, int64_t norm_size, int64_t input_element_size,
-    int64_t scale_element_size, int64_t gate_element_size,
-    int64_t output_element_size, int64_t activation, float epsilon) {
-  OP_PROFILE(
-      "layernorm",
-      [&] {
-        char b[64];
-        snprintf(
-            b, sizeof(b), "gated %lldx%lld,mixed",
-            (long long)(norm_size > 0 ? input_num_elements / norm_size : 0),
-            (long long)norm_size);
-        return std::string(b);
-      },
-      state);
-
-  if (!state || !input || !scale || !gate || !output) {
-    fprintf(stderr, "Invalid arguments to wrap_gated_rms_norm_mixed\n");
-    return -1;
-  }
-  if (norm_size <= 0 || input_num_elements % norm_size != 0) {
-    fprintf(stderr,
-            "wrap_gated_rms_norm_mixed: input_num_elements=%lld is not a "
-            "multiple of norm_size=%lld\n",
-            (long long)input_num_elements, (long long)norm_size);
-    return -1;
-  }
-  const int in_dt = floatDtypeForSize(input_element_size);
-  const int scale_dt = floatDtypeForSize(scale_element_size);
-  const int gate_dt = floatDtypeForSize(gate_element_size);
-  const int out_dt = floatDtypeForSize(output_element_size);
-  if (in_dt < 0 || scale_dt < 0 || gate_dt < 0 || out_dt < 0) {
-    fprintf(stderr,
-            "wrap_gated_rms_norm_mixed: unsupported element sizes "
-            "in/scale/gate/out=%lld/%lld/%lld/%lld\n",
-            (long long)input_element_size, (long long)scale_element_size,
-            (long long)gate_element_size, (long long)output_element_size);
-    return -1;
-  }
-  return hip_gated_rms_norm_mixed(
-      hipdnn_ep_state_get_stream(state), input, scale, gate, output,
-      input_num_elements / norm_size, norm_size, static_cast<int>(activation),
-      epsilon, in_dt, scale_dt, gate_dt, out_dt);
+                            static_cast<int>(activation), epsilon, in_dt,
+                            scale_dt, gate_dt, out_dt);
 }
 
 int wrap_engram_gate(RuntimeState *state, void *key, void *query, void *value,

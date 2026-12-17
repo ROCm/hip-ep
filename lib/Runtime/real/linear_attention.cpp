@@ -27,7 +27,9 @@ static constexpr int64_t kUpdateRuleGated = 1;
 static constexpr int64_t kUpdateRuleDelta = 2;
 static constexpr int64_t kUpdateRuleGatedDelta = 3;
 
-extern "C" int wrap_linear_attention(
+// Every tensor is `type`; no gate prologue. wrap_linear_attention's path for an
+// ordinary op, and the engine its mixed-type fallback runs on widened copies.
+static int linear_attention_same_type(
     RuntimeState *state, const void *query, const void *key, const void *value,
     const void *past_state, const void *decay, const void *beta, void *output,
     void *present_state, int64_t Hq, int64_t Hkv, int64_t Nk,
@@ -179,7 +181,8 @@ extern "C" int wrap_linear_attention(
     const int rc = hip_linear_attention_burst(
         hip_stream, query, key, value, decay, beta, past_state, present_state,
         output, B, seq_len, Hq, Hkv, Nk, dk, dv, scale, update_rule,
-        decay_per_key_dim, beta_per_head, type);
+        decay_per_key_dim, beta_per_head, type, type, /*decay_bias=*/nullptr,
+        /*decay_scale=*/nullptr, /*beta_sigmoid=*/0);
     if (rc == 0) {
       RUNTIME_DEBUG_LOG("[linear_attention] burst kernel (%lld token(s))\n",
                         (long long)seq_len);
@@ -312,10 +315,13 @@ cleanup:
   return result;
 }
 
-// Tokens per block of wrap_linear_attention_mixed's widening fallback.
+// Tokens per block of linear_attention_typed's widening fallback.
 static constexpr int64_t kMixedBlockTokens = 1024;
 
-extern "C" int wrap_linear_attention_mixed(
+// query/key/value/beta/output typed io_type, past_state/decay/present_state
+// typed state_type (an fp32 recurrence fed by fp16/bf16 activations); no gate
+// prologue. Equal types take linear_attention_same_type.
+static int linear_attention_typed(
     RuntimeState *state, const void *query, const void *key, const void *value,
     const void *past_state, const void *decay, const void *beta, void *output,
     void *present_state, int64_t Hq, int64_t Hkv, int64_t Nk,
@@ -323,7 +329,7 @@ extern "C" int wrap_linear_attention_mixed(
     int64_t chunk_size, int64_t update_rule, int64_t B, int64_t seq_len,
     int64_t dk, int64_t dv, int64_t io_type, int64_t state_type) {
   if (io_type == state_type)
-    return wrap_linear_attention(
+    return linear_attention_same_type(
         state, query, key, value, past_state, decay, beta, output,
         present_state, Hq, Hkv, Nk, decay_per_key_dim, beta_per_head, scale,
         chunk_size, update_rule, B, seq_len, dk, dv, state_type);
@@ -342,11 +348,12 @@ extern "C" int wrap_linear_attention_mixed(
     float burst_scale = scale;
     if (burst_scale == 0.0f && dk > 0)
       burst_scale = 1.0f / sqrtf((float)dk);
-    const int rc = hip_linear_attention_burst_mixed(
+    const int rc = hip_linear_attention_burst(
         hipdnn_ep_state_get_stream(state), query, key, value, decay, beta,
         past_state, present_state, output, B, seq_len, Hq, Hkv, Nk, dk, dv,
         burst_scale, update_rule, decay_per_key_dim, beta_per_head, io_type,
-        state_type);
+        state_type, /*decay_bias=*/nullptr, /*decay_scale=*/nullptr,
+        /*beta_sigmoid=*/0);
     if (rc <= 0) {
       if (rc < 0)
         fprintf(stderr,
@@ -421,7 +428,7 @@ extern "C" int wrap_linear_attention_mixed(
                                  counts[i], io_type, state_type) != 0)
           return -1;
       }
-      if (wrap_linear_attention(
+      if (linear_attention_same_type(
               state, wide[0], wide[1], wide[2],
               t0 == 0 ? row_past : row_present,
               advance(decay, tok * decay_elems, state_size), wide[3], wide[4],
@@ -437,7 +444,7 @@ extern "C" int wrap_linear_attention_mixed(
   return 0;
 }
 
-extern "C" int wrap_linear_attention_gated(
+extern "C" int wrap_linear_attention(
     RuntimeState *state, const void *query, const void *key, const void *value,
     const void *past_state, const void *decay, const void *beta, void *output,
     void *present_state, int64_t Hq, int64_t Hkv, int64_t Nk,
@@ -446,6 +453,12 @@ extern "C" int wrap_linear_attention_gated(
     int64_t dk, int64_t dv, int64_t io_type, int64_t state_type,
     const float *decay_bias, const float *decay_scale, int64_t beta_sigmoid) {
   const bool gated_decay = decay && decay_scale;
+  if (!gated_decay && !(beta && beta_sigmoid))
+    return linear_attention_typed(
+        state, query, key, value, past_state, decay, beta, output,
+        present_state, Hq, Hkv, Nk, decay_per_key_dim, beta_per_head, scale,
+        chunk_size, update_rule, B, seq_len, dk, dv, io_type, state_type);
+
   if (gated_decay && (!decay_bias || state_type != HIPDNN_EP_DATATYPE_FLOAT ||
                       decay_per_key_dim)) {
     fprintf(stderr, "[linear_attention] ERROR: gated decay needs a per-head "
@@ -458,7 +471,7 @@ extern "C" int wrap_linear_attention_gated(
     float burst_scale = scale;
     if (burst_scale == 0.0f && dk > 0)
       burst_scale = 1.0f / sqrtf((float)dk);
-    const int rc = hip_linear_attention_burst_gated(
+    const int rc = hip_linear_attention_burst(
         hipdnn_ep_state_get_stream(state), query, key, value, decay, beta,
         past_state, present_state, output, B, seq_len, Hq, Hkv, Nk, dk, dv,
         burst_scale, update_rule, decay_per_key_dim, beta_per_head, io_type,
@@ -510,7 +523,7 @@ extern "C" int wrap_linear_attention_gated(
                                      decay_bias, decay_scale, g_out, n_decay,
                                      Hkv, beta, beta_out, n_beta, io_type) != 0)
     return -1;
-  return wrap_linear_attention_mixed(
+  return linear_attention_typed(
       state, query, key, value, past_state, g_out ? g_out : decay,
       beta_out ? beta_out : beta, output, present_state, Hq, Hkv, Nk,
       decay_per_key_dim, beta_per_head, scale, chunk_size, update_rule, B,

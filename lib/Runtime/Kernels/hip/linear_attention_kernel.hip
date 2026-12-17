@@ -950,38 +950,6 @@ extern "C" int hip_linear_attention_burst(
     const void* decay, const void* beta, const void* past_state, void* state,
     void* output, int64_t B, int64_t seq_len, int64_t Hq, int64_t Hkv, int64_t Nk,
     int64_t dk, int64_t dv, float scale, int64_t update_rule,
-    int64_t decay_per_key_dim, int64_t beta_per_head, int64_t type)
-{
-    if (!la_cols_enabled() || B <= 0 || seq_len <= 0 || Hq <= 0 || Hkv <= 0 || Nk <= 0 ||
-        Hkv % Nk != 0 || (Hq >= Hkv ? Hq % Hkv : Hkv % Hq) != 0)
-        return 1;
-    return la_cols_dispatch(stream, query, key, value, decay, beta, past_state, state,
-                            output, B, seq_len, seq_len, Hq, Hkv, Nk, dk, dv, scale,
-                            update_rule, decay_per_key_dim, beta_per_head, type, type);
-}
-
-extern "C" int hip_linear_attention_burst_mixed(
-    void* stream, const void* query, const void* key, const void* value,
-    const void* decay, const void* beta, const void* past_state, void* state,
-    void* output, int64_t B, int64_t seq_len, int64_t Hq, int64_t Hkv, int64_t Nk,
-    int64_t dk, int64_t dv, float scale, int64_t update_rule,
-    int64_t decay_per_key_dim, int64_t beta_per_head, int64_t io_type,
-    int64_t state_type)
-{
-    if (!la_cols_enabled() || B <= 0 || seq_len <= 0 || Hq <= 0 || Hkv <= 0 || Nk <= 0 ||
-        Hkv % Nk != 0 || (Hq >= Hkv ? Hq % Hkv : Hkv % Hq) != 0)
-        return 1;
-    return la_cols_dispatch(stream, query, key, value, decay, beta, past_state, state,
-                            output, B, seq_len, seq_len, Hq, Hkv, Nk, dk, dv, scale,
-                            update_rule, decay_per_key_dim, beta_per_head, io_type,
-                            state_type);
-}
-
-extern "C" int hip_linear_attention_burst_gated(
-    void* stream, const void* query, const void* key, const void* value,
-    const void* decay, const void* beta, const void* past_state, void* state,
-    void* output, int64_t B, int64_t seq_len, int64_t Hq, int64_t Hkv, int64_t Nk,
-    int64_t dk, int64_t dv, float scale, int64_t update_rule,
     int64_t decay_per_key_dim, int64_t beta_per_head, int64_t io_type,
     int64_t state_type, const float* decay_bias, const float* decay_scale,
     int64_t beta_sigmoid)

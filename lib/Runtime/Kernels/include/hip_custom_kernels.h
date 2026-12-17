@@ -2763,26 +2763,16 @@ HIP_KERNEL_API int hip_group_norm_ex(
  *                        r % scale_rows; 1 is the ordinary shared-gain case,
  *                        >1 is a grouped norm such as scale [G, D] applied to
  *                        input [N, G, D] with axis = -1.
- * `hip_dtype`          : I/O type for input/scale/output -- FLOAT16 or FLOAT32.
+ * `input_dtype`, `scale_dtype`, `output_dtype`: each FLOAT16 or FLOAT32. The
+ *                        math is FP32 and the result is rounded once to the
+ *                        output type, so an fp16 input can take an fp32 scale
+ *                        into an fp16 output (Casts folded into the norm).
  *
- * FLOAT16 automatically uses a packed __half2 body when norm_size is even and
- * all three pointers are 4-byte aligned; otherwise it falls back to scalar.
+ * When all three dtypes are FLOAT16 it automatically uses a packed __half2
+ * body when norm_size is even and all three pointers are 4-byte aligned;
+ * otherwise it falls back to scalar. Mixed dtypes take the scalar body.
  */
 HIP_KERNEL_API int hip_rms_norm(
-    void* stream,
-    const void* input,
-    const void* scale,
-    void* output,
-    int64_t outer,
-    int64_t norm_size,
-    int64_t scale_rows,
-    float epsilon,
-    int hip_dtype);
-
-/* hip_rms_norm with a dtype per tensor (each FLOAT16 or FLOAT32), e.g. an
- * fp16 input normalized with an fp32 scale into fp16. Same FP32 math, one
- * rounding to the output type. Uniform dtypes take hip_rms_norm. */
-HIP_KERNEL_API int hip_rms_norm_mixed(
     void* stream,
     const void* input,
     const void* scale,
@@ -2803,23 +2793,10 @@ HIP_KERNEL_API int hip_rms_norm_mixed(
  *
  * input / gate / output are [outer, norm_size]; scale is [norm_size].
  * `activation`: 0 = sigmoid(z), 1 = SiLU z * sigmoid(z). FP32 math, one
- * rounding to the I/O type. `hip_dtype`: FLOAT16 or FLOAT32.
+ * rounding to the output type. The input, scale, gate and output dtypes are
+ * each FLOAT16 or FLOAT32.
  */
 HIP_KERNEL_API int hip_gated_rms_norm(
-    void* stream,
-    const void* input,
-    const void* scale,
-    const void* gate,
-    void* output,
-    int64_t outer,
-    int64_t norm_size,
-    int activation,
-    float epsilon,
-    int hip_dtype);
-
-/* hip_gated_rms_norm with a dtype per tensor (each FLOAT16 or FLOAT32).
- * Uniform dtypes take hip_gated_rms_norm. */
-HIP_KERNEL_API int hip_gated_rms_norm_mixed(
     void* stream,
     const void* input,
     const void* scale,
@@ -4533,47 +4510,14 @@ HIP_KERNEL_API int hip_linear_attention_decode(
 // between steps). Same parameters as hip_linear_attention_decode, but the
 // pointers are at time step 0 and the initial state is read from past_state
 // (null = zeros, may alias state), so no past->present copy is needed.
-// Returns 0 on success, 1 when the shape is not supported or
-// HIPDNN_EP_LA_COLS=0 (caller falls back), <0 on launch error.
+// query/key/value/beta/output are typed io_type and decay/past_state/state
+// state_type. A mixed pair needs an fp32 state with an fp16 or bf16 io_type.
+// A non-null decay_scale ([Hkv] fp32, with decay_bias) makes decay the raw
+// per-head io_type projection, and beta_sigmoid applies a sigmoid to beta
+// (the gate prologue of hip.linear_attention). Pass null / 0 for none.
+// Returns 0 on success, 1 when the shape or type combination is not supported
+// or HIPDNN_EP_LA_COLS=0 (caller falls back), <0 on launch error.
 HIP_KERNEL_API int hip_linear_attention_burst(
-    void* stream,
-    const void* query,
-    const void* key,
-    const void* value,
-    const void* decay,
-    const void* beta,
-    const void* past_state,
-    void* state,
-    void* output,
-    int64_t B,
-    int64_t seq_len,
-    int64_t Hq,
-    int64_t Hkv,
-    int64_t Nk,
-    int64_t dk,
-    int64_t dv,
-    float scale,
-    int64_t update_rule,
-    int64_t decay_per_key_dim,
-    int64_t beta_per_head,
-    int64_t type);
-
-// hip_linear_attention_burst with query/key/value/beta/output typed io_type
-// and decay/past_state/state typed state_type. Mixed pairs require an fp32
-// state with an fp16 or bf16 io_type; others return 1.
-HIP_KERNEL_API int hip_linear_attention_burst_mixed(
-    void* stream, const void* query, const void* key, const void* value,
-    const void* decay, const void* beta, const void* past_state, void* state,
-    void* output, int64_t B, int64_t seq_len, int64_t Hq, int64_t Hkv,
-    int64_t Nk, int64_t dk, int64_t dv, float scale, int64_t update_rule,
-    int64_t decay_per_key_dim, int64_t beta_per_head, int64_t io_type,
-    int64_t state_type);
-
-// hip_linear_attention_burst_mixed with the gate prologue of
-// wrap_linear_attention_gated: a non-null decay_scale makes decay a per-head
-// io_type projection, beta_sigmoid applies a sigmoid to beta. Returns 1 when
-// the configuration is unsupported.
-HIP_KERNEL_API int hip_linear_attention_burst_gated(
     void* stream, const void* query, const void* key, const void* value,
     const void* decay, const void* beta, const void* past_state, void* state,
     void* output, int64_t B, int64_t seq_len, int64_t Hq, int64_t Hkv,

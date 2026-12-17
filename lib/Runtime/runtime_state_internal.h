@@ -436,8 +436,8 @@ struct RuntimeState {
   void (*qmoe_expert_cache_destroy)(RuntimeState *state);
   bool qmoe_expert_cache_failed;
 
-  // Per-session scratch for wrap_linear_attention_mixed paths that widen the
-  // per-token tensors to the state type (prefill). The widened copies cover
+  // Per-session scratch for wrap_linear_attention mixed-type paths that widen
+  // the per-token tensors to the state type (prefill). The widened copies cover
   // one block of tokens at a time, so the size is bounded whatever the prompt
   // length. Grow-on-demand, never shrinks, freed in cleanup; one stream
   // serialises every user.
@@ -445,8 +445,8 @@ struct RuntimeState {
   size_t la_mixed_scratch_size;
 
   // Per-session scratch holding the materialized gate prologue (decay, beta)
-  // for wrap_linear_attention_gated paths that cannot apply it on the fly.
-  // Same growth and lifetime policy as la_mixed_scratch.
+  // for wrap_linear_attention gate-prologue paths that cannot apply it on the
+  // fly. Same growth and lifetime policy as la_mixed_scratch.
   void *la_gate_scratch;
   size_t la_gate_scratch_size;
 };

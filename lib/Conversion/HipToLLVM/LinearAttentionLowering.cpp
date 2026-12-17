@@ -166,7 +166,6 @@ struct LinearAttentionOpLowering
     };
     // A gated decay is the raw per-token projection.
     const bool gatedDecay = static_cast<bool>(op.getDecayScale());
-    const bool gated = gatedDecay || op.getBetaSigmoid();
     Type decayElem = gatedDecay ? ioElem : stateElem;
     if (elemOf(op.getKey()) != ioElem || elemOf(op.getValue()) != ioElem ||
         elemOf(op.getOutput()) != ioElem ||
@@ -183,21 +182,25 @@ struct LinearAttentionOpLowering
       return rewriter.notifyMatchFailure(
           op, "hip.linear_attention requires f32, f16, or bf16 element type");
     }
-    const bool mixed = elemTypeEnum != stateTypeEnum;
-    if (mixed && !stateElem.isF32()) {
+    if (elemTypeEnum != stateTypeEnum && !stateElem.isF32()) {
       return rewriter.notifyMatchFailure(
           op, "mixed hip.linear_attention requires an f32 state");
     }
-    Value typeVal = createI64Const(elemTypeEnum);
+    Value ioTypeVal = createI64Const(elemTypeEnum);
+    Value stateTypeVal = createI64Const(stateTypeEnum);
 
     // Function signature:
     //   state + 6 inputs + 2 outputs (9 ptrs)
     //   + 3 head-count attrs (Hq, Hkv, Nk)
     //   + 2 optional-input layout flags (decay_per_key_dim, beta_per_head)
     //   + 3 scalar attrs (scale, chunk_size, update_rule)
-    //   + 5 shape params (B, seq_len, dk, dv, type)
-    // = 22 parameters total.
-    SmallVector<Type, 22> paramTypes = {
+    //   + 4 shape params (B, seq_len, dk, dv)
+    //   + io_type and state_type (equal unless an fp32 state backs fp16/bf16
+    //     activations)
+    //   + the optional gate prologue (decay_bias, decay_scale, beta_sigmoid),
+    //     null / 0 when absent
+    // = 27 parameters total.
+    SmallVector<Type, 27> paramTypes = {
         ptrType, // state
         ptrType, // query
         ptrType, // key
@@ -219,32 +222,42 @@ struct LinearAttentionOpLowering
         i64Type, // seq_len
         i64Type, // dk
         i64Type, // dv
-        i64Type  // type (HIPDNN_EP_DATATYPE_FLOAT/HALF/BFLOAT16)
+        i64Type, // io_type    (HIPDNN_EP_DATATYPE_FLOAT/HALF/BFLOAT16)
+        i64Type, // state_type (HIPDNN_EP_DATATYPE_FLOAT/HALF/BFLOAT16)
+        ptrType, // decay_bias  (nullable)
+        ptrType, // decay_scale (nullable)
+        i64Type  // beta_sigmoid (0/1)
     };
 
-    SmallVector<Value, 23> args = {
-        statePtr,          queryPtr,       keyPtr,     valuePtr,
-        pastStatePtr,      decayPtr,       betaPtr,    outputPtr,
-        presentStatePtr,   qNumHeads,      kvNumHeads, nKHeadsVal,
-        decayPerKeyDimVal, betaPerHeadVal, scale,      chunkSize,
-        updateRule,        batchSizeVal,   seqLenVal,  headDimKVal,
-        headDimVVal,       typeVal};
-    if (mixed || gated) {
-      paramTypes.push_back(i64Type); // state type
-      args.push_back(createI64Const(stateTypeEnum));
-    }
-    if (gated) {
-      paramTypes.append({ptrType, ptrType, i64Type});
-      args.append({getMemRefPtrOrNull(adaptor.getDecayBias()),
-                   getMemRefPtrOrNull(adaptor.getDecayScale()),
-                   createI64Const(op.getBetaSigmoid() ? 1 : 0)});
-    }
+    SmallVector<Value, 27> args = {statePtr,
+                                   queryPtr,
+                                   keyPtr,
+                                   valuePtr,
+                                   pastStatePtr,
+                                   decayPtr,
+                                   betaPtr,
+                                   outputPtr,
+                                   presentStatePtr,
+                                   qNumHeads,
+                                   kvNumHeads,
+                                   nKHeadsVal,
+                                   decayPerKeyDimVal,
+                                   betaPerHeadVal,
+                                   scale,
+                                   chunkSize,
+                                   updateRule,
+                                   batchSizeVal,
+                                   seqLenVal,
+                                   headDimKVal,
+                                   headDimVVal,
+                                   ioTypeVal,
+                                   stateTypeVal,
+                                   getMemRefPtrOrNull(adaptor.getDecayBias()),
+                                   getMemRefPtrOrNull(adaptor.getDecayScale()),
+                                   createI64Const(op.getBetaSigmoid() ? 1 : 0)};
 
-    llvm::StringRef callee = gated   ? kWrapLinearAttentionGated
-                             : mixed ? kWrapLinearAttentionMixed
-                                     : kWrapLinearAttention;
-    FailureOr<LLVM::LLVMFuncOp> funcOp =
-        LLVM::lookupOrCreateFn(rewriter, module, callee, paramTypes, i32Type);
+    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+        rewriter, module, kWrapLinearAttention, paramTypes, i32Type);
     if (failed(funcOp))
       return failure();
 

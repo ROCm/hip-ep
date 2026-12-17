@@ -414,9 +414,11 @@ static bool rms_narrow_enabled() {
   return supported;
 }
 
-extern "C" int hip_rms_norm(void *stream, const void *input, const void *scale,
-                            void *output, int64_t outer, int64_t norm_size,
-                            int64_t scale_rows, float epsilon, int hip_dtype) {
+// All three tensors share hip_dtype: the packed and narrow fast paths live here.
+static int hip_rms_norm_uniform(void *stream, const void *input,
+                                const void *scale, void *output, int64_t outer,
+                                int64_t norm_size, int64_t scale_rows,
+                                float epsilon, int hip_dtype) {
   if (outer <= 0 || norm_size <= 0)
     return 0;
   if (scale_rows <= 0) {
@@ -551,15 +553,12 @@ void launch_gated_block(hipStream_t stream, dim3 grid, dim3 block, bool silu,
 
 } // namespace
 
-extern "C" int hip_rms_norm_mixed(void *stream, const void *input,
-                                  const void *scale, void *output,
-                                  int64_t outer, int64_t norm_size,
-                                  int64_t scale_rows, float epsilon,
-                                  int input_dtype, int scale_dtype,
-                                  int output_dtype) {
-  if (input_dtype == scale_dtype && input_dtype == output_dtype)
-    return hip_rms_norm(stream, input, scale, output, outer, norm_size,
-                        scale_rows, epsilon, input_dtype);
+// Any other FP16/FP32 combination: the scalar body with a type per tensor.
+static int hip_rms_norm_mixed(void *stream, const void *input,
+                              const void *scale, void *output, int64_t outer,
+                              int64_t norm_size, int64_t scale_rows,
+                              float epsilon, int input_dtype, int scale_dtype,
+                              int output_dtype) {
   if (outer <= 0 || norm_size <= 0)
     return 0;
   if (scale_rows <= 0) {
@@ -599,11 +598,11 @@ extern "C" int hip_rms_norm_mixed(void *stream, const void *input,
   return static_cast<int>(err);
 }
 
-extern "C" int hip_gated_rms_norm(void *stream, const void *input,
-                                  const void *scale, const void *gate,
-                                  void *output, int64_t outer,
-                                  int64_t norm_size, int activation,
-                                  float epsilon, int hip_dtype) {
+static int hip_gated_rms_norm_uniform(void *stream, const void *input,
+                                      const void *scale, const void *gate,
+                                      void *output, int64_t outer,
+                                      int64_t norm_size, int activation,
+                                      float epsilon, int hip_dtype) {
   if (outer <= 0 || norm_size <= 0) {
     return 0;
   }
@@ -692,17 +691,13 @@ extern "C" int hip_gated_rms_norm(void *stream, const void *input,
   return static_cast<int>(err);
 }
 
-extern "C" int hip_gated_rms_norm_mixed(void *stream, const void *input,
-                                        const void *scale, const void *gate,
-                                        void *output, int64_t outer,
-                                        int64_t norm_size, int activation,
-                                        float epsilon, int input_dtype,
-                                        int scale_dtype, int gate_dtype,
-                                        int output_dtype) {
-  if (input_dtype == scale_dtype && input_dtype == gate_dtype &&
-      input_dtype == output_dtype)
-    return hip_gated_rms_norm(stream, input, scale, gate, output, outer,
-                              norm_size, activation, epsilon, input_dtype);
+static int hip_gated_rms_norm_mixed(void *stream, const void *input,
+                                    const void *scale, const void *gate,
+                                    void *output, int64_t outer,
+                                    int64_t norm_size, int activation,
+                                    float epsilon, int input_dtype,
+                                    int scale_dtype, int gate_dtype,
+                                    int output_dtype) {
   if (outer <= 0 || norm_size <= 0)
     return 0;
   int block_size = 32;
@@ -739,6 +734,37 @@ extern "C" int hip_gated_rms_norm_mixed(void *stream, const void *input,
             "[custom_kernels] hip_gated_rms_norm_mixed launch failed: %s\n",
             hipGetErrorString(err));
   return static_cast<int>(err);
+}
+
+// Equal dtypes keep the fast paths of hip_rms_norm_uniform; only a combination
+// of different dtypes takes the generic body.
+extern "C" int hip_rms_norm(void *stream, const void *input, const void *scale,
+                            void *output, int64_t outer, int64_t norm_size,
+                            int64_t scale_rows, float epsilon, int input_dtype,
+                            int scale_dtype, int output_dtype) {
+  if (input_dtype == scale_dtype && input_dtype == output_dtype)
+    return hip_rms_norm_uniform(stream, input, scale, output, outer, norm_size,
+                                scale_rows, epsilon, input_dtype);
+  return hip_rms_norm_mixed(stream, input, scale, output, outer, norm_size,
+                            scale_rows, epsilon, input_dtype, scale_dtype,
+                            output_dtype);
+}
+
+extern "C" int hip_gated_rms_norm(void *stream, const void *input,
+                                  const void *scale, const void *gate,
+                                  void *output, int64_t outer,
+                                  int64_t norm_size, int activation,
+                                  float epsilon, int input_dtype,
+                                  int scale_dtype, int gate_dtype,
+                                  int output_dtype) {
+  if (input_dtype == scale_dtype && input_dtype == gate_dtype &&
+      input_dtype == output_dtype)
+    return hip_gated_rms_norm_uniform(stream, input, scale, gate, output,
+                                      outer, norm_size, activation, epsilon,
+                                      input_dtype);
+  return hip_gated_rms_norm_mixed(stream, input, scale, gate, output, outer,
+                                  norm_size, activation, epsilon, input_dtype,
+                                  scale_dtype, gate_dtype, output_dtype);
 }
 
 extern "C" int hip_engram_gate(void *stream, const void *key, const void *query,
