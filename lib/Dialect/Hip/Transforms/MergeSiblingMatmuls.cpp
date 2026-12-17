@@ -841,6 +841,34 @@ bool sameGroup(const Group &group, Operation *op, const Sibling &s) {
          first.sharedAttrs == s.sharedAttrs;
 }
 
+// Match wrap_hipblasLtMatmul's single-row fp16 GEMV gate so the default
+// pipeline only merges projections that benefit from a wide GEMV launch.
+constexpr int64_t kDecodeGemvMaxK = 8192;
+constexpr int64_t kDecodeGemvMaxN = 16384;
+constexpr int64_t kDecodeGemvNAlign = 8;
+
+/// True when the outer extents (everything before K) guarantee M > 1 at
+/// runtime (a static multi-row graph, or a fixed batch > 1). A single-row
+/// slice is never produced for such shapes, so merging without kernel readers
+/// would only add strided copies.
+bool isStaticMultiRow(RankedTensorType type) {
+  bool gtOne = false;
+  for (int64_t dim : type.getShape().drop_back()) {
+    if (dim == 0)
+      return false;
+    if (!ShapedType::isDynamic(dim) && dim > 1)
+      gtOne = true;
+  }
+  return gtOne;
+}
+
+int64_t groupTotalN(const Group &group) {
+  int64_t total = 0;
+  for (const Sibling &s : group.members)
+    total += s.n;
+  return total;
+}
+
 struct MergeSiblingMatmulsPass
     : public impl::MergeSiblingMatmulsPassBase<MergeSiblingMatmulsPass> {
   using MergeSiblingMatmulsPassBase::MergeSiblingMatmulsPassBase;
@@ -849,17 +877,27 @@ struct MergeSiblingMatmulsPass
     // Groups per block, in block order of their first member.
     llvm::MapVector<Block *, SmallVector<Group>> blocks;
     auto consider = [&](Operation *op) {
-      if (matmulOnly && !isa<MatmulOp>(op))
+      if (decodeGemvOnly && !isa<MatmulOp>(op))
         return;
       std::optional<Sibling> sibling = asSibling(op);
       if (!sibling)
         return;
+      if (decodeGemvOnly) {
+        auto aType = cast<RankedTensorType>(sibling->activation.getType());
+        if (!sibling->elementType.isF16() || sibling->transB ||
+            sibling->k > kDecodeGemvMaxK || sibling->n > kDecodeGemvMaxN ||
+            sibling->n % kDecodeGemvNAlign != 0 || isStaticMultiRow(aType) ||
+            !sibling->weights->hasOneUse())
+          return;
+      }
       if (requireKernelReaders &&
           !readByKernel(op->getResult(0), op->getBlock()))
         return;
       SmallVector<Group> &groups = blocks[op->getBlock()];
       for (Group &group : groups) {
-        if (sameGroup(group, op, *sibling)) {
+        if (sameGroup(group, op, *sibling) &&
+            (!decodeGemvOnly ||
+             groupTotalN(group) + sibling->n <= kDecodeGemvMaxN)) {
           group.members.push_back(*sibling);
           return;
         }

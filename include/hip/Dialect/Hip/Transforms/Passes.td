@@ -1508,8 +1508,12 @@ def MergeSiblingMatmulsPass
     whatever reads it; a reader that needs a dense operand gets a copy from
     `hip-promote-strided-operands`, and one that reads a dense slice in place
     (a single decode row) does not. The default ONNX-to-HIP pipeline runs it
-    this way with `matmul-only` ahead of `hip-fusion-transform`, so the
-    projections of a decode step are one wide GEMV.
+    this way with `decode-gemv-only` after `hip-fusion-transform` (and before
+    constant externalization), so only single-row or dynamic-M fp16 `hip.matmul`
+    projections with exclusive constant weights and GEMV-eligible dimensions
+    (`!transB`, `K <= 8192`, `N % 8 == 0`, merged `N <= 16384`) merge into one
+    wide GEMV without affecting static multi-row models, duplicating shared
+    weights, or interfering with matmul-matching fusions.
   }];
   let options = [
     Option<"minSiblings", "min-siblings", "int64_t", "2",
@@ -1517,8 +1521,10 @@ def MergeSiblingMatmulsPass
     Option<"requireKernelReaders", "require-kernel-readers", "bool", "true",
            "Merge only siblings whose one reader is an anchor, through "
            "fusable views and pointwise ops">,
-    Option<"matmulOnly", "matmul-only", "bool", "false",
-           "Consider only hip.matmul siblings (no gemm, matmul_nbits or conv)">
+    Option<"decodeGemvOnly", "decode-gemv-only", "bool", "false",
+           "Merge only fp16 hip.matmul siblings eligible for the single-row "
+           "GEMV (!transB, K <= 8192, N % 8 == 0, merged N <= 16384), with "
+           "exclusive constant weights and no static outer extent > 1">
   ];
   let dependentDialects = ["mlir::tensor::TensorDialect"];
 }
