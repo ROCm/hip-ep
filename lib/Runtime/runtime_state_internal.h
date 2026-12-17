@@ -210,6 +210,15 @@ struct RuntimeState {
   void *matmul_group_scratch;
   size_t matmul_group_scratch_size;
 
+  // Per-session scratch for split-row ReduceSum/ReduceMean: fp32 partial sums,
+  // one per (output row, chunk), written by the first pass and combined by the
+  // second. Same grow-on-demand / never-shrink policy as conv_scratch; freed in
+  // hipdnn_ep_state_cleanup. One buffer serves every reduce because the HIP
+  // stream is serialised. A per-call device_alloc/device_free pair would not
+  // do: returning an arena block synchronizes the device.
+  void *reduce_scratch;
+  size_t reduce_scratch_size;
+
   // Per-session scratch for the linear-attention chunk-parallel gated_delta
   // prefill (hip_linear_attention_prefill_chunked). One contiguous device
   // buffer holding the per-(head,chunk) Uloc/W/rlast/alast tiles and the
