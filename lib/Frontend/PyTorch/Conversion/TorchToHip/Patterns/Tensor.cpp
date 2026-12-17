@@ -84,8 +84,10 @@ Value emitCast(ConversionPatternRewriter &rewriter, Location loc, Value context,
       ->getResult(0);
 }
 
-// These pairs have explicit support in the shared hip_cast dispatch. Keep
-// Boolean conversions on their existing semantic-preserving paths.
+// These pairs have explicit support in the shared hip_cast dispatch. A Boolean
+// target is `!= 0` for every numeric source (NaN is true, -0.0 is false), which
+// matches PyTorch, and a Boolean source is read as 0/1 by the runtime, so both
+// directions are plain casts.
 bool isSupportedNumericCast(Type from, Type to, Type torchDtype) {
   auto isFloat = [](Type type) {
     return type.isF16() || type.isBF16() || type.isF32();
@@ -93,13 +95,16 @@ bool isSupportedNumericCast(Type from, Type to, Type torchDtype) {
   auto isInteger = [](Type type) {
     return type.isSignlessInteger(32) || type.isSignlessInteger(64);
   };
+  auto isBool = [](Type type) { return type.isSignlessInteger(1); };
+  const bool signedTarget =
+      torchDtype.isSignedInteger(32) || torchDtype.isSignedInteger(64);
   return (isFloat(from) && isFloat(to)) ||
-         (isInteger(from) && isInteger(to) &&
-          (torchDtype.isSignedInteger(32) || torchDtype.isSignedInteger(64))) ||
+         (isInteger(from) && isInteger(to) && signedTarget) ||
          (isInteger(from) && to.isF32()) ||
-         ((from.isF16() || from.isF32()) && isInteger(to) &&
-          (torchDtype.isSignedInteger(32) || torchDtype.isSignedInteger(64))) ||
-         ((from.isF16() || from.isBF16()) && to.isSignlessInteger(1));
+         ((from.isF16() || from.isF32()) && isInteger(to) && signedTarget) ||
+         ((isFloat(from) || isInteger(from)) && isBool(to)) ||
+         (isBool(from) && (isFloat(to) || (isInteger(to) && signedTarget))) ||
+         (isBool(from) && isBool(to));
 }
 
 class ToDtypeLowering : public OpConversionPattern<Torch::AtenToDtypeOp> {
@@ -123,20 +128,13 @@ class ToDtypeLowering : public OpConversionPattern<Torch::AtenToDtypeOp> {
 
     Type sourceElement = inputType.getElementType();
     Type targetElement = resultType.getElementType();
-    const bool isNumericToBool =
-        (sourceElement.isSignlessInteger(64) || sourceElement.isF32()) &&
-        targetElement.isSignlessInteger(1) && inputType.getRank() <= 4;
-    const bool isBoolToFloat = sourceElement.isSignlessInteger(1) &&
-                               targetElement.isF32() &&
-                               inputType.getRank() <= 4;
     if (sourceElement.isF64() || targetElement.isF64())
       return op.emitOpError(
           "FP64 tensor casts are unsupported by the PyTorch frontend");
     Type torchDtype =
         cast<Torch::ValueTensorType>(op.getResult().getType()).getDtype();
-    if (!isSupportedNumericCast(sourceElement, targetElement, torchDtype) &&
-        !isNumericToBool && !isBoolToFloat)
-      return rewriter.notifyMatchFailure(op, "unsupported cast types or rank");
+    if (!isSupportedNumericCast(sourceElement, targetElement, torchDtype))
+      return rewriter.notifyMatchFailure(op, "unsupported cast types");
 
     if (!matchesDefaultCast(
             op,
@@ -156,40 +154,6 @@ class ToDtypeLowering : public OpConversionPattern<Torch::AtenToDtypeOp> {
     Location loc = op.getLoc();
     Value init = tensor::EmptyOp::create(rewriter, loc, resultType.getShape(),
                                          targetElement);
-    if (isNumericToBool) {
-      // Zero compares equal for either sign, and NaN converts to true.
-      auto scalarType = RankedTensorType::get({}, sourceElement);
-      Attribute zeroAttr = sourceElement.isF32()
-                               ? Attribute(rewriter.getF32FloatAttr(0.0))
-                               : Attribute(rewriter.getI64IntegerAttr(0));
-      auto zero =
-          hip::ConstantOp::create(rewriter, loc, scalarType,
-                                  DenseElementsAttr::get(scalarType, zeroAttr));
-      auto equal = hip::EqualOp::create(rewriter, loc, context, input,
-                                        zero->getResult(0), init);
-      Value invertedInit = tensor::EmptyOp::create(
-          rewriter, loc, resultType.getShape(), targetElement);
-      auto notEqual = hip::NotOp::create(rewriter, loc, context,
-                                         equal->getResult(0), invertedInit);
-      rewriter.replaceOp(op, notEqual->getResults());
-      return success();
-    }
-
-    if (isBoolToFloat) {
-      auto scalarType = RankedTensorType::get({}, targetElement);
-      auto zero = hip::ConstantOp::create(
-          rewriter, loc, scalarType,
-          DenseElementsAttr::get(scalarType, rewriter.getF32FloatAttr(0.0)));
-      auto one = hip::ConstantOp::create(
-          rewriter, loc, scalarType,
-          DenseElementsAttr::get(scalarType, rewriter.getF32FloatAttr(1.0)));
-      auto cast =
-          hip::WhereOp::create(rewriter, loc, context, input, one->getResult(0),
-                               zero->getResult(0), init);
-      rewriter.replaceOp(op, cast->getResults());
-      return success();
-    }
-
     rewriter.replaceOp(
         op, emitCast(rewriter, loc, context, input, init, targetElement));
     return success();
