@@ -1120,7 +1120,12 @@ private:
         if (!end)
           continue;
         auto module = dyn_cast<RocMlirElementwiseOp>(end);
-        bool crop = !module && canTakeCrop(end, kernel, path);
+        // An attention kernel takes no crop of its result: it would compute
+        // the rows the crop drops (hip-fuse-rocmlir-attention-neighbours).
+        bool crop =
+            !module &&
+            !isa<MultiHeadAttentionOp, RocMlirAttentionOp>(plan.anchor) &&
+            canTakeCrop(end, kernel, path);
         if (cropsOnly && !crop)
           continue;
         if (!crop && (module ? !canTake(plan.anchor, module, kernel, path)

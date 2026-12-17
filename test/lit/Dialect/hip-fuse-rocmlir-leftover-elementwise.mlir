@@ -249,7 +249,7 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x32x32x3xf16>,
 // leaves the kernel even though its input innermost dimension is 3.
 
 // CHECK-LABEL: func.func @mlir_{{[a-z0-9_]+}}
-// CHECK-SAME: attributes {rock.elementwise, rock.kernel}
+// CHECK-SAME: attributes {rock.kernel, rock.nongemm}
 // CHECK-NOT: hip.transpose
 // CHECK: return
 // CHECK-LABEL: func.func @main_graph
@@ -284,7 +284,7 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x16384x3xf16>,
 // peel-min-input-elements, the transpose stays.
 
 // CHECK-LABEL: func.func @mlir_{{[a-z0-9_]+}}
-// CHECK-SAME: attributes {rock.elementwise, rock.kernel}
+// CHECK-SAME: attributes {rock.kernel, rock.nongemm}
 // CHECK: hip.transpose
 // CHECK-LABEL: func.func @main_graph
 // CHECK-NOT: hip.transpose

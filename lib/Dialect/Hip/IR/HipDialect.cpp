@@ -2859,9 +2859,13 @@ ParseResult MiopenSoftmaxOp::parse(OpAsmParser &parser,
 }
 
 void MiopenSoftmaxOp::print(OpAsmPrinter &p) {
-  SmallVector<StringRef, 1> elided;
+  // Both attributes are elided at their defaults: the float softmax over the
+  // last axis prints as it did before either existed.
+  SmallVector<StringRef, 2> elided;
   if (!getLogOutput())
     elided.push_back(getLogOutputAttrName());
+  if (getAxis() == -1)
+    elided.push_back(getAxisAttrName());
   printSingleInitDpsOp(p, *this, getCtx(), /*scalarArgs=*/{}, {getInput()},
                        {getOutput()}, elided);
 }
