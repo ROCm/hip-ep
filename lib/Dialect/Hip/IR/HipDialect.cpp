@@ -4513,11 +4513,17 @@ LogicalResult GatedDeltaNetOp::verify() {
   }
   gateShape.append({seq, numHeadsV});
   outputShape.append({seq, numHeadsV, headSizeV});
+  // decay and beta: f32 or f16 alike.
+  Type gateElem = cast<ShapedType>(getDecay().getType()).getElementType();
+  if (!gateElem.isF32() && !gateElem.isF16()) {
+    return emitOpError("decay must have element type f32 or f16, got ")
+           << gateElem;
+  }
 
   if (failed(check(getInitialState(), "initial_state", f32,
                    {batch, numHeadsV, headSizeV, headSizeQk})) ||
-      failed(check(getDecay(), "decay", f32, gateShape)) ||
-      failed(check(getBeta(), "beta", f32, gateShape)) ||
+      failed(check(getDecay(), "decay", gateElem, gateShape)) ||
+      failed(check(getBeta(), "beta", gateElem, gateShape)) ||
       failed(check(getALog(), "a_log", f32, {numHeadsV})) ||
       failed(check(getDtBias(), "dt_bias", f32, {numHeadsV})) ||
       failed(check(getOutput(), "output", elem, outputShape)) ||

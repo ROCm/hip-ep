@@ -5847,7 +5847,7 @@ def Hip_GatedDeltaNetOp : Hip_DpsOp_AutoReify<"gated_delta_net"> {
     Hqk = (P - Hv*dv) / (2*dk):
       qkv           [B, L, P]          T = f16 or f32, row = [q | k | v]
                                        with Hqk*dk, Hqk*dk, Hv*dv elements
-      decay, beta   [B, L, Hv]         f32
+      decay, beta   [B, L, Hv]         f32 or f16, both the same
       initial_state [B, Hv, dv, dk]    f32, V-major
       a_log, dt_bias [Hv]              f32
       output        [B, L, Hv, dv]     T
@@ -5864,6 +5864,11 @@ def Hip_GatedDeltaNetOp : Hip_DpsOp_AutoReify<"gated_delta_net"> {
       S     = S + k (x) delta
       o     = scale * S^T q
     `scale` = 0 means 1 / sqrt(dk).
+
+    f16 decay and beta are widened to f32 on load, which is exact. As memrefs
+    they may be views of a wider buffer, e.g. the halves of one [B, L, 2*Hv]
+    projection: the lowering passes each view's first element and their
+    shared token stride.
 
     With cumulative_sequence_length (i32 [B + 1], the exclusive prefix sums of
     the per-request token counts) the requests are packed along a single token
@@ -5913,6 +5918,7 @@ def Hip_GatedDeltaNetOp : Hip_DpsOp_AutoReify<"gated_delta_net"> {
     attr-dict (`:` type($result_tensors)^)?
   }];
 
+  let hasCanonicalizer = 1;
   let hasVerifier = 1;
 }
 
