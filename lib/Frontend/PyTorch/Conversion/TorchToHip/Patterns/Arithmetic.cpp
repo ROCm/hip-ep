@@ -3,8 +3,10 @@
  * Licensed under the MIT License.
  */
 
+#include "Conversion/TorchToHip/CastCodes.h"
 #include "Conversion/TorchToHip/Patterns.h"
 
+#include "hip/Conversion/HipConversionUtils.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -140,9 +142,8 @@ class BinaryLowering : public OpConversionPattern<TorchOp> {
         return op.emitOpError("requires a constant alpha of 1");
     }
 
-    auto function = op->template getParentOfType<func::FuncOp>();
-    if (!function || function.getNumArguments() == 0 ||
-        !isa<hip::ContextType>(function.getArgument(0).getType()))
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
       return op.emitOpError("requires a leading HIP context argument");
     Value lhs = adaptor.getSelf();
     Value rhs = adaptor.getOther();
@@ -201,18 +202,17 @@ class BinaryLowering : public OpConversionPattern<TorchOp> {
       return op.emitOpError("broadcast rank exceeds the HIP expand limit");
 
     Location loc = op.getLoc();
-    Value context = function.getArgument(0);
+    Value context = *ctxOrFailure;
     auto promote = [&](Value value, RankedTensorType type) -> Value {
       if (type.getElementType() == element)
         return value;
-      constexpr int64_t float32Code = 1;
-      constexpr int64_t float16Code = 10;
       Value init =
           tensor::EmptyOp::create(rewriter, loc, type.getShape(), element);
-      return hip::CastOp::create(rewriter, loc, context, value, init,
-                                 rewriter.getI64IntegerAttr(element.isF16()
-                                                                ? float16Code
-                                                                : float32Code))
+      return hip::CastOp::create(
+                 rewriter, loc, context, value, init,
+                 rewriter.getI64IntegerAttr(element.isF16()
+                                                ? hip::pytorch::kCastFloat16
+                                                : hip::pytorch::kCastFloat32))
           ->getResult(0);
     };
     lhs = promote(lhs, lhsType);
@@ -311,23 +311,21 @@ class ScalarLowering : public OpConversionPattern<TorchOp> {
       return rewriter.notifyMatchFailure(op, "requires a constant scalar");
     }
 
-    auto function = op->template getParentOfType<func::FuncOp>();
-    if (!function || function.getNumArguments() == 0 ||
-        !isa<hip::ContextType>(function.getArgument(0).getType()))
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
 
     Location loc = op.getLoc();
-    Value context = function.getArgument(0);
+    Value context = *ctxOrFailure;
     input = packing->pack(rewriter, loc, input);
     const auto &shape = packing->shape;
-    constexpr int64_t float32Code = 1;
-    constexpr int64_t float16Code = 10;
     if (widenHalf || promoteInt) {
       // Preserve the scalar's FP32 value until the FP16 result is rounded.
       Value floatInput =
           tensor::EmptyOp::create(rewriter, loc, shape, arithmeticType);
-      input = hip::CastOp::create(rewriter, loc, context, input, floatInput,
-                                  rewriter.getI64IntegerAttr(float32Code))
+      input = hip::CastOp::create(
+                  rewriter, loc, context, input, floatInput,
+                  rewriter.getI64IntegerAttr(hip::pytorch::kCastFloat32))
                   ->getResult(0);
     }
     auto scalarType = RankedTensorType::get({}, arithmeticType);
@@ -341,8 +339,9 @@ class ScalarLowering : public OpConversionPattern<TorchOp> {
         HipOp::create(rewriter, loc, context, input, rhs, init)->getResult(0);
     if (widenHalf) {
       Value halfResult = tensor::EmptyOp::create(rewriter, loc, shape, element);
-      result = hip::CastOp::create(rewriter, loc, context, result, halfResult,
-                                   rewriter.getI64IntegerAttr(float16Code))
+      result = hip::CastOp::create(
+                   rewriter, loc, context, result, halfResult,
+                   rewriter.getI64IntegerAttr(hip::pytorch::kCastFloat16))
                    ->getResult(0);
     }
     rewriter.replaceOp(op, packing->restore(rewriter, loc, result, resultType));
@@ -383,16 +382,15 @@ class UnaryLowering : public OpConversionPattern<TorchOp> {
     if (!element.isF32() && !halfSupported && !bfloatSupported)
       return rewriter.notifyMatchFailure(op, "unsupported unary dtype");
 
-    auto function = op->template getParentOfType<func::FuncOp>();
-    if (!function || function.getNumArguments() == 0 ||
-        !isa<hip::ContextType>(function.getArgument(0).getType()))
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
 
     Location loc = op.getLoc();
     Value init = tensor::EmptyOp::create(rewriter, loc, type.getShape(),
                                          type.getElementType());
-    auto result = HipOp::create(rewriter, loc, type, function.getArgument(0),
-                                input, init);
+    auto result =
+        HipOp::create(rewriter, loc, type, *ctxOrFailure, input, init);
     rewriter.replaceOp(op, result->getResult(0));
     return success();
   }
@@ -422,17 +420,15 @@ class GeluLowering : public OpConversionPattern<Torch::AtenGeluOp> {
         (!type.getElementType().isF16() && !type.getElementType().isF32()))
       return rewriter.notifyMatchFailure(
           op, "requires matching static FP16 or FP32 tensors");
-    auto function = op->getParentOfType<func::FuncOp>();
-    if (!function || function.getNumArguments() == 0 ||
-        !isa<hip::ContextType>(function.getArgument(0).getType()))
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
 
     Location loc = op.getLoc();
     Value init = tensor::EmptyOp::create(rewriter, loc, type.getShape(),
                                          type.getElementType());
-    auto result =
-        hip::GeluOp::create(rewriter, loc, function.getArgument(0), input, init,
-                            rewriter.getStringAttr(mode));
+    auto result = hip::GeluOp::create(rewriter, loc, *ctxOrFailure, input, init,
+                                      rewriter.getStringAttr(mode));
     rewriter.replaceOp(op, result->getResult(0));
     return success();
   }
@@ -452,13 +448,12 @@ class RsqrtLowering : public OpConversionPattern<Torch::AtenRsqrtOp> {
         !type.getElementType().isF32())
       return rewriter.notifyMatchFailure(
           op, "requires matching static FP32 tensors");
-    auto function = op->getParentOfType<func::FuncOp>();
-    if (!function || function.getNumArguments() == 0 ||
-        !isa<hip::ContextType>(function.getArgument(0).getType()))
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
 
     Location loc = op.getLoc();
-    Value context = function.getArgument(0);
+    Value context = *ctxOrFailure;
     Value sqrtInit = tensor::EmptyOp::create(rewriter, loc, type.getShape(),
                                              type.getElementType());
     auto sqrt = hip::SqrtOp::create(rewriter, loc, context, input, sqrtInit);
@@ -470,14 +465,6 @@ class RsqrtLowering : public OpConversionPattern<Torch::AtenRsqrtOp> {
     return success();
   }
 };
-
-Value getMathContext(Operation *op) {
-  auto function = op->getParentOfType<func::FuncOp>();
-  if (!function || function.getNumArguments() == 0 ||
-      !isa<hip::ContextType>(function.getArgument(0).getType()))
-    return {};
-  return function.getArgument(0);
-}
 
 class WhereLowering : public OpConversionPattern<Torch::AtenWhereSelfOp> {
   using OpConversionPattern::OpConversionPattern;
@@ -519,9 +506,10 @@ class WhereLowering : public OpConversionPattern<Torch::AtenWhereSelfOp> {
       return rewriter.notifyMatchFailure(op,
                                          "has incompatible broadcast shapes");
 
-    Value context = getMathContext(op);
-    if (!context)
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    Value context = *ctxOrFailure;
     Location loc = op.getLoc();
     Value init = tensor::EmptyOp::create(rewriter, loc, resultShape,
                                          resultType.getElementType());
@@ -565,17 +553,18 @@ class DivFloorLowering
       return rewriter.notifyMatchFailure(
           op, "requires static broadcast-compatible FP32 or i64 inputs");
 
-    Value context = getMathContext(op);
-    if (!context)
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    Value context = *ctxOrFailure;
     Location loc = op.getLoc();
     auto f32 = resultType.getElementType();
     if (rhsType.getElementType().isSignlessInteger(64)) {
-      constexpr int64_t float32Code = 1;
       Value floatRhs =
           tensor::EmptyOp::create(rewriter, loc, rhsType.getShape(), f32);
-      rhs = hip::CastOp::create(rewriter, loc, context, rhs, floatRhs,
-                                rewriter.getI64IntegerAttr(float32Code))
+      rhs = hip::CastOp::create(
+                rewriter, loc, context, rhs, floatRhs,
+                rewriter.getI64IntegerAttr(hip::pytorch::kCastFloat32))
                 ->getResult(0);
     }
     // floor(a / b) is wrong in f32: the division rounds first, so 1.0 // 0.1
@@ -701,9 +690,10 @@ class ScalarBasePowLowering
       return success();
     }
 
-    Value context = getMathContext(op);
-    if (!context)
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    Value context = *ctxOrFailure;
     Location loc = op.getLoc();
     auto f32 = type.getElementType();
     auto scalarType = RankedTensorType::get({}, f32);
@@ -770,9 +760,10 @@ class TensorBasePowLowering : public OpConversionPattern<TorchOp> {
     }
     if (!std::isfinite(static_cast<float>(exponent)))
       return rewriter.notifyMatchFailure(op, "requires a finite FP32 exponent");
-    Value context = getMathContext(op);
-    if (!context)
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
       return failure();
+    Value context = *ctxOrFailure;
     Location loc = op.getLoc();
     Value output = tensor::EmptyOp::create(rewriter, loc, type.getShape(),
                                            type.getElementType());
@@ -809,9 +800,10 @@ class OuterLowering : public OpConversionPattern<Torch::AtenOuterOp> {
         std::numeric_limits<int32_t>::max() / right.getDimSize(0))
       return rewriter.notifyMatchFailure(
           op, "outer tensor exceeds the HIP kernel limit");
-    Value context = getMathContext(op);
-    if (!context)
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
       return failure();
+    Value context = *ctxOrFailure;
     Location loc = op.getLoc();
     Type dtype = result.getElementType();
     SmallVector<ReassociationIndices> groups{{0, 1}};
@@ -853,10 +845,11 @@ class IntegerRemainderLowering
       return rewriter.notifyMatchFailure(
           op, "divisor cannot be represented in the result dtype");
     auto packing = packBroadcast(type.getShape(), {type});
-    Value context = getMathContext(op);
-    if (failed(packing) || !context)
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(packing) || failed(ctxOrFailure))
       return rewriter.notifyMatchFailure(
           op, "unsupported shape or missing HIP context");
+    Value context = *ctxOrFailure;
     Location loc = op.getLoc();
     auto scalarType = RankedTensorType::get({}, dtype);
     Value scalar = hip::ConstantOp::create(

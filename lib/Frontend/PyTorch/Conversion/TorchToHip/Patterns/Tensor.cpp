@@ -3,9 +3,11 @@
  * Licensed under the MIT License.
  */
 
+#include "Conversion/TorchToHip/CastCodes.h"
 #include "Conversion/TorchToHip/CompileDevice.h"
 #include "Conversion/TorchToHip/Patterns.h"
 
+#include "hip/Conversion/HipConversionUtils.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -24,14 +26,6 @@ using namespace mlir;
 namespace Torch = mlir::torch::Torch;
 
 namespace {
-
-Value getHipContext(Operation *op) {
-  auto function = op->getParentOfType<func::FuncOp>();
-  if (!function || function.getNumArguments() == 0)
-    return {};
-  Value context = function.getArgument(0);
-  return isa<hip::ContextType>(context.getType()) ? context : Value();
-}
 
 std::optional<int64_t> getStaticElementCount(RankedTensorType type) {
   if (!type)
@@ -59,30 +53,6 @@ template <typename TorchOp> bool matchesDefaultCast(TorchOp op, Type target) {
                       Torch::m_TorchConstantBool(&nonBlocking)) &&
          !nonBlocking &&
          matchPattern(op.getCopy(), Torch::m_TorchConstantBool(&copy)) && !copy;
-}
-
-// hip.cast uses ONNX TensorProto element codes. Returns nullopt for an element
-// type without a code so callers can fail the rewrite before creating any op.
-std::optional<int64_t> getCastCode(Type target) {
-  constexpr int64_t float32Code = 1;
-  constexpr int64_t float16Code = 10;
-  constexpr int64_t int32Code = 6;
-  constexpr int64_t int64Code = 7;
-  constexpr int64_t boolCode = 9;
-  constexpr int64_t bfloat16Code = 16;
-  if (target.isF32())
-    return float32Code;
-  if (target.isF16())
-    return float16Code;
-  if (target.isBF16())
-    return bfloat16Code;
-  if (target.isSignlessInteger(1))
-    return boolCode;
-  if (target.isSignlessInteger(32))
-    return int32Code;
-  if (target.isSignlessInteger(64))
-    return int64Code;
-  return std::nullopt;
 }
 
 Value emitCast(ConversionPatternRewriter &rewriter, Location loc, Value context,
@@ -155,11 +125,12 @@ class ToDtypeLowering : public OpConversionPattern<Torch::AtenToDtypeOp> {
       return success();
     }
 
-    Value context = getHipContext(op);
-    if (!context)
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    Value context = *ctxOrFailure;
 
-    std::optional<int64_t> code = getCastCode(targetElement);
+    std::optional<int64_t> code = hip::pytorch::getCastCode(targetElement);
     if (!code)
       return rewriter.notifyMatchFailure(op, "unsupported cast target type");
 
@@ -202,10 +173,11 @@ class PrimsCastLowering
       rewriter.replaceOp(op, input);
       return success();
     }
-    Value context = getHipContext(op);
-    if (!context)
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
       return failure();
-    std::optional<int64_t> code = getCastCode(to);
+    Value context = *ctxOrFailure;
+    std::optional<int64_t> code = hip::pytorch::getCastCode(to);
     if (!code)
       return rewriter.notifyMatchFailure(op, "unsupported cast target type");
     Location loc = op.getLoc();
@@ -407,9 +379,10 @@ LogicalResult lowerPermutation(Operation *op, Value input,
     return success();
   }
 
-  Value context = getHipContext(op);
-  if (!context)
-    return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+  FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+  if (failed(ctxOrFailure))
+    return failure();
+  Value context = *ctxOrFailure;
 
   Value init =
       tensor::EmptyOp::create(rewriter, op->getLoc(), resultType.getShape(),
