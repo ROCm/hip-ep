@@ -156,7 +156,12 @@ what it views, depth first), then the node -, and the library checks it;
    signature keeps a code for each assignment of symbols it was compiled
    with: a split no code fits is compiled with the symbols derived at its
    sizes, where a size of one is no symbol (a decode step's code is for one
-   token). A split that could be compiled neither with dynamic shapes nor
+   token). A split of a structure whose dynamic-shape code does not fit it
+   (an encoder's image of another size than its warm-up's) gets static-shape
+   code, and its signature is listed in `d<dynamic signature>.static`: the
+   latest of those (`HIPEP_BACKEND_PRELOAD_SIZES`, 8; 0 none) are loaded with
+   the structure's dynamic-shape code - when a reserved graph is prepared,
+   not in the first run of that size. A split that could be compiled neither with dynamic shapes nor
    with its own refuses its structure: a split of it at another size runs
    on ggml-hip without a compile. The cache keeps only what the compiler
    refused (`<signature>.failed`, `d<dynamic signature>.failed`,

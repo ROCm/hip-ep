@@ -24,6 +24,7 @@
 #include <iterator>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -294,6 +295,93 @@ struct Engine::DynamicCode {
   }
 };
 
+namespace {
+
+/// How many of a structure's static sizes are loaded with its dynamic-shape
+/// code: HIPEP_BACKEND_PRELOAD_SIZES, a count (default 8); 0 turns the
+/// preload and its record off, anything else is 0 with a warning.
+size_t preloadSizes() {
+  static const size_t sizes = [] {
+    const std::string value = environment("HIPEP_BACKEND_PRELOAD_SIZES", "8");
+    errno = 0;
+    char *end = nullptr;
+    const unsigned long long parsed = std::strtoull(value.c_str(), &end, 10);
+    if (value.empty() || errno != 0 || *end != 0 || value[0] == '-' ||
+        parsed > 1024) {
+      std::fprintf(stderr,
+                   "hipep_backend: HIPEP_BACKEND_PRELOAD_SIZES='%s' is not a "
+                   "count up to 1024; no preload\n",
+                   value.c_str());
+      return size_t{0};
+    }
+    return static_cast<size_t>(parsed);
+  }();
+  return sizes;
+}
+
+long processId() {
+#ifdef _WIN32
+  return static_cast<long>(_getpid());
+#else
+  return static_cast<long>(::getpid());
+#endif
+}
+
+/// Whether `line` is a split signature (hex digits), so a damaged list never
+/// names a path.
+bool isSignature(const std::string &line) {
+  return !line.empty() && line.size() <= 64 &&
+         line.find_first_not_of("0123456789abcdef") == std::string::npos;
+}
+
+/// The static sizes recorded for dynamic signature `name`, oldest first,
+/// each once (its latest place).
+std::vector<std::string> staticSizes(const fs::path &cache,
+                                     const std::string &name) {
+  std::vector<std::string> sizes;
+  if (std::ifstream list(cache / ("d" + name + ".static")); list)
+    for (std::string line; std::getline(list, line);)
+      if (isSignature(line)) {
+        sizes.erase(std::remove(sizes.begin(), sizes.end(), line), sizes.end());
+        sizes.push_back(line);
+      }
+  return sizes;
+}
+
+/// Records `signature` as the latest static size of `name`, keeping the
+/// latest 64 (written aside, then renamed over the list).
+void recordStaticSize(const fs::path &cache, const std::string &name,
+                      const std::string &signature) {
+  constexpr size_t kKept = 64;
+  if (!isSignature(signature))
+    return;
+  std::vector<std::string> sizes = staticSizes(cache, name);
+  sizes.erase(std::remove(sizes.begin(), sizes.end(), signature), sizes.end());
+  sizes.push_back(signature);
+  if (sizes.size() > kKept)
+    sizes.erase(sizes.begin(), sizes.end() - kKept);
+  const fs::path list = cache / ("d" + name + ".static");
+  const fs::path aside =
+      fs::path(list.string() + "." + std::to_string(processId()) + ".tmp");
+  {
+    std::ofstream out(aside, std::ios::trunc);
+    for (const std::string &size : sizes)
+      out << size << "\n";
+    out.close();
+    if (out.fail()) {
+      std::error_code ignored;
+      fs::remove(aside, ignored);
+      return;
+    }
+  }
+  std::error_code ignored;
+  fs::rename(aside, list, ignored);
+  if (ignored)
+    fs::remove(aside, ignored);
+}
+
+} // namespace
+
 Engine::Engine(int device, const char *cacheDir) : device_(device) {
   const char *home = std::getenv("HOME");
   cacheDir_ =
@@ -426,6 +514,23 @@ Engine::dynamicCodeOf(const std::string &name) {
       continue;
     }
     variants.push_back({code, symbolsKey, it->second.filename().string()});
+  }
+  // The static-shape codes splits of it were compiled to, at sizes no code
+  // of its fitted (an encoder's other image sizes): the latest few loaded
+  // now, with it - when a reserved graph is prepared, not when a split of
+  // that size first runs.
+  if (const size_t most = preloadSizes(); most > 0) {
+    const std::vector<std::string> sizes = staticSizes(cache, name);
+    size_t loaded = 0;
+    for (auto it = sizes.rbegin(); it != sizes.rend() && loaded < most; ++it) {
+      std::error_code missing;
+      if (!fs::exists(cache / *it / "model.bc", missing) || missing)
+        continue;
+      std::shared_ptr<SignatureEntry> entry = signatureEntryOf(*it);
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (entry->code)
+        ++loaded;
+    }
   }
   const llvm::json::Value refused =
       readJson(cache / ("d" + name + ".refused.json"));
@@ -805,6 +910,10 @@ void Engine::finish(const Job &job, std::shared_ptr<Compiled> code,
         code ? SignatureEntry::State::Ready : SignatureEntry::State::Failed;
     entry->error = error;
   }
+  // A size of a structure its dynamic-shape code did not fit: loaded with
+  // that code from now on (dynamicCodeOf).
+  if (code && !job.dynamicSignature.empty() && preloadSizes() > 0)
+    recordStaticSize(cache, job.dynamicSignature, job.key);
   if (!code) {
     if (refused)
       std::ofstream(cache / (job.key + ".failed")) << compilerIdentity() << "\n"
