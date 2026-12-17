@@ -118,7 +118,10 @@ void buildGgmlToHipPipeline(OpPassManager &pm,
 /// work between the two -- the rocMLIR path outlines kernels and compiles them
 /// there, which has to happen on tensor-level HIP IR before the tail
 /// bufferizes.
-void buildOnnxToHipPipelineHead(OpPassManager &pm);
+///
+/// \p fp16Compute -- run an fp32 graph's compute in f16 (onnx-fp16-compute,
+/// right after the ONNX simplifications). Off by default.
+void buildOnnxToHipPipelineHead(OpPassManager &pm, bool fp16Compute = false);
 
 /// Build the ONNX-to-HIP compilation pipeline.
 ///

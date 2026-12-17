@@ -10,6 +10,7 @@
 add_library(OnnxToHip STATIC
   OnnxToHip.cpp
   SimplifyOnnx.cpp
+  OnnxFp16Compute.cpp
   MatMulConversion.cpp
   EinsumConversion.cpp
   TransposeConversion.cpp
