@@ -165,9 +165,11 @@ func.func @qmatmul_w8_per_column(%ctx: !hip.context,
 // A Transpose on the dequantized B is folded into transB first, so the qmatmul
 // still fuses and carries the flag.
 // CHECK-LABEL: func.func @qmatmul_transposed_b
-// CHECK-NOT:     hip.transpose
-// CHECK:         hip.qmatmul(%{{.*}}) ins(%{{.*}}, %{{.*}} : tensor<64x128xi8>, tensor<32x128xi8>)
-// CHECK-SAME:    transB = 1 : i64
+// CHECK-SAME:  (%[[CTX:.*]]: !hip.context, %[[A:.*]]: tensor<64x128xi8>, %[[B:.*]]: tensor<32x128xi8>) -> tensor<64x32xi8> {
+// CHECK-NEXT:    %[[INIT:.*]] = tensor.empty() : tensor<64x32xi8>
+// CHECK-NEXT:    %[[QMM:.*]] = hip.qmatmul(%[[CTX]]) ins(%[[A]], %[[B]] : tensor<64x128xi8>, tensor<32x128xi8>) outs(%[[INIT]] : tensor<64x32xi8>) {A_scale = 2.500000e-01 : f32, A_zero_point = -5 : i64, B_scale = 1.250000e-01 : f32, B_zero_point = 3 : i64, Y_scale = 5.000000e-01 : f32, Y_zero_point = 7 : i64, transB = 1 : i64} : tensor<64x32xi8>
+// CHECK-NEXT:    return %[[QMM]] : tensor<64x32xi8>
+// CHECK-NEXT:  }
 func.func @qmatmul_transposed_b(%ctx: !hip.context,
                                 %a: tensor<64x128xi8>,
                                 %b: tensor<32x128xi8>) -> tensor<64x32xi8> {
