@@ -704,9 +704,9 @@ static constexpr int64_t kMaxDequantizedMatMulDepth = 65535;
 // matmul(DQ(a), DQ(b)) or gemm(DQ(a), DQ(b), C) with static rank-2 shapes and
 // an f32 result, where DQ(a) is per-tensor with inline parameters on u8 or i8,
 // and DQ(b) is i8 with a zero zero point and inline per-tensor or per-column
-// scales. A gemm has alpha = beta = 1, no transA, and a constant C. With
-// transB, or with an input zero point that needs a correction, B must be
-// inline. Anything else keeps the float matmul.
+// scales. A gemm has alpha = beta = 1, no transA, and a constant C. With an
+// input zero point that needs a correction, B must be inline. Anything else
+// keeps the float matmul.
 std::optional<DequantizedMatMulPlan> planDequantizedMatMul(Operation *op) {
   Value a, b, c;
   bool transB = false;
@@ -789,13 +789,11 @@ std::optional<DequantizedMatMulPlan> planDequantizedMatMul(Operation *op) {
   }
 
   int64_t zpShift = aZp - getSignedRebiasOffset(aType.getElementType());
-  DenseElementsAttr bData;
-  if (transB || zpShift != 0) {
-    bData = getInlineDense(plan.b);
-    if (!bData)
-      return std::nullopt;
-  }
-  if (transB) {
+  DenseElementsAttr bData = getInlineDense(plan.b);
+  if (zpShift != 0 && !bData)
+    return std::nullopt;
+  plan.transB = transB;
+  if (transB && bData) {
     SmallVector<int8_t> values = llvm::map_to_vector(
         getIntValues(bData), [](int64_t v) { return static_cast<int8_t>(v); });
     SmallVector<int8_t> transposed(values.size());

@@ -240,8 +240,9 @@ i8 dequantize with zero point 0 and inline per-tensor or per-column scales. A
 gemm has alpha = beta = 1, no transA, and a constant C (an f32 constant or a
 dequantize of inline integers). The kernel adds the zero-point correction
 (`-z' * colsum(B)`, so B must then be inline) in i32, scales by
-`a_scale * b_scale`, and adds C in f32. With transB, B must be inline, and is
-transposed at compile time because `hip.quant_matmul` has no transB. Anything
+`a_scale * b_scale`, and adds C in f32. With transB, an inline B is transposed
+at compile time, and any other B by a `hip.transpose` that the kernel reads as
+an input view, because `hip.quant_matmul` has no transB. Anything
 else, and any operand of rank above 2, keeps the float matmul.
 
 ### Input views

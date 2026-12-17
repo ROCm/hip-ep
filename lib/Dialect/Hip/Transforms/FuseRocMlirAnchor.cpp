@@ -1346,8 +1346,21 @@ SmallVector<Operation *> decompose(const KernelPlan &plan,
     Value ctx = op->getOperand(0);
     auto resultType = cast<RankedTensorType>(op->getResult(0).getType());
     auto accType = resultType.clone(rewriter.getI32Type());
-    Value b = mplan.transposedB ? emitConstant(rewriter, loc, mplan.transposedB)
-                                : mplan.b;
+    Value b = mplan.b;
+    if (mplan.transposedB) {
+      b = emitConstant(rewriter, loc, mplan.transposedB);
+    } else if (mplan.transB) {
+      // An external weight: the kernel reads this transpose as an input view,
+      // so it stays out of the chain.
+      auto bType = cast<RankedTensorType>(b.getType());
+      auto transposedType = RankedTensorType::get(
+          {bType.getDimSize(1), bType.getDimSize(0)}, bType.getElementType());
+      b = TransposeOp::create(rewriter, loc, ctx, b,
+                              emitTensorEmpty(rewriter, loc, transposedType),
+                              rewriter.getI64ArrayAttr({1, 0}))
+              ->getResult(0);
+      before = b.getDefiningOp();
+    }
     Value acc =
         QuantMatmulOp::create(rewriter, loc, TypeRange{accType}, ctx, mplan.a,
                               b, emitTensorEmpty(rewriter, loc, accType))
