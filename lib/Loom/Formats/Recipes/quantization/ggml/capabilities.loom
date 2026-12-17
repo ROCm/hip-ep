@@ -163,13 +163,6 @@ func.def public pure inline @hip_decoder_wide_tile(%format: index) -> (i1) {
   func.return %any5 : i1
 }
 
-// Large F16-input projections reuse weights across a 256-row wide tile.
-func.def public pure inline @hip_decoder_tall_wide_tile(%format: index) -> (i1) {
-  %id0 = index.constant 2 : index
-  %match0 = index.cmp eq, %format, %id0 : index
-  func.return %match0 : i1
-}
-
 // Codebook grid with 1024 entries instead of 2048.
 func.def public pure inline @hip_decoder_small_codebook_grid(%format: index) -> (i1) {
   %id0 = index.constant 18 : index
