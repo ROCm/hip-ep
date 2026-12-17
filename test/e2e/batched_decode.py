@@ -61,8 +61,8 @@ def main():
         "--stage",
         type=int,
         choices=range(len(STAGES) + 1),
-        default=0,
-        help="Enable consecutive feature groups, zero for the reference",
+        default=None,
+        help="Use runtime defaults unless specified. Pass zero for the reference.",
     )
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--batch", type=int, default=2)
@@ -78,7 +78,10 @@ def main():
     model = root / "decoder/model.onnx"
     for index, keys in enumerate(STAGES, 1):
         for key in keys:
-            os.environ["HIPDNN_EP_" + key] = "1" if index <= args.stage else "0"
+            if args.stage is None:
+                os.environ.pop("HIPDNN_EP_" + key, None)
+            else:
+                os.environ["HIPDNN_EP_" + key] = "1" if index <= args.stage else "0"
     os.environ.update(HIPEP_PKG_ROOT=str(package), HIPDNN_EP_STRICT="1")
     os.environ["PATH"] = str(package) + os.pathsep + os.environ["PATH"]
     directory = os.add_dll_directory(str(package))

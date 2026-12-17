@@ -1,3 +1,4 @@
+#include <cstring>
 #include <vector>
 #include <cstdint>
 #include <type_traits>
@@ -993,6 +994,24 @@ __global__ void linear_attention_decode_pair_columns(
 
 // Launch the column-split kernel for n_tok steps starting at the pointers'
 // time step. Returns 1 when the shape does not fit (caller falls back).
+static bool supportsDecodeTile() {
+  int device = -1;
+  if (hipGetDevice(&device) != hipSuccess)
+    return 0;
+  // Cache per calling thread and active device, not process-wide device zero.
+  static thread_local int previous = -1;
+  static thread_local bool supported = false;
+  if (previous != device) {
+    hipDeviceProp_t props{};
+    if (hipGetDeviceProperties(&props, device) != hipSuccess)
+      return 0;
+    supported = std::strncmp(props.gcnArchName, "gfx1151", 7) == 0 &&
+                (props.gcnArchName[7] == '\0' || props.gcnArchName[7] == ':');
+    previous = device;
+  }
+  return supported;
+}
+
 template <typename T>
 static int launch_la_cols(hipStream_t s, const void* q, const void* k, const void* v,
                           const void* d, const void* be, const void* sin, void* st, void* o,
@@ -1021,6 +1040,9 @@ static int launch_la_cols(hipStream_t s, const void* q, const void* k, const voi
                        static_cast<T*>(st), static_cast<T*>(o),                               \
                        seq_len, n_tok, Hq, Hkv, Nk, dk, dv, scale, rule, dpk, bph)
     (void)hipGetLastError();
+    static const bool default_tile = !std::getenv("HIPDNN_EP_LA_SINGLE_ROW") &&
+                                     !std::getenv("HIPDNN_EP_LA_PAIR_COLUMNS") &&
+                                     !std::getenv("HIPDNN_EP_LA_QUAD_COLUMNS");
     static const bool opt_in = [] {
         const char* value = std::getenv("HIPDNN_EP_LA_SINGLE_ROW");
         return value && value[0] == '1' && value[1] == '\0';
@@ -1034,14 +1056,17 @@ static int launch_la_cols(hipStream_t s, const void* q, const void* k, const voi
         const auto aligned = [](const void* ptr) {
             return reinterpret_cast<uintptr_t>(ptr) % alignof(float2) == 0;
         };
-        if (pair_columns && opt_in && n_tok == 1 && seq_len == 1 &&
+        if ((default_tile || (pair_columns && opt_in)) && n_tok == 1 && seq_len == 1 &&
             Hq == Hkv && Hkv == Nk && dk == 128 && dv == 128 && islice == 16 &&
-            rule == LA_RULE_GATED_DELTA && aligned(sin) && aligned(st)) {
+            rule == LA_RULE_GATED_DELTA && aligned(sin) && aligned(st) &&
+            (!default_tile || (B > 0 && grid.x <= 131071 && block.x == 256 &&
+                               reinterpret_cast<uintptr_t>(sin) % 16 == 0 &&
+                               reinterpret_cast<uintptr_t>(st) % 16 == 0 && supportsDecodeTile()))) {
             static const bool fourColumns=[]{
                 const char* e=std::getenv("HIPDNN_EP_LA_QUAD_COLUMNS");
                 return e && e[0]=='1' && e[1]==0;
             }();
-            if(fourColumns && B > 0 && grid.x <= 131071 && block.x == 256 &&
+            if((default_tile || fourColumns) && B > 0 && grid.x <= 131071 && block.x == 256 &&
                (reinterpret_cast<uintptr_t>(sin)%16==0) && (reinterpret_cast<uintptr_t>(st)%16==0)){
             hipLaunchKernelGGL((linear_attention_decode_four_columns<32,4,0>), dim3(grid.x, 1), block, 0, s,
                                static_cast<const float*>(q), static_cast<const float*>(k),
