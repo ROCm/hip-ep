@@ -23,6 +23,12 @@
 //   After:
 //     %y = hip.gelu(%ctx) ins(%x) outs(%init) {approximate = "tanh"}
 //
+// The tanh form may also be distributed, x * (0.5 * tanh(...) + 0.5):
+//     %th = hip.tanh(%ctx) ins(%t)
+//     %ht = hip.mul(%ctx) ins(%th, %c0_5)
+//     %p  = hip.add(%ctx) ins(%ht, %c0_5)
+//     %y  = hip.mul(%ctx) ins(%x, %p)
+//
 // Erf form:
 //   Before:
 //     %h  = hip.mul(%ctx) ins(%x, %c0_5)
@@ -36,9 +42,25 @@
 // Every multiply and add commutes, so each operand order is matched. A scalar
 // constant is a rank-0 or one-element tensor that is a hip.constant, an
 // arith.constant, a tensor.splat of one, or a hip.cast, arith.truncf,
-// arith.extf, hip.reciprocal or hip.sqrt of any of those. The factor 0.5 may
-// multiply x first, multiply x * (1 + activation), or multiply the activation
-// factor first.
+// arith.extf, hip.reciprocal, hip.sqrt or per-tensor hip.dequantize_linear of
+// any of those. The factor 0.5 may multiply x first, multiply
+// x * (1 + activation), or multiply the activation factor first.
+//
+// Quantized chains: a quantized graph stores every intermediate through a
+// hip.quantize_linear -> hip.dequantize_linear round trip with one per-tensor
+// scale and zero point, and dequantizes x once per consumer:
+//     %x  = hip.dequantize_linear(%ctx) ins(%xq, %s, %z)
+//     %d  = hip.div(%ctx) ins(%x, %c1_4142)
+//     %dq = hip.quantize_linear(%ctx) ins(%d, %s1, %z1)
+//     %dd = hip.dequantize_linear(%ctx) ins(%dq, %s1, %z1)
+//     %e  = hip.erf(%ctx) ins(%dd)
+//     ...                                         // and so on to the root
+//     %x2 = hip.dequantize_linear(%ctx) ins(%xq, %s, %z)
+//     %m  = hip.mul(%ctx) ins(%x2, ...)
+// Such a round trip between two links of the chain is looked through, and the
+// copies of x are treated as x. The fused op computes the chain without
+// rounding its intermediates to the quantized grid; the dequantize of x and
+// whatever quantizes the root's result stay.
 //
 // Safety: each intermediate must have a single value use (a tensor.dim query
 // is not a value use; it is retargeted to x). Every intermediate must have the
@@ -58,11 +80,7 @@
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/PatternMatch.h"
-#include "mlir/Interfaces/DestinationStyleOpInterface.h"
-#include "mlir/Interfaces/SideEffectInterfaces.h"
 
-#include "llvm/ADT/APFloat.h"
-#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 
 #include <cmath>
@@ -86,7 +104,7 @@ bool nearlyEqual(double a, double b) {
 }
 
 bool isScalar(mlir::Value value, double expected) {
-  std::optional<double> v = getScalarFloatConstant(value);
+  std::optional<double> v = getScalarFloatConstantOrDequantized(value);
   return v && nearlyEqual(*v, expected);
 }
 
@@ -94,6 +112,8 @@ bool isScalar(mlir::Value value, double expected) {
 /// `expected`, the other operand; null when that does not hold.
 template <typename BinaryOp>
 mlir::Value otherThanConstant(BinaryOp op, double expected) {
+  if (!op)
+    return {};
   bool lhsConst = isScalar(op.getLhs(), expected);
   bool rhsConst = isScalar(op.getRhs(), expected);
   if (lhsConst == rhsConst)
@@ -104,59 +124,89 @@ mlir::Value otherThanConstant(BinaryOp op, double expected) {
 struct Chain {
   mlir::Value x;
   mlir::StringRef approximate;
-  // Consumers first, so each op is erased after everything that reads it.
+  // Matched ops, requantization round trips included, in the order found.
   llvm::SmallVector<mlir::Operation *> ops;
+  // Other dequantizes of x's quantized tensor that the chain reads.
+  llvm::SmallVector<mlir::Value> xCopies;
 };
+
+/// The op of type OpTy that produces `value` for `consumer` alone, possibly
+/// through one requantization round trip, which is then added to the chain.
+template <typename OpTy>
+OpTy chainDef(mlir::Value value, mlir::Operation *consumer, Chain &chain) {
+  if (!value)
+    return {};
+  llvm::SmallVector<mlir::Operation *, 2> requant;
+  mlir::Value inner = lookThroughRequantization(value, consumer, requant);
+  OpTy op =
+      singleUseDef<OpTy>(inner, requant.empty() ? consumer : requant.back());
+  if (op)
+    chain.ops.append(requant.begin(), requant.end());
+  return op;
+}
+
+/// True when `value` is x or another dequantize of x's quantized tensor.
+bool matchesX(Chain &chain, mlir::Value value, mlir::Value x) {
+  if (!value || !x)
+    return false;
+  if (value == x)
+    return true;
+  if (!sameValueModuloDequantize(value, x))
+    return false;
+  chain.xCopies.push_back(value);
+  return true;
+}
 
 /// x^3 as hip.pow {3.0}(x), or as x*x*x in either grouping.
 bool matchCube(mlir::Value cube, mlir::Operation *consumer, mlir::Value x,
                Chain &chain) {
-  if (auto pow = singleUseDef<mlir::hip::PowOp>(cube, consumer)) {
-    if (pow.getInput() != x ||
+  size_t mark = chain.ops.size();
+  if (auto pow = chainDef<mlir::hip::PowOp>(cube, consumer, chain)) {
+    if (!matchesX(chain, pow.getInput(), x) ||
         !nearlyEqual(pow.getExponent().convertToDouble(), 3.0))
       return false;
     chain.ops.push_back(pow);
     return true;
   }
-  auto outer = singleUseDef<mlir::hip::MulOp>(cube, consumer);
+  auto outer = chainDef<mlir::hip::MulOp>(cube, consumer, chain);
   if (!outer)
     return false;
+  size_t outerMark = chain.ops.size();
   for (auto [square, rest] : {std::pair(outer.getLhs(), outer.getRhs()),
                               std::pair(outer.getRhs(), outer.getLhs())}) {
-    if (rest != x)
+    chain.ops.resize(outerMark);
+    if (!matchesX(chain, rest, x))
       continue;
-    auto inner = singleUseDef<mlir::hip::MulOp>(square, outer);
-    if (!inner || inner.getLhs() != x || inner.getRhs() != x)
+    auto inner = chainDef<mlir::hip::MulOp>(square, outer, chain);
+    if (!inner || !matchesX(chain, inner.getLhs(), x) ||
+        !matchesX(chain, inner.getRhs(), x))
       continue;
     chain.ops.push_back(outer);
     chain.ops.push_back(inner);
     return true;
   }
+  chain.ops.resize(mark);
   return false;
 }
 
 /// tanh(sqrt(2/pi) * (x + 0.044715 * x^3)): `argument` is tanh's operand.
 bool matchTanhArgument(mlir::Value argument, mlir::Operation *consumer,
                        mlir::Value x, Chain &chain) {
-  auto scale = singleUseDef<mlir::hip::MulOp>(argument, consumer);
+  auto scale = chainDef<mlir::hip::MulOp>(argument, consumer, chain);
   if (!scale)
     return false;
   mlir::Value inner = otherThanConstant(scale, kSqrt2OverPi);
-  if (!inner)
-    return false;
-  auto sum = singleUseDef<mlir::hip::AddOp>(inner, scale);
+  auto sum = chainDef<mlir::hip::AddOp>(inner, scale, chain);
   if (!sum)
     return false;
   mlir::Value cubicTerm;
-  if (sum.getLhs() == x)
+  if (matchesX(chain, sum.getLhs(), x))
     cubicTerm = sum.getRhs();
-  else if (sum.getRhs() == x)
+  else if (matchesX(chain, sum.getRhs(), x))
     cubicTerm = sum.getLhs();
   else
     return false;
-  auto cubicScale = singleUseDef<mlir::hip::MulOp>(cubicTerm, sum);
-  if (!cubicScale)
-    return false;
+  auto cubicScale = chainDef<mlir::hip::MulOp>(cubicTerm, sum, chain);
   mlir::Value cube = otherThanConstant(cubicScale, kCubic);
   if (!cube)
     return false;
@@ -169,19 +219,110 @@ bool matchTanhArgument(mlir::Value argument, mlir::Operation *consumer,
 /// erf(x / sqrt(2)) or erf(x * (1 / sqrt(2))): `argument` is erf's operand.
 bool matchErfArgument(mlir::Value argument, mlir::Operation *consumer,
                       mlir::Value x, Chain &chain) {
-  if (auto div = singleUseDef<mlir::hip::DivOp>(argument, consumer)) {
-    if (div.getLhs() != x || !isScalar(div.getRhs(), kSqrt2))
+  if (auto div = chainDef<mlir::hip::DivOp>(argument, consumer, chain)) {
+    if (!matchesX(chain, div.getLhs(), x) || !isScalar(div.getRhs(), kSqrt2))
       return false;
     chain.ops.push_back(div);
     return true;
   }
-  if (auto mul = singleUseDef<mlir::hip::MulOp>(argument, consumer)) {
-    if (otherThanConstant(mul, 1.0 / kSqrt2) != x)
+  if (auto mul = chainDef<mlir::hip::MulOp>(argument, consumer, chain)) {
+    if (!matchesX(chain, otherThanConstant(mul, 1.0 / kSqrt2), x))
       return false;
     chain.ops.push_back(mul);
     return true;
   }
   return false;
+}
+
+/// (1 + tanh(...)) or (1 + erf(...)) of x: `plusOne` adds 1 to the activation.
+bool matchActivation(mlir::Value x, mlir::hip::AddOp plusOne, Chain &chain) {
+  mlir::Value activation = otherThanConstant(plusOne, kOne);
+  if (!x || !activation)
+    return false;
+  chain.x = x;
+  if (auto tanh = chainDef<mlir::hip::TanhOp>(activation, plusOne, chain)) {
+    chain.ops.push_back(tanh);
+    chain.approximate = "tanh";
+    return matchTanhArgument(tanh.getX(), tanh, x, chain);
+  }
+  if (auto erf = chainDef<mlir::hip::ErfOp>(activation, plusOne, chain)) {
+    chain.ops.push_back(erf);
+    chain.approximate = "none";
+    return matchErfArgument(erf.getX(), erf, x, chain);
+  }
+  return false;
+}
+
+/// The GELU chain that ends at `root`, in one of the supported arrangements.
+std::optional<Chain> matchGelu(mlir::hip::MulOp root) {
+  auto operandOrders = {std::pair(root.getLhs(), root.getRhs()),
+                        std::pair(root.getRhs(), root.getLhs())};
+
+  // root = (0.5 * x) * (1 + activation), either operand order.
+  for (auto [halfValue, restValue] : operandOrders) {
+    Chain chain;
+    auto half = chainDef<mlir::hip::MulOp>(halfValue, root, chain);
+    auto plusOne = chainDef<mlir::hip::AddOp>(restValue, root, chain);
+    if (!half || !plusOne)
+      continue;
+    chain.ops.push_back(half);
+    chain.ops.push_back(plusOne);
+    if (matchActivation(otherThanConstant(half, kHalf), plusOne, chain))
+      return chain;
+  }
+
+  // root = (x * (1 + activation)) * 0.5, either inner operand order.
+  {
+    Chain base;
+    mlir::Value combined = otherThanConstant(root, kHalf);
+    if (auto inner = chainDef<mlir::hip::MulOp>(combined, root, base)) {
+      for (auto [x, plusValue] : {std::pair(inner.getLhs(), inner.getRhs()),
+                                  std::pair(inner.getRhs(), inner.getLhs())}) {
+        Chain chain = base;
+        auto plusOne = chainDef<mlir::hip::AddOp>(plusValue, inner, chain);
+        if (!plusOne)
+          continue;
+        chain.ops.push_back(inner);
+        chain.ops.push_back(plusOne);
+        if (matchActivation(x, plusOne, chain))
+          return chain;
+      }
+    }
+  }
+
+  // root = x * ((1 + activation) * 0.5), either outer operand order.
+  for (auto [x, halfValue] : operandOrders) {
+    Chain chain;
+    auto half = chainDef<mlir::hip::MulOp>(halfValue, root, chain);
+    auto plusOne =
+        chainDef<mlir::hip::AddOp>(otherThanConstant(half, kHalf), half, chain);
+    if (!plusOne)
+      continue;
+    chain.ops.push_back(half);
+    chain.ops.push_back(plusOne);
+    if (matchActivation(x, plusOne, chain))
+      return chain;
+  }
+
+  // root = x * (0.5 * tanh(argument) + 0.5), either operand order of each op.
+  for (auto [x, plusValue] : operandOrders) {
+    Chain chain;
+    auto plusHalf = chainDef<mlir::hip::AddOp>(plusValue, root, chain);
+    auto halfTanh = chainDef<mlir::hip::MulOp>(
+        otherThanConstant(plusHalf, kHalf), plusHalf, chain);
+    auto tanh = chainDef<mlir::hip::TanhOp>(otherThanConstant(halfTanh, kHalf),
+                                            halfTanh, chain);
+    if (!tanh)
+      continue;
+    chain.ops.push_back(plusHalf);
+    chain.ops.push_back(halfTanh);
+    chain.ops.push_back(tanh);
+    chain.x = x;
+    chain.approximate = "tanh";
+    if (matchTanhArgument(tanh.getX(), tanh, x, chain))
+      return chain;
+  }
+  return std::nullopt;
 }
 
 struct GeluFusion : public mlir::OpRewritePattern<mlir::hip::MulOp> {
@@ -190,91 +331,11 @@ struct GeluFusion : public mlir::OpRewritePattern<mlir::hip::MulOp> {
   mlir::LogicalResult
   matchAndRewrite(mlir::hip::MulOp root,
                   mlir::PatternRewriter &rewriter) const override {
-    Chain chain;
-    bool matched = false;
-    // `activation` is either the supported tanh or erf GELU form.
-    auto completeActivation = [&](mlir::Value x, mlir::hip::AddOp plusOne,
-                                  Chain attempt) {
-      mlir::Value activation = otherThanConstant(plusOne, kOne);
-      if (!x || !activation)
-        return false;
-      attempt.x = x;
-      if (auto tanh = singleUseDef<mlir::hip::TanhOp>(activation, plusOne)) {
-        attempt.ops.push_back(tanh);
-        attempt.approximate = "tanh";
-        if (!matchTanhArgument(tanh.getX(), tanh, x, attempt))
-          return false;
-      } else if (auto erf =
-                     singleUseDef<mlir::hip::ErfOp>(activation, plusOne)) {
-        attempt.ops.push_back(erf);
-        attempt.approximate = "none";
-        if (!matchErfArgument(erf.getX(), erf, x, attempt))
-          return false;
-      } else {
-        return false;
-      }
-      chain = std::move(attempt);
-      return true;
-    };
-
-    // root = (0.5 * x) * (1 + activation), either operand order.
-    for (auto [halfValue, restValue] :
-         {std::pair(root.getLhs(), root.getRhs()),
-          std::pair(root.getRhs(), root.getLhs())}) {
-      auto half = singleUseDef<mlir::hip::MulOp>(halfValue, root);
-      auto plusOne = singleUseDef<mlir::hip::AddOp>(restValue, root);
-      if (!half || !plusOne)
-        continue;
-      mlir::Value x = otherThanConstant(half, kHalf);
-      Chain attempt;
-      attempt.ops.push_back(half);
-      attempt.ops.push_back(plusOne);
-      if ((matched = completeActivation(x, plusOne, std::move(attempt))))
-        break;
-    }
-
-    // root = (x * (1 + activation)) * 0.5, either inner operand order.
-    if (!matched) {
-      mlir::Value combined = otherThanConstant(root, kHalf);
-      auto inner = singleUseDef<mlir::hip::MulOp>(combined, root);
-      if (inner) {
-        for (auto [x, plusValue] :
-             {std::pair(inner.getLhs(), inner.getRhs()),
-              std::pair(inner.getRhs(), inner.getLhs())}) {
-          auto plusOne = singleUseDef<mlir::hip::AddOp>(plusValue, inner);
-          if (!plusOne)
-            continue;
-          Chain attempt;
-          attempt.ops.push_back(inner);
-          attempt.ops.push_back(plusOne);
-          if ((matched = completeActivation(x, plusOne, std::move(attempt))))
-            break;
-        }
-      }
-    }
-
-    // root = x * ((1 + activation) * 0.5), either outer operand order.
-    if (!matched) {
-      for (auto [x, halfValue] : {std::pair(root.getLhs(), root.getRhs()),
-                                  std::pair(root.getRhs(), root.getLhs())}) {
-        auto half = singleUseDef<mlir::hip::MulOp>(halfValue, root);
-        if (!half)
-          continue;
-        mlir::Value plusValue = otherThanConstant(half, kHalf);
-        auto plusOne = singleUseDef<mlir::hip::AddOp>(plusValue, half);
-        if (!plusOne)
-          continue;
-        Chain attempt;
-        attempt.ops.push_back(half);
-        attempt.ops.push_back(plusOne);
-        if ((matched = completeActivation(x, plusOne, std::move(attempt))))
-          break;
-      }
-    }
-    if (!matched)
+    std::optional<Chain> chain = matchGelu(root);
+    if (!chain)
       return rewriter.notifyMatchFailure(root, "not a GELU chain");
 
-    mlir::Value x = chain.x;
+    mlir::Value x = chain->x;
     auto xType = mlir::dyn_cast<mlir::RankedTensorType>(x.getType());
     auto resultType =
         mlir::dyn_cast<mlir::RankedTensorType>(root->getResult(0).getType());
@@ -284,38 +345,37 @@ struct GeluFusion : public mlir::OpRewritePattern<mlir::hip::MulOp> {
     if (!elemType.isF16() && !elemType.isF32() && !elemType.isBF16())
       return rewriter.notifyMatchFailure(root,
                                          "GELU supports only f16, f32, bf16");
-    for (mlir::Operation *op : chain.ops) {
+    for (mlir::Operation *op : chain->ops) {
       // The HIP context is operand 0 of every HIP op.
       if (op->getOperand(0) != root.getCtx() ||
-          !mlir::isa<mlir::hip::ContextType>(op->getOperand(0).getType()) ||
-          op->getResult(0).getType() != xType)
+          !mlir::isa<mlir::hip::ContextType>(op->getOperand(0).getType()))
+        return rewriter.notifyMatchFailure(root,
+                                           "GELU ops must share a context");
+      // A requantized intermediate keeps x's shape in a quantized element
+      // type; every other intermediate has x's type.
+      auto type =
+          mlir::dyn_cast<mlir::RankedTensorType>(op->getResult(0).getType());
+      bool sameType = mlir::isa<mlir::hip::QuantizeLinearOp>(op)
+                          ? type && type.getShape() == xType.getShape()
+                          : type == xType;
+      if (!sameType)
         return rewriter.notifyMatchFailure(
-            root, "GELU ops must share a context and the type of x");
+            root, "GELU intermediates must have the shape of x");
     }
 
-    // Initial values that exist only to feed the erased ops.
-    llvm::SmallVector<mlir::Operation *> initDefs;
-    for (mlir::Operation *op : chain.ops) {
-      auto dps = mlir::dyn_cast<mlir::DestinationStyleOpInterface>(op);
-      if (!dps)
-        return rewriter.notifyMatchFailure(op, "GELU op is not DPS");
-      for (mlir::Value init : dps.getDpsInits())
-        if (mlir::Operation *def = init.getDefiningOp())
-          initDefs.push_back(def);
-    }
-
-    for (mlir::Operation *op : chain.ops)
+    for (mlir::Operation *op : chain->ops)
       retargetShapeQueries(rewriter, op->getResult(0), x);
+    for (mlir::Value copy : chain->xCopies)
+      retargetShapeQueries(rewriter, copy, x);
     mlir::hip::GeluOp gelu = mlir::hip::GeluOp::create(
         rewriter, root.getLoc(), resultType, root.getCtx(), x, root.getOutput(),
-        rewriter.getStringAttr(chain.approximate));
+        rewriter.getStringAttr(chain->approximate));
     rewriter.replaceOp(root, gelu.getResult(0));
-    for (mlir::Operation *op : chain.ops)
-      rewriter.eraseOp(op);
-    llvm::SmallPtrSet<mlir::Operation *, 8> seen;
-    for (mlir::Operation *def : initDefs)
-      if (seen.insert(def).second && mlir::isOpTriviallyDead(def))
-        rewriter.eraseOp(def);
+
+    llvm::SmallVector<mlir::Operation *> dead(chain->ops);
+    for (mlir::Value copy : chain->xCopies)
+      dead.push_back(copy.getDefiningOp());
+    eraseDeadChain(rewriter, dead);
     return mlir::success();
   }
 };

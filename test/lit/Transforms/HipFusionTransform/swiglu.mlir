@@ -187,11 +187,13 @@ func.func @swiglu_gate_reused(%ctx: !hip.context, %gate: tensor<8x16xf16>,
 
 // -----
 
-// No gating multiply at all: this is not a SwiGLU chain.
+// No gating multiply at all: this is not a SwiGLU chain. The SiLU on its own
+// becomes one hip.swish (silu_swish_fusion).
 // CHECK-LABEL: func.func @silu_ungated
 // CHECK-NOT: hip.swiglu
-// CHECK: hip.sigmoid
-// CHECK: hip.mul
+// CHECK-NOT: hip.sigmoid
+// CHECK: hip.swish
+// CHECK-NOT: hip.mul
 func.func @silu_ungated(%ctx: !hip.context, %x: tensor<8x16xf16>) -> tensor<8x16xf16> {
   %e0 = tensor.empty() : tensor<8x16xf16>
   %s = hip.sigmoid(%ctx) ins(%x : tensor<8x16xf16>)
@@ -204,11 +206,14 @@ func.func @silu_ungated(%ctx: !hip.context, %x: tensor<8x16xf16>) -> tensor<8x16
 
 // -----
 
-// The SiLU result has a second reader, so materializing it is still required.
+// The SiLU result has a second reader, so materializing it is still required:
+// no SwiGLU, but the SiLU is materialized by one hip.swish, and the gating
+// multiply reads it.
 // CHECK-LABEL: func.func @swiglu_blocked_silu_multi_use
 // CHECK-NOT: hip.swiglu
-// CHECK: hip.sigmoid
-// CHECK: hip.mul
+// CHECK-NOT: hip.sigmoid
+// CHECK: %[[A:.*]] = hip.swish
+// CHECK: hip.mul(%{{.*}}) ins(%[[A]],
 func.func @swiglu_blocked_silu_multi_use(%ctx: !hip.context,
                                          %gate: tensor<8x16xf16>,
                                          %up: tensor<8x16xf16>)

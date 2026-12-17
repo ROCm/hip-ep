@@ -15,11 +15,15 @@
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Value.h"
 #include "mlir/Interfaces/DestinationStyleOpInterface.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 
 #include "llvm/ADT/APFloat.h"
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 
 #include <cmath>
+#include <cstdint>
 #include <optional>
 
 namespace hip {
@@ -158,6 +162,167 @@ inline std::optional<double> getScalarFloatConstant(mlir::Value value) {
   result->convert(llvm::APFloat::IEEEdouble(),
                   llvm::APFloat::rmNearestTiesToEven, &lostInfo);
   return result->convertToDouble();
+}
+
+/// The value of a statically one-element integer constant, extended by the
+/// signedness of its element type.
+inline std::optional<int64_t> getScalarIntConstant(mlir::Value value) {
+  auto type = mlir::dyn_cast<mlir::RankedTensorType>(value.getType());
+  if (!type || !type.hasStaticShape() || type.getNumElements() != 1)
+    return std::nullopt;
+  auto intType = mlir::dyn_cast<mlir::IntegerType>(type.getElementType());
+  if (!intType)
+    return std::nullopt;
+  mlir::DenseElementsAttr attr;
+  mlir::Operation *def = value.getDefiningOp();
+  if (auto constant = mlir::dyn_cast_or_null<mlir::hip::ConstantOp>(def))
+    attr = mlir::dyn_cast_or_null<mlir::DenseElementsAttr>(
+        constant.getValueAttr());
+  else if (auto constant = mlir::dyn_cast_or_null<mlir::arith::ConstantOp>(def))
+    attr = mlir::dyn_cast<mlir::DenseElementsAttr>(constant.getValue());
+  if (!attr)
+    return std::nullopt;
+  llvm::APInt v = *attr.getValues<llvm::APInt>().begin();
+  return intType.isUnsigned() ? static_cast<int64_t>(v.getZExtValue())
+                              : v.getSExtValue();
+}
+
+/// Like getScalarFloatConstant, and also reads a one-element constant behind a
+/// per-tensor `hip.dequantize_linear` as (q - zero_point) * scale. A quantized
+/// graph stores the coefficients of an activation chain that way.
+inline std::optional<double>
+getScalarFloatConstantOrDequantized(mlir::Value value) {
+  auto dq = value.getDefiningOp<mlir::hip::DequantizeLinearOp>();
+  if (!dq)
+    return getScalarFloatConstant(value);
+  if (dq.getPackedInt4())
+    return std::nullopt;
+  std::optional<int64_t> q = getScalarIntConstant(dq.getInput());
+  std::optional<double> scale = getScalarFloatConstant(dq.getScale());
+  if (!q || !scale)
+    return std::nullopt;
+  int64_t zeroPoint = 0;
+  if (mlir::Value zp = dq.getZeroPoint()) {
+    std::optional<int64_t> z = getScalarIntConstant(zp);
+    if (!z)
+      return std::nullopt;
+    zeroPoint = *z;
+  }
+  return static_cast<double>(*q - zeroPoint) * *scale;
+}
+
+/// True when two quantization scales are one value or equal one-element float
+/// constants.
+inline bool sameQuantScale(mlir::Value a, mlir::Value b) {
+  if (a == b)
+    return true;
+  std::optional<double> va = getScalarFloatConstant(a);
+  std::optional<double> vb = getScalarFloatConstant(b);
+  return va && vb && *va == *vb;
+}
+
+/// True when two optional zero points are one value or equal one-element
+/// integer constants; an absent zero point is 0.
+inline bool sameQuantZeroPoint(mlir::Value a, mlir::Value b) {
+  if (a == b)
+    return true;
+  std::optional<int64_t> va =
+      a ? getScalarIntConstant(a) : std::optional<int64_t>(0);
+  std::optional<int64_t> vb =
+      b ? getScalarIntConstant(b) : std::optional<int64_t>(0);
+  return va && vb && *va == *vb;
+}
+
+/// True when a quantize or dequantize uses one scale and zero point for the
+/// whole tensor.
+template <typename QdqOp> bool isPerTensorQdq(QdqOp op) {
+  auto scaleType =
+      mlir::dyn_cast<mlir::RankedTensorType>(op.getScale().getType());
+  return scaleType && scaleType.hasStaticShape() &&
+         scaleType.getNumElements() == 1 && op.getBlockSize() == 0 &&
+         !op.getPackedInt4();
+}
+
+/// The value a requantization round trip restores, else `value` itself.
+///
+/// A quantized graph stores every intermediate of an elementwise chain as
+///   %q = hip.quantize_linear(%ctx) ins(%v, %s) zero_point(%z) outs(...)
+///   %value = hip.dequantize_linear(%ctx) ins(%q, %s) zero_point(%z) outs(...)
+/// When both use one per-tensor scale and zero point, %q is read only by the
+/// dequantize and %value only by `consumer`, the pair is looked through: %v
+/// is returned and the dequantize, then the quantize, are appended to `ops`.
+/// A fusion that does so drops the rounding of %v to the quantized grid.
+inline mlir::Value
+lookThroughRequantization(mlir::Value value, mlir::Operation *consumer,
+                          llvm::SmallVectorImpl<mlir::Operation *> &ops) {
+  auto dq = value.getDefiningOp<mlir::hip::DequantizeLinearOp>();
+  if (!dq || !hasSingleValueUse(value, consumer) || !isPerTensorQdq(dq))
+    return value;
+  auto q = dq.getInput().getDefiningOp<mlir::hip::QuantizeLinearOp>();
+  if (!q || !hasSingleValueUse(dq.getInput(), dq) || !isPerTensorQdq(q) ||
+      !sameQuantScale(q.getScale(), dq.getScale()) ||
+      !sameQuantZeroPoint(q.getZeroPoint(), dq.getZeroPoint()) ||
+      q.getInput().getType() != value.getType())
+    return value;
+  ops.push_back(dq);
+  ops.push_back(q);
+  return q.getInput();
+}
+
+/// True when `a` and `b` are one value, or two `hip.dequantize_linear` of one
+/// quantized tensor with the same parameters: a quantized graph dequantizes a
+/// shared tensor once per consumer.
+inline bool sameValueModuloDequantize(mlir::Value a, mlir::Value b) {
+  if (a == b)
+    return true;
+  if (!a || !b || a.getType() != b.getType())
+    return false;
+  auto da = a.getDefiningOp<mlir::hip::DequantizeLinearOp>();
+  auto db = b.getDefiningOp<mlir::hip::DequantizeLinearOp>();
+  return da && db && da.getInput() == db.getInput() &&
+         sameQuantScale(da.getScale(), db.getScale()) &&
+         sameQuantZeroPoint(da.getZeroPoint(), db.getZeroPoint()) &&
+         da.getAxis() == db.getAxis() &&
+         da.getBlockSize() == db.getBlockSize() &&
+         da.getPackedInt4() == db.getPackedInt4();
+}
+
+/// Erase `ops` once nothing reads them, in whatever order that allows, then
+/// the destinations that only fed them. Fusions append the ops of a matched
+/// chain as they are found, which is not always consumers first.
+inline void eraseDeadChain(mlir::PatternRewriter &rewriter,
+                           llvm::ArrayRef<mlir::Operation *> ops) {
+  llvm::SmallVector<mlir::Operation *> inits;
+  for (mlir::Operation *op : ops)
+    if (auto dps =
+            mlir::dyn_cast_or_null<mlir::DestinationStyleOpInterface>(op))
+      for (mlir::Value init : dps.getDpsInits())
+        if (mlir::Operation *def = init.getDefiningOp())
+          inits.push_back(def);
+  llvm::SmallVector<mlir::Operation *> pending;
+  for (mlir::Operation *op : ops)
+    if (op && !llvm::is_contained(pending, op))
+      pending.push_back(op);
+  bool progress = true;
+  while (progress && !pending.empty()) {
+    progress = false;
+    for (auto it = pending.begin(); it != pending.end();) {
+      if ((*it)->use_empty()) {
+        rewriter.eraseOp(*it);
+        it = pending.erase(it);
+        progress = true;
+      } else {
+        ++it;
+      }
+    }
+  }
+  llvm::SmallVector<mlir::Operation *> seen;
+  for (mlir::Operation *def : inits)
+    if (!llvm::is_contained(seen, def)) {
+      seen.push_back(def);
+      if (mlir::isOpTriviallyDead(def))
+        rewriter.eraseOp(def);
+    }
 }
 
 /// a copy of op reading newInput wherever op reads oldInput, writing into
