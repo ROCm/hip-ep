@@ -614,6 +614,102 @@ void testPartialRowWrites() {
   check(count("ggml.set_rows") == 1, "and written once");
 }
 
+/// The emitted module of a split, and how often `what` appears in it.
+struct Emitted {
+  std::string module;
+  size_t count(const char *what) const {
+    size_t n = 0;
+    for (size_t at = module.find(what); at != std::string::npos;
+         at = module.find(what, at + 1))
+      ++n;
+    return n;
+  }
+};
+
+Emitted emit(const SplitDescBuilder &split) {
+  hipep_backend::Graph graph(split.desc());
+  std::unique_ptr<capture::SplitCapture> captured =
+      capture::captureSplit(graph.split, graph.tensors, nullptr);
+  return {hip::ggml::emit::serializeModule(captured->graph, {})};
+}
+
+/// Whether `graph` exports the node of `t`'s name.
+bool isExported(const hipep_backend::Graph &graph, const Tensor *t) {
+  for (size_t i = 0; i < graph.split.nodes.size(); ++i)
+    if (graph.split.nodes[i]->name == t->name)
+      return graph.split.exported[i];
+  return false;
+}
+
+/// A split's last node that its caller reads without marking it an output
+/// (an encoder's embeddings, read as the graph's last node): nothing in the
+/// split reads it, so it is a result all the same, and a view of it makes
+/// the node it views one. Without that, the code would compute nothing.
+void testUnmarkedResults() {
+  Context c;
+  Tensor *x = c.named(c.tensor(kF32, {8, 3}), "ROCm0#x#0");
+  Tensor *sum = c.named(c.add(x, x), "sum");
+  Tensor *last = c.named(c.add(sum, x), "last");
+  Tensor *viewed = c.named(c.add(x, sum), "viewed");
+  Tensor *view = c.named(c.reshape2d(viewed, 4, 6), "view");
+  SplitDescBuilder split(Context::forward({last, view}), {});
+  for (const Tensor *t : {sum, last, viewed, view})
+    split.tensors[static_cast<size_t>(split.indexOf(t))].exported = false;
+  hipep_backend::Graph graph(split.desc());
+  auto exported = [&](const Tensor *t) { return isExported(graph, t); };
+  check(exported(last), "an unread last node is a result");
+  check(exported(viewed), "the node an unread view views is a result");
+  check(!exported(sum), "a node the split reads stays internal");
+  // And the code computes them: the module keeps every ADD, and both results
+  // leave it.
+  Emitted module;
+  bool emitted = true;
+  try {
+    module = emit(split);
+  } catch (const std::exception &e) {
+    std::printf("    %s\n", e.what());
+    emitted = false;
+  }
+  check(emitted, "a split of unmarked results is emitted");
+  check(module.count("ggml.add ") == 3, "its three additions are computed");
+  check(module.count("ggml.io_kind = \"model\"") == 2,
+        "the unread last node and the viewed node are its results");
+
+  // Through a chain of views (a reshape, then a permute) to the node they
+  // view; a write into memory outside the split (a copy into another tensor)
+  // is not made one; a node its caller marks stays marked.
+  Context d;
+  Tensor *y = d.named(d.tensor(kF32, {8, 3}), "ROCm0#y#0");
+  Tensor *outside = d.named(d.tensor(kF32, {8, 3}), "ROCm0#outside#0");
+  Tensor *chained = d.named(d.add(y, y), "chained");
+  Tensor *permuted =
+      d.named(d.permute(d.reshape3d(chained, 4, 2, 3), 1, 0, 2, 3), "permuted");
+  Tensor *copied = d.named(d.cpy(d.add(y, y), outside), "copied");
+  Tensor *marked = d.named(d.add(y, y), "marked");
+  SplitDescBuilder more(Context::forward({permuted, copied, marked}), {});
+  for (const Tensor *t : {chained, permuted, copied})
+    more.tensors[static_cast<size_t>(more.indexOf(t))].exported = false;
+  hipep_backend::Graph moreGraph(more.desc());
+  auto moreExported = [&](const Tensor *t) { return isExported(moreGraph, t); };
+  check(moreExported(chained), "the node a chain of views views is a result");
+  check(!moreExported(permuted) && !moreExported(copied),
+        "neither the view itself nor a copy into another tensor");
+  check(moreExported(marked), "a marked result stays one");
+
+  // An operation that names itself as an operand (ggml_cast's destination)
+  // is still unread.
+  Context e;
+  Tensor *z = e.named(e.tensor(kF32, {8, 3}), "ROCm0#z#0");
+  Tensor *self = e.named(e.add(z, z), "self");
+  self->src[1] = self;
+  SplitDescBuilder selfSplit(Context::forward({self}), {});
+  selfSplit.tensors[static_cast<size_t>(selfSplit.indexOf(self))].exported =
+      false;
+  hipep_backend::Graph selfGraph(selfSplit.desc());
+  check(isExported(selfGraph, self),
+        "an unread node that is its own operand is a result");
+}
+
 void testDescriptionOrder() {
   const AttentionLayer layer(6, 256);
   SplitDescBuilder split = layer.splitDesc();
@@ -861,6 +957,7 @@ int main() {
   testMergedViewFixesHeads();
   testRoutingSymbols();
   testViewsBoundSymbol();
+  testUnmarkedResults();
   testPartialRowWrites();
   testDescriptionOrder();
   testDynamicSignature();
