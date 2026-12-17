@@ -199,3 +199,72 @@ class TestTopK:
         finite_count = cols - 3
         assert not np.isnan(actual[0][0, :finite_count]).any()
         assert np.isnan(actual[0][0, finite_count:]).all()
+
+
+# ORT CPU has no uint16 TopK, so the reference cannot cover it.
+_INT_DTYPES = [np.int8, np.uint8, np.int16, np.int32, np.int64]
+
+
+class TestTopKInteger:
+    """Integer TopK has no device kernel: it runs on the host, comparing each
+    value exactly as int64 (a double key would round above 2**53)."""
+
+    @pytest.mark.parametrize("largest", [1, 0])
+    def test_topk_i64_values_differing_above_2_53(self, model_runner, largest):
+        base = 2**60
+        x = np.array(
+            [[base, base + 1, base - 1, base + 1, 0, -base, base + 2]], dtype=np.int64
+        )
+        model = _make_topk_model(
+            [1, x.shape[1]], 5, axis=1, largest=largest, sorted_=1, dtype=np.int64
+        )
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0)
+
+    @pytest.mark.parametrize("largest", [1, 0])
+    @pytest.mark.parametrize("dtype", _INT_DTYPES)
+    def test_topk_ties_keep_lowest_index(self, model_runner, dtype, largest):
+        x = np.array([[3, 1, 3, 2, 3, 1, 2, 3], [5, 5, 5, 5, 0, 0, 0, 0]], dtype=dtype)
+        model = _make_topk_model(
+            list(x.shape), 5, axis=1, largest=largest, sorted_=1, dtype=dtype
+        )
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0)
+
+    @pytest.mark.parametrize("largest", [1, 0])
+    def test_topk_i32_non_last_axis(self, model_runner, largest):
+        tied = (np.arange(10, dtype=np.int32) // 2) - 2
+        x = np.stack((tied, np.roll(tied, 3), -tied), axis=1)
+        model = _make_topk_model(
+            list(x.shape), 6, axis=0, largest=largest, sorted_=1, dtype=np.int32
+        )
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0)
+
+    @pytest.mark.parametrize("largest", [1, 0])
+    def test_topk_i32_extremes(self, model_runner, largest):
+        info = np.iinfo(np.int32)
+        x = np.array([[info.min, -1, 0, info.max, 1, info.min, info.max]], np.int32)
+        model = _make_topk_model(
+            list(x.shape), 4, axis=1, largest=largest, sorted_=1, dtype=np.int32
+        )
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0)
+
+    @pytest.mark.parametrize("largest", [1, 0])
+    def test_topk_negative_i8(self, model_runner, largest):
+        x = np.array([[-128, -1, 0, 127, -100, 100, -1, 5]], dtype=np.int8)
+        model = _make_topk_model(
+            list(x.shape), 5, axis=1, largest=largest, sorted_=1, dtype=np.int8
+        )
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0)
+
+    @pytest.mark.parametrize("largest", [1, 0])
+    def test_topk_u8_above_127(self, model_runner, largest):
+        x = np.array([[0, 127, 128, 200, 255, 129, 128, 1]], dtype=np.uint8)
+        model = _make_topk_model(
+            list(x.shape), 5, axis=1, largest=largest, sorted_=1, dtype=np.uint8
+        )
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0)

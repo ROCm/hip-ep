@@ -94,6 +94,20 @@ static inline int64_t hipdnn_ep_datatype_size(int64_t data_type) {
   }
 }
 
+static inline bool hipdnn_ep_datatype_is_integer(int64_t data_type) {
+  switch (data_type) {
+  case HIPDNN_EP_DATATYPE_INT8:
+  case HIPDNN_EP_DATATYPE_UINT8:
+  case HIPDNN_EP_DATATYPE_INT16:
+  case HIPDNN_EP_DATATYPE_UINT16:
+  case HIPDNN_EP_DATATYPE_INT32:
+  case HIPDNN_EP_DATATYPE_INT64:
+    return true;
+  default:
+    return false;
+  }
+}
+
 static inline const char *hipdnn_ep_datatype_name(int64_t data_type) {
   switch (data_type) {
   case HIPDNN_EP_DATATYPE_FLOAT:
