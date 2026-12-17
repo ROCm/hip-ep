@@ -46,16 +46,6 @@ func.def public pure inline @hip_decoder_one_bit_codes(%format: index) -> (i1) {
   func.return %match0 : i1
 }
 
-// Low-bit K-quant decoding overlaps an activation preload.
-func.def public pure inline @hip_decoder_preloads_activation(%format: index) -> (i1) {
-  %id0 = index.constant 10 : index
-  %match0 = index.cmp eq, %format, %id0 : index
-  %id1 = index.constant 11 : index
-  %match1 = index.cmp eq, %format, %id1 : index
-  %any1 = scalar.ori %match0, %match1 : i1
-  func.return %any1 : i1
-}
-
 // Two-bit K-quant scales and minima cached across the block's groups.
 func.def public pure inline @hip_decoder_cached_two_bit_scales(%format: index) -> (i1) {
   %id0 = index.constant 10 : index
