@@ -195,6 +195,10 @@ bool RegionDescriber::readProbabilities() {
   }
   if (!softmax)
     return refuse("the region holds no softmax");
+  if (auto type = dyn_cast<ShapedType>(softmax.getInput().getType());
+      softmax.getAxis() != -1 &&
+      (!type || !type.hasRank() || softmax.getAxis() != type.getRank() - 1))
+    return refuse("the softmax is not over the last axis");
   use(softmax);
 
   Value probabilities = softmax->getResult(0);

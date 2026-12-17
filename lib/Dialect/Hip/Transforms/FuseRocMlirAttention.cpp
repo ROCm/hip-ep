@@ -127,6 +127,11 @@ public:
       : softmax(softmax), block(softmax->getBlock()) {}
 
   bool collect() {
+    // An attention normalizes the scores over their last axis (the keys).
+    auto type = dyn_cast<ShapedType>(softmax.getInput().getType());
+    if (softmax.getAxis() != -1 &&
+        (!type || !type.hasRank() || softmax.getAxis() != type.getRank() - 1))
+      return false;
     ops.insert(softmax);
     return collectProbabilities() && collectScores(softmax.getInput());
   }

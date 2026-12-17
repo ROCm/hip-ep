@@ -1226,8 +1226,9 @@ int launch_softmax_strided(void* stream_ptr, const void* input, void* output,
   if (inner == 1) {
     if (outer > INT_MAX || axis_len > INT_MAX)
       return -1;
-    return launch_softmax<T>(stream_ptr, input, output, static_cast<int>(outer),
-                             static_cast<int>(axis_len));
+    return launch_softmax<T, false>(stream_ptr, input, output,
+                                    static_cast<int>(outer),
+                                    static_cast<int>(axis_len));
   }
   if (axis_len > INT_MAX)
     return -1;
