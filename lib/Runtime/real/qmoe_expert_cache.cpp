@@ -25,6 +25,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 namespace {
@@ -74,6 +76,12 @@ size_t physicalMemoryBytes() {
   if (GlobalMemoryStatusEx(&status)) {
     return static_cast<size_t>(status.ullTotalPhys);
   }
+#else
+  const long pages = sysconf(_SC_PHYS_PAGES);
+  const long page = sysconf(_SC_PAGE_SIZE);
+  if (pages > 0 && page > 0) {
+    return static_cast<size_t>(pages) * static_cast<size_t>(page);
+  }
 #endif
   return 0;
 }
@@ -86,6 +94,19 @@ size_t availablePhysicalMemoryBytes() {
   if (GlobalMemoryStatusEx(&status)) {
     return static_cast<size_t>(status.ullAvailPhys);
   }
+#else
+  // MemAvailable counts reclaimable page cache, unlike _SC_AVPHYS_PAGES.
+  size_t kb = 0;
+  if (std::FILE *f = std::fopen("/proc/meminfo", "r")) {
+    char line[128];
+    while (std::fgets(line, sizeof(line), f)) {
+      if (std::sscanf(line, "MemAvailable: %zu kB", &kb) == 1) {
+        break;
+      }
+    }
+    std::fclose(f);
+  }
+  return kb * 1024;
 #endif
   return 0;
 }
