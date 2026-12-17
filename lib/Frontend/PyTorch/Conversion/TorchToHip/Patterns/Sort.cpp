@@ -16,8 +16,9 @@
 // Each Torch sort-family op maps 1:1 to one `hip.top_k`, as the ONNX TopK
 // conversion does: sort is top-k over the whole axis (k = size(dim),
 // largest = descending, sorted), argsort keeps its indices, topk maps its
-// arguments. Only structural preconditions are checked here; `hip.top_k`'s
-// lowering checks runtime support. `stable` maps like stable=False.
+// arguments. Only structural preconditions are checked here; runtime support
+// of the mapped `hip.top_k` (element types, axis length, NaN and tie order) is
+// hip-ep's to report, not this frontend's. `stable` maps like stable=False.
 
 using namespace mlir;
 namespace Torch = mlir::torch::Torch;
@@ -212,12 +213,8 @@ class ArgsortLowering : public OpConversionPattern<Torch::AtenArgsortOp> {
                   ConversionPatternRewriter &rewriter) const override {
     auto indicesType =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
-    auto inputType = dyn_cast<RankedTensorType>(adaptor.getSelf().getType());
     RankedTensorType valuesType =
-        inputType && indicesType
-            ? RankedTensorType::get(indicesType.getShape(),
-                                    inputType.getElementType())
-            : RankedTensorType();
+        argsortValuesType(adaptor.getSelf(), indicesType);
     auto topK =
         createFullSort(op, adaptor.getSelf(), op.getDim(), op.getDescending(),
                        valuesType, indicesType, rewriter);
@@ -250,14 +247,10 @@ class StableSortOperatorLowering
                                          "requires one converted self tensor");
     auto indicesType = getTypeConverter()->convertType<RankedTensorType>(
         op->getResult(isSort ? 1 : 0));
-    auto inputType = dyn_cast<RankedTensorType>(self.front().getType());
-    RankedTensorType valuesType;
-    if (isSort)
-      valuesType =
-          getTypeConverter()->convertType<RankedTensorType>(op->getResult(0));
-    else if (inputType && indicesType)
-      valuesType = RankedTensorType::get(indicesType.getShape(),
-                                         inputType.getElementType());
+    RankedTensorType valuesType =
+        isSort ? getTypeConverter()->convertType<RankedTensorType>(
+                     op->getResult(0))
+               : argsortValuesType(self.front(), indicesType);
     auto topK =
         createFullSort(op, self.front(), op->getOperand(2), op->getOperand(3),
                        valuesType, indicesType, rewriter);
