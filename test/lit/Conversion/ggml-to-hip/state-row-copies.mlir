@@ -9,7 +9,8 @@
 // RUN: hip-mlir-opt %t/gather-static.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=GATHER-STATIC
 // RUN: hip-mlir-opt %t/gather-static-indices.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=GATHER-STATIC-INDICES
 // RUN: hip-mlir-opt %t/gather-dynamic-indices.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=GATHER-DYNAMIC-INDICES
-// RUN: hip-mlir-opt %t/get-rows-columns.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=GET-ROWS-COLUMNS
+// RUN: env HIPEP_FUSE_GATHER_CAST=0 hip-mlir-opt %t/get-rows-columns.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=GET-ROWS-COLUMNS
+// RUN: hip-mlir-opt %t/get-rows-columns.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=GET-ROWS-COLUMNS-FUSED
 
 // A second row write into a state the first wrote: in place, so that the
 // state is not copied whole into a fresh one. The first write keeps its own
@@ -154,13 +155,21 @@ func.func @gather_columns_dynamic_indices(%ctx: !hip.context, %state: tensor<1x1
 
 // The frontend's write of a range of a cache's columns (a sparse-attention
 // indexer's keys beside its other columns, one token): GET_ROWS of the
-// columns it keeps, through a view of them, for one row index.
+// columns it keeps, through a view of them, for one row index. With
+// HIPEP_FUSE_GATHER_CAST=0, the rows gathered whole, the columns sliced and
+// widened; by default, one gather of the window into F32 rows
+// (gather-slice-cast.mlir).
 // GET-ROWS-COLUMNS-LABEL: func.func @main_graph
 // GET-ROWS-COLUMNS: %[[ROWS:.*]] = hip.gather(%{{.*}}) ins(%{{.*}}, %{{.*}} : tensor<1x1x64x32xf16>, tensor<1xi32>)
 // GET-ROWS-COLUMNS-SAME: {axis = 2 : i64} : tensor<1x1x1x32xf16>
 // GET-ROWS-COLUMNS: %[[KEPT:.*]] = tensor.extract_slice %[[ROWS]][0, 0, 0, 0] [1, 1, 1, 16] [1, 1, 1, 1] : tensor<1x1x1x32xf16> to tensor<1x1x1x16xf16>
 // GET-ROWS-COLUMNS: %[[F32:.*]] = hip.cast(%{{.*}}) ins(%[[KEPT]] : tensor<1x1x1x16xf16>) outs(%{{.*}} : tensor<1x1x1x16xf32>)
 // GET-ROWS-COLUMNS: return %[[F32]] : tensor<1x1x1x16xf32>
+// GET-ROWS-COLUMNS-FUSED-LABEL: func.func @main_graph
+// GET-ROWS-COLUMNS-FUSED: %[[ROWS:.*]] = hip.gather(%{{.*}}) ins(%{{.*}}, %{{.*}} : tensor<1x1x64x32xf16>, tensor<1xi32>) outs(%{{.*}} : tensor<1x1x1x16xf32>)
+// GET-ROWS-COLUMNS-FUSED-SAME: {axis = 2 : i64, hip.row_window = array<i64: 0, 16>} : tensor<1x1x1x16xf32>
+// GET-ROWS-COLUMNS-FUSED-NOT: hip.cast
+// GET-ROWS-COLUMNS-FUSED: return %[[ROWS]] : tensor<1x1x1x16xf32>
 
 //--- get-rows-columns.mlir
 #state = #ggml.layout<ne = [32, 64, 1, 1], nb = [2, 64, 4096, 4096], offset = 0>

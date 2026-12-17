@@ -402,10 +402,23 @@ GatherOp::reifyResultShapes(OpBuilder &b,
       !isa<RankedTensorType>(getIndices().getType()))
     return failure();
 
+  // A gather narrowed to a window of its rows' innermost columns
+  // (`hip.row_window` = [col_offset, col_count]) has col_count of them.
+  // Checked before anything is built: a failed reification emits nothing.
+  auto window = (*this)->getAttrOfType<DenseI64ArrayAttr>("hip.row_window");
+  if ((*this)->hasAttr("hip.row_window")) {
+    const int64_t rank = cast<RankedTensorType>(getData().getType()).getRank();
+    const int64_t axis = getAxis() < 0 ? getAxis() + rank : getAxis();
+    if (!window || window.size() != 2 || rank < 2 || axis != rank - 2 ||
+        window[0] < 0 || window[1] <= 0)
+      return failure();
+  }
   FailureOr<SmallVector<OpFoldResult>> dims = mlir::hip::reifyGatherWithAxis(
       b, getLoc(), getData(), getIndices(), getAxis());
   if (failed(dims))
     return failure();
+  if (window)
+    dims->back() = b.getIndexAttr(window[1]);
   reifiedReturnShapes.assign({std::move(*dims)});
   return success();
 }

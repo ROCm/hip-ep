@@ -100,6 +100,11 @@ inline constexpr const char *kScaledMaskedSoftmax = "hip_scaled_masked_softmax";
 inline constexpr const char *kWrapTranspose = "wrap_transpose";
 inline constexpr const char *kWrapGather = "wrap_gather";
 inline constexpr const char *kWrapGatherFromFile = "wrap_gather_from_file";
+inline constexpr const char *kWrapGatherRowsWindow = "wrap_gather_rows_window";
+/// Discardable attribute on hip.gather: [col_offset, col_count] of the
+/// innermost data dimension each gathered row is narrowed to (the result may
+/// widen f16 data to f32). Set by GgmlToHip's FuseGatherSliceCast.
+inline constexpr const char *kGatherRowWindowAttr = "hip.row_window";
 inline constexpr const char *kWrapGatherElements = "wrap_gather_elements";
 inline constexpr const char *kWrapTopK = "wrap_top_k";
 inline constexpr const char *kWrapRandomNormalLike = "wrap_random_normal_like";

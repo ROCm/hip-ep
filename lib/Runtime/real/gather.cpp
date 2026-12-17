@@ -52,6 +52,39 @@ int wrap_gather(RuntimeState *state, void *data, void *indices, void *output,
                     static_cast<int>(indices_element_size_bytes));
 }
 
+int wrap_gather_rows_window(RuntimeState *state, void *data, void *indices,
+                            void *output, int64_t outer_size, int64_t axis_size,
+                            int64_t row_elems, int64_t col_offset,
+                            int64_t col_count, int64_t indices_num_elements,
+                            int64_t data_element_size_bytes,
+                            int64_t output_element_size_bytes,
+                            int64_t indices_element_size_bytes) {
+  OP_PROFILE(
+      "gather_rows_window",
+      [&] {
+        char b[64];
+        snprintf(b, sizeof(b), "n=%lld", (long long)indices_num_elements);
+        return std::string(b);
+      },
+      state);
+  // Element sizes are checked before narrowing; the geometry, empty
+  // operations and the pointers by hip_gather_rows_window.
+  if (!state || data_element_size_bytes != 2 ||
+      output_element_size_bytes != 4 ||
+      (indices_element_size_bytes != 4 && indices_element_size_bytes != 8)) {
+    fprintf(stderr, "error: [REAL] wrap_gather_rows_window: no state or "
+                    "unsupported element sizes\n");
+    return -1;
+  }
+  void *stream = hipdnn_ep_state_get_stream(state);
+  return hip_gather_rows_window(stream, data, indices, output, outer_size,
+                                axis_size, row_elems, col_offset, col_count,
+                                indices_num_elements,
+                                static_cast<int>(data_element_size_bytes),
+                                static_cast<int>(output_element_size_bytes),
+                                static_cast<int>(indices_element_size_bytes));
+}
+
 int wrap_gather_from_file(RuntimeState *state, int64_t constant_index,
                           void *indices, void *output, int64_t axis,
                           int64_t data_num_elements,
