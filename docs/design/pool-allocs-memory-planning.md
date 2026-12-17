@@ -294,6 +294,14 @@ Every session-owned device transient goes through
   immediately.
 - If reserving the arena fails, the session runs without one.
 
+Allocations that live for the whole session and whose size comes from a
+memory budget rather than from the graph are allocated with `hipMalloc` /
+`hipFree` directly. Today these are the QMoE expert slot pools and resident
+expert tables (`real/qmoe_expert_cache.cpp`), sized from free device memory or
+`qmoe_expert_gpu_budget_mb`. They are not transients: they take as much of
+the budget as the expert tables need and stay allocated until
+`hipdnn_ep_state_cleanup`, so they do not go through the transient arena.
+
 The arena is released in `hipdnn_ep_state_cleanup` after every transient and
 before the constants blob.
 
@@ -334,6 +342,20 @@ Small copy-filled integer buffers with an explicit readback also qualify when
 their aliases are bounded and their backend readers support mapped inputs. This
 avoids extra device-pool storage when early placement separates them from
 host-written buffers. Copies and payload accesses stay in their original order.
+
+A host load that may follow an async copy or HIP op on the slot becomes a
+synchronized `hip.readback_scalar`. A slot allocated inside a loop with such
+writers is preceded by `hip.stream_wait`: each iteration reuses the same slot,
+so its host accesses would otherwise race with the previous iteration's
+pending work. Loops include repetitive regions such as an `scf.for` body and
+`cf.br`/`cf.cond_br` cycles. Outlined `hip.loop` and `hip.scan` bodies,
+functions referenced inside a loop, and every function they reference, count
+as loop-local: they run once per iteration without waiting on the stream in
+between. For a slot allocated outside a loop that has such queued work, a host
+store inside the loop is preceded by `hip.stream_wait`, and a host load inside
+it becomes a readback when the slot has an async writer. A `memref.reshape` with a dynamic result that takes its shape from
+such a slot after an async write is also preceded by `hip.stream_wait`, because
+its lowering loads the extents on the host.
 
 All selected allocations in a function share one `hip.get_host_scratch` buffer. Their offsets are aligned to 64 bytes, independently of PoolAllocs' default 256-byte alignment.
 

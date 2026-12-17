@@ -1465,6 +1465,12 @@ def Hip_QMoEOp : Hip_DpsOp_WithInfer<"qmoe", "Output", [AttrSizedOperandSegments
   );
   let hasVerifier = 1;
 
+  let extraClassDeclaration = [{
+    /// True for the fc1 / fc2 weights, scales, and bias operands, whose
+    /// leading dimension indexes the expert.
+    bool isExpertOperand(::mlir::OpOperand &operand);
+  }];
+
   let assemblyFormat = [{
     `(` $handle `)` `ins` `(`
         $input `,` $router_probs `,`
@@ -1909,25 +1915,43 @@ def Hip_BatchNormOp : Hip_DpsOp_AutoReifyInfer<"batch_norm"> {
 }
 
 def Hip_GroupNormOp : Hip_DpsOp_AutoReifyInfer<"group_norm"> {
-  let summary = "com.microsoft GroupNorm (per-group mean/var, optional SiLU)";
+  let summary = "Group normalization with a fused residual and activation";
   let description = [{
-    Group normalization from the `com.microsoft` contrib operator:
+    Group normalization (the `com.microsoft` GroupNorm contrib operator, and
+    InstanceNormalization with `groups` equal to C) with an optional
+    epilogue:
 
-      y = gamma * (x - mean) / sqrt(variance + epsilon) + beta
+      y = act(gamma * (x - mean) / sqrt(variance + epsilon) + beta + residual)
 
     Channels are split into `groups` equal groups. Mean and variance are
     computed over each (N, group) slice. `gamma` and `beta` are per-channel
     and length C. `channels_last` 0 is NCHW (channel axis 1); 1 is NHWC
-    (channel axis rank-1). `activation` 0 is none; 1 applies SiLU after the
-    affine transform.
+    (channel axis rank-1).
+
+    `residual`, when present, has the element type and the runtime shape of
+    `input`; it is read with the output's offsets. Its type has a shape
+    compatible with the input's, and either may hold a static extent where
+    the other's is dynamic. `activation` 0 is none, 1 SiLU, 2 ReLU,
+    3 LeakyReLU with slope `alpha`.
+
+    A residual and a LeakyReLU stand for a separate Add and LeakyRelu, so the
+    value is rounded to the element type where those ops read a stored
+    tensor: the norm before the residual is added, and the sum before the
+    LeakyReLU slope.
+
+    ReLU is `hip.max(y, +0)` with the operands in that order: a NaN or -0 `y`
+    gives +0. `alpha` is an f32 for every element type, where
+    `hip.leaky_relu` multiplies f64 elements by an f64 slope; `leakyReluAlpha`
+    gives the `alpha` of a slope this op applies as `hip.leaky_relu` does.
 
     Example:
     ```mlir
     hip.group_norm(%ctx)
         ins(%input, %scale, %bias :
             memref<1x8x4x4xf32, 1>, memref<8xf32, 1>, memref<8xf32, 1>)
+        residual(%r : memref<1x8x4x4xf32, 1>)
         outs(%output : memref<1x8x4x4xf32, 1>)
-        {activation = 1 : i64, channels_last = 0 : i64,
+        {activation = 2 : i64, channels_last = 0 : i64,
          epsilon = 1.000000e-05 : f32, groups = 4 : i64}
     ```
   }];
@@ -1937,11 +1961,13 @@ def Hip_GroupNormOp : Hip_DpsOp_AutoReifyInfer<"group_norm"> {
     Hip_TensorOrMemRef:$input,
     Hip_TensorOrMemRef:$scale,
     Hip_TensorOrMemRef:$bias,
+    Optional<Hip_TensorOrMemRef>:$residual,
     Hip_TensorOrMemRef:$output,
     I64Attr:$groups,
     DefaultValuedAttr<I64Attr, "0">:$activation,
     DefaultValuedAttr<I64Attr, "1">:$channels_last,
-    DefaultValuedAttr<F32Attr, "1.000000e-05">:$epsilon
+    DefaultValuedAttr<F32Attr, "1.000000e-05">:$epsilon,
+    DefaultValuedAttr<F32Attr, "0.01">:$alpha
   );
 
   let assemblyFormat = [{
@@ -1949,8 +1975,16 @@ def Hip_GroupNormOp : Hip_DpsOp_AutoReifyInfer<"group_norm"> {
         $input `,` $scale `,` $bias `:`
         type($input) `,` type($scale) `,` type($bias)
     `)`
+    (`residual` `(` $residual^ `:` type($residual) `)`)?
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
+  }];
+  let extraClassDeclaration = [{
+    /// The `alpha` with which activation 3 equals a hip.leaky_relu of
+    /// `slope` over `elementType`, or nullopt when there is none: an f64
+    /// slope that is not an f32 value, over f64 elements.
+    static ::std::optional<float> leakyReluAlpha(::mlir::Type elementType,
+                                                 double slope);
   }];
   let hasVerifier = 1;
 }
@@ -5289,6 +5323,108 @@ def Hip_PagedAttentionOp : Hip_DpsOp_AutoReify<"paged_attention",
   let hasVerifier = 1;
 }
 
+// ===== Multi-head Latent Attention ===========================================
+
+def Hip_MlaAttentionOp : Hip_DpsOp_AutoReifyInfer<"mla_attention", "Output",
+    [AttrSizedOperandSegments, OpStateOpInterface]> {
+  let summary = "Causal attention over a latent (MLA) KV cache";
+  let description = [{
+    Multi-head latent attention reading a compressed cache. Each cache row is
+    [c (kv_lora_rank), k_r (qk_rope_dim)]: c is a latent vector and k_r a
+    key part shared by all heads. Per head h the keys and values the row
+    stands for are
+
+      K_h = [c @ k_b_h, k_r]    (qk_nope_dim + qk_rope_dim)
+      V_h = c @ v_b_h           (v_dim)
+
+    and the result is causal softmax(scale * Q_h K_h^T) V_h with the queries
+    at the last S positions of the T cached rows.
+
+    `k_b` and `v_b` are the up-projections in one of two forms, selected by
+    `block_size`:
+      * 0: fp16 [kv_lora_rank, num_heads * dim] (a MatMul weight).
+      * > 0: int4 MatMulNBits [num_heads * dim, kv_lora_rank / block_size,
+        block_size / 2] with fp16 scales [num_heads * dim * blocks] and the
+        implicit zero point 8.
+
+    The runtime picks the evaluation order per call from S: S > 1 expands
+    K/V once and runs head_dim (qk_nope_dim + qk_rope_dim) attention, S == 1
+    multiplies the queries into the latent space, attends over the cache
+    directly (one KV head, head_dim kv_lora_rank + qk_rope_dim) and applies
+    v_b afterwards. Both orders compute the same function. The expanded
+    attention uses one head dim, so v_dim must equal qk_nope_dim +
+    qk_rope_dim.
+
+    `cache` is [B, 1, T, kv_lora_rank + qk_rope_dim] and holds exactly T
+    valid rows unless `kv_seqlen` ([B] int64) is given: then the cache is a
+    buffer whose first Tv = kv_seqlen[b] rows are valid (ONNX Attention's
+    nonpad_kv_seqlen) and T below means Tv. As for hip.gqa_cached, a length
+    outside [S, T] fails the run through the session's device error flag and
+    is read clamped into that range, and dims the verifier cannot compare
+    because one side is dynamic are compared at runtime.
+
+    Query row i attends to cache rows 0 .. T - S + i.
+
+    Example:
+    ```mlir
+    hip.mla_attention(%ctx)
+        ins(%q, %cache, %k_b, %v_b : tensor<1x?x4096xf16>,
+            tensor<1x1x?x320xf16>, tensor<2048x2x64xui8>,
+            tensor<4096x2x64xui8>)
+        k_b_scales(%k_s : tensor<4096xf16>)
+        v_b_scales(%v_s : tensor<8192xf16>)
+        outs(%out : tensor<1x?x4096xf16>)
+        {num_heads = 32 : i64, kv_lora_rank = 256 : i64,
+         qk_nope_dim = 64 : i64, qk_rope_dim = 64 : i64, v_dim = 128 : i64,
+         scale = 0.195 : f32, block_size = 128 : i64}
+    ```
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$query,      // [B, S, num_heads * (nope + rope)]
+    Hip_TensorOrMemRef:$cache,      // [B, 1, T, kv_lora_rank + rope]
+    Hip_TensorOrMemRef:$k_b,
+    Hip_TensorOrMemRef:$v_b,
+    Optional<Hip_TensorOrMemRef>:$k_b_scales,
+    Optional<Hip_TensorOrMemRef>:$v_b_scales,
+    Optional<Hip_TensorOrMemRef>:$kv_seqlen,  // [B] i64
+    Hip_TensorOrMemRef:$output,     // [B, S, num_heads * v_dim]
+    I64Attr:$num_heads,
+    I64Attr:$kv_lora_rank,
+    I64Attr:$qk_nope_dim,
+    I64Attr:$qk_rope_dim,
+    I64Attr:$v_dim,
+    F32Attr:$scale,
+    DefaultValuedAttr<I64Attr, "0">:$block_size
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $query `,` $cache `,` $k_b `,` $v_b `:`
+        type($query) `,` type($cache) `,` type($k_b) `,` type($v_b) `)`
+    (`k_b_scales` `(` $k_b_scales^ `:` type($k_b_scales) `)`)?
+    (`v_b_scales` `(` $v_b_scales^ `:` type($v_b_scales) `)`)?
+    (`kv_seqlen` `(` $kv_seqlen^ `:` type($kv_seqlen) `)`)?
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+
+  // OpStateOpInterface: the per-instance state holds the weights rearranged
+  // for both evaluation orders, built from k_b/v_b on the first call (their
+  // device buffers are only known then), and its GEMM descriptors.
+  let extraClassDeclaration = [{
+    ::mlir::Value generateOpStateInit(::mlir::OpBuilder &builder,
+                                      ::mlir::Location loc,
+                                      ::mlir::Value statePtr, int32_t slot) {
+      return ::mlir::hip::emitOpStateConstruct(
+          builder, loc, statePtr, slot,
+          "hipdnn_ep_op_state_construct_mla_attention", {});
+    }
+  }];
+
+  let hasVerifier = 1;
+}
+
 // ===== Attention over a key/value buffer =====================================
 
 def Hip_GqaCachedOp : Hip_DpsOp_AutoReifyInfer<"gqa_cached", "Output",
@@ -7166,6 +7302,28 @@ def Hip_ReadbackScalarOp : Hip_Op<"readback_scalar",
   let assemblyFormat = [{
     `(` $ctx `,` $scalar `:` type($scalar) `)` attr-dict `->` type($value)
   }];
+}
+
+// hip.stream_wait : block the host until all work queued on the stream has
+// completed. Use it when the host reuses storage that queued work may still
+// access and there is no value to read back.
+//
+//   hip.stream_wait(%ctx)
+//   memref.store %n, %slot[%c0] : memref<1xi64>
+def Hip_StreamWaitOp : Hip_Op<"stream_wait",
+    [MemoryEffects<[MemRead, MemWrite]>]> {
+  let summary = "Wait for all queued work on the stream to complete";
+  let description = [{
+    Synchronizes the GPU stream. Host accesses after this op observe every
+    effect of the work queued before it.
+
+    It has side effects on all memory: it must not be removed, reordered, or
+    hoisted across queued work or host accesses.
+  }];
+
+  let arguments = (ins Hip_ContextType:$ctx);
+
+  let assemblyFormat = "`(` $ctx `)` attr-dict";
 }
 
 def Hip_QuantizeLinearOp : Hip_DpsOp_AutoReifyInfer<"quantize_linear"> {

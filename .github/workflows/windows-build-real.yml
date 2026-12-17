@@ -261,8 +261,9 @@ jobs:
           done
 
           # ---------------------------------------------------------------
-          # OGA artifacts: model_benchmark.exe + onnxruntime-genai.dll, plus
-          # model_mm.exe + benchmark_multimodal.py for the VL model tests.
+          # OGA artifacts: model_benchmark.exe, engine_benchmark.exe and
+          # onnxruntime-genai.dll, plus model_mm.exe + benchmark_multimodal.py
+          # for the VL model tests.
           # ---------------------------------------------------------------
           cp "${{ runner.workspace }}/oga-artifacts/model_benchmark.exe" staging/bin/
           cp "${{ runner.workspace }}/oga-artifacts/onnxruntime-genai.dll" staging/bin/
@@ -270,6 +271,7 @@ jobs:
           cp "${{ runner.workspace }}/oga-artifacts/benchmark_multimodal.py" staging/bin/
           curl -fsSL --retry 3 -o staging/bin/vlm_benchmark.py \
             "https://raw.githubusercontent.com/amd/RyzenAI-SW/$VLM_BENCHMARK_REF/LLM-examples/VLM/vlm_benchmark.py"
+          cp "${{ runner.workspace }}/oga-artifacts/engine_benchmark.exe" staging/bin/
 
           # ---------------------------------------------------------------
           # Python wheels (ORT + OGA cp314) bundled into the artifact under

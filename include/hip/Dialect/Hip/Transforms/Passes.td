@@ -598,6 +598,58 @@ def FoldLayerNormPass
     "mlir::tensor::TensorDialect"
   ];
 }
+
+def FoldNormEpiloguePass
+    : Pass<"hip-fold-norm-epilogue", "mlir::func::FuncOp"> {
+  let summary = "Fold a residual hip.add and an activation into the hip.group_norm that feeds them";
+  let description = [{
+    hip.add(norm, r), in either operand order, over a single-use
+    hip.group_norm or hip.instance_norm becomes one hip.group_norm with
+    residual r. hip.max(norm, +0) (a Relu) and hip.leaky_relu over such a
+    norm become its activation. hip.instance_norm becomes hip.group_norm
+    with groups = C, which needs a static C of at least 1.
+
+    An activation folds only when hip.group_norm gives the result of the
+    op's HIP kernel on every input. hip.max(+0, norm) stays: it returns a
+    NaN or -0 norm, where hip.max(norm, +0) and the fused ReLU give +0. A
+    hip.leaky_relu over f64 elements stays when its slope is not an f32
+    value, which is what hip.group_norm holds.
+
+    The kernel reads r with the output's offsets, so r must have the norm's
+    type and every dynamic axis must trace to the norm's extent; a
+    broadcasting add, or one whose extents are not proven equal, is left
+    alone. The norm must not already carry a residual (for the add) or an
+    activation.
+
+    convert-onnx-to-hip folds a LeakyRelu and a residual of a static type,
+    where the types alone prove the shapes. This pass adds the dynamic case
+    and every Relu. It runs in the shared ONNX->HIP head, after
+    hip-fold-layer-norm, so on the rocMLIR path it runs before the fusion
+    outlines the add into an elementwise kernel.
+
+    The head runs it with relu=false and the tail runs it again with relu.
+    As a HIP kernel hip.max(norm, +0) gives +0 for a NaN norm, which is the
+    norm's ReLU; inside a rocMLIR kernel it returns the NaN. On the rocMLIR
+    path the tail follows the fusion, so only a hip.max that stayed a HIP
+    kernel folds.
+
+    A hip.leaky_relu folds in both runs. The norm multiplies by the f32
+    slope and rounds once, as the hip.leaky_relu kernel does. Inside a
+    rocMLIR kernel the slope is rounded to the element type, which in fp16
+    and bf16 can change the last place of the result, so the fold before
+    the fusion keeps the HIP kernel's result.
+  }];
+  let options = [
+    Option<"relu", "relu", "bool", /*default=*/"true",
+           "Fold hip.max(norm, +0). False before the rocMLIR fusion, which "
+           "may outline the max into a kernel that returns a NaN norm.">
+  ];
+  let dependentDialects = [
+    "mlir::hip::HipDialect",
+    "mlir::tensor::TensorDialect"
+  ];
+}
+
 def ForwardConcatSlotsPass : Pass<"hip-forward-concat-slots", "mlir::func::FuncOp"> {
   let summary = "Write a packed concat slot in place and share it with its readers";
   let description = [{
@@ -1262,6 +1314,12 @@ def ResolveExternConstantsPass
     via morphizen::FileSystem, uploading constants to GPU memory, and
     returning GPU pointers via hipdnn_ep_constant_get(state, index).
 
+    A `disk_resident` global becomes a hip.get_constant carrying
+    `hip.disk_resident`; its uses must be hip.gather / hip.gather_block_quantized
+    data or hip.qmoe expert operands. Each hip.qmoe whose fc1 weights are
+    disk-resident gets `hip.expert_offload_node = array<i64: node, num_nodes>`,
+    numbered in module walk order.
+
     This pass should run after all buffer optimizations (hip-pool-allocs,
     hip-lower-allocs) and before --convert-hip-to-llvm.
   }];
@@ -1297,6 +1355,13 @@ def ExternalizeConstantsPass
     `hip.external_data`, takes no range in the GPU constants layout, and is
     recorded with source kind `DiskFile`.
 
+    With `skip-constant-data`, the same applies to the fc1 / fc2 weights,
+    scales, and bias of a `hip.qmoe` that has no zero points, when each of
+    them is a file-backed carrier used only by that `hip.qmoe` as expert data.
+    A `hip.qmoe` gets all of them disk-resident or none. `qmoe-expert-offload`
+    set to false keeps every `hip.qmoe` expert table in the GPU constants
+    layout.
+
     This pass preserves full-sidecar, streaming, and hybrid skip-data behavior.
     It must run after all constant producers and shape inference, and before
     canonicalization and bufferization.
@@ -1311,7 +1376,11 @@ def ExternalizeConstantsPass
     Option<"skipConstantData", "skip-constant-data", "bool",
            /*default=*/"false",
            "Use existing streaming/hybrid source metadata instead of writing "
-           "all constant bytes to constants.bin">
+           "all constant bytes to constants.bin">,
+    Option<"qmoeExpertOffload", "qmoe-expert-offload", "bool",
+           /*default=*/"true",
+           "With skip-constant-data, serve eligible hip.qmoe expert tables "
+           "from disk through the runtime expert cache">
   ];
   let dependentDialects = [
     "mlir::hip::HipDialect",

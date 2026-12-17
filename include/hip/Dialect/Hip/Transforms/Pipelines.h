@@ -61,6 +61,11 @@ struct OnnxToHipPipelineOptions
       llvm::cl::desc("Skip writing constant data to constants.bin (metadata "
                      "only). Used for ORT EP live-compile path."),
       llvm::cl::init(false)};
+  Option<bool> qmoeExpertOffload{
+      *this, "qmoe-expert-offload",
+      llvm::cl::desc("With skip-constant-data, serve eligible hip.qmoe expert "
+                     "tables from disk through the runtime expert cache"),
+      llvm::cl::init(true)};
 };
 
 /// Pipeline options for the HIP-to-LLVM lowering pipeline.
