@@ -607,6 +607,11 @@ bool CompilerDriver::runMLIRPasses(
       // the convolution it reads (the shared head leaves the step).
       headPm.addNestedPass<mlir::func::FuncOp>(
           mlir::hip::createFoldSliceIntoConvPass());
+      // A conv that is a GEMM (a patch embedding) is one here, before
+      // outlining: the tail's hip-fusion-transform comes after rocMLIR has
+      // taken it as a convolution kernel, which is slower.
+      headPm.addNestedPass<mlir::func::FuncOp>(
+          mlir::hip::createConvToGemmPass());
       // rocMLIR has no transposed-convolution anchor, so split
       // conv_transpose into plain convolutions before anything tries to
       // outline a kernel around it.

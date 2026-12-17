@@ -27,8 +27,13 @@
 namespace hip {
 namespace fusion_transform {
 
+/// `skipQuantized` declines a conv that reads a hip.dequantize_linear or feeds
+/// a hip.quantize_linear: the fusion flows that run QConvFusion rank it above
+/// this pattern, and the rocMLIR flow outlines such a conv as an integer
+/// anchor, which a dequantized GEMM would strand.
 void populatePatchEmbedConvToGemmPattern(mlir::RewritePatternSet &patterns,
-                                         mlir::PatternBenefit benefit);
+                                         mlir::PatternBenefit benefit,
+                                         bool skipQuantized = false);
 
 } // namespace fusion_transform
 } // namespace hip

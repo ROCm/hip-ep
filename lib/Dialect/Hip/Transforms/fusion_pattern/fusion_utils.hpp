@@ -25,6 +25,18 @@
 namespace hip {
 namespace fusion_transform {
 
+/// A conv between a hip.dequantize_linear and a hip.quantize_linear, on either
+/// operand or on the result.
+inline bool isQuantizedConv(mlir::hip::ConvOp conv) {
+  auto fromDequant = [](mlir::Value v) {
+    return v.getDefiningOp<mlir::hip::DequantizeLinearOp>() != nullptr;
+  };
+  return fromDequant(conv.getInput()) || fromDequant(conv.getWeights()) ||
+         llvm::any_of(conv->getUsers(), [](mlir::Operation *user) {
+           return mlir::isa<mlir::hip::QuantizeLinearOp>(user);
+         });
+}
+
 inline void retargetShapeQueries(mlir::PatternRewriter &rewriter,
                                  mlir::Value from, mlir::Value to) {
   rewriter.replaceUsesWithIf(from, to, [](mlir::OpOperand &operand) {
