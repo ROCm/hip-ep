@@ -845,7 +845,7 @@ __global__ void __launch_bounds__(kMaxThreads)
       const T* v = reinterpret_cast<const T*>(&raw[a]);
 #pragma unroll
       for (int e = 0; e < VEC; ++e) {
-        x[a][e] = SoftmaxIO<T>::load(v[e]);
+        x[a][e] = SoftmaxIO<T>::load(v[e], SoftmaxIOParams<T>{});
         m[e] = fmaxf(m[e], x[a][e]);
       }
     }
@@ -870,7 +870,7 @@ __global__ void __launch_bounds__(kMaxThreads)
       T* v = reinterpret_cast<T*>(&r);
 #pragma unroll
       for (int e = 0; e < VEC; ++e)
-        v[e] = SoftmaxIO<T>::store(x[a][e] * s[e]);
+        v[e] = SoftmaxIO<T>::store(x[a][e] * s[e], SoftmaxIOParams<T>{});
       dst[a * inner_vecs] = r;
     }
   }
@@ -1040,7 +1040,8 @@ __global__ void __launch_bounds__(kWideRowThreads)
         float x[kSplitBatch];
 #pragma unroll
         for (int k = 0; k < kSplitBatch; ++k)
-          x[k] = SoftmaxIO<T>::load(reinterpret_cast<const T*>(&raw[k])[e]);
+          x[k] = SoftmaxIO<T>::load(reinterpret_cast<const T *>(&raw[k])[e],
+                                    SoftmaxIOParams<T>{});
         online_softmax_add(x, m[e], s[e]);
       }
     }
@@ -1049,7 +1050,7 @@ __global__ void __launch_bounds__(kWideRowThreads)
       const T* v = reinterpret_cast<const T*>(&raw);
 #pragma unroll
       for (int e = 0; e < VEC; ++e) {
-        const float x[1] = {SoftmaxIO<T>::load(v[e])};
+        const float x[1] = {SoftmaxIO<T>::load(v[e], SoftmaxIOParams<T>{})};
         online_softmax_add(x, m[e], s[e]);
       }
     }
@@ -1098,7 +1099,10 @@ __global__ void __launch_bounds__(kWideRowThreads)
 #pragma unroll
       for (int e = 0; e < VEC; ++e)
         w[e] = SoftmaxIO<T>::store(
-            exp2f((SoftmaxIO<T>::load(v[e]) - gm[e]) * LOG2E) * inv[e]);
+            exp2f((SoftmaxIO<T>::load(v[e], SoftmaxIOParams<T>{}) - gm[e]) *
+                  LOG2E) *
+                inv[e],
+            SoftmaxIOParams<T>{});
       dst[a * inner_vecs] = r;
     }
   }
