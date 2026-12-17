@@ -62,11 +62,11 @@ SmallVector<Value> getDataOperands(Operation *op) {
 }
 
 // The anchor pass reads the integer operands of these dequantizes directly
-// (planDequantizedConv), so they stay outside a module.
+// (planDequantizedConv, planDequantizedMatMul), so they stay outside a module.
 bool feedsPlannedDequantizedConv(Operation *op) {
   return isa<DequantizeLinearOp>(op) &&
          llvm::any_of(op->getUsers(), [](Operation *user) {
-           return isa<ConvOp>(user) && isPlannedQLinear(user);
+           return isa<ConvOp, MatmulOp, GemmOp>(user) && isPlannedQLinear(user);
          });
 }
 
