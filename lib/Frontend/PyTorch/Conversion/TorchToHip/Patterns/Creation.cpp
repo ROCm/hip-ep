@@ -13,6 +13,7 @@
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 #include "torch-mlir/Dialect/Torch/Utils/Utils.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Sequence.h"
 #include "llvm/Support/CheckedArithmetic.h"
 
 #include <algorithm>
@@ -263,8 +264,8 @@ class EyeLowering : public OpConversionPattern<TorchOp> {
       return rewriter.getIntegerAttr(elem, one ? 1 : 0);
     };
     SmallVector<Attribute> data(*count, bit(false));
-    for (int64_t i = 0; i < std::min(type.getDimSize(0), type.getDimSize(1));
-         ++i)
+    for (int64_t i : llvm::seq<int64_t>(
+             0, std::min(type.getDimSize(0), type.getDimSize(1))))
       data[i * type.getDimSize(1) + i] = bit(true);
     rewriter.template replaceOpWithNewOp<hip::ConstantOp>(
         op, type, DenseElementsAttr::get(type, data));
