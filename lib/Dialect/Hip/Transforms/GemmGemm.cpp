@@ -162,8 +162,12 @@ static FailureOr<tensor::ExtractSliceOp> getReturnedCrop(func::FuncOp kernel) {
   for (auto slice : kernel.getBody().front().getOps<tensor::ExtractSliceOp>())
     if (slice != crop)
       return failure();
+  // The crop is rebuilt outside the kernel, so its offsets, sizes and strides
+  // must be constants, not values of the kernel body.
   if (crop &&
-      (!crop.getSourceType().hasStaticShape() || !crop.getResult().hasOneUse()))
+      (!crop.getOffsets().empty() || !crop.getSizes().empty() ||
+       !crop.getStrides().empty() || !crop.getSourceType().hasStaticShape() ||
+       !crop.getResult().hasOneUse()))
     return failure();
   return crop;
 }
@@ -189,6 +193,11 @@ static bool fuseGemmGemmPair(RocMlirOp second, int &counter,
     return false;
   FailureOr<tensor::ExtractSliceOp> crop = getReturnedCrop(secondKernel);
   if (failed(crop))
+    return false;
+  // The merged dispatch writes a fresh uncropped buffer; the cropped output
+  // it replaces must be a plain init, not a buffer someone reads.
+  if (*crop && (second.getOutputs().size() != 1 ||
+                !second.getOutputs()[0].getDefiningOp<tensor::EmptyOp>()))
     return false;
   TypeRange mergedResults = secondKernel.getFunctionType().getResults();
   Type uncropped;
