@@ -14,6 +14,7 @@
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 
 #include "fusion_pattern/patch_embed_conv_to_gemm.hpp"
+#include "fusion_pattern/pointwise_conv_to_gemm.hpp"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -30,6 +31,8 @@ struct ConvToGemmPass : public impl::ConvToGemmPassBase<ConvToGemmPass> {
     RewritePatternSet patterns(&getContext());
     ::hip::fusion_transform::populatePatchEmbedConvToGemmPattern(
         patterns, PatternBenefit(2), /*skipQuantized=*/true);
+    ::hip::fusion_transform::populatePointwiseConvToGemmPattern(
+        patterns, PatternBenefit(1));
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns))))
       signalPassFailure();
   }
