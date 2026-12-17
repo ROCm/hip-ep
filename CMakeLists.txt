@@ -192,11 +192,15 @@ else()
   add_compile_definitions(HIPDNN_EP_ENABLE_NATIVE_ARTIFACTS=0)
 endif()
 
-option(HIP_EP_BATCH_FUSIONS "Build optional batch fusions for Windows gfx11" OFF)
-if(HIP_EP_BATCH_FUSIONS)
-  if(NOT WIN32 OR BUILD_MOCK_RUNTIME OR NOT HIPDNN_EP_LINK_HIP_HOST OR NOT HIP_ARCHITECTURES MATCHES "^gfx11[-a-z0-9]+$")
-    message(FATAL_ERROR "Batch fusions currently require a Windows gfx11 HIP host build")
-  endif()
+# Windows release packages may contain several GPU targets.
+set(_batch_fusions_supported OFF)
+if(WIN32 AND HIPDNN_EP_LINK_HIP_HOST AND NOT BUILD_MOCK_RUNTIME AND
+   ("gfx11-generic" IN_LIST HIP_ARCHITECTURES OR "gfx1151" IN_LIST HIP_ARCHITECTURES))
+  set(_batch_fusions_supported ON)
+endif()
+option(HIP_EP_BATCH_FUSIONS "Build batched decode fusions" ${_batch_fusions_supported})
+if(HIP_EP_BATCH_FUSIONS AND NOT _batch_fusions_supported)
+  message(FATAL_ERROR "Batch fusions require a Windows HIP host build with gfx1151 support")
 endif()
 
 # FlatBuffers schemas (HipSchemas). Added here rather than with the other

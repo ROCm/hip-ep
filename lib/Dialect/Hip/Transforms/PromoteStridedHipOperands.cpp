@@ -288,7 +288,7 @@ static bool canReuseGdnSlice(Value value, Operation *consumer) {
 // This pattern runs before pool allocation, while distinct buffers
 // can still be checked by SSA identity.
 static void fuseGdnQk(func::FuncOp function) {
-  if (llvm::sys::Process::GetEnv("HIPDNN_EP_GDN_QK_NORM").value_or("") != "1")
+  if (llvm::sys::Process::GetEnv("HIPDNN_EP_GDN_QK_NORM").value_or("1") != "1")
     return;
   SmallVector<CausalConvWithStateOp> convs;
   function.walk([&](CausalConvWithStateOp conv) { convs.push_back(conv); });
@@ -529,7 +529,7 @@ void PromoteStridedHipOperandsPass::runOnOperation() {
   llvm::DenseMap<Value, SharedPack> packs;
   const bool reuseGdnPacks =
 #ifdef HIP_EP_BATCH_FUSIONS
-      llvm::sys::Process::GetEnv("HIPDNN_EP_GDN_REUSE_PACK").value_or("") ==
+      llvm::sys::Process::GetEnv("HIPDNN_EP_GDN_REUSE_PACK").value_or("1") ==
       "1";
 #else
       false;

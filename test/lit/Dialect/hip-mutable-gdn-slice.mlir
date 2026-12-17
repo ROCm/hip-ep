@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 //
-// RUN: env HIPDNN_EP_GDN_REUSE_PACK=1 HIPDNN_EP_GDN_QK_NORM=1 hip-mlir-opt --hip-promote-strided-operands %s | FileCheck %s
+// RUN: hip-mlir-opt --hip-promote-strided-operands %s | FileCheck %s
 //
 // A caller-owned view has the expected strides but is mutable. The second
 // multiply must read the updated slice rather than reuse the first copy.

@@ -6,6 +6,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include <cstdint>
+#include <cstring>
 
 namespace {
 
@@ -56,10 +57,28 @@ hipError_t launch_qk_norm(unsigned batch, const __half *conv,
   return hipGetLastError();
 }
 
+static bool supportsQkNorm() {
+  int device = -1;
+  if (hipGetDevice(&device) != hipSuccess)
+    return 0;
+  // Cache per calling thread and active device, not process-wide device zero.
+  static thread_local int previous = -1;
+  static thread_local bool supported = false;
+  if (previous != device) {
+    hipDeviceProp_t props{};
+    if (hipGetDeviceProperties(&props, device) != hipSuccess)
+      return 0;
+    supported = std::strncmp(props.gcnArchName, "gfx1151", 7) == 0 &&
+                (props.gcnArchName[7] == '\0' || props.gcnArchName[7] == ':');
+    previous = device;
+  }
+  return supported;
+}
+
 int try_qk_norm(void *stream, const __half *conv, const __half *epsilon,
                 float *q, float *k, int64_t batch, int64_t length) {
   if (batch < 1 || batch > INT32_MAX / kChannels || length != 1 ||
-      !conv || !epsilon || !q || !k)
+      !conv || !epsilon || !q || !k || !supportsQkNorm())
     return 0;
   const auto overlaps = [](const void *lhs, size_t lhsSize, const void *rhs,
                            size_t rhsSize) {
