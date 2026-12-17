@@ -50,13 +50,8 @@ jobs:
       ONNXRUNTIME_PR_PATCHES: ""
       OGA_VERSION: "0.20.0"
       OGA_PR_PATCHES: "3031 3032 3033"
-<<<<<<< HEAD
       AMDGPU_EP_REF: "81e33904c7d652a54b07009d2d0eeeab741ebe2b"
       AMDGPU_PR_PATCHES: "187 188"
-=======
-      AMDGPU_EP_REF: "f3dccce2a142567da050da1032617fb39db4086a"
-      AMDGPU_PR_PATCHES: "192 182"
->>>>>>> 654480ec4 (Build the integrated Strix Halo token-selection test package)
 
     steps:
       - name: Checkout
@@ -90,11 +85,7 @@ jobs:
             AMD_KEY="windows-amdgpu-${EP_REF:0:7}-amdpr${AMDPR_KEY}-deps${DEPS_HASH}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}"
           fi
           if [ -z "$OGA_KEY" ]; then
-<<<<<<< HEAD
             OGA_KEY="windows-oga-${{ env.OGA_VERSION }}-engbench-pr${{ env.OGA_PR_PATCHES }}-strix-${{ hashFiles('.github/patches/strix-halo-oga-selection.patch') }}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}"
-=======
-            OGA_KEY="windows-oga-${{ env.OGA_VERSION }}-pr${{ env.OGA_PR_PATCHES }}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}-strix-${{ hashFiles('.github/patches/strix-halo-oga-selection.patch') }}"
->>>>>>> 654480ec4 (Build the integrated Strix Halo token-selection test package)
           fi
           echo "ort=$ORT_KEY" >> "$GITHUB_OUTPUT"
           echo "amdgpu=$AMD_KEY" >> "$GITHUB_OUTPUT"
