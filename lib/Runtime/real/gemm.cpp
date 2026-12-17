@@ -428,28 +428,31 @@ static int writeBroadcastC(RuntimeState *state, const void *C, void *output,
 // =============================================================================
 
 // Fill `heurs` with up to `maxCandidates` supported algorithm candidates for
-// this problem, fast-first. Primary source is full solution enumeration via
-// the ext API (getAllAlgos), ordered by estimated time: it exposes the fast
-// (~4 ms) solution hipblaslt-bench uses, whereas
-// hipblasLtMatmulAlgoGetHeuristic alone returns only a curated subset and can
-// put a ~104 ms algo at [0] for the small-N vision/proj shapes (e.g. M=7296
-// N=1152 K=4304). We copy the first supported candidates (filling workspaceSize
-// via matmulIsAlgoSupported) and the benchmark below picks the measured
-// fastest.
+// this problem; the benchmark below picks the measured fastest, so the order
+// does not matter but the set does.
 //
-// Falls back to hipblasLtMatmulAlgoGetHeuristic with an escalating
-// (workspace_limit, request_count) ladder when enumeration is unavailable or
-// empty -- outlier shapes such as the gpt-oss-120b MoE router (M=128 N=128
-// K=2880) and lm_head (M=128 N=201088 K=2880) get HIPBLAS_STATUS_INVALID_VALUE
-// from the default (256MB, 1) on gfx1151's Tensile library because no tiled
-// algorithm satisfies the leading-dimension / small-N constraints:
-//   1. (2GB,   16)   broad candidate sweep, large workspace
-//   2. (256MB, 16)   original workspace, broad sweep
-//   3. (0,     16)   force non-workspace algo (often unblocks narrow N / huge
-//   ld)
-//   4. (256MB, 1)    original behaviour
-//   5. (0,     1)    non-workspace, single candidate
-// Returns the candidate count (0 if none found).
+// Primary source is hipblasLtMatmulAlgoGetHeuristic. Its candidate set is
+// deterministic, and for the M=7296 vision shapes (N=1152..4304) and the
+// M=1824 merger shapes it contains the fastest solution of a full sweep over
+// all supported algos (MT128x80x64 / MT128x96x64, 0.5-1.9 ms). Its [0] entry
+// can be slow, which the benchmark absorbs. The heuristic is tried with an
+// escalating (workspace_limit, request_count) ladder -- outlier shapes such as
+// the gpt-oss-120b MoE router (M=128 N=128 K=2880) and lm_head (M=128
+// N=201088 K=2880) get HIPBLAS_STATUS_INVALID_VALUE from (256MB, 1) on
+// gfx1151's Tensile library because no tiled algorithm satisfies the
+// leading-dimension / small-N constraints:
+//   1. (256MB, maxCandidates)
+//   2. (2GB,   maxCandidates)   large workspace
+//   3. (0,     maxCandidates)   non-workspace algos (often unblocks narrow N /
+//                               huge ld)
+//   4. (256MB, 1), 5. (0, 1)    single candidate
+//
+// Remaining slots are filled from the full solution enumeration (getAllAlgos)
+// in solution-index order. getAllAlgos returns its list in a rotation that
+// differs between processes, so taking its first supported entries as is made
+// the candidate set -- and the pick -- vary run to run: one process
+// benchmarked only MT16x64..MT64x32 tiles and ran the vision GEMMs 2.7x
+// slower than another. Returns the candidate count (0 if none found).
 static int enumerateGemmAlgos(
     hipblasLtHandle_t handle, hipblasLtMatmulDesc_t matmul_desc,
     hipblasLtMatrixLayout_t matA_layout, hipblasLtMatrixLayout_t matB_layout,
@@ -473,7 +476,13 @@ static int enumerateGemmAlgos(
     return st == HIPBLAS_STATUS_SUCCESS && returned > 0;
   };
 
-  {
+  if (!(try_heuristic(256ULL << 20, maxCandidates) ||
+        try_heuristic(2ULL << 30, maxCandidates) ||
+        try_heuristic(0, maxCandidates) || try_heuristic(256ULL << 20, 1) ||
+        try_heuristic(0, 1)))
+    returned = 0;
+
+  if (returned < maxCandidates) {
     std::vector<hipblasLtMatmulHeuristicResult_t> all_algos;
     hipblasOperation_t ga_opA = transB ? HIPBLAS_OP_T : HIPBLAS_OP_N;
     hipblasOperation_t ga_opB = transA ? HIPBLAS_OP_T : HIPBLAS_OP_N;
@@ -482,32 +491,35 @@ static int enumerateGemmAlgos(
             handle, hipblaslt_ext::GemmType::HIPBLASLT_GEMM, ga_opA, ga_opB,
             dataType, dataType, dataType, dataType, computeType,
             all_algos) == HIPBLAS_STATUS_SUCCESS) {
-      for (auto &r : all_algos) {
+      std::vector<std::pair<int, size_t>> order;
+      order.reserve(all_algos.size());
+      for (size_t i = 0; i < all_algos.size(); ++i)
+        order.emplace_back(hipblaslt_ext::getIndexFromAlgo(all_algos[i].algo),
+                           i);
+      std::sort(order.begin(), order.end());
+      const int from_heuristic = returned;
+      for (const auto &[solution, i] : order) {
         if (returned >= maxCandidates)
           break;
+        bool taken = false;
+        for (int h = 0; h < from_heuristic && !taken; ++h)
+          taken = hipblaslt_ext::getIndexFromAlgo(heurs[h].algo) == solution;
+        if (taken)
+          continue;
         size_t need = 0;
         if (hipblaslt_ext::matmulIsAlgoSupported(
                 handle, matmul_desc, &alpha, matA_layout, matB_layout,
-                &zero_chk, matC_layout, matC_layout, r.algo,
+                &zero_chk, matC_layout, matC_layout, all_algos[i].algo,
                 need) != HIPBLAS_STATUS_SUCCESS)
           continue;
-        heurs[returned] = r;
+        heurs[returned] = all_algos[i];
         heurs[returned].workspaceSize = need;
         returned++;
       }
     }
   }
 
-  bool ok = returned > 0;
-  // Fallback to the heuristic API if enumeration is unavailable/empty.
-  if (!ok) {
-    ok = try_heuristic(2ULL << 30, maxCandidates) ||
-         try_heuristic(256ULL << 20, maxCandidates) ||
-         try_heuristic(0, maxCandidates) || try_heuristic(256ULL << 20, 1) ||
-         try_heuristic(0, 1);
-  }
-
-  return ok ? returned : 0;
+  return returned;
 }
 
 // Benchmark `returned` candidates in `heurs` and return the index of the

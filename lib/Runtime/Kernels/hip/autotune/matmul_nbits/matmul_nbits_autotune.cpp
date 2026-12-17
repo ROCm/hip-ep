@@ -507,6 +507,38 @@ Result resolve(const Request& request, WmmaValidator wmma_valid,
 
   const auto git = classified ? t.groups.find(groupKey(phase, bits, gs, zp, stride))
                               : t.groups.end();
+
+  // On the dp4a decode GEMV the best config follows N and K; the block size
+  // only changes how often a scale is read. A shape measured at block 32 but
+  // not at this block size takes the block-32 config before any nearest point:
+  // gfx1151, M=1 N=2048 K=4096 at block 128, the nearest point (cfg 0) runs
+  // 38 us and the block-32 config (cfg 9) 23.8 us.
+  if (classified && phase == fbs::MatmulNbitsPhase::DecodeDp4a &&
+      gs != fbs::MatmulNbitsGroupSize::G32 &&
+      gs != fbs::MatmulNbitsGroupSize::Any) {
+    const uint32_t m = static_cast<uint32_t>(request.m < 1 ? 1 : request.m);
+    auto exactIn = [&](decltype(git) it) -> const Point* {
+      if (it == t.groups.end()) return nullptr;
+      for (const Point& p : it->second)
+        if (p.m == m && p.n == static_cast<uint32_t>(request.n) &&
+            p.k == static_cast<uint32_t>(request.k))
+          return &p;
+      return nullptr;
+    };
+    const Point* p32 = exactIn(git) ? nullptr
+                                    : exactIn(t.groups.find(groupKey(
+                                          phase, bits, fbs::MatmulNbitsGroupSize::G32, zp, stride)));
+    if (p32 && accept(t.pool[p32->config], wmma_valid, gemv_valid, ctx, result)) {
+      result.source = Source::Exact;
+      result.distance = 0.0f;
+      if (logOn())
+        fprintf(stderr, "[matmul-lut] block-32 exact phase=%d M=%d N=%d K=%d gs=%d -> cfg=%u\n",
+                static_cast<int>(phase), request.m, request.n, request.k,
+                request.group_size, p32->config);
+      return result;
+    }
+  }
+
   if (git != t.groups.end()) {
     const std::vector<Point>& pts = git->second;
 

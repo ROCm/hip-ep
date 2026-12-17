@@ -320,6 +320,9 @@ int hipdnn_ep_tensor_prepare_input(RuntimeState *state, span_t *inputs,
 
   // Extract tensor from span
   tensor_t *tensor = &inputs->data[index];
+  // Input 0 starts a Compute: forget the previous one's prefetched scalars.
+  if (index == 0)
+    state->scalar_input_count = 0;
 
   // DUMP: Raw memory of tensor_t struct
   RUNTIME_DEBUG_LOG(
@@ -500,6 +503,11 @@ int hipdnn_ep_tensor_prepare_input(RuntimeState *state, span_t *inputs,
     op_profile_reset(static_cast<OpProfileState *>(state->op_profile));
     g_perf.inference_num++; // marks "window opened"; flush above guards on this
   }
+
+  // A 4-byte input (past_sequence_length) is read on the host mid-graph; copy
+  // it now, while the stream is empty, so that read does not drain the GPU.
+  if (alias_caller_buffer && size_bytes == sizeof(int32_t))
+    hipdnn_ep_prefetch_scalar_input(state, gpu_ptr);
 
   // H2D transfer (skipped on the alias fast path — caller's buffer is
   // already GPU-accessible, no copy needed).

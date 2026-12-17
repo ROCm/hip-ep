@@ -130,6 +130,15 @@ extern "C" hipError_t hipHostGetDevicePointer(void **devPtr, void *hstPtr,
   return hipSuccess;
 }
 
+// Every mock allocation is plain host memory addressable from both sides.
+extern "C" hipError_t hipPointerGetAttributes(hipPointerAttribute_t *attributes,
+                                              const void *ptr) {
+  attributes->devicePointer = const_cast<void *>(ptr);
+  attributes->hostPointer = const_cast<void *>(ptr);
+  attributes->device = 0;
+  return hipSuccess;
+}
+
 extern "C" const char *hipGetErrorString(hipError_t error) {
   (void)error;
   return "mock_error";
