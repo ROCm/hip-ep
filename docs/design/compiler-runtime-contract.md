@@ -256,6 +256,17 @@ The generated LLVM IR plus `RuntimeState` therefore carry pool behavior. See
 [pool-allocs-memory-planning.md](pool-allocs-memory-planning.md) for the
 attribute, lowering, and grow-on-demand runtime contract.
 
+### Row-window gathers
+
+A `hip.gather` carrying `hip.row_window = [col_offset, col_count]` (set by
+GgmlToHip's `FuseGatherSliceCast`, unless `HIPEP_FUSE_GATHER_CAST=0`) gathers
+rows of the innermost axis but one, keeps columns `[col_offset, col_offset +
+col_count)` of each and widens F16 to F32. It lowers to
+`wrap_gather_rows_window(state, data, indices, output, outer_size, axis_size,
+row_elems, col_offset, col_count, indices_num_elements, data_element_size_bytes,
+output_element_size_bytes, indices_element_size_bytes)`; an out-of-range index
+yields a zero row, as `wrap_gather`.
+
 ### Disk-resident constants
 
 A constant with `disk_resident` set is consumed only by gathers along axis 0,

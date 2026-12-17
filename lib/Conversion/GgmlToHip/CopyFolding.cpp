@@ -20,6 +20,8 @@
 
 #include "GgmlToHipUtils.h"
 
+#include <cstdlib>
+
 namespace mlir {
 namespace hip {
 namespace {
@@ -169,12 +171,111 @@ struct GatherRowsBeforeSlice final : OpRewritePattern<GatherOp> {
   }
 };
 
+/// F16 rows gathered whole, narrowed to a range of their innermost columns
+/// and widened to f32 (GGML's GET_ROWS of a column view of an f16 cache, after
+/// GatherRowsBeforeSlice) as one hip.gather carrying `hip.row_window` =
+/// [col_offset, col_count]: one launch that reads only the window, instead of
+/// a gather of whole rows, a strided copy of the window and a cast. The values
+/// are the same: f16 -> f32 is exact. On unless HIPEP_FUSE_GATHER_CAST=0.
+struct FuseGatherSliceCast final : OpRewritePattern<CastOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(CastOp widen,
+                                PatternRewriter &rewriter) const override {
+    if (!widen.hasPureTensorSemantics() || widen.getResultTensors().size() != 1)
+      return rewriter.notifyMatchFailure(widen, "not a tensor cast");
+    auto inType = dyn_cast<RankedTensorType>(widen.getInput().getType());
+    auto outType =
+        dyn_cast<RankedTensorType>(widen.getResultTensors().front().getType());
+    if (!inType || !outType || !inType.getElementType().isF16() ||
+        !outType.getElementType().isF32())
+      return rewriter.notifyMatchFailure(widen, "not an f16 -> f32 cast");
+    auto slice = widen.getInput().getDefiningOp<tensor::ExtractSliceOp>();
+    if (!slice || !slice.getResult().hasOneUse() || !slice.hasUnitStride())
+      return rewriter.notifyMatchFailure(widen, "not a cast of a slice");
+    auto gather = slice.getSource().getDefiningOp<GatherOp>();
+    if (!gather || !gather.hasPureTensorSemantics() ||
+        gather.getResultTensors().size() != 1 ||
+        !gather.getResultTensors().front().hasOneUse() ||
+        gather->hasAttr("hip.row_window") || gather.getCtx() != widen.getCtx())
+      return rewriter.notifyMatchFailure(widen, "not a slice of a gather");
+    if (throughReshapes(gather.getData()).getDefiningOp<GetConstantOp>())
+      return rewriter.notifyMatchFailure(widen, "constant rows");
+    auto dataType = dyn_cast<RankedTensorType>(gather.getData().getType());
+    auto indicesType =
+        dyn_cast<RankedTensorType>(gather.getIndices().getType());
+    auto wholeType = dyn_cast<RankedTensorType>(slice.getSourceType());
+    if (!dataType || !indicesType || !wholeType || indicesType.getRank() != 1 ||
+        !dataType.getElementType().isF16() ||
+        !(indicesType.getElementType().isInteger(32) ||
+          indicesType.getElementType().isInteger(64)))
+      return rewriter.notifyMatchFailure(widen, "not f16 rows by one vector");
+    const int64_t rank = dataType.getRank();
+    const int64_t axis =
+        gather.getAxis() < 0 ? gather.getAxis() + rank : gather.getAxis();
+    if (rank < 2 || axis != rank - 2 || wholeType.getRank() != rank ||
+        slice.getType().getRank() != rank)
+      return rewriter.notifyMatchFailure(widen, "not rows of the inner axis");
+    const int64_t width = dataType.getDimSize(rank - 1);
+    if (ShapedType::isDynamic(width))
+      return rewriter.notifyMatchFailure(widen, "dynamic row width");
+    // Every dimension but the innermost kept whole from offset 0.
+    SmallVector<OpFoldResult> offsets = slice.getMixedOffsets();
+    SmallVector<OpFoldResult> sizes = slice.getMixedSizes();
+    for (int64_t d : llvm::seq<int64_t>(0, rank - 1)) {
+      if (getConstantIntValue(offsets[d]) != std::optional<int64_t>(0))
+        return rewriter.notifyMatchFailure(widen, "an outer offset");
+      if (std::optional<int64_t> size = getConstantIntValue(sizes[d])) {
+        if (wholeType.isDynamicDim(d) || *size != wholeType.getDimSize(d))
+          return rewriter.notifyMatchFailure(widen, "an outer dim narrowed");
+        continue;
+      }
+      // A dynamic extent: the gathered rows, as GatherRowsBeforeSlice spells
+      // them (the indices' extent).
+      tensor::DimOp dim;
+      if (auto extent = llvm::dyn_cast_if_present<Value>(sizes[d]))
+        dim = extent.getDefiningOp<tensor::DimOp>();
+      const bool rows =
+          d == axis && dim && dim.getSource() == gather.getIndices() &&
+          getConstantIntValue(dim.getIndex()) == std::optional<int64_t>(0);
+      if (!rows)
+        return rewriter.notifyMatchFailure(widen, "an outer extent unproven");
+    }
+    std::optional<int64_t> colOffset = getConstantIntValue(offsets[rank - 1]);
+    std::optional<int64_t> colCount = getConstantIntValue(sizes[rank - 1]);
+    if (!colOffset || !colCount || *colOffset < 0 || *colCount <= 0 ||
+        *colOffset > width || *colCount > width - *colOffset)
+      return rewriter.notifyMatchFailure(widen, "not a static column window");
+    // Only where the fused kernel reads 4 halves and writes 4 floats a thread
+    // (hip_gather_rows_window's wide path, taken for 8-byte-aligned data and a
+    // 16-byte-aligned output). A window or row of other widths keeps the
+    // three launches.
+    if (*colOffset % 4 != 0 || *colCount % 4 != 0 || width % 4 != 0)
+      return rewriter.notifyMatchFailure(widen, "a window not 4-aligned");
+
+    auto fused =
+        GatherOp::create(rewriter, gather.getLoc(), TypeRange{outType},
+                         gather.getCtx(), gather.getData(), gather.getIndices(),
+                         widen.getOutput(), gather.getAxisAttr());
+    fused->setAttr("hip.row_window",
+                   rewriter.getDenseI64ArrayAttr({*colOffset, *colCount}));
+    rewriter.replaceOp(widen, fused.getResultTensors());
+    return success();
+  }
+};
+
 } // namespace
 
 void populateHipCopyFoldingPatterns(RewritePatternSet &patterns) {
   patterns
       .add<FoldDenseIdentityTranspose, WriteRowsInPlace, GatherRowsBeforeSlice>(
           patterns.getContext());
+  // On by default (the values do not change); HIPEP_FUSE_GATHER_CAST=0 keeps
+  // the three
+  // ops.
+  const char *fuse = std::getenv("HIPEP_FUSE_GATHER_CAST");
+  if (!fuse || fuse[0] != '0')
+    patterns.add<FuseGatherSliceCast>(patterns.getContext());
 }
 
 } // namespace hip

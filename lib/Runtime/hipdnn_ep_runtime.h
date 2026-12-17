@@ -1351,6 +1351,17 @@ int wrap_gather(RuntimeState *state, void *data, void *indices, void *output,
                 int64_t axis_size, int64_t inner_size,
                 int64_t element_size_bytes, int64_t indices_element_size_bytes);
 
+// hip.gather carrying `hip.row_window`: rows of a [outer, axis_size,
+// row_elems] f16 table narrowed to columns [col_offset, col_offset +
+// col_count) and widened to f32 in one launch (gather + slice + cast fused).
+int wrap_gather_rows_window(RuntimeState *state, void *data, void *indices,
+                            void *output, int64_t outer_size, int64_t axis_size,
+                            int64_t row_elems, int64_t col_offset,
+                            int64_t col_count, int64_t indices_num_elements,
+                            int64_t data_element_size_bytes,
+                            int64_t output_element_size_bytes,
+                            int64_t indices_element_size_bytes);
+
 // Axis-0 gather whose data is disk-resident constant `constant_index`: rows
 // are read from its source file on the host and copied into `output`.
 // Synchronizes `state->stream`.
