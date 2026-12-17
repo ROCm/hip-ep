@@ -58,6 +58,8 @@ add_library(HipToLLVM STATIC
   GatedDeltaNetLowering.cpp
   DynamicSparseAttentionLowering.cpp
   SparseAttentionIndexerLowering.cpp
+  PackedSparseAttentionIndexerLowering.cpp
+  SparsePagedAttentionLowering.cpp
   UnaryElementwiseLowering.cpp
   CumSumLowering.cpp
   PadLowering.cpp

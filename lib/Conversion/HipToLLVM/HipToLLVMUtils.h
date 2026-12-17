@@ -195,6 +195,7 @@ inline constexpr const char *kWrapKQuantMulMatIdSwigluQ8_1 =
     "wrap_kquant_mul_mat_id_swiglu_q8_1";
 inline constexpr const char *kWrapKQuantMulMatIdWeightedSumQ8_1 =
     "wrap_kquant_mul_mat_id_weighted_sum_q8_1";
+inline constexpr const char *kWrapKQuantGetRows = "wrap_kquant_get_rows";
 inline constexpr const char *kWrapGatedDeltaNetGgml =
     "wrap_gated_delta_net_ggml";
 inline constexpr const char *kWrapGatedDeltaNetGgmlCache =
@@ -205,6 +206,10 @@ inline constexpr const char *kWrapDynamicSparseAttention =
     "wrap_dynamic_sparse_attention";
 inline constexpr const char *kWrapSparseAttentionIndexer =
     "wrap_sparse_attention_indexer";
+inline constexpr const char *kWrapPackedSparseAttentionIndexer =
+    "wrap_packed_sparse_attention_indexer";
+inline constexpr const char *kWrapSparsePagedAttention =
+    "wrap_sparse_paged_attention";
 inline constexpr const char *kHipGetConstant = "hipdnn_ep_constant_get";
 inline constexpr const char *kWrapCausalConvWithState =
     "wrap_causal_conv_with_state";
@@ -709,6 +714,10 @@ void populateKQuantLoweringPatterns(const LLVMTypeConverter &converter,
 void populateDynamicSparseAttentionLoweringPatterns(
     const LLVMTypeConverter &converter, RewritePatternSet &patterns);
 void populateSparseAttentionIndexerLoweringPatterns(
+    const LLVMTypeConverter &converter, RewritePatternSet &patterns);
+void populatePackedSparseAttentionIndexerLoweringPatterns(
+    const LLVMTypeConverter &converter, RewritePatternSet &patterns);
+void populateSparsePagedAttentionLoweringPatterns(
     const LLVMTypeConverter &converter, RewritePatternSet &patterns);
 void populateEqualLoweringPatterns(const LLVMTypeConverter &converter,
                                    RewritePatternSet &patterns);

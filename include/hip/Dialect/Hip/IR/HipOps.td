@@ -5597,6 +5597,96 @@ def Hip_MlaAttentionOp : Hip_DpsOp_AutoReifyInfer<"mla_attention", "Output",
   let hasVerifier = 1;
 }
 
+// ===== Sparse Paged Attention (com.microsoft) ===============================
+
+def Hip_SparsePagedAttentionOp : Hip_DpsOp_AutoReify<"sparse_paged_attention"> {
+  let summary = "SparsePagedAttention, selected_only over the main cache "
+                "(com.microsoft)";
+  let description = [{
+    com.microsoft SparsePagedAttention restricted to attention_mode =
+    selected_only over the main paged KV cache. As in hip.paged_attention,
+    the tokens of all requests share one axis: request b owns rows
+    cumulative_sequence_length[b] .. cumulative_sequence_length[b + 1] - 1 and
+    has past_seqlens[b] tokens in the cache. Each row attends to its own list
+    of request-local positions instead of to every preceding position.
+
+    Shapes, with head_size D in {128, 256}, N query heads, kvN KV heads,
+    N / kvN at most 16, and all tensors f16:
+      query         [T, N * D]
+      key, value    [T, kvN * D]
+      key_cache,
+      value_cache   [num_blocks, block_size, kvN, D]
+      cumulative_sequence_length  i32 [B + 1]
+      past_seqlens                i32 [B]
+      block_table                 i32 [B, max_blocks_per_sequence], -1 = unmapped
+      selected_indices            i32 [T, max_selected]
+      selected_counts             i32 [T]
+      output        [T, N * D]
+
+    The new keys and values are written to cache positions past_seqlens[b] + i
+    through block_table, and `key_cache_out` / `value_cache_out` are the
+    updated caches, with the buffer rules of hip.paged_attention: they should
+    be the input buffers, updated in place. A distinct output first receives a
+    copy of the whole input cache on every call, up to 4 GiB per cache. At
+    least one request (B >= 1) is required. Row i of
+    request b, at position p = past_seqlens[b] + i, attends to the first
+    min(selected_counts, max_selected) entries of its selected_indices that
+    lie in [0, p] and in a mapped block, with an fp32 softmax of
+    scale * q . k. A row without such entries outputs zeros. A request with a
+    negative past length, or whose tokens do not fit the block table, writes
+    nothing and outputs zeros. All metadata is read on the device.
+    `attention_metadata` is an optional host-side hint that does not change
+    the result. `scale` = 0 means 1 / sqrt(head_size).
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+
+    Hip_TensorOrMemRef:$query,
+    Hip_TensorOrMemRef:$key,
+    Hip_TensorOrMemRef:$value,
+    Hip_TensorOrMemRef:$key_cache,
+    Hip_TensorOrMemRef:$value_cache,
+    Hip_TensorOrMemRef:$cumulative_sequence_length,
+    Hip_TensorOrMemRef:$past_seqlens,
+    Hip_TensorOrMemRef:$block_table,
+    Hip_TensorOrMemRef:$selected_indices,
+    Hip_TensorOrMemRef:$selected_counts,
+    Optional<Hip_TensorOrMemRef>:$attention_metadata,
+
+    Hip_TensorOrMemRef:$output,
+    Hip_TensorOrMemRef:$key_cache_out,
+    Hip_TensorOrMemRef:$value_cache_out,
+
+    I64Attr:$num_heads,
+    I64Attr:$kv_num_heads,
+    DefaultValuedAttr<F32Attr, "0.0">:$scale
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(`
+        $query `,` $key `,` $value `,` $key_cache `,` $value_cache `,`
+        $cumulative_sequence_length `,` $past_seqlens `,` $block_table `,`
+        $selected_indices `,` $selected_counts
+        `:`
+        type($query) `,` type($key) `,` type($value) `,` type($key_cache) `,`
+        type($value_cache) `,` type($cumulative_sequence_length) `,`
+        type($past_seqlens) `,` type($block_table) `,`
+        type($selected_indices) `,` type($selected_counts)
+    `)`
+    (`metadata` `(` $attention_metadata^ `:` type($attention_metadata) `)`)?
+    `outs` `(`
+        $output `,` $key_cache_out `,` $value_cache_out
+        `:`
+        type($output) `,` type($key_cache_out) `,`
+        type($value_cache_out)
+    `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+
+  let hasVerifier = 1;
+}
+
 // ===== Attention over a key/value buffer =====================================
 
 def Hip_GqaCachedOp : Hip_DpsOp_AutoReifyInfer<"gqa_cached", "Output",
@@ -6331,6 +6421,128 @@ def Hip_SparseAttentionIndexerOp : Hip_DpsOp_AutoReify<"sparse_attention_indexer
     `outs` `(` $selected_indices `,` $present_key `:`
               type($selected_indices) `,` type($present_key) `)`
     (`counts` `(` $selected_counts^ `:` type($selected_counts) `)`)?
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+
+  let hasVerifier = 1;
+}
+
+def Hip_PackedSparseAttentionIndexerOp
+    : Hip_DpsOp_AutoReify<"packed_sparse_attention_indexer"> {
+  let summary = "Packed, variable-length query-aware selection of KV token "
+                "blocks (com.microsoft PackedSparseAttentionIndexer, "
+                "policy_mode = qsa)";
+  let description = [{
+    com.microsoft PackedSparseAttentionIndexer restricted to policy_mode = qsa.
+    Every request's tokens are flattened into one [T, ...] axis, request b
+    owning rows cumulative_sequence_lengths[b] .. cumulative_sequence_lengths
+    [b + 1] - 1. Unlike hip.sparse_attention_indexer, the per-request state is
+    a fixed-capacity cache of already prepared (pooled, normalized, rotated)
+    block keys plus the raw keys of the trailing incomplete block, updated in
+    place of re-pooling the whole key history on every call.
+
+    Shapes, with B requests, T packed tokens, N query heads (at most 8),
+    D = 128, R the rotary width (even, <= D), X rotary rows, C the state
+    capacity, r = compress_ratio, K = token_budget / r:
+      query               [T, N * D]            f16 or f32; with no key operand
+                                                [T, (N + 1) * D] and key = last D
+      key (optional)      [T, D]
+      query/key_norm_weight [D]
+      cos/sin_cache       [X, R] or [B, X, R]
+      cumulative_sequence_lengths [B + 1]       i32, device resident
+      past_sequence_lengths [B]                 i32, device resident
+      past_key_state      [B, C, D]             prepared block keys
+      past_kv_buffer      [B, 2 * r - 1, D]     raw keys of the incomplete block
+      past_state_lengths  [B, 2]                i32: complete blocks, pending
+      selected_indices    [T, K * r + r - 1]    i32
+      selected_counts     [T]                   i32
+      present_key_state / present_kv_buffer / present_state_lengths
+                          the shapes of their past_ counterparts
+
+    A request with p = past_sequence_lengths[b] and a valid state satisfies
+    p = r * past_state_lengths[b, 0] + past_state_lengths[b, 1]. Its n new raw
+    keys extend the pending ones; every completed group of r is fp32 mean
+    pooled, RMS-normalized with key_norm_weight, split-half rotated on the
+    first R channels at the group's first position and rounded once into the
+    next present_key_state row. The unfinished tail becomes present_kv_buffer.
+    Query row i of the request sits at position p + i, is RMS-normalized with
+    query_norm_weight and rotated at cos/sin row clamp(p + i, 0, X - 1). Its
+    score for block j < (p + i + 1) / r is scale * sum_h max(0, q_h . k_j) in
+    fp32. The top min(K, blocks) blocks, ordered by score descending then
+    block index ascending, emit their r request-local token indices; the
+    remaining visible tail follows and -1 fills the rest. selected_counts is
+    the number of non-negative entries of the row.
+
+    A request whose metadata is inconsistent (state lengths that do not match
+    past_sequence_lengths, or more blocks than C) keeps its state, clamps its
+    state lengths and emits an empty selection.
+
+    past_* and present_* may alias; otherwise the valid prefix of the state is
+    copied. At least one request (B >= 1) is required; a step without tokens
+    (T = 0) is allowed. All metadata is read by the kernels on the device, so
+    the op needs no host synchronization.
+
+    Example:
+    ```mlir
+    hip.packed_sparse_attention_indexer(%ctx)
+        ins(%q, %qw, %kw, %cos, %sin, %cu, %past, %state, %buf, %lens :
+            memref<?x512xf16, 1>, memref<128xf16, 1>,
+            memref<128xf16, 1>, memref<?x?x64xf16, 1>, memref<?x?x64xf16, 1>,
+            memref<?xi32, 1>, memref<?xi32, 1>, memref<?x262144x128xf16, 1>,
+            memref<?x7x128xf16, 1>, memref<?x2xi32, 1>)
+        key(%k : memref<?x128xf16, 1>)
+        outs(%sel, %counts, %pstate, %pbuf, %plens :
+            memref<?x2051xi32, 1>, memref<?xi32, 1>,
+            memref<?x262144x128xf16, 1>, memref<?x7x128xf16, 1>,
+            memref<?x2xi32, 1>)
+        {compress_ratio = 4 : i64, token_budget = 2048 : i64,
+         epsilon = 9.99999997E-7 : f32, scale = 0.0883883461 : f32}
+    ```
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$query,
+    Optional<Hip_TensorOrMemRef>:$key,
+    Hip_TensorOrMemRef:$query_norm_weight,
+    Hip_TensorOrMemRef:$key_norm_weight,
+    Hip_TensorOrMemRef:$cos_cache,
+    Hip_TensorOrMemRef:$sin_cache,
+    Hip_TensorOrMemRef:$cumulative_sequence_lengths,
+    Hip_TensorOrMemRef:$past_sequence_lengths,
+    Hip_TensorOrMemRef:$past_key_state,
+    Hip_TensorOrMemRef:$past_kv_buffer,
+    Hip_TensorOrMemRef:$past_state_lengths,
+    Hip_TensorOrMemRef:$selected_indices,
+    Hip_TensorOrMemRef:$selected_counts,
+    Hip_TensorOrMemRef:$present_key_state,
+    Hip_TensorOrMemRef:$present_kv_buffer,
+    Hip_TensorOrMemRef:$present_state_lengths,
+    I64Attr:$compress_ratio,
+    I64Attr:$token_budget,
+    F32Attr:$epsilon,
+    F32Attr:$scale
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(`
+        $query `,` $query_norm_weight `,` $key_norm_weight `,`
+        $cos_cache `,` $sin_cache `,` $cumulative_sequence_lengths `,`
+        $past_sequence_lengths `,` $past_key_state `,` $past_kv_buffer `,`
+        $past_state_lengths
+        `:` type($query) `,` type($query_norm_weight) `,`
+        type($key_norm_weight) `,` type($cos_cache) `,` type($sin_cache) `,`
+        type($cumulative_sequence_lengths) `,`
+        type($past_sequence_lengths) `,` type($past_key_state) `,`
+        type($past_kv_buffer) `,` type($past_state_lengths)
+    `)`
+    (`key` `(` $key^ `:` type($key) `)`)?
+    `outs` `(` $selected_indices `,` $selected_counts `,`
+              $present_key_state `,` $present_kv_buffer `,`
+              $present_state_lengths
+              `:` type($selected_indices) `,` type($selected_counts) `,`
+              type($present_key_state) `,` type($present_kv_buffer) `,`
+              type($present_state_lengths) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
 
@@ -8299,7 +8511,9 @@ def Hip_KQuantMatmulQ8_1Op : Hip_DpsOp_AutoReifyInfer<"kquant_matmul_q8_1"> {
   let description = [{
     `hip.kquant_matmul` of an activation already in Q8_1
     (`[..., M, (K / 32) * 36]`, from `hip.quantize_q8_1` or
-    `hip.skip_rms_norm_q8_1`). The leading dimensions are 1.
+    `hip.skip_rms_norm_q8_1`). The leading dimensions are 1. The product
+    reads `packed_weights`' rows `row_offset` to `row_offset + N` (a part of a
+    fused projection's weight); the weight holds whole rows of K values.
 
     Example:
     ```mlir
@@ -8316,7 +8530,8 @@ def Hip_KQuantMatmulQ8_1Op : Hip_DpsOp_AutoReifyInfer<"kquant_matmul_q8_1"> {
     Hip_TensorOrMemRef:$output,
     I64Attr:$K,
     I64Attr:$N,
-    StrAttr:$format
+    StrAttr:$format,
+    DefaultValuedAttr<I64Attr, "0">:$row_offset
   );
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $quantized_activation `,` $packed_weights `:`
@@ -8328,12 +8543,15 @@ def Hip_KQuantMatmulQ8_1Op : Hip_DpsOp_AutoReifyInfer<"kquant_matmul_q8_1"> {
 }
 
 def Hip_KQuantSwigluQ8_1Op : Hip_DpsOp_AutoReifyInfer<"kquant_swiglu_q8_1"> {
-  let summary = "Gate and up packed projections of a Q8_1 activation, SwiGLU";
+  let summary = "Gate and up packed projections of a Q8_1 activation, gated";
   let description = [{
     Projects one rank-4 Q8_1 activation by `gate_weights` and `up_weights`
     (each `[N, K]`; one format for both, or "q4_k" with "q6_k") and returns
-    `(gate * sigmoid(gate)) * up` as F32 `[D0, D1, M, N]`: a feed-forward
-    block's first half in one call. The leading dimensions are 1.
+    `activation(gate) * up` as F32 `[D0, D1, M, N]`: a feed-forward block's
+    first half in one call. The leading dimensions are 1. `activation` is
+    "silu" (SwiGLU, `gate * sigmoid(gate)`) or "gelu_tanh" (GEGLU, hip.gelu's
+    tanh approximation). Each weight's rows are read from `gate_row_offset`
+    and `up_row_offset` (gate and up halves of one fused weight).
 
     Example:
     ```mlir
@@ -8354,7 +8572,10 @@ def Hip_KQuantSwigluQ8_1Op : Hip_DpsOp_AutoReifyInfer<"kquant_swiglu_q8_1"> {
     I64Attr:$K,
     I64Attr:$N,
     StrAttr:$gate_format,
-    StrAttr:$up_format
+    StrAttr:$up_format,
+    DefaultValuedAttr<StrAttr, "\"silu\"">:$activation,
+    DefaultValuedAttr<I64Attr, "0">:$gate_row_offset,
+    DefaultValuedAttr<I64Attr, "0">:$up_row_offset
   );
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $quantized_activation `,` $gate_weights `,`
@@ -8375,8 +8596,10 @@ def Hip_KQuantMulMatIdQ8_1Op :
     token. Route `s` of token `t` multiplies Q8_1 activation row
     `(t, s % R)` of `quantized_activation` `[1, T, R, (K / 32) * 36]` by
     its expert's matrix into F32 `output` `[1, T, S, N]`; `S` is a multiple
-    of `R` (one activation for every route, or one for each). An expert id
-    out of range sets the runtime's error flag.
+    of `R` (one activation for every route, or one for each). `bias`,
+    optional F32 with `E * N` elements, adds each expert's row to its
+    products (GGML's ADD_ID). An expert id out of range sets the runtime's
+    error flag.
 
     Example:
     ```mlir
@@ -8393,6 +8616,7 @@ def Hip_KQuantMulMatIdQ8_1Op :
     Hip_TensorOrMemRef:$quantized_activation,
     Hip_TensorOrMemRef:$packed_weights,
     Hip_TensorOrMemRef:$expert_ids,
+    Optional<Hip_TensorOrMemRef>:$bias,
     Hip_TensorOrMemRef:$output,
     I64Attr:$K,
     I64Attr:$N,
@@ -8402,14 +8626,16 @@ def Hip_KQuantMulMatIdQ8_1Op :
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $quantized_activation `,` $packed_weights `,`
     $expert_ids `:` type($quantized_activation) `,` type($packed_weights) `,`
-    type($expert_ids) `)` `outs` `(` $output `:` type($output) `)`
+    type($expert_ids) `)` (`bias` `(` $bias^ `:` type($bias) `)`)?
+    `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
   let hasVerifier = 1;
 }
 
 def Hip_KQuantMulMatIdSwigluQ8_1Op :
-    Hip_DpsOp_AutoReifyInfer<"kquant_mul_mat_id_swiglu_q8_1"> {
+    Hip_DpsOp_AutoReifyInfer<"kquant_mul_mat_id_swiglu_q8_1", "Output",
+                             [AttrSizedOperandSegments]> {
   let summary = "Expert-indexed gate and up packed projections, SwiGLU";
   let description = [{
     `hip.kquant_mul_mat_id_q8_1` by an expert's gate and up matrices
@@ -8417,6 +8643,10 @@ def Hip_KQuantMulMatIdSwigluQ8_1Op :
     "q4_k" with "q6_k") of
     the same route, returning `(gate * sigmoid(gate)) * up` as F32
     `[1, T, S, N]`: an expert feed-forward block's first half in one call.
+    `gate_bias` and `up_bias`, optional F32 with `E * N` elements, add each
+    expert's rows to its projections first (GGML's ADD_ID), and
+    `activation_alpha`, `activation_beta` and `swiglu_limit` select
+    `hip.swiglu`'s clamped form (GGML's SWIGLU_OAI) as they do there.
   }];
   let arguments = (ins
     Hip_ContextType:$ctx,
@@ -8424,17 +8654,24 @@ def Hip_KQuantMulMatIdSwigluQ8_1Op :
     Hip_TensorOrMemRef:$gate_weights,
     Hip_TensorOrMemRef:$up_weights,
     Hip_TensorOrMemRef:$expert_ids,
+    Optional<Hip_TensorOrMemRef>:$gate_bias,
+    Optional<Hip_TensorOrMemRef>:$up_bias,
     Hip_TensorOrMemRef:$output,
     I64Attr:$K,
     I64Attr:$N,
     I64Attr:$expert_count,
     StrAttr:$gate_format,
-    StrAttr:$up_format
+    StrAttr:$up_format,
+    DefaultValuedAttr<F32Attr, "1.0f">:$activation_alpha,
+    DefaultValuedAttr<F32Attr, "0.0f">:$activation_beta,
+    DefaultValuedAttr<F32Attr, "0.0f">:$swiglu_limit
   );
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $quantized_activation `,` $gate_weights `,`
     $up_weights `,` $expert_ids `:` type($quantized_activation) `,`
     type($gate_weights) `,` type($up_weights) `,` type($expert_ids) `)`
+    (`gate_bias` `(` $gate_bias^ `:` type($gate_bias) `)`)?
+    (`up_bias` `(` $up_bias^ `:` type($up_bias) `)`)?
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
@@ -8450,7 +8687,9 @@ def Hip_KQuantMulMatIdWeightedSumQ8_1Op :
     `route_weights` `[1, 1, T, S]` (f32), added in route order into F32
     `output` `[1, 1, T, N]`: an expert feed-forward block's second half and
     the experts' combination in one call. The order of the additions is part
-    of the operation: it is GGML's.
+    of the operation: it is GGML's. `bias`, optional F32 with `E * N`
+    elements, adds each expert's row to its projections before their weights
+    (GGML's ADD_ID).
   }];
   let arguments = (ins
     Hip_ContextType:$ctx,
@@ -8458,6 +8697,7 @@ def Hip_KQuantMulMatIdWeightedSumQ8_1Op :
     Hip_TensorOrMemRef:$packed_weights,
     Hip_TensorOrMemRef:$expert_ids,
     Hip_TensorOrMemRef:$route_weights,
+    Optional<Hip_TensorOrMemRef>:$bias,
     Hip_TensorOrMemRef:$output,
     I64Attr:$K,
     I64Attr:$N,
@@ -8468,6 +8708,41 @@ def Hip_KQuantMulMatIdWeightedSumQ8_1Op :
     `(` $ctx `)` `ins` `(` $quantized_activation `,` $packed_weights `,`
     $expert_ids `,` $route_weights `:` type($quantized_activation) `,`
     type($packed_weights) `,` type($expert_ids) `,` type($route_weights) `)`
+    (`bias` `(` $bias^ `:` type($bias) `)`)?
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
+def Hip_KQuantGetRowsOp : Hip_DpsOp_AutoReify<"kquant_get_rows"> {
+  let summary = "Rows of a packed table, decoded";
+  let description = [{
+    GGML's GET_ROWS of a packed table: `table`, the bytes of `N` rows of
+    `K` values in `format`'s blocks, and I32 `indices` (any shape, each
+    below `N`); `output` F32 `[..., K]` holds row `indices[i]` as its row i,
+    its leading dimensions as many rows as `indices` has elements. An index
+    out of range sets the run's error flag.
+
+    ```mlir
+    hip.kquant_get_rows(%ctx) ins(%table, %ids : memref<2176000xui8, 1>,
+                                  memref<96xi32, 1>)
+        outs(%rows : memref<1x1x96x256xf32, 1>)
+        {K = 256 : i64, N = 8000 : i64, format = "q8_0"}
+    ```
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$table,
+    Hip_TensorOrMemRef:$indices,
+    Hip_TensorOrMemRef:$output,
+    I64Attr:$K,
+    I64Attr:$N,
+    StrAttr:$format
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $table `,` $indices `:` type($table) `,`
+    type($indices) `)`
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
@@ -8596,7 +8871,8 @@ def Hip_StridedGatherOp : Hip_DpsOp_AutoReify<"strided_gather"> {
   let hasVerifier = 1;
 }
 
-def Hip_TokenMajorGqaOp : Hip_DpsOp_AutoReifyInfer<"token_major_gqa"> {
+def Hip_TokenMajorGqaOp : Hip_DpsOp_AutoReifyInfer<"token_major_gqa", "Output",
+                                                   [AttrSizedOperandSegments]> {
   let summary = "Grouped-query attention over a cached token-major KV state";
   let description = [{
     Attention of F32 `query` `[B, S, H, D]` over F16 `key_cache` and
@@ -8613,6 +8889,10 @@ def Hip_TokenMajorGqaOp : Hip_DpsOp_AutoReifyInfer<"token_major_gqa"> {
     not read. Without it every row is read and the mask excludes the
     unwritten ones.
 
+    `sinks`, optional F32 with `H` elements, are attention sinks (gpt-oss's):
+    a logit per query head that joins every query's softmax and attends to
+    nothing.
+
     Example:
     ```mlir
     hip.token_major_gqa(%ctx) ins(%q, %k, %v, %mask : memref<1x?x24x128xf32, 1>,
@@ -8628,6 +8908,7 @@ def Hip_TokenMajorGqaOp : Hip_DpsOp_AutoReifyInfer<"token_major_gqa"> {
     Hip_TensorOrMemRef:$key_cache,
     Hip_TensorOrMemRef:$value_cache,
     Hip_TensorOrMemRef:$mask,
+    Optional<Hip_TensorOrMemRef>:$sinks,
     Optional<Hip_TensorOrMemRef>:$written_rows,
     Hip_TensorOrMemRef:$output,
     F32Attr:$scale
@@ -8636,6 +8917,7 @@ def Hip_TokenMajorGqaOp : Hip_DpsOp_AutoReifyInfer<"token_major_gqa"> {
     `(` $ctx `)` `ins` `(` $query `,` $key_cache `,` $value_cache `,` $mask
     `:` type($query) `,` type($key_cache) `,` type($value_cache) `,`
     type($mask) `)`
+    (`sinks` `(` $sinks^ `:` type($sinks) `)`)?
     (`rows` `(` $written_rows^ `:` type($written_rows) `)`)?
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?

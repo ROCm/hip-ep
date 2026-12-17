@@ -5083,6 +5083,59 @@ HIP_KERNEL_API int hip_dynamic_sparse_attention(
     float scale,
     const HipDsaPair* pair);
 
+// com.microsoft SparsePagedAttention, attention_mode = selected_only over the
+// main paged KV cache (f16): writes the packed tokens' K/V into the cache and
+// attends each query row to its own selected request-local positions.
+//   query            [T, N*D]; key, value [T, kvN*D]
+//   key_cache, value_cache [num_blocks, block_size, kvN, D]
+//   cumulative_sequence_length [B+1], past_seqlens [B], block_table
+//                    [B, max_blocks] (int32, device resident; -1 = unmapped)
+//   selected_indices [T, max_selected] request-local positions, selected_counts
+//                    [T]; a position above the row's own or in an unmapped
+//                    block is skipped, an empty row outputs zeros
+//   output           [T, N*D]
+// key_cache_out / value_cache_out are the updated caches: the input buffers
+// themselves, or distinct buffers that first receive a full copy. A request
+// whose metadata is inconsistent (past < 0, or past + tokens beyond
+// max_blocks * block_size) writes nothing and outputs zeros. scale 0 is the
+// caller's to resolve. D must be 128 or 256, N/kvN at most 16, tensors 16-byte
+// aligned, each cache below 4 GiB. workspace must hold
+// hip_sparse_paged_attention_workspace_size() bytes.
+HIP_KERNEL_API size_t hip_sparse_paged_attention_workspace_size(
+    int64_t tokens,
+    int64_t num_heads,
+    int64_t kv_num_heads,
+    int64_t head_size,
+    int64_t max_selected);
+
+HIP_KERNEL_API int hip_sparse_paged_attention(
+    void* stream,
+    const void* query,
+    const void* key,
+    const void* value,
+    const void* key_cache,
+    const void* value_cache,
+    const int32_t* cumulative_sequence_length,
+    const int32_t* past_seqlens,
+    const int32_t* block_table,
+    const int32_t* selected_indices,
+    const int32_t* selected_counts,
+    void* output,
+    void* key_cache_out,
+    void* value_cache_out,
+    void* workspace,
+    size_t workspace_bytes,
+    int64_t tokens,
+    int64_t batch,
+    int64_t num_heads,
+    int64_t kv_num_heads,
+    int64_t head_size,
+    int64_t num_blocks,
+    int64_t block_size,
+    int64_t max_blocks,
+    int64_t max_selected,
+    float scale);
+
 // com.microsoft SparseAttentionIndexer, policy_mode=qsa, packed QK.
 // T = fp16 (element_size_bytes 2) or fp32 (4).
 //   query            [B, S, (N+1)*D] T; the last D channels are the key
@@ -5151,6 +5204,70 @@ HIP_KERNEL_API int hip_sparse_attention_indexer(
     int64_t id_rows,
     int32_t* selected_counts,
     int pair_format);
+
+// com.microsoft PackedSparseAttentionIndexer, policy_mode=qsa.
+// T = fp16 (element_size_bytes 2) or fp32 (4). The tokens of `batch` requests
+// are packed into `tokens` rows; request b owns rows cumulative[b] ..
+// cumulative[b + 1] - 1.
+//   query            [tokens, N*D] T, or [tokens, (N+1)*D] with key == null
+//                    (packed_key), whose last D channels are the key
+//   key              [tokens, D] T or null
+//   query/key_norm_weight [D] T
+//   cos/sin_cache    [X, R] (rotary_batched 0) or [batch, X, R] (1) T
+//   cumulative_sequence_lengths [batch + 1] int32, past_sequence_lengths
+//                    [batch] int32, past/present_state_lengths [batch, 2]
+//                    int32 (complete blocks, pending keys): all read on the
+//                    device, nothing is copied to the host
+//   past/present_key_state [batch, state_capacity, D] T prepared block keys
+//   past/present_kv_buffer [batch, 2 * r - 1, D] T raw keys of the incomplete
+//                    block
+//   selected_indices [tokens, token_budget + r - 1] int32,
+//   selected_counts  [tokens] int32
+// past_* and present_* may alias; otherwise the valid prefix of the state is
+// copied. A request with inconsistent metadata keeps its state and gets an
+// empty selection. Pointers must be 16-byte aligned. D must be 128,
+// 1 <= N <= 8, R even in (0, D], r <= 32, token_budget / r <= 512.
+// workspace must hold hip_packed_sparse_attention_indexer_workspace_size()
+// bytes.
+HIP_KERNEL_API size_t hip_packed_sparse_attention_indexer_workspace_size(
+    int64_t tokens,
+    int64_t batch,
+    int64_t num_heads,
+    int64_t state_capacity);
+
+HIP_KERNEL_API int hip_packed_sparse_attention_indexer(
+    void* stream,
+    const void* query,
+    const void* key,
+    const void* query_norm_weight,
+    const void* key_norm_weight,
+    const void* cos_cache,
+    const void* sin_cache,
+    const int32_t* cumulative_sequence_lengths,
+    const int32_t* past_sequence_lengths,
+    const void* past_key_state,
+    const void* past_kv_buffer,
+    const int32_t* past_state_lengths,
+    int32_t* selected_indices,
+    int32_t* selected_counts,
+    void* present_key_state,
+    void* present_kv_buffer,
+    int32_t* present_state_lengths,
+    void* workspace,
+    size_t workspace_bytes,
+    int64_t tokens,
+    int64_t batch,
+    int64_t num_heads,
+    int64_t head_size,
+    int64_t rotary_width,
+    int64_t rotary_rows,
+    int64_t rotary_batched,
+    int64_t state_capacity,
+    int64_t compress_ratio,
+    int64_t token_budget,
+    int element_size_bytes,
+    float epsilon,
+    float scale);
 
 /* =========================================================================
  * Conv workspace.
@@ -5371,6 +5488,16 @@ HIP_KERNEL_API int hip_skip_rms_norm_q8_1(void *stream, const float *lhs,
                                           int64_t row_count, int64_t K,
                                           float epsilon);
 
+/* GGML's GET_ROWS of a packed table: rows `indices` (index_count of them,
+ * each below row_count) of `table`, width values each in format_id's blocks,
+ * decoded to F32 [index_count, width]. An index out of range writes NaNs and
+ * sets *error_flag (device memory) to -1. */
+HIP_KERNEL_API int hip_kquant_get_rows(void *stream, const void *table,
+                                       const int32_t *indices, float *output,
+                                       int64_t index_count, int64_t row_count,
+                                       int64_t width, int format_id,
+                                       int *error_flag);
+
 /* A strided read of `src` made dense: element (i0, i1, i2, i3) of `dst`
  * (extents[0..3], outermost first) is source element
  * offset + sum(i_d * strides[d]); elements are moved as words of
@@ -5389,40 +5516,55 @@ HIP_KERNEL_API int hip_kquant_matmul_q8_1(void *stream,
                                           int64_t K, int64_t batch_count,
                                           int format_id);
 
-/* SiLU(activation * gate^T) * (activation * up^T). Several rows need
- * `output_scratch` of M * N floats for the gate projection. */
+/* act(activation * gate^T) * (activation * up^T), act a hip_kquant_glu_t
+ * (SiLU or GELU's tanh approximation). Several rows need `output_scratch` of
+ * M * N floats for the gate projection. */
 HIP_KERNEL_API int hip_kquant_swiglu_q8_1(
     void *stream, const void *quantized_activation, const void *gate_weights,
     const void *up_weights, float *output, int64_t M, int64_t N, int64_t K,
-    int64_t batch_count, int gate_format_id, int up_format_id,
+    int64_t batch_count, int gate_format_id, int up_format_id, int activation,
     void *output_scratch, size_t output_scratch_size);
+
+/* act(gate) * up over `count` floats (`output` may be `up`), act a
+ * hip_kquant_glu_t: a gated product's epilogue. */
+HIP_KERNEL_API int hip_kquant_glu_f32(void *stream, const float *gate,
+                                      const float *up, float *output,
+                                      int64_t count, int activation);
 
 /* A mixture of experts' products (GGML's MUL_MAT_ID). Packed weights are
  * [E, N, K]: expert_count matrices one after another. expert_ids [T, S] chose
  * an expert per route; route s of token t reads Q8_1 activation row
- * (t, s % activation_routes) of [T, R, K]. Expert ids out of range set
- * `device_error_flag` (an int on the device) and write NaN. */
+ * (t, s % activation_routes) of [T, R, K]. `bias`, when not null, holds a row
+ * [E, N] per expert added to its products (GGML's ADD_ID). Expert ids out of
+ * range set `device_error_flag` (an int on the device) and write NaN. */
 HIP_KERNEL_API int hip_kquant_mul_mat_id_q8_1(
     void *stream, const void *quantized_activations, const void *packed_weights,
-    const int32_t *expert_ids, float *output, int64_t token_count,
-    int64_t activation_routes, int64_t selected_experts, int64_t expert_count,
-    int64_t N, int64_t K, int format_id, void *device_error_flag);
+    const int32_t *expert_ids, const float *bias, float *output,
+    int64_t token_count, int64_t activation_routes, int64_t selected_experts,
+    int64_t expert_count, int64_t N, int64_t K, int format_id,
+    void *device_error_flag);
 
-/* SiLU(gate projection) * up projection of each route, output [T, S, N]. */
+/* The GLU of each route's gate and up projections, each with its expert's
+ * bias row [E, N] when not null: SiLU(gate) * up at alpha 1, beta 0 and
+ * limit 0, otherwise hip.swiglu's clamped form (limit 0: no clamp; with a
+ * positive limit, GGML's SWIGLU_OAI). Output [T, S, N]. */
 HIP_KERNEL_API int hip_kquant_mul_mat_id_swiglu_q8_1(
     void *stream, const void *quantized_activations, const void *gate_weights,
     const void *up_weights, const int32_t *expert_ids, float *output,
     int64_t token_count, int64_t activation_routes, int64_t selected_experts,
     int64_t expert_count, int64_t N, int64_t K, int gate_format_id,
-    int up_format_id, void *device_error_flag);
+    int up_format_id, const float *gate_bias, const float *up_bias,
+    float alpha, float beta, float limit, void *device_error_flag);
 
-/* Each token's S routes (activations [T, S, K]) by their experts, each times
- * route_weights [T, S], added in route order: output [T, N]. */
+/* Each token's S routes (activations [T, S, K]) by their experts, plus the
+ * expert's `bias` row [E, N] when not null, each times route_weights [T, S],
+ * added in route order: output [T, N]. */
 HIP_KERNEL_API int hip_kquant_mul_mat_id_weighted_sum_q8_1(
     void *stream, const void *quantized_activations, const void *packed_weights,
-    const int32_t *expert_ids, const float *route_weights, float *output,
-    int64_t token_count, int64_t selected_experts, int64_t expert_count,
-    int64_t N, int64_t K, int format_id, void *device_error_flag);
+    const int32_t *expert_ids, const float *route_weights, const float *bias,
+    float *output, int64_t token_count, int64_t selected_experts,
+    int64_t expert_count, int64_t N, int64_t K, int format_id,
+    void *device_error_flag);
 
 /* A mixture of experts' products by MMQ (gfx1151, many tokens): the routed
  * rows sorted by expert into `workspace` (hip_kquant_mmq_moe_workspace_bytes
@@ -5452,12 +5594,29 @@ HIP_KERNEL_API int hip_kquant_mmq_moe_matmul(
     int format_id);
 
 
-/* projected [T, S, N] times route_weights [T, S], added in route order. */
+/* projected [T, S, N], plus each route's expert's `bias` row [E, N] when not
+ * null, times route_weights [T, S], added in route order. */
 HIP_KERNEL_API int hip_kquant_moe_weighted_sum_f32(
     void *stream, const float *projected, const int32_t *expert_ids,
-    const float *route_weights, float *output, int64_t tokens,
-    int64_t selected_experts, int64_t N, int64_t expert_count,
+    const float *route_weights, const float *bias, float *output,
+    int64_t tokens, int64_t selected_experts, int64_t N, int64_t expert_count,
     void *device_error_flag);
+
+/* The routed GLU of `gate` and `up` rows [rows, N] (`output` may be `up`),
+ * as hip_kquant_mul_mat_id_swiglu_q8_1 ends: each with its row's expert's
+ * bias when not null. */
+HIP_KERNEL_API int hip_kquant_moe_glu_f32(
+    void *stream, const float *gate, const float *up, float *output,
+    const int32_t *expert_ids, const float *gate_bias, const float *up_bias,
+    int64_t rows, int64_t N, int64_t expert_count, float alpha, float beta,
+    float limit, void *device_error_flag);
+
+/* Each routed row of `output` [rows, N] plus its expert's `bias` row [E, N]. */
+HIP_KERNEL_API int hip_kquant_moe_bias_f32(void *stream, float *output,
+                                           const int32_t *expert_ids,
+                                           const float *bias, int64_t rows,
+                                           int64_t N, int64_t expert_count,
+                                           void *device_error_flag);
 
 /* The F32 activation is quantized into `q8_1_scratch` on the way. */
 HIP_KERNEL_API int hip_kquant_matmul(
@@ -5513,16 +5672,18 @@ HIP_KERNEL_API int hip_kquant_mmq_f32(void *stream, const float *activation,
  * [B, capacity, G, D] under an additive F16 `mask` [1|B, T, capacity], into
  * F32 `output` [B, T, H, D], on llama.cpp's tile kernel. `written_rows`, when
  * not null, are the `written_row_count` cache rows just written: rows past
- * the largest are not read. `scratch` of `scratch_size` bytes holds partial
- * results; hip_token_major_gqa_scratch_size bytes are what the shape wants, and
- * less runs with fewer parallel blocks, down to two. */
+ * the largest are not read. `sinks`, when not null, are a logit per query
+ * head [H] that joins each query's softmax and attends to nothing. `scratch`
+ * of `scratch_size` bytes holds partial results;
+ * hip_token_major_gqa_scratch_size bytes are what the shape wants, and less
+ * runs with fewer parallel blocks, down to two. */
 HIP_KERNEL_API int hip_token_major_gqa(
     void *stream, const float *query, const void *key_cache,
     const void *value_cache, const void *mask, float *output,
     int64_t batch_count, int64_t query_tokens, int64_t query_heads,
     int64_t kv_heads, int64_t cache_capacity, const int64_t *written_rows,
     int64_t written_row_count, int64_t head_dim, int64_t mask_batch_count,
-    float scale, void *scratch, size_t scratch_size);
+    float scale, const float *sinks, void *scratch, size_t scratch_size);
 
 /* Head dimensions hip_token_major_gqa has a tile kernel for. */
 static inline int hip_token_major_gqa_head_dimension_valid(int64_t head_dim) {

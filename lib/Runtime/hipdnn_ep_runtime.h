@@ -2399,6 +2399,8 @@ int wrap_kquant_matmul_q8_1(RuntimeState *state,
                             int64_t M, int64_t N, int64_t K,
                             int64_t batch_count, int64_t format_id);
 
+// activation(gate) * up of two packed projections; activation is a
+// hip_kquant_glu_t (SiLU or GELU's tanh approximation).
 int wrap_kquant_swiglu_q8_1(RuntimeState *state,
                             const void *quantized_activation,
                             const void *gate_weights, const void *up_weights,
@@ -2407,35 +2409,48 @@ int wrap_kquant_swiglu_q8_1(RuntimeState *state,
                             int64_t up_weight_bytes, int64_t output_dim0,
                             int64_t output_dim1, int64_t output_dim2, int64_t K,
                             int64_t N, int64_t gate_format_id,
-                            int64_t up_format_id);
+                            int64_t up_format_id, int64_t activation);
 
 // A mixture of experts' products. Packed weights are [expert_count, N, K];
 // expert_ids [T, S] i32 choose an expert per route; route s of token t reads
-// Q8_1 activation row (t, s % R) of [T, R, K].
+// Q8_1 activation row (t, s % R) of [T, R, K]. bias (nullable) holds an f32
+// row [expert_count, N] per expert added to its products.
 int wrap_kquant_mul_mat_id_q8_1(RuntimeState *state,
                                 const void *quantized_activations,
                                 const void *packed_weights,
                                 const int32_t *expert_ids, float *output,
                                 int64_t token_count, int64_t activation_routes,
                                 int64_t selected_experts, int64_t expert_count,
-                                int64_t N, int64_t K, int64_t format_id);
+                                int64_t N, int64_t K, int64_t format_id,
+                                const void *bias);
 
-// SiLU(gate projection) * up projection of each route, [T, S, N].
+// The GLU of each route's gate and up projections, [T, S, N], each with its
+// expert's bias row when not null: SiLU(gate) * up at alpha 1, beta 0 and
+// limit 0, otherwise hip.swiglu's clamped form (limit 0: no clamp).
 int wrap_kquant_mul_mat_id_swiglu_q8_1(
     RuntimeState *state, const void *quantized_activations,
     const void *gate_weights, const void *up_weights, const int32_t *expert_ids,
     float *output, int64_t token_count, int64_t activation_routes,
     int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
-    int64_t gate_format_id, int64_t up_format_id);
+    int64_t gate_format_id, int64_t up_format_id, const void *gate_bias,
+    const void *up_bias, float alpha, float beta, float limit);
 
-// Activations [T, S, K] by their routes' experts, times route_weights [T, S],
-// added in route order: [T, N].
+// Activations [T, S, K] by their routes' experts, plus the expert's bias row
+// when not null, times route_weights [T, S], added in route order: [T, N].
 int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
     RuntimeState *state, const void *quantized_activations,
     const void *packed_weights, const int32_t *expert_ids,
     const float *route_weights, float *output, int64_t token_count,
     int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
-    int64_t format_id);
+    int64_t format_id, const void *bias);
+
+// GGML's GET_ROWS of a packed table (hip_custom_kernels.h,
+// hip_kquant_get_rows): index_count rows of `width` values decoded into
+// `output`.
+int wrap_kquant_get_rows(RuntimeState *state, const void *table,
+                         const int32_t *indices, float *output,
+                         int64_t index_count, int64_t row_count, int64_t width,
+                         int64_t format_id);
 
 // GGML's gated delta rule (hip_custom_kernels.h, hip_gated_delta_net_ggml):
 // query and key [B, T, Hk, D], value [B, T, Hv, D], gate and beta
@@ -2471,7 +2486,7 @@ int wrap_strided_gather(RuntimeState *state, const void *source, void *output,
 
 // query and output [B, S, H, D] f32; caches [B, C, G, D] f16; mask
 // [1|B, 1, S, C] f16. written_rows (nullable) holds written_row_count i64
-// cache rows.
+// cache rows; sinks (nullable) one f32 logit per query head.
 int wrap_token_major_gqa(RuntimeState *state, const float *query,
                          const void *key_cache, const void *value_cache,
                          const void *mask, float *output, int64_t batch_count,
@@ -2480,7 +2495,7 @@ int wrap_token_major_gqa(RuntimeState *state, const float *query,
                          int64_t head_dimension, int64_t mask_batch_count,
                          int64_t mask_query_tokens, int64_t output_query_tokens,
                          float scale, const void *written_rows,
-                         int64_t written_row_count);
+                         int64_t written_row_count, const void *sinks);
 
 // fp16 only. past_* may alias present_*. head_size is query width / num_heads
 // (/ (num_heads + 2 * kv_num_heads) for a packed query, when key and value
@@ -2543,6 +2558,56 @@ int wrap_sparse_attention_indexer(
     float epsilon, float scale, const void *rotary_position_ids,
     const void *rotary_sections, int64_t id_sections, int64_t id_batch,
     int64_t id_rows, void *selected_counts, int64_t pair_format);
+
+// com.microsoft PackedSparseAttentionIndexer, policy_mode = qsa. The query
+// tokens of all requests are packed into [tokens, ...]; request b owns rows
+// cumulative_sequence_lengths[b] .. cumulative_sequence_lengths[b + 1] - 1.
+// key is null when query holds the packed query/key projection
+// (packed_key != 0). past_* / present_* are fixed-capacity per-request state
+// ([batch, state_capacity, head_size] prepared block keys,
+// [batch, 2 * compress_ratio - 1, head_size] raw keys of the incomplete block,
+// [batch, 2] int32 block / pending counts) and may alias. Every metadata array
+// is read on the device, so the call never synchronizes with the host.
+// cos_batch / sin_batch are ignored unless rotary_batched.
+int wrap_packed_sparse_attention_indexer(
+    RuntimeState *state, const void *query, const void *key,
+    const void *query_norm_weight, const void *key_norm_weight,
+    const void *cos_cache, const void *sin_cache,
+    const void *cumulative_sequence_lengths, const void *past_sequence_lengths,
+    const void *past_key_state, const void *past_kv_buffer,
+    const void *past_state_lengths, void *selected_indices,
+    void *selected_counts, void *present_key_state, void *present_kv_buffer,
+    void *present_state_lengths, int64_t tokens, int64_t batch,
+    int64_t num_heads, int64_t head_size, int64_t packed_key,
+    int64_t rotary_width, int64_t rotary_rows, int64_t rotary_batched,
+    int64_t cos_batch, int64_t sin_batch, int64_t sin_rows, int64_t cu_len,
+    int64_t past_lengths_len, int64_t state_capacity, int64_t present_batch,
+    int64_t present_capacity, int64_t buffer_batch,
+    int64_t present_buffer_batch, int64_t lengths_batch,
+    int64_t present_lengths_batch, int64_t compress_ratio, int64_t token_budget,
+    int64_t element_size_bytes, float epsilon, float scale);
+
+// com.microsoft SparsePagedAttention (attention_mode = selected_only,
+// selected_kv_source = main), fp16 only. The query tokens of all requests are
+// packed into [tokens, ...]; request b owns rows
+// cumulative_sequence_length[b] .. cumulative_sequence_length[b + 1] - 1 and
+// its past_seqlens[b] cached positions. key / value are first written into the
+// paged caches [num_blocks, block_size, kv_num_heads, head_size] through
+// block_table [batch, max_blocks] (-1 = unmapped), then every row attends to
+// the first selected_counts entries of its selected_indices row (positions
+// above the row's own are skipped). The *_out caches may alias the input
+// caches; otherwise the input caches are copied first. scale must be resolved
+// by the caller. Every metadata array is read on the device.
+int wrap_sparse_paged_attention(
+    RuntimeState *state, const void *query, const void *key, const void *value,
+    const void *key_cache, const void *value_cache,
+    const void *cumulative_sequence_length, const void *past_seqlens,
+    const void *block_table, const void *selected_indices,
+    const void *selected_counts, void *output, void *key_cache_out,
+    void *value_cache_out, int64_t tokens, int64_t batch, int64_t num_heads,
+    int64_t kv_num_heads, int64_t head_size, int64_t num_blocks,
+    int64_t block_size, int64_t max_blocks, int64_t max_selected,
+    int64_t element_size_bytes, float scale);
 
 //==============================================================================
 // ONNX Gemm via hipBLASLt

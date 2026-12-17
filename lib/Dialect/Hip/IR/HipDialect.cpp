@@ -5073,6 +5073,171 @@ LogicalResult SparseAttentionIndexerOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
+// PackedSparseAttentionIndexerOp:
+//   ins(query, [key], query_norm_weight, key_norm_weight, cos_cache,
+//       sin_cache, cumulative_sequence_lengths, past_sequence_lengths,
+//       past_key_state, past_kv_buffer, past_state_lengths)
+//   outs(selected_indices, selected_counts, present_key_state,
+//        present_kv_buffer, present_state_lengths)
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange PackedSparseAttentionIndexerOp::getDpsInitsMutable() {
+  return MutableOperandRange(
+      *this, /*start=*/getSelectedIndicesMutable().getOperandNumber(),
+      /*length=*/5);
+}
+
+void PackedSparseAttentionIndexerOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult PackedSparseAttentionIndexerOp::verify() {
+  SmallVector<Value> data = {getQuery()};
+  if (getKey()) {
+    data.push_back(getKey());
+  }
+  data.append({getQueryNormWeight(), getKeyNormWeight(), getCosCache(),
+               getSinCache(), getCumulativeSequenceLengths(),
+               getPastSequenceLengths(), getPastKeyState(), getPastKvBuffer(),
+               getPastStateLengths(), getSelectedIndices(), getSelectedCounts(),
+               getPresentKeyState(), getPresentKvBuffer(),
+               getPresentStateLengths()});
+  if (failed(verifyDpsComputeOp(*this, data, /*numInits=*/5))) {
+    return failure();
+  }
+
+  constexpr int64_t kMaxBlockTopK = 512;
+  constexpr int64_t kMaxRatio = 32;
+  const int64_t ratio = getCompressRatio();
+  const int64_t budget = getTokenBudget();
+  if (ratio <= 0 || ratio > kMaxRatio || budget <= 0 || budget % ratio != 0) {
+    return emitOpError("compress_ratio (")
+           << ratio << ") must be in [1, " << kMaxRatio
+           << "] and token_budget (" << budget << ") a positive multiple of it";
+  }
+  if (budget / ratio > kMaxBlockTopK) {
+    return emitOpError("token_budget / compress_ratio must be at most ")
+           << kMaxBlockTopK << ", got " << budget / ratio;
+  }
+  const float epsilon = getEpsilon().convertToFloat();
+  if (!std::isfinite(epsilon) || epsilon < 0.0f) {
+    return emitOpError("epsilon must be finite and non-negative");
+  }
+
+  constexpr int64_t kAny = ShapedType::kDynamic;
+  constexpr int64_t kHeadSize = 128;
+  constexpr int64_t kMaxHeads = 8;
+  auto queryType = cast<ShapedType>(getQuery().getType());
+  Type elem = queryType.getElementType();
+  if (!elem.isF16() && !elem.isF32()) {
+    return emitOpError("query element type must be f16 or f32, got ") << elem;
+  }
+  if (queryType.getRank() != 2 || queryType.isDynamicDim(1)) {
+    return emitOpError("query must be rank 2 with a static width");
+  }
+  const int64_t width = queryType.getDimSize(1);
+  const bool packedKey = !getKey();
+  const int64_t numHeads =
+      packedKey ? width / kHeadSize - 1 : width / kHeadSize;
+  if (width % kHeadSize != 0 || numHeads < 1 || numHeads > kMaxHeads) {
+    return emitOpError("query width must be ")
+           << (packedKey ? "(N + 1)" : "N")
+           << " * 128 with 1 <= N <= " << kMaxHeads << ", got " << width;
+  }
+  const int64_t tokens = queryType.getDimSize(0);
+
+  auto cosType = cast<ShapedType>(getCosCache().getType());
+  const int64_t cosRank = cosType.getRank();
+  if ((cosRank != 2 && cosRank != 3) || cosType.isDynamicDim(cosRank - 1)) {
+    return emitOpError("cos_cache must be rank 2 or 3 with a static width");
+  }
+  const int64_t rotary = cosType.getDimSize(cosRank - 1);
+  if (rotary <= 0 || rotary % 2 != 0 || rotary > kHeadSize) {
+    return emitOpError("rotary width must be even and in (0, 128], got ")
+           << rotary;
+  }
+
+  auto stateType = cast<ShapedType>(getPastKeyState().getType());
+  if (stateType.getRank() != 3 || stateType.isDynamicDim(1) ||
+      stateType.isDynamicDim(2)) {
+    return emitOpError("past_key_state must be rank 3 with a static "
+                       "capacity and head size");
+  }
+  const int64_t batch = stateType.getDimSize(0);
+  const int64_t capacity = stateType.getDimSize(1);
+  const int64_t pending = 2 * ratio - 1;
+  if (capacity <= 0 || capacity > INT32_MAX) {
+    return emitOpError("state capacity must be in (0, INT32_MAX], got ")
+           << capacity;
+  }
+
+  Type i32 = IntegerType::get(getContext(), 32);
+  auto check = [&](Value v, StringRef name, Type expectedElem,
+                   ArrayRef<int64_t> expected) -> LogicalResult {
+    auto type = cast<ShapedType>(v.getType());
+    if (type.getElementType() != expectedElem) {
+      return emitOpError() << name << " must have element type " << expectedElem
+                           << ", got " << type.getElementType();
+    }
+    if (type.getRank() != static_cast<int64_t>(expected.size())) {
+      return emitOpError() << name << " must be rank " << expected.size()
+                           << ", got rank " << type.getRank();
+    }
+    for (auto [i, want] : llvm::enumerate(expected)) {
+      int64_t got = type.getDimSize(i);
+      if (want != kAny && got != ShapedType::kDynamic && got != want) {
+        return emitOpError() << name << " dim " << i << " must be " << want
+                             << ", got " << got;
+      }
+    }
+    return success();
+  };
+
+  SmallVector<int64_t> cacheShape = {kAny, rotary};
+  if (cosRank == 3) {
+    cacheShape.insert(cacheShape.begin(), batch);
+  }
+  const int64_t batchPlusOne = ShapedType::isDynamic(batch) ? kAny : batch + 1;
+  if (failed(check(getQueryNormWeight(), "query_norm_weight", elem,
+                   {kHeadSize})) ||
+      failed(check(getKeyNormWeight(), "key_norm_weight", elem, {kHeadSize})) ||
+      failed(check(getCosCache(), "cos_cache", elem, cacheShape)) ||
+      failed(check(getSinCache(), "sin_cache", elem, cacheShape)) ||
+      (getKey() && failed(check(getKey(), "key", elem, {tokens, kHeadSize}))) ||
+      failed(check(getCumulativeSequenceLengths(),
+                   "cumulative_sequence_lengths", i32, {batchPlusOne})) ||
+      failed(check(getPastSequenceLengths(), "past_sequence_lengths", i32,
+                   {batch})) ||
+      failed(check(getPastKeyState(), "past_key_state", elem,
+                   {batch, capacity, kHeadSize})) ||
+      failed(check(getPastKvBuffer(), "past_kv_buffer", elem,
+                   {batch, pending, kHeadSize})) ||
+      failed(check(getPastStateLengths(), "past_state_lengths", i32,
+                   {batch, 2})) ||
+      failed(check(getSelectedIndices(), "selected_indices", i32,
+                   {tokens, budget + ratio - 1})) ||
+      failed(check(getSelectedCounts(), "selected_counts", i32, {tokens})) ||
+      failed(check(getPresentKeyState(), "present_key_state", elem,
+                   {batch, capacity, kHeadSize})) ||
+      failed(check(getPresentKvBuffer(), "present_kv_buffer", elem,
+                   {batch, pending, kHeadSize})) ||
+      failed(check(getPresentStateLengths(), "present_state_lengths", i32,
+                   {batch, 2}))) {
+    return failure();
+  }
+  auto sinType = cast<ShapedType>(getSinCache().getType());
+  for (int64_t i = 0; i < cosRank; ++i) {
+    if (!cosType.isDynamicDim(i) && !sinType.isDynamicDim(i) &&
+        cosType.getDimSize(i) != sinType.getDimSize(i)) {
+      return emitOpError("sin_cache must have the shape of cos_cache");
+    }
+  }
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // MultiHeadAttentionOp:
 //   ins(query, [key, value, bias, key_padding_mask, attention_bias,
 //                past_key, past_value, past_sequence_length,
@@ -5552,6 +5717,122 @@ LogicalResult MlaAttentionOp::verify() {
       (!scalesOk(getKBScales(), nope) || !scalesOk(getVBScales(), dv)))
     return emitOpError("k_b_scales/v_b_scales must hold num_heads * dim * "
                        "(kv_lora_rank / block_size) elements");
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
+// SparsePagedAttentionOp: ins(query, key, value, key_cache, value_cache,
+//                             cumulative_sequence_length, past_seqlens,
+//                             block_table, selected_indices, selected_counts,
+//                             [attention_metadata])
+//                         outs(output, key_cache_out, value_cache_out)
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange SparsePagedAttentionOp::getDpsInitsMutable() {
+  return MutableOperandRange(
+      *this, /*start=*/getOutputMutable().getOperandNumber(), /*length=*/3);
+}
+
+void SparsePagedAttentionOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult SparsePagedAttentionOp::verify() {
+  // attention_metadata is a host-side hint, not a device compute operand.
+  if (failed(verifyDpsComputeOp(
+          *this,
+          {getQuery(), getKey(), getValue(), getKeyCache(), getValueCache(),
+           getCumulativeSequenceLength(), getPastSeqlens(), getBlockTable(),
+           getSelectedIndices(), getSelectedCounts(), getOutput(),
+           getKeyCacheOut(), getValueCacheOut()},
+          /*numInits=*/3))) {
+    return failure();
+  }
+
+  const int64_t numHeads = getNumHeads();
+  const int64_t kvNumHeads = getKvNumHeads();
+  if (numHeads <= 0 || kvNumHeads <= 0 || numHeads % kvNumHeads != 0 ||
+      numHeads / kvNumHeads > 16) {
+    return emitOpError("num_heads (")
+           << numHeads << ") must be a positive multiple of kv_num_heads ("
+           << kvNumHeads << ") with at most 16 query heads per KV head";
+  }
+  const float scale = getScale().convertToFloat();
+  if (!std::isfinite(scale) || scale < 0.0f) {
+    return emitOpError("scale must be finite and non-negative");
+  }
+
+  constexpr int64_t kAny = ShapedType::kDynamic;
+  auto queryType = cast<ShapedType>(getQuery().getType());
+  Type elem = queryType.getElementType();
+  if (!elem.isF16()) {
+    return emitOpError("query must be f16, got ") << elem;
+  }
+  if (queryType.getRank() != 2 || queryType.isDynamicDim(1) ||
+      queryType.getDimSize(1) % numHeads != 0) {
+    return emitOpError("query must be rank 2 with a static dim 1 that is a "
+                       "multiple of num_heads");
+  }
+  const int64_t headSize = queryType.getDimSize(1) / numHeads;
+  if (headSize != 128 && headSize != 256) {
+    return emitOpError("head size must be 128 or 256, got ") << headSize;
+  }
+  const int64_t tokens = queryType.getDimSize(0);
+
+  auto check = [&](Value v, StringRef name, Type expectedElem,
+                   ArrayRef<int64_t> expected) -> LogicalResult {
+    auto type = cast<ShapedType>(v.getType());
+    if (type.getElementType() != expectedElem) {
+      return emitOpError() << name << " must have element type " << expectedElem
+                           << ", got " << type.getElementType();
+    }
+    if (type.getRank() != static_cast<int64_t>(expected.size())) {
+      return emitOpError() << name << " must be rank " << expected.size()
+                           << ", got rank " << type.getRank();
+    }
+    for (auto [i, want] : llvm::enumerate(expected)) {
+      int64_t got = type.getDimSize(i);
+      if (want != kAny && got != ShapedType::kDynamic && got != want) {
+        return emitOpError() << name << " dim " << i << " must be " << want
+                             << ", got " << got;
+      }
+    }
+    return success();
+  };
+
+  Type i32 = IntegerType::get(getContext(), 32);
+  if (failed(check(getKeyCache(), "key_cache", elem,
+                   {kAny, kAny, kvNumHeads, headSize}))) {
+    return failure();
+  }
+  auto keyCacheType = cast<ShapedType>(getKeyCache().getType());
+  const SmallVector<int64_t> cacheShape = {keyCacheType.getDimSize(0),
+                                           keyCacheType.getDimSize(1),
+                                           kvNumHeads, headSize};
+  if (failed(check(getPastSeqlens(), "past_seqlens", i32, {kAny}))) {
+    return failure();
+  }
+  const int64_t batch =
+      cast<ShapedType>(getPastSeqlens().getType()).getDimSize(0);
+  const int64_t cuLen = ShapedType::isDynamic(batch) ? kAny : batch + 1;
+  if (failed(check(getValueCache(), "value_cache", elem, cacheShape)) ||
+      failed(check(getCumulativeSequenceLength(), "cumulative_sequence_length",
+                   i32, {cuLen})) ||
+      failed(check(getBlockTable(), "block_table", i32, {batch, kAny})) ||
+      failed(check(getSelectedIndices(), "selected_indices", i32,
+                   {tokens, kAny})) ||
+      failed(check(getSelectedCounts(), "selected_counts", i32, {tokens})) ||
+      failed(check(getKey(), "key", elem, {tokens, kvNumHeads * headSize})) ||
+      failed(
+          check(getValue(), "value", elem, {tokens, kvNumHeads * headSize})) ||
+      failed(
+          check(getOutput(), "output", elem, {tokens, numHeads * headSize})) ||
+      failed(check(getKeyCacheOut(), "key_cache_out", elem, cacheShape)) ||
+      failed(check(getValueCacheOut(), "value_cache_out", elem, cacheShape))) {
+    return failure();
+  }
   return success();
 }
 

@@ -68,6 +68,8 @@ add_library(OnnxToHip STATIC
   GatedDeltaNetConversion.cpp
   DynamicSparseAttentionConversion.cpp
   SparseAttentionIndexerConversion.cpp
+  PackedSparseAttentionIndexerConversion.cpp
+  SparsePagedAttentionConversion.cpp
   IndexerRotaryFold.cpp
   IndexerCountsFold.cpp
   DsaPrologueFold.cpp
@@ -150,6 +152,7 @@ add_library(OnnxToHip STATIC
   ClipConversion.cpp
   HardSigmoidConversion.cpp
   LogSoftmaxConversion.cpp
+  HardSwishConversion.cpp
 )
 
 add_dependencies(OnnxToHip

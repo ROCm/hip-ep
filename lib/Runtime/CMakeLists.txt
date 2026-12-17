@@ -378,6 +378,10 @@ if(NOT BUILD_MOCK_RUNTIME)
                        runtime_dynamic_sparse_attention.bc)
     compile_to_bitcode(real/sparse_attention_indexer.cpp
                        runtime_sparse_attention_indexer.bc)
+    compile_to_bitcode(real/packed_sparse_attention_indexer.cpp
+                       runtime_packed_sparse_attention_indexer.bc)
+    compile_to_bitcode(real/sparse_paged_attention.cpp
+                       runtime_sparse_paged_attention.bc)
     compile_to_bitcode(real/transpose.cpp runtime_transpose.bc)
     compile_to_bitcode(real/abs.cpp runtime_abs.bc)
     compile_to_bitcode(real/neg.cpp runtime_neg.bc)
@@ -492,6 +496,8 @@ if(NOT BUILD_MOCK_RUNTIME)
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_gated_delta_net.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_dynamic_sparse_attention.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_sparse_attention_indexer.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_packed_sparse_attention_indexer.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_sparse_paged_attention.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_transpose.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_abs.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_neg.bc
