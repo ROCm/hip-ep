@@ -3,8 +3,10 @@
  * Licensed under the MIT License.
  */
 
+#include "Conversion/TorchToHip/CastCodes.h"
 #include "Conversion/TorchToHip/Patterns.h"
 
+#include "hip/Conversion/HipConversionUtils.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -19,14 +21,6 @@ using namespace mlir;
 namespace Torch = mlir::torch::Torch;
 
 namespace {
-
-Value getHipContext(Operation *op) {
-  auto function = op->getParentOfType<func::FuncOp>();
-  if (!function || function.getNumArguments() == 0 ||
-      !isa<hip::ContextType>(function.getArgument(0).getType()))
-    return {};
-  return function.getArgument(0);
-}
 
 bool isStaticBooleanTensor(RankedTensorType type) {
   return type && type.hasStaticShape() && type.getElementType().isInteger(1);
@@ -47,9 +41,10 @@ class BooleanNotLowering : public OpConversionPattern<TorchOp> {
   LogicalResult
   matchAndRewrite(TorchOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    Value context = getHipContext(op);
-    if (!context)
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
       return op.emitOpError("requires a leading HIP context argument");
+    Value context = *ctxOrFailure;
     auto type =
         this->getTypeConverter()->template convertType<RankedTensorType>(
             op.getResult());
@@ -73,9 +68,10 @@ class BooleanBinaryLowering : public OpConversionPattern<TorchOp> {
   LogicalResult
   matchAndRewrite(TorchOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    Value context = getHipContext(op);
-    if (!context)
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
       return op.emitOpError("requires a leading HIP context argument");
+    Value context = *ctxOrFailure;
     auto lhs = dyn_cast<RankedTensorType>(adaptor.getSelf().getType());
     auto rhs = dyn_cast<RankedTensorType>(adaptor.getOther().getType());
     auto output =
@@ -109,9 +105,10 @@ class BooleanXorLowering : public OpConversionPattern<TorchOp> {
   LogicalResult
   matchAndRewrite(TorchOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    Value context = getHipContext(op);
-    if (!context)
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
       return op.emitOpError("requires a leading HIP context argument");
+    Value context = *ctxOrFailure;
     auto lhs = dyn_cast<RankedTensorType>(adaptor.getSelf().getType());
     auto rhs = dyn_cast<RankedTensorType>(adaptor.getOther().getType());
     auto output =
@@ -154,14 +151,14 @@ class IntegerExtremumLowering : public OpConversionPattern<TorchOp> {
   LogicalResult
   matchAndRewrite(TorchOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    Value context = getHipContext(op);
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
     auto lhsType = dyn_cast<RankedTensorType>(adaptor.getSelf().getType());
     auto rhsType = dyn_cast<RankedTensorType>(adaptor.getOther().getType());
     auto output =
         this->getTypeConverter()->template convertType<RankedTensorType>(
             op.getResult());
     SmallVector<int64_t> shape;
-    if (!context || !lhsType || !rhsType || !output ||
+    if (failed(ctxOrFailure) || !lhsType || !rhsType || !output ||
         !lhsType.hasStaticShape() || !rhsType.hasStaticShape() ||
         !output.hasStaticShape() || output.getRank() > 4 ||
         lhsType.getElementType() != rhsType.getElementType() ||
@@ -174,6 +171,7 @@ class IntegerExtremumLowering : public OpConversionPattern<TorchOp> {
       return rewriter.notifyMatchFailure(
           op, "requires same-dtype static I32/I64 broadcast tensors of rank at "
               "most four");
+    Value context = *ctxOrFailure;
     Location loc = op.getLoc();
     auto maskType =
         RankedTensorType::get(output.getShape(), rewriter.getI1Type());
@@ -195,16 +193,17 @@ class IsFiniteLowering : public OpConversionPattern<Torch::AtenIsfiniteOp> {
   LogicalResult
   matchAndRewrite(Torch::AtenIsfiniteOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    Value context = getHipContext(op);
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
     auto input = dyn_cast<RankedTensorType>(adaptor.getSelf().getType());
     auto output =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
-    if (!context || !input || !input.hasStaticShape() ||
+    if (failed(ctxOrFailure) || !input || !input.hasStaticShape() ||
         !isStaticBooleanTensor(output) ||
         input.getShape() != output.getShape() || input.getRank() > 4 ||
         (!input.getElementType().isF16() && !input.getElementType().isF32()))
       return rewriter.notifyMatchFailure(
           op, "requires static FP16/FP32 input of rank at most four");
+    Value context = *ctxOrFailure;
     Location loc = op.getLoc();
     Value absolute =
         hip::AbsOp::create(rewriter, loc, context, adaptor.getSelf(),
@@ -230,14 +229,15 @@ class SignLowering : public OpConversionPattern<Torch::AtenSignOp> {
   LogicalResult
   matchAndRewrite(Torch::AtenSignOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    Value context = getHipContext(op);
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
     auto input = dyn_cast<RankedTensorType>(adaptor.getSelf().getType());
     auto output =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
-    if (!context || !input || !input.hasStaticShape() || input != output ||
-        input.getRank() > 4)
+    if (failed(ctxOrFailure) || !input || !input.hasStaticShape() ||
+        input != output || input.getRank() > 4)
       return rewriter.notifyMatchFailure(
           op, "requires matching static tensors of rank at most four");
+    Value context = *ctxOrFailure;
     Type element = input.getElementType();
     bool floating = element.isF16() || element.isF32();
     if (!floating && !element.isSignlessInteger(32) &&
@@ -279,16 +279,16 @@ class TensorComparisonLowering : public OpConversionPattern<TorchOp> {
   LogicalResult
   matchAndRewrite(TorchOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    Value context = getHipContext(op);
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
     auto lhsType = dyn_cast<RankedTensorType>(adaptor.getSelf().getType());
     auto rhsType = dyn_cast<RankedTensorType>(adaptor.getOther().getType());
     auto output =
         this->getTypeConverter()->template convertType<RankedTensorType>(
             op.getResult());
     SmallVector<int64_t> shape;
-    if (!context || !lhsType || !rhsType || !lhsType.hasStaticShape() ||
-        !rhsType.hasStaticShape() || !isStaticBooleanTensor(output) ||
-        output.getRank() > 4 ||
+    if (failed(ctxOrFailure) || !lhsType || !rhsType ||
+        !lhsType.hasStaticShape() || !rhsType.hasStaticShape() ||
+        !isStaticBooleanTensor(output) || output.getRank() > 4 ||
         lhsType.getElementType() != rhsType.getElementType() ||
         !(lhsType.getElementType().isF16() ||
           lhsType.getElementType().isF32() ||
@@ -300,6 +300,7 @@ class TensorComparisonLowering : public OpConversionPattern<TorchOp> {
       return rewriter.notifyMatchFailure(
           op,
           "requires same-dtype static broadcast tensors of rank at most four");
+    Value context = *ctxOrFailure;
     Value lhs = adaptor.getSelf(), rhs = adaptor.getOther();
     if constexpr (Predicate == ScalarComparison::Greater ||
                   Predicate == ScalarComparison::GreaterEqual)
@@ -339,9 +340,10 @@ class ScalarComparisonLowering : public OpConversionPattern<TorchOp> {
   LogicalResult
   matchAndRewrite(TorchOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    Value context = getHipContext(op);
-    if (!context)
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
       return op.emitOpError("requires a leading HIP context argument");
+    Value context = *ctxOrFailure;
     auto input = dyn_cast<RankedTensorType>(adaptor.getSelf().getType());
     auto output =
         this->getTypeConverter()->template convertType<RankedTensorType>(
@@ -360,10 +362,10 @@ class ScalarComparisonLowering : public OpConversionPattern<TorchOp> {
       auto floatType =
           RankedTensorType::get(input.getShape(), rewriter.getF32Type());
       Value init = makeEmpty(rewriter, op.getLoc(), floatType);
-      constexpr int64_t float32Code = 1;
       comparedInput =
-          hip::CastOp::create(rewriter, op.getLoc(), context, comparedInput,
-                              init, rewriter.getI64IntegerAttr(float32Code))
+          hip::CastOp::create(
+              rewriter, op.getLoc(), context, comparedInput, init,
+              rewriter.getI64IntegerAttr(hip::pytorch::kCastFloat32))
               .getResult(0);
       element = rewriter.getF32Type();
     }
