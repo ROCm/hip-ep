@@ -24,6 +24,18 @@
 // A value is therefore cast down at most once and back up at most once, and
 // graph inputs and outputs stay f32.
 //
+// A module with QuantizeLinear / DequantizeLinear (QDQ) ops is converted
+// conservatively, so that the int8 path is untouched:
+//   * every op that reads a DequantizeLinear result (through layout ops), every
+//     op that produces a QuantizeLinear input (through layout ops), and the
+//     Q / DQ ops themselves are pinned: they stay exactly as they are;
+//   * the sweep above runs once as a dry run on the remaining ops. The ops
+//     between the pinned ones form float regions (connected through f32 / f16
+//     tensors); a region is converted, whole, only when the time its f16 ops
+//     are estimated to save is well above what its casts cost (see
+//     selectRegions). A float tail too small to pay for its casts stays f32.
+// A module without QDQ ops is converted exactly as before.
+//
 //===----------------------------------------------------------------------===//
 
 #include "hip/Dialect/Hip/Transforms/Passes.h"
@@ -38,9 +50,12 @@
 
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -104,11 +119,45 @@ constexpr llvm::StringLiteral kLayout[] = {"onnx.Reshape", "onnx.Transpose",
 // Ops that only read the shape of their operand: an f16 operand is left as is.
 constexpr llvm::StringLiteral kShapeReaders[] = {"onnx.Shape", "onnx.Size"};
 
-// Any quantization op makes the whole module off limits: the int8 path must
-// not change.
+// Time model behind the region choice of a module with QDQ ops. The rates are
+// measured on the GPU this option targets: f32 and f16 conv throughput, and
+// device-to-device copy bandwidth. An anchor takes the larger of its compute
+// time and its memory time, in f32 and in f16. A cast next to an anchor fuses
+// into the anchor's kernel, so it costs about one launch (3 us) and the tensor
+// it crosses is f32 in memory either way (see anchorGain).
+constexpr double kBandwidth = 214e9; // bytes/s
+constexpr double kF32SecPerFlop = 1.19e-13;
+constexpr double kF16SecPerFlop = 4.3e-14;
+constexpr double kCastLaunchSec = 3e-6;
+// A float region is kept when its f16 ops are estimated to save at least this
+// many times what its casts cost (the model is rough, and f16 accuracy is not
+// free), and at least kMinNetGainSec in all.
+constexpr double kMinGainOverCost = 2.0;
+constexpr double kMinNetGainSec = 50e-6;
+
+// Quantization ops other than plain QuantizeLinear / DequantizeLinear
+// (DynamicQuantizeLinear, QLinear*, *Integer) make the whole module off
+// limits: the int8 path must not change.
 bool isQuantOp(llvm::StringRef name) {
   return name.contains("Quant") || name.contains("QLinear") ||
          name.contains("Integer");
+}
+
+// The importer spells com.microsoft QuantizeLinear / DequantizeLinear as
+// onnx.Custom (see QdqConversion.cpp); both spellings are QDQ ops.
+bool isQdqNamed(Operation *op, llvm::StringRef nativeName,
+                llvm::StringRef functionName) {
+  llvm::StringRef name = op->getName().getStringRef();
+  if (name == nativeName)
+    return true;
+  auto fn = op->getAttrOfType<StringAttr>("function_name");
+  return name == "onnx.Custom" && fn && fn.getValue() == functionName;
+}
+bool isQ(Operation *op) {
+  return isQdqNamed(op, "onnx.QuantizeLinear", "QuantizeLinear");
+}
+bool isDQ(Operation *op) {
+  return isQdqNamed(op, "onnx.DequantizeLinear", "DequantizeLinear");
 }
 
 bool isHalfType(Type type) {
@@ -140,27 +189,45 @@ bool floatsToHalf(const float *src, size_t n, uint16_t *dst, MLIRContext *ctx) {
 
 class FuncConverter {
 public:
-  explicit FuncConverter(func::FuncOp func)
-      : func(func), ctx(func.getContext()), f16(Float16Type::get(ctx)),
-        f32(Float32Type::get(ctx)) {}
+  struct Stats {
+    unsigned anchors = 0, regionsKept = 0, regionsSkipped = 0;
+  };
 
-  void run() {
+  // \p qdq: the module has QDQ ops, see the file comment.
+  FuncConverter(func::FuncOp func, bool qdq)
+      : func(func), ctx(func.getContext()), f16(Float16Type::get(ctx)),
+        f32(Float32Type::get(ctx)), qdq(qdq) {}
+
+  Stats run() {
     if (!func.getBody().hasOneBlock())
-      return;
+      return stats;
     llvm::SmallVector<Operation *> ops;
     for (Operation &op : func.getBody().front())
       ops.push_back(&op);
+    if (qdq) {
+      pinQdqNeighbours(ops);
+      dry = true;
+      for (Operation *op : ops)
+        visit(op);
+      selectRegions(ops);
+      dry = false;
+      dryHalf.clear();
+      wanted.clear();
+    }
     for (Operation *op : ops)
       visit(op);
     for (Operation *constOp : replacedConstants)
       if (constOp->use_empty())
         constOp->erase();
+    return stats;
   }
 
 private:
   func::FuncOp func;
   MLIRContext *ctx;
   Type f16, f32;
+  bool qdq;
+  Stats stats;
   // f16 form of an f32 value: a cast, or the folded constant.
   llvm::DenseMap<Value, Value> halfOf;
   // f32 form of an f16 value.
@@ -171,9 +238,31 @@ private:
   // wantsHalf memo.
   llvm::DenseMap<Value, bool> wanted;
 
+  // QDQ modules. Ops that never convert: the Q / DQ ops and their neighbours.
+  llvm::DenseSet<Operation *> pinned;
+  llvm::DenseMap<Value, bool> feedsQ;
+  // The dry run decides what converts without touching the IR: results that
+  // would be f16, the converted ops, and the casts that would be emitted.
+  bool dry = false;
+  llvm::DenseSet<Value> dryHalf;
+  llvm::SmallVector<Operation *> converted;
+  llvm::SmallVector<Value> downCasts, upCasts;
+  llvm::DenseSet<Value> downSeen, upSeen;
+  // After the dry run: only these ops may convert.
+  bool restricted = false;
+  llvm::DenseSet<Operation *> allowed;
+
   static bool isTensorOf(Type type, Type elt) {
     auto tensor = dyn_cast<RankedTensorType>(type);
     return tensor && tensor.getElementType() == elt;
+  }
+
+  bool isHalf(Value v) {
+    return isTensorOf(v.getType(), f16) || dryHalf.count(v);
+  }
+
+  bool isPinned(Operation *op) {
+    return pinned.count(op) || (restricted && !allowed.count(op));
   }
 
   RankedTensorType withElement(Type type, Type elt) {
@@ -243,10 +332,16 @@ private:
   }
 
   // The f16 form of \p v for use by \p user: itself when already f16, the
-  // folded constant, or one cast shared by every user.
+  // folded constant, or one cast shared by every user. A dry run only notes
+  // the cast and returns \p v.
   Value getHalf(Value v, Operation *user) {
-    if (isTensorOf(v.getType(), f16))
+    if (isHalf(v))
       return v;
+    if (dry) {
+      if (!foldConstant(v) && downSeen.insert(v).second)
+        downCasts.push_back(v);
+      return v;
+    }
     auto it = halfOf.find(v);
     if (it != halfOf.end())
       return it->second;
@@ -264,8 +359,14 @@ private:
     return halfOf[v] = result;
   }
 
-  // The f32 form of the f16 value \p v for use by \p user.
+  // The f32 form of the f16 value \p v for use by \p user (\p v itself in a
+  // dry run, which only notes the cast).
   Value getFloat(Value v, Operation *user) {
+    if (dry) {
+      if (upSeen.insert(v).second)
+        upCasts.push_back(v);
+      return v;
+    }
     auto it = floatOf.find(v);
     if (it != floatOf.end())
       return it->second;
@@ -279,7 +380,7 @@ private:
     op->walk([&](Operation *inner) {
       for (OpOperand &use : inner->getOpOperands()) {
         Value v = use.get();
-        if (!isTensorOf(v.getType(), f16))
+        if (!isHalf(v))
           continue;
         if (op->isAncestor(v.getParentRegion()->getParentOp()))
           continue; // defined inside this op, never converted
@@ -298,7 +399,7 @@ private:
     for (OpOperand &use : v.getUses()) {
       Operation *user = use.getOwner();
       llvm::StringRef name = user->getName().getStringRef();
-      if (user->getParentOp() != func.getOperation())
+      if (user->getParentOp() != func.getOperation() || isPinned(user))
         result = false;
       else if (llvm::is_contained(kAnchors, name))
         continue;
@@ -350,7 +451,7 @@ private:
     llvm::SmallVector<unsigned> toHalf;
     for (auto [i, v] : llvm::enumerate(op->getOperands())) {
       Type type = v.getType();
-      if (isTensorOf(type, f16)) {
+      if (isHalf(v)) {
         hasHalf = true;
         continue;
       }
@@ -384,11 +485,22 @@ private:
     if (anchor && toHalf.empty() && !hasHalf)
       return false;
 
-    for (unsigned i : toHalf)
-      op->setOperand(i, getHalf(op->getOperand(i), op));
+    for (unsigned i : toHalf) {
+      Value half = getHalf(op->getOperand(i), op);
+      if (!dry)
+        op->setOperand(i, half);
+    }
     for (Value result : op->getResults())
-      if (isTensorOf(result.getType(), f32))
-        result.setType(withElement(result.getType(), f16));
+      if (isTensorOf(result.getType(), f32)) {
+        if (dry)
+          dryHalf.insert(result);
+        else
+          result.setType(withElement(result.getType(), f16));
+      }
+    if (dry)
+      converted.push_back(op);
+    else if (anchor)
+      ++stats.anchors;
     return true;
   }
 
@@ -403,6 +515,10 @@ private:
       return;
     if (llvm::is_contained(kShapeReaders, name))
       return;
+    if (isPinned(op)) {
+      makeIsland(op);
+      return;
+    }
     if (llvm::is_contained(kAnchors, name) && convert(op, /*anchor=*/true))
       return;
     const bool starts = llvm::is_contained(kLayout, name) &&
@@ -412,17 +528,204 @@ private:
       return;
     makeIsland(op);
   }
+
+  //===--------------------------------------------------------------------===//
+  // QDQ modules
+  //===--------------------------------------------------------------------===//
+
+  // Whether \p v is a DequantizeLinear result, possibly behind layout ops.
+  static bool fromDq(Value v) {
+    while (Operation *def = v.getDefiningOp()) {
+      if (isDQ(def))
+        return true;
+      if (!llvm::is_contained(kLayout, def->getName().getStringRef()) ||
+          def->getNumOperands() == 0)
+        return false;
+      v = def->getOperand(0);
+    }
+    return false;
+  }
+
+  // Whether \p v is a QuantizeLinear input, possibly behind layout ops.
+  bool toQ(Value v) {
+    auto it = feedsQ.find(v);
+    if (it != feedsQ.end())
+      return it->second;
+    bool result = false;
+    for (OpOperand &use : v.getUses()) {
+      Operation *user = use.getOwner();
+      if (use.getOperandNumber() == 0 &&
+          (isQ(user) ||
+           (llvm::is_contained(kLayout, user->getName().getStringRef()) &&
+            user->getNumResults() == 1 && toQ(user->getResult(0))))) {
+        result = true;
+        break;
+      }
+    }
+    return feedsQ[v] = result;
+  }
+
+  // The int8 path stays as it is: the Q and DQ ops, every op that reads a DQ
+  // result and every op that writes a Q input (layout ops in between included)
+  // are never converted. That keeps the operands the int8 planner matches.
+  void pinQdqNeighbours(llvm::ArrayRef<Operation *> ops) {
+    for (Operation *op : ops) {
+      bool pin = isQ(op) || isDQ(op);
+      for (Value v : op->getOperands())
+        pin |= fromDq(v);
+      for (Value v : op->getResults())
+        pin |= toQ(v);
+      if (pin)
+        pinned.insert(op);
+    }
+  }
+
+  static int64_t numElems(Type type) {
+    auto tensor = dyn_cast<RankedTensorType>(type);
+    if (!tensor)
+      return 1;
+    int64_t n = 1;
+    for (int64_t d : tensor.getShape())
+      n *= d == ShapedType::kDynamic ? 1 : d;
+    return n;
+  }
+
+  static int64_t dim(Type type, int64_t i) {
+    auto tensor = dyn_cast<RankedTensorType>(type);
+    if (!tensor || tensor.getRank() == 0)
+      return 1;
+    if (i < 0)
+      i += tensor.getRank();
+    int64_t d = tensor.getShape()[i];
+    return d == ShapedType::kDynamic ? 1 : d;
+  }
+
+  // Multiply-adds of an anchor, times 2.
+  static double anchorFlops(Operation *op) {
+    llvm::StringRef name = op->getName().getStringRef();
+    Type x = op->getOperand(0).getType(), w = op->getOperand(1).getType();
+    double out = numElems(op->getResult(0).getType());
+    if (name == "onnx.Conv")
+      return 2 * out * (numElems(w) / dim(w, 0));
+    if (name == "onnx.ConvTranspose")
+      return 2 * numElems(x) * (numElems(w) / dim(w, 0));
+    if (name == "onnx.Gemm")
+      return 2 * out * (numElems(x) / dim(op->getResult(0).getType(), 0));
+    return 2 * out * dim(x, -1); // MatMul
+  }
+
+  // Estimated seconds an anchor saves by running in f16: the larger of
+  // compute and memory time, in f32 minus in f16. A tensor that crosses the
+  // region boundary through a cast is read or written in f32 either way (the
+  // cast fuses into the anchor or costs its own pass), so it earns no memory
+  // saving; weights and tensors inside the region do.
+  double anchorGain(Operation *op) {
+    double bytes32 = 0, bytes16 = 0;
+    auto count = [&](Value v, bool boundary) {
+      if (!isa<RankedTensorType>(v.getType()))
+        return;
+      const double n = numElems(v.getType());
+      bytes32 += n * 4;
+      bytes16 += n * (boundary ? 4 : 2);
+    };
+    for (Value v : op->getOperands())
+      count(v, downSeen.count(v));
+    for (Value v : op->getResults())
+      count(v, upSeen.count(v));
+    const double flops = anchorFlops(op);
+    return std::max(flops * kF32SecPerFlop, bytes32 / kBandwidth) -
+           std::max(flops * kF16SecPerFlop, bytes16 / kBandwidth);
+  }
+
+  // A converted pointwise or layout op moves half the bytes of its f32 form,
+  // except at the region boundary (see anchorGain).
+  double pointwiseGain(Operation *op) {
+    double bytes = 0;
+    for (Value v : op->getOperands())
+      if (isa<RankedTensorType>(v.getType()) && !downSeen.count(v) &&
+          !isConstant(v))
+        bytes += numElems(v.getType()) * 2;
+    for (Value v : op->getResults())
+      if (isa<RankedTensorType>(v.getType()) && !upSeen.count(v))
+        bytes += numElems(v.getType()) * 2;
+    return bytes / kBandwidth;
+  }
+
+  static double castCost(Value) { return kCastLaunchSec; }
+
+  // Group the ops between the pinned int8 neighbourhoods into float regions
+  // (connected through f32 / f16 tensors, whatever the op), and keep the
+  // converted ops of each region whose anchors save kMinGainOverCost times the
+  // cost of the casts it needs. A region is kept or dropped whole: an islands
+  // chain such as MatMul, Softmax, MatMul is not left half converted, which
+  // would split what rocMLIR fuses.
+  void selectRegions(llvm::ArrayRef<Operation *> ops) {
+    llvm::DenseMap<Operation *, Operation *> parent;
+    for (Operation *op : ops)
+      if (op->getNumResults() != 0 && !pinned.count(op) &&
+          !isConstant(op->getResult(0)))
+        parent[op] = op;
+    auto find = [&](Operation *op) {
+      while (parent[op] != op)
+        op = parent[op] = parent[parent[op]];
+      return op;
+    };
+    for (auto &entry : parent)
+      for (Value v : entry.first->getOperands()) {
+        Operation *def = v.getDefiningOp();
+        if (def && parent.count(def) && isTensorOf(v.getType(), f32))
+          parent[find(entry.first)] = find(def);
+      }
+    llvm::DenseSet<Operation *> convertedSet(converted.begin(),
+                                             converted.end());
+    struct Region {
+      double gain = 0, cost = 0;
+      llvm::SmallVector<Operation *> ops;
+    };
+    llvm::DenseMap<Operation *, Region> regions;
+    for (Operation *op : converted) {
+      Region &r = regions[find(op)];
+      r.ops.push_back(op);
+      if (llvm::is_contained(kAnchors, op->getName().getStringRef()))
+        r.gain += anchorGain(op);
+      else
+        r.gain += pointwiseGain(op);
+    }
+    for (Value v : downCasts) {
+      llvm::SmallPtrSet<Operation *, 4> seen;
+      for (Operation *user : v.getUsers())
+        if (convertedSet.count(user) && seen.insert(find(user)).second)
+          regions[find(user)].cost += castCost(v);
+    }
+    for (Value v : upCasts)
+      if (Operation *def = v.getDefiningOp(); def && convertedSet.count(def))
+        regions[find(def)].cost += castCost(v);
+    for (auto &entry : regions) {
+      Region &r = entry.second;
+      if (r.gain >= kMinGainOverCost * r.cost &&
+          r.gain - r.cost >= kMinNetGainSec) {
+        allowed.insert(r.ops.begin(), r.ops.end());
+        ++stats.regionsKept;
+      } else {
+        ++stats.regionsSkipped;
+      }
+    }
+    restricted = true;
+  }
 };
 
 struct OnnxFp16ComputePass
     : public impl::OnnxFp16ComputePassBase<OnnxFp16ComputePass> {
   void runOnOperation() override {
     ModuleOp module = getOperation();
-    // Quantized and already half-precision models are left exactly as they
-    // are.
-    bool eligible = true;
+    // Models with a quantization op other than plain QuantizeLinear /
+    // DequantizeLinear, and already half-precision models, are left exactly
+    // as they are.
+    bool eligible = true, qdq = false;
     module.walk([&](Operation *op) {
-      if (isQuantOp(op->getName().getStringRef()))
+      if (isQ(op) || isDQ(op))
+        qdq = true;
+      else if (isQuantOp(op->getName().getStringRef()))
         eligible = false;
       for (Type type : op->getOperandTypes())
         eligible &= !isHalfType(type);
@@ -438,8 +741,12 @@ struct OnnxFp16ComputePass
     if (!eligible)
       return;
     for (auto func : module.getOps<func::FuncOp>())
-      if (!func.isDeclaration())
-        FuncConverter(func).run();
+      if (!func.isDeclaration()) {
+        FuncConverter::Stats stats = FuncConverter(func, qdq).run();
+        anchorsConverted += stats.anchors;
+        regionsKept += stats.regionsKept;
+        regionsSkipped += stats.regionsSkipped;
+      }
   }
 };
 
