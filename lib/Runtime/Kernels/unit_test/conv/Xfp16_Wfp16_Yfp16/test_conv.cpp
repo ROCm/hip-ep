@@ -9,7 +9,8 @@
  * (conv_window3x3_kernel), full and ragged, the shapes its gate turns away
  * (too few input channels, input channels not a multiple of 16, too few output
  * channels, a width that is not a multiple of 8, group 2, stride 2) and model
- * layers. Every shape runs with and without bias; the 3x3
+ * layers, and grids small enough for that kernel's split-K, which get a
+ * workspace. Every shape runs with and without bias; the 3x3
  * window shapes also run with tensors one element off a 16-byte boundary,
  * which that kernel's vector loads cannot take.
  *
@@ -39,6 +40,7 @@
 #include <initializer_list>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <string>
 #include <thread>
 #include <utility>
@@ -82,6 +84,7 @@ constexpr Shape kShapes[] = {
     {1, 128, 64, 20, 56, 3, 1, 1, 1, "window3x3", 1},  // 16x8 tiles, ragged rows
     {2, 128, 64, 8, 48, 3, 1, 1, 1, "window3x3", 1},   // 16x16 tile taller than the map
     {1, 128, 64, 20, 64, 3, 1, 1, 1, "window3x3", 1},  // ragged 8x32 strips
+    {1, 512, 64, 8, 8, 3, 1, 1, 1, "window3x3+splitk", 1}, // one block, Cin in two halves
     {1, 64, 64, 16, 16, 3, 1, 1, 1, "window", 1},      // too few input channels
     {1, 128, 96, 24, 8, 3, 1, 1, 1, "window3x3", 2},   // one image, three 8x8 tiles down the map
     {2, 128, 64, 4, 8, 3, 1, 1, 1, "window3x3", 2},    // map shorter than the 8x8 tile
@@ -90,6 +93,8 @@ constexpr Shape kShapes[] = {
     {2, 256, 128, 16, 16, 3, 1, 1, 1, "window3x3", 2}, // one 16x16 tile
     {1, 128, 256, 96, 24, 3, 1, 1, 1, "window3x3", 2}, // 128-row 8x24 strips
     {1, 128, 200, 16, 64, 3, 1, 1, 1, "window3x3", 2}, // 8x32, two fragment rows, ragged channel block
+    {2, 528, 128, 8, 8, 3, 1, 1, 1, "window3x3+splitk", 2},   // two images, prefetch, halves of 272 and 256
+    {1, 512, 128, 16, 16, 3, 1, 1, 1, "window3x3+splitk", 2}, // 16x16, two fragment rows, split
     {1, 128, 128, 12, 12, 3, 1, 1, 1, "window", 2},    // width not a multiple of 8
     {1, 136, 128, 16, 16, 3, 1, 1, 1, "window", 2},    // input channels not a multiple of 16
     {1, 128, 48, 16, 16, 3, 1, 1, 1, "window", 2},     // fewer than 64 output channels
@@ -509,14 +514,35 @@ ShapeData make_data(const Shape &s, uint64_t seed) {
   return d;
 }
 
+bool is_window3x3(const Shape &s) {
+  return std::string(s.expect).rfind("window3x3", 0) == 0;
+}
+
+bool is_split(const Shape &s) {
+  return std::string(s.expect).find("+splitk") != std::string::npos;
+}
+
+// hip_conv's split-K workspace for one case, grown on demand and reused across
+// its launches. Only the split-K shapes get one, so every other shape keeps the
+// pick it is written for whatever the device's CU count.
+struct Workspace {
+  std::unique_ptr<DeviceBytes> bytes;
+  static void *get(void *ctx, size_t n) {
+    auto &ws = static_cast<Workspace *>(ctx)->bytes;
+    if (!ws || ws->size() < n)
+      ws = std::make_unique<DeviceBytes>(n);
+    return ws->get();
+  }
+};
+
 int launch_conv(hipStream_t stream, const Shape &s, const void *x,
-                const void *w, const void *bias, void *y) {
+                const void *w, const void *bias, void *y, Workspace *ws) {
   const int64_t oh = out_extent(s.h, s.k, s.stride, s.pad);
   const int64_t ow = out_extent(s.w, s.k, s.stride, s.pad);
   return hip_conv(stream, x, w, bias, y, HIP_DTYPE_FLOAT16, 2, s.n, s.cin,
                   s.cout, s.h, s.w, 1, oh, ow, 1, s.k, s.k, 1, s.stride,
-                  s.stride, 1, s.pad, s.pad, 0, 1, 1, 1, s.group, nullptr,
-                  nullptr);
+                  s.stride, 1, s.pad, s.pad, 0, 1, 1, 1, s.group,
+                  ws ? &Workspace::get : nullptr, ws);
 }
 
 bool run_case(const Shape &s, const ShapeData &d, int with_bias,
@@ -545,10 +571,12 @@ bool run_case(const Shape &s, const ShapeData &d, int with_bias,
   HIP_CHECK(hipMemcpy(w_ptr, d.hw.data(), w_bytes, hipMemcpyHostToDevice));
   HIP_CHECK(hipMemcpy(d_b.get(), d.hb.data(), b_bytes, hipMemcpyHostToDevice));
 
+  Workspace workspace;
+  Workspace *ws = is_split(s) ? &workspace : nullptr;
   int status = 0;
   auto launch = [&]() {
     HIP_CHECK(hipMemset(d_y.get(), kFillByte, d_y.size()));
-    status = launch_conv(stream, s, x_ptr, w_ptr, b_ptr, y_ptr);
+    status = launch_conv(stream, s, x_ptr, w_ptr, b_ptr, y_ptr, ws);
     HIP_CHECK(hipStreamSynchronize(stream));
   };
   auto download = [&](std::vector<unsigned char> &out) {
@@ -571,10 +599,12 @@ bool run_case(const Shape &s, const ShapeData &d, int with_bias,
   const bool deterministic = status == 0 && first == second;
 
   // The 3x3 window kernel needs 16-byte aligned input and weights; turned
-  // away, a 3x3 unit-stride shape goes to the general window kernel.
-  const std::string expect = !misaligned               ? s.expect
-                             : std::string(s.expect) == "window3x3" ? "window"
-                                                                     : "";
+  // away, a 3x3 unit-stride shape goes to the general window kernel, which
+  // splits the same tiny grids.
+  const std::string expect = !misaligned        ? s.expect
+                             : !is_window3x3(s) ? ""
+                             : is_split(s)      ? "window+splitk"
+                                                : "window";
   // Under the controller the diagnostic always reaches its stderr file, so a
   // missing pick there means the case did not prove which kernel ran.
   const bool pick_ok = expect.empty() || pick == expect ||
@@ -631,7 +661,7 @@ bool run_case(const Shape &s, const ShapeData &d, int with_bias,
     result.row.time_ms = rotated_mean_ms(stream, copies, [&](int copy) {
       return launch_conv(stream, s, copies.part(copy, 0) + skew,
                          copies.part(copy, 1) + skew,
-                         with_bias ? copies.part(copy, 2) : nullptr, y_ptr);
+                         with_bias ? copies.part(copy, 2) : nullptr, y_ptr, ws);
     });
   }
   return pass;
@@ -644,14 +674,12 @@ bool run_shape(const Shape &s, uint64_t seed, hipStream_t stream) {
   bool ok = true;
   for (int with_bias : {1, 0})
     ok = run_case(s, d, with_bias, false, stream) && ok;
-  if (std::string(s.expect) == "window3x3")
+  if (is_window3x3(s))
     ok = run_case(s, d, 1, true, stream) && ok;
   return ok;
 }
 
-int cases_of(const Shape &s) {
-  return std::string(s.expect) == "window3x3" ? 3 : 2;
-}
+int cases_of(const Shape &s) { return is_window3x3(s) ? 3 : 2; }
 
 struct Options {
   int coverage = 3;
