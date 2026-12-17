@@ -59,6 +59,9 @@ const std::set<std::string> &supportedOps() {
         "DIV",
         "SCALE",
         "CLAMP",
+        // Sparse attention's indexer and mask (Qwen3.8, DeepSeek-V4).
+        "LIGHTNING_INDEXER",
+        "TOP_K_MASK",
         // Its experts' products.
         "MUL_MAT_ID",
         // DeepSeek-V4's and Qwen3.8's hyper-connections.
@@ -97,6 +100,12 @@ bool supports(const hipep_backend_split_desc &desc) {
   if (node.view_src >= 0 && !isView(op) && op != "SET_ROWS")
     return false;
   if (!isDenseType(node.type))
+    return false;
+  // One plane of picks' rows, and of a mask row or one a row.
+  if (op == "TOP_K_MASK" && node.src[0] >= 0 &&
+      (node.ne[2] != 1 || node.ne[3] != 1 ||
+       (tensorAt(desc, static_cast<size_t>(node.src[0])).ne[1] != 1 &&
+        tensorAt(desc, static_cast<size_t>(node.src[0])).ne[1] != node.ne[1])))
     return false;
   // F32 rows, or I32 ones by one vector of indices (GET_ROWS lowers no other
   // dense type).

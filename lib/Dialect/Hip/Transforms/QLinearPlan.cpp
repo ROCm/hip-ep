@@ -575,7 +575,10 @@ static std::optional<AsymmetricQLinearPlan> planMatMul(QLinearMatMulOp op,
   auto aType = dyn_cast<RankedTensorType>(op.getA().getType());
   auto bType = dyn_cast<RankedTensorType>(op.getB().getType());
   auto resultType = dyn_cast<RankedTensorType>(op.getOutput().getType());
-  if (!aType || !bType || !resultType || bType.isDynamicDim(1) ||
+  // The decomposition builds fixed-shape accumulators (tensor.empty) from A's
+  // and the result's types, so a dynamic M or K stays on the HIP kernel.
+  if (!aType || !bType || !resultType || !aType.hasStaticShape() ||
+      !resultType.hasStaticShape() || bType.isDynamicDim(1) ||
       (asymmetric && !bType.hasStaticShape()))
     return std::nullopt;
   Type aElement = aType.getElementType();

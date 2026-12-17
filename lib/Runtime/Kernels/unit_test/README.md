@@ -549,7 +549,9 @@ block size, indices shape) with `_compact`, `_zp` and `_signed` when set, or
 the fp8 scale granularity `_tensor` / `_row` / `_block`; its `config` is always
 `fixed:elementwise` and its `time_ms` 0.
 group_norm writes `N2_C40_HW1000_G8` (batch, channels, spatial, groups); its
-`config` is `fixed:<dtype>:<layout>:<workspace>:<inputs>:silu<0|1>`.
+`config` is `fixed:<dtype>:<layout>:<workspace>:<inputs>:silu<0|1>`, or
+`fixed:<dtype>:<layout>:<workspace>:<inputs>:ex:<activation>:<residual>` for a
+case through `hip_group_norm_ex`.
 conv writes `N2_Ci128_Co128_H8_W8_k3_s1_p1_g1` (batch, input and output
 channels, height, width, kernel, stride, pad, group) with `_nobias` and
 `_misaligned` when set; its `config` is `fixed:<pick>`, the kernel `hip_conv`

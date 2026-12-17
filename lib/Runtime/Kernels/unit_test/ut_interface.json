@@ -1574,7 +1574,7 @@
         "coverage_default": "3"
       },
       "custom": {
-        "selected_by": "any of --n --c --spatial --groups --layout --silu --workspace; the four geometry flags are then required",
+        "selected_by": "any of --n --c --spatial --groups --layout --silu --activation --residual --alpha --workspace; the four geometry flags are then required",
         "make_args": "ARGS",
         "params": [
           {
@@ -1625,7 +1625,38 @@
               1
             ],
             "exe_default": 0,
-            "description": "Fused SiLU activation."
+            "description": "Fused SiLU activation; 1 is --activation silu."
+          },
+          {
+            "name": "activation",
+            "flag": "--activation",
+            "type": "enum",
+            "choices": [
+              "none",
+              "silu",
+              "relu",
+              "leaky_relu"
+            ],
+            "exe_default": "none",
+            "description": "Fused activation. relu and leaky_relu run through hip_group_norm_ex."
+          },
+          {
+            "name": "residual",
+            "flag": "--residual",
+            "type": "int",
+            "choices": [
+              0,
+              1
+            ],
+            "exe_default": 0,
+            "description": "Fused residual tensor of the input's shape and layout, added before the activation (hip_group_norm_ex)."
+          },
+          {
+            "name": "alpha",
+            "flag": "--alpha",
+            "type": "float",
+            "exe_default": 0.01,
+            "description": "LeakyReLU slope, finite; an fp32 for every dtype."
           },
           {
             "name": "workspace",
@@ -1643,11 +1674,13 @@
         ],
         "constraints": [
           "c is a multiple of groups",
+          "--silu 1 combines only with --activation none",
           "unknown, duplicate, incomplete or unsupported arguments exit 2"
         ],
         "checks": [
           "n >= 1 and c >= 1 and spatial >= 1 and groups >= 1",
-          "c % groups == 0"
+          "c % groups == 0",
+          "silu == 0 or activation == 'none'"
         ]
       },
       "examples": [
@@ -1664,6 +1697,18 @@
             "groups": 32,
             "layout": "nchw",
             "silu": 1
+          }
+        },
+        {
+          "name": "instance_norm_residual_relu",
+          "values": {
+            "n": 1,
+            "c": 128,
+            "spatial": 16384,
+            "groups": 128,
+            "layout": "nchw",
+            "activation": "relu",
+            "residual": 1
           }
         }
       ],
@@ -1695,7 +1740,7 @@
         "coverage_default": "3"
       },
       "custom": {
-        "selected_by": "any of --n --c --spatial --groups --layout --silu --workspace; the four geometry flags are then required",
+        "selected_by": "any of --n --c --spatial --groups --layout --silu --activation --residual --alpha --workspace; the four geometry flags are then required",
         "make_args": "ARGS",
         "params": [
           {
@@ -1746,7 +1791,38 @@
               1
             ],
             "exe_default": 0,
-            "description": "Fused SiLU activation."
+            "description": "Fused SiLU activation; 1 is --activation silu."
+          },
+          {
+            "name": "activation",
+            "flag": "--activation",
+            "type": "enum",
+            "choices": [
+              "none",
+              "silu",
+              "relu",
+              "leaky_relu"
+            ],
+            "exe_default": "none",
+            "description": "Fused activation. relu and leaky_relu run through hip_group_norm_ex."
+          },
+          {
+            "name": "residual",
+            "flag": "--residual",
+            "type": "int",
+            "choices": [
+              0,
+              1
+            ],
+            "exe_default": 0,
+            "description": "Fused residual tensor of the input's shape and layout, added before the activation (hip_group_norm_ex)."
+          },
+          {
+            "name": "alpha",
+            "flag": "--alpha",
+            "type": "float",
+            "exe_default": 0.01,
+            "description": "LeakyReLU slope, finite; an fp32 for every dtype."
           },
           {
             "name": "workspace",
@@ -1764,11 +1840,13 @@
         ],
         "constraints": [
           "c is a multiple of groups",
+          "--silu 1 combines only with --activation none",
           "unknown, duplicate, incomplete or unsupported arguments exit 2"
         ],
         "checks": [
           "n >= 1 and c >= 1 and spatial >= 1 and groups >= 1",
-          "c % groups == 0"
+          "c % groups == 0",
+          "silu == 0 or activation == 'none'"
         ]
       },
       "examples": [
@@ -1785,6 +1863,18 @@
             "groups": 32,
             "layout": "nchw",
             "silu": 1
+          }
+        },
+        {
+          "name": "instance_norm_residual_relu",
+          "values": {
+            "n": 1,
+            "c": 128,
+            "spatial": 16384,
+            "groups": 128,
+            "layout": "nchw",
+            "activation": "relu",
+            "residual": 1
           }
         }
       ],
@@ -1816,7 +1906,7 @@
         "coverage_default": "3"
       },
       "custom": {
-        "selected_by": "any of --n --c --spatial --groups --layout --silu --workspace; the four geometry flags are then required",
+        "selected_by": "any of --n --c --spatial --groups --layout --silu --activation --residual --alpha --workspace; the four geometry flags are then required",
         "make_args": "ARGS",
         "params": [
           {
@@ -1867,7 +1957,38 @@
               1
             ],
             "exe_default": 0,
-            "description": "Fused SiLU activation."
+            "description": "Fused SiLU activation; 1 is --activation silu."
+          },
+          {
+            "name": "activation",
+            "flag": "--activation",
+            "type": "enum",
+            "choices": [
+              "none",
+              "silu",
+              "relu",
+              "leaky_relu"
+            ],
+            "exe_default": "none",
+            "description": "Fused activation. relu and leaky_relu run through hip_group_norm_ex."
+          },
+          {
+            "name": "residual",
+            "flag": "--residual",
+            "type": "int",
+            "choices": [
+              0,
+              1
+            ],
+            "exe_default": 0,
+            "description": "Fused residual tensor of the input's shape and layout, added before the activation (hip_group_norm_ex)."
+          },
+          {
+            "name": "alpha",
+            "flag": "--alpha",
+            "type": "float",
+            "exe_default": 0.01,
+            "description": "LeakyReLU slope, finite; an fp32 for every dtype."
           },
           {
             "name": "workspace",
@@ -1885,11 +2006,13 @@
         ],
         "constraints": [
           "c is a multiple of groups",
+          "--silu 1 combines only with --activation none",
           "unknown, duplicate, incomplete or unsupported arguments exit 2"
         ],
         "checks": [
           "n >= 1 and c >= 1 and spatial >= 1 and groups >= 1",
-          "c % groups == 0"
+          "c % groups == 0",
+          "silu == 0 or activation == 'none'"
         ]
       },
       "examples": [
@@ -1906,6 +2029,18 @@
             "groups": 32,
             "layout": "nchw",
             "silu": 1
+          }
+        },
+        {
+          "name": "instance_norm_residual_relu",
+          "values": {
+            "n": 1,
+            "c": 128,
+            "spatial": 16384,
+            "groups": 128,
+            "layout": "nchw",
+            "activation": "relu",
+            "residual": 1
           }
         }
       ],
@@ -1937,7 +2072,7 @@
         "coverage_default": "3"
       },
       "custom": {
-        "selected_by": "any of --n --c --spatial --groups --layout --silu --workspace; the four geometry flags are then required",
+        "selected_by": "any of --n --c --spatial --groups --layout --silu --activation --residual --alpha --workspace; the four geometry flags are then required",
         "make_args": "ARGS",
         "params": [
           {
@@ -1988,7 +2123,38 @@
               1
             ],
             "exe_default": 0,
-            "description": "Fused SiLU activation."
+            "description": "Fused SiLU activation; 1 is --activation silu."
+          },
+          {
+            "name": "activation",
+            "flag": "--activation",
+            "type": "enum",
+            "choices": [
+              "none",
+              "silu",
+              "relu",
+              "leaky_relu"
+            ],
+            "exe_default": "none",
+            "description": "Fused activation. relu and leaky_relu run through hip_group_norm_ex."
+          },
+          {
+            "name": "residual",
+            "flag": "--residual",
+            "type": "int",
+            "choices": [
+              0,
+              1
+            ],
+            "exe_default": 0,
+            "description": "Fused residual tensor of the input's shape and layout, added before the activation (hip_group_norm_ex)."
+          },
+          {
+            "name": "alpha",
+            "flag": "--alpha",
+            "type": "float",
+            "exe_default": 0.01,
+            "description": "LeakyReLU slope, finite; an fp32 for every dtype."
           },
           {
             "name": "workspace",
@@ -2006,11 +2172,13 @@
         ],
         "constraints": [
           "c is a multiple of groups",
+          "--silu 1 combines only with --activation none",
           "unknown, duplicate, incomplete or unsupported arguments exit 2"
         ],
         "checks": [
           "n >= 1 and c >= 1 and spatial >= 1 and groups >= 1",
-          "c % groups == 0"
+          "c % groups == 0",
+          "silu == 0 or activation == 'none'"
         ]
       },
       "examples": [
@@ -2027,6 +2195,18 @@
             "groups": 32,
             "layout": "nchw",
             "silu": 1
+          }
+        },
+        {
+          "name": "instance_norm_residual_relu",
+          "values": {
+            "n": 1,
+            "c": 128,
+            "spatial": 16384,
+            "groups": 128,
+            "layout": "nchw",
+            "activation": "relu",
+            "residual": 1
           }
         }
       ],
