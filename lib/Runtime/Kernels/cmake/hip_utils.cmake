@@ -18,6 +18,8 @@ get_filename_component(_HIP_UTILS_DIR "${CMAKE_CURRENT_LIST_FILE}" DIRECTORY)
 set(_MSVC_HIP_CMATH_WORKAROUND_HEADER
     "${_HIP_UTILS_DIR}/../include/msvc_hip_cmath_workaround.h"
     CACHE INTERNAL "MSVC 14.51 <cmath> shim for HIP compilation")
+set(_HIP_DEVICE_CACHE_KEY_SCRIPT "${_HIP_UTILS_DIR}/hip_device_cache_key.py"
+    CACHE INTERNAL "Launcher wrapper adding device code to the HIP cache key")
 
 #------------------------------------------------------------------------------
 # Configuration
@@ -96,6 +98,16 @@ if(WIN32)
         message(FATAL_ERROR "Could not find clang in ${HIP_PATH}/lib/llvm/bin or ${HIP_PATH}/bin")
     endif()
 
+    # Passed explicitly so a compiler launcher (sccache) hashes the device
+    # bitcode libraries the compile links.
+    find_path(HIP_DEVICE_LIB_DIR ocml.bc
+        PATHS "${HIP_PATH}/amdgcn/bitcode" "${HIP_PATH}/lib/llvm/amdgcn/bitcode"
+        NO_DEFAULT_PATH
+    )
+    if(NOT HIP_DEVICE_LIB_DIR)
+        message(FATAL_ERROR "Could not find ocml.bc in ${HIP_PATH}/amdgcn/bitcode or ${HIP_PATH}/lib/llvm/amdgcn/bitcode")
+    endif()
+
     # Set paths (used as fallback if hip::host not available)
     set(HIP_INCLUDE_DIR "${HIP_PATH}/include")
     set(HIP_LIBRARY_DIR "${HIP_PATH}/lib")
@@ -104,6 +116,7 @@ if(WIN32)
     message(STATUS "[hip_utils] HIP_PATH: ${HIP_PATH}")
     message(STATUS "[hip_utils] hipcc: ${HIPCC_EXECUTABLE}")
     message(STATUS "[hip_utils] HIP clang: ${HIP_CLANG_EXECUTABLE}")
+    message(STATUS "[hip_utils] HIP device libs: ${HIP_DEVICE_LIB_DIR}")
     message(STATUS "[hip_utils] HIP_ARCHITECTURES: ${HIP_ARCHITECTURES}")
     if(TARGET hip::host)
         message(STATUS "[hip_utils] hip::host target available - using imported target")
@@ -221,6 +234,14 @@ function(_hip_compile_sources TARGET_NAME HIP_SOURCES INCLUDE_DIRS COMPILE_OPTS 
     # Compress the embedded HIP fatbin (clang-offload-bundler -compress).
     # Decompressed once by the HIP runtime at load; clang default is off.
     list(APPEND arch_flags "--offload-compress")
+    list(APPEND arch_flags "--hip-device-lib-path=${HIP_DEVICE_LIB_DIR}")
+
+    set(launcher "")
+    if(CMAKE_CXX_COMPILER_LAUNCHER)
+        find_package(Python3 COMPONENTS Interpreter REQUIRED)
+        set(launcher "${Python3_EXECUTABLE}" "${_HIP_DEVICE_CACHE_KEY_SCRIPT}"
+            ${CMAKE_CXX_COMPILER_LAUNCHER} --)
+    endif()
 
     # Build include flags
     # NOTE: -I and path are separate list items to handle paths with spaces
@@ -326,7 +347,7 @@ function(_hip_compile_sources TARGET_NAME HIP_SOURCES INCLUDE_DIRS COMPILE_OPTS 
             # Use generator expressions for config-specific flags
             add_custom_command(
                 OUTPUT ${output_obj}
-                COMMAND ${CMAKE_CXX_COMPILER_LAUNCHER} ${HIP_CLANG_EXECUTABLE}
+                COMMAND ${launcher} ${HIP_CLANG_EXECUTABLE}
                     -x hip -c "${source_abs}"
                     -o "${output_obj}"
                     -MMD -MF "${output_obj}.d" -MT "${output_obj}"
@@ -372,7 +393,7 @@ function(_hip_compile_sources TARGET_NAME HIP_SOURCES INCLUDE_DIRS COMPILE_OPTS 
 
             add_custom_command(
                 OUTPUT ${output_obj}
-                COMMAND ${CMAKE_CXX_COMPILER_LAUNCHER} ${HIP_CLANG_EXECUTABLE}
+                COMMAND ${launcher} ${HIP_CLANG_EXECUTABLE}
                     -x hip -c "${source_abs}"
                     -o "${output_obj}"
                     -MMD -MF "${output_obj}.d" -MT "${output_obj}"

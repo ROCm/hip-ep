@@ -57,6 +57,9 @@ class HipKernelDepfileTests(unittest.TestCase):
             compiler = hip_bin / name
             compiler.write_text(f"#!{sys.executable}\n" + FAKE_HIPCC)
             compiler.chmod(compiler.stat().st_mode | stat.S_IXUSR)
+        device_libs = self.root / "hip/amdgcn/bitcode"
+        device_libs.mkdir(parents=True)
+        (device_libs / "ocml.bc").write_bytes(b"")
         source = self.root / "src"
         source.mkdir()
         self.header = source / "kernel_common.h"
