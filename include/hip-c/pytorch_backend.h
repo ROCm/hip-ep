@@ -85,7 +85,9 @@ hipep_pytorch_get_output_desc(const hipep_pytorch_executable *executable,
 
 /*
  * Bind caller-owned GPU buffers in graph input/output order. Buffers must
- * match their compiled descriptors. Output buffers must be disjoint.
+ * match their compiled descriptors. Output buffers must not overlap each
+ * other. An output may alias an input; it is computed into an internal
+ * staging buffer and copied back.
  * A null stream selects the HIP default stream. The graph synchronizes the
  * supplied stream before a successful return.
  */
