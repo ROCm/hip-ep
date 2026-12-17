@@ -8,6 +8,9 @@
 #include <mutex>
 
 #include "hip/Compiler/PluginRegistry.h"
+#ifdef ENABLE_ROCMLIRTRITON
+#include "hip/Compiler/RocMlir/TosaAttentionToRock.h"
+#endif
 #include "hip/Conversion/HipToLLVM/Passes.h"
 #include "hip/Conversion/OnnxToHip/Passes.h"
 #include "hip/Conversion/Passes.h"
@@ -203,6 +206,12 @@ inline void registerAllPasses() {
     // ggml-symbolize-shapes, convert-ggml-to-hip.
     mlir::ggml::registerGgmlTransformsPasses();
     mlir::hip::registerGgmlToHipPasses();
+#endif
+#ifdef ENABLE_ROCMLIRTRITON
+    // tosa-attention-to-rock: the step from the attention op of
+    // convert-hip-to-tosa to rock.attention. It names the rock dialect as a
+    // dependency, so the pass manager loads it.
+    mlir::hip::registerTosaAttentionToRockPass();
 #endif
     mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
       return mlir::hip::createOnnxLoopOutlinePass();
