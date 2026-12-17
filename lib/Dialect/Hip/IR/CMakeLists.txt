@@ -33,6 +33,7 @@ add_library(HipDialectIR STATIC
   HipTileExpandCanonicalize.cpp
   HipTransposeCanonicalize.cpp
   HipTransposeUnitDimCanonicalize.cpp
+  HipTransposeReshapeCanonicalize.cpp
   HipTransposeUtils.cpp
 )
 
