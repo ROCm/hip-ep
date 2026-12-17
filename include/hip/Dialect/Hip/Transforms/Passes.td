@@ -514,11 +514,31 @@ def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
     compiler later picks the compiled instance by the shape rule
     (pickWinogradInstance). The pass runs first in the rocMLIR fusion passes
     when Winograd is on.
+
+    The default (non-rocMLIR) flow runs it in the ONNX-to-HIP tail with
+    `resize-input` and `assign-configs`: there a `hip.resize` is its own
+    kernel anyway, so a conv that reads one loses nothing by running as
+    Winograd, and no later step assigns the configuration. `gate` picks the
+    shape gate: `rocmlir` (isProfitable, measured against the tuned rocMLIR
+    conv) or `none` (every eligible conv, to time the kernel against the
+    default flow's conv kernels).
   }];
   let options = [
     Option<"fuseResidual", "fuse-residual", "bool", /*default=*/"true",
            "Take a residual add (with an optional scale before it and an "
-           "activation after it) into the op">
+           "activation after it) into the op">,
+    Option<"gate", "gate", "std::string", /*default=*/"\"rocmlir\"",
+           "Shape gate: rocmlir (isProfitable) or none (every eligible "
+           "conv)">,
+    Option<"resizeInput", "resize-input", "bool", /*default=*/"false",
+           "Rewrite a conv that reads a hip.resize (the default flow runs "
+           "the resize as its own kernel)">,
+    Option<"assignConfigs", "assign-configs", "bool", /*default=*/"false",
+           "Pick each new op's compiled instance (assignWinogradConfigs) "
+           "here instead of in a later compiler step">,
+    Option<"logConfigs", "log-configs", "bool", /*default=*/"false",
+           "With assign-configs, print one [winograd] config line per "
+           "distinct conv to stderr">
   ];
   let dependentDialects = ["mlir::hip::HipDialect"];
 }

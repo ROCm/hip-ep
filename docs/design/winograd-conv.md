@@ -12,13 +12,16 @@ It needs WMMA, so it exists for gfx1151 and the gfx12 family only. gfx1151 runs
 Winograd by default; the gfx12 family only with `HIPDNN_EP_WINOGRAD=1`, and that
 path is untested (no CI slice ships gfx12). `HIPDNN_EP_WINOGRAD=0` turns it off.
 
+The default (non-rocMLIR) flow runs the same kernel when `HIPDNN_EP_WINOGRAD=1`
+is set; there it is opt-in (see "Default flow").
+
 ## Pipeline
 
 1. `hip-winograd-conv` (first in the rocMLIR fusion passes) rewrites an
    eligible `hip.conv`, with the activation and residual tail that alone
    consume it, into `hip.winograd_conv`.
 2. After the fusion passes, `assignWinogradConfigs`
-   (`lib/Compiler/WinogradKernel.cpp`) records each op's configuration
+   (`lib/Dialect/Hip/Transforms/WinogradKernel.cpp`) records each op's configuration
    (`waves`, `fold_at_end`, `full_transform`), `shape_class` and
    `input_guard_bytes` (16).
 3. After bufferization, `hip-winograd-guard-inputs` makes sure each conv's
@@ -30,6 +33,34 @@ path is untested (no CI slice ships gfx12). `HIPDNN_EP_WINOGRAD=0` turns it off.
    scaled, see "Value range"),
    kept in the op state. Each call then launches the instance through
    `hip_winograd_f23_conv_f16`. Nothing is built or timed at compile time.
+
+## Default flow
+
+Steps 3 and 4 (the input guard, the lowering, the runtime call and the
+kernels) are shared by both flows; only the rewrite differs. With
+`HIPDNN_EP_WINOGRAD=1`, the default flow adds `hip-winograd-conv` to the
+ONNX-to-HIP tail, after `hip-fold-batchnorm` (which rewrites conv filters) and
+before `hip-externalize-constants` (the pass takes only a `hip.constant`
+filter), with two options the rocMLIR flow leaves off:
+
+- `resize-input`: a conv that reads a `hip.resize` is rewritten too. The
+  default flow runs the resize as its own kernel either way, so the reason to
+  keep such a conv on rocMLIR (which reads the upsample as a view) does not
+  apply. A transpose, reshape or slice input still keeps the conv.
+- `assign-configs`: the pass assigns each new op's configuration
+  (`assignWinogradConfigs`) itself, since no later step of this flow does.
+
+The default flow has no compile-time device query, so Winograd is opt-in
+there: `HIPDNN_EP_WINOGRAD` unset or off leaves every conv on the default
+conv kernels. Set it only on gfx1151; on a GPU without the instances the
+first Winograd launch fails. The flag and the gate are recorded in the
+artifact target (`hip+winograd=<gate>`), so a cached artifact built with
+another setting is refused rather than reused.
+
+`HIPDNN_EP_WINOGRAD_GATE` picks the gate: `rocmlir` (default, `isProfitable`,
+which was measured against the tuned rocMLIR conv) or `none` (every eligible
+conv). `none` exists to time the kernel against the default flow's conv
+kernels, which are not the ones `isProfitable` was fitted to.
 
 ## Ahead-of-time instances
 
@@ -164,7 +195,8 @@ with a spatial side of at most 32. There is no accuracy gate: on real inputs
 Winograd moves model outputs by about as much as any other exact fp16 conv
 path.
 
-The rule (`pickWinogradInstance` in `lib/Compiler/WinogradKernel.cpp`) then
+The rule (`pickWinogradInstance` in
+`lib/Dialect/Hip/Transforms/WinogradKernel.cpp`) then
 picks the instance of each admitted conv by shape alone: `4,1,0` by default,
 `8,1,0` when N * C * K is 1.5M or more. `WinogradRuleUnit`
 (`test/unit/test_winograd_rule.cpp`) pins its picks.
@@ -209,7 +241,9 @@ of `+inf` is `+inf` and ReLU of `-inf` is 0.
 
 | Variable | Effect |
 |---|---|
-| `HIPDNN_EP_WINOGRAD` | unset: on for gfx1151; `0`: off; otherwise on wherever the kernels exist (gfx12 opt-in) |
+| `HIPDNN_EP_WINOGRAD` | rocMLIR flow: unset: on for gfx1151; `0`: off; otherwise on wherever the kernels exist (gfx12 opt-in). Default flow: on only when set and on (gfx1151 only) |
+| `HIPDNN_EP_WINOGRAD_GATE` | Default flow: the gate, `rocmlir` (default) or `none` |
+| `HIPDNN_EP_WINOGRAD_VERBOSE` | Default flow: print one `[winograd] config` line per distinct conv to stderr |
 
 Winograd changes which convolutions run as rocMLIR kernels, so the artifact
 target gets a `+winograd` suffix.
@@ -241,4 +275,6 @@ No switch forces an instance; the tests reach each one through the shape.
   second residual level, a tail of a conv outside the class): they stay
   separate ops after the `hip.winograd_conv`.
 - An activation on the conv input (prologue).
-- The default (non-rocMLIR) pipeline.
+- Default flow: a gate fitted to its own conv kernels (`none` and `rocmlir`
+  are the only choices), and a device query that would let it turn Winograd
+  on for gfx1151 by default.

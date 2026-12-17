@@ -212,6 +212,22 @@ bool winogradRequested(llvm::StringRef arch) {
 }
 
 #endif
+
+// The default flow has no compile-time device query, so its Winograd is
+// opt-in: HIPDNN_EP_WINOGRAD set and on. The kernels exist for gfx1151 only
+// (the gfx12 family is untested); set it on another GPU and the first
+// Winograd launch fails. See "Default flow" in docs/design/winograd-conv.md.
+bool defaultFlowWinogradRequested() {
+  return !hip_get_env("HIPDNN_EP_WINOGRAD").empty() &&
+         hip_env_is_on("HIPDNN_EP_WINOGRAD");
+}
+
+// The default flow's hip-winograd-conv gate (HIPDNN_EP_WINOGRAD_GATE):
+// rocmlir (isProfitable) unless set.
+std::string defaultFlowWinogradGate() {
+  std::string gate = hip_get_env("HIPDNN_EP_WINOGRAD_GATE");
+  return gate.empty() ? std::string("rocmlir") : gate;
+}
 } // namespace
 
 RocMlirSettings
@@ -270,6 +286,12 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
   (void)settings;
   (void)numCU;
 #endif
+  // The default flow's opt-in Winograd changes which convs run as
+  // hip.winograd_conv, and the gate which ones, so it is a different
+  // artifact too.
+  if (hip_get_env("HIPDNN_EP_PIPELINE").empty() &&
+      defaultFlowWinogradRequested())
+    return "hip+winograd=" + defaultFlowWinogradGate();
   return "";
 }
 
@@ -796,6 +818,14 @@ bool CompilerDriver::runMLIRPasses(
         mlir::hip::kDefaultExternalizeMinNumElements;
     onnxToHipOpts.skipConstantData = options.skip_constant_data;
     onnxToHipOpts.qmoeExpertOffload = options.qmoe_expert_offload;
+    // HIPDNN_EP_WINOGRAD=1: the gated fp16 3x3 convs run as the
+    // ahead-of-time Winograd kernels (gfx1151 only, opt-in on this flow).
+    // HIPDNN_EP_WINOGRAD_VERBOSE=1 prints each conv's configuration.
+    if (defaultFlowWinogradRequested()) {
+      onnxToHipOpts.winograd = true;
+      onnxToHipOpts.winogradGate = defaultFlowWinogradGate();
+      onnxToHipOpts.winogradLog = hip_env_is_on("HIPDNN_EP_WINOGRAD_VERBOSE");
+    }
 
     mlir::hip::buildOnnxToHipPipeline(pm, onnxToHipOpts, fileSystem_);
 
