@@ -45,7 +45,7 @@ int wrap_and(RuntimeState *state, void *a, void *b, void *output, int64_t a_n,
       state);
 
   if (!state || !a || !b || !output) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_and: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_and: null argument\n");
     return -1;
   }
 
@@ -73,7 +73,8 @@ int wrap_and(RuntimeState *state, void *a, void *b, void *output, int64_t a_n,
     const size_t needed = per_side * static_cast<size_t>((!lhs_eq_out ? 1 : 0) +
                                                          (!rhs_eq_out ? 1 : 0));
     if (hipdnn_ep_state_ensure_workspace(state, needed) != 0) {
-      fprintf(stderr, "[REAL] wrap_and: workspace ensure failed (%zu bytes)\n",
+      fprintf(stderr,
+              "error: [REAL] wrap_and: workspace ensure failed (%zu bytes)\n",
               needed);
       return -1;
     }
@@ -86,7 +87,8 @@ int wrap_and(RuntimeState *state, void *a, void *b, void *output, int64_t a_n,
       int rc = hip_expand(stream, a, ws_byte, in_a, 4, out_shape, 4,
                           HIP_DTYPE_UINT8);
       if (rc != 0) {
-        fprintf(stderr, "[REAL] wrap_and: hip_expand(a) failed (%d)\n", rc);
+        fprintf(stderr, "error: [REAL] wrap_and: hip_expand(a) failed (%d)\n",
+                rc);
         return -1;
       }
       a_use = ws_byte;
@@ -97,7 +99,8 @@ int wrap_and(RuntimeState *state, void *a, void *b, void *output, int64_t a_n,
       int rc = hip_expand(stream, b, ws_byte, in_b, 4, out_shape, 4,
                           HIP_DTYPE_UINT8);
       if (rc != 0) {
-        fprintf(stderr, "[REAL] wrap_and: hip_expand(b) failed (%d)\n", rc);
+        fprintf(stderr, "error: [REAL] wrap_and: hip_expand(b) failed (%d)\n",
+                rc);
         return -1;
       }
       b_use = ws_byte;

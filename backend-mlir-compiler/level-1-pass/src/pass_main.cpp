@@ -4,7 +4,8 @@
  */
 
 #include "MlirCompiler.h"
-#include "hip/Compiler/RocMlirArtifactTarget.h"
+#include "hip/Compiler/RocMlir/RocMlirArtifactTarget.h"
+#include "hip/debug_log.h"
 
 // Morphizen headers
 #include "hip/native_artifacts.h"
@@ -52,6 +53,9 @@ static CompilationConfig load_config(PassContext *ctx) {
   auto ep_ctx = ctx->get_session_config("ep.context_enable");
   bool epctxExport = ep_ctx.has_value() && ep_ctx.value() == "1";
   config.skipConstantData = !epctxExport;
+  const auto qmoe_offload = ctx->get_provider_option("qmoe_expert_offload");
+  config.qmoeExpertOffload =
+      !qmoe_offload.has_value() || hip_value_is_on(*qmoe_offload);
 
   // Single compile option selecting the per-model artifact format.
   //   "LLVM_IR" (default) -> OS-portable LLVM IR (.bc), JIT-loaded by the EP.
@@ -87,13 +91,27 @@ static CompilationConfig load_config(PassContext *ctx) {
               << " is not recognized; falling back to LLVM_IR.";
   }
 
+  // Provider option > env var > default, resolved once for the session and
+  // then used for the compile and the artifact metadata alike.
+  config.rocMlir = hip::compiler::resolveRocMlirSettings(
+      ctx->get_provider_option(hip::compiler::kRocMlirOption),
+      ctx->get_provider_option(hip::compiler::kRocMlirAutotuneOption));
+  MY_LOG(1) << "rocMLIR: " << (config.rocMlir.enabled ? "on" : "off")
+            << "; autotune='" << config.rocMlir.autotune << "' (from "
+            << (config.rocMlir.autotuneFromOption
+                    ? hip::compiler::kRocMlirAutotuneOption
+                    : hip::compiler::kRocMlirAutotuneEnv)
+            << ")";
+
   MY_LOG(1) << "Artifact format: "
             << (config.artifactFormat == ArtifactFormat::NATIVE ? "NATIVE"
                                                                 : "LLVM_IR")
             << "; skipConstantData="
             << (config.skipConstantData ? "true" : "false")
             << (epctxExport ? " (EPContext export -> constants file)"
-                            : " (streaming default)");
+                            : " (streaming default)")
+            << "; qmoeExpertOffload="
+            << (config.qmoeExpertOffload ? "true" : "false");
 
   return config;
 }
@@ -164,6 +182,7 @@ static int64_t normalizeDim(int64_t dim) {
 // the DLL sizes dynamic outputs in-graph at runtime via the output-allocator
 // callback.
 static std::string build_metadata_json(const CompilationArtifact &artifact,
+                                       const CompilationConfig &config,
                                        Graph &graph) {
   mlir_metadata::Metadata metadata;
   metadata.set_artifact_filename(artifact.filename);
@@ -172,9 +191,10 @@ static std::string build_metadata_json(const CompilationArtifact &artifact,
   // artifact and cannot drive the load decision).
   metadata.set_artifact_format(
       artifact.format == ArtifactFormat::NATIVE ? "NATIVE" : "LLVM_IR");
-  // Same process and env as the compile that just ran, so this is the arch
-  // CompilerDriver embedded rocMLIR kernels for (empty if it did not).
-  metadata.set_rocmlir_arch(hip::compiler::rocMlirArtifactTarget());
+  // The same session settings the compile that just ran used, so this is the
+  // arch CompilerDriver embedded rocMLIR kernels for (empty if it did not).
+  metadata.set_rocmlir_arch(
+      hip::compiler::rocMlirArtifactTarget(config.rocMlir));
 
   GraphRef graphRef(graph);
 
@@ -366,7 +386,7 @@ struct Level1MlirPass {
                record_elapsed(t_prev));
 
     // Step 5: Build metadata JSON from graph outputs
-    auto metadata_json = build_metadata_json(artifact, graph);
+    auto metadata_json = build_metadata_json(artifact, config, graph);
 
     TIMING_LOG("[Session] Build metadata JSON: %.3fs\n",
                record_elapsed(t_prev));

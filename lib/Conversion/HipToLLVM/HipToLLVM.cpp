@@ -5,7 +5,7 @@
 
 #include "HipToLLVMUtils.h"
 #include "hip/Conversion/HipToLLVM/Passes.h"
-#include "hip/Dialect/IR/RuntimeAccessOpInterface.h"
+#include "hip/Dialect/Hip/IR/RuntimeAccessOpInterface.h"
 
 #include "mlir/Conversion/ConvertToLLVM/ToLLVMInterface.h"
 #include "mlir/Dialect/Bufferization/Transforms/BufferViewFlowAnalysis.h"
@@ -18,7 +18,7 @@ namespace mlir {
 namespace hip {
 
 #define GEN_PASS_DEF_CONVERTHIPTOLLVMPASS
-#include "hip/Dialect/Transforms/Passes.h.inc"
+#include "hip/Dialect/Hip/Transforms/Passes.h.inc"
 
 namespace {
 
@@ -232,6 +232,7 @@ populateLoweringPatterns(LLVMTypeConverter &typeConverter,
   populateConvTransposeLoweringPatterns(typeConverter, patterns);
   populateMatmulLoweringPatterns(typeConverter, patterns);
   populateRocMlirLoweringPatterns(typeConverter, patterns);
+  populateWinogradConvLoweringPatterns(typeConverter, patterns);
   populateElementwiseLoweringPatterns(typeConverter, patterns);
   populatePowerLoweringPatterns(typeConverter, patterns);
   populateActivationLoweringPatterns(typeConverter, patterns);
@@ -251,9 +252,13 @@ populateLoweringPatterns(LLVMTypeConverter &typeConverter,
   populateCastLoweringPatterns(typeConverter, patterns);
   populateReduceLoweringPatterns(typeConverter, patterns);
   populateTransposeLoweringPatterns(typeConverter, patterns);
+  populateCopyOpsLoweringPatterns(typeConverter, patterns);
   populateRopeLoweringPatterns(typeConverter, patterns);
   populateGqaLoweringPatterns(typeConverter, patterns, hostScalars);
+  populateMlaAttentionLoweringPatterns(typeConverter, patterns);
+  populateGqaCachedLoweringPatterns(typeConverter, patterns);
   populateMultiHeadAttentionLoweringPatterns(typeConverter, patterns);
+  populatePagedAttentionLoweringPatterns(typeConverter, patterns);
   populateMatMulNBitsLoweringPatterns(typeConverter, patterns);
   populateDequantBnb4LoweringPatterns(typeConverter, patterns);
   populateQMoELoweringPatterns(typeConverter, patterns);
@@ -263,6 +268,9 @@ populateLoweringPatterns(LLVMTypeConverter &typeConverter,
   populateGemmLoweringPatterns(typeConverter, patterns);
   populateLinearAttentionLoweringPatterns(typeConverter, patterns);
   populateGatedDeltaNetLoweringPatterns(typeConverter, patterns);
+#ifdef HIPDNN_EP_BUILD_GGML
+  populateKQuantLoweringPatterns(typeConverter, patterns);
+#endif
   populateDynamicSparseAttentionLoweringPatterns(typeConverter, patterns);
   populateSparseAttentionIndexerLoweringPatterns(typeConverter, patterns);
   populateGraphLoweringPatterns(typeConverter, patterns);
@@ -286,6 +294,7 @@ populateLoweringPatterns(LLVMTypeConverter &typeConverter,
   populateModLoweringPatterns(typeConverter, patterns);
   populateSliceLoweringPatterns(typeConverter, patterns);
   populateScatterNDLoweringPatterns(typeConverter, patterns);
+  populateTensorScatterLoweringPatterns(typeConverter, patterns);
   populateNonZeroLoweringPatterns(typeConverter, patterns);
   populateNonMaxSuppressionLoweringPatterns(typeConverter, patterns);
   populateReadbackDimLoweringPatterns(typeConverter, patterns, hostScalars);
@@ -361,7 +370,12 @@ void ConvertHipToLLVMPass::runOnOperation() {
   DenseSet<Dialect *> seenDialects;
   SmallVector<Operation *> mappedInputOps;
   SmallVector<Value> scratches;
+  bool badWinogradInput = false;
   module.walk([&](Operation *op) {
+    // Checked on the unconverted IR: the pattern cannot see the producer of
+    // its input once that has been lowered.
+    if (auto conv = dyn_cast<WinogradConvOp>(op))
+      badWinogradInput |= failed(verifyWinogradConvInputGuard(conv));
     Dialect *dialect = op->getDialect();
     if (seenDialects.insert(dialect).second)
       populateDialectLowerings(dialect, typeConverter, alternatives, target);
@@ -371,6 +385,8 @@ void ConvertHipToLLVMPass::runOnOperation() {
       if (access.supportsHostMappedInputs())
         mappedInputOps.push_back(op);
   });
+  if (badWinogradInput)
+    return signalPassFailure();
 
   RuntimeAccessOverrides overrides(alternatives);
   llvm::erase_if(mappedInputOps, [&](Operation *op) {

@@ -5,15 +5,15 @@
 
 // Elementwise versus anchor pipeline selection, compiled for gfx1151 without
 // a GPU. The module holds two outlined kernels: a conv + add chain and a
-// mul + add chain that carries rock.elementwise. The marker has to survive
+// mul + add chain that carries rock.nongemm. The marker has to survive
 // HIP-to-TOSA and the rock high-level pipeline, because rocMLIR picks
-// buildElementwisePipeline by it. Both kernels then compile with the default
+// buildNonGemmPipeline by it. Both kernels then compile with the default
 // compile, the pointwise one with no perfConfig. A marked kernel whose
 // computation folds away, or that rocMLIR cannot compile, goes back to its
 // hip ops; with strictElementwise only the folded one does.
 
-#include "hip/Compiler/RocMlirKernelCompiler.h"
-#include "hip/Dialect/IR/HipDialect.h"
+#include "hip/Compiler/RocMlir/RocMlirKernelCompiler.h"
+#include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/InitAllPasses.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -60,7 +60,7 @@ func.func @rocMlir0(%in: tensor<1x8x8x8xf16>, %w: tensor<16x8x3x3xf16>,
 
 func.func @rocMlir1(%x: tensor<1x16x8x8xf16>, %y: tensor<1x16x8x8xf16>,
                     %z: tensor<1x16x8x8xf16>) -> tensor<1x16x8x8xf16>
-    attributes {rock.arch = "gfx1151", rock.elementwise, rock.kernel} {
+    attributes {rock.arch = "gfx1151", rock.nongemm, rock.kernel} {
   %ctx = ub.poison : !hip.context
   %em = tensor.empty() : tensor<1x16x8x8xf16>
   %m = hip.mul(%ctx) ins(%x, %y : tensor<1x16x8x8xf16>, tensor<1x16x8x8xf16>)
@@ -93,7 +93,7 @@ func.func @main_graph(%ctx: !hip.context, %in: tensor<1x8x8x8xf16>,
 // hip.max(%x, %x) is %x: the kernel has nothing left to compute once lowered.
 constexpr llvm::StringLiteral kFolded = R"mlir(
 func.func @rocMlir0(%x: tensor<1x16x8x8xf16>) -> tensor<1x16x8x8xf16>
-    attributes {rock.arch = "gfx1151", rock.elementwise, rock.kernel} {
+    attributes {rock.arch = "gfx1151", rock.nongemm, rock.kernel} {
   %ctx = ub.poison : !hip.context
   %e = tensor.empty() : tensor<1x16x8x8xf16>
   %r = hip.max(%ctx) ins(%x, %x : tensor<1x16x8x8xf16>, tensor<1x16x8x8xf16>)
@@ -115,7 +115,7 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x16x8x8xf16>)
 constexpr llvm::StringLiteral kUncompilable = R"mlir(
 func.func @rocMlir0(%x: tensor<1x16x8x8xi64>, %y: tensor<1x16x8x8xi64>)
     -> tensor<1x16x8x8xi64>
-    attributes {rock.arch = "gfx1151", rock.elementwise, rock.kernel} {
+    attributes {rock.arch = "gfx1151", rock.nongemm, rock.kernel} {
   %ctx = ub.poison : !hip.context
   %e = tensor.empty() : tensor<1x16x8x8xi64>
   %r = hip.add(%ctx) ins(%x, %y : tensor<1x16x8x8xi64>, tensor<1x16x8x8xi64>)
@@ -190,16 +190,24 @@ int main() {
   mlir::OwningOpRef<mlir::ModuleOp> embedded = graph->clone();
 
   mlir::OwningOpRef<mlir::ModuleOp> tosaKernels =
-      mlir::hip::takeRocMlirKernelsAsTosaModule(*graph, "gfx1151");
+      mlir::hip::takeRocMlirKernelsAsTosaModule(*graph, "gfx1151",
+                                                /*numCU=*/20);
   check(static_cast<bool>(tosaKernels), "HIP-to-TOSA converts both kernels");
   if (!tosaKernels)
     return 1;
   auto tosaAnchor = tosaKernels->lookupSymbol<mlir::func::FuncOp>(anchorName);
   auto tosaPointwise =
       tosaKernels->lookupSymbol<mlir::func::FuncOp>(pointwiseName);
-  check(tosaAnchor && !tosaAnchor->hasAttr("rock.elementwise"),
+  auto numCU = tosaAnchor
+                   ? tosaAnchor->getAttrOfType<mlir::IntegerAttr>("rock.num_cu")
+                   : mlir::IntegerAttr();
+  check(numCU && numCU.getInt() == 20, "kernel carries rock.num_cu");
+  check(tosaAnchor && tosaAnchor->hasAttr("rock.enable_splitk_for_tuning") ==
+                          mlir::hip::rocMlirSplitKTuningEnabled(),
+        "rock.enable_splitk_for_tuning follows HIPDNN_EP_ROCMLIR_SPLITK");
+  check(tosaAnchor && !tosaAnchor->hasAttr("rock.nongemm"),
         "conv kernel has no marker after HIP-to-TOSA");
-  check(tosaPointwise && tosaPointwise->hasAttr("rock.elementwise"),
+  check(tosaPointwise && tosaPointwise->hasAttr("rock.nongemm"),
         "marker survives HIP-to-TOSA");
 
   compileKernel(*tosaKernels, anchorName, /*elementwise=*/false, "conv kernel");

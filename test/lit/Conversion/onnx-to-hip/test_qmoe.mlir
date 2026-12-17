@@ -276,4 +276,154 @@ module {
   // CHECK-LABEL: func.func @test_unsupported_bits
   // CHECK-NOT: hip.qmoe
   // CHECK: onnx.Custom
+
+  func.func @test_geglu(
+      %input: tensor<1x1x64xf16>,
+      %router: tensor<1x8xf16>,
+      %fc1_w: tensor<8x128x32xui8>,
+      %fc1_s: tensor<8x128x2xf16>,
+      %fc2_w: tensor<8x64x32xui8>,
+      %fc2_s: tensor<8x64x2xf16>) -> tensor<1x1x64xf16> {
+    %none = "onnx.NoValue"() {value} : () -> none
+    %Y = "onnx.Custom"(%input, %router, %fc1_w, %fc1_s, %none, %fc2_w, %fc2_s) {
+      function_name = "QMoE", domain_name = "com.microsoft",
+      activation_type = "geglu",
+      block_size = 32 : si64, expert_weight_bits = 4 : si64, k = 2 : si64,
+      normalize_routing_weights = 1 : si64, swiglu_fusion = 1 : si64,
+      use_sparse_mixer = 0 : si64
+    } : (tensor<1x1x64xf16>, tensor<1x8xf16>,
+         tensor<8x128x32xui8>, tensor<8x128x2xf16>, none,
+         tensor<8x64x32xui8>, tensor<8x64x2xf16>) -> tensor<1x1x64xf16>
+    return %Y : tensor<1x1x64xf16>
+  }
+
+  // CHECK-LABEL: func.func @test_geglu
+  // CHECK: hip.qmoe
+  // CHECK-SAME: activation_alpha = 1.000000e+00 : f32
+  // CHECK-SAME: activation_beta = 0.000000e+00 : f32
+  // CHECK-SAME: activation_type = "geglu"
+  // CHECK-SAME: expert_weight_bits = 4
+  // CHECK-SAME: swiglu_fusion = 1
+  // CHECK-SAME: swiglu_limit = 0x7F800000 : f32
+  // CHECK-NOT: onnx.Custom
+
+  func.func @test_geglu_unfused_rejected(
+      %input: tensor<1x1x64xf16>,
+      %router: tensor<1x8xf16>,
+      %fc1_w: tensor<8x128x32xui8>,
+      %fc1_s: tensor<8x128x2xf16>,
+      %fc2_w: tensor<8x64x32xui8>,
+      %fc2_s: tensor<8x64x2xf16>) -> tensor<1x1x64xf16> {
+    %none = "onnx.NoValue"() {value} : () -> none
+    %Y = "onnx.Custom"(%input, %router, %fc1_w, %fc1_s, %none, %fc2_w, %fc2_s) {
+      function_name = "QMoE", domain_name = "com.microsoft",
+      activation_type = "geglu", block_size = 32 : si64,
+      expert_weight_bits = 4 : si64, k = 2 : si64,
+      normalize_routing_weights = 1 : si64, swiglu_fusion = 0 : si64,
+      use_sparse_mixer = 0 : si64
+    } : (tensor<1x1x64xf16>, tensor<1x8xf16>,
+         tensor<8x128x32xui8>, tensor<8x128x2xf16>, none,
+         tensor<8x64x32xui8>, tensor<8x64x2xf16>) -> tensor<1x1x64xf16>
+    return %Y : tensor<1x1x64xf16>
+  }
+
+  // CHECK-LABEL: func.func @test_geglu_unfused_rejected
+  // CHECK-NOT: hip.qmoe
+  // CHECK: onnx.Custom
+
+  func.func @test_relu2_fused_rejected(
+      %input: tensor<1x1x64xf16>,
+      %router: tensor<1x8xf16>,
+      %fc1_w: tensor<8x128x32xui8>,
+      %fc1_s: tensor<8x128x2xf16>,
+      %fc2_w: tensor<8x64x32xui8>,
+      %fc2_s: tensor<8x64x2xf16>) -> tensor<1x1x64xf16> {
+    %none = "onnx.NoValue"() {value} : () -> none
+    %Y = "onnx.Custom"(%input, %router, %fc1_w, %fc1_s, %none, %fc2_w, %fc2_s) {
+      function_name = "QMoE", domain_name = "com.microsoft",
+      activation_type = "relu2", block_size = 32 : si64,
+      expert_weight_bits = 4 : si64, k = 2 : si64,
+      normalize_routing_weights = 1 : si64, swiglu_fusion = 1 : si64,
+      use_sparse_mixer = 0 : si64
+    } : (tensor<1x1x64xf16>, tensor<1x8xf16>,
+         tensor<8x128x32xui8>, tensor<8x128x2xf16>, none,
+         tensor<8x64x32xui8>, tensor<8x64x2xf16>) -> tensor<1x1x64xf16>
+    return %Y : tensor<1x1x64xf16>
+  }
+
+  // CHECK-LABEL: func.func @test_relu2_fused_rejected
+  // CHECK-NOT: hip.qmoe
+  // CHECK: onnx.Custom
+
+  func.func @test_unknown_fused_activation_rejected(
+      %input: tensor<1x1x64xf16>,
+      %router: tensor<1x8xf16>,
+      %fc1_w: tensor<8x128x32xui8>,
+      %fc1_s: tensor<8x128x2xf16>,
+      %fc2_w: tensor<8x64x32xui8>,
+      %fc2_s: tensor<8x64x2xf16>) -> tensor<1x1x64xf16> {
+    %none = "onnx.NoValue"() {value} : () -> none
+    %Y = "onnx.Custom"(%input, %router, %fc1_w, %fc1_s, %none, %fc2_w, %fc2_s) {
+      function_name = "QMoE", domain_name = "com.microsoft",
+      activation_type = "mish", block_size = 32 : si64,
+      expert_weight_bits = 4 : si64, k = 2 : si64,
+      normalize_routing_weights = 1 : si64, swiglu_fusion = 1 : si64,
+      use_sparse_mixer = 0 : si64
+    } : (tensor<1x1x64xf16>, tensor<1x8xf16>,
+         tensor<8x128x32xui8>, tensor<8x128x2xf16>, none,
+         tensor<8x64x32xui8>, tensor<8x64x2xf16>) -> tensor<1x1x64xf16>
+    return %Y : tensor<1x1x64xf16>
+  }
+
+  // CHECK-LABEL: func.func @test_unknown_fused_activation_rejected
+  // CHECK-NOT: hip.qmoe
+  // CHECK: onnx.Custom
+
+  func.func @test_geglu_odd_fc1_rejected(
+      %input: tensor<1x1x64xf16>,
+      %router: tensor<1x8xf16>,
+      %fc1_w: tensor<8x129x32xui8>,
+      %fc1_s: tensor<8x129x2xf16>,
+      %fc2_w: tensor<8x64x32xui8>,
+      %fc2_s: tensor<8x64x2xf16>) -> tensor<1x1x64xf16> {
+    %none = "onnx.NoValue"() {value} : () -> none
+    %Y = "onnx.Custom"(%input, %router, %fc1_w, %fc1_s, %none, %fc2_w, %fc2_s) {
+      function_name = "QMoE", domain_name = "com.microsoft",
+      activation_type = "geglu",
+      block_size = 32 : si64, expert_weight_bits = 4 : si64, k = 2 : si64,
+      normalize_routing_weights = 1 : si64, swiglu_fusion = 1 : si64,
+      use_sparse_mixer = 0 : si64
+    } : (tensor<1x1x64xf16>, tensor<1x8xf16>,
+         tensor<8x129x32xui8>, tensor<8x129x2xf16>, none,
+         tensor<8x64x32xui8>, tensor<8x64x2xf16>) -> tensor<1x1x64xf16>
+    return %Y : tensor<1x1x64xf16>
+  }
+
+  // CHECK-LABEL: func.func @test_geglu_odd_fc1_rejected
+  // CHECK-NOT: hip.qmoe
+  // CHECK: onnx.Custom
+
+  func.func @test_geglu_bf16_fc2_scale_rejected(
+      %input: tensor<1x1x64xf16>,
+      %router: tensor<1x8xf16>,
+      %fc1_w: tensor<8x128x32xui8>,
+      %fc1_s: tensor<8x128x2xf16>,
+      %fc2_w: tensor<8x64x32xui8>,
+      %fc2_s: tensor<8x64x2xbf16>) -> tensor<1x1x64xf16> {
+    %none = "onnx.NoValue"() {value} : () -> none
+    %Y = "onnx.Custom"(%input, %router, %fc1_w, %fc1_s, %none, %fc2_w, %fc2_s) {
+      function_name = "QMoE", domain_name = "com.microsoft",
+      activation_type = "geglu",
+      block_size = 32 : si64, expert_weight_bits = 4 : si64, k = 2 : si64,
+      normalize_routing_weights = 1 : si64, swiglu_fusion = 1 : si64,
+      use_sparse_mixer = 0 : si64
+    } : (tensor<1x1x64xf16>, tensor<1x8xf16>,
+         tensor<8x128x32xui8>, tensor<8x128x2xf16>, none,
+         tensor<8x64x32xui8>, tensor<8x64x2xbf16>) -> tensor<1x1x64xf16>
+    return %Y : tensor<1x1x64xf16>
+  }
+
+  // CHECK-LABEL: func.func @test_geglu_bf16_fc2_scale_rejected
+  // CHECK-NOT: hip.qmoe
+  // CHECK: onnx.Custom
 }

@@ -59,3 +59,31 @@ def test_scaled_silu(model_runner, model_shape, run_shape, dtype, alpha, scale):
         compare_outputs(actual, expected, atol=1e-3, rtol=1e-3)
     else:
         compare_outputs(actual, expected, atol=1e-6, rtol=1e-5)
+
+
+def _swish_f16(z):
+    """z * sigmoid(z) with sigmoid and the product each rounded to f16."""
+    zf = z.astype(np.float32)
+    sig = (1.0 / (1.0 + np.exp(-zf))).astype(np.float16).astype(np.float32)
+    return (zf * sig).astype(np.float16)
+
+
+def test_scaled_silu_rounds_z(model_runner):
+    """z = alpha * x is rounded to f16 before the swish, as Mul + Swish does.
+
+    alpha = 0.1 is not a power of two, so z is inexact and rounding it changes
+    the output; the tolerance-based cases above use 0.25 and cannot tell."""
+    alpha = 0.1
+    model = _make_model([4, 1024], np.float16, alpha, None)
+    x = np.random.default_rng(7).uniform(-8, 8, [4, 1024]).astype(np.float16)
+    actual, _ = model_runner.run_sample(model, [x])
+    z = np.float32(np.float16(alpha)) * x.astype(np.float32)
+    two_step = _swish_f16(z.astype(np.float16))
+    # The same swish multiplying by the unrounded z.
+    zr = z.astype(np.float16).astype(np.float32)
+    sig = (1.0 / (1.0 + np.exp(-zr))).astype(np.float16).astype(np.float32)
+    one_step = (z * sig).astype(np.float16)
+    assert not np.array_equal(one_step, two_step), (
+        "inputs do not separate the two roundings"
+    )
+    np.testing.assert_array_equal(np.asarray(actual[0]), two_step)

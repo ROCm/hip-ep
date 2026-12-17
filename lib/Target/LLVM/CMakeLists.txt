@@ -107,7 +107,16 @@ if(HIPDNN_EP_ENABLE_NATIVE_ARTIFACTS)
   endif()
 
   # LLVMDTLTO was split from LLVMLTO in LLVM 22.1; link it when present.
-  find_library(LLVM_DTLTO_LIB NAMES LLVMDTLTO PATHS ${LLVM_LIBRARY_DIRS})
+  # Prefer the target: an in-tree LLVM defines it before the library file
+  # exists, and an installed LLVM package imports it.
+  if(TARGET LLVMDTLTO)
+    set(LLVM_DTLTO_LIB LLVMDTLTO)
+  else()
+    # find_library() does not search while a normal variable of the same name
+    # is set (CMP0125), so drop the empty default above first.
+    unset(LLVM_DTLTO_LIB)
+    find_library(LLVM_DTLTO_LIB NAMES LLVMDTLTO PATHS ${LLVM_LIBRARY_DIRS})
+  endif()
 endif()
 
 # Link against required libraries
