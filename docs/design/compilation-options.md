@@ -52,25 +52,32 @@ this field; the `hip-compiler` CLI exposes it as `--mode {LLVM_IR,NATIVE}`.
 
 ### rocMLIR selection
 
-Two EP provider options pick the rocMLIR path and its tuning mode per session.
+Three EP provider options pick the rocMLIR path, its tuning mode and its compute precision per session.
 Each overrides an env var, which keeps working for runs without the option.
 
 | Provider option | Env var | Values | Default |
 |-----------------|---------|--------|---------|
 | `rocmlir` | `HIPDNN_EP_ROCMLIR` | `""`, `0`, `false`, `off`, `no` (any case) are off; any other value is on | off (hipBLASLt/hipDNN/HIP library path) |
 | `rocmlir_autotune` | `HIPDNN_EP_ROCMLIR_AUTOTUNE` | `""`: consult the shipped problem-cache LUT, tune the quick space on a miss. `quick`, `full`, `exhaustive`: skip the LUT and tune that space. Anything else warns and tunes quick (still skipping the LUT). | `""` |
+| `rocmlir_precision` | `HIPDNN_EP_ROCMLIR_PRECISION` | `fp32` or `""`: compute as the model says. `fp16` (any case): run an fp32 model's Conv, ConvTranspose, MatMul and Gemm, and the pointwise ops between them, in f16 with f32 accumulation (pass `onnx-fp16-compute`); graph inputs and outputs stay f32. Anything else warns and stays fp32. | `fp32` |
 
-Precedence, the same for both keys: **provider option > env var > built-in
+Precedence, the same for all keys: **provider option > env var > built-in
 default**. An option that is present wins even when its value is empty, so
 `rocmlir_autotune` set to `""` selects LUT + quick whatever
 `HIPDNN_EP_ROCMLIR_AUTOTUNE` says. `HIP_ROCMLIR_SKIP_BENCHMARKING` still turns
-tuning off under either spelling. `rocmlir_autotune` has no effect unless
+tuning off under either spelling. `rocmlir_autotune` and `rocmlir_precision` have no effect unless
 rocMLIR is on.
+
+`rocmlir_precision=fp16` is opt-in and per model: it trades accuracy for speed
+and the user must validate the model. Weights are folded to f16 constants at
+compile time, softmax, normalization and reduction ops stay f32, a model with
+quantization ops or with f16/bf16 tensors is left untouched, and the artifact
+key gains `+fp16`.
 
 The level-1 pass resolves both once per session
 (`hip::compiler::resolveRocMlirSettings`) and sends the result to the compiler
 as the `rocmlir` table of `CompilationOptions` (`enabled`, `autotune`,
-`autotune_from_option`). The same resolved values choose the rocMLIR pipeline,
+`autotune_from_option`, `precision`). The same resolved values choose the rocMLIR pipeline,
 the autotune space and the LUT decision, and key the artifact through
 `Metadata.rocmlir_arch` (for example `gfx1151+autotune=quick`; see
 [compiler-runtime-contract.md](compiler-runtime-contract.md)). The custom op
@@ -145,7 +152,7 @@ options are set, one artifact per bucket (`model_compiled_b<N>`) through
 the ONNX bytecode (`model_onnx.mlirbc`) in the session file system and lists
 the buckets in `Metadata.specializations`, with `Metadata.source_bytecode`,
 `Metadata.batch_independent` and the rocMLIR settings the buckets were built
-with (`specialization_rocmlir`, `specialization_autotune`).
+with (`specialization_rocmlir`, `specialization_autotune`, `specialization_precision`).
 
 The options apply only to a model that qualifies
 (`dynamicBatchRefusal`): rocMLIR is on and every input's only dynamic dim is

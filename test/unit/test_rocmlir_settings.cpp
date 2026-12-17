@@ -147,11 +147,33 @@ void testAutotune() {
   setEnv("HIPDNN_EP_ROCMLIR_AUTOTUNE", nullptr);
 }
 
+void testPrecision() {
+  setEnv("HIPDNN_EP_ROCMLIR_PRECISION", nullptr);
+  check(resolveRocMlirSettings(kUnset, kUnset, kUnset).precision.empty(),
+        "no option, no env: fp32 (empty precision)");
+  check(resolveRocMlirSettings(kUnset, kUnset, opt("fp16")).precision == "fp16",
+        "rocmlir_precision=fp16 without the env var");
+  check(resolveRocMlirSettings(kUnset, kUnset, opt("FP16")).precision == "fp16",
+        "rocmlir_precision is case-insensitive");
+  check(resolveRocMlirSettings(kUnset, kUnset, opt("fp32")).precision.empty(),
+        "rocmlir_precision=fp32 is the default");
+  check(resolveRocMlirSettings(kUnset, kUnset, opt("bogus")).precision.empty(),
+        "unknown rocmlir_precision warns and stays fp32");
+
+  setEnv("HIPDNN_EP_ROCMLIR_PRECISION", "fp16");
+  check(resolveRocMlirSettings(kUnset, kUnset).precision == "fp16",
+        "no option: HIPDNN_EP_ROCMLIR_PRECISION decides");
+  check(resolveRocMlirSettings(kUnset, kUnset, opt("fp32")).precision.empty(),
+        "rocmlir_precision=fp32 beats HIPDNN_EP_ROCMLIR_PRECISION=fp16");
+  setEnv("HIPDNN_EP_ROCMLIR_PRECISION", nullptr);
+}
+
 } // namespace
 
 int main() {
   testEnable();
   testAutotune();
+  testPrecision();
   if (g_failures) {
     llvm::errs() << g_failures << " check(s) failed\n";
     return 1;

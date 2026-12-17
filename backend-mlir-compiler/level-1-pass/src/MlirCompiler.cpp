@@ -82,7 +82,8 @@ std::string build_compiler_options_json(const CompilationConfig &config) {
        << (config.rocMlir.enabled ? "true" : "false")
        << ", \"autotune\": " << json_string(config.rocMlir.autotune)
        << ", \"autotune_from_option\": "
-       << (config.rocMlir.autotuneFromOption ? "true" : "false") << "}";
+       << (config.rocMlir.autotuneFromOption ? "true" : "false")
+       << ", \"precision\": " << json_string(config.rocMlir.precision) << "}";
   if (!config.inputShapes.empty()) {
     json << ", \"input_shapes\": [";
     for (size_t i = 0; i < config.inputShapes.size(); ++i)
@@ -141,8 +142,10 @@ CompilationConfig MlirCompiler::loadConfig(const morphizen::PassContext &ctx) {
   // then used for the compile and the artifact metadata alike.
   config.rocMlir = hip::compiler::resolveRocMlirSettings(
       ctx.get_provider_option(hip::compiler::kRocMlirOption),
-      ctx.get_provider_option(hip::compiler::kRocMlirAutotuneOption));
+      ctx.get_provider_option(hip::compiler::kRocMlirAutotuneOption),
+      ctx.get_provider_option(hip::compiler::kRocMlirPrecisionOption));
   MY_LOG(1) << "rocMLIR: " << (config.rocMlir.enabled ? "on" : "off")
+            << "; precision='" << config.rocMlir.precision << "'"
             << "; autotune='" << config.rocMlir.autotune << "' (from "
             << (config.rocMlir.autotuneFromOption
                     ? hip::compiler::kRocMlirAutotuneOption

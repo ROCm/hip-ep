@@ -21,6 +21,9 @@ inline constexpr const char *kRocMlirOption = "rocmlir";
 inline constexpr const char *kRocMlirEnv = "HIPDNN_EP_ROCMLIR";
 inline constexpr const char *kRocMlirAutotuneOption = "rocmlir_autotune";
 inline constexpr const char *kRocMlirAutotuneEnv = "HIPDNN_EP_ROCMLIR_AUTOTUNE";
+inline constexpr const char *kRocMlirPrecisionOption = "rocmlir_precision";
+inline constexpr const char *kRocMlirPrecisionEnv =
+    "HIPDNN_EP_ROCMLIR_PRECISION";
 
 /// The rocMLIR selection one compile runs with, resolved once per session by
 /// resolveRocMlirSettings and then passed down explicitly: to CompilerDriver
@@ -39,17 +42,26 @@ struct RocMlirSettings {
   /// Where `autotune` came from, for warnings: the provider option or the
   /// env var.
   bool autotuneFromOption = false;
+  /// Compute precision of an fp32 model on the rocMLIR path: "" keeps fp32,
+  /// "fp16" runs Conv / ConvTranspose / MatMul / Gemm and the pointwise ops
+  /// between them in f16 behind casts (onnx-fp16-compute), graph inputs and
+  /// outputs staying f32. Always "" or "fp16": resolveRocMlirSettings maps
+  /// "fp32" to "" and warns about anything else.
+  std::string precision;
 };
 
 /// One rule for both keys: provider option > env var > built-in default.
 /// \p rocmlirOption and \p autotuneOption are the provider option values when
 /// the session set them, nullopt otherwise. A present option wins even when it
 /// is empty: `rocmlir_autotune` = "" selects LUT + quick over any env value.
+/// \p precisionOption likewise for `rocmlir_precision` (env
+/// HIPDNN_EP_ROCMLIR_PRECISION).
 /// `rocmlir` uses the env rule of hip_env_is_on ("", "0", "false", "off",
 /// "no" are off, anything else on).
-RocMlirSettings
-resolveRocMlirSettings(const std::optional<std::string> &rocmlirOption,
-                       const std::optional<std::string> &autotuneOption);
+RocMlirSettings resolveRocMlirSettings(
+    const std::optional<std::string> &rocmlirOption,
+    const std::optional<std::string> &autotuneOption,
+    const std::optional<std::string> &precisionOption = std::nullopt);
 
 /// What CompilerDriver embeds rocMLIR code objects for under \p settings, or
 /// "" when the rocMLIR path is off (settings.enabled false, or a build
@@ -59,13 +71,13 @@ resolveRocMlirSettings(const std::optional<std::string> &rocmlirOption,
 /// on, `+mha-split` (the static attention split, in every rocMLIR session),
 /// and `+attention[-f32=<bytes>][-mha=<scores>]` when attention merges: the
 /// f32 cutoff and the f16 prefill threshold follow in that order, and a zero
-/// value omits its part. There is no `+lut=` suffix, whether or not the shipped
-/// problem-cache LUT was consulted. The model cache / EPContext identity is
-/// derived from the graph alone, so an artifact that carries an arch-specific
-/// HSACO could otherwise be reused on a different GPU, or after the rocMLIR
-/// switch or the autotune space changes. The level-1 pass records this value
-/// and the custom op refuses a mismatch; both resolve \p settings from their
-/// session's provider options.
+/// value omits its part, then `+fp16` when the fp16 compute pass is on. There
+/// is no `+lut=` suffix, whether or not the shipped problem-cache LUT was
+/// consulted. The model cache / EPContext identity is derived from the graph
+/// alone, so an artifact that carries an arch-specific HSACO could otherwise be
+/// reused on a different GPU, or after the rocMLIR switch or the autotune space
+/// changes. The level-1 pass records this value and the custom op refuses a
+/// mismatch; both resolve \p settings from their session's provider options.
 std::string rocMlirArtifactTarget(const RocMlirSettings &settings);
 
 /// rocMlirArtifactTarget() with the compute-unit count taken from \p numCU

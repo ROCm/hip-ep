@@ -303,7 +303,8 @@ customop::ArtifactKind determine_artifact_kind(const std::string &format_str) {
 // artifact is reused regardless of GPU or the rocMLIR switch. One that embeds
 // rocMLIR code objects for another chip would load and then fail at the first
 // dispatch, and one built with the opposite rocmlir / HIPDNN_EP_ROCMLIR or
-// rocmlir_autotune / HIPDNN_EP_ROCMLIR_AUTOTUNE setting, another
+// rocmlir_autotune / HIPDNN_EP_ROCMLIR_AUTOTUNE or rocmlir_precision /
+// HIPDNN_EP_ROCMLIR_PRECISION setting, another
 // HIPDNN_EP_ROCMLIR_NO_ATTENTION or f32 attention cutoff, silently ignores the
 // switch. Refuse all of them instead of running a stale artifact. The current
 // target is resolved from this session's provider options, as the level-1
@@ -313,7 +314,8 @@ void check_rocmlir_arch(const morphizen::PassContext &context,
   const std::string current = hip::compiler::rocMlirArtifactTarget(
       hip::compiler::resolveRocMlirSettings(
           context.get_provider_option(hip::compiler::kRocMlirOption),
-          context.get_provider_option(hip::compiler::kRocMlirAutotuneOption)));
+          context.get_provider_option(hip::compiler::kRocMlirAutotuneOption),
+          context.get_provider_option(hip::compiler::kRocMlirPrecisionOption)));
   if (recorded == current)
     return;
   auto describe = [](const std::string &arch) {
@@ -321,7 +323,8 @@ void check_rocmlir_arch(const morphizen::PassContext &context,
   };
   LOG(FATAL) << "Cached MLIR artifact was compiled with " << describe(recorded)
              << ", but this session requests " << describe(current)
-             << " (provider options rocmlir / rocmlir_autotune, "
+             << " (provider options rocmlir / rocmlir_autotune / "
+                "rocmlir_precision, HIPDNN_EP_ROCMLIR_PRECISION / "
                 "HIPDNN_EP_ROCMLIR / HIPDNN_EP_ROCMLIR_AUTOTUNE / "
                 "HIPDNN_EP_ROCMLIR_SPLITK / HIPDNN_EP_ROCMLIR_NO_ATTENTION / "
                 "HIPDNN_EP_ROCMLIR_ATTENTION_F32_MIN_SCORE_BYTES / "
@@ -1167,6 +1170,7 @@ MlirCustomOp::compile_batch(int64_t batch) const {
     config.rocMlir.enabled = metadata_.specialization_rocmlir();
     config.rocMlir.autotune = metadata_.specialization_autotune();
     config.rocMlir.autotuneFromOption = true;
+    config.rocMlir.precision = metadata_.specialization_precision();
     for (const BatchInput &input : batch_inputs_)
       config.inputShapes.push_back(
           mlir_compiler_utils::inputShapeSpec(input.name, input.dims, batch));

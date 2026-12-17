@@ -226,6 +226,7 @@ compile_batch_specializations(PassContext *ctx, const CompilationConfig &config,
     out.set_source_bytecode(kSourceBytecodeName);
   out.set_specialization_rocmlir(config.rocMlir.enabled);
   out.set_specialization_autotune(config.rocMlir.autotune);
+  out.set_specialization_precision(config.rocMlir.precision);
   out.set_batch_independent(independent);
   return out;
 }

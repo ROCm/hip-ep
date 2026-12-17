@@ -40,6 +40,8 @@ message Metadata {
   // without rocMLIR would be as slow as the generic artifact.
   bool specialization_rocmlir = 9;
   string specialization_autotune = 10;
+  // "" or "fp16": rocmlir_precision of the compile.
+  string specialization_precision = 11;
 }
 
 message Specialization {
