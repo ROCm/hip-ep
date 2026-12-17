@@ -90,7 +90,7 @@ family reuse or the benchmark.
 
 They are stamped for the hipBLASLt of the 7.18 SDK (1.5.0, `4ecc89381`), the
 `therock_windows` SDK of `cmake/deps.txt`. `lut/gfx1150.json` was measured on
-a Strix Point iGPU.
+a Strix Point iGPU and `lut/gfx1151.json` on a Strix Halo CI runner.
 
 ## Runtime controls
 
