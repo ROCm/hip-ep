@@ -265,6 +265,9 @@ void prepareEntryPoint(mlir::ModuleOp module,
                        hipep_pytorch_executable &executable,
                        std::string &diagnostics) {
   auto entry = module.lookupSymbol<mlir::func::FuncOp>("main");
+  if (entry && module.lookupSymbol("main_graph"))
+    throw UnsupportedGraph(
+        "the module defines both main (Torch) and main_graph (HIP) entries");
   if (entry) {
     auto ctxType = mlir::hip::ContextType::get(module.getContext());
     if (mlir::failed(entry.insertArgument(0, ctxType, {}, entry.getLoc())))
