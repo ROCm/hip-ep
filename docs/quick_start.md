@@ -168,7 +168,10 @@ does not cover the in-tree LLVM build
 (`--cmake_extra_defines ENABLE_ROCMLIRTRITON=ON`), which needs a single-config
 generator.
 
-Set `HIPDNN_EP_BUILD_PYTORCH=ON` to configure the native Torch dialect targets.
+Set `HIPDNN_EP_BUILD_PYTORCH=ON` to build the PyTorch frontend: the native Torch
+dialect, the `convert-torch-to-hip` pass (available in `hip-mlir-opt`) and, with a
+real HIP runtime, the `hipep_pytorch` shared library and its C ABI
+(`include/hip-c/pytorch_backend.h`).
 Set `HIPDNN_EP_TORCH_MLIR_ARCHIVE` to use a local copy of the pinned source
 archive. CMake verifies the archive SHA-256.
 
