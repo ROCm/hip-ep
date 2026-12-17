@@ -280,8 +280,14 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
       target += "+force-attention";
     // Winograd changes which convs run as rocMLIR kernels, so it is a
     // different artifact.
-    if (!target.empty() && winogradRequested(mlir::hip::resolveRocMlirArch()))
+    if (!target.empty() && winogradRequested(mlir::hip::resolveRocMlirArch())) {
       target += "+winograd";
+      // TEST ONLY: the per-shape gate override (WinogradConv.cpp) changes the
+      // same choice, so each override text is its own artifact.
+      std::string force = hip_get_env("HIPDNN_EP_WINOGRAD_FORCE");
+      if (!force.empty())
+        target += "+wforce:" + force;
+    }
     return target;
   }
 #else

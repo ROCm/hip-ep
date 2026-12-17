@@ -25,6 +25,7 @@
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "hip/artifact_abi.h"
+#include "hip/debug_log.h"
 
 #include "RocMlirFusionPredicates.h"
 
@@ -32,8 +33,12 @@
 #include <mlir/Dialect/Tensor/IR/Tensor.h>
 #include <mlir/IR/PatternMatch.h>
 
+#include <llvm/ADT/StringRef.h>
+
 #include <algorithm>
+#include <array>
 #include <optional>
+#include <vector>
 
 namespace mlir::hip {
 #define GEN_PASS_DEF_WINOGRADCONVPASS
@@ -74,6 +79,60 @@ bool isProfitable(int64_t inC, int64_t outC, int64_t height, int64_t width) {
   if (minC >= 128 && spatial >= 128)
     return false;
   return true;
+}
+
+// TEST ONLY (layout / Winograd measurements, not for merge): a per-shape
+// override of the gate. HIPDNN_EP_WINOGRAD_FORCE is a list of
+// "C,K,H,W,USE" entries separated by ';' (USE 1 = Winograd, 0 = rocMLIR conv),
+// e.g. "192,192,144,168,1;256,256,14,14,0". A dimension written as '*' matches
+// any value. The first matching entry wins; a shape without an entry keeps the
+// gate's verdict, and a malformed entry is ignored. Only the gate is
+// overridden: the eligibility checks (fp16, 3x3, stride 1, pad 1, constant
+// filter, not a view, not a sliced group, 32-bit offsets) still apply.
+std::optional<bool> forcedVerdict(int64_t inC, int64_t outC, int64_t height,
+                                  int64_t width) {
+  struct Entry {
+    std::array<int64_t, 4> dims; // -1 = any
+    bool use;
+  };
+  static const std::vector<Entry> entries = [] {
+    std::vector<Entry> parsed;
+    std::string text = hip_get_env("HIPDNN_EP_WINOGRAD_FORCE");
+    SmallVector<StringRef> items;
+    StringRef(text).split(items, ';', /*MaxSplit=*/-1, /*KeepEmpty=*/false);
+    for (StringRef item : items) {
+      SmallVector<StringRef, 5> fields;
+      item.trim().split(fields, ',');
+      if (fields.size() != 5)
+        continue;
+      Entry entry{};
+      bool ok = true;
+      for (unsigned i = 0; i < 4 && ok; ++i) {
+        StringRef field = fields[i].trim();
+        if (field == "*")
+          entry.dims[i] = -1;
+        else
+          ok = !field.getAsInteger(10, entry.dims[i]) && entry.dims[i] > 0;
+      }
+      int64_t use = 0;
+      ok = ok && !fields[4].trim().getAsInteger(10, use) &&
+           (use == 0 || use == 1);
+      if (!ok)
+        continue;
+      entry.use = use == 1;
+      parsed.push_back(entry);
+    }
+    return parsed;
+  }();
+  const std::array<int64_t, 4> shape{inC, outC, height, width};
+  for (const Entry &entry : entries) {
+    bool match = true;
+    for (unsigned i = 0; i < 4 && match; ++i)
+      match = entry.dims[i] < 0 || entry.dims[i] == shape[i];
+    if (match)
+      return entry.use;
+  }
+  return std::nullopt;
 }
 
 // A producer that the rocMLIR conv would read as a view (an upsample, a
@@ -291,6 +350,8 @@ bool isEligible(ConvOp conv) {
       12 * weights.getDimSize(0) * input.getDimSize(1) >= (int64_t{1} << 31))
     return false;
   ArrayRef<int64_t> x = input.getShape(), w = weights.getShape();
+  if (std::optional<bool> forced = forcedVerdict(x[1], w[0], x[2], x[3]))
+    return *forced;
   return isProfitable(x[1], w[0], x[2], x[3]);
 }
 
