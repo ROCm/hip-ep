@@ -158,6 +158,16 @@ struct FuseFlashAttentionLayout final
                << dimension;
       }
     }
+    // Sinks: one f32 logit per query head, read as stored.
+    Value sinks = op.getSinks();
+    if (sinks) {
+      auto sinksType = dyn_cast<RankedTensorType>(sinks.getType());
+      if (!sinksType || !sinksType.getElementType().isF32() ||
+          !sinksType.hasStaticShape() ||
+          sinksType.getNumElements() != queryHeads)
+        return rewriter.notifyMatchFailure(
+            op, "requires f32 attention sinks, one per query head");
+    }
 
     FailureOr<Value> context = getHipContext(op, rewriter);
     if (failed(context))
@@ -171,16 +181,6 @@ struct FuseFlashAttentionLayout final
     // queries see: llama.cpp reuses freed cells (seq_rm moves the head back),
     // so a step can write below cells that are still live. Without
     // written_rows the kernel reads the extent off the mask.
-    // Sinks: one f32 logit per query head, read as stored.
-    Value sinks = op.getSinks();
-    if (sinks) {
-      auto sinksType = dyn_cast<RankedTensorType>(sinks.getType());
-      if (!sinksType || !sinksType.getElementType().isF32() ||
-          !sinksType.hasStaticShape() ||
-          sinksType.getNumElements() != queryType.getDimSize(2))
-        return rewriter.notifyMatchFailure(
-            op, "requires f32 attention sinks, one per query head");
-    }
     auto fused = TokenMajorGqaOp::create(
         rewriter, op.getLoc(), TypeRange{resultType}, *context, query, key,
         value, mask, sinks, /*written_rows=*/Value(), init, op.getScaleAttr());

@@ -8,6 +8,7 @@
 // RUN: hip-mlir-opt %t/packed-swiglu-mixed.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=SWIGLU-MIXED
 // RUN: hip-mlir-opt %t/flash.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FLASH
 // RUN: hip-mlir-opt %t/flash-sinks.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FLASH-SINKS
+// RUN: not hip-mlir-opt %t/flash-sinks-f16.mlir --hip-add-context-arg --convert-ggml-to-hip 2>&1 | FileCheck %s --check-prefix=FLASH-SINKS-F16
 // RUN: hip-mlir-opt %t/flash-cache-update.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FLASH-UPDATE
 
 // ADD-RMS-LABEL: func.func @add_rms_q8(
@@ -205,6 +206,37 @@ func.func @flash_sinks(
     precision = #ggml.compute_precision<f32>
   }>  :
     (tensor<1x4x3x64xf32, #query_h>, tensor<1x2x16x64xf16, #key_h>, tensor<1x2x16x64xf16, #key_h>, tensor<1x1x3x16xf16>, tensor<1x1x1x4xf32>)
+      -> tensor<1x3x4x64xf32, #query>
+  return %result : tensor<1x3x4x64xf32, #query>
+}
+
+// Sinks the kernel cannot read leave the attention unfused, and the fusion
+// that refused them added nothing to the IR: the conversion reports what it
+// cannot lower instead of the greedy driver failing, silently, to converge.
+// FLASH-SINKS-F16: failed to legalize operation 'ggml.
+
+//--- flash-sinks-f16.mlir
+#query = #ggml.layout<ne = [64, 4, 3, 1], nb = [4, 256, 1024, 3072], offset = 0>
+#key = #ggml.layout<ne = [64, 2, 16, 1], nb = [2, 128, 256, 4096], offset = 0>
+#query_h = #ggml.layout<ne = [64, 3, 4, 1], nb = [4, 1024, 256, 3072], offset = 0>
+#key_h = #ggml.layout<ne = [64, 16, 2, 1], nb = [2, 256, 128, 4096], offset = 0>
+
+func.func @flash_sinks_f16(
+    %query: tensor<1x3x4x64xf32, #query> ,
+    %key: tensor<1x16x2x64xf16, #key> ,
+    %value: tensor<1x16x2x64xf16, #key> ,
+    %mask: tensor<1x1x3x16xf16>,
+    %sinks: tensor<1x1x1x4xf16>) -> tensor<1x3x4x64xf32, #query> {
+  %query_h = "ggml.permute"(%query) <{axes = [0, 2, 1, 3]}>  : (tensor<1x3x4x64xf32, #query>) -> tensor<1x4x3x64xf32, #query_h>
+  %key_h = "ggml.permute"(%key) <{axes = [0, 2, 1, 3]}>  : (tensor<1x16x2x64xf16, #key>) -> tensor<1x2x16x64xf16, #key_h>
+  %value_h = "ggml.permute"(%value) <{axes = [0, 2, 1, 3]}>  : (tensor<1x16x2x64xf16, #key>) -> tensor<1x2x16x64xf16, #key_h>
+  %result = "ggml.flash_attention_ext"(%query_h, %key_h, %value_h, %mask, %sinks) <{
+    operandSegmentSizes = array<i32: 1, 1, 1, 1, 1>,
+    scale = 0.125 : f32, max_bias = 0.0 : f32,
+    logit_softcap = 0.0 : f32,
+    precision = #ggml.compute_precision<f32>
+  }>  :
+    (tensor<1x4x3x64xf32, #query_h>, tensor<1x2x16x64xf16, #key_h>, tensor<1x2x16x64xf16, #key_h>, tensor<1x1x3x16xf16>, tensor<1x1x1x4xf16>)
       -> tensor<1x3x4x64xf32, #query>
   return %result : tensor<1x3x4x64xf32, #query>
 }
