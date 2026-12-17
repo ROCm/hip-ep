@@ -188,6 +188,19 @@ class BinaryLowering : public OpConversionPattern<TorchOp> {
                                             rhsType.getShape(), shape) ||
         ArrayRef<int64_t>(shape) != resultType.getShape())
       return op.emitOpError("has incompatible broadcast shapes");
+    // Validate the whole broadcast up front: nothing below may fail once the
+    // first op is created, and a zero extent must not be reported as a volume
+    // overflow.
+    int64_t count = 1;
+    for (int64_t extent : shape) {
+      if (extent == 0)
+        return op.emitOpError(
+            "zero-extent tensors are not supported by the HIP broadcast "
+            "kernels");
+      if (count > std::numeric_limits<uint32_t>::max() / extent)
+        return op.emitOpError("broadcast volume exceeds the HIP kernel limit");
+      count *= extent;
+    }
     auto packing = packBroadcast(shape, {lhsType, rhsType});
     if (failed(packing) && shape.size() > 8)
       return op.emitOpError("broadcast rank exceeds the HIP expand limit");
@@ -210,14 +223,6 @@ class BinaryLowering : public OpConversionPattern<TorchOp> {
     lhs = promote(lhs, lhsType);
     rhs = promote(rhs, rhsType);
     if (failed(packing)) {
-      int64_t count = 1;
-      for (int64_t extent : shape) {
-        if (extent <= 0 ||
-            count > std::numeric_limits<uint32_t>::max() / extent)
-          return op.emitOpError(
-              "broadcast volume exceeds the HIP kernel limit");
-        count *= extent;
-      }
       auto shapeType = RankedTensorType::get(
           {static_cast<int64_t>(shape.size())}, rewriter.getI64Type());
       Value shapeTensor =

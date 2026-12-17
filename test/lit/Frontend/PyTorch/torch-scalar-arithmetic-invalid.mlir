@@ -45,17 +45,29 @@ module {
 
 // -----
 
-// FIXME(review): PyTorch accepts zero-extent tensors (the result is an empty
-// f32 tensor). The f16 operand needs a promotion cast, and the volume check
-// that runs after the cast is built rejects extent <= 0 with a misleading
-// "exceeds the HIP kernel limit" message. The failed conversion is rolled
-// back, so no partial HIP IR (and no leftover cast) remains.
+// PyTorch accepts zero-extent tensors (the result is an empty f32 tensor), but
+// the HIP broadcast kernels cannot launch over zero elements, so the frontend
+// rejects them deliberately. The check runs before the f16 promotion cast is
+// built.
 module {
   func.func @zero_extent_promotion(%a: !torch.vtensor<[0,3],f16>, %b: !torch.vtensor<[0,3],f32>) -> !torch.vtensor<[0,3],f32> {
     %one = torch.constant.int 1
-    // expected-error@+2 {{broadcast volume exceeds the HIP kernel limit}}
+    // expected-error@+2 {{zero-extent tensors are not supported by the HIP broadcast kernels}}
     // expected-error@+1 {{failed to legalize operation 'torch.aten.add.Tensor'}}
     %r = torch.aten.add.Tensor %a, %b, %one : !torch.vtensor<[0,3],f16>, !torch.vtensor<[0,3],f32>, !torch.int -> !torch.vtensor<[0,3],f32>
     return %r : !torch.vtensor<[0,3],f32>
+  }
+}
+
+// -----
+
+// The element count of the broadcast result must fit the 32-bit kernel index.
+module {
+  func.func @volume_overflow(%a: !torch.vtensor<[65536,65536],f32>, %b: !torch.vtensor<[65536,65536],f32>) -> !torch.vtensor<[65536,65536],f32> {
+    %one = torch.constant.int 1
+    // expected-error@+2 {{broadcast volume exceeds the HIP kernel limit}}
+    // expected-error@+1 {{failed to legalize operation 'torch.aten.add.Tensor'}}
+    %r = torch.aten.add.Tensor %a, %b, %one : !torch.vtensor<[65536,65536],f32>, !torch.vtensor<[65536,65536],f32>, !torch.int -> !torch.vtensor<[65536,65536],f32>
+    return %r : !torch.vtensor<[65536,65536],f32>
   }
 }
