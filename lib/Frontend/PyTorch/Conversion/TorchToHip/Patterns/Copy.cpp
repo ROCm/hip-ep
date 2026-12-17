@@ -4,6 +4,7 @@
  */
 
 #include "Conversion/TorchToHip/Patterns.h"
+#include "hip/Conversion/HipConversionUtils.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -46,10 +47,9 @@ class CopyLowering : public OpConversionPattern<Torch::AtenCopyOp> {
     if (resultType.getRank() > 8)
       return rewriter.notifyMatchFailure(
           op, "HIP expand supports up to eight dimensions");
-    auto function = op->getParentOfType<func::FuncOp>();
-    if (!function || function.getNumArguments() == 0 ||
-        !isa<hip::ContextType>(function.getArgument(0).getType()))
-      return rewriter.notifyMatchFailure(op, "requires a leading HIP context");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
 
     Location loc = op.getLoc();
     auto shapeType =
@@ -60,8 +60,8 @@ class CopyLowering : public OpConversionPattern<Torch::AtenCopyOp> {
                       .getResult();
     Value init = tensor::EmptyOp::create(rewriter, loc, resultType.getShape(),
                                          resultType.getElementType());
-    auto expanded = hip::ExpandOp::create(
-        rewriter, loc, function.getArgument(0), source, shape, init);
+    auto expanded = hip::ExpandOp::create(rewriter, loc, *ctxOrFailure, source,
+                                          shape, init);
     rewriter.replaceOp(op, expanded.getResultTensors());
     return success();
   }

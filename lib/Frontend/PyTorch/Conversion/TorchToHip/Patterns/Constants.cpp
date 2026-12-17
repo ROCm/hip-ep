@@ -6,6 +6,7 @@
 #include "Conversion/TorchToHip/CompileDevice.h"
 #include "Conversion/TorchToHip/Patterns.h"
 
+#include "hip/Conversion/HipConversionUtils.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -159,9 +160,8 @@ class ArangeLowering
         return op.emitOpError("range values exceed the integer kernel width");
     }
 
-    auto function = op->getParentOfType<func::FuncOp>();
-    if (!function || function.getNumArguments() == 0 ||
-        !isa<hip::ContextType>(function.getArgument(0).getType()))
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
       return op.emitOpError("requires a leading HIP context argument");
     Location loc = op.getLoc();
     auto scalarType = RankedTensorType::get({}, element);
@@ -184,9 +184,8 @@ class ArangeLowering
     Value deltaTensor = scalarTensor(delta);
     Value init =
         tensor::EmptyOp::create(rewriter, loc, type.getShape(), element);
-    auto range =
-        hip::RangeOp::create(rewriter, loc, function.getArgument(0),
-                             startTensor, limitTensor, deltaTensor, init);
+    auto range = hip::RangeOp::create(rewriter, loc, *ctxOrFailure, startTensor,
+                                      limitTensor, deltaTensor, init);
     rewriter.replaceOp(op, range->getResults());
     return success();
   }
