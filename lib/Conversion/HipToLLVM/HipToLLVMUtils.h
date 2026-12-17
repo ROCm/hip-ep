@@ -116,6 +116,7 @@ inline constexpr const char *kLogSoftmaxTyped = "hip_log_softmax_typed";
 // The softmax with quantized I/O: the arguments of hip_softmax_typed and
 // the four of appendQdqIoArgs.
 inline constexpr const char *kSoftmaxTypedQdq = "hip_softmax_typed_qdq";
+inline constexpr const char *kSoftmaxStrided = "hip_softmax_strided_typed";
 inline constexpr const char *kScaledMaskedSoftmax = "hip_scaled_masked_softmax";
 inline constexpr const char *kWrapTranspose = "wrap_transpose";
 inline constexpr const char *kWrapGather = "wrap_gather";

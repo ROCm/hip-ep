@@ -2316,9 +2316,10 @@ FailureOr<Value> emitTosaKeepdimsReduceMean(Value data, int32_t axis,
       .getResult();
 }
 
-// hip.miopen.softmax is last-dim softmax. TOSA has no softmax op; expand to
-// reduce_max/sub/exp/reduce_sum/reciprocal/mul, which TosaToRock attention
-// matching expects.
+// hip.miopen.softmax normalizes over its axis. TOSA has no softmax op; expand
+// to reduce_max/sub/exp/reduce_sum/reciprocal/mul, which TosaToRock attention
+// matching expects. TOSA reductions and broadcasting take any axis, so the
+// expansion is the same for the last axis and for the others.
 struct SoftmaxConverter final : public OpConversionPattern<MiopenSoftmaxOp> {
   using OpConversionPattern<MiopenSoftmaxOp>::OpConversionPattern;
 
@@ -2341,7 +2342,11 @@ struct SoftmaxConverter final : public OpConversionPattern<MiopenSoftmaxOp> {
       return rewriter.notifyMatchFailure(
           op, "tosa softmax requires a float tensor");
 
-    int32_t axis = static_cast<int32_t>(resultType.getRank() - 1);
+    const int64_t rank = resultType.getRank();
+    const int64_t softmaxAxis = op.getAxis() == -1 ? rank - 1 : op.getAxis();
+    if (softmaxAxis < 0 || softmaxAxis >= rank)
+      return rewriter.notifyMatchFailure(op, "softmax axis out of range");
+    const int32_t axis = static_cast<int32_t>(softmaxAxis);
     Location loc = op.getLoc();
     IntegerAttr axisAttr = rewriter.getI32IntegerAttr(axis);
     if (op.getLogOutput()) {

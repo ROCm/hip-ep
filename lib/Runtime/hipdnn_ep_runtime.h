@@ -2798,6 +2798,13 @@ int hip_softmax_typed_qdq(RuntimeState *state, const void *input, void *output,
 int hip_log_softmax_typed(RuntimeState *state, const void *input, void *output,
                           int64_t rows, int64_t cols, int64_t data_type);
 
+// Softmax over the middle axis of a contiguous [outer, axis_len, inner] buffer.
+// Groups of axis_len values are `inner` elements apart. inner == 1 is the row
+// case. data_type: HIPDNN_EP_DATATYPE_* (FLOAT, HALF, BFLOAT16)
+int hip_softmax_strided_typed(RuntimeState *state, const void *input,
+                              void *output, int64_t outer, int64_t axis_len,
+                              int64_t inner, int64_t data_type);
+
 int wrap_log(RuntimeState *state, void *input, void *output,
              int64_t num_elements, int64_t data_type);
 
