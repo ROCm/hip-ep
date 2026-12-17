@@ -108,3 +108,42 @@ int wrap_reduce_sum(RuntimeState *state, void *data, void *axes, void *output,
   return hip_reduce_sum(stream, data, output, data_num_elements,
                         output_num_elements, inner_size, hip_dtype);
 }
+
+int wrap_mul_reduce_sum(RuntimeState *state, void *output, void *weights,
+                        int64_t num_inputs, void *const *x_ptrs,
+                        const int64_t *x_widths, int64_t rank,
+                        const int64_t *x_shape, const int64_t *w_shape,
+                        int64_t first_axis, int64_t num_axes,
+                        int64_t data_type) {
+  OP_PROFILE(
+      "mul_reduce_sum",
+      [&] {
+        char b[64];
+        snprintf(b, sizeof(b), "n=%lld rank=%lld", (long long)num_inputs,
+                 (long long)rank);
+        return std::string(b);
+      },
+      state);
+  if (!state || !output || !weights || !x_ptrs || !x_widths || !x_shape ||
+      !w_shape) {
+    fprintf(stderr, "error: [REAL] wrap_mul_reduce_sum: null argument\n");
+    return -1;
+  }
+  int hip_dtype = hipdnn_to_hip_dtype(data_type);
+  if (hip_dtype != HIP_DTYPE_FLOAT16 && hip_dtype != HIP_DTYPE_FLOAT32) {
+    fprintf(stderr,
+            "error: [REAL] wrap_mul_reduce_sum: unsupported data_type=%s(%lld) "
+            "(supported: f16, f32)\n",
+            hipdnn_ep_datatype_name(data_type), (long long)data_type);
+    return -1;
+  }
+  int rc = hip_mul_reduce_sum(
+      hipdnn_ep_state_get_stream(state), output, weights,
+      static_cast<int>(num_inputs), const_cast<const void *const *>(x_ptrs),
+      x_widths, static_cast<int>(rank), x_shape, w_shape,
+      static_cast<int>(first_axis), static_cast<int>(num_axes), hip_dtype);
+  if (rc != 0)
+    fprintf(stderr, "error: [REAL] wrap_mul_reduce_sum: kernel failed (%d)\n",
+            rc);
+  return rc;
+}

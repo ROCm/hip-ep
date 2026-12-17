@@ -4718,6 +4718,55 @@ def Hip_ReduceSumOp : Hip_DpsOp_Reduction<"reduce_sum"> {
   let hasCanonicalizer = 1;
 }
 
+def Hip_MulReduceSumOp : Hip_DpsOp_AutoReifyInfer<"mul_reduce_sum"> {
+  let summary = "Sum of a broadcast product over a run of axes, in one kernel";
+  let description = [{
+    Computes `reduce_sum(x * weights)` without writing the product, where `x`
+    is the single input or, with several inputs, their concatenation along the
+    last axis (read in place, so the concatenation is never written either):
+
+      output = reduce_sum(concat(inputs, axis = rank - 1) * weights,
+                          reduced_axes)
+
+    `weights` has the rank of `x`; each of its dims is the dim of `x` or 1
+    (NumPy broadcasting). `reduced_axes` is one run of consecutive axes. On
+    the reduced axes `weights` matches `x`; over the axes after them it either
+    matches `x` throughout or is 1 throughout. The output drops the reduced
+    axes, or keeps them with extent 1. Several inputs need the last axis as the
+    only reduced axis.
+
+    Each product is rounded to the element type before it is summed, as the
+    separate hip.mul would, and the sum is accumulated in f32 in index order.
+    Supports f16 and f32. It is formed by the `hip-fusion-transform` pattern
+    from a single-use hip.mul read by a hip.reduce_sum, and a hip.concat feeding
+    the mul.
+
+    Example:
+    ```mlir
+    hip.mul_reduce_sum(%ctx) ins(%w, %x0, %x1 : memref<8x1x300x8xf32, 1>,
+                                 memref<8x32x300x4xf32, 1>,
+                                 memref<8x32x300x4xf32, 1>)
+                             outs(%out : memref<8x32x300xf32, 1>)
+                             {reduced_axes = array<i64: 3>}
+    ```
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$weights,
+    Variadic<Hip_TensorOrMemRef>:$inputs,
+    Hip_TensorOrMemRef:$output,
+    DenseI64ArrayAttr:$reduced_axes
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $weights `,` $inputs `:` type($weights) `,` type($inputs) `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
 def Hip_ReduceMeanOp : Hip_DpsOp_Reduction<"reduce_mean"> {
   let summary = "Reduce tensor by averaging along axes";
   let description = [{

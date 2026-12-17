@@ -1498,6 +1498,19 @@ int wrap_reduce_sum(RuntimeState *state, void *data, void *axes, void *output,
                     int64_t keepdims, int64_t noop_with_empty_axes,
                     int64_t inner_size);
 
+// Mul + ReduceSum in one kernel (hip.mul_reduce_sum): output =
+// reduce_sum(x * weights) over `num_axes` axes from `first_axis`, where x is
+// the one input or the `num_inputs` inputs joined along the last axis. `x_ptrs`
+// and `x_widths` (each input's last extent) are host arrays; `x_shape` is the
+// shape of the joined x and `w_shape` that of the weights, both `rank` long.
+// data_type: HIPDNN_EP_DATATYPE_HALF or HIPDNN_EP_DATATYPE_FLOAT.
+int wrap_mul_reduce_sum(RuntimeState *state, void *output, void *weights,
+                        int64_t num_inputs, void *const *x_ptrs,
+                        const int64_t *x_widths, int64_t rank,
+                        const int64_t *x_shape, const int64_t *w_shape,
+                        int64_t first_axis, int64_t num_axes,
+                        int64_t data_type);
+
 // ReduceMean operation wrapper
 // data_type: HIPDNN_EP_DATATYPE_* enum value identifying the element type.
 // Supported types: HIPDNN_EP_DATATYPE_HALF (ONNX ReduceMean is float-domain).

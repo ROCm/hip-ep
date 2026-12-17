@@ -90,6 +90,7 @@ set(_kernel_sources
     hip/one_hot_kernel.hip
     hip/ngram_hash_mapping_kernel.hip
     hip/reduce_sum_kernel.hip
+    hip/mul_reduce_sum_kernel.hip
     hip/pool_kernel.hip
     hip/conv_kernel.hip
     hip/matmul_i32_kernel.hip

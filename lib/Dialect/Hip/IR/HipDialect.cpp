@@ -3699,6 +3699,103 @@ void ReduceSumOp::getEffects(
 }
 
 //===----------------------------------------------------------------------===//
+// MulReduceSumOp: ins(weights, inputs...), outs(output), attrs: reduced_axes
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange MulReduceSumOp::getDpsInitsMutable() {
+  return getOutputMutable();
+}
+
+void MulReduceSumOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult MulReduceSumOp::verify() {
+  if (getInputs().empty())
+    return emitOpError("expected at least one input");
+  llvm::SmallVector<Value> data;
+  data.push_back(getWeights());
+  data.append(getInputs().begin(), getInputs().end());
+  data.push_back(getOutput());
+  if (failed(verifyDpsComputeOp(*this, data, /*numInits=*/1)))
+    return failure();
+
+  auto first = cast<ShapedType>(getInputs().front().getType());
+  auto weights = cast<ShapedType>(getWeights().getType());
+  auto output = cast<ShapedType>(getOutput().getType());
+  const int64_t rank = first.getRank();
+  if (weights.getRank() != rank)
+    return emitOpError("weights must have the rank of the inputs");
+  if (weights.getElementType() != first.getElementType() ||
+      output.getElementType() != first.getElementType())
+    return emitOpError("element types must match");
+
+  ArrayRef<int64_t> axes = getReducedAxes();
+  if (axes.empty())
+    return emitOpError("reduced_axes must not be empty");
+  for (auto [i, axis] : llvm::enumerate(axes)) {
+    if (axis < 0 || axis >= rank)
+      return emitOpError("reduced axis ") << axis << " is out of range";
+    if (i > 0 && axis != axes[i - 1] + 1)
+      return emitOpError("reduced_axes must be one run of consecutive axes");
+  }
+
+  // The logical x shape: the inputs, joined along the last axis.
+  llvm::SmallVector<int64_t> x(first.getShape());
+  if (getInputs().size() > 1) {
+    if (axes.size() != 1 || axes.front() != rank - 1)
+      return emitOpError(
+          "several inputs need the last axis as the only reduced axis");
+    int64_t last = 0;
+    for (Value input : getInputs()) {
+      auto type = cast<ShapedType>(input.getType());
+      if (type.getRank() != rank ||
+          type.getElementType() != first.getElementType())
+        return emitOpError("inputs must share rank and element type");
+      for (int64_t d : llvm::seq<int64_t>(rank - 1))
+        if (!type.isDynamicDim(d) && !first.isDynamicDim(d) &&
+            type.getDimSize(d) != first.getDimSize(d))
+          return emitOpError("inputs must match off the last axis");
+      if (type.isDynamicDim(rank - 1) || last == ShapedType::kDynamic)
+        last = ShapedType::kDynamic;
+      else
+        last += type.getDimSize(rank - 1);
+    }
+    x[rank - 1] = last;
+  }
+
+  for (int64_t d : llvm::seq<int64_t>(rank)) {
+    int64_t w = weights.getDimSize(d);
+    if (!ShapedType::isDynamic(w) && w != 1 && !ShapedType::isDynamic(x[d]) &&
+        w != x[d])
+      return emitOpError("weights dim ")
+             << d << " is neither 1 nor the extent of the product";
+  }
+
+  // The output drops the reduced axes or keeps them with extent 1.
+  for (bool keep : {false, true}) {
+    llvm::SmallVector<int64_t> expect;
+    for (int64_t d : llvm::seq<int64_t>(rank)) {
+      if (!llvm::is_contained(axes, d))
+        expect.push_back(x[d]);
+      else if (keep)
+        expect.push_back(1);
+    }
+    if (static_cast<int64_t>(expect.size()) != output.getRank())
+      continue;
+    bool same = true;
+    for (auto [e, o] : llvm::zip_equal(expect, output.getShape()))
+      same &= ShapedType::isDynamic(e) || ShapedType::isDynamic(o) || e == o;
+    if (same)
+      return success();
+  }
+  return emitOpError("output shape is not the input shape without the reduced "
+                     "axes");
+}
+
+//===----------------------------------------------------------------------===//
 // ReduceMeanOp: ins(data, axes), outs(output)
 //===----------------------------------------------------------------------===//
 

@@ -90,6 +90,19 @@ passes `lhs=[1,1,128,32]`, `rhs=[1,1,1,32]`, `out=[1,1,128,32]`; a dim of 1
 broadcasts against the corresponding larger dim. `hip.sub` requires equal
 shapes -- broadcasting is resolved before conversion.
 
+### Weighted sum
+
+| Op | DPS Syntax | Runtime entry |
+|---|---|---|
+| `hip.mul_reduce_sum` | `(%ctx) ins(%weights, %x... : ...) outs(%output : ...) {reduced_axes = [...]}` | `wrap_mul_reduce_sum` |
+
+`output = reduce_sum(x * weights, reduced_axes)` in one launch, without writing
+the product. `x` is the single input or the several inputs joined along the
+last axis, which are read in place. `weights` has the rank of `x` and each dim
+is 1 or the extent of `x`. The `hip-fusion-transform` pass forms it from a
+`hip.mul` read by a `hip.reduce_sum`; see
+`lib/Dialect/Hip/Transforms/fusion_pattern/mul_reduce_sum_fusion.cpp`.
+
 ### Softmax
 
 | Op | DPS Syntax | Runtime entry |

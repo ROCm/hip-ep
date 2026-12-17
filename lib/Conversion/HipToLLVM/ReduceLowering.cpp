@@ -257,12 +257,104 @@ struct ReduceOpLowering : public ConvertOpToLLVMPattern<OpTy> {
   }
 };
 
+// hip.mul_reduce_sum(%ctx) ins(%w, %x0, ...) outs(%out) {reduced_axes = [...]}
+//   -> wrap_mul_reduce_sum(state, out, w, num_inputs, x_ptrs, x_widths, rank,
+//                          x_shape, w_shape, first_axis, num_axes, data_type)
+//
+// x_ptrs and x_widths are host arrays: input i is viewed [outer, width_i]
+// with width_i its last extent, and x_shape is the shape of the joined
+// product (the last extent is the sum of the widths). w_shape is the shape of
+// the weights; the runtime reads the broadcast off the two shapes.
+struct MulReduceSumOpLowering : public ConvertOpToLLVMPattern<MulReduceSumOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(MulReduceSumOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    Type ptrType = getPtrType();
+    Type i64Type = rewriter.getI64Type();
+    auto i64Const = [&](int64_t value) -> Value {
+      return LLVM::ConstantOp::create(rewriter, loc, i64Type,
+                                      rewriter.getI64IntegerAttr(value));
+    };
+    // Stack array of i64 (or pointer) values for the host-side arguments.
+    auto stackArray = [&](Type elemType, ArrayRef<Value> values) -> Value {
+      Value array = LLVM::AllocaOp::create(
+          rewriter, loc, ptrType,
+          LLVM::LLVMArrayType::get(elemType, values.size()), i64Const(1),
+          /*alignment=*/8);
+      for (auto [i, v] : llvm::enumerate(values)) {
+        Value gep = LLVM::GEPOp::create(rewriter, loc, ptrType, elemType, array,
+                                        ArrayRef<LLVM::GEPArg>{(int32_t)i});
+        LLVM::StoreOp::create(rewriter, loc, v, gep);
+      }
+      return array;
+    };
+
+    auto outputType = cast<MemRefType>(op.getOutput().getType());
+    int64_t dataType = getHipdnnDataType(outputType.getElementType());
+    if (!outputType.getElementType().isF16() &&
+        !outputType.getElementType().isF32())
+      return rewriter.notifyMatchFailure(op, "mul_reduce_sum supports f16/f32");
+
+    auto firstType = cast<MemRefType>(op.getInputs().front().getType());
+    const int64_t rank = firstType.getRank();
+    SmallVector<Value> srcPtrs, widths, xShape, wShape;
+    for (auto [input, converted] :
+         llvm::zip_equal(op.getInputs(), adaptor.getInputs())) {
+      auto inputType = cast<MemRefType>(input.getType());
+      srcPtrs.push_back(extractContiguousMemRefPtr(converted, rewriter, loc));
+      widths.push_back(
+          getMemRefDimSize(inputType, rank - 1, converted, rewriter, loc));
+    }
+    for (int64_t d : llvm::seq<int64_t>(rank - 1))
+      xShape.push_back(getMemRefDimSize(
+          firstType, d, adaptor.getInputs().front(), rewriter, loc));
+    Value lastExtent = i64Const(0);
+    for (Value w : widths)
+      lastExtent = LLVM::AddOp::create(rewriter, loc, lastExtent, w);
+    xShape.push_back(lastExtent);
+    auto weightsType = cast<MemRefType>(op.getWeights().getType());
+    for (int64_t d : llvm::seq<int64_t>(rank))
+      wShape.push_back(getMemRefDimSize(weightsType, d, adaptor.getWeights(),
+                                        rewriter, loc));
+
+    ArrayRef<int64_t> axes = op.getReducedAxes();
+    SmallVector<Type, 12> paramTypes = {ptrType, ptrType, ptrType, i64Type,
+                                        ptrType, ptrType, i64Type, ptrType,
+                                        ptrType, i64Type, i64Type, i64Type};
+    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+        rewriter, op->getParentOfType<ModuleOp>(), kWrapMulReduceSum,
+        paramTypes, rewriter.getI32Type());
+    if (failed(funcOp))
+      return failure();
+    SmallVector<Value, 12> args = {
+        adaptor.getCtx(),
+        extractContiguousMemRefPtr(adaptor.getOutput(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getWeights(), rewriter, loc),
+        i64Const(srcPtrs.size()),
+        stackArray(ptrType, srcPtrs),
+        stackArray(i64Type, widths),
+        i64Const(rank),
+        stackArray(i64Type, xShape),
+        stackArray(i64Type, wShape),
+        i64Const(axes.front()),
+        i64Const(axes.size()),
+        i64Const(dataType)};
+    LLVM::CallOp::create(rewriter, loc, *funcOp, args);
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 } // namespace
 
 void populateReduceLoweringPatterns(const LLVMTypeConverter &converter,
                                     RewritePatternSet &patterns) {
   patterns.insert<ReduceOpLowering<ReduceSumOp>>(converter, kWrapReduceSum,
                                                  "reduce_sum");
+  patterns.insert<MulReduceSumOpLowering>(converter);
   patterns.insert<ReduceOpLowering<ReduceMeanOp>>(converter, kWrapReduceMean,
                                                   "reduce_mean");
   patterns.insert<ReduceOpLowering<ReduceL2Op>>(converter, kWrapReduceL2,

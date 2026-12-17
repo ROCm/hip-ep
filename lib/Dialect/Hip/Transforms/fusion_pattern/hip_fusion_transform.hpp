@@ -38,6 +38,7 @@
 #include "hyper_connection_up_pre_mix.hpp"
 #include "linear_attention_group_fold.hpp"
 #include "matmul_nbits_group.hpp"
+#include "mul_reduce_sum_fusion.hpp"
 #include "pad_pad_fusion.hpp"
 #include "patch_embed_conv_to_gemm.hpp"
 #include "qdq_norm_softmax_fusion.hpp"
@@ -1386,6 +1387,11 @@ constexpr unsigned kQdqNormSoftmaxFusionBenefit = 1;
 /// The only pattern rooted at `hip.reduce_sum`, `hip.reduce_mean`,
 /// `hip.reduce_max` and `hip.reduce_min`.
 constexpr unsigned kReduceChainFusionBenefit = 1;
+
+/// The only pattern that reads a `hip.mul` through `hip.reduce_sum`; the
+/// reduce chain pattern above needs a reduction as the reduction's data.
+constexpr unsigned kMulReduceSumFusionBenefit = 1;
+
 /// The only pattern rooted at `hip.transpose`. It consumes the
 /// `hip.scaled_masked_softmax` the pattern above produces; the greedy driver
 /// revisits the chain once that exists.
@@ -1416,6 +1422,8 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
   populateGeluFusionPattern(patterns, mlir::PatternBenefit(kGeluFusionBenefit));
   populateReduceChainFusionPattern(
       patterns, mlir::PatternBenefit(kReduceChainFusionBenefit));
+  populateMulReduceSumFusionPattern(
+      patterns, mlir::PatternBenefit(kMulReduceSumFusionBenefit));
   // After GeluFusion so expanded erf/tanh chains become hip.gelu first.
   populateGegluFusionPattern(patterns,
                              mlir::PatternBenefit(kGegluFusionBenefit));

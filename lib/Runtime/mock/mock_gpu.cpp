@@ -1655,6 +1655,26 @@ int wrap_reduce_sum(RuntimeState *state, void *data, void *axes, void *output,
   return 0;
 }
 
+int wrap_mul_reduce_sum(RuntimeState *state, void *output, void *weights,
+                        int64_t num_inputs, void *const *x_ptrs,
+                        const int64_t *x_widths, int64_t rank,
+                        const int64_t *x_shape, const int64_t *w_shape,
+                        int64_t first_axis, int64_t num_axes,
+                        int64_t data_type) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_mul_reduce_sum\n");
+    return -1;
+  }
+
+  MOCK_PRINT("[MOCK] wrap_mul_reduce_sum(num_inputs=%lld, rank=%lld, "
+             "first_axis=%lld, num_axes=%lld, data_type=%s(%lld))\n",
+             (long long)num_inputs, (long long)rank, (long long)first_axis,
+             (long long)num_axes, hipdnn_ep_datatype_name(data_type),
+             (long long)data_type);
+
+  return 0;
+}
+
 int wrap_reduce_mean(RuntimeState *state, void *data, void *axes, void *output,
                      int64_t data_num_elements, int64_t output_num_elements,
                      int64_t axes_num_elements, int64_t data_type,
