@@ -53,6 +53,13 @@ func.def public pure inline @hip_matmul_one_bit_prefetch(%n: index, %k: index) -
   func.return %no : i1
 }
 
+// An independent FP32 row may use the packet decode a decoder specializes for
+// a single output. A target can keep the general decode instead.
+func.def public pure inline @hip_matmul_f32_row_packet_decode() -> (i1) {
+  %yes = scalar.constant true : i1
+  func.return %yes : i1
+}
+
 func.def public pure inline @hip_matmul_f32_rectangle(%format: index, %n: index, %k: index) -> (i1) {
   %no = scalar.constant false : i1
   func.return %no : i1

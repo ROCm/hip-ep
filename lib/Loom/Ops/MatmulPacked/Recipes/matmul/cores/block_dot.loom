@@ -19,6 +19,7 @@ func.decl pure @hip_decoder_cached_two_bit_scales(%format: index) -> (i1)
 func.decl pure @hip_decoder_preloads_activation(%format: index) -> (i1)
 func.decl pure @hip_decoder_f16_rounded_weights(%format: index) -> (i1)
 func.decl pure @hip_decoder_adjacent_row_packets(%format: index, %half_storage: i1, %use_row_packets: i1) -> (i1)
+func.decl pure @hip_matmul_f32_row_packet_decode() -> (i1)
 func.decl @hip_decode_row_packets(%format: index, %half_storage: i1, %packed_coefficients: i1, %use_row_packets: i1, %single_column: i1, %adjacent: i1, %s: index, %b: view<[%s]xi8>,
     %e0: index, %e1: index, %ts: index, %t: view<[%ts]xi8>) -> (vector<4xf32>, vector<4xf32>)
 func.decl @hip_decode4_f16_rounded(%s: index, %b: view<[%s]xi8>,
@@ -514,6 +515,10 @@ func.def public inline @hip_dot_block(%format: index, %as: index, %bs: index, %t
         %octet_start = index.mul %within, %c2 : index
         %packet_within = scf.select %adjacent, %octet_start, %within : index
         %packet_stride = scf.select %adjacent, %c4, %stride : index
+        // The target chooses whether an independent row uses a decoder's
+        // single-output packet decode. Adjacent packets are decided above.
+        %packet_decode = func.call pure @hip_matmul_f32_row_packet_decode() : () -> (i1)
+        %row_packet_decode = scalar.andi %use_row_packets, %packet_decode : i1
         %preload_k = func.call pure @hip_decoder_preloads_activation(%format) : (index) -> (i1)
         %preload_activation = scalar.ori %half_operands, %preload_k : i1
         %first_a0, %first_a1 = scf.if %preload_activation -> (vector<4xf32>, vector<4xf32>) {
@@ -552,7 +557,7 @@ func.def public inline @hip_dot_block(%format: index, %as: index, %bs: index, %t
               %second = func.call @hip_decode4_f16_rounded(%bs, %packed, %e1) : (index, view<[%bs]xi8>, index) -> (vector<4xf32>)
               scf.yield %first, %second : vector<4xf32>, vector<4xf32>
             } else {
-              %first, %second = func.call @hip_decode_row_packets(%format, %half_storage, %packed_coefficients, %use_row_packets, %single_column, %adjacent, %bs, %packed, %e, %e1, %ts, %t) : (index, i1, i1, i1, i1, i1, index, view<[%bs]xi8>, index, index, index, view<[%ts]xi8>) -> (vector<4xf32>, vector<4xf32>)
+              %first, %second = func.call @hip_decode_row_packets(%format, %half_storage, %packed_coefficients, %row_packet_decode, %single_column, %adjacent, %bs, %packed, %e, %e1, %ts, %t) : (index, i1, i1, i1, i1, i1, index, view<[%bs]xi8>, index, index, index, view<[%ts]xi8>) -> (vector<4xf32>, vector<4xf32>)
               scf.yield %first, %second : vector<4xf32>, vector<4xf32>
             }
             scf.yield %v, %v1 : vector<4xf32>, vector<4xf32>

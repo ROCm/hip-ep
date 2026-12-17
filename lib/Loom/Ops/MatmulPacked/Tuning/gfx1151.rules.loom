@@ -211,6 +211,14 @@ func.def public pure inline @hip_matmul_one_bit_prefetch(%n: index, %k: index) -
   func.return %prefetch : i1
 }
 
+// On Strix the general packet decode is faster for independent FP32 rows than
+// the single-output packet decode some decoders specialize. Measured slower at
+// M = 1 on long rows, up to 1.275x on a 248320x2048 projection.
+func.def public pure inline @hip_matmul_f32_row_packet_decode() -> (i1) {
+  %no = scalar.constant false : i1
+  func.return %no : i1
+}
+
 // F32 storage uses the same explicit F16 operand policy. The M128 x N64
 // schedule reduces decoded-weight staging on these measured projections.
 // The command program handles wide and square selections separately.
