@@ -43,13 +43,14 @@ class BooleanNotLowering : public OpConversionPattern<TorchOp> {
                   ConversionPatternRewriter &rewriter) const override {
     FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
     if (failed(ctxOrFailure))
-      return op.emitOpError("requires a leading HIP context argument");
+      return failure();
     Value context = *ctxOrFailure;
     auto type =
         this->getTypeConverter()->template convertType<RankedTensorType>(
             op.getResult());
     if (!isStaticBooleanTensor(type) || adaptor.getSelf().getType() != type)
-      return op.emitOpError("requires matching static Boolean tensors");
+      return rewriter.notifyMatchFailure(
+          op, "requires matching static Boolean tensors");
 
     auto init = makeEmpty(rewriter, op.getLoc(), type);
     auto lowered = hip::NotOp::create(rewriter, op.getLoc(), context,
@@ -70,7 +71,7 @@ class BooleanBinaryLowering : public OpConversionPattern<TorchOp> {
                   ConversionPatternRewriter &rewriter) const override {
     FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
     if (failed(ctxOrFailure))
-      return op.emitOpError("requires a leading HIP context argument");
+      return failure();
     Value context = *ctxOrFailure;
     auto lhs = dyn_cast<RankedTensorType>(adaptor.getSelf().getType());
     auto rhs = dyn_cast<RankedTensorType>(adaptor.getOther().getType());
@@ -83,8 +84,8 @@ class BooleanBinaryLowering : public OpConversionPattern<TorchOp> {
         failed(broadcast = hip::pytorch::inferBroadcast(
                    op.getLoc(), lhs.getShape(), rhs.getShape())) ||
         *broadcast != output.getShape())
-      return op.emitOpError(
-          "requires static Boolean broadcast shapes of rank up to four");
+      return rewriter.notifyMatchFailure(
+          op, "requires static Boolean broadcast shapes of rank up to four");
 
     auto init = makeEmpty(rewriter, op.getLoc(), output);
     auto lowered = HipOp::create(rewriter, op.getLoc(), context,
@@ -107,7 +108,7 @@ class BooleanXorLowering : public OpConversionPattern<TorchOp> {
                   ConversionPatternRewriter &rewriter) const override {
     FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
     if (failed(ctxOrFailure))
-      return op.emitOpError("requires a leading HIP context argument");
+      return failure();
     Value context = *ctxOrFailure;
     auto lhs = dyn_cast<RankedTensorType>(adaptor.getSelf().getType());
     auto rhs = dyn_cast<RankedTensorType>(adaptor.getOther().getType());
@@ -120,8 +121,8 @@ class BooleanXorLowering : public OpConversionPattern<TorchOp> {
         failed(broadcast = hip::pytorch::inferBroadcast(
                    op.getLoc(), lhs.getShape(), rhs.getShape())) ||
         *broadcast != output.getShape())
-      return op.emitOpError(
-          "requires static Boolean broadcast shapes of rank up to four");
+      return rewriter.notifyMatchFailure(
+          op, "requires static Boolean broadcast shapes of rank up to four");
 
     auto equal = hip::EqualOp::create(rewriter, op.getLoc(), context,
                                       adaptor.getSelf(), adaptor.getOther(),
@@ -342,7 +343,7 @@ class ScalarComparisonLowering : public OpConversionPattern<TorchOp> {
                   ConversionPatternRewriter &rewriter) const override {
     FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
     if (failed(ctxOrFailure))
-      return op.emitOpError("requires a leading HIP context argument");
+      return failure();
     Value context = *ctxOrFailure;
     auto input = dyn_cast<RankedTensorType>(adaptor.getSelf().getType());
     auto output =
@@ -350,7 +351,8 @@ class ScalarComparisonLowering : public OpConversionPattern<TorchOp> {
             op.getResult());
     if (!isStaticBooleanTensor(output) || !input ||
         input.getShape() != output.getShape() || output.getRank() > 4)
-      return op.emitOpError(
+      return rewriter.notifyMatchFailure(
+          op,
           "requires a static comparison result of matching rank up to four");
 
     // Torch promotes an integer tensor to FP32 when its scalar is floating.
@@ -384,7 +386,8 @@ class ScalarComparisonLowering : public OpConversionPattern<TorchOp> {
         value.convertFromAPInt(integer.getValueAttr().getValue(),
                                /*IsSigned=*/true, APFloat::rmNearestTiesToEven);
       } else {
-        return op.emitOpError("requires a constant comparison scalar");
+        return rewriter.notifyMatchFailure(
+            op, "requires a constant comparison scalar");
       }
       payload = DenseElementsAttr::get(scalarType, value);
     } else if (integer && (element.isSignlessInteger(32) ||
@@ -392,11 +395,12 @@ class ScalarComparisonLowering : public OpConversionPattern<TorchOp> {
       auto width = cast<IntegerType>(element).getWidth();
       const APInt &value = integer.getValueAttr().getValue();
       if (!value.isSignedIntN(width))
-        return op.emitOpError(
-            "comparison scalar does not fit the tensor dtype");
+        return rewriter.notifyMatchFailure(
+            op, "comparison scalar does not fit the tensor dtype");
       payload = DenseElementsAttr::get(scalarType, value.sextOrTrunc(width));
     } else {
-      return op.emitOpError("requires a compatible constant comparison scalar");
+      return rewriter.notifyMatchFailure(
+          op, "requires a compatible constant comparison scalar");
     }
 
     const Location loc = op.getLoc();

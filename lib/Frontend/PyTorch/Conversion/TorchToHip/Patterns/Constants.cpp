@@ -90,26 +90,31 @@ class ArangeLowering
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     if (!type || type.getRank() != 1 || type.isDynamicDim(0) ||
         type.getDimSize(0) == 0)
-      return op.emitOpError("requires a nonempty static one-dimensional range");
+      return rewriter.notifyMatchFailure(
+          op, "requires a nonempty static one-dimensional range");
     Type element = type.getElementType();
     if (!element.isF32() && !element.isSignlessInteger(32) &&
         !element.isSignlessInteger(64))
-      return op.emitOpError("requires an f32, i32, or i64 range");
+      return rewriter.notifyMatchFailure(op,
+                                         "requires an f32, i32, or i64 range");
 
     Type sourceElement =
         cast<Torch::ValueTensorType>(op.getResult().getType()).getDtype();
     if (!sourceElement.isF32() && !sourceElement.isSignedInteger(32) &&
         !sourceElement.isSignedInteger(64))
-      return op.emitOpError("requires signed integer or FP32 Torch elements");
+      return rewriter.notifyMatchFailure(
+          op, "requires signed integer or FP32 Torch elements");
     const auto dtype = Torch::getScalarTypeForType(sourceElement);
     int64_t dtypeOperand;
     if (isa<Torch::NoneType>(op.getDtype().getType())) {
       if (!sourceElement.isSignedInteger(64))
-        return op.emitOpError("requires an explicit dtype for this range");
+        return rewriter.notifyMatchFailure(
+            op, "requires an explicit dtype for this range");
     } else if (!matchPattern(op.getDtype(),
                              Torch::m_TorchConstantInt(&dtypeOperand)) ||
                dtypeOperand != static_cast<int64_t>(dtype)) {
-      return op.emitOpError("requires a constant dtype matching the range");
+      return rewriter.notifyMatchFailure(
+          op, "requires a constant dtype matching the range");
     }
 
     int64_t layout;
@@ -122,15 +127,16 @@ class ArangeLowering
         (!isa<Torch::NoneType>(op.getPinMemory().getType()) &&
          (!matchPattern(op.getPinMemory(), Torch::m_TorchConstantBool(&pin)) ||
           pin)))
-      return op.emitOpError("requires an unpinned strided ROCm range");
+      return rewriter.notifyMatchFailure(
+          op, "requires an unpinned strided ROCm range");
 
     int64_t start, end, step;
     if (!matchPattern(op.getStart(), Torch::m_TorchConstantInt(&start)) ||
         !matchPattern(op.getEnd(), Torch::m_TorchConstantInt(&end)) ||
         !matchPattern(op.getStep(), Torch::m_TorchConstantInt(&step)) ||
         step == 0 || (step > 0 ? start >= end : start <= end))
-      return op.emitOpError(
-          "requires constant integer bounds and a valid step");
+      return rewriter.notifyMatchFailure(
+          op, "requires constant integer bounds and a valid step");
 
     auto widen = [](int64_t value) {
       return APInt(64, static_cast<uint64_t>(value)).sext(128);
@@ -162,7 +168,7 @@ class ArangeLowering
 
     FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
     if (failed(ctxOrFailure))
-      return op.emitOpError("requires a leading HIP context argument");
+      return failure();
     Location loc = op.getLoc();
     auto scalarType = RankedTensorType::get({}, element);
     auto scalarTensor = [&](const APInt &integer) -> Value {

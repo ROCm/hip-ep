@@ -67,7 +67,6 @@ module {
     %none = torch.constant.none
     %false = torch.constant.bool false
     %device = torch.constant.device "cuda:1"
-    // expected-error@+2 {{requires an unpinned strided ROCm range}}
     // expected-error@+1 {{failed to legalize operation 'torch.aten.arange.start_step'}}
     %r = torch.aten.arange.start_step %start, %end, %step, %long, %none, %device, %false : !torch.int, !torch.int, !torch.int, !torch.int, !torch.none, !torch.Device, !torch.bool -> !torch.vtensor<[5],si64>
     return %r : !torch.vtensor<[5],si64>
