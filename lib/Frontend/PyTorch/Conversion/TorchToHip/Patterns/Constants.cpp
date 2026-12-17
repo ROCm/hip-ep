@@ -1,0 +1,217 @@
+/*
+ * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+ * Licensed under the MIT License.
+ */
+
+#include "Conversion/TorchToHip/Patterns.h"
+
+#include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/DialectResourceBlobManager.h"
+#include "mlir/Transforms/DialectConversion.h"
+#include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
+#include "torch-mlir/Dialect/Torch/Utils/Utils.h"
+
+using namespace mlir;
+namespace Torch = mlir::torch::Torch;
+
+namespace {
+
+class LiteralLowering
+    : public OpConversionPattern<Torch::ValueTensorLiteralOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(Torch::ValueTensorLiteralOp op, OpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto type =
+        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    ElementsAttr value = op.getValue();
+    auto valueType = dyn_cast<RankedTensorType>(value.getType());
+    if (!type || !type.hasStaticShape() || !valueType ||
+        valueType.getShape() != type.getShape())
+      return op.emitOpError(
+          "requires a dense literal with the declared static shape");
+
+    DenseElementsAttr literal;
+    if (auto resource = dyn_cast<DenseResourceElementsAttr>(value)) {
+      auto *blob = resource.getRawHandle().getBlob();
+      // Torch-MLIR resource blobs carry one byte per bool, while MLIR's dense
+      // bool attributes are bit-packed.
+      if (!blob || type.getElementType().isInteger(1) ||
+          !DenseElementsAttr::isValidRawBuffer(type, blob->getData()))
+        return op.emitOpError(
+            "has a missing or unsupported dense resource payload");
+      literal = DenseElementsAttr::getFromRawBuffer(type, blob->getData());
+    } else {
+      literal = dyn_cast<DenseElementsAttr>(value);
+    }
+    if (!literal)
+      return op.emitOpError("requires an inline or embedded resource literal");
+    if (literal.getType() != type) {
+      auto sourceType = dyn_cast<IntegerType>(literal.getElementType());
+      auto targetType = dyn_cast<IntegerType>(type.getElementType());
+      if (!sourceType || !targetType ||
+          sourceType.getWidth() != targetType.getWidth())
+        return op.emitOpError(
+            "has inconsistent tensor and literal element types");
+      literal = literal.bitcast(targetType);
+    }
+    rewriter.replaceOpWithNewOp<hip::ConstantOp>(op, type, literal);
+    return success();
+  }
+};
+
+class FloatConstantLowering
+    : public OpConversionPattern<Torch::ConstantFloatOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(Torch::ConstantFloatOp op, OpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    rewriter.replaceOpWithNewOp<arith::ConstantOp>(op, op.getValueAttr());
+    return success();
+  }
+};
+
+class ArangeLowering
+    : public OpConversionPattern<Torch::AtenArangeStartStepOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(Torch::AtenArangeStartStepOp op, OneToNOpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto type =
+        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    if (!type || type.getRank() != 1 || type.isDynamicDim(0) ||
+        type.getDimSize(0) == 0)
+      return op.emitOpError("requires a nonempty static one-dimensional range");
+    Type element = type.getElementType();
+    if (!element.isF32() && !element.isSignlessInteger(32) &&
+        !element.isSignlessInteger(64))
+      return op.emitOpError("requires an f32, i32, or i64 range");
+
+    Type sourceElement =
+        cast<Torch::ValueTensorType>(op.getResult().getType()).getDtype();
+    if (!sourceElement.isF32() && !sourceElement.isSignedInteger(32) &&
+        !sourceElement.isSignedInteger(64))
+      return op.emitOpError("requires signed integer or FP32 Torch elements");
+    const auto dtype = Torch::getScalarTypeForType(sourceElement);
+    int64_t dtypeOperand;
+    if (isa<Torch::NoneType>(op.getDtype().getType())) {
+      if (!sourceElement.isSignedInteger(64))
+        return op.emitOpError("requires an explicit dtype for this range");
+    } else if (!matchPattern(op.getDtype(),
+                             Torch::m_TorchConstantInt(&dtypeOperand)) ||
+               dtypeOperand != static_cast<int64_t>(dtype)) {
+      return op.emitOpError("requires a constant dtype matching the range");
+    }
+
+    int64_t layout;
+    bool pin;
+    auto device = op.getDevice().getDefiningOp<Torch::ConstantDeviceOp>();
+    if (!device ||
+        (device.getValue() != "cuda" &&
+         !device.getValue().starts_with("cuda:")) ||
+        (!isa<Torch::NoneType>(op.getLayout().getType()) &&
+         (!matchPattern(op.getLayout(), Torch::m_TorchConstantInt(&layout)) ||
+          layout != 0)) ||
+        (!isa<Torch::NoneType>(op.getPinMemory().getType()) &&
+         (!matchPattern(op.getPinMemory(), Torch::m_TorchConstantBool(&pin)) ||
+          pin)))
+      return op.emitOpError("requires an unpinned strided ROCm range");
+
+    int64_t start, end, step;
+    if (!matchPattern(op.getStart(), Torch::m_TorchConstantInt(&start)) ||
+        !matchPattern(op.getEnd(), Torch::m_TorchConstantInt(&end)) ||
+        !matchPattern(op.getStep(), Torch::m_TorchConstantInt(&step)) ||
+        step == 0 || (step > 0 ? start >= end : start <= end))
+      return op.emitOpError(
+          "requires constant integer bounds and a valid step");
+
+    auto widen = [](int64_t value) {
+      return APInt(64, static_cast<uint64_t>(value)).sext(128);
+    };
+    APInt first = widen(start);
+    APInt limit = widen(end);
+    APInt delta = widen(step);
+    APInt distance = step > 0 ? limit - first : first - limit;
+    APInt stride = step > 0 ? delta : -delta;
+    APInt count = (distance + stride - 1).udiv(stride);
+    if (count != static_cast<uint64_t>(type.getDimSize(0)))
+      return op.emitOpError("range length disagrees with the result shape");
+    APInt offset = (count - 1) * delta;
+    APInt last = first + offset;
+
+    if (element.isF32()) {
+      // Keep the integer bounds and the kernel arithmetic exact in FP32.
+      APInt maxExact = widen(int64_t{1} << 24);
+      for (const APInt &value : {first, limit, delta, offset, last})
+        if (value.abs().ugt(maxExact))
+          return op.emitOpError("range integers exceed exact FP32 precision");
+    } else {
+      unsigned width = cast<IntegerType>(element).getWidth();
+      if (!first.isSignedIntN(width) || !limit.isSignedIntN(width) ||
+          !delta.isSignedIntN(width) || !last.isSignedIntN(width) ||
+          !offset.isSignedIntN(64))
+        return op.emitOpError("range values exceed the integer kernel width");
+    }
+
+    auto function = op->getParentOfType<func::FuncOp>();
+    if (!function || function.getNumArguments() == 0 ||
+        !isa<hip::ContextType>(function.getArgument(0).getType()))
+      return op.emitOpError("requires a leading HIP context argument");
+    Location loc = op.getLoc();
+    auto scalarType = RankedTensorType::get({}, element);
+    auto scalarTensor = [&](const APInt &integer) -> Value {
+      DenseElementsAttr literal;
+      if (auto fp = dyn_cast<FloatType>(element)) {
+        APFloat number(fp.getFloatSemantics());
+        number.convertFromAPInt(integer, /*IsSigned=*/true,
+                                APFloat::rmNearestTiesToEven);
+        literal = DenseElementsAttr::get(scalarType, number);
+      } else {
+        literal = DenseElementsAttr::get(
+            scalarType, integer.trunc(cast<IntegerType>(element).getWidth()));
+      }
+      return hip::ConstantOp::create(rewriter, loc, scalarType, literal)
+          .getResult();
+    };
+    Value startTensor = scalarTensor(first);
+    Value limitTensor = scalarTensor(limit);
+    Value deltaTensor = scalarTensor(delta);
+    Value init =
+        tensor::EmptyOp::create(rewriter, loc, type.getShape(), element);
+    auto range =
+        hip::RangeOp::create(rewriter, loc, function.getArgument(0),
+                             startTensor, limitTensor, deltaTensor, init);
+    rewriter.replaceOp(op, range->getResults());
+    return success();
+  }
+};
+
+template <typename TorchOp>
+class ParameterConstantLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
+
+  LogicalResult
+  matchAndRewrite(TorchOp op, typename Base::OneToNOpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    rewriter.replaceOpWithMultiple(op, {ValueRange()});
+    return success();
+  }
+};
+
+} // namespace
+
+void hip::pytorch::populateConstantPatterns(RewritePatternSet &patterns,
+                                            const TypeConverter &converter) {
+  patterns.add<LiteralLowering, FloatConstantLowering, ArangeLowering,
+               ParameterConstantLowering<Torch::ConstantDeviceOp>,
+               ParameterConstantLowering<Torch::ConstantStrOp>>(
+      converter, patterns.getContext());
+}
