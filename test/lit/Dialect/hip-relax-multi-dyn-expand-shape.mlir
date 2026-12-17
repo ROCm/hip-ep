@@ -8,7 +8,9 @@
 // has any group with MORE THAN ONE dynamic output dim into
 // memref.reinterpret_cast with explicit sizes/strides — and leaves every
 // other shape op (single-dyn-per-group expand_shape, all-static expand_shape,
-// and every collapse_shape) untouched.
+// and every collapse_shape) untouched.  Also verifies that constant
+// output_shape operands of dynamic result dims are folded into a refined
+// result type bracketed by memref.cast.
 //
 // Workaround for upstream `expand-strided-metadata` asserting on multi-dyn
 // groups; see RelaxMultiDynExpandShape.cpp header for context.
@@ -174,4 +176,65 @@ func.func @dynamic_stride_src_bails(
             : memref<?xi64, strided<[?], offset: 0>>
               into memref<?x?xi64, strided<[?, ?], offset: 0>>
   return %expand : memref<?x?xi64, strided<[?, ?], offset: 0>>
+}
+
+// --- Constant output_shape on a dynamic result dim: `Reshape(x, Shape(y))`
+//     with a static trailing extent feeding `Unsqueeze`.  Upstream
+//     `expand-strided-metadata` would emit stride 5120 for dim 2 against the
+//     dynamic result type.  Dim 3 becomes static; group [2, 3] is then
+//     all-static, so source dim 2 is refined to 1 * 5120 as well. ---
+// CHECK-LABEL: func.func @const_output_shape_refines_src_and_result
+// CHECK-SAME:    (%[[SRC:.*]]: memref<?x?x?xf32>, %[[A:.*]]: index, %[[B:.*]]: index)
+// CHECK:         %[[SC:.*]] = memref.cast %[[SRC]] : memref<?x?x?xf32> to memref<?x?x5120xf32>
+// CHECK:         %[[E:.*]] = memref.expand_shape %[[SC]] {{\[}}[0], [1], [2, 3]] output_shape [%[[A]], %[[B]], 1, 5120]
+// CHECK-SAME:      : memref<?x?x5120xf32> into memref<?x?x1x5120xf32>
+// CHECK:         %[[RC:.*]] = memref.cast %[[E]] : memref<?x?x1x5120xf32> to memref<?x?x1x?xf32>
+// CHECK:         return %[[RC]]
+func.func @const_output_shape_refines_src_and_result(
+    %src: memref<?x?x?xf32>, %a: index, %b: index) -> memref<?x?x1x?xf32> {
+  %c5120 = arith.constant 5120 : index
+  %expand = memref.expand_shape %src [[0], [1], [2, 3]]
+            output_shape [%a, %b, 1, %c5120]
+            : memref<?x?x?xf32> into memref<?x?x1x?xf32>
+  return %expand : memref<?x?x1x?xf32>
+}
+
+// --- Constant output_shape in a group that stays dynamic.  The source dim
+//     keeps its dynamic extent (no source cast); the refined op has a single
+//     dynamic dim per group, so the multi-dyn rewrite must not fire. ---
+// CHECK-LABEL: func.func @const_output_shape_group_stays_dynamic
+// CHECK-SAME:    (%[[SRC:.*]]: memref<?xf32>, %[[A:.*]]: index)
+// CHECK-NOT:     memref.cast %[[SRC]]
+// CHECK:         %[[E:.*]] = memref.expand_shape %[[SRC]] {{\[}}[0, 1]] output_shape [%[[A]], 64]
+// CHECK-SAME:      : memref<?xf32> into memref<?x64xf32>
+// CHECK:         memref.cast %[[E]] : memref<?x64xf32> to memref<?x?xf32>
+// CHECK-NOT:     memref.reinterpret_cast
+func.func @const_output_shape_group_stays_dynamic(%src: memref<?xf32>,
+                                                  %a: index)
+    -> memref<?x?xf32> {
+  %c64 = arith.constant 64 : index
+  %expand = memref.expand_shape %src [[0, 1]]
+            output_shape [%a, %c64]
+            : memref<?xf32> into memref<?x?xf32>
+  return %expand : memref<?x?xf32>
+}
+
+// --- Constant output_shape with a strided source.  The source keeps its
+//     layout and the refined result layout is recomputed from it. ---
+// CHECK-LABEL: func.func @const_output_shape_strided_src
+// CHECK-SAME:    (%[[SRC:.*]]: memref<?x?xf32, strided<[?, 1]>>, %[[A:.*]]: index)
+// CHECK:         %[[SC:.*]] = memref.cast %[[SRC]] : memref<?x?xf32, strided<[?, 1]>> to memref<?x32xf32, strided<[?, 1]>>
+// CHECK:         %[[E:.*]] = memref.expand_shape %[[SC]] {{\[}}[0], [1, 2]] output_shape [%[[A]], 4, 8]
+// CHECK-SAME:      : memref<?x32xf32, strided<[?, 1]>> into memref<?x4x8xf32, strided<[?, 8, 1]>>
+// CHECK:         memref.cast %[[E]] : memref<?x4x8xf32, strided<[?, 8, 1]>> to memref<?x?x?xf32, strided<[?, ?, 1]>>
+func.func @const_output_shape_strided_src(
+    %src: memref<?x?xf32, strided<[?, 1]>>, %a: index)
+    -> memref<?x?x?xf32, strided<[?, ?, 1]>> {
+  %c4 = arith.constant 4 : index
+  %c8 = arith.constant 8 : index
+  %expand = memref.expand_shape %src [[0], [1, 2]]
+            output_shape [%a, %c4, %c8]
+            : memref<?x?xf32, strided<[?, 1]>>
+              into memref<?x?x?xf32, strided<[?, ?, 1]>>
+  return %expand : memref<?x?x?xf32, strided<[?, ?, 1]>>
 }
