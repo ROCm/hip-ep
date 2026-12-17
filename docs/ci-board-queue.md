@@ -129,6 +129,8 @@ a new run attempt.
    Set the repository variable `BOARD_QUEUE_APP_CLIENT_ID` to its client ID
    and the repository secret `BOARD_QUEUE_APP_PRIVATE_KEY` to its private
    key. The `Board Queue` workflow does not run until the variable is set.
+   The same App also serves the `mq-priority` label, which needs more
+   permissions; see [ci-merge-queue-priority.md](ci-merge-queue-priority.md).
 2. Let the `Board Queue` workflow run. Until step 3, no job uses a request
    label; the log lists the waiting board jobs in queue order and the runner
    each one would get. A manual run with `dry_run` reports without changing
