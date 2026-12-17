@@ -147,8 +147,11 @@ struct ForwardHostShapeEntry : OpRewritePattern<ReadbackScalarOp> {
 
   LogicalResult matchAndRewrite(ReadbackScalarOp op,
                                 PatternRewriter &rewriter) const override {
+    // A rank-0 scalar, or the one-element slice of a shape vector that Resize
+    // `sizes` and Tile `repeats` read one axis at a time.
     auto type = dyn_cast<RankedTensorType>(op.getScalar().getType());
-    if (!type || type.getRank() != 0 ||
+    if (!type || type.getRank() > 1 || !type.hasStaticShape() ||
+        type.getNumElements() != 1 ||
         !type.getElementType().isSignlessInteger() ||
         type.getElementType() != op.getValue().getType())
       return failure();
