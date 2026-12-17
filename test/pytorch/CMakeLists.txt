@@ -383,6 +383,32 @@ add_pytorch_target_dialects_test(HipPyTorch.LowerDiffNarrow
   torch-diff.mlir --lower "tensor.extract_slice")
 add_pytorch_target_dialects_test(HipPyTorch.LowerDiffPadding
   torch-diff.mlir --lower "hip.concat")
+add_pytorch_target_dialects_test(HipPyTorch.LowerWeightNormDim0Axes
+  torch-weight-norm.mlir --expect-ir "reduced_axes = array<i64: 1, 2>} : tensor<4x1x1xf32>")
+add_pytorch_target_dialects_test(HipPyTorch.LowerWeightNormMiddleFirstAxis
+  torch-weight-norm.mlir --expect-ir "reduced_axes = array<i64: 0>} : tensor<1x3x4xf32>")
+add_pytorch_target_dialects_test(HipPyTorch.LowerWeightNormMiddleSecondAxis
+  torch-weight-norm.mlir --expect-ir "reduced_axes = array<i64: 2>} : tensor<1x3x1xf32>")
+add_pytorch_target_dialects_test(HipPyTorch.LowerWeightNormWholeTensorAxes
+  torch-weight-norm.mlir --expect-ir "reduced_axes = array<i64: 0, 1>} : tensor<1x1xf32>")
+add_pytorch_target_dialects_test(HipPyTorch.LowerDiffUpperSlice
+  torch-diff.mlir --expect-ir "%extracted_slice = tensor.extract_slice %arg1[0, 1] [4, 4] [1, 1]")
+add_pytorch_target_dialects_test(HipPyTorch.LowerDiffLowerSlice
+  torch-diff.mlir --expect-ir "%extracted_slice_5 = tensor.extract_slice %arg1[0, 0] [4, 4] [1, 1]")
+add_pytorch_target_dialects_test(HipPyTorch.LowerDiffSubOperandOrder
+  torch-diff.mlir --expect-ir "hip.sub(%arg0) ins(%extracted_slice, %extracted_slice_5 :")
+add_pytorch_target_dialects_test(HipPyTorch.LowerDiffPaddedUpperSlice
+  torch-diff.mlir --expect-ir "%extracted_slice = tensor.extract_slice %1[1] [8] [1]")
+add_pytorch_target_dialects_test(HipPyTorch.LowerDiffPaddedSubOperandOrder
+  torch-diff.mlir --expect-ir "%3 = hip.sub(%arg0) ins(%extracted_slice, %extracted_slice_6 :")
+add_pytorch_target_dialects_test(HipPyTorch.LowerDiffEmptyOrderExceedsExtent
+  torch-diff-empty.mlir --expect-ir "tensor.extract_slice %arg1[0, 0] [4, 0] [1, 1] : tensor<4x3xf32> to tensor<4x0xf32>")
+add_pytorch_target_dialects_test(HipPyTorch.LowerDiffEmptyPaddedExtent
+  torch-diff-empty.mlir --expect-ir "tensor.extract_slice %arg1[0, 0] [2, 0] [1, 1] : tensor<2x2xf32> to tensor<2x0xf32>")
+add_pytorch_target_dialects_test(HipPyTorch.LowerDiffEmptyHasNoSub
+  torch-diff-empty.mlir --reject-ir "hip.sub")
+add_pytorch_target_dialects_test(HipPyTorch.LowerDiffEmptyHasNoConcat
+  torch-diff-empty.mlir --reject-ir "hip.concat")
 add_pytorch_target_dialects_test(HipPyTorch.LowerDiffZeroOrder
   torch-diff-zero-order.mlir --reject-ir "hip.concat")
 add_pytorch_target_dialects_test(HipPyTorch.LowerBooleanXor

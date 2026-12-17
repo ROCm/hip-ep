@@ -21,9 +21,6 @@
 
 #include "Patterns.h"
 
-#include "hip/Dialect/Hip/IR/HipDialect.h"
-#include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Traits.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
@@ -240,7 +237,8 @@ class DiffOperatorLowering : public OpConversionPattern<Torch::OperatorOp> {
     for (Value part : parts)
       extent += cast<Torch::ValueTensorType>(part.getType()).getSizes()[dim];
 
-    // Each step shortens dim by one; an empty dim stays empty.
+    // Each step shortens dim by one and a dim of extent zero cannot shorten
+    // further, so the result has extent max(extent - n, 0).
     int64_t steps = std::min(order, extent);
     SmallVector<int64_t> resultSizes(selfType.getSizes());
     resultSizes[dim] = extent - steps;
@@ -251,6 +249,12 @@ class DiffOperatorLowering : public OpConversionPattern<Torch::OperatorOp> {
       return forwardSelf();
 
     Location loc = op.getLoc();
+    // The result is empty along dim: one zero-length slice of self gives it
+    // without concatenating or subtracting empty operands.
+    if (resultSizes[dim] == 0) {
+      rewriter.replaceOp(op, narrow(rewriter, loc, self, dim, 0, 0));
+      return success();
+    }
     Value value = self;
     if (padded) {
       SmallVector<int64_t> sizes(selfType.getSizes());
