@@ -8,9 +8,26 @@
 // `FoldTransposeReshapeTranspose` -- two transposes separated by an
 // expand_shape or collapse_shape compose into one when the reshape can move to
 // the other side of one of them. See
-// lib/Dialect/IR/HipTransposeReshapeCanonicalize.cpp.
+// lib/Dialect/Hip/IR/HipTransposeReshapeCanonicalize.cpp.
 
 module {
+  // The rewrite works on the shapes, so it has no bound on the tensor: this one
+  // has more elements than hip-recognize-permutation follows (2^24).
+  // CHECK-LABEL: func.func @split_large_tensor
+  // CHECK:         %[[E:.*]] = tensor.expand_shape %arg1 {{\[\[0\], \[1, 2\], \[3, 4\], \[5\]\]}} output_shape [1, 128, 4, 128, 4, 65]
+  // CHECK:         %[[T:.*]] = hip.transpose(%arg0) ins(%[[E]] : tensor<1x128x4x128x4x65xf16>)
+  // CHECK-SAME:      {perm = [0, 2, 4, 5, 1, 3]}
+  // CHECK-NOT:     hip.transpose
+  // CHECK:         return %[[T]]
+  func.func @split_large_tensor(%ctx: !hip.context, %x: tensor<1x512x512x65xf16>) -> tensor<1x4x4x65x128x128xf16> {
+    %d0 = tensor.empty() : tensor<1x65x512x512xf16>
+    %0 = hip.transpose(%ctx) ins(%x : tensor<1x512x512x65xf16>) outs(%d0 : tensor<1x65x512x512xf16>) {perm = [0, 3, 1, 2]} : tensor<1x65x512x512xf16>
+    %e = tensor.expand_shape %0 [[0], [1], [2, 3], [4, 5]] output_shape [1, 65, 128, 4, 128, 4] : tensor<1x65x512x512xf16> into tensor<1x65x128x4x128x4xf16>
+    %d1 = tensor.empty() : tensor<1x4x4x65x128x128xf16>
+    %1 = hip.transpose(%ctx) ins(%e : tensor<1x65x128x4x128x4xf16>) outs(%d1 : tensor<1x4x4x65x128x128xf16>) {perm = [0, 3, 5, 1, 2, 4]} : tensor<1x4x4x65x128x128xf16>
+    return %1 : tensor<1x4x4x65x128x128xf16>
+  }
+
   // Positive, split: the expand moves onto the input, which splits the dims it
   // came from; the two permutations compose into one.
   // CHECK-LABEL: func.func @split_epilogue

@@ -139,3 +139,45 @@ class TestTransposeReshapeTranspose:
         x = _RNG.uniform(-2.0, 2.0, shape).astype(dtype)
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=0, rtol=0)
+
+
+class TestComposedTransposes:
+    """Transpose, Reshape, Transpose whose reshape splits or merges whole
+    axes: the hip.transpose canonicalization moves the reshape to one side
+    and composes the two permutations
+    (lib/Dialect/Hip/IR/HipTransposeReshapeCanonicalize.cpp). It works on the
+    shapes, so it also takes a tensor larger than hip-recognize-permutation
+    follows."""
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float16])
+    @pytest.mark.parametrize(
+        "shape,perm0,mid_shape,perm1",
+        [
+            # NHWC -> NCHW, then H and W split into blocks that move in
+            # front of the channels: the split moves onto the input.
+            ([1, 8, 12, 3], [0, 3, 1, 2], [1, 3, 2, 4, 3, 4], [0, 3, 5, 1, 2, 4]),
+            # A merge of two axes that the first transpose reversed: the
+            # merge moves behind the second transpose.
+            ([2, 3, 4, 5], [0, 3, 2, 1], [2, 20, 3], [2, 0, 1]),
+        ],
+        ids=["split", "merge"],
+    )
+    def test_chain(self, model_runner, dtype, shape, perm0, mid_shape, perm1):
+        model = _trt_model(dtype, shape, perm0, mid_shape, perm1)
+        x = _RNG.uniform(-2.0, 2.0, shape).astype(dtype)
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    def test_more_than_2_24_elements(self, model_runner):
+        shape = [1, 512, 512, 65]
+        assert np.prod(shape) > 1 << 24
+        model = _trt_model(
+            np.float16,
+            shape,
+            [0, 3, 1, 2],
+            [1, 65, 128, 4, 128, 4],
+            [0, 3, 5, 1, 2, 4],
+        )
+        x = _RNG.uniform(-2.0, 2.0, shape).astype(np.float16)
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0, rtol=0)
