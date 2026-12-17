@@ -159,10 +159,17 @@ class TestConv:
             (2, 128, 64, 4, 8),  # map shorter than the 8x8 tile
             (3, 256, 200, 8, 8),  # odd batch, ragged output-channel block
             (2, 256, 128, 16, 16),  # one 16x16 tile
-            (1, 128, 136, 24, 24),  # 16x8 tiles, ragged rows
-            (2, 160, 96, 40, 40),  # 16x8 tiles, 40 not a multiple of 16
+            (1, 128, 136, 24, 24),  # 8x24 strips, ragged channel block
+            (2, 160, 96, 40, 40),  # 8x40 strips
+            (1, 128, 64, 20, 56),  # 16x8 tiles, ragged rows
+            (1, 128, 256, 96, 24),  # 128-row 8x24 strips
+            (1, 128, 200, 16, 64),  # 8x32, two fragment rows, ragged channel block
+            (1, 256, 256, 64, 64),  # 128-row 8x32 blocks
             (2, 128, 64, 8, 48),  # 16x16 tile taller than the map
             (1, 128, 64, 20, 64),  # ragged 8x32 strips
+            (1, 512, 64, 8, 8),  # one block, input channels split in two
+            (2, 528, 128, 8, 8),  # two images, split halves of 272 and 256
+            (1, 512, 128, 16, 16),  # 16x16 tile, split
         ],
     )
     def test_conv3x3_window(self, model_runner, batch, in_c, out_c, height, width):
