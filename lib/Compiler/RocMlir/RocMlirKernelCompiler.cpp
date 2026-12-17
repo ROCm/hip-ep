@@ -230,9 +230,6 @@ bool extractCompiledKernel(ModuleOp mod, CompiledKernel &out) {
 using HipGetDevicePropsFn = hipError_t (*)(hipDeviceProp_t *, int);
 using HipGetDeviceFn = hipError_t (*)(int *);
 
-#define HIPDNN_STRINGIFY_(x) #x
-#define HIPDNN_STRINGIFY(x) HIPDNN_STRINGIFY_(x)
-
 void *loadHipRuntimeSymbol(const char *symbol) {
 #ifdef _WIN32
   void *mod = GetModuleHandleA(HIPDNN_HIP_RUNTIME_LIB);
@@ -260,10 +257,10 @@ void *loadHipRuntimeSymbol(const char *symbol) {
 // One query per device: the answer cannot change while the process runs, and
 // every compile asks (arch, CU count, artifact target).
 std::optional<RocMlirDevice> queryHipDevice() {
-  // Stringified through the macro: the header #defines this to the versioned
-  // export (hipGetDevicePropertiesR0600), which is what the runtime exports.
+  // The unversioned hipGetDeviceProperties export fills the R0000 layout, not
+  // the hipDeviceProp_t declared by the header.
   static auto getProps = reinterpret_cast<HipGetDevicePropsFn>(
-      loadHipRuntimeSymbol(HIPDNN_STRINGIFY(hipGetDeviceProperties)));
+      loadHipRuntimeSymbol("hipGetDevicePropertiesR0600"));
   static auto getDevice =
       reinterpret_cast<HipGetDeviceFn>(loadHipRuntimeSymbol("hipGetDevice"));
   if (!getProps)
