@@ -1,6 +1,55 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
+// RUN: hip-mlir-opt %s --hip-add-context-arg --convert-torch-to-hip | FileCheck %s
+
+
+// Torch dtype codes 5/6/3 (f16/f32/i32) become ONNX element-type codes in
+// hip.cast's `to` (10/1/6). Constants are materialized with their value so
+// that the checks below can pin the dtype conversion of literals.
+
+// CHECK-NOT: torch.
+// CHECK-LABEL: func.func @main
+// CHECK-SAME: (%{{.*}}: !hip.context, %{{.*}}: tensor<1x11x768xf32>) -> tensor<768x11xf32>
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<1x11x768xf32>) outs(%{{.*}} : tensor<1x11x768xf16>) {to = 10 : i64} : tensor<1x11x768xf16>
+// view(-1, 768) of 1x11x768 is a flatten followed by a split.
+// CHECK: tensor.collapse_shape %{{.*}} {{\[\[0, 1, 2\]\]}} : tensor<1x11x768xf16> into tensor<8448xf16>
+// CHECK: tensor.expand_shape %{{.*}} {{\[\[0, 1\]\]}} output_shape [11, 768] : tensor<8448xf16> into tensor<11x768xf16>
+// permute [-1, 0] normalizes to [1, 0].
+// CHECK: hip.transpose(%{{.*}}) ins(%{{.*}} : tensor<11x768xf16>) outs(%{{.*}} : tensor<768x11xf16>) {perm = [1, 0]} : tensor<768x11xf16>
+// transpose.int(0, 1) and transpose.int(0, -1) on a rank-2 tensor.
+// CHECK: hip.transpose(%{{.*}}) ins(%{{.*}} : tensor<768x11xf16>) outs(%{{.*}} : tensor<11x768xf16>) {perm = [1, 0]} : tensor<11x768xf16>
+// CHECK: hip.transpose(%{{.*}}) ins(%{{.*}} : tensor<11x768xf16>) outs(%{{.*}} : tensor<768x11xf16>) {perm = [1, 0]} : tensor<768x11xf16>
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<768x11xf16>) outs(%{{.*}} : tensor<768x11xf32>) {to = 1 : i64} : tensor<768x11xf32>
+// CHECK: return %{{.*}} : tensor<768x11xf32>
+
+// CHECK-LABEL: func.func @float_to_int
+// CHECK-SAME: tensor<2x3x4x5xf32>) -> tensor<2x3x4x5xi32>
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<2x3x4x5xf32>) outs(%{{.*}} : tensor<2x3x4x5xi32>) {to = 6 : i64} : tensor<2x3x4x5xi32>
+
+// to.device on a literal folds to a constant of the requested dtype.
+// CHECK-LABEL: func.func @device_literal_to_float
+// CHECK-SAME: -> tensor<f32>
+// FIXME(review): the intermediate FP64 literal is still materialized as a dead
+// hip.constant even though FP64 casts are rejected elsewhere.
+// CHECK: hip.constant {value = dense<1.000000e-05> : tensor<f64>} : tensor<f64>
+// 1e-5 rounded to f32.
+// CHECK: [[C:%.*]] = hip.constant {value = dense<9.99999974E-6> : tensor<f32>} : tensor<f32>
+// CHECK: return [[C]] : tensor<f32>
+
+// CHECK-LABEL: func.func @device_literal_to_int
+// CHECK-SAME: -> tensor<i32>
+// CHECK: hip.constant {value = dense<0> : tensor<i64>} : tensor<i64>
+// CHECK: [[C:%.*]] = hip.constant {value = dense<0> : tensor<i32>} : tensor<i32>
+// CHECK: return [[C]] : tensor<i32>
+
+// CHECK-LABEL: func.func @device_int_literal_to_float
+// CHECK-SAME: -> tensor<f32>
+// CHECK: hip.constant {value = dense<0> : tensor<i64>} : tensor<i64>
+// CHECK: [[C:%.*]] = hip.constant {value = dense<0.000000e+00> : tensor<f32>} : tensor<f32>
+// CHECK: return [[C]] : tensor<f32>
+// CHECK-NOT: torch.
+
 module {
   func.func @main(%arg0: !torch.vtensor<[1,11,768],f32>) -> !torch.vtensor<[768,11],f32> {
     %none = torch.constant.none
