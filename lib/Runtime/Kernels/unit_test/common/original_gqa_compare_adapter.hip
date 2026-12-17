@@ -39,13 +39,18 @@
 #define hip_gqa_flash_prefill_v3_configured hipdnn_original_hip_gqa_flash_prefill_v3_configured
 #define hip_gqa_fused_decode hipdnn_original_hip_gqa_fused_decode
 #include "hip_custom_kernels.h"
-#include "gqa_paged_attention.h"
 #include "hip_arch_compat.h"
 #include "debug_log.h"
+#include "../../hip/autotune/gqa/gqa_autotune.h"
 #include "original_gqa_source.h"
+// Keep current Page helper declarations in the same namespace as the isolated
+// production definitions. Global declarations make argument-dependent lookup
+// ambiguous when the exact source also contains the Page backend.
 namespace original_flash {
+#include "gqa_paged_attention.h"
 #include HIPDNN_ORIGINAL_GQA_SOURCE
 }
+using GqaPagedConfig = original_flash::GqaPagedConfig;
 static thread_local std::string original_forced_config;
 extern "C" const char* hipdnn_ut_original_config() {
   if(!original_forced_config.empty())return original_forced_config.c_str();
