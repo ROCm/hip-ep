@@ -99,6 +99,15 @@ class IntListLowering : public OpConversionPattern<Torch::PrimListConstructOp> {
   }
 };
 
+constexpr llvm::StringLiteral keepWholeOp = "aten.scaled_dot_product_attention";
+constexpr llvm::StringLiteral keepWholeAttr = "torch_hip.keep_whole_sha256";
+
+std::string keepWholeHash() {
+  llvm::SHA256 hash;
+  hash.update(keepWholeOp);
+  return llvm::toHex(hash.final(), /*LowerCase=*/true);
+}
+
 void populateFrontendPatterns(RewritePatternSet &patterns,
                               const TypeConverter &converter) {
   auto &context = *patterns.getContext();
@@ -106,14 +115,24 @@ void populateFrontendPatterns(RewritePatternSet &patterns,
                NoneLowering>(converter, &context);
   hip::pytorch::populateActivationPatterns(patterns, converter);
   hip::pytorch::populateArithmeticPatterns(patterns, converter);
+  hip::pytorch::populateAttentionPatterns(patterns, converter);
   hip::pytorch::populateConstantPatterns(patterns, converter);
+  hip::pytorch::populateConvolutionPatterns(patterns, converter);
   hip::pytorch::populateCopyPatterns(patterns, converter);
   hip::pytorch::populateElementwisePatterns(patterns, converter);
+  hip::pytorch::populateEmbeddingPatterns(patterns, converter);
   hip::pytorch::populateIndexingPatterns(patterns, converter);
+  hip::pytorch::populateLayerNormPatterns(patterns, converter);
   hip::pytorch::populateLayoutPatterns(patterns, converter);
+  hip::pytorch::populateMatmulPatterns(patterns, converter);
+  hip::pytorch::populateOperatorDecompositionPatterns(patterns, converter);
+  hip::pytorch::populatePoolingPatterns(patterns, converter);
   hip::pytorch::populateReductionPatterns(patterns, converter);
+  hip::pytorch::populateResamplingPatterns(patterns, converter);
+  hip::pytorch::populateSortPatterns(patterns, converter);
   hip::pytorch::populateStaticScalarPatterns(patterns, converter);
   hip::pytorch::populateCreationPatterns(patterns, converter);
+  hip::pytorch::populateStableMathPatterns(patterns, converter);
   hip::pytorch::populateTensorPatterns(patterns, converter);
 }
 
@@ -132,7 +151,18 @@ public:
   }
 
   void runOnOperation() override {
-    hip::pytorch::refineStaticSliceShapes(getOperation());
+    auto module = getOperation();
+    if (Attribute stamp = module->getAttr(keepWholeAttr)) {
+      auto digest = dyn_cast<StringAttr>(stamp);
+      if (!digest || digest.getValue() != keepWholeHash()) {
+        module.emitError(
+            "Torch importer keep-whole digest does not match this frontend");
+        signalPassFailure();
+        return;
+      }
+    }
+    hip::pytorch::refineStaticSliceShapes(module);
+    hip::pytorch::foldStaticIndexCoordinates(getOperation());
     auto &context = getContext();
     TypeConverter converter;
     converter.addConversion([](Type type) -> Type {
@@ -242,7 +272,10 @@ std::string hip::pytorch::buildTorchCapabilityDocument() {
   for (const auto &name : structuralNames)
     structural.push_back(name);
   llvm::json::Array operators;
+  for (llvm::StringRef name : hip::pytorch::getLoweredTorchOperators())
+    operators.push_back(name);
   llvm::json::Array keepWhole;
+  keepWhole.push_back(keepWholeOp);
   llvm::json::Object document{{"schema", 3},
                               {"lowered", std::move(lowered)},
                               {"keep_whole", std::move(keepWhole)},

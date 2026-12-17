@@ -7,14 +7,25 @@ add_library(HipTorchToHip STATIC
   Passes.cpp
   Patterns/Activations.cpp
   Patterns/Arithmetic.cpp
+  Patterns/Attention.cpp
   Patterns/Constants.cpp
+  Patterns/Convolution.cpp
   Patterns/Copy.cpp
   Patterns/Elementwise.cpp
+  Patterns/Embedding.cpp
   Patterns/Indexing.cpp
+  Patterns/LayerNorm.cpp
   Patterns/Layout.cpp
+  Patterns/Matmul.cpp
+  Patterns/OperatorDecompositions.cpp
+  Patterns/Pooling.cpp
   Patterns/Reductions.cpp
+  Patterns/Resampling.cpp
+  Patterns/Sort.cpp
+  Patterns/StaticCoordinates.cpp
   Patterns/StaticScalar.cpp
   Patterns/Creation.cpp
+  Patterns/StableMath.cpp
   Patterns/Tensor.cpp
   SourceDialects.cpp
   TargetDialects.cpp
