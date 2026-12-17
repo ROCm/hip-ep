@@ -134,6 +134,10 @@ public:
   void destroy_reader(morphizen::FileReader *reader) override { delete reader; }
   void destroy_writer(morphizen::FileWriter *writer) override { delete writer; }
 
+  // The runtime copies constants to the device during inference_init and keeps
+  // no reader afterwards, so the host copies are dropped once init returns.
+  void release() { files.clear(); }
+
 private:
   std::unordered_map<std::string, std::vector<char>> files;
 };
@@ -327,6 +331,7 @@ void loadExecutable(hipep_pytorch_executable &executable,
   executable.exchangeStream(executable.state, ownedStream);
   checkHip(hipStreamSynchronize(static_cast<hipStream_t>(ownedStream)),
            "complete PyTorch graph initialization");
+  executable.files.release();
 }
 
 int32_t describeTensor(const std::vector<TensorDesc> *descs, uint32_t index,
