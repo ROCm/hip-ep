@@ -138,7 +138,17 @@ struct GatherRowsBeforeSlice final : OpRewritePattern<GatherOp> {
           gather, "the slice does not keep the gathered dimension whole");
 
     Location loc = gather.getLoc();
-    Value rows = tensor::DimOp::create(rewriter, loc, gather.getIndices(), 0);
+    auto resultType =
+        cast<RankedTensorType>(gather.getResultTensors().front().getType());
+    // As many rows as the gather's result has, as static as it has them: the
+    // slice replaces the gather with the gather's own type, which a dynamic
+    // size would not match where the result's row count is static.
+    OpFoldResult rows =
+        resultType.isDynamicDim(axis)
+            ? OpFoldResult(
+                  tensor::DimOp::create(rewriter, loc, gather.getIndices(), 0)
+                      .getResult())
+            : OpFoldResult(rewriter.getIndexAttr(resultType.getDimSize(axis)));
     SmallVector<OpFoldResult> wholeSizes =
         tensor::getMixedSizes(rewriter, loc, slice.getSource());
     wholeSizes[axis] = rows;
@@ -153,8 +163,6 @@ struct GatherRowsBeforeSlice final : OpRewritePattern<GatherOp> {
     SmallVector<OpFoldResult> offsets = slice.getMixedOffsets();
     sizes[axis] = rows;
     SmallVector<OpFoldResult> strides(rank, rewriter.getIndexAttr(1));
-    auto resultType =
-        cast<RankedTensorType>(gather.getResultTensors().front().getType());
     rewriter.replaceOpWithNewOp<tensor::ExtractSliceOp>(
         gather, resultType, whole, offsets, sizes, strides);
     return success();
