@@ -52,6 +52,26 @@ struct DequantizedConvPlan {
   DenseElementsAttr bias;
 };
 
+// A rank-2 hip.matmul or hip.gemm of dequantized operands as an integer
+// matmul: hip.quant_matmul on the quantized operands, the zero-point
+// correction, a multiply by a_scale * b_scale, and the float bias. As for the
+// conv, the result stays f32 and whatever reads it becomes the epilogue.
+struct DequantizedMatMulPlan {
+  Value a;
+  // The i8 operand B as the op reads it: [K, N], or [N, K] for a gemm with
+  // transB.
+  Value b;
+  // i8 [K, N], B transposed at compile time. Null unless the gemm has
+  // transB, since hip.quant_matmul has no transB attribute.
+  DenseElementsAttr transposedB;
+  // i32 [1, N]. Null when every entry is 0.
+  DenseElementsAttr correction;
+  // f32, rank 0 or [1, N].
+  DenseElementsAttr multiplier;
+  // f32 [1, N]. Null without a gemm C.
+  DenseElementsAttr bias;
+};
+
 // A QLinear op with ui8 weights or a non-zero weight zero point. rocMLIR takes
 // i8 weights and has no zero-point operand, so the weights become w - offset
 // (128 for ui8, 0 for i8) and the zero point zw' = zw - offset; both fit i8,
@@ -93,6 +113,10 @@ std::optional<QLinearPlan> planQLinearMatMul(QLinearMatMulOp op);
 /// The plan of a hip.conv of dequantized operands as an integer conv, or
 /// nullopt when the conv stays a float conv.
 std::optional<DequantizedConvPlan> planDequantizedConv(ConvOp op);
+
+/// The plan of a hip.matmul or hip.gemm of dequantized operands as an integer
+/// matmul, or nullopt when it stays a float matmul.
+std::optional<DequantizedMatMulPlan> planDequantizedMatMul(Operation *op);
 
 /// True when one of the plans above accepts `op`.
 bool isPlannedQLinear(Operation *op);

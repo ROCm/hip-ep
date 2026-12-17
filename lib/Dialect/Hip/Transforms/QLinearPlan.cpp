@@ -697,6 +697,137 @@ planAsymmetricQLinearMatMul(QLinearMatMulOp op) {
   return planMatMul(op, true);
 }
 
+// The deepest K whose i32 sum stays exact: 255 * 128 * K < 2^31, which bounds
+// both the product sum and the zero-point correction.
+static constexpr int64_t kMaxDequantizedMatMulDepth = 65535;
+
+// matmul(DQ(a), DQ(b)) or gemm(DQ(a), DQ(b), C) with static rank-2 shapes and
+// an f32 result, where DQ(a) is per-tensor with inline parameters on u8 or i8,
+// and DQ(b) is i8 with a zero zero point and inline per-tensor or per-column
+// scales. A gemm has alpha = beta = 1, no transA, and a constant C. With
+// transB, or with an input zero point that needs a correction, B must be
+// inline. Anything else keeps the float matmul.
+std::optional<DequantizedMatMulPlan> planDequantizedMatMul(Operation *op) {
+  Value a, b, c;
+  bool transB = false;
+  if (auto matmul = dyn_cast<MatmulOp>(op)) {
+    if (matmul.getTransA() || matmul.getTransB())
+      return std::nullopt;
+    a = matmul.getA();
+    b = matmul.getB();
+  } else if (auto gemm = dyn_cast<GemmOp>(op)) {
+    c = gemm.getInputC();
+    if (gemm.getTransA() || gemm.getAlpha().convertToFloat() != 1.0f ||
+        (c && gemm.getBeta().convertToFloat() != 1.0f))
+      return std::nullopt;
+    transB = gemm.getTransB();
+    a = gemm.getInputA();
+    b = gemm.getInputB();
+  } else {
+    return std::nullopt;
+  }
+  auto resultType = dyn_cast<RankedTensorType>(op->getResult(0).getType());
+  auto aDq = a.getDefiningOp<DequantizeLinearOp>();
+  auto bDq = b.getDefiningOp<DequantizeLinearOp>();
+  if (!resultType || !resultType.hasStaticShape() ||
+      resultType.getRank() != 2 || !resultType.getElementType().isF32() ||
+      !aDq || !bDq)
+    return std::nullopt;
+  for (DequantizeLinearOp dequantize : {aDq, bDq})
+    if (dequantize.getPackedInt4() || dequantize.getBlockSize() != 0 ||
+        dequantize->getNumResults() != 1)
+      return std::nullopt;
+  auto aType = dyn_cast<RankedTensorType>(aDq.getInput().getType());
+  auto bType = dyn_cast<RankedTensorType>(bDq.getInput().getType());
+  if (!aType || !bType || !aType.hasStaticShape() || !bType.hasStaticShape() ||
+      aType.getRank() != 2 || bType.getRank() != 2 ||
+      !isQuantizedByte(aType.getElementType()) ||
+      !bType.getElementType().isSignlessInteger(8))
+    return std::nullopt;
+  int64_t m = aType.getDimSize(0), k = aType.getDimSize(1);
+  int64_t n = transB ? bType.getDimSize(0) : bType.getDimSize(1);
+  if ((transB ? bType.getDimSize(1) : bType.getDimSize(0)) != k ||
+      resultType.getShape() != ArrayRef<int64_t>({m, n}) ||
+      k > kMaxDequantizedMatMulDepth)
+    return std::nullopt;
+
+  DenseElementsAttr aScale = getInlineDense(aDq.getScale());
+  DenseElementsAttr bScale = getInlineDense(bDq.getScale());
+  if (!aScale || !bScale || aScale.getNumElements() != 1 ||
+      !aScale.getElementType().isF32() || !bScale.getElementType().isF32())
+    return std::nullopt;
+  int64_t aZp = 0;
+  if (Value zp = aDq.getZeroPoint()) {
+    DenseElementsAttr attr = getInlineDense(zp);
+    if (!attr || attr.getNumElements() != 1)
+      return std::nullopt;
+    aZp = getIntValues(attr).front();
+  }
+  if (Value zp = bDq.getZeroPoint()) {
+    DenseElementsAttr attr = getInlineDense(zp);
+    if (!attr ||
+        llvm::any_of(getIntValues(attr), [](int64_t v) { return v != 0; }))
+      return std::nullopt;
+  }
+  // B's columns are its axis 1, or axis 0 under transB.
+  SmallVector<float> bScales = llvm::to_vector(bScale.getValues<float>());
+  int64_t axis = bDq.getAxis() < 0 ? bDq.getAxis() + 2 : bDq.getAxis();
+  if (bScales.size() != 1 &&
+      (static_cast<int64_t>(bScales.size()) != n || axis != (transB ? 0 : 1)))
+    return std::nullopt;
+
+  DequantizedMatMulPlan plan;
+  plan.a = aDq.getInput();
+  plan.b = bDq.getInput();
+  if (c) {
+    // The conv helper's [1, N, 1, 1] constant, as the gemm adds [1, N].
+    DenseElementsAttr bias = getConstantConvBias(c, n);
+    if (!bias)
+      return std::nullopt;
+    plan.bias = bias.reshape(
+        RankedTensorType::get({1, n}, Float32Type::get(op->getContext())));
+  }
+
+  int64_t zpShift = aZp - getSignedRebiasOffset(aType.getElementType());
+  DenseElementsAttr bData;
+  if (transB || zpShift != 0) {
+    bData = getInlineDense(plan.b);
+    if (!bData)
+      return std::nullopt;
+  }
+  if (transB) {
+    SmallVector<int8_t> values = llvm::map_to_vector(
+        getIntValues(bData), [](int64_t v) { return static_cast<int8_t>(v); });
+    SmallVector<int8_t> transposed(values.size());
+    for (int64_t j : llvm::seq<int64_t>(n))
+      for (int64_t i : llvm::seq<int64_t>(k))
+        transposed[i * n + j] = values[j * k + i];
+    plan.transposedB = DenseElementsAttr::get(
+        RankedTensorType::get({k, n}, bType.getElementType()),
+        ArrayRef<int8_t>(transposed));
+  }
+  if (zpShift != 0) {
+    // sum_k (a' - z')b = matmul(a', b) - z' * colsum(b)
+    SmallVector<int64_t> values = getIntValues(bData);
+    SmallVector<int32_t> correction(n, 0);
+    for (int64_t j : llvm::seq<int64_t>(n)) {
+      int64_t sum = 0;
+      for (int64_t i : llvm::seq<int64_t>(k))
+        sum += values[transB ? j * k + i : i * n + j];
+      correction[j] = static_cast<int32_t>(-zpShift * sum);
+    }
+    plan.correction = DenseElementsAttr::get(
+        RankedTensorType::get({1, n}, IntegerType::get(op->getContext(), 32)),
+        ArrayRef<int32_t>(correction));
+  }
+  auto unitScale = DenseElementsAttr::get(
+      RankedTensorType::get({}, Float32Type::get(op->getContext())), 1.0f);
+  plan.multiplier = getRequantMultiplier(aScale, bScales, unitScale, {1, n});
+  if (!plan.multiplier)
+    return std::nullopt;
+  return plan;
+}
+
 bool isPlannedQLinear(Operation *op) {
   if (auto conv = dyn_cast<QLinearConvOp>(op))
     return conv->getNumResults() == 1 && planQLinearConv(conv).has_value();
@@ -705,6 +836,8 @@ bool isPlannedQLinear(Operation *op) {
            planQLinearMatMul(matmul).has_value();
   if (auto conv = dyn_cast<ConvOp>(op))
     return planDequantizedConv(conv).has_value();
+  if (isa<MatmulOp, GemmOp>(op))
+    return planDequantizedMatMul(op).has_value();
   return false;
 }
 
