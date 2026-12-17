@@ -250,21 +250,35 @@ bool isSlicedGroup(ConvOp conv) {
          });
 }
 
-// Which shape gate admits an eligible conv: isProfitable, or every one.
-enum class Gate { RocMlir, None };
+// The default flow's gate: whether the Winograd kernel beats the default
+// flow's conv kernels (the direct, window and WMMA convs of wrap_conv) for
+// this NCHW fp16 shape. From per-shape timings of the SD1.5, SDXL and FLUX.2
+// UNets and VAEs on gfx1151, Winograd wins nearly everywhere, including the
+// large channel counts at small spatial sizes that isProfitable leaves to
+// rocMLIR. It ties or loses (by up to 30%) only with both channel counts >= 512
+// at a side of 256 or more, the VAE decoders' 512-channel convs.
+bool isProfitableDefaultFlow(int64_t inC, int64_t outC, int64_t height,
+                             int64_t width) {
+  return !(std::min(inC, outC) >= 512 && std::min(height, width) >= 256);
+}
+
+// Which shape gate admits an eligible conv: isProfitable (against rocMLIR),
+// isProfitableDefaultFlow (against the default flow's kernels), or every one.
+enum class Gate { RocMlir, Default, None };
 
 std::optional<Gate> parseGate(StringRef name) {
   if (name == "rocmlir")
     return Gate::RocMlir;
+  if (name == "default")
+    return Gate::Default;
   if (name == "none")
     return Gate::None;
   return std::nullopt;
 }
 
 // Whether an fp16 3x3 conv can and should run as a Winograd kernel: the
-// layout checks here, then the gate (isProfitable unless `gate` is None); the
-// compiler chooses the configuration (the rule). See "Eligibility and gate" in
-// docs/design/winograd-conv.md.
+// layout checks here, then `gate`; the compiler chooses the configuration (the
+// rule). See "Eligibility and gate" in docs/design/winograd-conv.md.
 bool isEligible(ConvOp conv, Gate gate, bool resizeInput) {
   auto input = dyn_cast<RankedTensorType>(conv.getInput().getType());
   auto weights = dyn_cast<RankedTensorType>(conv.getWeights().getType());
@@ -308,10 +322,16 @@ bool isEligible(ConvOp conv, Gate gate, bool resizeInput) {
   if (output.getNumElements() >= (int64_t{1} << 31) ||
       12 * weights.getDimSize(0) * input.getDimSize(1) >= (int64_t{1} << 31))
     return false;
-  if (gate == Gate::None)
-    return true;
   ArrayRef<int64_t> x = input.getShape(), w = weights.getShape();
-  return isProfitable(x[1], w[0], x[2], x[3]);
+  switch (gate) {
+  case Gate::RocMlir:
+    return isProfitable(x[1], w[0], x[2], x[3]);
+  case Gate::Default:
+    return isProfitableDefaultFlow(x[1], w[0], x[2], x[3]);
+  case Gate::None:
+    return true;
+  }
+  return false;
 }
 
 struct WinogradConvPass : public impl::WinogradConvPassBase<WinogradConvPass> {
@@ -321,8 +341,9 @@ struct WinogradConvPass : public impl::WinogradConvPassBase<WinogradConvPass> {
     const std::string gateName = gate.getValue();
     std::optional<Gate> parsedGate = parseGate(gateName);
     if (!parsedGate) {
-      getOperation().emitError() << "hip-winograd-conv: unknown gate '"
-                                 << gateName << "' (expected rocmlir or none)";
+      getOperation().emitError()
+          << "hip-winograd-conv: unknown gate '" << gateName
+          << "' (expected rocmlir, default or none)";
       return signalPassFailure();
     }
     SmallVector<ConvOp> convs;

@@ -520,16 +520,18 @@ def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
     kernel anyway, so a conv that reads one loses nothing by running as
     Winograd, and no later step assigns the configuration. `gate` picks the
     shape gate: `rocmlir` (isProfitable, measured against the tuned rocMLIR
-    conv) or `none` (every eligible conv, to time the kernel against the
-    default flow's conv kernels).
+    conv), `default` (measured against the default flow's conv kernels; all
+    but both channel counts >= 512 at a side >= 256) or `none` (every
+    eligible conv).
   }];
   let options = [
     Option<"fuseResidual", "fuse-residual", "bool", /*default=*/"true",
            "Take a residual add (with an optional scale before it and an "
            "activation after it) into the op">,
     Option<"gate", "gate", "std::string", /*default=*/"\"rocmlir\"",
-           "Shape gate: rocmlir (isProfitable) or none (every eligible "
-           "conv)">,
+           "Shape gate: rocmlir (against the rocMLIR conv), default "
+           "(against the default flow's conv kernels) or none (every "
+           "eligible conv)">,
     Option<"resizeInput", "resize-input", "bool", /*default=*/"false",
            "Rewrite a conv that reads a hip.resize (the default flow runs "
            "the resize as its own kernel)">,

@@ -57,10 +57,20 @@ first Winograd launch fails. The flag and the gate are recorded in the
 artifact target (`hip+winograd=<gate>`), so a cached artifact built with
 another setting is refused rather than reused.
 
-`HIPDNN_EP_WINOGRAD_GATE` picks the gate: `rocmlir` (default, `isProfitable`,
-which was measured against the tuned rocMLIR conv) or `none` (every eligible
-conv). `none` exists to time the kernel against the default flow's conv
-kernels, which are not the ones `isProfitable` was fitted to.
+`HIPDNN_EP_WINOGRAD_GATE` picks the gate:
+
+- `default` (the default): `isProfitableDefaultFlow`, fitted against the
+  default flow's own conv kernels (the direct, window and WMMA convs behind
+  `wrap_conv`). Per-shape timings of the SD1.5, SDXL and FLUX.2 UNets and VAEs
+  on gfx1151 show Winograd ahead nearly everywhere, by 10-50% on most shapes,
+  including the large channel counts at small sizes that `isProfitable` leaves
+  to rocMLIR. It ties or loses (by up to 30%) only with both channel counts at
+  least 512 at a side of at least 256 (the VAE decoders' 512-channel convs),
+  which this gate leaves to the default kernels.
+- `rocmlir`: `isProfitable`, measured against the tuned rocMLIR conv. On the
+  default flow it keeps most of the convs where Winograd would win.
+- `none`: every eligible conv, to time the kernel against the default
+  kernels.
 
 ## Ahead-of-time instances
 
@@ -242,7 +252,7 @@ of `+inf` is `+inf` and ReLU of `-inf` is 0.
 | Variable | Effect |
 |---|---|
 | `HIPDNN_EP_WINOGRAD` | rocMLIR flow: unset: on for gfx1151; `0`: off; otherwise on wherever the kernels exist (gfx12 opt-in). Default flow: on only when set and on (gfx1151 only) |
-| `HIPDNN_EP_WINOGRAD_GATE` | Default flow: the gate, `rocmlir` (default) or `none` |
+| `HIPDNN_EP_WINOGRAD_GATE` | Default flow: the gate, `default` (default), `rocmlir` or `none` |
 | `HIPDNN_EP_WINOGRAD_VERBOSE` | Default flow: print one `[winograd] config` line per distinct conv to stderr |
 
 Winograd changes which convolutions run as rocMLIR kernels, so the artifact
@@ -275,6 +285,5 @@ No switch forces an instance; the tests reach each one through the shape.
   second residual level, a tail of a conv outside the class): they stay
   separate ops after the `hip.winograd_conv`.
 - An activation on the conv input (prologue).
-- Default flow: a gate fitted to its own conv kernels (`none` and `rocmlir`
-  are the only choices), and a device query that would let it turn Winograd
-  on for gfx1151 by default.
+- Default flow: a device query that would let it turn Winograd on for gfx1151
+  by default. Its gate is fitted to SD-family shapes only.

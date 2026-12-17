@@ -222,11 +222,11 @@ bool defaultFlowWinogradRequested() {
          hip_env_is_on("HIPDNN_EP_WINOGRAD");
 }
 
-// The default flow's hip-winograd-conv gate (HIPDNN_EP_WINOGRAD_GATE):
-// rocmlir (isProfitable) unless set.
+// The default flow's hip-winograd-conv gate (HIPDNN_EP_WINOGRAD_GATE): the
+// one fitted to this flow's conv kernels unless set.
 std::string defaultFlowWinogradGate() {
   std::string gate = hip_get_env("HIPDNN_EP_WINOGRAD_GATE");
-  return gate.empty() ? std::string("rocmlir") : gate;
+  return gate.empty() ? std::string("default") : gate;
 }
 } // namespace
 
