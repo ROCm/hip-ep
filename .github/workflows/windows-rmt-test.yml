@@ -109,6 +109,10 @@ jobs:
             # A model stored as <name>\model.onnx is reported as <name>.
             $name = if ($m.BaseName -eq "model") { $m.Directory.Name } else { $m.BaseName }
             $out = Join-Path $resultsDir "$name.txt"
+            if (Test-Path -LiteralPath $out) {
+              Write-Host "::error title=Windows RMT Test::Duplicate result name '$name' for $($m.FullName). Give each model a unique result name."
+              exit 1
+            }
             Write-Host "=== Testing $name ($($m.FullName)) ==="
             & .\onnxruntime_perf_test.exe -I -t 30 -c 1 -s `
               --plugin_ep_libs "hipgpu|$pkgBin\hipgpu.dll" `
