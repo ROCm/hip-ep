@@ -55,6 +55,13 @@ typedef enum {
 #undef HIP_KQUANT_FORMAT_ENUMERATOR
 } hip_kquant_format_t;
 
+// The gate's activation of a fused gated linear unit: SiLU (SwiGLU) or GELU's
+// tanh approximation (GEGLU).
+typedef enum {
+  HIP_KQUANT_GLU_SILU = 0,
+  HIP_KQUANT_GLU_GELU_TANH = 1,
+} hip_kquant_glu_t;
+
 #define HIP_KQUANT_BLOCK_ELEMENTS 256
 #define HIP_KQUANT_SMALL_BLOCK_ELEMENTS 32
 #define HIP_KQUANT_Q4_K_SCALE_BYTES 12

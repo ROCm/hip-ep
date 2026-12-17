@@ -12,7 +12,12 @@
 // CHECK: llvm.call @wrap_quantize_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64) -> i32
 // CHECK: llvm.call @wrap_skip_rms_norm_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, f32) -> i32
 // CHECK: llvm.call @wrap_kquant_matmul_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64) -> i32
-// CHECK: llvm.call @wrap_kquant_swiglu_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i32
+// CHECK: llvm.mlir.constant(512 : i64)
+// CHECK-NEXT: llvm.mlir.constant(3 : i64)
+// CHECK-NEXT: llvm.mlir.constant(0 : i64)
+// CHECK-NEXT: llvm.mlir.constant(2 : i64)
+// CHECK-NEXT: %[[GELU:.*]] = llvm.mlir.constant(1 : i64) : i64
+// CHECK: llvm.call @wrap_kquant_swiglu_q8_1({{.*}}, %[[GELU]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i32
 // CHECK: llvm.call @wrap_kquant_matmul({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64) -> i32
 func.func @projections(
     %ctx: !hip.context, %x: memref<1x1x?x512xf32, 1>,
@@ -35,7 +40,8 @@ func.func @projections(
     ins(%q, %q4, %q6 : memref<1x1x?x576xui8, 1>, memref<864xui8, 1>,
         memref<1260xui8, 1>)
     outs(%y : memref<1x1x?x3xf32, 1>)
-    {K = 512 : i64, N = 3 : i64, gate_format = "q4_k", up_format = "q6_k"}
+    {K = 512 : i64, N = 3 : i64, gate_format = "q4_k", up_format = "q6_k",
+     activation = "gelu_tanh"}
   hip.kquant_matmul(%ctx)
     ins(%x, %q5 : memref<1x1x?x512xf32, 1>, memref<1056xui8, 1>)
     outs(%y : memref<1x1x?x3xf32, 1>)
