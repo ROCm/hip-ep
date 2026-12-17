@@ -245,6 +245,24 @@ class TestMultiHeadAttention:
         actual, expected = model_runner.run_sample(model, [q, k, v])
         compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
 
+    @pytest.mark.parametrize(
+        "seq_q, seq_kv, head_dim",
+        [
+            (1024, 1024, 40),  # first complete long tile range
+            (1025, 1088, 40),  # last query block has one valid query
+            (1023, 1024, 40),  # short query range
+            (1024, 1025, 40),  # last key tile needs masking
+            (1024, 1024, 48),  # same WMMA width, no padding
+        ],
+    )
+    def test_flash_prefill_bsnd_d40(self, model_runner, seq_q, seq_kv, head_dim):
+        """Check full-tile dispatch and its masked neighbors with peaked scores."""
+        batch, num_heads = 2, 2
+        model = _make_mha_model(batch, seq_q, seq_kv, num_heads, head_dim)
+        q, k, v = _qkv_inputs(batch, seq_q, seq_kv, num_heads, head_dim, scale=2.5)
+        actual, expected = model_runner.run_sample(model, [q, k, v])
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
     @pytest.mark.parametrize("head_dim, scale", [(36, 0.0), (64, -0.125)])
     def test_flash_prefill_bsnd_declined(self, model_runner, head_dim, scale):
         """Shapes the BSND kernel declines run the transposing kernel: a head
