@@ -594,14 +594,18 @@ reaches the cutoff. f16 and bf16 merge at every score size.
 The f32 merge on gfx1151 is also limited by head dim (default 64,
 `defaultRocMlirAttentionF32MaxHeadDim`; `HIPDNN_EP_ROCMLIR_ATTENTION_F32_MAX_HEAD_DIM`
 overrides it and 0 lifts it; the artifact suffix records it as `-hd=`). With
-head dims of 32 and 64 the fused kernel uses 184 to 216 VGPRs and wins when the
-scores pass L2 (bevformer decoder, deimv2, ecdet, maptr). With head dims of 72
-and above, K and V read through the fused slice and transpose of a packed qkv
-tensor make rocMLIR pick a tile that needs all 256 VGPRs and spills about
-440 B of scratch per lane, and the kernel runs 1.2x to 2.6x slower than the
-unfused gemms and softmax (sam2_tiny head dim 96, sam2_large head dim 72). A
-score cutoff alone cannot separate the two: the cutoff that keeps sam2 unfused
-also unfuses the models that gain from the merge.
+head dims of 32 and 64 the fused kernel uses 184 to 224 VGPRs and runs 0.5x to
+0.9x the time of the unfused gemms and softmax on the attentions of the
+bevformer decoder, deimv2, ecdet, ecseg-m and maptr (sequences of 900 to 1601
+per head). With head dims of 72 and above, K and V read through the fused
+slice and transpose of a packed qkv tensor make rocMLIR pick a tile that needs
+all 256 VGPRs and spills about 440 B of scratch per lane, and the kernel runs
+1.6x to 2.6x the time of the unfused kernels (sam2_tiny head dim 96, sam2_large
+head dim 72). With plain Q and K it does not spill but is no faster: 1.4x
+the unfused time at 1601 per head, a tie at 4096. A score cutoff alone cannot separate the two: the
+cutoff that keeps sam2 unfused also unfuses the models that gain from the
+merge. Short sequences (below about 512 per head) lose to the unfused kernels
+at every head dim, by small amounts in absolute time, and are not gated.
 
 An f16 `hip.multi_head_attention` with a query sequence above 1 reaches this
 merge through the `prefill-min-scores` option of

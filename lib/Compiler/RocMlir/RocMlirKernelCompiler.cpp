@@ -430,11 +430,11 @@ int64_t resolveRocMlirL2CacheBytes() {
 
 int64_t defaultRocMlirAttentionF32MaxHeadDim(StringRef arch) {
   // gfx1151 runs f32 without matrix acceleration. Its fused f32 attention
-  // kernel fits the 256 VGPRs of a lane with head dims up to 64 and wins
-  // against the unfused kernels for scores past L2 (bevformer decoder,
-  // deimv2, ecdet, maptr: head dims 32 and 64). With head dims of 72 and 96 it
-  // spills (440 B of scratch) and runs 1.2x to 2.6x slower than unfused
-  // (sam2_tiny, sam2_large).
+  // kernel stays within the 256 VGPRs of a lane with head dims up to 64 and
+  // beats the unfused kernels for long sequences (bevformer decoder, deimv2,
+  // ecdet, maptr: head dims 32 and 64). With head dims of 72 and 96 it spills
+  // (440 B of scratch) and is 1.6x to 2.6x slower than unfused (sam2_tiny,
+  // sam2_large).
   constexpr int64_t kGfx1151F32MaxHeadDim = 64;
   return arch.split(':').first == "gfx1151" ? kGfx1151F32MaxHeadDim : 0;
 }
