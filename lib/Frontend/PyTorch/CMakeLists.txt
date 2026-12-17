@@ -1,0 +1,55 @@
+##
+# ** Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# ** Licensed under the MIT License.
+##
+
+add_subdirectory(TorchMLIR)
+add_subdirectory(Conversion/TorchToHip)
+
+if(BUILD_MOCK_RUNTIME)
+  return()
+endif()
+
+# PyTorch has its own compiler entry and C ABI. The bitcode loader and
+# generated model runtime are shared with the other frontends.
+find_package(hip CONFIG REQUIRED)
+add_library(hipep_pytorch SHARED Backend.cpp)
+add_dependencies(hipep_pytorch HipDialectIncGen HipTypesIncGen HipOpsIncGen
+  HipPassesIncGen HipSchemas)
+target_compile_features(hipep_pytorch PRIVATE cxx_std_17)
+target_compile_definitions(hipep_pytorch PRIVATE HIPEP_PYTORCH_BUILD)
+target_include_directories(hipep_pytorch PRIVATE
+  "${PROJECT_SOURCE_DIR}/include"
+  "${PROJECT_SOURCE_DIR}/backend-mlir-compiler/custom-op-mlir/src"
+  "${CMAKE_BINARY_DIR}/include"
+  ${LLVM_INCLUDE_DIRS}
+  ${MLIR_INCLUDE_DIRS})
+target_link_libraries(hipep_pytorch PRIVATE
+  HipTorchToHip LibHipCompiler HipSchemasLib MLIRParser MLIRLLVMToLLVMIRTranslation
+  morphizen-custom-op-mlir morphizen::foundation hipdnn-ep-tls hip::host)
+hip_link_rocmlir_closure(hipep_pytorch)
+set_target_properties(hipep_pytorch PROPERTIES
+  CXX_VISIBILITY_PRESET hidden
+  VISIBILITY_INLINES_HIDDEN ON
+  INSTALL_RPATH "$ORIGIN")
+
+# The JIT resolves these from the native library's directory at runtime.
+if(HIPDNN_EP_LOAD_KERNEL_DLLS)
+  foreach(arch IN LISTS HIP_ARCHITECTURES)
+    if(TARGET custom_kernels_${arch})
+      add_dependencies(hipep_pytorch custom_kernels_${arch})
+    endif()
+  endforeach()
+endif()
+
+if(UNIX AND NOT APPLE)
+  target_link_options(hipep_pytorch PRIVATE
+    "LINKER:--exclude-libs,ALL" "LINKER:-Bsymbolic"
+    "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/exports.map")
+  set_property(TARGET hipep_pytorch APPEND PROPERTY LINK_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/exports.map")
+endif()
+
+install(TARGETS hipep_pytorch RUNTIME DESTINATION bin LIBRARY DESTINATION lib)
+install(FILES "${PROJECT_SOURCE_DIR}/include/hip-c/pytorch_backend.h"
+  DESTINATION include/hip-c)
