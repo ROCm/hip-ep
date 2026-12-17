@@ -588,6 +588,9 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->output_allocator.self = nullptr;
   state->output_allocator.allocate = nullptr;
   state->transient_arena = nullptr;
+  state->qmoe_expert_cache = nullptr;
+  state->qmoe_expert_cache_destroy = nullptr;
+  state->qmoe_expert_cache_failed = false;
   state->qmoe_scratch = nullptr;
   state->qmoe_scratch_size = 0;
   state->qmoe_host_scratch = nullptr;
@@ -616,6 +619,8 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->hc_gate_scratch_size = 0;
   state->gqa_fp32_adapter_scratch = nullptr;
   state->gqa_fp32_adapter_scratch_size = 0;
+  state->mla_scratch = nullptr;
+  state->mla_scratch_size = 0;
   state->kv_seqlens = nullptr;
   state->kv_seqlens_cap = 0;
   state->zp_unpack_cache = nullptr;
@@ -1071,9 +1076,22 @@ static int per_entry_load_constants(RuntimeState *state,
         fref_cache_release(&fcache);
         return 1;
       }
+      const size_t path_len = std::strlen(path);
+      char *path_copy = static_cast<char *>(malloc(path_len + 1));
+      if (!path_copy) {
+        unmap_file(view, view_size);
+        free(staging);
+        fref_cache_release(&fcache);
+        return 1;
+      }
+      memcpy(path_copy, path, path_len + 1);
       state->disk_constants[i] = {static_cast<const uint8_t *>(view) +
                                       file_offset,
-                                  view, view_size, c->size()};
+                                  view,
+                                  view_size,
+                                  c->size(),
+                                  path_copy,
+                                  file_offset};
       disk_resident_bytes += sz;
       continue;
     }
@@ -1260,6 +1278,9 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
         hipdnn_ep_state_device_free(state, state->gqa_fp32_adapter_scratch));
   }
 
+  if (state->mla_scratch) {
+    HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->mla_scratch));
+  }
   if (state->kv_seqlens) {
     HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->kv_seqlens));
   }
@@ -1341,6 +1362,9 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
     free(state->buffer_offsets);
   }
 
+  if (state->qmoe_expert_cache_destroy) {
+    state->qmoe_expert_cache_destroy(state);
+  }
   destroy_transient_arena(state);
 
   // Free the single constants blob and the pointer array.
@@ -1355,6 +1379,7 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
         unmap_file(state->disk_constants[i].view,
                    state->disk_constants[i].view_size);
       }
+      free(state->disk_constants[i].path);
     }
     free(state->disk_constants);
   }
