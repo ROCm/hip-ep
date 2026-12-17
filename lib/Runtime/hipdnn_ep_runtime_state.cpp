@@ -617,6 +617,8 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->paged_attention_info_device = nullptr;
   state->hc_gate_scratch = nullptr;
   state->hc_gate_scratch_size = 0;
+  state->gemm_geglu_scratch = nullptr;
+  state->gemm_geglu_scratch_size = 0;
   state->gqa_fp32_adapter_scratch = nullptr;
   state->gqa_fp32_adapter_scratch_size = 0;
   state->mla_scratch = nullptr;
@@ -1271,6 +1273,10 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
 
   if (state->hc_gate_scratch) {
     HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->hc_gate_scratch));
+  }
+
+  if (state->gemm_geglu_scratch) {
+    HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->gemm_geglu_scratch));
   }
 
   if (state->gqa_fp32_adapter_scratch) {
@@ -2505,6 +2511,51 @@ int hipdnn_ep_state_ensure_hc_gate_scratch(RuntimeState *state,
     return -1;
   }
   state->hc_gate_scratch_size = alloc_size;
+  return 0;
+}
+
+// Per-session [M, 2H] projection for wrap_gemm_geglu when it runs the unfused
+// GEMM + GEGLU pair (a device or shape the fused kernel does not take). Same
+// never-shrink policy as la_scratch, freed in cleanup; one buffer serves every
+// call because the stream is serialised.
+void *hipdnn_ep_state_get_gemm_geglu_scratch(RuntimeState *state) {
+  return state ? state->gemm_geglu_scratch : nullptr;
+}
+
+int hipdnn_ep_state_ensure_gemm_geglu_scratch(RuntimeState *state,
+                                              size_t needed_size) {
+  if (!state)
+    return -1;
+  if (needed_size == 0 || state->gemm_geglu_scratch_size >= needed_size)
+    return 0;
+
+  size_t alloc_size = needed_size;
+  if (state->gemm_geglu_scratch_size > 0) {
+    size_t grown =
+        state->gemm_geglu_scratch_size + state->gemm_geglu_scratch_size / 2;
+    if (grown > alloc_size)
+      alloc_size = grown;
+  }
+
+  if (state->gemm_geglu_scratch) {
+    // A queued GEGLU may still read the old buffer.
+    if (state->stream) {
+      hipStreamSynchronize(state->stream);
+    }
+    HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->gemm_geglu_scratch));
+    state->gemm_geglu_scratch = nullptr;
+    state->gemm_geglu_scratch_size = 0;
+  }
+
+  if (hipdnn_ep_state_device_alloc(state, &state->gemm_geglu_scratch,
+                                   alloc_size) != hipSuccess) {
+    fprintf(stderr,
+            "hipdnn_ep_state_ensure_gemm_geglu_scratch: hipMalloc failed for "
+            "%zu bytes\n",
+            alloc_size);
+    return -1;
+  }
+  state->gemm_geglu_scratch_size = alloc_size;
   return 0;
 }
 

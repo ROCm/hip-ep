@@ -453,6 +453,12 @@ void *hipdnn_ep_state_get_hc_gate_scratch(RuntimeState *state);
 int hipdnn_ep_state_ensure_hc_gate_scratch(RuntimeState *state,
                                            size_t needed_size);
 
+// Per-session [M, 2H] projection for wrap_gemm_geglu's unfused path (same
+// never-shrink policy as la_scratch, freed in hipdnn_ep_state_cleanup).
+void *hipdnn_ep_state_get_gemm_geglu_scratch(RuntimeState *state);
+int hipdnn_ep_state_ensure_gemm_geglu_scratch(RuntimeState *state,
+                                              size_t needed_size);
+
 // Per-op state slots (see docs/design/op-state-slots-design.md). The generated
 // @hipdnn_ep_op_states_init_fn (built by --generate-op-state-init) calls
 // _alloc once, then per stateful op calls its construct symbol; each construct
@@ -2467,6 +2473,15 @@ int wrap_gemm(RuntimeState *state, int op_state_slot, const void *A,
               const void *B, const void *C, void *output, int64_t M, int64_t N,
               int64_t K, float alpha, float beta, int64_t transA,
               int64_t transB, int64_t typeCode, int64_t cDim0, int64_t cDim1);
+
+// hip.gemm_geglu: f16 GEMM with a bias whose [M, 2H] result feeds GEGLU:
+//   P = input[M, K] @ weight[K, 2H] + bias[2H]
+//   output[m, j] = P[m, j] * gelu_erf(P[m, H + j]),   j < H
+// Runs one fused kernel where the device and shape allow; otherwise wrap_gemm
+// (op_state_slot is its GemmState) into a session scratch, then wrap_geglu.
+int wrap_gemm_geglu(RuntimeState *state, int op_state_slot, const void *input,
+                    const void *weight, const void *bias, void *output,
+                    int64_t M, int64_t K, int64_t H);
 
 // Element-wise Equal. Operand shapes are passed as 4D (N, C, H, W), left-
 // padded with 1 by the compiler; `data_type` is the INPUT (comparison

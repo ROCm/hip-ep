@@ -2064,6 +2064,19 @@ int wrap_geglu(RuntimeState *state, void *input, void *output, int64_t rows,
   return 0;
 }
 
+int wrap_gemm_geglu(RuntimeState *state, int op_state_slot, const void *input,
+                    const void *weight, const void *bias, void *output,
+                    int64_t M, int64_t K, int64_t H) {
+  (void)op_state_slot;
+  if (!state || !input || !weight || !bias || !output) {
+    fprintf(stderr, "Invalid argument in wrap_gemm_geglu\n");
+    return -1;
+  }
+  MOCK_PRINT("[MOCK] wrap_gemm_geglu(M=%lld, K=%lld, H=%lld)\n", (long long)M,
+             (long long)K, (long long)H);
+  return 0;
+}
+
 // Mock impl of the runtime symbol referenced by the hip.miopen.softmax
 // lowering. Signature must match lib/Runtime/real/activation.cpp.
 extern "C" int hip_softmax_typed(RuntimeState *state, const void *input,

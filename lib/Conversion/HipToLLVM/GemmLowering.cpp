@@ -144,11 +144,56 @@ struct GemmOpLowering : public ConvertOpToLLVMPattern<GemmOp> {
   }
 };
 
+// hip.gemm_geglu(ctx, input [M, K], weight [K, 2H], bias [2H], output [M, H])
+//   -> wrap_gemm_geglu(state, op_state_slot, input, weight, bias, output, M,
+//                      K, H)
+struct GemmGegluOpLowering : public ConvertOpToLLVMPattern<GemmGegluOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(GemmGegluOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    ModuleOp module = op->getParentOfType<ModuleOp>();
+    Type ptrType = getPtrType();
+    Type i32Type = rewriter.getI32Type();
+    Type i64Type = rewriter.getI64Type();
+
+    auto inputType = cast<MemRefType>(op.getInput().getType());
+    auto outputType = cast<MemRefType>(op.getOutput().getType());
+    Value M = getMemRefDimSize(inputType, 0, adaptor.getInput(), rewriter, loc);
+    Value K = getMemRefDimSize(inputType, 1, adaptor.getInput(), rewriter, loc);
+    Value H =
+        getMemRefDimSize(outputType, 1, adaptor.getOutput(), rewriter, loc);
+
+    SmallVector<Type> paramTypes = {ptrType, i32Type, ptrType, ptrType, ptrType,
+                                    ptrType, i64Type, i64Type, i64Type};
+    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+        rewriter, module, kWrapGemmGeglu, paramTypes, i32Type);
+    if (failed(funcOp))
+      return failure();
+
+    SmallVector<Value> args = {
+        adaptor.getCtx(),
+        getOpStateSlotValue(op, rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getInput(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getWeight(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getBias(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getOutput(), rewriter, loc),
+        M,
+        K,
+        H};
+    LLVM::CallOp::create(rewriter, loc, *funcOp, args);
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 } // namespace
 
 void populateGemmLoweringPatterns(const LLVMTypeConverter &converter,
                                   RewritePatternSet &patterns) {
-  patterns.add<GemmOpLowering>(converter);
+  patterns.add<GemmOpLowering, GemmGegluOpLowering>(converter);
 }
 
 } // namespace hip
