@@ -17,6 +17,7 @@ fusion for the EP, `hip-rocmlir-compiler`, `rocmlir-pipeline` and the
 `hip-rocmlir-fusion` pipeline of `hip-mlir-opt`:
 
 ```
+func.func(hip-fuse-mul-reduce-sum-count)
 func.func(hip-merge-sibling-matmuls)
 func.func(hip-rocmlir-max-pool-as-views)
 func.func(hip-hoist-pointwise-over-views)
@@ -30,6 +31,15 @@ hip-rocmlir-fusion-report        (only with a report file)
 
 The passes change only `main_graph`. `hip-decompose-conv-transpose` runs
 before the fusion, because rocMLIR has no transposed-convolution anchor.
+
+`hip-fuse-mul-reduce-sum-count` runs first. A product, the mask
+`cast(less(0, abs(product)))` of its non-zero terms, the sum of the product
+masked by it and the sum of the mask become one `hip.mul_reduce_sum_count`,
+which is not a rocMLIR op and stays outside every kernel. Run later, the
+elementwise grouping would take the cast and the masked product into a module
+of its own, and the product, abs and compare, which the in-kernel lowering does
+not take (a compare writes a byte mask, not an `i1`), would run as three more
+launches around it.
 
 ## hip-merge-sibling-matmuls
 
