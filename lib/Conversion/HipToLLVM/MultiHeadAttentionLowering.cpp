@@ -59,9 +59,8 @@ struct MultiHeadAttentionOpLowering
     // The runtime is told one element size, and its kernels read every float
     // buffer as fp16. A key, value, bias, past, present or output buffer of
     // another element type would be read at the wrong width and overrun, so
-    // each must match an f16 query. (f32 attention is split before this
-    // lowering; one that reaches it, such as a dynamic or packed one, could
-    // only fail in the runtime.)
+    // each must match an f16 query. An f32 or bf16 op could only fail in the
+    // runtime, so it is refused here.
     Type queryElementType =
         cast<MemRefType>(op.getQuery().getType()).getElementType();
     if (!queryElementType.isF16())
