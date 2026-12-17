@@ -106,6 +106,23 @@ def Ggml_RmsNormOp : Ggml_Op<"rms_norm", [Pure]> {
   ];
 }
 
+def Ggml_NormOp : Ggml_Op<"norm", [Pure]> {
+  let summary = "Apply unscaled layer normalization along GGML dimension zero";
+  let description = [{
+    GGML's NORM (`ggml_norm`): each row less its mean, divided by the square
+    root of its variance plus `epsilon`. Like RMS_NORM it carries no scale or
+    bias; a model multiplies and adds them as operations of their own.
+  }];
+  let arguments = (ins AnyRankedTensor:$input, F32Attr:$epsilon);
+  let results = (outs AnyRankedTensor:$result);
+
+  let ggmlOperation = "NORM";
+  let ggmlParameters = "NormParameters";
+  let ggmlSources = [
+    FromF32<"epsilon", 0>
+  ];
+}
+
 def Ggml_MulMatOp : Ggml_Op<"mul_mat", [Pure]> {
   let summary = "Apply GGML matrix multiplication with repeated batch axes";
   let arguments = (ins
@@ -493,6 +510,61 @@ def Ggml_Pool1dOp : Ggml_Op<"pool_1d", [Pure]> {
     FromI32<"kernel", 1>,
     FromI32<"stride", 2>,
     FromI32<"padding", 3>
+  ];
+}
+
+def Ggml_Im2colOp : Ggml_Op<"im2col", [Pure]> {
+  let summary = "Unfold a convolution's input windows into columns";
+  let description = [{
+    GGML's IM2COL (`ggml_im2col`): the windows a convolution by `kernel`
+    reads of `input`, each written out as one row. In GGML order, a 2-D
+    input [W, H, C, N] by a kernel [KW, KH, C, OC] gives [C * KH * KW, OW,
+    OH, N], the row of window (ow, oh) holding element (c, kh, kw) at
+    `(c * KH + kh) * KW + kw`; `OW = (W + 2 * padding0 - dilation0 * (KW - 1)
+    - 1) / stride0 + 1`, and OH alike. The kernel only gives the window's
+    extents. A 1-D unfold (`two_dimensional` 0) gives [C * KW, OW, N, 1].
+  }];
+  let arguments = (ins
+    AnyRankedTensor:$kernel,
+    AnyRankedTensor:$input,
+    I64Attr:$stride0,
+    I64Attr:$stride1,
+    I64Attr:$padding0,
+    I64Attr:$padding1,
+    I64Attr:$dilation0,
+    I64Attr:$dilation1,
+    I64Attr:$two_dimensional
+  );
+  let results = (outs AnyRankedTensor:$result);
+
+  let ggmlOperation = "IM2COL";
+  let ggmlParameters = "Im2colParameters";
+  let ggmlSources = [
+    FromI32<"stride0", 0>,
+    FromI32<"stride1", 1>,
+    FromI32<"padding0", 2>,
+    FromI32<"padding1", 3>,
+    FromI32<"dilation0", 4>,
+    FromI32<"dilation1", 5>,
+    FromI32<"two_dimensional", 6>
+  ];
+}
+
+def Ggml_UpscaleOp : Ggml_Op<"upscale", [Pure]> {
+  let summary = "Resize a tensor's leading GGML dimensions by interpolation";
+  let description = [{
+    GGML's UPSCALE (`ggml_interpolate`): the input sampled at the result's
+    extents, which whoever built the graph chose. `mode` is GGML's
+    `ggml_scale_mode` in its low byte (nearest, bilinear, bicubic) with its
+    flags above (GGML_SCALE_FLAG_ALIGN_CORNERS, GGML_SCALE_FLAG_ANTIALIAS).
+  }];
+  let arguments = (ins AnyRankedTensor:$input, I64Attr:$mode);
+  let results = (outs AnyRankedTensor:$result);
+
+  let ggmlOperation = "UPSCALE";
+  let ggmlParameters = "UpscaleParameters";
+  let ggmlSources = [
+    FromI32<"mode", 0>
   ];
 }
 

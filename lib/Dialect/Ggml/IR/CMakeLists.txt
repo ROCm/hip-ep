@@ -20,6 +20,7 @@ add_library(GgmlDialectIR STATIC
   ops/GetRows.cpp
   ops/Glu.cpp
   ops/HyperConnection.cpp
+  ops/Im2col.cpp
   ops/MulMat.cpp
   ops/Math.cpp
   ops/MulMatId.cpp
@@ -38,6 +39,7 @@ add_library(GgmlDialectIR STATIC
   ops/SumRows.cpp
   ops/TopK.cpp
   ops/Unary.cpp
+  ops/Upscale.cpp
   ops/View.cpp)
 add_dependencies(GgmlDialectIR
   GgmlAttrsIncGen

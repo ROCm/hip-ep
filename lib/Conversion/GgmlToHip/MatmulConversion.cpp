@@ -460,7 +460,15 @@ struct MulMatToHip final : OpRewritePattern<ggml::MulMatOp> {
         weightType.getRank() != 4 || resultType.getRank() != 4) {
       return op.emitOpError("HIP lowering requires rank-4 tensor operands");
     }
-    if (!inputType.getElementType().isF32() ||
+    // F16 activations by one dense weight matrix (GGML's convolution through
+    // IM2COL hands its columns over as F16) are widened, and the product is
+    // the f32 one: GGML's MUL_MAT result is f32 either way.
+    const bool widenedInput =
+        inputType.getElementType().isF16() &&
+        resultType.getElementType().isF32() && weightType.getDimSize(0) == 1 &&
+        weightType.getDimSize(1) == 1 &&
+        !weightOperand.getDefiningOp<UnrealizedConversionCastOp>();
+    if ((!inputType.getElementType().isF32() && !widenedInput) ||
         !resultType.getElementType().isF32()) {
       return op.emitOpError(
           "HIP lowering requires f32 activations and an f32 result");
@@ -473,6 +481,14 @@ struct MulMatToHip final : OpRewritePattern<ggml::MulMatOp> {
                                            3)) {
       return op.emitOpError(
           "HIP lowering cannot prove GGML matrix/result dimension identities");
+    }
+    // The identities above read the GGML value's provenance; the widened
+    // copy has the same extents.
+    if (widenedInput) {
+      input = castTensor(rewriter, op.getLoc(), *context, input,
+                         rewriter.getF32Type());
+      if (!input)
+        return failure();
     }
 
     // A packed weight the caller hands over (a ggml backend's split reads

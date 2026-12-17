@@ -1124,6 +1124,221 @@ struct Pool1dToHip final : OpRewritePattern<ggml::Pool1dOp> {
   }
 };
 
+/// The dynamic extents of a GGML result, in order: each one read off the
+/// symbols its layout names; null when one names none.
+static std::optional<SmallVector<Value>>
+symbolicResultSizes(Operation *op, Value result, OpBuilder &builder) {
+  auto type = cast<RankedTensorType>(result.getType());
+  std::optional<SymbolValues> symbols;
+  SmallVector<Value> sizes;
+  for (int64_t dimension : llvm::seq<int64_t>(type.getRank())) {
+    if (!type.isDynamicDim(dimension))
+      continue;
+    std::optional<mlir::ggml::ShapeExprView> extent =
+        mlir::ggml::getShapeExprView(
+            getGgmlDimensionExpression(result, dimension, type.getRank()));
+    if (!symbols)
+      symbols.emplace(op, builder);
+    Value size = extent ? symbols->materialize(*extent) : Value();
+    if (!size)
+      return std::nullopt;
+    sizes.push_back(size);
+  }
+  return sizes;
+}
+
+/// GGML's IM2COL of windows that tile the input - a 2-D unfold whose strides
+/// are the kernel's extents, with no padding or dilation (a patch embedding):
+/// each window is a block of the input, so the unfold is a move of the
+/// input's [N, C, OH, KH, OW, KW] blocks to [N, OH, OW, C, KH, KW], one
+/// hip.transpose, read as [N, OH, OW, C * KH * KW] and cast to the result's
+/// type. Rows and columns past the last whole window are not read. The input
+/// and the window grid are static and the grid is GGML's (H / KH x W / KW).
+struct Im2colToHip final : OpRewritePattern<ggml::Im2colOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ggml::Im2colOp op,
+                                PatternRewriter &rewriter) const override {
+    auto kernelType = dyn_cast<RankedTensorType>(op.getKernel().getType());
+    auto inputType = dyn_cast<RankedTensorType>(op.getInput().getType());
+    auto resultType = dyn_cast<RankedTensorType>(op.getResult().getType());
+    if (!kernelType || !inputType || !resultType ||
+        kernelType.getRank() != ggml::kGgmlRank ||
+        inputType.getRank() != ggml::kGgmlRank ||
+        resultType.getRank() != ggml::kGgmlRank ||
+        (!inputType.getElementType().isF32() &&
+         !inputType.getElementType().isF16()))
+      return op.emitOpError("HIP lowering requires rank-4 f32 or f16 input");
+    // MLIR order: kernel [OC, C, KH, KW], input [N, C, H, W], result [N, OH,
+    // OW, C * KH * KW].
+    const int64_t channels = inputType.getDimSize(1);
+    const int64_t kernelHeight = kernelType.getDimSize(2);
+    const int64_t kernelWidth = kernelType.getDimSize(3);
+    if (op.getTwoDimensional() != 1 || ShapedType::isDynamic(channels) ||
+        ShapedType::isDynamic(kernelHeight) ||
+        ShapedType::isDynamic(kernelWidth) || channels <= 0 ||
+        kernelHeight <= 0 || kernelWidth <= 0 ||
+        op.getStride0() != kernelWidth || op.getStride1() != kernelHeight ||
+        op.getPadding0() != 0 || op.getPadding1() != 0 ||
+        op.getDilation0() != 1 || op.getDilation1() != 1 ||
+        kernelType.getDimSize(1) != channels)
+      return op.emitOpError("HIP lowering requires a 2-D unfold whose strides "
+                            "are the kernel's extents, without padding or "
+                            "dilation, of static channels and kernel");
+    int64_t windowElements = 0;
+    if (llvm::MulOverflow(channels, kernelHeight, windowElements) ||
+        llvm::MulOverflow(windowElements, kernelWidth, windowElements) ||
+        resultType.getDimSize(3) != windowElements)
+      return op.emitOpError("HIP lowering requires a result row of the "
+                            "window's C * KH * KW elements");
+    // The windows' grid is GGML's (ggml_calc_conv_output_size with the
+    // kernel's strides: H / KH rows of windows, W / KW columns), of a static
+    // input and result: an image grid is not derived yet, so one of another
+    // size is another static-shape code.
+    const int64_t inputHeight = inputType.getDimSize(2);
+    const int64_t inputWidth = inputType.getDimSize(3);
+    if (ShapedType::isDynamic(inputHeight) ||
+        ShapedType::isDynamic(inputWidth) || resultType.isDynamicDim(1) ||
+        resultType.isDynamicDim(2) || inputHeight < kernelHeight ||
+        inputWidth < kernelWidth ||
+        resultType.getDimSize(1) != inputHeight / kernelHeight ||
+        resultType.getDimSize(2) != inputWidth / kernelWidth)
+      return op.emitOpError("HIP lowering requires a static grid of GGML's "
+                            "H / KH x W / KW windows");
+    if (!haveEquivalentGgmlDimensionExtent(op.getInput(), 0, op.getResult(), 0))
+      return op.emitOpError("cannot prove the batch carried through");
+    FailureOr<Value> context = getHipContext(op, rewriter);
+    if (failed(context))
+      return failure();
+    const Location loc = op.getLoc();
+    Type element = inputType.getElementType();
+
+    const OpFoldResult batch =
+        tensor::getMixedSize(rewriter, loc, op.getInput(), 0);
+    const int64_t rows = resultType.getDimSize(1);
+    const int64_t columns = resultType.getDimSize(2);
+    auto staticOf = [](OpFoldResult extent) {
+      return getConstantIntValue(extent).value_or(ShapedType::kDynamic);
+    };
+
+    // The whole windows' part of the input, [N, C, OH * KH, OW * KW]: rows
+    // and columns past the last whole window are not read.
+    const int64_t height = rows * kernelHeight;
+    const int64_t width = columns * kernelWidth;
+    Value covered = op.getInput();
+    if (height != inputHeight || width != inputWidth)
+      covered = tensor::ExtractSliceOp::create(
+          rewriter, loc,
+          RankedTensorType::get({staticOf(batch), channels, height, width},
+                                element),
+          op.getInput(), SmallVector<OpFoldResult>(4, rewriter.getIndexAttr(0)),
+          SmallVector<OpFoldResult>{batch, rewriter.getIndexAttr(channels),
+                                    rewriter.getIndexAttr(height),
+                                    rewriter.getIndexAttr(width)},
+          SmallVector<OpFoldResult>(4, rewriter.getIndexAttr(1)));
+
+    // [N, C, OH, KH, OW, KW] -> [N, OH, OW, C, KH, KW].
+    Value blocks = tensor::ExpandShapeOp::create(
+        rewriter, loc,
+        RankedTensorType::get({staticOf(batch), channels, rows, kernelHeight,
+                               columns, kernelWidth},
+                              element),
+        covered, SmallVector<ReassociationIndices>{{0}, {1}, {2, 3}, {4, 5}},
+        SmallVector<OpFoldResult>{
+            batch, rewriter.getIndexAttr(channels), rewriter.getIndexAttr(rows),
+            rewriter.getIndexAttr(kernelHeight), rewriter.getIndexAttr(columns),
+            rewriter.getIndexAttr(kernelWidth)});
+    auto movedType = RankedTensorType::get(
+        {staticOf(batch), rows, columns, channels, kernelHeight, kernelWidth},
+        element);
+    SmallVector<Value> movedSizes;
+    if (!getConstantIntValue(batch))
+      movedSizes.push_back(cast<Value>(batch));
+    Value movedInit = tensor::EmptyOp::create(
+        rewriter, loc, movedType.getShape(), element, movedSizes);
+    Value moved = hip::TransposeOp::create(
+                      rewriter, loc, TypeRange{movedType}, *context, blocks,
+                      movedInit, rewriter.getI64ArrayAttr({0, 2, 4, 1, 3, 5}))
+                      .getResultTensors()
+                      .front();
+    Value windows = tensor::CollapseShapeOp::create(
+        rewriter, loc,
+        RankedTensorType::get({staticOf(batch), rows, columns, windowElements},
+                              element),
+        moved, SmallVector<ReassociationIndices>{{0}, {1}, {2}, {3, 4, 5}});
+    Value result = castTensor(rewriter, loc, *context, windows,
+                              resultType.getElementType());
+    if (!result)
+      return failure();
+    if (result.getType() != resultType)
+      result = tensor::CastOp::create(rewriter, loc, resultType, result);
+    rewriter.replaceOp(op, result);
+    return success();
+  }
+};
+
+/// GGML's bilinear UPSCALE with aligned corners (a position table resized to
+/// a grid): hip.resize of the two leading GGML dimensions, linear, with the
+/// align_corners coordinate transform - GGML's pixel offset 0 and scale
+/// (out - 1) / (in - 1). The other two dimensions are carried through; the
+/// result's extents are read off its symbols.
+struct UpscaleToHip final : OpRewritePattern<ggml::UpscaleOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ggml::UpscaleOp op,
+                                PatternRewriter &rewriter) const override {
+    // GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ALIGN_CORNERS, and nothing
+    // else (no antialiasing).
+    constexpr int64_t kBilinearAlignCorners = 1 | (1 << 8);
+    auto inputType = dyn_cast<RankedTensorType>(op.getInput().getType());
+    auto resultType = dyn_cast<RankedTensorType>(op.getResult().getType());
+    if (op.getMode() != kBilinearAlignCorners || !inputType || !resultType ||
+        inputType.getRank() != ggml::kGgmlRank ||
+        resultType.getRank() != ggml::kGgmlRank ||
+        !inputType.getElementType().isF32() ||
+        resultType.getElementType() != inputType.getElementType())
+      return op.emitOpError("HIP lowering requires a rank-4 f32 bilinear "
+                            "UPSCALE with aligned corners");
+    for (int64_t dimension : {0, 1})
+      if (!haveEquivalentGgmlDimensionExtent(op.getInput(), dimension,
+                                             op.getResult(), dimension))
+        return op.emitOpError("HIP lowering resizes only GGML dimensions 0 "
+                              "and 1");
+    FailureOr<Value> context = getHipContext(op, rewriter);
+    if (failed(context))
+      return failure();
+    const Location loc = op.getLoc();
+    SmallVector<Value> sizes;
+    for (int64_t dimension : {0, 1})
+      if (resultType.isDynamicDim(dimension))
+        sizes.push_back(
+            tensor::DimOp::create(rewriter, loc, op.getInput(), dimension));
+    std::optional<SmallVector<Value>> window =
+        symbolicResultSizes(op, op.getResult(), rewriter);
+    if (!window)
+      return op.emitOpError("HIP lowering cannot read the resized extents");
+    // symbolicResultSizes reads every dynamic extent; keep the window's.
+    const int64_t prefixDynamic = llvm::count_if(
+        ArrayRef<int64_t>{resultType.getDimSize(0), resultType.getDimSize(1)},
+        ShapedType::isDynamic);
+    sizes.append(window->begin() + prefixDynamic, window->end());
+    Value init = tensor::EmptyOp::create(rewriter, loc, resultType.getShape(),
+                                         resultType.getElementType(), sizes);
+    auto resize = hip::ResizeOp::create(
+        rewriter, loc, TypeRange{resultType}, *context, op.getInput(),
+        ValueRange{}, init, rewriter.getI64IntegerAttr(/*linear=*/1),
+        rewriter.getI64IntegerAttr(/*align_corners=*/2),
+        rewriter.getI64IntegerAttr(0), ArrayAttr());
+    // A static table resized to a request's grid: the memref types alone do
+    // not say which axes are the window, so the launch is recorded.
+    resize->setAttr("prefix_count", rewriter.getI64IntegerAttr(2));
+    resize->setAttr("spatial_rank", rewriter.getI64IntegerAttr(2));
+    copyGgmlResultProvenanceAttrs(op, resize);
+    rewriter.replaceOp(op, resize.getResultTensors());
+    return success();
+  }
+};
+
 static std::optional<int64_t> staticDimensionProduct(RankedTensorType type) {
   int64_t product = 1;
   for (int64_t extent : type.getShape()) {
@@ -1639,17 +1854,67 @@ struct RotationConstants {
   SmallVector<float> extrapolation;
 };
 
+/// GGML's vision rotation (GGML_ROPE_TYPE_VISION, ggml-cuda's rope_vision)
+/// turns `dimensions` pairs (i, i + dimensions) of a row twice that wide, the
+/// first section's by position row 0 and the second's by row 1, each section's
+/// powers counted from its own first pair; the others turn `dimensions / 2`
+/// pairs of their first `dimensions` elements.
+static bool isVisionRotation(ggml::RopeOp rotation) {
+  return rotation.getMode() == ggml::RopeMode::Vision;
+}
+
+static int64_t rotaryPairs(ggml::RopeOp rotation) {
+  return isVisionRotation(rotation) ? rotation.getDimensions()
+                                    : rotation.getDimensions() / 2;
+}
+
+/// A vision rotation's pair: its section (0 or 1; -1 for neither, which does
+/// not turn) and its place in that section.
+static std::pair<int, int64_t> visionPairSection(ggml::RopeOp rotation,
+                                                 int64_t pair) {
+  ArrayAttr sections = rotation.getSectionsAttr();
+  const int64_t first = sections && sections.size() > 0
+                            ? cast<IntegerAttr>(sections[0]).getInt()
+                            : 0;
+  const int64_t second = sections && sections.size() > 1
+                             ? cast<IntegerAttr>(sections[1]).getInt()
+                             : 0;
+  if (first + second <= 0)
+    return {-1, 0};
+  const int64_t sector = pair % (first + second);
+  if (sector < first)
+    return {0, sector};
+  return {1, sector - first};
+}
+
+/// A vision rotation's first two sections, which are all it reads: the first
+/// a positive count, the second none or more (GGML takes each pair's section
+/// modulo their sum).
+static bool hasVisionSections(ggml::RopeOp rotation) {
+  ArrayAttr sections = rotation.getSectionsAttr();
+  if (!sections || sections.size() < 2)
+    return false;
+  const int64_t first = cast<IntegerAttr>(sections[0]).getInt();
+  const int64_t second = cast<IntegerAttr>(sections[1]).getInt();
+  return first > 0 && second >= 0 && first <= rotaryPairs(rotation) &&
+         second <= rotaryPairs(rotation);
+}
+
 static FailureOr<RotationConstants> rotationConstants(ggml::RopeOp rotation) {
   const int64_t dimensions = rotation.getDimensions();
-  const int64_t pairs = dimensions / 2;
+  const int64_t pairs = rotaryPairs(rotation);
   const float base = rotation.getFrequencyBase().convertToFloat();
   RotationConstants constants;
   constants.amplitude = rotation.getAttentionFactor().convertToFloat();
 
   const float thetaScale =
       std::pow(base, -2.0f / static_cast<float>(dimensions));
-  for (int64_t pair = 0; pair < pairs; ++pair)
-    constants.powers.push_back(std::pow(thetaScale, static_cast<float>(pair)));
+  for (int64_t pair = 0; pair < pairs; ++pair) {
+    const int64_t power = isVisionRotation(rotation)
+                              ? visionPairSection(rotation, pair).second
+                              : pair;
+    constants.powers.push_back(std::pow(thetaScale, static_cast<float>(power)));
+  }
 
   // YaRN (ggml_rope_yarn_corr_dims, truncated, and rope_yarn): pair i takes
   // ramp(i) * ext_factor of its extrapolated angle and the rest of its
@@ -1905,7 +2170,7 @@ static FailureOr<Value> rotateRows(PatternRewriter &rewriter, ggml::RopeOp op,
       rewriter, loc, context, bsh, /*position_ids=*/Value(), cosine, sine, init,
       rewriter.getI64IntegerAttr(interleaved ? 1 : 0),
       rewriter.getI64IntegerAttr(inputType.getDimSize(2)),
-      rewriter.getI64IntegerAttr(op.getDimensions()));
+      rewriter.getI64IntegerAttr(2 * rotaryPairs(op)));
   Value restored = reshapeTensor(
       rewriter, loc, rope.getResultTensors().front(), resultType,
       {rewriter.getIndexAttr(resultType.getDimSize(0)), OpFoldResult(tokens),
@@ -1935,13 +2200,19 @@ static FailureOr<Value> sectionPositions(PatternRewriter &rewriter,
     sections[i] = cast<IntegerAttr>(sectionsAttr[i]).getInt();
     sectionDims += sections[i];
   }
-  const int64_t pairs = op.getDimensions() / 2;
+  const int64_t pairs = rotaryPairs(op);
   if (sectionDims <= 0 || pairs <= 0)
     return op.emitOpError("multi-section RoPE takes rotary sections");
   const bool interleaved = op.getMode() == ggml::RopeMode::Imrope;
   // ggml's rope_multi: the section of each rotary pair.
   SmallVector<SmallVector<float>> masks(4, SmallVector<float>(pairs, 0.0f));
   for (int64_t pair : llvm::seq<int64_t>(pairs)) {
+    if (isVisionRotation(op)) {
+      const int section = visionPairSection(op, pair).first;
+      if (section >= 0)
+        masks[section][pair] = 1.0f;
+      continue;
+    }
     const int64_t sector = pair % sectionDims;
     int section = 3;
     if (interleaved) {
@@ -2037,9 +2308,12 @@ struct RopeToHip final : OpRewritePattern<ggml::RopeOp> {
     const float extension = op.getExtensionFactor().convertToFloat();
     const float frequencyScale = op.getFrequencyScale().convertToFloat();
     const bool multiSection = op.getMode() == ggml::RopeMode::Mrope ||
-                              op.getMode() == ggml::RopeMode::Imrope;
+                              op.getMode() == ggml::RopeMode::Imrope ||
+                              isVisionRotation(op);
     if ((op.getMode() != ggml::RopeMode::Normal &&
          op.getMode() != ggml::RopeMode::Neox && !multiSection) ||
+        (isVisionRotation(op) &&
+         (extension != 0.0f || !hasVisionSections(op))) ||
         op.getNPast() != 0 || op.getLegacyContext() != 0 ||
         op.getNOffs() != 0 || hasSections != multiSection ||
         !std::isfinite(extension) ||
@@ -2089,6 +2363,13 @@ struct RopeToHip final : OpRewritePattern<ggml::RopeOp> {
     if (inputType.isDynamicDim(2) || inputType.isDynamicDim(3)) {
       return rewriter.notifyMatchFailure(
           op, "requires static head count and head dimension");
+    }
+    // A vision rotation's pairs span the whole row.
+    if (isVisionRotation(op) &&
+        2 * op.getDimensions() != inputType.getDimSize(3)) {
+      return op.emitOpError(
+          "HIP lowering requires a vision RoPE's rotated pairs to span the "
+          "row");
     }
     if (!positionsType.getElementType().isInteger(32)) {
       return op.emitOpError(
@@ -2164,7 +2445,7 @@ void populateGgmlComputeConversionPatterns(RewritePatternSet &patterns) {
   patterns.add<SumRowsToHip, ClampToHip, ScaleToHip, SoftMaxToHip, ArgsortToHip,
                TopKToHip, GluToHip, PadToHip, UnaryToHip, SqrToHip, SqrtToHip,
                LogToHip, Pool1dToHip, ContToHip, ArangeToHip, FillToHip,
-               SetRowsToHip, StoreToHip, RopeToHip, RepeatToHip>(
+               SetRowsToHip, StoreToHip, RopeToHip, RepeatToHip, Im2colToHip, UpscaleToHip>(
       patterns.getContext());
 }
 
