@@ -94,53 +94,58 @@ command.def public @packed_matmul_f32_default(%format: index, %n: index, %k: ind
     kernel.launch @packed_matmul_rows4_f32_f16[%rows4_m, %n](%half_storage, %rows4_m, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](i1, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
     kernel.launch @packed_matmul_rows8_f32_f16[%rows8_m, %n](%half_storage, %rows8_m, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](i1, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
   }
+  // Paired columns serve a single row. From two rows a staged codebook's batch
+  // kernel reads each weight once for every row, where the pair reads it once
+  // per row, so those rows take the unpaired path below.
   %paired_columns = scalar.andi %pair_rule, %staged_codebook : i1
+  %one_row = index.constant 1 : index
+  %single_row = index.cmp ule, %row_m, %one_row : index
+  %pair_now = scalar.andi %paired_columns, %single_row : i1
+  %pair_rows = scf.select %pair_now, %row_m, %zero : index
+  %unpaired_rows = scf.select %pair_now, %zero, %row_m : index
   scf.if %paired_columns {
-    kernel.launch @packed_matmul_rows_f32_iq_pair[%row_m, %n](%half_storage, %defer_scale, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](i1, i1, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+    kernel.launch @packed_matmul_rows_f32_iq_pair[%pair_rows, %n](%half_storage, %defer_scale, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](i1, i1, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
   }
   %enabled = scalar.constant true : i1
-  %unpaired = scalar.xori %paired_columns, %enabled : i1
-  scf.if %unpaired {
-    %block_pair_rule, %block_pair_lanes, %block_pair_unroll = func.call pure @hip_matmul_f32_block_pair(%format, %n, %k) : (index, index, index) -> (i1, index, index)
-    // The paired core maps 8 or 16 lanes to each large block
-    // (cores/block_pair.loom); a rule that asks for another count keeps the
-    // single-column kernel.
-    %eight = index.constant 8 : index
-    %sixteen = index.constant 16 : index
-    %lanes8 = index.cmp eq, %block_pair_lanes, %eight : index
-    %lanes16 = index.cmp eq, %block_pair_lanes, %sixteen : index
-    %lanes_supported = scalar.ori %lanes8, %lanes16 : i1
-    %block_pair_shape = scalar.andi %block_pair_rule, %lanes_supported : i1
-    // Q2_K pairing shares activation loads for either supported storage type.
-    scf.if %block_pair_shape {
-      kernel.launch @packed_matmul_rows_f32_block_pair[%row_m, %n](%half_storage, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %block_pair_lanes, %block_pair_unroll, %a, %b, %tables, %y) : [index, index](i1, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
-    } else {
-      %one = index.constant 1 : index
-      %groups_per_cu = template.apply<@hip.packed.codebook_columns.min_groups_per_cu>() : () -> (index)
-      %eligible = func.call pure @hip_use_codebook_columns(%format, %n, %k, %groups_per_cu) : (index, index, index, index) -> (i1)
-      %full_storage = scalar.xori %half_storage, %enabled : i1
-      %ordinary = scalar.andi %eligible, %full_storage : i1
-      %decode = index.cmp eq, %row_m, %one : index
-      %select_columns = scalar.andi %ordinary, %decode : i1
-      %col_rows = scf.select %select_columns, %row_m, %zero : index
-      %other_rows = scf.select %select_columns, %zero, %row_m : index
-      scf.if %ordinary {
-        kernel.launch @packed_matmul_rows_f32_codebook_columns[%col_rows, %n](%format, %n, %k, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
-      }
-      %single_column = scalar.constant false : i1
-      %column_groups = func.call pure @hip_iq_row_groups(%n, %single_column) : (index, i1) -> (index)
-      %cus = func.call pure @hip_target_active_cus_or(%zero) : (index) -> (index)
-      %blocks = index.div %k, %block_elements : index
-      %min_batch_rows = template.apply<@hip.packed.codebook_batch.min_rows>(%column_groups, %cus, %blocks) : (index, index, index) -> (index)
-      %remaining_rows, %active_batch, %n_rows, %can_tile, %narrow = func.call pure @hip_codebook_row_tile_counts(%other_rows, %n, %column_groups, %cus, %min_batch_rows, %staged_codebook) : (index, index, index, index, index, i1) -> (index, index, index, i1, i1)
-      scf.if %can_tile {
-        kernel.launch @packed_matmul_rows_f32_codebook_batch[%active_batch, %n](%half_storage, %active_batch, %format, %n, %k, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](i1, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
-        scf.if %narrow {
-          kernel.launch @packed_matmul_rows_f32_codebook_narrow[%n_rows, %n](%half_storage, %n_rows, %format, %n, %k, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](i1, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
-        }
-      }
-      kernel.launch @packed_matmul_rows_f32_f16[%remaining_rows, %n](%half_storage, %defer_scale, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](i1, i1, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+  %block_pair_rule, %block_pair_lanes, %block_pair_unroll = func.call pure @hip_matmul_f32_block_pair(%format, %n, %k) : (index, index, index) -> (i1, index, index)
+  // The paired core maps 8 or 16 lanes to each large block
+  // (cores/block_pair.loom); a rule that asks for another count keeps the
+  // single-column kernel.
+  %eight = index.constant 8 : index
+  %sixteen = index.constant 16 : index
+  %lanes8 = index.cmp eq, %block_pair_lanes, %eight : index
+  %lanes16 = index.cmp eq, %block_pair_lanes, %sixteen : index
+  %lanes_supported = scalar.ori %lanes8, %lanes16 : i1
+  %block_pair_shape = scalar.andi %block_pair_rule, %lanes_supported : i1
+  // Q2_K pairing shares activation loads for either supported storage type.
+  scf.if %block_pair_shape {
+    kernel.launch @packed_matmul_rows_f32_block_pair[%unpaired_rows, %n](%half_storage, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %block_pair_lanes, %block_pair_unroll, %a, %b, %tables, %y) : [index, index](i1, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+  } else {
+    %one = index.constant 1 : index
+    %groups_per_cu = template.apply<@hip.packed.codebook_columns.min_groups_per_cu>() : () -> (index)
+    %eligible = func.call pure @hip_use_codebook_columns(%format, %n, %k, %groups_per_cu) : (index, index, index, index) -> (i1)
+    %full_storage = scalar.xori %half_storage, %enabled : i1
+    %ordinary = scalar.andi %eligible, %full_storage : i1
+    %decode = index.cmp eq, %unpaired_rows, %one : index
+    %select_columns = scalar.andi %ordinary, %decode : i1
+    %col_rows = scf.select %select_columns, %unpaired_rows, %zero : index
+    %other_rows = scf.select %select_columns, %zero, %unpaired_rows : index
+    scf.if %ordinary {
+      kernel.launch @packed_matmul_rows_f32_codebook_columns[%col_rows, %n](%format, %n, %k, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
     }
+    %single_column = scalar.constant false : i1
+    %column_groups = func.call pure @hip_iq_row_groups(%n, %single_column) : (index, i1) -> (index)
+    %cus = func.call pure @hip_target_active_cus_or(%zero) : (index) -> (index)
+    %blocks = index.div %k, %block_elements : index
+    %min_batch_rows = template.apply<@hip.packed.codebook_batch.min_rows>(%column_groups, %cus, %blocks) : (index, index, index) -> (index)
+    %remaining_rows, %active_batch, %n_rows, %can_tile, %narrow = func.call pure @hip_codebook_row_tile_counts(%other_rows, %n, %column_groups, %cus, %min_batch_rows, %staged_codebook) : (index, index, index, index, index, i1) -> (index, index, index, i1, i1)
+    scf.if %can_tile {
+      kernel.launch @packed_matmul_rows_f32_codebook_batch[%active_batch, %n](%half_storage, %active_batch, %format, %n, %k, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](i1, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+      scf.if %narrow {
+        kernel.launch @packed_matmul_rows_f32_codebook_narrow[%n_rows, %n](%half_storage, %n_rows, %format, %n, %k, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](i1, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+      }
+    }
+    kernel.launch @packed_matmul_rows_f32_f16[%remaining_rows, %n](%half_storage, %defer_scale, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](i1, i1, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
   }
   command.launch @packed_matmul_f32_prefill[%format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %m, %prefill_m, %input_bytes](%parameters, %a, %b_root, %y) : [index, index, index, index, index, index, index, index, index, index](buffer, buffer, buffer, buffer)
   command.return

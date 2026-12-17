@@ -206,9 +206,9 @@ func.def public pure inline @hip_matmul_f32_wmma_min_rows(%format: index, %n: in
 // Codebook decoders: from 1536 columns a staged codebook batches its rows
 // (rows_f32_codebook_batch needs two four-column groups per CU, N >= 320 on
 // 40 CUs, and codebook_batch.min_rows above starts at 2 rows there), reading
-// each weight once for all of them, which beats square32 up to 7 rows. Where
-// hip_matmul_f32_iq_pair pairs output columns instead, each row reads the
-// weights again and square32 wins from 5 rows. Sign-column and grouped-scale
+// each weight once for all of them, which beats square32 up to 7 rows. Paired
+// output columns (hip_matmul_f32_iq_pair) serve only single rows, so they do not
+// change this limit. Sign-column and grouped-scale
 // codebooks run the single-row kernel, which reads each weight once per row,
 // and keep every square32 entry: it lost to square32 on 8192 x 28672 from 2
 // rows and on several FFN projections from 3 or 4 rows.
@@ -229,9 +229,7 @@ func.def public pure inline @hip_matmul_f32_row_tiles_over_square32(%format: ind
   %c7 = index.constant 7 : index
   %cached_rows = scf.select %very_wide, %c2, %c4 : index
   %tiled_rows = scf.select %cached, %cached_rows, %c4 : index
-  %paired_columns = func.call pure @hip_matmul_f32_iq_pair(%format, %n, %k) : (index, index, index) -> (i1)
-  %staged_rows = scf.select %paired_columns, %c4, %c7 : index
-  %codebook_rows = scf.select %staged, %staged_rows, %zero : index
+  %codebook_rows = scf.select %staged, %c7, %zero : index
   %mid_row_tiles = func.call pure @hip_gfx1151_mid_row_tiles(%format, %n, %k, %block_elements) : (index, index, index, index) -> (i1)
   %tile_limit = scf.select %mid_row_tiles, %c7, %tiled_rows : index
   %rows = scf.select %codebook, %codebook_rows, %tile_limit : index
@@ -384,7 +382,8 @@ func.def public pure inline @hip_matmul_f32_short_square(%format: index, %n: ind
 }
 
 // Pair output columns only on shapes whose resident row measurements improve.
-// The command program retains the M16 WMMA cutoff and the plain F32 route.
+// The command pairs them for a single row; from two rows the codebook batch
+// runs. The command program retains the M16 WMMA cutoff and the plain F32 route.
 func.def public pure inline @hip_matmul_f32_iq_pair(%format: index, %n: index, %k: index) -> (i1) {
   %hidden = index.constant 5120 : index
   %intermediate = index.constant 17408 : index
