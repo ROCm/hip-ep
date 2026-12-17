@@ -196,8 +196,15 @@ struct DecomposeConstantPow : public OpRewritePattern<PowOp> {
   }
 
 private:
-  /// x^0: a rank-0 one broadcast by hip.expand into the pow's destination.
-  /// A rank-0 result is the constant itself.
+  /// x^0: a fill of ones at any rank, dtype and (dynamic) shape. A rank-0
+  /// result is the constant itself and a rank-1 result is the rank-0 one
+  /// broadcast by hip.expand into the pow's destination. A higher rank packs
+  /// to rank 1 the way the elementwise ops do, so the fill does not depend on
+  /// the rank limit of the hip.expand kernel:
+  ///
+  ///   flat = tensor.collapse_shape dest        // [d0, .., dn] -> [N]
+  ///   fill = hip.expand(one, [N]) outs(flat)
+  ///   ones = tensor.expand_shape fill          // [N] -> [d0, .., dn]
   static Value fillOnes(PatternRewriter &rewriter, Location loc, Value ctx,
                         PowOp op, RankedTensorType resultType) {
     Type elementType = resultType.getElementType();
@@ -206,11 +213,63 @@ private:
     Value one = ConstantOp::create(rewriter, loc, scalarType,
                                    DenseElementsAttr::get(scalarType, oneAttr))
                     .getResult();
-    if (resultType.getRank() == 0)
+    int64_t rank = resultType.getRank();
+    if (rank == 0)
       return one;
-    Value shape = shapeOf(rewriter, loc, op.getInput());
-    return ExpandOp::create(rewriter, loc, ctx, one, shape, op.getOutput())
-        ->getResult(0);
+    Value dest = op.getOutput();
+    if (rank == 1) {
+      Value shape = shapeOf(rewriter, loc, dest);
+      return ExpandOp::create(rewriter, loc, ctx, one, shape, dest)
+          ->getResult(0);
+    }
+
+    // The element count: a constant for a static shape, else the product of
+    // the dimension sizes.
+    SmallVector<OpFoldResult> sizes;
+    int64_t staticCount = 1;
+    Value count;
+    for (int64_t dim : llvm::seq<int64_t>(rank)) {
+      if (resultType.isDynamicDim(dim)) {
+        Value size = tensor::DimOp::create(rewriter, loc, dest, dim);
+        sizes.push_back(size);
+        count =
+            count
+                ? arith::MulIOp::create(rewriter, loc, count, size).getResult()
+                : size;
+      } else {
+        sizes.push_back(rewriter.getIndexAttr(resultType.getDimSize(dim)));
+        staticCount *= resultType.getDimSize(dim);
+      }
+    }
+    bool isStatic = resultType.hasStaticShape();
+    auto flatType = RankedTensorType::get(
+        {isStatic ? staticCount : ShapedType::kDynamic}, elementType);
+    ReassociationIndices all = llvm::to_vector(llvm::seq<int64_t>(rank));
+    Value flat = tensor::CollapseShapeOp::create(
+        rewriter, loc, flatType, dest, SmallVector<ReassociationIndices>{all});
+
+    auto shapeType = RankedTensorType::get({1}, rewriter.getI64Type());
+    Value shape;
+    if (isStatic) {
+      shape = arith::ConstantOp::create(
+          rewriter, loc, shapeType,
+          DenseIntElementsAttr::get(shapeType, ArrayRef<int64_t>{staticCount}));
+    } else {
+      if (staticCount != 1) {
+        Value factor =
+            arith::ConstantIndexOp::create(rewriter, loc, staticCount);
+        count = arith::MulIOp::create(rewriter, loc, count, factor);
+      }
+      Value count64 = arith::IndexCastOp::create(rewriter, loc,
+                                                 rewriter.getI64Type(), count);
+      shape = tensor::FromElementsOp::create(rewriter, loc, shapeType, count64);
+    }
+    Value fill =
+        ExpandOp::create(rewriter, loc, ctx, one, shape, flat)->getResult(0);
+    return tensor::ExpandShapeOp::create(rewriter, loc, resultType, fill,
+                                         SmallVector<ReassociationIndices>{all},
+                                         sizes)
+        .getResult();
   }
 };
 
