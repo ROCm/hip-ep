@@ -250,27 +250,21 @@ bool isSlicedGroup(ConvOp conv) {
          });
 }
 
-// The default flow's gate: whether the Winograd kernel beats the default
-// flow's conv kernels (the direct, window and WMMA convs of wrap_conv) for
-// this NCHW fp16 shape. From per-shape timings of the SD1.5, SDXL and FLUX.2
-// UNets and VAEs on gfx1151, Winograd wins nearly everywhere, including the
-// large channel counts at small spatial sizes that isProfitable leaves to
-// rocMLIR. It ties or loses (by up to 30%) only with both channel counts >= 512
-// at a side of 256 or more, the VAE decoders' 512-channel convs.
+// Keep large maps with wide channels on the default flow's direct kernels.
 bool isProfitableDefaultFlow(int64_t inC, int64_t outC, int64_t height,
                              int64_t width) {
   return !(std::min(inC, outC) >= 512 && std::min(height, width) >= 256);
 }
 
-// Which shape gate admits an eligible conv: isProfitable (against rocMLIR),
-// isProfitableDefaultFlow (against the default flow's kernels), or every one.
-enum class Gate { RocMlir, Default, None };
+enum class Gate { RocMlir, Default, Mixed8, None };
 
 std::optional<Gate> parseGate(StringRef name) {
   if (name == "rocmlir")
     return Gate::RocMlir;
   if (name == "default")
     return Gate::Default;
+  if (name == "mixed8")
+    return Gate::Mixed8;
   if (name == "none")
     return Gate::None;
   return std::nullopt;
@@ -326,6 +320,13 @@ bool isEligible(ConvOp conv, Gate gate, bool resizeInput) {
   switch (gate) {
   case Gate::RocMlir:
     return isProfitable(x[1], w[0], x[2], x[3]);
+  case Gate::Mixed8:
+    // Leave only these two extra shapes on hip.conv. The runtime selects
+    // the kernel; older builds without the tuned window3x3 prefer Winograd.
+    if (x[0] == 2 && x[2] == 8 && x[3] == 8 && w[0] == 1280 &&
+        (x[1] == 1280 || x[1] == 2560))
+      return false;
+    [[fallthrough]];
   case Gate::Default:
     return isProfitableDefaultFlow(x[1], w[0], x[2], x[3]);
   case Gate::None:
@@ -343,7 +344,7 @@ struct WinogradConvPass : public impl::WinogradConvPassBase<WinogradConvPass> {
     if (!parsedGate) {
       getOperation().emitError()
           << "hip-winograd-conv: unknown gate '" << gateName
-          << "' (expected rocmlir, default or none)";
+          << "' (expected rocmlir, default, mixed8 or none)";
       return signalPassFailure();
     }
     SmallVector<ConvOp> convs;

@@ -521,7 +521,9 @@ def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
     Winograd, and no later step assigns the configuration. `gate` picks the
     shape gate: `rocmlir` (isProfitable, measured against the tuned rocMLIR
     conv), `default` (measured against the default flow's conv kernels; all
-    but both channel counts >= 512 at a side >= 256) or `none` (every
+    but both channel counts >= 512 at a side >= 256), `mixed8` (like
+    `default`, but also keep batch-2 8x8 convs with 1280 or 2560 input
+    channels and 1280 output channels on `hip.conv`) or `none` (every
     eligible conv).
   }];
   let options = [
@@ -530,8 +532,8 @@ def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
            "activation after it) into the op">,
     Option<"gate", "gate", "std::string", /*default=*/"\"rocmlir\"",
            "Shape gate: rocmlir (against the rocMLIR conv), default "
-           "(against the default flow's conv kernels) or none (every "
-           "eligible conv)">,
+           "(against the default flow's conv kernels), mixed8 (keep two "
+           "8x8 shapes on hip.conv) or none (every eligible conv)">,
     Option<"resizeInput", "resize-input", "bool", /*default=*/"false",
            "Rewrite a conv that reads a hip.resize (the default flow runs "
            "the resize as its own kernel)">,

@@ -21,15 +21,18 @@
 //    the hip.conv
 // 5. vae_512_128  - 512 -> 512 channels at 128x128: gate=default rewrites it,
 //    rocmlir does not
+// 6. mixed8       - both batch-2 exceptions stay on hip.conv; a different
+//    batch or width still runs Winograd, as under gate=default
 // ============================================================================
 
 // RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv | FileCheck %s --check-prefix=ROCMLIR
 // RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv="resize-input=true assign-configs=true" | FileCheck %s --check-prefix=DEFAULT
 // RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv="gate=default" | FileCheck %s --check-prefix=DEFGATE
+// RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv="gate=mixed8 resize-input=true assign-configs=true" | FileCheck %s --check-prefix=MIXED
 // RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv="gate=none assign-configs=true" | FileCheck %s --check-prefix=NONE
 // RUN: not hip-mlir-opt %s --split-input-file --hip-winograd-conv="gate=bogus" 2>&1 | FileCheck %s --check-prefix=BADGATE
 
-// BADGATE: hip-winograd-conv: unknown gate 'bogus' (expected rocmlir, default or none)
+// BADGATE: hip-winograd-conv: unknown gate 'bogus' (expected rocmlir, default, mixed8 or none)
 
 // ROCMLIR-LABEL: func.func @resize_input
 // ROCMLIR-NOT: hip.winograd_conv
@@ -107,6 +110,9 @@ func.func @configs(%ctx: !hip.context, %x: tensor<1x48x32x32xf16>)
 // DEFGATE-LABEL: func.func @eight_waves
 // DEFGATE-NOT: hip.conv
 // DEFGATE: hip.winograd_conv
+// MIXED-LABEL: func.func @eight_waves
+// MIXED-NOT: hip.winograd_conv
+// MIXED: hip.conv(
 // NONE-LABEL: func.func @eight_waves
 // NONE-NOT: hip.conv
 // NONE: hip.winograd_conv
@@ -137,6 +143,9 @@ func.func @eight_waves(%ctx: !hip.context, %x: tensor<2x1280x8x8xf16>)
 // DEFGATE-LABEL: func.func @vae_512_256
 // DEFGATE-NOT: hip.winograd_conv
 // DEFGATE: hip.conv
+// MIXED-LABEL: func.func @vae_512_256
+// MIXED-NOT: hip.winograd_conv
+// MIXED: hip.conv(
 // NONE-LABEL: func.func @vae_512_256
 // NONE-NOT: hip.conv
 // NONE: hip.winograd_conv
@@ -162,6 +171,8 @@ func.func @vae_512_256(%ctx: !hip.context, %x: tensor<1x512x256x256xf16>)
 // DEFGATE-LABEL: func.func @vae_512_128
 // DEFGATE-NOT: hip.conv
 // DEFGATE: hip.winograd_conv
+// MIXED-LABEL: func.func @vae_512_128
+// MIXED: hip.winograd_conv(
 // NONE-LABEL: func.func @vae_512_128
 // NONE-NOT: hip.conv
 // NONE: hip.winograd_conv
@@ -175,4 +186,37 @@ func.func @vae_512_128(%ctx: !hip.context, %x: tensor<1x512x128x128xf16>)
       {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
        dilations = [1, 1], group = 1 : i64} : tensor<1x512x128x128xf16>
   return %c : tensor<1x512x128x128xf16>
+}
+
+// -----
+
+// DEFGATE-LABEL: func.func @mixed8
+// DEFGATE-COUNT-3: hip.winograd_conv(
+// MIXED-LABEL: func.func @mixed8
+// MIXED: hip.conv(
+// MIXED-SAME: tensor<2x2560x8x8xf16>
+// MIXED: hip.winograd_conv(
+// MIXED-SAME: tensor<1x2560x8x8xf16>
+// MIXED: hip.winograd_conv(
+// MIXED-SAME: tensor<2x2560x8x16xf16>
+func.func @mixed8(%ctx: !hip.context, %x: tensor<2x2560x8x8xf16>,
+                  %single: tensor<1x2560x8x8xf16>, %wide: tensor<2x2560x8x16xf16>)
+    -> (tensor<2x1280x8x8xf16>, tensor<1x1280x8x8xf16>, tensor<2x1280x8x16xf16>) {
+  %w = hip.constant {memory_address = 4096 : i64, size = 58982400 : i64} : tensor<1280x2560x3x3xf16>
+  %i0 = tensor.empty() : tensor<2x1280x8x8xf16>
+  %c0 = hip.conv(%ctx) ins(%x, %w : tensor<2x2560x8x8xf16>,
+      tensor<1280x2560x3x3xf16>) outs(%i0 : tensor<2x1280x8x8xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<2x1280x8x8xf16>
+  %i1 = tensor.empty() : tensor<1x1280x8x8xf16>
+  %c1 = hip.conv(%ctx) ins(%single, %w : tensor<1x2560x8x8xf16>,
+      tensor<1280x2560x3x3xf16>) outs(%i1 : tensor<1x1280x8x8xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x1280x8x8xf16>
+  %i2 = tensor.empty() : tensor<2x1280x8x16xf16>
+  %c2 = hip.conv(%ctx) ins(%wide, %w : tensor<2x2560x8x16xf16>,
+      tensor<1280x2560x3x3xf16>) outs(%i2 : tensor<2x1280x8x16xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<2x1280x8x16xf16>
+  return %c0, %c1, %c2 : tensor<2x1280x8x8xf16>, tensor<1x1280x8x8xf16>, tensor<2x1280x8x16xf16>
 }

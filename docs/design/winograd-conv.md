@@ -59,14 +59,16 @@ another setting is refused rather than reused.
 
 `HIPDNN_EP_WINOGRAD_GATE` picks the gate:
 
-- `default` (the default): `isProfitableDefaultFlow`, fitted against the
-  default flow's own conv kernels (the direct, window and WMMA convs behind
-  `wrap_conv`). Per-shape timings of the SD1.5, SDXL and FLUX.2 UNets and VAEs
-  on gfx1151 show Winograd ahead nearly everywhere, by 10-50% on most shapes,
-  including the large channel counts at small sizes that `isProfitable` leaves
-  to rocMLIR. It ties or loses (by up to 30%) only with both channel counts at
-  least 512 at a side of at least 256 (the VAE decoders' 512-channel convs),
-  which this gate leaves to the default kernels.
+- `default` (the default): `isProfitableDefaultFlow` keeps a convolution on
+  `hip.conv` when both channel counts are at least 512 and both spatial
+  dimensions are at least 256. It admits the other eligible convolutions.
+- `mixed8`: applies `default` and also leaves two batch-2 shapes on `hip.conv`:
+  8x8 inputs with 1280 or 2560 channels and 1280 output channels. This also
+  leaves any residual add outside Winograd. Use `HIPDNN_EP_WINOGRAD=1` and
+  `HIPDNN_EP_WINOGRAD_GATE=mixed8` together on gfx1151 with the tuned
+  `window3x3` kernel. The gate does not detect or force a particular runtime
+  kernel: `wrap_conv` still dispatches these shapes. Without the tuned kernel,
+  prefer `default`. Use separate caches when comparing gates.
 - `rocmlir`: `isProfitable`, measured against the tuned rocMLIR conv. On the
   default flow it keeps most of the convs where Winograd would win.
 - `none`: every eligible conv, to time the kernel against the default
@@ -252,7 +254,7 @@ of `+inf` is `+inf` and ReLU of `-inf` is 0.
 | Variable | Effect |
 |---|---|
 | `HIPDNN_EP_WINOGRAD` | rocMLIR flow: unset: on for gfx1151; `0`: off; otherwise on wherever the kernels exist (gfx12 opt-in). Default flow: on only when set and on (gfx1151 only) |
-| `HIPDNN_EP_WINOGRAD_GATE` | Default flow: the gate, `default` (default), `rocmlir` or `none` |
+| `HIPDNN_EP_WINOGRAD_GATE` | Default flow: the gate, `default` (default), `mixed8`, `rocmlir` or `none` |
 | `HIPDNN_EP_WINOGRAD_VERBOSE` | Default flow: print one `[winograd] config` line per distinct conv to stderr |
 
 Winograd changes which convolutions run as rocMLIR kernels, so the artifact
@@ -273,7 +275,9 @@ No switch forces an instance; the tests reach each one through the shape.
   Winograd conv skips when the compiled IR has none (a GPU without the
   kernels), and fails instead when the variable is set on or `ROCK_ARCH`
   names gfx1151.
-- LIT: `--hip-winograd-conv=fuse-residual=false` leaves the residual tail as
+- LIT: `test/lit/Transforms/test_winograd_default_flow.mlir` checks the two
+  `mixed8` exceptions, nearby shapes and the shared large-map exclusion.
+  `--hip-winograd-conv=fuse-residual=false` leaves the residual tail as
   separate ops (`test/lit/Transforms/test_winograd_residual.mlir`); the
   lowering test writes the configuration and `shape_class` on the op
   (`test/lit/Conversion/hip-to-llvm/test_winograd_conv.mlir`).

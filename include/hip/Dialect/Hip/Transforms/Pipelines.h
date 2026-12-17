@@ -77,7 +77,7 @@ struct OnnxToHipPipelineOptions
   Option<std::string> winogradGate{
       *this, "winograd-gate",
       llvm::cl::desc("With winograd, the hip-winograd-conv gate: default, "
-                     "rocmlir or none"),
+                     "mixed8, rocmlir or none"),
       llvm::cl::init("default")};
   Option<bool> winogradLog{
       *this, "winograd-log",
