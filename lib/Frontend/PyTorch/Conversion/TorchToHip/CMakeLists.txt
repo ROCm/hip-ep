@@ -5,6 +5,14 @@
 
 add_library(HipTorchToHip STATIC
   Passes.cpp
+  Patterns/Activations.cpp
+  Patterns/Arithmetic.cpp
+  Patterns/Constants.cpp
+  Patterns/Copy.cpp
+  Patterns/Elementwise.cpp
+  Patterns/StaticScalar.cpp
+  Patterns/Creation.cpp
+  Patterns/Tensor.cpp
   SourceDialects.cpp
   TargetDialects.cpp
 )
