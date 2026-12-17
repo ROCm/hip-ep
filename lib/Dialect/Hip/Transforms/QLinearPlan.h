@@ -61,8 +61,11 @@ struct DequantizedMatMulPlan {
   // The i8 operand B as the op reads it: [K, N], or [N, K] for a gemm with
   // transB.
   Value b;
-  // i8 [K, N], B transposed at compile time. Null unless the gemm has
-  // transB, since hip.quant_matmul has no transB attribute.
+  // The gemm has transB. hip.quant_matmul has no transB attribute, so B is
+  // transposed: at compile time into `transposedB`, i8 [K, N], when B is an
+  // inline constant, and otherwise by a hip.transpose that the kernel reads as
+  // an input view.
+  bool transB = false;
   DenseElementsAttr transposedB;
   // i32 [1, N]. Null when every entry is 0.
   DenseElementsAttr correction;
