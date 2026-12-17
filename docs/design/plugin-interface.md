@@ -581,10 +581,10 @@ support this today; a fourth is planned.
   registered alongside. A published "pass menu" lists the names, anchor ops,
   and `PipelineSlot` anchors: [`docs/pipeline_pass_menu.md`](../pipeline_pass_menu.md).
   A few load-bearing passes are intentionally *not* individually nameable
-  (`generate-interface` needs a `CompilationOptionsT`; `compile-hipdnn-graphs`
-  needs a runtime handle; a few MLIR utility passes are added only inside the
-  pipeline builders) -- a hand-listed override that needs the C-ABI entry point
-  composes the registered *pipeline names*, which include them.
+  (`generate-interface` needs a `CompilationOptionsT`; a few MLIR utility
+  passes are added only inside the pipeline builders) -- a hand-listed override
+  that needs the C-ABI entry point composes the registered *pipeline names*,
+  which include them.
 - **Textual pipeline override.** The driver consults the
   `HIPDNN_EP_PIPELINE` env var (`CompilerDriver::runMLIRPasses`). When set, it
   strips an optional `builtin.module(...)` wrapper and runs `parsePassPipeline`

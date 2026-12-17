@@ -15,13 +15,14 @@
 #include <hip/hip_fp16.h>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <unordered_map>
 
 static constexpr int kBlock = 256;
-static constexpr int kMaxK = 32;
-static_assert(kMaxK <= 32, "topk_routing_wave_kernel keeps selected expert i "
-                           "in lane i of a 32-lane group");
+static_assert(HIP_QMOE_MAX_TOP_K <= 32,
+              "topk_routing_wave_kernel keeps selected expert i "
+              "in lane i of a 32-lane group");
 // topk_routing runs one block per token with this many threads; per-expert exp
 // values are staged in dynamic shared memory sized num_experts at launch, so
 // there is no compile-time cap on the expert count.
@@ -54,18 +55,22 @@ __global__ void topk_routing_kernel(
       router_probs + static_cast<int64_t>(token) * num_experts;
   const int tid = static_cast<int>(threadIdx.x);
   const int nthreads = static_cast<int>(blockDim.x);
-  const int ik = static_cast<int>(k < kMaxK ? k : kMaxK);
+  const int ik =
+      static_cast<int>(k < HIP_QMOE_MAX_TOP_K ? k : HIP_QMOE_MAX_TOP_K);
   const int ne = static_cast<int>(num_experts);
 
   extern __shared__ float s_exp[];        // [num_experts] exp(logit - max)
   __shared__ float s_red[kRoutingBlock];  // reduction scratch
   __shared__ int s_idx[kRoutingBlock];
-  __shared__ float s_w[kMaxK];            // selected weights, fp32
+  __shared__ float s_w[HIP_QMOE_MAX_TOP_K]; // selected weights, fp32
 
   // Pass 1: stash logits, block-reduce the max (numerically-stable softmax).
+  // A NaN logit is taken as -inf, as in the sigmoid routing: it sorts last but
+  // stays selectable, so a token's k experts are distinct and in range.
   float lmax = -1e30f;
   for (int e = tid; e < ne; e += nthreads) {
     float v = static_cast<float>(logits[e]);
+    v = v == v ? v : -INFINITY;
     s_exp[e] = v;
     lmax = fmaxf(lmax, v);
   }
@@ -80,9 +85,11 @@ __global__ void topk_routing_kernel(
   __syncthreads();
 
   // Pass 2: exp in place, block-reduce the softmax denominator over all experts.
+  // exp(inf - inf) = NaN (a +inf logit) is taken as 0 for the same reason.
   float lsum = 0.0f;
   for (int e = tid; e < ne; e += nthreads) {
     float ev = expf(s_exp[e] - max_logit);
+    ev = ev == ev ? ev : 0.0f;
     s_exp[e] = ev;
     lsum += ev;
   }
@@ -172,18 +179,21 @@ __global__ void topk_routing_wave_kernel(
   for (int j = 0; j < EPL; j++) {
     const int e = lane + 32 * j;
     v[j] = e < ne ? static_cast<float>(logits[e]) : -INFINITY;
+    v[j] = v[j] == v[j] ? v[j] : -INFINITY;   // NaN logit: as in topk_routing_kernel
     max_logit = fmaxf(max_logit, v[j]);
   }
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1)
     max_logit = fmaxf(max_logit, __shfl_xor(max_logit, off));
 
-  // exp(logit - max) >= 0 for real experts; -1 marks padding and, below,
+  // exp(logit - max) >= 0 for real experts (a NaN from inf - inf is taken as
+  // 0, so every real expert stays selectable); -1 marks padding and, below,
   // experts already selected.
   float exp_sum = 0.0f;
 #pragma unroll
   for (int j = 0; j < EPL; j++) {
-    v[j] = (lane + 32 * j) < ne ? expf(v[j] - max_logit) : -1.0f;
+    const float ev = expf(v[j] - max_logit);
+    v[j] = (lane + 32 * j) < ne ? (ev == ev ? ev : 0.0f) : -1.0f;
     exp_sum += fmaxf(v[j], 0.0f);
   }
 #pragma unroll
@@ -264,7 +274,8 @@ __global__ void qmoe_sigmoid_bias_route_kernel(
   const float* row = logits + static_cast<int64_t>(token) * num_experts;
   const int tid = static_cast<int>(threadIdx.x);
   const int nthreads = static_cast<int>(blockDim.x);
-  const int ik = static_cast<int>(k < kMaxK ? k : kMaxK);
+  const int ik =
+      static_cast<int>(k < HIP_QMOE_MAX_TOP_K ? k : HIP_QMOE_MAX_TOP_K);
   const int ne = static_cast<int>(num_experts);
 
   extern __shared__ float s_dyn[];
@@ -273,7 +284,7 @@ __global__ void qmoe_sigmoid_bias_route_kernel(
   int* s_taken = reinterpret_cast<int*>(s_dyn + 2 * ne); // [ne]
   __shared__ float s_red[kRoutingBlock];
   __shared__ int s_idx[kRoutingBlock];
-  __shared__ float s_w[kMaxK];
+  __shared__ float s_w[HIP_QMOE_MAX_TOP_K];
 
   for (int e = tid; e < ne; e += nthreads) {
     const float p = 1.0f / (1.0f + expf(-row[e]));
@@ -558,6 +569,52 @@ __global__ void __launch_bounds__(kSwigluBlock) swiglu_kernel(
 }
 
 // ---------------------------------------------------------------------------
+// GeGLU activation (fp16 only, fused interleaved gate/up layout).
+//
+// input:  [n, 2 * inter_size] — gate[0], up[0], gate[1], up[1]...
+// output: [n, inter_size]
+//
+// ONNX Runtime QMoE semantics: GELU_tanh(gate) * up. SwiGLU attributes
+// affect only SwiGLU.
+//
+// Standalone GeGLU for the general QMoE path; no SwiGLU row scaling.
+// ---------------------------------------------------------------------------
+constexpr float kGeluTanhScale = 0.7978845608f;
+constexpr float kGeluTanhCubic = 0.044715f;
+
+__device__ __forceinline__ float geglu_value(float gate, float up) {
+  const float gate3 = gate * gate * gate;
+  const float gelu = 0.5f * gate *
+      (1.0f + tanhf(kGeluTanhScale * (gate + kGeluTanhCubic * gate3)));
+  return gelu * up;
+}
+
+template <int kVec>
+__global__ void __launch_bounds__(kSwigluBlock) geglu_kernel(
+    const __half* __restrict__ input,
+    __half* __restrict__ output,
+    int64_t inter_size) {
+  using In = HalfVec<2 * kVec>;
+  using Out = HalfVec<kVec>;
+  const int64_t row = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int64_t vec_cols = inter_size / kVec;
+  const In* in = reinterpret_cast<const In*>(input + row * 2 * inter_size);
+  Out* out = reinterpret_cast<Out*>(output + row * inter_size);
+
+  for (int64_t c = tid; c < vec_cols; c += kSwigluBlock) {
+    const In v = in[c];
+    Out o;
+#pragma unroll
+    for (int j = 0; j < kVec; ++j)
+      o.h[j] = static_cast<__half>(
+          geglu_value(static_cast<float>(v.h[2 * j]),
+                      static_cast<float>(v.h[2 * j + 1])));
+    out[c] = o;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Weighted scatter-add (fp16 only):
 //   output[token_ids[i], j] += weights[i] * expert_out[i, j]
 //
@@ -752,11 +809,11 @@ extern "C" int hip_qmoe_topk_routing(
             (long long)element_size_bytes);
     return -1;
   }
-  if (k > kMaxK) {
+  if (k > HIP_QMOE_MAX_TOP_K) {
     fprintf(stderr,
             "[custom_kernels] hip_qmoe_topk_routing: k=%lld > %d not "
             "supported\n",
-            (long long)k, kMaxK);
+            (long long)k, HIP_QMOE_MAX_TOP_K);
     return -1;
   }
   (void)hipGetLastError();
@@ -822,7 +879,7 @@ extern "C" int hip_qmoe_sigmoid_bias_routing(
     int64_t element_size_bytes) {
   if (num_tokens <= 0) return 0;
   if (element_size_bytes != 2 || !logits || !correction_bias || k <= 0 ||
-      k > kMaxK || k > num_experts) {
+      k > HIP_QMOE_MAX_TOP_K || k > num_experts) {
     fprintf(stderr,
             "[custom_kernels] hip_qmoe_sigmoid_bias_routing: unsupported "
             "element_size=%lld k=%lld experts=%lld\n",
@@ -1002,6 +1059,48 @@ extern "C" int hip_qmoe_swiglu(
   return static_cast<int>(err);
 }
 
+extern "C" int hip_qmoe_geglu(
+    void* stream,
+    const void* input,
+    void* output,
+    int64_t n,
+    int64_t inter_size,
+    float /*alpha*/,
+    float /*beta*/,
+    float /*limit*/,
+    int64_t element_size_bytes) {
+  if (n <= 0 || inter_size <= 0) return 0;
+
+  hipStream_t s = static_cast<hipStream_t>(stream);
+  if (element_size_bytes != 2) {
+    fprintf(stderr,
+            "[custom_kernels] hip_qmoe_geglu: only fp16 supported, "
+            "got element_size %lld\n",
+            (long long)element_size_bytes);
+    return -1;
+  }
+
+  (void)hipGetLastError();
+  const dim3 grid(static_cast<unsigned>(n));
+  if (inter_size % 4 == 0 &&
+      ((reinterpret_cast<uintptr_t>(input) & 15) |
+       (reinterpret_cast<uintptr_t>(output) & 7)) == 0) {
+    hipLaunchKernelGGL(geglu_kernel<4>, grid, dim3(kSwigluBlock), 0, s,
+                       static_cast<const __half*>(input),
+                       static_cast<__half*>(output), inter_size);
+  } else {
+    hipLaunchKernelGGL(geglu_kernel<1>, grid, dim3(kSwigluBlock), 0, s,
+                       static_cast<const __half*>(input),
+                       static_cast<__half*>(output), inter_size);
+  }
+
+  hipError_t err = hipGetLastError();
+  if (err != hipSuccess)
+    fprintf(stderr, "[custom_kernels] hip_qmoe_geglu failed: %s\n",
+            hipGetErrorString(err));
+  return static_cast<int>(err);
+}
+
 extern "C" int hip_qmoe_scatter_add(
     void* stream,
     void* output,
@@ -1120,7 +1219,7 @@ extern "C" int hip_qmoe_bucket_tokens_ragged(
     return -1;
   }
   if (num_tokens <= 0 || num_experts <= 0 || num_experts > 1024 || k <= 0 ||
-      k > kMaxK || row_group_size != 64 || element_size_bytes != 2) {
+      k > HIP_QMOE_MAX_TOP_K || row_group_size != 64 || element_size_bytes != 2) {
     fprintf(stderr,
             "[custom_kernels] hip_qmoe_bucket_tokens_ragged: invalid shape, "
             "dtype, or row_group_size\n");
@@ -1254,9 +1353,9 @@ extern "C" int hip_qmoe_build_row_tile_classes(
 }
 
 // ===========================================================================
-// Fused decode QMoE: 4 kernels per layer (fc1, swiglu, fc2, reduce).
-// Eliminates the bucket_tokens + D2H + hipStreamSynchronize + host expert
-// loop that the multi-pass path needs. Decode-only (num_tokens == 1).
+// Fused decode QMoE: three kernels (FC1 + activation, FC2, reduce).
+// Directly gathers selected experts instead of materializing per-expert rows.
+// No host-side expert loop or stream synchronization. Decode-only.
 //
 // Inner GEMV ported from matmul_nbits_gemv_kernel:
 //   - Cooperative LDS preload of input/activation vector (one global read
@@ -1273,13 +1372,38 @@ extern "C" int hip_qmoe_build_row_tile_classes(
 // FP16 only. Packed weights and zero points match MatMulNBits conventions.
 // ===========================================================================
 
-// FC1 + SwiGLU fused: input [hidden] -> act_out [k, inter]. Per (slot,
+template <bool GeGLU>
+__device__ __forceinline__ float qmoe_decode_activation(
+    float gate, float up, float alpha, float beta, float limit) {
+  if constexpr (GeGLU) {
+    // Match the general path's FP16 FC1 and activation boundaries.
+    gate = static_cast<float>(__float2half(gate));
+    up = static_cast<float>(__float2half(up));
+    return static_cast<float>(__float2half(geglu_value(gate, up)));
+  } else {
+    const float g = fminf(gate, limit);
+    const float u = fmaxf(fminf(up, limit), -limit);
+    const float sig = 1.0f / (1.0f + expf(-alpha * g));
+    return g * sig * (u + beta);
+  }
+}
+
+template <bool GeGLU>
+__device__ __forceinline__ float qmoe_decode_fc2_slot(float value, float weight) {
+  if constexpr (GeGLU)
+    return static_cast<float>(__float2half(value));
+  else
+    return weight * value;
+}
+
+// FC1 + gated activation: input [hidden] -> act_out [k, inter]. Per (slot,
 // output-tile). Each block computes TILE_N gate/linear matmul outputs
-// (TILE_N must be even), then pair-wise SwiGLU into TILE_N/2 act_out
+// (TILE_N must be even), then pair-wise activation into TILE_N/2 act_out
 // elements at indices [n_base/2 .. n_base/2 + TILE_N/2). Skips the
 // separate qmoe_decode_swiglu_kernel launch and the [k, fusion_inter]
-// fc1_out scratch round-trip.
-template <int BLOCK_SIZE, int TILE_N>
+// fc1_out scratch round-trip. GeGLU preserves the general path's FP16
+// boundaries; the default SwiGLU policy retains its existing FP32 arithmetic.
+template <int BLOCK_SIZE, int TILE_N, bool GeGLU = false>
 __global__ void qmoe_decode_fc1_kernel(
     const __half*  __restrict__ input,           // [hidden]
     const int32_t* __restrict__ expert_indices,  // [k]
@@ -1430,7 +1554,7 @@ __global__ void qmoe_decode_fc1_kernel(
   // only the first BLOCK_SIZE lanes are active; cap the reduction span so we
   // never shuffle in an inactive lane.
   constexpr int RED_SPAN = BLOCK_SIZE < WARP_SIZE ? BLOCK_SIZE : WARP_SIZE;
-  static_assert((TILE_N & 1) == 0, "TILE_N must be even for SwiGLU pairing");
+  static_assert((TILE_N & 1) == 0, "TILE_N must be even for gate/up pairing");
   constexpr int TILE_OUT = TILE_N / 2;
   const int sw_base = n_base / 2;
   const int inter   = fusion_inter / 2;
@@ -1454,10 +1578,8 @@ __global__ void qmoe_decode_fc1_kernel(
             g += static_cast<float>(Bv[n_g]);
             l += static_cast<float>(Bv[n_l]);
           }
-          float G = fminf(g, swiglu_limit);
-          float L = fmaxf(fminf(l, swiglu_limit), -swiglu_limit);
-          float sig = 1.0f / (1.0f + expf(-swiglu_alpha * G));
-          act_out[slot * inter + sw_base + p] = G * sig * (L + swiglu_beta);
+          act_out[slot * inter + sw_base + p] = qmoe_decode_activation<GeGLU>(
+              g, l, swiglu_alpha, swiglu_beta, swiglu_limit);
         }
       }
     }
@@ -1490,10 +1612,8 @@ __global__ void qmoe_decode_fc1_kernel(
               g += static_cast<float>(Bv[n_g]);
               l += static_cast<float>(Bv[n_l]);
             }
-            float G = fminf(g, swiglu_limit);
-            float L = fmaxf(fminf(l, swiglu_limit), -swiglu_limit);
-            float sig = 1.0f / (1.0f + expf(-swiglu_alpha * G));
-            act_out[slot * inter + sw_base + p] = G * sig * (L + swiglu_beta);
+            act_out[slot * inter + sw_base + p] = qmoe_decode_activation<GeGLU>(
+                g, l, swiglu_alpha, swiglu_beta, swiglu_limit);
           }
         }
       }
@@ -1501,9 +1621,10 @@ __global__ void qmoe_decode_fc1_kernel(
   }
 }
 
-// FC2: act_out [k, inter] -> slot_buf [k, hidden] (pre-multiplied by routing
-// weight so the reduce kernel is a pure sum). Per (slot, output-tile).
-template <int BLOCK_SIZE, int TILE_N>
+// FC2: act_out [k, inter] -> slot_buf [k, hidden]. SwiGLU pre-multiplies
+// routing weights; GeGLU rounds to FP16 and defers weighting to its ordered
+// reduction. Per (slot, output-tile).
+template <int BLOCK_SIZE, int TILE_N, bool GeGLU = false>
 __global__ void qmoe_decode_fc2_kernel(
     const float*   __restrict__ act_out,         // [k, inter]
     const int32_t* __restrict__ expert_indices,  // [k]
@@ -1655,7 +1776,7 @@ __global__ void qmoe_decode_fc2_kernel(
         if (n < hidden) {
           float v = partial[t];
           if (Bv) v += static_cast<float>(Bv[n]);
-          slot_buf[slot * hidden + n] = wt * v;
+          slot_buf[slot * hidden + n] = qmoe_decode_fc2_slot<GeGLU>(v, wt);
         }
       }
     }
@@ -1677,7 +1798,7 @@ __global__ void qmoe_decode_fc2_kernel(
           int n = n_base + t;
           if (n < hidden) {
             if (Bv) v += static_cast<float>(Bv[n]);
-            slot_buf[slot * hidden + n] = wt * v;
+            slot_buf[slot * hidden + n] = qmoe_decode_fc2_slot<GeGLU>(v, wt);
           }
         }
       }
@@ -1719,7 +1840,7 @@ __global__ void qmoe_decode_reduce_kernel(
   X(32, 16) X(64, 4) X(64, 8) X(64, 16) X(128, 4)            X(128, 8) X(128, 16) \
       X(256, 4) X(256, 8) X(256, 16)
 
-template <int BS, int TN>
+template <int BS, int TN, bool GeGLU = false>
 static hipError_t launch_qmoe_fc1(
     hipStream_t s, int k, int fusion_inter, const void* input,
     const void* expert_indices, const void* fc1_weights, const void* fc1_scales,
@@ -1728,7 +1849,8 @@ static hipError_t launch_qmoe_fc1(
     float swiglu_beta, float swiglu_limit) {
   dim3 grid(static_cast<unsigned>((fusion_inter + TN - 1) / TN),
             static_cast<unsigned>(k));
-  hipLaunchKernelGGL(HIP_KERNEL_NAME(qmoe_decode_fc1_kernel<BS, TN>), grid,
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(HIP_KERNEL_NAME(qmoe_decode_fc1_kernel<BS, TN, GeGLU>), grid,
                      dim3(BS), 0, s, static_cast<const __half*>(input),
                      static_cast<const int32_t*>(expert_indices),
                      static_cast<const uint8_t*>(fc1_weights),
@@ -1741,7 +1863,7 @@ static hipError_t launch_qmoe_fc1(
   return hipGetLastError();
 }
 
-template <int BS, int TN>
+template <int BS, int TN, bool GeGLU = false>
 static hipError_t launch_qmoe_fc2(
     hipStream_t s, int k, const void* act_out, const void* expert_indices,
     const void* expert_weights, const void* fc2_weights, const void* fc2_scales,
@@ -1749,7 +1871,8 @@ static hipError_t launch_qmoe_fc2(
     int inter_size, int hidden_size, int n_blk_mid, int block_size, int bits) {
   dim3 grid(static_cast<unsigned>((hidden_size + TN - 1) / TN),
             static_cast<unsigned>(k));
-  hipLaunchKernelGGL(HIP_KERNEL_NAME(qmoe_decode_fc2_kernel<BS, TN>), grid,
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(HIP_KERNEL_NAME(qmoe_decode_fc2_kernel<BS, TN, GeGLU>), grid,
                      dim3(BS), 0, s, static_cast<const float*>(act_out),
                      static_cast<const int32_t*>(expert_indices),
                      static_cast<const __half*>(expert_weights),
@@ -1801,6 +1924,62 @@ static hipError_t dispatch_qmoe_fc2(
                                 fc2_weights, fc2_scales, fc2_zero_points,
                                 fc2_bias, slot_buf, inter_size, hidden_size,
                                 n_blk_mid, block_size, bits);
+}
+
+// GeGLU slots hold FP16-rounded FC2 results in float storage. Sort the
+// slots by expert ID, then round after every weighted contribution, exactly
+// as qmoe_reduce_sorted_pairs_kernel does. Never pre-multiply the weight.
+__global__ void qmoe_decode_geglu_reduce_kernel(
+    const float* slots, const int32_t* ids, const __half* weights,
+    __half* output, int hidden, int k) {
+  __shared__ int order[HIP_QMOE_MAX_TOP_K];
+  if (threadIdx.x < k) {
+    const int slot = threadIdx.x;
+    int rank = 0;
+    for (int j = 0; j < k; ++j)
+      rank += ids[j] < ids[slot] || (ids[j] == ids[slot] && j < slot);
+    order[rank] = slot;
+  }
+  __syncthreads();
+  const int n = blockIdx.x * blockDim.x + threadIdx.x;
+  if (n >= hidden) return;
+  __half acc = __float2half(0.0f);
+  for (int j = 0; j < k; ++j) {
+    const int slot = order[j];
+    acc = __float2half(static_cast<float>(acc) +
+                      static_cast<float>(weights[slot]) * slots[slot * hidden + n]);
+  }
+  output[n] = acc;
+}
+
+extern "C" int hip_qmoe_decode_geglu(
+    void* stream, const void* input, const void* expert_indices,
+    const void* expert_weights, const void* fc1_weights, const void* fc1_scales,
+    const void* fc2_weights, const void* fc2_scales, void* slot_buf,
+    void* act_out, void* output, int64_t hidden_size, int64_t inter_size,
+    int64_t k, float /*alpha*/, float /*beta*/, float /*limit*/) {
+  if (!hip_qmoe_decode_geglu_supports_shape(hidden_size, inter_size, k))
+    return -1;
+  // Offline-tuned on gfx1151 at H2816/I704, with changing expert sets.
+  // Static launches are capture-friendly and do not synchronize the stream.
+  hipStream_t s = static_cast<hipStream_t>(stream);
+  hipError_t e = launch_qmoe_fc1<32, 4, true>(
+      s, k, 2 * inter_size, input, expert_indices, fc1_weights,
+      fc1_scales, nullptr, nullptr, act_out, hidden_size, hidden_size / 32,
+      32, 4, 1.0f, 0.0f, 0.0f);
+  if (e != hipSuccess) return static_cast<int>(e);
+  e = launch_qmoe_fc2<32, 4, true>(
+      s, k, act_out, expert_indices, expert_weights, fc2_weights,
+      fc2_scales, nullptr, nullptr, slot_buf, inter_size, hidden_size,
+      inter_size / 32, 32, 4);
+  if (e != hipSuccess) return static_cast<int>(e);
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(qmoe_decode_geglu_reduce_kernel,
+      dim3((hidden_size + kBlock - 1) / kBlock), dim3(kBlock), 0, s,
+      static_cast<const float*>(slot_buf), static_cast<const int32_t*>(expert_indices),
+      static_cast<const __half*>(expert_weights), static_cast<__half*>(output),
+      static_cast<int>(hidden_size), static_cast<int>(k));
+  return static_cast<int>(hipGetLastError());
 }
 
 // Online per-shape autotune for the decode fc1/fc2 GEMV kernels. The optimal
@@ -2589,6 +2768,411 @@ __global__ void __launch_bounds__(BS) qmoe_decode_fc2_reduce_dp4a_kernel(
   }
 }
 
+// ---------------------------------------------------------------------------
+// Expert-major dp4a FC1 / FC2 for a multi-token burst (speculative verify).
+//
+// The slot-major kernels above give every (token, expert) slot its own blocks,
+// so an expert that several tokens route to is streamed once per token: the
+// repeats come from the Infinity Cache, not DRAM, but they still cost about
+// 3 us per slot and layer at 256 experts top-8, hidden 2048, FFN 512 (40
+// slots, 23 distinct experts at 5 tokens). Here a block owns one
+// distinct expert and walks its weights once, every weight word feeding the
+// dot products of all tokens routed to it (at most one per token, so <= T
+// rows), as the GEMV-M dp4a kernels do for dense rows.
+//
+// uniq layout (int32): [0] distinct experts n, [1, 1 + S) their ids,
+// [1 + S, 1 + 2S) their slot counts, [1 + 2S, 1 + 10S) up to 8 slots each.
+// ---------------------------------------------------------------------------
+static constexpr int kQmoeMaxBurstRows = 8;
+
+static int qmoeEnvInt(const char* name, int fallback) {
+  const char* v = std::getenv(name);
+  return (v && *v) ? atoi(v) : fallback;
+}
+
+__global__ void __launch_bounds__(64) qmoe_dedup_slots_kernel(
+    const int32_t* __restrict__ expert_indices, int S, int32_t* __restrict__ uniq) {
+  __shared__ int e_s[64];
+  __shared__ int first_s[64];
+  __shared__ int uid_s[64];
+  const int t = threadIdx.x;
+  if (t < S) e_s[t] = expert_indices[t];
+  __syncthreads();
+  int rank = 0, j0 = t;
+  if (t < S) {
+    const int e = e_s[t];
+    for (int j = t - 1; j >= 0; j--)
+      if (e_s[j] == e) { rank++; j0 = j; }
+    first_s[t] = (rank == 0);
+  }
+  __syncthreads();
+  if (t == 0) {
+    int n = 0;
+    for (int j = 0; j < S; j++) uid_s[j] = first_s[j] ? n++ : -1;
+    uniq[0] = n;
+  }
+  __syncthreads();
+  // The routing gives a token distinct experts, so an expert has at most T <= 8
+  // slots. The cap keeps a repeated id (malformed routing) from overwriting the
+  // next expert's list; the slots past it are then not computed.
+  if (t < S) {
+    const int id = uid_s[j0];
+    if (rank == 0) {
+      int c = 0;
+      for (int j = 0; j < S; j++) c += (e_s[j] == e_s[t]);
+      uniq[1 + id] = e_s[t];
+      uniq[1 + S + id] = c < kQmoeMaxBurstRows ? c : kQmoeMaxBurstRows;
+    }
+    if (rank < kQmoeMaxBurstRows)
+      uniq[1 + 2 * S + id * kQmoeMaxBurstRows + rank] = t;
+  }
+}
+
+template <int BLOCK_SIZE, int TILE_N, int TILE_M>
+__global__ void __launch_bounds__(BLOCK_SIZE) qmoe_fc1_dp4a_experts_kernel(
+    const int8_t*  __restrict__ a_qb,      // [T, hidden] deinterleaved int8
+    const float*   __restrict__ a_scale,   // [T, n_blk_in]
+    const int32_t* __restrict__ uniq, int S,
+    const uint8_t* __restrict__ fc1_w, const __half* __restrict__ fc1_s,
+    const uint8_t* __restrict__ fc1_zp_packed, const __half* __restrict__ fc1_b,
+    float* __restrict__ act_out,           // [S, inter]
+    int hidden, int fusion_inter, int n_blk_in, int block_size,
+    float swiglu_alpha, float swiglu_beta, float swiglu_limit, int k_per_tok) {
+  const int u = blockIdx.y;
+  if (u >= uniq[0]) return;
+  const int E   = uniq[1 + u];
+  const int cnt = uniq[1 + S + u];
+  const int32_t* us = uniq + 1 + 2 * S + u * kQmoeMaxBurstRows;
+  const int n_base = blockIdx.x * TILE_N;
+  const int tid = threadIdx.x;
+
+  const size_t   W_row_bytes = static_cast<size_t>(hidden) / 2;
+  const uint8_t* W = fc1_w + static_cast<size_t>(E) * fusion_inter * W_row_bytes;
+  const __half*  Sc = fc1_s + static_cast<size_t>(E) * fusion_inter * n_blk_in;
+  const int      packed_zp_stride = (n_blk_in + 1) / 2;
+  const uint8_t* Z = fc1_zp_packed
+                       ? fc1_zp_packed + static_cast<size_t>(E) * fusion_inter * packed_zp_stride
+                       : nullptr;
+  const __half*  Bv = fc1_b ? fc1_b + static_cast<size_t>(E) * fusion_inter : nullptr;
+  const int bs_shift = __builtin_ctz(static_cast<unsigned>(block_size));
+
+  const uint8_t* W_rows[TILE_N];
+  const __half*  S_rows[TILE_N];
+  const uint8_t* Z_rows[TILE_N];
+#pragma unroll
+  for (int t = 0; t < TILE_N; t++) {
+    const int n  = n_base + t;
+    const int sn = (n < fusion_inter) ? n : 0;
+    W_rows[t] = W + static_cast<size_t>(sn) * W_row_bytes;
+    S_rows[t] = Sc + static_cast<size_t>(sn) * n_blk_in;
+    Z_rows[t] = Z ? Z + static_cast<size_t>(sn) * packed_zp_stride : nullptr;
+  }
+
+  constexpr int WARP_SIZE = HIPDNN_WAVE_SIZE;
+  constexpr int NUM_WARPS = BLOCK_SIZE > WARP_SIZE ? BLOCK_SIZE / WARP_SIZE : 1;
+  constexpr int RED_SPAN = BLOCK_SIZE < WARP_SIZE ? BLOCK_SIZE : WARP_SIZE;
+  static_assert((TILE_N & 1) == 0, "TILE_N must be even for SwiGLU pairing");
+  __shared__ float warp_sums[TILE_M * TILE_N * NUM_WARPS];
+  const int warp_id = tid / WARP_SIZE;
+  const int lane    = tid % WARP_SIZE;
+  const int inter   = fusion_inter / 2;
+  const int sw_base = n_base / 2;
+
+  // An expert holds at most T slots; more than TILE_M of them take a second
+  // pass over its weights, from the cache.
+  for (int r0 = 0; r0 < cnt; r0 += TILE_M) {
+  int slot[TILE_M];
+  const int8_t* aq_row[TILE_M];
+  const float*  as_row[TILE_M];
+#pragma unroll
+  for (int tm = 0; tm < TILE_M; tm++) {
+    slot[tm] = us[r0 + tm < cnt ? r0 + tm : r0];
+    const int tok = slot[tm] / k_per_tok;
+    aq_row[tm] = a_qb + static_cast<size_t>(tok) * hidden;
+    as_row[tm] = a_scale + static_cast<size_t>(tok) * n_blk_in;
+  }
+
+  float partial[TILE_M][TILE_N];
+#pragma unroll
+  for (int tm = 0; tm < TILE_M; tm++)
+#pragma unroll
+    for (int t = 0; t < TILE_N; t++) partial[tm][t] = 0.0f;
+
+  const int num_u128 = hidden / 32;
+  for (int idx = tid; idx < num_u128; idx += BLOCK_SIZE) {
+    const int grp = (idx * 32) >> bs_shift;
+    int   a_lo[TILE_M][4], a_hi[TILE_M][4];
+    int   a_sum[TILE_M];
+    float a_sc[TILE_M];
+#pragma unroll
+    for (int tm = 0; tm < TILE_M; tm++) {
+      const int8_t* aq = aq_row[tm] + static_cast<size_t>(idx) * 32;
+      a_sc[tm] = as_row[tm][grp];
+      int s = 0;
+#pragma unroll
+      for (int j = 0; j < 4; j++) {
+        a_lo[tm][j] = *reinterpret_cast<const int*>(aq + j * 8);
+        a_hi[tm][j] = *reinterpret_cast<const int*>(aq + j * 8 + 4);
+        s = hipdnn_sudot4(a_lo[tm][j], 0x01010101, s);
+        s = hipdnn_sudot4(a_hi[tm][j], 0x01010101, s);
+      }
+      a_sum[tm] = s;
+    }
+#pragma unroll
+    for (int t = 0; t < TILE_N; t++) {
+      const uint4 b = *reinterpret_cast<const uint4*>(&W_rows[t][idx * 16]);
+      const unsigned comp[4] = {b.x, b.y, b.z, b.w};
+      int dot[TILE_M];
+#pragma unroll
+      for (int tm = 0; tm < TILE_M; tm++) dot[tm] = 0;
+#pragma unroll
+      for (int j = 0; j < 4; j++) {
+        const int lo_w = static_cast<int>(comp[j] & 0x0F0F0F0Fu);
+        const int hi_w = static_cast<int>((comp[j] >> 4) & 0x0F0F0F0Fu);
+#pragma unroll
+        for (int tm = 0; tm < TILE_M; tm++) {
+          dot[tm] = hipdnn_sudot4(a_lo[tm][j], lo_w, dot[tm]);
+          dot[tm] = hipdnn_sudot4(a_hi[tm][j], hi_w, dot[tm]);
+        }
+      }
+      const float sv = static_cast<float>(S_rows[t][grp]);
+      int zv = 8;
+      if (Z_rows[t]) {
+        const uint8_t zb = Z_rows[t][grp >> 1];
+        zv = static_cast<int>((grp & 1) ? (zb >> 4) : (zb & 0x0F));
+      }
+#pragma unroll
+      for (int tm = 0; tm < TILE_M; tm++)
+        partial[tm][t] += a_sc[tm] * sv * static_cast<float>(dot[tm] - a_sum[tm] * zv);
+    }
+  }
+
+#pragma unroll
+  for (int tm = 0; tm < TILE_M; tm++)
+#pragma unroll
+    for (int t = 0; t < TILE_N; t++)
+      for (int off = RED_SPAN >> 1; off > 0; off >>= 1)
+        partial[tm][t] += __shfl_down(partial[tm][t], off);
+  if constexpr (NUM_WARPS > 1) {
+    if (lane == 0) {
+#pragma unroll
+      for (int tm = 0; tm < TILE_M; tm++)
+#pragma unroll
+        for (int t = 0; t < TILE_N; t++)
+          warp_sums[(tm * TILE_N + t) * NUM_WARPS + warp_id] = partial[tm][t];
+    }
+    __syncthreads();
+    if (tid == 0) {
+#pragma unroll
+      for (int tm = 0; tm < TILE_M; tm++)
+#pragma unroll
+        for (int t = 0; t < TILE_N; t++) {
+          float v = 0.0f;
+#pragma unroll
+          for (int w = 0; w < NUM_WARPS; w++) v += warp_sums[(tm * TILE_N + t) * NUM_WARPS + w];
+          partial[tm][t] = v;
+        }
+    }
+  }
+
+  if (tid == 0) {
+#pragma unroll
+    for (int tm = 0; tm < TILE_M; tm++) {
+      if (r0 + tm >= cnt) break;
+#pragma unroll
+      for (int p = 0; p < TILE_N / 2; p++) {
+        const int n_g = n_base + 2 * p;
+        if (n_g + 1 >= fusion_inter) continue;
+        float g = partial[tm][2 * p];
+        float l = partial[tm][2 * p + 1];
+        if (Bv) { g += static_cast<float>(Bv[n_g]); l += static_cast<float>(Bv[n_g + 1]); }
+        const float G = fminf(g, swiglu_limit);
+        const float L = fmaxf(fminf(l, swiglu_limit), -swiglu_limit);
+        const float sig = 1.0f / (1.0f + expf(-swiglu_alpha * G));
+        act_out[static_cast<size_t>(slot[tm]) * inter + sw_base + p] = G * sig * (L + swiglu_beta);
+      }
+    }
+  }
+  if constexpr (NUM_WARPS > 1) __syncthreads();
+  }
+}
+
+// FC2 of one distinct expert: LPR-lane segments each own TILE_N output rows and
+// walk K = inter in LPR strides; every weight word feeds the expert's slots.
+// Writes the routing-weighted rows to slot_buf (summed per token afterwards).
+template <int BLOCK_SIZE, int TILE_N, int TILE_M, int LPR>
+__global__ void __launch_bounds__(BLOCK_SIZE) qmoe_fc2_dp4a_experts_kernel(
+    const int8_t*  __restrict__ a_qb,      // [S, inter] deinterleaved int8
+    const float*   __restrict__ a_scale,   // [S, n_blk_mid]
+    const int32_t* __restrict__ uniq, int S,
+    const __half*  __restrict__ expert_weights,  // [S]
+    const uint8_t* __restrict__ fc2_w, const __half* __restrict__ fc2_s,
+    const uint8_t* __restrict__ fc2_zp_packed, const __half* __restrict__ fc2_b,
+    float* __restrict__ slot_buf,          // [S, hidden]
+    int inter, int hidden, int n_blk_mid, int block_size) {
+  static_assert(BLOCK_SIZE % LPR == 0 && LPR <= 32, "whole segments within a wave");
+  constexpr int NSEG = BLOCK_SIZE / LPR;
+  const int u = blockIdx.y;
+  if (u >= uniq[0]) return;
+  const int E   = uniq[1 + u];
+  const int cnt = uniq[1 + S + u];
+  const int32_t* us = uniq + 1 + 2 * S + u * kQmoeMaxBurstRows;
+  const int tid  = threadIdx.x;
+  const int seg  = tid / LPR;
+  const int sl   = tid % LPR;
+  const int row0 = (blockIdx.x * NSEG + seg) * TILE_N;
+  const int bs_shift = __builtin_ctz(static_cast<unsigned>(block_size));
+
+  const size_t row_bytes = static_cast<size_t>(inter) / 2;
+  const uint8_t* W = fc2_w + static_cast<size_t>(E) * hidden * row_bytes;
+  const __half*  Sc = fc2_s + static_cast<size_t>(E) * hidden * n_blk_mid;
+  const int zp_stride = (n_blk_mid + 1) / 2;
+  const uint8_t* Z = fc2_zp_packed
+                       ? fc2_zp_packed + static_cast<size_t>(E) * hidden * zp_stride
+                       : nullptr;
+  const uint8_t* Wr[TILE_N];
+  const __half*  Sr[TILE_N];
+  const uint8_t* Zr[TILE_N];
+#pragma unroll
+  for (int t = 0; t < TILE_N; t++) {
+    const int n  = row0 + t;
+    const int sn = (n < hidden) ? n : 0;
+    Wr[t] = W + static_cast<size_t>(sn) * row_bytes;
+    Sr[t] = Sc + static_cast<size_t>(sn) * n_blk_mid;
+    Zr[t] = Z ? Z + static_cast<size_t>(sn) * zp_stride : nullptr;
+  }
+
+  for (int r0 = 0; r0 < cnt; r0 += TILE_M) {
+  int slot[TILE_M];
+#pragma unroll
+  for (int tm = 0; tm < TILE_M; tm++) slot[tm] = us[r0 + tm < cnt ? r0 + tm : r0];
+
+  float part[TILE_M][TILE_N];
+#pragma unroll
+  for (int tm = 0; tm < TILE_M; tm++)
+#pragma unroll
+    for (int t = 0; t < TILE_N; t++) part[tm][t] = 0.0f;
+
+  const int num_u = inter / 32;
+  for (int c = sl; c < num_u; c += LPR) {
+    const int grp = (c * 32) >> bs_shift;
+    int   a_lo[TILE_M][4], a_hi[TILE_M][4];
+    int   a_sum[TILE_M];
+    float a_sc[TILE_M];
+#pragma unroll
+    for (int tm = 0; tm < TILE_M; tm++) {
+      const int8_t* ap = a_qb + static_cast<size_t>(slot[tm]) * inter + static_cast<size_t>(c) * 32;
+      a_sc[tm] = a_scale[static_cast<size_t>(slot[tm]) * n_blk_mid + grp];
+      int s = 0;
+#pragma unroll
+      for (int j = 0; j < 4; j++) {
+        a_lo[tm][j] = *reinterpret_cast<const int*>(ap + j * 8);
+        a_hi[tm][j] = *reinterpret_cast<const int*>(ap + j * 8 + 4);
+        s = hipdnn_sudot4(a_lo[tm][j], 0x01010101, s);
+        s = hipdnn_sudot4(a_hi[tm][j], 0x01010101, s);
+      }
+      a_sum[tm] = s;
+    }
+#pragma unroll
+    for (int t = 0; t < TILE_N; t++) {
+      const uint4 b = *reinterpret_cast<const uint4*>(Wr[t] + static_cast<size_t>(c) * 16);
+      const unsigned comp[4] = {b.x, b.y, b.z, b.w};
+      int dot[TILE_M];
+#pragma unroll
+      for (int tm = 0; tm < TILE_M; tm++) dot[tm] = 0;
+#pragma unroll
+      for (int j = 0; j < 4; j++) {
+        const int lo_w = static_cast<int>(comp[j] & 0x0F0F0F0Fu);
+        const int hi_w = static_cast<int>((comp[j] >> 4) & 0x0F0F0F0Fu);
+#pragma unroll
+        for (int tm = 0; tm < TILE_M; tm++) {
+          dot[tm] = hipdnn_sudot4(a_lo[tm][j], lo_w, dot[tm]);
+          dot[tm] = hipdnn_sudot4(a_hi[tm][j], hi_w, dot[tm]);
+        }
+      }
+      const float sv = static_cast<float>(Sr[t][grp]);
+      int zv = 8;
+      if (Zr[t]) {
+        const uint8_t zb = Zr[t][grp >> 1];
+        zv = static_cast<int>((grp & 1) ? (zb >> 4) : (zb & 0x0F));
+      }
+#pragma unroll
+      for (int tm = 0; tm < TILE_M; tm++)
+        part[tm][t] += a_sc[tm] * sv * static_cast<float>(dot[tm] - a_sum[tm] * zv);
+    }
+  }
+#pragma unroll
+  for (int tm = 0; tm < TILE_M; tm++)
+#pragma unroll
+    for (int t = 0; t < TILE_N; t++)
+      for (int off = LPR >> 1; off > 0; off >>= 1)
+        part[tm][t] += __shfl_down(part[tm][t], off, LPR);
+  if (sl == 0) {
+#pragma unroll
+    for (int tm = 0; tm < TILE_M; tm++) {
+      if (r0 + tm >= cnt) break;
+      const float wt = static_cast<float>(expert_weights[slot[tm]]);
+#pragma unroll
+      for (int t = 0; t < TILE_N; t++) {
+        const int n = row0 + t;
+        if (n >= hidden) continue;
+        float v = part[tm][t];
+        if (fc2_b) v += static_cast<float>(fc2_b[static_cast<size_t>(E) * hidden + n]);
+        slot_buf[static_cast<size_t>(slot[tm]) * hidden + n] = wt * v;
+      }
+    }
+  }
+  }
+}
+
+// Output rows per block (FC1) and per 16-lane segment (FC2): 4 / 4. Per layer
+// at 5 tokens (us, real routing, cold weights): 4 / 2 254, 8 / 2 285, 4 / 4
+// 241, 8 / 4 279. Token tiles of 6 and 8 rows hold too many registers (5
+// tokens: 351 us per layer against 278 for the slot-major kernels); an expert
+// with more than 4 slots takes a second pass instead.
+static constexpr int kQmoeExpertsTileN = 4;
+
+template <int TM>
+static void launch_qmoe_fc1_experts_dp4a(
+    hipStream_t s, int S, const void* a_qb, const void* a_scale,
+    const int32_t* uniq, const void* fc1_weights, const void* fc1_scales,
+    const void* fc1_zero_points, const void* fc1_bias, float* act_out,
+    int hidden, int fusion_inter, int n_blk_in, int block_size,
+    float swiglu_alpha, float swiglu_beta, float swiglu_limit, int k) {
+  constexpr int BS = 64, TN = kQmoeExpertsTileN;
+  hipLaunchKernelGGL(HIP_KERNEL_NAME(qmoe_fc1_dp4a_experts_kernel<BS, TN, TM>),
+                     dim3(static_cast<unsigned>((fusion_inter + TN - 1) / TN),
+                          static_cast<unsigned>(S)),
+                     dim3(BS), 0, s, static_cast<const int8_t*>(a_qb),
+                     static_cast<const float*>(a_scale), uniq, S,
+                     static_cast<const uint8_t*>(fc1_weights),
+                     static_cast<const __half*>(fc1_scales),
+                     static_cast<const uint8_t*>(fc1_zero_points),
+                     static_cast<const __half*>(fc1_bias), act_out, hidden,
+                     fusion_inter, n_blk_in, block_size, swiglu_alpha,
+                     swiglu_beta, swiglu_limit, k);
+}
+
+template <int TM>
+static void launch_qmoe_fc2_experts_dp4a(
+    hipStream_t s, int S, const void* a_qb, const void* a_scale,
+    const int32_t* uniq, const void* expert_weights, const void* fc2_weights,
+    const void* fc2_scales, const void* fc2_zero_points, const void* fc2_bias,
+    float* slot_buf, int inter, int hidden, int n_blk_mid, int block_size) {
+  constexpr int BS = 64, LPR = 16, NSEG = BS / LPR, TN = kQmoeExpertsTileN;
+  hipLaunchKernelGGL(HIP_KERNEL_NAME(qmoe_fc2_dp4a_experts_kernel<BS, TN, TM, LPR>),
+                     dim3(static_cast<unsigned>((hidden + NSEG * TN - 1) / (NSEG * TN)),
+                          static_cast<unsigned>(S)),
+                     dim3(BS), 0, s, static_cast<const int8_t*>(a_qb),
+                     static_cast<const float*>(a_scale), uniq, S,
+                     static_cast<const __half*>(expert_weights),
+                     static_cast<const uint8_t*>(fc2_weights),
+                     static_cast<const __half*>(fc2_scales),
+                     static_cast<const uint8_t*>(fc2_zero_points),
+                     static_cast<const __half*>(fc2_bias), slot_buf, inter,
+                     hidden, n_blk_mid, block_size);
+}
+
 template <int BS, int TN>
 static hipError_t launch_qmoe_fc1_dp4a(
     hipStream_t s, int k, int fusion_inter, const void* a_qb,
@@ -2704,7 +3288,10 @@ static hipError_t launch_qmoe_fc2_reduce_dp4a(
 static std::unordered_map<uint64_t, QmoeTuneState> g_qmoe_fc1_dp4a_state;
 static std::unordered_map<uint64_t, QmoeTuneState> g_qmoe_fc2_dp4a_state;
 
-extern "C" int hip_qmoe_decode_fused_dp4a(
+// expert_scratch: the uniq lists of qmoe_dedup_slots_kernel (1 + 10 * T * k
+// int32), or null for the slot-major kernels. expert_mode: 1 = expert-major
+// FC1, 2 = expert-major FC1 and FC2 (multi-token calls only).
+static int qmoe_decode_fused_dp4a_impl(
     void* stream,
     const void* input,
     const void* expert_indices,
@@ -2721,7 +3308,8 @@ extern "C" int hip_qmoe_decode_fused_dp4a(
     int64_t hidden_size, int64_t inter_size,
     int64_t k, int64_t block_size,
     float swiglu_alpha, float swiglu_beta, float swiglu_limit,
-    int64_t element_size_bytes, int64_t num_tokens) {
+    int64_t element_size_bytes, int64_t num_tokens,
+    void* expert_scratch, int expert_mode) {
   if (num_tokens < 1) {
     fprintf(stderr, "[custom_kernels] hip_qmoe_decode_fused_dp4a: num_tokens "
                     "must be >= 1 (got %lld)\n", (long long)num_tokens);
@@ -2757,6 +3345,7 @@ extern "C" int hip_qmoe_decode_fused_dp4a(
   // tune separately from single-token decode.
   const uint64_t burst_key = static_cast<uint64_t>(T - 1) << 58;
 
+  (void)hipGetLastError();
   // Quantize each token's [hidden] input once (grid = n_blk_in groups x T rows).
   {
     dim3 grid(static_cast<unsigned>(n_blk_in), static_cast<unsigned>(T));
@@ -2778,7 +3367,8 @@ extern "C" int hip_qmoe_decode_fused_dp4a(
   // FC2 + reduce kernel (128, 2, 32), the fastest or tied for fastest
   // in-model on the shapes measured. They skip the online tuner, which times
   // one call per sample and in-model locked FC1/FC2 configs that were slower
-  // in steady state. Multi-token calls keep the online tuner.
+  // in steady state. Multi-token calls tune FC1 online unless the
+  // expert-major kernels below take it.
   //
   // For even k that is not a multiple of 4, 4 segments leave some idle for
   // the last slot (k=10: 3/3/2/2 of 12) where 2 segments of a 64-thread block
@@ -2786,6 +3376,32 @@ extern "C" int hip_qmoe_decode_fused_dp4a(
   // slots vs 3). Fewer idle lanes win while each slot's K walk is short; from
   // inter 1024 up the shorter chain of the 128-thread block wins at k=6 and 10.
   const bool single = (T == 1);
+  // Multi-token calls run FC2 fused with the reduce as well (fixed config, no
+  // tuner); HIPDNN_EP_QMOE_BURST_FC2_FUSED=0 restores the tuned FC2 + slot
+  // buffer + reduce, the A/B control.
+  static const bool burst_fc2_fused =
+      qmoeEnvInt("HIPDNN_EP_QMOE_BURST_FC2_FUSED", 1) != 0;
+
+  const bool experts = !single && expert_scratch != nullptr && expert_mode > 0 &&
+                       T <= kQmoeMaxBurstRows && slots <= 64;
+  int32_t* uniq = static_cast<int32_t*>(expert_scratch);
+  if (experts) {
+    hipLaunchKernelGGL(qmoe_dedup_slots_kernel, dim3(1), dim3(64), 0, s,
+                       static_cast<const int32_t*>(expert_indices), slots, uniq);
+    auto fc1 = T <= 2 ? &launch_qmoe_fc1_experts_dp4a<2>
+                      : &launch_qmoe_fc1_experts_dp4a<4>;
+    fc1(s, slots, a_qb_in, a_scale_in, uniq, fc1_weights, fc1_scales,
+        fc1_zero_points, fc1_bias, static_cast<float*>(act_out),
+        static_cast<int>(hidden_size), fusion_inter, n_blk_in,
+        static_cast<int>(block_size), swiglu_alpha, swiglu_beta, swiglu_limit,
+        static_cast<int>(k));
+    hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+      fprintf(stderr, "[custom_kernels] qmoe_fc1_dp4a_experts failed: %s\n",
+              hipGetErrorString(e));
+      return static_cast<int>(e);
+    }
+  }
 
   // FC1 + SwiGLU (dp4a). N=fusion_inter, K=hidden.
   int s1 = -1;
@@ -2794,9 +3410,10 @@ extern "C" int hip_qmoe_decode_fused_dp4a(
                    4,
                    static_cast<int>(block_size), fc1_zero_points != nullptr) ^
       burst_key;
-  const QmoeCfg c1 = single ? QmoeCfg{128, 4}
-                            : qmoe_tune_pick(g_qmoe_fc1_dp4a_state, key1, &s1);
-  {
+  const QmoeCfg c1 = (single || experts)
+                         ? QmoeCfg{128, 4}
+                         : qmoe_tune_pick(g_qmoe_fc1_dp4a_state, key1, &s1);
+  if (!experts) {
     hipEvent_t me0 = nullptr, me1 = nullptr;
     if (s1 >= 0) { hipEventCreate(&me0); hipEventCreate(&me1); hipEventRecord(me0, s); }
     hipError_t e = dispatch_qmoe_fc1_dp4a(
@@ -2837,7 +3454,29 @@ extern "C" int hip_qmoe_decode_fused_dp4a(
     }
   }
 
-  if (single) {
+  if (experts && expert_mode >= 2) {
+    auto fc2 = T <= 2 ? &launch_qmoe_fc2_experts_dp4a<2>
+                      : &launch_qmoe_fc2_experts_dp4a<4>;
+    fc2(s, slots, a_qb_mid, a_scale_mid, uniq, expert_weights, fc2_weights,
+        fc2_scales, fc2_zero_points, fc2_bias, static_cast<float*>(slot_buf),
+        static_cast<int>(inter_size), static_cast<int>(hidden_size), n_blk_mid,
+        static_cast<int>(block_size));
+    int grid = static_cast<int>((hidden_size + kBlock - 1) / kBlock);
+    hipLaunchKernelGGL(qmoe_decode_reduce_kernel,
+                       dim3(grid, static_cast<unsigned>(T)), dim3(kBlock), 0, s,
+                       static_cast<const float*>(slot_buf),
+                       static_cast<__half*>(output),
+                       static_cast<int>(hidden_size), static_cast<int>(k));
+    hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+      fprintf(stderr, "[custom_kernels] qmoe_fc2_dp4a_experts failed: %s\n",
+              hipGetErrorString(e));
+      return static_cast<int>(e);
+    }
+    return 0;
+  }
+
+  if (single || burst_fc2_fused) {
     auto fc2 = k % 4 != 0 && k % 2 == 0 && inter_size <= 768
                    ? &launch_qmoe_fc2_reduce_dp4a<64, 2, 32>
                    : &launch_qmoe_fc2_reduce_dp4a<128, 2, 32>;
@@ -2902,6 +3541,43 @@ extern "C" int hip_qmoe_decode_fused_dp4a(
   }
 
   return 0;
+}
+
+extern "C" int hip_qmoe_decode_fused_dp4a(
+    void* stream, const void* input, const void* expert_indices,
+    const void* expert_weights, const void* fc1_weights, const void* fc1_scales,
+    const void* fc1_zero_points, const void* fc1_bias, const void* fc2_weights,
+    const void* fc2_scales, const void* fc2_zero_points, const void* fc2_bias,
+    void* slot_buf, void* act_out, void* output, void* a_qb_in,
+    void* a_scale_in, void* a_qb_mid, void* a_scale_mid, int64_t hidden_size,
+    int64_t inter_size, int64_t k, int64_t block_size, float swiglu_alpha,
+    float swiglu_beta, float swiglu_limit, int64_t element_size_bytes,
+    int64_t num_tokens) {
+  return qmoe_decode_fused_dp4a_impl(
+      stream, input, expert_indices, expert_weights, fc1_weights, fc1_scales,
+      fc1_zero_points, fc1_bias, fc2_weights, fc2_scales, fc2_zero_points,
+      fc2_bias, slot_buf, act_out, output, a_qb_in, a_scale_in, a_qb_mid,
+      a_scale_mid, hidden_size, inter_size, k, block_size, swiglu_alpha,
+      swiglu_beta, swiglu_limit, element_size_bytes, num_tokens, nullptr, 0);
+}
+
+extern "C" int hip_qmoe_decode_fused_dp4a_experts(
+    void* stream, const void* input, const void* expert_indices,
+    const void* expert_weights, const void* fc1_weights, const void* fc1_scales,
+    const void* fc1_zero_points, const void* fc1_bias, const void* fc2_weights,
+    const void* fc2_scales, const void* fc2_zero_points, const void* fc2_bias,
+    void* slot_buf, void* act_out, void* output, void* a_qb_in,
+    void* a_scale_in, void* a_qb_mid, void* a_scale_mid, int64_t hidden_size,
+    int64_t inter_size, int64_t k, int64_t block_size, float swiglu_alpha,
+    float swiglu_beta, float swiglu_limit, int64_t element_size_bytes,
+    int64_t num_tokens, void* expert_scratch, int expert_mode) {
+  return qmoe_decode_fused_dp4a_impl(
+      stream, input, expert_indices, expert_weights, fc1_weights, fc1_scales,
+      fc1_zero_points, fc1_bias, fc2_weights, fc2_scales, fc2_zero_points,
+      fc2_bias, slot_buf, act_out, output, a_qb_in, a_scale_in, a_qb_mid,
+      a_scale_mid, hidden_size, inter_size, k, block_size, swiglu_alpha,
+      swiglu_beta, swiglu_limit, element_size_bytes, num_tokens,
+      expert_scratch, expert_mode);
 }
 
 // ===========================================================================

@@ -16,9 +16,10 @@ name: Windows RMT Test
 # output; the report job compares, publishes and gates on a hosted runner, so
 # the gh CLI calls do not depend on the GPU machine.
 #
-# windows_rmt_performance_gate is the single check to require. build_rmt does
-# not run in the merge queue, so the gate records success there, and on a
-# documentation-only diff, without running the models.
+# windows_rmt_performance_gate is the single check to require. RMT
+# performance is gated on the pull request, not re-measured in the merge
+# queue, so the gate records success there, and on a documentation-only diff,
+# without running the models.
 on:
   workflow_call:
     inputs:
@@ -345,7 +346,7 @@ jobs:
             exit 0
           fi
           if [ "$EVENT" = "merge_group" ]; then
-            echo "build_rmt does not run in the merge queue: RMT performance is gated on the pull request."
+            echo "Merge queue: RMT performance is gated on the pull request, not re-measured here."
             exit 0
           fi
           if [ "$PERF" = "success" ] && [ "$REPORT" = "success" ]; then

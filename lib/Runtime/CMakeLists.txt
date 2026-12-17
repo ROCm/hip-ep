@@ -170,6 +170,9 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
     if(HIP_EP_RING_ENABLED)
         list(APPEND COMPILE_FLAGS "-DHIP_EP_RING_ENABLED=${HIP_EP_RING_ENABLED}")
     endif()
+    if(HIP_EP_KV_PARETO_ENABLED)
+        list(APPEND COMPILE_FLAGS "-DHIP_EP_KV_PARETO_ENABLED=${HIP_EP_KV_PARETO_ENABLED}")
+    endif()
 
     # PIC is required when this bitcode is later linked into the per-model
     # shared library on Linux (ELF .so). Without -fPIC the IR omits dso_local
@@ -237,8 +240,10 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
         list(APPEND IMPL_DEPS
             ${CMAKE_CURRENT_SOURCE_DIR}/real/runtime_types.h
             ${CMAKE_CURRENT_SOURCE_DIR}/real/cache_utils.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/real/gqa_fused.h
             ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/gqa/gqa_autotune.h
             ${CMAKE_CURRENT_SOURCE_DIR}/real/zp_unpack_cache.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/real/qmoe_expert_cache.h
             ${CMAKE_CURRENT_SOURCE_DIR}/real/kquant_contract.h
             ${CMAKE_SOURCE_DIR}/include/hip/kquant_abi.h
             ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/include/hip_custom_kernels.h)
@@ -266,11 +271,19 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
                 $<$<NOT:$<CONFIG:Debug>>:-D_ITERATOR_DEBUG_LEVEL=0>
                 $<$<NOT:$<CONFIG:Debug>>:-O2>
                 ${COMPILE_FLAGS}
+                # The depfile lists every header the source includes, so an
+                # edit to any of them rebuilds this module. DEPENDS below
+                # stays for the generated header and first builds.
+                -MMD -MF ${CMAKE_CURRENT_BINARY_DIR}/${OUTPUT_BC}.d
+                -MT ${CMAKE_CURRENT_BINARY_DIR}/${OUTPUT_BC}
                 ${CMAKE_CURRENT_SOURCE_DIR}/${SOURCE_FILE}
                 -o ${CMAKE_CURRENT_BINARY_DIR}/${OUTPUT_BC}
+        DEPFILE ${CMAKE_CURRENT_BINARY_DIR}/${OUTPUT_BC}.d
         DEPENDS ${SOURCE_FILE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/hipdnn_ep_runtime.h
+                ${CMAKE_SOURCE_DIR}/include/hip/artifact_abi.h
                 ${CMAKE_SOURCE_DIR}/include/hip/datatype_abi.h
+                ${CMAKE_SOURCE_DIR}/include/hip/qmoe_abi.h
                 ${CMAKE_SOURCE_DIR}/include/hip/init_config_abi.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/runtime_state_internal.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/transient_arena.h
@@ -326,6 +339,7 @@ if(NOT BUILD_MOCK_RUNTIME)
     compile_to_bitcode(real/rotary_embedding.cpp runtime_rotary_embedding.bc)
     compile_to_bitcode(real/gqa.cpp runtime_gqa.bc)
     compile_to_bitcode(real/paged_attention.cpp runtime_paged_attention.bc)
+    compile_to_bitcode(real/mla.cpp runtime_mla.bc)
     compile_to_bitcode(real/cast.cpp runtime_cast.bc)
     compile_to_bitcode(real/range.cpp runtime_range.bc)
     compile_to_bitcode(real/gather.cpp runtime_gather.bc)
@@ -345,6 +359,7 @@ if(NOT BUILD_MOCK_RUNTIME)
     compile_to_bitcode(real/matmul_nbits.cpp runtime_matmul_nbits.bc)
     compile_to_bitcode(real/dequant_bnb4.cpp runtime_dequant_bnb4.bc)
     compile_to_bitcode(real/qmoe.cpp runtime_qmoe.bc)
+    compile_to_bitcode(real/qmoe_expert_cache.cpp runtime_qmoe_expert_cache.bc)
     compile_to_bitcode(real/qmoe_amd.cpp runtime_qmoe_amd.bc)
     compile_to_bitcode(real/gather_block_quantized.cpp runtime_gather_block_quantized.bc)
     compile_to_bitcode(real/qdq.cpp runtime_qdq.bc)
@@ -396,6 +411,7 @@ if(NOT BUILD_MOCK_RUNTIME)
     compile_to_bitcode(real/size.cpp runtime_size.bc)
     compile_to_bitcode(real/pool.cpp runtime_pool.bc)
     compile_to_bitcode(real/conv.cpp runtime_conv.bc)
+    compile_to_bitcode(real/winograd_conv.cpp runtime_winograd_conv.bc)
     compile_to_bitcode(real/conv_transpose.cpp runtime_conv_transpose.bc)
     compile_to_bitcode(real/resize.cpp runtime_resize.bc)
     compile_to_bitcode(real/grid_sample.cpp runtime_grid_sample.bc)
@@ -439,6 +455,7 @@ if(NOT BUILD_MOCK_RUNTIME)
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_rotary_embedding.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_gqa.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_paged_attention.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_mla.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_cast.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_range.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_gather.bc
@@ -458,6 +475,7 @@ if(NOT BUILD_MOCK_RUNTIME)
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_matmul_nbits.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_dequant_bnb4.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_qmoe.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_qmoe_expert_cache.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_qmoe_amd.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_causal_conv_with_state.bc
         ${CMAKE_CURRENT_BINARY_DIR}/test_hip_from_dll.bc
@@ -505,6 +523,7 @@ if(NOT BUILD_MOCK_RUNTIME)
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_size.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_pool.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_conv.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_winograd_conv.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_conv_transpose.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_resize.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_grid_sample.bc
@@ -525,9 +544,14 @@ if(NOT BUILD_MOCK_RUNTIME)
     if(HIPDNN_EP_BUILD_GGML)
         compile_to_bitcode(real/kquant.cpp runtime_kquant.bc)
         compile_to_bitcode(real/token_major_gqa.cpp runtime_token_major_gqa.bc)
+        compile_to_bitcode(real/gated_delta_net_ggml.cpp
+                           runtime_gated_delta_net_ggml.bc)
+        compile_to_bitcode(real/strided_gather.cpp runtime_strided_gather.bc)
         list(APPEND RUNTIME_BC_MODULES
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_kquant.bc
-            ${CMAKE_CURRENT_BINARY_DIR}/runtime_token_major_gqa.bc)
+            ${CMAKE_CURRENT_BINARY_DIR}/runtime_token_major_gqa.bc
+            ${CMAKE_CURRENT_BINARY_DIR}/runtime_gated_delta_net_ggml.bc
+            ${CMAKE_CURRENT_BINARY_DIR}/runtime_strided_gather.bc)
     endif()
     # Vendor-symbol stubs (see the compile_to_bitcode above) join runtime.bc only
     # when the vendor BLAS/DNN backends are disabled.

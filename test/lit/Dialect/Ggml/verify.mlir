@@ -278,3 +278,87 @@ func.func @pad_circular(%input: tensor<1x1x3x6xf32>) {
     : (tensor<1x1x3x6xf32>) -> tensor<1x1x4x6xf32>
   return
 }
+
+// -----
+
+// The mask is a key's for each token.
+
+func.func @indexer_mask(%q: tensor<1x3x2x4xf32>, %k: tensor<1x5x1x4xf32>,
+                        %w: tensor<1x1x3x2xf32>, %mask: tensor<1x1x3x6xf16>) {
+  // expected-error @below {{requires q [D, H, T], k [D, 1, N], weights [H, T] and mask [N, T]}}
+  %0 = ggml.lightning_indexer %q, %k, %w, %mask
+    : (tensor<1x3x2x4xf32>, tensor<1x5x1x4xf32>, tensor<1x1x3x2xf32>,
+       tensor<1x1x3x6xf16>) -> tensor<1x1x3x5xf32>
+  return
+}
+
+// -----
+
+// Ungated, a weight a stream and token.
+
+func.func @hc_pre_weights(%x: tensor<1x2x4x8xf32>, %w: tensor<1x1x2x3xf32>) {
+  // expected-error @below {{requires streams [E, C, T] and weights [C, T], or [E, C, T] gated}}
+  %0 = ggml.dsv4_hc_pre %x, %w {gated = false, scale = 1.0 : f32}
+    : (tensor<1x2x4x8xf32>, tensor<1x1x2x3xf32>) -> tensor<1x1x2x8xf32>
+  return
+}
+
+// -----
+
+func.func @top_k_mask_cells(%mask: tensor<1x1x1x8xf16>,
+                            %picks: tensor<1x1x2x3xi32>) {
+  // expected-error @below {{requires a row of the mask's cells}}
+  %0 = ggml.top_k_mask %mask, %picks
+    : (tensor<1x1x1x8xf16>, tensor<1x1x2x3xi32>) -> tensor<1x1x2x9xf16>
+  return
+}
+
+// -----
+
+func.func @hc_post_streams(%x: tensor<1x1x2x8xf32>, %res: tensor<1x2x4x8xf32>,
+                           %post: tensor<1x1x2x3xf32>) {
+  // expected-error @below {{requires x [E, T], residual [E, C, T], post [C, T] and the residual's shape as the result's}}
+  %0 = ggml.dsv4_hc_post %x, %res, %post
+    : (tensor<1x1x2x8xf32>, tensor<1x2x4x8xf32>, tensor<1x1x2x3xf32>)
+      -> tensor<1x2x4x8xf32>
+  return
+}
+
+// -----
+
+// A concatenation keeps every dimension but the one it joins along, and that
+// one is as long as the two operands together.
+
+func.func @concat_length(%lhs: tensor<1x1x2x3xf32>, %rhs: tensor<1x1x2x5xf32>) {
+  // expected-error @below {{requires the result to join the operands along dimension 0}}
+  %0 = ggml.concat %lhs, %rhs {dimension = 0 : i64}
+    : (tensor<1x1x2x3xf32>, tensor<1x1x2x5xf32>) -> tensor<1x1x2x7xf32>
+  return
+}
+
+// -----
+
+func.func @concat_other_dimension(%lhs: tensor<1x1x2x3xf32>, %rhs: tensor<1x1x4x3xf32>) {
+  // expected-error @below {{requires the result to join the operands along dimension 0}}
+  %0 = ggml.concat %lhs, %rhs {dimension = 0 : i64}
+    : (tensor<1x1x2x3xf32>, tensor<1x1x4x3xf32>) -> tensor<1x1x2x6xf32>
+  return
+}
+
+// -----
+
+func.func @concat_dimension(%lhs: tensor<1x1x2x3xf32>, %rhs: tensor<1x1x2x3xf32>) {
+  // expected-error @below {{requires a GGML dimension in [0, 4)}}
+  %0 = ggml.concat %lhs, %rhs {dimension = 4 : i64}
+    : (tensor<1x1x2x3xf32>, tensor<1x1x2x3xf32>) -> tensor<1x1x2x6xf32>
+  return
+}
+
+// -----
+
+func.func @concat_element_type(%lhs: tensor<1x1x2x3xf32>, %rhs: tensor<1x1x2x3xf16>) {
+  // expected-error @below {{requires one element type}}
+  %0 = ggml.concat %lhs, %rhs {dimension = 0 : i64}
+    : (tensor<1x1x2x3xf32>, tensor<1x1x2x3xf16>) -> tensor<1x1x2x6xf32>
+  return
+}

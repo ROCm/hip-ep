@@ -10,6 +10,13 @@ name: Windows Kernel Unit Test
 # lib/Runtime/Kernels/ or this file; pushes and manual runs always do.
 on:
   workflow_call:
+    inputs:
+      priority:
+        description: >-
+          Run on the priority runner label (StrixHalo-PQ) instead of StrixHalo.
+          Set for a pull request labelled ci-priority.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -65,12 +72,17 @@ jobs:
   run:
     needs: changes
     if: needs.changes.outputs.run == 'true'
-    # Merge-queue runs use the reserved StrixHalo-MQ runner; see
+    # Merge-queue runs use the reserved StrixHalo-MQ runner, and a pull request
+    # labelled ci-priority the reserved StrixHalo-PQ runner; see
     # windows-gpu-test.yml.
-    runs-on: ${{ github.event_name == 'merge_group' && 'StrixHalo-MQ' || 'StrixHalo' }}
+    runs-on: ${{ github.event_name == 'merge_group' && 'StrixHalo-MQ' || (inputs.priority && 'StrixHalo-PQ' || 'StrixHalo') }}
     timeout-minutes: 30
+    # Only pull-request runs share a group per ref (a newer commit replaces
+    # the older one). Push and merge-queue runs get a group per run: a group
+    # holds one running and one pending job, so several main pushes sharing
+    # refs/heads/main would cancel each other's pending jobs.
     concurrency:
-      group: kernel-ut-${{ github.ref }}
+      group: ${{ github.event_name == 'pull_request' && format('kernel-ut-{0}', github.ref) || format('kernel-ut-run-{0}', github.run_id) }}
       cancel-in-progress: false
 
     permissions:
@@ -88,10 +100,17 @@ jobs:
           taskkill /f /im "hipdnn-kernel-ut*" >nul 2>&1 || ver >nul
           if exist kernel-ut-package rd /s /q kernel-ut-package
 
-      - name: Download GPU test package
-        uses: actions/download-artifact@v4
+      # The composite action checks the package and downloads it again if it
+      # is incomplete; the GPU jobs do not otherwise check out the repository.
+      - name: Checkout CI actions
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          name: gpu-test-package
+          path: hip-ep-ci
+          sparse-checkout: .github/actions
+
+      - name: Download GPU test package
+        uses: ./hip-ep-ci/.github/actions/download-gpu-test-package
+        with:
           path: kernel-ut-package
 
       - name: Run kernel unit tests (GPU)

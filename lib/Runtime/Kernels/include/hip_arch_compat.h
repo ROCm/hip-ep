@@ -254,8 +254,11 @@ __device__ static inline int hipdnn_dot4(int a, int b, int acc) {
  * may drive several GPUs of different families (e.g. a gfx1151 APU alongside a
  * discrete card), and a single cached answer would then be applied to the wrong
  * device after hipSetDevice. Query failure yields 32, the RDNA/WMMA-capable
- * default, so dispatch decisions stay as they were before CDNA support. */
+ * default, so dispatch decisions stay as they were before CDNA support. A failed
+ * query also clears the error it leaves, so a later hipGetLastError() after a
+ * kernel launch does not report it. */
 #ifdef __cplusplus
+#include <cstring>
 #include <hip/hip_runtime.h>
 static inline int hipdnn_device_wave_size() {
   constexpr int kMaxCachedDevices = 16;
@@ -265,14 +268,18 @@ static inline int hipdnn_device_wave_size() {
 
   auto probe = [](int d) {
     hipDeviceProp_t p;
-    return (hipGetDeviceProperties(&p, d) == hipSuccess && p.warpSize >= 64)
-               ? 64
-               : 32;
+    if (hipGetDeviceProperties(&p, d) != hipSuccess) {
+      (void)hipGetLastError();
+      return 32;
+    }
+    return p.warpSize >= 64 ? 64 : 32;
   };
 
   int dev = 0;
-  if (hipGetDevice(&dev) != hipSuccess || dev < 0)
+  if (hipGetDevice(&dev) != hipSuccess || dev < 0) {
+    (void)hipGetLastError();
     return 32;
+  }
   if (dev >= kMaxCachedDevices)
     return probe(dev);
 
@@ -286,6 +293,55 @@ static inline int hipdnn_device_wave_size() {
 
 static inline bool hipdnn_device_is_wave64() {
   return hipdnn_device_wave_size() >= 64;
+}
+
+/* Whether a target named by gcnArchName has the WMMA matrix instructions, which
+ * gfx11 and gfx12 have and every earlier family lacks. Wave size does not
+ * decide this: gfx10 is wave32 without them. Only the families known to lack
+ * WMMA are excluded, so an empty or unrecognised name (gcnArchName has been
+ * seen empty on some Windows builds) keeps the dispatch it had before. Feature
+ * suffixes such as ":xnack-" do not matter to a prefix test. */
+static inline bool hipdnn_arch_has_wmma(const char *gcnArchName) {
+  static const char *const kWithoutWmma[] = {"gfx8", "gfx9", "gfx10"};
+  for (const char *family : kWithoutWmma) {
+    if (std::strncmp(gcnArchName, family, std::strlen(family)) == 0)
+      return false;
+  }
+  return true;
+}
+
+/* Host-side probe for whether the currently selected device can run the WMMA
+ * kernels, which compile to a trap on a target without the instructions. Cached
+ * per device ordinal for the same reason as hipdnn_device_wave_size(). A failed
+ * query reports no WMMA, because the scalar kernels run everywhere and the WMMA
+ * ones trap where the instructions are missing. The failure is not cached, so
+ * the next call probes again. It also clears the error the failed query left,
+ * so a later hipGetLastError() after a kernel launch does not report it. */
+static inline bool hipdnn_device_has_wmma() {
+  if (hipdnn_device_is_wave64())
+    return false;
+
+  constexpr int kMaxCachedDevices = 16;
+  // 0 == not probed yet, 1 == has WMMA, 2 == does not.
+  static int cached[kMaxCachedDevices] = {};
+
+  int dev = 0;
+  if (hipGetDevice(&dev) != hipSuccess || dev < 0) {
+    (void)hipGetLastError();
+    return false;
+  }
+  if (dev < kMaxCachedDevices && cached[dev] != 0)
+    return cached[dev] == 1;
+
+  hipDeviceProp_t p;
+  if (hipGetDeviceProperties(&p, dev) != hipSuccess) {
+    (void)hipGetLastError();
+    return false;
+  }
+  const bool hasWmma = hipdnn_arch_has_wmma(p.gcnArchName);
+  if (dev < kMaxCachedDevices)
+    cached[dev] = hasWmma ? 1 : 2;
+  return hasWmma;
 }
 #endif
 
