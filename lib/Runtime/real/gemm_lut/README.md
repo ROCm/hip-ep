@@ -211,11 +211,12 @@ parts of its transformer, and FLUX.2's text encoder, VAEs and transformer.
 
 ## Coverage
 
-`shapes/sd_family.csv` holds the 34 problems of the CI models the tables are
-measured for: SD 1.5 at 512 x 512 with batch 2 (collected) and SDXL at 1024 x
-1024 with batch 2 (UNet and second text encoder extracted). Other models,
-resolutions and batches miss the exact key and fall back to family reuse or
-the benchmark.
+`shapes/sd_family.csv` holds the 36 problems of the CI models the tables are
+measured for: SD 1.5 at 512 x 512 with batch 2 (collected), SDXL at 1024 x
+1024 with batch 2 (UNet and second text encoder extracted) and FLUX.2-klein at
+1024 x 1024. FLUX.2's transformer has one biased Linear layer; its other
+MatMuls go to `wrap_hipblasLtMatmul`, not here. Other models, resolutions and
+batches miss the exact key and fall back to family reuse or the benchmark.
 
 The tables are stamped for the hipBLASLt of the 7.18 SDK (1.5.0, `4ecc89381`),
 the `therock_windows` SDK of `cmake/deps.txt`. `lut/gfx1150.json` was measured
