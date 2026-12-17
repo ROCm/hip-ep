@@ -15,6 +15,7 @@
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/InitAllPasses.h"
 #include "hip/artifact_abi.h"
+#include "hipdnn_ep_runtime.h"
 #include "morphizen-foundation/file_io.hpp"
 
 #include "mlir/IR/Diagnostics.h"
@@ -36,14 +37,9 @@
 #include <unordered_map>
 #include <vector>
 
-extern "C" void *hipdnn_ep_get_current_stream(void);
-extern "C" void hipdnn_ep_set_current_stream(void *stream);
-
 namespace {
 
 using mlir_compilation::output_allocator_t;
-using mlir_compilation::span_t;
-using mlir_compilation::tensor_t;
 using mlir_compilation::customop::LlvmIrJit;
 namespace abi = hipdnn::abi;
 
@@ -252,7 +248,7 @@ struct hipep_pytorch_executable {
   MemoryFileSystem files;
   std::unique_ptr<LlvmIrJit> jit;
   int (*cleanup)(void *) = nullptr;
-  int (*compute)(void *, span_t *) = nullptr;
+  int (*compute)(void *, mlir_compilation::span_t *) = nullptr;
   void (*setOutputAllocator)(void *, const output_allocator_t *) = nullptr;
   void *(*exchangeStream)(void *, void *) = nullptr;
   void *state = nullptr;
@@ -310,8 +306,8 @@ void loadExecutable(hipep_pytorch_executable &executable,
   const auto init =
       jit.get_method<int, void **, void *, const void *>(abi::kInferenceInit);
   executable.cleanup = jit.get_method<int, void *>(abi::kInferenceCleanup);
-  executable.compute =
-      jit.get_method<int, void *, span_t *>(abi::kInferenceCompute);
+  executable.compute = jit.get_method<int, void *, mlir_compilation::span_t *>(
+      abi::kInferenceCompute);
   executable.setOutputAllocator =
       jit.get_method<void, void *, const output_allocator_t *>(
           abi::kSetOutputAllocator);
@@ -457,7 +453,7 @@ int32_t hipep_pytorch_run_graph(hipep_pytorch_executable *executable,
 
     const DeviceGuard guard(executable->device);
     const std::lock_guard<std::mutex> lock(executable->mutex);
-    llvm::SmallVector<tensor_t> tensors;
+    llvm::SmallVector<mlir_compilation::tensor_t> tensors;
     tensors.reserve(inputCount);
     for (uint32_t index = 0; index < inputCount; ++index) {
       if (!inputs[index])
@@ -487,7 +483,7 @@ int32_t hipep_pytorch_run_graph(hipep_pytorch_executable *executable,
     OutputBinding binding{outputs, executable->outputs};
     const output_allocator_t allocator{&binding, &OutputBinding::allocate};
     executable->setOutputAllocator(executable->state, &allocator);
-    span_t boundInputs{tensors.data(), tensors.size()};
+    mlir_compilation::span_t boundInputs{tensors.data(), tensors.size()};
     if (const int status =
             executable->compute(executable->state, &boundInputs)) {
       // The generated error path may skip the final synchronization.

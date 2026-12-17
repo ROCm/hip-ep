@@ -17,7 +17,10 @@ add_library(hipep_pytorch SHARED Backend.cpp)
 add_dependencies(hipep_pytorch HipDialectIncGen HipTypesIncGen HipOpsIncGen
   HipPassesIncGen HipSchemas)
 target_compile_features(hipep_pytorch PRIVATE cxx_std_17)
-target_compile_definitions(hipep_pytorch PRIVATE HIPEP_PYTORCH_BUILD)
+# HIPDNN_EP_RT_NO_EXPORT: the TLS stream accessors come from the static
+# hipdnn-ep-tls and must not be re-exported from this library.
+target_compile_definitions(hipep_pytorch PRIVATE HIPEP_PYTORCH_BUILD
+  HIPDNN_EP_RT_NO_EXPORT)
 target_include_directories(hipep_pytorch PRIVATE
   "${PROJECT_SOURCE_DIR}/include"
   "${PROJECT_SOURCE_DIR}/backend-mlir-compiler/custom-op-mlir/src"
