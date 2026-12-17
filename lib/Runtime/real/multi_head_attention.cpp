@@ -414,8 +414,8 @@ static int multi_head_attention_impl(
   // was supplied: the lowering passes 0 when there is no mask. A supplied mask
   // must have a device pointer and a valid shape.
   if (key_padding_mask || key_padding_mask_rank != 0) {
-    bool mask_ok = key_padding_mask != nullptr &&
-                   key_padding_mask_rank >= 1 && key_padding_mask_rank <= 3 &&
+    bool mask_ok = key_padding_mask != nullptr && key_padding_mask_rank >= 1 &&
+                   key_padding_mask_rank <= 3 &&
                    key_padding_mask_dim0 == batch_size;
     if (mask_ok && key_padding_mask_rank == 2)
       mask_ok = key_padding_mask_dim1 == seq_len_kv;
@@ -573,9 +573,8 @@ static int multi_head_attention_impl(
       return seq <= 1 || seq * hidden <= kMaxInt32 - kTransposeRound;
     };
     if ((transposes && B > kMaxGridY) || N > kMaxInt32 || Sq > kMaxInt32 ||
-        Skv > kMaxInt32 ||
-        H > kMaxInt32 || hidden > kMaxInt32 || !fitsBatched(Sq) ||
-        !fitsBatched(Skv) || !transposeLaunchFits(Sq) ||
+        Skv > kMaxInt32 || H > kMaxInt32 || hidden > kMaxInt32 ||
+        !fitsBatched(Sq) || !fitsBatched(Skv) || !transposeLaunchFits(Sq) ||
         !transposeLaunchFits(Skv)) {
       fprintf(stderr,
               "error: [multi_head_attention] extents exceed 32-bit indexing "
