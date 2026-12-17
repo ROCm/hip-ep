@@ -29,6 +29,15 @@ int wrap_packed_sparse_attention_indexer(
     int64_t present_buffer_batch, int64_t lengths_batch,
     int64_t present_lengths_batch, int64_t compress_ratio, int64_t token_budget,
     int64_t element_size_bytes, float epsilon, float scale) {
+  // Per-request tensors are empty, hence null, without requests; report that
+  // instead of a null argument.
+  if (batch <= 0) {
+    fprintf(stderr,
+            "error: wrap_packed_sparse_attention_indexer: requires at "
+            "least one request, got B=%lld\n",
+            (long long)batch);
+    return -1;
+  }
   // A step without tokens has empty token tensors, which the pool represents
   // by null pointers; the state tensors are never empty.
   const bool missing_tokens =

@@ -5453,7 +5453,10 @@ def Hip_SparsePagedAttentionOp : Hip_DpsOp_AutoReify<"sparse_paged_attention"> {
 
     The new keys and values are written to cache positions past_seqlens[b] + i
     through block_table, and `key_cache_out` / `value_cache_out` are the
-    updated caches, with the buffer rules of hip.paged_attention. Row i of
+    updated caches, with the buffer rules of hip.paged_attention: they should
+    be the input buffers, updated in place. A distinct output first receives a
+    copy of the whole input cache on every call, up to 4 GiB per cache. At
+    least one request (B >= 1) is required. Row i of
     request b, at position p = past_seqlens[b] + i, attends to the first
     min(selected_counts, max_selected) entries of its selected_indices that
     lie in [0, p] and in a mapped block, with an fp32 softmax of
@@ -6297,8 +6300,9 @@ def Hip_PackedSparseAttentionIndexerOp
     state lengths and emits an empty selection.
 
     past_* and present_* may alias; otherwise the valid prefix of the state is
-    copied. All metadata is read by the kernels on the device, so the op needs
-    no host synchronization.
+    copied. At least one request (B >= 1) is required; a step without tokens
+    (T = 0) is allowed. All metadata is read by the kernels on the device, so
+    the op needs no host synchronization.
 
     Example:
     ```mlir

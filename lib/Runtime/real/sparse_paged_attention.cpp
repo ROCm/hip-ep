@@ -22,6 +22,15 @@ int wrap_sparse_paged_attention(
     int64_t kv_num_heads, int64_t head_size, int64_t num_blocks,
     int64_t block_size, int64_t max_blocks, int64_t max_selected,
     int64_t element_size_bytes, float scale) {
+  // Per-request tensors are empty, hence null, without requests; report that
+  // instead of a null argument.
+  if (batch <= 0) {
+    fprintf(stderr,
+            "error: wrap_sparse_paged_attention: requires at least one "
+            "request, got B=%lld\n",
+            (long long)batch);
+    return -1;
+  }
   // A step without tokens has empty token tensors, which the pool represents
   // by null pointers; the caches and the per-request metadata are never
   // empty.

@@ -614,24 +614,22 @@ template <typename T> hipError_t launchAll(hipStream_t stream, const Args &a) {
   float *qprep = reinterpret_cast<float *>(a.workspace + l.qprep);
   float *scores = reinterpret_cast<float *>(a.workspace + l.scores);
 
-  if (a.batch > 0) {
-    if (present_state != past_state) {
-      pai_copy_kernel<T>
-          <<<dim3(kCopyGrid, a.batch), kThreads, 0, stream>>>(
-              past_state, present_state, a.past_lengths, a.capacity);
-    }
-    const int max_completed = (a.tokens + a.ratio - 1) / a.ratio;
-    pai_update_kernel<T>
-        <<<dim3(gridFor(max_completed, kWaves, kMaxUpdateGrid), a.batch),
-           kThreads, 0, stream>>>(
-            keys, key_stride, key_norm_weight, rope, a.cumulative, a.past,
-            past_buffer, a.past_lengths, present_state, status, a.tokens,
-            a.batch, a.ratio, a.capacity, a.epsilon);
-    pai_buffer_kernel<T><<<a.batch, kD, 0, stream>>>(
-        keys, key_stride, a.cumulative, a.past, a.past_lengths, past_buffer,
-        present_buffer, a.present_lengths, a.tokens, a.batch, a.ratio,
-        a.capacity);
+  // The entry point guarantees batch >= 1, so every grid below is non-empty.
+  if (present_state != past_state) {
+    pai_copy_kernel<T><<<dim3(kCopyGrid, a.batch), kThreads, 0, stream>>>(
+        past_state, present_state, a.past_lengths, a.capacity);
   }
+  const int max_completed = (a.tokens + a.ratio - 1) / a.ratio;
+  pai_update_kernel<T>
+      <<<dim3(gridFor(max_completed, kWaves, kMaxUpdateGrid), a.batch),
+         kThreads, 0, stream>>>(
+          keys, key_stride, key_norm_weight, rope, a.cumulative, a.past,
+          past_buffer, a.past_lengths, present_state, status, a.tokens,
+          a.batch, a.ratio, a.capacity, a.epsilon);
+  pai_buffer_kernel<T><<<a.batch, kD, 0, stream>>>(
+      keys, key_stride, a.cumulative, a.past, a.past_lengths, past_buffer,
+      present_buffer, a.present_lengths, a.tokens, a.batch, a.ratio,
+      a.capacity);
 
   for (int row0 = 0; row0 < a.tokens; row0 += static_cast<int>(l.chunk_rows)) {
     const int rows = static_cast<int>(
@@ -685,7 +683,9 @@ extern "C" int hip_packed_sparse_attention_indexer(
                     "null pointer\n");
     return -1;
   }
-  if (tokens < 0 || batch < 0 || tokens > INT32_MAX || batch > kMaxGridY ||
+  // Like hip_sparse_paged_attention, a step needs at least one request; a step
+  // without tokens still carries its requests (with zero-length ranges).
+  if (tokens < 0 || batch <= 0 || tokens > INT32_MAX || batch > kMaxGridY ||
       head_size != kD || num_heads < 1 || num_heads > kMaxHeads ||
       rotary_width <= 0 || rotary_width % 2 != 0 || rotary_width > kD ||
       rotary_rows <= 0 || rotary_rows > INT32_MAX || state_capacity <= 0 ||
