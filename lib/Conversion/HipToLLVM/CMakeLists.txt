@@ -17,6 +17,7 @@ add_library(HipToLLVM STATIC
   PowerLowering.cpp
   ActivationLowering.cpp
   BiasGeluLowering.cpp
+  MhaFlashPrefillLowering.cpp
   FastGeluLowering.cpp
   TriluLowering.cpp
   NormLowering.cpp

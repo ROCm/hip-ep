@@ -55,7 +55,8 @@ HIPEP_BACKEND_API hipep_backend_ctx *hipep_backend_open(int device,
 HIPEP_BACKEND_API int
 hipep_backend_supports(hipep_backend_ctx *ctx,
                        const hipep_backend_split_desc *node) {
-  return ctx != nullptr && node != nullptr && hipep_backend::supports(*node)
+  return ctx != nullptr && node != nullptr &&
+                 hipep_backend::supports(*node, ctx->engine->wave64())
              ? 1
              : 0;
 }

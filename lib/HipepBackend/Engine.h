@@ -71,6 +71,8 @@ public:
   Engine(int device, const char *cacheDir);
   ~Engine();
   Engine(const Engine &) = delete;
+  /// Whether the device is not known to run 32-lane waves (CDNA's are 64).
+  bool wave64() const { return wave64_; }
   Engine &operator=(const Engine &) = delete;
 
   hipep_backend_code *find(const hipep_backend_split_desc &desc,
@@ -141,6 +143,7 @@ private:
   void stop();
 
   int device_;
+  bool wave64_ = false;
   std::string cacheDir_;
   mutable std::mutex mutex_;
   std::condition_variable wake_;

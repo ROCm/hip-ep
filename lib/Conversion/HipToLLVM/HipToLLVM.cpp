@@ -236,6 +236,7 @@ populateLoweringPatterns(LLVMTypeConverter &typeConverter,
   populatePowerLoweringPatterns(typeConverter, patterns);
   populateActivationLoweringPatterns(typeConverter, patterns);
   populateBiasGeluLoweringPatterns(typeConverter, patterns);
+  populateMhaFlashPrefillLoweringPatterns(typeConverter, patterns);
   populateFastGeluLoweringPatterns(typeConverter, patterns);
   populateTriluLoweringPatterns(typeConverter, patterns);
   populateNormLoweringPatterns(typeConverter, patterns);

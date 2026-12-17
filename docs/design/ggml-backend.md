@@ -80,8 +80,9 @@ attention's, decoded each run for a dense batched product), `ROPE` (normal, NEOX
 and multi-section, with YaRN), `GLU` (SwiGLU, SWIGLU_OAI, GEGLU and GEGLU_ERF,
 of two operands or the halves of one), `GET_ROWS` (F32 or I32, F16 by one vector
 of indices, or the rows of one packed table, decoded), `SET_ROWS` (F32 rows into
-an F16 cache, or an F32 state), `FLASH_ATTN_EXT` (masked, with or without
-attention sinks, the key and value widths of llama.cpp's tile kernel,
+an F16 cache, or an F32 state), `FLASH_ATTN_EXT` (unmasked self-attention
+of as many key heads as query heads and a width of at most 128, as
+`hip.mha_flash_prefill`; or masked, with or without attention sinks, the key and value widths of llama.cpp's tile kernel,
 `hip/token_major_gqa_abi.h`: alike from 40 to 512, or a latent attention's keys
 whose first columns are its values, with any number of query heads a key head),
 the views (`VIEW`, `RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`,

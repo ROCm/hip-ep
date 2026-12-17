@@ -728,6 +728,33 @@ int wrap_group_query_attention_v5(
       key_bias_len);
 }
 
+int wrap_mha_flash_prefill(RuntimeState *state, void *query, void *key,
+                           void *value, void *output, int64_t batch,
+                           int64_t heads, int64_t tokens, int64_t width,
+                           float scale, int64_t key_batch, int64_t key_tokens,
+                           int64_t value_batch, int64_t value_tokens,
+                           int64_t output_batch, int64_t output_tokens) {
+  (void)query;
+  (void)key_batch;
+  (void)key_tokens;
+  (void)value_batch;
+  (void)value_tokens;
+  (void)output_batch;
+  (void)output_tokens;
+  (void)key;
+  (void)value;
+  (void)output;
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_mha_flash_prefill\n");
+    return -1;
+  }
+  MOCK_PRINT("[MOCK] wrap_mha_flash_prefill(batch=%lld, heads=%lld, "
+             "tokens=%lld, width=%lld, scale=%f)\n",
+             (long long)batch, (long long)heads, (long long)tokens,
+             (long long)width, scale);
+  return 0;
+}
+
 int wrap_multi_head_attention(
     RuntimeState *state, int op_state_slot,
     // Inputs (10)

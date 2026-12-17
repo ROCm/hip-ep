@@ -1105,6 +1105,17 @@ int wrap_multi_head_attention(
     int64_t query_hidden, int64_t v_hidden, int64_t head_size,
     int64_t query_rank, int64_t element_size_bytes);
 
+// Unmasked (non-causal) multi-head self-attention by the fused FA-2 WMMA
+// prefill (hip.mha_flash_prefill): query and output [batch, tokens, heads,
+// width] f16, keys and values [batch, heads, tokens, width] f16, one key head
+// a query head. -1 on a wave64 device, a width over 256, or invalid sizes.
+int wrap_mha_flash_prefill(RuntimeState *state, void *query, void *key,
+                           void *value, void *output, int64_t batch,
+                           int64_t heads, int64_t tokens, int64_t width,
+                           float scale, int64_t key_batch, int64_t key_tokens,
+                           int64_t value_batch, int64_t value_tokens,
+                           int64_t output_batch, int64_t output_tokens);
+
 // PagedAttention (com.microsoft), fp16 only. The caches are updated in
 // key_cache_out / value_cache_out. An output that is the input buffer is
 // updated in place; a distinct buffer receives a copy of its input cache

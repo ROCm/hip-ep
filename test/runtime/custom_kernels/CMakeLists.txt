@@ -55,6 +55,7 @@ foreach(arch IN ITEMS gfx1151 gfx11-generic)
       row_program_test.hip
       set_rows_test.hip
       moe_route_test.hip
+      mha_flash_prefill_test.hip
       skip_rms_norm_q8_1_test.hip
       ssm_conv_ggml_test.hip
       ssm_scan_test.hip

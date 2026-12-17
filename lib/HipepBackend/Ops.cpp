@@ -108,7 +108,7 @@ const std::set<std::string> &supportedOps() {
 
 } // namespace
 
-bool supports(const hipep_backend_split_desc &desc) {
+bool supports(const hipep_backend_split_desc &desc, bool wave64) {
   if (!compatibilityError(desc).empty() || desc.n_tensors == 0)
     return false;
   const hipep_backend_tensor_desc &node = tensorAt(desc, desc.n_tensors - 1);
@@ -117,6 +117,8 @@ bool supports(const hipep_backend_split_desc &desc) {
   if (op == "NONE")
     return true;
   if (supportedOps().count(op) == 0)
+    return false;
+  if (op == "FLASH_ATTN_EXT" && node.src[3] < 0 && wave64)
     return false;
   // A write into storage the op does not own is a state the split carries:
   // a cache's rows (SET_ROWS into a view of it), a recurrent state copied

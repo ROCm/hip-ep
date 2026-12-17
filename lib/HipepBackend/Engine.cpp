@@ -393,6 +393,11 @@ Engine::Engine(int device, const char *cacheDir) : device_(device) {
   if (hipGetDeviceCount(&devices) != hipSuccess || device < 0 ||
       device >= devices)
     throw std::runtime_error("no HIP device " + std::to_string(device));
+  hipDeviceProp_t properties;
+  // Unknown (the query failed) counts as wave64: the wave32 kernels are not
+  // offered then.
+  wave64_ = hipGetDeviceProperties(&properties, device) != hipSuccess ||
+            properties.warpSize != 32;
   std::error_code ec;
   fs::create_directories(cacheDir_, ec);
 }
