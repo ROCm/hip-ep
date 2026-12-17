@@ -1,0 +1,30 @@
+/*
+ * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+ * Licensed under the MIT License.
+ */
+//===- decompose_constant_pow.hpp - constant-exponent hip.pow -------------===//
+//
+// Rewrite hip.pow with a constant exponent into ops that compute it exactly
+// for every input sign. Integer powers multiply by squaring:
+//
+//   hip.pow {0}    -> hip.expand of a one (a fill of ones)
+//   hip.pow {1}    -> x
+//   hip.pow {2}    -> x2 = hip.mul(x, x)
+//   hip.pow {3}    -> hip.mul(x2, x)
+//   hip.pow {5}    -> x4 = hip.mul(x2, x2); hip.mul(x4, x)
+//   hip.pow {16}   -> four squarings
+//   hip.pow {-3}   -> hip.reciprocal(hip.pow {3})
+//   hip.pow {0.5}  -> hip.sqrt(x)
+//   hip.pow {-0.5} -> hip.reciprocal(hip.sqrt(x))
+//
+// Any other exponent stays hip.pow, which lowers to powf.
+//===----------------------------------------------------------------------===//
+#pragma once
+
+#include "mlir/IR/PatternMatch.h"
+
+namespace mlir::hip::normalize {
+
+void populateDecomposeConstantPowPattern(RewritePatternSet &patterns);
+
+} // namespace mlir::hip::normalize
