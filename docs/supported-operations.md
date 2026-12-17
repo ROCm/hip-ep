@@ -150,6 +150,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | LRN | Custom HIP kernel. Channel window, rank >= 2, f16/bf16/f32/f64 |
 | Trilu | Custom HIP kernel. Keeps the upper or lower triangle of the last two dimensions; `k` must be a constant scalar |
 | Clip | Decomposed to Max + Min |
+| Elu | Decomposed to Exp + Sub + Mul + Less + Where (`alpha` defaults to 1.0). f16 and f32 only; bf16 and f64 are left to another EP, since the emitted elementwise ops have no runtime path for them |
 | HardSigmoid | Decomposed to Mul + Add + Clip (`alpha` defaults to 0.2, `beta` to 0.5). f16 and f32 only; bf16 and f64 are left to another EP, since the emitted elementwise ops have no runtime path for them |
 | MaxPool | Custom HIP kernel (f16/bf16/f32/f64, and i8/ui8). Between a DequantizeLinear and a QuantizeLinear of one per-tensor scale and zero point with 8-bit storage, the pool runs on the quantized tensor and the two go away (`hip-fusion-transform`), unless a window holds pad cells only |
 | AveragePool | Custom HIP kernel. A pool whose one window covers the whole input (static spatial extents, kernel at least the input extent, no padding or dilation, f16/f32) becomes `hip.reduce_mean` over the spatial dims; a kernel larger than the input (`ceil_mode`) divides by the number of input elements |
