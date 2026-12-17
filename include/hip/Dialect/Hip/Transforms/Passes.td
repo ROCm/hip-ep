@@ -69,6 +69,37 @@ def SimplifyOnnxPass : Pass<"simplify-onnx", "mlir::ModuleOp"> {
   ];
 }
 
+def OnnxFp16ComputePass : Pass<"onnx-fp16-compute", "mlir::ModuleOp"> {
+  let summary = "Opt-in: run an fp32 ONNX graph's compute in f16 behind casts";
+  let description = [{
+    Pure ONNX-dialect pass for fp32 graphs, run only when the session asks for
+    fp16 precision (provider option `rocmlir_precision` = fp16). One forward
+    sweep over each function's top-level ops:
+
+      * onnx.Conv / ConvTranspose / MatMul / Gemm run in f16. Activations are
+        cast to f16, constant weights are folded to f16 constants at compile
+        time (the kernel accumulates in f32), the result is retyped to f16.
+        Conv, ConvTranspose and Gemm need a constant weight; MatMul may also
+        multiply two activations.
+      * Pointwise and layout ops (Relu, Add, Mul, Sigmoid, Clip, Transpose,
+        Reshape, Concat, Pool, Resize, BatchNormalization with constant
+        parameters, Div by a constant, ...) join f16 only when an operand is
+        already f16, so chains of them keep their activations in f16 and no
+        cast pair is emitted between them.
+      * Every other op (Softmax, LayerNormalization, Reduce*, Sqrt, Pow, Exp,
+        Erf, unknown ops, control flow, the return) is an f32 island: an f16
+        operand is cast back to f32 in front of it, once per value.
+
+    Graph inputs and outputs stay f32. A constant with a finite value that does
+    not fit in f16 keeps its consumer in f32. The pass does nothing on a module
+    that contains a quantization op (QuantizeLinear, DequantizeLinear, QLinear*,
+    *Integer) or any f16 / bf16 tensor.
+  }];
+  let dependentDialects = [
+    "mlir::func::FuncDialect"
+  ];
+}
+
 def ConvertOnnxToHipPass : Pass<"convert-onnx-to-hip", "mlir::ModuleOp"> {
   let summary = "Convert ONNX dialect to HIP dialect (tensor DPS)";
   let description = [{

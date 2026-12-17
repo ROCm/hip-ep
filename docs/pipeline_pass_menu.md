@@ -195,6 +195,7 @@ the selected perfConfig string are printed only with `--verbose`.
 | Name | Anchor | One-liner |
 |---|---|---|
 | `simplify-onnx` | module | Pre-lowering ONNX cleanups (`CastLike`→`Cast`, drop dead type-donor args). |
+| `onnx-fp16-compute` | module | Opt-in (`rocmlir_precision=fp16`): runs an fp32 graph's Conv/ConvTranspose/MatMul/Gemm and the pointwise ops between them in f16 behind casts; softmax, norms and reductions stay f32, graph I/O stays f32. |
 | `hip-add-context-arg` | module | Inject the `!hip.context` argument into functions. |
 | `onnx-loop-outline` | module | Outline `onnx.Loop` bodies into separate `func.func` ops. |
 | `onnx-scan-outline` | module | Outline supported forward, axis-0 `onnx.Scan` bodies and materialize their state and stacked outputs. |
@@ -340,6 +341,7 @@ truth: `lib/Dialect/Hip/Transforms/Pipelines.cpp`.
 ONNX → HIP  (buildOnnxToHipPipeline)
   simplify-onnx
   «slot: AfterSimplifyOnnx»
+  onnx-fp16-compute                  (opt-in, rocMLIR head only: rocmlir_precision=fp16)
   hip-add-context-arg
   onnx-loop-outline
   onnx-scan-outline

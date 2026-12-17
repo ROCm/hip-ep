@@ -404,7 +404,8 @@ void mlir::hip::buildGgmlToHipPipeline(OpPassManager &pm,
 }
 #endif
 
-void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm) {
+void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm,
+                                           bool fp16Compute) {
   // Pre-lowering ONNX-dialect simplifications (currently: CastLike -> Cast
   // + drop dead type-donor function arguments). Pure ONNX dialect; runs
   // BEFORE hip-add-context-arg so it operates in the original ONNX
@@ -414,6 +415,11 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm) {
   // Plugin slot: AfterSimplifyOnnx. Vendor passes here see canonical
   // ONNX dialect IR with no HIP context arg yet.
   addPluginPassesForSlot(pm, ::hip::compiler::PipelineSlot::AfterSimplifyOnnx);
+
+  // Opt-in fp16 compute for fp32 graphs. After the plugin slot, so plugins
+  // keep seeing the canonical f32 ONNX IR.
+  if (fp16Compute)
+    pm.addPass(createOnnxFp16ComputePass());
 
   pm.addPass(createHipAddContextArgPass());
 
