@@ -87,6 +87,8 @@ static inline int64_t hipdnn_ep_datatype_size(int64_t data_type) {
     return 2;
   case HIPDNN_EP_DATATYPE_FLOAT8E4M3FN:
     return 1;
+  case HIPDNN_EP_DATATYPE_BOOL:
+    return 1;
   default:
     return -1;
   }
@@ -116,6 +118,8 @@ static inline const char *hipdnn_ep_datatype_name(int64_t data_type) {
     return "ui16";
   case HIPDNN_EP_DATATYPE_FLOAT8E4M3FN:
     return "f8E4M3FN";
+  case HIPDNN_EP_DATATYPE_BOOL:
+    return "bool";
   default:
     return "unknown";
   }
@@ -1041,6 +1045,23 @@ int wrap_group_query_attention_v5(
     int64_t past_key_width, int64_t past_value_width, int64_t present_key_width,
     int64_t present_value_width, int32_t fp16_tensors);
 
+// hip.mla_attention: causal attention over a latent (MLA) cache
+// [B, 1, cache_seq, kv_lora_rank + qk_rope_dim]. k_b/v_b are fp16
+// [kv_lora_rank, num_heads * dim] when block_size == 0, else int4 MatMulNBits
+// [num_heads * dim, kv_lora_rank / block_size, block_size / 2] with fp16
+// scales. kv_seqlen (nullable, int64 [B]) is the number of valid rows of a
+// cache buffer; without it all cache_seq rows are valid. shape_mismatch is
+// nonzero when a runtime dim of cache, output or kv_seqlen disagrees with
+// the query or the geometry; the call then fails.
+int wrap_mla_attention(RuntimeState *state, int op_state_slot, void *query,
+                       void *cache, void *k_b, void *v_b, void *k_b_scales,
+                       void *v_b_scales, void *kv_seqlen, void *output,
+                       int64_t num_heads, int64_t kv_lora_rank,
+                       int64_t qk_nope_dim, int64_t qk_rope_dim, int64_t v_dim,
+                       float scale, int64_t block_size, int64_t batch,
+                       int64_t seq_len_q, int64_t cache_seq,
+                       int64_t shape_mismatch);
+
 // hip.gqa_cached: causal fp16 attention of query [B, seq_len_q,
 // num_heads * key_dim] over BNSH key [B, kv_num_heads, kv_rows, key_dim] and
 // value [B, kv_num_heads, kv_rows, value_dim] into output [B, seq_len_q,
@@ -1788,12 +1809,16 @@ int wrap_batch_normalization(RuntimeState *state, void *input, void *scale,
                              void *output, int64_t n, int64_t c,
                              int64_t spatial, int64_t data_type, float epsilon);
 
-// com.microsoft GroupNorm. channels_last 0 is NCHW, 1 is NHWC.
-// activation 0 is none, 1 is SiLU after the affine transform.
+// GroupNorm (also InstanceNorm with groups == c) with a fused epilogue:
+//   y = act(scale * (x - mean) * inv_std + bias + residual)
+// channels_last 0 is NCHW, 1 is NHWC. residual has the layout of output and
+// may be null. activation 0 is none, 1 SiLU, 2 ReLU, 3 LeakyReLU with slope
+// alpha.
 int wrap_group_norm(RuntimeState *state, void *input, void *scale, void *bias,
-                    void *output, int64_t n, int64_t c, int64_t spatial,
-                    int64_t groups, int64_t channels_last, int64_t activation,
-                    int64_t data_type, float epsilon);
+                    void *residual, void *output, int64_t n, int64_t c,
+                    int64_t spatial, int64_t groups, int64_t channels_last,
+                    int64_t activation, int64_t data_type, float alpha,
+                    float epsilon);
 
 // com.microsoft GatedRMSNorm:
 //   y = x * rsqrt(mean(x^2) + epsilon) * scale * act(gate)
@@ -2074,6 +2099,17 @@ int wrap_dequantize_linear(
 // divided by their sum plus routing_norm_eps when normalize_routing_weights,
 // times routed_scaling_factor.
 
+// Expert offload for one wrap_qmoe call: the fc1/fc2 weights, scales, and bias
+// are disk-resident constant indices (-1 for an absent bias), and `node` is
+// this call's position among the num_nodes offloaded QMoE calls. When all of
+// their experts fit in device memory, each node uploads its tables once;
+// otherwise experts are served from a bounded slot cache.
+typedef struct {
+  int64_t constants[6]; // fc1 weights, scales, bias, fc2 weights, scales, bias
+  int64_t node;
+  int64_t num_nodes;
+} hipdnn_qmoe_offload_t;
+
 int wrap_qmoe(
     RuntimeState *state,
     const void *input,           // [num_tokens, hidden_size]
@@ -2100,7 +2136,9 @@ int wrap_qmoe(
     int64_t normalize_routing_weights, int64_t elem_size,
     const void *correction_bias, // (nullable) [num_experts] fp32
     int64_t routing_type,        // HIPDNN_EP_QMOE_ROUTING_*
-    float routed_scaling_factor, float routing_norm_eps);
+    float routed_scaling_factor, float routing_norm_eps,
+    // (nullable) when set, the six fc1/fc2 expert pointers are ignored
+    const hipdnn_qmoe_offload_t *offload);
 
 // com.amd QMoE operation wrapper (LatentMoE).
 //

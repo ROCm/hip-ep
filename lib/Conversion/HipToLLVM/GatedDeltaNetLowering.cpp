@@ -72,7 +72,7 @@ struct GatedDeltaNetOpLowering
         LLVM::ConstantOp::create(
             rewriter, loc, f32Type,
             rewriter.getF32FloatAttr(op.getScale().convertToFloat())),
-        createI64Const(qkvType.getElementType().getIntOrFloatBitWidth() / 8)};
+        createI64Const(getElementSizeBytes(qkvType.getElementType()))};
 
     SmallVector<Type, 18> paramTypes(10, ptrType);
     paramTypes.append(6, i64Type);

@@ -139,6 +139,7 @@ inline constexpr const char *kWrapGQAHostLength =
     "wrap_group_query_attention_host_length";
 inline constexpr const char *kWrapGQARingF16 =
     "wrap_group_query_attention_ring_f16";
+inline constexpr const char *kWrapMlaAttention = "wrap_mla_attention";
 inline constexpr const char *kWrapGqaCached = "wrap_gqa_cached";
 inline constexpr const char *kWrapMultiHeadAttention =
     "wrap_multi_head_attention";
@@ -247,6 +248,11 @@ inline constexpr const char *kHipReadbackI32 = "hipdnn_ep_readback_i32";
 // such as the i64/f32/f16 operands of a data-dependent onnx.Range).
 inline constexpr const char *kHipReadbackScalar = "hipdnn_ep_readback_scalar";
 
+// Look up the session stream and wait for it (used by hip.stream_wait).
+inline constexpr const char *kHipStateGetStream = "hipdnn_ep_state_get_stream";
+inline constexpr const char *kHipStreamSynchronize =
+    "wrap_hipStreamSynchronize";
+
 // LLVM memref descriptor struct field indices.
 // Layout: { allocatedPtr, alignedPtr, offset, sizes[rank], strides[rank] }
 inline constexpr int64_t kAllocPtrIdx = 0;
@@ -264,6 +270,13 @@ inline constexpr int64_t kGlobalPoolAverage = 0;
 inline constexpr int64_t kGlobalPoolMax = 1;
 inline constexpr int64_t kGlobalPoolLp = 2;
 
+// Bytes one element occupies in a runtime buffer. The runtime stores a
+// sub-byte element (i1 masks) as one whole byte, so the copy kernels that take
+// an element size move it like ui8.
+inline int64_t getElementSizeBytes(Type elemType) {
+  return (elemType.getIntOrFloatBitWidth() + 7) / 8;
+}
+
 // Maps MLIR element type to the runtime data type identifier shared through
 // hip/datatype_abi.h. Returns HIPDNN_EP_DATATYPE_UNSUPPORTED for types the
 // runtime cannot name.
@@ -278,7 +291,7 @@ inline int64_t getHipdnnDataType(Type elemType) {
     return HIPDNN_EP_DATATYPE_INT32;
   if (elemType.isInteger(64))
     return HIPDNN_EP_DATATYPE_INT64;
-  if (elemType.isUnsignedInteger(8))
+  if (elemType.isUnsignedInteger(8) || elemType.isInteger(1))
     return HIPDNN_EP_DATATYPE_UINT8;
   if (elemType.isSignedInteger(8) || elemType.isSignlessInteger(8))
     return HIPDNN_EP_DATATYPE_INT8;
@@ -607,6 +620,8 @@ void populateRopeLoweringPatterns(const LLVMTypeConverter &converter,
 void populateGqaLoweringPatterns(
     const LLVMTypeConverter &converter, RewritePatternSet &patterns,
     const DenseMap<Operation *, Value> &hostScalars);
+void populateMlaAttentionLoweringPatterns(const LLVMTypeConverter &converter,
+                                          RewritePatternSet &patterns);
 void populateGqaCachedLoweringPatterns(const LLVMTypeConverter &converter,
                                        RewritePatternSet &patterns);
 void populateMultiHeadAttentionLoweringPatterns(
@@ -687,6 +702,7 @@ void populateReadbackDimLoweringPatterns(
     const DenseMap<Operation *, Value> &hostScalars);
 // hip.readback_scalar: generic synchronized host-readback of a single device
 // scalar of arbitrary element type (the i64/f32/f16 sibling of readback_dim).
+// Also lowers hip.stream_wait, the same synchronization without a readback.
 void populateReadbackScalarLoweringPatterns(
     const LLVMTypeConverter &converter, RewritePatternSet &patterns,
     const DenseMap<Operation *, Value> &hostScalars);

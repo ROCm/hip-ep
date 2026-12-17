@@ -230,8 +230,7 @@ struct MultiHeadAttentionOpLowering
     Value outputSeqLen = dimOrZero(op.getOutput(), adaptor.getOutput(), 1);
     Value outputHidden = dimOrZero(op.getOutput(), adaptor.getOutput(), 2);
 
-    unsigned elementSizeBytes =
-        queryType.getElementType().getIntOrFloatBitWidth() / 8;
+    unsigned elementSizeBytes = getElementSizeBytes(queryType.getElementType());
     Value elemSizeVal = createI64Const(elementSizeBytes);
     Value queryRankVal = createI64Const(queryRank);
 

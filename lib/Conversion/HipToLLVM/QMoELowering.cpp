@@ -6,6 +6,8 @@
 #include "HipToLLVMUtils.h"
 #include "hip/qmoe_abi.h"
 
+#include "mlir/IR/Matchers.h"
+
 namespace mlir {
 namespace hip {
 namespace {
@@ -75,7 +77,7 @@ struct QMoEOpLowering : public ConvertOpToLLVMPattern<QMoEOp> {
     auto inputType = cast<MemRefType>(op.getInput().getType());
     auto routerType = cast<MemRefType>(op.getRouterProbs().getType());
     auto fc1Type = cast<MemRefType>(op.getFc1ExpertsWeights().getType());
-    int64_t elemSize = inputType.getElementType().getIntOrFloatBitWidth() / 8;
+    int64_t elemSize = getElementSizeBytes(inputType.getElementType());
 
     // input shape: [batch, seq, ..., hidden] — numTokens = product of all
     // dims except the last (hidden), supporting dynamic batch/seq dimensions.
@@ -129,7 +131,40 @@ struct QMoEOpLowering : public ConvertOpToLLVMPattern<QMoEOp> {
                            ? HIPDNN_EP_QMOE_ROUTING_SIGMOID_BIAS
                            : HIPDNN_EP_QMOE_ROUTING_SOFTMAX);
 
-    SmallVector<Type, 35> paramTypes = {
+    Value expertOperands[] = {
+        op.getFc1ExpertsWeights(), op.getFc1Scales(), op.getFc1ExpertsBias(),
+        op.getFc2ExpertsWeights(), op.getFc2Scales(), op.getFc2ExpertsBias()};
+    SmallVector<int64_t, 6> diskIndices;
+    int numPresent = 0;
+    int numDisk = 0;
+    for (Value operand : expertOperands) {
+      int64_t diskIndex = -1;
+      if (operand) {
+        ++numPresent;
+        auto getConst = operand.getDefiningOp<GetConstantOp>();
+        if (getConst && getConst->hasAttr("hip.disk_resident")) {
+          llvm::APInt index;
+          if (!matchPattern(getConst.getIndex(), m_ConstantInt(&index))) {
+            return op.emitOpError(
+                "disk-resident expert constant index is not a constant");
+          }
+          diskIndex = index.getSExtValue();
+          ++numDisk;
+        }
+      }
+      diskIndices.push_back(diskIndex);
+    }
+    const bool offload = numDisk != 0;
+    auto offloadNode =
+        op->getAttrOfType<DenseI64ArrayAttr>("hip.expert_offload_node");
+    if (offload &&
+        (numDisk != numPresent || !offloadNode || offloadNode.size() != 2)) {
+      return op.emitOpError("expert offload needs every fc1/fc2 weight, scale, "
+                            "and bias disk-resident and a "
+                            "hip.expert_offload_node attribute");
+    }
+
+    SmallVector<Type, 37> paramTypes = {
         ptrType, // state
         ptrType, // input
         ptrType, // router_probs
@@ -164,7 +199,8 @@ struct QMoEOpLowering : public ConvertOpToLLVMPattern<QMoEOp> {
         ptrType, // correction_bias (nullable)
         i64Type, // routing_type
         f32Type, // routed_scaling_factor
-        f32Type  // routing_norm_eps
+        f32Type, // routing_norm_eps
+        ptrType  // offload (nullable)
     };
 
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
@@ -173,7 +209,7 @@ struct QMoEOpLowering : public ConvertOpToLLVMPattern<QMoEOp> {
       return failure();
     }
 
-    SmallVector<Value, 35> args = {statePtr,
+    SmallVector<Value, 37> args = {statePtr,
                                    inputPtr,
                                    routerPtr,
                                    routerWeightsPtr,
@@ -208,6 +244,27 @@ struct QMoEOpLowering : public ConvertOpToLLVMPattern<QMoEOp> {
                                    routingTypeVal,
                                    routedScaleVal,
                                    routingNormEpsVal};
+    if (offload) {
+      // Layout of hipdnn_qmoe_offload_t: constants[6], node, num_nodes.
+      SmallVector<int64_t, 8> fields(diskIndices.begin(), diskIndices.end());
+      fields.push_back(offloadNode[0]);
+      fields.push_back(offloadNode[1]);
+      auto arrType = LLVM::LLVMArrayType::get(i64Type, fields.size());
+      Value info = LLVM::AllocaOp::create(rewriter, loc, ptrType, arrType,
+                                          createI64Const(1), 8);
+      for (auto [i, field] : llvm::enumerate(fields)) {
+        Value slot = LLVM::GEPOp::create(
+            rewriter, loc, ptrType, i64Type, info,
+            ArrayRef<LLVM::GEPArg>{static_cast<int32_t>(i)});
+        LLVM::StoreOp::create(rewriter, loc, createI64Const(field), slot);
+      }
+      for (size_t i = 0; i < diskIndices.size(); ++i) {
+        args[4 + i] = LLVM::ZeroOp::create(rewriter, loc, ptrType);
+      }
+      args.push_back(info);
+    } else {
+      args.push_back(LLVM::ZeroOp::create(rewriter, loc, ptrType));
+    }
 
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);

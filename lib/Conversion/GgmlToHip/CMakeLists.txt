@@ -9,11 +9,13 @@ add_library(GgmlToHip STATIC
   ComputeConversion.cpp
   FlashAttentionFusion.cpp
   GgmlToHip.cpp
+  HyperConnectionConversion.cpp
   KQuantMoeFusion.cpp
   KQuantSwiGluFusion.cpp
   LayoutConversion.cpp
   MatmulConversion.cpp
-  RmsNormScaleFusion.cpp)
+  RmsNormScaleFusion.cpp
+  SparseAttentionConversion.cpp)
 add_dependencies(GgmlToHip
   GgmlToHipPassIncGen
   HipDialectIncGen
