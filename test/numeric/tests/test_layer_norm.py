@@ -33,6 +33,7 @@ ODD_HIDDENS = [33, 4095]
 _TENSOR_PROTO = {
     np.float16: TensorProto.FLOAT16,
     np.float32: TensorProto.FLOAT,
+    np.float64: TensorProto.DOUBLE,
 }
 
 
@@ -794,6 +795,7 @@ def _make_decomposed_layer_norm_model(
     *,
     affine: str = "scale_bias",
     residual: bool = False,
+    widen_dtype: np.dtype | None = None,
 ):
     """LayerNorm over the last axis written as primitives.
 
@@ -803,18 +805,21 @@ def _make_decomposed_layer_norm_model(
       mul_pow    d * Pow(a, -0.5)
       div_pow    d / Pow(a, 0.5)
     affine is "scale_bias", "scale" or "none". With residual=True the norm
-    input is X + R and that sum is a second graph output.
+    input is X + R and that sum is a second graph output. When widen_dtype is
+    set, (x - mean) is cast to widen_dtype for variance and division, then cast
+    back to dtype before the affine tail.
     """
     hidden = input_shape[-1]
     tp = _TENSOR_PROTO[dtype]
+    var_dtype = widen_dtype if widen_dtype is not None else dtype
     rng = np.random.default_rng(1301)
     graph_inputs = [helper.make_tensor_value_info("X", tp, input_shape)]
     outputs = [helper.make_tensor_value_info("Y", tp, input_shape)]
     inits = [
-        numpy_helper.from_array(np.array(1e-5, dtype=dtype), name="eps"),
-        numpy_helper.from_array(np.array(2.0, dtype=dtype), name="two"),
-        numpy_helper.from_array(np.array(0.5, dtype=dtype), name="half"),
-        numpy_helper.from_array(np.array(-0.5, dtype=dtype), name="neg_half"),
+        numpy_helper.from_array(np.array(1e-5, dtype=var_dtype), name="eps"),
+        numpy_helper.from_array(np.array(2.0, dtype=var_dtype), name="two"),
+        numpy_helper.from_array(np.array(0.5, dtype=var_dtype), name="half"),
+        numpy_helper.from_array(np.array(-0.5, dtype=var_dtype), name="neg_half"),
         numpy_helper.from_array(
             rng.uniform(0.5, 1.5, [hidden]).astype(dtype), name="gamma"
         ),
@@ -832,33 +837,45 @@ def _make_decomposed_layer_norm_model(
     nodes += [
         helper.make_node("ReduceMean", [x], ["mean"], axes=[-1], keepdims=1),
         helper.make_node("Sub", [x, "mean"], ["d"]),
-        helper.make_node("Pow", ["d", "two"], ["sq"]),
+    ]
+    d_var = "d"
+    n_var = "n"
+    if widen_dtype is not None:
+        nodes.append(
+            helper.make_node("Cast", ["d"], ["d_wide"], to=_TENSOR_PROTO[widen_dtype])
+        )
+        d_var = "d_wide"
+        n_var = "n_wide"
+    nodes += [
+        helper.make_node("Pow", [d_var, "two"], ["sq"]),
         helper.make_node("ReduceMean", ["sq"], ["var"], axes=[-1], keepdims=1),
         helper.make_node("Add", ["var", "eps"], ["a"]),
     ]
     if spelling == "div_sqrt":
         nodes += [
             helper.make_node("Sqrt", ["a"], ["s"]),
-            helper.make_node("Div", ["d", "s"], ["n"]),
+            helper.make_node("Div", [d_var, "s"], [n_var]),
         ]
     elif spelling == "mul_recip":
         nodes += [
             helper.make_node("Sqrt", ["a"], ["s"]),
             helper.make_node("Reciprocal", ["s"], ["r"]),
-            helper.make_node("Mul", ["d", "r"], ["n"]),
+            helper.make_node("Mul", [d_var, "r"], [n_var]),
         ]
     elif spelling == "mul_pow":
         nodes += [
             helper.make_node("Pow", ["a", "neg_half"], ["r"]),
-            helper.make_node("Mul", ["r", "d"], ["n"]),
+            helper.make_node("Mul", ["r", d_var], [n_var]),
         ]
     elif spelling == "div_pow":
         nodes += [
             helper.make_node("Pow", ["a", "half"], ["s"]),
-            helper.make_node("Div", ["d", "s"], ["n"]),
+            helper.make_node("Div", [d_var, "s"], [n_var]),
         ]
     else:
         raise ValueError(spelling)
+    if widen_dtype is not None:
+        nodes.append(helper.make_node("Cast", [n_var], ["n"], to=tp))
     if affine == "none":
         nodes.append(helper.make_node("Identity", ["n"], ["Y"]))
     elif affine == "scale":
@@ -924,6 +941,20 @@ class TestDecomposedLayerNorm:
         size that is not a multiple of the vector width."""
         model = _make_decomposed_layer_norm_model(shape, np.float16, "div_sqrt")
         rng = np.random.default_rng(1305)
+        x = rng.uniform(-2, 2, shape).astype(np.float16)
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2)
+
+    @pytest.mark.parametrize("widen_dtype", [np.float64, np.float32])
+    @pytest.mark.parametrize("spelling", ["div_sqrt", "mul_recip"])
+    def test_widened_fp16(self, model_runner, widen_dtype, spelling):
+        """Mixed-precision LayerNorm (e.g. CLIP f16 -> f64 -> f16) folds into
+        hip.layer_norm."""
+        shape = [1, 197, 768]
+        model = _make_decomposed_layer_norm_model(
+            shape, np.float16, spelling, widen_dtype=widen_dtype
+        )
+        rng = np.random.default_rng(1306)
         x = rng.uniform(-2, 2, shape).astype(np.float16)
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=1e-2, rtol=1e-2)
