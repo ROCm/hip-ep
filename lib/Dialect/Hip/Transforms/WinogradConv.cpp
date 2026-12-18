@@ -138,9 +138,13 @@ std::optional<bool> forcedVerdict(int64_t inC, int64_t outC, int64_t height,
 // The views of the conv input that the Winograd kernel reads in place
 // (view-read), parsed from the pass option.
 struct ViewReadKinds {
-  bool d2s = false;    // DepthToSpace, blocksize 2, DCR
+  // DepthToSpace, blocksize 2, DCR, of a source that
+  // hip-rocmlir-channels-last will store channels-last.
+  bool d2s = false;
   bool up2 = false;    // nearest 2x upsample
   bool linear = false; // a resize that is not a repeat view is a producer
+  // The smallest height x width of a channels-last tensor (the layout's).
+  int64_t minSpatial = 0;
 };
 
 ViewReadKinds parseViewReadKinds(StringRef text) {
@@ -244,6 +248,40 @@ struct ViewRead {
   SmallVector<Operation *, 4> ops;
 };
 
+bool isEligible(ConvOp conv, const ViewReadKinds &kinds, ViewRead &view);
+
+// Whether hip-rocmlir-channels-last will store `source`, the source of a
+// DepthToSpace view, channels-last: it is the result of a conv, directly or
+// through the LeakyRelu that becomes that conv's activation, nothing else
+// reads it, its channels fill whole vector loads (4 C with C a multiple of
+// 8) and it is large enough for the layout. A conv that becomes a Winograd
+// conv stores channels-last only in the shape class and not when it reads a
+// view itself. Read from a packed source the view costs twice the loads of
+// a stored input, so without this the conv is left as it is.
+bool sourceStoresChannelsLast(Value source, const ViewReadKinds &kinds) {
+  auto type = dyn_cast<RankedTensorType>(source.getType());
+  if (!type || type.getRank() != 4 || !type.hasStaticShape() ||
+      !type.getElementType().isF16() || type.getDimSize(1) % 32 != 0 ||
+      type.getDimSize(2) * type.getDimSize(3) < kinds.minSpatial)
+    return false;
+  Value value = source;
+  if (auto leaky = value.getDefiningOp<LeakyReluOp>()) {
+    if (!value.hasOneUse())
+      return false;
+    value = leaky.getInput();
+  }
+  auto conv = value.getDefiningOp<ConvOp>();
+  if (!conv || !value.hasOneUse())
+    return false;
+  ViewRead producerView;
+  if (!isEligible(conv, kinds, producerView))
+    return true; // a rocMLIR conv kernel
+  return producerView.kind == "none" &&
+         WinogradConvOp::isResidualClass(static_cast<bool>(conv.getBias()),
+                                         type.getDimSize(2), type.getDimSize(3),
+                                         type.getDimSize(1));
+}
+
 ViewRead matchViewRead(ConvOp conv, const ViewReadKinds &kinds) {
   ViewRead read;
   Value value = conv.getInput();
@@ -268,6 +306,10 @@ ViewRead matchViewRead(ConvOp conv, const ViewReadKinds &kinds) {
   }
   // A source that is itself a view would be copied for the kernel.
   if (isAbsorbedView(read.source, kinds.linear))
+    return {};
+  // The source a moved LeakyRelu will read has one reader, the view.
+  if (read.kind == "d2s" && (!sourceStoresChannelsLast(read.source, kinds) ||
+                             (read.pointwise && !read.source.hasOneUse())))
     return {};
   return read;
 }
@@ -509,7 +551,8 @@ struct WinogradConvPass : public impl::WinogradConvPassBase<WinogradConvPass> {
   using impl::WinogradConvPassBase<WinogradConvPass>::WinogradConvPassBase;
 
   void runOnOperation() override {
-    const ViewReadKinds kinds = parseViewReadKinds(viewRead);
+    ViewReadKinds kinds = parseViewReadKinds(viewRead);
+    kinds.minSpatial = viewMinSpatial;
     // Whether a conv reads a view is decided here; what it reads is matched
     // again when the conv is rewritten, because the rewrite of another conv
     // replaces values (a view's source can be that conv's result).

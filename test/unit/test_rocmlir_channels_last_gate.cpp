@@ -228,8 +228,8 @@ int main() {
   checkSetting("", 0, false);
   checkSetting("0", 0, false);
   checkSetting("off", 0, false);
-  checkSetting("1", 2, true, true);
-  checkSetting("on", 2, true, true);
+  checkSetting("1", 2, false);
+  checkSetting("on", 2, false);
   checkSetting("auto", 2, true, true);
   checkSetting(" auto ", 2, true, true);
   checkSetting("auto:65536", 65536, true, true);
@@ -249,7 +249,8 @@ int main() {
   checkKyxc("", "auto", true);
   checkKyxc("", "auto-model", true);
   checkKyxc("", "auto:0", false);
-  checkKyxc("", "256", false);
+  checkKyxc("", "256", true);
+  checkKyxc("", "1", true);
   checkKyxc("1", "256", true);
   checkKyxc(" 1 ", "auto", true);
   checkKyxc("0", "auto", false);

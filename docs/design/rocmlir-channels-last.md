@@ -1,0 +1,136 @@
+<!--
+Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+Licensed under the MIT License.
+-->
+
+# Channels-last layout between convolution kernels
+
+With `HIPDNN_EP_ROCMLIR=1`, convolutions run as rocMLIR kernels or as Winograd
+kernels. On an arch whose matrix instructions take the element type, a
+convolution is faster when its input and output are stored channels-last
+(NHWC) and its filter KYXC. The layout feature stores the tensors *between*
+convolution kernels channels-last. Nothing outside those tensors changes: the
+graph inputs and outputs, and every tensor another kind of op reads, keep the
+model's layout, and no transpose kernel is added (a kernel reads and stores
+through a transposed view, a Winograd instance has a channels-last load or
+store).
+
+## The switch
+
+`HIPDNN_EP_ROCMLIR_CHANNELS_LAST` is the one switch of the feature.
+
+| Value | Meaning |
+|---|---|
+| unset, `0`, `off` | off: the module is the one built without the feature |
+| `1`, `on` | on: every tensor the rules below qualify is stored channels-last; a kernel without a tuned row is searched at session creation like any other kernel |
+| `auto`, `auto:<n>` | on with the row gate, per edge: a tensor is stored channels-last only when its producer and readers then have tuned problem-cache rows |
+| `auto-model`, `auto-model:<n>` | the row gate for the whole model |
+| `force`, `force:<n>`, `<n>` | as `1`, with the smallest height x width `<n>` |
+
+With the switch on, every part below is on. Each part also has a variable of
+its own. Those are **debug and test overrides**: unset, the part follows the
+switch; set, it takes that value (`0` turns the part off).
+
+| Part | Override | What it does |
+|---|---|---|
+| KYXC filters | `HIPDNN_EP_ROCMLIR_KYXC` | a reader of a channels-last tensor takes its constant filter OHWI |
+| Winograd store | `HIPDNN_EP_WINOGRAD_NHWC` | a Winograd conv that only convolutions read stores channels-last |
+| Winograd load | `HIPDNN_EP_WINOGRAD_NHWC_LOAD=<channels>[:all]` | a Winograd conv loads a channels-last input |
+| carriers | `HIPDNN_EP_ROCMLIR_CL_CARRIERS=pad,resize,pool,view` | ops that keep a chain going |
+| view reads | `HIPDNN_EP_WINOGRAD_VIEW=d2s,up2[,linear]` | a Winograd conv reads the source of a view in place |
+| concat split | `HIPDNN_EP_ROCMLIR_CONCAT_SPLIT=direct|all` | a conv of a two-input concat runs as one conv per input |
+
+The artifact target records the setting and every part that is on
+(`+cl=...+kyxc+wnhwc+wload=48+clc=pad.resize.pool.view+wview=d2s.up2+csplit=all`).
+
+## Which tensors are stored channels-last
+
+`hip-rocmlir-channels-last` (after the anchor fusion, before duplicate kernels
+merge) chooses the largest set of tensors of `main_graph` in which
+
+- each tensor is rank 4 and static, of an element type the arch runs on matrix
+  cores, with channels that fill whole vector loads (C a multiple of 8 for
+  fp16) and at least the smallest height x width;
+- each tensor is produced by a **producer**: a convolution kernel that
+  computes it, a Winograd conv in the shape class of the channels-last store
+  (a bias, even H and W, K a multiple of 8, no residual, no view read), or a
+  carrier;
+- each tensor is read only by **readers that take it channels-last**: inputs
+  of convolution kernels, Winograd convs under the load rule, and carriers
+  whose result is in the set;
+- a carrier in the set reads a tensor of the set.
+
+The set is found by removing tensors that break a rule until none does.
+
+### Carriers
+
+A carrier reads and writes the tensor in the order it is stored, so it moves
+the same bytes as before and adds no copy.
+
+| Carrier | Rule | How |
+|---|---|---|
+| `hip.pad` | compile-time pads for all four axes | the pads are reordered |
+| `hip.resize` | static, keeps N and C, changes H and W | retyped; the kernel resamples the window (H, W, C) |
+| `hip.pool` | K x K stride-K average or max, K 2 or 4, no padding | `channels_last = 1`: a kernel with one 16-byte load per window position and 8 channels (`wrap_pool_tile_nhwc`) |
+| absorbed nearest view | the reader absorbed a nearest integer upsample | the repeat view is rebuilt on the channels-last argument, so the reader also gets a KYXC filter |
+
+### Winograd convs
+
+- **Store**: a Winograd conv in the class above stores `[N, H, W, K]` with one
+  vector store per pixel (`output_nhwc`).
+- **Load**: a Winograd conv in the class loads `[N, H, W, C]` with one vector
+  load per tile position (`input_nhwc`) when C is a multiple of 8 and at most
+  the limit (48, fitted: the vector load is faster up to there and slower
+  above), **and the tensor's producer, through carriers, is not a Winograd
+  conv**: a Winograd conv feeding a Winograd conv is faster channels-first on
+  both sides.
+- **View reads** (`hip-winograd-conv`, see [winograd-conv.md](winograd-conv.md)):
+  a conv behind a nearest 2x upsample reads the upsample's source in place; a
+  conv behind a DepthToSpace (blocksize 2, DCR) reads the DepthToSpace source
+  in place when that source will be stored channels-last, where the channels
+  of one position are contiguous.
+
+### The concat split
+
+A concat ends every chain: its inputs are stored into slots of one buffer,
+which only exists channels-first. `hip-split-conv-over-concat` (before the
+Winograd pass) removes the concat in front of a conv:
+`conv(concat(a, b)) = conv(a) + conv(b)`, each conv with its slice of the
+filter; the fusion takes the add and the activation into the second conv as a
+residual. Then `a` and `b` (a U-Net skip and the upsampled decoder tensor) are
+ordinary chain members: the skip can be stored channels-last, the pool that
+also reads it becomes a carrier, and the upsampled half is read through a
+view instead of being copied into the concat. The partial sum is rounded to
+the element type once more than in the single conv.
+The split takes a two-input concat whose pieces fill whole vector loads, when
+`kernel area x min(Ca, Cb) >= 72`. With `direct`, a 3x3 conv that the Winograd
+gate admits (as a whole or for one piece) is left alone.
+
+## Where a chain ends
+
+With `HIPDNN_EP_ROCMLIR_VERBOSE=1` the pass prints, for the tensors a
+convolution reads, how many are channels-last and why the others are not:
+
+```
+[channels-last] conv inputs: 41 channels-last, 9 channels-first
+[channels-last]   4 x producer hip.concat
+[channels-last]   3 x Winograd producer: hip.winograd_conv
+[channels-last]   2 x reader is not a convolution kernel: @mlir_add_max
+```
+
+The reasons name the producer that cannot store channels-last, or the first
+reader that does not take the tensor.
+
+## Tests
+
+- LIT (`test/lit/Dialect/hip-rocmlir-channels-last*.mlir`,
+  `test/lit/Transforms/test_split_conv_over_concat.mlir`,
+  `test/lit/Transforms/test_winograd_view_read.mlir`,
+  `test/lit/Conversion/hip-to-llvm/test_pool_channels_last.mlir`): each rule
+  and each carrier, with the part's pass option.
+- Unit (`test/unit/test_rocmlir_channels_last*.cpp`): the setting parser, the
+  row gate.
+- Numeric (`test/numeric/tests/test_channels_last_cube.py`,
+  `test_concat_split_rocmlir.py`, `test_conv_winograd.py`): each part against
+  the layout without it and against the CPU EP, and
+  `TestChannelsLastSwitch`: the switch alone on a U-Net step.

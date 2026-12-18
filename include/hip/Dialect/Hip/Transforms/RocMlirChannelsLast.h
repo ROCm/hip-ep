@@ -74,6 +74,9 @@ struct RocMlirChannelsLastOptions {
   // channel limit nor the producer rule above applies: the alternative here
   // is the packed view read, not a row load. Off: such a conv ends the chain.
   bool winogradViewLoad = false;
+  // Print where the chains end: the tensors a convolution reads that stay
+  // channels-first, counted by reason (stderr, "[channels-last] ...").
+  bool verbose = false;
   // Carriers keep a chain going: a hip.pad with compile-time pads between
   // two members of a chain reads and writes the tensor channels-last (its
   // pads are reordered; it moves the same bytes as before, so it adds no

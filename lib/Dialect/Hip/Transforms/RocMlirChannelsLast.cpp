@@ -41,6 +41,8 @@
 
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/StringMap.h>
+#include <llvm/Support/raw_ostream.h>
 
 namespace mlir::hip {
 #define GEN_PASS_DEF_ROCMLIRCHANNELSLASTPASS
@@ -283,19 +285,28 @@ bool isProducer(Operation *op, unsigned index, const KernelIndex &kernels,
 // part is the producer: unless winogradLoadAnyProducer, the tensor must not
 // come from a Winograd conv, directly or through carriers; a Winograd conv
 // feeding a Winograd conv stays channels-first. A conv that reads a view's
-// source in place has its own rule (winogradViewLoad).
-bool isWinogradLoadReader(WinogradConvOp conv, OpOperand &use,
-                          const RocMlirChannelsLastOptions &options) {
+// source in place has its own rule (winogradViewLoad). Returns why the conv
+// refuses the tensor, null when it takes it.
+const char *winogradLoadRefusal(WinogradConvOp conv, OpOperand &use,
+                                const RocMlirChannelsLastOptions &options) {
+  if (&use != &conv.getInputMutable())
+    return "not its input operand";
+  if (conv.getInputNhwc())
+    return "already channels-last";
   if (conv.getInputView() != "none") {
     // A view read: only the DepthToSpace source has a channels-last form
     // (winogradViewLoad). The candidate is the source [N, 4 C, H, W]; the op
     // is in the shape class already.
     auto source = dyn_cast<RankedTensorType>(use.get().getType());
-    return options.winogradViewLoad && conv.getInputView() == "d2s" &&
-           &use == &conv.getInputMutable() && !conv.getInputNhwc() && source &&
-           source.getRank() == 4 && source.hasStaticShape() &&
-           source.getDimSize(1) % 32 == 0;
+    if (!options.winogradViewLoad || conv.getInputView() != "d2s")
+      return "view read without a channels-last form";
+    if (!source || source.getRank() != 4 || !source.hasStaticShape() ||
+        source.getDimSize(1) % 32 != 0)
+      return "view source channels not a multiple of 32";
+    return nullptr;
   }
+  if (options.winogradLoadMaxChannels <= 0)
+    return "channels-last load off";
   if (!options.winogradLoadAnyProducer) {
     Value root = use.get();
     while (Operation *def = root.getDefiningOp()) {
@@ -305,22 +316,30 @@ bool isWinogradLoadReader(WinogradConvOp conv, OpOperand &use,
       root = carried;
     }
     if (root.getDefiningOp<WinogradConvOp>())
-      return false;
+      return "Winograd producer";
   }
-  if (options.winogradLoadMaxChannels <= 0 || &use != &conv.getInputMutable() ||
-      conv.getInputNhwc() || conv.getInputView() != "none" || !conv.getBias() ||
-      conv.getResidual() || conv->getNumResults() != 1)
-    return false;
+  if (!conv.getBias() || conv.getResidual() || conv->getNumResults() != 1)
+    return "no channels-last load instance (residual or no bias)";
   auto in = dyn_cast<RankedTensorType>(use.get().getType());
   auto weights = dyn_cast<RankedTensorType>(conv.getWeights().getType());
   if (!in || !weights || in.getRank() != 4 || !in.hasStaticShape() ||
       !weights.hasStaticShape())
-    return false;
+    return "shape";
   // The candidate is [N, C, H, W] while the set is being chosen.
   const int64_t channels = in.getDimSize(1);
-  return channels % 8 == 0 && channels <= options.winogradLoadMaxChannels &&
-         WinogradConvOp::isResidualClass(
-             true, in.getDimSize(2), in.getDimSize(3), weights.getDimSize(0));
+  if (channels % 8 != 0)
+    return "channels not a multiple of 8";
+  if (channels > options.winogradLoadMaxChannels)
+    return "channels above the load limit";
+  if (!WinogradConvOp::isResidualClass(true, in.getDimSize(2), in.getDimSize(3),
+                                       weights.getDimSize(0)))
+    return "not in the shape class";
+  return nullptr;
+}
+
+bool isWinogradLoadReader(WinogradConvOp conv, OpOperand &use,
+                          const RocMlirChannelsLastOptions &options) {
+  return winogradLoadRefusal(conv, use, options) == nullptr;
 }
 
 // An edge's producer: a convolution kernel dispatch, a Winograd conv or a
@@ -336,7 +355,8 @@ using Producer = std::pair<Operation *, unsigned>;
 SmallVector<Producer>
 qualifyingResults(ModuleOp module, int64_t minSpatial,
                   const RocMlirChannelsLastOptions &options,
-                  llvm::function_ref<bool(Operation *, unsigned)> allowed) {
+                  llvm::function_ref<bool(Operation *, unsigned)> allowed,
+                  llvm::raw_ostream *log = nullptr) {
   SmallVector<Producer> chosen;
   if (minSpatial <= 0)
     return chosen;
@@ -352,43 +372,51 @@ qualifyingResults(ModuleOp module, int64_t minSpatial,
           (!allowed || allowed(&op, result.getResultNumber())))
         set.insert(result);
 
-  auto holds = [&](OpResult result) {
+  // Why `result` cannot stay in the set, and the op that says so; no reason
+  // when it can.
+  struct Blocker {
+    const char *why = nullptr;
+    Operation *op = nullptr;
+  };
+  auto blocker = [&](OpResult result) -> Blocker {
     Operation *producer = result.getOwner();
     if (result.use_empty())
-      return false;
+      return {"no reader", producer};
     if (Value carried = carrierInput(producer);
         carried && !set.contains(carried))
-      return false;
+      return {"carrier of a channels-first tensor", producer};
     for (OpOperand &use : result.getUses()) {
-      if (carrierInput(use.getOwner())) {
+      Operation *owner = use.getOwner();
+      if (carrierInput(owner)) {
         if (use.getOperandNumber() == 1 /*ctx, carried tensor*/ &&
-            set.contains(use.getOwner()->getResult(0)))
+            set.contains(owner->getResult(0)))
           continue;
-        return false;
+        return {"reader does not carry it", owner};
       }
-      if (auto conv = dyn_cast<WinogradConvOp>(use.getOwner())) {
-        if (conv.getOperation() != producer &&
-            isWinogradLoadReader(conv, use, options))
-          continue;
-        return false;
+      if (auto conv = dyn_cast<WinogradConvOp>(owner)) {
+        if (owner == producer)
+          return {"reader is its producer", owner};
+        if (const char *why = winogradLoadRefusal(conv, use, options))
+          return {why, owner};
+        continue;
       }
-      auto reader = dyn_cast<RocMlirOp>(use.getOwner());
-      if (!reader || reader.getOperation() == producer ||
-          !isConvKernelOf(reader, kernels))
-        return false;
+      auto reader = dyn_cast<RocMlirOp>(owner);
+      if (!reader || owner == producer || !isConvKernelOf(reader, kernels))
+        return {"reader is not a convolution kernel", owner};
       // Only an input; an outs operand would be written in place.
       unsigned operand = use.getOperandNumber();
       unsigned firstInput = reader.getInputs().getBeginOperandIndex();
       if (operand < firstInput ||
           operand >= firstInput + reader.getInputs().size())
-        return false;
+        return {"reader writes it", owner};
       func::FuncOp readerKernel = kernels.kernelOf(reader);
       if (readerKernel.getArgumentTypes()[operand - firstInput] !=
           result.getType())
-        return false;
+        return {"reader kernel argument type", owner};
     }
-    return true;
+    return {};
   };
+  auto holds = [&](OpResult result) { return blocker(result).why == nullptr; };
   for (bool changed = true; changed;) {
     changed = false;
     for (Operation &op : mainGraph.getBody().front())
@@ -402,6 +430,64 @@ qualifyingResults(ModuleOp module, int64_t minSpatial,
     for (OpResult result : op.getResults())
       if (set.contains(result))
         chosen.push_back({&op, result.getResultNumber()});
+  if (!log)
+    return chosen;
+
+  // The tensors a convolution reads (a conv kernel's input, a Winograd conv's
+  // input) that stay channels-first, by reason: where the chains end.
+  auto nameOf = [&](Operation *op) {
+    if (auto dispatch = dyn_cast<RocMlirOp>(op)) {
+      // The kernel's fused ops: its name without the trailing index.
+      StringRef name = dispatch.getKernel();
+      return ("@" + name.take_front(name.rfind('_'))).str();
+    }
+    return op->getName().getStringRef().str();
+  };
+  auto feedsConv = [&](OpResult result) {
+    return llvm::any_of(result.getUses(), [&](OpOperand &use) {
+      if (auto conv = dyn_cast<WinogradConvOp>(use.getOwner()))
+        return &use == &conv.getInputMutable();
+      auto reader = dyn_cast<RocMlirOp>(use.getOwner());
+      return reader && isConvKernelOf(reader, kernels);
+    });
+  };
+  unsigned channelsLast = 0, channelsFirst = 0;
+  llvm::StringMap<unsigned> reasons;
+  for (Operation &op : mainGraph.getBody().front())
+    for (OpResult result : op.getResults()) {
+      // Activations only: filters are constants, destinations are empties.
+      auto type = dyn_cast<RankedTensorType>(result.getType());
+      if (!type || type.getRank() != 4 ||
+          isa<ConstantOp, tensor::EmptyOp>(op) || !feedsConv(result))
+        continue;
+      if (set.contains(result)) {
+        ++channelsLast;
+        continue;
+      }
+      ++channelsFirst;
+      std::string reason;
+      if (!isChannelsLastType(result.getType(), minSpatial, options))
+        reason = "type (element type, channels or size): " + nameOf(&op);
+      else if (!isProducer(&op, result.getResultNumber(), kernels, options))
+        reason = "producer " + nameOf(&op);
+      else if (allowed && !allowed(&op, result.getResultNumber()))
+        reason = "row gate: " + nameOf(&op);
+      else if (Blocker b = blocker(result); b.why)
+        reason = std::string(b.why) + ": " + nameOf(b.op);
+      else
+        reason = "left the set with a neighbour: " + nameOf(&op);
+      ++reasons[reason];
+    }
+  *log << "[channels-last] conv inputs: " << channelsLast << " channels-last, "
+       << channelsFirst << " channels-first\n";
+  std::vector<std::pair<unsigned, std::string>> sorted;
+  for (const auto &entry : reasons)
+    sorted.emplace_back(entry.second, entry.first().str());
+  llvm::sort(sorted, [](const auto &a, const auto &b) {
+    return a.first != b.first ? a.first > b.first : a.second < b.second;
+  });
+  for (const auto &[count, reason] : sorted)
+    *log << "[channels-last]   " << count << " x " << reason << "\n";
   return chosen;
 }
 
@@ -743,6 +829,7 @@ public:
     options.winogradLoadMaxChannels = winogradLoadMaxChannels;
     options.winogradLoadAnyProducer = winogradLoadAnyProducer;
     options.winogradViewLoad = winogradViewLoad;
+    options.verbose = verbose;
     options.commuteViews = commuteViews;
     applyRocMlirChannelsLast(
         getOperation(), minSpatial,
@@ -773,7 +860,8 @@ SmallVector<std::string> applyRocMlirChannelsLast(
     return keep(describe(producer, index));
   };
   SmallVector<Producer> chosen =
-      qualifyingResults(module, minSpatial, options, allowed);
+      qualifyingResults(module, minSpatial, options, allowed,
+                        options.verbose ? &llvm::errs() : nullptr);
   SmallVector<NhwcArgument> nhwcArguments;
   llvm::DenseMap<Operation *, ConstantOp> padCopies;
   for (auto [producer, index] : chosen)

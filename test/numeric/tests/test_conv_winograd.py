@@ -1301,11 +1301,12 @@ def _make_view_model(kind, c, k, hs, ws, leaky, stored, n=1, seed=29):
 
 
 class TestConvWinogradViewRead:
-    """HIPDNN_EP_WINOGRAD_VIEW: a Winograd conv behind a DepthToSpace (blocksize 2, DCR) or a nearest 2x upsample
-    reads the view's source in place. The kernel forms the same operands as on the stored view, so the output must
-    be bitwise equal to the same conv run on the stored view (computed here with numpy and fed as the input)."""
+    """HIPDNN_EP_WINOGRAD_VIEW=up2: a Winograd conv behind a nearest 2x upsample reads the upsample's source in
+    place. The kernel forms the same operands as on the stored view, so the output must be bitwise equal to the same
+    conv run on the stored view (computed here with numpy and fed as the input). (A DepthToSpace is read in place
+    only from a source stored channels-last: TestConvWinogradViewReadNhwcSource.)"""
 
-    @pytest.mark.parametrize("kind", ["d2s", "up2"])
+    @pytest.mark.parametrize("kind", ["up2"])
     @pytest.mark.parametrize(
         "c,k,hs,ws,leaky,n",
         [
@@ -1388,9 +1389,10 @@ def _make_d2s_chain_model(cin, c, k, hs, ws, leaky_after_view, n=1, seed=31):
 
 
 class TestConvWinogradViewReadNhwcSource:
-    """HIPDNN_EP_WINOGRAD_VIEW=d2s_nhwc with the channels-last layout: the Winograd conv behind a DepthToSpace reads
-    the source stored [N, H, W, 4 C], one vector load per tile position. The producer is a Winograd conv that stores
-    channels-last with the same values, so the output must be bitwise equal to the view read from the packed source."""
+    """HIPDNN_EP_WINOGRAD_VIEW=d2s with the channels-last layout: the Winograd conv behind a DepthToSpace reads the
+    source in place, stored [N, H, W, 4 C] by its producer (a Winograd conv here), one vector load per tile position.
+    The plain flow rounds differently (its conv behind the view is a rocMLIR conv, or its LeakyRelu runs on fp16
+    values instead of in the first conv's epilogue), so the result is close to it, not equal."""
 
     @pytest.mark.parametrize("leaky_after_view", [False, True])
     @pytest.mark.parametrize(
@@ -1407,9 +1409,8 @@ class TestConvWinogradViewReadNhwcSource:
         # Every shape here passes the Winograd gate; the batch of the last one reaches the 8-wave instance.
         model, x = _make_d2s_chain_model(cin, c, k, hs, ws, leaky_after_view, n=12 if k == 1000 else 1)
         monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "force:4")
-        monkeypatch.setenv("HIPDNN_EP_WINOGRAD_NHWC", "1")
         outputs = {}
-        for view in ("0", "d2s", "d2s_nhwc"):
+        for view in ("0", "d2s"):
             dump_dir = tmp_path / f"ir_{view}"
             dump_dir.mkdir(exist_ok=True)
             monkeypatch.setenv("HIPDNN_EP_WINOGRAD_VIEW", view)
@@ -1424,22 +1425,29 @@ class TestConvWinogradViewReadNhwcSource:
             outputs[view] = (actual[0], ops)
         if not outputs["0"][1] and not _winograd_required():
             pytest.skip("no Winograd conv in the compiled IR")
-        plain, packed, nhwc = outputs["0"], outputs["d2s"], outputs["d2s_nhwc"]
+        plain, nhwc = outputs["0"], outputs["d2s"]
         assert not any("input_view" in op for op in plain[1]), plain[1]
-        assert sum('input_view = "d2s"' in op and "input_nhwc" not in op for op in packed[1]) == 1, packed[1]
         assert sum('input_view = "d2s"' in op and "input_nhwc = true" in op for op in nhwc[1]) == 1, nhwc[1]
         assert sum("output_nhwc = true" in op for op in nhwc[1]) == 1, nhwc[1]
-        # The two view reads form the same operands: equal bit for bit. The plain flow rounds differently (its conv
-        # behind the view is a rocMLIR conv, or its LeakyRelu runs on fp16 values instead of in the first conv's
-        # epilogue), so it is close, not equal.
-        assert np.array_equal(nhwc[0], packed[0]), (
-            f"channels-last source differs from the packed source: max abs "
-            f"{np.abs(nhwc[0].astype(np.float64) - packed[0].astype(np.float64)).max():.3e}"
-        )
         ref = plain[0].astype(np.float64)
         rel = float(np.linalg.norm(nhwc[0].astype(np.float64) - ref) / max(np.linalg.norm(ref), 1e-30))
         print(f"d2s view read (channels-last source) against the plain flow: rel_l2 {rel:.3e}")
         assert rel <= 3e-3, f"rel_l2 {rel:.3e}"
+
+    def test_graph_input_source_is_not_read_in_place(self, model_runner, monkeypatch, tmp_path):
+        """A DepthToSpace of a tensor no conv produced cannot be stored channels-last: the conv behind it stays as
+        it is (from a packed source the view read costs twice the loads)."""
+        model, x = _make_view_model("d2s", 64, 64, 36, 42, False, stored=False)
+        monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "force:4")
+        monkeypatch.setenv("HIPDNN_EP_WINOGRAD_VIEW", "d2s")
+        dump_dir = tmp_path / "ir"
+        dump_dir.mkdir(exist_ok=True)
+        monkeypatch.setenv("HIPDNN_EP_IR_DUMP_PATH", str(dump_dir / "ir.mlir"))
+        monkeypatch.setenv("HIPDNN_EP_IR_DUMP_AFTER_ONLY", "1")
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
+        ir = "".join(p.read_text(encoding="utf-8", errors="replace") for p in dump_dir.glob("*.mlir"))
+        assert "input_view" not in ir, "a DepthToSpace of a graph input was read in place"
 
 
 def _make_up2_chain_model(cin, c, k, hs, ws, seed=37):

@@ -6,11 +6,13 @@
 // Verify hip-winograd-conv's view-read option: a conv behind a DepthToSpace
 // (blocksize 2, DCR) or a nearest 2x upsample becomes a hip.winograd_conv
 // with input_view that reads the view's source, and without the option (or
-// for a view the kernel has no instance for) the conv stays a hip.conv.
+// for a view the kernel has no instance for) the conv stays a hip.conv. A
+// DepthToSpace is read in place only when its source is the result of a conv
+// (which the channels-last pass then stores channels-last).
 //
 // Test cases:
-// 1. d2s            - the three DepthToSpace ops go away, the op reads S
-// 2. d2s_leaky      - a LeakyRelu between the view and the conv runs on S
+// 1. d2s            - the source is a function argument: no view read
+// 2. d2s_leaky      - the same behind a LeakyRelu: a plain Winograd conv
 // 3. up2            - a nearest 2x hip.resize goes away, the op reads S
 // 4. d2s_crd        - the CRD permutation is not the view the kernel reads
 // 5. k_not_class    - K % 8 != 0: no view instance, the conv is left alone
@@ -31,12 +33,10 @@
 // of a view is a plain Winograd conv on the LeakyRelu's result, as before).
 // OFF-NOT: input_view
 
-// CHECK-LABEL: func.func @d2s
-// CHECK-SAME: %[[S:[a-z0-9]+]]: tensor<1x256x36x42xf16>
-// CHECK-NOT: tensor.expand_shape
-// CHECK-NOT: hip.transpose
-// CHECK-NOT: hip.conv
-// CHECK: hip.winograd_conv(%{{.*}}) ins(%[[S]], %{{.*}}, %{{.*}} : tensor<1x256x36x42xf16>, tensor<64x64x3x3xf16>, tensor<64xf16>) outs(%{{.*}} : tensor<1x64x72x84xf16>) {activation = "leaky_relu", alpha = 1.{{0*}}e-01 : f64, input_view = "d2s"}
+// CHECK-LABEL: func.func @d2s(
+// CHECK-NOT: hip.winograd_conv
+// CHECK: hip.transpose
+// CHECK: hip.conv
 func.func @d2s(%ctx: !hip.context, %s: tensor<1x256x36x42xf16>)
     -> tensor<1x64x72x84xf16> {
   %w = hip.constant {value = dense<0.5> : tensor<64x64x3x3xf16>} : tensor<64x64x3x3xf16>
@@ -61,12 +61,11 @@ func.func @d2s(%ctx: !hip.context, %s: tensor<1x256x36x42xf16>)
 
 // -----
 
-// CHECK-LABEL: func.func @d2s_leaky
-// CHECK-SAME: %[[S:[a-z0-9]+]]: tensor<1x320x36x42xf16>
-// CHECK-NOT: hip.transpose
-// CHECK: %[[L:.*]] = hip.leaky_relu(%{{.*}}) ins(%[[S]] : tensor<1x320x36x42xf16>) outs(%{{.*}} : tensor<1x320x36x42xf16>) {alpha = 2.{{0*}}e-01 : f64}
-// CHECK-NOT: hip.conv
-// CHECK: hip.winograd_conv(%{{.*}}) ins(%[[L]], %{{.*}}, %{{.*}} : tensor<1x320x36x42xf16>, tensor<80x80x3x3xf16>, tensor<80xf16>) outs(%{{.*}} : tensor<1x80x72x84xf16>) {input_view = "d2s"}
+// CHECK-LABEL: func.func @d2s_leaky(
+// CHECK: hip.transpose
+// CHECK: %[[L:.*]] = hip.leaky_relu(%{{.*}}) ins(%{{.*}} : tensor<1x80x72x84xf16>)
+// CHECK: hip.winograd_conv(%{{.*}}) ins(%[[L]], %{{.*}}, %{{.*}} : tensor<1x80x72x84xf16>, tensor<80x80x3x3xf16>, tensor<80xf16>) outs(%{{.*}} : tensor<1x80x72x84xf16>)
+// CHECK-NOT: input_view
 func.func @d2s_leaky(%ctx: !hip.context, %s: tensor<1x320x36x42xf16>)
     -> tensor<1x80x72x84xf16> {
   %w = hip.constant {value = dense<0.5> : tensor<80x80x3x3xf16>} : tensor<80x80x3x3xf16>
@@ -207,7 +206,7 @@ func.func @linear(%ctx: !hip.context, %s: tensor<1x64x36x42xf16>)
 
 // -----
 
-// CHECK-LABEL: func.func @conv_d2s
+// CHECK-LABEL: func.func @conv_d2s(
 // CHECK-NOT: hip.conv
 // CHECK-NOT: hip.transpose
 // CHECK: %[[S:.*]] = hip.winograd_conv(%{{.*}}) ins(%{{.*}}, %{{.*}}, %{{.*}} : tensor<1x64x36x42xf16>, tensor<256x64x3x3xf16>, tensor<256xf16>) outs(%{{.*}} : tensor<1x256x36x42xf16>) {activation = "leaky_relu", alpha = 2.{{0*}}e-01 : f64}

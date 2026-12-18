@@ -685,6 +685,7 @@ void mlir::hip::addRocMlirFusionAnchorPasses(
   if (winograd) {
     WinogradConvPassOptions winogradOptions;
     winogradOptions.viewRead = extra.winogradViewRead;
+    winogradOptions.viewMinSpatial = extra.winogradViewMinSpatial;
     pm.addNestedPass<func::FuncOp>(createWinogradConvPass(winogradOptions));
   }
   pm.addNestedPass<func::FuncOp>(createRocMlirMaxPoolAsViewsPass());
@@ -721,8 +722,7 @@ mlir::hip::parseRocMlirChannelsLastSetting(llvm::StringRef value) {
   if (value.empty() || value == "0" || value.equals_insensitive("off") ||
       value.equals_insensitive("false") || value.equals_insensitive("no"))
     return setting;
-  if (value == "1" || value.equals_insensitive("on") || value == "auto" ||
-      value == "auto-model") {
+  if (value == "auto" || value == "auto-model") {
     setting.minSpatial = kRocMlirChannelsLastGatedMinSpatial;
     setting.gated = true;
     setting.perEdge = value != "auto-model";
@@ -735,7 +735,7 @@ mlir::hip::parseRocMlirChannelsLastSetting(llvm::StringRef value) {
     setting.perEdge = setting.gated && !perModel;
     return setting;
   }
-  if (value == "force") {
+  if (value == "1" || value.equals_insensitive("on") || value == "force") {
     setting.minSpatial = kRocMlirChannelsLastGatedMinSpatial;
     return setting;
   }
@@ -750,7 +750,7 @@ bool mlir::hip::parseRocMlirKyxcFilters(
   if (channelsLast.minSpatial <= 0)
     return false;
   if (value.empty())
-    return channelsLast.gated;
+    return true;
   return !(value.equals_insensitive("0") || value.equals_insensitive("off") ||
            value.equals_insensitive("false") || value.equals_insensitive("no"));
 }

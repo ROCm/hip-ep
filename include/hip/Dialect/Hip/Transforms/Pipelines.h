@@ -179,6 +179,9 @@ struct RocMlirFusionExtraOptions {
   /// hip-winograd-conv's view-read: the kinds of conv inputs a Winograd
   /// kernel reads in place from the source of a view. Empty: none.
   std::string winogradViewRead;
+  /// hip-winograd-conv's view-min-spatial: the channels-last layout's
+  /// smallest height x width, for a d2s source.
+  int64_t winogradViewMinSpatial = 0;
   /// hip-split-conv-over-concat: "" (the pass does not run), "direct" (it
   /// leaves the convs the Winograd gate admits alone) or "all".
   std::string concatSplit;
@@ -206,19 +209,20 @@ void addRocMlirFusionAnchorPasses(
 void addRocMlirFusionFinishPasses(OpPassManager &pm);
 void addRocMlirFusionReportPass(OpPassManager &pm, llvm::StringRef reportPath);
 
-/// The min-spatial of the gated channels-last layout. The row gate, not a size
-/// floor, decides which tensors go NHWC: a key without a tuned row stays NCHW.
+/// The default min-spatial of the channels-last layout. The pass's rules, and
+/// with "auto" the row gate, decide which tensors go NHWC, not a size floor.
 constexpr int64_t kRocMlirChannelsLastGatedMinSpatial = 2;
 
 /// HIPDNN_EP_ROCMLIR_CHANNELS_LAST as the provider reads it. Unset, empty, "0"
-/// and "off" keep NCHW: the module is the one built without the pass. "1",
-/// "on" and "auto" are the gated layout: a tensor between two convolution
-/// kernels is stored NHWC only when its producer and its readers then have
-/// tuned problem-cache rows, per edge ("auto:<n>" sets the smallest height x
-/// width). "auto-model" / "auto-model:<n>" gate the whole model instead: NHWC
-/// only when every kernel the pass changes has a row. "force" / "force:<n>" /
-/// "<n>" (n >= 2) store every qualifying tensor NHWC without the row gate
-/// (measurement only).
+/// and "off" keep NCHW: the module is the one built without the pass. "1" and
+/// "on" turn the layout on: every tensor the pass's rules qualify is stored
+/// NHWC, and a kernel without a tuned row is searched at session creation
+/// like any other ("force" is the same; "force:<n>" / "<n>", n >= 2, also set
+/// the smallest height x width). "auto" adds the row gate: a tensor between
+/// two convolution kernels is stored NHWC only when its producer and its
+/// readers then have tuned problem-cache rows, per edge ("auto:<n>" sets the
+/// smallest height x width). "auto-model" / "auto-model:<n>" gate the whole
+/// model instead: NHWC only when every kernel the pass changes has a row.
 struct RocMlirChannelsLastSetting {
   int64_t minSpatial = 0;
   bool gated = false;
@@ -228,10 +232,10 @@ RocMlirChannelsLastSetting
 parseRocMlirChannelsLastSetting(llvm::StringRef value);
 
 /// HIPDNN_EP_ROCMLIR_KYXC as the provider reads it: whether a convolution that
-/// reads an NHWC tensor also takes its constant filter KYXC. Unset: on with
-/// the gated layout (the gate keeps a reader's KCYX filter when its KYXC key
-/// has no row), off with the ungated one. "0" / "off": off. Anything else: on.
-/// Always off when channels-last is off.
+/// reads an NHWC tensor also takes its constant filter KYXC. Unset: on (with
+/// the row gate, a reader keeps its KCYX filter when its KYXC key has no
+/// row). "0" / "off": off. Anything else: on. Always off when channels-last
+/// is off.
 bool parseRocMlirKyxcFilters(llvm::StringRef value,
                              const RocMlirChannelsLastSetting &channelsLast);
 
