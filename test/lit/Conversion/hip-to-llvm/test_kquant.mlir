@@ -12,7 +12,12 @@
 // CHECK: llvm.call @wrap_quantize_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64) -> i32
 // CHECK: llvm.call @wrap_skip_rms_norm_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, f32) -> i32
 // CHECK: llvm.call @wrap_kquant_matmul_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64) -> i32
-// CHECK: llvm.call @wrap_kquant_swiglu_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i32
+// CHECK: llvm.mlir.constant(512 : i64)
+// CHECK-NEXT: llvm.mlir.constant(3 : i64)
+// CHECK-NEXT: llvm.mlir.constant(0 : i64)
+// CHECK-NEXT: llvm.mlir.constant(2 : i64)
+// CHECK-NEXT: %[[GELU:.*]] = llvm.mlir.constant(1 : i64) : i64
+// CHECK: llvm.call @wrap_kquant_swiglu_q8_1({{.*}}, %[[GELU]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i32
 // CHECK: llvm.call @wrap_kquant_matmul({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64) -> i32
 func.func @projections(
     %ctx: !hip.context, %x: memref<1x1x?x512xf32, 1>,
@@ -35,7 +40,8 @@ func.func @projections(
     ins(%q, %q4, %q6 : memref<1x1x?x576xui8, 1>, memref<864xui8, 1>,
         memref<1260xui8, 1>)
     outs(%y : memref<1x1x?x3xf32, 1>)
-    {K = 512 : i64, N = 3 : i64, gate_format = "q4_k", up_format = "q6_k"}
+    {K = 512 : i64, N = 3 : i64, gate_format = "q4_k", up_format = "q6_k",
+     activation = "gelu_tanh"}
   hip.kquant_matmul(%ctx)
     ins(%x, %q5 : memref<1x1x?x512xf32, 1>, memref<1056xui8, 1>)
     outs(%y : memref<1x1x?x3xf32, 1>)
@@ -47,7 +53,7 @@ func.func @projections(
 // CHECK-LABEL: llvm.func @attention
 // CHECK: %[[NULL:.*]] = llvm.mlir.zero : !llvm.ptr
 // CHECK: %[[ZERO:.*]] = llvm.mlir.constant(0 : i64) : i64
-// CHECK: llvm.call @wrap_token_major_gqa({{.*}}, %[[NULL]], %[[ZERO]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, f32, !llvm.ptr, i64) -> i32
+// CHECK: llvm.call @wrap_token_major_gqa({{.*}}, %[[NULL]], %[[ZERO]], %{{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, f32, !llvm.ptr, i64, !llvm.ptr) -> i32
 func.func @attention(
     %ctx: !hip.context, %q: memref<1x?x8x64xf32, 1>,
     %k: memref<1x?x2x64xf16, 1>, %v: memref<1x?x2x64xf16, 1>,
@@ -70,13 +76,25 @@ func.func @format_id(%ctx: !hip.context, %x: memref<4x512xf32, 1>,
   return
 }
 
+// Every format's id is its HIP_KQUANT_FORMATS entry's: mxfp4 is 9, in
+// 32-value blocks of 17 bytes.
+// CHECK-LABEL: llvm.func @format_id_mxfp4
+// CHECK: %[[FORMAT:.*]] = llvm.mlir.constant(9 : i64) : i64
+// CHECK: llvm.call @wrap_kquant_matmul({{.*}}, %[[FORMAT]])
+func.func @format_id_mxfp4(%ctx: !hip.context, %x: memref<4x96xf32, 1>,
+                           %w: memref<153xui8, 1>, %y: memref<4x3xf32, 1>) {
+  hip.kquant_matmul(%ctx) ins(%x, %w : memref<4x96xf32, 1>, memref<153xui8, 1>)
+    outs(%y : memref<4x3xf32, 1>) {K = 96 : i64, N = 3 : i64, format = "mxfp4"}
+  return
+}
+
 // The routed products take the tokens and activation routes from the
 // activation, the selected routes from the expert ids, and the experts, N, K
 // and the formats from the operation.
 // CHECK-LABEL: llvm.func @routed
-// CHECK: llvm.call @wrap_kquant_mul_mat_id_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64) -> i32
-// CHECK: llvm.call @wrap_kquant_mul_mat_id_swiglu_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64) -> i32
-// CHECK: llvm.call @wrap_kquant_mul_mat_id_weighted_sum_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64) -> i32
+// CHECK: llvm.call @wrap_kquant_mul_mat_id_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, !llvm.ptr) -> i32
+// CHECK: llvm.call @wrap_kquant_mul_mat_id_swiglu_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, !llvm.ptr, !llvm.ptr, f32, f32, f32) -> i32
+// CHECK: llvm.call @wrap_kquant_mul_mat_id_weighted_sum_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, !llvm.ptr) -> i32
 func.func @routed(
     %ctx: !hip.context, %q: memref<1x?x1x576xui8, 1>,
     %qr: memref<1x?x2x576xui8, 1>, %q4: memref<1728xui8, 1>,
@@ -99,6 +117,23 @@ func.func @routed(
         memref<1x1x?x2xi32, 1>, memref<1x1x?x2xf32, 1>)
     outs(%z : memref<1x1x?x3xf32, 1>)
     {K = 512 : i64, N = 3 : i64, expert_count = 2 : i64, format = "q6_k"}
+  return
+}
+
+// A packed table's rows: the indices' element count, the table's rows, K and
+// the format's id (Q8_0, 3).
+// CHECK-LABEL: llvm.func @packed_rows
+// CHECK: %[[ROWS:.*]] = llvm.mlir.constant(10 : i64) : i64
+// CHECK-NEXT: %[[WIDTH:.*]] = llvm.mlir.constant(256 : i64) : i64
+// CHECK-NEXT: %[[THREE:.*]] = llvm.mlir.constant(3 : i64) : i64
+// CHECK: llvm.call @wrap_kquant_get_rows(%arg0, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %[[ROWS]], %[[WIDTH]], %[[THREE]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64) -> i32
+func.func @packed_rows(%ctx: !hip.context, %table: memref<2720xui8, 1>,
+                       %ids: memref<1x1x1x?xi32, 1>,
+                       %rows: memref<1x1x?x256xf32, 1>) {
+  hip.kquant_get_rows(%ctx) ins(%table, %ids : memref<2720xui8, 1>,
+                                memref<1x1x1x?xi32, 1>)
+    outs(%rows : memref<1x1x?x256xf32, 1>)
+    {K = 256 : i64, N = 10 : i64, format = "q8_0"}
   return
 }
 

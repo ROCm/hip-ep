@@ -13,7 +13,8 @@ test/lit/
 ├── Conversion/          # Dialect conversion passes
 │   ├── onnx-to-hip/     # ONNX → HIP lowering tests
 │   ├── hip-to-llvm/     # HIP → LLVM lowering tests
-│   └── hip-to-tosa/     # HIP → TOSA lowering tests
+│   ├── hip-to-tosa/     # HIP → TOSA lowering tests
+│   └── tosa-to-rock/    # TOSA → rock steps of hip-ep (builds with rocMLIR)
 ├── Dialect/             # Dialect verifiers, folders, shape inference
 ├── Transforms/          # MLIR transformation passes
 │   ├── AssignOpStateSlots/   # Op-state slot assignment
@@ -174,6 +175,9 @@ Test dialect conversion passes that lower operations from one dialect to another
 - **hip-to-llvm/**: lowering to the LLVM dialect (HIP ops become
   `llvm.call @wrap_*` runtime calls).
 - **hip-to-tosa/**: HIP → TOSA lowering.
+- **tosa-to-rock/**: the hip-ep steps from TOSA to rock, in front of the
+  rocMLIR high-level pipeline. They exist only in a build with rocMLIR, so each
+  test has `REQUIRES: hip_rocmlir`.
 
 ### Transform Tests (`Transforms/`)
 

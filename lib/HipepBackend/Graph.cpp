@@ -5,9 +5,11 @@
 
 #include "Graph.h"
 
+#include "llvm/ADT/Sequence.h"
 #include <algorithm>
 #include <cstring>
 #include <map>
+#include <set>
 #include <stdexcept>
 
 namespace hipep_backend {
@@ -94,18 +96,78 @@ Graph::Graph(const hipep_backend_split_desc &desc) {
     if (t.role == HIPEP_BACKEND_ROLE_KV_CACHE)
       tensors.caches.insert(&x);
   }
+  // A node that nothing in the split reads is a result its caller reads,
+  // whether or not the caller marked it: ggml builds a graph of what its
+  // results need, so such a node is one of them. (An encoder's caller may
+  // read its last node without marking it an output; unexported, the code
+  // would compute nothing of it.) A view's result is the node it views; a
+  // write into outside memory (a cache's rows) is the caller's to mark.
+  {
+    std::set<const hip::ggml::Tensor *> read;
+    for (const hip::ggml::Tensor *node : split.nodes)
+      for (const hip::ggml::Tensor *source : node->src)
+        // An operation that is its own operand (a cast's destination) does
+        // not read itself.
+        if (source != nullptr && source != node)
+          read.insert(source);
+    std::map<const hip::ggml::Tensor *, size_t> position;
+    for (size_t i = 0; i < split.nodes.size(); ++i)
+      position.emplace(split.nodes[i], i);
+    auto isView = [](const hip::ggml::Tensor *t) {
+      return t->op == "VIEW" || t->op == "RESHAPE" || t->op == "PERMUTE" ||
+             t->op == "TRANSPOSE";
+    };
+    for (const hip::ggml::Tensor *node : split.nodes) {
+      if (read.count(node) != 0)
+        continue;
+      const hip::ggml::Tensor *viewed = node;
+      while (isView(viewed) && viewed->src[0] != nullptr)
+        viewed = viewed->src[0];
+      auto found = position.find(viewed);
+      if (found != position.end() && !isView(viewed) &&
+          viewed->viewSrc == nullptr)
+        split.exported[found->second] = true;
+    }
+  }
   // Tensors of no elements (a chunk's rows of no logits, and all made of
   // them): one row, the code of one row's. The split is computable only when
   // nothing of elements reads them.
   // (Sources first: a view's source is one row before it is.)
+  // A write of nothing (llama.cpp zeroing no recurrent state, copying no
+  // extra states), and the views of nothing only such writes read, stay as
+  // they are: the code writes nothing for them.
+  std::set<const hip::ggml::Tensor *> inert;
+  for (hip::ggml::Tensor &tensor : storage_)
+    if (hip::ggml::nelements(tensor) == 0 &&
+        (tensor.op == "VIEW" || tensor.op == "RESHAPE" ||
+         ((tensor.op == "CPY" || tensor.op == "FILL") &&
+          tensor.viewSrc != nullptr)))
+      inert.insert(&tensor);
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (hip::ggml::Tensor &reader : storage_)
+      for (const hip::ggml::Tensor *source : reader.src)
+        if (source != nullptr && inert.count(source) != 0 &&
+            inert.count(&reader) == 0)
+          changed = inert.erase(source) != 0 || changed;
+  }
   std::vector<const hip::ggml::Tensor *> emptyTensors;
   for (hip::ggml::Tensor &tensor : storage_) {
     hip::ggml::Tensor *x = &tensor;
-    if (hip::ggml::nelements(*x) != 0)
+    if (hip::ggml::nelements(*x) != 0 || inert.count(x) != 0)
       continue;
-    if (hip::ggml::typeLayout(x->type)->blockElements != 1 || x->viewOffs != 0)
+    // A view at an offset into what is itself made one row (an expert slot
+    // of a layer's routed rows, when the step keeps none of them) stays
+    // inside that row.
+    const bool insidePadded =
+        x->viewOffs != 0 && x->viewSrc != nullptr &&
+        std::find(emptyTensors.begin(), emptyTensors.end(), x->viewSrc) !=
+            emptyTensors.end();
+    if (hip::ggml::typeLayout(x->type)->blockElements != 1 ||
+        (x->viewOffs != 0 && !insidePadded))
       throw std::runtime_error(
-          "a quantized tensor, or a view inside another, of no elements");
+          "a quantized tensor, or a view inside another, of no elements (" +
+          x->op + " " + x->name + ")");
     int first = -1;
     for (int d = 0; d < 4; ++d)
       if (x->ne[d] == 0) {
@@ -122,6 +184,18 @@ Graph::Graph(const hipep_backend_split_desc &desc) {
       // The strides past the first extent of none are its multiples.
       for (int d = first + 1; d < 4; ++d)
         x->nb[d] = x->nb[d - 1] * static_cast<size_t>(x->ne[d - 1]);
+    }
+    if (insidePadded) {
+      size_t reach = x->viewOffs + x->nb[0];
+      for (int d : llvm::seq<int>(4))
+        reach += static_cast<size_t>(x->ne[d] - 1) * x->nb[d];
+      size_t room = x->viewSrc->nb[0];
+      for (int d : llvm::seq<int>(4))
+        room += static_cast<size_t>(x->viewSrc->ne[d] - 1) * x->viewSrc->nb[d];
+      if (reach > room)
+        throw std::runtime_error("a view of no elements outside the row its "
+                                 "source is made (" +
+                                 x->name + ")");
     }
     emptyTensors.push_back(x);
   }

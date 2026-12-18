@@ -55,6 +55,53 @@ add_test(NAME RuntimeLoweringContractsUnit
   COMMAND test-runtime-lowering-contracts
 )
 
+# describeAttention reads every form of hip.multi_head_attention and refuses
+# the malformed ones. LIT cannot check the fields of the description, which no
+# pass prints.
+add_executable(test-attention-desc test_attention_desc.cpp)
+
+target_compile_features(test-attention-desc PRIVATE cxx_std_17)
+
+target_include_directories(test-attention-desc PRIVATE
+  ${CMAKE_SOURCE_DIR}/include
+  ${CMAKE_BINARY_DIR}/include
+  ${MLIR_INCLUDE_DIRS}
+  ${LLVM_INCLUDE_DIRS}
+)
+
+target_link_libraries(test-attention-desc PRIVATE
+  HipDialectIR
+  MLIRParser
+)
+
+add_test(NAME AttentionDescUnit COMMAND test-attention-desc)
+
+set_target_properties(test-attention-desc PROPERTIES
+  FOLDER "mlir/Test/Unit"
+)
+
+# The implementation_attrs of the attention tosa.custom op are text that two
+# libraries read: the codec must round-trip every setting and refuse every
+# other text. It needs nothing of MLIR's IR.
+add_executable(test-tosa-attention-attrs test_tosa_attention_attrs.cpp)
+
+target_compile_features(test-tosa-attention-attrs PRIVATE cxx_std_17)
+
+target_include_directories(test-tosa-attention-attrs PRIVATE
+  ${CMAKE_SOURCE_DIR}/include
+  ${LLVM_INCLUDE_DIRS}
+)
+
+target_link_libraries(test-tosa-attention-attrs PRIVATE
+  HipToTosa
+)
+
+add_test(NAME TosaAttentionAttrsUnit COMMAND test-tosa-attention-attrs)
+
+set_target_properties(test-tosa-attention-attrs PROPERTIES
+  FOLDER "mlir/Test/Unit"
+)
+
 #=============================================================================
 # ONNX-dtype -> MLIR-type mapping unit test (GPU-free).
 #=============================================================================
@@ -219,9 +266,12 @@ set_target_properties(test-hip-device-selection PROPERTIES
   FOLDER "mlir/Test/Compiler"
 )
 
-# GPU-free rocMLIR checks: elementwise pipeline selection, how the target
-# (arch, rock.num_cu, artifact suffixes) is resolved, and how the rocmlir /
-# rocmlir_autotune provider options combine with their env vars.
+# GPU-free rocMLIR checks: elementwise pipeline selection, the lowering of
+# hip.multi_head_attention to rock.attention, the attention kernel from the
+# fusion to its binary or back to the hip op, how the target
+# (arch, rock.num_cu, artifact suffixes) is resolved, how the rocmlir /
+# rocmlir_autotune provider options combine with their env vars, and the
+# Winograd shape rule's picks.
 if(ENABLE_ROCMLIRTRITON)
   if(CMAKE_LINK_GROUP_USING_RESCAN_SUPPORTED)
     set(_rocmlir_link_closure "$<LINK_GROUP:RESCAN,${HIPDNN_ROCMLIR_LINK_LIBS}>")
@@ -231,8 +281,11 @@ if(ENABLE_ROCMLIRTRITON)
 
   foreach(_rocmlir_test IN ITEMS
       "test-rocmlir-elementwise-pipeline;test_rocmlir_elementwise_pipeline.cpp;RocMlirElementwisePipelineUnit"
+      "test-rocmlir-attention-lowering;test_rocmlir_attention_lowering.cpp;RocMlirAttentionLoweringUnit"
+      "test-rocmlir-attention-kernel;test_rocmlir_attention_kernel.cpp;RocMlirAttentionKernelUnit"
       "test-rocmlir-target;test_rocmlir_target.cpp;RocMlirTargetUnit"
-      "test-rocmlir-settings;test_rocmlir_settings.cpp;RocMlirSettingsUnit")
+      "test-rocmlir-settings;test_rocmlir_settings.cpp;RocMlirSettingsUnit"
+      "test-winograd-rule;test_winograd_rule.cpp;WinogradRuleUnit")
     list(GET _rocmlir_test 0 _target)
     list(GET _rocmlir_test 1 _source)
     list(GET _rocmlir_test 2 _ctest_name)
@@ -249,6 +302,9 @@ if(ENABLE_ROCMLIRTRITON)
       HipDialectIR
       HipDialectTransforms
       HipToTosa
+      # HipDialectTransforms (Pipelines.cpp) needs pluginPassesForSlot; with GNU ld
+      # static archives resolve left to right, so repeat LibHipCompiler here.
+      LibHipCompiler
       "${_rocmlir_link_closure}"
       MLIRIR
       MLIRParser

@@ -54,12 +54,15 @@ bool allowsInputView(Operation *op);
 bool allowsForwardView(Operation *op);
 
 /// Where input absorption starts, with whether each root may take a pointwise
-/// prologue.
+/// prologue. An attention reads its query, key and value as activations, and
+/// its projection bias, key padding mask and attention bias through views
+/// only.
 SmallVector<std::pair<Value, bool>> getInputRoots(Operation *anchor);
 
 /// About how many times the anchor loads each activation element: once for
 /// each filter tap that covers it, and once for each tile of output columns.
-/// The tile width is a typical rocMLIR value; the estimate only ranks anchors.
+/// An attention loads each key and value once for each tile of queries. The
+/// tile width is a typical rocMLIR value; the estimate only ranks anchors.
 int64_t estimateActivationReloads(Operation *anchor);
 
 /// The most full-size prologue loads, times the anchor's activation reloads,
@@ -77,8 +80,17 @@ int64_t countFullSizeLoads(ArrayRef<Value> inputs, int64_t resultSize);
 bool fitsPrologueLoadBudget(int64_t fullLoads, int64_t moduleLoads,
                             int64_t reloads);
 
-/// Anchors that own a forward chain once they are in the graph.
+/// The convolution, matmul and gemm anchors: they read their operands through
+/// views and own a forward chain once they are in the graph. An attention
+/// anchor (isAttentionAnchor) plans its kernel the same way but is not one of
+/// them: it is an anchor only with the fusion's `attention` option, which the
+/// passes that run before the anchor fusion do not read.
 bool isAnchorOp(Operation *op);
+
+/// A hip.multi_head_attention that anchors a rocMLIR kernel:
+/// convert-hip-to-tosa converts it (describeRockAttention), and its result
+/// buffer is a tensor.empty, which the kernel clones.
+bool isAttentionAnchor(Operation *op);
 
 /// Anchors whose result is computed in integers, so the dequantize, pointwise,
 /// and quantize ops after it can run in its epilogue.

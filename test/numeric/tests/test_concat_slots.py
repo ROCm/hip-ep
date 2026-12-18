@@ -162,7 +162,143 @@ def _misaligned_slot_model(dtype, c=4, lead=5, side=3, spatial=15, seed=19):
     )
 
 
+def _cropped_upsample_model(dtype, c=8, height=6, width=7, levels=2, seed=37):
+    """A thf-gnet style decoder: ConvTranspose k=4, s=2, pads 1 into a concat.
+
+    up    = leaky(ConvTranspose(deep, k=4, s=2, p=1))   [1, c, 2h, 2w]
+    out   = leaky(conv(concat([up, skip])))
+
+    The ConvTranspose becomes a depth-to-space conv over [h + 1, w + 1] whose
+    output drops a one-pixel border before the concat; the kernel stores the
+    cropped result straight into its slot. Two levels chain the pattern, and
+    the odd width puts the crop off any vector boundary.
+    """
+    g = _Graph(dtype, seed)
+    skips = []
+    x = "input"
+    for level in range(levels):
+        x = g.conv(x, c, c)
+        x = g.op("LeakyRelu", [x], alpha=0.2)
+        skips.append(x)
+        x = g.op("MaxPool", [x], kernel_shape=[2, 2], strides=[2, 2])
+    deep = g.op("LeakyRelu", [g.conv(x, c, c)], alpha=0.2)
+    for level in reversed(range(levels)):
+        name = f"t{len(g.nodes)}"
+        bound = 1.0 / np.sqrt(c * 16)
+        w = g.rng.uniform(-bound, bound, [c, c, 4, 4]).astype(dtype)
+        b = g.rng.uniform(-0.1, 0.1, [c]).astype(dtype)
+        g.inits += [
+            numpy_helper.from_array(w, name=f"{name}_w"),
+            numpy_helper.from_array(b, name=f"{name}_b"),
+        ]
+        g.nodes.append(
+            helper.make_node(
+                "ConvTranspose",
+                [deep, f"{name}_w", f"{name}_b"],
+                [name],
+                kernel_shape=[4, 4],
+                strides=[2, 2],
+                pads=[1, 1, 1, 1],
+            )
+        )
+        up = g.op("LeakyRelu", [name], alpha=0.2)
+        cat = g.op("Concat", [up, skips[level]], axis=1)
+        deep = g.op("LeakyRelu", [g.conv(cat, 2 * c, c)], alpha=0.2)
+    _rename_output(g, deep, "out")
+    side = 2**levels
+    return g.model(
+        [("input", [1, c, height * side, width * side])],
+        [("out", [1, c, height * side, width * side])],
+    )
+
+
+def _slice(g, x, starts, ends, axes):
+    return g.op(
+        "Slice",
+        [
+            x,
+            g.const(np.array(starts, dtype=np.int64)),
+            g.const(np.array(ends, dtype=np.int64)),
+            g.const(np.array(axes, dtype=np.int64)),
+        ],
+    )
+
+
+def _split_k_crop_model(dtype, rows=64, depth=2048, cols=32, extra=16, seed=43):
+    """A split-K matmul whose cropped result fills a concat slot.
+
+    [1, rows, depth] x [depth, cols]: cols <= 64 and depth >= 16 * cols, so
+    the matmul relies on split-K. The bias add is a split-K epilogue op; the
+    crop of one column on each side joins the kernel after it.
+    """
+    g = _Graph(dtype, seed)
+    bound = 1.0 / np.sqrt(depth)
+    w = g.const(g.rng.uniform(-bound, bound, [depth, cols]).astype(dtype))
+    b = g.const(g.rng.uniform(-0.1, 0.1, [cols]).astype(dtype))
+    y = g.op("Add", [g.op("MatMul", ["input", w]), b])
+    crop = _slice(g, y, [1], [cols - 1], [2])
+    cat = g.op("Concat", [crop, "skip"], axis=1)
+    out = g.op("Relu", [cat])
+    _rename_output(g, out, "out")
+    return g.model(
+        [("input", [1, rows, depth]), ("skip", [1, extra, cols - 2])],
+        [("out", [1, rows + extra, cols - 2])],
+    )
+
+
+def _nhwc_crop_model(dtype, c=8, height=10, width=13, seed=47):
+    """A channels-last conv whose cropped NHWC result fills a concat slot.
+
+    NHWC input -> transpose -> conv -> leaky -> transpose to NHWC -> crop one
+    pixel of border -> concat with an NHWC skip on the channel axis -> conv.
+    """
+    g = _Graph(dtype, seed)
+    x = g.op("Transpose", ["input"], perm=[0, 3, 1, 2])
+    y = g.op("LeakyRelu", [g.conv(x, c, c)], alpha=0.2)
+    y = g.op("Transpose", [y], perm=[0, 2, 3, 1])
+    crop = _slice(g, y, [1, 1], [height - 1, width - 1], [1, 2])
+    cat = g.op("Concat", [crop, "skip"], axis=3)
+    z = g.op("Transpose", [cat], perm=[0, 3, 1, 2])
+    out = g.op("LeakyRelu", [g.conv(z, 2 * c, c)], alpha=0.2)
+    _rename_output(g, out, "out")
+    return g.model(
+        [("input", [1, height, width, c]), ("skip", [1, height - 2, width - 2, c])],
+        [("out", [1, c, height - 2, width - 2])],
+    )
+
+
 class TestConcatSlots:
+    @pytest.mark.parametrize("dtype", _DTYPES, ids=["fp32", "fp16"])
+    def test_cropped_upsample(self, model_runner, dtype):
+        """A cropped ConvTranspose (k=4, s=2, p=1) writes its concat slot."""
+        model = _cropped_upsample_model(dtype)
+        x = np.random.default_rng(41).uniform(-1, 1, [1, 8, 24, 28]).astype(dtype)
+        actual, expected = model_runner.run_sample(model, [x], reference="cpu")
+        tol = _TOL[dtype]
+        compare_outputs(actual, expected, atol=tol, rtol=tol, cos_threshold=0.9999)
+
+    @pytest.mark.parametrize("dtype", _DTYPES, ids=["fp32", "fp16"])
+    def test_split_k_crop(self, model_runner, dtype):
+        """A split-K matmul with a crop in its epilogue writes its slot."""
+        model = _split_k_crop_model(dtype)
+        rng = np.random.default_rng(53)
+        x = rng.uniform(-1, 1, [1, 64, 2048]).astype(dtype)
+        skip = rng.uniform(-1, 1, [1, 16, 30]).astype(dtype)
+        actual, expected = model_runner.run_sample(model, [x, skip], reference="cpu")
+        tol = _TOL[dtype]
+        compare_outputs(actual, expected, atol=tol, rtol=tol, cos_threshold=0.9999)
+
+    @pytest.mark.parametrize("dtype", _DTYPES, ids=["fp32", "fp16"])
+    def test_nhwc_crop(self, model_runner, dtype):
+        """A channels-last conv with a crop in its epilogue writes its slot."""
+        model = _nhwc_crop_model(dtype)
+        rng = np.random.default_rng(59)
+        x = rng.uniform(-1, 1, [1, 10, 13, 8]).astype(dtype)
+        skip = rng.uniform(-1, 1, [1, 8, 11, 8]).astype(dtype)
+        actual, expected = model_runner.run_sample(model, [x, skip], reference="cpu")
+        tol = _TOL[dtype]
+        compare_outputs(actual, expected, atol=tol, rtol=tol, cos_threshold=0.9999)
+
     @pytest.mark.parametrize("dtype", _DTYPES, ids=["fp32", "fp16"])
     @pytest.mark.parametrize("batch", [1, 2], ids=["packed", "strided"])
     def test_dense_block(self, model_runner, dtype, batch):

@@ -63,6 +63,11 @@ __device__ inline float skip_load(const __half *p) { return __half2float(*p); }
 __device__ inline void skip_store(float *p, float v) { *p = v; }
 __device__ inline void skip_store(__half *p, float v) { *p = __float2half(v); }
 
+__device__ inline float skip_round(const float *, float v) { return v; }
+__device__ inline float skip_round(const __half *, float v) {
+  return __half2float(__float2half(v));
+}
+
 __device__ inline float skip_block_sum(float partial, float *s_reduce) {
   s_reduce[threadIdx.x] = partial;
   __syncthreads();
@@ -80,6 +85,8 @@ __device__ inline float skip_block_sum(float partial, float *s_reduce) {
 // 4-byte aligned bases on every non-null pointer; the launcher checks both.
 // Each tensor has its own element type (bias shares skip's) so the fp32
 // residual stream of an fp16 model can be normalized without separate Casts.
+// round_sum rounds the sum to TSum before sum^2 accumulates it, so the norm
+// sees exactly what a separate Add would have stored.
 // QUANT (VEC2 only) also writes the fp16 result quantized per 32-element
 // group into a_quant / a_scale, in matmul_nbits_quant_act_i8_kernel's layout
 // and with its rounding. In the packed loop each lane owns two adjacent
@@ -94,7 +101,7 @@ hip_skip_rms_norm_kernel(const TIn *__restrict__ input,
                          const TSkip *__restrict__ bias,
                          TOut *__restrict__ output, TSum *__restrict__ sum_out,
                          int64_t outer, int64_t norm_size, float epsilon,
-                         int8_t *__restrict__ a_quant = nullptr,
+                         bool round_sum, int8_t *__restrict__ a_quant = nullptr,
                          float *__restrict__ a_scale = nullptr) {
   static_assert(!VEC2 || (std::is_same<TIn, __half>::value &&
                           std::is_same<TSkip, __half>::value &&
@@ -134,6 +141,8 @@ hip_skip_rms_norm_kernel(const TIn *__restrict__ input,
         t.x += b.x;
         t.y += b.y;
       }
+      if (round_sum)
+        t = __half22float2(__float22half2_rn(t));
       local_sumsq += t.x * t.x + t.y * t.y;
       if (sum2)
         sum2[i] = __float22half2_rn(t);
@@ -143,6 +152,8 @@ hip_skip_rms_norm_kernel(const TIn *__restrict__ input,
       float t = skip_load(x_row + i) + skip_load(s_row + i);
       if (bias)
         t += skip_load(bias + i);
+      if (round_sum)
+        t = skip_round(sum_out, t);
       local_sumsq += t * t;
       if (sum_row)
         skip_store(sum_row + i, t);
@@ -178,6 +189,8 @@ hip_skip_rms_norm_kernel(const TIn *__restrict__ input,
           t.x += b.x;
           t.y += b.y;
         }
+        if (round_sum)
+          t = __half22float2(__float22half2_rn(t));
       }
       float2 g = __half22float2(g2[i]);
       float2 r;
@@ -214,6 +227,8 @@ hip_skip_rms_norm_kernel(const TIn *__restrict__ input,
         t = skip_load(x_row + i) + skip_load(s_row + i);
         if (bias)
           t += skip_load(bias + i);
+        if (round_sum)
+          t = skip_round(sum_out, t);
       }
       skip_store(y_row + i, t * inv_rms * skip_load(gamma + i));
     }
@@ -237,9 +252,9 @@ hip_skip_rms_norm_kernel(const TIn *__restrict__ input,
 // chunks per thread); on gfx1151 that beats 256 threads by 4-14% for one
 // 2880-wide row and is no slower for many rows. Narrower rows keep 256.
 //
-// Numerics follow the two-pass kernel: sum^2 accumulates the fp32 sum, and
-// when `sum_out` is written the normalization reads the sum rounded to its
-// storage type.
+// Numerics follow the two-pass kernel: sum^2 accumulates the fp32 sum (the
+// rounded one under round_sum), and when `sum_out` is written the
+// normalization reads the sum rounded to its storage type.
 
 static constexpr int kRowBlockSize = 512;
 static constexpr int kRowSmallBlockSize = 256;
@@ -291,7 +306,8 @@ hip_skip_rms_norm_row_kernel(const TIn *__restrict__ input,
                              const TSkip *__restrict__ bias,
                              TOut *__restrict__ output,
                              TSum *__restrict__ sum_out, int64_t norm_size,
-                             float epsilon, int8_t *__restrict__ a_quant,
+                             float epsilon, bool round_sum,
+                             int8_t *__restrict__ a_quant,
                              float *__restrict__ a_scale) {
   static_assert(!QUANT || std::is_same<TOut, __half>::value,
                 "QUANT quantizes the fp16 output");
@@ -319,6 +335,8 @@ hip_skip_rms_norm_row_kernel(const TIn *__restrict__ input,
         t[v].z += c.z;
         t[v].w += c.w;
       }
+      if (round_sum)
+        t[v] = row_round(sum_out, t[v]);
       ss += t[v].x * t[v].x + t[v].y * t[v].y + t[v].z * t[v].z +
             t[v].w * t[v].w;
       if (sum_out) {
@@ -405,7 +423,8 @@ inline void launch_skip_row(hipStream_t stream, const void *input,
                             const void *skip, const void *gamma,
                             const void *bias, void *output, void *sum_out,
                             int64_t outer, int64_t norm_size, float epsilon,
-                            void *a_quant = nullptr, void *a_scale = nullptr) {
+                            bool round_sum, void *a_quant = nullptr,
+                            void *a_scale = nullptr) {
   const int64_t norm4 = norm_size / 4;
   dim3 grid(static_cast<unsigned int>(outer));
 #define SKIP_ROW_LAUNCH(V, BS)                                                 \
@@ -415,7 +434,7 @@ inline void launch_skip_row(hipStream_t stream, const void *input,
       grid, dim3(BS), 0, stream, static_cast<const TIn *>(input),              \
       static_cast<const TSkip *>(skip), static_cast<const TG *>(gamma),        \
       static_cast<const TSkip *>(bias), static_cast<TOut *>(output),           \
-      static_cast<TSum *>(sum_out), norm_size, epsilon,                        \
+      static_cast<TSum *>(sum_out), norm_size, epsilon, round_sum,             \
       static_cast<int8_t *>(a_quant), static_cast<float *>(a_scale))
   if (norm4 <= kRowSmallBlockSize) {
     SKIP_ROW_LAUNCH(1, kRowSmallBlockSize);
@@ -464,7 +483,8 @@ template <typename TIn, typename TSkip, typename TG, typename TOut,
 int launch_skip_rms_norm(hipStream_t stream, const void *input,
                          const void *skip, const void *gamma, const void *bias,
                          void *output, void *sum_out, int64_t outer,
-                         int64_t norm_size, float epsilon) {
+                         int64_t norm_size, float epsilon,
+                         bool round_sum = false) {
   // Clear any error left sticky by a prior kernel whose launcher didn't check
   // its own status, so the hipGetLastError() below attributes a failure to THIS
   // launch only.
@@ -493,7 +513,7 @@ int launch_skip_rms_norm(hipStream_t stream, const void *input,
   if (row) {
     launch_skip_row<TIn, TSkip, TG, TOut, TSum>(stream, input, skip, gamma,
                                                 bias, output, sum_out, outer,
-                                                norm_size, epsilon);
+                                                norm_size, epsilon, round_sum);
   } else {
     dim3 grid(static_cast<unsigned int>(outer));
     dim3 block(skip_block_size(norm_size));
@@ -505,7 +525,7 @@ int launch_skip_rms_norm(hipStream_t stream, const void *input,
                          static_cast<const TSkip *>(bias),
                          static_cast<TOut *>(output),
                          static_cast<TSum *>(sum_out), outer, norm_size,
-                         epsilon, nullptr, nullptr);
+                         epsilon, round_sum, nullptr, nullptr);
     };
     if constexpr (kAllHalf) {
       if (vec2)
@@ -553,20 +573,38 @@ extern "C" int hip_skip_rms_norm_mixed(
     void *stream, const void *input, const void *skip, const void *gamma,
     const void *bias, void *output, void *input_skip_bias_sum, int64_t outer,
     int64_t norm_size, float epsilon, int input_dtype, int skip_dtype,
-    int gamma_dtype, int output_dtype, int sum_dtype) {
-  if (input_dtype == skip_dtype && input_dtype == gamma_dtype &&
-      input_dtype == output_dtype && input_dtype == sum_dtype)
+    int gamma_dtype, int output_dtype, int sum_dtype, int round_sum) {
+  const bool uniform = input_dtype == skip_dtype &&
+                       input_dtype == gamma_dtype &&
+                       input_dtype == output_dtype && input_dtype == sum_dtype;
+  if (uniform && !round_sum)
     return hip_skip_rms_norm(stream, input, skip, gamma, bias, output,
                              input_skip_bias_sum, outer, norm_size, epsilon,
                              input_dtype);
   if (outer <= 0 || norm_size <= 0)
     return 0;
-  if (input_dtype == HIP_DTYPE_FLOAT32 && skip_dtype == HIP_DTYPE_FLOAT16 &&
-      gamma_dtype == HIP_DTYPE_FLOAT16 && output_dtype == HIP_DTYPE_FLOAT16 &&
-      sum_dtype == HIP_DTYPE_FLOAT32)
+  hipStream_t s = static_cast<hipStream_t>(stream);
+  const bool round = round_sum != 0;
+  constexpr int kF16 = HIP_DTYPE_FLOAT16;
+  constexpr int kF32 = HIP_DTYPE_FLOAT32;
+  if (uniform && input_dtype == kF16)
+    return launch_skip_rms_norm<__half, __half, __half, __half, __half>(
+        s, input, skip, gamma, bias, output, input_skip_bias_sum, outer,
+        norm_size, epsilon, round);
+  if (uniform && input_dtype == kF32)
+    return launch_skip_rms_norm<float, float, float, float, float>(
+        s, input, skip, gamma, bias, output, input_skip_bias_sum, outer,
+        norm_size, epsilon, round);
+  if (input_dtype == kF32 && skip_dtype == kF16 && gamma_dtype == kF16 &&
+      output_dtype == kF16 && sum_dtype == kF32)
     return launch_skip_rms_norm<float, __half, __half, __half, float>(
-        static_cast<hipStream_t>(stream), input, skip, gamma, bias, output,
-        input_skip_bias_sum, outer, norm_size, epsilon);
+        s, input, skip, gamma, bias, output, input_skip_bias_sum, outer,
+        norm_size, epsilon, round);
+  if (input_dtype == kF16 && skip_dtype == kF16 && gamma_dtype == kF32 &&
+      output_dtype == kF16 && sum_dtype == kF16)
+    return launch_skip_rms_norm<__half, __half, float, __half, __half>(
+        s, input, skip, gamma, bias, output, input_skip_bias_sum, outer,
+        norm_size, epsilon, round);
   fprintf(stderr,
           "[custom_kernels] hip_skip_rms_norm_mixed: unsupported dtypes "
           "in/skip/gamma/out/sum=%d/%d/%d/%d/%d\n",
@@ -592,7 +630,7 @@ extern "C" int hip_skip_rms_norm_quant(void *stream, const void *input,
     (void)hipGetLastError();
     launch_skip_row<__half, __half, __half, __half, __half, true>(
         hip_stream, input, skip, gamma, bias, output, input_skip_bias_sum,
-        outer, norm_size, epsilon, a_quant, a_scale);
+        outer, norm_size, epsilon, /*round_sum=*/false, a_quant, a_scale);
     hipError_t err = hipGetLastError();
     if (err != hipSuccess) {
       fprintf(stderr,
@@ -625,7 +663,8 @@ extern "C" int hip_skip_rms_norm_quant(void *stream, const void *input,
       static_cast<const __half *>(input), static_cast<const __half *>(skip),
       static_cast<const __half *>(gamma), static_cast<const __half *>(bias),
       static_cast<__half *>(output), static_cast<__half *>(input_skip_bias_sum),
-      outer, norm_size, epsilon, static_cast<int8_t *>(a_quant),
+      outer, norm_size, epsilon, /*round_sum=*/false,
+      static_cast<int8_t *>(a_quant),
       static_cast<float *>(a_scale));
   hipError_t err = hipGetLastError();
   if (err != hipSuccess) {
