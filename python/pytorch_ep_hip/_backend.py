@@ -1,0 +1,127 @@
+#
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# Licensed under the MIT License.
+#
+"""TorchDynamo binding to torch-mlir and the hip-ep runtime."""
+
+import torch
+from torch.export.graph_signature import OutputKind, TensorArgument
+from torch.utils._pytree import tree_unflatten
+
+from . import HipepUnsupportedError
+from ._native import Executable, configured_library
+
+
+def _input_signature(inputs):
+    signature = []
+    for tensor in inputs:
+        if (
+            type(tensor) not in (torch.Tensor, torch.nn.Parameter)
+            or tensor.layout != torch.strided
+            or tensor.is_neg()
+            or tensor.is_conj()
+            or any(type(dim) is not int for dim in tensor.shape)
+        ):
+            raise HipepUnsupportedError("hip-ep requires static strided tensor inputs")
+        signature.append((tensor.device, tensor.dtype, tuple(tensor.shape)))
+    return tuple(signature)
+
+
+def _autocast_state(device_type):
+    enabled = torch.is_autocast_enabled(device_type)
+    return enabled, torch.get_autocast_dtype(device_type) if enabled else None
+
+
+def _import_mlir(graph_module, example_inputs):
+    try:
+        from torch_mlir import fx
+        from torch_mlir.compiler_utils import TorchMlirCompilerError
+    except ImportError as error:
+        raise HipepUnsupportedError(
+            "Install torch-mlir in the PyTorch environment"
+        ) from error
+
+    # Export supplies the calling convention. torch-mlir owns graph conversion.
+    program = torch.export.export(graph_module, tuple(example_inputs), strict=False)
+    if any(
+        spec.kind != OutputKind.USER_OUTPUT or not isinstance(spec.arg, TensorArgument)
+        for spec in program.graph_signature.output_specs
+    ):
+        raise HipepUnsupportedError("hip-ep requires tensor outputs without mutations")
+    try:
+        mlir = fx.export_and_import(
+            program,
+            output_type="torch",
+            func_name="main",
+            backend_legal_ops=["aten.scaled_dot_product_attention"],
+        )
+    except (NotImplementedError, TorchMlirCompilerError) as error:
+        raise HipepUnsupportedError(
+            f"torch-mlir could not import the graph: {error}"
+        ) from error
+    return str(mlir).encode("utf-8"), program.call_spec.out_spec
+
+
+def compile_region(graph_module, example_inputs, *, options=None, mode=None):
+    """Compile a captured inference graph with torch-mlir and hip-ep."""
+    if mode not in (None, "default"):
+        raise ValueError("hipep supports only the default torch.compile mode")
+    if options is None:
+        options = {}
+    if not isinstance(options, dict) or set(options) - {"require_full_compilation"}:
+        raise ValueError("hipep supports only the require_full_compilation option")
+    strict = options.get("require_full_compilation", False)
+    if type(strict) is not bool:
+        raise ValueError("require_full_compilation must be a bool")
+
+    try:
+        if torch.version.hip is None or torch.is_grad_enabled() or not example_inputs:
+            raise HipepUnsupportedError("The graph requires ROCm inference tensors")
+        signature = _input_signature(example_inputs)
+        device = signature[0][0]
+        if device.type != "cuda" or any(entry[0] != device for entry in signature):
+            raise HipepUnsupportedError("The graph requires one ROCm device")
+
+        autocast_state = _autocast_state(device.type)
+        library = configured_library()
+        # Keep ambient autocast active during export and torch-mlir import.
+        with torch.cuda.device(device):
+            contiguous_inputs = tuple(tensor.contiguous() for tensor in example_inputs)
+            assembly, output_tree = _import_mlir(graph_module, contiguous_inputs)
+            executable = Executable(
+                library, device.index, assembly, output_tree.num_leaves
+            )
+    except HipepUnsupportedError as error:
+        if strict:
+            raise HipepUnsupportedError(
+                f"Full compilation is unavailable. {error}"
+            ) from error
+        return graph_module.forward
+
+    def run(*inputs):
+        if (
+            torch.is_grad_enabled()
+            or _autocast_state(device.type) != autocast_state
+            or _input_signature(inputs) != signature
+        ):
+            raise HipepUnsupportedError(
+                "Runtime inputs do not match the compiled graph"
+            )
+        with torch.cuda.device(device):
+            if torch.cuda.is_current_stream_capturing():
+                raise HipepUnsupportedError(
+                    "The hip-ep backend does not support stream capture"
+                )
+            results = [
+                torch.empty_strided(shape, strides, dtype=dtype, device=device)
+                for dtype, shape, strides in executable.outputs
+            ]
+            contiguous_inputs = tuple(tensor.contiguous() for tensor in inputs)
+            executable.run(
+                contiguous_inputs,
+                results,
+                torch.cuda.current_stream(device).cuda_stream,
+            )
+        return tree_unflatten(results, output_tree)
+
+    return run

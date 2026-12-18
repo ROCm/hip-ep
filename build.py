@@ -265,7 +265,10 @@ def generate_build_tree(args, build_dir, prefix_paths, hip_arch, mock):
         f"-DCMAKE_INSTALL_PREFIX={args.install_dir}",
         "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
     ]
-    if IS_WINDOWS and not mock and not args.skip_wheel:
+    if args.pytorch:
+        cmd.append("-DHIPDNN_EP_BUILD_PYTORCH=ON")
+    # Linux has only the PyTorch wheel, which needs the real runtime.
+    if not mock and not args.skip_wheel and (IS_WINDOWS or args.pytorch):
         cmd.append("-DBUILD_PYTHON_WHEEL=ON")
     if prefix_paths:
         # CMAKE_PREFIX_PATH always uses ';' as the list separator.
@@ -387,7 +390,7 @@ def run_tests(args, build_dir):
             "MlirGraphInputs|"
             "StaticPlugins|OutputAllocator|LdsBarrierArchGate|AdaptiveBenchmark"
             "|RuntimeLoweringContractsUnit|MatMulNBitsAutotune|HipLegacyTableGen"
-            "|HipDeviceSelectionUnit",
+            "|HipDeviceSelectionUnit|PyTorchPythonUnit",
             "--output-on-failure",
         ]
     )
@@ -455,7 +458,14 @@ def parse_arguments():
     p.add_argument(
         "--skip_wheel",
         action="store_true",
-        help="do not build the Python wheel (built by default on real Windows builds)",
+        help="do not build the Python wheels (built by default on real Windows "
+        "builds and on real Linux builds with --pytorch)",
+    )
+    p.add_argument(
+        "--pytorch",
+        action="store_true",
+        help="build the PyTorch frontend (HIPDNN_EP_BUILD_PYTORCH) and, on real "
+        "builds, the pytorch-ep-hip wheel",
     )
     p.add_argument(
         "--skip_tests",
