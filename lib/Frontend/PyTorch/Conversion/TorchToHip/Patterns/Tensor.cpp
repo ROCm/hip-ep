@@ -33,7 +33,7 @@ std::optional<int64_t> getStaticElementCount(RankedTensorType type) {
 
   int64_t count = 1;
   for (int64_t extent : type.getShape()) {
-    if (extent <= 0)
+    if (extent < 0)
       return std::nullopt;
     auto product = llvm::checkedMul(count, extent);
     if (!product)
@@ -299,6 +299,12 @@ class ViewLowering : public OpConversionPattern<TorchOp> {
         return rewriter.notifyMatchFailure(
             op, "size list disagrees with the result shape");
     }
+
+    // With no elements, any extent satisfies a -1 entry, so the result shape
+    // cannot be inferred from the size list.
+    if (inferred && *elementCount == 0)
+      return rewriter.notifyMatchFailure(
+          op, "cannot infer a -1 extent of an empty tensor");
 
     if (inputType == resultType) {
       rewriter.replaceOp(op, input);
