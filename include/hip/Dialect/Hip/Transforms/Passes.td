@@ -573,9 +573,10 @@ def NormalizePass : Pass<"hip-normalize", "mlir::func::FuncOp"> {
     also covers a plugin frontend that converts at the AfterOnnxLoopOutline
     slot, and convert-ggml-to-hip), so every frontend reaches the rest of
     the pipeline with the same kinds of hip ops. A frontend with its own
-    pipeline adds hip-normalize right after its own conversion. A rewrite belongs here when it is the
-    same for every frontend and the later passes accept its result; the
-    ONNX conversion has done several of them on ONNX ops so far.
+    pipeline adds hip-normalize right after its own conversion. A rewrite
+    belongs here when it is the same for every frontend and the later
+    passes accept its result; the ONNX conversion has done several of
+    them on ONNX ops so far.
 
     Constant-exponent hip.pow. The replacement is exact for every input
     sign:
