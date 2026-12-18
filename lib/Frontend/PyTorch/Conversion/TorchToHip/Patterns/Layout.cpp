@@ -958,10 +958,9 @@ class UnfoldLowering : public OpConversionPattern<Torch::AtenUnfoldOp> {
     auto type = staticTensor(input);
     auto result =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
-    if (!type || !result || type.getRank() > 7 ||
-        result.getElementType() != type.getElementType())
+    if (!type || !result || result.getElementType() != type.getElementType())
       return rewriter.notifyMatchFailure(
-          op, "requires supported static input rank and element type");
+          op, "requires a static input and a matching element type");
     auto axis = getAxis(op.getDimension(), type.getRank());
     int64_t size, step;
     if (failed(axis) ||
