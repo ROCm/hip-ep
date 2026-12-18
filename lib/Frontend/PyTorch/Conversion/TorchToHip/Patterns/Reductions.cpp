@@ -87,8 +87,8 @@ class StaticReductionLowering : public OpConversionPattern<TorchOp> {
     // Which dtypes have a kernel is the runtime's to report; reject only
     // what the Torch semantics or hip.reduce_* cannot express.
     const bool sameType =
-        source == element &&
-        (element.isF16() || element.isF32() || element.isSignlessInteger(64));
+        source == element && (element.isF16() || element.isBF16() ||
+                              element.isF32() || element.isSignlessInteger(64));
     constexpr bool isMean = std::is_same_v<HipOp, hip::ReduceMeanOp>;
     if ((!countMask && !sameType) ||
         (isMean && !element.isF16() && !element.isF32()))
@@ -139,9 +139,9 @@ class StaticReductionLowering : public OpConversionPattern<TorchOp> {
     if (!contiguous && isMean)
       return rewriter.notifyMatchFailure(
           op, "noncontiguous mean requires a single division");
-    if (!contiguous && element.isF16())
+    if (!contiguous && (element.isF16() || element.isBF16()))
       return rewriter.notifyMatchFailure(
-          op, "noncontiguous FP16 reduction requires FP32 accumulation");
+          op, "noncontiguous FP16/BF16 reduction requires FP32 accumulation");
     if (contiguous) {
       auto axesType = RankedTensorType::get({static_cast<int64_t>(axes.size())},
                                             rewriter.getI64Type());

@@ -88,8 +88,7 @@ class ConcatOperatorLowering : public OpConversionPattern<Torch::OperatorOp> {
   LogicalResult
   matchAndRewrite(Torch::OperatorOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    if (!hip::pytorch::matchAtenOperator(op, "aten.concat", 2, 1) ||
-        !isa<Torch::ListType>(op->getOperand(0).getType()))
+    if (!hip::pytorch::matchAtenOperator(op, "aten.concat", 2, 1))
       return failure();
     rewriter.replaceOpWithNewOp<Torch::AtenCatOp>(
         op, op->getResult(0).getType(), op->getOperand(0), op->getOperand(1));
@@ -201,25 +200,19 @@ class DiffOperatorLowering : public OpConversionPattern<Torch::OperatorOp> {
       return failure();
     Value self = op->getOperand(0);
     auto selfType = staticTorchTensor(self);
-    if (!selfType || selfType.getSizes().empty())
-      return rewriter.notifyMatchFailure(op,
-                                         "requires a static self of rank 1+");
+    if (!selfType)
+      return rewriter.notifyMatchFailure(op, "requires a static self");
     int64_t order, dim;
     if (!matchPattern(op->getOperand(1), Torch::m_TorchConstantInt(&order)) ||
-        !matchPattern(op->getOperand(2), Torch::m_TorchConstantInt(&dim)) ||
-        order < 0)
+        !matchPattern(op->getOperand(2), Torch::m_TorchConstantInt(&dim)))
       return rewriter.notifyMatchFailure(op, "requires constant n and dim");
     int64_t rank = selfType.getSizes().size();
     dim = Torch::toPositiveDim(dim, rank);
     if (!Torch::isValidDim(dim, rank))
       return rewriter.notifyMatchFailure(op, "dim is out of range");
 
-    // ATen returns self unchanged for n == 0, ignoring prepend and append, so
-    // the result is self's type even when padding operands are present.
+    // ATen returns self unchanged for n == 0, ignoring prepend and append.
     if (order == 0) {
-      if (op->getResult(0).getType() != self.getType())
-        return rewriter.notifyMatchFailure(
-            op, "result type differs from the unchanged input");
       ValueRange converted = adaptor.getODSOperands(0).front();
       if (converted.size() != 1)
         return failure();
@@ -228,7 +221,7 @@ class DiffOperatorLowering : public OpConversionPattern<Torch::OperatorOp> {
     }
 
     // Operands 3 and 4 are prepend and append; each is none or a tensor that
-    // matches self everywhere except along dim.
+    // ATen requires to match self everywhere except along dim.
     SmallVector<Value> parts;
     bool padded = false;
     for (int64_t index : {3, 4}) {
@@ -241,11 +234,7 @@ class DiffOperatorLowering : public OpConversionPattern<Torch::OperatorOp> {
       if (!type || type.getDtype() != selfType.getDtype() ||
           type.getSizes().size() != selfType.getSizes().size())
         return rewriter.notifyMatchFailure(
-            op, "requires prepend/append matching self");
-      for (int64_t axis = 0; axis < rank; ++axis)
-        if (axis != dim && type.getSizes()[axis] != selfType.getSizes()[axis])
-          return rewriter.notifyMatchFailure(
-              op, "prepend/append extents differ from self");
+            op, "requires static prepend/append of self's dtype and rank");
       parts.push_back(operand);
       padded = true;
     }
@@ -253,7 +242,8 @@ class DiffOperatorLowering : public OpConversionPattern<Torch::OperatorOp> {
     for (Value part : parts)
       extent += cast<Torch::ValueTensorType>(part.getType()).getSizes()[dim];
 
-    // Each step shortens dim by one; an empty dim stays empty.
+    // Each step shortens dim by one and a dim of extent zero cannot shorten
+    // further, so the result has extent max(extent - n, 0).
     int64_t steps = std::min(order, extent);
     SmallVector<int64_t> resultSizes(selfType.getSizes());
     resultSizes[dim] = extent - steps;
@@ -264,24 +254,23 @@ class DiffOperatorLowering : public OpConversionPattern<Torch::OperatorOp> {
         expected.getDtype() != selfType.getDtype())
       return rewriter.notifyMatchFailure(
           op, "result type differs from the decomposed diff");
-    if (!padded && steps == 0) {
-      ValueRange converted = adaptor.getODSOperands(0).front();
-      if (converted.size() != 1)
-        return failure();
-      rewriter.replaceOp(op, converted);
+
+    Location loc = op.getLoc();
+    // An empty result needs no steps: one zero-length slice of self gives it
+    // without concatenating prepend and append.
+    if (resultSizes[dim] == 0) {
+      rewriter.replaceOp(op, narrow(rewriter, loc, self, dim, 0, 0));
       return success();
     }
 
     // The decomposition emits one slice pair and one subtraction per step, so
-    // a large n on a long dim would expand without bound. An empty result needs
-    // no steps; reject the rest above a small limit.
+    // a large n on a long dim would expand without bound; reject it above a
+    // small limit.
     constexpr int64_t maxDiffSteps = 64;
-    bool emptyResult = extent - steps == 0;
-    if (!emptyResult && steps > maxDiffSteps)
+    if (steps > maxDiffSteps)
       return rewriter.notifyMatchFailure(
           op, "requires an order of at most 64 for a non-empty result");
 
-    Location loc = op.getLoc();
     Value value = self;
     if (padded) {
       SmallVector<int64_t> sizes(selfType.getSizes());
@@ -291,10 +280,6 @@ class DiffOperatorLowering : public OpConversionPattern<Torch::OperatorOp> {
       value =
           Torch::AtenCatOp::create(rewriter, loc, withSizes(selfType, sizes),
                                    list, torchInt(rewriter, loc, dim));
-    }
-    if (emptyResult) {
-      rewriter.replaceOp(op, narrow(rewriter, loc, value, dim, 0, 0));
-      return success();
     }
     for (int64_t step = 0; step < steps; ++step) {
       int64_t length = extent - step - 1;
