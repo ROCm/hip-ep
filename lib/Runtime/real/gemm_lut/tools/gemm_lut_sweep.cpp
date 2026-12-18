@@ -761,6 +761,8 @@ int main(int argc, char **argv) {
           "# gpu_arch=%s\n# hipblaslt_version=%d\n# hipblaslt_revision=%s\n",
           arch.c_str(), version, revision);
   fprintf(out, "# device=%s\n", props.name);
+  // The runtime picks a table by this too (gemm_lut.h, gemmLutTableFitsGpu).
+  fprintf(out, "# cu_count=%d\n", props.multiProcessorCount);
   fprintf(out,
           "m,n,k,trans_a,trans_b,type,bias,solution,kernel,workspace,us,"
           "main_solution,main_us,heuristic_solution,heuristic_us,candidates,"

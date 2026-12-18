@@ -678,12 +678,13 @@ def read_results(path):
 
 
 def results_by_key(paths):
-    """{key: [result rows]} over sweep runs that must share one hipBLASLt stamp."""
+    """{key: [result rows]} over sweep runs that must share one GPU and hipBLASLt stamp."""
     meta, runs = None, defaultdict(list)
     for path in paths:
         m, rows = read_results(path)
         stamp = {
-            k: m.get(k) for k in ("gpu_arch", "hipblaslt_version", "hipblaslt_revision")
+            k: m.get(k)
+            for k in ("gpu_arch", "cu_count", "hipblaslt_version", "hipblaslt_revision")
         }
         if meta is None:
             meta = stamp
@@ -816,6 +817,15 @@ def cmd_build(args):
     doc = {
         "schema_version": SCHEMA_VERSION,
         "gpu_arch": meta["gpu_arch"],
+    }
+    if meta.get("cu_count"):
+        doc["cu_count"] = int(meta["cu_count"])
+    else:
+        print(
+            "the runs record no cu_count: the table will apply to every GPU of "
+            f"{meta['gpu_arch']}, whatever its CU count"
+        )
+    doc |= {
         "hipblaslt_version": int(meta["hipblaslt_version"]),
         "hipblaslt_revision": meta["hipblaslt_revision"],
     }
@@ -881,6 +891,12 @@ def check_lut(path):
         errors.append(f"hipblaslt_version {doc.get('hipblaslt_version')!r}")
     if not doc.get("hipblaslt_revision") or '"' in doc["hipblaslt_revision"]:
         errors.append(f"hipblaslt_revision {doc.get('hipblaslt_revision')!r}")
+    if "cu_count" in doc and (
+        not isinstance(doc["cu_count"], int)
+        or isinstance(doc["cu_count"], bool)
+        or doc["cu_count"] < 0
+    ):
+        errors.append(f"cu_count {doc['cu_count']!r}")
     if "tensile_library_sha256" in doc and not re.fullmatch(
         r"[0-9a-f]{64}", str(doc["tensile_library_sha256"])
     ):
