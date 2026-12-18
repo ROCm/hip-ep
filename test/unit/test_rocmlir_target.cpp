@@ -236,6 +236,26 @@ void testArtifactTargetFromOptions() {
            "no options: the env vars decide");
   setEnv("HIPDNN_EP_ROCMLIR", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR_AUTOTUNE", nullptr);
+
+  // fp16 compute is a different artifact; fp32 keeps today's key.
+  setEnv("HIPDNN_EP_ROCMLIR_PRECISION", nullptr);
+  expectEq(rocMlirArtifactTargetFor(resolveRocMlirSettings(std::string("1"),
+                                                           std::nullopt,
+                                                           std::string("fp16")),
+                                    &twentyCU),
+           "gfx9999+autotune=quick+cu=20+fp16",
+           "rocmlir_precision=fp16 adds +fp16 to the target");
+  expectEq(rocMlirArtifactTargetFor(resolveRocMlirSettings(std::string("1"),
+                                                           std::nullopt,
+                                                           std::string("fp32")),
+                                    &twentyCU),
+           "gfx9999+autotune=quick+cu=20",
+           "rocmlir_precision=fp32 leaves the target unchanged");
+  expectEq(rocMlirArtifactTargetFor(resolveRocMlirSettings(std::string("0"),
+                                                           std::nullopt,
+                                                           std::string("fp16")),
+                                    &twentyCU),
+           "", "fp16 precision with rocMLIR off keeps the empty target");
 }
 
 } // namespace
