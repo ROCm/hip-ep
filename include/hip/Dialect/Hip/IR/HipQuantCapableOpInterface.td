@@ -10,7 +10,7 @@ include "mlir/IR/OpBase.td"
 
 // An op quantized or not by its element types (`!quant.uniform` vs float).
 // Front end only: every method is default-implemented, and kernel support is
-// the backend's (hasQuantKernel). See docs/design/quant-types.md.
+// the backend's (hasQuantKernel). See docs/design/hip-graph-dialect.md.
 def HipQuantCapableOpInterface : OpInterface<"HipQuantCapableOpInterface"> {
   let cppNamespace = "::mlir::hip";
 

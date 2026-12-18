@@ -20,7 +20,7 @@ add_library(HipDialectIR STATIC
   HipPadCanonicalize.cpp
   HipPackedMatmul.cpp
   HipPoolCanonicalize.cpp
-  HipQuantTypes.cpp
+  HipGraphDialect.cpp
   RuntimeAccessOpInterface.cpp
   HipReadbackCanonicalize.cpp
   HipReduceCanonicalize.cpp

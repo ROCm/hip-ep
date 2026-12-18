@@ -184,7 +184,7 @@ module {
   // instead of attributes. It must lower to the identical wrap_qmatmul call:
   // the kernel contract does not change, only where the parameters come from.
   //
-  // CHECK-LABEL: llvm.func @test_matmul_quant_types_per_tensor(
+  // CHECK-LABEL: llvm.func @test_matmul_graph_dialect_per_tensor(
   // CHECK:      %[[MSCALE:.*]] = llvm.mlir.constant(6.250000e-02 : f32) : f32
   // CHECK-NEXT: %[[AYRATIO:.*]] = llvm.mlir.constant(0.000000e+00 : f32) : f32
   // CHECK-NEXT: %[[M:.*]] = llvm.extractvalue %[[ADESC:.*]][3, 1]
@@ -210,7 +210,7 @@ module {
   // CHECK-NEXT: %[[BZP:.*]] = llvm.mlir.constant(3 : i64) : i64
   // CHECK-NEXT: %[[YZP:.*]] = llvm.mlir.constant(32768 : i64) : i64
   // CHECK-NEXT: llvm.call @wrap_qmatmul(%{{.*}}, %[[APTR]], %[[BPTR]], %[[YPTR]], %[[BSNULL]], %[[BZNULL]], %[[M]], %[[N]], %[[K]], %[[BATCH]], %[[STRIDE]], %[[TRANSA]], %[[TRANSB]], %[[ADT]], %[[BDT]], %[[YDT]], %[[BBITS]], %[[MSCALE]], %[[AYRATIO]], %[[AZP]], %[[BZP]], %[[YZP]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, f32, f32, i64, i64, i64) -> i32
-  func.func @test_matmul_quant_types_per_tensor(%ctx: !hip.context,
+  func.func @test_matmul_graph_dialect_per_tensor(%ctx: !hip.context,
                                      %A: memref<2x64x128xui16, 1>,
                                      %B: memref<2x32x128xi8, 1>,
                                      %Y: memref<2x64x32xui16, 1>) {

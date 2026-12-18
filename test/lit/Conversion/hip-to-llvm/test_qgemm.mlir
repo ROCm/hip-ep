@@ -156,7 +156,7 @@ module {
   // The per-tensor case above, with the same numbers carried as element types
   // instead of attributes. It must lower to the identical wrap_qgemm call.
   //
-  // CHECK-LABEL: llvm.func @test_gemm_quant_types_per_tensor(
+  // CHECK-LABEL: llvm.func @test_gemm_graph_dialect_per_tensor(
   // CHECK:      %[[CDIM0:.*]] = llvm.mlir.constant(1 : i64) : i64
   // CHECK-NEXT: %[[CDIM1:.*]] = llvm.mlir.constant(32 : i64) : i64
   // CHECK-NEXT: %[[M:.*]] = llvm.mlir.constant(64 : i64) : i64
@@ -186,7 +186,7 @@ module {
   // CHECK-NEXT: %[[CZP:.*]] = llvm.mlir.constant(-2 : i64) : i64
   // CHECK-NEXT: %[[YZP:.*]] = llvm.mlir.constant(7 : i64) : i64
   // CHECK-NEXT: llvm.call @wrap_qgemm(%{{.*}}, %[[APTR]], %[[BPTR]], %[[CPTR]], %[[BSPTR]], %[[BZPTR]], %[[YPTR]], %[[M]], %[[N]], %[[K]], %[[TRANSA]], %[[TRANSB]], %[[ADT]], %[[BDT]], %[[CDT]], %[[YDT]], %[[BBITS]], %[[CDIM0]], %[[CDIM1]], %[[MAB]], %[[MC]], %[[AZP]], %[[BZP]], %[[CZP]], %[[YZP]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, f32, f32, i64, i64, i64, i64) -> i32
-  func.func @test_gemm_quant_types_per_tensor(%ctx: !hip.context,
+  func.func @test_gemm_graph_dialect_per_tensor(%ctx: !hip.context,
                                    %A: memref<64x128xi8, 1>,
                                    %B: memref<32x128xi8, 1>,
                                    %C: memref<32xi32, 1>,
@@ -226,13 +226,13 @@ module {
   //   M_ab = 0.25 * 0.125 / 0.5   = 0.0625
   //   M_c  = 0.03125 / 0.5        = 0.0625
   //
-  // CHECK-LABEL: llvm.func @test_matmul_bias_quant_types(
+  // CHECK-LABEL: llvm.func @test_matmul_bias_graph_dialect(
   // CHECK:      llvm.mlir.constant(2 : i64) : i64
   // CHECK:      %[[ROWS:.*]] = llvm.mul %{{.*}}, %{{.*}} : i64
   // CHECK:      llvm.mlir.constant(6.250000e-02 : f32) : f32
   // CHECK:      llvm.mlir.constant(6.250000e-02 : f32) : f32
   // CHECK:      llvm.call @wrap_qgemm(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %[[ROWS]], %{{.*}}, %{{.*}}, {{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, f32, f32, i64, i64, i64, i64) -> i32
-  func.func @test_matmul_bias_quant_types(%ctx: !hip.context,
+  func.func @test_matmul_bias_graph_dialect(%ctx: !hip.context,
                                           %A: memref<2x64x128xi8, 1>,
                                           %B: memref<128x32xi8, 1>,
                                           %C: memref<32xi32, 1>,

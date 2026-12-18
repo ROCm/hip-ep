@@ -22,7 +22,7 @@
 #include "HipQdqUtils.h"
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
-#include "hip/Dialect/Hip/IR/HipQuantTypes.h"
+#include "hip/Dialect/Hip/IR/HipGraphDialect.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -33,7 +33,7 @@
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
 namespace mlir::hip {
-#define GEN_PASS_DEF_FOLDQDQTOQUANTTYPESPASS
+#define GEN_PASS_DEF_FOLDQDQTOGRAPHDIALECTPASS
 #include "hip/Dialect/Hip/Transforms/Passes.h.inc"
 
 namespace {
@@ -116,8 +116,8 @@ struct FoldQdqIntoQuantCapableOp
   }
 };
 
-struct FoldQdqToQuantTypesPass
-    : public impl::FoldQdqToQuantTypesPassBase<FoldQdqToQuantTypesPass> {
+struct FoldQdqToGraphDialectPass
+    : public impl::FoldQdqToGraphDialectPassBase<FoldQdqToGraphDialectPass> {
   void runOnOperation() override {
     RewritePatternSet patterns(&getContext());
     patterns.add<FoldQdqIntoQuantCapableOp>(&getContext());

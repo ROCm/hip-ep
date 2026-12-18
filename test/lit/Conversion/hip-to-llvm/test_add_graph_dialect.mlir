@@ -6,12 +6,12 @@
 module {
   // hip.add with quantized `quant_types` (from hip-legalize-quant-types)
   // lowers to wrap_qelementwise; scales and zero points come from the types.
-  func.func @add_quant_types_i8(
+  func.func @add_graph_dialect_i8(
       %ctx: !hip.context,
       %lhs: memref<1x128x32xi8, 1>,
       %rhs: memref<1x128x32xi8, 1>,
       %out: memref<1x128x32xi8, 1>) {
-    // CHECK-LABEL: llvm.func @add_quant_types_i8
+    // CHECK-LABEL: llvm.func @add_graph_dialect_i8
     // CHECK-NOT: @wrap_elementwise
     // CHECK-DAG: %[[MA:.*]] = llvm.mlir.constant(5.000000e-01 : f32)
     // CHECK-DAG: %[[ZA:.*]] = llvm.mlir.constant(-5 : i64)

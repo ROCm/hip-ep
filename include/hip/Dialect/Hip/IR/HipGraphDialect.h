@@ -8,9 +8,9 @@
 // A hip op whose operands/result are quantized dequantizes its inputs and
 // quantizes its output; the same op on float tensors is the float op. The
 // types therefore select the kernel, and fusion patterns stay identical for
-// QDQ and float models. See docs/design/quant-types.md.
-#ifndef HIP_DIALECT_IR_HIPQUANTTYPES_H
-#define HIP_DIALECT_IR_HIPQUANTTYPES_H
+// QDQ and float models. See docs/design/hip-graph-dialect.md.
+#ifndef HIP_DIALECT_IR_HIPGRAPHDIALECT_H
+#define HIP_DIALECT_IR_HIPGRAPHDIALECT_H
 
 #include "mlir/Dialect/Quant/IR/QuantTypes.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -51,4 +51,4 @@ LogicalResult verifyQuantTypes(Operation *op, ValueRange operands);
 
 } // namespace mlir::hip
 
-#endif // HIP_DIALECT_IR_HIPQUANTTYPES_H
+#endif // HIP_DIALECT_IR_HIPGRAPHDIALECT_H

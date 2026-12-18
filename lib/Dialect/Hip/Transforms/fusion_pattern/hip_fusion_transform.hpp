@@ -29,7 +29,7 @@
 #pragma once
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
-#include "hip/Dialect/Hip/IR/HipQuantTypes.h"
+#include "hip/Dialect/Hip/IR/HipGraphDialect.h"
 
 #include "../HipQdqUtils.h"
 #include "batch_norm_fusion.hpp"
