@@ -189,14 +189,18 @@ class ScaledDotProductAttentionLowering
     // Separate statements fix the cast emission order.
     Value queryFloat = asFloat(query);
     Value keyFloat = asFloat(key);
-    // Scale the query before the product so logits that are finite after
-    // scaling cannot overflow FP32 in the unscaled dot product. The query is
-    // also smaller than the score tensor, and a negative scale keeps its sign.
-    Value scale = scalar(explicitScale.value_or(
-        1.0 / std::sqrt(static_cast<double>(queryShape[3]))));
-    queryFloat = hip::MulOp::create(rewriter, loc, context, queryFloat, scale,
-                                    empty(queryShape, f32))
+    // Split the scale magnitude across Q and K to reduce intermediate overflow.
+    double scaleValue = explicitScale.value_or(
+        1.0 / std::sqrt(static_cast<double>(queryShape[3])));
+    double scaleMagnitude = std::sqrt(std::abs(scaleValue));
+    Value queryScale = scalar(std::copysign(scaleMagnitude, scaleValue));
+    Value keyScale = scalar(scaleMagnitude);
+    queryFloat = hip::MulOp::create(rewriter, loc, context, queryFloat,
+                                    queryScale, empty(queryShape, f32))
                      ->getResult(0);
+    keyFloat = hip::MulOp::create(rewriter, loc, context, keyFloat, keyScale,
+                                  empty(keyShape, f32))
+                   ->getResult(0);
     Value scores = matmul(queryFloat, keyFloat, scoreShape, true);
     Value zero = scalar(0.0f);
     Value negativeInfinity = scalar(-std::numeric_limits<float>::infinity());
