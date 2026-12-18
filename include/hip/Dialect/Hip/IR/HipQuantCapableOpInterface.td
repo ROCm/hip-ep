@@ -13,7 +13,7 @@ include "mlir/IR/OpBase.td"
 // the backend's (hasQuantKernel). DPS ops that do not declare it get it at
 // dialect load (attachQuantCapableInterface, with a deny-list); the verifier
 // below does not run for those, so hip-legalize-quant-types checks them.
-// See docs/design/quant-types.md.
+// See docs/design/hip-graph-dialect.md.
 def HipQuantCapableOpInterface : OpInterface<"HipQuantCapableOpInterface"> {
   let cppNamespace = "::mlir::hip";
 

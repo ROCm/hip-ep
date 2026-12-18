@@ -8,14 +8,14 @@
 
 #include "hip/Conversion/HipToLLVM/QuantKernels.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
-#include "hip/Dialect/Hip/IR/HipQuantTypes.h"
+#include "hip/Dialect/Hip/IR/HipGraphDialect.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Interfaces/DestinationStyleOpInterface.h"
 
 namespace mlir::hip {
-#define GEN_PASS_DEF_LEGALIZEQUANTTYPESPASS
+#define GEN_PASS_DEF_LEGALIZEGRAPHDIALECTPASS
 #include "hip/Dialect/Hip/Transforms/Passes.h.inc"
 
 namespace {
@@ -26,8 +26,8 @@ bool hasQuantizedType(Operation *op) {
          llvm::any_of(op->getResultTypes(), quantized);
 }
 
-struct LegalizeQuantTypesPass
-    : public impl::LegalizeQuantTypesPassBase<LegalizeQuantTypesPass> {
+struct LegalizeGraphDialectPass
+    : public impl::LegalizeGraphDialectPassBase<LegalizeGraphDialectPass> {
   void runOnOperation() override {
     func::FuncOp func = getOperation();
     Builder builder(&getContext());
@@ -55,7 +55,7 @@ struct LegalizeQuantTypesPass
           !hasQuantKernel(op, ArrayRef(types).drop_back(), types.back())) {
         // Known gap: the Q/DQ folds do not check kernels, so a typed op that
         // was not fused into one with a kernel ends here (docs/design/
-        // quant-types.md, "Known gaps"). No fallback to DQ -> op -> Q.
+        // hip-graph-dialect.md, "Known gaps"). No fallback to DQ -> op -> Q.
         InFlightDiagnostic diag =
             op->emitOpError("has no kernel for its quantized types (");
         llvm::interleaveComma(ArrayRef(types).drop_back(), diag);
