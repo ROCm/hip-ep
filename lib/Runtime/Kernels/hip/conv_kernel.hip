@@ -1249,6 +1249,166 @@ conv_window_kernel(const __half *__restrict__ x, const __half *__restrict__ w,
 }
 
 // ---------------------------------------------------------------------------
+// 3x3 window kernel (fp16, 2-D, unit stride and dilation, pad 1, group 1)
+// ---------------------------------------------------------------------------
+//
+// conv_window_kernel specialised to the 3x3 "same" convolution. It differs in
+// three ways:
+//
+//   * A block owns the same output tile in IMGS consecutive images. With one
+//     image per block, a map smaller than the tile leaves most of its columns
+//     off the map and every image re-reads the whole filter; packing images
+//     fills the tile and shares one filter read between them.
+//   * For one tap the 16 contraction entries are 16 channels nine elements
+//     apart, but a 16-channel slice of one filter row is 144 contiguous halves.
+//     It is read as 16-byte vectors once per slice, transposed to [m][tap][c]
+//     in LDS, and all nine taps run off that one stage.
+//   * Each wave holds one 16-row fragment (WM = 1), which keeps register use
+//     low enough for more waves to be resident and hide the staging.
+//   * With SPLIT, blockIdx.y takes a chunk of kChunk input channels (a
+//     multiple of the slice) and writes its partial sum, without bias, to ws
+//     as [split][N][Cout][Nout] for conv_splitk_reduce_kernel. It is a
+//     template parameter so that the unsplit kernels carry none of it.
+//
+// The input window is staged a window row segment at a time: TW/8 runs of eight
+// (16-byte loads; W % 8 == 0 and TW % 8 == 0 keep a run inside one input row or
+// wholly off the map) plus the two halo columns. window3x3Eligible enforces the
+// shape constraints.
+
+constexpr int kWin3Taps = 9;
+
+template <int BM, int TH, int TW, int IMGS, int WN, bool SPLIT>
+__global__ __launch_bounds__((BM / kWmma) * ((IMGS * TH * TW) / (WN * kWmma)) *
+                             32) void
+conv_window3x3_kernel(const __half *__restrict__ x,
+                      const __half *__restrict__ w,
+                      const __half *__restrict__ bias, __half *__restrict__ y,
+                      float *__restrict__ ws, ConvParams pr) {
+  constexpr int kTile = TH * TW;
+  constexpr int BN = IMGS * kTile;
+  constexpr int kWavesM = BM / kWmma;
+  constexpr int kWavesN = BN / (WN * kWmma);
+  constexpr int kThreads = kWavesM * kWavesN * 32;
+  constexpr int kLdsK = kWmma + 8; // see conv_window_kernel
+  constexpr int WH = TH + 2, WW = TW + 2;
+  static_assert(BN % (WN * kWmma) == 0, "N wave tiling");
+  static_assert(kTile % kWmma == 0, "a fragment stays inside one image");
+  static_assert(TW % 8 == 0, "window rows are staged in runs of eight");
+
+  __shared__ __align__(16) _Float16 win[IMGS][WH][WW][kLdsK];
+  __shared__ __align__(16) _Float16 As[BM][kWin3Taps][kLdsK];
+
+  const int tid = threadIdx.x;
+  const int wave = tid / 32;
+  const int lane16 = tid % kWmma;
+  const int pair = (tid % 32) / kWmma;
+  const int waveM = wave / kWavesN;
+  const int waveN = wave % kWavesN;
+
+  int blkM, blkN;
+  if (!swizzledTile(pr, blkM, blkN)) return;
+  const int bh = static_cast<int>(fastDiv(static_cast<uint32_t>(blkN), pr.rBlkW));
+  const int bw = blkN - bh * pr.nBlkW;
+  const int64_t m0 = static_cast<int64_t>(blkM) * BM;
+  const int32_t oh0 = bh * TH, ow0 = bw * TW;
+  const int64_t n0 = static_cast<int64_t>(blockIdx.z) * IMGS;
+  const int32_t H = pr.in0i, W = pr.in1i;
+  const _Float16 *xh = reinterpret_cast<const _Float16 *>(x);
+  const _Float16 *wh = reinterpret_cast<const _Float16 *>(w);
+
+  float8 acc[WN];
+#pragma unroll
+  for (int j = 0; j < WN; ++j) acc[j] = (float8)0.0f;
+
+  const int64_t cBeg = SPLIT ? static_cast<int64_t>(blockIdx.y) * pr.kChunk : 0;
+  const int64_t cEnd =
+      SPLIT && cBeg + pr.kChunk < pr.Cin ? cBeg + pr.kChunk : pr.Cin;
+  for (int64_t c0 = cBeg; c0 < cEnd; c0 += kWmma) {
+    __syncthreads(); // every tap of the previous slice is done with both stages
+    constexpr int kVecA = kWmma * kWin3Taps / 8;
+    for (int v = tid; v < BM * kVecA; v += kThreads) {
+      const int r = v / kVecA, q = v - (v / kVecA) * kVecA;
+      half8 val = static_cast<half8>(0.0f);
+      if (m0 + r < pr.MPerGroup)
+        val = *reinterpret_cast<const half8 *>(wh + (m0 + r) * pr.K +
+                                               c0 * kWin3Taps + q * 8);
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const int k = q * 8 + e;
+        As[r][k % kWin3Taps][k / kWin3Taps] = val[e];
+      }
+    }
+    constexpr int kSeg = TW / 8 + 2;
+    constexpr int kItems = IMGS * kWmma * WH * kSeg;
+    for (int idx = tid; idx < kItems; idx += kThreads) {
+      const int s = idx % kSeg;
+      const int wr = (idx / kSeg) % WH;
+      const int c = (idx / (kSeg * WH)) % kWmma;
+      const int img = idx / (kSeg * WH * kWmma);
+      const int32_t r = oh0 - 1 + wr;
+      const bool rowOk = n0 + img < pr.N && r >= 0 && r < H;
+      const _Float16 *src =
+          xh + ((n0 + img) * pr.Cin + c0 + c) * pr.inPlane +
+          static_cast<int64_t>(r) * pr.in1;
+      if (s < TW / 8) {
+        const int32_t col = ow0 + s * 8;
+        half8 v = static_cast<half8>(0.0f);
+        if (rowOk && col < W) v = *reinterpret_cast<const half8 *>(src + col);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) win[img][wr][1 + s * 8 + e][c] = v[e];
+      } else {
+        const int wc = s == TW / 8 ? 0 : WW - 1;
+        const int32_t col = ow0 - 1 + wc;
+        win[img][wr][wc][c] = (rowOk && col >= 0 && col < W)
+                                  ? src[col]
+                                  : static_cast<_Float16>(0.0f);
+      }
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int t = 0; t < kWin3Taps; ++t) {
+      const int tr = t / 3, tc = t % 3;
+      const half16 aFrag =
+          loadWmmaFrag(&As[waveM * kWmma + lane16][t][0], pair);
+#pragma unroll
+      for (int j = 0; j < WN; ++j) {
+        const int n = waveN * WN * kWmma + j * kWmma + lane16;
+        const int img = n / kTile, q = n % kTile;
+        const half16 bFrag =
+            loadWmmaFrag(&win[img][q / TW + tr][q % TW + tc][0], pair);
+        acc[j] = HIPDNN_WMMA_F32_16X16X16_F16(aFrag, bFrag, acc[j]);
+      }
+    }
+  }
+
+  float *wsb = SPLIT ? ws + static_cast<int64_t>(blockIdx.y) * pr.N *
+                                pr.Cout * pr.Nout
+                     : nullptr;
+#pragma unroll
+  for (int j = 0; j < WN; ++j) {
+    const int n = waveN * WN * kWmma + j * kWmma + lane16;
+    const int img = n / kTile, q = n % kTile;
+    const int32_t oh = oh0 + q / TW, ow = ow0 + q % TW;
+    const int64_t nb = n0 + img;
+    if (nb >= pr.N || oh >= H || ow >= W) continue;
+    const int64_t o = static_cast<int64_t>(oh) * pr.out1 + ow;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const int64_t m = m0 + waveM * kWmma + hipdnn_wmma_acc_row(pair, e);
+      if (m >= pr.MPerGroup) continue;
+      const int64_t at = (nb * pr.Cout + m) * pr.Nout + o;
+      if constexpr (SPLIT) {
+        wsb[at] = acc[j][e];
+      } else {
+        const float bv = bias ? to_float<__half>(bias[m]) : 0.0f;
+        y[at] = from_float<__half>(acc[j][e] + bv);
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 1x1 convolution as a GEMM (fp16)
 // ---------------------------------------------------------------------------
 //
@@ -1839,6 +1999,100 @@ static void launchWindow(hipStream_t stream, const void *x, const void *w,
   if (split > 1) launchFp16SplitReduce(stream, bias, y, ws, pr, split);
 }
 
+// How many blocks of a window3x3 kernel one WGP holds at once, by its VGPRs
+// (1024 per lane on the smallest gfx11 SIMD, four SIMDs) and its LDS (128 KB
+// per WGP on gfx11); 0 if the attributes are unavailable, which leaves the split
+// only its two-slice floor. Parts with more VGPRs per SIMD hold more blocks than
+// this, so there the split aims low.
+// HIP's occupancy query charges one CU's LDS to a whole WGP on RDNA (see
+// kv_pareto_k8v8.hip), so it is not used.
+static int window3x3BlocksPerWgp(const void *kernel, int threads) {
+  hipFuncAttributes a{};
+  if (hipFuncGetAttributes(&a, kernel) != hipSuccess || a.numRegs <= 0) {
+    // launch() reads hipGetLastError() after dispatch to judge the kernel.
+    (void)hipGetLastError();
+    return 0;
+  }
+  const int vgprs = (a.numRegs + 7) / 8 * 8;
+  const int perSimd = 1024 / vgprs < 16 ? 1024 / vgprs : 16;
+  const int byRegs = 4 * perSimd / (threads / 32);
+  const int byLds = a.sharedSizeBytes > 0
+                        ? static_cast<int>((128 << 10) / a.sharedSizeBytes)
+                        : byRegs;
+  return byRegs < byLds ? byRegs : byLds;
+}
+
+// A 3x3 window grid of at most one block per CU cuts its input channels into
+// slices, as planFp16Split does for the other WMMA kernels, but it aims for the
+// blocks the device holds at once, and for at least two slices, instead of two
+// blocks per CU. The slices read disjoint parts of the filter, so the traffic
+// stays the same and more blocks read it: the 8x8 1280-channel SD layers make
+// 24 blocks and take three slices, 40x40 512->64 makes 5 and takes four. On a
+// 40-CU gfx1151 two blocks per CU cut 40x40 512->64 into sixteen slices (1.36x
+// slower) and the 8x8 1280-channel layer with two images into four (1.37x
+// slower); the blocks held at once alone left 16x16 2560->1280 (24 blocks, 20
+// held) unsplit, about 1.7x slower than two slices. A slice keeps at least 32
+// input channels. docs/design/conv-split-k.md has the measurements.
+constexpr int64_t kWin3MinSliceCin = 2 * kWmma;
+
+template <int BM, int TH, int TW, int IMGS, int WN>
+static void launchWindow3x3(hipStream_t stream, const void *x, const void *w,
+                            const void *bias, void *y, const ConvParams &base,
+                            const SplitEnv &env) {
+  constexpr int threads =
+      (BM / kWmma) * ((IMGS * TH * TW) / (WN * kWmma)) * 32;
+  // The window kernels need WMMA, so the device is RDNA: two CUs per WGP.
+  static const int perWgp = window3x3BlocksPerWgp(
+      reinterpret_cast<const void *>(
+          &conv_window3x3_kernel<BM, TH, TW, IMGS, WN, false>),
+      threads);
+  ConvParams pr = withWindowGrid(base, BM, TH, TW);
+  const int64_t imgBlocks = (pr.N + IMGS - 1) / IMGS;
+  const int64_t blocks = static_cast<int64_t>(swizzledGridX(pr)) * imgBlocks;
+  const int64_t held = env.cus / 2 * perWgp;
+  const int64_t sliceBytes = pr.N * pr.Cout * pr.Nout * 4;
+  SliceSplit sp{1, 0};
+  if (blocks <= env.cus)
+    sp = sliceSplit(blocks, pr.Cin, kWmma, kWin3MinSliceCin,
+                    held > 2 * blocks ? held : 2 * blocks, sliceBytes);
+  float *ws = sp.split > 1
+                  ? env.wsrc.get(static_cast<size_t>(sp.split) * sliceBytes)
+                  : nullptr;
+  const int split = ws ? sp.split : 1;
+  pr.kSplit = split;
+  pr.kChunk = ws ? sp.chunk : 0;
+  logPick(ws ? "window3x3+splitk" : "window3x3", pr);
+  const dim3 grid(swizzledGridX(pr), static_cast<unsigned>(split),
+                  static_cast<unsigned>(imgBlocks));
+  const auto *xh = static_cast<const __half *>(x);
+  const auto *wh = static_cast<const __half *>(w);
+  const auto *bh = static_cast<const __half *>(bias);
+  auto *yh = static_cast<__half *>(y);
+  if (ws) {
+    hipLaunchKernelGGL((conv_window3x3_kernel<BM, TH, TW, IMGS, WN, true>),
+                       grid, dim3(threads), 0, stream, xh, wh, bh, yh, ws, pr);
+    launchFp16SplitReduce(stream, bias, y, ws, pr, split);
+  } else {
+    hipLaunchKernelGGL((conv_window3x3_kernel<BM, TH, TW, IMGS, WN, false>),
+                       grid, dim3(threads), 0, stream, xh, wh, bh, yh, ws, pr);
+  }
+}
+
+// Whether conv_window3x3_kernel can run this shape: a 3x3 "same" convolution
+// whose channel slices and window rows line up with its 16-byte loads. The
+// Cin and MPerGroup floors are profitability bounds, not correctness ones.
+static bool window3x3Eligible(const ConvParams &pr, const void *x,
+                              const void *w) {
+  const uintptr_t align = reinterpret_cast<uintptr_t>(x) |
+                          reinterpret_cast<uintptr_t>(w);
+  return pr.group == 1 && pr.k0 == 3 && pr.k1 == 3 && pr.k2 == 1 &&
+         pr.in2 == 1 && pr.out2 == 1 && pr.s0 == 1 && pr.s1 == 1 &&
+         pr.d0 == 1 && pr.d1 == 1 && pr.p0 == 1 && pr.p1 == 1 &&
+         pr.out0 == pr.in0 && pr.out1 == pr.in1 && pr.in1 % 8 == 0 &&
+         pr.Cin % kWmma == 0 && pr.Cin >= 128 && pr.MPerGroup >= 64 &&
+         align % 16 == 0;
+}
+
 // Whether the window kernel can run this shape at all. Everything here is a
 // correctness gate, not a profitability one: the window extent has to be a
 // compile-time constant for it to be an LDS array, which pins stride, dilation
@@ -1929,6 +2183,34 @@ bool launchWmmaIfProfitable<__half>(hipStream_t stream, const void *x,
   // conv_direct, and a WMMA tile does that better than a scalar one.
   const int64_t cus = units * cusPerUnit();
   const SplitEnv env{wsrc, cus};
+  // The 3x3 "same" convolutions take the specialised window kernel, with the
+  // tile picked by map width so few of its columns fall off the map; maps up
+  // to 8 wide pack two images into one 8x8 tile when there are two, and the
+  // widest tile whose width divides the map's is used above that. On a 48-wide
+  // map the 32-wide tile wastes a third of its columns and loses to
+  // conv_window_kernel. A single image gets an 8x8 tile of its own rather
+  // than half of a two-image one, whose other half would be computed and
+  // dropped. Widths that are not a multiple of 16 take one 8-row strip as wide
+  // as 40 or 24 when that divides the map: a 16-row tile leaves a third of a
+  // 24-high map and a sixth of a 40-high one off the map, and an 8x8 tile
+  // re-reads its window halo too often to make up for it.
+  if (window3x3Eligible(pr, x, w)) {
+    if (pr.out1 <= 8 && pr.N >= 2)
+      launchWindow3x3<64, 8, 8, 2, 4>(stream, x, w, bias, y, pr, env);
+    else if (pr.out1 <= 8)
+      launchWindow3x3<64, 8, 8, 1, 2>(stream, x, w, bias, y, pr, env);
+    else if (pr.out1 % 16 != 0 && pr.out1 % 40 == 0)
+      launchWindow3x3<64, 8, 40, 1, 4>(stream, x, w, bias, y, pr, env);
+    else if (pr.out1 % 16 != 0 && pr.out1 % 24 == 0)
+      launchWindow3x3<64, 8, 24, 1, 4>(stream, x, w, bias, y, pr, env);
+    else if (pr.out1 % 16 != 0)
+      launchWindow3x3<64, 16, 8, 1, 4>(stream, x, w, bias, y, pr, env);
+    else if (pr.out1 < 32 || pr.out1 % 32 != 0)
+      launchWindow3x3<64, 16, 16, 1, 4>(stream, x, w, bias, y, pr, env);
+    else
+      launchWindow3x3<64, 8, 32, 1, 4>(stream, x, w, bias, y, pr, env);
+    return true;
+  }
   // The window-staging kernel gets first refusal on the multi-tap 2-D shapes.
   // Every tile below re-reads the input once per kernel tap, and on those
   // shapes that amplification -- not arithmetic, not occupancy -- is what the
