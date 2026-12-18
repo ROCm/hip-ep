@@ -7,8 +7,11 @@
 #include "debug_log.h"
 
 #include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
 #include <cstdint>
 #include <cstdio>
+#include <algorithm>
+#include <limits>
 
 // Generic gather kernel for arbitrary axis.
 // data    has logical shape [outer, axis_size, inner]
@@ -366,5 +369,198 @@ extern "C" int hip_gather(
             "[custom_kernels] hip_gather launch failed: %s\n",
             hipGetErrorString(err));
   }
+  return static_cast<int>(err);
+}
+
+// Rows gathered, narrowed to a window of their columns and widened from f16 to
+// f32 in one pass: what hip.gather, a column slice and hip.cast do in three
+// (an indexer reading the pooled half of a k-pool cache's rows). data is
+// [outer, axis_size, row_elems] f16, output [outer, indices_num, col_count]
+// f32 with output[o, r, c] = data[o, indices[r], col_offset + c]. Each thread
+// widens V halves with __half2float, as hip_cast does; an out-of-range index
+// yields a zero row, as hip_gather.
+template <int V, typename IdxT>
+__global__ void gather_rows_window_f16_f32_kernel(
+    const __half* __restrict__ data, const IdxT* __restrict__ indices,
+    float* __restrict__ output, uint32_t axis_size, uint32_t row_elems,
+    uint32_t col_offset, GatherFastDivmod vecs_per_row,
+    GatherFastDivmod indices_num, uint32_t total_vecs) {
+  uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  if (tid >= total_vecs)
+    return;
+  uint32_t row = vecs_per_row.div(tid);
+  uint32_t vec = tid - row * vecs_per_row.divisor;
+  uint32_t outer = indices_num.div(row);
+  uint32_t idx_off = row - outer * indices_num.divisor;
+  int64_t index_val = static_cast<int64_t>(indices[idx_off]);
+  if (index_val < 0)
+    index_val += axis_size;
+  float* dst = output + static_cast<size_t>(tid) * V;
+  if (index_val < 0 || index_val >= axis_size) {
+#pragma unroll
+    for (int i = 0; i < V; ++i)
+      dst[i] = 0.0f;
+    return;
+  }
+  const __half* src =
+      data +
+      (static_cast<size_t>(outer) * axis_size +
+       static_cast<uint32_t>(index_val)) *
+          row_elems +
+      col_offset + static_cast<size_t>(vec) * V;
+  if constexpr (V == 4) {
+    // One 8-byte load and one 16-byte store (the launcher checked both
+    // pointers' alignment).
+    __half h[4];
+    __builtin_memcpy(h, __builtin_assume_aligned(src, 8), sizeof(h));
+    float4 out;
+    out.x = __half2float(h[0]);
+    out.y = __half2float(h[1]);
+    out.z = __half2float(h[2]);
+    out.w = __half2float(h[3]);
+    __builtin_memcpy(__builtin_assume_aligned(dst, 16), &out, sizeof(out));
+  } else {
+#pragma unroll
+    for (int i = 0; i < V; ++i)
+      dst[i] = __half2float(src[i]);
+  }
+}
+
+// The same with 64-bit offsets, one element a thread over a grid-stride loop:
+// geometry past the 32-bit kernel's range (as hip_gather keeps a 64-bit
+// kernel for it).
+template <typename IdxT>
+__global__ void gather_rows_window_f16_f32_wide_kernel(
+    const __half* __restrict__ data, const IdxT* __restrict__ indices,
+    float* __restrict__ output, int64_t axis_size, int64_t row_elems,
+    int64_t col_offset, int64_t col_count, int64_t indices_num,
+    int64_t total) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < total; i += stride) {
+    const int64_t row = i / col_count;
+    const int64_t col = i - row * col_count;
+    const int64_t outer = row / indices_num;
+    int64_t index_val = static_cast<int64_t>(indices[row - outer * indices_num]);
+    if (index_val < 0)
+      index_val += axis_size;
+    output[i] = index_val < 0 || index_val >= axis_size
+                    ? 0.0f
+                    : __half2float(data[(outer * axis_size + index_val) *
+                                            row_elems +
+                                        col_offset + col]);
+  }
+}
+
+template <typename IdxT>
+static void launch_gather_rows_window(hipStream_t stream, const void* data,
+                                      const void* indices, void* output,
+                                      int64_t axis_size, int64_t row_elems,
+                                      int64_t col_offset, int64_t col_count,
+                                      int64_t indices_num, int64_t rows) {
+  auto src = static_cast<const __half*>(data);
+  auto idx = static_cast<const IdxT*>(indices);
+  auto dst = static_cast<float*>(output);
+  const int64_t total = rows * col_count;
+  constexpr int64_t kMax32 = int64_t(1) << 31;
+  if (total >= kMax32 || axis_size >= kMax32 || row_elems >= kMax32) {
+    // total >= 1 and at most INT64_MAX / 4: no overflow here or in the
+    // grid-stride loop.
+    const int64_t blocks = std::min<int64_t>(
+        (total - 1) / kGatherBlockSize + 1, int64_t(1) << 20);
+    hipLaunchKernelGGL(
+        HIP_KERNEL_NAME(gather_rows_window_f16_f32_wide_kernel<IdxT>),
+        dim3(static_cast<uint32_t>(blocks)), dim3(kGatherBlockSize), 0,
+        stream, src, idx, dst, axis_size, row_elems, col_offset, col_count,
+        indices_num, total);
+    return;
+  }
+  const bool wide = col_count % 4 == 0 && col_offset % 4 == 0 &&
+                    row_elems % 4 == 0 &&
+                    reinterpret_cast<uintptr_t>(data) % 8 == 0 &&
+                    reinterpret_cast<uintptr_t>(output) % 16 == 0;
+  const uint32_t v = wide ? 4 : 1;
+  const uint32_t vecs_per_row = static_cast<uint32_t>(col_count) / v;
+  const uint32_t total_vecs = static_cast<uint32_t>(total) / v;
+  dim3 grid((total_vecs + kGatherBlockSize - 1) / kGatherBlockSize);
+  if (wide)
+    hipLaunchKernelGGL(
+        HIP_KERNEL_NAME(gather_rows_window_f16_f32_kernel<4, IdxT>), grid,
+        dim3(kGatherBlockSize), 0, stream, src, idx, dst,
+        static_cast<uint32_t>(axis_size), static_cast<uint32_t>(row_elems),
+        static_cast<uint32_t>(col_offset),
+        GatherFastDivmod::make(vecs_per_row),
+        GatherFastDivmod::make(static_cast<uint32_t>(indices_num)), total_vecs);
+  else
+    hipLaunchKernelGGL(
+        HIP_KERNEL_NAME(gather_rows_window_f16_f32_kernel<1, IdxT>), grid,
+        dim3(kGatherBlockSize), 0, stream, src, idx, dst,
+        static_cast<uint32_t>(axis_size), static_cast<uint32_t>(row_elems),
+        static_cast<uint32_t>(col_offset),
+        GatherFastDivmod::make(vecs_per_row),
+        GatherFastDivmod::make(static_cast<uint32_t>(indices_num)), total_vecs);
+}
+
+extern "C" int hip_gather_rows_window(
+    void* stream, const void* data, const void* indices, void* output,
+    int64_t outer_size, int64_t axis_size, int64_t row_elems,
+    int64_t col_offset, int64_t col_count, int64_t indices_num_elements,
+    int data_element_size_bytes, int output_element_size_bytes,
+    int indices_element_size_bytes) {
+  // Signs and the window first, then the products without overflow; only
+  // then is anything empty a success.
+  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+  const bool valid =
+      data_element_size_bytes == 2 && output_element_size_bytes == 4 &&
+      (indices_element_size_bytes == 4 || indices_element_size_bytes == 8) &&
+      outer_size >= 0 && axis_size >= 0 && row_elems >= 0 &&
+      col_offset >= 0 && col_count >= 0 && indices_num_elements >= 0 &&
+      col_offset <= row_elems && col_count <= row_elems - col_offset &&
+      // rows x window and the table, in bytes, representable
+      (outer_size == 0 || indices_num_elements <= kMax / outer_size) &&
+      (col_count == 0 ||
+       outer_size * indices_num_elements <= kMax / 4 / col_count) &&
+      (outer_size == 0 || axis_size <= kMax / outer_size) &&
+      (row_elems == 0 || outer_size * axis_size <= kMax / 2 / row_elems) &&
+      indices_num_elements <= kMax / indices_element_size_bytes;
+  if (!valid) {
+    fprintf(stderr,
+            "[custom_kernels] hip_gather_rows_window: unsupported geometry "
+            "outer=%lld axis=%lld row=%lld window=[%lld,+%lld) idx=%lld "
+            "elem=%d->%d idx_elem=%d\n",
+            (long long)outer_size, (long long)axis_size, (long long)row_elems,
+            (long long)col_offset, (long long)col_count,
+            (long long)indices_num_elements, data_element_size_bytes,
+            output_element_size_bytes, indices_element_size_bytes);
+    return -1;
+  }
+  const int64_t rows = outer_size * indices_num_elements;
+  if (rows == 0 || col_count == 0)
+    return 0;
+  // Something to write: the pointers must be there (data may be null only for
+  // an empty table, whose rows are all zero) and naturally aligned.
+  if (!indices || !output || (!data && axis_size != 0) ||
+      reinterpret_cast<uintptr_t>(data) % 2 != 0 ||
+      reinterpret_cast<uintptr_t>(output) % 4 != 0 ||
+      reinterpret_cast<uintptr_t>(indices) % indices_element_size_bytes != 0) {
+    fprintf(stderr,
+            "[custom_kernels] hip_gather_rows_window: missing or misaligned "
+            "pointer\n");
+    return -1;
+  }
+  hipStream_t hip_stream = static_cast<hipStream_t>(stream);
+  (void)hipGetLastError();
+  if (indices_element_size_bytes == 4)
+    launch_gather_rows_window<int32_t>(hip_stream, data, indices, output,
+                                       axis_size, row_elems, col_offset,
+                                       col_count, indices_num_elements, rows);
+  else
+    launch_gather_rows_window<int64_t>(hip_stream, data, indices, output,
+                                       axis_size, row_elems, col_offset,
+                                       col_count, indices_num_elements, rows);
+  hipError_t err = hipGetLastError();
+  if (err != hipSuccess)
+    fprintf(stderr, "[custom_kernels] hip_gather_rows_window launch failed: %s\n",
+            hipGetErrorString(err));
   return static_cast<int>(err);
 }

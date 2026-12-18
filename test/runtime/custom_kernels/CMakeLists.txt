@@ -41,6 +41,7 @@ foreach(arch IN ITEMS gfx1151 gfx11-generic)
   endif()
   foreach(source IN ITEMS
       gated_delta_net_ggml_test.hip
+      gather_rows_window_test.hip
       kquant_get_rows_test.hip
       gemv_f32_test.hip
       hyper_connection_q8_1_test.hip

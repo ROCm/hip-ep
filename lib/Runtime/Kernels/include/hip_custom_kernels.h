@@ -1791,6 +1791,28 @@ HIP_KERNEL_API int hip_gather(
     int element_size_bytes,
     int indices_element_size_bytes);
 
+/*
+ * Rows of a [outer, axis_size, row_elems] f16 table, one per index, narrowed
+ * to columns [col_offset, col_offset + col_count) and widened to f32:
+ * output[o, r, c] = data[o, indices[r], col_offset + c]. An out-of-range index
+ * yields a zero row. Only f16 -> f32 (element sizes 2 -> 4) is supported.
+ * Returns: 0 on success, non-zero on failure
+ */
+HIP_KERNEL_API int hip_gather_rows_window(
+    void* stream,
+    const void* data,
+    const void* indices,
+    void* output,
+    int64_t outer_size,
+    int64_t axis_size,
+    int64_t row_elems,
+    int64_t col_offset,
+    int64_t col_count,
+    int64_t indices_num_elements,
+    int data_element_size_bytes,
+    int output_element_size_bytes,
+    int indices_element_size_bytes);
+
 HIP_KERNEL_API int hip_gather_elements(
     void* stream,
     const void* data,

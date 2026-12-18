@@ -389,6 +389,11 @@ Engine::Engine(int device, const char *cacheDir) : device_(device) {
           ? cacheDir
           : environment("HIPEP_BACKEND_CACHE",
                         std::string(home ? home : "/tmp") + "/.cache/hipep");
+  // The split signature does not cover compiler switches: code compiled with
+  // HIPEP_FUSE_GATHER_CAST=0 (GgmlToHip CopyFolding) is kept apart.
+  if (const char *fuse = std::getenv("HIPEP_FUSE_GATHER_CAST");
+      fuse && fuse[0] == '0')
+    cacheDir_ = (fs::path(cacheDir_) / "no-fuse-gather-cast").string();
   int devices = 0;
   if (hipGetDeviceCount(&devices) != hipSuccess || device < 0 ||
       device >= devices)

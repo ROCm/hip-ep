@@ -1606,6 +1606,32 @@ int wrap_gather(RuntimeState *state, void *data, void *indices, void *output,
   return 0;
 }
 
+int wrap_gather_rows_window(RuntimeState *state, void *data, void *indices,
+                            void *output, int64_t outer_size, int64_t axis_size,
+                            int64_t row_elems, int64_t col_offset,
+                            int64_t col_count, int64_t indices_num_elements,
+                            int64_t data_element_size_bytes,
+                            int64_t output_element_size_bytes,
+                            int64_t indices_element_size_bytes) {
+  (void)data;
+  (void)indices;
+  (void)output;
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_gather_rows_window\n");
+    return -1;
+  }
+  MOCK_PRINT("[MOCK] wrap_gather_rows_window(outer=%lld, axis_size=%lld, "
+             "row_elems=%lld, col_offset=%lld, col_count=%lld, "
+             "indices_num=%lld, elem=%lld->%lld, indices_elem=%lld)\n",
+             (long long)outer_size, (long long)axis_size, (long long)row_elems,
+             (long long)col_offset, (long long)col_count,
+             (long long)indices_num_elements,
+             (long long)data_element_size_bytes,
+             (long long)output_element_size_bytes,
+             (long long)indices_element_size_bytes);
+  return 0;
+}
+
 int wrap_gather_from_file(RuntimeState *state, int64_t constant_index,
                           void *indices, void *output, int64_t axis,
                           int64_t data_num_elements,
