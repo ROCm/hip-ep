@@ -28,6 +28,14 @@
 // CHECK: hip.not([[CTX]]) ins({{.*}} : tensor<2x3xi1>) outs({{.*}} : tensor<2x3xi1>) : tensor<2x3xi1>
 // CHECK: return {{.*}} : tensor<2x3xi1>
 // CHECK-NOT: torch.
+// The Boolean binary lowerings take any rank; which ranks have a kernel is the
+// runtime's to report.
+// CHECK-LABEL: func.func @xor_rank5(
+// CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context
+// CHECK: hip.equal([[CTX]]) ins({{.*}}, {{.*}} : tensor<2x1x2x1x2xi1>, tensor<2x1x2x1x2xi1>) outs({{.*}} : tensor<2x1x2x1x2xi1>) : tensor<2x1x2x1x2xi1>
+// CHECK: hip.not([[CTX]]) ins({{.*}} : tensor<2x1x2x1x2xi1>) outs({{.*}} : tensor<2x1x2x1x2xi1>) : tensor<2x1x2x1x2xi1>
+// CHECK: return {{.*}} : tensor<2x1x2x1x2xi1>
+// CHECK-NOT: torch.
 
 module {
   func.func @diff(%x: !torch.vtensor<[2,4],i1>) -> !torch.vtensor<[2,3],i1> {
@@ -48,5 +56,9 @@ module {
   func.func @xor_broadcast(%a: !torch.vtensor<[2,3],i1>, %b: !torch.vtensor<[1,3],i1>) -> !torch.vtensor<[2,3],i1> {
     %out = torch.aten.logical_xor %a, %b : !torch.vtensor<[2,3],i1>, !torch.vtensor<[1,3],i1> -> !torch.vtensor<[2,3],i1>
     return %out : !torch.vtensor<[2,3],i1>
+  }
+  func.func @xor_rank5(%a: !torch.vtensor<[2,1,2,1,2],i1>, %b: !torch.vtensor<[2,1,2,1,2],i1>) -> !torch.vtensor<[2,1,2,1,2],i1> {
+    %out = torch.aten.logical_xor %a, %b : !torch.vtensor<[2,1,2,1,2],i1>, !torch.vtensor<[2,1,2,1,2],i1> -> !torch.vtensor<[2,1,2,1,2],i1>
+    return %out : !torch.vtensor<[2,1,2,1,2],i1>
   }
 }
