@@ -77,7 +77,7 @@ OpFoldResult reifyDimOrConstant(OpBuilder &b, Location loc, int64_t staticDim,
 
 /// tensor.empty for a DPS init of type `type`, taking any dynamic extent from
 /// `source`. The caller guarantees `source` has the same shape as `type`, so
-/// extents align positionally.
+/// extents align positionally. The result keeps the encoding of `type`.
 Value createEmptyLike(OpBuilder &builder, Location loc, RankedTensorType type,
                       Value source);
 

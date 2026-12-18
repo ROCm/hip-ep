@@ -271,7 +271,8 @@ Value mlir::hip::createEmptyLike(OpBuilder &builder, Location loc,
     if (type.isDynamicDim(dim))
       dynSizes.push_back(tensor::DimOp::create(builder, loc, source, dim));
   return tensor::EmptyOp::create(builder, loc, type.getShape(),
-                                 type.getElementType(), dynSizes);
+                                 type.getElementType(), dynSizes,
+                                 type.getEncoding());
 }
 
 FailureOr<SmallVector<OpFoldResult>>
