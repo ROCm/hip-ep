@@ -385,7 +385,7 @@ class TableTests(unittest.TestCase):
         print('ROUNDTRIP paged_attention: exact ragged keys, duplicate indices, fields/order preserved PASS')
 
     def test_full_existing_tables_roundtrip(self):
-        for op in ('matmul_nbits', 'gqa'):
+        for op in ('matmul_nbits', 'gqa', 'paged_attention'):
             source = AUTOTUNE / op / 'lut/gfx1151.json'
             doc = table.read_table(source)
             csv_path = self.root / (op + '.csv')

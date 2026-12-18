@@ -105,8 +105,9 @@ make build RANK=1 HIP_SDK=<sdk> FLATC=<matching-flatc> FLATBUFFERS_INC=<include>
 python ../../../../hip/autotune/paged_attention/scripts/update_lut.py rank-catalog --candidates seed.csv --leaf-root <unit_test> --build-dir out_rank --out catalog.log
 python ../../../../hip/autotune/paged_attention/scripts/update_lut.py rank-candidates --candidates seed.csv --catalog catalog.log --out candidates.csv
 python ../../../../hip/autotune/paged_attention/scripts/update_lut.py rank-measure --candidates candidates.csv --leaf-root <unit_test> --build-dir out_rank --out rank.log
-# Empty JSON is the reproducible base for a new table; copy it privately and
-# set gpu_arch to the actual measured chip. Only representative points qualify.
+# A new chip starts from a private schema-2 base without points (the header
+# of lut/gfx1151.json with gpu_arch set to the measured chip); a refresh starts
+# from the shipped lut/<arch>.json. Only representative points qualify.
 python ../../../../hip/autotune/paged_attention/scripts/update_lut.py rank-build --base private-base.json --rank-log rank.log --out private.json
 python ../../../../hip/autotune/paged_attention/scripts/update_lut.py rank-report --from-lut private.json --rank-log rank.log --out report.csv --md report.md
 python ../../../../hip/autotune/paged_attention/scripts/update_lut.py compile --out private.json --fb-out private.fb --flatc <matching-flatc>
@@ -275,6 +276,15 @@ deployment with a `RANK=0 MODE=lookup LUT_FB=<private.fb>` build and expect
 entry retains production online preparation and caches the selected geometry.
 Online mode deliberately bypasses the offline table. No default table is installed
 by the refresh command.
+
+The shipped `lut/gfx1151.json`/`.fb` holds measured native recipes for a fixed
+set of model-derived Page classes (B1, page size 256, H24/G4/D256 with full
+context and H16/G8/D256 with window 1024, three pool/table sizes), with
+runtime aliases: exact keys for the measured prefill chunks (including the
+first chunk of each KV-length class, where the runtime looks up), and one
+capacity key per decode table after the first, middle, last and class-boundary
+lengths selected the same winner. Other keys, D512/generic geometry and other
+chips keep online selection. Build with `LUT_ARCH=gfx1151` to embed it here.
 
 ### Upstream generic compatibility
 
