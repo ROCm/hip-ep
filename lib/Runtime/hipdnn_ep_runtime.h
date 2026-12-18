@@ -94,6 +94,20 @@ static inline int64_t hipdnn_ep_datatype_size(int64_t data_type) {
   }
 }
 
+static inline bool hipdnn_ep_datatype_is_integer(int64_t data_type) {
+  switch (data_type) {
+  case HIPDNN_EP_DATATYPE_INT8:
+  case HIPDNN_EP_DATATYPE_UINT8:
+  case HIPDNN_EP_DATATYPE_INT16:
+  case HIPDNN_EP_DATATYPE_UINT16:
+  case HIPDNN_EP_DATATYPE_INT32:
+  case HIPDNN_EP_DATATYPE_INT64:
+    return true;
+  default:
+    return false;
+  }
+}
+
 static inline const char *hipdnn_ep_datatype_name(int64_t data_type) {
   switch (data_type) {
   case HIPDNN_EP_DATATYPE_FLOAT:
@@ -427,6 +441,13 @@ int hipdnn_ep_state_ensure_matmul_dp4a_scratch(RuntimeState *state,
 void *hipdnn_ep_state_get_matmul_group_scratch(RuntimeState *state);
 int hipdnn_ep_state_ensure_matmul_group_scratch(RuntimeState *state,
                                                 size_t needed_size);
+
+// Per-session scratch for split-row ReduceSum/ReduceMean (fp32 partial sums).
+// Same policy as the scratch buffers above: grown on demand, never shrunk,
+// freed in hipdnn_ep_state_cleanup.
+void *hipdnn_ep_state_get_reduce_scratch(RuntimeState *state);
+int hipdnn_ep_state_ensure_reduce_scratch(RuntimeState *state,
+                                          size_t needed_size);
 
 // Per-session scratch for the linear-attention chunk-parallel gated_delta
 // prefill (hip_linear_attention_prefill_chunked). Lazily grown via
@@ -1121,9 +1142,22 @@ int wrap_group_query_attention_ring_f16(
 //   seq_len_kv      = key.shape[1] when key is provided else 0
 //                     (self-attention: == seq_len_q at runtime)
 //   v_hidden        = value.shape[2] when value is provided else 0
+//   key_padding_mask_rank / _dim0..2 = mask rank and shape[0..2] (extents past
+//                     the rank are 0); all 0 when the mask is absent, rank -1
+//                     when it is not int32
+//   bias_len        = bias.shape[0] for a rank-1 bias of the query's element
+//                     type, -1 for any other bias or an empty one, 0 when
+//                     absent (an empty bias has a null pointer, so 0 alone
+//                     cannot mean empty)
+//   key_batch / key_hidden = key.shape[0] / key.shape[2] (0 without key)
+//   value_batch / value_seq_len = value.shape[0] / value.shape[1] (0 without
+//                     value)
+//   output_batch / _seq_len / _hidden = output.shape[0..2]
 //   row_ids_len / col_ids_len = lengths of the optional i64 id mask (query q
 //                     keeps key k only when row_ids[q] == col_ids[k]; a length
 //                     of 1 broadcasts); 0 with null ids when there is no mask
+// The runtime rejects a key, value, output, mask or bias whose extents do not
+// match the problem.
 int wrap_multi_head_attention(
     RuntimeState *state,
     int op_state_slot, // per-instance op-state slot (GEMM descriptor cache)
@@ -1138,11 +1172,18 @@ int wrap_multi_head_attention(
     // Attributes (4)
     int64_t num_heads, float mask_filter_value, float scale,
     int64_t unidirectional,
-    // Shape info (10: batch, seq_q, seq_kv, query_hidden, v_hidden, head_size,
-    //              query_rank, element_size_bytes, row_ids_len, col_ids_len)
+    // Shape info (22: batch, seq_q, seq_kv, query_hidden, v_hidden, head_size,
+    //               query_rank, element_size_bytes, key_padding_mask rank and
+    //               dims 0-2, bias_len, key batch and hidden, value batch and
+    //               sequence, output dims 0-2, row_ids_len, col_ids_len)
     int64_t batch_size, int64_t seq_len_q, int64_t seq_len_kv,
     int64_t query_hidden, int64_t v_hidden, int64_t head_size,
-    int64_t query_rank, int64_t element_size_bytes, int64_t row_ids_len,
+    int64_t query_rank, int64_t element_size_bytes,
+    int64_t key_padding_mask_rank, int64_t key_padding_mask_dim0,
+    int64_t key_padding_mask_dim1, int64_t key_padding_mask_dim2,
+    int64_t bias_len, int64_t key_batch, int64_t key_hidden,
+    int64_t value_batch, int64_t value_seq_len, int64_t output_batch,
+    int64_t output_seq_len, int64_t output_hidden, int64_t row_ids_len,
     int64_t col_ids_len);
 
 // PagedAttention (com.microsoft), fp16 only. The caches are updated in
@@ -1415,10 +1456,23 @@ int wrap_gather_elements(RuntimeState *state, void *data, void *indices,
                          int64_t element_size_bytes,
                          int64_t indices_element_size_bytes);
 
+// Previous signature. Cached and EPContext bitcode compiled before `k_value`
+// existed calls this symbol, so it stays. It always reads `k` from the device
+// and waits for the stream.
 int wrap_top_k(RuntimeState *state, void *x, void *k, void *values,
                void *indices, int64_t axis, int64_t largest, int64_t sorted,
                int64_t rank, const int64_t *x_shape, int64_t num_elements,
                int64_t data_type);
+
+// New graphs call this. `k_value` is K when the compiler knows it (K is a
+// constant), else -1. A known K launches without reading `k` back from the
+// device, so the stream is not synchronized. With -1 the runtime reads `k`
+// and waits for the stream.
+int wrap_top_k_kvalue(RuntimeState *state, void *x, void *k, int64_t k_value,
+                      void *values, void *indices, int64_t axis,
+                      int64_t largest, int64_t sorted, int64_t rank,
+                      const int64_t *x_shape, int64_t num_elements,
+                      int64_t data_type);
 
 // RandomNormalLike. `shape` is the output rank's sizes, including dynamic
 // dims filled in by the HIP-to-LLVM lowering. The input tensor is not

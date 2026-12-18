@@ -109,7 +109,8 @@ static hip::TopKOp createStaticTopK(OpBuilder &builder, Location loc,
   return hip::TopKOp::create(
       builder, loc, results, context, input, kTensor, valuesInit, indicesInit,
       builder.getI64IntegerAttr(axis), builder.getBoolAttr(largest),
-      builder.getBoolAttr(true));
+      builder.getBoolAttr(true),
+      k >= 0 ? builder.getI64IntegerAttr(k) : mlir::IntegerAttr());
 }
 
 struct SumRowsToHip final : OpRewritePattern<ggml::SumRowsOp> {
@@ -415,7 +416,7 @@ struct TopKToHip final : OpRewritePattern<ggml::TopKOp> {
         rewriter, loc, TypeRange{inputType, indicesType}, *context,
         op.getInput(), kTensor, valuesInit, indicesInit,
         rewriter.getI64IntegerAttr(axis), rewriter.getBoolAttr(true),
-        rewriter.getBoolAttr(true));
+        rewriter.getBoolAttr(true), mlir::IntegerAttr());
     // The first k of each sorted row, gathered (a slice of the rows would be
     // strided, which copies only from rows of a known length).
     const auto scalar = [&](int64_t value) -> Value {

@@ -67,7 +67,7 @@ extern "C" {
  * Only Q and NEW K rotate, with FP16 storage rounding; V and old K do not.
  * local_window_size <= 0 means full causal history, W>0 includes current token.
  * scale=0 selects 1/sqrt(D); finite positive scale is used unchanged.
- * softcap=0 only. Prefill D256 with positive window is unsupported.
+ * softcap=0 only.
  * D: 64/96/128/256. Decode Hq/Hkv: 1/2/3/4/5/6/8/16, plus 9 at D128.
  * Prefill accepts positive integer Hq/Hkv. The public entry uses a geometry
  * heuristic; decode adapts splits on device to the effective length/window (up to 64).
@@ -843,7 +843,7 @@ HIP_KERNEL_API int hip_elementwise_mod(
     int hip_dtype,
     int fmod_flag);
 
-/* Broadcasting binary elementwise (Add / Mul / Min / Max), 4-D operands.
+/* Broadcasting binary elementwise (Add / Mul / Min / Max / Div), 4-D operands.
  *
  * Each operand is described by a 4-element int64 shape array (the lowering
  * left-pads ranks < 4 with leading 1s). NumPy/ONNX broadcasting is applied
@@ -853,7 +853,7 @@ HIP_KERNEL_API int hip_elementwise_mod(
  * Replaces MIOpen's miopenOpTensor for the float/half path, which is
  * pathologically slow on gfx1151 for vision-encoder elementwise shapes.
  *
- *   op: 0 = add, 1 = mul, 2 = min, 3 = max
+ *   op: 0 = add, 1 = mul, 2 = min, 3 = max, 4 = div
  *
  * Supported hip_dtype: HIP_DTYPE_FLOAT32, HIP_DTYPE_FLOAT16,
  * HIP_DTYPE_BFLOAT16. f16/bf16 are computed in float and rounded to nearest
@@ -1680,6 +1680,25 @@ HIP_KERNEL_API int hip_mha_id_mask_f32(void* stream, void* S, int heads, int sq,
                                        const void* col_ids, int row_ids_len,
                                        int col_ids_len);
 
+/* hip_mha_add_bias: dst[r, c] = src[r, c] + bias[c] for a row-major fp16
+ * [rows, hidden] tensor (the MultiHeadAttention input-projection bias, one
+ * q / k / v slice per call). Returns 0 on success, -1 on launch failure. */
+HIP_KERNEL_API int hip_mha_add_bias(void *stream, const void *src,
+                                    const void *bias, void *dst, int64_t rows,
+                                    int hidden);
+
+/* hip_mha_key_padding_mask_f32: adds `fill` (the op's mask_filter_value, a
+ * penalty as in ORT) to the masked scores of the fp32 matrix S[B*N, sq, skv].
+ * int32 mask layouts:
+ *   mask_rank 1: [B] valid key length per batch; keys j >= len[b] are masked
+ *   mask_rank 2: [B, skv]     0 = masked key
+ *   mask_rank 3: [B, sq, skv] 0 = masked (query, key) pair
+ * Returns 0 on success, -1 on bad arguments or launch failure. */
+HIP_KERNEL_API int hip_mha_key_padding_mask_f32(void *stream, void *S,
+                                                const void *mask, int mask_rank,
+                                                int B, int N, int sq, int skv,
+                                                float fill);
+
 /* FA-2 split-K GQA decode (sq == 1, d in {64, 96, 128, 256},
  * HPG=H/G in {1,2,3,4,5,6,8,16}, and HPG=9 at d == 128):
  * GQA-aware kernel that loads K/V tiles into LDS once and reuses them
@@ -2015,6 +2034,9 @@ HIP_KERNEL_API int hip_ngram_hash_mapping(
  *     final result is narrowed back to half.
  *   - FLOAT32 accumulates and stores in float; required by models that upcast
  *     to fp32 before the sum for numerical stability.
+ * FLOAT16/FLOAT32 use the shape-dispatched kernels shared with
+ * hip_reduce_mean, including its `scratch` contract (size it with
+ * hip_reduce_scratch_bytes; null is allowed). Integer types ignore `scratch`.
  * Returns: 0 on success, non-zero on failure
  */
 /* `inner_size` = product of input dims AFTER the reduced axis (1 for a
@@ -2028,7 +2050,9 @@ HIP_KERNEL_API int hip_reduce_sum(
     int64_t num_input_elements,
     int64_t num_output_elements,
     int64_t inner_size,
-    int hip_dtype);
+    int hip_dtype,
+    void* scratch,
+    size_t scratch_bytes);
 
 /* =========================================================================
  * ReduceMean (Parallel Mean Reduction)
@@ -2043,6 +2067,13 @@ HIP_KERNEL_API int hip_reduce_sum(
  * Supported types: HIP_DTYPE_FLOAT16 and HIP_DTYPE_FLOAT32 (ONNX ReduceMean is
  * float-domain; both the true-fp16 path and fp32-upcast RMSNorm-style paths
  * feed this). Both accumulate in float. Other dtypes return -1.
+ *
+ * The kernel is chosen from the shape (see reduce_sum_kernel.hip). For a
+ * contiguous reduce (inner_size == 1) with few long rows the reduce axis is
+ * split across blocks and the fp32 partial sums go through `scratch`; size it
+ * with hip_reduce_scratch_bytes. `scratch` may be null (or smaller than
+ * that): the launch then uses one block per row, which is correct but slower.
+ * The scratch must stay valid until the stream has drained the launch.
  * Returns: 0 on success, non-zero on failure
  */
 HIP_KERNEL_API int hip_reduce_mean(
@@ -2052,7 +2083,16 @@ HIP_KERNEL_API int hip_reduce_mean(
     int64_t num_input_elements,
     int64_t num_output_elements,
     int64_t inner_size,
-    int hip_dtype);
+    int hip_dtype,
+    void* scratch,
+    size_t scratch_bytes);
+
+/* Bytes of scratch hip_reduce_sum (FLOAT16/FLOAT32) or hip_reduce_mean can use
+ * for this shape; 0 when the shape needs none. */
+HIP_KERNEL_API size_t hip_reduce_scratch_bytes(
+    int64_t num_input_elements,
+    int64_t num_output_elements,
+    int64_t inner_size);
 
 /* =========================================================================
  * ReduceL2 (Parallel L2 Norm Reduction)
@@ -3525,10 +3565,11 @@ HIP_KERNEL_API int hip_matmul_nbits_u4_wmma_stride(
  * returns 0, else -1. hip_matmul_nbits_u4_wmma_run_config is
  * hip_matmul_nbits_u4_wmma_stride with config `cfg` and no other: it returns
  * -2 and launches nothing when `cfg` is not a fused config that serves this
- * N, K and group_size, or the device is not gfx1151, instead of substituting
- * the tuned one. hip_matmul_nbits_u4_wmma_ext_device returns 1 when the
- * current device runs the extended entries (gfx1151 only, where they were
- * measured), else 0; elsewhere no path selects or launches one. */
+ * N, K and group_size, or the device is not gfx1151 or gfx1201, instead of
+ * substituting the tuned one. hip_matmul_nbits_u4_wmma_ext_device returns 1
+ * when the current device runs the extended entries (gfx1151 and gfx1201,
+ * where they were measured), else 0; elsewhere no path selects or launches
+ * one. */
 typedef struct HipMatmulNBitsWmmaConfigDesc {
     int bm, bn, wt_m, wt_n, bk, swizzle_n;
     int fused;   /* 1: dequant fused into the WMMA kernel */

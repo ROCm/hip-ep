@@ -77,7 +77,7 @@ MXFP4) or dense F32/F16 (experts: block formats only), F16 KV caches, and the
 operations `lib/HipepBackend/Ops.cpp` lists - `ADD`, `MUL`, `RMS_NORM`,
 `MUL_MAT`, `ROPE` (normal and NEOX, with YaRN), `GLU` (SwiGLU, SWIGLU_OAI,
 GEGLU and GEGLU_ERF, of two operands or the halves of one), `GET_ROWS` (F32 or
-I32), `SET_ROWS` (F32 rows into an F16 cache, or an F32 state),
+I32, F16 by one vector of indices), `SET_ROWS` (F32 rows into an F16 cache, or an F32 state),
 `FLASH_ATTN_EXT` (masked, with or without attention sinks, head widths 40 to
 128 and 256, on llama.cpp's tile kernel), the views (`VIEW`, `RESHAPE`,
 `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`, `SUM_ROWS`,
@@ -92,13 +92,12 @@ and `hip.hyper_connection_post_mix`). Several sequences are taken over one KV
 cache (`-kvu`); a cache of a stream per sequence is refused. Whatever it does
 not compile, ggml-hip runs (`HIPEP_BACKEND_OPS` narrows what it compiles, as a
 model it takes in part).
-
 ## The library
 
 | call | |
 |---|---|
 | `hipep_backend_abi_version()` | the header's `HIPEP_BACKEND_ABI_VERSION`, or the backend registers no device |
-| `hipep_backend_open(device, cache_dir)` | a context per HIP device; the cache: `cache_dir`, else `HIPEP_BACKEND_CACHE`, else `~/.cache/hipep` |
+| `hipep_backend_open(device, cache_dir)` | a context per HIP device; the cache: `cache_dir`, else `HIPEP_BACKEND_CACHE`, else `~/.cache/hipep`, with one `device-<hash>` directory per processor, compute-unit count and lowered encodings |
 | `hipep_backend_supports(ctx, node)` | whether it compiles an operation, its sources and what it views |
 | `hipep_backend_find(ctx, split, status)` | code compiled already, here or in the cache, for the split's sizes or with dynamic shapes that fit it; null otherwise, `status` saying why: being compiled (`HIPEP_BACKEND_STATUS_COMPILING`), not compiled (`_NOT_COMPILED`), never from this context (`_REFUSED`), or a description it does not read (`_INVALID`) |
 | `hipep_backend_compile(ctx, split, wait, status)` | the split compiled on this thread (`wait`) or in the background; a split the compiler refused is not tried again, here or in a later process; one whose code could not be made or loaded (the disk, the device's memory) not in this process; find and compile say so (`status`) |
@@ -114,6 +113,11 @@ whether the split computes it, whether it is read after the split
 (`HIPEP_BACKEND_ABI_VERSION` 6). The library rebuilds the description as ggml tensors of its own
 (`lib/HipepBackend/Graph.cpp`, metadata only). A description is the
 caller's, valid during the call: a compile in the background works on a copy.
+A node nothing in the split reads (or the node an unread view of it views)
+counts as read after the split even when the caller does not mark it: ggml
+builds a graph of what its results need, so such a node is a result the
+caller reads (mtmd reads an encoder's last node without marking it an
+output). Writes into memory outside the split stay the caller's to mark.
 
 The split's tensors are numbered sources first - for each node in order, the
 tensors it reads not described yet (a view of a tensor outside the split with
@@ -134,7 +138,12 @@ what it views, depth first), then the node -, and the library checks it;
    signature keeps a code for each assignment of symbols it was compiled
    with: a split no code fits is compiled with the symbols derived at its
    sizes, where a size of one is no symbol (a decode step's code is for one
-   token). A split that could be compiled neither with dynamic shapes nor
+   token). A split of a structure whose dynamic-shape code does not fit it
+   (an encoder's image of another size than its warm-up's) gets static-shape
+   code, and its signature is listed in `d<dynamic signature>.static`: the
+   latest of those (`HIPEP_BACKEND_PRELOAD_SIZES`, 8; 0 none) are loaded with
+   the structure's dynamic-shape code - when a reserved graph is prepared,
+   not in the first run of that size. A split that could be compiled neither with dynamic shapes nor
    with its own refuses its structure: a split of it at another size runs
    on ggml-hip without a compile. The cache keeps only what the compiler
    refused (`<signature>.failed`, `d<dynamic signature>.failed`,
@@ -173,8 +182,14 @@ what it views, depth first), then the node -, and the library checks it;
    ranges side by side across it, nothing else reading the parts - are one
    write of the parts joined (`ggml.concat`), as the state's whole; the
    state's last write hands it on. A packed
-   weight is a `u8` input of its blocks, which the K-quant kernels read
-   where llama.cpp loaded them.
+   weight is a `u8` input of its blocks, which the kernels read where
+   llama.cpp loaded them: the native kernels for the `HIP_KQUANT_FORMATS`
+   formats, and for the block encodings the compiler lowers through
+   `hip.matmul_packed` on this device (`getPackedMatmulEncodings()`), the
+   kernels that compiler backend built. An encoding both read goes to the
+   compiler backend first. `hipep_backend_supports` admits exactly those
+   weight types, and the compiled-graph cache's compiler identity includes
+   the backends' identity and that list.
 
 Which of a split's sizes vary the split alone says (`SplitCompiler.h`). Each
 extent of what it reads, and each length of a view of what it reads that runs
