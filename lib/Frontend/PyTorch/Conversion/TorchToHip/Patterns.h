@@ -5,11 +5,19 @@
 #ifndef HIP_FRONTEND_PYTORCH_PATTERNS_H
 #define HIP_FRONTEND_PYTORCH_PATTERNS_H
 
+#include "mlir/IR/AffineMap.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/StringRef.h"
 
+#include <cstdint>
+#include <string>
+#include <vector>
+
 namespace mlir {
 class ModuleOp;
+namespace func {
+class FuncOp;
+} // namespace func
 class RewritePatternSet;
 class TypeConverter;
 namespace torch::Torch {
@@ -60,6 +68,24 @@ void refineStaticSliceShapes(ModuleOp module);
 /// conversion proofs read (TorchShape.h) and erases them. Call before
 /// convert-torch-to-hip runs its patterns, inside a SymbolicShapeScope.
 void attachSymbolicShapes(ModuleOp module);
+
+/// The shape symbols of an exported program as the runtime needs them,
+/// collected before attachSymbolicShapes erases them. Expressions are in
+/// terms of AffineSymbolExpr(i), the i-th entry of `symbols`; a null map means
+/// the export recorded no expression for that tensor.
+struct SymbolicSignature {
+  struct Symbol {
+    std::string name;
+    int64_t min = 0;
+    int64_t max = 0;
+  };
+  std::vector<Symbol> symbols;
+  /// One per function argument from `firstTensorArg` on, and one per result.
+  std::vector<AffineMap> inputs;
+  std::vector<AffineMap> outputs;
+};
+SymbolicSignature collectSymbolicSignature(func::FuncOp func,
+                                           unsigned firstTensorArg);
 void populateLayoutPatterns(RewritePatternSet &patterns,
                             const TypeConverter &converter);
 void populatePoolingPatterns(RewritePatternSet &patterns,

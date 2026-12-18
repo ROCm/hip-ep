@@ -16,6 +16,10 @@ target_include_directories(test-pytorch-c-abi PRIVATE "${PROJECT_SOURCE_DIR}/inc
 target_link_libraries(test-pytorch-c-abi PRIVATE hipep_pytorch hip::host)
 set_target_properties(test-pytorch-c-abi PROPERTIES FOLDER "pytorch-tests")
 add_test(NAME PyTorchCAbiTest COMMAND test-pytorch-c-abi)
+# Strict mode turns a graph that silently falls back to the CPU into a failure.
+add_test(NAME PyTorchCAbiDynamicStrict COMMAND test-pytorch-c-abi)
+set_tests_properties(PyTorchCAbiDynamicStrict PROPERTIES
+  ENVIRONMENT "HIPDNN_EP_STRICT=1")
 
 # GPU-free checks of the pytorch_ep_hip binding against the source package.
 # They need PyTorch, which the build environment may lack.

@@ -269,7 +269,10 @@ std::string hip::pytorch::buildTorchCapabilityDocument() {
   // SDPA stays whole so the importer does not decompose it into ops this
   // frontend would then need to lower one by one.
   keepWhole.push_back("aten.scaled_dot_product_attention");
+  // "dynamic" is additive: it says the shaped run calls accept graphs with
+  // symbolic sizes, so the schema version is unchanged.
   llvm::json::Object document{{"schema", 3},
+                              {"dynamic", true},
                               {"lowered", std::move(lowered)},
                               {"keep_whole", std::move(keepWhole)},
                               {"operators", std::move(operators)},

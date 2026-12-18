@@ -53,6 +53,21 @@ module {
 }
 )";
 
+// Two inputs that share the batch symbol, as torch.export writes them.
+static const char *kDynamicAdd = R"(
+module {
+  func.func @main(%arg0: !torch.vtensor<[?,3],f32>, %arg1: !torch.vtensor<[?,3],f32>) -> !torch.vtensor<[?,3],f32> {
+    %int1 = torch.constant.int 1
+    %0 = torch.symbolic_int "s0" {min_val = 2, max_val = 8} : !torch.int
+    torch.bind_symbolic_shape %arg0, [%0], affine_map<()[s0] -> (s0, 3)> : !torch.vtensor<[?,3],f32>
+    torch.bind_symbolic_shape %arg1, [%0], affine_map<()[s0] -> (s0, 3)> : !torch.vtensor<[?,3],f32>
+    %1 = torch.aten.add.Tensor %arg0, %arg1, %int1 : !torch.vtensor<[?,3],f32>, !torch.vtensor<[?,3],f32>, !torch.int -> !torch.vtensor<[?,3],f32>
+    torch.bind_symbolic_shape %1, [%0], affine_map<()[s0] -> (s0, 3)> : !torch.vtensor<[?,3],f32>
+    return %1 : !torch.vtensor<[?,3],f32>
+  }
+}
+)";
+
 static hipep_pytorch_executable *compile(const char *text, int32_t expected) {
   hipep_pytorch_executable *executable = nullptr;
   const int32_t status =
@@ -255,6 +270,104 @@ static void testInvalidArguments() {
   compile(kUnsupported, HIPEP_PYTORCH_UNSUPPORTED);
 }
 
+// One executable, compiled once, runs at every size in the exported range and
+// rejects sizes that violate the export's constraints.
+static void testDynamicShapes() {
+  hipep_pytorch_executable *executable = compile(kDynamicAdd, HIPEP_PYTORCH_OK);
+  if (!executable)
+    return;
+  EXPECT(hipep_pytorch_is_dynamic(executable) == 1);
+  EXPECT(hipep_pytorch_symbol_count(executable) == 1);
+  const char *name = nullptr;
+  int64_t min = 0, max = 0;
+  EXPECT(hipep_pytorch_get_symbol(executable, 0, &name, &min, &max) ==
+         HIPEP_PYTORCH_OK);
+  EXPECT(name && std::strcmp(name, "s0") == 0 && min == 2 && max == 8);
+  EXPECT(hipep_pytorch_get_symbol(executable, 1, &name, &min, &max) ==
+         HIPEP_PYTORCH_INVALID_ARGUMENT);
+
+  hipep_pytorch_tensor_desc desc{};
+  EXPECT(hipep_pytorch_get_input_desc(executable, 0, &desc) ==
+         HIPEP_PYTORCH_OK);
+  EXPECT(desc.rank == 2 && desc.sizes[0] == -1 && desc.sizes[1] == 3);
+  EXPECT(desc.strides[0] == 3 && desc.strides[1] == 1);
+  EXPECT(hipep_pytorch_get_output_desc(executable, 0, &desc) ==
+         HIPEP_PYTORCH_OK);
+  EXPECT(desc.sizes[0] == -1 && desc.sizes[1] == 3);
+
+  for (const int64_t batch : {2, 5, 8}) {
+    const size_t count = static_cast<size_t>(batch) * 3;
+    std::vector<float> a(count), b(count);
+    for (size_t i = 0; i < count; ++i) {
+      a[i] = static_cast<float>(i);
+      b[i] = 100.f + static_cast<float>(i);
+    }
+    void *in[2] = {deviceBuffer(a), deviceBuffer(b)};
+    void *out = deviceBuffer(std::vector<float>(count, -1.f));
+    const int64_t sizes[4] = {batch, 3, batch, 3};
+    int64_t outSizes[2] = {0, 0};
+    EXPECT(hipep_pytorch_output_shapes(executable, sizes, 4, outSizes, 2) ==
+           HIPEP_PYTORCH_OK);
+    EXPECT(outSizes[0] == batch && outSizes[1] == 3);
+    EXPECT(hipep_pytorch_run_graph_shaped(executable, in, 2, sizes, 4, &out, 1,
+                                          nullptr) == HIPEP_PYTORCH_OK);
+    const auto result = readBack(out, count);
+    for (size_t i = 0; i < count; ++i)
+      EXPECT(result[i] == a[i] + b[i]);
+    (void)hipFree(in[0]);
+    (void)hipFree(in[1]);
+    (void)hipFree(out);
+  }
+
+  // Violations of the export's constraints never reach the GPU.
+  void *buffers[2] = {nullptr, nullptr};
+  void *out = nullptr;
+  int64_t outSizes[2] = {0, 0};
+  const int64_t outOfRange[4] = {9, 3, 9, 3};
+  EXPECT(hipep_pytorch_output_shapes(executable, outOfRange, 4, outSizes, 2) ==
+         HIPEP_PYTORCH_INVALID_ARGUMENT);
+  const int64_t belowRange[4] = {1, 3, 1, 3};
+  EXPECT(hipep_pytorch_output_shapes(executable, belowRange, 4, outSizes, 2) ==
+         HIPEP_PYTORCH_INVALID_ARGUMENT);
+  const int64_t mismatched[4] = {4, 3, 5, 3};
+  EXPECT(hipep_pytorch_output_shapes(executable, mismatched, 4, outSizes, 2) ==
+         HIPEP_PYTORCH_INVALID_ARGUMENT);
+  const int64_t wrongStatic[4] = {4, 2, 4, 2};
+  EXPECT(hipep_pytorch_output_shapes(executable, wrongStatic, 4, outSizes, 2) ==
+         HIPEP_PYTORCH_INVALID_ARGUMENT);
+  EXPECT(hipep_pytorch_output_shapes(executable, mismatched, 3, outSizes, 2) ==
+         HIPEP_PYTORCH_INVALID_ARGUMENT);
+  const int64_t valid[4] = {4, 3, 4, 3};
+  buffers[0] = buffers[1] = out = reinterpret_cast<void *>(0x1000);
+  EXPECT(hipep_pytorch_run_graph_shaped(executable, buffers, 2, mismatched, 4,
+                                        &out, 1, nullptr) ==
+         HIPEP_PYTORCH_INVALID_ARGUMENT);
+  // The fixed-size entry point refuses a graph with dynamic sizes.
+  EXPECT(hipep_pytorch_run_graph(executable, buffers, 2, &out, 1, nullptr) ==
+         HIPEP_PYTORCH_INVALID_ARGUMENT);
+  EXPECT(hipep_pytorch_output_shapes(executable, valid, 4, outSizes, 2) ==
+         HIPEP_PYTORCH_OK);
+  hipep_pytorch_release_graph(executable);
+}
+
+// The shaped calls also work for a static executable.
+static void testShapedOnStaticGraph() {
+  hipep_pytorch_executable *executable = compile(kIdentity, HIPEP_PYTORCH_OK);
+  if (!executable)
+    return;
+  EXPECT(hipep_pytorch_is_dynamic(executable) == 0);
+  EXPECT(hipep_pytorch_symbol_count(executable) == 0);
+  const int64_t sizes[2] = {2, 3};
+  int64_t outSizes[2] = {0, 0};
+  EXPECT(hipep_pytorch_output_shapes(executable, sizes, 2, outSizes, 2) ==
+         HIPEP_PYTORCH_OK);
+  EXPECT(outSizes[0] == 2 && outSizes[1] == 3);
+  const int64_t wrong[2] = {3, 3};
+  EXPECT(hipep_pytorch_output_shapes(executable, wrong, 2, outSizes, 2) ==
+         HIPEP_PYTORCH_INVALID_ARGUMENT);
+  hipep_pytorch_release_graph(executable);
+}
+
 int main() {
   int devices = 0;
   if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) {
@@ -274,6 +387,8 @@ int main() {
   testAliasedOutput();
   testTwoOutputs();
   testInvalidArguments();
+  testDynamicShapes();
+  testShapedOnStaticGraph();
   if (failures)
     std::fprintf(stderr, "%d expectation(s) failed\n", failures);
   return failures ? 1 : 0;
