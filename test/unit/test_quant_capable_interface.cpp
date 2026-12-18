@@ -69,6 +69,16 @@ func.func @gemm_no_c(%ctx: !hip.context, %a: tensor<4x8xf16>, %b: tensor<8x6xf16
   %g = hip.gemm(%ctx) ins(%a, %b : tensor<4x8xf16>, tensor<8x6xf16>) outs(%e : tensor<4x6xf16>) : tensor<4x6xf16>
   return %g : tensor<4x6xf16>
 }
+func.func @quant_gelu(%ctx: !hip.context, %a: tensor<8x!qa>) -> tensor<8x!qy> {
+  %e = tensor.empty() : tensor<8x!qy>
+  %g = hip.gelu(%ctx) ins(%a : tensor<8x!qa>) outs(%e : tensor<8x!qy>) : tensor<8x!qy>
+  return %g : tensor<8x!qy>
+}
+func.func @float_transpose(%ctx: !hip.context, %a: tensor<2x4xf32>) -> tensor<4x2xf32> {
+  %e = tensor.empty() : tensor<4x2xf32>
+  %t = hip.transpose(%ctx) ins(%a : tensor<2x4xf32>) outs(%e : tensor<4x2xf32>) {perm = [1, 0]} : tensor<4x2xf32>
+  return %t : tensor<4x2xf32>
+}
 func.func @float_mul(%ctx: !hip.context, %a: tensor<8xf32>) -> tensor<8xf32> {
   %e = tensor.empty() : tensor<8xf32>
   %s = hip.mul(%ctx) ins(%a, %a : tensor<8xf32>, tensor<8xf32>) outs(%e : tensor<8xf32>) -> tensor<8xf32>
@@ -188,6 +198,20 @@ int main() {
     check(gemm.getOperandQuantTypes() ==
               llvm::SmallVector<mlir::Type>{f16, f16, f16},
           "gemm without C: getOperandQuantTypes() is [f16, f16, f16]");
+  }
+
+  // An op without the interface in ODS gets it at dialect load; a
+  // deny-listed one does not.
+  {
+    auto gelu = mlir::dyn_cast<HipQuantCapableOpInterface>(
+        findOp(*module, "quant_gelu", "hip.gelu"));
+    check(gelu && gelu.isQuantized(),
+          "hip.gelu: attached interface, isQuantized() is true");
+    check(gelu && isUniform(gelu.getResultQuantType(), 0.125, 32768),
+          "hip.gelu: result is its uniform type");
+    check(!mlir::isa<HipQuantCapableOpInterface>(
+              findOp(*module, "float_transpose", "hip.transpose")),
+          "hip.transpose is deny-listed");
   }
 
   // An op without the interface: no cast possible, free functions answer.
