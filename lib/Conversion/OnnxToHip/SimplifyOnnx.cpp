@@ -178,10 +178,11 @@ static bool canDemoteF64(mlir::func::FuncOp funcOp) {
         llvm::any_of(op->getOperandTypes(), isF64Tensor)) {
       auto to = op->getAttrOfType<mlir::IntegerAttr>("to");
       auto toType = op->getAttrOfType<mlir::TypeAttr>("to");
-      bool hasBoolResult = llvm::any_of(op->getResultTypes(), [](mlir::Type type) {
-        auto tensor = mlir::dyn_cast<mlir::TensorType>(type);
-        return tensor && tensor.getElementType().isInteger(1);
-      });
+      bool hasBoolResult =
+          llvm::any_of(op->getResultTypes(), [](mlir::Type type) {
+            auto tensor = mlir::dyn_cast<mlir::TensorType>(type);
+            return tensor && tensor.getElementType().isInteger(1);
+          });
       if ((to && to.getInt() == 9) || // ONNX TensorProto::BOOL
           (toType && toType.getValue().isInteger(1)) || hasBoolResult)
         blocked = true;

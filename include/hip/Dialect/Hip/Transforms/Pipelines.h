@@ -73,7 +73,7 @@ struct OnnxToHipPipelineOptions
       *this, "demote-f64",
       llvm::cl::desc(
           "Demote f64 tensors to f32 inside functions with no f64 boundary "
-          "(default: true; override via HIPDNN_EP_DEMOTE_F64=0)"),
+          "(default: true)"),
       llvm::cl::init(true)};
 };
 
@@ -171,7 +171,7 @@ struct HipdnnPipelineOptions
       *this, "demote-f64",
       llvm::cl::desc(
           "Demote f64 tensors to f32 inside functions with no f64 boundary "
-          "(default: true; override via HIPDNN_EP_DEMOTE_F64=0)"),
+          "(default: true)"),
       llvm::cl::init(true)};
 };
 

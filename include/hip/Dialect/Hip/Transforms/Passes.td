@@ -79,8 +79,7 @@ def SimplifyOnnxPass : Pass<"simplify-onnx", "mlir::ModuleOp"> {
       * Functions with call sites (func.call in the module) keep their
         argument lists, so no call is left with a mismatched operand count.
 
-    Set `demote-f64=false` (or `HIPDNN_EP_DEMOTE_F64=0` in the pipeline) to
-    keep f64 untouched.
+    Set `demote-f64=false` to keep f64 untouched.
   }];
   let options = [
     Option<"demoteF64", "demote-f64", "bool", /*default=*/"true",

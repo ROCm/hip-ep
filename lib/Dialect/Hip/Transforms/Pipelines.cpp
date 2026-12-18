@@ -444,12 +444,8 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm, bool demoteF64) {
   // + drop dead type-donor function arguments + f64 -> f32 demotion). Pure
   // ONNX dialect; runs BEFORE hip-add-context-arg so it operates in the
   // original ONNX function index space and has no HIP-dialect dependency.
-  // Set HIPDNN_EP_DEMOTE_F64=0 (or demote-f64=false) to disable f64 demotion.
   SimplifyOnnxPassOptions simplifyOpts;
   simplifyOpts.demoteF64 = demoteF64;
-  std::string demoteEnv;
-  if (hip_env_lookup("HIPDNN_EP_DEMOTE_F64", demoteEnv) && !demoteEnv.empty())
-    simplifyOpts.demoteF64 = hip_value_is_on(demoteEnv);
   pm.addPass(createSimplifyOnnxPass(simplifyOpts));
 
   // Plugin slot: AfterSimplifyOnnx. Vendor passes here see canonical
