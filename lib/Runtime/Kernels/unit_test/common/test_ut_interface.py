@@ -16,7 +16,7 @@ GAPS = {'custom_shape', 'coverage', 'shared_timer', 'results_csv', 'make_api', '
 LEGACY_GAPS = {
     'gqa/ring/Xfp16_Wfp16_Yfp16': {'custom_shape', 'shared_timer', 'make_api'},
     'qmoe_ragged_mm/Xfp16_Wu4_Yfp16': {'custom_shape'},
-    'qmoe_ragged_mm/Xfp16_Wu2_Yfp16': {'custom_shape', 'coverage', 'shared_timer', 'results_csv', 'make_api'},
+    'qmoe_ragged_mm/Xfp16_Wu2_Yfp16': {'custom_shape', 'coverage', 'make_api'},
     'gather_block_quantized/Xi64_Wu4_Yfp16': {'custom_shape', 'shared_timer', 'arch_default'},
     'gather_block_quantized/Xi64_Wu8_Yfp16': {'custom_shape', 'shared_timer', 'arch_default'},
     'gather_block_quantized/Xi64_Wfp8_Yfp16': {'custom_shape', 'shared_timer', 'arch_default'},

@@ -96,31 +96,34 @@ int wrap_qmatmul(RuntimeState *state, const void *A, const void *B, void *Y,
       state);
 
   if (!state || !A || !B || !Y) {
-    fprintf(stderr, "wrap_qmatmul: null tensor argument\n");
+    fprintf(stderr, "error: wrap_qmatmul: null tensor argument\n");
     return -1;
   }
   if (M <= 0 || N <= 0 || K <= 0 || batch_count <= 0) {
-    fprintf(stderr,
-            "wrap_qmatmul: invalid dims M=%lld N=%lld K=%lld batch=%lld\n",
-            (long long)M, (long long)N, (long long)K, (long long)batch_count);
+    fprintf(
+        stderr,
+        "error: wrap_qmatmul: invalid dims M=%lld N=%lld K=%lld batch=%lld\n",
+        (long long)M, (long long)N, (long long)K, (long long)batch_count);
     return -1;
   }
   if ((B_scales == nullptr) != (B_zero_points == nullptr)) {
-    fprintf(stderr, "wrap_qmatmul: B_scales and B_zero_points select the "
-                    "per-column form together\n");
+    fprintf(stderr,
+            "error: wrap_qmatmul: B_scales and B_zero_points select the "
+            "per-column form together\n");
     return -1;
   }
   const bool perColumn = B_scales != nullptr;
   if ((perColumn && b_bits != 4 && b_bits != 8) ||
       (!perColumn && b_bits != 8)) {
     fprintf(stderr,
-            "[REAL] wrap_qmatmul: unsupported B quantization "
+            "error: [REAL] wrap_qmatmul: unsupported B quantization "
             "(per_column=%d, b_bits=%lld)\n",
             perColumn, (long long)b_bits);
     return -1;
   }
   if (b_bits == 4 && b_batch_stride != 0) {
-    fprintf(stderr, "[REAL] wrap_qmatmul: batched packed B is unsupported\n");
+    fprintf(stderr,
+            "error: [REAL] wrap_qmatmul: batched packed B is unsupported\n");
     return -1;
   }
 
@@ -132,7 +135,7 @@ int wrap_qmatmul(RuntimeState *state, const void *A, const void *B, void *Y,
   bool isW8 = b_dtype == HIP_DTYPE_INT8 || b_dtype == HIP_DTYPE_UINT8;
   if (a_dtype < 0 || b_dtype < 0 || y_dtype < 0 || !isW8) {
     fprintf(stderr,
-            "[REAL] wrap_qmatmul: unsupported data types A=%s(%lld) "
+            "error: [REAL] wrap_qmatmul: unsupported data types A=%s(%lld) "
             "B=%s(%lld) Y=%s(%lld); A and Y must be 8- or 16-bit quantized "
             "and B must be 8-bit\n",
             hipdnn_ep_datatype_name(a_data_type), (long long)a_data_type,
@@ -148,7 +151,8 @@ int wrap_qmatmul(RuntimeState *state, const void *A, const void *B, void *Y,
   // reduction widths real graphs use, so this rarely fires.
   if (K > k_limit) {
     fprintf(stderr,
-            "[REAL] wrap_qmatmul: K=%lld exceeds the int32 accumulator limit "
+            "error: [REAL] wrap_qmatmul: K=%lld exceeds the int32 accumulator "
+            "limit "
             "%lld for this dtype pair\n",
             (long long)K, (long long)k_limit);
     return -1;

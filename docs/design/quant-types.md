@@ -74,7 +74,7 @@ Matmul + bias Add is not fused into a gemm yet.
 ## Quant-capable ops
 
 An op opts in through `HipQuantCapableOpInterface`
-(`include/hip/Dialect/IR/HipQuantCapableOpInterface.td`). The interface is
+(`include/hip/Dialect/Hip/IR/HipQuantCapableOpInterface.td`). The interface is
 front end only: it says which tensors carry quantization and answers queries,
 never whether a kernel exists.
 

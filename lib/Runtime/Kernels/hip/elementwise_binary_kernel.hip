@@ -14,7 +14,7 @@
  * the BinaryElementWiseNoBroadcastImpl fast-path in the CUDA EP.
  *
  * Type coverage (per-op):
- *   Div   : FP16 + INT64  (vision.onnx Div is FP16 + shape-arith INT64)
+ *   Div   : FP16, FP32, BF16, INT32, INT64
  *   Mod   : INT64 (python-style %), FP16 (fmod) -- per the `fmod` flag
  *   Equal : f16, f32, i8, ui8, i16, ui16, i32, i64 -> bool (1 byte out)
  *   Less  : FP16 + INT64 -> bool (1 byte out)
@@ -60,6 +60,22 @@ __global__ void elementwise_div_kernel<__half>(const __half *__restrict__ lhs,
     float a = __half2float(lhs[idx]);
     float b = __half2float(rhs[idx]);
     output[idx] = __float2half(a / b);
+  }
+}
+
+// BF16 specialization: divide in float and round once to bf16 (round to
+// nearest even), as PyTorch does for bf16 tensors.
+template <>
+__global__ void elementwise_div_kernel<__hip_bfloat16>(
+    const __hip_bfloat16 *__restrict__ lhs,
+    const __hip_bfloat16 *__restrict__ rhs, __hip_bfloat16 *__restrict__ output,
+    int64_t num_elements) {
+  int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < num_elements) {
+    float a = __bfloat162float(lhs[idx]);
+    float b = __bfloat162float(rhs[idx]);
+    output[idx] = __float2bfloat16(a / b);
   }
 }
 
@@ -953,7 +969,7 @@ __device__ __forceinline__ __hip_bfloat16 ew_cast<__hip_bfloat16>(float v) {
   return __float2bfloat16(v);
 }
 
-// op: 0=add, 1=mul, 2=min, 3=max
+// op: 0=add, 1=mul, 2=min, 3=max, 4=div
 __device__ __forceinline__ float ew_apply(int op, float a, float b) {
   switch (op) {
   case 0:
@@ -962,6 +978,8 @@ __device__ __forceinline__ float ew_apply(int op, float a, float b) {
     return a * b;
   case 2:
     return a < b ? a : b;
+  case 4:
+    return a / b;
   default:
     return a > b ? a : b;
   }
@@ -1395,6 +1413,16 @@ extern "C" int hip_elementwise_div(void *stream, const void *lhs,
                        static_cast<const float *>(lhs),
                        static_cast<const float *>(rhs),
                        static_cast<float *>(output), num_elements);
+    break;
+  case HIP_DTYPE_BFLOAT16:
+    CUSTOM_KERNELS_DEBUG_LOG(
+        "[custom_kernels] hip_elementwise_div: bf16, num=%lld\n",
+        (long long)num_elements);
+    hipLaunchKernelGGL(elementwise_div_kernel<__hip_bfloat16>, dim3(grid_size),
+                       dim3(kBlockSize), 0, hip_stream,
+                       static_cast<const __hip_bfloat16 *>(lhs),
+                       static_cast<const __hip_bfloat16 *>(rhs),
+                       static_cast<__hip_bfloat16 *>(output), num_elements);
     break;
   case HIP_DTYPE_INT32:
     CUSTOM_KERNELS_DEBUG_LOG(

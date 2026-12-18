@@ -1,0 +1,292 @@
+<!--
+Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+Licensed under the MIT License.
+-->
+# llama.cpp's ggml graphs: compiled splits
+
+llama.cpp stays the host: model loading, KV cache, batching, sampling and the
+server are its own. Its ROCm backend, ggml-hip, built with `GGML_HIP_HIPEP`,
+cuts each split the ggml scheduler hands it into runs: what hip-ep compiles
+runs as code hip-ep compiled for it, the rest - and a run whose code is not
+ready or fails - by ggml-hip's own kernels. A run the library refuses to
+compile is ggml-hip's for good, and a split left with no run to compile runs
+as ggml-hip alone runs it, HIP graphs and all. The device is still ROCm0.
+Everything of hip-ep ggml-hip needs is one library, `libhipep_backend.so`,
+behind one C header, `hipep_backend.h`.
+
+```
+llama.cpp ── ggml ── ggml-hip (llama.cpp's tree: ggml/src/ggml-cuda/hipep)
+                          │  hipep_backend.h: descriptions in, code out
+                          ▼
+                  libhipep_backend.so (lib/HipepBackend)
+                    split frontend + hip-ep's compiler (ggml-to-hip pipeline)
+                    + the EP's JIT loader
+                          │
+                  HIP, hipBLASLt; the kernel libraries beside it
+```
+
+## Building
+
+hip-ep, with ggml graphs (off by default):
+
+```bash
+python3 build.py --cmake_extra_defines HIPDNN_EP_BUILD_GGML=ON
+```
+
+| Option | Default | |
+|---|---|---|
+| `HIPDNN_EP_BUILD_GGML` | OFF | the `ggml` dialect, `convert-ggml-to-hip` and the `ggml-to-hip-pipeline`, the split frontend and `libhipep_backend` |
+
+The install has `lib/libhipep_backend.so` (it exports `hipep_backend_*`
+alone and depends only on HIP), `include/hipep_backend.h`, the CMake package
+`lib/cmake/hipep_backend`, and beside it the kernel library the compiled
+code links against, `libcustom_kernels_<arch>.so`. On Windows they are
+`bin/hipep_backend.dll` with its import library `lib/hipep_backend.lib`, and
+`bin/custom_kernels_<arch>.dll`.
+
+hip-ep needs neither llama.cpp nor ggml to build: a split arrives as plain C
+(`hipep_backend.h`), and the few facts of ggml's the frontend needs - its
+type numbers, which GGUF files store, the bytes a block of each type takes,
+and where each operation keeps its parameters (`GgmlOps.td`) - are written
+down in hip-ep (`GgmlTensor.h`, `GgmlBlockLayout.h`). Parameters are read as
+ggml 1.0 lays them out, and the library refuses a description of another ggml
+minor version.
+
+llama.cpp, from the AMD-Ecosystem fork's `ggml-hipep` branch, finds the
+library with `find_package(hipep_backend)` and includes `hipep_backend.h`
+alone:
+
+```bash
+cmake -B build -DGGML_HIP=ON -DGGML_HIP_HIPEP=ON \
+  -Dhipep_backend_DIR=<hip-ep-install>/lib/cmake/hipep_backend
+llama-cli -m model.gguf -ngl 99 -fa on
+```
+
+Nothing else changes for llama.cpp's tools: the device is ROCm0, and every
+option means what it meant. `GGML_HIP_HIPEP=0` in the environment runs every
+split by ggml-hip alone.
+
+## What it takes
+
+It takes what Llama-style dense decoders (Llama, Mistral, Gemma 3, Phi-4) and
+mixtures of experts (Qwen3-30B-A3B, granite MoE, gpt-oss) need with `-fa on`:
+weights in any of GGML's block formats but the ternary ones
+(`HIP_KQUANT_FORMATS` in `include/hip/kquant_abi.h`: the K-quants Q2_K to Q6_K,
+the I-quants IQ1_S to IQ4_XS, and Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL and
+MXFP4) or dense F32/F16 (experts: block formats only), F16 KV caches, and the
+operations `lib/HipepBackend/Ops.cpp` lists - `ADD`, `MUL`, `RMS_NORM`,
+`MUL_MAT`, `ROPE` (normal and NEOX, with YaRN), `GLU` (SwiGLU, SWIGLU_OAI,
+GEGLU and GEGLU_ERF, of two operands or the halves of one), `GET_ROWS` (F32 or
+I32, F16 by one vector of indices), `SET_ROWS` (F32 rows into an F16 cache, or an F32 state),
+`FLASH_ATTN_EXT` (masked, with or without attention sinks, head widths 40 to
+128 and 256, on llama.cpp's tile kernel), the views (`VIEW`, `RESHAPE`,
+`PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`, `SUM_ROWS`,
+`SUB`, `DIV`, `SCALE`, `CLAMP` and `PAD` (zeros; llama.cpp's backend sampling
+pads the logits by a row), the experts' `MUL_MAT_ID` and their biases'
+`ADD_ID`, and sparse attention's `LIGHTNING_INDEXER` (the indexer's scores: two
+products around a ReLU, plus the mask) and `TOP_K_MASK` (a mask that keeps the
+picked blocks' cells, a scatter of the picks into each row), and
+hyper-connections' `DSV4_HC_PRE` and `DSV4_HC_POST` (the streams mixed into a
+block's input and its output back into them, as `hip.hyper_connection_pre_mix`
+and `hip.hyper_connection_post_mix`). Several sequences are taken over one KV
+cache (`-kvu`); a cache of a stream per sequence is refused. Whatever it does
+not compile, ggml-hip runs (`HIPEP_BACKEND_OPS` narrows what it compiles, as a
+model it takes in part).
+## The library
+
+| call | |
+|---|---|
+| `hipep_backend_abi_version()` | the header's `HIPEP_BACKEND_ABI_VERSION`, or the backend registers no device |
+| `hipep_backend_open(device, cache_dir)` | a context per HIP device; the cache: `cache_dir`, else `HIPEP_BACKEND_CACHE`, else `~/.cache/hipep`, with one `device-<hash>` directory per processor, compute-unit count and lowered encodings |
+| `hipep_backend_supports(ctx, node)` | whether it compiles an operation, its sources and what it views |
+| `hipep_backend_find(ctx, split, status)` | code compiled already, here or in the cache, for the split's sizes or with dynamic shapes that fit it; null otherwise, `status` saying why: being compiled (`HIPEP_BACKEND_STATUS_COMPILING`), not compiled (`_NOT_COMPILED`), never from this context (`_REFUSED`), or a description it does not read (`_INVALID`) |
+| `hipep_backend_compile(ctx, split, wait, status)` | the split compiled on this thread (`wait`) or in the background; a split the compiler refused is not tried again, here or in a later process; one whose code could not be made or loaded (the disk, the device's memory) not in this process; find and compile say so (`status`) |
+| `hipep_backend_run(code, data, NULL)` | the code on the split's tensors' memory, `data[i]` tensor `i`'s |
+| `hipep_backend_close(ctx)` | waits for a compile under way |
+| `hipep_backend_last_error(ctx)` | why the last call on this thread returned nothing |
+
+A split is described in plain C (`hipep_backend_split_desc`, an array of
+`hipep_backend_tensor_desc`): each tensor's operation by ggml's name, its
+name, type, extents, strides, sources, view and `op_params`, and what ggml's
+tensor does not say of itself - its role (a weight, a cache, an input),
+whether the split computes it, whether it is read after the split
+(`HIPEP_BACKEND_ABI_VERSION` 6). The library rebuilds the description as ggml tensors of its own
+(`lib/HipepBackend/Graph.cpp`, metadata only). A description is the
+caller's, valid during the call: a compile in the background works on a copy.
+A node nothing in the split reads (or the node an unread view of it views)
+counts as read after the split even when the caller does not mark it: ggml
+builds a graph of what its results need, so such a node is a result the
+caller reads (mtmd reads an encoder's last node without marking it an
+output). Writes into memory outside the split stay the caller's to mark.
+
+The split's tensors are numbered sources first - for each node in order, the
+tensors it reads not described yet (a view of a tensor outside the split with
+what it views, depth first), then the node -, and the library checks it;
+`data` is indexed the same.
+
+## A split in the library
+
+1. **Find**: code compiled with static shapes for its signature (the
+   description without the names: equal splits are one) in this process or
+   the cache (`<signature>/`), else code compiled with dynamic shapes for its
+   *dynamic signature* - the signature without extents, strides and view
+   offsets but for the weights' and the written caches', nor a flash
+   attention's bound on the cells a sparse attention keeps, and with whether
+   a top-k takes its whole row - in
+   `d<dynamic signature>-<n>/`, its `n`th generation, when its shapes
+   (`shapes.json`) fit and it hands out every node the split does. A dynamic
+   signature keeps a code for each assignment of symbols it was compiled
+   with: a split no code fits is compiled with the symbols derived at its
+   sizes, where a size of one is no symbol (a decode step's code is for one
+   token). A split of a structure whose dynamic-shape code does not fit it
+   (an encoder's image of another size than its warm-up's) gets static-shape
+   code, and its signature is listed in `d<dynamic signature>.static`: the
+   latest of those (`HIPEP_BACKEND_PRELOAD_SIZES`, 8; 0 none) are loaded with
+   the structure's dynamic-shape code - when a reserved graph is prepared,
+   not in the first run of that size. A split that could be compiled neither with dynamic shapes nor
+   with its own refuses its structure: a split of it at another size runs
+   on ggml-hip without a compile. The cache keeps only what the compiler
+   refused (`<signature>.failed`, `d<dynamic signature>.failed`,
+   `d<dynamic signature>.refused.json`), for the library that refused it; a
+   split whose code could not be made or loaded otherwise - the disk, memory,
+   the device - is refused in this process alone. A view
+   of storage the split does not compute (a cache's window another backend
+   attends over) is not handed out: ggml points it at that storage. A split
+   whose last nodes have no
+   elements (a chunk of a prompt that returns no logits) runs the code of one
+   row: its padded inputs zeros, its padded outputs written aside.
+2. **Compile**: the split captured as a whole graph (every leaf a runtime
+   input, `lib/Frontend/Ggml/SplitCompiler.cpp`), emitted as a `ggml`
+   module, its extents derived as symbols (`ggml-symbolize-shapes`), and
+   compiled by hip-ep's compiler in this process: a module of the `ggml`
+   dialect (`ggml.schema`) takes the `ggml-to-hip-pipeline`
+   (`convert-ggml-to-hip`, to `hip` IR, then the tail ONNX shares), to LLVM
+   bitcode
+   (`model.bc`, and `constants.bin` when the code has constants to keep
+   apart; the weights are inputs). `bindings.json` says
+   which described tensor each of the code's inputs and outputs is, in order,
+   and which outputs may be written into an input's memory (a cache updated
+   in place, which `ProveStateDonation.cpp` proves from the graph).
+3. **Run**: the bitcode is JIT-loaded as the execution provider loads its
+   models, the kernel library found beside `libhipep_backend.so` - but the
+   runtime's bitcode compiled once in the process, and each code in a
+   JITDylib of its own linking against it
+   (`LlvmIrJit::createSharingRuntime`: a code's load is its own bitcode's
+   compile, not the runtime's again), and run
+   through the artifact ABI (`inference_init`, `inference_compute`, the output
+   allocator) on the split's tensors where ggml put them - inputs read in
+   place, outputs written to their tensors' memory (first to a buffer of the
+   library's when ggml put an output over one of the inputs). A cache updated
+   in place is handed its memory, and only its new rows are written. Rows
+   written by parts - each a column range of the same rows of one state, the
+   ranges side by side across it, nothing else reading the parts - are one
+   write of the parts joined (`ggml.concat`), as the state's whole; the
+   state's last write hands it on. A packed
+   weight is a `u8` input of its blocks, which the kernels read where
+   llama.cpp loaded them: the native kernels for the `HIP_KQUANT_FORMATS`
+   formats, and for the block encodings the compiler lowers through
+   `hip.matmul_packed` on this device (`getPackedMatmulEncodings()`), the
+   kernels that compiler backend built. An encoding both read goes to the
+   compiler backend first. `hipep_backend_supports` admits exactly those
+   weight types, and the compiled-graph cache's compiler identity includes
+   the backends' identity and that list.
+
+Which of a split's sizes vary the split alone says (`SplitCompiler.h`). Each
+extent of what it reads, and each length of a view of what it reads that runs
+along an extent of it, is a candidate - a guess of its own; a candidate of one
+is one (a broadcast; a decode step's code is for one token).
+`ggml-symbolize-shapes` derives the split from the guesses in its order, as
+it derives every compile, and learns as it goes: what each operation
+requires of its operands (`constrainOperands`: a product's shared dimension,
+the keys as many as the mask is wide and its rows a query each, a position
+per token, a written row per index, elementwise operands alike) and a
+reshape's elements make two guesses one size, or a guess the number the
+other side leaves it (a weight's, a cache's, one an operation makes: `24 *
+h = 3072`). What cannot be derived is fixed at what the capture saw. Each
+size left that an input carries is a symbol, bounded by the room a view of a
+cache has, and from below by what a view at a fixed offset reads (a row of the
+step's logits: code of as many rows as the furthest one read needs);
+the pass derives the rest from them, and the guard checks every
+extent before code runs another split. No name, and nothing outside the
+split, means anything to it. For Llama that is
+two symbols - the step's tokens and the KV cells it attends -, so prefill of
+any length is one dynamic-shape code and decode another (llama.cpp's reserved
+graphs compile both while the context is made). The llama.cpp side is the
+`ggml-hipep` branch: ggml-hip's use of the library
+(`ggml/src/ggml-cuda/hipep`), the scheduler marking each split's outputs
+(`GGML_TENSOR_FLAG_SPLIT_OUTPUT`) for the backends that ask for them, and the
+reserved graphs' splits compiled while the context is made.
+
+## Layout
+
+Built with `HIPDNN_EP_BUILD_GGML`, where hip-ep keeps the like of it:
+
+| | |
+|---|---|
+| `include/hip/Dialect/Ggml`, `lib/Dialect/Ggml`, `tools/ggml-tblgen` | the `ggml` dialect and its transforms (shape symbolization, the state donation proof) |
+| `include/hip/Conversion/GgmlToHip`, `lib/Conversion/GgmlToHip` | `convert-ggml-to-hip`; the `ggml-to-hip-pipeline` is in `lib/Dialect/Hip/Transforms/Pipelines.cpp` |
+| `include/hip/Frontend/Ggml`, `lib/Frontend/Ggml` | the split frontend: a split's tensors (`GgmlTensor.h`) captured and emitted, compiled in-process |
+| `lib/HipepBackend` | `libhipep_backend` |
+| `test/lit/{Dialect/Ggml,Conversion/ggml-to-hip,Pipeline/ggml}`, `test/lib/Dialect/Ggml`, `test/unit/hipep_backend` | its tests |
+
+## The hip operations it lowers to
+
+`convert-ggml-to-hip` emits `hip` IR only. Besides hip-ep's element-wise,
+`rms_norm`, `rope`, `gather`, `cast`, `swiglu`, `matmul`, `top_k` and
+`scatter_nd` (a cache's new rows), the ggml splits use these, defined with the
+rest of the dialect (`include/hip/Dialect/Hip/IR/HipOps.td`, `HipKQuantOps.cpp`)
+and lowered to the runtime (`lib/Runtime/real/kquant.cpp`,
+`token_major_gqa.cpp`, `gated_delta_net_ggml.cpp`) and its kernels
+(`lib/Runtime/Kernels/hip/kquant`, `token_major_gqa`,
+`gated_delta_net_kernel.hip`):
+
+| op | |
+|---|---|
+| `hip.kquant_matmul` | an F32 activation times packed weights read in place |
+| `hip.quantize_q8_1` | an activation in Q8_1 blocks, for several projections to share |
+| `hip.skip_rms_norm_q8_1` | `hip.skip_rms_norm` whose normalized value only projections read, in Q8_1 |
+| `hip.kquant_matmul_q8_1` | a projection of a Q8_1 activation (MMVQ, or llama.cpp's MMQ tiles), of rows from `row_offset` of its weight |
+| `hip.kquant_swiglu_q8_1` | the gate and up projections of a Q8_1 activation and their SwiGLU or GEGLU |
+| `hip.kquant_mul_mat_id_q8_1` | each route by its expert's matrix (MUL_MAT_ID; MMQ over expert-sorted rows for a prompt), with the expert's bias (ADD_ID) |
+| `hip.kquant_mul_mat_id_swiglu_q8_1` | the experts' gate and up projections, their biases and their SwiGLU or SWIGLU_OAI |
+| `hip.kquant_mul_mat_id_weighted_sum_q8_1` | the experts' down projections and biases summed by the routes' weights |
+| `hip.token_major_gqa` | grouped-query attention over a token-major F16 KV cache under an additive mask, with attention sinks (llama.cpp's tile kernel) |
+| `hip.strided_gather` | a strided read of a buffer made dense, offset and strides at run time: a view no slice of its storage is |
+| `hip.gated_delta_net_ggml` | GGML's GATED_DELTA_NET with one gate per value head: the attention, then the states after the step's last `snapshots` tokens |
+| `hip.gated_delta_net_ggml_cache` | the same, with those states written directly into slots of a recurrent cache instead of after the attention |
+
+The packed-weight kernels read the K-quants Q4_K, Q5_K and Q6_K with products
+of their own and every other format through one decoder of 32 values
+(`kquant_group_view.h`); MMQ takes every format but IQ1_M, and a K of 32-value
+blocks that is no whole number of its 256-value steps with its last step
+shifted back to end with the rows (the activations packed shifted alike, the
+values the earlier steps hold zero; `hip_kquant_mmq_scratch_bytes` sizes the
+packing). An ADD_ID of an expert product's bias is converted to a gather and an
+add, which `KQuantMoeFusion.cpp` folds into the product; the fusions carry it
+from there. A projection read only in column ranges - a fused QKV or gate-up
+weight's parts, as views or a one-operand GLU's halves - becomes a projection
+of each range's rows of the weight (`row_offset`), read in place, so no part is
+copied out of the product and the gate-up halves fuse with their GLU
+(`KQuantSwiGluFusion.cpp`).
+
+## Checking it
+
+| test | |
+|---|---|
+| `MorphizenMLIRLitTests` (lit feature `hip_ggml`) | the `ggml` dialect, `convert-ggml-to-hip` and the `ggml-to-hip-pipeline` |
+| `HipepBackendUnitTest` | `hipep-backend-test`: descriptions of CPU-built graphs, the sizes their operations make one, dynamic signatures and fits |
+| `ctest -L custom-kernels-gpu` (`test/runtime/custom_kernels`) | the packed-weight, Q8_1, token-major GQA and gated delta rule kernels on a gfx1151 GPU (built with hip-ep, without `HIPDNN_EP_BUILD_GGML`) |
+| `test-backend-ops -b ROCm0 -o MUL_MAT` (llama.cpp, `HIPEP_BACKEND_WAIT=1`) | an operation against ggml's CPU backend, every case compiled |
+
+End to end, against ggml-hip in the same llama.cpp build: the same greedy
+text, and `llama-perplexity --kl-divergence` (`-b` equal to `-c`: one stream)
+with every split run by compiled code.
+
+| Environment | |
+|---|---|
+| `HIPEP_BACKEND_LOG=1` | each split (compiled or ggml-hip, and why), each compile, and a summary |
+| `GGML_HIP_HIPEP=0` | ggml-hip runs every split alone |
+| `HIPEP_BACKEND_WAIT=1` | compiles on the calling thread (ggml-hip) |
+| `HIPEP_BACKEND_OPS=MUL_MAT,ADD` | only these operations (bisecting) |
+| `HIPEP_BACKEND_PROFILE=1` | where the time went (ggml-hip) |
+| `HIPEP_BACKEND_COMPILE=0` | code from the cache only |

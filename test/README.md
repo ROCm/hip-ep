@@ -72,7 +72,7 @@ cmake -DBUILD_HIP_UNIT_TESTS=OFF ...
 ## Test Coverage
 
 ### LIT Tests (`test/lit/`)
-- **Conversion passes**: ONNX → HIP, HIP → LLVM / TOSA lowering (default path), plus the opt-in hipDNN (when a hipDNN handle is available) and HIPSR (`HIPDNN_EP_HIPSR=1`) paths
+- **Conversion passes**: ONNX → HIP, HIP → LLVM / TOSA lowering
 - **Transform passes**: C-ABI wrapper generation, op-state slots, HIP fusion
 - **Pipelines and plugins**: Multi-pass pipelines and compiler plugin hooks
 
@@ -89,6 +89,11 @@ See [test/e2e/README.md](e2e/) for running the suite and GPU setup.
 - **Reference cache**: Expensive CPU references (Llama Q/O / gate / up projections) are cached on disk, keyed by sanitised test name with a sha256 drift tripwire.
 
 See [test/numeric/README.md](numeric/) for backends, CLI options, and the "Bring your own ONNX" pattern.
+
+### GenAI Accuracy (`test/genai_accuracy/`)
+- **End-to-end model accuracy**: hipdnn-accuracy-test perplexity (PPL_VLM for the VLMs Qwen3.8-Flash-Next, Qwen3.8-27B and Gemma-4-E4B-it, PPL for the LLMs gpt-oss-20b and Llama-3.1-8B) through the AMDGPU EP, run by the Windows GPU workflow and gated per model against `main`.
+
+See [test/genai_accuracy/README.md](genai_accuracy/README.md) for pins, pass criteria, and local runs.
 
 ### Kernel compile-time guards (`test/kernel_guards/`)
 - **GPU-free checks on device-kernel source**: `LdsBarrierArchGate` compiles the `HIPDNN_LDS_BARRIER` gate in `lib/Runtime/Kernels/include/hip_arch_compat.h` for gfx9 to gfx12 and checks the barrier each architecture emits.

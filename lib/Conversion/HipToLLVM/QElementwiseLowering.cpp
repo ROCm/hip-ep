@@ -5,7 +5,7 @@
 
 #include "HipToLLVMUtils.h"
 
-#include "hip/Dialect/IR/HipQuantTypes.h"
+#include "hip/Dialect/Hip/IR/HipQuantTypes.h"
 
 namespace mlir {
 namespace hip {

@@ -183,22 +183,31 @@ OrtStatus *IRConverterImp::convert_graph_inputs(morphizen::Graph &graph) const {
 OrtStatus *
 IRConverterImp::convert_graph_outputs(morphizen::Graph &graph) const {
   MY_LOG(2) << "Converting graph outputs to ONNX format";
-  // Get outputs from the ORT graph
   auto outputs = graph_.outputs();
+  auto graph_ref = morphizen_cxx::GraphRef(graph);
+  const bool omit_producerless =
+      config_.omit_producerless_main_graph_outputs && !graph_.is_subgraph();
   auto new_outputs = std::vector<morphizen::NodeArg *>();
   new_outputs.reserve(outputs.size());
   for (const OrtValueInfo *output : outputs) {
-    // Create ValueInfo wrapper for the output
-    auto value_info = Ort::ConstValueInfo(
-        output); // Create ONNX ValueInfoProto for the output
+    auto value_info = Ort::ConstValueInfo(output);
+    // ORT serves direct graph input and initializer outputs itself. Leaving
+    // them in the compiled return can keep an input live that the fused node
+    // does not receive, or reserve an output slot that the node does not own.
+    // Nested graph yields belong to their parent op and must stay intact.
+    if (omit_producerless && !graph_ref.find_node(value_info.GetName())) {
+      MY_LOG(3) << "Leaving producerless output with ORT: "
+                << value_info.GetName();
+      continue;
+    }
     morphizen::NodeArg *node_arg = nullptr;
     throw_if_error(convert_value_info_proto(value_info, graph, &node_arg));
     CHECK(node_arg != nullptr);
     new_outputs.push_back(node_arg);
     MY_LOG(3) << "Added output: " << value_info.GetName();
   }
-  morphizen_cxx::GraphRef(graph).set_outputs(new_outputs);
-  MY_LOG(2) << "Converted " << outputs.size() << " outputs";
+  graph_ref.set_outputs(new_outputs);
+  MY_LOG(2) << "Converted " << new_outputs.size() << " outputs";
   return nullptr;
 }
 

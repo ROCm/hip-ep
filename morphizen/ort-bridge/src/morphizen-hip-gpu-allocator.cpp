@@ -11,6 +11,7 @@
 #include "./morphizen-hip-gpu-allocator.hpp"
 
 #include "./ort-api-version.hpp"
+#include "morphizen-utils/morphizen_plugin.hpp"
 #include <glog/logging.h>
 #include <hip/hip_runtime.h>
 
@@ -43,12 +44,9 @@ inline OrtStatus *MakeHipStatus(const OrtApi &api, hipError_t err,
 }
 
 // Lightweight RAII helper to set the active HIP device for the duration of
-// a single allocator call. We can't rely on the process-wide hipSetDevice
-// state because ORT may interleave calls into allocators bound to different
-// GPUs from the same thread (e.g. a session that uses MorphiZen on GPU 0
-// and another EP on GPU 1). The device id is read from the OrtMemoryInfo
-// that was passed to HipGpuAllocator's constructor; -1 means "leave the
-// current HIP device alone" (the OrtMemoryInfo didn't carry a device id).
+// a single allocator call. We can't rely on the per-thread hipSetDevice
+// state because ORT calls allocators and data transfers from threads the EP
+// never set a device on. -1 means "leave the current HIP device alone".
 struct ScopedDevice {
   explicit ScopedDevice(int device_id) {
     if (device_id >= 0) {
@@ -78,6 +76,10 @@ int SizeClassIndex(size_t size) noexcept {
 }
 
 constexpr size_t kPageSize = 4096;
+
+// Larger GPU -> pageable CPU copies go straight to the driver instead of
+// pinning a bounce buffer of their size for the rest of the process.
+constexpr size_t kMaxPinnedStagingBytes = size_t{64} << 20;
 
 // Capacity for a large request that is growing. The 1/32 headroom is the
 // reuse span: a KV tensor that is 64 MiB at a 16 K context grows 4096 bytes
@@ -164,11 +166,41 @@ int TryGetDeviceId(const OrtMemoryInfo *memory_info) noexcept {
 
 } // namespace
 
+int SelectHipDevice(const uint64_t *luids, size_t luid_count,
+                    const int *ordinals, size_t ordinal_count) noexcept {
+  using select_fn = int (*)(const uint64_t *, size_t, const int *, size_t);
+  // Plugin::get's store is not thread-safe; look the hook up once.
+  static const select_fn select = []() -> select_fn {
+    Plugin *plugin = Plugin::get("hip_device");
+    return plugin ? plugin->get_method<int, const uint64_t *, size_t,
+                                       const int *, size_t>("select_hip_device")
+                  : nullptr;
+  }();
+  return select ? select(luids, luid_count, ordinals, ordinal_count) : -1;
+}
+
+int RequireHipDevice(int ordinal, int *locked) noexcept {
+  using require_fn = int (*)(int, int *);
+  static const require_fn require = []() -> require_fn {
+    Plugin *plugin = Plugin::get("hip_device");
+    return plugin ? plugin->get_method<int, int, int *>("require_hip_device")
+                  : nullptr;
+  }();
+  if (require == nullptr) {
+    if (locked != nullptr) {
+      *locked = -1;
+    }
+    return -1;
+  }
+  return require(ordinal, locked);
+}
+
 // =============== HipGpuAllocator ===============
 
 HipGpuAllocator::HipGpuAllocator(const OrtMemoryInfo *memory_info,
                                  const OrtApi & /*api*/)
-    : memory_info_{memory_info}, device_id_{TryGetDeviceId(memory_info)},
+    : memory_info_{memory_info},
+      memory_info_device_id_{TryGetDeviceId(memory_info)},
       device_only_{UseDeviceOnly(memory_info)} {
   version = NegotiatedOrtApiVersion();
   Alloc = AllocImpl;
@@ -176,6 +208,11 @@ HipGpuAllocator::HipGpuAllocator(const OrtMemoryInfo *memory_info,
   Info = InfoImpl;
   Reserve = ReserveImpl;
   GetStats = nullptr;
+}
+
+int HipGpuAllocator::DeviceId() const noexcept {
+  const int selected = SelectHipDevice();
+  return selected >= 0 ? selected : memory_info_device_id_;
 }
 
 // A capacity the model has just grown past cannot serve this request or any
@@ -317,9 +354,10 @@ void *ORT_API_CALL HipGpuAllocator::AllocImpl(OrtAllocator *this_,
       self->TrimLarge(stale);
     }
   }
-  ReleaseToDriver(stale, self->device_id_, self->device_only_);
+  const int device = self->DeviceId();
+  ReleaseToDriver(stale, device, self->device_only_);
 
-  ScopedDevice _(self->device_id_);
+  ScopedDevice _(device);
 
   // DEFAULT memory is device-only: OGA's AMDGPU GpuMemory reaches it solely
   // through CopyTensors. HOST_ACCESSIBLE memory must stay host-mapped since
@@ -336,15 +374,15 @@ void *ORT_API_CALL HipGpuAllocator::AllocImpl(OrtAllocator *this_,
       self->DrainLarge(drained);
     }
     if (!drained.empty()) {
-      ReleaseToDriver(drained, self->device_id_, self->device_only_);
+      ReleaseToDriver(drained, device, self->device_only_);
       err = DriverAlloc(&ptr, alloc_size, self->device_only_);
     }
   }
   if (err != hipSuccess) {
     LOG(ERROR) << "[MorphiZen HIP] "
                << (self->device_only_ ? "hipMalloc" : "hipHostMalloc")
-               << " failed for " << alloc_size << " bytes (device "
-               << self->device_id_ << "): " << hipGetErrorString(err);
+               << " failed for " << alloc_size << " bytes (device " << device
+               << "): " << hipGetErrorString(err);
     return nullptr;
   }
   {
@@ -411,7 +449,7 @@ void ORT_API_CALL HipGpuAllocator::FreeImpl(OrtAllocator *this_, void *p) {
       }
     }
   }
-  ReleaseToDriver(to_release, self->device_id_, self->device_only_);
+  ReleaseToDriver(to_release, self->DeviceId(), self->device_only_);
 }
 
 HipGpuAllocator::~HipGpuAllocator() {
@@ -419,13 +457,17 @@ HipGpuAllocator::~HipGpuAllocator() {
   // freed all outstanding tensors (they are back on free_lists_), but we walk
   // ptr_to_size_ rather than free_lists_ so any still-checked-out buffer is
   // also released instead of leaked.
-  ScopedDevice _(device_id_);
   std::lock_guard<std::mutex> lk(pool_mutex_);
+  if (ptr_to_size_.empty()) {
+    return;
+  }
+  const int device = DeviceId();
+  ScopedDevice _(device);
   for (const auto &kv : ptr_to_size_) {
     hipError_t err = device_only_ ? hipFree(kv.first) : hipHostFree(kv.first);
     if (err != hipSuccess) {
-      LOG(WARNING) << "[MorphiZen HIP] driver free failed (device "
-                   << device_id_ << "): " << hipGetErrorString(err);
+      LOG(WARNING) << "[MorphiZen HIP] driver free failed (device " << device
+                   << "): " << hipGetErrorString(err);
     }
   }
   for (auto &fl : free_lists_) {
@@ -454,6 +496,41 @@ HipDataTransferImpl::HipDataTransferImpl(const OrtApi &ort_api_in)
   CanCopy = CanCopyImpl;
   CopyTensors = CopyTensorsImpl;
   Release = ReleaseImpl;
+}
+
+HipDataTransferImpl::~HipDataTransferImpl() {
+  if (staging_) {
+    (void)hipHostFree(staging_);
+  }
+}
+
+bool HipDataTransferImpl::CopyToPageableHost(void *dst, const void *src,
+                                             size_t bytes,
+                                             ihipStream_t *hip_stream,
+                                             int *hip_error) noexcept {
+  std::lock_guard<std::mutex> lk(staging_mutex_);
+  if (bytes > staging_bytes_) {
+    void *grown = nullptr;
+    if (hipHostMalloc(&grown, bytes, hipHostMallocDefault) != hipSuccess) {
+      (void)hipGetLastError();
+      return false;
+    }
+    if (staging_) {
+      (void)hipHostFree(staging_);
+    }
+    staging_ = grown;
+    staging_bytes_ = bytes;
+  }
+  hipError_t err =
+      hipMemcpyAsync(staging_, src, bytes, hipMemcpyDeviceToHost, hip_stream);
+  if (err == hipSuccess) {
+    err = hipStreamSynchronize(hip_stream);
+  }
+  if (err == hipSuccess) {
+    std::memcpy(dst, staging_, bytes);
+  }
+  *hip_error = static_cast<int>(err);
+  return true;
 }
 
 bool HipDataTransferImpl::CanCopyImpl(
@@ -500,6 +577,8 @@ OrtStatus *HipDataTransferImpl::CopyTensorsImpl(OrtDataTransferImpl *this_ptr,
                                                 size_t num_tensors) noexcept {
   auto &impl = *static_cast<HipDataTransferImpl *>(this_ptr);
   bool need_stream_sync = false;
+  // The null-stream sync below targets the current device.
+  ScopedDevice _(SelectHipDevice());
 
   for (size_t idx = 0; idx < num_tensors; ++idx) {
     const OrtValue *src_tensor = src_tensors[idx];
@@ -574,8 +653,16 @@ OrtStatus *HipDataTransferImpl::CopyTensorsImpl(OrtDataTransferImpl *this_ptr,
         }
       }
     } else if (src_is_gpu_default) {
-      // GPU -> CPU (always blocking)
-      if (hip_stream) {
+      // GPU -> CPU (always blocking). The driver stages a pageable
+      // destination through its own bounce buffers, which costs far more per
+      // copy than a DMA into a reusable pinned buffer plus a host memcpy.
+      int staged_err = hipSuccess;
+      if (dst_mem_type != OrtDeviceMemoryType_HOST_ACCESSIBLE &&
+          bytes <= kMaxPinnedStagingBytes &&
+          impl.CopyToPageableHost(dst_data, src_data, bytes, hip_stream,
+                                  &staged_err)) {
+        err = static_cast<hipError_t>(staged_err);
+      } else if (hip_stream) {
         err = hipMemcpyAsync(dst_data, src_data, bytes, hipMemcpyDeviceToHost,
                              hip_stream);
       } else {

@@ -34,16 +34,21 @@ jobs:
     # (gsl/util C2220 warning-as-error). Pin to the VS 2022 image per
     # actions/runner-images#14017.
     runs-on: windows-2022
+    # Only pull-request runs share a group per ref (a newer commit replaces
+    # the older one). Push and merge-queue runs get a group per run: a group
+    # holds one running and one pending job, so several main pushes sharing
+    # refs/heads/main would cancel each other's pending jobs.
     concurrency:
-      group: build-windows-${{ github.ref }}
+      group: ${{ github.event_name == 'pull_request' && format('build-windows-{0}', github.ref) || format('build-windows-run-{0}', github.run_id) }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
     env:
       # ilammy/msvc-dev-cmd and mozilla-actions/sccache-action have no
       # Node.js 24 releases yet; allow Node.js 20 until they are updated.
       ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: "true"
-      HIP_ARCHITECTURES: "gfx11-generic;gfx11-7-generic"
+      HIP_ARCHITECTURES: "gfx11-generic;gfx11-7-generic;gfx12-generic"
       SCCACHE_CACHE_SIZE: "200M"
+      VLM_BENCHMARK_REF: f02a82c8312224ef3e2f673c4c6569d487d47e64
 
     steps:
       # MorphiZen is vendored in-tree as a git subtree under morphizen,
@@ -55,17 +60,7 @@ jobs:
           fetch-depth: 1
           show-progress: false
 
-      # Caches are the fast path. The prebuild always uploads this run's copy,
-      # so download-artifact still works after a later cache eviction.
-      - name: Restore llvm-install
-        id: restore-llvm
-        uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
-        with:
-          path: ${{ runner.workspace }}/llvm-install
-          key: ${{ inputs.llvm_cache_key }}
-
       - name: Download llvm-install
-        if: steps.restore-llvm.outputs.cache-hit != 'true'
         uses: actions/download-artifact@v4
         with:
           name: ${{ inputs.llvm_cache_key }}
@@ -129,15 +124,19 @@ jobs:
         shell: bash
         run: |
           echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> $GITHUB_ENV
-          echo "SCCACHE_KEY_DATE=$(date -u +'%Y%m%d')" >> $GITHUB_ENV
+          # A cache key can be saved only once, so the key decides how often the
+          # cache is refreshed. Use a 6-hour UTC slot (4 per day) instead of a
+          # whole day: after a change that invalidates many objects, builds
+          # stop missing them once the next slot's cache is saved.
+          echo "SCCACHE_KEY_SLOT=$(date -u +'%Y%m%d')-$(( 10#$(date -u +'%H') / 6 ))" >> $GITHUB_ENV
 
       - name: Restore sccache directory
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-real-${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-windows-real-v2-${{ env.SCCACHE_KEY_SLOT }}
           restore-keys: |
-            sccache-windows-real-
+            sccache-windows-real-v2-
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.9
@@ -262,13 +261,17 @@ jobs:
           done
 
           # ---------------------------------------------------------------
-          # OGA artifacts: model_benchmark.exe + onnxruntime-genai.dll, plus
-          # model_mm.exe + benchmark_multimodal.py for the VL model tests.
+          # OGA artifacts: model_benchmark.exe, engine_benchmark.exe and
+          # onnxruntime-genai.dll, plus model_mm.exe + benchmark_multimodal.py
+          # for the VL model tests.
           # ---------------------------------------------------------------
           cp "${{ runner.workspace }}/oga-artifacts/model_benchmark.exe" staging/bin/
           cp "${{ runner.workspace }}/oga-artifacts/onnxruntime-genai.dll" staging/bin/
           cp "${{ runner.workspace }}/oga-artifacts/model_mm.exe" staging/bin/
           cp "${{ runner.workspace }}/oga-artifacts/benchmark_multimodal.py" staging/bin/
+          curl -fsSL --retry 3 -o staging/bin/vlm_benchmark.py \
+            "https://raw.githubusercontent.com/amd/RyzenAI-SW/$VLM_BENCHMARK_REF/LLM-examples/VLM/vlm_benchmark.py"
+          cp "${{ runner.workspace }}/oga-artifacts/engine_benchmark.exe" staging/bin/
 
           # ---------------------------------------------------------------
           # Python wheels (ORT + OGA cp314) bundled into the artifact under
@@ -305,6 +308,11 @@ jobs:
             echo "Native artifacts disabled; GPU native smoke tests will skip"
           fi
 
+          # Size of every staged file, checked after download by
+          # .github/actions/download-gpu-test-package to catch a partial
+          # extraction. Keep this the last write into staging/.
+          python -c 'import os; r="staging"; m="package-manifest.tsv"; rows=sorted((os.path.relpath(os.path.join(d,f),r).replace(os.sep,"/"), os.path.getsize(os.path.join(d,f))) for d,_,fs in os.walk(r) for f in fs if not (d==r and f==m)); open(os.path.join(r,m),"w",encoding="utf-8",newline="\n").writelines(f"{s}\t{p}\n" for p,s in rows); print(f"{m}: {len(rows)} files")'
+
           echo "=== Staged package contents ==="
           find staging/ -type f | sort
 
@@ -330,6 +338,62 @@ jobs:
           path: staging/
           retention-days: ${{ (github.ref == 'refs/heads/main' || contains(github.ref, 'release')) && 90 || 3 }}
 
+      # -----------------------------------------------------------------------
+      # Stage the slim runtime package (amdgpu-<version>/): only what an
+      # application needs to run the AMD GPU EP on gfx11. Unlike
+      # gpu-test-package it omits developer tools, kernel unit tests, gfx12
+      # kernels and hipBLASLt data, import libraries, the DirectML/MIGraphX
+      # backends, wheels and the MorphiZen config. Selected from staging/bin
+      # with an explicit allowlist so new test tools do not leak into it.
+      # -----------------------------------------------------------------------
+      - name: Stage AMD GPU runtime package
+        id: runtime-pkg
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="${GITHUB_SHA:0:7}"
+          fi
+          PKG="amdgpu-${VERSION}"
+          DEST="runtimepkg/$PKG"
+          mkdir -p "$DEST"
+          echo "name=$PKG" >> "$GITHUB_OUTPUT"
+
+          shopt -s nullglob
+          # Each pattern must match at least one file in staging/bin.
+          for pat in amdgpu-ep.dll hip-backend.dll amdmlss.dll hipgpu.dll \
+                     custom_kernels_gfx11-generic.dll custom_kernels_gfx11-7-generic.dll \
+                     onnxruntime.dll onnxruntime-genai.dll \
+                     'amdhip64*.dll' 'amd_comgr*.dll' 'hiprtc*.dll' \
+                     hipblaslt.dll tensilelite-host.dll; do
+            files=(staging/bin/$pat)
+            if [ ${#files[@]} -eq 0 ]; then
+              echo "ERROR: runtime package file '$pat' missing from staging/bin/"
+              exit 1
+            fi
+            cp "${files[@]}" "$DEST/"
+          done
+          if [ ! -d staging/bin/hipblaslt ]; then
+            echo "ERROR: runtime package directory 'hipblaslt' missing from staging/bin/"
+            exit 1
+          fi
+          cp -a staging/bin/hipblaslt "$DEST/"
+          rm -rf "$DEST"/hipblaslt/library/gfx12*
+
+          echo "=== Runtime package contents ==="
+          find "$DEST" -maxdepth 1 | sort
+          echo "Total files: $(find "$DEST" -type f | wc -l)"
+
+      - name: Upload AMD GPU runtime package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.runtime-pkg.outputs.name }}
+          path: runtimepkg/
+          if-no-files-found: error
+          retention-days: ${{ (github.ref == 'refs/heads/main' || contains(github.ref, 'release')) && 90 || 3 }}
+
       - name: Upload DLL sizes
         uses: actions/upload-artifact@v4
         with:
@@ -339,8 +403,6 @@ jobs:
 
       - name: Stage Python wheel package
         shell: bash
-        env:
-          VLM_BENCHMARK_REF: f02a82c8312224ef3e2f673c4c6569d487d47e64
         run: |
           mkdir -p wheelpkg/wheels
           ORT_WHEEL=$(find "${{ runner.workspace }}/ort-install/wheels" \
@@ -372,9 +434,9 @@ jobs:
           retention-days: ${{ (github.ref == 'refs/heads/main' || contains(github.ref, 'release')) && 90 || 3 }}
 
       - name: Save sccache directory
-        if: always() && github.ref_name == 'main'
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
         continue-on-error: true
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-real-${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-windows-real-v2-${{ env.SCCACHE_KEY_SLOT }}

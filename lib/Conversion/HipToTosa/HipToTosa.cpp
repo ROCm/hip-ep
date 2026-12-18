@@ -3,9 +3,11 @@
  * Licensed under the MIT License.
  */
 
+#include "AttentionToTosa.h"
+
 #include "hip/Conversion/HipToTosa/HipToTosaLegality.h"
-#include "hip/Dialect/IR/HipDialect.h"
-#include "hip/Dialect/Transforms/Passes.h"
+#include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "hip/debug_log.h"
 
 #include <llvm/ADT/STLFunctionalExtras.h>
@@ -44,7 +46,7 @@
 namespace mlir::hip {
 
 #define GEN_PASS_DEF_CONVERTHIPTOTOSAPASS
-#include "hip/Dialect/Transforms/Passes.h.inc"
+#include "hip/Dialect/Hip/Transforms/Passes.h.inc"
 
 namespace {
 
@@ -669,8 +671,9 @@ struct MatMulConverter final : public OpConversionPattern<hip::MatmulOp> {
     // dims differs, so they cannot be spelled as one case.
     int64_t batch = 1;
     int64_t m = aShape[aShape.size() - (transA ? 1 : 2)];
-    bool bHasOnlyUnitBatchDims = llvm::all_of(
-        bShape.drop_back(2), [](int64_t dimension) { return dimension == 1; });
+    auto isUnit = [](int64_t dimension) { return dimension == 1; };
+    bool bHasOnlyUnitBatchDims = llvm::all_of(bShape.drop_back(2), isUnit);
+    bool foldBatchIntoN = false;
     if (bHasOnlyUnitBatchDims) {
       // B is the same matrix for every batch element when it is unbatched or
       // has only unit batch dimensions. Flattening A's leading dims into M
@@ -683,6 +686,21 @@ struct MatMulConverter final : public OpConversionPattern<hip::MatmulOp> {
       //   result      -> [.., M, N]   (original result shape)
       for (int64_t d : aShape.drop_back(2))
         m *= d;
+    } else if (llvm::all_of(aShape.drop_back(2), isUnit)) {
+      // The mirror case: A is one matrix shared by every B in the batch, so
+      // B's leading dims fold into N. That needs the batch moved next to N
+      // on both sides, which two transposes do, rather than A copied once per
+      // batch element:
+      //
+      //   B[.., K, N] -> [prod(..), K, N] -> [K, prod(..), N]
+      //               -> [1, K, prod(..)*N]
+      //   A[1,..,1,M,K] -> [1, M, K]
+      //   matmul      -> [1, M, prod(..)*N] -> [M, prod(..), N]
+      //               -> [prod(..), M, N]
+      //   result      -> [.., M, N]   (original result shape)
+      foldBatchIntoN = true;
+      for (int64_t d : bShape.drop_back(2))
+        batch *= d;
     } else {
       // A batched B -- attention's Q@K^T and attn@V, where every (batch, head)
       // pair has its own matrix -- cannot be flattened into M that way. The
@@ -700,38 +718,49 @@ struct MatMulConverter final : public OpConversionPattern<hip::MatmulOp> {
       for (int64_t d : aShape.drop_back(2))
         batch *= d;
     }
+    if (resultType.getNumElements() != batch * m * n)
+      return rewriter.notifyMatchFailure(op, "result shape disagrees");
 
-    Value aVal =
-        transA ? transposeTrailingDims(adaptor.getA(), rewriter, op.getLoc())
-               : adaptor.getA();
-    Value bVal =
-        transB ? transposeTrailingDims(adaptor.getB(), rewriter, op.getLoc())
-               : adaptor.getB();
+    Location loc = op.getLoc();
+    Value aVal = transA ? transposeTrailingDims(adaptor.getA(), rewriter, loc)
+                        : adaptor.getA();
+    Value bVal = transB ? transposeTrailingDims(adaptor.getB(), rewriter, loc)
+                        : adaptor.getB();
 
-    Value a = reshapeTo(aVal, {batch, m, k}, rewriter);
-    Value b = reshapeTo(bVal, {batch, k, n}, rewriter);
-
-    auto matmulType = resultType.clone({batch, m, n});
-    Value matmul;
-    if (aType.getElementType().isInteger(32)) {
-      // The quant-info builder returns empty zero points for a non-quantized
-      // integer, which leaves tosa.matmul with missing operands.
-      auto zpType = RankedTensorType::get({1}, aType.getElementType());
-      Value zp = tosa::ConstOp::create(
-          rewriter, op.getLoc(), zpType,
-          DenseElementsAttr::get(zpType,
-                                 rewriter.getZeroAttr(aType.getElementType())));
-      matmul = tosa::MatMulOp::create(rewriter, op.getLoc(), matmulType, a, b,
-                                      zp, zp)
-                   .getResult();
-    } else {
+    auto createMatmul = [&](Value a, Value b, RankedTensorType type) -> Value {
+      if (aType.getElementType().isInteger(32)) {
+        // The quant-info builder returns empty zero points for a
+        // non-quantized integer, which leaves tosa.matmul with missing
+        // operands.
+        auto zpType = RankedTensorType::get({1}, aType.getElementType());
+        Value zp = tosa::ConstOp::create(
+            rewriter, loc, zpType,
+            DenseElementsAttr::get(
+                zpType, rewriter.getZeroAttr(aType.getElementType())));
+        return tosa::MatMulOp::create(rewriter, loc, type, a, b, zp, zp)
+            .getResult();
+      }
       // The quant-info builder appends the (zero) zero-point operands that
       // tosa.matmul requires for float inputs.
-      matmul = tosa::MatMulOp::create(rewriter, op.getLoc(), matmulType, a, b)
-                   .getResult();
+      return tosa::MatMulOp::create(rewriter, loc, type, a, b).getResult();
+    };
+
+    Value result;
+    if (foldBatchIntoN) {
+      Value b = reshapeTo(bVal, {batch, k, n}, rewriter);
+      b = transposeTo(b, {k, batch, n}, {1, 0, 2}, rewriter, loc);
+      b = reshapeTo(b, {1, k, batch * n}, rewriter);
+      Value a = reshapeTo(aVal, {1, m, k}, rewriter);
+      Value product = createMatmul(a, b, resultType.clone({1, m, batch * n}));
+      product = reshapeTo(product, {m, batch, n}, rewriter);
+      result = transposeTo(product, {batch, m, n}, {1, 0, 2}, rewriter, loc);
+    } else {
+      Value a = reshapeTo(aVal, {batch, m, k}, rewriter);
+      Value b = reshapeTo(bVal, {batch, k, n}, rewriter);
+      result = createMatmul(a, b, resultType.clone({batch, m, n}));
     }
 
-    rewriter.replaceOp(op, reshapeTo(matmul, resultType.getShape(), rewriter));
+    rewriter.replaceOp(op, reshapeTo(result, resultType.getShape(), rewriter));
     return success();
   }
 };
@@ -1405,6 +1434,25 @@ struct DivConverter final : public OpConversionPattern<hip::DivOp> {
       return success();
     }
 
+    // f16 divides in f32: the f16 reciprocal of any divisor below 2^-16
+    // overflows to inf, which would turn 0 / eps into 0 * inf = NaN.
+    if (elementType.isF16()) {
+      Location loc = op.getLoc();
+      Type f32 = rewriter.getF32Type();
+      Value lhsWide = emitTosaCast(rewriter, loc, lhs, f32);
+      Value rhsWide = emitTosaCast(rewriter, loc, rhs, f32);
+      Value recip =
+          tosa::ReciprocalOp::create(rewriter, loc, rhsWide.getType(), rhsWide)
+              .getResult();
+      Value quotient =
+          tosa::MulOp::create(rewriter, loc, resultType.clone(f32), lhsWide,
+                              recip, createZeroMulShift(rewriter, loc))
+              .getResult();
+      rewriter.replaceOp(op,
+                         emitTosaCast(rewriter, loc, quotient, elementType));
+      return success();
+    }
+
     // The reciprocal is taken at the divisor's own rank-equalized shape rather
     // than the result's, so a divisor that broadcasts is reciprocated once per
     // distinct element instead of once per result element; the multiply
@@ -1655,6 +1703,12 @@ struct SwishConverter final : public OpConversionPattern<SwishOp> {
       return failure();
     Location loc = op.getLoc();
     Value x = adaptor.getInput();
+    double inputScale = op.getInputScale().convertToDouble();
+    if (inputScale != 1.0)
+      x = tosa::MulOp::create(
+          rewriter, loc, resultType, x,
+          createSplatFloat(rewriter, loc, resultType, inputScale),
+          createZeroMulShift(rewriter, loc));
     double alphaVal = op.getAlpha().convertToDouble();
     Value preSigmoid = x;
     if (alphaVal != 1.0)
@@ -2568,10 +2622,6 @@ struct ReduceL2Converter final : public OpConversionPattern<ReduceL2Op> {
   }
 };
 
-constexpr int64_t kPoolAverage = 0;
-constexpr int64_t kPoolMax = 1;
-constexpr int64_t kPoolLp = 2;
-
 Value emitTosaMul(ConversionPatternRewriter &rewriter, Location loc, Value lhs,
                   Value rhs, RankedTensorType resultType) {
   return tosa::MulOp::create(rewriter, loc, resultType, lhs, rhs,
@@ -3247,9 +3297,11 @@ struct RmsNormConverter final : public OpConversionPattern<RmsNormOp> {
     auto resultTy = dyn_cast<RankedTensorType>(op.getResult(0).getType());
     if (!resultTy || !resultTy.hasStaticShape())
       return rewriter.notifyMatchFailure(op, "expected a static ranked tensor");
-    if (adaptor.getInput().getType() != resultTy)
-      return rewriter.notifyMatchFailure(op,
-                                         "RMS input/result types must match");
+    if (adaptor.getInput().getType() != resultTy ||
+        getElementTypeOrSelf(adaptor.getScale().getType()) !=
+            resultTy.getElementType())
+      return rewriter.notifyMatchFailure(
+          op, "RMS input/scale/result element types must match");
     FailureOr<Value> y =
         emitRmsNorm(adaptor.getInput(), adaptor.getScale(), op.getAxis(),
                     op.getEpsilon().convertToFloat(), op.getStashType() != 0,
@@ -3582,6 +3634,16 @@ struct SkipRmsNormConverter final : public OpConversionPattern<SkipRmsNormOp> {
     auto yTy = dyn_cast<RankedTensorType>(op.getResult(0).getType());
     if (!yTy || !yTy.hasStaticShape())
       return rewriter.notifyMatchFailure(op, "expected a static Y tensor");
+    // TOSA add/mul need one element type; a skip_rms_norm that mixes f16
+    // activations with an f32 gamma (the runtime's mixed entry) has no TOSA
+    // spelling here and stays a hip op.
+    Type elemTy = yTy.getElementType();
+    for (Value operand : {adaptor.getInput(), adaptor.getSkip(),
+                          adaptor.getGamma(), adaptor.getBias()})
+      if (operand && getElementTypeOrSelf(operand.getType()) != elemTy)
+        return rewriter.notifyMatchFailure(
+            op, "skip RMS input/skip/gamma/bias/result element types must "
+                "match");
     Value x = adaptor.getInput();
     Value skip = adaptor.getSkip();
     Location loc = op.getLoc();
@@ -6121,6 +6183,8 @@ struct MatMulNBitsConverter final
       return rewriter.notifyMatchFailure(op, "expected tensor mode");
     if (adaptor.getGIdx())
       return rewriter.notifyMatchFailure(op, "g_idx is not supported");
+    if (op.getRowOffset() != 0)
+      return rewriter.notifyMatchFailure(op, "row_offset is not supported");
     if (op.getBits() != 4)
       return rewriter.notifyMatchFailure(op, "only bits=4 is supported");
 
@@ -7456,335 +7520,6 @@ struct GqaConverter final : public OpConversionPattern<GqaOp> {
   }
 };
 
-// hip.multi_head_attention -> TOSA SDPA, matching MIGraphX's ONNX parse:
-// unpack (packed QKV / packed KV / separate / BNSH cross), optional 1-D QKV
-// projection bias, BNSH transpose, growing past concat, QK dot, attention
-// bias + key-padding add, scale, softmax, PV dot. Ctx and DPS inits dropped.
-struct MhaConverter final : public OpConversionPattern<MultiHeadAttentionOp> {
-  using OpConversionPattern<MultiHeadAttentionOp>::OpConversionPattern;
-
-  static LogicalResult slicePacked5D(Value packed, int64_t index,
-                                     ConversionPatternRewriter &rewriter,
-                                     Location loc, Value &bshd) {
-    auto ty = cast<RankedTensorType>(packed.getType());
-    int64_t b = ty.getDimSize(0);
-    int64_t s = ty.getDimSize(1);
-    int64_t h = ty.getDimSize(2);
-    int64_t d = ty.getDimSize(4);
-    Value sl = sliceOffsetSize(packed, {0, 0, 0, index, 0}, {b, s, h, 1, d},
-                               rewriter, loc);
-    bshd = reshapeTo(sl, {b, s, h, d}, rewriter);
-    return success();
-  }
-
-  static LogicalResult addHiddenBias(Value &tensor, Value bias, int64_t start,
-                                     int64_t len,
-                                     ConversionPatternRewriter &rewriter,
-                                     Location loc, Operation *op) {
-    auto ty = cast<RankedTensorType>(tensor.getType());
-    int64_t b = ty.getDimSize(0);
-    int64_t s = ty.getDimSize(1);
-    Value bsh = tensor;
-    if (ty.getRank() == 4)
-      bsh = reshapeTo(tensor, {b, s, ty.getDimSize(2) * ty.getDimSize(3)},
-                      rewriter);
-    auto bshTy = cast<RankedTensorType>(bsh.getType());
-    if (bshTy.getDimSize(2) != len)
-      return rewriter.notifyMatchFailure(op, "QKV bias hidden size mismatch");
-    Value sl = sliceOffsetSize(bias, {start}, {len}, rewriter, loc);
-    sl = reshapeTo(sl, {1, 1, len}, rewriter);
-    if (failed(tosa::EqualizeRanks(rewriter, loc, bsh, sl)))
-      return rewriter.notifyMatchFailure(op, "QKV bias not broadcastable");
-    bsh = tosa::AddOp::create(rewriter, loc, bshTy, bsh, sl);
-    if (ty.getRank() == 4)
-      tensor = reshapeTo(bsh, ty.getShape(), rewriter);
-    else
-      tensor = bsh;
-    return success();
-  }
-
-  static LogicalResult
-  addKeyPadding(Value &scores, Value mask, RankedTensorType qkTy, int64_t batch,
-                int64_t numHeads, int64_t seqQ, int64_t seqKv, Type attnElem,
-                double filter, ConversionPatternRewriter &rewriter,
-                Location loc, Operation *op) {
-    auto maskTy = dyn_cast<RankedTensorType>(mask.getType());
-    if (!maskTy || !maskTy.hasStaticShape())
-      return rewriter.notifyMatchFailure(op, "key_padding_mask must be static");
-    int64_t bh = batch * numHeads;
-    if (maskTy.getRank() == 1 && maskTy.getNumElements() == 3 * batch + 2)
-      return rewriter.notifyMatchFailure(op,
-                                         "left-pad key mask is unsupported");
-
-    Value additive;
-    if (maskTy.getRank() == 1 && maskTy.getNumElements() == batch) {
-      Value seqlens = mask;
-      if (maskTy.getElementType() != rewriter.getI32Type())
-        seqlens = emitTosaCast(rewriter, loc, seqlens, rewriter.getI32Type());
-      seqlens = reshapeTo(seqlens, {batch, 1, 1}, rewriter);
-      seqlens = tileMultiples(seqlens, {1, numHeads, 1}, {batch, numHeads, 1},
-                              rewriter, loc);
-      seqlens = reshapeTo(seqlens, {bh, 1, 1}, rewriter);
-      Value kIdx = createArangeI32(rewriter, loc, seqKv);
-      kIdx = reshapeTo(kIdx, {1, 1, seqKv}, rewriter);
-      auto predTy = RankedTensorType::get({bh, 1, seqKv}, rewriter.getI1Type());
-      // 1-D mask is exclusive valid length: keep k < seqlens_k.
-      Value keep =
-          tosa::GreaterOp::create(rewriter, loc, predTy, seqlens, kIdx);
-      Value filt = createSplatFloat(rewriter, loc, qkTy, filter);
-      Value zero = createSplatFloat(rewriter, loc, qkTy, 0.0);
-      if (failed(tosa::EqualizeRanks(rewriter, loc, keep, scores)))
-        return rewriter.notifyMatchFailure(op, "key mask not broadcastable");
-      additive = tosa::SelectOp::create(rewriter, loc, qkTy, keep, zero, filt);
-    } else if (maskTy.getRank() == 2 || maskTy.getRank() == 3) {
-      Value m = mask;
-      if (maskTy.getElementType() != rewriter.getI32Type())
-        m = emitTosaCast(rewriter, loc, m, rewriter.getI32Type());
-      Value zeros = createSplatI32(
-          rewriter, loc, cast<RankedTensorType>(m.getType()).getShape(), 0);
-      auto eqTy = RankedTensorType::get(
-          cast<RankedTensorType>(m.getType()).getShape(), rewriter.getI1Type());
-      Value isPad = tosa::EqualOp::create(rewriter, loc, eqTy, m, zeros);
-      if (maskTy.getRank() == 2)
-        isPad = reshapeTo(isPad, {batch, 1, seqKv}, rewriter);
-      else
-        isPad = reshapeTo(isPad, {batch, 1, seqQ, seqKv}, rewriter);
-      if (maskTy.getRank() == 2)
-        isPad = tileMultiples(isPad, {1, numHeads, 1}, {batch, numHeads, seqKv},
-                              rewriter, loc);
-      else
-        isPad = tileMultiples(isPad, {1, numHeads, 1, 1},
-                              {batch, numHeads, seqQ, seqKv}, rewriter, loc);
-      if (maskTy.getRank() == 2)
-        isPad = reshapeTo(isPad, {bh, 1, seqKv}, rewriter);
-      else
-        isPad = reshapeTo(isPad, {bh, seqQ, seqKv}, rewriter);
-      Value filt = createSplatFloat(rewriter, loc, qkTy, filter);
-      Value zero = createSplatFloat(rewriter, loc, qkTy, 0.0);
-      if (failed(tosa::EqualizeRanks(rewriter, loc, isPad, filt)))
-        return rewriter.notifyMatchFailure(op, "key mask not broadcastable");
-      additive = tosa::SelectOp::create(rewriter, loc, qkTy, isPad, filt, zero);
-    } else {
-      return rewriter.notifyMatchFailure(op,
-                                         "unsupported key_padding_mask rank");
-    }
-    if (failed(tosa::EqualizeRanks(rewriter, loc, scores, additive)))
-      return rewriter.notifyMatchFailure(op, "key mask not broadcastable");
-    scores = tosa::AddOp::create(rewriter, loc, qkTy, scores, additive);
-    return success();
-  }
-
-  LogicalResult
-  matchAndRewrite(MultiHeadAttentionOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override {
-    if (op.getNumResults() < 1)
-      return rewriter.notifyMatchFailure(op, "expected tensor mode");
-    auto yType = dyn_cast<RankedTensorType>(op.getResult(0).getType());
-    if (!yType || !yType.hasStaticShape())
-      return rewriter.notifyMatchFailure(op, "expected a static ranked tensor");
-    if (adaptor.getCacheIndirection())
-      return rewriter.notifyMatchFailure(op,
-                                         "cache_indirection is unsupported");
-    if (adaptor.getPastSequenceLength())
-      return rewriter.notifyMatchFailure(
-          op, "past_sequence_length share-buffer is unsupported");
-
-    Location loc = op.getLoc();
-    int64_t numHeads = op.getNumHeads();
-    if (numHeads <= 0)
-      return rewriter.notifyMatchFailure(op, "num_heads must be positive");
-
-    Value query = adaptor.getQuery();
-    auto qInTy = dyn_cast<RankedTensorType>(query.getType());
-    if (!qInTy || !qInTy.hasStaticShape())
-      return rewriter.notifyMatchFailure(op, "query must be a static tensor");
-    if (!isa<FloatType>(qInTy.getElementType()))
-      return rewriter.notifyMatchFailure(op, "query must be float");
-
-    int64_t batch = qInTy.getDimSize(0);
-    int64_t seqQ = qInTy.getDimSize(1);
-    int64_t headDim = 0;
-    int64_t headDimV = 0;
-    int64_t seqKv = seqQ;
-    Value qBshd, kBshd, vBshd;
-
-    if (qInTy.getRank() == 5) {
-      if (qInTy.getDimSize(2) != numHeads || qInTy.getDimSize(3) != 3)
-        return rewriter.notifyMatchFailure(op,
-                                           "packed QKV must be [B,S,H,3,D]");
-      headDim = qInTy.getDimSize(4);
-      headDimV = headDim;
-      if (failed(slicePacked5D(query, 0, rewriter, loc, qBshd)) ||
-          failed(slicePacked5D(query, 1, rewriter, loc, kBshd)) ||
-          failed(slicePacked5D(query, 2, rewriter, loc, vBshd)))
-        return failure();
-    } else if (qInTy.getRank() == 3) {
-      if (qInTy.getDimSize(2) % numHeads != 0)
-        return rewriter.notifyMatchFailure(op,
-                                           "query hidden is not heads * dim");
-      headDim = qInTy.getDimSize(2) / numHeads;
-      qBshd = reshapeTo(query, {batch, seqQ, numHeads, headDim}, rewriter);
-      if (!adaptor.getKey())
-        return rewriter.notifyMatchFailure(
-            op, "key is required unless QKV is packed");
-      auto kTy = dyn_cast<RankedTensorType>(adaptor.getKey().getType());
-      if (!kTy || !kTy.hasStaticShape())
-        return rewriter.notifyMatchFailure(op, "key must be a static tensor");
-      if (kTy.getRank() == 5) {
-        if (kTy.getDimSize(2) != numHeads || kTy.getDimSize(3) != 2 ||
-            kTy.getDimSize(4) != headDim)
-          return rewriter.notifyMatchFailure(op,
-                                             "packed KV must be [B,S,H,2,D]");
-        seqKv = kTy.getDimSize(1);
-        headDimV = headDim;
-        if (failed(slicePacked5D(adaptor.getKey(), 0, rewriter, loc, kBshd)) ||
-            failed(slicePacked5D(adaptor.getKey(), 1, rewriter, loc, vBshd)))
-          return failure();
-      } else {
-        if (!adaptor.getValue())
-          return rewriter.notifyMatchFailure(op, "value is required");
-        auto vTy = dyn_cast<RankedTensorType>(adaptor.getValue().getType());
-        if (!vTy || !vTy.hasStaticShape())
-          return rewriter.notifyMatchFailure(op,
-                                             "value must be a static tensor");
-        if (kTy.getRank() == 3) {
-          seqKv = kTy.getDimSize(1);
-          if (kTy.getDimSize(2) != numHeads * headDim)
-            return rewriter.notifyMatchFailure(op, "key hidden mismatch");
-          if (vTy.getRank() != 3)
-            return rewriter.notifyMatchFailure(
-                op, "value must be rank 3 for rank-3 key");
-          if (vTy.getDimSize(2) % numHeads != 0)
-            return rewriter.notifyMatchFailure(
-                op, "value hidden is not heads * dim");
-          headDimV = vTy.getDimSize(2) / numHeads;
-          kBshd = reshapeTo(adaptor.getKey(), {batch, seqKv, numHeads, headDim},
-                            rewriter);
-          vBshd = reshapeTo(adaptor.getValue(),
-                            {batch, seqKv, numHeads, headDimV}, rewriter);
-        } else if (kTy.getRank() == 4) {
-          seqKv = kTy.getDimSize(2);
-          headDimV = vTy.getDimSize(3);
-          kBshd = transposePerm(adaptor.getKey(), {0, 2, 1, 3}, rewriter, loc);
-          vBshd =
-              transposePerm(adaptor.getValue(), {0, 2, 1, 3}, rewriter, loc);
-        } else {
-          return rewriter.notifyMatchFailure(op, "unsupported key rank");
-        }
-      }
-    } else {
-      return rewriter.notifyMatchFailure(op, "query must be rank 3 or 5");
-    }
-
-    if (adaptor.getBias()) {
-      auto bTy = dyn_cast<RankedTensorType>(adaptor.getBias().getType());
-      if (!bTy || !bTy.hasStaticShape() || bTy.getRank() != 1)
-        return rewriter.notifyMatchFailure(
-            op, "QKV bias must be a static 1-D tensor");
-      int64_t hidden = numHeads * headDim;
-      int64_t hiddenV = numHeads * headDimV;
-      if (bTy.getDimSize(0) != hidden + hidden + hiddenV)
-        return rewriter.notifyMatchFailure(op, "QKV bias length mismatch");
-      if (failed(addHiddenBias(qBshd, adaptor.getBias(), 0, hidden, rewriter,
-                               loc, op)) ||
-          failed(addHiddenBias(kBshd, adaptor.getBias(), hidden, hidden,
-                               rewriter, loc, op)) ||
-          failed(addHiddenBias(vBshd, adaptor.getBias(), 2 * hidden, hiddenV,
-                               rewriter, loc, op)))
-        return failure();
-    }
-
-    Value qBnsh = transposePerm(qBshd, {0, 2, 1, 3}, rewriter, loc);
-    Value kCur = transposePerm(kBshd, {0, 2, 1, 3}, rewriter, loc);
-    Value vCur = transposePerm(vBshd, {0, 2, 1, 3}, rewriter, loc);
-
-    std::optional<int64_t> presentSeq;
-    if (op.getNumResults() >= 3) {
-      auto pkType = dyn_cast<RankedTensorType>(op.getResult(1).getType());
-      if (pkType && pkType.hasStaticShape() && pkType.getRank() == 4)
-        presentSeq = pkType.getDimSize(2);
-    }
-    Value presentK, presentV;
-    int64_t attnSeqKv = seqKv;
-    if (failed(concatGrowingPast(kCur, vCur, adaptor.getPastKey(),
-                                 adaptor.getPastValue(), batch, numHeads,
-                                 headDim, headDimV, presentSeq, rewriter, loc,
-                                 op, presentK, presentV, attnSeqKv)))
-      return failure();
-    seqKv = attnSeqKv;
-
-    Type attnElem = qInTy.getElementType();
-    int64_t bh = batch * numHeads;
-    Value q3 = reshapeTo(qBnsh, {bh, seqQ, headDim}, rewriter);
-    Value kT = transposePerm(presentK, {0, 1, 3, 2}, rewriter, loc);
-    Value k3 = reshapeTo(kT, {bh, headDim, seqKv}, rewriter);
-    Value v3 = reshapeTo(presentV, {bh, seqKv, headDimV}, rewriter);
-    auto qkTy = RankedTensorType::get({bh, seqQ, seqKv}, attnElem);
-    Value scores =
-        tosa::MatMulOp::create(rewriter, loc, qkTy, q3, k3).getResult();
-
-    double scale = op.getScale().convertToFloat();
-    if (scale == 0.0)
-      scale = 1.0 / std::sqrt(static_cast<double>(headDim));
-    Value scaleSplat = createSplatFloat(rewriter, loc, qkTy, scale);
-    scores = emitTosaMul(rewriter, loc, scores, scaleSplat, qkTy);
-
-    if (adaptor.getAttentionBias() &&
-        failed(addAttentionBias(scores, adaptor.getAttentionBias(), qkTy, batch,
-                                numHeads, rewriter, loc, op)))
-      return failure();
-    if (adaptor.getKeyPaddingMask() &&
-        failed(addKeyPadding(scores, adaptor.getKeyPaddingMask(), qkTy, batch,
-                             numHeads, seqQ, seqKv, attnElem,
-                             op.getMaskFilterValue().convertToFloat(), rewriter,
-                             loc, op)))
-      return failure();
-
-    Value kIdx = createArangeI32(rewriter, loc, seqKv);
-    kIdx = reshapeTo(kIdx, {1, 1, seqKv}, rewriter);
-    scores = applyCausalPrefill(scores, kIdx, op.getUnidirectional() != 0, seqQ,
-                                seqKv, rewriter, loc);
-
-    Value probs = softmaxLastDim(scores, Value(), rewriter, loc);
-    auto avTy = RankedTensorType::get({bh, seqQ, headDimV}, attnElem);
-    Value av =
-        tosa::MatMulOp::create(rewriter, loc, avTy, probs, v3).getResult();
-    Value y4 = reshapeTo(av, {batch, numHeads, seqQ, headDimV}, rewriter);
-    Value y = packBnshToOutput(y4, yType, rewriter, loc);
-
-    SmallVector<Value> results = {y};
-    if (op.getNumResults() >= 3) {
-      auto pkType = cast<RankedTensorType>(op.getResult(1).getType());
-      auto pvType = cast<RankedTensorType>(op.getResult(2).getType());
-      if (cast<RankedTensorType>(presentK.getType()).getShape() !=
-              pkType.getShape() &&
-          cast<RankedTensorType>(presentK.getType()).getElementType() ==
-              pkType.getElementType())
-        presentK = reshapeTo(presentK, pkType.getShape(), rewriter);
-      if (cast<RankedTensorType>(presentV.getType()).getShape() !=
-              pvType.getShape() &&
-          cast<RankedTensorType>(presentV.getType()).getElementType() ==
-              pvType.getElementType())
-        presentV = reshapeTo(presentV, pvType.getShape(), rewriter);
-      results.push_back(presentK);
-      results.push_back(presentV);
-    }
-    if (op.getNumResults() == 4) {
-      auto qkOutTy = dyn_cast<RankedTensorType>(op.getResult(3).getType());
-      if (!qkOutTy || !qkOutTy.hasStaticShape())
-        return rewriter.notifyMatchFailure(op, "qk must be a static tensor");
-      Value qk = probs;
-      if (cast<RankedTensorType>(qk.getType()) != qkOutTy)
-        qk = reshapeTo(qk, qkOutTy.getShape(), rewriter);
-      results.push_back(qk);
-    } else if (op.getNumResults() == 2) {
-      return rewriter.notifyMatchFailure(op, "expected 1, 3, or 4 results");
-    }
-    rewriter.replaceOp(op, results);
-    return success();
-  }
-};
-
 // TOSA has no scan op. For a constant axis and static extent, spell cumsum as
 // one prefix reduction per output position followed by a concat.
 bool isTosaExpressibleCumSum(CumSumOp op) {
@@ -8176,8 +7911,8 @@ std::optional<QMoEPlan> planQMoE(hip::QMoEOp op) {
     return std::nullopt;
 
   // Only the runtime's interleaved-SwiGLU mode (no fc3) is modelled here.
-  // activation_type is ignored in that mode, so it is not gated.
-  if (op.getSwigluFusion() != 1 || op.getUseSparseMixer() != 0)
+  if (op.getActivationType() != "swiglu" || op.getSwigluFusion() != 1 ||
+      op.getUseSparseMixer() != 0)
     return std::nullopt;
   if (op.getFc3ExpertsWeights() || op.getFc3Scales() ||
       op.getFc3ExpertsBias() || op.getFc3ZeroPoints())
@@ -8636,13 +8371,21 @@ static Type getSignlessType(Type type) {
       type.getContext(), tensor.getElementType().getIntOrFloatBitWidth()));
 }
 
-// Ops whose meaning does not depend on integer signedness: they move bits, or
-// name their unsignedness in a rocmlir custom op.
+// Ops whose meaning does not depend on integer signedness: they move bits,
+// compare them for equality, or name their unsignedness in a rocmlir custom op.
 static bool isSignednessNeutral(Operation *op) {
   if (auto custom = dyn_cast<tosa::CustomOp>(op))
     return custom.getDomainName() == kRockCustomOpDomain;
   if (auto constant = dyn_cast<tosa::ConstOp>(op))
     return isa<DenseElementsAttr>(constant.getValues());
+  // Two equal bit patterns are equal as signed and as unsigned values. The
+  // Where converter tests a ui8 condition against zero this way. A condition
+  // computed inside the kernel (unlike a kernel argument, the fusion does not
+  // view it as i8) would otherwise keep the whole kernel unsigned only because
+  // of this compare, and rocMLIR rejects an unsigned_cast to a ui8 result.
+  if (auto equal = dyn_cast<tosa::EqualOp>(op))
+    return getElementTypeOrSelf(equal.getInput1().getType()) ==
+           getElementTypeOrSelf(equal.getInput2().getType());
   return isa<tosa::ReshapeOp, tosa::TransposeOp, tosa::SliceOp, tosa::ConcatOp,
              tosa::TileOp, tosa::IdentityOp, tensor::EmptyOp, func::ReturnOp>(
       op);
@@ -8908,10 +8651,11 @@ class HipToTosaPass : public impl::ConvertHipToTosaPassBase<HipToTosaPass> {
         GatherBlockQuantizedConverter, TopKConverter, QMoEConverter,
         GridSampleConverter, SizeConverter, TensorConstConverter,
         FromElementsConverter, SplatConverter, OneHotConverter, RangeConverter,
-        RopeConverter, GqaConverter, MhaConverter, CumSumConverter, IfConverter,
+        RopeConverter, GqaConverter, CumSumConverter, IfConverter,
         LoopConverter, RmsNormConverter, LayerNormConverter,
         InstanceNormConverter, SkipRmsNormConverter, GlobalPoolConverter,
         PoolConverter>(ctx);
+    populateAttentionToTosaPatterns(patterns);
 
     if (failed(applyPartialConversion(funcOp, conversion, std::move(patterns))))
       return signalPassFailure();
@@ -9107,7 +8851,7 @@ bool isTosaExpressiblePointwiseOp(Operation *op) {
       .Case<CeilOp, FloorOp, ExpOp, LogOp, SinOp, CosOp, TanhOp, ErfOp,
             SigmoidOp, ReciprocalOp, SqrtOp, SoftplusOp, RoundOp, AtanOp>(
           [&](auto unary) { return isFloat && sameType(unary.getX()); })
-      .Case<SiluOp, LeakyReluOp>(
+      .Case<SiluOp, SwishOp, LeakyReluOp>(
           [&](auto unary) { return isFloat && sameType(unary.getInput()); })
       .Case([&](GeluOp gelu) {
         StringRef approximate = gelu.getApproximate();
@@ -9129,6 +8873,10 @@ bool isTosaExpressiblePointwiseOp(Operation *op) {
                broadcasts(where.getX()) && broadcasts(where.getY());
       })
       .Case([&](CastOp cast) {
+        // CastConverter casts by value; a bool target needs `x != 0`, which
+        // only the runtime cast kernel provides.
+        if (cast.getTo() == 9)
+          return false;
         RankedTensorType inputType = staticRankedInput(cast.getInput());
         return inputType && inputType.getShape() == resultType.getShape();
       })
@@ -9157,6 +8905,8 @@ bool isTosaLowerableInKernel(Operation *op) {
       element.isUnsignedInteger(8) || element.isUnsignedInteger(16);
   // CastConverter: unsigned_cast carries an unsigned side.
   if (auto cast = dyn_cast<CastOp>(op)) {
+    if (cast.getTo() == 9)
+      return false;
     auto inputType = dyn_cast<RankedTensorType>(cast.getInput().getType());
     return inputType && inputType.hasStaticShape() &&
            inputType.getShape() == resultType.getShape() &&

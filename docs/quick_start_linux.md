@@ -107,21 +107,13 @@ cp -r include/onnxruntime/* "$ORT_HOME/include/"
 cp build/Linux/Release/libonnxruntime*.so* "$ORT_HOME/lib/"
 ```
 
-**Clone and patch OGA:**
+**Clone OGA:**
 
 ```bash
 cd ..
-# Clone with full history: `git apply --3way` below needs the blob each PR was
-# prepared from, which lives at that PR's merge base.
-git clone --branch v0.19.0 https://github.com/microsoft/onnxruntime-genai.git
+git clone --branch v0.20.0 https://github.com/microsoft/onnxruntime-genai.git
 cd onnxruntime-genai
 git submodule update --init --recursive
-
-for pr in 2875; do
-  curl -fsSL "https://github.com/microsoft/onnxruntime-genai/pull/${pr}.diff" \
-    -o "/tmp/oga-${pr}.diff"
-  git apply --whitespace=nowarn --3way --exclude='test/*' "/tmp/oga-${pr}.diff"
-done
 ```
 
 **Build:**
@@ -131,7 +123,7 @@ python3 build.py --config Release --ort_home "$ORT_HOME" --no_telemetry \
   --build_wheel --skip_tests --skip_examples --parallel
 ```
 
-The wheel lands under `build/Linux/Release/wheel/onnxruntime_genai-0.19.0-cp310-cp310-linux_x86_64.whl`.
+The wheel lands under `build/Linux/Release/wheel/onnxruntime_genai-0.20.0-cp310-cp310-linux_x86_64.whl`.
 
 **Install `model_benchmark`:**
 
@@ -236,14 +228,42 @@ lives in the ONNX Runtime prefix and the ROCm libs in TheRock, so run with
 Skip to the [Open a container shell](#open-a-container-shell-and-set-root)
 section once `install/bin/` is populated.
 
+## LLVM packages used by Linux CI
+
+The ordinary Linux and RMT builds use the same X86+AMDGPU Release distribution
+for Ubuntu 24.04 x64. It includes the MLIR translation tools, `llc`, and `opt`. The package name includes the target set,
+pinned LLVM commit from `cmake/deps.txt`, and Git blob ID of
+`.github/llvm/build.sh`. Change that recipe when changing the package contents
+or toolchain configuration.
+
+On a miss, the build's **await** job names the package it needs. The default-branch
+**Linux LLVM publisher** reads that request and serializes publication by package
+name across PRs. It checks again for an existing artifact inside the concurrency
+group. Consumers download the same immutable Actions artifact by ID, including
+after a later hip-ep failure. Expired artifacts are rebuilt on demand. Cold
+consumers occupy a runner while waiting for publication.
+
+The publisher checks out the default branch and fetches source directly from
+ROCm/llvm-project. It accepts the reviewed pin, published upstream branch tips,
+and commits reachable from upstream amd-staging or rmt-core branches. PRs that
+change the recipe cache a private preview by package identity and full Git ref.
+Later builds of the same PR can restore it. Shared consumers accept only the
+default-branch publisher’s artifact. Linux and Windows compiler-object caches
+restore the current ref’s snapshot first, then the default branch’s baseline.
+Each build saves under its own ref. This also
+allows a PR introducing the publisher to test packaging before its workflow is
+available on the default branch.
+
 ## Use the prebuilt package (testers, no compile)
 
 A ready-to-run package is published for each green build. It contains every
 `.so` / binary the host needs (`libhipgpu`,
 `hip-onnx-runner`, `onnxruntime_perf_test`, `model_benchmark`,
 `libonnxruntime`, `libonnxruntime-genai`) plus a `clang`/`lld` toolchain in
-`bin/` (next to the other tools). TheRock is **not** included — install ROCm on
-the host. Download it with `gh` (no compile needed).
+`bin/` (next to the other tools). It also carries hipBLASLt (`libhipblaslt`,
+`librocroller`, `liborigami`, `libroctx64`) with the Tensile data for gfx1100-gfx1103, gfx1150-gfx1153, gfx1200 and
+gfx1201. The HIP runtime (`libamdhip64.so.7`) and comgr are **not** included —
+install ROCm on the host. Download it with `gh` (no compile needed).
 
 > **Limitation:** `model_benchmark` only supports text-prompt models. It has
 > no mechanism for audio or image input. For Whisper or VLM models, see
@@ -415,7 +435,7 @@ decode token generation). Prebuilt package includes it.
 
 The EP is selected by the model's `genai_config.json` `provider_options` and
 auto-discovered next to the OGA runtime lib -- do NOT pass `--ep_library`
-(upstream `model_benchmark` rejects it). With the upstream OGA (v0.19.0)
+(upstream `model_benchmark` rejects it). With the upstream OGA (v0.20.0)
 the EP is the AMD GPU umbrella (`provider_options [{ "AMDGPU": {"profile": "hip"} }]`);
 the prebuilt package bundles the umbrella libs.
 
