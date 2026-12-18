@@ -1,0 +1,4 @@
+{
+  global: hipep_backend_q40_*;
+  local: *;
+};

@@ -165,6 +165,57 @@ HIPEP_BACKEND_API void hipep_backend_close(hipep_backend_ctx *ctx);
 /* What went wrong last on this thread ("" when nothing did). */
 HIPEP_BACKEND_API const char *hipep_backend_last_error(hipep_backend_ctx *ctx);
 
+#define HIPEP_Q40_ABI_VERSION 1
+#if defined(_WIN32) && defined(HIPEP_Q40_BUILD)
+#define HIPEP_Q40_API __declspec(dllexport)
+#elif defined(_WIN32)
+#define HIPEP_Q40_API __declspec(dllimport)
+#else
+#define HIPEP_Q40_API __attribute__((visibility("default")))
+#endif
+
+// Additive interface: the original backend ABI and tensor descriptions do not
+// change. The registry belongs to a model/device allocation lifetime, shared
+// by every graph. Caller raw readers must finish before registration and every
+// future reader must use this binding. Unsupported reader sets stay Q4_0.
+typedef struct hipep_backend_q40 hipep_backend_q40;
+HIPEP_Q40_API int hipep_backend_q40_abi_version(void);
+typedef struct hipep_backend_q40_registration {
+  void *data;
+  size_t capacity;
+  int64_t n, k, max_m;
+  uint64_t generation;
+  int writable_device;
+  int complete_reader_set;
+} hipep_backend_q40_registration;
+HIPEP_Q40_API hipep_backend_q40 *hipep_backend_q40_open(int device);
+// Re-registering the same lifetime may grow max_m during graph preparation.
+// Cast workspaces are shared by the registry, not duplicated for every weight.
+HIPEP_Q40_API int
+hipep_backend_q40_register(hipep_backend_q40 *,
+                           const hipep_backend_q40_registration *);
+// 0: executed; -2: unsupported and no prepared input, native raw path is safe;
+// other negative: hard error, do not run native Q4_0 against prepared bytes.
+// This entry validates the complete submitted split before any conversion.
+// Supports dense Q4_0 MUL_MAT, FP16/F32 activations and output, including many
+// MUL_MAT users of one registered weight. Other reader sets are not registered.
+HIPEP_Q40_API int hipep_backend_q40_run(hipep_backend_q40 *,
+                                        const hipep_backend_split_desc *,
+                                        void *const *, void *stream);
+typedef struct hipep_backend_q40_stats {
+  uint64_t initializations, snapshot_allocations, snapshot_frees;
+  size_t temporary_live_bytes, reserved_a_bytes, reserved_y_bytes;
+} hipep_backend_q40_stats;
+HIPEP_Q40_API int hipep_backend_q40_get_stats(hipep_backend_q40 *, const void *,
+                                              hipep_backend_q40_stats *);
+HIPEP_Q40_API int hipep_backend_q40_prepared(hipep_backend_q40 *, const void *);
+// Waits for readers and removes the lifetime before caller frees/reloads its
+// allocation. Does not free or restore prepared weight data. After release the
+// caller must free it or upload fresh Q4_0 before exposing it to raw readers.
+HIPEP_Q40_API int hipep_backend_q40_release(hipep_backend_q40 *, const void *,
+                                            uint64_t);
+HIPEP_Q40_API void hipep_backend_q40_close(hipep_backend_q40 *);
+
 #ifdef __cplusplus
 }
 #endif
