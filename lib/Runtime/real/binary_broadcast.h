@@ -4,7 +4,7 @@
  */
 #pragma once
 
-#include "../hipdnn_ep_errors.h"
+#include "../hipdnn_ep_runtime.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -22,7 +22,8 @@ inline bool isEmpty4D(const int64_t (&shape)[4]) {
 // An empty result needs no buffers, but its shape still has to be the
 // broadcast of the operands. Dynamic extents can disagree at run time even
 // if another axis is zero. In particular, broadcasting 0 with 1 gives 0.
-inline int checkEmptyBinaryBroadcast(const int64_t (&lhs)[4],
+inline int checkEmptyBinaryBroadcast(RuntimeState *state,
+                                     const int64_t (&lhs)[4],
                                      const int64_t (&rhs)[4],
                                      const int64_t (&out)[4]) {
   for (int i = 0; i < 4; ++i) {
@@ -33,6 +34,9 @@ inline int checkEmptyBinaryBroadcast(const int64_t (&lhs)[4],
               "error: invalid empty binary broadcast at axis %d: "
               "%lld and %lld -> %lld\n",
               i, (long long)a, (long long)b, (long long)out[i]);
+      // Older LLVM IR graphs ignore wrap_* return values and read the
+      // runtime error flag after the graph instead.
+      hipdnn_ep_state_set_error_flag(state, HIPDNN_EP_ERR_INVALID_DIMENSION);
       return HIPDNN_EP_ERR_INVALID_DIMENSION;
     }
   }

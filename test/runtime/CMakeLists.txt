@@ -40,8 +40,10 @@ set_target_properties(test-output-allocator PROPERTIES FOLDER "runtime-tests")
 add_executable(test-binary-broadcast test_binary_broadcast.cpp)
 target_compile_features(test-binary-broadcast PRIVATE cxx_std_17)
 target_include_directories(test-binary-broadcast PRIVATE
-    ${CMAKE_SOURCE_DIR}/lib/Runtime/real
+    ${CMAKE_SOURCE_DIR}/lib/Runtime
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/mock
 )
+target_compile_definitions(test-binary-broadcast PRIVATE HIPDNN_EP_RT_NO_EXPORT)
 add_test(NAME BinaryBroadcastUnitTest COMMAND test-binary-broadcast)
 set_target_properties(test-binary-broadcast PROPERTIES FOLDER "runtime-tests")
 

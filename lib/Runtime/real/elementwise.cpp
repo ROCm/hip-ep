@@ -99,7 +99,7 @@ int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
   if (state &&
       (hipdnn_ep::isEmpty4D(lhs_shape) || hipdnn_ep::isEmpty4D(rhs_shape) ||
        hipdnn_ep::isEmpty4D(out_shape)))
-    return hipdnn_ep::checkEmptyBinaryBroadcast(lhs_shape, rhs_shape,
+    return hipdnn_ep::checkEmptyBinaryBroadcast(state, lhs_shape, rhs_shape,
                                                 out_shape);
   if (!state || !lhs || !rhs || !output) {
     fprintf(stderr,
@@ -296,7 +296,7 @@ int wrap_elementwise_sub(RuntimeState *state, void *lhs, void *rhs,
   if (state &&
       (hipdnn_ep::isEmpty4D(lhs_shape) || hipdnn_ep::isEmpty4D(rhs_shape) ||
        hipdnn_ep::isEmpty4D(out_shape)))
-    return hipdnn_ep::checkEmptyBinaryBroadcast(lhs_shape, rhs_shape,
+    return hipdnn_ep::checkEmptyBinaryBroadcast(state, lhs_shape, rhs_shape,
                                                 out_shape);
   if (!state || !lhs || !rhs || !output) {
     fprintf(stderr, "error: wrap_elementwise_sub: null argument\n");
