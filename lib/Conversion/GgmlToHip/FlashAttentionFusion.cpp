@@ -63,8 +63,7 @@ struct FuseFlashAttentionLayout final
 
   LogicalResult matchAndRewrite(ggml::FlashAttentionExtOp op,
                                 PatternRewriter &rewriter) const override {
-    if (!op.getMask() || op.getSinks() ||
-        op.getScale().convertToDouble() <= 0.0 ||
+    if (!op.getMask() || op.getScale().convertToDouble() <= 0.0 ||
         op.getMaxBias().convertToDouble() != 0.0 ||
         op.getLogitSoftcap().convertToDouble() != 0.0 ||
         op.getPrecision() != ggml::ComputePrecision::F32) {
@@ -159,6 +158,16 @@ struct FuseFlashAttentionLayout final
                << dimension;
       }
     }
+    // Sinks: one f32 logit per query head, read as stored.
+    Value sinks = op.getSinks();
+    if (sinks) {
+      auto sinksType = dyn_cast<RankedTensorType>(sinks.getType());
+      if (!sinksType || !sinksType.getElementType().isF32() ||
+          !sinksType.hasStaticShape() ||
+          sinksType.getNumElements() != queryHeads)
+        return rewriter.notifyMatchFailure(
+            op, "requires f32 attention sinks, one per query head");
+    }
 
     FailureOr<Value> context = getHipContext(op, rewriter);
     if (failed(context))
@@ -174,7 +183,7 @@ struct FuseFlashAttentionLayout final
     // written_rows the kernel reads the extent off the mask.
     auto fused = TokenMajorGqaOp::create(
         rewriter, op.getLoc(), TypeRange{resultType}, *context, query, key,
-        value, mask, /*written_rows=*/Value(), init, op.getScaleAttr());
+        value, mask, sinks, /*written_rows=*/Value(), init, op.getScaleAttr());
     copyGgmlResultProvenanceAttrs(op, fused);
 
     rewriter.replaceOp(op, fused.getResultTensors());

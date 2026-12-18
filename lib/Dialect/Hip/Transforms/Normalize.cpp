@@ -2,9 +2,9 @@
  * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
  * Licensed under the MIT License.
  */
-//===- Normalize.cpp - front-end-neutral hip rewrites ---------------------===//
+//===- Normalize.cpp - frontend-neutral hip rewrites ---------------------===//
 //
-// hip-normalize runs right after the front-end conversion and rewrites hip ops
+// hip-normalize runs right after the frontend conversion and rewrites hip ops
 // into the forms the runtime kernels take. Each rewrite pattern lives in its
 // own file under normalize_pattern/ and exposes a populate function; this file
 // holds only the pass that applies them:

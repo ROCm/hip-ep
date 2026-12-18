@@ -4,7 +4,7 @@
 // RUN: hip-mlir-opt %s --onnx-to-hip-pipeline --dump-pass-pipeline -o /dev/null 2>&1 | FileCheck %s
 // RUN: hip-mlir-opt %s --hip-rocmlir-fusion --dump-pass-pipeline -o /dev/null 2>&1 | FileCheck %s --check-prefix=ROCMLIR
 
-// hip-normalize runs once, right after the front-end conversion and before
+// hip-normalize runs once, right after the frontend conversion and before
 // every pass that matches hip ops (batch-norm and LayerNorm folding in the
 // head, the fusions in the tail). The rocMLIR fusion runs after the head and
 // does not repeat it.

@@ -10,20 +10,26 @@
 #include "Engine.h"
 
 #include "Graph.h"
+#include "Ops.h"
 
 #include "LlvmIrJit.h"
 #include "custom_op_mlir.hpp"
+#include "hip/Dialect/Hip/Transforms/Pipelines.h"
 #include "hip/Frontend/Ggml/Error.h"
 #include "hip/Frontend/Ggml/SplitCompiler.h"
 #include "hip/Support/DiskFileSystem.h"
 #include "hip/artifact_abi.h"
 
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/JSON.h"
+#include "llvm/Support/xxhash.h"
 
 #include <iterator>
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -31,6 +37,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <unordered_map>
 
 #ifdef _WIN32
@@ -91,17 +98,62 @@ const std::string &libraryPath() {
   return path;
 }
 
-/// Which compiler a refusal is of: a library built since is asked again.
-const std::string &compilerIdentity() {
-  static const std::string identity = [] {
-    std::error_code ec;
-    const fs::path path(libraryPath());
-    const auto size = fs::file_size(path, ec);
-    const auto time = fs::last_write_time(path, ec).time_since_epoch().count();
-    return path.string() + ":" + std::to_string(size) + ":" +
-           std::to_string(time);
-  }();
-  return identity;
+/// Makes `device` the calling thread's current HIP device while it lives,
+/// then restores the previous one. The compiler asks the current device what
+/// it can compile for, so asking and compiling must happen on the Engine's
+/// device, whichever one the caller's thread has current. Throws when HIP
+/// cannot read or change the current device: asking another device would
+/// answer for the wrong GPU.
+class CurrentDevice {
+public:
+  explicit CurrentDevice(int device) {
+    if (hipGetDevice(&previous_) != hipSuccess)
+      throw std::runtime_error("cannot read the current HIP device");
+    if (previous_ == device)
+      return;
+    if (hipSetDevice(device) != hipSuccess)
+      throw std::runtime_error("cannot make HIP device " +
+                               std::to_string(device) + " current");
+    restore_ = true;
+  }
+  ~CurrentDevice() {
+    if (restore_)
+      (void)hipSetDevice(previous_);
+  }
+  CurrentDevice(const CurrentDevice &) = delete;
+  CurrentDevice &operator=(const CurrentDevice &) = delete;
+
+private:
+  int previous_ = 0;
+  bool restore_ = false;
+};
+
+/// What `device` compiles for: its processor and compute units, and the
+/// encodings the compiler backends lower there (`packed`, joined). Compiled
+/// images are for one processor and compute-unit count, so boards that lower
+/// the same encodings must not share them. On one processor, HIP's
+/// multiprocessor count follows the physical CU count.
+std::string deviceIdentity(int device, const std::string &packed) {
+  hipDeviceProp_t properties{};
+  if (hipGetDeviceProperties(&properties, device) != hipSuccess)
+    throw std::runtime_error("cannot read the properties of HIP device " +
+                             std::to_string(device));
+  return std::string(properties.gcnArchName) + "/" +
+         std::to_string(properties.multiProcessorCount) + ":" + packed;
+}
+
+/// Which compiler a cached result or refusal is of: a library built since is
+/// asked again. The compiler backends' identity and the device's
+/// (deviceIdentity) are part of it, so a cached result never outlives either
+/// or moves to another board.
+std::string compilerIdentity(const std::string &device) {
+  std::error_code ec;
+  const fs::path path(libraryPath());
+  const auto size = fs::file_size(path, ec);
+  const auto time = fs::last_write_time(path, ec).time_since_epoch().count();
+  return path.string() + ":" + std::to_string(size) + ":" +
+         std::to_string(time) + ":" + mlir::hip::getCompilerBackendIdentity() +
+         ":" + device;
 }
 
 /// The document at `path`; null when there is none or it is no JSON.
@@ -119,13 +171,21 @@ llvm::json::Value readJson(const fs::path &path) {
   return std::move(*document);
 }
 
+/// A suffix no other file or directory in flight has, in this process or
+/// another: two Engines of one process may compile or write the same entry
+/// at once (identical boards share a cache directory).
+std::string uniqueSuffix() {
+  static std::atomic<uint64_t> next{0};
+  return std::to_string(getpid()) + "." + std::to_string(next++);
+}
+
 /// The document on one line, its objects' keys sorted.
 std::string printJson(const llvm::json::Value &document) {
   return llvm::formatv("{0}", document).str();
 }
 
 void writeJson(const fs::path &path, const llvm::json::Value &document) {
-  const fs::path temporary = path.string() + ".tmp." + std::to_string(getpid());
+  const fs::path temporary = path.string() + ".tmp." + uniqueSuffix();
   {
     std::ofstream out(temporary);
     out << printJson(document) << "\n";
@@ -263,6 +323,93 @@ struct Engine::DynamicCode {
   }
 };
 
+namespace {
+
+/// How many of a structure's static sizes are loaded with its dynamic-shape
+/// code: HIPEP_BACKEND_PRELOAD_SIZES, a count (default 8); 0 turns the
+/// preload and its record off, anything else is 0 with a warning.
+size_t preloadSizes() {
+  static const size_t sizes = [] {
+    const std::string value = environment("HIPEP_BACKEND_PRELOAD_SIZES", "8");
+    errno = 0;
+    char *end = nullptr;
+    const unsigned long long parsed = std::strtoull(value.c_str(), &end, 10);
+    if (value.empty() || errno != 0 || *end != 0 || value[0] == '-' ||
+        parsed > 1024) {
+      std::fprintf(stderr,
+                   "hipep_backend: HIPEP_BACKEND_PRELOAD_SIZES='%s' is not a "
+                   "count up to 1024; no preload\n",
+                   value.c_str());
+      return size_t{0};
+    }
+    return static_cast<size_t>(parsed);
+  }();
+  return sizes;
+}
+
+long processId() {
+#ifdef _WIN32
+  return static_cast<long>(_getpid());
+#else
+  return static_cast<long>(::getpid());
+#endif
+}
+
+/// Whether `line` is a split signature (hex digits), so a damaged list never
+/// names a path.
+bool isSignature(const std::string &line) {
+  return !line.empty() && line.size() <= 64 &&
+         line.find_first_not_of("0123456789abcdef") == std::string::npos;
+}
+
+/// The static sizes recorded for dynamic signature `name`, oldest first,
+/// each once (its latest place).
+std::vector<std::string> staticSizes(const fs::path &cache,
+                                     const std::string &name) {
+  std::vector<std::string> sizes;
+  if (std::ifstream list(cache / ("d" + name + ".static")); list)
+    for (std::string line; std::getline(list, line);)
+      if (isSignature(line)) {
+        sizes.erase(std::remove(sizes.begin(), sizes.end(), line), sizes.end());
+        sizes.push_back(line);
+      }
+  return sizes;
+}
+
+/// Records `signature` as the latest static size of `name`, keeping the
+/// latest 64 (written aside, then renamed over the list).
+void recordStaticSize(const fs::path &cache, const std::string &name,
+                      const std::string &signature) {
+  constexpr size_t kKept = 64;
+  if (!isSignature(signature))
+    return;
+  std::vector<std::string> sizes = staticSizes(cache, name);
+  sizes.erase(std::remove(sizes.begin(), sizes.end(), signature), sizes.end());
+  sizes.push_back(signature);
+  if (sizes.size() > kKept)
+    sizes.erase(sizes.begin(), sizes.end() - kKept);
+  const fs::path list = cache / ("d" + name + ".static");
+  const fs::path aside =
+      fs::path(list.string() + "." + std::to_string(processId()) + ".tmp");
+  {
+    std::ofstream out(aside, std::ios::trunc);
+    for (const std::string &size : sizes)
+      out << size << "\n";
+    out.close();
+    if (out.fail()) {
+      std::error_code ignored;
+      fs::remove(aside, ignored);
+      return;
+    }
+  }
+  std::error_code ignored;
+  fs::rename(aside, list, ignored);
+  if (ignored)
+    fs::remove(aside, ignored);
+}
+
+} // namespace
+
 Engine::Engine(int device, const char *cacheDir) : device_(device) {
   const char *home = std::getenv("HOME");
   cacheDir_ =
@@ -274,6 +421,23 @@ Engine::Engine(int device, const char *cacheDir) : device_(device) {
   if (hipGetDeviceCount(&devices) != hipSuccess || device < 0 ||
       device >= devices)
     throw std::runtime_error("no HIP device " + std::to_string(device));
+  std::vector<std::string> encodings;
+  {
+    CurrentDevice current(device_);
+    encodings = mlir::hip::getPackedMatmulEncodings();
+  }
+  packedEncodings_.insert(encodings.begin(), encodings.end());
+  // Engines on different boards share a cache root but never a directory:
+  // each board's compiled code goes under a hash of what it compiles for.
+  // Rebuilding the library keeps the directory; the compiler identity in
+  // each result's stamp invalidates what an older library compiled.
+  const std::string boardIdentity =
+      deviceIdentity(device_, llvm::join(encodings, ","));
+  compilerIdentity_ = compilerIdentity(boardIdentity);
+  const std::string boardDirectory =
+      "device-" + llvm::utohexstr(llvm::xxh3_64bits(boardIdentity),
+                                  /*LowerCase=*/true, /*Width=*/16);
+  cacheDir_ = (fs::path(cacheDir_) / boardDirectory).string();
   std::error_code ec;
   fs::create_directories(cacheDir_, ec);
 }
@@ -335,7 +499,7 @@ Engine::signatureEntryOf(const std::string &signature) {
              failed) {
     std::string compiler;
     std::getline(failed, compiler);
-    if (compiler == compilerIdentity()) {
+    if (compiler == compilerIdentity_) {
       entry->state = SignatureEntry::State::Failed;
       entry->error = "refused in an earlier run";
     }
@@ -396,13 +560,30 @@ Engine::dynamicCodeOf(const std::string &name) {
     }
     variants.push_back({code, symbolsKey, it->second.filename().string()});
   }
+  // The static-shape codes splits of it were compiled to, at sizes no code
+  // of its fitted (an encoder's other image sizes): the latest few loaded
+  // now, with it - when a reserved graph is prepared, not when a split of
+  // that size first runs.
+  if (const size_t most = preloadSizes(); most > 0) {
+    const std::vector<std::string> sizes = staticSizes(cache, name);
+    size_t loaded = 0;
+    for (auto it = sizes.rbegin(); it != sizes.rend() && loaded < most; ++it) {
+      std::error_code missing;
+      if (!fs::exists(cache / *it / "model.bc", missing) || missing)
+        continue;
+      std::shared_ptr<SignatureEntry> entry = signatureEntryOf(*it);
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (entry->code)
+        ++loaded;
+    }
+  }
   const llvm::json::Value refused =
       readJson(cache / ("d" + name + ".refused.json"));
   std::string failure;
   if (std::ifstream failed(cache / ("d" + name + ".failed")); failed) {
     std::string compiler;
     std::getline(failed, compiler);
-    if (compiler == compilerIdentity())
+    if (compiler == compilerIdentity_)
       std::getline(failed, failure);
   }
   std::lock_guard<std::mutex> lock(mutex_);
@@ -410,7 +591,7 @@ Engine::dynamicCodeOf(const std::string &name) {
   dynamic->variants = std::move(variants);
   dynamic->generation = generations.empty() ? 0L : generations.rbegin()->first;
   if (const llvm::json::Object *o = refused.getAsObject();
-      o != nullptr && o->getString("compiler") == compilerIdentity())
+      o != nullptr && o->getString("compiler") == compilerIdentity_)
     if (const llvm::json::Array *list = o->getArray("refused"))
       for (const llvm::json::Value &r : *list)
         if (std::optional<llvm::StringRef> symbols = r.getAsString())
@@ -758,7 +939,7 @@ void Engine::finish(const Job &job, std::shared_ptr<Compiled> code,
     }
     if (refused)
       writeJson(cache / (job.key + ".refused.json"),
-                llvm::json::Object{{"compiler", compilerIdentity()},
+                llvm::json::Object{{"compiler", compilerIdentity_},
                                    {"refused", std::move(refusedSymbols)}});
     if (logging())
       std::fprintf(stderr, "hipep_backend: dynamic-shape code %s %s: %s\n",
@@ -774,9 +955,13 @@ void Engine::finish(const Job &job, std::shared_ptr<Compiled> code,
         code ? SignatureEntry::State::Ready : SignatureEntry::State::Failed;
     entry->error = error;
   }
+  // A size of a structure its dynamic-shape code did not fit: loaded with
+  // that code from now on (dynamicCodeOf).
+  if (code && !job.dynamicSignature.empty() && preloadSizes() > 0)
+    recordStaticSize(cache, job.dynamicSignature, job.key);
   if (!code) {
     if (refused)
-      std::ofstream(cache / (job.key + ".failed")) << compilerIdentity() << "\n"
+      std::ofstream(cache / (job.key + ".failed")) << compilerIdentity_ << "\n"
                                                    << error << "\n";
     // Its dynamic-shape code failed it first: the structure has no code.
     if (!job.dynamicSignature.empty()) {
@@ -788,7 +973,7 @@ void Engine::finish(const Job &job, std::shared_ptr<Compiled> code,
       }
       if (refused)
         std::ofstream(cache / ("d" + job.dynamicSignature + ".failed"))
-            << compilerIdentity() << "\n"
+            << compilerIdentity_ << "\n"
             << error << "\n";
     }
     if (logging())
@@ -821,8 +1006,7 @@ std::shared_ptr<Compiled> Engine::build(const Job &job,
   refused = false;
   const fs::path cache(cacheDir_);
   const fs::path directory = cache / job.directory;
-  const fs::path work =
-      cache / (job.directory + ".work." + std::to_string(getpid()));
+  const fs::path work = cache / (job.directory + ".work." + uniqueSuffix());
   std::error_code ec;
   fs::remove_all(work, ec);
   fs::create_directories(work, ec);
@@ -835,9 +1019,12 @@ std::shared_ptr<Compiled> Engine::build(const Job &job,
   // another is compiled again.
   bool ok = true;
   try {
-    capture::compileSplit(captured, work.string());
+    {
+      CurrentDevice current(device_);
+      capture::compileSplit(captured, work.string());
+    }
     std::ofstream stamp(work / "compiler.txt");
-    stamp << compilerIdentity() << "\n";
+    stamp << compilerIdentity_ << "\n";
     stamp.close();
     if (!stamp)
       throw std::runtime_error("cannot write " +
@@ -886,7 +1073,7 @@ std::shared_ptr<Compiled> Engine::load(const std::string &directory,
     std::ifstream stamp(dir / "compiler.txt");
     std::string compiler;
     std::getline(stamp, compiler);
-    if (compiler != compilerIdentity()) {
+    if (compiler != compilerIdentity_) {
       error = "compiled by another build";
       return nullptr;
     }
@@ -1200,6 +1387,11 @@ bool Engine::run(const hipep_backend_code &handle, void *const *data,
     return false;
   }
   return true;
+}
+
+bool Engine::supports(const hipep_backend_split_desc &desc) const {
+  // The encodings were asked on device_ once; nothing here asks the device.
+  return hipep_backend::supports(desc, packedEncodings_);
 }
 
 } // namespace hipep_backend

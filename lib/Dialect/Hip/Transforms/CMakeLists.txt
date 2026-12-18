@@ -25,6 +25,7 @@ add_library(HipDialectTransforms STATIC
   # Native C++ rewrites driven by hip-fusion-transform alongside the PDLL
   # ones. Each is a .hpp/.cpp pair so that HipFusionTransform.cpp, which
   # instantiates the driver, only ever sees their populate declarations.
+  fusion_pattern/linear_attention_cast_fold.cpp
   fusion_pattern/linear_attention_group_fold.cpp
   fusion_pattern/matmul_nbits_group.cpp
   fusion_pattern/pad_pad_fusion.cpp
@@ -56,6 +57,7 @@ add_library(HipDialectTransforms STATIC
   FoldSliceIntoConv.cpp
   FoldPointwiseConvPair.cpp
   FoldSpaceToDepthIntoConv.cpp
+  FoldNormEpilogue.cpp
   FoldConstantExtracts.cpp
   FoldExtractSlices.cpp
   ForwardConcatSlots.cpp
@@ -75,6 +77,8 @@ add_library(HipDialectTransforms STATIC
   HoistPointwiseOverUpsample.cpp
   MergeSiblingMatmuls.cpp
   HoistPointwiseOverViews.cpp
+  WinogradConv.cpp
+  WinogradGuardInputs.cpp
   MaterializeHostScalars.cpp
   OptimizeMemRefs.cpp
   Pipelines.cpp

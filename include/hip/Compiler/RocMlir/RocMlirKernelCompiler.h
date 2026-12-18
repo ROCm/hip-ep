@@ -164,8 +164,8 @@ OwningOpRef<ModuleOp> takeRocMlirKernelModule(ModuleOp kernelsModule,
 bool runRocMlirHighLevelPipeline(ModuleOp kernelModule);
 
 // Whether `kernelModule` holds a standalone elementwise kernel: a
-// `rock.kernel` func the rocMLIR fusion also marked `rock.elementwise` (no conv
-// or gemm in the chain). rocMLIR lowers it through buildElementwisePipeline
+// `rock.kernel` func the rocMLIR fusion also marked `rock.nongemm` (no conv
+// or gemm in the chain). rocMLIR lowers it through buildNonGemmPipeline
 // instead of buildKernelPipeline, and it has no tuning space or perf_config.
 bool isRocMlirElementwiseKernelModule(ModuleOp kernelModule);
 
