@@ -17,6 +17,10 @@ on:
           Set for a pull request labelled ci-priority.
         type: boolean
         default: false
+      board_queue_attempt:
+        description: See windows-gpu-test.yml.
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -72,10 +76,12 @@ jobs:
   run:
     needs: changes
     if: needs.changes.outputs.run == 'true'
-    # Merge-queue runs use the reserved StrixHalo-MQ runner, and a pull request
-    # labelled ci-priority the reserved StrixHalo-PQ runner; see
+    # A pull request labelled ci-priority uses the reserved StrixHalo-PQ
+    # runner. Otherwise the board queue routes the job when
+    # board_queue_attempt is the current run attempt, and without the queue
+    # merge-queue runs use the reserved StrixHalo-MQ runner. See
     # windows-gpu-test.yml.
-    runs-on: ${{ github.event_name == 'merge_group' && 'StrixHalo-MQ' || (inputs.priority && 'StrixHalo-PQ' || 'StrixHalo') }}
+    runs-on: ${{ (inputs.priority && 'StrixHalo-PQ') || (inputs.board_queue_attempt == format('{0}', github.run_attempt) && format('hipboard-StrixHalo-{0}-{1}-kernel_ut', github.run_id, github.run_attempt)) || (github.event_name == 'merge_group' && 'StrixHalo-MQ' || 'StrixHalo') }}
     timeout-minutes: 30
     # Only pull-request runs share a group per ref (a newer commit replaces
     # the older one). Push and merge-queue runs get a group per run: a group
