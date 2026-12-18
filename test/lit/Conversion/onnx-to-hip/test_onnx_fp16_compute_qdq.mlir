@@ -16,7 +16,9 @@
 // layout_after_dq_pinned, custom_spelled_qdq, tiny_float_tail_skipped,
 // cast_heavy_region_skipped, region_kept_whole_across_island (a small conv
 // behind a Softmax converts with the big conv before it, one float region),
-// unsupported_quant_op (QLinearConv: module untouched).
+// negligible_share_skipped (a conv that pays for its casts but saves under 2%
+// of the function stays f32), unsupported_quant_op (QLinearConv: module
+// untouched).
 // ============================================================================
 
 // RUN: hip-mlir-opt --onnx-fp16-compute %s --split-input-file | FileCheck %s
@@ -230,6 +232,31 @@ module {
     %sm = "onnx.Softmax"(%c) {axis = 1 : si64} : (tensor<1x128x64x64xf32>) -> tensor<1x128x64x64xf32>
     %c2 = "onnx.Conv"(%sm, %w2) {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0], dilations = [1, 1], group = 1 : i64} : (tensor<1x128x64x64xf32>, tensor<4x128x1x1xf32>) -> tensor<1x4x64x64xf32>
     return %c2 : tensor<1x4x64x64xf32>
+  }
+}
+
+// -----
+
+// A fp32 conv that pays for its casts (about 90 us saved, 6 us of casts) but is
+// about 1% of the function, the rest being a big int8 conv: f16 would cost
+// accuracy for no visible speedup, so it stays f32.
+// CHECK-LABEL: func.func @negligible_share_skipped
+// CHECK-NOT: f16
+// CHECK-NOT: onnx.Cast
+module {
+  func.func @negligible_share_skipped(%x: tensor<1x128x512x512xf32>, %y: tensor<1x128x64x64xf32>) -> (tensor<1x128x512x512xi8>, tensor<1x128x64x64xf32>) {
+    %s = "onnx.Constant"() {value = dense<0.1> : tensor<f32>} : () -> tensor<f32>
+    %z = "onnx.Constant"() {value = dense<0> : tensor<i8>} : () -> tensor<i8>
+    %w8 = "onnx.Constant"() {value = dense<1> : tensor<128x128x3x3xi8>} : () -> tensor<128x128x3x3xi8>
+    %wf = "onnx.Constant"() {value = dense<0.5> : tensor<128x128x3x3xf32>} : () -> tensor<128x128x3x3xf32>
+    %q = "onnx.QuantizeLinear"(%x, %s, %z) : (tensor<1x128x512x512xf32>, tensor<f32>, tensor<i8>) -> tensor<1x128x512x512xi8>
+    %dq = "onnx.DequantizeLinear"(%q, %s, %z) : (tensor<1x128x512x512xi8>, tensor<f32>, tensor<i8>) -> tensor<1x128x512x512xf32>
+    %dw = "onnx.DequantizeLinear"(%w8, %s, %z) : (tensor<128x128x3x3xi8>, tensor<f32>, tensor<i8>) -> tensor<128x128x3x3xf32>
+    %c = "onnx.Conv"(%dq, %dw) {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1], dilations = [1, 1], group = 1 : i64} : (tensor<1x128x512x512xf32>, tensor<128x128x3x3xf32>) -> tensor<1x128x512x512xf32>
+    %o = "onnx.QuantizeLinear"(%c, %s, %z) : (tensor<1x128x512x512xf32>, tensor<f32>, tensor<i8>) -> tensor<1x128x512x512xi8>
+    %r = "onnx.Relu"(%y) : (tensor<1x128x64x64xf32>) -> tensor<1x128x64x64xf32>
+    %c2 = "onnx.Conv"(%r, %wf) {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1], dilations = [1, 1], group = 1 : i64} : (tensor<1x128x64x64xf32>, tensor<128x128x3x3xf32>) -> tensor<1x128x64x64xf32>
+    return %o, %c2 : tensor<1x128x512x512xi8>, tensor<1x128x64x64xf32>
   }
 }
 

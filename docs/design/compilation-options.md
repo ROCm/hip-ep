@@ -91,7 +91,8 @@ model with QuantizeLinear / DequantizeLinear keeps its int8 path as it is: the
 Q/DQ ops and every op next to them stay f32, and the fp32 anchors elsewhere
 convert only in float regions (the ops between those neighbours) whose
 estimated saving is at least twice the cost of their casts (and at least
-50 us), so a small float tail stays f32.
+50 us) and, together, at least 2% of the function's estimated time, so a small
+float tail stays f32.
 
 Three env vars switch parts of the rocMLIR kernel plan, to compare a part
 with the HIP kernels it replaces. They have no provider option, and each adds
