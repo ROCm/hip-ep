@@ -228,4 +228,43 @@ module {
   // CHECK-LABEL: func.func @main_calls_helpers
   // CHECK: call @helper_castlike_donor_called(%{{.*}}, %{{.*}}) : (tensor<4xf32>, tensor<0xf16>) -> tensor<4xf32>
   // CHECK: call @helper_dead_f64_cast_called(%{{.*}}) : (tensor<4xf32>) -> tensor<4xf32>
+
+  // -------------------------------------------------------------------------
+  // Case 11: f64-to-BOOL casts block demotion of the whole function so an
+  // internal nonzero f64 constant (e.g. 1e-300) is not rounded to 0.0f before
+  // the BOOL conversion. Covers all three BOOL spellings: integer `to = 9`,
+  // TypeAttr `to = i1` with a ui8 result, and an i1 tensor result.
+  // -------------------------------------------------------------------------
+  func.func @keep_f64_bool_cast_int_attr(%x: tensor<4xf32>, %y: tensor<4xf32>) -> tensor<4xf32> {
+    %c = "onnx.Constant"() {value = dense<1.000000e-300> : tensor<4xf64>} : () -> tensor<4xf64>
+    %b = "onnx.Cast"(%c) {to = 9 : si64} : (tensor<4xf64>) -> tensor<4xui8>
+    %w = "onnx.Where"(%b, %x, %y) : (tensor<4xui8>, tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+    return %w : tensor<4xf32>
+  }
+
+  // CHECK-LABEL: func.func @keep_f64_bool_cast_int_attr
+  // CHECK: "onnx.Constant"() {value = dense<1.000000e-300> : tensor<4xf64>} : () -> tensor<4xf64>
+  // CHECK: "onnx.Cast"(%{{.*}}) {to = 9 : si64} : (tensor<4xf64>) -> tensor<4xui8>
+
+  func.func @keep_f64_bool_cast_type_attr(%x: tensor<4xf32>, %y: tensor<4xf32>) -> tensor<4xf32> {
+    %c = "onnx.Constant"() {value = dense<1.000000e-300> : tensor<4xf64>} : () -> tensor<4xf64>
+    %b = "onnx.Cast"(%c) {to = i1} : (tensor<4xf64>) -> tensor<4xui8>
+    %w = "onnx.Where"(%b, %x, %y) : (tensor<4xui8>, tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+    return %w : tensor<4xf32>
+  }
+
+  // CHECK-LABEL: func.func @keep_f64_bool_cast_type_attr
+  // CHECK: "onnx.Constant"() {value = dense<1.000000e-300> : tensor<4xf64>} : () -> tensor<4xf64>
+  // CHECK: "onnx.Cast"(%{{.*}}) {to = i1} : (tensor<4xf64>) -> tensor<4xui8>
+
+  func.func @keep_f64_bool_cast_i1_result(%x: tensor<4xf32>, %y: tensor<4xf32>) -> tensor<4xf32> {
+    %c = "onnx.Constant"() {value = dense<1.000000e-300> : tensor<4xf64>} : () -> tensor<4xf64>
+    %b = "onnx.Cast"(%c) : (tensor<4xf64>) -> tensor<4xi1>
+    %w = "onnx.Where"(%b, %x, %y) : (tensor<4xi1>, tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+    return %w : tensor<4xf32>
+  }
+
+  // CHECK-LABEL: func.func @keep_f64_bool_cast_i1_result
+  // CHECK: "onnx.Constant"() {value = dense<1.000000e-300> : tensor<4xf64>} : () -> tensor<4xf64>
+  // CHECK: "onnx.Cast"(%{{.*}}) : (tensor<4xf64>) -> tensor<4xi1>
 }
