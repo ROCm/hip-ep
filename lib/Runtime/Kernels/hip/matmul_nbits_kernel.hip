@@ -7306,10 +7306,34 @@ static void launchWmmaConfig(
 #undef WMMA_LAUNCH
 }
 
+// The scratch buffers below are sized by the first call of each shape, which
+// can come after the QMoE expert caches have taken the free memory. They do not
+// go through the runtime's allocator, so they release a cache themselves.
+static std::atomic<int (*)(int, void*)> g_oom_release{nullptr};
+
+// Session-init hook; see hip_custom_kernels.h.
+extern "C" void hip_custom_kernels_set_oom_release(
+    int (*release)(int device, void* preferred)) {
+    g_oom_release.store(release, std::memory_order_relaxed);
+}
+
 // Clears the error of a failed allocation; callers check the return value.
 template <typename T>
 static hipError_t scratchMalloc(T** ptr, size_t bytes) {
     hipError_t err = hipMalloc(reinterpret_cast<void**>(ptr), bytes);
+    int device = 0;
+    while (err == hipErrorOutOfMemory) {
+        auto release = g_oom_release.load(std::memory_order_relaxed);
+        if (!release || hipGetDevice(&device) != hipSuccess ||
+            !release(device, nullptr))
+            break;
+        fprintf(stderr,
+                "[custom_kernels] released an expert cache to make room for "
+                "%zu bytes of scratch; its next QMoE call rebuilds it\n",
+                bytes);
+        (void)hipGetLastError();
+        err = hipMalloc(reinterpret_cast<void**>(ptr), bytes);
+    }
     if (err != hipSuccess) {
         (void)hipGetLastError();
         *ptr = nullptr;

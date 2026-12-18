@@ -469,6 +469,9 @@ int hipdnn_ep_state_init_with_fs(RuntimeState **out_state, void *fs,
   // No policy object to hold: MatMulNBits latches its mode process-wide.
   hip_matmul_nbits_autotune_set_mode(hipdnn_ep_runtime_get_provider_option(
       *out_state, "matmul_autotune_mode"));
+  // The registry is native and process-wide, so its address outlives the
+  // session (runtime.bc's own functions would not).
+  hip_custom_kernels_set_oom_release(&hipdnn_ep_qmoe_cache_release_one);
 #endif
 
   if (!metadata_blob || blob_size == 0) {
