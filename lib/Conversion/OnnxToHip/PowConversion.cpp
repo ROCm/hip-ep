@@ -2,15 +2,16 @@
  * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
  * Licensed under the MIT License.
  */
-//===- PowConversion.cpp - onnx.Pow -> hip.pow ---------------------------===//
+//===- PowConversion.cpp - onnx.Pow -> HIP ops ---------------------------===//
 //
-// Constant scalar exponents that PowDecompose cannot express as Mul, Sqrt, or
-// Reciprocal become hip.pow. The exponent is a compile-time f64 attribute.
-// A non-constant exponent is left unmatched.
+// A constant scalar exponent is lowered by emitConstPow (HipConversionUtils):
+// identity, hip.mul chain, hip.sqrt, hip.reciprocal, or hip.pow for every
+// other exponent (a compile-time f64 attribute). A non-constant exponent is
+// left unmatched.
 //
-// PowDecompose runs in pre-lowering, before lowerOnnxConstants. This pattern
-// runs in convertComputeOps, so the exponent is a hip.constant (or still an
-// arith.constant in hand-written tests), optionally behind a cast.
+// This pattern runs in convertComputeOps, so the exponent is a hip.constant
+// (or still an arith.constant in hand-written tests), optionally behind a
+// cast.
 //
 //   Before:
 //     %e = "onnx.Constant"() {value = dense<2.2> : tensor<f32>} : () ->
@@ -144,12 +145,11 @@ struct PowToHip : public mlir::RewritePattern {
     if (mlir::failed(ctxOrFailure))
       return mlir::failure();
 
-    mlir::Location loc = op->getLoc();
-    mlir::Value init = createEmptyTensor(rewriter, loc, resultType, base);
-    auto hipOp =
-        mlir::hip::PowOp::create(rewriter, loc, resultType, *ctxOrFailure, base,
-                                 init, rewriter.getF64FloatAttr(*exp));
-    rewriter.replaceOp(op, hipOp->getResult(0));
+    mlir::FailureOr<mlir::Value> result = emitConstPow(
+        rewriter, op->getLoc(), *ctxOrFailure, base, *exp, resultType);
+    if (mlir::failed(result))
+      return rewriter.notifyMatchFailure(op, "Pow base and result disagree");
+    rewriter.replaceOp(op, *result);
     return mlir::success();
   }
 };
