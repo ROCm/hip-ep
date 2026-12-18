@@ -129,9 +129,10 @@ class WeightNormOperatorLowering
     Value g = op->getOperand(1);
     auto vType = staticTorchTensor(v);
     auto gType = staticTorchTensor(g);
-    if (!vType || !gType || vType.getDtype() != gType.getDtype())
+    auto resultType = staticTorchTensor(op->getResult(0));
+    if (!vType || !gType || !resultType || vType.getDtype() != gType.getDtype())
       return rewriter.notifyMatchFailure(
-          op, "requires static v and g of one dtype");
+          op, "requires static v, g and result of one dtype");
     int64_t dim;
     if (!matchPattern(op->getOperand(2), Torch::m_TorchConstantInt(&dim)))
       return rewriter.notifyMatchFailure(op, "requires a constant dim");
@@ -162,7 +163,6 @@ class WeightNormOperatorLowering
     Location loc = op.getLoc();
     // Squares of FP16 values overflow at 256, so normalize in FP32 and round
     // once at the end instead of only widening the reduction.
-    auto resultType = cast<Torch::ValueTensorType>(op->getResult(0).getType());
     bool widen = vType.getDtype().isF16();
     Type f32 = rewriter.getF32Type();
     auto asWork = [&](Torch::ValueTensorType type) {
