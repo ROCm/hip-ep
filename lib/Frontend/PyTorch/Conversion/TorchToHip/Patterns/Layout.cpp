@@ -10,6 +10,8 @@
 
 #include "hip/Conversion/HipConversionUtils.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -109,6 +111,18 @@ SmallVector<OpFoldResult> asIndexAttrs(ConversionPatternRewriter &rewriter,
       llvm::map_range(values, [&](int64_t value) -> OpFoldResult {
         return rewriter.getIndexAttr(value);
       }));
+}
+
+/// The sizes of `input` with `axis` replaced by the constant `extent`: a slice
+/// along a static axis keeps the other dims' (possibly dynamic) sizes. Static
+/// dims give index attributes, so a static source yields the same IR as
+/// asIndexAttrs.
+SmallVector<OpFoldResult> slicedSizes(OpBuilder &builder, Location loc,
+                                      Value input, int64_t axis,
+                                      int64_t extent) {
+  SmallVector<OpFoldResult> sizes = tensor::getMixedSizes(builder, loc, input);
+  sizes[axis] = builder.getIndexAttr(extent);
+  return sizes;
 }
 
 SmallVector<ReassociationIndices> singletonReassociation(int64_t baseRank,
@@ -230,7 +244,8 @@ class StaticSliceLowering
     if (adaptor.getSelf().size() != 1)
       return failure();
     Value input = adaptor.getSelf().front();
-    auto source = staticTensor(input);
+    // A dynamic dim other than the sliced axis is carried through.
+    auto source = dyn_cast<RankedTensorType>(input.getType());
     auto result =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     if (!source || !result)
@@ -243,9 +258,10 @@ class StaticSliceLowering
       rewriter.replaceOp(op, input);
       return success();
     }
+    int64_t axis = *getAxis(op.getDim(), source.getRank());
     rewriter.replaceOpWithNewOp<tensor::ExtractSliceOp>(
         op, result, input, asIndexAttrs(rewriter, slice->offsets),
-        asIndexAttrs(rewriter, slice->sizes),
+        slicedSizes(rewriter, op.getLoc(), input, axis, slice->sizes[axis]),
         asIndexAttrs(rewriter, slice->strides));
     return success();
   }
@@ -287,7 +303,7 @@ class SelectLowering : public OpConversionPattern<Torch::AtenSelectIntOp> {
   matchAndRewrite(Torch::AtenSelectIntOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     Value input = adaptor.getSelf();
-    auto source = staticTensor(input);
+    auto source = dyn_cast<RankedTensorType>(input.getType());
     auto result =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     if (!source || !result ||
@@ -295,7 +311,8 @@ class SelectLowering : public OpConversionPattern<Torch::AtenSelectIntOp> {
       return rewriter.notifyMatchFailure(op, "requires static tensor types");
     auto axis = getAxis(op.getDim(), source.getRank());
     int64_t index;
-    if (failed(axis) ||
+    // The index is checked against the axis extent, so that must be known.
+    if (failed(axis) || source.isDynamicDim(*axis) ||
         !matchPattern(op.getIndex(), Torch::m_TorchConstantInt(&index)))
       return rewriter.notifyMatchFailure(op,
                                          "requires an axis and constant index");
@@ -313,12 +330,14 @@ class SelectLowering : public OpConversionPattern<Torch::AtenSelectIntOp> {
     SmallVector<int64_t> strides(source.getRank(), 1);
     sizes[*axis] = 1;
     offsets[*axis] = index;
+    SmallVector<OpFoldResult> mixedSizes =
+        slicedSizes(rewriter, op.getLoc(), input, *axis, 1);
     // Keep the selected axis until collapse so other singleton dimensions
     // are retained even when the result shape cannot distinguish them.
     auto sliceType = RankedTensorType::get(sizes, source.getElementType());
     Value slice = tensor::ExtractSliceOp::create(
         rewriter, op.getLoc(), sliceType, input,
-        asIndexAttrs(rewriter, offsets), asIndexAttrs(rewriter, sizes),
+        asIndexAttrs(rewriter, offsets), mixedSizes,
         asIndexAttrs(rewriter, strides));
     auto groups = singletonReassociation(result.getRank(), *axis);
     rewriter.replaceOpWithNewOp<tensor::CollapseShapeOp>(op, result, slice,
@@ -541,12 +560,83 @@ class RepeatLowering : public OpConversionPattern<TorchOp> {
 class CatLowering : public OpConversionPattern<Torch::AtenCatOp> {
   using OpConversionPattern::OpConversionPattern;
 
+  // The inputs agree on every dim but the concatenation axis, which each
+  // contributes its own extent to. Equal dims are proved, never assumed.
+  LogicalResult lowerDynamic(Torch::AtenCatOp op, ValueRange inputs,
+                             RankedTensorType result,
+                             ConversionPatternRewriter &rewriter) const {
+    auto axis = getAxis(op.getDim(), result.getRank());
+    if (failed(axis))
+      return rewriter.notifyMatchFailure(op, "invalid concatenation dimension");
+    SmallVector<RankedTensorType> types;
+    for (Value input : inputs) {
+      auto type = dyn_cast<RankedTensorType>(input.getType());
+      if (!type || type.getElementType() != result.getElementType() ||
+          type.getRank() != result.getRank())
+        return rewriter.notifyMatchFailure(op,
+                                           "incompatible concatenation input");
+      types.push_back(type);
+    }
+    for (auto [input, type] :
+         llvm::zip_equal(inputs.drop_front(), llvm::drop_begin(types)))
+      for (int64_t dim = 0; dim < result.getRank(); ++dim) {
+        if (dim == *axis)
+          continue;
+        if (!types.front().isDynamicDim(dim) && !type.isDynamicDim(dim)) {
+          if (types.front().getDimSize(dim) != type.getDimSize(dim))
+            return rewriter.notifyMatchFailure(
+                op, "incompatible concatenation shape");
+          continue;
+        }
+        auto equal =
+            hip::pytorch::proveDimsEqual(inputs.front(), dim, input, dim);
+        if (failed(equal) || !*equal)
+          return rewriter.notifyMatchFailure(
+              op, "cannot prove equal concatenation dims");
+      }
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    Location loc = op.getLoc();
+    SmallVector<OpFoldResult> sizes =
+        tensor::getMixedSizes(rewriter, loc, inputs.front());
+    for (Value input : inputs.drop_front()) {
+      OpFoldResult extent = tensor::getMixedSizes(rewriter, loc, input)[*axis];
+      auto lhs = getConstantIntValue(sizes[*axis]);
+      auto rhs = getConstantIntValue(extent);
+      if (lhs && rhs)
+        sizes[*axis] = rewriter.getIndexAttr(*lhs + *rhs);
+      else
+        sizes[*axis] =
+            arith::AddIOp::create(
+                rewriter, loc,
+                getValueOrCreateConstantIndexOp(rewriter, loc, sizes[*axis]),
+                getValueOrCreateConstantIndexOp(rewriter, loc, extent))
+                .getResult();
+    }
+    FailureOr<Value> empty =
+        hip::pytorch::createEmpty(rewriter, op, result, sizes);
+    if (failed(empty))
+      return failure();
+    auto concat =
+        hip::ConcatOp::create(rewriter, loc, *ctxOrFailure, inputs, *empty,
+                              rewriter.getI64IntegerAttr(*axis));
+    rewriter.replaceOp(op, concat->getResults());
+    return success();
+  }
+
   LogicalResult
   matchAndRewrite(Torch::AtenCatOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     ValueRange inputs = adaptor.getTensors();
     auto result =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    if (result && !inputs.empty() &&
+        (!result.hasStaticShape() || llvm::any_of(inputs, [](Value input) {
+          auto type = dyn_cast<RankedTensorType>(input.getType());
+          return type && !type.hasStaticShape();
+        })))
+      return lowerDynamic(op, inputs, result, rewriter);
     if (!result || !result.hasStaticShape() || inputs.empty())
       return rewriter.notifyMatchFailure(
           op, "requires static result and tensor list");
@@ -1131,11 +1221,11 @@ class UnfoldLowering : public OpConversionPattern<Torch::AtenUnfoldOp> {
 
 FailureOr<SmallVector<RankedTensorType>>
 getSplitTypes(Torch::AtenSplitWithSizesOp op, RankedTensorType source) {
-  if (!source || !source.hasStaticShape())
+  if (!source)
     return failure();
   auto axis = getAxis(op.getDim(), source.getRank());
   SmallVector<int64_t> sizes;
-  if (failed(axis) ||
+  if (failed(axis) || source.isDynamicDim(*axis) ||
       !matchPattern(op.getSplitSizes(),
                     Torch::m_TorchListOfConstantInts(sizes)) ||
       sizes.empty())
@@ -1161,7 +1251,7 @@ class SplitLowering : public OpConversionPattern<Torch::AtenSplitWithSizesOp> {
   matchAndRewrite(Torch::AtenSplitWithSizesOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     Value input = adaptor.getSelf();
-    auto source = staticTensor(input);
+    auto source = dyn_cast<RankedTensorType>(input.getType());
     auto types = getSplitTypes(op, source);
     if (failed(types))
       return rewriter.notifyMatchFailure(
@@ -1173,7 +1263,8 @@ class SplitLowering : public OpConversionPattern<Torch::AtenSplitWithSizesOp> {
     for (RankedTensorType type : *types) {
       slices.push_back(tensor::ExtractSliceOp::create(
           rewriter, op.getLoc(), type, input, asIndexAttrs(rewriter, offsets),
-          asIndexAttrs(rewriter, type.getShape()),
+          slicedSizes(rewriter, op.getLoc(), input, axis,
+                      type.getDimSize(axis)),
           asIndexAttrs(rewriter, strides)));
       offsets[axis] += type.getDimSize(axis);
     }
