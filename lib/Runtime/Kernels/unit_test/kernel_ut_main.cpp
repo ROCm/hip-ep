@@ -35,6 +35,16 @@ static const Leaf kLeaves[] = {
     {"gqa/ring", "Xfp16_Wfp16_Yfp16",
      "hipdnn-kernel-ut-gqa-ring-xfp16-wfp16-yfp16.exe"},
 #endif
+    {"gemm", "Xfp16_Wfp16_Yfp16",
+     "hipdnn-kernel-ut-gemm-xfp16-wfp16-yfp16.exe"},
+    {"gemm", "Xbf16_Wbf16_Ybf16",
+     "hipdnn-kernel-ut-gemm-xbf16-wbf16-ybf16.exe"},
+    {"gemm", "Xfp16_Wfp16_Yfp32",
+     "hipdnn-kernel-ut-gemm-xfp16-wfp16-yfp32.exe"},
+    {"gemm", "Xbf16_Wbf16_Yfp32",
+     "hipdnn-kernel-ut-gemm-xbf16-wbf16-yfp32.exe"},
+    {"gemm", "Xfp32_Wfp32_Yfp32",
+     "hipdnn-kernel-ut-gemm-xfp32-wfp32-yfp32.exe"},
 #if HIP_EP_KV_PARETO_ENABLED
     {"gqa/kv_pareto", "Xfp16_Wi8_Yfp16",
      "hipdnn-kernel-ut-gqa-kv-pareto-xfp16-wi8-yfp16.exe"},
@@ -382,7 +392,8 @@ int main(int argc, char** argv) {
         !setEnvironment("HIPDNN_RESULTS_MODE", mode) ||
         !setEnvironment("HIPDNN_KERNEL_UT_MODE", mode) ||
         !setEnvironment("HIPDNN_MATMUL_AUTOTUNE_MODE", kernel_mode) ||
-        !setEnvironment("HIPDNN_GQA_AUTOTUNE_MODE", kernel_mode))
+        !setEnvironment("HIPDNN_GQA_AUTOTUNE_MODE", kernel_mode) ||
+        !setEnvironment("HIPDNN_GEMM_AUTOTUNE_MODE", kernel_mode))
       return 1;
 
     DWORD exit_code = 0;

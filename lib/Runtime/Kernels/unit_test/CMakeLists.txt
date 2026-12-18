@@ -65,6 +65,9 @@ function(add_kernel_package_ut arch executable_name source_file)
     list(APPEND ut_options -DHIPDNN_LUT_LINKED_EXTERNALLY=1)
     list(APPEND ut_includes ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/gqa)
   endif()
+  if(source_file MATCHES "^gemm/")
+    list(APPEND ut_includes ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/gemm)
+  endif()
 
   if(source_file MATCHES "^paged_attention/")
     # Page host drivers use the production resolver and geometry helpers from
@@ -164,6 +167,21 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
       hipdnn-kernel-ut-gqa-ring-xfp16-wfp16-yfp16
       gqa/ring/Xfp16_Wfp16_Yfp16/test_gqa_ring.cpp)
   endif()
+  add_kernel_package_ut(${_arch}
+    hipdnn-kernel-ut-gemm-xfp16-wfp16-yfp16
+    gemm/Xfp16_Wfp16_Yfp16/test_gemm.cpp)
+  add_kernel_package_ut(${_arch}
+    hipdnn-kernel-ut-gemm-xbf16-wbf16-ybf16
+    gemm/Xbf16_Wbf16_Ybf16/test_gemm.cpp)
+  add_kernel_package_ut(${_arch}
+    hipdnn-kernel-ut-gemm-xfp16-wfp16-yfp32
+    gemm/Xfp16_Wfp16_Yfp32/test_gemm.cpp)
+  add_kernel_package_ut(${_arch}
+    hipdnn-kernel-ut-gemm-xbf16-wbf16-yfp32
+    gemm/Xbf16_Wbf16_Yfp32/test_gemm.cpp)
+  add_kernel_package_ut(${_arch}
+    hipdnn-kernel-ut-gemm-xfp32-wfp32-yfp32
+    gemm/Xfp32_Wfp32_Yfp32/test_gemm.cpp)
   if(HIP_EP_KV_PARETO_ENABLED AND (_arch STREQUAL "gfx1151" OR _arch STREQUAL "gfx11-generic"))
     add_kernel_package_ut(${_arch}
       hipdnn-kernel-ut-gqa-kv-pareto-xfp16-wi8-yfp16

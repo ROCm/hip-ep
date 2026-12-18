@@ -11,6 +11,9 @@ module attributes {hipdnn.input_count = 0 : i64, hipdnn.input_shapes = [],
   llvm.func @free(!llvm.ptr)
   llvm.func @wrap_first(!llvm.ptr) -> i32
   llvm.func @wrap_second(!llvm.ptr) -> i32
+  llvm.func @wrap_gemm_typed(!llvm.ptr) -> i32
+  llvm.func @wrap_matmul_typed(!llvm.ptr) -> i32
+  llvm.func @wrap_matmul_broadcast_typed(!llvm.ptr) -> i32
   llvm.func @plugin_status(!llvm.ptr) -> i32
   llvm.func @hipdnn_ep_run_if(!llvm.ptr, !llvm.ptr) -> i32
 
@@ -52,6 +55,18 @@ module attributes {hipdnn.input_count = 0 : i64, hipdnn.input_shapes = [],
   // CHECK-NEXT: ^[[SUCCESS]]:
   // CHECK-NEXT: %[[PLUGIN:.*]] = llvm.call @plugin_status
   // CHECK: llvm.cond_br {{.*}}, ^[[GRAPH_ERR]](%[[PLUGIN]] : i32),
+  // CHECK: %[[GEMM:.*]] = llvm.call @wrap_gemm_typed
+  // CHECK-NEXT: %[[GEMM_ZERO:.*]] = llvm.mlir.zero : i32
+  // CHECK-NEXT: %[[GEMM_FAILED:.*]] = llvm.icmp "ne" %[[GEMM]], %[[GEMM_ZERO]] : i32
+  // CHECK-NEXT: llvm.cond_br %[[GEMM_FAILED]], ^[[GRAPH_ERR]](%[[GEMM]] : i32),
+  // CHECK: %[[MATMUL:.*]] = llvm.call @wrap_matmul_typed
+  // CHECK-NEXT: %[[MATMUL_ZERO:.*]] = llvm.mlir.zero : i32
+  // CHECK-NEXT: %[[MATMUL_FAILED:.*]] = llvm.icmp "ne" %[[MATMUL]], %[[MATMUL_ZERO]] : i32
+  // CHECK-NEXT: llvm.cond_br %[[MATMUL_FAILED]], ^[[GRAPH_ERR]](%[[MATMUL]] : i32),
+  // CHECK: %[[BROADCAST:.*]] = llvm.call @wrap_matmul_broadcast_typed
+  // CHECK-NEXT: %[[BROADCAST_ZERO:.*]] = llvm.mlir.zero : i32
+  // CHECK-NEXT: %[[BROADCAST_FAILED:.*]] = llvm.icmp "ne" %[[BROADCAST]], %[[BROADCAST_ZERO]] : i32
+  // CHECK-NEXT: llvm.cond_br %[[BROADCAST_FAILED]], ^[[GRAPH_ERR]](%[[BROADCAST]] : i32),
   // CHECK: llvm.call @hipdnn_ep_graph_host_free(%[[HOST]])
   // CHECK: ^[[GRAPH_ERR]](%[[GRAPH_RC:.*]]: i32):
   // CHECK-NEXT: llvm.call @hipdnn_ep_graph_host_cleanup({{.*}}, %[[HEAD]])
@@ -62,6 +77,10 @@ module attributes {hipdnn.input_count = 0 : i64, hipdnn.input_shapes = [],
     %callback = llvm.mlir.addressof @branch_trampoline : !llvm.ptr
     %rc = llvm.call @hipdnn_ep_run_if(%state, %callback) : (!llvm.ptr, !llvm.ptr) -> i32
     %plugin = llvm.call @plugin_status(%state) {hip.runtime_status} : (!llvm.ptr) -> i32
+    // Typed custom entries use the same checked-call rule as all wrap_* names.
+    %gemm = llvm.call @wrap_gemm_typed(%state) : (!llvm.ptr) -> i32
+    %matmul = llvm.call @wrap_matmul_typed(%state) : (!llvm.ptr) -> i32
+    %broadcast = llvm.call @wrap_matmul_broadcast_typed(%state) : (!llvm.ptr) -> i32
     llvm.call @free(%buf) : (!llvm.ptr) -> ()
     llvm.return
   }
