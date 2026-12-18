@@ -1,0 +1,121 @@
+#
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# Licensed under the MIT License.
+#
+
+"""Channels-last edge whose NHWC and NCHW shapes are equal (C == H == W).
+
+hip-rocmlir-channels-last stores the tensor between two rocMLIR conv kernels
+NHWC and has the reader transpose it back. For a 1xCxCxC tensor the NHWC type
+equals the NCHW one; the pass used to take that as "reader already rewritten"
+and skip it, so the reader read the NHWC data as NCHW. The edges are forced
+NHWC (HIPDNN_EP_ROCMLIR_CHANNELS_LAST=<min-spatial>, no row gate); the cube
+case and a non-cube control must both match the CPU EP.
+
+With HIPDNN_EP_ROCMLIR_KYXC=1 the reader also takes its filter OHWI (KYXC) and
+views it back: one more transpose, the same values. rocMLIR already walks an
+NHWC input's GEMM K in (y, x, c) order, so the reduction order is unchanged and
+the output must match KYXC=0 to split-K jitter (bit-identical when both pick
+the same tile).
+"""
+
+import json
+
+import numpy as np
+import pytest
+from onnx import TensorProto, helper, numpy_helper
+
+from framework.comparator import compare_outputs
+from framework.onnx_utils import make_model_from_nodes
+
+
+def _chain_model(cin, mid, cout, h, w):
+    rng = np.random.default_rng(23)
+
+    def weights(co, ci):
+        return (rng.standard_normal((co, ci, 3, 3)) / np.sqrt(ci * 9)).astype(np.float16)
+
+    inits = [
+        numpy_helper.from_array(weights(mid, cin), "w0"),
+        numpy_helper.from_array(rng.uniform(-0.1, 0.1, (mid,)).astype(np.float16), "b0"),
+        numpy_helper.from_array(weights(cout, mid), "w1"),
+        numpy_helper.from_array(rng.uniform(-0.1, 0.1, (cout,)).astype(np.float16), "b1"),
+    ]
+    pads = [1, 1, 1, 1]
+    nodes = [
+        helper.make_node("Conv", ["x", "w0", "b0"], ["c0"], kernel_shape=[3, 3], pads=pads),
+        helper.make_node("LeakyRelu", ["c0"], ["a"], alpha=0.1),
+        helper.make_node("Conv", ["a", "w1", "b1"], ["y"], kernel_shape=[3, 3], pads=pads),
+    ]
+    model = make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, cin, h, w])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1, cout, h, w])],
+        initializers=inits,
+    )
+    feeds = [rng.uniform(-1, 1, (1, cin, h, w)).astype(np.float16)]
+    return model, feeds
+
+
+def _kernel_transposes(report):
+    # A report may repeat a kernel's line; count each kernel once.
+    per_kernel = {}
+    for line in report.read_text(encoding="utf-8").splitlines():
+        entry = json.loads(line)
+        if entry.get("kind") == "kernel":
+            per_kernel[entry["name"]] = entry.get("ops", {}).get("hip.transpose", 0)
+    return sum(per_kernel.values())
+
+
+class TestChannelsLastCube:
+    @pytest.mark.parametrize(
+        "cin,mid,cout,h,w",
+        [
+            (8, 32, 16, 32, 32),  # the 1x32x32x32 edge: NHWC type == NCHW type
+            (8, 32, 16, 32, 48),  # control: 1x32x32x48
+        ],
+    )
+    def test_nhwc_edge_matches_cpu(self, model_runner, monkeypatch, tmp_path, cin, mid, cout, h, w):
+        model, feeds = _chain_model(cin, mid, cout, h, w)
+        report = tmp_path / "fusion.jsonl"
+        monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "256")
+        monkeypatch.setenv("HIPDNN_EP_ROCMLIR_FUSION_REPORT", str(report))
+        actual, expected = model_runner.run_sample(model, feeds, name=f"cl_cube_{mid}_{h}x{w}")
+        if report.exists():
+            # Producer transposes to NHWC, reader back to NCHW.
+            assert _kernel_transposes(report) == 2, "the conv -> conv edge is not stored NHWC with a reader view"
+        compare_outputs(actual, expected, atol=2e-2, rtol=2e-2)
+
+
+def _rel_l2(a, b):
+    a = np.asarray(a, dtype=np.float64)
+    b = np.asarray(b, dtype=np.float64)
+    return float(np.linalg.norm(a - b) / max(np.linalg.norm(b), 1e-30))
+
+
+class TestChannelsLastKyxc:
+    @pytest.mark.parametrize(
+        "cin,mid,cout,h,w",
+        [
+            (8, 32, 16, 32, 32),  # the cube edge
+            (8, 32, 16, 32, 48),
+        ],
+    )
+    def test_kyxc_filter_matches_oihw(self, model_runner, monkeypatch, tmp_path, cin, mid, cout, h, w):
+        model, feeds = _chain_model(cin, mid, cout, h, w)
+        monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "256")
+        outputs = {}
+        for kyxc in ("0", "1"):
+            report = tmp_path / f"fusion_kyxc{kyxc}.jsonl"
+            monkeypatch.setenv("HIPDNN_EP_ROCMLIR_KYXC", kyxc)
+            monkeypatch.setenv("HIPDNN_EP_ROCMLIR_FUSION_REPORT", str(report))
+            actual, expected = model_runner.run_sample(model, feeds, name=f"cl_kyxc{kyxc}_{mid}_{h}x{w}")
+            if report.exists():
+                # KYXC adds the reader's filter view to the edge's two transposes.
+                want = 3 if kyxc == "1" else 2
+                assert _kernel_transposes(report) == want, f"KYXC={kyxc}: {want} kernel transposes expected"
+            compare_outputs(actual, expected, atol=2e-2, rtol=2e-2)
+            outputs[kyxc] = actual[0]
+        rel = _rel_l2(outputs["1"], outputs["0"])
+        print(f"KYXC vs OIHW: rel_l2 {rel:.3e}, bitwise {np.array_equal(outputs['1'], outputs['0'])}")
+        assert rel <= 1e-3, f"KYXC moved the output beyond split-K jitter: rel_l2 {rel:.3e}"

@@ -240,7 +240,9 @@ if(ENABLE_ROCMLIRTRITON)
       "test-rocmlir-target;test_rocmlir_target.cpp;RocMlirTargetUnit"
       "test-rocmlir-settings;test_rocmlir_settings.cpp;RocMlirSettingsUnit"
       "test-winograd-rule;test_winograd_rule.cpp;WinogradRuleUnit"
-      "test-rocmlir-problem-key;test_rocmlir_problem_key.cpp;RocMlirProblemKeyUnit")
+      "test-rocmlir-problem-key;test_rocmlir_problem_key.cpp;RocMlirProblemKeyUnit"
+      "test-rocmlir-channels-last-gate;test_rocmlir_channels_last_gate.cpp;RocMlirChannelsLastGateUnit"
+      "test-rocmlir-channels-last;test_rocmlir_channels_last.cpp;RocMlirChannelsLastUnit")
     list(GET _rocmlir_test 0 _target)
     list(GET _rocmlir_test 1 _source)
     list(GET _rocmlir_test 2 _ctest_name)
@@ -279,6 +281,19 @@ if(ENABLE_ROCMLIRTRITON)
   endforeach()
   # Registers the rocMLIR dialects, whose Triton headers need C++20.
   target_compile_features(test-rocmlir-problem-key PRIVATE cxx_std_20)
+  target_compile_features(test-rocmlir-channels-last-gate PRIVATE cxx_std_20)
+  target_compile_features(test-rocmlir-channels-last PRIVATE cxx_std_20)
+  # The row lookup is real only where RocMlirAutotune.cpp is; the shipped
+  # table's JSON gives the test a row that must hit.
+  if(HIPDNN_EP_ROCMLIR_AUTOTUNE_AVAILABLE)
+    set(_clgate_autotune 1)
+  else()
+    set(_clgate_autotune 0)
+  endif()
+  target_compile_definitions(test-rocmlir-channels-last-gate PRIVATE
+    HIP_TEST_AUTOTUNE_AVAILABLE=${_clgate_autotune}
+    HIP_PROBLEM_CACHE_LUT_DIR="${CMAKE_SOURCE_DIR}/tools/problem-cache/lut"
+  )
 
   # GPU-free check of the provider's HIPDNN_EP_ROCMLIR_DUMP_* variables. It
   # runs CompilerDriver::compile several times in one process, because the dump

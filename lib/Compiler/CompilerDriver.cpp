@@ -16,9 +16,11 @@
 #include "hip/Compiler/RocMlir/RocMlirAutotune.h"
 #include "hip/Compiler/RocMlir/RocMlirKernelCompiler.h"
 #include "hip/Compiler/RocMlir/RocMlirProblemCache.h"
+#include "hip/Compiler/RocMlirChannelsLastGate.h"
 #include "hip/Compiler/WinogradKernel.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Func/Transforms/Passes.h"
+#include <functional>
 #include <optional>
 #endif
 
@@ -207,6 +209,22 @@ void dumpModuleText(mlir::ModuleOp module, llvm::StringRef label,
 // The Winograd kernels exist for gfx1151 and the gfx12 family only.
 // HIPDNN_EP_WINOGRAD unset: on for gfx1151; 0 / off: off; anything else: on
 // wherever the kernels exist.
+// HIPDNN_EP_ROCMLIR_CHANNELS_LAST for this compile. The gated layout reads
+// the tables the autotuner reads, so it is off when there are none: no
+// autotune (HIP_ROCMLIR_SKIP_BENCHMARKING), or a tuning type, under which the
+// tables are not read for hits.
+mlir::hip::RocMlirChannelsLastSetting
+channelsLastSetting(const RocMlirSettings &settings) {
+  mlir::hip::RocMlirChannelsLastSetting setting =
+      mlir::hip::parseRocMlirChannelsLastSetting(
+          hip_get_env("HIPDNN_EP_ROCMLIR_CHANNELS_LAST"));
+  mlir::hip::AutotuneSpace space;
+  if (setting.gated && (!mlir::hip::rocMlirAutotuneSpace(settings, space) ||
+                        mlir::hip::rocMlirTuningTypeProvided(settings)))
+    setting = {};
+  return setting;
+}
+
 bool winogradRequested(llvm::StringRef arch) {
   // Compare the processor only: ROCK_ARCH may carry target features
   // (gfx1151:xnack-).
@@ -287,6 +305,22 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
       std::string force = hip_get_env("HIPDNN_EP_WINOGRAD_FORCE");
       if (!force.empty())
         target += "+wforce:" + force;
+    }
+    // The channels-last layout changes kernel signatures and filters, so
+    // each setting is its own artifact. Off adds nothing.
+    if (!target.empty()) {
+      const mlir::hip::RocMlirChannelsLastSetting channelsLast =
+          channelsLastSetting(settings);
+      if (channelsLast.minSpatial > 0) {
+        target += std::string("+cl=") +
+                  (!channelsLast.gated    ? "force"
+                   : channelsLast.perEdge ? "edge"
+                                          : "model") +
+                  ":" + std::to_string(channelsLast.minSpatial);
+        if (mlir::hip::parseRocMlirKyxcFilters(
+                hip_get_env("HIPDNN_EP_ROCMLIR_KYXC"), channelsLast))
+          target += "+kyxc";
+      }
     }
     return target;
   }
@@ -638,9 +672,115 @@ bool CompilerDriver::runMLIRPasses(
       // (HIPDNN_EP_WINOGRAD: unset = on for gfx1151, 0 = off); see
       // docs/design/winograd-conv.md.
       const bool winograd = winogradRequested(fuseOpts.arch);
-      mlir::hip::addRocMlirFusionPasses(
-          fusePm, fuseOpts, hip_get_env("HIPDNN_EP_ROCMLIR_FUSION_REPORT"),
-          winograd, attentionOpts);
+      const std::string fusionReportPath =
+          hip_get_env("HIPDNN_EP_ROCMLIR_FUSION_REPORT");
+      // HIPDNN_EP_ROCMLIR_CHANNELS_LAST (off unless set; see
+      // parseRocMlirChannelsLastSetting) stores the tensors passed between
+      // convolution kernels NHWC, for the element types the arch runs on
+      // matrix cores. "1" / "auto" keeps a tensor NHWC only when its producer
+      // and its readers then have tuned problem-cache rows: a missing row
+      // would be searched at session creation, and its tile loses to the NCHW
+      // kernel's tuned one. The gate needs the tables the autotuner will
+      // read, so the gated layout is off (NCHW) when there are none: no
+      // autotune, or a tuning type, which does not read tables for hits.
+      mlir::hip::RocMlirChannelsLastSetting channelsLast =
+          channelsLastSetting(rocMlir);
+      // KYXC filters: the constant filter of each conv that reads an NHWC
+      // tensor is passed OHWI, so rocMLIR loads it in the NHWC input's K order
+      // (y, x, c). On with the gate, which keeps a reader's OIHW filter when
+      // its KYXC key has no row; HIPDNN_EP_ROCMLIR_KYXC=0 turns it off. The
+      // weights are ORT initializers still live during this compile.
+      mlir::hip::RocMlirChannelsLastOptions layoutOptions;
+      layoutOptions.kyxcFilters = mlir::hip::parseRocMlirKyxcFilters(
+          hip_get_env("HIPDNN_EP_ROCMLIR_KYXC"), channelsLast);
+      layoutOptions.memorySources = true;
+      layoutOptions.accelTypes.assign(accelTypes.begin(), accelTypes.end());
+      if (channelsLast.gated && channelsLast.minSpatial > 0) {
+        const std::string arch = fuseOpts.arch;
+        const bool verbose = hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE");
+        const mlir::hip::ProblemCacheRwSetting cacheSetting =
+            mlir::hip::resolveProblemCacheRw(arch,
+                                             mlir::hip::problemCacheRwEnv());
+        std::function<bool(llvm::StringRef)> hasRow =
+            mlir::hip::rocMlirProblemCacheRowLookup(arch, cacheSetting.path);
+        mlir::hip::RocMlirChannelsLastGateResult gate;
+        if (mlir::failed(mlir::hip::runRocMlirFusionWithChannelsLastGate(
+                module, fuseOpts, fusionReportPath, winograd, attentionOpts,
+                channelsLast.minSpatial, arch, mlir::hip::resolveRocMlirNumCU(),
+                hasRow, verbose, channelsLast.perEdge, gate, layoutOptions))) {
+          error_message = "rocMLIR fusion passes failed";
+          return false;
+        }
+        const char *decision = gate.edgesKept == 0            ? "nchw"
+                               : gate.edgesKept == gate.edges ? "nhwc"
+                                                              : "mixed";
+        if (verbose) {
+          llvm::errs() << "[CompilerDriver] channels-last gate ("
+                       << (channelsLast.perEdge ? "per edge" : "per model")
+                       << "): " << decision << ", " << gate.edgesKept << " of "
+                       << gate.edges << " edges NHWC, " << gate.changedKernels
+                       << " kernels changed, " << gate.keysWithoutRows.size()
+                       << " of " << gate.keysChecked << " keys without a row, "
+                       << gate.rounds << " rounds ("
+                       << llvm::format("%.1f", gate.gateMs) << " ms; finish "
+                       << llvm::format("%.1f", gate.finishMs) << " ms, lookup "
+                       << llvm::format("%.1f", gate.lookupMs) << " ms)\n";
+          for (const mlir::hip::RocMlirChannelsLastKernelKey &lookup :
+               gate.lookups)
+            llvm::errs() << "[CompilerDriver]   "
+                         << (lookup.hasRow ? "row:    " : "no row: ")
+                         << lookup.kernel << ": " << lookup.key << "\n";
+          for (const std::string &edge : gate.keptEdges)
+            llvm::errs() << "[CompilerDriver]   NHWC edge: " << edge << "\n";
+          for (const std::string &kernel : gate.kyxcKernels)
+            llvm::errs() << "[CompilerDriver]   KYXC filter: " << kernel
+                         << "\n";
+          for (const std::string &kernel : gate.oihwFallbacks)
+            llvm::errs() << "[CompilerDriver]   KYXC no row, OIHW filter: "
+                         << kernel << "\n";
+        }
+        if (!fusionReportPath.empty()) {
+          std::error_code error;
+          std::unique_ptr<llvm::raw_fd_ostream> file;
+          if (fusionReportPath != "-")
+            file = std::make_unique<llvm::raw_fd_ostream>(
+                fusionReportPath, error, llvm::sys::fs::OF_Append);
+          if (!error)
+            (file ? *file : llvm::errs())
+                << llvm::json::Value(llvm::json::Object{
+                       {"kind", "layout"},
+                       {"name", "channels_last"},
+                       {"mode", channelsLast.perEdge ? "edge" : "model"},
+                       {"decision", decision},
+                       {"edges", static_cast<int64_t>(gate.edges)},
+                       {"kept", static_cast<int64_t>(gate.edgesKept)},
+                       {"changed", static_cast<int64_t>(gate.changedKernels)},
+                       {"checked", static_cast<int64_t>(gate.keysChecked)},
+                       {"missing",
+                        static_cast<int64_t>(gate.keysWithoutRows.size())},
+                       {"rounds", static_cast<int64_t>(gate.rounds)},
+                       {"gate_ms", gate.gateMs},
+                       {"nhwc_edges", llvm::json::Array(gate.keptEdges)},
+                       {"kyxc", layoutOptions.kyxcFilters},
+                       {"kyxc_kernels", llvm::json::Array(gate.kyxcKernels)},
+                       {"oihw_fallbacks",
+                        llvm::json::Array(gate.oihwFallbacks)},
+                       {"keys_without_rows",
+                        llvm::json::Array(gate.keysWithoutRows)}})
+                << "\n";
+        }
+        mlir::hip::addRocMlirFusionReportPass(fusePm, fusionReportPath);
+      } else {
+        mlir::hip::RocMlirChannelsLastPassOptions channelsLastPass;
+        channelsLastPass.minSpatial = channelsLast.minSpatial;
+        channelsLastPass.kyxc = layoutOptions.kyxcFilters;
+        channelsLastPass.memorySources = true;
+        channelsLastPass.accelTypes.assign(accelTypes.begin(),
+                                           accelTypes.end());
+        mlir::hip::addRocMlirFusionPasses(fusePm, fuseOpts, fusionReportPath,
+                                          winograd, attentionOpts,
+                                          channelsLastPass);
+      }
       if (mlir::failed(fusePm.run(module))) {
         error_message = "rocMLIR fusion passes failed";
         return false;
