@@ -59,6 +59,24 @@ __device__ inline void hc_quant32(float v, int64_t k, int8_t *__restrict__ a_qua
     a_scale[k >> 5] = (gmax > 0.0f) ? (gmax * (1.0f / 127.0f)) : 1.0f;
 }
 
+// Block `b` of `nb` extra blocks reads its share of two ranges (the head of the
+// next GEMV's weights and of its scales) so they are cached when it starts. The
+// values feed an empty asm only to keep the loads.
+__device__ inline void hc_prefetch(int64_t b, int64_t nb, const uint4 *w,
+                                   int64_t wn, const uint4 *s, int64_t sn) {
+  const int64_t stride = nb * blockDim.x;
+  unsigned acc = 0;
+  for (int64_t i = b * blockDim.x + threadIdx.x; i < wn; i += stride) {
+    const uint4 v = w[i];
+    acc ^= v.x ^ v.y ^ v.z ^ v.w;
+  }
+  for (int64_t i = b * blockDim.x + threadIdx.x; i < sn; i += stride) {
+    const uint4 v = s[i];
+    acc ^= v.x ^ v.y ^ v.z ^ v.w;
+  }
+  asm volatile("" ::"v"(acc));
+}
+
 // QUANT (fp16, hidden % 32 == 0) also writes the output quantized with
 // hc_quant32: thread i owns element i, so 32 aligned lanes own one group.
 template <typename T, bool QUANT = false>
@@ -343,8 +361,14 @@ __global__ void __launch_bounds__(kPostNormWideThreads)
         T *__restrict__ normed, int64_t rows, int64_t branches, int64_t hidden,
         int feature_gate, int gate_activation, float epsilon,
         int8_t *__restrict__ a_quant = nullptr,
-        float *__restrict__ a_scale = nullptr) {
+        float *__restrict__ a_scale = nullptr, const uint4 *pf_w = nullptr,
+        int64_t pf_wn = 0, const uint4 *pf_s = nullptr, int64_t pf_sn = 0) {
   constexpr int NT = kPostNormWideThreads;
+  if (static_cast<int64_t>(blockIdx.x) >= rows * branches) {
+    hc_prefetch(blockIdx.x - rows * branches,
+                gridDim.x - rows * branches, pf_w, pf_wn, pf_s, pf_sn);
+    return;
+  }
   const int64_t branch_row = static_cast<int64_t>(blockIdx.x);
   const int64_t row = branch_row / branches;
   const int64_t c = branch_row - row * branches;
@@ -520,9 +544,19 @@ __global__ void hip_hc_post_mix_norm_row_kernel(
   }
 }
 
+// Extra blocks that read a prefetch of `bytes` in all: about ten thousand
+// threads, each a few strided 16-byte loads, read 1 MB inside a ~6 us kernel
+// without lengthening it (decode GEMV micro-benchmark).
+constexpr int64_t kPrefetchThreads = 10240;
+inline int64_t prefetch_blocks(int64_t bytes, int threads) {
+  return bytes > 0 ? (kPrefetchThreads + threads - 1) / threads : 0;
+}
+
 // Launches the wide kernel when the call has few enough (row, branch) pairs
-// and hidden fits 4 elements per thread; false leaves it to the 256-thread
+// and hidden fits 5 elements per thread; false leaves it to the 256-thread
 // kernel. QUANT needs hidden % 32 == 0 so 32 aligned lanes own one group.
+// pf_w / pf_s (bytes, 16-byte aligned) add blocks that read them; see
+// hip_hyper_connection_post_mix_norm_quant_prefetch.
 template <typename T, bool QUANT>
 bool launch_post_norm_wide(hipStream_t stream, const void *streams,
                            const void *block_output, const void *gate,
@@ -530,12 +564,16 @@ bool launch_post_norm_wide(hipStream_t stream, const void *streams,
                            void *residual, void *normed, int64_t rows,
                            int64_t branches, int64_t hidden, int feature_gate,
                            int gate_activation, float epsilon,
-                           void *a_quant = nullptr, void *a_scale = nullptr) {
+                           void *a_quant = nullptr, void *a_scale = nullptr,
+                           const void *pf_w = nullptr, int64_t pf_w_bytes = 0,
+                           const void *pf_s = nullptr, int64_t pf_s_bytes = 0) {
   const int64_t blocks = rows * branches;
   if (blocks <= 0 || blocks > kPostNormWideMaxBlocks)
     return false;
+  const int64_t pf_blocks =
+      pf_w ? prefetch_blocks(pf_w_bytes, kPostNormWideThreads) : 0;
   auto go = [&](auto kernel) {
-    hipLaunchKernelGGL(kernel, dim3(static_cast<unsigned>(blocks)),
+    hipLaunchKernelGGL(kernel, dim3(static_cast<unsigned>(blocks + pf_blocks)),
                        dim3(kPostNormWideThreads), 0, stream,
                        static_cast<const T *>(streams),
                        static_cast<const T *>(block_output),
@@ -545,7 +583,11 @@ bool launch_post_norm_wide(hipStream_t stream, const void *streams,
                        static_cast<T *>(normed), rows, branches, hidden,
                        feature_gate, gate_activation, epsilon,
                        static_cast<int8_t *>(a_quant),
-                       static_cast<float *>(a_scale));
+                       static_cast<float *>(a_scale),
+                       static_cast<const uint4 *>(pf_w),
+                       pf_blocks ? pf_w_bytes / 16 : 0,
+                       static_cast<const uint4 *>(pf_s),
+                       pf_blocks && pf_s ? pf_s_bytes / 16 : 0);
     return true;
   };
   constexpr int64_t NT = kPostNormWideThreads;
@@ -557,6 +599,8 @@ bool launch_post_norm_wide(hipStream_t stream, const void *streams,
     return go(hip_hc_post_mix_norm_wide_kernel<T, 3, QUANT>);
   if (hidden <= 4 * NT)
     return go(hip_hc_post_mix_norm_wide_kernel<T, 4, QUANT>);
+  if (hidden <= 5 * NT)
+    return go(hip_hc_post_mix_norm_wide_kernel<T, 5, QUANT>);
   return false;
 }
 
@@ -838,6 +882,9 @@ __global__ __launch_bounds__(kUpPreMixMaxThreads) void hip_hc_up_pre_mix_kernel(
   float *s_gate = s_part + R * items;
   float *s_streams = s_gate + R * cols;
   const int k_blocks = (K + (1 << bs_shift) - 1) >> bs_shift;
+  // 16-byte chunks per packed column; a padded last block makes it more than
+  // ch.
+  const int row_chunks = k_blocks << (bs_shift - 5);
   const int h0 = blockIdx.x * 32;
   const int64_t n_cols = static_cast<int64_t>(branches) * hidden;
 
@@ -862,7 +909,7 @@ __global__ __launch_bounds__(kUpPreMixMaxThreads) void hip_hc_up_pre_mix_kernel(
       const int col = item / ch;
       const int c = item - col * ch;
       const int64_t n = static_cast<int64_t>(col >> 5) * hidden + h0 + (col & 31);
-      b[it] = reinterpret_cast<const uint4 *>(weights)[n * ch + c];
+      b[it] = reinterpret_cast<const uint4 *>(weights)[n * row_chunks + c];
       sv[it] = __half2float(scales[n * k_blocks + ((c * 32) >> bs_shift)]);
     }
   }
@@ -1005,7 +1052,7 @@ extern "C" int hip_hyper_connection_up_pre_mix(
       K > kUpPreMixMaxK || branches < 1 || branches > kUpPreMixMaxBranches ||
       hidden < 32 || hidden % 32 != 0 ||
       branches * (K / 32) * 32 > kUpPreMixMaxItems || block_size < 32 ||
-      (block_size & (block_size - 1)) || K % block_size != 0)
+      (block_size & (block_size - 1)))
     return static_cast<int>(hipErrorInvalidValue);
   const int items = static_cast<int>(branches * K);
   const int cols = static_cast<int>(branches * 32);
@@ -1062,6 +1109,20 @@ extern "C" int hip_hyper_connection_post_mix_norm_quant(
     void *residual, void *normed, int64_t rows, int64_t branches,
     int64_t hidden, int feature_gate, int gate_activation, float epsilon,
     void *a_quant, void *a_scale) {
+  return hip_hyper_connection_post_mix_norm_quant_prefetch(
+      stream, streams, block_output, gate, stream_mix, scale, residual, normed,
+      rows, branches, hidden, feature_gate, gate_activation, epsilon, a_quant,
+      a_scale, nullptr, 0, nullptr, 0);
+}
+
+extern "C" int hip_hyper_connection_post_mix_norm_quant_prefetch(
+    void *stream, const void *streams, const void *block_output,
+    const void *gate, const void *stream_mix, const void *scale,
+    void *residual, void *normed, int64_t rows, int64_t branches,
+    int64_t hidden, int feature_gate, int gate_activation, float epsilon,
+    void *a_quant, void *a_scale, const void *prefetch_w,
+    int64_t prefetch_w_bytes, const void *prefetch_s,
+    int64_t prefetch_s_bytes) {
   if (!streams || !block_output || !gate || !scale || !residual || !normed ||
       !a_quant || !a_scale || branches <= 0 || hidden <= 0 ||
       !hip_norm_quant_supported(rows, branches * hidden, 32))
@@ -1084,7 +1145,8 @@ extern "C" int hip_hyper_connection_post_mix_norm_quant(
   if (!launch_post_norm_wide<__half, true>(
           hip_stream, streams, block_output, gate, stream_mix, scale, residual,
           normed, rows, branches, hidden, feature_gate, gate_activation,
-          epsilon, a_quant, a_scale))
+          epsilon, a_quant, a_scale, prefetch_w, prefetch_w_bytes, prefetch_s,
+          prefetch_s_bytes))
     hipLaunchKernelGGL(
         HIP_KERNEL_NAME(hip_hc_post_mix_norm_kernel<__half, true>),
         dim3(static_cast<unsigned>(rows * branches)), dim3(256), 0, hip_stream,

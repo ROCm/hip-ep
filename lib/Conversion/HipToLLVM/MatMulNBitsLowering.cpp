@@ -176,11 +176,6 @@ struct MatMulNBitsGroupOpLowering
     if (nseg < 1 || nseg > kMaxSegments)
       return rewriter.notifyMatchFailure(op, "unsupported segment count");
 
-    // Bytes per weight row of each per-member operand, for row_offsets.
-    int64_t kBlocks = (op.getK() + op.getBlockSize() - 1) / op.getBlockSize();
-    int64_t rowBytes[3] = {kBlocks * op.getBlockSize() * op.getBits() / 8,
-                           kBlocks * op.getScaleElemSize(),
-                           (kBlocks * op.getBits() + 7) / 8};
     std::optional<ArrayRef<int64_t>> rowOffsets = op.getRowOffsets();
     Type i8Type = rewriter.getI8Type();
     auto segmentPtr = [&](ValueRange vals, int64_t i, int operand) -> Value {
@@ -190,6 +185,12 @@ struct MatMulNBitsGroupOpLowering
       if (operand >= 3 || !rowOffsets || i >= nseg ||
           i >= static_cast<int64_t>(vals.size()) || (*rowOffsets)[i] == 0)
         return ptr;
+      // Bytes per row of member i's weight, scales or zero points.
+      int64_t bs = op.getMemberBlockSize(i);
+      int64_t kBlocks = (op.getK() + bs - 1) / bs;
+      int64_t rowBytes[3] = {kBlocks * bs * op.getBits() / 8,
+                             kBlocks * op.getScaleElemSize(),
+                             (kBlocks * op.getBits() + 7) / 8};
       // An SSA index: a constant GEPArg holds only 29 signed bits, which a
       // row offset into a large weight can exceed.
       return LLVM::GEPOp::create(rewriter, loc, ptrType, i8Type, ptr,
@@ -228,12 +229,19 @@ struct MatMulNBitsGroupOpLowering
       args.push_back(
           createI64Const(i < nseg ? cast<IntegerAttr>(nAttr[i]).getInt() : 0));
     }
-    // M, K, batch_count, bits, block_size, elem_size, scale_elem_size,
-    // epilogue
-    paramTypes.append(8, i64Type);
+    // M, K, batch_count, bits
+    paramTypes.append(4, i64Type);
     args.append({m, createI64Const(op.getK()), batch,
-                 createI64Const(op.getBits()),
-                 createI64Const(op.getBlockSize()), createI64Const(elemSize),
+                 createI64Const(op.getBits())});
+    // block_size of each segment
+    for (int64_t i = 0; i < kMaxSegments; ++i) {
+      paramTypes.push_back(i64Type);
+      args.push_back(
+          createI64Const(op.getMemberBlockSize(i < nseg ? i : 0)));
+    }
+    // elem_size, scale_elem_size, epilogue
+    paramTypes.append(3, i64Type);
+    args.append({createI64Const(elemSize),
                  createI64Const(op.getScaleElemSize()),
                  createI64Const(op.getEpilogue())});
     // a_quant, a_scale

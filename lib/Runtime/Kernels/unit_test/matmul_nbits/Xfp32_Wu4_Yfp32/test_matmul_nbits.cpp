@@ -679,7 +679,7 @@ static bool runOne(const Case& c, int idx, const hipdnn_ep_test::timing::RankRow
   void* dp4a_scratch = nullptr;
   const size_t scale_offset = (static_cast<size_t>(c.M) * c.K + 63) & ~size_t(63);
   if (c.route == 1)
-    HIP_CHECK(hipMalloc(&dp4a_scratch, scale_offset + static_cast<size_t>(c.M) * ((c.K + c.gs - 1) / c.gs) * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dp4a_scratch, scale_offset + static_cast<size_t>(c.M) * (c.K / 32) * sizeof(float)));
   const void* active_zeros = c.route == 1 ? zero_u8 : static_cast<void*>(dZ);
   const size_t zero_bytes = c.zero ? d.zeros.size() * (c.route == 1 ? 1 : sizeof(__half)) : 0;
   auto invoke = [&](const void* b, const void* scales, const void* zeros) {

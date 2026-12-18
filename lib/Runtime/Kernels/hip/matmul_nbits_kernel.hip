@@ -1408,6 +1408,8 @@ void matmul_nbits_gemv_dp4a_kernel(
     const int64_t m0     = static_cast<int64_t>(blockIdx.y) * TILE_M;
     const int     tid    = threadIdx.x;
     const int64_t k_blocks = (K + block_size - 1) / block_size;
+    // A padded last block makes a weight row longer than K / 2 bytes.
+    const int64_t b_row_bytes = k_blocks * (block_size / 2);
     const int     bs_shift =
         __builtin_ctzll(static_cast<unsigned long long>(block_size));
     const bool has_zp = (zp != nullptr);
@@ -1429,7 +1431,7 @@ void matmul_nbits_gemv_dp4a_kernel(
             int64_t n  = n_base + tn;
             int64_t sn = (n < N) ? n : 0;
             n_idx[tn]  = sn;
-            b_base_arr[tn] = B + sn * (K / 2);
+            b_base_arr[tn] = B + sn * b_row_bytes;
             s_rows[tn] = scales + sn * k_blocks;
         }
     }
@@ -1439,7 +1441,7 @@ void matmul_nbits_gemv_dp4a_kernel(
     };
     auto b_ptr = [&](int tn) __attribute__((always_inline)) -> const uint8_t* {
         if constexpr (TILE_M == 1) return b_base_arr[tn];
-        else return B + col_idx(tn) * (K / 2);
+        else return B + col_idx(tn) * b_row_bytes;
     };
     auto s_ptr = [&](int tn) __attribute__((always_inline)) -> const __half* {
         if constexpr (TILE_M == 1) return s_rows[tn];
@@ -1470,7 +1472,7 @@ void matmul_nbits_gemv_dp4a_kernel(
         for (int tm = 0; tm < TILE_M; tm++) {
             const int64_t m = m0 + ((TILE_M == 1 || tm < rows) ? tm : 0);
             const int8_t* aq = a_qb + m * K + static_cast<int64_t>(idx) * 32;
-            a_sc[tm] = a_scale[m * k_blocks + grp];
+            a_sc[tm] = a_scale[m * num_u128 + idx];
 #pragma unroll
             for (int j = 0; j < 4; j++) {
                 a_lo[tm][j] = *reinterpret_cast<const int*>(aq + j * 8);
@@ -3328,11 +3330,8 @@ void matmul_nbits_gemv_dp4a_smallk_kernel(
     const int* a_words = reinterpret_cast<const int*>(a_qb);
     for (int i = tid; i < M * (K / 4); i += kDp4aSmallKThreads)
         s_a[i] = a_words[i];
-    for (int i = tid; i < M * chunks; i += kDp4aSmallKThreads) {
-        const int r = i / chunks;
-        const int c = i - r * chunks;
-        s_sc[i] = a_scale[r * k_blocks + ((c * 32) >> bs_shift)];
-    }
+    for (int i = tid; i < M * chunks; i += kDp4aSmallKThreads)
+        s_sc[i] = a_scale[i];
     __syncthreads();
     for (int i = tid; i < M * chunks; i += kDp4aSmallKThreads) {
         int s = 0;
@@ -3345,7 +3344,8 @@ void matmul_nbits_gemv_dp4a_smallk_kernel(
 
     const int n = blockIdx.x * kDp4aSmallKThreads + tid;
     if (n >= N) return;
-    const uint8_t* b_col = B + static_cast<int64_t>(n) * (K / 2);
+    const uint8_t* b_col =
+        B + static_cast<int64_t>(n) * k_blocks * (block_size / 2);
     const __half*  s_col = scales + static_cast<int64_t>(n) * k_blocks;
     const uint8_t* z_col = zp ? zp + static_cast<int64_t>(n) * k_blocks : nullptr;
 
@@ -3439,6 +3439,9 @@ void matmul_nbits_gemv_m1_smallk_kernel(
     const int threads  = kM1SmallKCols * ch;
     const int tid      = threadIdx.x;
     const int k_blocks = (K + (1 << bs_shift) - 1) >> bs_shift;
+    // 16-byte chunks per packed column; a padded last block makes it more
+    // than K / 32.
+    const int row_chunks = k_blocks << (bs_shift - 5);
     for (int i = tid; i < K; i += threads)
         s_a[i] = A[i];
 
@@ -3449,7 +3452,7 @@ void matmul_nbits_gemv_m1_smallk_kernel(
     float sv = 0.0f, zv = 8.0f;
     if (n < N) {
         b = reinterpret_cast<const uint4*>(B)[
-            static_cast<int64_t>(blockIdx.x) * threads + tid];
+            static_cast<int64_t>(n) * row_chunks + c];
         const int64_t g = static_cast<int64_t>(n) * k_blocks + ((c * 32) >> bs_shift);
         sv = static_cast<float>(scales[g]);
         if (zp) zv = static_cast<float>(zp[g]);
@@ -3492,11 +3495,8 @@ extern "C" int hip_matmul_nbits_m1_smallk(
     int64_t N, int64_t K, int64_t block_size)
 {
     if (!m1SmallKEnabled()) return hipErrorNotSupported;
-    // A column's weights are read as K / 2 contiguous bytes, which is the
-    // packed row only when block_size divides K.
     if (K < 32 || K % 32 != 0 || K > kM1SmallKMaxK || N < 1 ||
-        block_size < 32 || (block_size & (block_size - 1)) ||
-        K % block_size != 0)
+        block_size < 32 || (block_size & (block_size - 1)))
         return hipErrorInvalidValue;
     const int ch = static_cast<int>(K / 32);
     (void)hipGetLastError();
@@ -3515,16 +3515,19 @@ extern "C" int hip_matmul_nbits_m1_smallk(
     return hipGetLastError();
 }
 
-// Per-group int8 quantization of M activation rows, the first launch of every
-// dp4a matmul: one thread per (row, K-group) for block_size 32, else one
-// 128-thread block per (K-group, row) (bs in {64, 128, 256}). Both write the
-// same bytes.
+// Int8 quantization of M activation rows, the first launch of every dp4a
+// matmul. Activations are quantized per 32 elements whatever the weight block
+// size: the kernels apply the activation and weight scales separately per 32
+// elements, so a finer activation group costs nothing there, and one layout
+// lets producers that write it (norm, hyper-connection) feed any weight block
+// size. One thread per (row, group), or one 128-thread block per (group, row)
+// with HIPDNN_EP_MATMUL_DP4A_QUANT_G=0; both write the same bytes.
 static void launchDp4aQuantAct(hipStream_t stream, const __half* A,
-                               int8_t* a_qb, float* a_sc, int64_t M, int64_t K,
-                               int64_t block_size)
+                               int8_t* a_qb, float* a_sc, int64_t M, int64_t K)
 {
-    const int64_t k_blocks = (K + block_size - 1) / block_size;
-    if (block_size == 32 && dp4aQuantPerGroup()) {
+    constexpr int64_t block_size = 32;
+    const int64_t k_blocks = K / block_size;
+    if (dp4aQuantPerGroup()) {
         const int64_t groups = M * k_blocks;
         const unsigned bt = groups < 64 ? 32u : 64u;
         hipLaunchKernelGGL(matmul_nbits_quant_act_i8_g32_kernel,
@@ -3548,7 +3551,7 @@ static void launchDp4aQuantAct(hipStream_t stream, const __half* A,
 //   zp_u8      : pre-unpacked uint8 zero points [N, k_blocks] or nullptr (sym)
 //   out        : fp16 [M, N]
 //   a_qb_scratch/a_scale_scratch : per-session scratch, caller-sized to
-//       >= M*K bytes and >= M*k_blocks floats respectively.
+//       >= M*K bytes and >= M*K/32 floats respectively.
 // Returns hip status (hipSuccess on success). K must be a multiple of 32.
 extern "C" int hip_matmul_nbits_dp4a(
     void* stream_v,
@@ -3572,7 +3575,7 @@ extern "C" int hip_matmul_nbits_dp4a(
 
     // Step 1: dynamic per-group int8 quantization of the activations.
     (void)hipGetLastError();
-    launchDp4aQuantAct(stream, Ah, a_qb, a_sc, M, K, block_size);
+    launchDp4aQuantAct(stream, Ah, a_qb, a_sc, M, K);
 
     // Step 2: dp4a GEMV. Small K at 2..8 rows takes the column-per-thread
     // kernel (see dp4aUseSmallK); M == 1 stays on the single-row launcher and
@@ -3636,6 +3639,8 @@ struct Dp4aGroupArgs {
     int64_t        N[HIP_MATMUL_GROUP_MAX_SEGMENTS];
     // Exclusive end of each segment's column tiles along blockIdx.x.
     int            tile_end[HIP_MATMUL_GROUP_MAX_SEGMENTS];
+    // log2 of each segment's block_size; equal for the SiLU pair.
+    int            bs_shift[HIP_MATMUL_GROUP_MAX_SEGMENTS];
     int            nseg;
 };
 
@@ -3663,7 +3668,7 @@ __global__ __attribute__((amdgpu_waves_per_eu(1, 16)))
 void matmul_nbits_gemv_dp4a_group_kernel(
     const int8_t* __restrict__ a_qb,
     const float*  __restrict__ a_scale,
-    Dp4aGroupArgs g, int64_t K, int64_t block_size)
+    Dp4aGroupArgs g, int64_t K)
 {
     constexpr bool kSilu = (EPI == HIP_MATMUL_GROUP_EPI_SILU_MUL);
     constexpr int  NCOL  = kSilu ? 2 * TILE_N : TILE_N;
@@ -3679,9 +3684,8 @@ void matmul_nbits_gemv_dp4a_group_kernel(
     const int64_t N        = dp4aGroupPick(g.N, seg);
     const int64_t n_base   = static_cast<int64_t>(tile) * TILE_N;
     const int     tid      = threadIdx.x;
-    const int64_t k_blocks = (K + block_size - 1) / block_size;
-    const int     bs_shift =
-        __builtin_ctzll(static_cast<unsigned long long>(block_size));
+    const int     bs_shift = dp4aGroupPick(g.bs_shift, seg);
+    const int64_t k_blocks = K >> bs_shift;
 
     const uint8_t* b_rows[NCOL];
     const __half*  s_rows[NCOL];
@@ -3706,7 +3710,7 @@ void matmul_nbits_gemv_dp4a_group_kernel(
     for (int idx = tid; idx < num_u128; idx += BLOCK_SIZE) {
         const int grp = (idx * 32) >> bs_shift;
         const int8_t* aq = a_qb + static_cast<int64_t>(idx) * 32;
-        const float a_sc = a_scale[grp];
+        const float a_sc = a_scale[idx];
         int a_lo[4], a_hi[4];
 #pragma unroll
         for (int j = 0; j < 4; j++) {
@@ -3794,7 +3798,7 @@ void matmul_nbits_gemv_dp4a_group_kernel(
 template <int BS, int TN, int EPI, bool HAS_ZP>
 static void launchDp4aGroupKernel(hipStream_t stream, const int8_t* a_qb,
                                   const float* a_sc, Dp4aGroupArgs g,
-                                  int64_t K, int64_t bs)
+                                  int64_t K)
 {
     int tiles = 0;
     if (EPI == HIP_MATMUL_GROUP_EPI_SILU_MUL) {
@@ -3808,7 +3812,7 @@ static void launchDp4aGroupKernel(hipStream_t stream, const int8_t* a_qb,
     hipLaunchKernelGGL(
         HIP_KERNEL_NAME(matmul_nbits_gemv_dp4a_group_kernel<BS, TN, EPI, HAS_ZP>),
         dim3(static_cast<unsigned>(tiles)), dim3(BS), 0, stream, a_qb, a_sc,
-        g, K, bs);
+        g, K);
 }
 
 // The config id indexes kGemvConfigs. The SiLU epilogue computes two columns
@@ -3816,14 +3820,13 @@ static void launchDp4aGroupKernel(hipStream_t stream, const int8_t* a_qb,
 template <int EPI, bool HAS_ZP>
 static void launchDp4aGroupConfig(int config_id, hipStream_t stream,
                                   const int8_t* a_qb, const float* a_sc,
-                                  const Dp4aGroupArgs& g, int64_t K, int64_t bs)
+                                  const Dp4aGroupArgs& g, int64_t K)
 {
 #define DP4A_GROUP_CASE(ID, BS, TN)                                            \
     case ID: {                                                                 \
         constexpr int kTn =                                                    \
             (EPI == HIP_MATMUL_GROUP_EPI_SILU_MUL && TN > 1) ? TN / 2 : TN;    \
-        launchDp4aGroupKernel<BS, kTn, EPI, HAS_ZP>(stream, a_qb, a_sc, g, K,  \
-                                                    bs);                       \
+        launchDp4aGroupKernel<BS, kTn, EPI, HAS_ZP>(stream, a_qb, a_sc, g, K); \
     } break
 
     switch (config_id) {
@@ -3851,24 +3854,51 @@ static void launchDp4aGroupConfig(int config_id, hipStream_t stream,
 
 static void launchDp4aGroup(int config_id, int epilogue, hipStream_t stream,
                             const int8_t* a_qb, const float* a_sc,
-                            const Dp4aGroupArgs& g, int64_t K, int64_t bs)
+                            const Dp4aGroupArgs& g, int64_t K)
 {
     const bool silu = (epilogue == HIP_MATMUL_GROUP_EPI_SILU_MUL);
     if (silu && g.zp[0])
         launchDp4aGroupConfig<HIP_MATMUL_GROUP_EPI_SILU_MUL, true>(
-            config_id, stream, a_qb, a_sc, g, K, bs);
+            config_id, stream, a_qb, a_sc, g, K);
     else if (silu)
         launchDp4aGroupConfig<HIP_MATMUL_GROUP_EPI_SILU_MUL, false>(
-            config_id, stream, a_qb, a_sc, g, K, bs);
+            config_id, stream, a_qb, a_sc, g, K);
     else if (g.zp[0])
         launchDp4aGroupConfig<HIP_MATMUL_GROUP_EPI_CONCAT, true>(
-            config_id, stream, a_qb, a_sc, g, K, bs);
+            config_id, stream, a_qb, a_sc, g, K);
     else
         launchDp4aGroupConfig<HIP_MATMUL_GROUP_EPI_CONCAT, false>(
-            config_id, stream, a_qb, a_sc, g, K, bs);
+            config_id, stream, a_qb, a_sc, g, K);
 }
 
-// {epilogue, has_zp, N0, N1, N2, N3 (0 when absent), K, block_size}. A model
+// Fills g.bs_shift from block_size[0..nseg). False unless each is a power of
+// two >= 32 dividing K, equal for the SiLU pair, whose block computes both
+// weights' columns in one K step.
+static bool dp4aGroupBlockShifts(Dp4aGroupArgs& g, int nseg, int64_t K,
+                                 const int64_t* block_size, int epilogue)
+{
+    if (!block_size)
+        return false;
+    for (int s = 0; s < nseg; s++) {
+        const int64_t bs = block_size[s];
+        if (bs < 32 || (bs & (bs - 1)) || K % bs != 0)
+            return false;
+        g.bs_shift[s] = __builtin_ctzll(static_cast<unsigned long long>(bs));
+    }
+    return epilogue != HIP_MATMUL_GROUP_EPI_SILU_MUL || nseg < 2 ||
+           g.bs_shift[0] == g.bs_shift[1];
+}
+
+// Every segment's log2 block_size, a byte each, for the tuning key.
+static int64_t dp4aGroupShiftKey(const Dp4aGroupArgs& g)
+{
+    int64_t key = 0;
+    for (int s = 0; s < g.nseg; s++)
+        key |= static_cast<int64_t>(g.bs_shift[s]) << (8 * s);
+    return key;
+}
+
+// {epilogue, has_zp, N0, N1, N2, N3 (0 when absent), K, block sizes}. A model
 // has a few group shapes, and the lookup runs on every grouped launch, so this
 // is a linear scan over trivially comparable keys rather than a string-keyed
 // map.
@@ -3887,9 +3917,11 @@ static const int* findDp4aGroupConfig(const Dp4aGroupKey& key) {
 // HIPDNN_EP_MATMUL_DP4A_CFG takes the seed as is, as it pins every other dp4a
 // GEMV. Otherwise the candidates are timed, in lookup mode too: the LUT has no
 // group shapes, and decode measured slower on the seed alone than on the timed
-// pick. Another config replaces the seed only when at least 5% faster, so a
-// shape whose candidates time within noise keeps the same config, and the same
-// summation order, from run to run. Segment order follows the graph, so the
+// pick. Candidates keep the seed's block size and vary only tile_n: the block
+// size alone fixes the summation order, so a timing that differs from run to
+// run (other load, pinned clocks under a profiler) changes speed, never the
+// result. Another config replaces the seed only when at least 5% faster.
+// Segment order follows the graph, so the
 // seed is the widest segment's rather than the first's: a narrow first
 // segment's config can leave the whole group slow yet under the 0.1 ms
 // floor below, where no candidate is timed.
@@ -3908,11 +3940,11 @@ static const int* findDp4aGroupConfig(const Dp4aGroupKey& key) {
 //    timer's noise is comparable to the differences being ranked.
 static int getOrTuneDp4aGroupConfig(hipStream_t stream, const int8_t* a_qb,
                                     const float* a_sc, const Dp4aGroupArgs& g,
-                                    int64_t K, int64_t bs, int epilogue)
+                                    int64_t K, int epilogue)
 {
     const Dp4aGroupKey key{epilogue, g.zp[0] != nullptr, g.N[0], g.N[1],
                            g.nseg > 2 ? g.N[2] : 0, g.nseg > 3 ? g.N[3] : 0,
-                           K, bs};
+                           K, dp4aGroupShiftKey(g)};
     {
         std::lock_guard<std::mutex> lock(dp4a_group_tune_mutex);
         if (const int* hit = findDp4aGroupConfig(key))
@@ -3923,6 +3955,7 @@ static int getOrTuneDp4aGroupConfig(hipStream_t stream, const int8_t* a_qb,
     for (int s = 1; s < g.nseg; s++)
         if (g.N[s] > g.N[w])
             w = s;
+    const int64_t bs = int64_t{1} << g.bs_shift[w];
     const int seed = getOrTuneDp4aConfig(stream, a_qb, a_sc, g.B[w],
                                          g.scales[w], g.zp[w], nullptr,
                                          g.out[w], g.N[w], K, bs);
@@ -3948,7 +3981,7 @@ static int getOrTuneDp4aGroupConfig(hipStream_t stream, const int8_t* a_qb,
     auto time_once = [&](int cid) {
         gemvEvictRead(evict, ts);
         hipEventRecord(ev0, ts);
-        launchDp4aGroup(cid, epilogue, ts, a_qb, a_sc, g, K, bs);
+        launchDp4aGroup(cid, epilogue, ts, a_qb, a_sc, g, K);
         hipEventRecord(ev1, ts);
         hipEventSynchronize(ev1);
         float ms = 0.0f;
@@ -3957,7 +3990,7 @@ static int getOrTuneDp4aGroupConfig(hipStream_t stream, const int8_t* a_qb,
     };
 
     settleClock(ev0, ev1, ts, [&] {
-        launchDp4aGroup(seed, epilogue, ts, a_qb, a_sc, g, K, bs);
+        launchDp4aGroup(seed, epilogue, ts, a_qb, a_sc, g, K);
     });
     constexpr int kSeedSamples = 9;
     float seed_samples[kSeedSamples];
@@ -3975,6 +4008,8 @@ static int getOrTuneDp4aGroupConfig(hipStream_t stream, const int8_t* a_qb,
     std::vector<int> cand{seed};
     if (seed_samples[kSeedSamples / 2] >= 0.1f) {
         for (int cid = 0; cid < kNumGemvConfigs; cid++) {
+            if (kGemvConfigs[cid].threads != kGemvConfigs[seed].threads)
+                continue;
             bool dup = false;
             for (int c : cand)
                 dup = dup || kernel_id(c) == kernel_id(cid);
@@ -3991,7 +4026,7 @@ static int getOrTuneDp4aGroupConfig(hipStream_t stream, const int8_t* a_qb,
         const int nc = static_cast<int>(cand.size());
         std::vector<float> samples(static_cast<size_t>(nc) * kRounds);
         for (int c : cand)
-            launchDp4aGroup(c, epilogue, ts, a_qb, a_sc, g, K, bs);
+            launchDp4aGroup(c, epilogue, ts, a_qb, a_sc, g, K);
         for (int r = 0; r < kRounds; r++)
             for (int j = 0; j < nc; j++) {
                 const int c = (j + r) % nc;
@@ -4038,11 +4073,11 @@ static int getOrTuneDp4aGroupConfig(hipStream_t stream, const int8_t* a_qb,
 
     MATMUL_NBITS_AUTOTUNE_LOG(
         "[custom_kernels] dp4a group autotune: epi=%d zp=%d "
-        "N=%lld+%lld+%lld+%lld K=%lld bs=%lld seed config[%d] %.4f ms -> "
-        "config[%d] threads=%d tile_n=%d %.4f ms\n",
+        "N=%lld+%lld+%lld+%lld K=%lld bs_shift=0x%llx seed config[%d] %.4f ms "
+        "-> config[%d] threads=%d tile_n=%d %.4f ms\n",
         epilogue, static_cast<int>(key[1]), (long long)key[2],
         (long long)key[3], (long long)key[4], (long long)key[5],
-        (long long)K, (long long)bs, seed, seed_ms, best_id,
+        (long long)K, (long long)key[7], seed, seed_ms, best_id,
         kGemvConfigs[best_id].threads, kGemvConfigs[best_id].tile_n,
         best_id == seed ? seed_ms : best_ms);
 
@@ -4071,13 +4106,15 @@ extern "C" int hip_matmul_nbits_quant_act_i8(
 extern "C" int hip_matmul_nbits_dp4a_group(
     void* stream_v, const void* A, int nseg, const void* const* B,
     const void* const* scales, const void* const* zp_u8, void* const* out,
-    const int64_t* N, int64_t K, int64_t block_size, int epilogue,
+    const int64_t* N, int64_t K, const int64_t* block_size, int epilogue,
     int quantize_a, void* a_qb_scratch, void* a_scale_scratch)
 {
-    // The kernel reads one activation scale per 32-wide K step, indexed by a
-    // shift of block_size.
-    if (K % 32 != 0 || block_size < 32 || (block_size & (block_size - 1)) ||
-        K % block_size != 0 || nseg < 1 || nseg > HIP_MATMUL_GROUP_MAX_SEGMENTS)
+    // The kernel reads one activation scale per 32-wide K step and each
+    // segment's weight scale by a shift of its block_size.
+    if (K % 32 != 0 || nseg < 1 || nseg > HIP_MATMUL_GROUP_MAX_SEGMENTS)
+        return hipErrorInvalidValue;
+    Dp4aGroupArgs g{};
+    if (!dp4aGroupBlockShifts(g, nseg, K, block_size, epilogue))
         return hipErrorInvalidValue;
     if (epilogue == HIP_MATMUL_GROUP_EPI_SILU_MUL && (nseg != 2 || N[0] != N[1]))
         return hipErrorInvalidValue;
@@ -4089,13 +4126,13 @@ extern "C" int hip_matmul_nbits_dp4a_group(
     float*  a_sc = static_cast<float*>(a_scale_scratch);
 
     if (quantize_a) {
-        int rc = hip_matmul_nbits_quant_act_i8(stream_v, A, 1, K, block_size,
-                                               a_qb_scratch, a_scale_scratch);
+        (void)hipGetLastError();
+        launchDp4aQuantAct(stream, static_cast<const __half*>(A), a_qb, a_sc, 1, K);
+        const hipError_t rc = hipGetLastError();
         if (rc != hipSuccess) return rc;
     }
 
     const bool has_zp = zp_u8 && zp_u8[0];
-    Dp4aGroupArgs g{};
     g.nseg = nseg;
     for (int s = 0; s < nseg; s++) {
         g.B[s]      = static_cast<const uint8_t*>(B[s]);
@@ -4107,10 +4144,9 @@ extern "C" int hip_matmul_nbits_dp4a_group(
             return hipErrorInvalidValue;
     }
 
-    const int cfg =
-        getOrTuneDp4aGroupConfig(stream, a_qb, a_sc, g, K, block_size, epilogue);
+    const int cfg = getOrTuneDp4aGroupConfig(stream, a_qb, a_sc, g, K, epilogue);
     (void)hipGetLastError();
-    launchDp4aGroup(cfg, epilogue, stream, a_qb, a_sc, g, K, block_size);
+    launchDp4aGroup(cfg, epilogue, stream, a_qb, a_sc, g, K);
     return hipGetLastError();
 }
 
@@ -4154,7 +4190,7 @@ __attribute__((amdgpu_waves_per_eu(DP4A_WAVES_MIN(TILE_M),
 void matmul_nbits_gemv_dp4a_group_rows_kernel(
     const int8_t* __restrict__ a_qb,
     const float*  __restrict__ a_scale,
-    Dp4aGroupArgs g, int M, int64_t K, int64_t block_size)
+    Dp4aGroupArgs g, int M, int64_t K)
 {
     constexpr int NCOL = SILU ? 2 * TILE_N : TILE_N;
     int tile = static_cast<int>(blockIdx.x);
@@ -4177,9 +4213,8 @@ void matmul_nbits_gemv_dp4a_group_rows_kernel(
 
     const int64_t n_base   = static_cast<int64_t>(tile) * TILE_N;
     const int     tid      = threadIdx.x;
-    const int64_t k_blocks = (K + block_size - 1) / block_size;
-    const int     bs_shift =
-        __builtin_ctzll(static_cast<unsigned long long>(block_size));
+    const int     bs_shift = dp4aGroupPick(g.bs_shift, seg);
+    const int64_t k_blocks = K >> bs_shift;
     const int     rows     = M < TILE_M ? M : TILE_M;
 
     // Columns past N alias the tile's first column and are dropped at the
@@ -4224,7 +4259,7 @@ void matmul_nbits_gemv_dp4a_group_rows_kernel(
         for (int tm = 0; tm < TILE_M; tm++) {
             const int64_t m = (tm < rows) ? tm : 0;
             const int8_t* aq = a_qb + m * K + static_cast<int64_t>(idx) * 32;
-            a_sc[tm] = a_scale[m * k_blocks + grp];
+            a_sc[tm] = a_scale[m * num_u128 + idx];
 #pragma unroll
             for (int j = 0; j < 4; j++) {
                 a_lo[tm][j] = *reinterpret_cast<const int*>(aq + j * 8);
@@ -4342,7 +4377,7 @@ void matmul_nbits_gemv_dp4a_group_rows_kernel(
 template <int BS, int TN, int TM, bool SILU>
 static void launchDp4aGroupRowsKernel(hipStream_t stream, const int8_t* a_qb,
                                       const float* a_sc, Dp4aGroupArgs g,
-                                      int M, int64_t K, int64_t bs)
+                                      int M, int64_t K)
 {
     int tiles = 0;
     if constexpr (SILU) {
@@ -4356,7 +4391,7 @@ static void launchDp4aGroupRowsKernel(hipStream_t stream, const int8_t* a_qb,
     hipLaunchKernelGGL(
         HIP_KERNEL_NAME(matmul_nbits_gemv_dp4a_group_rows_kernel<BS, TN, TM, SILU>),
         dim3(static_cast<unsigned>(tiles)), dim3(BS), 0, stream, a_qb, a_sc,
-        g, M, K, bs);
+        g, M, K);
 }
 
 // tile_m: the smallest of 2, 3, 4, 6, 8 that holds the rows, so the weights
@@ -4370,20 +4405,20 @@ static void launchDp4aGroupRowsKernel(hipStream_t stream, const int8_t* a_qb,
 template <int BS, bool SILU>
 static void launchDp4aGroupRowsTile(hipStream_t stream, const int8_t* a_qb,
                                     const float* a_sc, const Dp4aGroupArgs& g,
-                                    int M, int64_t K, int64_t bs)
+                                    int M, int64_t K)
 {
     static const bool tile3 = dp4aEnvInt("HIPDNN_EP_MATMUL_DP4A_TILE3", 1) != 0;
     constexpr int TN = SILU ? 1 : 2;
     if (M <= 2)
-        launchDp4aGroupRowsKernel<BS, TN, 2, SILU>(stream, a_qb, a_sc, g, M, K, bs);
+        launchDp4aGroupRowsKernel<BS, TN, 2, SILU>(stream, a_qb, a_sc, g, M, K);
     else if (M == 3 && tile3)
-        launchDp4aGroupRowsKernel<BS, TN, 3, SILU>(stream, a_qb, a_sc, g, M, K, bs);
+        launchDp4aGroupRowsKernel<BS, TN, 3, SILU>(stream, a_qb, a_sc, g, M, K);
     else if (M <= 4)
-        launchDp4aGroupRowsKernel<BS, TN, 4, SILU>(stream, a_qb, a_sc, g, M, K, bs);
+        launchDp4aGroupRowsKernel<BS, TN, 4, SILU>(stream, a_qb, a_sc, g, M, K);
     else if (M <= 6)
-        launchDp4aGroupRowsKernel<BS, TN, 6, SILU>(stream, a_qb, a_sc, g, M, K, bs);
+        launchDp4aGroupRowsKernel<BS, TN, 6, SILU>(stream, a_qb, a_sc, g, M, K);
     else
-        launchDp4aGroupRowsKernel<BS, TN, 8, SILU>(stream, a_qb, a_sc, g, M, K, bs);
+        launchDp4aGroupRowsKernel<BS, TN, 8, SILU>(stream, a_qb, a_sc, g, M, K);
 }
 
 // Threads: dp4aRowThreads, the block size the per-segment path launches for
@@ -4397,15 +4432,15 @@ static void launchDp4aGroupRowsTile(hipStream_t stream, const int8_t* a_qb,
 template <bool SILU>
 static void launchDp4aGroupRows(hipStream_t stream, const int8_t* a_qb,
                                 const float* a_sc, const Dp4aGroupArgs& g,
-                                int M, int64_t K, int64_t bs)
+                                int M, int64_t K)
 {
     const int threads = dp4aRowThreads(M, K);
     if (threads == 256)
-        launchDp4aGroupRowsTile<256, SILU>(stream, a_qb, a_sc, g, M, K, bs);
+        launchDp4aGroupRowsTile<256, SILU>(stream, a_qb, a_sc, g, M, K);
     else if (threads == 128)
-        launchDp4aGroupRowsTile<128, SILU>(stream, a_qb, a_sc, g, M, K, bs);
+        launchDp4aGroupRowsTile<128, SILU>(stream, a_qb, a_sc, g, M, K);
     else
-        launchDp4aGroupRowsTile<64, SILU>(stream, a_qb, a_sc, g, M, K, bs);
+        launchDp4aGroupRowsTile<64, SILU>(stream, a_qb, a_sc, g, M, K);
 }
 
 extern "C" int hip_matmul_nbits_dp4a_group_rows_supported(
@@ -4424,12 +4459,14 @@ extern "C" int hip_matmul_nbits_dp4a_group_rows_supported(
 extern "C" int hip_matmul_nbits_dp4a_group_rows(
     void* stream_v, const void* A, int64_t M, int nseg, const void* const* B,
     const void* const* scales, const void* const* zp_u8, void* const* out,
-    const int64_t* N, int64_t K, int64_t block_size, int epilogue,
+    const int64_t* N, int64_t K, const int64_t* block_size, int epilogue,
     int quantize_a, void* a_qb_scratch, void* a_scale_scratch)
 {
     const bool silu = (epilogue == HIP_MATMUL_GROUP_EPI_SILU_MUL);
+    Dp4aGroupArgs g{};
     if (nseg < 1 || nseg > HIP_MATMUL_GROUP_MAX_SEGMENTS ||
-        !hip_matmul_nbits_dp4a_group_rows_supported(M, K, block_size) ||
+        !dp4aGroupBlockShifts(g, nseg, K, block_size, epilogue) ||
+        !hip_matmul_nbits_dp4a_group_rows_supported(M, K, block_size[0]) ||
         (epilogue != HIP_MATMUL_GROUP_EPI_CONCAT && !silu) ||
         (silu && (nseg != 2 || N[0] != N[1])))
         return hipErrorInvalidValue;
@@ -4438,7 +4475,6 @@ extern "C" int hip_matmul_nbits_dp4a_group_rows(
     float*  a_sc = static_cast<float*>(a_scale_scratch);
 
     const bool has_zp = zp_u8 && zp_u8[0];
-    Dp4aGroupArgs g{};
     g.nseg = nseg;
     for (int s = 0; s < nseg; s++) {
         g.B[s]      = static_cast<const uint8_t*>(B[s]);
@@ -4453,13 +4489,13 @@ extern "C" int hip_matmul_nbits_dp4a_group_rows(
     (void)hipGetLastError();
     if (quantize_a)
         launchDp4aQuantAct(stream, static_cast<const __half*>(A), a_qb, a_sc,
-                           M, K, block_size);
+                           M, K);
     if (silu)
         launchDp4aGroupRows<true>(stream, a_qb, a_sc, g, static_cast<int>(M),
-                                  K, block_size);
+                                  K);
     else
         launchDp4aGroupRows<false>(stream, a_qb, a_sc, g, static_cast<int>(M),
-                                   K, block_size);
+                                   K);
     return hipGetLastError();
 }
 

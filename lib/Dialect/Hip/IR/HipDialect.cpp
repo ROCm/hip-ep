@@ -3945,17 +3945,30 @@ LogicalResult MatMulNBitsGroupOp::verify() {
     return emitOpError("bits must be 4 or 8");
   if (getK() <= 0 || getBlockSize() <= 0)
     return emitOpError("K and block_size must be positive");
+  if (std::optional<ArrayRef<int64_t>> sizes = getBlockSizes()) {
+    if (sizes->size() != numWeights)
+      return emitOpError("expected one block_sizes entry per weight");
+    if ((*sizes)[0] != getBlockSize())
+      return emitOpError("block_sizes[0] must equal block_size");
+    for (int64_t bs : *sizes)
+      if (bs < 32 || (bs & (bs - 1)) != 0 || getK() % bs != 0)
+        return emitOpError("block_sizes entries must be powers of two >= 32 "
+                           "dividing K");
+    if (epilogue == 1 && (*sizes)[0] != (*sizes)[1])
+      return emitOpError("silu_mul epilogue expects one block_size");
+  }
   if (static_cast<bool>(getAQuant()) != static_cast<bool>(getAScale()))
     return emitOpError("a_quant and a_scale must be given together");
 
   // Packed zero points hold ceil(k_blocks * bits / 8) bytes per row, whatever
   // their shape; member i reads rows [row_offsets[i], row_offsets[i] + N[i]).
-  int64_t kBlocks = (getK() + getBlockSize() - 1) / getBlockSize();
-  int64_t zpRowBytes = (kBlocks * getBits() + 7) / 8;
   for (auto [i, zp] : llvm::enumerate(getZeroPoints())) {
     auto type = dyn_cast<ShapedType>(zp.getType());
     if (!type || !type.hasStaticShape())
       continue;
+    int64_t bs = getMemberBlockSize(i);
+    int64_t kBlocks = (getK() + bs - 1) / bs;
+    int64_t zpRowBytes = (kBlocks * getBits() + 7) / 8;
     int64_t offset = getRowOffsets() ? (*getRowOffsets())[i] : 0;
     int64_t end = offset + cast<IntegerAttr>(nAttr[i]).getInt();
     int64_t rows = type.getNumElements() / zpRowBytes;

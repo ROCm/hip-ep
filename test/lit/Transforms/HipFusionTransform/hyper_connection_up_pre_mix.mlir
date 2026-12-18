@@ -163,10 +163,13 @@ func.func @k_not_multiple_of_32(%ctx: !hip.context, %x: tensor<1x1x48xf16>,
 // -----
 
 // K = 96 with block_size 64: the last block is padded, so a column's packed
-// row is longer than K / 2 bytes. Only the gate GEMM fuses.
+// row is longer than K / 2 bytes. The fused kernel reads the padded row.
 // CHECK-LABEL: func.func @block_size_not_dividing_k
-// CHECK-NOT:     hip.hyper_connection_up_pre_mix
-// CHECK:         hip.matmul_nbits_hc_pre_mix
+// CHECK-NOT:     hip.swish
+// CHECK:         hip.hyper_connection_up_pre_mix
+// CHECK-SAME:      K = 96 : i64
+// CHECK-SAME:      block_size = 64 : i64
+// CHECK-NOT:     hip.matmul_nbits_hc_pre_mix
 func.func @block_size_not_dividing_k(%ctx: !hip.context, %x: tensor<1x1x96xf16>,
                                      %b: tensor<64x2x32xui8>, %s: tensor<64x2xf16>,
                                      %streams: tensor<1x1x64xf16>)

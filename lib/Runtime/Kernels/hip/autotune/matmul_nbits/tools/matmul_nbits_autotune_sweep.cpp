@@ -308,7 +308,7 @@ int main(int argc, char** argv) {
         if (do_dp4a && k32) {   // dp4a kernel requires K%32==0
           static size_t qb_have = 0, qs_have = 0;
           buf.grow(&buf.qb, &qb_have, static_cast<size_t>(s.k));
-          buf.grow(&buf.qs, &qs_have, static_cast<size_t>(ngk) * sizeof(float));
+          buf.grow(&buf.qs, &qs_have, static_cast<size_t>(s.k / 32) * sizeof(float));
           std::fprintf(stderr, "#SHAPE path=dp4a M=1 N=%d K=%d gs=%d zp=%d\n",
                        s.n, s.k, s.gs, int(s.zp));
           hip_matmul_nbits_dp4a(nullptr, buf.a, buf.b, buf.sc, zp_u, nullptr,

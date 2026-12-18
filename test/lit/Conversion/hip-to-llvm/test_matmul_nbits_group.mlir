@@ -42,7 +42,35 @@ module {
   // CHECK-SAME:  !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr,
   // CHECK-SAME:  !llvm.ptr,
   // CHECK-SAME:  i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64,
+  // CHECK-SAME:  i64, i64, i64,
   // CHECK-SAME:  !llvm.ptr, !llvm.ptr) -> i32
+
+  func.func @group_block_sizes(%ctx: !hip.context,
+                               %A: memref<1x1x128xf16, 1>,
+                               %Bq: memref<64x2x32xui8, 1>,
+                               %Bk: memref<32x4x16xui8, 1>,
+                               %Sq: memref<64x2xf16, 1>,
+                               %Sk: memref<32x4xf16, 1>,
+                               %q: memref<1x1x64xf16, 1>,
+                               %k: memref<1x1x32xf16, 1>) {
+    hip.matmul_nbits_group(%ctx) ins(%A : memref<1x1x128xf16, 1>)
+        weights(%Bq, %Bk : memref<64x2x32xui8, 1>, memref<32x4x16xui8, 1>)
+        scales(%Sq, %Sk : memref<64x2xf16, 1>, memref<32x4xf16, 1>)
+        outs(%q, %k : memref<1x1x64xf16, 1>, memref<1x1x32xf16, 1>)
+        {K = 128 : i64, N = [64, 32], bits = 4 : i64, block_size = 64 : i64,
+         accuracy_level = 4 : i64, block_sizes = array<i64: 64, 32>}
+    return
+  }
+
+  // Each segment passes its own block_size; the absent ones repeat member 0's.
+  // CHECK-LABEL: llvm.func @group_block_sizes
+  // CHECK:       llvm.mlir.constant(4 : i64) : i64
+  // CHECK-NEXT:  %[[S0:.*]] = llvm.mlir.constant(64 : i64) : i64
+  // CHECK-NEXT:  %[[S1:.*]] = llvm.mlir.constant(32 : i64) : i64
+  // CHECK-NEXT:  %[[S2:.*]] = llvm.mlir.constant(64 : i64) : i64
+  // CHECK-NEXT:  %[[S3:.*]] = llvm.mlir.constant(64 : i64) : i64
+  // CHECK:       llvm.call @wrap_matmul_nbits_group(
+  // CHECK-SAME:  %[[S0]], %[[S1]], %[[S2]], %[[S3]],
 
   func.func @group_silu(%ctx: !hip.context,
                         %A: memref<1x?x5120xf16, 1>,
