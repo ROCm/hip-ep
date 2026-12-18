@@ -330,6 +330,29 @@ request. Non-zero `misses` means the arena was too small for this workload.
 
 GPU-free coverage of the offset allocator: `test/runtime/test_transient_arena.cpp`.
 
+### Workspace reserve for routed experts
+
+Set the decoder provider option `prefill_workspace_reserve_mb` to leave headroom
+when sizing the routed-expert cache. The default is zero. Direct allocations
+for decoder graph pools, shared operator workspace and QMoE device scratch count
+toward the reserve. Arena slices receive no credit because releasing a slice
+does not release device memory. The expert planner charges the larger of the
+remaining reserve and the pending workspace forecast.
+
+The compiler forecasts late pools from sizes or upper bounds available before
+the first offloaded QMoE. It forecasts supported attention workspaces
+independently. The runtime backs the shared workspace and QMoE scratch before
+committing the expert cache. If a forecast allocation fails, the invocation
+returns the GPU allocation error. A subsequent invocation forecasts its own
+workspace and can retry placement on the same loaded model.
+
+Shared workspace and QMoE scratch grow geometrically when there is room for
+padding. If the padded allocation fails, the allocator retries the exact
+request. Later allocations can exceed the placement reserve when device memory
+is available. Set `HIPDNN_EP_DEBUG=1` to log the budget and expert placement.
+Allocate persistent KV state before the first invocation and submit long inputs
+in bounded chunks through the caller's existing API.
+
 ## Host scalar scratch
 
 `hip-materialize-host-scalars` selects static allocations of at most 16 elements

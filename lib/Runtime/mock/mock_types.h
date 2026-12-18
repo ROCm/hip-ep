@@ -28,6 +28,7 @@ struct hipDeviceProp_t {
 #define HIPBLAS_STATUS_SUCCESS 0
 #define hipMemcpyHostToDevice 0
 #define hipMemcpyDeviceToHost 1
+#define hipMemcpyDeviceToDevice 2
 #define hipHostMallocDefault 0
 #define hipHostMallocMapped 0
 #define hipHostMallocNonCoherent 0
@@ -48,6 +49,7 @@ extern "C" hipError_t hipStreamSynchronize(hipStream_t stream);
 extern "C" hipError_t hipDeviceSynchronize();
 extern "C" hipError_t hipMalloc(void **ptr, size_t size);
 extern "C" hipError_t hipFree(void *ptr);
+extern "C" hipError_t hipMemGetInfo(size_t *free, size_t *total);
 extern "C" hipError_t hipHostMalloc(void **ptr, size_t size,
                                     unsigned int flags);
 extern "C" hipError_t hipHostFree(void *ptr);

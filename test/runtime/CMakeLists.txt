@@ -11,6 +11,14 @@
 
 message(STATUS "Configuring runtime unit tests")
 
+add_executable(test-prefill-workspace-budget test_prefill_workspace_budget.cpp)
+target_compile_features(test-prefill-workspace-budget PRIVATE cxx_std_17)
+target_include_directories(test-prefill-workspace-budget PRIVATE
+    ${CMAKE_SOURCE_DIR}/lib/Runtime
+)
+add_test(NAME PrefillWorkspaceBudgetUnitTest COMMAND test-prefill-workspace-budget)
+set_target_properties(test-prefill-workspace-budget PROPERTIES FOLDER "runtime-tests")
+
 # Compiles output_allocator.cpp natively (the same source that also becomes
 # runtime bitcode) so the allocator contract is tested directly.
 add_executable(test-output-allocator
@@ -20,10 +28,11 @@ add_executable(test-output-allocator
 
 target_compile_features(test-output-allocator PRIVATE cxx_std_17)
 
-# lib/Runtime  -> hipdnn_ep_runtime.h, runtime_state_internal.h, hipdnn_ep_errors.h
+# lib/Runtime  -> hipdnn_ep_runtime.h and runtime_state_internal.h
 # lib/Runtime/mock -> runtime_types.h resolves to the GPU-free mock typedefs
 #   (void* handles), so nothing here needs the HIP/hipBLASLt SDK.
 target_include_directories(test-output-allocator PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/lib/Runtime
     ${CMAKE_SOURCE_DIR}/lib/Runtime/mock
 )
@@ -51,6 +60,21 @@ target_compile_features(test-qmoe-lcnu PRIVATE cxx_std_17)
 target_include_directories(test-qmoe-lcnu PRIVATE ${CMAKE_SOURCE_DIR}/lib/Runtime/real)
 add_test(NAME QMoELcnuUnitTest COMMAND test-qmoe-lcnu)
 set_target_properties(test-qmoe-lcnu PROPERTIES FOLDER "runtime-tests")
+
+add_executable(test-qmoe-workspace-admission
+    test_qmoe_workspace_admission.cpp
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/real/qmoe_expert_cache.cpp)
+target_compile_features(test-qmoe-workspace-admission PRIVATE cxx_std_17)
+target_compile_definitions(test-qmoe-workspace-admission PRIVATE
+    HIPDNN_EP_RT_NO_EXPORT)
+target_include_directories(test-qmoe-workspace-admission BEFORE PRIVATE
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/mock
+    ${CMAKE_SOURCE_DIR}/lib/Runtime
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/real
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/include
+    ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME QMoEWorkspaceAdmissionUnitTest COMMAND test-qmoe-workspace-admission)
+set_target_properties(test-qmoe-workspace-admission PROPERTIES FOLDER "runtime-tests")
 
 # GQA offline autotune tests are GPU-free: they link the real embedded table
 # (lut/gfx1151.fb) and drive the same resolver that ships in

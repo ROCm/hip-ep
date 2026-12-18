@@ -9,6 +9,7 @@ module attributes {hipdnn.input_count = 0 : i64, hipdnn.input_shapes = [],
                    hipdnn.output_count = 0 : i64, hipdnn.output_shapes = []} {
   llvm.func @malloc(i64) -> !llvm.ptr
   llvm.func @free(!llvm.ptr)
+  llvm.func @hipdnn_ep_get_pool_base(!llvm.ptr, i32, i64) -> !llvm.ptr
   llvm.func @wrap_first(!llvm.ptr) -> i32
   llvm.func @wrap_second(!llvm.ptr) -> i32
   llvm.func @plugin_status(!llvm.ptr) -> i32
@@ -47,8 +48,14 @@ module attributes {hipdnn.input_count = 0 : i64, hipdnn.input_shapes = [],
   // CHECK-LABEL: llvm.func private @main_graph_internal(
   // CHECK-SAME: -> i32
   // CHECK: %[[HOST:.*]] = llvm.call @hipdnn_ep_graph_host_alloc(%[[HEAD:[^,]+]],
+  // CHECK: %[[POOL:.*]] = llvm.call @hipdnn_ep_get_pool_base
+  // CHECK-NEXT: %[[NULL:.*]] = llvm.mlir.zero : !llvm.ptr
+  // CHECK-NEXT: %[[OOM:.*]] = llvm.icmp "eq" %[[POOL]], %[[NULL]] : !llvm.ptr
+  // CHECK-NEXT: %[[ALLOC_RC:.*]] = llvm.mlir.constant(-100 : i32)
+  // CHECK-NEXT: llvm.cond_br %[[OOM]], ^[[GRAPH_ERR:bb[0-9]+]](%[[ALLOC_RC]] : i32), ^[[HAS_POOL:bb[0-9]+]]
+  // CHECK-NEXT: ^[[HAS_POOL]]:
   // CHECK: %[[DRIVER:.*]] = llvm.call @hipdnn_ep_run_if
-  // CHECK: llvm.cond_br {{.*}}, ^[[GRAPH_ERR:bb[0-9]+]](%[[DRIVER]] : i32), ^[[SUCCESS:bb[0-9]+]]
+  // CHECK: llvm.cond_br {{.*}}, ^[[GRAPH_ERR]](%[[DRIVER]] : i32), ^[[SUCCESS:bb[0-9]+]]
   // CHECK-NEXT: ^[[SUCCESS]]:
   // CHECK-NEXT: %[[PLUGIN:.*]] = llvm.call @plugin_status
   // CHECK: llvm.cond_br {{.*}}, ^[[GRAPH_ERR]](%[[PLUGIN]] : i32),
@@ -59,6 +66,8 @@ module attributes {hipdnn.input_count = 0 : i64, hipdnn.input_shapes = [],
   llvm.func @main_graph(%state: !llvm.ptr) {
     %size = llvm.mlir.constant(8 : i64) : i64
     %buf = llvm.call @malloc(%size) : (i64) -> !llvm.ptr
+    %domain = llvm.mlir.constant(1 : i32) : i32
+    %base = llvm.call @hipdnn_ep_get_pool_base(%state, %domain, %size) : (!llvm.ptr, i32, i64) -> !llvm.ptr
     %callback = llvm.mlir.addressof @branch_trampoline : !llvm.ptr
     %rc = llvm.call @hipdnn_ep_run_if(%state, %callback) : (!llvm.ptr, !llvm.ptr) -> i32
     %plugin = llvm.call @plugin_status(%state) {hip.runtime_status} : (!llvm.ptr) -> i32

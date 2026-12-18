@@ -36,6 +36,11 @@ Callers may pass `NULL` for `options_json` to accept all defaults when using the
 | `qmoe_expert_offload` | `bool` | `true` | With `skip_constant_data`, the fc1 / fc2 expert tables of every eligible QMoE stay on disk and the runtime serves them through the expert cache: all resident on the GPU when they fit in free memory, otherwise from a GPU slot cache. The EP sets it from the provider option `qmoe_expert_offload` (default on; `0`, `false`, `off`, `no` turn it off, which keeps the expert tables in the GPU constants like any other weight). At run time the provider option `qmoe_expert_gpu_budget_mb` replaces the free device memory budget, and `qmoe_expert_host_budget_mb` replaces the physical memory size and caps the budget at it minus 1 GB; together they simulate a smaller GPU and host on a larger machine. The host budget does not limit the OS file cache. |
 | `output_mode` | `OutputMode` enum | `LLVM_IR` | Per-model artifact format. `LLVM_IR` (default) emits OS-portable LLVM IR (serialized as `.bc`), JIT-loaded in-process by `LlvmIrJit`. `NATIVE` emits a per-OS native `.dll`/`.so` (runtime merged at producer time, linked via `DLLLinker`) loaded via `morphizen::Plugin` (`LoadLibrary`/`dlopen`). `NATIVE` requires the CMake option `HIPDNN_EP_ENABLE_NATIVE_ARTIFACTS` (default `OFF`). See [native-vs-ir-comparison.md](../native-vs-ir-comparison.md). |
 
+The decoder provider option `prefill_workspace_reserve_mb` sets aside device
+memory in MiB before sizing the routed-expert cache. The default is zero. The
+compiler can still forecast workspace for recognized graphs with a zero
+reserve. See [workspace reserve for routed experts](pool-allocs-memory-planning.md#workspace-reserve-for-routed-experts).
+
 The QMoE slot cache uses prefill-aware Layer-Cycle Next-Use (LCNU-p). It
 estimates an expert's next use from the cyclic MoE layer order and recent and
 cumulative routing frequency. On a miss, it fills any vacant slots first and
