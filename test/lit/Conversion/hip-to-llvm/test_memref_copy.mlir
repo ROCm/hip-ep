@@ -282,12 +282,30 @@ func.func @copy_dynamic_to_static_extent(
 // transfer instead of falling back to a host memcpy.
 //
 // CHECK-LABEL: llvm.func @copy_dense_bool
-// CHECK:         llvm.call @wrap_hipMemcpyAsync({{.*}}) :
+// CHECK:         %[[BYTES:.*]] = llvm.mlir.constant(6400 : i64) : i64
+// CHECK:         llvm.call @wrap_hipMemcpyAsync({{.*}}%[[BYTES]]{{.*}}) :
 // CHECK-NOT:     llvm.intr.memcpy
 // CHECK-NOT:     llvm.call @memrefCopy
 func.func @copy_dense_bool(%ctx: !hip.context,
                            %src: memref<1x6400xi1>,
                            %dst: memref<1x6400xi1>) {
   memref.copy %src, %dst : memref<1x6400xi1> to memref<1x6400xi1>
+  return
+}
+
+// -----
+
+// The pitched 2D path also accepts a bool memref (one byte per element).
+//
+// CHECK-LABEL: llvm.func @copy_strided_src_dense_dst_bool
+// CHECK:         llvm.call @wrap_hipMemcpy2DAsync({{.*}}) :
+// CHECK-NOT:     llvm.call @memrefCopy
+func.func @copy_strided_src_dense_dst_bool(
+    %ctx: !hip.context,
+    %src: memref<1x128x1024xi1, strided<[262144, 2048, 1], offset: 1024>>,
+    %dst: memref<1x128x1024xi1>) {
+  memref.copy %src, %dst
+      : memref<1x128x1024xi1, strided<[262144, 2048, 1], offset: 1024>>
+        to memref<1x128x1024xi1>
   return
 }
