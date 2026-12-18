@@ -32,6 +32,8 @@ struct DiskConstant {
   void *view;
   size_t view_size;
   int64_t size;
+  char *path; // the mapped file, owned
+  int64_t file_offset;
 };
 
 // Copies the rows of disk-resident constant `constant_index` selected by device
@@ -167,13 +169,11 @@ struct RuntimeState {
   void *qmoe_amd_host_scratch; // pinned host mirror for D2H of expert counts
   size_t qmoe_amd_host_scratch_size;
 
-  // Per-session convolution workspace. Currently allocated by nobody: both
-  // convolution directions now run on in-tree kernels (hip_conv,
-  // hip_conv_transpose) that need no workspace at all. Kept only because the
-  // accessors are
-  // part of the runtime's exported surface. Same grow-on-demand policy as
-  // qmoe_scratch above if it is ever wired up again: lazily allocated on first
-  // use, never shrinks, freed in hipdnn_ep_state_cleanup.
+  // Per-session convolution workspace: the split-K partial sums of hip_conv
+  // (wrap_conv hands the kernel an allocation callback over it).
+  // hip_conv_transpose needs none. Same grow-on-demand policy as qmoe_scratch
+  // above: lazily allocated on first use, never shrinks, freed in
+  // hipdnn_ep_state_cleanup.
   void *conv_scratch;
   size_t conv_scratch_size;
 
@@ -209,6 +209,15 @@ struct RuntimeState {
   // that fill it use matmul_dp4a_scratch themselves.
   void *matmul_group_scratch;
   size_t matmul_group_scratch_size;
+
+  // Per-session scratch for split-row ReduceSum/ReduceMean: fp32 partial sums,
+  // one per (output row, chunk), written by the first pass and combined by the
+  // second. Same grow-on-demand / never-shrink policy as conv_scratch; freed in
+  // hipdnn_ep_state_cleanup. One buffer serves every reduce because the HIP
+  // stream is serialised. A per-call device_alloc/device_free pair would not
+  // do: returning an arena block synchronizes the device.
+  void *reduce_scratch;
+  size_t reduce_scratch_size;
 
   // Per-session scratch for the linear-attention chunk-parallel gated_delta
   // prefill (hip_linear_attention_prefill_chunked). One contiguous device
@@ -407,17 +416,33 @@ struct RuntimeState {
   // the session runs without an arena.
   void *transient_arena;
 
+  // Per-session scratch for hip.mla_attention (expanded K/V for prefill, the
+  // latent-space query and output for decode). Grow-on-demand, freed in
+  // cleanup; shared by every layer because one stream serialises them.
+  void *mla_scratch;
+  size_t mla_scratch_size;
   // int32 seqlens_k [kv_seqlens_cap] derived from the kv_seqlen operand of
-  // hip.gqa_cached. Its own allocation so its address is stable across
-  // layers: the per-Compute seqlens_k cache is keyed on it.
+  // hip.gqa_cached / hip.mla_attention. Kept apart from mla_scratch so its
+  // address is stable across layers: the per-Compute seqlens_k cache is keyed
+  // on it.
   void *kv_seqlens;
   int64_t kv_seqlens_cap;
+
+  // QMoE expert slot cache (real/qmoe_expert_cache.cpp), created by the first
+  // offloaded wrap_qmoe. Cleanup calls the destroy hook it installs, before the
+  // disk-resident views go away. A failed create or node registration is
+  // latched so later calls do not retry it.
+  void *qmoe_expert_cache;
+  void (*qmoe_expert_cache_destroy)(RuntimeState *state);
+  bool qmoe_expert_cache_failed;
 };
 
 // Every session-owned device transient (pools, workspace, op scratch) must be
 // allocated and freed through these, never with raw hipMalloc/hipFree, so it
 // is served from the transient arena when one exists and has room. Both keep
 // hipMalloc/hipFree semantics, including the device synchronization on free.
+// The QMoE expert slot pools and resident tables live for the whole session
+// and are hipMalloc'd directly, not through these.
 hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
                                         size_t size);
 hipError_t hipdnn_ep_state_device_free(RuntimeState *state, void *ptr);

@@ -9,6 +9,7 @@
 
 #include "hip/Conversion/GgmlToHip/PackedMatmulAdmission.h"
 #include "hip/Dialect/Hip/Transforms/Pipelines.h"
+#include "hip/Dialect/IR/HipKQuant.h"
 #include "hip/Frontend/Ggml/GgmlTensor.h"
 
 #include "llvm/ADT/STLExtras.h"
@@ -30,10 +31,11 @@ bool isDenseType(int32_t type) {
   return name == "f32" || name == "f16" || name == "i32" || name == "i64";
 }
 
-/// A weight the native K-quant kernels multiply by as llama.cpp stored it.
+/// A weight the native packed-weight kernels multiply by as llama.cpp stored
+/// it.
 bool isKQuantType(int32_t type) {
-  const std::string name = hip::ggml::typeName(type).value_or("");
-  return name == "q4_K" || name == "q5_K" || name == "q6_K";
+  const std::optional<std::string> name = hip::ggml::typeName(type);
+  return name && mlir::hip::kquant::parseGgmlTypeName(*name).has_value();
 }
 
 /// A weight MUL_MAT multiplies by as llama.cpp stored it: the native
@@ -128,8 +130,15 @@ const std::set<std::string> &supportedOps() {
         "DIV",
         "SCALE",
         "CLAMP",
-        // Its experts' products.
+        // Sparse attention's indexer and mask (Qwen3.8, DeepSeek-V4).
+        "LIGHTNING_INDEXER",
+        "TOP_K_MASK",
+        // Its experts' products, and their biases.
         "MUL_MAT_ID",
+        "ADD_ID",
+        // DeepSeek-V4's and Qwen3.8's hyper-connections.
+        "DSV4_HC_PRE",
+        "DSV4_HC_POST",
         // Logits padded by a row (llama.cpp's backend sampling).
         "PAD",
     };
@@ -172,6 +181,12 @@ bool supports(const hipep_backend_split_desc &desc,
   if (node.view_src >= 0 && !isView(op) && op != "SET_ROWS")
     return false;
   if (!isDenseType(node.type))
+    return false;
+  // One plane of picks' rows, and of a mask row or one a row.
+  if (op == "TOP_K_MASK" && node.src[0] >= 0 &&
+      (node.ne[2] != 1 || node.ne[3] != 1 ||
+       (tensorAt(desc, static_cast<size_t>(node.src[0])).ne[1] != 1 &&
+        tensorAt(desc, static_cast<size_t>(node.src[0])).ne[1] != node.ne[1])))
     return false;
   // F32 rows, or I32 ones by one vector of indices (GET_ROWS lowers no other
   // dense type).
