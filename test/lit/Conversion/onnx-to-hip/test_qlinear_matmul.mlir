@@ -5,9 +5,10 @@
 //
 // uint8 [1, K] times int8 [K, N], with scalar scales and zero points, and the
 // same product when B's scale and zero point have one value per column. Rank
-// other than 2, a B scale whose length is neither 1 nor N, and dynamic scale
-// shapes stay onnx.QLinearMatMul. A rank-1 tensor of one element is still
-// per-tensor.
+// other than 2, a B scale whose length is neither 1 nor N, a dynamic b, and
+// dynamic scale shapes stay onnx.QLinearMatMul. A dynamic M or K on a converts,
+// since the runtime reads it from the memref. A rank-1 tensor of one element is
+// still per-tensor.
 //
 // RUN: hip-mlir-opt --hip-add-context-arg --convert-onnx-to-hip %s | FileCheck %s
 
@@ -111,5 +112,65 @@ module {
         : (tensor<1x4xui8>, tensor<f32>, tensor<ui8>, tensor<4x3xi8>,
            tensor<2xf32>, tensor<i8>, tensor<f32>, tensor<ui8>) -> tensor<1x3xui8>
     return %y : tensor<1x3xui8>
+  }
+
+  // A dynamic M, the rows of a and of the output, converts: the runtime reads
+  // it from the memref. This is the box-head shape a detector produces.
+  // CHECK-LABEL: func.func @qlinear_matmul_dynamic_m
+  // CHECK: hip.qlinear_matmul
+  // CHECK-SAME: tensor<?x4xui8>
+  // CHECK-SAME: tensor<?x3xui8>
+  // CHECK-NOT: onnx.QLinearMatMul
+  func.func @qlinear_matmul_dynamic_m(
+      %a: tensor<?x4xui8>, %as: tensor<f32>, %az: tensor<ui8>,
+      %b: tensor<4x3xi8>, %bs: tensor<f32>, %bz: tensor<i8>,
+      %ys: tensor<f32>, %yz: tensor<ui8>) -> tensor<?x3xui8> {
+    %y = "onnx.QLinearMatMul"(%a, %as, %az, %b, %bs, %bz, %ys, %yz)
+        : (tensor<?x4xui8>, tensor<f32>, tensor<ui8>, tensor<4x3xi8>,
+           tensor<f32>, tensor<i8>, tensor<f32>, tensor<ui8>) -> tensor<?x3xui8>
+    return %y : tensor<?x3xui8>
+  }
+
+  // A dynamic K on a alone also converts, since b's rows give K statically.
+  // CHECK-LABEL: func.func @qlinear_matmul_dynamic_k
+  // CHECK: hip.qlinear_matmul
+  // CHECK-NOT: onnx.QLinearMatMul
+  func.func @qlinear_matmul_dynamic_k(
+      %a: tensor<?x?xui8>, %as: tensor<f32>, %az: tensor<ui8>,
+      %b: tensor<4x3xi8>, %bs: tensor<f32>, %bz: tensor<i8>,
+      %ys: tensor<f32>, %yz: tensor<ui8>) -> tensor<?x3xui8> {
+    %y = "onnx.QLinearMatMul"(%a, %as, %az, %b, %bs, %bz, %ys, %yz)
+        : (tensor<?x?xui8>, tensor<f32>, tensor<ui8>, tensor<4x3xi8>,
+           tensor<f32>, tensor<i8>, tensor<f32>, tensor<ui8>) -> tensor<?x3xui8>
+    return %y : tensor<?x3xui8>
+  }
+
+  // A dynamic b stays onnx.QLinearMatMul: its shape sets N and K.
+  // CHECK-LABEL: func.func @qlinear_matmul_dynamic_b_rejected
+  // CHECK: onnx.QLinearMatMul
+  // CHECK-NOT: hip.qlinear_matmul
+  func.func @qlinear_matmul_dynamic_b_rejected(
+      %a: tensor<1x4xui8>, %as: tensor<f32>, %az: tensor<ui8>,
+      %b: tensor<?x3xi8>, %bs: tensor<f32>, %bz: tensor<i8>,
+      %ys: tensor<f32>, %yz: tensor<ui8>) -> tensor<1x3xui8> {
+    %y = "onnx.QLinearMatMul"(%a, %as, %az, %b, %bs, %bz, %ys, %yz)
+        : (tensor<1x4xui8>, tensor<f32>, tensor<ui8>, tensor<?x3xi8>,
+           tensor<f32>, tensor<i8>, tensor<f32>, tensor<ui8>) -> tensor<1x3xui8>
+    return %y : tensor<1x3xui8>
+  }
+
+  // A static output M with a dynamic a M stays onnx.QLinearMatMul: the init
+  // buffer takes M from a, so the two could not agree at run time.
+  // CHECK-LABEL: func.func @qlinear_matmul_dynamic_a_static_result_rejected
+  // CHECK: onnx.QLinearMatMul
+  // CHECK-NOT: hip.qlinear_matmul
+  func.func @qlinear_matmul_dynamic_a_static_result_rejected(
+      %a: tensor<?x4xui8>, %as: tensor<f32>, %az: tensor<ui8>,
+      %b: tensor<4x3xi8>, %bs: tensor<f32>, %bz: tensor<i8>,
+      %ys: tensor<f32>, %yz: tensor<ui8>) -> tensor<2x3xui8> {
+    %y = "onnx.QLinearMatMul"(%a, %as, %az, %b, %bs, %bz, %ys, %yz)
+        : (tensor<?x4xui8>, tensor<f32>, tensor<ui8>, tensor<4x3xi8>,
+           tensor<f32>, tensor<i8>, tensor<f32>, tensor<ui8>) -> tensor<2x3xui8>
+    return %y : tensor<2x3xui8>
   }
 }

@@ -1,0 +1,212 @@
+//===- QdqRoundTrip.pdll --------------------------------------------------===//
+//
+// Eliminate a redundant Q/DQ round trip around an op that only moves or
+// relabels elements.
+//
+// Included by HipFusionTransformPatterns.pdll, which declares the native
+// helpers used below. Not compilable on its own.
+//
+// When both ends carry identical per-tensor parameters, such an op commutes
+// with quantization:
+//
+//   Q(LAYOUT(DQ(x))) == LAYOUT(x)
+//
+// So these are eliminations, not fusions: the dequantize and the quantize go
+// away and the layout op is rebuilt over the quantized tensor. No fused
+// `hip.q*` op and no quantized-specific kernel are involved, which is why
+// CanRequantizeLayoutOp has to assert that the op's existing lowering already
+// accepts narrow integer storage.
+//
+// Three patterns, because the middle op sits in three structurally different
+// places:
+//
+//   * a hip DPS op takes `ctx` at operand 0 and carries its own init;
+//   * the reshape-class ops convert-onnx-to-hip emits are tensor ops, which
+//     put the data at operand 0 and carry no init;
+//   * Identity dissolves during conversion and leaves nothing in between.
+//
+// Within the first two the op is left unnamed, so extending the mechanism to
+// another layout op is one entry in CanRequantizeLayoutOp's name list rather
+// than another copy of a pattern.
+//
+// A max pool is taken the same way, though it is not a layout op: a dequantize
+// and a quantize of one scale and zero point are a non-decreasing map and its
+// inverse on the codes, so the largest code of a window is the code of its
+// largest value and
+//
+//   Q(MAXPOOL(DQ(x))) == MAXPOOL(x)
+//
+// CanRequantizeLayoutOp holds the conditions (8-bit storage, which the
+// integer pool kernel has, and no window of pad cells only).
+//
+// A pad is taken the same way. It copies its input elements, and in constant
+// mode it fills the other elements with one value, whose code the rewrite
+// computes from the quantize's parameters and passes as the fill:
+//
+//   Q(PAD(DQ(x), fill)) == PAD(x, Q(fill))
+//
+// hip.reduce_max and hip.reduce_min are taken the same way, though they are
+// not layout ops: a dequantize and a quantize of one scale and zero point are
+// a non-decreasing map and its inverse on the codes, so the largest and the
+// smallest code of a slice are the codes of its largest and smallest value.
+//===----------------------------------------------------------------------===//
+
+// ===== hip DPS layout op =====
+Pattern HipQdqRoundTripDpsLayout with benefit(10) {
+  let dq = op<hip.dequantize_linear>(ctx: Value, input: Value,
+                                     input_scale: Value,
+                                     input_tail: ValueRange);
+  // Unnamed: `ctx` at operand 0 pins this to a hip op and the name list in
+  // CanRequantizeLayoutOp decides which of those are safe. The trailing
+  // ValueRange absorbs the init along with anything else describing the
+  // layout; the init is located through the DPS interface in the native
+  // rewrite, because its operand index differs per op.
+  let layout = op<>(ctx, dq.0, layout_tail: ValueRange);
+  let q = op<hip.quantize_linear>(ctx, layout.0, output_scale: Value,
+                                  output_tail: ValueRange)
+      -> (output_type: Type);
+
+  HasMatchingHipQdqParams(dq, q);
+  CanRequantizeLayoutOp(layout, output_type);
+  // A second consumer of the float layout result would keep the
+  // dequantize/layout chain alive beside the quantized copy, so the graph
+  // would move the same elements twice. The dequantize result is deliberately
+  // not constrained: one shared dequantize still lets this fire, it just
+  // survives for its other users.
+  HasSingleUseResult(layout);
+
+  rewrite q with {
+    let requantized = CreateRequantizedLayoutOp(dq, layout, q);
+    replace q with requantized;
+  };
+}
+
+// ===== tensor layout op =====
+Pattern HipQdqRoundTripTensorLayout with benefit(10) {
+  let dq = op<hip.dequantize_linear>(ctx: Value, input: Value,
+                                     input_scale: Value,
+                                     input_tail: ValueRange);
+  // No `ctx`, so this reaches the tensor dialect rather than a hip op. Those
+  // are pure metadata and carry their result type directly, so the rebuilt
+  // copy needs no init.
+  let layout = op<>(dq.0, layout_tail: ValueRange);
+  let q = op<hip.quantize_linear>(ctx, layout.0, output_scale: Value,
+                                  output_tail: ValueRange)
+      -> (output_type: Type);
+
+  HasMatchingHipQdqParams(dq, q);
+  CanRequantizeLayoutOp(layout, output_type);
+  HasSingleUseResult(layout);
+
+  rewrite q with {
+    let requantized = CreateRequantizedLayoutOp(dq, layout, q);
+    replace q with requantized;
+  };
+}
+
+// ===== nothing in between =====
+//
+// onnx.Identity is replaced by its operand during conversion instead of
+// becoming a hip op, so the chain it used to sit in the middle of arrives as
+// an adjacent pair. Matching parameters make the pair a no-op on every code,
+// so the quantize's users can read the dequantize's input directly.
+Pattern HipQdqRoundTripPair with benefit(10) {
+  let dq = op<hip.dequantize_linear>(ctx: Value, input: Value,
+                                     input_scale: Value,
+                                     input_tail: ValueRange);
+  let q = op<hip.quantize_linear>(ctx, dq.0, output_scale: Value,
+                                  output_tail: ValueRange);
+
+  HasMatchingHipQdqParams(dq, q);
+  IsHipQdqIdentityRoundTrip(dq, q);
+
+  rewrite q with {
+    replace q with input;
+  };
+}
+
+// ===== Relu in front of a quantize =====
+//
+// A quantize whose zero point is the lowest code of its storage type, with a
+// positive scale, already clamps like a Relu: an input at or below zero rounds
+// to at most the zero point and saturates to it, which is also the code of
+// zero. So
+//
+//   Q(Relu(x)) == Q(x)
+//
+// and the quantize can read x. The Relu goes away when nothing else reads it.
+// When x is a dequantize with the same parameters (DQ - Relu - Q after an
+// activation that is already non-negative), HipQdqRoundTripPair then removes
+// the pair as well. Relu arrives as `hip.max` against a constant zero, on
+// either side.
+Pattern HipQuantizeOfReluRhsZero with benefit(10) {
+  let relu = op<hip.max>(ctx: Value, x: Value, zero: Value, relu_init: Value);
+  let q = op<hip.quantize_linear>(ctx, relu.0, scale: Value,
+                                  tail: ValueRange);
+
+  IsHipReluOf(relu, x, zero);
+  QuantizeSaturatesNegativesToZeropoint(q);
+
+  rewrite q with {
+    let direct = CreateHipQuantizeOf(q, x);
+    replace q with direct;
+  };
+}
+
+Pattern HipQuantizeOfReluLhsZero with benefit(10) {
+  let relu = op<hip.max>(ctx: Value, zero: Value, x: Value, relu_init: Value);
+  let q = op<hip.quantize_linear>(ctx, relu.0, scale: Value,
+                                  tail: ValueRange);
+
+  IsHipReluOf(relu, x, zero);
+  QuantizeSaturatesNegativesToZeropoint(q);
+
+  rewrite q with {
+    let direct = CreateHipQuantizeOf(q, x);
+    replace q with direct;
+  };
+}
+
+// ===== scalar arithmetic behind a dequantize =====
+//
+// A dequantize computes `(x - zero_point) * scale`, so a mul or div of its
+// result by one positive constant is a dequantize with another scale, and an
+// add or sub of a whole number of quantization steps is one with another zero
+// point:
+//
+//   DQ(x; s, z) * k == DQ(x; s * k, z)
+//   DQ(x; s, z) + m * s == DQ(x; s, z - m)
+//
+// A Div by a constant arrives as a mul by the `hip.reciprocal` of the
+// constant, which counts as the div it is. The arithmetic op goes away. The
+// two patterns differ in the side the dequantize is on;
+// CanFoldScalarIntoDequantize names the ops and the constants this holds for.
+// The dequantize must have no other reader, or it would stay next to its
+// copy.
+Pattern HipScalarOpOfDequantizeLhs with benefit(10) {
+  let dq = op<hip.dequantize_linear>(ctx: Value, input: Value, scale: Value,
+                                     tail: ValueRange);
+  let binop = op<>(ctx, dq.0, k: Value, init: Value);
+
+  CanFoldScalarIntoDequantize(dq, binop, k);
+  HasSingleUseResult(dq);
+
+  rewrite binop with {
+    let folded = CreateDequantizeWithScalar(dq, binop, k);
+    replace binop with folded;
+  };
+}
+
+Pattern HipScalarOpOfDequantizeRhs with benefit(10) {
+  let dq = op<hip.dequantize_linear>(ctx: Value, input: Value, scale: Value,
+                                     tail: ValueRange);
+  let binop = op<>(ctx, k: Value, dq.0, init: Value);
+
+  CanFoldScalarIntoDequantize(dq, binop, k);
+  HasSingleUseResult(dq);
+
+  rewrite binop with {
+    let folded = CreateDequantizeWithScalar(dq, binop, k);
+    replace binop with folded;
+  };
+}

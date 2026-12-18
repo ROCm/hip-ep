@@ -24,8 +24,7 @@
 //      lib/Runtime/hipdnn_ep_runtime.h
 //   3. Update the compiler mappings from an MLIR element type:
 //   getHipdnnDataType()
-//      in lib/Conversion/HipToLLVM/HipToLLVMUtils.h and in
-//      lib/Dialect/Hipsr/IR/HipsrLLVMLoweringUtils.cpp, and
+//      in lib/Conversion/HipToLLVM/HipToLLVMUtils.h and
 //      getHipdnnInputDataType() in lib/Conversion/OnnxToHip/OnnxToHipUtils.h
 //   4. Update each backend mapping function
 //===----------------------------------------------------------------------===//
@@ -41,6 +40,7 @@
 #define HIPDNN_EP_DATATYPE_INT16 8         // i16, 2 byte
 #define HIPDNN_EP_DATATYPE_UINT16 9        // ui16, 2 byte
 #define HIPDNN_EP_DATATYPE_FLOAT8E4M3FN 10 // f8E4M3FN, 1 byte
+#define HIPDNN_EP_DATATYPE_BOOL 11         // bool, 1 byte (0 or 1)
 
 // Returned by the compiler-side mappings for an element type with no runtime
 // identifier, so a caller fails conversion explicitly instead of passing a

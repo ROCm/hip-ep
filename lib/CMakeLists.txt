@@ -5,15 +5,13 @@
 
 add_subdirectory(Support)
 add_subdirectory(Dialect)
-option(BUILD_HIPDNN_GRAPH "Build hipDNN fused-graph support" OFF)
-set(HIPDNN_AVAILABLE OFF)
-if(NOT BUILD_MOCK_RUNTIME AND BUILD_HIPDNN_GRAPH)
-  set(HIPDNN_AVAILABLE ON)
-  add_subdirectory(HipDNNGraph)
-  add_subdirectory(HipDNNGraphRuntime)
-endif()
 add_subdirectory(Conversion)
+# Runtime sources a compiler backend adds to the model runtime bitcode
+# (lib/Runtime/CMakeLists.txt), relative to lib/Runtime, and the headers they
+# depend on.
+set(HIP_EP_RUNTIME_COMPONENTS "")
+set(HIP_EP_RUNTIME_COMPONENT_DEPENDS "")
 add_subdirectory(Runtime)
 add_subdirectory(Target/LLVM)
 add_subdirectory(Compiler)
-add_subdirectory(CInterface)
+add_subdirectory(CAPI)

@@ -335,6 +335,43 @@ func.func @swiglu_blocked_distinct_projections(
 
 // -----
 
+// Both projections share one activation, but their weights carry a dynamic
+// batch axis too. The batch axis broadcasts, so [1, S, 4096] x [4, 4096, N]
+// and [1, S, 4096] x [1, 4096, N] give a gate of batch 4 and an up of batch
+// 1, which hip.mul broadcasts and hip.swiglu does not.
+// CHECK-LABEL: func.func @swiglu_blocked_broadcast_batch
+// CHECK-NOT: hip.swiglu
+// CHECK: hip.sigmoid
+// CHECK: hip.mul
+func.func @swiglu_blocked_broadcast_batch(
+    %ctx: !hip.context, %hidden: tensor<?x?x4096xf16>,
+    %wGate: tensor<?x4096x14336xf16>, %wUp: tensor<?x4096x14336xf16>,
+    %eg: tensor<?x?x14336xf16>, %eu: tensor<?x?x14336xf16>)
+    -> tensor<?x?x14336xf16> {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %gate = hip.matmul(%ctx)
+      ins(%hidden, %wGate : tensor<?x?x4096xf16>, tensor<?x4096x14336xf16>)
+      outs(%eg : tensor<?x?x14336xf16>) : tensor<?x?x14336xf16>
+  %up = hip.matmul(%ctx)
+      ins(%hidden, %wUp : tensor<?x?x4096xf16>, tensor<?x4096x14336xf16>)
+      outs(%eu : tensor<?x?x14336xf16>) : tensor<?x?x14336xf16>
+  %d0 = tensor.dim %gate, %c0 : tensor<?x?x14336xf16>
+  %d1 = tensor.dim %gate, %c1 : tensor<?x?x14336xf16>
+  %e0 = tensor.empty(%d0, %d1) : tensor<?x?x14336xf16>
+  %s = hip.sigmoid(%ctx) ins(%gate : tensor<?x?x14336xf16>)
+       outs(%e0 : tensor<?x?x14336xf16>) : tensor<?x?x14336xf16>
+  %e1 = tensor.empty(%d0, %d1) : tensor<?x?x14336xf16>
+  %a = hip.mul(%ctx) ins(%gate, %s : tensor<?x?x14336xf16>, tensor<?x?x14336xf16>)
+       outs(%e1 : tensor<?x?x14336xf16>) -> tensor<?x?x14336xf16>
+  %e2 = tensor.empty(%d0, %d1) : tensor<?x?x14336xf16>
+  %y = hip.mul(%ctx) ins(%a, %up : tensor<?x?x14336xf16>, tensor<?x?x14336xf16>)
+       outs(%e2 : tensor<?x?x14336xf16>) -> tensor<?x?x14336xf16>
+  return %y : tensor<?x?x14336xf16>
+}
+
+// -----
+
 // The sigmoid destination may be produced by a side-effecting op. Fusion
 // still drops the primitive chain, and that producer stays.
 // CHECK-LABEL: func.func @swiglu_keeps_side_effecting_init
@@ -356,5 +393,55 @@ func.func @swiglu_keeps_side_effecting_init(%ctx: !hip.context,
   %e2 = tensor.empty() : tensor<8x16xf16>
   %y = hip.mul(%ctx) ins(%a, %up : tensor<8x16xf16>, tensor<8x16xf16>)
        outs(%e2 : tensor<8x16xf16>) -> tensor<8x16xf16>
+  return %y : tensor<8x16xf16>
+}
+
+// -----
+
+// The SiLU may already be one hip.swish op. With alpha = 1 and no input scale
+// swish(gate) * up is the same SwiGLU; the projections of one activation
+// prove the dynamic axes equal.
+// CHECK-LABEL: func.func @swish_swiglu_dynamic
+// CHECK-NOT: hip.swish
+// CHECK-NOT: {{hip\.mul\(}}
+// CHECK: hip.swiglu
+func.func @swish_swiglu_dynamic(%ctx: !hip.context,
+                                %hidden: tensor<?x?x1024xf16>,
+                                %wGate: tensor<1024x3584xf16>,
+                                %wUp: tensor<1024x3584xf16>)
+    -> tensor<?x?x3584xf16> {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %d0 = tensor.dim %hidden, %c0 : tensor<?x?x1024xf16>
+  %d1 = tensor.dim %hidden, %c1 : tensor<?x?x1024xf16>
+  %e = tensor.empty(%d0, %d1) : tensor<?x?x3584xf16>
+  %gate = hip.matmul(%ctx)
+      ins(%hidden, %wGate : tensor<?x?x1024xf16>, tensor<1024x3584xf16>)
+      outs(%e : tensor<?x?x3584xf16>) : tensor<?x?x3584xf16>
+  %act = hip.swish(%ctx) ins(%gate : tensor<?x?x3584xf16>)
+         outs(%e : tensor<?x?x3584xf16>) : tensor<?x?x3584xf16>
+  %up = hip.matmul(%ctx)
+      ins(%hidden, %wUp : tensor<?x?x1024xf16>, tensor<1024x3584xf16>)
+      outs(%e : tensor<?x?x3584xf16>) : tensor<?x?x3584xf16>
+  %y = hip.mul(%ctx) ins(%act, %up : tensor<?x?x3584xf16>, tensor<?x?x3584xf16>)
+       outs(%e : tensor<?x?x3584xf16>) -> tensor<?x?x3584xf16>
+  return %y : tensor<?x?x3584xf16>
+}
+
+// -----
+
+// A scaled swish (QuickGelu-style alpha) is not SiLU.
+// CHECK-LABEL: func.func @swish_alpha_not_swiglu
+// CHECK-NOT: hip.swiglu
+// CHECK: hip.swish
+// CHECK: hip.mul
+func.func @swish_alpha_not_swiglu(%ctx: !hip.context, %gate: tensor<8x16xf16>,
+                                  %up: tensor<8x16xf16>) -> tensor<8x16xf16> {
+  %e0 = tensor.empty() : tensor<8x16xf16>
+  %act = hip.swish(%ctx) ins(%gate : tensor<8x16xf16>)
+         outs(%e0 : tensor<8x16xf16>) {alpha = 1.702 : f64} : tensor<8x16xf16>
+  %e1 = tensor.empty() : tensor<8x16xf16>
+  %y = hip.mul(%ctx) ins(%up, %act : tensor<8x16xf16>, tensor<8x16xf16>)
+       outs(%e1 : tensor<8x16xf16>) -> tensor<8x16xf16>
   return %y : tensor<8x16xf16>
 }

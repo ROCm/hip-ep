@@ -2,7 +2,8 @@
 // Licensed under the MIT License.
 
 // hip.gemm that is a plain matmul plus a row bias becomes hip.matmul. Gemms
-// with alpha or beta != 1, or a C that is not a row bias, stay hip.gemm.
+// without a C, with alpha or beta != 1, or a C that is not a row bias, stay
+// hip.gemm.
 
 // RUN: hip-mlir-opt --hip-fold-qdq-to-quant-types --hip-fusion-transform --split-input-file %s | FileCheck %s
 
@@ -19,12 +20,12 @@ func.func @row_bias(%ctx: !hip.context, %a: tensor<64x128xf16>,
 
 // -----
 
-// No C; transA carries over.
+// No C: the gemm stays, rather than moving to the runtime matmul.
 
-// CHECK-LABEL: func.func @no_bias
-// CHECK:         hip.matmul(%{{.*}}) ins(%{{.*}}, %{{.*}} : tensor<128x64xf32>, tensor<128x32xf32>) outs(%{{.*}} : tensor<64x32xf32>) {transA = 1 : i64} : tensor<64x32xf32>
-// CHECK-NOT:     hip.gemm
-func.func @no_bias(%ctx: !hip.context, %a: tensor<128x64xf32>,
+// CHECK-LABEL: func.func @no_bias_stays_gemm
+// CHECK:         hip.gemm
+// CHECK-NOT:     hip.matmul
+func.func @no_bias_stays_gemm(%ctx: !hip.context, %a: tensor<128x64xf32>,
                    %b: tensor<128x32xf32>) -> tensor<64x32xf32> {
   %e = tensor.empty() : tensor<64x32xf32>
   %y = hip.gemm(%ctx) ins(%a, %b : tensor<128x64xf32>, tensor<128x32xf32>)
@@ -86,4 +87,33 @@ func.func @full_c_stays_gemm(%ctx: !hip.context, %a: tensor<64x128xf32>,
   %y = hip.gemm(%ctx) ins(%a, %b, %c : tensor<64x128xf32>, tensor<128x32xf32>, tensor<64x32xf32>)
       outs(%e : tensor<64x32xf32>) : tensor<64x32xf32>
   return %y : tensor<64x32xf32>
+}
+
+// -----
+
+// A row bias on f64 and bf16 also fuses: a biased matmul lowers through
+// wrap_gemm, which takes the real element type.
+
+// CHECK-LABEL: func.func @f64_row_bias
+// CHECK:         hip.matmul(%{{.*}}) ins(%{{.*}}, %{{.*}}, %{{.*}} : tensor<64x128xf64>, tensor<128x32xf64>, tensor<32xf64>)
+// CHECK-NOT:     hip.gemm
+func.func @f64_row_bias(%ctx: !hip.context, %a: tensor<64x128xf64>,
+                        %b: tensor<128x32xf64>, %c: tensor<32xf64>) -> tensor<64x32xf64> {
+  %e = tensor.empty() : tensor<64x32xf64>
+  %y = hip.gemm(%ctx) ins(%a, %b, %c : tensor<64x128xf64>, tensor<128x32xf64>, tensor<32xf64>)
+      outs(%e : tensor<64x32xf64>) : tensor<64x32xf64>
+  return %y : tensor<64x32xf64>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @bf16_row_bias
+// CHECK:         hip.matmul(%{{.*}}) ins(%{{.*}}, %{{.*}}, %{{.*}} : tensor<64x128xbf16>, tensor<128x32xbf16>, tensor<32xbf16>)
+// CHECK-NOT:     hip.gemm
+func.func @bf16_row_bias(%ctx: !hip.context, %a: tensor<64x128xbf16>,
+                         %b: tensor<128x32xbf16>, %c: tensor<32xbf16>) -> tensor<64x32xbf16> {
+  %e = tensor.empty() : tensor<64x32xbf16>
+  %y = hip.gemm(%ctx) ins(%a, %b, %c : tensor<64x128xbf16>, tensor<128x32xbf16>, tensor<32xbf16>)
+      outs(%e : tensor<64x32xbf16>) : tensor<64x32xbf16>
+  return %y : tensor<64x32xbf16>
 }

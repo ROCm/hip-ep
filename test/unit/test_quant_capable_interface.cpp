@@ -7,8 +7,8 @@
 // so not reachable from LIT. Covers float, quantized and legalized ops, and an
 // op without the interface. Plain main() (no GTest).
 
-#include "hip/Dialect/IR/HipDialect.h"
-#include "hip/Dialect/IR/HipQuantTypes.h"
+#include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/IR/HipQuantTypes.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Quant/IR/Quant.h"

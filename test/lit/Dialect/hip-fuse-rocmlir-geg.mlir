@@ -191,3 +191,66 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<256x64xf16>,
       outs(%e1 : tensor<1x32xf16>) : tensor<1x32xf16>
   return %m1 : tensor<1x32xf16>
 }
+
+// -----
+
+// A hip.swish between the gemms links them the same as a hip.sigmoid.
+
+// CHECK-LABEL: func.func @mlir_{{[a-z0-9_]+}}
+// CHECK: hip.matmul
+// CHECK: hip.swish
+// CHECK: hip.matmul
+// CHECK-LABEL: func.func @main_graph
+// CHECK: hip.rocmlir
+// CHECK-NOT: hip.rocmlir
+func.func @main_graph(%ctx: !hip.context, %x: tensor<512x64xf16>,
+                      %w0: tensor<64x1xf16>, %w1: tensor<1x32xf16>)
+    -> tensor<512x32xf16> {
+  %e0 = tensor.empty() : tensor<512x1xf16>
+  %m0 = hip.matmul(%ctx) ins(%x, %w0 : tensor<512x64xf16>, tensor<64x1xf16>)
+      outs(%e0 : tensor<512x1xf16>) : tensor<512x1xf16>
+  %se = tensor.empty() : tensor<512x1xf16>
+  %s = hip.swish(%ctx) ins(%m0 : tensor<512x1xf16>)
+      outs(%se : tensor<512x1xf16>) {alpha = 1.702 : f64} : tensor<512x1xf16>
+  %e1 = tensor.empty() : tensor<512x32xf16>
+  %m1 = hip.matmul(%ctx) ins(%s, %w1 : tensor<512x1xf16>, tensor<1x32xf16>)
+      outs(%e1 : tensor<512x32xf16>) : tensor<512x32xf16>
+  return %m1 : tensor<512x32xf16>
+}
+
+// -----
+
+// A static crop of the second gemm's result, which the anchor fusion takes
+// into that kernel's epilogue, stays outside the merged kernel: it stores the
+// uncropped value and the crop reads it.
+
+// CHECK-LABEL: func.func @mlir_matmul_sigmoid_matmul_{{[0-9]+}}
+// CHECK-SAME: -> tensor<512x32xf16>
+// CHECK-NOT: tensor.extract_slice
+// CHECK: return
+// CHECK-LABEL: func.func @main_graph
+// CHECK: %[[R:.*]] = hip.rocmlir(%{{.*}}) @mlir_matmul_sigmoid_matmul_{{[0-9]+}}
+// CHECK-SAME: : tensor<512x32xf16>
+// CHECK: %[[C:.*]] = tensor.extract_slice %[[R]][1, 0] [510, 32] [1, 1]
+// CHECK-NOT: hip.rocmlir
+// CHECK: return %[[C]]
+
+// NOGEG-LABEL: func.func @main_graph
+// NOGEG: hip.rocmlir
+// NOGEG: hip.rocmlir
+func.func @main_graph(%ctx: !hip.context, %x: tensor<512x64xf16>,
+                      %w0: tensor<64x1xf16>, %w1: tensor<1x32xf16>)
+    -> tensor<510x32xf16> {
+  %e0 = tensor.empty() : tensor<512x1xf16>
+  %m0 = hip.matmul(%ctx) ins(%x, %w0 : tensor<512x64xf16>, tensor<64x1xf16>)
+      outs(%e0 : tensor<512x1xf16>) : tensor<512x1xf16>
+  %se = tensor.empty() : tensor<512x1xf16>
+  %s = hip.sigmoid(%ctx) ins(%m0 : tensor<512x1xf16>)
+      outs(%se : tensor<512x1xf16>) : tensor<512x1xf16>
+  %e1 = tensor.empty() : tensor<512x32xf16>
+  %m1 = hip.matmul(%ctx) ins(%s, %w1 : tensor<512x1xf16>, tensor<1x32xf16>)
+      outs(%e1 : tensor<512x32xf16>) : tensor<512x32xf16>
+  %c = tensor.extract_slice %m1[1, 0] [510, 32] [1, 1]
+      : tensor<512x32xf16> to tensor<510x32xf16>
+  return %c : tensor<510x32xf16>
+}
