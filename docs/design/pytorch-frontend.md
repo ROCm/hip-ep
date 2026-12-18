@@ -178,8 +178,11 @@ committed. Every call restores the caller's current device.
 - **Import.** `torch.export` at concrete inputs fixes the calling convention.
   The program is decomposed with torch-mlir's decomposition table before
   torch-mlir imports it with `output_type="torch"`. Decomposing first exposes
-  an in-place state update as a mutation output, which is refused. The
-  `keep_whole` ops are passed as `backend_legal_ops`.
+  an in-place state update as a mutation output, which is refused. Outputs
+  that alias an input or one another (a returned view, a repeated value) are
+  refused too, because every native output is fresh storage and would stop
+  sharing memory with its source. The `keep_whole` ops are passed as
+  `backend_legal_ops`.
 - **Execution.** Outputs are allocated on the device from the compiled
   descriptors, inputs are made contiguous, and `run_graph` runs on the
   device's current stream. Stream capture is refused.

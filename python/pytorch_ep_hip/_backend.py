@@ -4,6 +4,8 @@
 #
 """TorchDynamo binding to torch-mlir and the hip-ep runtime."""
 
+import operator
+
 import torch
 from torch.export.graph_signature import OutputKind, TensorArgument
 from torch.utils._pytree import tree_unflatten
@@ -32,6 +34,46 @@ def _autocast_state(device_type):
     return enabled, torch.get_autocast_dtype(device_type) if enabled else None
 
 
+def _is_view_op(target):
+    return isinstance(target, torch._ops.OpOverload) and any(
+        ret.alias_info is not None for ret in target._schema.returns
+    )
+
+
+def _storage_root(node):
+    """Follow view ops back to the node that owns the storage."""
+    while node.op == "call_function":
+        source = node.args[0] if node.args else None
+        if node.target is operator.getitem:
+            # Only a view op's results (split, unbind) share their input.
+            viewed = (
+                isinstance(source, torch.fx.Node)
+                and source.op == "call_function"
+                and _is_view_op(source.target)
+            )
+        else:
+            viewed = _is_view_op(node.target)
+        if not viewed or not isinstance(source, torch.fx.Node):
+            break
+        node = source
+    return node
+
+
+def reject_aliased_outputs(program):
+    """Reject outputs that alias an input or one another.
+
+    The native graph writes every output into fresh storage, so a returned
+    view or a repeated value would silently stop sharing memory with its
+    source, unlike eager PyTorch.
+    """
+    outputs = program.graph_module.graph.output_node().args[0]
+    roots = [_storage_root(node) for node in outputs]
+    if any(root.op == "placeholder" for root in roots) or len(set(roots)) != len(roots):
+        raise HipepUnsupportedError(
+            "hip-ep cannot preserve outputs that alias an input or each other"
+        )
+
+
 def import_mlir(module, example_inputs):
     """Export ``module`` at ``example_inputs`` and import it as Torch MLIR."""
     try:
@@ -55,6 +97,7 @@ def import_mlir(module, example_inputs):
         for spec in program.graph_signature.output_specs
     ):
         raise HipepUnsupportedError("hip-ep requires tensor outputs without mutations")
+    reject_aliased_outputs(program)
     try:
         mlir = fx.export_and_import(
             program,
