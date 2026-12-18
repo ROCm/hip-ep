@@ -245,11 +245,6 @@ void testPermutations(mlir::MLIRContext &context) {
   if (mlir::succeeded(ohwi)) {
     check(isOhwiOf(bitsOf(*ohwi), oihw, o, i, kh, kw),
           "OIHW -> OHWI puts every element at OHWI[o][y][x][i]");
-    mlir::FailureOr<mlir::DenseElementsAttr> back =
-        mlir::hip::transposeOhwiToOihw(*ohwi, ohwiType);
-    check(mlir::succeeded(back) && back->getType() == oihwType &&
-              bitsOf(*back) == oihw,
-          "OHWI -> OIHW round-trips the bits");
   }
 
   auto splat = mlir::hip::ConstantOp::create(

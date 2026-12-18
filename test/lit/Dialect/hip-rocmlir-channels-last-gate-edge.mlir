@@ -34,7 +34,7 @@
 // RUN: diff %t.model %t.nchw
 // RUN: not diff %t.e0 %t.nchw
 
-// RUN: hip-mlir-opt "--test-hip-rocmlir-channels-last-gate=min-spatial=8 per-edge=true miss-match=-outputOrder" \
+// RUN: hip-mlir-opt "--test-hip-rocmlir-channels-last-gate=min-spatial=8 per-edge=true miss-match=-O_N01GC" \
 // RUN:   %s -o %t.stores 2>&1 | FileCheck %s --check-prefix=STORES
 // RUN: diff %t.stores %t.nchw
 

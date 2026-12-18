@@ -281,10 +281,13 @@ int main() {
   bool storeOrder = false;
   for (const std::string &key : rows.keys) {
     prefixed &= llvm::StringRef(key).starts_with("gfx1151\t20\t");
-    storeOrder |= key.find(" -outputOrder=") != std::string::npos;
+    // rocMLIR folds the fused transpose into the conv's output layout
+    // (-O N01GC); a store it does not fold keys with -outputOrder.
+    storeOrder |= key.find(" -outputOrder=") != std::string::npos ||
+                  key.find(" -O N01GC ") != std::string::npos;
   }
   check(prefixed, "keys carry the target arch and WGP count");
-  check(storeOrder, "the NHWC-storing producer keys with -outputOrder");
+  check(storeOrder, "the NHWC-storing producer's key names its store order");
 
   // The second key has no row: the whole model falls back to NCHW, exactly as
   // the fusion without the pass builds it.
@@ -389,9 +392,10 @@ int main() {
   std::string producer;
   std::string reader;
   for (const std::string &key : rows.keys)
-    (key.find(" -outputOrder=") != std::string::npos ? producer : reader) = key;
-  const std::string plainProducer =
-      producer.substr(0, producer.find(" -outputOrder="));
+    (key.find(" -O N01GC ") != std::string::npos ? producer : reader) = key;
+  std::string plainProducer = producer;
+  if (size_t at = plainProducer.find(" -O N01GC "); at != std::string::npos)
+    plainProducer.replace(at, 10, " -O NGC01 ");
   const std::string table =
       writeTemp(tableJson("gfx1151", {reader, plainProducer}));
   check(!table.empty(), "external table written");
