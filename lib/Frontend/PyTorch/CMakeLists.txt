@@ -10,6 +10,14 @@ if(BUILD_MOCK_RUNTIME)
   return()
 endif()
 
+# The frontend queries the device and loads kernels through the HIP host API;
+# without it requireHipDevice always fails and no graph can be compiled.
+if(NOT HIPDNN_EP_LINK_HIP_HOST)
+  message(FATAL_ERROR
+    "HIPDNN_EP_BUILD_PYTORCH requires HIPDNN_EP_LINK_HIP_HOST=ON "
+    "(the frontend selects the HIP device and loads per-arch kernels).")
+endif()
+
 # PyTorch has its own compiler entry and C ABI. The bitcode loader and
 # generated model runtime are shared with the other frontends.
 find_package(hip CONFIG REQUIRED)
@@ -36,11 +44,18 @@ set_target_properties(hipep_pytorch PROPERTIES
   VISIBILITY_INLINES_HIDDEN ON
   INSTALL_RPATH "$ORIGIN")
 
-# The JIT resolves these from the native library's directory at runtime.
+# The JIT resolves these from the native library's directory at runtime, so
+# co-locate a copy beside hipep_pytorch (the kernel targets emit elsewhere in
+# the build tree). copy_if_different is a no-op when the directories coincide.
 if(HIPDNN_EP_LOAD_KERNEL_DLLS)
   foreach(arch IN LISTS HIP_ARCHITECTURES)
     if(TARGET custom_kernels_${arch})
       add_dependencies(hipep_pytorch custom_kernels_${arch})
+      add_custom_command(TARGET hipep_pytorch POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+          "$<TARGET_FILE:custom_kernels_${arch}>"
+          "$<TARGET_FILE_DIR:hipep_pytorch>"
+        VERBATIM)
     endif()
   endforeach()
 endif()
