@@ -142,6 +142,9 @@ def GenerateOpStateInitPass
 
 def ConvertHipToLLVMPass : Pass<"convert-hip-to-llvm", "mlir::ModuleOp"> {
   let summary = "Convert HIP dialect to LLVM dialect";
+  // Defined with the HIP pipelines: the registered pass also applies the
+  // lowerings of the compiler backends this build includes.
+  let constructor = "mlir::hip::createConvertHipToLLVMWithBackendsPass()";
   let options = [Option<"reportHostScalars", "report-host-scalars", "bool",
                         "false", "Report host-scalar forwarding or rejection">];
   let description = [{
