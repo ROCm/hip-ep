@@ -26,6 +26,7 @@
 #include "mlir/Pass/PassRegistry.h"
 #include "mlir/Transforms/Passes.h"
 
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include "compilation_options_generated.h"
@@ -170,6 +171,20 @@ void mlir::hip::buildOnnxToHipPipelineTail(
 
   // 1b*. HIP-to-HIP pattern rewriting, Such as Q/DQ fusion
   pm.addPass(mlir::hip::createHipFusionTransformPass());
+
+  // 1b**. Sibling fp16 hip.matmul projections of one activation with exclusive
+  //      constant weights become one wider matmul plus slices, so a single-row
+  //      decode step reads the activation once and launches one GEMV. Runs
+  //      after hip-fusion-transform so matmul-matching patterns see the
+  //      unsliced ops, and before externalization, which hides weights behind
+  //      carriers this pass cannot read.
+  {
+    mlir::hip::MergeSiblingMatmulsPassOptions mergeOptions;
+    mergeOptions.requireKernelReaders = false;
+    mergeOptions.decodeGemvOnly = true;
+    pm.addNestedPass<func::FuncOp>(
+        mlir::hip::createMergeSiblingMatmulsPass(mergeOptions));
+  }
 
   // Fold the hip.batch_norm ops that hip-fusion-transform recovered from
   // elementwise chains. It must precede externalization, which turns the
@@ -434,7 +449,9 @@ void mlir::hip::buildGgmlToHipPipeline(OpPassManager &pm,
                                        const OnnxToHipPipelineOptions &options,
                                        morphizen::FileSystem *fs) {
   pm.addPass(createHipAddContextArgPass());
-  pm.addPass(createConvertGgmlToHipPass());
+  ConvertGgmlToHipPassOptions ggmlOptions;
+  llvm::append_range(ggmlOptions.packedEncodings, getPackedMatmulEncodings());
+  pm.addPass(createConvertGgmlToHipPass(ggmlOptions));
   buildOnnxToHipPipelineTail(pm, options, fs);
 }
 #endif

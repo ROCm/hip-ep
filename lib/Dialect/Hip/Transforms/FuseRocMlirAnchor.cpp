@@ -1090,7 +1090,12 @@ private:
         if (!end)
           continue;
         auto module = dyn_cast<RocMlirElementwiseOp>(end);
-        bool crop = !module && canTakeCrop(end, kernel, path);
+        // An attention kernel keeps a crop of its result outside: storing
+        // through an inverted slice is unproven for rock.attention, and the
+        // cheaper form, narrowing its queries or values to the kept region,
+        // belongs to the attention planning.
+        bool crop = !module && !isa<MultiHeadAttentionOp>(plan.anchor) &&
+                    canTakeCrop(end, kernel, path);
         if (cropsOnly && !crop)
           continue;
         if (!crop && (module ? !canTake(plan.anchor, module, kernel, path)
