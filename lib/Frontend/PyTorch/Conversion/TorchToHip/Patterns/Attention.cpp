@@ -186,7 +186,10 @@ class ScaledDotProductAttentionLowering
 
     // Compute logits, softmax and the value product in FP32 for both input
     // types.
-    Value scores = matmul(asFloat(query), asFloat(key), scoreShape, true);
+    // Separate statements fix the cast emission order.
+    Value queryFloat = asFloat(query);
+    Value keyFloat = asFloat(key);
+    Value scores = matmul(queryFloat, keyFloat, scoreShape, true);
     Value scale = scalar(explicitScale.value_or(
         1.0 / std::sqrt(static_cast<double>(queryShape[3]))));
     scores = hip::MulOp::create(rewriter, loc, context, scores, scale,
