@@ -452,12 +452,13 @@ mlir::LogicalResult VarlenCausalConvWithStateToHip::matchAndRewrite(
   mlir::Value context = *ctxOrFailure;
   mlir::Location loc = op->getLoc();
 
-  // input, weight, cumulative, bias (placeholder), initial_state.
-  // capture_count and state_update are a rollback side channel this path
-  // does not implement.
-  if (op->getNumOperands() != 5 || op->getNumResults() != 2)
+  auto capacityAttr = op->getAttrOfType<mlir::IntegerAttr>("state_update_capacity");
+  const auto capacity = capacityAttr ? capacityAttr.getInt() : 0;
+  if (capacity < 0 || capacity > 7 ||
+      op->getNumOperands() != (capacity ? 6u : 5u) ||
+      op->getNumResults() != (capacity ? 3u : 2u))
     return rewriter.notifyMatchFailure(
-        op, "VarlenCausalConvWithState expects 5 operands and 2 results");
+        op, "invalid VarlenCausalConvWithState capture signature");
 
   auto optionalOrNull = [&](size_t idx) -> mlir::Value {
     mlir::Value val = op->getOperand(idx);
@@ -485,12 +486,6 @@ mlir::LogicalResult VarlenCausalConvWithStateToHip::matchAndRewrite(
   if (dilation < 1)
     return rewriter.notifyMatchFailure(op, "dilation must be at least 1");
 
-  auto capacityAttr =
-      op->getAttrOfType<mlir::IntegerAttr>("state_update_capacity");
-  if (capacityAttr && capacityAttr.getValue().getSExtValue() != 0)
-    return rewriter.notifyMatchFailure(
-        op, "state_update_capacity > 0 is unsupported");
-
   auto inputType = mlir::dyn_cast<mlir::RankedTensorType>(input.getType());
   auto weightType = mlir::dyn_cast<mlir::RankedTensorType>(weight.getType());
   auto cuType = mlir::dyn_cast<mlir::RankedTensorType>(cumulative.getType());
@@ -512,6 +507,39 @@ mlir::LogicalResult VarlenCausalConvWithStateToHip::matchAndRewrite(
   // runtime decision, so the IR keeps them as distinct values.
   mlir::Value finalInit =
       createEmptyTensor(rewriter, loc, finalType, initialState);
+
+  if (capacity) {
+    const auto f16 = rewriter.getF16Type();
+    const auto channels = inputType.getRank() == 2 ? inputType.getDimSize(1) : 0;
+    auto matches = [](Value value, Type element, ArrayRef<int64_t> shape) {
+      auto type = dyn_cast<RankedTensorType>(value.getType());
+      if (!type || type.getElementType() != element ||
+          type.getRank() != static_cast<int64_t>(shape.size()))
+        return false;
+      for (auto [index, dim] : llvm::enumerate(shape))
+        if (dim >= 0 && dim != type.getDimSize(index))
+          return false;
+      return true;
+    };
+    auto counts = op->getOperand(5);
+    auto updates = dyn_cast<RankedTensorType>(op->getResult(2).getType());
+    if (channels <= 0 || !inputType.getElementType().isF16() ||
+        !matches(weight, f16, {channels, 1, 4}) || !bias ||
+        !matches(bias, f16, {channels}) || !matches(initialState, f16, {-1, channels, 3}) ||
+        !matches(cumulative, rewriter.getI32Type(), {-1}) ||
+        !matches(counts, rewriter.getI32Type(), {-1}) || outputType != inputType ||
+        finalType != stateType || !matches(op->getResult(2), f16, {-1, capacity, channels}) ||
+        activation != "silu" || dilation != 1)
+      return op->emitError("unsupported packed causal convolution capture layout");
+    OperationState state(loc, "hip.varlen_causal_conv_updates");
+    state.addOperands({context, input, weight, cumulative, bias, initialState,
+                       counts, outputInit, finalInit,
+                       createEmptyTensor(rewriter, loc, updates, initialState)});
+    state.addTypes({outputType, finalType, updates});
+    state.addAttribute("state_update_capacity", rewriter.getI64IntegerAttr(capacity));
+    rewriter.replaceOp(op, rewriter.create(state)->getResults());
+    return success();
+  }
 
   mlir::SmallVector<mlir::Value> operands = {context, input, weight,
                                              cumulative};

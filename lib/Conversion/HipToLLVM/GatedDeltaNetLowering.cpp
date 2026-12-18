@@ -121,11 +121,96 @@ struct GatedDeltaNetOpLowering
   }
 };
 
+struct GatedDeltaNetStateReplayLowering
+    : ConvertOpToLLVMPattern<GatedDeltaNetStateReplayOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult matchAndRewrite(
+      GatedDeltaNetStateReplayOp op, OpAdaptor adaptor,
+      ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    SmallVector<Type> types(6, getPtrType());
+    SmallVector<Value> args{adaptor.getCtx()};
+    for (Value operand : adaptor.getOperands().drop_front())
+      args.push_back(extractContiguousMemRefPtr(operand, rewriter, loc));
+    for (unsigned index : {1u, 2u, 3u, 5u}) {
+      args.push_back(getMemRefDimSize(
+          cast<MemRefType>(op->getOperand(index).getType()), 0,
+          adaptor.getOperands()[index], rewriter, loc));
+      types.push_back(rewriter.getI64Type());
+    }
+    auto function = LLVM::lookupOrCreateFn(
+        rewriter, op->getParentOfType<ModuleOp>(),
+        "wrap_gated_delta_net_state_replay", types, rewriter.getI32Type());
+    if (failed(function))
+      return failure();
+    LLVM::CallOp::create(rewriter, loc, *function, args);
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
+template <typename Op>
+struct CompactCaptureLowering : ConvertOpToLLVMPattern<Op> {
+  using ConvertOpToLLVMPattern<Op>::ConvertOpToLLVMPattern;
+  using OpAdaptor = typename Op::Adaptor;
+
+  LogicalResult matchAndRewrite(
+      Op op, OpAdaptor adaptor,
+      ConversionPatternRewriter &rewriter) const override {
+    constexpr bool convolution = std::is_same_v<Op, VarlenCausalConvUpdatesOp>;
+    Location loc = op.getLoc();
+    SmallVector<Type> types(op->getNumOperands(), this->getPtrType());
+    SmallVector<Value> args{adaptor.getCtx()};
+    for (Value operand : adaptor.getOperands().drop_front())
+      args.push_back(extractContiguousMemRefPtr(operand, rewriter, loc));
+    const auto dim = [&](unsigned operand, unsigned axis) {
+      args.push_back(getMemRefDimSize(
+          cast<MemRefType>(op->getOperand(operand).getType()), axis,
+          adaptor.getOperands()[operand], rewriter, loc));
+      types.push_back(rewriter.getI64Type());
+    };
+    const auto integer = [&](int64_t value) {
+      types.push_back(rewriter.getI64Type());
+      args.push_back(LLVM::ConstantOp::create(
+          rewriter, loc, rewriter.getI64Type(), rewriter.getI64IntegerAttr(value)));
+    };
+    if constexpr (convolution) {
+      for (unsigned operand : {1u, 3u, 5u, 6u, 7u, 8u, 9u})
+        dim(operand, 0);
+      dim(1, 1);
+    } else {
+      for (unsigned operand : {1u, 2u, 3u, 4u, 5u, 8u, 9u, 10u, 11u, 12u})
+        dim(operand, 0);
+      integer(op.getKeyHeads());
+      integer(op.getValueHeads());
+    }
+    integer(op.getStateUpdateCapacity());
+    if constexpr (!convolution) {
+      types.push_back(rewriter.getF32Type());
+      args.push_back(LLVM::ConstantOp::create(
+          rewriter, loc, rewriter.getF32Type(), op.getScaleAttr()));
+    }
+    auto function = LLVM::lookupOrCreateFn(
+        rewriter, op->template getParentOfType<ModuleOp>(),
+        convolution ? "wrap_varlen_causal_conv_updates"
+                    : "wrap_varlen_gated_delta_net_updates",
+        types, rewriter.getI32Type());
+    if (failed(function))
+      return failure();
+    LLVM::CallOp::create(rewriter, loc, *function, args);
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 } // namespace
 
 void populateGatedDeltaNetLoweringPatterns(const LLVMTypeConverter &converter,
                                            RewritePatternSet &patterns) {
-  patterns.add<GatedDeltaNetOpLowering>(converter);
+  patterns.add<GatedDeltaNetOpLowering, GatedDeltaNetStateReplayLowering,
+               CompactCaptureLowering<VarlenCausalConvUpdatesOp>,
+               CompactCaptureLowering<VarlenGatedDeltaNetUpdatesOp>>(converter);
 }
 
 } // namespace hip

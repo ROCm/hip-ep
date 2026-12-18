@@ -5932,6 +5932,56 @@ def Hip_LinearAttentionOp : Hip_DpsOp_AutoReify<"linear_attention", [AttrSizedOp
   }];
 }
 
+def Hip_PagedAttentionBf16Op : Hip_DpsOp_AutoReify<"paged_attention_bf16"> {
+  let summary = "Packed BF16 head-128 noncausal paged attention";
+  let arguments = (ins Hip_ContextType:$ctx, Hip_TensorOrMemRef:$query,
+    Hip_TensorOrMemRef:$past_key, Hip_TensorOrMemRef:$past_value,
+    Hip_TensorOrMemRef:$cumulative, Hip_TensorOrMemRef:$past_lengths,
+    Hip_TensorOrMemRef:$block_table, Hip_TensorOrMemRef:$cos_cache,
+    Hip_TensorOrMemRef:$sin_cache, Hip_TensorOrMemRef:$q_norm_weight,
+    Hip_TensorOrMemRef:$k_norm_weight, Hip_TensorOrMemRef:$output,
+    Hip_TensorOrMemRef:$present_key, Hip_TensorOrMemRef:$present_value,
+    I64Attr:$num_heads, I64Attr:$kv_num_heads, I64Attr:$local_window_size,
+    F32Attr:$scale, F32Attr:$qk_norm_epsilon);
+}
+
+def Hip_VarlenCausalConvUpdatesOp :
+    Hip_DpsOp_AutoReify<"varlen_causal_conv_updates"> {
+  let summary = "Packed FP16 causal convolution with compact capture";
+  let arguments = (ins Hip_ContextType:$ctx, Hip_TensorOrMemRef:$input,
+    Hip_TensorOrMemRef:$weight, Hip_TensorOrMemRef:$cumulative_lengths,
+    Hip_TensorOrMemRef:$bias, Hip_TensorOrMemRef:$past_state,
+    Hip_TensorOrMemRef:$capture_count, Hip_TensorOrMemRef:$output,
+    Hip_TensorOrMemRef:$present_state, Hip_TensorOrMemRef:$state_updates,
+    I64Attr:$state_update_capacity);
+}
+
+def Hip_VarlenGatedDeltaNetUpdatesOp :
+    Hip_DpsOp_AutoReify<"varlen_gated_delta_net_updates"> {
+  let summary = "Packed FP16 Qwen recurrence with compact capture";
+  let arguments = (ins Hip_ContextType:$ctx, Hip_TensorOrMemRef:$qkv,
+    Hip_TensorOrMemRef:$cumulative_lengths, Hip_TensorOrMemRef:$decay,
+    Hip_TensorOrMemRef:$beta, Hip_TensorOrMemRef:$past_state,
+    Hip_TensorOrMemRef:$a_log, Hip_TensorOrMemRef:$dt_bias,
+    Hip_TensorOrMemRef:$capture_count, Hip_TensorOrMemRef:$state_update_active,
+    Hip_TensorOrMemRef:$output, Hip_TensorOrMemRef:$present_state,
+    Hip_TensorOrMemRef:$state_updates, I64Attr:$key_heads,
+    I64Attr:$value_heads, I64Attr:$state_update_capacity, F32Attr:$scale);
+}
+
+def Hip_GatedDeltaNetStateReplayOp :
+    Hip_DpsOp_AutoReify<"gated_delta_net_state_replay"> {
+  let summary = "Replay a retained compact Qwen state-update prefix";
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$source_state,
+    Hip_TensorOrMemRef:$capsule,
+    Hip_TensorOrMemRef:$destination_state,
+    Hip_TensorOrMemRef:$metadata,
+    Hip_TensorOrMemRef:$output
+  );
+}
+
 def Hip_GatedDeltaNetOp : Hip_DpsOp_AutoReify<"gated_delta_net"> {
   let summary = "Gated delta rule recurrence (com.microsoft GatedDeltaNet)";
   let description = [{

@@ -667,6 +667,18 @@ int wrap_matmul_nbits_hc_pre_mix(
                                        a_scale);
 }
 
+extern "C" int wrap_matmul_nbits_bf16(RuntimeState *state, const void *a,
+                                      const void *weights, const void *scales,
+                                      const void *bias, void *output,
+                                      int64_t rows, int64_t n, int64_t k) {
+  if (!state || rows <= 0 || rows > 65535 || n <= 0 || n > INT32_MAX ||
+      k <= 0 || k > INT32_MAX || k % 32 != 0)
+    return -1;
+  return hip_matmul_nbits_bf16(hipdnn_ep_state_get_stream(state), a, weights,
+                             scales, bias, output, static_cast<int>(rows),
+                             static_cast<int>(n), static_cast<int>(k));
+}
+
 int wrap_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
                       const void *B, const void *scales,
                       const void *zero_points, const void *g_idx,

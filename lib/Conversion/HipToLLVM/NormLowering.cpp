@@ -87,11 +87,9 @@ struct RmsNormOpLowering : public ConvertOpToLLVMPattern<RmsNormOp> {
           getMemRefDimSize(inputType, static_cast<unsigned>(dimIdx),
                            adaptor.getInput(), rewriter, loc));
 
-    // Compute element_size_bytes based on element type
-    Type elementType = inputType.getElementType();
-    unsigned elementSizeBytes = getElementSizeBytes(elementType);
-    Value elementSizeBytesVal = LLVM::ConstantOp::create(
-        rewriter, loc, i64Type, rewriter.getI64IntegerAttr(elementSizeBytes));
+    Value dataTypeVal = LLVM::ConstantOp::create(
+      rewriter, loc, i64Type,
+      rewriter.getI64IntegerAttr(getHipdnnDataType(inputType.getElementType())));
 
     // Extract attributes
     Value axisVal = LLVM::ConstantOp::create(
@@ -106,7 +104,7 @@ struct RmsNormOpLowering : public ConvertOpToLLVMPattern<RmsNormOp> {
         ptrType,                   // state
         ptrType, ptrType, ptrType, // input, scale, output
         i64Type, i64Type,          // input_num_elements, scale_num_elements
-        i64Type, i64Type,          // norm_num_elements, element_size_bytes
+        i64Type, i64Type,          // norm_num_elements, data_type
         i64Type, f32Type, i64Type  // axis, epsilon, stash_type
     };
 
@@ -118,7 +116,7 @@ struct RmsNormOpLowering : public ConvertOpToLLVMPattern<RmsNormOp> {
     SmallVector<Value> args = {statePtr,         inputPtr,
                                scalePtr,         outputPtr,
                                inputNumElements, scaleNumElements,
-                               normNumElements,  elementSizeBytesVal,
+                               normNumElements,  dataTypeVal,
                                axisVal,          epsilonVal,
                                stashTypeVal};
 
@@ -247,6 +245,9 @@ struct SkipRmsNormOpLowering : public ConvertOpToLLVMPattern<SkipRmsNormOp> {
         rewriter, loc, i64Type,
         rewriter.getI64IntegerAttr(
             quantOutputs.empty() ? 0 : op.getQuantBlockSize()));
+    Value dataTypeVal = LLVM::ConstantOp::create(
+      rewriter, loc, i64Type,
+      rewriter.getI64IntegerAttr(getHipdnnDataType(inputType.getElementType())));
 
     // Runtime function signature (14 params)
     SmallVector<Type> paramTypes = {
@@ -259,7 +260,7 @@ struct SkipRmsNormOpLowering : public ConvertOpToLLVMPattern<SkipRmsNormOp> {
         ptrType, // input_skip_bias_sum (may be nullptr)
         i64Type, // input_num_elements
         i64Type, // gamma_num_elements
-        i64Type, // element_size_bytes
+        i64Type, // data_type
         f32Type, // epsilon
         ptrType, // a_quant (may be nullptr)
         ptrType, // a_scale (may be nullptr)
@@ -276,7 +277,7 @@ struct SkipRmsNormOpLowering : public ConvertOpToLLVMPattern<SkipRmsNormOp> {
                                skipPtr,          gammaPtr,
                                biasPtr,          outputPtr,
                                skipOutputPtr,    inputNumElements,
-                               gammaNumElements, elementSizeBytesVal,
+                               gammaNumElements, dataTypeVal,
                                epsilonVal,       aQuantPtr,
                                aScalePtr,        quantBlockSizeVal};
 

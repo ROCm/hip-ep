@@ -85,6 +85,21 @@ struct MatMulNBitsOpLowering : public ConvertOpToLLVMPattern<MatMulNBitsOp> {
 
     Value n = createI64Const(op.getN());
     Value k = createI64Const(op.getK());
+    if (AType.getElementType().isBF16()) {
+      SmallVector<Type> types = {ptrType, ptrType, ptrType, ptrType, ptrType,
+                                 ptrType, i64Type, i64Type, i64Type};
+      auto func = LLVM::lookupOrCreateFn(rewriter, module,
+                                         "wrap_matmul_nbits_bf16", types,
+                                         i32Type);
+      if (failed(func))
+        return failure();
+      Value rows = LLVM::MulOp::create(rewriter, loc, m, batch);
+      SmallVector<Value> args = {statePtr, APtr, BPtr, scalesPtr, biasPtr,
+                                 outputPtr, rows, n, k};
+      LLVM::CallOp::create(rewriter, loc, *func, args);
+      rewriter.eraseOp(op);
+      return success();
+    }
     Value bits = createI64Const(op.getBits());
     Value blockSize = createI64Const(op.getBlockSize());
     Value elemSizeVal = createI64Const(elemSize);

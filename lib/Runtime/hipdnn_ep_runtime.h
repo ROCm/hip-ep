@@ -908,7 +908,7 @@ int wrap_hipblasLtMatmul(
     int64_t N,              // Columns of B
     int64_t K,              // Columns of A / Rows of B
     int64_t batch_count,    // Number of batches
-    int64_t elem_size,      // Element size in bytes (2=f16, 4=f32)
+    int64_t data_type,      // HIPDNN EP tensor datatype
     int64_t b_batch_stride, // 0 = broadcast (any rank); K*N = per-batch
     int64_t transA,         // 1 = swap A's last two dims before multiply
     int64_t transB);        // 1 = swap B's last two dims before multiply
@@ -1772,7 +1772,7 @@ int wrap_mrotary_embedding(RuntimeState *state, void *input, void *position_ids,
 // scale_num_elements, which may cover several rows for a grouped norm.
 int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
                   int64_t input_num_elements, int64_t scale_num_elements,
-                  int64_t norm_num_elements, int64_t element_size_bytes,
+                  int64_t norm_num_elements, int64_t data_type,
                   int64_t axis, float epsilon, int64_t stash_type);
 
 // LayerNormalization operation wrapper (standard ONNX opset 17+)
@@ -1894,7 +1894,7 @@ int wrap_hyper_connection_post_mix_norm(
 int wrap_skip_simplified_layer_norm(
     RuntimeState *state, void *input, void *skip, void *gamma, void *bias,
     void *output, void *input_skip_bias_sum, int64_t input_num_elements,
-    int64_t gamma_num_elements, int64_t element_size_bytes, float epsilon,
+    int64_t gamma_num_elements, int64_t data_type, float epsilon,
     void *a_quant, void *a_scale, int64_t quant_block_size);
 
 // Same op with an element size per tensor (bias shares skip's); emitted only

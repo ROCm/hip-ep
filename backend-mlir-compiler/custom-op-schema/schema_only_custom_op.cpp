@@ -19,10 +19,11 @@
 
 namespace {
 
-// Copy input-0 type/shape to output-0. Uses the C API directly on
+// Copy the selected input type/shape to output-0. Uses the C API directly on
 // OrtShapeInferContext (do not construct Ort::ShapeInferContext here: its
 // ctor also calls GetInputTypeShape and double-fetching corrupts ORT state).
-OrtStatusPtr ORT_API_CALL PropagatePrimaryInputOutput(
+template <size_t InputIndex>
+OrtStatusPtr ORT_API_CALL PropagateInputOutput(
     const OrtCustomOp *, OrtShapeInferContext *ort_ctx) {
   const OrtApi &api = Ort::GetApi();
   size_t input_count = 0;
@@ -30,17 +31,16 @@ OrtStatusPtr ORT_API_CALL PropagatePrimaryInputOutput(
           api.ShapeInferContext_GetInputCount(ort_ctx, &input_count)) {
     return status;
   }
-  if (input_count == 0) {
+  if (input_count <= InputIndex) {
     return Ort::Status(
-               "schema-only custom op requires at least one input for output "
-               "type inference",
+               "schema-only custom op is missing its output-shape input",
                ORT_INVALID_ARGUMENT)
         .release();
   }
 
   OrtTensorTypeAndShapeInfo *input_info = nullptr;
   if (OrtStatus *status =
-          api.ShapeInferContext_GetInputTypeShape(ort_ctx, 0, &input_info)) {
+          api.ShapeInferContext_GetInputTypeShape(ort_ctx, InputIndex, &input_info)) {
     return status;
   }
 
@@ -69,7 +69,8 @@ struct SchemaOnlyOpSpec {
 constexpr SchemaOnlyOpSpec kSchemaOnlyOps[] = {
     // Each row owns a distinct SchemaOnlyCustomOp instance with its own
     // OrtCustomOp::InferOutputShapeFn; shape_infer_fn is per op, not global.
-    {"com.amd", "QMoE", PropagatePrimaryInputOutput},
+    {"com.amd", "QMoE", PropagateInputOutput<0>},
+    {"com.amd", "GatedDeltaNetStateReplay", PropagateInputOutput<2>},
     // {"domain", "OpName", MyShapeInferFn},
 };
 

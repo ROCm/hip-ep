@@ -3470,6 +3470,38 @@ HIP_KERNEL_API int hip_matmul_nbits_dp4a_group_rows_supported(
     int64_t M, int64_t K, int64_t block_size);
 
 /** out[i] = silu(gate[i]) * up[i], fp16, n elements. `out` may be `gate`. */
+HIP_KERNEL_API int hip_matmul_nbits_bf16(void *stream, const void *activations,
+                                       const void *weights, const void *scales,
+                                       const void *bias, void *output,
+                                       int rows, int n, int k);
+
+HIP_KERNEL_API int hip_gated_delta_net_state_replay(
+    void *stream, const float *source, const float *capsule,
+    const float *destination, float *output, const int64_t *metadata,
+    int64_t source_count, int64_t capsule_count, int64_t output_count,
+    void *error_flag);
+
+HIP_KERNEL_API int hip_varlen_causal_conv_updates(
+    void *stream, const void *input, const void *weight, const int32_t *cu,
+    const void *bias, const void *past, const int32_t *counts, void *output,
+    void *present, void *updates, int tokens, int batch, int channels,
+    int capacity, void *error);
+
+HIP_KERNEL_API int hip_varlen_gated_delta_net_updates(
+    void *stream, const void *qkv, const int32_t *cu, const float *decay,
+    const float *beta, const float *past, const float *a_log,
+    const float *dt_bias, const int32_t *counts, const int32_t *active,
+    void *output, float *present, float *updates, int tokens, int batch,
+    int key_heads, int value_heads, int capacity, float scale, void *error);
+
+HIP_KERNEL_API int hip_paged_attention_bf16_packed(
+    void *stream, const void *query, void *key_cache, void *value_cache,
+    const int32_t *cu, const int32_t *past, const int32_t *table,
+    const void *cos_cache, const void *sin_cache, const void *q_norm,
+    const void *k_norm, void *scratch, void *output, int tokens, int batch,
+    int columns, int blocks, int page_size, int heads, int kv_heads,
+    int rotary_length, int window, float scale, float epsilon, void *error);
+
 HIP_KERNEL_API int hip_matmul_nbits_silu_mul(void* stream, const void* gate,
                                              const void* up, void* out,
                                              int64_t n);

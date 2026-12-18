@@ -4396,6 +4396,43 @@ void GatedDeltaNetOp::getEffects(
   emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
 }
 
+MutableOperandRange GatedDeltaNetStateReplayOp::getDpsInitsMutable() {
+  return MutableOperandRange(*this, getOutputMutable().getOperandNumber(), 1);
+}
+
+MutableOperandRange VarlenCausalConvUpdatesOp::getDpsInitsMutable() {
+  return MutableOperandRange(*this, getOutputMutable().getOperandNumber(), 3);
+}
+
+MutableOperandRange PagedAttentionBf16Op::getDpsInitsMutable() {
+  return MutableOperandRange(*this, getOutputMutable().getOperandNumber(), 3);
+}
+
+void PagedAttentionBf16Op::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>> &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+void VarlenCausalConvUpdatesOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>> &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+MutableOperandRange VarlenGatedDeltaNetUpdatesOp::getDpsInitsMutable() {
+  return MutableOperandRange(*this, getOutputMutable().getOperandNumber(), 3);
+}
+
+void VarlenGatedDeltaNetUpdatesOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>> &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+void GatedDeltaNetStateReplayOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
 LogicalResult GatedDeltaNetOp::verify() {
   Value cu = getCumulativeSequenceLength();
   SmallVector<Value> data = {getQkv(), getDecay(), getBeta()};

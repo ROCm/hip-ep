@@ -73,6 +73,7 @@
 #include "autotune/matmul_nbits/matmul_nbits_autotune.h"
 
 #include <hip/hip_runtime.h>
+#include <hip/hip_bfloat16.h>
 #include <hip/hip_fp16.h>
 #include <algorithm>
 #include <array>
@@ -11375,4 +11376,61 @@ extern "C" int hip_matmul_nbits(
             hipGetErrorString(err));
   }
   return static_cast<int>(err);
+}
+
+namespace {
+
+__global__ void matmul_int4_bf16(const hip_bfloat16 *activations,
+                                                                const uint8_t *weights,
+                                                                const hip_bfloat16 *scales,
+                                                                const hip_bfloat16 *bias,
+                                                                hip_bfloat16 *output, int n, int k) {
+    constexpr int width = 32;
+    const int lane = threadIdx.x % width;
+    const int64_t channel =
+            static_cast<int64_t>(blockIdx.x) * 8 + threadIdx.x / width;
+    if (channel >= n)
+        return;
+    const int64_t row = blockIdx.y;
+    float sums[4] = {};
+    for (int64_t column = lane * 8; column < k; column += width * 8) {
+        const float scale =
+                static_cast<float>(scales[channel * (k / 32) + column / 32]);
+        uint32_t packed;
+        __builtin_memcpy(&packed, weights + channel * (k / 2) + column / 2,
+                                         sizeof(packed));
+#pragma unroll
+        for (int index = 0; index < 8; ++index) {
+            const int value = static_cast<int>((packed >> (index * 4)) & 15) - 8;
+            const float weight = static_cast<float>(hip_bfloat16(value * scale));
+            const float activation =
+                    static_cast<float>(activations[row * k + column + index]);
+            sums[index % 4] = fmaf(activation, weight, sums[index % 4]);
+        }
+    }
+    float sum = (sums[0] + sums[1]) + (sums[2] + sums[3]);
+    for (int offset = width / 2; offset > 0; offset /= 2)
+        sum += __shfl_down(sum, offset, width);
+    if (lane == 0)
+        output[row * n + channel] = hip_bfloat16(
+                sum + (bias ? static_cast<float>(bias[channel]) : 0.0f));
+}
+
+} // namespace
+
+extern "C" HIP_KERNEL_API int hip_matmul_nbits_bf16(
+        void *stream, const void *activations, const void *weights,
+        const void *scales, const void *bias, void *output, int rows, int n, int k) {
+    if (!stream || !activations || !weights || !scales || !output || rows <= 0 ||
+            n <= 0 || k <= 0 || k % 32 != 0)
+        return hipErrorInvalidValue;
+    const dim3 grid((static_cast<int64_t>(n) + 7) / 8, rows);
+    hipLaunchKernelGGL(matmul_int4_bf16, grid, dim3(256), 0,
+                                         static_cast<hipStream_t>(stream),
+                                         static_cast<const hip_bfloat16 *>(activations),
+                                         static_cast<const uint8_t *>(weights),
+                                         static_cast<const hip_bfloat16 *>(scales),
+                                         static_cast<const hip_bfloat16 *>(bias),
+                                         static_cast<hip_bfloat16 *>(output), n, k);
+    return hipGetLastError();
 }

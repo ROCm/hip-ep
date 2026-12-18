@@ -62,6 +62,58 @@ int resolve_cache_target(hipStream_t stream, void *cache, void *cache_out,
 
 } // namespace
 
+extern "C" int wrap_paged_attention_bf16(
+    RuntimeState *state, const void *query, void *key, void *value,
+    const int32_t *cu, const int32_t *past, const int32_t *table,
+    const void *cosCache, const void *sinCache, const void *qNorm,
+    const void *kNorm, void *output, void *presentKey, void *presentValue,
+    int64_t tokens, int64_t outputTokens, int64_t batch, int64_t cuCount,
+    int64_t tableRows, int64_t columns, int64_t blocks, int64_t pageSize,
+    int64_t valueBlocks, int64_t valuePage, int64_t presentKeyBlocks,
+    int64_t presentKeyPage, int64_t presentValueBlocks, int64_t presentValuePage,
+    int64_t rotaryLength, int64_t sinLength, int64_t heads, int64_t kvHeads,
+    int64_t window, float scale, float epsilon) {
+  auto stream = state ? hipdnn_ep_state_get_stream(state) : nullptr;
+  auto *error = state ? hipdnn_ep_state_get_error_flag_device_ptr(state) : nullptr;
+  if (!stream || !error)
+    return -1;
+  const auto fail = [&](int status) {
+    (void)hip_paged_attention_latch_status(stream, static_cast<int32_t *>(error), status);
+    return status;
+  };
+  if (!query || !key || !value || !cu || !past || !table || !cosCache ||
+      !sinCache || !qNorm || !kNorm || !output || key == value ||
+      key != presentKey || value != presentValue || tokens <= 0 ||
+      tokens > INT32_MAX || outputTokens != tokens || batch <= 0 ||
+      batch > tokens || batch > 65535 || cuCount != batch + 1 || tableRows != batch ||
+      columns <= 0 || columns > INT32_MAX || blocks <= 0 || blocks > INT32_MAX ||
+      pageSize < 16 || pageSize > 4096 || (pageSize & (pageSize - 1)) != 0 ||
+      valueBlocks != blocks || presentKeyBlocks != blocks || presentValueBlocks != blocks ||
+      valuePage != pageSize || presentKeyPage != pageSize || presentValuePage != pageSize ||
+      rotaryLength <= 0 || rotaryLength > INT32_MAX || sinLength != rotaryLength ||
+      heads <= 0 || heads > 65535 || kvHeads <= 0 || kvHeads > heads ||
+      heads + kvHeads > 65535 || heads % kvHeads != 0 || window <= 0 || window > 4096 ||
+      !std::isfinite(scale) || scale < 0 || !std::isfinite(epsilon) || epsilon <= 0)
+    return fail(HIP_PAGED_ATTENTION_INVALID_ARGUMENT);
+  const auto bytes = static_cast<uint64_t>(blocks) * pageSize * kvHeads * 256;
+  const auto keyStart = reinterpret_cast<uintptr_t>(key);
+  const auto valueStart = reinterpret_cast<uintptr_t>(value);
+  if (bytes > UINTPTR_MAX - keyStart || bytes > UINTPTR_MAX - valueStart ||
+      (keyStart < valueStart + bytes && valueStart < keyStart + bytes))
+    return fail(HIP_PAGED_ATTENTION_INVALID_ARGUMENT);
+  if (hipdnn_ep_state_ensure_paged_attention_scratch(
+          state, static_cast<size_t>(tokens) * heads * 256) != 0)
+    return fail(HIP_PAGED_ATTENTION_INVALID_ARGUMENT);
+  auto *scratch = hipdnn_ep_state_get_paged_attention_scratch(state);
+  const auto rc = hip_paged_attention_bf16_packed(
+      stream, query, key, value, cu, past, table, cosCache, sinCache, qNorm,
+      kNorm, scratch, output, static_cast<int>(tokens), static_cast<int>(batch),
+      static_cast<int>(columns), static_cast<int>(blocks), static_cast<int>(pageSize),
+      static_cast<int>(heads), static_cast<int>(kvHeads), static_cast<int>(rotaryLength),
+      static_cast<int>(window), scale, epsilon, error);
+  return rc == 0 ? 0 : fail(rc);
+}
+
 int wrap_paged_attention(RuntimeState *state, void *query, void *key,
                          void *value, void *key_cache, void *value_cache,
                          void *cumulative_sequence_length, void *past_seqlens,

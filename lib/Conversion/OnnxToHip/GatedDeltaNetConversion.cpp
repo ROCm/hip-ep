@@ -5,6 +5,8 @@
 
 #include "OnnxToHipUtils.h"
 
+#include <cmath>
+
 namespace mlir {
 namespace hip {
 namespace {
@@ -52,9 +54,9 @@ GatedDeltaNetToHip::matchAndRewrite(mlir::Operation *op,
   if (readInt("qk_l2_norm", 0) != 1) {
     return rewriter.notifyMatchFailure(op, "qk_l2_norm must be 1");
   }
-  if (readInt("state_update_capacity", 0) != 0) {
-    return rewriter.notifyMatchFailure(op, "state_update_capacity must be 0");
-  }
+  const auto capacity = readInt("state_update_capacity", 0);
+  if (capacity < 0 || capacity > 7)
+    return rewriter.notifyMatchFailure(op, "capture capacity must be in [0, 7]");
   float scale = 0.0f;
   if (auto attr = op->getAttrOfType<mlir::FloatAttr>("scale")) {
     scale = static_cast<float>(attr.getValueAsDouble());
@@ -81,7 +83,7 @@ GatedDeltaNetToHip::matchAndRewrite(mlir::Operation *op,
   }
   mlir::Value cuSeqlens = getOptionalOperand(3);
   const bool hasCuSeqlens = static_cast<bool>(cuSeqlens);
-  if (getOptionalOperand(9) || getOptionalOperand(10)) {
+  if (!capacity && (getOptionalOperand(9) || getOptionalOperand(10))) {
     return rewriter.notifyMatchFailure(
         op, "capture_count / state_update_active are not supported");
   }
@@ -95,8 +97,8 @@ GatedDeltaNetToHip::matchAndRewrite(mlir::Operation *op,
     return rewriter.notifyMatchFailure(
         op, "decay, beta, initial_state, a_log and dt_bias are required");
   }
-  if (op->getNumResults() != 2) {
-    return rewriter.notifyMatchFailure(op, "GatedDeltaNet expects 2 results");
+  if (op->getNumResults() != (capacity ? 3u : 2u)) {
+    return rewriter.notifyMatchFailure(op, "unexpected GatedDeltaNet results");
   }
 
   // Ragged packing carries the request boundaries in cu_seqlens and a single
@@ -239,6 +241,36 @@ GatedDeltaNetToHip::matchAndRewrite(mlir::Operation *op,
   mlir::Value finalInit =
       createEmptyTensor(rewriter, loc, finalType, initialState);
 
+  if (capacity) {
+    auto counts = getOptionalOperand(9);
+    auto activity = getOptionalOperand(10);
+    const auto keyHeads = qkWidth / (2 * headSizeQk);
+    auto updates = dyn_cast<RankedTensorType>(op->getResult(2).getType());
+    const auto width = capacity * (numHeadsV + keyHeads * 128 + numHeadsV * 128);
+    if (!hasCuSeqlens || !elem.isF16() || headSizeQk != 128 ||
+        headSizeV != 128 || numHeadsV <= 0 || numHeadsV > 65535 ||
+        decayType.getElementType() != f32 || !counts || !activity ||
+        !matches(counts, rewriter.getI32Type(), {batch}) ||
+        !matches(activity, rewriter.getI32Type(), {1}) || !updates ||
+        !matches(op->getResult(2), f32, {batch, width}) ||
+        updates.getDimSize(1) != width || !std::isfinite(scale) || scale < 0 ||
+        readInt("chunk_size", 64) != 64)
+      return op->emitError("unsupported packed gated-delta capture layout");
+    OperationState state(loc, "hip.varlen_gated_delta_net_updates");
+    state.addOperands({*ctxOrFailure, qkv, cuSeqlens, decay, beta,
+                       initialState, aLog, dtBias, counts, activity, outputInit,
+                       finalInit, createEmptyTensor(rewriter, loc, updates,
+                                                     initialState)});
+    state.addTypes({outputType, finalType, updates});
+    state.addAttribute("key_heads", rewriter.getI64IntegerAttr(keyHeads));
+    state.addAttribute("value_heads", rewriter.getI64IntegerAttr(numHeadsV));
+    state.addAttribute("state_update_capacity", rewriter.getI64IntegerAttr(capacity));
+    state.addAttribute("scale", rewriter.getF32FloatAttr(
+                                   scale == 0 ? 1.0 / std::sqrt(128.0) : scale));
+    rewriter.replaceOp(op, rewriter.create(state)->getResults());
+    return success();
+  }
+
   auto state = mlir::OperationState(loc, "hip.gated_delta_net");
   state.addOperands({*ctxOrFailure, qkv, decay, beta});
   if (hasCuSeqlens) {
@@ -252,11 +284,54 @@ GatedDeltaNetToHip::matchAndRewrite(mlir::Operation *op,
   return mlir::success();
 }
 
+struct GatedDeltaNetStateReplayToHip : RewritePattern {
+  explicit GatedDeltaNetStateReplayToHip(MLIRContext *ctx)
+      : RewritePattern("onnx.Custom", 1, ctx) {}
+
+  LogicalResult matchAndRewrite(Operation *op,
+                                PatternRewriter &rewriter) const override {
+    auto name = op->getAttrOfType<StringAttr>("function_name");
+    auto domain = op->getAttrOfType<StringAttr>("domain_name");
+    if (!name || name.getValue() != "GatedDeltaNetStateReplay" || !domain ||
+        domain.getValue() != "com.amd")
+      return failure();
+    if (op->getNumOperands() != 4 || op->getNumResults() != 1)
+      return op->emitError("state replay requires four inputs and one output");
+    for (Value value : op->getOperands().take_front(3)) {
+      auto type = dyn_cast<RankedTensorType>(value.getType());
+      if (!type || type.getRank() != 1 || !type.getElementType().isF32())
+        return op->emitError("state replay requires flat FP32 buffers");
+    }
+    auto metadata = dyn_cast<RankedTensorType>(op->getOperand(3).getType());
+    auto output = dyn_cast<RankedTensorType>(op->getResult(0).getType());
+    auto destination = cast<RankedTensorType>(op->getOperand(2).getType());
+    if (!metadata || metadata.getRank() != 1 ||
+        !metadata.getElementType().isInteger(64) ||
+        metadata.getDimSize(0) != 11 || !output || output.getRank() != 1 ||
+        !output.getElementType().isF32() ||
+        (!output.isDynamicDim(0) && !destination.isDynamicDim(0) &&
+         output.getDimSize(0) != destination.getDimSize(0)))
+      return op->emitError("state replay requires int64[11] metadata and a "
+                           "result matching the destination");
+    auto context = getContextArg(op, rewriter);
+    if (failed(context))
+      return failure();
+    OperationState state(op->getLoc(), "hip.gated_delta_net_state_replay");
+    state.addOperands(*context);
+    state.addOperands(op->getOperands());
+    state.addOperands(createEmptyTensor(rewriter, op->getLoc(), output,
+                                        op->getOperand(2)));
+    state.addTypes(output);
+    rewriter.replaceOp(op, rewriter.create(state)->getResults());
+    return success();
+  }
+};
+
 } // namespace
 
 void populateGatedDeltaNetConversionPatterns(RewritePatternSet &patterns,
                                              MLIRContext *ctx) {
-  patterns.add<GatedDeltaNetToHip>(ctx);
+  patterns.add<GatedDeltaNetToHip, GatedDeltaNetStateReplayToHip>(ctx);
 }
 
 } // namespace hip

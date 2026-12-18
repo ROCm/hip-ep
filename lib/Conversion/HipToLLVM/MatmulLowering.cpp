@@ -75,9 +75,8 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
       }
     }
 
-    // Compute element size in bytes
-    Value elemSize =
-        createI64Const(getElementSizeBytes(AType.getElementType()));
+    Value dataType =
+      createI64Const(getHipdnnDataType(AType.getElementType()));
 
     // b_batch_stride: the per-batch stride (in elements) for hipBLASLt's
     // STRIDED_BATCH_OFFSET on layA when batch_count > 1. Two distinct B
@@ -165,7 +164,7 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
     // int wrap_hipblasLtMatmul(RuntimeState* state,
     //                          const void* A, const void* B, void* output,
     //                          int64_t M, int64_t N, int64_t K,
-    //                          int64_t batch_count, int64_t elem_size,
+    //                          int64_t batch_count, int64_t data_type,
     //                          int64_t b_batch_stride, int64_t transA,
     //                          int64_t transB, int op_state_slot)
     SmallVector<Type, 13> paramTypes = {
@@ -178,7 +177,7 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
         i64Type, // N
         i64Type, // K
         i64Type, // batch_count
-        i64Type, // elem_size
+        i64Type, // data_type
         i64Type, // b_batch_stride
         i64Type, // transA
         i64Type  // transB
@@ -198,7 +197,7 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
                                    N,
                                    K,
                                    batchCount,
-                                   elemSize,
+                                   dataType,
                                    bBatchStride,
                                    createI64Const(transA),
                                    createI64Const(transB)};

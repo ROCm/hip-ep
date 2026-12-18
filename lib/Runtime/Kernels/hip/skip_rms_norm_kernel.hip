@@ -37,6 +37,7 @@
 #include "debug_log.h"
 
 #include <hip/hip_fp16.h>
+#include <hip/hip_bfloat16.h>
 #include <hip/hip_runtime.h>
 #include <cstdint>
 #include <cstdio>
@@ -59,9 +60,15 @@ inline int skip_block_size(int64_t norm_size) {
 
 __device__ inline float skip_load(const float *p) { return *p; }
 __device__ inline float skip_load(const __half *p) { return __half2float(*p); }
+__device__ inline float skip_load(const hip_bfloat16 *p) {
+  return static_cast<float>(*p);
+}
 
 __device__ inline void skip_store(float *p, float v) { *p = v; }
 __device__ inline void skip_store(__half *p, float v) { *p = __float2half(v); }
+__device__ inline void skip_store(hip_bfloat16 *p, float v) {
+  *p = hip_bfloat16(v);
+}
 
 __device__ inline float skip_block_sum(float partial, float *s_reduce) {
   s_reduce[threadIdx.x] = partial;
@@ -144,8 +151,10 @@ hip_skip_rms_norm_kernel(const TIn *__restrict__ input,
       if (bias)
         t += skip_load(bias + i);
       local_sumsq += t * t;
-      if (sum_row)
-        skip_store(sum_row + i, t);
+      if constexpr (!std::is_same_v<TSum, hip_bfloat16>) {
+        if (sum_row)
+          skip_store(sum_row + i, t);
+      }
     }
   }
 
@@ -208,12 +217,14 @@ hip_skip_rms_norm_kernel(const TIn *__restrict__ input,
   } else {
     for (int64_t i = threadIdx.x; i < norm_size; i += blockDim.x) {
       float t;
-      if (sum_row) {
+      if (sum_row && !std::is_same_v<TSum, hip_bfloat16>) {
         t = skip_load(sum_row + i);
       } else {
         t = skip_load(x_row + i) + skip_load(s_row + i);
         if (bias)
           t += skip_load(bias + i);
+        if (sum_row)
+          skip_store(sum_row + i, t);
       }
       skip_store(y_row + i, t * inv_rms * skip_load(gamma + i));
     }
@@ -266,6 +277,18 @@ __device__ inline void row_st4(__half *p, int64_t i, float4 v) {
   reinterpret_cast<uint2 *>(p)[i] = u;
 }
 __device__ inline float4 row_round(const float *, float4 v) { return v; }
+__device__ inline float4 row_ld4(const hip_bfloat16 *p, int64_t index) {
+  p += 4 * index;
+  return make_float4(skip_load(p), skip_load(p + 1), skip_load(p + 2),
+                     skip_load(p + 3));
+}
+__device__ inline void row_st4(hip_bfloat16 *p, int64_t index, float4 value) {
+  p += 4 * index;
+  skip_store(p, value.x);
+  skip_store(p + 1, value.y);
+  skip_store(p + 2, value.z);
+  skip_store(p + 3, value.w);
+}
 __device__ inline float4 row_round(const __half *, float4 v) {
   return make_float4(__half2float(__float2half(v.x)),
                      __half2float(__float2half(v.y)),
@@ -323,7 +346,8 @@ hip_skip_rms_norm_row_kernel(const TIn *__restrict__ input,
             t[v].w * t[v].w;
       if (sum_out) {
         row_st4(sum_out + base, i, t[v]);
-        t[v] = row_round(sum_out, t[v]);
+        if constexpr (!std::is_same_v<TSum, hip_bfloat16>)
+          t[v] = row_round(sum_out, t[v]);
       }
     }
   }
@@ -538,6 +562,11 @@ extern "C" int hip_skip_rms_norm(void *stream, const void *input,
   hipStream_t hip_stream = static_cast<hipStream_t>(stream);
   if (hip_dtype == HIP_DTYPE_FLOAT16)
     return launch_skip_rms_norm<__half, __half, __half, __half, __half>(
+        hip_stream, input, skip, gamma, bias, output, input_skip_bias_sum,
+        outer, norm_size, epsilon);
+  if (hip_dtype == HIP_DTYPE_BFLOAT16)
+    return launch_skip_rms_norm<hip_bfloat16, hip_bfloat16, hip_bfloat16,
+                                hip_bfloat16, hip_bfloat16>(
         hip_stream, input, skip, gamma, bias, output, input_skip_bias_sum,
         outer, norm_size, epsilon);
   if (hip_dtype == HIP_DTYPE_FLOAT32)
