@@ -44,7 +44,7 @@
 // CHECK: hip.where([[CTX]]) ins({{.*}}, {{.*}}, {{.*}} : tensor<5xi1>, tensor<5xf32>, tensor<5xf32>) outs({{.*}} : tensor<5xf32>) : tensor<5xf32>
 // CHECK: hip.equal([[CTX]]) ins({{.*}}, {{.*}} : tensor<f32>, tensor<f32>) outs({{.*}} : tensor<i1>) : tensor<i1>
 // CHECK: hip.where([[CTX]]) ins({{.*}}, {{.*}}, {{.*}} : tensor<i1>, tensor<5xf32>, tensor<5xf32>) outs({{.*}} : tensor<5xf32>) : tensor<5xf32>
-// CHECK: hip.constant {value = dense<2.99573231> : tensor<f32>} : tensor<f32>
+// CHECK: hip.constant {value = dense<0.693147182> : tensor<f32>} : tensor<f32>
 // CHECK: hip.mul([[CTX]]) ins({{.*}}, {{.*}} : tensor<5xf32>, tensor<f32>) outs({{.*}} : tensor<5xf32>) -> tensor<5xf32>
 // CHECK: hip.exp([[CTX]]) ins({{.*}} : tensor<5xf32>) outs({{.*}} : tensor<5xf32>) : tensor<5xf32>
 // CHECK: hip.where([[CTX]]) ins({{.*}}, {{.*}}, {{.*}} : tensor<1x5xi1>, tensor<5xf32>, tensor<5xf32>) outs({{.*}} : tensor<1x5xf32>) : tensor<1x5xf32>
@@ -66,7 +66,7 @@ module {
 
   func.func @position(%input: !torch.vtensor<[5],f32>, %divisor: !torch.vtensor<[],si64>, %mask: !torch.vtensor<[1,5],i1>) -> !torch.vtensor<[1,5],f32> {
     %floor = torch.constant.str "floor"
-    %base = torch.constant.int 20
+    %base = torch.constant.int 2
     %exponent = torch.aten.div.Tensor_mode %input, %divisor, %floor : !torch.vtensor<[5],f32>, !torch.vtensor<[],si64>, !torch.str -> !torch.vtensor<[5],f32>
     %pow = torch.aten.pow.Scalar %base, %exponent : !torch.int, !torch.vtensor<[5],f32> -> !torch.vtensor<[5],f32>
     %selected = torch.aten.where.self %mask, %pow, %input : !torch.vtensor<[1,5],i1>, !torch.vtensor<[5],f32>, !torch.vtensor<[5],f32> -> !torch.vtensor<[1,5],f32>
