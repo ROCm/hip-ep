@@ -197,6 +197,7 @@ int wrap_slice_typed(RuntimeState *state, void *data, void *starts, void *ends,
 
   auto copyIndices = [&](void *dst, const void *src, int64_t count,
                          const char *what) -> bool {
+    OP_PROFILE_CPU("slice_index_readback_submit", state);
     hipError_t copyErr =
         hipMemcpyAsync(dst, src, static_cast<size_t>(count) * indexBytes,
                        hipMemcpyDeviceToHost, hip_stream);
@@ -245,7 +246,11 @@ int wrap_slice_typed(RuntimeState *state, void *data, void *starts, void *ends,
       return -1;
   }
 
-  hipError_t err = hipStreamSynchronize(hip_stream);
+  hipError_t err;
+  {
+    OP_PROFILE_CPU("slice_index_stream_wait", state);
+    err = hipStreamSynchronize(hip_stream);
+  }
   if (err != hipSuccess) {
     fprintf(stderr,
             "error: [REAL] wrap_slice: stream sync after D2H failed: %s\n",

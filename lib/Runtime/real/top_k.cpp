@@ -222,13 +222,20 @@ int wrap_top_k(RuntimeState *state, void *x, void *k, void *values,
 
   int64_t k_val = 0;
   void *stream = hipdnn_ep_state_get_stream(state);
-  hipError_t err = hipMemcpy(&k_val, k, sizeof(int64_t), hipMemcpyDeviceToHost);
+  hipError_t err;
+  {
+    OP_PROFILE_CPU("top_k_scalar_readback", state);
+    err = hipMemcpy(&k_val, k, sizeof(int64_t), hipMemcpyDeviceToHost);
+  }
   if (err != hipSuccess) {
     fprintf(stderr, "[REAL] wrap_top_k: failed to read K: %s\n",
             hipGetErrorString(err));
     return finish(-1);
   }
-  err = hipStreamSynchronize(static_cast<hipStream_t>(stream));
+  {
+    OP_PROFILE_CPU("top_k_scalar_stream_wait", state);
+    err = hipStreamSynchronize(static_cast<hipStream_t>(stream));
+  }
   if (err != hipSuccess) {
     fprintf(stderr, "[REAL] wrap_top_k: stream sync failed: %s\n",
             hipGetErrorString(err));
@@ -236,6 +243,7 @@ int wrap_top_k(RuntimeState *state, void *x, void *k, void *values,
   }
 
   auto run_on_host = [&] {
+    OP_PROFILE_CPU("top_k_host_fallback", state);
     RUNTIME_DEBUG_LOG(
         "[REAL] wrap_top_k: axis=%lld, k=%lld, dtype=%s -> host\n",
         (long long)axis, (long long)k_val, hipdnn_ep_datatype_name(data_type));
