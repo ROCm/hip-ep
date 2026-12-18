@@ -1677,10 +1677,32 @@ float epsilonOf(mlir::Operation *op) {
 mlir::Value createGroupNorm(mlir::PatternRewriter &rewriter, mlir::Location loc,
                             mlir::Value context, const GroupNormParams &p,
                             mlir::RankedTensorType outputType) {
+  // gamma and beta must have X's element type (matchMsGroupNorm checked that
+  // they are floating point and convertible): narrow or widen them with a cast.
+  mlir::Type xElem =
+      mlir::cast<mlir::RankedTensorType>(p.input.getType()).getElementType();
+  auto castParam = [&](mlir::Value param) -> mlir::Value {
+    auto type = mlir::cast<mlir::RankedTensorType>(param.getType());
+    if (type.getElementType() == xElem)
+      return param;
+    int64_t dataType = xElem.isF32()    ? /*FLOAT=*/1
+                       : xElem.isF16()  ? /*FLOAT16=*/10
+                       : xElem.isBF16() ? /*BFLOAT16=*/16
+                                        : -1;
+    auto castType =
+        mlir::RankedTensorType::get(type.getShape(), xElem, type.getEncoding());
+    return mlir::hip::CastOp::create(
+               rewriter, loc, context, param,
+               createEmptyTensor(rewriter, loc, castType, param),
+               rewriter.getI64IntegerAttr(dataType))
+        ->getResult(0);
+  };
+  mlir::Value scale = castParam(p.scale);
+  mlir::Value bias = castParam(p.bias);
   mlir::Value outputInit =
       createEmptyTensor(rewriter, loc, outputType, p.input);
   auto hipOp = mlir::hip::GroupNormOp::create(
-      rewriter, loc, context, p.input, p.scale, p.bias, p.residual, outputInit,
+      rewriter, loc, context, p.input, scale, bias, p.residual, outputInit,
       rewriter.getI64IntegerAttr(p.groups),
       rewriter.getI64IntegerAttr(p.activation),
       rewriter.getI64IntegerAttr(p.channelsLast),
@@ -1753,6 +1775,24 @@ mlir::LogicalResult matchMsGroupNorm(mlir::Operation *op, GroupNormParams &p,
   if (!scaleType || scaleType.getRank() != 1 || !biasType ||
       biasType.getRank() != 1)
     return why = "GroupNorm gamma and beta must be 1-D of length C",
+           mlir::failure();
+
+  // The com.microsoft schema keeps gamma and beta in f32 for an f16/bf16 X, but
+  // wrap_group_norm reads X, gamma and beta as one data type: unconverted, the
+  // kernel would reinterpret the f32 bytes as f16. createGroupNorm narrows them
+  // to X's type; here only the element types that can be narrowed are accepted.
+  mlir::Type xElem = inputType.getElementType();
+  auto isFloat = [](mlir::Type t) {
+    return t.isF16() || t.isBF16() || t.isF32() || t.isF64();
+  };
+  if ((scaleType.getElementType() != xElem ||
+       biasType.getElementType() != xElem) &&
+      !((xElem.isF32() || xElem.isF16() || xElem.isBF16()) &&
+        isFloat(scaleType.getElementType()) &&
+        isFloat(biasType.getElementType())))
+    return why = "GroupNorm gamma and beta must be floating point and "
+                 "convertible "
+                 "to X's element type (f32, f16 or bf16)",
            mlir::failure();
 
   int64_t channelAxis = p.channelsLast ? inputType.getRank() - 1 : 1;
