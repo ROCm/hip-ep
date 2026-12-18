@@ -1,0 +1,18 @@
+{
+  "_comment": "Schema example, ignored by score.py because it has no 'pr' key. Copy to <pr-number>.json and fill in from a human review that was verified against the code.",
+  "pr_example": 0,
+  "expect_clean": false,
+  "expected": [
+    {
+      "id": "short-stable-name",
+      "file": "path/in/the/diff.cpp",
+      "line_start": 1,
+      "line_end": 10,
+      "min_severity": "warning",
+      "section": "functional_risk"
+    }
+  ],
+  "acceptable": [
+    {"file": "path/in/the/diff.cpp", "line_start": 20, "line_end": 25}
+  ]
+}

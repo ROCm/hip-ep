@@ -75,6 +75,20 @@ module {
   // CHECK: return %[[A]] : tensor<4xf32>
 
   // -------------------------------------------------------------------------
+  // Case 5: a BOOL donor (`to = i1`, result stored as ui8) is not an identity
+  // on a ui8 input: it keeps the marker so the cast computes `x != 0`.
+  // -------------------------------------------------------------------------
+  func.func @castlike_bool_donor(%input: tensor<4xui8>, %target: tensor<0xui8>) -> tensor<4xui8> {
+    %result = "onnx.CastLike"(%input, %target) {to = i1} : (tensor<4xui8>, tensor<0xui8>) -> tensor<4xui8>
+    return %result : tensor<4xui8>
+  }
+
+  // CHECK-LABEL: func.func @castlike_bool_donor
+  // CHECK-SAME: (%[[IN:.*]]: tensor<4xui8>) -> tensor<4xui8>
+  // CHECK-NOT: onnx.CastLike
+  // CHECK: "onnx.Cast"(%[[IN]]) {to = i1}
+
+  // -------------------------------------------------------------------------
   // Case 4: no CastLike in the body. The pass must be a complete no-op on the
   // function.
   // -------------------------------------------------------------------------

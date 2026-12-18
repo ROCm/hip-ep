@@ -29,6 +29,8 @@ hip-rocmlir-fusion-report        (only with a report file)
 
 The passes change only `main_graph`. `hip-decompose-conv-transpose` runs
 before the fusion, because rocMLIR has no transposed-convolution anchor.
+Cast-to-bool (`to = 9`) is not fusable: the TOSA cast converts by value rather
+than computing `x != 0`, so the runtime cast kernel lowers it.
 
 ## hip-merge-sibling-matmuls
 
@@ -72,6 +74,20 @@ leading ops it keeps under split-K move.
 The pass runs first so that `hip-rocmlir-prepare-quant` splits a merged
 matmul_nbits like any other.
 
+A `hip.max` inside a kernel lowers to a maximum that returns a NaN operand,
+where the HIP elementwise kernel of `hip.max(x, +0)` gives +0 for a NaN `x`.
+A rewrite that stands for the HIP kernel's result must therefore run after
+the fusion, on the ops that are still HIP ops. `hip-fold-norm-epilogue` folds
+a Relu into `hip.group_norm` that way: it runs with `relu=false` before the
+fusion and with `relu` first in the tail.
+
+A `hip.leaky_relu` inside a kernel multiplies by the slope rounded to the
+element type, where its HIP kernel multiplies by the f32 slope and rounds the
+product once. In fp16 and bf16 the two can differ in the last place, and a
+slope below the type's range is 0 inside a kernel. `hip-fold-norm-epilogue`
+folds a LeakyRelu over a norm before the fusion, so that LeakyRelu has the
+HIP kernel's result on both paths.
+
 The fusion has two steps. The first step groups the pointwise ops into
 `hip.rocmlir_elementwise` modules without any anchor. The second step plans
 the kernel of every anchor on these modules, and then outlines the kernels.
@@ -80,7 +96,7 @@ A module is one unit: an anchor takes a whole module or none of it.
 ## hip-rocmlir-prepare-quant
 
 The pass first splits each static 4-bit `hip.matmul_nbits` (f16 or f32, no
-`g_idx`, no packed zero points) into `hip.unpack_int4`, a blocked
+`g_idx`, no packed zero points, `row_offset = 0`) into `hip.unpack_int4`, a blocked
 `hip.dequantize_linear` and `hip.matmul {transB = 1}`, plus a `hip.add` for
 the bias. The grouping then puts the bias add and the ops after it in a
 module, and the matmul becomes an anchor that can take that module as its
@@ -391,7 +407,7 @@ reshapes in `main_graph` share one shape constant.
 ### Elementwise kernels
 
 After the plans outline, each module that is still in `main_graph` becomes a
-`rock.kernel` function with the `rock.elementwise` attribute, behind
+`rock.kernel` function with the `rock.nongemm` attribute, behind
 `hip.rocmlir`, when `standalone-elementwise` is on and these conditions are
 true:
 
@@ -494,7 +510,13 @@ types, and its `unsigned_cast` custom op keeps the unsigned meaning.
 That relabel is valid only when each op of the kernel keeps an unsigned
 value's meaning (`isSignlessSafeUnderUnsigned`): views, casts, quantizes,
 dequantizes, the quantized anchors, a ui8 Where condition, and a u8 or u16
-Max, Min, Equal or Less, which `convert-hip-to-tosa` computes in i32. A conv or gemm
+Max, Min, Equal or Less, which `convert-hip-to-tosa` computes in i32. The
+relabel itself treats a `tosa.equal` of two values of the same element type as
+signedness-neutral, because equal bit patterns are equal either way. That is
+the zero compare the Where converter emits for a ui8 condition, so a condition
+computed inside the kernel (for example a float mask cast to BOOL) is relabeled
+too instead of reaching rocMLIR as a ui8 `unsigned_cast` result, which
+`arith.fptoui` rejects. A conv or gemm
 kernel that rocMLIR rejects fails the compile, so the anchor fusion takes no
 other op that reads or writes an unsigned value; such an op stays a HIP op
 after the kernel.

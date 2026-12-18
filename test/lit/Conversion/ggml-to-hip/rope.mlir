@@ -4,6 +4,7 @@
 // RUN: split-file %s %t
 // RUN: hip-mlir-opt %t/single.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=LOWERED
 // RUN: hip-mlir-opt %t/shared.mlir --hip-add-context-arg --convert-ggml-to-hip --cse | FileCheck %s --check-prefix=SHARED
+// RUN: hip-mlir-opt %t/yarn.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=YARN
 
 // A rotation's angles are computed in the step from its positions, as
 // llama.cpp's GPU RoPE computes them: the position times powf(theta_scale,
@@ -68,5 +69,34 @@ module {
     }> : (tensor<1x2x1x4xf32>, tensor<1x1x1x2xi32>)
       -> tensor<1x2x1x4xf32>
     return %q, %k : tensor<1x2x2x4xf32>, tensor<1x2x1x4xf32>
+  }
+}
+
+// YaRN (gpt-oss's): pair i turns by its interpolated angle (the frequency
+// scale's) times 1 - mix_i plus its extrapolated angle times mix_i, mix_i the
+// ramp between the truncated correction dimensions (here 0 and 1) times the
+// extension factor; the amplitude grows by 0.1 * ln(1 / frequency scale).
+// YARN-LABEL: func.func @yarn
+// YARN-DAG: hip.constant {source_name = "ggml.rope.yarn_interpolation", value = dense<{{\[\[\[}}0.000000e+00, 1.000000e+00, 1.000000e+00, 1.000000e+00]]]>
+// YARN-DAG: hip.constant {source_name = "ggml.rope.yarn_extrapolation", value = dense<{{\[\[\[}}1.000000e+00, 0.000000e+00, 0.000000e+00, 0.000000e+00]]]>
+// YARN-DAG: hip.constant {source_name = "ggml.rope.amplitude", value = dense<1.13862944> : tensor<1x1x1xf32>}
+// YARN: hip.add
+// YARN: hip.cos
+// YARN: hip.rope
+// YARN-NOT: ggml.rope
+
+//--- yarn.mlir
+module {
+  func.func @yarn(%input: tensor<1x2x1x8xf32>,
+                  %positions: tensor<1x1x1x2xi32>) -> tensor<1x2x1x8xf32> {
+    %result = "ggml.rope"(%input, %positions) <{
+      attention_factor = 1.0 : f32, beta_fast = 32.0 : f32,
+      beta_slow = 1.0 : f32, dimensions = 8 : i64,
+      extension_factor = 1.0 : f32, frequency_base = 10000.0 : f32,
+      frequency_scale = 0.25 : f32, mode = #ggml.rope_mode<neox>,
+      original_context = 8 : i64
+    }> : (tensor<1x2x1x8xf32>, tensor<1x1x1x2xi32>)
+      -> tensor<1x2x1x8xf32>
+    return %result : tensor<1x2x1x8xf32>
   }
 }
