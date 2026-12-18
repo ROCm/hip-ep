@@ -77,8 +77,11 @@ public:
     Value finite =
         mask<hip::LessOp>(u, scalar(std::numeric_limits<float>::infinity()));
     Value regular = mask<hip::AndOp>(positive, finite);
-    return select(mask<hip::EqualOp>(u, one), x,
-                  select(regular, corrected, log));
+    // Named locals fix the emission order; nested builder calls would leave it
+    // to the compiler's argument evaluation order.
+    Value fallback = select(regular, corrected, log);
+    Value unchanged = mask<hip::EqualOp>(u, one);
+    return select(unchanged, x, fallback);
   }
 
 private:
@@ -168,18 +171,20 @@ class StableMathLowering : public OpConversionPattern<TorchOp> {
               op, "requires nonnegative constant tolerances and constant "
                   "equal_nan");
         Value equal = math.mask<hip::EqualOp>(input, other);
-        if (equalNaN)
+        if (equalNaN) {
+          Value inputNaN = math.isNaN(input);
+          Value otherNaN = math.isNaN(other);
           equal = math.mask<hip::OrOp>(
-              equal,
-              math.mask<hip::AndOp>(math.isNaN(input), math.isNaN(other)));
+              equal, math.mask<hip::AndOp>(inputNaN, otherNaN));
+        }
         Value delta =
             math.unary<hip::AbsOp>(math.binary<hip::SubOp>(input, other));
-        Value tolerance = math.binary<hip::AddOp>(
-            math.scalar(atol), math.unary<hip::AbsOp>(math.binary<hip::MulOp>(
-                                   math.scalar(rtol), other)));
-        Value within =
-            math.mask<hip::OrOp>(math.mask<hip::LessOp>(delta, tolerance),
-                                 math.mask<hip::EqualOp>(delta, tolerance));
+        Value relative = math.unary<hip::AbsOp>(
+            math.binary<hip::MulOp>(math.scalar(rtol), other));
+        Value tolerance = math.binary<hip::AddOp>(math.scalar(atol), relative);
+        Value atTolerance = math.mask<hip::EqualOp>(delta, tolerance);
+        Value belowTolerance = math.mask<hip::LessOp>(delta, tolerance);
+        Value within = math.mask<hip::OrOp>(belowTolerance, atTolerance);
         Value finite = math.mask<hip::LessOp>(
             delta, math.scalar(std::numeric_limits<float>::infinity()));
         rewriter.replaceOp(
