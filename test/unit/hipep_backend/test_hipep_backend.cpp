@@ -16,10 +16,14 @@
 #include "Graph.h"
 #include "Ops.h"
 
+#include "hip/Conversion/GgmlToHip/PackedMatmulAdmission.h"
+#include "hip/Dialect/Hip/IR/HipKQuant.h"
+#include "hip/Dialect/Hip/Transforms/Pipelines.h"
 #include "hip/Frontend/Ggml/GgmlEmitter.h"
 #include "hip/Frontend/Ggml/GgmlTensor.h"
 #include "hip/Frontend/Ggml/SplitCompiler.h"
 #include "hip/kquant_abi.h"
+#include "llvm/ADT/STLExtras.h"
 
 #include "llvm/ADT/StringRef.h"
 
@@ -28,6 +32,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <iterator>
 #include <memory>
@@ -55,8 +60,8 @@ void check(bool passed, const std::string &what) {
 //===----------------------------------------------------------------------===//
 
 /// ggml's type numbers the tests use.
-constexpr int32_t kF32 = 0, kF16 = 1, kQ4K = 12, kI32 = 26, kI64 = 27,
-                  kBF16 = 30;
+constexpr int32_t kF32 = 0, kF16 = 1, kQ40 = 2, kQ4K = 12, kI32 = 26, kI64 = 27,
+                  kBF16 = 30, kTQ20 = 35;
 
 size_t typeSize(int32_t type) {
   return static_cast<size_t>(hip::ggml::typeLayout(type)->typeSize);
@@ -872,7 +877,104 @@ void testSupportedOps() {
     return hipep_backend::supports(d.desc());
   };
   check(supported(c.mulMat(a, b)), "a product by a packed weight");
+  const auto supportedWith = [](const Tensor *op, const Tensor *weight) {
+    SplitDescBuilder d({}, {weight->name});
+    d.addTensor(op, {op}, true);
+    return hipep_backend::supports(d.desc());
+  };
+  // A block format the native kernels read is admitted whether or not a
+  // compiler backend also lowers it.
+  Tensor *q40 = Context::named(c.tensor(kQ40, {256, 8}), "blk.0.q40.weight");
+  check(supported(c.mulMat(q40, b)), "a q4_0 product by the native kernels");
+  // A block encoding only a compiler backend reads (tq2_0) exactly when the
+  // compiler lowers it here, and only where the lowering takes it
+  // (PackedMatmulAdmission.h), so an admitted node never fails its split.
+  Tensor *tq20 = Context::named(c.tensor(kTQ20, {256, 8}), "blk.0.tq20.weight");
+  const bool lowered =
+      llvm::is_contained(mlir::hip::getPackedMatmulEncodings(), "tq2_0");
+  std::printf("  the compiler %s tq2_0 on this device\n",
+              lowered ? "lowers" : "does not lower");
+  check(supportedWith(c.mulMat(tq20, b), tq20) == lowered,
+        "a product by a tq2_0 weight when the compiler lowers tq2_0");
+  check(!supported(c.mulMat(tq20, b)),
+        "no tq2_0 product by a tensor that is not a model weight");
+  Tensor *batched =
+      Context::named(c.tensor(kTQ20, {256, 8, 2}), "blk.0.batched.weight");
+  check(!supportedWith(c.mulMat(batched, c.tensor(kF32, {256, 4, 2})), batched),
+        "no tq2_0 product by a batched weight");
   check(!supported(c.mulMat(b, a)), "no product of a packed activation");
+  // A product in a native format the compiler also lowers is bounded like
+  // the others: its dynamic code would serve any later graph the backend
+  // admits.
+  const bool q4kLowered =
+      llvm::is_contained(mlir::hip::getPackedMatmulEncodings(), "q4_K");
+  Tensor *many = c.tensor(kF32, {256, mlir::hip::kMaxPackedMatmulRows + 1});
+  check(supported(c.mulMat(a, many)) == !q4kLowered,
+        "a q4_K product of more than 2^20 rows only without a backend for it");
+  Tensor *bound = c.tensor(kF32, {256, mlir::hip::kMaxPackedMatmulRows});
+  check(supported(c.mulMat(a, bound)), "a q4_K product of 2^20 rows");
+  // MulMatToHip refuses another precision or a hint whatever the weight, so
+  // the backend never admits them (GLM4 and JAIS2 ask for F32 precision).
+  Tensor *precise = c.mulMat(a, b);
+  precise->opParams[0] = 10; // GGML_PREC_F32
+  check(!supported(precise), "no product with F32 precision");
+  Tensor *preciseQ40 = c.mulMat(q40, b);
+  preciseQ40->opParams[0] = 10;
+  check(!supportedWith(preciseQ40, q40), "no q4_0 product with F32 precision");
+  Tensor *hinted = c.mulMat(q40, b);
+  hinted->opParams[1] = 1;
+  check(!supportedWith(hinted, q40), "no q4_0 product with a hint");
+  {
+    mlir::hip::PackedMatmulOperands operands;
+    operands.encoding = "q4_0";
+    operands.weight = {256, 8, 1, 1};
+    operands.activations = {256, 4, 1, 1};
+    operands.weightIsModelConstant = true;
+    operands.weightRowsDense = true;
+    operands.activationsDenseF32 = true;
+    const auto accepts = [](llvm::StringRef) { return true; };
+    check(!mlir::hip::packedMatmulRefusal(operands, accepts),
+          "the shared admission takes a default q4_0 product");
+    operands.defaultPrecision = false;
+    check(mlir::hip::packedMatmulRefusal(operands, accepts) ==
+              llvm::StringRef("a precision other than the default"),
+          "the shared admission refuses another precision");
+    operands.defaultPrecision = true;
+    operands.hint = 1;
+    check(mlir::hip::packedMatmulRefusal(operands, accepts) ==
+              llvm::StringRef("a nonzero hint"),
+          "the shared admission refuses a hint");
+    operands.hint = 0;
+    operands.activations[1] = mlir::hip::kMaxPackedMatmulRows;
+    check(!mlir::hip::packedMatmulRefusal(operands, accepts),
+          "the shared admission takes 2^20 rows");
+    operands.activations[1] = mlir::hip::kMaxPackedMatmulRows + 1;
+    check(mlir::hip::packedMatmulRefusal(operands, accepts).has_value(),
+          "the shared admission refuses more rows than launches fit");
+    operands.activations[1] = 4;
+    // q4_0: 2^20 rows of 64 blocks of 18 bytes is 1.2 GB; of 128, 2.4 GB.
+    operands.weight = {2048, 1 << 20, 1, 1};
+    operands.activations[0] = 2048;
+    check(!mlir::hip::packedMatmulRefusal(operands, accepts),
+          "the shared admission takes a 1.2 GB weight");
+    operands.weight[0] = operands.activations[0] = 4096;
+    check(mlir::hip::packedMatmulRefusal(operands, accepts) ==
+              llvm::StringRef("weight larger than 2^31-1 bytes"),
+          "the shared admission refuses a weight over 2^31-1 bytes");
+    operands.weight = {32, mlir::hip::kMaxPackedMatmulColumns + 1, 1, 1};
+    operands.activations[0] = 32;
+    check(mlir::hip::packedMatmulRefusal(operands, accepts) ==
+              llvm::StringRef("output columns outside 1..2^22"),
+          "the shared admission refuses more columns than launches fit");
+    operands.weight = {32, 1 << 18, 1, 1};
+    operands.activations = {32, int64_t{1} << 17, 1, 1};
+    check(!mlir::hip::packedMatmulRefusal(operands, accepts),
+          "the shared admission takes 2^35 outputs");
+    operands.activations[1] += 1;
+    check(mlir::hip::packedMatmulRefusal(operands, accepts) ==
+              llvm::StringRef("rows times columns above 2^35"),
+          "the shared admission refuses more outputs than launches fit");
+  }
   Tensor *experts = c.tensor(kQ4K, {256, 8, 4});
   Tensor *routed = c.tensor(kF32, {256, 1, 3});
   Tensor *ids = c.tensor(kI32, {2, 3});
@@ -945,9 +1047,53 @@ void testTypeTable() {
         "Q8_1's blocks are the kernels'");
 }
 
+/// Compiles one packed projection per GGML block encoding, at M = 1 and
+/// 128, through the split capture and compiler the backend uses, into
+/// <root>/<encoding>/<m>/ for every encoding supports() admits; prints the
+/// encodings the compiler lowers through hip.matmul_packed on this device
+/// ("lowered") and the formats the native kernels read ("native", the
+/// predicate supports() uses). packed_routing.py checks which runtime
+/// wrapper each compiled model calls.
+void compilePackedRouting(const std::filesystem::path &root) {
+  for (const std::string &encoding : mlir::hip::getPackedMatmulEncodings())
+    std::printf("lowered %s\n", encoding.c_str());
+  for (int32_t format = 0; format < 64; ++format) {
+    const std::optional<std::string> name = hip::ggml::typeName(format);
+    if (name && mlir::hip::kquant::parseGgmlTypeName(*name))
+      std::printf("native %s\n", name->c_str());
+  }
+  for (int32_t format = 0; format < 64; ++format) {
+    const std::optional<std::string> name = hip::ggml::typeName(format);
+    const auto layout = hip::ggml::typeLayout(format);
+    if (!name || !layout || layout->blockElements == 1)
+      continue;
+    for (int m : {1, 128}) {
+      Context c;
+      Tensor *w =
+          Context::named(c.tensor(format, {layout->blockElements * 8, 65}),
+                         "projection.weight");
+      Tensor *a = c.tensor(kF32, {layout->blockElements * 8, m});
+      SplitDescBuilder desc({c.mulMat(w, a)}, {w->name});
+      if (!hipep_backend::supports(desc.desc()))
+        continue;
+      hipep_backend::Graph graph(desc.desc());
+      auto captured =
+          capture::captureSplit(graph.split, graph.tensors, nullptr);
+      const std::filesystem::path directory = root / *name / std::to_string(m);
+      std::filesystem::create_directories(directory);
+      capture::compileSplit(*captured, directory.string());
+      std::printf("compiled %s %d\n", name->c_str(), m);
+    }
+  }
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
+  if (argc == 3 && std::string(argv[1]) == "--compile-packed-routing") {
+    compilePackedRouting(argv[2]);
+    return failures == 0 ? 0 : 1;
+  }
   std::printf("hipep_backend:\n");
   testAttentionLayerSymbols();
   testEqualExtentsAreSeparateSymbols();
