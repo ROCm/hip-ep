@@ -36,11 +36,20 @@ FailureOr<SmallVector<int64_t>> readWindow(Value value, int64_t minimum) {
   return result;
 }
 
-bool isStaticNchw(RankedTensorType type) {
-  return type && type.getRank() == 4 && type.hasStaticShape() &&
-         llvm::all_of(type.getShape(), [](int64_t dim) {
-           return dim > 0 && dim <= std::numeric_limits<int32_t>::max();
-         });
+/// A rank-4 tensor with positive int32 extents. Only the batch dim may be
+/// dynamic, and only when `allowDynamicBatch`: every other extent feeds
+/// compile-time kernel selection.
+bool isNchw(RankedTensorType type, bool allowDynamicBatch) {
+  if (!type || type.getRank() != 4)
+    return false;
+  if (!allowDynamicBatch && !type.hasStaticShape())
+    return false;
+  return llvm::all_of(llvm::enumerate(type.getShape()), [&](auto entry) {
+    if (entry.index() == 0 && ShapedType::isDynamic(entry.value()))
+      return true;
+    return entry.value() > 0 &&
+           entry.value() <= std::numeric_limits<int32_t>::max();
+  });
 }
 
 class ConvolutionLowering
@@ -60,10 +69,11 @@ class ConvolutionLowering
     auto weightType = dyn_cast<RankedTensorType>(weight.getType());
     auto resultType =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
-    if (!isStaticNchw(inputType) || !isStaticNchw(weightType) ||
-        !isStaticNchw(resultType))
+    if (!isNchw(inputType, true) || !isNchw(weightType, false) ||
+        !isNchw(resultType, true) ||
+        inputType.isDynamicDim(0) != resultType.isDynamicDim(0))
       return rewriter.notifyMatchFailure(
-          op, "requires static, positive NCHW tensors");
+          op, "requires positive NCHW tensors with at most a dynamic batch");
 
     Type element = inputType.getElementType();
     auto transposed = op.getTransposed().getDefiningOp<Torch::ConstantBoolOp>();
@@ -122,6 +132,7 @@ class ConvolutionLowering
           "transposed convolution dimensions exceed safe bounds");
     int64_t outputChannels = isTransposed ? weightType.getDimSize(1) * group
                                           : weightType.getDimSize(0);
+    // A dynamic batch is the input's own, so the two agree by construction.
     if (resultType.getDimSize(0) != inputType.getDimSize(0) ||
         resultType.getDimSize(1) != outputChannels)
       return op.emitOpError("has an inconsistent convolution result shape");
@@ -153,8 +164,15 @@ class ConvolutionLowering
       operands.push_back(bias);
     }
 
-    Value init = tensor::EmptyOp::create(rewriter, op.getLoc(),
-                                         resultType.getShape(), element);
+    // The batch is the only dim that can be dynamic; it is the input's.
+    SmallVector<OpFoldResult> sizes;
+    for (int64_t dim : llvm::seq<int64_t>(0, 4))
+      sizes.push_back(
+          resultType.isDynamicDim(dim)
+              ? tensor::getMixedSize(rewriter, op.getLoc(), input, dim)
+              : OpFoldResult(
+                    rewriter.getIndexAttr(resultType.getDimSize(dim))));
+    Value init = tensor::EmptyOp::create(rewriter, op.getLoc(), sizes, element);
     operands.push_back(init);
     SmallVector<int64_t> pads{(*padding)[0], (*padding)[1], (*padding)[0],
                               (*padding)[1]};

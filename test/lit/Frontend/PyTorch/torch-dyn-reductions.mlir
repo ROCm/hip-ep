@@ -63,3 +63,46 @@ module {
     return %0 : !torch.vtensor<[],f32>
   }
 }
+
+// -----
+
+// Convolution and pooling keep a dynamic batch; the window geometry and the
+// channel/spatial extents stay static.
+
+// CHECK-LABEL: func.func @conv(
+// CHECK: tensor.dim
+// CHECK: hip.conv
+// CHECK-SAME: tensor<?x4x8x8xf32>
+// CHECK-NOT: torch.
+module {
+  func.func @conv(%arg0: !torch.vtensor<[?,4,8,8],f32>, %arg1: !torch.vtensor<[6,4,3,3],f32>) -> !torch.vtensor<[?,6,8,8],f32> {
+    %int1 = torch.constant.int 1
+    %int0 = torch.constant.int 0
+    %false = torch.constant.bool false
+    %none = torch.constant.none
+    %l1 = torch.prim.ListConstruct %int1, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
+    %l0 = torch.prim.ListConstruct %int0, %int0 : (!torch.int, !torch.int) -> !torch.list<int>
+    %0 = torch.aten.convolution %arg0, %arg1, %none, %l1, %l1, %l1, %false, %l0, %int1 : !torch.vtensor<[?,4,8,8],f32>, !torch.vtensor<[6,4,3,3],f32>, !torch.none, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.list<int>, !torch.int -> !torch.vtensor<[?,6,8,8],f32>
+    return %0 : !torch.vtensor<[?,6,8,8],f32>
+  }
+}
+
+// -----
+
+// CHECK-LABEL: func.func @avg_pool(
+// CHECK: tensor.dim
+// CHECK: hip.pool
+// CHECK-NOT: torch.
+module {
+  func.func @avg_pool(%arg0: !torch.vtensor<[?,4,8,8],f32>) -> !torch.vtensor<[?,4,4,4],f32> {
+    %int2 = torch.constant.int 2
+    %int0 = torch.constant.int 0
+    %false = torch.constant.bool false
+    %true = torch.constant.bool true
+    %none = torch.constant.none
+    %l2 = torch.prim.ListConstruct %int2, %int2 : (!torch.int, !torch.int) -> !torch.list<int>
+    %l0 = torch.prim.ListConstruct %int0, %int0 : (!torch.int, !torch.int) -> !torch.list<int>
+    %0 = torch.aten.avg_pool2d %arg0, %l2, %l2, %l0, %false, %true, %none : !torch.vtensor<[?,4,8,8],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[?,4,4,4],f32>
+    return %0 : !torch.vtensor<[?,4,4,4],f32>
+  }
+}
