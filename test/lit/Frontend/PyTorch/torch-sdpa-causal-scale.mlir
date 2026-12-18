@@ -5,13 +5,15 @@
 
 // Causal masking is top-left aligned (query row i sees keys 0..i, even when
 // the query and key lengths differ), a literal scale replaces 1/sqrt(head_dim),
-// and BF16 inputs are computed in FP32 and cast back to BF16.
+// and BF16 inputs are computed in FP32 and cast back to BF16. The scale is
+// applied to the query before the product so large unscaled logits cannot
+// overflow FP32.
 // CHECK-LABEL: func.func @causal_unequal_lengths(
 // CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context
 // CHECK: hip.constant {value = dense<[{{\[}}true, false, false, false, false], [true, true, false, false, false], [true, true, true, false, false]]> : tensor<3x5xi1>} : tensor<3x5xi1>
-// CHECK: hip.matmul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2x3x4xf32>, tensor<1x2x5x4xf32>) outs({{.*}} : tensor<1x2x3x5xf32>) {transB = 1 : i64} : tensor<1x2x3x5xf32>
 // CHECK: hip.constant {value = dense<5.000000e-01> : tensor<f32>} : tensor<f32>
-// CHECK: hip.mul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2x3x5xf32>, tensor<f32>) outs({{.*}} : tensor<1x2x3x5xf32>) -> tensor<1x2x3x5xf32>
+// CHECK: hip.mul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2x3x4xf32>, tensor<f32>) outs({{.*}} : tensor<1x2x3x4xf32>) -> tensor<1x2x3x4xf32>
+// CHECK: hip.matmul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2x3x4xf32>, tensor<1x2x5x4xf32>) outs({{.*}} : tensor<1x2x3x5xf32>) {transB = 1 : i64} : tensor<1x2x3x5xf32>
 // CHECK: hip.constant {value = dense<0.000000e+00> : tensor<f32>} : tensor<f32>
 // CHECK: hip.constant {value = dense<0xFF800000> : tensor<f32>} : tensor<f32>
 // CHECK: hip.where([[CTX]]) ins({{.*}}, {{.*}}, {{.*}} : tensor<3x5xi1>, tensor<f32>, tensor<f32>) outs({{.*}} : tensor<3x5xf32>) : tensor<3x5xf32>
@@ -28,9 +30,9 @@
 // CHECK-NOT: torch.
 // CHECK-LABEL: func.func @explicit_scale(
 // CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context
-// CHECK: hip.matmul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2x3x4xf32>, tensor<1x2x5x4xf32>) outs({{.*}} : tensor<1x2x3x5xf32>) {transB = 1 : i64} : tensor<1x2x3x5xf32>
 // CHECK: hip.constant {value = dense<2.500000e-01> : tensor<f32>} : tensor<f32>
-// CHECK: hip.mul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2x3x5xf32>, tensor<f32>) outs({{.*}} : tensor<1x2x3x5xf32>) -> tensor<1x2x3x5xf32>
+// CHECK: hip.mul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2x3x4xf32>, tensor<f32>) outs({{.*}} : tensor<1x2x3x4xf32>) -> tensor<1x2x3x4xf32>
+// CHECK: hip.matmul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2x3x4xf32>, tensor<1x2x5x4xf32>) outs({{.*}} : tensor<1x2x3x5xf32>) {transB = 1 : i64} : tensor<1x2x3x5xf32>
 // CHECK: hip.constant {value = dense<0.000000e+00> : tensor<f32>} : tensor<f32>
 // CHECK: hip.constant {value = dense<0xFF800000> : tensor<f32>} : tensor<f32>
 // CHECK: hip.equal([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2x3x5xf32>, tensor<f32>) outs({{.*}} : tensor<1x2x3x5xi1>) : tensor<1x2x3x5xi1>
@@ -43,13 +45,19 @@
 // CHECK: hip.matmul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2x3x5xf32>, tensor<1x2x5x6xf32>) outs({{.*}} : tensor<1x2x3x6xf32>) : tensor<1x2x3x6xf32>
 // CHECK: return {{.*}} : tensor<1x2x3x6xf32>
 // CHECK-NOT: torch.
+// CHECK-LABEL: func.func @negative_scale(
+// CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context
+// CHECK: hip.constant {value = dense<-2.500000e-01> : tensor<f32>} : tensor<f32>
+// CHECK: hip.mul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2x3x4xf32>, tensor<f32>) outs({{.*}} : tensor<1x2x3x4xf32>) -> tensor<1x2x3x4xf32>
+// CHECK: hip.matmul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2x3x4xf32>, tensor<1x2x5x4xf32>) outs({{.*}} : tensor<1x2x3x5xf32>) {transB = 1 : i64} : tensor<1x2x3x5xf32>
+// CHECK-NOT: torch.
 // CHECK-LABEL: func.func @bf16(
 // CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context
 // CHECK: hip.cast([[CTX]]) ins({{.*}} : tensor<1x2x3x4xbf16>) outs({{.*}} : tensor<1x2x3x4xf32>) {to = 1 : i64} : tensor<1x2x3x4xf32>
 // CHECK: hip.cast([[CTX]]) ins({{.*}} : tensor<1x2x5x4xbf16>) outs({{.*}} : tensor<1x2x5x4xf32>) {to = 1 : i64} : tensor<1x2x5x4xf32>
-// CHECK: hip.matmul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2x3x4xf32>, tensor<1x2x5x4xf32>) outs({{.*}} : tensor<1x2x3x5xf32>) {transB = 1 : i64} : tensor<1x2x3x5xf32>
 // CHECK: hip.constant {value = dense<5.000000e-01> : tensor<f32>} : tensor<f32>
-// CHECK: hip.mul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2x3x5xf32>, tensor<f32>) outs({{.*}} : tensor<1x2x3x5xf32>) -> tensor<1x2x3x5xf32>
+// CHECK: hip.mul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2x3x4xf32>, tensor<f32>) outs({{.*}} : tensor<1x2x3x4xf32>) -> tensor<1x2x3x4xf32>
+// CHECK: hip.matmul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2x3x4xf32>, tensor<1x2x5x4xf32>) outs({{.*}} : tensor<1x2x3x5xf32>) {transB = 1 : i64} : tensor<1x2x3x5xf32>
 // CHECK: hip.constant {value = dense<0.000000e+00> : tensor<f32>} : tensor<f32>
 // CHECK: hip.constant {value = dense<0xFF800000> : tensor<f32>} : tensor<f32>
 // CHECK: hip.equal([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2x3x5xf32>, tensor<f32>) outs({{.*}} : tensor<1x2x3x5xi1>) : tensor<1x2x3x5xi1>
@@ -80,6 +88,15 @@ module {
     %false = torch.constant.bool false
     %dropout = torch.constant.float 0.0
     %scale = torch.constant.float 2.500000e-01
+    %out = torch.aten.scaled_dot_product_attention %q, %k, %v, %none, %dropout, %false, %scale, %false : !torch.vtensor<[1,2,3,4],f32>, !torch.vtensor<[1,2,5,4],f32>, !torch.vtensor<[1,2,5,6],f32>, !torch.none, !torch.float, !torch.bool, !torch.float, !torch.bool -> !torch.vtensor<[1,2,3,6],f32>
+    return %out : !torch.vtensor<[1,2,3,6],f32>
+  }
+
+  func.func @negative_scale(%q: !torch.vtensor<[1,2,3,4],f32>, %k: !torch.vtensor<[1,2,5,4],f32>, %v: !torch.vtensor<[1,2,5,6],f32>) -> !torch.vtensor<[1,2,3,6],f32> {
+    %none = torch.constant.none
+    %false = torch.constant.bool false
+    %dropout = torch.constant.float 0.0
+    %scale = torch.constant.float -2.500000e-01
     %out = torch.aten.scaled_dot_product_attention %q, %k, %v, %none, %dropout, %false, %scale, %false : !torch.vtensor<[1,2,3,4],f32>, !torch.vtensor<[1,2,5,4],f32>, !torch.vtensor<[1,2,5,6],f32>, !torch.none, !torch.float, !torch.bool, !torch.float, !torch.bool -> !torch.vtensor<[1,2,3,6],f32>
     return %out : !torch.vtensor<[1,2,3,6],f32>
   }
