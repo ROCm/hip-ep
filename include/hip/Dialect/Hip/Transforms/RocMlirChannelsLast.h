@@ -1,0 +1,81 @@
+/*
+ * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+ * Licensed under the MIT License.
+ */
+
+// hip-rocmlir-channels-last one edge at a time, for the channels-last gate. An
+// edge is one result of a convolution kernel that the pass may store NHWC,
+// together with every kernel that reads it: storing it NHWC changes the
+// signature (and so the problem key) of the producer and of each reader, and
+// of nothing else. The pass itself rewrites every edge.
+
+#ifndef HIP_DIALECT_TRANSFORMS_ROCMLIRCHANNELSLAST_H
+#define HIP_DIALECT_TRANSFORMS_ROCMLIRCHANNELSLAST_H
+
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/Support/LLVM.h"
+
+#include "llvm/ADT/STLFunctionalExtras.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringRef.h"
+
+#include <cstdint>
+#include <string>
+
+namespace mlir {
+namespace hip {
+
+struct RocMlirChannelsLastEdge {
+  // The producer kernel's symbol. The pass only rewrites a kernel that one
+  // dispatch calls, so the symbol names the dispatch too.
+  std::string producer;
+  unsigned result = 0;
+  // The symbols of the kernels that read the result, each once.
+  llvm::SmallVector<std::string, 2> readers;
+};
+
+struct RocMlirChannelsLastOptions {
+  // The element types, printed as in IR (f16, bf16, ...), that the target
+  // runs on matrix cores. Only a float tensor of one of these types is a
+  // candidate: the channels-last gain comes from the vector loads that feed
+  // the matrix instruction, and a type without one loses with NHWC. Empty:
+  // no candidate, the module is unchanged.
+  llvm::SmallVector<std::string, 4> accelTypes;
+  // The width of one vector load in bytes. The channel count of a candidate
+  // must fill whole loads: channels * element bytes % vectorBytes == 0.
+  int64_t vectorBytes = 16;
+  // KYXC filters: a reader whose convolution reads a rewritten tensor as its
+  // input also takes its constant filter OHWI (permuted at compile time) and
+  // transposes it back to OIHW at the top of its body, as the activation. So
+  // rocMLIR sees an NHWC input with a KYXC filter, whose GEMM K order
+  // (y, x, c) is the order it already uses for an NHWC input with an OIHW
+  // filter, viewed; only the filter loads change. A filter that is not a
+  // readable hip.constant passed to this kernel alone stays OIHW. A constant
+  // other dispatches also pass keeps its OIHW copy for them.
+  bool kyxcFilters = false;
+  // Read memory-address hip.constant carriers (the EP, where they are live).
+  bool memorySources = false;
+  // Readers (by kernel symbol) whose filter stays OIHW, e.g. because the gate
+  // found no row for their KYXC key.
+  llvm::function_ref<bool(llvm::StringRef)> keepOihwFilter;
+};
+
+// The edges hip-rocmlir-channels-last would rewrite in \p module at
+// \p minSpatial, in the order it rewrites them. Each is decided on the module
+// as it is, so any subset of them can be rewritten.
+llvm::SmallVector<RocMlirChannelsLastEdge>
+findRocMlirChannelsLastEdges(ModuleOp module, int64_t minSpatial,
+                             const RocMlirChannelsLastOptions &options);
+
+// Rewrites the edges of findRocMlirChannelsLastEdges(module, minSpatial) for
+// which \p keep is true. Keeping every edge is the pass. Returns the reader
+// kernels whose filter it stored OHWI.
+llvm::SmallVector<std::string> applyRocMlirChannelsLast(
+    ModuleOp module, int64_t minSpatial,
+    llvm::function_ref<bool(const RocMlirChannelsLastEdge &)> keep,
+    const RocMlirChannelsLastOptions &options);
+
+} // namespace hip
+} // namespace mlir
+
+#endif // HIP_DIALECT_TRANSFORMS_ROCMLIRCHANNELSLAST_H

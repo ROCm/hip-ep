@@ -35,6 +35,16 @@ namespace hip {
 FailureOr<DenseElementsAttr> readConstantData(ConstantOp constant,
                                               RankedTensorType type);
 
+/// The OHWI (KYXC) copy of the OIHW (KCYX) conv weights `constant` carries,
+/// element bits preserved, read through readConstantData. A memory-address
+/// carrier is read only when `memorySources` says its address is live (the EP
+/// compiling ORT initializers in place, as for hip-externalize-constants).
+/// Fails on a dynamic or non-rank-4 type and on an element type that is not a
+/// whole number of bytes.
+FailureOr<DenseElementsAttr> transposeOihwToOhwi(ConstantOp constant,
+                                                 RankedTensorType oihw,
+                                                 bool memorySources);
+
 /// The factor of a scale by a scalar constant. An imported division by a
 /// constant arrives as a multiplication by the hip.reciprocal of the constant;
 /// `divide` then says that `value` is the divisor, so that a caller can divide

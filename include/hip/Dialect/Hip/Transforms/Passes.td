@@ -534,6 +534,49 @@ def FuseRocMlirAnchorPass
   ];
 }
 
+def RocMlirChannelsLastPass
+    : Pass<"hip-rocmlir-channels-last", "mlir::ModuleOp"> {
+  let summary = "Store the tensors passed between rocMLIR convolution kernels "
+                "channels-last";
+  let description = [{
+    Runs on the outlined kernels of main_graph, after hip-fuse-rocmlir-anchor.
+    A result of a kernel with one 2-D ungrouped convolution is stored NHWC
+    when it is a rank-4 static float tensor of one of `accel-types` (the
+    element types the target runs on matrix cores) whose height times width
+    is at least `min-spatial`, whose channels fill whole `vector-bytes` loads,
+    and which only inputs of other such kernels read (each kernel called
+    once). The producer
+    kernel returns `hip.transpose {perm = [0, 2, 3, 1]}` of its result, and
+    each reader kernel transposes its argument back with perm [0, 3, 1, 2]
+    before anything else. rocMLIR lowers both transposes to views of the
+    store and the loads, so a reader's convolution gathers channels
+    contiguously and no copy runs. `min-spatial` 0 or an empty `accel-types`
+    changes nothing.
+
+    `kyxc`: a reader whose convolution reads such a tensor as its input also
+    takes its constant filter OHWI (permuted at compile time) and transposes
+    it back with perm [0, 3, 1, 2], so rocMLIR loads an NHWC input with a
+    KYXC filter. `memory-sources`: also read memory-address carriers (the EP).
+  }];
+  let options = [
+    Option<"minSpatial", "min-spatial", "int64_t", /*default=*/"0",
+           "Smallest height times width stored channels-last; 0 is off.">,
+    Option<"kyxc", "kyxc", "bool", /*default=*/"false",
+           "Pass the constant filter of an NHWC-input reader OHWI">,
+    Option<"memorySources", "memory-sources", "bool", /*default=*/"false",
+           "Read memory-address hip.constant carriers (live addresses only)">,
+    ListOption<"accelTypes", "accel-types", "std::string",
+               "Element types the target runs on matrix cores (f16, ...); "
+               "only these are stored channels-last">,
+    Option<"vectorBytes", "vector-bytes", "int64_t", /*default=*/"16",
+           "Bytes of one vector load; channels must fill whole loads">
+  ];
+  let dependentDialects = [
+    "mlir::tensor::TensorDialect",
+    "mlir::ub::UBDialect"
+  ];
+}
+
 def FuseROCMlirReportPass
     : Pass<"hip-rocmlir-fusion-report", "mlir::ModuleOp"> {
   let summary = "Write one JSON line per rocMLIR kernel dispatch";

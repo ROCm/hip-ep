@@ -170,10 +170,55 @@ void buildHipdnnPipeline(OpPassManager &pm,
 /// options stay the same across tools. With `winograd`, hip-winograd-conv runs
 /// after the sibling merge and takes the convs that the shape rule gates in
 /// before the anchor fusion.
+/// A positive `channelsLast.minSpatial` adds hip-rocmlir-channels-last after
+/// the anchor fusion, before the merge of duplicate kernels; the default (0)
+/// builds the module without it.
 void addRocMlirFusionPasses(
     OpPassManager &pm, const FuseRocMlirAnchorPassOptions &fuseOptions,
     llvm::StringRef reportPath = "", bool winograd = false,
+    const FuseRocMlirAttentionPassOptions &attentionOptions = {},
+    const RocMlirChannelsLastPassOptions &channelsLast = {});
+
+/// addRocMlirFusionPasses in three parts, for a caller that decides on
+/// hip-rocmlir-channels-last after seeing what it changed: the passes up to
+/// and including the anchor fusion, then (after the optional channels-last
+/// pass) the merge of duplicate kernels, then the report. Run in that order
+/// they build the same module as addRocMlirFusionPasses.
+void addRocMlirFusionAnchorPasses(
+    OpPassManager &pm, const FuseRocMlirAnchorPassOptions &fuseOptions,
+    llvm::StringRef reportPath = "", bool winograd = false,
     const FuseRocMlirAttentionPassOptions &attentionOptions = {});
+void addRocMlirFusionFinishPasses(OpPassManager &pm);
+void addRocMlirFusionReportPass(OpPassManager &pm, llvm::StringRef reportPath);
+
+/// The min-spatial of the gated channels-last layout. The row gate, not a size
+/// floor, decides which tensors go NHWC: a key without a tuned row stays NCHW.
+constexpr int64_t kRocMlirChannelsLastGatedMinSpatial = 2;
+
+/// HIPDNN_EP_ROCMLIR_CHANNELS_LAST as the provider reads it. Unset, empty, "0"
+/// and "off" keep NCHW: the module is the one built without the pass. "1",
+/// "on" and "auto" are the gated layout: a tensor between two convolution
+/// kernels is stored NHWC only when its producer and its readers then have
+/// tuned problem-cache rows, per edge ("auto:<n>" sets the smallest height x
+/// width). "auto-model" / "auto-model:<n>" gate the whole model instead: NHWC
+/// only when every kernel the pass changes has a row. "force" / "force:<n>" /
+/// "<n>" (n >= 2) store every qualifying tensor NHWC without the row gate
+/// (measurement only).
+struct RocMlirChannelsLastSetting {
+  int64_t minSpatial = 0;
+  bool gated = false;
+  bool perEdge = false;
+};
+RocMlirChannelsLastSetting
+parseRocMlirChannelsLastSetting(llvm::StringRef value);
+
+/// HIPDNN_EP_ROCMLIR_KYXC as the provider reads it: whether a convolution that
+/// reads an NHWC tensor also takes its constant filter KYXC. Unset: on with
+/// the gated layout (the gate keeps a reader's KCYX filter when its KYXC key
+/// has no row), off with the ungated one. "0" / "off": off. Anything else: on.
+/// Always off when channels-last is off.
+bool parseRocMlirKyxcFilters(llvm::StringRef value,
+                             const RocMlirChannelsLastSetting &channelsLast);
 
 struct RocMlirFusionPipelineOptions
     : PassPipelineOptions<RocMlirFusionPipelineOptions> {
@@ -216,6 +261,20 @@ struct RocMlirFusionPipelineOptions
       *this, "report",
       llvm::cl::desc("Append the fusion report records to this file"),
       llvm::cl::init("")};
+  Option<int64_t> channelsLastMinSpatial{
+      *this, "channels-last-min-spatial",
+      llvm::cl::desc("Run hip-rocmlir-channels-last (ungated) with this "
+                     "min-spatial on channels-last-accel-types; 0 is off"),
+      llvm::cl::init(0)};
+  ListOption<std::string> channelsLastAccelTypes{
+      *this, "channels-last-accel-types",
+      llvm::cl::desc("Element types hip-rocmlir-channels-last stores "
+                     "channels-last (the types the arch runs on matrix "
+                     "cores)")};
+  Option<bool> channelsLastKyxc{
+      *this, "channels-last-kyxc",
+      llvm::cl::desc("With channels-last, pass constant filters KYXC"),
+      llvm::cl::init(false)};
 };
 
 /// The rocMLIR fusion as one pipeline, for LIT and hip-mlir-opt.

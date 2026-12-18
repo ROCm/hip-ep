@@ -5,10 +5,12 @@
 
 #include "hip/Dialect/Hip/IR/HipConstantData.h"
 
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
 
 #include <cstdint>
+#include <cstring>
 #include <memory>
 
 using namespace mlir;
@@ -74,4 +76,78 @@ std::optional<ScalarFactor> mlir::hip::getScalarFactor(Value value) {
       !isa<FloatType>(values.getElementType()))
     return std::nullopt;
   return ScalarFactor{*values.value_begin<APFloat>(), false};
+}
+
+namespace {
+
+// `raw` holds a static rank-4 tensor of `srcType`; returns it with its axes
+// permuted (result axis i = source axis perm[i]) as a `dstType` attribute.
+FailureOr<DenseElementsAttr> permuteRank4(ArrayRef<char> raw,
+                                          RankedTensorType srcType,
+                                          RankedTensorType dstType,
+                                          const int64_t (&perm)[4]) {
+  const unsigned bitWidth = srcType.getElementType().getIntOrFloatBitWidth();
+  if (bitWidth == 0 || bitWidth % 8 != 0)
+    return failure();
+  const int64_t elemBytes = bitWidth / 8;
+  if (static_cast<int64_t>(raw.size()) != srcType.getNumElements() * elemBytes)
+    return failure();
+  ArrayRef<int64_t> src = srcType.getShape();
+  int64_t srcStride[4];
+  srcStride[3] = 1;
+  for (int i = 2; i >= 0; --i)
+    srcStride[i] = srcStride[i + 1] * src[i + 1];
+  int64_t d[4];
+  for (int i = 0; i < 4; ++i)
+    d[i] = src[perm[i]];
+  SmallVector<char> out(raw.size());
+  int64_t dst = 0;
+  for (int64_t a = 0; a < d[0]; ++a)
+    for (int64_t b = 0; b < d[1]; ++b)
+      for (int64_t c = 0; c < d[2]; ++c)
+        for (int64_t e = 0; e < d[3]; ++e, ++dst) {
+          const int64_t s = a * srcStride[perm[0]] + b * srcStride[perm[1]] +
+                            c * srcStride[perm[2]] + e * srcStride[perm[3]];
+          std::memcpy(out.data() + dst * elemBytes, raw.data() + s * elemBytes,
+                      static_cast<size_t>(elemBytes));
+        }
+  DenseElementsAttr permuted = DenseElementsAttr::getFromRawBuffer(
+      dstType, ArrayRef<char>(out.data(), out.size()));
+  if (!permuted)
+    return failure();
+  return permuted;
+}
+
+constexpr int64_t kOihwToOhwi[4] = {0, 2, 3, 1};
+
+} // namespace
+
+FailureOr<DenseElementsAttr>
+mlir::hip::transposeOihwToOhwi(ConstantOp constant, RankedTensorType oihw,
+                               bool memorySources) {
+  if (!oihw.hasStaticShape() || oihw.getRank() != 4)
+    return failure();
+  const unsigned bitWidth = oihw.getElementType().getIntOrFloatBitWidth();
+  if (bitWidth == 0 || bitWidth % 8 != 0)
+    return failure();
+  const int64_t bytes = oihw.getNumElements() * (bitWidth / 8);
+  RankedTensorType ohwi = oihw.clone({oihw.getDimSize(0), oihw.getDimSize(2),
+                                      oihw.getDimSize(3), oihw.getDimSize(1)});
+  if (constant.getSourceKind() == ConstantOp::SourceKind::Memory) {
+    IntegerAttr address = constant.getMemoryAddressAttr();
+    IntegerAttr size = constant.getSizeAttr();
+    if (!memorySources || !address || address.getInt() == 0 || !size ||
+        size.getInt() != bytes)
+      return failure();
+    ArrayRef<char> raw(reinterpret_cast<const char *>(
+                           static_cast<uintptr_t>(address.getInt())),
+                       static_cast<size_t>(bytes));
+    return permuteRank4(raw, oihw, ohwi, kOihwToOhwi);
+  }
+  FailureOr<DenseElementsAttr> data = readConstantData(constant, oihw);
+  if (failed(data))
+    return failure();
+  if (data->isSplat())
+    return DenseElementsAttr::get(ohwi, data->getSplatValue<Attribute>());
+  return permuteRank4(data->getRawData(), oihw, ohwi, kOihwToOhwi);
 }

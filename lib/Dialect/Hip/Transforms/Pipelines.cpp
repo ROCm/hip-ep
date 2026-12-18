@@ -642,6 +642,20 @@ void mlir::hip::buildRocMlirPipeline(
 void mlir::hip::addRocMlirFusionPasses(
     OpPassManager &pm, const FuseRocMlirAnchorPassOptions &fuseOptions,
     llvm::StringRef reportPath, bool winograd,
+    const FuseRocMlirAttentionPassOptions &attentionOptions,
+    const RocMlirChannelsLastPassOptions &channelsLast) {
+  addRocMlirFusionAnchorPasses(pm, fuseOptions, reportPath, winograd,
+                               attentionOptions);
+  // Before duplicates merge, while every kernel still has one caller.
+  if (channelsLast.minSpatial > 0)
+    pm.addPass(createRocMlirChannelsLastPass(channelsLast));
+  addRocMlirFusionFinishPasses(pm);
+  addRocMlirFusionReportPass(pm, reportPath);
+}
+
+void mlir::hip::addRocMlirFusionAnchorPasses(
+    OpPassManager &pm, const FuseRocMlirAnchorPassOptions &fuseOptions,
+    llvm::StringRef reportPath, bool winograd,
     const FuseRocMlirAttentionPassOptions &attentionOptions) {
   // First, on the ops as the importer left them: an attention that arrives
   // as separate ops becomes one region before any pass regroups its ops. The
@@ -664,12 +678,66 @@ void mlir::hip::addRocMlirFusionPasses(
   pm.addNestedPass<func::FuncOp>(createFuseRocMlirElementwisePass());
   pm.addNestedPass<func::FuncOp>(createRocMlirPreFusionPass());
   pm.addNestedPass<func::FuncOp>(createFuseRocMlirAnchorPass(fuseOptions));
+}
+
+void mlir::hip::addRocMlirFusionFinishPasses(OpPassManager &pm) {
   pm.addPass(func::createDuplicateFunctionEliminationPass());
-  if (!reportPath.empty()) {
-    FuseROCMlirReportPassOptions reportOptions;
-    reportOptions.output = reportPath.str();
-    pm.addPass(createFuseROCMlirReportPass(reportOptions));
+}
+
+void mlir::hip::addRocMlirFusionReportPass(OpPassManager &pm,
+                                           llvm::StringRef reportPath) {
+  if (reportPath.empty())
+    return;
+  FuseROCMlirReportPassOptions reportOptions;
+  reportOptions.output = reportPath.str();
+  pm.addPass(createFuseROCMlirReportPass(reportOptions));
+}
+
+mlir::hip::RocMlirChannelsLastSetting
+mlir::hip::parseRocMlirChannelsLastSetting(llvm::StringRef value) {
+  value = value.trim();
+  RocMlirChannelsLastSetting setting;
+  auto minSpatialOf = [](llvm::StringRef text) {
+    int64_t minSpatial = 0;
+    if (text.trim().getAsInteger(10, minSpatial) || minSpatial <= 0)
+      return int64_t(0);
+    return minSpatial;
+  };
+  if (value.empty() || value == "0" || value.equals_insensitive("off") ||
+      value.equals_insensitive("false") || value.equals_insensitive("no"))
+    return setting;
+  if (value == "1" || value.equals_insensitive("on") || value == "auto" ||
+      value == "auto-model") {
+    setting.minSpatial = kRocMlirChannelsLastGatedMinSpatial;
+    setting.gated = true;
+    setting.perEdge = value != "auto-model";
+    return setting;
   }
+  const bool perModel = value.consume_front("auto-model:");
+  if (perModel || value.consume_front("auto:")) {
+    setting.minSpatial = minSpatialOf(value);
+    setting.gated = setting.minSpatial > 0;
+    setting.perEdge = setting.gated && !perModel;
+    return setting;
+  }
+  if (value == "force") {
+    setting.minSpatial = kRocMlirChannelsLastGatedMinSpatial;
+    return setting;
+  }
+  value.consume_front("force:");
+  setting.minSpatial = minSpatialOf(value);
+  return setting;
+}
+
+bool mlir::hip::parseRocMlirKyxcFilters(
+    llvm::StringRef value, const RocMlirChannelsLastSetting &channelsLast) {
+  value = value.trim();
+  if (channelsLast.minSpatial <= 0)
+    return false;
+  if (value.empty())
+    return channelsLast.gated;
+  return !(value.equals_insensitive("0") || value.equals_insensitive("off") ||
+           value.equals_insensitive("false") || value.equals_insensitive("no"));
 }
 
 void mlir::hip::buildRocMlirFusionPipeline(
@@ -685,8 +753,13 @@ void mlir::hip::buildRocMlirFusionPipeline(
   attentionOptions.force = options.forceAttention;
   attentionOptions.numCU = options.numCU;
   attentionOptions.cacheBytes = options.cacheBytes;
+  RocMlirChannelsLastPassOptions channelsLast;
+  channelsLast.minSpatial = options.channelsLastMinSpatial;
+  channelsLast.kyxc = options.channelsLastKyxc;
+  channelsLast.accelTypes.assign(options.channelsLastAccelTypes.begin(),
+                                 options.channelsLastAccelTypes.end());
   addRocMlirFusionPasses(pm, fuseOptions, options.report, /*winograd=*/false,
-                         attentionOptions);
+                         attentionOptions, channelsLast);
 }
 
 void mlir::hip::registerHipPipelines() {
