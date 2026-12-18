@@ -153,6 +153,11 @@ std::optional<Decomposition> getAnchorKind(Operation *op, bool int4Weights,
                : std::nullopt;
   if (!isAnchorOp(op))
     return std::nullopt;
+  // HipToTosa cannot convert a matmul with a bias (tosa.matmul has none), so
+  // an outlined kernel around one would fail legalization. It stays a HIP op
+  // and lowers through hipBLASLt.
+  if (auto matmul = dyn_cast<MatmulOp>(op); matmul && matmul.getBias())
+    return std::nullopt;
   // An f64 dot stays on hipBLASLt as HIP_R_64F. rocMLIR's blockwise load
   // rejects f64.
   auto elementIsF64 = [](Type type) {
