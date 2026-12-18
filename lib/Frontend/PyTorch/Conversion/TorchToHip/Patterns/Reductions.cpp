@@ -426,8 +426,9 @@ class ConstantVarianceLowering : public OpConversionPattern<TorchOp> {
       return rewriter.notifyMatchFailure(op, "requires one input");
     auto literal =
         op.getSelf().template getDefiningOp<Torch::ValueTensorLiteralOp>();
-    auto data = literal ? dyn_cast<DenseFPElementsAttr>(literal.getValue())
-                        : DenseFPElementsAttr{};
+    DenseFPElementsAttr data =
+        literal ? dyn_cast<DenseFPElementsAttr>(literal.getValue())
+                : DenseFPElementsAttr{};
     auto input =
         dyn_cast<RankedTensorType>(adaptor.getSelf().front().getType());
     auto varianceType =
