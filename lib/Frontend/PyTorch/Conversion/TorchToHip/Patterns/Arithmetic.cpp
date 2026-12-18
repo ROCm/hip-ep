@@ -378,6 +378,7 @@ class UnaryLowering : public OpConversionPattern<TorchOp> {
         element.isF16() && (std::is_same_v<TorchOp, Torch::AtenAbsOp> ||
                             std::is_same_v<TorchOp, Torch::AtenNegOp> ||
                             std::is_same_v<TorchOp, Torch::AtenExpOp> ||
+                            std::is_same_v<TorchOp, Torch::AtenSqrtOp> ||
                             std::is_same_v<TorchOp, Torch::AtenSinOp> ||
                             std::is_same_v<TorchOp, Torch::AtenCosOp> ||
                             std::is_same_v<TorchOp, Torch::AtenAtanOp> ||
@@ -385,6 +386,7 @@ class UnaryLowering : public OpConversionPattern<TorchOp> {
                             std::is_same_v<TorchOp, Torch::AtenErfOp>);
     const bool bfloatSupported =
         element.isBF16() && (std::is_same_v<TorchOp, Torch::AtenNegOp> ||
+                             std::is_same_v<TorchOp, Torch::AtenSqrtOp> ||
                              std::is_same_v<TorchOp, Torch::AtenTanhOp> ||
                              std::is_same_v<TorchOp, Torch::AtenErfOp>);
     if (!element.isF32() && !halfSupported && !bfloatSupported)
