@@ -103,6 +103,11 @@ quick space, compiles every applicable candidate, benchmarks them on the
 current HIP device, and embeds the fastest binary. A gemm with one output row,
 such as a fully connected layer at batch 1, also benchmarks three one-row,
 long-K GEMV tiles, which the rocMLIR spaces lack without matrix instructions.
+On gfx1151 an f32 gemm with at least 16 rows and columns builds a pool from the
+quick tiles that hold 8 to 128 accumulators per thread (and, from K=16, a
+kPerBlock above 1), a kPerBlock=16
+two-stage version of each, and eight tiles fitted to the gemm size, and
+benchmarks the 20 that a cost estimate ranks best (the quick list has 16 or 26).
 The ONNX Runtime provider
 does the same whenever `HIPDNN_EP_ROCMLIR` is on. Both honor
 `HIP_ROCMLIR_SKIP_BENCHMARKING`: unset or `0` benchmarks. A present empty
