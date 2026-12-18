@@ -3,16 +3,22 @@
 # Licensed under the MIT License.
 #
 
-"""f16 graphs that widen to f32 only around a nearest Resize.
+"""f16 graphs that widen to f32 only around a Resize.
 
 The hip.cast canonicalizer folds Cast(f16->f32) -> Resize(nearest) ->
-Cast(f32->f16) to an f16 Resize. A nearest resize only copies elements, so
-the result is exact.
+Cast(f32->f16) to an f16 Resize (nearest only copies elements, so the result
+is exact), and folds Cast(f16->f32) -> Resize(linear) -> Cast(f32->f16) to an
+f16 linear Resize (the runtime linear kernel blends in f32 and rounds once to
+f16, matching the widen/resize/narrow chain).
 """
 
 from __future__ import annotations
 
+import tempfile
+from pathlib import Path
+
 import numpy as np
+import pytest
 from onnx import TensorProto, helper, numpy_helper
 
 from framework.comparator import compare_outputs
@@ -104,3 +110,115 @@ class TestCastRoundTrip:
         # The resize is exact; the f16 convs may round differently from the
         # CPU reference.
         compare_outputs(actual, expected, atol=2e-2, rtol=2e-2)
+
+
+def _linear_resize_round_trip(
+    in_shape: list[int], out_shape: list[int], keep_casts: bool
+):
+    """Cast(f16->f32) -> Resize(linear) -> Cast(f32->f16).
+
+    When keep_casts is True, the f32 resize output is also exposed as a graph
+    output so the resize result has two uses and the cast round-trip fold does
+    not fire.
+    """
+    sizes = numpy_helper.from_array(np.array(out_shape, dtype=np.int64), "sizes")
+    nodes = [
+        helper.make_node("Cast", ["x"], ["x_f32"], to=TensorProto.FLOAT),
+        helper.make_node(
+            "Resize",
+            ["x_f32", "", "", "sizes"],
+            ["r_f32"],
+            mode="linear",
+            coordinate_transformation_mode="half_pixel",
+        ),
+        helper.make_node("Cast", ["r_f32"], ["y"], to=TensorProto.FLOAT16),
+    ]
+    outputs = [_f16_info("y", out_shape)]
+    if keep_casts:
+        outputs.append(
+            helper.make_tensor_value_info("r_f32", TensorProto.FLOAT, out_shape)
+        )
+    return make_model_from_nodes(
+        nodes,
+        [_f16_info("x", in_shape)],
+        outputs,
+        initializers=[sizes],
+        opset=13,
+    )
+
+
+def _rounding_boundary_input(shape: list[int]) -> np.ndarray:
+    """f16 tensor mixing random values with tie-to-even rounding boundaries."""
+    rng = np.random.default_rng(41)
+    arr = rng.uniform(-2.0, 2.0, size=shape).astype(np.float16)
+    flat = arr.ravel()
+    # Adjacent f16 values around 1.0 (ulp = 2^-10) and 2.0 (ulp = 2^-9) so
+    # linear blends hit half-ulp tie-to-even boundaries.
+    boundary = np.array(
+        [
+            1.0,
+            np.nextafter(np.float16(1.0), np.float16(2.0)),
+            2.0,
+            np.nextafter(np.float16(2.0), np.float16(4.0)),
+            -1.0,
+            np.nextafter(np.float16(-1.0), np.float16(-2.0)),
+            0.5,
+            np.nextafter(np.float16(0.5), np.float16(1.0)),
+            np.float16(2.0**-14),
+            np.float16(-(2.0**-14)),
+        ],
+        dtype=np.float16,
+    )
+    count = min(flat.size, boundary.size * 8)
+    flat[:count] = np.resize(boundary, count)
+    return arr
+
+
+def _read_dumped_ir(dump_dir: Path) -> str:
+    dumps = sorted(dump_dir.glob("*.mlir"))
+    if not dumps:
+        pytest.fail("HIPDNN_EP_IR_DUMP_PATH produced no IR")
+    return "\n".join(p.read_text(encoding="utf-8", errors="replace") for p in dumps)
+
+
+@pytest.mark.parametrize(
+    "in_shape,out_shape",
+    [
+        # Fractional upsampling on both spatial axes (resized width).
+        ([1, 4, 5, 7], [1, 4, 8, 11]),
+        # Downsampling on both spatial axes (resized width).
+        ([1, 4, 12, 16], [1, 4, 5, 7]),
+        # Height resized, width unchanged (unchanged-width path).
+        ([1, 4, 5, 16], [1, 4, 9, 16]),
+    ],
+    ids=["fractional_upsample", "downsample", "unchanged_width"],
+)
+def test_linear_resize_cast_roundtrip_gpu_equivalence(
+    model_runner, monkeypatch, in_shape, out_shape
+):
+    """Folded f16 linear resize matches the unfused f16->f32->f16 GPU baseline."""
+    x = _rounding_boundary_input(in_shape)
+
+    with tempfile.TemporaryDirectory(prefix="cast-rt-folded-") as folded_dir:
+        monkeypatch.setenv("HIPDNN_EP_IR_DUMP_PATH", str(Path(folded_dir) / "ir.mlir"))
+        monkeypatch.setenv("HIPDNN_EP_IR_DUMP_AFTER_ONLY", "1")
+        folded_actual, cpu_expected = model_runner.run_sample(
+            _linear_resize_round_trip(in_shape, out_shape, keep_casts=False), [x]
+        )
+        folded_ir = _read_dumped_ir(Path(folded_dir))
+
+    with tempfile.TemporaryDirectory(prefix="cast-rt-base-") as base_dir:
+        monkeypatch.setenv("HIPDNN_EP_IR_DUMP_PATH", str(Path(base_dir) / "ir.mlir"))
+        monkeypatch.setenv("HIPDNN_EP_IR_DUMP_AFTER_ONLY", "1")
+        base_actual, _ = model_runner.run_sample(
+            _linear_resize_round_trip(in_shape, out_shape, keep_casts=True), [x]
+        )
+        base_ir = _read_dumped_ir(Path(base_dir))
+
+    assert "wrap_resize" in folded_ir
+    assert "wrap_cast" not in folded_ir
+    assert "wrap_resize" in base_ir
+    assert "wrap_cast" in base_ir
+
+    compare_outputs([folded_actual[0]], [base_actual[0]], atol=0, rtol=0)
+    compare_outputs(folded_actual, cpu_expected, atol=1e-3, rtol=1e-3)
