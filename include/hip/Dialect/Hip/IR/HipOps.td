@@ -917,6 +917,10 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
     (`out[y, x] = in[y / 2, x / 2]`) of `input` [N, C, H / 2, W / 2]. The
     values are those of the conv on the stored view. `hip-winograd-conv` sets
     it (view-read). `getConvInputShape` is the conv input's [N, C, H, W].
+    With "d2s", `input_nhwc` (C % 8 == 0) says the source is stored
+    channels-last, [N, H / 2, W / 2, 4 C]: the 8 channels of a tile position
+    are then one vector load. `hip-rocmlir-channels-last` sets it
+    (winograd-view-load).
 
     Attributes:
     - activation: "none", "relu" or "leaky_relu" (before the residual add)

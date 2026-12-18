@@ -301,6 +301,11 @@ struct RocMlirFusionPipelineOptions
       llvm::cl::desc("With channels-last, Winograd convs load channels-last "
                      "behind a Winograd conv too"),
       llvm::cl::init(false)};
+  Option<bool> channelsLastWinogradViewLoad{
+      *this, "channels-last-winograd-view-load",
+      llvm::cl::desc("With channels-last, a Winograd conv that reads a "
+                     "DepthToSpace source in place takes it channels-last"),
+      llvm::cl::init(false)};
   Option<bool> channelsLastPadCarrier{
       *this, "channels-last-pad-carrier",
       llvm::cl::desc("With channels-last, pads with compile-time pads carry "

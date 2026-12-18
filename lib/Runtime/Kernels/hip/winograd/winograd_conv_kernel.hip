@@ -125,18 +125,24 @@ extern "C" int hip_winograd_f23_conv_f16(
   // stored [N, H, W, C]. Only shape-class instances read or store
   // channels-last, never one with a residual, and they read whole 8-channel
   // vectors: fail instead of reading or storing another layout.
-  // Bits 3 and 4: x is the packed source of a 2x view of the input (8: a
+  // Bits 3 and 4: x is the source of a 2x view of the input (8: a
   // DepthToSpace, blocksize 2, DCR; 16: a nearest 2x upsample). Shape-class
-  // instances only, with a packed input and output and no residual.
+  // instances only, with a packed output and no residual. The source is
+  // packed too, except a DepthToSpace source with bit 2, which is stored
+  // [N, H / 2, W / 2, 4 C] (C a multiple of 8).
   if (shape_class & 24) {
     a.inView = (shape_class & 8) ? 1 : 2;
-    if ((shape_class & 24) == 24 || (shape_class & 6) || residual ||
-        !hip_winograd_shape_class(a))
+    a.inNhwc = (shape_class & 4) != 0;
+    if ((shape_class & 24) == 24 || (shape_class & 2) || residual ||
+        !hip_winograd_shape_class(a) ||
+        (a.inNhwc && (a.inView != 1 || a.c % 8 != 0)))
       return -1;
     using Kd = HipWinogradKind;
-    const HipWinogradKind kind = a.inView == 1
-                                     ? (c16 ? Kd::ClassC16D2s : Kd::ClassD2s)
-                                     : (c16 ? Kd::ClassC16Up2 : Kd::ClassUp2);
+    HipWinogradKind kind = c16 ? Kd::ClassC16Up2 : Kd::ClassUp2;
+    if (a.inView == 1 && a.inNhwc)
+      kind = c16 ? Kd::ClassC16D2sIn : Kd::ClassD2sIn;
+    else if (a.inView == 1)
+      kind = c16 ? Kd::ClassC16D2s : Kd::ClassD2s;
     if (HipWinogradLaunch launch = findInstance(waves, fe, ft, kind))
       return launchInstance(launch, a, waves, fe, ft, kind);
     HipWinogradLaunch launch = findInstance(4, true, ft, kind);

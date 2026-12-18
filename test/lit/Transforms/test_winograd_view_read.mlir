@@ -16,6 +16,11 @@
 // 5. k_not_class    - K % 8 != 0: no view instance, the conv is left alone
 // 6. view_two_users - the view stays for its other reader
 // 7. linear         - a linear resize is a producer only with "linear"
+// 8. conv_d2s       - the source is the result of a conv that becomes a
+//                     Winograd conv itself (with its LeakyRelu)
+// 9. conv_d2s_leaky - conv -> DepthToSpace -> LeakyRelu -> conv: the
+//                     LeakyRelu moves onto the source and becomes the
+//                     activation of the source's Winograd conv
 // ============================================================================
 
 // RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv="view-read=d2s,up2" | FileCheck %s --check-prefixes=CHECK,VIEW
@@ -194,6 +199,79 @@ func.func @linear(%ctx: !hip.context, %s: tensor<1x64x36x42xf16>)
       {coord_transform = 0 : i64, mode = 1 : i64, nearest_mode = 0 : i64} : tensor<1x64x72x84xf16>
   %i0 = tensor.empty() : tensor<1x64x72x84xf16>
   %c = hip.conv(%ctx) ins(%u, %w, %b : tensor<1x64x72x84xf16>,
+      tensor<64x64x3x3xf16>, tensor<64xf16>) outs(%i0 : tensor<1x64x72x84xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x64x72x84xf16>
+  return %c : tensor<1x64x72x84xf16>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @conv_d2s
+// CHECK-NOT: hip.conv
+// CHECK-NOT: hip.transpose
+// CHECK: %[[S:.*]] = hip.winograd_conv(%{{.*}}) ins(%{{.*}}, %{{.*}}, %{{.*}} : tensor<1x64x36x42xf16>, tensor<256x64x3x3xf16>, tensor<256xf16>) outs(%{{.*}} : tensor<1x256x36x42xf16>) {activation = "leaky_relu", alpha = 2.{{0*}}e-01 : f64}
+// CHECK: hip.winograd_conv(%{{.*}}) ins(%[[S]], %{{.*}}, %{{.*}} : tensor<1x256x36x42xf16>, tensor<64x64x3x3xf16>, tensor<64xf16>) outs(%{{.*}} : tensor<1x64x72x84xf16>) {input_view = "d2s"}
+func.func @conv_d2s(%ctx: !hip.context, %x: tensor<1x64x36x42xf16>)
+    -> tensor<1x64x72x84xf16> {
+  %w0 = hip.constant {value = dense<0.5> : tensor<256x64x3x3xf16>} : tensor<256x64x3x3xf16>
+  %b0 = hip.constant {value = dense<1.0> : tensor<256xf16>} : tensor<256xf16>
+  %w = hip.constant {value = dense<0.5> : tensor<64x64x3x3xf16>} : tensor<64x64x3x3xf16>
+  %b = hip.constant {value = dense<1.0> : tensor<64xf16>} : tensor<64xf16>
+  %ip = tensor.empty() : tensor<1x256x36x42xf16>
+  %p = hip.conv(%ctx) ins(%x, %w0, %b0 : tensor<1x64x36x42xf16>,
+      tensor<256x64x3x3xf16>, tensor<256xf16>) outs(%ip : tensor<1x256x36x42xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x256x36x42xf16>
+  %il = tensor.empty() : tensor<1x256x36x42xf16>
+  %s = hip.leaky_relu(%ctx) ins(%p : tensor<1x256x36x42xf16>)
+      outs(%il : tensor<1x256x36x42xf16>) {alpha = 0.2 : f64} : tensor<1x256x36x42xf16>
+  %e = tensor.expand_shape %s [[0], [1, 2, 3], [4], [5]] output_shape [1, 2, 2, 64, 36, 42]
+      : tensor<1x256x36x42xf16> into tensor<1x2x2x64x36x42xf16>
+  %i = tensor.empty() : tensor<1x64x36x2x42x2xf16>
+  %t = hip.transpose(%ctx) ins(%e : tensor<1x2x2x64x36x42xf16>)
+      outs(%i : tensor<1x64x36x2x42x2xf16>) {perm = [0, 3, 4, 1, 5, 2]} : tensor<1x64x36x2x42x2xf16>
+  %v = tensor.collapse_shape %t [[0], [1], [2, 3], [4, 5]]
+      : tensor<1x64x36x2x42x2xf16> into tensor<1x64x72x84xf16>
+  %i0 = tensor.empty() : tensor<1x64x72x84xf16>
+  %c = hip.conv(%ctx) ins(%v, %w, %b : tensor<1x64x72x84xf16>,
+      tensor<64x64x3x3xf16>, tensor<64xf16>) outs(%i0 : tensor<1x64x72x84xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x64x72x84xf16>
+  return %c : tensor<1x64x72x84xf16>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @conv_d2s_leaky
+// CHECK-NOT: hip.conv
+// CHECK-NOT: hip.transpose
+// CHECK-NOT: hip.leaky_relu
+// CHECK: %[[S:.*]] = hip.winograd_conv(%{{.*}}) ins(%{{.*}}, %{{.*}}, %{{.*}} : tensor<1x64x36x42xf16>, tensor<256x64x3x3xf16>, tensor<256xf16>) outs(%{{.*}} : tensor<1x256x36x42xf16>) {activation = "leaky_relu", alpha = 2.{{0*}}e-01 : f64}
+// CHECK: hip.winograd_conv(%{{.*}}) ins(%[[S]], %{{.*}}, %{{.*}} : tensor<1x256x36x42xf16>, tensor<64x64x3x3xf16>, tensor<64xf16>) outs(%{{.*}} : tensor<1x64x72x84xf16>) {input_view = "d2s"}
+func.func @conv_d2s_leaky(%ctx: !hip.context, %x: tensor<1x64x36x42xf16>)
+    -> tensor<1x64x72x84xf16> {
+  %w0 = hip.constant {value = dense<0.5> : tensor<256x64x3x3xf16>} : tensor<256x64x3x3xf16>
+  %b0 = hip.constant {value = dense<1.0> : tensor<256xf16>} : tensor<256xf16>
+  %w = hip.constant {value = dense<0.5> : tensor<64x64x3x3xf16>} : tensor<64x64x3x3xf16>
+  %b = hip.constant {value = dense<1.0> : tensor<64xf16>} : tensor<64xf16>
+  %ip = tensor.empty() : tensor<1x256x36x42xf16>
+  %p = hip.conv(%ctx) ins(%x, %w0, %b0 : tensor<1x64x36x42xf16>,
+      tensor<256x64x3x3xf16>, tensor<256xf16>) outs(%ip : tensor<1x256x36x42xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x256x36x42xf16>
+  %e = tensor.expand_shape %p [[0], [1, 2, 3], [4], [5]] output_shape [1, 2, 2, 64, 36, 42]
+      : tensor<1x256x36x42xf16> into tensor<1x2x2x64x36x42xf16>
+  %i = tensor.empty() : tensor<1x64x36x2x42x2xf16>
+  %t = hip.transpose(%ctx) ins(%e : tensor<1x2x2x64x36x42xf16>)
+      outs(%i : tensor<1x64x36x2x42x2xf16>) {perm = [0, 3, 4, 1, 5, 2]} : tensor<1x64x36x2x42x2xf16>
+  %v = tensor.collapse_shape %t [[0], [1], [2, 3], [4, 5]]
+      : tensor<1x64x36x2x42x2xf16> into tensor<1x64x72x84xf16>
+  %il = tensor.empty() : tensor<1x64x72x84xf16>
+  %a = hip.leaky_relu(%ctx) ins(%v : tensor<1x64x72x84xf16>)
+      outs(%il : tensor<1x64x72x84xf16>) {alpha = 0.2 : f64} : tensor<1x64x72x84xf16>
+  %i0 = tensor.empty() : tensor<1x64x72x84xf16>
+  %c = hip.conv(%ctx) ins(%a, %w, %b : tensor<1x64x72x84xf16>,
       tensor<64x64x3x3xf16>, tensor<64xf16>) outs(%i0 : tensor<1x64x72x84xf16>)
       {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
        dilations = [1, 1], group = 1 : i64} : tensor<1x64x72x84xf16>

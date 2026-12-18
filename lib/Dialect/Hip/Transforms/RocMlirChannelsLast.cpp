@@ -282,9 +282,20 @@ bool isProducer(Operation *op, unsigned index, const KernelIndex &kernels,
 // for many (the per-arch value is fitted from timings; 0 is off). The other
 // part is the producer: unless winogradLoadAnyProducer, the tensor must not
 // come from a Winograd conv, directly or through carriers; a Winograd conv
-// feeding a Winograd conv stays channels-first.
+// feeding a Winograd conv stays channels-first. A conv that reads a view's
+// source in place has its own rule (winogradViewLoad).
 bool isWinogradLoadReader(WinogradConvOp conv, OpOperand &use,
                           const RocMlirChannelsLastOptions &options) {
+  if (conv.getInputView() != "none") {
+    // A view read: only the DepthToSpace source has a channels-last form
+    // (winogradViewLoad). The candidate is the source [N, 4 C, H, W]; the op
+    // is in the shape class already.
+    auto source = dyn_cast<RankedTensorType>(use.get().getType());
+    return options.winogradViewLoad && conv.getInputView() == "d2s" &&
+           &use == &conv.getInputMutable() && !conv.getInputNhwc() && source &&
+           source.getRank() == 4 && source.hasStaticShape() &&
+           source.getDimSize(1) % 32 == 0;
+  }
   if (!options.winogradLoadAnyProducer) {
     Value root = use.get();
     while (Operation *def = root.getDefiningOp()) {
@@ -731,6 +742,7 @@ public:
     options.poolCarrier = poolCarrier;
     options.winogradLoadMaxChannels = winogradLoadMaxChannels;
     options.winogradLoadAnyProducer = winogradLoadAnyProducer;
+    options.winogradViewLoad = winogradViewLoad;
     options.commuteViews = commuteViews;
     applyRocMlirChannelsLast(
         getOperation(), minSpatial,

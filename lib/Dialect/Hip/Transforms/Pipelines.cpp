@@ -777,6 +777,7 @@ void mlir::hip::buildRocMlirFusionPipeline(
       options.channelsLastWinogradLoadMaxChannels;
   channelsLast.winogradLoadAnyProducer =
       options.channelsLastWinogradLoadAnyProducer;
+  channelsLast.winogradViewLoad = options.channelsLastWinogradViewLoad;
   channelsLast.resizeCarrier = options.channelsLastResizeCarrier;
   channelsLast.poolCarrier = options.channelsLastPoolCarrier;
   channelsLast.commuteViews = options.channelsLastCommuteViews;

@@ -222,8 +222,11 @@ void hip_winograd_f23_conv_kernel(half *__restrict__ px, half *__restrict__ pu,
 // The view instance: the shape-class kernel reading its input [N, C, H, W]
 // in place from the packed source px of a 2x view (VIEW 1: DepthToSpace,
 // blocksize 2, DCR, of [N, 4 C, H / 2, W / 2]; VIEW 2: nearest 2x upsample of
-// [N, C, H / 2, W / 2]). n, c, h, w are the conv input's.
-template <index_int NW, bool FE, bool FT, bool C16, index_int VIEW>
+// [N, C, H / 2, W / 2]). n, c, h, w are the conv input's. INHWC (VIEW 1 only,
+// C a multiple of 8): the DepthToSpace source is stored
+// [N, H / 2, W / 2, 4 C].
+template <index_int NW, bool FE, bool FT, bool C16, index_int VIEW,
+          bool INHWC = false>
 HIP_WINOGRAD_GLOBAL(NW)
 void hip_winograd_f23_conv_view_kernel(half *__restrict__ px,
                                        half *__restrict__ pu,
@@ -239,14 +242,15 @@ void hip_winograd_f23_conv_view_kernel(half *__restrict__ px,
   const winograd_rt_view<half> x{
       px,
       {array<index_int, 4>{n, c, h, w},
-       array<index_int, 4>{planes * plane, plane, w / 2, 1}}};
+       INHWC ? array<index_int, 4>{planes * plane, 1, (w / 2) * planes, planes}
+             : array<index_int, 4>{planes * plane, plane, w / 2, 1}}};
   const winograd_rt_view<half> u{pu,
                                  {array<index_int, 4>{rows, 3, k, c},
                                   array<index_int, 4>{3 * k * c, k * c, c, 1}}};
   const winograd_rt_view<half> y{py,
                                  {array<index_int, 4>{n, k, h, w},
                                   array<index_int, 4>{k * h * w, h * w, w, 1}}};
-  winograd_conv_f23_wmma<NW, FE, FT, true, C16, false, false, VIEW>(
+  winograd_conv_f23_wmma<NW, FE, FT, true, C16, false, INHWC, VIEW>(
       winograd_cls_post{alpha}, y, x, u, winograd_cls_bias<half>{pb});
 #else
   (void)px, (void)pu, (void)pb, (void)py, (void)n, (void)c, (void)h, (void)w,
@@ -343,8 +347,9 @@ static int hip_winograd_launch_instance(const HipWinogradArgs &a) {
 }
 
 // Launches one view instance; the caller has checked
-// hip_winograd_shape_class (and C % 16 == 0 for C16).
-template <unsigned NW, bool FE, bool FT, bool C16, unsigned VIEW>
+// hip_winograd_shape_class (and C % 16 == 0 for C16, C % 8 == 0 for INHWC).
+template <unsigned NW, bool FE, bool FT, bool C16, unsigned VIEW,
+          bool INHWC = false>
 static int hip_winograd_launch_view(const HipWinogradArgs &a) {
   using hipdnn_ep::winograd::half;
   dim3 grid;
@@ -353,7 +358,7 @@ static int hip_winograd_launch_view(const HipWinogradArgs &a) {
   (void)hipGetLastError();
   hipLaunchKernelGGL(
       (hipdnn_ep::winograd::hip_winograd_f23_conv_view_kernel<NW, FE, FT, C16,
-                                                              VIEW>),
+                                                              VIEW, INHWC>),
       grid, dim3(NW * 32), 0, static_cast<hipStream_t>(a.stream),
       static_cast<half *>(const_cast<void *>(a.x)),
       static_cast<half *>(const_cast<void *>(a.store)),

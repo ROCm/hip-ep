@@ -510,15 +510,29 @@ struct WinogradConvPass : public impl::WinogradConvPassBase<WinogradConvPass> {
 
   void runOnOperation() override {
     const ViewReadKinds kinds = parseViewReadKinds(viewRead);
-    SmallVector<std::pair<ConvOp, ViewRead>> convs;
+    // Whether a conv reads a view is decided here; what it reads is matched
+    // again when the conv is rewritten, because the rewrite of another conv
+    // replaces values (a view's source can be that conv's result).
+    SmallVector<std::pair<ConvOp, bool>> convs;
     getOperation().walk([&](ConvOp op) {
       ViewRead view;
       if (isEligible(op, kinds, view))
-        convs.emplace_back(op, view);
+        convs.emplace_back(op, view.kind != "none");
     });
+    // The view reads first: the LeakyRelu such a rewrite moves onto the
+    // source is then in place when the source's own conv is rewritten, which
+    // takes it as its activation.
+    std::stable_partition(convs.begin(), convs.end(),
+                          [](const auto &entry) { return entry.second; });
     IRRewriter rewriter(&getContext());
-    for (auto [conv, view] : convs) {
-      const bool readsView = view.kind != "none";
+    for (auto [conv, readsView] : convs) {
+      ViewRead view;
+      if (readsView) {
+        view = matchViewRead(conv, kinds);
+        // Cannot happen: nothing rewritten so far touches a view's ops.
+        if (view.kind == "none")
+          continue;
+      }
       // The view instances have no residual form.
       Epilogue e = findEpilogue(conv, fuseResidual && !readsView);
       Operation *replaced = e.ops.empty() ? conv.getOperation() : e.ops.back();

@@ -263,28 +263,42 @@ WinogradNhwcLoad winogradNhwcLoad() {
 // from the source of a view, a comma-separated list of "d2s" (DepthToSpace,
 // blocksize 2, DCR), "up2" (nearest 2x upsample) and "linear" (a resize that
 // is not a repeat view is a producer), or "1" / "all" for every kind. Unset,
-// empty or "0": none, a conv behind such a view stays a rocMLIR conv. The
-// result is the kinds that are on in a fixed order, joined by ',' (the
-// pass's view-read option).
-std::string winogradViewRead() {
+// empty or "0": none, a conv behind such a view stays a rocMLIR conv.
+// "d2s_nhwc" is "d2s" whose source is stored channels-last where the
+// channels-last layout is on (one vector load per tile position instead of
+// loads from four planes per channel).
+struct WinogradViews {
+  bool d2s = false;
+  bool up2 = false;
+  bool linear = false;
+  bool d2sNhwc = false;
+  // The kinds that are on in a fixed order, joined by `separator`: the
+  // pass's view-read option (','), and the artifact target ('.').
+  std::string kinds(char separator, bool withSourceLayout) const {
+    std::string text;
+    for (auto [on, name] : {std::pair<bool, const char *>{d2s, "d2s"},
+                            {up2, "up2"},
+                            {linear, "linear"},
+                            {withSourceLayout && d2sNhwc, "d2s_nhwc"}})
+      if (on)
+        text += (text.empty() ? "" : std::string(1, separator)) + name;
+    return text;
+  }
+};
+WinogradViews winogradViews() {
   const std::string value = hip_get_env("HIPDNN_EP_WINOGRAD_VIEW");
   llvm::SmallVector<llvm::StringRef, 4> items;
   llvm::StringRef(value).split(items, ',', -1, /*KeepEmpty=*/false);
-  bool d2s = false, up2 = false, linear = false;
+  WinogradViews views;
   for (llvm::StringRef item : items) {
     item = item.trim();
     const bool all = item == "1" || item.equals_insensitive("all");
-    d2s |= all || item.equals_insensitive("d2s");
-    up2 |= all || item.equals_insensitive("up2");
-    linear |= all || item.equals_insensitive("linear");
+    views.d2sNhwc |= all || item.equals_insensitive("d2s_nhwc");
+    views.d2s |= all || views.d2sNhwc || item.equals_insensitive("d2s");
+    views.up2 |= all || item.equals_insensitive("up2");
+    views.linear |= all || item.equals_insensitive("linear");
   }
-  std::string kinds;
-  for (auto [on, name] : {std::pair<bool, const char *>{d2s, "d2s"},
-                          {up2, "up2"},
-                          {linear, "linear"}})
-    if (on)
-      kinds += (kinds.empty() ? "" : ",") + std::string(name);
-  return kinds;
+  return views;
 }
 
 // HIPDNN_EP_ROCMLIR_CONCAT_SPLIT: a conv that alone reads a two-input channel
@@ -422,10 +436,8 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
       if (!force.empty())
         target += "+wforce:" + force;
       // The views read in place change which convs run as Winograd kernels.
-      if (std::string kinds = winogradViewRead(); !kinds.empty()) {
-        std::replace(kinds.begin(), kinds.end(), ',', '.');
+      if (std::string kinds = winogradViews().kinds('.', true); !kinds.empty())
         target += "+wview=" + kinds;
-      }
     }
     // The concat split changes which convs exist.
     if (std::string mode = concatSplitMode(); !target.empty() && !mode.empty())
@@ -806,10 +818,10 @@ bool CompilerDriver::runMLIRPasses(
       // (HIPDNN_EP_WINOGRAD: unset = on for gfx1151, 0 = off); see
       // docs/design/winograd-conv.md.
       const bool winograd = winogradRequested(fuseOpts.arch);
-      // HIPDNN_EP_WINOGRAD_VIEW (off unless set): see winogradViewRead.
+      // HIPDNN_EP_WINOGRAD_VIEW (off unless set): see winogradViews.
       mlir::hip::RocMlirFusionExtraOptions extraOpts;
-      if (winograd)
-        extraOpts.winogradViewRead = winogradViewRead();
+      const WinogradViews views = winograd ? winogradViews() : WinogradViews();
+      extraOpts.winogradViewRead = views.kinds(',', false);
       // HIPDNN_EP_ROCMLIR_CONCAT_SPLIT (off unless set): see concatSplitMode.
       extraOpts.concatSplit = concatSplitMode();
       extraOpts.verbose = hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE");
@@ -851,6 +863,8 @@ bool CompilerDriver::runMLIRPasses(
           winograd && channelsLast.minSpatial > 0 ? winogradLoad.maxChannels
                                                   : 0;
       layoutOptions.winogradLoadAnyProducer = winogradLoad.anyProducer;
+      layoutOptions.winogradViewLoad =
+          channelsLast.minSpatial > 0 && views.d2sNhwc;
       const ChannelsLastCarriers carriers = channelsLastCarriers();
       layoutOptions.padCarrier = channelsLast.minSpatial > 0 && carriers.pad;
       layoutOptions.resizeCarrier =
@@ -946,6 +960,7 @@ bool CompilerDriver::runMLIRPasses(
             layoutOptions.winogradLoadMaxChannels;
         channelsLastPass.winogradLoadAnyProducer =
             layoutOptions.winogradLoadAnyProducer;
+        channelsLastPass.winogradViewLoad = layoutOptions.winogradViewLoad;
         channelsLastPass.resizeCarrier = layoutOptions.resizeCarrier;
         channelsLastPass.poolCarrier = layoutOptions.poolCarrier;
         channelsLastPass.commuteViews = layoutOptions.commuteViews;

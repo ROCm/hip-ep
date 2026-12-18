@@ -170,10 +170,20 @@ on S, since it commutes with a view that only moves elements):
   it (`expand_shape`, `hip.transpose` `[0, 3, 4, 1, 5, 2]`, `collapse_shape`).
   `X[c, y, x] = S[((y & 1) * 2 + (x & 1)) * C + c, y / 2, x / 2]`. A tile's 4
   columns are two columns of the x-phase-1 plane and two of the x-phase-0
-  plane, so the kernel loads one 32-bit word per plane, row and channel: as
-  many loads as on a stored input.
+  plane, so the kernel loads one 32-bit word per plane, row and channel:
+  twice the loads of a stored input (a 64-bit row load there).
 - `up2`: the nearest 2x upsample that reads `S[y / 2, x / 2]`. A tile covers 3
   rows and 3 columns of S: three 64-bit row loads per channel instead of four.
+
+With the channels-last layout on, `d2s_nhwc` also lets the DepthToSpace
+source be stored channels-last, [N, H / 2, W / 2, 4 C] (C a multiple of 8;
+`winograd-view-load` of `hip-rocmlir-channels-last`, `input_nhwc` on the op).
+In that order the C channels of one position of the conv input are contiguous
+in the source, `X[y, x, c] = S[y / 2, x / 2, ((y & 1) * 2 + (x & 1)) * C + c]`,
+so the 8 channels of a tile position are one 128-bit load: 16 loads per
+8-channel chunk, against 64 from the packed source (two planes per row and
+channel) and 32 on a stored input. The packed-source form is the fallback
+when the source cannot be stored channels-last.
 
 The input transform sees the operands of the stored view, so the result is
 bit-identical to the conv on the stored view. The view instances are
@@ -236,7 +246,7 @@ of `+inf` is `+inf` and ReLU of `-inf` is 0.
 | Variable | Effect |
 |---|---|
 | `HIPDNN_EP_WINOGRAD` | unset: on for gfx1151; `0`: off; otherwise on wherever the kernels exist (gfx12 opt-in) |
-| `HIPDNN_EP_WINOGRAD_VIEW` | unset / `0`: off. A list of `d2s`, `up2`, `linear` (or `1` / `all`): the conv inputs a Winograd kernel reads in place from the source of a view (see "Reading a view in place"). Artifact target suffix `+wview=<kinds>` |
+| `HIPDNN_EP_WINOGRAD_VIEW` | unset / `0`: off. A list of `d2s`, `d2s_nhwc`, `up2`, `linear` (or `1` / `all`): the conv inputs a Winograd kernel reads in place from the source of a view (see "Reading a view in place"). Artifact target suffix `+wview=<kinds>` |
 
 Winograd changes which convolutions run as rocMLIR kernels, so the artifact
 target gets a `+winograd` suffix.

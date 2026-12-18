@@ -1315,13 +1315,11 @@ class TestConvWinogradViewRead:
             (20, 24, 7, 9, True, 1),  # C % 8 != 0, odd source sides: edge tiles on a small image
             (16, 16, 1, 1, False, 1),  # one tile: every border at once
             (32, 32, 12, 10, False, 2),  # a batch of two
-            (1024, 1536, 8, 8, False, 1),  # N * C * K >= 1.5M: the 8-wave instances
+            (128, 1000, 8, 10, False, 12),  # N * C * K >= 1.5M: the 8-wave instances
         ],
     )
     def test_view_read_matches_stored_view(self, model_runner, monkeypatch, tmp_path, kind, c, k, hs, ws, leaky, n):
         monkeypatch.setenv("HIPDNN_EP_WINOGRAD_VIEW", kind)
-        # The gate is not under test: both convs must run as Winograd kernels.
-        monkeypatch.setenv("HIPDNN_EP_WINOGRAD_FORCE", "*,*,*,*,1")
         model, x = _make_view_model(kind, c, k, hs, ws, leaky, stored=False, n=n)
         attrs = {}
         actual, expected, _ = _run_expecting_one_winograd(model_runner, monkeypatch, tmp_path, model, x, attrs)
@@ -1344,7 +1342,6 @@ class TestConvWinogradViewRead:
     @pytest.mark.parametrize("kind", ["d2s", "up2"])
     def test_view_read_off_by_default(self, model_runner, monkeypatch, tmp_path, kind):
         monkeypatch.delenv("HIPDNN_EP_WINOGRAD_VIEW", raising=False)
-        monkeypatch.setenv("HIPDNN_EP_WINOGRAD_FORCE", "*,*,*,*,1")
         model, x = _make_view_model(kind, 64, 64, 36, 42, False, stored=False)
         dump_dir = tmp_path / "ir"
         dump_dir.mkdir(exist_ok=True)
@@ -1354,3 +1351,161 @@ class TestConvWinogradViewRead:
         compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
         ir = "".join(p.read_text(encoding="utf-8", errors="replace") for p in dump_dir.glob("*.mlir"))
         assert "hip.winograd_conv(" not in ir, "a conv behind a view became a Winograd conv without the switch"
+
+
+def _make_d2s_chain_model(cin, c, k, hs, ws, leaky_after_view, n=1, seed=31):
+    """Conv 3x3 (cin -> 4 c, bias) -> LeakyRelu -> DepthToSpace(2) -> Conv 3x3 (c -> k, bias) -> LeakyRelu, or with
+    `leaky_after_view` the LeakyRelu behind the DepthToSpace (both orders occur in models)."""
+    rng = np.random.default_rng(seed)
+    inits = [
+        numpy_helper.from_array((rng.standard_normal((4 * c, cin, 3, 3)) / np.sqrt(cin * 9)).astype(np.float16), "w0"),
+        numpy_helper.from_array(rng.uniform(-0.5, 0.5, (4 * c,)).astype(np.float16), "b0"),
+        numpy_helper.from_array((rng.standard_normal((k, c, 3, 3)) / np.sqrt(c * 9)).astype(np.float16), "w1"),
+        numpy_helper.from_array(rng.uniform(-0.5, 0.5, (k,)).astype(np.float16), "b1"),
+    ]
+    nodes = [helper.make_node("Conv", ["x", "w0", "b0"], ["c0"], kernel_shape=[3, 3], pads=[1, 1, 1, 1])]
+    if leaky_after_view:
+        nodes += [
+            helper.make_node("DepthToSpace", ["c0"], ["v"], blocksize=2),
+            helper.make_node("LeakyRelu", ["v"], ["a"], alpha=0.2),
+        ]
+    else:
+        nodes += [
+            helper.make_node("LeakyRelu", ["c0"], ["s"], alpha=0.2),
+            helper.make_node("DepthToSpace", ["s"], ["a"], blocksize=2),
+        ]
+    nodes += [
+        helper.make_node("Conv", ["a", "w1", "b1"], ["c1"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]),
+        helper.make_node("LeakyRelu", ["c1"], ["y"], alpha=0.1),
+    ]
+    model = make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [n, cin, hs, ws])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [n, k, 2 * hs, 2 * ws])],
+        initializers=inits,
+    )
+    return model, rng.uniform(-1, 1, (n, cin, hs, ws)).astype(np.float16)
+
+
+class TestConvWinogradViewReadNhwcSource:
+    """HIPDNN_EP_WINOGRAD_VIEW=d2s_nhwc with the channels-last layout: the Winograd conv behind a DepthToSpace reads
+    the source stored [N, H, W, 4 C], one vector load per tile position. The producer is a Winograd conv that stores
+    channels-last with the same values, so the output must be bitwise equal to the view read from the packed source."""
+
+    @pytest.mark.parametrize("leaky_after_view", [False, True])
+    @pytest.mark.parametrize(
+        "cin,c,k,hs,ws",
+        [
+            (16, 64, 64, 36, 42),  # C a multiple of 16
+            (16, 80, 80, 36, 42),  # C % 16 == 8: the any-C instance
+            (16, 40, 72, 6, 10),  # a small image, half channel and K blocks
+            (16, 16, 16, 2, 2),  # four tiles: every tile is a border tile
+            (16, 128, 1000, 8, 10),  # with a batch of 12, N * C * K >= 1.5M: the 8-wave instance
+        ],
+    )
+    def test_nhwc_source_matches_plain(self, model_runner, monkeypatch, tmp_path, leaky_after_view, cin, c, k, hs, ws):
+        # Every shape here passes the Winograd gate; the batch of the last one reaches the 8-wave instance.
+        model, x = _make_d2s_chain_model(cin, c, k, hs, ws, leaky_after_view, n=12 if k == 1000 else 1)
+        monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "force:4")
+        monkeypatch.setenv("HIPDNN_EP_WINOGRAD_NHWC", "1")
+        outputs = {}
+        for view in ("0", "d2s", "d2s_nhwc"):
+            dump_dir = tmp_path / f"ir_{view}"
+            dump_dir.mkdir(exist_ok=True)
+            monkeypatch.setenv("HIPDNN_EP_WINOGRAD_VIEW", view)
+            monkeypatch.setenv("HIPDNN_EP_IR_DUMP_PATH", str(dump_dir / "ir.mlir"))
+            monkeypatch.setenv("HIPDNN_EP_IR_DUMP_AFTER_ONLY", "1")
+            name = f"d2s_chain_{view}_{c}_{k}_{hs}x{ws}_{int(leaky_after_view)}"
+            actual, expected = model_runner.run_sample(model, [x], name=name)
+            compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
+            ir = "".join(p.read_text(encoding="utf-8", errors="replace") for p in sorted(dump_dir.glob("*.mlir")))
+            sections = [s for s in ir.split("// IR Dump After") if "hip.winograd_conv(" in s]
+            ops = _WINOGRAD_OP.findall(sections[-1]) if sections else []
+            outputs[view] = (actual[0], ops)
+        if not outputs["0"][1] and not _winograd_required():
+            pytest.skip("no Winograd conv in the compiled IR")
+        plain, packed, nhwc = outputs["0"], outputs["d2s"], outputs["d2s_nhwc"]
+        assert not any("input_view" in op for op in plain[1]), plain[1]
+        assert sum('input_view = "d2s"' in op and "input_nhwc" not in op for op in packed[1]) == 1, packed[1]
+        assert sum('input_view = "d2s"' in op and "input_nhwc = true" in op for op in nhwc[1]) == 1, nhwc[1]
+        assert sum("output_nhwc = true" in op for op in nhwc[1]) == 1, nhwc[1]
+        # The two view reads form the same operands: equal bit for bit. The plain flow rounds differently (its conv
+        # behind the view is a rocMLIR conv, or its LeakyRelu runs on fp16 values instead of in the first conv's
+        # epilogue), so it is close, not equal.
+        assert np.array_equal(nhwc[0], packed[0]), (
+            f"channels-last source differs from the packed source: max abs "
+            f"{np.abs(nhwc[0].astype(np.float64) - packed[0].astype(np.float64)).max():.3e}"
+        )
+        ref = plain[0].astype(np.float64)
+        rel = float(np.linalg.norm(nhwc[0].astype(np.float64) - ref) / max(np.linalg.norm(ref), 1e-30))
+        print(f"d2s view read (channels-last source) against the plain flow: rel_l2 {rel:.3e}")
+        assert rel <= 3e-3, f"rel_l2 {rel:.3e}"
+
+
+def _make_up2_chain_model(cin, c, k, hs, ws, seed=37):
+    """Conv 3x3 (cin -> c, bias) -> LeakyRelu -> nearest Resize by 2 -> Conv 3x3 (c -> k, bias) -> LeakyRelu."""
+    rng = np.random.default_rng(seed)
+    inits = [
+        numpy_helper.from_array((rng.standard_normal((c, cin, 3, 3)) / np.sqrt(cin * 9)).astype(np.float16), "w0"),
+        numpy_helper.from_array(rng.uniform(-0.5, 0.5, (c,)).astype(np.float16), "b0"),
+        numpy_helper.from_array((rng.standard_normal((k, c, 3, 3)) / np.sqrt(c * 9)).astype(np.float16), "w1"),
+        numpy_helper.from_array(rng.uniform(-0.5, 0.5, (k,)).astype(np.float16), "b1"),
+        numpy_helper.from_array(np.array([1, 1, 2, 2], dtype=np.float32), "scales"),
+    ]
+    nodes = [
+        helper.make_node("Conv", ["x", "w0", "b0"], ["c0"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]),
+        helper.make_node("LeakyRelu", ["c0"], ["s"], alpha=0.2),
+        helper.make_node(
+            "Resize",
+            ["s", "", "scales"],
+            ["u"],
+            mode="nearest",
+            coordinate_transformation_mode="asymmetric",
+            nearest_mode="floor",
+        ),
+        helper.make_node("Conv", ["u", "w1", "b1"], ["c1"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]),
+        helper.make_node("LeakyRelu", ["c1"], ["y"], alpha=0.1),
+    ]
+    model = make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, cin, hs, ws])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1, k, 2 * hs, 2 * ws])],
+        initializers=inits,
+    )
+    return model, rng.uniform(-1, 1, (1, cin, hs, ws)).astype(np.float16)
+
+
+class TestConvWinogradViewReadChain:
+    """The view's source is the result of another conv (the form of real models; a conv rewritten before the view
+    read replaces the value the view was matched on)."""
+
+    @pytest.mark.parametrize("layout", ["", "force:4"])
+    @pytest.mark.parametrize("cin,c,k,hs,ws", [(16, 64, 32, 36, 42), (16, 40, 24, 7, 9)])
+    def test_up2_behind_conv(self, model_runner, monkeypatch, tmp_path, layout, cin, c, k, hs, ws):
+        model, x = _make_up2_chain_model(cin, c, k, hs, ws)
+        if layout:
+            monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", layout)
+            monkeypatch.setenv("HIPDNN_EP_WINOGRAD_NHWC", "1")
+            monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CL_CARRIERS", "pad,view,resize")
+        outputs = {}
+        for view in ("0", "up2"):
+            dump_dir = tmp_path / f"ir_{view}"
+            dump_dir.mkdir(exist_ok=True)
+            monkeypatch.setenv("HIPDNN_EP_WINOGRAD_VIEW", view)
+            monkeypatch.setenv("HIPDNN_EP_IR_DUMP_PATH", str(dump_dir / "ir.mlir"))
+            monkeypatch.setenv("HIPDNN_EP_IR_DUMP_AFTER_ONLY", "1")
+            name = f"up2_chain_{view}_{c}_{k}_{hs}x{ws}_{layout.replace(':', '')}"
+            actual, expected = model_runner.run_sample(model, [x], name=name)
+            compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
+            ir = "".join(p.read_text(encoding="utf-8", errors="replace") for p in sorted(dump_dir.glob("*.mlir")))
+            sections = [s for s in ir.split("// IR Dump After") if "hip.winograd_conv(" in s]
+            outputs[view] = (actual[0], _WINOGRAD_OP.findall(sections[-1]) if sections else [])
+        if not outputs["up2"][1] and not _winograd_required():
+            pytest.skip("no Winograd conv in the compiled IR")
+        assert sum('input_view = "up2"' in op for op in outputs["up2"][1]) == 1, outputs["up2"][1]
+        # Off, the conv behind the upsample is a rocMLIR conv on the view: close, not equal.
+        got = outputs["up2"][0].astype(np.float64)
+        ref = outputs["0"][0].astype(np.float64)
+        rel = float(np.linalg.norm(got - ref) / max(np.linalg.norm(ref), 1e-30))
+        print(f"up2 view read behind a conv ({layout or 'nchw'}): rel_l2 {rel:.3e} against the conv on the view")
+        assert rel <= 3e-3, f"rel_l2 {rel:.3e}"

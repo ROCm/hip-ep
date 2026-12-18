@@ -46,8 +46,9 @@ struct HipWinogradArgs {
   // The input is stored [N, H, W, C] (shape-class instances only, C % 8 == 0).
   bool inNhwc = false;
   // x is the packed source of a 2x view of the input (shape-class instances
-  // only): 0 none, 1 DepthToSpace (blocksize 2, DCR) of [N, 4 C, H / 2, W / 2],
-  // 2 nearest 2x upsample of [N, C, H / 2, W / 2].
+  // only): 0 none, 1 DepthToSpace (blocksize 2, DCR) of [N, 4 C, H / 2, W / 2]
+  // (with inNhwc: of [N, H / 2, W / 2, 4 C]), 2 nearest 2x upsample of
+  // [N, C, H / 2, W / 2].
   int inView = 0;
 };
 
@@ -91,6 +92,10 @@ enum class HipWinogradKind {
   ClassC16D2s, // the same, C a multiple of 16
   ClassUp2,    // nearest 2x upsample
   ClassC16Up2, // the same, C a multiple of 16
+  // The DepthToSpace source stored [N, H / 2, W / 2, 4 C] (C a multiple of
+  // 8):
+  ClassD2sIn,
+  ClassC16D2sIn,
 };
 using HipWinogradLaunch = int (*)(const HipWinogradArgs &);
 struct HipWinogradInstance {

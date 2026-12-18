@@ -597,7 +597,9 @@ __device__ inline bool winograd_full_tiles_k_in(bool k_whole, Ki ki,
 // width, read in place: 1, the DepthToSpace (blocksize 2, DCR) of a source
 // [N, 4 C, H / 2, W / 2]; 2, the nearest 2x upsample of a source
 // [N, C, H / 2, W / 2]. x's lens stay [N, C, H, W]; its strides are the
-// source's (image, plane, row, 1).
+// source's (image, plane, row, 1). IN_VIEW 1 with IN_NHWC: the DepthToSpace
+// source is stored [N, H / 2, W / 2, 4 C] (strides image, 1, row, pixel) and
+// C is a multiple of 8.
 //
 // f is the epilogue, called on the fp32 accumulator (PostInput: a float or a
 // vec<float, 2> pair) and the extra inputs at the position; it returns the
@@ -871,7 +873,7 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
             n_off + static_cast<int32_t>(c * x_sh[1]) * sizeof(half);
         return active ? (base_off + hw_off) : oob_byte;
       };
-      if constexpr (IN_VIEW != 0) {
+      if constexpr (IN_VIEW != 0 and not IN_NHWC) {
         // The input is a 2x view of a packed source S (x_sh are S's
         // strides). The tile's rows 2 th - 1 .. 2 th + 2 are S's rows
         // th - 1, th, th, th + 1 and its columns S's columns tw - 1, tw, tw,
@@ -881,8 +883,7 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
         // Rows 0 and 3 and columns 0 and 3 can be outside the input (hi,
         // wj): such a row loads at the OOB offset (0), such a column takes
         // the zero byte selector.
-        static_assert(FULL_TILES and not IN_NHWC,
-                      "IN_VIEW is a shape-class flag of a packed source");
+        static_assert(FULL_TILES, "IN_VIEW is a shape-class flag");
         static_assert(IN_VIEW == 1 or IN_VIEW == 2, "unknown IN_VIEW");
         (void)channel_off;
         (void)hw_off;
@@ -1001,21 +1002,44 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
         // operands and V is bit-identical. A position outside H or W, an
         // inactive lane and (without C16) a chunk past C load at the OOB
         // offset (0); C is a multiple of 8, so a chunk is whole or empty.
+        //
+        // With IN_VIEW 1 the input is the DepthToSpace (blocksize 2, DCR) of
+        // a channels-last source S [N, H / 2, W / 2, 4 C]:
+        // X[y, x, c] = S[y / 2, x / 2, ((y & 1) * 2 + (x & 1)) * C + c], so
+        // the 8 channels of a tile position are still one b128, at S's pixel
+        // (th - 1 + {0, 1, 1, 2}[i], tw - 1 + {0, 1, 1, 2}[j]) and channel
+        // block (i + 1) & 1, (j + 1) & 1: the same values as on the stored
+        // view, with a quarter of the loads of the packed source.
         static_assert(FULL_TILES, "IN_NHWC is a shape-class flag");
+        static_assert(IN_VIEW == 0 or IN_VIEW == 1,
+                      "only the DepthToSpace view has a channels-last source");
         (void)channel_off;
+        constexpr array<index_int, 4> view_step = {0, 1, 1, 2};
         array<array<vec<half, 8>, 16>, v_chunks> raw;
         repeat_c<v_chunks>([&](auto vc_val) {
           constexpr index_int vc = vc_val;
           const index_int c = c_base + vc * 16 + c_off;
           const bool active = nt_active and (C16 or c < in_c);
+          // IN_VIEW: S's pixel (th - 1, tw - 1), else the tile's first.
           const int32_t off =
-              n_off + hw_off + static_cast<int32_t>(c * x_sh[1]) * sizeof(half);
+              (IN_VIEW == 1
+                   ? n_off + x_guard + (static_cast<int>(th_idx) - 1) * sh_b +
+                         (static_cast<int>(tw_idx) - 1) * sw_b
+                   : n_off + hw_off) +
+              static_cast<int32_t>(c * x_sh[1]) * sizeof(half);
           repeat_c<4>([&](auto i) {
             repeat_c<4>([&](auto j) {
-              const int32_t e_off = (active and hi[i] and wj[j])
-                                        ? off + static_cast<int>(i) * sh_b +
-                                              static_cast<int>(j) * sw_b
-                                        : oob_byte;
+              constexpr index_int phase =
+                  ((index_int{i} + 1) & 1) * 2 + ((index_int{j} + 1) & 1);
+              const int32_t pos_off =
+                  IN_VIEW == 1
+                      ? static_cast<int>(view_step[i]) * sh_b +
+                            static_cast<int>(view_step[j]) * sw_b +
+                            static_cast<int32_t>(phase * in_c) *
+                                static_cast<int32_t>(sizeof(half))
+                      : static_cast<int>(i) * sh_b + static_cast<int>(j) * sw_b;
+              const int32_t e_off =
+                  (active and hi[i] and wj[j]) ? off + pos_off : oob_byte;
               auto word =
                   __builtin_amdgcn_raw_buffer_load_b128(x_rsrc, e_off, 0, 0);
               raw[vc][i * 4 + j] = bit_cast<vec<half, 8>>(word);

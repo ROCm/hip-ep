@@ -581,6 +581,10 @@ def RocMlirChannelsLastPass
            /*default=*/"false",
            "Offer the channels-last Winograd load behind a Winograd conv "
            "too, not only behind other producers">,
+    Option<"winogradViewLoad", "winograd-view-load", "bool",
+           /*default=*/"false",
+           "A hip.winograd_conv with input_view d2s reads its source "
+           "channels-last (input_nhwc)">,
     Option<"padCarrier", "pad-carrier", "bool", /*default=*/"false",
            "A hip.pad with compile-time pads between chain members reads "
            "and writes channels-last">,

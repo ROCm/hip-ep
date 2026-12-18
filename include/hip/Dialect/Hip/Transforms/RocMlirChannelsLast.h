@@ -67,6 +67,13 @@ struct RocMlirChannelsLastOptions {
   // feeding a Winograd conv is faster channels-first on both sides. On: any
   // producer (for measurements).
   bool winogradLoadAnyProducer = false;
+  // A hip.winograd_conv that reads a DepthToSpace source in place
+  // (input_view "d2s", C % 8 == 0) takes the source channels-last: the conv
+  // input's channels of one position are then contiguous in the source, one
+  // vector load instead of loads from four planes per channel. Neither the
+  // channel limit nor the producer rule above applies: the alternative here
+  // is the packed view read, not a row load. Off: such a conv ends the chain.
+  bool winogradViewLoad = false;
   // Carriers keep a chain going: a hip.pad with compile-time pads between
   // two members of a chain reads and writes the tensor channels-last (its
   // pads are reordered; it moves the same bytes as before, so it adds no

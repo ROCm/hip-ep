@@ -892,12 +892,14 @@ LogicalResult WinogradConvOp::verify() {
   if (view != "none") {
     if (view != "d2s" && view != "up2")
       return emitOpError("input_view must be none, d2s or up2");
-    if (getInputNhwc() || getOutputNhwc() || !getBias() || getResidual() ||
-        !isResidualClass(true, x[2], x[3], w[0]) ||
-        (view == "d2s" && input.getDimSize(1) % 4 != 0))
-      return emitOpError("input_view requires a channels-first input and "
-                         "output, a bias, no residual, K % 8 == 0 and, for "
-                         "d2s, a source with 4 C channels");
+    // Only the DepthToSpace source has a channels-last form.
+    if ((getInputNhwc() && view != "d2s") || getOutputNhwc() || !getBias() ||
+        getResidual() || !isResidualClass(true, x[2], x[3], w[0]) ||
+        (view == "d2s" && input.getDimSize(getInputNhwc() ? 3 : 1) % 4 != 0))
+      return emitOpError("input_view requires a channels-first output, a "
+                         "bias, no residual, K % 8 == 0, for d2s a source "
+                         "with 4 C channels, and for up2 a channels-first "
+                         "input");
   }
   if (getInputNhwc()) {
     if (!getBias() || getResidual() ||

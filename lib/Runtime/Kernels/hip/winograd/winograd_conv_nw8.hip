@@ -25,6 +25,8 @@ constexpr HipWinogradInstance kInstances[] = {
      hip_winograd_launch_view<8, true, false, true, 1>},
     {true, false, Kind::ClassC16Up2,
      hip_winograd_launch_view<8, true, false, true, 2>},
+    {true, false, Kind::ClassC16D2sIn,
+     hip_winograd_launch_view<8, true, false, true, 1, true>},
 };
 } // namespace
 
