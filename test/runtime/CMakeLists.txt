@@ -11,6 +11,14 @@
 
 message(STATUS "Configuring runtime unit tests")
 
+add_executable(test-prefill-workspace-budget test_prefill_workspace_budget.cpp)
+target_compile_features(test-prefill-workspace-budget PRIVATE cxx_std_17)
+target_include_directories(test-prefill-workspace-budget PRIVATE
+    ${CMAKE_SOURCE_DIR}/lib/Runtime
+)
+add_test(NAME PrefillWorkspaceBudgetUnitTest COMMAND test-prefill-workspace-budget)
+set_target_properties(test-prefill-workspace-budget PROPERTIES FOLDER "runtime-tests")
+
 # Compiles output_allocator.cpp natively (the same source that also becomes
 # runtime bitcode) so the allocator contract is tested directly.
 add_executable(test-output-allocator

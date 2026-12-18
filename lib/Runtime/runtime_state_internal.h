@@ -435,6 +435,11 @@ struct RuntimeState {
   void *qmoe_expert_cache;
   void (*qmoe_expert_cache_destroy)(RuntimeState *state);
   bool qmoe_expert_cache_failed;
+
+  // Forecasts are consumed when this state places its first expert cache.
+  size_t prefill_workspace_bytes;
+  size_t pending_prefill_pool_bytes;
+  size_t prefill_workspace_reserve_bytes;
 };
 
 // Every session-owned device transient (pools, workspace, op scratch) must be
@@ -443,6 +448,14 @@ struct RuntimeState {
 // hipMalloc/hipFree semantics, including the device synchronization on free.
 // The QMoE expert slot pools and resident tables live for the whole session
 // and are hipMalloc'd directly, not through these.
+size_t hipdnn_ep_direct_device_bytes(RuntimeState *state, void *ptr,
+                                     size_t capacity);
+size_t hipdnn_ep_direct_pool_bytes(RuntimeState *state, int domain);
+size_t hipdnn_ep_pending_pool_bytes(RuntimeState *state, size_t domain,
+                                    size_t requested);
+size_t hipdnn_ep_pending_device_bytes(RuntimeState *state, void *ptr,
+                                      size_t capacity, size_t requested,
+                                      bool amortize);
 hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
                                         size_t size);
 hipError_t hipdnn_ep_state_device_free(RuntimeState *state, void *ptr);

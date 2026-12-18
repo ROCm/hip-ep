@@ -2752,6 +2752,16 @@ int wrap_dequantize_linear(RuntimeState *state, const void *input,
   return 0;
 }
 
+extern "C" void hipdnn_ep_plan_graph_pool(RuntimeState *, size_t, size_t) {}
+
+extern "C" void hipdnn_ep_plan_attention_workspace(RuntimeState *, int64_t,
+                                                   int64_t, int64_t, int64_t,
+                                                   int64_t, int64_t, int64_t) {}
+
+extern "C" void hipdnn_ep_plan_indexer_workspace(RuntimeState *, int64_t,
+                                                 int64_t, int64_t, int64_t,
+                                                 int64_t, int64_t) {}
+
 int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
               const void *router_weights, const void *fc1_weights,
               const void *fc1_scales, const void *fc1_bias,

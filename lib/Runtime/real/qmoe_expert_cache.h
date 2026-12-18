@@ -7,6 +7,8 @@
 
 #include "../hipdnn_ep_runtime.h"
 
+#include <cstddef>
+
 #include <cstdint>
 
 // Replaces the expert operands of one hip.qmoe call with a slot pool.
@@ -23,13 +25,20 @@ struct QMoEExpertHook {
   void *ctx;
 };
 
+struct QMoEScratchShape {
+  int64_t tokens, hidden, intermediate, top_k, bits, block, element_bytes;
+  int64_t routing_experts;
+  bool swiglu, geglu, symmetric, has_bias;
+  size_t bytes(int64_t experts, bool offload) const;
+};
+
 // Resolves the expert operands of one offloaded wrap_qmoe call. Resident
 // tables come back in `tables` (fc1 weights, scales, bias, fc2 weights,
 // scales, bias) with `hook` null; otherwise `hook` points to a slot hook that
 // stays valid for the session.
 int qmoe_expert_cache_bind(RuntimeState *state,
                            const hipdnn_qmoe_offload_t *offload,
-                           int64_t num_experts, const void *tables[6],
-                           const QMoEExpertHook **hook);
+                           int64_t num_experts, const QMoEScratchShape &shape,
+                           const void *tables[6], const QMoEExpertHook **hook);
 
 #endif // HIPDNN_EP_REAL_QMOE_EXPERT_CACHE_H
