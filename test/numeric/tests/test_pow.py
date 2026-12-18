@@ -5,7 +5,7 @@
 
 """Pow with a constant scalar exponent.
 
-The ONNX front end decomposes integer exponents up to 16 in magnitude, 0.5,
+The ONNX frontend decomposes integer exponents up to 16 in magnitude, 0.5,
 -0.5 and -1 into Mul / Sqrt / Reciprocal. Other finite scalar exponents lower
 to hip.pow; hip-normalize turns 0 into a fill of ones and the rest run the
 hip.pow kernel.
