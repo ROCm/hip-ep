@@ -93,3 +93,18 @@ module {
     return %0 : !torch.vtensor<[?,4],f32>
   }
 }
+
+// -----
+
+// log1p builds its destinations from the dynamic input.
+
+// CHECK-LABEL: func.func @log1p_dynamic(
+// CHECK: tensor.dim
+// CHECK: hip.log
+// CHECK-NOT: torch.
+module {
+  func.func @log1p_dynamic(%arg0: !torch.vtensor<[?,8],f32>) -> !torch.vtensor<[?,8],f32> {
+    %0 = torch.aten.log1p %arg0 : !torch.vtensor<[?,8],f32> -> !torch.vtensor<[?,8],f32>
+    return %0 : !torch.vtensor<[?,8],f32>
+  }
+}

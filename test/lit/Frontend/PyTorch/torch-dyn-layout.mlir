@@ -90,3 +90,25 @@ module {
     return %0 : !torch.vtensor<[8],f32>
   }
 }
+
+// -----
+
+// Flip and constant padding keep a dynamic batch dimension.
+
+// CHECK-LABEL: func.func @flip_pad(
+// CHECK: [[DIM:%.+]] = tensor.dim
+// CHECK: hip.reverse({{.*}}) ins({{.*}} : tensor<?x8xf32>) outs({{.*}} : tensor<?x8xf32>)
+// CHECK: tensor.empty([[DIM:%.+]]) : tensor<?x10xf32>
+// CHECK: hip.pad
+// CHECK-NOT: torch.
+module {
+  func.func @flip_pad(%arg0: !torch.vtensor<[?,8],f32>) -> !torch.vtensor<[?,10],f32> {
+    %int1 = torch.constant.int 1
+    %float0 = torch.constant.float 0.000000e+00
+    %0 = torch.prim.ListConstruct %int1 : (!torch.int) -> !torch.list<int>
+    %1 = torch.aten.flip %arg0, %0 : !torch.vtensor<[?,8],f32>, !torch.list<int> -> !torch.vtensor<[?,8],f32>
+    %2 = torch.prim.ListConstruct %int1, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
+    %3 = torch.aten.constant_pad_nd %1, %2, %float0 : !torch.vtensor<[?,8],f32>, !torch.list<int>, !torch.float -> !torch.vtensor<[?,10],f32>
+    return %3 : !torch.vtensor<[?,10],f32>
+  }
+}

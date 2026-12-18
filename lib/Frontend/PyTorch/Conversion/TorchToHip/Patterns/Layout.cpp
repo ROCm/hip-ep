@@ -822,6 +822,29 @@ class StackLowering : public OpConversionPattern<Torch::AtenStackOp> {
     return success();
   }
 };
+/// The destination of a pad: a dynamic result dim is the run-time source
+/// extent plus the (constant) padding on both sides.
+Value padDestination(ConversionPatternRewriter &rewriter, Location loc,
+                     Value input, RankedTensorType result,
+                     ArrayRef<int64_t> pads) {
+  if (result.hasStaticShape())
+    return makeEmpty(rewriter, loc, result);
+  const int64_t rank = result.getRank();
+  SmallVector<OpFoldResult> sizes;
+  for (int64_t dim : llvm::seq<int64_t>(0, rank)) {
+    if (!result.isDynamicDim(dim)) {
+      sizes.push_back(rewriter.getIndexAttr(result.getDimSize(dim)));
+      continue;
+    }
+    Value extent = tensor::DimOp::create(rewriter, loc, input, dim);
+    Value total = arith::ConstantIndexOp::create(rewriter, loc,
+                                                 pads[dim] + pads[rank + dim]);
+    sizes.push_back(
+        arith::AddIOp::create(rewriter, loc, extent, total).getResult());
+  }
+  return tensor::EmptyOp::create(rewriter, loc, sizes, result.getElementType());
+}
+
 class ConstantPadLowering
     : public OpConversionPattern<Torch::AtenConstantPadNdOp> {
   using OpConversionPattern::OpConversionPattern;
@@ -830,12 +853,11 @@ class ConstantPadLowering
   matchAndRewrite(Torch::AtenConstantPadNdOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     Value input = adaptor.getSelf();
-    auto source = staticTensor(input);
+    auto source = dyn_cast<RankedTensorType>(input.getType());
     auto result =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     SmallVector<int64_t> torchPads;
-    if (!source || !result || !result.hasStaticShape() ||
-        source.getRank() != result.getRank() ||
+    if (!source || !result || source.getRank() != result.getRank() ||
         source.getElementType() != result.getElementType() ||
         !matchPattern(op.getPad(),
                       Torch::m_TorchListOfConstantInts(torchPads)) ||
@@ -876,6 +898,12 @@ class ConstantPadLowering
     for (int64_t dim = 0; dim < rank; ++dim) {
       const int64_t lower = pads[dim];
       const int64_t upper = pads[rank + dim];
+      if (source.isDynamicDim(dim)) {
+        // The padded extent is computed from the run-time one below.
+        if (!result.isDynamicDim(dim))
+          return rewriter.notifyMatchFailure(op, "incorrect padded shape");
+        continue;
+      }
       auto cropped =
           llvm::checkedAdd(source.getDimSize(dim), std::min<int64_t>(lower, 0));
       if (cropped)
@@ -898,7 +926,7 @@ class ConstantPadLowering
     Location loc = op.getLoc();
     auto pad = hip::PadOp::create(
         rewriter, loc, context, input, makeIntVector(rewriter, loc, pads),
-        Value{}, Value{}, makeEmpty(rewriter, loc, result),
+        Value{}, Value{}, padDestination(rewriter, loc, input, result, pads),
         rewriter.getStringAttr("constant"),
         rewriter.getDenseI64ArrayAttr(ArrayRef(pads).take_front(rank)), fill);
     rewriter.replaceOp(op, pad->getResults());
@@ -963,14 +991,14 @@ class FlipLowering : public OpConversionPattern<Torch::AtenFlipOp> {
   matchAndRewrite(Torch::AtenFlipOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     Value input = adaptor.getSelf();
-    auto type = staticTensor(input);
+    auto type = dyn_cast<RankedTensorType>(input.getType());
     auto result =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     SmallVector<int64_t> axes;
     if (!type || type != result || type.getRank() > 8 ||
         !matchPattern(op.getDims(), Torch::m_TorchListOfConstantInts(axes)))
       return rewriter.notifyMatchFailure(
-          op, "requires static layout and constant axes");
+          op, "requires a ranked tensor and constant axes");
     for (int64_t &axis : axes)
       if (!normalizeAxis(axis, type.getRank()))
         return rewriter.notifyMatchFailure(op, "flip axis out of range");
@@ -986,8 +1014,12 @@ class FlipLowering : public OpConversionPattern<Torch::AtenFlipOp> {
       return failure();
     Value context = *ctxOrFailure;
     Location loc = op.getLoc();
-    auto flip = hip::ReverseOp::create(rewriter, loc, context, input,
-                                       makeEmpty(rewriter, loc, result),
+    // A dynamic dim is read from the input, which has the result's shape.
+    Value init = type.hasStaticShape()
+                     ? makeEmpty(rewriter, loc, result)
+                     : hip::pytorch::emptyLike(rewriter, loc, input,
+                                               type.getElementType());
+    auto flip = hip::ReverseOp::create(rewriter, loc, context, input, init,
                                        rewriter.getI64ArrayAttr(axes));
     rewriter.replaceOp(op, flip->getResults());
     return success();
