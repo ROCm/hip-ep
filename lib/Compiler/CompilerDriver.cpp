@@ -232,17 +232,19 @@ bool winogradNhwcRequested() {
 }
 
 // HIPDNN_EP_ROCMLIR_CL_CARRIERS: a comma-separated list of the carrier kinds
-// of the channels-last chains ("pad", and "view" for the absorbed
+// of the channels-last chains ("pad", "resize", and "view" for the absorbed
 // nearest-upsample view of a reader), or "1" / "all" for every kind. Unset,
 // empty or "0": none, a carrier op ends the chain as without the variable.
 struct ChannelsLastCarriers {
   bool pad = false;
+  bool resize = false;
   bool view = false;
   // The kinds that are on, for the artifact target: "pad", "pad.view", ...
   std::string tag() const {
     std::string kinds;
-    for (auto [on, name] :
-         {std::pair<bool, const char *>{pad, "pad"}, {view, "view"}})
+    for (auto [on, name] : {std::pair<bool, const char *>{pad, "pad"},
+                            {resize, "resize"},
+                            {view, "view"}})
       if (on)
         kinds += (kinds.empty() ? "" : ".") + std::string(name);
     return kinds;
@@ -257,6 +259,7 @@ ChannelsLastCarriers channelsLastCarriers() {
     kind = kind.trim();
     const bool all = kind == "1" || kind.equals_insensitive("all");
     carriers.pad |= all || kind.equals_insensitive("pad");
+    carriers.resize |= all || kind.equals_insensitive("resize");
     carriers.view |= all || kind.equals_insensitive("view");
   }
   return carriers;
@@ -746,6 +749,8 @@ bool CompilerDriver::runMLIRPasses(
       // chain going instead of ending it; see channelsLastCarriers.
       const ChannelsLastCarriers carriers = channelsLastCarriers();
       layoutOptions.padCarrier = channelsLast.minSpatial > 0 && carriers.pad;
+      layoutOptions.resizeCarrier =
+          channelsLast.minSpatial > 0 && carriers.resize;
       layoutOptions.commuteViews = channelsLast.minSpatial > 0 && carriers.view;
       if (channelsLast.gated && channelsLast.minSpatial > 0) {
         const std::string arch = fuseOpts.arch;
@@ -831,6 +836,7 @@ bool CompilerDriver::runMLIRPasses(
                                            accelTypes.end());
         channelsLastPass.winogradStore = layoutOptions.winogradStore;
         channelsLastPass.padCarrier = layoutOptions.padCarrier;
+        channelsLastPass.resizeCarrier = layoutOptions.resizeCarrier;
         channelsLastPass.commuteViews = layoutOptions.commuteViews;
         mlir::hip::addRocMlirFusionPasses(fusePm, fuseOpts, fusionReportPath,
                                           winograd, attentionOpts,

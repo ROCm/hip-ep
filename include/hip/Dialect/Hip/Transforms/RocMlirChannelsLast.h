@@ -60,6 +60,13 @@ struct RocMlirChannelsLastOptions {
   // as it is and the tensors around it stay channels-first. Its edge's
   // producer is named "hip.pad@<n>". Off: a pad ends every chain.
   bool padCarrier = false;
+  // A hip.resize is a carrier the same way: a static rank-4 resize (nearest
+  // or linear) that keeps N and C and changes both H and W, with
+  // compile-time scales. The runtime kernel reads the layout from the
+  // extents that change, so the op is only retyped (its `scales`, when
+  // present, are reordered). Its edge's producer is named "hip.resize@<n>".
+  // Off: a resize ends every chain.
+  bool resizeCarrier = false;
   // A reader that absorbed a nearest integer upsample of a rewritten tensor
   // reads it through a repeat view (expand_shape, hip.expand,
   // collapse_shape). On: the view is rebuilt on the channels-last argument

@@ -303,3 +303,31 @@ class TestChannelsLastNearestView:
         print(f"view commuted vs transpose first: rel_l2 {rel:.3e}, bitwise {np.array_equal(*[o[0] for o in outputs.values()])}")
         assert rel <= 1e-3, f"commuting the view moved the output: rel_l2 {rel:.3e}"
 
+
+class TestChannelsLastResizeCarrier:
+    """A standalone hip.resize between two convs carries the NHWC tensor (retype only)."""
+
+    @pytest.mark.parametrize("mode,pad", [("nearest", True), ("linear", False), ("linear", True)])
+    @pytest.mark.parametrize("cin,mid,cout,h,w", [(8, 32, 16, 16, 24), (8, 16, 16, 16, 16), (8, 24, 16, 12, 24)])
+    def test_resize_carrier_matches_nchw(self, model_runner, monkeypatch, tmp_path, mode, pad, cin, mid, cout, h, w):
+        model, feeds = _resize_chain_model(cin, mid, cout, h, w, mode, pad)
+        monkeypatch.setenv("HIPDNN_EP_WINOGRAD", "0")
+        monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "256")
+        outputs = {}
+        for carriers in ("pad", "pad,resize"):
+            report = tmp_path / f"fusion_resize_{carriers.replace(',', '_')}.jsonl"
+            monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CL_CARRIERS", carriers)
+            monkeypatch.setenv("HIPDNN_EP_ROCMLIR_FUSION_REPORT", str(report))
+            name = f"cl_resize_{mode}_{int(pad)}_{carriers.replace(',', '_')}_{mid}_{h}x{w}"
+            actual, expected = model_runner.run_sample(model, feeds, name=name)
+            compare_outputs(actual, expected, atol=2e-2, rtol=2e-2)
+            outputs[carriers] = (actual[0], _kernel_transposes(report) if report.exists() else None)
+        on, off = outputs["pad,resize"], outputs["pad"]
+        if on[1] is not None:
+            print(f"kernel transposes: resize carrier off {off[1]}, on {on[1]}")
+            # On: producer store view + reader load view. Off: the resize reads the producer's NCHW result.
+            assert off[1] == 0, "a resize carried the chain without the resize kind"
+            assert on[1] == 2, "the resize did not carry the chain"
+        rel = _rel_l2(on[0], off[0])
+        print(f"resize carrier vs NCHW ({mode}): rel_l2 {rel:.3e}, bitwise {np.array_equal(on[0], off[0])}")
+        assert rel <= 1e-3, f"the resize carrier moved the output: rel_l2 {rel:.3e}"

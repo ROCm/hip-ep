@@ -185,18 +185,50 @@ ConstantOp carrierPads(PadOp pad) {
   return pads;
 }
 
+// Whether `resize` can carry a channels-last tensor: a static rank-4 resize
+// that keeps N and C and changes both H and W, with compile-time scales. The
+// runtime kernel reads the layout from the extents that change
+// (planHipResizeLaunch): on [N, H, W, C] it copies the prefix N and resamples
+// the window (H, W, C), whose unchanged C axis it copies with vector loads,
+// so the carrier is a retype. An unchanged H or W would move the boundary
+// between prefix and window, so such a resize is not a carrier.
+bool isCarrierResize(ResizeOp resize) {
+  if (!resize.getRuntimeScales().empty() || resize->getNumResults() != 1)
+    return false;
+  auto in = dyn_cast<RankedTensorType>(resize.getInput().getType());
+  auto out = dyn_cast<RankedTensorType>(resize->getResult(0).getType());
+  if (!in || !out || in.getRank() != 4 || out.getRank() != 4 ||
+      !in.hasStaticShape() || !out.hasStaticShape())
+    return false;
+  if (in.getDimSize(0) != out.getDimSize(0) ||
+      in.getDimSize(1) != out.getDimSize(1) ||
+      in.getDimSize(2) == out.getDimSize(2) ||
+      in.getDimSize(3) == out.getDimSize(3))
+    return false;
+  if (ArrayAttr scales = resize.getScalesAttr()) {
+    if (scales.size() != 4)
+      return false;
+    for (int64_t axis : {0, 1})
+      if (cast<FloatAttr>(scales[axis]).getValueAsDouble() != 1.0)
+        return false;
+  }
+  return true;
+}
+
 // The tensor a carrier reads and keeps the layout of, null when `op` is not
 // a carrier op. It is operand 1 of the op (after the context).
 Value carrierInput(Operation *op) {
   if (auto pad = dyn_cast<PadOp>(op))
     return pad.getData();
+  if (auto resize = dyn_cast<ResizeOp>(op))
+    return resize.getInput();
   return nullptr;
 }
 
 // Whether `op` may produce a channels-last tensor as its result `index`: a
 // convolution kernel that computes that result, a Winograd conv in the shape
 // class of the channels-last store instances (a bias, an even H and W, K a
-// multiple of 8, no residual), or a carrier (a pad) -- an op that
+// multiple of 8, no residual), or a carrier (a pad, a resize) -- an op that
 // keeps the layout of its input, so it produces channels-last only when it
 // reads channels-last (qualifyingResults checks that).
 bool isProducer(Operation *op, unsigned index, const KernelIndex &kernels,
@@ -221,6 +253,8 @@ bool isProducer(Operation *op, unsigned index, const KernelIndex &kernels,
   }
   if (auto pad = dyn_cast<PadOp>(op))
     return options.padCarrier && carrierPads(pad);
+  if (auto resize = dyn_cast<ResizeOp>(op))
+    return options.resizeCarrier && isCarrierResize(resize);
   return false;
 }
 
@@ -486,6 +520,17 @@ void rewrite(Operation *producer, unsigned index, bool commuteViews,
       pad.setStaticLowerPadsAttr(builder.getDenseI64ArrayAttr(permutedLower));
     }
     pad.getOutputMutable().assign(init);
+  } else if (auto resize = dyn_cast<ResizeOp>(producer)) {
+    // A carrier resize resamples the tensor in the order it is stored: the
+    // kernel finds H and W as the extents that change. Only the per-axis
+    // scales follow the axes.
+    if (ArrayAttr scales = resize.getScalesAttr()) {
+      SmallVector<Attribute, 4> permutedScales;
+      for (int64_t axis : kToNhwc)
+        permutedScales.push_back(scales[axis]);
+      resize.setScalesAttr(builder.getArrayAttr(permutedScales));
+    }
+    resize.getOutputMutable().assign(init);
   } else {
     // Producer kernel: return the NHWC transpose, into a fresh NHWC
     // destination.
@@ -612,6 +657,7 @@ public:
     options.vectorBytes = vectorBytes;
     options.winogradStore = winogradStore;
     options.padCarrier = padCarrier;
+    options.resizeCarrier = resizeCarrier;
     options.commuteViews = commuteViews;
     applyRocMlirChannelsLast(
         getOperation(), minSpatial,

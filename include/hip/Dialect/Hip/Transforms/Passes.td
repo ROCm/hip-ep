@@ -576,6 +576,9 @@ def RocMlirChannelsLastPass
     Option<"padCarrier", "pad-carrier", "bool", /*default=*/"false",
            "A hip.pad with compile-time pads between chain members reads "
            "and writes channels-last">,
+    Option<"resizeCarrier", "resize-carrier", "bool", /*default=*/"false",
+           "A static hip.resize of H and W between chain members reads and "
+           "writes channels-last">,
     Option<"commuteViews", "commute-views", "bool", /*default=*/"false",
            "A reader's absorbed nearest-upsample view is rebuilt on the "
            "channels-last argument, in front of the NCHW transpose">
