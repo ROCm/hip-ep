@@ -7,7 +7,9 @@ Licensed under the MIT License.
 The `pytorch-ep-hip` wheel registers `backend="hipep"` with `torch.compile`.
 TorchDynamo captures an FX graph, torch-mlir imports it as Torch MLIR, and the
 native `hipep_pytorch` library ([C ABI](../include/hip-c/pytorch_backend.h))
-compiles and runs it on the tensors' ROCm device.
+compiles and runs it on the tensors' ROCm device. The
+[PyTorch frontend design](design/pytorch-frontend.md) covers the conversion,
+the C ABI and their limits.
 
 ```python
 import torch
