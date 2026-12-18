@@ -82,13 +82,6 @@ struct BroadcastPacking {
 FailureOr<BroadcastPacking> packBroadcast(ArrayRef<int64_t> resultShape,
                                           ArrayRef<RankedTensorType> operands) {
   BroadcastPacking packing;
-  int64_t count = 1;
-  constexpr int64_t maxElements = std::numeric_limits<uint32_t>::max();
-  for (int64_t extent : resultShape) {
-    if (extent <= 0 || count > maxElements / extent)
-      return failure();
-    count *= extent;
-  }
   if (resultShape.size() <= 4) {
     llvm::append_range(packing.shape, resultShape);
     return packing;
@@ -171,11 +164,7 @@ class BinaryLowering : public OpConversionPattern<TorchOp> {
         std::is_same_v<TorchOp, Torch::AtenDivTensorOp> && element.isF16() &&
         lhsType.getElementType().isF16() &&
         rhsType.getElementType().isSignlessInteger(64);
-    // BF16 subtraction has no native wrapper.
-    const bool isBFloatBinary =
-        element.isBF16() && (std::is_same_v<TorchOp, Torch::AtenAddTensorOp> ||
-                             std::is_same_v<TorchOp, Torch::AtenMulTensorOp> ||
-                             std::is_same_v<TorchOp, Torch::AtenDivTensorOp>);
+    const bool isBFloatBinary = element.isBF16();
     if ((!element.isF32() && !element.isF16() && !isIntegerMul &&
          !isIntegerSub && !isBFloatBinary) ||
         !canPromote(lhsType.getElementType()) ||
@@ -189,22 +178,10 @@ class BinaryLowering : public OpConversionPattern<TorchOp> {
       return rewriter.notifyMatchFailure(op,
                                          "has incompatible broadcast shapes");
     ArrayRef<int64_t> shape = *broadcast;
-    // Validate the whole broadcast up front: nothing below may fail once the
-    // first op is created, and a zero extent must not be reported as a volume
-    // overflow.
     int64_t count = 1;
-    for (int64_t extent : shape) {
-      if (extent == 0)
-        return op.emitOpError(
-            "zero-extent tensors are not supported by the HIP broadcast "
-            "kernels");
-      if (count > std::numeric_limits<uint32_t>::max() / extent)
-        return op.emitOpError("broadcast volume exceeds the HIP kernel limit");
+    for (int64_t extent : shape)
       count *= extent;
-    }
     auto packing = packBroadcast(shape, {lhsType, rhsType});
-    if (failed(packing) && shape.size() > 8)
-      return op.emitOpError("broadcast rank exceeds the HIP expand limit");
 
     Location loc = op.getLoc();
     Value context = *ctxOrFailure;
