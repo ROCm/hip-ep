@@ -166,10 +166,10 @@ extern "C" int hip_paged_attention_latch_status(void *, int32_t *status,
   return 0;
 }
 extern "C" int hip_paged_attention_bf16_packed(
-  void *, const void *, void *keyTarget, void *valueTarget, const int32_t *, const int32_t *,
-    const int32_t *, const void *, const void *, const void *, const void *,
-    void *, void *, int, int, int, int, int, int, int, int, int, float, float,
-    void *, const void *keySource, const void *valueSource) {
+    void *, const void *, void *keyTarget, void *valueTarget, const int32_t *,
+    const int32_t *, const int32_t *, const void *, const void *, const void *,
+    const void *, void *, void *, int, int, int, int, int, int, int, int, int,
+    float, float, void *, const void *keySource, const void *valueSource) {
   ++cap.bf16Calls;
   cap.keyTarget = keyTarget;
   cap.valueTarget = valueTarget;
@@ -499,8 +499,8 @@ static void testBf16CacheOutputBinding() {
         fixture.state(), fixture.q.data(), key, value, fixture.cum.data(),
         fixture.past.data(), fixture.table.data(), fixture.q.data(),
         fixture.q.data(), fixture.q.data(), fixture.q.data(),
-        fixture.output.data(), keyOut, valueOut, 2, 2, 2, 3, 2, 1, 1, 16, 1,
-        16, 1, 16, 1, 16, 32, 32, 2, 1, 16, 0.0f, 1e-6f);
+        fixture.output.data(), keyOut, valueOut, 2, 2, 2, 3, 2, 1, 1, 16, 1, 16,
+        1, 16, 1, 16, 32, 32, 2, 1, 16, 0.0f, 1e-6f);
   };
   reset();
   CHECK(call(presentKey, presentValue) == 0);

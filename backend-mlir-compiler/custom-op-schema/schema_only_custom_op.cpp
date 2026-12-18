@@ -23,8 +23,8 @@ namespace {
 // OrtShapeInferContext (do not construct Ort::ShapeInferContext here: its
 // ctor also calls GetInputTypeShape and double-fetching corrupts ORT state).
 template <size_t InputIndex>
-OrtStatusPtr ORT_API_CALL PropagateInputOutput(
-    const OrtCustomOp *, OrtShapeInferContext *ort_ctx) {
+OrtStatusPtr ORT_API_CALL PropagateInputOutput(const OrtCustomOp *,
+                                               OrtShapeInferContext *ort_ctx) {
   const OrtApi &api = Ort::GetApi();
   size_t input_count = 0;
   if (OrtStatus *status =
@@ -39,8 +39,8 @@ OrtStatusPtr ORT_API_CALL PropagateInputOutput(
   }
 
   OrtTensorTypeAndShapeInfo *input_info = nullptr;
-  if (OrtStatus *status =
-          api.ShapeInferContext_GetInputTypeShape(ort_ctx, InputIndex, &input_info)) {
+  if (OrtStatus *status = api.ShapeInferContext_GetInputTypeShape(
+          ort_ctx, InputIndex, &input_info)) {
     return status;
   }
 

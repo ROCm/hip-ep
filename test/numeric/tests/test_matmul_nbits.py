@@ -57,16 +57,27 @@ def test_matmul_nbits_bf16(model_runner, tmp_path, with_bias):
     scales = rng.uniform(0.015, 0.125, (channels, blocks)).astype(bfloat16)
     bias = rng.uniform(-0.2, 0.2, channels).astype(bfloat16)
     inputs = ["X", "weights", "scales"]
-    initializers = [numpy_helper.from_array(packed, "weights"),
-                    numpy_helper.from_array(scales, "scales")]
+    initializers = [
+        numpy_helper.from_array(packed, "weights"),
+        numpy_helper.from_array(scales, "scales"),
+    ]
     if with_bias:
         inputs += ["", "", "bias"]
         initializers.append(numpy_helper.from_array(bias, "bias"))
     dtype = TensorProto.BFLOAT16
-    node = helper.make_node("MatMulNBits", inputs, ["Y"], domain="com.microsoft",
-                            K=width, N=channels, bits=4, block_size=block_size)
+    node = helper.make_node(
+        "MatMulNBits",
+        inputs,
+        ["Y"],
+        domain="com.microsoft",
+        K=width,
+        N=channels,
+        bits=4,
+        block_size=block_size,
+    )
     model = make_model_from_nodes(
-        [node], [helper.make_tensor_value_info("X", dtype, [rows, width])],
+        [node],
+        [helper.make_tensor_value_info("X", dtype, [rows, width])],
         [helper.make_tensor_value_info("Y", dtype, [rows, channels])],
         initializers=initializers,
         extra_opsets=[helper.make_opsetid("com.microsoft", 1)],
@@ -78,20 +89,24 @@ def test_matmul_nbits_bf16(model_runner, tmp_path, with_bias):
     binding = session.io_binding()
     output_bits = np.zeros((rows, channels), dtype=np.uint16)
     binding.bind_ortvalue_input(
-        "X", ort.OrtValue.ortvalue_from_numpy_with_onnx_type(values.view(np.uint16), dtype)
+        "X",
+        ort.OrtValue.ortvalue_from_numpy_with_onnx_type(values.view(np.uint16), dtype),
     )
     binding.bind_ortvalue_output(
         "Y", ort.OrtValue.ortvalue_from_numpy_with_onnx_type(output_bits, dtype)
     )
     session.run_with_iobinding(binding)
 
-    dequantized = ((nibbles.astype(np.float32) - 8) * scales[..., None].astype(np.float32))
+    dequantized = (nibbles.astype(np.float32) - 8) * scales[..., None].astype(
+        np.float32
+    )
     weights = dequantized.astype(bfloat16).astype(np.float32).reshape(channels, width)
     expected = values.astype(np.float32) @ weights.T
     if with_bias:
         expected += bias.astype(np.float32)
     np.testing.assert_array_equal(
-        output_bits.view(bfloat16).astype(np.float32), expected.astype(bfloat16).astype(np.float32)
+        output_bits.view(bfloat16).astype(np.float32),
+        expected.astype(bfloat16).astype(np.float32),
     )
 
 

@@ -91,15 +91,14 @@ struct MatMulNBitsOpLowering : public ConvertOpToLLVMPattern<MatMulNBitsOp> {
       SmallVector<Type> types = {ptrType, ptrType, ptrType, ptrType, ptrType,
                                  ptrType, ptrType, ptrType, i64Type, i64Type,
                                  i64Type, i64Type, i64Type};
-      auto func = LLVM::lookupOrCreateFn(rewriter, module,
-                                         "wrap_matmul_nbits_bf16", types,
-                                         i32Type);
+      auto func = LLVM::lookupOrCreateFn(
+          rewriter, module, "wrap_matmul_nbits_bf16", types, i32Type);
       if (failed(func))
         return failure();
       Value rows = LLVM::MulOp::create(rewriter, loc, m, batch);
-      SmallVector<Value> args = {statePtr, APtr, BPtr, scalesPtr, zeroPointsPtr,
-                 gIdxPtr, biasPtr, outputPtr, rows, n, k, bits,
-                 blockSize};
+      SmallVector<Value> args = {
+          statePtr,  APtr, BPtr, scalesPtr, zeroPointsPtr, gIdxPtr,  biasPtr,
+          outputPtr, rows, n,    k,         bits,          blockSize};
       LLVM::CallOp::create(rewriter, loc, *func, args);
       rewriter.eraseOp(op);
       return success();

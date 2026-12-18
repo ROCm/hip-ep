@@ -927,10 +927,12 @@ int wrap_hipblasLtMatmul(
     int64_t transA,         // 1 = swap A's last two dims before multiply
     int64_t transB);        // 1 = swap B's last two dims before multiply
 
-  int wrap_hipblasLtMatmul_typed(
-    RuntimeState *state, int op_state_slot, const void *A, const void *B,
-    void *output, int64_t M, int64_t N, int64_t K, int64_t batch_count,
-    int64_t data_type, int64_t b_batch_stride, int64_t transA, int64_t transB);
+int wrap_hipblasLtMatmul_typed(RuntimeState *state, int op_state_slot,
+                               const void *A, const void *B, void *output,
+                               int64_t M, int64_t N, int64_t K,
+                               int64_t batch_count, int64_t data_type,
+                               int64_t b_batch_stride, int64_t transA,
+                               int64_t transB);
 
 // Int32 matmul. hipBLASLt has no int32 GEMM, and feeding i32 bits to the f32
 // entry point reads them as floats. Neither operand is transposed. The kernel
@@ -1197,42 +1199,44 @@ int wrap_multi_head_attention(
 // first. scale == 0 means 1 / sqrt(head_size). The last five integers are
 // batch, num_blocks, block_size, head_size, and block_table columns.
 int wrap_matmul_nbits_bf16(RuntimeState *state, const void *input,
-              const void *weights, const void *scales,
-                          const void *zero_points, const void *g_idx,
-                          const void *bias, void *output, int64_t rows,
-                          int64_t n, int64_t k, int64_t bits, int64_t block_size);
+                           const void *weights, const void *scales,
+                           const void *zero_points, const void *g_idx,
+                           const void *bias, void *output, int64_t rows,
+                           int64_t n, int64_t k, int64_t bits,
+                           int64_t block_size);
 int wrap_paged_attention_bf16(
-  RuntimeState *state, const void *query, void *key, void *value,
-  const int32_t *cu, const int32_t *past, const int32_t *table,
-  const void *cos_cache, const void *sin_cache, const void *q_norm,
-  const void *k_norm, void *output, void *present_key, void *present_value,
-  int64_t tokens, int64_t output_tokens, int64_t batch, int64_t cu_count,
-  int64_t table_rows, int64_t columns, int64_t blocks, int64_t page_size,
-  int64_t value_blocks, int64_t value_page, int64_t present_key_blocks,
-  int64_t present_key_page, int64_t present_value_blocks,
-  int64_t present_value_page, int64_t rotary_length, int64_t sin_length,
-  int64_t heads, int64_t kv_heads, int64_t window, float scale, float epsilon);
+    RuntimeState *state, const void *query, void *key, void *value,
+    const int32_t *cu, const int32_t *past, const int32_t *table,
+    const void *cos_cache, const void *sin_cache, const void *q_norm,
+    const void *k_norm, void *output, void *present_key, void *present_value,
+    int64_t tokens, int64_t output_tokens, int64_t batch, int64_t cu_count,
+    int64_t table_rows, int64_t columns, int64_t blocks, int64_t page_size,
+    int64_t value_blocks, int64_t value_page, int64_t present_key_blocks,
+    int64_t present_key_page, int64_t present_value_blocks,
+    int64_t present_value_page, int64_t rotary_length, int64_t sin_length,
+    int64_t heads, int64_t kv_heads, int64_t window, float scale,
+    float epsilon);
 int wrap_varlen_causal_conv_updates(
-  RuntimeState *state, const void *input, const void *weight,
-  const int32_t *cu, const void *bias, const void *past, const int32_t *counts,
-  void *output, void *present, void *updates, int64_t tokens,
-  int64_t cu_count, int64_t batch, int64_t count_batch, int64_t output_tokens,
-  int64_t present_batch, int64_t update_batch, int64_t channels,
-  int64_t capacity);
+    RuntimeState *state, const void *input, const void *weight,
+    const int32_t *cu, const void *bias, const void *past,
+    const int32_t *counts, void *output, void *present, void *updates,
+    int64_t tokens, int64_t cu_count, int64_t batch, int64_t count_batch,
+    int64_t output_tokens, int64_t present_batch, int64_t update_batch,
+    int64_t channels, int64_t capacity);
 int wrap_varlen_gated_delta_net_updates(
-  RuntimeState *state, const void *qkv, const int32_t *cu, const float *decay,
-  const float *beta, const float *past, const float *a_log,
-  const float *dt_bias, const int32_t *counts, const int32_t *activity,
-  void *output, float *present, float *updates, int64_t tokens,
-  int64_t cu_count, int64_t decay_tokens, int64_t beta_tokens, int64_t batch,
-  int64_t count_batch, int64_t activity_count, int64_t output_tokens,
-  int64_t present_batch, int64_t update_batch, int64_t key_heads,
-  int64_t value_heads, int64_t capacity, float scale);
+    RuntimeState *state, const void *qkv, const int32_t *cu, const float *decay,
+    const float *beta, const float *past, const float *a_log,
+    const float *dt_bias, const int32_t *counts, const int32_t *activity,
+    void *output, float *present, float *updates, int64_t tokens,
+    int64_t cu_count, int64_t decay_tokens, int64_t beta_tokens, int64_t batch,
+    int64_t count_batch, int64_t activity_count, int64_t output_tokens,
+    int64_t present_batch, int64_t update_batch, int64_t key_heads,
+    int64_t value_heads, int64_t capacity, float scale);
 int wrap_gated_delta_net_state_replay(
-  RuntimeState *state, const float *source, const float *capsule,
-  const float *destination, const int64_t *metadata, float *output,
-  int64_t source_count, int64_t capsule_count, int64_t destination_count,
-  int64_t output_count);
+    RuntimeState *state, const float *source, const float *capsule,
+    const float *destination, const int64_t *metadata, float *output,
+    int64_t source_count, int64_t capsule_count, int64_t destination_count,
+    int64_t output_count);
 
 int wrap_paged_attention(RuntimeState *state, void *query, void *key,
                          void *value, void *key_cache, void *value_cache,
@@ -1983,16 +1987,16 @@ int wrap_hyper_connection_post_mix_norm(
 // hip.matmul_nbits_group, written when hip_norm_quant_supported() accepts the
 // shape and quant_block_size.
 int wrap_skip_simplified_layer_norm(
-  RuntimeState *state, void *input, void *skip, void *gamma, void *bias,
-  void *output, void *input_skip_bias_sum, int64_t input_num_elements,
-  int64_t gamma_num_elements, int64_t element_size_bytes, float epsilon,
-  void *a_quant, void *a_scale, int64_t quant_block_size);
+    RuntimeState *state, void *input, void *skip, void *gamma, void *bias,
+    void *output, void *input_skip_bias_sum, int64_t input_num_elements,
+    int64_t gamma_num_elements, int64_t element_size_bytes, float epsilon,
+    void *a_quant, void *a_scale, int64_t quant_block_size);
 
 int wrap_skip_simplified_layer_norm_typed(
     RuntimeState *state, void *input, void *skip, void *gamma, void *bias,
     void *output, void *input_skip_bias_sum, int64_t input_num_elements,
-    int64_t gamma_num_elements, int64_t data_type, float epsilon,
-    void *a_quant, void *a_scale, int64_t quant_block_size);
+    int64_t gamma_num_elements, int64_t data_type, float epsilon, void *a_quant,
+    void *a_scale, int64_t quant_block_size);
 
 // Same op with an element size per tensor (bias shares skip's); emitted when
 // they differ, e.g. an fp32 residual with fp16 skip/gamma/output, or when

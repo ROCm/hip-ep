@@ -56,7 +56,8 @@ GatedDeltaNetToHip::matchAndRewrite(mlir::Operation *op,
   }
   const auto capacity = readInt("state_update_capacity", 0);
   if (capacity < 0)
-    return rewriter.notifyMatchFailure(op, "capture capacity must be nonnegative");
+    return rewriter.notifyMatchFailure(op,
+                                       "capture capacity must be nonnegative");
   float scale = 0.0f;
   if (auto attr = op->getAttrOfType<mlir::FloatAttr>("scale")) {
     scale = static_cast<float>(attr.getValueAsDouble());
@@ -248,8 +249,7 @@ GatedDeltaNetToHip::matchAndRewrite(mlir::Operation *op,
         decayType.getElementType() != f32 || !counts || !activity ||
         !matches(counts, rewriter.getI32Type(), {batch}) ||
         !matches(activity, rewriter.getI32Type(), {1}) || !updates ||
-        !std::isfinite(scale) || scale < 0 ||
-        readInt("chunk_size", 64) != 64)
+        !std::isfinite(scale) || scale < 0 || readInt("chunk_size", 64) != 64)
       return op->emitError("unsupported packed gated-delta capture layout");
     const auto widthPerToken = numHeadsV + keyHeads * 128 + numHeadsV * 128;
     if (capacity > INT64_MAX / widthPerToken)
@@ -261,16 +261,18 @@ GatedDeltaNetToHip::matchAndRewrite(mlir::Operation *op,
     auto outputInit = createEmptyTensor(rewriter, loc, outputType, qkv);
     auto finalInit = createEmptyTensor(rewriter, loc, finalType, initialState);
     OperationState state(loc, "hip.varlen_gated_delta_net_updates");
-    state.addOperands({*ctxOrFailure, qkv, cuSeqlens, decay, beta,
-                       initialState, aLog, dtBias, counts, activity, outputInit,
-                       finalInit, createEmptyTensor(rewriter, loc, updates,
-                                                     initialState)});
+    state.addOperands(
+        {*ctxOrFailure, qkv, cuSeqlens, decay, beta, initialState, aLog, dtBias,
+         counts, activity, outputInit, finalInit,
+         createEmptyTensor(rewriter, loc, updates, initialState)});
     state.addTypes({outputType, finalType, updates});
     state.addAttribute("key_heads", rewriter.getI64IntegerAttr(keyHeads));
     state.addAttribute("value_heads", rewriter.getI64IntegerAttr(numHeadsV));
-    state.addAttribute("state_update_capacity", rewriter.getI64IntegerAttr(capacity));
-    state.addAttribute("scale", rewriter.getF32FloatAttr(
-                                   scale == 0 ? 1.0 / std::sqrt(128.0) : scale));
+    state.addAttribute("state_update_capacity",
+                       rewriter.getI64IntegerAttr(capacity));
+    state.addAttribute(
+        "scale",
+        rewriter.getF32FloatAttr(scale == 0 ? 1.0 / std::sqrt(128.0) : scale));
     rewriter.replaceOp(op, rewriter.create(state)->getResults());
     return success();
   }
@@ -325,8 +327,8 @@ struct GatedDeltaNetStateReplayToHip : RewritePattern {
     OperationState state(op->getLoc(), "hip.gated_delta_net_state_replay");
     state.addOperands(*context);
     state.addOperands(op->getOperands());
-    state.addOperands(createEmptyTensor(rewriter, op->getLoc(), output,
-                                        op->getOperand(2)));
+    state.addOperands(
+        createEmptyTensor(rewriter, op->getLoc(), output, op->getOperand(2)));
     state.addTypes(output);
     rewriter.replaceOp(op, rewriter.create(state)->getResults());
     return success();

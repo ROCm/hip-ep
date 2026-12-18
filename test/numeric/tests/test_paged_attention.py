@@ -55,24 +55,62 @@ def test_packed_bf16_attention(model_runner, tmp_path, alias_caches):
     sin = np.sin(angles).astype(bfloat16)
     q_weight, k_weight = (rng.uniform(0.5, 1.5, dim).astype(bfloat16) for _ in range(2))
     inputs = {
-        "query": packed.reshape(5, -1), "key_cache": key, "value_cache": value,
-        "cu": cu, "past": past, "table": table, "cos": cos, "sin": sin,
-        "q_weight": q_weight, "k_weight": k_weight,
+        "query": packed.reshape(5, -1),
+        "key_cache": key,
+        "value_cache": value,
+        "cu": cu,
+        "past": past,
+        "table": table,
+        "cos": cos,
+        "sin": sin,
+        "q_weight": q_weight,
+        "k_weight": k_weight,
     }
-    outputs = {"Y": (5, heads * dim), "present_key": cache_shape,
-               "present_value": cache_shape}
+    outputs = {
+        "Y": (5, heads * dim),
+        "present_key": cache_shape,
+        "present_value": cache_shape,
+    }
     node = helper.make_node(
-        "PagedAttention", ["query", "", "", "key_cache", "value_cache", "cu",
-                           "past", "table", "cos", "sin", "", "", "q_weight", "k_weight"],
-        list(outputs), domain="com.microsoft", num_heads=heads, kv_num_heads=kv_heads,
-        is_causal=0, do_rotary=1, local_window_size=window, scale=scale,
+        "PagedAttention",
+        [
+            "query",
+            "",
+            "",
+            "key_cache",
+            "value_cache",
+            "cu",
+            "past",
+            "table",
+            "cos",
+            "sin",
+            "",
+            "",
+            "q_weight",
+            "k_weight",
+        ],
+        list(outputs),
+        domain="com.microsoft",
+        num_heads=heads,
+        kv_num_heads=kv_heads,
+        is_causal=0,
+        do_rotary=1,
+        local_window_size=window,
+        scale=scale,
         qk_norm_epsilon=epsilon,
     )
     model = make_model_from_nodes(
-        [node], [helper.make_tensor_value_info(
-            name, TP.INT32 if array.dtype == np.int32 else TP.BFLOAT16, array.shape)
-            for name, array in inputs.items()],
-        [helper.make_tensor_value_info(name, TP.BFLOAT16, shape) for name, shape in outputs.items()],
+        [node],
+        [
+            helper.make_tensor_value_info(
+                name, TP.INT32 if array.dtype == np.int32 else TP.BFLOAT16, array.shape
+            )
+            for name, array in inputs.items()
+        ],
+        [
+            helper.make_tensor_value_info(name, TP.BFLOAT16, shape)
+            for name, shape in outputs.items()
+        ],
         **_OPSETS,
     )
     model.ir_version = 10
@@ -82,60 +120,92 @@ def test_packed_bf16_attention(model_runner, tmp_path, alias_caches):
 
     def rotate(row, weight, position):
         row = row.astype(np.float64)
-        normalized = (row / np.sqrt(np.mean(row**2) + epsilon) * weight.astype(np.float64))
+        normalized = (
+            row / np.sqrt(np.mean(row**2) + epsilon) * weight.astype(np.float64)
+        )
         rounded = normalized.astype(np.float32).astype(bfloat16).astype(np.float32)
-        first = (rounded * np.tile(cos[position].astype(np.float32), 2)).astype(bfloat16)
-        second = (np.roll(rounded, dim // 2) * np.tile(sin[position].astype(np.float32), 2))
+        first = (rounded * np.tile(cos[position].astype(np.float32), 2)).astype(
+            bfloat16
+        )
+        second = np.roll(rounded, dim // 2) * np.tile(
+            sin[position].astype(np.float32), 2
+        )
         second = second.astype(bfloat16).astype(np.float32)
-        second[:dim // 2] *= -1
+        second[: dim // 2] *= -1
         return (first.astype(np.float32) + second).astype(bfloat16)
 
     expected_key, expected_value = key.copy(), value.copy()
     expected = np.empty((5, heads, dim), dtype=bfloat16)
     for request, prefix in enumerate(past):
-        start, stop = cu[request:request + 2]
+        start, stop = cu[request : request + 2]
         end = prefix + stop - start
         for token in range(start, stop):
             position = prefix + token - start
             physical, offset = divmod(_slot(table, page, request, position), page)
-            expected_key[physical, offset, 0] = rotate(packed[token, heads], k_weight, position)
+            expected_key[physical, offset, 0] = rotate(
+                packed[token, heads], k_weight, position
+            )
             expected_value[physical, offset, 0] = packed[token, heads + kv_heads]
         for token in range(start, stop):
             position = prefix + token - start
-            slots = [_slot(table, page, request, item)
-                     for item in range(max(0, position - window + 1), end)]
+            slots = [
+                _slot(table, page, request, item)
+                for item in range(max(0, position - window + 1), end)
+            ]
             keys = expected_key.reshape(-1, dim)[slots].astype(np.float32)
             values = expected_value.reshape(-1, dim)[slots].astype(np.float32)
             for head in range(heads):
-                query = rotate(packed[token, head], q_weight, position).astype(np.float32)
+                query = rotate(packed[token, head], q_weight, position).astype(
+                    np.float32
+                )
                 scores = (keys @ query) * scale
                 weights = np.exp(scores - scores.max())
                 expected[token, head] = (weights @ values) / weights.sum()
 
     def bind(page_table):
         binding = session.io_binding()
-        feeds = {**inputs, "table": page_table, "key_cache": key.copy(), "value_cache": value.copy()}
-        buffers = {name: np.full(shape, -9, dtype=bfloat16) for name, shape in outputs.items()}
+        feeds = {
+            **inputs,
+            "table": page_table,
+            "key_cache": key.copy(),
+            "value_cache": value.copy(),
+        }
+        buffers = {
+            name: np.full(shape, -9, dtype=bfloat16) for name, shape in outputs.items()
+        }
         if alias_caches:
-            buffers.update(present_key=feeds["key_cache"], present_value=feeds["value_cache"])
+            buffers.update(
+                present_key=feeds["key_cache"], present_value=feeds["value_cache"]
+            )
         for name, array in feeds.items():
             if array.dtype == np.int32:
                 binding.bind_cpu_input(name, array)
             else:
-                binding.bind_ortvalue_input(name, ort.OrtValue.ortvalue_from_numpy_with_onnx_type(
-                    array.view(np.uint16), TP.BFLOAT16))
+                binding.bind_ortvalue_input(
+                    name,
+                    ort.OrtValue.ortvalue_from_numpy_with_onnx_type(
+                        array.view(np.uint16), TP.BFLOAT16
+                    ),
+                )
         for name, array in buffers.items():
-            binding.bind_ortvalue_output(name, ort.OrtValue.ortvalue_from_numpy_with_onnx_type(
-                array.view(np.uint16), TP.BFLOAT16))
+            binding.bind_ortvalue_output(
+                name,
+                ort.OrtValue.ortvalue_from_numpy_with_onnx_type(
+                    array.view(np.uint16), TP.BFLOAT16
+                ),
+            )
         return binding, feeds, buffers
 
     binding, feeds, buffers = bind(table)
     session.run_with_iobinding(binding)
     np.testing.assert_array_equal(buffers["present_key"], expected_key)
     np.testing.assert_array_equal(buffers["present_value"], expected_value)
-    np.testing.assert_allclose(buffers["Y"].astype(np.float32),
-                               expected.reshape(5, -1).astype(np.float32),
-                               rtol=2**-7, atol=1e-6)
+    np.testing.assert_allclose(
+        buffers["Y"].astype(np.float32),
+        expected.reshape(5, -1).astype(np.float32),
+        rtol=2**-7,
+        atol=1e-6,
+    )
     for invalid_page in (blocks, table[1, 1]):
         invalid = table.copy()
         invalid[0, 1] = invalid_page

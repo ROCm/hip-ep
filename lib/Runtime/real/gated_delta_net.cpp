@@ -30,52 +30,62 @@ extern "C" int wrap_varlen_causal_conv_updates(
     int64_t tokens, int64_t cuCount, int64_t batch, int64_t countBatch,
     int64_t outputTokens, int64_t presentBatch, int64_t updateBatch,
     int64_t channels, int64_t capacity) {
-  auto stream = state ? static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state))
-                      : nullptr;
-  auto *error = state ? hipdnn_ep_state_get_error_flag_device_ptr(state) : nullptr;
+  auto stream =
+      state ? static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state))
+            : nullptr;
+  auto *error =
+      state ? hipdnn_ep_state_get_error_flag_device_ptr(state) : nullptr;
   if (!stream || !error)
     return -1;
   if (!input || !weight || !cu || !bias || !past || !counts || !output ||
-      !present || !updates || tokens <= 0 || tokens > INT32_MAX ||
-      batch <= 0 || batch > 65535 || cuCount != batch + 1 ||
-      countBatch != batch || outputTokens != tokens || presentBatch != batch ||
-      updateBatch != batch || channels <= 0 || channels > INT32_MAX / 4 ||
-      capacity <= 0 || capacity > 7)
+      !present || !updates || tokens <= 0 || tokens > INT32_MAX || batch <= 0 ||
+      batch > 65535 || cuCount != batch + 1 || countBatch != batch ||
+      outputTokens != tokens || presentBatch != batch || updateBatch != batch ||
+      channels <= 0 || channels > INT32_MAX / 4 || capacity <= 0 ||
+      capacity > 7)
     return captureStatus(stream, error, -1);
-  return captureStatus(stream, error, hip_varlen_causal_conv_updates(
-      stream, input, weight, cu, bias, past, counts, output, present, updates,
-      static_cast<int>(tokens), static_cast<int>(batch), static_cast<int>(channels),
-      static_cast<int>(capacity), error));
+  return captureStatus(stream, error,
+                       hip_varlen_causal_conv_updates(
+                           stream, input, weight, cu, bias, past, counts,
+                           output, present, updates, static_cast<int>(tokens),
+                           static_cast<int>(batch), static_cast<int>(channels),
+                           static_cast<int>(capacity), error));
 }
 
 extern "C" int wrap_varlen_gated_delta_net_updates(
     RuntimeState *state, const void *qkv, const int32_t *cu, const float *decay,
-    const float *beta, const float *past, const float *aLog, const float *dtBias,
-    const int32_t *counts, const int32_t *activity, void *output,
-    float *present, float *updates, int64_t tokens, int64_t cuCount,
-    int64_t decayTokens, int64_t betaTokens, int64_t batch, int64_t countBatch,
-    int64_t activityCount, int64_t outputTokens, int64_t presentBatch,
-    int64_t updateBatch, int64_t keyHeads, int64_t valueHeads, int64_t capacity,
-    float scale) {
-  auto stream = state ? static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state))
-                      : nullptr;
-  auto *error = state ? hipdnn_ep_state_get_error_flag_device_ptr(state) : nullptr;
+    const float *beta, const float *past, const float *aLog,
+    const float *dtBias, const int32_t *counts, const int32_t *activity,
+    void *output, float *present, float *updates, int64_t tokens,
+    int64_t cuCount, int64_t decayTokens, int64_t betaTokens, int64_t batch,
+    int64_t countBatch, int64_t activityCount, int64_t outputTokens,
+    int64_t presentBatch, int64_t updateBatch, int64_t keyHeads,
+    int64_t valueHeads, int64_t capacity, float scale) {
+  auto stream =
+      state ? static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state))
+            : nullptr;
+  auto *error =
+      state ? hipdnn_ep_state_get_error_flag_device_ptr(state) : nullptr;
   if (!stream || !error)
     return -1;
   if (!qkv || !cu || !decay || !beta || !past || !aLog || !dtBias || !counts ||
       !activity || !output || !present || !updates || tokens <= 0 ||
-      tokens > INT32_MAX || batch <= 0 || batch > 65535 || cuCount != batch + 1 ||
-      decayTokens != tokens || betaTokens != tokens || outputTokens != tokens ||
-      countBatch != batch || presentBatch != batch || updateBatch != batch ||
-      activityCount != 1 || keyHeads <= 0 || valueHeads < keyHeads ||
-      valueHeads > 65535 || valueHeads % keyHeads != 0 || capacity <= 0 ||
-      capacity > 7 || !std::isfinite(scale) || scale <= 0)
+      tokens > INT32_MAX || batch <= 0 || batch > 65535 ||
+      cuCount != batch + 1 || decayTokens != tokens || betaTokens != tokens ||
+      outputTokens != tokens || countBatch != batch || presentBatch != batch ||
+      updateBatch != batch || activityCount != 1 || keyHeads <= 0 ||
+      valueHeads < keyHeads || valueHeads > 65535 ||
+      valueHeads % keyHeads != 0 || capacity <= 0 || capacity > 7 ||
+      !std::isfinite(scale) || scale <= 0)
     return captureStatus(stream, error, -1);
-  return captureStatus(stream, error, hip_varlen_gated_delta_net_updates(
-      stream, qkv, cu, decay, beta, past, aLog, dtBias, counts, activity, output,
-      present, updates, static_cast<int>(tokens), static_cast<int>(batch),
-      static_cast<int>(keyHeads), static_cast<int>(valueHeads),
-      static_cast<int>(capacity), scale, error));
+  return captureStatus(stream, error,
+                       hip_varlen_gated_delta_net_updates(
+                           stream, qkv, cu, decay, beta, past, aLog, dtBias,
+                           counts, activity, output, present, updates,
+                           static_cast<int>(tokens), static_cast<int>(batch),
+                           static_cast<int>(keyHeads),
+                           static_cast<int>(valueHeads),
+                           static_cast<int>(capacity), scale, error));
 }
 
 extern "C" int wrap_gated_delta_net_state_replay(
@@ -84,15 +94,17 @@ extern "C" int wrap_gated_delta_net_state_replay(
     int64_t source_count, int64_t capsule_count, int64_t destination_count,
     int64_t output_count) {
   auto *stream = state ? hipdnn_ep_state_get_stream(state) : nullptr;
-  auto *error = state ? hipdnn_ep_state_get_error_flag_device_ptr(state) : nullptr;
+  auto *error =
+      state ? hipdnn_ep_state_get_error_flag_device_ptr(state) : nullptr;
   if (!stream || !error)
     return -1;
   if (destination_count == output_count &&
       hip_gated_delta_net_state_replay(stream, source, capsule, destination,
-                                      output, metadata, source_count,
-                                      capsule_count, output_count, error) == 0)
+                                       output, metadata, source_count,
+                                       capsule_count, output_count, error) == 0)
     return 0;
-  (void)hipMemsetAsync(error, 0xff, sizeof(int), static_cast<hipStream_t>(stream));
+  (void)hipMemsetAsync(error, 0xff, sizeof(int),
+                       static_cast<hipStream_t>(stream));
   return -1;
 }
 

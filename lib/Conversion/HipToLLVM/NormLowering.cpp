@@ -100,10 +100,10 @@ struct RmsNormOpLowering : public ConvertOpToLLVMPattern<RmsNormOp> {
     Type elementType = inputType.getElementType();
     Type scaleElem = scaleType.getElementType();
     Type outElem = cast<MemRefType>(op.getOutput().getType()).getElementType();
-    const bool uniformBf16 = elementType.isBF16() && scaleElem.isBF16() &&
-                outElem.isBF16();
+    const bool uniformBf16 =
+        elementType.isBF16() && scaleElem.isBF16() && outElem.isBF16();
     const int64_t inDt = uniformBf16 ? HIPDNN_EP_DATATYPE_BFLOAT16
-                     : normKernelDatatype(elementType);
+                                     : normKernelDatatype(elementType);
     const int64_t scaleDt = uniformBf16 ? inDt : normKernelDatatype(scaleElem);
     const int64_t outDt = uniformBf16 ? inDt : normKernelDatatype(outElem);
     if (inDt < 0 || scaleDt < 0 || outDt < 0)
@@ -299,21 +299,17 @@ struct SkipRmsNormOpLowering : public ConvertOpToLLVMPattern<SkipRmsNormOp> {
     };
 
     FailureOr<LLVM::LLVMFuncOp> funcOp =
-        LLVM::lookupOrCreateFn(
-          rewriter, module,
-          bf16 ? "wrap_skip_simplified_layer_norm_typed"
-             : kWrapSkipSimplifiedLayerNorm,
-          paramTypes, rewriter.getI32Type());
+        LLVM::lookupOrCreateFn(rewriter, module,
+                               bf16 ? "wrap_skip_simplified_layer_norm_typed"
+                                    : kWrapSkipSimplifiedLayerNorm,
+                               paramTypes, rewriter.getI32Type());
     if (failed(funcOp))
       return failure();
 
-    SmallVector<Value> args = {statePtr,         inputPtr,
-                               skipPtr,          gammaPtr,
-                               biasPtr,          outputPtr,
-                               skipOutputPtr,    inputNumElements,
-                               gammaNumElements, format,
-                               epsilonVal,       aQuantPtr,
-                               aScalePtr,        quantBlockSizeVal};
+    SmallVector<Value> args = {
+        statePtr,   inputPtr,      skipPtr,          gammaPtr,         biasPtr,
+        outputPtr,  skipOutputPtr, inputNumElements, gammaNumElements, format,
+        epsilonVal, aQuantPtr,     aScalePtr,        quantBlockSizeVal};
 
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);

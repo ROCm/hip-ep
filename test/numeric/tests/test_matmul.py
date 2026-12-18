@@ -44,9 +44,15 @@ def test_matmul_same_shape_fp16_bf16(model_runner, tmp_path, bf16_first):
     nodes, inputs, outputs, initializers = [], [], [], []
     for index, (dtype, np_dtype) in enumerate(formats):
         inputs.append(helper.make_tensor_value_info(f"X{index}", dtype, [rows, width]))
-        outputs.append(helper.make_tensor_value_info(f"Y{index}", dtype, [rows, channels]))
-        initializers.append(numpy_helper.from_array(weights.astype(np_dtype), f"W{index}"))
-        nodes.append(helper.make_node("MatMul", [f"X{index}", f"W{index}"], [f"Y{index}"]))
+        outputs.append(
+            helper.make_tensor_value_info(f"Y{index}", dtype, [rows, channels])
+        )
+        initializers.append(
+            numpy_helper.from_array(weights.astype(np_dtype), f"W{index}")
+        )
+        nodes.append(
+            helper.make_node("MatMul", [f"X{index}", f"W{index}"], [f"Y{index}"])
+        )
     model = make_model_from_nodes(nodes, inputs, outputs, initializers=initializers)
     model.ir_version = 9
     path = tmp_path / "matmul_mixed_formats.onnx"
@@ -58,10 +64,12 @@ def test_matmul_same_shape_fp16_bf16(model_runner, tmp_path, bf16_first):
         input_bits = data.astype(np_dtype).view(np.uint16)
         output_bits = np.zeros((rows, channels), dtype=np.uint16)
         binding.bind_ortvalue_input(
-            f"X{index}", ort.OrtValue.ortvalue_from_numpy_with_onnx_type(input_bits, dtype)
+            f"X{index}",
+            ort.OrtValue.ortvalue_from_numpy_with_onnx_type(input_bits, dtype),
         )
         binding.bind_ortvalue_output(
-            f"Y{index}", ort.OrtValue.ortvalue_from_numpy_with_onnx_type(output_bits, dtype)
+            f"Y{index}",
+            ort.OrtValue.ortvalue_from_numpy_with_onnx_type(output_bits, dtype),
         )
         result_buffers.append((input_bits, output_bits, np_dtype))
     session.run_with_iobinding(binding)

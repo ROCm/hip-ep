@@ -109,14 +109,18 @@ MatMulNBitsToHip::matchAndRewrite(mlir::Operation *op,
   auto zpElemSizeAttr = rewriter.getI64IntegerAttr(zpElemSize);
 
   auto rt = mlir::cast<mlir::RankedTensorType>(op->getResult(0).getType());
-  auto activationType = mlir::cast<mlir::ShapedType>(A.getType()).getElementType();
-  auto scalesType = mlir::cast<mlir::ShapedType>(scales.getType()).getElementType();
+  auto activationType =
+      mlir::cast<mlir::ShapedType>(A.getType()).getElementType();
+  auto scalesType =
+      mlir::cast<mlir::ShapedType>(scales.getType()).getElementType();
   if (activationType.isBF16() || scalesType.isBF16()) {
     if (!activationType.isBF16() || !scalesType.isBF16() ||
         !rt.getElementType().isBF16() ||
         (bias && !mlir::cast<mlir::ShapedType>(bias.getType())
-                      .getElementType().isBF16()))
-      return rewriter.notifyMatchFailure(op, "requires uniform BF16 activation, scales, bias and output");
+                      .getElementType()
+                      .isBF16()))
+      return rewriter.notifyMatchFailure(
+          op, "requires uniform BF16 activation, scales, bias and output");
   }
 
   // Validate and detect the scales element type. ONNX MatMulNBits allows

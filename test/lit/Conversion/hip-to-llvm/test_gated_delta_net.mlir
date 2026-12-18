@@ -1,9 +1,20 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
-// RUN: hip-mlir-opt --convert-hip-to-llvm %s | FileCheck %s
-// RUN: sed 's/11xi64/1xi64/g' %s | not hip-mlir-opt --convert-hip-to-llvm 2>&1 | FileCheck %s --check-prefix=INVALID
-// INVALID: requires metadata of type tensor<11xi64> or memref<11xi64>
+// RUN: hip-mlir-opt --split-input-file --verify-diagnostics --convert-hip-to-llvm %s | FileCheck %s
+
+func.func @reject_short_replay_metadata(
+    %ctx: !hip.context, %source: memref<?xf32, 1>,
+    %capsule: memref<?xf32, 1>, %dest: memref<?xf32, 1>,
+    %metadata: memref<1xi64, 1>, %output: memref<?xf32, 1>) {
+  // expected-error @+1 {{requires metadata of type tensor<11xi64> or memref<11xi64>}}
+  "hip.gated_delta_net_state_replay"(%ctx, %source, %capsule, %dest,
+      %metadata, %output) : (!hip.context, memref<?xf32, 1>,
+      memref<?xf32, 1>, memref<?xf32, 1>, memref<1xi64, 1>, memref<?xf32, 1>) -> ()
+  return
+}
+
+// -----
 
 module {
   // CHECK-LABEL: llvm.func @gdn_capture_replay

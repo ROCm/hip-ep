@@ -468,11 +468,12 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
       b_batch_stride, transA, transB);
 }
 
-int wrap_hipblasLtMatmul_typed(RuntimeState *state, int op_state_slot, const void *A,
-                         const void *B, void *output, int64_t M, int64_t N,
-                         int64_t K, int64_t batch_count, int64_t data_type,
-                         int64_t b_batch_stride, int64_t transA,
-                         int64_t transB) {
+int wrap_hipblasLtMatmul_typed(RuntimeState *state, int op_state_slot,
+                               const void *A, const void *B, void *output,
+                               int64_t M, int64_t N, int64_t K,
+                               int64_t batch_count, int64_t data_type,
+                               int64_t b_batch_stride, int64_t transA,
+                               int64_t transB) {
   OP_PROFILE(
       "matmul",
       [&] {
@@ -521,10 +522,9 @@ int wrap_hipblasLtMatmul_typed(RuntimeState *state, int op_state_slot, const voi
   // give, which a GEMM does not promise. Rows are contiguous only without
   // transA.
   if (data_type == HIPDNN_EP_DATATYPE_HALF && M >= 1 &&
-      M <= hipdnn_ep_matmul_gemv_max_m() &&
-      (M == 1 || (!transA && N <= 512)) && batch_count == 1 && !transB &&
-      N > 0 && N <= 16384 && K > 0 && K <= 8192 && N % 8 == 0 &&
-      reinterpret_cast<uintptr_t>(B) % 16 == 0) {
+      M <= hipdnn_ep_matmul_gemv_max_m() && (M == 1 || (!transA && N <= 512)) &&
+      batch_count == 1 && !transB && N > 0 && N <= 16384 && K > 0 &&
+      K <= 8192 && N % 8 == 0 && reinterpret_cast<uintptr_t>(B) % 16 == 0) {
     RUNTIME_DEBUG_LOG("[REAL] wrap_hipblasLtMatmul: GEMV N=%lld K=%lld\n",
                       (long long)N, (long long)K);
     OP_ROCTX_MARK("hip_ep.op.matmul.run.gemv");

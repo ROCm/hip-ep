@@ -68,13 +68,16 @@ PagedAttentionToHip::matchAndRewrite(mlir::Operation *op,
     };
     const auto stringMatches = [&](StringRef name, StringRef expected) {
       auto attr = op->getAttrOfType<StringAttr>(name);
-      return !attr || attr.getValue().rtrim('\0').empty() || attr.getValue() == expected;
+      return !attr || attr.getValue().rtrim('\0').empty() ||
+             attr.getValue() == expected;
     };
     const auto typeAt = [&](unsigned index) {
       Value value = getOptionalOperand(index);
-      return value ? dyn_cast<RankedTensorType>(value.getType()) : RankedTensorType{};
+      return value ? dyn_cast<RankedTensorType>(value.getType())
+                   : RankedTensorType{};
     };
-    const auto matches = [](RankedTensorType type, Type element, ArrayRef<int64_t> shape) {
+    const auto matches = [](RankedTensorType type, Type element,
+                            ArrayRef<int64_t> shape) {
       if (!type || type.getElementType() != element ||
           type.getRank() != static_cast<int64_t>(shape.size()))
         return false;
@@ -83,7 +86,8 @@ PagedAttentionToHip::matchAndRewrite(mlir::Operation *op,
           return false;
       return true;
     };
-    const auto heads = integer("num_heads", 0), kvHeads = integer("kv_num_heads", 0);
+    const auto heads = integer("num_heads", 0),
+               kvHeads = integer("kv_num_heads", 0);
     const auto window = integer("local_window_size", -1);
     const auto scale = floating("scale", 0.08838834765);
     const auto epsilon = floating("qk_norm_epsilon", 1e-6);
@@ -92,39 +96,45 @@ PagedAttentionToHip::matchAndRewrite(mlir::Operation *op,
     auto cache = typeAt(3);
     if (op->getNumResults() != 3 || heads <= 0 || heads > 65535 ||
         kvHeads <= 0 || kvHeads > heads || heads + kvHeads > 65535 ||
-        heads % kvHeads != 0 || window <= 0 ||
-        !std::isfinite(scale) || scale < 0 || !std::isfinite(epsilon) || epsilon <= 0 ||
+        heads % kvHeads != 0 || window <= 0 || !std::isfinite(scale) ||
+        scale < 0 || !std::isfinite(epsilon) || epsilon <= 0 ||
         integer("is_causal", 1) != 0 || integer("do_rotary", 0) != 1 ||
-        integer("rotary_interleaved", 0) != 0 || integer("rotary_offset", 0) != 0 ||
-        integer("kv_cache_residual_bits", 0) != 0 || floating("softcap", 0) != 0 ||
+        integer("rotary_interleaved", 0) != 0 ||
+        integer("rotary_offset", 0) != 0 ||
+        integer("kv_cache_residual_bits", 0) != 0 ||
+        floating("softcap", 0) != 0 ||
         (integer("v_head_size", 0) != 0 && integer("v_head_size", 0) != 128) ||
         !stringMatches("kv_cache_layout", "SEPARATE") ||
         !stringMatches("k_cache_dtype", "bfloat16") ||
         !stringMatches("v_cache_dtype", "bfloat16") ||
-        !stringMatches("k_quant_type", "NONE") || !stringMatches("v_quant_type", "NONE") ||
-        !stringMatches("qk_rotation", "NONE") || !stringMatches("v_rotation", "NONE") ||
+        !stringMatches("k_quant_type", "NONE") ||
+        !stringMatches("v_quant_type", "NONE") ||
+        !stringMatches("qk_rotation", "NONE") ||
+        !stringMatches("v_rotation", "NONE") ||
         !matches(packedType, bf16, {-1, (heads + 2 * kvHeads) * 128}) ||
         !matches(cache, bf16, {-1, -1, kvHeads, 128}) || typeAt(4) != cache ||
         !matches(typeAt(5), i32, {-1}) || !matches(typeAt(6), i32, {-1}) ||
-        !matches(typeAt(7), i32, {-1, -1}) || !matches(typeAt(8), bf16, {-1, 64}) ||
-        typeAt(9) != typeAt(8) || !matches(typeAt(12), bf16, {128}) ||
-        !matches(typeAt(13), bf16, {128}))
+        !matches(typeAt(7), i32, {-1, -1}) ||
+        !matches(typeAt(8), bf16, {-1, 64}) || typeAt(9) != typeAt(8) ||
+        !matches(typeAt(12), bf16, {128}) || !matches(typeAt(13), bf16, {128}))
       return op->emitError("unsupported packed BF16 PagedAttention geometry");
     for (unsigned index : {1u, 2u, 10u, 11u, 14u, 15u, 16u})
       if (getOptionalOperand(index))
-        return op->emitError("unsupported optional packed BF16 PagedAttention input");
+        return op->emitError(
+            "unsupported optional packed BF16 PagedAttention input");
     auto output = dyn_cast<RankedTensorType>(op->getResult(0).getType());
     if (!matches(output, bf16, {-1, heads * 128}) ||
         output.getDimSize(0) != packedType.getDimSize(0) ||
-        op->getResult(1).getType() != cache || op->getResult(2).getType() != cache)
+        op->getResult(1).getType() != cache ||
+        op->getResult(2).getType() != cache)
       return op->emitError("invalid packed BF16 PagedAttention result types");
     OperationState state(loc, "hip.paged_attention_bf16");
     state.addOperands(context);
     for (unsigned index : {0u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 12u, 13u})
       state.addOperands(op->getOperand(index));
     for (unsigned index : {0u, 3u, 4u})
-      state.addOperands(createEmptyTensor(rewriter, loc,
-                                        index ? cache : output, op->getOperand(index)));
+      state.addOperands(createEmptyTensor(rewriter, loc, index ? cache : output,
+                                          op->getOperand(index)));
     state.addTypes({output, cache, cache});
     state.addAttribute("num_heads", rewriter.getI64IntegerAttr(heads));
     state.addAttribute("kv_num_heads", rewriter.getI64IntegerAttr(kvHeads));

@@ -452,10 +452,10 @@ mlir::LogicalResult VarlenCausalConvWithStateToHip::matchAndRewrite(
   mlir::Value context = *ctxOrFailure;
   mlir::Location loc = op->getLoc();
 
-  auto capacityAttr = op->getAttrOfType<mlir::IntegerAttr>("state_update_capacity");
+  auto capacityAttr =
+      op->getAttrOfType<mlir::IntegerAttr>("state_update_capacity");
   const auto capacity = capacityAttr ? capacityAttr.getInt() : 0;
-  if (capacity < 0 ||
-      op->getNumOperands() != (capacity ? 6u : 5u) ||
+  if (capacity < 0 || op->getNumOperands() != (capacity ? 6u : 5u) ||
       op->getNumResults() != (capacity ? 3u : 2u))
     return rewriter.notifyMatchFailure(
         op, "invalid VarlenCausalConvWithState capture signature");
@@ -502,15 +502,10 @@ mlir::LogicalResult VarlenCausalConvWithStateToHip::matchAndRewrite(
   auto finalType =
       mlir::cast<mlir::RankedTensorType>(op->getResult(1).getType());
 
-  mlir::Value outputInit = createEmptyTensor(rewriter, loc, outputType, input);
-  // Whether the caller binds final_state to initial_state's allocation is a
-  // runtime decision, so the IR keeps them as distinct values.
-  mlir::Value finalInit =
-      createEmptyTensor(rewriter, loc, finalType, initialState);
-
   if (capacity) {
     const auto f16 = rewriter.getF16Type();
-    const auto channels = inputType.getRank() == 2 ? inputType.getDimSize(1) : 0;
+    const auto channels =
+        inputType.getRank() == 2 ? inputType.getDimSize(1) : 0;
     auto matches = [](Value value, Type element, ArrayRef<int64_t> shape) {
       auto type = dyn_cast<RankedTensorType>(value.getType());
       if (!type || type.getElementType() != element ||
@@ -525,22 +520,34 @@ mlir::LogicalResult VarlenCausalConvWithStateToHip::matchAndRewrite(
     auto updates = dyn_cast<RankedTensorType>(op->getResult(2).getType());
     if (channels <= 0 || !inputType.getElementType().isF16() ||
         !matches(weight, f16, {channels, 1, 4}) || !bias ||
-        !matches(bias, f16, {channels}) || !matches(initialState, f16, {-1, channels, 3}) ||
+        !matches(bias, f16, {channels}) ||
+        !matches(initialState, f16, {-1, channels, 3}) ||
         !matches(cumulative, rewriter.getI32Type(), {-1}) ||
-        !matches(counts, rewriter.getI32Type(), {-1}) || outputType != inputType ||
-        finalType != stateType || !matches(op->getResult(2), f16, {-1, capacity, channels}) ||
+        !matches(counts, rewriter.getI32Type(), {-1}) ||
+        outputType != inputType || finalType != stateType ||
+        !matches(op->getResult(2), f16, {-1, capacity, channels}) ||
         activation != "silu" || dilation != 1)
-      return op->emitError("unsupported packed causal convolution capture layout");
+      return rewriter.notifyMatchFailure(
+          op, "unsupported packed causal convolution capture layout");
+    auto outputInit = createEmptyTensor(rewriter, loc, outputType, input);
+    auto finalInit = createEmptyTensor(rewriter, loc, finalType, initialState);
     OperationState state(loc, "hip.varlen_causal_conv_updates");
-    state.addOperands({context, input, weight, cumulative, bias, initialState,
-                       counts, outputInit, finalInit,
-                       createEmptyTensor(rewriter, loc, updates, initialState)});
+    state.addOperands(
+        {context, input, weight, cumulative, bias, initialState, counts,
+         outputInit, finalInit,
+         createEmptyTensor(rewriter, loc, updates, initialState)});
     state.addTypes({outputType, finalType, updates});
-    state.addAttribute("state_update_capacity", rewriter.getI64IntegerAttr(capacity));
+    state.addAttribute("state_update_capacity",
+                       rewriter.getI64IntegerAttr(capacity));
     rewriter.replaceOp(op, rewriter.create(state)->getResults());
     return success();
   }
 
+  mlir::Value outputInit = createEmptyTensor(rewriter, loc, outputType, input);
+  // Whether the caller binds final_state to initial_state's allocation is a
+  // runtime decision, so the IR keeps them as distinct values.
+  mlir::Value finalInit =
+      createEmptyTensor(rewriter, loc, finalType, initialState);
   mlir::SmallVector<mlir::Value> operands = {context, input, weight,
                                              cumulative};
   if (bias)

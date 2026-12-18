@@ -4462,13 +4462,15 @@ LogicalResult GatedDeltaNetStateReplayOp::verify() {
   auto metadata = dyn_cast<ShapedType>(getMetadata().getType());
   if (!metadata || !metadata.hasRank() || metadata.getRank() != 1 ||
       metadata.getDimSize(0) != 11 || !metadata.getElementType().isInteger(64))
-    return emitOpError("requires metadata of type tensor<11xi64> or memref<11xi64>");
-  for (Value buffer : {getSourceState(), getCapsule(), getDestinationState(),
-                       getOutput()}) {
+    return emitOpError(
+        "requires metadata of type tensor<11xi64> or memref<11xi64>");
+  for (Value buffer :
+       {getSourceState(), getCapsule(), getDestinationState(), getOutput()}) {
     auto shape = dyn_cast<ShapedType>(buffer.getType());
     if (!shape || !shape.hasRank() || shape.getRank() != 1 ||
         !shape.getElementType().isF32())
-      return emitOpError("requires flat FP32 state, capsule and output buffers");
+      return emitOpError(
+          "requires flat FP32 state, capsule and output buffers");
   }
   auto destination = cast<ShapedType>(getDestinationState().getType());
   auto output = cast<ShapedType>(getOutput().getType());
@@ -4493,12 +4495,14 @@ MutableOperandRange PagedAttentionBf16Op::getDpsInitsMutable() {
 }
 
 void PagedAttentionBf16Op::getEffects(
-    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>> &effects) {
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
   emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
 }
 
 void VarlenCausalConvUpdatesOp::getEffects(
-    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>> &effects) {
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
   emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
 }
 
@@ -4507,7 +4511,8 @@ MutableOperandRange VarlenGatedDeltaNetUpdatesOp::getDpsInitsMutable() {
 }
 
 void VarlenGatedDeltaNetUpdatesOp::getEffects(
-    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>> &effects) {
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
   emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
 }
 

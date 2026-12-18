@@ -125,18 +125,18 @@ struct GatedDeltaNetStateReplayLowering
     : ConvertOpToLLVMPattern<GatedDeltaNetStateReplayOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
 
-  LogicalResult matchAndRewrite(
-      GatedDeltaNetStateReplayOp op, OpAdaptor adaptor,
-      ConversionPatternRewriter &rewriter) const override {
+  LogicalResult
+  matchAndRewrite(GatedDeltaNetStateReplayOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
     Location loc = op.getLoc();
     SmallVector<Type> types(6, getPtrType());
     SmallVector<Value> args{adaptor.getCtx()};
     for (Value operand : adaptor.getOperands().drop_front())
       args.push_back(extractContiguousMemRefPtr(operand, rewriter, loc));
     for (unsigned index : {1u, 2u, 3u, 5u}) {
-      args.push_back(getMemRefDimSize(
-          cast<MemRefType>(op->getOperand(index).getType()), 0,
-          adaptor.getOperands()[index], rewriter, loc));
+      args.push_back(
+          getMemRefDimSize(cast<MemRefType>(op->getOperand(index).getType()), 0,
+                           adaptor.getOperands()[index], rewriter, loc));
       types.push_back(rewriter.getI64Type());
     }
     auto function = LLVM::lookupOrCreateFn(
@@ -155,9 +155,9 @@ struct CompactCaptureLowering : ConvertOpToLLVMPattern<Op> {
   using ConvertOpToLLVMPattern<Op>::ConvertOpToLLVMPattern;
   using OpAdaptor = typename Op::Adaptor;
 
-  LogicalResult matchAndRewrite(
-      Op op, OpAdaptor adaptor,
-      ConversionPatternRewriter &rewriter) const override {
+  LogicalResult
+  matchAndRewrite(Op op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
     constexpr bool convolution = std::is_same_v<Op, VarlenCausalConvUpdatesOp>;
     Location loc = op.getLoc();
     SmallVector<Type> types(op->getNumOperands(), this->getPtrType());
@@ -172,8 +172,9 @@ struct CompactCaptureLowering : ConvertOpToLLVMPattern<Op> {
     };
     const auto integer = [&](int64_t value) {
       types.push_back(rewriter.getI64Type());
-      args.push_back(LLVM::ConstantOp::create(
-          rewriter, loc, rewriter.getI64Type(), rewriter.getI64IntegerAttr(value)));
+      args.push_back(
+          LLVM::ConstantOp::create(rewriter, loc, rewriter.getI64Type(),
+                                   rewriter.getI64IntegerAttr(value)));
     };
     if constexpr (convolution) {
       for (unsigned operand : {1u, 3u, 5u, 6u, 7u, 8u, 9u})
