@@ -43,7 +43,7 @@ struct TransposeOpLowering : public ConvertOpToLLVMPattern<TransposeOp> {
     if (!elemType.isIntOrFloat())
       return rewriter.notifyMatchFailure(
           op, "unsupported element type for transpose");
-    int64_t elemSizeBytes = elemType.getIntOrFloatBitWidth() / 8;
+    int64_t elemSizeBytes = getElementSizeBytes(elemType);
     if (elemSizeBytes <= 0)
       return rewriter.notifyMatchFailure(op, "unsupported element bit width");
 
