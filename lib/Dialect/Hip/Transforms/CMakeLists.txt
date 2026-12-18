@@ -75,6 +75,10 @@ add_library(HipDialectTransforms STATIC
   HoistPointwiseOverViews.cpp
   WinogradConv.cpp
   WinogradGuardInputs.cpp
+  # hip.winograd_conv configuration, shared by the rocMLIR flow and the
+  # default flow. The kernels themselves are compiled ahead of time into
+  # custom_kernels_<arch> (lib/Runtime/Kernels/hip/winograd).
+  WinogradKernel.cpp
   MaterializeHostScalars.cpp
   OptimizeMemRefs.cpp
   Pipelines.cpp

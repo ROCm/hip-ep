@@ -12,13 +12,16 @@ It needs WMMA, so it exists for gfx1151 and the gfx12 family only. gfx1151 runs
 Winograd by default; the gfx12 family only with `HIPDNN_EP_WINOGRAD=1`, and that
 path is untested (no CI slice ships gfx12). `HIPDNN_EP_WINOGRAD=0` turns it off.
 
+The default (non-rocMLIR) flow runs the same kernel when `HIPDNN_EP_WINOGRAD=1`
+is set; there it is opt-in (see "Default flow").
+
 ## Pipeline
 
 1. `hip-winograd-conv` (first in the rocMLIR fusion passes) rewrites an
    eligible `hip.conv`, with the activation and residual tail that alone
    consume it, into `hip.winograd_conv`.
 2. After the fusion passes, `assignWinogradConfigs`
-   (`lib/Compiler/WinogradKernel.cpp`) records each op's configuration
+   (`lib/Dialect/Hip/Transforms/WinogradKernel.cpp`) records each op's configuration
    (`waves`, `fold_at_end`, `full_transform`), `shape_class` and
    `input_guard_bytes` (16).
 3. After bufferization, `hip-winograd-guard-inputs` makes sure each conv's
@@ -30,6 +33,46 @@ path is untested (no CI slice ships gfx12). `HIPDNN_EP_WINOGRAD=0` turns it off.
    scaled, see "Value range"),
    kept in the op state. Each call then launches the instance through
    `hip_winograd_f23_conv_f16`. Nothing is built or timed at compile time.
+
+## Default flow
+
+Steps 3 and 4 (the input guard, the lowering, the runtime call and the
+kernels) are shared by both flows; only the rewrite differs. With
+`HIPDNN_EP_WINOGRAD=1`, the default flow adds `hip-winograd-conv` to the
+ONNX-to-HIP tail, after `hip-fold-batchnorm` (which rewrites conv filters) and
+before `hip-externalize-constants` (the pass takes only a `hip.constant`
+filter), with two options the rocMLIR flow leaves off:
+
+- `resize-input`: a conv that reads a `hip.resize` is rewritten too. The
+  default flow runs the resize as its own kernel either way, so the reason to
+  keep such a conv on rocMLIR (which reads the upsample as a view) does not
+  apply. A transpose, reshape or slice input still keeps the conv.
+- `assign-configs`: the pass assigns each new op's configuration
+  (`assignWinogradConfigs`) itself, since no later step of this flow does.
+
+The default flow has no compile-time device query, so Winograd is opt-in
+there: `HIPDNN_EP_WINOGRAD` unset or off leaves every conv on the default
+conv kernels. Set it only on gfx1151; on a GPU without the instances the
+first Winograd launch fails. The flag and the gate are recorded in the
+artifact target (`hip+winograd=<gate>`), so a cached artifact built with
+another setting is refused rather than reused.
+
+`HIPDNN_EP_WINOGRAD_GATE` picks the gate:
+
+- `default` (the default): `isProfitableDefaultFlow` keeps a convolution on
+  `hip.conv` when both channel counts are at least 512 and both spatial
+  dimensions are at least 256. It admits the other eligible convolutions.
+- `mixed8`: applies `default` and also leaves two batch-2 shapes on `hip.conv`:
+  8x8 inputs with 1280 or 2560 channels and 1280 output channels. This also
+  leaves any residual add outside Winograd. Use `HIPDNN_EP_WINOGRAD=1` and
+  `HIPDNN_EP_WINOGRAD_GATE=mixed8` together on gfx1151 with the tuned
+  `window3x3` kernel. The gate does not detect or force a particular runtime
+  kernel: `wrap_conv` still dispatches these shapes. Without the tuned kernel,
+  prefer `default`. Use separate caches when comparing gates.
+- `rocmlir`: `isProfitable`, measured against the tuned rocMLIR conv. On the
+  default flow it keeps most of the convs where Winograd would win.
+- `none`: every eligible conv, to time the kernel against the default
+  kernels.
 
 ## Ahead-of-time instances
 
@@ -164,7 +207,8 @@ with a spatial side of at most 32. There is no accuracy gate: on real inputs
 Winograd moves model outputs by about as much as any other exact fp16 conv
 path.
 
-The rule (`pickWinogradInstance` in `lib/Compiler/WinogradKernel.cpp`) then
+The rule (`pickWinogradInstance` in
+`lib/Dialect/Hip/Transforms/WinogradKernel.cpp`) then
 picks the instance of each admitted conv by shape alone: `4,1,0` by default,
 `8,1,0` when N * C * K is 1.5M or more. `WinogradRuleUnit`
 (`test/unit/test_winograd_rule.cpp`) pins its picks.
@@ -209,7 +253,9 @@ of `+inf` is `+inf` and ReLU of `-inf` is 0.
 
 | Variable | Effect |
 |---|---|
-| `HIPDNN_EP_WINOGRAD` | unset: on for gfx1151; `0`: off; otherwise on wherever the kernels exist (gfx12 opt-in) |
+| `HIPDNN_EP_WINOGRAD` | rocMLIR flow: unset: on for gfx1151; `0`: off; otherwise on wherever the kernels exist (gfx12 opt-in). Default flow: on only when set and on (gfx1151 only) |
+| `HIPDNN_EP_WINOGRAD_GATE` | Default flow: the gate, `default` (default), `mixed8`, `rocmlir` or `none` |
+| `HIPDNN_EP_WINOGRAD_VERBOSE` | Default flow: print one `[winograd] config` line per distinct conv to stderr |
 
 Winograd changes which convolutions run as rocMLIR kernels, so the artifact
 target gets a `+winograd` suffix.
@@ -229,7 +275,9 @@ No switch forces an instance; the tests reach each one through the shape.
   Winograd conv skips when the compiled IR has none (a GPU without the
   kernels), and fails instead when the variable is set on or `ROCK_ARCH`
   names gfx1151.
-- LIT: `--hip-winograd-conv=fuse-residual=false` leaves the residual tail as
+- LIT: `test/lit/Transforms/test_winograd_default_flow.mlir` checks the two
+  `mixed8` exceptions, nearby shapes and the shared large-map exclusion.
+  `--hip-winograd-conv=fuse-residual=false` leaves the residual tail as
   separate ops (`test/lit/Transforms/test_winograd_residual.mlir`); the
   lowering test writes the configuration and `shape_class` on the op
   (`test/lit/Conversion/hip-to-llvm/test_winograd_conv.mlir`).
@@ -241,4 +289,5 @@ No switch forces an instance; the tests reach each one through the shape.
   second residual level, a tail of a conv outside the class): they stay
   separate ops after the `hip.winograd_conv`.
 - An activation on the conv input (prologue).
-- The default (non-rocMLIR) pipeline.
+- Default flow: a device query that would let it turn Winograd on for gfx1151
+  by default. Its gate is fitted to SD-family shapes only.

@@ -7,7 +7,10 @@
 // The Winograd F(2x2, 3x3) conv kernels (lib/Runtime/Kernels/hip/winograd)
 // are compiled ahead of time into custom_kernels_<arch> with the shape as
 // kernel arguments, one instance per configuration. The compiler only picks
-// each conv's configuration.
+// each conv's configuration. The implementation lives in the HIP dialect
+// transforms (lib/Dialect/Hip/Transforms/WinogradKernel.cpp) so that both the
+// rocMLIR flow (CompilerDriver) and the default flow (hip-winograd-conv with
+// assign-configs) can use it.
 //
 //===----------------------------------------------------------------------===//
 
@@ -45,12 +48,13 @@ struct WinogradConfig {
 WinogradConfig pickWinogradInstance(int64_t n, int64_t c, int64_t k, int64_t h,
                                     int64_t w);
 
-/// Record the configuration and the input guard of every hip.winograd_conv in
-/// `module`: the configuration already on the op (waves != 0), else
+/// Record the configuration and the input guard of every hip.winograd_conv
+/// nested in `root` (a module, or one function when called from a function
+/// pass): the configuration already on the op (waves != 0), else
 /// pickWinogradInstance; a residual conv takes a residual instance. Every op
 /// may run its shape-class instance (`shape_class`). With `log`, one
 /// "[winograd] config" line per distinct conv (shape and epilogue).
-void assignWinogradConfigs(ModuleOp module, llvm::raw_ostream *log);
+void assignWinogradConfigs(Operation *root, llvm::raw_ostream *log);
 
 } // namespace mlir::hip
 
