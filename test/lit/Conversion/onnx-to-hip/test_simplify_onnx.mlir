@@ -17,7 +17,7 @@
 //   * f64 tensors inside a function whose signature has none are demoted to
 //     f32 (values, constants, cast dtype attributes); identity casts are
 //     forwarded. Functions with f64 at the boundary or a non-inline f64
-//     constant are left alone, and demote-f64=false disables the rewrite.
+//     constant are left alone.
 //
 // The pass is pure ONNX-dialect, so the RUN line invokes it standalone (no
 // --hip-add-context-arg). The end-to-end chain through convert-onnx-to-hip
@@ -25,7 +25,6 @@
 // ============================================================================
 
 // RUN: hip-mlir-opt --simplify-onnx %s | FileCheck %s
-// RUN: hip-mlir-opt --simplify-onnx=demote-f64=false %s | FileCheck %s --check-prefix=KEEP
 
 module {
   // -------------------------------------------------------------------------
@@ -112,11 +111,6 @@ module {
   // CHECK: "onnx.Sqrt"({{.*}}) : (tensor<2x1xf32>) -> tensor<2x1xf32>
   // CHECK: "onnx.Div"({{.*}}) : (tensor<2x8xf32>, tensor<2x1xf32>) -> tensor<2x8xf32>
   // CHECK: "onnx.Cast"(%{{.*}}) {to = 10 : si64} : (tensor<2x8xf32>) -> tensor<2x8xf16>
-
-  // With demote-f64=false the body keeps double precision.
-  // KEEP-LABEL: func.func @demote_f64_body
-  // KEEP: "onnx.Cast"(%{{.*}}) {to = 11 : si64} : (tensor<2x8xf16>) -> tensor<2x8xf64>
-  // KEEP: "onnx.Pow"({{.*}}) : (tensor<2x8xf64>, tensor<f64>) -> tensor<2x8xf64>
 
   // -------------------------------------------------------------------------
   // Case 6: an f32 -> f64 -> f32 round trip collapses: both casts become

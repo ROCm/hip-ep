@@ -277,8 +277,7 @@ struct SimplifyOnnxPass : public impl::SimplifyOnnxPassBase<SimplifyOnnxPass> {
 
       // ===== Per-op simplifiers (add new ones here; one line per op) =====
       simplifyCastLike(funcOp);
-      if (demoteF64)
-        demoteF64ToF32(funcOp);
+      demoteF64ToF32(funcOp);
       // simplifyEyeLike(funcOp);
       // simplifyRandomNormalLike(funcOp);
 
