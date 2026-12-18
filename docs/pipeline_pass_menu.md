@@ -219,6 +219,8 @@ the selected perfConfig string are printed only with `--verbose`.
 | `hip-split-duplicate-dps-inits` | func.func | De-alias DPS init operands that CSE merged onto one `tensor.empty`, so an op that reads back its own outputs (e.g. `hip.gqa` present K/V) does not share a buffer (pre-bufferize). |
 | `hip-recognize-permutation` | func.func | Replace a group of static `tensor.extract_slice`, `tensor.insert_slice`, reshapes, `hip.transpose` and `hip.concat` ops that read one tensor and end in one op, each op read only by the group, by reshapes around at most one `hip.transpose` when the group only permutes the tensor: the group is followed element by element at compile time and its result must be the tensor reshaped with its axes permuted. A split into equal pieces stacked on a new axis and transposed (an exported layout change) becomes one transpose. Applied when the group copies at least twice, or once and the result is a plain reshape; tensors up to 2^24 elements. Runs at the end of the shared head, after the `AfterConvertOnnxToHip` slot. |
 | `hip-resolve-tensor-dims` | func.func | Fold `tensor.dim` of reshape chains into root-dim arithmetic (pre-bufferize). |
+| `hip-fold-qdq-to-quant-types` | func.func | HIP Graph Dialect: fold the Q/DQ around any quant-capable op (`HipQuantCapableOpInterface`: add, matmul, gemm) into `!quant.uniform` element types: `DQ(inputs) -> op -> Q` becomes the op on quant tensors, retyped in place with `hip.storage_cast` at the edges. Per-tensor Q/DQ only; no kernel check. Runs just before `hip-fusion-transform`. See [design/hip-graph-dialect.md](design/hip-graph-dialect.md). |
+| `hip-legalize-quant-types` | func.func | HIP Graph Dialect: record every `hip.add`, `hip.matmul` and `hip.gemm`'s element types in `quant_types` (quantized or not) and retype quantized tensors to storage integers, since memrefs cannot hold quant types (pre-bufferize). Lowering reads `quant_types` to pick the quantized kernel. See [design/hip-graph-dialect.md](design/hip-graph-dialect.md). |
 | `hip-loop-body-to-out-params` | module | Promote outlined loop bodies to the out-param ABI. |
 | `hip-use-output-allocator` | func.func | Rewrite returned `memref.alloc` → `hip.alloc_output` (graph outputs become EP/runtime-owned, not pooled or deallocated). |
 | `hip-fix-loop-accumulator-offset` | func.func | Rewrite frozen Concat-accumulator offsets in loop bodies to iter-driven offsets. |
@@ -367,6 +369,7 @@ ONNX → HIP  (buildOnnxToHipPipeline)
                                            runs the same pass in its own head)
   func.func(hip-fold-constant-extracts)
   hip-infer-shapes
+  func.func(hip-fold-qdq-to-quant-types)  (Q/DQ -> quant types, per-tensor)
   hip-fusion-transform               (must precede externalization: its patterns
                                       read hip.constant payloads)
   func.func(hip-merge-sibling-matmuls{require-kernel-readers=false decode-gemv-only})
@@ -382,6 +385,7 @@ ONNX → HIP  (buildOnnxToHipPipeline)
                                       to hip.reduce_mean)
   func.func(hip-split-duplicate-dps-inits)
   func.func(hip-resolve-tensor-dims)
+  func.func(hip-legalize-quant-types) (quant types -> `quant_types` attribute)
   «slot: BeforeBufferization»
   verify no hip.constant carriers survive
   one-shot-bufferize

@@ -14,6 +14,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/Quant/IR/Quant.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/DialectImplementation.h"
@@ -22,6 +23,7 @@
 #include "mlir/IR/SymbolTable.h"
 
 #include "HipShapeUtilsInternal.h"
+#include "hip/Dialect/Hip/IR/HipGraphDialect.h"
 #include "hip/Dialect/Hip/IR/HipShapeUtils.h"
 
 #include <cmath>
@@ -1052,6 +1054,7 @@ void QAddOp::getEffects(
 }
 
 //===----------------------------------------------------------------------===//
+//===----------------------------------------------------------------------===//
 // QMulOp: ins(lhs, rhs), outs(output)
 // Quantized elementwise mul with integrated QDQ scales and zero points
 //===----------------------------------------------------------------------===//
@@ -1474,11 +1477,13 @@ LogicalResult MatmulOp::verify() {
       return emitOpError("bias with a rank > 2 A requires transA = 0");
     if (biasType.getRank() != 1)
       return emitOpError("bias must be rank 1");
-    // The lowering reads every operand with A's element type.
+    // The float lowering reads every operand with A's element type. Quantized
+    // operands each carry their own scale; verifyQuantTypes checks them.
     Type elemType = biasType.getElementType();
-    if (elemType != aType.getElementType() ||
-        elemType != bType.getElementType() ||
-        elemType != cast<ShapedType>(getOutput().getType()).getElementType())
+    if (!isQuantizedOp(*this) &&
+        (elemType != aType.getElementType() ||
+         elemType != bType.getElementType() ||
+         elemType != cast<ShapedType>(getOutput().getType()).getElementType()))
       return emitOpError("bias element type ")
              << elemType
              << " must match the element type of A, B and the output";
@@ -1499,8 +1504,9 @@ LogicalResult MatmulOp::verify() {
 Value MatmulOp::generateOpStateInit(OpBuilder &builder, Location loc,
                                     Value statePtr, int32_t slot) {
   // Must match the kernel the lowering picks: wrap_gemm reads a GemmState.
-  StringRef ctor = getBias() ? "hipdnn_ep_op_state_construct_gemm"
-                             : "hipdnn_ep_op_state_construct_matmul";
+  StringRef ctor = getBias() && !isQuantizedOp(*this)
+                       ? "hipdnn_ep_op_state_construct_gemm"
+                       : "hipdnn_ep_op_state_construct_matmul";
   return emitOpStateConstruct(builder, loc, statePtr, slot, ctor, {});
 }
 
