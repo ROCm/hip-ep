@@ -63,6 +63,19 @@ FailureOr<SmallVector<int64_t>> getReductionAxes(Torch::AtenProdDimIntOp op) {
 
 // The extents of `like` with every axis in `axes` set to 1, as the kept shape
 // of a reduction that keeps its dimensions.
+/// The destination of a reduction of `input` over `axes` with `element`
+/// results. A dynamic result extent is read from the input; static shapes give
+/// the plain tensor.empty.
+FailureOr<Value> reductionInit(OpBuilder &builder, Location loc, Value input,
+                               ArrayRef<int64_t> axes, bool keepDims,
+                               ArrayRef<int64_t> shape, Type element) {
+  if (cast<RankedTensorType>(input.getType()).hasStaticShape())
+    return Value(tensor::EmptyOp::create(builder, loc, shape, element));
+  return hip::createReductionEmptyTensor(builder, loc,
+                                         RankedTensorType::get(shape, element),
+                                         input, axes, keepDims, 0);
+}
+
 Value emptyWithUnitAxes(OpBuilder &builder, Location loc, Value like,
                         ArrayRef<int64_t> axes, Type element) {
   auto type = cast<RankedTensorType>(like.getType());
@@ -315,11 +328,11 @@ class MaxAllLowering : public OpConversionPattern<TorchOp> {
     auto result =
         this->getTypeConverter()->template convertType<RankedTensorType>(
             op.getResult());
-    if (!source || !source.hasStaticShape() || !result || result.getRank() ||
+    if (!source || !result || result.getRank() ||
         source.getElementType() != result.getElementType() ||
         (!source.getElementType().isF16() && !source.getElementType().isF32()))
       return rewriter.notifyMatchFailure(
-          op, "requires a static floating-point reduction");
+          op, "requires a floating-point reduction to a scalar");
     if (source.getRank() == 0) {
       rewriter.replaceOp(op, input);
       return success();
@@ -328,6 +341,11 @@ class MaxAllLowering : public OpConversionPattern<TorchOp> {
     SmallVector<int64_t> axes;
     int64_t elementCount = 1;
     for (auto [axis, extent] : llvm::enumerate(source.getShape())) {
+      // A dynamic extent is assumed nonempty, as torch.export guards it.
+      if (ShapedType::isDynamic(extent)) {
+        axes.push_back(axis);
+        continue;
+      }
       auto total = llvm::checkedMul(elementCount, extent);
       if (!total || extent == 0)
         return rewriter.notifyMatchFailure(op, "requires a nonempty tensor");
@@ -566,11 +584,12 @@ class L2NormLowering : public OpConversionPattern<TorchOp> {
     auto result =
         this->getTypeConverter()->template convertType<RankedTensorType>(
             op.getResult());
-    if (!type || !result || !type.hasStaticShape() || type.getRank() == 0 ||
+    if (!type || !result || type.getRank() == 0 ||
         !type.getElementType().isF32() || !result.getElementType().isF32() ||
-        llvm::any_of(type.getShape(), [](int64_t d) { return d <= 0; }))
-      return rewriter.notifyMatchFailure(op,
-                                         "requires positive static FP32 input");
+        llvm::any_of(type.getShape(), [](int64_t d) {
+          return !ShapedType::isDynamic(d) && d <= 0;
+        }))
+      return rewriter.notifyMatchFailure(op, "requires a nonempty FP32 tensor");
     constexpr bool scalar = std::is_same_v<TorchOp, Torch::AtenNormScalarOp>;
     constexpr bool scalarDim =
         std::is_same_v<TorchOp, Torch::AtenNormScalarOptDimOp>;
@@ -619,7 +638,7 @@ class L2NormLowering : public OpConversionPattern<TorchOp> {
             op,
             "matrix spectral norm or higher-rank linalg norm is unsupported");
     }
-    if (result.getShape() != ArrayRef<int64_t>(shape))
+    if (!hip::isResultTypeCompatibleWithInferredShape(result, shape))
       return rewriter.notifyMatchFailure(
           op, "result shape does not match reduction");
     FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
@@ -631,8 +650,12 @@ class L2NormLowering : public OpConversionPattern<TorchOp> {
                                           rewriter.getI64Type());
     Value axesValue = arith::ConstantOp::create(
         rewriter, loc, axesType, DenseIntElementsAttr::get(axesType, axes));
-    Value init =
-        tensor::EmptyOp::create(rewriter, loc, shape, type.getElementType());
+    FailureOr<Value> initOrFailure = reductionInit(
+        rewriter, loc, input, axes, keep, shape, type.getElementType());
+    if (failed(initOrFailure))
+      return rewriter.notifyMatchFailure(
+          op, "cannot size the dynamic reduction result");
+    Value init = *initOrFailure;
     auto norm = hip::ReduceL2Op::create(
         rewriter, loc, context, input, axesValue, init,
         rewriter.getI64IntegerAttr(keep), rewriter.getI64IntegerAttr(0),
@@ -653,12 +676,14 @@ class AllLowering : public OpConversionPattern<TorchOp> {
     auto result =
         this->getTypeConverter()->template convertType<RankedTensorType>(
             op.getResult());
-    if (!type || !result || !type.hasStaticShape() || type.getRank() == 0 ||
+    if (!type || !result || type.getRank() == 0 ||
         !type.getElementType().isSignlessInteger(1) ||
         !result.getElementType().isSignlessInteger(1) ||
-        llvm::any_of(type.getShape(), [](int64_t d) { return d <= 0; }))
-      return rewriter.notifyMatchFailure(
-          op, "requires a nonempty static boolean tensor");
+        llvm::any_of(type.getShape(), [](int64_t d) {
+          return !ShapedType::isDynamic(d) && d <= 0;
+        }))
+      return rewriter.notifyMatchFailure(op,
+                                         "requires a nonempty boolean tensor");
     SmallVector<int64_t> axes;
     bool keep = false;
     if constexpr (AllDimensions) {
@@ -677,7 +702,7 @@ class AllLowering : public OpConversionPattern<TorchOp> {
     if (failed(reducedShape))
       return rewriter.notifyMatchFailure(op, "axis out of range");
     SmallVector<int64_t> &shape = *reducedShape;
-    if (result.getShape() != ArrayRef<int64_t>(shape))
+    if (!hip::isResultTypeCompatibleWithInferredShape(result, shape))
       return rewriter.notifyMatchFailure(
           op, "result shape does not match reduction");
     FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
@@ -685,6 +710,13 @@ class AllLowering : public OpConversionPattern<TorchOp> {
       return failure();
     Value context = *ctxOrFailure;
     Location loc = op.getLoc();
+    FailureOr<Value> sumInitOrFailure = reductionInit(
+        rewriter, loc, input, axes, keep, shape, rewriter.getI64Type());
+    FailureOr<Value> initOrFailure = reductionInit(
+        rewriter, loc, input, axes, keep, shape, rewriter.getI1Type());
+    if (failed(sumInitOrFailure) || failed(initOrFailure))
+      return rewriter.notifyMatchFailure(
+          op, "cannot size the dynamic reduction result");
     auto scalarType = RankedTensorType::get({}, rewriter.getI64Type());
     auto constant = [&](int64_t n) -> Value {
       return hip::ConstantOp::create(rewriter, loc, scalarType,
@@ -692,8 +724,8 @@ class AllLowering : public OpConversionPattern<TorchOp> {
           .getResult();
     };
     Value zero = constant(0), one = constant(1);
-    Value intInit = tensor::EmptyOp::create(rewriter, loc, type.getShape(),
-                                            rewriter.getI64Type());
+    Value intInit =
+        hip::pytorch::emptyLike(rewriter, loc, input, rewriter.getI64Type());
     Value falseMask =
         hip::WhereOp::create(rewriter, loc, context, input, zero, one, intInit)
             ->getResult(0);
@@ -701,16 +733,14 @@ class AllLowering : public OpConversionPattern<TorchOp> {
                                           rewriter.getI64Type());
     Value axesValue = arith::ConstantOp::create(
         rewriter, loc, axesType, DenseIntElementsAttr::get(axesType, axes));
-    Value sumInit =
-        tensor::EmptyOp::create(rewriter, loc, shape, rewriter.getI64Type());
+    Value sumInit = *sumInitOrFailure;
     Value sum =
         hip::ReduceSumOp::create(rewriter, loc, context, falseMask, axesValue,
                                  sumInit, rewriter.getI64IntegerAttr(keep),
                                  rewriter.getI64IntegerAttr(0),
                                  rewriter.getDenseI64ArrayAttr(axes))
             ->getResult(0);
-    Value init =
-        tensor::EmptyOp::create(rewriter, loc, shape, rewriter.getI1Type());
+    Value init = *initOrFailure;
     Value all = hip::EqualOp::create(rewriter, loc, context, sum, zero, init)
                     ->getResult(0);
     rewriter.replaceOp(op, all);
@@ -886,13 +916,14 @@ class CumsumLowering : public OpConversionPattern<Torch::AtenCumsumOp> {
     auto resultType =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     int64_t axis;
-    if (!inputType || !resultType || !inputType.hasStaticShape() ||
-        inputType.getRank() == 0 ||
+    if (!inputType || !resultType || inputType.getRank() == 0 ||
         inputType.getShape() != resultType.getShape() ||
-        !llvm::all_of(inputType.getShape(), [](int64_t d) { return d > 0; }) ||
+        !llvm::all_of(
+            inputType.getShape(),
+            [](int64_t d) { return ShapedType::isDynamic(d) || d > 0; }) ||
         !matchPattern(op.getDim(), Torch::m_TorchConstantInt(&axis)))
       return rewriter.notifyMatchFailure(
-          op, "requires equal static shapes and a constant axis");
+          op, "requires equal shapes and a constant axis");
 
     if (axis < 0)
       axis += inputType.getRank();
@@ -922,7 +953,6 @@ class CumsumLowering : public OpConversionPattern<Torch::AtenCumsumOp> {
     Value context = *ctxOrFailure;
 
     Location loc = op.getLoc();
-    auto shape = resultType.getShape();
     if (promoteBool) {
       auto scalarType = RankedTensorType::get({}, target);
       auto constant = [&](float number) -> Value {
@@ -932,7 +962,7 @@ class CumsumLowering : public OpConversionPattern<Torch::AtenCumsumOp> {
                                           rewriter.getF32FloatAttr(number)))
             ->getResult(0);
       };
-      Value converted = tensor::EmptyOp::create(rewriter, loc, shape, target);
+      Value converted = hip::pytorch::emptyLike(rewriter, loc, input, target);
       input = hip::WhereOp::create(rewriter, loc, context, input,
                                    constant(1.0f), constant(0.0f), converted)
                   ->getResult(0);
@@ -941,7 +971,7 @@ class CumsumLowering : public OpConversionPattern<Torch::AtenCumsumOp> {
     auto axisAttr = DenseIntElementsAttr::get(axisType, APInt(64, axis));
     Value axisValue =
         arith::ConstantOp::create(rewriter, loc, axisType, axisAttr);
-    Value init = tensor::EmptyOp::create(rewriter, loc, shape, target);
+    Value init = hip::pytorch::emptyLike(rewriter, loc, input, target);
     auto zero = rewriter.getI64IntegerAttr(0);
     auto sum = hip::CumSumOp::create(rewriter, loc, context, input, axisValue,
                                      init, zero, zero);
