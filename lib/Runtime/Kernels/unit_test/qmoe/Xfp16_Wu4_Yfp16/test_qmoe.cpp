@@ -615,11 +615,11 @@ struct RuntimeState {
 extern "C" void *hipdnn_ep_state_get_stream(RuntimeState *state) {
   return state->stream;
 }
-extern "C" void *hipdnn_ep_state_get_qmoe_scratch(RuntimeState *state) {
+extern "C" void *hipdnn_ep_state_get_workspace(RuntimeState *state) {
   return state->scratch;
 }
-extern "C" int hipdnn_ep_state_ensure_qmoe_scratch(RuntimeState *state,
-                                                   size_t bytes) {
+extern "C" int hipdnn_ep_state_ensure_workspace(RuntimeState *state,
+                                              size_t bytes) {
   // A conservative arena is allocated before all complete calls. No timed
   // allocation or replacement is allowed through this narrow state service.
   state->scratch_requested = bytes;
@@ -1208,6 +1208,13 @@ static bool runCase(const Case &c, int iters, unsigned seed) {
     correct = false;
   }
   if (c.check_fc_reuse) {
+    // Simulate an intervening workspace user outside the timed section.
+    // Enqueue the overwrite and QMoE back-to-back, with no host fence.
+    HIP_CHECK(hipMemsetAsync(state.scratch, 0xff, state.bytes, state.stream));
+    launch(nullptr, 0);
+    HIP_CHECK(hipStreamSynchronize(state.stream));
+    verify(ref);
+
     // For these shapes the entire request, including routing and decode
     // scratch, fits below the old three FP16 outputs alone.
     const size_t separate = rows * (3 * c.inter + c.h) * sizeof(uint16_t);

@@ -211,10 +211,7 @@ static int hipdnn_ep_qmoe_run(
       expert_weight_bits == 4 && block_size == 32 && elem_size == 2 &&
       !fc1_bias && !fc2_bias && !fc1_zero_points && !fc2_zero_points;
 
-  // Per-state grow-on-demand scratch in place of 8 hipMalloc/8 hipFree per
-  // call. Sub-buffers are 64-byte aligned (matches GPU pool alignment, gives
-  // each sub-buffer its own cache line). The buffer grows when num_tokens /
-  // sizes exceed the cached capacity, never shrinks; freed in state cleanup.
+  // Pack all live temporaries into one 64-byte-aligned workspace request.
   auto align_up_64 = [](size_t s) -> size_t { return (s + 63) & ~size_t(63); };
   size_t sz_expert_indices = align_up_64(num_tokens * k * sizeof(int32_t));
   size_t sz_expert_weights = align_up_64(num_tokens * k * elem_size);
@@ -320,13 +317,16 @@ static int hipdnn_ep_qmoe_run(
   size_t off_order_ids = off_expert_lists + sz_expert_lists;
   size_t total_scratch = off_order_ids + sz_order_ids;
 
-  if (hipdnn_ep_state_ensure_qmoe_scratch(state, total_scratch) != 0) {
-    fprintf(stderr, "error: wrap_qmoe: ensure_qmoe_scratch(%zu) failed\n",
+  // Routing, offload and the final reduce all use the session stream. No
+  // scratch escapes this op, so the next op on that stream can reuse it.
+  // Do not grow the workspace again while these views are live.
+  if (hipdnn_ep_state_ensure_workspace(state, total_scratch) != 0) {
+    fprintf(stderr, "error: wrap_qmoe: ensure_workspace(%zu) failed\n",
             total_scratch);
     return -1;
   }
   char *scratch_base =
-      static_cast<char *>(hipdnn_ep_state_get_qmoe_scratch(state));
+      static_cast<char *>(hipdnn_ep_state_get_workspace(state));
   void *d_expert_indices = scratch_base + off_expert_indices;
   void *d_expert_weights = scratch_base + off_expert_weights;
   void *d_fc1_buf = scratch_base + off_fc1_buf;
@@ -677,9 +677,6 @@ static int hipdnn_ep_qmoe_run(
   }
 
 cleanup:
-  // Sub-buffers above (d_expert_indices ... d_sorted_weights) are views into
-  // the per-session RuntimeState::qmoe_scratch pool -- freed in
-  // hipdnn_ep_state_cleanup. Do NOT hipFree them here.
   if (result == 0) {
     RUNTIME_DEBUG_LOG("[REAL] wrap_qmoe: completed successfully\n");
   }

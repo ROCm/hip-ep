@@ -371,27 +371,18 @@ void *hipdnn_ep_get_pool_base(RuntimeState *state, int domain_id,
 // Returns: host-mapped base pointer (NULL on allocation failure)
 void *hipdnn_ep_get_host_scratch_base(RuntimeState *state, size_t needed_size);
 
-// Shared workspace management (lazily grown, reused across MatMul/GQA/Conv)
+// Shared workspace for stream-ordered operators (MatMul, GQA, QMoE).
 void *hipdnn_ep_state_get_workspace(RuntimeState *state);
 size_t hipdnn_ep_state_get_workspace_size(RuntimeState *state);
 int hipdnn_ep_state_ensure_workspace(RuntimeState *state, size_t needed_size);
 
-// Per-session scratch for wrap_qmoe transient buffers (device + pinned-host
-// mirror for routing readback). Replaces the per-call hipMalloc/hipFree storm
-// (8 buffers x N MoE layers per inference). Same grow-on-demand policy as
-// the shared workspace; never shrinks. See runtime_state_internal.h for
-// rationale.
-void *hipdnn_ep_state_get_qmoe_scratch(RuntimeState *state);
-int hipdnn_ep_state_ensure_qmoe_scratch(RuntimeState *state,
-                                        size_t needed_size);
+// Pinned host mirror for QMoE routing readback.
 void *hipdnn_ep_state_get_qmoe_host_scratch(RuntimeState *state);
 int hipdnn_ep_state_ensure_qmoe_host_scratch(RuntimeState *state,
                                              size_t needed_size);
 
 // Per-session scratch for wrap_qmoe_amd (com.amd QMoE / LatentMoE)
-// transient buffers. Independent from the qmoe_scratch pair
-// above -- see runtime_state_internal.h for why the two ops do not share a
-// buffer. Same grow-on-demand, never-shrink policy.
+// transient buffers, independent of the shared workspace.
 void *hipdnn_ep_state_get_qmoe_amd_scratch(RuntimeState *state);
 int hipdnn_ep_state_ensure_qmoe_amd_scratch(RuntimeState *state,
                                             size_t needed_size);
@@ -402,7 +393,7 @@ int hipdnn_ep_state_ensure_qmoe_amd_host_scratch(RuntimeState *state,
 // Per-session convolution workspace pool. wrap_conv takes the partial-sum
 // workspace for split-K plans of hip_conv from it, through an allocation
 // callback, only for the shapes that use one. Lazily grown via
-// hipdnn_ep_state_ensure_conv_scratch (same policy as qmoe_scratch above:
+// hipdnn_ep_state_ensure_conv_scratch (same policy as the shared workspace:
 // never shrinks, freed in hipdnn_ep_state_cleanup). Single buffer reused across
 // all convolutions in the session -- safe because the stream is serialised.
 // See runtime_state_internal.h.

@@ -1,7 +1,7 @@
 # QMoE FP16/uint4 complete-wrapper unit test
 
 The self-contained driver includes the original `real/qmoe.cpp` wrapper.
-It supplies only stream/preallocated scratch services and the owning packed
+It supplies only stream/preallocated workspace services and the owning packed
 zero-point cache API. Routing, bucketing, gathering, both expert projections,
 SwiGLU, per-call activation quantization and weighted reduction run through
 the production dispatch chain. The leaf covers FP16 activations/scales/bias,
@@ -44,8 +44,10 @@ routing, 1 and 9 tokens: routing over more than 256 experts and both
 single-token FC2 block sizes. Two 65-token grouped prefill cases (H=512,
 I=128 or 384, k=4) check that scratch fits below the combined size of
 separate FC1, activation and FC2 outputs, with either projection larger.
-Skewed/tied prefill tests empty experts and both
-small and big row tiles. Custom shapes require all six geometry arguments,
+These cases also rerun after an asynchronous overwrite of the shared
+workspace on the same stream, outside timing, and recheck outputs and routing.
+Skewed/tied prefill tests empty experts and both small and big row tiles.
+Custom shapes require all six geometry arguments,
 32-aligned projection sizes and block-size divisibility. Unknown, duplicate,
 incomplete or unsupported arguments fail with exit 2.
 
