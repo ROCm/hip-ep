@@ -4,8 +4,10 @@
  */
 //===- decompose_constant_pow.hpp - constant-exponent hip.pow -------------===//
 //
-// Rewrite hip.pow with a constant exponent into ops that compute it exactly
-// for every input sign. Integer powers multiply by squaring:
+// Rewrite hip.pow with a constant exponent into ops that keep the sign of a
+// negative base (correct for every input sign in the ordinary range, but not
+// bit-identical to hip.pow in rounding, special values and overflow). Integer
+// powers multiply by squaring:
 //
 //   hip.pow {0}    -> a fill of ones at any rank: hip.expand of a rank-0 one
 //                     (rank >= 2: into the destination collapsed to 1-D, then

@@ -578,8 +578,9 @@ def NormalizePass : Pass<"hip-normalize", "mlir::func::FuncOp"> {
     passes accept its result; the ONNX conversion has done several of
     them on ONNX ops so far.
 
-    Constant-exponent hip.pow. The replacement is exact for every input
-    sign:
+    Constant-exponent hip.pow. The replacement keeps the sign of a negative
+    base and is correct for every input sign in the ordinary range; it differs
+    from hip.pow in rounding and in special values and overflow cases:
 
     * an integer n with 2 <= |n| <= 16: multiply by squaring, i.e.
       floor(log2 |n|) squarings plus one hip.mul by the input per further set
@@ -593,7 +594,7 @@ def NormalizePass : Pass<"hip-normalize", "mlir::func::FuncOp"> {
 
     The bound 16: squaring needs at most 6 hip.mul below it (n = 15), and the
     rounding error of the product grows with |n|, while hip.pow is one powf
-    kernel that rounds once. Models use 2 and 3 almost exclusively.
+    kernel that rounds once.
 
     These stay hip.pow, which lowers to powf: |n| > 16, other fractions,
     non-finite exponents, the memref form, a pow that changes the type, an
