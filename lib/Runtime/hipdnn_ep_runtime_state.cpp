@@ -2617,6 +2617,22 @@ void *hipdnn_ep_state_get_error_flag_device_ptr(RuntimeState *state) {
   return state ? static_cast<void *>(state->device_error_flag) : nullptr;
 }
 
+bool hipdnn_ep_graph_capturing(hipStream_t stream) {
+  static const bool graphs = [] {
+    const char *value = std::getenv("HIPEP_BACKEND_GRAPH");
+    return value && std::strcmp(value, "1") == 0;
+  }();
+  if (!graphs)
+    return false;
+  hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+  // A failed query counts as not capturing: the original synchronizing path
+  // runs, and inside a capture it ends the capture, which the backend then
+  // turns into a direct run.
+  if (hipStreamIsCapturing(stream, &capture) != hipSuccess)
+    return false;
+  return capture == hipStreamCaptureStatusActive;
+}
+
 int hipdnn_ep_state_reset_error_flag(RuntimeState *state) {
   if (!state || !state->device_error_flag || !state->stream) {
     fprintf(stderr, "hipdnn_ep_state_reset_error_flag: invalid state\n");
@@ -2629,7 +2645,11 @@ int hipdnn_ep_state_reset_error_flag(RuntimeState *state) {
     // stream before returning. If that sync did not complete, kernels of the
     // previous inference may still be queued and could set the flag after the
     // host clears it, so drain the stream first.
-    if (state->pending_sync &&
+    // Being captured into a HIP graph (hipep_backend's HIPEP_BACKEND_GRAPH):
+    // a sync would end the capture. The capture is ordered after the previous
+    // run on the device, not on the host: an error flag a still-running
+    // earlier kernel sets may be lost (graph replay reports no device errors).
+    if (state->pending_sync && !hipdnn_ep_graph_capturing(state->stream) &&
         hipStreamSynchronize(state->stream) != hipSuccess)
       return -1;
     state->pending_sync = true;
@@ -2673,6 +2693,12 @@ int hipdnn_ep_state_read_and_clear_error_flag(RuntimeState *state) {
     return -1;
   }
   if (state->defer_completion) {
+    // Being captured into a HIP graph (hipep_backend's HIPEP_BACKEND_GRAPH):
+    // an event query or record would end the capture, so the flag is neither
+    // read nor cleared; neither are the replays' (graph replay reports no
+    // device errors).
+    if (hipdnn_ep_graph_capturing(state->stream))
+      return 0;
     // An earlier run's flag, once its copy has landed; then this run's
     // copied and cleared in stream order, nothing waited for.
     int earlier = 0;

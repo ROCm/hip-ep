@@ -51,6 +51,12 @@ int hipdnn_ep_disk_constant_gather_rows(RuntimeState *state,
 bool hipdnn_ep_read_past_sequence_length(RuntimeState *state, void *stream,
                                          const void *ptr, int64_t *out);
 
+// Whether `stream` is being captured into a HIP graph while hipep_backend's
+// graph replay is on (HIPEP_BACKEND_GRAPH=1, read once). Always false with the
+// switch off, so the runtime then never queries the capture state; a failed
+// query counts as not capturing.
+extern "C" bool hipdnn_ep_graph_capturing(hipStream_t stream);
+
 // Internal runtime state structure
 // This struct is opaque to generated code (passed as void*)
 struct RuntimeState {

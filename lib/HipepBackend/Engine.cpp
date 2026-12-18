@@ -64,6 +64,20 @@ std::string environment(const char *name, const std::string &fallback) {
   return value && *value ? value : fallback;
 }
 
+/// HIPEP_BACKEND_GRAPH=1: a run on a caller's stream whose inputs (addresses
+/// and extents) and outputs (addresses and sizes) repeat is replayed from a
+/// HIP graph of the code's kernels instead of launched kernel by kernel.
+bool graphsEnabled() {
+  static const bool on = [] {
+    const bool value = environment("HIPEP_BACKEND_GRAPH", "0") == "1";
+    if (value && environment("HIPEP_BACKEND_LOG", "0") != "0")
+      std::fprintf(stderr, "hipep_backend: graph replay on "
+                           "(HIPEP_BACKEND_GRAPH=1)\n");
+    return value;
+  }();
+  return on;
+}
+
 bool logging() {
   static const bool log = environment("HIPEP_BACKEND_LOG", "0") != "0";
   return log;
@@ -215,6 +229,23 @@ struct Compiled {
     std::vector<size_t> staged;
   };
   mutable RunPlan plan;
+  /// HIPEP_BACKEND_GRAPH: the graph replayed while the runs' key (every
+  /// input's address and extents, every output's address and size) holds.
+  /// A key is captured on its third run in a row (the first two grow pools
+  /// and caches outside a capture); a run of another key clears `key`, so a
+  /// graph replays only right after its own key ran: runs of other shapes
+  /// rewrite the state's shape scratch and pools. A new key's capture updates
+  /// the instantiated graph in place when it can.
+  struct GraphReplay {
+    std::vector<int64_t> key;
+    std::vector<int64_t> seen;
+    int runs = 0;
+    hipGraphExec_t exec = nullptr;
+    /// A capture failed (the code syncs or reads back inside): run directly.
+    bool disabled = false;
+    int64_t captures = 0, updates = 0, replays = 0;
+  };
+  mutable GraphReplay graph;
 
   Compiled() = default;
   Compiled(const Compiled &) = delete;
@@ -223,6 +254,16 @@ struct Compiled {
     // Runs the caller did not wait for finish before their state goes.
     if (deferred && state && getStream)
       (void)hipStreamSynchronize(static_cast<hipStream_t>(getStream(state)));
+    if (graph.exec)
+      (void)hipGraphExecDestroy(graph.exec);
+    if (logging() && (graph.captures || graph.disabled))
+      std::fprintf(stderr,
+                   "hipep_backend: graph replay on (HIPEP_BACKEND_GRAPH=1) for "
+                   "a code: %lld captures, %lld updates, %lld replays%s\n",
+                   static_cast<long long>(graph.captures),
+                   static_cast<long long>(graph.updates),
+                   static_cast<long long>(graph.replays),
+                   graph.disabled ? ", capture failed: runs directly" : "");
     if (before)
       (void)hipEventDestroy(before);
     if (after)
@@ -1390,20 +1431,143 @@ bool Engine::run(const hipep_backend_code &handle, void *const *data,
   const std::vector<size_t> &staged = plan.staged;
   TensorOutputs tensorOutputs{bytes, targets, {}};
   const output_allocator_t allocator{&tensorOutputs, &TensorOutputs::allocate};
-  code.setOutputAllocator(code.state, &allocator);
-  if (code.beginCompute)
-    code.beginCompute(code.state);
   span_t span{inputs.data(), inputs.size()};
-  const int status = code.compute(code.state, &span);
-  code.setOutputAllocator(code.state, nullptr);
-  // An output the code could not be handed was not written, whatever the
-  // code returned.
-  if (status != 0 || !tensorOutputs.mismatch.empty()) {
-    error =
-        "inference_compute failed: " + std::to_string(status) +
-        (tensorOutputs.mismatch.empty() ? ""
-                                        : " (" + tensorOutputs.mismatch + ")");
-    return false;
+  // HIP graph (HIPEP_BACKEND_GRAPH=1, asynchronous runs only): the code
+  // launches the same kernels with the same arguments whenever its inputs and
+  // outputs are where and as large as before, so such a run is replayed.
+  Compiled::GraphReplay &graph = code.graph;
+  // Not while the caller's stream is itself being captured (ggml's own HIP
+  // graphs), or when that cannot be told: the event that orders this run
+  // after it joins that capture. With the switch off nothing is queried.
+  bool graphs = async && codeStream && graphsEnabled() && !graph.disabled;
+  if (graphs) {
+    hipStreamCaptureStatus callerCapture = hipStreamCaptureStatusNone;
+    graphs = hipStreamIsCapturing(static_cast<hipStream_t>(stream),
+                                  &callerCapture) == hipSuccess &&
+             callerCapture == hipStreamCaptureStatusNone;
+    if (!graphs)
+      (void)hipGetLastError();
+  }
+  std::vector<int64_t> key;
+  if (graphs) {
+    key.reserve(inputs.size() * 6 + targets.size() * 2 + 2);
+    key.push_back(static_cast<int64_t>(inputs.size()));
+    for (const tensor_t &input : inputs) {
+      key.push_back(reinterpret_cast<intptr_t>(input.data));
+      key.push_back(static_cast<int64_t>(input.rank));
+      for (size_t d = 0; d < input.rank; ++d)
+        key.push_back(input.shape[d]);
+    }
+    key.push_back(static_cast<int64_t>(targets.size()));
+    for (size_t o = 0; o < targets.size(); ++o) {
+      key.push_back(reinterpret_cast<intptr_t>(targets[o]));
+      key.push_back(static_cast<int64_t>(bytes[o]));
+    }
+  }
+  bool ran = false;
+  if (graphs && graph.exec && !graph.key.empty() && key == graph.key) {
+    ran = hipGraphLaunch(graph.exec, codeStream) == hipSuccess;
+    if (!ran) {
+      (void)hipGetLastError();
+      graph.key.clear();
+    } else if (++graph.replays % 1024 == 0 && logging()) {
+      std::fprintf(stderr, "hipep_backend: a run's HIP graph replayed %lld "
+                           "times (%lld captures, %lld updates)\n",
+                   static_cast<long long>(graph.replays),
+                   static_cast<long long>(graph.captures),
+                   static_cast<long long>(graph.updates));
+    }
+  } else if (graphs && graph.runs >= 2 && key == graph.seen) {
+    code.setOutputAllocator(code.state, &allocator);
+    if (code.beginCompute)
+      code.beginCompute(code.state);
+    hipGraph_t captured = nullptr;
+    int status = -1;
+    if (hipStreamBeginCapture(codeStream, hipStreamCaptureModeThreadLocal) ==
+        hipSuccess) {
+      status = code.compute(code.state, &span);
+      if (hipStreamEndCapture(codeStream, &captured) != hipSuccess)
+        captured = nullptr;
+    }
+    code.setOutputAllocator(code.state, nullptr);
+    (void)hipGetLastError();
+    bool ready = false;
+    if (status == 0 && captured && tensorOutputs.mismatch.empty()) {
+      if (graph.exec) {
+        hipGraphExecUpdateResult result = hipGraphExecUpdateError;
+        hipGraphNode_t failed = nullptr;
+        ready = hipGraphExecUpdate(graph.exec, captured, &failed, &result) ==
+                    hipSuccess &&
+                result == hipGraphExecUpdateSuccess;
+        if (ready) {
+          ++graph.updates;
+        } else {
+          (void)hipGetLastError();
+          (void)hipGraphExecDestroy(graph.exec);
+          graph.exec = nullptr;
+        }
+      }
+      if (!ready) {
+        ready = hipGraphInstantiate(&graph.exec, captured, nullptr, nullptr,
+                                    0) == hipSuccess;
+        if (!ready) {
+          (void)hipGetLastError();
+          graph.exec = nullptr;
+        }
+      }
+    }
+    if (captured)
+      (void)hipGraphDestroy(captured);
+    if (ready && hipGraphLaunch(graph.exec, codeStream) == hipSuccess) {
+      ++graph.captures;
+      graph.key = key;
+      ran = true;
+      if (logging())
+        std::fprintf(stderr, "hipep_backend: a run captured into a HIP graph "
+                             "(%zu inputs, %zu outputs)\n",
+                     inputs.size(), targets.size());
+    } else {
+      // Nothing of the capture ran: the code runs directly, now and from
+      // then on.
+      (void)hipGetLastError();
+      graph.disabled = true;
+      graph.key.clear();
+      if (logging())
+        std::fprintf(stderr, "hipep_backend: a run could not be captured into "
+                             "a HIP graph (status %d); it runs directly\n",
+                     status);
+    }
+  }
+  if (!ran) {
+    // Any direct run rewrites the state the graph reads (shape scratch,
+    // pools): the graph replays again only after its key ran again, and is
+    // captured again only after two more successful runs of its key in a row.
+    graph.key.clear();
+    const bool repeat = graphs && key == graph.seen;
+    const int runs = repeat ? graph.runs : 0;
+    graph.runs = 0;
+    if (!repeat)
+      graph.seen.clear();
+    tensorOutputs.mismatch.clear();
+    code.setOutputAllocator(code.state, &allocator);
+    if (code.beginCompute)
+      code.beginCompute(code.state);
+    const int status = code.compute(code.state, &span);
+    code.setOutputAllocator(code.state, nullptr);
+    // An output the code could not be handed was not written, whatever the
+    // code returned.
+    if (status != 0 || !tensorOutputs.mismatch.empty()) {
+      error =
+          "inference_compute failed: " + std::to_string(status) +
+          (tensorOutputs.mismatch.empty() ? ""
+                                          : " (" + tensorOutputs.mismatch + ")");
+      return false;
+    }
+    if (graphs) {
+      graph.runs = std::min(runs + 1, 2);
+      if (!repeat)
+        graph.seen = std::move(key);
+    }
   }
   // inference_compute returns with its stream synchronized, unless the code
   // leaves completion to its caller: then the copies follow on its stream.

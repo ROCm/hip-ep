@@ -8,6 +8,7 @@
 #include "op_profile.h"
 #include "runtime_state_internal.h"
 
+#include <iterator>
 #include <cassert>
 #include <cstddef>
 #include <cstdio>
@@ -629,8 +630,24 @@ int hipdnn_ep_stream_sync(RuntimeState *state) {
     return HIPDNN_EP_ERR_NULL_POINTER;
   }
   // The caller waits for the stream itself (hipdnn_ep_state_defer_completion).
-  if (state->defer_completion)
+  if (state->defer_completion) {
+#if defined(HIPDNN_EP_REAL_RUNTIME)
+    // Being captured into a HIP graph (hipep_backend's HIPEP_BACKEND_GRAPH):
+    // the prefetch stream forked from the captured stream (each prefetch
+    // waits for an event of it) must join it before the capture ends.
+    hipStream_t stream = static_cast<hipStream_t>(state->stream);
+    if (state->prefetch_stream && hipdnn_ep_graph_capturing(stream)) {
+      hipEvent_t join = state->prefetch_events[state->prefetch_event_next];
+      state->prefetch_event_next =
+          (state->prefetch_event_next + 1) %
+          static_cast<int>(std::size(state->prefetch_events));
+      if (hipEventRecord(join, state->prefetch_stream) != hipSuccess ||
+          hipStreamWaitEvent(stream, join, 0) != hipSuccess)
+        return HIPDNN_EP_ERR_STREAM_SYNC_FAILED;
+    }
+#endif
     return HIPDNN_EP_SUCCESS;
+  }
 
   // PERF: close any window the callbacks above left open, then record D2H end
   // (after all D2H copies queued). Under the output-allocator ABI the
