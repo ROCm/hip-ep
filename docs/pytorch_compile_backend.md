@@ -28,8 +28,14 @@ from the command line with `hip-torch-runner` (see [torch.export](#torchexport))
   autocast state; a new signature goes through a new Dynamo compile. A call
   that bypasses those guards with a different signature raises
   `HipepUnsupportedError` instead of running native code.
+- Dynamic shapes: with `torch.compile(..., dynamic=True)`, or once Dynamo has
+  marked a dimension dynamic, one compilation serves every size in Dynamo's
+  range for that dimension. The exported symbols and their ranges are checked
+  before each run. Sizes must be plain symbols; see
+  [Dynamic shapes](design/pytorch-frontend.md#dynamic-shapes) for the ops that
+  accept them.
 - The backend runs only inference graphs on one ROCm device: grad mode must be
-  disabled and every input must be a dense, statically shaped tensor.
+  disabled and every input must be a dense tensor.
 - A graph the backend cannot take (CPU tensors, grad mode, a torch-mlir import
   failure, an operation hip-ep does not lower) runs through PyTorch.
   `options={"require_full_compilation": True}` turns that fallback into
@@ -57,9 +63,12 @@ outputs = compiled(*(a.to("cuda") for a in args), **{k: v.to("cuda") for k, v in
 - Calls take the program's own arguments and return its output structure.
   Every tensor argument must be on the compiled device; non-tensor arguments
   are fixed into the graph.
-- Each input signature (shapes, dtypes, argument structure and non-tensor
-  values) compiles once, on first use or through `compiled.prepare(...)`. A
-  program with dynamic dimensions therefore compiles once per concrete shape.
+- Each input signature (static shapes, dtypes, argument structure and
+  non-tensor values) compiles once, on first use or through
+  `compiled.prepare(...)`. A dimension the program exported as dynamic is not
+  part of the signature: one compile serves every size in its exported range.
+  A call outside the range, or a graph that cannot compile with symbolic sizes,
+  compiles at its concrete shapes.
 - The program may live on any device. Tracing runs on the device that holds
   its weights, and hip-ep uploads the weights when it loads the graph.
 - There is no PyTorch fallback: a graph hip-ep cannot lower raises

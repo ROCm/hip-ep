@@ -77,12 +77,47 @@ module.
   `upsample_linear1d`) into registered Torch ops. `isAtenOperator` refuses any
   name not on that list, so no pattern lowers an operator the capability
   document omits.
+- **Dynamic shapes.** A `?` dimension stays dynamic through the conversion; see
+  [Dynamic shapes](#dynamic-shapes). Static graphs take their original code
+  paths and produce the same IR as before.
 - **Runtime coverage.** A lowering does not duplicate runtime limits. Dtype,
   rank and size coverage that the HIP runtime or a kernel already checks is
   left to that layer.
 
 `hip-mlir-opt --convert-torch-to-hip` runs the pass on its own; see
 [pipeline_pass_menu.md](../pipeline_pass_menu.md).
+
+### Dynamic shapes
+
+`torch.export` names each dynamic size with a shape symbol (`torch.symbolic_int`
+with its `min_val`/`max_val`) and binds every tensor's sizes to expressions of
+those symbols (`torch.bind_symbolic_shape`). The conversion uses them as
+follows (`Conversion/TorchToHip/TorchShape.{h,cpp}`, `Symbols.cpp`):
+
+- **Facts.** `attachSymbolicShapes` turns the bindings of function arguments
+  into an argument attribute and erases the symbol ops and the
+  `torch.runtime.assert`s. The runtime checks the constraints they restate
+  before every run. A binding that cannot be trusted is dropped: fewer facts,
+  never a wrong one.
+- **Destinations.** Every destination comes from `createEmpty`, which emits the
+  plain static `tensor.empty` for a static type and otherwise needs a size for
+  each `?` dim. A pattern therefore cannot leave a dynamic dim unsized.
+  Elementwise, broadcast, reduction and matmul results reuse the shared
+  `createBroadcastEmptyTensor`, `createReductionEmptyTensor` and
+  `createMatmulEmptyTensor` helpers.
+- **Equality proofs.** Where two dynamic sizes must agree (a matmul contraction
+  dim, the dims of a concatenation, attention operands), `proveEqual` traces
+  each size to its origin (`tensor.dim`, reshape and slice sizes), then to the
+  shape symbols, then to MLIR's `ValueBounds`. A pattern whose proof fails
+  reports a match failure; nothing is assumed.
+- **Scalars.** `aten.size.int` of a dynamic dim becomes an `index_cast` of
+  `tensor.dim`; integer arithmetic on sizes lowers to `arith`.
+- **Supported dynamic ops.** Elementwise and activation ops, `view`/`reshape`,
+  permute/transpose, (un)squeeze, broadcast, `mm`/`bmm`/`matmul`/`linear`,
+  sum/mean/amax/amin/max.dim/softmax, scaled dot product attention (static head
+  size), slice/select/split/cat along a static axis, `arange` with a run-time
+  end, `embedding` and a scalar `pow`. Everything else refuses a dynamic dim and
+  the graph falls back (torch.compile) or raises (torch.export, strict).
 
 ### Capability document
 
@@ -95,6 +130,7 @@ from the registered patterns, so it cannot drift from the code:
 | `lowered` | Torch ops with a lowering pattern (`aten.*`, `prims.*`). |
 | `operators` | `torch.operator` names the decompositions accept. |
 | `structural` | Constants, lists and `vtensor.literal`. |
+| `dynamic` | `true` when the shaped run calls accept symbolic sizes. Additive: `schema` is unchanged. |
 | `keep_whole` | Ops the importer must not decompose. It holds `aten.scaled_dot_product_attention`, which lowers as one HIP attention op. |
 
 A listed op may support only a subset of its dtypes, shapes or attributes.
@@ -117,8 +153,11 @@ dependency. A C client can compile and run a graph on its own (see
 | --- | --- |
 | `hipep_pytorch_abi_version` | Returns `HIPEP_PYTORCH_ABI_VERSION`. Clients refuse a mismatch. |
 | `hipep_pytorch_compile_mlir` | Parses UTF-8 MLIR, lowers it, compiles it to bitcode and JIT-loads it for one device. Accepts a Torch module whose entry is `main` or a tensor-mode HIP module whose entry is `main_graph`, but not both. Malformed MLIR returns `INVALID_ARGUMENT`; a graph that cannot be lowered or compiled returns `UNSUPPORTED`. |
-| `hipep_pytorch_get_input_desc`, `_get_output_desc` | Dtype, rank, sizes and element strides for each entry argument and result. The arrays live with the executable. |
-| `hipep_pytorch_run_graph` | Binds caller-owned device buffers in entry order and runs on the caller's stream. |
+| `hipep_pytorch_get_input_desc`, `_get_output_desc` | Dtype, rank, sizes and element strides for each entry argument and result. A dynamic size is -1, and so is a stride that depends on one. The arrays live with the executable. |
+| `hipep_pytorch_run_graph` | Binds caller-owned device buffers in entry order and runs on the caller's stream. Refuses an executable with dynamic sizes. |
+| `hipep_pytorch_is_dynamic`, `_symbol_count`, `_get_symbol` | Whether any size is dynamic, and each shape symbol's name and inclusive range. |
+| `hipep_pytorch_output_shapes` | Output sizes for concrete input sizes. Checks static sizes, repeated symbols, ranges and the exported constraints; a violation returns `INVALID_ARGUMENT`. Works for static graphs too. |
+| `hipep_pytorch_run_graph_shaped` | `run_graph` for concrete input sizes, with the same checks. |
 | `hipep_pytorch_release_graph` | Frees the executable after all host calls on it have returned. |
 | `hipep_pytorch_last_error` | Thread-local diagnostic for the last failed call. |
 
@@ -139,9 +178,15 @@ dependency. A C client can compile and run a graph on its own (see
    then drop the host copies of the externalized constants. The constants
    travel through an in-memory `morphizen::FileSystem`, never through disk.
 
-Graph arguments and results must be ranked, static, nonempty tensors of
-`f32`, `f16`, `bf16`, `i64`, `i32` or `i1`. Their layout is contiguous and
-row-major.
+Graph arguments and results must be ranked tensors of `f32`, `f16`, `bf16`,
+`i64`, `i32` or `i1` with nonempty static sizes or dynamic (`?`) sizes. Their
+layout is contiguous and row-major.
+
+For a dynamic graph, the symbols, ranges and per-dimension expressions are read
+from the Torch module before the conversion erases them. Compilation returns
+`UNSUPPORTED` if an output size is not a linear function of symbols that some
+input size determines, so a compiled executable can always answer
+`output_shapes`.
 
 ### Devices
 
@@ -169,6 +214,11 @@ committed. Every call restores the caller's current device.
 - The call synchronizes the caller's stream before it returns. The runtime may
   enqueue work after its last synchronization, and an error path may skip it.
 - One executable serializes concurrent `run_graph` calls with a mutex.
+- `run_graph_shaped` first resolves the shape symbols from the input sizes,
+  checks them, computes every output size and then runs as above on buffers of
+  those sizes. If the graph still asks for an output of a different shape, the
+  request gets a scratch buffer, never NULL, and the run fails with `ERROR`
+  after the graph returns.
 
 ## Python package
 
@@ -184,15 +234,26 @@ committed. Every call restores the caller's current device.
   sharing memory with its source. The `keep_whole` ops are passed as
   `backend_legal_ops`.
 - **Execution.** Outputs are allocated on the device from the compiled
-  descriptors, inputs are made contiguous, and `run_graph` runs on the
-  device's current stream. Stream capture is refused.
+  descriptors (for a dynamic graph, from `output_shapes`), inputs are made
+  contiguous, and `run_graph` or `run_graph_shaped` runs on the device's
+  current stream. Stream capture is refused.
+- **Symbolic sizes.** `import_mlir` takes `dynamic_shapes`. It then imports
+  with `import_symbolic_shape_expressions=True`, so the module carries the
+  symbols and their ranges. `symbolic_dimensions` builds the `torch.export.Dim`
+  objects, one per shape symbol, with its range.
 
 ### torch.compile backend
 
 `compile_region` compiles each captured region once for its device, dtypes,
-static shapes and autocast state. A region the backend cannot take (CPU
-tensors, grad mode, dynamic shapes, an import failure, an `UNSUPPORTED`
-compile) runs in PyTorch, unless `require_full_compilation` turns the
+static shapes and autocast state. With `dynamic=True` (or after Dynamo marks a
+dimension dynamic), the graph's symbolic dimensions do not count as part of the
+shape: one compile serves every size within Dynamo's range. Dynamo passes each
+shape symbol as an extra integer input, which the C ABI cannot bind, so the
+region is wrapped in a module that reads each such size off the tensor
+dimension carrying the symbol. The export runs outside Dynamo's tracing
+context. A region the backend cannot take (CPU
+tensors, grad mode, a size that is not one plain symbol, an import failure, an
+`UNSUPPORTED` compile) runs in PyTorch, unless `require_full_compilation` turns the
 fallback into an error. A failure after native execution starts is never
 replayed in PyTorch.
 
@@ -203,10 +264,12 @@ calling convention. The C ABI binds only tensors, but an exported program can
 take Python scalars, which torch-mlir keeps as `!torch.int` or `!torch.float`
 arguments, and can have dynamic dimensions. On the first call for an input
 signature, a wrapper module closes over the non-tensor arguments and calls
-`program.module()`. The wrapper is re-exported at the concrete tensors, which
-also specializes every dynamic dimension. The signature (argument tree,
-non-tensor values, tensor devices, dtypes and shapes) keys a cache of
-executables. Tracing runs on the device that holds the program's state:
+`program.module()`. The wrapper is re-exported with the program's own dynamic dimensions
+(each shape symbol with its range from `program.range_constraints`), so one
+compile serves every size in the exported range. The signature (argument tree,
+non-tensor values, tensor devices, dtypes and static shapes) keys a cache of
+executables. A call outside the exported range, or a graph that does not
+compile with symbolic sizes, falls back to a compile at the concrete shapes. Tracing runs on the device that holds the program's state:
 torch-mlir imports the weights as constants, and hip-ep uploads them when it
 loads the graph. There is no PyTorch fallback.
 
@@ -224,9 +287,10 @@ installation, the wheel's packaging contract and the Python tests.
 | Suite | Location | Requirements | Proves |
 | --- | --- | --- | --- |
 | Conversion lit tests | `test/lit/Frontend/PyTorch/` | `HIPDNN_EP_BUILD_PYTORCH` (the `hip_pytorch` lit feature); no GPU, so they also run in mock builds | Each lowering's HIP IR with FileCheck, and the diagnostics for refused cases. |
-| C ABI test (`PyTorchCAbiTest`) | `test/pytorch/test_c_abi.cpp` | GPU | Descriptors, results against references, ordering on a caller stream, aliased and multiple outputs, invalid arguments, and that a rejected device does not lock the process. |
+| C ABI test (`PyTorchCAbiTest`, `PyTorchCAbiDynamicStrict`) | `test/pytorch/test_c_abi.cpp` | GPU | Descriptors, results against references, ordering on a caller stream, aliased and multiple outputs, invalid arguments, that a rejected device does not lock the process, and one dynamic executable run at several sizes with its symbol ranges, output shapes and constraint violations. |
 | Python unit tests (`PyTorchPythonUnit`) | `test/pytorch/python/` | PyTorch and pytest in the build's Python | Backend options and fallback, the ctypes binding, library lookup and the HIP-version check. |
 | torch.export tests (part of `PyTorchPythonUnit`) | `test/pytorch/python/test_export.py` | As above. GPU cases also need ROCm PyTorch, torch-mlir and the native library, and skip otherwise | Signature caching and argument handling with a fake native layer, plus runner loading and comparison. On a GPU: `compile_exported` at two batch sizes of a dynamic program, and `hip-torch-runner --verify` on a `.pt2`. |
+| Dynamic shape tests | `test/pytorch/python/test_dynamic.py` | ROCm PyTorch, torch-mlir, GPU and the native library | `compile_exported` and `torch.compile(dynamic=True)` compile once and match PyTorch at several batch sizes under strict mode. |
 | GPU dispatch test | `test/pytorch/python/test_conv2d.py` | Installed wheel, ROCm PyTorch, torch-mlir, GPU | `torch.compile(backend="hipep")` runs in hip-ep under strict mode. |
 
 A test that claims GPU execution must prove native dispatch. Strict mode
@@ -237,9 +301,12 @@ native `wrap_conv` diagnostic.
 
 - **Whole graphs only.** A captured region compiles completely or runs in
   PyTorch. There is no partitioning of a region into native and PyTorch parts.
-- **Static shapes.** A new input shape triggers a new Dynamo capture, or a
-  new specialization of an exported program, and a new compilation.
-  Data-dependent output shapes are not supported.
+- **Dynamic shapes.** Sizes must be plain shape symbols on the inputs, and
+  every output size must be a linear function of them. Ops outside the list in
+  [Dynamic shapes](#dynamic-shapes) accept only static dims. A graph the
+  frontend cannot compile with symbols compiles per concrete shape
+  (torch.export) or falls back (torch.compile). Data-dependent output shapes
+  are not supported.
 - **One device.** Only HIP device 0 is supported, and the process locks its
   device selection on first use.
 - **Synchronous runs.** `run_graph` waits for the caller's stream. Stream
