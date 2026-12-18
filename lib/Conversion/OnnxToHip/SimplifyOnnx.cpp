@@ -173,6 +173,13 @@ static bool canDemoteF64(mlir::func::FuncOp funcOp) {
     if (!op->getName().getStringRef().starts_with("onnx.") ||
         op->getNumRegions() != 0)
       blocked = true;
+    // Preserve nonzero f64 values that would underflow before a BOOL cast.
+    if (op->getName().getStringRef() == "onnx.Cast" &&
+        llvm::any_of(op->getOperandTypes(), isF64Tensor)) {
+      auto to = op->getAttrOfType<mlir::IntegerAttr>("to");
+      if (to && to.getInt() == 9) // ONNX TensorProto::BOOL
+        blocked = true;
+    }
     if (op->getName().getStringRef() == "onnx.Constant" &&
         !mlir::isa_and_nonnull<mlir::DenseFPElementsAttr>(op->getAttr("value")))
       blocked = true;
