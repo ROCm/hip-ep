@@ -66,6 +66,11 @@ extern "C" hipError_t hipStreamCreate(hipStream_t *stream) {
   return hipSuccess;
 }
 
+extern "C" hipError_t hipStreamCreateWithFlags(hipStream_t *stream,
+                                               unsigned int) {
+  return hipStreamCreate(stream);
+}
+
 extern "C" hipError_t hipStreamDestroy(hipStream_t stream) {
   MOCK_PRINT("[MOCK] hipStreamDestroy(%p)\n", stream);
   free(stream);
