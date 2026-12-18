@@ -1558,6 +1558,158 @@
       "gaps": []
     },
     {
+      "leaf": "cast/Xfp32_Yfp64",
+      "package_executable": "hipdnn-kernel-ut-cast-xfp32-yfp64.exe",
+      "source": "test_cast.cpp",
+      "capabilities": {
+        "coverage": true,
+        "timing": "shared",
+        "mode": "label_only",
+        "rank": false
+      },
+      "suite": {
+        "args": [
+          "--coverage"
+        ],
+        "coverage_default": "HIPDNN_UT_COVERAGE, else 3"
+      },
+      "custom": {
+        "selected_by": "--n or --seed",
+        "params": [
+          {
+            "name": "n",
+            "flag": "--n",
+            "make": "N",
+            "type": "int",
+            "exe_default": 257,
+            "make_default": 257,
+            "description": "Elements of input and output; runs f32 -> f64 and f64 -> f32. The first ones are special values, the rest seeded random values."
+          },
+          {
+            "name": "seed",
+            "flag": "--seed",
+            "make": "SEED",
+            "type": "int",
+            "description": "Seed of the random values. Unset uses n, as in the suite."
+          }
+        ],
+        "constraints": [
+          "unknown, incomplete or out-of-range arguments exit 2"
+        ],
+        "checks": [
+          "n >= 1",
+          "seed >= 0"
+        ]
+      },
+      "examples": [
+        {
+          "name": "suite_tier1",
+          "coverage": 1
+        },
+        {
+          "name": "samdec_iou_scores_x_1024",
+          "values": {
+            "n": 4096
+          }
+        }
+      ],
+      "gaps": []
+    },
+    {
+      "leaf": "elementwise_binary/Xfp64_Wfp64_Yfp64",
+      "package_executable": "hipdnn-kernel-ut-elementwise-binary-xfp64-wfp64-yfp64.exe",
+      "source": "test_elementwise_binary.cpp",
+      "capabilities": {
+        "coverage": true,
+        "timing": "shared",
+        "mode": "label_only",
+        "rank": false
+      },
+      "suite": {
+        "args": [
+          "--coverage"
+        ],
+        "coverage_default": "HIPDNN_UT_COVERAGE, else 3"
+      },
+      "custom": {
+        "selected_by": "--lhs, --rhs, --op or --seed",
+        "params": [
+          {
+            "name": "lhs",
+            "flag": "--lhs",
+            "make": "LHS",
+            "type": "string",
+            "exe_default": "2x3x4x5",
+            "make_default": "2x3x4x5",
+            "description": "lhs shape NxCxHxW (ranks below 4 left-padded with 1); each extent in [1, 2^20]."
+          },
+          {
+            "name": "rhs",
+            "flag": "--rhs",
+            "make": "RHS",
+            "type": "string",
+            "exe_default": "1x3x1x1",
+            "make_default": "1x3x1x1",
+            "description": "rhs shape NxCxHxW; on each axis equal to lhs, or 1 on one side (broadcast)."
+          },
+          {
+            "name": "op",
+            "flag": "--op",
+            "make": "OP",
+            "type": "string",
+            "choices": [
+              "add",
+              "mul",
+              "min",
+              "max",
+              "div"
+            ],
+            "exe_default": "add",
+            "make_default": "add",
+            "description": "Binary op."
+          },
+          {
+            "name": "seed",
+            "flag": "--seed",
+            "make": "SEED",
+            "type": "int",
+            "description": "Seed of the random values. Unset uses the output volume, as in the suite."
+          }
+        ],
+        "constraints": [
+          "every lhs and rhs axis is equal, or 1 on one side",
+          "the output volume is at most 2^28",
+          "unknown, incomplete or out-of-range arguments, and shapes that do not broadcast, exit 2"
+        ],
+        "checks": [
+          "seed >= 0"
+        ]
+      },
+      "examples": [
+        {
+          "name": "suite_tier1",
+          "coverage": 1
+        },
+        {
+          "name": "samdec_decoder_add_8",
+          "values": {
+            "lhs": "1x1x1x4",
+            "rhs": "1x1x1x4",
+            "op": "add"
+          }
+        },
+        {
+          "name": "channel_bias_64x128x128",
+          "values": {
+            "lhs": "1x64x128x128",
+            "rhs": "1x64x1x1",
+            "op": "max"
+          }
+        }
+      ],
+      "gaps": []
+    },
+    {
       "leaf": "group_norm/Xfp16_Wfp16_Yfp16",
       "package_executable": "hipdnn-kernel-ut-group-norm-xfp16-wfp16-yfp16.exe",
       "source": "test_group_norm.cpp",
