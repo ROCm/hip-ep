@@ -392,6 +392,14 @@ FailureOr<Value> createEmptyLike(ConversionPatternRewriter &rewriter,
                      tensor::getMixedSizes(rewriter, op->getLoc(), source));
 }
 
+Value emptyLike(OpBuilder &builder, Location loc, Value like, Type element) {
+  auto type = cast<RankedTensorType>(like.getType());
+  if (type.hasStaticShape())
+    return tensor::EmptyOp::create(builder, loc, type.getShape(), element);
+  return tensor::EmptyOp::create(
+      builder, loc, tensor::getMixedSizes(builder, loc, like), element);
+}
+
 Value shapeTensor(OpBuilder &builder, Location loc,
                   ArrayRef<OpFoldResult> sizes) {
   Type i64 = builder.getI64Type();

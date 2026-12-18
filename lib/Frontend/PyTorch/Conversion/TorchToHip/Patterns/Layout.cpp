@@ -6,6 +6,7 @@
 #include "Conversion/TorchToHip/CompileDevice.h"
 #include "Conversion/TorchToHip/Patterns.h"
 #include "Conversion/TorchToHip/TorchDtype.h"
+#include "Conversion/TorchToHip/TorchShape.h"
 
 #include "hip/Conversion/HipConversionUtils.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
@@ -132,10 +133,14 @@ class SingletonDimLowering : public OpConversionPattern<TorchOp> {
   matchAndRewrite(TorchOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     Value input = adaptor.getSelf();
-    auto source = staticTensor(input);
+    auto sourceType = dyn_cast<RankedTensorType>(input.getType());
     auto result =
         this->getTypeConverter()->template convertType<RankedTensorType>(
             op.getResult());
+    if (sourceType && result &&
+        !(sourceType.hasStaticShape() && result.hasStaticShape()))
+      return lowerDynamic(op, input, sourceType, result, rewriter);
+    auto source = staticTensor(input);
     if (!source || !result || !result.hasStaticShape() ||
         source.getElementType() != result.getElementType())
       return rewriter.notifyMatchFailure(op, "requires static tensor types");
@@ -167,6 +172,50 @@ class SingletonDimLowering : public OpConversionPattern<TorchOp> {
     else
       rewriter.replaceOpWithNewOp<tensor::CollapseShapeOp>(op, result, input,
                                                            groups);
+    return success();
+  }
+
+  // Adding a unit dimension is an expand_shape whose output shape is the
+  // input's extents with a 1 inserted. Removing one needs the dimension to be
+  // known to be 1: a `?` dimension cannot be squeezed away.
+  LogicalResult lowerDynamic(TorchOp op, Value input, RankedTensorType source,
+                             RankedTensorType result,
+                             ConversionPatternRewriter &rewriter) const {
+    if (source.getElementType() != result.getElementType())
+      return rewriter.notifyMatchFailure(op, "requires matching element types");
+    auto axis = getAxis(op.getDim(), source.getRank() + (Expand ? 1 : 0));
+    if (failed(axis))
+      return rewriter.notifyMatchFailure(op, "invalid dimension");
+    SmallVector<int64_t> shape(source.getShape());
+    if constexpr (Expand) {
+      shape.insert(shape.begin() + *axis, 1);
+    } else {
+      if (source.isDynamicDim(*axis))
+        return rewriter.notifyMatchFailure(
+            op, "a dynamic dimension cannot be squeezed away");
+      if (shape[*axis] != 1) {
+        if (source != result)
+          return rewriter.notifyMatchFailure(op, "invalid squeezed shape");
+        rewriter.replaceOp(op, input);
+        return success();
+      }
+      shape.erase(shape.begin() + *axis);
+    }
+    if (!hip::isResultTypeCompatibleWithInferredShape(result, shape))
+      return rewriter.notifyMatchFailure(op,
+                                         "result shape disagrees with axis");
+    int64_t baseRank = Expand ? source.getRank() : result.getRank();
+    auto groups = singletonReassociation(baseRank, *axis);
+    if constexpr (Expand) {
+      SmallVector<OpFoldResult> sizes =
+          tensor::getMixedSizes(rewriter, op.getLoc(), input);
+      sizes.insert(sizes.begin() + *axis, rewriter.getIndexAttr(1));
+      rewriter.replaceOpWithNewOp<tensor::ExpandShapeOp>(op, result, input,
+                                                         groups, sizes);
+    } else {
+      rewriter.replaceOpWithNewOp<tensor::CollapseShapeOp>(op, result, input,
+                                                           groups);
+    }
     return success();
   }
 };
@@ -298,6 +347,8 @@ class BroadcastLowering : public OpConversionPattern<TorchOp> {
     auto result =
         this->getTypeConverter()->template convertType<RankedTensorType>(
             op.getResult());
+    if (result && !(source && result.hasStaticShape()))
+      return lowerDynamic(op, adaptor, input, result, rewriter);
     SmallVector<int64_t> shape;
     if (!source || !result || !result.hasStaticShape() ||
         source.getElementType() != result.getElementType() ||
@@ -330,6 +381,62 @@ class BroadcastLowering : public OpConversionPattern<TorchOp> {
     auto expand = hip::ExpandOp::create(rewriter, loc, context, input,
                                         makeIntVector(rewriter, loc, shape),
                                         makeEmpty(rewriter, loc, result));
+    rewriter.replaceOp(op, expand.getResultTensors());
+    return success();
+  }
+
+  // The target shape holds run-time ints (aten.size.int results and their
+  // arithmetic). A -1 keeps the extent of the input axis it lines up with.
+  LogicalResult lowerDynamic(TorchOp op, typename Base::OpAdaptor adaptor,
+                             Value input, RankedTensorType result,
+                             ConversionPatternRewriter &rewriter) const {
+    auto source = dyn_cast<RankedTensorType>(input.getType());
+    Location loc = op.getLoc();
+    Value sizeOperand = adaptor.getSize();
+    FailureOr<hip::pytorch::MixedIntList> list =
+        hip::pytorch::matchMixedIntList(rewriter, loc, sizeOperand);
+    if (!source || failed(list) ||
+        source.getElementType() != result.getElementType() ||
+        static_cast<int64_t>(list->elements.size()) != result.getRank() ||
+        source.getRank() > result.getRank() || result.getRank() > 4)
+      return rewriter.notifyMatchFailure(
+          op, "requires a size list of ints and a result of rank 4 or less");
+    SmallVector<OpFoldResult> inputSizes =
+        tensor::getMixedSizes(rewriter, loc, input);
+    int64_t leading = result.getRank() - source.getRank();
+    SmallVector<OpFoldResult> sizes;
+    for (auto [axis, size] : llvm::enumerate(list->elements)) {
+      int64_t inputAxis = static_cast<int64_t>(axis) - leading;
+      std::optional<int64_t> constant = getConstantIntValue(size);
+      if (constant && *constant == -1) {
+        if (inputAxis < 0)
+          return rewriter.notifyMatchFailure(op,
+                                             "-1 for a new leading dimension");
+        sizes.push_back(inputSizes[inputAxis]);
+        continue;
+      }
+      // A static extent other than 1 must match: it cannot be broadcast.
+      if (constant && inputAxis >= 0 && !source.isDynamicDim(inputAxis) &&
+          source.getDimSize(inputAxis) != 1 &&
+          source.getDimSize(inputAxis) != *constant)
+        return rewriter.notifyMatchFailure(op,
+                                           "incompatible broadcast dimensions");
+      sizes.push_back(size);
+    }
+    if (source == result) {
+      rewriter.replaceOp(op, input);
+      return success();
+    }
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    FailureOr<Value> init =
+        hip::pytorch::createEmpty(rewriter, op, result, sizes);
+    if (failed(init))
+      return failure();
+    auto expand = hip::ExpandOp::create(
+        rewriter, loc, *ctxOrFailure, input,
+        hip::pytorch::shapeTensor(rewriter, loc, sizes), *init);
     rewriter.replaceOp(op, expand.getResultTensors());
     return success();
   }

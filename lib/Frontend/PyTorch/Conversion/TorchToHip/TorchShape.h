@@ -67,6 +67,11 @@ FailureOr<Value> createEmptyLike(ConversionPatternRewriter &rewriter,
                                  Operation *op, RankedTensorType type,
                                  Value source);
 
+/// tensor.empty of `element` with the shape of `like`: the static
+/// tensor.empty for a static shape, otherwise one with the sizes read from
+/// `like` at run time. For a result that has the shape of an operand.
+Value emptyLike(OpBuilder &builder, Location loc, Value like, Type element);
+
 /// A shape operand (tensor<Nxi64>) for ops that take their shape as a tensor:
 /// a dense arith.constant when every size is constant, otherwise
 /// tensor.from_elements of i64 values.

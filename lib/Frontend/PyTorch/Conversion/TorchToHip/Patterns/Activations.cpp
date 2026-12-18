@@ -5,6 +5,7 @@
 
 #include "Conversion/TorchToHip/CastCodes.h"
 #include "Conversion/TorchToHip/Patterns.h"
+#include "Conversion/TorchToHip/TorchShape.h"
 
 #include "hip/Conversion/HipConversionUtils.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
@@ -47,15 +48,15 @@ Value enforceBound(ConversionPatternRewriter &rewriter, Location loc,
   auto payload = DenseElementsAttr::get(scalarType, boundAttr);
   Value bound =
       hip::ConstantOp::create(rewriter, loc, scalarType, payload).getResult();
-  auto mask = tensor::EmptyOp::create(rewriter, loc, type.getShape(),
-                                      rewriter.getI1Type());
+  Value mask =
+      hip::pytorch::emptyLike(rewriter, loc, input, rewriter.getI1Type());
   // Ordered comparison retains NaN and signed zero whenever the bound does
   // not apply. The same lower-bound rule implements ReLU.
   Value outside =
       hip::LessOp::create(rewriter, loc, context, lower ? input : bound,
                           lower ? bound : input, mask)
           ->getResult(0);
-  Value init = tensor::EmptyOp::create(rewriter, loc, type.getShape(), element);
+  Value init = hip::pytorch::emptyLike(rewriter, loc, input, element);
   return hip::WhereOp::create(rewriter, loc, context, outside, bound, input,
                               init)
       ->getResult(0);
@@ -96,9 +97,9 @@ class ActivationLowering : public OpConversionPattern<TorchOp> {
     auto type =
         this->getTypeConverter()->template convertType<RankedTensorType>(
             op.getResult());
-    if (!type || !type.hasStaticShape() || type != input.getType())
+    if (!type || type != input.getType())
       return rewriter.notifyMatchFailure(
-          op, "requires matching static input and result shapes");
+          op, "requires matching input and result shapes");
     Type element = type.getElementType();
     const bool isBFloatActivation =
         element.isBF16() && (std::is_same_v<TorchOp, Torch::AtenSigmoidOp> ||
@@ -117,8 +118,8 @@ class ActivationLowering : public OpConversionPattern<TorchOp> {
         // BF16 input so NaN payloads and signed zero are retained.
         auto floatType =
             RankedTensorType::get(type.getShape(), rewriter.getF32Type());
-        Value floatInit = tensor::EmptyOp::create(
-            rewriter, loc, type.getShape(), rewriter.getF32Type());
+        Value floatInit = hip::pytorch::emptyLike(rewriter, loc, input,
+                                                  rewriter.getF32Type());
         Value wide = hip::CastOp::create(
                          rewriter, loc, context, input, floatInit,
                          rewriter.getI64IntegerAttr(hip::pytorch::kCastFloat32))
@@ -129,8 +130,8 @@ class ActivationLowering : public OpConversionPattern<TorchOp> {
                               DenseElementsAttr::get(
                                   floatScalar, rewriter.getF32FloatAttr(0)))
                               .getResult();
-        Value maskInit = tensor::EmptyOp::create(rewriter, loc, type.getShape(),
-                                                 rewriter.getI1Type());
+        Value maskInit =
+            hip::pytorch::emptyLike(rewriter, loc, input, rewriter.getI1Type());
         Value negative = hip::LessOp::create(rewriter, loc, context, wide,
                                              floatZero, maskInit)
                              .getResult(0);
@@ -140,8 +141,7 @@ class ActivationLowering : public OpConversionPattern<TorchOp> {
                          DenseElementsAttr::get(
                              bfloatScalar, rewriter.getFloatAttr(element, 0)))
                          .getResult();
-        Value init =
-            tensor::EmptyOp::create(rewriter, loc, type.getShape(), element);
+        Value init = hip::pytorch::emptyLike(rewriter, loc, input, element);
         rewriter.replaceOp(op, hip::WhereOp::create(rewriter, loc, context,
                                                     negative, zero, input, init)
                                    .getResult(0));
@@ -151,8 +151,7 @@ class ActivationLowering : public OpConversionPattern<TorchOp> {
                                           Bound{0.0, std::nullopt},
                                           /*lower=*/true));
     } else {
-      Value init =
-          tensor::EmptyOp::create(rewriter, loc, type.getShape(), element);
+      Value init = hip::pytorch::emptyLike(rewriter, loc, input, element);
       rewriter.template replaceOpWithNewOp<HipOp>(op, TypeRange{type}, context,
                                                   input, init);
     }
@@ -170,12 +169,11 @@ class SiluLowering : public OpConversionPattern<Torch::AtenSiluOp> {
     auto inputType = dyn_cast<RankedTensorType>(input.getType());
     auto resultType =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
-    if (!inputType || !resultType || !inputType.hasStaticShape() ||
-        inputType != resultType ||
+    if (!inputType || !resultType || inputType != resultType ||
         (!inputType.getElementType().isF16() &&
          !inputType.getElementType().isF32()))
       return rewriter.notifyMatchFailure(
-          op, "requires matching static FP16 or FP32 tensors");
+          op, "requires matching FP16 or FP32 tensors");
     FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
     if (failed(ctxOrFailure))
       return failure();
@@ -184,8 +182,9 @@ class SiluLowering : public OpConversionPattern<Torch::AtenSiluOp> {
     Value context = *ctxOrFailure;
     auto computeType =
         RankedTensorType::get(inputType.getShape(), rewriter.getF32Type());
+    Value source = input;
     auto empty = [&]() -> Value {
-      return tensor::EmptyOp::create(rewriter, loc, computeType.getShape(),
+      return hip::pytorch::emptyLike(rewriter, loc, source,
                                      computeType.getElementType());
     };
     // Evaluate x * sigmoid(x) in FP32 and round to FP16 once at the end, as
@@ -203,8 +202,8 @@ class SiluLowering : public OpConversionPattern<Torch::AtenSiluOp> {
                              rewriter.getF64FloatAttr(1.0))
             .getResult(0);
     if (half) {
-      Value output = tensor::EmptyOp::create(
-          rewriter, loc, resultType.getShape(), resultType.getElementType());
+      Value output = hip::pytorch::emptyLike(rewriter, loc, source,
+                                             resultType.getElementType());
       activation = hip::CastOp::create(
                        rewriter, loc, context, activation, output,
                        rewriter.getI64IntegerAttr(hip::pytorch::kCastFloat16))
@@ -228,13 +227,12 @@ class ClampLowering : public OpConversionPattern<Torch::AtenClampOp> {
     auto lower = readBound(op.getMin());
     auto upper = readBound(op.getMax());
     FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
-    if (failed(ctxOrFailure) || !type || !type.hasStaticShape() ||
-        type != input.getType() ||
+    if (failed(ctxOrFailure) || !type || type != input.getType() ||
         (!type.getElementType().isF16() && !type.getElementType().isF32()) ||
         type.getRank() > 4 || failed(lower) || failed(upper) ||
         (!*lower && !*upper))
       return rewriter.notifyMatchFailure(
-          op, "requires static FP16 or FP32 tensors and scalar bounds");
+          op, "requires FP16 or FP32 tensors and scalar bounds");
 
     Value context = *ctxOrFailure;
     if (*lower)
@@ -259,13 +257,12 @@ class HardtanhLowering : public OpConversionPattern<Torch::AtenHardtanhOp> {
     auto lower = readBound(op.getMinVal());
     auto upper = readBound(op.getMaxVal());
     FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
-    if (failed(ctxOrFailure) || !type || !type.hasStaticShape() ||
-        type != adaptor.getSelf().getType() ||
+    if (failed(ctxOrFailure) || !type || type != adaptor.getSelf().getType() ||
         (!type.getElementType().isF16() && !type.getElementType().isF32()) ||
         type.getRank() > 4 || failed(lower) || failed(upper) || !*lower ||
         !*upper)
       return rewriter.notifyMatchFailure(
-          op, "requires static FP16 or FP32 and constant bounds");
+          op, "requires FP16 or FP32 and constant bounds");
     Value context = *ctxOrFailure;
     Value input = enforceBound(rewriter, op.getLoc(), context,
                                adaptor.getSelf(), type, **lower, true);
@@ -285,14 +282,13 @@ class LeakyReluLowering : public OpConversionPattern<Torch::AtenLeakyReluOp> {
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     auto slope = readBound(op.getNegativeSlope());
     FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
-    if (failed(ctxOrFailure) || !type || !type.hasStaticShape() ||
-        type != adaptor.getSelf().getType() ||
+    if (failed(ctxOrFailure) || !type || type != adaptor.getSelf().getType() ||
         (!type.getElementType().isF16() && !type.getElementType().isF32()) ||
         failed(slope) || !*slope || !std::isfinite((*slope)->asDouble))
       return rewriter.notifyMatchFailure(
-          op, "requires static FP16/FP32 and a finite slope");
-    Value init = tensor::EmptyOp::create(rewriter, op.getLoc(), type.getShape(),
-                                         type.getElementType());
+          op, "requires FP16/FP32 and a finite slope");
+    Value init = hip::pytorch::emptyLike(
+        rewriter, op.getLoc(), adaptor.getSelf(), type.getElementType());
     auto result = hip::LeakyReluOp::create(
         rewriter, op.getLoc(), type, *ctxOrFailure, adaptor.getSelf(), init,
         rewriter.getF64FloatAttr((*slope)->asDouble));
