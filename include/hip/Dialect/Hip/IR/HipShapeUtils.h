@@ -113,6 +113,20 @@ FailureOr<SmallVector<OpFoldResult>> reifyGatherND(OpBuilder &b, Location loc,
                                                    Value data, Value indices,
                                                    int64_t batchDims);
 
+/// Wrap negative reduction axes against `rank`, reject out-of-range ones and
+/// return the axes sorted with repeats removed. The one axis rule shared by
+/// reduction destination construction and reification.
+FailureOr<SmallVector<int64_t>> normalizeReductionAxes(int64_t rank,
+                                                       ArrayRef<int64_t> axes);
+
+/// Pure shape rule of a reduction over explicit axes: reduced axes keep extent
+/// 1 when keepdims is set and are removed otherwise. Dynamic extents pass
+/// through. Fails for an empty or invalid axis list; the empty-axes meaning
+/// (all axes or no-op) is frontend specific and is resolved by the caller.
+FailureOr<SmallVector<int64_t>>
+inferReductionShape(ArrayRef<int64_t> inputShape, ArrayRef<int64_t> axes,
+                    bool keepdims);
+
 /// Reify a reduction with constant axes.
 /// Keep reduced axes at extent 1 when keepdims is set. Otherwise, remove them.
 /// Empty axes select all axes unless noopWithEmptyAxes is set.

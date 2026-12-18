@@ -192,6 +192,13 @@ Imported and inferred extents follow standard
 shaped-type compatibility: a dynamic extent on either side is compatible,
 while unequal static extents are contradictions.
 
+Reductions follow the same split. `normalizeReductionAxes` and
+`inferReductionShape` hold the axis and keepdims rule for explicit axes;
+`reifyReductionWithKeepdims` validates through them before creating index SSA,
+and frontend converters (for example the PyTorch one) derive their destination
+shape from them and add only frontend-specific checks. The meaning of an empty
+axis list stays with the caller.
+
 MatMul destination construction (`createMatmulEmptyTensor`) likewise uses
 `reifyMatmulShape`, the reifier behind `MatmulOp` and `QMatmulOp`
 result-shape queries. The batch dims are right-aligned, and each one comes
