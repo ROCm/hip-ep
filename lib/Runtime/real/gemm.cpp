@@ -13,6 +13,7 @@
 #include <hipblaslt/hipblaslt-ext.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -112,8 +113,10 @@ struct GemmAlgoTable {
   std::mutex mu;
   std::unordered_map<GemmCacheKey, GemmCacheEntry, GemmCacheKeyHash> map;
   // The offline LUT for this device and the loaded hipBLASLt, resolved once on
-  // the first cold miss (resolveGemmLut), outside mu; null when there is none.
-  std::once_flag lut_once;
+  // the first cold miss (resolveGemmLut) under lut_mu rather than mu; null when
+  // there is none. lut_resolved (release) publishes lut for lock-free reads.
+  std::mutex lut_mu;
+  std::atomic<bool> lut_resolved{false};
   const GemmLutTable *lut = nullptr;
 };
 
@@ -643,15 +646,16 @@ static const GemmLutTable *resolveGemmLut(hipblasLtHandle_t handle) {
   const GemmLutTable *stale =
       lut ? nullptr : findGemmLutTableAnyBuild(props.gcnArchName, cu);
   if (stale) {
-    static std::once_flag stale_once;
-    std::call_once(stale_once, [&] {
+    // std::call_once is avoided: its MSVC __std_init_once_* support symbols are
+    // unresolvable in the JIT-linked runtime bitcode.
+    static std::atomic_flag warned = ATOMIC_FLAG_INIT;
+    if (!warned.test_and_set(std::memory_order_relaxed))
       fprintf(stderr,
               "[GEMM_LUT] %s (%d CUs): the table was measured with hipBLASLt "
               "%d %s, but the loaded hipBLASLt is %d %s; wrap_gemm benchmarks "
               "each new problem instead\n",
               props.gcnArchName, cu, stale->hipblaslt_version,
               stale->hipblaslt_revision, version, revision);
-    });
   } else if (hipdnn_ep_gemm_lut_log_enabled()) {
     if (lut)
       fprintf(stderr,
@@ -673,7 +677,15 @@ static bool lutGemmAlgo(GemmAlgoTable &table, const GemmCacheKey &key,
                         hipblasLtMatrixLayout_t a, hipblasLtMatrixLayout_t b,
                         hipblasLtMatrixLayout_t c, float alpha,
                         GemmCacheEntry &entry) {
-  std::call_once(table.lut_once, [&] { table.lut = resolveGemmLut(handle); });
+  // Double-checked on lut_mu, not table.mu (std::call_once is avoided, see
+  // resolveGemmLut).
+  if (!table.lut_resolved.load(std::memory_order_acquire)) {
+    std::lock_guard<std::mutex> lk(table.lut_mu);
+    if (!table.lut_resolved.load(std::memory_order_relaxed)) {
+      table.lut = resolveGemmLut(handle);
+      table.lut_resolved.store(true, std::memory_order_release);
+    }
+  }
   const GemmLutTable *lut = table.lut;
   if (!lut)
     return false;
