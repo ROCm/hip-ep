@@ -171,6 +171,12 @@ inline bool isSplitKEpilogueOp(Operation &op,
   return false;
 }
 
+// Whether hip-winograd-conv's gate admits an fp16 3x3 stride-1 pad-1 conv of
+// this [N, inC, height, width] input and outC filters (WinogradConv.cpp). The
+// other eligibility checks of that pass are not part of the answer.
+bool winogradGateAdmits(int64_t inC, int64_t outC, int64_t height,
+                        int64_t width);
+
 // A static integer nearest upsample is a repeated read of the input: with
 // asymmetric coordinates and floor rounding, output o copies input o / scale.
 // round_prefer_floor matches that repeat only for scales 1 and 2, because a

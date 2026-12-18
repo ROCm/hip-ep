@@ -179,6 +179,11 @@ struct RocMlirFusionExtraOptions {
   /// hip-winograd-conv's view-read: the kinds of conv inputs a Winograd
   /// kernel reads in place from the source of a view. Empty: none.
   std::string winogradViewRead;
+  /// hip-split-conv-over-concat: "" (the pass does not run), "direct" (it
+  /// leaves the convs the Winograd gate admits alone) or "all".
+  std::string concatSplit;
+  /// The passes that can report what they did print it.
+  bool verbose = false;
 };
 
 void addRocMlirFusionPasses(

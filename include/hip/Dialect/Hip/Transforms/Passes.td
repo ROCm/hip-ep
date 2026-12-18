@@ -703,6 +703,58 @@ def DecomposeConvTransposePass
   ];
 }
 
+def SplitConvOverConcatPass
+    : Pass<"hip-split-conv-over-concat", "mlir::func::FuncOp"> {
+  let summary = "Run a conv of a two-input channel concat as one conv per input";
+  let description = [{
+    A convolution is linear in its input channels:
+    `conv(concat(a, b), W, bias) = conv(a, W[:, :Ca]) + conv(b, W[:, Ca:], bias)`.
+    The pass rewrites an ungrouped fp16 `hip.conv` with a constant filter whose
+    input is the channel concat of two static rank-4 tensors (a `hip.concat`
+    on axis 1, or the `tensor.insert_slice` chain into `tensor.empty` the
+    importer writes) and is the concat's only reader into two convs, each
+    with its slice of the filter, and a `hip.add` of their results. The
+    concat is never stored; the fusion takes the add, and the activation
+    after it, into the second conv's kernel as a residual. The first conv
+    (the partial one) is the one that reads the first piece, or the piece
+    behind a `hip.resize` when exactly one piece is such an upsample, which
+    that conv can then read as a view.
+
+    The partial result is rounded to the element type once more than in the
+    single conv, so the result is not bit-identical.
+
+    The gate: every piece's channels fill whole `vector-bytes` loads (so the
+    piece can be stored channels-last on its own), and
+    `kernel area * min(Ca, Cb) >= min-window-channels` (each half does enough
+    work per output element to pay for storing and reading the partial
+    result). With `winograd` (the pipeline runs `hip-winograd-conv` after this
+    pass), a 3x3 stride-1 pad-1 conv that the Winograd gate admits, as a
+    whole or for one of its pieces, reads the concat in place as before; it
+    is split only with `split-winograd`, and its partial conv then gets a
+    zero bias so that both halves stay in the Winograd shape class.
+
+    The pass runs after `hip-merge-sibling-matmuls` and before
+    `hip-winograd-conv` in the rocMLIR fusion passes, only on request.
+  }];
+  let options = [
+    Option<"vectorBytes", "vector-bytes", "int64_t", /*default=*/"16",
+           "Each piece's channels must fill whole loads of this many bytes; "
+           "0: any channel count">,
+    Option<"minWindowChannels", "min-window-channels", "int64_t",
+           /*default=*/"72",
+           "The least kernel area times channels of the smaller piece">,
+    Option<"winograd", "winograd", "bool", /*default=*/"false",
+           "hip-winograd-conv runs after this pass: leave the convs its gate "
+           "admits alone">,
+    Option<"splitWinograd", "split-winograd", "bool", /*default=*/"false",
+           "With winograd, split the convs the Winograd gate admits too">,
+    Option<"verbose", "verbose", "bool", /*default=*/"false",
+           "Print the number of convs split per function">
+  ];
+  let dependentDialects = ["mlir::hip::HipDialect",
+                           "mlir::tensor::TensorDialect"];
+}
+
 def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
   let summary = "Run eligible fp16 3x3 convs as fused Winograd F(2x2, 3x3) kernels";
   let description = [{

@@ -1,0 +1,213 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// ============================================================================
+// TEST PURPOSE:
+// Verify hip-split-conv-over-concat: a conv that alone reads the channel
+// concat of two tensors becomes one conv per tensor, each with its slice of
+// the filter, and a hip.add; the concat goes away. The gate leaves every
+// other conv alone.
+//
+// Test cases:
+// 1. insert_slice   - the importer's concat (insert_slice chain): split; the
+//                     first conv has no bias, the second the bias
+// 2. hip_concat     - a hip.concat on axis 1: split
+// 3. upsample_second - the piece behind a hip.resize becomes the partial conv
+// 4. three_pieces   - a three-input concat is left alone
+// 5. two_readers    - a concat with a second reader is left alone
+// 6. odd_channels   - a piece that does not fill whole vector loads: no split
+// 7. winograd_form  - a conv the Winograd gate admits is split only with
+//                     split-winograd, and its partial conv gets a zero bias
+// 8. pointwise_small - a 1x1 conv over few channels: too little work, no split
+// ============================================================================
+
+// RUN: hip-mlir-opt %s --split-input-file --hip-split-conv-over-concat | FileCheck %s --check-prefixes=CHECK,DIRECT
+// RUN: hip-mlir-opt %s --split-input-file --hip-split-conv-over-concat="winograd=true" | FileCheck %s --check-prefixes=CHECK,NOWINO
+// RUN: hip-mlir-opt %s --split-input-file --hip-split-conv-over-concat="winograd=true split-winograd=true" | FileCheck %s --check-prefixes=CHECK,WINO
+
+// CHECK-LABEL: func.func @insert_slice
+// CHECK-SAME: %[[A:[a-z0-9]+]]: tensor<1x448x72x84xf16>, %[[B:[a-z0-9]+]]: tensor<1x256x72x84xf16>
+// CHECK-NOT: tensor.insert_slice
+// CHECK-DAG: %[[WA:.*]] = hip.constant {{.*}} : tensor<256x448x3x3xf16>
+// CHECK-DAG: %[[WB:.*]] = hip.constant {{.*}} : tensor<256x256x3x3xf16>
+// CHECK: %[[T:.*]] = hip.conv(%{{.*}}) ins(%[[A]], %[[WA]] : tensor<1x448x72x84xf16>, tensor<256x448x3x3xf16>) outs(%{{.*}} : tensor<1x256x72x84xf16>)
+// CHECK: %[[Y0:.*]] = hip.conv(%{{.*}}) ins(%[[B]], %[[WB]], %{{.*}} : tensor<1x256x72x84xf16>, tensor<256x256x3x3xf16>, tensor<256xf16>) outs(%{{.*}} : tensor<1x256x72x84xf16>)
+// CHECK: %[[Y:.*]] = hip.add(%{{.*}}) ins(%[[Y0]], %[[T]] :
+// CHECK: hip.leaky_relu(%{{.*}}) ins(%[[Y]] :
+func.func @insert_slice(%ctx: !hip.context, %a: tensor<1x448x72x84xf16>,
+                        %b: tensor<1x256x72x84xf16>) -> tensor<1x256x72x84xf16> {
+  %w = hip.constant {value = dense<0.5> : tensor<256x704x3x3xf16>} : tensor<256x704x3x3xf16>
+  %bias = hip.constant {value = dense<1.0> : tensor<256xf16>} : tensor<256xf16>
+  %e = tensor.empty() : tensor<1x704x72x84xf16>
+  %s0 = tensor.insert_slice %a into %e[0, 0, 0, 0] [1, 448, 72, 84] [1, 1, 1, 1]
+      : tensor<1x448x72x84xf16> into tensor<1x704x72x84xf16>
+  %s1 = tensor.insert_slice %b into %s0[0, 448, 0, 0] [1, 256, 72, 84] [1, 1, 1, 1]
+      : tensor<1x256x72x84xf16> into tensor<1x704x72x84xf16>
+  %i0 = tensor.empty() : tensor<1x256x72x84xf16>
+  %c = hip.conv(%ctx) ins(%s1, %w, %bias : tensor<1x704x72x84xf16>,
+      tensor<256x704x3x3xf16>, tensor<256xf16>) outs(%i0 : tensor<1x256x72x84xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x256x72x84xf16>
+  %i1 = tensor.empty() : tensor<1x256x72x84xf16>
+  %y = hip.leaky_relu(%ctx) ins(%c : tensor<1x256x72x84xf16>)
+      outs(%i1 : tensor<1x256x72x84xf16>) {alpha = 0.1 : f64} : tensor<1x256x72x84xf16>
+  return %y : tensor<1x256x72x84xf16>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @hip_concat
+// CHECK-SAME: %[[A:[a-z0-9]+]]: tensor<1x448x72x84xf16>, %[[B:[a-z0-9]+]]: tensor<1x256x72x84xf16>
+// CHECK-NOT: hip.concat
+// CHECK: %[[T:.*]] = hip.conv(%{{.*}}) ins(%[[A]], %{{.*}} : tensor<1x448x72x84xf16>, tensor<256x448x1x1xf16>)
+// CHECK: %[[Y0:.*]] = hip.conv(%{{.*}}) ins(%[[B]], %{{.*}} : tensor<1x256x72x84xf16>, tensor<256x256x1x1xf16>)
+// CHECK: hip.add(%{{.*}}) ins(%[[Y0]], %[[T]] :
+func.func @hip_concat(%ctx: !hip.context, %a: tensor<1x448x72x84xf16>,
+                      %b: tensor<1x256x72x84xf16>) -> tensor<1x256x72x84xf16> {
+  %w = hip.constant {value = dense<0.5> : tensor<256x704x1x1xf16>} : tensor<256x704x1x1xf16>
+  %e = tensor.empty() : tensor<1x704x72x84xf16>
+  %s = hip.concat(%ctx) ins(%a, %b : tensor<1x448x72x84xf16>, tensor<1x256x72x84xf16>)
+      outs(%e : tensor<1x704x72x84xf16>) {axis = 1 : i64} : tensor<1x704x72x84xf16>
+  %i0 = tensor.empty() : tensor<1x256x72x84xf16>
+  %c = hip.conv(%ctx) ins(%s, %w : tensor<1x704x72x84xf16>,
+      tensor<256x704x1x1xf16>) outs(%i0 : tensor<1x256x72x84xf16>)
+      {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x256x72x84xf16>
+  return %c : tensor<1x256x72x84xf16>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @upsample_second
+// CHECK-SAME: %[[A:[a-z0-9]+]]: tensor<1x256x72x84xf16>, %[[D:[a-z0-9]+]]: tensor<1x448x36x42xf16>
+// CHECK: %[[U:.*]] = hip.resize(%{{.*}}) ins(%[[D]]
+// CHECK: %[[T:.*]] = hip.conv(%{{.*}}) ins(%[[U]], %{{.*}} : tensor<1x448x72x84xf16>, tensor<256x448x3x3xf16>)
+// CHECK: %[[Y0:.*]] = hip.conv(%{{.*}}) ins(%[[A]], %{{.*}}, %{{.*}} : tensor<1x256x72x84xf16>, tensor<256x256x3x3xf16>, tensor<256xf16>)
+// CHECK: hip.add(%{{.*}}) ins(%[[Y0]], %[[T]] :
+func.func @upsample_second(%ctx: !hip.context, %a: tensor<1x256x72x84xf16>,
+                           %d: tensor<1x448x36x42xf16>) -> tensor<1x256x72x84xf16> {
+  %w = hip.constant {value = dense<0.5> : tensor<256x704x3x3xf16>} : tensor<256x704x3x3xf16>
+  %bias = hip.constant {value = dense<1.0> : tensor<256xf16>} : tensor<256xf16>
+  %iu = tensor.empty() : tensor<1x448x72x84xf16>
+  %u = hip.resize(%ctx) ins(%d : tensor<1x448x36x42xf16>)
+      outs(%iu : tensor<1x448x72x84xf16>)
+      {coord_transform = 1 : i64, mode = 0 : i64, nearest_mode = 2 : i64} : tensor<1x448x72x84xf16>
+  %e = tensor.empty() : tensor<1x704x72x84xf16>
+  %s0 = tensor.insert_slice %a into %e[0, 0, 0, 0] [1, 256, 72, 84] [1, 1, 1, 1]
+      : tensor<1x256x72x84xf16> into tensor<1x704x72x84xf16>
+  %s1 = tensor.insert_slice %u into %s0[0, 256, 0, 0] [1, 448, 72, 84] [1, 1, 1, 1]
+      : tensor<1x448x72x84xf16> into tensor<1x704x72x84xf16>
+  %i0 = tensor.empty() : tensor<1x256x72x84xf16>
+  %c = hip.conv(%ctx) ins(%s1, %w, %bias : tensor<1x704x72x84xf16>,
+      tensor<256x704x3x3xf16>, tensor<256xf16>) outs(%i0 : tensor<1x256x72x84xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x256x72x84xf16>
+  return %c : tensor<1x256x72x84xf16>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @three_pieces
+// CHECK-NOT: hip.add
+// CHECK: hip.concat
+// CHECK: hip.conv
+func.func @three_pieces(%ctx: !hip.context, %a: tensor<1x256x72x84xf16>,
+                        %b: tensor<1x256x72x84xf16>, %c3: tensor<1x192x72x84xf16>)
+    -> tensor<1x256x72x84xf16> {
+  %w = hip.constant {value = dense<0.5> : tensor<256x704x3x3xf16>} : tensor<256x704x3x3xf16>
+  %e = tensor.empty() : tensor<1x704x72x84xf16>
+  %s = hip.concat(%ctx) ins(%a, %b, %c3 : tensor<1x256x72x84xf16>, tensor<1x256x72x84xf16>, tensor<1x192x72x84xf16>)
+      outs(%e : tensor<1x704x72x84xf16>) {axis = 1 : i64} : tensor<1x704x72x84xf16>
+  %i0 = tensor.empty() : tensor<1x256x72x84xf16>
+  %c = hip.conv(%ctx) ins(%s, %w : tensor<1x704x72x84xf16>,
+      tensor<256x704x3x3xf16>) outs(%i0 : tensor<1x256x72x84xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x256x72x84xf16>
+  return %c : tensor<1x256x72x84xf16>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @two_readers
+// CHECK-NOT: hip.add
+// CHECK: hip.concat
+// CHECK: hip.conv
+func.func @two_readers(%ctx: !hip.context, %a: tensor<1x448x72x84xf16>,
+                       %b: tensor<1x256x72x84xf16>)
+    -> (tensor<1x256x72x84xf16>, tensor<1x704x72x84xf16>) {
+  %w = hip.constant {value = dense<0.5> : tensor<256x704x3x3xf16>} : tensor<256x704x3x3xf16>
+  %e = tensor.empty() : tensor<1x704x72x84xf16>
+  %s = hip.concat(%ctx) ins(%a, %b : tensor<1x448x72x84xf16>, tensor<1x256x72x84xf16>)
+      outs(%e : tensor<1x704x72x84xf16>) {axis = 1 : i64} : tensor<1x704x72x84xf16>
+  %i0 = tensor.empty() : tensor<1x256x72x84xf16>
+  %c = hip.conv(%ctx) ins(%s, %w : tensor<1x704x72x84xf16>,
+      tensor<256x704x3x3xf16>) outs(%i0 : tensor<1x256x72x84xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x256x72x84xf16>
+  return %c, %s : tensor<1x256x72x84xf16>, tensor<1x704x72x84xf16>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @odd_channels
+// CHECK-NOT: hip.add
+// CHECK: hip.conv
+func.func @odd_channels(%ctx: !hip.context, %a: tensor<1x444x72x84xf16>,
+                        %b: tensor<1x260x72x84xf16>) -> tensor<1x256x72x84xf16> {
+  %w = hip.constant {value = dense<0.5> : tensor<256x704x3x3xf16>} : tensor<256x704x3x3xf16>
+  %e = tensor.empty() : tensor<1x704x72x84xf16>
+  %s = hip.concat(%ctx) ins(%a, %b : tensor<1x444x72x84xf16>, tensor<1x260x72x84xf16>)
+      outs(%e : tensor<1x704x72x84xf16>) {axis = 1 : i64} : tensor<1x704x72x84xf16>
+  %i0 = tensor.empty() : tensor<1x256x72x84xf16>
+  %c = hip.conv(%ctx) ins(%s, %w : tensor<1x704x72x84xf16>,
+      tensor<256x704x3x3xf16>) outs(%i0 : tensor<1x256x72x84xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x256x72x84xf16>
+  return %c : tensor<1x256x72x84xf16>
+}
+
+// -----
+
+// 128 -> 48 channels at 64x64 is a shape the Winograd gate admits.
+// CHECK-LABEL: func.func @winograd_form
+// DIRECT: hip.add
+// NOWINO-NOT: hip.add
+// NOWINO: hip.concat
+// WINO-NOT: hip.concat
+// WINO-DAG: %[[Z:.*]] = hip.constant {value = dense<0.000000e+00> : tensor<48xf16>} : tensor<48xf16>
+// WINO: %[[T:.*]] = hip.conv(%{{.*}}) ins(%{{.*}}, %{{.*}}, %[[Z]] : tensor<1x80x64x64xf16>, tensor<48x80x3x3xf16>, tensor<48xf16>)
+// WINO: %[[Y0:.*]] = hip.conv(%{{.*}}) ins(%{{.*}}, %{{.*}}, %{{.*}} : tensor<1x48x64x64xf16>, tensor<48x48x3x3xf16>, tensor<48xf16>)
+// WINO: hip.add(%{{.*}}) ins(%[[Y0]], %[[T]] :
+func.func @winograd_form(%ctx: !hip.context, %a: tensor<1x80x64x64xf16>,
+                         %b: tensor<1x48x64x64xf16>) -> tensor<1x48x64x64xf16> {
+  %w = hip.constant {value = dense<0.5> : tensor<48x128x3x3xf16>} : tensor<48x128x3x3xf16>
+  %bias = hip.constant {value = dense<1.0> : tensor<48xf16>} : tensor<48xf16>
+  %e = tensor.empty() : tensor<1x128x64x64xf16>
+  %s = hip.concat(%ctx) ins(%a, %b : tensor<1x80x64x64xf16>, tensor<1x48x64x64xf16>)
+      outs(%e : tensor<1x128x64x64xf16>) {axis = 1 : i64} : tensor<1x128x64x64xf16>
+  %i0 = tensor.empty() : tensor<1x48x64x64xf16>
+  %c = hip.conv(%ctx) ins(%s, %w, %bias : tensor<1x128x64x64xf16>,
+      tensor<48x128x3x3xf16>, tensor<48xf16>) outs(%i0 : tensor<1x48x64x64xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x48x64x64xf16>
+  return %c : tensor<1x48x64x64xf16>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @pointwise_small
+// CHECK-NOT: hip.add
+// CHECK: hip.conv
+func.func @pointwise_small(%ctx: !hip.context, %a: tensor<1x16x72x84xf16>,
+                           %b: tensor<1x16x72x84xf16>) -> tensor<1x16x72x84xf16> {
+  %w = hip.constant {value = dense<0.5> : tensor<16x32x1x1xf16>} : tensor<16x32x1x1xf16>
+  %e = tensor.empty() : tensor<1x32x72x84xf16>
+  %s = hip.concat(%ctx) ins(%a, %b : tensor<1x16x72x84xf16>, tensor<1x16x72x84xf16>)
+      outs(%e : tensor<1x32x72x84xf16>) {axis = 1 : i64} : tensor<1x32x72x84xf16>
+  %i0 = tensor.empty() : tensor<1x16x72x84xf16>
+  %c = hip.conv(%ctx) ins(%s, %w : tensor<1x32x72x84xf16>,
+      tensor<16x32x1x1xf16>) outs(%i0 : tensor<1x16x72x84xf16>)
+      {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x16x72x84xf16>
+  return %c : tensor<1x16x72x84xf16>
+}

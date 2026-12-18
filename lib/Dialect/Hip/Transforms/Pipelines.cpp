@@ -672,6 +672,16 @@ void mlir::hip::addRocMlirFusionAnchorPasses(
   // chain the anchor fusion outlines: the merged op is split the same way.
   // Before Winograd too, so a merged sibling conv group stays one rocMLIR conv.
   pm.addNestedPass<func::FuncOp>(createMergeSiblingMatmulsPass());
+  // After the sibling merge, so the two convs of a split are not merged with
+  // other readers of their inputs into a sliced group; before Winograd, whose
+  // gate then sees each half.
+  if (!extra.concatSplit.empty()) {
+    SplitConvOverConcatPassOptions splitOptions;
+    splitOptions.winograd = winograd;
+    splitOptions.splitWinograd = extra.concatSplit == "all";
+    splitOptions.verbose = extra.verbose;
+    pm.addNestedPass<func::FuncOp>(createSplitConvOverConcatPass(splitOptions));
+  }
   if (winograd) {
     WinogradConvPassOptions winogradOptions;
     winogradOptions.viewRead = extra.winogradViewRead;

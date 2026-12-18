@@ -494,6 +494,17 @@ bool isEligible(ConvOp conv, const ViewReadKinds &kinds, ViewRead &view) {
   return isProfitable(x[1], w[0], x[2], x[3]);
 }
 
+} // namespace
+
+bool winogradGateAdmits(int64_t inC, int64_t outC, int64_t height,
+                        int64_t width) {
+  if (std::optional<bool> forced = forcedVerdict(inC, outC, height, width))
+    return *forced;
+  return isProfitable(inC, outC, height, width);
+}
+
+namespace {
+
 struct WinogradConvPass : public impl::WinogradConvPassBase<WinogradConvPass> {
   using impl::WinogradConvPassBase<WinogradConvPass>::WinogradConvPassBase;
 

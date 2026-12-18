@@ -287,6 +287,22 @@ std::string winogradViewRead() {
   return kinds;
 }
 
+// HIPDNN_EP_ROCMLIR_CONCAT_SPLIT: a conv that alone reads a two-input channel
+// concat runs as one conv per input (hip-split-conv-over-concat). Unset,
+// empty, "0" or another off value: off ("", today's module). "all" or
+// "winograd": every such conv ("all"). Anything else ("1", "direct"): only
+// the convs that stay rocMLIR convs ("direct").
+std::string concatSplitMode() {
+  const std::string text = hip_get_env("HIPDNN_EP_ROCMLIR_CONCAT_SPLIT");
+  llvm::StringRef value = llvm::StringRef(text).trim();
+  if (value.empty() || value == "0" || value.equals_insensitive("off") ||
+      value.equals_insensitive("false") || value.equals_insensitive("no"))
+    return "";
+  if (value.equals_insensitive("all") || value.equals_insensitive("winograd"))
+    return "all";
+  return "direct";
+}
+
 // HIPDNN_EP_ROCMLIR_CL_CARRIERS: a comma-separated list of the carrier kinds
 // of the channels-last chains ("pad", "resize", "pool", and "view" for the
 // absorbed nearest-upsample view of a reader), or "1" / "all" for every kind.
@@ -411,6 +427,9 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
         target += "+wview=" + kinds;
       }
     }
+    // The concat split changes which convs exist.
+    if (std::string mode = concatSplitMode(); !target.empty() && !mode.empty())
+      target += "+csplit=" + mode;
     // The channels-last layout changes kernel signatures and filters, so
     // each setting is its own artifact. Off adds nothing.
     if (!target.empty()) {
@@ -791,6 +810,9 @@ bool CompilerDriver::runMLIRPasses(
       mlir::hip::RocMlirFusionExtraOptions extraOpts;
       if (winograd)
         extraOpts.winogradViewRead = winogradViewRead();
+      // HIPDNN_EP_ROCMLIR_CONCAT_SPLIT (off unless set): see concatSplitMode.
+      extraOpts.concatSplit = concatSplitMode();
+      extraOpts.verbose = hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE");
       const std::string fusionReportPath =
           hip_get_env("HIPDNN_EP_ROCMLIR_FUSION_REPORT");
       // HIPDNN_EP_ROCMLIR_CHANNELS_LAST (off unless set; see
