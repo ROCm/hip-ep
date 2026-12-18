@@ -124,6 +124,8 @@ the zero fill of its output, as at inference.
 `HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE` adds a `+no-standalone-ew` suffix
 after that, because it changes which ops run as rocMLIR kernels
 (`gfx1151+autotune=quick+cu=20+no-standalone-ew`).
+`HIPDNN_EP_ROCMLIR_NO_ATTENTION` adds a `+no-attention` suffix after that, for
+the same reason.
 
 The model cache / EPContext identity is derived from the graph alone, so the EP
 refuses to load an artifact whose recorded value differs from the current one;
@@ -140,7 +142,9 @@ of artifact. `adaptive` (default) is MIGraphX's `adaptive_topk_benchmark`: a
 short coarse pass over every candidate, then bundled launches for the ten
 fastest within 4x of the best (see `include/hip/Compiler/RocMlir/AdaptiveBenchmark.h`).
 `simple` gives every candidate 20 warmup and 100 timed launches. Benchmark
-inputs hold generated data (floats in [-1, 1), small integers), not zeros.
+inputs hold generated data (floats in [-1, 1), small integers), not zeros. An
+integer argument that an attention kernel reads as its count of valid keys
+holds the number of keys, so that the kernel visits every key.
 
 ---
 

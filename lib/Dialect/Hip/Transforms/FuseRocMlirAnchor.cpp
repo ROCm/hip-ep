@@ -133,8 +133,16 @@ DequantizeLinearOp getInt4Weights(Operation *anchor) {
 // compile a non-quantized integer tosa op, which this pipeline does not
 // establish. The i32 accumulator of a quantized anchor is its init, not an
 // input. With `int4Weights`, a float convolution, matmul or gemm of packed-int4
-// weights takes their dequantize into its kernel.
-std::optional<Decomposition> getAnchorKind(Operation *op, bool int4Weights) {
+// weights takes their dequantize into its kernel. With `attention`, an
+// attention that convert-hip-to-tosa converts (describeRockAttention) is an
+// anchor as it is: the conversion reads the operation itself, and its integer
+// key padding mask is a kernel input.
+std::optional<Decomposition> getAnchorKind(Operation *op, bool int4Weights,
+                                           bool attention) {
+  if (isa<MultiHeadAttentionOp>(op))
+    return attention && isAttentionAnchor(op)
+               ? std::optional(Decomposition::None)
+               : std::nullopt;
   if (auto conv = dyn_cast<QLinearConvOp>(op))
     return conv->getNumResults() == 1 && planQLinearConv(conv)
                ? std::optional(Decomposition::QLinearConv)
@@ -851,13 +859,14 @@ RocMlirOp outline(const KernelParts &parts, bool elementwise,
 
 class AnchorPlanner {
 public:
-  AnchorPlanner(Block &block, bool int4Weights)
-      : block(block), int4Weights(int4Weights) {}
+  AnchorPlanner(Block &block, bool int4Weights, bool attention)
+      : block(block), int4Weights(int4Weights), attention(attention) {}
 
   SmallVector<KernelPlan> plan() {
     SmallVector<KernelPlan> plans;
     for (Operation &op : block)
-      if (std::optional<Decomposition> kind = getAnchorKind(&op, int4Weights))
+      if (std::optional<Decomposition> kind =
+              getAnchorKind(&op, int4Weights, attention))
         plans.push_back({&op, *kind, {}, {}});
     for (KernelPlan &plan : plans)
       claimInputViews(plan);
@@ -1090,7 +1099,12 @@ private:
         if (!end)
           continue;
         auto module = dyn_cast<RocMlirElementwiseOp>(end);
-        bool crop = !module && canTakeCrop(end, kernel, path);
+        // An attention kernel keeps a crop of its result outside: storing
+        // through an inverted slice is unproven for rock.attention, and the
+        // cheaper form, narrowing its queries or values to the kept region,
+        // belongs to the attention planning.
+        bool crop = !module && !isa<MultiHeadAttentionOp>(plan.anchor) &&
+                    canTakeCrop(end, kernel, path);
         if (cropsOnly && !crop)
           continue;
         if (!crop && (module ? !canTake(plan.anchor, module, kernel, path)
@@ -1174,6 +1188,7 @@ private:
 
   Block &block;
   bool int4Weights;
+  bool attention;
   DenseSet<Operation *> taken;
   // The views that an anchor reads as its input, which no epilogue takes. They
   // are not in `taken`: the outline absorbs them like any input view.
@@ -1370,7 +1385,7 @@ public:
     if (funcOp.getSymName() != "main_graph" || funcOp.isExternal())
       return;
     Block &block = funcOp.getBody().front();
-    AnchorPlanner planner(block, int4Weights);
+    AnchorPlanner planner(block, int4Weights, attention);
     SmallVector<KernelPlan> plans = planner.plan();
     claimed = &planner.getTaken();
     rankOneShape = Value();
