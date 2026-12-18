@@ -749,7 +749,7 @@ class TensorBasePowLowering : public OpConversionPattern<TorchOp> {
           *broadcast != type.getShape())
         return rewriter.notifyMatchFailure(
             op, "requires a constant splat FP32 exponent");
-      exponent = values.getSplatValue<APFloat>().convertToDouble();
+      exponent = values.template getSplatValue<APFloat>().convertToDouble();
     }
     if (!std::isfinite(static_cast<float>(exponent)))
       return rewriter.notifyMatchFailure(op, "requires a finite FP32 exponent");
