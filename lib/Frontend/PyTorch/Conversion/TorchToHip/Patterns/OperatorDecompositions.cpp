@@ -266,6 +266,15 @@ class DiffOperatorLowering : public OpConversionPattern<Torch::OperatorOp> {
       return success();
     }
 
+    // The decomposition emits one slice pair and one subtraction per step, so
+    // a large n on a long dim would expand without bound. An empty result needs
+    // no steps; reject the rest above a small limit.
+    constexpr int64_t maxDiffSteps = 64;
+    bool emptyResult = extent - steps == 0;
+    if (!emptyResult && steps > maxDiffSteps)
+      return rewriter.notifyMatchFailure(
+          op, "requires an order of at most 64 for a non-empty result");
+
     Location loc = op.getLoc();
     Value value = self;
     if (padded) {
@@ -276,6 +285,10 @@ class DiffOperatorLowering : public OpConversionPattern<Torch::OperatorOp> {
       value =
           Torch::AtenCatOp::create(rewriter, loc, withSizes(selfType, sizes),
                                    list, torchInt(rewriter, loc, dim));
+    }
+    if (emptyResult) {
+      rewriter.replaceOp(op, narrow(rewriter, loc, value, dim, 0, 0));
+      return success();
     }
     for (int64_t step = 0; step < steps; ++step) {
       int64_t length = extent - step - 1;
