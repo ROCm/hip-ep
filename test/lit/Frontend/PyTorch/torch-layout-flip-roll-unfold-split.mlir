@@ -64,6 +64,24 @@ module {
     %r = torch.aten.unfold %a, %dim, %size, %step : !torch.vtensor<[5,3],f32>, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[3,3,3],f32>
     return %r : !torch.vtensor<[3,3,3],f32>
   }
+  // Unfold has no rank cap of its own: a rank-8 input on a non-last axis
+  // gathers and transposes at rank 9.
+  // CHECK-LABEL: func.func @unfold_rank8(
+  // CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context, [[IN:%[a-z0-9_]+]]: tensor<1x1x1x1x1x1x5x3xf32>) -> tensor<1x1x1x1x1x1x2x3x2xf32>
+  // CHECK: [[INDEX:%.*]] = hip.constant {value = dense<{{\[\[}}0, 1], [2, 3{{\]\]}}> : tensor<2x2xi64>} : tensor<2x2xi64>
+  // CHECK-NEXT: [[EMPTY0:%.*]] = tensor.empty() : tensor<1x1x1x1x1x1x2x2x3xf32>
+  // CHECK-NEXT: [[GATHER:%.*]] = hip.gather([[CTX]]) ins([[IN]], [[INDEX]] : tensor<1x1x1x1x1x1x5x3xf32>, tensor<2x2xi64>) outs([[EMPTY0]] : tensor<1x1x1x1x1x1x2x2x3xf32>) {axis = 6 : i64} : tensor<1x1x1x1x1x1x2x2x3xf32>
+  // CHECK-NEXT: [[EMPTY1:%.*]] = tensor.empty() : tensor<1x1x1x1x1x1x2x3x2xf32>
+  // CHECK-NEXT: [[OUT:%.*]] = hip.transpose([[CTX]]) ins([[GATHER]] : tensor<1x1x1x1x1x1x2x2x3xf32>) outs([[EMPTY1]] : tensor<1x1x1x1x1x1x2x3x2xf32>) {perm = [0, 1, 2, 3, 4, 5, 6, 8, 7]} : tensor<1x1x1x1x1x1x2x3x2xf32>
+  // CHECK-NEXT: return [[OUT]] : tensor<1x1x1x1x1x1x2x3x2xf32>
+  // CHECK-NOT: torch.
+  func.func @unfold_rank8(%a: !torch.vtensor<[1,1,1,1,1,1,5,3],f32>) -> !torch.vtensor<[1,1,1,1,1,1,2,3,2],f32> {
+    %dim = torch.constant.int 6
+    %size = torch.constant.int 2
+    %step = torch.constant.int 2
+    %r = torch.aten.unfold %a, %dim, %size, %step : !torch.vtensor<[1,1,1,1,1,1,5,3],f32>, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[1,1,1,1,1,1,2,3,2],f32>
+    return %r : !torch.vtensor<[1,1,1,1,1,1,2,3,2],f32>
+  }
   // prims.squeeze of two singleton axes is one collapse_shape that folds each
   // singleton into its neighbor.
   // CHECK-LABEL: func.func @squeeze(
