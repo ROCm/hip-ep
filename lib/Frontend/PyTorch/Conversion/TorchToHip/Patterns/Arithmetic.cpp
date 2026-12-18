@@ -749,12 +749,18 @@ class TensorBasePowLowering : public OpConversionPattern<TorchOp> {
     auto result =
         this->getTypeConverter()->template convertType<RankedTensorType>(
             op.getResult());
-    if (!type || type != result || !type.hasStaticShape() ||
+    // A scalar exponent leaves the base's shape alone, so a dynamic dim passes
+    // through; a tensor exponent is broadcast against static shapes only.
+    constexpr bool scalarExponent =
+        std::is_same_v<TorchOp, Torch::AtenPowTensorScalarOp>;
+    if (!type || type != result ||
+        (!scalarExponent && !type.hasStaticShape()) ||
         !type.getElementType().isF32() ||
-        llvm::any_of(type.getShape(),
-                     [](int64_t extent) { return extent <= 0; }))
+        llvm::any_of(type.getShape(), [](int64_t extent) {
+          return !ShapedType::isDynamic(extent) && extent <= 0;
+        }))
       return rewriter.notifyMatchFailure(
-          op, "requires static positive FP32 base and result");
+          op, "requires a positive FP32 base and result");
 
     double exponent;
     if constexpr (std::is_same_v<TorchOp, Torch::AtenPowTensorScalarOp>) {
@@ -788,8 +794,8 @@ class TensorBasePowLowering : public OpConversionPattern<TorchOp> {
       return failure();
     Value context = *ctxOrFailure;
     Location loc = op.getLoc();
-    Value output = tensor::EmptyOp::create(rewriter, loc, type.getShape(),
-                                           type.getElementType());
+    Value output =
+        hip::pytorch::emptyLike(rewriter, loc, input, type.getElementType());
     auto lowered =
         hip::PowOp::create(rewriter, loc, TypeRange{type}, context, input,
                            output, rewriter.getF64FloatAttr(exponent));

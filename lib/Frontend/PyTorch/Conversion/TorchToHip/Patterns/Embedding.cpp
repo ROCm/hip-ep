@@ -4,6 +4,7 @@
  */
 
 #include "Conversion/TorchToHip/Patterns.h"
+#include "Conversion/TorchToHip/TorchShape.h"
 
 #include "hip/Conversion/HipConversionUtils.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
@@ -33,12 +34,11 @@ class EmbeddingLowering : public OpConversionPattern<Torch::AtenEmbeddingOp> {
     if (!weightType || !weightType.hasStaticShape() ||
         weightType.getRank() != 2 || !weightType.getElementType().isF32() ||
         weightType.getDimSize(0) == 0 || weightType.getDimSize(1) == 0 ||
-        !indicesType || !indicesType.hasStaticShape() ||
-        !indicesType.getElementType().isSignlessInteger(64) ||
+        !indicesType || !indicesType.getElementType().isSignlessInteger(64) ||
         llvm::is_contained(indicesType.getShape(), 0) || !resultType ||
         resultType.getElementType() != weightType.getElementType())
       return rewriter.notifyMatchFailure(
-          op, "requires a static FP32 weight matrix and static i64 indices");
+          op, "requires a static FP32 weight matrix and i64 indices");
 
     SmallVector<int64_t> shape(indicesType.getShape());
     shape.push_back(weightType.getDimSize(1));
@@ -67,11 +67,17 @@ class EmbeddingLowering : public OpConversionPattern<Torch::AtenEmbeddingOp> {
     // Forward embedding reads the padding row like any other row. This
     // prototype requires IDs within the weight table.
     Location loc = op.getLoc();
-    Value init = tensor::EmptyOp::create(rewriter, loc, shape,
-                                         resultType.getElementType());
+    // The indices may have dynamic dims; the result carries them through.
+    SmallVector<OpFoldResult> sizes =
+        tensor::getMixedSizes(rewriter, loc, indices);
+    sizes.push_back(rewriter.getIndexAttr(weightType.getDimSize(1)));
+    FailureOr<Value> init =
+        hip::pytorch::createEmpty(rewriter, op, resultType, sizes);
+    if (failed(init))
+      return failure();
     auto gather =
         hip::GatherOp::create(rewriter, loc, *ctxOrFailure, weight, indices,
-                              init, rewriter.getI64IntegerAttr(0));
+                              *init, rewriter.getI64IntegerAttr(0));
     rewriter.replaceOp(op, gather->getResults());
     return success();
   }
