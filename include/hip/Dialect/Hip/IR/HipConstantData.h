@@ -61,6 +61,12 @@ std::optional<ScalarFactor> getScalarFactor(Value value);
 std::optional<llvm::APFloat> getScalarFactorValue(Value value,
                                                   bool *outOfRange = nullptr);
 
+/// Whether a multiplication by the scalar factor `scalar`, or a division by
+/// it with `divides`, does not enlarge its operand: the factor as the graph
+/// computes it (getScalarFactorValue) has a magnitude of at most 1, a divisor
+/// one of at least 1. False for a value that is no scalar factor.
+bool scalarScaleShrinks(Value scalar, bool divides);
+
 /// Whether a chain of scalar scales, `factors` in the order the graph
 /// applies them, keeps a value in range at every step whenever the value
 /// before the chain and the value after it are in range: the product of the

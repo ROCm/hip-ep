@@ -109,6 +109,20 @@ std::optional<llvm::APFloat> mlir::hip::getScalarFactorValue(Value value,
   return result;
 }
 
+bool mlir::hip::scalarScaleShrinks(Value scalar, bool divides) {
+  std::optional<llvm::APFloat> value = getScalarFactorValue(scalar);
+  if (!value || value->isNaN())
+    return false;
+  llvm::APFloat magnitude = *value;
+  magnitude.clearSign();
+  llvm::APFloat one(magnitude.getSemantics(), 1);
+  llvm::APFloat::cmpResult order = magnitude.compare(one);
+  if (order == llvm::APFloat::cmpEqual)
+    return true;
+  return divides ? order == llvm::APFloat::cmpGreaterThan
+                 : order == llvm::APFloat::cmpLessThan;
+}
+
 bool mlir::hip::scaleChainStaysInRange(llvm::ArrayRef<double> factors) {
   llvm::SmallVector<double> partial;
   double product = 1.0;

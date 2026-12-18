@@ -837,6 +837,38 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<2x4x16x8xf16>, %k: tensor<2
 
 // -----
 
+// scale_q_enlarges: A scalar constant that enlarges Q stays in front of the
+// product, outside the region, whose Q is the scaled value. Behind the
+// product it would scale a product that can underflow to zero (Q = K =
+// 2^-75 and a scale of 2^75) where the graph has a score. A scale that
+// shrinks moves into the region (scale_qk).
+
+// CHECK-LABEL: func.func @main_graph
+// CHECK: %[[QS:.*]] = hip.mul(%{{.*}}) ins(%{{.*}}, %{{.*}} : tensor<2x4x16x8xf16>, tensor<f16>)
+// CHECK-NOT: hip.matmul
+// CHECK: hip.rocmlir_attention(%{{.*}}) ins(%[[QS]], %{{[^:]*}} : tensor<2x4x16x8xf16>, tensor<2x4x8x16xf16>, tensor<2x4x16x8xf16>)
+// CHECK-NOT: hip.rocmlir_attention
+// CHECK: return
+func.func @main_graph(%ctx: !hip.context, %q: tensor<2x4x16x8xf16>, %k: tensor<2x4x8x16xf16>, %v: tensor<2x4x16x8xf16>)
+    -> tensor<2x4x16x8xf16> {
+  %c1 = hip.constant {value = dense<2.0> : tensor<f16>} : tensor<f16>
+  %e2 = tensor.empty() : tensor<2x4x16x8xf16>
+  %m3 = hip.mul(%ctx) ins(%q, %c1 : tensor<2x4x16x8xf16>, tensor<f16>)
+      outs(%e2 : tensor<2x4x16x8xf16>) -> tensor<2x4x16x8xf16>
+  %e6 = tensor.empty() : tensor<2x4x16x16xf16>
+  %mm7 = hip.matmul(%ctx) ins(%m3, %k : tensor<2x4x16x8xf16>, tensor<2x4x8x16xf16>)
+      outs(%e6 : tensor<2x4x16x16xf16>) : tensor<2x4x16x16xf16>
+  %e8 = tensor.empty() : tensor<2x4x16x16xf16>
+  %p9 = hip.miopen.softmax(%ctx) ins(%mm7 : tensor<2x4x16x16xf16>)
+      outs(%e8 : tensor<2x4x16x16xf16>) -> tensor<2x4x16x16xf16>
+  %e10 = tensor.empty() : tensor<2x4x16x8xf16>
+  %mm11 = hip.matmul(%ctx) ins(%p9, %v : tensor<2x4x16x16xf16>, tensor<2x4x16x8xf16>)
+      outs(%e10 : tensor<2x4x16x8xf16>) : tensor<2x4x16x8xf16>
+  return %mm11 : tensor<2x4x16x8xf16>
+}
+
+// -----
+
 // scale_chain: Two scalar scales that both shrink the scores are the one
 // scale of the kernel.
 

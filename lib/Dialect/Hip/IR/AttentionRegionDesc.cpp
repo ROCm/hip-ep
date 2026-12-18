@@ -285,19 +285,30 @@ std::optional<Value> RegionDescriber::readScaledOperand(Value operand,
   Value source;
   std::optional<APFloat> factor;
   bool divides = false;
+  Value scalar;
   if (auto mul = dyn_cast_if_present<MulOp>(def)) {
     bool constantFirst = !isInput(mul.getLhs());
     source = constantFirst ? mul.getRhs() : mul.getLhs();
-    factor = scalarFloatOf(constantFirst ? mul.getLhs() : mul.getRhs());
+    scalar = constantFirst ? mul.getLhs() : mul.getRhs();
   } else if (auto div = dyn_cast_if_present<DivOp>(def)) {
     source = div.getLhs();
-    factor = scalarFloatOf(div.getRhs());
+    scalar = div.getRhs();
     divides = true;
   }
+  if (scalar)
+    factor = scalarFloatOf(scalar);
   if (!source || !isInput(source) || !factor || !operand.hasOneUse() ||
       shapeOf(source) != shapeOf(operand)) {
     refuse(name + " is not an input of the region or one scaled by a scalar "
                   "constant");
+    return std::nullopt;
+  }
+  // The kernel applies the scale behind the product. A scale that enlarges
+  // Q or K must stay in front of it: the unscaled product can underflow to
+  // zero where the product of the graph is a finite score.
+  if (!scalarScaleShrinks(scalar, divides)) {
+    refuse(name + " is enlarged by a scalar constant, which stays in front "
+                  "of the product");
     return std::nullopt;
   }
   use(def);

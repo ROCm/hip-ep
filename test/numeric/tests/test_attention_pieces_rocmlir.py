@@ -272,6 +272,19 @@ def swin_v2(net: Net):
     net.output(net.node("MatMul", [net.softmax(scores), v]), [b, n, s, h])
 
 
+def q_scale_enlarges(net: Net):
+    """A scalar above 1 on Q in front of the product. The kernel keeps it
+    there, as a prologue of Q: behind the product it would scale a product
+    that can underflow to zero where the graph has a score."""
+    b, n, s, h = 2, 4, 32, 32
+    q = net.input("q", net.uniform([b, n, s, h], bound=0.125))
+    k = net.input("k", net.uniform([b, n, h, s]))
+    v = net.input("v", net.uniform([b, n, s, h]))
+    scaled = net.node("Mul", [q, net.const("gain", np.array(4.0))])
+    scores = net.node("Mul", [net.node("MatMul", [scaled, k]), _scale(net, h)])
+    net.output(net.node("MatMul", [net.softmax(scores), v]), [b, n, s, h])
+
+
 def tensor_scale_then_enlarge(net: Net):
     """A logit scale for each head, then a scalar above 1 on the scores: the
     kernel keeps the order of the graph, tensor scale first."""
@@ -595,6 +608,7 @@ FAMILIES = {
     "swin": Family(swin),
     "swin_v2": Family(swin_v2),
     "tensor_scale_then_enlarge": Family(tensor_scale_then_enlarge),
+    "q_scale_enlarges": Family(q_scale_enlarges),
     "sam_window": Family(sam_window),
     "sam_global": Family(sam_global),
     "softmax_f32": Family(softmax_f32, dtypes=(F16,)),

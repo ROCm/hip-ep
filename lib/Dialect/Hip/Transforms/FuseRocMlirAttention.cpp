@@ -185,13 +185,23 @@ private:
     Operation *def = value.getDefiningOp();
     if (auto product = dyn_cast<MatmulOp>(def)) {
       ops.insert(def);
-      // A scalar scale on Q or K joins the scale of the scores.
+      // A scalar scale on Q or K that does not enlarge it joins the scale of
+      // the scores, which the kernel applies behind the product. One that
+      // enlarges stays in front, outside the region: the kernel takes it as
+      // a prologue of that operand. Behind the product it would scale a
+      // product that has already underflowed (Q = K = 2^-75 and a Q scale
+      // of 2^75 give 2^-75 in the graph and 0 that way).
       for (Value operand : {product.getA(), product.getB()}) {
         Operation *scaled = operand.getDefiningOp();
-        if (scaled && isa<MulOp, DivOp>(scaled) && hasOneReaderHere(operand) &&
-            llvm::any_of(scaled->getOperands(), [](Value operand) {
-              return belongsInRegion(operand, /*causalInRegion=*/false);
-            }))
+        if (!scaled || !hasOneReaderHere(operand))
+          continue;
+        bool shrinks = false;
+        if (auto mul = dyn_cast<MulOp>(scaled))
+          shrinks = scalarScaleShrinks(mul.getLhs(), /*divides=*/false) ||
+                    scalarScaleShrinks(mul.getRhs(), /*divides=*/false);
+        else if (auto div = dyn_cast<DivOp>(scaled))
+          shrinks = scalarScaleShrinks(div.getRhs(), /*divides=*/true);
+        if (shrinks)
           ops.insert(scaled);
       }
       return true;

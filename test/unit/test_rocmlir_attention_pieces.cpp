@@ -71,6 +71,8 @@ std::vector<Graph> supportedGraphs() {
   add("scale in two steps the same way", kScaleChain).scale = 0.125f;
   // 0.5945313 as f16, on Q and on K.
   add("scale on Q and K", kScaleQk).scale = 0.5947266f * 0.5947266f;
+  // The scale stays on Q, outside the region, as a prologue of the kernel.
+  add("scale that enlarges Q", kScaleQEnlarges);
   {
     Graph &perHead = add("scale for each head", kScalePerHead);
     perHead.scoreScale = true;
@@ -208,6 +210,8 @@ const Refusal kRefusals[] = {
      "second product transposes"},
     {"scale 0", kScaleZero, "0 or not finite"},
     {"scale after a term", kScaleAfterTerm, "scaled after"},
+    {"scale that enlarges Q, in the region", kScaleQEnlarges,
+     "stays in front of the product", /*otherReading=*/true},
     {"scales that go down and up", kScaleDownUp, "go up and down"},
     {"multiplied mask", kMaskMultiplied, "scaled after"},
     {"term that broadcasts the scores", kTermGrows, "changes their shape"},

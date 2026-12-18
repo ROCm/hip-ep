@@ -178,6 +178,29 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<2x4x16x8xf16>, %k: tensor<2
 }
 )mlir";
 
+// A scalar constant that enlarges Q. Behind the product it would scale a
+// product that can underflow to zero where the graph has a score, so it is
+// not part of the region: it stays on Q, in front of the product.
+constexpr const char *kScaleQEnlarges = R"mlir(
+func.func @main_graph(%ctx: !hip.context, %q: tensor<2x4x16x8xf16>, %k: tensor<2x4x8x16xf16>, %v: tensor<2x4x16x8xf16>)
+    -> tensor<2x4x16x8xf16> {
+  %c1 = hip.constant {value = dense<2.0> : tensor<f16>} : tensor<f16>
+  %e2 = tensor.empty() : tensor<2x4x16x8xf16>
+  %m3 = hip.mul(%ctx) ins(%q, %c1 : tensor<2x4x16x8xf16>, tensor<f16>)
+      outs(%e2 : tensor<2x4x16x8xf16>) -> tensor<2x4x16x8xf16>
+  %e6 = tensor.empty() : tensor<2x4x16x16xf16>
+  %mm7 = hip.matmul(%ctx) ins(%m3, %k : tensor<2x4x16x8xf16>, tensor<2x4x8x16xf16>)
+      outs(%e6 : tensor<2x4x16x16xf16>) : tensor<2x4x16x16xf16>
+  %e8 = tensor.empty() : tensor<2x4x16x16xf16>
+  %p9 = hip.miopen.softmax(%ctx) ins(%mm7 : tensor<2x4x16x16xf16>)
+      outs(%e8 : tensor<2x4x16x16xf16>) -> tensor<2x4x16x16xf16>
+  %e10 = tensor.empty() : tensor<2x4x16x8xf16>
+  %mm11 = hip.matmul(%ctx) ins(%p9, %v : tensor<2x4x16x16xf16>, tensor<2x4x16x8xf16>)
+      outs(%e10 : tensor<2x4x16x8xf16>) : tensor<2x4x16x8xf16>
+  return %mm11 : tensor<2x4x16x8xf16>
+}
+)mlir";
+
 constexpr const char *kScalePerHead = R"mlir(
 func.func @main_graph(%ctx: !hip.context, %q: tensor<2x4x16x8xf16>, %k: tensor<2x4x8x16xf16>, %v: tensor<2x4x16x8xf16>, %logit_scale: tensor<4x1x1xf16>)
     -> tensor<2x4x16x8xf16> {

@@ -954,10 +954,18 @@ follows the direction it moves in:
   finite for scores of 2^100 where `(scores * 2^100) * 2^-100` is not, and
   `(scores * 2^127) * 2^-50` is above zero for scores of 2^-100 where
   `(scores * 2^-50) * 2^127` is not.
-- A scalar on Q or on K moves behind the product. That is safe when it
-  enlarges. The scales that exporters write there shrink (the square root of
-  1/sqrt(d) on each of Q and K, which is how a scaled dot product attention
-  is exported), and they are taken all the same, with a limit: in an f32 or
+- A scalar on Q or on K that enlarges it (a magnitude above 1) stays in
+  front of the product: the region does not take it, and the kernel computes
+  it as a pointwise prologue of that operand. Behind the product it would
+  scale a product that has already underflowed: with f32 Q = 2^-75, keys
+  [2^-75, 0], a Q scale of 2^75 and a tensor scale of 2^75 the graph has the
+  scores [1, 0], and the unscaled product is 0, which no later factor
+  restores. That is zero where the graph has a score, so such a scale is
+  never moved; the guard costs nothing, because the scale is a constant.
+- A scalar on Q or on K that does not enlarge it moves behind the product
+  and joins the scale. The scales that exporters write there shrink (the
+  square root of 1/sqrt(d) on each of Q and K, which is how a scaled dot
+  product attention is exported). They move with a limit: in an f32 or
   bf16 model the unscaled product must be below the largest f32, which is a score
   of the graph below `|scale| * FLT_MAX` (4e37 for a scale of 1/8). With f32
   Q = 2^64, keys [2^64, 0] and a Q scale of 0.5 the graph has the scores
