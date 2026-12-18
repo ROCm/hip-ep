@@ -133,8 +133,15 @@ LogicalResult lowerLinear1d(Operation *op, Value input,
                             RankedTensorType result, bool align,
                             ConversionPatternRewriter &rewriter) {
   auto source = dyn_cast<RankedTensorType>(input.getType());
-  if (!isResizeTensor(source, 3) || !isResizeTensor(result, 3))
-    return rewriter.notifyMatchFailure(op, "requires static NCW tensors");
+  // The destination is allocated from `result` while the kernel stores in the
+  // input's element type and resizes only the last axis, so a mismatch would
+  // undersize the buffer or resize N or C.
+  if (!isResizeTensor(source, 3) || !isResizeTensor(result, 3) ||
+      source.getElementType() != result.getElementType() ||
+      source.getShape().take_front(2) != result.getShape().take_front(2))
+    return rewriter.notifyMatchFailure(
+        op, "requires static NCW tensors of one element type that differ "
+            "only in width");
   FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
   if (failed(ctxOrFailure))
     return failure();
