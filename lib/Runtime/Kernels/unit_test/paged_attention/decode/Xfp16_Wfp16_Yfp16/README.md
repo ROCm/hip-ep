@@ -260,6 +260,12 @@ path. This optional field preserves older schema-2 FB compatibility. Scale=0 and
 the equivalent explicit scale share a runtime key. Distinct native recipes that
 map to one runtime key may share one config; conflicting winners fail explicitly.
 Unrelated points, config indices and default lossless refresh remain unchanged.
+`--capacity-aliases <file>` (with `--runtime-aliases`) lists measured native
+recipes whose alias is the capacity key (`qupper`/`kvlimit`) instead of the
+exact one. The runtime queries that key first for every length of the table,
+so list a recipe only after the same winner was ranked at the first, middle and
+last lengths it must serve. Every point of one capacity family must hold that
+winner, otherwise rank-build fails; unlisted points keep their exact keys.
 Embedded FP16 RoPE and a native prefill recipe whose runtime phase is decode are
 reported as ineligible aliases; tune the actual supported runtime class instead.
 

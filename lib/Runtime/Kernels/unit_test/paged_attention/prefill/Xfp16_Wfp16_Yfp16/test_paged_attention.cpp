@@ -272,6 +272,8 @@ static GqaPagedConfig requested_config(const hip_paged_attention_f16_desc& d,con
 #ifdef HIPDNN_UT_RANK_PAGED_ADAPTER
 static void print_catalog(const Case& c) {
   validate_case(c);hip_paged_attention_f16_desc d{};d.phase=kDecode?HIP_PAGED_ATTENTION_DECODE:HIP_PAGED_ATTENTION_PREFILL;d.head_dim=c.D;d.local_window_size=c.window;d.batch=c.B;d.num_heads=c.H;d.kv_num_heads=c.G;d.tokens=0;for(int q:c.q)d.tokens+=q;
+  // Streaming decode and sliced prefill candidates depend on table capacity.
+  d.num_pages=c.P;d.page_size=c.S;d.table_columns=c.M;
   std::printf("UT_CANDIDATES {\"leaf\":%s,\"shape\":%s,\"default\":%s,\"configs\":[",timing::jsonString(kLeaf).c_str(),timing::jsonString(describe_case(c)).c_str(),timing::jsonString(config_string(case_default_config(d))).c_str());
   for(int id=1;id<(gqa_paged_fast_geometry(d)?hipdnn_ut_paged_config_count(&d):1);++id){GqaPagedConfig v;if(hipdnn_ut_paged_config(&d,id,&v))throw std::runtime_error("Page catalog failed");std::printf("%s{\"request\":\"id=%d\",\"final\":%s}",id>1?",":"",id,timing::jsonString(config_string(v)).c_str());}
   std::printf("]}\n");
