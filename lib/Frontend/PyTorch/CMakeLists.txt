@@ -50,12 +50,15 @@ set_target_properties(hipep_pytorch PROPERTIES
 if(HIPDNN_EP_LOAD_KERNEL_DLLS)
   foreach(arch IN LISTS HIP_ARCHITECTURES)
     if(TARGET custom_kernels_${arch})
-      add_dependencies(hipep_pytorch custom_kernels_${arch})
-      add_custom_command(TARGET hipep_pytorch POST_BUILD
+      add_custom_target(hipep_pytorch_copy_kernels_${arch}
+        COMMAND ${CMAKE_COMMAND} -E make_directory
+          "$<TARGET_FILE_DIR:hipep_pytorch>"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
           "$<TARGET_FILE:custom_kernels_${arch}>"
           "$<TARGET_FILE_DIR:hipep_pytorch>"
+        DEPENDS custom_kernels_${arch}
         VERBATIM)
+      add_dependencies(hipep_pytorch hipep_pytorch_copy_kernels_${arch})
     endif()
   endforeach()
 endif()
