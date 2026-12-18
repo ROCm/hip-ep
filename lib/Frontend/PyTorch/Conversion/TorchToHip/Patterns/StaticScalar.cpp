@@ -5,6 +5,10 @@
 
 #include "Conversion/TorchToHip/Patterns.h"
 
+#include "Conversion/TorchToHip/TorchShape.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
+
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
@@ -53,15 +57,20 @@ class FloorDivide : public OpConversionPattern<Torch::AtenFloordivIntOp> {
   LogicalResult
   matchAndRewrite(Torch::AtenFloordivIntOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    int64_t divisor;
-    if (!matchPattern(op->getOperand(1), Torch::m_TorchConstantInt(&divisor)) ||
-        divisor == 0 || divisor == -1)
-      return rewriter.notifyMatchFailure(
-          op, "requires a safe nonzero constant divisor");
-
     Location loc = op.getLoc();
     Value lhs = adaptor.getOperands()[0];
     Value rhs = adaptor.getOperands()[1];
+    int64_t divisor;
+    if (!matchPattern(op->getOperand(1), Torch::m_TorchConstantInt(&divisor))) {
+      // A run-time divisor (a size ratio) cannot be checked here: a zero
+      // divisor traps in the host code exactly as it raises in PyTorch.
+      rewriter.replaceOpWithNewOp<arith::FloorDivSIOp>(op, lhs, rhs);
+      return success();
+    }
+    if (divisor == 0 || divisor == -1)
+      return rewriter.notifyMatchFailure(
+          op, "requires a safe nonzero constant divisor");
+
     Value quotient = arith::DivSIOp::create(rewriter, loc, lhs, rhs);
     Value remainder = arith::RemSIOp::create(rewriter, loc, lhs, rhs);
     Value zero = arith::ConstantIntOp::create(rewriter, loc, 0, 64);
@@ -72,6 +81,37 @@ class FloorDivide : public OpConversionPattern<Torch::AtenFloordivIntOp> {
     Value adjustment =
         arith::ExtUIOp::create(rewriter, loc, lhs.getType(), adjust);
     rewriter.replaceOpWithNewOp<arith::SubIOp>(op, quotient, adjustment);
+    return success();
+  }
+};
+
+template <typename TorchOp, typename ArithOp>
+class IntegerExtremum : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
+
+  LogicalResult
+  matchAndRewrite(TorchOp op, typename Base::OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    ValueRange args = adaptor.getOperands();
+    rewriter.template replaceOpWithNewOp<ArithOp>(op, args[0], args[1]);
+    return success();
+  }
+};
+
+/// Python's `%`: the result takes the sign of the divisor.
+class IntegerRemainder : public OpConversionPattern<Torch::AtenRemainderIntOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(Torch::AtenRemainderIntOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    Value lhs = adaptor.getOperands()[0];
+    Value rhs = adaptor.getOperands()[1];
+    Value quotient = arith::FloorDivSIOp::create(rewriter, loc, lhs, rhs);
+    Value product = arith::MulIOp::create(rewriter, loc, quotient, rhs);
+    rewriter.replaceOpWithNewOp<arith::SubIOp>(op, lhs, product);
     return success();
   }
 };
@@ -112,9 +152,17 @@ class SizeInt : public OpConversionPattern<Torch::AtenSizeIntOp> {
       return rewriter.notifyMatchFailure(op, "requires a constant axis");
     if (axis < 0)
       axis += input.getRank();
-    if (axis < 0 || axis >= input.getRank() || input.isDynamicDim(axis))
-      return rewriter.notifyMatchFailure(op,
-                                         "requires a known size at the axis");
+    if (axis < 0 || axis >= input.getRank())
+      return rewriter.notifyMatchFailure(op, "axis out of range");
+    if (input.isDynamicDim(axis)) {
+      // The size is read from the tensor at run time. Keeping it an index cast
+      // of the dim lets the shape proofs see which dim it is.
+      Value dim = tensor::DimOp::create(rewriter, op.getLoc(),
+                                        adaptor.getOperands().front(), axis);
+      rewriter.replaceOpWithNewOp<arith::IndexCastOp>(op, rewriter.getI64Type(),
+                                                      dim);
+      return success();
+    }
     rewriter.replaceOpWithNewOp<arith::ConstantIntOp>(
         op, input.getDimSize(axis), 64);
     return success();
@@ -149,9 +197,23 @@ class AssertScalar : public OpConversionPattern<Torch::Aten_AssertScalarOp> {
     bool condition;
     int64_t integer;
     if (!matchPattern(op.getSelf(), Torch::m_TorchConstantBool(&condition))) {
-      if (!matchPattern(op.getSelf(), Torch::m_TorchConstantInt(&integer)))
-        return rewriter.notifyMatchFailure(op,
-                                           "cannot prove the scalar assertion");
+      if (!matchPattern(op.getSelf(), Torch::m_TorchConstantInt(&integer))) {
+        // With dynamic inputs torch.export restates their constraints (for
+        // example s0 >= 2) as scalar assertions. The runtime checks those
+        // constraints before every run, so the assertion is redundant.
+        auto func = op->getParentOfType<func::FuncOp>();
+        bool symbolic =
+            func && llvm::any_of(
+                        llvm::seq(func.getNumArguments()), [&](unsigned index) {
+                          return func.getArgAttr(
+                              index, hip::pytorch::kSymbolicShapeArgAttr);
+                        });
+        if (!symbolic)
+          return rewriter.notifyMatchFailure(
+              op, "cannot prove the scalar assertion");
+        rewriter.eraseOp(op);
+        return success();
+      }
       condition = integer != 0;
     }
     if (!condition) {
@@ -238,7 +300,9 @@ void hip::pytorch::populateStaticScalarPatterns(
                IntegerComparison<Torch::AtenEqIntOp, arith::CmpIPredicate::eq>,
                IntegerComparison<Torch::AtenGeIntOp, arith::CmpIPredicate::sge>,
                IntegerComparison<Torch::AtenLeIntOp, arith::CmpIPredicate::sle>,
-               FloorDivide, IntToBool, BoolToInt, SizeInt, FoldItem,
-               AssertScalar, AssertTensorMetadata>(converter,
-                                                   patterns.getContext());
+               IntegerExtremum<Torch::PrimMaxIntOp, arith::MaxSIOp>,
+               IntegerExtremum<Torch::PrimMinIntOp, arith::MinSIOp>,
+               IntegerRemainder, FloorDivide, IntToBool, BoolToInt, SizeInt,
+               FoldItem, AssertScalar, AssertTensorMetadata>(
+      converter, patterns.getContext());
 }

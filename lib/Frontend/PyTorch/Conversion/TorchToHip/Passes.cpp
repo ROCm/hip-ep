@@ -7,6 +7,7 @@
 
 #include "Patterns.h"
 #include "SourceDialects.h"
+#include "TorchShape.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
@@ -142,6 +143,7 @@ public:
   }
 
   void runOnOperation() override {
+    hip::pytorch::attachSymbolicShapes(getOperation());
     hip::pytorch::refineStaticSliceShapes(getOperation());
     hip::pytorch::foldStaticIndexCoordinates(getOperation());
     auto &context = getContext();
@@ -207,8 +209,16 @@ public:
                                                                    converter);
     populateReturnOpTypeConversionPattern(patterns, converter);
     populateFrontendPatterns(patterns, converter);
-    if (failed(
-            applyFullConversion(getOperation(), target, std::move(patterns))))
+    // The proofs read the shape symbols of the entry arguments; the argument
+    // attributes are dropped when the conversion is done.
+    hip::pytorch::SymbolicShapeScope symbolicShapes;
+    LogicalResult converted =
+        applyFullConversion(getOperation(), target, std::move(patterns));
+    getOperation().walk([](func::FuncOp func) {
+      for (unsigned index : llvm::seq(func.getNumArguments()))
+        func.removeArgAttr(index, hip::pytorch::kSymbolicShapeArgAttr);
+    });
+    if (failed(converted))
       signalPassFailure();
   }
 };

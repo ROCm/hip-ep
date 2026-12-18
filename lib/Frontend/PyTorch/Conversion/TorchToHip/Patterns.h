@@ -54,6 +54,12 @@ void populateIndexingPatterns(RewritePatternSet &patterns,
                               const TypeConverter &converter);
 void foldStaticIndexCoordinates(ModuleOp module);
 void refineStaticSliceShapes(ModuleOp module);
+
+/// Turns torch.export's shape-symbol ops (torch.symbolic_int,
+/// torch.bind_symbolic_shape, torch.runtime.assert) into the facts the
+/// conversion proofs read (TorchShape.h) and erases them. Call before
+/// convert-torch-to-hip runs its patterns, inside a SymbolicShapeScope.
+void attachSymbolicShapes(ModuleOp module);
 void populateLayoutPatterns(RewritePatternSet &patterns,
                             const TypeConverter &converter);
 void populatePoolingPatterns(RewritePatternSet &patterns,
