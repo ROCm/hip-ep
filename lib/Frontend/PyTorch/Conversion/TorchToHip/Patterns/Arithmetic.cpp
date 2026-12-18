@@ -687,10 +687,16 @@ class ScalarBasePowLowering
 
     // hip.pow only takes an attribute exponent, so a tensor exponent is
     // lowered as exp(x * log(b)). That is exact only for power-of-two bases
-    // (log(b) is then a single multiple of ln 2 in the exponent's range) and
-    // loses accuracy for other bases, e.g. several ulp for 10 ** x. A base of
-    // one is folded to ones instead because pow(1, NaN) is 1 in PyTorch while
-    // exp(NaN * log(1)) is NaN; the fold is exact for every exponent.
+    // (log(b) is then a single multiple of ln 2 in the exponent's range). For
+    // other bases the rounded product can push a finite result past the FP32
+    // exp overflow threshold (10 ** 38.53 becomes inf), so they are declined
+    // until a scalar-base power exists. A base of one is folded to ones
+    // instead because pow(1, NaN) is 1 in PyTorch while exp(NaN * log(1)) is
+    // NaN; the fold is exact for every exponent.
+    int baseExponent;
+    if (std::frexp(floatBase, &baseExponent) != 0.5f)
+      return rewriter.notifyMatchFailure(op,
+                                         "requires a power-of-two scalar base");
     if (floatBase == 1.0f) {
       rewriter.replaceOpWithNewOp<hip::ConstantOp>(
           op, type,
