@@ -436,6 +436,9 @@ struct RuntimeState {
   // on it.
   void *kv_seqlens;
   int64_t kv_seqlens_cap;
+  // Compiler key of the lengths last converted into kv_seqlens in this
+  // Compute (-1: none). A different key invalidates the cached seqlens_k.
+  int32_t kv_seqlens_key;
 
   // QMoE expert slot cache (real/qmoe_expert_cache.cpp), created by the first
   // offloaded wrap_qmoe. Cleanup calls the destroy hook it installs, before the

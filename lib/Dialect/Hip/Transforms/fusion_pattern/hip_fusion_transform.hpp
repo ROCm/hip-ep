@@ -39,6 +39,7 @@
 #include "linear_attention_cast_fold.hpp"
 #include "linear_attention_group_fold.hpp"
 #include "matmul_nbits_group.hpp"
+#include "mla_attention_fusion.hpp"
 #include "pad_pad_fusion.hpp"
 #include "patch_embed_conv_to_gemm.hpp"
 #include "reduce_chain_fusion.hpp"
@@ -1395,6 +1396,9 @@ constexpr unsigned kHcPreMixGemmFusionBenefit = 1;
 /// Prefer consuming Swish with the gate GEMM over fusing the GEMM alone.
 constexpr unsigned kHyperConnectionUpPreMixBenefit = 2;
 
+/// The MLA attention fusion is the only pattern rooted at `hip.gqa_cached`.
+constexpr unsigned kMlaAttentionFusionBenefit = 1;
+
 /// apply this directory's patterns to every function body in module, failure
 /// means the embedded PDLL patterns will not parse or the driver failed
 ///
@@ -1434,6 +1438,8 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
       patterns, mlir::PatternBenefit(kHcPreMixGemmFusionBenefit));
   populateHyperConnectionUpPreMixPattern(
       patterns, mlir::PatternBenefit(kHyperConnectionUpPreMixBenefit));
+  populateMlaAttentionFusionPattern(
+      patterns, mlir::PatternBenefit(kMlaAttentionFusionBenefit));
 
   // pdl patterns here
   if (pdlBuffer.getBufferSize() != 0) {
