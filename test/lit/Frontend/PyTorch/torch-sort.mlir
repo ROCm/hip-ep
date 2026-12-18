@@ -7,7 +7,7 @@
 // CHECK-LABEL: func.func @main(
 // CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context
 // CHECK: hip.constant {value = dense<17821> : tensor<i64>} : tensor<i64>
-// CHECK: hip.top_k([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x17821xf32>, tensor<i64>) outs({{.*}}, {{.*}} : tensor<1x17821xf32>, tensor<1x17821xi64>) {axis = 1 : i64, largest = false} : tensor<1x17821xf32>, tensor<1x17821xi64>
+// CHECK: hip.top_k([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x17821xf32>, tensor<i64>) outs({{.*}}, {{.*}} : tensor<1x17821xf32>, tensor<1x17821xi64>) {axis = 1 : i64, k_value = 17821 : i64, largest = false} : tensor<1x17821xf32>, tensor<1x17821xi64>
 // CHECK: hip.reverse([[CTX]]) ins({{.*}} : tensor<1x17821xf32>) outs({{.*}} : tensor<1x17821xf32>) {axes = [1]} : tensor<1x17821xf32>
 // CHECK: hip.reverse([[CTX]]) ins({{.*}} : tensor<1x17821xi64>) outs({{.*}} : tensor<1x17821xi64>) {axes = [1]} : tensor<1x17821xi64>
 // CHECK: return {{.*}}, {{.*}} : tensor<1x17821xf32>, tensor<1x17821xi64>

@@ -78,7 +78,7 @@ lowerFullAxisSort(Operation *op, Value input, Value dim, Value descending,
       valuesInit, indicesInit, rewriter.getI64IntegerAttr(axis),
       /*largest=*/rewriter.getBoolAttr(false),
       /*sorted=*/rewriter.getBoolAttr(true),
-      /*k_value=*/IntegerAttr());
+      /*k_value=*/rewriter.getI64IntegerAttr(length));
 
   // The GPU sorter always puts NaNs last. Reversing ascending order puts
   // them first for descending Torch sort.
