@@ -91,9 +91,10 @@ LogicalResult lowerSeparableIndices(Operation *op, Value data,
       if (static_cast<int64_t>(dim) != axisPosition && extent != 1)
         return failure();
 
+    constexpr int64_t maxConstantElements = 1048576;
     int64_t size = inputType.getDimSize(axis);
     int64_t count = axisPosition < 0 ? 1 : type.getDimSize(axisPosition);
-    if (count != resultType.getDimSize(axis))
+    if (count > maxConstantElements || count != resultType.getDimSize(axis))
       return failure();
     auto &normalized = indices.emplace_back();
     for (const APInt &value : values.getValues<APInt>()) {
@@ -456,6 +457,14 @@ class ScatterSrcLowering : public OpConversionPattern<Torch::AtenScatterSrcOp> {
     for (int64_t d = 0; d < dataType.getRank(); ++d)
       if (d != axis && indexType.getDimSize(d) > dataType.getDimSize(d))
         return rewriter.notifyMatchFailure(op, "index shape exceeds data");
+    constexpr int64_t maxCoordinates = 1048576;
+    int64_t budget = maxCoordinates / dataType.getRank();
+    for (int64_t extent : indexType.getShape()) {
+      if (extent > budget)
+        return rewriter.notifyMatchFailure(
+            op, "scatter coordinate table exceeds the supported size");
+      budget /= extent;
+    }
     std::set<SmallVector<int64_t>> destinations;
     int64_t linear = 0;
     for (const APInt &value : values.getValues<APInt>()) {
