@@ -452,7 +452,8 @@ class TestWinogradNhwcLoad:
         outputs = {}
         for load in ("0", "4096"):
             report = tmp_path / f"fusion_wload{load}.jsonl"
-            monkeypatch.setenv("HIPDNN_EP_WINOGRAD_NHWC_LOAD", load)
+            # The load is offered behind a non-Winograd producer; ":all" also takes the Winograd -> Winograd edge.
+            monkeypatch.setenv("HIPDNN_EP_WINOGRAD_NHWC_LOAD", load + (":all" if kind == "wino" and load != "0" else ""))
             monkeypatch.setenv("HIPDNN_EP_ROCMLIR_FUSION_REPORT", str(report))
             actual, expected = model_runner.run_sample(model, feeds, name=f"wload{load}_{kind}_{mid}_{cout}_{h}x{w}")
             compare_outputs(actual, expected, atol=2e-2, rtol=2e-2)

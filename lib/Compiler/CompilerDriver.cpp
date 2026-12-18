@@ -231,17 +231,32 @@ bool winogradNhwcRequested() {
   return hip_env_is_on("HIPDNN_EP_WINOGRAD_NHWC");
 }
 
-// HIPDNN_EP_WINOGRAD_NHWC_LOAD=<channels>: Winograd convs load a
+// HIPDNN_EP_WINOGRAD_NHWC_LOAD=<channels>[:all]: Winograd convs load a
 // channels-last input of at most <channels> channels channels-last where the
-// channels-last layout is on. Unset, 0 or not a number: never.
-int64_t winogradNhwcLoadMaxChannels() {
-  int64_t channels = 0;
-  if (llvm::StringRef(hip_get_env("HIPDNN_EP_WINOGRAD_NHWC_LOAD"))
-          .trim()
-          .getAsInteger(10, channels) ||
-      channels < 0)
-    return 0;
-  return channels;
+// channels-last layout is on, behind a producer that is not a Winograd conv.
+// "default" (or "on") for <channels> is the fitted limit,
+// kWinogradNhwcLoadDefaultChannels. ":all" offers the load behind a Winograd
+// conv too (for measurements). Unset, 0 or anything else: never.
+// The fitted limit: behind a convolution kernel the 8-channel vector load
+// was faster than the channels-first row loads up to this many channels and
+// slower above it, on the one arch measured.
+constexpr int64_t kWinogradNhwcLoadDefaultChannels = 48;
+struct WinogradNhwcLoad {
+  int64_t maxChannels = 0; // 0: off
+  bool anyProducer = false;
+};
+WinogradNhwcLoad winogradNhwcLoad() {
+  const std::string text = hip_get_env("HIPDNN_EP_WINOGRAD_NHWC_LOAD");
+  auto [limit, producers] = llvm::StringRef(text).trim().split(':');
+  limit = limit.trim();
+  WinogradNhwcLoad load;
+  if (limit.equals_insensitive("default") || limit.equals_insensitive("on"))
+    load.maxChannels = kWinogradNhwcLoadDefaultChannels;
+  else if (limit.getAsInteger(10, load.maxChannels) || load.maxChannels < 0)
+    load.maxChannels = 0;
+  load.anyProducer =
+      load.maxChannels > 0 && producers.trim().equals_insensitive("all");
+  return load;
 }
 
 // HIPDNN_EP_WINOGRAD_VIEW: the conv inputs a Winograd kernel reads in place
@@ -413,9 +428,11 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
         if (winogradNhwcRequested() &&
             winogradRequested(mlir::hip::resolveRocMlirArch()))
           target += "+wnhwc";
-        if (int64_t channels = winogradNhwcLoadMaxChannels();
-            channels > 0 && winogradRequested(mlir::hip::resolveRocMlirArch()))
-          target += "+wload=" + std::to_string(channels);
+        if (WinogradNhwcLoad load = winogradNhwcLoad();
+            load.maxChannels > 0 &&
+            winogradRequested(mlir::hip::resolveRocMlirArch()))
+          target += "+wload=" + std::to_string(load.maxChannels) +
+                    (load.anyProducer ? ".any" : "");
         if (std::string kinds = channelsLastCarriers().tag(); !kinds.empty())
           target += "+clc=" + kinds;
       }
@@ -807,10 +824,11 @@ bool CompilerDriver::runMLIRPasses(
       // HIPDNN_EP_WINOGRAD_NHWC_LOAD=<channels> (off unless set): a Winograd
       // conv reads a channels-last tensor of at most that many channels
       // channels-last, so it continues a chain instead of ending one.
+      const WinogradNhwcLoad winogradLoad = winogradNhwcLoad();
       layoutOptions.winogradLoadMaxChannels =
-          winograd && channelsLast.minSpatial > 0
-              ? winogradNhwcLoadMaxChannels()
-              : 0;
+          winograd && channelsLast.minSpatial > 0 ? winogradLoad.maxChannels
+                                                  : 0;
+      layoutOptions.winogradLoadAnyProducer = winogradLoad.anyProducer;
       const ChannelsLastCarriers carriers = channelsLastCarriers();
       layoutOptions.padCarrier = channelsLast.minSpatial > 0 && carriers.pad;
       layoutOptions.resizeCarrier =
@@ -904,6 +922,8 @@ bool CompilerDriver::runMLIRPasses(
         channelsLastPass.padCarrier = layoutOptions.padCarrier;
         channelsLastPass.winogradLoadMaxChannels =
             layoutOptions.winogradLoadMaxChannels;
+        channelsLastPass.winogradLoadAnyProducer =
+            layoutOptions.winogradLoadAnyProducer;
         channelsLastPass.resizeCarrier = layoutOptions.resizeCarrier;
         channelsLastPass.poolCarrier = layoutOptions.poolCarrier;
         channelsLastPass.commuteViews = layoutOptions.commuteViews;

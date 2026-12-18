@@ -291,6 +291,11 @@ struct RocMlirFusionPipelineOptions
       llvm::cl::desc("With channels-last, shape-class Winograd convs load "
                      "channels-last inputs of at most this many channels"),
       llvm::cl::init(0)};
+  Option<bool> channelsLastWinogradLoadAnyProducer{
+      *this, "channels-last-winograd-load-any-producer",
+      llvm::cl::desc("With channels-last, Winograd convs load channels-last "
+                     "behind a Winograd conv too"),
+      llvm::cl::init(false)};
   Option<bool> channelsLastPadCarrier{
       *this, "channels-last-pad-carrier",
       llvm::cl::desc("With channels-last, pads with compile-time pads carry "

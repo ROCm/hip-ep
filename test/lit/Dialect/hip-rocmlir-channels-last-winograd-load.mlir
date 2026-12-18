@@ -7,19 +7,25 @@
 // hip.winograd_conv in the shape class of the channels-last load instances
 // that reads a channels-last tensor of at most that many channels loads it
 // [N, H, W, C] (input_nhwc), so it continues a chain. Above the limit, or
-// with the option off, the tensor stays channels-first.
+// with the option off, the tensor stays channels-first. The load is offered
+// behind a producer that is not a Winograd conv; behind a Winograd conv only
+// with winograd-load-any-producer.
 //
 // Test cases:
 // 1. direct_wino - 1x1 conv kernel -> Winograd conv: the kernel stores NHWC,
 //                  the Winograd conv has input_nhwc
 // 2. wino_wino   - Winograd conv -> Winograd conv (with winograd-store):
-//                  output_nhwc on the first, input_nhwc on the second
+//                  channels-first by default; with any-producer output_nhwc
+//                  on the first and input_nhwc on the second
 // 3. odd_height  - the reader is not in the shape class: unchanged
 // ============================================================================
 
 // RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv \
 // RUN:   --hip-rocmlir-fusion="channels-last-min-spatial=16 channels-last-accel-types=f16 channels-last-winograd-store=true channels-last-winograd-load-max-channels=64" \
-// RUN:   | hip-mlir-opt --split-input-file | FileCheck %s
+// RUN:   | hip-mlir-opt --split-input-file | FileCheck %s --check-prefixes=CHECK,DIRECT
+// RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv \
+// RUN:   --hip-rocmlir-fusion="channels-last-min-spatial=16 channels-last-accel-types=f16 channels-last-winograd-store=true channels-last-winograd-load-max-channels=64 channels-last-winograd-load-any-producer=true" \
+// RUN:   | hip-mlir-opt --split-input-file | FileCheck %s --check-prefixes=CHECK,ANY
 // RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv \
 // RUN:   --hip-rocmlir-fusion="channels-last-min-spatial=16 channels-last-accel-types=f16 channels-last-winograd-store=true channels-last-winograd-load-max-channels=56" \
 // RUN:   | FileCheck %s --check-prefix=OFF
@@ -58,8 +64,11 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x8x72x84xf16>)
 // -----
 
 // CHECK-LABEL: func.func @main_graph
-// CHECK: %[[A:.*]] = hip.winograd_conv(%{{.*}}) ins(%{{.*}} : tensor<1x64x72x84xf16>, tensor<64x64x3x3xf16>, tensor<64xf16>) outs(%{{.*}} : tensor<1x72x84x64xf16>) {output_nhwc = true}
-// CHECK: hip.winograd_conv(%{{.*}}) ins(%[[A]], %{{.*}}, %{{.*}} : tensor<1x72x84x64xf16>, tensor<64x64x3x3xf16>, tensor<64xf16>) outs(%{{.*}} : tensor<1x64x72x84xf16>) {input_nhwc = true}
+// DIRECT-NOT: output_nhwc
+// DIRECT-NOT: input_nhwc
+// DIRECT: return
+// ANY: %[[A:.*]] = hip.winograd_conv(%{{.*}}) ins(%{{.*}} : tensor<1x64x72x84xf16>, tensor<64x64x3x3xf16>, tensor<64xf16>) outs(%{{.*}} : tensor<1x72x84x64xf16>) {output_nhwc = true}
+// ANY: hip.winograd_conv(%{{.*}}) ins(%[[A]], %{{.*}}, %{{.*}} : tensor<1x72x84x64xf16>, tensor<64x64x3x3xf16>, tensor<64xf16>) outs(%{{.*}} : tensor<1x64x72x84xf16>) {input_nhwc = true}
 func.func @main_graph(%ctx: !hip.context, %x: tensor<1x64x72x84xf16>)
     -> tensor<1x64x72x84xf16> {
   %w0 = hip.constant {value = dense<0.5> : tensor<64x64x3x3xf16>} : tensor<64x64x3x3xf16>

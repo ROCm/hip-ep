@@ -279,9 +279,23 @@ bool isProducer(Operation *op, unsigned index, const KernelIndex &kernels,
 // 8, no residual), and C is a multiple of 8 (the load is 8 channels wide)
 // and at most winogradLoadMaxChannels. The limit is the rule's part of the
 // Winograd layout choice: the vector load wins for few channels and loses
-// for many (the per-arch value is fitted from timings; 0 is off).
+// for many (the per-arch value is fitted from timings; 0 is off). The other
+// part is the producer: unless winogradLoadAnyProducer, the tensor must not
+// come from a Winograd conv, directly or through carriers; a Winograd conv
+// feeding a Winograd conv stays channels-first.
 bool isWinogradLoadReader(WinogradConvOp conv, OpOperand &use,
                           const RocMlirChannelsLastOptions &options) {
+  if (!options.winogradLoadAnyProducer) {
+    Value root = use.get();
+    while (Operation *def = root.getDefiningOp()) {
+      Value carried = carrierInput(def);
+      if (!carried)
+        break;
+      root = carried;
+    }
+    if (root.getDefiningOp<WinogradConvOp>())
+      return false;
+  }
   if (options.winogradLoadMaxChannels <= 0 || &use != &conv.getInputMutable() ||
       conv.getInputNhwc() || conv.getInputView() != "none" || !conv.getBias() ||
       conv.getResidual() || conv->getNumResults() != 1)
@@ -716,6 +730,7 @@ public:
     options.resizeCarrier = resizeCarrier;
     options.poolCarrier = poolCarrier;
     options.winogradLoadMaxChannels = winogradLoadMaxChannels;
+    options.winogradLoadAnyProducer = winogradLoadAnyProducer;
     options.commuteViews = commuteViews;
     applyRocMlirChannelsLast(
         getOperation(), minSpatial,

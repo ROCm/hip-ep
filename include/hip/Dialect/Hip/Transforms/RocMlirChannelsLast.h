@@ -61,6 +61,12 @@ struct RocMlirChannelsLastOptions {
   // loses for many. A Winograd reader has no problem key, so the row gate
   // decides such an edge by its other kernels only.
   int64_t winogradLoadMaxChannels = 0;
+  // The load is offered only behind a producer that is not a Winograd conv
+  // (a convolution kernel, directly or through carriers): there the vector
+  // load is faster than the channels-first row loads, while a Winograd conv
+  // feeding a Winograd conv is faster channels-first on both sides. On: any
+  // producer (for measurements).
+  bool winogradLoadAnyProducer = false;
   // Carriers keep a chain going: a hip.pad with compile-time pads between
   // two members of a chain reads and writes the tensor channels-last (its
   // pads are reordered; it moves the same bytes as before, so it adds no
