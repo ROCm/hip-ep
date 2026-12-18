@@ -8,6 +8,7 @@
 
 #include "hip/Compiler/RocMlir/RocMlirKernelCompiler.h"
 
+#include "hip/Compiler/RocMlir/TosaAttentionToRock.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "hip/debug_log.h"
@@ -117,7 +118,7 @@ bool buildBackendPipelineFor(OpPassManager &pm, StringRef arch,
 
   rock::KernelOptions kOpts;
   if (elementwise)
-    rock::buildElementwisePipeline(pm, kOpts);
+    rock::buildNonGemmPipeline(pm, kOpts);
   else
     rock::buildKernelPipeline(pm, kOpts);
 
@@ -230,9 +231,6 @@ bool extractCompiledKernel(ModuleOp mod, CompiledKernel &out) {
 using HipGetDevicePropsFn = hipError_t (*)(hipDeviceProp_t *, int);
 using HipGetDeviceFn = hipError_t (*)(int *);
 
-#define HIPDNN_STRINGIFY_(x) #x
-#define HIPDNN_STRINGIFY(x) HIPDNN_STRINGIFY_(x)
-
 void *loadHipRuntimeSymbol(const char *symbol) {
 #ifdef _WIN32
   void *mod = GetModuleHandleA(HIPDNN_HIP_RUNTIME_LIB);
@@ -260,10 +258,10 @@ void *loadHipRuntimeSymbol(const char *symbol) {
 // One query per device: the answer cannot change while the process runs, and
 // every compile asks (arch, CU count, artifact target).
 std::optional<RocMlirDevice> queryHipDevice() {
-  // Stringified through the macro: the header #defines this to the versioned
-  // export (hipGetDevicePropertiesR0600), which is what the runtime exports.
+  // The unversioned hipGetDeviceProperties export fills the R0000 layout, not
+  // the hipDeviceProp_t declared by the header.
   static auto getProps = reinterpret_cast<HipGetDevicePropsFn>(
-      loadHipRuntimeSymbol(HIPDNN_STRINGIFY(hipGetDeviceProperties)));
+      loadHipRuntimeSymbol("hipGetDevicePropertiesR0600"));
   static auto getDevice =
       reinterpret_cast<HipGetDeviceFn>(loadHipRuntimeSymbol("hipGetDevice"));
   if (!getProps)
@@ -372,7 +370,7 @@ void inlineRocMlirKernel(ModuleOp module, func::FuncOp hipKernel) {
 
 bool isRocMlirElementwiseKernelModule(ModuleOp kernelModule) {
   return llvm::any_of(kernelModule.getOps<func::FuncOp>(), [](func::FuncOp f) {
-    return f->hasAttr("rock.kernel") && f->hasAttr("rock.elementwise");
+    return f->hasAttr("rock.kernel") && f->hasAttr("rock.nongemm");
   });
 }
 
@@ -470,12 +468,17 @@ void registerRocMlirDialects(MLIRContext &context) {
   context.loadAllAvailableDialects();
 }
 
-OwningOpRef<ModuleOp> buildRocMlirTosaClone(ModuleOp module) {
-  OwningOpRef<ModuleOp> tosaModule = module.clone();
-  PassManager pm(tosaModule->getContext());
+// hip -> tosa on every `rock.kernel` func of `module`.
+static bool lowerKernelsToTosa(ModuleOp module) {
+  PassManager pm(module.getContext());
   pm.addNestedPass<func::FuncOp>(createConvertHipToTosaPass());
   pm.addPass(createCanonicalizerPass());
-  if (failed(pm.run(*tosaModule)))
+  return succeeded(pm.run(module));
+}
+
+OwningOpRef<ModuleOp> buildRocMlirTosaClone(ModuleOp module) {
+  OwningOpRef<ModuleOp> tosaModule = module.clone();
+  if (!lowerKernelsToTosa(*tosaModule))
     return nullptr;
   return tosaModule;
 }
@@ -522,10 +525,7 @@ takeRocMlirKernelsAsTosaModule(ModuleOp module, StringRef arch, int64_t numCU) {
   // from every loaded dialect each time it is constructed, and with the rock
   // and triton dialects registered that fixed cost dominates the actual work
   // on a single outlined kernel.
-  PassManager pm(kernels->getContext());
-  pm.addNestedPass<func::FuncOp>(createConvertHipToTosaPass());
-  pm.addPass(createCanonicalizerPass());
-  if (failed(pm.run(*kernels)))
+  if (!lowerKernelsToTosa(*kernels))
     return nullptr;
   return kernels;
 }
@@ -563,6 +563,9 @@ bool compileRocMlirBackend(ModuleOp kernelModule, StringRef arch,
 bool runRocMlirHighLevelPipeline(ModuleOp kernelModule) {
   PassManager pm(kernelModule.getContext());
   pm.setNesting(PassManager::Nesting::Implicit);
+  // rocMLIR's own conversion has no entry for the attention op of
+  // convert-hip-to-tosa, so that op becomes rock.attention first.
+  pm.addNestedPass<func::FuncOp>(createTosaAttentionToRockPass());
   rock::buildHighlevelPipeline(pm);
   return succeeded(pm.run(kernelModule));
 }
@@ -570,21 +573,22 @@ bool runRocMlirHighLevelPipeline(ModuleOp kernelModule) {
 bool compileRocMlirDefaultPerfConfig(ModuleOp kernelModule, StringRef arch,
                                      CompiledKernel &out) {
   // Only an elementwise kernel can fold away to nothing rocMLIR can compile.
-  // A conv or gemm keeps the tuning-space path below.
+  // A conv, gemm or attention keeps the tuning-space path below.
   if (isRocMlirElementwiseKernelModule(kernelModule)) {
     if (!hasRocMlirComputation(kernelModule))
       return false;
     return compileRocMlirBackend(kernelModule, arch, /*perfConfig=*/"", out);
   }
 
-  // Affix a perfConfig to the gemm op (the `perf_config` string attr), taking
-  // entries of the tuning search space in order; autotuning callers substitute
-  // their own compileOne instead, which is why this is not folded into the
-  // backend call. Entry 0 is conservatively applicable for most problems but
-  // not all: a very large GEMM can give it a launch over the dispatch packet's
-  // work-item limit. rocMLIR marks such a config `rock.not_applicable`, so try
-  // the next one; any other failure is a real lowering error and stops here.
-  // Every failed config gets a warning on stderr.
+  // Affix a perfConfig to the gemm or attention op (the `perf_config` string
+  // attr), taking entries of the tuning search space in order; autotuning
+  // callers substitute their own compileOne instead, which is why this is not
+  // folded into the backend call. Entry 0 is conservatively applicable for most
+  // problems but not all: a very large GEMM can give it a launch over the
+  // dispatch packet's work-item limit. rocMLIR marks such a config
+  // `rock.not_applicable`, so try the next one; any other failure is a real
+  // lowering error and stops here. Every failed config gets a warning on
+  // stderr.
   std::unique_ptr<rock::TuningParamSet> space(rock::createTunableParamSpace(
       kernelModule, rock::TuningParamSetKind::Full));
   if (!space || space->tuningRange.empty())
@@ -685,21 +689,32 @@ compileAndEmbedRocMlirKernels(ModuleOp module,
   if (kernelNames.empty())
     return success();
 
-  // Pristine HIP bodies of elementwise kernels. A conv or gemm that rocMLIR
-  // cannot compile still fails the module. An elementwise kernel can fold
-  // away (hip.max(%x, %x)) or fail in the backend (an i64 chain:
-  // rock.blockwise_load/store stop at 32-bit integers); that kernel runs as
-  // its hip ops. With `strictElementwise`, only a kernel that folds away does.
+  // Pristine HIP bodies of the kernels. A conv or gemm that rocMLIR cannot
+  // compile fails the module: its integer and fused forms have no HIP
+  // kernels. Two kinds of kernel can run as their hip ops instead:
+  //  - an elementwise kernel, which can fold away (hip.max(%x, %x)) or fail
+  //    in the backend (an i64 chain: rock.blockwise_load/store stop at 32-bit
+  //    integers);
+  //  - an attention kernel, whose hip.multi_head_attention goes back to
+  //    main_graph and runs on the HIP runtime, together with the views and
+  //    pointwise ops the kernel took around it.
+  // With `strict`, only a kernel that folds away does.
   OwningOpRef<ModuleOp> hipKernels = ModuleOp::create(module.getLoc());
   for (auto func : module.getOps<func::FuncOp>())
     if (func->hasAttr("rock.kernel"))
       hipKernels->push_back(func.clone());
   auto elementwiseKernel = [&](StringRef name) {
     auto func = hipKernels->lookupSymbol<func::FuncOp>(name);
-    return func && func->hasAttr("rock.elementwise");
+    return func && func->hasAttr("rock.nongemm");
+  };
+  auto attentionKernel = [&](StringRef name) {
+    auto func = hipKernels->lookupSymbol<func::FuncOp>(name);
+    return func &&
+           !func.getBody().front().getOps<MultiHeadAttentionOp>().empty();
   };
   auto canFallBack = [&](StringRef name) {
-    return !options.strictElementwise && elementwiseKernel(name);
+    return !options.strict &&
+           (elementwiseKernel(name) || attentionKernel(name));
   };
   llvm::StringSet<> onHipPath;
   auto runOnHipPath = [&](StringRef name, StringRef reason) {
@@ -788,7 +803,8 @@ compileAndEmbedRocMlirKernels(ModuleOp module,
     auto it = compiledByKernel.find(name);
     if (it == compiledByKernel.end() || it->second.binary.empty()) {
       if (!canFallBack(name))
-        return module.emitError() << "rocMLIR deferred kernel compiles failed";
+        return module.emitError()
+               << "rocMLIR deferred compile failed for kernel '" << name << "'";
       compiledByKernel.erase(name);
       fallBack(name, "deferred compile");
     }

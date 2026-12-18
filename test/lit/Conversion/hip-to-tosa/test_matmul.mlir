@@ -3,7 +3,7 @@
 
 // tosa.matmul takes rank-3 operands and will not broadcast a size-1 batch
 // against a larger one, so hip.matmul's leading dims have to be folded away
-// before it. Which dimension absorbs them depends on whether B is batched.
+// before it. Which dimension absorbs them depends on which operand is batched.
 //
 // RUN: hip-mlir-opt --convert-hip-to-tosa --split-input-file \
 // RUN:   --verify-diagnostics %s | FileCheck %s
@@ -205,6 +205,83 @@ func.func @unit_broadcast_batch_second(
       outs(%init : tensor<1x2x60x96xf32>)
       {transA = 0 : i64, transB = 0 : i64} : tensor<1x2x60x96xf32>
   return %r : tensor<1x2x60x96xf32>
+}
+
+// -----
+
+// The mirror case: an unbatched A is the same matrix for every B, so B's
+// leading dims fold into N. B is transposed to put the batch next to N, and the
+// product is transposed back, instead of A being copied once per batch element.
+
+// CHECK-LABEL: func.func @unbatched_a
+// CHECK: %[[B3:.*]] = tosa.reshape %arg2, {{.*}} -> tensor<6336x64x1xf16>
+// CHECK: %[[BT:.*]] = tosa.transpose %[[B3]] perms([1, 0, 2])
+// CHECK-SAME: -> tensor<64x6336x1xf16>
+// CHECK: %[[B:.*]] = tosa.reshape %[[BT]], {{.*}} -> tensor<1x64x6336xf16>
+// CHECK: %[[A:.*]] = tosa.reshape %arg1, {{.*}} -> tensor<1x64x64xf16>
+// CHECK: %[[MM:.*]] = tosa.matmul %[[A]], %[[B]]
+// CHECK-SAME: -> tensor<1x64x6336xf16>
+// CHECK: %[[P:.*]] = tosa.reshape %[[MM]], {{.*}} -> tensor<64x6336x1xf16>
+// CHECK: %[[PT:.*]] = tosa.transpose %[[P]] perms([1, 0, 2])
+// CHECK-SAME: -> tensor<6336x64x1xf16>
+// CHECK: tosa.reshape %[[PT]], {{.*}} -> tensor<192x33x64x1xf16>
+// CHECK-NOT: hip.matmul
+func.func @unbatched_a(%ctx: !hip.context, %a: tensor<64x64xf16>,
+                       %b: tensor<192x33x64x1xf16>,
+                       %init: tensor<192x33x64x1xf16>)
+    -> tensor<192x33x64x1xf16> attributes {rock.kernel} {
+  %r = hip.matmul(%ctx) ins(%a, %b :
+      tensor<64x64xf16>, tensor<192x33x64x1xf16>)
+      outs(%init : tensor<192x33x64x1xf16>)
+      {transA = 0 : i64, transB = 0 : i64} : tensor<192x33x64x1xf16>
+  return %r : tensor<192x33x64x1xf16>
+}
+
+// -----
+
+// An A with only unit batch dims is unbatched too, and transB still becomes a
+// real transpose of B's trailing dims before the fold.
+
+// CHECK-LABEL: func.func @unit_batch_a_trans_b
+// CHECK: %[[BT0:.*]] = tosa.transpose %arg2 perms([0, 1, 3, 2])
+// CHECK-SAME: -> tensor<2x3x8x5xf32>
+// CHECK: %[[B3:.*]] = tosa.reshape %[[BT0]], {{.*}} -> tensor<6x8x5xf32>
+// CHECK: %[[BT:.*]] = tosa.transpose %[[B3]] perms([1, 0, 2])
+// CHECK-SAME: -> tensor<8x6x5xf32>
+// CHECK: %[[B:.*]] = tosa.reshape %[[BT]], {{.*}} -> tensor<1x8x30xf32>
+// CHECK: %[[A:.*]] = tosa.reshape %arg1, {{.*}} -> tensor<1x4x8xf32>
+// CHECK: %[[MM:.*]] = tosa.matmul %[[A]], %[[B]]
+// CHECK-SAME: -> tensor<1x4x30xf32>
+// CHECK: %[[P:.*]] = tosa.reshape %[[MM]], {{.*}} -> tensor<4x6x5xf32>
+// CHECK: %[[PT:.*]] = tosa.transpose %[[P]] perms([1, 0, 2])
+// CHECK-SAME: -> tensor<6x4x5xf32>
+// CHECK: tosa.reshape %[[PT]], {{.*}} -> tensor<2x3x4x5xf32>
+// CHECK-NOT: hip.matmul
+func.func @unit_batch_a_trans_b(%ctx: !hip.context, %a: tensor<1x1x4x8xf32>,
+                                %b: tensor<2x3x5x8xf32>,
+                                %init: tensor<2x3x4x5xf32>)
+    -> tensor<2x3x4x5xf32> attributes {rock.kernel} {
+  %r = hip.matmul(%ctx) ins(%a, %b :
+      tensor<1x1x4x8xf32>, tensor<2x3x5x8xf32>)
+      outs(%init : tensor<2x3x4x5xf32>)
+      {transA = 0 : i64, transB = 1 : i64} : tensor<2x3x4x5xf32>
+  return %r : tensor<2x3x4x5xf32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @unbatched_a_i32
+// CHECK: %[[ZP:.*]] = tosa.const values(dense<0> : tensor<1xi32>) : () -> tensor<1xi32>
+// CHECK: tosa.matmul {{.*}}, %[[ZP]], %[[ZP]]
+// CHECK-SAME: -> tensor<1x2x20xi32>
+// CHECK-NOT: hip.matmul
+func.func @unbatched_a_i32(%ctx: !hip.context, %a: tensor<2x3xi32>,
+                           %b: tensor<4x3x5xi32>, %init: tensor<4x2x5xi32>)
+    -> tensor<4x2x5xi32> attributes {rock.kernel} {
+  %r = hip.matmul(%ctx) ins(%a, %b : tensor<2x3xi32>, tensor<4x3x5xi32>)
+      outs(%init : tensor<4x2x5xi32>)
+      {transA = 0 : i64, transB = 0 : i64} : tensor<4x2x5xi32>
+  return %r : tensor<4x2x5xi32>
 }
 
 // -----

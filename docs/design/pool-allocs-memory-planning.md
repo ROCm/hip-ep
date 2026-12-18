@@ -50,6 +50,7 @@ The default domain ID is zero and is omitted from textual IR. Additional domains
 → hip-materialize-host-scalars
 → hip-optimize-memrefs
 → hip-promote-strided-operands
+→ hip-winograd-guard-inputs
 → hip-resolve-memref-dims
 → CSE → canonicalize
 → hip-hoist-alloc-size-arith
@@ -61,7 +62,9 @@ The default domain ID is zero and is omitted from textual IR. Additional domains
 
 ### Correctness and ABI preparation
 
-`hip-promote-strided-operands` materializes identity-layout temporaries for non-identity-layout DPS-input memrefs. Selecting by interface covers HIP and plugin runtime consumers without coupling the pass to a dialect or operation-name prefix. The pass must run before pooling so its temporaries become pool views.
+`hip-promote-strided-operands` materializes identity-layout temporaries for non-identity-layout DPS-input memrefs. Selecting by interface covers HIP and plugin runtime consumers without coupling the pass to a dialect or operation-name prefix. The pass must run before pooling so its temporaries become pool views. When a floating-point input may be dense at runtime, the copy runs under `scf.if` only when `hip.is_contiguous` fails, and the consumer reads `arith.select(dense, hip.contiguous_alias(source), temporary)`. Liveness follows both arms through the view-like alias and the select view-flow model, so the source and the temporary each stay live through the consumer.
+
+`hip-winograd-guard-inputs` copies the input of a guarded `hip.winograd_conv` into a fresh entry-block allocation when the input is not already backed by one (a function argument, `hip.alloc_output`, a global, host scratch). It runs after promote-strided and before pooling, so the copy becomes a pool view and the kernel's guard-byte reads stay inside the pool slack described under [Compiler/runtime contract](#compilerruntime-contract).
 
 `hip-use-output-allocator` must run before pooling so returned buffers are rewritten to runtime-owned `hip.alloc_output` operations rather than absorbed into the transient pool. The production pipeline intentionally omits ownership-based buffer deallocation because every transient is pooled and outputs are runtime-owned. See [output-allocator-design.md](output-allocator-design.md).
 
@@ -256,6 +259,8 @@ The runtime maintains grow-on-demand arrays of pool bases and capacities. Domain
 
 When a domain grows, the runtime synchronizes the session stream, frees that domain's old buffer, allocates the new capacity, and leaves other domains untouched. Pools never shrink.
 
+Every pool allocation, in `hipdnn_ep_pool_init`, `hipdnn_ep_get_pool_base` and the Scan-body pool set, carries 256 bytes of slack before and after the usable range (`kPoolGuard`, through the `pool_alloc`/`pool_free` helpers in `lib/Runtime/hipdnn_ep_runtime_state.cpp`); the stored pool base points past the leading slack. The Winograd conv kernel reads up to 16 bytes around its input (see [winograd-conv.md](winograd-conv.md#guard-bytes)), so a buffer at either end of a pool must still have readable memory beyond it. Reads that land in a neighbouring buffer inside the pool are harmless because the kernel discards those columns. The slack costs 512 bytes per pool and keeps the base 256-byte aligned.
+
 `hipdnn_ep_get_buffer_from_pool(state, index)` remains the legacy domain-zero accessor for compile-time offsets. Multi-domain dynamic paths use `hipdnn_ep_get_pool_base`.
 
 `hip.get_pool` carries an Allocate memory effect for the returned memref.
@@ -288,6 +293,14 @@ Every session-owned device transient goes through
   synchronization of `hipFree`, because the block can be handed to new work
   immediately.
 - If reserving the arena fails, the session runs without one.
+
+Allocations that live for the whole session and whose size comes from a
+memory budget rather than from the graph are allocated with `hipMalloc` /
+`hipFree` directly. Today these are the QMoE expert slot pools and resident
+expert tables (`real/qmoe_expert_cache.cpp`), sized from free device memory or
+`qmoe_expert_gpu_budget_mb`. They are not transients: they take as much of
+the budget as the expert tables need and stay allocated until
+`hipdnn_ep_state_cleanup`, so they do not go through the transient arena.
 
 The arena is released in `hipdnn_ep_state_cleanup` after every transient and
 before the constants blob.
@@ -329,6 +342,20 @@ Small copy-filled integer buffers with an explicit readback also qualify when
 their aliases are bounded and their backend readers support mapped inputs. This
 avoids extra device-pool storage when early placement separates them from
 host-written buffers. Copies and payload accesses stay in their original order.
+
+A host load that may follow an async copy or HIP op on the slot becomes a
+synchronized `hip.readback_scalar`. A slot allocated inside a loop with such
+writers is preceded by `hip.stream_wait`: each iteration reuses the same slot,
+so its host accesses would otherwise race with the previous iteration's
+pending work. Loops include repetitive regions such as an `scf.for` body and
+`cf.br`/`cf.cond_br` cycles. Outlined `hip.loop` and `hip.scan` bodies,
+functions referenced inside a loop, and every function they reference, count
+as loop-local: they run once per iteration without waiting on the stream in
+between. For a slot allocated outside a loop that has such queued work, a host
+store inside the loop is preceded by `hip.stream_wait`, and a host load inside
+it becomes a readback when the slot has an async writer. A `memref.reshape` with a dynamic result that takes its shape from
+such a slot after an async write is also preceded by `hip.stream_wait`, because
+its lowering loads the extents on the host.
 
 All selected allocations in a function share one `hip.get_host_scratch` buffer. Their offsets are aligned to 64 bytes, independently of PoolAllocs' default 256-byte alignment.
 
