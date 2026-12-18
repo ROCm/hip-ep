@@ -34,12 +34,12 @@ int wrap_gemm_typed(RuntimeState *state, int op_state_slot, const void *A,
   (void)op_state_slot;
   if (!state || typeCode < 0 || typeCode > 3 || outputCode < 0 ||
       outputCode > 3)
-    return -1;
+    return hipdnn_ep::dense_gemm::flagFailure(state, -1);
   using namespace hipdnn_ep::dense_gemm;
   size_t gemmBytes, savedBytes = 0, scratchOffset = 0;
   if (!workspaceSize(M, N, K, transA, transB, static_cast<int>(typeCode),
                      static_cast<int>(outputCode), 1, gemmBytes))
-    return -1;
+    return hipdnn_ep::dense_gemm::flagFailure(state, -1);
   const bool saveC = C && C == output && beta != 0.0f && M && N;
   if (saveC) {
     int64_t count;
@@ -48,14 +48,14 @@ int wrap_gemm_typed(RuntimeState *state, int op_state_slot, const void *A,
         !byteSize(count, elementBytes(static_cast<int>(outputCode)),
                   savedBytes) ||
         savedBytes > SIZE_MAX - 63)
-      return -1;
+      return hipdnn_ep::dense_gemm::flagFailure(state, -1);
     scratchOffset = (savedBytes + 63) & ~size_t(63);
   }
   if (gemmBytes > SIZE_MAX - scratchOffset)
-    return -1;
+    return hipdnn_ep::dense_gemm::flagFailure(state, -1);
   const size_t totalBytes = scratchOffset + gemmBytes;
   if (totalBytes && hipdnn_ep_state_ensure_workspace(state, totalBytes))
-    return -1;
+    return hipdnn_ep::dense_gemm::flagFailure(state, -1);
   char *workspace = static_cast<char *>(hipdnn_ep_state_get_workspace(state));
   void *stream = hipdnn_ep_state_get_stream(state);
   if (saveC) {
@@ -66,14 +66,15 @@ int wrap_gemm_typed(RuntimeState *state, int op_state_slot, const void *A,
         hipMemcpyAsync(workspace, C, savedBytes, hipMemcpyDeviceToDevice,
                        static_cast<hipStream_t>(stream));
     if (status != hipSuccess)
-      return static_cast<int>(status);
+      return flagFailure(state, static_cast<int>(status));
     C = workspace;
   }
-  return launchBatched(stream, A, B, C, output, M, N, K, alpha, beta, transA,
-                       transB, static_cast<int>(typeCode),
-                       static_cast<int>(outputCode), 1, 0, 0, 0, M * N,
-                       gemmBytes ? workspace + scratchOffset : nullptr,
-                       gemmBytes, cDim0, cDim1);
+  return flagFailure(
+      state, launchBatched(stream, A, B, C, output, M, N, K, alpha, beta,
+                           transA, transB, static_cast<int>(typeCode),
+                           static_cast<int>(outputCode), 1, 0, 0, 0, M * N,
+                           gemmBytes ? workspace + scratchOffset : nullptr,
+                           gemmBytes, cDim0, cDim1));
 }
 
 int wrap_gemm(RuntimeState *state, int op_state_slot, const void *A,

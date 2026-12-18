@@ -146,7 +146,7 @@ set_target_properties(test-matmul-nbits-autotune PROPERTIES FOLDER "runtime-test
 
 # Host-only tests link real wrappers against counted native/HIP boundaries.
 # They test validation and routing, not GPU arithmetic or model execution.
-foreach(_op IN ITEMS paged_attention floor)
+foreach(_op IN ITEMS paged_attention floor gemm)
   string(REPLACE "_" "-" _target "${_op}")
   add_executable(test-${_target}-runtime
       test_${_op}_runtime.cpp
@@ -162,6 +162,9 @@ foreach(_op IN ITEMS paged_attention floor)
 endforeach()
 add_test(NAME PagedAttentionRuntimeUnitTest COMMAND test-paged-attention-runtime)
 add_test(NAME FloorRuntimeUnitTest COMMAND test-floor-runtime)
+target_sources(test-gemm-runtime PRIVATE
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/real/matmul.cpp)
+add_test(NAME GemmRuntimeUnitTest COMMAND test-gemm-runtime)
 
 # The K-quant, Q8_1 and token-major GQA custom kernels, on a GPU.
 if(HIPDNN_EP_BUILD_GGML AND NOT BUILD_MOCK_RUNTIME)

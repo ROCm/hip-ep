@@ -6,8 +6,9 @@
 #define HIPDNN_EP_DENSE_GEMM_H
 
 #include "../debug_log.h"
+#include "../hipdnn_ep_runtime.h"
 #include "hip_custom_kernels.h"
-#include "runtime_types.h"
+#include <runtime_types.h>
 
 #include <climits>
 #include <cstddef>
@@ -16,6 +17,15 @@
 #include <vector>
 
 namespace hipdnn_ep::dense_gemm {
+
+// New graphs stop on nonzero wrap_* results (#1803). Also report failures
+// through the session flag for callers that still use the final flag check.
+// Flag reporting must not replace the original validation or HIP status.
+inline int flagFailure(RuntimeState *state, int status) {
+  if (state && status != 0)
+    hipdnn_ep_state_set_error_flag(state, status);
+  return status;
+}
 
 // Preserve the existing MatMul ABI's f16/f32 byte-size values. BF16 uses a
 // distinct marker, because its two-byte representation is not IEEE fp16.

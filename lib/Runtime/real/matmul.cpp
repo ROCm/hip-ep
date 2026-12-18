@@ -53,11 +53,11 @@ int wrap_matmul_typed(RuntimeState *state, int op_state_slot, const void *A,
       !byteSize(aElements, elementBytes(code), aBytes) ||
       !byteSize(bElements, elementBytes(code), bBytes) ||
       !byteSize(yElements, elementBytes(static_cast<int>(outputCode)), yBytes))
-    return -1;
+    return hipdnn_ep::dense_gemm::flagFailure(state, -1);
   if (!batch_count || !M || !N)
     return 0;
   if ((K && (!A || !B)) || !output)
-    return -1;
+    return hipdnn_ep::dense_gemm::flagFailure(state, -1);
   // A few fp16 rows against a narrow weight (a speculative-decoding verify
   // call) run one row at a time, so every row gets exactly the result its own
   // one-row call gives. HIPDNN_EP_MATMUL_GEMV_MAX_M sets the row cap.
@@ -81,13 +81,15 @@ int wrap_matmul_typed(RuntimeState *state, int op_state_slot, const void *A,
   size_t workspaceBytes;
   if (!workspaceSize(M, N, K, transA, transB, code,
                      static_cast<int>(outputCode), batch_count, workspaceBytes))
-    return -1;
+    return hipdnn_ep::dense_gemm::flagFailure(state, -1);
   if (workspaceBytes && hipdnn_ep_state_ensure_workspace(state, workspaceBytes))
-    return -1;
-  return launchBatched(stream, A, B, nullptr, output, M, N, K, 1.0f, 0.0f,
-                       transA, transB, code, static_cast<int>(outputCode),
-                       batch_count, aStride, b_batch_stride, 0, yStride,
-                       hipdnn_ep_state_get_workspace(state), workspaceBytes);
+    return hipdnn_ep::dense_gemm::flagFailure(state, -1);
+  return flagFailure(
+      state,
+      launchBatched(stream, A, B, nullptr, output, M, N, K, 1.0f, 0.0f, transA,
+                    transB, code, static_cast<int>(outputCode), batch_count,
+                    aStride, b_batch_stride, 0, yStride,
+                    hipdnn_ep_state_get_workspace(state), workspaceBytes));
 }
 
 int wrap_matmul_broadcast_typed(
@@ -126,12 +128,12 @@ int wrap_matmul_broadcast_typed(
       !byteSize(yElements, elementBytes(static_cast<int>(outputCode)),
                 yBytes)) {
     fprintf(stderr, "MatMul: invalid or unsupported batch broadcast\n");
-    return -1;
+    return hipdnn_ep::dense_gemm::flagFailure(state, -1);
   }
   if (!layout.count || !M || !N)
     return 0;
   if ((K && (!A || !B)) || !output)
-    return -1;
+    return hipdnn_ep::dense_gemm::flagFailure(state, -1);
   void *stream = hipdnn_ep_state_get_stream(state);
   OP_ROCTX_MARK("hip_ep.op.matmul.run.custom_gemm");
   const size_t bytes = elementBytes(code);
@@ -143,22 +145,23 @@ int wrap_matmul_broadcast_typed(
   if (!workspaceSize(M, N, K, transA, transB, code,
                      static_cast<int>(outputCode), uniform ? layout.count : 1,
                      workspaceBytes))
-    return -1;
+    return hipdnn_ep::dense_gemm::flagFailure(state, -1);
   if (workspaceBytes && hipdnn_ep_state_ensure_workspace(state, workspaceBytes))
-    return -1;
+    return hipdnn_ep::dense_gemm::flagFailure(state, -1);
   void *workspace = hipdnn_ep_state_get_workspace(state);
   if (uniform)
-    return launchBatched(stream, A, B, nullptr, output, M, N, K, 1.0f, 0.0f,
-                         transA, transB, code, static_cast<int>(outputCode),
-                         layout.count, aStride, bStride, 0, yMatrix, workspace,
-                         workspaceBytes);
+    return flagFailure(
+        state, launchBatched(stream, A, B, nullptr, output, M, N, K, 1.0f, 0.0f,
+                             transA, transB, code, static_cast<int>(outputCode),
+                             layout.count, aStride, bStride, 0, yMatrix,
+                             workspace, workspaceBytes));
   for (int64_t batch = 0; batch < layout.count; ++batch) {
     int64_t aOffset, bOffset;
     layout.offsets(batch, aOffset, bOffset);
     size_t aByteOffset, bByteOffset;
     if (!byteSize(aOffset, bytes, aByteOffset) ||
         !byteSize(bOffset, bytes, bByteOffset))
-      return -1;
+      return hipdnn_ep::dense_gemm::flagFailure(state, -1);
     int rc = launchBatched(
         stream, A ? static_cast<const char *>(A) + aByteOffset : nullptr,
         B ? static_cast<const char *>(B) + bByteOffset : nullptr, nullptr,
@@ -166,7 +169,7 @@ int wrap_matmul_broadcast_typed(
         1.0f, 0.0f, transA, transB, code, static_cast<int>(outputCode), 1, 0, 0,
         0, yMatrix, workspace, workspaceBytes);
     if (rc)
-      return rc;
+      return flagFailure(state, rc);
   }
   return 0;
 }
