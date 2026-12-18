@@ -285,10 +285,16 @@ static int hipdnn_ep_qmoe_run(
 
   size_t off_expert_indices = 0;
   size_t off_expert_weights = off_expert_indices + sz_expert_indices;
+  // Grouped prefill runs FC1 -> activate -> FC2 on one stream. Activation
+  // consumes all FC1 rows into a separate buffer before FC2 writes any row.
+  const bool share_fc = grouped && !fused_decode;
+  const size_t fc1_span =
+      share_fc ? std::max(sz_fc1_buf, sz_fc2_buf) : sz_fc1_buf;
   size_t off_fc1_buf = off_expert_weights + sz_expert_weights;
-  size_t off_act_buf = off_fc1_buf + sz_fc1_buf;
-  size_t off_fc2_buf = off_act_buf + sz_act_buf;
-  size_t off_expert_counts = off_fc2_buf + sz_fc2_buf;
+  size_t off_act_buf = off_fc1_buf + fc1_span;
+  const size_t end_act_buf = off_act_buf + sz_act_buf;
+  size_t off_fc2_buf = share_fc ? off_fc1_buf : end_act_buf;
+  size_t off_expert_counts = end_act_buf + (share_fc ? 0 : sz_fc2_buf);
   size_t off_expert_offsets = off_expert_counts + sz_expert_counts;
   size_t off_sorted_token_ids = off_expert_offsets + sz_expert_offsets;
   size_t off_sorted_weights = off_sorted_token_ids + sz_sorted_token_ids;

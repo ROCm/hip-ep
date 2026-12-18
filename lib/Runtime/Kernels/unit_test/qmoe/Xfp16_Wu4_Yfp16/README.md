@@ -41,7 +41,10 @@ thin only that geometry. Projection/expert/top-k families are
 (256,256,16,8), with 288 categorical cases per tier. Every tier then adds
 eight (H,E,k)=(256,512,10) cases, I=128 and 1024, balanced and tied
 routing, 1 and 9 tokens: routing over more than 256 experts and both
-single-token FC2 block sizes. Skewed/tied prefill tests empty experts and both
+single-token FC2 block sizes. Two 65-token grouped prefill cases (H=512,
+I=128 or 384, k=4) check that scratch fits below the combined size of
+separate FC1, activation and FC2 outputs, with either projection larger.
+Skewed/tied prefill tests empty experts and both
 small and big row tiles. Custom shapes require all six geometry arguments,
 32-aligned projection sizes and block-size divisibility. Unknown, duplicate,
 incomplete or unsupported arguments fail with exit 2.
