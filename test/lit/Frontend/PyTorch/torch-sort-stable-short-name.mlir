@@ -7,7 +7,7 @@
 // CHECK-LABEL: func.func @sort_stable_short_name(
 // CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context
 // CHECK: hip.constant {value = dense<257> : tensor<i64>} : tensor<i64>
-// CHECK: hip.top_k([[CTX]]) ins({{.*}}, {{.*}} : tensor<2x257xf32>, tensor<i64>) outs({{.*}}, {{.*}} : tensor<2x257xf32>, tensor<2x257xi64>) {axis = 1 : i64, largest = false} : tensor<2x257xf32>, tensor<2x257xi64>
+// CHECK: hip.top_k([[CTX]]) ins({{.*}}, {{.*}} : tensor<2x257xf32>, tensor<i64>) outs({{.*}}, {{.*}} : tensor<2x257xf32>, tensor<2x257xi64>) {axis = 1 : i64, k_value = 257 : i64, largest = false} : tensor<2x257xf32>, tensor<2x257xi64>
 // CHECK: return {{.*}}, {{.*}} : tensor<2x257xf32>, tensor<2x257xi64>
 // CHECK-NOT: torch.
 
