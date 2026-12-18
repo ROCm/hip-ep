@@ -12,6 +12,9 @@
 #include "mlir/Transforms/DialectConversion.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 #include "torch-mlir/Dialect/Torch/Utils/Utils.h"
+#include "llvm/ADT/STLExtras.h"
+
+#include <optional>
 
 // Each Torch sort-family op maps 1:1 to one `hip.top_k`, as the ONNX TopK
 // conversion does: sort is top-k over the whole axis (k = size(dim),
@@ -44,6 +47,37 @@ FailureOr<int64_t> matchSortAxis(Operation *op, Value input, Value dim,
     return rewriter.notifyMatchFailure(op,
                                        "requires ranked values and indices");
   return axis;
+}
+
+/// The destinations are allocated from the result types, and the runtime gets
+/// the input geometry and K but no output capacities, so a result that does not
+/// match them would be written out of bounds. `k` is empty for a dynamic axis,
+/// whose result extent must then be dynamic too.
+LogicalResult checkTopKTypes(Operation *op, Value input, int64_t axis,
+                             std::optional<int64_t> k,
+                             RankedTensorType valuesType,
+                             RankedTensorType indicesType,
+                             ConversionPatternRewriter &rewriter) {
+  auto inputType = cast<RankedTensorType>(input.getType());
+  for (RankedTensorType result : {valuesType, indicesType})
+    if (result.getRank() != inputType.getRank())
+      return rewriter.notifyMatchFailure(
+          op, "requires results of the input's rank");
+  if (valuesType.getElementType() != inputType.getElementType() ||
+      !indicesType.getElementType().isSignlessInteger(64))
+    return rewriter.notifyMatchFailure(
+        op, "requires values of the input type and i64 indices");
+  int64_t extent = inputType.getDimSize(axis);
+  if (k && (*k < 0 || (!ShapedType::isDynamic(extent) && *k > extent)))
+    return rewriter.notifyMatchFailure(op, "requires k within the axis extent");
+  for (int64_t dim : llvm::seq<int64_t>(0, inputType.getRank())) {
+    int64_t expected = dim == axis && k ? *k : inputType.getDimSize(dim);
+    if (valuesType.getDimSize(dim) != expected ||
+        indicesType.getDimSize(dim) != expected)
+      return rewriter.notifyMatchFailure(
+          op, "requires result extents consistent with the input and k");
+  }
+  return success();
 }
 
 Value createConstantK(Location loc, int64_t k,
@@ -111,6 +145,12 @@ FailureOr<hip::TopKOp> createFullSort(Operation *op, Value input, Value dim,
     return failure();
   Location loc = op->getLoc();
   int64_t extent = cast<RankedTensorType>(input.getType()).getDimSize(*axis);
+  if (failed(checkTopKTypes(op, input, *axis,
+                            ShapedType::isDynamic(extent)
+                                ? std::nullopt
+                                : std::optional<int64_t>(extent),
+                            valuesType, indicesType, rewriter)))
+    return failure();
   Value k;
   OpFoldResult axisExtent;
   if (!ShapedType::isDynamic(extent)) {
@@ -162,7 +202,8 @@ class TopkLowering : public OpConversionPattern<Torch::AtenTopkOp> {
       return failure();
     FailureOr<int64_t> axis = matchSortAxis(op, input, op.getDim(), valuesType,
                                             indicesType, rewriter);
-    if (failed(axis))
+    if (failed(axis) || failed(checkTopKTypes(op, input, *axis, k, valuesType,
+                                              indicesType, rewriter)))
       return failure();
     hip::TopKOp topK = createTopK(op, *context, input,
                                   createConstantK(op.getLoc(), k, rewriter),
