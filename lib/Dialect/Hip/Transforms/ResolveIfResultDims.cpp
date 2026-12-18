@@ -614,6 +614,8 @@ private:
       Value v = *x;
       if (srcTy.getElementType().isInteger(1))
         v = asBool(v);
+      if (cast<CastOp>(def).getTo() == 9)
+        return asBool(v);
       return wrapToElement(v, elemTy);
     }
 
