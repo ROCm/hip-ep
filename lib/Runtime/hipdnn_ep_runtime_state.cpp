@@ -588,6 +588,9 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->output_allocator.self = nullptr;
   state->output_allocator.allocate = nullptr;
   state->transient_arena = nullptr;
+  state->qmoe_expert_cache = nullptr;
+  state->qmoe_expert_cache_destroy = nullptr;
+  state->qmoe_expert_cache_failed = false;
   state->qmoe_scratch = nullptr;
   state->qmoe_scratch_size = 0;
   state->qmoe_host_scratch = nullptr;
@@ -606,6 +609,8 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->matmul_dp4a_scratch_size = 0;
   state->matmul_group_scratch = nullptr;
   state->matmul_group_scratch_size = 0;
+  state->reduce_scratch = nullptr;
+  state->reduce_scratch_size = 0;
   state->la_scratch = nullptr;
   state->la_scratch_size = 0;
   state->paged_attention_scratch = nullptr;
@@ -616,6 +621,8 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->hc_gate_scratch_size = 0;
   state->gqa_fp32_adapter_scratch = nullptr;
   state->gqa_fp32_adapter_scratch_size = 0;
+  state->mla_scratch = nullptr;
+  state->mla_scratch_size = 0;
   state->kv_seqlens = nullptr;
   state->kv_seqlens_cap = 0;
   state->zp_unpack_cache = nullptr;
@@ -1071,9 +1078,22 @@ static int per_entry_load_constants(RuntimeState *state,
         fref_cache_release(&fcache);
         return 1;
       }
+      const size_t path_len = std::strlen(path);
+      char *path_copy = static_cast<char *>(malloc(path_len + 1));
+      if (!path_copy) {
+        unmap_file(view, view_size);
+        free(staging);
+        fref_cache_release(&fcache);
+        return 1;
+      }
+      memcpy(path_copy, path, path_len + 1);
       state->disk_constants[i] = {static_cast<const uint8_t *>(view) +
                                       file_offset,
-                                  view, view_size, c->size()};
+                                  view,
+                                  view_size,
+                                  c->size(),
+                                  path_copy,
+                                  file_offset};
       disk_resident_bytes += sz;
       continue;
     }
@@ -1236,6 +1256,9 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
     HIP_CLEANUP(
         hipdnn_ep_state_device_free(state, state->matmul_group_scratch));
   }
+  if (state->reduce_scratch) {
+    HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->reduce_scratch));
+  }
 
   // Free the linear-attention chunk-parallel prefill scratch (if allocated).
   // The stream sync above has drained any in-flight prefill still reading it.
@@ -1260,6 +1283,9 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
         hipdnn_ep_state_device_free(state, state->gqa_fp32_adapter_scratch));
   }
 
+  if (state->mla_scratch) {
+    HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->mla_scratch));
+  }
   if (state->kv_seqlens) {
     HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->kv_seqlens));
   }
@@ -1341,6 +1367,9 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
     free(state->buffer_offsets);
   }
 
+  if (state->qmoe_expert_cache_destroy) {
+    state->qmoe_expert_cache_destroy(state);
+  }
   destroy_transient_arena(state);
 
   // Free the single constants blob and the pointer array.
@@ -1355,6 +1384,7 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
         unmap_file(state->disk_constants[i].view,
                    state->disk_constants[i].view_size);
       }
+      free(state->disk_constants[i].path);
     }
     free(state->disk_constants);
   }
@@ -1697,7 +1727,8 @@ void hipdnn_ep_log_device_memory(RuntimeState *state) {
       state->qmoe_amd_scratch_size + state->conv_scratch_size +
       state->qlpnormalization_scratch_size + state->qsigmoid_scratch_size +
       state->matmul_dp4a_scratch_size + state->matmul_group_scratch_size +
-      state->la_scratch_size + state->paged_attention_scratch_size +
+      state->reduce_scratch_size + state->la_scratch_size +
+      state->paged_attention_scratch_size +
       state->gqa_fp32_adapter_scratch_size;
   const size_t disk = sum_disk_constant_bytes(state);
   const size_t pinned_host =
@@ -2169,10 +2200,9 @@ int hipdnn_ep_state_ensure_qmoe_amd_host_scratch(RuntimeState *state,
   return 0;
 }
 
-// Convolution workspace pool. Same grow-on-demand policy as qmoe_scratch
-// above. Currently unused: both convolution directions run on in-tree kernels
-// that need no workspace. Single-buffer reuse is safe because the stream is
-// serialised.
+// Convolution workspace pool: the split-K partial sums of hip_conv (see
+// real/conv.cpp). Same grow-on-demand policy as qmoe_scratch above.
+// Single-buffer reuse is safe because the stream is serialised.
 void *hipdnn_ep_state_get_conv_scratch(RuntimeState *state) {
   return state ? state->conv_scratch : nullptr;
 }
@@ -2386,6 +2416,46 @@ int hipdnn_ep_state_ensure_matmul_group_scratch(RuntimeState *state,
     return -1;
   }
   state->matmul_group_scratch_size = alloc_size;
+  return 0;
+}
+
+void *hipdnn_ep_state_get_reduce_scratch(RuntimeState *state) {
+  return state ? state->reduce_scratch : nullptr;
+}
+
+int hipdnn_ep_state_ensure_reduce_scratch(RuntimeState *state,
+                                          size_t needed_size) {
+  if (!state)
+    return -1;
+  if (needed_size == 0 || state->reduce_scratch_size >= needed_size)
+    return 0;
+
+  size_t alloc_size = needed_size;
+  if (state->reduce_scratch_size > 0) {
+    size_t grown = state->reduce_scratch_size + state->reduce_scratch_size / 2;
+    if (grown > alloc_size)
+      alloc_size = grown;
+  }
+
+  if (state->reduce_scratch) {
+    // An earlier reduce may still be reading the old buffer.
+    if (state->stream) {
+      hipStreamSynchronize(state->stream);
+    }
+    HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->reduce_scratch));
+    state->reduce_scratch = nullptr;
+    state->reduce_scratch_size = 0;
+  }
+
+  if (hipdnn_ep_state_device_alloc(state, &state->reduce_scratch, alloc_size) !=
+      hipSuccess) {
+    fprintf(stderr,
+            "hipdnn_ep_state_ensure_reduce_scratch: device alloc failed for "
+            "%zu bytes\n",
+            alloc_size);
+    return -1;
+  }
+  state->reduce_scratch_size = alloc_size;
   return 0;
 }
 

@@ -31,8 +31,8 @@ the existing OFFLOAD selection (`gfx11-generic`, `gfx11-7-generic`).
 launching GPU work. Every tier retains the explicit RoPE/window categorical
 matrix: full context (-1 and 0), window one, a window crossing physical pages,
 and a window larger than the context. FP16 covers RoPE off/on; the MRoPE leaf
-crosses both layouts and partial/full rotation. D256 positive-window prefill
-remains a rejection case; decode D256 positive windows are normal cases.
+crosses both layouts and partial/full rotation. D256 positive windows are
+covered numerically in both prefill and decode.
 The native descriptor's reserved SOFTCAP field is a legacy ABI check only;
 the HIP op and compiled runtime wrappers have no softcap parameter.
 

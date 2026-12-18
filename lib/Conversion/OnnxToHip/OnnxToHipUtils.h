@@ -585,6 +585,10 @@ void populateDynamicSparseAttentionConversionPatterns(
     RewritePatternSet &patterns, MLIRContext *ctx);
 void populateSparseAttentionIndexerConversionPatterns(
     RewritePatternSet &patterns, MLIRContext *ctx);
+void populatePackedSparseAttentionIndexerConversionPatterns(
+    RewritePatternSet &patterns, MLIRContext *ctx);
+void populateSparsePagedAttentionConversionPatterns(RewritePatternSet &patterns,
+                                                    MLIRContext *ctx);
 void populateRangeConversionPatterns(RewritePatternSet &patterns,
                                      MLIRContext *ctx);
 void populateEqualConversionPatterns(RewritePatternSet &patterns,
@@ -658,6 +662,8 @@ void populateIdentityConversionPatterns(RewritePatternSet &patterns,
 void populateOrConversionPatterns(RewritePatternSet &patterns,
                                   MLIRContext *ctx);
 void populateAndConversionPatterns(RewritePatternSet &patterns,
+                                   MLIRContext *ctx);
+void populateXorConversionPatterns(RewritePatternSet &patterns,
                                    MLIRContext *ctx);
 void populateAbsConversionPatterns(RewritePatternSet &patterns,
                                    MLIRContext *ctx);
@@ -958,6 +964,13 @@ void populateHardSigmoidConversionPatterns(RewritePatternSet &patterns,
 /// for the same reason as PowDecompose. See LogSoftmaxConversion.cpp.
 void populateLogSoftmaxConversionPatterns(RewritePatternSet &patterns,
                                           MLIRContext *ctx);
+
+/// Pre-lowering pattern set: decompose `onnx.HardSwish` into
+/// `x * onnx.HardSigmoid(x, alpha=1/6, beta=0.5)`. The inner HardSigmoid is
+/// picked up by populateHardSigmoidConversionPatterns in the same loop. See
+/// HardSwishConversion.cpp.
+void populateHardSwishConversionPatterns(RewritePatternSet &patterns,
+                                         MLIRContext *ctx);
 
 /// Pre-lowering pattern set: decompose `onnx.LpNormalization` into a small
 /// chain of already-supported ONNX primitives (Mul / Sqrt / ReduceSum /

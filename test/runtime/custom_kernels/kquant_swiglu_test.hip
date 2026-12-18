@@ -37,7 +37,8 @@ bool checkHip(hipError_t error, const char *operation) {
 
 template <typename GateBlock, typename UpBlock>
 bool runCase(hipStream_t stream, int64_t M, int64_t N, int64_t batchCount,
-             int gateFormat, int upFormat, const char *name) {
+             int gateFormat, int upFormat, const char *name,
+             int glu = HIP_KQUANT_GLU_SILU) {
   const int64_t weightBlocks = N * (kK / hip::kquant::kKQuantBlockElements);
   constexpr uint32_t gateSeedBias =
       std::is_same_v<GateBlock, Q4KBlock> ? 1U : 7U;
@@ -113,17 +114,17 @@ bool runCase(hipStream_t stream, int64_t M, int64_t N, int64_t batchCount,
       (hip_kquant_swiglu_q8_1(
            stream, q8Device.get(), gateWeightDevice.get(), upWeightDevice.get(),
            static_cast<float *>(actualDevice.get()), M, N, kK, batchCount,
-           gateFormat, upFormat,
+           gateFormat, upFormat, glu,
            /*output_scratch=*/nullptr, /*output_scratch_size=*/0) == 0 ||
        hip_kquant_swiglu_q8_1(
            stream, q8Device.get(), gateWeightDevice.get(), upWeightDevice.get(),
            static_cast<float *>(actualDevice.get()), M, N, kK, batchCount,
-           gateFormat, upFormat, scratchDevice.get(),
+           gateFormat, upFormat, glu, scratchDevice.get(),
            outputElements * sizeof(float) - 1) == 0 ||
        hip_kquant_swiglu_q8_1(
            stream, q8Device.get(), gateWeightDevice.get(), upWeightDevice.get(),
            static_cast<float *>(actualDevice.get()), M, N, kK, batchCount,
-           gateFormat, upFormat,
+           gateFormat, upFormat, glu,
            static_cast<uint8_t *>(scratchDevice.get()) + 1,
            outputElements * sizeof(float)) == 0)) {
     std::fprintf(stderr,
@@ -142,13 +143,15 @@ bool runCase(hipStream_t stream, int64_t M, int64_t N, int64_t batchCount,
       hip_kquant_matmul_q8_1(stream, q8Device.get(), upWeightDevice.get(),
                                    static_cast<float *>(upOutputDevice.get()),
                                    M, N, kK, batchCount, upFormat) != 0 ||
-      hip_swiglu(stream, gateOutputDevice.get(), upOutputDevice.get(),
-                 expectedDevice.get(), static_cast<int64_t>(outputElements),
-                 HIP_DTYPE_FLOAT32) != 0 ||
+      hip_kquant_glu_f32(stream,
+                         static_cast<const float *>(gateOutputDevice.get()),
+                         static_cast<const float *>(upOutputDevice.get()),
+                         static_cast<float *>(expectedDevice.get()),
+                         static_cast<int64_t>(outputElements), glu) != 0 ||
       hip_kquant_swiglu_q8_1(
           stream, q8Device.get(), gateWeightDevice.get(), upWeightDevice.get(),
           static_cast<float *>(actualDevice.get()), M, N, kK, batchCount,
-          gateFormat, upFormat,
+          gateFormat, upFormat, glu,
           M > 1 ? scratchDevice.get() : nullptr,
           M > 1 ? outputElements * sizeof(float) : 0) != 0) {
     std::fprintf(stderr, "ggml_k_quant_swiglu_test: %s launch failed\n", name);
@@ -238,8 +241,13 @@ bool runCase(hipStream_t stream, int64_t M, int64_t N, int64_t batchCount,
                      name, index);
         return false;
       }
-      const float sigmoid = 1.0f / (1.0f + std::exp(-gate));
-      const float oracle = (gate * sigmoid) * up;
+      const float activated =
+          glu == HIP_KQUANT_GLU_GELU_TANH
+              ? 0.5f * gate *
+                    (1.0f + std::tanh(0.7978845608f * gate *
+                                      (1.0f + 0.044715f * gate * gate)))
+              : gate / (1.0f + std::exp(-gate));
+      const float oracle = activated * up;
       const float tolerance = 0.1f + 1.5e-2f * std::fabs(oracle);
       if (!std::isfinite(actual[index]) ||
           std::fabs(actual[index] - oracle) > tolerance) {
@@ -295,10 +303,17 @@ int main() {
   const bool q6Prefill = runCase<Q6KBlock, Q6KBlock>(
       stream, 40, 31, 1, HIP_KQUANT_FORMAT_Q6_K,
       HIP_KQUANT_FORMAT_Q6_K, "Q6/Q6 prefill fallback");
+  const bool gegluDecode = runCase<Q4KBlock, Q6KBlock>(
+      stream, 1, 67, 1, HIP_KQUANT_FORMAT_Q4_K, HIP_KQUANT_FORMAT_Q6_K,
+      "Q4/Q6 GEGLU decode", HIP_KQUANT_GLU_GELU_TANH);
+  const bool gegluPrefill = runCase<Q4KBlock, Q4KBlock>(
+      stream, 40, 67, 1, HIP_KQUANT_FORMAT_Q4_K, HIP_KQUANT_FORMAT_Q4_K,
+      "Q4/Q4 GEGLU prefill fallback", HIP_KQUANT_GLU_GELU_TANH);
 
   const bool destroyed = checkHip(hipStreamDestroy(stream), "stream destroy");
   return q4Decode && mixedBatchedDecode && reverseMixedDecode && q6Decode &&
-                 q4Prefill && mixedBatchedPrefill && q6Prefill && destroyed
+                 q4Prefill && mixedBatchedPrefill && q6Prefill &&
+                 gegluDecode && gegluPrefill && destroyed
              ? 0
              : 1;
 }

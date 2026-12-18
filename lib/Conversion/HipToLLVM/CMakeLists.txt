@@ -35,6 +35,7 @@ add_library(HipToLLVM STATIC
   TransposeLowering.cpp
   RopeLowering.cpp
   GqaLowering.cpp
+  MlaAttentionLowering.cpp
   GqaCachedLowering.cpp
   MultiHeadAttentionLowering.cpp
   PagedAttentionLowering.cpp
@@ -57,6 +58,8 @@ add_library(HipToLLVM STATIC
   GatedDeltaNetLowering.cpp
   DynamicSparseAttentionLowering.cpp
   SparseAttentionIndexerLowering.cpp
+  PackedSparseAttentionIndexerLowering.cpp
+  SparsePagedAttentionLowering.cpp
   UnaryElementwiseLowering.cpp
   CumSumLowering.cpp
   PadLowering.cpp

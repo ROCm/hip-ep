@@ -28,9 +28,12 @@ jobs:
   # check failed on the PR. Each step therefore continues on error and is
   # skipped once an earlier step with an id has failed; the final step turns
   # a failure into a warning. Steps whose failure is harmless have no id.
+  # In a merge group the build is not optional: continue-on-error is off and
+  # the final step fails the job, so windows_rmt_gate in windows-build.yml
+  # can fail the group.
   build:
     runs-on: windows-2022
-    continue-on-error: true
+    continue-on-error: ${{ github.event_name != 'merge_group' }}
     # Only pull-request runs share a group per ref (a newer commit replaces
     # the older one). Push and merge-queue runs get a group per run: a group
     # holds one running and one pending job, so several main pushes sharing
@@ -47,8 +50,8 @@ jobs:
       ONNXRUNTIME_PR_PATCHES: ""
       OGA_VERSION: "0.20.0"
       OGA_PR_PATCHES: "3031 3032 3033"
-      AMDGPU_EP_REF: "f3dccce2a142567da050da1032617fb39db4086a"
-      AMDGPU_PR_PATCHES: "192"
+      AMDGPU_EP_REF: "81e33904c7d652a54b07009d2d0eeeab741ebe2b"
+      AMDGPU_PR_PATCHES: "187 188"
 
     steps:
       - name: Checkout
@@ -82,7 +85,7 @@ jobs:
             AMD_KEY="windows-amdgpu-${EP_REF:0:7}-amdpr${AMDPR_KEY}-deps${DEPS_HASH}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}"
           fi
           if [ -z "$OGA_KEY" ]; then
-            OGA_KEY="windows-oga-${{ env.OGA_VERSION }}-pr${{ env.OGA_PR_PATCHES }}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}"
+            OGA_KEY="windows-oga-${{ env.OGA_VERSION }}-engbench-pr${{ env.OGA_PR_PATCHES }}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}"
           fi
           echo "ort=$ORT_KEY" >> "$GITHUB_OUTPUT"
           echo "amdgpu=$AMD_KEY" >> "$GITHUB_OUTPUT"
@@ -326,13 +329,15 @@ jobs:
           done
 
           # ---------------------------------------------------------------
-          # OGA artifacts: model_benchmark.exe + onnxruntime-genai.dll, plus
-          # model_mm.exe + benchmark_multimodal.py for the VL model tests.
+          # OGA artifacts: model_benchmark.exe, engine_benchmark.exe and
+          # onnxruntime-genai.dll, plus model_mm.exe + benchmark_multimodal.py
+          # for the VL model tests.
           # ---------------------------------------------------------------
           cp "${{ runner.workspace }}/oga-artifacts/model_benchmark.exe" staging/bin/
           cp "${{ runner.workspace }}/oga-artifacts/onnxruntime-genai.dll" staging/bin/
           cp "${{ runner.workspace }}/oga-artifacts/model_mm.exe" staging/bin/
           cp "${{ runner.workspace }}/oga-artifacts/benchmark_multimodal.py" staging/bin/
+          cp "${{ runner.workspace }}/oga-artifacts/engine_benchmark.exe" staging/bin/
 
           # ---------------------------------------------------------------
           # Python wheels (ORT + OGA cp314) bundled into the artifact under
@@ -392,7 +397,12 @@ jobs:
           path: ${{ runner.workspace }}/sccache-dir
           key: sccache-windows-rmt-v2-${{ env.SCCACHE_KEY_DATE }}
 
-      - name: Report optional build failure
+      - name: Report build failure
         if: ${{ contains(steps.*.outcome, 'failure') }}
         shell: bash
-        run: echo "::warning title=Windows RMT Build::The optional RMT build failed; see the first failed step above."
+        run: |
+          if [ "${{ github.event_name }}" = "merge_group" ]; then
+            echo "::error title=Windows RMT Build::The RMT build failed; see the first failed step above."
+            exit 1
+          fi
+          echo "::warning title=Windows RMT Build::The optional RMT build failed; see the first failed step above."
