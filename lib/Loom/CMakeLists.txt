@@ -76,6 +76,23 @@ foreach(_tool IN LISTS HIP_LOOM_TOOLS)
   list(APPEND _loom_inputs "${_path}")
 endforeach()
 
+# Kernel recipes and their data, read by model compilation. Each layer keeps
+# its recipes under <layer>/Recipes: formats (decoders, codebooks), targets
+# (processor resources) and operators (Ops/<Name>). They share one package
+# tree, recipes/, so their relative paths must not collide.
+set(_loom_recipe_roots Formats/Recipes)
+foreach(_root IN LISTS _loom_recipe_roots)
+  file(GLOB_RECURSE _loom_recipes CONFIGURE_DEPENDS
+    RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/${_root}" ${_root}/*)
+  foreach(_path IN LISTS _loom_recipes)
+    if("recipes/${_path}" IN_LIST _loom_inputs)
+      message(FATAL_ERROR "Loom recipe recipes/${_path} is in two layers")
+    endif()
+    configure_file("${_root}/${_path}" "${HIP_LOOM_PACKAGE_DIR}/recipes/${_path}" COPYONLY)
+    list(APPEND _loom_inputs "recipes/${_path}")
+  endforeach()
+endforeach()
+
 string(JSON _loom_target_count ERROR_VARIABLE _loom_targets_error
        LENGTH "${_loom_manifest}" targets)
 if(_loom_targets_error OR _loom_target_count EQUAL 0)
