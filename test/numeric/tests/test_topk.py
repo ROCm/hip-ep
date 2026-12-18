@@ -189,9 +189,9 @@ class TestTopK:
         compare_outputs(actual, expected, atol=0)
 
     @pytest.mark.parametrize("largest", [1, 0])
-    @pytest.mark.parametrize("cols", [256, 257, 1024, 9460])
+    @pytest.mark.parametrize("cols", [33, 64, 128, 163, 256, 257, 1024, 9460])
     def test_topk_large_full_sort(self, model_runner, cols, largest):
-        """Full sorts cover the K=256/257 dispatch boundary and large K."""
+        """Full sorts cover the short-row and K=256/257 dispatch boundaries."""
         x_shape = [2, cols]
         model = _make_topk_model(x_shape, cols, axis=1, largest=largest, sorted_=1)
         rng = np.random.default_rng(604)
@@ -200,12 +200,12 @@ class TestTopK:
         compare_outputs(actual, expected, atol=0)
 
     @pytest.mark.parametrize("largest", [1, 0])
-    def test_topk_large_full_sort_nan_policy(self, model_runner, largest):
+    @pytest.mark.parametrize("cols", [33, 128, 256, 512])
+    def test_topk_large_full_sort_nan_policy(self, model_runner, largest, cols):
         """Finite values precede NaNs; ties, including NaNs, use lower indices."""
-        cols = 512
         model = _make_topk_model([1, cols], cols, axis=1, largest=largest, sorted_=1)
         x = (np.arange(cols, dtype=np.float32) % 17)[np.newaxis, :]
-        x[0, [3, 100, 400]] = np.nan
+        x[0, [3, cols // 2, cols - 1]] = np.nan
         actual, _ = model_runner.run_sample(model, [x])
 
         expected_indices = sorted(
