@@ -17,6 +17,7 @@
 #include "Ops.h"
 
 #include "hip/Conversion/GgmlToHip/PackedMatmulAdmission.h"
+#include "hip/Dialect/Hip/IR/HipKQuant.h"
 #include "hip/Dialect/Hip/Transforms/Pipelines.h"
 #include "hip/Frontend/Ggml/GgmlEmitter.h"
 #include "hip/Frontend/Ggml/GgmlTensor.h"
@@ -60,7 +61,7 @@ void check(bool passed, const std::string &what) {
 
 /// ggml's type numbers the tests use.
 constexpr int32_t kF32 = 0, kF16 = 1, kQ40 = 2, kQ4K = 12, kI32 = 26, kI64 = 27,
-                  kBF16 = 30;
+                  kBF16 = 30, kTQ20 = 35;
 
 size_t typeSize(int32_t type) {
   return static_cast<size_t>(hip::ggml::typeLayout(type)->typeSize);
@@ -876,30 +877,35 @@ void testSupportedOps() {
     return hipep_backend::supports(d.desc());
   };
   check(supported(c.mulMat(a, b)), "a product by a packed weight");
-  // Other block encodings exactly when the compiler lowers them here, and
-  // only where the lowering takes them (PackedMatmulAdmission.h), so an
-  // admitted node never fails its split.
   const auto supportedWith = [](const Tensor *op, const Tensor *weight) {
     SplitDescBuilder d({}, {weight->name});
     d.addTensor(op, {op}, true);
     return hipep_backend::supports(d.desc());
   };
+  // A block format the native kernels read is admitted whether or not a
+  // compiler backend also lowers it.
   Tensor *q40 = Context::named(c.tensor(kQ40, {256, 8}), "blk.0.q40.weight");
+  check(supported(c.mulMat(q40, b)), "a q4_0 product by the native kernels");
+  // A block encoding only a compiler backend reads (tq2_0) exactly when the
+  // compiler lowers it here, and only where the lowering takes it
+  // (PackedMatmulAdmission.h), so an admitted node never fails its split.
+  Tensor *tq20 = Context::named(c.tensor(kTQ20, {256, 8}), "blk.0.tq20.weight");
   const bool lowered =
-      llvm::is_contained(mlir::hip::getPackedMatmulEncodings(), "q4_0");
-  std::printf("  the compiler %s q4_0 on this device\n",
+      llvm::is_contained(mlir::hip::getPackedMatmulEncodings(), "tq2_0");
+  std::printf("  the compiler %s tq2_0 on this device\n",
               lowered ? "lowers" : "does not lower");
-  check(supportedWith(c.mulMat(q40, b), q40) == lowered,
-        "a product by a q4_0 weight when the compiler lowers q4_0");
-  check(!supported(c.mulMat(q40, b)),
-        "no q4_0 product by a tensor that is not a model weight");
+  check(supportedWith(c.mulMat(tq20, b), tq20) == lowered,
+        "a product by a tq2_0 weight when the compiler lowers tq2_0");
+  check(!supported(c.mulMat(tq20, b)),
+        "no tq2_0 product by a tensor that is not a model weight");
   Tensor *batched =
-      Context::named(c.tensor(kQ40, {256, 8, 2}), "blk.0.batched.weight");
+      Context::named(c.tensor(kTQ20, {256, 8, 2}), "blk.0.batched.weight");
   check(!supportedWith(c.mulMat(batched, c.tensor(kF32, {256, 4, 2})), batched),
-        "no q4_0 product by a batched weight");
+        "no tq2_0 product by a batched weight");
   check(!supported(c.mulMat(b, a)), "no product of a packed activation");
-  // A K-quant product the compiler also lowers is bounded like the others:
-  // its dynamic code would serve any later graph the backend admits.
+  // A product in a native format the compiler also lowers is bounded like
+  // the others: its dynamic code would serve any later graph the backend
+  // admits.
   const bool q4kLowered =
       llvm::is_contained(mlir::hip::getPackedMatmulEncodings(), "q4_K");
   Tensor *many = c.tensor(kF32, {256, mlir::hip::kMaxPackedMatmulRows + 1});
@@ -1044,11 +1050,18 @@ void testTypeTable() {
 /// Compiles one packed projection per GGML block encoding, at M = 1 and
 /// 128, through the split capture and compiler the backend uses, into
 /// <root>/<encoding>/<m>/ for every encoding supports() admits; prints the
-/// encodings the compiler lowers through hip.matmul_packed on this device.
-/// packed_routing.py checks which runtime wrapper each compiled model calls.
+/// encodings the compiler lowers through hip.matmul_packed on this device
+/// ("lowered") and the formats the native kernels read ("native", the
+/// predicate supports() uses). packed_routing.py checks which runtime
+/// wrapper each compiled model calls.
 void compilePackedRouting(const std::filesystem::path &root) {
   for (const std::string &encoding : mlir::hip::getPackedMatmulEncodings())
     std::printf("lowered %s\n", encoding.c_str());
+  for (int32_t format = 0; format < 64; ++format) {
+    const std::optional<std::string> name = hip::ggml::typeName(format);
+    if (name && mlir::hip::kquant::parseGgmlTypeName(*name))
+      std::printf("native %s\n", name->c_str());
+  }
   for (int32_t format = 0; format < 64; ++format) {
     const std::optional<std::string> name = hip::ggml::typeName(format);
     const auto layout = hip::ggml::typeLayout(format);

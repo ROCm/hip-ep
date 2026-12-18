@@ -184,12 +184,13 @@ what it views, depth first), then the node -, and the library checks it;
    write of the parts joined (`ggml.concat`), as the state's whole; the
    state's last write hands it on. A packed
    weight is a `u8` input of its blocks, which the kernels read where
-   llama.cpp loaded them: the K-quant kernels for Q4_K, Q5_K and Q6_K, and
-   for the block encodings the compiler lowers through `hip.matmul_packed`
-   on this device (`getPackedMatmulEncodings()`), the kernels that compiler
-   backend built. `hipep_backend_supports` admits exactly those weight
-   types, and the compiled-graph cache's compiler identity includes the
-   backends' identity and that list.
+   llama.cpp loaded them: the native kernels for the `HIP_KQUANT_FORMATS`
+   formats, and for the block encodings the compiler lowers through
+   `hip.matmul_packed` on this device (`getPackedMatmulEncodings()`), the
+   kernels that compiler backend built. An encoding both read goes to the
+   compiler backend first. `hipep_backend_supports` admits exactly those
+   weight types, and the compiled-graph cache's compiler identity includes
+   the backends' identity and that list.
 
 Which of a split's sizes vary the split alone says (`SplitCompiler.h`). Each
 extent of what it reads, and each length of a view of what it reads that runs

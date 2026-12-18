@@ -38,9 +38,10 @@ bool isKQuantType(int32_t type) {
   return name && mlir::hip::kquant::parseGgmlTypeName(*name).has_value();
 }
 
-/// A weight MUL_MAT multiplies by as llama.cpp stored it: the native
-/// K-quant kernels' types, and the block encodings the compiler lowers
-/// through hip.matmul_packed on this device (|packedEncodings|).
+/// A weight MUL_MAT multiplies by as llama.cpp stored it: the formats the
+/// native kernels read (HIP_KQUANT_FORMATS), and the block encodings the
+/// compiler lowers through hip.matmul_packed on this device
+/// (|packedEncodings|).
 bool isMultiplicableWeightType(int32_t type,
                                const llvm::StringSet<> &packedEncodings) {
   if (isKQuantType(type))
@@ -48,8 +49,8 @@ bool isMultiplicableWeightType(int32_t type,
   return packedEncodings.contains(hip::ggml::typeName(type).value_or(""));
 }
 
-/// Why a MUL_MAT by a packed weight that a compiler backend lowers (not the
-/// native K-quant kernels) would not lower to hip.matmul_packed; null when
+/// Why a MUL_MAT by a packed weight that only a compiler backend reads (no
+/// native kernel does) would not lower to hip.matmul_packed; null when
 /// it would. Uses the lowering's own checks (PackedMatmulAdmission.h), so a
 /// node admitted here never fails its split.
 std::optional<llvm::StringRef>
@@ -214,8 +215,8 @@ bool supports(const hipep_backend_split_desc &desc,
       return false;
     }
   }
-  // A product by a packed weight a compiler backend lowers: only where the
-  // lowering takes it. The native K-quant kernels keep their own checks.
+  // A product by a packed weight only a compiler backend reads: only where
+  // the lowering takes it. The native kernels keep their own checks.
   if (op == "MUL_MAT" && node.src[0] >= 0 &&
       static_cast<size_t>(node.src[0]) < desc.n_tensors) {
     const int32_t type = tensorAt(desc, static_cast<size_t>(node.src[0])).type;
@@ -226,11 +227,11 @@ bool supports(const hipep_backend_split_desc &desc,
         return false;
       }
     }
-    // A K-quant product a compiler backend also lowers goes to it first,
-    // and with a row count known only at run time its compiled code serves
-    // every later graph that fits. The backend admits each graph here, so
-    // its row count must stay within what the backend's launches fit; the
-    // native kernels' own checks do not bound it.
+    // A product in a native format that a compiler backend also lowers goes
+    // to it first, and with a row count known only at run time its compiled
+    // code serves every later graph that fits. The backend admits each graph
+    // here, so its row count must stay within what the backend's launches
+    // fit; the native kernels' own checks do not bound it.
     if (isKQuantType(type) &&
         packedEncodings.contains(hip::ggml::typeName(type).value_or("")) &&
         node.src[1] >= 0 && static_cast<size_t>(node.src[1]) < desc.n_tensors) {
