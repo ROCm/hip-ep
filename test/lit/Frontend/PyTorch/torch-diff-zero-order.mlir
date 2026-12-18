@@ -6,8 +6,8 @@
 // ATen returns self unchanged for n == 0 and ignores prepend and append, so a
 // padded zero-order diff is the identity.
 // CHECK-LABEL: func.func @main(
-// CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context
-// CHECK: return {{.*}} : tensor<2x6xf32>
+// CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context, [[X:%[a-z0-9_]+]]: tensor<2x6xf32>, [[PRE:%[a-z0-9_]+]]: tensor<2x1xf32>) -> tensor<2x6xf32>
+// CHECK: return [[X]] : tensor<2x6xf32>
 // CHECK-NOT: torch.
 
 module {

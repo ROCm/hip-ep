@@ -60,6 +60,28 @@ class BooleanNotLowering : public OpConversionPattern<TorchOp> {
   }
 };
 
+// The structural check of the Boolean binary lowerings: static Boolean operands
+// whose broadcast is the converted result. Returns that result type. Which
+// ranks have a kernel is the runtime's to report.
+template <typename TorchOp>
+FailureOr<RankedTensorType>
+matchBooleanBinary(TorchOp op, Value lhs, Value rhs,
+                   const TypeConverter &converter,
+                   ConversionPatternRewriter &rewriter) {
+  auto lhsType = dyn_cast<RankedTensorType>(lhs.getType());
+  auto rhsType = dyn_cast<RankedTensorType>(rhs.getType());
+  auto output = converter.convertType<RankedTensorType>(op.getResult());
+  FailureOr<SmallVector<int64_t>> broadcast = failure();
+  if (!isStaticBooleanTensor(lhsType) || !isStaticBooleanTensor(rhsType) ||
+      !isStaticBooleanTensor(output) ||
+      failed(broadcast = hip::pytorch::inferBroadcast(
+                 op.getLoc(), lhsType.getShape(), rhsType.getShape())) ||
+      *broadcast != output.getShape())
+    return rewriter.notifyMatchFailure(
+        op, "requires static Boolean broadcast shapes");
+  return output;
+}
+
 template <typename TorchOp, typename HipOp>
 class BooleanBinaryLowering : public OpConversionPattern<TorchOp> {
   using Base = OpConversionPattern<TorchOp>;
@@ -73,21 +95,13 @@ class BooleanBinaryLowering : public OpConversionPattern<TorchOp> {
     if (failed(ctxOrFailure))
       return failure();
     Value context = *ctxOrFailure;
-    auto lhs = dyn_cast<RankedTensorType>(adaptor.getSelf().getType());
-    auto rhs = dyn_cast<RankedTensorType>(adaptor.getOther().getType());
-    auto output =
-        this->getTypeConverter()->template convertType<RankedTensorType>(
-            op.getResult());
-    FailureOr<SmallVector<int64_t>> broadcast = failure();
-    if (!isStaticBooleanTensor(lhs) || !isStaticBooleanTensor(rhs) ||
-        !isStaticBooleanTensor(output) || output.getRank() > 4 ||
-        failed(broadcast = hip::pytorch::inferBroadcast(
-                   op.getLoc(), lhs.getShape(), rhs.getShape())) ||
-        *broadcast != output.getShape())
-      return rewriter.notifyMatchFailure(
-          op, "requires static Boolean broadcast shapes of rank up to four");
+    FailureOr<RankedTensorType> output =
+        matchBooleanBinary(op, adaptor.getSelf(), adaptor.getOther(),
+                           *this->getTypeConverter(), rewriter);
+    if (failed(output))
+      return failure();
 
-    auto init = makeEmpty(rewriter, op.getLoc(), output);
+    auto init = makeEmpty(rewriter, op.getLoc(), *output);
     auto lowered = HipOp::create(rewriter, op.getLoc(), context,
                                  adaptor.getSelf(), adaptor.getOther(), init);
     rewriter.replaceOp(op, lowered->getResults());
@@ -110,26 +124,18 @@ class BooleanXorLowering : public OpConversionPattern<TorchOp> {
     if (failed(ctxOrFailure))
       return failure();
     Value context = *ctxOrFailure;
-    auto lhs = dyn_cast<RankedTensorType>(adaptor.getSelf().getType());
-    auto rhs = dyn_cast<RankedTensorType>(adaptor.getOther().getType());
-    auto output =
-        this->getTypeConverter()->template convertType<RankedTensorType>(
-            op.getResult());
-    FailureOr<SmallVector<int64_t>> broadcast = failure();
-    if (!isStaticBooleanTensor(lhs) || !isStaticBooleanTensor(rhs) ||
-        !isStaticBooleanTensor(output) || output.getRank() > 4 ||
-        failed(broadcast = hip::pytorch::inferBroadcast(
-                   op.getLoc(), lhs.getShape(), rhs.getShape())) ||
-        *broadcast != output.getShape())
-      return rewriter.notifyMatchFailure(
-          op, "requires static Boolean broadcast shapes of rank up to four");
+    FailureOr<RankedTensorType> output =
+        matchBooleanBinary(op, adaptor.getSelf(), adaptor.getOther(),
+                           *this->getTypeConverter(), rewriter);
+    if (failed(output))
+      return failure();
 
-    auto equal = hip::EqualOp::create(rewriter, op.getLoc(), context,
-                                      adaptor.getSelf(), adaptor.getOther(),
-                                      makeEmpty(rewriter, op.getLoc(), output));
+    auto equal = hip::EqualOp::create(
+        rewriter, op.getLoc(), context, adaptor.getSelf(), adaptor.getOther(),
+        makeEmpty(rewriter, op.getLoc(), *output));
     auto lowered =
         hip::NotOp::create(rewriter, op.getLoc(), context, equal->getResult(0),
-                           makeEmpty(rewriter, op.getLoc(), output));
+                           makeEmpty(rewriter, op.getLoc(), *output));
     rewriter.replaceOp(op, lowered->getResults());
     return success();
   }
