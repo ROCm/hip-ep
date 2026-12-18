@@ -55,4 +55,16 @@ module {
     %o = torch.aten.pixel_shuffle %a, %r : !torch.vtensor<[1,4,3,5],f32>, !torch.int -> !torch.vtensor<[1,4,3,5],f32>
     return %o : !torch.vtensor<[1,4,3,5],f32>
   }
+  // The transpose rank limit is the runtime's: factor one emits no transpose,
+  // so a rank-7 input must still legalize.
+  // CHECK-LABEL: func.func @identity_rank7(
+  // CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context, [[IN:%[a-z0-9_]+]]: tensor<1x1x1x1x1x4x3xf32>) -> tensor<1x1x1x1x1x4x3xf32>
+  // CHECK-NOT: hip.transpose
+  // CHECK: return [[IN]] : tensor<1x1x1x1x1x4x3xf32>
+  // CHECK-NOT: torch.
+  func.func @identity_rank7(%a: !torch.vtensor<[1,1,1,1,1,4,3],f32>) -> !torch.vtensor<[1,1,1,1,1,4,3],f32> {
+    %r = torch.constant.int 1
+    %o = torch.aten.pixel_shuffle %a, %r : !torch.vtensor<[1,1,1,1,1,4,3],f32>, !torch.int -> !torch.vtensor<[1,1,1,1,1,4,3],f32>
+    return %o : !torch.vtensor<[1,1,1,1,1,4,3],f32>
+  }
 }
