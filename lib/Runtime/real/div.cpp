@@ -6,10 +6,11 @@
 // Div: y = lhs / rhs with ONNX multidirectional broadcast (rank <= 4).
 //
 // Operand shapes are passed as 4D (N, C, H, W); the compiler left-pads
-// ranks 1-3 with 1. When lhs or rhs does not match the output shape,
-// hip_expand materialises the broadcast into the per-session workspace,
-// then hip_elementwise_div runs on same-shape buffers. Div is not
-// commutative -- operands are never swapped.
+// ranks 1-3 with 1. A broadcasting float Div runs in the native broadcasting
+// kernel (hip_elementwise_binary_bcast), which divides in f32. Otherwise,
+// when lhs or rhs does not match the output shape, hip_expand materialises
+// the broadcast into the per-session workspace, then hip_elementwise_div runs
+// on same-shape buffers. Div is not commutative -- operands are never swapped.
 #include "../debug_log.h"
 #include "../hipdnn_ep_runtime.h"
 #include "../op_profile.h"
@@ -76,6 +77,26 @@ int wrap_div(RuntimeState *state, void *lhs, void *rhs, void *output,
 
   void *lhs_use = lhs;
   void *rhs_use = rhs;
+
+  const bool is_float = hip_dtype == HIP_DTYPE_FLOAT16 ||
+                        hip_dtype == HIP_DTYPE_BFLOAT16 ||
+                        hip_dtype == HIP_DTYPE_FLOAT32;
+  if (is_float && (!lhs_eq_out || !rhs_eq_out)) {
+    const int64_t lhs_shape[4] = {lhs_n, lhs_c, lhs_h, lhs_w};
+    const int64_t rhs_shape[4] = {rhs_n, rhs_c, rhs_h, rhs_w};
+    const int64_t out_shape[4] = {out_n, out_c, out_h, out_w};
+    int rc = hip_elementwise_binary_bcast(stream, lhs, rhs, output, lhs_shape,
+                                          rhs_shape, out_shape, /*op=div*/ 4,
+                                          hip_dtype);
+    // -2: output exceeds the kernel's 32-bit index range; expand instead.
+    if (rc != -2) {
+      RUNTIME_DEBUG_LOG("[REAL] wrap_div: native broadcast out=[%lld,%lld,"
+                        "%lld,%lld], dtype=%s\n",
+                        (long long)out_n, (long long)out_c, (long long)out_h,
+                        (long long)out_w, hipdnn_ep_datatype_name(data_type));
+      return rc;
+    }
+  }
 
   if (!lhs_eq_out || !rhs_eq_out) {
     const int64_t elem_bytes = hipdnn_ep_datatype_size(data_type);
