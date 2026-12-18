@@ -26,6 +26,7 @@
 #include "mlir/Pass/PassRegistry.h"
 #include "mlir/Transforms/Passes.h"
 
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include "compilation_options_generated.h"
@@ -442,7 +443,9 @@ void mlir::hip::buildGgmlToHipPipeline(OpPassManager &pm,
                                        const OnnxToHipPipelineOptions &options,
                                        morphizen::FileSystem *fs) {
   pm.addPass(createHipAddContextArgPass());
-  pm.addPass(createConvertGgmlToHipPass());
+  ConvertGgmlToHipPassOptions ggmlOptions;
+  llvm::append_range(ggmlOptions.packedEncodings, getPackedMatmulEncodings());
+  pm.addPass(createConvertGgmlToHipPass(ggmlOptions));
   buildOnnxToHipPipelineTail(pm, options, fs);
 }
 #endif
