@@ -37,6 +37,9 @@ config.hip_ggml = @HIPDNN_GGML_LIT_FEATURE@
 # Whether rocMLIR was built (ENABLE_ROCMLIRTRITON); lit.cfg.py turns this into
 # the `hip_rocmlir` feature.
 config.hip_rocmlir = @HIPDNN_ROCMLIR_LIT_FEATURE@
+# Whether the native PyTorch frontend was built (HIPDNN_EP_BUILD_PYTORCH);
+# lit.cfg.py turns this into the `hip_pytorch` feature.
+config.hip_pytorch = @HIPDNN_PYTORCH_LIT_FEATURE@
 
 if "@HIP_EP_RING_ENABLED@" == "1":
     config.available_features.add("ring-gqa")

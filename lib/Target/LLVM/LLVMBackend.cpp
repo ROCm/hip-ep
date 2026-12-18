@@ -134,14 +134,17 @@ static void stripTargetMetadata(llvm::Module &module) {
   module.setDataLayout(llvm::DataLayout(""));
 }
 
+void LLVMBackend::emitLlvmIr(llvm::Module &module, llvm::raw_ostream &out) {
+  stripTargetMetadata(module);
+  llvm::WriteBitcodeToFile(module, out);
+}
+
 bool LLVMBackend::emitLlvmIr(llvm::Module *module,
                              const std::string &outputPath) {
   if (!module) {
     llvm::errs() << "Null module in emitLlvmIr\n";
     return false;
   }
-
-  stripTargetMetadata(*module);
 
   std::error_code EC;
   llvm::raw_fd_ostream out(outputPath, EC, llvm::sys::fs::OF_None);
@@ -151,7 +154,7 @@ bool LLVMBackend::emitLlvmIr(llvm::Module *module,
     return false;
   }
 
-  llvm::WriteBitcodeToFile(*module, out);
+  emitLlvmIr(*module, out);
   out.flush();
   if (out.has_error()) {
     llvm::errs() << "Failed to write bitcode to: " << outputPath << "\n";
