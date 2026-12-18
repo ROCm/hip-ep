@@ -572,7 +572,10 @@ def RocMlirChannelsLastPass
            "Bytes of one vector load; channels must fill whole loads">,
     Option<"winogradStore", "winograd-store", "bool", /*default=*/"false",
            "A shape-class hip.winograd_conv read only by convolution kernels "
-           "stores its result channels-last (output_nhwc)">
+           "stores its result channels-last (output_nhwc)">,
+    Option<"padCarrier", "pad-carrier", "bool", /*default=*/"false",
+           "A hip.pad with compile-time pads between chain members reads "
+           "and writes channels-last">
   ];
   let dependentDialects = [
     "mlir::tensor::TensorDialect",

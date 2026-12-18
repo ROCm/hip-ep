@@ -175,3 +175,58 @@ class TestWinogradNhwcStore:
         rel = _rel_l2(outputs["1"][0], outputs["0"][0])
         print(f"Winograd NHWC store vs NCHW: rel_l2 {rel:.3e}, bitwise {np.array_equal(outputs['1'][0], outputs['0'][0])}")
         assert rel <= 1e-3, f"the NHWC store moved the output: rel_l2 {rel:.3e}"
+
+
+def _pad_chain_model(cin, mid, cout, h, w, mode):
+    """conv -> LeakyRelu -> Pad(1 on H and W) -> conv without pads: the pad sits between two rocMLIR convs."""
+    rng = np.random.default_rng(31)
+
+    def weights(co, ci):
+        return (rng.standard_normal((co, ci, 3, 3)) / np.sqrt(ci * 9)).astype(np.float16)
+
+    inits = [
+        numpy_helper.from_array(weights(mid, cin), "w0"),
+        numpy_helper.from_array(rng.uniform(-0.1, 0.1, (mid,)).astype(np.float16), "b0"),
+        numpy_helper.from_array(weights(cout, mid), "w1"),
+        numpy_helper.from_array(rng.uniform(-0.1, 0.1, (cout,)).astype(np.float16), "b1"),
+        numpy_helper.from_array(np.array([0, 0, 1, 1, 0, 0, 1, 1], dtype=np.int64), "pads"),
+    ]
+    nodes = [
+        helper.make_node("Conv", ["x", "w0", "b0"], ["c0"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]),
+        helper.make_node("LeakyRelu", ["c0"], ["a"], alpha=0.1),
+        helper.make_node("Pad", ["a", "pads"], ["p"], mode=mode),
+        helper.make_node("Conv", ["p", "w1", "b1"], ["y"], kernel_shape=[3, 3]),
+    ]
+    model = make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, cin, h, w])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1, cout, h, w])],
+        initializers=inits,
+    )
+    feeds = [rng.uniform(-1, 1, (1, cin, h, w)).astype(np.float16)]
+    return model, feeds
+
+
+class TestChannelsLastPadCarrier:
+    @pytest.mark.parametrize("mode", ["reflect", "edge", "constant"])
+    @pytest.mark.parametrize("cin,mid,cout,h,w", [(8, 32, 16, 32, 48), (8, 32, 16, 30, 30)])
+    def test_pad_carrier_matches_nchw(self, model_runner, monkeypatch, tmp_path, mode, cin, mid, cout, h, w):
+        model, feeds = _pad_chain_model(cin, mid, cout, h, w, mode)
+        monkeypatch.setenv("HIPDNN_EP_WINOGRAD", "0")
+        monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "256")
+        outputs = {}
+        for carriers in ("0", "pad"):
+            report = tmp_path / f"fusion_carriers_{carriers}.jsonl"
+            monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CL_CARRIERS", carriers)
+            monkeypatch.setenv("HIPDNN_EP_ROCMLIR_FUSION_REPORT", str(report))
+            actual, expected = model_runner.run_sample(model, feeds, name=f"cl_pad_{mode}_{carriers}_{h}x{w}")
+            compare_outputs(actual, expected, atol=2e-2, rtol=2e-2)
+            outputs[carriers] = (actual[0], _kernel_transposes(report) if report.exists() else None)
+        if outputs["pad"][1] is not None:
+            print(f"kernel transposes: carriers off {outputs['0'][1]}, pad {outputs['pad'][1]}")
+            # On: producer store view + reader load view. Off: the pad reads the producer's NCHW result, no
+            # edge -- except a zero constant pad, which the compiler folds into the conv's pads (no hip.pad).
+            assert outputs["pad"][1] == 2, "the pad did not carry the chain"
+            assert outputs["0"][1] == (2 if mode == "constant" else 0)
+        assert np.array_equal(outputs["pad"][0], outputs["0"][0]) or _rel_l2(outputs["pad"][0], outputs["0"][0]) <= 1e-3
+        print(f"pad carrier vs NCHW: bitwise {np.array_equal(outputs['pad'][0], outputs['0'][0])}")

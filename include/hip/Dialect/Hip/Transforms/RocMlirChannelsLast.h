@@ -52,6 +52,14 @@ struct RocMlirChannelsLastOptions {
   // edge's producer is named "hip.winograd_conv@<n>". Off: a Winograd conv
   // ends every chain.
   bool winogradStore = false;
+  // Carriers keep a chain going: a hip.pad with compile-time pads between
+  // two members of a chain reads and writes the tensor channels-last (its
+  // pads are reordered; it moves the same bytes as before, so it adds no
+  // relayout copy). It is a carrier only when its input is channels-last and
+  // every reader of its result takes it channels-last; otherwise it stays
+  // as it is and the tensors around it stay channels-first. Its edge's
+  // producer is named "hip.pad@<n>". Off: a pad ends every chain.
+  bool padCarrier = false;
   // KYXC filters: a reader whose convolution reads a rewritten tensor as its
   // input also takes its constant filter OHWI (permuted at compile time) and
   // transposes it back to OIHW at the top of its body, as the activation. So

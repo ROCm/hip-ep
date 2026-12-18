@@ -231,6 +231,25 @@ bool winogradNhwcRequested() {
   return hip_env_is_on("HIPDNN_EP_WINOGRAD_NHWC");
 }
 
+// HIPDNN_EP_ROCMLIR_CL_CARRIERS: a comma-separated list of the carrier kinds
+// of the channels-last chains ("pad"), or "1" / "all" for every kind. Unset,
+// empty or "0": none, a carrier op ends the chain as without the variable.
+struct ChannelsLastCarriers {
+  bool pad = false;
+};
+ChannelsLastCarriers channelsLastCarriers() {
+  ChannelsLastCarriers carriers;
+  const std::string value = hip_get_env("HIPDNN_EP_ROCMLIR_CL_CARRIERS");
+  llvm::SmallVector<llvm::StringRef, 4> kinds;
+  llvm::StringRef(value).split(kinds, ',', -1, /*KeepEmpty=*/false);
+  for (llvm::StringRef kind : kinds) {
+    kind = kind.trim();
+    const bool all = kind == "1" || kind.equals_insensitive("all");
+    carriers.pad |= all || kind.equals_insensitive("pad");
+  }
+  return carriers;
+}
+
 bool winogradRequested(llvm::StringRef arch) {
   // Compare the processor only: ROCK_ARCH may carry target features
   // (gfx1151:xnack-).
@@ -329,6 +348,8 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
         if (winogradNhwcRequested() &&
             winogradRequested(mlir::hip::resolveRocMlirArch()))
           target += "+wnhwc";
+        if (channelsLastCarriers().pad)
+          target += "+clc=pad";
       }
     }
     return target;
@@ -709,6 +730,10 @@ bool CompilerDriver::runMLIRPasses(
       // starts a chain instead of ending one.
       layoutOptions.winogradStore =
           winograd && channelsLast.minSpatial > 0 && winogradNhwcRequested();
+      // HIPDNN_EP_ROCMLIR_CL_CARRIERS (off unless set): the ops that keep a
+      // chain going instead of ending it; see channelsLastCarriers.
+      layoutOptions.padCarrier =
+          channelsLast.minSpatial > 0 && channelsLastCarriers().pad;
       if (channelsLast.gated && channelsLast.minSpatial > 0) {
         const std::string arch = fuseOpts.arch;
         const bool verbose = hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE");
@@ -792,6 +817,7 @@ bool CompilerDriver::runMLIRPasses(
         channelsLastPass.accelTypes.assign(accelTypes.begin(),
                                            accelTypes.end());
         channelsLastPass.winogradStore = layoutOptions.winogradStore;
+        channelsLastPass.padCarrier = layoutOptions.padCarrier;
         mlir::hip::addRocMlirFusionPasses(fusePm, fuseOpts, fusionReportPath,
                                           winograd, attentionOpts,
                                           channelsLastPass);

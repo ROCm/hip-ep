@@ -276,6 +276,11 @@ struct RocMlirFusionPipelineOptions
       llvm::cl::desc("With channels-last, shape-class Winograd convs store "
                      "channels-last"),
       llvm::cl::init(false)};
+  Option<bool> channelsLastPadCarrier{
+      *this, "channels-last-pad-carrier",
+      llvm::cl::desc("With channels-last, pads with compile-time pads carry "
+                     "channels-last tensors"),
+      llvm::cl::init(false)};
   Option<bool> channelsLastKyxc{
       *this, "channels-last-kyxc",
       llvm::cl::desc("With channels-last, pass constant filters KYXC"),

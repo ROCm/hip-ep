@@ -152,77 +152,83 @@ bool isAccelType(Type type, const RocMlirChannelsLastOptions &options) {
 
 // A rank-4 static tensor of an element type the target has a matrix
 // instruction for, big enough for the rule, with channels that fill whole
-// vector loads, that only inputs of convolution kernels read (never
-// `producer` itself).
-bool isChannelsLastEdge(Operation *producer, OpResult result,
-                        const KernelIndex &index, int64_t minSpatial,
+// vector loads.
+bool isChannelsLastType(Type valueType, int64_t minSpatial,
                         const RocMlirChannelsLastOptions &options) {
-  auto type = dyn_cast<RankedTensorType>(result.getType());
+  auto type = dyn_cast<RankedTensorType>(valueType);
   if (!type || type.getRank() != 4 || !type.hasStaticShape() ||
       !isAccelType(type.getElementType(), options) || options.vectorBytes <= 0)
     return false;
   const int64_t elementBytes = type.getElementTypeBitWidth() / 8;
-  if ((type.getDimSize(1) * elementBytes) % options.vectorBytes != 0 ||
-      type.getDimSize(2) * type.getDimSize(3) < minSpatial)
-    return false;
-  if (result.use_empty())
-    return false;
-  for (OpOperand &use : result.getUses()) {
-    auto reader = dyn_cast<RocMlirOp>(use.getOwner());
-    if (!reader || reader.getOperation() == producer ||
-        !isConvKernelOf(reader, index))
+  return (type.getDimSize(1) * elementBytes) % options.vectorBytes == 0 &&
+         type.getDimSize(2) * type.getDimSize(3) >= minSpatial;
+}
+
+// The pads constant of a pad that can carry a channels-last tensor: a pad
+// with compile-time pads for all four axes (no `axes`, no runtime fill
+// value), which pads the same elements whatever order the tensor is stored
+// in, so only its pads are permuted. Null otherwise.
+ConstantOp carrierPads(PadOp pad) {
+  if (pad.getAxes() || pad.getConstantValue() || pad->getNumResults() != 1)
+    return nullptr;
+  auto pads = pad.getPads().getDefiningOp<ConstantOp>();
+  auto padsType = dyn_cast<RankedTensorType>(pad.getPads().getType());
+  if (!pads || !padsType || !padsType.hasStaticShape() ||
+      padsType.getRank() != 1 || padsType.getDimSize(0) != 8 ||
+      !padsType.getElementType().isInteger(64))
+    return nullptr;
+  if (auto lower = pad.getStaticLowerPads(); lower && lower->size() != 4)
+    return nullptr;
+  if (failed(readConstantData(pads, padsType)))
+    return nullptr;
+  return pads;
+}
+
+// Whether `op` may produce a channels-last tensor as its result `index`: a
+// convolution kernel that computes that result, a Winograd conv in the shape
+// class of the channels-last store instances (a bias, an even H and W, K a
+// multiple of 8, no residual), or a carrier (a pad) -- an op that keeps the
+// layout of its input, so it produces channels-last only when it reads
+// channels-last (isChannelsLastChain checks that).
+bool isProducer(Operation *op, unsigned index, const KernelIndex &kernels,
+                const RocMlirChannelsLastOptions &options) {
+  if (auto dispatch = dyn_cast<RocMlirOp>(op)) {
+    if (!isConvKernelOf(dispatch, kernels))
       return false;
-    // Only an input; an outs operand would be written in place.
-    unsigned operand = use.getOperandNumber();
-    unsigned firstInput = reader.getInputs().getBeginOperandIndex();
-    if (operand < firstInput ||
-        operand >= firstInput + reader.getInputs().size())
-      return false;
-    func::FuncOp readerKernel = index.kernelOf(reader);
-    if (readerKernel.getArgumentTypes()[operand - firstInput] != type)
-      return false;
+    func::FuncOp kernel = kernels.kernelOf(dispatch);
+    auto ret = cast<func::ReturnOp>(kernel.getBody().front().getTerminator());
+    // The kernel must compute the value it returns, not forward an argument.
+    return !isa<BlockArgument>(ret.getOperand(index));
   }
-  return true;
+  if (auto conv = dyn_cast<WinogradConvOp>(op)) {
+    if (!options.winogradStore || conv->getNumResults() != 1 ||
+        conv.getOutputNhwc() || !conv.getBias() || conv.getResidual())
+      return false;
+    auto type = dyn_cast<RankedTensorType>(conv->getResult(0).getType());
+    return type && type.getRank() == 4 && type.hasStaticShape() &&
+           WinogradConvOp::isResidualClass(true, type.getDimSize(2),
+                                           type.getDimSize(3),
+                                           type.getDimSize(1));
+  }
+  if (auto pad = dyn_cast<PadOp>(op))
+    return options.padCarrier && carrierPads(pad);
+  return false;
 }
 
-// A result of a convolution kernel that qualifies as an edge.
-bool qualifies(RocMlirOp dispatch, OpResult result, const KernelIndex &index,
-               int64_t minSpatial, const RocMlirChannelsLastOptions &options) {
-  if (!isConvKernelOf(dispatch, index))
-    return false;
-  func::FuncOp kernel = index.kernelOf(dispatch);
-  auto ret = cast<func::ReturnOp>(kernel.getBody().front().getTerminator());
-  // The kernel must compute the value it returns, not forward an argument.
-  if (isa<BlockArgument>(ret.getOperand(result.getResultNumber())))
-    return false;
-  return isChannelsLastEdge(dispatch, result, index, minSpatial, options);
-}
-
-// The result of a Winograd convolution that it can store channels-last at no
-// cost: an op in the shape class of the channels-last instances (a bias, an
-// even H and W, K a multiple of 8, no residual) whose result qualifies as an
-// edge. The op stays channels-first on its input.
-bool qualifies(WinogradConvOp conv, const KernelIndex &index,
-               int64_t minSpatial, const RocMlirChannelsLastOptions &options) {
-  if (!options.winogradStore || conv->getNumResults() != 1 ||
-      conv.getOutputNhwc() || !conv.getBias() || conv.getResidual())
-    return false;
-  auto type = dyn_cast<RankedTensorType>(conv->getResult(0).getType());
-  if (!type || type.getRank() != 4 || !type.hasStaticShape() ||
-      !WinogradConvOp::isResidualClass(true, type.getDimSize(2),
-                                       type.getDimSize(3), type.getDimSize(1)))
-    return false;
-  return isChannelsLastEdge(conv, conv->getOpResult(0), index, minSpatial,
-                            options);
-}
-
-// An edge's producer: a convolution kernel dispatch or a Winograd conv, and
-// the result it stores.
+// An edge's producer: a convolution kernel dispatch, a Winograd conv or a
+// carrier, and the result it stores.
 using Producer = std::pair<Operation *, unsigned>;
 
+// The tensors of main_graph to store channels-last, in block order: the
+// largest set of candidates (isProducer, isChannelsLastType, `allowed`) in
+// which every tensor is read only by inputs of convolution kernels and by
+// carriers whose result is in the set, and every carrier in the set reads a
+// tensor of the set. Found by removing tensors that break the rule until none
+// does.
 SmallVector<Producer>
 qualifyingResults(ModuleOp module, int64_t minSpatial,
-                  const RocMlirChannelsLastOptions &options) {
+                  const RocMlirChannelsLastOptions &options,
+                  llvm::function_ref<bool(Operation *, unsigned)> allowed) {
   SmallVector<Producer> chosen;
   if (minSpatial <= 0)
     return chosen;
@@ -230,21 +236,65 @@ qualifyingResults(ModuleOp module, int64_t minSpatial,
   if (!mainGraph || mainGraph.getBody().empty())
     return chosen;
   KernelIndex kernels(module);
-  for (Operation &op : mainGraph.getBody().front()) {
-    if (auto dispatch = dyn_cast<RocMlirOp>(op)) {
-      for (OpResult result : dispatch->getResults())
-        if (qualifies(dispatch, result, kernels, minSpatial, options))
-          chosen.push_back({&op, result.getResultNumber()});
-    } else if (auto conv = dyn_cast<WinogradConvOp>(op)) {
-      if (qualifies(conv, kernels, minSpatial, options))
-        chosen.push_back({&op, 0});
+  llvm::DenseSet<Value> set;
+  for (Operation &op : mainGraph.getBody().front())
+    for (OpResult result : op.getResults())
+      if (isChannelsLastType(result.getType(), minSpatial, options) &&
+          isProducer(&op, result.getResultNumber(), kernels, options) &&
+          (!allowed || allowed(&op, result.getResultNumber())))
+        set.insert(result);
+
+  auto holds = [&](OpResult result) {
+    Operation *producer = result.getOwner();
+    if (result.use_empty())
+      return false;
+    if (auto pad = dyn_cast<PadOp>(producer);
+        pad && !set.contains(pad.getData()))
+      return false;
+    for (OpOperand &use : result.getUses()) {
+      if (auto pad = dyn_cast<PadOp>(use.getOwner())) {
+        if (use.get() == pad.getData() &&
+            use.getOperandNumber() == 1 /*ctx, data*/ &&
+            set.contains(pad->getResult(0)))
+          continue;
+        return false;
+      }
+      auto reader = dyn_cast<RocMlirOp>(use.getOwner());
+      if (!reader || reader.getOperation() == producer ||
+          !isConvKernelOf(reader, kernels))
+        return false;
+      // Only an input; an outs operand would be written in place.
+      unsigned operand = use.getOperandNumber();
+      unsigned firstInput = reader.getInputs().getBeginOperandIndex();
+      if (operand < firstInput ||
+          operand >= firstInput + reader.getInputs().size())
+        return false;
+      func::FuncOp readerKernel = kernels.kernelOf(reader);
+      if (readerKernel.getArgumentTypes()[operand - firstInput] !=
+          result.getType())
+        return false;
     }
+    return true;
+  };
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (Operation &op : mainGraph.getBody().front())
+      for (OpResult result : op.getResults())
+        if (set.contains(result) && !holds(result)) {
+          set.erase(result);
+          changed = true;
+        }
   }
+  for (Operation &op : mainGraph.getBody().front())
+    for (OpResult result : op.getResults())
+      if (set.contains(result))
+        chosen.push_back({&op, result.getResultNumber()});
   return chosen;
 }
 
 // The name of an edge's producer: the kernel symbol of a dispatch, or
-// "hip.winograd_conv@<n>" for the n-th Winograd conv of main_graph.
+// "<op name>@<n>" for the n-th op of that name in main_graph (a Winograd
+// conv, a carrier).
 std::string producerName(Operation *producer) {
   if (auto dispatch = dyn_cast<RocMlirOp>(producer))
     return dispatch.getKernel().str();
@@ -252,9 +302,9 @@ std::string producerName(Operation *producer) {
   for (Operation &op : *producer->getBlock()) {
     if (&op == producer)
       break;
-    ordinal += isa<WinogradConvOp>(op) ? 1 : 0;
+    ordinal += op.getName() == producer->getName() ? 1 : 0;
   }
-  return "hip.winograd_conv@" + std::to_string(ordinal);
+  return (producer->getName().getStringRef() + "@" + Twine(ordinal)).str();
 }
 
 RocMlirChannelsLastEdge describe(Operation *producer, unsigned index) {
@@ -262,11 +312,38 @@ RocMlirChannelsLastEdge describe(Operation *producer, unsigned index) {
   edge.producer = producerName(producer);
   edge.result = index;
   for (Operation *user : producer->getResult(index).getUsers()) {
-    std::string reader = cast<RocMlirOp>(user).getKernel().str();
+    auto dispatch = dyn_cast<RocMlirOp>(user);
+    if (!dispatch)
+      continue; // a carrier: no kernel of its own, no problem key
+    std::string reader = dispatch.getKernel().str();
     if (!llvm::is_contained(edge.readers, reader))
       edge.readers.push_back(std::move(reader));
   }
   return edge;
+}
+
+// The pads of a carrier pad for its channels-last tensor: begin and end pads
+// of [N, C, H, W] reordered to [N, H, W, C]. One copy per original constant.
+ConstantOp permutedPads(ConstantOp pads,
+                        llvm::DenseMap<Operation *, ConstantOp> &copies) {
+  ConstantOp &copy = copies[pads.getOperation()];
+  if (copy)
+    return copy;
+  auto type = cast<RankedTensorType>(pads.getResult().getType());
+  FailureOr<DenseElementsAttr> data = readConstantData(pads, type);
+  if (failed(data))
+    return nullptr;
+  auto range = data->getValues<int64_t>();
+  SmallVector<int64_t, 8> values(range.begin(), range.end());
+  SmallVector<int64_t, 8> permutedValues;
+  for (int64_t half : {0, 4})
+    for (int64_t axis : kToNhwc)
+      permutedValues.push_back(values[half + axis]);
+  OpBuilder builder(pads);
+  copy = ConstantOp::create(
+      builder, pads.getLoc(), type,
+      DenseElementsAttr::get(type, ArrayRef<int64_t>(permutedValues)));
+  return copy;
 }
 
 // A reader argument the rewrite stored NHWC.
@@ -276,7 +353,8 @@ struct NhwcArgument {
 };
 
 void rewrite(Operation *producer, unsigned index,
-             SmallVectorImpl<NhwcArgument> &nhwcArguments) {
+             SmallVectorImpl<NhwcArgument> &nhwcArguments,
+             llvm::DenseMap<Operation *, ConstantOp> &padCopies) {
   OpResult result = producer->getResult(index);
   auto nchw = cast<RankedTensorType>(result.getType());
   RankedTensorType nhwc = permuted(nchw, kToNhwc);
@@ -288,6 +366,24 @@ void rewrite(Operation *producer, unsigned index,
     // The Winograd conv stores channels-last itself.
     conv.setOutputNhwcAttr(builder.getBoolAttr(true));
     conv.getOutputMutable().assign(init);
+  } else if (auto pad = dyn_cast<PadOp>(producer)) {
+    // A carrier pads the tensor in the order it is stored: only the pads
+    // move. Its input is a tensor of the set, retyped as that edge.
+    ConstantOp oldPads = carrierPads(pad);
+    ConstantOp pads = permutedPads(oldPads, padCopies);
+    assert(pads && "carrier pads were readable when the edge was chosen");
+    pad.getPadsMutable().assign(pads.getResult());
+    if (oldPads->use_empty()) {
+      padCopies.erase(oldPads.getOperation());
+      oldPads->erase();
+    }
+    if (auto lower = pad.getStaticLowerPads()) {
+      SmallVector<int64_t, 4> permutedLower;
+      for (int64_t axis : kToNhwc)
+        permutedLower.push_back((*lower)[axis]);
+      pad.setStaticLowerPadsAttr(builder.getDenseI64ArrayAttr(permutedLower));
+    }
+    pad.getOutputMutable().assign(init);
   } else {
     // Producer kernel: return the NHWC transpose, into a fresh NHWC
     // destination.
@@ -310,7 +406,9 @@ void rewrite(Operation *producer, unsigned index,
   // when C == H == W the NHWC type equals the NCHW one.
   llvm::SmallDenseSet<Value, 4> rewritten;
   for (OpOperand &use : llvm::make_early_inc_range(result.getUses())) {
-    auto reader = cast<RocMlirOp>(use.getOwner());
+    auto reader = dyn_cast<RocMlirOp>(use.getOwner());
+    if (!reader)
+      continue; // a carrier reads the tensor as it is stored
     unsigned arg =
         use.getOperandNumber() - reader.getInputs().getBeginOperandIndex();
     func::FuncOp readerKernel = getKernel(reader);
@@ -408,6 +506,7 @@ public:
     options.accelTypes.assign(accelTypes.begin(), accelTypes.end());
     options.vectorBytes = vectorBytes;
     options.winogradStore = winogradStore;
+    options.padCarrier = padCarrier;
     applyRocMlirChannelsLast(
         getOperation(), minSpatial,
         [](const RocMlirChannelsLastEdge &) { return true; }, options);
@@ -420,8 +519,9 @@ SmallVector<RocMlirChannelsLastEdge>
 findRocMlirChannelsLastEdges(ModuleOp module, int64_t minSpatial,
                              const RocMlirChannelsLastOptions &options) {
   SmallVector<RocMlirChannelsLastEdge> edges;
-  for (auto [dispatch, index] : qualifyingResults(module, minSpatial, options))
-    edges.push_back(describe(dispatch, index));
+  for (auto [producer, index] :
+       qualifyingResults(module, minSpatial, options, nullptr))
+    edges.push_back(describe(producer, index));
   return edges;
 }
 
@@ -429,14 +529,18 @@ SmallVector<std::string> applyRocMlirChannelsLast(
     ModuleOp module, int64_t minSpatial,
     llvm::function_ref<bool(const RocMlirChannelsLastEdge &)> keep,
     const RocMlirChannelsLastOptions &options) {
-  // Every edge is decided before any is rewritten, as the pass does.
-  SmallVector<Producer> chosen;
-  for (auto [producer, index] : qualifyingResults(module, minSpatial, options))
-    if (keep(describe(producer, index)))
-      chosen.push_back({producer, index});
+  // Every edge is decided before any is rewritten. An edge that is not kept
+  // takes the carriers that read it, and what they feed, with it: the kept
+  // set is closed again under the rule.
+  auto allowed = [&](Operation *producer, unsigned index) {
+    return keep(describe(producer, index));
+  };
+  SmallVector<Producer> chosen =
+      qualifyingResults(module, minSpatial, options, allowed);
   SmallVector<NhwcArgument> nhwcArguments;
+  llvm::DenseMap<Operation *, ConstantOp> padCopies;
   for (auto [producer, index] : chosen)
-    rewrite(producer, index, nhwcArguments);
+    rewrite(producer, index, nhwcArguments, padCopies);
 
   SmallVector<std::string> kyxcKernels;
   if (!options.kyxcFilters)
