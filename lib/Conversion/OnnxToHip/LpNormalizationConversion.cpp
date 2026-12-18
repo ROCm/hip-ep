@@ -37,9 +37,9 @@
 // check at the bottom of the pass.
 //
 // The broadcasting Div with a smaller-rank rhs is intentionally LEFT to
-// `BroadcastDivToMulReciprocal` (also in the pre-lowering loop) which
-// rewrites it into Mul(x, Reciprocal(norm)) — `hip.div`'s flat
-// element-wise kernel does not broadcast.
+// `BroadcastDivToMulReciprocal` (also in the pre-lowering loop), which
+// rewrites it into Mul(x, Reciprocal(norm)) for f32/bf16. f16 keeps the
+// broadcasting `hip.div`, which has no overflowing reciprocal intermediate.
 //
 // Spec note: ONNX 22's text says "When the Lp norm is zero ... the output
 // is defined to be zero to avoid division by zero." The accompanying
@@ -272,9 +272,9 @@ struct LpNormalizationDecompose : public mlir::RewritePattern {
 
     // Step 5: %result = Div(%x, %norm).  `norm` has shape `[..., 1, ...]`
     // (the reduce axis is 1, all others match `x`), so this Div broadcasts
-    // along the reduce axis. `BroadcastDivToMulReciprocal` (also in the
-    // pre-lowering loop) will rewrite this into Mul(x, Reciprocal(norm))
-    // before HIP lowering — `hip.div` itself is non-broadcasting.
+    // along the reduce axis. For f32/bf16, `BroadcastDivToMulReciprocal`
+    // (also in the pre-lowering loop) rewrites this into
+    // Mul(x, Reciprocal(norm)); f16 stays a broadcasting `hip.div`.
     mlir::OperationState divState(loc, "onnx.Div");
     divState.addOperands({x, norm});
     divState.addTypes(outputType);

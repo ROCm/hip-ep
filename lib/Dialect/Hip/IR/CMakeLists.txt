@@ -4,6 +4,7 @@
 ##
 
 add_library(HipDialectIR STATIC
+  AttentionDesc.cpp
   HipAddCanonicalize.cpp
   HipCastCanonicalize.cpp
   HipCausalConvCanonicalize.cpp

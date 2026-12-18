@@ -150,10 +150,47 @@ struct ForwardSameTypeCast : public OpRewritePattern<CastOp> {
   }
 };
 
+// GatedDeltaNet widens both gates to f32 on load. Bypass exact tensor
+// casts on these two edges only. Canonicalization DCE keeps any cast still
+// needed by another user, including when the gates share a producer.
+struct FoldGatedDeltaNetGateCasts : OpRewritePattern<GatedDeltaNetOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(GatedDeltaNetOp op,
+                                PatternRewriter &rewriter) const override {
+    auto source = [&](Value gate) -> Value {
+      auto castOp = gate.getDefiningOp<CastOp>();
+      if (!castOp || castOp.getCtx() != op.getCtx())
+        return {};
+      auto in = dyn_cast<RankedTensorType>(castOp.getInput().getType());
+      auto out = dyn_cast<RankedTensorType>(gate.getType());
+      if (!in || !out || !in.getElementType().isF16() ||
+          !out.getElementType().isF32() || in.getShape() != out.getShape())
+        return {};
+      return castOp.getInput();
+    };
+
+    Value decay = source(op.getDecay());
+    Value beta = source(op.getBeta());
+    if (!decay || !beta)
+      return failure();
+    rewriter.modifyOpInPlace(op, [&] {
+      op.getDecayMutable().set(decay);
+      op.getBetaMutable().set(beta);
+    });
+    return success();
+  }
+};
+
 } // namespace
 
 void CastOp::getCanonicalizationPatterns(RewritePatternSet &patterns,
                                          MLIRContext *context) {
   patterns.add<FoldCastRoundTripThroughElementMoves, ForwardSameTypeCast>(
       context);
+}
+
+void GatedDeltaNetOp::getCanonicalizationPatterns(RewritePatternSet &patterns,
+                                                  MLIRContext *context) {
+  patterns.add<FoldGatedDeltaNetGateCasts>(context);
 }

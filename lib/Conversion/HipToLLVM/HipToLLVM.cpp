@@ -238,6 +238,7 @@ populateLoweringPatterns(LLVMTypeConverter &typeConverter,
   populateConvTransposeLoweringPatterns(typeConverter, patterns);
   populateMatmulLoweringPatterns(typeConverter, patterns);
   populateRocMlirLoweringPatterns(typeConverter, patterns);
+  populateWinogradConvLoweringPatterns(typeConverter, patterns);
   populateElementwiseLoweringPatterns(typeConverter, patterns);
   populatePowerLoweringPatterns(typeConverter, patterns);
   populateActivationLoweringPatterns(typeConverter, patterns);
@@ -260,6 +261,7 @@ populateLoweringPatterns(LLVMTypeConverter &typeConverter,
   populateCopyOpsLoweringPatterns(typeConverter, patterns);
   populateRopeLoweringPatterns(typeConverter, patterns);
   populateGqaLoweringPatterns(typeConverter, patterns, hostScalars);
+  populateMlaAttentionLoweringPatterns(typeConverter, patterns);
   populateGqaCachedLoweringPatterns(typeConverter, patterns);
   populateMultiHeadAttentionLoweringPatterns(typeConverter, patterns);
   populatePagedAttentionLoweringPatterns(typeConverter, patterns);
@@ -277,6 +279,8 @@ populateLoweringPatterns(LLVMTypeConverter &typeConverter,
 #endif
   populateDynamicSparseAttentionLoweringPatterns(typeConverter, patterns);
   populateSparseAttentionIndexerLoweringPatterns(typeConverter, patterns);
+  populatePackedSparseAttentionIndexerLoweringPatterns(typeConverter, patterns);
+  populateSparsePagedAttentionLoweringPatterns(typeConverter, patterns);
   populateGraphLoweringPatterns(typeConverter, patterns);
   populateLoopLoweringPatterns(typeConverter, patterns);
   populateScanLoweringPatterns(typeConverter, patterns);
@@ -284,6 +288,7 @@ populateLoweringPatterns(LLVMTypeConverter &typeConverter,
   populateCausalConvWithStateLoweringPatterns(typeConverter, patterns);
   populateNGramHashMappingLoweringPatterns(typeConverter, patterns);
   populateWhereLoweringPatterns(typeConverter, patterns);
+  populateBitwiseLoweringPatterns(typeConverter, patterns);
   populateEqualLoweringPatterns(typeConverter, patterns);
   populateOrLoweringPatterns(typeConverter, patterns);
   populateAndLoweringPatterns(typeConverter, patterns);
@@ -374,7 +379,12 @@ void ConvertHipToLLVMPass::runOnOperation() {
   DenseSet<Dialect *> seenDialects;
   SmallVector<Operation *> mappedInputOps;
   SmallVector<Value> scratches;
+  bool badWinogradInput = false;
   module.walk([&](Operation *op) {
+    // Checked on the unconverted IR: the pattern cannot see the producer of
+    // its input once that has been lowered.
+    if (auto conv = dyn_cast<WinogradConvOp>(op))
+      badWinogradInput |= failed(verifyWinogradConvInputGuard(conv));
     Dialect *dialect = op->getDialect();
     if (seenDialects.insert(dialect).second)
       populateDialectLowerings(dialect, typeConverter, alternatives, target);
@@ -384,6 +394,8 @@ void ConvertHipToLLVMPass::runOnOperation() {
       if (access.supportsHostMappedInputs())
         mappedInputOps.push_back(op);
   });
+  if (badWinogradInput)
+    return signalPassFailure();
 
   RuntimeAccessOverrides overrides(alternatives);
   llvm::erase_if(mappedInputOps, [&](Operation *op) {
