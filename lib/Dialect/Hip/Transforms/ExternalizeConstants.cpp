@@ -36,10 +36,12 @@
 
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/EquivalenceClasses.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/TypeSwitch.h"
+#include "llvm/Support/Debug.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/MathExtras.h"
@@ -293,8 +295,9 @@ class ConstantExternalizer {
 public:
   ConstantExternalizer(ModuleOp module, morphizen::FileSystem &fs,
                        int64_t minElements, bool skipData,
-                       bool allowMemorySources)
+                       bool qmoeExpertOffload, bool allowMemorySources)
       : module(module), fs(fs), minElements(minElements), skipData(skipData),
+        qmoeExpertOffload(qmoeExpertOffload),
         allowMemorySources(allowMemorySources),
         binFileName(moduleBaseName(module) + ".constants.bin") {}
 
@@ -309,6 +312,7 @@ public:
         collectOrderedCarriers(module);
     if (failed(constants))
       return failure();
+    collectOffloadedQMoEExperts();
 
     llvm::StringSet<> plannedSymbols;
     int64_t currentOffset = 0;
@@ -375,7 +379,8 @@ private:
       return failure();
     }
 
-    plan.diskResident = isDiskResidentGatherTable(plan);
+    plan.diskResident = isDiskResidentGatherTable(plan) ||
+                        offloadedQMoEExperts.contains(op.getOperation());
     if (plan.externalize &&
         failed(assignExternalStorage(plan, currentOffset, plannedSymbols)))
       return failure();
@@ -423,6 +428,76 @@ private:
     }
     return plan.numElements * elementsPerStored >=
            kMinDiskResidentGatherElements;
+  }
+
+  // A QMoE offloads all of its expert operands or none of them. QMoEs that
+  // share an expert carrier offload together or not at all, and the offloaded
+  // QMoEs share one expert layout because the runtime serves them from one
+  // slot cache.
+  void collectOffloadedQMoEExperts() {
+    if (!skipData || !qmoeExpertOffload || minElements <= 0) {
+      return;
+    }
+    SmallVector<hip::QMoEOp> qmoes;
+    llvm::EquivalenceClasses<Operation *> groups;
+    llvm::DenseSet<Operation *> rejected;
+    module.walk([&](hip::QMoEOp qmoe) {
+      Operation *op = qmoe.getOperation();
+      qmoes.push_back(qmoe);
+      groups.insert(op);
+      if (qmoe.getFc1ZeroPoints() || qmoe.getFc2ZeroPoints()) {
+        rejected.insert(op);
+      }
+      for (OpOperand &operand : qmoe->getOpOperands()) {
+        if (!qmoe.isExpertOperand(operand)) {
+          continue;
+        }
+        auto carrier = operand.get().getDefiningOp<hip::ConstantOp>();
+        if (!carrier || carrier.getSourceKind() != SourceKind::File) {
+          rejected.insert(op);
+          continue;
+        }
+        for (OpOperand &use : carrier.getResult().getUses()) {
+          auto user = dyn_cast<hip::QMoEOp>(use.getOwner());
+          if (!user || !user.isExpertOperand(use)) {
+            rejected.insert(op);
+          } else {
+            groups.unionSets(op, user.getOperation());
+          }
+        }
+      }
+    });
+
+    llvm::DenseSet<Operation *> rejectedGroups;
+    for (Operation *op : rejected) {
+      rejectedGroups.insert(groups.getLeaderValue(op));
+    }
+    SmallVector<Type, 6> layout;
+    SmallVector<Operation *> carriers;
+    bool uniform = true;
+    for (hip::QMoEOp qmoe : qmoes) {
+      if (rejectedGroups.contains(groups.getLeaderValue(qmoe.getOperation()))) {
+        continue;
+      }
+      SmallVector<Type, 6> types;
+      for (OpOperand &operand : qmoe->getOpOperands()) {
+        if (qmoe.isExpertOperand(operand)) {
+          types.push_back(operand.get().getType());
+          carriers.push_back(operand.get().getDefiningOp());
+        }
+      }
+      if (layout.empty()) {
+        layout = types;
+      } else if (layout != types) {
+        uniform = false;
+      }
+    }
+    if (uniform) {
+      offloadedQMoEExperts.insert(carriers.begin(), carriers.end());
+    } else {
+      LLVM_DEBUG(llvm::dbgs() << "hip.qmoe expert layouts differ; expert "
+                                 "offload disabled for every hip.qmoe\n");
+    }
   }
 
   LogicalResult planInlineSource(ConstantPlan &plan) {
@@ -809,6 +884,7 @@ private:
   morphizen::FileSystem &fs;
   int64_t minElements;
   bool skipData;
+  bool qmoeExpertOffload;
   bool allowMemorySources;
   std::string binFileName;
   size_t externalizedCount = 0;
@@ -816,6 +892,7 @@ private:
   int64_t partialBlobSize = 0;
   std::vector<ConstantPlan> plans;
   std::optional<SymbolTable> symbolTable;
+  llvm::DenseSet<Operation *> offloadedQMoEExperts;
 };
 
 struct ExternalizeConstantsPass
@@ -823,9 +900,10 @@ struct ExternalizeConstantsPass
   using ExternalizeConstantsPassBase::ExternalizeConstantsPassBase;
 
   ExternalizeConstantsPass(morphizen::FileSystem *fs, int64_t minElements,
-                           bool skipConstantData)
+                           bool skipConstantData, bool qmoeExpertOffload)
       : fileSystem(fs), fsMinElements(minElements),
-        fsSkipConstantData(skipConstantData) {}
+        fsSkipConstantData(skipConstantData),
+        fsQMoEExpertOffload(qmoeExpertOffload) {}
 
   void runOnOperation() override {
     ModuleOp module = getOperation();
@@ -836,6 +914,8 @@ struct ExternalizeConstantsPass
         fileSystem ? fsMinElements : externalizeMinNumElements.getValue();
     bool skipData =
         fileSystem ? fsSkipConstantData : skipConstantData.getValue();
+    bool expertOffload =
+        fileSystem ? fsQMoEExpertOffload : qmoeExpertOffload.getValue();
     if (!fs) {
       StringRef outputDir = externalizeOutputDir.getValue();
       fallback = std::make_unique<DiskFileSystem>(
@@ -844,7 +924,7 @@ struct ExternalizeConstantsPass
     }
 
     ConstantExternalizer externalizer(module, *fs, minElements, skipData,
-                                      allowMemorySources);
+                                      expertOffload, allowMemorySources);
     if (failed(externalizer.buildPlan()) ||
         failed(externalizer.writeArtifacts())) {
       signalPassFailure();
@@ -856,15 +936,17 @@ struct ExternalizeConstantsPass
   morphizen::FileSystem *fileSystem = nullptr;
   int64_t fsMinElements = 0;
   bool fsSkipConstantData = false;
+  bool fsQMoEExpertOffload = true;
 };
 
 } // namespace
 
 std::unique_ptr<mlir::Pass>
 createExternalizeConstantsPass(morphizen::FileSystem *fs,
-                               int64_t minNumElements, bool skipConstantData) {
-  return std::make_unique<ExternalizeConstantsPass>(fs, minNumElements,
-                                                    skipConstantData);
+                               int64_t minNumElements, bool skipConstantData,
+                               bool qmoeExpertOffload) {
+  return std::make_unique<ExternalizeConstantsPass>(
+      fs, minNumElements, skipConstantData, qmoeExpertOffload);
 }
 
 } // namespace hip

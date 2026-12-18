@@ -13,11 +13,15 @@ namespace {
 static mlir::Value getTopKAxisExtent(mlir::PatternRewriter &rewriter,
                                      mlir::Location loc, mlir::Value ctx,
                                      mlir::Value k, int64_t axis,
-                                     mlir::RankedTensorType resultType) {
+                                     mlir::RankedTensorType resultType,
+                                     mlir::IntegerAttr constK) {
   if (!resultType.isDynamicDim(axis)) {
     return mlir::arith::ConstantIndexOp::create(rewriter, loc,
                                                 resultType.getDimSize(axis));
   }
+  // A constant K is the extent; reading it back would synchronize the stream.
+  if (constK)
+    return mlir::arith::ConstantIndexOp::create(rewriter, loc, constK.getInt());
 
   auto kType = mlir::cast<mlir::RankedTensorType>(k.getType());
   if (kType.getRank() == 0) {
@@ -41,18 +45,49 @@ static mlir::Value getTopKAxisExtent(mlir::PatternRewriter &rewriter,
   return mlir::Value{};
 }
 
+/// K as a compile-time attribute for hip.top_k, or null when it is not known.
+///
+/// The runtime otherwise reads the K tensor back from the device, which
+/// synchronizes the stream on every call. K is known when it is a constant
+/// scalar or 1-element integer tensor that is not negative. A constant that
+/// disagrees with a static result extent is left to the runtime, which reads
+/// whatever the K tensor holds.
+static mlir::IntegerAttr
+getConstantTopKAttr(mlir::Builder &builder, mlir::Value k, int64_t axis,
+                    mlir::RankedTensorType resultType) {
+  auto kType = mlir::dyn_cast<mlir::RankedTensorType>(k.getType());
+  if (!kType || !kType.getElementType().isInteger())
+    return nullptr;
+  // `lowerOnnxConstants` has normally turned an `onnx.Constant` into a
+  // `hip.constant` carrier by now; a file-backed carrier has no inline value.
+  mlir::DenseElementsAttr dense = getConstantDense(k);
+  if (!dense)
+    if (auto carrier = k.getDefiningOp<mlir::hip::ConstantOp>())
+      dense = mlir::dyn_cast_or_null<mlir::DenseElementsAttr>(
+          carrier.getValueAttr());
+  if (!dense || dense.getNumElements() != 1)
+    return nullptr;
+  int64_t value = (*dense.getValues<llvm::APInt>().begin()).getSExtValue();
+  if (value < 0)
+    return nullptr;
+  if (!resultType.isDynamicDim(axis) && resultType.getDimSize(axis) != value)
+    return nullptr;
+  return builder.getI64IntegerAttr(value);
+}
+
 static mlir::Value createTopKEmpty(mlir::PatternRewriter &rewriter,
                                    mlir::Location loc,
                                    mlir::RankedTensorType resultType,
                                    mlir::Value source, mlir::Value ctx,
-                                   mlir::Value k, int64_t axis) {
+                                   mlir::Value k, int64_t axis,
+                                   mlir::IntegerAttr constK) {
   llvm::SmallVector<mlir::Value> dynSizes;
   for (int64_t i : llvm::seq<int64_t>(0, resultType.getRank())) {
     if (!resultType.isDynamicDim(i))
       continue;
     if (i == axis) {
       mlir::Value axisExtent =
-          getTopKAxisExtent(rewriter, loc, ctx, k, axis, resultType);
+          getTopKAxisExtent(rewriter, loc, ctx, k, axis, resultType, constK);
       if (!axisExtent)
         return mlir::Value{};
       dynSizes.push_back(axisExtent);
@@ -142,13 +177,15 @@ TopKToHip::matchAndRewrite(mlir::Operation *op,
     return rewriter.notifyMatchFailure(op,
                                        "TopK results must be ranked tensors");
 
+  mlir::IntegerAttr constK = getConstantTopKAttr(rewriter, k, axis, valuesType);
+
   mlir::Value valuesInit =
-      createTopKEmpty(rewriter, loc, valuesType, x, context, k, axis);
+      createTopKEmpty(rewriter, loc, valuesType, x, context, k, axis, constK);
   if (!valuesInit)
     return rewriter.notifyMatchFailure(op, "failed to build values init");
 
   mlir::Value indicesInit =
-      createTopKEmpty(rewriter, loc, indicesType, x, context, k, axis);
+      createTopKEmpty(rewriter, loc, indicesType, x, context, k, axis, constK);
   if (!indicesInit)
     return rewriter.notifyMatchFailure(op, "failed to build indices init");
 
@@ -157,7 +194,7 @@ TopKToHip::matchAndRewrite(mlir::Operation *op,
   auto hipOp = mlir::hip::TopKOp::create(
       rewriter, loc, mlir::TypeRange{valuesType, indicesType}, context, x, k,
       valuesInit, indicesInit, rewriter.getI64IntegerAttr(axis),
-      rewriter.getBoolAttr(largest), rewriter.getBoolAttr(sorted));
+      rewriter.getBoolAttr(largest), rewriter.getBoolAttr(sorted), constK);
 
   rewriter.replaceOp(op, hipOp->getResults());
   return mlir::success();
