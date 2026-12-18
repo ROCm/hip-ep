@@ -7,6 +7,7 @@
 //-*-===//
 
 #include "GgmlToHipUtils.h"
+#include "hip/ggml_q40_runtime_abi.h"
 #include "mlir/IR/Dominance.h"
 #include "llvm/Support/MathExtras.h"
 
@@ -349,6 +350,8 @@ struct ReadSharedQuantizedRows final : OpRewritePattern<KQuantMatmulOp> {
 
   LogicalResult matchAndRewrite(KQuantMatmulOp matmul,
                                 PatternRewriter &rewriter) const override {
+    if (matmul->hasAttr(HIP_GGML_Q40_MATMUL_NBITS_ATTR))
+      return failure();
     // hip_kquant_matmul's Q5_K product reads the activation's sums as a
     // prepared Q8_1 activation of one row does not hold them.
     if (matmul.getResultTensors().size() != 1 || matmul.getFormat() == "q5_k")

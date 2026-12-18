@@ -221,8 +221,8 @@ bool supports(const hipep_backend_split_desc &desc, bool wave64) {
         kernel.ne[2] != input.ne[2] || input.ne[0] < kernel.ne[0] ||
         input.ne[1] < kernel.ne[1] ||
         !mulPositive(kernel.ne[0], kernel.ne[1], window) ||
-        !mulPositive(window, kernel.ne[2], window) ||
-        node.ne[0] != window || node.ne[1] != input.ne[0] / kernel.ne[0] ||
+        !mulPositive(window, kernel.ne[2], window) || node.ne[0] != window ||
+        node.ne[1] != input.ne[0] / kernel.ne[0] ||
         node.ne[2] != input.ne[1] / kernel.ne[1] || node.ne[3] != input.ne[3])
       return false;
   }

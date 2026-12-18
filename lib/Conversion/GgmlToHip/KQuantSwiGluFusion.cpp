@@ -10,6 +10,7 @@
 // projection of each range's rows, which those fusions then see.
 
 #include "GgmlToHipUtils.h"
+#include "hip/ggml_q40_runtime_abi.h"
 #include "mlir/Dialect/Utils/ReshapeOpsUtils.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "llvm/ADT/Sequence.h"
@@ -141,6 +142,8 @@ struct PrepareSlicedKQuantProjection final : OpRewritePattern<KQuantMatmulOp> {
 
   LogicalResult matchAndRewrite(KQuantMatmulOp matmul,
                                 PatternRewriter &rewriter) const override {
+    if (matmul->hasAttr(HIP_GGML_Q40_MATMUL_NBITS_ATTR))
+      return failure();
     if (matmul.getResultTensors().size() != 1)
       return rewriter.notifyMatchFailure(matmul, "requires one result");
     Value result = matmul.getResultTensors().front();

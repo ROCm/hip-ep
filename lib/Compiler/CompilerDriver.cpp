@@ -423,6 +423,7 @@ bool CompilerDriver::compileImpl(mlir::ModuleOp module,
         "test_hip_from_dll",
         hipdnn::abi::kRuntimeBeginCompute,
         hipdnn::abi::kSetOutputAllocator,
+        hipdnn::abi::kSetGgmlQ40Runner,
         hipdnn::abi::kRuntimeFlushOpProfile,
         "hipdnn_ep_runtime_add_cpu_profile"};
     std::vector<std::string> libraries;

@@ -3380,6 +3380,110 @@ HIP_KERNEL_API void hip_matmul_nbits_dequant_b_fp16(
     const void* zeros_fp16, void* B_fp16_out, int N, int K, int group_size);
 
 /* -------------------------------------------------------------------------
+ * MatMulNBits weight preparation from foreign block-quantized formats.
+ *
+ * Rewrites a weight stored in another library's block-quantized format into
+ * the B / scales (/ zero_points) operands of hip_matmul_nbits, exactly and in
+ * one pass, without a floating-point or requantized intermediate. Preparation
+ * is separate from the matmul so a caller can prepare a constant weight once
+ * and reuse the result for every later call.
+ *
+ * Source (every format): N output-channel rows, each row the K weights along
+ * the reduction axis stored as consecutive source blocks; rows are dense, so
+ * row n starts at n * (K / elements-per-block) * bytes-per-block. The source
+ * is read only.
+ *
+ * Formats (hip_matmul_nbits_src_format_t):
+ *   HIP_MATMUL_NBITS_SRC_GGML_Q4_0
+ *     GGML Q4_0: 32 weights per 18-byte block {uint16 d (raw FP16); uint8
+ *     qs[16]}; the low nibble of qs[j] is local weight j, the high nibble is
+ *     local weight j + 16, and w = d * (q - 8). K must be a multiple of 32.
+ *     Result: bits = 4, block_size = 32, no zero_points (default 8):
+ *       B      [N, K/32, 16] uint8, the low nibble of byte i is local weight
+ *              2i, the high nibble local weight 2i+1 (the hip_matmul_nbits
+ *              bits=4 layout);
+ *       scales [N, K/32] FP16, the raw bits of each block's d, unchanged
+ *              (zero, negative, subnormal and non-finite values included).
+ *     hip_matmul_nbits on the result computes with exactly the weights the
+ *     source defines; its FP32 entry narrows A and Y through FP16 as for any
+ *     other MatMulNBits weight.
+ *
+ * Other values, including the K-quants, are rejected with
+ * HIP_MATMUL_NBITS_PREPACK_UNSUPPORTED. A K-quant's hierarchical scales (and
+ * minimums) map onto MatMulNBits scales and zero points exactly only under
+ * value-dependent conditions -- for example, each effective sub-block scale
+ * must be exact in FP16 and any minimum an in-range integer multiple of it --
+ * not unconditionally, so they are not offered here and keep their native
+ * kquant path.
+ * A new format adds an enumerator, its geometry in
+ * hip_matmul_nbits_prepack_query and its kernel; the entry points and the
+ * layout record stay as they are.
+ *
+ * hip_matmul_nbits_prepack_query (host only, no HIP call) validates the format
+ * and shape and fills *layout with the hip_matmul_nbits parameters and the
+ * exact byte count of each buffer. N == 0 or K == 0 is a valid empty shape
+ * whose byte counts are all 0. On failure *layout is left unchanged.
+ *
+ * hip_matmul_nbits_prepack enqueues the conversion on `stream` (NULL is the
+ * default stream) and returns without synchronizing; the outputs are valid
+ * once the stream reaches that point. It allocates nothing. The *_bytes
+ * arguments are the caller's buffer capacities, which must be at least the
+ * query's counts; only those counts are read or written. Requirements:
+ *   - src, B and scales non-NULL (unless the shape is empty, when nothing is
+ *     launched and the pointers are not inspected);
+ *   - src and scales 2-byte aligned, B 4-byte aligned (device allocations,
+ *     which hip_matmul_nbits expects anyway, satisfy all of these);
+ *   - zero_points NULL and zero_points_bytes 0 when layout.zp_elem_size is 0;
+ *   - the source range and every output range mutually disjoint;
+ *   - the kernel's grid fits HIP's limit (well beyond any real weight).
+ * The checks are host side; nothing is launched when one fails.
+ *
+ * Returns a hip_matmul_nbits_prepack_status_t; HIP_ERROR means the launch was
+ * rejected (hipGetLastError), not that the conversion ran and failed.
+ * ------------------------------------------------------------------------- */
+// Linked privately by the optional adapter, outside the base kernel library.
+#ifndef HIP_MATMUL_NBITS_PREPACK_API
+#define HIP_MATMUL_NBITS_PREPACK_API
+#endif
+
+typedef enum hip_matmul_nbits_src_format_t {
+    HIP_MATMUL_NBITS_SRC_GGML_Q4_0 = 1,
+} hip_matmul_nbits_src_format_t;
+
+typedef enum hip_matmul_nbits_prepack_status_t {
+    HIP_MATMUL_NBITS_PREPACK_SUCCESS = 0,
+    HIP_MATMUL_NBITS_PREPACK_INVALID_ARGUMENT = -1,
+    HIP_MATMUL_NBITS_PREPACK_UNSUPPORTED = -2,
+    HIP_MATMUL_NBITS_PREPACK_BUFFER_TOO_SMALL = -3,
+    HIP_MATMUL_NBITS_PREPACK_HIP_ERROR = -4,
+} hip_matmul_nbits_prepack_status_t;
+
+/* The hip_matmul_nbits arguments the prepared weight takes and the byte count
+ * of every buffer. zp_elem_size is hip_matmul_nbits' argument: 0 means the
+ * format has no zero points (pass zero_points = NULL, default zero point),
+ * otherwise zero_points_bytes is the size of that operand. */
+typedef struct hip_matmul_nbits_prepack_layout_t {
+    int64_t bits;
+    int64_t block_size;
+    int64_t zp_elem_size;
+    size_t src_bytes;
+    size_t b_bytes;
+    size_t scales_bytes;
+    size_t zero_points_bytes;
+} hip_matmul_nbits_prepack_layout_t;
+
+HIP_MATMUL_NBITS_PREPACK_API int hip_matmul_nbits_prepack_query(
+    int format, int64_t N, int64_t K,
+    hip_matmul_nbits_prepack_layout_t* layout);
+
+HIP_MATMUL_NBITS_PREPACK_API int hip_matmul_nbits_prepack(
+    void* stream, int format, int64_t N, int64_t K,
+    const void* src, size_t src_bytes,
+    void* B, size_t b_bytes,
+    void* scales, size_t scales_bytes,
+    void* zero_points, size_t zero_points_bytes);
+
+/* -------------------------------------------------------------------------
  * int4 row-stride padding and stride-aware WMMA dispatch.
  *
  * hip_matmul_nbits_u4_padrow_bytes: allocation size for the padded weight

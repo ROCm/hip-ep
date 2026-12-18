@@ -123,6 +123,8 @@ set(_kernel_sources
     hip/concat_kernel.hip
     hip/tensor_scatter_kernel.hip
     hip/kv_seqlen_kernel.hip
+    # The common RuntimeState bitcode references this with GGML disabled too.
+    hip/prefetch/prefetch_kernel.hip
 )
 # The kernels of llama.cpp's ggml path, built with it (HIPDNN_EP_BUILD_GGML).
 set(_ggml_kernel_sources
@@ -136,7 +138,6 @@ set(_ggml_kernel_sources
     hip/kquant/kquant_mmq_plan.hip
     hip/kquant/kquant_mmq_small_block.hip
     hip/ssm_conv/ssm_conv_ggml_kernel.hip
-    hip/prefetch/prefetch_kernel.hip
     hip/row_program/row_program_kernel.hip
     hip/set_rows/set_rows_kernel.hip
     hip/ssm_scan/ssm_scan_kernel.hip
