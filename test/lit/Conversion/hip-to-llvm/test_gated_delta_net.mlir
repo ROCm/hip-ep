@@ -2,6 +2,8 @@
 // Licensed under the MIT License.
 
 // RUN: hip-mlir-opt --convert-hip-to-llvm %s | FileCheck %s
+// RUN: sed 's/11xi64/1xi64/g' %s | not hip-mlir-opt --convert-hip-to-llvm 2>&1 | FileCheck %s --check-prefix=INVALID
+// INVALID: requires metadata of type tensor<11xi64> or memref<11xi64>
 
 module {
   // CHECK-LABEL: llvm.func @gdn_capture_replay

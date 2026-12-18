@@ -36,6 +36,62 @@ _TENSOR_PROTO = {
 }
 
 
+@pytest.mark.parametrize("width", [128, 8193], ids=["row", "two_pass"])
+@pytest.mark.parametrize("with_residual", [False, True])
+def test_skip_rms_norm_bf16_residual_rounding(model_runner, tmp_path, width, with_residual):
+    import onnxruntime as ort
+    from ml_dtypes import bfloat16
+
+    dtype = TensorProto.BFLOAT16
+    shape = (2, width)
+    rng = np.random.default_rng(42)
+    inputs = {
+        name: rng.uniform(-2, 2, shape).astype(bfloat16)
+        for name in ("X", "skip")
+    }
+    scale = rng.uniform(0.5, 1.5, width).astype(bfloat16)
+    epsilon = 1e-5
+    names = ["Y", "residual"] if with_residual else ["Y"]
+    node = helper.make_node(
+        "SkipSimplifiedLayerNormalization", [*inputs, "scale"],
+        ["Y", "", "", "residual"] if with_residual else ["Y"],
+        domain="com.microsoft", epsilon=epsilon,
+    )
+    model = make_model_from_nodes(
+        [node], [helper.make_tensor_value_info(name, dtype, shape) for name in inputs],
+        [helper.make_tensor_value_info(name, dtype, shape) for name in names],
+        initializers=[numpy_helper.from_array(scale, "scale")],
+        extra_opsets=[helper.make_opsetid("com.microsoft", 1)],
+    )
+    model.ir_version = 9
+    path = tmp_path / "skip_rms_bf16.onnx"
+    path.write_bytes(model.SerializeToString())
+    session = model_runner.backend.create_session(str(path))
+    binding = session.io_binding()
+    for name, value in inputs.items():
+        binding.bind_ortvalue_input(name, ort.OrtValue.ortvalue_from_numpy_with_onnx_type(
+            value.view(np.uint16), dtype))
+    outputs = {name: np.zeros(shape, dtype=bfloat16) for name in names}
+    for name, value in outputs.items():
+        binding.bind_ortvalue_output(name, ort.OrtValue.ortvalue_from_numpy_with_onnx_type(
+            value.view(np.uint16), dtype))
+    session.run_with_iobinding(binding)
+
+    residual = inputs["X"].astype(np.float32) + inputs["skip"].astype(np.float32)
+    rounded = residual.astype(bfloat16)
+    inv_rms = 1 / np.sqrt(np.mean(residual * residual, axis=-1, keepdims=True) + epsilon)
+    gamma = scale.astype(np.float32)
+    expected = (residual * inv_rms * gamma).astype(bfloat16)
+    early_round = (rounded.astype(np.float32) * inv_rms * gamma).astype(bfloat16)
+    distinguishes = expected != early_round
+    assert distinguishes.sum() > width // 16
+    np.testing.assert_array_equal(outputs["Y"][distinguishes], expected[distinguishes])
+    np.testing.assert_allclose(outputs["Y"].astype(np.float32), expected.astype(np.float32),
+                               rtol=2**-7, atol=1e-7)
+    if with_residual:
+        np.testing.assert_array_equal(outputs["residual"], rounded)
+
+
 def _make_simplified_layer_norm_model(
     input_shape: list[int], dtype: np.dtype = np.float16
 ):

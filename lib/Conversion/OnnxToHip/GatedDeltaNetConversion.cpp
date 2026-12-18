@@ -237,28 +237,29 @@ GatedDeltaNetToHip::matchAndRewrite(mlir::Operation *op,
   }
 
   mlir::Location loc = op->getLoc();
-  mlir::Value outputInit = createEmptyTensor(rewriter, loc, outputType, qkv);
-  mlir::Value finalInit =
-      createEmptyTensor(rewriter, loc, finalType, initialState);
-
   if (capacity) {
     auto counts = getOptionalOperand(9);
     auto activity = getOptionalOperand(10);
     const auto keyHeads = qkWidth / (2 * headSizeQk);
     auto updates = dyn_cast<RankedTensorType>(op->getResult(2).getType());
+    if (!hasCuSeqlens || !elem.isF16() || headSizeQk != 128 ||
+        headSizeV != 128 || numHeadsV <= 0 || numHeadsV > 65535 ||
+        keyHeads <= 0 || keyHeads > numHeadsV ||
+        decayType.getElementType() != f32 || !counts || !activity ||
+        !matches(counts, rewriter.getI32Type(), {batch}) ||
+        !matches(activity, rewriter.getI32Type(), {1}) || !updates ||
+        !std::isfinite(scale) || scale < 0 ||
+        readInt("chunk_size", 64) != 64)
+      return op->emitError("unsupported packed gated-delta capture layout");
     const auto widthPerToken = numHeadsV + keyHeads * 128 + numHeadsV * 128;
     if (capacity > INT64_MAX / widthPerToken)
       return rewriter.notifyMatchFailure(op, "capture width overflows i64");
     const auto width = capacity * widthPerToken;
-    if (!hasCuSeqlens || !elem.isF16() || headSizeQk != 128 ||
-        headSizeV != 128 || numHeadsV <= 0 || numHeadsV > 65535 ||
-        decayType.getElementType() != f32 || !counts || !activity ||
-        !matches(counts, rewriter.getI32Type(), {batch}) ||
-        !matches(activity, rewriter.getI32Type(), {1}) || !updates ||
-        !matches(op->getResult(2), f32, {batch, width}) ||
-        updates.getDimSize(1) != width || !std::isfinite(scale) || scale < 0 ||
-        readInt("chunk_size", 64) != 64)
+    if (!matches(op->getResult(2), f32, {batch, width}) ||
+        updates.getDimSize(1) != width)
       return op->emitError("unsupported packed gated-delta capture layout");
+    auto outputInit = createEmptyTensor(rewriter, loc, outputType, qkv);
+    auto finalInit = createEmptyTensor(rewriter, loc, finalType, initialState);
     OperationState state(loc, "hip.varlen_gated_delta_net_updates");
     state.addOperands({*ctxOrFailure, qkv, cuSeqlens, decay, beta,
                        initialState, aLog, dtBias, counts, activity, outputInit,
@@ -274,6 +275,8 @@ GatedDeltaNetToHip::matchAndRewrite(mlir::Operation *op,
     return success();
   }
 
+  auto outputInit = createEmptyTensor(rewriter, loc, outputType, qkv);
+  auto finalInit = createEmptyTensor(rewriter, loc, finalType, initialState);
   auto state = mlir::OperationState(loc, "hip.gated_delta_net");
   state.addOperands({*ctxOrFailure, qkv, decay, beta});
   if (hasCuSeqlens) {

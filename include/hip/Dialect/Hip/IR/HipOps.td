@@ -6129,6 +6129,7 @@ def Hip_VarlenGatedDeltaNetUpdatesOp :
 def Hip_GatedDeltaNetStateReplayOp :
     Hip_DpsOp_AutoReify<"gated_delta_net_state_replay"> {
   let summary = "Replay a retained compact Qwen state-update prefix";
+  let hasVerifier = 1;
   let arguments = (ins
     Hip_ContextType:$ctx,
     Hip_TensorOrMemRef:$source_state,
