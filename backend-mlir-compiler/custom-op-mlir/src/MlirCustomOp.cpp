@@ -872,6 +872,7 @@ void MlirCustomOp::compute_with_output_allocator(
 
 void MlirCustomOp::Compute(const OrtApi *api, OrtKernelContext *context) const {
   MY_LOG(2) << "MlirCustomOp::Compute() called";
+  std::lock_guard<std::mutex> lock(compute_mutex_);
   customop::useSelectedHipDevice();
 
   // Tell the runtime that a new forward pass is starting so per-Compute()
