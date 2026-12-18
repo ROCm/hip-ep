@@ -136,17 +136,6 @@ class ScaledDotProductAttentionLowering
 
     Location loc = op.getLoc();
     Value context = *ctxOrFailure;
-    if (causal) {
-      SmallVector<bool> lowerTriangle;
-      for (int64_t row : llvm::seq<int64_t>(0, scoreShape[2]))
-        for (int64_t column : llvm::seq<int64_t>(0, scoreShape[3]))
-          lowerTriangle.push_back(column <= row);
-      mask =
-          hip::ConstantOp::create(
-              rewriter, loc, maskType,
-              DenseElementsAttr::get(maskType, ArrayRef<bool>(lowerTriangle)))
-              ->getResult(0);
-    }
     auto f32 = rewriter.getF32Type();
     auto i1 = rewriter.getI1Type();
     auto empty = [&](ArrayRef<int64_t> shape, Type type) -> Value {
@@ -184,6 +173,37 @@ class ScaledDotProductAttentionLowering
           ->getResult(0);
     };
 
+    // The causal mask is generated on the device from row and column indices
+    // rather than expanded into a host constant, whose size is quadratic in
+    // the sequence length. `mask` is true where the key is masked out.
+    bool maskTrueMasksOut = false;
+    if (causal) {
+      auto index = [&](int64_t count, bool column) -> Value {
+        auto indexType = RankedTensorType::get({}, rewriter.getI64Type());
+        auto constant = [&](int64_t data) -> Value {
+          return hip::ConstantOp::create(
+                     rewriter, loc, indexType,
+                     DenseElementsAttr::get(indexType,
+                                            rewriter.getI64IntegerAttr(data)))
+              ->getResult(0);
+        };
+        Value range = hip::RangeOp::create(
+                          rewriter, loc, context, constant(0), constant(count),
+                          constant(1), empty({count}, rewriter.getI64Type()))
+                          ->getResult(0);
+        SmallVector<int64_t> shape = column ? SmallVector<int64_t>{1, count}
+                                            : SmallVector<int64_t>{count, 1};
+        return tensor::ExpandShapeOp::create(
+            rewriter, loc, RankedTensorType::get(shape, rewriter.getI64Type()),
+            range, ArrayRef<ReassociationIndices>{{0, 1}});
+      };
+      Value rows = index(scoreShape[2], /*column=*/false);
+      Value columns = index(scoreShape[3], /*column=*/true);
+      mask = hip::LessOp::create(rewriter, loc, context, rows, columns,
+                                 empty(maskType.getShape(), i1))
+                 ->getResult(0);
+      maskTrueMasksOut = true;
+    }
     // Compute logits, softmax and the value product in FP32 for both input
     // types.
     // Separate statements fix the cast emission order.
@@ -206,9 +226,10 @@ class ScaledDotProductAttentionLowering
     Value negativeInfinity = scalar(-std::numeric_limits<float>::infinity());
     if (mask) {
       Value bias =
-          maskType.getElementType().isSignlessInteger(1)
-              ? select(mask, zero, negativeInfinity, maskType.getShape())
-              : asFloat(mask);
+          !maskType.getElementType().isSignlessInteger(1) ? asFloat(mask)
+          : maskTrueMasksOut
+              ? select(mask, negativeInfinity, zero, maskType.getShape())
+              : select(mask, zero, negativeInfinity, maskType.getShape());
       scores = hip::AddOp::create(rewriter, loc, context, scores, bias,
                                   empty(scoreShape, f32))
                    ->getResult(0);
