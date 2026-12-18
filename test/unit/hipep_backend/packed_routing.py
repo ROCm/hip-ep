@@ -6,11 +6,14 @@
 """Check which runtime wrapper the real split compiler calls for packed weights.
 
 hipep-backend-test --compile-packed-routing compiles one projection per GGML
-block encoding (M = 1 and 128) through the split capture and compiler. Every
-encoding the compiler lowers on this device must be admitted and call
-wrap_packed_matmul; Q4_K, Q5_K and Q6_K otherwise call the native
-wrap_kquant_matmul; nothing else is admitted. The check reads the call in the
-compiled graph, not a definition the runtime bitcode brings along.
+block encoding (M = 1 and 128) through the split capture and compiler, and
+prints the encodings the compiler lowers on this device ("lowered") and the
+formats the native kernels read ("native"). Every lowered encoding must be
+admitted and call wrap_packed_matmul and no native wrapper; every other native
+format must be admitted and call a native wrap_kquant_matmul* wrapper and not
+wrap_packed_matmul; nothing else is admitted. A format both read goes to the
+compiler backend first. The check reads the calls in the compiled graph, not
+a definition the runtime bitcode brings along.
 With --expect-backend=PROCESSORS (builds with a compiler backend that targets
 those processors), a run that lowers nothing is skipped (exit code 77) only
 when the current GPU is not one of them. The current GPU is read from the
@@ -26,7 +29,6 @@ import subprocess
 import sys
 import tempfile
 
-NATIVE = {"q4_K", "q5_K", "q6_K"}
 SKIP = 77
 KFD_NODES = Path("/sys/class/kfd/kfd/topology/nodes")
 
@@ -84,6 +86,10 @@ def main():
         lowered = {
             line.split()[1] for line in out.splitlines() if line.startswith("lowered ")
         }
+        native = {
+            line.split()[1] for line in out.splitlines() if line.startswith("native ")
+        }
+        assert native, "the driver lists no native format"
         processors = expected_processors()
         if not lowered and processors is not None:
             processor = current_processor()
@@ -94,7 +100,7 @@ def main():
             print(f"skipped: the compiler backend does not target {processor}")
             raise SystemExit(SKIP)
         compiled = {d.name for d in root.iterdir() if d.is_dir()}
-        assert compiled == lowered | NATIVE, (sorted(compiled), sorted(lowered))
+        assert compiled == lowered | native, (sorted(compiled), sorted(lowered))
         for encoding in sorted(compiled):
             for rows in ("1", "128"):
                 model = root / encoding / rows / "model.bc"
@@ -106,16 +112,13 @@ def main():
                 ).stdout
                 calls = set(re.findall(r"\bcall\s+[^\n@]*@(wrap_\w+)\(", ir))
                 packed = encoding in lowered
+                kquant = {c for c in calls if c.startswith("wrap_kquant_matmul")}
                 assert ("wrap_packed_matmul" in calls) == packed, (
                     encoding,
                     rows,
                     calls,
                 )
-                assert ("wrap_kquant_matmul" in calls) == (not packed), (
-                    encoding,
-                    rows,
-                    calls,
-                )
+                assert bool(kquant) == (not packed), (encoding, rows, calls)
                 print(encoding, rows, "packed" if packed else "native")
     print(f"packed routing: {len(lowered)} lowered encodings, ok")
 

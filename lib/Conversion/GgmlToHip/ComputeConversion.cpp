@@ -7,11 +7,13 @@
 
 #include "GgmlToHipUtils.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Dominance.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/MathExtras.h"
 
@@ -107,7 +109,8 @@ static hip::TopKOp createStaticTopK(OpBuilder &builder, Location loc,
   return hip::TopKOp::create(
       builder, loc, results, context, input, kTensor, valuesInit, indicesInit,
       builder.getI64IntegerAttr(axis), builder.getBoolAttr(largest),
-      builder.getBoolAttr(true));
+      builder.getBoolAttr(true),
+      k >= 0 ? builder.getI64IntegerAttr(k) : mlir::IntegerAttr());
 }
 
 struct SumRowsToHip final : OpRewritePattern<ggml::SumRowsOp> {
@@ -384,6 +387,75 @@ struct ArgsortToHip final : OpRewritePattern<ggml::ArgsortOp> {
 struct TopKToHip final : OpRewritePattern<ggml::TopKOp> {
   using OpRewritePattern::OpRewritePattern;
 
+  /// More than hip.top_k's one-pass selection from a row of more than 256 too
+  /// short for its two passes (a sparse attention's picks among its blocks):
+  /// each row sorted whole, which hip.top_k does on the device for such a
+  /// row, its first k kept.
+  static LogicalResult lowerBySort(ggml::TopKOp op, PatternRewriter &rewriter,
+                                   int64_t axis, int64_t k) {
+    FailureOr<Value> context = getHipContext(op, rewriter);
+    if (failed(context))
+      return failure();
+    const Location loc = op.getLoc();
+    auto inputType = cast<RankedTensorType>(op.getInput().getType());
+    auto resultType = cast<RankedTensorType>(op.getResult().getType());
+    Value length = tensor::DimOp::create(rewriter, loc, op.getInput(), axis);
+    Value kTensor = tensor::FromElementsOp::create(
+        rewriter, loc, RankedTensorType::get({}, rewriter.getI64Type()),
+        ValueRange{arith::IndexCastOp::create(rewriter, loc,
+                                              rewriter.getI64Type(), length)});
+    auto indicesType =
+        RankedTensorType::get(inputType.getShape(), rewriter.getI64Type());
+    Value valuesInit =
+        createGgmlEmptyTensor(rewriter, loc, inputType, op.getInput());
+    Value indicesInit =
+        createGgmlEmptyTensor(rewriter, loc, indicesType, op.getInput());
+    if (!valuesInit || !indicesInit)
+      return failure();
+    auto sorted = hip::TopKOp::create(
+        rewriter, loc, TypeRange{inputType, indicesType}, *context,
+        op.getInput(), kTensor, valuesInit, indicesInit,
+        rewriter.getI64IntegerAttr(axis), rewriter.getBoolAttr(true),
+        rewriter.getBoolAttr(true), mlir::IntegerAttr());
+    // The first k of each sorted row, gathered (a slice of the rows would be
+    // strided, which copies only from rows of a known length).
+    const auto scalar = [&](int64_t value) -> Value {
+      return tensor::FromElementsOp::create(
+          rewriter, loc, RankedTensorType::get({}, rewriter.getI64Type()),
+          ValueRange{arith::ConstantIntOp::create(
+              rewriter, loc, rewriter.getI64Type(), value)});
+    };
+    auto rangeType = RankedTensorType::get({k}, rewriter.getI64Type());
+    Value columns =
+        hip::RangeOp::create(
+            rewriter, loc, TypeRange{rangeType}, *context, scalar(0), scalar(k),
+            scalar(1),
+            tensor::EmptyOp::create(rewriter, loc, {k}, rewriter.getI64Type()))
+            ->getResult(0);
+    SmallVector<OpFoldResult> sizes;
+    for (int64_t dimension : llvm::seq<int64_t>(inputType.getRank()))
+      sizes.push_back(
+          dimension == axis
+              ? OpFoldResult(rewriter.getIndexAttr(k))
+              : tensor::getMixedSize(rewriter, loc, op.getInput(), dimension));
+    Value first =
+        hip::GatherOp::create(rewriter, loc, *context,
+                              sorted.getResultTensors()[1], columns,
+                              tensor::EmptyOp::create(rewriter, loc, sizes,
+                                                      rewriter.getI64Type()),
+                              rewriter.getI64IntegerAttr(axis))
+            .getResultTensors()
+            .front();
+    Value castInit = createGgmlEmptyTensor(rewriter, loc, resultType, first);
+    if (!castInit)
+      return failure();
+    rewriter.replaceOp(op, hip::CastOp::create(rewriter, loc, *context, first,
+                                               castInit,
+                                               rewriter.getI64IntegerAttr(6))
+                               .getResultTensors());
+    return success();
+  }
+
   LogicalResult matchAndRewrite(ggml::TopKOp op,
                                 PatternRewriter &rewriter) const override {
     auto inputType = cast<RankedTensorType>(op.getInput().getType());
@@ -391,15 +463,72 @@ struct TopKToHip final : OpRewritePattern<ggml::TopKOp> {
     const int64_t axis = inputType.getRank() - 1;
     const int64_t k = resultType.getDimSize(axis);
     // hip.top_k selects up to 32 per row in one pass over a row of any
-    // length, and up to 256 in two from a row of more than two 4096-element
-    // chunks whose candidates fit one block; any other selection takes one
-    // thread per row, far slower than what it would replace.
+    // length, up to 256 in two from a row of more than two 4096-element
+    // chunks whose candidates fit one block, and sorts a whole row of more
+    // than 256; any other selection takes one thread per row, far slower than
+    // what it would replace.
     const int64_t count = inputType.getDimSize(axis);
+    // Every element of a row is its top k when k is the row's length, in any
+    // order (GGML's top-k is unordered): each row's indices in order.
+    if (haveEquivalentGgmlDimensionExtent(op.getInput(), axis, op.getResult(),
+                                          axis)) {
+      FailureOr<Value> context = getHipContext(op, rewriter);
+      if (failed(context))
+        return failure();
+      const Location loc = op.getLoc();
+      const auto scalar = [&](Value index) -> Value {
+        Value value = arith::IndexCastOp::create(rewriter, loc,
+                                                 rewriter.getI64Type(), index);
+        return tensor::FromElementsOp::create(
+            rewriter, loc, RankedTensorType::get({}, rewriter.getI64Type()),
+            ValueRange{value});
+      };
+      Value length = getValueOrCreateConstantIndexOp(
+          rewriter, loc,
+          tensor::getMixedSize(rewriter, loc, op.getInput(), axis));
+      auto rangeType = RankedTensorType::get({count}, rewriter.getI64Type());
+      Value rangeInit = tensor::EmptyOp::create(
+          rewriter, loc, rangeType.getShape(), rewriter.getI64Type(),
+          rangeType.isDynamicDim(0) ? ValueRange{length} : ValueRange{});
+      Value range =
+          hip::RangeOp::create(
+              rewriter, loc, TypeRange{rangeType}, *context,
+              scalar(arith::ConstantIndexOp::create(rewriter, loc, 0)),
+              scalar(length),
+              scalar(arith::ConstantIndexOp::create(rewriter, loc, 1)),
+              rangeInit)
+              ->getResult(0);
+      Value indices = castTensor(rewriter, loc, *context, range,
+                                 resultType.getElementType());
+      SmallVector<OpFoldResult> sizes;
+      for (int64_t dimension : llvm::seq<int64_t>(resultType.getRank()))
+        sizes.push_back(
+            tensor::getMixedSize(rewriter, loc, op.getInput(), dimension));
+      Value init =
+          createGgmlEmptyTensor(rewriter, loc, resultType, op.getInput());
+      if (!init)
+        return failure();
+      rewriter.replaceOp(
+          op, hip::ExpandOp::create(rewriter, loc, *context, indices,
+                                    shapeTensor(rewriter, loc, sizes), init)
+                  ->getResult(0));
+      return success();
+    }
+    // The verifier takes a varying k as the row's length; one the extents do
+    // not show to be is no constant to select.
+    if (ShapedType::isDynamic(k))
+      return op.emitOpError(
+          "HIP top-k takes a varying k only as the row's length");
     const bool twoPass = !ShapedType::isDynamic(count) && count > 2 * 4096 &&
                          k <= 256 && (count + 4095) / 4096 * k <= 256 * 32;
-    if (k > 32 && !twoPass)
-      return op.emitOpError(
-          "HIP top-k selects more than 32 per row only from long rows");
+    if (k > 32 && !twoPass) {
+      // A row holds at least k, so a k of more than 256 is a row long enough
+      // to be sorted whole on the device.
+      if (k <= 256 && (ShapedType::isDynamic(count) || count <= 256))
+        return op.emitOpError("HIP top-k selects more than 32 per row only "
+                              "from rows of more than 256");
+      return lowerBySort(op, rewriter, axis, k);
+    }
     FailureOr<Value> context = getHipContext(op, rewriter);
     if (failed(context))
       return failure();
@@ -596,35 +725,126 @@ struct PadToHip final : OpRewritePattern<ggml::PadOp> {
   }
 };
 
+/// The two halves of a one-operand GLU's innermost dimension, first and
+/// second (swapped: second and first).
+static FailureOr<std::pair<Value, Value>>
+splitHalves(ggml::GluOp op, PatternRewriter &rewriter, bool swapped) {
+  Value input = op.getGate();
+  auto inputType = dyn_cast<RankedTensorType>(input.getType());
+  auto resultType = dyn_cast<RankedTensorType>(op.getResult().getType());
+  if (!inputType || !resultType || inputType.getRank() != ggml::kGgmlRank ||
+      resultType.getRank() != ggml::kGgmlRank || inputType.isDynamicDim(3) ||
+      resultType.isDynamicDim(3) ||
+      inputType.getDimSize(3) != 2 * resultType.getDimSize(3)) {
+    return rewriter.notifyMatchFailure(
+        op, "requires a one-operand GLU of a static width twice the result's");
+  }
+  for (int64_t dimension = 0; dimension < 3; ++dimension) {
+    if (!haveEquivalentGgmlDimensionExtent(input, dimension, op.getResult(),
+                                           dimension)) {
+      return op.emitOpError()
+             << "one-operand GLU dimension " << dimension
+             << " lacks matching static or symbolic GGML shape provenance";
+    }
+  }
+  const int64_t width = resultType.getDimSize(3);
+  SmallVector<OpFoldResult> sizes;
+  for (int64_t dimension = 0; dimension < 3; ++dimension) {
+    sizes.push_back(
+        inputType.isDynamicDim(dimension)
+            ? OpFoldResult(
+                  tensor::DimOp::create(rewriter, op.getLoc(), input, dimension)
+                      .getResult())
+            : OpFoldResult(
+                  rewriter.getIndexAttr(inputType.getDimSize(dimension))));
+  }
+  sizes.push_back(rewriter.getIndexAttr(width));
+  SmallVector<OpFoldResult> unitStrides(ggml::kGgmlRank,
+                                        rewriter.getIndexAttr(1));
+  auto halfType =
+      RankedTensorType::get(resultType.getShape(), resultType.getElementType());
+  const auto half = [&](int64_t start) -> Value {
+    SmallVector<OpFoldResult> offsets(ggml::kGgmlRank,
+                                      rewriter.getIndexAttr(0));
+    offsets[3] = rewriter.getIndexAttr(start);
+    return tensor::ExtractSliceOp::create(rewriter, op.getLoc(), halfType,
+                                          input, offsets, sizes, unitStrides);
+  };
+  Value first = half(0);
+  Value second = half(width);
+  return swapped ? std::make_pair(second, first)
+                 : std::make_pair(first, second);
+}
+
 struct GluToHip final : OpRewritePattern<ggml::GluOp> {
   using OpRewritePattern::OpRewritePattern;
 
   LogicalResult matchAndRewrite(ggml::GluOp op,
                                 PatternRewriter &rewriter) const override {
-    if (op.getGluKind() != ggml::GluKind::Swiglu || !op.getSplit() ||
-        !op.getUp() || op.getSwapped() ||
-        op.getAlpha().convertToDouble() != 0.0 ||
-        op.getLimit().convertToDouble() != 0.0) {
+    // SWIGLU_OAI (gpt-oss's) is hip.swiglu's clamped form with beta 1; its
+    // limit 0 would mean no clamp there, where GGML clamps to 0. GEGLU and
+    // GEGLU_ERF are hip.gelu's tanh and exact forms of the gate times up.
+    const ggml::GluKind kind = op.getGluKind();
+    const bool oai = kind == ggml::GluKind::SwigluOai;
+    const bool geglu =
+        kind == ggml::GluKind::Geglu || kind == ggml::GluKind::GegluErf;
+    const float alpha = op.getAlpha().convertToFloat();
+    const float limit = op.getLimit().convertToFloat();
+    const bool plain = (kind == ggml::GluKind::Swiglu || geglu) &&
+                       alpha == 0.0f && limit == 0.0f;
+    if (!plain && !(oai && std::isfinite(alpha) && limit > 0.0f &&
+                    std::isfinite(limit))) {
       return rewriter.notifyMatchFailure(
-          op, "only unswapped two-input GGML SwiGLU is implemented");
+          op, "only GGML SwiGLU, GEGLU, GEGLU_ERF and SwiGLU OAI with a "
+              "positive limit are implemented");
     }
-    if (failed(
-            verifyShapePreservingExtents(op, op.getGate(), op.getResult())) ||
-        failed(verifyShapePreservingExtents(op, op.getUp(), op.getResult()))) {
-      return failure();
+    Value gate = op.getGate();
+    Value up = op.getUp();
+    if (op.getSplit()) {
+      if (failed(verifyShapePreservingExtents(op, gate, op.getResult())) ||
+          failed(verifyShapePreservingExtents(op, up, op.getResult())))
+        return failure();
+    } else {
+      // One operand holds the gate's half then up's (swapped: up's first).
+      FailureOr<std::pair<Value, Value>> halves =
+          splitHalves(op, rewriter, op.getSwapped());
+      if (failed(halves))
+        return failure();
+      std::tie(gate, up) = *halves;
     }
     FailureOr<Value> context = getHipContext(op, rewriter);
     if (failed(context)) {
       return failure();
     }
-    Value outputInit = createGgmlEmptyTensor(
-        rewriter, op.getLoc(), op.getResult().getType(), op.getGate());
+    Value outputInit = createGgmlEmptyTensor(rewriter, op.getLoc(),
+                                             op.getResult().getType(), gate);
     if (!outputInit) {
       return failure();
     }
+    if (geglu) {
+      Value activatedInit = createGgmlEmptyTensor(
+          rewriter, op.getLoc(), op.getResult().getType(), gate);
+      if (!activatedInit)
+        return failure();
+      auto activated = GeluOp::create(
+          rewriter, op.getLoc(), TypeRange{activatedInit.getType()}, *context,
+          gate, activatedInit,
+          rewriter.getStringAttr(kind == ggml::GluKind::Geglu ? "tanh"
+                                                              : "none"));
+      auto output = hip::MulOp::create(rewriter, op.getLoc(), *context,
+                                       activated.getResultTensors().front(), up,
+                                       outputInit);
+      rewriter.replaceOp(op, output.getResultTensors());
+      return success();
+    }
     auto output =
         SwigluOp::create(rewriter, op.getLoc(), TypeRange{outputInit.getType()},
-                         *context, op.getGate(), op.getUp(), outputInit);
+                         *context, gate, up, outputInit);
+    if (oai) {
+      output.setActivationAlphaAttr(rewriter.getF32FloatAttr(alpha));
+      output.setActivationBetaAttr(rewriter.getF32FloatAttr(1.0f));
+      output.setSwigluLimitAttr(rewriter.getF32FloatAttr(limit));
+    }
     rewriter.replaceOp(op, output.getResultTensors());
     return success();
   }
@@ -762,6 +982,9 @@ struct RotationConstants {
   /// Null when the model supplies none.
   Value frequencyFactors;
   float amplitude = 1.0f;
+  /// YaRN's per-pair share of the extrapolated angle, ramp * ext_factor;
+  /// empty without YaRN.
+  SmallVector<float> extrapolation;
 };
 
 static FailureOr<RotationConstants> rotationConstants(ggml::RopeOp rotation) {
@@ -775,6 +998,34 @@ static FailureOr<RotationConstants> rotationConstants(ggml::RopeOp rotation) {
       std::pow(base, -2.0f / static_cast<float>(dimensions));
   for (int64_t pair = 0; pair < pairs; ++pair)
     constants.powers.push_back(std::pow(thetaScale, static_cast<float>(pair)));
+
+  // YaRN (ggml_rope_yarn_corr_dims, truncated, and rope_yarn): pair i takes
+  // ramp(i) * ext_factor of its extrapolated angle and the rest of its
+  // interpolated one, and the amplitude grows with the interpolation.
+  const float extension = rotation.getExtensionFactor().convertToFloat();
+  if (extension != 0.0f) {
+    constexpr double kPi = 3.14159265358979323846;
+    const float frequencyScale = rotation.getFrequencyScale().convertToFloat();
+    const auto correctionDimension = [&](float rotations) {
+      return static_cast<float>(dimensions) *
+             std::log(static_cast<float>(rotation.getOriginalContext()) /
+                      (rotations * 2.0f * static_cast<float>(kPi))) /
+             (2.0f * std::log(base));
+    };
+    const float low =
+        std::max(0.0f, std::floor(correctionDimension(
+                           rotation.getBetaFast().convertToFloat())));
+    const float high = std::min(static_cast<float>(dimensions - 1),
+                                std::ceil(correctionDimension(
+                                    rotation.getBetaSlow().convertToFloat())));
+    for (int64_t pair : llvm::seq<int64_t>(pairs)) {
+      const float y =
+          (static_cast<float>(pair) - low) / std::max(0.001f, high - low);
+      const float ramp = 1.0f - std::min(1.0f, std::max(0.0f, y));
+      constants.extrapolation.push_back(ramp * extension);
+    }
+    constants.amplitude *= 1.0f + 0.1f * std::log(1.0f / frequencyScale);
+  }
 
   Value given = rotation.getFrequencyFactors();
   if (!given)
@@ -862,6 +1113,20 @@ rotationAngles(PatternRewriter &rewriter, ggml::RopeOp op, Value context,
   Value angles = frequencyScale == 1.0f
                      ? unscaled
                      : mul(unscaled, scalar(frequencyScale, "frequency_scale"));
+  // YaRN: theta = theta_interp * (1 - mix) + theta_extrap * mix, per pair.
+  if (!constants->extrapolation.empty()) {
+    SmallVector<float> interpolation;
+    for (float mix : constants->extrapolation)
+      interpolation.push_back(1.0f - mix);
+    Value interpolated =
+        mul(angles, perPair(interpolation, "yarn_interpolation"));
+    Value extrapolated =
+        mul(unscaled, perPair(constants->extrapolation, "yarn_extrapolation"));
+    angles = hip::AddOp::create(rewriter, loc, context, interpolated,
+                                extrapolated, empty())
+                 .getResultTensors()
+                 .front();
+  }
   Value cosine = hip::CosOp::create(rewriter, loc, context, angles, empty())
                      .getResultTensors()
                      .front();
@@ -931,13 +1196,18 @@ struct RopeToHip final : OpRewritePattern<ggml::RopeOp> {
         llvm::any_of(op.getSectionsAttr(), [](Attribute value) {
           return cast<IntegerAttr>(value).getInt() != 0;
         });
+    // Parameter 3 is 0 where the YaRN correction dimensions are truncated,
+    // GGML's default (ggml_rope_get_truncate).
+    const float extension = op.getExtensionFactor().convertToFloat();
+    const float frequencyScale = op.getFrequencyScale().convertToFloat();
     if ((op.getMode() != ggml::RopeMode::Normal &&
          op.getMode() != ggml::RopeMode::Neox) ||
         op.getNPast() != 0 || op.getLegacyContext() != 0 ||
-        op.getNOffs() != 0 || hasSections ||
-        op.getExtensionFactor().convertToFloat() != 0.0f) {
+        op.getNOffs() != 0 || hasSections || !std::isfinite(extension) ||
+        (extension != 0.0f &&
+         (!(frequencyScale > 0.0f) || op.getOriginalContext() <= 0))) {
       return rewriter.notifyMatchFailure(
-          op, "supports only normal/NEOX GGML RoPE without YaRN");
+          op, "supports only normal/NEOX GGML RoPE, with truncated YaRN");
     }
     FailureOr<Value> context = getHipContext(op, rewriter);
     if (failed(context)) {

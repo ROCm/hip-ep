@@ -39,6 +39,11 @@ struct EqualOpLowering : public ConvertOpToLLVMPattern<EqualOp> {
           op, "rank > 4 unsupported by 4D broadcast descriptor API");
 
     int64_t dataType = getHipdnnDataType(lhsType.getElementType());
+    // A boolean (i1) is stored as one byte holding 0 or 1 but is not in the
+    // HIPDNN_EP_DATATYPE_* enum. Comparing it as ui8 is exact for those bytes,
+    // and wrap_equal supports ui8 (it is what onnx.Xor's Equal reaches).
+    if (dataType < 0 && lhsType.getElementType().isInteger(1))
+      dataType = HIPDNN_EP_DATATYPE_UINT8;
     if (dataType < 0)
       return rewriter.notifyMatchFailure(op, "unsupported input element type");
 

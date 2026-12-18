@@ -118,6 +118,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     ConvOp::attachInterface<HipDstBufferizableModel<ConvOp>>(*ctx);
     ConvTransposeOp::attachInterface<HipDstBufferizableModel<ConvTransposeOp>>(
         *ctx);
+    WinogradConvOp::attachInterface<HipDstBufferizableModel<WinogradConvOp>>(
+        *ctx);
     MatmulOp::attachInterface<HipDstBufferizableModel<MatmulOp>>(*ctx);
     RocMlirOp::attachInterface<HipDstBufferizableModel<RocMlirOp>>(*ctx);
     RmsNormOp::attachInterface<HipDstBufferizableModel<RmsNormOp>>(*ctx);
@@ -150,6 +152,10 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     GqaOp::attachInterface<HipDstBufferizableModel<GqaOp>>(*ctx);
     PagedAttentionOp::attachInterface<
         HipDstBufferizableModel<PagedAttentionOp>>(*ctx);
+    MlaAttentionOp::attachInterface<HipDstBufferizableModel<MlaAttentionOp>>(
+        *ctx);
+    SparsePagedAttentionOp::attachInterface<
+        HipDstBufferizableModel<SparsePagedAttentionOp>>(*ctx);
     GqaCachedOp::attachInterface<HipDstBufferizableModel<GqaCachedOp>>(*ctx);
     CastOp::attachInterface<HipDstBufferizableModel<CastOp>>(*ctx);
     SigmoidOp::attachInterface<HipDstBufferizableModel<SigmoidOp>>(*ctx);
@@ -184,6 +190,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
         HipDstBufferizableModel<KQuantMulMatIdSwigluQ8_1Op>>(*ctx);
     KQuantMulMatIdWeightedSumQ8_1Op::attachInterface<
         HipDstBufferizableModel<KQuantMulMatIdWeightedSumQ8_1Op>>(*ctx);
+    KQuantGetRowsOp::attachInterface<HipDstBufferizableModel<KQuantGetRowsOp>>(
+        *ctx);
     GatedDeltaNetGgmlOp::attachInterface<
         HipDstBufferizableModel<GatedDeltaNetGgmlOp>>(*ctx);
     GatedDeltaNetGgmlCacheOp::attachInterface<
@@ -240,6 +248,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
         HipDstBufferizableModel<DynamicSparseAttentionOp>>(*ctx);
     SparseAttentionIndexerOp::attachInterface<
         HipDstBufferizableModel<SparseAttentionIndexerOp>>(*ctx);
+    PackedSparseAttentionIndexerOp::attachInterface<
+        HipDstBufferizableModel<PackedSparseAttentionIndexerOp>>(*ctx);
     LayerNormOp::attachInterface<HipDstBufferizableModel<LayerNormOp>>(*ctx);
     InstanceNormOp::attachInterface<HipDstBufferizableModel<InstanceNormOp>>(
         *ctx);

@@ -53,6 +53,7 @@ add_library(HipDialectTransforms STATIC
   FoldSliceIntoConv.cpp
   FoldPointwiseConvPair.cpp
   FoldSpaceToDepthIntoConv.cpp
+  FoldNormEpilogue.cpp
   FoldConstantExtracts.cpp
   FoldExtractSlices.cpp
   ForwardConcatSlots.cpp
@@ -72,6 +73,8 @@ add_library(HipDialectTransforms STATIC
   HoistPointwiseOverUpsample.cpp
   MergeSiblingMatmuls.cpp
   HoistPointwiseOverViews.cpp
+  WinogradConv.cpp
+  WinogradGuardInputs.cpp
   MaterializeHostScalars.cpp
   OptimizeMemRefs.cpp
   Pipelines.cpp
