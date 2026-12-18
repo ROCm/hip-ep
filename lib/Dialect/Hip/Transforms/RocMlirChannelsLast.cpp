@@ -150,12 +150,13 @@ bool isAccelType(Type type, const RocMlirChannelsLastOptions &options) {
   return llvm::is_contained(options.accelTypes, name);
 }
 
-// A rank-4 static result of a convolution kernel, of an element type the
-// target has a matrix instruction for, big enough for the rule, with channels
-// that fill whole vector loads, that only inputs of other convolution kernels
-// read.
-bool qualifies(RocMlirOp dispatch, OpResult result, const KernelIndex &index,
-               int64_t minSpatial, const RocMlirChannelsLastOptions &options) {
+// A rank-4 static tensor of an element type the target has a matrix
+// instruction for, big enough for the rule, with channels that fill whole
+// vector loads, that only inputs of convolution kernels read (never
+// `producer` itself).
+bool isChannelsLastEdge(Operation *producer, OpResult result,
+                        const KernelIndex &index, int64_t minSpatial,
+                        const RocMlirChannelsLastOptions &options) {
   auto type = dyn_cast<RankedTensorType>(result.getType());
   if (!type || type.getRank() != 4 || !type.hasStaticShape() ||
       !isAccelType(type.getElementType(), options) || options.vectorBytes <= 0)
@@ -164,18 +165,12 @@ bool qualifies(RocMlirOp dispatch, OpResult result, const KernelIndex &index,
   if ((type.getDimSize(1) * elementBytes) % options.vectorBytes != 0 ||
       type.getDimSize(2) * type.getDimSize(3) < minSpatial)
     return false;
-  if (!isConvKernelOf(dispatch, index))
-    return false;
-  func::FuncOp kernel = index.kernelOf(dispatch);
-  auto ret = cast<func::ReturnOp>(kernel.getBody().front().getTerminator());
-  // The kernel must compute the value it returns, not forward an argument.
-  if (isa<BlockArgument>(ret.getOperand(result.getResultNumber())))
-    return false;
   if (result.use_empty())
     return false;
   for (OpOperand &use : result.getUses()) {
     auto reader = dyn_cast<RocMlirOp>(use.getOwner());
-    if (!reader || reader == dispatch || !isConvKernelOf(reader, index))
+    if (!reader || reader.getOperation() == producer ||
+        !isConvKernelOf(reader, index))
       return false;
     // Only an input; an outs operand would be written in place.
     unsigned operand = use.getOperandNumber();
@@ -190,28 +185,83 @@ bool qualifies(RocMlirOp dispatch, OpResult result, const KernelIndex &index,
   return true;
 }
 
-SmallVector<std::pair<RocMlirOp, unsigned>>
+// A result of a convolution kernel that qualifies as an edge.
+bool qualifies(RocMlirOp dispatch, OpResult result, const KernelIndex &index,
+               int64_t minSpatial, const RocMlirChannelsLastOptions &options) {
+  if (!isConvKernelOf(dispatch, index))
+    return false;
+  func::FuncOp kernel = index.kernelOf(dispatch);
+  auto ret = cast<func::ReturnOp>(kernel.getBody().front().getTerminator());
+  // The kernel must compute the value it returns, not forward an argument.
+  if (isa<BlockArgument>(ret.getOperand(result.getResultNumber())))
+    return false;
+  return isChannelsLastEdge(dispatch, result, index, minSpatial, options);
+}
+
+// The result of a Winograd convolution that it can store channels-last at no
+// cost: an op in the shape class of the channels-last instances (a bias, an
+// even H and W, K a multiple of 8, no residual) whose result qualifies as an
+// edge. The op stays channels-first on its input.
+bool qualifies(WinogradConvOp conv, const KernelIndex &index,
+               int64_t minSpatial, const RocMlirChannelsLastOptions &options) {
+  if (!options.winogradStore || conv->getNumResults() != 1 ||
+      conv.getOutputNhwc() || !conv.getBias() || conv.getResidual())
+    return false;
+  auto type = dyn_cast<RankedTensorType>(conv->getResult(0).getType());
+  if (!type || type.getRank() != 4 || !type.hasStaticShape() ||
+      !WinogradConvOp::isResidualClass(true, type.getDimSize(2),
+                                       type.getDimSize(3), type.getDimSize(1)))
+    return false;
+  return isChannelsLastEdge(conv, conv->getOpResult(0), index, minSpatial,
+                            options);
+}
+
+// An edge's producer: a convolution kernel dispatch or a Winograd conv, and
+// the result it stores.
+using Producer = std::pair<Operation *, unsigned>;
+
+SmallVector<Producer>
 qualifyingResults(ModuleOp module, int64_t minSpatial,
                   const RocMlirChannelsLastOptions &options) {
-  SmallVector<std::pair<RocMlirOp, unsigned>> chosen;
+  SmallVector<Producer> chosen;
   if (minSpatial <= 0)
     return chosen;
   auto mainGraph = module.lookupSymbol<func::FuncOp>("main_graph");
   if (!mainGraph || mainGraph.getBody().empty())
     return chosen;
   KernelIndex kernels(module);
-  for (auto dispatch : mainGraph.getBody().front().getOps<RocMlirOp>())
-    for (OpResult result : dispatch->getResults())
-      if (qualifies(dispatch, result, kernels, minSpatial, options))
-        chosen.push_back({dispatch, result.getResultNumber()});
+  for (Operation &op : mainGraph.getBody().front()) {
+    if (auto dispatch = dyn_cast<RocMlirOp>(op)) {
+      for (OpResult result : dispatch->getResults())
+        if (qualifies(dispatch, result, kernels, minSpatial, options))
+          chosen.push_back({&op, result.getResultNumber()});
+    } else if (auto conv = dyn_cast<WinogradConvOp>(op)) {
+      if (qualifies(conv, kernels, minSpatial, options))
+        chosen.push_back({&op, 0});
+    }
+  }
   return chosen;
 }
 
-RocMlirChannelsLastEdge describe(RocMlirOp dispatch, unsigned index) {
+// The name of an edge's producer: the kernel symbol of a dispatch, or
+// "hip.winograd_conv@<n>" for the n-th Winograd conv of main_graph.
+std::string producerName(Operation *producer) {
+  if (auto dispatch = dyn_cast<RocMlirOp>(producer))
+    return dispatch.getKernel().str();
+  unsigned ordinal = 0;
+  for (Operation &op : *producer->getBlock()) {
+    if (&op == producer)
+      break;
+    ordinal += isa<WinogradConvOp>(op) ? 1 : 0;
+  }
+  return "hip.winograd_conv@" + std::to_string(ordinal);
+}
+
+RocMlirChannelsLastEdge describe(Operation *producer, unsigned index) {
   RocMlirChannelsLastEdge edge;
-  edge.producer = dispatch.getKernel().str();
+  edge.producer = producerName(producer);
   edge.result = index;
-  for (Operation *user : dispatch->getResult(index).getUsers()) {
+  for (Operation *user : producer->getResult(index).getUsers()) {
     std::string reader = cast<RocMlirOp>(user).getKernel().str();
     if (!llvm::is_contained(edge.readers, reader))
       edge.readers.push_back(std::move(reader));
@@ -225,27 +275,34 @@ struct NhwcArgument {
   BlockArgument argument;
 };
 
-void rewrite(RocMlirOp dispatch, unsigned index,
+void rewrite(Operation *producer, unsigned index,
              SmallVectorImpl<NhwcArgument> &nhwcArguments) {
-  OpResult result = dispatch->getResult(index);
+  OpResult result = producer->getResult(index);
   auto nchw = cast<RankedTensorType>(result.getType());
   RankedTensorType nhwc = permuted(nchw, kToNhwc);
-  OpBuilder builder(dispatch);
-
-  // Producer: return the NHWC transpose, into a fresh NHWC destination.
-  func::FuncOp kernel = getKernel(dispatch);
-  auto ret = cast<func::ReturnOp>(kernel.getBody().front().getTerminator());
-  builder.setInsertionPoint(ret);
-  Value transposed =
-      createTranspose(builder, ret.getLoc(), kernelContext(kernel, builder),
-                      ret.getOperand(index), kToNhwc);
-  ret->setOperand(index, transposed);
-  kernel.setType(builder.getFunctionType(kernel.getArgumentTypes(),
-                                         ret.getOperandTypes()));
-  builder.setInsertionPoint(dispatch);
-  Value init = tensor::EmptyOp::create(builder, dispatch.getLoc(),
+  OpBuilder builder(producer);
+  Value init = tensor::EmptyOp::create(builder, producer->getLoc(),
                                        nhwc.getShape(), nhwc.getElementType());
-  dispatch.getOutputsMutable()[index].set(init);
+
+  if (auto conv = dyn_cast<WinogradConvOp>(producer)) {
+    // The Winograd conv stores channels-last itself.
+    conv.setOutputNhwcAttr(builder.getBoolAttr(true));
+    conv.getOutputMutable().assign(init);
+  } else {
+    // Producer kernel: return the NHWC transpose, into a fresh NHWC
+    // destination.
+    auto dispatch = cast<RocMlirOp>(producer);
+    func::FuncOp kernel = getKernel(dispatch);
+    auto ret = cast<func::ReturnOp>(kernel.getBody().front().getTerminator());
+    builder.setInsertionPoint(ret);
+    Value transposed =
+        createTranspose(builder, ret.getLoc(), kernelContext(kernel, builder),
+                        ret.getOperand(index), kToNhwc);
+    ret->setOperand(index, transposed);
+    kernel.setType(builder.getFunctionType(kernel.getArgumentTypes(),
+                                           ret.getOperandTypes()));
+    dispatch.getOutputsMutable()[index].set(init);
+  }
   result.setType(nhwc);
 
   // Readers: take the NHWC tensor and view it back as NCHW first thing.
@@ -350,6 +407,7 @@ public:
     options.memorySources = memorySources;
     options.accelTypes.assign(accelTypes.begin(), accelTypes.end());
     options.vectorBytes = vectorBytes;
+    options.winogradStore = winogradStore;
     applyRocMlirChannelsLast(
         getOperation(), minSpatial,
         [](const RocMlirChannelsLastEdge &) { return true; }, options);
@@ -372,13 +430,13 @@ SmallVector<std::string> applyRocMlirChannelsLast(
     llvm::function_ref<bool(const RocMlirChannelsLastEdge &)> keep,
     const RocMlirChannelsLastOptions &options) {
   // Every edge is decided before any is rewritten, as the pass does.
-  SmallVector<std::pair<RocMlirOp, unsigned>> chosen;
-  for (auto [dispatch, index] : qualifyingResults(module, minSpatial, options))
-    if (keep(describe(dispatch, index)))
-      chosen.push_back({dispatch, index});
+  SmallVector<Producer> chosen;
+  for (auto [producer, index] : qualifyingResults(module, minSpatial, options))
+    if (keep(describe(producer, index)))
+      chosen.push_back({producer, index});
   SmallVector<NhwcArgument> nhwcArguments;
-  for (auto [dispatch, index] : chosen)
-    rewrite(dispatch, index, nhwcArguments);
+  for (auto [producer, index] : chosen)
+    rewrite(producer, index, nhwcArguments);
 
   SmallVector<std::string> kyxcKernels;
   if (!options.kyxcFilters)

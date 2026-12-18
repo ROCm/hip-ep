@@ -41,6 +41,8 @@ struct HipWinogradArgs {
   const void *res = nullptr;
   float scale = 1.0f;
   float alpha2 = 1.0f;
+  // The output is stored [N, H, W, K] (shape-class instances only).
+  bool outNhwc = false;
 };
 
 // The shape-class and residual instances store with 32-bit byte offsets: the
@@ -64,11 +66,13 @@ inline bool hip_winograd_shape_class(const HipWinogradArgs &a) {
 // the kinds are those hip_winograd_f23_conv_f16_last_config returns
 // (hip_custom_kernels.h).
 enum class HipWinogradKind {
-  General,  // runtime shape, any bias and activation
-  Class,    // shape class (hip_winograd_shape_class)
-  ClassC16, // shape class, C a multiple of 16
-  Res,      // shape class with the residual epilogue
-  ResC16,   // the same, C a multiple of 16
+  General,      // runtime shape, any bias and activation
+  Class,        // shape class (hip_winograd_shape_class)
+  ClassC16,     // shape class, C a multiple of 16
+  Res,          // shape class with the residual epilogue
+  ResC16,       // the same, C a multiple of 16
+  ClassNhwc,    // shape class, output stored [N, H, W, K]
+  ClassC16Nhwc, // the same, C a multiple of 16
 };
 using HipWinogradLaunch = int (*)(const HipWinogradArgs &);
 struct HipWinogradInstance {

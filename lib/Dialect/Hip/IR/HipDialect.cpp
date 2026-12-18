@@ -875,10 +875,20 @@ LogicalResult WinogradConvOp::verify() {
                     y = output.getShape();
   if (w[2] != 3 || w[3] != 3)
     return emitOpError("requires a 3x3 filter");
-  if (w[1] != x[1] || y[0] != x[0] || y[1] != w[0] || y[2] != x[2] ||
-      y[3] != x[3])
+  if (getOutputNhwc()) {
+    if (w[1] != x[1] || y[0] != x[0] || y[3] != w[0] || y[1] != x[2] ||
+        y[2] != x[3])
+      return emitOpError("requires output [N, H, W, K] for input "
+                         "[N, C, H, W] and weights [K, C, 3, 3] with "
+                         "output_nhwc");
+    if (!getBias() || getResidual() || !isResidualClass(true, x[2], x[3], w[0]))
+      return emitOpError("output_nhwc requires a bias, no residual, even H "
+                         "and W and K % 8 == 0");
+  } else if (w[1] != x[1] || y[0] != x[0] || y[1] != w[0] || y[2] != x[2] ||
+             y[3] != x[3]) {
     return emitOpError("requires output [N, K, H, W] for input [N, C, H, W] "
                        "and weights [K, C, 3, 3]");
+  }
   if (Value bias = getBias()) {
     ShapedType b = shaped(bias);
     if (!b.hasStaticShape() || b.getRank() != 1 || b.getDimSize(0) != w[0] ||

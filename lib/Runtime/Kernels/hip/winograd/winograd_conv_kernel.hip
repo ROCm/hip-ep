@@ -120,6 +120,21 @@ extern "C" int hip_winograd_f23_conv_f16(
 #else
   const bool fe = fold_at_end != 0, ft = full_transform != 0;
   const bool c16 = a.c % 16 == 0;
+  // shape_class is a set of flags: bit 0 allows the shape-class instance,
+  // bit 1 says the output is stored [N, H, W, K]. Only shape-class instances
+  // store channels-last, and never one with a residual: fail instead of
+  // storing another layout.
+  if (shape_class & 2) {
+    if (residual || !hip_winograd_shape_class(a))
+      return -1;
+    a.outNhwc = true;
+    const HipWinogradKind kind =
+        c16 ? HipWinogradKind::ClassC16Nhwc : HipWinogradKind::ClassNhwc;
+    if (HipWinogradLaunch launch = findInstance(waves, fe, ft, kind))
+      return launchInstance(launch, a, waves, fe, ft, kind);
+    HipWinogradLaunch launch = findInstance(4, true, ft, kind);
+    return launch ? launchInstance(launch, a, 4, true, ft, kind) : -2;
+  }
   if (residual) {
     // The residual instances are shape-class kernels; the residual pairs
     // load as 32-bit words.
@@ -137,7 +152,7 @@ extern "C" int hip_winograd_f23_conv_f16(
   }
   // The shape-class instance when allowed, in the class and compiled (for
   // this C), else the general one.
-  if (shape_class && hip_winograd_shape_class(a)) {
+  if ((shape_class & 1) && hip_winograd_shape_class(a)) {
     const HipWinogradKind kind =
         c16 ? HipWinogradKind::ClassC16 : HipWinogradKind::Class;
     if (HipWinogradLaunch launch = findInstance(waves, fe, ft, kind))

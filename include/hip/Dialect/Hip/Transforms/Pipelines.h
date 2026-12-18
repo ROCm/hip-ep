@@ -271,6 +271,11 @@ struct RocMlirFusionPipelineOptions
       llvm::cl::desc("Element types hip-rocmlir-channels-last stores "
                      "channels-last (the types the arch runs on matrix "
                      "cores)")};
+  Option<bool> channelsLastWinogradStore{
+      *this, "channels-last-winograd-store",
+      llvm::cl::desc("With channels-last, shape-class Winograd convs store "
+                     "channels-last"),
+      llvm::cl::init(false)};
   Option<bool> channelsLastKyxc{
       *this, "channels-last-kyxc",
       llvm::cl::desc("With channels-last, pass constant filters KYXC"),

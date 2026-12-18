@@ -27,7 +27,8 @@ namespace hip {
 
 struct RocMlirChannelsLastEdge {
   // The producer kernel's symbol. The pass only rewrites a kernel that one
-  // dispatch calls, so the symbol names the dispatch too.
+  // dispatch calls, so the symbol names the dispatch too. For a Winograd
+  // conv that stores the edge: "hip.winograd_conv@<n>".
   std::string producer;
   unsigned result = 0;
   // The symbols of the kernels that read the result, each once.
@@ -44,6 +45,13 @@ struct RocMlirChannelsLastOptions {
   // The width of one vector load in bytes. The channel count of a candidate
   // must fill whole loads: channels * element bytes % vectorBytes == 0.
   int64_t vectorBytes = 16;
+  // Winograd convs start chains: a hip.winograd_conv in the shape class of
+  // the channels-last store instances (a bias, an even H and W, K a multiple
+  // of 8, no residual) whose result only convolution kernels read stores it
+  // [N, H, W, K] (output_nhwc), at the cost of its channels-first store. Its
+  // edge's producer is named "hip.winograd_conv@<n>". Off: a Winograd conv
+  // ends every chain.
+  bool winogradStore = false;
   // KYXC filters: a reader whose convolution reads a rewritten tensor as its
   // input also takes its constant filter OHWI (permuted at compile time) and
   // transposes it back to OIHW at the top of its body, as the activation. So

@@ -897,6 +897,12 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
     accumulator and rounded to half once. It is read only; the output never
     shares its buffer.
 
+    `output_nhwc` (with a bias, a shape in the class and no residual) stores
+    the result channels-last, [N, H, W, K], with one vector store per output
+    pixel; the values are those of the channels-first store. The input stays
+    [N, C, H, W]. `hip-rocmlir-channels-last` sets it when every reader of
+    the result is a convolution kernel that loads it channels-last.
+
     Attributes:
     - activation: "none", "relu" or "leaky_relu" (before the residual add)
     - alpha: the LeakyRelu slope (unused otherwise)
@@ -930,7 +936,8 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
     DefaultValuedAttr<BoolAttr, "false">:$shape_class,
     DefaultValuedAttr<F64Attr, "1.0">:$post_scale,
     DefaultValuedAttr<StrAttr, "\"none\"">:$post_activation,
-    DefaultValuedAttr<F64Attr, "0.0">:$post_alpha
+    DefaultValuedAttr<F64Attr, "0.0">:$post_alpha,
+    DefaultValuedAttr<BoolAttr, "false">:$output_nhwc
   );
 
   let assemblyFormat = [{
@@ -960,7 +967,7 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
             /*input_guard_bytes=*/nullptr, /*shape_class=*/nullptr,
             $_builder.getF64FloatAttr(post_scale),
             $_builder.getStringAttr(post_activation),
-            $_builder.getF64FloatAttr(post_alpha));
+            $_builder.getF64FloatAttr(post_alpha), /*output_nhwc=*/nullptr);
     }]>
   ];
 

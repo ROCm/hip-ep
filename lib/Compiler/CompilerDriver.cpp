@@ -225,6 +225,12 @@ channelsLastSetting(const RocMlirSettings &settings) {
   return setting;
 }
 
+// HIPDNN_EP_WINOGRAD_NHWC: Winograd convs store channels-last where the
+// channels-last layout is on. Off unless set to an on value.
+bool winogradNhwcRequested() {
+  return hip_env_is_on("HIPDNN_EP_WINOGRAD_NHWC");
+}
+
 bool winogradRequested(llvm::StringRef arch) {
   // Compare the processor only: ROCK_ARCH may carry target features
   // (gfx1151:xnack-).
@@ -320,6 +326,9 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
         if (mlir::hip::parseRocMlirKyxcFilters(
                 hip_get_env("HIPDNN_EP_ROCMLIR_KYXC"), channelsLast))
           target += "+kyxc";
+        if (winogradNhwcRequested() &&
+            winogradRequested(mlir::hip::resolveRocMlirArch()))
+          target += "+wnhwc";
       }
     }
     return target;
@@ -695,6 +704,11 @@ bool CompilerDriver::runMLIRPasses(
           hip_get_env("HIPDNN_EP_ROCMLIR_KYXC"), channelsLast);
       layoutOptions.memorySources = true;
       layoutOptions.accelTypes.assign(accelTypes.begin(), accelTypes.end());
+      // HIPDNN_EP_WINOGRAD_NHWC=1 (off unless set): a Winograd conv whose
+      // result only convolution kernels read stores it channels-last, so it
+      // starts a chain instead of ending one.
+      layoutOptions.winogradStore =
+          winograd && channelsLast.minSpatial > 0 && winogradNhwcRequested();
       if (channelsLast.gated && channelsLast.minSpatial > 0) {
         const std::string arch = fuseOpts.arch;
         const bool verbose = hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE");
@@ -777,6 +791,7 @@ bool CompilerDriver::runMLIRPasses(
         channelsLastPass.memorySources = true;
         channelsLastPass.accelTypes.assign(accelTypes.begin(),
                                            accelTypes.end());
+        channelsLastPass.winogradStore = layoutOptions.winogradStore;
         mlir::hip::addRocMlirFusionPasses(fusePm, fuseOpts, fusionReportPath,
                                           winograd, attentionOpts,
                                           channelsLastPass);

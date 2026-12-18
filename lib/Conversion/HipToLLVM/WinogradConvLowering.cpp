@@ -96,19 +96,9 @@ struct WinogradConvOpLowering : public ConvertOpToLLVMPattern<WinogradConvOp> {
     if (failed(fn))
       return failure();
     SmallVector<Value, 21> args = {
-        adaptor.getCtx(),
-        getOpStateSlotValue(op, rewriter, loc),
-        input,
-        weights,
-        bias,
-        residual,
-        output,
-        i64Const(x[0]),
-        i64Const(x[1]),
-        i64Const(x[2]),
-        i64Const(x[3]),
-        i64Const(K),
-        i64Const(op.getWaves()),
+        adaptor.getCtx(), getOpStateSlotValue(op, rewriter, loc), input,
+        weights, bias, residual, output, i64Const(x[0]), i64Const(x[1]),
+        i64Const(x[2]), i64Const(x[3]), i64Const(K), i64Const(op.getWaves()),
         i64Const(op.getFoldAtEnd() ? 1 : 0),
         i64Const(op.getFullTransform() ? 1 : 0),
         i64Const(activation != "none" ? 1 : 0),
@@ -116,7 +106,9 @@ struct WinogradConvOpLowering : public ConvertOpToLLVMPattern<WinogradConvOp> {
         f64Const(op.getPostScale().convertToDouble()),
         i64Const(postActivation != "none" ? 1 : 0),
         f64Const(slope(postActivation, op.getPostAlpha())),
-        i64Const(op.getShapeClass() ? 1 : 0)};
+        // Flags: bit 0 allows the shape-class instance, bit 1 stores the
+        // output [N, H, W, K].
+        i64Const((op.getShapeClass() ? 1 : 0) | (op.getOutputNhwc() ? 2 : 0))};
     LLVM::CallOp::create(rewriter, loc, *fn, args);
     rewriter.eraseOp(op);
     return success();

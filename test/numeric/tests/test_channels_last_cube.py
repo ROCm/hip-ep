@@ -78,6 +78,8 @@ class TestChannelsLastCube:
     def test_nhwc_edge_matches_cpu(self, model_runner, monkeypatch, tmp_path, cin, mid, cout, h, w):
         model, feeds = _chain_model(cin, mid, cout, h, w)
         report = tmp_path / "fusion.jsonl"
+        # Both convs must be rocMLIR kernels: a Winograd conv would end the chain.
+        monkeypatch.setenv("HIPDNN_EP_WINOGRAD", "0")
         monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "256")
         monkeypatch.setenv("HIPDNN_EP_ROCMLIR_FUSION_REPORT", str(report))
         actual, expected = model_runner.run_sample(model, feeds, name=f"cl_cube_{mid}_{h}x{w}")
@@ -103,6 +105,7 @@ class TestChannelsLastKyxc:
     )
     def test_kyxc_filter_matches_oihw(self, model_runner, monkeypatch, tmp_path, cin, mid, cout, h, w):
         model, feeds = _chain_model(cin, mid, cout, h, w)
+        monkeypatch.setenv("HIPDNN_EP_WINOGRAD", "0")
         monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "256")
         outputs = {}
         for kyxc in ("0", "1"):
@@ -119,3 +122,56 @@ class TestChannelsLastKyxc:
         rel = _rel_l2(outputs["1"], outputs["0"])
         print(f"KYXC vs OIHW: rel_l2 {rel:.3e}, bitwise {np.array_equal(outputs['1'], outputs['0'])}")
         assert rel <= 1e-3, f"KYXC moved the output beyond split-K jitter: rel_l2 {rel:.3e}"
+
+
+def _winograd_chain_model(cin, mid, cout, h, w):
+    """A 3x3 conv the Winograd gate takes (with LeakyRelu), read by a 1x1 conv that stays on rocMLIR."""
+    rng = np.random.default_rng(29)
+    inits = [
+        numpy_helper.from_array((rng.standard_normal((mid, cin, 3, 3)) / np.sqrt(cin * 9)).astype(np.float16), "w0"),
+        numpy_helper.from_array(rng.uniform(-0.1, 0.1, (mid,)).astype(np.float16), "b0"),
+        numpy_helper.from_array((rng.standard_normal((cout, mid, 1, 1)) / np.sqrt(mid)).astype(np.float16), "w1"),
+        numpy_helper.from_array(rng.uniform(-0.1, 0.1, (cout,)).astype(np.float16), "b1"),
+    ]
+    nodes = [
+        helper.make_node("Conv", ["x", "w0", "b0"], ["c0"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]),
+        helper.make_node("LeakyRelu", ["c0"], ["a"], alpha=0.1),
+        helper.make_node("Conv", ["a", "w1", "b1"], ["y"], kernel_shape=[1, 1]),
+    ]
+    model = make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, cin, h, w])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1, cout, h, w])],
+        initializers=inits,
+    )
+    feeds = [rng.uniform(-1, 1, (1, cin, h, w)).astype(np.float16)]
+    return model, feeds
+
+
+class TestWinogradNhwcStore:
+    @pytest.mark.parametrize(
+        "cin,mid,cout,h,w",
+        [
+            (64, 64, 32, 72, 84),  # C a multiple of 16, a whole K block
+            (40, 72, 32, 72, 84),  # any-C instance, a half K block (K % 16 == 8)
+            (64, 64, 32, 64, 64),  # 1x64x64x64: the NHWC type equals the NCHW type
+        ],
+    )
+    def test_winograd_nhwc_store_matches_nchw(self, model_runner, monkeypatch, tmp_path, cin, mid, cout, h, w):
+        model, feeds = _winograd_chain_model(cin, mid, cout, h, w)
+        monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "256")
+        outputs = {}
+        for nhwc in ("0", "1"):
+            report = tmp_path / f"fusion_wnhwc{nhwc}.jsonl"
+            monkeypatch.setenv("HIPDNN_EP_WINOGRAD_NHWC", nhwc)
+            monkeypatch.setenv("HIPDNN_EP_ROCMLIR_FUSION_REPORT", str(report))
+            actual, expected = model_runner.run_sample(model, feeds, name=f"wnhwc{nhwc}_{cin}_{mid}_{h}x{w}")
+            compare_outputs(actual, expected, atol=2e-2, rtol=2e-2)
+            outputs[nhwc] = (actual[0], _kernel_transposes(report) if report.exists() else None)
+        if outputs["1"][1] is not None and outputs["0"][1] is not None:
+            # Only when the 3x3 conv ran as Winograd is there an edge: the reader then views its input back.
+            print(f"reader transposes: off {outputs['0'][1]}, on {outputs['1'][1]}")
+            assert outputs["0"][1] == 0, "without HIPDNN_EP_WINOGRAD_NHWC the Winograd conv ends the chain"
+        rel = _rel_l2(outputs["1"][0], outputs["0"][0])
+        print(f"Winograd NHWC store vs NCHW: rel_l2 {rel:.3e}, bitwise {np.array_equal(outputs['1'][0], outputs['0'][0])}")
+        assert rel <= 1e-3, f"the NHWC store moved the output: rel_l2 {rel:.3e}"

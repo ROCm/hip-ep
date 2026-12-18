@@ -756,6 +756,7 @@ void mlir::hip::buildRocMlirFusionPipeline(
   RocMlirChannelsLastPassOptions channelsLast;
   channelsLast.minSpatial = options.channelsLastMinSpatial;
   channelsLast.kyxc = options.channelsLastKyxc;
+  channelsLast.winogradStore = options.channelsLastWinogradStore;
   channelsLast.accelTypes.assign(options.channelsLastAccelTypes.begin(),
                                  options.channelsLastAccelTypes.end());
   addRocMlirFusionPasses(pm, fuseOptions, options.report, /*winograd=*/false,

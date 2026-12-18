@@ -569,7 +569,10 @@ def RocMlirChannelsLastPass
                "Element types the target runs on matrix cores (f16, ...); "
                "only these are stored channels-last">,
     Option<"vectorBytes", "vector-bytes", "int64_t", /*default=*/"16",
-           "Bytes of one vector load; channels must fill whole loads">
+           "Bytes of one vector load; channels must fill whole loads">,
+    Option<"winogradStore", "winograd-store", "bool", /*default=*/"false",
+           "A shape-class hip.winograd_conv read only by convolution kernels "
+           "stores its result channels-last (output_nhwc)">
   ];
   let dependentDialects = [
     "mlir::tensor::TensorDialect",

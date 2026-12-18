@@ -349,6 +349,31 @@ __device__ inline vec<half, 16> pack_wmma_fragment_gfx1151(vec<half, 8> x) {
   return interleave_wmma_fragment_gfx1151(x, permlanex16_swap_gfx1151(x));
 }
 
+// Regroup the D fragment's K interleave for the channels-last writeback: on
+// input lane l holds the 8 values at k = 2 * i + l / 16 of a 16-K block; on
+// output it holds the contiguous k = (l / 16) * 8 + i, so the store is one
+// b128 instead of 8 b16. The lane pair (l, l ^ 16) covers the same output
+// pixel: each lane sends the peer the half of its values that falls in the
+// peer's contiguous range, then interleaves even and odd k with v_perm. The
+// exchange is a cross-lane operation: both lanes of a pair must reach it.
+template <class T>
+__device__ inline vec<T, 8> regroup_wmma_k_rows_gfx1151(vec<T, 8> h, bool low) {
+  static_assert(sizeof(T) == 2, "regroup operates on 16-bit output types");
+  const auto hw = __builtin_bit_cast(vec<uint32_t, 4>, h);
+  const uint32_t p0 = permlanex16_word_gfx1151(low ? hw[2] : hw[0]);
+  const uint32_t p1 = permlanex16_word_gfx1151(low ? hw[3] : hw[1]);
+  const uint32_t e0 = low ? hw[0] : p0;
+  const uint32_t e1 = low ? hw[1] : p1;
+  const uint32_t o0 = low ? p0 : hw[2];
+  const uint32_t o1 = low ? p1 : hw[3];
+  vec<uint32_t, 4> r;
+  r[0] = __builtin_amdgcn_perm(o0, e0, 0x05040100u);
+  r[1] = __builtin_amdgcn_perm(o0, e0, 0x07060302u);
+  r[2] = __builtin_amdgcn_perm(o1, e1, 0x05040100u);
+  r[3] = __builtin_amdgcn_perm(o1, e1, 0x07060302u);
+  return __builtin_bit_cast(vec<T, 8>, r);
+}
+
 // A operand already in the native vec16 layout (read pre-arranged from LDS);
 // only the B operand needs the cross-lane pack.
 __device__ inline vec<float, 8> wmma_gfx1151(vec<half, 16> a, vec<half, 8> b,
@@ -586,8 +611,8 @@ __device__ inline bool winograd_full_tiles_k_in(bool k_whole, Ki ki,
 // index math keeps their general form, which the measured register
 // allocation depends on.
 template <index_int NW, bool FE, bool FT, bool FULL_TILES = false,
-          bool C16 = false, class F, class Output, class Input, class Weights,
-          class... Inputs>
+          bool C16 = false, bool OUT_NHWC = false, class F, class Output,
+          class Input, class Weights, class... Inputs>
 __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
                                        Inputs... inputs) {
   constexpr index_int CB = 16;
@@ -1216,6 +1241,62 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
   // the converted j=0/j=1 store pair), doubling the global_store count.
 
   static_assert(sizeof(out_type) == 2, "the stores are of 2-byte outputs");
+  static_assert(not OUT_NHWC or (FULL_TILES and KW == 1),
+                "the channels-last store is a shape-class store");
+  if constexpr (OUT_NHWC) {
+    // Channels-last output (the K stride is one element): the 8 K values a
+    // lane stores for an output pixel are contiguous, one b128 store per
+    // pixel. The epilogue runs on the lane's own K rows (the extra inputs
+    // are read at those rows) before the rows are regrouped, so it computes
+    // exactly what the channels-first store computes. With K a multiple of 8
+    // the block is whole or its first half: the regrouped lane's 8 rows are
+    // all in K or all outside.
+    const uint32_t out_bytes =
+        static_cast<uint32_t>(out_shape.element_space()) * sizeof(out_type);
+    const auto out_rsrc = make_oob_buffer_rsrc(out_data, out_bytes);
+    const index_int k_own = k_base + k_row_offset;
+#if HIP_WINOGRAD_GFX11
+    const index_int k_cont = k_base + (lane / 16) * 8;
+#else
+    const index_int k_cont = k_own;
+#endif
+    const bool k_ok = k_cont < out_c;
+    repeat_c<2>([&](auto i) {
+      repeat_c<2>([&](auto j) {
+        const index_int h_out = 2 * th_idx + index_int{i};
+        const index_int w_out = 2 * tw_idx + index_int{j};
+        auto in_vec8 = [&](const auto &inp) {
+          vec<std::remove_reference_t<decltype(inp[array<index_int, 4>{}])>, 8>
+              iv;
+          repeat_c<8>([&](auto ki) {
+            index_int k = k_own + index_int{ki} * k_row_stride;
+            // Rows past K (a half block) read a valid row; never stored.
+            if (k >= out_c)
+              k = out_c - 1;
+            iv[index_int{ki}] =
+                inp[array<index_int, 4>{n_idx, k, h_out, w_out}];
+          });
+          return iv;
+        };
+        const vec<PostInput, 8> yv = y[0][index_int{i} * 2 + index_int{j}];
+        const vec<out_type, 8> packed = f(yv, in_vec8(inputs)...);
+#if HIP_WINOGRAD_GFX11
+        const vec<out_type, 8> rows =
+            regroup_wmma_k_rows_gfx1151(packed, lane < 16);
+#else
+        const vec<out_type, 8> rows = packed;
+#endif
+        if (k_ok) {
+          const uint32_t voff =
+              (n_idx * sn + k_cont * sk + h_out * sh + w_out * sw) *
+              sizeof(out_type);
+          __builtin_amdgcn_raw_buffer_store_b128(
+              __builtin_bit_cast(vec<uint32_t, 4>, rows), out_rsrc, voff, 0, 0);
+        }
+      });
+    });
+    return;
+  }
   if constexpr (FULL_TILES) {
     // Every lane stores whole (j = 0, 1) pairs of its tile: one per K row
     // and output row, at voff (the lane's tile, first K row) + soff (the

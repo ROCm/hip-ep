@@ -86,8 +86,9 @@ void assignWinogradConfigs(ModuleOp module, llvm::raw_ostream *log) {
     } else {
       config = pickWinogradInstance(x[0], x[1], k, x[2], x[3]);
     }
-    // A residual conv runs a residual instance.
-    if (op.getResidual())
+    // A residual conv runs a residual instance. The channels-last store has
+    // instances for the same configurations.
+    if (op.getResidual() || op.getOutputNhwc())
       config = residualConfig(config, x[1]);
     op.setShapeClassAttr(BoolAttr::get(ctx, true));
     op.setWavesAttr(IntegerAttr::get(i64, config.waves));

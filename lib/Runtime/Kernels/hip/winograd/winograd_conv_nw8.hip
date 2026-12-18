@@ -15,6 +15,8 @@ constexpr HipWinogradInstance kInstances[] = {
     {true, false, Kind::ClassC16,
      hip_winograd_launch_instance<8, true, false, true, true>},
     {true, false, Kind::ResC16, hip_winograd_launch_res<8, true, false, true>},
+    {true, false, Kind::ClassC16Nhwc,
+     hip_winograd_launch_instance<8, true, false, true, true, true>},
 };
 } // namespace
 
