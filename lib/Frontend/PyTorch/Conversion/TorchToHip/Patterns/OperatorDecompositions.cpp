@@ -4,10 +4,10 @@
  */
 
 // An unregistered composite ATen op arrives from the importer as
-// `torch.operator "torch.aten.<name>"`. Each such op listed in
-// `loweredTorchOperators` is rewritten here into registered Torch ops, and the
-// dialect conversion then legalizes those ops with their existing lowerings.
-// Dtype, shape and runtime-support checks therefore stay in one place; if any
+// `torch.operator "torch.aten.<name>"`. The ops concat, _weight_norm and diff
+// (names listed in TorchOperators.cpp) are rewritten here into registered Torch
+// ops, and the dialect conversion then legalizes those ops with their existing
+// lowerings. Dtype and shape checks therefore stay in one place; if any
 // created op is rejected, the rewrite is rolled back and the original
 // `torch.operator` is reported as not legalized.
 //
@@ -20,9 +20,6 @@
 
 #include "Conversion/TorchToHip/Patterns.h"
 
-#include "hip/Dialect/Hip/IR/HipDialect.h"
-#include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Traits.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
@@ -36,17 +33,6 @@ using namespace mlir;
 namespace Torch = mlir::torch::Torch;
 
 namespace {
-
-// The `torch.operator` names this file lowers; the capability document
-// publishes the same list. Sorted.
-constexpr llvm::StringLiteral loweredTorchOperators[] = {
-    "aten._weight_norm",
-    "aten.argsort.stable",
-    "aten.concat",
-    "aten.diff",
-    "aten.sort.stable",
-    "aten.upsample_linear1d",
-    "aten.upsample_linear1d.vec"};
 
 Torch::ValueTensorType staticTorchTensor(Value value) {
   auto type = dyn_cast<Torch::ValueTensorType>(value.getType());
@@ -102,9 +88,7 @@ class ConcatOperatorLowering : public OpConversionPattern<Torch::OperatorOp> {
   LogicalResult
   matchAndRewrite(Torch::OperatorOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    if (!hip::pytorch::isAtenOperator(op, "aten.concat") ||
-        op->getNumOperands() != 2 || op->getNumResults() != 1 ||
-        op->getNumRegions() != 0 ||
+    if (!hip::pytorch::matchAtenOperator(op, "aten.concat", 2, 1) ||
         !isa<Torch::ListType>(op->getOperand(0).getType()))
       return failure();
     rewriter.replaceOpWithNewOp<Torch::AtenCatOp>(
@@ -121,9 +105,7 @@ class WeightNormOperatorLowering
   LogicalResult
   matchAndRewrite(Torch::OperatorOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    if (!hip::pytorch::isAtenOperator(op, "aten._weight_norm") ||
-        op->getNumOperands() != 3 || op->getNumResults() != 1 ||
-        op->getNumRegions() != 0)
+    if (!hip::pytorch::matchAtenOperator(op, "aten._weight_norm", 3, 1))
       return failure();
     Value v = op->getOperand(0);
     Value g = op->getOperand(1);
@@ -215,9 +197,7 @@ class DiffOperatorLowering : public OpConversionPattern<Torch::OperatorOp> {
   LogicalResult
   matchAndRewrite(Torch::OperatorOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    if (!hip::pytorch::isAtenOperator(op, "aten.diff") ||
-        op->getNumOperands() != 5 || op->getNumResults() != 1 ||
-        op->getNumRegions() != 0)
+    if (!hip::pytorch::matchAtenOperator(op, "aten.diff", 5, 1))
       return failure();
     Value self = op->getOperand(0);
     auto selfType = staticTorchTensor(self);
@@ -335,18 +315,6 @@ class DiffOperatorLowering : public OpConversionPattern<Torch::OperatorOp> {
 };
 
 } // namespace
-
-llvm::ArrayRef<llvm::StringLiteral>
-mlir::hip::pytorch::getLoweredTorchOperators() {
-  return loweredTorchOperators;
-}
-
-bool mlir::hip::pytorch::isAtenOperator(Torch::OperatorOp op,
-                                        llvm::StringRef name) {
-  llvm::StringRef actual = op.getName();
-  actual.consume_front("torch.");
-  return actual == name && llvm::is_contained(loweredTorchOperators, name);
-}
 
 void mlir::hip::pytorch::populateOperatorDecompositionPatterns(
     RewritePatternSet &patterns, const TypeConverter &converter) {

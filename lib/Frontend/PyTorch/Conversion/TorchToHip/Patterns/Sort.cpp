@@ -214,8 +214,9 @@ class ArgsortLowering : public OpConversionPattern<Torch::AtenArgsortOp> {
 };
 
 /// The pinned Torch dialect has no op for the `.stable` overloads, so they
-/// arrive as `torch.operator` (`torch.aten.sort.stable`). Operands are self,
-/// stable, dim, descending; `stable` is not read (see the file comment).
+/// arrive as `torch.operator "torch.aten.sort.stable"` (two results) or
+/// `"torch.aten.argsort.stable"` (one result). Operands are self, stable, dim,
+/// descending; `stable` is not read (see the file comment).
 class StableSortOperatorLowering
     : public OpConversionPattern<Torch::OperatorOp> {
   using OpConversionPattern::OpConversionPattern;
@@ -223,10 +224,9 @@ class StableSortOperatorLowering
   LogicalResult
   matchAndRewrite(Torch::OperatorOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    bool isSort = hip::pytorch::isAtenOperator(op, "aten.sort.stable");
-    bool isArgsort = hip::pytorch::isAtenOperator(op, "aten.argsort.stable");
-    if ((!isSort && !isArgsort) || op->getNumOperands() != 4 ||
-        op->getNumResults() != (isSort ? 2 : 1) || op->getNumRegions() != 0 ||
+    bool isSort = hip::pytorch::matchAtenOperator(op, "aten.sort.stable", 4, 2);
+    if ((!isSort &&
+         !hip::pytorch::matchAtenOperator(op, "aten.argsort.stable", 4, 1)) ||
         !isa<Torch::ValueTensorType>(op->getOperand(0).getType()))
       return failure();
 
