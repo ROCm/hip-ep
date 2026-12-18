@@ -17,7 +17,8 @@
 #ifndef HIPDNN_EP_RUNTIME_STATE_INTERNAL_H
 #define HIPDNN_EP_RUNTIME_STATE_INTERNAL_H
 
-#include "runtime_types.h"
+// The include path selects the real or mock runtime types.
+#include <runtime_types.h>
 // For hipdnn_output_allocator_t (the output_allocator field below). Acyclic:
 // hipdnn_ep_runtime.h only forward-declares RuntimeState; it does not include
 // this internal header.
@@ -430,16 +431,24 @@ struct RuntimeState {
 
   // QMoE expert slot cache (real/qmoe_expert_cache.cpp), created by the first
   // offloaded wrap_qmoe. Cleanup calls the destroy hook it installs, before the
-  // disk-resident views go away. A failed create or node registration is
-  // latched so later calls do not retry it.
+  // disk-resident views go away. Permanent expert-table or layout errors
+  // are latched across invocations.
   void *qmoe_expert_cache;
   void (*qmoe_expert_cache_destroy)(RuntimeState *state);
   bool qmoe_expert_cache_failed;
 
-  // Forecasts are consumed when this state places its first expert cache.
+  // Forecasts are reset at compute entry. The late pool forecast stays
+  // outstanding until that domain is allocated.
   size_t prefill_workspace_bytes;
   size_t pending_prefill_pool_bytes;
+  int prefill_pool_domain;
   size_t prefill_workspace_reserve_bytes;
+
+  void reset_prefill_forecast() {
+    prefill_workspace_bytes = 0;
+    pending_prefill_pool_bytes = 0;
+    prefill_pool_domain = -1;
+  }
 };
 
 // Every session-owned device transient (pools, workspace, op scratch) must be
@@ -453,9 +462,9 @@ size_t hipdnn_ep_direct_device_bytes(RuntimeState *state, void *ptr,
 size_t hipdnn_ep_direct_pool_bytes(RuntimeState *state, int domain);
 size_t hipdnn_ep_pending_pool_bytes(RuntimeState *state, size_t domain,
                                     size_t requested);
-size_t hipdnn_ep_pending_device_bytes(RuntimeState *state, void *ptr,
-                                      size_t capacity, size_t requested,
-                                      bool amortize);
+extern "C" int hipdnn_ep_state_reserve_qmoe_scratch(RuntimeState *state,
+                                                    size_t requested,
+                                                    size_t target);
 hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
                                         size_t size);
 hipError_t hipdnn_ep_state_device_free(RuntimeState *state, void *ptr);

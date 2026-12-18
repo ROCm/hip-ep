@@ -11,6 +11,8 @@
 
 namespace hipdnn_ep {
 
+constexpr size_t kExpertCacheDesktopReserve = size_t{1} << 30;
+
 constexpr size_t subtractAtMost(size_t bytes, size_t charge) {
   return bytes - std::min(bytes, charge);
 }
@@ -33,11 +35,25 @@ struct PrefillWorkspaceBudget {
   }
 };
 
-constexpr size_t workspaceGrowthSize(size_t capacity, size_t requested,
-                                     bool exact) {
-  if (exact || capacity > std::numeric_limits<size_t>::max() - capacity / 2)
-    return requested;
-  return std::max(requested, capacity + capacity / 2);
+struct WorkspaceGrowth {
+  size_t target;
+  size_t pending;
+};
+
+// Prioritize the requested size. Limit only the geometric growth above that
+// size, and count the net driver allocation after freeing the old buffer.
+constexpr WorkspaceGrowth
+planWorkspaceGrowth(size_t capacity, size_t requested, size_t reclaimable,
+                    size_t headroom = std::numeric_limits<size_t>::max()) {
+  if (requested <= capacity)
+    return {capacity, 0};
+  const size_t preferred =
+      capacity > std::numeric_limits<size_t>::max() - capacity / 2
+          ? requested
+          : std::max(requested, capacity + capacity / 2);
+  const size_t pending = std::max(requested - reclaimable,
+                                  std::min(preferred - reclaimable, headroom));
+  return {pending + reclaimable, pending};
 }
 
 } // namespace hipdnn_ep

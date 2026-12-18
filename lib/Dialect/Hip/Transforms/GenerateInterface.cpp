@@ -23,7 +23,7 @@
 #include "hip/artifact_abi.h"
 #include "hip/debug_log.h"
 #include "hip/flatbuffers_json.h"
-#include "hipdnn_ep_errors.h"
+#include "hip/runtime_status_abi.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"

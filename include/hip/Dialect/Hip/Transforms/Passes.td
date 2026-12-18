@@ -784,6 +784,11 @@ def WinogradGuardInputsPass
 
 def PlanPrefillWorkspacePass : Pass<"hip-plan-prefill-workspace", "mlir::ModuleOp"> {
   let summary = "Forecast late device allocations before expert placement";
+  let dependentDialects = [
+    "mlir::arith::ArithDialect",
+    "mlir::func::FuncDialect",
+    "mlir::memref::MemRefDialect"
+  ];
 }
 
 def PoolAllocsPass : Pass<"hip-pool-allocs", "mlir::func::FuncOp"> {

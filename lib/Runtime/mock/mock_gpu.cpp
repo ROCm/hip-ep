@@ -2,6 +2,7 @@
  * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
  * Licensed under the MIT License.
  */
+#include "hip/prefill_workspace_abi.h"
 #include "hipdnn_ep_runtime.h"
 #include "runtime_types.h"
 
@@ -2752,7 +2753,7 @@ int wrap_dequantize_linear(RuntimeState *state, const void *input,
   return 0;
 }
 
-extern "C" void hipdnn_ep_plan_graph_pool(RuntimeState *, size_t, size_t) {}
+extern "C" void hipdnn_ep_plan_graph_pool(RuntimeState *, int64_t, uint64_t) {}
 
 extern "C" void hipdnn_ep_plan_attention_workspace(RuntimeState *, int64_t,
                                                    int64_t, int64_t, int64_t,
@@ -2760,7 +2761,12 @@ extern "C" void hipdnn_ep_plan_attention_workspace(RuntimeState *, int64_t,
 
 extern "C" void hipdnn_ep_plan_indexer_workspace(RuntimeState *, int64_t,
                                                  int64_t, int64_t, int64_t,
-                                                 int64_t, int64_t) {}
+                                                 int64_t, int64_t, int64_t,
+                                                 int64_t) {}
+
+extern "C" void hipdnn_ep_plan_packed_indexer_workspace(RuntimeState *, int64_t,
+                                                        int64_t, int64_t,
+                                                        int64_t) {}
 
 int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
               const void *router_weights, const void *fc1_weights,

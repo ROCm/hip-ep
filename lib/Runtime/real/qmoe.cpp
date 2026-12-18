@@ -323,26 +323,6 @@ static int hipdnn_ep_qmoe_run(
                     (long long)expert_weight_bits, (long long)block_size,
                     (long long)elem_size);
 
-  if (expert_weight_bits != 2 && expert_weight_bits != 4) {
-    fprintf(stderr, "error: wrap_qmoe: expert_weight_bits must be 2 or 4\n");
-    return -1;
-  }
-  if (block_size < 32 || (block_size & (block_size - 1)) != 0) {
-    fprintf(stderr, "error: wrap_qmoe: block_size must be a power of two and "
-                    "at least 32\n");
-    return -1;
-  }
-  if (hidden_size <= 0 || inter_size <= 0 || num_experts <= 0 || k <= 0 ||
-      num_tokens <= 0 || elem_size <= 0) {
-    fprintf(
-        stderr,
-        "error: wrap_qmoe: invalid sizes (tokens=%lld hidden=%lld inter=%lld "
-        "experts=%lld k=%lld elem=%lld)\n",
-        (long long)num_tokens, (long long)hidden_size, (long long)inter_size,
-        (long long)num_experts, (long long)k, (long long)elem_size);
-    return -1;
-  }
-
   // Routing picks among the model's experts; everything after it indexes the
   // hook's slot rows instead.
   const int64_t routing_experts = num_experts;
@@ -376,10 +356,12 @@ static int hipdnn_ep_qmoe_run(
                                !fc1_zero_points && !fc2_zero_points,
                                fc1_bias || fc2_bias};
   const QMoEScratchLayout layout(shape, num_experts, hook != nullptr);
-  if (hipdnn_ep_state_ensure_qmoe_scratch(state, layout.total_scratch) != 0) {
+  if (const int status =
+          hipdnn_ep_state_ensure_qmoe_scratch(state, layout.total_scratch);
+      status != 0) {
     fprintf(stderr, "error: wrap_qmoe: ensure_qmoe_scratch(%zu) failed\n",
             layout.total_scratch);
-    return -1;
+    return status;
   }
   char *scratch_base =
       static_cast<char *>(hipdnn_ep_state_get_qmoe_scratch(state));
@@ -768,13 +750,29 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
               const void *correction_bias, int64_t routing_type,
               float routed_scaling_factor, float routing_norm_eps,
               const hipdnn_qmoe_offload_t *offload) {
+  // Both cache admission and execution use these dimensions to size scratch.
+  if (expert_weight_bits != 2 && expert_weight_bits != 4) {
+    fprintf(stderr, "error: wrap_qmoe: expert_weight_bits must be 2 or 4\n");
+    return offload ? flagFailure(state, -1) : -1;
+  }
+  if (block_size < 32 || (block_size & (block_size - 1)) != 0) {
+    fprintf(stderr, "error: wrap_qmoe: block_size must be a power of two and "
+                    "at least 32\n");
+    return offload ? flagFailure(state, -1) : -1;
+  }
+  if (hidden_size <= 0 || inter_size <= 0 || num_experts <= 0 || k <= 0 ||
+      num_tokens <= 0 || elem_size <= 0) {
+    fprintf(
+        stderr,
+        "error: wrap_qmoe: invalid sizes (tokens=%lld hidden=%lld inter=%lld "
+        "experts=%lld k=%lld elem=%lld)\n",
+        (long long)num_tokens, (long long)hidden_size, (long long)inter_size,
+        (long long)num_experts, (long long)k, (long long)elem_size);
+    return offload ? flagFailure(state, -1) : -1;
+  }
   const QMoEExpertHook *hook = nullptr;
   if (offload) {
     const void *tables[6] = {};
-    if (num_tokens <= 0 || hidden_size <= 0 || inter_size <= 0 || k <= 0 ||
-        block_size < 32 || (block_size & (block_size - 1)) != 0 ||
-        elem_size <= 0 || (expert_weight_bits != 2 && expert_weight_bits != 4))
-      return flagFailure(state, -1);
     const QMoEScratchShape shape{
         num_tokens,
         hidden_size,
