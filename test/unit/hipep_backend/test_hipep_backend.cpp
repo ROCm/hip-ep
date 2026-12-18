@@ -998,8 +998,8 @@ void testSupportedOps() {
         "a router's softmax, sort, sum and division");
   Tensor *indices = c.tensor(kI32, {3});
   check(supported(c.getRows(b, indices)), "f32 rows");
-  check(!supported(c.getRows(c.tensor(kF16, {256, 8}), indices)),
-        "no f16 rows (the lowering has none)");
+  check(supported(c.getRows(c.tensor(kF16, {256, 8}), indices)),
+        "f16 rows (a cache's), as f32");
   check(supported(c.getRows(c.tensor(kI32, {1, 8}), indices)),
         "i32 rows (positions of the rows a step keeps)");
   check(
