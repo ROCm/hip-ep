@@ -4,8 +4,8 @@
  */
 
 #include "hip/Conversion/HipToLLVM/Passes.h"
-#include "hip/Dialect/IR/HipDialect.h"
-#include "hip/Dialect/IR/RuntimeAccessOpInterface.h"
+#include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/IR/RuntimeAccessOpInterface.h"
 #include "mlir/IR/DialectRegistry.h"
 
 using namespace mlir;
@@ -44,10 +44,11 @@ void mlir::hip::registerRuntimeAccessOpInterfaceExternalModels(
     TopKOp::attachInterface<TopKAccess>(*ctx);
     attachAll<OrderedAccess, MulOp, MinOp, MaxOp, SubOp, GqaOp, NonZeroOp,
               AndOp, OrOp, NotOp, EqualOp, LessOp, WhereOp, ExpandOp, GatherOp,
+              BitwiseAndOp, BitwiseOrOp, BitwiseXorOp, BitwiseNotOp,
               GatherElementsOp, ScatterElementsOp, CumSumOp, GeluOp, SigmoidOp,
               TanhOp, SoftplusOp, SwishOp, SqrtOp, ReciprocalOp, ReduceMeanOp,
-              ReduceSumOp, RmsNormOp, SkipRmsNormOp, RopeOp, MatmulOp,
-              MatMulNBitsOp, QMoEOp, MiopenSoftmaxOp, ScaledMaskedSoftmaxOp>(
-        ctx);
+              ReduceSumOp, RmsNormOp, SkipRmsNormOp, SkipLayerNormOp, RopeOp,
+              MatmulOp, MatMulNBitsOp, QMoEOp, MiopenSoftmaxOp,
+              ScaledMaskedSoftmaxOp, ReverseOp, ConcatOp>(ctx);
   });
 }

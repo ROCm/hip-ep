@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <google/protobuf/util/json_util.h>
 #include <set>
+#include <string_view>
 
 // Determine default backend based on compile-time configuration
 #if MORPHIZEN_ENABLE_ONNX_BACKEND
@@ -407,6 +408,8 @@ MorphiZenEP::GetCapability(OrtGraphWrapper &graph_viewer,
   //   2. env param XLNX_ABI_2_0_CLONE_EXTERNAL_DATA_THRESHOLD    (process-wide)
   //   3. default 127                                              (fallback)
   IRConverterConfig ir_config;
+  ir_config.omit_producerless_main_graph_outputs =
+      std::string_view(backend_ir) == morphizen::kMLIRBackend;
   ir_config.external_data_threshold = static_cast<size_t>(
       ENV_PARAM(XLNX_ABI_2_0_CLONE_EXTERNAL_DATA_THRESHOLD));
   if (provider_options_.count("XLNX_model_clone_external_data_threshold")) {

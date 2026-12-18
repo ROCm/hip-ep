@@ -4,6 +4,8 @@
  */
 
 #include "OnnxToHipUtils.h"
+#include "hip/Dialect/Hip/IR/QMoEUtils.h"
+#include "hip/qmoe_abi.h"
 
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -31,6 +33,7 @@ struct SigmoidBiasRouting {
   mlir::Value logits;         // fp32 router logits
   mlir::Value correctionBias; // [num_experts] fp32
   float scale;                // routed_scaling_factor
+  float normEps;              // routing_norm_eps
 };
 
 //===----------------------------------------------------------------------===//
@@ -187,23 +190,22 @@ static mlir::LogicalResult convertQMoE(mlir::Operation *op,
                                 ? activationTypeStrAttr
                                 : rewriter.getStringAttr("relu");
 
-  // Runtime kernels support fp16 activations with 2-bit or 4-bit experts.
-  if (!mlir::getElementTypeOrSelf(input.getType()).isF16() ||
-      (expertWeightBitsAttr.getInt() != 2 &&
-       expertWeightBitsAttr.getInt() != 4)) {
-    return rewriter.notifyMatchFailure(
-        op, "QMoE: only fp16 input with expert_weight_bits=2 or 4 is "
-            "supported");
-  }
+  if (expertWeightBitsAttr.getInt() != 2 && expertWeightBitsAttr.getInt() != 4)
+    return rewriter.notifyMatchFailure(op,
+                                       "QMoE requires 2-bit or 4-bit experts");
 
-  // wrap_qmoe rejects every other combination at runtime.
   const int64_t swigluFusion = swigluFusionAttr.getInt();
-  if (swigluFusion != 1 &&
-      !(swigluFusion == 0 && activationTypeAttr.getValue() == "relu2")) {
-    return rewriter.notifyMatchFailure(
-        op, "QMoE: only swiglu_fusion=1, or swiglu_fusion=0 with "
-            "activation_type=relu2, is supported");
-  }
+  if (!hip_ep::findQMoEActivation(activationTypeAttr.getValue(), swigluFusion))
+    return rewriter.notifyMatchFailure(op, [&](Diagnostic &diag) {
+      diag << "unsupported QMoE activation_type/swiglu_fusion combination: "
+           << activationTypeAttr.getValue() << "/" << swigluFusion;
+    });
+  StringRef layoutError = checkQMoEOperandLayout(
+      fc1Weights, swigluFusion,
+      {input, op->getResult(0), fc1Scales, fc2Scales, fc1Bias, fc2Bias,
+       sigmoid ? Value{} : routerProbs, sigmoid ? Value{} : routerWeights});
+  if (!layoutError.empty())
+    return rewriter.notifyMatchFailure(op, layoutError);
 
   // weights_prepacked (ORT default -1): 0 is the schema [E, N, K/pack]
   // layout, and -1 / 1 are EP-defined. This EP's default layout is the schema
@@ -254,8 +256,7 @@ static mlir::LogicalResult convertQMoE(mlir::Operation *op,
           mlir::dyn_cast<mlir::RankedTensorType>(fc1Weights.getType());
       fc1Type && fc1Type.getRank() == 3 && !fc1Type.isDynamicDim(1)) {
     const int64_t fusion = swigluFusion == 1 ? 2 : 1;
-    if (fc1Type.getDimSize(1) % fusion == 0)
-      intermediate = fc1Type.getDimSize(1) / fusion;
+    intermediate = fc1Type.getDimSize(1) / fusion;
   }
 
   if (!validatePackedShape(fc1Weights, fc1ZeroPoints, hidden) ||
@@ -269,12 +270,14 @@ static mlir::LogicalResult convertQMoE(mlir::Operation *op,
   mlir::Value correctionBias;
   auto routingTypeAttr = rewriter.getStringAttr("softmax");
   auto scaleAttr = rewriter.getF32FloatAttr(1.0f);
+  auto normEpsAttr = rewriter.getF32FloatAttr(0.0f);
   if (sigmoid) {
     routerProbs = sigmoid->logits;
     routerWeights = mlir::Value{};
     correctionBias = sigmoid->correctionBias;
     routingTypeAttr = rewriter.getStringAttr("sigmoid_bias");
     scaleAttr = rewriter.getF32FloatAttr(sigmoid->scale);
+    normEpsAttr = rewriter.getF32FloatAttr(sigmoid->normEps);
   }
 
   auto rt = mlir::cast<mlir::RankedTensorType>(op->getResult(0).getType());
@@ -289,7 +292,7 @@ static mlir::LogicalResult convertQMoE(mlir::Operation *op,
       correctionBias, init, expertWeightBitsAttr, kAttr, blockSizeAttr,
       normalizeAttr, swigluFusionAttr, useSparseAttr, activationAlphaAttr,
       activationBetaAttr, swigluLimitAttr, activationTypeAttr, routingTypeAttr,
-      scaleAttr);
+      scaleAttr, normEpsAttr);
   rewriter.replaceOp(op, hipOp->getResults());
   return mlir::success();
 }
@@ -310,7 +313,7 @@ static mlir::LogicalResult convertQMoE(mlir::Operation *op,
 //   %sel = onnx.Add(%s, %bias)                         // %bias: [E] fp32
 //   %v, %idx = onnx.TopK(%sel, k)
 //   %g   = onnx.GatherElements(%s, %idx)  {axis = -1}
-//   %w   = onnx.Mul(onnx.Div(%g, onnx.ReduceSum(%g, [-1])), c)
+//   %w   = onnx.Mul(onnx.Div(%g, onnx.ReduceSum(%g, [-1]) [+ eps]), c)
 //   %rp  = onnx.ScatterElements(Expand(-inf), %idx, Expand(1.0))
 //   %rw  = onnx.ScatterElements(Expand(0.0), %idx, onnx.Cast(%w))
 //   %y   = onnx.Custom "QMoE"(%x, Reshape(%rp), ..., Reshape(%rw))
@@ -318,7 +321,7 @@ static mlir::LogicalResult convertQMoE(mlir::Operation *op,
 // After:
 //   %y = hip.qmoe(%ctx) ins(%x, %logits, ...) correction_bias(%bias : ...)
 //            {routing_type = "sigmoid_bias", routed_scaling_factor = c,
-//             normalize_routing_weights = 1}
+//             routing_norm_eps = eps, normalize_routing_weights = 1}
 //
 // The router MatMul is kept as is, so selection still sees fp32 logits.
 
@@ -440,6 +443,26 @@ static bool isLastAxisKeepdimsSum(mlir::Operation *r, mlir::Value x) {
   return axis && isLastAxis(*axis, rankOf(x));
 }
 
+/// Splits a `sum + eps` weight denominator into the sum and a non-negative
+/// constant eps, which the routing kernel adds back. A denominator without
+/// one comes back whole with eps = 0.
+static std::pair<mlir::Value, float> splitNormEps(mlir::Value denom) {
+  mlir::Operation *add = defOf(denom, "onnx.Add");
+  if (!add)
+    return {denom, 0.0f};
+  mlir::Value sum = add->getOperand(0);
+  mlir::Value epsValue = add->getOperand(1);
+  if (!getSplatFloat(epsValue))
+    std::swap(sum, epsValue);
+  std::optional<double> eps = getSplatFloat(epsValue);
+  if (!eps)
+    return {denom, 0.0f};
+  const float normEps = static_cast<float>(*eps);
+  if (!std::isfinite(normEps) || normEps < 0.0f)
+    return {denom, 0.0f};
+  return {sum, normEps};
+}
+
 struct QMoESigmoidRoutingFold : public mlir::RewritePattern {
   QMoESigmoidRoutingFold(mlir::MLIRContext *ctx)
       : RewritePattern("onnx.Custom", /*benefit=*/2, ctx) {}
@@ -513,11 +536,12 @@ struct QMoESigmoidRoutingFold : public mlir::RewritePattern {
     if (!scale || !std::isfinite(*scale) || !div)
       return rewriter.notifyMatchFailure(op, "weights are not s / sum * c");
     mlir::Value gathered = div->getOperand(0);
+    auto [sum, normEps] = splitNormEps(div->getOperand(1));
     mlir::Operation *gather = defOf(gathered, "onnx.GatherElements");
     if (!gather || gather->getOperand(0) != sig ||
         gather->getOperand(1) != idx ||
         !isLastAxis(getIntAttrOr(gather, "axis", 0), rankOf(sig)) ||
-        !isLastAxisKeepdimsSum(div->getOperand(1).getDefiningOp(), gathered))
+        !isLastAxisKeepdimsSum(sum.getDefiningOp(), gathered))
       return rewriter.notifyMatchFailure(
           op, "weights are not the normalized sigmoid of the selection");
 
@@ -544,7 +568,8 @@ struct QMoESigmoidRoutingFold : public mlir::RewritePattern {
                 inputTy.getDimSize(inputTy.getRank() - 1))
       return rewriter.notifyMatchFailure(op, "logits rows != input tokens");
 
-    SigmoidBiasRouting routing{logits, bias, static_cast<float>(*scale)};
+    SigmoidBiasRouting routing{logits, bias, static_cast<float>(*scale),
+                               normEps};
     mlir::Operation *probsRoot = probsIn.getDefiningOp();
     mlir::Operation *weightsRoot = weightsIn.getDefiningOp();
     if (mlir::failed(convertQMoE(op, rewriter, &routing)))

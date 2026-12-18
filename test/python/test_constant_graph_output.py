@@ -3,7 +3,7 @@
 # Licensed under the MIT License.
 #
 
-"""The compile must not abort on a constant/initializer graph output.
+"""The fused ABI must omit graph outputs that ORT serves directly.
 
 A graph output that is a bare constant initializer (e.g. an Identity(constant)
 that ORT constant folding collapses to a producerless graph output, as in
@@ -16,9 +16,8 @@ either FATAL (cannot find producer / meta_def output mismatch) or segfault while
 building the fused-function return.
 
 The surface under test is compile-time (fusion + metadata build), which runs
-during session creation. The worker only creates the session. Session creation
-is driven in a child process so a glog CHECK abort (a regression) doesn't take
-down the pytest runner.
+during session creation, and inference for directly forwarded graph inputs.
+Both run in a child process so a glog CHECK abort doesn't take down pytest.
 """
 
 import os
@@ -71,10 +70,21 @@ def _build_model(path: Path) -> None:
     onnx.save(model, str(path))
 
 
-# Child-process worker: register the EP, open a session. Session creation drives
-# the level-1 pass (fuse_graph + build_metadata_json); reaching
-# "SESSION_CREATED_OK" proves the constant graph output did not abort the fuse or
-# the metadata build.
+def _build_passthrough_model(path: Path) -> None:
+    # A rank-2 graph input returned verbatim precedes the rank-3 fused input.
+    # The latter is also returned directly, but must remain a fused input.
+    state = helper.make_tensor_value_info("state", TensorProto.INT64, [1, 2])
+    inp = helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 2, 4])
+    out = helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 2, 4])
+    relu = helper.make_node("Relu", ["input"], ["output"], name="relu")
+    graph = helper.make_graph(
+        [relu], "passthrough_outputs", [state, inp], [state, out, inp]
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    model.ir_version = 10
+    onnx.save(model, str(path))
+
+
 _WORKER = textwrap.dedent(
     """
     import sys
@@ -91,24 +101,40 @@ _WORKER = textwrap.dedent(
         sys.exit(3)
 
     so = ort.SessionOptions()
+    passthrough = "--passthrough" in sys.argv[3:]
+    if passthrough:
+        so.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
     so.add_provider_for_devices(devices, {"profile": "hip"})
     sess = ort.InferenceSession(model_path, sess_options=so)
     print("SESSION_CREATED_OK")
+    if passthrough:
+        import numpy as np
+
+        state = np.array([[11, 42]], dtype=np.int64)
+        inp = np.arange(-4, 4, dtype=np.float32).reshape(1, 2, 4)
+        forwarded_state, output, forwarded_input = sess.run(
+            None, {"state": state, "input": inp}
+        )
+        np.testing.assert_array_equal(forwarded_state, state)
+        np.testing.assert_array_equal(output, np.maximum(inp, 0))
+        np.testing.assert_array_equal(forwarded_input, inp)
+        print("INFERENCE_OK")
     """
 )
 
 
-def _run_worker(model_path: Path):
+def _run_worker(model_path: Path, *, passthrough: bool = False):
     env = dict(os.environ)
-    # Leave strict off so a soft CPU fallback is not turned into an abort --
-    # the only abort source we test for is a (regressed) compile-time CHECK.
-    env["HIPDNN_EP_STRICT"] = "0"
+    env["HIPDNN_EP_STRICT"] = "1" if passthrough else "0"
     dist_bin = REPO_ROOT / "install" / "dist" / "bin"
     therock_bin = REPO_ROOT / "install" / "therock" / "bin"
     env["THEROCK_DIST"] = str(REPO_ROOT / "install" / "therock")
     env["PATH"] = f"{dist_bin};{therock_bin};" + env.get("PATH", "")
+    cmd = [sys.executable, "-c", _WORKER, str(model_path), str(EP_DLL)]
+    if passthrough:
+        cmd.append("--passthrough")
     return subprocess.run(
-        [sys.executable, "-c", _WORKER, str(model_path), str(EP_DLL)],
+        cmd,
         capture_output=True,
         text=True,
         env=env,
@@ -138,3 +164,12 @@ def test_compiles_constant_graph_output(model_path):
     assert "SESSION_CREATED_OK" in proc.stdout, (
         f"session creation did not complete:\nrc={proc.returncode}\n{combined}"
     )
+
+
+@pytest.mark.skipif(not EP_DLL.exists(), reason="EP DLL not built — run build.py")
+def test_runs_with_passthrough_graph_outputs(tmp_path):
+    model_path = tmp_path / "passthrough.onnx"
+    _build_passthrough_model(model_path)
+    proc = _run_worker(model_path, passthrough=True)
+    combined = proc.stdout + "\n" + proc.stderr
+    assert proc.returncode == 0 and "INFERENCE_OK" in proc.stdout, combined

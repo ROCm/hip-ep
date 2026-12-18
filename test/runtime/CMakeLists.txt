@@ -46,6 +46,12 @@ target_include_directories(test-transient-arena PRIVATE
 add_test(NAME TransientArenaUnitTest COMMAND test-transient-arena)
 set_target_properties(test-transient-arena PROPERTIES FOLDER "runtime-tests")
 
+add_executable(test-qmoe-lcnu test_qmoe_lcnu.cpp)
+target_compile_features(test-qmoe-lcnu PRIVATE cxx_std_17)
+target_include_directories(test-qmoe-lcnu PRIVATE ${CMAKE_SOURCE_DIR}/lib/Runtime/real)
+add_test(NAME QMoELcnuUnitTest COMMAND test-qmoe-lcnu)
+set_target_properties(test-qmoe-lcnu PROPERTIES FOLDER "runtime-tests")
+
 # GQA offline autotune tests are GPU-free: they link the real embedded table
 # (lut/gfx1151.fb) and drive the same resolver that ships in
 # custom_kernels_<arch>, through the exported extern "C" shims. The resolver's
@@ -137,3 +143,27 @@ add_test(NAME MatMulNBitsAutotuneUnitTest COMMAND test-matmul-nbits-autotune)
 set_tests_properties(MatMulNBitsAutotuneUnitTest PROPERTIES
     ENVIRONMENT "HIPDNN_EP_MATMUL_NBITS_ARCH=gfx1151")
 set_target_properties(test-matmul-nbits-autotune PROPERTIES FOLDER "runtime-tests")
+
+# Host-only tests link real wrappers against counted native/HIP boundaries.
+# They test validation and routing, not GPU arithmetic or model execution.
+foreach(_op IN ITEMS paged_attention floor)
+  string(REPLACE "_" "-" _target "${_op}")
+  add_executable(test-${_target}-runtime
+      test_${_op}_runtime.cpp
+      ${CMAKE_SOURCE_DIR}/lib/Runtime/real/${_op}.cpp)
+  target_compile_features(test-${_target}-runtime PRIVATE cxx_std_17)
+  target_compile_definitions(test-${_target}-runtime PRIVATE HIPDNN_EP_RT_NO_EXPORT)
+  target_include_directories(test-${_target}-runtime BEFORE PRIVATE
+      ${CMAKE_SOURCE_DIR}/lib/Runtime/mock
+      ${CMAKE_SOURCE_DIR}/lib/Runtime
+      ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/include
+      ${CMAKE_SOURCE_DIR}/include)
+  set_target_properties(test-${_target}-runtime PROPERTIES FOLDER "runtime-tests")
+endforeach()
+add_test(NAME PagedAttentionRuntimeUnitTest COMMAND test-paged-attention-runtime)
+add_test(NAME FloorRuntimeUnitTest COMMAND test-floor-runtime)
+
+# The K-quant, Q8_1 and token-major GQA custom kernels, on a GPU.
+if(HIPDNN_EP_BUILD_GGML AND NOT BUILD_MOCK_RUNTIME)
+  add_subdirectory(custom_kernels)
+endif()

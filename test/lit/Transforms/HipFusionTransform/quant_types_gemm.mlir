@@ -71,15 +71,15 @@ func.func @qgemm(%ctx: !hip.context,
 
 // -----
 
-// The bias-free gemm is a plain matmul, so it becomes hip.matmul and only A, B
-// and the result carry quant types. A ui8 activation also exercises the
+// A gemm without a C stays hip.gemm (only a row-bias gemm becomes hip.matmul),
+// and only A, B and the result carry quant types. A ui8 activation also exercises the
 // unsigned zero-point read.
 // CHECK-LABEL: func.func @qgemm_no_bias
 // CHECK-SAME:  (%[[CTX:.*]]: !hip.context, %[[A:.*]]: tensor<16x64xui8>, %[[B:.*]]: tensor<64x8xi8>) -> tensor<16x8xui8> {
 // CHECK-NEXT:    %[[QA:.*]] = hip.storage_cast %[[A]] : tensor<16x64xui8> to tensor<16x64x!quant.uniform<u8:f32, 5.000000e-01:128>>
 // CHECK-NEXT:    %[[QB:.*]] = hip.storage_cast %[[B]] : tensor<64x8xi8> to tensor<64x8x!quant.uniform<i8:f32, 2.500000e-01:-3>>
 // CHECK-NEXT:    %[[INIT:.*]] = tensor.empty() : tensor<16x8x!quant.uniform<u8:f32, 1.250000e-01:200>>
-// CHECK-NEXT:    %[[MM:.*]] = hip.matmul(%[[CTX]]) ins(%[[QA]], %[[QB]] : {{.*}}) outs(%[[INIT]] : tensor<16x8x!quant.uniform<u8:f32, 1.250000e-01:200>>) : tensor<16x8x!quant.uniform<u8:f32, 1.250000e-01:200>>
+// CHECK-NEXT:    %[[MM:.*]] = hip.gemm(%[[CTX]]) ins(%[[QA]], %[[QB]] : {{.*}}) outs(%[[INIT]] : tensor<16x8x!quant.uniform<u8:f32, 1.250000e-01:200>>) {{.*}}: tensor<16x8x!quant.uniform<u8:f32, 1.250000e-01:200>>
 // CHECK-NEXT:    %[[OUT:.*]] = hip.storage_cast %[[MM]] : tensor<16x8x!quant.uniform<u8:f32, 1.250000e-01:200>> to tensor<16x8xui8>
 // CHECK-NEXT:    return %[[OUT]] : tensor<16x8xui8>
 // CHECK-NEXT:  }

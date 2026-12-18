@@ -2,10 +2,13 @@
  * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
  * Licensed under the MIT License.
  *
- * Standalone unit test for hip_cast with bf16 on one side of the cast.
+ * Standalone unit test for hip_cast with bf16 on one side of the cast, and
+ * for integer <-> integer casts.
  *
- * Covers bf16 <-> {f32, f16, f64, i64, i32, i16, i8, u8} (16 pairs) and the
- * three "unsupported" exits of the bf16 dispatch. Every output is compared
+ * Covers bf16 <-> {f32, f16, f64, i64, i32, i16, i8, u8} (16 pairs), every
+ * pair of distinct {i64, i32, i16, i8, u8} (20 pairs, two's-complement
+ * truncation or extension) and the three "unsupported" exits of the dispatch
+ * (f64 -> i8 has no path at all). Every output is compared
  * bit-exactly with a CPU reference computed in this file with plain integer
  * bit operations; it does not use the HIP conversion intrinsics the kernel
  * uses.
@@ -32,6 +35,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -231,11 +235,45 @@ void store_from_float(int dtype, std::vector<uint8_t>& out, int64_t i,
   }
 }
 
+bool is_integer(int dtype) {
+  return dtype == kI64 || dtype == kI32 || dtype == kI16 || dtype == kI8 ||
+         dtype == kU8;
+}
+
+int64_t load_as_int64(int dtype, const std::vector<uint8_t>& in, int64_t i) {
+  switch (dtype) {
+  case kI64: return get<int64_t>(in, i);
+  case kI32: return get<int32_t>(in, i);
+  case kI16: return get<int16_t>(in, i);
+  case kI8: return get<int8_t>(in, i);
+  case kU8: return get<uint8_t>(in, i);
+  default: std::abort();
+  }
+}
+
+// Keeps the low bits (two's complement), as ONNX Cast and torch .to().
+void store_from_int64(int dtype, std::vector<uint8_t>& out, int64_t i,
+                      int64_t v) {
+  const uint64_t bits = static_cast<uint64_t>(v);
+  switch (dtype) {
+  case kI64: put<int64_t>(out, i, v); break;
+  case kI32: put<uint32_t>(out, i, static_cast<uint32_t>(bits)); break;
+  case kI16: put<uint16_t>(out, i, static_cast<uint16_t>(bits)); break;
+  case kI8: put<uint8_t>(out, i, static_cast<uint8_t>(bits)); break;
+  case kU8: put<uint8_t>(out, i, static_cast<uint8_t>(bits)); break;
+  default: std::abort();
+  }
+}
+
 std::vector<uint8_t> reference(int src, int dst, const std::vector<uint8_t>& in,
                                int64_t n) {
   std::vector<uint8_t> out(static_cast<size_t>(n * dtype_size(dst)));
   for (int64_t i = 0; i < n; ++i) {
-    store_from_float(dst, out, i, load_as_float(src, in, i));
+    if (is_integer(src) && is_integer(dst)) {
+      store_from_int64(dst, out, i, load_as_int64(src, in, i));
+    } else {
+      store_from_float(dst, out, i, load_as_float(src, in, i));
+    }
   }
   return out;
 }
@@ -684,6 +722,124 @@ bool run_unsupported_case(int src, int dst, hipStream_t stream) {
   return pass;
 }
 
+bool run_f64_to_bool_case(hipStream_t stream) {
+  const std::string name = "f64_to_bool_nonzero_precision";
+  ResultRow result(name);
+  const double input[] = {0.0,
+                          -0.0,
+                          std::numeric_limits<double>::denorm_min(),
+                          -std::numeric_limits<double>::denorm_min(),
+                          std::numeric_limits<double>::infinity(),
+                          std::numeric_limits<double>::quiet_NaN()};
+  constexpr uint8_t expected[] = {0, 0, 1, 1, 1, 1};
+  DeviceBytes d_in(sizeof(input));
+  DeviceBytes d_out(sizeof(expected));
+  HIP_CHECK(hipMemcpy(d_in.get(), input, sizeof(input), hipMemcpyHostToDevice));
+  const int status = hip_cast(reinterpret_cast<void *>(stream), d_in.get(),
+                              d_out.get(), 6, kF64, HIP_DTYPE_BOOL);
+  if (status != 0) {
+    std::cout << "FAIL " << name << " hip_cast returned " << status << '\n';
+    result.finish(false);
+    return false;
+  }
+  HIP_CHECK(hipStreamSynchronize(stream));
+  const std::vector<uint8_t> output = download(d_out.get(), sizeof(expected));
+  const bool pass = std::equal(output.begin(), output.end(), expected);
+  std::cout << (pass ? "PASS " : "FAIL ") << name << '\n';
+  result.finish(pass);
+  return pass;
+}
+
+// uint16 reaches cast-to-bool through its own branch, not the shared dtype
+// dispatch, so it needs its own case.
+bool run_u16_to_bool_case(hipStream_t stream) {
+  const std::string name = "u16_to_bool_nonzero";
+  ResultRow result(name);
+  const uint16_t input[] = {0, 1, 255, 256, 32768, 65535};
+  constexpr uint8_t expected[] = {0, 1, 1, 1, 1, 1};
+  DeviceBytes d_in(sizeof(input));
+  DeviceBytes d_out(sizeof(expected));
+  HIP_CHECK(hipMemcpy(d_in.get(), input, sizeof(input), hipMemcpyHostToDevice));
+  const int status = hip_cast(reinterpret_cast<void *>(stream), d_in.get(),
+                              d_out.get(), 6, kU16, HIP_DTYPE_BOOL);
+  if (status != 0) {
+    std::cout << "FAIL " << name << " hip_cast returned " << status << '\n';
+    result.finish(false);
+    return false;
+  }
+  HIP_CHECK(hipStreamSynchronize(stream));
+  const std::vector<uint8_t> output = download(d_out.get(), sizeof(expected));
+  const bool pass = std::equal(output.begin(), output.end(), expected);
+  std::cout << (pass ? "PASS " : "FAIL ") << name << '\n';
+  result.finish(pass);
+  return pass;
+}
+
+template <typename Src, typename Dst>
+bool run_bool_case(hipStream_t stream, const std::string &name, int src_dtype,
+                   int dst_dtype, const std::vector<Src> &input,
+                   const std::vector<Dst> &expected) {
+  ResultRow result(name);
+  DeviceBytes d_in(input.size() * sizeof(Src));
+  DeviceBytes d_out(expected.size() * sizeof(Dst));
+  HIP_CHECK(hipMemcpy(d_in.get(), input.data(), input.size() * sizeof(Src),
+                      hipMemcpyHostToDevice));
+  const int status =
+      hip_cast(reinterpret_cast<void *>(stream), d_in.get(), d_out.get(),
+               static_cast<int64_t>(input.size()), src_dtype, dst_dtype);
+  if (status != 0) {
+    std::cout << "FAIL " << name << " hip_cast returned " << status << '\n';
+    result.finish(false);
+    return false;
+  }
+  HIP_CHECK(hipStreamSynchronize(stream));
+  const std::vector<uint8_t> raw =
+      download(d_out.get(), expected.size() * sizeof(Dst));
+  const bool pass = std::memcmp(raw.data(), expected.data(), raw.size()) == 0;
+  std::cout << (pass ? "PASS " : "FAIL ") << name << '\n';
+  result.finish(pass);
+  return pass;
+}
+
+// Cast to bool is x != 0 for every source dtype, and a bool source (stored as
+// uint8) casts to the byte and floating-point types by value.
+bool run_bool_cases(hipStream_t stream) {
+  const std::vector<uint8_t> mask = {0, 1, 1, 1, 1, 0, 1, 1};
+  bool pass = run_bool_case<float, uint8_t>(
+      stream, "f32_to_bool", kF32, HIP_DTYPE_BOOL,
+      {0.0f, -0.0f, 2.5f, std::numeric_limits<float>::quiet_NaN(), 1e-30f,
+       -1.0f, 0.5f, 0.0f},
+      {0, 0, 1, 1, 1, 1, 1, 0});
+  pass = run_bool_case<int64_t, uint8_t>(
+             stream, "i64_to_bool", kI64, HIP_DTYPE_BOOL,
+             {0, 1, 5, 256, int64_t{1} << 40, 0, -3, 0}, {0, 1, 1, 1, 1, 0, 1, 0}) &&
+         pass;
+  pass = run_bool_case<int32_t, uint8_t>(
+             stream, "i32_to_bool", kI32, HIP_DTYPE_BOOL,
+             {0, 1, 5, 256, 65536, 0, -3, 0}, {0, 1, 1, 1, 1, 0, 1, 0}) &&
+         pass;
+  pass = run_bool_case<uint8_t, uint8_t>(
+             stream, "u8_to_bool", kU8, HIP_DTYPE_BOOL,
+             {0, 1, 5, 255, 128, 0, 2, 0}, {0, 1, 1, 1, 1, 0, 1, 0}) &&
+         pass;
+  pass = run_bool_case<uint8_t, uint8_t>(stream, "bool_to_u8", kU8, kU8, mask,
+                                         mask) &&
+         pass;
+  pass = run_bool_case<uint8_t, int8_t>(
+             stream, "bool_to_i8", kU8, kI8, mask,
+             {0, 1, 1, 1, 1, 0, 1, 1}) &&
+         pass;
+  pass = run_bool_case<uint8_t, double>(
+             stream, "bool_to_f64", kU8, kF64, mask,
+             {0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0}) &&
+         pass;
+  pass = run_bool_case<int16_t, double>(
+             stream, "i16_to_f64", kI16, kF64, {0, -1, 300, -32768},
+             {0.0, -1.0, 300.0, -32768.0}) &&
+         pass;
+  return pass;
+}
+
 struct Size {
   int64_t n;
   int min_coverage;
@@ -725,6 +881,13 @@ int main(int argc, char** argv) {
     pairs.push_back({kBF16, other});
     pairs.push_back({other, kBF16});
   }
+  for (int src : {kI64, kI32, kI16, kI8, kU8}) {
+    for (int dst : {kI64, kI32, kI16, kI8, kU8}) {
+      if (src != dst) {
+        pairs.push_back({src, dst});
+      }
+    }
+  }
 
   // The three -1 exits of launch_cast_bf16: unsupported output dtype,
   // unsupported input dtype, and neither side bf16.
@@ -745,7 +908,9 @@ int main(int argc, char** argv) {
 
   hipStream_t stream = nullptr;
   HIP_CHECK(hipStreamCreate(&stream));
-  bool all_pass = true;
+  bool all_pass = run_f64_to_bool_case(stream);
+  all_pass = run_u16_to_bool_case(stream) && all_pass;
+  all_pass = run_bool_cases(stream) && all_pass;
   for (size_t p = 0; p < pairs.size(); ++p) {
     for (const Size& size : kSizes) {
       if (size.min_coverage > coverage) {
