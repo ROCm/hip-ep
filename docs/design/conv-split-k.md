@@ -70,6 +70,45 @@ the fp16 ladder chose.
   splits. A 1x1 convolution reaches the WMMA split path only when the 1x1 kernel
   rejects it (for example a reduction that is not a multiple of 8, or stride 2).
 
+## 3x3 window kernel (fp16)
+
+`conv_window3x3_kernel` splits over input channels too, through `sliceSplit`,
+but with its own target:
+
+- It applies when the grid is at most one block per CU, as `planFp16Split`.
+- The target is the number of blocks the device holds at once (`held`: CUs / 2
+  times the blocks one WGP holds, from the kernel's VGPRs and LDS), or twice the
+  grid if that is more, so a split always has at least two slices.
+- A slice keeps at least 32 input channels (`kWin3MinSliceCin`), and a chunk is
+  a multiple of 16 channels.
+
+The slices read disjoint parts of the filter, so the split adds blocks without
+adding filter traffic. Measured on the same 40-CU gfx1151 with hipGraph replay,
+each pair interleaved in one process, median of three runs (one in reverse
+order), on 7 model layers and a 48-shape grid of small maps (N 1-2, Cin 128 and
+256, Cout 64 and 128, square maps of 8 to 48):
+
+| Shape | Blocks | Held | Slices | Slices at two blocks per CU | Speedup over that |
+|---|---|---|---|---|---|
+| 40x40 512->64 | 5 | 20 | 4 | 16 | 1.36x |
+| 8x8 1280->1280, N2 | 24 | 60 | 3 | 4 | 1.37x |
+| 16x16 2560->1280 | 24 | 20 | 2 | 4 | 1.17x |
+| 8x8 2560->1280 | 24 | 60 | 3 | 4 | 0.80x |
+| grid, Cin 256, 32x32, two shapes | 8 | 40 | 4 | 8 | 1.31-1.35x |
+
+Against the two-blocks-per-CU target of the other WMMA kernels, this rule was
+faster on 27 of the 55 shapes, slower on 2 and the same on the rest (geometric
+mean 1.08x). Aiming for `held` without the two-slice floor left grids of `held`
+blocks or more unsplit: 16x16 2560->1280 ran about 1.7x slower than with two
+slices. Two fixed slices for any grid that fills at most half of `held` left
+three grids of one or two blocks over 256 channels slower than
+`conv_window_kernel` (0.72-0.87x), which cuts them into eight slices. A minimum slice of
+64 channels was slower than 32 on the 128-channel grids.
+
+The one shape that loses, 8x8 2560->1280 with one image, prefers four slices,
+while the same grid with 1280 channels and two images prefers three; a rule on
+the grid alone cannot give both.
+
 ## Constants
 
 Both limits were chosen on one part, a 40-CU gfx1151 (an 8060S, which reports 20
@@ -108,6 +147,9 @@ Everything here was measured on gfx1151 only.
   is what they trade off against. The minimum slice length should follow per-CU
   throughput and memory latency, and the workspace cap the last-level cache or
   memory budget.
+- The 3x3 window kernel's `held` assumes the smallest gfx11 register file (1024
+  VGPRs per lane), so on parts with more it aims low. Its target and minimum
+  slice were compared on gfx1151 only.
 - The split epilogue costs 1-2 VGPRs per launch: on 1024-VGPR parts the 32x128
   tile drops from 8 to 7 waves per SIMD. Not measured.
 - The split planners have no GPU-free test: they live in the kernel source, and

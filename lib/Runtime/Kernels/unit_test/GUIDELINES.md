@@ -228,10 +228,12 @@ COVERAGE=N` (any leaf, or the top-level aggregator) builds and runs it.
 - **conv** (`Xfp16_Wfp16_Yfp16`, 2-D): a hand-picked shape list that walks the
   fp16 dispatch -- every 3x3 window tile, full and ragged, its split-K, and
   each shape its gate turns away -- crossed with bias `{on,off}`, plus
-  misaligned tensors for the 3x3 window shapes; COVERAGE thins it (tier1 = 9
+  misaligned tensors and a run without a workspace for the 3x3 window
+  shapes; COVERAGE thins it (tier1 = 9
   shapes, tier2 = 22, tier3 = 28 with SD and yolov5lu layers). Every case
   checks the kernel `hip_conv` reports it picked, guard regions and
-  bitwise-identical output over two launches.
+  bitwise-identical output over two launches; the run fails unless the 3x3
+  window kernel ran both split and unsplit.
 - **winograd_conv** (`Xfp16_Wfp16_Yfp16`): the 9 fused epilogues (bias
   `{off,on}`, ReLU, LeakyRelu, the general instance on a class shape, and three
   residual tails with scale and post-activation) x waves `{4,8}`, so every

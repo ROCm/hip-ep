@@ -15,7 +15,7 @@ make clean
 | Target | Meaning |
 |---|---|
 | `test` | Coverage-tiered sweep -- see "Shape coverage" below. |
-| `test_custom` | Runs one given case through the same check and timer: `--n --cin --cout --h --w` are required; `--k` (default 3), `--stride` (1), `--pad` (1, both sides of both axes), `--group` (1), `--bias` (1) and `--align` (`aligned`) are optional. Unknown, repeated, incomplete or unsupported arguments exit 2. |
+| `test_custom` | Runs one given case through the same check and timer, with a split-K workspace as the EP passes one: `--n --cin --cout --h --w` are required; `--k` (default 3), `--stride` (1), `--pad` (1, both sides of both axes), `--group` (1), `--bias` (1) and `--align` (`aligned`) are optional. Unknown, repeated, incomplete or unsupported arguments exit 2. |
 | `clean` | Removes `out/`. |
 
 ## What it checks
@@ -27,10 +27,15 @@ within an absolute plus relative tolerance of 2e-3 each:
   per 8x8 tile, one image per 8x8 tile, 8x8 tiles stacked down a taller map,
   a map shorter than it, and the 8x24, 8x40, 16x8, 16x16 and 8x32 tiles with
   ragged rows, columns and output-channel blocks;
-- that kernel's split-K on grids of one or two blocks, which split their
-  input channels in two on any device of eight or more CUs: the leaf passes
-  `hip_conv` a workspace for these shapes only, so every other shape keeps
-  its pick whatever the device;
+- that kernel's split-K. The leaf passes `hip_conv` a workspace for every 3x3
+  window shape, as the EP does, and the kernel decides whether to split, so
+  model layers take the path they take in a model. A case passes on either
+  `window3x3` or `window3x3+splitk`; which one ran is in its pick and its
+  `config`. The grids of one or two blocks split on any device, and the run
+  fails unless both paths ran at least once. Each 3x3 window shape also runs
+  once without a workspace (`_nows`) and must then not split, which keeps
+  every tile's unsplit kernel tested whatever the device. Every other
+  shape gets no workspace, so it keeps its pick whatever the device;
 - the shapes that kernel's gate turns away -- fewer than 128 input channels,
   input channels not a multiple of 16, fewer than 64 output channels (among
   them SD's 320 -> 4 UNet output conv), a width that is not a multiple of 8,
@@ -46,8 +51,8 @@ within an absolute plus relative tolerance of 2e-3 each:
 Each case also checks which kernel ran. The leaf sets `HIPDNN_EP_DEBUG=1`
 before its first call, reads `hip_conv`'s `pick=` diagnostic back (see
 `unit_test/README.md` "Run") and fails a case whose shape names a kernel
-(`window3x3`, `window3x3+splitk`, or the kernel a gate reject falls to) that
-did not run. Under
+(`window3x3`, or the kernel a gate reject falls to) that did not run; a 3x3
+window shape may also log `+splitk` (see above). Under
 `hipdnn-kernel-ut.exe` the diagnostic always reaches the leaf, so a case that
 names a kernel and logs no pick fails. Run on its own against the DLL, the
 leaf cannot see the diagnostic; the pick is then not checked and the row's
@@ -56,16 +61,18 @@ leaf cannot see the diagnostic; the pick is then not checked and the row's
 ## Shape coverage (3 tiers)
 
 Every tier runs all categorical cases of each selected shape: bias on and off,
-plus misaligned tensors for the 3x3 window shapes. `COVERAGE` only thins the
+plus misaligned tensors and a run without a workspace for the 3x3 window
+shapes. `COVERAGE` only thins the
 shape list: tier1 covers one shape per 3x3 window tile (the 8x8 tile with two
 images, with one image, and stacked down a 20-row map, and the 8x24, 16x8,
 16x16 and 8x32 tiles), one split-K grid and one gate reject; tier2 adds a
 single image down a 24-row map, a short map, an odd batch with a ragged
 output-channel block, the 8x40 tile, one whole 16x16 tile, split-K with two
-images over halves of unequal length and on a 16x16 tile, and the width,
+images and a short last slice and on a 16x16 tile, and the width,
 input-channel, output-channel, group and stride rejects; tier3 (default) adds model layers (SD1.5 UNet 8x8,
 sd-turbo 8x8 and 32x32, SD at 768 48x48, yolov5lu 40x40 and 80x80). A successful run
-prints one `PASS relL2=...` line per case and ends with `ALL PASS`.
+prints one `PASS relL2=...` line per case, `PASS path window3x3 ran` and
+`PASS path window3x3+splitk ran`, and ends with `ALL PASS`.
 
 ## `MODE` and `out/results.csv`
 
@@ -73,8 +80,8 @@ This kernel has no autotune table and no tuner: `MODE` is accepted for
 consistency with other leaves and only fills the `mode` column.
 
 Each case appends one row to `out/results.csv` (see `unit_test/README.md`),
-`shape` like `N2_Ci128_Co128_H8_W8_k3_s1_p1_g1` with `_nobias` and
-`_misaligned` when set, and `config` like `fixed:window3x3` (the kernel the
+`shape` like `N2_Ci128_Co128_H8_W8_k3_s1_p1_g1` with `_nobias`,
+`_misaligned` and `_nows` when set, and `config` like `fixed:window3x3` (the kernel the
 fixed dispatch picked, read back from its diagnostic). A case that passes is
 timed after its check with the shared timer (`common/hip_adaptive_timing.h`)
 on rotated copies of its inputs, and its row carries that `time_ms`; `TIMING`

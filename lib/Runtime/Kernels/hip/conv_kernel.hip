@@ -2000,13 +2000,19 @@ static void launchWindow(hipStream_t stream, const void *x, const void *w,
 }
 
 // How many blocks of a window3x3 kernel one WGP holds at once, by its VGPRs
-// (1024 per lane on the smallest gfx11 SIMD, four SIMDs) and its LDS (128 KB);
-// 0 if the attributes are unavailable. HIP's occupancy query charges one CU's
-// LDS to a whole WGP on RDNA (see kv_pareto_k8v8.hip), so it is not used.
+// (1024 per lane on the smallest gfx11 SIMD, four SIMDs) and its LDS (128 KB
+// per WGP on gfx11); 0 if the attributes are unavailable, which leaves the split
+// only its two-slice floor. Parts with more VGPRs per SIMD hold more blocks than
+// this, so there the split aims low.
+// HIP's occupancy query charges one CU's LDS to a whole WGP on RDNA (see
+// kv_pareto_k8v8.hip), so it is not used.
 static int window3x3BlocksPerWgp(const void *kernel, int threads) {
   hipFuncAttributes a{};
-  if (hipFuncGetAttributes(&a, kernel) != hipSuccess || a.numRegs <= 0)
+  if (hipFuncGetAttributes(&a, kernel) != hipSuccess || a.numRegs <= 0) {
+    // launch() reads hipGetLastError() after dispatch to judge the kernel.
+    (void)hipGetLastError();
     return 0;
+  }
   const int vgprs = (a.numRegs + 7) / 8 * 8;
   const int perSimd = 1024 / vgprs < 16 ? 1024 / vgprs : 16;
   const int byRegs = 4 * perSimd / (threads / 32);
@@ -2016,15 +2022,18 @@ static int window3x3BlocksPerWgp(const void *kernel, int threads) {
   return byRegs < byLds ? byRegs : byLds;
 }
 
-// A 3x3 window grid that fills at most half the blocks the device holds at once
-// cuts its input channels in two. The halves read disjoint parts of the filter,
-// so the traffic stays the same and twice as many blocks read it: the 8x8
-// 1280- and 2560-channel layers make 20 blocks and 40x40 512->64 makes 5, too
-// few to stream their filters at full bandwidth. A grid that already fills the
-// device gains nothing in parallel and pays the partial sums and the reduce.
-// Three or four slices measured slower than two. Each half keeps at least 256
-// input channels.
-constexpr int64_t kWin3SplitMinCin = 512;
+// A 3x3 window grid of at most one block per CU cuts its input channels into
+// slices, as planFp16Split does for the other WMMA kernels, but it aims for the
+// blocks the device holds at once, and for at least two slices, instead of two
+// blocks per CU. The slices read disjoint parts of the filter, so the traffic
+// stays the same and more blocks read it: the 8x8 1280-channel SD layers make
+// 24 blocks and take three slices, 40x40 512->64 makes 5 and takes four. On a
+// 40-CU gfx1151 two blocks per CU cut 40x40 512->64 into sixteen slices (1.36x
+// slower) and the 8x8 1280-channel layer with two images into four (1.37x
+// slower); the blocks held at once alone left 16x16 2560->1280 (24 blocks, 20
+// held) unsplit, about 1.7x slower than two slices. A slice keeps at least 32
+// input channels. docs/design/conv-split-k.md has the measurements.
+constexpr int64_t kWin3MinSliceCin = 2 * kWmma;
 
 template <int BM, int TH, int TW, int IMGS, int WN>
 static void launchWindow3x3(hipStream_t stream, const void *x, const void *w,
@@ -2040,12 +2049,18 @@ static void launchWindow3x3(hipStream_t stream, const void *x, const void *w,
   ConvParams pr = withWindowGrid(base, BM, TH, TW);
   const int64_t imgBlocks = (pr.N + IMGS - 1) / IMGS;
   const int64_t blocks = static_cast<int64_t>(swizzledGridX(pr)) * imgBlocks;
-  float *ws = nullptr;
-  if (pr.Cin >= kWin3SplitMinCin && 2 * blocks <= env.cus / 2 * perWgp)
-    ws = env.wsrc.get(static_cast<size_t>(2) * pr.N * pr.Cout * pr.Nout * 4);
-  const int split = ws ? 2 : 1;
+  const int64_t held = env.cus / 2 * perWgp;
+  const int64_t sliceBytes = pr.N * pr.Cout * pr.Nout * 4;
+  SliceSplit sp{1, 0};
+  if (blocks <= env.cus)
+    sp = sliceSplit(blocks, pr.Cin, kWmma, kWin3MinSliceCin,
+                    held > 2 * blocks ? held : 2 * blocks, sliceBytes);
+  float *ws = sp.split > 1
+                  ? env.wsrc.get(static_cast<size_t>(sp.split) * sliceBytes)
+                  : nullptr;
+  const int split = ws ? sp.split : 1;
   pr.kSplit = split;
-  pr.kChunk = ws ? (pr.Cin / 2 + kWmma - 1) / kWmma * kWmma : 0;
+  pr.kChunk = ws ? sp.chunk : 0;
   logPick(ws ? "window3x3+splitk" : "window3x3", pr);
   const dim3 grid(swizzledGridX(pr), static_cast<unsigned>(split),
                   static_cast<unsigned>(imgBlocks));
