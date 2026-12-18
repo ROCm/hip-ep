@@ -101,6 +101,11 @@ config.substitutions.append(("%python", sys.executable))
 if getattr(config, "hip_static_plugins", False):
     config.available_features.add("hip_static_plugins")
 
+# The passes that need rocMLIR (ENABLE_ROCMLIRTRITON), such as
+# tosa-attention-to-rock.
+if getattr(config, "hip_rocmlir", False):
+    config.available_features.add("hip_rocmlir")
+
 # What llama.cpp's ggml path builds (HIPDNN_EP_BUILD_GGML): its tests, and the
 # tools they read the compiled code and the ggml analyses with.
 if getattr(config, "hip_ggml", False):

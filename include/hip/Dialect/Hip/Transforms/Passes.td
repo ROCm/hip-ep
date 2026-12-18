@@ -317,9 +317,9 @@ def InlineRocMlirElementwisePass
 
 def FuseRocMlirAnchorPass
     : Pass<"hip-fuse-rocmlir-anchor", "mlir::func::FuncOp"> {
-  let summary = "Outline each convolution, matmul and gemm anchor of "
-                "main_graph with its hip.rocmlir_elementwise modules into a "
-                "rocMLIR kernel";
+  let summary = "Outline each convolution, matmul, gemm and attention "
+                "anchor of main_graph with its hip.rocmlir_elementwise "
+                "modules into a rocMLIR kernel";
   let description = [{
     Plans every kernel first and outlines them after. In block order, each
     anchor takes the modules that read its result as its epilogue, when the
@@ -341,6 +341,9 @@ def FuseRocMlirAnchorPass
     whole and becomes a rock.nongemm kernel. After the outline, a
     matmul or gemm kernel whose only result feeds the A operand of the next
     gemm merges into it when the gemm-elementwise-gemm shape gates pass.
+    A hip.multi_head_attention that a rocMLIR kernel takes
+    (describeRockAttention) is an anchor too, planned by the same steps. Any
+    other hip.multi_head_attention stays a HIP op.
     Only main_graph is changed. Run hip-rocmlir-prepare-quant and
     hip-fuse-rocmlir-elementwise before it.
   }];
@@ -374,7 +377,11 @@ def FuseRocMlirAnchorPass
            "K, signed or unsigned), into its kernel, which then reads the "
            "4-bit weights. rocMLIR packs an i4 operand under only some "
            "perfConfigs, so this needs autotuning, which skips the ones that "
-           "fail.">
+           "fail.">,
+    Option<"attention", "attention", "bool", /*default=*/"true",
+           "Outline a hip.multi_head_attention that the rock.attention "
+           "lowering takes into a rocMLIR kernel. False keeps every such "
+           "operation a HIP op.">
   ];
   let dependentDialects = [
     "mlir::arith::ArithDialect",
