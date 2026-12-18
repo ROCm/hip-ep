@@ -4023,11 +4023,8 @@ def Hip_PowOp : Hip_DpsOp_AutoReify<"pow"> {
   let summary = "Element-wise power with a compile-time scalar exponent";
   let description = [{
     Computes Y = X ^ exponent element-wise. The exponent is a compile-time
-    scalar baked into the op. `hip-normalize`, right after the frontend
-    conversion, rewrites integers up to 16 in magnitude, 0.5 and -0.5 into
-    multiplies by squaring, hip.sqrt, hip.reciprocal or a fill of ones; see
-    that pass for the types and ranks that keep hip.pow. The ONNX conversion
-    decomposes most of these exponents before this op is created.
+    scalar baked into the op. The `hip-normalize` pass rewrites most constant
+    exponents into other hip ops; see that pass.
 
     A negative base with a non-integer exponent yields NaN.
 
@@ -4180,6 +4177,38 @@ def Hip_OrOp : Hip_DpsOp_Broadcast<"or", /*operandGetters=*/["Lhs", "Rhs"]> {
     `(` $ctx `)` `ins` `(` $lhs `,` $rhs `:` type($lhs) `,` type($rhs) `)`
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
+  }];
+}
+
+class Hip_BinaryBitwiseOp<string mnemonic, string formula> :
+    Hip_DpsOp_Broadcast<mnemonic, ["A", "B"], "C"> {
+  let summary = formula;
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$A,
+    Hip_TensorOrMemRef:$B,
+    Hip_TensorOrMemRef:$C
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $A `,` $B `:` type($A) `,` type($B) `)`
+    `outs` `(` $C `:` type($C) `)` attr-dict (`:` type($result_tensors)^)?
+  }];
+}
+
+def Hip_BitwiseAndOp : Hip_BinaryBitwiseOp<"bitwise_and", "C = A & B">;
+def Hip_BitwiseOrOp : Hip_BinaryBitwiseOp<"bitwise_or", "C = A | B">;
+def Hip_BitwiseXorOp : Hip_BinaryBitwiseOp<"bitwise_xor", "C = A ^ B">;
+
+def Hip_BitwiseNotOp : Hip_DpsOp_AutoReifyInfer<"bitwise_not", "Y"> {
+  let summary = "Y = ~X";
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$X,
+    Hip_TensorOrMemRef:$Y
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $X `:` type($X) `)`
+    `outs` `(` $Y `:` type($Y) `)` attr-dict (`:` type($result_tensors)^)?
   }];
 }
 

@@ -1418,6 +1418,14 @@ int wrap_where(RuntimeState *state, void *condition, void *x, void *y,
                int64_t y_rank, const int64_t *out_shape, int64_t out_rank,
                int64_t data_type);
 
+// Bitwise operations depend only on element width. Shapes are host arrays
+// of length rank, with binary inputs left-padded with ones. For NOT, b and
+// b_shape are null. Kind values are defined in hip/bitwise_abi.h.
+int wrap_bitwise(RuntimeState *state, const void *a, const void *b,
+                 void *output, const int64_t *a_shape, const int64_t *b_shape,
+                 const int64_t *out_shape, int64_t rank, int32_t element_bytes,
+                 int32_t kind);
+
 // Unified power entry: output = f(input; alpha, beta, gamma).
 // data_type is HIPDNN_EP_DATATYPE_* (FLOAT=0, HALF=1, BFLOAT16=2).
 //

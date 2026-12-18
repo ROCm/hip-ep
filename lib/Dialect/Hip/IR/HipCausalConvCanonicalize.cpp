@@ -30,8 +30,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/IR/HipShapeUtils.h"
 
-#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/PatternMatch.h"
 
 #include "llvm/ADT/Sequence.h"
@@ -88,19 +88,6 @@ bool fastPathAcceptsShape(CausalConvWithStateOp conv) {
     return false;
   unsigned bytes = inputType.getElementType().getIntOrFloatBitWidth() / 8;
   return bytes == 2 || bytes == 4;
-}
-
-/// tensor.empty for a DPS init, taking any dynamic extent from `source`. The
-/// caller guarantees `source` has the same shape as `type`, so extents align
-/// positionally.
-Value createEmptyLike(OpBuilder &builder, Location loc, RankedTensorType type,
-                      Value source) {
-  SmallVector<Value> dynSizes;
-  for (int64_t dim : llvm::seq<int64_t>(0, type.getRank()))
-    if (type.isDynamicDim(dim))
-      dynSizes.push_back(tensor::DimOp::create(builder, loc, source, dim));
-  return tensor::EmptyOp::create(builder, loc, type.getShape(),
-                                 type.getElementType(), dynSizes);
 }
 
 struct FoldTransposePairIntoChannelsLast
