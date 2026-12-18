@@ -264,6 +264,16 @@ OpFoldResult mlir::hip::reifyDimOrConstant(OpBuilder &b, Location loc,
   return tensor::getMixedSize(b, loc, source, sourceDim);
 }
 
+Value mlir::hip::createEmptyLike(OpBuilder &builder, Location loc,
+                                 RankedTensorType type, Value source) {
+  SmallVector<Value> dynSizes;
+  for (int64_t dim : llvm::seq<int64_t>(0, type.getRank()))
+    if (type.isDynamicDim(dim))
+      dynSizes.push_back(tensor::DimOp::create(builder, loc, source, dim));
+  return tensor::EmptyOp::create(builder, loc, type.getShape(),
+                                 type.getElementType(), dynSizes);
+}
+
 FailureOr<SmallVector<OpFoldResult>>
 mlir::hip::reifyElementwiseSameShape(OpBuilder &b, Location loc, Value source) {
   auto sourceType = dyn_cast<RankedTensorType>(source.getType());
