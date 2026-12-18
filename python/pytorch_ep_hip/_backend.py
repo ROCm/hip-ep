@@ -7,7 +7,6 @@
 import operator
 from contextlib import nullcontext
 
-import sympy
 import torch
 from torch._dynamo.exc import UserError
 from torch.export.graph_signature import OutputKind, TensorArgument
@@ -40,8 +39,12 @@ def input_signature(inputs, dynamic_axes=None):
 
 
 def _bound(value):
-    """A finite range bound as an int; None for an infinite one."""
-    return int(value) if isinstance(value, sympy.Integer) else None
+    """A finite range bound as an int; None for an infinite one.
+
+    ``is_Integer`` is a plain class flag on every sympy object, true only for a
+    finite integer, so no sympy import is needed.
+    """
+    return int(value) if value.is_Integer else None
 
 
 def is_symbolic(size):
