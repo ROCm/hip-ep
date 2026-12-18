@@ -61,6 +61,20 @@ func.func @leaky_relu(%x: !torch.vtensor<[2,3],f32>) -> !torch.vtensor<[2,3],f32
 // -----
 
 
+// A negative slope is valid: x = -2 with slope -0.5 gives 1.
+func.func @leaky_relu_negative_slope(%x: !torch.vtensor<[2,3],f32>) -> !torch.vtensor<[2,3],f32> {
+  %slope = torch.constant.float -5.000000e-01
+  %r = torch.aten.leaky_relu %x, %slope : !torch.vtensor<[2,3],f32>, !torch.float -> !torch.vtensor<[2,3],f32>
+  return %r : !torch.vtensor<[2,3],f32>
+}
+
+// CHECK-LABEL: func.func @leaky_relu_negative_slope(
+// CHECK: hip.leaky_relu({{.*}}) ins(%{{.*}} : tensor<2x3xf32>) outs({{.*}}) {alpha = -5.000000e-01 : f64} : tensor<2x3xf32>
+// CHECK-NOT: torch.
+
+// -----
+
+
 func.func @gelu_none(%x: !torch.vtensor<[2,3],f32>) -> !torch.vtensor<[2,3],f32> {
   %mode = torch.constant.str "none"
   %r = torch.aten.gelu %x, %mode : !torch.vtensor<[2,3],f32>, !torch.str -> !torch.vtensor<[2,3],f32>

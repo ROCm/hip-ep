@@ -272,9 +272,9 @@ class LeakyReluLowering : public OpConversionPattern<Torch::AtenLeakyReluOp> {
     if (failed(ctxOrFailure) || !type || !type.hasStaticShape() ||
         type != adaptor.getSelf().getType() ||
         (!type.getElementType().isF16() && !type.getElementType().isF32()) ||
-        failed(slope) || !*slope || !std::isfinite(**slope) || **slope < 0)
+        failed(slope) || !*slope || !std::isfinite(**slope))
       return rewriter.notifyMatchFailure(
-          op, "requires static FP16/FP32 and a finite nonnegative slope");
+          op, "requires static FP16/FP32 and a finite slope");
     Value init = tensor::EmptyOp::create(rewriter, op.getLoc(), type.getShape(),
                                          type.getElementType());
     auto result = hip::LeakyReluOp::create(
