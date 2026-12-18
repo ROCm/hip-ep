@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <type_traits>
 
 using namespace mlir;
@@ -24,13 +25,26 @@ namespace Torch = mlir::torch::Torch;
 
 namespace {
 
+// A Torch scalar bound. Integer bounds stay integers until they reach the
+// destination float type, so they round once instead of via double first.
+struct Bound {
+  double asDouble;
+  std::optional<APInt> integer;
+};
+
 Value enforceBound(ConversionPatternRewriter &rewriter, Location loc,
                    Value context, Value input, RankedTensorType type,
-                   double value, bool lower) {
+                   const Bound &value, bool lower) {
   Type element = type.getElementType();
   auto scalarType = RankedTensorType::get({}, element);
-  auto payload =
-      DenseElementsAttr::get(scalarType, rewriter.getFloatAttr(element, value));
+  FloatAttr boundAttr = rewriter.getFloatAttr(element, value.asDouble);
+  if (value.integer) {
+    APFloat exact(cast<FloatType>(element).getFloatSemantics());
+    exact.convertFromAPInt(*value.integer, /*IsSigned=*/true,
+                           APFloat::rmNearestTiesToEven);
+    boundAttr = rewriter.getFloatAttr(element, exact);
+  }
+  auto payload = DenseElementsAttr::get(scalarType, boundAttr);
   Value bound =
       hip::ConstantOp::create(rewriter, loc, scalarType, payload).getResult();
   auto mask = tensor::EmptyOp::create(rewriter, loc, type.getShape(),
@@ -47,16 +61,18 @@ Value enforceBound(ConversionPatternRewriter &rewriter, Location loc,
       ->getResult(0);
 }
 
-FailureOr<std::optional<double>> readBound(Value bound) {
+FailureOr<std::optional<Bound>> readBound(Value bound) {
   if (isa<Torch::NoneType>(bound.getType()))
-    return std::optional<double>{};
+    return std::optional<Bound>{};
   if (auto floating = bound.getDefiningOp<Torch::ConstantFloatOp>()) {
     double value = floating.getValueAttr().getValueAsDouble();
     if (!std::isnan(value))
-      return std::optional<double>(value);
+      return std::optional<Bound>(Bound{value, std::nullopt});
   }
   if (auto integer = bound.getDefiningOp<Torch::ConstantIntOp>())
-    return std::optional<double>(integer.getValueAttr().getInt());
+    return std::optional<Bound>(
+        Bound{static_cast<double>(integer.getValueAttr().getInt()),
+              integer.getValueAttr().getValue()});
   return failure();
 }
 
@@ -132,7 +148,8 @@ class ActivationLowering : public OpConversionPattern<TorchOp> {
         return success();
       }
       rewriter.replaceOp(op, enforceBound(rewriter, loc, context, input, type,
-                                          0, /*lower=*/true));
+                                          Bound{0.0, std::nullopt},
+                                          /*lower=*/true));
     } else {
       Value init =
           tensor::EmptyOp::create(rewriter, loc, type.getShape(), element);
@@ -158,8 +175,7 @@ class SiluLowering : public OpConversionPattern<Torch::AtenSiluOp> {
         (!inputType.getElementType().isF16() &&
          !inputType.getElementType().isF32()))
       return rewriter.notifyMatchFailure(
-          op,
-          "requires matching static FP16 or FP32 tensors of rank at most four");
+          op, "requires matching static FP16 or FP32 tensors of rank at most four");
     FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
     if (failed(ctxOrFailure))
       return failure();
@@ -272,14 +288,14 @@ class LeakyReluLowering : public OpConversionPattern<Torch::AtenLeakyReluOp> {
     if (failed(ctxOrFailure) || !type || !type.hasStaticShape() ||
         type != adaptor.getSelf().getType() ||
         (!type.getElementType().isF16() && !type.getElementType().isF32()) ||
-        failed(slope) || !*slope || !std::isfinite(**slope))
+        failed(slope) || !*slope || !std::isfinite((*slope)->asDouble))
       return rewriter.notifyMatchFailure(
           op, "requires static FP16/FP32 and a finite slope");
     Value init = tensor::EmptyOp::create(rewriter, op.getLoc(), type.getShape(),
                                          type.getElementType());
     auto result = hip::LeakyReluOp::create(
         rewriter, op.getLoc(), type, *ctxOrFailure, adaptor.getSelf(), init,
-        rewriter.getF64FloatAttr(**slope));
+        rewriter.getF64FloatAttr((*slope)->asDouble));
     rewriter.replaceOp(op, result->getResults());
     return success();
   }
