@@ -29,9 +29,10 @@ inline std::optional<int64_t> getTorchScalarType(Type element) {
   if (!element)
     return std::nullopt;
   if (element.isF32() || element.isF64() || element.isF16() ||
-      element.isBF16() || element.isSignedInteger(16) ||
-      element.isSignedInteger(32) || element.isSignedInteger(64) ||
-      element.isUnsignedInteger(8) || element.isSignlessInteger(1))
+      element.isBF16() || element.isSignedInteger(8) ||
+      element.isSignedInteger(16) || element.isSignedInteger(32) ||
+      element.isSignedInteger(64) || element.isUnsignedInteger(8) ||
+      element.isSignlessInteger(1))
     return static_cast<int64_t>(torch::Torch::getScalarTypeForType(element));
   return std::nullopt;
 }
