@@ -62,27 +62,12 @@ Value emitCast(ConversionPatternRewriter &rewriter, Location loc, Value context,
       ->getResult(0);
 }
 
-// These pairs have explicit support in the shared hip_cast dispatch. A Boolean
-// target is `!= 0` for every numeric source (NaN is true, -0.0 is false), which
-// matches PyTorch, and a Boolean source is read as 0/1 by the runtime, so both
-// directions are plain casts.
-bool isSupportedNumericCast(Type from, Type to, Type torchDtype) {
-  auto isFloat = [](Type type) {
-    return type.isF16() || type.isBF16() || type.isF32();
-  };
-  auto isInteger = [](Type type) {
-    return type.isSignlessInteger(32) || type.isSignlessInteger(64);
-  };
-  auto isBool = [](Type type) { return type.isSignlessInteger(1); };
-  const bool signedTarget =
-      torchDtype.isSignedInteger(32) || torchDtype.isSignedInteger(64);
-  return (isFloat(from) && isFloat(to)) ||
-         (isInteger(from) && isInteger(to) && signedTarget) ||
-         (isInteger(from) && isFloat(to)) ||
-         (isFloat(from) && isInteger(to) && signedTarget) ||
-         ((isFloat(from) || isInteger(from)) && isBool(to)) ||
-         (isBool(from) && (isFloat(to) || (isInteger(to) && signedTarget))) ||
-         (isBool(from) && isBool(to));
+// The IR carries signless element types, so an unsigned Torch integer would be
+// read as signed. Which dtype pairs the runtime can execute is the runtime's
+// concern; this only guards what the IR cannot express.
+bool hasExpressibleSignedness(Type fromTorchDtype, Type toTorchDtype) {
+  return !fromTorchDtype.isUnsignedInteger() &&
+         !toTorchDtype.isUnsignedInteger();
 }
 
 class ToDtypeLowering : public OpConversionPattern<Torch::AtenToDtypeOp> {
@@ -104,15 +89,14 @@ class ToDtypeLowering : public OpConversionPattern<Torch::AtenToDtypeOp> {
       return rewriter.notifyMatchFailure(
           op, "requires the same static tensor shape");
 
-    Type sourceElement = inputType.getElementType();
     Type targetElement = resultType.getElementType();
-    if (sourceElement.isF64() || targetElement.isF64())
-      return op.emitOpError(
-          "FP64 tensor casts are unsupported by the PyTorch frontend");
     Type torchDtype =
         cast<Torch::ValueTensorType>(op.getResult().getType()).getDtype();
-    if (!isSupportedNumericCast(sourceElement, targetElement, torchDtype))
-      return rewriter.notifyMatchFailure(op, "unsupported cast types");
+    Type sourceTorchDtype =
+        cast<Torch::ValueTensorType>(op.getSelf().getType()).getDtype();
+    if (!hasExpressibleSignedness(sourceTorchDtype, torchDtype))
+      return rewriter.notifyMatchFailure(
+          op, "unsigned integer casts need signedness the IR cannot carry");
 
     if (!matchesDefaultCast(
             op,
@@ -157,12 +141,14 @@ class PrimsCastLowering
     if (!getStaticElementCount(source) || !result ||
         source.getShape() != result.getShape())
       return rewriter.notifyMatchFailure(op, "requires matching static shapes");
-    Type from = source.getElementType();
     Type to = result.getElementType();
     Type torchDtype =
         cast<Torch::ValueTensorType>(op.getResult().getType()).getDtype();
-    if (!isSupportedNumericCast(from, to, torchDtype))
-      return rewriter.notifyMatchFailure(op, "unsupported cast pair");
+    Type sourceTorchDtype =
+        cast<Torch::ValueTensorType>(op.getA().getType()).getDtype();
+    if (!hasExpressibleSignedness(sourceTorchDtype, torchDtype))
+      return rewriter.notifyMatchFailure(
+          op, "unsigned integer casts need signedness the IR cannot carry");
 
     int64_t dtype;
     if (!matchPattern(op.getDtype(), Torch::m_TorchConstantInt(&dtype)) ||

@@ -198,3 +198,46 @@ module {
     return %m : !torch.vtensor<[2,3],f32>
   }
 }
+
+// -----
+
+// Kernel limits are the runtime's concern: zero-extent tensors, element counts
+// above 32 bits and broadcasts above rank 8 still lower to HIP ops.
+// CHECK-LABEL: func.func @zero_extent_promotion
+// CHECK: hip.cast(%{{.*}}) ins(%{{.*}} : tensor<0x3xf16>) outs(%{{.*}} : tensor<0x3xf32>) {to = 1 : i64} : tensor<0x3xf32>
+// CHECK: hip.add(%{{.*}}) ins(%{{.*}}, %{{.*}} : tensor<0x3xf32>, tensor<0x3xf32>) outs(%{{.*}} : tensor<0x3xf32>) -> tensor<0x3xf32>
+// CHECK-NOT: torch.
+module {
+  func.func @zero_extent_promotion(%a: !torch.vtensor<[0,3],f16>, %b: !torch.vtensor<[0,3],f32>) -> !torch.vtensor<[0,3],f32> {
+    %one = torch.constant.int 1
+    %r = torch.aten.add.Tensor %a, %b, %one : !torch.vtensor<[0,3],f16>, !torch.vtensor<[0,3],f32>, !torch.int -> !torch.vtensor<[0,3],f32>
+    return %r : !torch.vtensor<[0,3],f32>
+  }
+}
+
+// -----
+
+// CHECK-LABEL: func.func @large_volume
+// CHECK: hip.add(%{{.*}}) ins(%{{.*}}, %{{.*}} : tensor<65536x65536xf32>, tensor<65536x65536xf32>) outs(%{{.*}} : tensor<65536x65536xf32>) -> tensor<65536x65536xf32>
+// CHECK-NOT: torch.
+module {
+  func.func @large_volume(%a: !torch.vtensor<[65536,65536],f32>, %b: !torch.vtensor<[65536,65536],f32>) -> !torch.vtensor<[65536,65536],f32> {
+    %one = torch.constant.int 1
+    %r = torch.aten.add.Tensor %a, %b, %one : !torch.vtensor<[65536,65536],f32>, !torch.vtensor<[65536,65536],f32>, !torch.int -> !torch.vtensor<[65536,65536],f32>
+    return %r : !torch.vtensor<[65536,65536],f32>
+  }
+}
+
+// -----
+
+// CHECK-LABEL: func.func @rank9
+// CHECK: hip.expand
+// CHECK: hip.add
+// CHECK-NOT: torch.
+module {
+  func.func @rank9(%a: !torch.vtensor<[2,1,2,1,2,1,2,1,2],f32>, %b: !torch.vtensor<[1,2,1,2,1,2,1,2,1],f32>) -> !torch.vtensor<[2,2,2,2,2,2,2,2,2],f32> {
+    %one = torch.constant.int 1
+    %r = torch.aten.add.Tensor %a, %b, %one : !torch.vtensor<[2,1,2,1,2,1,2,1,2],f32>, !torch.vtensor<[1,2,1,2,1,2,1,2,1],f32>, !torch.int -> !torch.vtensor<[2,2,2,2,2,2,2,2,2],f32>
+    return %r : !torch.vtensor<[2,2,2,2,2,2,2,2,2],f32>
+  }
+}

@@ -19,6 +19,7 @@ inline constexpr int64_t kCastInt32 = 6;
 inline constexpr int64_t kCastInt64 = 7;
 inline constexpr int64_t kCastBool = 9;
 inline constexpr int64_t kCastFloat16 = 10;
+inline constexpr int64_t kCastFloat64 = 11;
 inline constexpr int64_t kCastBFloat16 = 16;
 
 /// Return the hip.cast code of the element types this frontend lowers, or
@@ -30,6 +31,8 @@ inline std::optional<int64_t> getCastCode(Type type) {
     return kCastFloat16;
   if (type.isBF16())
     return kCastBFloat16;
+  if (type.isF64())
+    return kCastFloat64;
   if (type.isSignlessInteger(1))
     return kCastBool;
   if (type.isSignlessInteger(32))
