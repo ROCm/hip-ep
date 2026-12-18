@@ -8,8 +8,9 @@
 With one scale and zero point on both ends, the largest (smallest) code of a
 slice is the code of its largest (smallest) value, so hip-fusion-transform
 runs the reduction on the quantized tensor and drops the dequantize and the
-quantize (QdqRoundTrip.pdll). The chain stays when the parameters differ and
-for a ReduceSum.
+quantize (QdqRoundTrip.pdll). The chain stays when the parameters differ. A
+ReduceSum does not run on the quantized tensor either (a sum of codes is not a
+code); it takes the two as its quantized I/O (test_qdq_reduce_mean.py).
 
 Every output is compared with ORT CPU exactly: the codes of a maximum do not
 depend on rounding. The compiled IR is checked for the dequantize.
@@ -144,7 +145,7 @@ class TestReduceOnCodes:
         assert "hip.dequantize_linear" not in ir
 
 
-class TestChainKept:
+class TestNotOnCodes:
     def test_different_zero_point(self, model_runner, monkeypatch):
         shape = [2, 6, 16, 16]
         model = _model(
@@ -164,4 +165,6 @@ class TestChainKept:
             model_runner, monkeypatch, model, [_codes(np.uint8, shape)]
         )
         np.testing.assert_array_equal(actual[0], expected[0])
-        assert "hip.dequantize_linear" in ir, "the chain was rewritten"
+        # Not the reduction on codes: the sum with quantized I/O.
+        assert "qdq_input_scale" in ir, "the sum ran on the codes"
+        assert "hip.dequantize_linear" not in ir, "the dequantize is still there"

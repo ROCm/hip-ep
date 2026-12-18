@@ -223,10 +223,34 @@ def HoistPointwiseOverUpsamplePass
     upsampled operands, all shapes static; an integer divide or modulo is left
     in place.
 
+    A hip.expand counts as such an op: a broadcast copies each input element
+    along the axes it grows, so `OP(Expand(x), scalar)` becomes
+    `Expand(OP(x, scalar))`, and a static Tile, which lowers to a broadcast
+    between reshapes, is covered as a chain. Two broadcasts are the same move
+    when their shape operands are the same value or inline constants of the
+    same value.
+
+    The same holds for a chain of such ops in which each is the only reader of
+    the one before: the op moves in front of the part of the chain that all
+    its operands share. A chain that keeps the element count is taken when two
+    operands come through it, so that one chain is left: a DepthToSpace is a
+    reshape, a transpose and a reshape, and
+    `Add(DepthToSpace(a), DepthToSpace(b))` becomes `DepthToSpace(Add(a, b))`.
+    With one operand the chain must return more elements than it reads.
+
     Pipeline placement: in the shared ONNX-to-HIP head, after
     `--convert-onnx-to-hip`, so that on the rocMLIR path the fusion sees the
-    op next to the producer of the upsample input.
+    op next to the producer of the upsample input. The head runs it with
+    `over-broadcasts=false`: a rocMLIR kernel reads a broadcast as a view, so
+    an op on the broadcast tensor costs no launch there, while the hoisted op
+    leaves the epilogue of the kernel it was in and becomes a kernel of its
+    own (mask arithmetic behind an Expand next to a matmul, say). The default
+    flow runs the pass once more behind the head with broadcasts taken.
   }];
+  let options = [
+    Option<"hoistOverBroadcasts", "over-broadcasts", "bool", /*default=*/"true",
+           "Also move a pointwise op in front of a hip.expand">,
+  ];
   let dependentDialects = ["mlir::tensor::TensorDialect"];
 }
 
@@ -533,6 +557,34 @@ def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
   let dependentDialects = ["mlir::hip::HipDialect"];
 }
 
+def RecognizeNearestUpsamplePass
+    : Pass<"hip-recognize-nearest-upsample", "mlir::func::FuncOp"> {
+  let summary = "Replace a nearest upsample written as reshapes, broadcasts "
+                "and transposes by one hip.resize";
+  let description = [{
+    Exporters write an integer nearest-neighbour upsample as a chain of
+    reshapes, broadcasts (ONNX Tile or Expand, both hip.expand) and
+    transposes. Every result element of such a chain is a copy of one input
+    element. The pass takes each chain of static tensor.expand_shape,
+    tensor.collapse_shape, hip.transpose and hip.expand ops in which every op
+    is the only reader of the one before, follows which input element each
+    result element copies, and replaces the longest run of the chain that
+    copies what a nearest upsample reads, result element (n, c, i, j) from
+    input element (n, c, i / fi, j / fj), by
+
+      hip.resize {mode = nearest, coord_transform = asymmetric,
+                  nearest_mode = floor}
+
+    The run must contain a broadcast, keep the first two axes, scale each of
+    the other one to three axes by an integer factor, and have one of the
+    float types hip.resize takes. The chain is recognized by what it
+    computes, not by its shape, so the order and the number of its ops do
+    not matter. Tensors of more than 2^24 elements are left alone, since the
+    chain is followed element by element at compile time.
+  }];
+  let dependentDialects = ["mlir::tensor::TensorDialect"];
+}
+
 def FoldBatchNormPass
     : Pass<"hip-fold-batchnorm", "mlir::func::FuncOp"> {
   let summary = "Fold constant-parameter hip.batch_norm into hip.conv weights";
@@ -571,6 +623,33 @@ def FoldSliceStackTransposePass
     (outs). Stacks from several sources, unequal chunks, non-unit strides, and
     dynamic shapes are left unchanged.
   }];
+}
+
+def FuseReduceOfProductPass
+    : Pass<"hip-fuse-reduce-of-product", "mlir::func::FuncOp"> {
+  let summary = "Reduce an elementwise product without writing the product tensor";
+  let description = [{
+    A hip.mul whose only reader is a hip.reduce_sum or hip.reduce_mean becomes
+    one hip.reduce_product: its kernel reads the two operands and writes the
+    reduced tensor, so the product tensor is neither written nor read back. A
+    square (hip.mul(x, x), which a ReduceSumSquare and a constant Pow(x, 2)
+    convert to) is the same with one value twice.
+
+    The operands, the product and the result need static shapes and one
+    element type, f16 or f32. The reduced axes must be constant and one run of
+    adjacent axes, and along that run each operand must have the product's
+    extents or be broadcast along all of it. A product with another reader
+    stays. The fused kernel accumulates the products in fp32, so an f16 result
+    can differ in the last place from the two ops, which round the product to
+    f16 first.
+
+    It runs in the shared ONNX->HIP head behind hip-fold-layer-norm, so the
+    squares of a primitive LayerNorm fold into the norm first.
+  }];
+  let dependentDialects = [
+    "mlir::hip::HipDialect",
+    "mlir::tensor::TensorDialect"
+  ];
 }
 
 def FoldLayerNormPass
@@ -1627,7 +1706,11 @@ def RecognizePermutationPass
     When the result is the tensor reshaped and its axes permuted, the group
     is replaced by reshapes around at most one hip.transpose: a split into
     equal pieces that are stacked on a new axis and transposed, as exporters
-    write a layout change, becomes one transpose.
+    write a layout change, becomes one transpose. A result axis may merge
+    axes of the tensor in another order (Transpose, Reshape, Transpose around
+    channels-last data), so each result axis is split into the factors along
+    which the element number grows by a fixed stride before the strides are
+    matched.
 
     The group is replaced when it copies at least twice, or copies once and
     the result is a plain reshape. Tensors are limited to 2^24 elements and a
