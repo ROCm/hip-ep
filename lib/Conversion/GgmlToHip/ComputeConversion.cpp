@@ -2445,8 +2445,8 @@ void populateGgmlComputeConversionPatterns(RewritePatternSet &patterns) {
   patterns.add<SumRowsToHip, ClampToHip, ScaleToHip, SoftMaxToHip, ArgsortToHip,
                TopKToHip, GluToHip, PadToHip, UnaryToHip, SqrToHip, SqrtToHip,
                LogToHip, Pool1dToHip, ContToHip, ArangeToHip, FillToHip,
-               SetRowsToHip, StoreToHip, RopeToHip, RepeatToHip, Im2colToHip, UpscaleToHip>(
-      patterns.getContext());
+               SetRowsToHip, StoreToHip, RopeToHip, RepeatToHip, Im2colToHip,
+               UpscaleToHip>(patterns.getContext());
 }
 
 } // namespace hip

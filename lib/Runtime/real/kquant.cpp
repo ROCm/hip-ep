@@ -585,9 +585,9 @@ int wrap_kquant_matmul_q8_1_parts(
       const int formatIds[HIP_KQUANT_MAX_PARTS] = {mappedFormat, mappedFormat,
                                                    mappedFormat, mappedFormat};
       if (int status = flagFailure(
-              state, hip_kquant_matmul_q8_1_parts(
-                         stream, quantized_activation, formatWeights,
-                         formatOutputs, formatNs, n, K, formatIds)))
+              state, hip_kquant_matmul_q8_1_parts(stream, quantized_activation,
+                                                  formatWeights, formatOutputs,
+                                                  formatNs, n, K, formatIds)))
         return status;
       continue;
     }
@@ -610,12 +610,10 @@ int wrap_kquant_matmul_q8_1_parts(
         size_t partWeightBytes = 0, partOutputBytes = 0, ignored = 0;
         if (!getMatmulBufferBytes(M, formatNs[q], K, 1, formatId, ignored,
                                   partWeightBytes, partOutputBytes) ||
+            hipdnn_ep::kquant::rangesOverlap(
+                workspace, workspaceBytes, formatWeights[q], partWeightBytes) ||
             hipdnn_ep::kquant::rangesOverlap(workspace, workspaceBytes,
-                                             formatWeights[q],
-                                             partWeightBytes) ||
-            hipdnn_ep::kquant::rangesOverlap(workspace, workspaceBytes,
-                                             formatOutputs[q],
-                                             partOutputBytes))
+                                             formatOutputs[q], partOutputBytes))
           workspace = nullptr;
       }
       if (workspace &&
