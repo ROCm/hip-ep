@@ -4283,7 +4283,8 @@ bool QMoEOp::isExpertOperand(OpOperand &operand) {
   };
   return in(getFc1ExpertsWeightsMutable()) || in(getFc1ScalesMutable()) ||
          in(getFc1ExpertsBiasMutable()) || in(getFc2ExpertsWeightsMutable()) ||
-         in(getFc2ScalesMutable()) || in(getFc2ExpertsBiasMutable());
+         in(getFc2ScalesMutable()) || in(getFc2ExpertsBiasMutable()) ||
+         in(getFc1ZeroPointsMutable()) || in(getFc2ZeroPointsMutable());
 }
 
 //===----------------------------------------------------------------------===//
