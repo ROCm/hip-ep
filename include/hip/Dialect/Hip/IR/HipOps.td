@@ -7,6 +7,7 @@
 #define HIP_OPS
 
 include "hip/Dialect/Hip/IR/HipDialect.td"
+include "hip/Dialect/Hip/IR/HipEnums.td"
 include "hip/Dialect/Hip/IR/HipDpsOpInterface.td"
 include "hip/Dialect/Hip/IR/HipOpStateInterface.td"
 include "hip/Dialect/Hip/IR/HipElementMoveInterface.td"
@@ -1025,6 +1026,56 @@ def Hip_MatmulOp : Hip_DpsOp_WithInfer<"matmul", "Output", [OpStateOpInterface]>
 //===----------------------------------------------------------------------===//
 // Quantized Operations
 //===----------------------------------------------------------------------===//
+
+def Hip_PackedMatmulOp : Hip_DpsOp_WithInfer<"matmul_packed", "Output", [OpStateOpInterface]> {
+  let summary = "Matrix multiplication with a block-encoded right operand";
+  let description = [{
+    Computes Y[M,N] = A[M,K] * decode(B[N,row_bytes])^T. Each row of B
+    contains complete blocks, including their quantization metadata. The
+    encoding names a byte layout (for example, "q4_0" or "q4_K"); it does
+    not select a frontend, kernel, or reduction order. Version 1 uses the
+    GGUF block layouts listed in hip/Dialect/Hip/IR/BlockEncodings.h. K and
+    N are static; M is positive and may be dynamic.
+    For q4_0, group_size = 32 and row_bytes = (K / 32) * 18.
+
+    The activation and destination independently have F16 or F32 storage.
+    Storage alone does not permit narrowing operands or reassociating sums;
+    `arithmetic` (`#hip.arithmetic<...>`) does:
+      - absent or `exact`: decoded weights, products and sums at the wider
+        of the two storage precisions, in order, rounded once to the
+        destination's storage;
+      - `f16_operands_f32_accumulate`: operands rounded to F16, products
+        accumulated in F32, in order;
+      - `f16_operands_f32_accumulate_reassoc`: the same, in any order.
+    A backend compiles only the arithmetic it implements.
+    The destination is fully overwritten. In tensor form the operation
+    returns its destination type. In memref form it returns no value and
+    the destination must not overlap either input.
+
+    Execution: a compiler backend compiles the operation ahead of time and
+    attaches `hip.packed.image` (an LLVM global holding a packed-matmul image,
+    lib/Loom/Runtime/packed_matmul_image.fbs) and `hip.packed.grid` (a host
+    function computing launch counts from M). The operation then lowers to a
+    `wrap_packed_matmul` call; without both attributes it cannot be lowered.
+  }];
+  let arguments = (ins Hip_ContextType:$ctx, Hip_TensorOrMemRef:$input,
+    Hip_TensorOrMemRef:$packed, Hip_TensorOrMemRef:$output,
+    StrAttr:$encoding, I64Attr:$encoding_version,
+    I64Attr:$K, I64Attr:$N, I64Attr:$group_size,
+    OptionalAttr<Hip_ArithmeticAttr>:$arithmetic);
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $input `,` $packed `:` type($input) `,` type($packed) `)`
+    `outs` `(` $output `:` type($output) `)` attr-dict (`:` type($result_tensors)^)?
+  }];
+  let extraClassDeclaration = [{
+    ::mlir::Value generateOpStateInit(::mlir::OpBuilder &builder,
+                                      ::mlir::Location loc, ::mlir::Value state, int32_t slot) {
+      return ::mlir::hip::emitOpStateConstruct(builder, loc, state, slot,
+          "hipdnn_ep_op_state_construct_packed_matmul", {});
+    }
+  }];
+  let hasVerifier = 1;
+}
 
 def Hip_MatMulNBitsOp : Hip_DpsOp_WithInfer<"matmul_nbits", "Output", [AttrSizedOperandSegments,
                                               OpStateOpInterface]> {
