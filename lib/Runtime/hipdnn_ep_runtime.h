@@ -379,8 +379,8 @@ int hipdnn_ep_state_ensure_workspace(RuntimeState *state, size_t needed_size);
 // Per-session scratch for wrap_qmoe transient buffers (device + pinned-host
 // mirror for routing readback). Replaces the per-call hipMalloc/hipFree storm
 // (8 buffers x N MoE layers per inference). Same grow-on-demand policy as
-// the shared workspace; never shrinks. See runtime_state_internal.h for
-// rationale.
+// the shared workspace; never shrinks. A new device scratch is zeroed on the
+// session stream. See runtime_state_internal.h for rationale.
 void *hipdnn_ep_state_get_qmoe_scratch(RuntimeState *state);
 int hipdnn_ep_state_ensure_qmoe_scratch(RuntimeState *state,
                                         size_t needed_size);
@@ -2173,6 +2173,10 @@ int wrap_qmoe(
     const void *correction_bias, // (nullable) [num_experts] fp32
     int64_t routing_type,        // HIPDNN_EP_QMOE_ROUTING_*
     float routed_scaling_factor, float routing_norm_eps,
+    // (nullable, both or neither) the producer's int8 copy of `input` and
+    // its fp32 scales per 32, valid when hip_norm_quant_supported(num_tokens,
+    // hidden_size, 32); the int8 decode then skips quantizing the input.
+    const void *input_quant, const void *input_scale,
     // (nullable) when set, the six fc1/fc2 expert pointers are ignored
     const hipdnn_qmoe_offload_t *offload);
 

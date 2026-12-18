@@ -31,6 +31,7 @@ static int hipdnn_ep_qmoe_run(
     int64_t normalize_routing_weights, int64_t elem_size,
     const void *correction_bias, int64_t routing_type,
     float routed_scaling_factor, float routing_norm_eps,
+    const void *input_quant, const void *input_scale,
     const QMoEExpertHook *hook) {
   OP_PROFILE(
       "qmoe",
@@ -283,7 +284,12 @@ static int hipdnn_ep_qmoe_run(
   size_t sz_num_tiles =
       grouped ? align_up_64(num_tile_classes * sizeof(int32_t)) : 0;
 
-  size_t off_expert_indices = 0;
+  // The dp4a decode's group counters stay at the front of the scratch, where
+  // no other sub-buffer of any shape reaches; the scratch is zeroed when
+  // allocated and every call leaves them zero.
+  size_t sz_mid_counters =
+      align_up_64(HIP_QMOE_MID_COUNTERS * sizeof(uint32_t));
+  size_t off_expert_indices = sz_mid_counters;
   size_t off_expert_weights = off_expert_indices + sz_expert_indices;
   size_t off_fc1_buf = off_expert_weights + sz_expert_weights;
   size_t off_act_buf = off_fc1_buf + sz_fc1_buf;
@@ -321,6 +327,7 @@ static int hipdnn_ep_qmoe_run(
   }
   char *scratch_base =
       static_cast<char *>(hipdnn_ep_state_get_qmoe_scratch(state));
+  void *d_mid_counters = scratch_base;
   void *d_expert_indices = scratch_base + off_expert_indices;
   void *d_expert_weights = scratch_base + off_expert_weights;
   void *d_fc1_buf = scratch_base + off_fc1_buf;
@@ -456,6 +463,14 @@ static int hipdnn_ep_qmoe_run(
                       "k=%lld)\n",
                       dp4a_ok ? " dp4a" : "", (long long)num_tokens,
                       (long long)k);
+    // The producer wrote input_quant under this same test, so a shape it
+    // skipped never reads a stale copy.
+    const bool input_quantized =
+        dp4a_ok && input_quant && input_scale && block_size == 32 &&
+        hip_norm_quant_supported(num_tokens, hidden_size, 32);
+    void *q_in = input_quantized ? const_cast<void *>(input_quant) : d_a_qb_in;
+    void *s_in =
+        input_quantized ? const_cast<void *>(input_scale) : d_a_scale_in;
     // dp4a serves the whole burst in one set of launches (T*k slots in
     // flight instead of k), which keeps more of the GPU busy per launch.
     if (dp4a_ok && hipdnn_ep_qmoe_burst_enabled()) {
@@ -484,9 +499,10 @@ static int hipdnn_ep_qmoe_run(
         HIP_CHECK(hip_qmoe_decode_fused_dp4a(
             stream, in_t, idx_t, wts_t, fc1_weights, fc1_scales,
             fc1_zero_points, fc1_bias, fc2_weights, fc2_scales, fc2_zero_points,
-            fc2_bias, d_fc2_buf, d_act_buf, out_t, d_a_qb_in, d_a_scale_in,
-            d_a_qb_mid, d_a_scale_mid, hidden_size, inter_size, k, block_size,
-            activation_alpha, activation_beta, swiglu_limit, elem_size, 1));
+            fc2_bias, d_fc2_buf, d_act_buf, out_t, q_in, s_in, d_a_qb_mid,
+            d_a_scale_mid, d_mid_counters, input_quantized, hidden_size,
+            inter_size, k, block_size, activation_alpha, activation_beta,
+            swiglu_limit, elem_size, 1));
       } else {
         HIP_CHECK(hip_qmoe_decode_fused(
             stream, in_t, idx_t, wts_t, fc1_weights, fc1_scales,
@@ -702,6 +718,7 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
               int64_t normalize_routing_weights, int64_t elem_size,
               const void *correction_bias, int64_t routing_type,
               float routed_scaling_factor, float routing_norm_eps,
+              const void *input_quant, const void *input_scale,
               const hipdnn_qmoe_offload_t *offload) {
   const QMoEExpertHook *hook = nullptr;
   if (offload) {
@@ -726,6 +743,6 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
       block_size, swiglu_fusion, activation_type, activation_alpha,
       activation_beta, swiglu_limit, normalize_routing_weights, elem_size,
       correction_bias, routing_type, routed_scaling_factor, routing_norm_eps,
-      hook);
+      input_quant, input_scale, hook);
   return offload ? flagFailure(state, rc) : rc;
 }

@@ -289,10 +289,11 @@ static mlir::LogicalResult convertQMoE(mlir::Operation *op,
       rewriter, loc, context, input, routerProbs, fc1Weights, fc1Scales,
       fc2Weights, fc2Scales, fc1Bias, fc2Bias, fc3Weights, fc3Scales, fc3Bias,
       fc1ZeroPoints, fc2ZeroPoints, fc3ZeroPoints, routerWeights,
-      correctionBias, init, expertWeightBitsAttr, kAttr, blockSizeAttr,
-      normalizeAttr, swigluFusionAttr, useSparseAttr, activationAlphaAttr,
-      activationBetaAttr, swigluLimitAttr, activationTypeAttr, routingTypeAttr,
-      scaleAttr, normEpsAttr);
+      correctionBias, /*input_quant=*/mlir::Value(),
+      /*input_scale=*/mlir::Value(), init, expertWeightBitsAttr, kAttr,
+      blockSizeAttr, normalizeAttr, swigluFusionAttr, useSparseAttr,
+      activationAlphaAttr, activationBetaAttr, swigluLimitAttr,
+      activationTypeAttr, routingTypeAttr, scaleAttr, normEpsAttr);
   rewriter.replaceOp(op, hipOp->getResults());
   return mlir::success();
 }

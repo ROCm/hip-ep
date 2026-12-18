@@ -37,7 +37,7 @@
 // CHECK-NEXT: %[[W2:.*]] = llvm.mlir.zero : !llvm.ptr
 // CHECK-NEXT: %[[S2:.*]] = llvm.mlir.zero : !llvm.ptr
 // CHECK-NEXT: %[[B2:.*]] = llvm.mlir.zero : !llvm.ptr
-// CHECK-NEXT: llvm.call @wrap_qmoe(%arg0, %{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}}, %[[W1]], %[[S1]], %[[B1]], %[[W2]], %[[S2]], %[[B2]], {{.*}}, %[[INFO]]) : (!llvm.ptr, {{.*}}, f32, f32, !llvm.ptr) -> i32
+// CHECK-NEXT: llvm.call @wrap_qmoe(%arg0, %{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}}, %[[W1]], %[[S1]], %[[B1]], %[[W2]], %[[S2]], %[[B2]], {{.*}}, %[[INFO]]) : (!llvm.ptr, {{.*}}, f32, f32, !llvm.ptr, !llvm.ptr, !llvm.ptr) -> i32
 
 // ERR: error: 'hip.qmoe' op expert offload needs every fc1/fc2 weight, scale, and bias disk-resident and a hip.expert_offload_node attribute
 
