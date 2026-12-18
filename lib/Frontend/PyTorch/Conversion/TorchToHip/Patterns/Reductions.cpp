@@ -335,7 +335,6 @@ class MaxDimLowering : public OpConversionPattern<TorchOp> {
     bool keepDim;
     if (!inputType || !valuesType || !indicesType ||
         !inputType.hasStaticShape() || inputType.getRank() == 0 ||
-        inputType.getRank() > 4 ||
         !llvm::all_of(inputType.getShape(), [](int64_t d) { return d > 0; }) ||
         !matchPattern(op.getDim(), Torch::m_TorchConstantInt(&axis)) ||
         !matchPattern(op.getKeepdim(), Torch::m_TorchConstantBool(&keepDim)))
@@ -343,9 +342,6 @@ class MaxDimLowering : public OpConversionPattern<TorchOp> {
           op, "requires a static tensor, axis and keepdim flag");
 
     const int64_t rank = inputType.getRank();
-    if (rank == 1 && !keepDim)
-      return rewriter.notifyMatchFailure(
-          op, "rank-one scalar extrema result is unsupported");
     if (axis < 0)
       axis += rank;
     Type element = inputType.getElementType();
@@ -521,11 +517,10 @@ class L2NormLowering : public OpConversionPattern<TorchOp> {
         this->getTypeConverter()->template convertType<RankedTensorType>(
             op.getResult());
     if (!type || !result || !type.hasStaticShape() || type.getRank() == 0 ||
-        type.getRank() > 4 || !type.getElementType().isF32() ||
-        !result.getElementType().isF32() ||
+        !type.getElementType().isF32() || !result.getElementType().isF32() ||
         llvm::any_of(type.getShape(), [](int64_t d) { return d <= 0; }))
-      return rewriter.notifyMatchFailure(
-          op, "requires positive static FP32 rank 1 to 4");
+      return rewriter.notifyMatchFailure(op,
+                                         "requires positive static FP32 input");
     constexpr bool scalar = std::is_same_v<TorchOp, Torch::AtenNormScalarOp>;
     constexpr bool scalarDim =
         std::is_same_v<TorchOp, Torch::AtenNormScalarOptDimOp>;
@@ -609,11 +604,11 @@ class AllLowering : public OpConversionPattern<TorchOp> {
         this->getTypeConverter()->template convertType<RankedTensorType>(
             op.getResult());
     if (!type || !result || !type.hasStaticShape() || type.getRank() == 0 ||
-        type.getRank() > 4 || !type.getElementType().isSignlessInteger(1) ||
+        !type.getElementType().isSignlessInteger(1) ||
         !result.getElementType().isSignlessInteger(1) ||
         llvm::any_of(type.getShape(), [](int64_t d) { return d <= 0; }))
       return rewriter.notifyMatchFailure(
-          op, "requires a nonempty static boolean tensor of rank 1 to 4");
+          op, "requires a nonempty static boolean tensor");
     SmallVector<int64_t> axes;
     bool keep = false;
     if constexpr (AllDimensions) {
@@ -684,7 +679,7 @@ class ArgmaxLowering : public OpConversionPattern<Torch::AtenArgmaxOp> {
     int64_t axis;
     bool keepDim;
     if (!inputType || !resultType || !inputType.hasStaticShape() ||
-        inputType.getRank() == 0 || inputType.getRank() > 4 ||
+        inputType.getRank() == 0 ||
         !llvm::all_of(inputType.getShape(), [](int64_t d) { return d > 0; }) ||
         !matchPattern(op.getDim(), Torch::m_TorchConstantInt(&axis)) ||
         !matchPattern(op.getKeepdim(), Torch::m_TorchConstantBool(&keepDim)))
@@ -694,11 +689,9 @@ class ArgmaxLowering : public OpConversionPattern<Torch::AtenArgmaxOp> {
     if (axis < 0)
       axis += rank;
     Type element = inputType.getElementType();
-    if (axis < 0 || axis >= rank || (rank == 1 && !keepDim) ||
-        (!element.isF16() && !element.isF32()) ||
+    if (axis < 0 || axis >= rank || (!element.isF16() && !element.isF32()) ||
         !resultType.getElementType().isSignlessInteger(64))
-      return rewriter.notifyMatchFailure(
-          op, "unsupported axis, dtype or scalar result");
+      return rewriter.notifyMatchFailure(op, "unsupported axis or dtype");
     SmallVector<int64_t> shape(inputType.getShape());
     if (keepDim)
       shape[axis] = 1;
@@ -753,9 +746,10 @@ class SoftmaxLowering : public OpConversionPattern<Torch::Aten_SoftmaxOp> {
         return rewriter.notifyMatchFailure(
             op, "requires FP16 input and FP32 output");
     } else if (inputElement != outputElement ||
-               (!inputElement.isF16() && !inputElement.isF32())) {
+               (!inputElement.isF16() && !inputElement.isBF16() &&
+                !inputElement.isF32())) {
       return rewriter.notifyMatchFailure(
-          op, "requires matching FP16 or FP32 types");
+          op, "requires matching FP16, BF16 or FP32 types");
     }
     FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
     if (failed(ctxOrFailure))
@@ -846,7 +840,7 @@ class CumsumLowering : public OpConversionPattern<Torch::AtenCumsumOp> {
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     int64_t axis;
     if (!inputType || !resultType || !inputType.hasStaticShape() ||
-        inputType.getRank() == 0 || inputType.getRank() > 4 ||
+        inputType.getRank() == 0 ||
         inputType.getShape() != resultType.getShape() ||
         !llvm::all_of(inputType.getShape(), [](int64_t d) { return d > 0; }) ||
         !matchPattern(op.getDim(), Torch::m_TorchConstantInt(&axis)))
