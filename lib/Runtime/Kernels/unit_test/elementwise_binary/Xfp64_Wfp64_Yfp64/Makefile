@@ -2,7 +2,7 @@
 # custom_kernels elementwise_binary (f64 lhs, rhs and output) Test
 #
 #   make test        HIP_SDK=<sdk> [OFFLOAD=--offload-arch=<gfx>] [COVERAGE=1|2|3]
-#   make test_custom HIP_SDK=<sdk> LHS=<NxCxHxW> RHS=<NxCxHxW> [OP=add|mul|min|max] [SEED=<seed>]
+#   make test_custom HIP_SDK=<sdk> LHS=<NxCxHxW> RHS=<NxCxHxW> [OP=add|mul|min|max|div] [SEED=<seed>]
 #   make clean
 #
 # OFFLOAD defaults to the release target, gfx11-generic. Pass

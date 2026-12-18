@@ -212,7 +212,7 @@ COVERAGE=N` (any leaf, or the top-level aggregator) builds and runs it.
   underflow to a signed zero), plus one unsupported pair, on sizes COVERAGE
   thins (tier1 = 2 sizes, tier2 = 3, tier3 = 4). Outputs are compared
   bit-exactly with a CPU reference.
-- **elementwise_binary** (`Xfp64_Wfp64_Yfp64`): f64 Add / Mul / Min / Max on
+- **elementwise_binary** (`Xfp64_Wfp64_Yfp64`): f64 Add / Mul / Min / Max / Div on
   every special-value pair plus random full-mantissa values, on equal shapes
   (flat kernel) and scalar, one-axis, last-axis and two-sided broadcasts (4-D
   kernel), plus one unsupported dtype; COVERAGE thins the shapes (tier1 = 8,

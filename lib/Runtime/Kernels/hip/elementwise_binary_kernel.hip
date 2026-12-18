@@ -1036,6 +1036,8 @@ __device__ __forceinline__ double ew_apply_f64(int op, double a, double b) {
     return a * b;
   case 2:
     return (__builtin_isnan(a) || a < b) ? a : b;
+  case 4:
+    return a / b;
   default:
     return (__builtin_isnan(a) || a > b) ? a : b;
   }

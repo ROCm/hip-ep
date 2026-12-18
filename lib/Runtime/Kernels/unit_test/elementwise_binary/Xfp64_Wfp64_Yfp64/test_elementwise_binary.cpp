@@ -3,11 +3,11 @@
  * Licensed under the MIT License.
  *
  * Standalone unit test for hip_elementwise_binary_bcast (Add / Mul / Min /
- * Max) with f64 lhs, rhs and output.
+ * Max / Div) with f64 lhs, rhs and output.
  *
  * Every output is compared bit-exactly with a CPU reference computed in this
- * file in double. Add and Mul are single IEEE operations, so the GPU result
- * must match to the last bit; an f32 intermediate anywhere in the kernel
+ * file in double. Add, Mul and Div are single IEEE operations, so the GPU
+ * result must match to the last bit; an f32 intermediate anywhere in the kernel
  * fails almost every random case. Min and Max follow the ORT CPU EP: a NaN in
  * either operand gives NaN, and when the operands compare equal the result is
  * rhs, so Min(+0, -0) = -0 and Min(-0, +0) = +0 (signed zeros are compared
@@ -16,9 +16,10 @@
  * Inputs: the first elements of each operand are a list of f64 special values
  * (signed zeros, infinities, NaN, values that differ from 1 only beyond f32
  * precision, the largest finite value), then seeded random values with full
- * 52-bit mantissas. Every operand and result is a normal number, zero, inf or
- * NaN: whether the GPU keeps f64 subnormals is a device denormal-mode
- * property, not a property of this kernel.
+ * 52-bit mantissas. Every operand is a normal number, zero, inf or NaN, and so
+ * is every sum, product, min and max. A quotient can be subnormal (x / DBL_MAX);
+ * it also passes as a zero of the same sign, because whether the GPU keeps f64
+ * subnormals is a device denormal-mode property, not a property of this kernel.
  *
  * Shapes: equal shapes (the flat kernel) and broadcasts of a scalar on either
  * side, of one axis, of the last axis and of several axes on both sides at
@@ -33,7 +34,7 @@
  * Usage:
  *   test_elementwise_binary.exe [--coverage 1|2|3]   built-in cases (default 3)
  *   test_elementwise_binary.exe --lhs NxCxHxW --rhs NxCxHxW
- *                               [--op add|mul|min|max] [--seed <seed>]
+ *                               [--op add|mul|min|max|div] [--seed <seed>]
  *                                        one case; seed defaults to the output
  *                                        volume
  */
@@ -198,8 +199,8 @@ namespace {
 
 constexpr int64_t kGuardElements = 64;
 constexpr uint8_t kFillBytes[2] = {0xa5, 0x5a};
-constexpr const char* kOpNames[] = {"add", "mul", "min", "max"};
-constexpr int kOpCount = 4;
+constexpr const char* kOpNames[] = {"add", "mul", "min", "max", "div"};
+constexpr int kOpCount = 5;
 
 uint64_t double_bits(double d) {
   uint64_t bits;
@@ -215,14 +216,16 @@ double bits_double(uint64_t bits) {
 
 // ---- reference -------------------------------------------------------------
 
-// op as hip_elementwise_binary_bcast: 0 = add, 1 = mul, 2 = min, 3 = max.
-// Min/Max as the ORT CPU EP: NaN wins, and equal operands give rhs.
+// op as hip_elementwise_binary_bcast: 0 = add, 1 = mul, 2 = min, 3 = max,
+// 4 = div. Min/Max as the ORT CPU EP: NaN wins, and equal operands give rhs.
 double reference(int op, double a, double b) {
   switch (op) {
   case 0:
     return a + b;
   case 1:
     return a * b;
+  case 4:
+    return a / b;
   default:
     if (std::isnan(a)) {
       return a;
@@ -538,6 +541,12 @@ bool run_case(int op, const Shape4& lhs, const Shape4& rhs, uint64_t seed,
           (std::isnan(want[i]) && std::isnan(got))) {
         continue;
       }
+      // A quotient such as 1 / DBL_MAX is subnormal; the device denormal mode
+      // decides whether it is kept or flushed to a zero of the same sign.
+      if (std::fpclassify(want[i]) == FP_SUBNORMAL && got == 0.0 &&
+          std::signbit(got) == std::signbit(want[i])) {
+        continue;
+      }
       if (first < 0) {
         first = i;
         first_got = got;
@@ -706,7 +715,7 @@ Options parse_options(int argc, char** argv) {
         }
       }
       if (o.op < 0) {
-        throw std::invalid_argument("op must be add, mul, min or max");
+        throw std::invalid_argument("op must be add, mul, min, max or div");
       }
       o.custom = true;
     } else if (argument == "--seed") {
@@ -717,7 +726,7 @@ Options parse_options(int argc, char** argv) {
       throw std::invalid_argument(
           "unknown argument " + argument +
           "; usage: [--coverage 1|2|3] | [--lhs NxCxHxW] [--rhs NxCxHxW] "
-          "[--op add|mul|min|max] [--seed <seed>]");
+          "[--op add|mul|min|max|div] [--seed <seed>]");
     }
   }
   const Shape4 out = broadcast_shape(o.lhs, o.rhs);
@@ -750,7 +759,7 @@ int run(int argc, char** argv) {
     }
     std::cout << "elementwise_binary coverage=" << options.coverage
               << " -> running " << shape_count << " shape(s) x " << kOpCount
-              << " op(s) (add, mul, min, max) + 1 unsupported case = "
+              << " op(s) (add, mul, min, max, div) + 1 unsupported case = "
               << shape_count * kOpCount + 1 << " elementwise_binary cases\n";
     for (const ShapeCase& s : kShapes) {
       if (s.min_coverage > options.coverage) {

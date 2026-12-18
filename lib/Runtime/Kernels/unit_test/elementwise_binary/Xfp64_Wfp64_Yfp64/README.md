@@ -1,16 +1,16 @@
 # elementwise_binary / Xfp64_Wfp64_Yfp64
 
 Unit test for `hip_elementwise_binary_bcast` (`hip/elementwise_binary_kernel.hip`)
-with f64 lhs (`X`), rhs (`W`) and output (`Y`), for all four of its ops: Add,
-Mul, Min and Max.
+with f64 lhs (`X`), rhs (`W`) and output (`Y`), for all five of its ops: Add,
+Mul, Min, Max and Div.
 
 ## What it checks
 
 Every output is compared **bit-exactly** with a CPU reference written in the
 test and computed in double. A NaN result matches any NaN.
 
-- Add and Mul are single IEEE operations, so the GPU must match to the last
-  bit. An f32 intermediate anywhere in the f64 path fails: the special values
+- Add, Mul and Div are single IEEE operations, so the GPU must match to the
+  last bit. An f32 intermediate anywhere in the f64 path fails: the special values
   include 1 + 2^-40, 1 + 2^-52 and 1 - 2^-30, which round to 1 in f32, and
   random operands have full 52-bit mantissas.
 - Min and Max follow the ORT CPU EP, checked against onnxruntime 1.23: a NaN
@@ -19,11 +19,14 @@ test and computed in double. A NaN result matches any NaN.
   compared bit for bit.
 - Special values: +-0, +-inf, NaN, +-1, 2, 3, 0.1, 1/3, the values above,
   +-the largest finite f64, 1e300 and 1e-100, so overflow to inf, inf - inf,
-  0 * inf and NaN in either operand are all covered. Equal-shape cases hold
-  every special pair. The rest of each tensor is seeded random values.
-- Every operand and result is normal, zero, inf or NaN: random operands use
-  exponents in [-200, 200]. Whether the GPU keeps f64 subnormals is a device
-  denormal-mode property, not a property of this kernel.
+  0 * inf, 0 / 0, x / 0 and NaN in either operand are all covered. Equal-shape
+  cases hold every special pair. The rest of each tensor is seeded random
+  values.
+- Every operand is normal, zero, inf or NaN (random operands use exponents in
+  [-200, 200]), and so is every sum, product, min and max. A quotient can be
+  subnormal (x / DBL_MAX); it also passes as a zero of the same sign, because
+  whether the GPU keeps f64 subnormals is a device denormal-mode property, not
+  a property of this kernel.
 - Every element is written and nothing outside the output: each case runs
   twice with two different fill bytes and 64 guard elements on each side.
 - An unsupported dtype (i8) returns -1 and leaves the output untouched. The
@@ -31,7 +34,7 @@ test and computed in double. A NaN result matches any NaN.
 
 ## Coverage
 
-Every shape runs all four ops. Equal shapes take the flat kernel; the others
+Every shape runs all five ops. Equal shapes take the flat kernel; the others
 take the 4-D broadcast kernel. `--coverage N` (or `HIPDNN_UT_COVERAGE`,
 default 3) picks the shapes; the unsupported case runs at every tier.
 
@@ -45,7 +48,7 @@ default 3) picks the shapes; the unsupported case runs at every tier.
 
 ```
 make test        HIP_SDK=<sdk> [OFFLOAD=--offload-arch=<gfx>] [COVERAGE=1|2|3]
-make test_custom HIP_SDK=<sdk> LHS=<NxCxHxW> RHS=<NxCxHxW> [OP=add|mul|min|max] [SEED=<seed>]
+make test_custom HIP_SDK=<sdk> LHS=<NxCxHxW> RHS=<NxCxHxW> [OP=add|mul|min|max|div] [SEED=<seed>]
 make build ...
 make clean
 ```
@@ -57,7 +60,7 @@ the suite:
 |---|---|---|---|
 | `LHS` | `--lhs` | `2x3x4x5` | lhs shape, 4-D; each extent in [1, 2^20]. |
 | `RHS` | `--rhs` | `1x3x1x1` | rhs shape, 4-D; each axis equal to lhs or 1 on one side. |
-| `OP` | `--op` | `add` | `add`, `mul`, `min` or `max`. |
+| `OP` | `--op` | `add` | `add`, `mul`, `min`, `max` or `div`. |
 | `SEED` | `--seed` | output volume | Seed of the random values, >= 0. |
 
 The output volume is at most 2^28. Unknown or out-of-range arguments, and
