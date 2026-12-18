@@ -9,6 +9,8 @@
 
 #include "decompose_constant_pow.hpp"
 
+#include "normalize_utils.hpp"
+
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/IR/HipShapeUtils.h"
 
@@ -32,11 +34,6 @@ namespace {
 /// at most 6 hip.mul up to 16 (n = 15), and the rounding error of the product
 /// grows with |n|, while hip.pow is one powf kernel that rounds once.
 constexpr uint64_t kMaxDecomposedPower = 16;
-
-/// hip.mul lowers through the 4-D shape-passing elementwise ABI
-/// (ElementwiseOpLowering); hip.pow, hip.sqrt and hip.reciprocal pass an
-/// element count and take any rank, so a higher rank keeps hip.pow.
-constexpr int64_t kMaxMulRank = 4;
 
 /// x^e as reciprocal(base^power) with base = sqrt(x) or x. The reciprocal and
 /// the sqrt are optional; power 0 is a fill of ones and power 1 is the base.
@@ -171,9 +168,11 @@ struct DecomposeConstantPow : public OpRewritePattern<PowOp> {
     if (!hasRuntimeKernels(*plan, resultType.getElementType()))
       return rewriter.notifyMatchFailure(
           op, "no runtime kernel for the replacement ops on this type");
-    if (plan->numMuls() > 0 && resultType.getRank() > kMaxMulRank)
+    if (plan->numMuls() > 0 && resultType.getRank() > kMaxElementwiseRank &&
+        !resultType.hasStaticShape())
       return rewriter.notifyMatchFailure(
-          op, "hip.mul takes rank <= 4; hip.pow keeps the higher rank");
+          op, "hip.mul takes rank <= 4 and a dynamic rank > 4 cannot be "
+              "packed; hip.pow keeps it");
 
     Value x = op.getInput();
     if (plan->isIdentity()) {

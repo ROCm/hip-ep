@@ -607,8 +607,20 @@ def NormalizePass : Pass<"hip-normalize", "mlir::func::FuncOp"> {
     non-finite exponents, the memref form, a pow that changes the type, an
     element type without a kernel for the replacement (hip.sqrt and
     hip.reciprocal take f16/f32/bf16; hip.mul also takes i16/i32/i64; f64
-    keeps hip.pow), and a rank above 4 when a hip.mul would be needed
-    (hip.mul takes rank <= 4; hip.sqrt and hip.reciprocal take any rank).
+    keeps hip.pow), and a dynamic rank above 4 when a hip.mul would be
+    needed (hip.mul takes rank <= 4 and only a static shape packs; hip.sqrt
+    and hip.reciprocal take any rank).
+
+    Elementwise rank packing. hip.add, hip.sub, hip.mul, hip.div, hip.max,
+    hip.min, hip.and, hip.or, hip.equal, hip.less and hip.mod take rank <= 4.
+    One of static rank above 4 becomes the same op, with the same attributes,
+    on contiguous axis groups (tensor.collapse_shape of the operands,
+    right-aligned first, and of the destination; a tensor.empty destination
+    is recreated at the packed shape; a rank-0 operand is used as is)
+    followed by tensor.expand_shape. Each group must be fully broadcast or
+    fully present in every operand. A dynamic rank above 4, or a broadcast
+    with no such grouping, stays and fails in the HIP-to-LLVM lowering, as in
+    the ONNX conversion's packing.
 
     The LayerNorm, GELU and batch-norm matchers that run later accept the
     decomposed forms, as they do for ONNX models. The pass is idempotent.
