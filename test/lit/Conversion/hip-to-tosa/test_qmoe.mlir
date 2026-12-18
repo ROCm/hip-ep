@@ -186,11 +186,10 @@ func.func @qmoe_packed_zero_points(%ctx: !hip.context, %x: tensor<1x2x32xf16>,
 
 // -----
 
-// Unfused SwiGLU (swiglu_fusion=0) puts the gate in a separate fc3 GEMM rather
-// than interleaved in fc1. The runtime rejects it too, so it stays a hip op.
-// CHECK-LABEL: func.func @qmoe_reject_unfused_swiglu
+// GeGLU is legal HIP IR. The SwiGLU-only TOSA decomposition must decline it.
+// CHECK-LABEL: func.func @qmoe_preserve_geglu
 // CHECK: hip.qmoe
-func.func @qmoe_reject_unfused_swiglu(%ctx: !hip.context, %x: tensor<1x2x32xf16>,
+func.func @qmoe_preserve_geglu(%ctx: !hip.context, %x: tensor<1x2x32xf16>,
                                       %router: tensor<2x2xf16>,
                                       %fc1w: tensor<2x32x16xui8>,
                                       %fc1s: tensor<2x32x2xf16>,
@@ -204,10 +203,10 @@ func.func @qmoe_reject_unfused_swiglu(%ctx: !hip.context, %x: tensor<1x2x32xf16>
         tensor<2x32x8xui8>, tensor<2x32x1xf16>)
       outs(%init : tensor<1x2x32xf16>)
       {expert_weight_bits = 4 : i64, k = 1 : i64, block_size = 16 : i64,
-       normalize_routing_weights = 0 : i64, swiglu_fusion = 0 : i64,
+       normalize_routing_weights = 0 : i64, swiglu_fusion = 1 : i64,
        use_sparse_mixer = 0 : i64,
        activation_alpha = 1.702000e+00 : f32, activation_beta = 1.000000e+00 : f32,
-       swiglu_limit = 7.000000e+00 : f32, activation_type = "swiglu"}
+       swiglu_limit = 7.000000e+00 : f32, activation_type = "geglu"}
       : tensor<1x2x32xf16>
   return %y : tensor<1x2x32xf16>
 }
