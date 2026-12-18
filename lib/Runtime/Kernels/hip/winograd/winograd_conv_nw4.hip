@@ -4,7 +4,8 @@
  */
 // AOT Winograd conv instances with 4 waves per group (see
 // winograd_conv_impl.h): 4,1,0 general, shape class (C16 and any C) and
-// residual (C16 and any C).
+// residual (C16 and any C), and the shape-class instances with a
+// channels-last output, input or both.
 #include "winograd_conv_impl.h"
 
 namespace {
@@ -21,6 +22,14 @@ constexpr HipWinogradInstance kInstances[] = {
      hip_winograd_launch_instance<4, true, false, true, false, true>},
     {true, false, Kind::ClassC16Nhwc,
      hip_winograd_launch_instance<4, true, false, true, true, true>},
+    {true, false, Kind::ClassIn,
+     hip_winograd_launch_instance<4, true, false, true, false, false, true>},
+    {true, false, Kind::ClassC16In,
+     hip_winograd_launch_instance<4, true, false, true, true, false, true>},
+    {true, false, Kind::ClassInNhwc,
+     hip_winograd_launch_instance<4, true, false, true, false, true, true>},
+    {true, false, Kind::ClassC16InNhwc,
+     hip_winograd_launch_instance<4, true, false, true, true, true, true>},
 };
 } // namespace
 

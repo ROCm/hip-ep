@@ -903,6 +903,12 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
     [N, C, H, W]. `hip-rocmlir-channels-last` sets it when every reader of
     the result is a convolution kernel that loads it channels-last.
 
+    `input_nhwc` (same conditions, and C % 8 == 0) says the input is stored
+    channels-last, [N, H, W, C]: the kernel loads the 8 channels of a tile
+    position with one vector load. The values are those of the
+    channels-first load. `hip-rocmlir-channels-last` sets it on a reader of
+    a channels-last tensor (winograd-load-max-channels).
+
     Attributes:
     - activation: "none", "relu" or "leaky_relu" (before the residual add)
     - alpha: the LeakyRelu slope (unused otherwise)
@@ -937,7 +943,8 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
     DefaultValuedAttr<F64Attr, "1.0">:$post_scale,
     DefaultValuedAttr<StrAttr, "\"none\"">:$post_activation,
     DefaultValuedAttr<F64Attr, "0.0">:$post_alpha,
-    DefaultValuedAttr<BoolAttr, "false">:$output_nhwc
+    DefaultValuedAttr<BoolAttr, "false">:$output_nhwc,
+    DefaultValuedAttr<BoolAttr, "false">:$input_nhwc
   );
 
   let assemblyFormat = [{
@@ -967,7 +974,8 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
             /*input_guard_bytes=*/nullptr, /*shape_class=*/nullptr,
             $_builder.getF64FloatAttr(post_scale),
             $_builder.getStringAttr(post_activation),
-            $_builder.getF64FloatAttr(post_alpha), /*output_nhwc=*/nullptr);
+            $_builder.getF64FloatAttr(post_alpha), /*output_nhwc=*/nullptr,
+            /*input_nhwc=*/nullptr);
     }]>
   ];
 

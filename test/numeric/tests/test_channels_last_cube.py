@@ -331,3 +331,75 @@ class TestChannelsLastResizeCarrier:
         rel = _rel_l2(on[0], off[0])
         print(f"resize carrier vs NCHW ({mode}): rel_l2 {rel:.3e}, bitwise {np.array_equal(on[0], off[0])}")
         assert rel <= 1e-3, f"the resize carrier moved the output: rel_l2 {rel:.3e}"
+
+
+def _winograd_load_model(kind, cin, mid, cout, h, w):
+    """A Winograd conv that reads a conv result: `direct` = 1x1 conv (rocMLIR kernel) -> LeakyRelu -> 3x3 conv;
+    `wino` = 3x3 conv -> LeakyRelu -> 3x3 conv (Winograd to Winograd). The last conv is the graph output."""
+    rng = np.random.default_rng(41)
+    k0 = 1 if kind == "direct" else 3
+    inits = [
+        numpy_helper.from_array(
+            (rng.standard_normal((mid, cin, k0, k0)) / np.sqrt(cin * k0 * k0)).astype(np.float16), "w0"
+        ),
+        numpy_helper.from_array(rng.uniform(-0.1, 0.1, (mid,)).astype(np.float16), "b0"),
+        numpy_helper.from_array((rng.standard_normal((cout, mid, 3, 3)) / np.sqrt(mid * 9)).astype(np.float16), "w1"),
+        numpy_helper.from_array(rng.uniform(-0.1, 0.1, (cout,)).astype(np.float16), "b1"),
+    ]
+    p0 = [k0 // 2] * 4
+    nodes = [
+        helper.make_node("Conv", ["x", "w0", "b0"], ["c0"], kernel_shape=[k0, k0], pads=p0),
+        helper.make_node("LeakyRelu", ["c0"], ["a"], alpha=0.1),
+        helper.make_node("Conv", ["a", "w1", "b1"], ["c1"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]),
+        helper.make_node("LeakyRelu", ["c1"], ["y"], alpha=0.1),
+    ]
+    model = make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, cin, h, w])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1, cout, h, w])],
+        initializers=inits,
+    )
+    feeds = [rng.uniform(-1, 1, (1, cin, h, w)).astype(np.float16)]
+    return model, feeds
+
+
+class TestWinogradNhwcLoad:
+    """HIPDNN_EP_WINOGRAD_NHWC_LOAD: a Winograd conv loads an NHWC edge with one vector load per tile position.
+    Per channel the operands are those of the NCHW load, so the Winograd conv itself is bitwise equal."""
+
+    @pytest.mark.parametrize(
+        "kind,cin,mid,cout,h,w",
+        [
+            ("direct", 8, 64, 64, 72, 84),  # C a multiple of 16
+            ("direct", 8, 40, 72, 72, 84),  # any-C instance: a half channel block, a half K block
+            ("direct", 8, 64, 64, 64, 64),  # 1x64x64x64: the NHWC type equals the NCHW type
+            ("direct", 8, 24, 32, 30, 46),  # edge tiles on a small image, C % 16 == 8
+            ("wino", 64, 64, 64, 72, 84),  # Winograd -> Winograd: NHWC store and NHWC load
+            ("wino", 40, 40, 72, 72, 84),
+            ("wino", 32, 1024, 1536, 16, 16),  # N * C * K >= 1.5M: the 8-wave instances
+        ],
+    )
+    def test_winograd_nhwc_load_matches_nchw(self, model_runner, monkeypatch, tmp_path, kind, cin, mid, cout, h, w):
+        model, feeds = _winograd_load_model(kind, cin, mid, cout, h, w)
+        monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "256")
+        monkeypatch.setenv("HIPDNN_EP_WINOGRAD_NHWC", "1")
+        outputs = {}
+        for load in ("0", "4096"):
+            report = tmp_path / f"fusion_wload{load}.jsonl"
+            monkeypatch.setenv("HIPDNN_EP_WINOGRAD_NHWC_LOAD", load)
+            monkeypatch.setenv("HIPDNN_EP_ROCMLIR_FUSION_REPORT", str(report))
+            actual, expected = model_runner.run_sample(model, feeds, name=f"wload{load}_{kind}_{mid}_{cout}_{h}x{w}")
+            compare_outputs(actual, expected, atol=2e-2, rtol=2e-2)
+            outputs[load] = (actual[0], _kernel_transposes(report) if report.exists() else None)
+        off, on = outputs["0"], outputs["4096"]
+        if kind == "direct" and on[1] is not None and off[1] is not None:
+            # Only when the 3x3 conv ran as Winograd is there an edge: the 1x1 kernel then stores NHWC.
+            print(f"producer transposes: load off {off[1]}, on {on[1]}")
+            assert off[1] == 0, "without HIPDNN_EP_WINOGRAD_NHWC_LOAD the Winograd conv ends the chain"
+        rel = _rel_l2(on[0], off[0])
+        bitwise = np.array_equal(on[0], off[0])
+        print(f"Winograd NHWC load vs NCHW ({kind}): rel_l2 {rel:.3e}, bitwise {bitwise}")
+        assert rel <= 1e-3, f"the NHWC load moved the output: rel_l2 {rel:.3e}"
+        if kind == "wino":
+            # No rocMLIR kernel changes: both Winograd convs compute the same values.
+            assert bitwise, "Winograd NHWC store + load is not bitwise equal to NCHW"

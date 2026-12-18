@@ -591,7 +591,8 @@ __device__ inline bool winograd_full_tiles_k_in(bool k_whole, Ki ki,
 // H and W and K a multiple of 8, so every output tile is whole and every K
 // block whole or its first half (a work-group-uniform test); C16, C a
 // multiple of 16, so every channel block is whole. Both false is the general
-// kernel.
+// kernel. IN_NHWC (shape class only): the input is stored [N, H, W, C]
+// (x's strides say so) with C a multiple of 8.
 //
 // f is the epilogue, called on the fp32 accumulator (PostInput: a float or a
 // vec<float, 2> pair) and the extra inputs at the position; it returns the
@@ -611,8 +612,8 @@ __device__ inline bool winograd_full_tiles_k_in(bool k_whole, Ki ki,
 // index math keeps their general form, which the measured register
 // allocation depends on.
 template <index_int NW, bool FE, bool FT, bool FULL_TILES = false,
-          bool C16 = false, bool OUT_NHWC = false, class F, class Output,
-          class Input, class Weights, class... Inputs>
+          bool C16 = false, bool OUT_NHWC = false, bool IN_NHWC = false,
+          class F, class Output, class Input, class Weights, class... Inputs>
 __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
                                        Inputs... inputs) {
   constexpr index_int CB = 16;
@@ -861,7 +862,51 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
             n_off + static_cast<int32_t>(c * x_sh[1]) * sizeof(half);
         return active ? (base_off + hw_off) : oob_byte;
       };
-      if (sw_b == 2) {
+      if constexpr (IN_NHWC) {
+        // The input is stored [N, H, W, C]: the lane's 8 channels of a tile
+        // position are one b128, so 16 loads per chunk instead of the 32
+        // b64 row loads of the packed NCHW path. Word pr of a load is the
+        // channel pair (2 * pr, 2 * pr + 1): the same (c, c + 1) words the
+        // NCHW path builds with v_perm_b32, so the transform sees the same
+        // operands and V is bit-identical. A position outside H or W, an
+        // inactive lane and (without C16) a chunk past C load at the OOB
+        // offset (0); C is a multiple of 8, so a chunk is whole or empty.
+        static_assert(FULL_TILES, "IN_NHWC is a shape-class flag");
+        (void)channel_off;
+        array<array<vec<half, 8>, 16>, v_chunks> raw;
+        repeat_c<v_chunks>([&](auto vc_val) {
+          constexpr index_int vc = vc_val;
+          const index_int c = c_base + vc * 16 + c_off;
+          const bool active = nt_active and (C16 or c < in_c);
+          const int32_t off =
+              n_off + hw_off + static_cast<int32_t>(c * x_sh[1]) * sizeof(half);
+          repeat_c<4>([&](auto i) {
+            repeat_c<4>([&](auto j) {
+              const int32_t e_off = (active and hi[i] and wj[j])
+                                        ? off + static_cast<int>(i) * sh_b +
+                                              static_cast<int>(j) * sw_b
+                                        : oob_byte;
+              auto word =
+                  __builtin_amdgcn_raw_buffer_load_b128(x_rsrc, e_off, 0, 0);
+              raw[vc][i * 4 + j] = bit_cast<vec<half, 8>>(word);
+            });
+          });
+        });
+        repeat_c<v_chunks>([&](auto vc_val) {
+          constexpr index_int vc = vc_val;
+          repeat_c<4>([&](auto pr_val) {
+            constexpr index_int pr = pr_val;
+            array<vec<half, 2>, 16> d;
+            repeat_c<16>([&](auto e) {
+              const vec<half, 8> h = raw[vc][e];
+              d[e] = __builtin_shufflevector(h, h, 2 * pr, 2 * pr + 1);
+            });
+            array<vec<half, 2>, 16> v;
+            winograd_input_transform_f23_vec<false>(d, v);
+            repeat_c<16>([&](auto wp) { v_pair[vc][pr][wp] = v[wp]; });
+          });
+        });
+      } else if (sw_b == 2) {
         // One b64 per row (4 columns) and channel, H-OOB rows and
         // inactive channels at the OOB offset (0). Then per channel
         // pair and row, 4 v_perm_b32 build the (c, c + 1) words of

@@ -231,6 +231,19 @@ bool winogradNhwcRequested() {
   return hip_env_is_on("HIPDNN_EP_WINOGRAD_NHWC");
 }
 
+// HIPDNN_EP_WINOGRAD_NHWC_LOAD=<channels>: Winograd convs load a
+// channels-last input of at most <channels> channels channels-last where the
+// channels-last layout is on. Unset, 0 or not a number: never.
+int64_t winogradNhwcLoadMaxChannels() {
+  int64_t channels = 0;
+  if (llvm::StringRef(hip_get_env("HIPDNN_EP_WINOGRAD_NHWC_LOAD"))
+          .trim()
+          .getAsInteger(10, channels) ||
+      channels < 0)
+    return 0;
+  return channels;
+}
+
 // HIPDNN_EP_ROCMLIR_CL_CARRIERS: a comma-separated list of the carrier kinds
 // of the channels-last chains ("pad", "resize", and "view" for the absorbed
 // nearest-upsample view of a reader), or "1" / "all" for every kind. Unset,
@@ -363,6 +376,9 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
         if (winogradNhwcRequested() &&
             winogradRequested(mlir::hip::resolveRocMlirArch()))
           target += "+wnhwc";
+        if (int64_t channels = winogradNhwcLoadMaxChannels();
+            channels > 0 && winogradRequested(mlir::hip::resolveRocMlirArch()))
+          target += "+wload=" + std::to_string(channels);
         if (std::string kinds = channelsLastCarriers().tag(); !kinds.empty())
           target += "+clc=" + kinds;
       }
@@ -747,6 +763,13 @@ bool CompilerDriver::runMLIRPasses(
           winograd && channelsLast.minSpatial > 0 && winogradNhwcRequested();
       // HIPDNN_EP_ROCMLIR_CL_CARRIERS (off unless set): the ops that keep a
       // chain going instead of ending it; see channelsLastCarriers.
+      // HIPDNN_EP_WINOGRAD_NHWC_LOAD=<channels> (off unless set): a Winograd
+      // conv reads a channels-last tensor of at most that many channels
+      // channels-last, so it continues a chain instead of ending one.
+      layoutOptions.winogradLoadMaxChannels =
+          winograd && channelsLast.minSpatial > 0
+              ? winogradNhwcLoadMaxChannels()
+              : 0;
       const ChannelsLastCarriers carriers = channelsLastCarriers();
       layoutOptions.padCarrier = channelsLast.minSpatial > 0 && carriers.pad;
       layoutOptions.resizeCarrier =
@@ -836,6 +859,8 @@ bool CompilerDriver::runMLIRPasses(
                                            accelTypes.end());
         channelsLastPass.winogradStore = layoutOptions.winogradStore;
         channelsLastPass.padCarrier = layoutOptions.padCarrier;
+        channelsLastPass.winogradLoadMaxChannels =
+            layoutOptions.winogradLoadMaxChannels;
         channelsLastPass.resizeCarrier = layoutOptions.resizeCarrier;
         channelsLastPass.commuteViews = layoutOptions.commuteViews;
         mlir::hip::addRocMlirFusionPasses(fusePm, fuseOpts, fusionReportPath,

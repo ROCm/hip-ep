@@ -871,8 +871,16 @@ LogicalResult WinogradConvOp::verify() {
   if (!input.getElementType().isF16() || !weights.getElementType().isF16() ||
       !output.getElementType().isF16())
     return emitOpError("requires f16 input, weights and output");
-  ArrayRef<int64_t> x = input.getShape(), w = weights.getShape(),
-                    y = output.getShape();
+  ArrayRef<int64_t> w = weights.getShape(), y = output.getShape();
+  // The input's [N, C, H, W], however it is stored.
+  SmallVector<int64_t, 4> x(input.getShape());
+  if (getInputNhwc()) {
+    x = {x[0], x[3], x[1], x[2]};
+    if (!getBias() || getResidual() ||
+        !isResidualClass(true, x[2], x[3], w[0]) || x[1] % 8 != 0)
+      return emitOpError("input_nhwc requires a bias, no residual, even H "
+                         "and W, K % 8 == 0 and C % 8 == 0");
+  }
   if (w[2] != 3 || w[3] != 3)
     return emitOpError("requires a 3x3 filter");
   if (getOutputNhwc()) {

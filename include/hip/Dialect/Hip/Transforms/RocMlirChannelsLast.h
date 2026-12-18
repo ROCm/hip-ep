@@ -52,6 +52,15 @@ struct RocMlirChannelsLastOptions {
   // edge's producer is named "hip.winograd_conv@<n>". Off: a Winograd conv
   // ends every chain.
   bool winogradStore = false;
+  // Winograd convs continue chains: a hip.winograd_conv in the same shape
+  // class that reads a channels-last candidate as its input, with C a
+  // multiple of 8 and at most this many channels, loads it [N, H, W, C]
+  // (input_nhwc) instead of ending the chain. Above the limit the reader
+  // refuses the tensor and it stays channels-first, as with 0 (off). The
+  // limit is per arch: the 8-channel vector load wins for few channels and
+  // loses for many. A Winograd reader has no problem key, so the row gate
+  // decides such an edge by its other kernels only.
+  int64_t winogradLoadMaxChannels = 0;
   // Carriers keep a chain going: a hip.pad with compile-time pads between
   // two members of a chain reads and writes the tensor channels-last (its
   // pads are reordered; it moves the same bytes as before, so it adds no

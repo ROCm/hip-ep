@@ -173,8 +173,10 @@ template <class T> struct winograd_res_view {
 // multiple of 16) also the channel test of the input load.
 #define HIP_WINOGRAD_GLOBAL(NW)                                                \
   __global__ __attribute__((amdgpu_flat_work_group_size(NW * 32, NW * 32)))
-// ONHWC (shape class only): the output is stored [N, H, W, K].
-template <index_int NW, bool FE, bool FT, bool CLS, bool C16, bool ONHWC>
+// ONHWC (shape class only): the output is stored [N, H, W, K]. INHWC (shape
+// class only, C a multiple of 8): the input is stored [N, H, W, C].
+template <index_int NW, bool FE, bool FT, bool CLS, bool C16, bool ONHWC,
+          bool INHWC>
 HIP_WINOGRAD_GLOBAL(NW)
 void hip_winograd_f23_conv_kernel(half *__restrict__ px, half *__restrict__ pu,
                                   const half *__restrict__ pb,
@@ -185,9 +187,12 @@ void hip_winograd_f23_conv_kernel(half *__restrict__ px, half *__restrict__ pu,
   // Microsoft C++ ABI mangle __amdgpu_buffer_rsrc_t, which it cannot.
 #if defined(__HIP_DEVICE_COMPILE__)
   constexpr index_int rows = FT ? 3 : 4;
-  const winograd_rt_view<half> x{px,
-                                 {array<index_int, 4>{n, c, h, w},
-                                  array<index_int, 4>{c * h * w, h * w, w, 1}}};
+  // The lens stay [N, C, H, W]; only the strides say how it is stored.
+  const winograd_rt_view<half> x{
+      px,
+      {array<index_int, 4>{n, c, h, w},
+       INHWC ? array<index_int, 4>{h * w * c, 1, w * c, c}
+             : array<index_int, 4>{c * h * w, h * w, w, 1}}};
   const winograd_rt_view<half> u{pu,
                                  {array<index_int, 4>{rows, 3, k, c},
                                   array<index_int, 4>{3 * k * c, k * c, c, 1}}};
@@ -199,10 +204,11 @@ void hip_winograd_f23_conv_kernel(half *__restrict__ px, half *__restrict__ pu,
              : array<index_int, 4>{k * h * w, h * w, w, 1}}};
   if constexpr (CLS) {
     (void)act;
-    winograd_conv_f23_wmma<NW, FE, FT, true, C16, ONHWC>(
+    winograd_conv_f23_wmma<NW, FE, FT, true, C16, ONHWC, INHWC>(
         winograd_cls_post{alpha}, y, x, u, winograd_cls_bias<half>{pb});
   } else {
-    static_assert(!C16 && !ONHWC, "C16 and ONHWC are shape-class flags");
+    static_assert(!C16 && !ONHWC && !INHWC,
+                  "C16, ONHWC and INHWC are shape-class flags");
     winograd_conv_f23_wmma<NW, FE, FT>(
         winograd_rt_post{alpha, act, pb != nullptr}, y, x, u,
         winograd_rt_bias<half>{pb, k});
@@ -280,9 +286,10 @@ static inline float hip_winograd_cls_alpha(const HipWinogradArgs &a) {
 }
 
 // Launches one instance. With CLS the caller has checked
-// hip_winograd_shape_class, with C16 also C % 16 == 0.
+// hip_winograd_shape_class, with C16 also C % 16 == 0, with INHWC also
+// C % 8 == 0.
 template <unsigned NW, bool FE, bool FT, bool CLS = false, bool C16 = false,
-          bool ONHWC = false>
+          bool ONHWC = false, bool INHWC = false>
 static int hip_winograd_launch_instance(const HipWinogradArgs &a) {
   using hipdnn_ep::winograd::half;
   dim3 grid;
@@ -291,7 +298,7 @@ static int hip_winograd_launch_instance(const HipWinogradArgs &a) {
   (void)hipGetLastError();
   hipLaunchKernelGGL(
       (hipdnn_ep::winograd::hip_winograd_f23_conv_kernel<NW, FE, FT, CLS, C16,
-                                                         ONHWC>),
+                                                         ONHWC, INHWC>),
       grid, dim3(NW * 32), 0, static_cast<hipStream_t>(a.stream),
       static_cast<half *>(const_cast<void *>(a.x)),
       static_cast<half *>(const_cast<void *>(a.store)),

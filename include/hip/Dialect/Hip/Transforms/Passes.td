@@ -573,6 +573,10 @@ def RocMlirChannelsLastPass
     Option<"winogradStore", "winograd-store", "bool", /*default=*/"false",
            "A shape-class hip.winograd_conv read only by convolution kernels "
            "stores its result channels-last (output_nhwc)">,
+    Option<"winogradLoadMaxChannels", "winograd-load-max-channels", "int64_t",
+           /*default=*/"0",
+           "A shape-class hip.winograd_conv reads a channels-last tensor of "
+           "at most this many channels channels-last (input_nhwc); 0: never">,
     Option<"padCarrier", "pad-carrier", "bool", /*default=*/"false",
            "A hip.pad with compile-time pads between chain members reads "
            "and writes channels-last">,

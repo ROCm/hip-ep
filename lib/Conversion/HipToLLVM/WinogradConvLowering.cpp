@@ -50,7 +50,11 @@ struct WinogradConvOpLowering : public ConvertOpToLLVMPattern<WinogradConvOp> {
       return null;
     };
 
-    ArrayRef<int64_t> x = cast<MemRefType>(op.getInput().getType()).getShape();
+    // [N, C, H, W] of the input, however it is stored.
+    SmallVector<int64_t, 4> x(
+        cast<MemRefType>(op.getInput().getType()).getShape());
+    if (op.getInputNhwc())
+      x = {x[0], x[3], x[1], x[2]};
     const int64_t K = cast<MemRefType>(op.getWeights().getType()).getDimSize(0);
 
     Value input = extractContiguousMemRefPtr(adaptor.getInput(), rewriter, loc);
@@ -107,8 +111,9 @@ struct WinogradConvOpLowering : public ConvertOpToLLVMPattern<WinogradConvOp> {
         i64Const(postActivation != "none" ? 1 : 0),
         f64Const(slope(postActivation, op.getPostAlpha())),
         // Flags: bit 0 allows the shape-class instance, bit 1 stores the
-        // output [N, H, W, K].
-        i64Const((op.getShapeClass() ? 1 : 0) | (op.getOutputNhwc() ? 2 : 0))};
+        // output [N, H, W, K], bit 2 reads the input [N, H, W, C].
+        i64Const((op.getShapeClass() ? 1 : 0) | (op.getOutputNhwc() ? 2 : 0) |
+                 (op.getInputNhwc() ? 4 : 0))};
     LLVM::CallOp::create(rewriter, loc, *fn, args);
     rewriter.eraseOp(op);
     return success();
