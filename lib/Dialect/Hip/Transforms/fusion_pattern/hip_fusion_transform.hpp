@@ -283,7 +283,7 @@ canTakeMatmulBias(mlir::PatternRewriter &, mlir::PDLResultList &,
 /// the non-quantized values share one element type, and GemmLowering accepts
 /// it (a bias of another precision has no single meaning on the fused op, and
 /// an integer matmul cannot be lowered with a bias); quantized ones may differ
-/// (each carries its own scale)
+/// (each carries its own scale), so mixed float/quantized chains also fuse
 inline mlir::LogicalResult
 hasOneGemmElementType(mlir::PatternRewriter &, mlir::PDLResultList &,
                       llvm::ArrayRef<mlir::PDLValue> args) {

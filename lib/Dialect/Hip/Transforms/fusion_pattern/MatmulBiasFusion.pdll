@@ -25,7 +25,8 @@ Constraint CanFuseMatmulBias(matmul: Op, bias: Value, add: Op) {
   IsRowBias(bias, add.0);
   // Float values share one element type that GemmLowering accepts: a bias of
   // another precision has no single meaning, and an integer matmul cannot
-  // lower with a bias. Quantized values each carry their own scale.
+  // lower with a bias. Quantized values (mixed included) each carry their own
+  // scale.
   HasOneGemmElementType(matmul.0, bias, add.0);
 }
 

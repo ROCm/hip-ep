@@ -69,6 +69,13 @@ func.func @gemm_no_c(%ctx: !hip.context, %a: tensor<4x8xf16>, %b: tensor<8x6xf16
   %g = hip.gemm(%ctx) ins(%a, %b : tensor<4x8xf16>, tensor<8x6xf16>) outs(%e : tensor<4x6xf16>) : tensor<4x6xf16>
   return %g : tensor<4x6xf16>
 }
+func.func @weight_only_matmul(%ctx: !hip.context, %a: tensor<4x8xf16>,
+                              %w: tensor<8x6x!quant.uniform<i8:f16, 0.0625:3>>) -> tensor<4x6xf16> {
+  %e = tensor.empty() : tensor<4x6xf16>
+  %m = hip.matmul(%ctx) ins(%a, %w : tensor<4x8xf16>, tensor<8x6x!quant.uniform<i8:f16, 0.0625:3>>)
+      outs(%e : tensor<4x6xf16>) : tensor<4x6xf16>
+  return %m : tensor<4x6xf16>
+}
 func.func @quant_gelu(%ctx: !hip.context, %a: tensor<8x!qa>) -> tensor<8x!qy> {
   %e = tensor.empty() : tensor<8x!qy>
   %g = hip.gelu(%ctx) ins(%a : tensor<8x!qa>) outs(%e : tensor<8x!qy>) : tensor<8x!qy>
@@ -198,6 +205,22 @@ int main() {
     check(gemm.getOperandQuantTypes() ==
               llvm::SmallVector<mlir::Type>{f16, f16, f16},
           "gemm without C: getOperandQuantTypes() is [f16, f16, f16]");
+  }
+
+  // A mixed op: per-operand answers; getQuantElementTypes() needs all
+  // operands quantized, so it is empty.
+  {
+    auto matmul = mlir::cast<mlir::hip::MatmulOp>(
+        findOp(*module, "weight_only_matmul", "hip.matmul"));
+    check(matmul.isQuantized(), "weight-only matmul: isQuantized() is true");
+    check(matmul.getInputQuantType(0) == f16 && !matmul.getUniformQuantType(0),
+          "weight-only matmul: A is f16, no uniform type");
+    check(isUniform(matmul.getInputQuantType(1), 0.0625, 3),
+          "weight-only matmul: B is the weight's uniform type");
+    check(matmul.getResultQuantType() == f16,
+          "weight-only matmul: result is f16");
+    check(mlir::hip::getQuantElementTypes(matmul).empty(),
+          "weight-only matmul: getQuantElementTypes() is empty");
   }
 
   // An op without the interface in ODS gets it at dialect load; a
