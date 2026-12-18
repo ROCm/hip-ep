@@ -22,6 +22,3 @@ if(NOT TARGET hipep_backend::hipep_backend)
     INTERFACE_INCLUDE_DIRECTORIES "${_hipep_backend_prefix}/include")
 endif()
 set(hipep_backend_FOUND TRUE)
-
-# The original ABI is unchanged; this optional interface has its own version.
-set(hipep_backend_Q40_SEPARATED @HIPDNN_EP_GGML_Q40_SEPARATED@)

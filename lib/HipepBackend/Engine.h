@@ -48,6 +48,7 @@ namespace hipep_backend {
 
 class DescriptionCopy;
 class Engine;
+class Q40Cache;
 struct Compiled;
 
 } // namespace hipep_backend
@@ -142,6 +143,7 @@ private:
   /// Waits for the compile under way and stops compiling.
   void stop();
 
+  std::shared_ptr<Q40Cache> q40Cache_;
   int device_;
   bool wave64_ = false;
   std::string cacheDir_;

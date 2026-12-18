@@ -2,62 +2,85 @@
 Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 Licensed under the MIT License.
 -->
-# Separated Q4_0 preparation for GGML
+# First-use Q4_0 preparation inside HIP-EP
 
-This optional SDK feature reuses the existing Q4_0 decoder and MatMulNBits kernel. It prepares a weight once, then reuses that representation for later matrix multiplications. It does not use the first-use fusion kernel.
+The existing GGML backend ABI 7 already describes Q4_0 weights and dispatches
+`MUL_MAT` to HIP-EP. No llama.cpp changes or caller extension are required.
 
-The matching llama.cpp bridge is required. Replacing the SDK alone does not activate this path in an unmodified caller.
-
-## Data path
+On gfx1151, eligible dense Q4_0 products use the existing MatMulNBits kernel:
 
 ```text
-First use:   GGML Q4_0 -> temporary RAW snapshot -> prepack -> original weight allocation
-                                                                    B + S
-                                                                      |
-                                             existing MatMulNBits <---+
-
-Later uses:  original allocation B + S -> existing MatMulNBits
+Unmodified GGML caller: supports / find / compile / run
+  -> HIP-EP compiler keeps the F32 activation for this product
+  -> first use: original Q4_0 -> private contiguous B + FP16 scales
+  -> F32 activation -> FP16 -> existing MatMulNBits -> FP16 -> F32 output
+  -> later uses: same private B/scales, no weight conversion
 ```
 
-For `G = N*K/32`, Q4_0 occupies `18*G` bytes. The prepared allocation contains `16*G` bytes of adjacent-K U4 payload followed by `2*G` bytes of FP16 scales. The zero point is the implicit integer 8. The converter preserves scale bits, including negative scales.
+Q4_0's 32-weight blocks hold a signed FP16 scale followed by 16 bytes of
+nonadjacent nibbles. The unchanged prepack kernel reorders the nibbles into
+adjacent U4 pairs and copies each scale bit for bit. MatMulNBits uses group
+size 32 and the default zero point 8. This conversion is lossless. The
+compute adapter uses FP16 activations and output; its numerical difference
+from the previous Q8_1/native route must be checked with native and model tests.
 
-The first call copies RAW bytes to separate temporary storage before writing B/S. This prevents a workgroup from overwriting another workgroup's unread source. The temporary snapshot is released after completion. The original allocation remains caller-owned.
+## Ownership and reuse
 
-GGML F32 activations are cast to FP16, and FP16 results are cast back to F32. FP16 input/output rounding differs from a fully F32 computation, even where the kernel accumulates in FP32. Cast workspace is shared by the weight-buffer registry and grows during graph preparation when required. Repeated calls within the prepared shape bounds do not allocate in the new owner path. Existing allocations inside the ordinary kernel wrapper are unchanged.
+- One backend owns the prepared-weight cache, shared by its compiled states.
+  The key is the original pointer, N and K. M is not a key: prefill and decode
+  reuse the same conversion.
+- The original GGML buffer is neither overwritten nor freed. Other raw-format
+  readers remain valid. Prepared B/scales occupy a separate allocation of the
+  same total size as the original Q4_0 tensor.
+- Model weights must remain immutable and alive until backend shutdown. Close
+  the backend before replacing/releasing its model weights. This ABI has no
+  weight-upload invalidation notification.
+- FP16 activation/output workspaces grow when needed and are reused. Repeated
+  calls fitting those workspaces do not allocate adapter-owned buffers.
+- Stream events order shared prepared weights and workspaces. Cross-stream
+  adapted products are ordered on the device. Host waits are limited to
+  workspace growth, failures and shutdown.
+- Shutdown drains outstanding adapted work before releasing private buffers.
+  Failed preparation stops this cache instead of reusing partial data.
 
-## Supported boundary
-
-- Dense Q4_0 `MUL_MAT`, K divisible by 32, one matrix per operand, F16/F32 A and Y where the upstream backend accepts the operation.
-- Qualified device selection is currently `gfx1151`; other devices retain the existing GGML path.
-- Complete original-graph reader checks run before scheduler copies replace sources. Aliases, GET_ROWS, unsupported readers and cross-device readers keep the weight RAW.
-- A newly unsupported reader of an already prepared allocation is rejected. Prepared bytes must never fall through to an unadapted Q4_0 reader.
-- Full reload, buffer clear/free and model lifetime changes invalidate the cache. Increasing M for the same weight lifetime grows shared cast workspace without decoding the weight again.
-- Other quantization formats retain their existing routes. This component does not add Q4_K/Q2_K decoding.
-
-## Build and SDK compatibility
-
-The normal GGML SDK build enables `HIPDNN_EP_GGML_Q40_SEPARATED` when the `custom_kernels_gfx11-generic` target is present. It links the decoder and host binding into the existing `hipep_backend` library. The additive declarations are in `hipep_backend.h`, and its installed CMake package advertises `hipep_backend_Q40_SEPARATED`. The original backend ABI remains 7; the optional Q4_0 interface has its own version. Existing SDK packaging can use the same library, header and CMake package paths.
-
-For incremental development against an existing matching SDK, a standalone optional library can also be built:
-
-```sh
-cmake -S lib/HipepBackend/q40 -B q40-build \
-  -DHIP_PATH=/path/to/rocm \
-  -DHIPEP_Q40_SDK_ROOT=/path/to/hipep-sdk \
-  -DCMAKE_INSTALL_PREFIX=/path/to/hipep-sdk \
-  -DCMAKE_BUILD_TYPE=Release
-cmake --build q40-build
-cmake --install q40-build
-```
-
-Use a configured MSVC environment on Windows. The existing SDK must contain the gfx11 generic kernel library and its import library. This diagnostic build installs the additive header and a separate `hipep_q40` library/package, so the base compiler/backend and ordinary kernel binaries can be reused. Normal SDK builds embed the same sources in `hipep_backend` and do not need the standalone library.
-
-The patched caller enables the bridge when the existing backend package advertises Q4_0 support, or when the standalone diagnostic component is installed under that same SDK prefix. With an older SDK it keeps the original path. The caller source and SDK package must both contain the matching changes.
-
-`HIPEP_BACKEND_LOG=1` records `hipep_q40 route=separated`, the shape, preparation count and first reuse. A model labelled Q4_K is not evidence that the Q4_0 path ran.
+The feature is built into the existing `hipep_backend` library when the
+`custom_kernels_gfx11-generic` target is available. Set
+`HIPDNN_EP_GGML_Q40_SEPARATED=OFF` at configure time to retain the previous
+route. Other devices and weight formats keep their existing paths. Expert
+indexed products are outside this dense Q4_0 adapter.
 
 ## Validation
 
-`tests/ggml_binding_test.cpp` uses the real GGML scheduler, allocation callbacks and HIP backend. CPU references come from GGML's own Q4_0 quantizer/dequantizer. It checks two users of one weight, changed activations, M growth, shared weight-buffer lifetimes, exact prepared B/S, reload and unsafe-reader behavior. It contains no independent performance timer.
+CPU state tests compile the actual cache implementation against mocked HIP
+and compute functions. They check conversion count, changing M, multiple
+weights, cross-stream ordering, concurrent calls, cleanup and failure paths.
+They do not establish device numerical correctness.
 
-Build the matching GGML/llama libraries, install their CMake package, then configure `tests` with `hipep_backend_DIR`, `ggml_DIR` (and `hipep_q40_DIR` for a standalone diagnostic build) and `HIPEP_Q40_LLAMA_SOURCE`. GPU execution is a separate step; compilation does not establish correctness or model performance.
+```sh
+cmake -S lib/HipepBackend/q40/tests -B build-q40-host \
+  -DHIPEP_Q40_HOST_TESTS_ONLY=ON
+cmake --build build-q40-host
+ctest --test-dir build-q40-host --output-on-failure
+```
+
+The native `test-hipep-q40` target uses only the existing public ABI 7. It
+describes GGML Q4_0 products, runs changing M and activations, compares a CPU
+reference, and checks that original weights stay unchanged. Configure the
+same tests directory against the installed HIP-EP package and HIP, without
+`HIPEP_Q40_HOST_TESTS_ONLY`. Run it only under the normal GPU execution scope:
+
+```sh
+python lib/HipepBackend/q40/tests/native_route_check.py \
+  build-q40-native/test-hipep-q40 build-q40-cache
+```
+
+The wrapper requires two preparation logs and two first-reuse logs from this
+test, so a successful numerical test against an old SDK is not accepted.
+Enable `HIPEP_BACKEND_LOG=1`: expect one `cache=prepared` per original weight
+and `cache=reuse` on its next invocation. Inspect the emitted artifacts and
+route log as well as output correctness; an old SDK can produce correct
+answers through its original route.
+
+For model qualification, select a GGUF containing actual Q4_0 tensors in the
+existing GGML CI. A Q4_K model alone cannot exercise this decoder. No Jenkins
+changes are needed.

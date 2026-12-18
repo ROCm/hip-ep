@@ -3,28 +3,31 @@
 # ** Licensed under the MIT License.
 ##
 cmake_minimum_required(VERSION 3.18)
-project(hipep_q40_ggml_test LANGUAGES CXX)
-find_package(hip REQUIRED)
-find_package(hipep_backend CONFIG REQUIRED)
-find_package(hipep_q40 CONFIG QUIET)
-find_package(ggml CONFIG REQUIRED)
-if(NOT hipep_backend_Q40_SEPARATED AND NOT TARGET hipep_q40::hipep_q40)
-  message(FATAL_ERROR "The selected SDK does not provide Q4_0 preparation")
-endif()
-set(HIPEP_Q40_LLAMA_SOURCE "" CACHE PATH "Matching llama.cpp checkout")
-get_filename_component(_q40_root "${CMAKE_CURRENT_LIST_DIR}/../../../.." ABSOLUTE)
-if(NOT HIPEP_Q40_LLAMA_SOURCE)
-  message(FATAL_ERROR "HIPEP_Q40_LLAMA_SOURCE must match the installed GGML build")
-endif()
-add_executable(test-hipep-q40 ggml_binding_test.cpp)
-target_compile_features(test-hipep-q40 PRIVATE cxx_std_17)
-target_include_directories(test-hipep-q40 PRIVATE
-  "${HIPEP_Q40_LLAMA_SOURCE}/ggml/include"
-  "${HIPEP_Q40_LLAMA_SOURCE}/ggml/src"
-  "${HIPEP_Q40_LLAMA_SOURCE}/ggml/src/ggml-cuda/hipep"
-  "${_q40_root}/lib/Runtime/Kernels/unit_test/common")
-target_link_libraries(test-hipep-q40 PRIVATE hipep_backend::hipep_backend
-  ggml::ggml ggml::ggml-hip hip::host)
-if(TARGET hipep_q40::hipep_q40)
-  target_link_libraries(test-hipep-q40 PRIVATE hipep_q40::hipep_q40)
+project(hipep_q40_tests LANGUAGES CXX)
+get_filename_component(_root "${CMAKE_CURRENT_LIST_DIR}/../../../.." ABSOLUTE)
+option(HIPEP_Q40_HOST_TESTS_ONLY "Build without a HIP device or SDK" OFF)
+if(HIPEP_Q40_HOST_TESTS_ONLY)
+  find_package(Threads REQUIRED)
+  enable_testing()
+  add_executable(test-q40-cache cpu_cache_test.cpp ../../Q40Cache.cpp)
+  target_compile_features(test-q40-cache PRIVATE cxx_std_17)
+  target_include_directories(test-q40-cache PRIVATE
+    mock ../.. "${_root}/include" "${_root}/lib/Runtime/Kernels/include")
+  target_link_libraries(test-q40-cache PRIVATE Threads::Threads)
+  # This executable uses assert checks even in a Release build.
+  if(MSVC)
+    target_compile_options(test-q40-cache PRIVATE /UNDEBUG)
+  else()
+    target_compile_options(test-q40-cache PRIVATE -UNDEBUG)
+  endif()
+  add_test(NAME Q40CacheState COMMAND test-q40-cache)
+else()
+  find_package(hip CONFIG REQUIRED)
+  find_package(hipep_backend CONFIG REQUIRED)
+  add_executable(test-hipep-q40 backend_q40_test.cpp)
+  target_compile_features(test-hipep-q40 PRIVATE cxx_std_17)
+  target_include_directories(test-hipep-q40 PRIVATE
+    "${_root}/lib/Runtime/Kernels/unit_test/common")
+  target_link_libraries(test-hipep-q40 PRIVATE
+    hipep_backend::hipep_backend hip::host)
 endif()

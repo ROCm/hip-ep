@@ -72,20 +72,15 @@ endif()
 
 install(TARGETS hipep_backend LIBRARY DESTINATION lib)
 install(FILES include/hipep_backend.h DESTINATION include)
+install(FILES cmake/hipep_backendConfig.cmake DESTINATION lib/cmake/hipep_backend)
 
-
-# Optional preparation is separate from the compiler/backend ABI.
-set(_hipep_q40_default OFF)
+# First-use Q4_0 conversion stays behind the existing GGML backend ABI.
+set(_q40_default OFF)
 if(TARGET custom_kernels_gfx11-generic)
-  set(_hipep_q40_default ON)
+  set(_q40_default ON)
 endif()
 option(HIPDNN_EP_GGML_Q40_SEPARATED
-  "Enable separated Q4_0 preparation for GGML" ${_hipep_q40_default})
+  "Prepare GGML Q4_0 weights once for MatMulNBits" ${_q40_default})
 if(HIPDNN_EP_GGML_Q40_SEPARATED)
   add_subdirectory(q40)
 endif()
-
-configure_file(cmake/hipep_backendConfig.cmake
-  "${CMAKE_CURRENT_BINARY_DIR}/hipep_backendConfig.cmake" @ONLY)
-install(FILES "${CMAKE_CURRENT_BINARY_DIR}/hipep_backendConfig.cmake"
-  DESTINATION lib/cmake/hipep_backend)
