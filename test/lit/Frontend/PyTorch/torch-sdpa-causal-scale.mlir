@@ -11,7 +11,11 @@
 // on Q.
 // CHECK-LABEL: func.func @causal_unequal_lengths(
 // CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context
-// CHECK: hip.constant {value = dense<[{{\[}}true, false, false, false, false], [true, true, false, false, false], [true, true, true, false, false]]> : tensor<3x5xi1>} : tensor<3x5xi1>
+// CHECK: [[ROWS:%.*]] = hip.range([[CTX]]) ins({{.*}} : tensor<i64>, tensor<i64>, tensor<i64>) outs({{.*}} : tensor<3xi64>) : tensor<3xi64>
+// CHECK: [[ROW_COL:%.*]] = tensor.expand_shape [[ROWS]] {{.*}} : tensor<3xi64> into tensor<3x1xi64>
+// CHECK: [[COLS:%.*]] = hip.range([[CTX]]) ins({{.*}} : tensor<i64>, tensor<i64>, tensor<i64>) outs({{.*}} : tensor<5xi64>) : tensor<5xi64>
+// CHECK: [[COL_ROW:%.*]] = tensor.expand_shape [[COLS]] {{.*}} : tensor<5xi64> into tensor<1x5xi64>
+// CHECK: hip.less([[CTX]]) ins([[ROW_COL]], [[COL_ROW]] : tensor<3x1xi64>, tensor<1x5xi64>) outs({{.*}} : tensor<3x5xi1>) : tensor<3x5xi1>
 // CHECK: hip.constant {value = dense<0.707106769> : tensor<f32>} : tensor<f32>
 // CHECK: hip.constant {value = dense<0.707106769> : tensor<f32>} : tensor<f32>
 // CHECK: hip.mul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2x3x4xf32>, tensor<f32>) outs({{.*}} : tensor<1x2x3x4xf32>) -> tensor<1x2x3x4xf32>
