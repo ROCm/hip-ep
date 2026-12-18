@@ -956,11 +956,9 @@ int mhaFlashBsnd(void *stream, const void *Q, const void *K, const void *V,
             kvBnsd ? "_kv" : "", Q, K, V, O, B, N, sq, skv, d);
     return -1;
   }
-  // The online softmax needs scale > 0, and !(scale > 0) declines a NaN scale
-  // too.
-  if (skv <= 0 || !hip_mha_flash_prefill_bsnd_supports_head_dim(d) ||
-      !(scale > 0.f) || !aligned16(Q) || !aligned16(K) || !aligned16(V) ||
-      !aligned16(O))
+  // The online softmax needs scale > 0.
+  if (!hip_mha_flash_prefill_bsnd_supports(skv, d, scale) || !aligned16(Q) ||
+      !aligned16(K) || !aligned16(V) || !aligned16(O))
     return 1;
   hipStream_t s = reinterpret_cast<hipStream_t>(stream);
   const _Float16 *q = reinterpret_cast<const _Float16 *>(Q);

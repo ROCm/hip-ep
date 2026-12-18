@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -663,10 +664,19 @@ static int multi_head_attention_impl(
                         N <= 65535 && !hipdnn_device_is_wave64();
   // The BSND kernel has no id mask and takes its own head dims;
   // hip_mha_flash_prefill takes the id mask but only the head dims it has a
-  // tile for.
-  const bool bsnd_ok =
-      flash_ok && !has_ids &&
-      hip_mha_flash_prefill_bsnd_supports_head_dim(static_cast<int>(H));
+  // tile for. A BSND launch the kernel would decline (rc 1) is not prepared:
+  // on a long key range that would mean a workspace and two K/V transposes
+  // for nothing. The biased copies sit at 64-byte offsets of the workspace,
+  // so only unbiased inputs need their alignment checked; on a long key range
+  // the kernel reads the transposed K/V copies instead of the inputs.
+  auto aligned16 = [](const void *p) {
+    return (reinterpret_cast<uintptr_t>(p) & 15u) == 0;
+  };
+  const bool bsnd_ok = flash_ok && !has_ids &&
+                       hip_mha_flash_prefill_bsnd_supports(
+                           static_cast<int>(Skv), static_cast<int>(H), scale) &&
+                       aligned16(output) && (bias || aligned16(query));
+  const bool bsnd_kv_in_place_ok = bias || (aligned16(key) && aligned16(value));
   const bool prefill_ok =
       flash_ok && hip_mha_flash_prefill_supports_head_dim(static_cast<int>(H));
   // Growing the workspace frees the old buffer, so the biased copies are
@@ -684,8 +694,7 @@ static int multi_head_attention_impl(
   };
   if (bsnd_ok || prefill_ok) {
     // Q, K, V and O are all BSND here. The BSND kernel reads Q and writes O in
-    // place and takes K/V either in place or transposed to BNSD; it declines
-    // (rc 1) the scales and alignments it does not take.
+    // place and takes K/V either in place or transposed to BNSD.
     //
     // Every block of a head reads all of that head's keys, and in place those
     // sit a whole position (N * H) apart, at one offset within each. Over a
@@ -711,7 +720,7 @@ static int multi_head_attention_impl(
       }
       return bsnd_rc;
     };
-    if (bsnd_ok && !kv_contig) {
+    if (bsnd_ok && !kv_contig && bsnd_kv_in_place_ok) {
       if (bias) {
         if (hipdnn_ep_state_ensure_workspace(state, sz_bias) != 0) {
           fprintf(stderr,
@@ -741,8 +750,8 @@ static int multi_head_attention_impl(
     }
 
     // Without hip_mha_flash_prefill to fall back on, the transposed K/V only
-    // serve the BSND kernel on a long key range; an in-place launch it
-    // declined goes straight to the decomposed path.
+    // serve the BSND kernel on a long key range; a short one it cannot read
+    // in place goes straight to the decomposed path.
     if (prefill_ok || (bsnd_ok && kv_contig)) {
       const size_t sz_kv = align_up((size_t)B * N * Skv * H * 2);
       const size_t fa_ws = sz_bias + sz_kv * 2;

@@ -1693,6 +1693,15 @@ static inline int hip_mha_flash_prefill_bsnd_supports_head_dim(int d) {
   return d > 0 && d % 8 == 0 && d <= 160;
 }
 
+/* Everything hip_mha_flash_prefill_bsnd(_kv) checks before launching except
+ * the pointer alignment, for callers that decide before preparing a launch.
+ * scale > 0 also turns away a NaN scale. */
+static inline int hip_mha_flash_prefill_bsnd_supports(int skv, int d,
+                                                      float scale) {
+  return skv > 0 && hip_mha_flash_prefill_bsnd_supports_head_dim(d) &&
+         scale > 0.f;
+}
+
 HIP_KERNEL_API int hip_mha_flash_prefill_bsnd(
     void* stream, const void* Q, const void* K, const void* V, void* O,
     int B, int N, int sq, int skv, int d, float scale);
