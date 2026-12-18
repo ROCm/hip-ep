@@ -920,8 +920,13 @@ MLIRGraph::add_node(const std::string &name, const std::string &op_type,
           if (auto int_attr =
                   mlir::dyn_cast<mlir::IntegerAttr>(attr.getValue())) {
             int onnx_type = static_cast<int>(int_attr.getSInt());
+            // BOOL tensors are stored as ui8, so `to = ui8` would read as a
+            // by-value cast to UINT8. `to = i1` keeps the x != 0 meaning for
+            // the compiler while the result type stays ui8.
             mlir::Type mlir_type =
-                onnxElementTypeToMlirElementType(onnx_type, builder);
+                onnx_type == 9
+                    ? builder.getI1Type()
+                    : onnxElementTypeToMlirElementType(onnx_type, builder);
             new_attrs.push_back(
                 builder.getNamedAttr("to", mlir::TypeAttr::get(mlir_type)));
             continue;
@@ -933,6 +938,15 @@ MLIRGraph::add_node(const std::string &name, const std::string &op_type,
           mlir::DictionaryAttr::get(builder.getContext(), new_attrs);
     } else {
       state.attributes = mlir_attrs;
+      // A BOOL result is stored as ui8 and is indistinguishable from UINT8 once
+      // it is a Value. CastLike keeps the `x != 0` meaning in the same `to =
+      // i1` marker that Cast uses.
+      if (op_type == "CastLike" && !output_args.empty()) {
+        auto *output_node_arg = get_node_arg(output_args[0]);
+        if (output_node_arg && !output_node_arg->getValue() &&
+            output_node_arg->getElementType() == 9)
+          state.addAttribute("to", mlir::TypeAttr::get(builder.getI1Type()));
+      }
     }
 
     op = builder.create(state);

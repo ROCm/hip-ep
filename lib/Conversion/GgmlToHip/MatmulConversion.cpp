@@ -6,6 +6,7 @@
 //===- MatmulConversion.cpp - Lower GGML matrix multiplication ------------===//
 
 #include "GgmlToHipUtils.h"
+#include "PackedMatmulConversion.h"
 #include "hip/Dialect/Ggml/IR/GgmlShapeExpr.h"
 #include "hip/Dialect/Ggml/IR/GgmlSymbols.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -221,7 +222,11 @@ static LogicalResult denseMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
 }
 
 struct MulMatToHip final : OpRewritePattern<ggml::MulMatOp> {
-  using OpRewritePattern::OpRewritePattern;
+  MulMatToHip(MLIRContext *context, const llvm::StringSet<> &packedEncodings)
+      : OpRewritePattern(context), packedEncodings(packedEncodings) {}
+
+  // Encodings to lower to hip.matmul_packed (owned by the pass).
+  const llvm::StringSet<> &packedEncodings;
 
   LogicalResult matchAndRewrite(ggml::MulMatOp op,
                                 PatternRewriter &rewriter) const override {
@@ -272,10 +277,17 @@ struct MulMatToHip final : OpRewritePattern<ggml::MulMatOp> {
         encoding ? getGgmlKQuantFormatInfo(encoding.getValue()) : std::nullopt;
     const int64_t n = weightType.getDimSize(2);
     const int64_t k = weightType.getDimSize(3);
-    if (!bytesType || !bytesType.hasStaticShape() || !packedFormat ||
-        weightType.getDimSize(0) != 1 || weightType.getDimSize(1) != 1 ||
-        ShapedType::isDynamic(n) || ShapedType::isDynamic(k) ||
-        k % packedFormat->blockElements != 0)
+    const bool staticMatrix =
+        bytesType && bytesType.hasStaticShape() &&
+        weightType.getDimSize(0) == 1 && weightType.getDimSize(1) == 1 &&
+        !ShapedType::isDynamic(n) && !ShapedType::isDynamic(k);
+    if (staticMatrix && succeeded(tryLowerPackedMatmul(
+                            op, rewriter, *context, cast, packedEncodings))) {
+      if (cast->use_empty())
+        rewriter.eraseOp(cast);
+      return success();
+    }
+    if (!staticMatrix || !packedFormat || k % packedFormat->blockElements != 0)
       return op.emitOpError("a packed runtime weight must be one static "
                             "matrix of whole blocks the native kernels read");
     Value flat = tensor::CollapseShapeOp::create(
@@ -383,9 +395,9 @@ struct MulMatIdToHip final : OpRewritePattern<ggml::MulMatIdOp> {
     if (!init)
       return failure();
     auto projected = KQuantMulMatIdQ8_1Op::create(
-        rewriter, loc, *context, quantized, packed, op.getExpertIds(), init,
-        rewriter.getI64IntegerAttr(k), rewriter.getI64IntegerAttr(n),
-        rewriter.getI64IntegerAttr(expertCount),
+        rewriter, loc, *context, quantized, packed, op.getExpertIds(),
+        /*bias=*/Value(), init, rewriter.getI64IntegerAttr(k),
+        rewriter.getI64IntegerAttr(n), rewriter.getI64IntegerAttr(expertCount),
         rewriter.getStringAttr(kquant::getFormatName(packedFormat->format)));
     rewriter.replaceOp(op, projected.getResultTensors());
     if (cast->use_empty())
@@ -396,8 +408,10 @@ struct MulMatIdToHip final : OpRewritePattern<ggml::MulMatIdOp> {
 
 } // namespace
 
-void populateGgmlMatmulConversionPatterns(RewritePatternSet &patterns) {
-  patterns.add<MulMatToHip, MulMatIdToHip>(patterns.getContext());
+void populateGgmlMatmulConversionPatterns(
+    RewritePatternSet &patterns, const llvm::StringSet<> &packedEncodings) {
+  patterns.add<MulMatToHip>(patterns.getContext(), packedEncodings);
+  patterns.add<MulMatIdToHip>(patterns.getContext());
 }
 
 } // namespace hip

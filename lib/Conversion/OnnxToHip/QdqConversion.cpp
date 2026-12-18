@@ -9,12 +9,15 @@
 // y = (x - zero_point) * scale
 //
 // com.microsoft QLinearAdd / QLinearMul / QLinearConcat /
-// QLinearGlobalAveragePool / QLinearAveragePool / QLinearLeakyRelu are
+// QLinearGlobalAveragePool / QLinearAveragePool / QLinearLeakyRelu /
+// QLinearSigmoid are
 // decomposed here into
 // native DequantizeLinear + compute + QuantizeLinear, before PDLL fusion.
 // Per-tensor Add and Mul then fuse to hip.qadd / hip.qmul.
 
 #include "OnnxToHipUtils.h"
+
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 
 namespace mlir {
 namespace hip {
@@ -751,13 +754,92 @@ struct QLinearLeakyReluToQdq : public mlir::RewritePattern {
   }
 };
 
+// com.microsoft QLinearSigmoid: dequantize, onnx.Sigmoid, quantize. The float
+// Sigmoid lowering already emits hip.sigmoid. The op has no attributes.
+struct QLinearSigmoidToQdq : public mlir::RewritePattern {
+  QLinearSigmoidToQdq(mlir::MLIRContext *ctx)
+      : RewritePattern("onnx.Custom", /*benefit=*/2, ctx) {}
+
+  mlir::LogicalResult
+  matchAndRewrite(mlir::Operation *op,
+                  mlir::PatternRewriter &rewriter) const override {
+    auto funcNameAttr = op->getAttrOfType<mlir::StringAttr>("function_name");
+    if (!funcNameAttr || funcNameAttr.getValue() != "QLinearSigmoid")
+      return rewriter.notifyMatchFailure(op, "not QLinearSigmoid");
+    auto domainAttr = op->getAttrOfType<mlir::StringAttr>("domain_name");
+    if (!domainAttr || domainAttr.getValue() != "com.microsoft")
+      return rewriter.notifyMatchFailure(op, "not com.microsoft");
+    // X, x_scale, x_zero_point, y_scale, y_zero_point. The schema requires
+    // all five, but the trailing y_zero_point may be omitted as for
+    // QLinearLeakyRelu, so accept 4 or 5.
+    if (op->getNumResults() != 1 || op->getNumOperands() < 4 ||
+        op->getNumOperands() > 5)
+      return rewriter.notifyMatchFailure(
+          op, "expected X, x_scale, x_zero_point, y_scale, optional "
+              "y_zero_point");
+
+    mlir::Value x = realOperand(op, 0);
+    mlir::Value xScale = realOperand(op, 1);
+    mlir::Value xZp = realOperand(op, 2);
+    mlir::Value yScale = realOperand(op, 3);
+    mlir::Value yZp = realOperand(op, 4);
+    if (!x || !xScale || !yScale)
+      return rewriter.notifyMatchFailure(op, "missing data or scale operand");
+
+    // Sigmoid keeps the shape, so the float intermediate takes the input's
+    // shape. The result may be unranked even when the input is ranked.
+    auto inputType = mlir::dyn_cast<mlir::RankedTensorType>(x.getType());
+    if (!inputType)
+      return rewriter.notifyMatchFailure(op, "expected a ranked input");
+    auto resultType =
+        mlir::dyn_cast<mlir::ShapedType>(op->getResult(0).getType());
+    if (!resultType)
+      return rewriter.notifyMatchFailure(op, "expected a shaped result");
+    if (auto rankedResult =
+            mlir::dyn_cast<mlir::RankedTensorType>(resultType)) {
+      if (inputType.getRank() != rankedResult.getRank())
+        return rewriter.notifyMatchFailure(op, "input and result rank differ");
+      for (int64_t i = 0; i < inputType.getRank(); ++i) {
+        int64_t inDim = inputType.getDimSize(i);
+        int64_t outDim = rankedResult.getDimSize(i);
+        if (inDim != mlir::ShapedType::kDynamic &&
+            outDim != mlir::ShapedType::kDynamic && inDim != outDim)
+          return rewriter.notifyMatchFailure(op,
+                                             "input and result shape differ");
+      }
+    }
+    if (!isInt8Element(inputType.getElementType()) ||
+        !isInt8Element(resultType.getElementType()))
+      return rewriter.notifyMatchFailure(op, "Sigmoid is int8 or uint8");
+
+    mlir::Location loc = op->getLoc();
+    mlir::Value dequantized =
+        emitDequantize(rewriter, loc, x, xScale, xZp, f32TypeOf(inputType));
+    mlir::Value activated = emitOnnxOp(rewriter, loc, "onnx.Sigmoid",
+                                       dequantized, f32TypeOf(inputType));
+    // QuantizeLinear lowering needs a ranked result, so quantize into the
+    // input's shape and cast back to the op's result type when they differ.
+    auto quantType = mlir::RankedTensorType::get(inputType.getShape(),
+                                                 resultType.getElementType());
+    mlir::Value quantized =
+        emitQuantize(rewriter, loc, activated, yScale, yZp, quantType);
+    if (mlir::Type(quantType) != resultType)
+      quantized =
+          mlir::tensor::CastOp::create(rewriter, loc, resultType, quantized);
+    rewriter.replaceOp(op, quantized);
+    return mlir::success();
+  }
+};
+
 } // namespace
 
 void populateCustomQdqCanonicalizationPatterns(RewritePatternSet &patterns,
                                                MLIRContext *ctx) {
-  patterns.add<CustomQdqToNativeOnnx, QLinearAddToQdq, QLinearMulToQdq,
-               QLinearConcatToQdq, QLinearGlobalAveragePoolToQdq,
-               QLinearAveragePoolToQdq, QLinearLeakyReluToQdq>(ctx);
+  patterns
+      .add<CustomQdqToNativeOnnx, QLinearAddToQdq, QLinearMulToQdq,
+           QLinearConcatToQdq, QLinearGlobalAveragePoolToQdq,
+           QLinearAveragePoolToQdq, QLinearLeakyReluToQdq, QLinearSigmoidToQdq>(
+          ctx);
 }
 
 void populateQdqConversionPatterns(RewritePatternSet &patterns,
