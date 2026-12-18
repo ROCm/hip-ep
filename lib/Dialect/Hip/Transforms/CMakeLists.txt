@@ -45,8 +45,6 @@ add_library(HipDialectTransforms STATIC
   AssignOpStateSlots.cpp
   BufferUtils.cpp
   DecomposeConvTranspose.cpp
-  Normalize.cpp
-  normalize_pattern/decompose_constant_pow.cpp
   DecomposeMatMulNBits.cpp
   ExternalizeConstants.cpp
   FixLoopAccumulatorOffset.cpp
@@ -79,6 +77,8 @@ add_library(HipDialectTransforms STATIC
   WinogradConv.cpp
   WinogradGuardInputs.cpp
   MaterializeHostScalars.cpp
+  Normalize.cpp
+  normalize_pattern/decompose_constant_pow.cpp
   OptimizeMemRefs.cpp
   Pipelines.cpp
   PoolAllocs.cpp
