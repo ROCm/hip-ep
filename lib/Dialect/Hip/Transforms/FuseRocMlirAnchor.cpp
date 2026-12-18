@@ -144,6 +144,11 @@ std::optional<Decomposition> getAnchorKind(Operation *op, bool int4Weights) {
                : std::nullopt;
   if (!isAnchorOp(op))
     return std::nullopt;
+  // HipToTosa cannot convert a matmul with a bias (tosa.matmul has none), so
+  // an outlined kernel around one would fail legalization. It stays a HIP op
+  // and lowers through hipBLASLt.
+  if (auto matmul = dyn_cast<MatmulOp>(op); matmul && matmul.getBias())
+    return std::nullopt;
   if (auto conv = dyn_cast<ConvOp>(op); conv && planDequantizedConv(conv))
     return Decomposition::DequantizedConv;
   auto dps = cast<DestinationStyleOpInterface>(op);
