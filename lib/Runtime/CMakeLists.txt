@@ -670,6 +670,12 @@ target_include_directories(hipdnn-ep-tls PUBLIC
 # entry points. JIT resolves these by address; native model DLLs link their
 # own copy of this lib.
 target_compile_definitions(hipdnn-ep-tls PRIVATE HIPDNN_EP_RT_NO_EXPORT)
+# morphizen is configured first. Its HIP allocator releases expert caches
+# through the registry when hipMalloc runs out of memory.
+if(TARGET ort-bridge)
+  target_link_libraries(ort-bridge PRIVATE hipdnn-ep-tls)
+  target_compile_definitions(ort-bridge PRIVATE MORPHIZEN_QMOE_CACHE_REGISTRY=1)
+endif()
 
 # Install the static shim lib so NATIVE model DLLs can link it on a deploy
 # host that only has the packaged tree (no build dir). CompilerDriver bakes the

@@ -25,9 +25,15 @@
 #include <onnxruntime_cxx_api.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+
+#ifdef MORPHIZEN_QMOE_CACHE_REGISTRY
+// hip-ep's process-wide QMoE expert cache registry (lib/Runtime).
+extern "C" int hipdnn_ep_qmoe_cache_release_one(int device, void *preferred);
+#endif
 
 namespace morphizen {
 
@@ -374,6 +380,26 @@ void *ORT_API_CALL HipGpuAllocator::AllocImpl(OrtAllocator *this_,
       err = DriverAlloc(&ptr, alloc_size, self->device_only_);
     }
   }
+#ifdef MORPHIZEN_QMOE_CACHE_REGISTRY
+  // An expert cache sizes itself from the device memory free when it is
+  // built; it is rebuilt on its next call, around what this allocation leaves.
+  int cache_device = device;
+  if (err == hipErrorOutOfMemory && cache_device < 0 &&
+      hipGetDevice(&cache_device) != hipSuccess) {
+    cache_device = -1;
+  }
+  while (err == hipErrorOutOfMemory && self->device_only_ &&
+         hipdnn_ep_qmoe_cache_release_one(cache_device, nullptr)) {
+    (void)hipGetLastError();
+    // Unconditional, like the EP's own release: the rebuilt cache may serve
+    // experts from fewer slots.
+    std::fprintf(stderr,
+                 "[QMoE offload] released an expert cache to make room for "
+                 "%zu bytes; its next QMoE call rebuilds it\n",
+                 alloc_size);
+    err = DriverAlloc(&ptr, alloc_size, self->device_only_);
+  }
+#endif
   if (err != hipSuccess) {
     LOG(ERROR) << "[MorphiZen HIP] "
                << (self->device_only_ ? "hipMalloc" : "hipHostMalloc")
