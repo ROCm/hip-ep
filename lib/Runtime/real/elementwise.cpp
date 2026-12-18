@@ -6,6 +6,7 @@
 #include "../hipdnn_ep_runtime.h"
 #include "../op_profile.h"
 #include "../op_state.h"
+#include "binary_broadcast.h"
 #include "hip_custom_kernels.h"
 #include "runtime_types.h"
 
@@ -92,6 +93,14 @@ int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
         return std::string(b);
       },
       state);
+  const int64_t lhs_shape[4] = {lhs_n, lhs_c, lhs_h, lhs_w};
+  const int64_t rhs_shape[4] = {rhs_n, rhs_c, rhs_h, rhs_w};
+  const int64_t out_shape[4] = {out_n, out_c, out_h, out_w};
+  if (state &&
+      (hipdnn_ep::isEmpty4D(lhs_shape) || hipdnn_ep::isEmpty4D(rhs_shape) ||
+       hipdnn_ep::isEmpty4D(out_shape)))
+    return hipdnn_ep::checkEmptyBinaryBroadcast(lhs_shape, rhs_shape,
+                                                out_shape);
   if (!state || !lhs || !rhs || !output) {
     fprintf(stderr,
             "error: wrap_elementwise: null argument (state=%p lhs=%p rhs=%p "
@@ -104,83 +113,6 @@ int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
   const char *type_name = hipdnn_ep_datatype_name(data_type);
   const char *op_name = hipdnn_ep_tensor_op_name(tensor_op);
 
-  // Empty-operand identity-copy path.
-  //
-  // ONNX broadcast semantics are undefined when one operand has a dim
-  // that's 0 and the other has the same dim > 1. In practice, model
-  // exporters that emit "empty placeholder + Loop concat accumulator"
-  // patterns produce downstream Add/Sub/Mul/Div ops where the empty
-  // operand is meant as an additive/multiplicative identity (no
-  // contribution). Some exporters' shape inference then sizes the
-  // output OUT to MAX(LHS_dim, RHS_dim), which gives a non-empty OUT
-  // even when one operand is empty. 0-dim descriptors are not well-defined
-  // for the custom elementwise kernels either, so we must handle this here.
-  //
-  // Treatment: if one operand is empty and the other has the same
-  // shape as OUT, copy the non-empty operand into OUT. If both
-  // operands are empty OR OUT itself is empty, the call is a no-op.
-  const bool out_empty = (out_n == 0 || out_c == 0 || out_h == 0 || out_w == 0);
-  const bool lhs_empty = (lhs_n == 0 || lhs_c == 0 || lhs_h == 0 || lhs_w == 0);
-  const bool rhs_empty = (rhs_n == 0 || rhs_c == 0 || rhs_h == 0 || rhs_w == 0);
-  if (out_empty || lhs_empty || rhs_empty) {
-    static int dbg_count = 0;
-    if (dbg_count++ < 4) {
-      fprintf(stderr,
-              "[elementwise-empty] op=%s dtype=%s "
-              "lhs=[%lld,%lld,%lld,%lld]%s "
-              "rhs=[%lld,%lld,%lld,%lld]%s "
-              "out=[%lld,%lld,%lld,%lld]%s\n",
-              op_name, type_name, (long long)lhs_n, (long long)lhs_c,
-              (long long)lhs_h, (long long)lhs_w, lhs_empty ? "(E)" : "",
-              (long long)rhs_n, (long long)rhs_c, (long long)rhs_h,
-              (long long)rhs_w, rhs_empty ? "(E)" : "", (long long)out_n,
-              (long long)out_c, (long long)out_h, (long long)out_w,
-              out_empty ? "(E)" : "");
-    }
-    if (out_empty)
-      return 0;
-    int64_t elem_size = hipdnn_ep_datatype_size(data_type);
-    if (elem_size <= 0) {
-      fprintf(stderr, "error: [elementwise-empty] unsupported dtype %lld\n",
-              (long long)data_type);
-      return -1;
-    }
-    size_t bytes = static_cast<size_t>(out_n) * out_c * out_h * out_w *
-                   static_cast<size_t>(elem_size);
-    // Pick the non-empty operand whose shape matches OUT.
-    bool lhs_matches_out = !lhs_empty && lhs_n == out_n && lhs_c == out_c &&
-                           lhs_h == out_h && lhs_w == out_w;
-    bool rhs_matches_out = !rhs_empty && rhs_n == out_n && rhs_c == out_c &&
-                           rhs_h == out_h && rhs_w == out_w;
-    if (lhs_matches_out || rhs_matches_out) {
-      void *src = lhs_matches_out ? lhs : rhs;
-      hipStream_t stream =
-          static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state));
-      hipError_t err =
-          hipMemcpyAsync(output, src, bytes, hipMemcpyDeviceToDevice, stream);
-      if (err != hipSuccess) {
-        fprintf(stderr,
-                "error: [elementwise-empty] hipMemcpyAsync failed: %s\n",
-                hipGetErrorString(err));
-        return -1;
-      }
-      return 0;
-    }
-    // Neither operand matches OUT — undefined broadcast. Zero-fill OUT
-    // as a safe default (matches CPU treating empty as additive identity
-    // and the other operand contributing nothing meaningful).
-    fprintf(stderr, "[elementwise-empty] no operand matches OUT shape; "
-                    "zero-filling output as a safe default\n");
-    hipStream_t stream =
-        static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state));
-    hipError_t err = hipMemsetAsync(output, 0, bytes, stream);
-    if (err != hipSuccess) {
-      fprintf(stderr, "error: [elementwise-empty] hipMemsetAsync failed: %s\n",
-              hipGetErrorString(err));
-      return -1;
-    }
-    return 0;
-  }
   RUNTIME_DEBUG_LOG("[REAL] wrap_elementwise: op=%s, "
                     "lhs=[%lld,%lld,%lld,%lld], "
                     "rhs=[%lld,%lld,%lld,%lld], "
@@ -246,11 +178,8 @@ int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
       }
       ws = hipdnn_ep_state_get_workspace(state);
       uint8_t *ws_byte = static_cast<uint8_t *>(ws);
-      const int64_t in_lhs[4] = {lhs_n, lhs_c, lhs_h, lhs_w};
-      const int64_t in_rhs[4] = {rhs_n, rhs_c, rhs_h, rhs_w};
-      const int64_t out_shape[4] = {out_n, out_c, out_h, out_w};
       if (!lhs_eq_out_ints) {
-        int rc = hip_expand(stream, lhs, ws_byte, in_lhs, 4, out_shape, 4,
+        int rc = hip_expand(stream, lhs, ws_byte, lhs_shape, 4, out_shape, 4,
                             hip_dtype);
         if (rc != 0) {
           fprintf(stderr,
@@ -263,7 +192,7 @@ int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
         ws_byte += per_side;
       }
       if (!rhs_eq_out_ints) {
-        int rc = hip_expand(stream, rhs, ws_byte, in_rhs, 4, out_shape, 4,
+        int rc = hip_expand(stream, rhs, ws_byte, rhs_shape, 4, out_shape, 4,
                             hip_dtype);
         if (rc != 0) {
           fprintf(stderr,
@@ -316,12 +245,9 @@ int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
                                                             : 3;
     int hip_dtype = hipdnn_to_hip_dtype(data_type);
     void *stream = hipdnn_ep_state_get_stream(state);
-    const int64_t lhs_shape4[4] = {lhs_n, lhs_c, lhs_h, lhs_w};
-    const int64_t rhs_shape4[4] = {rhs_n, rhs_c, rhs_h, rhs_w};
-    const int64_t out_shape4[4] = {out_n, out_c, out_h, out_w};
-    int rc = hip_elementwise_binary_bcast(stream, lhs, rhs, output, lhs_shape4,
-                                          rhs_shape4, out_shape4, bcast_op,
-                                          hip_dtype);
+    int rc =
+        hip_elementwise_binary_bcast(stream, lhs, rhs, output, lhs_shape,
+                                     rhs_shape, out_shape, bcast_op, hip_dtype);
     // rc == -2: output volume exceeds the kernel's 32-bit index range; no
     // fallback exists, so this falls through to the unsupported-combination
     // error below. Any other rc is terminal.
@@ -364,6 +290,14 @@ int wrap_elementwise_sub(RuntimeState *state, void *lhs, void *rhs,
         return std::string(b);
       },
       state);
+  const int64_t lhs_shape[4] = {lhs_n, lhs_c, lhs_h, lhs_w};
+  const int64_t rhs_shape[4] = {rhs_n, rhs_c, rhs_h, rhs_w};
+  const int64_t out_shape[4] = {out_n, out_c, out_h, out_w};
+  if (state &&
+      (hipdnn_ep::isEmpty4D(lhs_shape) || hipdnn_ep::isEmpty4D(rhs_shape) ||
+       hipdnn_ep::isEmpty4D(out_shape)))
+    return hipdnn_ep::checkEmptyBinaryBroadcast(lhs_shape, rhs_shape,
+                                                out_shape);
   if (!state || !lhs || !rhs || !output) {
     fprintf(stderr, "error: wrap_elementwise_sub: null argument\n");
     return -1;
@@ -405,12 +339,10 @@ int wrap_elementwise_sub(RuntimeState *state, void *lhs, void *rhs,
     }
     void *ws = hipdnn_ep_state_get_workspace(state);
     uint8_t *ws_byte = static_cast<uint8_t *>(ws);
-    const int64_t out_shape[4] = {out_n, out_c, out_h, out_w};
 
     if (!lhs_eq_out) {
-      const int64_t in_lhs[4] = {lhs_n, lhs_c, lhs_h, lhs_w};
-      int rc =
-          hip_expand(stream, lhs, ws_byte, in_lhs, 4, out_shape, 4, hip_dtype);
+      int rc = hip_expand(stream, lhs, ws_byte, lhs_shape, 4, out_shape, 4,
+                          hip_dtype);
       if (rc != 0) {
         fprintf(stderr,
                 "error: wrap_elementwise_sub: hip_expand(lhs) failed (%d)\n",
@@ -421,9 +353,8 @@ int wrap_elementwise_sub(RuntimeState *state, void *lhs, void *rhs,
       ws_byte += per_side;
     }
     if (!rhs_eq_out) {
-      const int64_t in_rhs[4] = {rhs_n, rhs_c, rhs_h, rhs_w};
-      int rc =
-          hip_expand(stream, rhs, ws_byte, in_rhs, 4, out_shape, 4, hip_dtype);
+      int rc = hip_expand(stream, rhs, ws_byte, rhs_shape, 4, out_shape, 4,
+                          hip_dtype);
       if (rc != 0) {
         fprintf(stderr,
                 "error: wrap_elementwise_sub: hip_expand(rhs) failed (%d)\n",

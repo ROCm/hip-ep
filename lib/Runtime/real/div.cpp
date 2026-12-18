@@ -14,6 +14,7 @@
 #include "../debug_log.h"
 #include "../hipdnn_ep_runtime.h"
 #include "../op_profile.h"
+#include "binary_broadcast.h"
 #include "hip_custom_kernels.h"
 
 #include <cstdio>
@@ -50,6 +51,14 @@ int wrap_div(RuntimeState *state, void *lhs, void *rhs, void *output,
       },
       state);
 
+  const int64_t lhs_shape[4] = {lhs_n, lhs_c, lhs_h, lhs_w};
+  const int64_t rhs_shape[4] = {rhs_n, rhs_c, rhs_h, rhs_w};
+  const int64_t out_shape[4] = {out_n, out_c, out_h, out_w};
+  if (state &&
+      (hipdnn_ep::isEmpty4D(lhs_shape) || hipdnn_ep::isEmpty4D(rhs_shape) ||
+       hipdnn_ep::isEmpty4D(out_shape)))
+    return hipdnn_ep::checkEmptyBinaryBroadcast(lhs_shape, rhs_shape,
+                                                out_shape);
   if (!state || !lhs || !rhs || !output) {
     fprintf(stderr, "error: [REAL] wrap_div: null argument\n");
     return -1;
@@ -82,9 +91,6 @@ int wrap_div(RuntimeState *state, void *lhs, void *rhs, void *output,
                         hip_dtype == HIP_DTYPE_BFLOAT16 ||
                         hip_dtype == HIP_DTYPE_FLOAT32;
   if (is_float && (!lhs_eq_out || !rhs_eq_out)) {
-    const int64_t lhs_shape[4] = {lhs_n, lhs_c, lhs_h, lhs_w};
-    const int64_t rhs_shape[4] = {rhs_n, rhs_c, rhs_h, rhs_w};
-    const int64_t out_shape[4] = {out_n, out_c, out_h, out_w};
     int rc = hip_elementwise_binary_bcast(stream, lhs, rhs, output, lhs_shape,
                                           rhs_shape, out_shape, /*op=div*/ 4,
                                           hip_dtype);
@@ -111,12 +117,10 @@ int wrap_div(RuntimeState *state, void *lhs, void *rhs, void *output,
     }
     void *ws = hipdnn_ep_state_get_workspace(state);
     uint8_t *ws_byte = static_cast<uint8_t *>(ws);
-    const int64_t out_shape[4] = {out_n, out_c, out_h, out_w};
 
     if (!lhs_eq_out) {
-      const int64_t in_lhs[4] = {lhs_n, lhs_c, lhs_h, lhs_w};
-      int rc =
-          hip_expand(stream, lhs, ws_byte, in_lhs, 4, out_shape, 4, hip_dtype);
+      int rc = hip_expand(stream, lhs, ws_byte, lhs_shape, 4, out_shape, 4,
+                          hip_dtype);
       if (rc != 0) {
         fprintf(stderr, "error: [REAL] wrap_div: hip_expand(lhs) failed (%d)\n",
                 rc);
@@ -126,9 +130,8 @@ int wrap_div(RuntimeState *state, void *lhs, void *rhs, void *output,
       ws_byte += per_side;
     }
     if (!rhs_eq_out) {
-      const int64_t in_rhs[4] = {rhs_n, rhs_c, rhs_h, rhs_w};
-      int rc =
-          hip_expand(stream, rhs, ws_byte, in_rhs, 4, out_shape, 4, hip_dtype);
+      int rc = hip_expand(stream, rhs, ws_byte, rhs_shape, 4, out_shape, 4,
+                          hip_dtype);
       if (rc != 0) {
         fprintf(stderr, "error: [REAL] wrap_div: hip_expand(rhs) failed (%d)\n",
                 rc);

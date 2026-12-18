@@ -22,6 +22,13 @@
 #include <cstdint>
 #include <cstdio>
 
+// Stand in for the device-backed error flag in this GPU-free test.
+static int errorCode = 0;
+extern "C" int hipdnn_ep_state_set_error_flag(RuntimeState *, int code) {
+  errorCode = code;
+  return 0;
+}
+
 namespace {
 
 int g_failures = 0;
@@ -143,6 +150,24 @@ void test_alloc_null_state() {
   CHECK(g_cap.calls == 0);
 }
 
+// A zero-element result may legitimately return null. Only the missing
+// callback must flag the inference as failed.
+void test_empty_output() {
+  RuntimeState st = makeState();
+  const int64_t shape[2] = {0, 4};
+  g_cap = StubCapture{};
+  hipdnn_output_allocator_t alloc{&g_cap, stub_allocate};
+  hipdnn_ep_set_output_allocator(&st, &alloc);
+  errorCode = 0;
+  CHECK(hipdnn_ep_alloc_output(&st, 0, shape, 2, 4) == nullptr);
+  CHECK(g_cap.calls == 1);
+  CHECK(errorCode == 0);
+  hipdnn_ep_set_output_allocator(&st, nullptr);
+  CHECK(hipdnn_ep_alloc_output(&st, 0, shape, 2, 4) == nullptr);
+  CHECK(g_cap.calls == 1);
+  CHECK(errorCode == HIPDNN_EP_ERR_NULL_POINTER);
+}
+
 } // namespace
 
 int main() {
@@ -151,6 +176,7 @@ int main() {
   test_nullptr_setter_arg();
   test_set_null_state();
   test_alloc_null_state();
+  test_empty_output();
   if (g_failures == 0) {
     std::printf("output_allocator unit test: ALL PASS\n");
     return 0;

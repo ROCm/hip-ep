@@ -37,6 +37,14 @@ add_test(NAME OutputAllocatorUnitTest COMMAND test-output-allocator)
 
 set_target_properties(test-output-allocator PROPERTIES FOLDER "runtime-tests")
 
+add_executable(test-binary-broadcast test_binary_broadcast.cpp)
+target_compile_features(test-binary-broadcast PRIVATE cxx_std_17)
+target_include_directories(test-binary-broadcast PRIVATE
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/real
+)
+add_test(NAME BinaryBroadcastUnitTest COMMAND test-binary-broadcast)
+set_target_properties(test-binary-broadcast PROPERTIES FOLDER "runtime-tests")
+
 # Header-only offset allocator behind the session transient arena.
 add_executable(test-transient-arena test_transient_arena.cpp)
 target_compile_features(test-transient-arena PRIVATE cxx_std_17)
