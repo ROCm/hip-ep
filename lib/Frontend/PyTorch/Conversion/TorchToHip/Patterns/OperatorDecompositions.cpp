@@ -144,14 +144,14 @@ class WeightNormOperatorLowering
     Location loc = op.getLoc();
     // Squares of FP16 values overflow at 256, so normalize in FP32 and round
     // once at the end instead of only widening the reduction.
-    bool widen = vType.getDtype().isF16();
+    bool widen = vType.getDtype().isF16() || vType.getDtype().isBF16();
     Type f32 = rewriter.getF32Type();
     auto asWork = [&](Torch::ValueTensorType type) {
       return widen ? Torch::ValueTensorType::get(type.getContext(),
                                                  type.getSizes(), f32)
                    : type;
     };
-    // ScalarType codes: 5 is Half, 6 is Float.
+    // ScalarType codes: 5 is Half, 6 is Float, 15 is BFloat16.
     auto toDtype = [&](Value tensor, Torch::ValueTensorType type,
                        int64_t code) -> Value {
       return Torch::AtenToDtypeOp::create(
@@ -183,7 +183,7 @@ class WeightNormOperatorLowering
     Value out = Torch::AtenMulTensorOp::create(rewriter, loc,
                                                asWork(resultType), v, scale);
     if (widen)
-      out = toDtype(out, resultType, 5);
+      out = toDtype(out, resultType, vType.getDtype().isBF16() ? 15 : 5);
     rewriter.replaceOp(op, out);
     return success();
   }

@@ -3,15 +3,18 @@
 
 // RUN: hip-mlir-opt %s --hip-add-context-arg --convert-torch-to-hip | FileCheck %s
 
-// A bf16 weight_norm stays in bf16 through every step of
-// v * (g / sqrt(sum(v * v))).
+// A bf16 weight_norm is normalized in FP32 and rounded once at the end, like
+// FP16: staged bf16 rounding of v * (g / sqrt(sum(v * v))) loses accuracy.
 // CHECK-LABEL: func.func @main(
 // CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context, [[V:%[a-z0-9_]+]]: tensor<2x3xbf16>, [[G:%[a-z0-9_]+]]: tensor<2x1xbf16>) -> tensor<2x3xbf16>
-// CHECK: [[SQUARED:%.*]] = hip.mul([[CTX]]) ins([[V]], [[V]] : tensor<2x3xbf16>, tensor<2x3xbf16>) outs({{.*}} : tensor<2x3xbf16>) -> tensor<2x3xbf16>
-// CHECK: [[SUM:%.*]] = hip.reduce_sum([[CTX]]) ins([[SQUARED]], {{.*}} : tensor<2x3xbf16>, tensor<1xi64>) outs({{.*}} : tensor<2x1xbf16>) {reduced_axes = array<i64: 1>} : tensor<2x1xbf16>
-// CHECK: [[NORM:%.*]] = hip.sqrt([[CTX]]) ins([[SUM]] : tensor<2x1xbf16>) outs({{.*}} : tensor<2x1xbf16>) : tensor<2x1xbf16>
-// CHECK: [[SCALE:%.*]] = hip.div([[CTX]]) ins([[G]], [[NORM]] : tensor<2x1xbf16>, tensor<2x1xbf16>) outs({{.*}} : tensor<2x1xbf16>) : tensor<2x1xbf16>
-// CHECK: [[OUT:%.*]] = hip.mul([[CTX]]) ins([[V]], [[SCALE]] : tensor<2x3xbf16>, tensor<2x1xbf16>) outs({{.*}} : tensor<2x3xbf16>) -> tensor<2x3xbf16>
+// CHECK: hip.cast([[CTX]]) ins([[V]] : tensor<2x3xbf16>) outs({{.*}} : tensor<2x3xf32>) {to = 1 : i64} : tensor<2x3xf32>
+// CHECK: hip.cast([[CTX]]) ins([[G]] : tensor<2x1xbf16>) outs({{.*}} : tensor<2x1xf32>) {to = 1 : i64} : tensor<2x1xf32>
+// CHECK: hip.mul([[CTX]]) ins({{.*}}, {{.*}} : tensor<2x3xf32>, tensor<2x3xf32>) outs({{.*}} : tensor<2x3xf32>) -> tensor<2x3xf32>
+// CHECK: hip.reduce_sum([[CTX]]) ins({{.*}}, {{.*}} : tensor<2x3xf32>, tensor<1xi64>) outs({{.*}} : tensor<2x1xf32>) {reduced_axes = array<i64: 1>} : tensor<2x1xf32>
+// CHECK: hip.sqrt([[CTX]]) ins({{.*}} : tensor<2x1xf32>) outs({{.*}} : tensor<2x1xf32>) : tensor<2x1xf32>
+// CHECK: hip.div([[CTX]]) ins({{.*}}, {{.*}} : tensor<2x1xf32>, tensor<2x1xf32>) outs({{.*}} : tensor<2x1xf32>) : tensor<2x1xf32>
+// CHECK: hip.mul([[CTX]]) ins({{.*}}, {{.*}} : tensor<2x3xf32>, tensor<2x1xf32>) outs({{.*}} : tensor<2x3xf32>) -> tensor<2x3xf32>
+// CHECK: [[OUT:%.*]] = hip.cast([[CTX]]) ins({{.*}} : tensor<2x3xf32>) outs({{.*}} : tensor<2x3xbf16>) {to = 16 : i64} : tensor<2x3xbf16>
 // CHECK-NEXT: return [[OUT]] : tensor<2x3xbf16>
 // CHECK-NOT: torch.
 
