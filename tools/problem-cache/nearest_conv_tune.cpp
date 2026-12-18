@@ -2246,5 +2246,26 @@ findNearestConvTune(std::string_view problemKey,
   return std::nullopt;
 }
 
+std::string_view withoutOutputOrder(std::string_view problemKey) {
+  const size_t at = problemKey.find(" -outputOrder=");
+  return at == std::string_view::npos ? problemKey : problemKey.substr(0, at);
+}
+
+std::optional<NearestConvTuneHit>
+findConvTuneForStoreOrder(std::string_view problemKey,
+                          const std::vector<ProblemCacheConvEntry> &entries,
+                          const std::vector<std::string> &rejectedSolutions,
+                          double weightM, double weightN, double weightK,
+                          bool allowNearest, bool plainFallback) {
+  std::optional<NearestConvTuneHit> hit =
+      findNearestConvTune(problemKey, entries, rejectedSolutions, weightM,
+                          weightN, weightK, allowNearest);
+  const std::string_view plain = withoutOutputOrder(problemKey);
+  if (!hit && plainFallback && plain.size() != problemKey.size())
+    hit = findNearestConvTune(plain, entries, rejectedSolutions, weightM,
+                              weightN, weightK, allowNearest);
+  return hit;
+}
+
 } // namespace hip
 } // namespace mlir

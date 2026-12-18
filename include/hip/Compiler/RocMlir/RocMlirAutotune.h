@@ -47,6 +47,7 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -257,6 +258,16 @@ std::string rocMlirOutputOrder(ModuleOp module);
 // rocMLIR cannot describe the problem.
 LogicalResult rocMlirProblemKey(ModuleOp module,
                                 llvm::SmallVectorImpl<char> &key);
+
+// Answers whether a compile's problem-cache lookup would take a tuned tile
+// for a key instead of searching: an exact row or a cast variant of one, never
+// a neighbour's tile, and for a key that names its store order (-outputOrder)
+// only a row of that order. The tables are the ones the autotuner reads: the
+// shipped tables, then the external JSON at \p problemCachePath when it is
+// set (loaded once, here); a table for another gpu_arch than \p arch has no
+// rows. Every key misses in a build without the autotuner.
+std::function<bool(StringRef)>
+rocMlirProblemCacheRowLookup(StringRef arch, StringRef problemCachePath);
 
 } // namespace hip
 } // namespace mlir

@@ -263,11 +263,10 @@ std::string rocMlirOutputOrder(ModuleOp module) {
     value = *main;
   }
   auto resultType = dyn_cast<RankedTensorType>(value.getType());
-  auto storedType =
-      dyn_cast<RankedTensorType>(store->getOperand(0).getType());
-  if (!toResult || !resultType || !storedType ||
-      !resultType.hasStaticShape() || storedType.getRank() != 1 ||
-      toResult->getNumDims() != 1 || toResult->getNumSymbols() != 0 ||
+  auto storedType = dyn_cast<RankedTensorType>(store->getOperand(0).getType());
+  if (!toResult || !resultType || !storedType || !resultType.hasStaticShape() ||
+      storedType.getRank() != 1 || toResult->getNumDims() != 1 ||
+      toResult->getNumSymbols() != 0 ||
       toResult->getNumResults() != resultType.getRank())
     return {};
   // Walk the stored (linear) index up through the dims in the order they
@@ -320,13 +319,6 @@ LogicalResult rocMlirProblemKey(ModuleOp module,
     key.append(order.begin(), order.end());
   }
   return success();
-}
-
-// The problem string without the " -outputOrder=..." this autotuner adds:
-// the key the tables held before the suffix existed.
-static StringRef withoutOutputOrder(StringRef problem) {
-  size_t at = problem.find(" -outputOrder=");
-  return at == StringRef::npos ? problem : problem.take_front(at);
 }
 
 #ifdef HIPDNN_EP_HAVE_HIP_RUNTIME
@@ -1160,18 +1152,17 @@ RocMlirAutotuner::Impl::searchLut(const ProblemCacheLut &lut, StringRef problem,
                                   const std::vector<std::string> &rejected) {
   if ((!lut.gpuArch.empty() && lut.gpuArch != deviceGfx) || lut.entries.empty())
     return std::nullopt;
-  const auto find = [&](StringRef key) {
-    return findNearestConvTune(std::string_view(key.data(), key.size()),
-                               lut.entries, rejected, lut.weightM, lut.weightN,
-                               lut.weightK, options.nearestConfig);
-  };
-  std::optional<NearestConvTuneHit> hit = find(problem);
   // A kernel with a fused output transpose keys as "<problem>
   // -outputOrder=...". Rows written before that suffix existed hold the
-  // plain problem: use one when no row names the layout.
-  StringRef plain = withoutOutputOrder(problem);
-  if (!hit && plain.size() != problem.size())
-    hit = find(plain);
+  // plain problem, whose tile was measured for the row-major store. A
+  // lookup that only consumes tables takes such a row when no row names
+  // the order. A tuning run (a tuning type was given) does not: the order
+  // is searched and its winner is written under its own key, so a
+  // channels-last store gets a tile tuned for it.
+  std::optional<NearestConvTuneHit> hit = findConvTuneForStoreOrder(
+      std::string_view(problem.data(), problem.size()), lut.entries, rejected,
+      lut.weightM, lut.weightN, lut.weightK, options.nearestConfig,
+      /*plainFallback=*/!options.tuningTypeProvided);
   if (!hit)
     return std::nullopt;
   if (log())
@@ -1209,6 +1200,37 @@ std::optional<std::string> RocMlirAutotuner::Impl::lookupExternalCache(
     return std::nullopt;
   }
   return searchLut(lut, problem, rejected);
+}
+
+std::function<bool(StringRef)>
+rocMlirProblemCacheRowLookup(StringRef arch, StringRef problemCachePath) {
+  // Compare the processor only: the arch may carry target features.
+  auto hasRow = [arch = arch.split(':').first.str()](const ProblemCacheLut &lut,
+                                                     StringRef key) {
+    if (!lut.gpuArch.empty() && lut.gpuArch != arch)
+      return false;
+    return findConvTuneForStoreOrder(std::string_view(key.data(), key.size()),
+                                     lut.entries, {}, lut.weightM, lut.weightN,
+                                     lut.weightK, /*allowNearest=*/false,
+                                     /*plainFallback=*/false)
+        .has_value();
+  };
+  auto shipped = [hasRow](StringRef key) {
+    return kRocmlirProblemCacheBlobCount != 0 &&
+           llvm::any_of(
+               shippedProblemCaches(),
+               [&](const ProblemCacheLut &lut) { return hasRow(lut, key); });
+  };
+  if (problemCachePath.empty())
+    return shipped;
+  // The autotuner reads the shipped tables first and the external file next.
+  auto external = std::make_shared<ProblemCacheLut>();
+  std::string error;
+  if (!loadProblemCacheLutJsonFile(problemCachePath.str(), *external, error))
+    *external = {};
+  return [hasRow, shipped, external](StringRef key) {
+    return shipped(key) || hasRow(*external, key);
+  };
 }
 
 bool RocMlirAutotuner::Impl::autotuneKernel(ModuleOp module,
@@ -1690,6 +1712,11 @@ bool RocMlirAutotuner::checkProblemCacheFile(std::string &error) {
 }
 bool RocMlirAutotuner::updateProblemCacheFile() const { return false; }
 void RocMlirAutotuner::installInto(RocMlirEmbedOptions &) {}
+
+std::function<bool(StringRef)> rocMlirProblemCacheRowLookup(StringRef,
+                                                            StringRef) {
+  return [](StringRef) { return false; };
+}
 
 #endif
 

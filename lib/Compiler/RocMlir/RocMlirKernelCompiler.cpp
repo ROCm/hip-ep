@@ -485,6 +485,10 @@ void registerRocMlirDialects(MLIRContext &context) {
   context.loadAllAvailableDialects();
 }
 
+void registerRocMlirDialects(DialectRegistry &registry) {
+  registerRocMLIRDialects(registry);
+}
+
 // hip -> tosa on every `rock.kernel` func of `module`.
 static bool lowerKernelsToTosa(ModuleOp module) {
   PassManager pm(module.getContext());
