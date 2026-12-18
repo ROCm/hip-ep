@@ -90,7 +90,7 @@ see [below](#passes-that-are-not-individually-nameable)). Prefer, in order:
 | Name | Options | What it builds |
 |---|---|---|
 | `onnx-to-hip-pipeline` | `externalize-output-dir`, `externalize-min-num-elements`, `skip-constant-data` | ONNX dialect → fully bufferized, pooled HIP memref IR with resolved extern constants. |
-| `ggml-to-hip-pipeline` | as `onnx-to-hip-pipeline` | `ggml` dialect → bufferized, pooled HIP memref IR (`hip-add-context-arg`, `convert-ggml-to-hip`, then the tail `onnx-to-hip-pipeline` runs after `convert-onnx-to-hip`). Built with `HIPDNN_EP_BUILD_GGML`; the compiler selects it for a module with `ggml.schema` ([ggml-backend.md](design/ggml-backend.md)). |
+| `ggml-to-hip-pipeline` | as `onnx-to-hip-pipeline` | `ggml` dialect → bufferized, pooled HIP memref IR (`hip-add-context-arg`, `convert-ggml-to-hip`, `hip-normalize`, then the tail `onnx-to-hip-pipeline` runs after `convert-onnx-to-hip`). Built with `HIPDNN_EP_BUILD_GGML`; the compiler selects it for a module with `ggml.schema` ([ggml-backend.md](design/ggml-backend.md)). |
 | `hip-to-llvm-pipeline` | `constants-file` | HIP memref IR → LLVM dialect + the C-ABI interface (`inference_init/compute/cleanup`, metadata). |
 | `hipdnn-pipeline` | `constants-file`, `constants-dir`, `externalize-min-num-elements` | The full ONNX→HIP→LLVM→interface flow (chains the two above). |
 | `rocmlir-pipeline` | — | Prepare HIP tensor IR for rocMLIR kernel offload: split `hip.conv_transpose` into plain convolutions, outline the rocMLIR-eligible ops into `rock.kernel` funcs, then lower those bodies to TOSA. Not part of the default compile — `hip-rocmlir-compiler` runs it. |
@@ -204,6 +204,7 @@ the selected perfConfig string are printed only with `--verbose`.
 | `ggml-symbolize-shapes` | module | `ggml` dialect: derive each extent as an expression of the declared symbols (or, with `ggml.infer_symbols`, learn which are one size). Built with `HIPDNN_EP_BUILD_GGML`. |
 | `convert-ggml-to-hip` | module | `ggml` dialect → HIP dialect (K-quant projections, Q8_1 activations, token-major GQA). Built with `HIPDNN_EP_BUILD_GGML`. |
 | `hip-fold-batchnorm` | func.func | Fold an inference `hip.batch_norm` with constant parameters into the filter and bias of the `hip.conv` producing it, directly or through a `hip.add` of two convs (the shift goes into one bias). Every intermediate result must have the batch norm as its only consumer. Reads inline and file-backed constants only; a batch norm over memory-address-backed weights is left in place. |
+| `hip-normalize` | func.func | Frontend-neutral rewrites into the hip ops the kernels take, right after each frontend's conversion; so far constant-exponent `hip.pow` (see the pass description). |
 | `hip-hoist-pointwise-over-upsample` | func.func | Rebuild a pointwise op on the inputs of the nearest upsamples that feed it and upsample its result once: `OP(Resize(a), Resize(b))` becomes `Resize(OP(a, b))`, and `OP(Resize(a), scalar)` becomes `Resize(OP(a, scalar))`. Every tensor operand must be a single element or the result of the same upsample (same op, attributes and other operands) of an input of one type, read by this op only. The upsample is any `ElementMoveOpInterface` op that moves elements and returns more elements than it reads, today a nearest-mode `hip.resize` to a larger tensor; linear resizes are not taken. Static shapes; an integer divide or modulo stays. Runs right after `hip-fold-batchnorm` in the shared head, before the fusion passes of either flow. |
 | `hip-fold-pointwise-conv-pair` | func.func | Merge two `hip.conv`s with nothing between them, one of them 1x1 with stride 1 and no padding, into one convolution with the geometry of the other: the 1x1 filter multiplies into the other filter at compile time and its bias is carried through. Ungrouped, undilated 2-D convolutions with readable constant filters; the first result read only by the second; a padded KxK after a 1x1 with a nonzero bias stays; merged only when the merged convolution does no more multiply-adds. Runs right after `hip-fold-batchnorm` in the shared head. |
 | `hip-fold-slice-stack-transpose` | func.func | Rewrite a `tensor.insert_slice` stack of unit-expanded chunks of one source (chunks tile one axis in order, single use, not a destination) as `expand_shape` of the source followed by a `hip.transpose`; a `hip.transpose` consumer then composes with it. Other stacks are left unchanged. |
@@ -336,6 +337,9 @@ ONNX → HIP  (buildOnnxToHipPipeline)
   hip-infer-loop-body-shapes
   «slot: AfterOnnxLoopOutline»  (after Loop / Scan / If outlining)
   convert-onnx-to-hip
+  func.func(hip-normalize)           (frontend-neutral rewrites, right after
+                                      conversion; a plugin frontend converts
+                                      at the slot above)
   func.func(hip-fold-batchnorm)      (shared with the rocMLIR head, so it runs
                                       before any conv rewrite or kernel outlining)
   func.func(hip-hoist-pointwise-over-upsample)  (shared head as well: a pointwise

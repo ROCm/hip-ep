@@ -452,6 +452,7 @@ void mlir::hip::buildGgmlToHipPipeline(OpPassManager &pm,
   ConvertGgmlToHipPassOptions ggmlOptions;
   llvm::append_range(ggmlOptions.packedEncodings, getPackedMatmulEncodings());
   pm.addPass(createConvertGgmlToHipPass(ggmlOptions));
+  pm.addNestedPass<func::FuncOp>(createNormalizePass());
   buildOnnxToHipPipelineTail(pm, options, fs);
 }
 #endif
@@ -512,6 +513,10 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm) {
                          ::hip::compiler::PipelineSlot::AfterOnnxLoopOutline);
 
   pm.addPass(createConvertOnnxToHipPass());
+  // Frontend-neutral rewrites, right after conversion: a plugin frontend
+  // converts at the AfterOnnxLoopOutline slot above, so its hip IR gets them
+  // here too.
+  pm.addNestedPass<func::FuncOp>(createNormalizePass());
 
   // Fold constant-parameter BatchNorm into the producing convolutions while
   // the conv -> add -> batch_norm chain is still as converted: this head is
