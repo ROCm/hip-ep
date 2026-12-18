@@ -238,6 +238,74 @@ class StaticSliceLowering
     : public OpConversionPattern<Torch::AtenSliceTensorOp> {
   using OpConversionPattern::OpConversionPattern;
 
+  /// A slice along a run-time extent: constant bounds are normalised and
+  /// clamped against the extent with index arithmetic, as PyTorch does.
+  static LogicalResult lowerDynamicAxis(Torch::AtenSliceTensorOp op,
+                                        Value input, RankedTensorType source,
+                                        RankedTensorType result, int64_t axis,
+                                        ConversionPatternRewriter &rewriter) {
+    int64_t step;
+    if (!matchPattern(op.getStep(), Torch::m_TorchConstantInt(&step)) ||
+        step <= 0)
+      return rewriter.notifyMatchFailure(op, "requires a constant step");
+    auto constantBound = [&](Value bound) -> FailureOr<std::optional<int64_t>> {
+      if (isa<Torch::NoneType>(bound.getType()))
+        return std::optional<int64_t>();
+      int64_t value;
+      if (!matchPattern(bound, Torch::m_TorchConstantInt(&value)))
+        return failure();
+      return std::optional<int64_t>(value);
+    };
+    auto startBound = constantBound(op.getStart());
+    auto endBound = constantBound(op.getEnd());
+    if (failed(startBound) || failed(endBound) ||
+        source.getElementType() != result.getElementType() ||
+        source.getRank() != result.getRank())
+      return rewriter.notifyMatchFailure(op, "requires constant bounds");
+
+    Location loc = op.getLoc();
+    Value zero = arith::ConstantIndexOp::create(rewriter, loc, 0);
+    Value extent = tensor::DimOp::create(rewriter, loc, input, axis);
+    auto clamped = [&](const std::optional<int64_t> &bound, Value fallback) {
+      if (!bound)
+        return fallback;
+      Value value = arith::ConstantIndexOp::create(rewriter, loc, *bound);
+      if (*bound < 0)
+        value = arith::AddIOp::create(rewriter, loc, extent, value);
+      value = arith::MaxSIOp::create(rewriter, loc, value, zero);
+      return Value(arith::MinSIOp::create(rewriter, loc, value, extent));
+    };
+    Value start = clamped(*startBound, zero);
+    Value end = clamped(*endBound, extent);
+    Value span = arith::SubIOp::create(rewriter, loc, end, start);
+    span = arith::MaxSIOp::create(rewriter, loc, span, zero);
+    Value stepValue = arith::ConstantIndexOp::create(rewriter, loc, step);
+    Value rounding = arith::ConstantIndexOp::create(rewriter, loc, step - 1);
+    Value count = arith::DivUIOp::create(
+        rewriter, loc, arith::AddIOp::create(rewriter, loc, span, rounding),
+        stepValue);
+
+    SmallVector<OpFoldResult> offsets(source.getRank(),
+                                      rewriter.getIndexAttr(0));
+    SmallVector<OpFoldResult> sizes =
+        tensor::getMixedSizes(rewriter, loc, input);
+    SmallVector<OpFoldResult> strides(source.getRank(),
+                                      rewriter.getIndexAttr(1));
+    offsets[axis] = start;
+    sizes[axis] = count;
+    strides[axis] = rewriter.getIndexAttr(step);
+
+    SmallVector<int64_t> shape(source.getShape());
+    shape[axis] = ShapedType::kDynamic;
+    auto exact = RankedTensorType::get(shape, source.getElementType());
+    Value extracted = tensor::ExtractSliceOp::create(
+        rewriter, loc, exact, input, offsets, sizes, strides);
+    if (exact != result)
+      extracted = tensor::CastOp::create(rewriter, loc, result, extracted);
+    rewriter.replaceOp(op, extracted);
+    return success();
+  }
+
   LogicalResult
   matchAndRewrite(Torch::AtenSliceTensorOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
@@ -250,19 +318,35 @@ class StaticSliceLowering
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     if (!source || !result)
       return rewriter.notifyMatchFailure(op, "requires ranked tensors");
+    auto axisOr = getAxis(op.getDim(), source.getRank());
+    if (succeeded(axisOr) && source.isDynamicDim(*axisOr))
+      return lowerDynamicAxis(op, input, source, result, *axisOr, rewriter);
     auto slice = getStaticSlice(op, source.getShape());
-    if (failed(slice) || slice->sizes != result.getShape() ||
-        source.getElementType() != result.getElementType())
+    // The result may be less precise than the slice: Torch types an extent as
+    // unknown when a bound is None.
+    bool compatible =
+        succeeded(slice) && slice->sizes.size() == result.getRank();
+    if (compatible)
+      for (auto [computed, declared] :
+           llvm::zip_equal(slice->sizes, result.getShape()))
+        compatible &= declared == computed || ShapedType::isDynamic(declared);
+    if (!compatible || source.getElementType() != result.getElementType())
       return rewriter.notifyMatchFailure(op, "invalid static slice");
     if (source == result) {
       rewriter.replaceOp(op, input);
       return success();
     }
     int64_t axis = *getAxis(op.getDim(), source.getRank());
-    rewriter.replaceOpWithNewOp<tensor::ExtractSliceOp>(
-        op, result, input, asIndexAttrs(rewriter, slice->offsets),
+    auto exact = RankedTensorType::get(slice->sizes, result.getElementType());
+    Value extracted = tensor::ExtractSliceOp::create(
+        rewriter, op.getLoc(), exact, input,
+        asIndexAttrs(rewriter, slice->offsets),
         slicedSizes(rewriter, op.getLoc(), input, axis, slice->sizes[axis]),
         asIndexAttrs(rewriter, slice->strides));
+    if (exact != result)
+      extracted =
+          tensor::CastOp::create(rewriter, op.getLoc(), result, extracted);
+    rewriter.replaceOp(op, extracted);
     return success();
   }
 };
@@ -311,14 +395,18 @@ class SelectLowering : public OpConversionPattern<Torch::AtenSelectIntOp> {
       return rewriter.notifyMatchFailure(op, "requires static tensor types");
     auto axis = getAxis(op.getDim(), source.getRank());
     int64_t index;
-    // The index is checked against the axis extent, so that must be known.
-    if (failed(axis) || source.isDynamicDim(*axis) ||
+    if (failed(axis) ||
         !matchPattern(op.getIndex(), Torch::m_TorchConstantInt(&index)))
       return rewriter.notifyMatchFailure(op,
                                          "requires an axis and constant index");
-    index = Torch::toPositiveDim(index, source.getDimSize(*axis));
-    if (!Torch::isValidDim(index, source.getDimSize(*axis)))
-      return rewriter.notifyMatchFailure(op, "selection index out of range");
+    // On a dynamic axis the index cannot be range-checked here: torch.export
+    // guards it, and a negative index counts from the run-time extent.
+    const bool dynamicAxis = source.isDynamicDim(*axis);
+    if (!dynamicAxis) {
+      index = Torch::toPositiveDim(index, source.getDimSize(*axis));
+      if (!Torch::isValidDim(index, source.getDimSize(*axis)))
+        return rewriter.notifyMatchFailure(op, "selection index out of range");
+    }
 
     SmallVector<int64_t> shape(source.getShape());
     shape.erase(shape.begin() + *axis);
@@ -329,15 +417,28 @@ class SelectLowering : public OpConversionPattern<Torch::AtenSelectIntOp> {
     SmallVector<int64_t> offsets(source.getRank(), 0);
     SmallVector<int64_t> strides(source.getRank(), 1);
     sizes[*axis] = 1;
-    offsets[*axis] = index;
+    offsets[*axis] = dynamicAxis ? 0 : index;
     SmallVector<OpFoldResult> mixedSizes =
         slicedSizes(rewriter, op.getLoc(), input, *axis, 1);
+    SmallVector<OpFoldResult> mixedOffsets = asIndexAttrs(rewriter, offsets);
+    if (dynamicAxis) {
+      if (index >= 0) {
+        mixedOffsets[*axis] = rewriter.getIndexAttr(index);
+      } else {
+        Value extent =
+            tensor::DimOp::create(rewriter, op.getLoc(), input, *axis);
+        Value back =
+            arith::ConstantIndexOp::create(rewriter, op.getLoc(), index);
+        mixedOffsets[*axis] =
+            arith::AddIOp::create(rewriter, op.getLoc(), extent, back)
+                .getResult();
+      }
+    }
     // Keep the selected axis until collapse so other singleton dimensions
     // are retained even when the result shape cannot distinguish them.
     auto sliceType = RankedTensorType::get(sizes, source.getElementType());
     Value slice = tensor::ExtractSliceOp::create(
-        rewriter, op.getLoc(), sliceType, input,
-        asIndexAttrs(rewriter, offsets), mixedSizes,
+        rewriter, op.getLoc(), sliceType, input, mixedOffsets, mixedSizes,
         asIndexAttrs(rewriter, strides));
     auto groups = singletonReassociation(result.getRank(), *axis);
     rewriter.replaceOpWithNewOp<tensor::CollapseShapeOp>(op, result, slice,
@@ -1351,8 +1452,10 @@ void hip::pytorch::refineStaticSliceShapes(ModuleOp module) {
         !llvm::is_contained(result.getSizes(), Torch::kUnknownSize))
       return;
     auto slice = getStaticSlice(op, source.getSizes());
-    if (failed(slice) ||
-        llvm::is_contained(slice->sizes, Torch::kUnknownSize) ||
+    auto axis = getAxis(op.getDim(), source.getSizes().size());
+    // Only the sliced axis has to be known; other dims may stay dynamic.
+    if (failed(slice) || failed(axis) ||
+        slice->sizes[*axis] == Torch::kUnknownSize ||
         slice->sizes.size() != result.getSizes().size())
       return;
     for (auto [computed, declared] :

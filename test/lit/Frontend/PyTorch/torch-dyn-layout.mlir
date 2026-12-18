@@ -59,3 +59,34 @@ module {
     return %2#0, %2#1 : !torch.vtensor<[?,3],f32>, !torch.vtensor<[?,5],f32>
   }
 }
+
+// -----
+
+// A slice and a selection along the dynamic axis itself clamp their bounds
+// against the run-time extent.
+
+// CHECK-LABEL: func.func @slice_dynamic_axis(
+// CHECK: [[EXTENT:%.+]] = tensor.dim
+// CHECK: arith.minsi
+// CHECK: arith.divui
+// CHECK: tensor.extract_slice {{.*}} : tensor<?x8xf32> to tensor<?x8xf32>
+// CHECK-NOT: torch.
+// CHECK-LABEL: func.func @select_dynamic_axis(
+// CHECK: [[BACK:%.+]] = tensor.dim
+// CHECK: arith.addi [[BACK]]
+// CHECK: tensor.extract_slice {{.*}} : tensor<?x8xf32> to tensor<1x8xf32>
+module {
+  func.func @slice_dynamic_axis(%arg0: !torch.vtensor<[?,8],f32>) -> !torch.vtensor<[?,8],f32> {
+    %int0 = torch.constant.int 0
+    %int1 = torch.constant.int 1
+    %int2 = torch.constant.int 2
+    %0 = torch.aten.slice.Tensor %arg0, %int0, %int1, %int2, %int1 : !torch.vtensor<[?,8],f32>, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[?,8],f32>
+    return %0 : !torch.vtensor<[?,8],f32>
+  }
+  func.func @select_dynamic_axis(%arg0: !torch.vtensor<[?,8],f32>) -> !torch.vtensor<[8],f32> {
+    %int0 = torch.constant.int 0
+    %intm1 = torch.constant.int -1
+    %0 = torch.aten.select.int %arg0, %int0, %intm1 : !torch.vtensor<[?,8],f32>, !torch.int, !torch.int -> !torch.vtensor<[8],f32>
+    return %0 : !torch.vtensor<[8],f32>
+  }
+}
