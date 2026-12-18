@@ -95,6 +95,25 @@ set_tests_properties(GqaAutotuneUnitTest PROPERTIES
     ENVIRONMENT "HIPDNN_EP_GQA_ARCH=gfx1151")
 set_target_properties(test-gqa-autotune PROPERTIES FOLDER "runtime-tests")
 
+# wrap_gemm's offline LUT: the committed lib/Runtime/real/gemm_lut/lut/*.json,
+# read through the gemm_lut_tables.inc lib/Runtime/CMakeLists.txt generates
+# for the runtime bitcode, and the lookups of real/gemm_lut.h.
+add_executable(test-gemm-lut test_gemm_lut.cpp)
+target_compile_features(test-gemm-lut PRIVATE cxx_std_17)
+target_include_directories(test-gemm-lut PRIVATE
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/real
+    ${GEMM_LUT_INC_DIR}
+)
+# Every committed table must reach gemm_lut_tables.inc; a tree without tables
+# expects none.
+file(GLOB _gemm_lut_test_jsons CONFIGURE_DEPENDS
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/real/gemm_lut/lut/*.json)
+list(LENGTH _gemm_lut_test_jsons _gemm_lut_test_json_count)
+target_compile_definitions(test-gemm-lut PRIVATE
+    GEMM_LUT_JSON_COUNT=${_gemm_lut_test_json_count})
+add_test(NAME GemmLutUnitTest COMMAND test-gemm-lut)
+set_target_properties(test-gemm-lut PROPERTIES FOLDER "runtime-tests")
+
 # ELF-only. Require DF_1_NODELETE and the two plugin entry points.
 # See test_hipgpu_elf_contract.cpp.
 if(UNIX AND NOT APPLE AND TARGET ${morphizen_CORE_DYNAMIC_UNIQUE_ID})
