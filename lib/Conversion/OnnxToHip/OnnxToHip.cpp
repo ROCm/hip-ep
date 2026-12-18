@@ -32,7 +32,7 @@ namespace mlir {
 namespace hip {
 
 #define GEN_PASS_DEF_CONVERTONNXTOHIPPASS
-#include "hip/Dialect/Transforms/Passes.h.inc"
+#include "hip/Dialect/Hip/Transforms/Passes.h.inc"
 
 namespace {
 
@@ -302,6 +302,8 @@ static mlir::LogicalResult convertComputeOps(mlir::func::FuncOp funcOp,
   populateGatedDeltaNetConversionPatterns(patterns, ctx);
   populateDynamicSparseAttentionConversionPatterns(patterns, ctx);
   populateSparseAttentionIndexerConversionPatterns(patterns, ctx);
+  populatePackedSparseAttentionIndexerConversionPatterns(patterns, ctx);
+  populateSparsePagedAttentionConversionPatterns(patterns, ctx);
   populateRangeConversionPatterns(patterns, ctx);
   populateEqualConversionPatterns(patterns, ctx);
   populateDivConversionPatterns(patterns, ctx);
@@ -339,6 +341,7 @@ static mlir::LogicalResult convertComputeOps(mlir::func::FuncOp funcOp,
   populateIdentityConversionPatterns(patterns, ctx);
   populateOrConversionPatterns(patterns, ctx);
   populateAndConversionPatterns(patterns, ctx);
+  populateXorConversionPatterns(patterns, ctx);
   populateAbsConversionPatterns(patterns, ctx);
   populateSizeConversionPatterns(patterns, ctx);
   populateNonZeroConversionPatterns(patterns, ctx);
@@ -527,7 +530,7 @@ void ConvertOnnxToHipPass::runOnOperation() {
 
   // NOTE: onnx.CastLike -> onnx.Cast + dead-type-donor function-argument
   // drop is handled by the standalone simplify-onnx pass, which must run
-  // upstream of this one (see lib/Dialect/Transforms/Pipelines.cpp). We
+  // upstream of this one (see lib/Dialect/Hip/Transforms/Pipelines.cpp). We
   // capture metadata directly from the (already-simplified) signatures.
   if (mlir::failed(generateModuleMetadata(module)))
     return signalPassFailure();
@@ -635,8 +638,11 @@ void ConvertOnnxToHipPass::runOnOperation() {
         populateProjectorOpsRewritePatterns(preLoweringPatterns, ctx);
         populateLpNormalizationConversionPatterns(preLoweringPatterns, ctx);
         populateReduceSumSquareConversionPatterns(preLoweringPatterns, ctx);
+        populateReduceL1LogSumConversionPatterns(preLoweringPatterns, ctx);
         populatePowDecompositionPatterns(preLoweringPatterns, ctx);
         populateHardSigmoidConversionPatterns(preLoweringPatterns, ctx);
+        populateLogSoftmaxConversionPatterns(preLoweringPatterns, ctx);
+        populateHardSwishConversionPatterns(preLoweringPatterns, ctx);
         ChangeFlagListener listener;
         mlir::GreedyRewriteConfig preLoweringConfig;
         preLoweringConfig.setStrictness(

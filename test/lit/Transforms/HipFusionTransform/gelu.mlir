@@ -5,9 +5,10 @@
 
 // A GELU written out as primitive HIP ops becomes one hip.gelu, whichever
 // frontend produced the chain: the scalar constants may be hip.constant,
-// arith.constant or tensor.splat, x^3 may be hip.pow or x*x*x, and every
-// multiply and add commutes. Chains that are not exactly GELU, or whose
-// temporaries have another user, stay as they are.
+// arith.constant or tensor.splat, or hip.reciprocal or hip.sqrt of one, x^3
+// may be hip.pow or x*x*x, the 0.5 factor may multiply x, x * (1 + erf), or
+// (1 + erf), and every multiply and add commutes. Chains that are not exactly
+// GELU, or whose temporaries have another user, stay as they are.
 
 // CHECK-LABEL: func.func @erf_cast_through_integer
 // CHECK-NOT: hip.gelu
@@ -654,4 +655,104 @@ func.func @not_gelu_erf_shared(%ctx: !hip.context, %x: tensor<8x16xf32>) -> (ten
   %e_y = tensor.empty() : tensor<8x16xf32>
   %y = hip.mul(%ctx) ins(%h, %p : tensor<8x16xf32>, tensor<8x16xf32>) outs(%e_y : tensor<8x16xf32>) -> tensor<8x16xf32>
   return %y, %er : tensor<8x16xf32>, tensor<8x16xf32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @erf_half_outermost
+// CHECK-NOT: hip.erf
+// CHECK-NOT: hip.mul
+// CHECK: hip.gelu(%{{.*}}) ins(%{{.*}} : tensor<8x16xf32>) outs(%{{.*}} : tensor<8x16xf32>) : tensor<8x16xf32>
+// CHECK-NOT: approximate
+func.func @erf_half_outermost(%ctx: !hip.context, %x: tensor<8x16xf32>) -> tensor<8x16xf32> {
+  %half = hip.constant {value = dense<0.5> : tensor<f32>} : tensor<f32>
+  %one = hip.constant {value = dense<1.0> : tensor<f32>} : tensor<f32>
+  %kd = hip.constant {value = dense<1.4142135624> : tensor<f32>} : tensor<f32>
+  %e_d = tensor.empty() : tensor<8x16xf32>
+  %d = hip.div(%ctx) ins(%x, %kd : tensor<8x16xf32>, tensor<f32>) outs(%e_d : tensor<8x16xf32>) : tensor<8x16xf32>
+  %e_er = tensor.empty() : tensor<8x16xf32>
+  %er = hip.erf(%ctx) ins(%d : tensor<8x16xf32>) outs(%e_er : tensor<8x16xf32>) : tensor<8x16xf32>
+  %e_p = tensor.empty() : tensor<8x16xf32>
+  %p = hip.add(%ctx) ins(%er, %one : tensor<8x16xf32>, tensor<f32>) outs(%e_p : tensor<8x16xf32>) -> tensor<8x16xf32>
+  %e_xp = tensor.empty() : tensor<8x16xf32>
+  %xp = hip.mul(%ctx) ins(%x, %p : tensor<8x16xf32>, tensor<8x16xf32>) outs(%e_xp : tensor<8x16xf32>) -> tensor<8x16xf32>
+  %e_y = tensor.empty() : tensor<8x16xf32>
+  %y = hip.mul(%ctx) ins(%xp, %half : tensor<8x16xf32>, tensor<f32>) outs(%e_y : tensor<8x16xf32>) -> tensor<8x16xf32>
+  return %y : tensor<8x16xf32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @erf_half_on_activation
+// CHECK-NOT: hip.erf
+// CHECK-NOT: hip.mul
+// CHECK: hip.gelu(%{{.*}}) ins(%{{.*}} : tensor<8x16xf32>) outs(%{{.*}} : tensor<8x16xf32>) : tensor<8x16xf32>
+// CHECK-NOT: approximate
+func.func @erf_half_on_activation(%ctx: !hip.context, %x: tensor<8x16xf32>) -> tensor<8x16xf32> {
+  %half = hip.constant {value = dense<0.5> : tensor<f32>} : tensor<f32>
+  %one = hip.constant {value = dense<1.0> : tensor<f32>} : tensor<f32>
+  %kd = hip.constant {value = dense<1.4142135624> : tensor<f32>} : tensor<f32>
+  %e_d = tensor.empty() : tensor<8x16xf32>
+  %d = hip.div(%ctx) ins(%x, %kd : tensor<8x16xf32>, tensor<f32>) outs(%e_d : tensor<8x16xf32>) : tensor<8x16xf32>
+  %e_er = tensor.empty() : tensor<8x16xf32>
+  %er = hip.erf(%ctx) ins(%d : tensor<8x16xf32>) outs(%e_er : tensor<8x16xf32>) : tensor<8x16xf32>
+  %e_p = tensor.empty() : tensor<8x16xf32>
+  %p = hip.add(%ctx) ins(%er, %one : tensor<8x16xf32>, tensor<f32>) outs(%e_p : tensor<8x16xf32>) -> tensor<8x16xf32>
+  %e_hp = tensor.empty() : tensor<8x16xf32>
+  %hp = hip.mul(%ctx) ins(%p, %half : tensor<8x16xf32>, tensor<f32>) outs(%e_hp : tensor<8x16xf32>) -> tensor<8x16xf32>
+  %e_y = tensor.empty() : tensor<8x16xf32>
+  %y = hip.mul(%ctx) ins(%x, %hp : tensor<8x16xf32>, tensor<8x16xf32>) outs(%e_y : tensor<8x16xf32>) -> tensor<8x16xf32>
+  return %y : tensor<8x16xf32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @erf_reciprocal_sqrt_const
+// CHECK-NOT: hip.erf
+// CHECK-NOT: hip.mul
+// CHECK: hip.gelu(%{{.*}}) ins(%{{.*}} : tensor<8x16xf32>) outs(%{{.*}} : tensor<8x16xf32>) : tensor<8x16xf32>
+// CHECK-NOT: approximate
+func.func @erf_reciprocal_sqrt_const(%ctx: !hip.context, %x: tensor<8x16xf32>) -> tensor<8x16xf32> {
+  %half = hip.constant {value = dense<0.5> : tensor<f32>} : tensor<f32>
+  %one = hip.constant {value = dense<1.0> : tensor<f32>} : tensor<f32>
+  %two = hip.constant {value = dense<2.0> : tensor<f32>} : tensor<f32>
+  %e_sq = tensor.empty() : tensor<f32>
+  %sq = hip.sqrt(%ctx) ins(%two : tensor<f32>) outs(%e_sq : tensor<f32>) : tensor<f32>
+  %e_kd = tensor.empty() : tensor<f32>
+  %kd = hip.reciprocal(%ctx) ins(%sq : tensor<f32>) outs(%e_kd : tensor<f32>) : tensor<f32>
+  %e_h = tensor.empty() : tensor<8x16xf32>
+  %h = hip.mul(%ctx) ins(%x, %half : tensor<8x16xf32>, tensor<f32>) outs(%e_h : tensor<8x16xf32>) -> tensor<8x16xf32>
+  %e_d = tensor.empty() : tensor<8x16xf32>
+  %d = hip.mul(%ctx) ins(%x, %kd : tensor<8x16xf32>, tensor<f32>) outs(%e_d : tensor<8x16xf32>) -> tensor<8x16xf32>
+  %e_er = tensor.empty() : tensor<8x16xf32>
+  %er = hip.erf(%ctx) ins(%d : tensor<8x16xf32>) outs(%e_er : tensor<8x16xf32>) : tensor<8x16xf32>
+  %e_p = tensor.empty() : tensor<8x16xf32>
+  %p = hip.add(%ctx) ins(%er, %one : tensor<8x16xf32>, tensor<f32>) outs(%e_p : tensor<8x16xf32>) -> tensor<8x16xf32>
+  %e_y = tensor.empty() : tensor<8x16xf32>
+  %y = hip.mul(%ctx) ins(%h, %p : tensor<8x16xf32>, tensor<8x16xf32>) outs(%e_y : tensor<8x16xf32>) -> tensor<8x16xf32>
+  return %y : tensor<8x16xf32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @not_gelu_erf_sqrt_negative
+// CHECK-NOT: hip.gelu
+// CHECK: hip.erf
+func.func @not_gelu_erf_sqrt_negative(%ctx: !hip.context, %x: tensor<8x16xf32>) -> tensor<8x16xf32> {
+  %half = hip.constant {value = dense<0.5> : tensor<f32>} : tensor<f32>
+  %one = hip.constant {value = dense<1.0> : tensor<f32>} : tensor<f32>
+  %minus_two = hip.constant {value = dense<-2.0> : tensor<f32>} : tensor<f32>
+  %e_kd = tensor.empty() : tensor<f32>
+  %kd = hip.sqrt(%ctx) ins(%minus_two : tensor<f32>) outs(%e_kd : tensor<f32>) : tensor<f32>
+  %e_h = tensor.empty() : tensor<8x16xf32>
+  %h = hip.mul(%ctx) ins(%x, %half : tensor<8x16xf32>, tensor<f32>) outs(%e_h : tensor<8x16xf32>) -> tensor<8x16xf32>
+  %e_d = tensor.empty() : tensor<8x16xf32>
+  %d = hip.div(%ctx) ins(%x, %kd : tensor<8x16xf32>, tensor<f32>) outs(%e_d : tensor<8x16xf32>) : tensor<8x16xf32>
+  %e_er = tensor.empty() : tensor<8x16xf32>
+  %er = hip.erf(%ctx) ins(%d : tensor<8x16xf32>) outs(%e_er : tensor<8x16xf32>) : tensor<8x16xf32>
+  %e_p = tensor.empty() : tensor<8x16xf32>
+  %p = hip.add(%ctx) ins(%er, %one : tensor<8x16xf32>, tensor<f32>) outs(%e_p : tensor<8x16xf32>) -> tensor<8x16xf32>
+  %e_y = tensor.empty() : tensor<8x16xf32>
+  %y = hip.mul(%ctx) ins(%h, %p : tensor<8x16xf32>, tensor<8x16xf32>) outs(%e_y : tensor<8x16xf32>) -> tensor<8x16xf32>
+  return %y : tensor<8x16xf32>
 }

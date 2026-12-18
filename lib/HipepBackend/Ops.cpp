@@ -7,6 +7,7 @@
 
 #include "Graph.h"
 
+#include "hip/Dialect/IR/HipKQuant.h"
 #include "hip/Frontend/Ggml/GgmlTensor.h"
 
 #include <cstdlib>
@@ -23,10 +24,11 @@ bool isDenseType(int32_t type) {
   return name == "f32" || name == "f16" || name == "i32" || name == "i64";
 }
 
-/// A weight the native K-quant kernels multiply by as llama.cpp stored it.
+/// A weight the native packed-weight kernels multiply by as llama.cpp stored
+/// it.
 bool isKQuantType(int32_t type) {
-  const std::string name = hip::ggml::typeName(type).value_or("");
-  return name == "q4_K" || name == "q5_K" || name == "q6_K";
+  const std::optional<std::string> name = hip::ggml::typeName(type);
+  return name && mlir::hip::kquant::parseGgmlTypeName(*name).has_value();
 }
 
 bool isView(const std::string &op) {
@@ -59,6 +61,17 @@ const std::set<std::string> &supportedOps() {
         "DIV",
         "SCALE",
         "CLAMP",
+        // Sparse attention's indexer and mask (Qwen3.8, DeepSeek-V4).
+        "LIGHTNING_INDEXER",
+        "TOP_K_MASK",
+        // Its experts' products, and their biases.
+        "MUL_MAT_ID",
+        "ADD_ID",
+        // DeepSeek-V4's and Qwen3.8's hyper-connections.
+        "DSV4_HC_PRE",
+        "DSV4_HC_POST",
+        // Logits padded by a row (llama.cpp's backend sampling).
+        "PAD",
     };
     const char *filter = std::getenv("HIPEP_BACKEND_OPS");
     if (filter == nullptr || *filter == 0)
@@ -91,13 +104,47 @@ bool supports(const hipep_backend_split_desc &desc) {
     return false;
   if (!isDenseType(node.type))
     return false;
+  // One plane of picks' rows, and of a mask row or one a row.
+  if (op == "TOP_K_MASK" && node.src[0] >= 0 &&
+      (node.ne[2] != 1 || node.ne[3] != 1 ||
+       (tensorAt(desc, static_cast<size_t>(node.src[0])).ne[1] != 1 &&
+        tensorAt(desc, static_cast<size_t>(node.src[0])).ne[1] != node.ne[1])))
+    return false;
+  // F32 rows, or I32 or F16 ones by one vector of indices (GET_ROWS lowers no
+  // other dense type).
+  if (op == "GET_ROWS" && node.src[0] >= 0 && node.src[1] >= 0) {
+    const hipep_backend_tensor_desc &table =
+        tensorAt(desc, static_cast<size_t>(node.src[0]));
+    const hipep_backend_tensor_desc &indices =
+        tensorAt(desc, static_cast<size_t>(node.src[1]));
+    const std::string tableType = hip::ggml::typeName(table.type).value_or("");
+    if (tableType != "f32" &&
+        ((tableType != "i32" && tableType != "f16") || table.ne[2] != 1 ||
+         table.ne[3] != 1 || indices.ne[1] != 1 || indices.ne[2] != 1 ||
+         indices.ne[3] != 1))
+      return false;
+  }
+  // Only GGML's zero padding: the circular one wraps around.
+  if (op == "PAD" && node.op_params[8] != 0)
+    return false;
   for (int i = 0; i < 10; ++i) {
     const int32_t s = node.src[i];
     if (s < 0 || static_cast<size_t>(s) >= desc.n_tensors)
       continue;
+    const int32_t type = tensorAt(desc, static_cast<size_t>(s)).type;
+    // The experts' products lower only by packed K-quant experts of f32
+    // activations (MulMatIdToHip); a node the compiler refuses costs its
+    // whole run.
+    if (op == "MUL_MAT_ID" && i < 2) {
+      const bool lowered =
+          i == 0 ? isKQuantType(type)
+                 : hip::ggml::typeName(type).value_or("") == "f32";
+      if (!lowered)
+        return false;
+      continue;
+    }
     // A packed weight MUL_MAT multiplies by: the native kernels read its
     // blocks where llama.cpp loaded them.
-    const int32_t type = tensorAt(desc, static_cast<size_t>(s)).type;
     if (!isDenseType(type) &&
         !(i == 0 && op == "MUL_MAT" && isKQuantType(type)))
       return false;

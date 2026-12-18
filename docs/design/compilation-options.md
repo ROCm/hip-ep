@@ -19,7 +19,7 @@ Compilation options are defined as a [FlatBuffers](https://flatbuffers.dev/) sch
 `schemas/compilation_options.fbs` and generated into `compilation_options_generated.h`
 as the `CompilationOptionsT` native struct. They are passed directly to the compiler
 via `CompilerDriver::compile()` and through the C API via `hip_compile_with_fs()`
-(see `lib/CInterface/CompilerAPI.cpp`).
+(see `lib/CAPI/CompilerAPI.cpp`).
 
 Callers may pass `NULL` for `options_json` to accept all defaults when using the C API.
 
@@ -32,7 +32,24 @@ Callers may pass `NULL` for `options_json` to accept all defaults when using the
 | `opt_level` | `int` | `2` | LLVM optimization level (0–3) |
 | `verbose` | `bool` | `false` | Enable verbose diagnostic output |
 | `constants_file` | `string` | `"constants.bin"` | Filename (relative to the `FileSystem` root) where constant weight data is written during compilation and read back at `inference_init` time. See [constant-handling-design.md](constant-handling-design.md). |
+| `rocmlir` | `RocMlirSelection` table | absent | The session's resolved rocMLIR selection (`enabled`, `autotune`, `autotune_from_option`). Absent: resolved from `HIPDNN_EP_ROCMLIR` / `HIPDNN_EP_ROCMLIR_AUTOTUNE`. See [rocMLIR selection](#rocmlir-selection). |
+| `qmoe_expert_offload` | `bool` | `true` | With `skip_constant_data`, the fc1 / fc2 expert tables of every eligible QMoE stay on disk and the runtime serves them through the expert cache: all resident on the GPU when they fit in free memory, otherwise from a GPU slot cache. The EP sets it from the provider option `qmoe_expert_offload` (default on; `0`, `false`, `off`, `no` turn it off, which keeps the expert tables in the GPU constants like any other weight). At run time the provider option `qmoe_expert_gpu_budget_mb` replaces the free device memory budget, and `qmoe_expert_host_budget_mb` replaces the physical memory size and caps the budget at it minus 1 GB; together they simulate a smaller GPU and host on a larger machine. The host budget does not limit the OS file cache. |
 | `output_mode` | `OutputMode` enum | `LLVM_IR` | Per-model artifact format. `LLVM_IR` (default) emits OS-portable LLVM IR (serialized as `.bc`), JIT-loaded in-process by `LlvmIrJit`. `NATIVE` emits a per-OS native `.dll`/`.so` (runtime merged at producer time, linked via `DLLLinker`) loaded via `morphizen::Plugin` (`LoadLibrary`/`dlopen`). `NATIVE` requires the CMake option `HIPDNN_EP_ENABLE_NATIVE_ARTIFACTS` (default `OFF`). See [native-vs-ir-comparison.md](../native-vs-ir-comparison.md). |
+
+The QMoE slot cache uses prefill-aware Layer-Cycle Next-Use (LCNU-p). It
+estimates an expert's next use from the cyclic MoE layer order and recent and
+cumulative routing frequency. On a miss, it fills any vacant slots first and
+then evicts the experts estimated to be needed farthest in the future. Every
+expert requested by the current callback is protected before eviction. The
+predictor lives in host memory and does not change slot capacity.
+
+The slot hook uses single-row callbacks as decode evidence. Multi-row
+callbacks advance the visit counters and contribute zero positive routing
+evidence. This estimates phases from shape, so single-token prefills and
+multi-token decode calls, including speculative or batched decode, can
+contribute different evidence than their application phases imply. History is
+local to the runtime session. See the [MoE-Infinity LCNU-p
+study](https://github.com/EfficientMoE/MoE-Infinity/blob/a306c25df26f0669d3d3636cf1e417e48bf057c1/benchmarks/cache_simulator/research/default_policy_study.md#2-eviction-prefill-aware-lcnu).
 
 The default `LLVM_IR` format produces a single OS-portable `.bc` consumed by
 `LlvmIrJit`. The opt-in `NATIVE` format is per-OS and is intended for
@@ -47,6 +64,45 @@ session creation.
 
 The EP provider option `artifact_format` (`"LLVM_IR"` | `"NATIVE"`) maps to
 this field; the `hip-compiler` CLI exposes it as `--mode {LLVM_IR,NATIVE}`.
+
+### rocMLIR selection
+
+Two EP provider options pick the rocMLIR path and its tuning mode per session.
+Each overrides an env var, which keeps working for runs without the option.
+
+| Provider option | Env var | Values | Default |
+|-----------------|---------|--------|---------|
+| `rocmlir` | `HIPDNN_EP_ROCMLIR` | `""`, `0`, `false`, `off`, `no` (any case) are off; any other value is on | off (hipBLASLt/hipDNN/HIP library path) |
+| `rocmlir_autotune` | `HIPDNN_EP_ROCMLIR_AUTOTUNE` | `""`: consult the shipped problem-cache LUT, tune the quick space on a miss. `quick`, `full`, `exhaustive`: skip the LUT and tune that space. Anything else warns and tunes quick (still skipping the LUT). | `""` |
+
+Precedence, the same for both keys: **provider option > env var > built-in
+default**. An option that is present wins even when its value is empty, so
+`rocmlir_autotune` set to `""` selects LUT + quick whatever
+`HIPDNN_EP_ROCMLIR_AUTOTUNE` says. `HIP_ROCMLIR_SKIP_BENCHMARKING` still turns
+tuning off under either spelling. `rocmlir_autotune` has no effect unless
+rocMLIR is on.
+
+The level-1 pass resolves both once per session
+(`hip::compiler::resolveRocMlirSettings`) and sends the result to the compiler
+as the `rocmlir` table of `CompilationOptions` (`enabled`, `autotune`,
+`autotune_from_option`). The same resolved values choose the rocMLIR pipeline,
+the autotune space and the LUT decision, and key the artifact through
+`Metadata.rocmlir_arch` (for example `gfx1151+autotune=quick`; see
+[compiler-runtime-contract.md](compiler-runtime-contract.md)). The custom op
+resolves the target again from its own session's options and refuses a cached
+model or EPContext built with other settings. Nothing is process-global, so
+concurrent sessions in one process can use different settings. When
+`CompilationOptions.rocmlir` is absent (the `hip-compiler` CLI, the C API
+without it), the compiler resolves the env vars itself.
+
+Example with `onnxruntime_perf_test`:
+
+```sh
+onnxruntime_perf_test --plugin_ep_libs "hipgpu|<install>/lib/libhipgpu.so" \
+  --plugin_eps hipgpu \
+  --plugin_ep_options "config_file|<install>/bin/morphizen_config.json rocmlir|1 rocmlir_autotune|quick" \
+  -I -m times -r 100 model.onnx
+```
 
 ---
 
@@ -77,7 +133,7 @@ hip-mlir-opt --onnx-to-hip-pipeline --hip-to-llvm-pipeline='constants-file=weigh
 ### From C API
 
 ```c
-// include/hip/compiler_api.h
+// include/hip-c/compiler_api.h
 CompilerErrorCode hip_compile_with_fs(
     const void*    input_mlir,
     size_t         input_size,
@@ -93,7 +149,8 @@ CompilerErrorCode hip_compile_with_fs(
 {
   "opt_level": 0,
   "verbose": true,
-  "constants_file": "my_model/weights.bin"
+  "constants_file": "my_model/weights.bin",
+  "rocmlir": {"enabled": true, "autotune": "full", "autotune_from_option": true}
 }
 ```
 

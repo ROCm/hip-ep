@@ -196,11 +196,13 @@ build) is listed in `extended_configs` with that entry's `variant`; it matches
 only extended entries, and an unlisted config only the original ones. A table
 that lists none also keeps the extended entries out of the runtime sweep, so a
 device without measurements searches exactly the original table. The
-extended entries run only on gfx1151, where they were measured: on any other
-device the kernel library refuses them whatever the table says. To measure
-them, run the sweep driver with `--extended` (`update_lut.py all
---sweep-args --extended`) on gfx1151; its winners then carry the entry and
-variant, and `build` lists them in `extended_configs`.
+extended entries run only on gfx1151 and gfx1201, where they were measured: on
+any other device the kernel library refuses them whatever the table says. To
+measure them, run the sweep driver with `--extended` (`update_lut.py all
+--sweep-args --extended`) on gfx1151 or gfx1201; its winners then carry the
+entry and variant, and `build` lists them in `extended_configs`.
+`HIPDNN_MATMUL_SWEEP_EXTENDED=1` adds them to the runtime sweep (online mode or
+a LUT miss) as well, for measuring a device in the product binary.
 
 `kernel_abi` (`"matmul_nbits-v1"`) is the coarser guard: bump it when a config's *meaning*
 changes rather than its existence, and the whole table is rejected.
@@ -397,3 +399,42 @@ supported. M-blocked GEMV and naive singleton routes are reported as skipped
 because their final geometry cannot be represented by this schema. W4 extended
 config entries reuse the existing writer/checker. Arrival row stride and native
 zero-point semantics are retained; these leaves do not qualify DP4A/padrow routes.
+
+## Version 6 storage
+
+The writer shares a numeric `shape_pool` across full categorical `point_groups`.
+Each group has its own ordered `(shape, config)` choices. Config pool indices,
+extended metadata, metric weights, fallbacks and intervals are unchanged.
+Shapes store `m:uint16`, `k:uint16`, `n:uint32`; shape IDs address at most
+65,536 entries and config IDs address at most 256 entries. Missing group sizes
+remain missing. Choice order preserves nearest-distance ties.
+
+The reader supports legacy versions 4/5 with `points`, and version 6 with
+exclusive `shape_pool`/`point_groups`. The root version default stays 4. New
+writers explicitly emit 6; old readers reject 6, so updated tables and readers
+must ship together. Invalid/mixed storage is rejected, dangling choices and
+invalid categories/dimensions are counted as rejected logical points. Runtime
+stats count logical points, not dictionary shapes. The reader constructs its
+existing runtime point cache once; queries retain their original algorithm.
+
+Migrate a qualified table losslessly with the existing pipeline:
+
+```powershell
+python scripts/update_lut.py compact --from-lut <old.json> --out <compact.json>
+python scripts/update_lut.py validate --from-lut <compact.json>
+python scripts/update_lut.py compile --out <compact.json> --flatc <flatc>
+```
+
+`compact` does not measure, prune, refit or renumber configs. All build/import
+writers emit the canonical compact layout. Native rank tools normalize input
+into logical flat requests and preserve per-category point order. Unknown
+metadata that cannot be represented by the schema is refused explicitly when
+writing. Canonical JSON compiles and decodes directly with `flatc`; decoding
+with `--defaults-json`, canonical packing and recompilation preserves bytes.
+
+Host query `--requests` accepts optional `--validator` probes (`all`, `none`,
+`original`, `fused`, `small-gemv`) for reader-equivalence checks. Actual runtime
+catalog validation remains the production caller's responsibility.
+
+[Storage design](../../../../../../docs/design/matmul-nbits-lut-storage.md)
+records the layout and preservation/verification rationale.

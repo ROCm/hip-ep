@@ -3,16 +3,19 @@
 """Host-only JSON/CSV/native-input/import/report contract checks."""
 import copy
 import csv
+import errno
 import json
 import os
 from pathlib import Path
 import subprocess
+import shutil
 import tempfile
 import time
 import unittest
 
 import ut_lut_from_table as table
 import ut_rank_tools as rank
+import matmul_nbits_lut_format as nbits_format
 
 HERE = Path(__file__).resolve().parent
 AUTOTUNE = HERE.parents[1] / 'hip/autotune'
@@ -42,7 +45,17 @@ class TableTests(unittest.TestCase):
         self.root = Path(self.temp.name)
 
     def tearDown(self):
-        self.temp.cleanup()
+        # NFS can briefly retain an exited test executable as a .nfs file.
+        # Retry only owned temporary cleanup; assertion failures still fail.
+        for attempt in range(10):
+            try:
+                self.temp.cleanup()
+                return
+            except OSError as error:
+                if error.errno not in (errno.ENOTEMPTY, errno.EBUSY) or attempt==9:
+                    raise
+                time.sleep(.1)
+
 
     def cli(self, op, *args, success=True):
         result = subprocess.run([os.environ.get('PYTHON', 'python3'), str(AUTOTUNE / op / 'scripts/update_lut.py'), *map(str, args)],
@@ -52,6 +65,228 @@ class TableTests(unittest.TestCase):
         else:
             self.assertNotEqual(result.returncode, 0)
         return result
+
+    def test_paged_mrope_leaf_and_roundtrip(self):
+        doc=table.read_table(AUTOTUNE/'paged_attention/lut/empty.json')
+        doc['gpu_arch']='gfx1151'
+        doc['configs_v2']=[dict(splits=16,bkv=0,hb=0,qw=0,mt=0,nd=0),
+                           dict(splits=0,bkv=32,hb=1,qw=2,mt=1,nd=0)]
+        doc['points']=[]
+        shapes=[]
+        for phase,q,config in [('decode','1+0+1',0),('prefill','3+0+17',1)]:
+            for layout in [0,1]:
+                shape=(f'{phase}_B3_H6_G1_D128_P64_S17_M8_q{q}_past16+17+18'
+                       f'_rope0_rD64_inter0_pos4096_scale0_win37_cap0_mappermuted_shared0_seed1119_errnone'
+                       f'_mr{layout}_sec11+11+10_rs0.5_idsout-of-cache')
+                shapes.append(shape)
+                doc['points'].append(dict(phase=phase,shape=shape,config=config))
+        points,skipped=table.inventory('paged_attention',doc)
+        self.assertFalse(skipped)
+        self.assertEqual(len(points),4)
+        for point in points:
+            parsed=table.paged_shape(point['shape'])
+            self.assertTrue(parsed['mrope'])
+            self.assertEqual(parsed['mrope_sections'],[11,11,10])
+            self.assertEqual(parsed['mrope_scale'],0.5)
+            self.assertEqual(parsed['position_mode'],'out-of-cache')
+            self.assertEqual(point['leaf'],f"paged_attention/{parsed['phase']}/Xfp32_Wfp16_Yfp16_mrope")
+        source=self.root/'mrope.json';source.write_text(json.dumps(doc))
+        seed=self.root/'mrope.csv'
+        self.cli('paged_attention','rank-seed','--from-lut',source,'--out',seed)
+        with seed.open(newline='')as stream:
+            self.assertEqual({r['leaf']for r in csv.DictReader(stream)},
+                             {p['leaf']for p in points})
+        records=[synthetic(p,singleton=True)for p in points]
+        log=self.root/'mrope.log';log.write_text(''.join('UT_RANK '+json.dumps(r)+'\n'for r in records))
+        output=self.root/'mrope-rebuilt.json'
+        self.cli('paged_attention','rank-build','--base',source,'--rank-log',log,'--out',output)
+        self.assertEqual(json.loads(output.read_text()),doc)
+        self.cli('paged_attention','rank-report','--from-lut',output,'--rank-log',log,'--out',self.root/'mrope-report.csv')
+        for old,new in [('_sec11+11+10','_sec11+11+11'),('_mr0_','_mr2_'),
+                        ('_rs0.5_','_rsnan_'),('_rD64_','_rD256_'),
+                        ('_rope0_','_rope1_'),('_idsout-of-cache','_idsunknown')]:
+            with self.assertRaises(ValueError):table.paged_shape(shapes[0].replace(old,new))
+
+    def test_paged_grouped_decode_import_and_runtime_aliases(self):
+        shape=('decode_B1_H24_G4_D256_P515_S16_M512_q1_past8191'
+               '_rope0_rD0_inter0_pos4096_scale0_win-1_cap0_mappermuted_shared0_seed1119_errnone')
+        old='splits=16;bkv=0;hb=0;qw=0;mt=0;nd=0'
+        for hb in (1,2,3):
+            for splits in (0,1,16,64):
+                text=f'splits={splits};bkv=0;hb={hb};qw=0;mt=0;nd=0'
+                self.assertEqual(table.paged_config(shape,text)['hb'],hb)
+        for invalid_shape,text in [
+            (shape.replace('_D256_','_D128_'),'splits=4;bkv=0;hb=1;qw=0;mt=0;nd=0'),
+            (shape.replace('_H24_','_H20_'),'splits=4;bkv=0;hb=2;qw=0;mt=0;nd=0'),
+            (shape,'splits=4;bkv=0;hb=4;qw=0;mt=0;nd=0'),
+            (shape,'splits=4;bkv=32;hb=2;qw=0;mt=0;nd=0'),
+            (shape,'splits=4;bkv=0;hb=2;qw=1;mt=0;nd=0'),
+            (shape,'splits=4;bkv=0;hb=2;qw=0;mt=1;nd=0'),
+            (shape,'splits=4;bkv=0;hb=2;qw=0;mt=0;nd=2'),
+        ]:
+            with self.assertRaises(ValueError):table.paged_config(invalid_shape,text)
+        self.assertEqual(table.paged_config(shape,'splits=16;bkv=0'),dict(splits=16,bkv=0))
+
+        doc=table.read_table(AUTOTUNE/'paged_attention/lut/empty.json')
+        doc['gpu_arch']='gfx1151'
+        doc['configs_v2']=[table.config_values(old)]
+        doc['fallbacks_v2']=[table.config_values(old)]
+        mrope=shape.replace('_rD0_','_rD256_')+'_mr1_sec43+43+42_rs1_idsdistinct'
+        doc['points']=[dict(phase='decode',shape=s,config=0) for s in (shape,mrope)]
+        points,skipped=table.inventory('paged_attention',doc)
+        self.assertFalse(skipped)
+        records=[]
+        for point,hb in zip(points,(2,3)):
+            winner=dict(point,old_config=f'splits=4;bkv=0;hb={hb};qw=0;mt=0;nd=0')
+            record=synthetic(winner)
+            record['candidates'][0]['config']=old
+            records.append(record)
+        source=self.root/'grouped-base.json';source.write_text(json.dumps(doc))
+        log=self.root/'grouped.log';log.write_text(''.join('UT_RANK '+json.dumps(r)+'\n'for r in records))
+        output=self.root/'grouped.json'
+        self.cli('paged_attention','rank-build','--base',source,'--rank-log',log,
+                 '--runtime-aliases','--out',output)
+        deployed=json.loads(output.read_text())
+        self.assertEqual(deployed['configs_v2'][0],doc['configs_v2'][0])
+        self.assertEqual(deployed['fallbacks_v2'],doc['fallbacks_v2'])
+        self.assertEqual(deployed['configs'],doc['configs'])
+        self.assertEqual(deployed['fallbacks'],doc['fallbacks'])
+        self.assertEqual([deployed['configs_v2'][p['config']]['hb']for p in deployed['points']],[2,3])
+        self.assertEqual(len(table.validate_paged_runtime_aliases(deployed)),2)
+        seed=self.root/'grouped.csv'
+        self.cli('paged_attention','rank-seed','--from-lut',output,'--out',seed)
+        self.cli('paged_attention','rank-report','--from-lut',output,'--rank-log',log,
+                 '--out',self.root/'grouped-report.csv')
+        points,skipped=table.inventory('paged_attention',deployed)
+        self.assertFalse(skipped)
+        log.write_text(''.join('UT_RANK '+json.dumps(synthetic(p,singleton=True))+'\n'for p in points))
+        again=self.root/'grouped-again.json'
+        self.cli('paged_attention','rank-build','--base',output,'--rank-log',log,'--out',again)
+        self.assertEqual(json.loads(again.read_text()),deployed)
+
+    def test_paged_deployable_runtime_aliases(self):
+        doc=table.read_table(AUTOTUNE/'paged_attention/lut/empty.json')
+        doc['gpu_arch']='gfx1151'
+        doc['configs_v2']=[dict(splits=0,bkv=32,hb=1,qw=2,mt=1,nd=0),
+                           dict(splits=0,bkv=32,hb=2,qw=2,mt=1,nd=0)]
+        base=('prefill_B3_H6_G1_D128_P64_S17_M8_q3+0+17_past16+17+18'
+              '_rope0_rD0_inter0_pos4096_scale0_win-1_cap0_mappermuted_shared0_seed1119_errnone')
+        mrope=base.replace('_rD0_','_rD64_')+'_mr1_sec11+11+10_rs0.5_idsout-of-cache'
+        doc['points']=[dict(phase='prefill',shape=base,config=0),dict(phase='prefill',shape=mrope,config=0)]
+        points,skipped=table.inventory('paged_attention',doc);self.assertFalse(skipped)
+        records=[synthetic(p,singleton=True)for p in points]
+        source=self.root/'alias-base.json';source.write_text(json.dumps(doc))
+        log=self.root/'alias.log';log.write_text(''.join('UT_RANK '+json.dumps(r)+'\n'for r in records))
+        output=self.root/'aliases.json'
+        self.cli('paged_attention','rank-build','--base',source,'--rank-log',log,'--out',output,'--runtime-aliases')
+        deployed=json.loads(output.read_text())
+        expected=('prefill_model_b3_t20_h6_g1_d128_p64_s17_cols8_qbound0_kvbound0_lower0'
+                  '_maxq17_maxkv35_window-1_rotary0_scale0.0883883_maxpos0_modelookup')
+        self.assertEqual(deployed['points'][0]['runtime_shape'],expected)
+        self.assertEqual(deployed['points'][1]['runtime_shape'],expected+'_mrope_r64_t11_h11_w10_layout1_scale0.5_rows4096')
+        self.assertEqual([p['shape']for p in deployed['points']],[base,mrope])
+        self.assertEqual(table.validate_paged_runtime_aliases(deployed).__len__(),2)
+        again=self.root/'alias-preserved.json'
+        self.cli('paged_attention','rank-build','--base',output,'--rank-log',log,'--out',again)
+        self.assertEqual(json.loads(again.read_text()),deployed)
+        with self.assertRaises(ValueError):
+            table.record_point('paged_attention',dict(shape=mrope,leaf='paged_attention/prefill/Xfp16_Wfp16_Yfp16'))
+        collision=copy.deepcopy(deployed)
+        other=dict(collision['points'][0],shape=base.replace('_seed1119_','_seed1120_'),config=1)
+        collision['points'].append(other)
+        with self.assertRaises(ValueError):table.inventory('paged_attention',collision)
+        collision['points'][-1]['config']=0
+        self.assertEqual(len(table.inventory('paged_attention',collision)[0]),3)
+        bad=copy.deepcopy(deployed);bad['points'][0]['runtime_shape']='prefill_model_stale'
+        with self.assertRaises(ValueError):table.inventory('paged_attention',bad)
+        capacity=copy.deepcopy(deployed)
+        bound=expected.replace('_maxq17_maxkv35','_qupper20_kvlimit136')
+        capacity['points'][0]['runtime_shape']=bound
+        capacity['points'][1]['runtime_shape']=bound+'_mrope_r64_t11_h11_w10_layout1_scale0.5_rows4096'
+        self.assertEqual(len(table.validate_paged_runtime_aliases(capacity)),2)
+        bad=copy.deepcopy(capacity);bad['points'][0]['runtime_shape']=bound.replace('_kvlimit136','_kvlimit135')
+        with self.assertRaises(ValueError):table.inventory('paged_attention',bad)
+        collision=copy.deepcopy(capacity)
+        collision['points'].append(dict(collision['points'][0],shape=base.replace('_seed1119_','_seed1120_'),config=1))
+        with self.assertRaises(ValueError):table.inventory('paged_attention',collision)
+        phase=copy.deepcopy(doc)
+        phase['points'][0]['shape']=base.replace('_q3+0+17_','_q1+0+0_')
+        recipe=table.point_input('paged_attention',phase,phase['points'][0])
+        receipt=table.add_paged_runtime_aliases(phase,[dict(shape=recipe['shape'],leaf=recipe['leaf'])])
+        self.assertEqual(len(receipt['skipped']),1)
+
+    def test_paged_exact_ragged_roundtrip(self):
+        doc=table.read_table(AUTOTUNE/'paged_attention/lut/empty.json')
+        doc.update(schema_version=1,kernel_abi='paged_fp16_pshd_v1');doc.pop('configs_v2',None);doc.pop('fallbacks_v2',None)
+        shapes=[
+          'decode_B3_H8_G2_D128_P64_S17_M8_q1+0+1_past16+17+18_rope0_rD0_inter0_pos4096_scale0_win-1_cap0_mappermuted_shared0_seed1119_errnone',
+          'prefill_B3_H8_G2_D128_P64_S17_M8_q3+0+17_past16+17+18_rope0_rD0_inter0_pos4096_scale0_win-1_cap0_mappermuted_shared0_seed1119_errnone']
+        doc['gpu_arch']='gfx1150';doc['configs']=[dict(splits=16,bkv=0),dict(splits=0,bkv=32),dict(splits=16,bkv=0)]
+        doc['points']=[dict(phase='decode',shape=shapes[0],config=2),dict(phase='prefill',shape=shapes[1],config=1)]
+        doc['model_key']='preserve-existing-order-and-duplicate-index';doc['weight_m']=2.25
+        doc['fallbacks']=[dict(splits=16,bkv=0)]
+        source=self.root/'paged-base.json';source.write_text(json.dumps(doc))
+        seed=self.root/'paged.csv';self.cli('paged_attention','rank-seed','--from-lut',source,'--out',seed)
+        points,skipped=table.inventory('paged_attention',doc);self.assertFalse(skipped)
+        records=[synthetic(p,singleton=True) for p in points]
+        log=self.root/'paged.log';log.write_text(''.join('UT_RANK '+json.dumps(r)+'\n' for r in records))
+        output=self.root/'paged-rebuilt.json';self.cli('paged_attention','rank-build','--base',source,'--rank-log',log,'--out',output)
+        self.assertEqual(json.loads(output.read_text()),doc)
+        self.cli('paged_attention','rank-report','--from-lut',source,'--rank-log',log,'--out',self.root/'paged-report.csv')
+        self.assertEqual(table.paged_shape(shapes[0])['q'],[1,0,1])
+        self.assertEqual(table.paged_shape(shapes[1])['past'],[16,17,18])
+        for invalid in ['splits=65;bkv=0','splits=16;bkv=32','splits=1;bkv=0;extra=1']:
+            with self.assertRaises(ValueError):table.paged_config(shapes[0],invalid)
+        for key,value in [('op','gqa'),('layout','BNSD'),('kernel_abi','stale'),('schema_version',99)]:
+            bad=copy.deepcopy(doc);bad[key]=value
+            with self.assertRaises(ValueError):table.inventory('paged_attention',bad)
+        bad=copy.deepcopy(doc);bad['points'].append(dict(bad['points'][0]))
+        with self.assertRaises(ValueError):table.inventory('paged_attention',bad)
+        bad=copy.deepcopy(doc);bad['points'][0]['shape']=shapes[0].replace('_q1+0+1','_q2+0+1')
+        points,skipped=table.inventory('paged_attention',bad);self.assertEqual(len(skipped),1)
+
+        migrated,receipt=table.migrate_paged_v1(doc)
+        self.assertEqual(migrated['configs'],doc['configs'])
+        self.assertEqual(migrated['points'],doc['points'])
+        self.assertFalse(receipt['remapped'])
+        self.assertEqual(migrated['configs_v2'][0],dict(splits=16,bkv=0,hb=0,qw=0,mt=0,nd=0))
+        points,skipped=table.inventory('paged_attention',migrated);self.assertFalse(skipped)
+        source2=self.root/'paged-v2.json';source2.write_text(json.dumps(migrated))
+        records=[synthetic(p,singleton=True) for p in points]
+        log2=self.root/'paged-v2.log';log2.write_text(''.join('UT_RANK '+json.dumps(r)+'\n' for r in records))
+        output2=self.root/'paged-v2-rebuilt.json';self.cli('paged_attention','rank-build','--base',source2,'--rank-log',log2,'--out',output2)
+        self.assertEqual(json.loads(output2.read_text()),migrated)
+        for text in ['splits=0;bkv=64;hb=4;qw=1;mt=2;nd=0','splits=0;bkv=32;hb=3;qw=1;mt=1;nd=0']:
+            with self.assertRaises(ValueError):table.paged_config(shapes[1],text)
+        self.assertEqual(table.paged_config(shapes[1],'splits=0;bkv=64;hb=4;qw=2;mt=1;nd=0')['qw'],2)
+        # A previously absent v2 winner must enter the versioned pool once,
+        # for both an existing point and a new exact key. Legacy fields survive.
+        inserted=copy.deepcopy(migrated)
+        new_point=copy.deepcopy(points[0])
+        new_point['old_config']='splits=1;bkv=0;hb=0;qw=0;mt=0;nd=0'
+        extra_point=copy.deepcopy(new_point)
+        extra_point['shape']=extra_point['shape'].replace('_seed1119_', '_seed1120_')
+        new_log=self.root/'paged-v2-new-winner.log'
+        new_log.write_text(''.join('UT_RANK '+json.dumps(synthetic(p,singleton=True))+'\n'
+                                   for p in [new_point,extra_point]))
+        new_output=self.root/'paged-v2-new-winner.json'
+        self.cli('paged_attention','rank-build','--base',source2,'--rank-log',new_log,'--out',new_output)
+        inserted=json.loads(new_output.read_text())
+        self.assertEqual(inserted['configs'],migrated['configs'])
+        self.assertEqual(inserted['fallbacks'],migrated['fallbacks'])
+        self.assertEqual(inserted['configs_v2'][:-1],migrated['configs_v2'])
+        self.assertEqual(inserted['configs_v2'][-1],dict(splits=1,bkv=0,hb=0,qw=0,mt=0,nd=0))
+        self.assertEqual(inserted['points'][1],migrated['points'][1])
+        index=len(migrated['configs_v2'])
+        self.assertEqual(inserted['points'][0]['config'],index)
+        self.assertEqual(inserted['points'][-1]['config'],index)
+        self.assertEqual(inserted['model_key'],migrated['model_key'])
+        self.assertEqual(inserted['weight_m'],migrated['weight_m'])
+        self.assertFalse(table.inventory('paged_attention',inserted)[1])
+        again=self.root/'paged-v2-repeat-winner.json'
+        self.cli('paged_attention','rank-build','--base',new_output,'--rank-log',new_log,'--out',again)
+        self.assertEqual(json.loads(again.read_text()),inserted)
+        print('ROUNDTRIP paged_attention: exact ragged keys, duplicate indices, fields/order preserved PASS')
 
     def test_full_existing_tables_roundtrip(self):
         for op in ('matmul_nbits', 'gqa', 'gemm'):
@@ -77,8 +312,102 @@ class TableTests(unittest.TestCase):
             self.assertEqual(len(rank.evidence([log])), len(points))
             output = self.root / (op + '-rebuilt.json')
             self.cli(op, 'rank-build', '--base', source, '--rank-log', log, '--out', output)
-            self.assertEqual(json.loads(output.read_text()), doc)
+            self.assertEqual(json.loads(output.read_text()), nbits_format.pack(doc) if op == 'matmul_nbits' else doc)
             print(f'ROUNDTRIP {op}: {len(points)} representable, {len(seed["skipped"])} skipped, full JSON equality PASS')
+
+    def test_compact_real_tables_and_flatc_roundtrip(self):
+        flatc = os.environ.get('FLATC') or shutil.which('flatc')
+        for source in sorted((AUTOTUNE / 'matmul_nbits/lut').glob('*.json')):
+            logical = table.read_table(source)
+            packed = nbits_format.pack(logical)
+            restored = nbits_format.normalize(packed)
+            def sequences(doc):
+                groups = {}
+                for p in doc['points']:
+                    groups.setdefault(tuple(p[k] for k in nbits_format.CATEGORY), []).append(p)
+                return groups
+            self.assertEqual(sequences(restored), sequences(logical))
+            for key in ('configs', 'fallbacks', 'extended_configs', 'm_intervals',
+                        'kernel_abi', 'model_key', 'gpu_arch', 'rocm_version',
+                        'weight_m', 'weight_n', 'weight_k'):
+                self.assertEqual(restored.get(key), logical.get(key))
+            self.assertEqual(nbits_format.pack(restored), packed)
+            output = self.root / source.name
+            nbits_format.write(output, logical)
+            self.assertEqual(json.loads(output.read_text()), packed)
+            self.cli('matmul_nbits', 'validate', '--from-lut', output)
+            if not flatc:
+                continue
+            binary = output.with_suffix('.fb')
+            self.cli('matmul_nbits', 'compile', '--out', output, '--flatc', flatc)
+            if json.loads(source.read_text()).get('schema_version', 4) == 6:
+                self.assertEqual(binary.read_bytes(), source.with_suffix('.fb').read_bytes())
+            decoded = self.root / (source.stem + '-decoded')
+            decoded.mkdir()
+            schema = AUTOTUNE / 'matmul_nbits/matmul_nbits_autotune.fbs'
+            result = subprocess.run([flatc, '--json', '--strict-json', '--defaults-json',
+                                     '-o', str(decoded), str(schema), '--', str(binary)],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            decoded_json = decoded / source.name
+            self.assertEqual(nbits_format.pack(json.loads(decoded_json.read_text())), packed)
+            self.cli('matmul_nbits', 'compact', '--from-lut', decoded_json, '--out', decoded_json)
+            self.cli('matmul_nbits', 'compile', '--out', decoded_json, '--flatc', flatc)
+            self.assertEqual(binary.read_bytes(), decoded_json.with_suffix('.fb').read_bytes())
+        if not flatc:
+            print('flatc wire roundtrip not run: set FLATC to the maintained compiler')
+
+    def test_compact_rejects_malformed_and_unrepresentable(self):
+        doc = table.read_table(AUTOTUNE / 'matmul_nbits/lut/gfx1151.json')
+        doc['points'] = doc['points'][:2]
+        packed = nbits_format.pack(doc)
+        for mutate in (
+            lambda d: d.update(points=[]),
+            lambda d: d.update(schema_version=5),
+            lambda d: d.update(shape_pool=None),
+            lambda d: d.update(point_groups=None),
+            lambda d: d['point_groups'][0].update(choices=None),
+            lambda d: d['point_groups'][0].update(bits='Unknown'),
+            lambda d: d['point_groups'][0]['choices'][0].update(shape=65536),
+            lambda d: d['point_groups'][0]['choices'][0].update(config=256),
+            lambda d: d['shape_pool'][0].update(m=0),
+            lambda d: d['shape_pool'][0].update(k=65536),
+            lambda d: d['shape_pool'][0].update(n=2**32),
+            lambda d: d['point_groups'].append(copy.deepcopy(d['point_groups'][0])),
+            lambda d: d.update(unknown_metadata='must not disappear'),
+            lambda d: d.update(weight_m=0),
+            lambda d: d.update(weight_n=float('nan')),
+            lambda d: d.update(rocm_version=2**31),
+            lambda d: d['fallbacks'][0].update(config=256),
+            lambda d: d['fallbacks'][0].update(bits='Any'),
+            lambda d: d['extended_configs'][0].update(variant=256),
+            lambda d: d['m_intervals'][0].update(m_hi=65536),
+        ):
+            bad = copy.deepcopy(packed)
+            mutate(bad)
+            with self.assertRaises(ValueError):
+                nbits_format.pack(bad)
+        annotated = copy.deepcopy(doc)
+        annotated['points'][0]['extra_annotation'] = 'retain in logical tooling'
+        self.assertEqual(nbits_format.normalize(annotated), annotated)
+        with self.assertRaisesRegex(ValueError, 'extra_annotation'):
+            nbits_format.pack(annotated)
+        empty = copy.deepcopy(packed)
+        empty.update(shape_pool=[], point_groups=[])
+        self.assertEqual(nbits_format.normalize(empty)['points'], [])
+        doc['configs'] = [copy.deepcopy(doc['configs'][0]) for _ in range(256)]
+        doc['points'][0]['config'] = 255
+        self.assertEqual(nbits_format.normalize(nbits_format.pack(doc))['points'][0]['config'], 255)
+        doc['points'][0]['config'] = 0
+        self.assertEqual(nbits_format.normalize(nbits_format.pack(doc))['points'][0]['config'], 0)
+        point = dict(doc['points'][0], m=1, k=1)
+        doc['points'] = [dict(point, n=i + 1) for i in range(65536)]
+        full = nbits_format.pack(doc)
+        self.assertEqual(full['point_groups'][0]['choices'][-1]['shape'], 65535)
+        self.assertEqual(len(nbits_format.normalize(full)['points']), 65536)
+        doc['points'].append(dict(point, n=65537))
+        with self.assertRaisesRegex(ValueError, '65536'):
+            nbits_format.pack(doc)
 
     def test_sampling_filters_and_keys(self):
         for op in ('matmul_nbits', 'gqa', 'gemm'):
@@ -137,9 +466,8 @@ class TableTests(unittest.TestCase):
         self.cli('matmul_nbits', 'rank-seed', '--from-lut', source, '--sample', 99999, '--out', self.root / 'bad.csv', success=False)
         doc = table.read_table(source)
         points, skipped = table.inventory('matmul_nbits', doc)
-        self.assertEqual(len(skipped), 924)
-        self.assertEqual({s['reason'] for s in skipped}, {'padded row stride is not expressible by the leaf',
-                                                         'DecodeDp4a activation/entry is not covered by these leaves'})
+        self.assertEqual(len(skipped), 157)
+        self.assertEqual({s['reason'] for s in skipped}, {'DecodeDp4a activation/entry is not covered by these leaves'})
         bad = copy.deepcopy(doc)
         bad['points'].append(copy.deepcopy(bad['points'][0]))
         with self.assertRaisesRegex(ValueError, 'duplicate'):
@@ -150,6 +478,19 @@ class TableTests(unittest.TestCase):
         log.write_text('UT_RANK ' + json.dumps(record) + '\n')
         with self.assertRaisesRegex(ValueError, 'paired ratios'):
             rank.evidence([log])
+
+    def test_padded_entry_keeps_its_key(self):
+        doc = table.read_table(AUTOTUNE / 'matmul_nbits/lut/gfx1151.json')
+        point = next(p for p in doc['points'] if p['row_stride'] == 'Padded')
+        native = table.point_input('matmul_nbits', doc, point)
+        self.assertTrue(native['shape'].endswith(f"_padrow_p{point['k'] // 2 + 128}"))
+        imported = table.record_point('matmul_nbits', synthetic(native))
+        self.assertEqual(table.table_key('matmul_nbits', imported), table.table_key('matmul_nbits', point))
+        with self.assertRaisesRegex(ValueError, 'FP16/W4'):
+            table.point_input('matmul_nbits', doc, point, activation='fp32')
+        partial = dict(point, k=point['k'] + 1)
+        with self.assertRaisesRegex(ValueError, 'complete quantization groups'):
+            table.point_input('matmul_nbits', doc, partial)
 
     def test_preserves_duplicate_config_index_and_fields(self):
         for op in ('matmul_nbits', 'gqa', 'gemm'):
@@ -428,6 +769,75 @@ int main() {
             if worker.poll() is None:
                 worker.terminate()
                 worker.wait()
+
+    def test_b2_append_preserves_b4(self):
+        doc = table.read_table(AUTOTUNE / 'matmul_nbits/lut/gfx1151.json')
+        before = copy.deepcopy(doc)
+        config = next(i for i, c in enumerate(doc['configs']) if c['kind'] == 'Gemv')
+        for m in (1, 8):
+            p = dict(phase='Decode', bits='B2', group_size='G32', zero_point='Asymmetric',
+                     row_stride='Any', m=m, n=9872, k=43008, config=config)
+            source = dict(doc, points=[p])
+            point = table.inventory('matmul_nbits', source)[0][0]
+            result = table.update_points('matmul_nbits', doc, [synthetic(point, singleton=True)])
+            self.assertEqual(result['skipped'], [])
+        for key, value in before.items():
+            self.assertEqual(doc[key][:len(value)] if key in ('points', 'configs') else doc[key], value)
+        self.assertEqual(len(doc['points']), len(before['points']) + 2)
+        self.assertEqual([p['bits'] for p in doc['points'][-2:]], ['B2', 'B2'])
+
+    def test_actual_u2_lut_catalog_validation(self):
+        # Compile the production catalog/bridge itself with the resolver seam
+        # stubbed; no HIP kernel or GPU is needed to check geometry legality.
+        kernel = (HERE.parents[1] / 'hip/matmul_nbits_kernel.hip').read_text()
+        catalog = kernel[kernel.index('struct WmmaConfigU2 {'):kernel.index('template <typename ZPT = unsigned char>\nstatic void launchWmmaConfigU2(')]
+        context = kernel[kernel.index('struct MatmulNbitsWmmaLutCtx {'):kernel.index('static int wmmaConfigFromGeometry(')]
+        source = self.root / 'u2_bridge.cpp'
+        source.write_text('''
+#include "matmul_nbits_autotune.h"
+#include <cassert>
+#include <initializer_list>
+namespace matmul_lut = hipdnn_ep::matmul_nbits_autotune;
+constexpr int kBlockDim = 16;
+static int dequantMaxGridY() { return 65536; }
+static bool enabled = true;
+static bool matmulNbitsLutLookupEnabled() { return enabled; }
+#define MATMUL_NBITS_AUTOTUNE_LOG(...) ((void)0)
+static matmul_lut::Request last;
+namespace hipdnn_ep { namespace matmul_nbits_autotune {
+Result resolve(const Request& req, WmmaValidator validate, GemvValidator, void* ctx) {
+  last = req;
+  Result r; r.wmma = {128,128,2,2,2,8,true,false,0};
+  if (validate(ctx, r.wmma)) r.source = Source::Exact;
+  return r;
+}
+}}
+''' + context + catalog + '''
+int main() {
+  for (int id=0; id<kNumWmmaU2Configs; ++id) {
+    const auto& c=kWmmaU2Configs[id];
+    matmul_lut::WmmaAnswer g{c.bm,c.bn,c.swizzle_n,c.wt_m,c.wt_n,c.wt_m==4?6:8,c.fused,false,0};
+    MatmulNbitsWmmaLutCtx ctx{128,5120,17920,32,0};
+    assert(wmmaU2ConfigFromGeometry(g,ctx)==id);
+    g.ext=true; assert(wmmaU2ConfigFromGeometry(g,ctx)<0); g.ext=false;
+    g.variant=1; assert(wmmaU2ConfigFromGeometry(g,ctx)<0); g.variant=0;
+    ++g.bk; assert(wmmaU2ConfigFromGeometry(g,ctx)<0); --g.bk;
+    ctx.b_row_bytes=128; assert(wmmaU2ConfigFromGeometry(g,ctx)<0); ctx.b_row_bytes=0;
+    ctx.n=128256; assert((wmmaU2ConfigFromGeometry(g,ctx)>=0)==c.fused);
+    for (int small_n : {1,16,31}) {
+      ctx.n=small_n; assert((wmmaU2ConfigFromGeometry(g,ctx)>=0)==(id==12));
+    }
+  }
+  assert(matmulNbitsLutWmmaConfigU2(128,5120,17920,32,true)==12);
+  assert(last.bits==2 && last.phase==matmul_lut::Phase::Prefill && last.b_row_bytes==0 && last.has_zp);
+  assert(matmulNbitsLutWmmaConfigU2(8,5120,17920,32,false)<0);
+  enabled=false; assert(matmulNbitsLutWmmaConfigU2(128,5120,17920,32,true)<0);
+}
+''')
+        binary = self.root / 'u2_bridge'
+        subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-Wall', '-Wextra', '-Werror',
+                        '-I', str(AUTOTUNE / 'matmul_nbits'), str(source), '-o', str(binary)], check=True)
+        subprocess.run([str(binary)], check=True)
 
 
 if __name__ == '__main__':

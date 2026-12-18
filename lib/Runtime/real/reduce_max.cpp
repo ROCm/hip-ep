@@ -36,6 +36,15 @@ static int reduce_max_hipdnn_to_hip_dtype(int64_t hipdnn_type) {
     return HIP_DTYPE_INT32;
   case HIPDNN_EP_DATATYPE_INT64:
     return HIP_DTYPE_INT64;
+  // The storage of quantized tensors: the comparison is in the storage type.
+  case HIPDNN_EP_DATATYPE_INT8:
+    return HIP_DTYPE_INT8;
+  case HIPDNN_EP_DATATYPE_UINT8:
+    return HIP_DTYPE_UINT8;
+  case HIPDNN_EP_DATATYPE_INT16:
+    return HIP_DTYPE_INT16;
+  case HIPDNN_EP_DATATYPE_UINT16:
+    return HIP_DTYPE_UINT16;
   default:
     return -1;
   }
@@ -61,7 +70,7 @@ int wrap_reduce_max(RuntimeState *state, void *data, void *axes, void *output,
   (void)keepdims;
 
   if (!state || !data || !output) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_reduce_max: null argument\n");
+    fprintf(stderr, "error: [REAL] wrap_reduce_max: null argument\n");
     return -1;
   }
 
@@ -71,7 +80,8 @@ int wrap_reduce_max(RuntimeState *state, void *data, void *axes, void *output,
     int64_t element_size_bytes = hipdnn_ep_datatype_size(data_type);
     if (element_size_bytes < 0) {
       fprintf(stderr,
-              "[REAL] wrap_reduce_max: unsupported data_type=%lld for noop\n",
+              "error: [REAL] wrap_reduce_max: unsupported data_type=%lld for "
+              "noop\n",
               (long long)data_type);
       return -1;
     }
@@ -84,7 +94,7 @@ int wrap_reduce_max(RuntimeState *state, void *data, void *axes, void *output,
                        static_cast<hipStream_t>(stream));
     if (err != hipSuccess) {
       fprintf(stderr,
-              "[REAL] wrap_reduce_max: noop hipMemcpyAsync failed: %s\n",
+              "error: [REAL] wrap_reduce_max: noop hipMemcpyAsync failed: %s\n",
               hipGetErrorString(err));
       return -1;
     }
@@ -94,8 +104,8 @@ int wrap_reduce_max(RuntimeState *state, void *data, void *axes, void *output,
   int hip_dtype = reduce_max_hipdnn_to_hip_dtype(data_type);
   if (hip_dtype < 0) {
     fprintf(stderr,
-            "[REAL] wrap_reduce_max: unsupported data_type=%s(%lld) "
-            "(supported: f32, f16, i32, i64)\n",
+            "error: [REAL] wrap_reduce_max: unsupported data_type=%s(%lld) "
+            "(supported: f32, f16, i8, ui8, i16, ui16, i32, i64)\n",
             hipdnn_ep_datatype_name(data_type), (long long)data_type);
     return -1;
   }

@@ -16,7 +16,7 @@ exercise the supported set only.
 
 import numpy as np
 import pytest
-from onnx import helper, numpy_helper
+from onnx import TensorProto, helper, numpy_helper
 
 from framework.comparator import compare_outputs
 from framework.onnx_utils import make_model_from_nodes, np_to_onnx_type
@@ -131,6 +131,62 @@ class TestReduceSum:
         # yields outputs around 16 with absolute fp16 ULP near 1e-2.
         compare_outputs(actual, expected, atol=2e-2, rtol=1e-2)
 
+    # f16/f32 ReduceSum shares the shape-dispatched kernels of ReduceMean; same
+    # per-kernel cases plus a length-2 axis over a wide inner dim.
+    @pytest.mark.parametrize("dtype", [np.float16, np.float32])
+    @pytest.mark.parametrize(
+        "shape,axes",
+        [
+            ([1, 64, 64, 64], [1]),
+            ([4, 64, 4, 32, 32], [2]),
+            ([2, 64, 2, 32, 32], [2]),
+            ([1, 2, 8, 64, 64], [1]),
+            ([2, 16, 5, 7], [1]),
+            ([1, 33, 1, 3], [1]),
+            ([1, 3, 256, 256], [2, 3]),
+            ([2, 100003], [1]),
+            ([5, 4099], [1]),
+            ([300, 17952], [1]),
+            ([1024, 4], [1]),
+            ([257, 33], [1]),
+            ([8, 16, 150, 12], [3]),
+        ],
+    )
+    def test_reduce_sum_kernel_paths(self, model_runner, dtype, shape, axes):
+        model = _make_reduce_sum_model(dtype, shape, axes, keepdims=1)
+        rng = np.random.default_rng(57)
+        x = rng.uniform(-2.0, 2.0, shape).astype(dtype)
+        reduce_len = int(np.prod([shape[a] for a in axes]))
+        if dtype == np.float16:
+            # The CPU fp16 sum over up to 1e5 elements is less accurate than
+            # the kernel's fp32 accumulation, so reference the fp32 sum.
+            out_shape = _reduced_shape(shape, axes, 1)
+            axes_init = numpy_helper.from_array(
+                np.array(axes, dtype=np.int64), name="axes"
+            )
+            nodes = [
+                helper.make_node("Cast", ["X"], ["Xf"], to=TensorProto.FLOAT),
+                helper.make_node("ReduceSum", ["Xf", "axes"], ["Yf"], keepdims=1),
+                helper.make_node("Cast", ["Yf"], ["Y"], to=TensorProto.FLOAT16),
+            ]
+            reference = make_model_from_nodes(
+                nodes,
+                [helper.make_tensor_value_info("X", TensorProto.FLOAT16, shape)],
+                [helper.make_tensor_value_info("Y", TensorProto.FLOAT16, out_shape)],
+                initializers=[axes_init],
+                opset=18,
+            )
+            actual, expected = model_runner.run_sample(
+                model, [x], reference_model=reference
+            )
+            compare_outputs(actual, expected, atol=2e-2, rtol=1e-2)
+        else:
+            actual, expected = model_runner.run_sample(model, [x])
+            # Summation order differs from the CPU, so the absolute error grows
+            # with the reduce length.
+            atol = 1e-4 * max(1.0, float(np.sqrt(reduce_len)))
+            compare_outputs(actual, expected, atol=atol, rtol=1e-4)
+
 
 # ---------------------------------------------------------------------------
 # ReduceMean -- first-class hip.reduce_mean op. The mean division happens
@@ -176,6 +232,47 @@ class TestReduceMean:
         x = rng.uniform(-2.0, 2.0, shape).astype(np.float16)
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=2e-2, rtol=1e-2)
+
+    # The runtime picks a different kernel per shape (strided columns, long
+    # rows split across blocks, short rows). One case per kernel, with aligned
+    # and unaligned extents, in both dtypes.
+    @pytest.mark.parametrize("dtype", [np.float16, np.float32])
+    @pytest.mark.parametrize(
+        "shape,axes",
+        [
+            # Strided, wide inner dim: 16-byte vector loads, reduce axis split
+            # across the block (channel-axis RMSNorm shape).
+            ([1, 64, 64, 64], [1]),
+            # Strided with a tiny reduce axis (shortcut-style mean over a
+            # grouped channel dim).
+            ([4, 64, 4, 32, 32], [2]),
+            ([2, 64, 2, 32, 32], [2]),
+            # Strided, inner dim not a multiple of any vector width.
+            ([2, 16, 5, 7], [1]),
+            ([1, 33, 1, 3], [1]),
+            # Contiguous, few long rows: reduce axis split across blocks.
+            ([1, 3, 256, 256], [2, 3]),
+            # Contiguous long rows whose length is not a vector multiple.
+            ([2, 100003], [1]),
+            ([5, 4099], [1]),
+            # Contiguous, many rows: one block per row.
+            ([300, 17952], [1]),
+            # Contiguous short rows: one thread per output.
+            ([1024, 4], [1]),
+            ([257, 33], [1]),
+        ],
+    )
+    def test_reduce_mean_kernel_paths(self, model_runner, dtype, shape, axes):
+        model = _make_reduce_model("ReduceMean", dtype, shape, axes, 1)
+        rng = np.random.default_rng(404)
+        # Offset so the means are near 1, not 0: a centered mean over a long row
+        # is ~1e-3 and a wrong divisor would pass the absolute tolerance.
+        x = (rng.uniform(-2.0, 2.0, shape) + 1.0).astype(dtype)
+        actual, expected = model_runner.run_sample(model, [x])
+        if dtype == np.float16:
+            compare_outputs(actual, expected, atol=2e-2, rtol=1e-2)
+        else:
+            compare_outputs(actual, expected, atol=1e-4, rtol=1e-4)
 
 
 # ---------------------------------------------------------------------------

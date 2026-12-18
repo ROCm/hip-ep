@@ -69,6 +69,12 @@ function(add_kernel_package_ut arch executable_name source_file)
     list(APPEND ut_includes ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/gemm)
   endif()
 
+  if(source_file MATCHES "^paged_attention/")
+    # Page host drivers use the production resolver and geometry helpers from
+    # custom_kernels_<arch>, including the registry embedded in that library.
+    list(APPEND ut_includes ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/paged_attention)
+  endif()
+
   if(source_file MATCHES "^qmoe/")
     list(APPEND ut_includes ${CMAKE_SOURCE_DIR}/lib/Runtime/real ${CMAKE_SOURCE_DIR}/include
       ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/matmul_nbits)
@@ -104,6 +110,7 @@ function(add_kernel_package_ut arch executable_name source_file)
         -o "${_qmoe_host_obj}" ${ut_options} ${_qmoe_include_flags}
       DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${source_file} ${_ut_common_headers}
         ${_qmoe_runtime_headers} ${CMAKE_SOURCE_DIR}/lib/Runtime/real/qmoe.cpp
+        ${CMAKE_SOURCE_DIR}/include/hip/qmoe_abi.h
       VERBATIM COMMAND_EXPAND_LISTS)
     target_sources(${target} PRIVATE "${_qmoe_host_obj}")
   else()
@@ -143,26 +150,43 @@ function(add_kernel_package_ut arch executable_name source_file)
 endfunction()
 
 foreach(_arch IN LISTS HIP_ARCHITECTURES)
+  add_kernel_package_ut(${_arch}
+    hipdnn-kernel-ut-paged-attention-decode-xfp16-wfp16-yfp16
+    paged_attention/decode/Xfp16_Wfp16_Yfp16/test_paged_attention.cpp)
+  add_kernel_package_ut(${_arch}
+    hipdnn-kernel-ut-paged-attention-decode-xfp32-wfp16-yfp16-mrope
+    paged_attention/decode/Xfp32_Wfp16_Yfp16_mrope/test_paged_attention.cpp)
+  add_kernel_package_ut(${_arch}
+    hipdnn-kernel-ut-paged-attention-prefill-xfp16-wfp16-yfp16
+    paged_attention/prefill/Xfp16_Wfp16_Yfp16/test_paged_attention.cpp)
+  add_kernel_package_ut(${_arch}
+    hipdnn-kernel-ut-paged-attention-prefill-xfp32-wfp16-yfp16-mrope
+    paged_attention/prefill/Xfp32_Wfp16_Yfp16_mrope/test_paged_attention.cpp)
   if(HIP_EP_RING_ENABLED AND (_arch STREQUAL "gfx1151" OR _arch STREQUAL "gfx11-generic"))
     add_kernel_package_ut(${_arch}
       hipdnn-kernel-ut-gqa-ring-xfp16-wfp16-yfp16
       gqa/ring/Xfp16_Wfp16_Yfp16/test_gqa_ring.cpp)
   endif()
-add_kernel_package_ut(${_arch}
-  hipdnn-kernel-ut-gemm-xfp16-wfp16-yfp16
-  gemm/Xfp16_Wfp16_Yfp16/test_gemm.cpp)
-add_kernel_package_ut(${_arch}
-  hipdnn-kernel-ut-gemm-xbf16-wbf16-ybf16
-  gemm/Xbf16_Wbf16_Ybf16/test_gemm.cpp)
-add_kernel_package_ut(${_arch}
-  hipdnn-kernel-ut-gemm-xfp16-wfp16-yfp32
-  gemm/Xfp16_Wfp16_Yfp32/test_gemm.cpp)
-add_kernel_package_ut(${_arch}
-  hipdnn-kernel-ut-gemm-xbf16-wbf16-yfp32
-  gemm/Xbf16_Wbf16_Yfp32/test_gemm.cpp)
-add_kernel_package_ut(${_arch}
-  hipdnn-kernel-ut-gemm-xfp32-wfp32-yfp32
-  gemm/Xfp32_Wfp32_Yfp32/test_gemm.cpp)
+  add_kernel_package_ut(${_arch}
+    hipdnn-kernel-ut-gemm-xfp16-wfp16-yfp16
+    gemm/Xfp16_Wfp16_Yfp16/test_gemm.cpp)
+  add_kernel_package_ut(${_arch}
+    hipdnn-kernel-ut-gemm-xbf16-wbf16-ybf16
+    gemm/Xbf16_Wbf16_Ybf16/test_gemm.cpp)
+  add_kernel_package_ut(${_arch}
+    hipdnn-kernel-ut-gemm-xfp16-wfp16-yfp32
+    gemm/Xfp16_Wfp16_Yfp32/test_gemm.cpp)
+  add_kernel_package_ut(${_arch}
+    hipdnn-kernel-ut-gemm-xbf16-wbf16-yfp32
+    gemm/Xbf16_Wbf16_Yfp32/test_gemm.cpp)
+  add_kernel_package_ut(${_arch}
+    hipdnn-kernel-ut-gemm-xfp32-wfp32-yfp32
+    gemm/Xfp32_Wfp32_Yfp32/test_gemm.cpp)
+  if(HIP_EP_KV_PARETO_ENABLED AND (_arch STREQUAL "gfx1151" OR _arch STREQUAL "gfx11-generic"))
+    add_kernel_package_ut(${_arch}
+      hipdnn-kernel-ut-gqa-kv-pareto-xfp16-wi8-yfp16
+      gqa/kv_pareto/Xfp16_Wi8_Yfp16/test_gqa_kv_pareto.cpp)
+  endif()
   add_kernel_package_ut(${_arch}
     hipdnn-kernel-ut-matmul-nbits-xfp16-wu2-yfp16
     matmul_nbits/Xfp16_Wu2_Yfp16/test_matmul_nbits_u2.cpp)
@@ -235,6 +259,9 @@ add_kernel_package_ut(${_arch}
   add_kernel_package_ut(${_arch}
     hipdnn-kernel-ut-group-norm-xfp64-wfp64-yfp64
     group_norm/Xfp64_Wfp64_Yfp64/test_group_norm.cpp)
+  add_kernel_package_ut(${_arch}
+    hipdnn-kernel-ut-winograd-conv-xfp16-wfp16-yfp16
+    winograd_conv/Xfp16_Wfp16_Yfp16/test_winograd_conv.cpp)
 endforeach()
 
 # One package-facing entry point finds the live GPU arch, invokes every leaf
@@ -246,6 +273,7 @@ hip_add_executable(hipdnn-kernel-ut
     -O3
     -std=c++17
     -DHIP_EP_RING_ENABLED=${HIP_EP_RING_ENABLED}
+    -DHIP_EP_KV_PARETO_ENABLED=${HIP_EP_KV_PARETO_ENABLED}
   OFFLOAD_ARCHS
     ${_kernel_ut_primary_arch}
 )

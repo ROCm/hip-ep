@@ -59,7 +59,7 @@ existing `--convert-hip-to-llvm` pipeline.
 |---|---|---|
 | `MatMul`, `Gemm` | `hip.hipblaslt.matmul` | hipBLASLt |
 | `NhwcConv` (`com.microsoft`) | transpose + `hip.conv` | rank-4 NHWC; static weights `[M, kH, kW, C/group]` are permuted at compile time |
-| `Einsum` | transpose / reshape + `hip.matmul` | binary contraction, static shapes, hipBLASLt |
+| `Einsum` | transpose / reshape / strided slice + `hip.reduce_sum` + `hip.matmul` or `hip.mul` | static shapes; any operand count, implicit outputs, ellipsis, repeated letters; hipBLASLt |
 
 ### Normalization
 
@@ -70,6 +70,7 @@ existing `--convert-hip-to-llvm` pipeline.
 | `BatchNormalization` | `hip.batch_norm` | custom HIP kernel; inference only |
 | `GroupNorm` (`com.microsoft`) | `hip.group_norm` | `group_norm_kernel.hip` |
 | `GroupNormalization` (opset 21) | `hip.group_norm` | `group_norm_kernel.hip`; NCHW, per-channel scale and bias only |
+| `Relu` / `LeakyRelu` / `Add` over a single-use `InstanceNormalization` or GroupNorm (fused) | `hip.group_norm` with `activation`, `alpha`, `residual` | `group_norm_kernel.hip`; InstanceNormalization needs a static C |
 | `RMSNormalization` | `hip.rms_norm` | `rms_norm_kernel.hip` |
 | `SimplifiedLayerNormalization` | `hip.rms_norm` | `rms_norm_kernel.hip` |
 | `GridSample` | `hip.grid_sample` | custom HIP kernel |
@@ -83,7 +84,76 @@ existing `--convert-hip-to-llvm` pipeline.
 | `HyperConnectionPreMix` (`com.microsoft`) | `hip.hyper_connection_pre_mix` | `hyper_connection_kernel.hip` |
 | `HyperConnectionPostMix` (`com.microsoft`) | `hip.hyper_connection_post_mix` | `hyper_connection_kernel.hip` |
 | `HyperConnectionPostMix` + `BranchwiseRMSNorm` | `hip.hyper_connection_post_mix_norm` | `hyper_connection_kernel.hip` |
+| `MatMulNBits` + `Sigmoid` + `HyperConnectionPreMix` | `hip.matmul_nbits_hc_pre_mix` (formed by `hip-fusion-transform`) | `matmul_nbits_kernel.hip` (`dequant_u4_to_fp16`, then `MatMulNBitsWMMA_HcPreMix`), two-op fallback below 1024 rows |
 | LpNorm+Mul pattern (fused) | `hip.rms_norm` | `rms_norm_kernel.hip` |
+
+The norm epilogue fusion folds the consumer of an InstanceNormalization or
+GroupNorm into the norm's output pass:
+`y = act(scale * (x - mean) * inv_std + bias + residual)`, with `act` one of
+none, SiLU, ReLU or LeakyReLU. It matches `Relu(norm)`, `LeakyRelu(norm)`,
+`Add(norm, r)` in either operand order, and `Relu(Add(norm, r))`. The norm, and
+the Add when folded, must have no other user, the norm must not already apply
+an activation, and `r` must have exactly the norm's type (no broadcasting).
+That is the type of the norm's result. Where it is refined past the type of
+the norm's input (a static extent on the result, a dynamic one on the input),
+`hip.group_norm` takes `r` and the input with their own types, which must be
+shape-compatible.
+The conversion folds the LeakyRelu and the Add: its pattern outranks the plain
+LeakyRelu and Add conversions, so the consumer never becomes a separate
+elementwise kernel. A Relu converts to `hip.max(norm, +0)`, which
+`hip-fold-norm-epilogue` folds (see below for where). A fused
+InstanceNormalization becomes `hip.group_norm` with `groups = C`, which needs
+a static C of at least 1.
+
+The GroupNorm kernel multiplies `x - mean` by `scale * inv_std`. An unfused
+InstanceNormalization runs on that kernel too when its rows are large enough
+for the split reduction; the one-block kernel it keeps for smaller rows
+multiplies by `inv_std` and then by `scale`. The two orders differ only when
+`scale * inv_std` is outside the range of the compute type (fp32 for fp16,
+bf16 and fp32 elements), where the first gives an infinity or a NaN.
+
+The conversion folds a residual only when that type is static. Equal dynamic
+types do not prove equal shapes (`[4, C, H, W]` and `[1, C, H, W]` are both
+`tensor<?xCx?x?>`, and the Add broadcasts), and the kernel reads `r` with the
+output's offsets. `hip-fold-norm-epilogue` runs right after the conversion
+and folds `hip.add(norm, r)` of a dynamic type when every dynamic axis of `r`
+traces to the norm's extent, then a following Relu or LeakyRelu. The trace
+follows destination sizes through constant offsets, so a residual block whose
+branch pads by 1 and convolves with a 3-wide stride-1 window is proven.
+
+In fp16 and bf16 the kernel rounds the norm to the element type before it
+adds the residual, and the sum before a LeakyRelu slope, so the result is
+that of the separate ops. The statistics still accumulate in fp32.
+
+The fused activation gives the result of the separate op's HIP kernel on every
+input. The fused ReLU is `hip.max(y, +0)` as the HIP elementwise kernel
+computes it, which is what `Relu` converts to: a NaN or -0 `y` gives +0.
+`hip.max(+0, y)` returns such a `y`, so `hip-fold-norm-epilogue` leaves that
+operand order alone.
+
+On the rocMLIR path the fusion can outline a `hip.max` into a kernel, where it
+is a maximum that returns a NaN operand. The Relu must then stay in that
+kernel, or a NaN norm would become +0. `hip-fold-norm-epilogue` therefore runs
+twice: in the shared head with `relu=false` (the residual add and the
+LeakyRelu), and first in the tail with `relu`, which on the rocMLIR path is
+after the fusion, so only a `hip.max` that is still a HIP op folds. On the
+library path the tail follows the head directly. `hip.group_norm` holds the LeakyReLU slope as
+an f32, where `hip.leaky_relu` multiplies f64 elements by an f64 slope, so a
+LeakyRelu over f64 elements folds only when its slope is an f32 value; the
+0.01 of a missing `alpha` attribute is not.
+
+A LeakyRelu folds before the rocMLIR fusion. The fused LeakyReLU multiplies
+by the f32 slope and rounds the product once, which is what the
+`hip.leaky_relu` kernel and the ONNX Runtime CPU kernel compute. A
+`hip.leaky_relu` that the rocMLIR fusion outlines multiplies by the slope
+rounded to the element type instead, so in fp16 and bf16 its result can
+differ in the last place, and it is -0 for every negative value when the
+slope is below the type's range. On the rocMLIR path a LeakyRelu over a norm
+therefore has the library path's result, not that of a LeakyRelu inside a
+rocMLIR kernel. Folding it only after the fusion, as for the Relu, would keep
+that kernel's rounding, but the kernel of a following convolution would then
+apply the LeakyRelu as a prologue, which costs more than the norm's output
+pass.
 
 `SkipSimplifiedLayerNormalization` fuses Add + RMSNorm into one kernel:
 `residual = x + skip [+ bias]; output = RMSNorm(residual) * weight`.
@@ -97,7 +167,12 @@ then `Div` by `Sqrt` / `Pow(., 0.5)` or `Mul` by `Reciprocal(Sqrt)` /
 `Pow(., -0.5)` / `Div(1, Sqrt)`, with an optional per-channel scale and bias)
 in f16 or f32 lowers to those HIP ops, and `hip-fold-layer-norm` folds the
 chain into one `hip.layer_norm`, redirecting shape queries on the intermediates
-to the input; a rank above 4 is matched through its collapse/expand pack. The
+to the input; a rank above 4 is matched through its collapse/expand pack. A
+chain over one axis in front of the last one, such as LayerNorm2d over the
+channels of an NCHW tensor with its scale and bias as `[C, 1, 1]`, is folded
+into `hip.transpose`, `hip.layer_norm` over the last axis and the inverse
+`hip.transpose`; on the rocMLIR path a neighbouring conv kernel takes the
+transpose as a view. The
 pass works on HIP ops and runs in the shared ONNX->HIP head right after
 `hip-fold-batchnorm`, so any frontend that emits these ops gets it, and on the
 rocMLIR path it runs before the fusion outlines the chain into kernels. The
@@ -131,6 +206,7 @@ shifted two-pass FP32 statistics.
 | `QLinearGlobalAveragePool` (`com.microsoft`) | DQ + `hip.global_pool` + Q | `channels_last` transposed around the pool |
 | `QLinearAveragePool` (`com.microsoft`) | DQ + `hip.pool` + Q | `channels_last` transposed around the pool |
 | `QLinearLeakyRelu` (`com.microsoft`) | DQ + `hip.leaky_relu` + Q | int8 or uint8, then the f32 LeakyRelu kernel |
+| `QLinearSigmoid` (`com.microsoft`) | DQ + `hip.sigmoid` + Q | int8 or uint8, then the f32 Sigmoid kernel |
 | `QLinearMatMul` | `hip.qlinear_matmul` | `qlinear_matmul_kernel.hip` |
 
 `QLinearMatMul` is the native ONNX op: rank-2 8-bit `a` of shape `[M, K]` times
@@ -229,6 +305,7 @@ runtime coverage.
 | `IsNaN` | `hip.isnan` | Float input, 1-byte boolean output |
 | `Upsample` | `hip.resize` | Schema 9 `scales` input and opset 7–8 `scales` attribute; asymmetric coordinates, nearest uses floor |
 | `HardSigmoid` | `hip.mul` + `hip.add` + `hip.max` + `hip.min` | Clip(alpha*x + beta, 0, 1); decomposed pre-lowering; f16/f32 only |
+| `HardSwish` | `hip.mul` (with the `HardSigmoid` decomposition) | x * HardSigmoid(x, 1/6, 0.5); decomposed pre-lowering; f16/f32 only |
 
 Unmapped ops default to `hip.<OpType>`.
 

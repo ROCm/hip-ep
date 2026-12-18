@@ -2041,11 +2041,11 @@ static bool matmulNbitsGemvValidator(void*, const matmul_lut::GemvAnswer& g) {
  * point whose payload is Gemv (pointConsistent enforces that at load), so a
  * Wmma answer on this path would be a malformed table and is rejected. */
 static int matmulNbitsLutGemvConfig(matmul_lut::Phase phase, int M, int N, int K, int gs,
-                           bool has_zp) {
+                           bool has_zp, int bits = 4) {
     if (!matmulNbitsLutLookupEnabled()) return -1;   // online mode: sweep, skip the LUT
     matmul_lut::Request req;
     req.phase = phase;
-    req.bits = 4;
+    req.bits = bits;
     req.m = M;
     req.n = N;
     req.k = K;
@@ -2371,7 +2371,8 @@ static GemvMCandidates gemvMCandidates(const GemvMConfig* table, int n,
          * threads=512 tile_n=16 exceeds the register file (see the comment on
          * those rows), and any rule that ranks by outstanding loads picks
          * exactly those -- measured at 1.6x-2.1x worse at M=2..7. */
-        const int want_tile_n = (table[cid].tile_m == 4 && N > 1024) ? 4 : 2;
+        const int want_tile_n =
+            ((table[cid].tile_m == 4 || table[cid].tile_m == 3) && N > 1024) ? 4 : 2;
         constexpr int kWantThreads = 64;
         const int d_tile_n = table[cid].tile_n > want_tile_n
                                  ? table[cid].tile_n - want_tile_n
@@ -2963,6 +2964,10 @@ static constexpr GemvMConfig kGemvMDp4aConfigs[] = {
     { 512,  4, 4}, { 512,  8, 4}, { 512,  2, 8}, { 512,  4, 8},
     {  64, 16, 4}, { 128, 16, 4}, { 256, 16, 4}, { 512, 16, 4},
     {  64,  8, 8}, { 128,  8, 8}, { 256,  8, 8}, { 512,  8, 8},
+    {  64,  2, 6}, {  64,  4, 6}, { 128,  2, 6}, { 128,  4, 6},
+    { 256,  2, 6}, { 256,  4, 6},
+    {  64,  2, 3}, {  64,  4, 3}, { 128,  2, 3}, { 128,  4, 3},
+    { 256,  2, 3}, { 256,  4, 3},
 };
 static constexpr int kNumGemvMDp4aConfigs =
     static_cast<int>(sizeof(kGemvMDp4aConfigs) / sizeof(kGemvMDp4aConfigs[0]));
@@ -3004,6 +3009,12 @@ static void launchDp4aMConfig(
         DP4A_M_CASE(34,  256, 16, 4); DP4A_M_CASE(35,  512, 16, 4);
         DP4A_M_CASE(36,   64,  8, 8); DP4A_M_CASE(37,  128,  8, 8);
         DP4A_M_CASE(38,  256,  8, 8); DP4A_M_CASE(39,  512,  8, 8);
+        DP4A_M_CASE(40,   64,  2, 6); DP4A_M_CASE(41,   64,  4, 6);
+        DP4A_M_CASE(42,  128,  2, 6); DP4A_M_CASE(43,  128,  4, 6);
+        DP4A_M_CASE(44,  256,  2, 6); DP4A_M_CASE(45,  256,  4, 6);
+        DP4A_M_CASE(46,   64,  2, 3); DP4A_M_CASE(47,   64,  4, 3);
+        DP4A_M_CASE(48,  128,  2, 3); DP4A_M_CASE(49,  128,  4, 3);
+        DP4A_M_CASE(50,  256,  2, 3); DP4A_M_CASE(51,  256,  4, 3);
         default: break;
     }
 #undef DP4A_M_BLOCK
@@ -3092,7 +3103,12 @@ static int tuneDp4aMConfig(
 static int dp4aRowThreads(int64_t M, int64_t K) {
     static const int forced = dp4aEnvInt("HIPDNN_EP_MATMUL_DP4A_M_THREADS", 0);
     if (forced == 64 || forced == 128 || forced == 256) return forced;
-    if (M > 4) return 64;
+    // The 6-row tile takes the same rule (dense matmuls of a 5-row verify call
+    // of a hidden-2048 MoE model: 11.38 ms at 64 threads -> 10.68 ms); the
+    // 8-row tile keeps 64. HIPDNN_EP_MATMUL_DP4A_M_THREADS_MAX_M=4 is the A/B
+    // control.
+    static const int max_m = dp4aEnvInt("HIPDNN_EP_MATMUL_DP4A_M_THREADS_MAX_M", 6);
+    if (M > max_m) return 64;
     const int64_t chunks = K / 32;
     return chunks >= 256 ? 256 : (chunks >= 128 ? 128 : 64);
 }
@@ -3121,6 +3137,10 @@ static int getOrTuneDp4aMConfig(
         // twice at 5..8 rows.
         int cid = cand.heuristic >= 0 ? cand.heuristic
                                       : (M <= 2 ? 2 : M <= 4 ? 4 : 6);
+        // HIPDNN_EP_MATMUL_DP4A_TILE3=0: 3 rows in the 4-row tile, the A/B
+        // control of the 3-row tile (also in launchDp4aGroupRowsTile).
+        static const bool tile3 = dp4aEnvInt("HIPDNN_EP_MATMUL_DP4A_TILE3", 1) != 0;
+        if (!tile3 && (cid == 46 || cid == 47)) cid = 4;
         // The shared heuristic keeps tile_n = 2 under tile_m = 8 because
         // partial[8][4] spills in the fp kernel. The integer-dot kernel holds
         // it, and for wide outputs at 5..8 rows {64, 4, 8} is the faster of the
@@ -3131,11 +3151,16 @@ static int getOrTuneDp4aMConfig(
         // At N = 7168 it loses (89 / 89 / 91 -> 104 / 111 / 96), as at every
         // narrower shape measured, hence the threshold.
         if (cid == 6 && N >= 15360) cid = 7;
-        // The heuristic's tiles are the 64-thread ones (ids 2..7); the same
-        // tile at 128 and 256 threads is 8 and 16 entries on.
+        if (cid == 40 && N >= 15360) cid = 41;
+        // The heuristic's tiles are the 64-thread ones (ids 2..7, 40..41); the
+        // same tile at 128 and 256 threads is 8 and 16 entries on (2 and 4 for
+        // the 6-row tiles).
         if (cid < 8) {
             const int threads = dp4aRowThreads(M, K);
             cid += threads == 256 ? 16 : (threads == 128 ? 8 : 0);
+        } else if (cid == 40 || cid == 41 || cid == 46 || cid == 47) {
+            const int threads = dp4aRowThreads(M, K);
+            cid += threads == 256 ? 4 : (threads == 128 ? 2 : 0);
         }
         return cid;
     }
@@ -3363,6 +3388,131 @@ void matmul_nbits_gemv_dp4a_smallk_kernel(
         if (r >= M) continue;
         output[static_cast<int64_t>(r) * N + n] = static_cast<__half>(acc[r] + bv);
     }
+}
+
+/* -----------------------------------------------------------------------
+ * Single-row fp16 GEMV for short K (decode, M == 1).
+ *
+ * At K <= 512 a column holds at most 16 chunks of 32 weights, too few for the
+ * K-parallel dp4a kernels to give a block's threads work, and those kernels
+ * also need an activation-quantization launch first. The column-per-thread
+ * kernel above loses at one row because its lanes read 16-byte pieces of
+ * different columns, K/2 bytes apart. Here thread t of a block takes chunk
+ * t % ch of column t / ch (ch = K / 32): a column's packed weights are K/2
+ * contiguous bytes, so a block's weights are one contiguous, fully coalesced
+ * read, as are its scales at block_size 32. The fp16 activation row is staged
+ * in LDS, and a column's ch partial sums meet in LDS.
+ * ----------------------------------------------------------------------- */
+static constexpr int kM1SmallKMaxK = 512;
+static constexpr int kM1SmallKCols = 16;
+
+// Default ON; HIPDNN_EP_MATMUL_M1_SMALLK=0 restores the dp4a / fp GEMV paths.
+static bool m1SmallKEnabled() {
+    static const bool enabled = [] {
+#ifdef _WIN32
+        char buf[8];
+        unsigned long n = GetEnvironmentVariableA(
+            "HIPDNN_EP_MATMUL_M1_SMALLK", buf, sizeof(buf));
+        return !(n > 0 && buf[0] == '0');
+#else
+        const char* v = getenv("HIPDNN_EP_MATMUL_M1_SMALLK");
+        return !(v && v[0] == '0');
+#endif
+    }();
+    return enabled;
+}
+
+__global__ __launch_bounds__(kM1SmallKCols * (kM1SmallKMaxK / 32))
+void matmul_nbits_gemv_m1_smallk_kernel(
+    const __half*  __restrict__ A,
+    const uint8_t* __restrict__ B,
+    const __half*  __restrict__ scales,
+    const uint8_t* __restrict__ zp,
+    const __half*  __restrict__ bias,
+    __half*        __restrict__ output,
+    int N, int K, int bs_shift)
+{
+    __shared__ __align__(16) __half s_a[kM1SmallKMaxK];
+    __shared__ float s_part[kM1SmallKCols * (kM1SmallKMaxK / 32)];
+
+    const int ch       = K >> 5;
+    const int threads  = kM1SmallKCols * ch;
+    const int tid      = threadIdx.x;
+    const int k_blocks = (K + (1 << bs_shift) - 1) >> bs_shift;
+    for (int i = tid; i < K; i += threads)
+        s_a[i] = A[i];
+
+    const int col = tid / ch;
+    const int c   = tid - col * ch;
+    const int n   = blockIdx.x * kM1SmallKCols + col;
+    uint4 b = make_uint4(0u, 0u, 0u, 0u);
+    float sv = 0.0f, zv = 8.0f;
+    if (n < N) {
+        b = reinterpret_cast<const uint4*>(B)[
+            static_cast<int64_t>(blockIdx.x) * threads + tid];
+        const int64_t g = static_cast<int64_t>(n) * k_blocks + ((c * 32) >> bs_shift);
+        sv = static_cast<float>(scales[g]);
+        if (zp) zv = static_cast<float>(zp[g]);
+    }
+    __syncthreads();
+
+    // Byte j of the chunk holds weights 2j (low nibble) and 2j + 1 (high).
+    const unsigned w[4] = {b.x, b.y, b.z, b.w};
+    const __half2* a2 = reinterpret_cast<const __half2*>(s_a + c * 32);
+    float acc = 0.0f, asum = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+#pragma unroll
+        for (int h = 0; h < 4; h++) {
+            const unsigned byte = (w[j] >> (8 * h)) & 0xFFu;
+            const float2 av = __half22float2(a2[j * 4 + h]);
+            acc  += av.x * static_cast<float>(byte & 0xFu) +
+                    av.y * static_cast<float>(byte >> 4);
+            asum += av.x + av.y;
+        }
+    }
+    s_part[tid] = (n < N) ? sv * (acc - zv * asum) : 0.0f;
+    __syncthreads();
+
+    if (tid < kM1SmallKCols) {
+        const int nn = blockIdx.x * kM1SmallKCols + tid;
+        if (nn < N) {
+            float s = bias ? static_cast<float>(bias[nn]) : 0.0f;
+            for (int j = 0; j < ch; j++)
+                s += s_part[tid * ch + j];
+            output[nn] = static_cast<__half>(s);
+        }
+    }
+}
+
+extern "C" int hip_matmul_nbits_m1_smallk(
+    void* stream_v,
+    const void* A, const void* B, const void* scales, const void* zp_u8,
+    const void* bias, void* out,
+    int64_t N, int64_t K, int64_t block_size)
+{
+    if (!m1SmallKEnabled()) return hipErrorNotSupported;
+    // A column's weights are read as K / 2 contiguous bytes, which is the
+    // packed row only when block_size divides K.
+    if (K < 32 || K % 32 != 0 || K > kM1SmallKMaxK || N < 1 ||
+        block_size < 32 || (block_size & (block_size - 1)) ||
+        K % block_size != 0)
+        return hipErrorInvalidValue;
+    const int ch = static_cast<int>(K / 32);
+    (void)hipGetLastError();
+    hipLaunchKernelGGL(matmul_nbits_gemv_m1_smallk_kernel,
+                       dim3(static_cast<unsigned>((N + kM1SmallKCols - 1) / kM1SmallKCols)),
+                       dim3(static_cast<unsigned>(kM1SmallKCols * ch)), 0,
+                       static_cast<hipStream_t>(stream_v),
+                       static_cast<const __half*>(A),
+                       static_cast<const uint8_t*>(B),
+                       static_cast<const __half*>(scales),
+                       static_cast<const uint8_t*>(zp_u8),
+                       static_cast<const __half*>(bias),
+                       static_cast<__half*>(out),
+                       static_cast<int>(N), static_cast<int>(K),
+                       __builtin_ctzll(static_cast<unsigned long long>(block_size)));
+    return hipGetLastError();
 }
 
 // Per-group int8 quantization of M activation rows, the first launch of every
@@ -3989,12 +4139,15 @@ extern "C" int hip_matmul_nbits_dp4a_group(
  * template parameter -> branch: 131.9 -> 103.4 on 8192 + 4096 x 2048,
  * 116.2 -> 90.2 on 5120 + 640 + 4096 x 2048, 23.9 -> 21.3 on 256 + 4 x 8192.
  *
- * HIP_MATMUL_GROUP_EPI_CONCAT only; a SiLU group at more than one row keeps
- * the per-segment path.
+ * SILU (HIP_MATMUL_GROUP_EPI_SILU_MUL): a block computes TILE_N columns of
+ * both the gate (segment 0) and the up (segment 1) projection and writes
+ * silu(gate) * up to out[0], each half rounded to fp16 first as the
+ * per-segment path stores it, so the result is that path's (two GEMVs and
+ * hip_matmul_nbits_silu_mul) bit for bit.
  * ----------------------------------------------------------------------- */
 static constexpr int kDp4aGroupRowsMaxM = 8;
 
-template <int BLOCK_SIZE, int TILE_N, int TILE_M>
+template <int BLOCK_SIZE, int TILE_N, int TILE_M, bool SILU>
 __global__
 __attribute__((amdgpu_waves_per_eu(DP4A_WAVES_MIN(TILE_M),
                                    DP4A_WAVES_MAX(TILE_M))))
@@ -4003,12 +4156,15 @@ void matmul_nbits_gemv_dp4a_group_rows_kernel(
     const float*  __restrict__ a_scale,
     Dp4aGroupArgs g, int M, int64_t K, int64_t block_size)
 {
+    constexpr int NCOL = SILU ? 2 * TILE_N : TILE_N;
     int tile = static_cast<int>(blockIdx.x);
     int seg  = 0;
-    while (seg + 1 < g.nseg && tile >= dp4aGroupPick(g.tile_end, seg))
-        seg++;
-    if (seg > 0)
-        tile -= dp4aGroupPick(g.tile_end, seg - 1);
+    if constexpr (!SILU) {
+        while (seg + 1 < g.nseg && tile >= dp4aGroupPick(g.tile_end, seg))
+            seg++;
+        if (seg > 0)
+            tile -= dp4aGroupPick(g.tile_end, seg - 1);
+    }
     const int64_t  N      = dp4aGroupPick(g.N, seg);
     const uint8_t* B      = dp4aGroupPick(g.B, seg);
     const __half*  scales = dp4aGroupPick(g.scales, seg);
@@ -4032,11 +4188,27 @@ void matmul_nbits_gemv_dp4a_group_rows_kernel(
         return n_base + ((n_base + tn < N) ? tn : 0);
     };
 
-    float partial[TILE_M][TILE_N];
+    // Column c of the block: weight column col_idx(c % TILE_N) of segment
+    // c / TILE_N under SILU, of `seg` otherwise. Picked with a compile-time
+    // index so the kernarg array is never indexed by a run-time value.
+    auto seg_B = [&](int c) __attribute__((always_inline)) -> const uint8_t* {
+        if constexpr (SILU) return c < TILE_N ? g.B[0] : g.B[1];
+        return B;
+    };
+    auto seg_scales = [&](int c) __attribute__((always_inline)) -> const __half* {
+        if constexpr (SILU) return c < TILE_N ? g.scales[0] : g.scales[1];
+        return scales;
+    };
+    auto seg_zp = [&](int c) __attribute__((always_inline)) -> const uint8_t* {
+        if constexpr (SILU) return c < TILE_N ? g.zp[0] : g.zp[1];
+        return zp;
+    };
+
+    float partial[TILE_M][NCOL];
 #pragma unroll
     for (int tm = 0; tm < TILE_M; tm++)
 #pragma unroll
-        for (int tn = 0; tn < TILE_N; tn++)
+        for (int tn = 0; tn < NCOL; tn++)
             partial[tm][tn] = 0.0f;
 
     const int num_u128 = static_cast<int>(K / 32);
@@ -4068,9 +4240,9 @@ void matmul_nbits_gemv_dp4a_group_rows_kernel(
         }
 
 #pragma unroll
-        for (int tn = 0; tn < TILE_N; tn++) {
-            const int64_t n = col_idx(tn);
-            uint4 b = *reinterpret_cast<const uint4*>(&(B + n * (K / 2))[idx * 16]);
+        for (int c = 0; c < NCOL; c++) {
+            const int64_t n = col_idx(c % TILE_N);
+            uint4 b = *reinterpret_cast<const uint4*>(&(seg_B(c) + n * (K / 2))[idx * 16]);
             const unsigned comp[4] = {b.x, b.y, b.z, b.w};
             int dot[TILE_M];
 #pragma unroll
@@ -4085,14 +4257,14 @@ void matmul_nbits_gemv_dp4a_group_rows_kernel(
                     dot[tm] = hipdnn_sudot4(a_hi[tm][j], hi_w, dot[tm]);
                 }
             }
-            const float sv = static_cast<float>((scales + n * k_blocks)[grp]);
+            const float sv = static_cast<float>((seg_scales(c) + n * k_blocks)[grp]);
             const int   zv = has_zp
-                                 ? static_cast<int>(zp[n * k_blocks + grp])
+                                 ? static_cast<int>(seg_zp(c)[n * k_blocks + grp])
                                  : 8;
 #pragma unroll
             for (int tm = 0; tm < TILE_M; tm++)
-                partial[tm][tn] += a_sc[tm] * sv *
-                                   static_cast<float>(dot[tm] - a_sum_q[tm] * zv);
+                partial[tm][c] += a_sc[tm] * sv *
+                                  static_cast<float>(dot[tm] - a_sum_q[tm] * zv);
         }
     }
 
@@ -4105,36 +4277,45 @@ void matmul_nbits_gemv_dp4a_group_rows_kernel(
 #pragma unroll
     for (int tm = 0; tm < TILE_M; tm++) {
 #pragma unroll
-        for (int tn = 0; tn < TILE_N; tn++) {
+        for (int tn = 0; tn < NCOL; tn++) {
             for (int offset = RED_W >> 1; offset > 0; offset >>= 1)
                 partial[tm][tn] += __shfl_down(partial[tm][tn], offset);
         }
     }
 
-    auto store = [&](int tm, int tn, float val)
-                     __attribute__((always_inline)) -> void {
-        if (tm >= rows) return;
-        const int64_t n = n_base + tn;
-        if (n >= N) return;
-        output[static_cast<int64_t>(tm) * N + n] = static_cast<__half>(val);
+    // Lane 0 of warp 0 holds the block's column sums in partial[][].
+    auto store = [&]() __attribute__((always_inline)) -> void {
+#pragma unroll
+        for (int tm = 0; tm < TILE_M; tm++) {
+#pragma unroll
+            for (int tn = 0; tn < TILE_N; tn++) {
+                const int64_t n = n_base + tn;
+                if (tm >= rows || n >= N) continue;
+                __half v;
+                if constexpr (SILU) {
+                    v = groupSiluMul(
+                        static_cast<float>(static_cast<__half>(partial[tm][tn])),
+                        static_cast<float>(
+                            static_cast<__half>(partial[tm][tn + TILE_N])));
+                } else {
+                    v = static_cast<__half>(partial[tm][tn]);
+                }
+                output[static_cast<int64_t>(tm) * N + n] = v;
+            }
+        }
     };
 
     if constexpr (BLOCK_SIZE <= WARP_SIZE) {
-        if (lane_id == 0) {
-#pragma unroll
-            for (int tm = 0; tm < TILE_M; tm++)
-#pragma unroll
-                for (int tn = 0; tn < TILE_N; tn++)
-                    store(tm, tn, partial[tm][tn]);
-        }
+        if (lane_id == 0)
+            store();
     } else {
-        __shared__ float warp_sums[TILE_M * TILE_N * NUM_WARPS];
+        __shared__ float warp_sums[TILE_M * NCOL * NUM_WARPS];
         if (lane_id == 0) {
 #pragma unroll
             for (int tm = 0; tm < TILE_M; tm++)
 #pragma unroll
-                for (int tn = 0; tn < TILE_N; tn++)
-                    warp_sums[(tm * TILE_N + tn) * NUM_WARPS + warp_id] =
+                for (int tn = 0; tn < NCOL; tn++)
+                    warp_sums[(tm * NCOL + tn) * NUM_WARPS + warp_id] =
                         partial[tm][tn];
         }
         __syncthreads();
@@ -4142,55 +4323,67 @@ void matmul_nbits_gemv_dp4a_group_rows_kernel(
 #pragma unroll
             for (int tm = 0; tm < TILE_M; tm++) {
 #pragma unroll
-                for (int tn = 0; tn < TILE_N; tn++) {
+                for (int tn = 0; tn < NCOL; tn++) {
                     float val =
                         (lane_id < NUM_WARPS)
-                            ? warp_sums[(tm * TILE_N + tn) * NUM_WARPS + lane_id]
+                            ? warp_sums[(tm * NCOL + tn) * NUM_WARPS + lane_id]
                             : 0.0f;
                     for (int offset = WARP_SIZE >> 1; offset > 0; offset >>= 1)
                         val += __shfl_down(val, offset);
-                    if (lane_id == 0)
-                        store(tm, tn, val);
+                    partial[tm][tn] = val;
                 }
             }
+            if (lane_id == 0)
+                store();
         }
     }
 }
 
-template <int BS, int TN, int TM>
+template <int BS, int TN, int TM, bool SILU>
 static void launchDp4aGroupRowsKernel(hipStream_t stream, const int8_t* a_qb,
                                       const float* a_sc, Dp4aGroupArgs g,
                                       int M, int64_t K, int64_t bs)
 {
     int tiles = 0;
-    for (int s = 0; s < g.nseg; s++) {
-        tiles += static_cast<int>((g.N[s] + TN - 1) / TN);
-        g.tile_end[s] = tiles;
+    if constexpr (SILU) {
+        tiles = static_cast<int>((g.N[0] + TN - 1) / TN);
+    } else {
+        for (int s = 0; s < g.nseg; s++) {
+            tiles += static_cast<int>((g.N[s] + TN - 1) / TN);
+            g.tile_end[s] = tiles;
+        }
     }
     hipLaunchKernelGGL(
-        HIP_KERNEL_NAME(matmul_nbits_gemv_dp4a_group_rows_kernel<BS, TN, TM>),
+        HIP_KERNEL_NAME(matmul_nbits_gemv_dp4a_group_rows_kernel<BS, TN, TM, SILU>),
         dim3(static_cast<unsigned>(tiles)), dim3(BS), 0, stream, a_qb, a_sc,
         g, M, K, bs);
 }
 
-// tile_m: the smallest of 2, 4, 8 that holds the rows, so the weights are
-// read once (getOrTuneDp4aMConfig's lookup-mode rule). tile_n: 2. That rule
+// tile_m: the smallest of 2, 3, 4, 6, 8 that holds the rows, so the weights
+// are read once (getOrTuneDp4aMConfig's lookup-mode rule). tile_n: 2. That rule
 // takes 4 at 3..4 rows because its table has no {2, 4} tile; on every group
 // measured 2 is the faster one (us per group at 3 rows, {64, 4, 4} ->
 // {64, 2, 4}: 90.1 -> 84.8 on 8192 + 4096 x 2048, 81.4 -> 75.3 on
 // 5120 + 640 + 4096, 20.7 -> 18.8 on 256 + 512 + 512 + 1, 21.0 -> 18.8 on
-// 256 + 4 x 8192).
-template <int BS>
+// 256 + 4 x 8192). SILU computes a column of both weights per output column,
+// so it takes tile_n 1 for the same accumulator count.
+template <int BS, bool SILU>
 static void launchDp4aGroupRowsTile(hipStream_t stream, const int8_t* a_qb,
                                     const float* a_sc, const Dp4aGroupArgs& g,
                                     int M, int64_t K, int64_t bs)
 {
+    static const bool tile3 = dp4aEnvInt("HIPDNN_EP_MATMUL_DP4A_TILE3", 1) != 0;
+    constexpr int TN = SILU ? 1 : 2;
     if (M <= 2)
-        launchDp4aGroupRowsKernel<BS, 2, 2>(stream, a_qb, a_sc, g, M, K, bs);
+        launchDp4aGroupRowsKernel<BS, TN, 2, SILU>(stream, a_qb, a_sc, g, M, K, bs);
+    else if (M == 3 && tile3)
+        launchDp4aGroupRowsKernel<BS, TN, 3, SILU>(stream, a_qb, a_sc, g, M, K, bs);
     else if (M <= 4)
-        launchDp4aGroupRowsKernel<BS, 2, 4>(stream, a_qb, a_sc, g, M, K, bs);
+        launchDp4aGroupRowsKernel<BS, TN, 4, SILU>(stream, a_qb, a_sc, g, M, K, bs);
+    else if (M <= 6)
+        launchDp4aGroupRowsKernel<BS, TN, 6, SILU>(stream, a_qb, a_sc, g, M, K, bs);
     else
-        launchDp4aGroupRowsKernel<BS, 2, 8>(stream, a_qb, a_sc, g, M, K, bs);
+        launchDp4aGroupRowsKernel<BS, TN, 8, SILU>(stream, a_qb, a_sc, g, M, K, bs);
 }
 
 // Threads: dp4aRowThreads, the block size the per-segment path launches for
@@ -4201,17 +4394,18 @@ static void launchDp4aGroupRowsTile(hipStream_t stream, const int8_t* a_qb,
 // 256 + 4 x 8192, 53.8 -> 39.8 and 54.7 -> 41.4 on 2048 + 512 x 4096. More
 // threads than chunks only lengthen the reduction: at K = 2048, 128 threads
 // cost 20.7 -> 21.8 at 3 rows on 256 + 512 + 512 + 1.
+template <bool SILU>
 static void launchDp4aGroupRows(hipStream_t stream, const int8_t* a_qb,
                                 const float* a_sc, const Dp4aGroupArgs& g,
                                 int M, int64_t K, int64_t bs)
 {
     const int threads = dp4aRowThreads(M, K);
     if (threads == 256)
-        launchDp4aGroupRowsTile<256>(stream, a_qb, a_sc, g, M, K, bs);
+        launchDp4aGroupRowsTile<256, SILU>(stream, a_qb, a_sc, g, M, K, bs);
     else if (threads == 128)
-        launchDp4aGroupRowsTile<128>(stream, a_qb, a_sc, g, M, K, bs);
+        launchDp4aGroupRowsTile<128, SILU>(stream, a_qb, a_sc, g, M, K, bs);
     else
-        launchDp4aGroupRowsTile<64>(stream, a_qb, a_sc, g, M, K, bs);
+        launchDp4aGroupRowsTile<64, SILU>(stream, a_qb, a_sc, g, M, K, bs);
 }
 
 extern "C" int hip_matmul_nbits_dp4a_group_rows_supported(
@@ -4230,11 +4424,14 @@ extern "C" int hip_matmul_nbits_dp4a_group_rows_supported(
 extern "C" int hip_matmul_nbits_dp4a_group_rows(
     void* stream_v, const void* A, int64_t M, int nseg, const void* const* B,
     const void* const* scales, const void* const* zp_u8, void* const* out,
-    const int64_t* N, int64_t K, int64_t block_size,
-    void* a_qb_scratch, void* a_scale_scratch)
+    const int64_t* N, int64_t K, int64_t block_size, int epilogue,
+    int quantize_a, void* a_qb_scratch, void* a_scale_scratch)
 {
+    const bool silu = (epilogue == HIP_MATMUL_GROUP_EPI_SILU_MUL);
     if (nseg < 1 || nseg > HIP_MATMUL_GROUP_MAX_SEGMENTS ||
-        !hip_matmul_nbits_dp4a_group_rows_supported(M, K, block_size))
+        !hip_matmul_nbits_dp4a_group_rows_supported(M, K, block_size) ||
+        (epilogue != HIP_MATMUL_GROUP_EPI_CONCAT && !silu) ||
+        (silu && (nseg != 2 || N[0] != N[1])))
         return hipErrorInvalidValue;
     hipStream_t stream = static_cast<hipStream_t>(stream_v);
     int8_t* a_qb = static_cast<int8_t*>(a_qb_scratch);
@@ -4249,15 +4446,20 @@ extern "C" int hip_matmul_nbits_dp4a_group_rows(
         g.zp[s]     = has_zp ? static_cast<const uint8_t*>(zp_u8[s]) : nullptr;
         g.out[s]    = static_cast<__half*>(out[s]);
         g.N[s]      = N[s];
-        if (N[s] < 1 || (has_zp && !g.zp[s]))
+        if (N[s] < 1 || (has_zp && !g.zp[s]) || (!g.out[s] && (!silu || s == 0)))
             return hipErrorInvalidValue;
     }
 
     (void)hipGetLastError();
-    launchDp4aQuantAct(stream, static_cast<const __half*>(A), a_qb, a_sc, M, K,
-                       block_size);
-    launchDp4aGroupRows(stream, a_qb, a_sc, g, static_cast<int>(M), K,
-                        block_size);
+    if (quantize_a)
+        launchDp4aQuantAct(stream, static_cast<const __half*>(A), a_qb, a_sc,
+                           M, K, block_size);
+    if (silu)
+        launchDp4aGroupRows<true>(stream, a_qb, a_sc, g, static_cast<int>(M),
+                                  K, block_size);
+    else
+        launchDp4aGroupRows<false>(stream, a_qb, a_sc, g, static_cast<int>(M),
+                                   K, block_size);
     return hipGetLastError();
 }
 
@@ -5506,8 +5708,13 @@ static int getOrTuneGemvConfigU2(
     if (it != gemv_u2_cache.end())
         return it->second;
 
-    int best = tuneGemvConfigU2<ZPT>(stream, A, B, sc, zp, bi, out,
-                                     M, N, K, batch, bs);
+    // The table has no batch dimension. Its B2 decode entries describe the
+    // single-batch production route; retain online tuning for other batches.
+    int best = batch == 1 ? matmulNbitsLutGemvConfig(
+        matmul_lut::Phase::Decode, M, N, K, bs, has_zp, 2) : -1;
+    if (best < 0)
+        best = tuneGemvConfigU2<ZPT>(stream, A, B, sc, zp, bi, out,
+                                   M, N, K, batch, bs);
     gemv_u2_cache[key] = best;
 
     MATMUL_NBITS_AUTOTUNE_LOG(
@@ -5634,6 +5841,34 @@ void MatMulNBitsWMMA_ZP(
         group_size, num_groups_k, C, ldc, swizzle_n, b_row_bytes);
 }
 
+// MatMulNBits (int4, no zero points) fused with the HyperConnectionPreMix that
+// reads its output as a feature gate; see HC_BRANCHES in
+// matmul_nbits_wmma_core.h. One branch per warp-column tile, so WT_N branches.
+// B is the weight already dequantized to fp16 [WT_N * hidden, K].
+template <int BM_T, int BN_T, int WT_M, int WT_N, int WAVES_EU, int BK_T>
+__global__
+__attribute__((amdgpu_flat_work_group_size(
+    GEMM_WG_SZ(BM_T, BN_T, WT_M, WT_N),
+    GEMM_WG_SZ(BM_T, BN_T, WT_M, WT_N))))
+__attribute__((amdgpu_waves_per_eu(WAVES_EU)))
+void MatMulNBitsWMMA_HcPreMix(
+    int M, int hidden, int K,
+    const _Float16* __restrict__ A,
+    const _Float16* __restrict__ B_fp16,
+    const _Float16* __restrict__ streams,
+    _Float16* __restrict__ C, float reduction_scale)
+{
+    // swizzle_n = 1 walks the grid row-major: all hidden/32 column blocks of
+    // one 128-row A band run back to back while the whole fp16 B stays in L2.
+    // The default 4-wide swizzle measured 9.5 vs 5.8 ms at M=18397, H=2560,
+    // K=320 on gfx1151.
+    GemmFp16U4Impl<BM_T, BN_T, WT_M, WT_N, false, true, false, BK_T, false,
+                   false, false, false, false, 4, false, WT_N>(
+        M, WT_N * hidden, K, A, K, B_fp16, nullptr, nullptr, 0, 0, C, hidden,
+        /*swizzle_n=*/1, /*b_row_bytes=*/0, 0, 0, BM_T, nullptr, nullptr,
+        streams, hidden, reduction_scale);
+}
+
 // GemmFp16U4ImplX entries. VARIANT packs the pipeline options of
 // matmul_nbits_wmma_core_x.h in bits 0-6 (see WmmaConfig::variant); bit 7
 // selects the CU-mode build of the same kernel.
@@ -5676,7 +5911,6 @@ MATMUL_NBITS_WMMAX_KERNEL(MatMulNBitsWMMAX_NoZP_CU, false, MATMUL_NBITS_CU_MODE)
 MATMUL_NBITS_WMMAX_KERNEL(MatMulNBitsWMMAX_ZP_CU, true, MATMUL_NBITS_CU_MODE)
 #undef MATMUL_NBITS_CU_MODE
 #undef MATMUL_NBITS_WMMAX_KERNEL
-#undef WMMAX_VARIANT_ARGS
 
 // Specialized ragged-batch WMMA entry for QMoE prefill. Each z slice is one
 // expert whose A/C rows begin at expert_row_offsets[e], while expert_counts
@@ -6269,6 +6503,9 @@ extern "C" int hip_matmul_nbits_wmma_smallm_grouped(
 static constexpr int kTiledGroupedBm = HIP_MATMUL_NBITS_TILED_GROUPED_ROWS;
 static constexpr int kTiledGroupedBn = 128;
 
+// VARIANT packs the GemmFp16U4ImplX pipeline options as in WmmaConfig::variant
+// (bits 0-6; the CU-mode bit is not supported here).
+template <int VARIANT>
 __global__
 __attribute__((amdgpu_flat_work_group_size(
     GEMM_WG_SZ(kTiledGroupedBm, kTiledGroupedBn, 4, 4),
@@ -6287,6 +6524,7 @@ void MatMulNBitsWMMA_Tiled_Grouped(
     int group_size, int num_groups_k,
     _Float16* __restrict__ C)
 {
+    static_assert((VARIANT & kWmmaVariantCuMode) == 0, "no CU-mode build");
     const int slot = static_cast<int>(blockIdx.y);
     if (slot >= *num_row_tiles) return;
     const int expert = row_tiles[3 * slot];
@@ -6295,13 +6533,36 @@ void MatMulNBitsWMMA_Tiled_Grouped(
                         static_cast<size_t>(row_tiles[3 * slot + 1]);
     const size_t e_cols = static_cast<size_t>(expert) * N;
     GemmFp16U4ImplX<kTiledGroupedBm, kTiledGroupedBn, 4, 4, /*USE_ZEROS=*/false,
-                    /*BOUNDS_CHECK=*/true, /*BK_IN=*/32, /*PGR_P=*/2,
-                    /*ADDR_P=*/0, /*PIPE_P=*/0, /*SCHED_P=*/0, /*EPI_P=*/0,
-                    /*XOR_P=*/0, /*GROUPED_P=*/true>(
+                    /*BOUNDS_CHECK=*/true, /*BK_IN=*/32,
+                    WMMAX_VARIANT_ARGS(VARIANT), /*GROUPED_P=*/true>(
         rows, N, K, a_row_ids ? A : A + row0 * K, K, B + e_cols * b_row_bytes,
         scales + e_cols * num_groups_k, nullptr, group_size, num_groups_k,
         C + row0 * N, N, /*swizzle_n=*/1, b_row_bytes, /*fixed_row_tile=*/0,
         bias ? bias + e_cols : nullptr, a_row_ids ? a_row_ids + row0 : nullptr);
+}
+#undef WMMAX_VARIANT_ARGS
+
+// Two-deep prefetch on every device. gfx12 adds the XOR LDS swizzle (variant
+// 65): 12% faster on both Qwen MoE expert GEMMs on gfx1201, where the other
+// pipeline options measured slower. Uniform-base addressing (ADDR_P) would gain
+// another 1-2% but cannot serve the a_row_ids gather that fc1 uses.
+static constexpr int kTiledGroupedVariant = 1;
+static constexpr int kTiledGroupedVariantGfx12 = 65;
+
+// Cached per device ordinal like hipdnn_device_wave_size().
+static bool tiledGroupedGfx12() {
+    constexpr int kMaxCachedDevices = 16;
+    static std::atomic<int> cached[kMaxCachedDevices] = {};
+    auto probe = [](int d) {
+        hipDeviceProp_t p;
+        return hipGetDeviceProperties(&p, d) == hipSuccess &&
+               std::strncmp(p.gcnArchName, "gfx12", 5) == 0;
+    };
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0) return false;
+    if (dev >= kMaxCachedDevices) return probe(dev);
+    if (cached[dev] == 0) cached[dev] = probe(dev) ? 2 : 1;
+    return cached[dev] == 2;
 }
 
 extern "C" int hip_matmul_nbits_wmma_tiled_grouped_supported(
@@ -6329,10 +6590,12 @@ extern "C" int hip_matmul_nbits_wmma_tiled_grouped(
   const int b_row_bytes = static_cast<int>((K + 1) / 2);
   const dim3 grid(static_cast<unsigned>((N + kTiledGroupedBn - 1) / kTiledGroupedBn),
                   static_cast<unsigned>(max_row_tiles));
+  auto kernel = tiledGroupedGfx12()
+                    ? MatMulNBitsWMMA_Tiled_Grouped<kTiledGroupedVariantGfx12>
+                    : MatMulNBitsWMMA_Tiled_Grouped<kTiledGroupedVariant>;
   (void)hipGetLastError();
   hipLaunchKernelGGL(
-      MatMulNBitsWMMA_Tiled_Grouped, grid,
-      dim3(GEMM_WG_SZ(kTiledGroupedBm, kTiledGroupedBn, 4, 4)), 0,
+      kernel, grid, dim3(GEMM_WG_SZ(kTiledGroupedBm, kTiledGroupedBn, 4, 4)), 0,
       static_cast<hipStream_t>(stream), static_cast<int>(N),
       static_cast<int>(K), static_cast<const _Float16*>(A),
       static_cast<const int32_t*>(a_row_ids),
@@ -6405,8 +6668,8 @@ struct WmmaConfig {
 
 static constexpr bool wmmaConfigIsExt(const WmmaConfig& c) { return c.ext; }
 
-// The extended entries were measured and verified on gfx1151 only, so only a
-// gfx1151 device runs them; every other device keeps the original entries.
+// The extended entries were measured and verified on gfx1151 and gfx1201, so
+// only those devices run them; every other device keeps the original entries.
 // gcnArchName may carry feature suffixes ("gfx1151:xnack-"). Cached per device
 // ordinal like hipdnn_device_wave_size().
 static bool wmmaExtDevice() {
@@ -6417,7 +6680,9 @@ static bool wmmaExtDevice() {
     auto probe = [](int d) {
         hipDeviceProp_t p;
         if (hipGetDeviceProperties(&p, d) != hipSuccess) return false;
-        return std::strncmp(p.gcnArchName, "gfx1151", 7) == 0 &&
+        const bool known = std::strncmp(p.gcnArchName, "gfx1151", 7) == 0 ||
+                           std::strncmp(p.gcnArchName, "gfx1201", 7) == 0;
+        return known &&
                (p.gcnArchName[7] == '\0' || p.gcnArchName[7] == ':');
     };
 
@@ -6583,8 +6848,10 @@ static bool wmmaConfigSupported(const WmmaConfig& c, int N, int K, int gs) {
 // (N=128256). Cached once so LUT validation and the online tuner share it.
 static int dequantMaxGridY() {
     static const int y = [] {
+        int dev = 0;
         hipDeviceProp_t p{};
-        if (hipGetDeviceProperties(&p, 0) != hipSuccess || p.maxGridSize[1] <= 0)
+        if (hipGetDevice(&dev) != hipSuccess ||
+            hipGetDeviceProperties(&p, dev) != hipSuccess || p.maxGridSize[1] <= 0)
             return 65536;
         return p.maxGridSize[1];
     }();
@@ -7138,6 +7405,17 @@ static _Float16* ensureOutColBuffer(int M, int N) {
 // to measure the extended entries on a device whose table does not name them.
 static std::atomic<bool> g_wmma_sweep_extended{false};
 
+// HIPDNN_MATMUL_SWEEP_EXTENDED=1 does the same from the runtime sweep (online
+// mode or a LUT miss), so a device can be measured in the product binary.
+// Latched on first read, off the dispatch path.
+static bool wmmaSweepExtendedEnv() {
+    static const bool on = [] {
+        const char* env = getenv("HIPDNN_MATMUL_SWEEP_EXTENDED");
+        return env && env[0] && std::strcmp(env, "0") != 0;
+    }();
+    return on;
+}
+
 /* b_row_bytes = 0 means the arrival stride, num_groups_k * (group_size/2).
  *
  * A non-zero stride has to be measured with rather than assumed away: a
@@ -7173,7 +7451,8 @@ static int tuneWmmaConfig(
     // on, or when the sweep driver measures them; elsewhere the runtime sweep
     // keeps the original table.
     const bool ext_ok = matmul_lut::extendedConfigsMeasured() ||
-                        g_wmma_sweep_extended.load(std::memory_order_relaxed);
+                        g_wmma_sweep_extended.load(std::memory_order_relaxed) ||
+                        wmmaSweepExtendedEnv();
     auto candidate = [&](int cid) {
         const WmmaConfig& cfg = kWmmaConfigs[cid];
         return wmmaConfigLaunchable(cfg, M, N, K, gs, b_row_bytes) &&
@@ -7645,8 +7924,8 @@ extern "C" int hip_matmul_nbits_u4_wmma_run_config(
 {
     if (cfg < 0 || cfg >= kNumWmmaConfigs || group_size <= 0) return -2;
     // Forced launches serve the extended-entry test and offline measurement,
-    // both gfx1151 only. Elsewhere, including devices whose WMMA kernels
-    // compile to a trap (CDNA, gfx10), it launches nothing.
+    // both gfx1151 and gfx1201 only. Elsewhere, including devices whose WMMA
+    // kernels compile to a trap (CDNA, gfx10), it launches nothing.
     if (!wmmaExtDevice()) return -2;
     const WmmaConfig& c = kWmmaConfigs[cfg];
     if (!c.fused || !wmmaConfigSupported(c, N, K, group_size)) return -2;
@@ -7760,6 +8039,50 @@ extern "C" int hip_matmul_nbits_u4_wmma_padrow(
     return hip_matmul_nbits_u4_wmma_stride(stream, cfg, M, N, K, group_size, A,
                                            lda, dst, scales, zeros, C, ldc,
                                            b_row_bytes);
+}
+
+/* The 128x128 WT2x4 BK32 tile of the dense table (6 waves per EU, see
+ * WMMA_TILE_CASE_WT24): WT_N = 4 gives one warp-column tile per branch, and
+ * each block covers 128 rows x 32 hidden columns of the output.
+ *
+ * B is dequantized into the shared dq+GEMM buffer first, as the !fused configs
+ * do. With K this small every 128-row band re-dequantizes its B tile in the
+ * fused-dequant loop; the separate pass costs ~0.04 ms and saved ~0.8 ms of
+ * ~6.6 ms at M=18397, H=2560, K=320 on gfx1151. */
+extern "C" int hip_matmul_nbits_u4_hc_pre_mix(
+    void* stream, int M, int hidden, int K, int group_size, const void* A,
+    const void* B, const void* scales, const void* streams, void* output,
+    float reduction_scale, void* dequant_scratch)
+{
+    constexpr int kBM = 128, kBN = 128, kWtM = 2, kWtN = 4, kBK = 32;
+    constexpr int kThreads = GEMM_WG_SZ(kBM, kBN, kWtM, kWtN);
+    const int N = kWtN * hidden;
+    // dequant_u4_to_fp16 converts 8 nibbles of one quant group per thread and
+    // indexes rows with grid.y.
+    if (hipdnn_device_is_wave64() || M <= 0 || hidden <= 0 || K % kBK != 0 ||
+        group_size <= 0 || group_size % 8 != 0 || N > dequantMaxGridY())
+        return -1;
+    _Float16* b_fp16 = static_cast<_Float16*>(dequant_scratch);
+    if (!b_fp16) return -1;
+    const int ngk = (K + group_size - 1) / group_size;
+    const int h_per_block = kBN / kWtN;
+    const dim3 grid(static_cast<unsigned>((hidden + h_per_block - 1) / h_per_block),
+                    static_cast<unsigned>((M + kBM - 1) / kBM));
+    const auto s = static_cast<hipStream_t>(stream);
+    (void)hipGetLastError();
+    launchDequant(s, static_cast<const unsigned char*>(B),
+                  static_cast<const _Float16*>(scales), nullptr, b_fp16, N, K,
+                  group_size, ngk);
+    const hipError_t dequantStatus = hipGetLastError();
+    if (dequantStatus != hipSuccess)
+        return static_cast<int>(dequantStatus);
+    hipLaunchKernelGGL(
+        HIP_KERNEL_NAME(MatMulNBitsWMMA_HcPreMix<kBM, kBN, kWtM, kWtN, 6, kBK>),
+        grid, dim3(kThreads), 0, s, M, hidden, K,
+        static_cast<const _Float16*>(A), b_fp16,
+        static_cast<const _Float16*>(streams), static_cast<_Float16*>(output),
+        reduction_scale);
+    return static_cast<int>(hipGetLastError());
 }
 
 /* =======================================================================
@@ -9425,6 +9748,53 @@ static constexpr WmmaConfigU2 kWmmaU2Configs[] = {
 static constexpr int kNumWmmaU2Configs =
     static_cast<int>(sizeof(kWmmaU2Configs) / sizeof(kWmmaU2Configs[0]));
 
+// B2 must validate against its own catalog: a W4 geometry with the same tile
+// size may have different pipeline fields or no corresponding B2 launch.
+static int wmmaU2ConfigFromGeometry(const matmul_lut::WmmaAnswer& g,
+                                   const MatmulNbitsWmmaLutCtx& ctx) {
+    if (ctx.b_row_bytes != 0 || ctx.m < kBlockDim || ctx.k % 32 != 0 ||
+        ctx.gs < 32 || ctx.gs % 32 != 0 || g.ext || g.variant != 0)
+        return -1;
+    for (int cid = 0; cid < kNumWmmaU2Configs; ++cid) {
+        const auto& c = kWmmaU2Configs[cid];
+        if (c.bm != g.bm || c.bn != g.bn || c.swizzle_n != g.swizzle_n ||
+            c.wt_m != g.wt_m || c.wt_n != g.wt_n || c.fused != g.fused ||
+            (c.wt_m == 4 ? 6 : 8) != g.bk)
+            continue;
+        // With N<32 the existing tuner has no BN-eligible candidates and
+        // returns its retained safe default (12). It still bounds N in the
+        // kernel; represent that exact fallback rather than inventing a tile.
+        const bool small_n_default = ctx.n > 0 && ctx.n < 32 && cid == 12;
+        if ((c.bn > ctx.n * 2 && !small_n_default) ||
+            (!c.fused && ctx.n > dequantMaxGridY()))
+            return -1;
+        return cid;
+    }
+    return -1;
+}
+
+static bool matmulNbitsWmmaU2Validator(void* ctx, const matmul_lut::WmmaAnswer& g) {
+    return wmmaU2ConfigFromGeometry(g, *static_cast<MatmulNbitsWmmaLutCtx*>(ctx)) >= 0;
+}
+
+static int matmulNbitsLutWmmaConfigU2(int M, int N, int K, int gs, bool has_zp) {
+    if (!matmulNbitsLutLookupEnabled()) return -1;
+    matmul_lut::Request req;
+    req.phase = matmul_lut::Phase::Prefill;
+    req.bits = 2;
+    req.m = M; req.n = N; req.k = K;
+    req.group_size = gs; req.has_zp = has_zp;
+    MatmulNbitsWmmaLutCtx ctx{M, N, K, gs, 0};
+    const auto r = matmul_lut::resolve(req, matmulNbitsWmmaU2Validator, nullptr, &ctx);
+    if (r.source == matmul_lut::Source::None) return -1;
+    const int cid = wmmaU2ConfigFromGeometry(r.wmma, ctx);
+    if (cid >= 0)
+        MATMUL_NBITS_AUTOTUNE_LOG(
+            "[custom_kernels] LUT hit (src=%d d=%.3f) B2 M=%d N=%d K=%d gs=%d -> config[%d]\n",
+            static_cast<int>(r.source), r.distance, M, N, K, gs, cid);
+    return cid;
+}
+
 template <typename ZPT = unsigned char>
 static void launchWmmaConfigU2(
     int config_id, hipStream_t stream,
@@ -9679,8 +10049,10 @@ static int getOrTuneWmmaConfigU2(
     if (it != wmma_u2_cache.end())
         return it->second;
 
-    int best = tuneWmmaConfigU2<ZPT>(stream, M, N, K, A, lda, B,
-                                     scales, zeros, gs, ngk, C, ldc, has_zp);
+    int best = matmulNbitsLutWmmaConfigU2(M, N, K, gs, has_zp);
+    if (best < 0)
+        best = tuneWmmaConfigU2<ZPT>(stream, M, N, K, A, lda, B,
+                                   scales, zeros, gs, ngk, C, ldc, has_zp);
     wmma_u2_cache[key] = best;
 
     MATMUL_NBITS_AUTOTUNE_LOG(

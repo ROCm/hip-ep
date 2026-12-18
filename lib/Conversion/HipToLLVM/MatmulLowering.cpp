@@ -84,10 +84,8 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
     }
 
     // Compute element size in bytes
-    unsigned elemBits = AType.getElementType().getIntOrFloatBitWidth();
-    Value elemSize = createI64Const(AType.getElementType().isBF16()
-                                        ? -2
-                                        : static_cast<int64_t>(elemBits / 8));
+    Value elemSize = createI64Const(
+        inputType.isBF16() ? -2 : getElementSizeBytes(inputType));
 
     // b_batch_stride: the per-batch stride in elements for the retained flat
     // runtime ABI when batch_count > 1. Two distinct B
