@@ -71,6 +71,11 @@ python3 build.py
 #   --clean                   remove build/ and install/
 ```
 
+Set `HIPDNN_EP_BUILD_PYTORCH=ON` to configure the native Torch dialect targets,
+e.g. `python3 build.py --cmake_extra_defines HIPDNN_EP_BUILD_PYTORCH=ON`. Set
+`HIPDNN_EP_TORCH_MLIR_ARCHIVE` to use a local copy of the pinned source archive
+(useful on hosts without network access). CMake verifies the archive SHA-256.
+
 ### Building ONNX Runtime + OGA from source (for Whisper/VLM models, no prebuilt)
 
 `model_benchmark` has no mechanism for audio or image input, only text-prompt options.
