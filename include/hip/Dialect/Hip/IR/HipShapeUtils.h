@@ -80,6 +80,15 @@ FailureOr<SmallVector<ReassociationIndices>>
 packBroadcastAxes(ArrayRef<int64_t> resultShape,
                   ArrayRef<ArrayRef<int64_t>> operandShapes, int64_t maxRank);
 
+/// Operand of a broadcast packed along `groups`, as packBroadcastAxes chose
+/// them for a result of rank `rank`: a rank-0 operand is returned as is;
+/// otherwise it is right-aligned to `rank` with leading unit dims
+/// (tensor.expand_shape) and collapsed along `groups` (tensor.collapse_shape).
+/// `operand` must be a static ranked tensor of rank <= `rank` that broadcasts
+/// to the result.
+Value packBroadcastOperand(OpBuilder &b, Location loc, Value operand,
+                           int64_t rank, ArrayRef<ReassociationIndices> groups);
+
 /// Return a static index attribute or a folded tensor.dim of source.
 /// The source must be a ranked tensor.
 OpFoldResult reifyDimOrConstant(OpBuilder &b, Location loc, int64_t staticDim,

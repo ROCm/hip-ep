@@ -17,52 +17,12 @@
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/PatternMatch.h"
 
-#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 
 #include <cstdint>
 
 namespace mlir::hip::normalize {
 namespace {
-
-/// Right-align v to rank with leading unit dims (rank-0 passes through), then
-/// collapse it along groups.
-Value packOperand(OpBuilder &b, Location loc, Value v, int64_t rank,
-                  ArrayRef<ReassociationIndices> groups) {
-  auto type = cast<RankedTensorType>(v.getType());
-  if (type.getRank() == 0)
-    return v;
-  if (type.getRank() < rank) {
-    int64_t leadingOnes = rank - type.getRank();
-    SmallVector<int64_t> alignedShape(leadingOnes, 1);
-    llvm::append_range(alignedShape, type.getShape());
-    auto alignedType = RankedTensorType::get(
-        alignedShape, type.getElementType(), type.getEncoding());
-    SmallVector<ReassociationIndices> reassociation;
-    ReassociationIndices first;
-    for (int64_t i = 0; i <= leadingOnes; ++i)
-      first.push_back(i);
-    reassociation.push_back(std::move(first));
-    for (int64_t i = 1; i < type.getRank(); ++i)
-      reassociation.push_back({leadingOnes + i});
-    SmallVector<OpFoldResult> outputShape;
-    for (int64_t dim : alignedShape)
-      outputShape.push_back(b.getIndexAttr(dim));
-    v = tensor::ExpandShapeOp::create(b, loc, alignedType, v, reassociation,
-                                      outputShape);
-    type = alignedType;
-  }
-  SmallVector<int64_t> packedShape;
-  for (const ReassociationIndices &group : groups) {
-    int64_t product = 1;
-    for (int64_t dim : group)
-      product *= type.getDimSize(dim);
-    packedShape.push_back(product);
-  }
-  auto packedType = RankedTensorType::get(packedShape, type.getElementType(),
-                                          type.getEncoding());
-  return tensor::CollapseShapeOp::create(b, loc, packedType, v, groups);
-}
 
 /// A tensor.empty destination is recreated at the packed shape; any other
 /// destination keeps its buffer through a collapse.
@@ -71,7 +31,8 @@ Value packDestination(OpBuilder &b, Location loc, Value output,
                       ArrayRef<ReassociationIndices> groups) {
   if (output.getDefiningOp<tensor::EmptyOp>())
     return tensor::EmptyOp::create(b, loc, packedType.getShape(),
-                                   packedType.getElementType());
+                                   packedType.getElementType(),
+                                   packedType.getEncoding());
   return tensor::CollapseShapeOp::create(b, loc, packedType, output, groups);
 }
 
@@ -109,20 +70,17 @@ struct PackElementwiseRank : public OpRewritePattern<OpTy> {
           op, "no grouping keeps every operand fully broadcast or fully "
               "present");
 
-    SmallVector<int64_t> packedShape;
-    for (const ReassociationIndices &group : *groups) {
-      int64_t product = 1;
-      for (int64_t dim : group)
-        product *= resultType.getDimSize(dim);
-      packedShape.push_back(product);
-    }
-    auto packedType = RankedTensorType::get(
-        packedShape, resultType.getElementType(), resultType.getEncoding());
+    // inferCollapsedType drops the encoding.
+    RankedTensorType collapsed =
+        tensor::CollapseShapeOp::inferCollapsedType(resultType, *groups);
+    auto packedType =
+        RankedTensorType::get(collapsed.getShape(), collapsed.getElementType(),
+                              resultType.getEncoding());
 
     Location loc = op.getLoc();
     int64_t rank = resultType.getRank();
-    Value lhs = packOperand(rewriter, loc, op.getLhs(), rank, *groups);
-    Value rhs = packOperand(rewriter, loc, op.getRhs(), rank, *groups);
+    Value lhs = packBroadcastOperand(rewriter, loc, op.getLhs(), rank, *groups);
+    Value rhs = packBroadcastOperand(rewriter, loc, op.getRhs(), rank, *groups);
     Value init =
         packDestination(rewriter, loc, op.getOutput(), packedType, *groups);
 

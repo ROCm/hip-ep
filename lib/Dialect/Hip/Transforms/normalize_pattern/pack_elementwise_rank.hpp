@@ -4,16 +4,8 @@
  */
 //===- pack_elementwise_rank.hpp - elementwise rank packing ---------------===//
 //
-// hip.add/sub/mul/div/max/min/and/or/equal/less/mod take rank <= 4. One of
-// static rank above 4 becomes the same op on contiguous axis groups, with
-// tensor.collapse_shape around the operands and the destination and
-// tensor.expand_shape around the result:
-//
-//   Before: hip.add ins(tensor<2x3x4x5x6x7xf32>, tensor<2x3x4x5x6x7xf32>)
-//   After:  hip.add ins(tensor<2x3x4x210xf32>, tensor<2x3x4x210xf32>)
-//           tensor.expand_shape -> tensor<2x3x4x5x6x7xf32>
-//
-// A dynamic rank above 4 or a broadcast with no safe grouping stays.
+// Pack a static rank > 4 elementwise hip op to rank <= 4; the hip-normalize
+// pass description has the rules.
 //===----------------------------------------------------------------------===//
 #pragma once
 

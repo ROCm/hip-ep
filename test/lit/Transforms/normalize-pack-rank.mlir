@@ -85,6 +85,21 @@ func.func @min_both_broadcast(%ctx: !hip.context, %A: tensor<2x1x1x5x6xf32>, %B:
 
 // -----
 
+// CHECK-LABEL: func.func @add_rhs_rank1_i32
+// CHECK: tensor.collapse_shape %arg1 {{\[\[}}0], [1], [2, 3], [4]] : tensor<2x3x4x5x6xi32> into tensor<2x3x20x6xi32>
+// CHECK: tensor.expand_shape %arg2 {{\[\[}}0, 1, 2, 3, 4]] output_shape [1, 1, 1, 1, 6] : tensor<6xi32> into tensor<1x1x1x1x6xi32>
+// CHECK: tensor.collapse_shape {{.*}} {{\[\[}}0], [1], [2, 3], [4]] : tensor<1x1x1x1x6xi32> into tensor<1x1x1x6xi32>
+// CHECK: hip.add
+// CHECK-SAME: ins({{.*}} : tensor<2x3x20x6xi32>, tensor<1x1x1x6xi32>) outs({{.*}} : tensor<2x3x20x6xi32>) -> tensor<2x3x20x6xi32>
+// CHECK: tensor.expand_shape {{.*}} {{\[\[}}0], [1], [2, 3], [4]] output_shape [2, 3, 4, 5, 6] : tensor<2x3x20x6xi32> into tensor<2x3x4x5x6xi32>
+func.func @add_rhs_rank1_i32(%ctx: !hip.context, %A: tensor<2x3x4x5x6xi32>, %B: tensor<6xi32>) -> tensor<2x3x4x5x6xi32> {
+  %E = tensor.empty() : tensor<2x3x4x5x6xi32>
+  %Y = hip.add(%ctx) ins(%A, %B : tensor<2x3x4x5x6xi32>, tensor<6xi32>) outs(%E : tensor<2x3x4x5x6xi32>) -> tensor<2x3x4x5x6xi32>
+  return %Y : tensor<2x3x4x5x6xi32>
+}
+
+// -----
+
 // CHECK-LABEL: func.func @and_rhs_rank1_i1
 // CHECK: tensor.empty() : tensor<2x3x20x6xi1>
 // CHECK: hip.and

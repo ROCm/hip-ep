@@ -224,6 +224,34 @@ mlir::hip::packBroadcastAxes(ArrayRef<int64_t> outShape,
   return chosen;
 }
 
+Value mlir::hip::packBroadcastOperand(OpBuilder &b, Location loc, Value operand,
+                                      int64_t rank,
+                                      ArrayRef<ReassociationIndices> groups) {
+  auto type = cast<RankedTensorType>(operand.getType());
+  if (type.getRank() == 0)
+    return operand;
+  if (type.getRank() < rank) {
+    int64_t leadingOnes = rank - type.getRank();
+    SmallVector<int64_t> alignedShape(leadingOnes, 1);
+    llvm::append_range(alignedShape, type.getShape());
+    auto alignedType = RankedTensorType::get(
+        alignedShape, type.getElementType(), type.getEncoding());
+    SmallVector<ReassociationIndices> reassociation;
+    ReassociationIndices first;
+    for (int64_t i = 0; i <= leadingOnes; ++i)
+      first.push_back(i);
+    reassociation.push_back(std::move(first));
+    for (int64_t i = 1; i < type.getRank(); ++i)
+      reassociation.push_back({leadingOnes + i});
+    SmallVector<OpFoldResult> outputShape;
+    for (int64_t dim : alignedShape)
+      outputShape.push_back(b.getIndexAttr(dim));
+    operand = tensor::ExpandShapeOp::create(b, loc, alignedType, operand,
+                                            reassociation, outputShape);
+  }
+  return tensor::CollapseShapeOp::create(b, loc, operand, groups);
+}
+
 namespace mlir::hip::detail {
 
 /// Merge reified operand shapes with the NumPy broadcast rule.
