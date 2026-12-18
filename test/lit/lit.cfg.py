@@ -106,6 +106,10 @@ if getattr(config, "hip_static_plugins", False):
 if getattr(config, "hip_rocmlir", False):
     config.available_features.add("hip_rocmlir")
 
+# The Loom compiler backend (HIP_EP_ENABLE_LOOM) and its toolchain package.
+if getattr(config, "hip_loom", False):
+    config.available_features.add("hip_loom")
+
 # What llama.cpp's ggml path builds (HIPDNN_EP_BUILD_GGML): its tests, and the
 # tools they read the compiled code and the ggml analyses with.
 if getattr(config, "hip_ggml", False):

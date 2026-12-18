@@ -74,6 +74,12 @@ if(ENABLE_ROCMLIRTRITON)
 else()
     set(HIPDNN_ROCMLIR_LIT_FEATURE "False")
 endif()
+# The Loom compiler backend (HIP_EP_ENABLE_LOOM): the `hip_loom` lit feature.
+if(HIP_EP_ENABLE_LOOM)
+    set(HIP_EP_LOOM_LIT_FEATURE "True")
+else()
+    set(HIP_EP_LOOM_LIT_FEATURE "False")
+endif()
 if(CMAKE_CONFIGURATION_TYPES)
     # Multi-config (MSVC): mark the mode as a Python format placeholder so
     # lit.site.cfg.py resolves it at runtime from --param build_mode=<cfg>.

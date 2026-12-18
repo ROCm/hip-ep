@@ -37,6 +37,8 @@ config.hip_ggml = @HIPDNN_GGML_LIT_FEATURE@
 # Whether rocMLIR was built (ENABLE_ROCMLIRTRITON); lit.cfg.py turns this into
 # the `hip_rocmlir` feature.
 config.hip_rocmlir = @HIPDNN_ROCMLIR_LIT_FEATURE@
+# Whether the Loom compiler backend was built (HIP_EP_ENABLE_LOOM).
+config.hip_loom = @HIP_EP_LOOM_LIT_FEATURE@
 
 if "@HIP_EP_RING_ENABLED@" == "1":
     config.available_features.add("ring-gqa")
