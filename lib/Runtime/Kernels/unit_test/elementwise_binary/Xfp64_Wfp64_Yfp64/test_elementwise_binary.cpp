@@ -642,6 +642,21 @@ struct Options {
   bool seed_set = false;
 };
 
+constexpr int64_t kMaxVolume = int64_t{1} << 28;
+
+// True when the volume is at most kMaxVolume. Checks before each multiply so
+// extents whose product exceeds int64_t are rejected instead of overflowing.
+bool volume_in_range(const Shape4& s) {
+  int64_t v = 1;
+  for (int64_t extent : s.d) {
+    if (extent > kMaxVolume / v) {
+      return false;
+    }
+    v *= extent;
+  }
+  return true;
+}
+
 // "NxCxHxW", each extent in [1, 2^20] and the volume at most 2^28.
 Shape4 parse_shape(const std::string& text, const char* name) {
   Shape4 s{};
@@ -656,7 +671,7 @@ Shape4 parse_shape(const std::string& text, const char* name) {
         int64_t{1} << 20);
     start = x + 1;
   }
-  if (s.volume() > (int64_t{1} << 28)) {
+  if (!volume_in_range(s)) {
     throw std::invalid_argument(std::string(name) + " volume is too large");
   }
   return s;
@@ -706,7 +721,7 @@ Options parse_options(int argc, char** argv) {
     }
   }
   const Shape4 out = broadcast_shape(o.lhs, o.rhs);
-  if (out.volume() > (int64_t{1} << 28)) {
+  if (!volume_in_range(out)) {
     throw std::invalid_argument("output volume is too large");
   }
   if (!o.seed_set) {
