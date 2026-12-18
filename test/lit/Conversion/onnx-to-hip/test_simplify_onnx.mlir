@@ -29,6 +29,7 @@
 // ============================================================================
 
 // RUN: hip-mlir-opt --simplify-onnx %s | FileCheck %s
+// RUN: hip-mlir-opt --simplify-onnx=demote-f64=false %s | FileCheck %s --check-prefix=KEEP
 
 module {
   // -------------------------------------------------------------------------
@@ -129,6 +130,11 @@ module {
   // CHECK: "onnx.Sqrt"({{.*}}) : (tensor<2x1xf32>) -> tensor<2x1xf32>
   // CHECK: "onnx.Div"({{.*}}) : (tensor<2x8xf32>, tensor<2x1xf32>) -> tensor<2x8xf32>
   // CHECK: "onnx.Cast"(%{{.*}}) {to = 10 : si64} : (tensor<2x8xf32>) -> tensor<2x8xf16>
+
+  // KEEP-LABEL: func.func @demote_f64_body
+  // KEEP: "onnx.Constant"() {value = dense<2.000000e+00> : tensor<f64>} : () -> tensor<f64>
+  // KEEP: "onnx.Cast"(%{{.*}}) {to = 11 : si64} : (tensor<2x8xf16>) -> tensor<2x8xf64>
+  // KEEP: "onnx.Div"({{.*}}) : (tensor<2x8xf64>, tensor<2x1xf64>) -> tensor<2x8xf64>
 
   // -------------------------------------------------------------------------
   // Case 6: an f32 -> f64 -> f32 round trip collapses: both casts become
