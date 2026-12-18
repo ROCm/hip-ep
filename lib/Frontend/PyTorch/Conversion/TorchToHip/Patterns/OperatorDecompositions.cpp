@@ -160,7 +160,31 @@ class WeightNormOperatorLowering
                                          "g does not broadcast with the norm");
 
     Location loc = op.getLoc();
-    Value squared = Torch::AtenMulTensorOp::create(rewriter, loc, vType, v, v);
+    // Squares of FP16 values overflow at 256, so normalize in FP32 and round
+    // once at the end instead of only widening the reduction.
+    auto resultType = cast<Torch::ValueTensorType>(op->getResult(0).getType());
+    bool widen = vType.getDtype().isF16();
+    Type f32 = rewriter.getF32Type();
+    auto asWork = [&](Torch::ValueTensorType type) {
+      return widen ? Torch::ValueTensorType::get(type.getContext(),
+                                                 type.getSizes(), f32)
+                   : type;
+    };
+    // ScalarType codes: 5 is Half, 6 is Float.
+    auto toDtype = [&](Value tensor, Torch::ValueTensorType type,
+                       int64_t code) -> Value {
+      return Torch::AtenToDtypeOp::create(
+          rewriter, loc, type, tensor, torchInt(rewriter, loc, code),
+          torchBool(rewriter, loc, false), torchBool(rewriter, loc, false),
+          torchNone(rewriter, loc));
+    };
+    Torch::ValueTensorType workV = asWork(vType);
+    Torch::ValueTensorType workG = asWork(gType);
+    if (widen) {
+      v = toDtype(v, workV, 6);
+      g = toDtype(g, workG, 6);
+    }
+    Value squared = Torch::AtenMulTensorOp::create(rewriter, loc, workV, v, v);
     Value sum = squared;
     if (!axes.empty()) {
       SmallVector<Value> axisValues;
@@ -169,14 +193,16 @@ class WeightNormOperatorLowering
       Value axisList = Torch::PrimListConstructOp::create(
           rewriter, loc, intListType(rewriter.getContext()), axisValues);
       sum = Torch::AtenSumDimIntListOp::create(
-          rewriter, loc, withSizes(vType, sumSizes), squared, axisList,
+          rewriter, loc, withSizes(workV, sumSizes), squared, axisList,
           torchBool(rewriter, loc, true), torchNone(rewriter, loc));
     }
     Value norm = Torch::AtenSqrtOp::create(rewriter, loc, sum.getType(), sum);
     Value scale = Torch::AtenDivTensorOp::create(
-        rewriter, loc, withSizes(gType, scaleSizes), g, norm);
-    Value out = Torch::AtenMulTensorOp::create(
-        rewriter, loc, op->getResult(0).getType(), v, scale);
+        rewriter, loc, withSizes(workG, scaleSizes), g, norm);
+    Value out = Torch::AtenMulTensorOp::create(rewriter, loc,
+                                               asWork(resultType), v, scale);
+    if (widen)
+      out = toDtype(out, resultType, 5);
     rewriter.replaceOp(op, out);
     return success();
   }

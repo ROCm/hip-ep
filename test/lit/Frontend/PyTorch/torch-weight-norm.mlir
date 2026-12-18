@@ -40,6 +40,18 @@
 // CHECK: hip.mul([[CTX]]) ins({{.*}}, {{.*}} : tensor<5xf32>, tensor<5xf32>) outs({{.*}} : tensor<5xf32>) -> tensor<5xf32>
 // CHECK: return {{.*}} : tensor<5xf32>
 // CHECK-NOT: torch.
+// CHECK-LABEL: func.func @half(
+// CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context
+// CHECK: hip.cast([[CTX]]) ins({{.*}} : tensor<1x2xf16>) outs({{.*}} : tensor<1x2xf32>) {to = 1 : i64} : tensor<1x2xf32>
+// CHECK: hip.cast([[CTX]]) ins({{.*}} : tensor<1x1xf16>) outs({{.*}} : tensor<1x1xf32>) {to = 1 : i64} : tensor<1x1xf32>
+// CHECK: hip.mul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2xf32>, tensor<1x2xf32>) outs({{.*}} : tensor<1x2xf32>) -> tensor<1x2xf32>
+// CHECK: hip.reduce_sum([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2xf32>, tensor<1xi64>) outs({{.*}} : tensor<1x1xf32>) {reduced_axes = array<i64: 1>} : tensor<1x1xf32>
+// CHECK: hip.sqrt([[CTX]]) ins({{.*}} : tensor<1x1xf32>) outs({{.*}} : tensor<1x1xf32>) : tensor<1x1xf32>
+// CHECK: hip.div([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x1xf32>, tensor<1x1xf32>) outs({{.*}} : tensor<1x1xf32>) : tensor<1x1xf32>
+// CHECK: hip.mul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2xf32>, tensor<1x1xf32>) outs({{.*}} : tensor<1x2xf32>) -> tensor<1x2xf32>
+// CHECK: hip.cast([[CTX]]) ins({{.*}} : tensor<1x2xf32>) outs({{.*}} : tensor<1x2xf16>) {to = 10 : i64} : tensor<1x2xf16>
+// CHECK: return {{.*}} : tensor<1x2xf16>
+// CHECK-NOT: torch.
 
 module {
   func.func @dim0(%v: !torch.vtensor<[4,3,2],f32>, %g: !torch.vtensor<[4,1,1],f32>) -> !torch.vtensor<[4,3,2],f32> {
@@ -61,5 +73,11 @@ module {
     %dim = torch.constant.int 0
     %out = torch.operator "torch.aten._weight_norm"(%v, %g, %dim) : (!torch.vtensor<[5],f32>, !torch.vtensor<[5],f32>, !torch.int) -> !torch.vtensor<[5],f32>
     return %out : !torch.vtensor<[5],f32>
+  }
+  // FP16 squares overflow at 256, so the norm is formed in FP32.
+  func.func @half(%v: !torch.vtensor<[1,2],f16>, %g: !torch.vtensor<[1,1],f16>) -> !torch.vtensor<[1,2],f16> {
+    %dim = torch.constant.int 0
+    %out = torch.operator "torch.aten._weight_norm"(%v, %g, %dim) : (!torch.vtensor<[1,2],f16>, !torch.vtensor<[1,1],f16>, !torch.int) -> !torch.vtensor<[1,2],f16>
+    return %out : !torch.vtensor<[1,2],f16>
   }
 }
