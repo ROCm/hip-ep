@@ -7,7 +7,9 @@
  *   y = scale[c] * (x - mean[c]) * rsqrt(var[c] + epsilon) + bias[c]
  *
  * Mean and variance are the supplied per-channel vectors, not reduced from
- * the input. Layout is (N, C, spatial) row-major. One block per (n, c) row.
+ * the input. Layout is (N, C, spatial) row-major. A row of at least one block
+ * of elements gets one block per (n, c) row; a shorter row gets one thread per
+ * element, so a rank-2 (N, C) input does not launch a block per element.
  */
 
 #include "hip_custom_kernels.h"
@@ -118,6 +120,58 @@ __global__ void hip_batch_norm_kernel(
   }
 }
 
+template <typename T>
+__global__ void hip_batch_norm_flat_kernel(
+    const T *__restrict__ input, const T *__restrict__ scale,
+    const T *__restrict__ bias, const T *__restrict__ mean,
+    const T *__restrict__ variance, T *__restrict__ output, int64_t total,
+    int64_t channels, int64_t spatial, float epsilon) {
+  using Tr = BatchNormTraits<T>;
+  using Compute = typename Tr::Compute;
+
+  int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= total)
+    return;
+
+  int64_t channel = (index / spatial) % channels;
+  Compute inv_std = Tr::rsqrt_fn(Tr::load(variance[channel]) +
+                                 static_cast<Compute>(epsilon));
+  output[index] =
+      Tr::store((Tr::load(input[index]) - Tr::load(mean[channel])) * inv_std *
+                    Tr::load(scale[channel]) +
+                Tr::load(bias[channel]));
+}
+
+// A row shorter than a block would leave most threads of its block idle, so it
+// is split by element instead.
+template <typename T>
+static void launch_batch_norm(hipStream_t stream, const void *input,
+                              const void *scale, const void *bias,
+                              const void *mean, const void *variance,
+                              void *output, int64_t n, int64_t c,
+                              int64_t spatial, float epsilon) {
+  const T *x = static_cast<const T *>(input);
+  const T *s = static_cast<const T *>(scale);
+  const T *b = static_cast<const T *>(bias);
+  const T *m = static_cast<const T *>(mean);
+  const T *v = static_cast<const T *>(variance);
+  T *y = static_cast<T *>(output);
+
+  if (spatial < kBatchNormBlockSize) {
+    int64_t total = n * c * spatial;
+    dim3 grid(static_cast<unsigned int>(
+        (total + kBatchNormBlockSize - 1) / kBatchNormBlockSize));
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_batch_norm_flat_kernel<T>), grid,
+                       dim3(kBatchNormBlockSize), 0, stream, x, s, b, m, v, y,
+                       total, c, spatial, epsilon);
+    return;
+  }
+  hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_batch_norm_kernel<T, T>),
+                     dim3(static_cast<unsigned int>(n * c)),
+                     dim3(kBatchNormBlockSize), 0, stream, x, s, b, m, v, y,
+                     n * c, c, spatial, epsilon, HipNoQdqIo{});
+}
+
 extern "C" int hip_batch_norm(void *stream, const void *input,
                               const void *scale, const void *bias,
                               const void *mean, const void *variance,
@@ -127,9 +181,6 @@ extern "C" int hip_batch_norm(void *stream, const void *input,
     return 0;
 
   hipStream_t hip_stream = static_cast<hipStream_t>(stream);
-  int64_t outer = n * c;
-  dim3 grid(static_cast<unsigned int>(outer));
-  dim3 block(kBatchNormBlockSize);
 
   (void)hipGetLastError();
 
@@ -139,43 +190,18 @@ extern "C" int hip_batch_norm(void *stream, const void *input,
       hip_dtype, (long long)n, (long long)c, (long long)spatial, epsilon);
 
   if (hip_dtype == HIP_DTYPE_FLOAT16) {
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_batch_norm_kernel<__half, __half>), grid,
-                       block, 0, hip_stream, static_cast<const __half *>(input),
-                       static_cast<const __half *>(scale),
-                       static_cast<const __half *>(bias),
-                       static_cast<const __half *>(mean),
-                       static_cast<const __half *>(variance),
-                       static_cast<__half *>(output), outer, c, spatial,
-                       epsilon, HipNoQdqIo{});
+    launch_batch_norm<__half>(hip_stream, input, scale, bias, mean, variance,
+                              output, n, c, spatial, epsilon);
   } else if (hip_dtype == HIP_DTYPE_BFLOAT16) {
-    hipLaunchKernelGGL(
-        HIP_KERNEL_NAME(hip_batch_norm_kernel<__hip_bfloat16, __hip_bfloat16>), grid, block, 0,
-        hip_stream, static_cast<const __hip_bfloat16 *>(input),
-        static_cast<const __hip_bfloat16 *>(scale),
-        static_cast<const __hip_bfloat16 *>(bias),
-        static_cast<const __hip_bfloat16 *>(mean),
-        static_cast<const __hip_bfloat16 *>(variance),
-        static_cast<__hip_bfloat16 *>(output), outer, c, spatial, epsilon,
-        HipNoQdqIo{});
+    launch_batch_norm<__hip_bfloat16>(hip_stream, input, scale, bias, mean,
+                                      variance, output, n, c, spatial,
+                                      epsilon);
   } else if (hip_dtype == HIP_DTYPE_FLOAT32) {
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_batch_norm_kernel<float, float>), grid,
-                       block, 0, hip_stream, static_cast<const float *>(input),
-                       static_cast<const float *>(scale),
-                       static_cast<const float *>(bias),
-                       static_cast<const float *>(mean),
-                       static_cast<const float *>(variance),
-                       static_cast<float *>(output), outer, c, spatial,
-                       epsilon, HipNoQdqIo{});
+    launch_batch_norm<float>(hip_stream, input, scale, bias, mean, variance,
+                             output, n, c, spatial, epsilon);
   } else if (hip_dtype == HIP_DTYPE_FLOAT64) {
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_batch_norm_kernel<double, double>), grid,
-                       block, 0, hip_stream,
-                       static_cast<const double *>(input),
-                       static_cast<const double *>(scale),
-                       static_cast<const double *>(bias),
-                       static_cast<const double *>(mean),
-                       static_cast<const double *>(variance),
-                       static_cast<double *>(output), outer, c, spatial,
-                       epsilon, HipNoQdqIo{});
+    launch_batch_norm<double>(hip_stream, input, scale, bias, mean, variance,
+                              output, n, c, spatial, epsilon);
   } else {
     fprintf(stderr, "[custom_kernels] hip_batch_norm: unsupported dtype=%d\n",
             hip_dtype);
@@ -191,7 +217,8 @@ extern "C" int hip_batch_norm(void *stream, const void *input,
 }
 
 // The same with quantized I/O: `input` and `output` hold codes of hip_dtype;
-// scale, bias, mean and variance are fp32.
+// scale, bias, mean and variance are fp32. Codes take the row kernel for
+// every row length.
 extern "C" int hip_batch_norm_qdq(void *stream, const void *input,
                                   const void *scale, const void *bias,
                                   const void *mean, const void *variance,

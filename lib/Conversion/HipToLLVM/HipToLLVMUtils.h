@@ -121,7 +121,9 @@ inline constexpr const char *kWrapTranspose = "wrap_transpose";
 inline constexpr const char *kWrapGather = "wrap_gather";
 inline constexpr const char *kWrapGatherFromFile = "wrap_gather_from_file";
 inline constexpr const char *kWrapGatherElements = "wrap_gather_elements";
-inline constexpr const char *kWrapTopK = "wrap_top_k";
+// New graphs call this. `wrap_top_k` keeps the previous signature so cached
+// and EPContext bitcode still resolves.
+inline constexpr const char *kWrapTopK = "wrap_top_k_kvalue";
 inline constexpr const char *kWrapRandomNormalLike = "wrap_random_normal_like";
 inline constexpr const char *kWrapArgMax = "wrap_arg_max";
 inline constexpr const char *kWrapScatterElements = "wrap_scatter_elements";

@@ -33,11 +33,19 @@ using namespace mlir;
 using namespace mlir::hip;
 
 #include "hip/Dialect/Hip/IR/HipDialect.cpp.inc"
+#include "hip/Dialect/Hip/IR/HipEnums.cpp.inc"
+
+#define GET_ATTRDEF_CLASSES
+#include "hip/Dialect/Hip/IR/HipAttrs.cpp.inc"
 
 void HipDialect::initialize() {
   addTypes<
 #define GET_TYPEDEF_LIST
 #include "hip/Dialect/Hip/IR/HipTypes.cpp.inc"
+      >();
+  addAttributes<
+#define GET_ATTRDEF_LIST
+#include "hip/Dialect/Hip/IR/HipAttrs.cpp.inc"
       >();
   addOperations<
 #define GET_OP_LIST
@@ -3772,6 +3780,19 @@ MutableOperandRange ReduceMinOp::getDpsInitsMutable() {
 void ReduceMinOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+//===----------------------------------------------------------------------===//
+// PackedMatmulOp
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange PackedMatmulOp::getDpsInitsMutable() {
+  return getOutputMutable();
+}
+
+void PackedMatmulOp::getEffects(
+    SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
   emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
 }
 

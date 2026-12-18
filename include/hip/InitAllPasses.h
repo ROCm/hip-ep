@@ -195,9 +195,10 @@ inline void registerAllPasses() {
     mlir::hip::registerHipPasses();
     mlir::hip::registerHipPipelines();
 
-    // Conversion passes (convert-onnx-to-hip, convert-hip-to-llvm);
-    // onnx-loop-outline and its sibling onnx-if-outline are hand-written, not
-    // in the .td set, so they are registered separately below.
+    // Conversion passes (convert-onnx-to-hip; convert-hip-to-llvm is a HIP
+    // pass); onnx-loop-outline and its sibling onnx-if-outline are
+    // hand-written, not in the .td set, so they are registered separately
+    // below.
     registerConversionPasses();
 #ifdef HIPDNN_EP_BUILD_GGML
     // ggml-symbolize-shapes, convert-ggml-to-hip.

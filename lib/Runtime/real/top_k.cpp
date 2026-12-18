@@ -186,10 +186,11 @@ int host_top_k(hipStream_t stream, const void *x, void *values, void *indices,
 
 } // namespace
 
-int wrap_top_k(RuntimeState *state, void *x, void *k, void *values,
-               void *indices, int64_t axis, int64_t largest, int64_t sorted,
-               int64_t rank, const int64_t *x_shape, int64_t num_elements,
-               int64_t data_type) {
+int wrap_top_k_kvalue(RuntimeState *state, void *x, void *k, int64_t k_value,
+                      void *values, void *indices, int64_t axis,
+                      int64_t largest, int64_t sorted, int64_t rank,
+                      const int64_t *x_shape, int64_t num_elements,
+                      int64_t data_type) {
   OP_PROFILE(
       "top_k",
       [&] {
@@ -208,7 +209,8 @@ int wrap_top_k(RuntimeState *state, void *x, void *k, void *values,
     return status;
   };
 
-  if (!state || !x || !k || !values || !indices || !x_shape) {
+  const bool k_known = k_value >= 0;
+  if (!state || !x || (!k_known && !k) || !values || !indices || !x_shape) {
     RUNTIME_DEBUG_LOG("[REAL] wrap_top_k: null argument\n");
     return finish(-1);
   }
@@ -220,19 +222,24 @@ int wrap_top_k(RuntimeState *state, void *x, void *k, void *values,
     return finish(-1);
   }
 
-  int64_t k_val = 0;
   void *stream = hipdnn_ep_state_get_stream(state);
-  hipError_t err = hipMemcpy(&k_val, k, sizeof(int64_t), hipMemcpyDeviceToHost);
-  if (err != hipSuccess) {
-    fprintf(stderr, "[REAL] wrap_top_k: failed to read K: %s\n",
-            hipGetErrorString(err));
-    return finish(-1);
-  }
-  err = hipStreamSynchronize(static_cast<hipStream_t>(stream));
-  if (err != hipSuccess) {
-    fprintf(stderr, "[REAL] wrap_top_k: stream sync failed: %s\n",
-            hipGetErrorString(err));
-    return finish(-1);
+  int64_t k_val = k_value;
+  if (!k_known) {
+    // K is computed on the device, so the host must read it. The readback
+    // waits for the stream, which a compile-time K avoids.
+    hipError_t err =
+        hipMemcpy(&k_val, k, sizeof(int64_t), hipMemcpyDeviceToHost);
+    if (err != hipSuccess) {
+      fprintf(stderr, "[REAL] wrap_top_k: failed to read K: %s\n",
+              hipGetErrorString(err));
+      return finish(-1);
+    }
+    err = hipStreamSynchronize(static_cast<hipStream_t>(stream));
+    if (err != hipSuccess) {
+      fprintf(stderr, "[REAL] wrap_top_k: stream sync failed: %s\n",
+              hipGetErrorString(err));
+      return finish(-1);
+    }
   }
 
   auto run_on_host = [&] {
@@ -270,4 +277,15 @@ int wrap_top_k(RuntimeState *state, void *x, void *k, void *values,
   return finish(hip_top_k(stream, x, values, indices, axis, largest, sorted,
                           rank, x_shape, k_val, hip_dtype, workspace,
                           workspace_bytes));
+}
+
+int wrap_top_k(RuntimeState *state, void *x, void *k, void *values,
+               void *indices, int64_t axis, int64_t largest, int64_t sorted,
+               int64_t rank, const int64_t *x_shape, int64_t num_elements,
+               int64_t data_type) {
+  // Bitcode compiled before k_value existed. It has no compile-time K, so the
+  // runtime reads k. The argument order matches that bitcode.
+  return wrap_top_k_kvalue(state, x, k, /*k_value=*/-1, values, indices, axis,
+                           largest, sorted, rank, x_shape, num_elements,
+                           data_type);
 }
