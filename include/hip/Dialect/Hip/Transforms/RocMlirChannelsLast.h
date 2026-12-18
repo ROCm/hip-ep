@@ -76,6 +76,13 @@ struct RocMlirChannelsLastOptions {
   // present, are reordered). Its edge's producer is named "hip.resize@<n>".
   // Off: a resize ends every chain.
   bool resizeCarrier = false;
+  // A hip.pool is a carrier too when it is in the class that has a
+  // channels-last kernel: a static K x K stride-K average or max pool
+  // without padding, K 2 or 4 (PoolOp::getChannelsLastClassKernel). The op
+  // gets `channels_last = 1`; the kernel reduces the same elements in the
+  // same order, so the values do not change. Its edge's producer is named
+  // "hip.pool@<n>". Off: a pool ends every chain.
+  bool poolCarrier = false;
   // A reader that absorbed a nearest integer upsample of a rewritten tensor
   // reads it through a repeat view (expand_shape, hip.expand,
   // collapse_shape). On: the view is rebuilt on the channels-last argument

@@ -215,6 +215,16 @@ bool isCarrierResize(ResizeOp resize) {
   return true;
 }
 
+// Whether `pool` can carry a channels-last tensor: a channels-first pool in
+// the class that has a channels-last kernel (a static K x K stride-K AVERAGE
+// or MAX pool without padding, PoolOp::getChannelsLastClassKernel). The
+// kernel reduces the same K * K elements per channel in the same order, so
+// the carrier changes no value.
+bool isCarrierPool(PoolOp pool) {
+  return pool->getNumResults() == 1 && pool.getChannelsLast() == 0 &&
+         pool.getChannelsLastClassKernel() != 0;
+}
+
 // The tensor a carrier reads and keeps the layout of, null when `op` is not
 // a carrier op. It is operand 1 of the op (after the context).
 Value carrierInput(Operation *op) {
@@ -222,6 +232,8 @@ Value carrierInput(Operation *op) {
     return pad.getData();
   if (auto resize = dyn_cast<ResizeOp>(op))
     return resize.getInput();
+  if (auto pool = dyn_cast<PoolOp>(op))
+    return pool.getInput();
   return nullptr;
 }
 
@@ -256,6 +268,8 @@ bool isProducer(Operation *op, unsigned index, const KernelIndex &kernels,
     return options.padCarrier && carrierPads(pad);
   if (auto resize = dyn_cast<ResizeOp>(op))
     return options.resizeCarrier && isCarrierResize(resize);
+  if (auto pool = dyn_cast<PoolOp>(op))
+    return options.poolCarrier && isCarrierPool(pool);
   return false;
 }
 
@@ -563,6 +577,11 @@ void rewrite(Operation *producer, unsigned index, bool commuteViews,
       resize.setScalesAttr(builder.getArrayAttr(permutedScales));
     }
     resize.getOutputMutable().assign(init);
+  } else if (auto pool = dyn_cast<PoolOp>(producer)) {
+    // A carrier pool reduces the same windows on the tensor as it is stored:
+    // the channels-last kernel. Its window attributes are spatial and stay.
+    pool.setChannelsLastAttr(builder.getI64IntegerAttr(1));
+    pool.getOutputsMutable().assign(init);
   } else {
     // Producer kernel: return the NHWC transpose, into a fresh NHWC
     // destination.
@@ -695,6 +714,7 @@ public:
     options.winogradStore = winogradStore;
     options.padCarrier = padCarrier;
     options.resizeCarrier = resizeCarrier;
+    options.poolCarrier = poolCarrier;
     options.winogradLoadMaxChannels = winogradLoadMaxChannels;
     options.commuteViews = commuteViews;
     applyRocMlirChannelsLast(

@@ -363,6 +363,72 @@ def _winograd_load_model(kind, cin, mid, cout, h, w):
     return model, feeds
 
 
+def _pool_chain_model(cin, mid, cout, h, w, pool, k):
+    """conv -> LeakyRelu -> k x k stride-k AveragePool / MaxPool -> conv (an encoder step)."""
+    rng = np.random.default_rng(41)
+
+    def weights(co, ci):
+        return (rng.standard_normal((co, ci, 3, 3)) / np.sqrt(ci * 9)).astype(np.float16)
+
+    inits = [
+        numpy_helper.from_array(weights(mid, cin), "w0"),
+        numpy_helper.from_array(rng.uniform(-0.1, 0.1, (mid,)).astype(np.float16), "b0"),
+        numpy_helper.from_array(weights(cout, mid), "w1"),
+        numpy_helper.from_array(rng.uniform(-0.1, 0.1, (cout,)).astype(np.float16), "b1"),
+    ]
+    nodes = [
+        helper.make_node("Conv", ["x", "w0", "b0"], ["c0"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]),
+        helper.make_node("LeakyRelu", ["c0"], ["a"], alpha=0.1),
+        helper.make_node(pool, ["a"], ["p"], kernel_shape=[k, k], strides=[k, k]),
+        helper.make_node("Conv", ["p", "w1", "b1"], ["y"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]),
+    ]
+    model = make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, cin, h, w])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1, cout, h // k, w // k])],
+        initializers=inits,
+    )
+    feeds = [rng.uniform(-1, 1, (1, cin, h, w)).astype(np.float16)]
+    return model, feeds
+
+
+class TestChannelsLastPoolCarrier:
+    """A K x K stride-K average or max hip.pool between two convs carries the NHWC tensor (channels_last = 1): the
+    NHWC kernel reduces the same elements in the same order as the NCHW one."""
+
+    @pytest.mark.parametrize("pool,k", [("AveragePool", 2), ("MaxPool", 2), ("AveragePool", 4), ("MaxPool", 4)])
+    @pytest.mark.parametrize(
+        "cin,mid,cout,h,w",
+        [
+            (8, 32, 16, 32, 48),
+            (8, 16, 16, 32, 32),  # K = 2: the pooled 1x16x16x16 tensor has equal NHWC and NCHW types
+            (8, 24, 16, 24, 40),  # C % 16 == 8
+        ],
+    )
+    def test_pool_carrier_matches_nchw(self, model_runner, monkeypatch, tmp_path, pool, k, cin, mid, cout, h, w):
+        model, feeds = _pool_chain_model(cin, mid, cout, h, w, pool, k)
+        monkeypatch.setenv("HIPDNN_EP_WINOGRAD", "0")
+        monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "16")
+        outputs = {}
+        for carriers in ("pad", "pad,pool"):
+            report = tmp_path / f"fusion_pool_{carriers.replace(',', '_')}.jsonl"
+            monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CL_CARRIERS", carriers)
+            monkeypatch.setenv("HIPDNN_EP_ROCMLIR_FUSION_REPORT", str(report))
+            name = f"cl_pool_{pool}_{k}_{carriers.replace(',', '_')}_{mid}_{h}x{w}"
+            actual, expected = model_runner.run_sample(model, feeds, name=name)
+            compare_outputs(actual, expected, atol=2e-2, rtol=2e-2)
+            outputs[carriers] = (actual[0], _kernel_transposes(report) if report.exists() else None)
+        on, off = outputs["pad,pool"], outputs["pad"]
+        if on[1] is not None:
+            print(f"kernel transposes: pool carrier off {off[1]}, on {on[1]}")
+            # On: producer store view + reader load view. Off: the pool reads the producer's NCHW result.
+            assert off[1] == 0, "a pool carried the chain without the pool kind"
+            assert on[1] == 2, "the pool did not carry the chain"
+        rel = _rel_l2(on[0], off[0])
+        print(f"pool carrier vs NCHW ({pool} {k}): rel_l2 {rel:.3e}, bitwise {np.array_equal(on[0], off[0])}")
+        assert rel <= 1e-3, f"the pool carrier moved the output: rel_l2 {rel:.3e}"
+
+
 class TestWinogradNhwcLoad:
     """HIPDNN_EP_WINOGRAD_NHWC_LOAD: a Winograd conv loads an NHWC edge with one vector load per tile position.
     Per channel the operands are those of the NCHW load, so the Winograd conv itself is bitwise equal."""

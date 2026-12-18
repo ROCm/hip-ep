@@ -2244,6 +2244,15 @@ HIP_KERNEL_API int hip_reduce_l2(
  * HIP_DTYPE_UINT8 are MaxPool only (integer compare, no float cast).
  * Returns: 0 on success, non-zero on failure.
  */
+/*
+ * Channels-last tiling pool: AVERAGE or MAX (the `mode` values of hip_pool) over K x K windows with stride K, no padding and no
+ * dilation, K 2 or 4, on input [N, H, W, C] (H and W multiples of K) into output [N, H / K, W / K, C]. The values are those of
+ * hip_pool on the channels-first tensor. Supported hip_dtypes: HIP_DTYPE_FLOAT32, HIP_DTYPE_FLOAT16, HIP_DTYPE_BFLOAT16.
+ * Returns: 0 on success, non-zero on failure.
+ */
+HIP_KERNEL_API int hip_pool_tile_nhwc(void* stream, const void* input, void* output, int hip_dtype, int mode,
+                                      int64_t N, int64_t H, int64_t W, int64_t C, int64_t K);
+
 HIP_KERNEL_API int hip_pool(
     void* stream,
     const void* input,

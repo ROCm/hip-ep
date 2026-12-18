@@ -580,6 +580,10 @@ def RocMlirChannelsLastPass
     Option<"padCarrier", "pad-carrier", "bool", /*default=*/"false",
            "A hip.pad with compile-time pads between chain members reads "
            "and writes channels-last">,
+    Option<"poolCarrier", "pool-carrier", "bool", /*default=*/"false",
+           "A K x K stride-K average or max hip.pool without padding (K 2 "
+           "or 4) between chain members reads and writes channels-last "
+           "(channels_last = 1)">,
     Option<"resizeCarrier", "resize-carrier", "bool", /*default=*/"false",
            "A static hip.resize of H and W between chain members reads and "
            "writes channels-last">,

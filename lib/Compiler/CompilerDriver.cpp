@@ -273,19 +273,22 @@ std::string winogradViewRead() {
 }
 
 // HIPDNN_EP_ROCMLIR_CL_CARRIERS: a comma-separated list of the carrier kinds
-// of the channels-last chains ("pad", "resize", and "view" for the absorbed
-// nearest-upsample view of a reader), or "1" / "all" for every kind. Unset,
-// empty or "0": none, a carrier op ends the chain as without the variable.
+// of the channels-last chains ("pad", "resize", "pool", and "view" for the
+// absorbed nearest-upsample view of a reader), or "1" / "all" for every kind.
+// Unset, empty or "0": none, a carrier op ends the chain as without the
+// variable.
 struct ChannelsLastCarriers {
   bool pad = false;
   bool resize = false;
   bool view = false;
+  bool pool = false;
   // The kinds that are on, for the artifact target: "pad", "pad.view", ...
   std::string tag() const {
     std::string kinds;
     for (auto [on, name] : {std::pair<bool, const char *>{pad, "pad"},
                             {resize, "resize"},
-                            {view, "view"}})
+                            {view, "view"},
+                            {pool, "pool"}})
       if (on)
         kinds += (kinds.empty() ? "" : ".") + std::string(name);
     return kinds;
@@ -302,6 +305,7 @@ ChannelsLastCarriers channelsLastCarriers() {
     carriers.pad |= all || kind.equals_insensitive("pad");
     carriers.resize |= all || kind.equals_insensitive("resize");
     carriers.view |= all || kind.equals_insensitive("view");
+    carriers.pool |= all || kind.equals_insensitive("pool");
   }
   return carriers;
 }
@@ -812,6 +816,7 @@ bool CompilerDriver::runMLIRPasses(
       layoutOptions.resizeCarrier =
           channelsLast.minSpatial > 0 && carriers.resize;
       layoutOptions.commuteViews = channelsLast.minSpatial > 0 && carriers.view;
+      layoutOptions.poolCarrier = channelsLast.minSpatial > 0 && carriers.pool;
       if (channelsLast.gated && channelsLast.minSpatial > 0) {
         const std::string arch = fuseOpts.arch;
         const bool verbose = hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE");
@@ -900,6 +905,7 @@ bool CompilerDriver::runMLIRPasses(
         channelsLastPass.winogradLoadMaxChannels =
             layoutOptions.winogradLoadMaxChannels;
         channelsLastPass.resizeCarrier = layoutOptions.resizeCarrier;
+        channelsLastPass.poolCarrier = layoutOptions.poolCarrier;
         channelsLastPass.commuteViews = layoutOptions.commuteViews;
         mlir::hip::addRocMlirFusionPasses(fusePm, fuseOpts, fusionReportPath,
                                           winograd, attentionOpts,
