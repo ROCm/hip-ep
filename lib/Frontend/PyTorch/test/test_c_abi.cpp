@@ -110,31 +110,72 @@ static void testDescriptors() {
   hipep_pytorch_release_graph(executable);
 }
 
+// Runs the identity graph on a non-blocking stream whose producer is still in
+// flight. The input upload is queued behind a long memset on that stream and
+// nothing synchronizes before run_graph, so a graph that ignored the caller's
+// stream (and used its own) would read the input before it was written.
+static void runOrderedOnStream(hipep_pytorch_executable *executable,
+                               hipStream_t stream, void *busy, size_t busyBytes,
+                               void *in, void *out,
+                               const std::vector<float> &input) {
+  const size_t bytes = input.size() * sizeof(float);
+  float *hostIn = nullptr;
+  float *hostOut = nullptr;
+  EXPECT(hipHostMalloc(reinterpret_cast<void **>(&hostIn), bytes) ==
+         hipSuccess);
+  EXPECT(hipHostMalloc(reinterpret_cast<void **>(&hostOut), bytes) ==
+         hipSuccess);
+  if (!hostIn || !hostOut) {
+    (void)hipHostFree(hostIn);
+    (void)hipHostFree(hostOut);
+    return;
+  }
+  std::memcpy(hostIn, input.data(), bytes);
+  std::memset(hostOut, 0, bytes);
+  void *const inputs[] = {in};
+  void *const outputs[] = {out};
+  EXPECT(hipMemsetAsync(out, 0, bytes, stream) == hipSuccess);
+  EXPECT(hipMemsetAsync(busy, 1, busyBytes, stream) == hipSuccess);
+  EXPECT(hipMemcpyAsync(in, hostIn, bytes, hipMemcpyHostToDevice, stream) ==
+         hipSuccess);
+  EXPECT(hipep_pytorch_run_graph(executable, inputs, 1, outputs, 1, stream) ==
+         HIPEP_PYTORCH_OK);
+  EXPECT(hipMemcpyAsync(hostOut, out, bytes, hipMemcpyDeviceToHost, stream) ==
+         hipSuccess);
+  EXPECT(hipStreamSynchronize(stream) == hipSuccess);
+  EXPECT(std::memcmp(hostOut, input.data(), bytes) == 0);
+  (void)hipHostFree(hostIn);
+  (void)hipHostFree(hostOut);
+}
+
 static void testRunOnCallerStream() {
   hipep_pytorch_executable *executable = compile(kIdentity, HIPEP_PYTORCH_OK);
   if (!executable)
     return;
   const std::vector<float> input = {1, 2, 3, 4, 5, 6};
-  void *in = deviceBuffer(input);
+  const size_t busyBytes = size_t(256) << 20;
+  void *busy = nullptr;
+  EXPECT(hipMalloc(&busy, busyBytes) == hipSuccess);
+  void *in = deviceBuffer(std::vector<float>(6, 0.f));
   void *out = deviceBuffer(std::vector<float>(6, 0.f));
   hipStream_t stream = nullptr;
-  EXPECT(hipStreamCreate(&stream) == hipSuccess);
-  void *const inputs[] = {in};
-  void *const outputs[] = {out};
+  EXPECT(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking) == hipSuccess);
   // Run twice: the second run reuses the executable after its stream was
   // exchanged and restored.
-  for (int run = 0; run < 2; ++run) {
-    EXPECT(hipMemset(out, 0, 6 * sizeof(float)) == hipSuccess);
-    EXPECT(hipep_pytorch_run_graph(executable, inputs, 1, outputs, 1, stream) ==
-           HIPEP_PYTORCH_OK);
-    EXPECT(readBack(out, 6) == input);
-  }
+  for (int run = 0; run < 2; ++run)
+    runOrderedOnStream(executable, stream, busy, busyBytes, in, out, input);
+
   // The default stream, selected with null.
+  void *const inputs[] = {in};
+  void *const outputs[] = {out};
+  EXPECT(hipMemcpy(in, input.data(), input.size() * sizeof(float),
+                   hipMemcpyHostToDevice) == hipSuccess);
   EXPECT(hipMemset(out, 0, 6 * sizeof(float)) == hipSuccess);
   EXPECT(hipep_pytorch_run_graph(executable, inputs, 1, outputs, 1, nullptr) ==
          HIPEP_PYTORCH_OK);
   EXPECT(readBack(out, 6) == input);
   (void)hipStreamDestroy(stream);
+  (void)hipFree(busy);
   (void)hipFree(in);
   (void)hipFree(out);
   hipep_pytorch_release_graph(executable);
