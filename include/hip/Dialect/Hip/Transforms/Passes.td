@@ -575,9 +575,13 @@ def RocMlirChannelsLastPass
            "stores its result channels-last (output_nhwc)">,
     Option<"padCarrier", "pad-carrier", "bool", /*default=*/"false",
            "A hip.pad with compile-time pads between chain members reads "
-           "and writes channels-last">
+           "and writes channels-last">,
+    Option<"commuteViews", "commute-views", "bool", /*default=*/"false",
+           "A reader's absorbed nearest-upsample view is rebuilt on the "
+           "channels-last argument, in front of the NCHW transpose">
   ];
   let dependentDialects = [
+    "mlir::arith::ArithDialect",
     "mlir::tensor::TensorDialect",
     "mlir::ub::UBDialect"
   ];

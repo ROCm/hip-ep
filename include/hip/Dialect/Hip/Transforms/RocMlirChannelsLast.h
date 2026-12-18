@@ -60,6 +60,13 @@ struct RocMlirChannelsLastOptions {
   // as it is and the tensors around it stay channels-first. Its edge's
   // producer is named "hip.pad@<n>". Off: a pad ends every chain.
   bool padCarrier = false;
+  // A reader that absorbed a nearest integer upsample of a rewritten tensor
+  // reads it through a repeat view (expand_shape, hip.expand,
+  // collapse_shape). On: the view is rebuilt on the channels-last argument
+  // and the NCHW transpose follows it, so the convolution reads a transposed
+  // channels-last tensor as without the view and its filter can go KYXC.
+  // Off: the transpose stays in front of the view and the filter stays OIHW.
+  bool commuteViews = false;
   // KYXC filters: a reader whose convolution reads a rewritten tensor as its
   // input also takes its constant filter OHWI (permuted at compile time) and
   // transposes it back to OIHW at the top of its body, as the activation. So

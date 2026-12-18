@@ -230,3 +230,76 @@ class TestChannelsLastPadCarrier:
             assert outputs["0"][1] == (2 if mode == "constant" else 0)
         assert np.array_equal(outputs["pad"][0], outputs["0"][0]) or _rel_l2(outputs["pad"][0], outputs["0"][0]) <= 1e-3
         print(f"pad carrier vs NCHW: bitwise {np.array_equal(outputs['pad'][0], outputs['0'][0])}")
+
+
+def _resize_chain_model(cin, mid, cout, h, w, mode, pad):
+    """conv -> LeakyRelu -> Resize 2x on H and W [-> reflect Pad] -> conv.
+
+    A nearest resize straight in front of a conv is absorbed into the conv kernel as a repeat view; with a pad
+    between, or a linear resize, hip.resize stays a kernel of its own between the two convs.
+    """
+    rng = np.random.default_rng(37)
+
+    def weights(co, ci):
+        return (rng.standard_normal((co, ci, 3, 3)) / np.sqrt(ci * 9)).astype(np.float16)
+
+    inits = [
+        numpy_helper.from_array(weights(mid, cin), "w0"),
+        numpy_helper.from_array(rng.uniform(-0.1, 0.1, (mid,)).astype(np.float16), "b0"),
+        numpy_helper.from_array(weights(cout, mid), "w1"),
+        numpy_helper.from_array(rng.uniform(-0.1, 0.1, (cout,)).astype(np.float16), "b1"),
+        numpy_helper.from_array(np.array([1, 1, 2, 2], dtype=np.float32), "scales"),
+        numpy_helper.from_array(np.array([0, 0, 1, 1, 0, 0, 1, 1], dtype=np.int64), "pads"),
+    ]
+    resize = (
+        {"mode": "nearest", "coordinate_transformation_mode": "asymmetric", "nearest_mode": "floor"}
+        if mode == "nearest"
+        else {"mode": "linear", "coordinate_transformation_mode": "half_pixel"}
+    )
+    nodes = [
+        helper.make_node("Conv", ["x", "w0", "b0"], ["c0"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]),
+        helper.make_node("LeakyRelu", ["c0"], ["a"], alpha=0.1),
+        helper.make_node("Resize", ["a", "", "scales"], ["u"], **resize),
+    ]
+    if pad:
+        nodes.append(helper.make_node("Pad", ["u", "pads"], ["p"], mode="reflect"))
+        nodes.append(helper.make_node("Conv", ["p", "w1", "b1"], ["y"], kernel_shape=[3, 3]))
+    else:
+        nodes.append(helper.make_node("Conv", ["u", "w1", "b1"], ["y"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]))
+    model = make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, cin, h, w])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1, cout, 2 * h, 2 * w])],
+        initializers=inits,
+    )
+    feeds = [rng.uniform(-1, 1, (1, cin, h, w)).astype(np.float16)]
+    return model, feeds
+
+
+class TestChannelsLastNearestView:
+    """A conv that absorbed a nearest 2x upsample of an NHWC edge: with the `view` kind the repeat view is built
+    on the NHWC argument and the filter goes KYXC; the values must not change."""
+
+    @pytest.mark.parametrize("cin,mid,cout,h,w", [(8, 32, 16, 16, 24), (8, 16, 16, 16, 16), (16, 64, 8, 18, 30)])
+    def test_view_matches_transpose_first(self, model_runner, monkeypatch, tmp_path, cin, mid, cout, h, w):
+        model, feeds = _resize_chain_model(cin, mid, cout, h, w, "nearest", pad=False)
+        monkeypatch.setenv("HIPDNN_EP_WINOGRAD", "0")
+        monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "256")
+        monkeypatch.setenv("HIPDNN_EP_ROCMLIR_KYXC", "1")
+        outputs = {}
+        for carriers in ("0", "view"):
+            report = tmp_path / f"fusion_view_{carriers}.jsonl"
+            monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CL_CARRIERS", carriers)
+            monkeypatch.setenv("HIPDNN_EP_ROCMLIR_FUSION_REPORT", str(report))
+            actual, expected = model_runner.run_sample(model, feeds, name=f"cl_view_{carriers}_{mid}_{h}x{w}")
+            compare_outputs(actual, expected, atol=2e-2, rtol=2e-2)
+            outputs[carriers] = (actual[0], _kernel_transposes(report) if report.exists() else None)
+        if outputs["view"][1] is not None:
+            print(f"kernel transposes: view off {outputs['0'][1]}, on {outputs['view'][1]}")
+            # Producer store + reader load; with the view commuted the reader's filter is KYXC too.
+            assert outputs["0"][1] == 2, "the edge through the absorbed upsample is not channels-last"
+            assert outputs["view"][1] == 3, "the reader behind the view did not take a KYXC filter"
+        rel = _rel_l2(outputs["view"][0], outputs["0"][0])
+        print(f"view commuted vs transpose first: rel_l2 {rel:.3e}, bitwise {np.array_equal(*[o[0] for o in outputs.values()])}")
+        assert rel <= 1e-3, f"commuting the view moved the output: rel_l2 {rel:.3e}"
+

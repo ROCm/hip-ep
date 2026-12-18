@@ -32,6 +32,7 @@
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 
+#include <mlir/Dialect/Arith/IR/Arith.h>
 #include <mlir/Dialect/Func/IR/FuncOps.h>
 #include <mlir/Dialect/Tensor/IR/Tensor.h>
 #include <mlir/Dialect/UB/IR/UBOps.h>
@@ -184,12 +185,20 @@ ConstantOp carrierPads(PadOp pad) {
   return pads;
 }
 
+// The tensor a carrier reads and keeps the layout of, null when `op` is not
+// a carrier op. It is operand 1 of the op (after the context).
+Value carrierInput(Operation *op) {
+  if (auto pad = dyn_cast<PadOp>(op))
+    return pad.getData();
+  return nullptr;
+}
+
 // Whether `op` may produce a channels-last tensor as its result `index`: a
 // convolution kernel that computes that result, a Winograd conv in the shape
 // class of the channels-last store instances (a bias, an even H and W, K a
-// multiple of 8, no residual), or a carrier (a pad) -- an op that keeps the
-// layout of its input, so it produces channels-last only when it reads
-// channels-last (isChannelsLastChain checks that).
+// multiple of 8, no residual), or a carrier (a pad) -- an op that
+// keeps the layout of its input, so it produces channels-last only when it
+// reads channels-last (qualifyingResults checks that).
 bool isProducer(Operation *op, unsigned index, const KernelIndex &kernels,
                 const RocMlirChannelsLastOptions &options) {
   if (auto dispatch = dyn_cast<RocMlirOp>(op)) {
@@ -248,14 +257,13 @@ qualifyingResults(ModuleOp module, int64_t minSpatial,
     Operation *producer = result.getOwner();
     if (result.use_empty())
       return false;
-    if (auto pad = dyn_cast<PadOp>(producer);
-        pad && !set.contains(pad.getData()))
+    if (Value carried = carrierInput(producer);
+        carried && !set.contains(carried))
       return false;
     for (OpOperand &use : result.getUses()) {
-      if (auto pad = dyn_cast<PadOp>(use.getOwner())) {
-        if (use.get() == pad.getData() &&
-            use.getOperandNumber() == 1 /*ctx, data*/ &&
-            set.contains(pad->getResult(0)))
+      if (carrierInput(use.getOwner())) {
+        if (use.getOperandNumber() == 1 /*ctx, carried tensor*/ &&
+            set.contains(use.getOwner()->getResult(0)))
           continue;
         return false;
       }
@@ -346,13 +354,107 @@ ConstantOp permutedPads(ConstantOp pads,
   return copy;
 }
 
-// A reader argument the rewrite stored NHWC.
+// A reader argument the rewrite stored NHWC, and the NCHW view of it that
+// the reader's body uses: the transpose of the argument, or of the nearest
+// upsample of the argument (commuteNearestView).
 struct NhwcArgument {
   RocMlirOp reader;
   BlockArgument argument;
+  Value nchwView;
 };
 
-void rewrite(Operation *producer, unsigned index,
+// A kernel that absorbed a nearest integer upsample reads its argument
+// through the repeat view FuseRocMlirAnchor builds:
+//   expand_shape [[0], [1], [2, 3], [4, 5]] -> hip.expand -> collapse_shape
+// (a spatial axis with scale 1 keeps a single-index group). `back` is the
+// NCHW transpose of an NHWC argument and that view is its only user: rebuild
+// the view on the NHWC argument ([[0], [1, 2], [3, 4], [5]]) and transpose
+// its result instead, so the convolution's input is again the transpose of
+// an NHWC tensor (and can take a KYXC filter), and the view repeats whole
+// channel vectors. The view moves no element between channels, so the two
+// orders give the same tensor. Returns the new transpose, or null when
+// `back` is not read that way.
+Value commuteNearestView(OpBuilder &builder, TransposeOp back) {
+  Value nchw = back.getResult(0);
+  if (!nchw.hasOneUse())
+    return nullptr;
+  auto split = dyn_cast<tensor::ExpandShapeOp>(*nchw.user_begin());
+  if (!split || !split.getResult().hasOneUse() ||
+      !split.getResultType().hasStaticShape())
+    return nullptr;
+  auto expand = dyn_cast<ExpandOp>(*split.getResult().user_begin());
+  if (!expand || expand.getInput() != split.getResult() ||
+      expand->getNumResults() != 1 || !expand->getResult(0).hasOneUse())
+    return nullptr;
+  auto collapse =
+      dyn_cast<tensor::CollapseShapeOp>(*expand->getResult(0).user_begin());
+  auto wide = dyn_cast<RankedTensorType>(expand->getResult(0).getType());
+  if (!collapse || !wide || !wide.hasStaticShape() ||
+      collapse.getResultType().getRank() != 4)
+    return nullptr;
+  SmallVector<ReassociationIndices, 4> groups = split.getReassociationIndices();
+  // Only H and W are repeated: N and C keep one index each.
+  if (groups.size() != 4 || groups[0].size() != 1 || groups[1].size() != 1 ||
+      collapse.getReassociationIndices() != groups)
+    return nullptr;
+
+  // The split axes in NHWC order, and the groups renumbered to match.
+  SmallVector<int64_t, 6> order;
+  SmallVector<ReassociationIndices, 4> nhwcGroups;
+  for (int64_t axis : kToNhwc) {
+    ReassociationIndices group;
+    for (int64_t index : groups[axis]) {
+      group.push_back(order.size());
+      order.push_back(index);
+    }
+    nhwcGroups.push_back(std::move(group));
+  }
+  RankedTensorType splitType = permuted(split.getResultType(), order);
+  RankedTensorType wideType = permuted(wide, order);
+  RankedTensorType outType = permuted(collapse.getResultType(), kToNhwc);
+
+  Location loc = split.getLoc();
+  builder.setInsertionPoint(split);
+  SmallVector<OpFoldResult> splitDims;
+  for (int64_t dim : splitType.getShape())
+    splitDims.push_back(builder.getIndexAttr(dim));
+  Value nhwcSplit = tensor::ExpandShapeOp::create(
+      builder, loc, splitType, back.getInput(), nhwcGroups, splitDims);
+  auto shapeType = RankedTensorType::get({static_cast<int64_t>(order.size())},
+                                         builder.getI64Type());
+  Value shape = arith::ConstantOp::create(
+      builder, loc, shapeType,
+      DenseIntElementsAttr::get(shapeType, wideType.getShape()));
+  Value init = tensor::EmptyOp::create(builder, loc, wideType.getShape(),
+                                       wideType.getElementType());
+  Value nhwcWide =
+      ExpandOp::create(builder, loc, expand.getCtx(), nhwcSplit, shape, init)
+          ->getResult(0);
+  Value nhwcOut = tensor::CollapseShapeOp::create(builder, loc, outType,
+                                                  nhwcWide, nhwcGroups);
+  Value view = createTranspose(builder, loc, expand.getCtx(), nhwcOut, kToNchw);
+  collapse.getResult().replaceAllUsesWith(view);
+
+  // The old view, and what only it used.
+  SmallVector<Value, 3> leftovers;
+  for (Value operand : expand->getOperands())
+    if (operand != split.getResult() && operand != expand.getCtx())
+      leftovers.push_back(operand);
+  leftovers.push_back(back.getOutput());
+  leftovers.push_back(back.getCtx());
+  collapse->erase();
+  expand->erase();
+  split->erase();
+  back->erase();
+  for (Value leftover : leftovers)
+    if (Operation *def = leftover.getDefiningOp();
+        def && leftover.use_empty() &&
+        isa<arith::ConstantOp, tensor::EmptyOp, ub::PoisonOp>(def))
+      def->erase();
+  return view;
+}
+
+void rewrite(Operation *producer, unsigned index, bool commuteViews,
              SmallVectorImpl<NhwcArgument> &nhwcArguments,
              llvm::DenseMap<Operation *, ConstantOp> &padCopies) {
   OpResult result = producer->getResult(index);
@@ -426,23 +528,26 @@ void rewrite(Operation *producer, unsigned index,
     argument.replaceAllUsesExcept(back, back.getDefiningOp());
     readerKernel.setType(builder.getFunctionType(
         body.getArgumentTypes(), readerKernel.getResultTypes()));
-    nhwcArguments.push_back({reader, argument});
+    if (commuteViews)
+      if (Value view = commuteNearestView(
+              builder, cast<TransposeOp>(back.getDefiningOp())))
+        back = view;
+    nhwcArguments.push_back({reader, argument, back});
   }
 }
 
 // Passes the filter of `reader`'s convolution OHWI when the convolution reads
-// `argument` (stored NHWC) as its input and the filter is a readable constant
+// `nchwView` (the view of an argument stored NHWC) as its input and the
+// filter is a readable constant
 // argument the convolution alone uses. `copies` holds one OHWI copy per
 // original constant across readers. Returns whether it did.
-bool storeFilterOhwi(RocMlirOp reader, BlockArgument argument,
-                     bool memorySources,
+bool storeFilterOhwi(RocMlirOp reader, Value nchwView, bool memorySources,
                      llvm::DenseMap<Operation *, ConstantOp> &copies) {
   func::FuncOp kernel = getKernel(reader);
   ConvOp conv = getSoleConv(kernel);
   if (!conv)
     return false;
-  auto view = conv.getInput().getDefiningOp<TransposeOp>();
-  if (!view || view.getInput() != argument)
+  if (conv.getInput() != nchwView)
     return false;
   auto filter = dyn_cast<BlockArgument>(conv.getWeights());
   Block &body = kernel.getBody().front();
@@ -507,6 +612,7 @@ public:
     options.vectorBytes = vectorBytes;
     options.winogradStore = winogradStore;
     options.padCarrier = padCarrier;
+    options.commuteViews = commuteViews;
     applyRocMlirChannelsLast(
         getOperation(), minSpatial,
         [](const RocMlirChannelsLastEdge &) { return true; }, options);
@@ -540,7 +646,7 @@ SmallVector<std::string> applyRocMlirChannelsLast(
   SmallVector<NhwcArgument> nhwcArguments;
   llvm::DenseMap<Operation *, ConstantOp> padCopies;
   for (auto [producer, index] : chosen)
-    rewrite(producer, index, nhwcArguments, padCopies);
+    rewrite(producer, index, options.commuteViews, nhwcArguments, padCopies);
 
   SmallVector<std::string> kyxcKernels;
   if (!options.kyxcFilters)
@@ -552,7 +658,7 @@ SmallVector<std::string> applyRocMlirChannelsLast(
     if (llvm::is_contained(kyxcKernels, name) ||
         (options.keepOihwFilter && options.keepOihwFilter(name)))
       continue;
-    if (storeFilterOhwi(nhwc.reader, nhwc.argument, options.memorySources,
+    if (storeFilterOhwi(nhwc.reader, nhwc.nchwView, options.memorySources,
                         copies))
       kyxcKernels.push_back(std::move(name));
   }

@@ -232,10 +232,21 @@ bool winogradNhwcRequested() {
 }
 
 // HIPDNN_EP_ROCMLIR_CL_CARRIERS: a comma-separated list of the carrier kinds
-// of the channels-last chains ("pad"), or "1" / "all" for every kind. Unset,
+// of the channels-last chains ("pad", and "view" for the absorbed
+// nearest-upsample view of a reader), or "1" / "all" for every kind. Unset,
 // empty or "0": none, a carrier op ends the chain as without the variable.
 struct ChannelsLastCarriers {
   bool pad = false;
+  bool view = false;
+  // The kinds that are on, for the artifact target: "pad", "pad.view", ...
+  std::string tag() const {
+    std::string kinds;
+    for (auto [on, name] :
+         {std::pair<bool, const char *>{pad, "pad"}, {view, "view"}})
+      if (on)
+        kinds += (kinds.empty() ? "" : ".") + std::string(name);
+    return kinds;
+  }
 };
 ChannelsLastCarriers channelsLastCarriers() {
   ChannelsLastCarriers carriers;
@@ -246,6 +257,7 @@ ChannelsLastCarriers channelsLastCarriers() {
     kind = kind.trim();
     const bool all = kind == "1" || kind.equals_insensitive("all");
     carriers.pad |= all || kind.equals_insensitive("pad");
+    carriers.view |= all || kind.equals_insensitive("view");
   }
   return carriers;
 }
@@ -348,8 +360,8 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
         if (winogradNhwcRequested() &&
             winogradRequested(mlir::hip::resolveRocMlirArch()))
           target += "+wnhwc";
-        if (channelsLastCarriers().pad)
-          target += "+clc=pad";
+        if (std::string kinds = channelsLastCarriers().tag(); !kinds.empty())
+          target += "+clc=" + kinds;
       }
     }
     return target;
@@ -732,8 +744,9 @@ bool CompilerDriver::runMLIRPasses(
           winograd && channelsLast.minSpatial > 0 && winogradNhwcRequested();
       // HIPDNN_EP_ROCMLIR_CL_CARRIERS (off unless set): the ops that keep a
       // chain going instead of ending it; see channelsLastCarriers.
-      layoutOptions.padCarrier =
-          channelsLast.minSpatial > 0 && channelsLastCarriers().pad;
+      const ChannelsLastCarriers carriers = channelsLastCarriers();
+      layoutOptions.padCarrier = channelsLast.minSpatial > 0 && carriers.pad;
+      layoutOptions.commuteViews = channelsLast.minSpatial > 0 && carriers.view;
       if (channelsLast.gated && channelsLast.minSpatial > 0) {
         const std::string arch = fuseOpts.arch;
         const bool verbose = hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE");
@@ -818,6 +831,7 @@ bool CompilerDriver::runMLIRPasses(
                                            accelTypes.end());
         channelsLastPass.winogradStore = layoutOptions.winogradStore;
         channelsLastPass.padCarrier = layoutOptions.padCarrier;
+        channelsLastPass.commuteViews = layoutOptions.commuteViews;
         mlir::hip::addRocMlirFusionPasses(fusePm, fuseOpts, fusionReportPath,
                                           winograd, attentionOpts,
                                           channelsLastPass);

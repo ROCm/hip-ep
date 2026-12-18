@@ -281,6 +281,11 @@ struct RocMlirFusionPipelineOptions
       llvm::cl::desc("With channels-last, pads with compile-time pads carry "
                      "channels-last tensors"),
       llvm::cl::init(false)};
+  Option<bool> channelsLastCommuteViews{
+      *this, "channels-last-commute-views",
+      llvm::cl::desc("With channels-last, absorbed nearest-upsample views "
+                     "are read channels-last"),
+      llvm::cl::init(false)};
   Option<bool> channelsLastKyxc{
       *this, "channels-last-kyxc",
       llvm::cl::desc("With channels-last, pass constant filters KYXC"),
