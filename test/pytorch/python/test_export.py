@@ -1,0 +1,191 @@
+#
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# Licensed under the MIT License.
+#
+"""Checks of the torch.export entry point and hip-torch-runner."""
+
+import importlib.util
+import subprocess
+import sys
+import textwrap
+
+import pytest
+import torch
+
+import pytorch_ep_hip
+from pytorch_ep_hip import HipepError, HipepUnsupportedError, _export, runner
+from pytorch_ep_hip._native import library_path
+
+
+class _Scaled(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(4, 3)
+
+    def forward(self, x, scale: float, *, bias):
+        return {"y": self.linear(x) * scale + bias, "sum": (x.sum(-1),)}
+
+
+def _inputs(batch=2):
+    return (torch.randn(batch, 4), 2.0), {"bias": torch.randn(3)}
+
+
+def _program():
+    args, kwargs = _inputs()
+    batch = torch.export.Dim("batch")
+    return torch.export.export(
+        _Scaled().eval(),
+        args,
+        kwargs,
+        dynamic_shapes={"x": {0: batch}, "scale": None, "bias": None},
+    )
+
+
+@pytest.fixture
+def fake_native(monkeypatch):
+    """Replace torch-mlir and the native library; record each compilation."""
+    compiled = []
+
+    class FakeExecutable:
+        def __init__(self, library, device, assembly, output_count):
+            self.output_count = output_count
+
+    def fake_import(module, inputs):
+        compiled.append(tuple(tensor.shape for tensor in inputs))
+        program = torch.export.export(module, inputs, strict=False)
+        return b"", program.call_spec.out_spec
+
+    def fake_run(executable, device, inputs, output_tree):
+        return [tensor.clone() for tensor in inputs]
+
+    monkeypatch.setattr(_export, "configured_library", object)
+    monkeypatch.setattr(_export, "import_mlir", fake_import)
+    monkeypatch.setattr(_export, "Executable", FakeExecutable)
+    monkeypatch.setattr(_export, "run_executable", fake_run)
+    return compiled
+
+
+def test_wrapper_fixes_non_tensor_inputs():
+    program = _program()
+    (x, scale), kwargs = _inputs()
+    leaves, spec = torch.utils._pytree.tree_flatten(((x, scale), kwargs))
+    wrapper = _export._TensorInputs(program.module(), [None, scale, None], (0, 2), spec)
+    torch.testing.assert_close(
+        wrapper(x, kwargs["bias"]), program.module()(x, scale, **kwargs)
+    )
+
+
+def test_compiles_once_per_signature(fake_native):
+    compiled = _export.CompiledProgram(_program(), torch.device("cpu"))
+    (x, scale), kwargs = _inputs()
+    compiled.prepare(x, scale, **kwargs)
+    compiled(x + 1, scale, **kwargs)
+    assert fake_native == [((2, 4), (3,))]
+
+    # A new size of the dynamic batch dimension specializes again.
+    (wide, _), _ = _inputs(batch=5)
+    compiled(wide, scale, **kwargs)
+    assert fake_native[1:] == [((5, 4), (3,))]
+
+
+def test_rejects_unsupported_inputs(fake_native):
+    compiled = _export.CompiledProgram(_program(), torch.device("cpu"))
+    (x, _), kwargs = _inputs()
+    with pytest.raises(HipepUnsupportedError, match="hashable"):
+        compiled(x, {2.0}, **kwargs)
+    with pytest.raises(HipepUnsupportedError, match="inputs on cpu"):
+        compiled(x.to("meta"), 2.0, **kwargs)
+    with pytest.raises(HipepUnsupportedError, match="at least one tensor"):
+        compiled(2.0)
+    assert not fake_native
+
+
+def test_compile_exported_requires_a_program():
+    with pytest.raises(TypeError, match="ExportedProgram"):
+        pytorch_ep_hip.compile_exported(_Scaled())
+
+
+def test_load_model_sources(tmp_path):
+    program = _program()
+    pt2 = tmp_path / "model.pt2"
+    torch.export.save(program, pt2)
+    loaded, args, kwargs = runner.load_model(pt2)
+    assert isinstance(loaded, torch.export.ExportedProgram)
+    assert args[1] == 2.0 and set(kwargs) == {"bias"}
+
+    source = tmp_path / "model.py"
+    source.write_text(
+        textwrap.dedent(
+            """
+            import torch
+            model = torch.nn.Linear(4, 2)
+            example_inputs = (torch.randn(3, 4),)
+            """
+        )
+    )
+    loaded, args, kwargs = runner.load_model(source)
+    assert isinstance(loaded, torch.export.ExportedProgram)
+    assert args[0].shape == (3, 4) and kwargs == {}
+
+    (tmp_path / "bad.py").write_text("model = 1\n")
+    for path in (tmp_path / "bad.py", tmp_path / "missing.pt2", tmp_path / "m.onnx"):
+        with pytest.raises(runner.ModelSourceError):
+            runner.load_model(path)
+    assert runner.run(["-m", str(tmp_path / "missing.pt2")]) == runner.EXIT_ERROR
+
+
+@pytest.mark.parametrize(
+    "actual, expected, passed",
+    [
+        (torch.tensor([1.0, 2.0]), torch.tensor([1.0, 2.0001]), True),
+        (torch.tensor([1.0, 2.0]), torch.tensor([2.0, 1.0]), False),
+        (torch.tensor([2.0, 4.0]), torch.tensor([1.0, 2.0]), False),
+        (torch.tensor([1.0, float("inf")]), torch.tensor([1.0, float("inf")]), True),
+        (torch.tensor([1.0, float("nan")]), torch.tensor([1.0, 2.0]), False),
+        (torch.tensor([1, 2]), torch.tensor([1, 2]), True),
+        (torch.tensor([1, 2]), torch.tensor([1, 3]), False),
+        (torch.zeros(2), torch.zeros(2), True),
+        (torch.zeros(2), torch.zeros(3), False),
+    ],
+)
+def test_compare(actual, expected, passed):
+    assert runner.compare(actual, expected, cosine=0.999, rel_l2=0.1)[0] is passed
+
+
+def _gpu_skip_reason():
+    if torch.version.hip is None or not torch.cuda.is_available():
+        return "requires ROCm PyTorch and an AMD GPU"
+    if importlib.util.find_spec("torch_mlir") is None:
+        return "requires torch-mlir"
+    try:
+        library_path()
+    except HipepError as error:
+        return str(error)
+    return None
+
+
+@pytest.mark.skipif(_gpu_skip_reason() is not None, reason=str(_gpu_skip_reason()))
+def test_runner_verifies_pt2_on_gpu(tmp_path):
+    pt2 = tmp_path / "model.pt2"
+    torch.export.save(_program(), pt2)
+    result = subprocess.run(
+        [sys.executable, "-m", "pytorch_ep_hip.runner", "-m", str(pt2), "--verify"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == runner.EXIT_OK, result.stdout + result.stderr
+    assert "verify output 1: PASS" in result.stdout
+
+
+@pytest.mark.skipif(_gpu_skip_reason() is not None, reason=str(_gpu_skip_reason()))
+def test_compile_exported_on_gpu():
+    program = _program()
+    compiled = pytorch_ep_hip.compile_exported(program)
+    for batch in (2, 5):
+        (x, scale), kwargs = _inputs(batch)
+        expected = program.module()(x, scale, **kwargs)
+        result = compiled(x.cuda(), scale, bias=kwargs["bias"].cuda())
+        torch.testing.assert_close(
+            torch.utils._pytree.tree_map(torch.Tensor.cpu, result), expected
+        )

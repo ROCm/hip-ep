@@ -4,15 +4,17 @@ Licensed under the MIT License.
 -->
 # PyTorch frontend
 
-hip-ep compiles PyTorch graphs through `torch.compile(backend="hipep")`.
-TorchDynamo captures an FX graph, torch-mlir imports it as Torch dialect MLIR,
-and the native frontend lowers it to tensor-mode HIP IR. From there it shares
+hip-ep compiles PyTorch graphs through `torch.compile(backend="hipep")` and
+compiles `torch.export` programs through `pytorch_ep_hip.compile_exported` and
+`hip-torch-runner`. Both paths export the graph, torch-mlir imports it as Torch
+dialect MLIR, and the native frontend lowers it to tensor-mode HIP IR. From there it shares
 the compiler pipeline, LLVM bitcode JIT and runtime with the ONNX Runtime
 Execution Provider.
 
 ```text
-torch.compile ─► FX graph ─► torch.export ─► torch-mlir (Torch backend contract)
-   (Python: python/pytorch_ep_hip)                    │ UTF-8 MLIR text
+torch.compile ─► FX graph ───────────────┐
+torch.export program ─► tensor-only ─────┴─► torch.export ─► torch-mlir (Torch backend contract)
+   (.pt2, hip-torch-runner) wrapper          (Python: python/pytorch_ep_hip)  │ UTF-8 MLIR text
                                                       ▼
 hipep_pytorch C ABI ─► convert-torch-to-hip ─► HIP compiler pipeline ─► bitcode
    (lib/Frontend/PyTorch)                                                 │
@@ -25,7 +27,7 @@ caller tensors + stream ─► inference_compute ◄─ LlvmIrJit + shared runti
 | Torch dialect (upstream torch-mlir subset) | `lib/Frontend/PyTorch/TorchMLIR/` | `HIPDNN_EP_BUILD_PYTORCH` |
 | Torch-to-HIP conversion | `lib/Frontend/PyTorch/Conversion/TorchToHip/` | `HIPDNN_EP_BUILD_PYTORCH` |
 | Native library and C ABI | `lib/Frontend/PyTorch/Backend.cpp`, [`include/hip-c/pytorch_backend.h`](../../include/hip-c/pytorch_backend.h) | `HIPDNN_EP_BUILD_PYTORCH`, real runtime |
-| `torch.compile` backend and wheel | `python/pytorch_ep_hip/`, `python/PyTorchWheel.cmake` | `HIPDNN_EP_BUILD_PYTORCH` and `BUILD_PYTHON_WHEEL`, real runtime |
+| `torch.compile` backend, `torch.export` entry point, `hip-torch-runner` and wheel | `python/pytorch_ep_hip/`, `python/PyTorchWheel.cmake` | `HIPDNN_EP_BUILD_PYTORCH` and `BUILD_PYTHON_WHEEL`, real runtime |
 
 ## Torch dialect dependency
 
@@ -168,16 +170,48 @@ committed. Every call restores the caller's current device.
   enqueue work after its last synchronization, and an error path may skip it.
 - One executable serializes concurrent `run_graph` calls with a mutex.
 
-## Python backend
+## Python package
 
-`python/pytorch_ep_hip` is the `torch.compile` backend. It compiles each
-captured region once for its device, dtypes, static shapes and autocast
-state: `torch.export` fixes the calling convention, and
-`torch_mlir.fx.export_and_import(output_type="torch")` produces the backend
-contract. A region the backend cannot take (CPU tensors, grad mode, dynamic
-shapes, an import failure, an `UNSUPPORTED` compile) runs in PyTorch, unless
-`require_full_compilation` turns the fallback into an error. A failure after
-native execution starts is never replayed in PyTorch.
+`python/pytorch_ep_hip` holds both Python entry points. They share the import
+(`import_mlir`) and execution (`run_executable`) helpers:
+
+- **Import.** `torch.export` at concrete inputs fixes the calling convention.
+  The program is decomposed with torch-mlir's decomposition table before
+  torch-mlir imports it with `output_type="torch"`. Decomposing first exposes
+  an in-place state update as a mutation output, which is refused. The
+  `keep_whole` ops are passed as `backend_legal_ops`.
+- **Execution.** Outputs are allocated on the device from the compiled
+  descriptors, inputs are made contiguous, and `run_graph` runs on the
+  device's current stream. Stream capture is refused.
+
+### torch.compile backend
+
+`compile_region` compiles each captured region once for its device, dtypes,
+static shapes and autocast state. A region the backend cannot take (CPU
+tensors, grad mode, dynamic shapes, an import failure, an `UNSUPPORTED`
+compile) runs in PyTorch, unless `require_full_compilation` turns the
+fallback into an error. A failure after native execution starts is never
+replayed in PyTorch.
+
+### torch.export entry point
+
+`compile_exported(program)` returns a callable with the program's own
+calling convention. The C ABI binds only tensors, but an exported program can
+take Python scalars, which torch-mlir keeps as `!torch.int` or `!torch.float`
+arguments, and can have dynamic dimensions. On the first call for an input
+signature, a wrapper module closes over the non-tensor arguments and calls
+`program.module()`. The wrapper is re-exported at the concrete tensors, which
+also specializes every dynamic dimension. The signature (argument tree,
+non-tensor values, tensor devices, dtypes and shapes) keys a cache of
+executables. Tracing runs on the device that holds the program's state:
+torch-mlir imports the weights as constants, and hip-ep uploads them when it
+loads the graph. There is no PyTorch fallback.
+
+`hip-torch-runner` (`pytorch_ep_hip.runner`) loads a `.pt2` program or exports
+a Python model file and compiles it with `compile_exported`. It runs the model
+on its example inputs and can time it and verify it against the exported
+program in eager mode. For the features both runners have, its options and
+exit codes follow the torch-hip-plugin runner of the same name.
 
 [pytorch_compile_backend.md](../pytorch_compile_backend.md) covers usage,
 installation, the wheel's packaging contract and the Python tests.
@@ -189,6 +223,7 @@ installation, the wheel's packaging contract and the Python tests.
 | Conversion lit tests | `test/lit/Frontend/PyTorch/` | `HIPDNN_EP_BUILD_PYTORCH` (the `hip_pytorch` lit feature); no GPU, so they also run in mock builds | Each lowering's HIP IR with FileCheck, and the diagnostics for refused cases. |
 | C ABI test (`PyTorchCAbiTest`) | `test/pytorch/test_c_abi.cpp` | GPU | Descriptors, results against references, ordering on a caller stream, aliased and multiple outputs, invalid arguments, and that a rejected device does not lock the process. |
 | Python unit tests (`PyTorchPythonUnit`) | `test/pytorch/python/` | PyTorch and pytest in the build's Python | Backend options and fallback, the ctypes binding, library lookup and the HIP-version check. |
+| torch.export tests (part of `PyTorchPythonUnit`) | `test/pytorch/python/test_export.py` | As above. GPU cases also need ROCm PyTorch, torch-mlir and the native library, and skip otherwise | Signature caching and argument handling with a fake native layer, plus runner loading and comparison. On a GPU: `compile_exported` at two batch sizes of a dynamic program, and `hip-torch-runner --verify` on a `.pt2`. |
 | GPU dispatch test | `test/pytorch/python/test_conv2d.py` | Installed wheel, ROCm PyTorch, torch-mlir, GPU | `torch.compile(backend="hipep")` runs in hip-ep under strict mode. |
 
 A test that claims GPU execution must prove native dispatch. Strict mode
@@ -199,14 +234,15 @@ native `wrap_conv` diagnostic.
 
 - **Whole graphs only.** A captured region compiles completely or runs in
   PyTorch. There is no partitioning of a region into native and PyTorch parts.
-- **Static shapes.** A new input shape triggers a new Dynamo capture and
-  compilation. Data-dependent output shapes are not supported.
+- **Static shapes.** A new input shape triggers a new Dynamo capture, or a
+  new specialization of an exported program, and a new compilation.
+  Data-dependent output shapes are not supported.
 - **One device.** Only HIP device 0 is supported, and the process locks its
   device selection on first use.
 - **Synchronous runs.** `run_graph` waits for the caller's stream. Stream
   capture (CUDA graphs) is refused.
 - **Inference only.** Graphs run with grad disabled; there is no autograd or
-  in-place mutation of graph inputs.
+  in-place mutation of graph inputs or module state.
 - **Version coupling.** The torch-mlir Python package must emit IR that the
   pinned torch-mlir revision parses, and the wheel must match the HIP release
   of the ROCm PyTorch it runs under.

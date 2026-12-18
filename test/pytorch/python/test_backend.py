@@ -4,13 +4,14 @@
 #
 """GPU-free checks of the torch.compile backend contract."""
 
+import importlib.util
 from importlib.metadata import PackageNotFoundError, distribution, entry_points
 
 import pytest
 import torch
 
 from pytorch_ep_hip import HipepUnsupportedError
-from pytorch_ep_hip._backend import compile_region
+from pytorch_ep_hip._backend import compile_region, import_mlir
 
 
 def test_wheel_registers_backend():
@@ -66,3 +67,21 @@ def test_strict_mode_rejects_cpu_graph():
 def test_invalid_backend_options(kwargs, message):
     with pytest.raises(ValueError, match=message):
         compile_region(None, (), **kwargs)
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("torch_mlir") is None, reason="requires torch-mlir"
+)
+def test_import_rejects_state_mutation():
+    class Counter(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("count", torch.zeros(3))
+
+        def forward(self, x):
+            self.count.add_(1)
+            return x + self.count
+
+    # Export records the in-place update only once it is decomposed.
+    with pytest.raises(HipepUnsupportedError, match="without mutations"):
+        import_mlir(Counter(), (torch.ones(3),))

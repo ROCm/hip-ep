@@ -172,7 +172,8 @@ Set `HIPDNN_EP_BUILD_PYTORCH=ON` to build the PyTorch frontend: the native Torch
 dialect, the `convert-torch-to-hip` pass (available in `hip-mlir-opt`) and, with a
 real HIP runtime, the `hipep_pytorch` shared library and its C ABI
 (`include/hip-c/pytorch_backend.h`). `build.py --pytorch` sets it and also
-builds the `pytorch-ep-hip` wheel for `torch.compile(backend="hipep")`; see
+builds the `pytorch-ep-hip` wheel for `torch.compile(backend="hipep")` and
+`torch.export` programs (`hip-torch-runner`); see
 [pytorch_compile_backend.md](pytorch_compile_backend.md).
 Set `HIPDNN_EP_TORCH_MLIR_ARCHIVE` to use a local copy of the pinned source
 archive. CMake verifies the archive SHA-256.

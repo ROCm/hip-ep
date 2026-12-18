@@ -25,6 +25,9 @@ dependencies = ["torch>=2.8"]
 native = ["torch-mlir==20261101"]
 test = ["pytest>=8"]
 
+[project.scripts]
+hip-torch-runner = "pytorch_ep_hip.runner:main"
+
 [project.entry-points.torch_dynamo_backends]
 hipep = "pytorch_ep_hip._backend:compile_region"
 

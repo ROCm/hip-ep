@@ -12,7 +12,7 @@ from . import HipepUnsupportedError
 from ._native import Executable, configured_library
 
 
-def _input_signature(inputs):
+def input_signature(inputs):
     signature = []
     for tensor in inputs:
         if (
@@ -32,17 +32,24 @@ def _autocast_state(device_type):
     return enabled, torch.get_autocast_dtype(device_type) if enabled else None
 
 
-def _import_mlir(graph_module, example_inputs):
+def import_mlir(module, example_inputs):
+    """Export ``module`` at ``example_inputs`` and import it as Torch MLIR."""
     try:
         from torch_mlir import fx
         from torch_mlir.compiler_utils import TorchMlirCompilerError
+        from torch_mlir.extras.fx_decomp_util import get_decomposition_table
     except ImportError as error:
         raise HipepUnsupportedError(
             "Install torch-mlir in the PyTorch environment"
         ) from error
 
     # Export supplies the calling convention. torch-mlir owns graph conversion.
-    program = torch.export.export(graph_module, tuple(example_inputs), strict=False)
+    # Decomposing here, not inside torch-mlir, exposes the in-place state
+    # updates that functionalization turns into extra graph results.
+    legal_ops = ["aten.scaled_dot_product_attention"]
+    program = torch.export.export(
+        module, tuple(example_inputs), strict=False
+    ).run_decompositions(get_decomposition_table(legal_ops))
     if any(
         spec.kind != OutputKind.USER_OUTPUT or not isinstance(spec.arg, TensorArgument)
         for spec in program.graph_signature.output_specs
@@ -53,13 +60,34 @@ def _import_mlir(graph_module, example_inputs):
             program,
             output_type="torch",
             func_name="main",
-            backend_legal_ops=["aten.scaled_dot_product_attention"],
+            backend_legal_ops=legal_ops,
+            decomposition_table={},
         )
     except (NotImplementedError, TorchMlirCompilerError) as error:
         raise HipepUnsupportedError(
             f"torch-mlir could not import the graph: {error}"
         ) from error
     return str(mlir).encode("utf-8"), program.call_spec.out_spec
+
+
+def run_executable(executable, device, inputs, output_tree):
+    """Run a compiled graph on the current stream of ``device``."""
+    with torch.cuda.device(device):
+        if torch.cuda.is_current_stream_capturing():
+            raise HipepUnsupportedError(
+                "The hip-ep backend does not support stream capture"
+            )
+        results = [
+            torch.empty_strided(shape, strides, dtype=dtype, device=device)
+            for dtype, shape, strides in executable.outputs
+        ]
+        contiguous_inputs = tuple(tensor.contiguous() for tensor in inputs)
+        executable.run(
+            contiguous_inputs,
+            results,
+            torch.cuda.current_stream(device).cuda_stream,
+        )
+    return tree_unflatten(results, output_tree)
 
 
 def compile_region(graph_module, example_inputs, *, options=None, mode=None):
@@ -77,7 +105,7 @@ def compile_region(graph_module, example_inputs, *, options=None, mode=None):
     try:
         if torch.version.hip is None or torch.is_grad_enabled() or not example_inputs:
             raise HipepUnsupportedError("The graph requires ROCm inference tensors")
-        signature = _input_signature(example_inputs)
+        signature = input_signature(example_inputs)
         device = signature[0][0]
         if device.type != "cuda" or any(entry[0] != device for entry in signature):
             raise HipepUnsupportedError("The graph requires one ROCm device")
@@ -87,7 +115,7 @@ def compile_region(graph_module, example_inputs, *, options=None, mode=None):
         # Keep ambient autocast active during export and torch-mlir import.
         with torch.cuda.device(device):
             contiguous_inputs = tuple(tensor.contiguous() for tensor in example_inputs)
-            assembly, output_tree = _import_mlir(graph_module, contiguous_inputs)
+            assembly, output_tree = import_mlir(graph_module, contiguous_inputs)
             executable = Executable(
                 library, device.index, assembly, output_tree.num_leaves
             )
@@ -102,26 +130,11 @@ def compile_region(graph_module, example_inputs, *, options=None, mode=None):
         if (
             torch.is_grad_enabled()
             or _autocast_state(device.type) != autocast_state
-            or _input_signature(inputs) != signature
+            or input_signature(inputs) != signature
         ):
             raise HipepUnsupportedError(
                 "Runtime inputs do not match the compiled graph"
             )
-        with torch.cuda.device(device):
-            if torch.cuda.is_current_stream_capturing():
-                raise HipepUnsupportedError(
-                    "The hip-ep backend does not support stream capture"
-                )
-            results = [
-                torch.empty_strided(shape, strides, dtype=dtype, device=device)
-                for dtype, shape, strides in executable.outputs
-            ]
-            contiguous_inputs = tuple(tensor.contiguous() for tensor in inputs)
-            executable.run(
-                contiguous_inputs,
-                results,
-                torch.cuda.current_stream(device).cuda_stream,
-            )
-        return tree_unflatten(results, output_tree)
+        return run_executable(executable, device, inputs, output_tree)
 
     return run

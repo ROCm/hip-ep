@@ -2,7 +2,7 @@
 Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 Licensed under the MIT License.
 -->
-# torch.compile backend (`pytorch-ep-hip`)
+# torch.compile and torch.export in hip-ep (`pytorch-ep-hip`)
 
 The `pytorch-ep-hip` wheel registers `backend="hipep"` with `torch.compile`.
 TorchDynamo captures an FX graph, torch-mlir imports it as Torch MLIR, and the
@@ -18,6 +18,9 @@ compiled = torch.compile(model.eval().to("cuda"), backend="hipep")
 with torch.inference_mode():
     result = compiled(example_input.to("cuda"))
 ```
+
+It also compiles a `torch.export` program, in Python with `compile_exported` or
+from the command line with `hip-torch-runner` (see [torch.export](#torchexport)).
 
 ## Behavior
 
@@ -36,6 +39,68 @@ with torch.inference_mode():
 - Outputs are allocated by PyTorch on the current stream. The native run uses
   that stream and synchronizes it before returning.
 
+## torch.export
+
+`pytorch_ep_hip.compile_exported` compiles an `ExportedProgram` from
+`torch.export.export` or `torch.export.load`:
+
+```python
+import torch
+import pytorch_ep_hip
+
+program = torch.export.load("model.pt2")
+compiled = pytorch_ep_hip.compile_exported(program)  # device="cuda" by default
+args, kwargs = program.example_inputs
+outputs = compiled(*(a.to("cuda") for a in args), **{k: v.to("cuda") for k, v in kwargs.items()})
+```
+
+- Calls take the program's own arguments and return its output structure.
+  Every tensor argument must be on the compiled device; non-tensor arguments
+  are fixed into the graph.
+- Each input signature (shapes, dtypes, argument structure and non-tensor
+  values) compiles once, on first use or through `compiled.prepare(...)`. A
+  program with dynamic dimensions therefore compiles once per concrete shape.
+- The program may live on any device. Tracing runs on the device that holds
+  its weights, and hip-ep uploads the weights when it loads the graph.
+- There is no PyTorch fallback: a graph hip-ep cannot lower raises
+  `HipepUnsupportedError`. Programs that update their buffers in place are
+  refused. Outputs do not record autograd history.
+
+### hip-torch-runner
+
+The wheel installs `hip-torch-runner` (also `python -m pytorch_ep_hip.runner`).
+It follows the command line of the torch-hip-plugin runner of the same name
+for the options both share:
+
+```sh
+hip-torch-runner -m model.pt2 --verify                     # GPU vs PyTorch eager: PASS / VERIFY FAIL
+hip-torch-runner -m model.pt2 --warmup 10 --iterations 100 # timing
+hip-torch-runner -m my_model.py --verify                   # defines model, example_inputs
+```
+
+| `-m` | Model and inputs |
+| --- | --- |
+| `model.pt2` | A `torch.export.save()` program, run on its saved example inputs. |
+| `my_model.py` | A file defining `model` (`nn.Module`) and `example_inputs` (tuple), optionally `example_kwargs` and `dynamic_shapes`; exported in inference mode. |
+
+`--verify` runs the exported program in PyTorch eager on the device it was
+exported on. A float output passes when its cosine similarity is at least
+`--cosine` (0.999) and its relative L2 error at most `--rel-l2` (0.1), with
+NaN and Inf at the same positions; an integer or Boolean output must match
+exactly. Timings are wall-clock milliseconds per call and include output
+allocation and the final stream synchronization.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Success. |
+| 1 | The model could not be loaded, exported or compiled. |
+| 2 | `--verify` failed, or the command line is invalid. |
+| 4 | Native execution failed. |
+
+The plugin runner's other sources (Hugging Face models, checkpoints, `.mlir`),
+input files, random inputs, dumps, reports and its compiled-model cache are
+not part of this runner.
+
 ## Build and install
 
 `build.py --pytorch` builds the PyTorch frontend. On real (non-mock) builds it
@@ -52,7 +117,8 @@ python -m pip install "torch-mlir==20261101"
 ```
 
 PyTorch discovers the backend through the wheel's `torch_dynamo_backends` entry
-point; no import is needed.
+point; no import is needed. The wheel also installs the `hip-torch-runner`
+console script.
 
 ## Packaging contract
 
@@ -76,6 +142,7 @@ point; no import is needed.
 | --- | --- | --- |
 | `PyTorchCAbiTest` (CTest) | GPU | The C ABI without Python. |
 | `PyTorchPythonUnit` (CTest, run by `build.py`) | PyTorch and pytest in the build's Python; registered only when importable | Option validation, fallback, the ctypes binding against a fake library, library lookup and the HIP-version guard. |
+| `PyTorchPythonUnit`: `test_export.py` | As above; its GPU cases also need ROCm PyTorch, torch-mlir and the native library (installed wheel or `PYTORCH_EP_HIP_LIBRARY`) and skip otherwise | `compile_exported` argument handling and per-signature compilation, `hip-torch-runner` model loading and comparison; on a GPU, a dynamic `.pt2` verified through the runner and run at two batch sizes. |
 | `test/pytorch/python/test_conv2d.py` | Installed wheel, ROCm PyTorch, torch-mlir, GPU | `torch.compile(backend="hipep")` runs a convolution in hip-ep under strict mode, proven by the native `wrap_conv` diagnostic. |
 
 Run the GPU test from the environment where the wheel is installed:
