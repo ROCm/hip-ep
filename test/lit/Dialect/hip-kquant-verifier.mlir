@@ -85,9 +85,9 @@ func.func @wrong_weight_bytes(%ctx: !hip.context, %x: tensor<1x4x512xf32>,
 
 func.func @unknown_format(%ctx: !hip.context, %x: tensor<1x4x512xf32>,
                           %w: tensor<864xui8>, %y: tensor<1x4x3xf32>) {
-  // expected-error @+1 {{requires packed_weights format q4_k, q5_k or q6_k}}
+  // expected-error @+1 {{requires a known packed_weights format, not 'q9_0'}}
   %r = hip.kquant_matmul(%ctx) ins(%x, %w : tensor<1x4x512xf32>, tensor<864xui8>)
-    outs(%y : tensor<1x4x3xf32>) {K = 512 : i64, N = 3 : i64, format = "q8_0"}
+    outs(%y : tensor<1x4x3xf32>) {K = 512 : i64, N = 3 : i64, format = "q9_0"}
       : tensor<1x4x3xf32>
   return
 }
@@ -104,13 +104,58 @@ func.func @q8_row_bytes(%ctx: !hip.context, %x: tensor<1x4x512xf32>,
 
 // -----
 
-func.func @swiglu_q5(%ctx: !hip.context, %q: tensor<1x1x4x576xui8>,
-                     %w: tensor<1056xui8>, %y: tensor<1x1x4x3xf32>) {
-  // expected-error @+1 {{requires q4_k or q6_k gate and up formats}}
+func.func @swiglu_q5_q6(%ctx: !hip.context, %q: tensor<1x1x4x576xui8>,
+                        %g: tensor<1056xui8>, %u: tensor<1260xui8>,
+                        %y: tensor<1x1x4x3xf32>) {
+  // expected-error @+1 {{has no fused kernel for gate format 'q5_k' with up format 'q6_k'}}
   %r = hip.kquant_swiglu_q8_1(%ctx)
-    ins(%q, %w, %w : tensor<1x1x4x576xui8>, tensor<1056xui8>, tensor<1056xui8>)
+    ins(%q, %g, %u : tensor<1x1x4x576xui8>, tensor<1056xui8>, tensor<1260xui8>)
     outs(%y : tensor<1x1x4x3xf32>)
-    {K = 512 : i64, N = 3 : i64, gate_format = "q5_k", up_format = "q5_k"}
+    {K = 512 : i64, N = 3 : i64, gate_format = "q5_k", up_format = "q6_k"}
+      : tensor<1x1x4x3xf32>
+  return
+}
+
+// -----
+
+// A part of a fused projection reads its rows of a weight of whole rows.
+// CHECK-LABEL: func.func @weight_rows
+// CHECK: hip.kquant_matmul_q8_1
+// CHECK-SAME: row_offset = 3
+func.func @weight_rows(%ctx: !hip.context, %q: tensor<1x1x4x576xui8>,
+                       %w: tensor<1728xui8>, %y: tensor<1x1x4x3xf32>) {
+  %r = hip.kquant_matmul_q8_1(%ctx)
+    ins(%q, %w : tensor<1x1x4x576xui8>, tensor<1728xui8>)
+    outs(%y : tensor<1x1x4x3xf32>)
+    {K = 512 : i64, N = 3 : i64, format = "q4_k", row_offset = 3 : i64}
+      : tensor<1x1x4x3xf32>
+  return
+}
+
+// -----
+
+func.func @weight_rows_past_end(%ctx: !hip.context, %q: tensor<1x1x4x576xui8>,
+                                %w: tensor<1728xui8>, %y: tensor<1x1x4x3xf32>) {
+  // expected-error @+1 {{packed_weights has 1728 bytes, not rows 4 to 7 of q4_k [3, 512] (864 bytes)}}
+  %r = hip.kquant_matmul_q8_1(%ctx)
+    ins(%q, %w : tensor<1x1x4x576xui8>, tensor<1728xui8>)
+    outs(%y : tensor<1x1x4x3xf32>)
+    {K = 512 : i64, N = 3 : i64, format = "q4_k", row_offset = 4 : i64}
+      : tensor<1x1x4x3xf32>
+  return
+}
+
+// -----
+
+func.func @swiglu_activation(%ctx: !hip.context, %q: tensor<1x1x4x576xui8>,
+                             %g: tensor<864xui8>, %u: tensor<864xui8>,
+                             %y: tensor<1x1x4x3xf32>) {
+  // expected-error @+1 {{requires activation "silu" or "gelu_tanh", got "relu"}}
+  %r = hip.kquant_swiglu_q8_1(%ctx)
+    ins(%q, %g, %u : tensor<1x1x4x576xui8>, tensor<864xui8>, tensor<864xui8>)
+    outs(%y : tensor<1x1x4x3xf32>)
+    {K = 512 : i64, N = 3 : i64, gate_format = "q4_k", up_format = "q4_k",
+     activation = "relu"}
       : tensor<1x1x4x3xf32>
   return
 }

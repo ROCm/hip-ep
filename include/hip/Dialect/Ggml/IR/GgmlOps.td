@@ -152,6 +152,29 @@ def Ggml_MulMatIdOp : Ggml_Op<"mul_mat_id", [Pure]> {
   let ggmlOperation = "MUL_MAT_ID";
 }
 
+def Ggml_AddIdOp : Ggml_Op<"add_id", [Pure]> {
+  let summary = "Add each column the bias row its index chooses";
+  let description = [{
+    The bias half of a mixture of experts' projection (GGML's ADD_ID): each
+    route of each token (`input` [N, routes, tokens]) plus the row of `bias`
+    [N, experts] of the expert `indices` [routes, tokens] chose for it, in
+    GGML's order.
+  }];
+  let arguments = (ins
+    AnyRankedTensor:$input,
+    AnyRankedTensor:$bias,
+    AnyRankedTensor:$indices
+  );
+  let results = (outs AnyRankedTensor:$result);
+  // What GGML asserts of its operands, said where the two were captured
+  // equal.
+  let extraClassDeclaration = [{
+    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
+  }];
+
+  let ggmlOperation = "ADD_ID";
+}
+
 def Ggml_AddOp : Ggml_BinaryTensorOp<"add"> {
   let summary = "Add tensors using GGML repeat semantics";
 
@@ -492,6 +515,123 @@ def Ggml_GluOp : Ggml_Op<"glu", [Pure]> {
     FromF32<"alpha", 2>,
     FromF32<"limit", 3>
   ];
+}
+
+def Ggml_LightningIndexerOp : Ggml_Op<"lightning_indexer", [Pure]> {
+  let summary = "Sparse attention's indexer scores";
+  let description = [{
+    GGML's LIGHTNING_INDEXER (`ggml_lightning_indexer`): the score of key
+    `j` for token `t` is the sum over the indexer's heads `h` of the rectified
+    dot product of `q` [d, heads, tokens, streams] and `k` [d, 1, keys,
+    streams], weighted by `weights` [heads, tokens, 1, streams], plus the F16
+    `mask` [keys, tokens, 1, streams'] - to [keys, tokens, 1, streams].
+  }];
+  let arguments = (ins
+    AnyRankedTensor:$q,
+    AnyRankedTensor:$k,
+    AnyRankedTensor:$weights,
+    AnyRankedTensor:$mask
+  );
+  let results = (outs AnyRankedTensor:$result);
+
+  // What GGML asserts of its operands, said where the two were captured
+  // equal.
+  let extraClassDeclaration = [{
+    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
+  }];
+
+  let ggmlOperation = "LIGHTNING_INDEXER";
+}
+
+def Ggml_TopKMaskOp : Ggml_Op<"top_k_mask", [Pure, AttrSizedOperandSegments]> {
+  let summary = "An attention mask that keeps only the picked cells";
+  let description = [{
+    GGML's TOP_K_MASK (`ggml_top_k_mask`): each row [cells] of the result is
+    minus infinity but at the cells it keeps, which hold `mask`'s value
+    (broadcast to the rows): the members of the picks `top_k` [picks, rows]
+    names - each pick a cell, or, with `blocks` [members, picks], a block of
+    cells - whose `score` [picks, rows] is above minus infinity, and the
+    `extra` [cells, rows] cells. A cell outside the row is kept nowhere.
+  }];
+  let arguments = (ins
+    AnyRankedTensor:$mask,
+    AnyRankedTensor:$top_k,
+    Optional<AnyRankedTensor>:$score,
+    Optional<AnyRankedTensor>:$blocks,
+    Optional<AnyRankedTensor>:$extra
+  );
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = [{
+    $mask `,` $top_k (`score` $score^)? (`blocks` $blocks^)?
+    (`extra` $extra^)? attr-dict `:` functional-type(operands, results)
+  }];
+
+  // What GGML asserts of its operands, said where the two were captured
+  // equal.
+  let extraClassDeclaration = [{
+    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
+  }];
+
+  let ggmlOperation = "TOP_K_MASK";
+}
+
+def Ggml_Dsv4HcPreOp : Ggml_Op<"dsv4_hc_pre", [Pure]> {
+  let summary = "Hyper-connections' streams reduced to one";
+  let description = [{
+    GGML's DSV4_HC_PRE (`ggml_dsv4_hc_pre`, `ggml_dsv4_hc_pre_gated`): of
+    `x` [n_embd, streams, tokens], `scale` times the sum over the streams of
+    each stream weighted by `weights` [streams, tokens] - or, `gated`, by the
+    sigmoid of `weights` [n_embd, streams, tokens] - to [n_embd, tokens].
+  }];
+  let arguments = (ins
+    AnyRankedTensor:$x,
+    AnyRankedTensor:$weights,
+    F32Attr:$scale,
+    BoolAttr:$gated
+  );
+  let results = (outs AnyRankedTensor:$result);
+
+  // What GGML asserts of its operands, said where the two were captured
+  // equal.
+  let extraClassDeclaration = [{
+    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
+  }];
+
+  let ggmlOperation = "DSV4_HC_PRE";
+  let ggmlParameters = "HcPreParameters";
+  let ggmlSources = [
+    FromF32<"scale", 0>,
+    FromI32Flag<"gated", 1>
+  ];
+}
+
+def Ggml_Dsv4HcPostOp : Ggml_Op<"dsv4_hc_post", [Pure]> {
+  let summary = "A block's output written back into hyper-connections' streams";
+  let description = [{
+    GGML's DSV4_HC_POST (`ggml_dsv4_hc_post`): stream `d` of the result
+    [n_embd, streams, tokens] is `x` [n_embd, tokens] times `post` [streams,
+    tokens] at `d`, plus the `residual` streams mixed by `comb` [streams
+    (to), streams (from), tokens] - without it, `residual`'s stream `d`.
+  }];
+  let arguments = (ins
+    AnyRankedTensor:$x,
+    AnyRankedTensor:$residual,
+    AnyRankedTensor:$post,
+    Optional<AnyRankedTensor>:$comb
+  );
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = [{
+    $x `,` $residual `,` $post (`comb` $comb^)? attr-dict
+    `:` functional-type(operands, results)
+  }];
+
+  // What GGML asserts of its operands, said where the two were captured
+  // equal.
+  let extraClassDeclaration = [{
+    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
+  }];
+
+  let ggmlOperation = "DSV4_HC_POST";
 }
 
 #endif // HIP_DIALECT_GGML_IR_GGMLOPS_TD

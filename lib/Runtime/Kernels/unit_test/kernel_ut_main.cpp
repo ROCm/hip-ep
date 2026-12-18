@@ -93,6 +93,8 @@ static const Leaf kLeaves[] = {
      "hipdnn-kernel-ut-group-norm-xfp32-wfp32-yfp32.exe"},
     {"group_norm", "Xfp64_Wfp64_Yfp64",
      "hipdnn-kernel-ut-group-norm-xfp64-wfp64-yfp64.exe"},
+    {"winograd_conv", "Xfp16_Wfp16_Yfp16",
+     "hipdnn-kernel-ut-winograd-conv-xfp16-wfp16-yfp16.exe"},
 };
 
 static std::string executableDirectory() {

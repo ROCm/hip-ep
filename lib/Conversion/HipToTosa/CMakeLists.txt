@@ -4,7 +4,9 @@
 ##
 
 add_library(HipToTosa STATIC
+	AttentionToTosa.cpp
 	HipToTosa.cpp
+	TosaAttention.cpp
 )
 
 add_dependencies(HipToTosa

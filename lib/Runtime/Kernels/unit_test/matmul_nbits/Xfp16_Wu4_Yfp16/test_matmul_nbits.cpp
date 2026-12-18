@@ -2201,12 +2201,12 @@ static int runMain(int argc, char* argv[]) {
   const int tier = hipdnn_ep_test::resolveCoverageTier(argc, argv);
   const int sweep_rc = sweep::run(tier);
   const int dp4a_rc = dp4a_rows::run();
-  // The extended entries run on gfx1151 only; elsewhere only the sweep above
-  // applies.
+  // The extended entries run on gfx1151 and gfx1201 only; elsewhere only the
+  // sweep above applies.
   int forced_rc = 0;
   if (!hip_matmul_nbits_u4_wmma_ext_device())
-    std::printf("SKIP: extended WMMA entries run on gfx1151 only, not %s\n",
-                prop.gcnArchName);
+    std::printf("SKIP: extended WMMA entries run on gfx1151 and gfx1201 only, "
+                "not %s\n", prop.gcnArchName);
   else
     forced_rc = forced::run();
   const int group_rc = group::run();
