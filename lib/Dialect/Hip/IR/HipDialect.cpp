@@ -4,6 +4,7 @@
  */
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/IR/HipQdqIo.h"
 #include "hip/Dialect/Hip/IR/QMoEUtils.h"
 #include "hip/qmoe_abi.h"
 
@@ -15,6 +16,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Dialect/Traits.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/DialectImplementation.h"
 #include "mlir/IR/Matchers.h"
@@ -793,10 +795,12 @@ static ParseResult parseSingleInitDpsOp(OpAsmParser &parser,
   return success();
 }
 
-/// Print a single-init DPS compute op.
+/// Print a single-init DPS compute op. `elidedAttrs` are left out of the
+/// attribute dictionary, for attributes at their default value.
 static void printSingleInitDpsOp(OpAsmPrinter &p, Operation *op, Value ctx,
                                  ValueRange scalarArgs, ValueRange ins,
-                                 ValueRange outs) {
+                                 ValueRange outs,
+                                 ArrayRef<StringRef> elidedAttrs = {}) {
   p << "(";
   p.printOperand(ctx);
   for (Value s : scalarArgs) {
@@ -807,7 +811,7 @@ static void printSingleInitDpsOp(OpAsmPrinter &p, Operation *op, Value ctx,
   printOperandListWithTypes(p, ins);
   p << " outs";
   printOperandListWithTypes(p, outs);
-  p.printOptionalAttrDict(op->getAttrs());
+  p.printOptionalAttrDict(op->getAttrs(), elidedAttrs);
   if (op->getNumResults() > 0) {
     p << " -> ";
     llvm::interleaveComma(op->getResultTypes(), p);
@@ -1025,6 +1029,21 @@ void ConvTransposeOp::getEffects(
 }
 
 //===----------------------------------------------------------------------===//
+// ReduceProductOp: ins(lhs, rhs), outs(output)
+// Sum or mean of lhs * rhs along one run of axes
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange ReduceProductOp::getDpsInitsMutable() {
+  return getOutputMutable();
+}
+
+void ReduceProductOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+//===----------------------------------------------------------------------===//
 // WinogradConvOp: ins(input, weights, bias, residual), outs(output)
 //===----------------------------------------------------------------------===//
 
@@ -1036,6 +1055,64 @@ void WinogradConvOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {
   emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult ReduceProductOp::verify() {
+  if (failed(verifyDpsComputeOp(*this, {getLhs(), getRhs(), getOutput()},
+                                /*numInits=*/1)))
+    return failure();
+  auto lhsType = cast<ShapedType>(getLhs().getType());
+  auto rhsType = cast<ShapedType>(getRhs().getType());
+  auto outputType = cast<ShapedType>(getOutput().getType());
+  Type elementType = lhsType.getElementType();
+  if ((!elementType.isF16() && !elementType.isF32()) ||
+      rhsType.getElementType() != elementType ||
+      outputType.getElementType() != elementType)
+    return emitOpError("expected lhs, rhs and output of one element type, "
+                       "f16 or f32");
+  if (!lhsType.hasStaticShape() || !rhsType.hasStaticShape() ||
+      !outputType.hasStaticShape())
+    return emitOpError("expected static shapes");
+  if (getMean() != 0 && getMean() != 1)
+    return emitOpError("mean must be 0 (sum) or 1 (mean)");
+
+  SmallVector<int64_t> shape;
+  if (!OpTrait::util::getBroadcastedShape(lhsType.getShape(),
+                                          rhsType.getShape(), shape))
+    return emitOpError("lhs and rhs do not broadcast");
+  int64_t rank = static_cast<int64_t>(shape.size());
+  ArrayRef<int64_t> axes = getReducedAxes();
+  if (axes.empty())
+    return emitOpError("reduced_axes must not be empty");
+  for (auto [index, axis] : llvm::enumerate(axes))
+    if (axis < 0 || axis >= rank ||
+        axis != axes.front() + static_cast<int64_t>(index))
+      return emitOpError("reduced_axes must be ascending, adjacent axes of "
+                         "the broadcast shape");
+  // Along the reduced run an operand is either the broadcast shape or 1s.
+  for (ShapedType type : {lhsType, rhsType}) {
+    int64_t lead = rank - type.getRank();
+    bool full = true, unit = true;
+    for (int64_t axis : axes) {
+      int64_t extent = axis < lead ? 1 : type.getDimSize(axis - lead);
+      full &= extent == shape[axis];
+      unit &= extent == 1;
+    }
+    if (!full && !unit)
+      return emitOpError("along reduced_axes an operand has the broadcast "
+                         "extents or extent 1 throughout");
+  }
+  SmallVector<int64_t> expected;
+  for (int64_t axis = 0; axis < rank; ++axis) {
+    if (!llvm::is_contained(axes, axis))
+      expected.push_back(shape[axis]);
+    else if (getKeepdims() != 0)
+      expected.push_back(1);
+  }
+  if (outputType.getShape() != ArrayRef<int64_t>(expected))
+    return emitOpError("output shape does not match the reduced broadcast "
+                       "shape");
+  return success();
 }
 
 //===----------------------------------------------------------------------===//
@@ -1787,15 +1864,29 @@ LogicalResult SkipLayerNormOp::verify() {
     dataOperands.push_back(out);
 
   // The runtime reads every operand as the input's element type, f16 or f32,
-  // and takes gamma's element count as the row length.
+  // and takes gamma's element count as the row length. With quantized I/O
+  // the two inputs and the one output hold codes of one integer type and
+  // gamma, beta and bias are fp32.
   auto inputType = cast<ShapedType>(getInput().getType());
   Type elemType = inputType.getElementType();
-  if (!elemType.isF16() && !elemType.isF32())
-    return emitOpError("expected f16 or f32 elements, got ") << elemType;
-  for (Value v : dataOperands)
-    if (cast<ShapedType>(v.getType()).getElementType() != elemType)
-      return emitOpError("expected all operands to have element type ")
-             << elemType;
+  if (getQdqIo(getOperation())) {
+    if (numOutputs != 1)
+      return emitOpError("with qdq_* attributes has one output");
+    for (Value v : {getGamma(), getBeta(), getBias()})
+      if (v && !cast<ShapedType>(v.getType()).getElementType().isF32())
+        return emitOpError(
+            "with qdq_* attributes takes fp32 gamma, beta and bias");
+  } else {
+    if (!elemType.isF16() && !elemType.isF32())
+      return emitOpError("expected f16 or f32 elements, got ") << elemType;
+    for (Value v : dataOperands)
+      if (cast<ShapedType>(v.getType()).getElementType() != elemType)
+        return emitOpError("expected all operands to have element type ")
+               << elemType;
+  }
+  if (failed(verifyQdqIo(getOperation(), getInput(), getOutputs().front())) ||
+      failed(verifyQdqSecondInput(getOperation(), getInput(), getSkip())))
+    return failure();
   // The kernel writes each output with the input's element count.
   if (inputType.hasRank()) {
     for (Value out : getOutputs()) {
@@ -1851,7 +1942,12 @@ LogicalResult LayerNormOp::verify() {
     dataOperands.push_back(b);
   for (Value out : getOutputs())
     dataOperands.push_back(out);
-  return verifyDpsComputeOp(*this, dataOperands, /*numInits=*/numOutputs);
+  if (failed(verifyDpsComputeOp(*this, dataOperands, /*numInits=*/numOutputs)))
+    return failure();
+  // Quantized I/O covers the normalized rows: no quantized mean / inv_std.
+  if (getQdqIo(getOperation()) && numOutputs != 1)
+    return emitOpError("with qdq_* attributes has one output");
+  return verifyQdqIo(getOperation(), getInput(), getOutputs().front());
 }
 
 //===----------------------------------------------------------------------===//
@@ -1872,6 +1968,13 @@ LogicalResult InstanceNormOp::verify() {
   SmallVector<Value> dataOperands{getInput(), getScale(), getBias(),
                                   getOutput()};
   if (failed(verifyDpsComputeOp(*this, dataOperands, /*numInits=*/1)))
+    return failure();
+  // With quantized I/O the tensor holds codes; scale and bias stay fp32.
+  if (getQdqIo(getOperation()))
+    for (Value v : {getScale(), getBias()})
+      if (!cast<ShapedType>(v.getType()).getElementType().isF32())
+        return emitOpError("with qdq_* attributes takes fp32 scale and bias");
+  if (failed(verifyQdqIo(getOperation(), getInput(), getOutput())))
     return failure();
 
   auto rankedShape = [](Type t) -> std::optional<int64_t> {
@@ -1917,6 +2020,15 @@ LogicalResult BatchNormOp::verify() {
   SmallVector<Value> dataOperands{getInput(), getScale(),    getBias(),
                                   getMean(),  getVariance(), getOutput()};
   if (failed(verifyDpsComputeOp(*this, dataOperands, /*numInits=*/1)))
+    return failure();
+  // With quantized I/O the tensor holds codes; the per-channel vectors stay
+  // fp32.
+  if (getQdqIo(getOperation()))
+    for (Value v : {getScale(), getBias(), getMean(), getVariance()})
+      if (!cast<ShapedType>(v.getType()).getElementType().isF32())
+        return emitOpError("with qdq_* attributes takes fp32 scale, bias, "
+                           "mean and variance");
+  if (failed(verifyQdqIo(getOperation(), getInput(), getOutput())))
     return failure();
 
   auto rankedShape = [](Type t) -> std::optional<int64_t> {
@@ -1983,6 +2095,18 @@ LogicalResult GroupNormOp::verify() {
   dataOperands.push_back(getOutput());
   if (failed(verifyDpsComputeOp(*this, dataOperands, /*numInits=*/1)))
     return failure();
+  // With quantized I/O the tensor holds codes; scale and bias stay fp32.
+  if (getQdqIo(getOperation()))
+    for (Value v : {getScale(), getBias()})
+      if (!cast<ShapedType>(v.getType()).getElementType().isF32())
+        return emitOpError("with qdq_* attributes takes fp32 scale and bias");
+  if (failed(verifyQdqIo(getOperation(), getInput(), getOutput())))
+    return failure();
+  // The quantized kernel has the norm's own activations and no residual: a
+  // residual would be a second quantized input with its own parameters.
+  if (getQdqIo(getOperation()) && (getResidual() || getActivation() > 1))
+    return emitOpError("with qdq_* attributes takes no residual and no "
+                       "activation other than SiLU");
   // The kernel reads the residual with the output's offsets, so the residual
   // has the input's runtime shape. The two types may still differ in which
   // extents are static: the residual is matched against the norm's result,
@@ -2700,7 +2824,12 @@ void MiopenSoftmaxOp::getEffects(
 }
 
 LogicalResult MiopenSoftmaxOp::verify() {
-  return verifyDpsComputeOp(*this, {getInput(), getOutput()}, /*numInits=*/1);
+  if (failed(
+          verifyDpsComputeOp(*this, {getInput(), getOutput()}, /*numInits=*/1)))
+    return failure();
+  if (getLogOutput() && getQdqIo(getOperation()))
+    return emitOpError("has no log softmax with qdq_* attributes");
+  return verifyQdqIo(getOperation(), getInput(), getOutput());
 }
 
 ParseResult MiopenSoftmaxOp::parse(OpAsmParser &parser,
@@ -2709,8 +2838,11 @@ ParseResult MiopenSoftmaxOp::parse(OpAsmParser &parser,
 }
 
 void MiopenSoftmaxOp::print(OpAsmPrinter &p) {
+  SmallVector<StringRef, 1> elided;
+  if (!getLogOutput())
+    elided.push_back(getLogOutputAttrName());
   printSingleInitDpsOp(p, *this, getCtx(), /*scalarArgs=*/{}, {getInput()},
-                       {getOutput()});
+                       {getOutput()}, elided);
 }
 
 //===----------------------------------------------------------------------===//
@@ -3330,6 +3462,16 @@ LogicalResult GegluOp::verify() {
 
 MutableOperandRange PoolOp::getDpsInitsMutable() { return getOutputsMutable(); }
 
+LogicalResult PoolOp::verify() {
+  // Quantized I/O covers the pooled values; there is no quantized form of
+  // the argmax indices.
+  if (getQdqIo(getOperation()) && getOutputs().size() != 1)
+    return emitOpError("with qdq_* attributes has one output");
+  if (getOutputs().empty())
+    return success();
+  return verifyQdqIo(getOperation(), getInput(), getOutputs().front());
+}
+
 void PoolOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {
@@ -3598,6 +3740,18 @@ void ReduceSumOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {
   emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+//===----------------------------------------------------------------------===//
+// ReduceSumOp / ReduceMeanOp: the quantized I/O attributes
+//===----------------------------------------------------------------------===//
+
+LogicalResult ReduceSumOp::verify() {
+  return verifyQdqIo(getOperation(), getData(), getOutput());
+}
+
+LogicalResult ReduceMeanOp::verify() {
+  return verifyQdqIo(getOperation(), getData(), getOutput());
 }
 
 //===----------------------------------------------------------------------===//
@@ -5906,6 +6060,35 @@ MutableOperandRange NotOp::getDpsInitsMutable() { return getYMutable(); }
 void NotOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+//===----------------------------------------------------------------------===//
+// Bitwise ops
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange BitwiseAndOp::getDpsInitsMutable() { return getCMutable(); }
+MutableOperandRange BitwiseOrOp::getDpsInitsMutable() { return getCMutable(); }
+MutableOperandRange BitwiseXorOp::getDpsInitsMutable() { return getCMutable(); }
+MutableOperandRange BitwiseNotOp::getDpsInitsMutable() { return getYMutable(); }
+
+void BitwiseAndOp::getEffects(
+    SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+void BitwiseOrOp::getEffects(
+    SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+void BitwiseXorOp::getEffects(
+    SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+void BitwiseNotOp::getEffects(
+    SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
   emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
 }
 

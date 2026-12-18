@@ -512,6 +512,9 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm) {
                          ::hip::compiler::PipelineSlot::AfterOnnxLoopOutline);
 
   pm.addPass(createConvertOnnxToHipPass());
+  // Turn a nearest upsample written as reshapes, broadcasts and transposes
+  // into one hip.resize, before either flow fuses around its parts.
+  pm.addNestedPass<func::FuncOp>(createRecognizeNearestUpsamplePass());
 
   // Fold constant-parameter BatchNorm into the producing convolutions while
   // the conv -> add -> batch_norm chain is still as converted: this head is
@@ -519,8 +522,13 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm) {
   // outlining there.
   pm.addNestedPass<func::FuncOp>(createFoldBatchNormPass());
   // Run a pointwise op on the input of a nearest upsample instead of on its
-  // larger result, before either flow fuses around the upsample.
-  pm.addNestedPass<func::FuncOp>(createHoistPointwiseOverUpsamplePass());
+  // larger result, before either flow fuses around the upsample. Broadcasts
+  // stay in front of their readers here: a rocMLIR kernel reads one as a
+  // view. The default flow takes them behind this head.
+  HoistPointwiseOverUpsamplePassOptions hoistOptions;
+  hoistOptions.hoistOverBroadcasts = false;
+  pm.addNestedPass<func::FuncOp>(
+      createHoistPointwiseOverUpsamplePass(hoistOptions));
   // A slice of a convolution result restricts the convolution itself, after
   // the batch norms are in the filters. A spatial step stays a slice here:
   // the default flow's library convolutions are not faster at every larger
@@ -534,6 +542,9 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm) {
   // Fold primitive LayerNorm chains here too: in the tail, the rocMLIR flow
   // has already outlined their elementwise ops into kernels.
   pm.addNestedPass<func::FuncOp>(createFoldLayerNormPass());
+  // What is left of a product read only by a sum or a mean becomes one
+  // kernel. Behind the layer norm fold, which takes its squares first.
+  pm.addNestedPass<func::FuncOp>(createFuseReduceOfProductPass());
   // Read a slice of an assembled tensor (a Slice or Split of a Concat operand)
   // from the part it reads, before either flow fuses around the concatenation.
   pm.addNestedPass<func::FuncOp>(createFoldExtractSlicesPass());
@@ -572,6 +583,9 @@ void mlir::hip::buildOnnxToHipPipeline(OpPassManager &pm,
                                        const OnnxToHipPipelineOptions &options,
                                        morphizen::FileSystem *fs) {
   buildOnnxToHipPipelineHead(pm);
+  // Without rocMLIR kernels a broadcast is a copy, so a pointwise op runs in
+  // front of it.
+  pm.addNestedPass<func::FuncOp>(createHoistPointwiseOverUpsamplePass());
   buildOnnxToHipPipelineTail(pm, options, fs);
 }
 
@@ -662,9 +676,13 @@ void mlir::hip::buildRocMlirPipeline(
     OpPassManager &pm, const mlir::hip::RocMlirPipelineOptions &options) {
   // rocMLIR has no transposed-convolution anchor, so split conv_transpose into
   // plain convolutions before anything tries to outline a kernel around it.
-  pm.addPass(mlir::hip::createDecomposeConvTransposePass());
+  // The pipeline is registered on builtin.module and these passes are anchored
+  // on func.func. Nest them here, as addRocMlirFusionPasses nests its passes:
+  // hip-mlir-opt's implicit nesting would paper over addPass, but the default
+  // PassManager rejects that anchor mismatch.
+  pm.addNestedPass<func::FuncOp>(mlir::hip::createDecomposeConvTransposePass());
   addRocMlirFusionPasses(pm, FuseRocMlirAnchorPassOptions());
-  pm.addPass(mlir::hip::createConvertHipToTosaPass());
+  pm.addNestedPass<func::FuncOp>(mlir::hip::createConvertHipToTosaPass());
   pm.addPass(mlir::createCanonicalizerPass());
 }
 
@@ -698,6 +716,7 @@ void mlir::hip::buildRocMlirFusionPipeline(
                                         options.gemmGemmAccelTypes.end());
   fuseOptions.standaloneElementwise = options.standaloneElementwise;
   fuseOptions.int4Weights = options.int4Weights;
+  fuseOptions.attention = options.attention;
   addRocMlirFusionPasses(pm, fuseOptions, options.report);
 }
 

@@ -1,0 +1,197 @@
+##
+# ** Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# ** Licensed under the MIT License.
+##
+
+# The Loom compiler backend (HIP_EP_ENABLE_LOOM). Everything Loom-specific
+# lives under this directory; the HIP pipeline reaches it only through
+# include/hip/Loom/Loom.h.
+
+set(HIP_EP_LOOM_TOOLCHAIN "" CACHE PATH
+    "Prefix produced by lib/Loom/Toolchain/build_toolchain.py")
+if(NOT HIP_EP_LOOM_TOOLCHAIN)
+  message(FATAL_ERROR "HIP_EP_ENABLE_LOOM requires HIP_EP_LOOM_TOOLCHAIN")
+endif()
+
+# The toolchain must be the pinned revision and tree, and its tools the ones
+# the manifest names.
+set(_loom_pin_file "${CMAKE_CURRENT_SOURCE_DIR}/Toolchain/pin.json")
+set(_loom_manifest_file "${HIP_EP_LOOM_TOOLCHAIN}/toolchain.json")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  "${_loom_pin_file}" "${_loom_manifest_file}")
+file(READ "${_loom_pin_file}" _loom_pin)
+file(READ "${_loom_manifest_file}" _loom_manifest)
+foreach(_field revision tree)
+  string(JSON _expected GET "${_loom_pin}" ${_field})
+  if(_field STREQUAL "revision")
+    string(JSON _actual GET "${_loom_manifest}" source)
+  else()
+    string(JSON _actual GET "${_loom_manifest}" tree)
+  endif()
+  if(NOT _expected STREQUAL _actual)
+    message(FATAL_ERROR
+      "Loom toolchain ${_field} ${_actual} does not match pin.json (${_expected})")
+  endif()
+endforeach()
+
+# hip-loom-prepare is built inside the toolchain from Tools/prepare: the
+# toolchain must have been built from the sources in this tree
+# (build_toolchain.py's prepare_sources_sha256).
+file(GLOB_RECURSE _loom_prepare_sources CONFIGURE_DEPENDS
+  RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/Tools/prepare"
+  "${CMAKE_CURRENT_SOURCE_DIR}/Tools/prepare/*")
+list(SORT _loom_prepare_sources)
+set(_loom_prepare_identity "")
+foreach(_path IN LISTS _loom_prepare_sources)
+  file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/Tools/prepare/${_path}" _hash)
+  string(APPEND _loom_prepare_identity "${_path}:${_hash}\n")
+endforeach()
+string(SHA256 _loom_prepare_expected "${_loom_prepare_identity}")
+string(JSON _loom_prepare_actual ERROR_VARIABLE _loom_prepare_error
+       GET "${_loom_manifest}" prepare_sources)
+if(_loom_prepare_error OR NOT _loom_prepare_actual STREQUAL _loom_prepare_expected)
+  message(FATAL_ERROR
+    "The Loom toolchain's hip-loom-prepare was not built from "
+    "lib/Loom/Tools/prepare in this tree; rebuild the toolchain with "
+    "build_toolchain.py")
+endif()
+
+# Everything model compilation reads from the package directory; its hashes
+# form the package identity.
+set(HIP_LOOM_PACKAGE_DIR "${CMAKE_BINARY_DIR}/share/hip-ep/loom")
+set(HIP_LOOM_TOOLS loom-link loom-compile hip-loom-prepare)
+set(_loom_inputs "")
+configure_file("${_loom_manifest_file}" "${HIP_LOOM_PACKAGE_DIR}/toolchain.json"
+               COPYONLY)
+list(APPEND _loom_inputs toolchain.json)
+foreach(_tool IN LISTS HIP_LOOM_TOOLS)
+  set(_path "bin/${_tool}${CMAKE_EXECUTABLE_SUFFIX}")
+  configure_file("${HIP_EP_LOOM_TOOLCHAIN}/${_path}"
+                 "${HIP_LOOM_PACKAGE_DIR}/${_path}" COPYONLY)
+  string(JSON _expected GET "${_loom_manifest}" sha256 ${_tool})
+  file(SHA256 "${HIP_LOOM_PACKAGE_DIR}/${_path}" _actual)
+  if(NOT _expected STREQUAL _actual)
+    message(FATAL_ERROR "Loom tool ${_tool} does not match toolchain.json")
+  endif()
+  list(APPEND _loom_inputs "${_path}")
+endforeach()
+
+# Kernel recipes and their data, read by model compilation. Each layer keeps
+# its recipes under <layer>/Recipes: formats (decoders, codebooks), targets
+# (processor resources) and operators (Ops/<Name>). They share one package
+# tree, recipes/, so their relative paths must not collide.
+set(_loom_recipe_roots Formats/Recipes)
+foreach(_root IN LISTS _loom_recipe_roots)
+  file(GLOB_RECURSE _loom_recipes CONFIGURE_DEPENDS
+    RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/${_root}" ${_root}/*)
+  foreach(_path IN LISTS _loom_recipes)
+    if("recipes/${_path}" IN_LIST _loom_inputs)
+      message(FATAL_ERROR "Loom recipe recipes/${_path} is in two layers")
+    endif()
+    configure_file("${_root}/${_path}" "${HIP_LOOM_PACKAGE_DIR}/recipes/${_path}" COPYONLY)
+    list(APPEND _loom_inputs "recipes/${_path}")
+  endforeach()
+endforeach()
+
+string(JSON _loom_target_count ERROR_VARIABLE _loom_targets_error
+       LENGTH "${_loom_manifest}" targets)
+if(_loom_targets_error OR _loom_target_count EQUAL 0)
+  message(FATAL_ERROR
+    "${_loom_manifest_file} names no targets; rebuild it with build_toolchain.py")
+endif()
+math(EXPR _loom_last_target "${_loom_target_count} - 1")
+set(HIP_LOOM_PROCESSORS "")
+foreach(_index RANGE ${_loom_last_target})
+  string(JSON _processor GET "${_loom_manifest}" targets ${_index})
+  list(APPEND HIP_LOOM_PROCESSORS "${_processor}")
+endforeach()
+# Tests that run Loom code objects on the GPU build them for these processors.
+set_property(GLOBAL PROPERTY HIP_LOOM_PROCESSORS "${HIP_LOOM_PROCESSORS}")
+
+list(SORT _loom_inputs)
+set(_loom_identity "")
+set(packed_files "")
+foreach(_path IN LISTS _loom_inputs)
+  file(SHA256 "${HIP_LOOM_PACKAGE_DIR}/${_path}" _hash)
+  string(APPEND _loom_identity "${_path}:${_hash}\n")
+  string(APPEND packed_files "  {\"${_path}\", \"${_hash}\"},\n")
+  get_filename_component(_dir "${_path}" DIRECTORY)
+  if(_dir STREQUAL "bin")
+    install(PROGRAMS "${HIP_LOOM_PACKAGE_DIR}/${_path}"
+            DESTINATION share/hip-ep/loom/bin)
+  else()
+    install(FILES "${HIP_LOOM_PACKAGE_DIR}/${_path}"
+            DESTINATION "share/hip-ep/loom/${_dir}")
+  endif()
+endforeach()
+# The compiler's own sources also shape its output.
+set(_loom_sources Core/HostLaunchLowering.cpp Core/HostLaunchLowering.h
+    Runtime/packed_matmul_image.fbs)
+foreach(_path IN LISTS _loom_sources)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/${_path}")
+  file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/${_path}" _hash)
+  string(APPEND _loom_identity "${_path}:${_hash}\n")
+endforeach()
+string(SHA256 HIP_LOOM_PACKAGE_ID "${_loom_identity}")
+set(packed_processors "")
+foreach(_processor IN LISTS HIP_LOOM_PROCESSORS)
+  string(APPEND packed_processors "  \"${_processor}\",\n")
+endforeach()
+configure_file(Core/PackedToolchain.h.in PackedToolchain.h @ONLY)
+
+add_library(HipLoom STATIC
+  Core/DeviceTarget.cpp
+  Core/HostLaunchLowering.cpp)
+target_include_directories(HipLoom
+  PUBLIC ${PROJECT_SOURCE_DIR}/include
+  PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/Core)
+target_link_libraries(HipLoom
+  PUBLIC MLIRPass MLIRIR
+  PRIVATE MLIRFuncDialect MLIRLLVMDialect LLVMSupport ${CMAKE_DL_LIBS})
+
+# Core/DeviceTarget.cpp loads HIP and ROCr by soname at call time; it uses only
+# their headers here. Without them, the backend accepts no encoding.
+function(_loom_runtime_soname target out)
+  set(_name "")
+  if(TARGET ${target})
+    get_target_property(_configs ${target} IMPORTED_CONFIGURATIONS)
+    foreach(_suffix IN LISTS _configs ITEMS "")
+      if(_suffix)
+        set(_suffix "_${_suffix}")
+      endif()
+      foreach(_property IMPORTED_SONAME IMPORTED_LOCATION)
+        get_target_property(_value ${target} ${_property}${_suffix})
+        if(_value)
+          get_filename_component(_name "${_value}" NAME)
+          break()
+        endif()
+      endforeach()
+      if(_name)
+        break()
+      endif()
+    endforeach()
+  endif()
+  set(${out} "${_name}" PARENT_SCOPE)
+endfunction()
+
+if(NOT WIN32)
+  find_package(hip CONFIG QUIET)
+  find_package(hsa-runtime64 CONFIG QUIET)
+  _loom_runtime_soname(hip::amdhip64 _loom_hip_runtime)
+  _loom_runtime_soname(hsa-runtime64::hsa-runtime64 _loom_hsa_runtime)
+  if(_loom_hip_runtime AND _loom_hsa_runtime)
+    target_compile_definitions(HipLoom PRIVATE
+      "HIP_LOOM_HIP_RUNTIME_LIB=\"${_loom_hip_runtime}\""
+      "HIP_LOOM_HSA_RUNTIME_LIB=\"${_loom_hsa_runtime}\"")
+    # Only this source: the ROCr include directory can also hold another
+    # flatbuffers version than the one the image schema is generated with.
+    set_property(SOURCE Core/DeviceTarget.cpp APPEND PROPERTY INCLUDE_DIRECTORIES
+      $<TARGET_PROPERTY:hsa-runtime64::hsa-runtime64,INTERFACE_INCLUDE_DIRECTORIES>)
+  else()
+    # Without them the backend cannot query the GPU it compiles for and
+    # would accept no encoding, so a Loom build without them is refused.
+    message(FATAL_ERROR "HIP_EP_ENABLE_LOOM requires the HIP and ROCr "
+                        "(hsa-runtime64) CMake packages")
+  endif()
+endif()
