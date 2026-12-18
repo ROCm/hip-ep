@@ -118,8 +118,12 @@ and it is the second field of every problem-cache key, so a known count adds a
 `+cu=<n>` suffix (`gfx1151+autotune=quick+cu=20`). Full and
 exhaustive tuning add split-K variants of every tile
 (`rock.enable_splitk_for_tuning`) only with `HIPDNN_EP_ROCMLIR_SPLITK=1`, which
-adds `+splitk` to those spaces; quick tuning always searches the quick list as
-is, including its split-K entries. A split-K candidate is timed with
+adds `+splitk` to those spaces; quick tuning searches the quick list,
+including its split-K entries, with one adjustment: for an f32 gemm on gfx1151
+the list is first replaced by the 20 best of a pool built by
+`refineF32GemmCandidates`
+(`include/hip/Compiler/RocMlir/F32GemmCandidates.h`), which offers split-K only
+where the quick list did. A split-K candidate is timed with
 the zero fill of its output, as at inference.
 `HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE` adds a `+no-standalone-ew` suffix
 after that, because it changes which ops run as rocMLIR kernels

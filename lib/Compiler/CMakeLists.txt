@@ -30,6 +30,7 @@ if(ENABLE_ROCMLIRTRITON)
   # (see the file header), so it adds no import-table dependency.
   target_sources(LibHipCompiler PRIVATE
     RocMlir/AdaptiveBenchmark.cpp
+    RocMlir/F32GemmCandidates.cpp
     RocMlir/RocMlirKernelCompiler.cpp
     RocMlir/RocMlirAutotune.cpp
     ${CMAKE_SOURCE_DIR}/tools/problem-cache/nearest_conv_tune.cpp
