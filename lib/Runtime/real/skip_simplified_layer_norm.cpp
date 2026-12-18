@@ -29,6 +29,20 @@
 int wrap_skip_simplified_layer_norm(
     RuntimeState *state, void *input, void *skip, void *gamma, void *bias,
     void *output, void *input_skip_bias_sum, int64_t input_num_elements,
+    int64_t gamma_num_elements, int64_t element_size_bytes, float epsilon,
+    void *a_quant, void *a_scale, int64_t quant_block_size) {
+  if (element_size_bytes != 2 && element_size_bytes != 4)
+    return -1;
+  return wrap_skip_simplified_layer_norm_typed(
+      state, input, skip, gamma, bias, output, input_skip_bias_sum,
+      input_num_elements, gamma_num_elements,
+      element_size_bytes == 2 ? HIPDNN_EP_DATATYPE_HALF : HIPDNN_EP_DATATYPE_FLOAT,
+      epsilon, a_quant, a_scale, quant_block_size);
+}
+
+int wrap_skip_simplified_layer_norm_typed(
+    RuntimeState *state, void *input, void *skip, void *gamma, void *bias,
+    void *output, void *input_skip_bias_sum, int64_t input_num_elements,
     int64_t gamma_num_elements, int64_t data_type, float epsilon,
     void *a_quant, void *a_scale, int64_t quant_block_size) {
   OP_PROFILE(

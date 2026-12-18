@@ -274,9 +274,11 @@ struct SkipRmsNormOpLowering : public ConvertOpToLLVMPattern<SkipRmsNormOp> {
         rewriter, loc, i64Type,
         rewriter.getI64IntegerAttr(
             quantOutputs.empty() ? 0 : op.getQuantBlockSize()));
-    Value dataTypeVal = LLVM::ConstantOp::create(
-      rewriter, loc, i64Type,
-      rewriter.getI64IntegerAttr(getHipdnnDataType(inputType.getElementType())));
+    const bool bf16 = elementType.isBF16();
+    Value format = LLVM::ConstantOp::create(
+        rewriter, loc, i64Type,
+        rewriter.getI64IntegerAttr(bf16 ? HIPDNN_EP_DATATYPE_BFLOAT16
+                                        : elementSizeBytes));
 
     // Runtime function signature (14 params)
     SmallVector<Type> paramTypes = {
@@ -289,7 +291,7 @@ struct SkipRmsNormOpLowering : public ConvertOpToLLVMPattern<SkipRmsNormOp> {
         ptrType, // input_skip_bias_sum (may be nullptr)
         i64Type, // input_num_elements
         i64Type, // gamma_num_elements
-        i64Type, // data_type
+        i64Type, // element size (legacy) or dtype (typed)
         f32Type, // epsilon
         ptrType, // a_quant (may be nullptr)
         ptrType, // a_scale (may be nullptr)
@@ -297,8 +299,11 @@ struct SkipRmsNormOpLowering : public ConvertOpToLLVMPattern<SkipRmsNormOp> {
     };
 
     FailureOr<LLVM::LLVMFuncOp> funcOp =
-        LLVM::lookupOrCreateFn(rewriter, module, kWrapSkipSimplifiedLayerNorm,
-                               paramTypes, rewriter.getI32Type());
+        LLVM::lookupOrCreateFn(
+          rewriter, module,
+          bf16 ? "wrap_skip_simplified_layer_norm_typed"
+             : kWrapSkipSimplifiedLayerNorm,
+          paramTypes, rewriter.getI32Type());
     if (failed(funcOp))
       return failure();
 
@@ -306,7 +311,7 @@ struct SkipRmsNormOpLowering : public ConvertOpToLLVMPattern<SkipRmsNormOp> {
                                skipPtr,          gammaPtr,
                                biasPtr,          outputPtr,
                                skipOutputPtr,    inputNumElements,
-                               gammaNumElements, dataTypeVal,
+                               gammaNumElements, format,
                                epsilonVal,       aQuantPtr,
                                aScalePtr,        quantBlockSizeVal};
 

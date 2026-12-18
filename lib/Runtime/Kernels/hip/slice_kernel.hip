@@ -153,6 +153,7 @@ extern "C" int hip_slice(void *stream, const void *input, void *output,
 
   switch (hip_dtype) {
   case HIP_DTYPE_BFLOAT16:
+    (void)hipGetLastError();
     hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_slice_kernel<uint16_t>),
                        dim3(grid_size), dim3(kBlockSize), 0, hip_stream,
                        static_cast<const uint16_t *>(input),

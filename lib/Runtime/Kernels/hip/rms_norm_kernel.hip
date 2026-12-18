@@ -498,7 +498,9 @@ static int hip_rms_norm_uniform(void *stream, const void *input,
                          scale_rows, epsilon);
     }
   } else if (hip_dtype == HIP_DTYPE_BFLOAT16) {
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_rms_norm_kernel<hip_bfloat16, false>),
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_rms_norm_kernel<hip_bfloat16,
+                                                     hip_bfloat16, hip_bfloat16,
+                                                     false>),
                        grid, block, 0, hip_stream,
                        static_cast<const hip_bfloat16 *>(input),
                        static_cast<const hip_bfloat16 *>(scale),

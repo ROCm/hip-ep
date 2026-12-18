@@ -92,7 +92,7 @@ PagedAttentionToHip::matchAndRewrite(mlir::Operation *op,
     auto cache = typeAt(3);
     if (op->getNumResults() != 3 || heads <= 0 || heads > 65535 ||
         kvHeads <= 0 || kvHeads > heads || heads + kvHeads > 65535 ||
-        heads % kvHeads != 0 || window <= 0 || window > 4096 ||
+        heads % kvHeads != 0 || window <= 0 ||
         !std::isfinite(scale) || scale < 0 || !std::isfinite(epsilon) || epsilon <= 0 ||
         integer("is_causal", 1) != 0 || integer("do_rotary", 0) != 1 ||
         integer("rotary_interleaved", 0) != 0 || integer("rotary_offset", 0) != 0 ||

@@ -35,6 +35,9 @@ struct Capture {
   int streamGets = 0, copies = 0, syncs = 0, queries = 0;
   int allocations = 0, launches = 0, prepares = 0;
   int compiledCalls = 0;
+  int bf16Calls = 0;
+  const void *keySource = nullptr, *valueSource = nullptr;
+  void *keyTarget = nullptr, *valueTarget = nullptr;
   int hostErrors = 0, nativeReturn = 0, nativeStatus = 0;
   bool copyFails = false, lookupHit = true;
   std::string lookupKey;
@@ -161,6 +164,18 @@ extern "C" int hip_paged_attention_latch_status(void *, int32_t *status,
     *status = code;
   ++cap.hostErrors;
   return 0;
+}
+extern "C" int hip_paged_attention_bf16_packed(
+  void *, const void *, void *keyTarget, void *valueTarget, const int32_t *, const int32_t *,
+    const int32_t *, const void *, const void *, const void *, const void *,
+    void *, void *, int, int, int, int, int, int, int, int, int, float, float,
+    void *, const void *keySource, const void *valueSource) {
+  ++cap.bf16Calls;
+  cap.keyTarget = keyTarget;
+  cap.valueTarget = valueTarget;
+  cap.keySource = keySource;
+  cap.valueSource = valueSource;
+  return cap.nativeReturn;
 }
 extern "C" int hip_paged_attention_f16_runtime(
     void *, const hip_paged_attention_f16_desc *desc, void *, size_t,
@@ -472,12 +487,41 @@ void testGenericRuntimeCacheCapacity() {
   CHECK(singleton.size() == 1 && singleton.count("b") == 1);
 }
 
+static void testBf16CacheOutputBinding() {
+  Fixture fixture;
+  alignas(16) std::array<uint16_t, 4 * 2048> caches{};
+  auto *key = caches.data();
+  auto *value = key + 2048;
+  auto *presentKey = value + 2048;
+  auto *presentValue = presentKey + 2048;
+  const auto call = [&](void *keyOut, void *valueOut) {
+    return wrap_paged_attention_bf16(
+        fixture.state(), fixture.q.data(), key, value, fixture.cum.data(),
+        fixture.past.data(), fixture.table.data(), fixture.q.data(),
+        fixture.q.data(), fixture.q.data(), fixture.q.data(),
+        fixture.output.data(), keyOut, valueOut, 2, 2, 2, 3, 2, 1, 1, 16, 1,
+        16, 1, 16, 1, 16, 32, 32, 2, 1, 16, 0.0f, 1e-6f);
+  };
+  reset();
+  CHECK(call(presentKey, presentValue) == 0);
+  CHECK(cap.bf16Calls == 1 && cap.copies == 0 && sessionError == 0);
+  CHECK(cap.keySource == key && cap.valueSource == value);
+  CHECK(cap.keyTarget == presentKey && cap.valueTarget == presentValue);
+  reset();
+  CHECK(call(key, value) == 0);
+  CHECK(cap.keyTarget == key && cap.valueTarget == value && cap.copies == 0);
+  reset();
+  CHECK(call(key + 8, presentValue) == HIP_PAGED_ATTENTION_INVALID_ARGUMENT);
+  CHECK(cap.bf16Calls == 0 && cap.copies == 0 && sessionError != 0);
+}
+
 int main() {
   testGenericRuntimeCacheCapacity();
   testRuntimeLutKey();
   testRuntimeTuningClassKey();
   testCompiledPageBoundary();
   testCompiledCacheOutputBinding();
+  testBf16CacheOutputBinding();
   if (failures)
     return 1;
   std::puts(

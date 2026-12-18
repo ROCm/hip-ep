@@ -11467,6 +11467,7 @@ extern "C" HIP_KERNEL_API int hip_matmul_nbits_bf16(
             n <= 0 || k <= 0 || k % 32 != 0)
         return hipErrorInvalidValue;
     const dim3 grid((static_cast<int64_t>(n) + 7) / 8, rows);
+    (void)hipGetLastError();
     hipLaunchKernelGGL(matmul_int4_bf16, grid, dim3(256), 0,
                                          static_cast<hipStream_t>(stream),
                                          static_cast<const hip_bfloat16 *>(activations),

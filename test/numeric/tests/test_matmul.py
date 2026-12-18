@@ -29,6 +29,52 @@ LLAMA_HIDDEN = 4096
 LLAMA_INTERMEDIATE = 14336
 
 
+@pytest.mark.parametrize("bf16_first", [False, True])
+def test_matmul_same_shape_fp16_bf16(model_runner, tmp_path, bf16_first):
+    import onnxruntime as ort
+    from ml_dtypes import bfloat16
+
+    formats = [(TensorProto.FLOAT16, np.float16), (TensorProto.BFLOAT16, bfloat16)]
+    if bf16_first:
+        formats.reverse()
+    rows, width, channels = 8, 32, 16
+    rng = np.random.default_rng(42)
+    data = rng.integers(-16, 17, (rows, width)) / 8
+    weights = rng.integers(-16, 17, (width, channels)) / 8
+    nodes, inputs, outputs, initializers = [], [], [], []
+    for index, (dtype, np_dtype) in enumerate(formats):
+        inputs.append(helper.make_tensor_value_info(f"X{index}", dtype, [rows, width]))
+        outputs.append(helper.make_tensor_value_info(f"Y{index}", dtype, [rows, channels]))
+        initializers.append(numpy_helper.from_array(weights.astype(np_dtype), f"W{index}"))
+        nodes.append(helper.make_node("MatMul", [f"X{index}", f"W{index}"], [f"Y{index}"]))
+    model = make_model_from_nodes(nodes, inputs, outputs, initializers=initializers)
+    model.ir_version = 9
+    path = tmp_path / "matmul_mixed_formats.onnx"
+    path.write_bytes(model.SerializeToString())
+    session = model_runner.backend.create_session(str(path))
+    binding = session.io_binding()
+    result_buffers = []
+    for index, (dtype, np_dtype) in enumerate(formats):
+        input_bits = data.astype(np_dtype).view(np.uint16)
+        output_bits = np.zeros((rows, channels), dtype=np.uint16)
+        binding.bind_ortvalue_input(
+            f"X{index}", ort.OrtValue.ortvalue_from_numpy_with_onnx_type(input_bits, dtype)
+        )
+        binding.bind_ortvalue_output(
+            f"Y{index}", ort.OrtValue.ortvalue_from_numpy_with_onnx_type(output_bits, dtype)
+        )
+        result_buffers.append((input_bits, output_bits, np_dtype))
+    session.run_with_iobinding(binding)
+    expected = data.astype(np.float32) @ weights.astype(np.float32)
+    for _, output_bits, np_dtype in result_buffers:
+        actual = output_bits.view(np_dtype).astype(np.float32)
+        rounded = expected.astype(np_dtype).astype(np.float32)
+        if np_dtype is bfloat16:
+            np.testing.assert_allclose(actual, rounded, rtol=2**-7, atol=1e-6)
+        else:
+            np.testing.assert_array_equal(actual, rounded)
+
+
 def _make_matmul_model(
     input_shape: list[int], weight_shape: list[int], dtype=np.float16
 ):

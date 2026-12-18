@@ -55,8 +55,8 @@ GatedDeltaNetToHip::matchAndRewrite(mlir::Operation *op,
     return rewriter.notifyMatchFailure(op, "qk_l2_norm must be 1");
   }
   const auto capacity = readInt("state_update_capacity", 0);
-  if (capacity < 0 || capacity > 7)
-    return rewriter.notifyMatchFailure(op, "capture capacity must be in [0, 7]");
+  if (capacity < 0)
+    return rewriter.notifyMatchFailure(op, "capture capacity must be nonnegative");
   float scale = 0.0f;
   if (auto attr = op->getAttrOfType<mlir::FloatAttr>("scale")) {
     scale = static_cast<float>(attr.getValueAsDouble());
@@ -246,7 +246,10 @@ GatedDeltaNetToHip::matchAndRewrite(mlir::Operation *op,
     auto activity = getOptionalOperand(10);
     const auto keyHeads = qkWidth / (2 * headSizeQk);
     auto updates = dyn_cast<RankedTensorType>(op->getResult(2).getType());
-    const auto width = capacity * (numHeadsV + keyHeads * 128 + numHeadsV * 128);
+    const auto widthPerToken = numHeadsV + keyHeads * 128 + numHeadsV * 128;
+    if (capacity > INT64_MAX / widthPerToken)
+      return rewriter.notifyMatchFailure(op, "capture width overflows i64");
+    const auto width = capacity * widthPerToken;
     if (!hasCuSeqlens || !elem.isF16() || headSizeQk != 128 ||
         headSizeV != 128 || numHeadsV <= 0 || numHeadsV > 65535 ||
         decayType.getElementType() != f32 || !counts || !activity ||

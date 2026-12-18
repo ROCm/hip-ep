@@ -73,7 +73,8 @@ extern "C" int wrap_paged_attention_bf16(
     int64_t presentKeyPage, int64_t presentValueBlocks, int64_t presentValuePage,
     int64_t rotaryLength, int64_t sinLength, int64_t heads, int64_t kvHeads,
     int64_t window, float scale, float epsilon) {
-  auto stream = state ? hipdnn_ep_state_get_stream(state) : nullptr;
+  auto stream = state ? static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state))
+                      : nullptr;
   auto *error = state ? hipdnn_ep_state_get_error_flag_device_ptr(state) : nullptr;
   if (!stream || !error)
     return -1;
@@ -82,8 +83,7 @@ extern "C" int wrap_paged_attention_bf16(
     return status;
   };
   if (!query || !key || !value || !cu || !past || !table || !cosCache ||
-      !sinCache || !qNorm || !kNorm || !output || key == value ||
-      key != presentKey || value != presentValue || tokens <= 0 ||
+      !sinCache || !qNorm || !kNorm || !output || key == value || tokens <= 0 ||
       tokens > INT32_MAX || outputTokens != tokens || batch <= 0 ||
       batch > tokens || batch > 65535 || cuCount != batch + 1 || tableRows != batch ||
       columns <= 0 || columns > INT32_MAX || blocks <= 0 || blocks > INT32_MAX ||
@@ -101,16 +101,22 @@ extern "C" int wrap_paged_attention_bf16(
   if (bytes > UINTPTR_MAX - keyStart || bytes > UINTPTR_MAX - valueStart ||
       (keyStart < valueStart + bytes && valueStart < keyStart + bytes))
     return fail(HIP_PAGED_ATTENTION_INVALID_ARGUMENT);
+  void *keyTarget = nullptr;
+  void *valueTarget = nullptr;
+  if (resolve_cache_target(stream, key, presentKey, bytes, "key", &keyTarget) ||
+      resolve_cache_target(stream, value, presentValue, bytes, "value",
+                           &valueTarget))
+    return fail(HIP_PAGED_ATTENTION_INVALID_ARGUMENT);
   if (hipdnn_ep_state_ensure_paged_attention_scratch(
           state, static_cast<size_t>(tokens) * heads * 256) != 0)
     return fail(HIP_PAGED_ATTENTION_INVALID_ARGUMENT);
   auto *scratch = hipdnn_ep_state_get_paged_attention_scratch(state);
   const auto rc = hip_paged_attention_bf16_packed(
-      stream, query, key, value, cu, past, table, cosCache, sinCache, qNorm,
+      stream, query, keyTarget, valueTarget, cu, past, table, cosCache, sinCache, qNorm,
       kNorm, scratch, output, static_cast<int>(tokens), static_cast<int>(batch),
       static_cast<int>(columns), static_cast<int>(blocks), static_cast<int>(pageSize),
       static_cast<int>(heads), static_cast<int>(kvHeads), static_cast<int>(rotaryLength),
-      static_cast<int>(window), scale, epsilon, error);
+      static_cast<int>(window), scale, epsilon, error, key, value);
   return rc == 0 ? 0 : fail(rc);
 }
 

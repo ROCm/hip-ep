@@ -115,10 +115,8 @@ MatMulNBitsToHip::matchAndRewrite(mlir::Operation *op,
     if (!activationType.isBF16() || !scalesType.isBF16() ||
         !rt.getElementType().isBF16() ||
         (bias && !mlir::cast<mlir::ShapedType>(bias.getType())
-                      .getElementType().isBF16()) ||
-        bitsAttr.getInt() != 4 || blockSizeAttr.getInt() != 32 ||
-        KAttr.getInt() <= 0 || KAttr.getInt() % 32 != 0 || zeroPoints || gIdx)
-      return rewriter.notifyMatchFailure(op, "requires BF16 symmetric INT4/block-32");
+                      .getElementType().isBF16()))
+      return rewriter.notifyMatchFailure(op, "requires uniform BF16 activation, scales, bias and output");
   }
 
   // Validate and detect the scales element type. ONNX MatMulNBits allows

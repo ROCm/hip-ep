@@ -3543,7 +3543,8 @@ HIP_KERNEL_API int hip_paged_attention_bf16_packed(
     const void *cos_cache, const void *sin_cache, const void *q_norm,
     const void *k_norm, void *scratch, void *output, int tokens, int batch,
     int columns, int blocks, int page_size, int heads, int kv_heads,
-    int rotary_length, int window, float scale, float epsilon, void *error);
+    int rotary_length, int window, float scale, float epsilon, void *error,
+    const void *key_source, const void *value_source);
 
 HIP_KERNEL_API int hip_matmul_nbits_silu_mul(void* stream, const void* gate,
                                              const void* up, void* out,

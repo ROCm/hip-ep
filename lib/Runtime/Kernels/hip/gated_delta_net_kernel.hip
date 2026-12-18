@@ -1057,6 +1057,7 @@ extern "C" HIP_KERNEL_API int hip_varlen_causal_conv_updates(
     int capacity, void *errorFlag) {
   auto hipStream = static_cast<hipStream_t>(stream);
   auto *error = static_cast<int *>(errorFlag);
+  (void)hipGetLastError();
   hipLaunchKernelGGL(validateCaptureLengths, dim3((batch + 255) / 256),
                      dim3(256), 0, hipStream, cu, tokens, batch, error);
   auto status = hipGetLastError();
@@ -1081,6 +1082,7 @@ extern "C" HIP_KERNEL_API int hip_varlen_gated_delta_net_updates(
     int keyHeads, int valueHeads, int capacity, float scale, void *errorFlag) {
   auto hipStream = static_cast<hipStream_t>(stream);
   auto *error = static_cast<int *>(errorFlag);
+  (void)hipGetLastError();
   hipLaunchKernelGGL(validateCaptureLengths, dim3((batch + 255) / 256),
                      dim3(256), 0, hipStream, cu, tokens, batch, error);
   auto status = hipGetLastError();

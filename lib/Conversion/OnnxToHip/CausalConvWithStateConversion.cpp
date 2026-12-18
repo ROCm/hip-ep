@@ -454,7 +454,7 @@ mlir::LogicalResult VarlenCausalConvWithStateToHip::matchAndRewrite(
 
   auto capacityAttr = op->getAttrOfType<mlir::IntegerAttr>("state_update_capacity");
   const auto capacity = capacityAttr ? capacityAttr.getInt() : 0;
-  if (capacity < 0 || capacity > 7 ||
+  if (capacity < 0 ||
       op->getNumOperands() != (capacity ? 6u : 5u) ||
       op->getNumResults() != (capacity ? 3u : 2u))
     return rewriter.notifyMatchFailure(

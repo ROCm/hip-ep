@@ -75,8 +75,10 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
       }
     }
 
-    Value dataType =
-      createI64Const(getHipdnnDataType(AType.getElementType()));
+    Type elementType = AType.getElementType();
+    const bool bf16 = elementType.isBF16();
+    Value format = createI64Const(bf16 ? HIPDNN_EP_DATATYPE_BFLOAT16
+                      : getElementSizeBytes(elementType));
 
     // b_batch_stride: the per-batch stride (in elements) for hipBLASLt's
     // STRIDED_BATCH_OFFSET on layA when batch_count > 1. Two distinct B
@@ -177,14 +179,16 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
         i64Type, // N
         i64Type, // K
         i64Type, // batch_count
-        i64Type, // data_type
+        i64Type, // element size (legacy) or dtype (typed)
         i64Type, // b_batch_stride
         i64Type, // transA
         i64Type  // transB
     };
 
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
-        rewriter, module, kWrapHipblasltMatmul, paramTypes, i32Type);
+        rewriter, module,
+        bf16 ? "wrap_hipblasLtMatmul_typed" : kWrapHipblasltMatmul,
+        paramTypes, i32Type);
     if (failed(funcOp))
       return failure();
 
@@ -197,7 +201,7 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
                                    N,
                                    K,
                                    batchCount,
-                                   dataType,
+                                   format,
                                    bBatchStride,
                                    createI64Const(transA),
                                    createI64Const(transB)};

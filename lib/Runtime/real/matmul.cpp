@@ -457,6 +457,19 @@ static void autotuneMatmul(hipblasLtHandle_t handle, hipStream_t stream,
 
 int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
                          const void *B, void *output, int64_t M, int64_t N,
+                         int64_t K, int64_t batch_count, int64_t elem_size,
+                         int64_t b_batch_stride, int64_t transA,
+                         int64_t transB) {
+  if (elem_size != 2 && elem_size != 4)
+    return -1;
+  return wrap_hipblasLtMatmul_typed(
+      state, op_state_slot, A, B, output, M, N, K, batch_count,
+      elem_size == 2 ? HIPDNN_EP_DATATYPE_HALF : HIPDNN_EP_DATATYPE_FLOAT,
+      b_batch_stride, transA, transB);
+}
+
+int wrap_hipblasLtMatmul_typed(RuntimeState *state, int op_state_slot, const void *A,
+                         const void *B, void *output, int64_t M, int64_t N,
                          int64_t K, int64_t batch_count, int64_t data_type,
                          int64_t b_batch_stride, int64_t transA,
                          int64_t transB) {

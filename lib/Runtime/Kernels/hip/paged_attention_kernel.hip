@@ -565,7 +565,8 @@ extern "C" HIP_KERNEL_API int hip_paged_attention_bf16_packed(
     const void *cosCache, const void *sinCache, const void *qNorm,
     const void *kNorm, void *scratch, void *output, int tokens, int batch,
     int columns, int blocks, int page, int heads, int kvHeads,
-    int rotaryLength, int window, float scale, float epsilon, void *errorFlag) {
+    int rotaryLength, int window, float scale, float epsilon, void *errorFlag,
+    const void *keySource, const void *valueSource) {
   if (!scratch)
     return hipErrorInvalidValue;
   auto hipStream = static_cast<hipStream_t>(stream);
@@ -573,12 +574,19 @@ extern "C" HIP_KERNEL_API int hip_paged_attention_bf16_packed(
   auto *keyBf16 = static_cast<hip_bfloat16 *>(key);
   auto *valueBf16 = static_cast<hip_bfloat16 *>(value);
   auto *queryBf16 = static_cast<hip_bfloat16 *>(scratch);
+  (void)hipGetLastError();
   hipLaunchKernelGGL(validateBf16Window, dim3(batch), dim3(128), 0, hipStream,
                      cu, past, table, tokens, batch, columns, blocks, page,
                      rotaryLength, window, error);
   auto status = hipGetLastError();
   if (status != hipSuccess)
     return status;
+  const size_t cacheBytes = size_t(blocks) * page * kvHeads * 128 *
+                            sizeof(hip_bfloat16);
+  const int copyStatus = hip_paged_attention_copy_cache_checked(
+      stream, keySource, valueSource, key, value, cacheBytes, error);
+  if (copyStatus != 0)
+    return copyStatus;
   hipLaunchKernelGGL(preparePackedBf16, dim3(tokens, heads + kvHeads), dim3(128),
                      0, hipStream, static_cast<const hip_bfloat16 *>(query),
                      keyBf16, valueBf16, cu, past, table,
