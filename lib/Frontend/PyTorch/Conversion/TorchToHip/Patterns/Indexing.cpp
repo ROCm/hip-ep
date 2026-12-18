@@ -299,6 +299,17 @@ class OneHotLowering : public OpConversionPattern<Torch::AtenOneHotOp> {
         !matchPattern(op.getNumClasses(), Torch::m_TorchConstantInt(&depth)))
       return rewriter.notifyMatchFailure(
           op, "requires literal i64 indices and constant depth");
+    constexpr int64_t maxConstantElements = 1048576;
+    if (resultType.getRank() != indexType.getRank() + 1 ||
+        resultType.getShape().drop_back() != indexType.getShape())
+      return rewriter.notifyMatchFailure(op, "invalid one_hot result shape");
+    int64_t elementCount = 1;
+    for (int64_t extent : resultType.getShape()) {
+      if (extent <= 0 || extent > maxConstantElements / elementCount)
+        return rewriter.notifyMatchFailure(
+            op, "invalid shape or oversized constant");
+      elementCount *= extent;
+    }
     int64_t maxIndex = -1;
     for (const APInt &value : indices.getValues<APInt>()) {
       if (value.isNegative() || value.getActiveBits() > 62)
@@ -307,18 +318,10 @@ class OneHotLowering : public OpConversionPattern<Torch::AtenOneHotOp> {
     }
     if (depth == -1)
       depth = maxIndex + 1;
-    // Every other extent is positive, so depth alone bounds the element count.
-    // Check it first: getNumElements() multiplies without overflow detection,
-    // and a wrapped product would undersize the buffer written below.
-    constexpr int64_t maxConstantElements = 1048576;
-    if (depth <= maxIndex || depth <= 0 || depth > maxConstantElements ||
-        resultType.getRank() != indexType.getRank() + 1 ||
-        resultType.getShape().drop_back() != indexType.getShape() ||
-        resultType.getShape().back() != depth ||
-        resultType.getNumElements() > maxConstantElements)
-      return rewriter.notifyMatchFailure(
-          op, "invalid depth, shape, or oversized constant");
-    SmallVector<int64_t> output(resultType.getNumElements(), 0);
+    if (depth <= maxIndex || depth <= 0 ||
+        resultType.getShape().back() != depth)
+      return rewriter.notifyMatchFailure(op, "invalid depth or shape");
+    SmallVector<int64_t> output(elementCount, 0);
     int64_t row = 0;
     for (const APInt &value : indices.getValues<APInt>())
       output[row++ * depth + value.getSExtValue()] = 1;
