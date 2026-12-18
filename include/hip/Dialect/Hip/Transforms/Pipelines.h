@@ -173,11 +173,20 @@ void buildHipdnnPipeline(OpPassManager &pm,
 /// A positive `channelsLast.minSpatial` adds hip-rocmlir-channels-last after
 /// the anchor fusion, before the merge of duplicate kernels; the default (0)
 /// builds the module without it.
+/// Options of the fusion passes that are off by default and have no slot in
+/// the pass options above.
+struct RocMlirFusionExtraOptions {
+  /// hip-winograd-conv's view-read: the kinds of conv inputs a Winograd
+  /// kernel reads in place from the source of a view. Empty: none.
+  std::string winogradViewRead;
+};
+
 void addRocMlirFusionPasses(
     OpPassManager &pm, const FuseRocMlirAnchorPassOptions &fuseOptions,
     llvm::StringRef reportPath = "", bool winograd = false,
     const FuseRocMlirAttentionPassOptions &attentionOptions = {},
-    const RocMlirChannelsLastPassOptions &channelsLast = {});
+    const RocMlirChannelsLastPassOptions &channelsLast = {},
+    const RocMlirFusionExtraOptions &extra = {});
 
 /// addRocMlirFusionPasses in three parts, for a caller that decides on
 /// hip-rocmlir-channels-last after seeing what it changed: the passes up to
@@ -187,7 +196,8 @@ void addRocMlirFusionPasses(
 void addRocMlirFusionAnchorPasses(
     OpPassManager &pm, const FuseRocMlirAnchorPassOptions &fuseOptions,
     llvm::StringRef reportPath = "", bool winograd = false,
-    const FuseRocMlirAttentionPassOptions &attentionOptions = {});
+    const FuseRocMlirAttentionPassOptions &attentionOptions = {},
+    const RocMlirFusionExtraOptions &extra = {});
 void addRocMlirFusionFinishPasses(OpPassManager &pm);
 void addRocMlirFusionReportPass(OpPassManager &pm, llvm::StringRef reportPath);
 

@@ -724,6 +724,12 @@ def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
     A conv whose every reader is a `tensor.extract_slice` (a merged sibling
     group) stays on rocMLIR.
 
+    With `view-read`, a conv in the shape class whose input is the
+    DepthToSpace (blocksize 2, DCR) or the nearest 2x upsample of a tensor S,
+    directly or through one `hip.leaky_relu`, becomes a `hip.winograd_conv`
+    with `input_view` that reads S (the LeakyRelu then runs on S); it takes no
+    residual. The view's ops go away when nothing else reads them.
+
     The op leaves this pass without a configuration (`waves` 0): the
     compiler later picks the compiled instance by the shape rule
     (pickWinogradInstance). The pass runs first in the rocMLIR fusion passes
@@ -732,7 +738,13 @@ def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
   let options = [
     Option<"fuseResidual", "fuse-residual", "bool", /*default=*/"true",
            "Take a residual add (with an optional scale before it and an "
-           "activation after it) into the op">
+           "activation after it) into the op">,
+    Option<"viewRead", "view-read", "std::string", /*default=*/"\"\"",
+           "Comma-separated kinds of conv inputs the kernel reads in place "
+           "from the source of a view: d2s (DepthToSpace, blocksize 2, DCR), "
+           "up2 (nearest 2x upsample), and linear (a resize that is not a "
+           "repeat view counts as a producer, not a view); 1 or all: every "
+           "kind. Empty: a conv behind any of these stays a rocMLIR conv">
   ];
   let dependentDialects = ["mlir::hip::HipDialect"];
 }

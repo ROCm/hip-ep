@@ -909,6 +909,15 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
     channels-first load. `hip-rocmlir-channels-last` sets it on a reader of
     a channels-last tensor (winograd-load-max-channels).
 
+    `input_view` (same conditions as `output_nhwc`, a channels-first input
+    and output) says `input` is the source of a 2x view and the conv reads
+    the view in place, without the view ever being stored: "d2s", the conv's
+    input is the DepthToSpace (blocksize 2, DCR) of `input`
+    [N, 4 C, H / 2, W / 2]; "up2", it is the nearest 2x upsample
+    (`out[y, x] = in[y / 2, x / 2]`) of `input` [N, C, H / 2, W / 2]. The
+    values are those of the conv on the stored view. `hip-winograd-conv` sets
+    it (view-read). `getConvInputShape` is the conv input's [N, C, H, W].
+
     Attributes:
     - activation: "none", "relu" or "leaky_relu" (before the residual add)
     - alpha: the LeakyRelu slope (unused otherwise)
@@ -944,7 +953,8 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
     DefaultValuedAttr<StrAttr, "\"none\"">:$post_activation,
     DefaultValuedAttr<F64Attr, "0.0">:$post_alpha,
     DefaultValuedAttr<BoolAttr, "false">:$output_nhwc,
-    DefaultValuedAttr<BoolAttr, "false">:$input_nhwc
+    DefaultValuedAttr<BoolAttr, "false">:$input_nhwc,
+    DefaultValuedAttr<StrAttr, "\"none\"">:$input_view
   );
 
   let assemblyFormat = [{
@@ -975,7 +985,7 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
             $_builder.getF64FloatAttr(post_scale),
             $_builder.getStringAttr(post_activation),
             $_builder.getF64FloatAttr(post_alpha), /*output_nhwc=*/nullptr,
-            /*input_nhwc=*/nullptr);
+            /*input_nhwc=*/nullptr, /*input_view=*/nullptr);
     }]>
   ];
 
@@ -995,6 +1005,10 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
                                 int64_t k) {
       return hasBias && h % 2 == 0 && w % 2 == 0 && k % 8 == 0;
     }
+
+    /// The conv input's [N, C, H, W], however `input` stores it
+    /// (`input_nhwc`) and whichever view of `input` it is (`input_view`).
+    ::llvm::SmallVector<int64_t, 4> getConvInputShape();
   }];
 }
 

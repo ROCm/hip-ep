@@ -243,7 +243,8 @@ bool isProducer(Operation *op, unsigned index, const KernelIndex &kernels,
   }
   if (auto conv = dyn_cast<WinogradConvOp>(op)) {
     if (!options.winogradStore || conv->getNumResults() != 1 ||
-        conv.getOutputNhwc() || !conv.getBias() || conv.getResidual())
+        conv.getOutputNhwc() || !conv.getBias() || conv.getResidual() ||
+        conv.getInputView() != "none")
       return false;
     auto type = dyn_cast<RankedTensorType>(conv->getResult(0).getType());
     return type && type.getRank() == 4 && type.hasStaticShape() &&
@@ -268,8 +269,8 @@ bool isProducer(Operation *op, unsigned index, const KernelIndex &kernels,
 bool isWinogradLoadReader(WinogradConvOp conv, OpOperand &use,
                           const RocMlirChannelsLastOptions &options) {
   if (options.winogradLoadMaxChannels <= 0 || &use != &conv.getInputMutable() ||
-      conv.getInputNhwc() || !conv.getBias() || conv.getResidual() ||
-      conv->getNumResults() != 1)
+      conv.getInputNhwc() || conv.getInputView() != "none" || !conv.getBias() ||
+      conv.getResidual() || conv->getNumResults() != 1)
     return false;
   auto in = dyn_cast<RankedTensorType>(use.get().getType());
   auto weights = dyn_cast<RankedTensorType>(conv.getWeights().getType());

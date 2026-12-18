@@ -135,13 +135,141 @@ std::optional<bool> forcedVerdict(int64_t inC, int64_t outC, int64_t height,
   return std::nullopt;
 }
 
+// The views of the conv input that the Winograd kernel reads in place
+// (view-read), parsed from the pass option.
+struct ViewReadKinds {
+  bool d2s = false;    // DepthToSpace, blocksize 2, DCR
+  bool up2 = false;    // nearest 2x upsample
+  bool linear = false; // a resize that is not a repeat view is a producer
+};
+
+ViewReadKinds parseViewReadKinds(StringRef text) {
+  ViewReadKinds kinds;
+  SmallVector<StringRef, 4> items;
+  text.split(items, ',', /*MaxSplit=*/-1, /*KeepEmpty=*/false);
+  for (StringRef item : items) {
+    item = item.trim();
+    const bool all = item == "1" || item.equals_insensitive("all");
+    kinds.d2s |= all || item.equals_insensitive("d2s");
+    kinds.up2 |= all || item.equals_insensitive("up2");
+    kinds.linear |= all || item.equals_insensitive("linear");
+  }
+  return kinds;
+}
+
 // A producer that the rocMLIR conv would read as a view (an upsample, a
 // transpose, a reshape or a slice) costs a copy when the conv runs on its own
-// kernel, which can outweigh the Winograd gain.
-bool isAbsorbedView(Value input) {
+// kernel, which can outweigh the Winograd gain. With `linearIsProducer`, a
+// resize that is not a nearest repeat is no view: it runs as its own kernel
+// and stores its result whoever reads it.
+bool isAbsorbedView(Value input, bool linearIsProducer = false) {
   Operation *def = input.getDefiningOp();
-  return def && isa<ResizeOp, TransposeOp, tensor::ExtractSliceOp,
-                    tensor::ExpandShapeOp, tensor::CollapseShapeOp>(def);
+  if (!def)
+    return false;
+  if (auto resize = dyn_cast<ResizeOp>(def))
+    return !linearIsProducer || isNearestRepeatResize(resize);
+  return isa<TransposeOp, tensor::ExtractSliceOp, tensor::ExpandShapeOp,
+             tensor::CollapseShapeOp>(def);
+}
+
+// The source S of `value` when `value` is the DepthToSpace of S with
+// blocksize 2 in DCR mode, as the importer writes it:
+//   %e = tensor.expand_shape %S [[0], [1, 2, 3], [4], [5]] : [N, 2, 2, C, H, W]
+//   %t = hip.transpose ins(%e) {perm = [0, 3, 4, 1, 5, 2]}
+//   %v = tensor.collapse_shape %t [[0], [1], [2, 3], [4, 5]] : [N, C, 2H, 2W]
+Value matchDepthToSpace2(Value value, SmallVectorImpl<Operation *> &ops) {
+  auto collapse = value.getDefiningOp<tensor::CollapseShapeOp>();
+  if (!collapse)
+    return {};
+  auto transpose = collapse.getSrc().getDefiningOp<TransposeOp>();
+  if (!transpose || !isI64Array(transpose.getPerm(), {0, 3, 4, 1, 5, 2}))
+    return {};
+  auto expand = transpose.getInput().getDefiningOp<tensor::ExpandShapeOp>();
+  if (!expand)
+    return {};
+  auto same = [](ArrayRef<ReassociationIndices> got,
+                 std::initializer_list<std::initializer_list<int64_t>> want) {
+    return got.size() == want.size() &&
+           llvm::all_of(llvm::zip(got, want), [](const auto &pair) {
+             return ArrayRef<int64_t>(std::get<0>(pair)) ==
+                    ArrayRef<int64_t>(std::get<1>(pair));
+           });
+  };
+  if (!same(expand.getReassociationIndices(), {{0}, {1, 2, 3}, {4}, {5}}) ||
+      !same(collapse.getReassociationIndices(), {{0}, {1}, {2, 3}, {4, 5}}))
+    return {};
+  auto source = dyn_cast<RankedTensorType>(expand.getSrc().getType());
+  auto split = dyn_cast<RankedTensorType>(expand.getResult().getType());
+  auto view = dyn_cast<RankedTensorType>(value.getType());
+  if (!source || !split || !view || !source.hasStaticShape() ||
+      !split.hasStaticShape() || !view.hasStaticShape() ||
+      source.getRank() != 4 || split.getDimSize(1) != 2 ||
+      split.getDimSize(2) != 2)
+    return {};
+  ArrayRef<int64_t> s = source.getShape(), v = view.getShape();
+  if (v[0] != s[0] || 4 * v[1] != s[1] || v[2] != 2 * s[2] || v[3] != 2 * s[3])
+    return {};
+  ops.append({collapse.getOperation(), transpose.getOperation(),
+              expand.getOperation()});
+  return expand.getSrc();
+}
+
+// The source S of `value` when `value` is the nearest upsample of S by 2 in
+// H and W that reads S[y / 2, x / 2] (isNearestRepeatResize).
+Value matchNearestUpsample2(Value value, SmallVectorImpl<Operation *> &ops) {
+  auto resize = value.getDefiningOp<ResizeOp>();
+  if (!resize || !isNearestRepeatResize(resize))
+    return {};
+  auto source = dyn_cast<RankedTensorType>(resize.getInput().getType());
+  auto view = dyn_cast<RankedTensorType>(value.getType());
+  if (!source || !view || source.getRank() != 4)
+    return {};
+  ArrayRef<int64_t> s = source.getShape(), v = view.getShape();
+  if (v[0] != s[0] || v[1] != s[1] || v[2] != 2 * s[2] || v[3] != 2 * s[3])
+    return {};
+  ops.push_back(resize.getOperation());
+  return resize.getInput();
+}
+
+// A conv input the kernel reads in place from the view's source: the view
+// kind ("d2s", "up2"; "none" when there is no such view), the source, and
+// the LeakyRelu between the view and the conv, if any. A LeakyRelu maps each
+// element on its own, so it commutes with a view that only moves elements:
+// the rewrite runs it on the source.
+struct ViewRead {
+  StringRef kind = "none";
+  Value source;
+  LeakyReluOp pointwise;
+  // The LeakyRelu and the view's ops, reader first.
+  SmallVector<Operation *, 4> ops;
+};
+
+ViewRead matchViewRead(ConvOp conv, const ViewReadKinds &kinds) {
+  ViewRead read;
+  Value value = conv.getInput();
+  if (auto leaky = value.getDefiningOp<LeakyReluOp>();
+      leaky && leaky->hasOneUse() && leaky->getNumResults() == 1 &&
+      leaky->getBlock() == conv->getBlock() &&
+      leaky.getInput().getType() == value.getType()) {
+    read.pointwise = leaky;
+    read.ops.push_back(leaky.getOperation());
+    value = leaky.getInput();
+  }
+  if (Value source =
+          kinds.d2s ? matchDepthToSpace2(value, read.ops) : Value()) {
+    read.kind = "d2s";
+    read.source = source;
+  } else if (Value source =
+                 kinds.up2 ? matchNearestUpsample2(value, read.ops) : Value()) {
+    read.kind = "up2";
+    read.source = source;
+  } else {
+    return {};
+  }
+  // A source that is itself a view would be copied for the kernel.
+  if (isAbsorbedView(read.source, kinds.linear))
+    return {};
+  return read;
 }
 
 // The splat value of a constant with at most 64 elements.
@@ -306,7 +434,9 @@ bool isSlicedGroup(ConvOp conv) {
 // layout checks here, then the gate (isProfitable); the compiler chooses the
 // configuration (the rule). See "Eligibility and gate" in
 // docs/design/winograd-conv.md.
-bool isEligible(ConvOp conv) {
+// `view` is set when the kernel is to read the conv input in place from the
+// source of a view (view-read).
+bool isEligible(ConvOp conv, const ViewReadKinds &kinds, ViewRead &view) {
   auto input = dyn_cast<RankedTensorType>(conv.getInput().getType());
   auto weights = dyn_cast<RankedTensorType>(conv.getWeights().getType());
   auto output = dyn_cast<RankedTensorType>(conv.getOutput().getType());
@@ -331,7 +461,16 @@ bool isEligible(ConvOp conv) {
     if (!b || !b.getElementType().isF16())
       return false;
   }
-  if (isAbsorbedView(conv.getInput()) || isSlicedGroup(conv))
+  view = matchViewRead(conv, kinds);
+  // The view instances are shape-class kernels.
+  if (view.kind != "none" &&
+      !WinogradConvOp::isResidualClass(static_cast<bool>(conv.getBias()),
+                                       input.getDimSize(2), input.getDimSize(3),
+                                       weights.getDimSize(0)))
+    view = {};
+  if (view.kind == "none" && isAbsorbedView(conv.getInput(), kinds.linear))
+    return false;
+  if (isSlicedGroup(conv))
     return false;
   // The kernel reads a few bytes around its input, so the input must sit in
   // a runtime pool (hip-winograd-guard-inputs). hip-pool-allocs only pools
@@ -359,23 +498,42 @@ struct WinogradConvPass : public impl::WinogradConvPassBase<WinogradConvPass> {
   using impl::WinogradConvPassBase<WinogradConvPass>::WinogradConvPassBase;
 
   void runOnOperation() override {
-    SmallVector<ConvOp> convs;
+    const ViewReadKinds kinds = parseViewReadKinds(viewRead);
+    SmallVector<std::pair<ConvOp, ViewRead>> convs;
     getOperation().walk([&](ConvOp op) {
-      if (isEligible(op))
-        convs.push_back(op);
+      ViewRead view;
+      if (isEligible(op, kinds, view))
+        convs.emplace_back(op, view);
     });
     IRRewriter rewriter(&getContext());
-    for (ConvOp conv : convs) {
-      Epilogue e = findEpilogue(conv, fuseResidual);
+    for (auto [conv, view] : convs) {
+      const bool readsView = view.kind != "none";
+      // The view instances have no residual form.
+      Epilogue e = findEpilogue(conv, fuseResidual && !readsView);
       Operation *replaced = e.ops.empty() ? conv.getOperation() : e.ops.back();
       auto dps = cast<DestinationStyleOpInterface>(replaced);
       Value output = dps.getDpsInitOperand(0)->get();
       rewriter.setInsertionPoint(replaced);
+      Value input = conv.getInput();
+      if (readsView) {
+        input = view.source;
+        if (LeakyReluOp leaky = view.pointwise) {
+          auto type = cast<RankedTensorType>(input.getType());
+          Value init = tensor::EmptyOp::create(
+              rewriter, leaky.getLoc(), type.getShape(), type.getElementType());
+          OperationState state(leaky.getLoc(), leaky->getName());
+          state.addOperands({leaky.getCtx(), input, init});
+          state.addAttributes(leaky->getAttrs());
+          state.addTypes(type);
+          input = rewriter.create(state)->getResult(0);
+        }
+      }
       auto wg = WinogradConvOp::create(
           rewriter, conv.getLoc(), replaced->getResultTypes(), conv.getCtx(),
-          conv.getInput(), conv.getWeights(), conv.getBias(), e.residual,
-          output, e.activation, e.alpha, e.scale, e.postActivation,
-          e.postAlpha);
+          input, conv.getWeights(), conv.getBias(), e.residual, output,
+          e.activation, e.alpha, e.scale, e.postActivation, e.postAlpha);
+      if (readsView)
+        wg.setInputViewAttr(rewriter.getStringAttr(view.kind));
       rewriter.replaceOp(replaced, wg->getResults());
       // The other matched ops, last to first (each one's only reader is
       // gone), then the conv.
@@ -383,6 +541,13 @@ struct WinogradConvPass : public impl::WinogradConvPassBase<WinogradConvPass> {
         for (Operation *op : llvm::reverse(ArrayRef(e.ops).drop_back()))
           rewriter.eraseOp(op);
         rewriter.eraseOp(conv);
+      }
+      // The LeakyRelu on the view and the view ops, reader first, when
+      // nothing else reads them: the conv was their reader.
+      for (Operation *op : view.ops) {
+        if (!op->use_empty())
+          break;
+        rewriter.eraseOp(op);
       }
     }
   }

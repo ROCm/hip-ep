@@ -1500,7 +1500,9 @@ HIP_KERNEL_API int hip_winograd_f23_weight_transform_f16(void* stream, const voi
  * configuration (bias, even H and W, K % 8 == 0; the C16 one for
  * C % 16 == 0 where the configuration has it). It is a set of flags: bit 0
  * allows that instance; bit 1 (shape class, no residual) stores y [N, H, W, K];
- * bit 2 (the same, C % 8 == 0) reads x as [N, H, W, C].
+ * bit 2 (the same, C % 8 == 0) reads x as [N, H, W, C]. Bits 3 and 4 (shape class, no residual, no other layout bit):
+ * x is the packed source of a 2x view of the input, read in place; 8: a DepthToSpace (blocksize 2, DCR), x [N, 4 C, H / 2, W / 2];
+ * 16: a nearest 2x upsample, x [N, C, H / 2, W / 2]. N, C, H, W stay the conv input's.
  *
  * With a residual [N, K, H, W] (4-byte aligned, not y):
  * y = act2(act1(conv + bias) * scale + residual), in fp32 and rounded to half

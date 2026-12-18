@@ -592,7 +592,12 @@ __device__ inline bool winograd_full_tiles_k_in(bool k_whole, Ki ki,
 // block whole or its first half (a work-group-uniform test); C16, C a
 // multiple of 16, so every channel block is whole. Both false is the general
 // kernel. IN_NHWC (shape class only): the input is stored [N, H, W, C]
-// (x's strides say so) with C a multiple of 8.
+// (x's strides say so) with C a multiple of 8. IN_VIEW (shape class only):
+// the input [N, C, H, W] is a view of a packed source of half the height and
+// width, read in place: 1, the DepthToSpace (blocksize 2, DCR) of a source
+// [N, 4 C, H / 2, W / 2]; 2, the nearest 2x upsample of a source
+// [N, C, H / 2, W / 2]. x's lens stay [N, C, H, W]; its strides are the
+// source's (image, plane, row, 1).
 //
 // f is the epilogue, called on the fp32 accumulator (PostInput: a float or a
 // vec<float, 2> pair) and the extra inputs at the position; it returns the
@@ -613,7 +618,8 @@ __device__ inline bool winograd_full_tiles_k_in(bool k_whole, Ki ki,
 // allocation depends on.
 template <index_int NW, bool FE, bool FT, bool FULL_TILES = false,
           bool C16 = false, bool OUT_NHWC = false, bool IN_NHWC = false,
-          class F, class Output, class Input, class Weights, class... Inputs>
+          index_int IN_VIEW = 0, class F, class Output, class Input,
+          class Weights, class... Inputs>
 __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
                                        Inputs... inputs) {
   constexpr index_int CB = 16;
@@ -743,8 +749,11 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
   // returns 0 for OOB byte offsets so we don't need explicit bounds checks.
   const auto x_sh = x_shape.strides;
   const auto *x_data = x.data() - x_guard / static_cast<int32_t>(sizeof(half));
+  // A view's source has N images of x_sh[0] elements.
   const uint32_t x_byte_count =
-      static_cast<uint32_t>(x_shape.element_space()) * sizeof(half) +
+      static_cast<uint32_t>(IN_VIEW != 0 ? n * x_sh[0]
+                                         : x_shape.element_space()) *
+          sizeof(half) +
       2 * x_guard;
   auto x_rsrc = make_oob_buffer_rsrc(x_data, x_byte_count);
 
@@ -862,7 +871,128 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
             n_off + static_cast<int32_t>(c * x_sh[1]) * sizeof(half);
         return active ? (base_off + hw_off) : oob_byte;
       };
-      if constexpr (IN_NHWC) {
+      if constexpr (IN_VIEW != 0) {
+        // The input is a 2x view of a packed source S (x_sh are S's
+        // strides). The tile's rows 2 th - 1 .. 2 th + 2 are S's rows
+        // th - 1, th, th, th + 1 and its columns S's columns tw - 1, tw, tw,
+        // tw + 1, so the loads start at S's (th - 1, tw - 1). The words are
+        // built per channel pair as in the packed path below, from the same
+        // values, so V is bit-identical to that of the materialised view.
+        // Rows 0 and 3 and columns 0 and 3 can be outside the input (hi,
+        // wj): such a row loads at the OOB offset (0), such a column takes
+        // the zero byte selector.
+        static_assert(FULL_TILES and not IN_NHWC,
+                      "IN_VIEW is a shape-class flag of a packed source");
+        static_assert(IN_VIEW == 1 or IN_VIEW == 2, "unknown IN_VIEW");
+        (void)channel_off;
+        (void)hw_off;
+        (void)sw_b;
+        const int32_t src_off = n_off + x_guard +
+                                (static_cast<int>(th_idx) - 1) * sh_b +
+                                (static_cast<int>(tw_idx) - 1) * 2;
+        constexpr array<index_int, 4> src_row = {0, 1, 1, 2};
+        constexpr uint32_t sel_lo = 0x05040100u, sel_hi = 0x07060302u,
+                           sel_zero = 0x0c0c0c0cu;
+        if constexpr (IN_VIEW == 2) {
+          // Nearest 2x: X[c, y, x] = S[c, y / 2, x / 2]. Three b64 row loads
+          // per channel (S's columns tw - 1 .. tw + 2; the last is unused).
+          array<array<array<vec<uint32_t, 2>, 3>, 8>, v_chunks> raw;
+          repeat_c<v_chunks>([&](auto vc_val) {
+            constexpr index_int vc = vc_val;
+            repeat_c<8>([&](auto ci_val) {
+              const index_int c = c_base + vc * 16 + c_off + ci_val;
+              const bool active = nt_active and (C16 or c < in_c);
+              const int32_t off =
+                  src_off + static_cast<int32_t>(c * x_sh[1]) * sizeof(half);
+              repeat_c<3>([&](auto r) {
+                constexpr index_int row = r;
+                const bool ok =
+                    active and (row == 0 ? hi[0] : (row == 2 ? hi[3] : true));
+                const int32_t row_off =
+                    ok ? off + static_cast<int>(r) * sh_b : oob_byte;
+                raw[vc][ci_val][r] =
+                    __builtin_amdgcn_raw_buffer_load_b64(x_rsrc, row_off, 0, 0);
+              });
+            });
+          });
+          // Column j is half {0, 1, 1, 2} of the row.
+          const array<uint32_t, 4> sel = {wj[0] ? sel_lo : sel_zero, sel_hi,
+                                          sel_hi, wj[3] ? sel_lo : sel_zero};
+          repeat_c<v_chunks>([&](auto vc_val) {
+            constexpr index_int vc = vc_val;
+            repeat_c<4>([&](auto pr_val) {
+              constexpr index_int pr = pr_val;
+              array<vec<half, 2>, 16> d;
+              repeat_c<4>([&](auto i) {
+                repeat_c<4>([&](auto j) {
+                  constexpr index_int word = index_int{j} == 3 ? 1 : 0;
+                  d[i * 4 + j] = __builtin_bit_cast(
+                      vec<half, 2>,
+                      __builtin_amdgcn_perm(
+                          raw[vc][2 * pr + 1][src_row[i]][word],
+                          raw[vc][2 * pr][src_row[i]][word], sel[j]));
+                });
+              });
+              array<vec<half, 2>, 16> v;
+              winograd_input_transform_f23_vec<false>(d, v);
+              repeat_c<16>([&](auto wp) { v_pair[vc][pr][wp] = v[wp]; });
+            });
+          });
+        } else {
+          // DepthToSpace, blocksize 2, DCR:
+          // X[c, y, x] = S[((y & 1) * 2 + (x & 1)) * C + c, y / 2, x / 2].
+          // Tile row i has y phase (i + 1) & 1; its columns 0 and 2 (x
+          // phase 1) are S's columns tw - 1 and tw of plane 1 of that row
+          // phase, its columns 1 and 3 (x phase 0) S's columns tw and
+          // tw + 1 of plane 0: one b32 per plane, row and channel, 32 loads
+          // per chunk as in the packed path.
+          array<array<array<array<uint32_t, 2>, 4>, 8>, v_chunks> raw;
+          repeat_c<v_chunks>([&](auto vc_val) {
+            constexpr index_int vc = vc_val;
+            repeat_c<8>([&](auto ci_val) {
+              const index_int c = c_base + vc * 16 + c_off + ci_val;
+              const bool active = nt_active and (C16 or c < in_c);
+              repeat_c<4>([&](auto i) {
+                constexpr index_int y_phase = (index_int{i} + 1) & 1;
+                repeat_c<2>([&](auto x_phase) {
+                  const index_int plane =
+                      (y_phase * 2 + index_int{x_phase}) * in_c + c;
+                  const int32_t off =
+                      src_off +
+                      static_cast<int32_t>(plane * x_sh[1]) * sizeof(half) +
+                      static_cast<int>(src_row[i]) * sh_b +
+                      (index_int{x_phase} == 0 ? 2 : 0);
+                  raw[vc][ci_val][i][x_phase] =
+                      __builtin_amdgcn_raw_buffer_load_b32(
+                          x_rsrc, (active and hi[i]) ? off : oob_byte, 0, 0);
+                });
+              });
+            });
+          });
+          // Column j: x phase 1, 0, 1, 0 and half 0, 0, 1, 1 of its load.
+          const array<uint32_t, 4> sel = {wj[0] ? sel_lo : sel_zero, sel_lo,
+                                          sel_hi, wj[3] ? sel_hi : sel_zero};
+          repeat_c<v_chunks>([&](auto vc_val) {
+            constexpr index_int vc = vc_val;
+            repeat_c<4>([&](auto pr_val) {
+              constexpr index_int pr = pr_val;
+              array<vec<half, 2>, 16> d;
+              repeat_c<4>([&](auto i) {
+                repeat_c<4>([&](auto j) {
+                  constexpr index_int x_phase = (index_int{j} + 1) & 1;
+                  d[i * 4 + j] = __builtin_bit_cast(
+                      vec<half, 2>, __builtin_amdgcn_perm(
+                                        raw[vc][2 * pr + 1][i][x_phase],
+                                        raw[vc][2 * pr][i][x_phase], sel[j]));
+                });
+              });
+              array<vec<half, 2>, 16> v;
+              winograd_input_transform_f23_vec<false>(d, v);
+              repeat_c<16>([&](auto wp) { v_pair[vc][pr][wp] = v[wp]; });
+            });
+          });
+        }
+      } else if constexpr (IN_NHWC) {
         // The input is stored [N, H, W, C]: the lane's 8 channels of a tile
         // position are one b128, so 16 loads per chunk instead of the 32
         // b64 row loads of the packed NCHW path. Word pr of a load is the

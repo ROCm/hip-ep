@@ -219,6 +219,41 @@ void hip_winograd_f23_conv_kernel(half *__restrict__ px, half *__restrict__ pu,
 #endif
 }
 
+// The view instance: the shape-class kernel reading its input [N, C, H, W]
+// in place from the packed source px of a 2x view (VIEW 1: DepthToSpace,
+// blocksize 2, DCR, of [N, 4 C, H / 2, W / 2]; VIEW 2: nearest 2x upsample of
+// [N, C, H / 2, W / 2]). n, c, h, w are the conv input's.
+template <index_int NW, bool FE, bool FT, bool C16, index_int VIEW>
+HIP_WINOGRAD_GLOBAL(NW)
+void hip_winograd_f23_conv_view_kernel(half *__restrict__ px,
+                                       half *__restrict__ pu,
+                                       const half *__restrict__ pb,
+                                       half *__restrict__ py, index_int n,
+                                       index_int c, index_int h, index_int w,
+                                       index_int k, float alpha) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  constexpr index_int rows = FT ? 3 : 4;
+  const index_int plane = (h / 2) * (w / 2);
+  const index_int planes = VIEW == 1 ? 4 * c : c;
+  // The lens are the conv input's, the strides the source's.
+  const winograd_rt_view<half> x{
+      px,
+      {array<index_int, 4>{n, c, h, w},
+       array<index_int, 4>{planes * plane, plane, w / 2, 1}}};
+  const winograd_rt_view<half> u{pu,
+                                 {array<index_int, 4>{rows, 3, k, c},
+                                  array<index_int, 4>{3 * k * c, k * c, c, 1}}};
+  const winograd_rt_view<half> y{py,
+                                 {array<index_int, 4>{n, k, h, w},
+                                  array<index_int, 4>{k * h * w, h * w, w, 1}}};
+  winograd_conv_f23_wmma<NW, FE, FT, true, C16, false, false, VIEW>(
+      winograd_cls_post{alpha}, y, x, u, winograd_cls_bias<half>{pb});
+#else
+  (void)px, (void)pu, (void)pb, (void)py, (void)n, (void)c, (void)h, (void)w,
+      (void)k, (void)alpha;
+#endif
+}
+
 // The residual instance: the shape-class kernel (FULL_TILES, a bias; C16
 // when C is a multiple of 16) with winograd_res_post and the residual as a
 // second epilogue input. pr is never the output (the compiler gives the
@@ -304,6 +339,26 @@ static int hip_winograd_launch_instance(const HipWinogradArgs &a) {
       static_cast<half *>(const_cast<void *>(a.store)),
       static_cast<const half *>(a.bias), static_cast<half *>(a.y), a.n, a.c,
       a.h, a.w, a.k, CLS ? hip_winograd_cls_alpha(a) : a.alpha, a.act);
+  return static_cast<int>(hipGetLastError());
+}
+
+// Launches one view instance; the caller has checked
+// hip_winograd_shape_class (and C % 16 == 0 for C16).
+template <unsigned NW, bool FE, bool FT, bool C16, unsigned VIEW>
+static int hip_winograd_launch_view(const HipWinogradArgs &a) {
+  using hipdnn_ep::winograd::half;
+  dim3 grid;
+  if (!hip_winograd_grid<NW>(a, grid))
+    return -3;
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(
+      (hipdnn_ep::winograd::hip_winograd_f23_conv_view_kernel<NW, FE, FT, C16,
+                                                              VIEW>),
+      grid, dim3(NW * 32), 0, static_cast<hipStream_t>(a.stream),
+      static_cast<half *>(const_cast<void *>(a.x)),
+      static_cast<half *>(const_cast<void *>(a.store)),
+      static_cast<const half *>(a.bias), static_cast<half *>(a.y), a.n, a.c,
+      a.h, a.w, a.k, hip_winograd_cls_alpha(a));
   return static_cast<int>(hipGetLastError());
 }
 

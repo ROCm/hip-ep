@@ -1239,3 +1239,118 @@ class TestConvWinogradOddC:
             f"channel {int(rel.argmax())} rel_l2 {rel.max():.2e}, "
             f"median {np.median(rel):.2e}"
         )
+
+
+def _d2s2(x):
+    """DepthToSpace, blocksize 2, DCR."""
+    n, c4, h, w = x.shape
+    c = c4 // 4
+    return np.ascontiguousarray(x.reshape(n, 2, 2, c, h, w).transpose(0, 3, 4, 1, 5, 2).reshape(n, c, 2 * h, 2 * w))
+
+
+def _up2(x):
+    """Nearest 2x upsample: out[y, x] = in[y // 2, x // 2]."""
+    return np.ascontiguousarray(x.repeat(2, axis=2).repeat(2, axis=3))
+
+
+def _make_view_model(kind, c, k, hs, ws, leaky, stored, n=1, seed=29):
+    """[view of x ->] [LeakyRelu ->] Conv 3x3 (c -> k, bias) -> LeakyRelu.
+
+    `kind` is "d2s" (DepthToSpace, blocksize 2) or "up2" (nearest Resize by 2). With `stored` the graph input is the
+    view itself, [n, c, 2 hs, 2 ws] (computed by the caller), and the model has no view op: the same conv on the
+    stored view.
+    """
+    rng = np.random.default_rng(seed)
+    wts = (rng.standard_normal((k, c, 3, 3)) / np.sqrt(c * 9)).astype(np.float16)
+    inits = [
+        numpy_helper.from_array(wts, "w"),
+        numpy_helper.from_array(rng.uniform(-0.5, 0.5, (k,)).astype(np.float16), "b"),
+    ]
+    src_c = 4 * c if kind == "d2s" else c
+    nodes, cur = [], "x"
+    if not stored:
+        if kind == "d2s":
+            nodes.append(helper.make_node("DepthToSpace", [cur], ["v"], blocksize=2))
+        else:
+            inits.append(numpy_helper.from_array(np.array([1, 1, 2, 2], dtype=np.float32), "scales"))
+            nodes.append(
+                helper.make_node(
+                    "Resize",
+                    [cur, "", "scales"],
+                    ["v"],
+                    mode="nearest",
+                    coordinate_transformation_mode="asymmetric",
+                    nearest_mode="floor",
+                )
+            )
+        cur = "v"
+    if leaky:
+        nodes.append(helper.make_node("LeakyRelu", [cur], ["a"], alpha=0.2))
+        cur = "a"
+    nodes.append(helper.make_node("Conv", [cur, "w", "b"], ["c0"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]))
+    nodes.append(helper.make_node("LeakyRelu", ["c0"], ["y"], alpha=0.1))
+    in_shape = [n, c, 2 * hs, 2 * ws] if stored else [n, src_c, hs, ws]
+    model = make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, in_shape)],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [n, k, 2 * hs, 2 * ws])],
+        initializers=inits,
+    )
+    x = rng.uniform(-1, 1, (n, src_c, hs, ws)).astype(np.float16)
+    return model, x
+
+
+class TestConvWinogradViewRead:
+    """HIPDNN_EP_WINOGRAD_VIEW: a Winograd conv behind a DepthToSpace (blocksize 2, DCR) or a nearest 2x upsample
+    reads the view's source in place. The kernel forms the same operands as on the stored view, so the output must
+    be bitwise equal to the same conv run on the stored view (computed here with numpy and fed as the input)."""
+
+    @pytest.mark.parametrize("kind", ["d2s", "up2"])
+    @pytest.mark.parametrize(
+        "c,k,hs,ws,leaky,n",
+        [
+            (64, 64, 36, 42, False, 1),  # C a multiple of 16
+            (80, 80, 36, 42, True, 1),  # any-C instance, C % 16 != 0, a LeakyRelu between the view and the conv
+            (40, 72, 36, 42, False, 1),  # a half channel block and a half K block
+            (20, 24, 7, 9, True, 1),  # C % 8 != 0, odd source sides: edge tiles on a small image
+            (16, 16, 1, 1, False, 1),  # one tile: every border at once
+            (32, 32, 12, 10, False, 2),  # a batch of two
+            (1024, 1536, 8, 8, False, 1),  # N * C * K >= 1.5M: the 8-wave instances
+        ],
+    )
+    def test_view_read_matches_stored_view(self, model_runner, monkeypatch, tmp_path, kind, c, k, hs, ws, leaky, n):
+        monkeypatch.setenv("HIPDNN_EP_WINOGRAD_VIEW", kind)
+        # The gate is not under test: both convs must run as Winograd kernels.
+        monkeypatch.setenv("HIPDNN_EP_WINOGRAD_FORCE", "*,*,*,*,1")
+        model, x = _make_view_model(kind, c, k, hs, ws, leaky, stored=False, n=n)
+        attrs = {}
+        actual, expected, _ = _run_expecting_one_winograd(model_runner, monkeypatch, tmp_path, model, x, attrs)
+        assert attrs.get("input_view") == f'"{kind}"', f"the conv did not read the view in place: {attrs}"
+        compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
+        _check_corner_tiles(actual[0], expected[0], n, 2 * hs, 2 * ws)
+
+        stored_model, _ = _make_view_model(kind, c, k, hs, ws, leaky, stored=True, n=n)
+        view = _d2s2(x) if kind == "d2s" else _up2(x)
+        stored_attrs = {}
+        stored, _, _ = _run_expecting_one_winograd(
+            model_runner, monkeypatch, tmp_path, stored_model, view, stored_attrs
+        )
+        assert "input_view" not in stored_attrs, stored_attrs
+        assert np.array_equal(actual[0], stored[0]), (
+            f"view read differs from the conv on the stored view: max abs "
+            f"{np.abs(actual[0].astype(np.float64) - stored[0].astype(np.float64)).max():.3e}"
+        )
+
+    @pytest.mark.parametrize("kind", ["d2s", "up2"])
+    def test_view_read_off_by_default(self, model_runner, monkeypatch, tmp_path, kind):
+        monkeypatch.delenv("HIPDNN_EP_WINOGRAD_VIEW", raising=False)
+        monkeypatch.setenv("HIPDNN_EP_WINOGRAD_FORCE", "*,*,*,*,1")
+        model, x = _make_view_model(kind, 64, 64, 36, 42, False, stored=False)
+        dump_dir = tmp_path / "ir"
+        dump_dir.mkdir(exist_ok=True)
+        monkeypatch.setenv("HIPDNN_EP_IR_DUMP_PATH", str(dump_dir / "ir.mlir"))
+        monkeypatch.setenv("HIPDNN_EP_IR_DUMP_AFTER_ONLY", "1")
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
+        ir = "".join(p.read_text(encoding="utf-8", errors="replace") for p in dump_dir.glob("*.mlir"))
+        assert "hip.winograd_conv(" not in ir, "a conv behind a view became a Winograd conv without the switch"

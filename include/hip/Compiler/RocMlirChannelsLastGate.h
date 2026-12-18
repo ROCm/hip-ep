@@ -37,6 +37,7 @@
 #define HIP_COMPILER_ROCMLIRCHANNELSLASTGATE_H
 
 #include "hip/Dialect/Hip/Transforms/Passes.h"
+#include "hip/Dialect/Hip/Transforms/Pipelines.h"
 #include "hip/Dialect/Hip/Transforms/RocMlirChannelsLast.h"
 
 #include "mlir/IR/BuiltinOps.h"
@@ -98,7 +99,7 @@ struct RocMlirChannelsLastGateResult {
 // Runs the rocMLIR fusion of addRocMlirFusionPasses on \p module, without the
 // report pass, with hip-rocmlir-channels-last at \p minSpatial (> 0), keeping
 // NHWC per edge (\p perEdge) or per model as described above. \p reportPath,
-// \p winograd and \p attentionOptions are addRocMlirFusionPasses'.
+// \p winograd, \p attentionOptions and \p extra are addRocMlirFusionPasses'.
 // \p hasRow answers for the problem key of a changed kernel. A kernel's key is
 // computed as the embed computes it: hip -> tosa with rock.arch = \p arch and
 // rock.num_cu = \p numCU, tosa -> rock, then rocMlirProblemKey. A key that
@@ -111,7 +112,8 @@ LogicalResult runRocMlirFusionWithChannelsLastGate(
     const FuseRocMlirAttentionPassOptions &attentionOptions, int64_t minSpatial,
     StringRef arch, int64_t numCU, llvm::function_ref<bool(StringRef)> hasRow,
     bool checkAll, bool perEdge, RocMlirChannelsLastGateResult &result,
-    const RocMlirChannelsLastOptions &layoutOptions);
+    const RocMlirChannelsLastOptions &layoutOptions,
+    const RocMlirFusionExtraOptions &extra = {});
 
 } // namespace hip
 } // namespace mlir

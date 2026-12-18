@@ -859,6 +859,20 @@ static bool isContiguousAtBase(MemRefType type) {
   return true;
 }
 
+SmallVector<int64_t, 4> WinogradConvOp::getConvInputShape() {
+  SmallVector<int64_t, 4> x(cast<ShapedType>(getInput().getType()).getShape());
+  if (x.size() != 4)
+    return x;
+  if (getInputNhwc())
+    x = {x[0], x[3], x[1], x[2]};
+  StringRef view = getInputView();
+  if (view == "d2s")
+    x = {x[0], x[1] / 4, 2 * x[2], 2 * x[3]};
+  else if (view == "up2")
+    x = {x[0], x[1], 2 * x[2], 2 * x[3]};
+  return x;
+}
+
 LogicalResult WinogradConvOp::verify() {
   auto shaped = [](Value v) { return cast<ShapedType>(v.getType()); };
   ShapedType input = shaped(getInput()), weights = shaped(getWeights()),
@@ -873,9 +887,19 @@ LogicalResult WinogradConvOp::verify() {
     return emitOpError("requires f16 input, weights and output");
   ArrayRef<int64_t> w = weights.getShape(), y = output.getShape();
   // The input's [N, C, H, W], however it is stored.
-  SmallVector<int64_t, 4> x(input.getShape());
+  SmallVector<int64_t, 4> x = getConvInputShape();
+  StringRef view = getInputView();
+  if (view != "none") {
+    if (view != "d2s" && view != "up2")
+      return emitOpError("input_view must be none, d2s or up2");
+    if (getInputNhwc() || getOutputNhwc() || !getBias() || getResidual() ||
+        !isResidualClass(true, x[2], x[3], w[0]) ||
+        (view == "d2s" && input.getDimSize(1) % 4 != 0))
+      return emitOpError("input_view requires a channels-first input and "
+                         "output, a bias, no residual, K % 8 == 0 and, for "
+                         "d2s, a source with 4 C channels");
+  }
   if (getInputNhwc()) {
-    x = {x[0], x[3], x[1], x[2]};
     if (!getBias() || getResidual() ||
         !isResidualClass(true, x[2], x[3], w[0]) || x[1] % 8 != 0)
       return emitOpError("input_nhwc requires a bias, no residual, even H "

@@ -244,6 +244,34 @@ int64_t winogradNhwcLoadMaxChannels() {
   return channels;
 }
 
+// HIPDNN_EP_WINOGRAD_VIEW: the conv inputs a Winograd kernel reads in place
+// from the source of a view, a comma-separated list of "d2s" (DepthToSpace,
+// blocksize 2, DCR), "up2" (nearest 2x upsample) and "linear" (a resize that
+// is not a repeat view is a producer), or "1" / "all" for every kind. Unset,
+// empty or "0": none, a conv behind such a view stays a rocMLIR conv. The
+// result is the kinds that are on in a fixed order, joined by ',' (the
+// pass's view-read option).
+std::string winogradViewRead() {
+  const std::string value = hip_get_env("HIPDNN_EP_WINOGRAD_VIEW");
+  llvm::SmallVector<llvm::StringRef, 4> items;
+  llvm::StringRef(value).split(items, ',', -1, /*KeepEmpty=*/false);
+  bool d2s = false, up2 = false, linear = false;
+  for (llvm::StringRef item : items) {
+    item = item.trim();
+    const bool all = item == "1" || item.equals_insensitive("all");
+    d2s |= all || item.equals_insensitive("d2s");
+    up2 |= all || item.equals_insensitive("up2");
+    linear |= all || item.equals_insensitive("linear");
+  }
+  std::string kinds;
+  for (auto [on, name] : {std::pair<bool, const char *>{d2s, "d2s"},
+                          {up2, "up2"},
+                          {linear, "linear"}})
+    if (on)
+      kinds += (kinds.empty() ? "" : ",") + std::string(name);
+  return kinds;
+}
+
 // HIPDNN_EP_ROCMLIR_CL_CARRIERS: a comma-separated list of the carrier kinds
 // of the channels-last chains ("pad", "resize", and "view" for the absorbed
 // nearest-upsample view of a reader), or "1" / "all" for every kind. Unset,
@@ -358,6 +386,11 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
       std::string force = hip_get_env("HIPDNN_EP_WINOGRAD_FORCE");
       if (!force.empty())
         target += "+wforce:" + force;
+      // The views read in place change which convs run as Winograd kernels.
+      if (std::string kinds = winogradViewRead(); !kinds.empty()) {
+        std::replace(kinds.begin(), kinds.end(), ',', '.');
+        target += "+wview=" + kinds;
+      }
     }
     // The channels-last layout changes kernel signatures and filters, so
     // each setting is its own artifact. Off adds nothing.
@@ -733,6 +766,10 @@ bool CompilerDriver::runMLIRPasses(
       // (HIPDNN_EP_WINOGRAD: unset = on for gfx1151, 0 = off); see
       // docs/design/winograd-conv.md.
       const bool winograd = winogradRequested(fuseOpts.arch);
+      // HIPDNN_EP_WINOGRAD_VIEW (off unless set): see winogradViewRead.
+      mlir::hip::RocMlirFusionExtraOptions extraOpts;
+      if (winograd)
+        extraOpts.winogradViewRead = winogradViewRead();
       const std::string fusionReportPath =
           hip_get_env("HIPDNN_EP_ROCMLIR_FUSION_REPORT");
       // HIPDNN_EP_ROCMLIR_CHANNELS_LAST (off unless set; see
@@ -787,7 +824,8 @@ bool CompilerDriver::runMLIRPasses(
         if (mlir::failed(mlir::hip::runRocMlirFusionWithChannelsLastGate(
                 module, fuseOpts, fusionReportPath, winograd, attentionOpts,
                 channelsLast.minSpatial, arch, mlir::hip::resolveRocMlirNumCU(),
-                hasRow, verbose, channelsLast.perEdge, gate, layoutOptions))) {
+                hasRow, verbose, channelsLast.perEdge, gate, layoutOptions,
+                extraOpts))) {
           error_message = "rocMLIR fusion passes failed";
           return false;
         }
@@ -865,7 +903,7 @@ bool CompilerDriver::runMLIRPasses(
         channelsLastPass.commuteViews = layoutOptions.commuteViews;
         mlir::hip::addRocMlirFusionPasses(fusePm, fuseOpts, fusionReportPath,
                                           winograd, attentionOpts,
-                                          channelsLastPass);
+                                          channelsLastPass, extraOpts);
       }
       if (mlir::failed(fusePm.run(module))) {
         error_message = "rocMLIR fusion passes failed";

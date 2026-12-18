@@ -157,6 +157,32 @@ transpose, reshape or slice (which the rocMLIR conv reads as a view), or when
 every reader of its result is a `tensor.extract_slice` (a sibling group merged
 by `hip-merge-sibling-matmuls`, whose slices rocMLIR reads in place).
 
+### Reading a view in place (off by default)
+
+With `view-read` (`HIPDNN_EP_WINOGRAD_VIEW`), a conv in the shape class whose
+input is a 2x view of a tensor S does not stay on rocMLIR: it becomes a
+`hip.winograd_conv` with `input_view` whose `input` is S, and the kernel reads
+S at the positions the view names. The view is never stored. Two views are
+taken, directly in front of the conv or behind one LeakyRelu (which then runs
+on S, since it commutes with a view that only moves elements):
+
+- `d2s`: the DepthToSpace with blocksize 2 in DCR mode, as the importer writes
+  it (`expand_shape`, `hip.transpose` `[0, 3, 4, 1, 5, 2]`, `collapse_shape`).
+  `X[c, y, x] = S[((y & 1) * 2 + (x & 1)) * C + c, y / 2, x / 2]`. A tile's 4
+  columns are two columns of the x-phase-1 plane and two of the x-phase-0
+  plane, so the kernel loads one 32-bit word per plane, row and channel: as
+  many loads as on a stored input.
+- `up2`: the nearest 2x upsample that reads `S[y / 2, x / 2]`. A tile covers 3
+  rows and 3 columns of S: three 64-bit row loads per channel instead of four.
+
+The input transform sees the operands of the stored view, so the result is
+bit-identical to the conv on the stored view. The view instances are
+shape-class kernels with a channels-first input and output and no residual
+(`hip_winograd_f23_conv_view_kernel`; flag bits 3 and 4 of `shape_class` in
+the runtime call). `linear` makes a resize that is not a repeat view (a linear
+one) count as a producer instead of a view, since it stores its result anyway.
+The gate below still decides on the conv's own shape.
+
 The gate (`isProfitable` in `lib/Dialect/Hip/Transforms/WinogradConv.cpp`)
 decides whether Winograd beats the tuned rocMLIR conv: a channel/spatial-size
 heuristic for NCHW fp16, minus the band of both channel counts at least 511
@@ -210,6 +236,7 @@ of `+inf` is `+inf` and ReLU of `-inf` is 0.
 | Variable | Effect |
 |---|---|
 | `HIPDNN_EP_WINOGRAD` | unset: on for gfx1151; `0`: off; otherwise on wherever the kernels exist (gfx12 opt-in) |
+| `HIPDNN_EP_WINOGRAD_VIEW` | unset / `0`: off. A list of `d2s`, `up2`, `linear` (or `1` / `all`): the conv inputs a Winograd kernel reads in place from the source of a view (see "Reading a view in place"). Artifact target suffix `+wview=<kinds>` |
 
 Winograd changes which convolutions run as rocMLIR kernels, so the artifact
 target gets a `+winograd` suffix.
