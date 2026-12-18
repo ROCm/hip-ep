@@ -108,7 +108,8 @@ foreach(_path IN LISTS _loom_inputs)
   endif()
 endforeach()
 # The compiler's own sources also shape its output.
-set(_loom_sources Core/HostLaunchLowering.cpp Core/HostLaunchLowering.h)
+set(_loom_sources Core/HostLaunchLowering.cpp Core/HostLaunchLowering.h
+    Runtime/packed_matmul_image.fbs)
 foreach(_path IN LISTS _loom_sources)
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/${_path}")
