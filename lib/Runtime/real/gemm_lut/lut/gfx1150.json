@@ -1,6 +1,7 @@
 {
   "schema_version": 1,
   "gpu_arch": "gfx1150",
+  "cu_count": 6,
   "hipblaslt_version": 100500,
   "hipblaslt_revision": "4ecc89381",
   "tensile_library_sha256": "4ba8ff41f0acbbe58fbab199550a41153eab03c9c8d4b172e3c4053dfddcd765",

@@ -111,9 +111,9 @@ struct GemmCacheEntry {
 struct GemmAlgoTable {
   std::mutex mu;
   std::unordered_map<GemmCacheKey, GemmCacheEntry, GemmCacheKeyHash> map;
-  // The offline LUT for this device and the loaded hipBLASLt, resolved on the
-  // first cold miss (resolveGemmLut); null when there is none.
-  bool lut_resolved = false;
+  // The offline LUT for this device and the loaded hipBLASLt, resolved once on
+  // the first cold miss (resolveGemmLut), outside mu; null when there is none.
+  std::once_flag lut_once;
   const GemmLutTable *lut = nullptr;
 };
 
@@ -616,8 +616,10 @@ static bool gemmEntryFromSolution(hipblasLtHandle_t handle,
   return true;
 }
 
-// The offline LUT measured on this device's arch with the loaded hipBLASLt
-// build (findGemmLutTable), or null: HIPDNN_EP_GEMM_LUT=0, or no such table.
+// The offline LUT measured on this GPU (arch and multiProcessorCount) with the
+// loaded hipBLASLt build (findGemmLutTable), or null: HIPDNN_EP_GEMM_LUT=0, or
+// no such table. A table for this GPU measured with another hipBLASLt is an SDK
+// or packaging mismatch, so it is reported even without HIPDNN_EP_GEMM_LUT_LOG.
 static const GemmLutTable *resolveGemmLut(hipblasLtHandle_t handle) {
   if (!hipdnn_ep_gemm_lut_enabled())
     return nullptr;
@@ -635,15 +637,29 @@ static const GemmLutTable *resolveGemmLut(hipblasLtHandle_t handle) {
   char *colon = strchr(props.gcnArchName, ':');
   if (colon)
     *colon = '\0';
+  const int cu = props.multiProcessorCount;
   const GemmLutTable *lut =
-      findGemmLutTable(props.gcnArchName, version, revision);
-  if (hipdnn_ep_gemm_lut_log_enabled()) {
+      findGemmLutTable(props.gcnArchName, cu, version, revision);
+  const GemmLutTable *stale =
+      lut ? nullptr : findGemmLutTableAnyBuild(props.gcnArchName, cu);
+  if (stale) {
+    static std::once_flag stale_once;
+    std::call_once(stale_once, [&] {
+      fprintf(stderr,
+              "[GEMM_LUT] %s (%d CUs): the table was measured with hipBLASLt "
+              "%d %s, but the loaded hipBLASLt is %d %s; wrap_gemm benchmarks "
+              "each new problem instead\n",
+              props.gcnArchName, cu, stale->hipblaslt_version,
+              stale->hipblaslt_revision, version, revision);
+    });
+  } else if (hipdnn_ep_gemm_lut_log_enabled()) {
     if (lut)
-      fprintf(stderr, "[GEMM_LUT] %s hipBLASLt %d %s: table of %zu rows\n",
-              props.gcnArchName, version, revision, lut->count);
+      fprintf(stderr,
+              "[GEMM_LUT] %s (%d CUs) hipBLASLt %d %s: table of %zu rows\n",
+              props.gcnArchName, cu, version, revision, lut->count);
     else
-      fprintf(stderr, "[GEMM_LUT] %s hipBLASLt %d %s: no table\n",
-              props.gcnArchName, version, revision);
+      fprintf(stderr, "[GEMM_LUT] %s (%d CUs) hipBLASLt %d %s: no table\n",
+              props.gcnArchName, cu, version, revision);
   }
   return lut;
 }
@@ -657,15 +673,8 @@ static bool lutGemmAlgo(GemmAlgoTable &table, const GemmCacheKey &key,
                         hipblasLtMatrixLayout_t a, hipblasLtMatrixLayout_t b,
                         hipblasLtMatrixLayout_t c, float alpha,
                         GemmCacheEntry &entry) {
-  const GemmLutTable *lut;
-  {
-    std::lock_guard<std::mutex> lk(table.mu);
-    if (!table.lut_resolved) {
-      table.lut = resolveGemmLut(handle);
-      table.lut_resolved = true;
-    }
-    lut = table.lut;
-  }
+  std::call_once(table.lut_once, [&] { table.lut = resolveGemmLut(handle); });
+  const GemmLutTable *lut = table.lut;
   if (!lut)
     return false;
   const GemmLutRow *row =

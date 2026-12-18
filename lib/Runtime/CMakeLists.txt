@@ -165,11 +165,47 @@ endif()
 # generated source is committed. configure_file(COPYONLY) leaves the file alone
 # when the tables did not change. test/runtime's test-gemm-lut includes the
 # same file through GEMM_LUT_INC_DIR.
+#
+# The runtime takes a table only for the hipBLASLt stamp it carries. When the
+# real runtime is built against THEROCK_DIST, each table's stamp is compared
+# with the SDK's here, so a table that will not apply shows at configure time.
 set(GEMM_LUT_INC_DIR ${CMAKE_CURRENT_BINARY_DIR}/gemm_lut CACHE INTERNAL
     "Directory of the generated wrap_gemm LUT tables")
 file(GLOB _gemm_lut_jsons CONFIGURE_DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/real/gemm_lut/lut/*.json)
 list(SORT _gemm_lut_jsons)
+# CONFIGURE_DEPENDS above tracks only the set of files; re-run the configure
+# when a table's contents change too.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_gemm_lut_jsons})
+# The stamp the runtime reads for the linked SDK: hipblasLtGetVersion is
+# MAJOR * 100000 + MINOR * 100 + PATCH and hipblasLtGetGitRevision the
+# stringized HIPBLASLT_VERSION_TWEAK.
+set(_gemm_lut_sdk_ver "")
+set(_gemm_lut_sdk_rev "")
+set(_gemm_lut_hbl_header "${THEROCK_DIST}/include/hipblaslt-version.h")
+if(NOT BUILD_MOCK_RUNTIME AND NOT HIPDNN_EP_DISABLE_VENDOR_BLAS AND THEROCK_DIST
+   AND EXISTS "${_gemm_lut_hbl_header}")
+    file(STRINGS "${_gemm_lut_hbl_header}" _gemm_lut_hbl_lines
+        REGEX "^#define HIPBLASLT_VERSION_(MAJOR|MINOR|PATCH|TWEAK) ")
+    foreach(_line IN LISTS _gemm_lut_hbl_lines)
+        if(_line MATCHES "^#define HIPBLASLT_VERSION_([A-Z]+) +([^ ]+)")
+            set(_gemm_lut_hbl_${CMAKE_MATCH_1} "${CMAKE_MATCH_2}")
+        endif()
+    endforeach()
+    if(DEFINED _gemm_lut_hbl_MAJOR AND DEFINED _gemm_lut_hbl_MINOR AND
+       DEFINED _gemm_lut_hbl_PATCH AND DEFINED _gemm_lut_hbl_TWEAK)
+        math(EXPR _gemm_lut_sdk_ver
+            "${_gemm_lut_hbl_MAJOR} * 100000 + ${_gemm_lut_hbl_MINOR} * 100 + ${_gemm_lut_hbl_PATCH}")
+        set(_gemm_lut_sdk_rev "${_gemm_lut_hbl_TWEAK}")
+    endif()
+endif()
+# The Windows SDK is the one the tables are measured for (cmake/deps.txt
+# therock_windows); Linux pins another TheRock, where no table is expected.
+if(WIN32)
+    set(_gemm_lut_stale_level WARNING)
+else()
+    set(_gemm_lut_stale_level STATUS)
+endif()
 set(_gemm_lut_type_f16 0)
 set(_gemm_lut_type_f32 1)
 set(_gemm_lut_type_f64 2)
@@ -186,13 +222,26 @@ foreach(_json IN LISTS _gemm_lut_jsons)
     string(JSON _arch GET "${_doc}" gpu_arch)
     string(JSON _ver GET "${_doc}" hipblaslt_version)
     string(JSON _rev GET "${_doc}" hipblaslt_revision)
+    string(JSON _cu ERROR_VARIABLE _cu_err GET "${_doc}" cu_count)
+    if(_cu_err)
+        set(_cu 0)
+    elseif(NOT _cu MATCHES "^[0-9]+$")
+        message(FATAL_ERROR "${_json}: cu_count '${_cu}'")
+    endif()
     string(JSON _n_entries LENGTH "${_doc}" entries)
     if(_n_entries EQUAL 0)
         continue()
     endif()
+    if(NOT _gemm_lut_sdk_ver STREQUAL "" AND
+       NOT (_ver EQUAL _gemm_lut_sdk_ver AND _rev STREQUAL _gemm_lut_sdk_rev))
+        message(${_gemm_lut_stale_level}
+            "wrap_gemm LUT ${_arch} was measured with hipBLASLt ${_ver} ${_rev}, "
+            "but THEROCK_DIST has ${_gemm_lut_sdk_ver} ${_gemm_lut_sdk_rev}; "
+            "the table will not apply (see real/gemm_lut/README.md)")
+    endif()
     set(_sym "kGemmLutRows${_gemm_lut_count}")
     string(APPEND _gemm_lut_rows
-        "// ${_arch}, hipBLASLt ${_ver} ${_rev}\n"
+        "// ${_arch}, cu_count ${_cu}, hipBLASLt ${_ver} ${_rev}\n"
         "static const GemmLutRow ${_sym}[] = {\n")
     math(EXPR _last "${_n_entries} - 1")
     foreach(_i RANGE ${_last})
@@ -229,12 +278,12 @@ foreach(_json IN LISTS _gemm_lut_jsons)
     endforeach()
     string(APPEND _gemm_lut_rows "};\n")
     string(APPEND _gemm_lut_tables
-        "    {\"${_arch}\", ${_ver}, \"${_rev}\", ${_sym},\n"
+        "    {\"${_arch}\", ${_cu}, ${_ver}, \"${_rev}\", ${_sym},\n"
         "     sizeof(${_sym}) / sizeof(${_sym}[0])},\n")
     math(EXPR _gemm_lut_count "${_gemm_lut_count} + 1")
 endforeach()
 if(_gemm_lut_count EQUAL 0)
-    set(_gemm_lut_tables "    {\"\", 0, \"\", nullptr, 0},\n")
+    set(_gemm_lut_tables "    {\"\", 0, 0, \"\", nullptr, 0},\n")
 endif()
 file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/gemm_lut_tables.inc.tmp
     "// Generated from lib/Runtime/real/gemm_lut/lut/*.json by "
