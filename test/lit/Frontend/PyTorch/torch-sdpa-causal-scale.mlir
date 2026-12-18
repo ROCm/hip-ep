@@ -45,8 +45,8 @@
 // CHECK-NOT: torch.
 // CHECK-LABEL: func.func @bf16(
 // CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context
-// CHECK: hip.cast([[CTX]]) ins({{.*}} : tensor<1x2x5x4xbf16>) outs({{.*}} : tensor<1x2x5x4xf32>) {to = 1 : i64} : tensor<1x2x5x4xf32>
 // CHECK: hip.cast([[CTX]]) ins({{.*}} : tensor<1x2x3x4xbf16>) outs({{.*}} : tensor<1x2x3x4xf32>) {to = 1 : i64} : tensor<1x2x3x4xf32>
+// CHECK: hip.cast([[CTX]]) ins({{.*}} : tensor<1x2x5x4xbf16>) outs({{.*}} : tensor<1x2x5x4xf32>) {to = 1 : i64} : tensor<1x2x5x4xf32>
 // CHECK: hip.matmul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2x3x4xf32>, tensor<1x2x5x4xf32>) outs({{.*}} : tensor<1x2x3x5xf32>) {transB = 1 : i64} : tensor<1x2x3x5xf32>
 // CHECK: hip.constant {value = dense<5.000000e-01> : tensor<f32>} : tensor<f32>
 // CHECK: hip.mul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2x3x5xf32>, tensor<f32>) outs({{.*}} : tensor<1x2x3x5xf32>) -> tensor<1x2x3x5xf32>
