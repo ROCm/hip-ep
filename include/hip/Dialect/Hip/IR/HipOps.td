@@ -1056,6 +1056,21 @@ def Hip_MatmulOp : Hip_DpsOp_WithInfer<"matmul", "Output", [OpStateOpInterface]>
                    "::mlir::Value":$B, "::mlir::Value":$output), [{
       build($_builder, $_state, ctx, A, B, ::mlir::Value(), output,
             ::mlir::IntegerAttr(), ::mlir::IntegerAttr());
+    }]>,
+    // With transposes. Without these, a pre-bias caller passing
+    // (ctx, A, B, output, transA, transB) would bind its output to `bias`.
+    OpBuilder<(ins "::mlir::TypeRange":$result_tensors, "::mlir::Value":$ctx,
+                   "::mlir::Value":$A, "::mlir::Value":$B,
+                   "::mlir::Value":$output, "uint64_t":$transA,
+                   "uint64_t":$transB), [{
+      build($_builder, $_state, result_tensors, ctx, A, B, ::mlir::Value(),
+            output, transA, transB);
+    }]>,
+    OpBuilder<(ins "::mlir::Value":$ctx, "::mlir::Value":$A,
+                   "::mlir::Value":$B, "::mlir::Value":$output,
+                   "uint64_t":$transA, "uint64_t":$transB), [{
+      build($_builder, $_state, ctx, A, B, ::mlir::Value(), output, transA,
+            transB);
     }]>
   ];
 
