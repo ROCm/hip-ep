@@ -31,10 +31,14 @@ if(ENABLE_ROCMLIRTRITON)
     RocMlir/AdaptiveBenchmark.cpp
     RocMlir/RocMlirKernelCompiler.cpp
     RocMlir/RocMlirAutotune.cpp
+    RocMlir/TosaAttentionToRock.cpp
     ${CMAKE_SOURCE_DIR}/tools/problem-cache/nearest_conv_tune.cpp
   )
   target_include_directories(LibHipCompiler PRIVATE
     ${CMAKE_SOURCE_DIR}/tools/problem-cache)
+  # hip.winograd_conv configuration. The kernels themselves are compiled ahead
+  # of time into custom_kernels_<arch> (lib/Runtime/Kernels/hip/winograd).
+  target_sources(LibHipCompiler PRIVATE WinogradKernel.cpp)
   # Benchmarking calls HIP host APIs, so the file compiles to a stub unless
   # this build both permits them and knows the runtime library name to resolve
   # them from. Published rather than left implicit because hip-rocmlir-compiler

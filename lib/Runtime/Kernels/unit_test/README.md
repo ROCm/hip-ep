@@ -172,7 +172,8 @@ executables are missing.
 `windows-kernel-ut.yml` (the `kernel_ut` job of `windows-build.yml`) runs
 `hipdnn-kernel-ut.exe --mode lookup --coverage 1` from the downloaded
 `gpu-test-package/bin` on the self-hosted `StrixHalo` runner (`StrixHalo-MQ`
-for a merge-queue run):
+for a merge-queue run, `StrixHalo-PQ` for a pull request labelled
+`ci-priority`):
 
 | Event | Runs when |
 |---|---|
@@ -216,6 +217,7 @@ unit_test/
   cast/Xany_Yany_bf16/
   div/Xbf16_Wbf16_Ybf16/
   group_norm/X{fp16,bf16,fp32,fp64}_W<same>_Y<same>/
+  winograd_conv/Xfp16_Wfp16_Yfp16/
 ```
 
 `unit_test/` holds one directory per op and nothing else besides the files
@@ -546,7 +548,15 @@ block size, indices shape) with `_compact`, `_zp` and `_signed` when set, or
 the fp8 scale granularity `_tensor` / `_row` / `_block`; its `config` is always
 `fixed:elementwise` and its `time_ms` 0.
 group_norm writes `N2_C40_HW1000_G8` (batch, channels, spatial, groups); its
-`config` is `fixed:<dtype>:<layout>:<workspace>:<inputs>:silu<0|1>`.
+`config` is `fixed:<dtype>:<layout>:<workspace>:<inputs>:silu<0|1>`, or
+`fixed:<dtype>:<layout>:<workspace>:<inputs>:ex:<activation>:<residual>` for a
+case through `hip_group_norm_ex`.
+winograd_conv writes `N1_C64_H64_W64_K64` (batch, input channels, height,
+width, output channels); its `config` is
+`fixed:nw<waves>:fe1:ft0:<instance>:<inputs>:bias<0|1>:<act>[:res*<scale>:<post act>]`,
+the configuration and the instance (`general`, `class`, `class_c16`, `res`,
+`res_c16`) being those the launcher reports for the case's launch
+(`hip_winograd_f23_conv_f16_last_config`).
 
 `time_ms` is the **mean per-launch** time of that case's timed launches (the
 leaf's fixed count of launches between two HIP events), not a total, and it is

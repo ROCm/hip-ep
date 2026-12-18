@@ -3,6 +3,7 @@
 
 // RUN: split-file %s %t
 // RUN: hip-mlir-opt %t/swiglu.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=SWIGLU
+// RUN: hip-mlir-opt %t/geglu.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=GEGLU
 // RUN: hip-mlir-opt %t/set-rows.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=SET-ROWS
 
 // SWIGLU-LABEL: func.func @swiglu(
@@ -20,6 +21,36 @@ func.func @swiglu(%gate: tensor<1x1x4x8xf32>,
       : (tensor<1x1x4x8xf32>, tensor<1x1x4x8xf32>)
         -> tensor<1x1x4x8xf32>
   return %result : tensor<1x1x4x8xf32>
+}
+
+
+// GEGLU is the gate's GELU (the tanh form; GEGLU_ERF's is the exact one)
+// times up.
+// GEGLU-LABEL: func.func @geglu(
+// GEGLU: %[[TANH:.*]] = hip.gelu(%{{.*}}) ins(%arg1
+// GEGLU-SAME: approximate = "tanh"
+// GEGLU: hip.mul(%{{.*}}) ins(%[[TANH]], %arg2
+// GEGLU: %[[ERF:.*]] = hip.gelu(%{{.*}}) ins(%arg1
+// GEGLU-NOT: approximate
+// GEGLU: hip.mul(%{{.*}}) ins(%[[ERF]], %arg2
+// GEGLU-NOT: ggml.
+
+//--- geglu.mlir
+
+
+func.func @geglu(%gate: tensor<1x1x4x8xf32>, %up: tensor<1x1x4x8xf32>)
+    -> (tensor<1x1x4x8xf32>, tensor<1x1x4x8xf32>) {
+  %tanh = "ggml.glu"(%gate, %up) <{
+    glu_kind = #ggml.glu_kind<geglu>
+  }>
+      : (tensor<1x1x4x8xf32>, tensor<1x1x4x8xf32>)
+        -> tensor<1x1x4x8xf32>
+  %erf = "ggml.glu"(%gate, %up) <{
+    glu_kind = #ggml.glu_kind<geglu_erf>
+  }>
+      : (tensor<1x1x4x8xf32>, tensor<1x1x4x8xf32>)
+        -> tensor<1x1x4x8xf32>
+  return %tanh, %erf : tensor<1x1x4x8xf32>, tensor<1x1x4x8xf32>
 }
 
 

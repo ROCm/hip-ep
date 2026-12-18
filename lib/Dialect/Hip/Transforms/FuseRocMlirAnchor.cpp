@@ -13,6 +13,7 @@
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 
+#include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallVectorExtras.h>
 #include <llvm/Support/Debug.h>
 #include <mlir/Analysis/TopologicalSortUtils.h>
@@ -132,8 +133,16 @@ DequantizeLinearOp getInt4Weights(Operation *anchor) {
 // compile a non-quantized integer tosa op, which this pipeline does not
 // establish. The i32 accumulator of a quantized anchor is its init, not an
 // input. With `int4Weights`, a float convolution, matmul or gemm of packed-int4
-// weights takes their dequantize into its kernel.
-std::optional<Decomposition> getAnchorKind(Operation *op, bool int4Weights) {
+// weights takes their dequantize into its kernel. With `attention`, an
+// attention that convert-hip-to-tosa converts (describeRockAttention) is an
+// anchor as it is: the conversion reads the operation itself, and its integer
+// key padding mask is a kernel input.
+std::optional<Decomposition> getAnchorKind(Operation *op, bool int4Weights,
+                                           bool attention) {
+  if (isa<MultiHeadAttentionOp>(op))
+    return attention && isAttentionAnchor(op)
+               ? std::optional(Decomposition::None)
+               : std::nullopt;
   if (auto conv = dyn_cast<QLinearConvOp>(op))
     return conv->getNumResults() == 1 && planQLinearConv(conv)
                ? std::optional(Decomposition::QLinearConv)
@@ -148,6 +157,16 @@ std::optional<Decomposition> getAnchorKind(Operation *op, bool int4Weights) {
   // an outlined kernel around one would fail legalization. It stays a HIP op
   // and lowers through hipBLASLt.
   if (auto matmul = dyn_cast<MatmulOp>(op); matmul && matmul.getBias())
+    return std::nullopt;
+  // An f64 dot stays on hipBLASLt as HIP_R_64F. rocMLIR's blockwise load
+  // rejects f64.
+  auto elementIsF64 = [](Type type) {
+    auto shaped = dyn_cast<ShapedType>(type);
+    Type element = shaped ? shaped.getElementType() : type;
+    return element.isF64();
+  };
+  if (llvm::any_of(op->getOperandTypes(), elementIsF64) ||
+      llvm::any_of(op->getResultTypes(), elementIsF64))
     return std::nullopt;
   if (auto conv = dyn_cast<ConvOp>(op); conv && planDequantizedConv(conv))
     return Decomposition::DequantizedConv;
@@ -542,34 +561,39 @@ void KernelRegion::absorbInputProducers(
   operands = std::move(ordered);
 }
 
-// A nearest integer upsample in front of this convolution is a view of the
+// A nearest integer upsample that only this kernel reads is a view of the
 // smaller tensor. Pass that tensor in and rebuild the view inside the kernel;
-// leaving hip.resize outside would still write the expanded copy. Only the
-// convolution input is absorbed, and only when that resize has no other user.
+// leaving hip.resize outside would still write the expanded copy. This takes
+// the upsample in front of a convolution's input, and one that the epilogue
+// reads, such as the upsampled operand of the Add behind a convolution.
 void KernelRegion::absorbNearestUpsamples() {
-  auto conv = dyn_cast<ConvOp>(anchor);
-  if (!conv)
-    return;
-  Value input = conv.getInput();
-  if (!operands.contains(input))
-    return;
-  auto resize = input.getDefiningOp<ResizeOp>();
-  if (!resize || !resize->hasOneUse() || !isNearestRepeatResize(resize))
-    return;
-  if (!llvm::all_of(resize->getUsers(),
-                    [&](Operation *user) { return ops.contains(user); }))
-    return;
-  Value root = resize.getInput();
-  if (!isStaticTensor(root) || !isKernelIOValue(root))
-    return;
+  SmallVector<Value> candidates;
+  if (auto conv = dyn_cast<ConvOp>(anchor))
+    candidates.push_back(conv.getInput());
+  llvm::append_range(candidates, epilogueInputs);
 
-  SmallVector<Value> ordered(operands.begin(), operands.end());
-  for (Value &operand : ordered)
-    if (operand == input)
-      operand = root;
-  operands.clear();
-  operands.insert_range(ordered);
-  nearestUpsamples.push_back(resize);
+  for (Value input : candidates) {
+    if (!operands.contains(input))
+      continue;
+    auto resize = input.getDefiningOp<ResizeOp>();
+    if (!resize || !resize->hasOneUse() || !isNearestRepeatResize(resize) ||
+        llvm::is_contained(nearestUpsamples, resize))
+      continue;
+    if (!llvm::all_of(resize->getUsers(),
+                      [&](Operation *user) { return ops.contains(user); }))
+      continue;
+    Value root = resize.getInput();
+    if (!isStaticTensor(root) || !isKernelIOValue(root))
+      continue;
+
+    SmallVector<Value> ordered(operands.begin(), operands.end());
+    for (Value &operand : ordered)
+      if (operand == input)
+        operand = root;
+    operands.clear();
+    operands.insert_range(ordered);
+    nearestUpsamples.push_back(resize);
+  }
 }
 
 // `ops` is cloned into an IsolatedFromAbove func, so every value it reads has
@@ -738,7 +762,7 @@ RocMlirOp outline(const KernelParts &parts, bool elementwise,
         rocMlirKernelName(parentModule, ops.getArrayRef(), counter), funcType);
     kernel->setAttr("rock.kernel", rewriter.getUnitAttr());
     if (elementwise)
-      kernel->setAttr("rock.elementwise", rewriter.getUnitAttr());
+      kernel->setAttr("rock.nongemm", rewriter.getUnitAttr());
     if (!arch.empty())
       kernel->setAttr("rock.arch", rewriter.getStringAttr(arch));
     Block *body = kernel.addEntryBlock();
@@ -840,13 +864,14 @@ RocMlirOp outline(const KernelParts &parts, bool elementwise,
 
 class AnchorPlanner {
 public:
-  AnchorPlanner(Block &block, bool int4Weights)
-      : block(block), int4Weights(int4Weights) {}
+  AnchorPlanner(Block &block, bool int4Weights, bool attention)
+      : block(block), int4Weights(int4Weights), attention(attention) {}
 
   SmallVector<KernelPlan> plan() {
     SmallVector<KernelPlan> plans;
     for (Operation &op : block)
-      if (std::optional<Decomposition> kind = getAnchorKind(&op, int4Weights))
+      if (std::optional<Decomposition> kind =
+              getAnchorKind(&op, int4Weights, attention))
         plans.push_back({&op, *kind, {}, {}});
     for (KernelPlan &plan : plans)
       claimInputViews(plan);
@@ -969,6 +994,31 @@ private:
     return inputs && llvm::all_of(*inputs, fromKernel);
   }
 
+  // A static crop of a kernel value that nothing else reads, such as the
+  // border a ConvTranspose decomposition drops: its depth-to-space conv
+  // computes one extra row and column on each side. The kernel computes the
+  // uncropped tile either way; rocMLIR inverts the slice into a Pad on the
+  // store, so the border is not written and the crop no longer runs as a
+  // strided copy into the concat slot that reads it. With another reader the
+  // kernel would store the full value as well, so that case stays outside. A
+  // crop that another anchor reads as an input view (claimInputViews) never
+  // gets here: that anchor reads it as an index remap at no cost.
+  bool canTakeCrop(Operation *view, const SetVector<Operation *> &kernel,
+                   ArrayRef<Operation *> path) const {
+    // Offsets held in SSA values, even constant ones, would become kernel
+    // arguments, which the outlined kernel cannot take.
+    auto slice = dyn_cast<tensor::ExtractSliceOp>(view);
+    if (!slice || !slice.getOffsets().empty() || !slice.getSizes().empty() ||
+        !slice.getStrides().empty() || !isTosaLowerableSlice(slice) ||
+        !isKernelIOValue(slice.getResult()) ||
+        !isSignlessSafeUnderUnsigned(slice))
+      return false;
+    Value source =
+        path.empty() ? slice.getSource() : path.front()->getOperand(0);
+    Operation *def = source.getDefiningOp();
+    return def && kernel.contains(def) && source.hasOneUse();
+  }
+
   // The views that only this anchor reads, back from each of its operands.
   // rocMLIR reads every kernel input through transform maps, so the anchor
   // takes such a view as an index remap, and the anchor that produces the
@@ -1027,12 +1077,14 @@ private:
 
   // Producer anchors first: a module that one anchor takes is not available
   // to the next. A quantized anchor continues through the modules that read
-  // the modules it took, past each quantize and dequantize. The views that
+  // the modules it took, past each quantize and dequantize; any other anchor
+  // continues only to a crop (canTakeCrop) of what it took. The views that
   // another anchor reads stay out of it (claimInputViews).
   void planEpilogue(KernelPlan &plan) {
     SetVector<Operation *> kernel;
     kernel.insert(plan.anchor);
     bool throughModules = isQuantizedAnchor(plan.anchor);
+    bool cropsOnly = false;
     bool grew = true;
     while (grew) {
       grew = false;
@@ -1052,8 +1104,16 @@ private:
         if (!end)
           continue;
         auto module = dyn_cast<RocMlirElementwiseOp>(end);
-        if (module ? !canTake(plan.anchor, module, kernel, path)
-                   : !canTakeView(end, kernel, path))
+        // An attention kernel keeps a crop of its result outside: storing
+        // through an inverted slice is unproven for rock.attention, and the
+        // cheaper form, narrowing its queries or values to the kept region,
+        // belongs to the attention planning.
+        bool crop = !module && !isa<MultiHeadAttentionOp>(plan.anchor) &&
+                    canTakeCrop(end, kernel, path);
+        if (cropsOnly && !crop)
+          continue;
+        if (!crop && (module ? !canTake(plan.anchor, module, kernel, path)
+                             : !canTakeView(end, kernel, path)))
           continue;
         path.push_back(end);
         for (Operation *op : path) {
@@ -1061,8 +1121,9 @@ private:
           taken.insert(op);
           plan.epilogue.push_back(op);
         }
-        grew = throughModules;
+        grew = true;
       }
+      cropsOnly = !throughModules;
     }
     sortByBlockOrder(plan.epilogue);
   }
@@ -1132,6 +1193,7 @@ private:
 
   Block &block;
   bool int4Weights;
+  bool attention;
   DenseSet<Operation *> taken;
   // The views that an anchor reads as its input, which no epilogue takes. They
   // are not in `taken`: the outline absorbs them like any input view.
@@ -1328,7 +1390,7 @@ public:
     if (funcOp.getSymName() != "main_graph" || funcOp.isExternal())
       return;
     Block &block = funcOp.getBody().front();
-    AnchorPlanner planner(block, int4Weights);
+    AnchorPlanner planner(block, int4Weights, attention);
     SmallVector<KernelPlan> plans = planner.plan();
     claimed = &planner.getTaken();
     rankOneShape = Value();

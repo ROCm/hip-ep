@@ -68,6 +68,8 @@ add_library(OnnxToHip STATIC
   GatedDeltaNetConversion.cpp
   DynamicSparseAttentionConversion.cpp
   SparseAttentionIndexerConversion.cpp
+  PackedSparseAttentionIndexerConversion.cpp
+  SparsePagedAttentionConversion.cpp
   IndexerRotaryFold.cpp
   IndexerCountsFold.cpp
   DsaPrologueFold.cpp
@@ -79,6 +81,7 @@ add_library(OnnxToHip STATIC
   ProjectorOpsRewrites.cpp
   LpNormalizationConversion.cpp
   ReduceSumSquareConversion.cpp
+  ReduceL1LogSumConversion.cpp
   EqualConversion.cpp
   DivConversion.cpp
   ReduceMaxConversion.cpp
@@ -87,6 +90,7 @@ add_library(OnnxToHip STATIC
   MaxConversion.cpp
   IsNaNConversion.cpp
   NotConversion.cpp
+  BitwiseConversion.cpp
   CosConversion.cpp
   ErfConversion.cpp
   SinConversion.cpp
@@ -115,6 +119,7 @@ add_library(OnnxToHip STATIC
   IdentityConversion.cpp
   OrConversion.cpp
   AndConversion.cpp
+  XorConversion.cpp
   AbsConversion.cpp
   SizeConversion.cpp
   NonZeroConversion.cpp
@@ -147,6 +152,8 @@ add_library(OnnxToHip STATIC
   SwishConversion.cpp
   ClipConversion.cpp
   HardSigmoidConversion.cpp
+  LogSoftmaxConversion.cpp
+  HardSwishConversion.cpp
 )
 
 add_dependencies(OnnxToHip

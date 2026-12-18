@@ -46,6 +46,10 @@ struct CompilationConfig {
   // rocmlir_autotune over the env vars), sent to the compiler as
   // CompilationOptions.rocmlir and recorded in the artifact metadata.
   hip::compiler::RocMlirSettings rocMlir;
+  // Serve eligible QMoE expert tables from disk through the runtime expert
+  // cache (only with skipConstantData); provider option qmoe_expert_offload=0
+  // turns it off. Sent as CompilationOptions.qmoe_expert_offload.
+  bool qmoeExpertOffload = true;
 };
 
 // Compiled artifact (bytes + metadata)

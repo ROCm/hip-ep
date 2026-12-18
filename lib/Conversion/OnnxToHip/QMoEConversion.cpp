@@ -4,6 +4,8 @@
  */
 
 #include "OnnxToHipUtils.h"
+#include "hip/Dialect/Hip/IR/QMoEUtils.h"
+#include "hip/qmoe_abi.h"
 
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -188,23 +190,22 @@ static mlir::LogicalResult convertQMoE(mlir::Operation *op,
                                 ? activationTypeStrAttr
                                 : rewriter.getStringAttr("relu");
 
-  // Runtime kernels support fp16 activations with 2-bit or 4-bit experts.
-  if (!mlir::getElementTypeOrSelf(input.getType()).isF16() ||
-      (expertWeightBitsAttr.getInt() != 2 &&
-       expertWeightBitsAttr.getInt() != 4)) {
-    return rewriter.notifyMatchFailure(
-        op, "QMoE: only fp16 input with expert_weight_bits=2 or 4 is "
-            "supported");
-  }
+  if (expertWeightBitsAttr.getInt() != 2 && expertWeightBitsAttr.getInt() != 4)
+    return rewriter.notifyMatchFailure(op,
+                                       "QMoE requires 2-bit or 4-bit experts");
 
-  // wrap_qmoe rejects every other combination at runtime.
   const int64_t swigluFusion = swigluFusionAttr.getInt();
-  if (swigluFusion != 1 &&
-      !(swigluFusion == 0 && activationTypeAttr.getValue() == "relu2")) {
-    return rewriter.notifyMatchFailure(
-        op, "QMoE: only swiglu_fusion=1, or swiglu_fusion=0 with "
-            "activation_type=relu2, is supported");
-  }
+  if (!hip_ep::findQMoEActivation(activationTypeAttr.getValue(), swigluFusion))
+    return rewriter.notifyMatchFailure(op, [&](Diagnostic &diag) {
+      diag << "unsupported QMoE activation_type/swiglu_fusion combination: "
+           << activationTypeAttr.getValue() << "/" << swigluFusion;
+    });
+  StringRef layoutError = checkQMoEOperandLayout(
+      fc1Weights, swigluFusion,
+      {input, op->getResult(0), fc1Scales, fc2Scales, fc1Bias, fc2Bias,
+       sigmoid ? Value{} : routerProbs, sigmoid ? Value{} : routerWeights});
+  if (!layoutError.empty())
+    return rewriter.notifyMatchFailure(op, layoutError);
 
   // weights_prepacked (ORT default -1): 0 is the schema [E, N, K/pack]
   // layout, and -1 / 1 are EP-defined. This EP's default layout is the schema
@@ -255,8 +256,7 @@ static mlir::LogicalResult convertQMoE(mlir::Operation *op,
           mlir::dyn_cast<mlir::RankedTensorType>(fc1Weights.getType());
       fc1Type && fc1Type.getRank() == 3 && !fc1Type.isDynamicDim(1)) {
     const int64_t fusion = swigluFusion == 1 ? 2 : 1;
-    if (fc1Type.getDimSize(1) % fusion == 0)
-      intermediate = fc1Type.getDimSize(1) / fusion;
+    intermediate = fc1Type.getDimSize(1) / fusion;
   }
 
   if (!validatePackedShape(fc1Weights, fc1ZeroPoints, hidden) ||
