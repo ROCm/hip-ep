@@ -95,8 +95,10 @@ static CompilationConfig load_config(PassContext *ctx) {
   // then used for the compile and the artifact metadata alike.
   config.rocMlir = hip::compiler::resolveRocMlirSettings(
       ctx->get_provider_option(hip::compiler::kRocMlirOption),
-      ctx->get_provider_option(hip::compiler::kRocMlirAutotuneOption));
+      ctx->get_provider_option(hip::compiler::kRocMlirAutotuneOption),
+      ctx->get_provider_option(hip::compiler::kRocMlirPrecisionOption));
   MY_LOG(1) << "rocMLIR: " << (config.rocMlir.enabled ? "on" : "off")
+            << "; precision='" << config.rocMlir.precision << "'"
             << "; autotune='" << config.rocMlir.autotune << "' (from "
             << (config.rocMlir.autotuneFromOption
                     ? hip::compiler::kRocMlirAutotuneOption
