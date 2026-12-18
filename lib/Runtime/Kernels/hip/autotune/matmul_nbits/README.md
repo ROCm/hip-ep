@@ -196,11 +196,13 @@ build) is listed in `extended_configs` with that entry's `variant`; it matches
 only extended entries, and an unlisted config only the original ones. A table
 that lists none also keeps the extended entries out of the runtime sweep, so a
 device without measurements searches exactly the original table. The
-extended entries run only on gfx1151, where they were measured: on any other
-device the kernel library refuses them whatever the table says. To measure
-them, run the sweep driver with `--extended` (`update_lut.py all
---sweep-args --extended`) on gfx1151; its winners then carry the entry and
-variant, and `build` lists them in `extended_configs`.
+extended entries run only on gfx1151 and gfx1201, where they were measured: on
+any other device the kernel library refuses them whatever the table says. To
+measure them, run the sweep driver with `--extended` (`update_lut.py all
+--sweep-args --extended`) on gfx1151 or gfx1201; its winners then carry the
+entry and variant, and `build` lists them in `extended_configs`.
+`HIPDNN_MATMUL_SWEEP_EXTENDED=1` adds them to the runtime sweep (online mode or
+a LUT miss) as well, for measuring a device in the product binary.
 
 `kernel_abi` (`"matmul_nbits-v1"`) is the coarser guard: bump it when a config's *meaning*
 changes rather than its existence, and the whole table is rejected.
