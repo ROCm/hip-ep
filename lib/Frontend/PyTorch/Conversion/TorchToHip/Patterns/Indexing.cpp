@@ -307,11 +307,15 @@ class OneHotLowering : public OpConversionPattern<Torch::AtenOneHotOp> {
     }
     if (depth == -1)
       depth = maxIndex + 1;
-    if (depth <= maxIndex || depth <= 0 ||
+    // Every other extent is positive, so depth alone bounds the element count.
+    // Check it first: getNumElements() multiplies without overflow detection,
+    // and a wrapped product would undersize the buffer written below.
+    constexpr int64_t maxConstantElements = 1048576;
+    if (depth <= maxIndex || depth <= 0 || depth > maxConstantElements ||
         resultType.getRank() != indexType.getRank() + 1 ||
         resultType.getShape().drop_back() != indexType.getShape() ||
         resultType.getShape().back() != depth ||
-        resultType.getNumElements() > 1048576)
+        resultType.getNumElements() > maxConstantElements)
       return rewriter.notifyMatchFailure(
           op, "invalid depth, shape, or oversized constant");
     SmallVector<int64_t> output(resultType.getNumElements(), 0);
