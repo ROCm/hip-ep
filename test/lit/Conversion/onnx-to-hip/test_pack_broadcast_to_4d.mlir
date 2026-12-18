@@ -106,6 +106,69 @@ module {
         -> tensor<2x3x4x5x6x7xf32>
     return %result : tensor<2x3x4x5x6x7xf32>
   }
+
+  // Xor is packed like And: a rank-5 same-shape boolean Xor would otherwise
+  // reach hip.equal at rank 5, which the HipToLLVM lowering rejects.
+  func.func @pack_rank5_xor(
+      %lhs: tensor<2x3x4x5x6xui8>, %rhs: tensor<2x3x4x5x6xui8>)
+      -> tensor<2x3x4x5x6xui8> {
+    // CHECK-LABEL: func.func @pack_rank5_xor
+    // CHECK: tensor.collapse_shape {{.*}} {{\[\[}}0], [1], [2], [3, 4]] : tensor<2x3x4x5x6xui8> into tensor<2x3x4x30xui8>
+    // CHECK: tensor.collapse_shape {{.*}} {{\[\[}}0], [1], [2], [3, 4]] : tensor<2x3x4x5x6xui8> into tensor<2x3x4x30xui8>
+    // CHECK: hip.equal({{.*}}) ins({{.*}}, {{.*}} : tensor<2x3x4x30xui8>, tensor<2x3x4x30xui8>) outs({{.*}} : tensor<2x3x4x30xui8>)
+    // CHECK: hip.not({{.*}}) ins({{.*}} : tensor<2x3x4x30xui8>) outs({{.*}} : tensor<2x3x4x30xui8>)
+    // CHECK: tensor.expand_shape {{.*}} {{\[\[}}0], [1], [2], [3, 4]] output_shape [2, 3, 4, 5, 6] : tensor<2x3x4x30xui8> into tensor<2x3x4x5x6xui8>
+    %result = "onnx.Xor"(%lhs, %rhs) :
+        (tensor<2x3x4x5x6xui8>, tensor<2x3x4x5x6xui8>)
+        -> tensor<2x3x4x5x6xui8>
+    return %result : tensor<2x3x4x5x6xui8>
+  }
+
+  // A rank-0 operand broadcasts through every packed rank and is not packed.
+  func.func @pack_rank5_xor_scalar(
+      %lhs: tensor<2x3x4x5x6xui8>, %rhs: tensor<ui8>)
+      -> tensor<2x3x4x5x6xui8> {
+    // CHECK-LABEL: func.func @pack_rank5_xor_scalar
+    // CHECK: tensor.collapse_shape {{.*}} into tensor<2x3x4x30xui8>
+    // CHECK-NOT: tensor.collapse_shape
+    // CHECK: hip.equal({{.*}}) ins({{.*}}, {{.*}} : tensor<2x3x4x30xui8>, tensor<ui8>) outs({{.*}} : tensor<2x3x4x30xui8>)
+    // CHECK: hip.not({{.*}}) ins({{.*}} : tensor<2x3x4x30xui8>) outs({{.*}} : tensor<2x3x4x30xui8>)
+    // CHECK: tensor.expand_shape {{.*}} output_shape [2, 3, 4, 5, 6] : tensor<2x3x4x30xui8> into tensor<2x3x4x5x6xui8>
+    %result = "onnx.Xor"(%lhs, %rhs) :
+        (tensor<2x3x4x5x6xui8>, tensor<ui8>)
+        -> tensor<2x3x4x5x6xui8>
+    return %result : tensor<2x3x4x5x6xui8>
+  }
+
+  // A right-aligned rank-1 operand is expanded and packed with the other.
+  func.func @pack_rank5_xor_rank1(
+      %lhs: tensor<2x3x4x5x6xi1>, %rhs: tensor<6xi1>)
+      -> tensor<2x3x4x5x6xi1> {
+    // CHECK-LABEL: func.func @pack_rank5_xor_rank1
+    // CHECK: tensor.expand_shape %{{.*}} {{\[\[}}0, 1, 2, 3, 4]] output_shape [1, 1, 1, 1, 6] : tensor<6xi1> into tensor<1x1x1x1x6xi1>
+    // CHECK: hip.equal({{.*}}) ins({{.*}}, {{.*}} : tensor<2x3x20x6xi1>, tensor<1x1x1x6xi1>) outs({{.*}} : tensor<2x3x20x6xi1>)
+    // CHECK: hip.not({{.*}}) ins({{.*}} : tensor<2x3x20x6xi1>) outs({{.*}} : tensor<2x3x20x6xi1>)
+    %result = "onnx.Xor"(%lhs, %rhs) :
+        (tensor<2x3x4x5x6xi1>, tensor<6xi1>)
+        -> tensor<2x3x4x5x6xi1>
+    return %result : tensor<2x3x4x5x6xi1>
+  }
+
+  // An unsafe broadcast cannot pack, so the Xor stays at its rank for the
+  // backend to diagnose, as for the other ops.
+  func.func @keep_unsafe_rank5_xor(
+      %lhs: tensor<2x1x3x1x5xui8>, %rhs: tensor<1x4x1x6x1xui8>)
+      -> tensor<2x4x3x6x5xui8> {
+    // CHECK-LABEL: func.func @keep_unsafe_rank5_xor
+    // CHECK-NOT: tensor.collapse_shape
+    // CHECK: hip.equal({{.*}}) ins({{.*}}, {{.*}} : tensor<2x1x3x1x5xui8>, tensor<1x4x1x6x1xui8>) outs({{.*}} : tensor<2x4x3x6x5xui8>)
+    // CHECK: hip.not({{.*}}) ins({{.*}} : tensor<2x4x3x6x5xui8>) outs({{.*}} : tensor<2x4x3x6x5xui8>)
+    // CHECK-NOT: tensor.expand_shape
+    %result = "onnx.Xor"(%lhs, %rhs) :
+        (tensor<2x1x3x1x5xui8>, tensor<1x4x1x6x1xui8>)
+        -> tensor<2x4x3x6x5xui8>
+    return %result : tensor<2x4x3x6x5xui8>
+  }
 }
 
 //--- unranked.mlir

@@ -274,6 +274,18 @@ std::string dynamicSignature(const SplitDescription &description) {
     // A view's offset is its parameters too.
     if (t.op == "VIEW")
       std::fill(std::begin(t.opParams), std::end(t.opParams), 0);
+    // So is the most cells a sparse attention's row keeps (its picks times
+    // their cells, which the step's context sets): a bound ggml-hip sizes
+    // its buffers by, which the code does not read.
+    if (t.op == "FLASH_ATTN_EXT")
+      t.opParams[4] = 0;
+    // A top-k of a whole row (llama.cpp's min(blocks, budget) while the
+    // blocks are fewer) is other code than one of a part of it: what the
+    // sizes keep is which.
+    if (t.op == "TOP_K" && t.src[0] >= 0)
+      t.opParams[0] =
+          description.tensors[static_cast<size_t>(t.src[0])].ne[0] ==
+          description.tensors[i].ne[0];
   }
   return signature(withoutSizes);
 }

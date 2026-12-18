@@ -107,7 +107,21 @@ When using AI tools:
 - disclose substantial AI assistance in the PR description, including what was assisted and how it was validated;
 - use the commit trailers below for AI-assisted commits.
 
-Automated review tools may be used privately, but comments or verdicts must be reviewed and approved by a human before they are posted.
+Automated review output is advisory. Two kinds are in scope:
+
+- **Repository-enabled first-round review.** GitHub Copilot code review may comment on pull requests, and a workflow may post one comment of script-computed merge-state facts. Both are described in [Automated first-round review](#automated-first-round-review). Neither approves, requests changes, or blocks merging, and neither replaces human review.
+- **Review tools run privately by a reviewer.** Comments or verdicts from these tools must be reviewed and approved by a human before they are posted under that person's name. Do not send repository code to an external model service other than GitHub Copilot for review without maintainer approval.
+
+## Automated first-round review
+
+Every pull request that is ready for review gets a first-round review from GitHub Copilot code review, using the repository's [Copilot instructions](.github/copilot-instructions.md), which are the only copy of the PR review checklist. A workflow also posts one comment of merge-state facts.
+
+- Copilot's comments are a first pass for the author and human reviewers. Copilot may comment, but it must not approve. Only a human reviewer approves a pull request. Copilot's comments are not a change request or a required check, and they cannot merge or block a PR.
+- Copilot can be wrong. Verify each comment against the code before acting on it.
+- Merge-state facts (behind-main, merge conflicts, CI on the PR head) are computed by a script, not by a model.
+- The facts workflow reads the diff as data and never builds or runs PR code. It uses only the job token and no model API key.
+- Which branch Copilot reads its instructions from (the PR head or the base) is not confirmed yet, so do not assume that a PR changing them is reviewed under the changed version.
+- Disagree with a comment by replying in the thread. Human reviewers decide.
 
 ## Commit message trailers
 
@@ -134,9 +148,11 @@ The default branch is protected by a merge queue. Once a PR is approved and its 
 
 Workflows that report a required status check must trigger on the `merge_group` event as well as `pull_request`; otherwise the queue waits on a check that never runs.
 
+The required check `gpu_test / test` stands for the whole GPU test workflow: it passes only when `gpu_suites`, `vlm_benchmark`, `perf_summary` and `genai_accuracy_gate` all passed, so a TTFT / TPS regression against main or a failed VLM benchmark also removes the PR from the queue.
+
 ## Priority GPU runner
 
-GPU jobs on the shared `StrixHalo` runners queue in arrival order, and GitHub has no job priority for self-hosted runners. A maintainer can label an urgent PR `ci-priority` so that its `StrixHalo` jobs (`gpu_test / test`, `vlm_benchmark` and `kernel_ut / run`) run on the reserved `StrixHalo-PQ` runner instead. Merge-queue runs already use the reserved `StrixHalo-MQ` runner in the same way.
+GPU jobs on the shared `StrixHalo` runners queue in arrival order, and GitHub has no job priority for self-hosted runners. A maintainer can label an urgent PR `ci-priority` so that its `StrixHalo` jobs (`gpu_test / gpu_suites`, `vlm_benchmark` and `kernel_ut / run`) run on the reserved `StrixHalo-PQ` runner instead. Merge-queue runs already use the reserved `StrixHalo-MQ` runner in the same way.
 
 - Adding the label starts a new `Windows Build` run and cancels the PR's older one, so a PR stuck in the shared queue moves to the reserved runner. Any other label shows a `Windows Build` run with every job skipped; it builds nothing and cancels nothing.
 - Removing the label does not cancel or move the current run. The next run, started by a new commit, goes back to `StrixHalo`.

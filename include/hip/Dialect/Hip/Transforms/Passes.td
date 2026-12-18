@@ -142,6 +142,9 @@ def GenerateOpStateInitPass
 
 def ConvertHipToLLVMPass : Pass<"convert-hip-to-llvm", "mlir::ModuleOp"> {
   let summary = "Convert HIP dialect to LLVM dialect";
+  // Defined with the HIP pipelines: the registered pass also applies the
+  // lowerings of the compiler backends this build includes.
+  let constructor = "mlir::hip::createConvertHipToLLVMWithBackendsPass()";
   let options = [Option<"reportHostScalars", "report-host-scalars", "bool",
                         "false", "Report host-scalar forwarding or rejection">];
   let description = [{
@@ -335,7 +338,7 @@ def FuseRocMlirAnchorPass
     QLinearConv, a QLinearMatMul and a convolution of dequantizes become
     integer anchors only when their kernel outlines; a declined op keeps its
     HIP kernel. A module that no anchor takes and that saves a launch stays
-    whole and becomes a rock.elementwise kernel. After the outline, a
+    whole and becomes a rock.nongemm kernel. After the outline, a
     matmul or gemm kernel whose only result feeds the A operand of the next
     gemm merges into it when the gemm-elementwise-gemm shape gates pass.
     Only main_graph is changed. Run hip-rocmlir-prepare-quant and
@@ -481,6 +484,48 @@ def DecomposeConvTransposePass
   ];
 }
 
+def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
+  let summary = "Run eligible fp16 3x3 convs as fused Winograd F(2x2, 3x3) kernels";
+  let description = [{
+    Rewrites a `hip.conv` into a `hip.winograd_conv` when it is fp16, NCHW,
+    rank 4 with static shapes, a 3x3 filter that is a model constant, stride
+    1, dilation 1, padding 1 on every side and group 1, and when the gate
+    (isProfitable) says the Winograd kernel is faster: a channel/spatial-size
+    heuristic without the band of large channel counts at small spatial
+    sizes, where the tuned rocMLIR conv wins. A conv that reads an upsample,
+    transpose, reshape or slice is left alone: a rocMLIR conv reads those as
+    views.
+
+    Only convs in the function's entry block are rewritten: the kernel reads
+    a few bytes around its input, which must therefore be pooled
+    (`hip-winograd-guard-inputs`), and `hip-pool-allocs` only pools the
+    entry block.
+
+    A `hip.leaky_relu`, or a `hip.max` with a zero constant (ReLU), that is the
+    only user of the conv result moves into the op as its `activation`.
+    With `fuse-residual`, so does the chain
+    `[act] -> [hip.mul by a splat constant] -> hip.add(r) -> [act]` when the
+    conv has a bias and its shape is in the residual instances' class
+    (`WinogradConvOp::isResidualClass`: even H and W, K a multiple of 8) and
+    `r` has the result's type: `r` becomes
+    the op's `residual`, the constant its `post_scale` and the last activation
+    its `post_activation`. Every value in the chain must have one reader.
+    A conv whose every reader is a `tensor.extract_slice` (a merged sibling
+    group) stays on rocMLIR.
+
+    The op leaves this pass without a configuration (`waves` 0): the
+    compiler later picks the compiled instance by the shape rule
+    (pickWinogradInstance). The pass runs first in the rocMLIR fusion passes
+    when Winograd is on.
+  }];
+  let options = [
+    Option<"fuseResidual", "fuse-residual", "bool", /*default=*/"true",
+           "Take a residual add (with an optional scale before it and an "
+           "activation after it) into the op">
+  ];
+  let dependentDialects = ["mlir::hip::HipDialect"];
+}
+
 def FoldBatchNormPass
     : Pass<"hip-fold-batchnorm", "mlir::func::FuncOp"> {
   let summary = "Fold constant-parameter hip.batch_norm into hip.conv weights";
@@ -543,6 +588,17 @@ def FoldLayerNormPass
     the rank>4 packs. On the rocMLIR path a neighbouring anchor kernel takes
     the transpose as a view.
 
+    Without the mean subtraction, x * rsqrt(ReduceMean(x * x) + eps) becomes
+    hip.rms_norm with a scale of ones, and the L2 form
+    x * rsqrt(ReduceSum(x * x) + eps) becomes hip.rms_norm with a scale of
+    1/sqrt(D) and epsilon eps/D, D being the last dimension. A same-shape
+    hip.add feeding a hip.rms_norm folds into hip.skip_rms_norm {round_sum},
+    which normalizes the sum rounded to its element type as the separate add
+    did; rms_norm(x) * swish(z) with a plain f32 SiLU becomes
+    hip.gated_rms_norm {silu}; and exact f16<->f32 casts around these norms
+    fold into them. A residual whose dynamic extents are not proven equal
+    stays separate.
+
     Only f16 and f32 chains with a static normalized dimension and a scalar
     constant epsilon fold; an intermediate with other users stays for them. It runs
     in the shared ONNX->HIP head right after hip-fold-batchnorm, so any
@@ -556,6 +612,58 @@ def FoldLayerNormPass
     "mlir::tensor::TensorDialect"
   ];
 }
+
+def FoldNormEpiloguePass
+    : Pass<"hip-fold-norm-epilogue", "mlir::func::FuncOp"> {
+  let summary = "Fold a residual hip.add and an activation into the hip.group_norm that feeds them";
+  let description = [{
+    hip.add(norm, r), in either operand order, over a single-use
+    hip.group_norm or hip.instance_norm becomes one hip.group_norm with
+    residual r. hip.max(norm, +0) (a Relu) and hip.leaky_relu over such a
+    norm become its activation. hip.instance_norm becomes hip.group_norm
+    with groups = C, which needs a static C of at least 1.
+
+    An activation folds only when hip.group_norm gives the result of the
+    op's HIP kernel on every input. hip.max(+0, norm) stays: it returns a
+    NaN or -0 norm, where hip.max(norm, +0) and the fused ReLU give +0. A
+    hip.leaky_relu over f64 elements stays when its slope is not an f32
+    value, which is what hip.group_norm holds.
+
+    The kernel reads r with the output's offsets, so r must have the norm's
+    type and every dynamic axis must trace to the norm's extent; a
+    broadcasting add, or one whose extents are not proven equal, is left
+    alone. The norm must not already carry a residual (for the add) or an
+    activation.
+
+    convert-onnx-to-hip folds a LeakyRelu and a residual of a static type,
+    where the types alone prove the shapes. This pass adds the dynamic case
+    and every Relu. It runs in the shared ONNX->HIP head, after
+    hip-fold-layer-norm, so on the rocMLIR path it runs before the fusion
+    outlines the add into an elementwise kernel.
+
+    The head runs it with relu=false and the tail runs it again with relu.
+    As a HIP kernel hip.max(norm, +0) gives +0 for a NaN norm, which is the
+    norm's ReLU; inside a rocMLIR kernel it returns the NaN. On the rocMLIR
+    path the tail follows the fusion, so only a hip.max that stayed a HIP
+    kernel folds.
+
+    A hip.leaky_relu folds in both runs. The norm multiplies by the f32
+    slope and rounds once, as the hip.leaky_relu kernel does. Inside a
+    rocMLIR kernel the slope is rounded to the element type, which in fp16
+    and bf16 can change the last place of the result, so the fold before
+    the fusion keeps the HIP kernel's result.
+  }];
+  let options = [
+    Option<"relu", "relu", "bool", /*default=*/"true",
+           "Fold hip.max(norm, +0). False before the rocMLIR fusion, which "
+           "may outline the max into a kernel that returns a NaN norm.">
+  ];
+  let dependentDialects = [
+    "mlir::hip::HipDialect",
+    "mlir::tensor::TensorDialect"
+  ];
+}
+
 def ForwardConcatSlotsPass : Pass<"hip-forward-concat-slots", "mlir::func::FuncOp"> {
   let summary = "Write a packed concat slot in place and share it with its readers";
   let description = [{
@@ -608,6 +716,10 @@ def PromoteStridedHipOperandsPass
     `hip.reverse` is skipped: its lowering reads the input through the memref
     descriptor, so promoting it would only add a copy.
 
+    `hip.gated_delta_net` reads f16 decay and beta through offset pointers
+    and one token stride, so two views that slice only the last axis of
+    contiguous buffers of the same width are not promoted.
+
     `hip.concat` reads each input from an offset-aware pointer, so contiguous
     views (identity strides with any offset) are not promoted. When promoting
     its strided inputs would launch at least one copy per input, the concat
@@ -632,6 +744,60 @@ def PromoteStridedHipOperandsPass
 
     This placement ensures the new transient allocations are routed through
     the HIP memory pool instead of producing extra hipMalloc calls.
+
+    A floating-point input whose static layout may still be dense at runtime
+    (for example a slice whose strided outer extents are dynamic and turn out
+    to be 1) is copied only when `hip.is_contiguous` fails. Otherwise the
+    consumer reads `hip.contiguous_alias` of the source through an
+    `arith.select`, which keeps both the source and the temporary live through
+    the consumer for pool planning. Inputs the consumer writes are always
+    copied.
+  }];
+  let dependentDialects = [
+    "mlir::arith::ArithDialect",
+    "mlir::hip::HipDialect",
+    "mlir::memref::MemRefDialect",
+    "mlir::scf::SCFDialect"
+  ];
+}
+
+def WinogradGuardInputsPass
+    : Pass<"hip-winograd-guard-inputs", "mlir::func::FuncOp"> {
+  let summary = "Copy hip.winograd_conv inputs that no memory pool backs into "
+                "a pooled buffer";
+  let description = [{
+    The Winograd kernel reads up to `input_guard_bytes` before and after its
+    input (its buffer descriptor is widened so the edge tiles' vector loads
+    stay in range). The runtime allocates every memory pool with slack at
+    both ends, so any pooled buffer can be read that far out; memory the
+    compiler does not own (func arguments such as graph inputs and loop-body
+    arguments, `hip.alloc_output` graph outputs, globals, host scratch) may
+    not be.
+
+    For each `hip.winograd_conv` with `input_guard_bytes > 0`, the pass
+    follows the input through view-like ops to the buffer that owns it. If
+    that is not a `memref.alloc` in the function's entry block (or a
+    `hip.get_pool`), it inserts before the op:
+
+    ```mlir
+    %tmp = memref.alloc() : memref<...identity...>
+    memref.copy %x, %tmp
+    // hip.winograd_conv now reads %tmp
+    memref.dealloc %tmp
+    ```
+
+    Convs that read the same input value share one copy (made before the
+    first, freed after the last) unless an op between them may write that
+    buffer, in which case the later conv gets its own copy.
+
+    A guarded conv outside the entry block is an error (hip-pool-allocs only
+    pools the entry block); the pass checks all convs before rewriting any.
+    Ops with `input_guard_bytes = 0` are untouched.
+
+    Pipeline position: after `hip-promote-strided-operands` and before the
+    pool-allocs shape preconditions and `hip-pool-allocs`, so the copies are
+    pooled. The HIP-to-LLVM lowering rejects a guarded input that is not a
+    view of `hip.get_pool`.
   }];
   let dependentDialects = [
     "mlir::memref::MemRefDialect"
@@ -1173,6 +1339,12 @@ def ResolveExternConstantsPass
     via morphizen::FileSystem, uploading constants to GPU memory, and
     returning GPU pointers via hipdnn_ep_constant_get(state, index).
 
+    A `disk_resident` global becomes a hip.get_constant carrying
+    `hip.disk_resident`; its uses must be hip.gather / hip.gather_block_quantized
+    data or hip.qmoe expert operands. Each hip.qmoe whose fc1 weights are
+    disk-resident gets `hip.expert_offload_node = array<i64: node, num_nodes>`,
+    numbered in module walk order.
+
     This pass should run after all buffer optimizations (hip-pool-allocs,
     hip-lower-allocs) and before --convert-hip-to-llvm.
   }];
@@ -1208,6 +1380,14 @@ def ExternalizeConstantsPass
     `hip.external_data`, takes no range in the GPU constants layout, and is
     recorded with source kind `DiskFile`.
 
+    With `skip-constant-data`, the same applies to the fc1 / fc2 weights,
+    scales, and bias of a `hip.qmoe` that has no zero points, when each of
+    them is a file-backed carrier whose every use is expert data of a
+    `hip.qmoe`. A `hip.qmoe` gets all of them disk-resident or none, and
+    `hip.qmoe` ops that share such a carrier are decided together.
+    `qmoe-expert-offload` set to false keeps every `hip.qmoe` expert table in
+    the GPU constants layout.
+
     This pass preserves full-sidecar, streaming, and hybrid skip-data behavior.
     It must run after all constant producers and shape inference, and before
     canonicalization and bufferization.
@@ -1222,7 +1402,11 @@ def ExternalizeConstantsPass
     Option<"skipConstantData", "skip-constant-data", "bool",
            /*default=*/"false",
            "Use existing streaming/hybrid source metadata instead of writing "
-           "all constant bytes to constants.bin">
+           "all constant bytes to constants.bin">,
+    Option<"qmoeExpertOffload", "qmoe-expert-offload", "bool",
+           /*default=*/"true",
+           "With skip-constant-data, serve eligible hip.qmoe expert tables "
+           "from disk through the runtime expert cache">
   ];
   let dependentDialects = [
     "mlir::hip::HipDialect",
@@ -1323,13 +1507,28 @@ def MergeSiblingMatmulsPass
 
     Ops with a transposed A, dynamic K or N, non-constant weights, or siblings
     in another block are left unchanged.
+
+    With `require-kernel-readers=false` every sibling in every block joins,
+    whatever reads it; a reader that needs a dense operand gets a copy from
+    `hip-promote-strided-operands`, and one that reads a dense slice in place
+    (a single decode row) does not. The default ONNX-to-HIP pipeline runs it
+    this way with `decode-gemv-only` after `hip-fusion-transform` (and before
+    constant externalization), so only single-row or dynamic-M fp16 `hip.matmul`
+    projections with exclusive constant weights and GEMV-eligible dimensions
+    (`!transB`, `K <= 8192`, `N % 8 == 0`, merged `N <= 16384`) merge into one
+    wide GEMV without affecting static multi-row models, duplicating shared
+    weights, or interfering with matmul-matching fusions.
   }];
   let options = [
     Option<"minSiblings", "min-siblings", "int64_t", "2",
            "Smallest number of sibling matmuls to merge">,
     Option<"requireKernelReaders", "require-kernel-readers", "bool", "true",
            "Merge only siblings whose one reader is an anchor, through "
-           "fusable views and pointwise ops">
+           "fusable views and pointwise ops">,
+    Option<"decodeGemvOnly", "decode-gemv-only", "bool", "false",
+           "Merge only fp16 hip.matmul siblings eligible for the single-row "
+           "GEMV (!transB, K <= 8192, N % 8 == 0, merged N <= 16384), with "
+           "exclusive constant weights and no static outer extent > 1">
   ];
   let dependentDialects = ["mlir::tensor::TensorDialect"];
 }
