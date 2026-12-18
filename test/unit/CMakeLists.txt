@@ -327,3 +327,7 @@ target_link_libraries(test-mlir-graph-inputs PRIVATE
   mlir-imp morphizen-ort-api-ext MLIRParser MLIRFuncDialect MLIRIR MLIRSupport
 )
 add_test(NAME MlirGraphInputsUnit COMMAND test-mlir-graph-inputs)
+
+# Loom backend tests. The schedule and layout tests run in every build; the
+# compiler tests need HIP_EP_ENABLE_LOOM.
+add_subdirectory(loom)
