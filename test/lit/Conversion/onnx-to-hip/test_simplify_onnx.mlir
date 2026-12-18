@@ -18,6 +18,10 @@
 //     f32 (values, constants, cast dtype attributes); identity casts are
 //     forwarded. Functions with f64 at the boundary or a non-inline f64
 //     constant are left alone.
+//   * An f64 block argument in any block, including an unreachable non-entry
+//     block, keeps its function at double precision.
+//   * Functions with call sites keep their argument lists, so func.call
+//     operands stay valid even when the callee's argument becomes use-empty.
 //
 // The pass is pure ONNX-dialect, so the RUN line invokes it standalone (no
 // --hip-add-context-arg). The end-to-end chain through convert-onnx-to-hip
@@ -156,4 +160,52 @@ module {
 
   // CHECK-LABEL: func.func @keep_f64_external_constant
   // CHECK: "onnx.Mul"(%{{.*}}, %{{.*}}) : (tensor<4xf64>, tensor<4xf64>) -> tensor<4xf64>
+
+  // -------------------------------------------------------------------------
+  // Case 9: an f64 block argument in a non-entry block blocks demotion of the
+  // whole function, even though the block is unreachable. Demoting the
+  // onnx.Neg result without its operand would leave an f64 operand behind.
+  // -------------------------------------------------------------------------
+  func.func @keep_f64_nonentry_block_arg(%x: tensor<4xf32>) -> tensor<4xf32> {
+    return %x : tensor<4xf32>
+  ^bb1(%a: tensor<4xf64>):
+    %n = "onnx.Neg"(%a) : (tensor<4xf64>) -> tensor<4xf64>
+    return %x : tensor<4xf32>
+  }
+
+  // CHECK-LABEL: func.func @keep_f64_nonentry_block_arg
+  // CHECK-SAME: (%[[X:.*]]: tensor<4xf32>) -> tensor<4xf32>
+  // CHECK: ^bb1(%{{.*}}: tensor<4xf64>):
+  // CHECK: "onnx.Neg"(%{{.*}}) : (tensor<4xf64>) -> tensor<4xf64>
+
+  // -------------------------------------------------------------------------
+  // Case 10: a called helper keeps its signature even when its argument is
+  // only used by a dead op that the pass removes. func.call still passes the
+  // original operands, so erasing the argument would invalidate the call.
+  // Covers the CastLike type-donor path and the demoted dead-cast path.
+  // -------------------------------------------------------------------------
+  func.func @helper_castlike_donor_called(%x: tensor<4xf32>, %t: tensor<0xf16>) -> tensor<4xf32> {
+    %dead = "onnx.CastLike"(%x, %t) : (tensor<4xf32>, tensor<0xf16>) -> tensor<4xf16>
+    return %x : tensor<4xf32>
+  }
+
+  func.func @helper_dead_f64_cast_called(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %d = "onnx.Cast"(%x) {to = 11 : si64} : (tensor<4xf32>) -> tensor<4xf64>
+    %z = "onnx.Constant"() {value = dense<1.000000e+00> : tensor<4xf32>} : () -> tensor<4xf32>
+    return %z : tensor<4xf32>
+  }
+
+  func.func @main_calls_helpers(%x: tensor<4xf32>, %t: tensor<0xf16>) -> tensor<4xf32> {
+    %a = func.call @helper_castlike_donor_called(%x, %t) : (tensor<4xf32>, tensor<0xf16>) -> tensor<4xf32>
+    %b = func.call @helper_dead_f64_cast_called(%a) : (tensor<4xf32>) -> tensor<4xf32>
+    return %b : tensor<4xf32>
+  }
+
+  // CHECK-LABEL: func.func @helper_castlike_donor_called
+  // CHECK-SAME: (%{{.*}}: tensor<4xf32>, %{{.*}}: tensor<0xf16>) -> tensor<4xf32>
+  // CHECK-LABEL: func.func @helper_dead_f64_cast_called
+  // CHECK-SAME: (%{{.*}}: tensor<4xf32>) -> tensor<4xf32>
+  // CHECK-LABEL: func.func @main_calls_helpers
+  // CHECK: call @helper_castlike_donor_called(%{{.*}}, %{{.*}}) : (tensor<4xf32>, tensor<0xf16>) -> tensor<4xf32>
+  // CHECK: call @helper_dead_f64_cast_called(%{{.*}}) : (tensor<4xf32>) -> tensor<4xf32>
 }

@@ -61,7 +61,7 @@ def SimplifyOnnxPass : Pass<"simplify-onnx", "mlir::ModuleOp"> {
           integer dtype attributes (`to`, `dtype`) that name f64. Casts that
           become same-type identities are forwarded. A function is left
           untouched when f64 crosses its boundary (arguments, results,
-          calls, regions) or a constant cannot be rewritten inline, so no
+          block arguments, calls, regions) or a constant cannot be rewritten inline, so no
           caller/callee type mismatch can result.
 
     Future-friendly: additional simplifiers (e.g. onnx.EyeLike /
@@ -76,6 +76,8 @@ def SimplifyOnnxPass : Pass<"simplify-onnx", "mlir::ModuleOp"> {
         so the existing "metadata captures the original signature"
         contract asserted by test/lit/Pipeline/module-metadata.mlir
         stays intact.
+      * Functions with call sites (func.call in the module) keep their
+        argument lists, so no call is left with a mismatched operand count.
   }];
   let dependentDialects = [
     "mlir::func::FuncDialect"

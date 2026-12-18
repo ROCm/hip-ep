@@ -33,6 +33,7 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Operation.h"
+#include "mlir/IR/SymbolTable.h"
 
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/BitVector.h"
@@ -130,10 +131,26 @@ static bool touchesF64(mlir::Operation *op) {
          llvm::any_of(op->getResultTypes(), isF64Tensor);
 }
 
+// Block arguments of every region directly owned by `op`. Non-entry blocks in
+// a function body are not visited as operations by walk(), so each owning op
+// must be checked explicitly.
+static bool hasF64BlockArg(mlir::Operation *op) {
+  for (mlir::Region &region : op->getRegions())
+    for (mlir::Block &block : region)
+      if (llvm::any_of(block.getArgumentTypes(), isF64Tensor))
+        return true;
+  return false;
+}
+
 static bool canDemoteF64(mlir::func::FuncOp funcOp) {
   mlir::FunctionType sig = funcOp.getFunctionType();
   if (llvm::any_of(sig.getInputs(), isF64Tensor) ||
       llvm::any_of(sig.getResults(), isF64Tensor))
+    return false;
+
+  // Unreachable blocks are still verified IR, so an f64 block argument there
+  // would be left behind as an f64 operand of a retyped f32 op.
+  if (hasF64BlockArg(funcOp.getOperation()))
     return false;
 
   bool sawF64 = false;
@@ -141,11 +158,8 @@ static bool canDemoteF64(mlir::func::FuncOp funcOp) {
   funcOp.walk([&](mlir::Operation *op) {
     if (op == funcOp.getOperation())
       return;
-    for (mlir::Region &region : op->getRegions())
-      for (mlir::Block &block : region)
-        for (mlir::BlockArgument arg : block.getArguments())
-          if (isF64Tensor(arg.getType()))
-            blocked = true;
+    if (hasF64BlockArg(op))
+      blocked = true;
     if (!touchesF64(op))
       return;
     sawF64 = true;
@@ -233,6 +247,8 @@ static void demoteF64ToF32(mlir::func::FuncOp funcOp) {
 // Drop function arguments that were live BEFORE the simplifiers ran and are
 // now use-empty (i.e. their last use was eliminated by one of the rewrites
 // above). Arguments that were already dead in the input IR are left here.
+// Callers of runOnOperation skip functions that have call sites, since erasing
+// an argument would break the func.call operands that still pass it.
 // convert-onnx-to-hip drops unread @main_graph arguments when it records the
 // runtime input list, which is the list the EP actually passes.
 //
@@ -280,6 +296,14 @@ struct SimplifyOnnxPass : public impl::SimplifyOnnxPassBase<SimplifyOnnxPass> {
       demoteF64ToF32(funcOp);
       // simplifyEyeLike(funcOp);
       // simplifyRandomNormalLike(funcOp);
+
+      // A function with call sites keeps its signature: each func.call still
+      // passes the original operands, so erasing an argument here would leave
+      // the call with a mismatched operand count.
+      std::optional<mlir::SymbolTable::UseRange> uses =
+          mlir::SymbolTable::getSymbolUses(funcOp.getOperation(), module);
+      if (uses && !uses->empty())
+        continue;
 
       if (mlir::failed(
               dropArgsKilledBySimplifiers(funcOp, wasLiveBeforeRewrite)))
