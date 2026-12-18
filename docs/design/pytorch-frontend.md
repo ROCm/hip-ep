@@ -112,12 +112,20 @@ follows (`Conversion/TorchToHip/TorchShape.{h,cpp}`, `Symbols.cpp`):
   reports a match failure; nothing is assumed.
 - **Scalars.** `aten.size.int` of a dynamic dim becomes an `index_cast` of
   `tensor.dim`; integer arithmetic on sizes lowers to `arith`.
-- **Supported dynamic ops.** Elementwise and activation ops, `view`/`reshape`,
-  permute/transpose, (un)squeeze, broadcast, `mm`/`bmm`/`matmul`/`linear`,
-  sum/mean/amax/amin/max.dim/softmax, scaled dot product attention (static head
-  size), slice/select/split/cat along a static axis, `arange` with a run-time
-  end, `embedding` and a scalar `pow`. Everything else refuses a dynamic dim and
-  the graph falls back (torch.compile) or raises (torch.export, strict).
+- **Supported dynamic ops.** Elementwise, comparison, Boolean and activation ops,
+  the `log1p`/`softplus`/`logaddexp` family, `view`/`reshape`, permute/transpose,
+  (un)squeeze, broadcast, `mm`/`bmm`/`matmul`/`linear`, sum/mean/amax/amin/max,
+  `max.dim`/`argmax`/`all`/L2 norm/`cumsum`/softmax, scaled dot product attention
+  (static head size), slice, select, split, cat, flip, roll and constant padding
+  (slice and select also along the dynamic axis, with constant bounds),
+  `gather` and tensor indexing, `empty`/`empty_like`/`full_like`/`fill`/`copy_` and
+  `empty` sized by run-time dims, `arange` with a run-time end, `embedding`, a
+  scalar `pow`, and convolution, average pooling and nearest/bilinear resizing
+  with a dynamic batch only (window geometry and channel/spatial extents stay
+  static). Everything else refuses a dynamic dim and the graph falls back
+  (torch.compile) or raises (torch.export, strict). Ops with a static-only
+  lowering today (for example `index_select`, LayerNorm through FP64 sums,
+  `sort`/`topk`, variance) behave the same with and without symbols.
 
 ### Capability document
 
