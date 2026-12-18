@@ -171,11 +171,11 @@ class SiluLowering : public OpConversionPattern<Torch::AtenSiluOp> {
     auto resultType =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     if (!inputType || !resultType || !inputType.hasStaticShape() ||
-        inputType != resultType || inputType.getRank() > 4 ||
+        inputType != resultType ||
         (!inputType.getElementType().isF16() &&
          !inputType.getElementType().isF32()))
       return rewriter.notifyMatchFailure(
-          op, "requires matching static FP16 or FP32 tensors of rank at most four");
+          op, "requires matching static FP16 or FP32 tensors");
     FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
     if (failed(ctxOrFailure))
       return failure();
