@@ -84,11 +84,11 @@ class StaticReductionLowering : public OpConversionPattern<TorchOp> {
     constexpr bool isSum = std::is_same_v<HipOp, hip::ReduceSumOp>;
     const bool countMask =
         isSum && source.isSignlessInteger(1) && element.isSignlessInteger(64);
+    // Which dtypes have a kernel is the runtime's to report; reject only
+    // what the Torch semantics or hip.reduce_* cannot express.
     const bool sameType =
         source == element &&
-        (element.isF16() || element.isSignlessInteger(64) ||
-         ((isSum ||
-           std::is_same_v<HipOp, hip::ReduceMeanOp>)&&element.isF32()));
+        (element.isF16() || element.isF32() || element.isSignlessInteger(64));
     constexpr bool isMean = std::is_same_v<HipOp, hip::ReduceMeanOp>;
     if ((!countMask && !sameType) ||
         (isMean && !element.isF16() && !element.isF32()))
