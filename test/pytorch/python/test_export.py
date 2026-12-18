@@ -50,7 +50,10 @@ def fake_native(monkeypatch):
         def __init__(self, library, device, assembly, output_count):
             self.output_count = output_count
 
-    def fake_import(module, inputs):
+        def output_shapes(self, shapes):
+            return shapes
+
+    def fake_import(module, inputs, dynamic_shapes=None):
         compiled.append(tuple(tensor.shape for tensor in inputs))
         program = torch.export.export(module, inputs, strict=False)
         return b"", program.call_spec.out_spec
@@ -82,10 +85,29 @@ def test_compiles_once_per_signature(fake_native):
     compiled(x + 1, scale, **kwargs)
     assert fake_native == [((2, 4), (3,))]
 
-    # A new size of the dynamic batch dimension specializes again.
+    # The batch dimension is dynamic in the program, so a new size reuses the
+    # compilation instead of specializing again.
     (wide, _), _ = _inputs(batch=5)
     compiled(wide, scale, **kwargs)
-    assert fake_native[1:] == [((5, 4), (3,))]
+    assert fake_native == [((2, 4), (3,))]
+
+
+def test_falls_back_to_a_static_compile(fake_native, monkeypatch):
+    # A graph that cannot be compiled with symbolic sizes compiles per shape.
+    def refuse(module, inputs, dynamic_shapes=None):
+        if dynamic_shapes is not None:
+            raise HipepUnsupportedError("no symbolic sizes")
+        return fake_import(module, inputs)
+
+    fake_import = _export.import_mlir
+    monkeypatch.setattr(_export, "import_mlir", refuse)
+    compiled = _export.CompiledProgram(_program(), torch.device("cpu"))
+    (x, scale), kwargs = _inputs()
+    compiled(x, scale, **kwargs)
+    (wide, _), _ = _inputs(batch=5)
+    compiled(wide, scale, **kwargs)
+    compiled(wide, scale, **kwargs)
+    assert fake_native == [((2, 4), (3,)), ((5, 4), (3,))]
 
 
 def test_rejects_unsupported_inputs(fake_native):

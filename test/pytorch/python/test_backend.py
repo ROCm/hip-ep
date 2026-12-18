@@ -14,7 +14,9 @@ from pytorch_ep_hip import HipepUnsupportedError
 from pytorch_ep_hip._backend import (
     compile_region,
     import_mlir,
+    input_signature,
     reject_aliased_outputs,
+    symbolic_dimensions,
 )
 
 
@@ -158,3 +160,64 @@ def test_independent_outputs_are_accepted():
             return y.view(-1), x * 2, torch.max(x, dim=1)
 
     reject_aliased_outputs(_exported(Independent()))
+
+
+def _symbolic_inputs():
+    """Capture the symbolic placeholders Dynamo hands a backend."""
+    captured = {}
+
+    def backend(gm, example_inputs):
+        captured["graph"] = gm
+        captured["inputs"] = example_inputs
+        return gm.forward
+
+    compiled = torch.compile(lambda x, y: x + y, backend=backend, dynamic=True)
+    compiled(torch.randn(3, 4), torch.randn(3, 4))
+    graph, inputs = captured["graph"], captured["inputs"]
+    values = {
+        node.name: node.meta["example_value"]
+        for node in graph.graph.nodes
+        if node.op == "placeholder"
+    }
+    tensors = [v for v in values.values() if isinstance(v, torch.Tensor)]
+    return tensors, [tuple(t.shape) for t in tensors], inputs
+
+
+def test_symbolic_dimensions_share_one_dim_per_symbol():
+    tensors, shapes, _ = _symbolic_inputs()
+    env = next(
+        size.node.shape_env
+        for shape in shapes
+        for size in shape
+        if isinstance(size, torch.SymInt)
+    )
+    specs, axes = symbolic_dimensions(
+        shapes, [(3, 4), (3, 4)], lambda expr: env.var_to_range[expr]
+    )
+    assert axes == (frozenset({0, 1}), frozenset({0, 1}))
+    # Tensors that carry the same symbol get the same Dim, which is what makes
+    # the exported program require equal sizes.
+    assert specs[0][0] is specs[1][0] and specs[0][1] is specs[1][1]
+    assert specs[0][0] is not specs[0][1]
+
+
+def test_symbolic_dimensions_ignore_calls_outside_the_range():
+    _, shapes, _ = _symbolic_inputs()
+    env = next(
+        size.node.shape_env
+        for shape in shapes
+        for size in shape
+        if isinstance(size, torch.SymInt)
+    )
+    # The lower bound Dynamo assigns to a dynamic size is 2.
+    assert (
+        symbolic_dimensions(shapes, [(1, 4), (1, 4)], lambda e: env.var_to_range[e])
+        is None
+    )
+    assert symbolic_dimensions([(2, 3)], [(2, 3)], lambda e: None) is None
+
+
+def test_input_signature_hides_dynamic_axes():
+    x = torch.randn(3, 4)
+    assert input_signature([x], [frozenset({0})])[0][2] == (None, 4)
+    assert input_signature([x])[0][2] == (3, 4)
