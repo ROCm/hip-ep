@@ -654,6 +654,12 @@ __global__ void linear_attention_decode_state_cache_kernel(
 // in fp32 registers between them (rounded once at the end, like the CPU
 // kernel's fp32 recurrence). Pointers are at time step 0; per-token strides
 // are the packed [B, T, H*D] row sizes and seq_len is the batch stride.
+//
+// With window_slot_elems > 0, `state` is a state window: the state after token
+// t is stored in slot window_first_slot + t (skipped while negative), and the
+// carried state is rounded to T after every token. Each token then performs
+// the same arithmetic as an n_tok = 1 launch reading the previous token's
+// stored state, so the window matches the per-token path bit for bit.
 //===----------------------------------------------------------------------===//
 static constexpr int LA_COLS = 32;
 
@@ -670,7 +676,8 @@ __global__ void linear_attention_decode_kernel_cols(
     int seq_len, int n_tok,
     int Hq, int Hkv, int n_k, int dk, int dv,
     float scale, int update_rule,
-    int decay_per_key_dim, int beta_per_head)
+    int decay_per_key_dim, int beta_per_head,
+    int64_t window_slot_elems, int window_first_slot)
 {
     constexpr int MAX_Q_HEADS = 16;
     const int bg  = blockIdx.x;
@@ -802,8 +809,22 @@ __global__ void linear_attention_decode_kernel_cols(
                 output[b * T64 * o_tok + t * o_tok + (int64_t)h_out * dv + j] = from_float<T>(scale * acc);
             }
         }
+
+        if (window_slot_elems > 0) {
+            const int slot = window_first_slot + t;
+#pragma unroll
+            for (int r = 0; r < ISLICE; r++) {
+                const T stored = from_float<T>(s[r]);
+                s[r] = to_float(stored);
+                if (slot >= 0)
+                    state[(int64_t)slot * window_slot_elems + s_off +
+                          (int64_t)(i0 + r) * dv + j] = stored;
+            }
+        }
     }
 
+    if (window_slot_elems > 0)
+        return;
 #pragma unroll
     for (int r = 0; r < ISLICE; r++)
         state[s_off + (int64_t)(i0 + r) * dv + j] = from_float<T>(s[r]);
@@ -815,7 +836,8 @@ template <typename T>
 static int launch_la_cols(hipStream_t s, const void* q, const void* k, const void* v,
                           const void* d, const void* be, const void* sin, void* st, void* o,
                           int B, int seq_len, int n_tok, int Hq, int Hkv, int Nk,
-                          int dk, int dv, float scale, int rule, int dpk, int bph) {
+                          int dk, int dv, float scale, int rule, int dpk, int bph,
+                          int64_t window_slot_elems, int window_first_slot) {
     static const int islice = [] {
         const char* e = std::getenv("HIPDNN_EP_LA_COLS_ISLICE");
         const int v = e ? atoi(e) : 16;
@@ -837,7 +859,8 @@ static int launch_la_cols(hipStream_t s, const void* q, const void* k, const voi
                        static_cast<const T*>(v), static_cast<const T*>(d),                    \
                        static_cast<const T*>(be), static_cast<const T*>(sin),                 \
                        static_cast<T*>(st), static_cast<T*>(o),                               \
-                       seq_len, n_tok, Hq, Hkv, Nk, dk, dv, scale, rule, dpk, bph)
+                       seq_len, n_tok, Hq, Hkv, Nk, dk, dv, scale, rule, dpk, bph,            \
+                       window_slot_elems, window_first_slot)
     (void)hipGetLastError();
     if (islice == 8) LA_COLS_LAUNCH(8);
     else if (islice == 32) LA_COLS_LAUNCH(32);
@@ -857,18 +880,20 @@ static int la_cols_dispatch(void* stream, const void* q, const void* k, const vo
                             const void* d, const void* be, const void* sin, void* st,
                             void* o, int64_t B, int64_t seq_len, int64_t n_tok, int64_t Hq,
                             int64_t Hkv, int64_t Nk, int64_t dk, int64_t dv, float scale,
-                            int64_t rule, int64_t dpk, int64_t bph, int64_t type) {
+                            int64_t rule, int64_t dpk, int64_t bph, int64_t type,
+                            int64_t window_slot_elems = 0, int64_t window_first_slot = 0) {
     hipStream_t s = static_cast<hipStream_t>(stream);
     const int a[] = {static_cast<int>(B), static_cast<int>(seq_len), static_cast<int>(n_tok),
                      static_cast<int>(Hq), static_cast<int>(Hkv), static_cast<int>(Nk),
                      static_cast<int>(dk), static_cast<int>(dv)};
     const int r = static_cast<int>(rule), dp = dpk ? 1 : 0, bp = bph ? 1 : 0;
+    const int wf = static_cast<int>(window_first_slot);
     if (type == 0)
-        return launch_la_cols<float>(s, q, k, v, d, be, sin, st, o, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], scale, r, dp, bp);
+        return launch_la_cols<float>(s, q, k, v, d, be, sin, st, o, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], scale, r, dp, bp, window_slot_elems, wf);
     if (type == 1)
-        return launch_la_cols<__half>(s, q, k, v, d, be, sin, st, o, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], scale, r, dp, bp);
+        return launch_la_cols<__half>(s, q, k, v, d, be, sin, st, o, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], scale, r, dp, bp, window_slot_elems, wf);
     if (type == 2)
-        return launch_la_cols<__hip_bfloat16>(s, q, k, v, d, be, sin, st, o, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], scale, r, dp, bp);
+        return launch_la_cols<__hip_bfloat16>(s, q, k, v, d, be, sin, st, o, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], scale, r, dp, bp, window_slot_elems, wf);
     return 1;
 }
 
@@ -893,6 +918,24 @@ extern "C" int hip_linear_attention_burst(
     return la_cols_dispatch(stream, query, key, value, decay, beta, past_state, state,
                             output, B, seq_len, seq_len, Hq, Hkv, Nk, dk, dv, scale,
                             update_rule, decay_per_key_dim, beta_per_head, type);
+}
+
+extern "C" int hip_linear_attention_burst_window(
+    void* stream, const void* query, const void* key, const void* value,
+    const void* decay, const void* beta, const void* past_state, void* present_window,
+    void* output, int64_t B, int64_t seq_len, int64_t Hq, int64_t Hkv, int64_t Nk,
+    int64_t dk, int64_t dv, float scale, int64_t update_rule,
+    int64_t decay_per_key_dim, int64_t beta_per_head, int64_t type,
+    int64_t state_window)
+{
+    if (!la_cols_enabled() || state_window <= 0 || B <= 0 || seq_len <= 0 || Hq <= 0 ||
+        Hkv <= 0 || Nk <= 0 || dk <= 0 || dv <= 0 || Hkv % Nk != 0 ||
+        (Hq >= Hkv ? Hq % Hkv : Hkv % Hq) != 0)
+        return 1;
+    return la_cols_dispatch(stream, query, key, value, decay, beta, past_state,
+                            present_window, output, B, seq_len, seq_len, Hq, Hkv, Nk, dk,
+                            dv, scale, update_rule, decay_per_key_dim, beta_per_head, type,
+                            B * Hkv * dk * dv, state_window - seq_len);
 }
 
 //===----------------------------------------------------------------------===//

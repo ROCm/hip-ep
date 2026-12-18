@@ -4559,6 +4559,39 @@ HIP_KERNEL_API int hip_linear_attention_burst(
     int64_t beta_per_head,
     int64_t type);
 
+// Windowed short burst: hip_linear_attention_burst for a state window of
+// state_window slots of [B, Hkv, dk, dv]. Starts from past_state (the state
+// before the first token, null = zeros, may lie in present_window) and stores
+// the state after token t in slot t + state_window - seq_len of present_window
+// when that index is nonnegative. Other slots are left untouched. The carried
+// state is rounded to the element type after every token, so the result
+// matches seq_len single-token hip_linear_attention_decode calls bit for bit.
+// Returns 0 on success, 1 when the shape is not supported or
+// HIPDNN_EP_LA_COLS=0 (caller falls back), <0 on launch error.
+HIP_KERNEL_API int hip_linear_attention_burst_window(
+    void* stream,
+    const void* query,
+    const void* key,
+    const void* value,
+    const void* decay,
+    const void* beta,
+    const void* past_state,
+    void* present_window,
+    void* output,
+    int64_t B,
+    int64_t seq_len,
+    int64_t Hq,
+    int64_t Hkv,
+    int64_t Nk,
+    int64_t dk,
+    int64_t dv,
+    float scale,
+    int64_t update_rule,
+    int64_t decay_per_key_dim,
+    int64_t beta_per_head,
+    int64_t type,
+    int64_t state_window);
+
 // Chunked-parallel gated/gated-delta prefill kernel (windowed launches,
 // processes the whole sequence). Returns >0 (=1) when it declines (caller must
 // fall back to the per-token decode loop); 0 on success; <0 on launch error.
@@ -4623,6 +4656,14 @@ HIP_KERNEL_API int hip_strided_copy(void *stream, void *dst, const void *src,
                      const int64_t *src_outer_strides,
                      const int64_t *dst_outer_strides, int64_t row_elems,
                      int64_t outer_total);
+
+// One-launch promotion of a state-window slot for a heterogeneous list of
+// device buffers. `descriptors_device` points to `count` entries in device
+// memory, each containing {base, slot_bytes}. The selected source slot is
+// copied into the destination slot for every descriptor on `stream`.
+HIP_KERNEL_API int hip_state_slot_copy(void *stream,
+                       const void *descriptors_device, int32_t count,
+                       int32_t source_slot, int32_t destination_slot);
 
 // N-D strided device-to-device copy (one launch). sizes and strides are in
 // elements and cover every dim, the innermost included. Source strides may be
@@ -4723,6 +4764,15 @@ HIP_KERNEL_API int hip_causal_conv_step_decode(
     int64_t kernel_size,
     int64_t activation,
     int64_t element_size_bytes);
+
+// Build the right-aligned per-token carry-state window. past_state_last is the
+// previous window's final slot. Slots preceding this call's sequence are zero.
+HIP_KERNEL_API int hip_causal_conv_state_window(
+    void *stream, const void *input, const void *past_state_last,
+    void *present_state, int64_t batch_size, int64_t channels,
+    int64_t seq_len, int64_t kernel_size, int64_t state_window,
+    int64_t element_size_bytes, int64_t channels_last, int64_t dilation,
+    int64_t state_channels_last);
 
 // Prefill (seq_len > 1) fused causal depthwise 1D conv + bias + SiLU. One
 // launch replaces what used to be a MIOpen path (Find + 3 pitched memcpys +
