@@ -309,7 +309,7 @@ struct SimplifyOnnxPass : public impl::SimplifyOnnxPassBase<SimplifyOnnxPass> {
       // the call with a mismatched operand count.
       std::optional<mlir::SymbolTable::UseRange> uses =
           mlir::SymbolTable::getSymbolUses(funcOp.getOperation(), module);
-      if (uses && !uses->empty())
+      if (!uses || !uses->empty())
         continue;
 
       if (mlir::failed(
