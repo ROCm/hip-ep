@@ -134,7 +134,9 @@ def OnnxFp16ComputePass : Pass<"onnx-fp16-compute", "mlir::ModuleOp"> {
     converted whole only when the time its f16 ops are estimated to save
     (anchors by a compute / memory roofline, other ops by the bytes they no
     longer move) is at least twice the cost of its casts, and at least 50 us.
-    A float tail too small to pay for its casts stays f32.
+    The kept regions must also save at least 2% of the function's estimated
+    time, since f16 costs accuracy. A float tail too small to pay for its
+    casts or its accuracy cost stays f32.
   }];
   let dependentDialects = [
     "mlir::func::FuncDialect"

@@ -32,8 +32,10 @@
 //   * the sweep above runs once as a dry run on the remaining ops. The ops
 //     between the pinned ones form float regions (connected through f32 / f16
 //     tensors); a region is converted, whole, only when the time its f16 ops
-//     are estimated to save is well above what its casts cost (see
-//     selectRegions). A float tail too small to pay for its casts stays f32.
+//     are estimated to save is well above what its casts cost, and the
+//     regions together save a worthwhile share of the function (see
+//     selectRegions). A float tail too small to pay for its casts or its
+//     accuracy cost stays f32.
 // A module without QDQ ops is converted exactly as before.
 //
 //===----------------------------------------------------------------------===//
@@ -134,6 +136,10 @@ constexpr double kCastLaunchSec = 3e-6;
 // free), and at least kMinNetGainSec in all.
 constexpr double kMinGainOverCost = 2.0;
 constexpr double kMinNetGainSec = 50e-6;
+// f16 costs accuracy, so the regions kept together must also save this share of
+// the function's estimated time (every anchor at its f32 time: int8 anchors are
+// faster, which makes the share a little strict).
+constexpr double kMinTimeShare = 0.02;
 
 // Quantization ops other than plain QuantizeLinear / DequantizeLinear
 // (DynamicQuantizeLinear, QLinear*, *Integer) make the whole module off
@@ -700,15 +706,25 @@ private:
     for (Value v : upCasts)
       if (Operation *def = v.getDefiningOp(); def && convertedSet.count(def))
         regions[find(def)].cost += castCost(v);
+    double keptGain = 0, total = 0;
+    for (Operation *op : ops)
+      if (llvm::is_contained(kAnchors, op->getName().getStringRef()))
+        total += anchorFlops(op) * kF32SecPerFlop;
     for (auto &entry : regions) {
       Region &r = entry.second;
       if (r.gain >= kMinGainOverCost * r.cost &&
           r.gain - r.cost >= kMinNetGainSec) {
         allowed.insert(r.ops.begin(), r.ops.end());
+        keptGain += r.gain;
         ++stats.regionsKept;
       } else {
         ++stats.regionsSkipped;
       }
+    }
+    if (keptGain < kMinTimeShare * total) {
+      stats.regionsSkipped += stats.regionsKept;
+      stats.regionsKept = 0;
+      allowed.clear();
     }
     restricted = true;
   }
