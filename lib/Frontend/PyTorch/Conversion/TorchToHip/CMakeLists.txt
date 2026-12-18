@@ -29,6 +29,7 @@ add_library(HipTorchToHip STATIC
   Patterns/Tensor.cpp
   SourceDialects.cpp
   TargetDialects.cpp
+  TorchOperators.cpp
 )
 add_dependencies(HipTorchToHip HipDialectIR HipConversionUtils)
 target_compile_features(HipTorchToHip PRIVATE cxx_std_17)

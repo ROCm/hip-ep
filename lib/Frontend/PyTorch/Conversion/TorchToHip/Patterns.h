@@ -69,11 +69,13 @@ void populateLayerNormPatterns(RewritePatternSet &patterns,
 /// (sorted). The capability document publishes this list.
 llvm::ArrayRef<llvm::StringLiteral> getLoweredTorchOperators();
 
-/// True if `op` is the `torch.operator` called `name`. Accepts the importer's
-/// `torch.` prefix and the bare form. False for a `name` that is not in
-/// getLoweredTorchOperators(), so no pattern can lower an operator the
-/// capability document omits.
-bool isAtenOperator(torch::Torch::OperatorOp op, llvm::StringRef name);
+/// True if `op` is the importer's `torch.operator "torch.<name>"` with
+/// `numOperands` operands, `numResults` results and no regions. False for a
+/// `name` that is not in getLoweredTorchOperators(), so no pattern can lower an
+/// operator the capability document omits. Every `torch.operator` pattern
+/// starts with this check.
+bool matchAtenOperator(torch::Torch::OperatorOp op, llvm::StringRef name,
+                       unsigned numOperands, unsigned numResults);
 
 /// Rewrites unregistered composite ATen operators (`torch.operator`) into
 /// registered Torch ops that the other patterns lower.
