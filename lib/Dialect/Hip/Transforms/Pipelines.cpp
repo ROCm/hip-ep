@@ -413,6 +413,12 @@ void mlir::hip::buildOnnxToHipPipelineTail(
 
   pm.addNestedPass<func::FuncOp>(mlir::hip::createPoolAllocsPass());
 
+  // hip-pool-allocs records each function's pool summary on that function (a
+  // function pass may not write the module that sibling threads share). Copy
+  // @main_graph's summary onto the module, where hip-generate-interface reads
+  // it.
+  pm.addPass(mlir::hip::createCollectPoolMetadataPass());
+
   // Plugin slot: AfterPoolAllocs. Useful for vendor passes that
   // analyze or transform memref allocations after pooling
   // (e.g., custom allocator tagging).
