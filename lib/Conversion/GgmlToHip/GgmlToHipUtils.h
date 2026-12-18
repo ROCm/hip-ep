@@ -457,6 +457,7 @@ void populateGgmlBasicConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlFusionPatterns(RewritePatternSet &patterns);
 void populateGgmlArgsortPrefixFusionPatterns(RewritePatternSet &patterns);
 void populateGgmlRmsNormScaleFusionPatterns(RewritePatternSet &patterns);
+void populateGgmlRmsNormConversionPatterns(RewritePatternSet &patterns);
 void populateHipAddRmsNormQ8FusionPatterns(RewritePatternSet &patterns);
 void populateHipKQuantSwiGluFusionPatterns(RewritePatternSet &patterns);
 void populateHipKQuantMoeFusionPatterns(RewritePatternSet &patterns);
@@ -466,6 +467,7 @@ void populateGgmlMatmulConversionPatterns(
     RewritePatternSet &patterns, const llvm::StringSet<> &packedEncodings);
 void populateGgmlSparseAttentionConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlHyperConnectionConversionPatterns(RewritePatternSet &patterns);
+void populateGgmlRecurrentConversionPatterns(RewritePatternSet &patterns);
 
 /// A rank-1 i64 shape tensor of `dimensions`, static or not.
 inline Value shapeTensor(PatternRewriter &rewriter, Location loc,
