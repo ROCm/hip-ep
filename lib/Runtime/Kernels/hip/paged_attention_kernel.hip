@@ -56,8 +56,7 @@ int layout(const hip_paged_attention_f16_desc &d, Layout &l, bool prepare_query 
   if (!fast && (d.do_rotary || d.local_window_size>0 || d.page_size<16 ||
       (d.page_size&(d.page_size-1))))
     return HIP_PAGED_ATTENTION_UNSUPPORTED;
-  if (d.scale < 0 || d.softcap != 0 ||
-      (d.phase == HIP_PAGED_ATTENTION_PREFILL && d.head_dim == 256 && d.local_window_size > 0))
+  if (d.scale < 0 || d.softcap != 0)
     return HIP_PAGED_ATTENTION_UNSUPPORTED;
   if (d.do_rotary) {
     if (d.rotary_interleaved || d.rotary_dim != d.head_dim)
@@ -218,9 +217,7 @@ __global__ void validate_runtime_metadata(hip_paged_attention_f16_desc d,
   if(info->status) *status=info->status;
   else {
     d.phase=info->max_queries<=1 ? HIP_PAGED_ATTENTION_DECODE : HIP_PAGED_ATTENTION_PREFILL;
-    if(d.phase==HIP_PAGED_ATTENTION_PREFILL && d.head_dim==256 && d.local_window_size>0)
-      *status=HIP_PAGED_ATTENTION_UNSUPPORTED;
-    else validate_metadata_body(d,post,status);
+    validate_metadata_body(d,post,status);
   }
   info->status=*status;
   if(snapshot)*snapshot=*info;

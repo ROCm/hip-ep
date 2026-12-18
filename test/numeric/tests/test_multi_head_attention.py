@@ -18,8 +18,12 @@ implements:
     scale  (default 1/sqrt(head_size) when 0.0)
     unidirectional  (0 = no mask, 1 = causal mask)
 
+  also exercised: the projection bias [3 * hidden] and the int32
+  key_padding_mask in its [B], [B, S_kv] and [B, S_q, S_kv] layouts, plus
+  malformed bias, mask, key and value extents, which the runtime must reject.
+
   not yet exercised here (validated by runtime to fail loudly):
-    bias / key_padding_mask / attention_bias
+    attention_bias
     past_key / past_value / past_sequence_length / cache_indirection
     present_key / present_value / qk outputs
     packed QKV layouts (rank-5 query, rank-5 key)
@@ -47,36 +51,57 @@ def _make_mha_model(
     head_dim: int,
     scale: float = 0.0,
     unidirectional: int = 0,
+    fp32: bool = False,
+    bias_len: int | None = None,
+    mask_shape: list[int] | None = None,
+    key_shape: list[int] | None = None,
+    value_shape: list[int] | None = None,
 ):
-    """Build a self-/cross-attention MHA ONNX model (Q_K_V_BSNH fp16).
+    """Build a self-/cross-attention MHA ONNX model (Q_K_V_BSNH).
 
     Cross-attention is exercised when ``seq_q != seq_kv``. ``scale=0.0`` keeps
     the runtime default (``1/sqrt(head_dim)``) -- matches GQA's convention
-    and the LIT e2e test.
+    and the LIT e2e test. ``fp32=True`` selects float tensors. The runtime
+    kernel accepts fp16 only; float is rejected when lowering.
+    ``bias_len`` adds an fp16 ``bias`` input of that length (3 * hidden is the
+    valid size) and ``mask_shape`` an int32 ``key_padding_mask`` input.
+    ``key_shape`` and ``value_shape`` override ``[batch, seq_kv, hidden]``.
     """
     hidden = num_heads * head_dim
+    dtype = TensorProto.FLOAT if fp32 else TensorProto.FLOAT16
 
-    query = helper.make_tensor_value_info(
-        "query", TensorProto.FLOAT16, [batch, seq_q, hidden]
-    )
+    query = helper.make_tensor_value_info("query", dtype, [batch, seq_q, hidden])
     key = helper.make_tensor_value_info(
-        "key", TensorProto.FLOAT16, [batch, seq_kv, hidden]
+        "key", dtype, key_shape or [batch, seq_kv, hidden]
     )
     value = helper.make_tensor_value_info(
-        "value", TensorProto.FLOAT16, [batch, seq_kv, hidden]
+        "value", dtype, value_shape or [batch, seq_kv, hidden]
     )
-    output = helper.make_tensor_value_info(
-        "output", TensorProto.FLOAT16, [batch, seq_q, hidden]
-    )
+    output = helper.make_tensor_value_info("output", dtype, [batch, seq_q, hidden])
 
     # Effective scale forwarded to the runtime: 0.0 means "auto-compute
     # 1/sqrt(head_dim) at runtime" (matches the GQA convention and the
     # default the lowering propagates when the attribute is absent).
     eff_scale = scale if scale != 0.0 else float(1.0 / np.sqrt(head_dim))
 
+    graph_inputs = [query, key, value]
+    node_inputs = ["query", "key", "value"]
+    if bias_len is not None:
+        graph_inputs.append(helper.make_tensor_value_info("bias", dtype, [bias_len]))
+        node_inputs.append("bias")
+    if mask_shape is not None:
+        if bias_len is None:
+            node_inputs.append("")
+        graph_inputs.append(
+            helper.make_tensor_value_info(
+                "key_padding_mask", TensorProto.INT32, mask_shape
+            )
+        )
+        node_inputs.append("key_padding_mask")
+
     node = helper.make_node(
         "MultiHeadAttention",
-        ["query", "key", "value"],
+        node_inputs,
         ["output"],
         domain="com.microsoft",
         num_heads=num_heads,
@@ -87,13 +112,15 @@ def _make_mha_model(
     ms_opset = helper.make_opsetid("com.microsoft", 1)
     return make_model_from_nodes(
         [node],
-        [query, key, value],
+        graph_inputs,
         [output],
         extra_opsets=[ms_opset],
     )
 
 
-def _qkv_inputs(batch, seq_q, seq_kv, num_heads, head_dim, seed=42, scale=1.0):
+def _qkv_inputs(
+    batch, seq_q, seq_kv, num_heads, head_dim, seed=42, scale=1.0, fp32=False
+):
     """Sample Q/K/V tensors with a small, reproducible range.
 
     A modest range (`scale` ~ 1.0) keeps softmax inside fp16's safe band and
@@ -101,10 +128,46 @@ def _qkv_inputs(batch, seq_q, seq_kv, num_heads, head_dim, seed=42, scale=1.0):
     """
     rng = np.random.default_rng(seed)
     hidden = num_heads * head_dim
-    q = rng.uniform(-scale, scale, [batch, seq_q, hidden]).astype(np.float16)
-    k = rng.uniform(-scale, scale, [batch, seq_kv, hidden]).astype(np.float16)
-    v = rng.uniform(-scale, scale, [batch, seq_kv, hidden]).astype(np.float16)
+    dtype = np.float32 if fp32 else np.float16
+    q = rng.uniform(-scale, scale, [batch, seq_q, hidden]).astype(dtype)
+    k = rng.uniform(-scale, scale, [batch, seq_kv, hidden]).astype(dtype)
+    v = rng.uniform(-scale, scale, [batch, seq_kv, hidden]).astype(dtype)
     return q, k, v
+
+
+def _uniform(rng, shape):
+    """An fp16 tensor of ``shape`` in [-1, 1]."""
+    return rng.uniform(-1.0, 1.0, shape).astype(np.float16)
+
+
+def _bias_input(hidden, seed=7):
+    """A [3 * hidden] bias whose Q, K and V slices differ in value and scale.
+
+    The slices are scaled 0.5, 1 and 2, so a wrong slice offset in the runtime
+    changes the result well beyond the comparison tolerance.
+    """
+    rng = np.random.default_rng(seed)
+    bias = rng.uniform(-1.0, 1.0, 3 * hidden)
+    bias *= np.repeat([0.5, 1.0, 2.0], hidden)
+    return bias.astype(np.float16)
+
+
+def _mask_input(layout, batch, seq_q, seq_kv, seed=11):
+    """An int32 key_padding_mask in one of the three supported layouts.
+
+    Key 0 stays valid for every query, so no row is fully masked and the
+    reference and the runtime agree on the result under causal masking too.
+    """
+    rng = np.random.default_rng(seed)
+    if layout == "1d":
+        # Valid key length per batch entry; the last entry is unpadded.
+        lengths = rng.integers(1, seq_kv, batch)
+        lengths[-1] = seq_kv
+        return lengths.astype(np.int32)
+    shape = [batch, seq_kv] if layout == "2d" else [batch, seq_q, seq_kv]
+    mask = rng.integers(0, 2, shape).astype(np.int32)
+    mask[..., 0] = 1
+    return mask
 
 
 class TestMultiHeadAttention:
@@ -277,3 +340,332 @@ class TestMultiHeadAttention:
         # Slightly more forgiving thresholds at hidden=4096 because the
         # softmax + Value-GEMM accumulation stretches fp16 precision.
         compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.998)
+
+
+class TestMultiHeadAttentionBiasAndMask:
+    """Projection bias and key_padding_mask, checked against ORT on the CPU.
+
+    The model runner disables CPU fallback, so the runtime kernel computes the
+    actual values.
+    """
+
+    @pytest.mark.parametrize(
+        "seq_q,seq_kv",
+        [
+            (1, 8),  # decode
+            (16, 16),  # prefill, self-attention
+            (4, 6),  # cross-attention
+        ],
+    )
+    def test_projection_bias(self, model_runner, seq_q, seq_kv):
+        """Distinct Q, K and V bias slices, on decode and prefill, batched."""
+        batch, num_heads, head_dim = 2, 4, 16
+        hidden = num_heads * head_dim
+        model = _make_mha_model(
+            batch, seq_q, seq_kv, num_heads, head_dim, bias_len=3 * hidden
+        )
+        q, k, v = _qkv_inputs(batch, seq_q, seq_kv, num_heads, head_dim)
+        actual, expected = model_runner.run_sample(
+            model, [q, k, v, _bias_input(hidden)]
+        )
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
+    @pytest.mark.parametrize("layout", ["1d", "2d", "3d"])
+    @pytest.mark.parametrize(
+        "seq_q,seq_kv,unidirectional",
+        [
+            (4, 6, 0),  # batched cross-attention
+            (8, 8, 1),  # batched self-attention with the causal mask
+        ],
+    )
+    def test_key_padding_mask(
+        self, model_runner, layout, seq_q, seq_kv, unidirectional
+    ):
+        """Each mask layout on a batch of two, with and without causal masking."""
+        batch, num_heads, head_dim = 2, 4, 16
+        mask = _mask_input(layout, batch, seq_q, seq_kv)
+        model = _make_mha_model(
+            batch,
+            seq_q,
+            seq_kv,
+            num_heads,
+            head_dim,
+            unidirectional=unidirectional,
+            mask_shape=list(mask.shape),
+        )
+        q, k, v = _qkv_inputs(batch, seq_q, seq_kv, num_heads, head_dim)
+        actual, expected = model_runner.run_sample(model, [q, k, v, mask])
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
+    @pytest.mark.parametrize(
+        "seq_q,seq_kv,unidirectional",
+        [
+            (1, 4, 0),  # padding mask only
+            (4, 4, 1),  # causal mask plus padding mask
+        ],
+    )
+    def test_key_padding_mask_many_heads(
+        self, model_runner, seq_q, seq_kv, unidirectional
+    ):
+        """B * N above the 65535 grid.y limit: both mask launches cover every head."""
+        batch, num_heads, head_dim = 520, 128, 16
+        mask = _mask_input("2d", batch, seq_q, seq_kv)
+        model = _make_mha_model(
+            batch,
+            seq_q,
+            seq_kv,
+            num_heads,
+            head_dim,
+            unidirectional=unidirectional,
+            mask_shape=list(mask.shape),
+        )
+        q, k, v = _qkv_inputs(batch, seq_q, seq_kv, num_heads, head_dim)
+        actual, expected = model_runner.run_sample(model, [q, k, v, mask])
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
+    def test_bias_with_key_padding_mask(self, model_runner):
+        """Both inputs together: the bias must not disturb the mask indexing."""
+        batch, seq_q, seq_kv, num_heads, head_dim = 2, 4, 6, 4, 16
+        hidden = num_heads * head_dim
+        mask = _mask_input("2d", batch, seq_q, seq_kv)
+        model = _make_mha_model(
+            batch,
+            seq_q,
+            seq_kv,
+            num_heads,
+            head_dim,
+            bias_len=3 * hidden,
+            mask_shape=list(mask.shape),
+        )
+        q, k, v = _qkv_inputs(batch, seq_q, seq_kv, num_heads, head_dim)
+        actual, expected = model_runner.run_sample(
+            model, [q, k, v, _bias_input(hidden), mask]
+        )
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "short_bias",  # 3 * hidden - 1 elements: the V slice would overrun
+            "short_mask_2d",  # [B, S_kv - 1]
+            "short_mask_3d",  # [B, S_q, S_kv - 1]
+            "wrong_sq_mask_3d",  # [B, S_q + 1, S_kv]
+            "kv_batch_1",  # key and value [1, S_kv, hidden] under a batch of 2
+            "short_value_seq",  # value [B, S_kv - 1, hidden]
+            "wide_key_hidden",  # key [B, S_kv, hidden + head_dim]
+        ],
+    )
+    def test_malformed_extents_rejected(self, model_runner, case):
+        """A bias, mask, key or value whose extents do not match must fail.
+
+        A well-formed twin of each model runs first, so a failure below comes
+        from the extents and not from the model or the setup. The key and value
+        cases carry the bias, so the bias add would read past those buffers.
+        """
+        batch, seq_q, seq_kv, num_heads, head_dim = 2, 4, 6, 4, 16
+        hidden = num_heads * head_dim
+        q, k, v = _qkv_inputs(batch, seq_q, seq_kv, num_heads, head_dim)
+        rng = np.random.default_rng(7)
+
+        def build(bad):
+            bias_len = None
+            mask = None
+            key_shape = [batch, seq_kv, hidden]
+            value_shape = [batch, seq_kv, hidden]
+            if case == "short_bias":
+                bias_len = 3 * hidden - (1 if bad else 0)
+            elif case == "short_mask_2d":
+                mask = _mask_input("2d", batch, seq_q, seq_kv - (1 if bad else 0))
+            elif case in ("short_mask_3d", "wrong_sq_mask_3d"):
+                mask = _mask_input(
+                    "3d",
+                    batch,
+                    seq_q + (1 if (bad and case == "wrong_sq_mask_3d") else 0),
+                    seq_kv - (1 if (bad and case == "short_mask_3d") else 0),
+                )
+            else:
+                bias_len = 3 * hidden
+                if bad and case == "kv_batch_1":
+                    key_shape[0] = value_shape[0] = 1
+                elif bad and case == "short_value_seq":
+                    value_shape[1] = seq_kv - 1
+                elif bad:
+                    key_shape[2] = hidden + head_dim
+            model = _make_mha_model(
+                batch,
+                seq_q,
+                seq_kv,
+                num_heads,
+                head_dim,
+                bias_len=bias_len,
+                mask_shape=None if mask is None else list(mask.shape),
+                key_shape=key_shape,
+                value_shape=value_shape,
+            )
+            kk = k if list(k.shape) == key_shape else _uniform(rng, key_shape)
+            vv = v if list(v.shape) == value_shape else _uniform(rng, value_shape)
+            feeds = [q, kk, vv]
+            if bias_len is not None:
+                feeds.append(_bias_input(hidden)[:bias_len])
+            if mask is not None:
+                feeds.append(mask)
+            return model, feeds
+
+        model, feeds = build(bad=False)
+        actual, expected = model_runner.run_sample(model, feeds, name=f"{case}_ok")
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
+        model, feeds = build(bad=True)
+        sub = model_runner._next_subdir(f"{case}_bad")
+        path = sub / "model.onnx"
+        path.write_bytes(model.SerializeToString())
+        with pytest.raises(Exception):
+            model_runner.backend.run(str(path), feeds)
+
+    @pytest.mark.parametrize("masking", ["key_padding_mask", "causal"])
+    def test_oversized_score_plane_rejected(self, model_runner, capfd, masking):
+        """A score plane past 32-bit strides must fail instead of narrowing.
+
+        B=1, N=2, Sq=Skv=46341 makes Sq * Skv exceed INT32_MAX by 4634, so the
+        decomposed path's softmax and mask strides would wrap and the second
+        head would read outside the score buffer. The inputs are a few MB; the
+        runtime has to refuse the shape before it sizes a workspace. A small
+        twin of the same model runs first, so the failure comes from the
+        extent and not from the model or the setup.
+        """
+        num_heads, head_dim = 2, 16
+        hidden = num_heads * head_dim
+
+        def build(seq):
+            mask = (
+                _mask_input("1d", 1, seq, seq)
+                if masking == "key_padding_mask"
+                else None
+            )
+            model = _make_mha_model(
+                1,
+                seq,
+                seq,
+                num_heads,
+                head_dim,
+                unidirectional=1 if masking == "causal" else 0,
+                mask_shape=None if mask is None else list(mask.shape),
+            )
+            q, k, v = _qkv_inputs(1, seq, seq, num_heads, head_dim)
+            feeds = [q, k, v] + ([] if mask is None else [mask])
+            return model, feeds
+
+        model, feeds = build(16)
+        actual, expected = model_runner.run_sample(model, feeds, name=f"{masking}_ok")
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
+        model, feeds = build(46341)
+        assert feeds[0].shape == (1, 46341, hidden)
+        sub = model_runner._next_subdir(f"{masking}_oversized")
+        path = sub / "model.onnx"
+        path.write_bytes(model.SerializeToString())
+        capfd.readouterr()
+        with pytest.raises(Exception):
+            model_runner.backend.run(str(path), feeds)
+        assert "score matrix is too large" in capfd.readouterr().err
+
+    def test_causal_plane_rounding_rejected(self, model_runner, capfd):
+        """A causal plane that fits in int32 but not in (plane + 255) must fail.
+
+        Sq=30783 and Skv=69762 give Sq * Skv = 2147483646, one below
+        INT32_MAX, so the stride check alone accepts it. The causal launcher
+        then computes (Sq * Skv + 255) in a signed int and overflows. The
+        inputs are a few MB; the runtime refuses the shape before sizing the
+        score workspace. A small twin runs first.
+        """
+        num_heads, head_dim = 1, 16
+
+        def build(seq_q, seq_kv):
+            model = _make_mha_model(
+                1, seq_q, seq_kv, num_heads, head_dim, unidirectional=1
+            )
+            q, k, v = _qkv_inputs(1, seq_q, seq_kv, num_heads, head_dim)
+            return model, [q, k, v]
+
+        model, feeds = build(16, 16)
+        actual, expected = model_runner.run_sample(model, feeds, name="causal_ok")
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
+        model, feeds = build(30783, 69762)
+        sub = model_runner._next_subdir("causal_rounding")
+        path = sub / "model.onnx"
+        path.write_bytes(model.SerializeToString())
+        capfd.readouterr()
+        with pytest.raises(Exception):
+            model_runner.backend.run(str(path), feeds)
+        assert "score matrix is too large" in capfd.readouterr().err
+
+    def test_empty_key_padding_mask_rejected(self, model_runner, capfd):
+        """An empty [B, 0] mask must fail, not run unmasked.
+
+        An empty tensor arrives with a null device pointer. The runtime must
+        still see that a mask was supplied, so the mask extents are checked
+        and the call is refused.
+        """
+        batch, seq_q, seq_kv, num_heads, head_dim = 1, 1, 4, 2, 16
+        q, k, v = _qkv_inputs(batch, seq_q, seq_kv, num_heads, head_dim)
+        model = _make_mha_model(
+            batch,
+            seq_q,
+            seq_kv,
+            num_heads,
+            head_dim,
+            mask_shape=[batch, 0],
+        )
+        feeds = [q, k, v, np.zeros((batch, 0), np.int32)]
+        sub = model_runner._next_subdir("empty_mask")
+        path = sub / "model.onnx"
+        path.write_bytes(model.SerializeToString())
+        capfd.readouterr()
+        with pytest.raises(Exception):
+            model_runner.backend.run(str(path), feeds)
+        assert "unsupported key_padding_mask" in capfd.readouterr().err
+
+    def test_empty_bias_rejected(self, model_runner, capfd):
+        """An empty bias must fail, not be taken as no bias.
+
+        An empty tensor arrives with a null pointer, the same as an absent
+        bias. The lowering sends its length as -1 so the runtime refuses it.
+        """
+        batch, seq_q, seq_kv, num_heads, head_dim = 1, 1, 4, 2, 16
+        q, k, v = _qkv_inputs(batch, seq_q, seq_kv, num_heads, head_dim)
+        model = _make_mha_model(batch, seq_q, seq_kv, num_heads, head_dim, bias_len=0)
+        feeds = [q, k, v, np.zeros((0,), np.float16)]
+        sub = model_runner._next_subdir("empty_bias")
+        path = sub / "model.onnx"
+        path.write_bytes(model.SerializeToString())
+        capfd.readouterr()
+        with pytest.raises(Exception):
+            model_runner.backend.run(str(path), feeds)
+        assert "bias must be a rank-1 tensor" in capfd.readouterr().err
+
+    def test_decode_batch_over_grid_limit(self, model_runner):
+        """A decode with B above 65535 runs: no transpose launches with grid.y=B.
+
+        Sq = Skv = 1 skips the flash kernel and all four transposes, so the
+        batch is not limited by the 65535 grid cap. With one key the softmax
+        is 1 and each output row is its value.
+        """
+        batch, num_heads, head_dim = 65536, 1, 16
+        model = _make_mha_model(batch, 1, 1, num_heads, head_dim)
+        q, k, v = _qkv_inputs(batch, 1, 1, num_heads, head_dim)
+        actual, expected = model_runner.run_sample(model, [q, k, v])
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
+    def test_prefill_batch_over_grid_limit_rejected(self, model_runner, capfd):
+        """A prefill with B above 65535 still fails: its transposes use grid.y=B."""
+        batch, seq, num_heads, head_dim = 65536, 2, 1, 16
+        model = _make_mha_model(batch, seq, seq, num_heads, head_dim)
+        feeds = list(_qkv_inputs(batch, seq, seq, num_heads, head_dim))
+        sub = model_runner._next_subdir("prefill_batch_grid")
+        path = sub / "model.onnx"
+        path.write_bytes(model.SerializeToString())
+        capfd.readouterr()
+        with pytest.raises(Exception):
+            model_runner.backend.run(str(path), feeds)
+        assert "transpose grid" in capfd.readouterr().err
