@@ -37,6 +37,7 @@ The generated model ABI uses `inference_compute(state, inputs)`. Graph outputs a
 | Compiler tests | `test/lit/`, `test/e2e/`, `test/runtime/` |
 | Numeric and model tests | `test/numeric/`, `test/python/` |
 | Design documentation | `docs/design/` |
+| PyTorch frontend, `torch.compile` backend and `torch.export` entry point with `hip-torch-runner` (`HIPDNN_EP_BUILD_PYTORCH`, `pytorch-ep-hip` wheel) | `lib/Frontend/PyTorch/`, `include/hip-c/pytorch_backend.h`, `python/pytorch_ep_hip/`, `test/pytorch/`, `test/lit/Frontend/PyTorch/`, [docs/design/pytorch-frontend.md](docs/design/pytorch-frontend.md) |
 | ggml graphs and `libhipep_backend` (llama.cpp's ggml-hip with `GGML_HIP_HIPEP`, `HIPDNN_EP_BUILD_GGML`) | `lib/Dialect/Ggml/`, `lib/Conversion/GgmlToHip/`, `lib/Frontend/Ggml/`, `lib/HipepBackend/`, [docs/design/ggml-backend.md](docs/design/ggml-backend.md) |
 
 ## Build, test, and lint
@@ -112,6 +113,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for PR, formatting, AI-disclosure, and co
 - Constant handling: [docs/design/constant-handling-design.md](docs/design/constant-handling-design.md)
 - Compilation options and artifact format: [docs/design/compilation-options.md](docs/design/compilation-options.md)
 - Plugin design and authoring: [docs/design/plugin-interface.md](docs/design/plugin-interface.md), [docs/plugin_authoring.md](docs/plugin_authoring.md)
+- PyTorch frontend, C ABI, `torch.compile` backend and `torch.export` path: [docs/design/pytorch-frontend.md](docs/design/pytorch-frontend.md), [docs/pytorch_compile_backend.md](docs/pytorch_compile_backend.md)
 - Windows and Linux setup: [docs/quick_start.md](docs/quick_start.md), [docs/quick_start_linux.md](docs/quick_start_linux.md)
 - Remote workflow: [docs/remote-dev-workflow.md](docs/remote-dev-workflow.md)
 

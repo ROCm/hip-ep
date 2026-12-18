@@ -1,0 +1,39 @@
+#
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# Licensed under the MIT License.
+#
+# Template consumed by python/PyTorchWheel.cmake via configure_file:
+# @PROJECT_VERSION@ is substituted at configure time.
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pytorch-ep-hip"
+version = "@PROJECT_VERSION@"
+description = "hip-ep torch.compile backend for ROCm PyTorch (AMD GPU via HIP)"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [{ name = "Advanced Micro Devices, Inc." }]
+# The ROCm PyTorch build supplies the HIP runtime and hipBLASLt; installing
+# this wheel with --no-deps keeps it.
+dependencies = ["torch>=2.8"]
+
+[project.optional-dependencies]
+# torch-mlir emits the Torch MLIR that hip-ep parses with the torch-mlir
+# revision pinned in cmake/deps.txt; update both together.
+native = ["torch-mlir==20261101"]
+test = ["pytest>=8"]
+
+[project.scripts]
+hip-torch-runner = "pytorch_ep_hip.runner:main"
+
+[project.entry-points.torch_dynamo_backends]
+hipep = "pytorch_ep_hip._backend:compile_region"
+
+[tool.setuptools]
+# _libs holds the native libraries, not Python modules.
+packages = ["pytorch_ep_hip", "pytorch_ep_hip._libs"]
+
+[tool.setuptools.package-data]
+"pytorch_ep_hip._libs" = ["*.dll", "*.so"]
