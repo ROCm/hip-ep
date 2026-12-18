@@ -6,6 +6,7 @@
 // RUN: hip-mlir-opt --hip-externalize-constants='externalize-min-num-elements=1 skip-constant-data=true' %t/mixed.mlir | FileCheck %s --check-prefix=MIXED
 // RUN: hip-mlir-opt --hip-externalize-constants='externalize-min-num-elements=1 skip-constant-data=true qmoe-expert-offload=false' %t/experts.mlir | FileCheck %s --check-prefix=OFF
 // RUN: hip-mlir-opt --hip-externalize-constants='externalize-min-num-elements=1 skip-constant-data=true' %t/shared.mlir | FileCheck %s --check-prefix=SHARED
+// RUN: hip-mlir-opt --hip-externalize-constants='externalize-min-num-elements=1 skip-constant-data=true' %t/zp.mlir | FileCheck %s --check-prefix=ZP
 
 // CHECK: module attributes
 // CHECK-SAME: hipdnn.constant_source_kinds = array<i32: 4, 4, 4, 4, 4, 4, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2>
@@ -16,10 +17,12 @@
 // MIXED-SAME: hipdnn.constant_source_kinds = array<i32: 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2>
 // SHARED: module attributes
 // SHARED-SAME: hipdnn.constant_source_kinds = array<i32: 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2>
+// ZP: module attributes
+// ZP-SAME: hipdnn.constant_source_kinds = array<i32: 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4>
 
 //--- experts.mlir
-// @b has zero points, and @c also returns its fc1 weights, so both keep all
-// of their experts on the GPU.
+// @b's zero points are not file constants, and @c also returns its fc1
+// weights, so both keep all of their experts on the GPU.
 func.func @experts(%ctx: !hip.context, %x: tensor<1x2x64xf16>,
                    %r: tensor<2x4xf16>, %zp1: tensor<4x64x1xui8>,
                    %zp2: tensor<4x64x1xui8>, %out: tensor<1x2x64xf16>)
@@ -92,8 +95,8 @@ func.func @mixed(%ctx: !hip.context, %x: tensor<1x2x64xf16>,
 
 //--- shared.mlir
 // @a and @b share their fc1 / fc2 bias and are offloaded together. @c shares
-// its bias with @d, which has zero points, so both keep their experts on the
-// GPU.
+// its bias with @d, whose zero points are not file constants, so both keep
+// their experts on the GPU.
 func.func @shared(%ctx: !hip.context, %x: tensor<1x2x64xf16>,
                   %r: tensor<2x4xf16>, %zp1: tensor<4x64x1xui8>,
                   %zp2: tensor<4x64x1xui8>, %out: tensor<1x2x64xf16>)
@@ -140,4 +143,38 @@ func.func @shared(%ctx: !hip.context, %x: tensor<1x2x64xf16>,
       outs(%out : tensor<1x2x64xf16>)
       {activation_alpha = 1.0 : f32, activation_beta = 0.0 : f32, activation_type = "swiglu", block_size = 32 : i64, expert_weight_bits = 2 : i64, k = 2 : i64, normalize_routing_weights = 1 : i64, swiglu_fusion = 1 : i64, swiglu_limit = 7.0 : f32, use_sparse_mixer = 0 : i64} : tensor<1x2x64xf16>
   return %a, %b, %c, %d : tensor<1x2x64xf16>, tensor<1x2x64xf16>, tensor<1x2x64xf16>, tensor<1x2x64xf16>
+}
+
+//--- zp.mlir
+func.func @zp(%ctx: !hip.context, %x: tensor<1x2x64xf16>,
+              %r: tensor<2x4xf16>, %out: tensor<1x2x64xf16>)
+    -> (tensor<1x2x64xf16>, tensor<1x2x64xf16>) {
+  %a1w = hip.constant {location = "/m/w.data", offset = 0 : i64, size = 4096 : i64} : tensor<4x64x16xui8>
+  %a1s = hip.constant {location = "/m/w.data", offset = 4096 : i64, size = 1024 : i64} : tensor<4x64x2xf16>
+  %a1b = hip.constant {location = "/m/w.data", offset = 5120 : i64, size = 512 : i64} : tensor<4x64xf16>
+  %a2w = hip.constant {location = "/m/w.data", offset = 5632 : i64, size = 2048 : i64} : tensor<4x64x8xui8>
+  %a2s = hip.constant {location = "/m/w.data", offset = 7680 : i64, size = 512 : i64} : tensor<4x64x1xf16>
+  %a2b = hip.constant {location = "/m/w.data", offset = 8192 : i64, size = 512 : i64} : tensor<4x64xf16>
+  %a1z = hip.constant {location = "/m/w.data", offset = 8704 : i64, size = 256 : i64} : tensor<4x64x1xui8>
+  %a2z = hip.constant {location = "/m/w.data", offset = 8960 : i64, size = 256 : i64} : tensor<4x64x1xui8>
+  %a = hip.qmoe(%ctx) ins(%x, %r, %a1w, %a1s, %a2w, %a2s : tensor<1x2x64xf16>, tensor<2x4xf16>, tensor<4x64x16xui8>, tensor<4x64x2xf16>, tensor<4x64x8xui8>, tensor<4x64x1xf16>)
+      fc1_bias(%a1b : tensor<4x64xf16>) fc2_bias(%a2b : tensor<4x64xf16>)
+      fc1_zero_points(%a1z : tensor<4x64x1xui8>) fc2_zero_points(%a2z : tensor<4x64x1xui8>)
+      outs(%out : tensor<1x2x64xf16>)
+      {activation_alpha = 1.0 : f32, activation_beta = 0.0 : f32, activation_type = "swiglu", block_size = 32 : i64, expert_weight_bits = 2 : i64, k = 2 : i64, normalize_routing_weights = 1 : i64, swiglu_fusion = 1 : i64, swiglu_limit = 7.0 : f32, use_sparse_mixer = 0 : i64} : tensor<1x2x64xf16>
+
+  %b1w = hip.constant {location = "/m/w.data", offset = 9216 : i64, size = 4096 : i64} : tensor<4x64x16xui8>
+  %b1s = hip.constant {location = "/m/w.data", offset = 13312 : i64, size = 1024 : i64} : tensor<4x64x2xf16>
+  %b1b = hip.constant {location = "/m/w.data", offset = 14336 : i64, size = 512 : i64} : tensor<4x64xf16>
+  %b2w = hip.constant {location = "/m/w.data", offset = 14848 : i64, size = 2048 : i64} : tensor<4x64x8xui8>
+  %b2s = hip.constant {location = "/m/w.data", offset = 16896 : i64, size = 512 : i64} : tensor<4x64x1xf16>
+  %b2b = hip.constant {location = "/m/w.data", offset = 17408 : i64, size = 512 : i64} : tensor<4x64xf16>
+  %b1z = hip.constant {location = "/m/w.data", offset = 17920 : i64, size = 256 : i64} : tensor<4x64x1xui8>
+  %b2z = hip.constant {location = "/m/w.data", offset = 18176 : i64, size = 256 : i64} : tensor<4x64x1xui8>
+  %b = hip.qmoe(%ctx) ins(%x, %r, %b1w, %b1s, %b2w, %b2s : tensor<1x2x64xf16>, tensor<2x4xf16>, tensor<4x64x16xui8>, tensor<4x64x2xf16>, tensor<4x64x8xui8>, tensor<4x64x1xf16>)
+      fc1_bias(%b1b : tensor<4x64xf16>) fc2_bias(%b2b : tensor<4x64xf16>)
+      fc1_zero_points(%b1z : tensor<4x64x1xui8>) fc2_zero_points(%b2z : tensor<4x64x1xui8>)
+      outs(%out : tensor<1x2x64xf16>)
+      {activation_alpha = 1.0 : f32, activation_beta = 0.0 : f32, activation_type = "swiglu", block_size = 32 : i64, expert_weight_bits = 2 : i64, k = 2 : i64, normalize_routing_weights = 1 : i64, swiglu_fusion = 1 : i64, swiglu_limit = 7.0 : f32, use_sparse_mixer = 0 : i64} : tensor<1x2x64xf16>
+  return %a, %b : tensor<1x2x64xf16>, tensor<1x2x64xf16>
 }

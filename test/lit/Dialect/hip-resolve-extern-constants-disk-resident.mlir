@@ -16,7 +16,7 @@
 // ERR: error: disk-resident constant has no GPU copy; only hip.gather / hip.gather_block_quantized data and hip.qmoe expert operands may use it
 
 // QMOE-LABEL: func.func @qmoe
-// QMOE-COUNT-6: hip.get_constant(%{{.*}}, %{{.*}}) {hip.disk_resident}
+// QMOE-COUNT-8: hip.get_constant(%{{.*}}, %{{.*}}) {hip.disk_resident}
 // QMOE:         hip.qmoe
 // QMOE-SAME:    hip.expert_offload_node = array<i64: 0, 2>
 // QMOE:         hip.qmoe
@@ -83,6 +83,12 @@ module {
   memref.global "private" @b2 : memref<4x64xf16> alignment = 64 {
     hip.external_data = {disk_resident, index = 5 : i64, offset = 0 : i64, size = 512 : i64}
   }
+  memref.global "private" @z1 : memref<4x64x1xui8> alignment = 64 {
+    hip.external_data = {disk_resident, index = 6 : i64, offset = 0 : i64, size = 256 : i64}
+  }
+  memref.global "private" @z2 : memref<4x64x1xui8> alignment = 64 {
+    hip.external_data = {disk_resident, index = 7 : i64, offset = 0 : i64, size = 256 : i64}
+  }
   func.func @qmoe(%ctx: !hip.context, %x: memref<1x2x64xf16>,
                   %r: memref<2x4xf16>, %rw1: memref<4x64x16xui8>,
                   %rs1: memref<4x64x2xf16>, %rw2: memref<4x64x8xui8>,
@@ -93,8 +99,11 @@ module {
     %w2 = memref.get_global @w2 : memref<4x64x8xui8>
     %s2 = memref.get_global @s2 : memref<4x64x1xf16>
     %b2 = memref.get_global @b2 : memref<4x64xf16>
+    %z1 = memref.get_global @z1 : memref<4x64x1xui8>
+    %z2 = memref.get_global @z2 : memref<4x64x1xui8>
     hip.qmoe(%ctx) ins(%x, %r, %w1, %s1, %w2, %s2 : memref<1x2x64xf16>, memref<2x4xf16>, memref<4x64x16xui8>, memref<4x64x2xf16>, memref<4x64x8xui8>, memref<4x64x1xf16>)
         fc1_bias(%b1 : memref<4x64xf16>) fc2_bias(%b2 : memref<4x64xf16>)
+        fc1_zero_points(%z1 : memref<4x64x1xui8>) fc2_zero_points(%z2 : memref<4x64x1xui8>)
         outs(%out : memref<1x2x64xf16>)
         {activation_alpha = 1.0 : f32, activation_beta = 0.0 : f32, activation_type = "swiglu", block_size = 32 : i64, expert_weight_bits = 2 : i64, k = 2 : i64, normalize_routing_weights = 1 : i64, swiglu_fusion = 1 : i64, swiglu_limit = 7.0 : f32, use_sparse_mixer = 0 : i64}
     hip.qmoe(%ctx) ins(%x, %r, %rw1, %rs1, %rw2, %rs2 : memref<1x2x64xf16>, memref<2x4xf16>, memref<4x64x16xui8>, memref<4x64x2xf16>, memref<4x64x8xui8>, memref<4x64x1xf16>)

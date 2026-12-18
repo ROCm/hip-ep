@@ -37,7 +37,7 @@
 
 namespace {
 
-constexpr int kSegments = 6;
+constexpr int kSegments = 8;
 constexpr size_t kAlign = 256;
 constexpr int64_t kReserveBytes = 1024ll << 20;
 constexpr size_t kUploadChunk = 64u << 20;
@@ -1212,7 +1212,8 @@ int loadMisses(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
 }
 
 int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
-                 int64_t num_tokens, int64_t k, const void *pools_out[6]) {
+                 int64_t num_tokens, int64_t k,
+                 const void *pools_out[kSegments]) {
   RuntimeState *state = ctx->state;
   Cache *c = ctx->cache;
   const int64_t node = ctx->node;
@@ -1326,7 +1327,7 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
 // written, so they are released once the uploads it queued have finished;
 // only this call fails.
 int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
-            int64_t num_tokens, int64_t k, const void *pools_out[6]) {
+            int64_t num_tokens, int64_t k, const void *pools_out[kSegments]) {
   auto *ctx = static_cast<PrepareCtx *>(ctx_ptr);
   Cache *c = ctx->cache;
   if (c->upload_failed) {
@@ -1412,7 +1413,8 @@ int bindExperts(RuntimeState *state, const hipdnn_qmoe_offload_t *offload,
     c->locked_pool = c->node_pool[node];
   }
   for (int j = 0; j < kSegments; ++j) {
-    tables[j] = c->resident ? c->node_seg[node][j] : nullptr;
+    tables[j] = c->resident ? c->node_seg[node][j]
+                            : c->pools[c->node_pool[node]].seg[j];
   }
   *hook = c->resident ? nullptr : &c->node_hook[node];
   return 0;
@@ -1439,7 +1441,7 @@ struct BusyCache {
 int qmoe_expert_cache_run(RuntimeState *state,
                           const hipdnn_qmoe_offload_t *offload,
                           int64_t num_experts,
-                          int (*run)(void *ctx, const void *const tables[6],
+                          int (*run)(void *ctx, const void *const tables[8],
                                      const QMoEExpertHook *hook),
                           void *ctx) {
   if (!state)
