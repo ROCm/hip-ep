@@ -8,9 +8,9 @@
 // CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context
 // CHECK: hip.cast([[CTX]]) ins({{.*}} : tensor<1x12x11x64xf16>) outs({{.*}} : tensor<1x12x11x64xf32>) {to = 1 : i64} : tensor<1x12x11x64xf32>
 // CHECK: hip.cast([[CTX]]) ins({{.*}} : tensor<1x12x11x64xf16>) outs({{.*}} : tensor<1x12x11x64xf32>) {to = 1 : i64} : tensor<1x12x11x64xf32>
-// CHECK: hip.matmul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x12x11x64xf32>, tensor<1x12x11x64xf32>) outs({{.*}} : tensor<1x12x11x11xf32>) {transB = 1 : i64} : tensor<1x12x11x11xf32>
 // CHECK: hip.constant {value = dense<1.250000e-01> : tensor<f32>} : tensor<f32>
-// CHECK: hip.mul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x12x11x11xf32>, tensor<f32>) outs({{.*}} : tensor<1x12x11x11xf32>) -> tensor<1x12x11x11xf32>
+// CHECK: hip.mul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x12x11x64xf32>, tensor<f32>) outs({{.*}} : tensor<1x12x11x64xf32>) -> tensor<1x12x11x64xf32>
+// CHECK: hip.matmul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x12x11x64xf32>, tensor<1x12x11x64xf32>) outs({{.*}} : tensor<1x12x11x11xf32>) {transB = 1 : i64} : tensor<1x12x11x11xf32>
 // CHECK: hip.constant {value = dense<0.000000e+00> : tensor<f32>} : tensor<f32>
 // CHECK: hip.constant {value = dense<0xFF800000> : tensor<f32>} : tensor<f32>
 // CHECK: hip.cast([[CTX]]) ins({{.*}} : tensor<1x1x11x11xf16>) outs({{.*}} : tensor<1x1x11x11xf32>) {to = 1 : i64} : tensor<1x1x11x11xf32>
@@ -29,9 +29,9 @@
 // CHECK-NOT: torch.
 // CHECK-LABEL: func.func @boolean_mask(
 // CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context
-// CHECK: hip.matmul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2x3x4xf32>, tensor<1x2x5x4xf32>) outs({{.*}} : tensor<1x2x3x5xf32>) {transB = 1 : i64} : tensor<1x2x3x5xf32>
 // CHECK: hip.constant {value = dense<5.000000e-01> : tensor<f32>} : tensor<f32>
-// CHECK: hip.mul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2x3x5xf32>, tensor<f32>) outs({{.*}} : tensor<1x2x3x5xf32>) -> tensor<1x2x3x5xf32>
+// CHECK: hip.mul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2x3x4xf32>, tensor<f32>) outs({{.*}} : tensor<1x2x3x4xf32>) -> tensor<1x2x3x4xf32>
+// CHECK: hip.matmul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2x3x4xf32>, tensor<1x2x5x4xf32>) outs({{.*}} : tensor<1x2x3x5xf32>) {transB = 1 : i64} : tensor<1x2x3x5xf32>
 // CHECK: hip.constant {value = dense<0.000000e+00> : tensor<f32>} : tensor<f32>
 // CHECK: hip.constant {value = dense<0xFF800000> : tensor<f32>} : tensor<f32>
 // CHECK: hip.where([[CTX]]) ins({{.*}}, {{.*}}, {{.*}} : tensor<3x5xi1>, tensor<f32>, tensor<f32>) outs({{.*}} : tensor<3x5xf32>) : tensor<3x5xf32>
