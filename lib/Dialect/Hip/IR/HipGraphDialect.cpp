@@ -3,7 +3,7 @@
  * Licensed under the MIT License.
  */
 
-#include "hip/Dialect/Hip/IR/HipQuantTypes.h"
+#include "hip/Dialect/Hip/IR/HipGraphDialect.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 
 #include "llvm/ADT/STLExtras.h"

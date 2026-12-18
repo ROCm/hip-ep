@@ -16,7 +16,7 @@
 //   %q = hip.storage_cast %s : quant to int
 //
 // One pattern for every op implementing HipQuantCapableOpInterface (every hip
-// DPS op outside the deny-list in HipQuantTypes.cpp); the op is retyped in
+// DPS op outside the deny-list in HipGraphDialect.cpp); the op is retyped in
 // place, so its attributes (transA/B, alpha/beta, ...) and optional operands
 // are untouched. Folding is per operand: a float input or a result without a
 // Q stays float, so the op may mix quantized and float types (e.g. a
@@ -25,7 +25,7 @@
 #include "HipQdqUtils.h"
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
-#include "hip/Dialect/Hip/IR/HipQuantTypes.h"
+#include "hip/Dialect/Hip/IR/HipGraphDialect.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -36,7 +36,7 @@
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
 namespace mlir::hip {
-#define GEN_PASS_DEF_FOLDQDQTOQUANTTYPESPASS
+#define GEN_PASS_DEF_FOLDQDQTOGRAPHDIALECTPASS
 #include "hip/Dialect/Hip/Transforms/Passes.h.inc"
 
 namespace {
@@ -145,8 +145,8 @@ struct FoldQdqIntoQuantCapableOp
   }
 };
 
-struct FoldQdqToQuantTypesPass
-    : public impl::FoldQdqToQuantTypesPassBase<FoldQdqToQuantTypesPass> {
+struct FoldQdqToGraphDialectPass
+    : public impl::FoldQdqToGraphDialectPassBase<FoldQdqToGraphDialectPass> {
   void runOnOperation() override {
     RewritePatternSet patterns(&getContext());
     patterns.add<FoldQdqIntoQuantCapableOp>(&getContext());

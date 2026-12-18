@@ -491,7 +491,7 @@ def DecomposeConvTransposePass
   ];
 }
 
-def FoldQdqToQuantTypesPass
+def FoldQdqToGraphDialectPass
     : Pass<"hip-fold-qdq-to-quant-types", "mlir::func::FuncOp"> {
   let summary = "Fold the Q/DQ around quant-capable ops into quant types";
   let description = [{
@@ -517,7 +517,7 @@ def FoldQdqToQuantTypesPass
                            "mlir::hip::HipDialect"];
 }
 
-def LegalizeQuantTypesPass
+def LegalizeGraphDialectPass
     : Pass<"hip-legalize-quant-types", "mlir::func::FuncOp"> {
   let summary = "Move quantized element types into op attributes before "
                 "bufferization";

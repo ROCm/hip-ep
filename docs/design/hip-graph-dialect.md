@@ -2,11 +2,11 @@
 Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 Licensed under the MIT License.
 -->
-# Quantization as element types
+# HIP Graph Dialect: quantization as element types
 
-A hip op is quantized when its tensors have `!quant.uniform` element types
-(upstream MLIR `quant` dialect). The same op with float tensors is the float
-op. So there is one `hip.add` for QDQ and float models, and a fusion written
+The HIP Graph Dialect is how the hip dialect represents quantization. A hip
+op is quantized when its tensors have `!quant.uniform` element types (upstream
+MLIR `quant` dialect). The same op with float tensors is the float op. So there is one `hip.add` for QDQ and float models, and a fusion written
 against `hip.add` applies to both. The types, not the op name, select the
 kernel and decide whether the kernel dequantizes/quantizes.
 
@@ -52,7 +52,7 @@ matmul and gemm into quant types, so those patterns only fire when
 
 | Step | Where | What |
 |---|---|---|
-| Fold Q/DQ into types | `hip-fold-qdq-to-quant-types` (`FoldQdqToQuantTypes.cpp`), run just before `hip-fusion-transform` | Per operand: each DQ input with a per-tensor type (splat constant scale, readable zero point, integer storage, not packed) folds into the input's type, and a single same-shaped per-tensor Q folds into the result type. Float inputs and a result without a Q stay float, so ops may mix quantized and float types. A DQ input that is not per-tensor leaves the op to the Q-specific fusions, and an op with a non-float result (comparison, index op) is left alone. Kernels are not checked here. |
+| Fold Q/DQ into types | `hip-fold-qdq-to-quant-types` (`FoldQdqToGraphDialect.cpp`), run just before `hip-fusion-transform` | Per operand: each DQ input with a per-tensor type (splat constant scale, readable zero point, integer storage, not packed) folds into the input's type, and a single same-shaped per-tensor Q folds into the result type. Float inputs and a result without a Q stay float, so ops may mix quantized and float types. A DQ input that is not per-tensor leaves the op to the Q-specific fusions, and an op with a non-float result (comparison, index op) is left alone. Kernels are not checked here. |
 | Quant-type-agnostic fusions | `hip-fusion-transform`, PDLL in `fusion_pattern/` (`MatmulBiasFusion.pdll`) and native `gemm_to_matmul.cpp` | Read element types only, so float and quant-typed chains share them. See below. |
 | Legalize | `hip-legalize-quant-types`, before bufferization | Memrefs cannot hold quant types: the element types of every quant-capable op (float or quantized) move into its `quant_types` attribute, quantized tensors become storage integers, casts disappear. |
 | Lower | `convert-hip-to-llvm` | quantized `quant_types` → `wrap_qelementwise` (scales/zero points from the types); otherwise `wrap_elementwise`. |
@@ -84,7 +84,7 @@ never whether a kernel exists.
 
 - `hip.add`, `hip.matmul` and `hip.gemm` declare it in ODS.
 - Every other hip DPS op gets it when the dialect loads
-  (`attachQuantCapableInterface` in `HipQuantTypes.cpp`), except the
+  (`attachQuantCapableInterface` in `HipGraphDialect.cpp`), except the
   deny-list `kNotQuantCapable` there: Q/DQ and already-quantized ops,
   `hip.mul` / `hip.sigmoid` (still on their Q kernels), layout ops (run on
   storage ints by `QdqRoundTrip`), `hip.cast` and graph containers. Excluding
@@ -116,7 +116,7 @@ types before `hip-legalize-quant-types` and from `quant_types` after.
 Call the methods on `cast<HipQuantCapableOpInterface>(op)`, or directly on an
 op that declares the interface (`AddOp`, `MatmulOp`, `GemmOp`). For any
 `Operation *`, use `hip::isQuantizedOp(op)` / `hip::getOperandQuantTypes(op)`
-(`HipQuantTypes.h`), which also answer for ops without the interface.
+(`HipGraphDialect.h`), which also answer for ops without the interface.
 
 ## Kernel capability
 

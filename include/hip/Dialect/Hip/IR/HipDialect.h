@@ -30,9 +30,9 @@
 #include "hip/Dialect/Hip/IR/HipAttrs.h.inc"
 
 // Generated header for `HipQuantCapableOpInterface`. Must precede
-// HipOps.h.inc; its verifier and default methods are in HipQuantTypes.h,
+// HipOps.h.inc; its verifier and default methods are in HipGraphDialect.h,
 // which must come first (separate block so include sorting keeps the order).
-#include "hip/Dialect/Hip/IR/HipQuantTypes.h"
+#include "hip/Dialect/Hip/IR/HipGraphDialect.h"
 
 #include "hip/Dialect/Hip/IR/HipQuantCapableOpInterface.h.inc"
 

@@ -7,7 +7,7 @@
 // kernel. Adding a kernel means adding an entry here; the ops stay unchanged.
 
 #include "hip/Conversion/HipToLLVM/QuantKernels.h"
-#include "hip/Dialect/Hip/IR/HipQuantTypes.h"
+#include "hip/Dialect/Hip/IR/HipGraphDialect.h"
 
 #include "mlir/Dialect/Quant/IR/QuantTypes.h"
 #include "llvm/ADT/STLExtras.h"
