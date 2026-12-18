@@ -5,6 +5,7 @@
 
 #include "hip/Dialect/Hip/Transforms/Pipelines.h"
 #include "hip/Compiler/PluginRegistry.h"
+#include "hip/Conversion/HipToLLVM/Passes.h"
 #include "hip/Conversion/OnnxToHip/Passes.h"
 #ifdef HIPDNN_EP_BUILD_GGML
 #include "hip/Conversion/GgmlToHip/Passes.h"
@@ -25,11 +26,30 @@
 #include "mlir/Pass/PassRegistry.h"
 #include "mlir/Transforms/Passes.h"
 
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include "compilation_options_generated.h"
 
 using namespace mlir;
+
+//===----------------------------------------------------------------------===//
+// Compiler backends. The only place the HIP pipeline reaches a backend built
+// into hip-ep (docs/design/packed-matmul-loom-backend.md). No backend is built
+// in yet, so every hook is empty.
+//===----------------------------------------------------------------------===//
+
+namespace compiler_backends {
+namespace {
+std::vector<std::string> packedMatmulEncodings() { return {}; }
+std::string identity() { return {}; }
+SmallVector<mlir::hip::HipToLLVMPatternPopulator> loweringPatterns() {
+  return {};
+}
+void addCompilePasses(OpPassManager &) {}
+void registerPasses() {}
+} // namespace
+} // namespace compiler_backends
 
 namespace {
 
@@ -151,6 +171,20 @@ void mlir::hip::buildOnnxToHipPipelineTail(
 
   // 1b*. HIP-to-HIP pattern rewriting, Such as Q/DQ fusion
   pm.addPass(mlir::hip::createHipFusionTransformPass());
+
+  // 1b**. Sibling fp16 hip.matmul projections of one activation with exclusive
+  //      constant weights become one wider matmul plus slices, so a single-row
+  //      decode step reads the activation once and launches one GEMV. Runs
+  //      after hip-fusion-transform so matmul-matching patterns see the
+  //      unsliced ops, and before externalization, which hides weights behind
+  //      carriers this pass cannot read.
+  {
+    mlir::hip::MergeSiblingMatmulsPassOptions mergeOptions;
+    mergeOptions.requireKernelReaders = false;
+    mergeOptions.decodeGemvOnly = true;
+    pm.addNestedPass<func::FuncOp>(
+        mlir::hip::createMergeSiblingMatmulsPass(mergeOptions));
+  }
 
   // Fold the hip.batch_norm ops that hip-fusion-transform recovered from
   // elementwise chains. It must precede externalization, which turns the
@@ -402,12 +436,22 @@ void mlir::hip::buildOnnxToHipPipelineTail(
   pm.addPass(createCanonicalizerPass());
 }
 
+std::vector<std::string> mlir::hip::getPackedMatmulEncodings() {
+  return compiler_backends::packedMatmulEncodings();
+}
+
+std::string mlir::hip::getCompilerBackendIdentity() {
+  return compiler_backends::identity();
+}
+
 #ifdef HIPDNN_EP_BUILD_GGML
 void mlir::hip::buildGgmlToHipPipeline(OpPassManager &pm,
                                        const OnnxToHipPipelineOptions &options,
                                        morphizen::FileSystem *fs) {
   pm.addPass(createHipAddContextArgPass());
-  pm.addPass(createConvertGgmlToHipPass());
+  ConvertGgmlToHipPassOptions ggmlOptions;
+  llvm::append_range(ggmlOptions.packedEncodings, getPackedMatmulEncodings());
+  pm.addPass(createConvertGgmlToHipPass(ggmlOptions));
   buildOnnxToHipPipelineTail(pm, options, fs);
 }
 #endif
@@ -570,6 +614,9 @@ void mlir::hip::buildHipToLLVMPipeline(
   // to generate-op-state-init; generate-op-state-init because generate-
   // interface (after lowering) only calls the function this builds. Both are
   // no-ops on modules with no stateful ops.
+  // Compile backend operations (Loom: each hip.matmul_packed) ahead of time;
+  // they then lower to runtime calls. Runs before op-state slots are assigned.
+  compiler_backends::addCompilePasses(pm);
   pm.addPass(createAssignOpStateSlotsPass());
   pm.addPass(createGenerateOpStateInitPass());
 
@@ -582,7 +629,7 @@ void mlir::hip::buildHipToLLVMPipeline(
   pm.addPass(createSCFToControlFlowPass());
   pm.addPass(createReconcileUnrealizedCastsPass());
 
-  pm.addPass(createConvertHipToLLVMPass());
+  pm.addPass(createConvertHipToLLVMWithBackendsPass());
 
   mlir::hip::CompilationOptionsT compOpts;
   compOpts.constants_file = options.constantsFile;
@@ -615,9 +662,13 @@ void mlir::hip::buildRocMlirPipeline(
     OpPassManager &pm, const mlir::hip::RocMlirPipelineOptions &options) {
   // rocMLIR has no transposed-convolution anchor, so split conv_transpose into
   // plain convolutions before anything tries to outline a kernel around it.
-  pm.addPass(mlir::hip::createDecomposeConvTransposePass());
+  // The pipeline is registered on builtin.module and these passes are anchored
+  // on func.func. Nest them here, as addRocMlirFusionPasses nests its passes:
+  // hip-mlir-opt's implicit nesting would paper over addPass, but the default
+  // PassManager rejects that anchor mismatch.
+  pm.addNestedPass<func::FuncOp>(mlir::hip::createDecomposeConvTransposePass());
   addRocMlirFusionPasses(pm, FuseRocMlirAnchorPassOptions());
-  pm.addPass(mlir::hip::createConvertHipToTosaPass());
+  pm.addNestedPass<func::FuncOp>(mlir::hip::createConvertHipToTosaPass());
   pm.addPass(mlir::createCanonicalizerPass());
 }
 
@@ -651,7 +702,12 @@ void mlir::hip::buildRocMlirFusionPipeline(
                                         options.gemmGemmAccelTypes.end());
   fuseOptions.standaloneElementwise = options.standaloneElementwise;
   fuseOptions.int4Weights = options.int4Weights;
+  fuseOptions.attention = options.attention;
   addRocMlirFusionPasses(pm, fuseOptions, options.report);
+}
+
+std::unique_ptr<Pass> mlir::hip::createConvertHipToLLVMWithBackendsPass() {
+  return createConvertHipToLLVMPass(compiler_backends::loweringPatterns());
 }
 
 void mlir::hip::registerHipPipelines() {
@@ -688,4 +744,6 @@ void mlir::hip::registerHipPipelines() {
       "hip-rocmlir-fusion",
       "Fuse main_graph into rocMLIR kernels and merge duplicate kernels",
       buildRocMlirFusionPipeline);
+
+  compiler_backends::registerPasses();
 }

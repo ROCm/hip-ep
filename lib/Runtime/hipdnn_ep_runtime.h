@@ -94,6 +94,20 @@ static inline int64_t hipdnn_ep_datatype_size(int64_t data_type) {
   }
 }
 
+static inline bool hipdnn_ep_datatype_is_integer(int64_t data_type) {
+  switch (data_type) {
+  case HIPDNN_EP_DATATYPE_INT8:
+  case HIPDNN_EP_DATATYPE_UINT8:
+  case HIPDNN_EP_DATATYPE_INT16:
+  case HIPDNN_EP_DATATYPE_UINT16:
+  case HIPDNN_EP_DATATYPE_INT32:
+  case HIPDNN_EP_DATATYPE_INT64:
+    return true;
+  default:
+    return false;
+  }
+}
+
 static inline const char *hipdnn_ep_datatype_name(int64_t data_type) {
   switch (data_type) {
   case HIPDNN_EP_DATATYPE_FLOAT:
@@ -1128,9 +1142,22 @@ int wrap_group_query_attention_ring_f16(
 //   seq_len_kv      = key.shape[1] when key is provided else 0
 //                     (self-attention: == seq_len_q at runtime)
 //   v_hidden        = value.shape[2] when value is provided else 0
+//   key_padding_mask_rank / _dim0..2 = mask rank and shape[0..2] (extents past
+//                     the rank are 0); all 0 when the mask is absent, rank -1
+//                     when it is not int32
+//   bias_len        = bias.shape[0] for a rank-1 bias of the query's element
+//                     type, -1 for any other bias or an empty one, 0 when
+//                     absent (an empty bias has a null pointer, so 0 alone
+//                     cannot mean empty)
+//   key_batch / key_hidden = key.shape[0] / key.shape[2] (0 without key)
+//   value_batch / value_seq_len = value.shape[0] / value.shape[1] (0 without
+//                     value)
+//   output_batch / _seq_len / _hidden = output.shape[0..2]
 //   row_ids_len / col_ids_len = lengths of the optional i64 id mask (query q
 //                     keeps key k only when row_ids[q] == col_ids[k]; a length
 //                     of 1 broadcasts); 0 with null ids when there is no mask
+// The runtime rejects a key, value, output, mask or bias whose extents do not
+// match the problem.
 int wrap_multi_head_attention(
     RuntimeState *state,
     int op_state_slot, // per-instance op-state slot (GEMM descriptor cache)
@@ -1145,11 +1172,18 @@ int wrap_multi_head_attention(
     // Attributes (4)
     int64_t num_heads, float mask_filter_value, float scale,
     int64_t unidirectional,
-    // Shape info (10: batch, seq_q, seq_kv, query_hidden, v_hidden, head_size,
-    //              query_rank, element_size_bytes, row_ids_len, col_ids_len)
+    // Shape info (22: batch, seq_q, seq_kv, query_hidden, v_hidden, head_size,
+    //               query_rank, element_size_bytes, key_padding_mask rank and
+    //               dims 0-2, bias_len, key batch and hidden, value batch and
+    //               sequence, output dims 0-2, row_ids_len, col_ids_len)
     int64_t batch_size, int64_t seq_len_q, int64_t seq_len_kv,
     int64_t query_hidden, int64_t v_hidden, int64_t head_size,
-    int64_t query_rank, int64_t element_size_bytes, int64_t row_ids_len,
+    int64_t query_rank, int64_t element_size_bytes,
+    int64_t key_padding_mask_rank, int64_t key_padding_mask_dim0,
+    int64_t key_padding_mask_dim1, int64_t key_padding_mask_dim2,
+    int64_t bias_len, int64_t key_batch, int64_t key_hidden,
+    int64_t value_batch, int64_t value_seq_len, int64_t output_batch,
+    int64_t output_seq_len, int64_t output_hidden, int64_t row_ids_len,
     int64_t col_ids_len);
 
 // PagedAttention (com.microsoft), fp16 only. The caches are updated in
@@ -1383,6 +1417,14 @@ int wrap_where(RuntimeState *state, void *condition, void *x, void *y,
                const int64_t *x_shape, int64_t x_rank, const int64_t *y_shape,
                int64_t y_rank, const int64_t *out_shape, int64_t out_rank,
                int64_t data_type);
+
+// Bitwise operations depend only on element width. Shapes are host arrays
+// of length rank, with binary inputs left-padded with ones. For NOT, b and
+// b_shape are null. Kind values are defined in hip/bitwise_abi.h.
+int wrap_bitwise(RuntimeState *state, const void *a, const void *b,
+                 void *output, const int64_t *a_shape, const int64_t *b_shape,
+                 const int64_t *out_shape, int64_t rank, int32_t element_bytes,
+                 int32_t kind);
 
 // Unified power entry: output = f(input; alpha, beta, gamma).
 // data_type is HIPDNN_EP_DATATYPE_* (FLOAT=0, HALF=1, BFLOAT16=2).
@@ -1770,10 +1812,14 @@ int wrap_mrotary_embedding(RuntimeState *state, void *input, void *position_ids,
 // norm_num_elements is the reduction width the lowering derived from `axis`
 // (the product of the input dims from `axis` on). It is independent of
 // scale_num_elements, which may cover several rows for a grouped norm.
+// Each tensor has its own HIPDNN_EP_DATATYPE_* (FLOAT or HALF), e.g. an fp16
+// input normalized with an fp32 scale into an fp16 output. Equal dtypes run
+// the packed and narrow fast paths.
 int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
                   int64_t input_num_elements, int64_t scale_num_elements,
-                  int64_t norm_num_elements, int64_t data_type,
-                  int64_t axis, float epsilon, int64_t stash_type);
+                  int64_t norm_num_elements, int64_t input_dtype,
+                  int64_t scale_dtype, int64_t output_dtype, int64_t axis,
+                  float epsilon, int64_t stash_type);
 
 // LayerNormalization operation wrapper (standard ONNX opset 17+)
 // bias, mean, inv_std may be nullptr when optional inputs/outputs are absent
@@ -1828,8 +1874,10 @@ int wrap_group_norm(RuntimeState *state, void *input, void *scale, void *bias,
 // length. activation 0 is sigmoid, 1 is SiLU.
 int wrap_gated_rms_norm(RuntimeState *state, void *input, void *scale,
                         void *gate, void *output, int64_t input_num_elements,
-                        int64_t norm_size, int64_t element_size_bytes,
-                        int64_t activation, float epsilon);
+                        int64_t norm_size, int64_t input_dtype,
+                        int64_t scale_dtype, int64_t gate_dtype,
+                        int64_t output_dtype, int64_t activation,
+                        float epsilon);
 
 // com.microsoft EngramGate. key / query / output / normed are
 // (B, S, hc, hidden), value is (B, S, hidden), scales are (hc, hidden).
@@ -1897,15 +1945,17 @@ int wrap_skip_simplified_layer_norm(
     int64_t gamma_num_elements, int64_t data_type, float epsilon,
     void *a_quant, void *a_scale, int64_t quant_block_size);
 
-// Same op with an element size per tensor (bias shares skip's); emitted only
-// when they differ, e.g. an fp32 residual with fp16 skip/gamma/output. A
-// sum_element_size is ignored when input_skip_bias_sum is nullptr.
+// Same op with an element size per tensor (bias shares skip's); emitted when
+// they differ, e.g. an fp32 residual with fp16 skip/gamma/output, or when
+// round_sum is set. A sum_element_size is ignored when input_skip_bias_sum is
+// nullptr. round_sum rounds the sum to its storage type before normalizing.
 int wrap_skip_simplified_layer_norm_mixed(
     RuntimeState *state, void *input, void *skip, void *gamma, void *bias,
     void *output, void *input_skip_bias_sum, int64_t input_num_elements,
     int64_t gamma_num_elements, int64_t input_element_size,
     int64_t skip_element_size, int64_t gamma_element_size,
-    int64_t output_element_size, int64_t sum_element_size, float epsilon);
+    int64_t output_element_size, int64_t sum_element_size, float epsilon,
+    int32_t round_sum);
 
 // MatMulNBits operation wrapper (quantized N-bit matrix multiplication)
 // Dequantizes packed int4 weights and computes Y = A @ dequant(B)^T + bias
@@ -2256,8 +2306,17 @@ int wrap_varlen_causal_conv_with_state(
 // (Hq < Hkv, Hkv % Hq == 0).  The output tensor's last dim is max(Hq, Hkv)*d_v,
 // packed in Q-head order for standard GQA and KV-head order for inverse GQA.
 // Optional pointer args: pass nullptr if the corresponding input is absent.
-// Last arg `type` is HIPDNN_EP_DATATYPE_FLOAT (0), HIPDNN_EP_DATATYPE_HALF (1),
-// or HIPDNN_EP_DATATYPE_BFLOAT16 (2).
+// io_type types query/key/value/beta/output and state_type types
+// past_state/decay/present_state; each is HIPDNN_EP_DATATYPE_FLOAT (0),
+// HIPDNN_EP_DATATYPE_HALF (1) or HIPDNN_EP_DATATYPE_BFLOAT16 (2). They are
+// equal for an ordinary op; a mixed pair is an fp32 recurrence fed by
+// fp16/bf16 activations.
+// Optional gate prologue, applied on the fly: when decay_bias/decay_scale
+// ([Hkv] fp32) are non-null, decay is the raw per-head projection
+// [B, seq_len, Hkv] typed io_type and the log-decay is
+// decay_scale[h] * softplus(decay + decay_bias[h]) (state_type must be fp32);
+// beta_sigmoid != 0 reads beta as sigmoid(beta) rounded to io_type. Pass
+// nullptr / 0 when there is no gate prologue.
 //
 // decay_per_key_dim / beta_per_head describe the layout of the optional
 // decay / beta tensors so the runtime can pick the correct stride. Values
@@ -2281,7 +2340,9 @@ int wrap_linear_attention(
     int64_t Hq, int64_t Hkv, int64_t Nk, int64_t decay_per_key_dim,
     int64_t beta_per_head, float scale, int64_t chunk_size,
     int64_t update_rule, // 0=linear, 1=gated, 2=delta, 3=gated_delta
-    int64_t B, int64_t seq_len, int64_t dk, int64_t dv, int64_t type);
+    int64_t B, int64_t seq_len, int64_t dk, int64_t dv, int64_t io_type,
+    int64_t state_type, const float *decay_bias, const float *decay_scale,
+    int64_t beta_sigmoid);
 
 // scale == 0 means 1 / sqrt(head_size_qk). qkv, decay, beta and output are
 // packed over total_tokens. With cumulative_sequence_length, request b owns

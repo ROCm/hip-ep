@@ -28,10 +28,61 @@
 #include <cstdio>
 #include <cstdlib>
 
+// Kernel dtype for a HIPDNN_EP_DATATYPE_* tensor; the norm kernels run FP16 and
+// FP32 only.
+static int floatDtypeForDatatype(int64_t datatype) {
+  if (datatype == HIPDNN_EP_DATATYPE_HALF)
+    return HIP_DTYPE_FLOAT16;
+  if (datatype == HIPDNN_EP_DATATYPE_FLOAT)
+    return HIP_DTYPE_FLOAT32;
+  return -1;
+}
+
+// Checks that `scale` row-tiles onto `input` in norm_num_elements-wide rows.
+static bool rmsNormShapeOk(const char *who, int64_t input_num_elements,
+                           int64_t scale_num_elements,
+                           int64_t norm_num_elements) {
+  if (scale_num_elements <= 0 || norm_num_elements <= 0) {
+    fprintf(stderr, "%s: scale_num_elements=%lld norm_num_elements=%lld\n", who,
+            (long long)scale_num_elements, (long long)norm_num_elements);
+    return false;
+  }
+
+  // ONNX reduces over the axes `axis` selects and only then multiplies by
+  // scale, so scale may span whole rows instead of widening the reduction.
+  // Row tiling covers every scale whose shape is a suffix of the input's; a
+  // scale carrying an interior broadcast dim (e.g. [G, 1] against [N, G, D])
+  // cannot be expressed that way, so refuse it rather than pair rows with the
+  // wrong gains.
+  if (scale_num_elements % norm_num_elements != 0) {
+    fprintf(stderr,
+            "%s: scale_num_elements=%lld is not a multiple of the "
+            "normalized width %lld; a scale that broadcasts along the reduced "
+            "axes is unsupported\n",
+            who, (long long)scale_num_elements, (long long)norm_num_elements);
+    return false;
+  }
+
+  // ONNX only broadcasts Scale onto X, never the reverse. For that
+  // unidirectional broadcast, |X| must be a multiple of |Scale|. Together
+  // with the check above this also implies |X| is a multiple of the
+  // normalized width, so the integer row split does not truncate.
+  if (input_num_elements % scale_num_elements != 0) {
+    fprintf(stderr,
+            "%s: input_num_elements=%lld is not a multiple of "
+            "scale_num_elements=%lld; Scale is not unidirectional-"
+            "broadcastable onto X under row-tiled packing\n",
+            who, (long long)input_num_elements, (long long)scale_num_elements);
+    return false;
+  }
+  return true;
+}
+
 int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
                   int64_t input_num_elements, int64_t scale_num_elements,
-                  int64_t norm_num_elements, int64_t data_type,
-                  int64_t axis, float epsilon, int64_t stash_type) {
+                  int64_t norm_num_elements, int64_t input_dtype,
+                  int64_t scale_dtype, int64_t output_dtype, int64_t axis,
+                  float epsilon, int64_t stash_type) {
   OP_PROFILE(
       "layernorm",
       [&] {
@@ -55,55 +106,21 @@ int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
     fprintf(stderr, "error: Invalid arguments to wrap_rms_norm\n");
     return -1;
   }
-  if (scale_num_elements <= 0 || norm_num_elements <= 0) {
-    fprintf(stderr,
-            "error: wrap_rms_norm: scale_num_elements=%lld "
-            "norm_num_elements=%lld\n",
-            (long long)scale_num_elements, (long long)norm_num_elements);
+  if (!rmsNormShapeOk("wrap_rms_norm", input_num_elements, scale_num_elements,
+                      norm_num_elements))
     return -1;
-  }
 
-  // ONNX reduces over the axes `axis` selects and only then multiplies by
-  // scale, so scale may span whole rows instead of widening the reduction.
-  // Row tiling covers every scale whose shape is a suffix of the input's; a
-  // scale carrying an interior broadcast dim (e.g. [G, 1] against [N, G, D])
-  // cannot be expressed that way, so refuse it rather than pair rows with the
-  // wrong gains.
-  if (scale_num_elements % norm_num_elements != 0) {
+  const bool uniformBf16 = input_dtype == HIPDNN_EP_DATATYPE_BFLOAT16 &&
+                          scale_dtype == input_dtype && output_dtype == input_dtype;
+  const int in_dt = uniformBf16 ? HIP_DTYPE_BFLOAT16 : floatDtypeForDatatype(input_dtype);
+  const int scale_dt = uniformBf16 ? in_dt : floatDtypeForDatatype(scale_dtype);
+  const int out_dt = uniformBf16 ? in_dt : floatDtypeForDatatype(output_dtype);
+  if (in_dt < 0 || scale_dt < 0 || out_dt < 0) {
     fprintf(stderr,
-            "error: wrap_rms_norm: scale_num_elements=%lld is not a multiple "
-            "of the "
-            "normalized width %lld; a scale that broadcasts along the reduced "
-            "axes is unsupported\n",
-            (long long)scale_num_elements, (long long)norm_num_elements);
-    return -1;
-  }
-
-  // ONNX only broadcasts Scale onto X, never the reverse. For that
-  // unidirectional broadcast, |X| must be a multiple of |Scale|. Together
-  // with the check above this also implies |X| is a multiple of the
-  // normalized width, so the integer row split below does not truncate.
-  if (input_num_elements % scale_num_elements != 0) {
-    fprintf(
-        stderr,
-        "error: wrap_rms_norm: input_num_elements=%lld is not a multiple of "
-        "scale_num_elements=%lld; Scale is not unidirectional-"
-        "broadcastable onto X under row-tiled packing\n",
-        (long long)input_num_elements, (long long)scale_num_elements);
-    return -1;
-  }
-
-  int hip_dtype;
-  if (data_type == HIPDNN_EP_DATATYPE_HALF)
-    hip_dtype = HIP_DTYPE_FLOAT16;
-  else if (data_type == HIPDNN_EP_DATATYPE_FLOAT)
-    hip_dtype = HIP_DTYPE_FLOAT32;
-  else if (data_type == HIPDNN_EP_DATATYPE_BFLOAT16)
-    hip_dtype = HIP_DTYPE_BFLOAT16;
-  else {
-    fprintf(stderr,
-            "error: wrap_rms_norm: unsupported data_type %lld\n",
-            (long long)data_type);
+            "error: wrap_rms_norm: unsupported dtype in/scale/out="
+            "%lld/%lld/%lld (supported: fp16/fp32 or all bf16)\n",
+            (long long)input_dtype, (long long)scale_dtype,
+            (long long)output_dtype);
     return -1;
   }
 
@@ -112,21 +129,24 @@ int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
   const int64_t scale_rows = scale_num_elements / norm_size;
 
   RUNTIME_DEBUG_LOG("[REAL] wrap_rms_norm: num_rows=%lld, norm_size=%lld, "
-                    "scale_rows=%lld, data_type=%s, epsilon=%e, "
-                    "total_bytes=%lld\n",
+                    "scale_rows=%lld, dtype in/scale/out=%lld/%lld/%lld, "
+                    "epsilon=%e\n",
                     (long long)num_rows, (long long)norm_size,
-                    (long long)scale_rows,
-                    hipdnn_ep_datatype_name(data_type), (double)epsilon,
-                    (long long)(input_num_elements * hipdnn_ep_datatype_size(data_type)));
+                    (long long)scale_rows, (long long)input_dtype,
+                    (long long)scale_dtype, (long long)output_dtype,
+                    (double)epsilon);
 
   return hip_rms_norm(hipdnn_ep_state_get_stream(state), input, scale, output,
-                      num_rows, norm_size, scale_rows, epsilon, hip_dtype);
+                      num_rows, norm_size, scale_rows, epsilon, in_dt, scale_dt,
+                      out_dt);
 }
 
 int wrap_gated_rms_norm(RuntimeState *state, void *input, void *scale,
                         void *gate, void *output, int64_t input_num_elements,
-                        int64_t norm_size, int64_t element_size_bytes,
-                        int64_t activation, float epsilon) {
+                        int64_t norm_size, int64_t input_dtype,
+                        int64_t scale_dtype, int64_t gate_dtype,
+                        int64_t output_dtype, int64_t activation,
+                        float epsilon) {
   OP_PROFILE(
       "layernorm",
       [&] {
@@ -152,30 +172,33 @@ int wrap_gated_rms_norm(RuntimeState *state, void *input, void *scale,
     return -1;
   }
 
-  int hip_dtype;
-  if (element_size_bytes == 2) {
-    hip_dtype = HIP_DTYPE_FLOAT16;
-  } else if (element_size_bytes == 4) {
-    hip_dtype = HIP_DTYPE_FLOAT32;
-  } else {
+  const int in_dt = floatDtypeForDatatype(input_dtype);
+  const int scale_dt = floatDtypeForDatatype(scale_dtype);
+  const int gate_dt = floatDtypeForDatatype(gate_dtype);
+  const int out_dt = floatDtypeForDatatype(output_dtype);
+  if (in_dt < 0 || scale_dt < 0 || gate_dt < 0 || out_dt < 0) {
     fprintf(stderr,
-            "error: wrap_gated_rms_norm: unsupported element_size %lld "
-            "(supported: 2=fp16, 4=fp32)\n",
-            (long long)element_size_bytes);
+            "error: wrap_gated_rms_norm: unsupported dtype in/scale/gate/out="
+            "%lld/%lld/%lld/%lld (supported: fp16, fp32)\n",
+            (long long)input_dtype, (long long)scale_dtype,
+            (long long)gate_dtype, (long long)output_dtype);
     return -1;
   }
 
   const int64_t num_rows = input_num_elements / norm_size;
   RUNTIME_DEBUG_LOG("[REAL] wrap_gated_rms_norm: num_rows=%lld, "
-                    "norm_size=%lld, activation=%lld, data_type=%s, "
+                    "norm_size=%lld, activation=%lld, "
+                    "dtype in/scale/gate/out=%lld/%lld/%lld/%lld, "
                     "epsilon=%e\n",
                     (long long)num_rows, (long long)norm_size,
-                    (long long)activation,
-                    (element_size_bytes == 2) ? "f16" : "f32", (double)epsilon);
+                    (long long)activation, (long long)input_dtype,
+                    (long long)scale_dtype, (long long)gate_dtype,
+                    (long long)output_dtype, (double)epsilon);
 
   return hip_gated_rms_norm(hipdnn_ep_state_get_stream(state), input, scale,
                             gate, output, num_rows, norm_size,
-                            static_cast<int>(activation), epsilon, hip_dtype);
+                            static_cast<int>(activation), epsilon, in_dt,
+                            scale_dt, gate_dt, out_dt);
 }
 
 int wrap_engram_gate(RuntimeState *state, void *key, void *query, void *value,
