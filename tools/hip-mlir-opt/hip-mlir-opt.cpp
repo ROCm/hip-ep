@@ -43,6 +43,7 @@
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Tensor/IR/TensorInferTypeOpInterfaceImpl.h"
 #include "mlir/Dialect/Tensor/Transforms/BufferizableOpInterfaceImpl.h"
+#include "mlir/Dialect/Tosa/IR/TosaOps.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
 #include "mlir/IR/BuiltinDialect.h"
 #include "mlir/Tools/mlir-opt/MlirOptMain.h"
@@ -72,6 +73,8 @@ int main(int argc, char **argv) {
   registry.insert<mlir::hip::HipDialect>();
   registry.insert<mlir::pdl::PDLDialect>();
   registry.insert<mlir::pdl_interp::PDLInterpDialect>();
+  // The tool reads what convert-hip-to-tosa writes, for the passes after it.
+  registry.insert<mlir::tosa::TosaDialect>();
   registry.insert<mlir::ub::UBDialect>();
 #ifdef HIPDNN_EP_BUILD_GGML
   registry.insert<mlir::ggml::GgmlDialect>();

@@ -38,9 +38,11 @@
 #include "hip/Compiler/RocMlir/RocMlirArtifactTarget.h"
 #include "hip/Compiler/RocMlir/RocMlirKernelCompiler.h"
 
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Support/LLVM.h"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/raw_ostream.h"
@@ -128,6 +130,16 @@ struct AutotuneOptions {
   // succeeded. A missing or empty file is a new table, not an error.
   bool problemCacheRewrite = false;
 };
+
+// The arguments of the kernel `func` whose value is a count of keys, with the
+// value the benchmark fills each with. Such an argument feeds the last valid
+// key of a rock.attention, which is the trip count of the kernel's loop over
+// the key tiles. The random small integers of every other integer argument
+// would time the candidates on no key tile or on the first one only. The
+// benchmark fills the argument with the number of keys of the attention, so
+// that every key is valid and every tile runs. The value is right for a
+// count and for an index alike: the kernel bounds the index by the keys.
+llvm::DenseMap<unsigned, int64_t> autotuneKeyCountArguments(func::FuncOp func);
 
 // Wall times accumulated by one autotuner. perfConfig compiles for the whole
 // model share a pool, so that figure is the pool wait, not the sum of CPU
