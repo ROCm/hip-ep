@@ -37,3 +37,26 @@ module {
     return %sq : !torch.vtensor<[?,?,16],f32>
   }
 }
+
+// -----
+
+// An empty tensor sized from a run-time dim takes that dim as its extent.
+
+// CHECK-LABEL: func.func @empty_dynamic_size(
+// CHECK: [[DIM:%.+]] = tensor.dim
+// CHECK: tensor.empty([[DIM]]) : tensor<?x4xf32>
+// CHECK-NOT: torch.
+module {
+  func.func @empty_dynamic_size(%arg0: !torch.vtensor<[?,8],f32>) -> !torch.vtensor<[?,4],f32> {
+    %int0 = torch.constant.int 0
+    %int4 = torch.constant.int 4
+    %dtype = torch.constant.int 6
+    %none = torch.constant.none
+    %device = torch.constant.device "cuda"
+    %false = torch.constant.bool false
+    %batch = torch.aten.size.int %arg0, %int0 : !torch.vtensor<[?,8],f32>, !torch.int -> !torch.int
+    %size = torch.prim.ListConstruct %batch, %int4 : (!torch.int, !torch.int) -> !torch.list<int>
+    %r = torch.aten.empty.memory_format %size, %dtype, %none, %device, %false, %none : !torch.list<int>, !torch.int, !torch.none, !torch.Device, !torch.bool, !torch.none -> !torch.vtensor<[?,4],f32>
+    return %r : !torch.vtensor<[?,4],f32>
+  }
+}

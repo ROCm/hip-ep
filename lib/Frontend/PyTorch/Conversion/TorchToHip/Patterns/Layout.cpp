@@ -948,11 +948,35 @@ class EmptyLowering
     auto result =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     SmallVector<int64_t> shape;
-    if (!result || !result.hasStaticShape() ||
-        !matchPattern(op.getSize(), Torch::m_TorchListOfConstantInts(shape)) ||
-        shape != result.getShape() || !adaptor.getMemoryFormat().empty())
+    // A run-time size list (aten.size.int results) fills the dynamic dims.
+    SmallVector<Value> dynamicSizes;
+    const bool constantSizes =
+        matchPattern(op.getSize(), Torch::m_TorchListOfConstantInts(shape));
+    if (!result || !adaptor.getMemoryFormat().empty() ||
+        (constantSizes &&
+         (!result.hasStaticShape() || shape != result.getShape())))
       return rewriter.notifyMatchFailure(
           op, "requires a static contiguous empty tensor");
+    if (!constantSizes) {
+      if (adaptor.getSize().size() != 1)
+        return rewriter.notifyMatchFailure(op, "requires a size list");
+      FailureOr<hip::pytorch::MixedIntList> list =
+          hip::pytorch::matchMixedIntList(rewriter, op.getLoc(),
+                                          adaptor.getSize().front());
+      if (failed(list) ||
+          static_cast<int64_t>(list->elements.size()) != result.getRank())
+        return rewriter.notifyMatchFailure(
+            op, "requires a size list of ints matching the result rank");
+      for (auto [axis, size] : llvm::enumerate(list->elements)) {
+        std::optional<int64_t> constant = getConstantIntValue(size);
+        if (result.isDynamicDim(axis))
+          dynamicSizes.push_back(
+              getValueOrCreateConstantIndexOp(rewriter, op.getLoc(), size));
+        else if (!constant || *constant != result.getDimSize(axis))
+          return rewriter.notifyMatchFailure(
+              op, "size disagrees with the static result extent");
+      }
+    }
 
     int64_t layout = 0;
     bool pinned = false;
@@ -974,6 +998,13 @@ class EmptyLowering
       return rewriter.notifyMatchFailure(op,
                                          "dtype disagrees with result type");
 
+    if (!constantSizes) {
+      rewriter.replaceOp(
+          op, tensor::EmptyOp::create(rewriter, op.getLoc(), result.getShape(),
+                                      result.getElementType(), dynamicSizes)
+                  .getResult());
+      return success();
+    }
     rewriter.replaceOp(op, makeEmpty(rewriter, op.getLoc(), result));
     return success();
   }
