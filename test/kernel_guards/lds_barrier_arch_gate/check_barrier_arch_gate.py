@@ -6,10 +6,11 @@
 """Compile-time guard for the arch-gated LDS barrier in hip_arch_compat.h.
 
 The kernels' ``HIPDNN_LDS_BARRIER`` macro must emit the raw ``s_barrier``
-instruction only on architectures that provide it (gfx9 / gfx10 / gfx11) and
-fall back to ``__syncthreads()`` everywhere else. A newer GPU family that
-retired ``s_barrier`` but was wrongly routed to the raw asm fails to
-device-link -- exactly the regression this guard prevents.
+instruction only on architectures that provide it (gfx9 / gfx10 / gfx11), the
+``s_barrier_signal`` / ``s_barrier_wait`` split barrier on gfx12, and fall back
+to ``__syncthreads()`` everywhere else. A newer GPU family that retired
+``s_barrier`` but was wrongly routed to the raw asm fails to device-link --
+exactly the regression this guard prevents.
 
 The test extracts the *actual* macro definition from the kernel source (so it
 can never drift from the shipping code), compiles a minimal device translation
@@ -17,11 +18,12 @@ unit for a set of public architectures, and asserts the emitted device
 assembly uses the expected barrier:
 
     gfx9 / gfx10 / gfx11 -> standalone ``s_barrier``
-    gfx12                -> no standalone ``s_barrier`` (uses the
-                            ``s_barrier_signal`` / ``s_barrier_wait`` pair)
+    gfx12                -> ``s_barrier_signal`` / ``s_barrier_wait`` with no
+                            standalone ``s_barrier`` and no ``global_inv``
+                            (``__syncthreads()`` would add the invalidate)
 
 gfx12 is a real, public arch that retired s_barrier, so the device-assembly
-check pins the fallback on actual hardware. Narrowing the allowlist (dropping a
+check pins its barrier on actual hardware. Narrowing the allowlist (dropping a
 supported family) makes that family emit the wrong barrier there; reverting to a
 denylist is instead caught by the simulated future-family check below.
 
@@ -43,12 +45,16 @@ KERNEL = os.path.join(
     REPO_ROOT, "lib", "Runtime", "Kernels", "include", "hip_arch_compat.h"
 )
 
-# arch -> True if the standalone s_barrier instruction is expected in device asm
+# Barrier kinds: the raw gfx9-11 asm, the gfx12 split-barrier asm, and the
+# __syncthreads() fallback.
+RAW, SPLIT, FALLBACK = "s_barrier", "split", "fallback"
+
+# arch -> barrier expected in device asm
 ARCHS = {
-    "gfx906": True,  # gfx9
-    "gfx1030": True,  # gfx10 (RDNA2)
-    "gfx1100": True,  # gfx11 (RDNA3)
-    "gfx1200": False,  # gfx12 (RDNA4) -- retired standalone s_barrier
+    "gfx906": RAW,  # gfx9
+    "gfx1030": RAW,  # gfx10 (RDNA2)
+    "gfx1100": RAW,  # gfx11 (RDNA3)
+    "gfx1200": SPLIT,  # gfx12 (RDNA4) -- retired standalone s_barrier
 }
 
 
@@ -131,27 +137,40 @@ def standalone_s_barrier_count(text):
     return len(re.findall(r"\bs_barrier\b(?!_)", text))
 
 
+def classify_asm(text):
+    """Barrier kind in device asm. On gfx12 the split barrier and
+    __syncthreads() both emit signal/wait; only __syncthreads() adds the
+    global_inv."""
+    if standalone_s_barrier_count(text) > 0:
+        return RAW
+    if re.search(r"\bs_barrier_signal\b", text) and re.search(
+        r"\bs_barrier_wait\b", text
+    ):
+        return FALLBACK if re.search(r"\bglobal_inv\b", text) else SPLIT
+    return FALLBACK
+
+
 # Hypothetical / simulated architectures for the preprocessor logic check. These
 # are NOT real products -- they exercise the *gate logic* with only the family
 # macros a given arch would define, so we can prove the allowlist behaviour
 # (including that an unknown future family falls back) without a device target.
-#   defines set    -> expect standalone s_barrier?
+#   defines set    -> expected barrier
 SIM_CASES = {
-    "gfx9 (sim)": (["__GFX9__"], True),
-    "gfx10 (sim)": (["__GFX10__"], True),
-    "gfx11 (sim)": (["__GFX11__"], True),
-    "gfx12 (sim)": (["__GFX12__"], False),
+    "gfx9 (sim)": (["__GFX9__"], RAW),
+    "gfx10 (sim)": (["__GFX10__"], RAW),
+    "gfx11 (sim)": (["__GFX11__"], RAW),
+    "gfx12 (sim)": (["__GFX12__"], SPLIT),
     "unknown future family": (
         ["__GFX99__"],
-        False,
+        FALLBACK,
     ),  # denylist would wrongly pick s_barrier
-    "device, no family macro": ([], False),  # unrecognised target must fall back
+    "device, no family macro": ([], FALLBACK),  # unrecognised target must fall back
 }
 
 
 def gate_branch_preprocess(clang, block, family_defines):
     """Preprocess the real macro block with simulated family macros; return
-    True if HIPDNN_LDS_BARRIER expands to the raw s_barrier asm."""
+    the barrier kind HIPDNN_LDS_BARRIER expands to."""
     tu = block + "\nHIPDNN_LDS_BARRIER_PROBE HIPDNN_LDS_BARRIER()\n"
     with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False) as f:
         f.write(tu)
@@ -167,14 +186,16 @@ def gate_branch_preprocess(clang, block, family_defines):
             (ln for ln in out.stdout.splitlines() if "HIPDNN_LDS_BARRIER_PROBE" in ln),
             "",
         )
-        # The two branches expand distinctly: the s_barrier branch emits the
-        # inline-asm string (contains "s_barrier"); the fallback emits
-        # "__syncthreads". Match on the fallback token first since it is
-        # unambiguous, then on the asm.
+        # The three branches expand distinctly: the fallback emits
+        # "__syncthreads", the gfx12 branch an asm string with
+        # "s_barrier_signal", and the gfx9-11 branch one with "s_barrier".
+        # Match the most specific token first.
         if "__syncthreads" in line:
-            return False, None
+            return FALLBACK, None
+        if "s_barrier_signal" in line:
+            return SPLIT, None
         if "s_barrier" in line:
-            return True, None
+            return RAW, None
         return None, f"could not classify barrier expansion: {line!r}"
     finally:
         os.unlink(path)
@@ -200,46 +221,31 @@ def main():
     with tempfile.TemporaryDirectory() as td:
         tu_path = os.path.join(td, "barrier_probe.hip")
         open(tu_path, "w").write(tu)
-        for arch, expect_sb in ARCHS.items():
+        for arch, expect in ARCHS.items():
             asm, err = emit_device_asm(clang, arch, tu_path)
             if asm is None:
                 failures.append(f"[A] {arch}: compile failed:\n{err}")
-                print(
-                    f"    {arch:<8}  {'s_barrier' if expect_sb else 'fallback':<12}  COMPILE-FAIL   FAIL"
-                )
+                print(f"    {arch:<8}  {expect:<12}  COMPILE-FAIL   FAIL")
                 continue
-            has_sb = standalone_s_barrier_count(asm) > 0
-            ok = has_sb == expect_sb
-            print(
-                f"    {arch:<8}  {'s_barrier' if expect_sb else 'fallback':<12}  "
-                f"{'s_barrier' if has_sb else 'signal/wait':<13}  {'ok' if ok else 'FAIL'}"
-            )
+            got = classify_asm(asm)
+            ok = got == expect
+            print(f"    {arch:<8}  {expect:<12}  {got:<13}  {'ok' if ok else 'FAIL'}")
             if not ok:
-                failures.append(
-                    f"[A] {arch}: expected {'s_barrier' if expect_sb else 'fallback'}"
-                )
+                failures.append(f"[A] {arch}: expected {expect}, emitted {got}")
 
     # --- Part B: gate logic, incl. a hypothetical future family (denylist trap) ---
     print("\n[B] gate logic (simulated families)")
     print("    case                     expect        selected      result")
-    for name, (defs, expect_sb) in SIM_CASES.items():
+    for name, (defs, expect) in SIM_CASES.items():
         sel, err = gate_branch_preprocess(clang, block, defs)
         if sel is None:
             failures.append(f"[B] {name}: preprocess failed:\n{err}")
-            print(
-                f"    {name:<24}  {'s_barrier' if expect_sb else 'fallback':<12}  PREPROC-FAIL  FAIL"
-            )
+            print(f"    {name:<24}  {expect:<12}  PREPROC-FAIL  FAIL")
             continue
-        ok = sel == expect_sb
-        print(
-            f"    {name:<24}  {'s_barrier' if expect_sb else 'fallback':<12}  "
-            f"{'s_barrier' if sel else 'fallback':<12}  {'ok' if ok else 'FAIL'}"
-        )
+        ok = sel == expect
+        print(f"    {name:<24}  {expect:<12}  {sel:<12}  {'ok' if ok else 'FAIL'}")
         if not ok:
-            failures.append(
-                f"[B] {name}: expected {'s_barrier' if expect_sb else 'fallback'}, "
-                f"gate selected {'s_barrier' if sel else 'fallback'}"
-            )
+            failures.append(f"[B] {name}: expected {expect}, gate selected {sel}")
 
     if failures:
         print("\nFAILURES:")

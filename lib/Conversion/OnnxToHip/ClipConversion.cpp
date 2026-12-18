@@ -8,6 +8,11 @@
 // operands `min` and `max`. When either is absent the spec defaults it to
 // `numeric_limits::lowest()` / `numeric_limits::max()` of the element type.
 //
+// Clip-6 (opsets 6..10) has a single operand and carries the bounds as float
+// attributes `min` / `max` instead; the importer keeps them on the op. An
+// absent Clip-6 attribute defaults to -FLT_MAX / +FLT_MAX. Clip-6 bounds are
+// materialized as 0-D `onnx.Constant`s, so both spellings lower the same way.
+//
 // Decompose:
 //   clip(x, lo, hi) == min(max(x, lo), hi)
 // We emit the HIP-dialect ops directly (hip.max then hip.min) rather than
@@ -33,6 +38,8 @@
 
 #include "mlir/IR/BuiltinTypes.h"
 
+#include <limits>
+
 namespace mlir {
 namespace hip {
 namespace {
@@ -45,6 +52,39 @@ static bool isNoValue(mlir::Value v) {
   if (mlir::Operation *def = v.getDefiningOp())
     return def->getName().getStringRef() == "onnx.NoValue";
   return false;
+}
+
+/// Clip-6 is the only form that carries bound attributes.
+static bool isLegacyClip(mlir::Operation *op) {
+  return op->hasAttr("min") || op->hasAttr("max");
+}
+
+/// Clip-6 bound: the float attribute `name` (default -FLT_MAX for `min`,
+/// +FLT_MAX for `max`) as a 0-D `onnx.Constant` of the input's float element
+/// type. Returns null for a non-float input, or for a defaulted bound that
+/// rounds to infinity in the element type (e.g. f16), where it clamps nothing.
+static mlir::Value boundFromAttr(mlir::PatternRewriter &rewriter,
+                                 mlir::Operation *op, llvm::StringRef name,
+                                 mlir::Type elemType) {
+  auto fpType = mlir::dyn_cast<mlir::FloatType>(elemType);
+  if (!fpType)
+    return nullptr;
+  auto attr = op->getAttrOfType<mlir::FloatAttr>(name);
+  llvm::APFloat value(std::numeric_limits<float>::max());
+  if (attr)
+    value = attr.getValue();
+  else if (name == "min")
+    value.changeSign();
+  bool losesInfo = false;
+  value.convert(fpType.getFloatSemantics(), llvm::APFloat::rmNearestTiesToEven,
+                &losesInfo);
+  if (!attr && value.isInfinity())
+    return nullptr;
+  auto scalarType = mlir::RankedTensorType::get({}, fpType);
+  mlir::OperationState state(op->getLoc(), "onnx.Constant");
+  state.addTypes(scalarType);
+  state.addAttribute("value", mlir::DenseElementsAttr::get(scalarType, value));
+  return rewriter.create(state)->getResult(0);
 }
 
 struct ClipToHipMinMax : public mlir::RewritePattern {
@@ -94,13 +134,24 @@ struct ClipToHipMinMax : public mlir::RewritePattern {
     };
 
     // Both bounds missing: pure identity.
-    if (!loV && !hiV)
+    bool legacy = isLegacyClip(op);
+    if (!loV && !hiV && !legacy)
       return replaceWith(x);
 
     auto ctxOrFailure = getContextArg(op, rewriter);
     if (mlir::failed(ctxOrFailure))
       return mlir::failure();
     mlir::Value context = *ctxOrFailure;
+
+    if (legacy) {
+      mlir::Type elemType = resultType.getElementType();
+      if (!loV)
+        loV = boundFromAttr(rewriter, op, "min", elemType);
+      if (!hiV)
+        hiV = boundFromAttr(rewriter, op, "max", elemType);
+      if (!loV && !hiV)
+        return replaceWith(x);
+    }
 
     mlir::Value cur = x;
     if (loV) {
