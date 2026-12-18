@@ -4,6 +4,7 @@
  */
 
 #include "Conversion/TorchToHip/Patterns.h"
+#include "Conversion/TorchToHip/TorchShape.h"
 
 #include "hip/Conversion/HipConversionUtils.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
@@ -35,6 +36,24 @@ bool isTorchTensorList(Type type) {
 bool isPositiveStatic(RankedTensorType type) {
   return type && type.hasStaticShape() &&
          llvm::all_of(type.getShape(), [](int64_t dim) { return dim > 0; });
+}
+
+/// Like isPositiveStatic, but a dynamic extent is allowed.
+bool isPositiveOrDynamic(RankedTensorType type) {
+  return type && llvm::all_of(type.getShape(), [](int64_t dim) {
+           return ShapedType::isDynamic(dim) || dim > 0;
+         });
+}
+
+/// A destination of `shape` whose dynamic extents are the same-position
+/// extents of `dimsFrom`.
+Value emptyWithDimsOf(OpBuilder &builder, Location loc, ArrayRef<int64_t> shape,
+                      Type element, Value dimsFrom) {
+  SmallVector<Value> dynamic;
+  for (auto [dim, extent] : llvm::enumerate(shape))
+    if (ShapedType::isDynamic(extent))
+      dynamic.push_back(tensor::DimOp::create(builder, loc, dimsFrom, dim));
+  return tensor::EmptyOp::create(builder, loc, shape, element, dynamic);
 }
 
 // Returns the integer values of `value` when it is a Torch tensor literal.
@@ -151,7 +170,7 @@ class IndexLowering : public OpConversionPattern<TorchOp> {
     auto resultType =
         this->getTypeConverter()->template convertType<RankedTensorType>(
             op.getResult());
-    if (!isPositiveStatic(dataType) || dataType.getRank() == 0 ||
+    if (!isPositiveOrDynamic(dataType) || dataType.getRank() == 0 ||
         static_cast<int64_t>(list.getElements().size()) > dataType.getRank() ||
         !resultType ||
         dataType.getElementType() != resultType.getElementType() ||
@@ -186,7 +205,8 @@ class IndexLowering : public OpConversionPattern<TorchOp> {
       return failure();
     Value context = *ctxOrFailure;
     if (indices.size() > 1) {
-      if (succeeded(lowerSeparableIndices(op, data, list, resultType, context,
+      if (dataType.hasStaticShape() &&
+          succeeded(lowerSeparableIndices(op, data, list, resultType, context,
                                           rewriter)))
         return success();
       return rewriter.notifyMatchFailure(
@@ -202,10 +222,12 @@ class IndexLowering : public OpConversionPattern<TorchOp> {
     // runtime's wrap-negative, zero-fill behavior.
     if (DenseIntElementsAttr literal =
             getLiteralIntegers(list.getElements()[axis])) {
+      // A dynamic extent has no compile-time bound to check against.
       int64_t extent = dataType.getDimSize(axis);
-      for (const APInt &value : literal.getValues<APInt>())
-        if (value.getSExtValue() < -extent || value.getSExtValue() >= extent)
-          return rewriter.notifyMatchFailure(op, "index out of bounds");
+      if (!ShapedType::isDynamic(extent))
+        for (const APInt &value : literal.getValues<APInt>())
+          if (value.getSExtValue() < -extent || value.getSExtValue() >= extent)
+            return rewriter.notifyMatchFailure(op, "index out of bounds");
     }
     auto indexType = cast<RankedTensorType>(index.getType());
     auto inputShape = dataType.getShape();
@@ -216,8 +238,18 @@ class IndexLowering : public OpConversionPattern<TorchOp> {
       return rewriter.notifyMatchFailure(op, "unexpected indexed result shape");
 
     Location loc = op.getLoc();
+    // The result dims before and after the index tensor are the data's own.
+    SmallVector<Value> dynamic;
+    for (auto [position, extent] : llvm::enumerate(shape)) {
+      if (!ShapedType::isDynamic(extent))
+        continue;
+      int64_t rank = indexType.getRank();
+      int64_t dataDim =
+          position < static_cast<size_t>(axis) ? position : position - rank + 1;
+      dynamic.push_back(tensor::DimOp::create(rewriter, loc, data, dataDim));
+    }
     Value init = tensor::EmptyOp::create(rewriter, loc, shape,
-                                         resultType.getElementType());
+                                         resultType.getElementType(), dynamic);
     auto gather = hip::GatherOp::create(rewriter, loc, context, data, index,
                                         init, rewriter.getI64IntegerAttr(axis));
     rewriter.replaceOp(op, gather->getResults());
@@ -509,7 +541,7 @@ class GatherElementsLowering : public OpConversionPattern<Torch::AtenGatherOp> {
     auto resultType =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     constexpr int64_t maxGatherElementsRank = 8;
-    if (!isPositiveStatic(dataType) || !isPositiveStatic(indexType) ||
+    if (!isPositiveOrDynamic(dataType) || !isPositiveOrDynamic(indexType) ||
         dataType.getRank() != indexType.getRank() || dataType.getRank() == 0 ||
         dataType.getRank() > maxGatherElementsRank || !resultType ||
         indexType.getShape() != resultType.getShape() ||
@@ -533,14 +565,27 @@ class GatherElementsLowering : public OpConversionPattern<Torch::AtenGatherOp> {
     axis = Torch::toPositiveDim(axis, dataType.getRank());
     if (!Torch::isValidDim(axis, dataType.getRank()))
       return rewriter.notifyMatchFailure(op, "axis out of range");
-    for (int64_t dim = 0; dim < dataType.getRank(); ++dim)
-      if (dim != axis && indexType.getDimSize(dim) > dataType.getDimSize(dim))
+    for (int64_t dim = 0; dim < dataType.getRank(); ++dim) {
+      if (dim == axis)
+        continue;
+      if (dataType.isDynamicDim(dim) || indexType.isDynamicDim(dim)) {
+        // Extents unknown at compile time must be provably the same.
+        if (failed(hip::pytorch::requireEqualDims(
+                rewriter, op,
+                tensor::getMixedSize(rewriter, op.getLoc(), data, dim),
+                tensor::getMixedSize(rewriter, op.getLoc(), index, dim),
+                "gather data and index")))
+          return failure();
+      } else if (indexType.getDimSize(dim) > dataType.getDimSize(dim)) {
         return rewriter.notifyMatchFailure(op, "index exceeds the data extent");
+      }
+    }
     // torch.gather requires indices in [0, extent), but the HIP kernel wraps a
     // negative index and writes zero for an out-of-range one. A literal index
     // is checked here; a runtime index tensor cannot be, and keeps the
     // runtime behavior.
-    if (DenseIntElementsAttr literal = getLiteralIntegers(op.getIndex())) {
+    if (DenseIntElementsAttr literal = getLiteralIntegers(op.getIndex());
+        literal && !dataType.isDynamicDim(axis)) {
       uint64_t extent = dataType.getDimSize(axis);
       for (const APInt &value : literal.getValues<APInt>())
         if (value.isNegative() || value.getLimitedValue() >= extent)
@@ -552,8 +597,8 @@ class GatherElementsLowering : public OpConversionPattern<Torch::AtenGatherOp> {
       return failure();
     Value context = *ctxOrFailure;
     Location loc = op.getLoc();
-    Value init = tensor::EmptyOp::create(rewriter, loc, resultType.getShape(),
-                                         resultType.getElementType());
+    Value init = emptyWithDimsOf(rewriter, loc, resultType.getShape(),
+                                 resultType.getElementType(), index);
     rewriter.replaceOp(op, hip::GatherElementsOp::create(
                                rewriter, loc, context, data, index, init,
                                rewriter.getI64IntegerAttr(axis))
@@ -570,8 +615,15 @@ LogicalResult lowerNearest(Operation *op, Value input, Value size,
                            ConversionPatternRewriter &rewriter) {
   auto inputType = dyn_cast<RankedTensorType>(input.getType());
   SmallVector<int64_t> sizes;
-  if (!isPositiveStatic(inputType) || inputType.getRank() != 4 ||
-      !isPositiveStatic(resultType) || resultType.getRank() != 4 ||
+  // Only the batch may be dynamic; the sampled extents are compile-time.
+  if (!isPositiveOrDynamic(inputType) || inputType.getRank() != 4 ||
+      !isPositiveOrDynamic(resultType) || resultType.getRank() != 4 ||
+      llvm::any_of(llvm::seq<int64_t>(1, 4),
+                   [&](int64_t dim) {
+                     return inputType.isDynamicDim(dim) ||
+                            resultType.isDynamicDim(dim);
+                   }) ||
+      inputType.isDynamicDim(0) != resultType.isDynamicDim(0) ||
       inputType.getElementType() != resultType.getElementType() ||
       (!inputType.getElementType().isF16() &&
        !inputType.getElementType().isF32()) ||
@@ -620,8 +672,8 @@ LogicalResult lowerNearest(Operation *op, Value input, Value size,
         hip::ConstantOp::create(rewriter, loc, indexType,
                                 DenseIntElementsAttr::get(indexType, indices));
     shape[axis] = outputExtent;
-    Value init = tensor::EmptyOp::create(rewriter, loc, shape,
-                                         resultType.getElementType());
+    Value init = emptyWithDimsOf(rewriter, loc, shape,
+                                 resultType.getElementType(), input);
     input = hip::GatherOp::create(rewriter, loc, context, input,
                                   index->getResult(0), init,
                                   rewriter.getI64IntegerAttr(axis))
