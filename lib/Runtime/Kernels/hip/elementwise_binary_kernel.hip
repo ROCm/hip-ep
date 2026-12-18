@@ -1252,7 +1252,9 @@ extern "C" int hip_elementwise_binary_bcast(void *stream, const void *lhs,
 
   hipStream_t hip_stream = static_cast<hipStream_t>(stream);
   const uint32_t n = static_cast<uint32_t>(out_vol);
-  constexpr int kBlockSize = 256;
+  // These kernels are launch-bound for tiny tensors. A single wave is enough
+  // for up to 64 elements; avoid scheduling four mostly inactive waves.
+  const int kBlockSize = out_vol <= 64 ? 64 : 256;
   int grid_size = static_cast<int>((out_vol + kBlockSize - 1) / kBlockSize);
 
   // HIPDNN_EP_EW_FLAT=0 forces the general kernel, so the fast path can be A/B'd

@@ -181,6 +181,80 @@ __global__ void __launch_bounds__(kTop1Block)
   }
 }
 
+// Keep valid entries ahead of padding, even when the entry is NaN.
+__device__ __forceinline__ bool
+topk_pair_before(float a_key, int32_t a_index, float b_key, int32_t b_index,
+                 int largest) {
+  if (a_index == INT32_MAX)
+    return false;
+  if (b_index == INT32_MAX)
+    return true;
+  const bool a_nan = isnan(a_key);
+  const bool b_nan = isnan(b_key);
+  if (a_nan != b_nan)
+    return !a_nan;
+  if (a_nan || a_key == b_key)
+    return a_index < b_index;
+  return largest ? a_key > b_key : a_key < b_key;
+}
+
+// Full sort of a short contiguous row. Keeping the bitonic network within one
+// block avoids the many kernel launches and global-memory round trips of the
+// general full-sort path.
+constexpr int kTopKSmallFullSortBlock = 256;
+
+template <typename T>
+__global__ void __launch_bounds__(kTopKSmallFullSortBlock)
+    topk_small_full_sort_kernel(const T *__restrict__ data,
+                                T *__restrict__ values,
+                                int64_t *__restrict__ indices,
+                                int64_t axis_size, int padded_width,
+                                int largest) {
+  __shared__ float s_key[kTopKSmallFullSortBlock];
+  __shared__ int32_t s_idx[kTopKSmallFullSortBlock];
+
+  const int tid = threadIdx.x;
+  const int64_t row_offset =
+      static_cast<int64_t>(blockIdx.x) * axis_size;
+  if (tid < padded_width) {
+    if (tid < axis_size) {
+      s_key[tid] = topk_elem_to_float(data[row_offset + tid]);
+      s_idx[tid] = tid;
+    } else {
+      s_key[tid] = 0.0f;
+      s_idx[tid] = INT32_MAX;
+    }
+  }
+  __syncthreads();
+
+  for (int stage = 2; stage <= padded_width; stage <<= 1) {
+    for (int stride = stage >> 1; stride > 0; stride >>= 1) {
+      if (tid < padded_width) {
+        const int partner = tid ^ stride;
+        if (partner > tid) {
+          const bool ascending_half = (tid & stage) == 0;
+          const bool before = topk_pair_before(
+              s_key[tid], s_idx[tid], s_key[partner], s_idx[partner], largest);
+          if ((ascending_half && !before) || (!ascending_half && before)) {
+            const float key = s_key[tid];
+            const int32_t index = s_idx[tid];
+            s_key[tid] = s_key[partner];
+            s_idx[tid] = s_idx[partner];
+            s_key[partner] = key;
+            s_idx[partner] = index;
+          }
+        }
+      }
+      __syncthreads();
+    }
+  }
+
+  if (tid < axis_size) {
+    values[row_offset + tid] = data[row_offset + s_idx[tid]];
+    indices[row_offset + tid] = s_idx[tid];
+  }
+}
+
 // 2 <= K <= 32 over the contiguous last axis (draft candidate lists over a
 // vocab row): one block per row. Each thread keeps the sorted top-K of its
 // strided slice in registers, then K rounds of a block-wide (key, index) max
@@ -205,24 +279,24 @@ __global__ void __launch_bounds__(kTopKSmallBlock)
   float lkey[kTopKSmallMax];
   int lidx[kTopKSmallMax];
   int cnt = 0;
-  float thr = -INFINITY; // key of the K-th entry once the list is full
   for (int64_t i = t; i < axis_size; i += kTopKSmallBlock) {
     float v = topk_elem_to_float(row[i]);
     float key = lg ? v : -v;
-    if (cnt == k && !(key > thr))
+    const int idx = static_cast<int>(i);
+    if (cnt == k &&
+        !topk_pair_before(key, idx, lkey[k - 1], lidx[k - 1], 1))
       continue;
     int pos = cnt < k ? cnt : k - 1;
-    while (pos > 0 && lkey[pos - 1] < key) {
+    while (pos > 0 &&
+           topk_pair_before(key, idx, lkey[pos - 1], lidx[pos - 1], 1)) {
       lkey[pos] = lkey[pos - 1];
       lidx[pos] = lidx[pos - 1];
       --pos;
     }
     lkey[pos] = key;
-    lidx[pos] = static_cast<int>(i);
+    lidx[pos] = idx;
     if (cnt < k)
       ++cnt;
-    if (cnt == k)
-      thr = lkey[k - 1];
   }
   int head = 0;
   const int64_t out_base = static_cast<int64_t>(blockIdx.x) * k;
@@ -237,7 +311,7 @@ __global__ void __launch_bounds__(kTopKSmallBlock)
         int oi = s_idx[t + s];
         float mk = s_key[t];
         int mi = s_idx[t];
-        if (ok > mk || (ok == mk && oi < mi)) {
+        if (topk_pair_before(ok, oi, mk, mi, 1)) {
           s_key[t] = ok;
           s_idx[t] = oi;
           s_tid[t] = s_tid[t + s];
@@ -376,6 +450,12 @@ static bool topk_small_last_axis_ok(const TopKGeom &geom) {
          geom.axis == geom.rank - 1 && geom.axis_size < INT32_MAX;
 }
 
+static bool topk_small_full_sort_ok(const TopKGeom &geom) {
+  return geom.k == geom.axis_size && geom.k > kTopKSmallMax &&
+         geom.k <= kTopKSmallFullSortBlock &&
+         geom.axis == geom.rank - 1;
+}
+
 // K above the per-thread list size kTopKSmallMax stays exact in the two-pass
 // kernels as long as no thread is handed more than kTopKSmallMax candidates in
 // either pass: then every thread list holds its whole share and is never
@@ -434,24 +514,6 @@ static size_t topk_full_sort_bytes(const TopKGeom &geom) {
   return static_cast<size_t>(elements) * bytes_per_element;
 }
 
-__device__ __forceinline__ bool topk_full_before(float a_key, int32_t a_index,
-                                                 float b_key, int32_t b_index,
-                                                 int largest) {
-  if (a_index == INT32_MAX)
-    return false;
-  if (b_index == INT32_MAX)
-    return true;
-  bool a_nan = isnan(a_key);
-  bool b_nan = isnan(b_key);
-  if (a_nan != b_nan)
-    return !a_nan;
-  if (a_nan)
-    return a_index < b_index;
-  if (a_key == b_key)
-    return a_index < b_index;
-  return largest ? a_key > b_key : a_key < b_key;
-}
-
 template <typename T>
 __global__ void topk_full_sort_init_kernel(const T *__restrict__ data,
                                            float *__restrict__ keys,
@@ -494,7 +556,7 @@ __global__ void topk_full_sort_step_kernel(float *__restrict__ keys,
   int32_t b_index = indices[partner];
   bool ascending_half = (column & stage) == 0;
   bool a_before_b =
-      topk_full_before(a_key, a_index, b_key, b_index, largest);
+      topk_pair_before(a_key, a_index, b_key, b_index, largest);
   if ((ascending_half && !a_before_b) || (!ascending_half && a_before_b)) {
     keys[linear] = b_key;
     keys[partner] = a_key;
@@ -574,6 +636,21 @@ static size_t topk_two_pass_bytes(const TopKGeom &geom) {
          (sizeof(float) + sizeof(int));
 }
 
+static bool topk_trace_enabled() {
+  static const bool enabled = [] {
+#ifdef _WIN32
+    char value[2] = {};
+    return GetEnvironmentVariableA("HIPDNN_EP_TOPK_TRACE", value,
+                                   sizeof(value)) == 1 &&
+           value[0] == '1';
+#else
+    const char *value = std::getenv("HIPDNN_EP_TOPK_TRACE");
+    return value && value[0] == '1' && value[1] == '\0';
+#endif
+  }();
+  return enabled;
+}
+
 template <typename T>
 static int launch_top_k_two_pass(hipStream_t stream, const T *data, T *values,
                                  int64_t *indices, const TopKGeom &geom,
@@ -609,7 +686,33 @@ static int launch_top_k(void *stream, const void *data, void *values,
   if (geom.num_rows <= 0)
     return 0;
 
+  auto trace_path = [&](const char *path) {
+    if (geom.rank == 3 && topk_trace_enabled())
+      std::fprintf(stderr,
+                   "[TOPK TRACE] path=%s rows=%lld axis=%lld width=%lld k=%lld\n",
+                   path, (long long)geom.num_rows, (long long)geom.axis,
+                   (long long)geom.axis_size, (long long)geom.k);
+  };
   hipStream_t hip_stream = static_cast<hipStream_t>(stream);
+  if (topk_small_full_sort_ok(geom)) {
+    trace_path("small_full_sort");
+    (void)hipGetLastError();
+    hipLaunchKernelGGL(
+        HIP_KERNEL_NAME(topk_small_full_sort_kernel<T>),
+        dim3(static_cast<unsigned>(geom.num_rows)),
+        dim3(kTopKSmallFullSortBlock), 0, hip_stream,
+        static_cast<const T *>(data), static_cast<T *>(values),
+        static_cast<int64_t *>(indices), geom.axis_size,
+        static_cast<int>(topk_full_sort_width(geom.axis_size)), largest);
+    hipError_t err = hipGetLastError();
+    if (err != hipSuccess) {
+      fprintf(stderr,
+              "[custom_kernels] small full-sort top_k launch failed: %s\n",
+              hipGetErrorString(err));
+      return static_cast<int>(err);
+    }
+    return 0;
+  }
   if (topk_full_sort_ok(geom)) {
     const size_t needed = topk_full_sort_bytes(geom);
     if (!workspace || needed == 0 || workspace_bytes < needed) {
@@ -619,18 +722,22 @@ static int launch_top_k(void *stream, const void *data, void *values,
               needed, workspace_bytes);
       return -1;
     }
+    trace_path("full_sort");
     return launch_top_k_full_sort(
         hip_stream, static_cast<const T *>(data), static_cast<T *>(values),
         static_cast<int64_t *>(indices), geom, largest, workspace);
   }
   // Without enough workspace a long row still takes the one-pass kernel.
   if (topk_two_pass_ok(geom) && workspace &&
-      workspace_bytes >= topk_two_pass_bytes(geom))
+      workspace_bytes >= topk_two_pass_bytes(geom)) {
+    trace_path("two_pass");
     return launch_top_k_two_pass(hip_stream, static_cast<const T *>(data),
                                  static_cast<T *>(values),
                                  static_cast<int64_t *>(indices), geom,
                                  largest, workspace);
+  }
   if (topk_small_last_axis_ok(geom)) {
+    trace_path("small_last_axis");
     (void)hipGetLastError();
     hipLaunchKernelGGL(HIP_KERNEL_NAME(topk_small_last_axis_kernel<T>),
                        dim3(static_cast<unsigned>(geom.num_rows)),
@@ -648,6 +755,7 @@ static int launch_top_k(void *stream, const void *data, void *values,
     return 0;
   }
   if (geom.k == 1 && geom.axis == geom.rank - 1 && geom.axis_size > 0) {
+    trace_path("top1_last_axis");
     (void)hipGetLastError();
     hipLaunchKernelGGL(HIP_KERNEL_NAME(top1_last_axis_kernel<T>),
                        dim3(static_cast<unsigned>(geom.num_rows)),
@@ -667,6 +775,7 @@ static int launch_top_k(void *stream, const void *data, void *values,
   int grid_size = static_cast<int>(
       (geom.num_rows + kBlockSize - 1) / kBlockSize);
 
+  trace_path("serial");
   (void)hipGetLastError();
   hipLaunchKernelGGL(HIP_KERNEL_NAME(top_k_kernel<T>), dim3(grid_size),
                    dim3(kBlockSize), 0, hip_stream,

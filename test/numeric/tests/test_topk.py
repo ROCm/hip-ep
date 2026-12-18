@@ -12,8 +12,8 @@ exercised. `largest` and `sorted` are both covered.
 
 Outputs are compared bit-exact against the ORT CPU reference (atol=0).
 K above 256 runs on the GPU for full contiguous last-axis sorts and on the host
-otherwise; both are covered. The GPU full-sort NaN case checks the documented
-GPU policy directly because ONNX does not define NaN ordering.
+otherwise; both are covered. The NaN cases check the GPU policy directly
+because ONNX does not define NaN ordering.
 """
 
 from __future__ import annotations
@@ -132,6 +132,31 @@ class TestTopK:
         compare_outputs(actual, expected, atol=0)
 
     @pytest.mark.parametrize("largest", [1, 0])
+    @pytest.mark.parametrize("cols,k", [(18, 18), (1026, 3)])
+    def test_topk_small_k_nan_indices(self, model_runner, largest, cols, k):
+        x_shape = [1, 2, cols]
+        model = _make_topk_model(
+            x_shape, k, axis=2, largest=largest, sorted_=1, dtype=np.float16
+        )
+        x = np.full(x_shape, np.nan, dtype=np.float16)
+        x[0, 0, [2, cols - 3]] = [-np.inf, np.inf]
+        actual, _ = model_runner.run_sample(model, [x])
+
+        for row in range(x_shape[1]):
+            scores = x[0, row]
+            ranked_scores = -scores if largest else scores
+            expected_indices = sorted(
+                range(cols),
+                key=lambda i: (
+                    bool(np.isnan(scores[i])),
+                    0.0 if np.isnan(scores[i]) else float(ranked_scores[i]),
+                    i,
+                ),
+            )[:k]
+            np.testing.assert_array_equal(actual[1][0, row], expected_indices)
+            np.testing.assert_array_equal(actual[0][0, row], scores[expected_indices])
+
+    @pytest.mark.parametrize("largest", [1, 0])
     @pytest.mark.parametrize(
         "axis_size,k",
         [
@@ -164,9 +189,9 @@ class TestTopK:
         compare_outputs(actual, expected, atol=0)
 
     @pytest.mark.parametrize("largest", [1, 0])
-    @pytest.mark.parametrize("cols", [256, 257, 1024, 9460])
+    @pytest.mark.parametrize("cols", [33, 64, 128, 163, 256, 257, 1024, 9460])
     def test_topk_large_full_sort(self, model_runner, cols, largest):
-        """Full sorts cover the K=256/257 dispatch boundary and large K."""
+        """Full sorts cover the short-row and K=256/257 dispatch boundaries."""
         x_shape = [2, cols]
         model = _make_topk_model(x_shape, cols, axis=1, largest=largest, sorted_=1)
         rng = np.random.default_rng(604)
@@ -175,12 +200,12 @@ class TestTopK:
         compare_outputs(actual, expected, atol=0)
 
     @pytest.mark.parametrize("largest", [1, 0])
-    def test_topk_large_full_sort_nan_policy(self, model_runner, largest):
+    @pytest.mark.parametrize("cols", [33, 128, 256, 512])
+    def test_topk_large_full_sort_nan_policy(self, model_runner, largest, cols):
         """Finite values precede NaNs; ties, including NaNs, use lower indices."""
-        cols = 512
         model = _make_topk_model([1, cols], cols, axis=1, largest=largest, sorted_=1)
         x = (np.arange(cols, dtype=np.float32) % 17)[np.newaxis, :]
-        x[0, [3, 100, 400]] = np.nan
+        x[0, [3, cols // 2, cols - 1]] = np.nan
         actual, _ = model_runner.run_sample(model, [x])
 
         expected_indices = sorted(
