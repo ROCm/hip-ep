@@ -403,6 +403,17 @@ int32_t hipep_pytorch_compile_mlir(const char *data, size_t size,
       throw std::invalid_argument(
           "MLIR text, device ordinal and output handle are required");
 
+    // Reject devices that do not exist or are unsupported before
+    // requireHipDevice: a successful request commits the process-wide
+    // selection, so failing afterwards would leave an unusable device locked
+    // and make a later valid request conflict with it.
+    int deviceCount = 0;
+    if (hipGetDeviceCount(&deviceCount) != hipSuccess || device >= deviceCount)
+      throw std::invalid_argument("HIP has no device " +
+                                  std::to_string(device));
+    if (device != 0)
+      throw UnsupportedGraph("the HIP runtime supports device 0");
+
     // The JIT compiles for the process's selected device, so fix it to the
     // requested ordinal first; otherwise the code could target another GPU.
     int lockedDevice = -1;
@@ -417,9 +428,6 @@ int32_t hipep_pytorch_compile_mlir(const char *data, size_t size,
       throw UnsupportedGraph("the process already uses HIP device " +
                              std::to_string(lockedDevice));
     }
-    if (device != 0)
-      throw UnsupportedGraph("the HIP runtime supports device 0");
-
     const DeviceGuard guard(device);
     auto executable = std::make_unique<hipep_pytorch_executable>(device);
     hip::compiler::dispatchPluginRegistrationsOnce();

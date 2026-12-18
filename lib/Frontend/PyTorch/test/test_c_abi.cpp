@@ -76,6 +76,20 @@ static std::vector<float> readBack(void *device, size_t count) {
   return host;
 }
 
+// A rejected device must not be locked as the process's HIP device, or the
+// following valid request would conflict with it.
+static void testRejectedDeviceDoesNotLock(int devices) {
+  hipep_pytorch_executable *none = nullptr;
+  EXPECT(hipep_pytorch_compile_mlir(kIdentity, std::strlen(kIdentity), devices,
+                                    &none) == HIPEP_PYTORCH_INVALID_ARGUMENT);
+  if (devices > 1) {
+    EXPECT(hipep_pytorch_compile_mlir(kIdentity, std::strlen(kIdentity), 1,
+                                      &none) == HIPEP_PYTORCH_UNSUPPORTED);
+    EXPECT(none == nullptr);
+  }
+  hipep_pytorch_release_graph(compile(kIdentity, HIPEP_PYTORCH_OK));
+}
+
 static void testDescriptors() {
   hipep_pytorch_executable *executable = compile(kIdentity, HIPEP_PYTORCH_OK);
   if (!executable)
@@ -208,6 +222,7 @@ int main() {
   }
   EXPECT(hipep_pytorch_abi_version() == HIPEP_PYTORCH_ABI_VERSION);
   EXPECT(hipep_pytorch_capabilities_json() != nullptr);
+  testRejectedDeviceDoesNotLock(devices);
   testDescriptors();
   testRunOnCallerStream();
   testAliasedOutput();
