@@ -23,6 +23,7 @@ struct GemmLutRow {
 
 struct GemmLutTable {
   const char *gpu_arch;           // gcnArchName up to the first ':'
+  int32_t cu_count;               // multiProcessorCount measured on; 0 = any
   int32_t hipblaslt_version;      // hipblasLtGetVersion
   const char *hipblaslt_revision; // hipblasLtGetGitRevision
   const GemmLutRow *rows;
@@ -42,17 +43,41 @@ inline uint64_t gemmLutKernelHash(const char *name, size_t len) {
   return h;
 }
 
-// The table measured on `arch` with this hipBLASLt build, or null. A solution
-// index names a kernel only within the hipBLASLt build and kernel library it
-// was read from, so another build gets no table rather than other kernels.
-inline const GemmLutTable *findGemmLutTable(const char *arch, int32_t version,
+// Whether `t` was measured on this GPU: its arch and, when the table records
+// one, its multiProcessorCount. The fastest tile depends on how many
+// workgroups fill the GPU, so a table measured on one SKU of an arch does not
+// speak for another.
+inline bool gemmLutTableFitsGpu(const GemmLutTable &t, const char *arch,
+                                int32_t cu_count) {
+  return std::strcmp(t.gpu_arch, arch) == 0 &&
+         (t.cu_count == 0 || t.cu_count == cu_count);
+}
+
+// The table measured on this GPU with this hipBLASLt build, or null. A
+// solution index names a kernel only within the hipBLASLt build and kernel
+// library it was read from, so another build gets no table rather than other
+// kernels.
+inline const GemmLutTable *findGemmLutTable(const char *arch, int32_t cu_count,
+                                            int32_t version,
                                             const char *revision) {
   for (size_t i = 0; i < kGemmLutTableCount; ++i) {
     const GemmLutTable &t = kGemmLutTables[i];
-    if (t.hipblaslt_version == version && std::strcmp(t.gpu_arch, arch) == 0 &&
+    if (t.hipblaslt_version == version &&
+        gemmLutTableFitsGpu(t, arch, cu_count) &&
         std::strcmp(t.hipblaslt_revision, revision) == 0)
       return &t;
   }
+  return nullptr;
+}
+
+// A table measured on this GPU with any hipBLASLt build, or null. When
+// findGemmLutTable finds none but this does, the loaded hipBLASLt is not the
+// one the table was measured with: an SDK or packaging mismatch.
+inline const GemmLutTable *findGemmLutTableAnyBuild(const char *arch,
+                                                    int32_t cu_count) {
+  for (size_t i = 0; i < kGemmLutTableCount; ++i)
+    if (gemmLutTableFitsGpu(kGemmLutTables[i], arch, cu_count))
+      return &kGemmLutTables[i];
   return nullptr;
 }
 

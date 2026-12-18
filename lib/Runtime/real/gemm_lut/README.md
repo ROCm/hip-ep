@@ -37,10 +37,21 @@ library it was read from. So each table is stamped with `gpu_arch`,
 `hipblaslt_version` (`hipblasLtGetVersion`) and `hipblaslt_revision`
 (`hipblasLtGetGitRevision`), and the runtime uses it only when all three match
 the device and the loaded hipBLASLt. Another build gets no table, not other
-kernels. A row is then used only when `getAlgosFromIndex` resolves the index,
+kernels. The fastest tile also depends on how many workgroups fill the GPU, so
+a table records the `cu_count` (`hipDeviceProp_t::multiProcessorCount`) of the
+GPU it was measured on, and another SKU of the same arch gets no table either;
+a table without `cu_count` (or 0) applies to any. A row is then used only when `getAlgosFromIndex` resolves the index,
 the kernel name hash (64-bit FNV-1a of `getKernelNameFromAlgo`) matches, and
 `matmulIsAlgoSupported` accepts the algorithm for the problem. Any other
 outcome falls through to the selection above. A miss is never an error.
+
+A table for this GPU measured with another hipBLASLt means the SDK or the
+package does not match the tables. The runtime then logs it once per process,
+without `HIPDNN_EP_GEMM_LUT_LOG`. When the real runtime is configured with
+`THEROCK_DIST`, `lib/Runtime/CMakeLists.txt` also compares each table's stamp
+with the SDK's (`include/hipblaslt-version.h`, computed as the runtime reads
+it) and warns (a status line off Windows, whose SDK has no table) when a table
+will not apply.
 
 ## Table format
 
@@ -50,8 +61,9 @@ outcome falls through to the selection above. A miss is never an error.
 {
   "schema_version": 1,
   "gpu_arch": "gfx1150",
+  "cu_count": 6,
   "hipblaslt_version": 100500,
-  "hipblaslt_revision": "d0b176ed2",
+  "hipblaslt_revision": "4ecc89381",
   "tensile_library_sha256": "<hash of the arch's Tensile library in that SDK>",
   "sdk": "<SDK package the table was measured with>",
   "entries": [
@@ -62,8 +74,8 @@ outcome falls through to the selection above. A miss is never an error.
 ```
 
 `type` is one of `f16`, `f32`, `f64` and `bf16`; `bias` is whether the fused
-bias epilogue is used. The build reads only the key, `solution` and
-`kernel_hash`; `tensile_library_sha256`, `sdk` and any other entry field
+bias epilogue is used. The build reads the stamp, `cu_count` and, per entry,
+the key, `solution` and `kernel_hash`; `tensile_library_sha256`, `sdk` and any other entry field
 (timings, the model, the kernel name) record the measurement for review. A
 table with no entries is skipped. Without any table, wrap_gemm selects as
 before.
@@ -92,11 +104,14 @@ family reuse or the benchmark.
 
 They are stamped for the hipBLASLt of the 7.18 SDK (1.5.0, `4ecc89381`), the
 `therock_windows` SDK of `cmake/deps.txt`. `lut/gfx1150.json` was measured on
-a Strix Point iGPU and `lut/gfx1151.json` on a Strix Halo CI runner.
+a Strix Point iGPU (Radeon 880M, 12 CUs; `cu_count` 6, as HIP counts RDNA
+work-group processors) and `lut/gfx1151.json` on a Strix Halo CI runner
+(Radeon 8060S, 40 CUs; `cu_count` 20).
 
 ## Runtime controls
 
 - `HIPDNN_EP_GEMM_LUT=0` skips the LUT. wrap_gemm then selects as before, which
   is the A/B control.
 - `HIPDNN_EP_GEMM_LUT_LOG=1` (or `HIPDNN_EP_DEBUG=1`) logs the table each
-  device uses, and the hit, miss or rejection of each problem's lookup.
+  device uses (with its arch and CU count), and the hit, miss or rejection of
+  each problem's lookup.

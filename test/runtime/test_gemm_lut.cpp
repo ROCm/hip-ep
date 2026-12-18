@@ -7,7 +7,7 @@
  * the committed tables, compiled from lib/Runtime/real/gemm_lut/lut/*.json by
  * the same configure step that feeds the runtime bitcode, hold only rows
  * wrap_gemm can ask for, each found by its own key, and a table answers only
- * the arch and hipBLASLt build it was measured on.
+ * the GPU (arch and CU count) and hipBLASLt build it was measured on.
  */
 #include "gemm_lut.h"
 
@@ -34,26 +34,38 @@ static void testKernelHash() {
 }
 
 static void testTables() {
-  CHECK(!findGemmLutTable("gfx0", 0, ""), "an unknown build gets no table");
+#ifdef GEMM_LUT_JSON_COUNT
+  CHECK(kGemmLutTableCount == GEMM_LUT_JSON_COUNT,
+        "every committed lut/*.json became a table");
+#endif
+  CHECK(!findGemmLutTable("gfx0", 0, 0, ""), "an unknown build gets no table");
   for (size_t t = 0; t < kGemmLutTableCount; ++t) {
     const GemmLutTable &table = kGemmLutTables[t];
     const std::string arch = table.gpu_arch;
+    const int32_t cu = table.cu_count;
     CHECK(arch.rfind("gfx", 0) == 0 && arch.find(':') == std::string::npos,
           "gpu_arch is a bare gfx name");
+    CHECK(cu >= 0, "cu_count is 0 (any) or a CU count");
     CHECK(table.hipblaslt_version > 0, "hipblaslt_version is set");
     CHECK(table.hipblaslt_revision[0] != '\0', "hipblaslt_revision is set");
     CHECK(table.count > 0, "a table has rows");
-    CHECK(findGemmLutTable(table.gpu_arch, table.hipblaslt_version,
+    CHECK(findGemmLutTable(table.gpu_arch, cu, table.hipblaslt_version,
                            table.hipblaslt_revision) == &table,
-          "a table is the only one for its arch and hipBLASLt build");
-    CHECK(!findGemmLutTable(table.gpu_arch, table.hipblaslt_version + 1,
+          "a table is the only one for its GPU and hipBLASLt build");
+    CHECK(!findGemmLutTable(table.gpu_arch, cu, table.hipblaslt_version + 1,
                             table.hipblaslt_revision),
           "another hipBLASLt version gets no table");
-    CHECK(!findGemmLutTable(table.gpu_arch, table.hipblaslt_version, ""),
+    CHECK(!findGemmLutTable(table.gpu_arch, cu, table.hipblaslt_version, ""),
           "another hipBLASLt revision gets no table");
-    CHECK(!findGemmLutTable("gfx0", table.hipblaslt_version,
+    CHECK(!findGemmLutTable("gfx0", cu, table.hipblaslt_version,
                             table.hipblaslt_revision),
           "another arch gets no table");
+    if (cu != 0)
+      CHECK(!findGemmLutTable(table.gpu_arch, cu + 1, table.hipblaslt_version,
+                              table.hipblaslt_revision),
+            "another CU count gets no table");
+    CHECK(findGemmLutTableAnyBuild(table.gpu_arch, cu) != nullptr,
+          "a table is found for its GPU with any hipBLASLt build");
 
     std::set<std::tuple<int64_t, int64_t, int64_t, int, int, int, int>> keys;
     for (size_t i = 0; i < table.count; ++i) {
