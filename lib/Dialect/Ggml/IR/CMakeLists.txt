@@ -7,6 +7,7 @@ add_library(GgmlDialectIR STATIC
   GgmlDialect.cpp
   GgmlMetadata.cpp
   GgmlOps.cpp
+  ops/AddId.cpp
   ops/Argsort.cpp
   ops/Concat.cpp
   ops/Elementwise.cpp
@@ -22,6 +23,7 @@ add_library(GgmlDialectIR STATIC
   ops/Rope.cpp
   ops/SetRows.cpp
   ops/SoftMax.cpp
+  ops/SparseAttention.cpp
   ops/SumRows.cpp
   ops/TopK.cpp
   ops/View.cpp)

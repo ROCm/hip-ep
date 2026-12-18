@@ -100,7 +100,9 @@ inline constexpr const char *kWrapTranspose = "wrap_transpose";
 inline constexpr const char *kWrapGather = "wrap_gather";
 inline constexpr const char *kWrapGatherFromFile = "wrap_gather_from_file";
 inline constexpr const char *kWrapGatherElements = "wrap_gather_elements";
-inline constexpr const char *kWrapTopK = "wrap_top_k";
+// New graphs call this. `wrap_top_k` keeps the previous signature so cached
+// and EPContext bitcode still resolves.
+inline constexpr const char *kWrapTopK = "wrap_top_k_kvalue";
 inline constexpr const char *kWrapRandomNormalLike = "wrap_random_normal_like";
 inline constexpr const char *kWrapArgMax = "wrap_arg_max";
 inline constexpr const char *kWrapScatterElements = "wrap_scatter_elements";
@@ -171,6 +173,7 @@ inline constexpr const char *kWrapKQuantMulMatIdSwigluQ8_1 =
     "wrap_kquant_mul_mat_id_swiglu_q8_1";
 inline constexpr const char *kWrapKQuantMulMatIdWeightedSumQ8_1 =
     "wrap_kquant_mul_mat_id_weighted_sum_q8_1";
+inline constexpr const char *kWrapKQuantGetRows = "wrap_kquant_get_rows";
 inline constexpr const char *kWrapGatedDeltaNetGgml =
     "wrap_gated_delta_net_ggml";
 inline constexpr const char *kWrapGatedDeltaNetGgmlCache =
@@ -181,6 +184,10 @@ inline constexpr const char *kWrapDynamicSparseAttention =
     "wrap_dynamic_sparse_attention";
 inline constexpr const char *kWrapSparseAttentionIndexer =
     "wrap_sparse_attention_indexer";
+inline constexpr const char *kWrapPackedSparseAttentionIndexer =
+    "wrap_packed_sparse_attention_indexer";
+inline constexpr const char *kWrapSparsePagedAttention =
+    "wrap_sparse_paged_attention";
 inline constexpr const char *kHipGetConstant = "hipdnn_ep_constant_get";
 inline constexpr const char *kWrapCausalConvWithState =
     "wrap_causal_conv_with_state";
@@ -247,6 +254,11 @@ inline constexpr const char *kHipReadbackI32 = "hipdnn_ep_readback_i32";
 // width into a host buffer (used by hip.readback_scalar for non-i32 scalars
 // such as the i64/f32/f16 operands of a data-dependent onnx.Range).
 inline constexpr const char *kHipReadbackScalar = "hipdnn_ep_readback_scalar";
+
+// Look up the session stream and wait for it (used by hip.stream_wait).
+inline constexpr const char *kHipStateGetStream = "hipdnn_ep_state_get_stream";
+inline constexpr const char *kHipStreamSynchronize =
+    "wrap_hipStreamSynchronize";
 
 // LLVM memref descriptor struct field indices.
 // Layout: { allocatedPtr, alignedPtr, offset, sizes[rank], strides[rank] }
@@ -655,6 +667,10 @@ void populateDynamicSparseAttentionLoweringPatterns(
     const LLVMTypeConverter &converter, RewritePatternSet &patterns);
 void populateSparseAttentionIndexerLoweringPatterns(
     const LLVMTypeConverter &converter, RewritePatternSet &patterns);
+void populatePackedSparseAttentionIndexerLoweringPatterns(
+    const LLVMTypeConverter &converter, RewritePatternSet &patterns);
+void populateSparsePagedAttentionLoweringPatterns(
+    const LLVMTypeConverter &converter, RewritePatternSet &patterns);
 void populateEqualLoweringPatterns(const LLVMTypeConverter &converter,
                                    RewritePatternSet &patterns);
 void populateOrLoweringPatterns(const LLVMTypeConverter &converter,
@@ -697,6 +713,7 @@ void populateReadbackDimLoweringPatterns(
     const DenseMap<Operation *, Value> &hostScalars);
 // hip.readback_scalar: generic synchronized host-readback of a single device
 // scalar of arbitrary element type (the i64/f32/f16 sibling of readback_dim).
+// Also lowers hip.stream_wait, the same synchronization without a readback.
 void populateReadbackScalarLoweringPatterns(
     const LLVMTypeConverter &converter, RewritePatternSet &patterns,
     const DenseMap<Operation *, Value> &hostScalars);

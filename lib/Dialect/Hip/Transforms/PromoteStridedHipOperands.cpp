@@ -27,6 +27,11 @@
 // descriptor, so its input keeps its layout. Promoting it would add the very
 // copy the op exists to avoid.
 //
+// hip.gated_delta_net reads f16 decay and beta from offset pointers and one
+// shared token stride. When both are f16 views that slice only the last axis
+// of contiguous buffers of the same width (e.g. the halves of one
+// [B, L, 2*Hv] projection), they are read in place.
+//
 // hip.concat reads each input from one offset-aware pointer, so a contiguous
 // view (one flat run with a descriptor offset) is read in place. Each strided
 // input still needs a copy before the kernel. The concat kernel launches once
@@ -68,6 +73,7 @@
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Interfaces/DestinationStyleOpInterface.h"
 
@@ -162,6 +168,58 @@ static bool isContiguousView(MemRefType type) {
          isContiguousRowMajor(type.getShape(), strides);
 }
 
+/// True if \p size is the full extent of dimension \p dim of \p source.
+static bool isFullExtent(OpFoldResult size, Value source, int64_t dim) {
+  auto sourceType = cast<MemRefType>(source.getType());
+  if (std::optional<int64_t> extent = getConstantIntValue(size))
+    return !sourceType.isDynamicDim(dim) &&
+           *extent == sourceType.getDimSize(dim);
+  auto value = llvm::dyn_cast_if_present<Value>(size);
+  if (!value)
+    return false;
+  if (auto dimOp = value.getDefiningOp<memref::DimOp>())
+    return dimOp.getSource() == source && dimOp.getConstantIndex() == dim;
+  // The size the buffer was allocated with. Only dynamic dimensions have an
+  // alloc operand.
+  if (auto alloc = source.getDefiningOp<memref::AllocOp>())
+    return sourceType.isDynamicDim(dim) &&
+           alloc.getDynamicSizes()[sourceType.getDynamicDimIndex(dim)] == value;
+  return false;
+}
+
+/// The width of the identity-layout buffer whose last axis \p gate slices
+/// with unit strides, or 0. Element (token, head) of such an f16 view sits at
+/// offset + token * width + head for the packed token index.
+static int64_t gateViewWidth(Value gate) {
+  auto subview = gate.getDefiningOp<memref::SubViewOp>();
+  if (!subview || !subview.getType().getElementType().isF16() ||
+      !subview.getSourceType().getLayout().isIdentity() ||
+      subview.getSourceType().getRank() != subview.getType().getRank() ||
+      !subview.hasUnitStride())
+    return 0;
+  const int64_t last = subview.getType().getRank() - 1;
+  SmallVector<OpFoldResult> offsets = subview.getMixedOffsets();
+  SmallVector<OpFoldResult> sizes = subview.getMixedSizes();
+  for (int64_t dim = 0; dim < last; ++dim) {
+    if (!isConstantIntValue(offsets[dim], 0) ||
+        !isFullExtent(sizes[dim], subview.getSource(), dim))
+      return 0;
+  }
+  const int64_t width = subview.getSourceType().getDimSize(last);
+  return ShapedType::isDynamic(width) ? 0 : width;
+}
+
+/// True for decay or beta of a hip.gated_delta_net whose two gates are both
+/// last-axis f16 views of buffers with the same width.
+static bool isGatedDeltaNetGateView(Operation *consumer, OpOperand &input) {
+  auto gdn = dyn_cast<GatedDeltaNetOp>(consumer);
+  if (!gdn ||
+      (&input != &gdn.getDecayMutable() && &input != &gdn.getBetaMutable()))
+    return false;
+  const int64_t width = gateViewWidth(gdn.getDecay());
+  return width != 0 && width == gateViewWidth(gdn.getBeta());
+}
+
 /// Rewrites \p concat to one memref.copy per input into its output slot when
 /// promoting its strided inputs would launch at least as many copies.
 static bool splitStridedConcat(ConcatOp concat) {
@@ -244,6 +302,8 @@ void PromoteStridedHipOperandsPass::runOnOperation() {
       if (!type || !isNonIdentityMemRef(type))
         continue;
       if (concat && isContiguousView(type))
+        continue;
+      if (isGatedDeltaNetGateView(consumer, *input))
         continue;
       // The Winograd conv reads its residual through pointer + offset, so a
       // contiguous view (a packed concat slot) needs no copy. Matched by

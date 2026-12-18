@@ -8,7 +8,7 @@ Softplus, Swish, com.microsoft QuickGelu, and fused SwiGLU."""
 
 import numpy as np
 import pytest
-from onnx import helper
+from onnx import TensorProto, helper
 
 from framework.comparator import compare_outputs
 from framework.onnx_utils import make_model_from_nodes, np_to_onnx_type
@@ -223,6 +223,66 @@ class TestSwish:
 
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=atol, rtol=rtol)
+
+
+class TestHardSwish:
+    """HardSwish(x) = x * max(0, min(1, x/6 + 0.5)), the MobileNetV3 h-swish
+    gate. ONNX opset 14. The inputs span both clamp regions: below -3 the gate
+    is 0, above 3 it is 1."""
+
+    @pytest.mark.parametrize("shape", [[1, 16, 14, 14], [4, 17]])
+    def test_hard_swish_f32(self, model_runner, shape):
+        model = _make_unary_model("HardSwish", np.float32, shape, opset=14)
+
+        rng = np.random.default_rng(37)
+        x = rng.uniform(-8, 8, shape).astype(np.float32)
+
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=1e-5, rtol=1e-5)
+
+    @pytest.mark.parametrize("shape", [[1, 16, 14, 14], [4, 17]])
+    def test_hard_swish_in_graph_f32(self, model_runner, shape):
+        """HardSwish fed by an Add and feeding a Mul, the shape it takes inside
+        a MobileNetV3 block. The single-node cases above do not exercise this:
+        a lone HardSwish takes a path that already worked, while a multi-node
+        graph only partitions onto the EP once HardSwish has a lowering."""
+        X = helper.make_tensor_value_info("X", TensorProto.FLOAT, shape)
+        B = helper.make_tensor_value_info("B", TensorProto.FLOAT, shape)
+        Y = helper.make_tensor_value_info("Y", TensorProto.FLOAT, shape)
+        nodes = [
+            helper.make_node("Add", ["X", "B"], ["a"]),
+            helper.make_node("HardSwish", ["a"], ["b"]),
+            helper.make_node("Mul", ["b", "X"], ["Y"]),
+        ]
+        model = make_model_from_nodes(nodes, [X, B], [Y], opset=14)
+
+        rng = np.random.default_rng(43)
+        x = rng.uniform(-8, 8, shape).astype(np.float32)
+        b = rng.uniform(-2, 2, shape).astype(np.float32)
+
+        actual, expected = model_runner.run_sample(model, [x, b])
+        compare_outputs(actual, expected, atol=1e-4, rtol=1e-4)
+
+    def test_hard_swish_f16(self, model_runner):
+        """The reference widens to f32 and casts back. ORT CPU's HardSwish
+        kernel is float-only, so an f16 graph has no CPU reference of its own."""
+        shape = [1, 16, 14, 14]
+        model = _make_unary_model("HardSwish", np.float16, shape, opset=14)
+
+        to_f32 = helper.make_node("Cast", ["X"], ["x32"], to=TensorProto.FLOAT)
+        swish = helper.make_node("HardSwish", ["x32"], ["y32"])
+        to_f16 = helper.make_node("Cast", ["y32"], ["Y"], to=TensorProto.FLOAT16)
+        X = helper.make_tensor_value_info("X", TensorProto.FLOAT16, shape)
+        Y = helper.make_tensor_value_info("Y", TensorProto.FLOAT16, shape)
+        reference = make_model_from_nodes([to_f32, swish, to_f16], [X], [Y], opset=14)
+
+        rng = np.random.default_rng(41)
+        x = rng.uniform(-8, 8, shape).astype(np.float16)
+
+        actual, expected = model_runner.run_sample(
+            model, [x], reference_model=reference
+        )
+        compare_outputs(actual, expected, atol=1e-3, rtol=4e-3)
 
 
 def _make_quick_gelu_model(dtype, shape: list[int], alpha=None):

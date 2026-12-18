@@ -9,6 +9,9 @@
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Pass/PassOptions.h"
 
+#include <string>
+#include <vector>
+
 namespace morphizen {
 class FileSystem;
 } // namespace morphizen
@@ -90,6 +93,16 @@ struct HipToLLVMPipelineOptions
 void buildOnnxToHipPipelineTail(OpPassManager &pm,
                                 const OnnxToHipPipelineOptions &options,
                                 morphizen::FileSystem *fs = nullptr);
+
+/// Block encodings (GGUF names) the compiler lowers through
+/// `hip.matmul_packed`: those an enabled compiler backend compiles ahead of
+/// time. Empty when no such backend is built.
+std::vector<std::string> getPackedMatmulEncodings();
+
+/// Identity of the compiled-in compiler backends (for example the Loom
+/// package hash). Part of the compiler identity used by compiled-graph
+/// caches; empty when no backend is built.
+std::string getCompilerBackendIdentity();
 
 #ifdef HIPDNN_EP_BUILD_GGML
 /// ggml graphs (HIPDNN_EP_BUILD_GGML): a module of the ggml dialect, as a

@@ -244,7 +244,9 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
             ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/gqa/gqa_autotune.h
             ${CMAKE_CURRENT_SOURCE_DIR}/real/zp_unpack_cache.h
             ${CMAKE_CURRENT_SOURCE_DIR}/real/qmoe_expert_cache.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/real/qmoe_lcnu.h
             ${CMAKE_CURRENT_SOURCE_DIR}/real/kquant_contract.h
+            ${HIP_EP_RUNTIME_COMPONENT_DEPENDS}
             ${CMAKE_SOURCE_DIR}/include/hip/kquant_abi.h
             ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/include/hip_custom_kernels.h)
     else()
@@ -326,6 +328,15 @@ if(NOT BUILD_MOCK_RUNTIME)
     compile_to_bitcode(real/power.cpp runtime_power.bc)
     compile_to_bitcode(real/matmul.cpp runtime_matmul.bc)
     compile_to_bitcode(real/rocmlir.cpp runtime_rocmlir.bc)
+    # Compiler backends' runtime sources (HIP_EP_RUNTIME_COMPONENTS,
+    # lib/CMakeLists.txt).
+    set(_runtime_component_modules "")
+    foreach(_component IN LISTS HIP_EP_RUNTIME_COMPONENTS)
+        get_filename_component(_component_name "${_component}" NAME_WE)
+        compile_to_bitcode(${_component} runtime_${_component_name}.bc)
+        list(APPEND _runtime_component_modules
+            ${CMAKE_CURRENT_BINARY_DIR}/runtime_${_component_name}.bc)
+    endforeach()
     compile_to_bitcode(real/activation.cpp runtime_activation.bc)
     compile_to_bitcode(real/trilu.cpp runtime_trilu.bc)
     compile_to_bitcode(real/bias_gelu.cpp runtime_bias_gelu.bc)
@@ -377,6 +388,10 @@ if(NOT BUILD_MOCK_RUNTIME)
                        runtime_dynamic_sparse_attention.bc)
     compile_to_bitcode(real/sparse_attention_indexer.cpp
                        runtime_sparse_attention_indexer.bc)
+    compile_to_bitcode(real/packed_sparse_attention_indexer.cpp
+                       runtime_packed_sparse_attention_indexer.bc)
+    compile_to_bitcode(real/sparse_paged_attention.cpp
+                       runtime_sparse_paged_attention.bc)
     compile_to_bitcode(real/transpose.cpp runtime_transpose.bc)
     compile_to_bitcode(real/abs.cpp runtime_abs.bc)
     compile_to_bitcode(real/neg.cpp runtime_neg.bc)
@@ -442,6 +457,7 @@ if(NOT BUILD_MOCK_RUNTIME)
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_power.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_matmul.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_rocmlir.bc
+        ${_runtime_component_modules}
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_activation.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_trilu.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_bias_gelu.bc
@@ -489,6 +505,8 @@ if(NOT BUILD_MOCK_RUNTIME)
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_gated_delta_net.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_dynamic_sparse_attention.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_sparse_attention_indexer.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_packed_sparse_attention_indexer.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_sparse_paged_attention.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_transpose.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_abs.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_neg.bc

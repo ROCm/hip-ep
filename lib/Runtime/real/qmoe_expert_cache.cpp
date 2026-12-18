@@ -3,6 +3,7 @@
  * Licensed under the MIT License.
  */
 #include "qmoe_expert_cache.h"
+#include "qmoe_lcnu.h"
 
 #include "../hipdnn_ep_runtime.h"
 #include "../runtime_state_internal.h"
@@ -13,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <vector>
 
 #ifdef _WIN32
@@ -155,33 +157,7 @@ struct Pool {
   void *base = nullptr;
   char *seg[kSegments] = {};
   std::vector<int64_t> owner; // slot -> node * num_experts + expert, or -1
-  std::vector<uint64_t> stamp;
-  std::vector<int32_t> prev, next; // LRU list, head = most recently used
-  int32_t head = -1, tail = -1;
-
-  void unlink(int32_t s) {
-    if (prev[s] >= 0) {
-      next[prev[s]] = next[s];
-    } else {
-      head = next[s];
-    }
-    if (next[s] >= 0) {
-      prev[next[s]] = prev[s];
-    } else {
-      tail = prev[s];
-    }
-  }
-  void pushFront(int32_t s) {
-    prev[s] = -1;
-    next[s] = head;
-    if (head >= 0) {
-      prev[head] = s;
-    }
-    head = s;
-    if (tail < 0) {
-      tail = s;
-    }
-  }
+  std::vector<int32_t> free_slots;
 };
 
 struct Cache;
@@ -204,7 +180,9 @@ struct Cache {
   std::vector<int32_t> key_slot;
   std::vector<PrepareCtx> node_ctx;
   std::vector<QMoEExpertHook> node_hook;
-  uint64_t call = 0;
+  std::optional<hipdnn_ep::QMoELayerCycleNextUse> eviction;
+  std::vector<int32_t> demand, victims;
+  std::vector<uint8_t> demanded;
 
   // All experts fit: each node uploads its whole tables once and runs
   // without the slot hook, so there is no per-call readback.
@@ -399,6 +377,11 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
   c->node_pool.resize(num_nodes);
   if (!c->resident) {
     c->key_slot.assign(all, -1);
+    c->eviction.emplace(num_nodes, num_experts, kMaxPoolSlots);
+    c->demand.reserve(num_experts);
+    c->demanded.resize(num_experts);
+    c->victims.reserve(num_experts);
+    c->misses.reserve(num_experts);
   }
   c->pools.resize(n_pools);
   int64_t node = 0;
@@ -429,11 +412,9 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
       cursor += alignUp(static_cast<size_t>(pool.slots * c->seg_bytes[j]));
     }
     pool.owner.assign(pool.slots, -1);
-    pool.stamp.assign(pool.slots, 0);
-    pool.prev.assign(pool.slots, -1);
-    pool.next.assign(pool.slots, -1);
+    pool.free_slots.reserve(pool.slots);
     for (int32_t s = static_cast<int32_t>(pool.slots) - 1; s >= 0; --s) {
-      pool.pushFront(s);
+      pool.free_slots.push_back(s);
     }
   }
   if (!c->resident) {
@@ -628,39 +609,53 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
     return -1;
   }
 
-  const uint64_t call = ++c->call;
   const int64_t E = c->num_experts;
+  const int64_t base = node * E;
+  c->demand.clear();
+  std::fill(c->demanded.begin(), c->demanded.end(), 0);
+  size_t missing = 0;
   for (int64_t r = 0; r < routes; ++r) {
     const int32_t e = c->host_idx[r];
-    if (e < 0 || e >= E) {
-      c->host_idx[r] = INT32_MAX;
+    if (e < 0 || e >= E || c->demanded[e]) {
       continue;
     }
-    const int64_t key = node * E + e;
-    int32_t s = c->key_slot[key];
-    if (s >= 0) {
-      pool.stamp[s] = call;
-    } else {
-      s = pool.tail;
-      while (s >= 0 && pool.stamp[s] == call) {
-        s = pool.prev[s];
-      }
-      if (s < 0) {
-        fprintf(stderr, "[QMoE offload] no free slot for node %lld\n",
-                (long long)node);
-        return -1;
-      }
-      if (pool.owner[s] >= 0) {
-        c->key_slot[pool.owner[s]] = -1;
-      }
-      pool.owner[s] = key;
-      pool.stamp[s] = call;
-      c->key_slot[key] = s;
-      c->misses.push_back({s, e});
+    c->demanded[e] = 1;
+    c->demand.push_back(e);
+    missing += c->key_slot[base + e] < 0;
+  }
+
+  // The slot hook knows the row count. A single row supplies decode
+  // evidence, while multi-row calls still advance the layer visit clock.
+  c->eviction->observe(node, k, num_tokens == 1, c->demand);
+  const size_t evictions = missing - std::min(missing, pool.free_slots.size());
+  if (!c->eviction->selectVictims(node, k, pool.owner, c->demanded, evictions,
+                                  c->victims)) {
+    fprintf(stderr, "[QMoE offload] no free slot for node %lld\n",
+            (long long)node);
+    return -1;
+  }
+
+  size_t victim = 0;
+  for (int32_t e : c->demand) {
+    const int64_t key = base + e;
+    if (c->key_slot[key] >= 0) {
+      continue;
     }
-    pool.unlink(s);
-    pool.pushFront(s);
-    c->host_idx[r] = s;
+    int32_t s;
+    if (!pool.free_slots.empty()) {
+      s = pool.free_slots.back();
+      pool.free_slots.pop_back();
+    } else {
+      s = c->victims[victim++];
+      c->key_slot[pool.owner[s]] = -1;
+    }
+    pool.owner[s] = key;
+    c->key_slot[key] = s;
+    c->misses.push_back({s, e});
+  }
+  for (int64_t r = 0; r < routes; ++r) {
+    const int32_t e = c->host_idx[r];
+    c->host_idx[r] = (e >= 0 && e < E) ? c->key_slot[base + e] : INT32_MAX;
   }
 
   if (!c->misses.empty() && loadMisses(state, c, node, pool, stream) != 0) {
@@ -694,6 +689,7 @@ int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
     for (const auto &[slot, expert] : c->misses) {
       c->key_slot[ctx->node * c->num_experts + expert] = -1;
       pool.owner[slot] = -1;
+      pool.free_slots.push_back(slot);
     }
     c->misses.clear();
   }
