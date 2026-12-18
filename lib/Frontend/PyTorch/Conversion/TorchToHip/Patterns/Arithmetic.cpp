@@ -304,9 +304,12 @@ class ScalarLowering : public OpConversionPattern<TorchOp> {
     FloatAttr scalar;
     if (auto integer =
             op.getOther().template getDefiningOp<Torch::ConstantIntOp>()) {
-      const auto &data = integer.getValueAttr().getValue();
-      scalar = rewriter.getFloatAttr(arithmeticType,
-                                     data.roundToDouble(/*isSigned=*/true));
+      // Convert straight to the arithmetic type: rounding through double first
+      // would round twice and can differ from PyTorch's single rounding.
+      APFloat value(cast<FloatType>(arithmeticType).getFloatSemantics());
+      value.convertFromAPInt(integer.getValueAttr().getValue(),
+                             /*IsSigned=*/true, APFloat::rmNearestTiesToEven);
+      scalar = rewriter.getFloatAttr(arithmeticType, value);
     } else if (auto floating =
                    op.getOther()
                        .template getDefiningOp<Torch::ConstantFloatOp>()) {

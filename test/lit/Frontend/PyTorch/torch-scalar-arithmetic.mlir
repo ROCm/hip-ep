@@ -183,3 +183,18 @@ module {
     return %r : !torch.vtensor<[2,3,6,4,5],f32>
   }
 }
+
+// -----
+
+// An integer scalar is rounded once to f32. 4611686293305294849 is 2^62 plus
+// just over half an f32 ulp (2^39), so it must round up to 2^62 + 2^39; going
+// through double first would tie and round back down to 2^62.
+// CHECK-LABEL: func.func @int_scalar_single_rounding
+// CHECK: hip.constant {value = dense<4.61168657E+18> : tensor<f32>}
+module {
+  func.func @int_scalar_single_rounding(%x: !torch.vtensor<[2,3],f32>) -> !torch.vtensor<[2,3],f32> {
+    %big = torch.constant.int 4611686293305294849
+    %m = torch.aten.mul.Scalar %x, %big : !torch.vtensor<[2,3],f32>, !torch.int -> !torch.vtensor<[2,3],f32>
+    return %m : !torch.vtensor<[2,3],f32>
+  }
+}
