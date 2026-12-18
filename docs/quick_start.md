@@ -263,8 +263,9 @@ git submodule update --init --recursive
 > match those for byte-for-byte reproducibility. `OGA_PR_PATCHES` currently
 > lists the open OGA pull requests 3031, 3032 and 3033, which add the paged
 > Engine on the AMDGPU provider, `engine_benchmark` decode scenarios and packed
-> vision for the paged Engine. It also lists 3058, which adds the
-> `nemotron_h_omni` model type, and 3085, which moves OGA's
+> vision for the paged Engine. It also lists 3097, which adds the
+> `nemotron_h_omni` model type on `rel-0.20.0` (the same change as 3058 on
+> `main`, whose diff does not apply to the tag), and 3085, which moves OGA's
 > onnxruntime-extensions pin in `cmake/deps.txt` to a commit whose
 > chat-template engine supports `str.replace`, `str.join` and substring `in`.
 > hip-ep does not pin onnxruntime-extensions itself; it follows OGA's
