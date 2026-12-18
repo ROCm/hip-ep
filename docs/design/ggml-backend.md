@@ -287,6 +287,17 @@ of each range's rows of the weight (`row_offset`), read in place, so no part is
 copied out of the product and the gate-up halves fuse with their GLU
 (`KQuantSwiGluFusion.cpp`).
 
+A view is a strided read of the nearest dense value of its chain, which GGML
+measures its offset from whatever views led to it (`LayoutConversion.cpp`).
+Where its dimensions step along the root's own - a plane of the routes'
+products, a cache's first rows, a row's last columns, a token's row - it is a
+slice of the root, split where a dimension of the view steps inside one of the
+root's (the heads of a row); where its strides nest otherwise (the states a
+scan packs after its rows, read as heads), a slice of the root's elements;
+otherwise (windows that overlap, a transposing read) `hip.strided_gather`
+copies its elements. A start or extent that varies with the request is read
+off the input that carries its symbol.
+
 ## Checking it
 
 | test | |
