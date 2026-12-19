@@ -322,6 +322,10 @@ bool ShapeSolver::fixInputProducts() {
     Expr linear = constant(0);
     SmallVector<StringRef> multiplied;
     bool numbers = true;
+    // Products on both sides may cancel (w * t = w * t): only products on
+    // one side equal to a positive number on the other fix their inputs.
+    std::optional<int64_t> side;
+    bool oneSide = true;
     for (auto [sum, sign] :
          {std::make_pair(ArrayRef<Product>(equation.lhs), int64_t{1}),
           std::make_pair(ArrayRef<Product>(equation.rhs), int64_t{-1})}) {
@@ -330,6 +334,8 @@ bool ShapeSolver::fixInputProducts() {
           linear = local.add(linear, local.scale(*made, sign));
           continue;
         }
+        oneSide = oneSide && (!side || *side == sign);
+        side = sign;
         for (const Expr &factor : product)
           for (const auto &[name, coefficient] : resolve(factor).terms) {
             auto unknown = unknowns.find(name);
@@ -340,7 +346,9 @@ bool ShapeSolver::fixInputProducts() {
           }
       }
     }
-    if (numbers && !local.hasFailure() && linear.isConstant())
+    if (numbers && oneSide && side && !local.hasFailure() &&
+        linear.isConstant() &&
+        (*side > 0 ? linear.offset < 0 : linear.offset > 0))
       inputs.append(multiplied);
   }
   bool any = false;

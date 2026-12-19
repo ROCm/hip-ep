@@ -14,6 +14,7 @@
 // RUN: hip-mlir-opt %t/kept.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=KEPT
 // RUN: hip-mlir-opt %t/kept-all.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=FULL
 // RUN: hip-mlir-opt %t/window.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=WINDOW
+// RUN: hip-mlir-opt %t/copy.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=COPY
 
 //--- derive.mlir
 // The capture ran four tokens through a two-wide embedding of eight rows and
@@ -507,5 +508,29 @@ func.func @main_graph(
     ggml.value_id = 3 : i64
   } : (tensor<1x1x8x4xf32, #mask>, tensor<1x1x8x4xf32, #mask>) -> tensor<1x1x8x4xf32, #mask>
   return %sum : tensor<1x1x8x4xf32, #mask>
+}
+}
+
+//--- copy.mlir
+// Inferring, a copy between two inputs of one shape: as many elements on
+// both sides, and each extent its counterpart's - which says nothing of
+// what either is. The width and the tokens stay two classes.
+
+// COPY: ggml.inferred = {g0 = "g0", g1 = "g1", g2 = "g0", g3 = "g1"}
+
+#rows = #ggml.layout<ne = [64, 6, 1, 1], nb = [4, 256, 1536, 1536], offset = 0>
+
+module attributes {ggml.infer_symbols, ggml.symbols = [
+    {name = "g0", inputs = [{input = "src", dimension = 0 : i64}]},
+    {name = "g1", inputs = [{input = "src", dimension = 1 : i64}]},
+    {name = "g2", inputs = [{input = "dst", dimension = 0 : i64}]},
+    {name = "g3", inputs = [{input = "dst", dimension = 1 : i64}]}]} {
+func.func @main_graph(
+    %src: tensor<1x1x6x64xf32, #rows> {ggml.source_name = "src", ggml.value_id = 0 : i64},
+    %dst: tensor<1x1x6x64xf32, #rows> {ggml.source_name = "dst", ggml.value_id = 1 : i64})
+    -> tensor<1x1x6x64xf32, #rows> {
+  %copied = "ggml.cpy"(%src, %dst) {ggml.value_id = 2 : i64}
+      : (tensor<1x1x6x64xf32, #rows>, tensor<1x1x6x64xf32, #rows>) -> tensor<1x1x6x64xf32, #rows>
+  return %copied : tensor<1x1x6x64xf32, #rows>
 }
 }
