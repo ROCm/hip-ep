@@ -224,8 +224,10 @@ void addRocMlirFusionReportPass(OpPassManager &pm, llvm::StringRef reportPath);
 /// with "auto" the row gate, decide which tensors go NHWC, not a size floor.
 constexpr int64_t kRocMlirChannelsLastGatedMinSpatial = 2;
 
-/// HIPDNN_EP_ROCMLIR_CHANNELS_LAST as the provider reads it. Unset, empty, "0"
-/// and "off" keep NCHW: the module is the one built without the pass. "1" and
+/// HIPDNN_EP_ROCMLIR_CHANNELS_LAST as the provider reads it. The provider
+/// takes "1" when the variable is unset and the arch's parameter set has
+/// layoutDefaultOn (ConvLayoutParams.h), else "0". Empty, "0" and "off" keep
+/// NCHW: the module is the one built without the pass. "1" and
 /// "on" turn the layout on: every tensor the pass's rules qualify is stored
 /// NHWC, and a kernel without a tuned row is searched at session creation
 /// like any other ("force" is the same; "force:<n>" / "<n>", n >= 2, also set
@@ -241,14 +243,6 @@ struct RocMlirChannelsLastSetting {
 };
 RocMlirChannelsLastSetting
 parseRocMlirChannelsLastSetting(llvm::StringRef value);
-
-/// HIPDNN_EP_ROCMLIR_KYXC as the provider reads it: whether a convolution that
-/// reads an NHWC tensor also takes its constant filter KYXC. Unset: on (with
-/// the row gate, a reader keeps its KCYX filter when its KYXC key has no
-/// row). "0" / "off": off. Anything else: on. Always off when channels-last
-/// is off.
-bool parseRocMlirKyxcFilters(llvm::StringRef value,
-                             const RocMlirChannelsLastSetting &channelsLast);
 
 struct RocMlirFusionPipelineOptions
     : PassPipelineOptions<RocMlirFusionPipelineOptions> {

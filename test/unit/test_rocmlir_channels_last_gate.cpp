@@ -173,14 +173,6 @@ void checkSetting(llvm::StringRef value, int64_t minSpatial, bool gated,
                  : ", not gated"));
 }
 
-void checkKyxc(llvm::StringRef kyxc, llvm::StringRef channelsLast, bool want) {
-  const bool got = mlir::hip::parseRocMlirKyxcFilters(
-      kyxc, mlir::hip::parseRocMlirChannelsLastSetting(channelsLast));
-  check(got == want, "KYXC='" + kyxc.str() + "' with CHANNELS_LAST='" +
-                         channelsLast.str() + "' -> " +
-                         (got ? "KYXC" : "OIHW"));
-}
-
 #if HIP_TEST_AUTOTUNE_AVAILABLE
 std::string tableJson(llvm::StringRef arch,
                       const std::vector<std::string> &problems) {
@@ -244,18 +236,6 @@ int main() {
   checkSetting("junk", 0, false);
   // KYXC follows the gate unless set: the table decides per key. Never
   // without channels-last.
-  checkKyxc("", "", false);
-  checkKyxc("1", "", false);
-  checkKyxc("", "auto", true);
-  checkKyxc("", "auto-model", true);
-  checkKyxc("", "auto:0", false);
-  checkKyxc("", "256", true);
-  checkKyxc("", "1", true);
-  checkKyxc("1", "256", true);
-  checkKyxc(" 1 ", "auto", true);
-  checkKyxc("0", "auto", false);
-  checkKyxc("OFF", "auto", false);
-  checkKyxc("no", "256", false);
 
   mlir::MLIRContext context;
   mlir::DialectRegistry registry;

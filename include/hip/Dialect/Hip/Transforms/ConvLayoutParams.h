@@ -6,10 +6,12 @@
 //===- ConvLayoutParams.h - Per-arch data of the conv rules ---------------===//
 //
 // The fitted values of the Winograd and channels-last rules, one parameter
-// set per arch: the gate lists, the Winograd load list and the instance
-// threshold. The passes and the driver hold no number of their own; they
-// find the set of the arch (findConvLayoutParams) and evaluate it. An arch
-// without a set takes convLayoutParamsNone(), never a neighbour's values.
+// set per arch: whether the layout and Winograd are on by default, the
+// Winograd forms validated on the arch, the gate lists, the Winograd load
+// list and the instance threshold. The passes and the driver hold no number
+// of their own; they find the set of the arch (findConvLayoutParams) and
+// evaluate it. An arch without a set takes convLayoutParamsNone(), never a
+// neighbour's values.
 //
 //===----------------------------------------------------------------------===//
 
@@ -35,6 +37,22 @@ struct GateTableEntry {
   bool winograd;
 };
 
+/// The forms of the Winograd kernel beside the general channels-first one.
+/// A form is used on an arch only after the numeric suites passed there.
+enum WinogradForm : unsigned {
+  /// The result stored channels-last.
+  kWinogradFormStore = 1u << 0,
+  /// The input loaded channels-last (by the load list, wLoad).
+  kWinogradFormLoad = 1u << 1,
+  /// A DepthToSpace source read in place, channels-last.
+  kWinogradFormViewD2s = 1u << 2,
+  /// The source of a nearest 2x upsample read in place.
+  kWinogradFormViewUp2 = 1u << 3,
+  /// A channels-first conv with an odd H or W runs the odd shape class
+  /// (bit-identical to the general instance).
+  kWinogradFormOddClass = 1u << 4,
+};
+
 struct ConvLayoutParams {
   /// What an arch name is matched with: a full name ("gfx1151") or a family
   /// ("gfx115x", "gfx11").
@@ -44,6 +62,11 @@ struct ConvLayoutParams {
   std::string fit;
   /// Winograd is on when HIPDNN_EP_WINOGRAD is unset.
   bool winogradDefaultOn = false;
+  /// The channels-last layout is on when HIPDNN_EP_ROCMLIR_CHANNELS_LAST is
+  /// unset.
+  bool layoutDefaultOn = false;
+  /// The Winograd forms (WinogradForm bits) the layout uses on this arch.
+  unsigned winogradForms = 0;
 
   /// The gate against a channels-first rocMLIR conv; the only gate list read
   /// when the channels-last layout is off.
@@ -51,8 +74,9 @@ struct ConvLayoutParams {
   /// With the layout on, the gate of a conv that stays channels-first.
   /// Absent: gateCF.
   std::optional<ClauseList> gateCFFit;
-  /// With the layout on, the gate of a conv that reads channels-last.
-  /// Absent: the channels-first list in force.
+  /// With the layout on, the gate of a conv that can read channels-last
+  /// (not one whose input is known to stay channels-first). Absent: the
+  /// channels-first list in force.
   std::optional<ClauseList> gateCL;
   std::vector<GateTableEntry> gateTable;
 
@@ -84,7 +108,7 @@ findConvLayoutParams(llvm::StringRef arch,
 const ConvLayoutParams &findConvLayoutParams(llvm::StringRef arch);
 
 /// The gate of hip-winograd-conv: whether the Winograd kernel runs the conv.
-/// \p channelsLast: the rocMLIR conv it competes with would read
+/// \p channelsLast: the rocMLIR conv it competes with can read
 /// channels-last. \p layoutOn: the channels-last layout is on for this
 /// compile.
 bool winogradGate(const ConvLayoutParams &params, const ConvShape &shape,

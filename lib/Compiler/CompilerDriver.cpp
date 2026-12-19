@@ -216,10 +216,14 @@ void dumpModuleText(mlir::ModuleOp module, llvm::StringRef label,
 // autotune (HIP_ROCMLIR_SKIP_BENCHMARKING), or a tuning type, under which the
 // tables are not read for hits.
 mlir::hip::RocMlirChannelsLastSetting
-channelsLastSetting(const RocMlirSettings &settings) {
+channelsLastSetting(const RocMlirSettings &settings, llvm::StringRef arch) {
+  // Unset: on where the arch's parameter set says so (layoutDefaultOn), as
+  // the value 1; an arch without a fitted set stays channels-first.
+  std::string value = hip_get_env("HIPDNN_EP_ROCMLIR_CHANNELS_LAST");
+  if (value.empty())
+    value = mlir::hip::findConvLayoutParams(arch).layoutDefaultOn ? "1" : "0";
   mlir::hip::RocMlirChannelsLastSetting setting =
-      mlir::hip::parseRocMlirChannelsLastSetting(
-          hip_get_env("HIPDNN_EP_ROCMLIR_CHANNELS_LAST"));
+      mlir::hip::parseRocMlirChannelsLastSetting(value);
   mlir::hip::AutotuneSpace space;
   if (setting.gated && (!mlir::hip::rocMlirAutotuneSpace(settings, space) ||
                         mlir::hip::rocMlirTuningTypeProvided(settings)))
@@ -230,198 +234,72 @@ channelsLastSetting(const RocMlirSettings &settings) {
 // The parts of the channels-last layout of one compile.
 //
 // HIPDNN_EP_ROCMLIR_CHANNELS_LAST is the one switch: when the layout is on,
-// every part below is on with the value its rule was fitted to. The variable
-// named with each part is a debug and test override: unset, the part follows
-// the switch; set, it takes that value. The Winograd parts need Winograd.
+// every part below is on with the value its rule was fitted to, and nothing
+// else selects a part. The Winograd parts need Winograd, and each Winograd
+// form needs the arch's parameter set to list it (winogradForms): an arch
+// without a set keeps its Winograd convs channels-first.
 struct LayoutFeatures {
-  // HIPDNN_EP_WINOGRAD_NHWC (0 / 1): a Winograd conv that only convolution
-  // kernels read stores channels-last, so it starts a chain.
+  // A Winograd conv that only convolution kernels read stores channels-last,
+  // so it starts a chain.
   bool winogradStore = false;
   // The parameter set of the arch (ConvLayoutParams.h): its key and its fit.
   // The Winograd gate, the Winograd load and the instance choice read it.
   std::string layoutParams = "none";
   std::string layoutParamsFit;
-  // HIPDNN_EP_WINOGRAD_NHWC_LOAD ("default": the load list of the parameter
-  // set; 0: off; <channels>[:all], for measurements: a channel limit alone,
-  // behind a producer that is not a Winograd conv, or with ":all" behind
-  // any): the Winograd convs that load a channels-last input, as
-  // hip-rocmlir-channels-last's winograd-load option ("off", "params",
-  // "<channels>[:all]").
+  // The Winograd convs that load a channels-last input, as
+  // hip-rocmlir-channels-last's winograd-load option: "params" (the load
+  // list of the parameter set) or "off".
   std::string winogradLoad = "off";
-  // HIPDNN_EP_WINOGRAD_LAYOUT_GATE (0 / 1): the Winograd-or-direct gate
-  // reads the lists of the parameter set for the channels-last layout
-  // instead of its channels-first list alone.
-  bool winogradLayoutGate = false;
-  // The layout and Winograd are both on: the parts above follow the
-  // parameter set unless their variable is set.
+  // The layout and Winograd are both on: the Winograd-or-direct gate reads
+  // the lists of the parameter set for the channels-last layout.
   bool winogradLayout = false;
-  // HIPDNN_EP_WINOGRAD_ODD_CLASS (0 / 1, default 0; a measurement override,
-  // not part of the switch): a Winograd conv with an odd H or W whose input
-  // and output stay channels-first runs the odd-class instance instead of
-  // the general one (WinogradConvOp's odd_class).
+  // A Winograd conv with an odd H or W whose input and output stay
+  // channels-first runs the odd-class instance instead of the general one
+  // (WinogradConvOp's odd_class).
   bool winogradOddClass = false;
-  // HIPDNN_EP_ROCMLIR_CL_CARRIERS (a list of pad, resize, pool, view; "all";
-  // 0): the ops that carry a channels-last tensor instead of ending the
-  // chain; "view" is the absorbed nearest-upsample view of a reader.
-  bool padCarrier = false;
-  bool resizeCarrier = false;
-  bool poolCarrier = false;
-  bool commuteViews = false;
-  // HIPDNN_EP_WINOGRAD_VIEW (a list of d2s, up2, linear; "all"; 0): the conv
-  // inputs a Winograd kernel reads in place from the source of a view. d2s
-  // (a DepthToSpace source stored channels-last) needs the layout; up2 (a
-  // nearest 2x upsample) and linear (a resize that is not a repeat view
-  // counts as a producer) do not. linear is not part of the switch: it has
-  // no measurement yet.
+  // The conv inputs a Winograd kernel reads in place from the source of a
+  // view: a DepthToSpace source stored channels-last (d2s), the source of a
+  // nearest 2x upsample (up2).
   bool viewD2s = false;
   bool viewUp2 = false;
-  bool viewLinear = false;
-  // The concat split: a conv that alone reads a two-input channel concat
-  // runs as one conv per input, each reading its producer directly.
-  // HIPDNN_EP_ROCMLIR_CONCAT_SPLIT=0 turns it off (debug only); any other
-  // value turns it on without the switch.
-  bool concatSplit = false;
-  // The structural conv merges: the sum of two convs runs as one conv over
-  // the concat of their inputs, and a conv that several kernels read, or
-  // that a concat copies, joins the merged group of the convs on its input.
-  // Part of the switch. HIPDNN_EP_ROCMLIR_CONV_FUSION=0 turns them off: a
-  // debug override for A/B runs, not a user setting.
-  bool convFusion = false;
+  // The structural parts, on with the layout on every arch: KYXC filters,
+  // the ops that carry a channels-last tensor (pad, resize, tiling pool, the
+  // absorbed nearest-upsample view of a reader), the concat split and the
+  // conv merges around an add and a concat.
+  bool structural = false;
 
   // hip-winograd-conv's view-read option.
   std::string viewReadKinds() const {
     std::string kinds;
-    for (auto [on, name] : {std::pair<bool, const char *>{viewD2s, "d2s"},
-                            {viewUp2, "up2"},
-                            {viewLinear, "linear"}})
+    for (auto [on, name] :
+         {std::pair<bool, const char *>{viewD2s, "d2s"}, {viewUp2, "up2"}})
       if (on)
         kinds += (kinds.empty() ? "" : ",") + std::string(name);
     return kinds;
   }
-  // The artifact target suffix: every part changes the module.
+  // The artifact target suffix: the parameter set decides the gate, the
+  // forms and the load, so its key and fit name the module.
   std::string tag() const {
-    std::string text;
-    if (winogradStore)
-      text += "+wnhwc";
-    if (winogradOddClass)
-      text += "+wodd";
-    // The parameter set decides the gate and the load: its key and fit
-    // name them. An override adds its own text.
-    if (winogradLayout) {
-      text += "+lp=" + layoutParams + "." + layoutParamsFit;
-      if (!winogradLayoutGate)
-        text += "+wgate=0";
-      if (winogradLoad != "params") {
-        std::string load = winogradLoad == "off" ? "0" : winogradLoad;
-        std::replace(load.begin(), load.end(), ':', '.');
-        text += "+wload=" + load;
-      }
-    }
-    std::string carriers;
-    for (auto [on, name] : {std::pair<bool, const char *>{padCarrier, "pad"},
-                            {resizeCarrier, "resize"},
-                            {poolCarrier, "pool"},
-                            {commuteViews, "view"}})
-      if (on)
-        carriers += (carriers.empty() ? "" : ".") + std::string(name);
-    if (!carriers.empty())
-      text += "+clc=" + carriers;
-    if (std::string kinds = viewReadKinds(); !kinds.empty()) {
-      std::replace(kinds.begin(), kinds.end(), ',', '.');
-      text += "+wview=" + kinds;
-    }
-    if (concatSplit)
-      text += "+csplit";
-    if (convFusion)
-      text += "+cfuse";
-    return text;
+    return winogradLayout ? "+lp=" + layoutParams + "." + layoutParamsFit : "";
   }
 };
-
-// The value of a list variable: whether `name` is in it ("1" and "all" name
-// every kind).
-bool listNames(llvm::StringRef list, llvm::StringRef name) {
-  llvm::SmallVector<llvm::StringRef, 4> items;
-  list.split(items, ',', -1, /*KeepEmpty=*/false);
-  return llvm::any_of(items, [&](llvm::StringRef item) {
-    item = item.trim();
-    return item == "1" || item.equals_insensitive("all") ||
-           item.equals_insensitive(name);
-  });
-}
-
-bool isOffValue(llvm::StringRef value) {
-  value = value.trim();
-  return value.empty() || value == "0" || value.equals_insensitive("off") ||
-         value.equals_insensitive("false") || value.equals_insensitive("no");
-}
 
 // \p layout: the channels-last layout is on. \p winograd: Winograd is on.
 // \p params: the parameter set of the arch.
 LayoutFeatures layoutFeatures(bool layout, bool winograd,
                               const mlir::hip::ConvLayoutParams &params) {
   LayoutFeatures features;
-  std::string value;
-
-  features.winogradStore = layout && winograd;
-  if (hip_env_lookup("HIPDNN_EP_WINOGRAD_NHWC", value))
-    features.winogradStore = layout && winograd && !isOffValue(value);
-
-  features.winogradOddClass =
-      winograd && hip_env_lookup("HIPDNN_EP_WINOGRAD_ODD_CLASS", value) &&
-      !isOffValue(value);
-
   features.layoutParams = params.key;
   features.layoutParamsFit = params.fit;
   features.winogradLayout = layout && winograd;
-
-  features.winogradLoad = features.winogradLayout ? "params" : "off";
-  if (hip_env_lookup("HIPDNN_EP_WINOGRAD_NHWC_LOAD", value)) {
-    auto [limit, producers] = llvm::StringRef(value).trim().split(':');
-    limit = limit.trim();
-    features.winogradLoad = "off";
-    int64_t channels = 0;
-    if (limit.equals_insensitive("default") || limit.equals_insensitive("on")) {
-      if (features.winogradLayout)
-        features.winogradLoad = "params";
-    } else if (!limit.getAsInteger(10, channels) && channels > 0 &&
-               features.winogradLayout) {
-      features.winogradLoad = std::to_string(channels);
-      if (producers.trim().equals_insensitive("all"))
-        features.winogradLoad += ":all";
-    }
-  }
-
-  features.winogradLayoutGate = features.winogradLayout;
-  if (hip_env_lookup("HIPDNN_EP_WINOGRAD_LAYOUT_GATE", value))
-    features.winogradLayoutGate = features.winogradLayout && !isOffValue(value);
-
-  features.padCarrier = features.resizeCarrier = features.poolCarrier =
-      features.commuteViews = layout;
-  if (hip_env_lookup("HIPDNN_EP_ROCMLIR_CL_CARRIERS", value)) {
-    features.padCarrier = layout && listNames(value, "pad");
-    features.resizeCarrier = layout && listNames(value, "resize");
-    features.poolCarrier = layout && listNames(value, "pool");
-    features.commuteViews = layout && listNames(value, "view");
-  }
-
-  features.viewD2s = features.viewUp2 = layout && winograd;
-  if (hip_env_lookup("HIPDNN_EP_WINOGRAD_VIEW", value)) {
-    // The source of a d2s view read is stored channels-last.
-    features.viewD2s =
-        layout && winograd &&
-        (listNames(value, "d2s") || listNames(value, "d2s_nhwc"));
-    features.viewUp2 = winograd && listNames(value, "up2");
-    features.viewLinear = winograd && listNames(value, "linear");
-  }
-
-  features.concatSplit = layout;
-  if (hip_env_lookup("HIPDNN_EP_ROCMLIR_CONCAT_SPLIT", value))
-    features.concatSplit = !isOffValue(llvm::StringRef(value).trim());
-
-  features.convFusion = layout;
-  if (hip_env_lookup("HIPDNN_EP_ROCMLIR_CONV_FUSION", value))
-    features.convFusion = layout && !isOffValue(llvm::StringRef(value).trim());
+  const unsigned forms = features.winogradLayout ? params.winogradForms : 0;
+  features.winogradStore = forms & mlir::hip::kWinogradFormStore;
+  features.winogradLoad =
+      (forms & mlir::hip::kWinogradFormLoad) ? "params" : "off";
+  features.winogradOddClass = forms & mlir::hip::kWinogradFormOddClass;
+  features.viewD2s = forms & mlir::hip::kWinogradFormViewD2s;
+  features.viewUp2 = forms & mlir::hip::kWinogradFormViewUp2;
+  features.structural = layout;
   return features;
 }
 
@@ -500,29 +378,20 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
     // different artifact.
     if (!target.empty() && winogradRequested(mlir::hip::resolveRocMlirArch())) {
       target += "+winograd";
-      // TEST ONLY: the per-shape gate override (WinogradConv.cpp) changes the
-      // same choice, so each override text is its own artifact.
-      std::string force = hip_get_env("HIPDNN_EP_WINOGRAD_FORCE");
-      if (!force.empty())
-        target += "+wforce:" + force;
     }
     // The channels-last layout changes kernel signatures and filters, so
     // each setting is its own artifact. Off adds nothing.
     if (!target.empty()) {
+      const std::string arch = mlir::hip::resolveRocMlirArch();
       const mlir::hip::RocMlirChannelsLastSetting channelsLast =
-          channelsLastSetting(settings);
-      if (channelsLast.minSpatial > 0) {
+          channelsLastSetting(settings, arch);
+      if (channelsLast.minSpatial > 0)
         target += std::string("+cl=") +
                   (!channelsLast.gated    ? "force"
                    : channelsLast.perEdge ? "edge"
                                           : "model") +
                   ":" + std::to_string(channelsLast.minSpatial);
-        if (mlir::hip::parseRocMlirKyxcFilters(
-                hip_get_env("HIPDNN_EP_ROCMLIR_KYXC"), channelsLast))
-          target += "+kyxc";
-      }
-      // Its parts, and the ones that work without it.
-      const std::string arch = mlir::hip::resolveRocMlirArch();
+      // The parameter set its Winograd parts follow.
       target +=
           layoutFeatures(channelsLast.minSpatial > 0, winogradRequested(arch),
                          mlir::hip::findConvLayoutParams(arch))
@@ -883,8 +752,9 @@ bool CompilerDriver::runMLIRPasses(
           mlir::hip::findConvLayoutParams(fuseOpts.arch);
       const std::string fusionReportPath =
           hip_get_env("HIPDNN_EP_ROCMLIR_FUSION_REPORT");
-      // HIPDNN_EP_ROCMLIR_CHANNELS_LAST (off unless set; see
-      // parseRocMlirChannelsLastSetting) stores the tensors passed between
+      // HIPDNN_EP_ROCMLIR_CHANNELS_LAST (unset: on where the arch's
+      // parameter set says so; 0: off; see parseRocMlirChannelsLastSetting)
+      // stores the tensors passed between
       // convolution kernels NHWC, for the element types the arch runs on
       // matrix cores. It is the one switch of the layout: its parts
       // (layoutFeatures) follow it. "auto" keeps a tensor NHWC only when its
@@ -893,35 +763,34 @@ bool CompilerDriver::runMLIRPasses(
       // is off (NCHW) when there are none: no autotune, or a tuning type,
       // which does not read tables for hits.
       mlir::hip::RocMlirChannelsLastSetting channelsLast =
-          channelsLastSetting(rocMlir);
+          channelsLastSetting(rocMlir, fuseOpts.arch);
       const LayoutFeatures features =
           layoutFeatures(channelsLast.minSpatial > 0, winograd, layoutParams);
       mlir::hip::RocMlirFusionExtraOptions extraOpts;
       extraOpts.winogradViewRead = features.viewReadKinds();
       extraOpts.winogradViewMinSpatial = channelsLast.minSpatial;
-      extraOpts.concatSplit = features.concatSplit;
-      extraOpts.convFusion = features.convFusion;
+      extraOpts.concatSplit = features.structural;
+      extraOpts.convFusion = features.structural;
       extraOpts.layoutParams = features.layoutParams;
-      extraOpts.winogradChannelsLastGate = features.winogradLayoutGate;
+      extraOpts.winogradChannelsLastGate = features.winogradLayout;
       extraOpts.verbose = hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE");
       // KYXC filters: the constant filter of each conv that reads an NHWC
       // tensor is passed OHWI, so rocMLIR loads it in the NHWC input's K order
       // (y, x, c). On with the layout (the gate keeps a reader's OIHW filter
-      // when its KYXC key has no row); HIPDNN_EP_ROCMLIR_KYXC=0 turns it off.
+      // when its KYXC key has no row).
       // The weights are ORT initializers still live during this compile.
       mlir::hip::RocMlirChannelsLastOptions layoutOptions;
-      layoutOptions.kyxcFilters = mlir::hip::parseRocMlirKyxcFilters(
-          hip_get_env("HIPDNN_EP_ROCMLIR_KYXC"), channelsLast);
+      layoutOptions.kyxcFilters = features.structural;
       layoutOptions.memorySources = true;
       layoutOptions.accelTypes.assign(accelTypes.begin(), accelTypes.end());
       layoutOptions.winogradStore = features.winogradStore;
       layoutOptions.winogradLoad =
           mlir::hip::winogradLoadRule(layoutParams, features.winogradLoad);
       layoutOptions.winogradViewLoad = features.viewD2s;
-      layoutOptions.padCarrier = features.padCarrier;
-      layoutOptions.resizeCarrier = features.resizeCarrier;
-      layoutOptions.commuteViews = features.commuteViews;
-      layoutOptions.poolCarrier = features.poolCarrier;
+      layoutOptions.padCarrier = features.structural;
+      layoutOptions.resizeCarrier = features.structural;
+      layoutOptions.commuteViews = features.structural;
+      layoutOptions.poolCarrier = features.structural;
       layoutOptions.verbose = extraOpts.verbose;
       if (channelsLast.gated && channelsLast.minSpatial > 0) {
         const std::string arch = fuseOpts.arch;

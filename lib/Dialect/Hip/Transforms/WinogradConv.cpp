@@ -25,7 +25,6 @@
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "hip/artifact_abi.h"
-#include "hip/debug_log.h"
 
 #include "RocMlirFusionPredicates.h"
 #include "hip/Dialect/Hip/Transforms/ConvLayoutParams.h"
@@ -37,7 +36,6 @@
 #include <llvm/ADT/StringRef.h>
 
 #include <algorithm>
-#include <array>
 #include <optional>
 #include <vector>
 
@@ -62,69 +60,18 @@ bool isI64Array(ArrayAttr attr, ArrayRef<int64_t> want) {
 // shape, by the clause lists of the arch's parameter set
 // (ConvLayoutParams.h). \p layoutOn: the channels-last layout is on. The
 // rocMLIR conv the Winograd kernel competes with is then taken to read
-// channels-last when both channel counts fill the 8-channel loads; a conv
-// without a channels-last form of either kernel is judged channels-first.
+// channels-last when both channel counts fill the 8-channel loads and the
+// input is not known to stay channels-first (\p staysChannelsFirst,
+// inputStaysChannelsFirst); any other conv is judged channels-first.
 // Which instance runs an admitted conv is the rule's choice
 // (pickWinogradInstance, lib/Compiler).
 bool isProfitable(const ConvLayoutParams &params, int64_t inC, int64_t outC,
-                  int64_t height, int64_t width, bool layoutOn) {
-  const bool channelsLast = layoutOn && inC % 8 == 0 && outC % 8 == 0;
+                  int64_t height, int64_t width, bool layoutOn,
+                  bool staysChannelsFirst = false) {
+  const bool channelsLast =
+      layoutOn && !staysChannelsFirst && inC % 8 == 0 && outC % 8 == 0;
   return winogradGate(params, {inC, outC, height, width}, channelsLast,
                       layoutOn);
-}
-
-// TEST ONLY (layout / Winograd measurements, not for merge): a per-shape
-// override of the gate. HIPDNN_EP_WINOGRAD_FORCE is a list of
-// "C,K,H,W,USE" entries separated by ';' (USE 1 = Winograd, 0 = rocMLIR conv),
-// e.g. "192,192,144,168,1;256,256,14,14,0". A dimension written as '*' matches
-// any value. The first matching entry wins; a shape without an entry keeps the
-// gate's verdict, and a malformed entry is ignored. Only the gate is
-// overridden: the eligibility checks (fp16, 3x3, stride 1, pad 1, constant
-// filter, not a view, not a sliced group, 32-bit offsets) still apply.
-std::optional<bool> forcedVerdict(int64_t inC, int64_t outC, int64_t height,
-                                  int64_t width) {
-  struct Entry {
-    std::array<int64_t, 4> dims; // -1 = any
-    bool use;
-  };
-  static const std::vector<Entry> entries = [] {
-    std::vector<Entry> parsed;
-    std::string text = hip_get_env("HIPDNN_EP_WINOGRAD_FORCE");
-    SmallVector<StringRef> items;
-    StringRef(text).split(items, ';', /*MaxSplit=*/-1, /*KeepEmpty=*/false);
-    for (StringRef item : items) {
-      SmallVector<StringRef, 5> fields;
-      item.trim().split(fields, ',');
-      if (fields.size() != 5)
-        continue;
-      Entry entry{};
-      bool ok = true;
-      for (unsigned i = 0; i < 4 && ok; ++i) {
-        StringRef field = fields[i].trim();
-        if (field == "*")
-          entry.dims[i] = -1;
-        else
-          ok = !field.getAsInteger(10, entry.dims[i]) && entry.dims[i] > 0;
-      }
-      int64_t use = 0;
-      ok = ok && !fields[4].trim().getAsInteger(10, use) &&
-           (use == 0 || use == 1);
-      if (!ok)
-        continue;
-      entry.use = use == 1;
-      parsed.push_back(entry);
-    }
-    return parsed;
-  }();
-  const std::array<int64_t, 4> shape{inC, outC, height, width};
-  for (const Entry &entry : entries) {
-    bool match = true;
-    for (unsigned i = 0; i < 4 && match; ++i)
-      match = entry.dims[i] < 0 || entry.dims[i] == shape[i];
-    if (match)
-      return entry.use;
-  }
-  return std::nullopt;
 }
 
 // The views of the conv input that the Winograd kernel reads in place
@@ -246,6 +193,61 @@ struct ViewRead {
 };
 
 bool isEligible(ConvOp conv, const ViewReadKinds &kinds, ViewRead &view);
+
+// Whether the input of `conv` is known to stay channels-first when the
+// layout is on. hip-rocmlir-channels-last chooses the layout after the
+// kernels are outlined, so this reads the ops as they are before that and
+// answers true only for what no outlining changes: a tensor smaller than the
+// layout's minimum, a graph input, the result of a concat, and a tensor that
+// a concat copies or the function returns -- at the conv or behind the
+// activation, pad, resize and pool ops on the way to its producer, which
+// either keep the layout of what they read or run as kernels of their own.
+// Also an input that another conv reads which becomes a Winograd conv
+// without a channels-last load (K not a multiple of 8): one reader that does
+// not take the tensor keeps it channels-first for all. Anything else can be
+// channels-last (false): the direct conv the Winograd kernel competes with
+// is then the channels-last one.
+bool inputStaysChannelsFirst(ConvOp conv, const ViewReadKinds &kinds) {
+  Value input = conv.getInput();
+  auto type = dyn_cast<RankedTensorType>(input.getType());
+  if (!type || type.getRank() != 4 || !type.hasStaticShape() ||
+      type.getDimSize(2) * type.getDimSize(3) < kinds.minSpatial)
+    return true;
+  for (OpOperand &use : input.getUses()) {
+    auto reader = dyn_cast<ConvOp>(use.getOwner());
+    if (!reader || reader == conv || &use != &reader.getInputMutable())
+      continue;
+    auto weights = dyn_cast<RankedTensorType>(reader.getWeights().getType());
+    // Its own gate never asks for this layout: no recursion.
+    ViewRead view;
+    if (weights && weights.hasStaticShape() && weights.getRank() == 4 &&
+        weights.getDimSize(0) % 8 != 0 && isEligible(reader, kinds, view) &&
+        view.kind == "none")
+      return true;
+  }
+  auto copiedOrReturned = [](Value value) {
+    return llvm::any_of(value.getUsers(), [](Operation *user) {
+      return isa<ConcatOp, tensor::InsertSliceOp, func::ReturnOp>(user);
+    });
+  };
+  for (Value value = input;;) {
+    if (copiedOrReturned(value))
+      return true;
+    Operation *def = value.getDefiningOp();
+    if (!def || isa<ConcatOp, tensor::InsertSliceOp>(def))
+      return true;
+    if (auto leaky = dyn_cast<LeakyReluOp>(def))
+      value = leaky.getInput();
+    else if (auto pad = dyn_cast<PadOp>(def))
+      value = pad.getData();
+    else if (auto resize = dyn_cast<ResizeOp>(def))
+      value = resize.getInput();
+    else if (auto pool = dyn_cast<PoolOp>(def))
+      value = pool.getInput();
+    else
+      return false;
+  }
+}
 
 // Whether hip-rocmlir-channels-last will store `source`, the source of a
 // DepthToSpace view, channels-last: it is the result of a conv, directly or
@@ -412,7 +414,9 @@ bool residualShapeOk(ConvOp conv) {
                                          x[2], x[3], k);
 }
 
-Epilogue findEpilogue(ConvOp conv, bool fuseResidual) {
+// \p anyShape: also a residual tail the residual instances do not take
+// (what a rocMLIR conv kernel would fuse).
+Epilogue findEpilogue(ConvOp conv, bool fuseResidual, bool anyShape = false) {
   Epilogue e;
   Value value = conv->getResult(0);
   Operation *user = soleReader(value);
@@ -421,7 +425,7 @@ Epilogue findEpilogue(ConvOp conv, bool fuseResidual) {
     value = user->getResult(0);
     user = soleReader(value);
   }
-  if (!fuseResidual || !user || !residualShapeOk(conv))
+  if (!fuseResidual || !user || !(anyShape || residualShapeOk(conv)))
     return e;
   Epilogue r = e;
   if (isa<MulOp>(user)) {
@@ -528,18 +532,29 @@ bool isEligible(ConvOp conv, const ViewReadKinds &kinds, ViewRead &view) {
       12 * weights.getDimSize(0) * input.getDimSize(1) >= (int64_t{1} << 31))
     return false;
   ArrayRef<int64_t> x = input.getShape(), w = weights.getShape();
-  if (std::optional<bool> forced = forcedVerdict(x[1], w[0], x[2], x[3]))
-    return *forced;
+  const bool aligned = x[1] % 8 == 0 && w[0] % 8 == 0;
+  // With the layout on and a gate list fitted for it, an odd H or W follows
+  // the list's tile bound through the odd shape class, which has no residual
+  // form: the residual tail of such a conv would run as a kernel of its own,
+  // while the rocMLIR conv takes it and stays in the chain. Not measured, so
+  // that conv stays as it is.
+  if (kinds.channelsLastGate && kinds.params->gateCL &&
+      (x[2] % 2 != 0 || x[3] % 2 != 0) &&
+      findEpilogue(conv, /*fuseResidual=*/true, /*anyShape=*/true).residual)
+    return false;
+  // A view read has its own layout rule (matchViewRead); a conv that cannot
+  // read channels-last is judged channels-first anyway.
+  const bool staysChannelsFirst = kinds.channelsLastGate && aligned &&
+                                  view.kind == "none" &&
+                                  inputStaysChannelsFirst(conv, kinds);
   return isProfitable(*kinds.params, x[1], w[0], x[2], x[3],
-                      kinds.channelsLastGate);
+                      kinds.channelsLastGate, staysChannelsFirst);
 }
 
 } // namespace
 
 bool winogradGateAdmits(StringRef layoutParams, int64_t inC, int64_t outC,
                         int64_t height, int64_t width, bool layoutOn) {
-  if (std::optional<bool> forced = forcedVerdict(inC, outC, height, width))
-    return *forced;
   return isProfitable(findConvLayoutParams(layoutParams), inC, outC, height,
                       width, layoutOn);
 }

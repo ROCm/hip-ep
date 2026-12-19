@@ -848,7 +848,10 @@ def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
     (`ConvLayoutParams.h`). With `channels-last-gate` the set's lists for
     the channels-last layout are read, where the rocMLIR conv reads
     channels-last and the Winograd kernel has channels-last forms; a set
-    without them keeps its channels-first gate. A conv that reads an upsample,
+    without them keeps its channels-first gate. A conv whose input is known
+    to stay channels-first (a graph input, a concat result, a tensor a concat
+    copies or the function returns, a tensor below `view-min-spatial`) is
+    judged by the set's channels-first list. A conv that reads an upsample,
     transpose, reshape or slice is left alone: a rocMLIR conv reads those as
     views.
 

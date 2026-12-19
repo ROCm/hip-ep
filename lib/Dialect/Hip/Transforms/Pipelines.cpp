@@ -766,17 +766,6 @@ mlir::hip::parseRocMlirChannelsLastSetting(llvm::StringRef value) {
   return setting;
 }
 
-bool mlir::hip::parseRocMlirKyxcFilters(
-    llvm::StringRef value, const RocMlirChannelsLastSetting &channelsLast) {
-  value = value.trim();
-  if (channelsLast.minSpatial <= 0)
-    return false;
-  if (value.empty())
-    return true;
-  return !(value.equals_insensitive("0") || value.equals_insensitive("off") ||
-           value.equals_insensitive("false") || value.equals_insensitive("no"));
-}
-
 void mlir::hip::buildRocMlirFusionPipeline(
     OpPassManager &pm, const RocMlirFusionPipelineOptions &options) {
   FuseRocMlirAnchorPassOptions fuseOptions;

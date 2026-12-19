@@ -3,7 +3,7 @@
 # Licensed under the MIT License.
 #
 
-"""conv(concat(a, b)) split into conv(a) + conv(b) (HIPDNN_EP_ROCMLIR_CONCAT_SPLIT).
+"""conv(concat(a, b)) split into conv(a) + conv(b), a part of the channels-last layout.
 
 A conv is linear in its input channels, so a conv that alone reads the channel
 concat of two tensors can run as one conv per tensor, the second taking the
@@ -12,9 +12,10 @@ two tensors can be stored channels-last on their own. The partial sum is
 rounded to fp16 once more than in the single conv, so the result is close to
 the single conv's, not equal to it; both must match the CPU EP.
 
-`direct` splits the convs that stay rocMLIR convs; `all` also splits the convs
-the Winograd gate admits (the partial conv gets a zero bias so that both
-halves keep the shape-class Winograd instances).
+The split runs with the layout on (HIPDNN_EP_ROCMLIR_CHANNELS_LAST); the
+single conv is the module with the layout off (0). A half the Winograd gate
+admits gets a zero bias so that both halves keep the shape-class Winograd
+instances.
 """
 
 import json
@@ -152,7 +153,7 @@ class TestConcatSplit:
     """The concat split: conv(concat(a, b)) runs as conv(a) + conv(b), the second conv taking the first as a
     residual. The partial sum is rounded to fp16 once more, so the result is close to, not equal to, the single
     conv's. The split is structural: every two-piece concat whose pieces fill whole vector loads, in front of a
-    direct or a Winograd-form conv. HIPDNN_EP_ROCMLIR_CONCAT_SPLIT=0 is the debug override that turns it off."""
+    direct or a Winograd-form conv. It is a part of the channels-last layout: the single conv is the layout off."""
 
     @pytest.mark.parametrize("winograd", ["0", None])  # None: Winograd on (the default)
     @pytest.mark.parametrize(
@@ -203,18 +204,21 @@ class TestConcatSplit:
         if winograd is not None:
             monkeypatch.setenv("HIPDNN_EP_WINOGRAD", winograd)
         outputs = {}
-        for split in ("0", "1"):
-            report = tmp_path / f"fusion_split_{split}.jsonl"
-            monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CONCAT_SPLIT", split)
+        for switch in ("0", "1"):
+            report = tmp_path / f"fusion_split_{switch}.jsonl"
+            monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", switch)
             monkeypatch.setenv("HIPDNN_EP_ROCMLIR_FUSION_REPORT", str(report))
-            name = f"csplit_{split}_{ca}_{cb}_{cout}_{h}x{w}_k{kernel}_{int(upsample)}"
+            name = f"csplit_{switch}_{ca}_{cb}_{cout}_{h}x{w}_k{kernel}_{int(upsample)}"
             actual, expected = model_runner.run_sample(model, feeds, name=name)
             compare_outputs(actual, expected, atol=2e-2, rtol=2e-2)
-            outputs[split] = (actual[0], _host_ops(report) if report.exists() else None)
+            outputs[switch] = (
+                actual[0],
+                _host_ops(report) if report.exists() else None,
+            )
         off, on = outputs["0"], outputs["1"]
         if on[1] and off[1]:
             print(
-                f"concat ops in main_graph: split off {_concat_ops(off[1])}, on {_concat_ops(on[1])}"
+                f"concat ops in main_graph: layout off {_concat_ops(off[1])}, on {_concat_ops(on[1])}"
             )
             assert _concat_ops(on[1]) == 0, "the conv was not split over its concat"
         rel = _rel_l2(on[0], off[0])
@@ -225,26 +229,26 @@ class TestConcatSplit:
         """The reason for the split: with it the skip, the pool and the pieces form channels-last chains."""
         model, feeds = _concat_conv_model(8, 32, 48, 32, 32, 48, 3, True)
         monkeypatch.setenv("HIPDNN_EP_WINOGRAD", "0")
-        monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "16")
-        monkeypatch.setenv("HIPDNN_EP_ROCMLIR_KYXC", "1")
-        monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CL_CARRIERS", "pad,view,resize,pool")
         outputs = {}
-        for split in ("0", "1"):
-            report = tmp_path / f"fusion_split_cl_{split}.jsonl"
-            monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CONCAT_SPLIT", split)
+        for arm, switch in (("off", "0"), ("on", "16")):
+            report = tmp_path / f"fusion_split_cl_{arm}.jsonl"
+            monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", switch)
             monkeypatch.setenv("HIPDNN_EP_ROCMLIR_FUSION_REPORT", str(report))
             actual, expected = model_runner.run_sample(
-                model, feeds, name=f"csplit_cl_{split}"
+                model, feeds, name=f"csplit_cl_{arm}"
             )
             compare_outputs(actual, expected, atol=2e-2, rtol=2e-2)
-            outputs[split] = (
+            outputs[arm] = (
                 actual[0],
                 _kernel_transposes(report) if report.exists() else None,
+                _host_ops(report) if report.exists() else None,
             )
-        off, on = outputs["0"], outputs["1"]
+        off, on = outputs["off"], outputs["on"]
         if on[1] is not None and off[1] is not None:
-            print(f"kernel transposes: split off {off[1]}, on {on[1]}")
-            assert on[1] > off[1], "the split added no channels-last edge"
+            print(f"kernel transposes: layout off {off[1]}, on {on[1]}")
+            assert off[1] == 0, "the layout is not off with the switch at 0"
+            assert _concat_ops(on[2]) == 0, "the conv was not split over its concat"
+            assert on[1] > 0, "the split added no channels-last edge"
         rel = _rel_l2(on[0], off[0])
         print(f"concat split + channels-last vs concat: rel_l2 {rel:.3e}")
         assert rel <= 3e-3, f"the split moved the output: rel_l2 {rel:.3e}"

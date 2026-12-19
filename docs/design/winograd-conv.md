@@ -64,9 +64,9 @@ each in three kinds:
   input return 0 as in the general kernel, and their stores outside the output
   go to the buffer descriptor's out-of-range offset, which drops them, so the
   writeback has no branch per lane. It exists for the channels-last layout
-  (below); a conv with a channels-first input and output runs it only with
-  `HIPDNN_EP_WINOGRAD_ODD_CLASS=1` (a measurement override, `odd_class` on the
-  op), else the general instance.
+  (below); with that layout on, a conv with a channels-first input and output
+  runs it too (`odd_class` on the op) when the arch's parameter set lists the
+  form, else the general instance.
 
 The shape-class, residual and odd-class kinds each have four layouts: the
 input channels-first or channels-last (`input_nhwc`, C a multiple of 8, one
@@ -182,9 +182,10 @@ by `hip-merge-sibling-matmuls`, whose slices rocMLIR reads in place).
 
 ### Reading a view in place
 
-With `view-read` (on with the channels-last layout,
-[rocmlir-channels-last.md](rocmlir-channels-last.md); override
-`HIPDNN_EP_WINOGRAD_VIEW`), a conv in the shape class whose input is a 2x view
+With `view-read` (the kinds `d2s` and `up2` are on with the channels-last
+layout on an arch whose parameter set lists them,
+[rocmlir-channels-last.md](rocmlir-channels-last.md); `linear` is a pass
+option only), a conv in the shape class whose input is a 2x view
 of a tensor S does not stay on rocMLIR: it becomes a `hip.winograd_conv` with
 `input_view` whose `input` is S, and the kernel reads S at the positions the
 view names. The view is never stored. Two views are taken, directly in front
@@ -276,7 +277,14 @@ of `+inf` is `+inf` and ReLU of `-inf` is 0.
 | Variable | Effect |
 |---|---|
 | `HIPDNN_EP_WINOGRAD` | unset: on where the arch's parameter set says so (gfx1151); `0`: off; otherwise on wherever the kernels exist (gfx12 opt-in) |
-| `HIPDNN_EP_WINOGRAD_VIEW` | debug / test override of the view reads: a list of `d2s`, `up2`, `linear` (or `all`), `0` for none. Unset: `d2s,up2` with the channels-last layout, else none (see "Reading a view in place"). Artifact target suffix `+wview=<kinds>` |
+| `HIPDNN_EP_ROCMLIR_CHANNELS_LAST` | the channels-last layout, which adds the channels-last forms, the view reads and the odd class of the Winograd kernel and its gate lists ([rocmlir-channels-last.md](rocmlir-channels-last.md)); `0` keeps the channels-first gate and the general instances |
+
+On an arch without a parameter set (the gfx12 family today) Winograd is
+opt-in and runs the general channels-first instances with the channels-first
+gate, also when the layout is turned on by hand: no other form is used on an
+arch before its numeric suites passed there. No variable overrides the gate
+for a shape; the pass options (`layout-params`, `channels-last-gate`,
+`view-read`) do that in LIT.
 
 Winograd changes which convolutions run as rocMLIR kernels, so the artifact
 target gets a `+winograd` suffix.

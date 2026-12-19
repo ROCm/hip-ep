@@ -54,24 +54,25 @@ bool referenceChannelsFirst(int64_t inC, int64_t outC, int64_t height,
   return true;
 }
 
-// The gfx1151 gate with the channels-last layout on, as code.
-bool referenceChannelsLast(int64_t inC, int64_t outC, int64_t height,
-                           int64_t width) {
+// The gfx1151 gate of a conv that stays channels-first with the layout on,
+// as code.
+bool referenceChannelsFirstFit(int64_t inC, int64_t outC) {
   const int64_t minC = std::min(inC, outC), maxC = std::max(inC, outC);
   if (inC < 16 && (maxC > 16 || inC < 8))
     return false;
-  if (minC >= 511)
-    return false;
-  if (inC * outC >= 700000)
+  return minC < 511 && inC * outC < 700000;
+}
+
+// The gfx1151 gate with the channels-last layout on, as code: a conv that
+// can read channels-last also needs more than half a work group of tiles,
+// with an odd side rounded up.
+bool referenceChannelsLast(int64_t inC, int64_t outC, int64_t height,
+                           int64_t width) {
+  if (!referenceChannelsFirstFit(inC, outC))
     return false;
   if (inC % 8 != 0 || outC % 8 != 0)
-    return referenceChannelsFirst(inC, outC, height, width);
-  if (height % 2 != 0 || width % 2 != 0)
-    return std::min(height, width) > 36 &&
-           referenceChannelsFirst(inC, outC, height, width);
-  if ((height / 2) * (width / 2) <= 32)
-    return false;
-  return true;
+    return true;
+  return ((height + 1) / 2) * ((width + 1) / 2) > 32;
 }
 
 // A channel limit, plus a small image with a small filter.
@@ -133,9 +134,13 @@ void checkGrid() {
                     // layout.
                     gateOf(none, s, false) == first &&
                     gateOf(none, s, true) == first &&
+                    // A conv that stays channels-first with the layout on.
+                    winogradGate(gfx1151, s, false, true) ==
+                        referenceChannelsFirstFit(c, k) &&
+                    winogradGate(none, s, false, true) == first &&
                     fitted.admits(s) ==
                         referenceLoad(48, 52 * 52, 1 << 18, c, k, h, w) &&
-                    unfitted.admits(s) == referenceLoad(48, 0, 0, c, k, h, w) &&
+                    !unfitted.admits(s) &&
                     limit.admits(s) == referenceLoad(64, 0, 0, c, k, h, w);
           ++points;
           if (!ok && ++differ <= 10)
@@ -171,15 +176,27 @@ void checkPoints() {
   // Half a work group of tiles or less: direct.
   expectGate(p, {256, 256, 8, 16}, true, false); // 32 tiles
   expectGate(p, {256, 256, 6, 22}, true, true);  // 33 tiles
-  // An odd side: direct up to side 36, above it the channels-first verdict.
-  expectGate(p, {96, 96, 35, 35}, true, false);
-  expectGate(p, {456, 456, 12, 21}, true, false);
+  // An odd side follows the tile bound, its tiles rounded up.
+  expectGate(p, {96, 96, 35, 35}, true, true);   // 324 tiles
+  expectGate(p, {456, 456, 12, 21}, true, true); // 66 tiles
+  expectGate(p, {480, 480, 9, 9}, true, false);  // 25 tiles
+  expectGate(p, {480, 240, 8, 11}, true, false); // 24 tiles
   expectGate(p, {64, 64, 71, 84}, true, true);
-  expectGate(p, {192, 192, 143, 168}, true, false);
-  // Channels that do not fill the 8-wide loads: the channels-first verdict.
+  expectGate(p, {192, 192, 143, 168}, true, true);
+  // Channels that do not fill the 8-wide loads, and a conv whose input stays
+  // channels-first: the channels-first fit of the arch, without a tile
+  // bound and without the bands of the layout-off list.
   expectGate(p, {51, 80, 576, 672}, true, true);
-  expectGate(p, {132, 132, 144, 168}, true, false);
+  expectGate(p, {132, 132, 144, 168}, true, true);
   expectGate(p, {136, 136, 144, 168}, true, true);
+  expect(winogradGate(p, {480, 240, 9, 9}, false, true),
+         "stays channels-first: 25 tiles is Winograd");
+  expect(winogradGate(p, {256, 256, 64, 64}, false, true),
+         "stays channels-first: no mid band");
+  expect(!winogradGate(p, {512, 512, 36, 42}, false, true),
+         "stays channels-first: 511 channels and above direct");
+  expect(!winogradGate(p, {256, 256, 64, 64}, false, false),
+         "layout off: the layout-off list");
 
   const WinogradLoadRule load = winogradLoadRule(p, "params");
   expect(load.behindWinograd, "gfx1151 loads behind a Winograd conv");
@@ -268,15 +285,20 @@ void checkLookup() {
     expect(&findConvLayoutParams(arch) == &convLayoutParamsNone(),
            std::string("no set for '") + arch + "'");
   const ConvLayoutParams &none = convLayoutParamsNone();
-  expect(none.key == "none" && !none.winogradDefaultOn && !none.gateCL &&
-             !none.gateCFFit && none.gateTable.empty() &&
+  expect(none.key == "none" && !none.winogradDefaultOn &&
+             !none.layoutDefaultOn && none.winogradForms == 0 && !none.wLoad &&
+             !none.gateCL && !none.gateCFFit && none.gateTable.empty() &&
              !none.loadBehindWinograd && none.eightWaveWork == 1500000,
          "the set without a fit");
   const ConvLayoutParams &gfx1151 = findConvLayoutParams("gfx1151");
-  expect(gfx1151.winogradDefaultOn && gfx1151.gateCL && !gfx1151.gateCFFit &&
-             gfx1151.gateTable.empty() && gfx1151.wLoad &&
-             gfx1151.loadBehindWinograd && gfx1151.eightWaveWork == 1500000 &&
-             !gfx1151.fit.empty(),
+  expect(gfx1151.winogradDefaultOn && gfx1151.layoutDefaultOn &&
+             gfx1151.winogradForms ==
+                 (kWinogradFormStore | kWinogradFormLoad |
+                  kWinogradFormViewD2s | kWinogradFormViewUp2 |
+                  kWinogradFormOddClass) &&
+             gfx1151.gateCL && gfx1151.gateCFFit && gfx1151.gateTable.empty() &&
+             gfx1151.wLoad && gfx1151.loadBehindWinograd &&
+             gfx1151.eightWaveWork == 1500000 && !gfx1151.fit.empty(),
          "the gfx1151 set");
 
   // The chain on a made-up table: full name, then the families from the
@@ -349,12 +371,11 @@ void checkLoadText() {
   expectLoad(limit, {72, 72, 4, 4}, false);
   expect(winogradLoadRule(p, " 48:all ").behindWinograd, "48:all");
   expect(!winogradLoadRule(p, "48:x").behindWinograd, "48:x");
-  // The set without a fit: 48 channels, not behind a Winograd conv.
+  // The set without a fit: no channels-last load.
   const WinogradLoadRule none =
       winogradLoadRule(convLayoutParamsNone(), "params");
-  expect(none.list && !none.behindWinograd, "params of none");
-  expectLoad(none, {48, 48, 576, 672}, true);
-  expectLoad(none, {56, 56, 12, 12}, false);
+  expect(!none.list && !none.behindWinograd, "params of none");
+  expectLoad(none, {48, 48, 576, 672}, false);
   // A set without a load list.
   ConvLayoutParams bare;
   expect(!winogradLoadRule(bare, "params").list, "no load list");

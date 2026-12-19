@@ -13,12 +13,12 @@ A conv is linear in its input channels and has one filter row per output channel
   one of them (the slice is then copied).
 
 Each rewrite must match the CPU EP and the unfused module. The merges are structural (every site of the form is
-rewritten) and part of the channels-last layout switch of the rocMLIR path; HIPDNN_EP_ROCMLIR_CONV_FUSION=0, a
-debug override, gives the unfused module. The add merge is the inverse of the concat split: with both on, a merged
-conv must stay merged.
+rewritten) and part of the channels-last layout of the rocMLIR path (HIPDNN_EP_ROCMLIR_CHANNELS_LAST); the layout
+off (0) gives the unfused module. The add merge is the inverse of the concat split, which is part of the layout
+too: a merged conv must stay merged.
 
-On the default path the passes do not run: there the tests check that the switch and the override leave the
-outputs equal to the CPU EP and to each other.
+On the default path the passes do not run: there the tests check that the switch leaves the outputs equal to the
+CPU EP and to each other.
 """
 
 import json
@@ -142,15 +142,15 @@ def _branch_module(cin, hw, concat_bound, two_readers):
     return g.model(out, cin // 4, hw, 64, hw)
 
 
-def _run(model_runner, monkeypatch, tmp_path, model, feeds, name, fusion, split=None):
-    """`fusion`: True = as the switch sets it, False = the debug override that turns the merges off."""
-    monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "1")
-    if fusion:
-        monkeypatch.delenv("HIPDNN_EP_ROCMLIR_CONV_FUSION", raising=False)
+def _run(model_runner, monkeypatch, tmp_path, model, feeds, name, fusion, winograd="0"):
+    """`fusion`: True = the layout on (the merges run), False = the layout off (the unfused module). `winograd`:
+    HIPDNN_EP_WINOGRAD, "0" by default so that every conv is a rocMLIR kernel in both modules and the kernel
+    counts compare; None leaves the arch's default."""
+    monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "1" if fusion else "0")
+    if winograd is None:
+        monkeypatch.delenv("HIPDNN_EP_WINOGRAD", raising=False)
     else:
-        monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CONV_FUSION", "0")
-    if split is not None:
-        monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CONCAT_SPLIT", split)
+        monkeypatch.setenv("HIPDNN_EP_WINOGRAD", winograd)
     tag = "fused" if fusion else "unfused"
     report = tmp_path / f"{name}_{tag}.jsonl"
     monkeypatch.setenv("HIPDNN_EP_ROCMLIR_FUSION_REPORT", str(report))
@@ -169,25 +169,29 @@ class TestConvFusion:
             (256, 128, 15, 2),  # odd side: the sampled input is 8x8
         ],
     )
-    @pytest.mark.parametrize("split", ["0", "1"])
+    @pytest.mark.parametrize(
+        "winograd", ["0", None]
+    )  # None: Winograd as the arch has it
     def test_add_of_convs_as_one_conv(
-        self, model_runner, monkeypatch, tmp_path, cin, mid, hw, stride, split
+        self, model_runner, monkeypatch, tmp_path, cin, mid, hw, stride, winograd
     ):
-        """With the concat split on as well, the merged conv must not be split again."""
+        """The concat split is on as well: the merged conv must not be split again."""
         model, feeds = _projection_block(cin, mid, hw, stride)
-        name = f"cfuse_add_{cin}_{mid}_{hw}_s{stride}_split{split}"
+        name = f"cfuse_add_{cin}_{mid}_{hw}_s{stride}_w{winograd}"
         off, off_report = _run(
-            model_runner, monkeypatch, tmp_path, model, feeds, name, False, split
+            model_runner, monkeypatch, tmp_path, model, feeds, name, False, winograd
         )
         on, on_report = _run(
-            model_runner, monkeypatch, tmp_path, model, feeds, name, True, split
+            model_runner, monkeypatch, tmp_path, model, feeds, name, True, winograd
         )
         if ROCMLIR and off_report and on_report:
             before, after = _conv_kernels(off_report), _conv_kernels(on_report)
-            print(f"conv kernels: fusion off {before}, on {after}")
-            assert after == before - 1, (
-                "the two convs of the add do not run as one kernel"
-            )
+            print(f"conv kernels: layout off {before}, on {after}")
+            if winograd == "0":
+                # Every conv is a rocMLIR kernel in both modules.
+                assert after == before - 1, (
+                    "the two convs of the add do not run as one kernel"
+                )
             assert _host_ops(on_report).get("tensor.insert_slice", 0) == 2, (
                 "the merged conv does not read a concat"
             )
@@ -231,7 +235,7 @@ class TestConvFusion:
         )
         if ROCMLIR and off_report and on_report:
             before, after = _conv_kernels(off_report), _conv_kernels(on_report)
-            print(f"conv kernels: fusion off {before}, on {after}")
+            print(f"conv kernels: layout off {before}, on {after}")
             assert after == before - saved, (
                 "the convs on one input do not run as one kernel"
             )
@@ -239,26 +243,6 @@ class TestConvFusion:
         rel = _rel_l2(on, off)
         print(f"sibling merge vs separate convs: rel_l2 {rel:.3e}")
         assert rel <= 3e-3, f"the merge moved the output: rel_l2 {rel:.3e}"
-
-    def test_default_follows_the_switch(self, model_runner, monkeypatch, tmp_path):
-        """Without the layout switch nothing is merged, whatever the override says."""
-        model, feeds = _projection_block(64, 64, 56, 1)
-        monkeypatch.delenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", raising=False)
-        counts = []
-        for fusion in ("0", "1"):
-            report = tmp_path / f"cfuse_off_{fusion}.jsonl"
-            monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CONV_FUSION", fusion)
-            monkeypatch.setenv("HIPDNN_EP_ROCMLIR_FUSION_REPORT", str(report))
-            actual, expected = model_runner.run_sample(
-                model, feeds, name=f"cfuse_switch_off_{fusion}"
-            )
-            compare_outputs(actual, expected, atol=2e-2, rtol=2e-2)
-            if report.exists():
-                counts.append(_conv_kernels(report))
-        if len(counts) == 2:
-            assert counts[0] == counts[1], (
-                "the conv fusion ran without the layout switch"
-            )
 
     def test_copied_input_is_not_merged(self, model_runner, monkeypatch, tmp_path):
         """A sum of two convs of which one reads the graph input: no producer writes that input into a concat, so

@@ -60,19 +60,13 @@ ClauseList gateChannelsLastGfx1151() {
               // (504x1392@16x16, ws/dl 0.73) says nothing about larger
               // filters.
               {{atLeast(F::Filter, 700000)}, V::Direct},
-              // An odd H or W has only the general channels-first Winograd
-              // instance, which ends the chain and rounds its tiles up:
-              // slower than the direct channels-last conv at the sides
-              // measured (wn/dl 1.27 at 96x96@35x35, 1.52 at 480x480@9x9,
-              // 1.06 at 456x456@12x21; the even twins 96x96@36x36 and
-              // 456x456@12x20 are 0.76 and 0.72 as wl/dl). Larger odd sides
-              // were not measured: as without the layout.
-              {{within(F::Odd, 1, 1), atMost(F::MinSide, 36)}, V::Direct},
-              {{within(F::Odd, 1, 1)}, V::AsChannelsFirst},
               // A work group runs 64 output tiles: with half a group or less
               // the direct conv wins (wl/dl 1.05 at 480x480@10x10, 25 tiles),
               // above it Winograd (0.97 at 256x256@14x14, 49 tiles; 0.72 at
-              // 456x456@12x20, 60 tiles).
+              // 456x456@12x20, 60 tiles). An odd H or W rounds its tiles up
+              // and follows the same bound with the odd shape class: 1.14 at
+              // 480x480@9x9 (25 tiles), 0.92 at 456x456@12x21 (66 tiles),
+              // 0.89 at 96x96@35x35 (324 tiles).
               {{atMost(F::Tiles, 32)}, V::Direct},
           },
           // Everything else is faster as Winograd. The bands the
@@ -82,6 +76,26 @@ ClauseList gateChannelsLastGfx1151() {
           // 128x128@136x136 0.83, 128x128@144x168 0.83, 192x192@144x168
           // 0.81; and the ones it admits stay wins (0.62-0.92 from
           // 112x112@32x32 to 80x80@1152x1344).
+          V::Winograd};
+}
+
+// gfx1151, same grid: the gate of a conv that stays channels-first when the
+// layout is on. The Winograd kernel wins against the channels-first rocMLIR
+// conv on all 40 points below 511 channels (wn/dn 0.57-0.96), also in the
+// bands gateChannelsFirst() refuses (0.58 at 224x224@40x40, 0.60 at
+// 400x400@48x48, 0.68 at 128x128@144x168, 0.80 at 256x256@64x64), and loses
+// from 512 channels up at every size (1.31-1.78 from 512x512@7x7 to
+// 512x512@36x42).
+ClauseList gateChannelsFirstGfx1151() {
+  return {{
+              // Not measured: as gateChannelsFirst().
+              {{below(F::InC, 8)}, V::Direct},
+              {{below(F::InC, 16), above(F::MaxC, 16)}, V::Direct},
+              {{atLeast(F::MinC, 511)}, V::Direct},
+              // Kept: the one point at this edge (504x1392@16x16, 0.62)
+              // says nothing about larger filters.
+              {{atLeast(F::Filter, 700000)}, V::Direct},
+          },
           V::Winograd};
 }
 
@@ -117,9 +131,17 @@ std::vector<ConvLayoutParams> buildTable() {
   std::vector<ConvLayoutParams> table;
   ConvLayoutParams gfx1151;
   gfx1151.key = "gfx1151";
-  gfx1151.fit = "20261219";
+  gfx1151.fit = "20261219b";
   gfx1151.winogradDefaultOn = true;
+  gfx1151.layoutDefaultOn = true;
+  // The numeric suites pass with every form on gfx1151. The odd class
+  // against the general instance, both channels-first: 0.83 at 96x96@35x35,
+  // 0.90 at 480x480@9x9, 0.96 at 456x456@12x21.
+  gfx1151.winogradForms = kWinogradFormStore | kWinogradFormLoad |
+                          kWinogradFormViewD2s | kWinogradFormViewUp2 |
+                          kWinogradFormOddClass;
   gfx1151.gateCF = gateChannelsFirst();
+  gfx1151.gateCFFit = gateChannelsFirstGfx1151();
   gfx1151.gateCL = gateChannelsLastGfx1151();
   gfx1151.wLoad = winogradLoadGfx1151();
   gfx1151.loadBehindWinograd = true;
@@ -128,17 +150,17 @@ std::vector<ConvLayoutParams> buildTable() {
   return table;
 }
 
-// Not fitted: Winograd is opt-in, the gate is the channels-first one with
-// and without the layout, and the load is a channel limit behind a producer
-// that is not a Winograd conv.
+// Not fitted: the layout and Winograd are opt-in, the gate is the
+// channels-first one with and without the layout, and a Winograd conv keeps
+// the general channels-first form (no form was validated on the arch).
 ConvLayoutParams buildNone() {
   ConvLayoutParams none;
   none.key = "none";
   none.fit = "0";
   none.winogradDefaultOn = false;
+  none.layoutDefaultOn = false;
+  none.winogradForms = 0;
   none.gateCF = gateChannelsFirst();
-  none.wLoad =
-      ClauseList{{{{atMost(F::InC, 48)}, V::ChannelsLast}}, V::ChannelsFirst};
   none.loadBehindWinograd = false;
   none.eightWaveWork = kEightWaveWorkGfx1151;
   return none;
