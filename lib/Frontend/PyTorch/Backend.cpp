@@ -628,7 +628,13 @@ resolveSymbols(const hipep_pytorch_executable &executable,
   for (const auto &check : pending) {
     const auto expected =
         executable.inputDims[check.input][check.dim]->evaluate(values);
-    if (expected && *expected != check.size)
+    // A constraint that cannot be evaluated is not satisfied: the equal-size
+    // proofs of the conversion rely on it.
+    if (!expected)
+      throw std::invalid_argument(
+          describeDim(check.input, check.dim) +
+          " is constrained by shape symbols that no input size determines");
+    if (*expected != check.size)
       throw std::invalid_argument(describeDim(check.input, check.dim) + " is " +
                                   std::to_string(check.size) +
                                   " but the exported constraints require " +

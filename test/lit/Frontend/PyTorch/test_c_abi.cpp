@@ -68,6 +68,24 @@ module {
 }
 )";
 
+// The only input size is s0 + s1, which fixes neither symbol, and the result
+// is static. The export's constraint cannot be evaluated for any call.
+static const char *kUndeterminedSymbols = R"(
+module {
+  func.func @main(%arg0: !torch.vtensor<[?,3],f32>) -> !torch.vtensor<[3],f32> {
+    %int0 = torch.constant.int 0
+    %false = torch.constant.bool false
+    %none = torch.constant.none
+    %0 = torch.symbolic_int "s0" {min_val = 1, max_val = 8} : !torch.int
+    %1 = torch.symbolic_int "s1" {min_val = 1, max_val = 8} : !torch.int
+    torch.bind_symbolic_shape %arg0, [%0, %1], affine_map<()[s0, s1] -> (s0 + s1, 3)> : !torch.vtensor<[?,3],f32>
+    %2 = torch.prim.ListConstruct %int0 : (!torch.int) -> !torch.list<int>
+    %3 = torch.aten.sum.dim_IntList %arg0, %2, %false, %none : !torch.vtensor<[?,3],f32>, !torch.list<int>, !torch.bool, !torch.none -> !torch.vtensor<[3],f32>
+    return %3 : !torch.vtensor<[3],f32>
+  }
+}
+)";
+
 static hipep_pytorch_executable *compile(const char *text, int32_t expected) {
   hipep_pytorch_executable *executable = nullptr;
   const int32_t status =
@@ -350,6 +368,19 @@ static void testDynamicShapes() {
   hipep_pytorch_release_graph(executable);
 }
 
+// A constraint that no input size resolves is rejected, not assumed true.
+static void testUndeterminedSymbols() {
+  hipep_pytorch_executable *executable =
+      compile(kUndeterminedSymbols, HIPEP_PYTORCH_OK);
+  if (!executable)
+    return;
+  const int64_t sizes[2] = {4, 3};
+  int64_t outSizes[1] = {0};
+  EXPECT(hipep_pytorch_output_shapes(executable, sizes, 2, outSizes, 1) ==
+         HIPEP_PYTORCH_INVALID_ARGUMENT);
+  hipep_pytorch_release_graph(executable);
+}
+
 // The shaped calls also work for a static executable.
 static void testShapedOnStaticGraph() {
   hipep_pytorch_executable *executable = compile(kIdentity, HIPEP_PYTORCH_OK);
@@ -388,6 +419,7 @@ int main() {
   testTwoOutputs();
   testInvalidArguments();
   testDynamicShapes();
+  testUndeterminedSymbols();
   testShapedOnStaticGraph();
   if (failures)
     std::fprintf(stderr, "%d expectation(s) failed\n", failures);
