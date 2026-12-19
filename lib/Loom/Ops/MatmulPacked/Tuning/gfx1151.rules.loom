@@ -9,6 +9,38 @@
 // (loom-kernels/matmul/schedules/gfx1151.loom); helper functions are renamed
 // from h2l_ to hip_gfx1151_.
 
+// On Strix the independent row kernel is faster on intermediate column
+// grids. Stage activations once the grid supplies 64 groups per physical CU.
+template.decl @hip.packed.codebook_columns.min_groups_per_cu() -> (index)
+template.def<@hip.packed.codebook_columns.min_groups_per_cu> priority(2) @hip_gfx1151_column_groups_per_cu() -> (index) {
+  %groups = index.constant 64 : index
+  template.return %groups : index
+}
+
+// In a short batch the independent row kernel launches more workgroups.
+// Strix benefits from that parallelism for rows of 16 to 63 packed blocks
+// when batching would leave fewer than eight column workgroups per CU.
+template.decl @hip.packed.codebook_batch.min_rows(%groups: index, %cus: index, %blocks: index) -> (index)
+template.def<@hip.packed.codebook_batch.min_rows> priority(2) @hip_gfx1151_codebook_batch_min_rows(%groups: index, %cus: index, %blocks: index) -> (index) {
+  %two = index.constant 2 : index
+  %three = index.constant 3 : index
+  %four = index.constant 4 : index
+  %eight = index.constant 8 : index
+  %sixteen = index.constant 16 : index
+  %sixty_four = index.constant 64 : index
+  %at_least_sixteen = index.cmp uge, %blocks, %sixteen : index
+  %below_sixty_four = index.cmp ult, %blocks, %sixty_four : index
+  %medium_row = scalar.andi %at_least_sixteen, %below_sixty_four : i1
+  %three_groups_per_cu = index.mul %cus, %three : index
+  %eight_groups_per_cu = index.mul %cus, %eight : index
+  %below_three = index.cmp ult, %groups, %three_groups_per_cu : index
+  %below_eight = index.cmp ult, %groups, %eight_groups_per_cu : index
+  %limited = scalar.andi %medium_row, %below_eight : i1
+  %min_rows = scf.select %below_three, %four, %three : index
+  %rows = scf.select %limited, %min_rows, %two : index
+  template.return %rows : index
+}
+
 func.def pure inline @hip_gfx1151_projection_matches(%n: index, %k: index, %columns: index, %reduction: index) -> (i1) {
   %matches_n = index.cmp eq, %n, %columns : index
   %matches_k = index.cmp eq, %k, %reduction : index
@@ -177,6 +209,23 @@ func.def public pure inline @hip_matmul_one_bit_prefetch(%n: index, %k: index) -
   %qwen_up = scalar.andi %qwen_n, %qwen_k : i1
   %prefetch = scalar.ori %selected, %qwen_up : i1
   func.return %prefetch : i1
+}
+
+// On Strix the general packet decode is faster for independent FP32 rows than
+// the single-output packet decode some decoders specialize. Measured slower at
+// M = 1 on long rows, up to 1.275x on a 248320x2048 projection.
+func.def public pure inline @hip_matmul_f32_row_packet_decode() -> (i1) {
+  %no = scalar.constant false : i1
+  func.return %no : i1
+}
+
+// On Strix every grouped-scale row with more than 48 blocks on a large
+// column grid was faster with four lanes per group, including narrow grids
+// (held-out set 10: 896 to 12288 columns).
+func.def public pure inline @hip_matmul_grouped_scale_long_row(%n: index, %blocks: index) -> (i1) {
+  %min_blocks = index.constant 48 : index
+  %long = index.cmp ugt, %blocks, %min_blocks : index
+  func.return %long : i1
 }
 
 // F32 storage uses the same explicit F16 operand policy. The M128 x N64

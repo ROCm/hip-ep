@@ -474,3 +474,48 @@ func.def public inline @hip_dot_staged_codebook_pair(%half_storage: i1, %format:
   %result0, %result1 = func.call @hip_dot_staged_codebook_columns(%half_storage, %format, %k, %row, %col0, %col1, %paired, %lane, %wave_width, %as, %ps, %bs, %ts, %half_operands, %defer_scale, %a, %b, %t, %grid) : (i1, index, index, index, index, index, i1, index, index, index, index, index, index, i1, i1, buffer, view<[%ps]xi8>, view<[%ts]xi8>, view<2048xi8>) -> (f32, f32)
   func.return %result0, %result1 : f32, f32
 }
+
+func.decl @hip_decode8_codebook_group(%format: index, %bs: index,
+    %packed: view<[%bs]xi8>, %group: index, %pair: index, %ts: index, %tables: view<[%ts]xi8>) -> (vector<4xf32>, vector<4xf32>)
+
+// The staged FP16 row stores octets in [block][pair][lane] order.
+func.def public inline @hip_dot_codebook_subwave(%format: index, %k: index, %col: index, %local_lane: index,
+    %ps: index, %bs: index, %ts: index, %a: buffer, %b: view<[%ps]xi8>,
+    %tables: view<[%ts]xi8>) -> (f32) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %eight = index.constant 8 : index
+  %block_elements = index.constant 256 : index
+  %round_to_half = scalar.constant true : i1
+  %pieces = index.constant 4 : index
+  %blocks = index.div %k, %block_elements : index
+  %col_block = index.mul %col, %blocks : index
+  %zeros = vector.splatf 0.0 : vector<4xf32>
+  %sums = scf.for %block = [%zero to %blocks step %one](%running = %zeros : vector<4xf32>) -> (vector<4xf32>) {
+    %address = index.add %col_block, %block : index
+    %offset = index.mul %address, %bs : index
+    %packed = view.subview %b[%offset] : view<[%ps]xi8> -> view<[%bs]xi8>
+    %origin = index.mul %block, %block_elements : index
+    %complete = scf.for %j = [%zero to %pieces step %one](%acc = %running : vector<4xf32>) -> (vector<4xf32>) unroll {
+      %staged = index.madd %j, %eight, %local_lane : index
+      %first = index.mul %staged, %eight : index
+      %second = index.add %first, %four : index
+      %a0 = func.call @hip_load_f16_components4(%block_elements, %origin, %first, %a) : (index, index, index, buffer) -> (vector<4xf32>)
+      %a1 = func.call @hip_load_f16_components4(%block_elements, %origin, %second, %a) : (index, index, index, buffer) -> (vector<4xf32>)
+      %w0, %w1 = func.call @hip_decode8_codebook_group(%format, %bs, %packed, %local_lane, %j, %ts, %tables) : (index, index, view<[%bs]xi8>, index, index, index, view<[%ts]xi8>) -> (vector<4xf32>, vector<4xf32>)
+      %lo = func.call @hip_accumulate4(%round_to_half, %a0, %w0, %acc) : (i1, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (vector<4xf32>)
+      %hi = func.call @hip_accumulate4(%round_to_half, %a1, %w1, %lo) : (i1, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (vector<4xf32>)
+      scf.yield %hi : vector<4xf32>
+    }
+    scf.yield %complete : vector<4xf32>
+  }
+  %a0 = vector.extract %sums[0] : vector<4xf32> -> f32
+  %a1 = vector.extract %sums[1] : vector<4xf32> -> f32
+  %a2 = vector.extract %sums[2] : vector<4xf32> -> f32
+  %a3 = vector.extract %sums[3] : vector<4xf32> -> f32
+  %lo = scalar.addf %a0, %a1 : f32
+  %hi = scalar.addf %a2, %a3 : f32
+  %sum = scalar.addf %lo, %hi : f32
+  func.return %sum : f32
+}

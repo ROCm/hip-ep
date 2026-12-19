@@ -137,6 +137,17 @@ def cases(gguf, ggml, golden=None, production=False):
                 result.append((encoding, storage, n, k, rows, "gguf"))
         elif gguf is not None and ggml is not None:
             raise SystemExit(f"no reference covers {encoding}")
+    if gguf is not None:
+        # Check an ordinary row and a large grid with one live column in its
+        # final group. Both projections span three weight blocks.
+        codebook_encodings = ("iq2_xxs", "iq3_xxs", "iq3_s")
+        for encoding in codebook_encodings:
+            for n in (4097, 32769):
+                result.append((encoding, "f32", n, 768, [1], "gguf"))
+        # Leave one output column in the last workgroup. Check every small M
+        # so the narrow row kernel sees both full and partial final row tiles.
+        for encoding in codebook_encodings:
+            result.append((encoding, "f32", 513, 768, list(range(2, 16)), "gguf"))
     return [
         {
             "encoding": e,
@@ -271,6 +282,9 @@ def prepare(args, work, references, processor, units):
 # reached.
 PRODUCTION_KERNELS = {
     "gfx1151 40": [
+        "packed_matmul_rows2_f32_f16",
+        "packed_matmul_rows4_f32_f16",
+        "packed_matmul_rows8_f32_f16",
         "packed_matmul_rows_f16",
         "packed_matmul_rows_f32_block_pair",
         "packed_matmul_rows_f32_f16",
@@ -285,8 +299,12 @@ PRODUCTION_KERNELS = {
         "packed_matmul_wmma_rows_f32_wide",
     ],
     "gfx1201 64": [
+        "packed_matmul_rows2_f32_f16",
+        "packed_matmul_rows4_f32_f16",
+        "packed_matmul_rows8_f32_f16",
         "packed_matmul_rows_f16",
         "packed_matmul_rows_f16_pair",
+        "packed_matmul_rows_f32_codebook_batch",
         "packed_matmul_rows_f32_f16",
         "packed_matmul_wmma_f16",
         "packed_matmul_wmma_f16_large",

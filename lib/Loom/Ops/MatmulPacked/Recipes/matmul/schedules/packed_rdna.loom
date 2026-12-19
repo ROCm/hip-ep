@@ -15,6 +15,53 @@ func.def public pure inline @hip_matmul_f16_prefill_min_rows() -> (index) {
 func.decl pure @hip_target_active_cus_or(%fallback: index) -> (index)
 func.decl pure @hip_grid_workitem_limits() -> (index, index, index, index)
 
+func.decl pure @hip_iq_row_groups(%n: index, %paired: i1) -> (index)
+
+// An ordinary row has enough column work when it exceeds four groups per CU.
+func.def public pure inline @hip_native_row_has_large_grid(%n: index) -> (i1) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %no = scalar.constant false : i1
+  %groups = func.call pure @hip_iq_row_groups(%n, %no) : (index, i1) -> (index)
+  %cus = func.call pure @hip_target_active_cus_or(%zero) : (index) -> (index)
+  %last_group = index.sub %groups, %one : index
+  %last_cu = index.div %last_group, %four : index
+  %large_grid = index.cmp uge, %last_cu, %cus : index
+  func.return %large_grid : i1
+}
+
+// Each native row tile reuses a decoded block for two, four or eight rows.
+// On a narrow projection a single partially filled tile exposes few groups.
+// Schedule those rows independently when the column grid has at most four
+// workgroups per active CU. Full tiles still share weights.
+func.def public pure inline @hip_native_row_tile_counts(%rows: index, %n: index,
+    %eligible: i1) -> (index, index, index, index) {
+  %zero = index.constant 0 : index
+  %two = index.constant 2 : index
+  %four = index.constant 4 : index
+  %eight = index.constant 8 : index
+  %pair = index.cmp ule, %rows, %two : index
+  %above_four = index.cmp ugt, %rows, %four : index
+  %fits_eight = index.cmp ule, %rows, %eight : index
+  %use_eight = scalar.andi %above_four, %fits_eight : i1
+  %large_tile = scf.select %use_eight, %eight, %four : index
+  %tile = scf.select %pair, %two, %large_tile : index
+  %complete_batch = index.cmp uge, %rows, %tile : index
+  %large_grid = func.call pure @hip_native_row_has_large_grid(%n) : (index) -> (i1)
+  %tile_has_work = scalar.ori %complete_batch, %large_grid : i1
+  %several_rows = index.cmp uge, %rows, %two : index
+  %supported = scalar.andi %several_rows, %eligible : i1
+  %tiled = scalar.andi %supported, %tile_has_work : i1
+  %single = scf.select %tiled, %zero, %rows : index
+  %active = scf.select %tiled, %rows, %zero : index
+  %rows2 = scf.select %pair, %active, %zero : index
+  %remaining = scf.select %pair, %zero, %active : index
+  %rows4 = scf.select %use_eight, %zero, %remaining : index
+  %rows8 = scf.select %use_eight, %active, %zero : index
+  func.return %single, %rows2, %rows4, %rows8 : index, index, index, index
+}
+
 func.decl pure @hip_square_grid(%m: index, %n: index, %tile: index) -> (index, index, index)
 
 func.def public pure inline @hip_packed_grid_fits(%x: index, %y: index, %threads: index) -> (i1) {

@@ -11,13 +11,16 @@
 // This helper has no shared-memory allocation or workgroup barrier.
 func.decl @hip_dot_block(%format: index, %as: index, %bs: index, %ts: index,
     %be: index, %packet: index, %within: index, %stride: index,
-    %half_storage: i1, %half_operands: i1, %row_origin: index,
+    %half_storage: i1, %half_operands: i1, %single_row: i1, %single_column: i1, %reuse_row_block: i1, %packed_coefficients: i1, %row_origin: index,
     %packed: view<[%bs]xi8>, %t: view<[%ts]xi8>,
     %a: buffer, %accumulator: vector<4xf32>) -> (vector<4xf32>)
 
 // Two independent contractions over one activation row: column col_0 of b_0 and
 // column col_1 of b_1. Both views share one packed layout and byte size.
 func.def public inline @hip_dot_native_columns(%format: index, %k: index, %row: index, %lane: index, %wave_width: index, %as: index, %ps: index, %bs: index, %ts: index, %be: index, %outer_unroll: index, %large_block_lanes: index, %half_storage: i1, %half_operands: i1, %a: buffer, %b_0: view<[%ps]xi8>, %col_0: index, %b_1: view<[%ps]xi8>, %col_1: index, %t: view<[%ts]xi8>) -> (f32, f32) {
+  %single_row = scalar.constant true : i1
+  %single_column = scalar.constant false : i1
+  %packed_coefficients = scalar.constant false : i1
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c4 = index.constant 4 : index
@@ -48,11 +51,11 @@ func.def public inline @hip_dot_native_columns(%format: index, %k: index, %row: 
       %block_index_0 = index.madd %col_0, %blocks, %packet : index
       %offset_0 = index.mul %block_index_0, %bs : index
       %packed_0 = view.subview %b_0[%offset_0] : view<[%ps]xi8> -> view<[%bs]xi8>
-      %block_sum_0 = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %row_origin, %packed_0, %t, %a, %acc_0) : (index, index, index, index, index, index, index, index, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
+      %block_sum_0 = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %single_row, %single_column, %single_row, %packed_coefficients, %row_origin, %packed_0, %t, %a, %acc_0) : (index, index, index, index, index, index, index, index, i1, i1, i1, i1, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
       %block_index_1 = index.madd %col_1, %blocks, %packet : index
       %offset_1 = index.mul %block_index_1, %bs : index
       %packed_1 = view.subview %b_1[%offset_1] : view<[%ps]xi8> -> view<[%bs]xi8>
-      %block_sum_1 = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %row_origin, %packed_1, %t, %a, %acc_1) : (index, index, index, index, index, index, index, index, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
+      %block_sum_1 = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %single_row, %single_column, %single_row, %packed_coefficients, %row_origin, %packed_1, %t, %a, %acc_1) : (index, index, index, index, index, index, index, index, i1, i1, i1, i1, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
       scf.yield %block_sum_0, %block_sum_1 : vector<4xf32>, vector<4xf32>
     } else {
       scf.yield %acc_0, %acc_1 : vector<4xf32>, vector<4xf32>
