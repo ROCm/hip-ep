@@ -55,7 +55,7 @@ struct IndexerCountsFold : public RewritePattern {
     auto keepdims = reduce->getAttrOfType<IntegerAttr>("keepdims");
     auto countsType =
         dyn_cast<RankedTensorType>(reduce->getResult(0).getType());
-    if (reduce->getNumOperands() != 2 || !keepdims || keepdims.getInt() != 0 ||
+    if (reduce->getNumOperands() != 2 || !keepdims || keepdims.getValue().getSExtValue() != 0 ||
         !countsType || countsType.getRank() != 2 ||
         !countsType.getElementType().isInteger(32)) {
       return rewriter.notifyMatchFailure(

@@ -131,7 +131,7 @@ struct GlobalLpPoolToHip : public mlir::RewritePattern {
     // it. Spec: `p >= 1`.
     int64_t p = 2;
     if (auto pAttr = op->getAttrOfType<mlir::IntegerAttr>("p"))
-      p = pAttr.getInt();
+      p = pAttr.getValue().getSExtValue();
     if (p < 1)
       return rewriter.notifyMatchFailure(
           op, "GlobalLpPool requires p >= 1 (ONNX spec)");

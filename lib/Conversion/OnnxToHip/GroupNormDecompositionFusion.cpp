@@ -121,7 +121,7 @@ bool isFloatSplat(mlir::Value v, double expected) {
 
 bool allowsZeroCopy(mlir::Operation *reshape) {
   auto allowZero = reshape->getAttrOfType<mlir::IntegerAttr>("allowzero");
-  return !allowZero || allowZero.getInt() == 0;
+  return !allowZero || allowZero.getValue().getSExtValue() == 0;
 }
 
 bool hasSingleUser(mlir::Value v, mlir::Operation *user) {
@@ -161,7 +161,7 @@ bool restoresShapeOf(mlir::Operation *reshape, mlir::Value x,
       return false;
     auto start = def->getAttrOfType<mlir::IntegerAttr>("start");
     auto end = def->getAttrOfType<mlir::IntegerAttr>("end");
-    return (!start || start.getInt() == 0) && (!end || end.getInt() >= rank);
+    return (!start || start.getValue().getSExtValue() == 0) && (!end || end.getValue().getSExtValue() >= rank);
   }
   if (auto fromElements =
           mlir::dyn_cast_or_null<mlir::tensor::FromElementsOp>(def)) {
