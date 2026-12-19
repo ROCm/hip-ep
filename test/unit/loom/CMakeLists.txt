@@ -65,6 +65,7 @@ add_test(NAME Loom.ScheduleInterpolationChoiceGfx1201
           --previous "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1201-f32-t41.lut.json"
           --keep "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1201-f32-t48-keep.jsonl"
           --epsilon 0.0440 0.0377 --band-edges 16 --midpoint-margin 0.15 --forward-margin 0.4
+          --measured-reach 0.15
           --check-table "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/gfx1201.lut.json"
           --expect nearest midpoint)
 
