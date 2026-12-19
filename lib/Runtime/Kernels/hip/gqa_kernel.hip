@@ -6444,6 +6444,286 @@ __global__ void __launch_bounds__(256) gqa_paged_decode_grouped_kernel(
   }
 }
 
+// Page-only streaming decode (decode configs with mt == 1). One 256-thread
+// block covers HB query heads of one KV head (the whole GQA group when it
+// fits), so each K/V byte of a split is read once per block. Each lane holds 8
+// dims (one 16-byte load per K and per V row); D128 uses 16-lane key groups,
+// D256 full-wave key groups. Keys are walked in STEP = groups * U steps and
+// the next step's K/V rows are loaded into registers while the current step
+// is scored (no LDS staging or per-step barrier in the KV loop). When a page
+// holds whole key groups, a wave-uniform page id is read ahead of its K/V
+// loads. This is one lookup per step, not a persistent page-table cache.
+// The split count is the grid's y extent (any value up
+// to kPagedDecodeSplits); every split writes a partial, the neutral one when
+// empty, so the standard reducer merges a fixed split count.
+template <int LANES>
+__device__ __forceinline__ float paged_stream_lane_sum(float v) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__))
+  v += d96_row_xor<8>(v);
+  v += d96_row_xor<4>(v);
+  v += d96_row_xor<2>(v);
+  v += d96_row_xor<1>(v);
+  if constexpr (LANES == 32) v += d96_swap_halves(v);
+#else
+#pragma unroll
+  for (int offset = LANES / 2; offset; offset /= 2) v += __shfl_xor(v, offset, LANES);
+#endif
+  return v;
+}
+
+__device__ __forceinline__ void paged_stream_unpack(const uint4 &v, float (&out)[8]) {
+  const uint32_t packed[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const float2 f = __half22float2(__builtin_bit_cast(__half2, packed[j]));
+    out[2 * j] = f.x;
+    out[2 * j + 1] = f.y;
+  }
+}
+
+typedef _Float16 paged_stream_h2 __attribute__((ext_vector_type(2)));
+// Exact fp16 products accumulated in fp32 (v_dot2_f32_f16 where available).
+__device__ __forceinline__ float paged_stream_dot(const uint4 &a, const uint4 &b) {
+  const uint32_t x[4] = {a.x, a.y, a.z, a.w}, y[4] = {b.x, b.y, b.z, b.w};
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__))
+  float s0 = 0.f, s1 = 0.f;
+  s0 = __builtin_amdgcn_fdot2(__builtin_bit_cast(paged_stream_h2, x[0]), __builtin_bit_cast(paged_stream_h2, y[0]), s0, false);
+  s1 = __builtin_amdgcn_fdot2(__builtin_bit_cast(paged_stream_h2, x[1]), __builtin_bit_cast(paged_stream_h2, y[1]), s1, false);
+  s0 = __builtin_amdgcn_fdot2(__builtin_bit_cast(paged_stream_h2, x[2]), __builtin_bit_cast(paged_stream_h2, y[2]), s0, false);
+  s1 = __builtin_amdgcn_fdot2(__builtin_bit_cast(paged_stream_h2, x[3]), __builtin_bit_cast(paged_stream_h2, y[3]), s1, false);
+  return s0 + s1;
+#else
+  float s = 0.f;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const float2 p = __half22float2(__builtin_bit_cast(__half2, x[j]));
+    const float2 r = __half22float2(__builtin_bit_cast(__half2, y[j]));
+    s += p.x * r.x + p.y * r.y;
+  }
+  return s;
+#endif
+}
+
+template <int D, int HB, int U>
+__global__ void __launch_bounds__(256) gqa_paged_decode_stream_kernel(
+    const __half *__restrict__ q, const __half *__restrict__ k, const __half *__restrict__ v,
+    float *__restrict__ partial, int H, int G, float scale, int window, GqaPagedArgs pg) {
+  static_assert(D == 128 || D == 256, "8 dims per lane over a 16- or 32-lane key group");
+  constexpr int DIMS = 8, LANES = D / DIMS, GROUPS = 256 / LANES, STEP = GROUPS * U;
+  const int hpg = H / G;
+  const int blocks_per_kv = hpg / HB;
+  const int blocks_per_batch = G * blocks_per_kv;
+  const int batch = __builtin_amdgcn_readfirstlane(blockIdx.x / blocks_per_batch);
+  const int head_block = __builtin_amdgcn_readfirstlane(blockIdx.x % blocks_per_batch);
+  const int kv_head = head_block / blocks_per_kv;
+  const int head0 = kv_head * hpg + (head_block % blocks_per_kv) * HB;
+  if (!pg.active(batch)) return;
+  const int split = __builtin_amdgcn_readfirstlane(blockIdx.y);
+  const int splits = __builtin_amdgcn_readfirstlane(gridDim.y);
+  const int length = __builtin_amdgcn_readfirstlane(pg.post[batch]);
+  const int lo = window > 0 && length > window ? length - window : 0;
+  // STEP-aligned split ranges, clipped to the visible [lo, length).
+  const int64_t base0 = int64_t(lo) & ~int64_t(STEP - 1);
+  int64_t chunk = (int64_t(length) - base0 + splits - 1) / splits;
+  chunk = (chunk + STEP - 1) / STEP * STEP;
+  const int64_t sfirst = base0 + chunk * split;
+  const int64_t send = sfirst + chunk < int64_t(length) ? sfirst + chunk : int64_t(length);
+  const int64_t clipped_start = sfirst > lo ? sfirst : int64_t(lo);
+  const int start = int(clipped_start < length ? clipped_start : int64_t(length));
+  const int end = int(send);
+
+  const int tid = threadIdx.x, lane = tid % LANES, group = tid / LANES;
+  const int dim0 = lane * DIMS;
+  uint4 query[HB];
+  float acc[HB][DIMS], maximum[HB], denominator[HB];
+  const float scale_log2e = scale * LOG2E;
+#pragma unroll
+  for (int h = 0; h < HB; ++h) {
+    query[h] = *reinterpret_cast<const uint4 *>(q + (size_t(pg.cum[batch]) * H + head0 + h) * D + dim0);
+#pragma unroll
+    for (int i = 0; i < DIMS; ++i) acc[h][i] = 0.f;
+    maximum[h] = -INFINITY; denominator[h] = 0.f;
+  }
+
+  // Scores one step of U key rows per group into the running softmax state.
+  auto consume = [&](unsigned base, const uint4 (&kc)[U], const uint4 (&vc)[U]) {
+    float score[U][HB];
+#pragma unroll
+    for (int u = 0; u < U; ++u)
+#pragma unroll
+      for (int h = 0; h < HB; ++h) score[u][h] = paged_stream_dot(query[h], kc[u]);
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+      const unsigned pos = base + u * GROUPS + group;
+      const bool visible = pos >= unsigned(start) && pos < unsigned(end);
+#pragma unroll
+      for (int h = 0; h < HB; ++h) {
+        const float s = paged_stream_lane_sum<LANES>(score[u][h]) * scale_log2e;
+        score[u][h] = visible ? s : -INFINITY;
+      }
+    }
+    float value[U][DIMS];
+#pragma unroll
+    for (int u = 0; u < U; ++u) paged_stream_unpack(vc[u], value[u]);
+#pragma unroll
+    for (int h = 0; h < HB; ++h) {
+      float top = maximum[h];
+#pragma unroll
+      for (int u = 0; u < U; ++u) top = fmaxf(top, score[u][h]);
+      // top == -inf only while this group has seen no visible key.
+      const float safe = top == -INFINITY ? 0.f : top;
+      const float correction = exp2f(maximum[h] - safe);
+      float weight[U];
+      float l = correction * denominator[h];
+#pragma unroll
+      for (int u = 0; u < U; ++u) { weight[u] = exp2f(score[u][h] - safe); l += weight[u]; }
+      denominator[h] = l;
+#pragma unroll
+      for (int i = 0; i < DIMS; ++i) {
+        float a = correction * acc[h][i];
+#pragma unroll
+        for (int u = 0; u < U; ++u) a += weight[u] * value[u][i];
+        acc[h][i] = a;
+      }
+      maximum[h] = top;
+    }
+  };
+
+  if (start < end) {
+    const unsigned first_step = unsigned(sfirst);  // STEP aligned, <= start
+    // A prefetch may overshoot an int32 length by a few STEP rows. Unsigned
+    // loop/index arithmetic keeps that overshoot defined; all loads clamp
+    // back into [start,end) before narrowing. D <= 256 and U == 1 bound it
+    // far below UINT32_MAX, including lengths near INT32_MAX.
+    auto clamp_pos = [&](unsigned p) {
+      return int(p < unsigned(start) ? unsigned(start) :
+          p >= unsigned(end) ? unsigned(end - 1) : p);
+    };
+    if (pg.page_shift >= 0 && pg.page_size >= GROUPS) {
+      // Every key group of a group-aligned sub-step lies in one page, so its
+      // page id is one wave-uniform (scalar) table read. Page ids are read a
+      // step ahead and K/V rows ping-pong between two register sets: the next
+      // step's rows are in flight while the current step is scored.
+      const int shift = pg.page_shift, page_mask = pg.page_size - 1;
+      const int32_t *table = pg.table + size_t(batch) * pg.columns;
+      const size_t row_stride = size_t(pg.kv_heads) * D;
+      const __half *kb = k + size_t(kv_head) * D + dim0;
+      const __half *vb = v + size_t(kv_head) * D + dim0;
+      auto pages = [&](unsigned base, int (&page)[U]) {
+#pragma unroll
+        for (int u = 0; u < U; ++u)
+          page[u] = __builtin_amdgcn_readfirstlane(table[clamp_pos(base + u * GROUPS) >> shift]);
+      };
+      auto load = [&](unsigned base, const int (&page)[U], uint4 (&kr)[U], uint4 (&vr)[U]) {
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+          const int row = clamp_pos(base + u * GROUPS + group) & page_mask;
+          const size_t off = (size_t(page[u]) * pg.page_size + row) * row_stride;
+          kr[u] = *reinterpret_cast<const uint4 *>(kb + off);
+          vr[u] = *reinterpret_cast<const uint4 *>(vb + off);
+        }
+      };
+      uint4 ka[U], va[U], kz[U], vz[U];
+      int pa[U], pz[U];
+      pages(first_step, pa);
+      load(first_step, pa, ka, va);
+      pages(first_step + STEP, pz);
+      // Two steps per iteration with no exit in between: a conditional exit
+      // would let the compiler sink each prefetch next to its consumer. A
+      // trailing step past `end` is fully masked and leaves the state as is.
+      // The scheduling barriers keep each prefetch ahead of the scoring code
+      // (the scheduler would otherwise sink loads next to their first use).
+      for (unsigned base = first_step; base < unsigned(end); base += 2 * STEP) {
+        load(base + STEP, pz, kz, vz);
+        pages(base + 2 * STEP, pa);
+        __builtin_amdgcn_sched_barrier(0);
+        consume(base, ka, va);
+        __builtin_amdgcn_sched_barrier(0);
+        load(base + 2 * STEP, pa, ka, va);
+        pages(base + 3 * STEP, pz);
+        __builtin_amdgcn_sched_barrier(0);
+        consume(base + STEP, kz, vz);
+        __builtin_amdgcn_sched_barrier(0);
+      }
+    } else {
+      for (unsigned base = first_step; base < unsigned(end); base += STEP) {
+        uint4 kc[U], vc[U];
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+          const size_t off = pg.offset(batch, clamp_pos(base + u * GROUPS + group), kv_head, D) + dim0;
+          kc[u] = *reinterpret_cast<const uint4 *>(k + off);
+          vc[u] = *reinterpret_cast<const uint4 *>(v + off);
+        }
+        consume(base, kc, vc);
+      }
+    }
+  }
+
+  // Merge the key groups one head at a time through an 8 KiB LDS tile.
+  __shared__ float values[GROUPS * D];
+  __shared__ float maxima[HB * GROUPS], denominators[HB * GROUPS];
+  if (!lane) {
+#pragma unroll
+    for (int h = 0; h < HB; ++h) {
+      maxima[h * GROUPS + group] = maximum[h];
+      denominators[h * GROUPS + group] = denominator[h];
+    }
+  }
+#pragma unroll
+  for (int h = 0; h < HB; ++h) {
+    if (h) __syncthreads();
+#pragma unroll
+    for (int i = 0; i < DIMS; i += 4)
+      *reinterpret_cast<float4 *>(&values[group * D + dim0 + i]) =
+          make_float4(acc[h][i], acc[h][i + 1], acc[h][i + 2], acc[h][i + 3]);
+    __syncthreads();
+    for (int e = tid; e < D; e += 256) {
+      float m = -INFINITY;
+#pragma unroll
+      for (int g = 0; g < GROUPS; ++g) m = fmaxf(m, maxima[h * GROUPS + g]);
+      float l = 0.f, value = 0.f;
+      if (m != -INFINITY) {
+#pragma unroll
+        for (int g = 0; g < GROUPS; ++g) {
+          const float c = exp2f(maxima[h * GROUPS + g] - m);
+          l += c * denominators[h * GROUPS + g];
+          value += c * values[g * D + e];
+        }
+      }
+      float *dst = partial + flash_decode_partial_offset(batch, head0 + h, split, H, splits, D);
+      if (!e) { dst[0] = m; dst[1] = l; }
+      dst[2 + e] = value;
+    }
+  }
+}
+template <int D, int HB, int U>
+static void launchPagedStream(hipStream_t stream, const hip_paged_attention_f16_desc &d,
+    const void *q, float *partial, float scale, GqaPagedArgs pg, int splits) {
+  const dim3 grid(unsigned(d.batch * (d.num_heads / HB)), unsigned(splits));
+  gqa_paged_decode_stream_kernel<D, HB, U><<<grid, 256, 0, stream>>>(
+      static_cast<const __half *>(q), static_cast<const __half *>(d.k_pool),
+      static_cast<const __half *>(d.v_pool), partial, d.num_heads, d.kv_num_heads, scale,
+      d.local_window_size, pg);
+}
+// Head-block sizes instantiated for the streaming decode (one key row per
+// group per step; the ping-pong prefetch keeps the next step in flight).
+static bool pagedStreamSupported(int head_dim, int hb) {
+  if (head_dim != 128 && head_dim != 256) return false;
+  return hb == 1 || hb == 2 || hb == 3 || hb == 4 || hb == 6 || hb == 8;
+}
+template <int D>
+static void dispatchPagedStream(hipStream_t stream, const hip_paged_attention_f16_desc &d,
+    const void *q, float *partial, float scale, GqaPagedArgs pg, int splits, int hb) {
+  switch (hb) {
+    case 1: launchPagedStream<D, 1, 1>(stream, d, q, partial, scale, pg, splits); break;
+    case 2: launchPagedStream<D, 2, 1>(stream, d, q, partial, scale, pg, splits); break;
+    case 3: launchPagedStream<D, 3, 1>(stream, d, q, partial, scale, pg, splits); break;
+    case 4: launchPagedStream<D, 4, 1>(stream, d, q, partial, scale, pg, splits); break;
+    case 6: launchPagedStream<D, 6, 1>(stream, d, q, partial, scale, pg, splits); break;
+    case 8: launchPagedStream<D, 8, 1>(stream, d, q, partial, scale, pg, splits); break;
+  }
+}
+
 // Paged launch adapters instantiate the same bodies as the dense kernels.
 // The public entry has already validated metadata and appended K/V on stream.
 template <int D>
@@ -6526,9 +6806,51 @@ GqaPagedConfig gqa_paged_legacy(const hip_paged_attention_f16_desc& d, hip_paged
   if(d.phase==HIP_PAGED_ATTENTION_DECODE) return {c.splits,c.bkv,0,0,0,0};
   return {c.splits,c.bkv,1,d.head_dim==256?0:2,1,d.head_dim==256?2:0};
 }
-// Decode 32, D256 prefill 2 x 14 (sliced and not), D128 prefill 36 v6x + 3
+// Decode 32 + 2 streaming, D256 prefill 2 x 14 (sliced and not), D128 prefill 36 v6x + 3
 // legacy + 2 x 12 ND.
+// Streaming decode (mt == 1) adds up to 2 entries (grid sizes).
 constexpr int kPagedMaxConfigs = 64;
+// Runtime-reported scheduling units; never substitute a physical-CU constant.
+static int pagedStreamDeviceUnits() {
+  // Catalog queries may alternate devices, and a failed first query must not
+  // permanently suppress the optional candidates for this host thread.
+  static thread_local int cached_device=-1, cached_units=0;
+  int device=0;
+  if(hipGetDevice(&device)!=hipSuccess) return 0;
+  if(device!=cached_device) {
+    hipDeviceProp_t prop{};
+    if(hipGetDeviceProperties(&prop,device)!=hipSuccess || prop.multiProcessorCount<=0)
+      return 0;
+    cached_units=prop.multiProcessorCount;
+    cached_device=device;
+  }
+  return cached_units;
+}
+// The streaming decode covers the whole GQA group per block (the largest
+// instantiated divisor), reusing each split's K/V rows across its query heads.
+// Two grid targets use half/all runtime-reported scheduling units. These are
+// optional measured candidates, not a claim about physical CU count or a
+// bandwidth guarantee. The normal tuner still compares them with old routes.
+static int pagedStreamConfigs(const hip_paged_attention_f16_desc& d,GqaPagedConfig* out) {
+  if(d.head_dim!=128&&d.head_dim!=256)return 0;
+  const int hpg=d.num_heads/d.kv_num_heads;
+  const int groups=256/(d.head_dim/8);
+  int hb=0;
+  for(int c:{8,6,4,3,2,1})if(hpg%c==0&&pagedStreamSupported(d.head_dim,c)){hb=c;break;}
+  if(!hb)return 0;
+  const int64_t units=pagedStreamDeviceUnits();
+  const int64_t capacity=int64_t(d.table_columns)*d.page_size;
+  const int64_t per_split=int64_t(d.batch)*(d.num_heads/hb);
+  int n=0,last=0;
+  for(int64_t blocks:{(units+1)/2,units}){
+    int64_t splits=(blocks+per_split-1)/per_split;
+    if(splits>kPagedDecodeSplits)splits=kPagedDecodeSplits;
+    if(splits<=last||(splits>1&&splits*groups*2>capacity))continue;  // >= 2 steps per split
+    last=int(splits);
+    out[n++]={last,groups,hb,0,1,0};
+  }
+  return n;
+}
 static int pagedConfigs(const hip_paged_attention_f16_desc& d,GqaPagedConfig* out) {
   int n=0;
   if(d.phase==HIP_PAGED_ATTENTION_DECODE) {
@@ -6537,6 +6859,7 @@ static int pagedConfigs(const hip_paged_attention_f16_desc& d,GqaPagedConfig* ou
       for (int hb : {1, 2, 3}) if ((d.num_heads / d.kv_num_heads) % hb == 0)
         for (int splits : {0, 1, 2, 4, 8, 16, 32, 64}) out[n++] = {splits, 0, hb, 0, 0, 0};
     }
+    n+=pagedStreamConfigs(d,out+n);
   } else if(d.head_dim==256) {
     PrefillV8xCfg configs[kPrefillV8xMaxCandidates+2];
     const int count=prefillV8xCandidates(d.head_dim,d.num_heads,d.kv_num_heads,configs);
@@ -6603,6 +6926,19 @@ int gqa_paged_attention_f16_launch(void* stream_ptr, const hip_paged_attention_f
     const int adaptive_cap=pg.runtime_adaptive_decode && config.splits>0 ? config.splits : 64;
     pg.adaptive_decode=pg.runtime_adaptive_decode || config.splits==0;
     pg.decode_window=d.local_window_size;
+    if (config.mt == 1) {
+      // Streaming decode: a fixed split count; each split derives its key
+      // range from the device length, so the reducer merges all of them.
+      pg.adaptive_decode=false;
+      if (d.head_dim == 128) {
+        dispatchPagedStream<128>(stream,d,q,partial,scale,pg,config.splits,config.hb);
+        paged_decode_reduce<128><<<d.batch*d.num_heads,128,0,stream>>>(partial,static_cast<__half*>(d.o),d.num_heads,config.splits,pg);
+      } else {
+        dispatchPagedStream<256>(stream,d,q,partial,scale,pg,config.splits,config.hb);
+        paged_decode_reduce<256><<<d.batch*d.num_heads,256,0,stream>>>(partial,static_cast<__half*>(d.o),d.num_heads,config.splits,pg);
+      }
+      return hipGetLastError();
+    }
     if(pg.adaptive_decode) {
       // Reuse the production device wave-slot target. Effective lengths are
       // read on device; physical pool/table capacity never sets useful work.

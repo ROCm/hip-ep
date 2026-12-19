@@ -3411,7 +3411,7 @@
             "required": false,
             "exe_default": -1,
             "make_default": -1,
-            "description": "Nonpositive is full causal history. Positive W includes current token; prefill D256 rejects it."
+            "description": "Nonpositive is full causal history. Positive W includes current token; D256 is supported in both phases."
           },
           {
             "name": "softcap",
@@ -3578,7 +3578,7 @@
         },
         {
           "name": "HIPDNN_PAGED_ATTENTION_CFG",
-          "description": "Optional default, id=N, legacy splits=N;bkv=N or six-field splits/bkv/hb/qw/mt/nd pin. V2 decode splits=0 is adaptive. Actual fixed:pin geometry logged; forbidden with ranking."
+          "description": "Optional default, id=N, legacy splits=N;bkv=N or six-field splits/bkv/hb/qw/mt/nd pin. V2 decode splits=0 is adaptive. Catalogued D128/D256 streaming decode tuples use mt=1 and may use non-power-of-two splits. Every unpinned native decode suite numerically checks those tuples before timing its restored selection. Actual fixed:pin geometry logged; forbidden with ranking."
         },
         {
           "name": "HIPDNN_UT_RANK",
@@ -3812,7 +3812,7 @@
             "required": false,
             "exe_default": -1,
             "make_default": -1,
-            "description": "Nonpositive is full causal history. Positive W includes current token; prefill D256 rejects it."
+            "description": "Nonpositive is full causal history. Positive W includes current token; D256 is supported in both phases."
           },
           {
             "name": "softcap",
@@ -3979,7 +3979,7 @@
         },
         {
           "name": "HIPDNN_PAGED_ATTENTION_CFG",
-          "description": "Optional default, id=N, legacy splits=N;bkv=N or six-field splits/bkv/hb/qw/mt/nd pin. V2 decode splits=0 is adaptive. Actual fixed:pin geometry logged; forbidden with ranking."
+          "description": "Optional default, id=N, legacy splits=N;bkv=N or six-field splits/bkv/hb/qw/mt/nd pin. V2 decode splits=0 is adaptive. Catalogued D128/D256 streaming decode tuples use mt=1 and may use non-power-of-two splits. Every unpinned native decode suite numerically checks those tuples before timing its restored selection. Actual fixed:pin geometry logged; forbidden with ranking."
         },
         {
           "name": "HIPDNN_UT_RANK",
@@ -4211,7 +4211,7 @@
             "required": false,
             "exe_default": -1,
             "make_default": -1,
-            "description": "Nonpositive is full causal history. Positive W includes current token; prefill D256 rejects it."
+            "description": "Nonpositive is full causal history. Positive W includes current token; D256 is supported in both phases."
           },
           {
             "name": "softcap",
@@ -4419,7 +4419,7 @@
         },
         {
           "name": "HIPDNN_PAGED_ATTENTION_CFG",
-          "description": "Optional default, id=N, legacy splits=N;bkv=N or six-field splits/bkv/hb/qw/mt/nd pin. V2 decode splits=0 is adaptive. Actual fixed:pin geometry logged; forbidden with ranking."
+          "description": "Optional default, id=N, legacy splits=N;bkv=N or six-field splits/bkv/hb/qw/mt/nd pin. V2 decode splits=0 is adaptive. Catalogued D128/D256 streaming decode tuples use mt=1 and may use non-power-of-two splits. Every unpinned native decode suite numerically checks those tuples before timing its restored selection. Actual fixed:pin geometry logged; forbidden with ranking."
         },
         {
           "name": "HIPDNN_UT_RANK",
@@ -4622,7 +4622,7 @@
             "required": false,
             "exe_default": -1,
             "make_default": -1,
-            "description": "Nonpositive is full causal history. Positive W includes current token; prefill D256 rejects it."
+            "description": "Nonpositive is full causal history. Positive W includes current token; D256 is supported in both phases."
           },
           {
             "name": "softcap",
@@ -4830,7 +4830,7 @@
         },
         {
           "name": "HIPDNN_PAGED_ATTENTION_CFG",
-          "description": "Optional default, id=N, legacy splits=N;bkv=N or six-field splits/bkv/hb/qw/mt/nd pin. V2 decode splits=0 is adaptive. Actual fixed:pin geometry logged; forbidden with ranking."
+          "description": "Optional default, id=N, legacy splits=N;bkv=N or six-field splits/bkv/hb/qw/mt/nd pin. V2 decode splits=0 is adaptive. Catalogued D128/D256 streaming decode tuples use mt=1 and may use non-power-of-two splits. Every unpinned native decode suite numerically checks those tuples before timing its restored selection. Actual fixed:pin geometry logged; forbidden with ranking."
         },
         {
           "name": "HIPDNN_UT_RANK",

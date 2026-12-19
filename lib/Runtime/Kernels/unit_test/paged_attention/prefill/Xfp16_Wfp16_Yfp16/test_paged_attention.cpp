@@ -218,6 +218,18 @@ static std::vector<Case> build_cases(int coverage) {
     compact(c);c.seed+=unsigned(out.size());out.push_back(c);}
   for(const auto& error:errors){if(error=="none")continue;
     Case c;c.D=64;c.H=4;c.G=1;c.error=error;compact(c);c.seed+=unsigned(out.size());out.push_back(c);}
+  // Both sides of the cooperative-validator batch boundary, at every tier.
+  for(int batch:{256,257}) {
+    Case c;c.B=batch;c.H=1;c.G=1;c.D=64;c.S=32;
+    c.q.assign(batch,1);c.past.assign(batch,0);compact(c);
+    c.seed=0x12160000u+unsigned(batch);out.push_back(c);
+  }
+  // Small pages reach the write-slot cache boundary without a large QK matrix.
+  if(!kDecode)for(int tokens:{1024,1025}) {
+    Case c;c.B=1;c.H=1;c.G=1;c.D=64;c.S=1;
+    c.q={tokens};c.past={0};compact(c);
+    c.seed=0x12160000u+unsigned(tokens);out.push_back(c);
+  }
   return out;
 }
 static Case rank_case(const std::string& shape) {
@@ -260,6 +272,8 @@ static GqaPagedConfig requested_config(const hip_paged_attention_f16_desc& d,con
 #ifdef HIPDNN_UT_RANK_PAGED_ADAPTER
 static void print_catalog(const Case& c) {
   validate_case(c);hip_paged_attention_f16_desc d{};d.phase=kDecode?HIP_PAGED_ATTENTION_DECODE:HIP_PAGED_ATTENTION_PREFILL;d.head_dim=c.D;d.local_window_size=c.window;d.batch=c.B;d.num_heads=c.H;d.kv_num_heads=c.G;d.tokens=0;for(int q:c.q)d.tokens+=q;
+  // Streaming decode and sliced prefill candidates depend on table capacity.
+  d.num_pages=c.P;d.page_size=c.S;d.table_columns=c.M;
   std::printf("UT_CANDIDATES {\"leaf\":%s,\"shape\":%s,\"default\":%s,\"configs\":[",timing::jsonString(kLeaf).c_str(),timing::jsonString(describe_case(c)).c_str(),timing::jsonString(config_string(case_default_config(d))).c_str());
   for(int id=1;id<(gqa_paged_fast_geometry(d)?hipdnn_ut_paged_config_count(&d):1);++id){GqaPagedConfig v;if(hipdnn_ut_paged_config(&d,id,&v))throw std::runtime_error("Page catalog failed");std::printf("%s{\"request\":\"id=%d\",\"final\":%s}",id>1?",":"",id,timing::jsonString(config_string(v)).c_str());}
   std::printf("]}\n");

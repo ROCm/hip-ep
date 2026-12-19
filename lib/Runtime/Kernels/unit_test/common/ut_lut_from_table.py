@@ -46,7 +46,7 @@ def paged_runtime_capacity_key(shape):
     d=paged_shape(shape)
     exact=paged_runtime_key(shape)
     maxima=(f"_maxq{max(d['q'])}_maxkv{max(p+q for p,q in zip(d['past'],d['q'])if q)}")
-    bounds=f"_qupper{sum(d['q'])}_kvlimit{min(d['M']*d['S'],(1<<31)-1)}"
+    bounds=f"_qupper{sum(d['q'])}_kvlimit{min(d['S']*d['M'],(1<<31)-1)}"
     return exact.replace(maxima,bounds,1)
 
 
@@ -64,26 +64,44 @@ def validate_paged_runtime_aliases(doc):
     return aliases
 
 
-def add_paged_runtime_aliases(doc, records):
-    """Explicit opt-in: preserve native keys and unrelated points/config indices."""
+def add_paged_runtime_aliases(doc, records, capacity=()):
+    """Explicit opt-in: preserve native keys and unrelated points/config indices.
+
+    Measured points receive their exact production key. A native recipe listed
+    in `capacity` instead carries its capacity (qupper/kvlimit) key, which the
+    runtime queries first for every length of that table; every point of the
+    same capacity family must then hold the same winner, or the build fails."""
     if doc['schema_version']!=2:
         raise ValueError('migrate Page v1 to v2 before adding runtime aliases')
     selected=set()
     for record in records:
         try:selected.add(record_point('paged_attention',record)['shape'])
         except ValueError:continue
+    capacity=set(capacity)
+    if capacity-selected:
+        raise ValueError('capacity alias requested for an unmeasured recipe: '+sorted(capacity-selected)[0])
     updated,skipped=[],[]
     for point in doc['points']:
         if point['shape']not in selected:continue
-        try:alias=paged_runtime_key(point['shape'])
+        try:
+            alias=(paged_runtime_capacity_key if point['shape'] in capacity else paged_runtime_key)(point['shape'])
         except ValueError as error:
             skipped.append(dict(shape=point['shape'],reason=str(error)))
             continue
         if point.get('runtime_shape')!=alias:
             point['runtime_shape']=alias
             updated.append(dict(shape=point['shape'],runtime_shape=alias))
+    families={}
+    for point in doc['points']:
+        try:family=paged_runtime_capacity_key(point['shape'])
+        except ValueError:continue
+        families.setdefault(family,set()).add(native_config('paged_attention',doc,point))
+    for point in doc['points']:
+        if point['shape'] in capacity and len(families[point['runtime_shape']])!=1:
+            raise ValueError('conflicting winners share one Page capacity alias: '+point['runtime_shape'])
     aliases=validate_paged_runtime_aliases(doc)
-    return dict(updated=updated,skipped=skipped,unique_runtime_keys=len(aliases))
+    return dict(updated=updated,skipped=skipped,unique_runtime_keys=len(aliases),
+                capacity_aliases=sorted(capacity))
 
 
 
@@ -118,13 +136,17 @@ def paged_shape(shape):
     mrope=mrope_layout is not None
     b,h,g,d,p,size,columns,rope,rd,inter,pos,window,shared,seed=map(int,(b,h,g,d,p,size,columns,rope,rd,inter,pos,window,shared,seed))
     q,past=[int(x) for x in q.split('+')],[int(x) for x in past.split('+')]
-    if min(b,h,g,p,size,columns,pos)<=0 or d not in (64,96,128,256) or h%g or len(q)!=b or len(past)!=b:
+    if d not in (64,96,128,256):
+        # Other head sizes run main's generic compatibility path, whose only
+        # configuration is the all-zero default; production never looks it up.
+        raise ValueError('generic Page head size has no table configuration')
+    if min(b,h,g,p,size,columns,pos)<=0 or h%g or len(q)!=b or len(past)!=b:
         raise ValueError('invalid Page base dimensions/arrays')
     if not sum(q) or sum(q)>2**31-1 or any(x+y>2**31-1 or (x+y+size-1)//size>columns for x,y in zip(q,past)):
         raise ValueError('invalid Page T/post/capacity')
     if phase=='decode' and (any(x>1 for x in q) or h//g not in (1,2,3,4,5,6,8,16) and not(h//g==9 and d==128)):
         raise ValueError('unsupported Page decode geometry')
-    if phase=='prefill' and d==256 and window>0 or float(cap)!=0 or not(float(scale)>=0 and float(scale)<float('inf')):
+    if float(cap)!=0 or not(float(scale)>=0 and float(scale)<float('inf')):
         raise ValueError('unsupported Page options')
     if rope and (inter or rd not in (0,d) or any(x and x+y>pos for x,y in zip(q,past))):
         raise ValueError('invalid Page RoPE options/position')
@@ -146,31 +168,64 @@ def paged_leaf(parsed):
     return f"paged_attention/{parsed['phase']}/{variant}"
 
 
+# Host mirrors of the native Page candidate enumerator (gqa_kernel.hip
+# pagedConfigs/pagedStreamConfigs, prefillV6x/V8xCandidates) and the slice
+# rule gqa_paged_prefill_slices. The native validator stays authoritative; a
+# device-dependent streaming split count is checked structurally here.
+PAGED_DECODE_SPLITS=(0,1,2,4,8,16,32,64)
+PAGED_V8X_LAYOUTS=((2,1),(2,2),(2,3),(2,4),(4,1),(4,2))
+
+
+def paged_prefill_slices(d):
+    if d['phase']!='prefill' or d['window']>0 or d['D'] not in (128,256):return 1
+    capacity,per_split=d['S']*d['M'],sum(d['q'])*d['H']*(d['D']+2)*4
+    if capacity<=8192 or not per_split:return 1
+    budget=(512<<20)//per_split
+    if budget<2:return 1
+    keys=8192
+    if -(-capacity//keys)>budget:keys=-(-capacity//budget)
+    keys=(keys+31)//32*32
+    splits=-(-capacity//keys)
+    return splits if 1<splits<=budget and keys<=2**31-1 else 1
+
+
 def paged_config(shape, text):
     d=paged_shape(shape)
     c=config_values(text)
     fields=set(c)
     if fields not in ({'splits','bkv'},{'splits','bkv','hb','qw','mt','nd'}):
         raise ValueError('Page config must contain legacy or versioned final geometry')
+    hpg=d['H']//d['G']
+    hb,qw,mt,nd=(c.get(k,0) for k in ('hb','qw','mt','nd'))
     if d['phase']=='decode':
-        hb=c.get('hb',0)
-        grouped=d['D']==256 and hb in (1,2,3) and (d['H']//d['G'])%hb==0
-        legal=c['bkv']==0 and (0 if len(c)==6 else 1)<=c['splits']<=64
-        legal=legal and (hb==0 or grouped) and all(c.get(k,0)==0 for k in ('qw','mt','nd'))
+        if mt==1:
+            # Streaming decode: one block per whole GQA group (largest
+            # instantiated divisor), groups=256/(D/8) rows per step, >=2 steps.
+            stream_hb=next(x for x in (8,6,4,3,2,1) if hpg%x==0)
+            legal=len(c)==6 and d['D'] in (128,256) and c['bkv']==256//(d['D']//8) and hb==stream_hb
+            legal=legal and qw==0 and nd==0 and 1<=c['splits']<=64
+            legal=legal and (c['splits']==1 or c['splits']*c['bkv']*2<=d['S']*d['M'])
+        else:
+            grouped=d['D']==256 and hb in (1,2,3) and hpg%hb==0
+            legal=c['bkv']==0 and c['splits'] in PAGED_DECODE_SPLITS[0 if len(c)==6 else 1:]
+            legal=legal and (hb==0 or grouped) and qw==0 and mt==0 and nd==0
     else:
+        slices=paged_prefill_slices(d)
         legal=c['splits']==0 and c['bkv'] in ((16,32) if d['D']==256 else (16,32,64))
         if len(c)==6:
-            hb,qw,mt,nd=(c[k] for k in ('hb','qw','mt','nd'))
             legacy=(hb==1 and qw==2 and mt==1 and nd==0 and d['D']<=128)
             if d['D']==256 or d['D']==128 and nd>0:
-                legal=legal and d['window']<=0 and c['bkv'] in (16,32) and mt==1 and qw==0 and (nd,hb) in ((2,1),(2,2),(2,3),(2,4),(4,1),(4,2)) and (d['D']*(c['bkv']+8)+c['bkv']*(d['D']+8))*2+hb*nd*c['bkv']*16*4<=65536
+                layouts=PAGED_V8X_LAYOUTS+(((2,6),) if d['D']==256 else ())
+                smem=(256*(c['bkv']+8)+c['bkv']*(256+8))*2+hb*nd*c['bkv']*16*4
+                legal=c['splits'] in ((0,1) if slices>1 else (0,)) and c['bkv'] in (16,32) and mt==1 and qw==0
+                legal=legal and (nd,hb) in layouts and smem<=65536 and (d['D']==256 or d['window']<=0)
             else:
                 nw=hb*qw
                 layouts=((1,1),(2,1),(1,4),(2,2),(4,1),(1,8),(2,4),(4,2),(8,1))
                 normal=(hb,qw) in layouts and nd==0 and c['bkv'] in (32,64) and mt in ((1,2) if d['D']==64 else (1,))
                 normal=normal and not(d['window']>0 and nw>4) and not(d['D']==96 and nw<4) and not(d['D']==128 and (nw==2 or c['bkv']==64 and nw!=8)) and not(mt==2 and c['bkv']==64)
                 legal=legal and (legacy or normal)
-            legal=legal and hb>0 and (d['H']//d['G'])%hb==0
+            legal=legal and hb>0 and hpg%hb==0
     if not legal:raise ValueError('incompatible Page config geometry')
     return c
 
