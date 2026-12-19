@@ -34,6 +34,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -384,14 +386,24 @@ private:
     for (int64_t dim = 0; shape && dim < rank; ++dim) {
       const uint64_t extent = shape[dim] > 0 ? shape[dim] : 1;
       if (bytes > (std::numeric_limits<uint64_t>::max)() / extent)
-        return nullptr;
+        fatal("the requested output size overflows");
       bytes *= extent;
     }
     void *buffer = nullptr;
     if (hipMalloc(&buffer, static_cast<size_t>(bytes)) != hipSuccess)
-      return nullptr;
+      fatal("cannot allocate a scratch buffer for the requested output");
     scratch.push_back(buffer);
     return buffer;
+  }
+
+  // The generated code builds a memref from the returned pointer, so a null
+  // return would fault on the first write with no diagnostic, and an exception
+  // cannot unwind through its C frames. Stop here, as the ONNX Runtime
+  // allocator callback does, instead of relying on `error` that is only read
+  // after the graph returns.
+  [[noreturn]] static void fatal(const char *what) {
+    std::fprintf(stderr, "hip-ep PyTorch output allocator: %s\n", what);
+    std::abort();
   }
 };
 

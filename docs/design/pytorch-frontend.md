@@ -226,7 +226,9 @@ committed. Every call restores the caller's current device.
   checks them, computes every output size and then runs as above on buffers of
   those sizes. If the graph still asks for an output of a different shape, the
   request gets a scratch buffer, never NULL, and the run fails with `ERROR`
-  after the graph returns.
+  after the graph returns. If even that scratch buffer cannot be allocated,
+  the process aborts with a message, as the ONNX Runtime allocator callback
+  does: the callback has no way to report failure to the generated code.
 
 ## Python package
 
