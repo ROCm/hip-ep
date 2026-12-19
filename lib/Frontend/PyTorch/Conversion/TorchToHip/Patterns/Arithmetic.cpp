@@ -152,8 +152,8 @@ class BinaryLowering : public OpConversionPattern<TorchOp> {
       return rewriter.notifyMatchFailure(op, "requires static tensors");
     Type element = resultType.getElementType();
     // INT32 has no multiplication kernel. The product wraps modulo 2^32, which
-    // is what the low half of the INT64 product is, so it runs widened. Position
-    // ids are masked this way: positions * mask.
+    // is what the low half of the INT64 product is, so it runs widened.
+    // Position ids are masked this way: positions * mask.
     if constexpr (std::is_same_v<TorchOp, Torch::AtenMulTensorOp>) {
       if (element.isSignlessInteger(32) && lhsType == rhsType &&
           lhsType == resultType && isStatic) {
@@ -169,10 +169,11 @@ class BinaryLowering : public OpConversionPattern<TorchOp> {
         };
         Value lhsWide = widen(lhs);
         Value rhsWide = widen(rhs);
-        Value product = hip::MulOp::create(
-                            rewriter, loc, context, lhsWide, rhsWide,
-                            hip::pytorch::emptyLike(rewriter, loc, lhsWide, wide))
-                            ->getResult(0);
+        Value product =
+            hip::MulOp::create(
+                rewriter, loc, context, lhsWide, rhsWide,
+                hip::pytorch::emptyLike(rewriter, loc, lhsWide, wide))
+                ->getResult(0);
         rewriter.replaceOp(
             op, hip::CastOp::create(
                     rewriter, loc, context, product,
@@ -185,7 +186,8 @@ class BinaryLowering : public OpConversionPattern<TorchOp> {
     auto canPromote = [element](Type source) {
       return source == element ||
              (element.isF32() &&
-              (source.isF16() || source.isSignlessInteger(64)));
+              (source.isF16() || source.isSignlessInteger(64) ||
+               source.isSignlessInteger(1)));
     };
     const bool isIntegerMul = std::is_same_v<TorchOp, Torch::AtenMulTensorOp> &&
                               element.isSignlessInteger(64);
