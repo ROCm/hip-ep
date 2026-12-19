@@ -234,6 +234,79 @@ lowerBroadcastLiteralIndices(Operation *op, Value data,
   return success();
 }
 
+std::optional<int64_t> argmaxExtent(Value index);
+
+// data[rows, columns, ...] with literal `rows` and `columns` from an argmax:
+// the lookup of a pooled position, such as the end-of-text token of a text
+// encoder. The gather writes zero for an out-of-range index where PyTorch
+// raises, so both indices must be in range. `rows` is checked here; `columns`
+// is below the extent of the axis its argmax reduced, which must not exceed the
+// axis it indexes. The pair then selects one flat position of the data with its
+// two leading axes merged: columns + rows * extent. INT64 has a subtraction
+// kernel and no addition one, so that sum is computed as columns - (-offset).
+LogicalResult lowerLiteralRowsArgmaxColumns(
+    Operation *op, Value data, Torch::PrimListConstructOp list,
+    ValueRange indices, RankedTensorType resultType, Value context,
+    ConversionPatternRewriter &rewriter) {
+  auto dataType = cast<RankedTensorType>(data.getType());
+  int64_t rank = dataType.getRank();
+  if (!dataType.hasStaticShape() || rank < 2 ||
+      list.getElements().size() != 2 || indices.size() != 2)
+    return failure();
+  DenseIntElementsAttr rows = getLiteralIntegers(list.getElements()[0]);
+  auto columnType = dyn_cast<RankedTensorType>(indices[1].getType());
+  std::optional<int64_t> bound = argmaxExtent(list.getElements()[1]);
+  if (!rows || !columnType || !columnType.hasStaticShape() ||
+      !columnType.getElementType().isSignlessInteger(64) || !bound ||
+      *bound > dataType.getDimSize(1) ||
+      rows.getType().getShape() != columnType.getShape())
+    return failure();
+
+  SmallVector<int64_t> expected(columnType.getShape());
+  llvm::append_range(expected, dataType.getShape().drop_front(2));
+  if (resultType.getShape() != ArrayRef<int64_t>(expected))
+    return failure();
+
+  int64_t extent = dataType.getDimSize(0), width = dataType.getDimSize(1);
+  SmallVector<int64_t> negatedOffsets;
+  for (const APInt &value : rows.getValues<APInt>()) {
+    int64_t row = value.getSExtValue();
+    if (row < -extent || row >= extent)
+      return failure();
+    negatedOffsets.push_back(-(row < 0 ? row + extent : row) * width);
+  }
+
+  Location loc = op->getLoc();
+  auto i64 = rewriter.getI64Type();
+  Value offsets = hip::ConstantOp::create(
+                      rewriter, loc, columnType,
+                      DenseIntElementsAttr::get(
+                          columnType, ArrayRef<int64_t>(negatedOffsets)))
+                      .getResult();
+  Value positions =
+      hip::SubOp::create(
+          rewriter, loc, context, indices[1], offsets,
+          tensor::EmptyOp::create(rewriter, loc, columnType.getShape(), i64))
+          ->getResult(0);
+
+  SmallVector<int64_t> flatShape{extent * width};
+  llvm::append_range(flatShape, dataType.getShape().drop_front(2));
+  SmallVector<ReassociationIndices> groups{{0, 1}};
+  for (int64_t axis = 2; axis < rank; ++axis)
+    groups.push_back({axis});
+  Value flat = tensor::CollapseShapeOp::create(
+      rewriter, loc,
+      RankedTensorType::get(flatShape, dataType.getElementType()), data,
+      groups);
+  Value init = tensor::EmptyOp::create(rewriter, loc, resultType.getShape(),
+                                       resultType.getElementType());
+  rewriter.replaceOp(op, hip::GatherOp::create(rewriter, loc, context, flat,
+                                               positions, init,
+                                               rewriter.getI64IntegerAttr(0))
+                             ->getResults());
+  return success();
+}
+
 template <typename TorchOp>
 class IndexLowering : public OpConversionPattern<TorchOp> {
   using Base = OpConversionPattern<TorchOp>;
@@ -295,7 +368,9 @@ class IndexLowering : public OpConversionPattern<TorchOp> {
       if (succeeded(lowerSeparableIndices(op, data, list, resultType, context,
                                           rewriter)) ||
           succeeded(lowerBroadcastLiteralIndices(op, data, list, resultType,
-                                                 context, rewriter)))
+                                                 context, rewriter)) ||
+          succeeded(lowerLiteralRowsArgmaxColumns(
+              op, data, list, indices, resultType, context, rewriter)))
         return success();
       return rewriter.notifyMatchFailure(
           op, "multiple advanced indices require constant in-bounds "
