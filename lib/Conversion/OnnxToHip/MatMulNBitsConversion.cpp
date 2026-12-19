@@ -108,6 +108,21 @@ MatMulNBitsToHip::matchAndRewrite(mlir::Operation *op,
   }
   auto zpElemSizeAttr = rewriter.getI64IntegerAttr(zpElemSize);
 
+  auto rt = mlir::cast<mlir::RankedTensorType>(op->getResult(0).getType());
+  auto activationType =
+      mlir::cast<mlir::ShapedType>(A.getType()).getElementType();
+  auto scalesType =
+      mlir::cast<mlir::ShapedType>(scales.getType()).getElementType();
+  if (activationType.isBF16() || scalesType.isBF16()) {
+    if (!activationType.isBF16() || !scalesType.isBF16() ||
+        !rt.getElementType().isBF16() ||
+        (bias && !mlir::cast<mlir::ShapedType>(bias.getType())
+                      .getElementType()
+                      .isBF16()))
+      return rewriter.notifyMatchFailure(
+          op, "requires uniform BF16 activation, scales, bias and output");
+  }
+
   // Validate and detect the scales element type. ONNX MatMulNBits allows
   // scales to match either fp16 or fp32 activation/output dtype (this
   // model-dependent choice is independent of the packed-weight dtype). The
@@ -120,7 +135,7 @@ MatMulNBitsToHip::matchAndRewrite(mlir::Operation *op,
   {
     auto scalesTy = mlir::cast<mlir::ShapedType>(scales.getType());
     mlir::Type scalesElemTy = scalesTy.getElementType();
-    if (scalesElemTy.isF16()) {
+    if (scalesElemTy.isF16() || scalesElemTy.isBF16()) {
       scaleElemSize = 2;
     } else if (scalesElemTy.isF32()) {
       scaleElemSize = 4;
@@ -135,7 +150,6 @@ MatMulNBitsToHip::matchAndRewrite(mlir::Operation *op,
   }
   auto scaleElemSizeAttr = rewriter.getI64IntegerAttr(scaleElemSize);
 
-  auto rt = mlir::cast<mlir::RankedTensorType>(op->getResult(0).getType());
   mlir::Value init = createEmptyTensor(rewriter, loc, rt, A);
 
   // Result type inferred from `init` via InferTypeOpInterface — DPS contract:

@@ -100,12 +100,15 @@ struct RmsNormOpLowering : public ConvertOpToLLVMPattern<RmsNormOp> {
     Type elementType = inputType.getElementType();
     Type scaleElem = scaleType.getElementType();
     Type outElem = cast<MemRefType>(op.getOutput().getType()).getElementType();
-    const int64_t inDt = normKernelDatatype(elementType);
-    const int64_t scaleDt = normKernelDatatype(scaleElem);
-    const int64_t outDt = normKernelDatatype(outElem);
+    const bool uniformBf16 =
+        elementType.isBF16() && scaleElem.isBF16() && outElem.isBF16();
+    const int64_t inDt = uniformBf16 ? HIPDNN_EP_DATATYPE_BFLOAT16
+                                     : normKernelDatatype(elementType);
+    const int64_t scaleDt = uniformBf16 ? inDt : normKernelDatatype(scaleElem);
+    const int64_t outDt = uniformBf16 ? inDt : normKernelDatatype(outElem);
     if (inDt < 0 || scaleDt < 0 || outDt < 0)
       return rewriter.notifyMatchFailure(
-          op, "hip.rms_norm requires f16 or f32 tensors");
+          op, "hip.rms_norm requires f16/f32 tensors or all bf16 tensors");
     auto i64Const = [&](int64_t v) -> Value {
       return LLVM::ConstantOp::create(rewriter, loc, i64Type,
                                       rewriter.getI64IntegerAttr(v));
@@ -271,6 +274,11 @@ struct SkipRmsNormOpLowering : public ConvertOpToLLVMPattern<SkipRmsNormOp> {
         rewriter, loc, i64Type,
         rewriter.getI64IntegerAttr(
             quantOutputs.empty() ? 0 : op.getQuantBlockSize()));
+    const bool bf16 = elementType.isBF16();
+    Value format = LLVM::ConstantOp::create(
+        rewriter, loc, i64Type,
+        rewriter.getI64IntegerAttr(bf16 ? HIPDNN_EP_DATATYPE_BFLOAT16
+                                        : elementSizeBytes));
 
     // Runtime function signature (14 params)
     SmallVector<Type> paramTypes = {
@@ -283,7 +291,7 @@ struct SkipRmsNormOpLowering : public ConvertOpToLLVMPattern<SkipRmsNormOp> {
         ptrType, // input_skip_bias_sum (may be nullptr)
         i64Type, // input_num_elements
         i64Type, // gamma_num_elements
-        i64Type, // element_size_bytes
+        i64Type, // element size (legacy) or dtype (typed)
         f32Type, // epsilon
         ptrType, // a_quant (may be nullptr)
         ptrType, // a_scale (may be nullptr)
@@ -291,18 +299,17 @@ struct SkipRmsNormOpLowering : public ConvertOpToLLVMPattern<SkipRmsNormOp> {
     };
 
     FailureOr<LLVM::LLVMFuncOp> funcOp =
-        LLVM::lookupOrCreateFn(rewriter, module, kWrapSkipSimplifiedLayerNorm,
+        LLVM::lookupOrCreateFn(rewriter, module,
+                               bf16 ? "wrap_skip_simplified_layer_norm_typed"
+                                    : kWrapSkipSimplifiedLayerNorm,
                                paramTypes, rewriter.getI32Type());
     if (failed(funcOp))
       return failure();
 
-    SmallVector<Value> args = {statePtr,         inputPtr,
-                               skipPtr,          gammaPtr,
-                               biasPtr,          outputPtr,
-                               skipOutputPtr,    inputNumElements,
-                               gammaNumElements, elementSizeBytesVal,
-                               epsilonVal,       aQuantPtr,
-                               aScalePtr,        quantBlockSizeVal};
+    SmallVector<Value> args = {
+        statePtr,   inputPtr,      skipPtr,          gammaPtr,         biasPtr,
+        outputPtr,  skipOutputPtr, inputNumElements, gammaNumElements, format,
+        epsilonVal, aQuantPtr,     aScalePtr,        quantBlockSizeVal};
 
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);

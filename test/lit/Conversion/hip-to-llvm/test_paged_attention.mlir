@@ -4,6 +4,32 @@
 // RUN: hip-mlir-opt --split-input-file --convert-hip-to-llvm %s | FileCheck %s
 
 module {
+  // CHECK-LABEL: llvm.func @packed_bf16_attention
+  // CHECK: llvm.call @wrap_paged_attention_bf16
+  func.func @packed_bf16_attention(
+      %ctx: !hip.context, %query: memref<?x6144xbf16, 1>,
+      %key: memref<?x256x8x128xbf16, 1>, %value: memref<?x256x8x128xbf16, 1>,
+      %cu: memref<?xi32, 1>, %past: memref<?xi32, 1>, %table: memref<?x?xi32, 1>,
+      %cos: memref<8192x64xbf16, 1>, %sin: memref<8192x64xbf16, 1>,
+      %qnorm: memref<128xbf16, 1>, %knorm: memref<128xbf16, 1>,
+      %out: memref<?x4096xbf16, 1>, %present_key: memref<?x256x8x128xbf16, 1>,
+      %present_value: memref<?x256x8x128xbf16, 1>) {
+    "hip.paged_attention_bf16"(%ctx, %query, %key, %value, %cu, %past, %table,
+        %cos, %sin, %qnorm, %knorm, %out, %present_key, %present_value)
+        {num_heads = 32 : i64, kv_num_heads = 8 : i64, local_window_size = 2048 : i64,
+         scale = 0.0 : f32, qk_norm_epsilon = 1.0e-06 : f32}
+        : (!hip.context, memref<?x6144xbf16, 1>, memref<?x256x8x128xbf16, 1>,
+           memref<?x256x8x128xbf16, 1>, memref<?xi32, 1>, memref<?xi32, 1>,
+           memref<?x?xi32, 1>, memref<8192x64xbf16, 1>, memref<8192x64xbf16, 1>,
+           memref<128xbf16, 1>, memref<128xbf16, 1>, memref<?x4096xbf16, 1>,
+           memref<?x256x8x128xbf16, 1>, memref<?x256x8x128xbf16, 1>) -> ()
+    return
+  }
+}
+
+// -----
+
+module {
   func.func @test_paged_attention_static(
       %ctx: !hip.context,
       %query: memref<4x64xf16, 1>,

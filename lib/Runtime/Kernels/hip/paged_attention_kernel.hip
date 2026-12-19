@@ -3,6 +3,7 @@
  * Licensed under the MIT License.
  */
 #include <hip/hip_runtime.h>
+#include <hip/hip_bfloat16.h>
 #include <hip/hip_fp16.h>
 #include <algorithm>
 #include <cmath>
@@ -20,6 +21,179 @@
 #include "autotune/paged_attention/paged_attention_runtime_key.h"
 
 namespace {
+
+__device__ int bf16Request(const int32_t *cu, int token, int batch) {
+  int request = 0;
+  while (request + 1 < batch && token >= cu[request + 1])
+    ++request;
+  return request;
+}
+
+__device__ int64_t bf16Slot(const int32_t *table, int request, int columns,
+                            int position, int page, int kvHeads, int head) {
+  const auto physical = table[static_cast<int64_t>(request) * columns + position / page];
+  return ((static_cast<int64_t>(physical) * page + position % page) * kvHeads + head) * 128;
+}
+
+__global__ void validateBf16Window(
+    const int32_t *cu, const int32_t *past, const int32_t *table, int tokens,
+    int batch, int columns, int blocks, int page, int rotaryLength, int window,
+    int *error) {
+  const int request = blockIdx.x;
+  const int start = cu[request], end = cu[request + 1], prefix = past[request];
+  if (cu[0] != 0 || cu[batch] != tokens || start < 0 || end <= start ||
+      end > tokens || prefix < 0 || end - start > INT32_MAX - prefix) {
+    if (threadIdx.x == 0)
+      atomicExch(error, -1);
+    return;
+  }
+  const int total = prefix + (end - start);
+  if (total > rotaryLength || total > static_cast<int64_t>(columns) * page) {
+    if (threadIdx.x == 0)
+      atomicExch(error, -1);
+    return;
+  }
+  const int first = max(0, prefix - (window - 1));
+  for (int slot = first / page + threadIdx.x; slot <= (total - 1) / page;
+       slot += blockDim.x) {
+    const int physical = table[static_cast<int64_t>(request) * columns + slot];
+    if (physical < 0 || physical >= blocks) {
+      atomicExch(error, -1);
+      continue;
+    }
+    const int writeBegin = max(0, prefix - slot * page);
+    const int writeEnd = min(page, total - slot * page);
+    if (writeBegin >= writeEnd)
+      continue;
+    for (int other = 0; other < batch; ++other) {
+      const int otherStart = cu[other], otherEnd = cu[other + 1];
+      const int otherPrefix = past[other];
+      if (otherStart < 0 || otherEnd <= otherStart || otherEnd > tokens ||
+          otherPrefix < 0 || otherEnd - otherStart > INT32_MAX - otherPrefix)
+        continue;
+      const int otherTotal = otherPrefix + (otherEnd - otherStart);
+      if (otherTotal > static_cast<int64_t>(columns) * page)
+        continue;
+      const int otherFirst = max(0, otherPrefix - (window - 1));
+      for (int otherSlot = otherFirst / page; otherSlot <= (otherTotal - 1) / page;
+           ++otherSlot) {
+        if (other == request && otherSlot == slot)
+          continue;
+        const int readBegin = max(0, otherFirst - otherSlot * page);
+        const int readEnd = min(page, otherTotal - otherSlot * page);
+        if (physical == table[static_cast<int64_t>(other) * columns + otherSlot] &&
+            writeBegin < readEnd && readBegin < writeEnd)
+          atomicExch(error, -1);
+      }
+    }
+  }
+}
+
+__global__ void preparePackedBf16(
+    const hip_bfloat16 *packed, hip_bfloat16 *key, hip_bfloat16 *value,
+    const int32_t *cu, const int32_t *past, const int32_t *table,
+    const hip_bfloat16 *cosCache, const hip_bfloat16 *sinCache,
+    const hip_bfloat16 *qNorm, const hip_bfloat16 *kNorm, hip_bfloat16 *query,
+    int batch, int columns, int page, int heads, int kvHeads, float epsilon,
+    const int *error) {
+  if (*error)
+    return;
+  __shared__ double reduction[128];
+  __shared__ hip_bfloat16 normalized[128];
+  const int token = blockIdx.x, head = blockIdx.y, dim = threadIdx.x;
+  const int request = bf16Request(cu, token, batch);
+  const int position = past[request] + (token - cu[request]);
+  const int64_t row = static_cast<int64_t>(token) * (heads + 2 * kvHeads) * 128;
+  const bool isQuery = head < heads;
+  const double input = static_cast<float>(packed[row + head * 128 + dim]);
+  reduction[dim] = input * input;
+  __syncthreads();
+  for (int width = 64; width; width /= 2) {
+    if (dim < width)
+      reduction[dim] += reduction[dim + width];
+    __syncthreads();
+  }
+  const auto *weight = isQuery ? qNorm : kNorm;
+  normalized[dim] = hip_bfloat16(static_cast<float>(
+      input / sqrt(reduction[0] / 128.0 + static_cast<double>(epsilon)) *
+      static_cast<double>(static_cast<float>(weight[dim]))));
+  __syncthreads();
+  const int64_t rotary = static_cast<int64_t>(position) * 64 + dim % 64;
+  const float first = static_cast<float>(hip_bfloat16(
+      static_cast<float>(normalized[dim]) * static_cast<float>(cosCache[rotary])));
+  const float second = static_cast<float>(hip_bfloat16(
+      static_cast<float>(normalized[(dim + 64) % 128]) * static_cast<float>(sinCache[rotary])));
+  const hip_bfloat16 rotated(first + (dim < 64 ? -second : second));
+  if (isQuery) {
+    query[(static_cast<int64_t>(token) * heads + head) * 128 + dim] = rotated;
+  } else {
+    const auto slot = bf16Slot(table, request, columns, position, page, kvHeads,
+                               head - heads) + dim;
+    key[slot] = rotated;
+    value[slot] = packed[row + (head + kvHeads) * 128 + dim];
+  }
+}
+
+__global__ void attendPackedBf16(
+    const hip_bfloat16 *query, const hip_bfloat16 *key, const hip_bfloat16 *value,
+    const int32_t *cu, const int32_t *past, const int32_t *table,
+    hip_bfloat16 *output, int batch, int columns, int page, int heads,
+    int kvHeads, int window, float scale, const int *error) {
+  if (*error)
+    return;
+  __shared__ float q[128], weights[128], reduction[128];
+  const int token = blockIdx.x, head = blockIdx.y, dim = threadIdx.x;
+  const int request = bf16Request(cu, token, batch);
+  const int position = past[request] + (token - cu[request]);
+  const int first = max(0, position - (window - 1));
+  const int end = past[request] + (cu[request + 1] - cu[request]);
+  const int kvHead = head / (heads / kvHeads);
+  const int64_t outputIndex = (static_cast<int64_t>(token) * heads + head) * 128 + dim;
+  q[dim] = static_cast<float>(query[outputIndex]);
+  __syncthreads();
+  float maximum = -INFINITY, sum = 0, accumulator = 0;
+  for (int begin = first; begin < end;) {
+    const int count = min(128, end - begin);
+    float score = -INFINITY;
+    if (dim < count) {
+      const auto slot = bf16Slot(table, request, columns, begin + dim, page, kvHeads, kvHead);
+      float dot = 0;
+      for (int index = 0; index < 128; ++index)
+        dot = fmaf(q[index], static_cast<float>(key[slot + index]), dot);
+      score = dot * scale;
+    }
+    reduction[dim] = score;
+    __syncthreads();
+    for (int width = 64; width; width /= 2) {
+      if (dim < width)
+        reduction[dim] = fmaxf(reduction[dim], reduction[dim + width]);
+      __syncthreads();
+    }
+    const float next = fmaxf(maximum, reduction[0]);
+    const float correction = expf(maximum - next);
+    const float probability = dim < count ? expf(score - next) : 0;
+    __syncthreads();
+    weights[dim] = probability;
+    reduction[dim] = probability;
+    __syncthreads();
+    for (int width = 64; width; width /= 2) {
+      if (dim < width)
+        reduction[dim] += reduction[dim + width];
+      __syncthreads();
+    }
+    sum = sum * correction + reduction[0];
+    accumulator *= correction;
+    for (int index = 0; index < count; ++index) {
+      const auto slot = bf16Slot(table, request, columns, begin + index, page, kvHeads, kvHead);
+      accumulator = fmaf(weights[index], static_cast<float>(value[slot + dim]), accumulator);
+    }
+    maximum = next;
+    begin += count;
+    __syncthreads();
+  }
+  output[outputIndex] = hip_bfloat16(accumulator / sum);
+}
+
 constexpr size_t kAlignment = 256;
 thread_local GqaPagedConfig last_config{};
 thread_local bool last_config_valid=false;
@@ -384,6 +558,53 @@ __global__ void mrope_cast_append(hip_paged_attention_mrope_f16_desc d,
   }
 }
 } // namespace
+
+extern "C" HIP_KERNEL_API int hip_paged_attention_bf16_packed(
+    void *stream, const void *query, void *key, void *value,
+    const int32_t *cu, const int32_t *past, const int32_t *table,
+    const void *cosCache, const void *sinCache, const void *qNorm,
+    const void *kNorm, void *scratch, void *output, int tokens, int batch,
+    int columns, int blocks, int page, int heads, int kvHeads,
+    int rotaryLength, int window, float scale, float epsilon, void *errorFlag,
+    const void *keySource, const void *valueSource) {
+  if (!scratch)
+    return hipErrorInvalidValue;
+  auto hipStream = static_cast<hipStream_t>(stream);
+  auto *error = static_cast<int *>(errorFlag);
+  auto *keyBf16 = static_cast<hip_bfloat16 *>(key);
+  auto *valueBf16 = static_cast<hip_bfloat16 *>(value);
+  auto *queryBf16 = static_cast<hip_bfloat16 *>(scratch);
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(validateBf16Window, dim3(batch), dim3(128), 0, hipStream,
+                     cu, past, table, tokens, batch, columns, blocks, page,
+                     rotaryLength, window, error);
+  auto status = hipGetLastError();
+  if (status != hipSuccess)
+    return status;
+  const size_t cacheBytes = size_t(blocks) * page * kvHeads * 128 *
+                            sizeof(hip_bfloat16);
+  const int copyStatus = hip_paged_attention_copy_cache_checked(
+      stream, keySource, valueSource, key, value, cacheBytes, error);
+  if (copyStatus != 0)
+    return copyStatus;
+  hipLaunchKernelGGL(preparePackedBf16, dim3(tokens, heads + kvHeads), dim3(128),
+                     0, hipStream, static_cast<const hip_bfloat16 *>(query),
+                     keyBf16, valueBf16, cu, past, table,
+                     static_cast<const hip_bfloat16 *>(cosCache),
+                     static_cast<const hip_bfloat16 *>(sinCache),
+                     static_cast<const hip_bfloat16 *>(qNorm),
+                     static_cast<const hip_bfloat16 *>(kNorm), queryBf16,
+                     batch, columns, page, heads, kvHeads, epsilon, error);
+  status = hipGetLastError();
+  if (status != hipSuccess)
+    return status;
+  hipLaunchKernelGGL(attendPackedBf16, dim3(tokens, heads), dim3(128), 0,
+                     hipStream, queryBf16, keyBf16, valueBf16, cu, past,
+                     table, static_cast<hip_bfloat16 *>(output), batch, columns,
+                     page, heads, kvHeads, window,
+                     scale == 0 ? 0.08838834765f : scale, error);
+  return hipGetLastError();
+}
 
 extern "C" HIP_KERNEL_API int hip_paged_attention_f16_workspace_size(
     const hip_paged_attention_f16_desc *desc, size_t *bytes) {

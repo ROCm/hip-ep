@@ -110,13 +110,17 @@ int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
                       norm_num_elements))
     return -1;
 
-  const int in_dt = floatDtypeForDatatype(input_dtype);
-  const int scale_dt = floatDtypeForDatatype(scale_dtype);
-  const int out_dt = floatDtypeForDatatype(output_dtype);
+  const bool uniformBf16 = input_dtype == HIPDNN_EP_DATATYPE_BFLOAT16 &&
+                           scale_dtype == input_dtype &&
+                           output_dtype == input_dtype;
+  const int in_dt =
+      uniformBf16 ? HIP_DTYPE_BFLOAT16 : floatDtypeForDatatype(input_dtype);
+  const int scale_dt = uniformBf16 ? in_dt : floatDtypeForDatatype(scale_dtype);
+  const int out_dt = uniformBf16 ? in_dt : floatDtypeForDatatype(output_dtype);
   if (in_dt < 0 || scale_dt < 0 || out_dt < 0) {
     fprintf(stderr,
             "error: wrap_rms_norm: unsupported dtype in/scale/out="
-            "%lld/%lld/%lld (supported: fp16, fp32)\n",
+            "%lld/%lld/%lld (supported: fp16/fp32 or all bf16)\n",
             (long long)input_dtype, (long long)scale_dtype,
             (long long)output_dtype);
     return -1;
