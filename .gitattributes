@@ -13,3 +13,6 @@
 # Cursor agent skills/scripts: LF in repo so Linux pre-commit (licenseheaders)
 # does not rewrite line endings on every CI run.
 .cursor/** text eol=lf working-tree-encoding=UTF-8
+
+# Keep unified-diff context prefixes and a stable CI cache fingerprint.
+.github/patches/strix-halo-oga-selection.patch text eol=lf whitespace=-blank-at-eol
