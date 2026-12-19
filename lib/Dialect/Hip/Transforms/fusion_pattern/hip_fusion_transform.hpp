@@ -1815,7 +1815,6 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
       patterns, mlir::PatternBenefit(kHcPreMixGemmFusionBenefit));
   populateHyperConnectionUpPreMixPattern(
       patterns, mlir::PatternBenefit(kHyperConnectionUpPreMixBenefit));
-
   // pdl patterns here
   if (pdlBuffer.getBufferSize() != 0) {
     mlir::ParserConfig parseConfig(ctx);

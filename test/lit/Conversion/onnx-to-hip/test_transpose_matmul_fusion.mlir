@@ -3,11 +3,12 @@
 
 // ============================================================================
 // TEST PURPOSE:
-// Verify the pre-lowering Transpose(last-two-swap) -> MatMul fold and the
-// resulting hip.matmul transB attribute for attention Q @ K^T patterns.
+// Verify that onnx.Transpose(last-two-swap) feeding onnx.MatMul ends up as the
+// hip.matmul transA / transB attribute for attention Q @ K^T patterns: the
+// conversion emits hip.transpose and the hip.matmul canonicalization folds it.
 // ============================================================================
 
-// RUN: hip-mlir-opt --hip-add-context-arg --convert-onnx-to-hip %s | FileCheck %s
+// RUN: hip-mlir-opt --hip-add-context-arg --convert-onnx-to-hip --hip-fold-transpose-into-matmul %s | FileCheck %s
 
 module {
   func.func @main_graph(%arg0: tensor<1x1xf16>) -> tensor<1x1xf16> {
