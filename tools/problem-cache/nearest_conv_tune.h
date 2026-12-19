@@ -225,6 +225,23 @@ findNearestConvTune(std::string_view problemKey,
                     double weightM = 1.0, double weightN = 1.0,
                     double weightK = 1.0, bool allowNearest = true);
 
+// `problemKey` without the " -outputOrder=..." suffix the autotuner adds for
+// a kernel that stores its result transposed: the key the tables held before
+// that suffix existed.
+std::string_view withoutOutputOrder(std::string_view problemKey);
+
+// findNearestConvTune for a key that may name its store order. The rows of
+// that order come first. With `plainFallback`, a key whose order has no row
+// then takes the row of the plain problem (a table written before the suffix
+// existed). That row's tile was measured for the row-major store, so a tuning
+// run passes false: the order is searched and gets a row of its own.
+std::optional<NearestConvTuneHit>
+findConvTuneForStoreOrder(std::string_view problemKey,
+                          const std::vector<ProblemCacheConvEntry> &entries,
+                          const std::vector<std::string> &rejectedSolutions,
+                          double weightM, double weightN, double weightK,
+                          bool allowNearest, bool plainFallback);
+
 } // namespace hip
 } // namespace mlir
 

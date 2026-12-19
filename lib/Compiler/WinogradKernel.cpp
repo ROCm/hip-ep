@@ -29,13 +29,15 @@ bool winogradKernelSupportsArch(llvm::StringRef arch) {
   return arch == "gfx1151" || arch.starts_with("gfx12");
 }
 
-WinogradConfig pickWinogradInstance(int64_t n, int64_t c, int64_t k, int64_t h,
+WinogradConfig pickWinogradInstance(const ConvLayoutParams &params, int64_t n,
+                                    int64_t c, int64_t k, int64_t h,
                                     int64_t w) {
   // From per-shape timings of the compiled instances on gfx1151 over the
   // shapes that the gate admits: four waves with fold-at-end and the T store
   // win on nearly every shape, including small C over a large image. Eight
   // waves with fold-at-end win when the work per output tile times the tile
-  // count is large (N * C * K about 1.5M and up). The raw filter store
+  // count is large (N * C * K from the arch's eightWaveWork up). The raw
+  // filter store
   // (8 waves, full transform) lost to fold-at-end on every timed gfx1151
   // shape, so it is not instantiated; the kernel keeps its code path, and it
   // can be instantiated again if gfx12 timings show it winning. Every
@@ -44,8 +46,7 @@ WinogradConfig pickWinogradInstance(int64_t n, int64_t c, int64_t k, int64_t h,
   (void)h;
   (void)w;
   WinogradConfig config;
-  constexpr int64_t kEightWaveWork = 1500000;
-  if (n * c * k >= kEightWaveWork)
+  if (n * c * k >= params.eightWaveWork)
     config.waves = 8;
   return config;
 }
@@ -69,12 +70,19 @@ WinogradConfig residualConfig(const WinogradConfig &c, int64_t channels) {
 
 } // namespace
 
-void assignWinogradConfigs(ModuleOp module, llvm::raw_ostream *log) {
+void assignWinogradConfigs(ModuleOp module, const ConvLayoutParams &params,
+                           bool oddClass, llvm::raw_ostream *log) {
   MLIRContext *ctx = module.getContext();
   Type i64 = IntegerType::get(ctx, 64);
   llvm::StringSet<> logged;
+  unsigned convs = 0, inputNhwc = 0, outputNhwc = 0, inputView = 0;
   module.walk([&](WinogradConvOp op) {
-    auto x = cast<ShapedType>(op.getInput().getType()).getShape();
+    ++convs;
+    inputNhwc += op.getInputNhwc() ? 1 : 0;
+    outputNhwc += op.getOutputNhwc() ? 1 : 0;
+    // [N, C, H, W] of the input, however it is stored.
+    SmallVector<int64_t, 4> x = op.getConvInputShape();
+    inputView += op.getInputView() != "none" ? 1 : 0;
     const int64_t k = cast<ShapedType>(op.getWeights().getType()).getDimSize(0);
     // A configuration already on the op (waves != 0) stays; the rest take
     // the rule's.
@@ -84,11 +92,19 @@ void assignWinogradConfigs(ModuleOp module, llvm::raw_ostream *log) {
       config.foldAtEnd = op.getFoldAtEnd();
       config.fullTransform = op.getFullTransform();
     } else {
-      config = pickWinogradInstance(x[0], x[1], k, x[2], x[3]);
+      config = pickWinogradInstance(params, x[0], x[1], k, x[2], x[3]);
     }
-    // A residual conv runs a residual instance.
-    if (op.getResidual())
+    // A residual conv runs a residual instance. The channels-last store and
+    // load and the odd class have instances for the same configurations.
+    const bool odd = x[2] % 2 != 0 || x[3] % 2 != 0;
+    const bool oddInstance =
+        oddClass && odd && !op.getResidual() &&
+        WinogradConvOp::isLayoutClass(static_cast<bool>(op.getBias()), k);
+    if (op.getResidual() || op.getOutputNhwc() || op.getInputNhwc() ||
+        op.getInputView() != "none" || oddInstance)
       config = residualConfig(config, x[1]);
+    if (oddInstance)
+      op.setOddClassAttr(BoolAttr::get(ctx, true));
     op.setShapeClassAttr(BoolAttr::get(ctx, true));
     op.setWavesAttr(IntegerAttr::get(i64, config.waves));
     op.setFoldAtEndAttr(BoolAttr::get(ctx, config.foldAtEnd));
@@ -106,6 +122,10 @@ void assignWinogradConfigs(ModuleOp module, llvm::raw_ostream *log) {
     if (logged.insert(line).second)
       *log << line << "\n";
   });
+  if (log && convs)
+    *log << llvm::formatv("[winograd] layout: {0} convs, {1} input_nhwc, {2} "
+                          "output_nhwc, {3} input_view\n",
+                          convs, inputNhwc, outputNhwc, inputView);
 }
 
 } // namespace mlir::hip

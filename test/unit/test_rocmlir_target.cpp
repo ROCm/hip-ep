@@ -209,11 +209,66 @@ void testArtifactTargetFromOptions() {
 
 } // namespace
 
+// The channels-last layout follows the arch's parameter set when its switch
+// is unset, and the set is part of the target when the layout and Winograd
+// are on. HIPDNN_EP_ROCMLIR_CHANNELS_LAST=0 gives the target without it.
+void testLayoutParamsTarget() {
+  auto has = [](const std::string &target, llvm::StringRef text) {
+    return llvm::StringRef(target).contains(text);
+  };
+  for (const char *name :
+       {"HIPDNN_EP_WINOGRAD", "HIPDNN_EP_ROCMLIR_CHANNELS_LAST",
+        "HIPDNN_EP_ROCMLIR_AUTOTUNE", "HIPDNN_EP_ROCMLIR_SPLITK"})
+    setEnv(name, nullptr);
+  setEnv("HIPDNN_EP_ROCMLIR", "1");
+  setEnv("ROCK_ARCH", "gfx1151");
+  setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "0");
+  const std::string off = rocMlirArtifactTargetFor(&noCU);
+  check(has(off, "+winograd") && !has(off, "+lp=") && !has(off, "+cl="),
+        "layout off: no layout suffix");
+
+  // Unset on an arch whose set has the layout on by default = the value 1.
+  setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", nullptr);
+  std::string target = rocMlirArtifactTargetFor(&noCU);
+  check(has(target, "+cl=force:") && has(target, "+lp=gfx1151."),
+        "gfx1151, unset: layout on, +lp=<key>.<fit>");
+  setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "1");
+  check(rocMlirArtifactTargetFor(&noCU) == target, "unset = 1 on gfx1151");
+
+  // An arch without a set: the layout and Winograd are opt-in, and the set
+  // is "none".
+  setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", nullptr);
+  setEnv("ROCK_ARCH", "gfx1201");
+  target = rocMlirArtifactTargetFor(&noCU);
+  check(!has(target, "+winograd") && !has(target, "+lp=") &&
+            !has(target, "+cl="),
+        "no set: layout and Winograd off by default");
+  setEnv("HIPDNN_EP_WINOGRAD", "1");
+  target = rocMlirArtifactTargetFor(&noCU);
+  check(has(target, "+winograd") && !has(target, "+lp=") &&
+            !has(target, "+cl="),
+        "no set, Winograd opted in: the layout stays off");
+  setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "1");
+  target = rocMlirArtifactTargetFor(&noCU);
+  check(has(target, "+cl=force:") && has(target, "+lp=none."),
+        "no set, both opted in: +lp=none.<fit>");
+  // Winograd off: the set is not read.
+  setEnv("ROCK_ARCH", "gfx1151");
+  setEnv("HIPDNN_EP_WINOGRAD", "0");
+  target = rocMlirArtifactTargetFor(&noCU);
+  check(!has(target, "+winograd") && !has(target, "+lp=") &&
+            has(target, "+cl="),
+        "Winograd off: no parameter-set suffix");
+  setEnv("HIPDNN_EP_WINOGRAD", nullptr);
+  setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", nullptr);
+}
+
 int main() {
   testSelectNumCU();
   testResolveNumCU();
   testArtifactTarget();
   testArtifactTargetFromOptions();
+  testLayoutParamsTarget();
   if (g_failures) {
     llvm::errs() << g_failures << " check(s) failed\n";
     return 1;

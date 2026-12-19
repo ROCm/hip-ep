@@ -7,6 +7,7 @@
 #include "hip/Compiler/PluginRegistry.h"
 #include "hip/Compiler/RocMlir/RocMlirArtifactTarget.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/Transforms/ConvLayoutParams.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "hip/Dialect/Hip/Transforms/Pipelines.h"
 #include "hip/InitAllPasses.h"
@@ -16,9 +17,11 @@
 #ifdef ENABLE_ROCMLIRTRITON
 #include "hip/Compiler/RocMlir/RocMlirAutotune.h"
 #include "hip/Compiler/RocMlir/RocMlirKernelCompiler.h"
+#include "hip/Compiler/RocMlirChannelsLastGate.h"
 #include "hip/Compiler/WinogradKernel.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Func/Transforms/Passes.h"
+#include <functional>
 #include <optional>
 #endif
 
@@ -205,8 +208,101 @@ void dumpModuleText(mlir::ModuleOp module, llvm::StringRef label,
 
 #ifdef ENABLE_ROCMLIRTRITON
 // The Winograd kernels exist for gfx1151 and the gfx12 family only.
-// HIPDNN_EP_WINOGRAD unset: on for gfx1151; 0 / off: off; anything else: on
+// HIPDNN_EP_WINOGRAD unset: on where the arch's parameter set says so
+// (winogradDefaultOn, ConvLayoutParams.h); 0 / off: off; anything else: on
 // wherever the kernels exist.
+// HIPDNN_EP_ROCMLIR_CHANNELS_LAST for this compile. The gated layout reads
+// the tables the autotuner reads, so it is off when there are none: no
+// autotune (HIP_ROCMLIR_SKIP_BENCHMARKING), or a tuning type, under which the
+// tables are not read for hits.
+mlir::hip::RocMlirChannelsLastSetting
+channelsLastSetting(const RocMlirSettings &settings, llvm::StringRef arch) {
+  // Unset: on where the arch's parameter set says so (layoutDefaultOn), as
+  // the value 1; an arch without a fitted set stays channels-first.
+  std::string value = hip_get_env("HIPDNN_EP_ROCMLIR_CHANNELS_LAST");
+  if (value.empty())
+    value = mlir::hip::findConvLayoutParams(arch).layoutDefaultOn ? "1" : "0";
+  mlir::hip::RocMlirChannelsLastSetting setting =
+      mlir::hip::parseRocMlirChannelsLastSetting(value);
+  mlir::hip::AutotuneSpace space;
+  if (setting.gated && (!mlir::hip::rocMlirAutotuneSpace(settings, space) ||
+                        mlir::hip::rocMlirTuningTypeProvided(settings)))
+    setting = {};
+  return setting;
+}
+
+// The parts of the channels-last layout of one compile.
+//
+// HIPDNN_EP_ROCMLIR_CHANNELS_LAST is the one switch: when the layout is on,
+// every part below is on with the value its rule was fitted to, and nothing
+// else selects a part. The Winograd parts need Winograd, and each Winograd
+// form needs the arch's parameter set to list it (winogradForms): an arch
+// without a set keeps its Winograd convs channels-first.
+struct LayoutFeatures {
+  // A Winograd conv that only convolution kernels read stores channels-last,
+  // so it starts a chain.
+  bool winogradStore = false;
+  // The parameter set of the arch (ConvLayoutParams.h): its key and its fit.
+  // The Winograd gate, the Winograd load and the instance choice read it.
+  std::string layoutParams = "none";
+  std::string layoutParamsFit;
+  // The Winograd convs that load a channels-last input, as
+  // hip-rocmlir-channels-last's winograd-load option: "params" (the load
+  // list of the parameter set) or "off".
+  std::string winogradLoad = "off";
+  // The layout and Winograd are both on: the Winograd-or-direct gate reads
+  // the lists of the parameter set for the channels-last layout.
+  bool winogradLayout = false;
+  // A Winograd conv with an odd H or W whose input and output stay
+  // channels-first runs the odd-class instance instead of the general one
+  // (WinogradConvOp's odd_class).
+  bool winogradOddClass = false;
+  // The conv inputs a Winograd kernel reads in place from the source of a
+  // view: a DepthToSpace source stored channels-last (d2s), the source of a
+  // nearest 2x upsample (up2).
+  bool viewD2s = false;
+  bool viewUp2 = false;
+  // The structural parts, on with the layout on every arch: KYXC filters,
+  // the ops that carry a channels-last tensor (pad, resize, tiling pool, the
+  // absorbed nearest-upsample view of a reader), the concat split and the
+  // conv merges around an add and a concat.
+  bool structural = false;
+
+  // hip-winograd-conv's view-read option.
+  std::string viewReadKinds() const {
+    std::string kinds;
+    for (auto [on, name] :
+         {std::pair<bool, const char *>{viewD2s, "d2s"}, {viewUp2, "up2"}})
+      if (on)
+        kinds += (kinds.empty() ? "" : ",") + std::string(name);
+    return kinds;
+  }
+  // The artifact target suffix: the parameter set decides the gate, the
+  // forms and the load, so its key and fit name the module.
+  std::string tag() const {
+    return winogradLayout ? "+lp=" + layoutParams + "." + layoutParamsFit : "";
+  }
+};
+
+// \p layout: the channels-last layout is on. \p winograd: Winograd is on.
+// \p params: the parameter set of the arch.
+LayoutFeatures layoutFeatures(bool layout, bool winograd,
+                              const mlir::hip::ConvLayoutParams &params) {
+  LayoutFeatures features;
+  features.layoutParams = params.key;
+  features.layoutParamsFit = params.fit;
+  features.winogradLayout = layout && winograd;
+  const unsigned forms = features.winogradLayout ? params.winogradForms : 0;
+  features.winogradStore = forms & mlir::hip::kWinogradFormStore;
+  features.winogradLoad =
+      (forms & mlir::hip::kWinogradFormLoad) ? "params" : "off";
+  features.winogradOddClass = forms & mlir::hip::kWinogradFormOddClass;
+  features.viewD2s = forms & mlir::hip::kWinogradFormViewD2s;
+  features.viewUp2 = forms & mlir::hip::kWinogradFormViewUp2;
+  features.structural = layout;
+  return features;
+}
+
 bool winogradRequested(llvm::StringRef arch) {
   // Compare the processor only: ROCK_ARCH may carry target features
   // (gfx1151:xnack-).
@@ -214,7 +310,7 @@ bool winogradRequested(llvm::StringRef arch) {
   if (!mlir::hip::winogradKernelSupportsArch(arch))
     return false;
   if (hip_get_env("HIPDNN_EP_WINOGRAD").empty())
-    return arch == "gfx1151";
+    return mlir::hip::findConvLayoutParams(arch).winogradDefaultOn;
   return hip_env_is_on("HIPDNN_EP_WINOGRAD");
 }
 
@@ -280,8 +376,27 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
       target += "+force-attention";
     // Winograd changes which convs run as rocMLIR kernels, so it is a
     // different artifact.
-    if (!target.empty() && winogradRequested(mlir::hip::resolveRocMlirArch()))
+    if (!target.empty() && winogradRequested(mlir::hip::resolveRocMlirArch())) {
       target += "+winograd";
+    }
+    // The channels-last layout changes kernel signatures and filters, so
+    // each setting is its own artifact. Off adds nothing.
+    if (!target.empty()) {
+      const std::string arch = mlir::hip::resolveRocMlirArch();
+      const mlir::hip::RocMlirChannelsLastSetting channelsLast =
+          channelsLastSetting(settings, arch);
+      if (channelsLast.minSpatial > 0)
+        target += std::string("+cl=") +
+                  (!channelsLast.gated    ? "force"
+                   : channelsLast.perEdge ? "edge"
+                                          : "model") +
+                  ":" + std::to_string(channelsLast.minSpatial);
+      // The parameter set its Winograd parts follow.
+      target +=
+          layoutFeatures(channelsLast.minSpatial > 0, winogradRequested(arch),
+                         mlir::hip::findConvLayoutParams(arch))
+              .tag();
+    }
     return target;
   }
 #else
@@ -629,12 +744,150 @@ bool CompilerDriver::runMLIRPasses(
       // kernel, to compare the kernels of two fusion pipelines.
       // The gated fp16 3x3 convs run with the ahead-of-time Winograd
       // F(2x2, 3x3) kernels where the shape rule says they win
-      // (HIPDNN_EP_WINOGRAD: unset = on for gfx1151, 0 = off); see
-      // docs/design/winograd-conv.md.
+      // (HIPDNN_EP_WINOGRAD: unset = the arch's default, 0 = off); see
+      // docs/design/winograd-conv.md. The shape rules are the clause lists
+      // of the arch's parameter set.
       const bool winograd = winogradRequested(fuseOpts.arch);
-      mlir::hip::addRocMlirFusionPasses(
-          fusePm, fuseOpts, hip_get_env("HIPDNN_EP_ROCMLIR_FUSION_REPORT"),
-          winograd, attentionOpts);
+      const mlir::hip::ConvLayoutParams &layoutParams =
+          mlir::hip::findConvLayoutParams(fuseOpts.arch);
+      const std::string fusionReportPath =
+          hip_get_env("HIPDNN_EP_ROCMLIR_FUSION_REPORT");
+      // HIPDNN_EP_ROCMLIR_CHANNELS_LAST (unset: on where the arch's
+      // parameter set says so; 0: off; see parseRocMlirChannelsLastSetting)
+      // stores the tensors passed between
+      // convolution kernels NHWC, for the element types the arch runs on
+      // matrix cores. It is the one switch of the layout: its parts
+      // (layoutFeatures) follow it. "auto" keeps a tensor NHWC only when its
+      // producer and its readers then have tuned problem-cache rows; that
+      // gate needs the tables the autotuner will read, so the gated layout
+      // is off (NCHW) when there are none: no autotune, or a tuning type,
+      // which does not read tables for hits.
+      mlir::hip::RocMlirChannelsLastSetting channelsLast =
+          channelsLastSetting(rocMlir, fuseOpts.arch);
+      const LayoutFeatures features =
+          layoutFeatures(channelsLast.minSpatial > 0, winograd, layoutParams);
+      mlir::hip::RocMlirFusionExtraOptions extraOpts;
+      extraOpts.winogradViewRead = features.viewReadKinds();
+      extraOpts.winogradViewMinSpatial = channelsLast.minSpatial;
+      extraOpts.concatSplit = features.structural;
+      extraOpts.convFusion = features.structural;
+      extraOpts.layoutParams = features.layoutParams;
+      extraOpts.winogradChannelsLastGate = features.winogradLayout;
+      extraOpts.verbose = hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE");
+      // KYXC filters: the constant filter of each conv that reads an NHWC
+      // tensor is passed OHWI, so rocMLIR loads it in the NHWC input's K order
+      // (y, x, c). On with the layout (the gate keeps a reader's OIHW filter
+      // when its KYXC key has no row).
+      // The weights are ORT initializers still live during this compile.
+      mlir::hip::RocMlirChannelsLastOptions layoutOptions;
+      layoutOptions.kyxcFilters = features.structural;
+      layoutOptions.memorySources = true;
+      layoutOptions.accelTypes.assign(accelTypes.begin(), accelTypes.end());
+      layoutOptions.winogradStore = features.winogradStore;
+      layoutOptions.winogradLoad =
+          mlir::hip::winogradLoadRule(layoutParams, features.winogradLoad);
+      layoutOptions.winogradViewLoad = features.viewD2s;
+      layoutOptions.padCarrier = features.structural;
+      layoutOptions.resizeCarrier = features.structural;
+      layoutOptions.commuteViews = features.structural;
+      layoutOptions.poolCarrier = features.structural;
+      layoutOptions.verbose = extraOpts.verbose;
+      if (channelsLast.gated && channelsLast.minSpatial > 0) {
+        const std::string arch = fuseOpts.arch;
+        const bool verbose = hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE");
+        // The table the autotuner will read: the file of
+        // HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW when set, else the shipped LUT.
+        std::function<bool(llvm::StringRef)> hasRow =
+            mlir::hip::rocMlirProblemCacheRowLookup(
+                arch, hip_get_env("HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW"));
+        mlir::hip::RocMlirChannelsLastGateResult gate;
+        if (mlir::failed(mlir::hip::runRocMlirFusionWithChannelsLastGate(
+                module, fuseOpts, fusionReportPath, winograd, attentionOpts,
+                channelsLast.minSpatial, arch, mlir::hip::resolveRocMlirNumCU(),
+                hasRow, verbose, channelsLast.perEdge, gate, layoutOptions,
+                extraOpts))) {
+          error_message = "rocMLIR fusion passes failed";
+          return false;
+        }
+        const char *decision = gate.edgesKept == 0            ? "nchw"
+                               : gate.edgesKept == gate.edges ? "nhwc"
+                                                              : "mixed";
+        if (verbose) {
+          llvm::errs() << "[CompilerDriver] channels-last gate ("
+                       << (channelsLast.perEdge ? "per edge" : "per model")
+                       << "): " << decision << ", " << gate.edgesKept << " of "
+                       << gate.edges << " edges NHWC, " << gate.changedKernels
+                       << " kernels changed, " << gate.keysWithoutRows.size()
+                       << " of " << gate.keysChecked << " keys without a row, "
+                       << gate.rounds << " rounds ("
+                       << llvm::format("%.1f", gate.gateMs) << " ms; finish "
+                       << llvm::format("%.1f", gate.finishMs) << " ms, lookup "
+                       << llvm::format("%.1f", gate.lookupMs) << " ms)\n";
+          for (const mlir::hip::RocMlirChannelsLastKernelKey &lookup :
+               gate.lookups)
+            llvm::errs() << "[CompilerDriver]   "
+                         << (lookup.hasRow ? "row:    " : "no row: ")
+                         << lookup.kernel << ": " << lookup.key << "\n";
+          for (const std::string &edge : gate.keptEdges)
+            llvm::errs() << "[CompilerDriver]   NHWC edge: " << edge << "\n";
+          for (const std::string &kernel : gate.kyxcKernels)
+            llvm::errs() << "[CompilerDriver]   KYXC filter: " << kernel
+                         << "\n";
+          for (const std::string &kernel : gate.oihwFallbacks)
+            llvm::errs() << "[CompilerDriver]   KYXC no row, OIHW filter: "
+                         << kernel << "\n";
+        }
+        if (!fusionReportPath.empty()) {
+          std::error_code error;
+          std::unique_ptr<llvm::raw_fd_ostream> file;
+          if (fusionReportPath != "-")
+            file = std::make_unique<llvm::raw_fd_ostream>(
+                fusionReportPath, error, llvm::sys::fs::OF_Append);
+          if (!error)
+            (file ? *file : llvm::errs())
+                << llvm::json::Value(llvm::json::Object{
+                       {"kind", "layout"},
+                       {"name", "channels_last"},
+                       {"mode", channelsLast.perEdge ? "edge" : "model"},
+                       {"decision", decision},
+                       {"edges", static_cast<int64_t>(gate.edges)},
+                       {"kept", static_cast<int64_t>(gate.edgesKept)},
+                       {"changed", static_cast<int64_t>(gate.changedKernels)},
+                       {"checked", static_cast<int64_t>(gate.keysChecked)},
+                       {"missing",
+                        static_cast<int64_t>(gate.keysWithoutRows.size())},
+                       {"rounds", static_cast<int64_t>(gate.rounds)},
+                       {"gate_ms", gate.gateMs},
+                       {"nhwc_edges", llvm::json::Array(gate.keptEdges)},
+                       {"kyxc", layoutOptions.kyxcFilters},
+                       {"kyxc_kernels", llvm::json::Array(gate.kyxcKernels)},
+                       {"oihw_fallbacks",
+                        llvm::json::Array(gate.oihwFallbacks)},
+                       {"keys_without_rows",
+                        llvm::json::Array(gate.keysWithoutRows)}})
+                << "\n";
+        }
+        mlir::hip::addRocMlirFusionReportPass(fusePm, fusionReportPath);
+      } else {
+        mlir::hip::RocMlirChannelsLastPassOptions channelsLastPass;
+        channelsLastPass.minSpatial = channelsLast.minSpatial;
+        channelsLastPass.kyxc = layoutOptions.kyxcFilters;
+        channelsLastPass.memorySources = true;
+        channelsLastPass.accelTypes.assign(accelTypes.begin(),
+                                           accelTypes.end());
+        channelsLastPass.winogradStore = layoutOptions.winogradStore;
+        channelsLastPass.padCarrier = layoutOptions.padCarrier;
+        channelsLastPass.layoutParams = features.layoutParams;
+        channelsLastPass.winogradLoad = features.winogradLoad;
+        channelsLastPass.winogradViewLoad = layoutOptions.winogradViewLoad;
+        channelsLastPass.resizeCarrier = layoutOptions.resizeCarrier;
+        channelsLastPass.poolCarrier = layoutOptions.poolCarrier;
+        channelsLastPass.commuteViews = layoutOptions.commuteViews;
+        channelsLastPass.verbose = layoutOptions.verbose;
+        mlir::hip::addRocMlirFusionPasses(fusePm, fuseOpts, fusionReportPath,
+                                          winograd, attentionOpts,
+                                          channelsLastPass, extraOpts);
+      }
       if (mlir::failed(fusePm.run(module))) {
         error_message = "rocMLIR fusion passes failed";
         return false;
@@ -643,8 +896,9 @@ bool CompilerDriver::runMLIRPasses(
       // artifact (its key carries +winograd).
       if (winograd)
         mlir::hip::assignWinogradConfigs(
-            module, hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE") ? &llvm::errs()
-                                                               : nullptr);
+            module, layoutParams, features.winogradOddClass,
+            hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE") ? &llvm::errs()
+                                                       : nullptr);
       // HIPDNN_EP_ROCMLIR_DUMP_IR=hip: the hip MLIR after the ONNX->HIP head
       // and the rocMLIR fusion, as --dump-hip writes it.
       if (dump.kind == RocMlirDump::Kind::Hip)

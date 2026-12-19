@@ -50,7 +50,9 @@ struct WinogradConvOpLowering : public ConvertOpToLLVMPattern<WinogradConvOp> {
       return null;
     };
 
-    ArrayRef<int64_t> x = cast<MemRefType>(op.getInput().getType()).getShape();
+    // [N, C, H, W] of the input, however it is stored.
+    SmallVector<int64_t, 4> x = op.getConvInputShape();
+    StringRef view = op.getInputView();
     const int64_t K = cast<MemRefType>(op.getWeights().getType()).getDimSize(0);
 
     Value input = extractContiguousMemRefPtr(adaptor.getInput(), rewriter, loc);
@@ -96,19 +98,9 @@ struct WinogradConvOpLowering : public ConvertOpToLLVMPattern<WinogradConvOp> {
     if (failed(fn))
       return failure();
     SmallVector<Value, 21> args = {
-        adaptor.getCtx(),
-        getOpStateSlotValue(op, rewriter, loc),
-        input,
-        weights,
-        bias,
-        residual,
-        output,
-        i64Const(x[0]),
-        i64Const(x[1]),
-        i64Const(x[2]),
-        i64Const(x[3]),
-        i64Const(K),
-        i64Const(op.getWaves()),
+        adaptor.getCtx(), getOpStateSlotValue(op, rewriter, loc), input,
+        weights, bias, residual, output, i64Const(x[0]), i64Const(x[1]),
+        i64Const(x[2]), i64Const(x[3]), i64Const(K), i64Const(op.getWaves()),
         i64Const(op.getFoldAtEnd() ? 1 : 0),
         i64Const(op.getFullTransform() ? 1 : 0),
         i64Const(activation != "none" ? 1 : 0),
@@ -116,7 +108,14 @@ struct WinogradConvOpLowering : public ConvertOpToLLVMPattern<WinogradConvOp> {
         f64Const(op.getPostScale().convertToDouble()),
         i64Const(postActivation != "none" ? 1 : 0),
         f64Const(slope(postActivation, op.getPostAlpha())),
-        i64Const(op.getShapeClass() ? 1 : 0)};
+        // Flags: bit 0 allows the shape-class instance, bit 1 stores the
+        // output [N, H, W, K], bit 2 reads the input [N, H, W, C], bits 3
+        // and 4 read it in place from the source of a 2x view (DepthToSpace,
+        // nearest upsample), bit 5 allows the odd-class instance for a
+        // channels-first conv with an odd H or W.
+        i64Const((op.getShapeClass() ? 1 : 0) | (op.getOutputNhwc() ? 2 : 0) |
+                 (op.getInputNhwc() ? 4 : 0) | (view == "d2s" ? 8 : 0) |
+                 (view == "up2" ? 16 : 0) | (op.getOddClass() ? 32 : 0))};
     LLVM::CallOp::create(rewriter, loc, *fn, args);
     rewriter.eraseOp(op);
     return success();

@@ -1893,6 +1893,22 @@ int wrap_pool(RuntimeState *state, void *input, void *output, void *indices,
   return 0;
 }
 
+int wrap_pool_tile_nhwc(RuntimeState *state, void *input, void *output,
+                        int64_t data_type, int64_t pool_mode, int64_t N,
+                        int64_t H, int64_t W, int64_t C, int64_t K) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_pool_tile_nhwc\n");
+    return -1;
+  }
+  MOCK_PRINT("[MOCK] wrap_pool_tile_nhwc(mode=%s, dtype=%s(%lld), N=%lld, "
+             "H=%lld, W=%lld, C=%lld, K=%lld, in=%s, out=%s)\n",
+             hipdnn_ep_pool_mode_name(pool_mode),
+             hipdnn_ep_datatype_name(data_type), (long long)data_type,
+             (long long)N, (long long)H, (long long)W, (long long)C,
+             (long long)K, input ? "yes" : "null", output ? "yes" : "null");
+  return 0;
+}
+
 int wrap_pool_qdq(RuntimeState *state, void *input, void *output, void *indices,
                   int64_t data_type, int64_t pool_mode, int64_t spatial_rank,
                   int64_t N, int64_t C, int64_t in0, int64_t in1, int64_t in2,

@@ -349,6 +349,49 @@ __device__ inline vec<half, 16> pack_wmma_fragment_gfx1151(vec<half, 8> x) {
   return interleave_wmma_fragment_gfx1151(x, permlanex16_swap_gfx1151(x));
 }
 
+// Regroup the D fragment's K interleave for the channels-last writeback: on
+// input lane l holds the 8 values at k = 2 * i + l / 16 of a 16-K block; on
+// output it holds the contiguous k = (l / 16) * 8 + i, so the store is one
+// b128 instead of 8 b16. The lane pair (l, l ^ 16) covers the same output
+// pixel: each lane sends the peer the half of its values that falls in the
+// peer's contiguous range, then interleaves even and odd k with v_perm. The
+// exchange is a cross-lane operation: both lanes of a pair must reach it.
+template <class T>
+__device__ inline vec<T, 8> regroup_wmma_k_rows_gfx1151(vec<T, 8> h, bool low) {
+  static_assert(sizeof(T) == 2, "regroup operates on 16-bit output types");
+  const auto hw = __builtin_bit_cast(vec<uint32_t, 4>, h);
+  const uint32_t p0 = permlanex16_word_gfx1151(low ? hw[2] : hw[0]);
+  const uint32_t p1 = permlanex16_word_gfx1151(low ? hw[3] : hw[1]);
+  const uint32_t e0 = low ? hw[0] : p0;
+  const uint32_t e1 = low ? hw[1] : p1;
+  const uint32_t o0 = low ? p0 : hw[2];
+  const uint32_t o1 = low ? p1 : hw[3];
+  vec<uint32_t, 4> r;
+  r[0] = __builtin_amdgcn_perm(o0, e0, 0x05040100u);
+  r[1] = __builtin_amdgcn_perm(o0, e0, 0x07060302u);
+  r[2] = __builtin_amdgcn_perm(o1, e1, 0x05040100u);
+  r[3] = __builtin_amdgcn_perm(o1, e1, 0x07060302u);
+  return __builtin_bit_cast(vec<T, 8>, r);
+}
+
+// The same regrouping of the fp32 accumulator (one value per word, so the
+// exchange alone, no v_perm): the lane sends the peer the 4 values of its own
+// rows that fall in the peer's contiguous range. For a store whose epilogue
+// reads an input stored like the output (the residual): the epilogue then
+// runs on the contiguous rows, on the same values per (k, pixel).
+__device__ inline vec<float, 8> regroup_wmma_k_rows_f32_gfx1151(vec<float, 8> v,
+                                                                bool low) {
+  const auto w = __builtin_bit_cast(vec<uint32_t, 8>, v);
+  vec<uint32_t, 8> r;
+  repeat_c<4>([&](auto i_val) {
+    constexpr index_int i = i_val;
+    const uint32_t p = permlanex16_word_gfx1151(low ? w[4 + i] : w[i]);
+    r[2 * i] = low ? w[i] : p;
+    r[2 * i + 1] = low ? p : w[4 + i];
+  });
+  return __builtin_bit_cast(vec<float, 8>, r);
+}
+
 // A operand already in the native vec16 layout (read pre-arranged from LDS);
 // only the B operand needs the cross-lane pack.
 __device__ inline vec<float, 8> wmma_gfx1151(vec<half, 16> a, vec<half, 8> b,
@@ -520,6 +563,30 @@ __device__ auto winograd_input_pair(winograd_pair_any, const In &in, Idx idx0,
                                                              in[idx1]};
 }
 
+// The same for the channels-last store of a lane's 8 contiguous K rows
+// (k0 .. k0 + 7 of one output pixel): an input with a
+// load_vec8(voffset, soffset) member (stored [N, H, W, K] like the output,
+// such as the residual) reads them as one vector at the store's offsets;
+// another input (the bias) is read per K row.
+template <class In>
+__device__ auto winograd_input_vec8(winograd_pair_member, const In &in,
+                                    index_int, uint32_t voff, uint32_t soff)
+    -> decltype(in.load_vec8(voff, soff)) {
+  return in.load_vec8(voff, soff);
+}
+
+template <class In>
+__device__ auto winograd_input_vec8(winograd_pair_any, const In &in,
+                                    index_int k0, uint32_t, uint32_t) {
+  static_assert(In::per_k_row, "an input of the channels-last store is read "
+                               "per K row or as a vector of 8 K rows");
+  vec<std::remove_reference_t<decltype(in[array<index_int, 4>{}])>, 8> iv;
+  repeat_c<8>([&](auto ki) {
+    iv[index_int{ki}] = in[array<index_int, 4>{0, k0 + index_int{ki}, 0, 0}];
+  });
+  return iv;
+}
+
 // FULL_TILES writeback: whether row ki of a lane's D fragment (K row k) is
 // in K. The K block is whole (k_whole) or, with K a multiple of 8, its first
 // 8 rows. On gfx11 a lane holds rows 2 * ki + lane / 16 of the block, so the
@@ -566,7 +633,19 @@ __device__ inline bool winograd_full_tiles_k_in(bool k_whole, Ki ki,
 // H and W and K a multiple of 8, so every output tile is whole and every K
 // block whole or its first half (a work-group-uniform test); C16, C a
 // multiple of 16, so every channel block is whole. Both false is the general
-// kernel.
+// kernel. IN_NHWC (shape class only): the input is stored [N, H, W, C]
+// (x's strides say so) with C a multiple of 8. IN_VIEW (shape class only):
+// the input [N, C, H, W] is a view of a packed source of half the height and
+// width, read in place: 1, the DepthToSpace (blocksize 2, DCR) of a source
+// [N, 4 C, H / 2, W / 2]; 2, the nearest 2x upsample of a source
+// [N, C, H / 2, W / 2]. x's lens stay [N, C, H, W]; its strides are the
+// source's (image, plane, row, 1). IN_VIEW 1 with IN_NHWC: the DepthToSpace
+// source is stored [N, H / 2, W / 2, 4 C] (strides image, 1, row, pixel) and
+// C is a multiple of 8. ODD (with FULL_TILES, no view): the shape class
+// without the even H and W: the tiles of the last row or column of an odd H
+// or W are partial. Their loads outside the input return 0 as in the general
+// kernel, and their stores outside the output go to the descriptor's
+// out-of-range offset, which drops them: no branch per lane.
 //
 // f is the epilogue, called on the fp32 accumulator (PostInput: a float or a
 // vec<float, 2> pair) and the extra inputs at the position; it returns the
@@ -586,8 +665,9 @@ __device__ inline bool winograd_full_tiles_k_in(bool k_whole, Ki ki,
 // index math keeps their general form, which the measured register
 // allocation depends on.
 template <index_int NW, bool FE, bool FT, bool FULL_TILES = false,
-          bool C16 = false, class F, class Output, class Input, class Weights,
-          class... Inputs>
+          bool C16 = false, bool OUT_NHWC = false, bool IN_NHWC = false,
+          index_int IN_VIEW = 0, bool ODD = false, class F, class Output,
+          class Input, class Weights, class... Inputs>
 __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
                                        Inputs... inputs) {
   constexpr index_int CB = 16;
@@ -595,6 +675,8 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
   constexpr index_int SK = 1;
   using PostInput = float;
   static_assert(CB % 16 == 0, "CB must be a multiple of WMMA K (16)");
+  static_assert(not ODD or (FULL_TILES and IN_VIEW == 0),
+                "ODD is a shape-class flag, without a view read");
   static_assert(KW >= 1, "KW must be >= 1");
   constexpr int32_t x_guard = HIP_WINOGRAD_X_GUARD_BYTES;
   static_assert(x_guard == 0 or (x_guard >= 4 and x_guard % 2 == 0),
@@ -717,8 +799,11 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
   // returns 0 for OOB byte offsets so we don't need explicit bounds checks.
   const auto x_sh = x_shape.strides;
   const auto *x_data = x.data() - x_guard / static_cast<int32_t>(sizeof(half));
+  // A view's source has N images of x_sh[0] elements.
   const uint32_t x_byte_count =
-      static_cast<uint32_t>(x_shape.element_space()) * sizeof(half) +
+      static_cast<uint32_t>(IN_VIEW != 0 ? n * x_sh[0]
+                                         : x_shape.element_space()) *
+          sizeof(half) +
       2 * x_guard;
   auto x_rsrc = make_oob_buffer_rsrc(x_data, x_byte_count);
 
@@ -780,6 +865,17 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
   const bool v_wok2 = (2 >= v_j0 and 2 < v_j1);
   const bool v_wok3 = (3 >= v_j0 and 3 < v_j1);
 
+  // OUT_NHWC: the byte offset of the lane's tile in the output, the one
+  // per-lane value the store after the channel loop needs. Formed here, it
+  // is the only tile value that stays live across the loop for the store
+  // (formed at the store, n_idx, th_idx and tw_idx would all stay live).
+  uint32_t out_tile_off = 0;
+  if constexpr (OUT_NHWC)
+    out_tile_off =
+        (n_idx * out_shape.strides[0] + 2 * th_idx * out_shape.strides[2] +
+         2 * tw_idx * out_shape.strides[3]) *
+        sizeof(typename Output::type);
+
   // c-block range for this wave (= [0, cblocks) when SK=1; partitioned
   // round-robin across the SK waves of an NT-group when SK>1).
   const index_int cb_per_part = (cblocks + SK - 1) / SK;
@@ -805,7 +901,7 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
   // selectors, as many VGPRs as the two masks they replace.
   const array<uint32_t, 4> w_pair_sel = {
       v_wok0 ? 0x05040100u : 0x0c0c0c0cu, 0x07060302u,
-      (FULL_TILES or v_wok2) ? 0x05040100u : 0x0c0c0c0cu,
+      ((FULL_TILES and not ODD) or v_wok2) ? 0x05040100u : 0x0c0c0c0cu,
       v_wok3 ? 0x07060302u : 0x0c0c0c0cu};
 
   for (index_int cb = cb_start; cb < cb_end; ++cb) {
@@ -828,6 +924,12 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
     // columns; the per-element fallback handles other strides. Inactive
     // lanes have `off == x_byte_count`, so every load returns 0.
     {
+      // The form of the scaled input transform (the value range note): the
+      // odd class takes the general kernel's (its channels-first load has a
+      // third W selector live in the loop, like the general kernel, and no
+      // room for the other form), in every layout, so that each odd-class
+      // instance is bit-identical to the general instance it replaces.
+      constexpr bool pre_scale = not FULL_TILES or ODD;
       auto channel_off = [&](index_int vc, index_int ci) {
         const index_int c_in_block = vc * 16 + c_off + ci;
         const index_int c = c_base + c_in_block;
@@ -836,7 +938,215 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
             n_off + static_cast<int32_t>(c * x_sh[1]) * sizeof(half);
         return active ? (base_off + hw_off) : oob_byte;
       };
-      if (sw_b == 2) {
+      if constexpr (IN_VIEW != 0 and not IN_NHWC) {
+        // The input is a 2x view of a packed source S (x_sh are S's
+        // strides). The tile's rows 2 th - 1 .. 2 th + 2 are S's rows
+        // th - 1, th, th, th + 1 and its columns S's columns tw - 1, tw, tw,
+        // tw + 1, so the loads start at S's (th - 1, tw - 1). The words are
+        // built per channel pair as in the packed path below, from the same
+        // values, so V is bit-identical to that of the materialised view.
+        // Rows 0 and 3 and columns 0 and 3 can be outside the input (hi,
+        // wj): such a row loads at the OOB offset (0), such a column takes
+        // the zero byte selector.
+        static_assert(FULL_TILES, "IN_VIEW is a shape-class flag");
+        static_assert(IN_VIEW == 1 or IN_VIEW == 2, "unknown IN_VIEW");
+        (void)channel_off;
+        (void)hw_off;
+        (void)sw_b;
+        const int32_t src_off = n_off + x_guard +
+                                (static_cast<int>(th_idx) - 1) * sh_b +
+                                (static_cast<int>(tw_idx) - 1) * 2;
+        constexpr array<index_int, 4> src_row = {0, 1, 1, 2};
+        constexpr uint32_t sel_lo = 0x05040100u, sel_hi = 0x07060302u,
+                           sel_zero = 0x0c0c0c0cu;
+        if constexpr (IN_VIEW == 2) {
+          // Nearest 2x: X[c, y, x] = S[c, y / 2, x / 2]. Three b64 row loads
+          // per channel (S's columns tw - 1 .. tw + 2; the last is unused).
+          array<array<array<vec<uint32_t, 2>, 3>, 8>, v_chunks> raw;
+          repeat_c<v_chunks>([&](auto vc_val) {
+            constexpr index_int vc = vc_val;
+            repeat_c<8>([&](auto ci_val) {
+              const index_int c = c_base + vc * 16 + c_off + ci_val;
+              const bool active = nt_active and (C16 or c < in_c);
+              const int32_t off =
+                  src_off + static_cast<int32_t>(c * x_sh[1]) * sizeof(half);
+              repeat_c<3>([&](auto r) {
+                constexpr index_int row = r;
+                const bool ok =
+                    active and (row == 0 ? hi[0] : (row == 2 ? hi[3] : true));
+                const int32_t row_off =
+                    ok ? off + static_cast<int>(r) * sh_b : oob_byte;
+                raw[vc][ci_val][r] =
+                    __builtin_amdgcn_raw_buffer_load_b64(x_rsrc, row_off, 0, 0);
+              });
+            });
+          });
+          // Column j is half {0, 1, 1, 2} of the row.
+          const array<uint32_t, 4> sel = {wj[0] ? sel_lo : sel_zero, sel_hi,
+                                          sel_hi, wj[3] ? sel_lo : sel_zero};
+          repeat_c<v_chunks>([&](auto vc_val) {
+            constexpr index_int vc = vc_val;
+            repeat_c<4>([&](auto pr_val) {
+              constexpr index_int pr = pr_val;
+              array<vec<half, 2>, 16> d;
+              repeat_c<4>([&](auto i) {
+                repeat_c<4>([&](auto j) {
+                  constexpr index_int word = index_int{j} == 3 ? 1 : 0;
+                  d[i * 4 + j] = __builtin_bit_cast(
+                      vec<half, 2>,
+                      __builtin_amdgcn_perm(
+                          raw[vc][2 * pr + 1][src_row[i]][word],
+                          raw[vc][2 * pr][src_row[i]][word], sel[j]));
+                });
+              });
+              array<vec<half, 2>, 16> v;
+              winograd_input_transform_f23_vec<false>(d, v);
+              repeat_c<16>([&](auto wp) { v_pair[vc][pr][wp] = v[wp]; });
+            });
+          });
+        } else {
+          // DepthToSpace, blocksize 2, DCR:
+          // X[c, y, x] = S[((y & 1) * 2 + (x & 1)) * C + c, y / 2, x / 2].
+          // Tile row i has y phase (i + 1) & 1; its columns 0 and 2 (x
+          // phase 1) are S's columns tw - 1 and tw of plane 1 of that row
+          // phase, its columns 1 and 3 (x phase 0) S's columns tw and
+          // tw + 1 of plane 0: one b32 per plane, row and channel, 32 loads
+          // per chunk as in the packed path.
+          //
+          // The offset of a load is the lane's part (its tile, its first
+          // channel of the chunk and the tile row: 4 values) plus a part
+          // that is the same on every lane (the phase's plane block, the
+          // channel within the chunk, the column), passed as the load's
+          // scalar offset: the 64 loads need no per-lane offset of their
+          // own. A lane offset that is loaded is never negative (the guard
+          // covers column tw - 1 = -1; row th - 1 = -1 is outside H), as
+          // the range check of the descriptor needs.
+          array<array<array<array<uint32_t, 2>, 4>, 8>, v_chunks> raw;
+          repeat_c<v_chunks>([&](auto vc_val) {
+            constexpr index_int vc = vc_val;
+            const index_int c0 = c_base + vc * 16 + c_off;
+            const int32_t lane_off =
+                src_off + static_cast<int32_t>(c0 * x_sh[1]) * sizeof(half);
+            // The channels of the chunk below C: ci < c_left.
+            const int32_t c_left =
+                static_cast<int32_t>(in_c) - static_cast<int32_t>(c0);
+            array<int32_t, 4> row_off;
+            repeat_c<4>([&](auto i) {
+              row_off[i] = (nt_active and hi[i])
+                               ? lane_off + static_cast<int>(src_row[i]) * sh_b
+                               : oob_byte;
+            });
+            repeat_c<8>([&](auto ci_val) {
+              constexpr int32_t ci = ci_val;
+              const bool active = C16 or ci < c_left;
+              repeat_c<4>([&](auto i) {
+                constexpr index_int y_phase = (index_int{i} + 1) & 1;
+                repeat_c<2>([&](auto x_phase) {
+                  const index_int plane =
+                      (y_phase * 2 + index_int{x_phase}) * in_c + ci;
+                  const int32_t plane_off =
+                      static_cast<int32_t>(plane * x_sh[1]) * sizeof(half) +
+                      (index_int{x_phase} == 0 ? 2 : 0);
+                  raw[vc][ci_val][i][x_phase] =
+                      __builtin_amdgcn_raw_buffer_load_b32(
+                          x_rsrc, active ? row_off[i] : oob_byte, plane_off, 0);
+                });
+              });
+            });
+          });
+          // Column j: x phase 1, 0, 1, 0 and half 0, 0, 1, 1 of its load.
+          const array<uint32_t, 4> sel = {wj[0] ? sel_lo : sel_zero, sel_lo,
+                                          sel_hi, wj[3] ? sel_hi : sel_zero};
+          repeat_c<v_chunks>([&](auto vc_val) {
+            constexpr index_int vc = vc_val;
+            repeat_c<4>([&](auto pr_val) {
+              constexpr index_int pr = pr_val;
+              array<vec<half, 2>, 16> d;
+              repeat_c<4>([&](auto i) {
+                repeat_c<4>([&](auto j) {
+                  constexpr index_int x_phase = (index_int{j} + 1) & 1;
+                  d[i * 4 + j] = __builtin_bit_cast(
+                      vec<half, 2>, __builtin_amdgcn_perm(
+                                        raw[vc][2 * pr + 1][i][x_phase],
+                                        raw[vc][2 * pr][i][x_phase], sel[j]));
+                });
+              });
+              array<vec<half, 2>, 16> v;
+              winograd_input_transform_f23_vec<false>(d, v);
+              repeat_c<16>([&](auto wp) { v_pair[vc][pr][wp] = v[wp]; });
+            });
+          });
+        }
+      } else if constexpr (IN_NHWC) {
+        // The input is stored [N, H, W, C]: the lane's 8 channels of a tile
+        // position are one b128, so 16 loads per chunk instead of the 32
+        // b64 row loads of the packed NCHW path. Word pr of a load is the
+        // channel pair (2 * pr, 2 * pr + 1): the same (c, c + 1) words the
+        // NCHW path builds with v_perm_b32, so the transform sees the same
+        // operands and V is bit-identical. A position outside H or W, an
+        // inactive lane and (without C16) a chunk past C load at the OOB
+        // offset (0); C is a multiple of 8, so a chunk is whole or empty.
+        //
+        // With IN_VIEW 1 the input is the DepthToSpace (blocksize 2, DCR) of
+        // a channels-last source S [N, H / 2, W / 2, 4 C]:
+        // X[y, x, c] = S[y / 2, x / 2, ((y & 1) * 2 + (x & 1)) * C + c], so
+        // the 8 channels of a tile position are still one b128, at S's pixel
+        // (th - 1 + {0, 1, 1, 2}[i], tw - 1 + {0, 1, 1, 2}[j]) and channel
+        // block (i + 1) & 1, (j + 1) & 1: the same values as on the stored
+        // view, with a quarter of the loads of the packed source.
+        static_assert(FULL_TILES, "IN_NHWC is a shape-class flag");
+        static_assert(IN_VIEW == 0 or IN_VIEW == 1,
+                      "only the DepthToSpace view has a channels-last source");
+        (void)channel_off;
+        constexpr array<index_int, 4> view_step = {0, 1, 1, 2};
+        array<array<vec<half, 8>, 16>, v_chunks> raw;
+        repeat_c<v_chunks>([&](auto vc_val) {
+          constexpr index_int vc = vc_val;
+          const index_int c = c_base + vc * 16 + c_off;
+          const bool active = nt_active and (C16 or c < in_c);
+          // IN_VIEW: S's pixel (th - 1, tw - 1), else the tile's first.
+          const int32_t off =
+              (IN_VIEW == 1
+                   ? n_off + x_guard + (static_cast<int>(th_idx) - 1) * sh_b +
+                         (static_cast<int>(tw_idx) - 1) * sw_b
+                   : n_off + hw_off) +
+              static_cast<int32_t>(c * x_sh[1]) * sizeof(half);
+          repeat_c<4>([&](auto i) {
+            repeat_c<4>([&](auto j) {
+              constexpr index_int phase =
+                  ((index_int{i} + 1) & 1) * 2 + ((index_int{j} + 1) & 1);
+              const int32_t pos_off =
+                  IN_VIEW == 1
+                      ? static_cast<int>(view_step[i]) * sh_b +
+                            static_cast<int>(view_step[j]) * sw_b +
+                            static_cast<int32_t>(phase * in_c) *
+                                static_cast<int32_t>(sizeof(half))
+                      : static_cast<int>(i) * sh_b + static_cast<int>(j) * sw_b;
+              const int32_t e_off =
+                  (active and hi[i] and wj[j]) ? off + pos_off : oob_byte;
+              auto word =
+                  __builtin_amdgcn_raw_buffer_load_b128(x_rsrc, e_off, 0, 0);
+              raw[vc][i * 4 + j] = bit_cast<vec<half, 8>>(word);
+            });
+          });
+        });
+        repeat_c<v_chunks>([&](auto vc_val) {
+          constexpr index_int vc = vc_val;
+          repeat_c<4>([&](auto pr_val) {
+            constexpr index_int pr = pr_val;
+            array<vec<half, 2>, 16> d;
+            repeat_c<16>([&](auto e) {
+              const vec<half, 8> h = raw[vc][e];
+              d[e] = __builtin_shufflevector(h, h, 2 * pr, 2 * pr + 1);
+              if constexpr (pre_scale)
+                d[e] = d[e] * half(winograd_input_scale);
+            });
+            array<vec<half, 2>, 16> v;
+            winograd_input_transform_f23_vec<pre_scale>(d, v);
+            repeat_c<16>([&](auto wp) { v_pair[vc][pr][wp] = v[wp]; });
+          });
+        });
+      } else if (sw_b == 2) {
         // One b64 per row (4 columns) and channel, H-OOB rows and
         // inactive channels at the OOB offset (0). Then per channel
         // pair and row, 4 v_perm_b32 build the (c, c + 1) words of
@@ -871,12 +1181,12 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
                                       raw[vc][2 * pr][i][word], w_pair_sel[j]));
                 // The general instances scale the words here, in place (the
                 // value range note at the input transform).
-                if constexpr (not FULL_TILES)
+                if constexpr (pre_scale)
                   d[i * 4 + j] = d[i * 4 + j] * half(winograd_input_scale);
               });
             });
             array<vec<half, 2>, 16> v;
-            winograd_input_transform_f23_vec<not FULL_TILES>(d, v);
+            winograd_input_transform_f23_vec<pre_scale>(d, v);
             repeat_c<16>([&](auto wp) { v_pair[vc][pr][wp] = v[wp]; });
           });
         });
@@ -1216,6 +1526,109 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
   // the converted j=0/j=1 store pair), doubling the global_store count.
 
   static_assert(sizeof(out_type) == 2, "the stores are of 2-byte outputs");
+  static_assert(not OUT_NHWC or (FULL_TILES and KW == 1),
+                "the channels-last store is a shape-class store");
+  if constexpr (OUT_NHWC) {
+    // Channels-last output (the K stride is one element): the 8 K values a
+    // lane stores for an output pixel are contiguous, one b128 store per
+    // pixel. The epilogue runs on the lane's own K rows (the extra inputs
+    // are read at those rows) before the rows are regrouped, so it computes
+    // exactly what the channels-first store computes. With K a multiple of 8
+    // the block is whole or its first half: the regrouped lane's 8 rows are
+    // all in K or all outside.
+    const uint32_t out_bytes =
+        static_cast<uint32_t>(out_shape.element_space()) * sizeof(out_type);
+    const auto out_rsrc = make_oob_buffer_rsrc(out_data, out_bytes);
+    const index_int k_own = k_base + k_row_offset;
+#if HIP_WINOGRAD_GFX11
+    const index_int k_cont = k_base + (lane / 16) * 8;
+#else
+    const index_int k_cont = k_own;
+#endif
+    const bool k_ok = k_cont < out_c;
+    // The extra inputs of this store are read per K row (the bias) or at
+    // the store's own offsets (the residual), so no tile value but
+    // out_tile_off is needed here.
+    // The lane's 8 K values of the tile's first pixel; pixel (i, j) is a
+    // step that is the same on every lane, the store's scalar offset.
+    const uint32_t voff = out_tile_off + k_cont * sk * sizeof(out_type);
+    // ODD: pixel (i, j) of a partial tile is outside the output for i = 1
+    // past an odd H or j = 1 past an odd W (the input rows and columns
+    // 2 of the tile: hi[2], wj[2]); such a store takes the out-of-range
+    // offset. The same for a lane whose K rows are past K.
+    auto pixel_voff = [&](index_int i, index_int j) {
+      const bool in = k_ok and (i == 0 or hi[2]) and (j == 0 or wj[2]);
+      return in ? voff : out_bytes;
+    };
+    constexpr bool own_rows =
+        (std::remove_reference_t<Inputs>::per_k_row and ...);
+    if constexpr (not own_rows) {
+      // An extra input is stored like the output (the residual): regroup the
+      // accumulator first and run the epilogue on the lane's contiguous K
+      // rows, with that input's 8 values of the pixel as one load. The
+      // epilogue is per value, so each (k, pixel) is computed from the same
+      // operands as in the channels-first store.
+      static_assert(not ODD, "no partial-tile store with a residual");
+      // A lane past K reads valid bias rows; never stored.
+      const index_int k_in = k_ok ? k_cont : index_int{0};
+      repeat_c<2>([&](auto i) {
+        repeat_c<2>([&](auto j) {
+          const uint32_t soff =
+              (index_int{i} * sh + index_int{j} * sw) * sizeof(out_type);
+#if HIP_WINOGRAD_GFX11
+          const vec<PostInput, 8> yv = regroup_wmma_k_rows_f32_gfx1151(
+              y[0][index_int{i} * 2 + index_int{j}], lane < 16);
+#else
+          const vec<PostInput, 8> yv = y[0][index_int{i} * 2 + index_int{j}];
+#endif
+          const vec<out_type, 8> rows =
+              f(yv, winograd_input_vec8(winograd_pair_member{}, inputs, k_in,
+                                        voff, soff)...);
+          if (k_ok)
+            __builtin_amdgcn_raw_buffer_store_b128(
+                __builtin_bit_cast(vec<uint32_t, 4>, rows), out_rsrc, voff,
+                soff, 0);
+        });
+      });
+      return;
+    }
+    repeat_c<2>([&](auto i) {
+      repeat_c<2>([&](auto j) {
+        auto in_vec8 = [&](const auto &inp) {
+          vec<std::remove_reference_t<decltype(inp[array<index_int, 4>{}])>, 8>
+              iv;
+          repeat_c<8>([&](auto ki) {
+            index_int k = k_own + index_int{ki} * k_row_stride;
+            // Rows past K (a half block) read a valid row; never stored.
+            if (k >= out_c)
+              k = out_c - 1;
+            iv[index_int{ki}] = inp[array<index_int, 4>{0, k, 0, 0}];
+          });
+          return iv;
+        };
+        const vec<PostInput, 8> yv = y[0][index_int{i} * 2 + index_int{j}];
+        const vec<out_type, 8> packed = f(yv, in_vec8(inputs)...);
+#if HIP_WINOGRAD_GFX11
+        const vec<out_type, 8> rows =
+            regroup_wmma_k_rows_gfx1151(packed, lane < 16);
+#else
+        const vec<out_type, 8> rows = packed;
+#endif
+        const uint32_t soff =
+            (index_int{i} * sh + index_int{j} * sw) * sizeof(out_type);
+        if constexpr (ODD) {
+          __builtin_amdgcn_raw_buffer_store_b128(
+              __builtin_bit_cast(vec<uint32_t, 4>, rows), out_rsrc,
+              pixel_voff(i, j), soff, 0);
+        } else if (k_ok) {
+          __builtin_amdgcn_raw_buffer_store_b128(
+              __builtin_bit_cast(vec<uint32_t, 4>, rows), out_rsrc, voff, soff,
+              0);
+        }
+      });
+    });
+    return;
+  }
   if constexpr (FULL_TILES) {
     // Every lane stores whole (j = 0, 1) pairs of its tile: one per K row
     // and output row, at voff (the lane's tile, first K row) + soff (the
@@ -1230,6 +1643,14 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
           (n_idx * sn + k_row * sk + (2 * th_idx) * sh + (2 * tw_idx) * sw) *
           sizeof(out_type);
       const bool k_whole = k_base + k_idx * bk + bk <= out_c;
+      // ODD: the pair (j = 0, 1) of output row i is whole when the row is in
+      // H (i = 0, or hi[2]) and column 1 in W (wj[2]); past an odd W only
+      // j = 0 is stored, as a 16-bit store. Each lane issues both stores,
+      // the one that does not apply at the out-of-range offset.
+      const array<uint32_t, 2> voff_pair = {
+          wj[2] ? voff : out_bytes, (hi[2] and wj[2]) ? voff : out_bytes};
+      const array<uint32_t, 2> voff_single = {
+          wj[2] ? out_bytes : voff, (hi[2] and not wj[2]) ? voff : out_bytes};
       auto store_row = [&](auto ki) {
         const index_int k = k_row + index_int{ki} * k_row_stride;
         repeat_c<2>([&](auto i) {
@@ -1245,6 +1666,15 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
           const vec<out_type, 2> r =
               f(y_pair, winograd_input_pair(winograd_pair_member{}, inputs,
                                             idx0, idx1, voff, soff)...);
+          if constexpr (ODD) {
+            __builtin_amdgcn_raw_buffer_store_b32(
+                __builtin_bit_cast(uint32_t, r), out_rsrc, voff_pair[i], soff,
+                0);
+            __builtin_amdgcn_raw_buffer_store_b16(
+                __builtin_bit_cast(uint16_t, r[0]), out_rsrc, voff_single[i],
+                soff, 0);
+            return;
+          }
           __builtin_amdgcn_raw_buffer_store_b32(__builtin_bit_cast(uint32_t, r),
                                                 out_rsrc, voff, soff, 0);
         });

@@ -171,6 +171,73 @@ inline bool isSplitKEpilogueOp(Operation &op,
   return false;
 }
 
+// Whether hip-winograd-conv's gate admits an fp16 3x3 stride-1 pad-1 conv of
+// this [N, inC, height, width] input and outC filters (WinogradConv.cpp), by
+// the parameter set \p layoutParams names (ConvLayoutParams.h), with the
+// channels-last layout on when \p layoutOn. The other eligibility checks of
+// that pass are not part of the answer.
+bool winogradGateAdmits(StringRef layoutParams, int64_t inC, int64_t outC,
+                        int64_t height, int64_t width, bool layoutOn);
+
+// A static integer nearest upsample is a repeated read of the input: with
+// asymmetric coordinates and floor rounding, output o copies input o / scale.
+// round_prefer_floor matches that repeat only for scales 1 and 2, because a
+// larger scale rounds some samples in the block to the next input pixel.
+// rocMLIR convolution is 2D or 3D, and only spatial axes may grow. ResizeLayout
+// rejects a resized N, and a resized C on a 5-D input, so a growth there must
+// keep failing in hip.resize rather than start working through this view.
+inline bool isNearestRepeatResize(ResizeOp resize) {
+  if (!resize.getRuntimeScales().empty())
+    return false;
+  if (resize.getMode() != 0 || resize.getCoordTransform() != 1)
+    return false;
+  int64_t nearest = resize.getNearestMode();
+  if (nearest != 0 && nearest != 2)
+    return false;
+
+  auto inType = dyn_cast<RankedTensorType>(resize.getInput().getType());
+  auto outType = dyn_cast<RankedTensorType>(resize.getResult(0).getType());
+  if (!inType || !outType || !inType.hasStaticShape() ||
+      !outType.hasStaticShape() || inType.getRank() != outType.getRank())
+    return false;
+  if (inType.getRank() != 4 && inType.getRank() != 5)
+    return false;
+
+  bool grew = false;
+  SmallVector<int64_t> ratios;
+  ratios.reserve(inType.getRank());
+  for (auto [axis, dims] :
+       llvm::enumerate(llvm::zip(inType.getShape(), outType.getShape()))) {
+    auto [inDim, outDim] = dims;
+    if (inDim <= 0 || outDim < inDim || outDim % inDim != 0)
+      return false;
+    int64_t ratio = outDim / inDim;
+    if (axis < 2 && ratio != 1)
+      return false;
+    if (ratio > 1)
+      grew = true;
+    if (nearest == 0 && ratio > 2)
+      return false;
+    ratios.push_back(ratio);
+  }
+  if (!grew)
+    return false;
+
+  // The runtime samples with the attribute scale, not out/in. A near-integer
+  // value such as 2.0000004 for an 8 -> 16 resize still grows by 2, but
+  // floor(o / scale) disagrees with the repeat view's o / 2, so reject it.
+  if (ArrayAttr scales = resize.getScalesAttr()) {
+    if (static_cast<int64_t>(scales.size()) != inType.getRank())
+      return false;
+    for (auto [attr, ratio] : llvm::zip(scales.getValue(), ratios)) {
+      double scale = cast<FloatAttr>(attr).getValueAsDouble();
+      if (scale != static_cast<double>(ratio))
+        return false;
+    }
+  }
+  return true;
+}
+
 } // namespace mlir::hip
 
 #endif // HIP_DIALECT_TRANSFORMS_ROCMLIRFUSIONPREDICATES_H
