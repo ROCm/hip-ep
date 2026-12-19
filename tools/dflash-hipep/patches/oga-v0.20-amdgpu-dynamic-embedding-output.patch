@@ -1,0 +1,26 @@
+diff --git a/src/models/io/embeddings.cpp b/src/models/io/embeddings.cpp
+index 57efce84..6839d2f1 100644
+--- a/src/models/io/embeddings.cpp
++++ b/src/models/io/embeddings.cpp
+@@ -137,14 +137,16 @@ void Embeddings::ReuseEmbeddingsBuffer(const Embeddings& other) {
+   // The consumer allocated its input on a device this session has no EP for. Binding it as an
+   // output would have ORT write host bytes over that device pointer, so this session writes the
+   // buffer's host mirror instead, and CopyToConsumer() uploads it once the session has run.
+-  if (consumer != consumer_ || recycle_mirror_) {
++  auto info = consumer->GetTensorTypeAndShapeInfo();
++  auto shape = info->GetShape();
++  const bool shape_changed =
++      !host_view_ || host_view_->GetTensorTypeAndShapeInfo()->GetShape() != shape;
++  if (consumer != consumer_ || recycle_mirror_ || shape_changed) {
+     // Wrapped once per decoder buffer, so that decode steps reuse the wrapper and its mirror, unless
+     // the device recycles mirrors. Then every step takes a fresh one: replacing the wrapper hands the
+     // previous mirror back to a pool that reuses it only once its upload has completed, so nothing
+-    // has to wait for that upload, whereas reusing a mirror drains the whole stream, including the
+-    // decoder's input updates queued since (see CpuEmbedding::Workspace::Prepare).
+-    auto info = consumer->GetTensorTypeAndShapeInfo();
+-    auto shape = info->GetShape();
++    // has to wait for that upload. The wrapper must also be replaced when an allocator reuses the
++    // same OrtValue address for a different sequence shape.
+     consumer_bytes_ = ByteWrapTensor(consumer_device, *consumer);
+     auto mirror = consumer_bytes_.empty() ? std::span<uint8_t>{} : consumer_bytes_.CpuSpan();
+     host_view_ = OrtValue::CreateTensor(*OrtMemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault),
