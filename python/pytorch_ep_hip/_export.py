@@ -58,6 +58,21 @@ def _trace_device(program):
     return devices.pop() if devices else torch.device("cpu")
 
 
+def _retarget_cpu_devices(assembly, device):
+    """Name ``device`` wherever the imported graph names the CPU.
+
+    A program traced on the CPU spells it into the tensors it creates, such as
+    ``arange(..., device=cpu)``. hip-ep runs the whole graph on one ROCm device
+    and refuses a creation op placed elsewhere, so the CPU placements become
+    that device. Values of the graph that really live on the CPU have no
+    meaning to hip-ep, which has no host tensors.
+    """
+    return assembly.replace(
+        b'torch.constant.device "cpu"',
+        f'torch.constant.device "{device}"'.encode(),
+    )
+
+
 class CompiledProgram:
     """An exported program that runs in hip-ep.
 
@@ -138,6 +153,8 @@ class CompiledProgram:
         )
         with torch.no_grad():
             assembly, output_tree = import_mlir(wrapper, trace_inputs, dynamic_shapes)
+        if self._trace_device.type == "cpu":
+            assembly = _retarget_cpu_devices(assembly, self.device)
         executable = Executable(
             self._library, self.device.index, assembly, output_tree.num_leaves
         )

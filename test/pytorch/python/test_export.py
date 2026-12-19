@@ -92,6 +92,41 @@ def test_compiles_once_per_signature(fake_native):
     assert fake_native == [((2, 4), (3,))]
 
 
+def test_cpu_placements_become_the_compile_device():
+    cpu = b'%cpu = torch.constant.device "cpu"\n'
+    cuda = b'%d = torch.constant.device "cuda:0"\n'
+    assert (
+        _export._retarget_cpu_devices(cpu + cuda, torch.device("cuda", 1))
+        == b'%cpu = torch.constant.device "cuda:1"\n' + cuda
+    )
+    assert _export._retarget_cpu_devices(cuda, torch.device("cuda", 1)) == cuda
+
+
+def test_a_cpu_trace_is_retargeted_to_the_compile_device(fake_native, monkeypatch):
+    assemblies = []
+
+    class Recording:
+        def __init__(self, library, device, assembly, output_count):
+            assemblies.append(assembly)
+            self.output_count = output_count
+
+        def output_shapes(self, shapes):
+            return shapes
+
+    cpu_graph = b'%cpu = torch.constant.device "cpu"\n'
+    fake_import = _export.import_mlir
+    monkeypatch.setattr(_export, "Executable", Recording)
+    monkeypatch.setattr(
+        _export,
+        "import_mlir",
+        lambda module, inputs, shapes=None: (cpu_graph, fake_import(module, inputs)[1]),
+    )
+    compiled = _export.CompiledProgram(_program(), torch.device("cuda", 0))
+    leaves, spec = torch.utils._pytree.tree_flatten(_inputs())
+    compiled._compile(leaves, spec, (0, 2))
+    assert assemblies == [b'%cpu = torch.constant.device "cuda:0"\n']
+
+
 def test_falls_back_to_a_static_compile(fake_native, monkeypatch):
     # A graph that cannot be compiled with symbolic sizes compiles per shape.
     def refuse(module, inputs, dynamic_shapes=None):
