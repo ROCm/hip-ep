@@ -75,30 +75,41 @@ weights in any of GGML's block formats but the ternary ones
 the I-quants IQ1_S to IQ4_XS, and Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL and
 MXFP4) or dense F32/F16 (experts: block formats only), F16 KV caches, and the
 operations `lib/HipepBackend/Ops.cpp` lists - `ADD`, `MUL`, `RMS_NORM`,
-`MUL_MAT`, `ROPE` (normal and NEOX, with YaRN), `GLU` (SwiGLU, SWIGLU_OAI,
-GEGLU and GEGLU_ERF, of two operands or the halves of one), `GET_ROWS` (F32 or
-I32), `SET_ROWS` (F32 rows into an F16 cache, or an F32 state),
-`FLASH_ATTN_EXT` (masked, with or without attention sinks, head widths 40 to
-128 and 256, on llama.cpp's tile kernel), the views (`VIEW`, `RESHAPE`,
+`MUL_MAT` (by packed, F32, F16 or BF16 weights), `ROPE` (normal, NEOX and
+multi-section, with YaRN), `GLU` (SwiGLU, SWIGLU_OAI, GEGLU and GEGLU_ERF, of
+two operands or the halves of one), `GET_ROWS` (F32 or I32, F16 by one vector
+of indices, or the rows of one packed table, decoded), `SET_ROWS` (F32 rows
+into an F16 cache, or an F32 state), `FLASH_ATTN_EXT` (masked, with or without
+attention sinks, head widths 40 to 128 and 256, on llama.cpp's tile kernel),
+the views (`VIEW`, `RESHAPE`,
 `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`, `SUM_ROWS`,
-`SUB`, `DIV`, `SCALE`, `CLAMP` and `PAD` (zeros; llama.cpp's backend sampling
-pads the logits by a row), the experts' `MUL_MAT_ID` and their biases'
-`ADD_ID`, and sparse attention's `LIGHTNING_INDEXER` (the indexer's scores: two
-products around a ReLU, plus the mask) and `TOP_K_MASK` (a mask that keeps the
-picked blocks' cells, a scatter of the picks into each row), and
+`SUB`, `DIV`, `SCALE` and `CLAMP`, `PAD` (zeros; llama.cpp's backend sampling
+pads the logits by a row) and `REPEAT`, the experts' `MUL_MAT_ID` and their
+biases' `ADD_ID`, sparse attention's `LIGHTNING_INDEXER` (the indexer's scores:
+two products around a ReLU, plus the mask) and `TOP_K_MASK` (a mask that keeps
+the picked blocks' cells, a scatter of the picks into each row), and
 hyper-connections' `DSV4_HC_PRE` and `DSV4_HC_POST` (the streams mixed into a
 block's input and its output back into them, as `hip.hyper_connection_pre_mix`
-and `hip.hyper_connection_post_mix`). Several sequences are taken over one KV
-cache (`-kvu`); a cache of a stream per sequence is refused. Whatever it does
-not compile, ggml-hip runs (`HIPEP_BACKEND_OPS` narrows what it compiles, as a
+and `hip.hyper_connection_post_mix`); and hybrid models' recurrent layers
+(Qwen3.5/3.6): `SSM_CONV`, `GATED_DELTA_NET` (a gate per value head), `UNARY`
+(SiLU, sigmoid, softplus, exp, neg, tanh, abs), `CONT`, `CPY`, `FILL` (F32 or F16),
+`CONCAT` and `ARANGE`, their states updated in place. Several sequences are
+taken over one KV cache (`-kvu`); a cache of a stream per sequence is refused.
+With them it takes DFlash speculative decoding (`--spec-type draft-dflash`):
+the target's verifying step, which writes the layers' inputs the draft reads
+into column ranges of one F32 state, and the draft's steps; multi-token
+prediction (`draft-mtp`, the target's own next-token layer); and DFlash2's
+(`draft-dflash2`), whose draft adds token-wise convolutions (`REPEAT`,
+left-padded views) and a selector over the top candidates (rows of packed
+selector embeddings, a batched product). Whatever it does not compile,
+ggml-hip runs (`HIPEP_BACKEND_OPS` narrows what it compiles, as a
 model it takes in part).
-
 ## The library
 
 | call | |
 |---|---|
 | `hipep_backend_abi_version()` | the header's `HIPEP_BACKEND_ABI_VERSION`, or the backend registers no device |
-| `hipep_backend_open(device, cache_dir)` | a context per HIP device; the cache: `cache_dir`, else `HIPEP_BACKEND_CACHE`, else `~/.cache/hipep` |
+| `hipep_backend_open(device, cache_dir)` | a context per HIP device; the cache: `cache_dir`, else `HIPEP_BACKEND_CACHE`, else `~/.cache/hipep`, with one `device-<hash>` directory per processor, compute-unit count and lowered encodings |
 | `hipep_backend_supports(ctx, node)` | whether it compiles an operation, its sources and what it views |
 | `hipep_backend_find(ctx, split, status)` | code compiled already, here or in the cache, for the split's sizes or with dynamic shapes that fit it; null otherwise, `status` saying why: being compiled (`HIPEP_BACKEND_STATUS_COMPILING`), not compiled (`_NOT_COMPILED`), never from this context (`_REFUSED`), or a description it does not read (`_INVALID`) |
 | `hipep_backend_compile(ctx, split, wait, status)` | the split compiled on this thread (`wait`) or in the background; a split the compiler refused is not tried again, here or in a later process; one whose code could not be made or loaded (the disk, the device's memory) not in this process; find and compile say so (`status`) |
@@ -114,6 +125,11 @@ whether the split computes it, whether it is read after the split
 (`HIPEP_BACKEND_ABI_VERSION` 6). The library rebuilds the description as ggml tensors of its own
 (`lib/HipepBackend/Graph.cpp`, metadata only). A description is the
 caller's, valid during the call: a compile in the background works on a copy.
+A node nothing in the split reads (or the node an unread view of it views)
+counts as read after the split even when the caller does not mark it: ggml
+builds a graph of what its results need, so such a node is a result the
+caller reads (mtmd reads an encoder's last node without marking it an
+output). Writes into memory outside the split stay the caller's to mark.
 
 The split's tensors are numbered sources first - for each node in order, the
 tensors it reads not described yet (a view of a tensor outside the split with
@@ -127,13 +143,19 @@ what it views, depth first), then the node -, and the library checks it;
    the cache (`<signature>/`), else code compiled with dynamic shapes for its
    *dynamic signature* - the signature without extents, strides and view
    offsets but for the weights' and the written caches', nor a flash
-   attention's bound on the cells a sparse attention keeps - in
+   attention's bound on the cells a sparse attention keeps, and with whether
+   a top-k takes its whole row - in
    `d<dynamic signature>-<n>/`, its `n`th generation, when its shapes
    (`shapes.json`) fit and it hands out every node the split does. A dynamic
    signature keeps a code for each assignment of symbols it was compiled
    with: a split no code fits is compiled with the symbols derived at its
    sizes, where a size of one is no symbol (a decode step's code is for one
-   token). A split that could be compiled neither with dynamic shapes nor
+   token). A split of a structure whose dynamic-shape code does not fit it
+   (an encoder's image of another size than its warm-up's) gets static-shape
+   code, and its signature is listed in `d<dynamic signature>.static`: the
+   latest of those (`HIPEP_BACKEND_PRELOAD_SIZES`, 8; 0 none) are loaded with
+   the structure's dynamic-shape code - when a reserved graph is prepared,
+   not in the first run of that size. A split that could be compiled neither with dynamic shapes nor
    with its own refuses its structure: a split of it at another size runs
    on ggml-hip without a compile. The cache keeps only what the compiler
    refused (`<signature>.failed`, `d<dynamic signature>.failed`,
@@ -170,36 +192,79 @@ what it views, depth first), then the node -, and the library checks it;
    in place is handed its memory, and only its new rows are written. Rows
    written by parts - each a column range of the same rows of one state, the
    ranges side by side across it, nothing else reading the parts - are one
-   write of the parts joined (`ggml.concat`), as the state's whole; the
-   state's last write hands it on. A packed
-   weight is a `u8` input of its blocks, which the K-quant kernels read
-   where llama.cpp loaded them.
+   write of the parts joined (`ggml.concat`), as the state's whole. Rows
+   written into one column range alone (an indexer's pooled keys beside its
+   raw ones in one cache row) are written whole too: the rows' other columns
+   read back (`ggml.get_rows` of the state's column ranges) and joined with the
+   new ones. A view of a state's columns built before a write and read after it
+   reads what the state holds then, rebuilt from it. The state's last write
+   hands it on. A state leaves as all of it also where
+   that write (`SET_ROWS`, `CPY`) wrote some of it: the code's output is the
+   whole state, at the state's memory. The gated delta rule's kept states,
+   copied into a recurrent state's slots (llama.cpp's speculative decoding
+   keeps one per token it may roll back), are written there by the rule
+   itself (`hip.gated_delta_net_ggml_cache`) rather than after its attention
+   and then copied. A packed
+   weight is a `u8` input of its blocks, which the kernels read where
+   llama.cpp loaded them: the native kernels for the `HIP_KQUANT_FORMATS`
+   formats, and for the block encodings the compiler lowers through
+   `hip.matmul_packed` on this device (`getPackedMatmulEncodings()`), the
+   kernels that compiler backend built. An encoding both read goes to the
+   compiler backend first. `hipep_backend_supports` admits exactly those
+   weight types, and the compiled-graph cache's compiler identity includes
+   the backends' identity and that list.
 
 Which of a split's sizes vary the split alone says (`SplitCompiler.h`). Each
-extent of what it reads, and each length of a view of what it reads that runs
-along an extent of it, is a candidate - a guess of its own; a candidate of one
-is one (a broadcast; a decode step's code is for one token).
-`ggml-symbolize-shapes` derives the split from the guesses in its order, as
-it derives every compile, and learns as it goes: what each operation
-requires of its operands (`constrainOperands`: a product's shared dimension,
-the keys as many as the mask is wide and its rows a query each, a position
-per token, a written row per index, elementwise operands alike) and a
-reshape's elements make two guesses one size, or a guess the number the
-other side leaves it (a weight's, a cache's, one an operation makes: `24 *
-h = 3072`). What cannot be derived is fixed at what the capture saw. Each
-size left that an input carries is a symbol, bounded by the room a view of a
-cache has, and from below by what a view at a fixed offset reads (a row of the
-step's logits: code of as many rows as the furthest one read needs);
-the pass derives the rest from them, and the guard checks every
-extent before code runs another split. No name, and nothing outside the
-split, means anything to it. For Llama that is
-two symbols - the step's tokens and the KV cells it attends -, so prefill of
-any length is one dynamic-shape code and decode another (llama.cpp's reserved
-graphs compile both while the context is made). The llama.cpp side is the
-`ggml-hipep` branch: ggml-hip's use of the library
-(`ggml/src/ggml-cuda/hipep`), the scheduler marking each split's outputs
-(`GGML_TENSOR_FLAG_SPLIT_OUTPUT`) for the backends that ask for them, and the
-reserved graphs' splits compiled while the context is made.
+extent of what it reads that is not the model's (a weight's, a cache's) is a
+guess of its own; one of one is one (a broadcast; a decode step's code is for
+one token), except an index list's - rows, positions, cells, which never
+broadcast (the one row of logits a step asks for is a symbol at one).
+`ggml-symbolize-shapes` derives the split with the guesses, and each length and
+start of its views, as unknowns: the operations' shape rules carry them to
+their results, and what the operations require is equations an integer solver
+eliminates (`ShapeSolver.h`) - a product's shared dimension, the keys as many
+as the mask is wide and its rows a query each, a position per token, a written
+row per index, elementwise operands alike, a reshape's elements, and a view
+that reached its source's end in the capture reaching it at every size (a row's
+last columns, the step's last token) - unless the source is a cache or a
+recurrent state, whose size is what it was made to hold (a reserved graph's
+window over the whole cache). Derivation and solving alternate until nothing
+new is learnt; a view's start or length nothing decides is then fixed at what
+the capture saw - a start at its source's beginning first, then lengths, then
+the other starts - and the rounds go on. One size is taken from how llama.cpp
+builds its graphs rather than derived: a step that keeps its recurrent states
+for rollback writes those after each of its last min(tokens, slots) tokens - a
+gated delta rule's states, a convolution's windows - and a view's count of them
+that the capture saw equal to the step's tokens, fewer than the slots, is the
+tokens (as many as the slots, the views reaching their ends make it the slots).
+Steps of two tokens to one fewer than the slots are then one dynamic-shape
+code, and steps of as many or more - a whole speculative step, a prompt -
+another. A product of two unknowns a rule makes (a head's width times the
+heads) is an unknown of its own until its factors are numbers. Inputs whose
+product is a number (a head's width times the heads) are that number. Each
+class of guesses left is a symbol, read where it enters and bounded where the
+views stay inside their sources (a cache's window no wider than the cache; code
+of as many rows as the furthest row read needs, a row of the step's padded
+logits). The pass derives the compile from them the same way, and the guard
+checks every extent before code runs another split. No name, and nothing
+outside the split, means anything to it. For Llama that is two symbols - the
+step's tokens and the KV cells it attends -, so prefill of any length is one
+dynamic-shape code and decode another (llama.cpp's reserved graphs compile both
+before the first step). The llama.cpp side is the `ggml-hipep` branch:
+ggml-hip's use of the library (`ggml/src/ggml-cuda/hipep`), the scheduler
+marking each split's outputs (`GGML_TENSOR_FLAG_SPLIT_OUTPUT`) for the backends
+that ask for them, a split's clears of a recurrent state's row (an in-place
+`FILL` of a cache, before anything else of the split touches it) run by
+ggml-hip ahead of the compiled runs, which leave them out - so that a step that
+starts a sequence and one that does not are one code -, and the splits of the
+graphs a context reserved last compiled when the reservation is complete
+(`ggml_backend_sched_end_reservation`), or else before its first step. A
+context reserves, besides a prompt's ubatch and a decode step, a step of fewer
+tokens than the states it keeps (a speculative step), and the rows speculative
+decoding feeds a draft (the target's layer inputs, its h_nextn rows).
+Speculative decoding, once it has set what the contexts output and take in, has
+them reserve again (`llama_reserve`): what they reserved before is dropped, and
+every graph either runs is compiled then.
 
 ## Layout
 
@@ -252,6 +317,17 @@ weight's parts, as views or a one-operand GLU's halves - becomes a projection
 of each range's rows of the weight (`row_offset`), read in place, so no part is
 copied out of the product and the gate-up halves fuse with their GLU
 (`KQuantSwiGluFusion.cpp`).
+
+A view is a strided read of the nearest dense value of its chain, which GGML
+measures its offset from whatever views led to it (`LayoutConversion.cpp`).
+Where its dimensions step along the root's own - a plane of the routes'
+products, a cache's first rows, a row's last columns, a token's row - it is a
+slice of the root, split where a dimension of the view steps inside one of the
+root's (the heads of a row); where its strides nest otherwise (the states a
+scan packs after its rows, read as heads), a slice of the root's elements;
+otherwise (windows that overlap, a transposing read) `hip.strided_gather`
+copies its elements. A start or extent that varies with the request is read
+off the input that carries its symbol.
 
 ## Checking it
 

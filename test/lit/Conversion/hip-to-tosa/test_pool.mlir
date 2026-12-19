@@ -235,6 +235,28 @@ func.func @dilated_pool_stays_hip(%ctx: !hip.context, %x: tensor<1x3x8x8xf32>,
   return %y : tensor<1x3x6x6xf32>
 }
 
+// A pool with quantized I/O converts between the parameters of its two ends,
+// which tosa.max_pool2d on the codes would not do.
+// CHECK-LABEL: func.func @quantized_io_pool_stays_hip
+// CHECK: hip.pool
+// CHECK-NOT: tosa.max_pool2d
+func.func @quantized_io_pool_stays_hip(%ctx: !hip.context,
+                                       %x: tensor<1x3x8x8xui8>,
+                                       %init: tensor<1x3x4x4xui8>)
+    -> tensor<1x3x4x4xui8> attributes {rock.kernel} {
+  %y = hip.pool(%ctx) ins(%x : tensor<1x3x8x8xui8>)
+                      outs(%init : tensor<1x3x4x4xui8>)
+                      {ceil_mode = 0 : i64, dilations = [1, 1],
+                       kernel_shape = [2, 2], pads = [0, 0, 0, 0],
+                       pool_mode = 1 : i64, storage_order = 0 : i64,
+                       strides = [2, 2],
+                       qdq_input_scale = 1.000000e+00 : f32,
+                       qdq_input_zp = 0 : i64,
+                       qdq_output_scale = 5.000000e-01 : f32,
+                       qdq_output_zp = 0 : i64} : tensor<1x3x4x4xui8>
+  return %y : tensor<1x3x4x4xui8>
+}
+
 // CHECK-LABEL: func.func @pool_indices_stays_hip
 // CHECK: hip.pool
 // CHECK-NOT: tosa.max_pool2d

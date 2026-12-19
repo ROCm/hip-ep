@@ -445,10 +445,18 @@ int main(int argc, char **argv) {
   fuseOpts.gemmGemmAccelTypes.assign(accelTypes.begin(), accelTypes.end());
   fuseOpts.standaloneElementwise =
       !hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE");
+  fuseOpts.attention = !hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_ATTENTION");
   // As in CompilerDriver: an i4 filter compiles only under some perfConfigs,
   // which autotuning finds.
   fuseOpts.int4Weights = autotuneEnabled && HIP_ROCMLIR_AUTOTUNE;
-  mlir::hip::addRocMlirFusionPasses(pm, fuseOpts);
+  // As in CompilerDriver: the choice of the attention kernels in pieces reads
+  // the compute units of the device and the last-level cache of the arch.
+  mlir::hip::FuseRocMlirAttentionPassOptions attentionOpts;
+  attentionOpts.force = hip_env_is_on("HIPDNN_EP_ROCMLIR_FORCE_ATTENTION");
+  attentionOpts.numCU = numCU;
+  attentionOpts.cacheBytes = mlir::hip::getRocMlirLastLevelCacheBytes(arch);
+  mlir::hip::addRocMlirFusionPasses(pm, fuseOpts, "", /*winograd=*/false,
+                                    attentionOpts);
 
   if (mlir::failed(pm.run(*module))) {
     llvm::errs() << "error: "

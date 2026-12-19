@@ -14,6 +14,8 @@ add_library(GgmlToHip STATIC
   KQuantSwiGluFusion.cpp
   LayoutConversion.cpp
   MatmulConversion.cpp
+  PackedMatmulConversion.cpp
+  RecurrentConversion.cpp
   RmsNormScaleFusion.cpp
   SparseAttentionConversion.cpp)
 add_dependencies(GgmlToHip

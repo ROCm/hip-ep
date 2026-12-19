@@ -79,11 +79,13 @@ def _io(seq_lens, num_heads, kv_heads, head_size, block_size, num_blocks, max_bl
     return inputs, outputs
 
 
-def _make_model(shape, scale):
+def _make_model(shape, scale, window=-1):
     seq_lens, num_heads, kv_heads, head_size, block_size, num_blocks, max_blocks = shape
     attrs = dict(num_heads=num_heads, kv_num_heads=kv_heads)
     if scale is not None:
         attrs["scale"] = scale
+    if window > 0:
+        attrs["local_window_size"] = window
     node = helper.make_node(
         "PagedAttention",
         [
@@ -104,7 +106,7 @@ def _make_model(shape, scale):
     return make_model_from_nodes([node], inputs, outputs, **_OPSETS)
 
 
-def _make_reference_model(shape, past_lens, table, scale):
+def _make_reference_model(shape, past_lens, table, scale, window=-1):
     seq_lens, num_heads, kv_heads, head_size, block_size, num_blocks, max_blocks = shape
     total = sum(seq_lens)
     group = num_heads // kv_heads
@@ -196,9 +198,11 @@ def _make_reference_model(shape, past_lens, table, scale):
             ),
         ]
         keys = past + n
-        mask = np.where(
-            np.arange(keys)[None, :] <= (past + np.arange(n))[:, None], 0.0, -1e30
-        ).astype(np.float32)[None]
+        abs_q = (past + np.arange(n))[:, None]
+        visible = np.arange(keys)[None, :] <= abs_q
+        if window > 0:
+            visible &= np.arange(keys)[None, :] > abs_q - window
+        mask = np.where(visible, 0.0, -1e30).astype(np.float32)[None]
         nodes += [
             helper.make_node(
                 "Add",
@@ -238,21 +242,30 @@ def _make_reference_model(shape, past_lens, table, scale):
 
 class TestPagedAttention:
     @pytest.mark.parametrize(
-        "num_heads,kv_heads,head_size,block_size,seq_lens,past_lens,scale",
+        "num_heads,kv_heads,head_size,block_size,seq_lens,past_lens,scale,window",
         [
+            # Sliding window, head size 256: prefill whose window skips whole
+            # K/V tiles, decode, and a history longer than the window.
+            (8, 2, 256, 32, [40], [0], 0.0625, 8),
+            (16, 8, 256, 16, [150], [0], 1.0, 40),
+            (6, 2, 256, 64, [33, 3], [50, 7], 0.0625, 16),
+            (16, 8, 256, 16, [64, 20], [300, 40], 1.0, 100),
+            (16, 8, 256, 16, [1, 1], [300, 40], 1.0, 100),
+            # Sliding window at head size 128 for comparison.
+            (8, 2, 128, 16, [150], [0], 0.0883883, 40),
             # Per-token kernel: prefill with and without history.
-            (4, 2, 64, 16, [20, 9], [0, 5], 0.125),
+            (4, 2, 64, 16, [20, 9], [0, 5], 0.125, -1),
             # Decode: one token per request, default scale.
-            (4, 2, 64, 16, [1, 1, 1], [17, 40, 3], None),
+            (4, 2, 64, 16, [1, 1, 1], [17, 40, 3], None, -1),
             # Long history, so the context is split across blocks.
-            (6, 2, 64, 16, [1], [700], 0.125),
+            (6, 2, 64, 16, [1], [700], 0.125, -1),
             # Head size 256: decode with grouped heads.
-            (8, 2, 256, 32, [1, 1], [33, 100], None),
+            (8, 2, 256, 32, [1, 1], [33, 100], None, -1),
             # Head size 256: tiled prefill, with and without history.
-            (8, 2, 256, 32, [40], [0], 0.0625),
-            (6, 2, 256, 64, [33, 3], [50, 7], 0.0625),
+            (8, 2, 256, 32, [40], [0], 0.0625, -1),
+            (6, 2, 256, 64, [33, 3], [50, 7], 0.0625, -1),
             # Head size 256: split decode with one KV head.
-            (4, 1, 256, 32, [1], [700], None),
+            (4, 1, 256, 32, [1], [700], None, -1),
         ],
     )
     def test_paged_attention(
@@ -265,6 +278,7 @@ class TestPagedAttention:
         seq_lens,
         past_lens,
         scale,
+        window,
     ):
         rng = np.random.default_rng(0xA77 + sum(seq_lens) + sum(past_lens) + head_size)
         table, num_blocks, max_blocks = _layout(seq_lens, past_lens, block_size, rng)
@@ -295,9 +309,11 @@ class TestPagedAttention:
         ]
 
         actual, expected = model_runner.run_sample(
-            _make_model(shape, scale),
+            _make_model(shape, scale, window),
             feeds,
-            reference_model=_make_reference_model(shape, past_lens, table, scale),
+            reference_model=_make_reference_model(
+                shape, past_lens, table, scale, window
+            ),
         )
         compare_outputs(actual[:1], expected[:1], atol=_ATOL, rtol=_RTOL)
         # The caches only move fp16 values, so they must match exactly,

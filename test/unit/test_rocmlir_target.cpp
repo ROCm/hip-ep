@@ -98,6 +98,8 @@ std::string rocMlirArtifactTargetFor(int64_t (*numCU)()) {
 void testArtifactTarget() {
   setEnv("HIPDNN_EP_PIPELINE", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE", nullptr);
+  setEnv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", nullptr);
+  setEnv("HIPDNN_EP_ROCMLIR_FORCE_ATTENTION", nullptr);
   setEnv("HIP_ROCMLIR_SKIP_BENCHMARKING", nullptr);
   setEnv("ROCK_ARCH", "gfx9999");
   setEnv("HIPDNN_EP_ROCMLIR", "1");
@@ -131,6 +133,25 @@ void testArtifactTarget() {
   expectEq(rocMlirArtifactTargetFor(&twentyCU), "gfx9999+cu=20",
            "an untuned artifact still records the count");
 
+  setEnv("HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE", "1");
+  setEnv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", "1");
+  expectEq(rocMlirArtifactTargetFor(&twentyCU),
+           "gfx9999+cu=20+no-standalone-ew+no-attention",
+           "the fusion switches that change the kernels are recorded");
+  setEnv("HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE", nullptr);
+  expectEq(rocMlirArtifactTargetFor(&twentyCU), "gfx9999+cu=20+no-attention",
+           "+no-attention suffix with HIPDNN_EP_ROCMLIR_NO_ATTENTION");
+  setEnv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", nullptr);
+
+  setEnv("HIPDNN_EP_ROCMLIR_FORCE_ATTENTION", "1");
+  expectEq(rocMlirArtifactTargetFor(&twentyCU), "gfx9999+cu=20+force-attention",
+           "+force-attention suffix with HIPDNN_EP_ROCMLIR_FORCE_ATTENTION");
+  setEnv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", "1");
+  expectEq(rocMlirArtifactTargetFor(&twentyCU), "gfx9999+cu=20+no-attention",
+           "HIPDNN_EP_ROCMLIR_NO_ATTENTION wins over the force");
+  setEnv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", nullptr);
+  setEnv("HIPDNN_EP_ROCMLIR_FORCE_ATTENTION", nullptr);
+
   setEnv("HIPDNN_EP_ROCMLIR", nullptr);
   expectEq(rocMlirArtifactTarget(), "", "empty target with rocMLIR off");
   expectEq(rocMlirArtifactTargetFor(&twentyCU), "",
@@ -145,6 +166,8 @@ void testArtifactTargetFromOptions() {
   using hip::compiler::rocMlirArtifactTargetFor;
   setEnv("HIPDNN_EP_PIPELINE", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE", nullptr);
+  setEnv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", nullptr);
+  setEnv("HIPDNN_EP_ROCMLIR_FORCE_ATTENTION", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR_SPLITK", nullptr);
   setEnv("HIP_ROCMLIR_SKIP_BENCHMARKING", nullptr);
   setEnv("ROCK_ARCH", "gfx9999");

@@ -7,6 +7,7 @@
 
 #include "GgmlToHipUtils.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -108,7 +109,8 @@ static hip::TopKOp createStaticTopK(OpBuilder &builder, Location loc,
   return hip::TopKOp::create(
       builder, loc, results, context, input, kTensor, valuesInit, indicesInit,
       builder.getI64IntegerAttr(axis), builder.getBoolAttr(largest),
-      builder.getBoolAttr(true));
+      builder.getBoolAttr(true),
+      k >= 0 ? builder.getI64IntegerAttr(k) : mlir::IntegerAttr());
 }
 
 struct SumRowsToHip final : OpRewritePattern<ggml::SumRowsOp> {
@@ -385,6 +387,75 @@ struct ArgsortToHip final : OpRewritePattern<ggml::ArgsortOp> {
 struct TopKToHip final : OpRewritePattern<ggml::TopKOp> {
   using OpRewritePattern::OpRewritePattern;
 
+  /// More than hip.top_k's one-pass selection from a row of more than 256 too
+  /// short for its two passes (a sparse attention's picks among its blocks):
+  /// each row sorted whole, which hip.top_k does on the device for such a
+  /// row, its first k kept.
+  static LogicalResult lowerBySort(ggml::TopKOp op, PatternRewriter &rewriter,
+                                   int64_t axis, int64_t k) {
+    FailureOr<Value> context = getHipContext(op, rewriter);
+    if (failed(context))
+      return failure();
+    const Location loc = op.getLoc();
+    auto inputType = cast<RankedTensorType>(op.getInput().getType());
+    auto resultType = cast<RankedTensorType>(op.getResult().getType());
+    Value length = tensor::DimOp::create(rewriter, loc, op.getInput(), axis);
+    Value kTensor = tensor::FromElementsOp::create(
+        rewriter, loc, RankedTensorType::get({}, rewriter.getI64Type()),
+        ValueRange{arith::IndexCastOp::create(rewriter, loc,
+                                              rewriter.getI64Type(), length)});
+    auto indicesType =
+        RankedTensorType::get(inputType.getShape(), rewriter.getI64Type());
+    Value valuesInit =
+        createGgmlEmptyTensor(rewriter, loc, inputType, op.getInput());
+    Value indicesInit =
+        createGgmlEmptyTensor(rewriter, loc, indicesType, op.getInput());
+    if (!valuesInit || !indicesInit)
+      return failure();
+    auto sorted = hip::TopKOp::create(
+        rewriter, loc, TypeRange{inputType, indicesType}, *context,
+        op.getInput(), kTensor, valuesInit, indicesInit,
+        rewriter.getI64IntegerAttr(axis), rewriter.getBoolAttr(true),
+        rewriter.getBoolAttr(true), mlir::IntegerAttr());
+    // The first k of each sorted row, gathered (a slice of the rows would be
+    // strided, which copies only from rows of a known length).
+    const auto scalar = [&](int64_t value) -> Value {
+      return tensor::FromElementsOp::create(
+          rewriter, loc, RankedTensorType::get({}, rewriter.getI64Type()),
+          ValueRange{arith::ConstantIntOp::create(
+              rewriter, loc, rewriter.getI64Type(), value)});
+    };
+    auto rangeType = RankedTensorType::get({k}, rewriter.getI64Type());
+    Value columns =
+        hip::RangeOp::create(
+            rewriter, loc, TypeRange{rangeType}, *context, scalar(0), scalar(k),
+            scalar(1),
+            tensor::EmptyOp::create(rewriter, loc, {k}, rewriter.getI64Type()))
+            ->getResult(0);
+    SmallVector<OpFoldResult> sizes;
+    for (int64_t dimension : llvm::seq<int64_t>(inputType.getRank()))
+      sizes.push_back(
+          dimension == axis
+              ? OpFoldResult(rewriter.getIndexAttr(k))
+              : tensor::getMixedSize(rewriter, loc, op.getInput(), dimension));
+    Value first =
+        hip::GatherOp::create(rewriter, loc, *context,
+                              sorted.getResultTensors()[1], columns,
+                              tensor::EmptyOp::create(rewriter, loc, sizes,
+                                                      rewriter.getI64Type()),
+                              rewriter.getI64IntegerAttr(axis))
+            .getResultTensors()
+            .front();
+    Value castInit = createGgmlEmptyTensor(rewriter, loc, resultType, first);
+    if (!castInit)
+      return failure();
+    rewriter.replaceOp(op, hip::CastOp::create(rewriter, loc, *context, first,
+                                               castInit,
+                                               rewriter.getI64IntegerAttr(6))
+                               .getResultTensors());
+    return success();
+  }
+
   LogicalResult matchAndRewrite(ggml::TopKOp op,
                                 PatternRewriter &rewriter) const override {
     auto inputType = cast<RankedTensorType>(op.getInput().getType());
@@ -392,15 +463,72 @@ struct TopKToHip final : OpRewritePattern<ggml::TopKOp> {
     const int64_t axis = inputType.getRank() - 1;
     const int64_t k = resultType.getDimSize(axis);
     // hip.top_k selects up to 32 per row in one pass over a row of any
-    // length, and up to 256 in two from a row of more than two 4096-element
-    // chunks whose candidates fit one block; any other selection takes one
-    // thread per row, far slower than what it would replace.
+    // length, up to 256 in two from a row of more than two 4096-element
+    // chunks whose candidates fit one block, and sorts a whole row of more
+    // than 256; any other selection takes one thread per row, far slower than
+    // what it would replace.
     const int64_t count = inputType.getDimSize(axis);
+    // Every element of a row is its top k when k is the row's length, in any
+    // order (GGML's top-k is unordered): each row's indices in order.
+    if (haveEquivalentGgmlDimensionExtent(op.getInput(), axis, op.getResult(),
+                                          axis)) {
+      FailureOr<Value> context = getHipContext(op, rewriter);
+      if (failed(context))
+        return failure();
+      const Location loc = op.getLoc();
+      const auto scalar = [&](Value index) -> Value {
+        Value value = arith::IndexCastOp::create(rewriter, loc,
+                                                 rewriter.getI64Type(), index);
+        return tensor::FromElementsOp::create(
+            rewriter, loc, RankedTensorType::get({}, rewriter.getI64Type()),
+            ValueRange{value});
+      };
+      Value length = getValueOrCreateConstantIndexOp(
+          rewriter, loc,
+          tensor::getMixedSize(rewriter, loc, op.getInput(), axis));
+      auto rangeType = RankedTensorType::get({count}, rewriter.getI64Type());
+      Value rangeInit = tensor::EmptyOp::create(
+          rewriter, loc, rangeType.getShape(), rewriter.getI64Type(),
+          rangeType.isDynamicDim(0) ? ValueRange{length} : ValueRange{});
+      Value range =
+          hip::RangeOp::create(
+              rewriter, loc, TypeRange{rangeType}, *context,
+              scalar(arith::ConstantIndexOp::create(rewriter, loc, 0)),
+              scalar(length),
+              scalar(arith::ConstantIndexOp::create(rewriter, loc, 1)),
+              rangeInit)
+              ->getResult(0);
+      Value indices = castTensor(rewriter, loc, *context, range,
+                                 resultType.getElementType());
+      SmallVector<OpFoldResult> sizes;
+      for (int64_t dimension : llvm::seq<int64_t>(resultType.getRank()))
+        sizes.push_back(
+            tensor::getMixedSize(rewriter, loc, op.getInput(), dimension));
+      Value init =
+          createGgmlEmptyTensor(rewriter, loc, resultType, op.getInput());
+      if (!init)
+        return failure();
+      rewriter.replaceOp(
+          op, hip::ExpandOp::create(rewriter, loc, *context, indices,
+                                    shapeTensor(rewriter, loc, sizes), init)
+                  ->getResult(0));
+      return success();
+    }
+    // The verifier takes a varying k as the row's length; one the extents do
+    // not show to be is no constant to select.
+    if (ShapedType::isDynamic(k))
+      return op.emitOpError(
+          "HIP top-k takes a varying k only as the row's length");
     const bool twoPass = !ShapedType::isDynamic(count) && count > 2 * 4096 &&
                          k <= 256 && (count + 4095) / 4096 * k <= 256 * 32;
-    if (k > 32 && !twoPass)
-      return op.emitOpError(
-          "HIP top-k selects more than 32 per row only from long rows");
+    if (k > 32 && !twoPass) {
+      // A row holds at least k, so a k of more than 256 is a row long enough
+      // to be sorted whole on the device.
+      if (k <= 256 && (ShapedType::isDynamic(count) || count <= 256))
+        return op.emitOpError("HIP top-k selects more than 32 per row only "
+                              "from rows of more than 256");
+      return lowerBySort(op, rewriter, axis, k);
+    }
     FailureOr<Value> context = getHipContext(op, rewriter);
     if (failed(context))
       return failure();
@@ -648,6 +776,321 @@ splitHalves(ggml::GluOp op, PatternRewriter &rewriter, bool swapped) {
                  : std::make_pair(first, second);
 }
 
+/// GGML's REPEAT: a broadcast (hip.expand) where each repeated dimension of
+/// the input is one, a tiling (hip.tile) otherwise. A dimension that varies
+/// with the request is repeated once.
+struct RepeatToHip final : OpRewritePattern<ggml::RepeatOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ggml::RepeatOp op,
+                                PatternRewriter &rewriter) const override {
+    auto inputType = cast<RankedTensorType>(op.getInput().getType());
+    auto resultType = cast<RankedTensorType>(op.getResult().getType());
+    FailureOr<Value> context = getHipContext(op, rewriter);
+    if (failed(context))
+      return failure();
+    const Location loc = op.getLoc();
+    bool broadcast = true;
+    SmallVector<int64_t> repeats;
+    SmallVector<Value> dynamicSizes, shape;
+    for (int64_t dimension : llvm::seq<int64_t>(4)) {
+      const int64_t from = inputType.getDimSize(dimension);
+      const int64_t to = resultType.getDimSize(dimension);
+      if (ShapedType::isDynamic(to)) {
+        if (!haveEquivalentGgmlDimensionExtent(op.getInput(), dimension,
+                                               op.getResult(), dimension))
+          return op.emitOpError("HIP lowering repeats a varying extent once");
+        Value size =
+            tensor::DimOp::create(rewriter, loc, op.getInput(), dimension);
+        dynamicSizes.push_back(size);
+        shape.push_back(arith::IndexCastOp::create(
+            rewriter, loc, rewriter.getI64Type(), size));
+        repeats.push_back(1);
+        continue;
+      }
+      broadcast = broadcast && (from == 1 || from == to);
+      repeats.push_back(to / from);
+      shape.push_back(arith::ConstantIntOp::create(rewriter, loc, to, 64));
+    }
+    Value init =
+        tensor::EmptyOp::create(rewriter, loc, resultType.getShape(),
+                                resultType.getElementType(), dynamicSizes);
+    auto vectorType = RankedTensorType::get({4}, rewriter.getI64Type());
+    Value result;
+    if (broadcast) {
+      Value shapeTensor =
+          tensor::FromElementsOp::create(rewriter, loc, vectorType, shape);
+      result = hip::ExpandOp::create(rewriter, loc, *context, op.getInput(),
+                                     shapeTensor, init)
+                   ->getResult(0);
+    } else {
+      Value counts = arith::ConstantOp::create(
+          rewriter, loc, vectorType,
+          DenseIntElementsAttr::get(vectorType, ArrayRef<int64_t>(repeats)));
+      result = hip::TileOp::create(rewriter, loc, *context, op.getInput(),
+                                   counts, init)
+                   .getResultTensors()
+                   .front();
+    }
+    rewriter.replaceOp(op, result);
+    return success();
+  }
+};
+
+/// GGML's ARANGE: its values, a constant.
+struct ArangeToHip final : OpRewritePattern<ggml::ArangeOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ggml::ArangeOp op,
+                                PatternRewriter &rewriter) const override {
+    auto type = cast<RankedTensorType>(op.getResult().getType());
+    if (!type.hasStaticShape())
+      return op.emitOpError("HIP lowering requires a static count");
+    SmallVector<float> values;
+    const float start = op.getStart().convertToFloat();
+    const float step = op.getStep().convertToFloat();
+    for (int64_t i : llvm::seq<int64_t>(type.getNumElements()))
+      values.push_back(start + static_cast<float>(i) * step);
+    auto plain = RankedTensorType::get(type.getShape(), type.getElementType());
+    rewriter.replaceOpWithNewOp<hip::ConstantOp>(
+        op, plain, DenseElementsAttr::get(plain, ArrayRef<float>(values)));
+    return success();
+  }
+};
+
+/// GGML's UNARY: the HIP operation of the function, where hip-ep has one.
+struct UnaryToHip final : OpRewritePattern<ggml::UnaryOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ggml::UnaryOp op,
+                                PatternRewriter &rewriter) const override {
+    auto resultType = dyn_cast<RankedTensorType>(op.getResult().getType());
+    if (!resultType || !resultType.getElementType().isF32())
+      return op.emitOpError("HIP lowering requires an f32 tensor");
+    if (failed(verifyShapePreservingExtents(op, op.getInput(), op.getResult())))
+      return failure();
+    FailureOr<Value> context = getHipContext(op, rewriter);
+    if (failed(context))
+      return failure();
+    const Location loc = op.getLoc();
+    Value init =
+        createGgmlEmptyTensor(rewriter, loc, resultType, op.getInput());
+    if (!init)
+      return failure();
+    Value input = op.getInput();
+    Operation *lowered = nullptr;
+    switch (op.getUnaryKind()) {
+    case ggml::UnaryKind::Sigmoid:
+      lowered = hip::SigmoidOp::create(rewriter, loc, *context, input, init);
+      break;
+    case ggml::UnaryKind::Silu:
+      // x * sigmoid(x): hip.swish of alpha one.
+      lowered = hip::SwishOp::create(
+          rewriter, loc, TypeRange{resultType}, *context, input, init,
+          rewriter.getF64FloatAttr(1.0), rewriter.getF64FloatAttr(1.0));
+      break;
+    case ggml::UnaryKind::Softplus:
+      lowered = hip::SoftplusOp::create(rewriter, loc, *context, input, init);
+      break;
+    case ggml::UnaryKind::Exp:
+      lowered = hip::ExpOp::create(rewriter, loc, TypeRange{resultType},
+                                   *context, input, init);
+      break;
+    case ggml::UnaryKind::Negate:
+      lowered = hip::NegOp::create(rewriter, loc, *context, input, init);
+      break;
+    case ggml::UnaryKind::Tanh:
+      lowered = hip::TanhOp::create(rewriter, loc, *context, input, init);
+      break;
+    case ggml::UnaryKind::Abs:
+      lowered = hip::AbsOp::create(rewriter, loc, *context, input, init);
+      break;
+    default:
+      return op.emitOpError("HIP lowering has no ")
+             << ggml::stringifyUnaryKind(op.getUnaryKind());
+    }
+    rewriter.replaceOp(op, lowered->getResult(0));
+    return success();
+  }
+};
+
+static std::optional<int64_t> staticDimensionProduct(RankedTensorType type) {
+  int64_t product = 1;
+  for (int64_t extent : type.getShape()) {
+    if (ShapedType::isDynamic(extent))
+      continue;
+    if (llvm::MulOverflow(product, extent, product))
+      return std::nullopt;
+  }
+  return product;
+}
+
+static SmallVector<int64_t> dynamicDimensions(RankedTensorType type) {
+  SmallVector<int64_t> dimensions;
+  for (int64_t dimension : llvm::seq<int64_t>(type.getRank()))
+    if (type.isDynamicDim(dimension))
+      dimensions.push_back(dimension);
+  return dimensions;
+}
+
+/// The result's extents of a dense reshape, where the two sides hold the same
+/// elements: both static, one varying extent of the same symbol on each side
+/// with equal static factors, or a static input and one varying result
+/// extent.
+static FailureOr<Value> contResultShape(ggml::ContOp op, Value input,
+                                        RankedTensorType inputType,
+                                        RankedTensorType resultType,
+                                        PatternRewriter &rewriter) {
+  std::optional<int64_t> inputProduct = staticDimensionProduct(inputType);
+  std::optional<int64_t> resultProduct = staticDimensionProduct(resultType);
+  if (!inputProduct || !resultProduct)
+    return failure();
+  SmallVector<int64_t> inputDynamic = dynamicDimensions(inputType);
+  SmallVector<int64_t> resultDynamic = dynamicDimensions(resultType);
+  const Location loc = op.getLoc();
+  Value dynamicExtent;
+  if (inputDynamic.empty() && resultDynamic.empty()) {
+    if (*inputProduct != *resultProduct)
+      return failure();
+  } else if (inputDynamic.size() == 1 && resultDynamic.size() == 1) {
+    if (*inputProduct != *resultProduct ||
+        !haveEquivalentGgmlDynamicExtent(op, op.getInput(), inputType,
+                                         resultType))
+      return failure();
+    dynamicExtent =
+        tensor::DimOp::create(rewriter, loc, input, inputDynamic.front());
+  } else if (inputDynamic.empty() && resultDynamic.size() == 1) {
+    if (*resultProduct == 0 || *inputProduct % *resultProduct != 0)
+      return failure();
+    dynamicExtent = arith::ConstantIndexOp::create(
+        rewriter, loc, *inputProduct / *resultProduct);
+  } else {
+    return failure();
+  }
+  SmallVector<Value> extents;
+  for (int64_t dimension : llvm::seq<int64_t>(resultType.getRank())) {
+    Value extent = resultType.isDynamicDim(dimension)
+                       ? dynamicExtent
+                       : arith::ConstantIndexOp::create(
+                             rewriter, loc, resultType.getDimSize(dimension));
+    extents.push_back(arith::IndexCastOp::create(
+        rewriter, loc, rewriter.getI64Type(), extent));
+  }
+  return tensor::FromElementsOp::create(
+             rewriter, loc,
+             RankedTensorType::get({resultType.getRank()},
+                                   rewriter.getI64Type()),
+             extents)
+      .getResult();
+}
+
+/// GGML's CONT: the elements copied into fresh dense storage (an identity
+/// hip.transpose, which no folding takes back to a strided source), then
+/// given the result's extents.
+struct ContToHip final : OpRewritePattern<ggml::ContOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ggml::ContOp op,
+                                PatternRewriter &rewriter) const override {
+    auto inputType = cast<RankedTensorType>(op.getInput().getType());
+    auto resultType = cast<RankedTensorType>(op.getResult().getType());
+    if (inputType.getRank() != 4 || resultType.getRank() != 4 ||
+        inputType.getElementType() != resultType.getElementType() ||
+        !getHipCastElementTypeCode(inputType.getElementType()))
+      return op.emitOpError("HIP lowering requires rank-4 tensors of one "
+                            "element type");
+    if (inputType == resultType)
+      for (int64_t dimension : llvm::seq<int64_t>(inputType.getRank()))
+        if (!haveEquivalentGgmlDimensionExtent(op.getInput(), dimension,
+                                               op.getResult(), dimension))
+          return op.emitOpError("cannot prove dimension ")
+                 << dimension << " of the input and result equal";
+    FailureOr<Value> context = getHipContext(op, rewriter);
+    if (failed(context))
+      return failure();
+    const Location loc = op.getLoc();
+    Value init = createGgmlEmptyTensor(rewriter, loc, inputType, op.getInput());
+    if (!init)
+      return failure();
+    auto copy = hip::TransposeOp::create(
+        rewriter, loc, TypeRange{inputType}, *context, op.getInput(), init,
+        rewriter.getI64ArrayAttr({0, 1, 2, 3}));
+    copy->setAttr("ggml.contiguous", rewriter.getBoolAttr(true));
+    Value copied = copy.getResultTensors().front();
+    if (inputType == resultType) {
+      rewriter.replaceOp(op, copied);
+      return success();
+    }
+    FailureOr<Value> shape =
+        contResultShape(op, copied, inputType, resultType, rewriter);
+    if (failed(shape))
+      return op.emitOpError(
+          "cannot prove equal element counts for the dense reshape");
+    auto reshaped =
+        tensor::ReshapeOp::create(rewriter, loc, resultType, copied, *shape);
+    reshaped->setAttr("ggml.contiguous", rewriter.getBoolAttr(true));
+    rewriter.replaceOp(op, reshaped.getResult());
+    return success();
+  }
+};
+
+/// GGML's FILL: the value in every element. One of no elements (llama.cpp
+/// zeroing no recurrent state) is its operand.
+struct FillToHip final : OpRewritePattern<ggml::FillOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ggml::FillOp op,
+                                PatternRewriter &rewriter) const override {
+    auto resultType = cast<RankedTensorType>(op.getResult().getType());
+    if (llvm::is_contained(resultType.getShape(), 0)) {
+      rewriter.replaceOp(op, op.getInput());
+      return success();
+    }
+    Type element = resultType.getElementType();
+    if (!element.isF32() && !element.isF16())
+      return op.emitOpError("HIP lowering requires an f32 or f16 tensor");
+    if (failed(verifyShapePreservingExtents(op, op.getInput(), op.getResult())))
+      return failure();
+    FailureOr<Value> context = getHipContext(op, rewriter);
+    if (failed(context))
+      return failure();
+    const Location loc = op.getLoc();
+    SmallVector<Value> extents, dynamicSizes;
+    for (int64_t dimension : llvm::seq<int64_t>(resultType.getRank())) {
+      Value extent =
+          resultType.isDynamicDim(dimension)
+              ? tensor::DimOp::create(rewriter, loc, op.getInput(), dimension)
+                    .getResult()
+              : arith::ConstantIndexOp::create(rewriter, loc,
+                                               resultType.getDimSize(dimension))
+                    .getResult();
+      if (resultType.isDynamicDim(dimension))
+        dynamicSizes.push_back(extent);
+      extents.push_back(arith::IndexCastOp::create(
+          rewriter, loc, rewriter.getI64Type(), extent));
+    }
+    Value shape = tensor::FromElementsOp::create(
+        rewriter, loc,
+        RankedTensorType::get({resultType.getRank()}, rewriter.getI64Type()),
+        extents);
+    auto valueType = RankedTensorType::get({1, 1, 1, 1}, element);
+    Value value =
+        hip::ConstantOp::create(
+            rewriter, loc, valueType,
+            DenseElementsAttr::get(
+                valueType, rewriter.getFloatAttr(
+                               element, op.getValue().convertToDouble())))
+            .getResult();
+    Value init =
+        tensor::EmptyOp::create(rewriter, loc, resultType.getShape(),
+                                resultType.getElementType(), dynamicSizes);
+    rewriter.replaceOp(
+        op, hip::ExpandOp::create(rewriter, loc, *context, value, shape, init)
+                ->getResult(0));
+    return success();
+  }
+};
+
 struct GluToHip final : OpRewritePattern<ggml::GluOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -722,6 +1165,138 @@ struct GluToHip final : OpRewritePattern<ggml::GluOp> {
   }
 };
 
+/// What the emitter writes for whole rows of a state written through a view
+/// of them (ggml.store): the rows scattered into the state, as SET_ROWS
+/// writes rows, at the rows the value's offset names.
+struct StoreToHip final : OpRewritePattern<ggml::StoreOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ggml::StoreOp op,
+                                PatternRewriter &rewriter) const override {
+    auto storageType = cast<RankedTensorType>(op.getStorage().getType());
+    auto valueType = cast<RankedTensorType>(op.getValue().getType());
+    if (!storageType.hasStaticShape() || storageType.getDimSize(0) != 1 ||
+        storageType.getDimSize(1) != 1)
+      return op.emitOpError("HIP lowering requires a static [rows, width] "
+                            "state");
+    Type element = storageType.getElementType();
+    const unsigned bitWidth =
+        element.isIntOrFloat() ? element.getIntOrFloatBitWidth() : 0;
+    std::optional<int64_t> offset =
+        ggml::getShapeExprConstant(getConvertedGgmlOffset(op.getValue()));
+    const int64_t width = storageType.getDimSize(3);
+    const int64_t capacity = storageType.getDimSize(2);
+    const int64_t rowBytes = width * static_cast<int64_t>(bitWidth / 8);
+    // The value's elements: a static part, times at most one varying extent.
+    int64_t staticElements = 1;
+    int64_t dynamicDimension = -1;
+    for (int64_t dimension : llvm::seq<int64_t>(valueType.getRank())) {
+      if (!valueType.isDynamicDim(dimension)) {
+        staticElements *= valueType.getDimSize(dimension);
+        continue;
+      }
+      if (dynamicDimension >= 0)
+        return op.emitOpError("HIP lowering takes one varying extent");
+      dynamicDimension = dimension;
+    }
+    if (bitWidth == 0 || bitWidth % 8 != 0 || !offset || rowBytes <= 0 ||
+        *offset % rowBytes != 0 || staticElements % width != 0)
+      return op.emitOpError("HIP lowering requires whole rows at a fixed "
+                            "offset");
+    const int64_t first = *offset / rowBytes;
+    FailureOr<Value> context = getHipContext(op, rewriter);
+    if (failed(context))
+      return failure();
+    const Location loc = op.getLoc();
+    const int64_t staticRows =
+        dynamicDimension < 0 ? staticElements / width : ShapedType::kDynamic;
+    if (dynamicDimension < 0 && first + staticRows > capacity)
+      return op.emitOpError("writes rows past the state");
+    Value rows;
+    if (dynamicDimension >= 0) {
+      // extent * static elements / width rows.
+      Value extent =
+          tensor::DimOp::create(rewriter, loc, op.getValue(), dynamicDimension);
+      Value elements = arith::MulIOp::create(
+          rewriter, loc, extent,
+          arith::ConstantIndexOp::create(rewriter, loc, staticElements));
+      rows = arith::DivUIOp::create(
+          rewriter, loc, elements,
+          arith::ConstantIndexOp::create(rewriter, loc, width));
+    }
+    auto rowsType = RankedTensorType::get({staticRows, width}, element);
+    Value updates = tensor::CollapseShapeOp::create(
+        rewriter, loc,
+        RankedTensorType::get({dynamicDimension < 0 ? valueType.getNumElements()
+                                                    : ShapedType::kDynamic},
+                              element),
+        op.getValue(), SmallVector<ReassociationIndices>{{0, 1, 2, 3}});
+    SmallVector<OpFoldResult> rowsShape{
+        rows ? OpFoldResult(rows)
+             : OpFoldResult(rewriter.getIndexAttr(staticRows)),
+        rewriter.getIndexAttr(width)};
+    updates = tensor::ExpandShapeOp::create(
+        rewriter, loc, rowsType, updates,
+        SmallVector<ReassociationIndices>{{0, 1}}, rowsShape);
+    auto indicesType =
+        RankedTensorType::get({staticRows, 1}, rewriter.getI64Type());
+    Value indices;
+    if (!rows) {
+      SmallVector<int64_t> rowIndices;
+      for (int64_t row : llvm::seq<int64_t>(staticRows))
+        rowIndices.push_back(first + row);
+      indices = hip::ConstantOp::create(
+          rewriter, loc, indicesType,
+          DenseElementsAttr::get(indicesType, ArrayRef<int64_t>(rowIndices)));
+    } else {
+      // first, first + 1, ... as many as there are rows.
+      const auto scalar = [&](Value index) -> Value {
+        Value value = arith::IndexCastOp::create(rewriter, loc,
+                                                 rewriter.getI64Type(), index);
+        return tensor::FromElementsOp::create(
+            rewriter, loc, RankedTensorType::get({}, rewriter.getI64Type()),
+            ValueRange{value});
+      };
+      Value start = arith::ConstantIndexOp::create(rewriter, loc, first);
+      Value limit = arith::AddIOp::create(rewriter, loc, start, rows);
+      auto rangeType =
+          RankedTensorType::get({ShapedType::kDynamic}, rewriter.getI64Type());
+      Value init =
+          tensor::EmptyOp::create(rewriter, loc, rangeType.getShape(),
+                                  rewriter.getI64Type(), ValueRange{rows});
+      Value range =
+          hip::RangeOp::create(
+              rewriter, loc, TypeRange{rangeType}, *context, scalar(start),
+              scalar(limit),
+              scalar(arith::ConstantIndexOp::create(rewriter, loc, 1)), init)
+              ->getResult(0);
+      indices = tensor::ExpandShapeOp::create(
+          rewriter, loc, indicesType, range,
+          SmallVector<ReassociationIndices>{{0, 1}},
+          SmallVector<OpFoldResult>{OpFoldResult(rows),
+                                    rewriter.getIndexAttr(1)});
+    }
+    auto stateType = RankedTensorType::get({capacity, width}, element);
+    const SmallVector<ReassociationIndices> fold{{0, 1, 2}, {3}};
+    Value state = tensor::CollapseShapeOp::create(rewriter, loc, stateType,
+                                                  op.getStorage(), fold);
+    // The result at the public state type, as SET_ROWS keeps it: a state
+    // updated in place is not copied onto itself.
+    Value resultInit = bufferization::AllocTensorOp::create(
+        rewriter, loc, storageType, ValueRange{});
+    Value init = tensor::CollapseShapeOp::create(rewriter, loc, stateType,
+                                                 resultInit, fold);
+    Value written = hip::ScatterNDOp::create(
+                        rewriter, loc, TypeRange{stateType}, *context, state,
+                        indices, updates, init, rewriter.getStringAttr("none"))
+                        .getResultTensors()
+                        .front();
+    rewriter.replaceOpWithNewOp<tensor::ExpandShapeOp>(op, storageType, written,
+                                                       fold);
+    return success();
+  }
+};
+
 struct SetRowsToHip final : OpRewritePattern<ggml::SetRowsOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -742,9 +1317,10 @@ struct SetRowsToHip final : OpRewritePattern<ggml::SetRowsOp> {
       return rewriter.notifyMatchFailure(
           op, "requires the supported rank-4 row-update form");
     }
-    if (!indicesType.getElementType().isInteger(64)) {
+    if (!indicesType.getElementType().isInteger(64) &&
+        !indicesType.getElementType().isInteger(32)) {
       return op.emitOpError(
-          "HIP lowering requires i64 SET_ROWS indices for hip.scatter_nd");
+          "HIP lowering requires i32 or i64 SET_ROWS indices");
     }
     if (!updatesType.getElementType().isF32() ||
         !(destinationType.getElementType().isF16() ||
@@ -799,12 +1375,20 @@ struct SetRowsToHip final : OpRewritePattern<ggml::SetRowsOp> {
         reshapeTensor(rewriter, op.getLoc(), op.getDestination(),
                       destination2Type, {slots, rewriter.getIndexAttr(width)});
 
+    // hip.scatter_nd takes i64 indices; GGML's may be i32.
+    Value indices = op.getIndices();
+    if (!indicesType.getElementType().isInteger(64)) {
+      indices = castTensor(rewriter, op.getLoc(), *context, indices,
+                           rewriter.getI64Type());
+      if (!indices)
+        return failure();
+    }
     auto indices1Type = RankedTensorType::get({indicesType.getDimSize(3)},
-                                              indicesType.getElementType());
-    Value indices1 = reshapeTensor(rewriter, op.getLoc(), op.getIndices(),
-                                   indices1Type, {OpFoldResult(tokens)});
+                                              rewriter.getI64Type());
+    Value indices1 = reshapeTensor(rewriter, op.getLoc(), indices, indices1Type,
+                                   {OpFoldResult(tokens)});
     auto indices2Type = RankedTensorType::get({indicesType.getDimSize(3), 1},
-                                              indicesType.getElementType());
+                                              rewriter.getI64Type());
     Value indices2 =
         reshapeTensor(rewriter, op.getLoc(), indices1, indices2Type,
                       {OpFoldResult(tokens), rewriter.getIndexAttr(1)});
@@ -927,7 +1511,12 @@ rotationAngles(PatternRewriter &rewriter, ggml::RopeOp op, Value context,
     return failure();
   const int64_t pairs = static_cast<int64_t>(constants->powers.size());
   auto positionsType = cast<RankedTensorType>(positions.getType());
-  if (positionsType.getRank() != 3 || positionsType.getDimSize(2) != 1)
+  // One position a row, or (multi-section RoPE) an f32 one a row and pair.
+  const bool pairPositions = positionsType.getRank() == 3 &&
+                             positionsType.getElementType().isF32() &&
+                             positionsType.getDimSize(2) == pairs;
+  if (positionsType.getRank() != 3 ||
+      (positionsType.getDimSize(2) != 1 && !pairPositions))
     return op.emitOpError("its positions do not fit its rotary dimension");
 
   // The constants, named so every rotation that has the same ones shares
@@ -961,8 +1550,10 @@ rotationAngles(PatternRewriter &rewriter, ggml::RopeOp op, Value context,
         .front();
   };
 
-  Value rowPositions =
-      castTensor(rewriter, loc, context, positions, rewriter.getF32Type());
+  Value rowPositions = pairPositions
+                           ? positions
+                           : castTensor(rewriter, loc, context, positions,
+                                        rewriter.getF32Type());
   if (!rowPositions)
     return failure();
   // theta_base = pos * powf(theta_scale, i); theta_extrap = theta_base / ff.
@@ -1058,6 +1649,112 @@ static FailureOr<Value> rotateRows(PatternRewriter &rewriter, ggml::RopeOp op,
   return restored;
 }
 
+/// Multi-section RoPE's positions, [1, rows, pairs] f32: GGML's positions
+/// hold four rows of the step's, one a section (time, height, width, extra),
+/// and each rotary pair turns by its section's - by the pair's place in the
+/// sections, interleaved (IMROPE) or one section after another (MROPE).
+static FailureOr<Value> sectionPositions(PatternRewriter &rewriter,
+                                         ggml::RopeOp op, Value context,
+                                         RankedTensorType positionsType) {
+  const Location loc = op.getLoc();
+  ArrayAttr sectionsAttr = op.getSectionsAttr();
+  if (!sectionsAttr || sectionsAttr.size() != 4 ||
+      !positionsType.getElementType().isInteger(32))
+    return op.emitOpError("multi-section RoPE takes four sections and i32 "
+                          "positions");
+  int64_t sections[4];
+  int64_t sectionDims = 0;
+  for (int i : llvm::seq<int>(4)) {
+    sections[i] = cast<IntegerAttr>(sectionsAttr[i]).getInt();
+    sectionDims += sections[i];
+  }
+  const int64_t pairs = op.getDimensions() / 2;
+  if (sectionDims <= 0 || pairs <= 0)
+    return op.emitOpError("multi-section RoPE takes rotary sections");
+  const bool interleaved = op.getMode() == ggml::RopeMode::Imrope;
+  // ggml's rope_multi: the section of each rotary pair.
+  SmallVector<SmallVector<float>> masks(4, SmallVector<float>(pairs, 0.0f));
+  for (int64_t pair : llvm::seq<int64_t>(pairs)) {
+    const int64_t sector = pair % sectionDims;
+    int section = 3;
+    if (interleaved) {
+      if (sector % 3 == 1 && sector < 3 * sections[1])
+        section = 1;
+      else if (sector % 3 == 2 && sector < 3 * sections[2])
+        section = 2;
+      else if (sector % 3 == 0 && sector < 3 * sections[0])
+        section = 0;
+    } else if (sector < sections[0]) {
+      section = 0;
+    } else if (sector < sections[0] + sections[1]) {
+      section = 1;
+    } else if (sector < sections[0] + sections[1] + sections[2]) {
+      section = 2;
+    }
+    masks[section][pair] = 1.0f;
+  }
+  auto inputType = cast<RankedTensorType>(op.getInput().getType());
+  const int64_t rows = inputType.getDimSize(1);
+  const OpFoldResult tokens =
+      ShapedType::isDynamic(rows)
+          ? OpFoldResult(tensor::DimOp::create(rewriter, loc, op.getInput(), 1)
+                             .getResult())
+          : OpFoldResult(rewriter.getIndexAttr(rows));
+  Value sectioned =
+      reshapeTensor(rewriter, loc, op.getPositions(),
+                    RankedTensorType::get({4, rows}, rewriter.getI32Type()),
+                    {rewriter.getIndexAttr(4), tokens});
+  if (!sectioned)
+    return op.emitOpError("cannot read its positions as four sections");
+  auto rowType = RankedTensorType::get({1, rows, pairs}, rewriter.getF32Type());
+  SmallVector<Value> dynamicRows;
+  if (rowType.isDynamicDim(1))
+    dynamicRows.push_back(cast<Value>(tokens));
+  Value total;
+  for (int section : llvm::seq<int>(4)) {
+    if (llvm::all_of(masks[section], [](float m) { return m == 0.0f; }))
+      continue;
+    Value slice = tensor::ExtractSliceOp::create(
+        rewriter, loc, RankedTensorType::get({rows}, rewriter.getI32Type()),
+        sectioned,
+        SmallVector<OpFoldResult>{rewriter.getIndexAttr(section),
+                                  rewriter.getIndexAttr(0)},
+        SmallVector<OpFoldResult>{rewriter.getIndexAttr(1), tokens},
+        SmallVector<OpFoldResult>{rewriter.getIndexAttr(1),
+                                  rewriter.getIndexAttr(1)});
+    Value column = tensor::ExpandShapeOp::create(
+        rewriter, loc,
+        RankedTensorType::get({1, rows, 1}, rewriter.getI32Type()), slice,
+        SmallVector<ReassociationIndices>{{0, 1, 2}},
+        SmallVector<OpFoldResult>{rewriter.getIndexAttr(1), tokens,
+                                  rewriter.getIndexAttr(1)});
+    Value positions =
+        castTensor(rewriter, loc, context, column, rewriter.getF32Type());
+    if (!positions)
+      return failure();
+    auto maskType = RankedTensorType::get({1, 1, pairs}, rewriter.getF32Type());
+    Value mask = hip::ConstantOp::create(
+        rewriter, loc, maskType,
+        DenseElementsAttr::get(maskType, ArrayRef<float>(masks[section])));
+    Value init = tensor::EmptyOp::create(rewriter, loc, rowType.getShape(),
+                                         rewriter.getF32Type(), dynamicRows);
+    Value masked =
+        hip::MulOp::create(rewriter, loc, context, positions, mask, init)
+            .getResultTensors()
+            .front();
+    if (!total) {
+      total = masked;
+      continue;
+    }
+    Value sumInit = tensor::EmptyOp::create(rewriter, loc, rowType.getShape(),
+                                            rewriter.getF32Type(), dynamicRows);
+    total = hip::AddOp::create(rewriter, loc, context, total, masked, sumInit)
+                .getResultTensors()
+                .front();
+  }
+  return total;
+}
+
 struct RopeToHip final : OpRewritePattern<ggml::RopeOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -1072,14 +1769,18 @@ struct RopeToHip final : OpRewritePattern<ggml::RopeOp> {
     // GGML's default (ggml_rope_get_truncate).
     const float extension = op.getExtensionFactor().convertToFloat();
     const float frequencyScale = op.getFrequencyScale().convertToFloat();
+    const bool multiSection = op.getMode() == ggml::RopeMode::Mrope ||
+                              op.getMode() == ggml::RopeMode::Imrope;
     if ((op.getMode() != ggml::RopeMode::Normal &&
-         op.getMode() != ggml::RopeMode::Neox) ||
+         op.getMode() != ggml::RopeMode::Neox && !multiSection) ||
         op.getNPast() != 0 || op.getLegacyContext() != 0 ||
-        op.getNOffs() != 0 || hasSections || !std::isfinite(extension) ||
+        op.getNOffs() != 0 || hasSections != multiSection ||
+        !std::isfinite(extension) ||
         (extension != 0.0f &&
          (!(frequencyScale > 0.0f) || op.getOriginalContext() <= 0))) {
       return rewriter.notifyMatchFailure(
-          op, "supports only normal/NEOX GGML RoPE, with truncated YaRN");
+          op, "supports only normal, NEOX and multi-section GGML RoPE, with "
+              "truncated YaRN");
     }
     FailureOr<Value> context = getHipContext(op, rewriter);
     if (failed(context)) {
@@ -1126,7 +1827,7 @@ struct RopeToHip final : OpRewritePattern<ggml::RopeOp> {
       return op.emitOpError(
           "HIP lowering requires i32 GGML RoPE position indices");
     }
-    if (!op->hasAttr("ggml.positions_cover_rows") &&
+    if (!multiSection && !op->hasAttr("ggml.positions_cover_rows") &&
         !haveEquivalentGgmlDimensionExtent(op.getInput(), 1, op.getPositions(),
                                            3)) {
       return op.emitOpError(
@@ -1141,14 +1842,23 @@ struct RopeToHip final : OpRewritePattern<ggml::RopeOp> {
     // One position a row. Every extent below comes from the positions alone,
     // so every rotation by the same positions makes the same cosines and
     // sines, which CSE then computes once a step.
-    Value tokens =
-        tensor::DimOp::create(rewriter, op.getLoc(), op.getPositions(), 3);
-    Value positions =
-        reshapeTensor(rewriter, op.getLoc(), op.getPositions(),
-                      RankedTensorType::get({1, positionsType.getDimSize(3), 1},
-                                            positionsType.getElementType()),
-                      {rewriter.getIndexAttr(1), OpFoldResult(tokens),
-                       rewriter.getIndexAttr(1)});
+    Value positions;
+    if (multiSection) {
+      FailureOr<Value> sectioned =
+          sectionPositions(rewriter, op, *context, positionsType);
+      if (failed(sectioned))
+        return failure();
+      positions = *sectioned;
+    } else {
+      Value tokens =
+          tensor::DimOp::create(rewriter, op.getLoc(), op.getPositions(), 3);
+      positions = reshapeTensor(
+          rewriter, op.getLoc(), op.getPositions(),
+          RankedTensorType::get({1, positionsType.getDimSize(3), 1},
+                                positionsType.getElementType()),
+          {rewriter.getIndexAttr(1), OpFoldResult(tokens),
+           rewriter.getIndexAttr(1)});
+    }
     FailureOr<std::pair<Value, Value>> angles =
         rotationAngles(rewriter, op, *context, positions);
     if (failed(angles))
@@ -1170,9 +1880,11 @@ void populateGgmlArgsortPrefixFusionPatterns(RewritePatternSet &patterns) {
 }
 
 void populateGgmlComputeConversionPatterns(RewritePatternSet &patterns) {
-  patterns.add<SumRowsToHip, ClampToHip, ScaleToHip, SoftMaxToHip, ArgsortToHip,
-               TopKToHip, GluToHip, PadToHip, SetRowsToHip, RopeToHip>(
-      patterns.getContext());
+  patterns
+      .add<SumRowsToHip, ClampToHip, ScaleToHip, SoftMaxToHip, ArgsortToHip,
+           TopKToHip, GluToHip, PadToHip, UnaryToHip, ContToHip, ArangeToHip,
+           FillToHip, SetRowsToHip, StoreToHip, RopeToHip, RepeatToHip>(
+          patterns.getContext());
 }
 
 } // namespace hip
