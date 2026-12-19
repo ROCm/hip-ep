@@ -109,7 +109,7 @@ jobs:
     # Run even if main_baselines somehow failed: the gates then just have no
     # baseline, while gpu_test / test must still report.
     if: ${{ !cancelled() }}
-    runs-on: ${{ inputs.docs_only && 'ubuntu-latest' || (github.event_name == 'merge_group' && 'StrixHalo-MQ' || (inputs.priority && 'StrixHalo-PQ' || 'StrixHalo')) }}
+    runs-on: [self-hosted, Windows, X64, StrixHalo-Staging]
     # Queue newer runs of the same ref behind an in-progress GPU run instead
     # of cancelling it from here. A superseded pull-request run is cancelled
     # as a whole by the Windows Build workflow's concurrency group.
@@ -525,7 +525,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $false
 
           $model = "${{ runner.workspace }}\amdgpu-oga-models\Llama-3.1-8B-awq-g128-int4-asym-fp16-onnx-dml"
-          if (-not (Test-Path $model)) { Write-Host "[SKIP] model not found: $model"; exit 0 }
+          if (-not (Test-Path $model)) { throw "Missing wheel smoke model: $model" }
 
           $pkg = "$PWD\wheelpkg"
           $venv = "$PWD\oga-smoke-venv"
@@ -897,7 +897,7 @@ jobs:
   # each model in its VLM_MODELS without a directory as missing.
   vlm_benchmark:
     if: ${{ !inputs.docs_only }}
-    runs-on: ${{ github.event_name == 'merge_group' && 'StrixHalo-MQ' || (inputs.priority && 'StrixHalo-PQ' || 'StrixHalo') }}
+    runs-on: [self-hosted, Windows, X64, StrixHalo-Staging]
     # Per-ref group for pull requests only; see the gpu_suites job.
     concurrency:
       group: ${{ github.event_name == 'pull_request' && format('gpu-test-vlm-{0}', github.ref) || format('gpu-test-vlm-run-{0}', github.run_id) }}
@@ -1364,6 +1364,18 @@ jobs:
             }
           }
 
+          # A skipped benchmark normally produces a report with missing rows.
+          # For runner qualification require measurements, not just a report.
+          $incomplete = @($ogaMissing) + @($vlmMissing)
+          foreach ($suite in $thisPerf.Values) {
+            foreach ($entry in $suite.GetEnumerator()) {
+              if ($entry.Value.ttft_ms -le 0 -or $entry.Value.tps -le 0) {
+                $incomplete += $entry.Key
+              }
+            }
+          }
+          if ($incomplete.Count) { throw "Missing OGA/VLM measurements: $($incomplete -join ', ')" }
+
       - name: Upload perf results
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
@@ -1409,16 +1421,7 @@ jobs:
               gpt-oss-20b-webgpu-int4-rtn-block-32
               Llama-3.1-8B-awq-g128-int4-asym-fp16-onnx-dml
               gemma-4-E4B-it-fp16-int4-kquant-prune-logits
-          # The large models run on GptHalo: Qwen3.8-Flash-Next's text
-          # weights (~66 GiB, one allocation) do not fit on Strix, and
-          # Qwen3.8-27B fails there with a GPU fault (hip error 719) while
-          # loading its weights.
-          - runner: GptHalo
-            artifact_name: genai-accuracy-results-gpthalo
-            models: >-
-              Qwen3.8-Flash-Next
-              Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx
-    runs-on: ${{ github.event_name == 'merge_group' && matrix.merge_queue_runner || matrix.runner }}
+    runs-on: [self-hosted, Windows, X64, StrixHalo-Staging]
     # Queue newer runs of the same ref on the same runner behind an
     # in-progress accuracy run. A superseded pull-request run is cancelled as
     # a whole by the Windows Build workflow's concurrency group; an
@@ -1518,6 +1521,11 @@ jobs:
               --work-dir "genai-accuracy-work\$model" `
               --results-dir "genai-accuracy-results\$model"
             if ($LASTEXITCODE -ne 0) { Write-Host "ERROR: GenAI accuracy run failed for $model"; $failed = 1 }
+            $result = Get-Content "genai-accuracy-results\$model\result.json" -Raw | ConvertFrom-Json
+            if ($result.skipped -or !$result.success -or $result.metrics.perplexity -le 0) {
+              Write-Host "::error::No successful Strix accuracy measurement for $model"
+              $failed = 1
+            }
           }
           exit $failed
 
