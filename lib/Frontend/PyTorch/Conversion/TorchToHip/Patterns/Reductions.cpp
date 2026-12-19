@@ -869,9 +869,12 @@ class CumsumLowering : public OpConversionPattern<Torch::AtenCumsumOp> {
     // result unless a dtype asks for another.
     const bool promoteBool = source.isSignlessInteger(1) &&
                              (target.isF32() || target.isSignlessInteger(64));
+    // So does an INT32 scan, as in position ids counted from a token mask.
+    const bool widenInt32 =
+        source.isSignlessInteger(32) && target.isSignlessInteger(64);
     if (!(source == target &&
           (target.isF32() || target.isSignlessInteger(64))) &&
-        !promoteBool)
+        !promoteBool && !widenInt32)
       return rewriter.notifyMatchFailure(
           op, "unsupported scan input and output types");
     if (!adaptor.getDtype().empty()) {
@@ -909,6 +912,12 @@ class CumsumLowering : public OpConversionPattern<Torch::AtenCumsumOp> {
                                    constant(0), converted)
                   ->getResult(0);
     }
+    if (widenInt32)
+      input = hip::CastOp::create(
+                  rewriter, loc, context, input,
+                  hip::pytorch::emptyLike(rewriter, loc, input, target),
+                  rewriter.getI64IntegerAttr(hip::pytorch::kCastInt64))
+                  ->getResult(0);
     auto axisType = RankedTensorType::get({}, rewriter.getI64Type());
     auto axisAttr = DenseIntElementsAttr::get(axisType, APInt(64, axis));
     Value axisValue =
