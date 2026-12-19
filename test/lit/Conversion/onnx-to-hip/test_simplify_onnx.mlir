@@ -286,4 +286,22 @@ module {
   // CHECK-LABEL: func.func @keep_f64_range
   // CHECK: "onnx.Range"(%{{.*}}, %{{.*}}, %{{.*}}) : (tensor<f64>, tensor<f64>, tensor<f64>) -> tensor<2xf64>
   // CHECK: "onnx.Cast"(%{{.*}}) {to = 1 : si64} : (tensor<2xf64>) -> tensor<2xf32>
+
+  // -------------------------------------------------------------------------
+  // Case 13: an f64 -> integer cast keeps its function at f64, even when the
+  // integer only reaches a Range through integer operands. Rounding 1.99999999
+  // to f32 gives 2.0, so the cast would produce limit 2 instead of 1.
+  // -------------------------------------------------------------------------
+  func.func @keep_f64_int_cast_range() -> tensor<?xi64> {
+    %c = "onnx.Constant"() {value = dense<1.99999999> : tensor<f64>} : () -> tensor<f64>
+    %l = "onnx.Cast"(%c) {to = 7 : si64} : (tensor<f64>) -> tensor<i64>
+    %s = "onnx.Constant"() {value = dense<0> : tensor<i64>} : () -> tensor<i64>
+    %d = "onnx.Constant"() {value = dense<1> : tensor<i64>} : () -> tensor<i64>
+    %r = "onnx.Range"(%s, %l, %d) : (tensor<i64>, tensor<i64>, tensor<i64>) -> tensor<?xi64>
+    return %r : tensor<?xi64>
+  }
+
+  // CHECK-LABEL: func.func @keep_f64_int_cast_range
+  // CHECK: "onnx.Constant"() {value = dense<{{.*}}> : tensor<f64>} : () -> tensor<f64>
+  // CHECK: "onnx.Cast"(%{{.*}}) {to = 7 : si64} : (tensor<f64>) -> tensor<i64>
 }

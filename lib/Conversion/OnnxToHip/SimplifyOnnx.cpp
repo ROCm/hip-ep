@@ -178,18 +178,25 @@ static bool canDemoteF64(mlir::func::FuncOp funcOp) {
     // function keeps f64.
     if (op->getName().getStringRef() == "onnx.Range")
       blocked = true;
-    // Preserve nonzero f64 values that would underflow before a BOOL cast.
+    // f32 rounding can move a value across an integer boundary (1.99999999
+    // becomes 2.0), round large integers, or underflow nonzero values to 0
+    // before a BOOL conversion. Only casts to a float type may be demoted.
     if (op->getName().getStringRef() == "onnx.Cast" &&
         llvm::any_of(op->getOperandTypes(), isF64Tensor)) {
       auto to = op->getAttrOfType<mlir::IntegerAttr>("to");
       auto toType = op->getAttrOfType<mlir::TypeAttr>("to");
-      bool hasBoolResult =
+      bool hasIntResult =
           llvm::any_of(op->getResultTypes(), [](mlir::Type type) {
             auto tensor = mlir::dyn_cast<mlir::TensorType>(type);
-            return tensor && tensor.getElementType().isInteger(1);
+            return tensor &&
+                   mlir::isa<mlir::IntegerType>(tensor.getElementType());
           });
-      if ((to && to.getInt() == 9) || // ONNX TensorProto::BOOL
-          (toType && toType.getValue().isInteger(1)) || hasBoolResult)
+      // ONNX TensorProto::FLOAT, FLOAT16, DOUBLE and BFLOAT16.
+      static constexpr int64_t kOnnxFloatTargets[] = {1, 10, 11, 16};
+      bool hasIntTarget =
+          (to && !llvm::is_contained(kOnnxFloatTargets, to.getInt())) ||
+          (toType && !mlir::isa<mlir::FloatType>(toType.getValue()));
+      if (hasIntResult || hasIntTarget)
         blocked = true;
     }
     if (op->getName().getStringRef() == "onnx.Constant" &&

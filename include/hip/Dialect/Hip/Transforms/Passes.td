@@ -62,9 +62,10 @@ def SimplifyOnnxPass : Pass<"simplify-onnx", "mlir::ModuleOp"> {
           become same-type identities are forwarded. A function is left
           untouched when f64 crosses its boundary (arguments, results,
           block arguments, calls, regions), a constant cannot be rewritten
-          inline, or the function has an f64 onnx.Range (rounding its bounds
-          changes the produced sequence), so no caller/callee type mismatch
-          can result.
+          inline, the function has an f64 onnx.Range (rounding its bounds
+          changes the produced sequence), or it casts f64 to an integer or
+          BOOL type (rounding can cross an integer boundary), so no
+          caller/callee type mismatch can result.
 
     Future-friendly: additional simplifiers (e.g. onnx.EyeLike /
     onnx.RandomNormalLike, which are similar shape/type-donor patterns)
