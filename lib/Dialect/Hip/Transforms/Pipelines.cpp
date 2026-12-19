@@ -496,12 +496,14 @@ void mlir::hip::buildGgmlToHipPipeline(OpPassManager &pm,
 }
 #endif
 
-void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm) {
+void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm, bool demoteF64) {
   // Pre-lowering ONNX-dialect simplifications (currently: CastLike -> Cast
-  // + drop dead type-donor function arguments). Pure ONNX dialect; runs
-  // BEFORE hip-add-context-arg so it operates in the original ONNX
-  // function index space and has no HIP-dialect dependency.
-  pm.addPass(createSimplifyOnnxPass());
+  // + drop dead type-donor function arguments + f64 -> f32 demotion). Pure
+  // ONNX dialect; runs BEFORE hip-add-context-arg so it operates in the
+  // original ONNX function index space and has no HIP-dialect dependency.
+  SimplifyOnnxPassOptions simplifyOpts;
+  simplifyOpts.demoteF64 = demoteF64;
+  pm.addPass(createSimplifyOnnxPass(simplifyOpts));
 
   // Plugin slot: AfterSimplifyOnnx. Vendor passes here see canonical
   // ONNX dialect IR with no HIP context arg yet.
@@ -622,7 +624,7 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm) {
 void mlir::hip::buildOnnxToHipPipeline(OpPassManager &pm,
                                        const OnnxToHipPipelineOptions &options,
                                        morphizen::FileSystem *fs) {
-  buildOnnxToHipPipelineHead(pm);
+  buildOnnxToHipPipelineHead(pm, options.demoteF64);
   // Without rocMLIR kernels a broadcast is a copy, so a pointwise op runs in
   // front of it.
   pm.addNestedPass<func::FuncOp>(createHoistPointwiseOverUpsamplePass());
@@ -707,6 +709,7 @@ void mlir::hip::buildHipdnnPipeline(OpPassManager &pm,
   OnnxToHipPipelineOptions onnxOpts;
   onnxOpts.externalizeOutputDir = options.constantsDir;
   onnxOpts.externalizeMinNumElements = options.externalizeMinNumElements;
+  onnxOpts.demoteF64 = options.demoteF64;
   buildOnnxToHipPipeline(pm, onnxOpts);
 
   HipToLLVMPipelineOptions llvmOpts;

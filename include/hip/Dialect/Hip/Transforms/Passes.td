@@ -51,6 +51,23 @@ def SimplifyOnnxPass : Pass<"simplify-onnx", "mlir::ModuleOp"> {
           frees up any function argument that was wired up only to feed
           that type-donor slot.
 
+      * f64 -> f32 demotion
+          The GPU runtime has no f64 cast kernels, and double precision is
+          rarely meaningful for compute inside an f32/f16 graph (the usual
+          source is a mixed-precision normalization that casts to double,
+          reduces, and casts back). When a function's own signature has no
+          f64 tensor, every f64 tensor value in its body becomes f32:
+          result types, onnx.Constant / dense attribute payloads, and the
+          integer dtype attributes (`to`, `dtype`) that name f64. Casts that
+          become same-type identities are forwarded. A function is left
+          untouched when f64 crosses its boundary (arguments, results,
+          block arguments, calls, regions), a constant cannot be rewritten
+          inline, the function has an f64 onnx.Range (rounding its bounds
+          changes the produced sequence), or an op that touches f64 produces
+          an integer or BOOL result (rounding can change a cast, comparison,
+          or index; onnx.Shape and onnx.Size are exempt), so no
+          caller/callee type mismatch can result.
+
     Future-friendly: additional simplifiers (e.g. onnx.EyeLike /
     onnx.RandomNormalLike, which are similar shape/type-donor patterns)
     can be added by writing one `static void simplify<Op>(func::FuncOp)`
@@ -63,7 +80,15 @@ def SimplifyOnnxPass : Pass<"simplify-onnx", "mlir::ModuleOp"> {
         so the existing "metadata captures the original signature"
         contract asserted by test/lit/Pipeline/module-metadata.mlir
         stays intact.
+      * Functions with call sites (func.call in the module) keep their
+        argument lists, so no call is left with a mismatched operand count.
+
+    Set `demote-f64=false` to keep f64 untouched.
   }];
+  let options = [
+    Option<"demoteF64", "demote-f64", "bool", /*default=*/"true",
+           "Demote f64 tensors to f32 inside functions with no f64 boundary.">
+  ];
   let dependentDialects = [
     "mlir::func::FuncDialect"
   ];
