@@ -365,6 +365,7 @@ if(NOT BUILD_MOCK_RUNTIME)
     compile_to_bitcode(real/ngram_hash_mapping.cpp runtime_ngram_hash_mapping.bc)
     compile_to_bitcode(real/reduce_sum.cpp runtime_reduce_sum.bc)
     compile_to_bitcode(real/reduce_mean.cpp runtime_reduce_mean.bc)
+    compile_to_bitcode(real/reduce_qdq.cpp runtime_reduce_qdq.bc)
     compile_to_bitcode(real/reduce_l2.cpp runtime_reduce_l2.bc)
     compile_to_bitcode(real/reduce_max.cpp runtime_reduce_max.bc)
     compile_to_bitcode(real/reduce_min.cpp runtime_reduce_min.bc)
@@ -435,6 +436,7 @@ if(NOT BUILD_MOCK_RUNTIME)
     compile_to_bitcode(real/roi_align.cpp runtime_roi_align.bc)
     compile_to_bitcode(real/global_pool.cpp runtime_global_pool.bc)
     compile_to_bitcode(real/qelementwise.cpp runtime_qelementwise.bc)
+    compile_to_bitcode(real/reduce_product.cpp runtime_reduce_product.bc)
     compile_to_bitcode(real/qmatmul.cpp runtime_qmatmul.bc)
     compile_to_bitcode(real/qgemm.cpp runtime_qgemm.bc)
     compile_to_bitcode(real/qconv.cpp runtime_qconv.bc)
@@ -487,6 +489,7 @@ if(NOT BUILD_MOCK_RUNTIME)
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_ngram_hash_mapping.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_reduce_sum.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_reduce_mean.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_reduce_qdq.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_reduce_l2.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_reduce_max.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_reduce_min.bc
@@ -553,6 +556,7 @@ if(NOT BUILD_MOCK_RUNTIME)
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_gather_block_quantized.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_qdq.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_qelementwise.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_reduce_product.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_qmatmul.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_qgemm.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_qconv.bc

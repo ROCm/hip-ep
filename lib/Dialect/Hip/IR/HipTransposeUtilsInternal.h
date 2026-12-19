@@ -30,6 +30,10 @@ bool permutesIntoResultType(Value source, Value result, ArrayRef<int64_t> perm);
 /// point.
 void populateUnitDimTransposePatterns(RewritePatternSet &patterns);
 
+/// Add the pattern that composes two transposes separated by a reshape
+/// (HipTransposeReshapeCanonicalize.cpp). Registered from the same place.
+void populateTransposeReshapePatterns(RewritePatternSet &patterns);
+
 } // namespace mlir::hip::detail
 
 #endif // HIP_DIALECT_IR_HIP_TRANSPOSE_UTILS_INTERNAL_H

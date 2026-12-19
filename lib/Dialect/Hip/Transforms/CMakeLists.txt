@@ -38,12 +38,14 @@ add_library(HipDialectTransforms STATIC
   fusion_pattern/runtime_shape.cpp
   fusion_pattern/swiglu_fusion.cpp
   fusion_pattern/scaled_masked_softmax_fusion.cpp
+  fusion_pattern/decomposed_attention_fusion.cpp
   fusion_pattern/transpose_removal/transpose_removal.cpp
   fusion_pattern/vision_attention_fusion.cpp
   fusion_pattern/hc_pre_mix_gemm_fusion.cpp
   AddHipContextArg.cpp
   AssignOpStateSlots.cpp
   BufferUtils.cpp
+  CollectPoolMetadata.cpp
   DecomposeConvTranspose.cpp
   DecomposeMatMulNBits.cpp
   ExternalizeConstants.cpp
@@ -51,6 +53,7 @@ add_library(HipDialectTransforms STATIC
   FoldBatchNorm.cpp
   FoldSliceStackTranspose.cpp
   FoldLayerNorm.cpp
+  FuseReduceOfProduct.cpp
   FoldSliceIntoConv.cpp
   FoldPointwiseConvPair.cpp
   FoldSpaceToDepthIntoConv.cpp
@@ -84,6 +87,7 @@ add_library(HipDialectTransforms STATIC
   QLinearPlan.cpp
   QuantizedEpilogue.cpp
   RebiasUnsignedQuantize.cpp
+  RecognizeNearestUpsample.cpp
   RelaxMultiDynExpandShape.cpp
   RocMlirPreFusion.cpp
   RocMlirPrepareQuant.cpp
@@ -148,4 +152,9 @@ target_link_libraries(HipDialectTransforms PUBLIC
 # The ggml-to-hip pipeline (HIPDNN_EP_BUILD_GGML).
 if(HIPDNN_EP_BUILD_GGML)
   target_link_libraries(HipDialectTransforms PUBLIC GgmlToHip)
+endif()
+# The one place the pipeline reaches the Loom backend (Pipelines.cpp).
+if(HIP_EP_ENABLE_LOOM)
+  target_compile_definitions(HipDialectTransforms PRIVATE HIP_EP_ENABLE_LOOM)
+  target_link_libraries(HipDialectTransforms PUBLIC HipLoom)
 endif()

@@ -69,7 +69,7 @@ existing `--convert-hip-to-llvm` pipeline.
 | `InstanceNormalization` | `hip.instance_norm` | `instance_norm_kernel.hip`; long rows use `group_norm_kernel.hip` |
 | `BatchNormalization` | `hip.batch_norm` | custom HIP kernel; inference only |
 | `GroupNorm` (`com.microsoft`) | `hip.group_norm` | `group_norm_kernel.hip` |
-| `GroupNormalization` (opset 21) | `hip.group_norm` | `group_norm_kernel.hip`; NCHW, per-channel scale and bias only |
+| `GroupNormalization` | `hip.group_norm` | `group_norm_kernel.hip`; NCHW; per-channel scale and bias (opset 21), or constant per-group ones (opset 18); a following per-channel Mul / Add and SiLU fuse into it |
 | `Relu` / `LeakyRelu` / `Add` over a single-use `InstanceNormalization` or GroupNorm (fused) | `hip.group_norm` with `activation`, `alpha`, `residual` | `group_norm_kernel.hip`; InstanceNormalization needs a static C |
 | `RMSNormalization` | `hip.rms_norm` | `rms_norm_kernel.hip` |
 | `SimplifiedLayerNormalization` | `hip.rms_norm` | `rms_norm_kernel.hip` |
@@ -204,7 +204,7 @@ shifted two-pass FP32 statistics.
 | `QLinearMul` (`com.microsoft`) | `hip.qmul` | decomposed, then QDQ fusion |
 | `QLinearConcat` (`com.microsoft`) | DQ + Concat + Q | no fused kernel |
 | `QLinearGlobalAveragePool` (`com.microsoft`) | DQ + `hip.global_pool` + Q | `channels_last` transposed around the pool |
-| `QLinearAveragePool` (`com.microsoft`) | DQ + `hip.pool` + Q | `channels_last` transposed around the pool |
+| `QLinearAveragePool` (`com.microsoft`) | DQ + `hip.pool` + Q | `channels_last` transposed around the pool; without it the three fuse to `hip.pool` with quantized I/O |
 | `QLinearLeakyRelu` (`com.microsoft`) | DQ + `hip.leaky_relu` + Q | int8 or uint8, then the f32 LeakyRelu kernel |
 | `QLinearSigmoid` (`com.microsoft`) | DQ + `hip.sigmoid` + Q | int8 or uint8, then the f32 Sigmoid kernel |
 | `QLinearMatMul` | `hip.qlinear_matmul` | `qlinear_matmul_kernel.hip` |

@@ -134,6 +134,79 @@ set_target_properties(test-dtype-mapping PROPERTIES
   FOLDER "mlir/Test/Unit"
 )
 
+#=============================================================================
+# Loom packed-matmul image checks and launcher test (lib/Loom/Runtime), in
+# builds with HIP_EP_ENABLE_LOOM. Structural checks of ahead-of-time images
+# (lib/Loom/Runtime/packed_matmul_image.h). GPU-free; plain main().
+if(HIP_EP_ENABLE_LOOM)
+
+add_executable(test-packed-matmul-image loom/test_packed_matmul_image.cpp)
+target_compile_features(test-packed-matmul-image PRIVATE cxx_std_17)
+target_include_directories(test-packed-matmul-image PRIVATE
+  ${CMAKE_SOURCE_DIR}/lib/Loom/Runtime
+  ${CMAKE_BINARY_DIR}/schemas
+)
+target_link_libraries(test-packed-matmul-image PRIVATE flatbuffers::flatbuffers)
+add_dependencies(test-packed-matmul-image HipSchemas)
+add_test(NAME PackedMatmulImage COMMAND test-packed-matmul-image)
+set_target_properties(test-packed-matmul-image PROPERTIES FOLDER "mlir/Test/Unit")
+
+# On-device check of the packed-matmul launcher (lib/Loom/Runtime/packed_matmul.cpp) with
+# a hand-built image of two probe kernels. Linux, real runtime, needs a GPU.
+if(NOT BUILD_MOCK_RUNTIME AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND THEROCK_DIST)
+  find_package(hip CONFIG REQUIRED)
+  find_package(hsa-runtime64 CONFIG REQUIRED)
+  # One probe code object per processor the Loom toolchain targets
+  # (<processor>.hsaco); the test loads the one for the GPU it runs on, not the
+  # build machine's.
+  get_property(_packed_probe_archs GLOBAL PROPERTY HIP_LOOM_PROCESSORS)
+  set(_packed_probe ${CMAKE_CURRENT_BINARY_DIR}/packed_matmul_probe)
+  set(_packed_probe_objects "")
+  foreach(_arch IN LISTS _packed_probe_archs)
+    add_custom_command(
+      OUTPUT ${_packed_probe}/${_arch}.hsaco
+      COMMAND ${CMAKE_COMMAND} -E make_directory ${_packed_probe}
+      COMMAND ${THEROCK_DIST}/lib/llvm/bin/clang -x hip
+              --offload-arch=${_arch} --cuda-device-only
+              --no-gpu-bundle-output -O2 --rocm-path=${THEROCK_DIST}
+              -o ${_packed_probe}/${_arch}.hsaco
+              ${CMAKE_CURRENT_SOURCE_DIR}/loom/packed_matmul_probe.hip
+      DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/loom/packed_matmul_probe.hip
+      COMMENT "Compiling packed-matmul probe kernels for ${_arch}")
+    list(APPEND _packed_probe_objects ${_packed_probe}/${_arch}.hsaco)
+  endforeach()
+  add_custom_target(packed-matmul-probe DEPENDS ${_packed_probe_objects})
+
+  add_executable(test-packed-matmul-launch
+    loom/test_packed_matmul_launch.cpp
+    ${CMAKE_SOURCE_DIR}/lib/Loom/Runtime/packed_matmul.cpp)
+  target_compile_features(test-packed-matmul-launch PRIVATE cxx_std_17)
+  target_compile_definitions(test-packed-matmul-launch PRIVATE
+    HIPDNN_EP_REAL_RUNTIME=1)
+  # The project's flatbuffers first: ROCm's include directory (via hip::host)
+  # carries an older copy.
+  get_target_property(_packed_fb_includes flatbuffers::flatbuffers
+                      INTERFACE_INCLUDE_DIRECTORIES)
+  target_include_directories(test-packed-matmul-launch BEFORE PRIVATE
+    ${_packed_fb_includes})
+  target_include_directories(test-packed-matmul-launch PRIVATE
+    ${CMAKE_SOURCE_DIR}/lib/Loom/Runtime
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/real
+    ${CMAKE_SOURCE_DIR}/lib/Runtime
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_BINARY_DIR}/schemas)
+  target_link_libraries(test-packed-matmul-launch PRIVATE
+    hip::host hsa-runtime64::hsa-runtime64 flatbuffers::flatbuffers)
+  add_dependencies(test-packed-matmul-launch HipSchemas packed-matmul-probe)
+  add_test(NAME PackedMatmulLaunch
+    COMMAND test-packed-matmul-launch ${_packed_probe})
+  set_tests_properties(PackedMatmulLaunch PROPERTIES LABELS "gpu"
+    SKIP_RETURN_CODE 77)
+  set_target_properties(test-packed-matmul-launch PROPERTIES
+    FOLDER "mlir/Test/Unit")
+endif()
+endif() # HIP_EP_ENABLE_LOOM
+
 # GPU-free numeric reference for fused QDQ LpNormalization (L2 == RMS/sqrt(N)).
 add_executable(test-qlpnormalization-ref test_qlpnormalization_ref.cpp)
 
@@ -327,3 +400,7 @@ target_link_libraries(test-mlir-graph-inputs PRIVATE
   mlir-imp morphizen-ort-api-ext MLIRParser MLIRFuncDialect MLIRIR MLIRSupport
 )
 add_test(NAME MlirGraphInputsUnit COMMAND test-mlir-graph-inputs)
+
+# Loom backend tests. The schedule and layout tests run in every build; the
+# compiler tests need HIP_EP_ENABLE_LOOM.
+add_subdirectory(loom)

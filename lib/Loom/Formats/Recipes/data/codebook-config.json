@@ -1,0 +1,12 @@
+{
+  "gguf.table.ksigns_iq2xs": 0,
+  "gguf.table.iq2xxs_grid": 256,
+  "gguf.table.iq2xs_grid": 2304,
+  "gguf.table.iq2s_grid": 6400,
+  "gguf.table.iq3xxs_grid": 14592,
+  "gguf.table.iq3s_grid": 15616,
+  "gguf.table.kvalues_iq4nl": 17664,
+  "gguf.table.kvalues_fp4": 17920,
+  "gguf.table.iq1s_grid": 18176,
+  "gguf.table.iq1s_grid_packed": 34560
+}

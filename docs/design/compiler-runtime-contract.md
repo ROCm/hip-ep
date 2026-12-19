@@ -249,12 +249,18 @@ the compiled model and are documented by the design that owns the lowering.
 
 Pool planning is the canonical example:
 
-- `hip-pool-allocs` writes `hipdnn.pool_size`,
+- `hip-pool-allocs` records `hipdnn.pool_size`,
   `hipdnn.buffer_count`, `hipdnn.buffer_offsets`, and optional
-  multi-domain attributes on the MLIR module.
+  multi-domain attributes on each function it plans (it runs per function,
+  in parallel, so it does not write the module).
+  `hip-collect-pool-metadata` then copies `@main_graph`'s attributes onto the
+  MLIR module.
 - `generate-interface` consumes the legacy attributes at compile time and emits
   `hipdnn_ep_pool_init` only when all three are present and
-  `hipdnn.pool_size > 0`.
+  `hipdnn.pool_size > 0`. It rejects a summary whose `hipdnn.buffer_count`
+  differs from the number of `hipdnn.buffer_offsets` entries. At run time only
+  the pool size is used: `hipdnn_ep_pool_init` stores the count and offsets,
+  and their only reader, `hipdnn_ep_get_buffer_from_pool`, is never called.
 - Each `hip.get_pool` lowers directly to
   `hipdnn_ep_get_pool_base(state, domain_id, needed_size)`.
 - None of the `hipdnn.pool_*` or `hipdnn.buffer_*` attributes are fields in the

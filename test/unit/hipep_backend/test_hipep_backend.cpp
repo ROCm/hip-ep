@@ -239,6 +239,28 @@ struct Context {
     r->src[0] = a, r->src[1] = b;
     return r;
   }
+  /// ggml_repeat_4d: `a` tiled to `ne`.
+  Tensor *repeat(const Tensor *a, std::initializer_list<int64_t> ne) {
+    Tensor *r = tensor(a->type, ne);
+    r->op = "REPEAT";
+    r->src[0] = a;
+    return r;
+  }
+  /// ggml_fill_inplace: `value` into `a`'s own bytes.
+  Tensor *fillInPlace(const Tensor *a, float value) {
+    Tensor *r = viewOf(a);
+    std::memcpy(r->opParams, &value, sizeof(value));
+    r->op = "FILL";
+    r->src[0] = a;
+    return r;
+  }
+  /// ggml_cast: `a`'s elements as `type`, the copy its own destination.
+  Tensor *cast(const Tensor *a, int32_t type) {
+    Tensor *r = tensor(type, {a->ne[0], a->ne[1], a->ne[2], a->ne[3]});
+    r->op = "CPY";
+    r->src[0] = a, r->src[1] = r;
+    return r;
+  }
   /// ggml_pad: `rows` rows of zeros after the last.
   Tensor *padRows(const Tensor *a, int32_t rows) {
     Tensor *r =
@@ -445,11 +467,10 @@ void testAttentionLayerSymbols() {
         "a row per token is written");
   check(symbolAt(spec, layer.leafIndex("ROCm0#node_1#0"), 1) == tokens,
         "the copy's rows are the positions RoPE turns");
-  check(symbolAt(spec, layer.cacheWindowIndex(), 2) == slots,
-        "the window is as wide as the mask");
-  check(symbolAt(spec, layer.leafIndex("ROCm0#node_1#0"), 0) == nullptr &&
-            symbolAt(spec, layer.cacheWindowIndex(), 0) == nullptr,
-        "a product's shared extent and a head are the weight's");
+  check(symbolAt(spec, layer.leafIndex("ROCm0#node_1#0"), 0) == nullptr,
+        "a product's shared extent is the weight's");
+  check(symbolAt(spec, layer.cacheWindowIndex(), 2) == nullptr,
+        "the window's width is derived, not read");
   for (int d = 0; d < 4; ++d) {
     check(symbolAt(spec, layer.leafIndex("blk.0.attn_q.weight"), d) == nullptr,
           "the weight is fixed");
@@ -457,7 +478,8 @@ void testAttentionLayerSymbols() {
           "the cache is fixed");
   }
   check(slots->maximum == 1024,
-        "the window is bounded by the cache it is a window of");
+        "the mask is as wide as the window, bounded by the cache it is a "
+        "window of");
 }
 
 void testEqualExtentsAreSeparateSymbols() {
@@ -467,8 +489,6 @@ void testEqualExtentsAreSeparateSymbols() {
   const auto *slots = symbolAt(spec, layer.leafIndex("kq_mask"), 0);
   check(tokens && slots && tokens != slots,
         "256 tokens and 256 slots are two symbols");
-  check(symbolAt(spec, layer.cacheWindowIndex(), 2) == slots,
-        "the window is the slots");
   check(symbolAt(spec, layer.leafIndex("ROCm0#node_1#0"), 1) == tokens,
         "the copy's rows are the tokens");
 }
@@ -479,9 +499,7 @@ void testSingleTokenIsStatic() {
   check(symbolAt(spec, layer.leafIndex("inp_pos"), 0) == nullptr,
         "one token is no symbol");
   const auto *slots = symbolAt(spec, layer.leafIndex("kq_mask"), 0);
-  check(slots != nullptr &&
-            symbolAt(spec, layer.cacheWindowIndex(), 2) == slots,
-        "the slots still are");
+  check(slots != nullptr, "the slots still are");
 }
 
 /// A split reading a copy the scheduler made of a tensor computed elsewhere:
@@ -713,6 +731,71 @@ void testUnmarkedResults() {
   hipep_backend::Graph selfGraph(selfSplit.desc());
   check(isExported(selfGraph, self),
         "an unread node that is its own operand is a result");
+}
+
+/// A recurrent state's step (llama.cpp's build_rs): a cell zeroed, the kept
+/// states copied into rows of it, and a copy of no states last. Each write
+/// of whole rows is the state with them replaced (ggml.store); the write of
+/// nothing leaves it as it was, the state the step hands on.
+void testRecurrentStateWrites() {
+  constexpr int64_t width = 8, cells = 4;
+  const size_t row = width * typeSize(kF32);
+  Context c;
+  Tensor *state = c.named(c.tensor(kF32, {width, cells}), "cache_s_l0");
+  Tensor *zeroed = c.fillInPlace(c.view2d(state, width, 1, row, 0), 0.0f);
+  Tensor *kept = c.named(c.tensor(kF32, {width, 2}), "ROCm0#kept#0");
+  Tensor *slots = c.cpy(kept, c.view2d(state, width, 2, row, 2 * row));
+  Tensor *nothing = c.named(c.tensor(kF32, {width, 0}), "ROCm0#none#0");
+  Tensor *none = c.cpy(nothing, c.view2d(state, width, 0, row, 0));
+  SplitDescBuilder split(Context::forward({zeroed, slots, none}), {},
+                         {"cache_s_l0"});
+  for (const Tensor *t : {zeroed, slots})
+    split.tensors[static_cast<size_t>(split.indexOf(t))].exported = false;
+  bool emitted = true;
+  Emitted module;
+  try {
+    module = emit(split);
+  } catch (const std::exception &e) {
+    std::printf("    %s\n", e.what());
+    emitted = false;
+  }
+  check(emitted, "a state written last by a copy of nothing is emitted");
+  check(module.count("ggml.store") == 2, "both rows' writes are stores");
+}
+
+/// Rows written through a view of a state that arranges each row otherwise
+/// (llama.cpp's convolution states: [columns, slot, channel] over rows of
+/// [channel, column]): the updates arranged as the state's rows are, then
+/// written into the state itself.
+void testRearrangedStateRows() {
+  constexpr int64_t columns = 3, channels = 2, slots = 4, written = 2;
+  Context c;
+  const size_t element = typeSize(kF32);
+  Tensor *state =
+      c.named(c.tensor(kF32, {columns * channels, slots}), "cache_r_l0");
+  Tensor *view = c.view3d(state, columns, slots, channels,
+                          columns * channels * element, columns * element, 0);
+  Tensor *updates =
+      c.named(c.tensor(kF32, {columns, written, channels}), "ROCm0#rows#0");
+  Tensor *ids = c.named(c.tensor(kI32, {written}), "ROCm0#ids#0");
+  Tensor *rows = c.setRows(view, updates, ids);
+  SplitDescBuilder split(Context::forward({rows}), {}, {"cache_r_l0"});
+  const Emitted module = emit(split);
+  check(module.count("ggml.permute") == 1 && module.count("ggml.cont") == 1,
+        "the updates arranged as the state's rows");
+  check(module.count("ggml.set_rows") == 1 &&
+            module.count("-> tensor<1x1x4x6xf32") >= 1,
+        "and written into the state itself");
+}
+
+/// ggml_cast points its destination at itself: no operand.
+void testCastIsItsOwnDestination() {
+  Context c;
+  Tensor *ids = c.named(c.tensor(kI32, {4}), "ROCm0#ids#0");
+  SplitDescBuilder split(Context::forward({c.cast(ids, kF32)}));
+  const Emitted module = emit(split);
+  check(module.count("implicit_destination = true") == 1,
+        "a cast makes its own destination");
 }
 
 void testDescriptionOrder() {
@@ -988,7 +1071,9 @@ void testSupportedOps() {
   Tensor *h = c.tensor(kBF16, {256, 4});
   check(!supported(c.add(h, h)), "no bf16 sum (the runtime has none)");
   Tensor *dst = c.tensor(kF32, {256, 4});
-  check(!supported(c.cpy(b, dst)), "no copy into another tensor");
+  check(supported(c.cpy(b, dst)), "a copy into another tensor (a state)");
+  Tensor *packed = c.tensor(kQ4K, {256, 4});
+  check(!supported(c.cpy(b, packed)), "no copy into a packed tensor");
   check(supported(c.padRows(b, 1)), "zeros after the rows");
   Tensor *circular = c.padRows(b, 1);
   circular->opParams[8] = 1;
@@ -1005,6 +1090,17 @@ void testSupportedOps() {
   check(
       !supported(c.getRows(c.tensor(kI32, {1, 8, 2}), c.tensor(kI32, {3, 2}))),
       "no i32 rows per batch row");
+  check(supported(c.repeat(c.tensor(kF32, {1, 4}), {16, 4})), "a repeat");
+  check(supported(c.getRows(a, indices)), "a packed table's rows");
+  check(!supported(
+            c.getRows(c.tensor(kQ4K, {256, 8, 2}), c.tensor(kI32, {3, 2}))),
+        "no rows of a packed table per batch row");
+  check(supported(c.cast(indices, kF32)), "i32 ids as f32 (ggml_cast)");
+  check(supported(c.fillInPlace(c.viewOf(b), 0.0f)), "a state's cell zeroed");
+  check(supported(c.fillInPlace(c.viewOf(c.tensor(kF16, {256, 4})), 0.0f)),
+        "an f16 fill (an attention mask)");
+  check(!supported(c.fillInPlace(c.viewOf(c.tensor(kI32, {256, 4})), 0.0f)),
+        "no i32 fill (the lowering has none)");
 }
 
 /// ggml's type numbers (GgmlTensor.h) name types the dialect has a block
@@ -1104,6 +1200,9 @@ int main(int argc, char **argv) {
   testRoutingSymbols();
   testViewsBoundSymbol();
   testUnmarkedResults();
+  testRecurrentStateWrites();
+  testRearrangedStateRows();
+  testCastIsItsOwnDestination();
   testPartialRowWrites();
   testDescriptionOrder();
   testDynamicSignature();
