@@ -62,8 +62,11 @@
 // builtin, and gfx1170 is numbered gfx11 but only implements that gfx12
 // encoding, so __has_builtin is false for both and the device body is empty.
 // __has_builtin is target-aware and gates the device code;
-// qgemm_device_has_wmma() gates dispatch.
-#if defined(__has_builtin) &&                                                      __has_builtin(__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32)
+// qgemm_device_has_wmma() gates dispatch. ROCm 7.2's clang (LLVM 22) reports
+// the gfx11 builtin on gfx1200/gfx1201 as well and then fails to select it, so
+// gfx12 is excluded explicitly.
+#if defined(__has_builtin) &&                                                  \
+    __has_builtin(__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32) && !defined(__GFX12__)
 #define QGEMM_HAS_WMMA 1
 #else
 #define QGEMM_HAS_WMMA 0
