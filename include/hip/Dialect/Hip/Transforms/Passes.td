@@ -63,8 +63,9 @@ def SimplifyOnnxPass : Pass<"simplify-onnx", "mlir::ModuleOp"> {
           untouched when f64 crosses its boundary (arguments, results,
           block arguments, calls, regions), a constant cannot be rewritten
           inline, the function has an f64 onnx.Range (rounding its bounds
-          changes the produced sequence), or it casts f64 to an integer or
-          BOOL type (rounding can cross an integer boundary), so no
+          changes the produced sequence), or an op that touches f64 produces
+          an integer or BOOL result (rounding can change a cast, comparison,
+          or index; onnx.Shape and onnx.Size are exempt), so no
           caller/callee type mismatch can result.
 
     Future-friendly: additional simplifiers (e.g. onnx.EyeLike /

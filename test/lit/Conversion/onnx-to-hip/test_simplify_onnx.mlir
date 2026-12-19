@@ -304,4 +304,49 @@ module {
   // CHECK-LABEL: func.func @keep_f64_int_cast_range
   // CHECK: "onnx.Constant"() {value = dense<{{.*}}> : tensor<f64>} : () -> tensor<f64>
   // CHECK: "onnx.Cast"(%{{.*}}) {to = 7 : si64} : (tensor<f64>) -> tensor<i64>
+
+  // -------------------------------------------------------------------------
+  // Case 14: a NonZero consumer of an f64 constant keeps f64. A tiny nonzero
+  // value rounds to 0 in f32, which would empty the returned indices.
+  // -------------------------------------------------------------------------
+  func.func @keep_f64_nonzero_input() -> tensor<1x?xi64> {
+    %c = "onnx.Constant"() {value = dense<1.000000e-300> : tensor<1xf64>} : () -> tensor<1xf64>
+    %n = "onnx.NonZero"(%c) : (tensor<1xf64>) -> tensor<1x?xi64>
+    return %n : tensor<1x?xi64>
+  }
+
+  // CHECK-LABEL: func.func @keep_f64_nonzero_input
+  // CHECK: "onnx.Constant"() {value = dense<1.000000e-300> : tensor<1xf64>} : () -> tensor<1xf64>
+  // CHECK: "onnx.NonZero"(%{{.*}}) : (tensor<1xf64>) -> tensor<1x?xi64>
+
+  // -------------------------------------------------------------------------
+  // Case 15: a comparison of distinct f64 constants keeps f64. 16777216 and
+  // 16777217 round to the same f32 value, so Less would become false.
+  // -------------------------------------------------------------------------
+  func.func @keep_f64_comparison_mask() -> tensor<1x?xi64> {
+    %a = "onnx.Constant"() {value = dense<1.6777216e+07> : tensor<1xf64>} : () -> tensor<1xf64>
+    %b = "onnx.Constant"() {value = dense<1.6777217e+07> : tensor<1xf64>} : () -> tensor<1xf64>
+    %m = "onnx.Less"(%a, %b) : (tensor<1xf64>, tensor<1xf64>) -> tensor<1xi1>
+    %n = "onnx.NonZero"(%m) : (tensor<1xi1>) -> tensor<1x?xi64>
+    return %n : tensor<1x?xi64>
+  }
+
+  // CHECK-LABEL: func.func @keep_f64_comparison_mask
+  // CHECK: "onnx.Less"(%{{.*}}, %{{.*}}) : (tensor<1xf64>, tensor<1xf64>) -> tensor<1xi1>
+
+  // -------------------------------------------------------------------------
+  // Case 16: Shape and Size depend only on dimensions, which demotion does not
+  // change, so an f64 input to Shape does not block demotion of the function.
+  // -------------------------------------------------------------------------
+  func.func @demote_shape_of_f64(%x: tensor<2x3xf32>) -> tensor<2x3xf32> {
+    %d = "onnx.Cast"(%x) {to = 11 : si64} : (tensor<2x3xf32>) -> tensor<2x3xf64>
+    %s = "onnx.Shape"(%d) : (tensor<2x3xf64>) -> tensor<2xi64>
+    %n = "onnx.Neg"(%d) : (tensor<2x3xf64>) -> tensor<2x3xf64>
+    %f = "onnx.Cast"(%n) {to = 1 : si64} : (tensor<2x3xf64>) -> tensor<2x3xf32>
+    return %f : tensor<2x3xf32>
+  }
+
+  // CHECK-LABEL: func.func @demote_shape_of_f64
+  // CHECK: "onnx.Shape"(%{{.*}}) : (tensor<2x3xf32>) -> tensor<2xi64>
+  // CHECK: "onnx.Neg"(%{{.*}}) : (tensor<2x3xf32>) -> tensor<2x3xf32>
 }

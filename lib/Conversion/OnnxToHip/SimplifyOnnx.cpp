@@ -149,6 +149,19 @@ static bool hasF64BlockArg(mlir::Operation *op) {
   return false;
 }
 
+static bool hasIntegerElement(mlir::TypeRange types) {
+  return llvm::any_of(types, [](mlir::Type type) {
+    auto tensor = mlir::dyn_cast<mlir::TensorType>(type);
+    return tensor && mlir::isa<mlir::IntegerType>(tensor.getElementType());
+  });
+}
+
+// Shape and Size results depend only on tensor dimensions, which demotion does
+// not change, so an f64 input to them does not make demotion unsafe.
+static bool isShapeOnly(llvm::StringRef opName) {
+  return opName == "onnx.Shape" || opName == "onnx.Size";
+}
+
 static bool canDemoteF64(mlir::func::FuncOp funcOp) {
   mlir::FunctionType sig = funcOp.getFunctionType();
   if (llvm::any_of(sig.getInputs(), isF64Tensor) ||
@@ -178,25 +191,25 @@ static bool canDemoteF64(mlir::func::FuncOp funcOp) {
     if (op->getName().getStringRef() == "onnx.Range" ||
         op->getName().getStringRef() == "onnx.NonZero")
       blocked = true;
-    // f32 rounding can move a value across an integer boundary (1.99999999
-    // becomes 2.0), round large integers, or underflow nonzero values to 0
-    // before a BOOL conversion. Only casts to a float type may be demoted.
+    // Rounding to f32 can change an integer or BOOL result even when the f64
+    // values are distinct: a cast can cross an integer boundary (1.99999999
+    // becomes 2.0), a comparison of 16777216 and 16777217 becomes equal, and a
+    // tiny nonzero constant underflows to 0 before NonZero, ArgMax or a BOOL
+    // mask. Keep such functions at f64.
+    if (hasIntegerElement(op->getResultTypes()) &&
+        !isShapeOnly(op->getName().getStringRef()))
+      blocked = true;
+    // Only casts to a float type may be demoted.
     if (op->getName().getStringRef() == "onnx.Cast" &&
         llvm::any_of(op->getOperandTypes(), isF64Tensor)) {
       auto to = op->getAttrOfType<mlir::IntegerAttr>("to");
       auto toType = op->getAttrOfType<mlir::TypeAttr>("to");
-      bool hasIntResult =
-          llvm::any_of(op->getResultTypes(), [](mlir::Type type) {
-            auto tensor = mlir::dyn_cast<mlir::TensorType>(type);
-            return tensor &&
-                   mlir::isa<mlir::IntegerType>(tensor.getElementType());
-          });
       // ONNX TensorProto::FLOAT, FLOAT16, DOUBLE and BFLOAT16.
       static constexpr int64_t kOnnxFloatTargets[] = {1, 10, 11, 16};
       bool hasIntTarget =
           (to && !llvm::is_contained(kOnnxFloatTargets, to.getInt())) ||
           (toType && !mlir::isa<mlir::FloatType>(toType.getValue()));
-      if (hasIntResult || hasIntTarget)
+      if (hasIntTarget)
         blocked = true;
     }
     if (op->getName().getStringRef() == "onnx.Constant" &&
