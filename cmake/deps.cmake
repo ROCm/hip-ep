@@ -4,18 +4,18 @@
 ##
 include(FetchContent)
 
-# Parse cmake/deps.txt into DEP_URL_<name> / DEP_HASH_<name>.
-# Each non-comment line is `name;url;hash`. file(STRINGS) preserves the
-# embedded ';' so each line is one list element we split with POP_FRONT.
+# Parse cmake/deps.txt into DEP_URL_<name>, DEP_HASH_<name>, and
+# DEP_SHA256_<name>. Each row is `name;url;revision[;archive_sha256]`.
+# file(STRINGS) preserves embedded semicolons for POP_FRONT.
 file(STRINGS "${CMAKE_CURRENT_LIST_DIR}/deps.txt" _HIPDNN_DEPS_LIST)
 foreach(_dep IN LISTS _HIPDNN_DEPS_LIST)
   if(_dep MATCHES "^#" OR _dep STREQUAL "")
     continue()
   endif()
-  list(POP_FRONT _dep _dep_name)
-  list(POP_FRONT _dep _dep_url)
+  list(POP_FRONT _dep _dep_name _dep_url _dep_revision)
   set(DEP_URL_${_dep_name} "${_dep_url}")
-  set(DEP_HASH_${_dep_name} "${_dep}")  # remaining column = hash (may be empty)
+  set(DEP_HASH_${_dep_name} "${_dep_revision}")
+  set(DEP_SHA256_${_dep_name} "${_dep}")
 endforeach()
 
 # hip-ep uses none of the ROCm runner, and leaving it on breaks the configure:
