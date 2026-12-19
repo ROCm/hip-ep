@@ -361,6 +361,15 @@ func.def public pure inline @hip_matmul_f32_row_packet_decode() -> (i1) {
   func.return %no : i1
 }
 
+// On Strix the codebook batch kernel was faster with its grid entries read
+// from a staged group grid at M = 2 to 4 (IQ2_XXS, IQ3_XXS and IQ3_S, 7
+// shapes: 0.854 at M = 2, 0.936 at M = 3, 0.915 at M = 4 of the global-table
+// time); from five rows it gained little and lost up to 1.16x on some shapes.
+func.def public pure inline @hip_matmul_f32_staged_codebook_lookups() -> (i1) {
+  %yes = scalar.constant true : i1
+  func.return %yes : i1
+}
+
 // On Strix every grouped-scale row with more than 48 blocks on a large
 // column grid was faster with four lanes per group, including narrow grids
 // (held-out set 10: 896 to 12288 columns).
