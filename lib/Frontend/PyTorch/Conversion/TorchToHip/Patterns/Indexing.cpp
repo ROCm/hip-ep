@@ -260,10 +260,11 @@ class IndexLowering : public OpConversionPattern<TorchOp> {
         dataType.getElementType() != resultType.getElementType() ||
         (!dataType.getElementType().isF16() &&
          !dataType.getElementType().isF32() &&
+         !dataType.getElementType().isSignlessInteger(1) &&
          !dataType.getElementType().isSignlessInteger(32) &&
          !dataType.getElementType().isSignlessInteger(64)))
       return rewriter.notifyMatchFailure(
-          op, "requires static FP16, FP32, INT32 or INT64 data");
+          op, "requires static FP16, FP32, Boolean, INT32 or INT64 data");
 
     SmallVector<int64_t> axes;
     for (auto [position, element] : llvm::enumerate(list.getElements())) {
