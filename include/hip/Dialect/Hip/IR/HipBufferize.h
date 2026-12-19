@@ -274,6 +274,10 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     DivOp::attachInterface<HipDstBufferizableModel<DivOp>>(*ctx);
     IsNaNOp::attachInterface<HipDstBufferizableModel<IsNaNOp>>(*ctx);
     NotOp::attachInterface<HipDstBufferizableModel<NotOp>>(*ctx);
+    BitwiseAndOp::attachInterface<HipDstBufferizableModel<BitwiseAndOp>>(*ctx);
+    BitwiseOrOp::attachInterface<HipDstBufferizableModel<BitwiseOrOp>>(*ctx);
+    BitwiseXorOp::attachInterface<HipDstBufferizableModel<BitwiseXorOp>>(*ctx);
+    BitwiseNotOp::attachInterface<HipDstBufferizableModel<BitwiseNotOp>>(*ctx);
     OrOp::attachInterface<HipDstBufferizableModel<OrOp>>(*ctx);
     AndOp::attachInterface<HipDstBufferizableModel<AndOp>>(*ctx);
     CosOp::attachInterface<HipDstBufferizableModel<CosOp>>(*ctx);
@@ -306,6 +310,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     SizeOp::attachInterface<HipDstBufferizableModel<SizeOp>>(*ctx);
     LoopOp::attachInterface<HipDstBufferizableModel<LoopOp>>(*ctx);
     ScanOp::attachInterface<HipDstBufferizableModel<ScanOp>>(*ctx);
+    ReduceProductOp::attachInterface<HipDstBufferizableModel<ReduceProductOp>>(
+        *ctx);
     QAddOp::attachInterface<HipDstBufferizableModel<QAddOp>>(*ctx);
     QMulOp::attachInterface<HipDstBufferizableModel<QMulOp>>(*ctx);
     QMatMulOp::attachInterface<HipDstBufferizableModel<QMatMulOp>>(*ctx);

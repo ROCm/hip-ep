@@ -33,7 +33,7 @@ Callers may pass `NULL` for `options_json` to accept all defaults when using the
 | `verbose` | `bool` | `false` | Enable verbose diagnostic output |
 | `constants_file` | `string` | `"constants.bin"` | Filename (relative to the `FileSystem` root) where constant weight data is written during compilation and read back at `inference_init` time. See [constant-handling-design.md](constant-handling-design.md). |
 | `rocmlir` | `RocMlirSelection` table | absent | The session's resolved rocMLIR selection (`enabled`, `autotune`, `autotune_from_option`). Absent: resolved from `HIPDNN_EP_ROCMLIR` / `HIPDNN_EP_ROCMLIR_AUTOTUNE`. See [rocMLIR selection](#rocmlir-selection). |
-| `qmoe_expert_offload` | `bool` | `true` | With `skip_constant_data`, the fc1 / fc2 expert tables of every eligible QMoE stay on disk and the runtime serves them through the expert cache: all resident on the GPU when they fit in free memory, otherwise from a GPU slot cache. The EP sets it from the provider option `qmoe_expert_offload` (default on; `0`, `false`, `off`, `no` turn it off, which keeps the expert tables in the GPU constants like any other weight). At run time the provider option `qmoe_expert_gpu_budget_mb` replaces the free device memory budget, and `qmoe_expert_host_budget_mb` replaces the physical memory size and caps the budget at it minus 1 GB; together they simulate a smaller GPU and host on a larger machine. The host budget does not limit the OS file cache. |
+| `qmoe_expert_offload` | `bool` | `true` | With `skip_constant_data`, the fc1 / fc2 expert tables of every eligible QMoE stay on disk and the runtime serves them through the expert cache: all resident on the GPU when they fit in free memory, otherwise from a GPU slot cache. The EP sets it from the provider option `qmoe_expert_offload` (default on; `0`, `false`, `off`, `no` turn it off, which keeps the expert tables in the GPU constants like any other weight). At run time the provider option `qmoe_expert_gpu_budget_mb` replaces the free device memory budget. With the slot cache, each node whose expert tables fit in the DDR budget keeps a pinned host copy of them: an expert is read from the file on its first miss and later misses are copied from that copy. The provider option `qmoe_expert_ddr_budget_mb` sets the DDR budget and `0` turns the copy off; by default it is the available physical memory after the slot pools are allocated, minus the larger of 4 GiB and a quarter of physical memory. Neither budget limits the OS file cache. |
 | `output_mode` | `OutputMode` enum | `LLVM_IR` | Per-model artifact format. `LLVM_IR` (default) emits OS-portable LLVM IR (serialized as `.bc`), JIT-loaded in-process by `LlvmIrJit`. `NATIVE` emits a per-OS native `.dll`/`.so` (runtime merged at producer time, linked via `DLLLinker`) loaded via `morphizen::Plugin` (`LoadLibrary`/`dlopen`). `NATIVE` requires the CMake option `HIPDNN_EP_ENABLE_NATIVE_ARTIFACTS` (default `OFF`). See [native-vs-ir-comparison.md](../native-vs-ir-comparison.md). |
 
 The QMoE slot cache uses prefill-aware Layer-Cycle Next-Use (LCNU-p). It
@@ -82,7 +82,18 @@ default**. An option that is present wins even when its value is empty, so
 tuning off under either spelling. `rocmlir_autotune` has no effect unless
 rocMLIR is on.
 
-The level-1 pass resolves both once per session
+Three env vars switch parts of the rocMLIR kernel plan, to compare a part
+with the HIP kernels it replaces. They have no provider option, and each adds
+a suffix to `Metadata.rocmlir_arch`, so an artifact built with another setting
+is not reused.
+
+| Env var | Effect | Suffix |
+|---------|--------|--------|
+| `HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE=1` | Elementwise modules that no anchor takes run as HIP ops, not as rocMLIR kernels of their own. | `+no-standalone-ew` |
+| `HIPDNN_EP_ROCMLIR_NO_ATTENTION=1` | No rocMLIR attention kernel: every `hip.multi_head_attention` runs on the HIP runtime kernel, and an attention that arrives as separate ops keeps its two matmul kernels and its softmax. | `+no-attention` |
+| `HIPDNN_EP_ROCMLIR_FORCE_ATTENTION=1` | A rocMLIR attention kernel for every attention in pieces a kernel can take, also where the fusion would decline it because the kernel does not pay on the device (see [rocmlir-fusion.md](rocmlir-fusion.md#when-an-attention-kernel-pays)). A `hip.multi_head_attention` that a kernel supports is taken without it. For measurements. `HIPDNN_EP_ROCMLIR_NO_ATTENTION` wins over it. | `+force-attention` |
+
+The level-1 pass resolves both provider options once per session
 (`hip::compiler::resolveRocMlirSettings`) and sends the result to the compiler
 as the `rocmlir` table of `CompilationOptions` (`enabled`, `autotune`,
 `autotune_from_option`). The same resolved values choose the rocMLIR pipeline,

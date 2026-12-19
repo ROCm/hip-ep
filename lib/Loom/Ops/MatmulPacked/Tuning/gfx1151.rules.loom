@@ -1,0 +1,312 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+//
+// Hand-written packed-matmul preferences measured on Strix Halo (gfx1151).
+// Encoding, N and K are static; each function returns zero or false where no
+// measured choice applies, and the commands still check kernel legality.
+// Replaces matmul/schedules/packed_preferences.loom for gfx1151 (same
+// functions and signatures). Ported from hip-to-loom ee3a2af
+// (loom-kernels/matmul/schedules/gfx1151.loom); helper functions are renamed
+// from h2l_ to hip_gfx1151_.
+
+func.def pure inline @hip_gfx1151_projection_matches(%n: index, %k: index, %columns: index, %reduction: index) -> (i1) {
+  %matches_n = index.cmp eq, %n, %columns : index
+  %matches_k = index.cmp eq, %k, %reduction : index
+  %matches = scalar.andi %matches_n, %matches_k : i1
+  func.return %matches : i1
+}
+
+func.def pure inline @hip_gfx1151_ffn_up(%n: index, %k: index) -> (i1) {
+  %columns = index.constant 17408 : index
+  %reduction = index.constant 5120 : index
+  %matches = func.call pure @hip_gfx1151_projection_matches(%n, %k, %columns, %reduction) : (index, index, index, index) -> (i1)
+  func.return %matches : i1
+}
+
+func.def pure inline @hip_gfx1151_ffn_down(%n: index, %k: index) -> (i1) {
+  %columns = index.constant 5120 : index
+  %reduction = index.constant 17408 : index
+  %matches = func.call pure @hip_gfx1151_projection_matches(%n, %k, %columns, %reduction) : (index, index, index, index) -> (i1)
+  func.return %matches : i1
+}
+
+func.def pure inline @hip_gfx1151_attention_in(%n: index, %k: index) -> (i1) {
+  %columns = index.constant 6144 : index
+  %reduction = index.constant 5120 : index
+  %matches = func.call pure @hip_gfx1151_projection_matches(%n, %k, %columns, %reduction) : (index, index, index, index) -> (i1)
+  func.return %matches : i1
+}
+
+func.def pure inline @hip_gfx1151_attention_out(%n: index, %k: index) -> (i1) {
+  %columns = index.constant 5120 : index
+  %reduction = index.constant 6144 : index
+  %matches = func.call pure @hip_gfx1151_projection_matches(%n, %k, %columns, %reduction) : (index, index, index, index) -> (i1)
+  func.return %matches : i1
+}
+
+func.def pure inline @hip_gfx1151_recurrent_in(%n: index, %k: index) -> (i1) {
+  %columns = index.constant 10240 : index
+  %reduction = index.constant 5120 : index
+  %matches = func.call pure @hip_gfx1151_projection_matches(%n, %k, %columns, %reduction) : (index, index, index, index) -> (i1)
+  func.return %matches : i1
+}
+
+func.def pure inline @hip_gfx1151_qkv_in(%n: index, %k: index) -> (i1) {
+  %columns = index.constant 12288 : index
+  %reduction = index.constant 5120 : index
+  %matches = func.call pure @hip_gfx1151_projection_matches(%n, %k, %columns, %reduction) : (index, index, index, index) -> (i1)
+  func.return %matches : i1
+}
+
+func.def pure inline @hip_gfx1151_gate_in(%n: index, %k: index) -> (i1) {
+  %columns = index.constant 1024 : index
+  %reduction = index.constant 5120 : index
+  %matches = func.call pure @hip_gfx1151_projection_matches(%n, %k, %columns, %reduction) : (index, index, index, index) -> (i1)
+  func.return %matches : i1
+}
+
+func.decl pure @hip_decoder_qualified_f16_prefill_tiles(%format: index) -> (i1)
+func.decl pure @hip_decoder_qualified_f16_deep_geometry(%format: index) -> (i1)
+func.decl pure @hip_decoder_qualified_f32_rectangle_ffn(%format: index) -> (i1)
+func.decl pure @hip_decoder_qualified_f32_rectangle_up(%format: index) -> (i1)
+func.decl pure @hip_decoder_qualified_f32_iq_pair(%format: index) -> (i1)
+func.decl pure @hip_decoder_qualified_f32_iq_pair_qkv(%format: index) -> (i1)
+func.decl pure @hip_decoder_qualified_f32_wide_qkv(%format: index) -> (i1)
+func.decl pure @hip_decoder_qualified_f32_wide_ffn(%format: index) -> (i1)
+func.decl pure @hip_decoder_qualified_f32_block_pair(%format: index) -> (i1)
+func.decl pure @hip_decoder_qualified_f32_block_pair_columns(%format: index) -> (i1)
+
+// One F16 row column per wave for every decoder: the paired-row preference
+// was slower on Strix Halo (T47 W2: 168 points, rule on / off 1.08).
+func.def public pure inline @hip_matmul_f16_paired_rows(%format: index, %n: index) -> (i1) {
+  %no = scalar.constant false : i1
+  func.return %no : i1
+}
+
+// Rows from which F32 output uses the WMMA kernel instead of row reductions.
+// From eight rows WMMA reuses each decoded weight enough to win once the
+// projection has enough columns to fill the chip; narrower projections keep
+// row reductions until sixteen rows. The same for every decoder (T47 W2:
+// 13 formats at M = 8 and 12, WMMA 0.28-0.89x of the row time from N = 1536,
+// 2.9-4.9x at N = 256 and 512).
+func.def public pure inline @hip_matmul_f32_wmma_min_rows(%format: index, %n: index) -> (index) {
+  %min_columns = index.constant 1536 : index
+  %short_rows = index.constant 8 : index
+  %default_rows = index.constant 16 : index
+  %wide = index.cmp uge, %n, %min_columns : index
+  %min_rows = scf.select %wide, %short_rows, %default_rows : index
+  func.return %min_rows : index
+}
+
+func.def pure inline @hip_gfx1151_prefill_measured_format(%format: index) -> (i1) {
+  %supported = func.call pure @hip_decoder_qualified_f16_prefill_tiles(%format) : (index) -> (i1)
+  func.return %supported : i1
+}
+
+// Preferred width for exactly one 128-row tile. Only one entry owns that M.
+func.def public pure inline @hip_f16_exact_tile_columns(%format: index, %n: index, %k: index) -> (index) {
+  %ffn_up = func.call pure @hip_gfx1151_ffn_up(%n, %k) : (index, index) -> (i1)
+  %recurrent_in = func.call pure @hip_gfx1151_recurrent_in(%n, %k) : (index, index) -> (i1)
+  %attention_out = func.call pure @hip_gfx1151_attention_out(%n, %k) : (index, index) -> (i1)
+  %qkv_in = func.call pure @hip_gfx1151_qkv_in(%n, %k) : (index, index) -> (i1)
+  %ffn_down = func.call pure @hip_gfx1151_ffn_down(%n, %k) : (index, index) -> (i1)
+  %attention_in = func.call pure @hip_gfx1151_attention_in(%n, %k) : (index, index) -> (i1)
+  %qualified = func.call pure @hip_gfx1151_prefill_measured_format(%format) : (index) -> (i1)
+  %short_input = scalar.ori %ffn_up, %recurrent_in : i1
+  %use256 = scalar.ori %short_input, %attention_out : i1
+  %use128 = scalar.ori %qkv_in, %ffn_down : i1
+  %zero = index.constant 0 : index
+  %n64 = index.constant 64 : index
+  %n128 = index.constant 128 : index
+  %n256 = index.constant 256 : index
+  %rectangle = scf.select %attention_in, %n64, %zero : index
+  %wide = scf.select %use128, %n128, %rectangle : index
+  %width = scf.select %use256, %n256, %wide : index
+  %preferred = scf.select %qualified, %width, %zero : index
+  func.return %preferred : index
+}
+
+func.def public pure inline @hip_f16_rectangle_min_rows(%format: index, %n: index, %k: index) -> (index) {
+  %zero = index.constant 0 : index
+  func.return %zero : index
+}
+
+func.def public pure inline @hip_f16_wide_min_rows(%format: index, %n: index, %k: index) -> (index) {
+  %gate_in = func.call pure @hip_gfx1151_gate_in(%n, %k) : (index, index) -> (i1)
+  %exact = func.call pure @hip_f16_exact_tile_columns(%format, %n, %k) : (index, index, index) -> (index)
+  %zero = index.constant 0 : index
+  %matched = index.cmp ne, %exact, %zero : index
+  %qualified = func.call pure @hip_gfx1151_prefill_measured_format(%format) : (index) -> (i1)
+  %gate = scalar.andi %qualified, %gate_in : i1
+  %use = scalar.ori %matched, %gate : i1
+  %min = index.constant 512 : index
+  %cutoff = scf.select %use, %min, %zero : index
+  func.return %cutoff : index
+}
+
+func.def public pure inline @hip_f16_wide_geometry(%format: index, %n: index, %k: index) -> (index, index) {
+  %ffn_up = func.call pure @hip_gfx1151_ffn_up(%n, %k) : (index, index) -> (i1)
+  %deep_decoder = func.call pure @hip_decoder_qualified_f16_deep_geometry(%format) : (index) -> (i1)
+  %deep = scalar.andi %deep_decoder, %ffn_up : i1
+  %k32 = index.constant 32 : index
+  %k64 = index.constant 64 : index
+  %stage = scf.select %deep, %k64, %k32 : index
+  %m128 = index.constant 128 : index
+  %m256 = index.constant 256 : index
+  %rows = scf.select %ffn_up, %m256, %m128 : index
+  func.return %stage, %rows : index, index
+}
+
+// Q1 prefetch is measured for the Llama FFN pair and Qwen dense gate/up.
+// Qwen down-projection did not improve and retains the ordinary paired loop.
+// Keep format/layout validity and column-tail guards in the kernel itself.
+func.def public pure inline @hip_matmul_one_bit_prefetch(%n: index, %k: index) -> (i1) {
+  %hidden = index.constant 4096 : index
+  %intermediate = index.constant 14336 : index
+  %n_hidden = index.cmp eq, %n, %hidden : index
+  %k_hidden = index.cmp eq, %k, %hidden : index
+  %n_intermediate = index.cmp eq, %n, %intermediate : index
+  %k_intermediate = index.cmp eq, %k, %intermediate : index
+  %up = scalar.andi %n_intermediate, %k_hidden : i1
+  %down = scalar.andi %n_hidden, %k_intermediate : i1
+  %selected = scalar.ori %up, %down : i1
+  %qwen_hidden = index.constant 5120 : index
+  %qwen_intermediate = index.constant 17408 : index
+  %qwen_n = index.cmp eq, %n, %qwen_intermediate : index
+  %qwen_k = index.cmp eq, %k, %qwen_hidden : index
+  %qwen_up = scalar.andi %qwen_n, %qwen_k : i1
+  %prefetch = scalar.ori %selected, %qwen_up : i1
+  func.return %prefetch : i1
+}
+
+// F32 storage uses the same explicit F16 operand policy. The M128 x N64
+// schedule reduces decoded-weight staging on these measured projections.
+// The command program handles wide and square selections separately.
+func.def public pure inline @hip_matmul_f32_rectangle(%format: index, %n: index, %k: index) -> (i1) {
+  %hidden = index.constant 5120 : index
+  %intermediate = index.constant 17408 : index
+  %is_iq2_xxs = func.call pure @hip_decoder_qualified_f32_rectangle_ffn(%format) : (index) -> (i1)
+  %n_hidden = index.cmp eq, %n, %hidden : index
+  %k_hidden = index.cmp eq, %k, %hidden : index
+  %n_intermediate = index.cmp eq, %n, %intermediate : index
+  %k_intermediate = index.cmp eq, %k, %intermediate : index
+  %up = scalar.andi %n_intermediate, %k_hidden : i1
+  %down = scalar.andi %n_hidden, %k_intermediate : i1
+  %projection = scalar.ori %up, %down : i1
+  %iq2_xxs_projection = scalar.andi %is_iq2_xxs, %projection : i1
+  // The up projection also benefits for the decoders that declare it. Keep
+  // other geometries on the existing square schedule.
+  %up_format = func.call pure @hip_decoder_qualified_f32_rectangle_up(%format) : (index) -> (i1)
+  %up_projection = scalar.andi %up_format, %up : i1
+  %selected = scalar.ori %iq2_xxs_projection, %up_projection : i1
+  func.return %selected : i1
+}
+
+// Pair output columns only on shapes whose resident row measurements improve.
+// The command program retains the M16 WMMA cutoff and the plain F32 route.
+func.def public pure inline @hip_matmul_f32_iq_pair(%format: index, %n: index, %k: index) -> (i1) {
+  %hidden = index.constant 5120 : index
+  %intermediate = index.constant 17408 : index
+  %qkv = index.constant 10240 : index
+  %is_iq2 = func.call pure @hip_decoder_qualified_f32_iq_pair(%format) : (index) -> (i1)
+  %is_iq3 = func.call pure @hip_decoder_qualified_f32_iq_pair_qkv(%format) : (index) -> (i1)
+  %n_hidden = index.cmp eq, %n, %hidden : index
+  %k_hidden = index.cmp eq, %k, %hidden : index
+  %n_intermediate = index.cmp eq, %n, %intermediate : index
+  %k_intermediate = index.cmp eq, %k, %intermediate : index
+  %up = scalar.andi %n_intermediate, %k_hidden : i1
+  %down = scalar.andi %n_hidden, %k_intermediate : i1
+  %ffn = scalar.ori %up, %down : i1
+  %iq2_pair = scalar.andi %is_iq2, %ffn : i1
+  %n_qkv = index.cmp eq, %n, %qkv : index
+  %qkv_input = scalar.andi %n_qkv, %k_hidden : i1
+  %iq3_pair = scalar.andi %is_iq3, %qkv_input : i1
+  %paired = scalar.ori %iq2_pair, %iq3_pair : i1
+  func.return %paired : i1
+}
+
+
+func.def public pure inline @hip_prefer_wide_iq(%format: index, %n: index, %k: index) -> (i1) {
+  %hidden = index.constant 5120 : index
+  %intermediate = index.constant 17408 : index
+  %qkv = index.constant 10240 : index
+  %wide_ffn = func.call pure @hip_decoder_qualified_f32_wide_ffn(%format) : (index) -> (i1)
+  %wide_qkv = func.call pure @hip_decoder_qualified_f32_wide_qkv(%format) : (index) -> (i1)
+  %n_intermediate = index.cmp eq, %n, %intermediate : index
+  %n_qkv = index.cmp eq, %n, %qkv : index
+  %k_hidden = index.cmp eq, %k, %hidden : index
+  // At this FFN width the wider tile reuses decoded weights across more
+  // prefill rows. K and the minimum live row count are checked separately.
+  %ffn_projection = scalar.andi %wide_ffn, %n_intermediate : i1
+  %qkv_projection = scalar.andi %wide_qkv, %n_qkv : i1
+  %projection = scalar.ori %ffn_projection, %qkv_projection : i1
+  %iq_selected = scalar.andi %projection, %k_hidden : i1
+  func.return %iq_selected : i1
+}
+
+// These projections passed paired-output measurements on gfx1151 for the
+// decoders that declare block pairing. Input storage and runtime M remain command-program decisions.
+func.def public pure inline @hip_matmul_f32_block_pair(%format: index, %n: index, %k: index) -> (i1, index, index) {
+  %hidden = index.constant 5120 : index
+  %attention = index.constant 6144 : index
+  %gate = index.constant 1024 : index
+  %recurrent = index.constant 10240 : index
+  %qkv = index.constant 12288 : index
+  %ffn = index.constant 17408 : index
+  %is_q2 = func.call pure @hip_decoder_qualified_f32_block_pair(%format) : (index) -> (i1)
+  %k_hidden = index.cmp eq, %k, %hidden : index
+  %n_gate = index.cmp eq, %n, %gate : index
+  %n_attention = index.cmp eq, %n, %attention : index
+  %n_recurrent = index.cmp eq, %n, %recurrent : index
+  %n_qkv = index.cmp eq, %n, %qkv : index
+  %n_ffn = index.cmp eq, %n, %ffn : index
+  %small = scalar.ori %n_gate, %n_attention : i1
+  %large = scalar.ori %n_recurrent, %n_qkv : i1
+  %projections = scalar.ori %small, %large : i1
+  %input_columns = scalar.ori %projections, %n_ffn : i1
+  %input_projection = scalar.andi %k_hidden, %input_columns : i1
+  %k_attention = index.cmp eq, %k, %attention : index
+  %n_hidden = index.cmp eq, %n, %hidden : index
+  %output_projection = scalar.andi %k_attention, %n_hidden : i1
+  %shape = scalar.ori %input_projection, %output_projection : i1
+  // Experimental MAI shapes: K3584 inputs and the K1536 latent output.
+  %mai_hidden = index.constant 3584 : index
+  %mai_latent = index.constant 1536 : index
+  %k_mai = index.cmp eq, %k, %mai_hidden : index
+  %n_mai_hidden = index.cmp eq, %n, %mai_hidden : index
+  %n_mai_latent = index.cmp eq, %n, %mai_latent : index
+  %mai_small = scalar.ori %n_gate, %n_mai_latent : i1
+  %mai_wide = scalar.ori %n_attention, %n_mai_hidden : i1
+  %mai_columns = scalar.ori %mai_small, %mai_wide : i1
+  %mai_input = scalar.andi %k_mai, %mai_columns : i1
+  %k_mai_latent = index.cmp eq, %k, %mai_latent : index
+  %mai_output = scalar.andi %k_mai_latent, %n_mai_hidden : i1
+  %mai_shape = scalar.ori %mai_input, %mai_output : i1
+  %all_shapes = scalar.ori %shape, %mai_shape : i1
+  %selected = scalar.andi %is_q2, %all_shapes : i1
+  // Reuse the measured wide projections with fewer values per lane. Unroll
+  // two block groups to overlap their loads; other pairs retain the baseline.
+  %wide_attention_columns = scalar.ori %n_recurrent, %n_qkv : i1
+  %attention_columns = scalar.ori %n_attention, %wide_attention_columns : i1
+  %wide_columns = scalar.ori %attention_columns, %n_ffn : i1
+  %wide_input = scalar.andi %wide_columns, %k_hidden : i1
+  %wide_q2 = scalar.andi %wide_input, %is_q2 : i1
+  %eight = index.constant 8 : index
+  %sixteen = index.constant 16 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %q2_lanes = scf.select %wide_q2, %sixteen, %eight : index
+  %unroll = scf.select %wide_q2, %two, %one : index
+  // MAI Q3_K N3584 projections from K6144 (attention output) and K3584
+  // (dense FFN down). K6144 uses sixteen lanes per block; K3584 uses eight
+  // (33.9 us per call against 35.1 us with sixteen). A two-group unroll was slower.
+  %is_q3 = func.call pure @hip_decoder_qualified_f32_block_pair_columns(%format) : (index) -> (i1)
+  %q3_k = scalar.ori %k_attention, %k_mai : i1
+  %q3_columns = scalar.andi %n_mai_hidden, %q3_k : i1
+  %q3_shape = scalar.andi %is_q3, %q3_columns : i1
+  %q3_attention = scalar.andi %q3_shape, %k_attention : i1
+  %q3_lanes = scf.select %q3_attention, %sixteen, %eight : index
+  %lanes = scf.select %q3_shape, %q3_lanes, %q2_lanes : index
+  %paired = scalar.ori %selected, %q3_shape : i1
+  func.return %paired, %lanes, %unroll : i1, index, index
+}

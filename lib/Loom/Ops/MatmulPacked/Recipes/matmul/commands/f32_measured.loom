@@ -1,0 +1,154 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// Exact choices apply only to F32 graph storage and the F16-operand tree.
+// Format, N, K and eligible kernels specialize at link time. Only M is live.
+template.decl @hip.packed.f32.choice(%format: index, %n: index, %k: index, %m: index) -> (index)
+template.def<@hip.packed.f32.choice> priority(1) @hip_f32_no_choice(%format: index, %n: index, %k: index, %m: index) -> (index) {
+  %miss = index.constant 0 : index
+  template.return %miss : index
+}
+template.decl @hip.packed.f32.has_layout(%format: index, %n: index, %k: index, %layout: index) -> (i1)
+template.def<@hip.packed.f32.has_layout> priority(1) @hip_f32_no_layout(%format: index, %n: index, %k: index, %layout: index) -> (i1) {
+  %no = scalar.constant false : i1
+  template.return %no : i1
+}
+
+func.decl pure @hip_packed_grid_fits(%x: index, %y: index, %threads: index) -> (i1)
+func.decl pure @hip_iq_row_groups(%n: index, %paired: i1) -> (index)
+func.decl pure @hip_iq_row_threads_for_width(%width: index) -> (index)
+func.decl pure @hip_paired_projection_grid(%packets: index, %width: index) -> (index, index)
+func.decl pure @hip_f16_prefill_tile_grid(%m: index, %n: index, %tile_m: index, %tile_n: index) -> (index, index, index)
+func.decl pure @hip_square_grid(%m: index, %n: index, %tile: index) -> (index, index, index)
+
+// Called with constant M, N and layout by the generated table before a hit
+// can consume rows. These are the launch geometries of the bound kernels.
+func.def public pure inline @hip_f32_layout_fits(%m: index, %n: index, %layout: index) -> (i1) {
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %three = index.constant 3 : index
+  %four = index.constant 4 : index
+  %five = index.constant 5 : index
+  %n32 = index.constant 32 : index
+  %n64 = index.constant 64 : index
+  %n128 = index.constant 128 : index
+  %row = index.cmp eq, %layout, %one : index
+  %pair = index.cmp eq, %layout, %two : index
+  %gx, %gy, %wg = scf.if %row -> (index, index, index) {
+    %no = scalar.constant false : i1
+    %x = func.call pure @hip_iq_row_groups(%n, %no) : (index, i1) -> (index)
+    // The F32 row kernel binds @hip_wave64.
+    %row_width = index.constant 64 : index
+    %threads = func.call pure @hip_iq_row_threads_for_width(%row_width) : (index) -> (index)
+    scf.yield %x, %m, %threads : index, index, index
+  } else {
+    %x, %y, %threads = scf.if %pair -> (index, index, index) {
+      %rounded = index.add %n, %one : index
+      %packets = index.div %rounded, %two : index
+      %x0, %wg0 = func.call pure @hip_paired_projection_grid(%packets, %n64) : (index, index) -> (index, index)
+      scf.yield %x0, %m, %wg0 : index, index, index
+    } else {
+      %square = index.cmp ule, %layout, %four : index
+      %xx, %yy, %ww = scf.if %square -> (index, index, index) {
+        %small = index.cmp eq, %layout, %three : index
+        %tile = scf.select %small, %n32, %n64 : index
+        %x1, %y1, %w1 = func.call pure @hip_square_grid(%m, %n, %tile) : (index, index, index) -> (index, index, index)
+        scf.yield %x1, %y1, %w1 : index, index, index
+      } else {
+        %rectangle = index.cmp eq, %layout, %five : index
+        %tn = scf.select %rectangle, %n64, %n128 : index
+        %x2, %y2, %wg2 = func.call pure @hip_f16_prefill_tile_grid(%m, %n, %n128, %tn) : (index, index, index, index) -> (index, index, index)
+        scf.yield %x2, %y2, %wg2 : index, index, index
+      }
+      scf.yield %xx, %yy, %ww : index, index, index
+    }
+    scf.yield %x, %y, %threads : index, index, index
+  }
+  %fits = func.call pure @hip_packed_grid_fits(%gx, %gy, %wg) : (index, index, index) -> (i1)
+  func.return %fits : i1
+}
+kernel.decl @packed_matmul_rows_f32_f16(%m: index, %n: index) launch(%half_storage: i1, %defer_scale: i1, %format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index,
+    %packed_size: index, %table_size: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer)
+kernel.decl @packed_matmul_rows_f32_block_pair(%m: index, %n: index) launch(%half_storage: i1, %format: index, %n: index, %k: index, %block_elements: index, %block_bytes: index, %packed_size: index, %table_size: index, %large_block_lanes: index, %outer_unroll: index, %a: buffer, %b: view<[%packed_size]xi8>, %tables: view<[%table_size]xi8>, %y: buffer)
+kernel.decl @packed_matmul_wmma_rows_f32(%m: index, %n: index) launch(
+    %half_storage: i1, %format: index, %n: index, %k: index, %block_elements: index,
+    %block_bytes: index, %packed_size: index, %table_size: index, %m: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer)
+kernel.decl @packed_matmul_wmma_rows_f32_large(%m: index, %n: index) launch(
+    %half_storage: i1, %format: index, %n: index, %k: index, %block_elements: index,
+    %block_bytes: index, %packed_size: index, %table_size: index, %m: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer)
+kernel.decl @packed_matmul_wmma_rows_f32_128x64(%m: index, %n: index) launch(
+    %half_storage: i1, %format: index, %n: index, %k: index, %block_elements: index,
+    %block_bytes: index, %packed_size: index, %table_size: index, %m: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer)
+// The measured wide layout always uses the M128 entry.
+kernel.decl @packed_matmul_wmma_rows_f32_wide(%m: index, %n: index) launch(
+    %half_storage: i1, %format: index, %n: index, %k: index, %block_elements: index,
+    %block_bytes: index, %packed_size: index, %table_size: index,
+    %stage_k: index, %tile_m: index, %m: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer)
+
+command.def public @packed_matmul_f32_measured(%format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index, %packed_size: index, %table_size: index,
+    %m: index, %choice: index) launch(%parameters: buffer, %a: buffer, %b_root: buffer, %y: buffer) {
+  %origin = index.constant 0 : offset
+  %b = buffer.view %b_root[%origin] : buffer -> view<[%packed_size]xi8>
+  %tables = command.parameter %parameters, "data/codebooks.bin" : view<[%table_size]xi8>
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %eight = index.constant 8 : index
+  %no = scalar.constant false : i1
+  %stage = index.constant 64 : index
+  %height = index.constant 128 : index
+  %row = index.constant 1 : index
+  %has_row = template.apply<@hip.packed.f32.has_layout>(%format, %n, %k, %row) : (index, index, index, index) -> (i1)
+  scf.if %has_row {
+    %selected = index.cmp eq, %choice, %row : index
+    %rows = scf.select %selected, %m, %zero : index
+    kernel.launch @packed_matmul_rows_f32_f16[%rows, %n](%no, %no, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](i1, i1, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+  }
+  %pair = index.constant 2 : index
+  %has_pair = template.apply<@hip.packed.f32.has_layout>(%format, %n, %k, %pair) : (index, index, index, index) -> (i1)
+  scf.if %has_pair {
+    %selected = index.cmp eq, %choice, %pair : index
+    %rows = scf.select %selected, %m, %zero : index
+    kernel.launch @packed_matmul_rows_f32_block_pair[%rows, %n](%no, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %eight, %one, %a, %b, %tables, %y) : [index, index](i1, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+  }
+  %small = index.constant 3 : index
+  %has_small = template.apply<@hip.packed.f32.has_layout>(%format, %n, %k, %small) : (index, index, index, index) -> (i1)
+  scf.if %has_small {
+    %selected = index.cmp eq, %choice, %small : index
+    %rows = scf.select %selected, %m, %zero : index
+    kernel.launch @packed_matmul_wmma_rows_f32[%rows, %n](%no, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %m, %a, %b, %tables, %y) : [index, index](i1, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+  }
+  %large = index.constant 4 : index
+  %has_large = template.apply<@hip.packed.f32.has_layout>(%format, %n, %k, %large) : (index, index, index, index) -> (i1)
+  scf.if %has_large {
+    %selected = index.cmp eq, %choice, %large : index
+    %rows = scf.select %selected, %m, %zero : index
+    kernel.launch @packed_matmul_wmma_rows_f32_large[%rows, %n](%no, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %m, %a, %b, %tables, %y) : [index, index](i1, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+  }
+  %rectangle = index.constant 5 : index
+  %has_rectangle = template.apply<@hip.packed.f32.has_layout>(%format, %n, %k, %rectangle) : (index, index, index, index) -> (i1)
+  scf.if %has_rectangle {
+    %selected = index.cmp eq, %choice, %rectangle : index
+    %rows = scf.select %selected, %m, %zero : index
+    kernel.launch @packed_matmul_wmma_rows_f32_128x64[%rows, %n](%no, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %m, %a, %b, %tables, %y) : [index, index](i1, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+  }
+  %wide = index.constant 6 : index
+  %has_wide = template.apply<@hip.packed.f32.has_layout>(%format, %n, %k, %wide) : (index, index, index, index) -> (i1)
+  scf.if %has_wide {
+    %selected = index.cmp eq, %choice, %wide : index
+    %rows = scf.select %selected, %m, %zero : index
+    kernel.launch @packed_matmul_wmma_rows_f32_wide[%rows, %n](%no, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %stage, %height, %m, %a, %b, %tables, %y) : [index, index](i1, index, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+  }
+  command.return
+}
