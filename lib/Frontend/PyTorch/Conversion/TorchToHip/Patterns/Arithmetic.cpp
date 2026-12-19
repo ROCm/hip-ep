@@ -321,19 +321,21 @@ class ScalarLowering : public OpConversionPattern<TorchOp> {
     Type element = resultType.getElementType();
     const bool widenHalf =
         element.isF16() && (std::is_same_v<TorchOp, Torch::AtenDivScalarOp> ||
-                            std::is_same_v<TorchOp, Torch::AtenMulScalarOp>);
+    // FP16 arithmetic with a constant runs in FP32 and rounds once at the end.
+                            std::is_same_v<TorchOp, Torch::AtenMulScalarOp> ||
+                            std::is_same_v<TorchOp, Torch::AtenAddScalarOp> ||
+                            std::is_same_v<TorchOp, Torch::AtenSubScalarOp> ||
+                            std::is_same_v<TorchOp, Torch::AtenRsubScalarOp>);
     // An INT32 add, subtract or multiply by a constant runs widened to INT64
     // and narrows again: there are no INT32 kernels, and the INT64 result
     // wraps to the same low 32 bits.
-    const bool narrow32 =
-        source.isSignlessInteger(32) && element == source &&
-        (std::is_same_v<TorchOp, Torch::AtenAddScalarOp> ||
-         std::is_same_v<TorchOp, Torch::AtenSubScalarOp> ||
-         std::is_same_v<TorchOp, Torch::AtenMulScalarOp>);
-    const bool promoteInt =
-        source.isSignlessInteger(64) && element.isF32() &&
-        (std::is_same_v<TorchOp, Torch::AtenMulScalarOp> ||
-         std::is_same_v<TorchOp, Torch::AtenDivScalarOp>);
+    const bool narrow32 = source.isSignlessInteger(32) && element == source &&
+                          (std::is_same_v<TorchOp, Torch::AtenAddScalarOp> ||
+                           std::is_same_v<TorchOp, Torch::AtenSubScalarOp> ||
+                           std::is_same_v<TorchOp, Torch::AtenMulScalarOp>);
+    const bool promoteInt = source.isSignlessInteger(64) && element.isF32() &&
+                            (std::is_same_v<TorchOp, Torch::AtenMulScalarOp> ||
+                             std::is_same_v<TorchOp, Torch::AtenDivScalarOp>);
     // INT64 has a subtraction kernel but no addition one, and x + c is exactly
     // x - (-c) in two's complement, so an integer add runs as that subtraction.
     const bool integerAdd =
@@ -354,7 +356,7 @@ class ScalarLowering : public OpConversionPattern<TorchOp> {
       return rewriter.notifyMatchFailure(op,
                                          "unsupported scalar arithmetic dtype");
 
-    Type arithmeticType = widenHalf ? Type(rewriter.getF32Type())
+    Type arithmeticType = widenHalf  ? Type(rewriter.getF32Type())
                           : narrow32 ? Type(rewriter.getI64Type())
                                      : element;
     TypedAttr scalar;
@@ -494,8 +496,7 @@ class UnaryLowering : public OpConversionPattern<TorchOp> {
         Value minusOne = hip::ConstantOp::create(
                              rewriter, loc, scalarType,
                              DenseElementsAttr::get(
-                                 scalarType,
-                                 APInt(64, -1, /*isSigned=*/true)))
+                                 scalarType, APInt(64, -1, /*isSigned=*/true)))
                              .getResult();
         rewriter.replaceOp(
             op, hip::MulOp::create(
