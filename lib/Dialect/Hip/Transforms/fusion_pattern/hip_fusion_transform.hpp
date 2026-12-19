@@ -32,6 +32,7 @@
 #include "hip/Dialect/Hip/IR/HipQdqIo.h"
 
 #include "batch_norm_fusion.hpp"
+#include "decomposed_attention_fusion.hpp"
 #include "fusion_utils.hpp"
 #include "geglu_fusion.hpp"
 #include "gelu_fusion.hpp"
@@ -1754,15 +1755,18 @@ constexpr unsigned kLinearAttentionCastFoldBenefit = 1;
 /// The only pattern rooted at `hip.pad`.
 constexpr unsigned kPadPadFusionBenefit = 1;
 
-/// The only pattern rooted at `hip.miopen.softmax`.
+/// Both rooted at `hip.miopen.softmax`, but no softmax satisfies both: the
+/// scaled masked softmax fusion needs the `hip.where` frame mask in front of
+/// it, the decomposed attention fusion an unmasked `hip.matmul`.
 constexpr unsigned kScaledMaskedSoftmaxFusionBenefit = 1;
+constexpr unsigned kDecomposedAttentionFusionBenefit = 1;
 
 /// The only pattern rooted at `hip.reduce_sum`, `hip.reduce_mean`,
 /// `hip.reduce_max` and `hip.reduce_min`.
 constexpr unsigned kReduceChainFusionBenefit = 1;
 /// The only pattern rooted at `hip.transpose`. It consumes the
-/// `hip.scaled_masked_softmax` the pattern above produces; the greedy driver
-/// revisits the chain once that exists.
+/// `hip.scaled_masked_softmax` the scaled masked softmax fusion produces; the
+/// greedy driver revisits the chain once that exists.
 constexpr unsigned kVisionAttentionFusionBenefit = 1;
 
 /// Fuse the gate GEMM when the full Swish chain cannot be consumed.
@@ -1801,6 +1805,8 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
       patterns, mlir::PatternBenefit(kLinearAttentionCastFoldBenefit));
   populateScaledMaskedSoftmaxFusionPattern(
       patterns, mlir::PatternBenefit(kScaledMaskedSoftmaxFusionBenefit));
+  populateDecomposedAttentionFusionPattern(
+      patterns, mlir::PatternBenefit(kDecomposedAttentionFusionBenefit));
   populatePadPadFusionPattern(patterns,
                               mlir::PatternBenefit(kPadPadFusionBenefit));
   populateVisionAttentionFusionPattern(
