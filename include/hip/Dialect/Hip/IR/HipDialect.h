@@ -24,6 +24,11 @@
 #define GET_TYPEDEF_CLASSES
 #include "hip/Dialect/Hip/IR/HipTypes.h.inc"
 
+#include "hip/Dialect/Hip/IR/HipEnums.h.inc"
+
+#define GET_ATTRDEF_CLASSES
+#include "hip/Dialect/Hip/IR/HipAttrs.h.inc"
+
 // Generated header for the `HipDpsOp` C++ interface class (TableGen def
 // `HipDpsOpInterface`). Must precede HipOps.h.inc — every Hip_DpsOp's
 // generated declaration references `HipDpsOp::Trait`.
@@ -95,5 +100,10 @@ inline constexpr ::llvm::StringLiteral kAbiGroupsAttrName = "hipdnn.abi_groups";
 
 #define GET_OP_CLASSES
 #include "hip/Dialect/Hip/IR/HipOps.h.inc"
+
+namespace mlir::hip {
+/// Check the physical row widths used by offset MatMulNBits lowering.
+LogicalResult verifyMatMulNBitsRowLayout(MatMulNBitsOp op);
+} // namespace mlir::hip
 
 #endif // HIP_DIALECT_H

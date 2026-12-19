@@ -107,6 +107,7 @@ function(add_kernel_package_ut arch executable_name source_file)
         -o "${_qmoe_host_obj}" ${ut_options} ${_qmoe_include_flags}
       DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${source_file} ${_ut_common_headers}
         ${_qmoe_runtime_headers} ${CMAKE_SOURCE_DIR}/lib/Runtime/real/qmoe.cpp
+        ${CMAKE_SOURCE_DIR}/include/hip/qmoe_abi.h
       VERBATIM COMMAND_EXPAND_LISTS)
     target_sources(${target} PRIVATE "${_qmoe_host_obj}")
   else()
@@ -226,8 +227,14 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
     hipdnn-kernel-ut-cast-xany-yany-bf16
     cast/Xany_Yany_bf16/test_cast.cpp)
   add_kernel_package_ut(${_arch}
+    hipdnn-kernel-ut-cast-xfp32-yfp64
+    cast/Xfp32_Yfp64/test_cast.cpp)
+  add_kernel_package_ut(${_arch}
     hipdnn-kernel-ut-div-xbf16-wbf16-ybf16
     div/Xbf16_Wbf16_Ybf16/test_div.cpp)
+  add_kernel_package_ut(${_arch}
+    hipdnn-kernel-ut-elementwise-binary-xfp64-wfp64-yfp64
+    elementwise_binary/Xfp64_Wfp64_Yfp64/test_elementwise_binary.cpp)
   add_kernel_package_ut(${_arch}
     hipdnn-kernel-ut-group-norm-xfp16-wfp16-yfp16
     group_norm/Xfp16_Wfp16_Yfp16/test_group_norm.cpp)
@@ -240,6 +247,9 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
   add_kernel_package_ut(${_arch}
     hipdnn-kernel-ut-group-norm-xfp64-wfp64-yfp64
     group_norm/Xfp64_Wfp64_Yfp64/test_group_norm.cpp)
+  add_kernel_package_ut(${_arch}
+    hipdnn-kernel-ut-winograd-conv-xfp16-wfp16-yfp16
+    winograd_conv/Xfp16_Wfp16_Yfp16/test_winograd_conv.cpp)
 endforeach()
 
 # One package-facing entry point finds the live GPU arch, invokes every leaf

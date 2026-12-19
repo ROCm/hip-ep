@@ -45,6 +45,15 @@
 // Rank is 2..4. hip.sub rejects rank > 4, and hip.matmul rejects rank < 2,
 // so the numpy rank-1 promotion is left unconverted.
 //
+// A fully static MatMulInteger in @main_graph's entry block, with a rank-2 B,
+// is lowered to an int8 hip.quant_matmul instead (the rocMLIR pipeline lowers
+// it); the cast/sub/hip.matmul form above is what every other case gets. See
+// tryLowerQuantMatmul. Constant
+// operands are folded there instead of recomputed on every inference: a
+// constant uint8 B is rebased once, B's column sums (the a_zero_point term)
+// and za * zb * K become one [1, N] i32 bias, and constant zero points become
+// i32 constants. A non-constant operand keeps the runtime ops for its term.
+//
 //===----------------------------------------------------------------------===//
 
 #include "OnnxToHipUtils.h"
@@ -174,9 +183,358 @@ static mlir::Value subtractZeroPoint(mlir::PatternRewriter &rewriter,
       ->getResult(0);
 }
 
-/// onnx.MatMulInteger -> hip.cast / hip.sub / hip.matmul / hip.cast.
+/// hip.quant_matmul takes signless i8 for B. uint8 is shifted by 128 into that
+/// range.
+static mlir::Value toSigned8(mlir::PatternRewriter &rewriter,
+                             mlir::Location loc, mlir::Value context,
+                             mlir::Value value) {
+  auto type = mlir::cast<mlir::RankedTensorType>(value.getType());
+  if (type.getElementType().isSignlessInteger(8))
+    return value;
+  mlir::Value wide = castTo(rewriter, loc, context, value,
+                            rewriter.getI32Type(), /*onnxTo=*/6);
+  auto offsetType = mlir::RankedTensorType::get({}, rewriter.getI32Type());
+  mlir::Value offset = mlir::hip::ConstantOp::create(
+      rewriter, loc, offsetType,
+      mlir::DenseElementsAttr::get(offsetType,
+                                   rewriter.getI32IntegerAttr(128)));
+  mlir::Value shifted = subtractZeroPoint(rewriter, loc, context, wide, offset);
+  return castTo(rewriter, loc, context, shifted, rewriter.getI8Type(),
+                /*onnxTo=*/3);
+}
+
+/// Splat constant of \p type.
+static mlir::Value splatConstant(mlir::PatternRewriter &rewriter,
+                                 mlir::Location loc,
+                                 mlir::RankedTensorType type, int64_t value) {
+  return mlir::hip::ConstantOp::create(
+      rewriter, loc, type,
+      mlir::DenseElementsAttr::get(
+          type, rewriter.getIntegerAttr(type.getElementType(), value)));
+}
+
+/// Elementwise \p OpT with numpy broadcasting between \p lhs and \p rhs.
+template <typename OpT>
+static mlir::Value emitBroadcastBinary(mlir::PatternRewriter &rewriter,
+                                       mlir::Location loc, mlir::Value context,
+                                       mlir::Value lhs, mlir::Value rhs) {
+  auto lhsType = mlir::cast<mlir::RankedTensorType>(lhs.getType());
+  auto rhsType = mlir::cast<mlir::RankedTensorType>(rhs.getType());
+  llvm::SmallVector<int64_t> shape;
+  if (!mlir::OpTrait::util::getBroadcastedShape(lhsType.getShape(),
+                                                rhsType.getShape(), shape))
+    return {};
+  auto type = mlir::RankedTensorType::get(shape, lhsType.getElementType());
+  mlir::Value init = createEmptyTensor(rewriter, loc, type, lhs);
+  return OpT::create(rewriter, loc, context, lhs, rhs, init)->getResult(0);
+}
+
+/// A zero point as an i32 tensor with the rebase \p offset already removed: a
+/// rank-0 scalar, or [1, N] for a per-column vector. Returns null for any
+/// other zero point shape.
+static mlir::Value rebasedZeroPoint(mlir::PatternRewriter &rewriter,
+                                    mlir::Location loc, mlir::Value context,
+                                    mlir::Value zp, bool allowPerColumn,
+                                    int64_t offset) {
+  auto zpType = mlir::cast<mlir::RankedTensorType>(zp.getType());
+  if (!zpType.hasStaticShape())
+    return {};
+  mlir::RankedTensorType shaped;
+  if (zpType.getNumElements() == 1)
+    shaped = mlir::RankedTensorType::get({}, zpType.getElementType());
+  else if (allowPerColumn && zpType.getRank() == 1)
+    shaped = mlir::RankedTensorType::get({1, zpType.getDimSize(0)},
+                                         zpType.getElementType());
+  else
+    return {};
+  mlir::Value value = reshapeTo(rewriter, loc, zp, shaped);
+  value = castTo(rewriter, loc, context, value, rewriter.getI32Type(),
+                 /*onnxTo=*/6);
+  if (offset == 0)
+    return value;
+  auto valueType = mlir::cast<mlir::RankedTensorType>(value.getType());
+  auto offsetType = mlir::RankedTensorType::get({}, rewriter.getI32Type());
+  mlir::Value offsetValue = splatConstant(rewriter, loc, offsetType, offset);
+  mlir::Value init = createEmptyTensor(rewriter, loc, valueType, value);
+  return mlir::hip::SubOp::create(rewriter, loc, context, value, offsetValue,
+                                  init)
+      ->getResult(0);
+}
+
+/// Static MatMulInteger as an int8 hip.quant_matmul. Returns failure when the
+/// matmul cannot be formed, and the caller keeps the cast/sub/hip.matmul
+/// lowering.
+///
+/// Let a' = a - offA and b' = b - offB, where the offset is 128 for uint8 and
+/// 0 for int8; the quant op applies those offsets. With za = a_zp - offA and
+/// zb = b_zp - offB:
+///
+///   sum_k (a - a_zp)(b - b_zp)
+///     = qmm(a, b') - za * colsum(b') - zb * rowsum(a') + za * zb * K
+///
+/// colsum(b') is qmm(ones[1, K], b') and rowsum(a') is qmm(a, ones[K, 1]). The
+/// correction terms are elementwise i32 ops that rocMLIR fuses into the
+/// quantized GEMM epilogue. A zero point equal to its offset has no term.
+static mlir::LogicalResult
+tryLowerQuantMatmul(mlir::PatternRewriter &rewriter, mlir::Operation *op,
+                    mlir::Value context, mlir::Location loc,
+                    mlir::RankedTensorType aType, mlir::RankedTensorType bType,
+                    mlir::RankedTensorType resultType) {
+  if (!inMainGraphEntry(op))
+    return mlir::failure();
+  // hip.quant_matmul is [M, K] x [K, N] with a signless i32 accumulator.
+  if (!aType.hasStaticShape() || !bType.hasStaticShape() ||
+      !resultType.hasStaticShape() || bType.getRank() != 2 ||
+      !resultType.getElementType().isSignlessInteger(32))
+    return mlir::failure();
+  // A zero extent, such as an empty M or K, gives zero-sized tensors that the
+  // TOSA lowering of hip.quant_matmul cannot represent. The cast/sub/hip.matmul
+  // path has nothing to launch for an empty result and handles it.
+  for (mlir::RankedTensorType type : {aType, bType, resultType}) {
+    if (llvm::is_contained(type.getShape(), 0))
+      return mlir::failure();
+  }
+  // Retyping si8 to signless i8 needs a tensor.bitcast, which rocMLIR leaves
+  // outside the kernel and One-Shot Bufferize cannot handle.
+  if (aType.getElementType().isSignedInteger(8) ||
+      bType.getElementType().isSignedInteger(8))
+    return mlir::failure();
+
+  const int64_t rank = aType.getRank();
+  const int64_t k = bType.getDimSize(0);
+  const int64_t n = bType.getDimSize(1);
+  if (aType.getDimSize(rank - 1) != k)
+    return mlir::failure();
+  int64_t m = 1;
+  for (int64_t i : llvm::seq<int64_t>(rank - 1))
+    m *= aType.getDimSize(i);
+
+  mlir::Value a = op->getOperand(0);
+  mlir::Value b = op->getOperand(1);
+  mlir::Value aZp = realOperand(op, 2);
+  mlir::Value bZp = realOperand(op, 3);
+  const bool aUnsigned = aType.getElementType().isUnsignedInteger(8);
+  const bool bUnsigned = bType.getElementType().isUnsignedInteger(8);
+  const int64_t offA = aUnsigned ? 128 : 0;
+  const int64_t offB = bUnsigned ? 128 : 0;
+
+  // Reject zero-point shapes the correction terms cannot express before any op
+  // is created. a_zero_point must be a single value, because a per-row vector
+  // would need its own M-wide term. b_zero_point may also be per column.
+  auto singleValue = [](mlir::Value zp) {
+    auto type = mlir::cast<mlir::RankedTensorType>(zp.getType());
+    return type.hasStaticShape() && type.getNumElements() == 1;
+  };
+  if (aZp && !singleValue(aZp))
+    return mlir::failure();
+  if (bZp && !singleValue(bZp)) {
+    auto type = mlir::cast<mlir::RankedTensorType>(bZp.getType());
+    if (!type.hasStaticShape() || type.getRank() != 1 ||
+        type.getDimSize(0) != n)
+      return mlir::failure();
+  }
+
+  // An omitted uint8 zero point is 0, which is -128 once rebased, so its
+  // term is required. An omitted signed zero point is already 0.
+  auto zeroPointFor = [&](mlir::Value zp, mlir::RankedTensorType type,
+                          bool isUnsigned) -> mlir::Value {
+    if (zp || !isUnsigned)
+      return zp;
+    auto zpType = mlir::RankedTensorType::get({}, type.getElementType());
+    return mlir::hip::ConstantOp::create(
+        rewriter, loc, zpType,
+        mlir::DenseElementsAttr::get(
+            zpType, rewriter.getIntegerAttr(type.getElementType(), 0)));
+  };
+  aZp = zeroPointFor(aZp, aType, aUnsigned);
+  bZp = zeroPointFor(bZp, bType, bUnsigned);
+  const bool needsA = aZp && !rebasedZeroPointIsZero(aZp);
+  const bool needsB = bZp && !rebasedZeroPointIsZero(bZp);
+
+  // A constant zero point, or B itself, is read once here so the terms that
+  // depend on them alone are computed at compile time instead of on every
+  // inference. Anything not readable keeps its runtime ops.
+  auto rebasedValues =
+      [](mlir::Value zp,
+         int64_t offset) -> std::optional<llvm::SmallVector<int64_t>> {
+    std::optional<llvm::SmallVector<int16_t>> vals = readConstantInts8(zp);
+    if (!vals)
+      return std::nullopt;
+    llvm::SmallVector<int64_t> out;
+    for (int16_t value : *vals)
+      out.push_back(value - offset);
+    return out;
+  };
+  std::optional<llvm::SmallVector<int64_t>> zaVals, zbVals;
+  if (needsA)
+    zaVals = rebasedValues(aZp, offA);
+  if (needsB)
+    zbVals = rebasedValues(bZp, offB);
+  std::optional<llvm::SmallVector<int16_t>> bVals;
+  if (bUnsigned || needsA)
+    bVals = readConstantInts8(b);
+  if (bVals) {
+    for (int16_t &value : *bVals)
+      value = static_cast<int16_t>(value - offB);
+  }
+  // B's column sums, which only the a_zero_point term needs.
+  // The bias and the column sums hold N values, so N is bounded like B is;
+  // above the limit the terms stay runtime expressions.
+  const bool canFoldBias = n <= kMaxFoldedIntegerElements;
+  llvm::SmallVector<int64_t> colsumVals;
+  if (needsA && bVals && canFoldBias) {
+    colsumVals.assign(n, 0);
+    for (int64_t row : llvm::seq<int64_t>(k))
+      for (int64_t col : llvm::seq<int64_t>(n))
+        colsumVals[col] += (*bVals)[row * n + col];
+  }
+
+  mlir::Type i32Type = rewriter.getI32Type();
+  auto zeroPointConstant = [&](mlir::Value zp,
+                               llvm::ArrayRef<int64_t> vals) -> mlir::Value {
+    auto zpType = mlir::cast<mlir::RankedTensorType>(zp.getType());
+    auto type =
+        zpType.getNumElements() == 1
+            ? mlir::RankedTensorType::get({}, i32Type)
+            : mlir::RankedTensorType::get({1, zpType.getDimSize(0)}, i32Type);
+    return createIntConstant<int64_t>(rewriter, loc, type, vals);
+  };
+
+  mlir::Value za, zb;
+  if (needsA)
+    za = zaVals ? zeroPointConstant(aZp, *zaVals)
+                : rebasedZeroPoint(rewriter, loc, context, aZp,
+                                   /*allowPerColumn=*/false, offA);
+  if (needsB)
+    zb = zbVals ? zeroPointConstant(bZp, *zbVals)
+                : rebasedZeroPoint(rewriter, loc, context, bZp,
+                                   /*allowPerColumn=*/true, offB);
+
+  // Fold A's batch dimensions into M.
+  if (rank > 2) {
+    llvm::SmallVector<mlir::ReassociationIndices> reassoc(2);
+    for (int64_t i : llvm::seq<int64_t>(rank - 1))
+      reassoc[0].push_back(i);
+    reassoc[1].push_back(rank - 1);
+    auto flatType = mlir::RankedTensorType::get({m, k}, aType.getElementType());
+    a = mlir::tensor::CollapseShapeOp::create(rewriter, loc, flatType, a,
+                                              reassoc)
+            .getResult();
+  }
+  // The quant op takes A as ui8 or i8 and rebases a ui8 A itself. A constant
+  // uint8 B is rebased once here rather than on every inference, unless it is
+  // too large to duplicate.
+  mlir::Type i32 = rewriter.getI32Type();
+  mlir::Type i8 = rewriter.getI8Type();
+  if (bVals && bUnsigned && k * n <= kMaxFoldedIntegerElements)
+    b = createIntConstant<int16_t>(
+        rewriter, loc, mlir::RankedTensorType::get({k, n}, i8), *bVals);
+  else
+    b = toSigned8(rewriter, loc, context, b);
+  auto qmm = [&](mlir::Value lhs, mlir::Value rhs, int64_t rows,
+                 int64_t cols) -> mlir::Value {
+    auto type = mlir::RankedTensorType::get({rows, cols}, i32);
+    mlir::Value init = mlir::tensor::EmptyOp::create(
+        rewriter, loc, type.getShape(), type.getElementType());
+    return mlir::hip::QuantMatmulOp::create(
+               rewriter, loc, mlir::TypeRange{type}, context, lhs, rhs, init)
+        .getResult(0);
+  };
+
+  // Terms that depend only on constants are summed into one [1, N] i32 bias.
+  // The int32 sums wrap, as the accumulator does.
+  // The bias is allocated by the first term that folds into it.
+  llvm::SmallVector<int32_t> bias;
+  bool hasBias = false;
+  auto ensureBias = [&]() {
+    if (!hasBias)
+      bias.assign(n, 0);
+    hasBias = true;
+  };
+  auto wrapAdd = [](int32_t lhs, int64_t rhs) {
+    return static_cast<int32_t>(static_cast<uint32_t>(lhs) +
+                                static_cast<uint32_t>(rhs));
+  };
+
+  mlir::Value acc = qmm(a, b, m, n);
+  if (za) {
+    if (zaVals && !colsumVals.empty()) {
+      // za * colsum(b'), with both known.
+      ensureBias();
+      for (int64_t col : llvm::seq<int64_t>(n))
+        bias[col] = wrapAdd(bias[col], -(*zaVals)[0] * colsumVals[col]);
+    } else {
+      mlir::Value colsum;
+      if (!colsumVals.empty()) {
+        // B is constant, so its column sums are too; za is a runtime value.
+        llvm::SmallVector<int32_t> sums;
+        for (int64_t value : colsumVals)
+          sums.push_back(static_cast<int32_t>(static_cast<uint32_t>(value)));
+        colsum = createIntConstant<int32_t>(
+            rewriter, loc, mlir::RankedTensorType::get({1, n}, i32), sums);
+      } else {
+        mlir::Value ones = splatConstant(
+            rewriter, loc, mlir::RankedTensorType::get({1, k}, i8), 1);
+        colsum = qmm(ones, b, 1, n);
+      }
+      mlir::Value term = emitBroadcastBinary<mlir::hip::MulOp>(
+          rewriter, loc, context, za, colsum);
+      acc = emitBroadcastBinary<mlir::hip::SubOp>(rewriter, loc, context, acc,
+                                                  term);
+    }
+  }
+  if (zb) {
+    mlir::Value ones = splatConstant(
+        rewriter, loc, mlir::RankedTensorType::get({k, 1}, i8), 1);
+    mlir::Value rowsum = qmm(a, ones, m, 1);
+    mlir::Value term = emitBroadcastBinary<mlir::hip::MulOp>(
+        rewriter, loc, context, rowsum, zb);
+    acc = emitBroadcastBinary<mlir::hip::SubOp>(rewriter, loc, context, acc,
+                                                term);
+  }
+  if (za && zb) {
+    if (zaVals && zbVals && canFoldBias) {
+      // za * zb * K, with both known: a scalar or a per-column row.
+      ensureBias();
+      for (int64_t col : llvm::seq<int64_t>(n)) {
+        const int64_t zbCol = (*zbVals)[zbVals->size() == 1 ? 0 : col];
+        bias[col] = wrapAdd(bias[col], (*zaVals)[0] * zbCol * k);
+      }
+    } else {
+      mlir::Value kConst =
+          splatConstant(rewriter, loc, mlir::RankedTensorType::get({}, i32), k);
+      mlir::Value zbK = emitBroadcastBinary<mlir::hip::MulOp>(
+          rewriter, loc, context, zb, kConst);
+      mlir::Value term = emitBroadcastBinary<mlir::hip::MulOp>(
+          rewriter, loc, context, za, zbK);
+      acc = emitBroadcastBinary<mlir::hip::AddOp>(rewriter, loc, context, acc,
+                                                  term);
+    }
+  }
+  if (hasBias && llvm::any_of(bias, [](int32_t v) { return v != 0; })) {
+    mlir::Value biasTensor = createIntConstant<int32_t>(
+        rewriter, loc, mlir::RankedTensorType::get({1, n}, i32), bias);
+    acc = emitBroadcastBinary<mlir::hip::AddOp>(rewriter, loc, context, acc,
+                                                biasTensor);
+  }
+
+  if (rank > 2) {
+    llvm::SmallVector<mlir::ReassociationIndices> reassoc(2);
+    for (int64_t i : llvm::seq<int64_t>(rank - 1))
+      reassoc[0].push_back(i);
+    reassoc[1].push_back(rank - 1);
+    acc = mlir::tensor::ExpandShapeOp::create(rewriter, loc, resultType, acc,
+                                              reassoc)
+              .getResult();
+  }
+  rewriter.replaceOp(op, acc);
+  return mlir::success();
+}
+
+/// onnx.MatMulInteger -> hip.cast / hip.sub / hip.matmul / hip.cast, or an
+/// int8 hip.quant_matmul when the shapes are static.
 struct MatMulIntegerToHip : public mlir::RewritePattern {
-  MatMulIntegerToHip(mlir::MLIRContext *ctx)
+  explicit MatMulIntegerToHip(mlir::MLIRContext *ctx)
       : RewritePattern("onnx.MatMulInteger", /*benefit=*/1, ctx) {}
 
   mlir::LogicalResult
@@ -286,6 +644,10 @@ MatMulIntegerToHip::matchAndRewrite(mlir::Operation *op,
     return mlir::failure();
   mlir::Value context = *ctxOrFailure;
   mlir::Location loc = op->getLoc();
+
+  if (mlir::succeeded(tryLowerQuantMatmul(rewriter, op, context, loc, aType,
+                                          bType, resultType)))
+    return mlir::success();
 
   // ONNX FLOAT is datatype 1 and INT32 is 6. The cast kernel is selected
   // from the buffer types, not from this attribute.

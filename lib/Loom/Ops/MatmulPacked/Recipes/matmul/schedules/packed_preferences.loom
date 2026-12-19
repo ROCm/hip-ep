@@ -1,0 +1,76 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// No measured exceptions on this target. Shared RDNA row and matrix schedules
+// still apply. All results specialize away before host launch export.
+
+func.decl pure @hip_has_paired_row_decoder(%format: index) -> (i1)
+func.decl pure @hip_decoder_qualified_f32_short_wmma(%format: index) -> (i1)
+
+// Two columns per wave share activation loads for large projections of
+// decoders with a paired-row decoder. Smaller projections keep more waves.
+func.def public pure inline @hip_matmul_f16_paired_rows(%format: index, %n: index) -> (i1) {
+  %pair_format = func.call pure @hip_has_paired_row_decoder(%format) : (index) -> (i1)
+  %min_columns = index.constant 4096 : index
+  %large = index.cmp uge, %n, %min_columns : index
+  %use_pair = scalar.andi %pair_format, %large : i1
+  func.return %use_pair : i1
+}
+
+// Rows from which F32 output uses the WMMA kernel instead of row
+// reductions: eight for decoders that declare it, sixteen otherwise.
+func.def public pure inline @hip_matmul_f32_wmma_min_rows(%format: index, %n: index) -> (index) {
+  %qualified = func.call pure @hip_decoder_qualified_f32_short_wmma(%format) : (index) -> (i1)
+  %short_rows = index.constant 8 : index
+  %default_rows = index.constant 16 : index
+  %min_rows = scf.select %qualified, %short_rows, %default_rows : index
+  func.return %min_rows : index
+}
+
+func.def public pure inline @hip_f16_exact_tile_columns(%format: index, %n: index, %k: index) -> (index) {
+  %zero = index.constant 0 : index
+  func.return %zero : index
+}
+
+func.def public pure inline @hip_f16_rectangle_min_rows(%format: index, %n: index, %k: index) -> (index) {
+  %zero = index.constant 0 : index
+  func.return %zero : index
+}
+
+func.def public pure inline @hip_f16_wide_min_rows(%format: index, %n: index, %k: index) -> (index) {
+  %zero = index.constant 0 : index
+  func.return %zero : index
+}
+
+func.def public pure inline @hip_f16_wide_geometry(%format: index, %n: index, %k: index) -> (index, index) {
+  %k32 = index.constant 32 : index
+  %m128 = index.constant 128 : index
+  func.return %k32, %m128 : index, index
+}
+
+func.def public pure inline @hip_matmul_one_bit_prefetch(%n: index, %k: index) -> (i1) {
+  %no = scalar.constant false : i1
+  func.return %no : i1
+}
+
+func.def public pure inline @hip_matmul_f32_rectangle(%format: index, %n: index, %k: index) -> (i1) {
+  %no = scalar.constant false : i1
+  func.return %no : i1
+}
+
+func.def public pure inline @hip_matmul_f32_iq_pair(%format: index, %n: index, %k: index) -> (i1) {
+  %no = scalar.constant false : i1
+  func.return %no : i1
+}
+
+func.def public pure inline @hip_prefer_wide_iq(%format: index, %n: index, %k: index) -> (i1) {
+  %no = scalar.constant false : i1
+  func.return %no : i1
+}
+
+func.def public pure inline @hip_matmul_f32_block_pair(%format: index, %n: index, %k: index) -> (i1, index, index) {
+  %no = scalar.constant false : i1
+  %lanes = index.constant 8 : index
+  %unroll = index.constant 1 : index
+  func.return %no, %lanes, %unroll : i1, index, index
+}

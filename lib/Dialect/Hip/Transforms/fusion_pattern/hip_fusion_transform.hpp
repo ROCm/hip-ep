@@ -29,15 +29,21 @@
 #pragma once
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/IR/HipQdqIo.h"
 
 #include "batch_norm_fusion.hpp"
+#include "decomposed_attention_fusion.hpp"
 #include "fusion_utils.hpp"
 #include "geglu_fusion.hpp"
 #include "gelu_fusion.hpp"
 #include "hc_pre_mix_gemm_fusion.hpp"
+#include "hyper_connection_up_pre_mix.hpp"
+#include "linear_attention_cast_fold.hpp"
 #include "linear_attention_group_fold.hpp"
 #include "matmul_nbits_group.hpp"
+#include "pad_pad_fusion.hpp"
 #include "patch_embed_conv_to_gemm.hpp"
+#include "reduce_chain_fusion.hpp"
 #include "scaled_masked_softmax_fusion.hpp"
 #include "swiglu_fusion.hpp"
 #include "transpose_removal/transpose_removal.hpp"
@@ -60,6 +66,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/MemoryBufferRef.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -334,7 +341,9 @@ isHipL2EquivalentRmsNorm(mlir::PatternRewriter &, mlir::PDLResultList &,
 
   auto inputType =
       mlir::dyn_cast<mlir::RankedTensorType>(rms.getInput().getType());
-  if (!inputType || inputType.getRank() == 0)
+  if (!inputType || inputType.getRank() == 0 ||
+      inputType.getElementType() !=
+          mlir::getElementTypeOrSelf(rms.getOutput().getType()))
     return mlir::failure();
   int64_t rank = inputType.getRank();
 
@@ -443,8 +452,245 @@ isHipQdqIdentityRoundTrip(mlir::PatternRewriter &, mlir::PDLResultList &,
   return mlir::success(dq.getInput().getType() == q.getOutput().getType());
 }
 
+/// relu is `hip.max(x, zero)` or `hip.max(zero, x)` on float tensors, where
+/// zero is a constant of zeros and the result has the type of x: a Relu of x
+inline mlir::LogicalResult isHipReluOf(mlir::PatternRewriter &,
+                                       mlir::PDLResultList &,
+                                       llvm::ArrayRef<mlir::PDLValue> args) {
+  if (args.size() != 3)
+    return mlir::failure();
+  auto relu = mlir::dyn_cast_or_null<mlir::hip::MaxOp>(
+      args[0].dyn_cast<mlir::Operation *>());
+  mlir::Value x = args[1].dyn_cast<mlir::Value>();
+  mlir::Value zero = args[2].dyn_cast<mlir::Value>();
+  if (!relu || relu->getNumResults() != 1 || !x || !zero)
+    return mlir::failure();
+  bool xIsLhs = relu.getLhs() == x && relu.getRhs() == zero;
+  bool xIsRhs = relu.getRhs() == x && relu.getLhs() == zero;
+  if (!xIsLhs && !xIsRhs)
+    return mlir::failure();
+  // A zero that broadcasts x to a larger tensor is more than a Relu of x.
+  if (x.getType() != relu->getResult(0).getType())
+    return mlir::failure();
+  mlir::DenseElementsAttr payload = tryHipConstantPayload(zero);
+  if (!payload || !payload.isSplat() ||
+      !mlir::isa<mlir::FloatType>(payload.getElementType()))
+    return mlir::failure();
+  return mlir::success(payload.getSplatValue<llvm::APFloat>().isZero());
+}
+
+/// q maps every input at or below zero, and a NaN, to its zero point: the
+/// zero point of every element is the lowest code of an 8- or 16-bit storage
+/// type and every scale is positive, so `rint(x / scale) + zero_point` is at
+/// most the lowest code there and saturates to it
+inline mlir::LogicalResult
+quantizeSaturatesNegativesToZeropoint(mlir::PatternRewriter &,
+                                      mlir::PDLResultList &,
+                                      llvm::ArrayRef<mlir::PDLValue> args) {
+  if (args.size() != 1)
+    return mlir::failure();
+  auto q = mlir::dyn_cast_or_null<mlir::hip::QuantizeLinearOp>(
+      args[0].dyn_cast<mlir::Operation *>());
+  // A packed 4-bit target keeps an 8-bit element type, whose lowest code is
+  // not the lowest 4-bit one.
+  if (!q || q.getPackedInt4())
+    return mlir::failure();
+  mlir::IntegerType storage = getQdqQuantizedElementType(q);
+  if (!storage || (storage.getWidth() != 8 && storage.getWidth() != 16))
+    return mlir::failure();
+  llvm::APInt lowest = storage.isUnsigned()
+                           ? llvm::APInt::getZero(storage.getWidth())
+                           : llvm::APInt::getSignedMinValue(storage.getWidth());
+
+  // An absent zero point is zero, the lowest code of unsigned storage only.
+  if (mlir::Value zeroPoint = q.getZeroPoint()) {
+    mlir::DenseElementsAttr payload = tryHipConstantPayload(zeroPoint);
+    if (!payload || !mlir::isa<mlir::IntegerType>(payload.getElementType()) ||
+        payload.getElementType().getIntOrFloatBitWidth() != storage.getWidth())
+      return mlir::failure();
+    if (!llvm::all_of(payload.getValues<llvm::APInt>(),
+                      [&](const llvm::APInt &zp) { return zp == lowest; }))
+      return mlir::failure();
+  } else if (!storage.isUnsigned()) {
+    return mlir::failure();
+  }
+
+  mlir::DenseElementsAttr scales = tryHipConstantPayload(q.getScale());
+  if (!scales || !mlir::isa<mlir::FloatType>(scales.getElementType()))
+    return mlir::failure();
+  return mlir::success(llvm::all_of(
+      scales.getValues<llvm::APFloat>(), [](const llvm::APFloat &scale) {
+        return scale.isFiniteNonZero() && !scale.isNegative();
+      }));
+}
+
+/// The code a quantize of `scale`, `zeroPoint` and `storage` gives `value`:
+/// round to nearest even, add the zero point, saturate. Nullopt when the
+/// value or the scale is not finite or the scale is not positive.
+inline std::optional<int64_t> quantizeToCode(double value, float scale,
+                                             int64_t zeroPoint,
+                                             mlir::IntegerType storage) {
+  if (!std::isfinite(value) || !std::isfinite(scale) || !(scale > 0.0f))
+    return std::nullopt;
+  // In f32, as the quantize kernel divides.
+  float scaled = static_cast<float>(value) / scale;
+  if (!std::isfinite(scaled))
+    return std::nullopt;
+  double code = std::nearbyint(static_cast<double>(scaled)) +
+                static_cast<double>(zeroPoint);
+  unsigned width = storage.getWidth();
+  double low = storage.isUnsigned() ? 0.0 : -std::ldexp(1.0, width - 1);
+  double high = storage.isUnsigned() ? std::ldexp(1.0, width) - 1.0
+                                     : std::ldexp(1.0, width - 1) - 1.0;
+  return static_cast<int64_t>(std::clamp(code, low, high));
+}
+
+/// The fill value of a constant-mode pad as a float: its
+/// `static_constant_value`, else its constant `constant_value` operand, else
+/// 0. Nullopt when the operand is not a readable float constant of one
+/// element.
+inline std::optional<double> tryPadFillValue(mlir::hip::PadOp pad) {
+  if (mlir::Attribute attr = pad.getStaticConstantValueAttr()) {
+    auto value = mlir::dyn_cast<mlir::FloatAttr>(attr);
+    if (!value)
+      return std::nullopt;
+    return value.getValueAsDouble();
+  }
+  mlir::Value operand = pad.getConstantValue();
+  if (!operand)
+    return 0.0;
+  mlir::DenseElementsAttr payload = tryHipConstantPayload(operand);
+  if (!payload || payload.getNumElements() != 1 ||
+      !mlir::isa<mlir::FloatType>(payload.getElementType()))
+    return std::nullopt;
+  return (*payload.value_begin<llvm::APFloat>()).convertToDouble();
+}
+
+/// The code that fills the pad cells when `pad`, read by the quantize `q`,
+/// runs on the codes instead: the code `q` gives the float fill value.
+/// Nullopt when that code cannot be told or cannot be passed to the pad.
+///
+/// A pad copies its input elements and writes one value into the others, so
+/// between a dequantize and a quantize of one set of parameters the copied
+/// elements keep their codes and the pad cells get the code of the fill
+/// value. The modes other than "constant" only copy.
+inline std::optional<int64_t> tryPadFillCode(mlir::hip::PadOp pad,
+                                             mlir::hip::QuantizeLinearOp q) {
+  mlir::IntegerType storage = getQdqQuantizedElementType(q);
+  // The 8- and 16-bit storage the pad kernel copies.
+  if (!storage || (storage.getWidth() != 8 && storage.getWidth() != 16))
+    return std::nullopt;
+  if (pad.getMode() != "constant")
+    return 0;
+  std::optional<double> fill = tryPadFillValue(pad);
+  std::optional<float> scale = tryHipSplatScale(q.getScale());
+  std::optional<int64_t> zeroPoint = tryHipQdqZeropoint(q, /*absentValue=*/0);
+  if (!fill || !scale || !zeroPoint)
+    return std::nullopt;
+  std::optional<int64_t> code =
+      quantizeToCode(*fill, *scale, *zeroPoint, storage);
+  // Without a fill operand or attribute the kernel fills with 0. An operand
+  // cannot be added to a pad that has none; the attribute goes with
+  // `static_lower_pads` only.
+  if (code && *code != 0 && !pad.getConstantValue() &&
+      !pad.getStaticConstantValueAttr() && !pad.getStaticLowerPadsAttr())
+    return std::nullopt;
+  return code;
+}
+
 /// layout only moves or relabels elements, and a copy of it producing
 /// resultType can be built
+/// pool is a max pool that gives the same codes on the quantized tensor as
+/// between a dequantize and a quantize of one set of parameters, and whose
+/// lowering takes `storage`
+///
+/// A dequantize and a quantize of one scale and zero point are the same
+/// non-decreasing map and its inverse on the codes, and the maximum of a
+/// window commutes with a non-decreasing map: the largest code of a window is
+/// the code of its largest value. The integer kernel has 8- and 16-bit
+/// storage, reads no pad cell and writes 0 for a window that holds none but pad
+/// cells, where the float kernel writes the lowest float; so every window must
+/// hold an input element, which static shapes or an unpadded floor-mode pool
+/// prove.
+inline bool isMaxPoolOnCodes(mlir::hip::PoolOp pool,
+                             mlir::IntegerType storage) {
+  if (pool.getPoolMode() != mlir::hip::kPoolMax || !storage ||
+      (storage.getWidth() != 8 && storage.getWidth() != 16))
+    return false;
+  auto inputType =
+      mlir::dyn_cast<mlir::RankedTensorType>(pool.getInput().getType());
+  auto resultType =
+      mlir::dyn_cast<mlir::RankedTensorType>(pool->getResult(0).getType());
+  if (!inputType || !resultType || inputType.getRank() < 3 ||
+      resultType.getRank() != inputType.getRank())
+    return false;
+  auto values = [](mlir::ArrayAttr attr) {
+    llvm::SmallVector<int64_t> result;
+    for (mlir::Attribute element : attr)
+      result.push_back(mlir::cast<mlir::IntegerAttr>(element).getInt());
+    return result;
+  };
+  llvm::SmallVector<int64_t> pads = values(pool.getPads());
+  llvm::SmallVector<int64_t> strides = values(pool.getStrides());
+  size_t spatialRank = static_cast<size_t>(inputType.getRank()) - 2;
+  if (pads.size() != 2 * spatialRank || strides.size() != spatialRank)
+    return false;
+  if (pool.getCeilMode() == 0 &&
+      llvm::all_of(pads, [](int64_t pad) { return pad == 0; }))
+    return true;
+  // Tap k of window i of an axis reads i * stride - pad_begin + k * dilation.
+  // A window holds an input element when every axis has a tap inside the
+  // input; with a dilation the taps can straddle a short input, so each
+  // window is checked.
+  llvm::SmallVector<int64_t> kernel = values(pool.getKernelShape());
+  llvm::SmallVector<int64_t> dilations = values(pool.getDilations());
+  if (kernel.size() != spatialRank || dilations.size() != spatialRank)
+    return false;
+  for (size_t axis = 0; axis < spatialRank; ++axis) {
+    int64_t extent = inputType.getDimSize(axis + 2);
+    int64_t outputs = resultType.getDimSize(axis + 2);
+    if (mlir::ShapedType::isDynamic(extent) ||
+        mlir::ShapedType::isDynamic(outputs) || outputs < 1 ||
+        strides[axis] < 1 || dilations[axis] < 1 || kernel[axis] < 1)
+      return false;
+    for (int64_t window = 0; window < outputs; ++window) {
+      int64_t start = window * strides[axis] - pads[axis];
+      bool inside = false;
+      for (int64_t tap = 0; tap < kernel[axis] && !inside; ++tap) {
+        int64_t at = start + tap * dilations[axis];
+        inside = at >= 0 && at < extent;
+      }
+      if (!inside)
+        return false;
+    }
+  }
+  return true;
+}
+
+/// op reads a dequantize and is read by one quantize that carry every code
+/// through unchanged: the dequantized tensor is f32, which holds each 8- and
+/// 16-bit code times a scale exactly enough to round back to it (f16 does
+/// not: it has 11 significant bits and overflows at large scales), and
+/// neither end is packed int4, whose bytes hold two codes each.
+///
+/// The ops that pick an element by its value (max pool, pad fill, reduce
+/// max / min) need this on top of matching parameters. The pure layout ops
+/// keep the behaviour they had.
+inline bool readsAndWritesExactCodes(mlir::Operation *op) {
+  if (op->getNumOperands() < 2 || !op->hasOneUse())
+    return false;
+  auto dq = op->getOperand(1).getDefiningOp<mlir::hip::DequantizeLinearOp>();
+  auto q = mlir::dyn_cast<mlir::hip::QuantizeLinearOp>(
+      *op->getResult(0).user_begin());
+  if (!dq || !q || dq->hasAttr("packed_int4") || q->hasAttr("packed_int4"))
+    return false;
+  auto floatType = mlir::dyn_cast<mlir::ShapedType>(dq->getResult(0).getType());
+  return floatType && floatType.getElementType().isF32();
+}
+
+/// layout moves or relabels elements, or picks one of them in a way that
+/// commutes with quantization, and a copy of it producing resultType can be
+/// built
 inline mlir::LogicalResult
 canRequantizeLayoutOp(mlir::PatternRewriter &, mlir::PDLResultList &,
                       llvm::ArrayRef<mlir::PDLValue> args) {
@@ -462,9 +708,34 @@ canRequantizeLayoutOp(mlir::PatternRewriter &, mlir::PDLResultList &,
   // narrow integer storage, since this rewrite creates no quantized-specific
   // op or kernel. Extending the mechanism is an entry here.
   llvm::StringRef name = layout->getName().getStringRef();
-  if (name != "hip.transpose" && name != "tensor.collapse_shape" &&
-      name != "tensor.expand_shape")
+  if (auto pool = mlir::dyn_cast<mlir::hip::PoolOp>(layout)) {
+    // Not a layout op: it picks the largest element of each window, which
+    // is the element with the largest code (see isMaxPoolOnCodes).
+    if (!readsAndWritesExactCodes(layout) ||
+        !isMaxPoolOnCodes(pool, mlir::dyn_cast<mlir::IntegerType>(
+                                    resultType.getElementType())))
+      return mlir::failure();
+  } else if (auto pad = mlir::dyn_cast<mlir::hip::PadOp>(layout)) {
+    // Copies elements and fills the rest with one value, which becomes a
+    // code; the quantize that reads the pad supplies the parameters.
+    auto q = pad->hasOneUse() ? mlir::dyn_cast<mlir::hip::QuantizeLinearOp>(
+                                    *pad->getResult(0).user_begin())
+                              : mlir::hip::QuantizeLinearOp();
+    if (!q || !readsAndWritesExactCodes(layout) || !tryPadFillCode(pad, q))
+      return mlir::failure();
+  } else if (name == "hip.reduce_max" || name == "hip.reduce_min") {
+    // Not layout ops: they pick the largest or smallest element of each
+    // slice, which is the element with the largest or smallest code. The
+    // reduce kernels compare 8- and 16-bit storage in its own type.
+    auto storage =
+        mlir::dyn_cast<mlir::IntegerType>(resultType.getElementType());
+    if (!storage || (storage.getWidth() != 8 && storage.getWidth() != 16) ||
+        !readsAndWritesExactCodes(layout))
+      return mlir::failure();
+  } else if (name != "hip.transpose" && name != "tensor.collapse_shape" &&
+             name != "tensor.expand_shape") {
     return mlir::failure();
+  }
 
   // A DPS op's init decides its result type, so a retyped result needs a
   // retyped init and the existing one supplies the extents. Ops outside DPS
@@ -682,12 +953,59 @@ createRequantizedLayoutOp(mlir::PatternRewriter &rewriter,
   // else the op carries describes the layout -- a permutation, a reassociation,
   // an output extent -- and the rewrite moves the same elements, so all of it
   // carries over untouched.
-  results.push_back(rebuildOnInputValue(rewriter, layout, dq.getResult(0),
-                                        dq.getInput(), newInit, resultType));
+  mlir::Value rebuilt = rebuildOnInputValue(rewriter, layout, dq.getResult(0),
+                                            dq.getInput(), newInit, resultType);
+  // A constant-mode pad fills with the code of its float fill value.
+  auto oldPad = mlir::dyn_cast<mlir::hip::PadOp>(layout);
+  auto newPad = rebuilt.getDefiningOp<mlir::hip::PadOp>();
+  if (oldPad && newPad && oldPad.getMode() == "constant") {
+    auto storage = mlir::cast<mlir::IntegerType>(resultType.getElementType());
+    int64_t code =
+        *tryPadFillCode(oldPad, mlir::cast<mlir::hip::QuantizeLinearOp>(q));
+    llvm::APInt bits = llvm::APInt(64, static_cast<uint64_t>(code),
+                                   /*isSigned=*/true)
+                           .trunc(storage.getWidth());
+    if (mlir::Value operand = oldPad.getConstantValue()) {
+      auto operandType = mlir::cast<mlir::RankedTensorType>(operand.getType());
+      auto codeType = operandType.clone(storage);
+      // In front of the pad that reads it.
+      mlir::OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPoint(newPad);
+      mlir::Value codeValue = mlir::hip::ConstantOp::create(
+                                  rewriter, layout->getLoc(), codeType,
+                                  mlir::DenseElementsAttr::get(codeType, bits))
+                                  .getResult();
+      newPad.getConstantValueMutable().assign(codeValue);
+    }
+    if (oldPad.getStaticConstantValueAttr() ||
+        (!oldPad.getConstantValue() && oldPad.getStaticLowerPadsAttr() &&
+         code != 0))
+      newPad.setStaticConstantValueAttr(mlir::IntegerAttr::get(storage, bits));
+  }
+  results.push_back(rebuilt);
   return mlir::success();
 }
 
 /// op's `name` attribute as a signless i64 attribute, defaultValue when absent
+/// a copy of q that quantizes x instead of q's input
+inline mlir::LogicalResult
+createHipQuantizeOf(mlir::PatternRewriter &rewriter,
+                    mlir::PDLResultList &results,
+                    llvm::ArrayRef<mlir::PDLValue> args) {
+  if (args.size() != 2)
+    return mlir::failure();
+  auto q = mlir::dyn_cast_or_null<mlir::hip::QuantizeLinearOp>(
+      args[0].dyn_cast<mlir::Operation *>());
+  mlir::Value x = args[1].dyn_cast<mlir::Value>();
+  if (!q || !x || x.getType() != q.getInput().getType())
+    return mlir::failure();
+  rewriter.setInsertionPoint(q);
+  auto copy = mlir::cast<mlir::hip::QuantizeLinearOp>(rewriter.clone(*q));
+  copy.getInputMutable().assign(x);
+  results.push_back(copy->getResult(0));
+  return mlir::success();
+}
+
 inline mlir::LogicalResult
 extractHipIntAttr(mlir::PatternRewriter &rewriter, mlir::PDLResultList &results,
                   llvm::ArrayRef<mlir::PDLValue> args) {
@@ -789,6 +1107,554 @@ extractHipQdqZeropoint(mlir::PatternRewriter &rewriter,
   results.push_back(rewriter.getI64IntegerAttr(*zeropoint));
   return mlir::success();
 }
+/// The scale or zero point with which a dequantize also does an elementwise
+/// op of its result with a constant
+struct FoldedDequantizeOperand {
+  bool isScale;
+  mlir::DenseElementsAttr value;
+};
+
+/// binop is `dq * k`, `k * dq`, `dq / k`, `dq + k`, `k + dq` or `dq - k` with
+/// k one constant value for every element and a result of dq's type; for a
+/// mul, k may also be the `hip.reciprocal` of such a constant, which is how a
+/// Div by a constant arrives. Since
+/// `(x - z) * s * k == (x - z) * (s * k)`, a mul or div by a positive k
+/// becomes the scale; since `(x - z) * s + m * s == (x - (z - m)) * s`, an add
+/// or sub of a whole number m of quantization steps becomes the zero point,
+/// when the new zero point is still a code of the storage type. nullopt for
+/// anything else
+inline std::optional<FoldedDequantizeOperand>
+foldScalarIntoDequantize(mlir::hip::DequantizeLinearOp dq,
+                         mlir::Operation *binop, mlir::Value k) {
+  if (!dq || !binop || !k || binop->getNumResults() != 1)
+    return std::nullopt;
+  // A k that broadcasts dq's result to a larger tensor is more than a change
+  // of the parameters.
+  if (binop->getResult(0).getType() != dq->getResult(0).getType())
+    return std::nullopt;
+
+  bool scales = false;
+  bool inverse = false;
+  if (mlir::isa<mlir::hip::MulOp>(binop)) {
+    scales = true;
+  } else if (auto div = mlir::dyn_cast<mlir::hip::DivOp>(binop)) {
+    if (div.getRhs() != k)
+      return std::nullopt;
+    scales = true;
+    inverse = true;
+  } else if (auto sub = mlir::dyn_cast<mlir::hip::SubOp>(binop)) {
+    if (sub.getRhs() != k)
+      return std::nullopt;
+    inverse = true;
+  } else if (!mlir::isa<mlir::hip::AddOp>(binop)) {
+    return std::nullopt;
+  }
+
+  // A mul by the reciprocal of a constant is a div by it.
+  if (auto reciprocal =
+          mlir::dyn_cast_or_null<mlir::hip::ReciprocalOp>(k.getDefiningOp())) {
+    if (!mlir::isa<mlir::hip::MulOp>(binop))
+      return std::nullopt;
+    k = reciprocal.getX();
+    inverse = true;
+  }
+  mlir::DenseElementsAttr constant = tryHipConstantPayload(k);
+  if (!constant || !constant.isSplat() ||
+      !mlir::isa<mlir::FloatType>(constant.getElementType()))
+    return std::nullopt;
+  llvm::APFloat value = constant.getSplatValue<llvm::APFloat>();
+  mlir::DenseElementsAttr scale = tryHipConstantPayload(dq.getScale());
+  if (!scale || !mlir::isa<mlir::FloatType>(scale.getElementType()) ||
+      !mlir::isa<mlir::RankedTensorType>(scale.getType()))
+    return std::nullopt;
+
+  if (scales) {
+    // A negative factor would give a negative scale, which the quantized
+    // patterns that read the scale later do not expect.
+    if (!value.isFiniteNonZero() || value.isNegative())
+      return std::nullopt;
+    bool losesInfo = false;
+    llvm::APFloat factor = value;
+    factor.convert(
+        mlir::cast<mlir::FloatType>(scale.getElementType()).getFloatSemantics(),
+        llvm::APFloat::rmNearestTiesToEven, &losesInfo);
+    llvm::SmallVector<llvm::APFloat> folded;
+    for (llvm::APFloat entry : scale.getValues<llvm::APFloat>()) {
+      if (!entry.isFiniteNonZero())
+        return std::nullopt;
+      if (inverse)
+        entry.divide(factor, llvm::APFloat::rmNearestTiesToEven);
+      else
+        entry.multiply(factor, llvm::APFloat::rmNearestTiesToEven);
+      if (!entry.isFiniteNonZero() || entry.isDenormal())
+        return std::nullopt;
+      folded.push_back(entry);
+    }
+    return FoldedDequantizeOperand{
+        true, mlir::DenseElementsAttr::get(scale.getType(), folded)};
+  }
+
+  // The zero point of a packed 4-bit source is packed too, and an absent one
+  // has no constant to replace.
+  mlir::DenseElementsAttr zeroPoint = tryHipConstantPayload(dq.getZeroPoint());
+  mlir::IntegerType storage = getQdqQuantizedElementType(dq);
+  if (dq.getPackedInt4() || !zeroPoint || !storage || !value.isFinite() ||
+      !mlir::isa<mlir::IntegerType>(zeroPoint.getElementType()) ||
+      zeroPoint.getElementType().getIntOrFloatBitWidth() !=
+          storage.getWidth() ||
+      storage.getWidth() > 32 ||
+      !mlir::isa<mlir::RankedTensorType>(zeroPoint.getType()) ||
+      zeroPoint.getNumElements() != scale.getNumElements())
+    return std::nullopt;
+  int64_t lowest =
+      storage.isUnsigned() ? 0 : -(int64_t(1) << (storage.getWidth() - 1));
+  int64_t highest = storage.isUnsigned()
+                        ? (int64_t(1) << storage.getWidth()) - 1
+                        : (int64_t(1) << (storage.getWidth() - 1)) - 1;
+  llvm::SmallVector<llvm::APInt> folded;
+  auto zeroPoints = zeroPoint.getValues<llvm::APInt>();
+  for (auto [index, entry] :
+       llvm::enumerate(scale.getValues<llvm::APFloat>())) {
+    if (!entry.isFiniteNonZero())
+      return std::nullopt;
+    double step = entry.convertToDouble();
+    double steps = std::nearbyint(value.convertToDouble() / step);
+    if (!(std::abs(steps) <= double(int64_t(1) << 32)))
+      return std::nullopt;
+    // k has to be that many steps exactly: a rest would be lost.
+    bool losesInfo = false;
+    llvm::APFloat product(steps * step);
+    product.convert(value.getSemantics(), llvm::APFloat::rmNearestTiesToEven,
+                    &losesInfo);
+    if (!product.bitwiseIsEqual(value))
+      return std::nullopt;
+    const llvm::APInt &raw = zeroPoints[index];
+    int64_t current = storage.isUnsigned()
+                          ? static_cast<int64_t>(raw.getZExtValue())
+                          : raw.getSExtValue();
+    int64_t moved = inverse ? current + static_cast<int64_t>(steps)
+                            : current - static_cast<int64_t>(steps);
+    if (moved < lowest || moved > highest)
+      return std::nullopt;
+    folded.push_back(
+        llvm::APInt(64, static_cast<uint64_t>(moved), /*isSigned=*/true)
+            .trunc(storage.getWidth()));
+  }
+  return FoldedDequantizeOperand{
+      false, mlir::DenseElementsAttr::get(zeroPoint.getType(), folded)};
+}
+
+inline mlir::LogicalResult
+canFoldScalarIntoDequantize(mlir::PatternRewriter &, mlir::PDLResultList &,
+                            llvm::ArrayRef<mlir::PDLValue> args) {
+  if (args.size() != 3)
+    return mlir::failure();
+  return mlir::success(
+      foldScalarIntoDequantize(
+          mlir::dyn_cast_or_null<mlir::hip::DequantizeLinearOp>(
+              args[0].dyn_cast<mlir::Operation *>()),
+          args[1].dyn_cast<mlir::Operation *>(),
+          args[2].dyn_cast<mlir::Value>())
+          .has_value());
+}
+
+/// a copy of dq whose scale or zero point also does binop with k
+inline mlir::LogicalResult
+createDequantizeWithScalar(mlir::PatternRewriter &rewriter,
+                           mlir::PDLResultList &results,
+                           llvm::ArrayRef<mlir::PDLValue> args) {
+  if (args.size() != 3)
+    return mlir::failure();
+  auto dq = mlir::dyn_cast_or_null<mlir::hip::DequantizeLinearOp>(
+      args[0].dyn_cast<mlir::Operation *>());
+  auto *binop = args[1].dyn_cast<mlir::Operation *>();
+  std::optional<FoldedDequantizeOperand> folded =
+      foldScalarIntoDequantize(dq, binop, args[2].dyn_cast<mlir::Value>());
+  if (!folded)
+    return mlir::failure();
+  rewriter.setInsertionPoint(binop);
+  mlir::Value constant =
+      mlir::hip::ConstantOp::create(
+          rewriter, binop->getLoc(),
+          mlir::cast<mlir::RankedTensorType>(folded->value.getType()),
+          folded->value)
+          .getResult();
+  auto copy = mlir::cast<mlir::hip::DequantizeLinearOp>(rewriter.clone(*dq));
+  if (folded->isScale)
+    copy.getScaleMutable().assign(constant);
+  else
+    copy.getZeroPointMutable().assign(constant);
+  results.push_back(copy->getResult(0));
+  return mlir::success();
+}
+
+//===----------------------------------------------------------------------===//
+// Quantized I/O of a float kernel (QdqKernelIo.pdll)
+//===----------------------------------------------------------------------===//
+
+/// op has a kernel that takes quantized I/O (it declares Hip_QdqIoAttrs and
+/// its lowering and runtime read them), and this instance of it is one the
+/// kernel handles. Adding an op to the mechanism is one entry here, next to
+/// the kernel and lowering change.
+inline bool hasQdqIoKernel(mlir::Operation *op) {
+  // Softmax over the last dim: every form the float op takes, except the
+  // log softmax, which has no kernel with quantized I/O.
+  if (auto softmax = mlir::dyn_cast<mlir::hip::MiopenSoftmaxOp>(op)) {
+    if (softmax.getLogOutput())
+      return false;
+    auto type =
+        mlir::dyn_cast<mlir::RankedTensorType>(softmax.getInput().getType());
+    return softmax.getAxis() == -1 ||
+           (type && softmax.getAxis() == type.getRank() - 1);
+  }
+  // A window pool of any mode with the pooled values as its one output: the
+  // float kernels reduce each window, so average, max and Lp all apply. (A
+  // max pool between matching parameters could also compare the codes; this
+  // form does not need them to match.)
+  if (auto pool = mlir::dyn_cast<mlir::hip::PoolOp>(op))
+    return pool.getOutputs().size() == 1;
+  // A layer norm that writes the normalized rows only. Scale and bias stay
+  // float; the kernel reads them as fp32.
+  if (auto norm = mlir::dyn_cast<mlir::hip::LayerNormOp>(op)) {
+    auto isF32 = [](mlir::Value value) {
+      auto type = mlir::dyn_cast<mlir::ShapedType>(value.getType());
+      return type && type.getElementType().isF32();
+    };
+    return norm.getOutputs().size() == 1 && isF32(norm.getScale()) &&
+           (!norm.getBias() || isF32(norm.getBias()));
+  }
+  // Instance and group norm, channels first or last, with or without the
+  // fused SiLU: the kernels read scale and bias as fp32. A group norm with a
+  // residual or with another activation has the float kernel only.
+  auto isF32 = [](mlir::Value value) {
+    auto type = mlir::dyn_cast<mlir::ShapedType>(value.getType());
+    return type && type.getElementType().isF32();
+  };
+  if (auto norm = mlir::dyn_cast<mlir::hip::InstanceNormOp>(op))
+    return isF32(norm.getScale()) && isF32(norm.getBias());
+  if (auto norm = mlir::dyn_cast<mlir::hip::GroupNormOp>(op))
+    return !norm.getResidual() && norm.getActivation() <= 1 &&
+           isF32(norm.getScale()) && isF32(norm.getBias());
+  if (auto norm = mlir::dyn_cast<mlir::hip::BatchNormOp>(op))
+    return isF32(norm.getScale()) && isF32(norm.getBias()) &&
+           isF32(norm.getMean()) && isF32(norm.getVariance());
+  // A sum or a mean over given axes: the kernel adds the codes of a slice as
+  // integers and converts once. With empty axes and noop_with_empty_axes the
+  // reduction is an identity, which is left to the other Q/DQ patterns.
+  if (mlir::isa<mlir::hip::ReduceSumOp, mlir::hip::ReduceMeanOp>(op)) {
+    auto axesType =
+        mlir::dyn_cast<mlir::ShapedType>(op->getOperand(2).getType());
+    auto noop = mlir::dyn_cast_or_null<mlir::IntegerAttr>(
+        op->getAttr("noop_with_empty_axes"));
+    return axesType && axesType.hasStaticShape() &&
+           !(axesType.getNumElements() == 0 && noop && noop.getInt() != 0);
+  }
+  return false;
+}
+
+/// op has a kernel that takes two quantized data inputs (operands 1 and 2,
+/// Hip_QdqSecondInputAttrs), and this instance of it is one the kernel
+/// handles.
+inline bool hasTwoInputQdqIoKernel(mlir::Operation *op) {
+  // The residual layer norm that writes the normalized rows only, with fp32
+  // gamma, beta and bias.
+  if (auto norm = mlir::dyn_cast<mlir::hip::SkipLayerNormOp>(op)) {
+    auto isF32 = [](mlir::Value value) {
+      auto type = mlir::dyn_cast<mlir::ShapedType>(value.getType());
+      return type && type.getElementType().isF32();
+    };
+    return norm.getOutputs().size() == 1 && isF32(norm.getGamma()) &&
+           (!norm.getBeta() || isF32(norm.getBeta())) &&
+           (!norm.getBias() || isF32(norm.getBias()));
+  }
+  return false;
+}
+
+/// dq is a dequantize a kernel can do itself when it reads `storage`: per
+/// tensor, unpacked, to f32, with a positive finite scale and a readable
+/// zero point.
+inline bool isQdqKernelInput(mlir::hip::DequantizeLinearOp dq,
+                             mlir::IntegerType storage) {
+  if (!dq || getQdqQuantizedElementType(dq) != storage ||
+      dq.getBlockSize() != 0 || dq->hasAttr("packed_int4"))
+    return false;
+  auto type =
+      mlir::dyn_cast<mlir::RankedTensorType>(dq->getResult(0).getType());
+  std::optional<float> scale = tryHipSplatScale(dq.getScale());
+  return type && type.getElementType().isF32() && scale &&
+         std::isfinite(*scale) && *scale > 0.0f &&
+         tryHipQdqZeropoint(dq, /*absentValue=*/0).has_value();
+}
+
+/// op and q are a float op with one result, read once, and the quantize of
+/// it that op's kernel can do itself: per tensor, saturating, unpacked, with
+/// a positive finite scale, a readable zero point, 8- or 16-bit storage and
+/// the shape op writes. Returns that storage type, or null.
+inline mlir::IntegerType getQdqKernelOutput(mlir::Operation *op,
+                                            mlir::hip::QuantizeLinearOp q) {
+  if (!op || !q || op->getNumResults() != 1 || !op->getResult(0).hasOneUse() ||
+      mlir::hip::getQdqIo(op))
+    return {};
+  auto dps = mlir::dyn_cast<mlir::DestinationStyleOpInterface>(op);
+  if (!dps || dps.getNumDpsInits() != 1)
+    return {};
+  mlir::IntegerType storage = getQdqQuantizedElementType(q);
+  // The kernels divide in fp32, which is what an unset `precision` (0) or
+  // an explicit FLOAT (1, the ONNX TensorProto enum) asks for; the quantize
+  // kernel takes the same two.
+  if (!storage || !mlir::hip::isQdqIoStorageType(storage) ||
+      q.getBlockSize() != 0 || q.getSaturate() == 0 ||
+      (q.getPrecision() != 0 && q.getPrecision() != 1) ||
+      q->hasAttr("packed_int4"))
+    return {};
+  auto floatType =
+      mlir::dyn_cast<mlir::RankedTensorType>(op->getResult(0).getType());
+  auto quantizedType =
+      mlir::dyn_cast<mlir::RankedTensorType>(q->getResult(0).getType());
+  std::optional<float> scale = tryHipSplatScale(q.getScale());
+  if (!floatType || !quantizedType || !floatType.getElementType().isF32() ||
+      floatType.getShape() != quantizedType.getShape() ||
+      !isBuildableInit(quantizedType, dps.getDpsInits()[0]) || !scale ||
+      !std::isfinite(*scale) || *scale <= 0.0f ||
+      !tryHipQdqZeropoint(q, /*absentValue=*/0))
+    return {};
+  return storage;
+}
+
+/// The kernel of a quantized sum or mean adds the codes as integers, which is
+/// exact, where the float chain rounds in fp32. This tells whether the two
+/// agree: static, non-empty shapes; no dequantized value and no sum of a
+/// slice near the fp32 range; and the fp32 rounding of the float chain's sum
+/// below a quarter of an output code, so that the chain is not what decides
+/// the code away from a tie. The float kernel adds the n terms of a slice in
+/// a block of up to 256 threads, each thread its share one after the other,
+/// and then the threads' sums pairwise; a term goes through at most that many
+/// additions, each taken as a rounding of the sum's largest value, and two
+/// more for the dequantize and the division.
+inline bool qdqReductionMatchesFloatChain(mlir::hip::DequantizeLinearOp dq,
+                                          mlir::hip::QuantizeLinearOp q,
+                                          bool mean) {
+  std::optional<float> inScale = tryHipSplatScale(dq.getScale());
+  std::optional<float> outScale = tryHipSplatScale(q.getScale());
+  auto inType = mlir::dyn_cast<mlir::ShapedType>(dq->getResult(0).getType());
+  auto outType = mlir::dyn_cast<mlir::ShapedType>(q->getResult(0).getType());
+  mlir::IntegerType storage = getQdqQuantizedElementType(dq);
+  if (!inScale || !outScale || !inType || !outType || !storage ||
+      !inType.hasStaticShape() || !outType.hasStaticShape() ||
+      inType.getNumElements() <= 0 || outType.getNumElements() <= 0 ||
+      !(*outScale > 0.0f))
+    return false;
+  double terms = static_cast<double>(inType.getNumElements()) /
+                 static_cast<double>(outType.getNumElements());
+  // A code is at most 2^width away from its zero point.
+  double largest = std::ldexp(1.0, static_cast<int>(storage.getWidth())) *
+                   static_cast<double>(*inScale);
+  double largestSum = largest * terms;
+  if (!(largestSum < static_cast<double>(std::numeric_limits<float>::max())))
+    return false;
+  double block = 1.0;
+  while (block < terms && block < 256.0)
+    block *= 2.0;
+  double roundings = std::ceil(terms / block) + std::log2(block) + 2.0;
+  double error =
+      roundings * std::ldexp(1.0, -24) * (mean ? largest : largestSum);
+  return error < 0.25 * static_cast<double>(*outScale);
+}
+
+/// dq, op and q are a dequantize, a float op and a quantize that op's kernel
+/// computes on its own with quantized I/O: per-tensor parameters, one 8- or
+/// 16-bit storage type on both ends, the dequantized tensor in f32 as op's
+/// data input (operand 1, behind the context) and nowhere else, and one
+/// result of the shape the quantize writes.
+inline mlir::LogicalResult
+canFuseQdqIntoKernel(mlir::PatternRewriter &, mlir::PDLResultList &,
+                     llvm::ArrayRef<mlir::PDLValue> args) {
+  if (args.size() != 3)
+    return mlir::failure();
+  auto dq = mlir::dyn_cast_or_null<mlir::hip::DequantizeLinearOp>(
+      args[0].dyn_cast<mlir::Operation *>());
+  auto *op = args[1].dyn_cast<mlir::Operation *>();
+  auto q = mlir::dyn_cast_or_null<mlir::hip::QuantizeLinearOp>(
+      args[2].dyn_cast<mlir::Operation *>());
+  if (!dq || !op || !q || !hasQdqIoKernel(op))
+    return mlir::failure();
+  // The float tensor is the data input only: as a second operand (a weight,
+  // an init) it would still be needed in float.
+  mlir::Value dequantized = dq.getResult(0);
+  if (op->getNumOperands() < 2 || op->getOperand(1) != dequantized ||
+      llvm::count(op->getOperands(), dequantized) != 1)
+    return mlir::failure();
+  if (mlir::isa<mlir::hip::ReduceSumOp, mlir::hip::ReduceMeanOp>(op) &&
+      !qdqReductionMatchesFloatChain(dq, q,
+                                     mlir::isa<mlir::hip::ReduceMeanOp>(op)))
+    return mlir::failure();
+  mlir::IntegerType storage = getQdqKernelOutput(op, q);
+  return mlir::success(storage && isQdqKernelInput(dq, storage));
+}
+
+/// The same for an op with two quantized data inputs: dqA feeds operand 1,
+/// dqB operand 2, each nowhere else in op, and the three ends share one
+/// storage type. The two inputs keep their own parameters.
+inline mlir::LogicalResult
+canFuseTwoInputQdqIntoKernel(mlir::PatternRewriter &, mlir::PDLResultList &,
+                             llvm::ArrayRef<mlir::PDLValue> args) {
+  if (args.size() != 4)
+    return mlir::failure();
+  auto dqA = mlir::dyn_cast_or_null<mlir::hip::DequantizeLinearOp>(
+      args[0].dyn_cast<mlir::Operation *>());
+  auto dqB = mlir::dyn_cast_or_null<mlir::hip::DequantizeLinearOp>(
+      args[1].dyn_cast<mlir::Operation *>());
+  auto *op = args[2].dyn_cast<mlir::Operation *>();
+  auto q = mlir::dyn_cast_or_null<mlir::hip::QuantizeLinearOp>(
+      args[3].dyn_cast<mlir::Operation *>());
+  if (!dqA || !dqB || !op || !q || !hasTwoInputQdqIoKernel(op))
+    return mlir::failure();
+  mlir::Value a = dqA.getResult(0);
+  mlir::Value b = dqB.getResult(0);
+  if (a == b || op->getNumOperands() < 3 || op->getOperand(1) != a ||
+      op->getOperand(2) != b || llvm::count(op->getOperands(), a) != 1 ||
+      llvm::count(op->getOperands(), b) != 1)
+    return mlir::failure();
+  mlir::IntegerType storage = getQdqKernelOutput(op, q);
+  return mlir::success(storage && isQdqKernelInput(dqA, storage) &&
+                       isQdqKernelInput(dqB, storage));
+}
+
+/// a copy of op that reads dq's quantized input, writes q's result type and
+/// carries the parameters of the two as its qdq_* attributes
+inline mlir::LogicalResult
+createQdqKernelOp(mlir::PatternRewriter &rewriter, mlir::PDLResultList &results,
+                  llvm::ArrayRef<mlir::PDLValue> args) {
+  // Guarded by CanFuseQdqIntoKernel, so the casts and the readers hold.
+  auto dq = mlir::cast<mlir::hip::DequantizeLinearOp>(
+      args[0].dyn_cast<mlir::Operation *>());
+  auto *op = args[1].dyn_cast<mlir::Operation *>();
+  auto q = mlir::cast<mlir::hip::QuantizeLinearOp>(
+      args[2].dyn_cast<mlir::Operation *>());
+  auto resultType =
+      mlir::cast<mlir::RankedTensorType>(q->getResult(0).getType());
+  auto dps = mlir::cast<mlir::DestinationStyleOpInterface>(op);
+
+  // Everything else the op carries describes the computation, which stays
+  // the same.
+  mlir::Value newInit =
+      buildInitValue(rewriter, resultType, dps.getDpsInits()[0]);
+  mlir::Value fused = rebuildOnInputValue(rewriter, op, dq.getResult(0),
+                                          dq.getInput(), newInit, resultType);
+  mlir::hip::setQdqIo(fused.getDefiningOp(),
+                      {*tryHipSplatScale(dq.getScale()),
+                       *tryHipQdqZeropoint(dq, /*absentValue=*/0),
+                       *tryHipSplatScale(q.getScale()),
+                       *tryHipQdqZeropoint(q, /*absentValue=*/0)});
+  results.push_back(fused);
+  return mlir::success();
+}
+
+/// dq, pool and q are a dequantize, an average hip.global_pool and a
+/// quantize that hip.reduce_mean over the spatial dims computes with
+/// quantized I/O. The default flow reaches this pass with the op as
+/// converted (its canonicalization to hip.reduce_mean has not run).
+inline mlir::LogicalResult
+canFuseQdqGlobalAveragePool(mlir::PatternRewriter &, mlir::PDLResultList &,
+                            llvm::ArrayRef<mlir::PDLValue> args) {
+  if (args.size() != 3)
+    return mlir::failure();
+  auto dq = mlir::dyn_cast_or_null<mlir::hip::DequantizeLinearOp>(
+      args[0].dyn_cast<mlir::Operation *>());
+  auto pool = mlir::dyn_cast_or_null<mlir::hip::GlobalPoolOp>(
+      args[1].dyn_cast<mlir::Operation *>());
+  auto q = mlir::dyn_cast_or_null<mlir::hip::QuantizeLinearOp>(
+      args[2].dyn_cast<mlir::Operation *>());
+  if (!dq || !pool || !q || pool.getInput() != dq.getResult(0))
+    return mlir::failure();
+  auto inputType =
+      mlir::dyn_cast<mlir::RankedTensorType>(pool.getInput().getType());
+  // Mode 0 is the average (HIPDNN_EP_GLOBAL_POOL_AVERAGE).
+  if (pool.getMode() != 0 || !inputType || inputType.getRank() < 3)
+    return mlir::failure();
+  mlir::IntegerType storage = getQdqKernelOutput(pool, q);
+  return mlir::success(storage && isQdqKernelInput(dq, storage) &&
+                       qdqReductionMatchesFloatChain(dq, q, /*mean=*/true));
+}
+
+/// hip.reduce_mean over the spatial dims of dq's quantized input, which stay
+/// in the result with extent 1, with the parameters of dq and q as its qdq_*
+/// attributes
+inline mlir::LogicalResult
+createQdqGlobalAverageMean(mlir::PatternRewriter &rewriter,
+                           mlir::PDLResultList &results,
+                           llvm::ArrayRef<mlir::PDLValue> args) {
+  // Guarded by CanFuseQdqGlobalAveragePool.
+  auto dq = mlir::cast<mlir::hip::DequantizeLinearOp>(
+      args[0].dyn_cast<mlir::Operation *>());
+  auto pool = mlir::cast<mlir::hip::GlobalPoolOp>(
+      args[1].dyn_cast<mlir::Operation *>());
+  auto q = mlir::cast<mlir::hip::QuantizeLinearOp>(
+      args[2].dyn_cast<mlir::Operation *>());
+  auto resultType =
+      mlir::cast<mlir::RankedTensorType>(q->getResult(0).getType());
+  int64_t rank =
+      mlir::cast<mlir::RankedTensorType>(pool.getInput().getType()).getRank();
+  llvm::SmallVector<int64_t> spatial;
+  for (int64_t axis : llvm::seq<int64_t>(2, rank))
+    spatial.push_back(axis);
+  auto axesType = mlir::RankedTensorType::get(
+      {static_cast<int64_t>(spatial.size())}, rewriter.getI64Type());
+  mlir::Value axes = mlir::hip::ConstantOp::create(
+                         rewriter, pool->getLoc(), axesType,
+                         mlir::DenseElementsAttr::get(
+                             axesType, llvm::ArrayRef<int64_t>(spatial)))
+                         .getResult();
+  auto mean = mlir::hip::ReduceMeanOp::create(
+      rewriter, pool->getLoc(), mlir::TypeRange{resultType}, pool.getCtx(),
+      dq.getInput(), axes,
+      buildInitValue(rewriter, resultType, pool.getOutput()),
+      rewriter.getI64IntegerAttr(/*keepdims=*/1),
+      rewriter.getI64IntegerAttr(/*noop_with_empty_axes=*/0),
+      rewriter.getDenseI64ArrayAttr(spatial));
+  mlir::hip::setQdqIo(mean.getOperation(),
+                      {*tryHipSplatScale(dq.getScale()),
+                       *tryHipQdqZeropoint(dq, /*absentValue=*/0),
+                       *tryHipSplatScale(q.getScale()),
+                       *tryHipQdqZeropoint(q, /*absentValue=*/0)});
+  results.push_back(mean.getResult(0));
+  return mlir::success();
+}
+
+/// the same for two quantized inputs: the copy reads the inputs of dqA and
+/// dqB and also carries dqB's parameters (qdq_input2_*)
+inline mlir::LogicalResult
+createTwoInputQdqKernelOp(mlir::PatternRewriter &rewriter,
+                          mlir::PDLResultList &results,
+                          llvm::ArrayRef<mlir::PDLValue> args) {
+  // Guarded by CanFuseTwoInputQdqIntoKernel.
+  auto dqA = mlir::cast<mlir::hip::DequantizeLinearOp>(
+      args[0].dyn_cast<mlir::Operation *>());
+  auto dqB = mlir::cast<mlir::hip::DequantizeLinearOp>(
+      args[1].dyn_cast<mlir::Operation *>());
+  auto *op = args[2].dyn_cast<mlir::Operation *>();
+  auto q = mlir::cast<mlir::hip::QuantizeLinearOp>(
+      args[3].dyn_cast<mlir::Operation *>());
+  auto resultType =
+      mlir::cast<mlir::RankedTensorType>(q->getResult(0).getType());
+  auto dps = mlir::cast<mlir::DestinationStyleOpInterface>(op);
+
+  mlir::Value newInit =
+      buildInitValue(rewriter, resultType, dps.getDpsInits()[0]);
+  mlir::Value fused = rebuildOnInputValue(rewriter, op, dqA.getResult(0),
+                                          dqA.getInput(), newInit, resultType);
+  mlir::Operation *fusedOp = fused.getDefiningOp();
+  fusedOp->setOperand(2, dqB.getInput());
+  mlir::hip::setQdqIo(fusedOp, {*tryHipSplatScale(dqA.getScale()),
+                                *tryHipQdqZeropoint(dqA, /*absentValue=*/0),
+                                *tryHipSplatScale(q.getScale()),
+                                *tryHipQdqZeropoint(q, /*absentValue=*/0)});
+  mlir::hip::setQdqSecondInput(fusedOp,
+                               {*tryHipSplatScale(dqB.getScale()),
+                                *tryHipQdqZeropoint(dqB, /*absentValue=*/0)});
+  results.push_back(fused);
+  return mlir::success();
+}
 
 //===----------------------------------------------------------------------===//
 // Driver
@@ -837,6 +1703,28 @@ inline void registerNativeHelpers(mlir::PDLPatternModule &pdlPatterns) {
                                          canRequantizeLayoutOp);
   pdlPatterns.registerRewriteFunction("CreateRequantizedLayoutOp",
                                       createRequantizedLayoutOp);
+  pdlPatterns.registerConstraintFunction("IsHipReluOf", isHipReluOf);
+  pdlPatterns.registerConstraintFunction(
+      "QuantizeSaturatesNegativesToZeropoint",
+      quantizeSaturatesNegativesToZeropoint);
+  pdlPatterns.registerRewriteFunction("CreateHipQuantizeOf",
+                                      createHipQuantizeOf);
+  pdlPatterns.registerConstraintFunction("CanFoldScalarIntoDequantize",
+                                         canFoldScalarIntoDequantize);
+  pdlPatterns.registerRewriteFunction("CreateDequantizeWithScalar",
+                                      createDequantizeWithScalar);
+
+  pdlPatterns.registerConstraintFunction("CanFuseQdqIntoKernel",
+                                         canFuseQdqIntoKernel);
+  pdlPatterns.registerRewriteFunction("CreateQdqKernelOp", createQdqKernelOp);
+  pdlPatterns.registerConstraintFunction("CanFuseQdqGlobalAveragePool",
+                                         canFuseQdqGlobalAveragePool);
+  pdlPatterns.registerRewriteFunction("CreateQdqGlobalAverageMean",
+                                      createQdqGlobalAverageMean);
+  pdlPatterns.registerConstraintFunction("CanFuseTwoInputQdqIntoKernel",
+                                         canFuseTwoInputQdqIntoKernel);
+  pdlPatterns.registerRewriteFunction("CreateTwoInputQdqKernelOp",
+                                      createTwoInputQdqKernelOp);
 
   registerTransposeRemovalHelpers(pdlPatterns);
 }
@@ -865,19 +1753,32 @@ constexpr unsigned kGeluFusionBenefit = 2;
 /// divide.
 constexpr unsigned kBatchNormFusionBenefit = 2;
 
-/// The only pattern rooted at `hip.linear_attention`.
+/// Patterns rooted at `hip.linear_attention` rewrite disjoint operands and
+/// compose in either order.
 constexpr unsigned kLinearAttentionGroupFoldBenefit = 1;
+constexpr unsigned kLinearAttentionCastFoldBenefit = 1;
 
-/// The only pattern rooted at `hip.miopen.softmax`.
+/// The only pattern rooted at `hip.pad`.
+constexpr unsigned kPadPadFusionBenefit = 1;
+
+/// Both rooted at `hip.miopen.softmax`, but no softmax satisfies both: the
+/// scaled masked softmax fusion needs the `hip.where` frame mask in front of
+/// it, the decomposed attention fusion an unmasked `hip.matmul`.
 constexpr unsigned kScaledMaskedSoftmaxFusionBenefit = 1;
+constexpr unsigned kDecomposedAttentionFusionBenefit = 1;
 
+/// The only pattern rooted at `hip.reduce_sum`, `hip.reduce_mean`,
+/// `hip.reduce_max` and `hip.reduce_min`.
+constexpr unsigned kReduceChainFusionBenefit = 1;
 /// The only pattern rooted at `hip.transpose`. It consumes the
-/// `hip.scaled_masked_softmax` the pattern above produces; the greedy driver
-/// revisits the chain once that exists.
+/// `hip.scaled_masked_softmax` the scaled masked softmax fusion produces; the
+/// greedy driver revisits the chain once that exists.
 constexpr unsigned kVisionAttentionFusionBenefit = 1;
 
-/// The only pattern rooted at `hip.hyper_connection_pre_mix`.
+/// Fuse the gate GEMM when the full Swish chain cannot be consumed.
 constexpr unsigned kHcPreMixGemmFusionBenefit = 1;
+/// Prefer consuming Swish with the gate GEMM over fusing the GEMM alone.
+constexpr unsigned kHyperConnectionUpPreMixBenefit = 2;
 
 /// apply this directory's patterns to every function body in module, failure
 /// means the embedded PDLL patterns will not parse or the driver failed
@@ -897,6 +1798,8 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
   populateSwigluFusionPattern(patterns,
                               mlir::PatternBenefit(kSwigluFusionBenefit));
   populateGeluFusionPattern(patterns, mlir::PatternBenefit(kGeluFusionBenefit));
+  populateReduceChainFusionPattern(
+      patterns, mlir::PatternBenefit(kReduceChainFusionBenefit));
   // After GeluFusion so expanded erf/tanh chains become hip.gelu first.
   populateGegluFusionPattern(patterns,
                              mlir::PatternBenefit(kGegluFusionBenefit));
@@ -904,12 +1807,20 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
                                  mlir::PatternBenefit(kBatchNormFusionBenefit));
   populateLinearAttentionGroupFoldPattern(
       patterns, mlir::PatternBenefit(kLinearAttentionGroupFoldBenefit));
+  populateLinearAttentionCastFoldPattern(
+      patterns, mlir::PatternBenefit(kLinearAttentionCastFoldBenefit));
   populateScaledMaskedSoftmaxFusionPattern(
       patterns, mlir::PatternBenefit(kScaledMaskedSoftmaxFusionBenefit));
+  populateDecomposedAttentionFusionPattern(
+      patterns, mlir::PatternBenefit(kDecomposedAttentionFusionBenefit));
+  populatePadPadFusionPattern(patterns,
+                              mlir::PatternBenefit(kPadPadFusionBenefit));
   populateVisionAttentionFusionPattern(
       patterns, mlir::PatternBenefit(kVisionAttentionFusionBenefit));
   populateHcPreMixGemmFusionPattern(
       patterns, mlir::PatternBenefit(kHcPreMixGemmFusionBenefit));
+  populateHyperConnectionUpPreMixPattern(
+      patterns, mlir::PatternBenefit(kHyperConnectionUpPreMixBenefit));
 
   // pdl patterns here
   if (pdlBuffer.getBufferSize() != 0) {

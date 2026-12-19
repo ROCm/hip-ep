@@ -207,6 +207,17 @@ COVERAGE=N` (any leaf, or the top-level aggregator) builds and runs it.
   f64, i64, i32, i16, i8, u8} and three unsupported pairs, on sizes COVERAGE
   thins (tier1 = 2 sizes, tier2 = 3, tier3 = 4, up to ~1M elements). Outputs
   are compared bit-exactly with a CPU reference.
+- **cast** (`Xfp32_Yfp64`, both directions): f32 -> f64 (exact) and f64 -> f32
+  (round to nearest even, including halfway values, overflow to inf and
+  underflow to a signed zero), plus one unsupported pair, on sizes COVERAGE
+  thins (tier1 = 2 sizes, tier2 = 3, tier3 = 4). Outputs are compared
+  bit-exactly with a CPU reference.
+- **elementwise_binary** (`Xfp64_Wfp64_Yfp64`): f64 Add / Mul / Min / Max / Div on
+  every special-value pair plus random full-mantissa values, on equal shapes
+  (flat kernel) and scalar, one-axis, last-axis and two-sided broadcasts (4-D
+  kernel), plus one unsupported dtype; COVERAGE thins the shapes (tier1 = 8,
+  tier2 = 9, tier3 = 11). Outputs are compared bit-exactly with a double CPU
+  reference; Min/Max follow the ORT CPU EP for NaN and signed zeros.
 - **div** (`Xbf16_Wbf16_Ybf16`): bf16 division over every pair of bf16 special
   values plus seeded random values, and one unsupported dtype, on sizes
   COVERAGE thins (tier1 = 2 sizes, tier2 = 3, tier3 = 4). Outputs are
@@ -217,7 +228,25 @@ COVERAGE=N` (any leaf, or the top-level aggregator) builds and runs it.
   6 shapes, tier2 = 10, tier3 = 12) that covers odd channels per group,
   G = 1, G = C, spatial 1 and prime, groups wider than one block and the
   Stable Diffusion VAE shapes. Every case also checks guard regions, and the
-  split case checks bitwise-identical output over two launches.
+  split case checks bitwise-identical output over two launches. A group
+  whose norm is -0 runs in each of the 8 combos and must stay -0. Each shape
+  and layout also runs a hand-picked list of 21 `hip_group_norm_ex` cases
+  (`kEpilogueCases`: a residual, ReLU and LeakyReLU over the same four
+- **winograd_conv** (`Xfp16_Wfp16_Yfp16`): the 9 fused epilogues (bias
+  `{off,on}`, ReLU, LeakyRelu, the general instance on a class shape, and three
+  residual tails with scale and post-activation) x waves `{4,8}`, so every
+  compiled instance runs, on a shape list COVERAGE thins (tier1 = 5 shapes,
+  tier2 = 10, tier3 = 14) that covers odd C, C % 16 != 0, K % 8 != 0 and
+  K % 16 != 0, odd H and W, H = W = 1, N > 1 and the shape the rule gives 8
+  waves. Every tier also runs inputs at the edge of the kernel's fp16 value
+  range, a -inf bias under ReLU and the launcher's argument contract, and
+  checks that every compiled instance ran; every case launches twice with
+  different input guard values and compares the outputs bitwise, and reports
+  the instance the launcher read back.
+  workspace situations, a residual that cancels the norm, NaN and -0 sums
+  under ReLU, and a -0 norm without it), whose output must also equal, bit
+  for bit, a separate Add and activation applied to the op's own output
+  without the epilogue.
 
 A new op's test cpp should follow whichever of the above shapes fit it best:
 if the kernel's dispatch paths are better covered by a small hand-picked

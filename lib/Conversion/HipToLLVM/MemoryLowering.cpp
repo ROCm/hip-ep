@@ -11,6 +11,7 @@
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "llvm/Support/MathExtras.h"
 
 namespace mlir {
 namespace hip {
@@ -288,9 +289,7 @@ struct AllocOutputOpLowering : public ConvertOpToLLVMPattern<AllocOutputOp> {
     Type elemType = memRefType.getElementType();
     if (!elemType.isIntOrFloat())
       return rewriter.notifyMatchFailure(op, "unsupported element type");
-    // Round bits up to whole bytes so sub-byte types report >= 1 byte: a
-    // bool (`i1`) output must be 1 byte, not 1/8 == 0.
-    int64_t elemSizeBytes = (elemType.getIntOrFloatBitWidth() + 7) / 8;
+    int64_t elemSizeBytes = getElementSizeBytes(elemType);
     if (elemSizeBytes <= 0)
       return rewriter.notifyMatchFailure(op, "unsupported element bit width");
 
@@ -315,8 +314,10 @@ struct AllocOutputOpLowering : public ConvertOpToLLVMPattern<AllocOutputOp> {
     //     folded into external dim e; dynamic external dims = product of those
     //     internal sizes.
     //   * expand (internal rank < external): groups[i] = # external dims
-    //     expanded from internal dim i; each dynamic external dim in that
-    //     group takes the corresponding internal size (static dims from attr).
+    //     expanded from internal dim i; static dims come from the attr, and
+    //     the group's one dynamic external dim is the internal size divided
+    //     by the group's static extents (internal [B*5, N] -> external
+    //     [B, 5, N] reports B).
     //   * static (no groups): both shapes static; the external dims are the
     //     attr's constants.
     // Absent / malformed attrs -> internal rank/sizes verbatim.
@@ -385,6 +386,16 @@ struct AllocOutputOpLowering : public ConvertOpToLLVMPattern<AllocOutputOp> {
             ok = false;
             break;
           }
+          // The one dynamic external dim of a group is the internal size
+          // divided by the group's static external dims, e.g. internal
+          // [B*5, N] expanded to external [B, 5, N] reports B, not B*5.
+          // An overflowing product takes the fallback below, like a zero one.
+          int64_t staticProduct = 1;
+          bool productOverflow = false;
+          for (int64_t j : llvm::seq<int64_t>(0, cnt))
+            if (!ShapedType::isDynamic(abiShape[externalDim + j]))
+              productOverflow |= llvm::MulOverflow(
+                  staticProduct, abiShape[externalDim + j], staticProduct);
           bool usedInternal = false;
           for (int64_t j : llvm::seq<int64_t>(0, cnt)) {
             int64_t e = externalDim + j;
@@ -393,11 +404,18 @@ struct AllocOutputOpLowering : public ConvertOpToLLVMPattern<AllocOutputOp> {
                   rewriter, loc, i64Type,
                   rewriter.getI64IntegerAttr(abiShape[e])));
             } else {
-              if (usedInternal) {
+              if (usedInternal || productOverflow || staticProduct <= 0) {
                 ok = false;
                 break;
               }
-              callbackSizes.push_back(internalSizes[i]);
+              Value size = internalSizes[i];
+              if (staticProduct != 1)
+                size = LLVM::SDivOp::create(
+                    rewriter, loc, size,
+                    LLVM::ConstantOp::create(
+                        rewriter, loc, i64Type,
+                        rewriter.getI64IntegerAttr(staticProduct)));
+              callbackSizes.push_back(size);
               usedInternal = true;
             }
           }
@@ -668,9 +686,11 @@ static FailureOr<int64_t> tryElemSizeBytes(Type elemTy) {
   if (!elemTy.isIntOrFloat())
     return failure();
   unsigned bits = elemTy.getIntOrFloatBitWidth();
-  if (bits % 8 != 0)
+  // i1 is stored as one byte; other sub-byte types are packed and not copyable
+  // as whole bytes.
+  if (bits != 1 && bits % 8 != 0)
     return failure();
-  return static_cast<int64_t>(bits / 8);
+  return getElementSizeBytes(elemTy);
 }
 
 /// Lowers memref.copy on GPU memrefs to wrap_hipMemcpyAsync /
@@ -1002,12 +1022,104 @@ struct PackedViewOpLowering : public ConvertOpToLLVMPattern<PackedViewOp> {
   }
 };
 
+/// First element of \p source's view: alignedPtr + offset.
+static Value emitViewDataPtr(OpBuilder &b, Location loc, MemRefDescriptor desc,
+                             Type llvmElemTy) {
+  Value aligned = desc.alignedPtr(b, loc);
+  return LLVM::GEPOp::create(b, loc, aligned.getType(), llvmElemTy, aligned,
+                             desc.offset(b, loc))
+      .getResult();
+}
+
+struct IsContiguousOpLowering : public ConvertOpToLLVMPattern<IsContiguousOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(IsContiguousOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto sourceType = cast<MemRefType>(op.getSource().getType());
+    Type llvmElemTy = typeConverter->convertType(sourceType.getElementType());
+    if (!llvmElemTy)
+      return rewriter.notifyMatchFailure(op, "element type did not convert");
+
+    Type indexTy = getIndexType();
+    auto indexConst = [&](int64_t v) -> Value {
+      return LLVM::ConstantOp::create(rewriter, loc, indexTy,
+                                      rewriter.getIntegerAttr(indexTy, v));
+    };
+    MemRefDescriptor desc(adaptor.getSource());
+    Value one = indexConst(1);
+    Value dense = LLVM::ConstantOp::create(rewriter, loc, rewriter.getI1Type(),
+                                           rewriter.getBoolAttr(true));
+    Value expected = one;
+    for (int64_t i = sourceType.getRank() - 1; i >= 0; --i) {
+      unsigned dim = static_cast<unsigned>(i);
+      Value size = desc.size(rewriter, loc, dim);
+      Value unit = LLVM::ICmpOp::create(rewriter, loc, LLVM::ICmpPredicate::eq,
+                                        size, one);
+      Value packed =
+          LLVM::ICmpOp::create(rewriter, loc, LLVM::ICmpPredicate::eq,
+                               desc.stride(rewriter, loc, dim), expected);
+      Value ok = LLVM::OrOp::create(rewriter, loc, unit, packed);
+      dense = LLVM::AndOp::create(rewriter, loc, dense, ok);
+      expected = LLVM::MulOp::create(rewriter, loc, expected, size);
+    }
+
+    Value dataPtr = emitViewDataPtr(rewriter, loc, desc, llvmElemTy);
+    Value address = LLVM::PtrToIntOp::create(rewriter, loc, indexTy, dataPtr);
+    Value misalign = LLVM::AndOp::create(
+        rewriter, loc, address,
+        indexConst(static_cast<int64_t>(op.getAlignment()) - 1));
+    Value aligned = LLVM::ICmpOp::create(rewriter, loc, LLVM::ICmpPredicate::eq,
+                                         misalign, indexConst(0));
+    rewriter.replaceOp(op, LLVM::AndOp::create(rewriter, loc, dense, aligned));
+    return success();
+  }
+};
+
+struct ContiguousAliasOpLowering
+    : public ConvertOpToLLVMPattern<ContiguousAliasOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(ContiguousAliasOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto resultType = cast<MemRefType>(op.getResult().getType());
+    Type llvmElemTy = typeConverter->convertType(resultType.getElementType());
+    if (!llvmElemTy)
+      return rewriter.notifyMatchFailure(op, "element type did not convert");
+
+    MemRefDescriptor source(adaptor.getSource());
+    int64_t rank = resultType.getRank();
+    SmallVector<Value, 4> sizes(rank);
+    SmallVector<Value, 4> strides(rank);
+    Value running =
+        LLVM::ConstantOp::create(rewriter, loc, getIndexType(),
+                                 rewriter.getIntegerAttr(getIndexType(), 1));
+    for (int64_t i = rank - 1; i >= 0; --i) {
+      unsigned dim = static_cast<unsigned>(i);
+      sizes[dim] = source.size(rewriter, loc, dim);
+      strides[dim] = running;
+      running = LLVM::MulOp::create(rewriter, loc, running, sizes[dim]);
+    }
+    MemRefDescriptor desc = createMemRefDescriptor(
+        loc, resultType, source.allocatedPtr(rewriter, loc),
+        emitViewDataPtr(rewriter, loc, source, llvmElemTy), sizes, strides,
+        rewriter);
+    rewriter.replaceOp(op, {desc});
+    return success();
+  }
+};
+
 void populateMemoryLoweringPatterns(const LLVMTypeConverter &converter,
                                     RewritePatternSet &patterns) {
   patterns.add<AllocOpLowering, FreeOpLowering, GetPoolOpLowering,
                GetHostScratchOpLowering, AllocOutputOpLowering,
                GetConstantOpLowering, MemRefAllocOpLowering,
-               MemRefDeallocOpLowering, PackedViewOpLowering>(converter);
+               MemRefDeallocOpLowering, PackedViewOpLowering,
+               IsContiguousOpLowering, ContiguousAliasOpLowering>(converter);
   patterns.add<MemRefCopyOpLowering>(converter);
 }
 

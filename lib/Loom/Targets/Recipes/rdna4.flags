@@ -1,0 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# Licensed under the MIT License.
+
+--target=amdgpu:gfx12-generic
+--library=targets/rdna4_wave64.loom
+--library=targets/rdna4_packed_f16.loom

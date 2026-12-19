@@ -149,3 +149,30 @@ func.func @main_graph(%ctx: !hip.context, %a: tensor<4x8xi8>,
          outs(%e : tensor<4x3xi8>) : tensor<4x3xi8>
   return %y : tensor<4x3xi8>
 }
+
+// -----
+
+// A dynamic M or K has no fixed-shape accumulator to decompose into, so the
+// QLinearMatMul keeps its HIP kernel, which reads both from the memref.
+
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.rocmlir
+// CHECK: hip.qlinear_matmul
+func.func @main_graph(%ctx: !hip.context, %a: tensor<?x8xi8>)
+    -> tensor<?x3xi8> {
+  %as = hip.constant {value = dense<0.5> : tensor<f32>} : tensor<f32>
+  %az = hip.constant {value = dense<0> : tensor<i8>} : tensor<i8>
+  %b = hip.constant {value = dense<1> : tensor<8x3xi8>} : tensor<8x3xi8>
+  %bs = hip.constant {value = dense<0.25> : tensor<f32>} : tensor<f32>
+  %bz = hip.constant {value = dense<0> : tensor<i8>} : tensor<i8>
+  %ys = hip.constant {value = dense<0.0625> : tensor<f32>} : tensor<f32>
+  %yz = hip.constant {value = dense<0> : tensor<i8>} : tensor<i8>
+  %c0 = arith.constant 0 : index
+  %m = tensor.dim %a, %c0 : tensor<?x8xi8>
+  %e = tensor.empty(%m) : tensor<?x3xi8>
+  %y = hip.qlinear_matmul(%ctx) ins(%a, %as, %az, %b, %bs, %bz, %ys, %yz :
+         tensor<?x8xi8>, tensor<f32>, tensor<i8>, tensor<8x3xi8>,
+         tensor<f32>, tensor<i8>, tensor<f32>, tensor<i8>)
+         outs(%e : tensor<?x3xi8>) : tensor<?x3xi8>
+  return %y : tensor<?x3xi8>
+}

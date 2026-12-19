@@ -5,7 +5,9 @@
 
 #include "hip_custom_kernels.h"
 #include "debug_log.h"
+#include "hip_qdq_io.h"
 
+#include <type_traits>
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_bfloat16.h>
@@ -42,29 +44,40 @@ constexpr int kPoolAverage = 0;
 constexpr int kPoolMax = 1;
 constexpr int kPoolLp = 2;
 
-template <typename T> __device__ inline float to_float(T v);
-template <> __device__ inline float to_float<float>(float v) { return v; }
-template <> __device__ inline float to_float<__half>(__half v) {
-  return __half2float(v);
-}
-template <> __device__ inline float to_float<hip_bfloat16>(hip_bfloat16 v) {
-  return static_cast<float>(v);
-}
-template <> __device__ inline float to_float<double>(double v) {
-  return static_cast<float>(v);
-}
+// Element I/O: fp32 conversion for the float types, dequantize / quantize for
+// the integer types of a pool with quantized I/O (hip_qdq_io.h). A max pool of
+// 8-bit codes takes the small-window kernels with PoolCodeIo instead.
+} // namespace
 
-template <typename T> __device__ inline T from_float(float v);
-template <> __device__ inline float from_float<float>(float v) { return v; }
-template <> __device__ inline __half from_float<__half>(float v) {
-  return __float2half(v);
-}
-template <> __device__ inline hip_bfloat16 from_float<hip_bfloat16>(float v) {
-  return hip_bfloat16(v);
-}
-template <> __device__ inline double from_float<double>(float v) {
-  return static_cast<double>(v);
-}
+// This file's bf16 type (hip_bfloat16.h) is not the one of hip_bf16.h.
+template <> struct HipKernelIo<hip_bfloat16> {
+  using Params = HipNoQdqIo;
+  __device__ static inline float load(hip_bfloat16 v, const Params&) {
+    return static_cast<float>(v);
+  }
+  __device__ static inline hip_bfloat16 store(float v, const Params&) {
+    return hip_bfloat16(v);
+  }
+};
+
+namespace {
+
+template <typename T> using PoolIo = HipKernelIo<T>;
+template <typename T> using PoolIoParams = typename HipKernelIo<T>::Params;
+
+// 8- and 16-bit codes, for a max pool only: a float holds every code exactly and the
+// maximum of the floats is the float of the largest code. -FLT_MAX is the
+// maximum of a window that holds pad cells only; such a window gives 0, as in
+// pool_max_int_kernel.
+template <typename T> struct PoolCodeIo {
+  using Params = HipNoQdqIo;
+  __device__ static inline float load(T v, const Params&) {
+    return static_cast<float>(v);
+  }
+  __device__ static inline T store(float v, const Params&) {
+    return v == -FLT_MAX ? T(0) : static_cast<T>(v);
+  }
+};
 
 template <typename T>
 __global__ void pool_kernel(const T* __restrict__ input,
@@ -81,7 +94,7 @@ __global__ void pool_kernel(const T* __restrict__ input,
                             int64_t s0, int64_t s1, int64_t s2,
                             int64_t p0, int64_t p1, int64_t p2,
                             int64_t d0, int64_t d1, int64_t d2,
-                            int64_t total_outputs) {
+                            int64_t total_outputs, PoolIoParams<T> io) {
   int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (tid >= total_outputs) return;
 
@@ -130,7 +143,7 @@ __global__ void pool_kernel(const T* __restrict__ input,
 
         int64_t in_off = x0 * in_stride0 + x1 * in_stride1 + x2;
         int64_t flat = base_in + in_off;
-        float v = to_float<T>(input[flat]);
+        float v = PoolIo<T>::load(input[flat], io);
 
         if (mode == kPoolMax) {
           if (v > best) {
@@ -159,7 +172,7 @@ __global__ void pool_kernel(const T* __restrict__ input,
     result = (divisor > 0) ? (sum / static_cast<float>(divisor)) : 0.0f;
   }
 
-  output[tid] = from_float<T>(result);
+  output[tid] = PoolIo<T>::store(result, io);
   if (mode == kPoolMax && indices) indices[tid] = best_idx;
 }
 
@@ -192,7 +205,8 @@ struct WideShape {
 template <typename T>
 __global__ void pool_wide_kernel(const T* __restrict__ input,
                                  T* __restrict__ output, int mode,
-                                 int count_include_pad, int p, WideShape s) {
+                                 int count_include_pad, int p, WideShape s,
+                                 PoolIoParams<T> io) {
   int gid = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   int tid = gid / kWideGroup;
   int lane = static_cast<int>(threadIdx.x % kWideGroup);
@@ -231,7 +245,7 @@ __global__ void pool_wide_kernel(const T* __restrict__ input,
                      static_cast<unsigned>(x1) < static_cast<unsigned>(s.in1) &&
                      static_cast<unsigned>(x2) < static_cast<unsigned>(s.in2);
     int off = in_bounds ? (x0 * s.in1 + x1) * s.in2 + x2 : 0;
-    float v = to_float<T>(base[off]);
+    float v = PoolIo<T>::load(base[off], io);
     if (mode == kPoolMax) {
       best = in_bounds ? fmaxf(best, v) : best;
     } else if (mode == kPoolLp) {
@@ -269,12 +283,13 @@ __global__ void pool_wide_kernel(const T* __restrict__ input,
     int64_t divisor = count_include_pad ? kvol : valid_count;
     result = (divisor > 0) ? (sum / static_cast<float>(divisor)) : 0.0f;
   }
-  output[tid] = from_float<T>(result);
+  output[tid] = PoolIo<T>::store(result, io);
 }
 
-// Small 2-D windows (2x2, 3x3): with a handful of taps per output, pool_kernel
-// is bound by its per-output index decode and window-loop overhead rather than
-// by memory. A thread here produces V adjacent outputs of one row with the
+// Small square 2-D windows (2x2 to 7x7, below the wide kernel's
+// kWideMinWindow taps): with a handful of taps per output, pool_kernel is bound
+// by its per-output index decode and window-loop overhead rather than by
+// memory. A thread here produces V adjacent outputs of one row with the
 // window size fixed at compile time and 32-bit index math. Average and Max
 // only, no argmax indices; same semantics as pool_kernel.
 constexpr int kSmallBlock = 256;
@@ -286,10 +301,11 @@ struct SmallShape {
   int owg;     // ceil(OW / V)
 };
 
-template <typename T, int K, int V>
+template <typename T, int K, int V, typename IO>
 __global__ void __launch_bounds__(kSmallBlock)
 pool_small_kernel(const T* __restrict__ input, T* __restrict__ output, int mode,
-                  int count_include_pad, SmallShape s) {
+                  int count_include_pad, SmallShape s,
+                  typename IO::Params io) {
   const int g = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (g >= s.groups) return;
   const int og = g % s.owg;
@@ -320,7 +336,7 @@ pool_small_kernel(const T* __restrict__ input, T* __restrict__ output, int mode,
       for (int c = 0; c < K; ++c) {
         const int iw = iw0 + v * s.s + c;
         const bool ok = static_cast<unsigned>(iw) < static_cast<unsigned>(s.W);
-        const float x = to_float<T>(row[ok ? iw : 0]);
+        const float x = IO::load(row[ok ? iw : 0], io);
         best[v] = ok ? fmaxf(best[v], x) : best[v];
         sum[v] += ok ? x : 0.0f;
         count[v] += ok ? 1 : 0;
@@ -337,18 +353,19 @@ pool_small_kernel(const T* __restrict__ input, T* __restrict__ output, int mode,
       const int divisor = count_include_pad ? K * K : count[v];
       result = divisor > 0 ? sum[v] / static_cast<float>(divisor) : 0.0f;
     }
-    if (ow0 + v < s.OW) o[v] = from_float<T>(result);
+    if (ow0 + v < s.OW) o[v] = IO::store(result, io);
   }
 }
 
-// 2x2 stride-2 windows that tile the input exactly (no padding, OW == W / 2,
-// OH <= H / 2): each input row segment of a thread's outputs is one aligned
-// 16-byte load and its V = 8 / sizeof(T) outputs one 8-byte store. The host
-// checks the row pitches keep every access aligned.
-template <typename T>
+// KxK stride-K windows (K even) that tile the input exactly (no padding,
+// OW == W / K, OH <= H / K): each input row segment of a thread's outputs is
+// K / 2 aligned 16-byte loads and its V = 8 / sizeof(T) outputs one 8-byte
+// store. The host checks the row pitches keep every access aligned.
+template <typename T, int K, typename IO>
 __global__ void __launch_bounds__(kSmallBlock)
-pool_2x2_vec_kernel(const T* __restrict__ input, T* __restrict__ output,
-                    int mode, SmallShape s) {
+pool_tile_vec_kernel(const T* __restrict__ input, T* __restrict__ output,
+                     int mode, SmallShape s, typename IO::Params io) {
+  static_assert(K % 2 == 0, "a row segment is whole 16-byte loads");
   constexpr int V = 8 / sizeof(T);
   const int g = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (g >= s.groups) return;
@@ -357,64 +374,76 @@ pool_2x2_vec_kernel(const T* __restrict__ input, T* __restrict__ output,
   const int oh = t % s.OH;
   const int nc = t / s.OH;
   const int ow0 = og * V;
-  const T* r0 = input + (static_cast<size_t>(nc) * s.H + 2 * oh) * s.W + 2 * ow0;
-  alignas(16) T a[2 * V];
-  alignas(16) T b[2 * V];
-  *reinterpret_cast<uint4*>(a) = *reinterpret_cast<const uint4*>(r0);
-  *reinterpret_cast<uint4*>(b) = *reinterpret_cast<const uint4*>(r0 + s.W);
+  const T* r0 = input + (static_cast<size_t>(nc) * s.H + K * oh) * s.W + K * ow0;
+  alignas(16) T a[K][K * V];
+#pragma unroll
+  for (int r = 0; r < K; ++r)
+#pragma unroll
+    for (int l = 0; l < K / 2; ++l)
+      reinterpret_cast<uint4*>(a[r])[l] =
+          reinterpret_cast<const uint4*>(r0 + r * s.W)[l];
   alignas(8) T res[V];
 #pragma unroll
   for (int v = 0; v < V; ++v) {
-    const float x0 = to_float<T>(a[2 * v]), x1 = to_float<T>(a[2 * v + 1]);
-    const float x2 = to_float<T>(b[2 * v]), x3 = to_float<T>(b[2 * v + 1]);
     // Max starts from -FLT_MAX like the other pool kernels, so an all-NaN or
     // all -inf window gives the same value on every path.
-    const float r =
-        mode == kPoolMax
-            ? fmaxf(fmaxf(fmaxf(-FLT_MAX, x0), x1), fmaxf(x2, x3))
-            : (0.0f + x0 + x1 + x2 + x3) * 0.25f;
-    res[v] = from_float<T>(r);
+    float best = -FLT_MAX, sum = 0.0f;
+#pragma unroll
+    for (int r = 0; r < K; ++r)
+#pragma unroll
+      for (int c = 0; c < K; ++c) {
+        const float x = IO::load(a[r][K * v + c], io);
+        best = fmaxf(best, x);
+        sum += x;
+      }
+    res[v] = IO::store(mode == kPoolMax ? best : sum * (1.0f / (K * K)), io);
   }
   *reinterpret_cast<uint2*>(output + (static_cast<size_t>(nc) * s.OH + oh) * s.OW +
                             ow0) = *reinterpret_cast<const uint2*>(res);
 }
 
-template <typename T, int K, int V>
+template <typename T, typename IO, int K, int V, bool Vec = false>
 static hipError_t launchSmall(hipStream_t stream, const void* input,
                               void* output, int mode, int count_include_pad,
-                              SmallShape s, bool vec) {
+                              SmallShape s, typename IO::Params io) {
   s.owg = (s.OW + V - 1) / V;
   const int64_t groups = static_cast<int64_t>(s.groups) * s.owg;
   s.groups = static_cast<int>(groups);
   const dim3 grid(static_cast<unsigned>((groups + kSmallBlock - 1) / kSmallBlock));
   (void)hipGetLastError();
-  if (vec)
-    hipLaunchKernelGGL(pool_2x2_vec_kernel<T>, grid, dim3(kSmallBlock), 0,
-                       stream, static_cast<const T*>(input),
-                       static_cast<T*>(output), mode, s);
+  if constexpr (Vec)
+    hipLaunchKernelGGL((pool_tile_vec_kernel<T, K, IO>), grid,
+                       dim3(kSmallBlock), 0, stream,
+                       static_cast<const T*>(input), static_cast<T*>(output),
+                       mode, s, io);
   else
-    hipLaunchKernelGGL((pool_small_kernel<T, K, V>), grid, dim3(kSmallBlock),
-                       0, stream, static_cast<const T*>(input),
-                       static_cast<T*>(output), mode, count_include_pad, s);
+    hipLaunchKernelGGL((pool_small_kernel<T, K, V, IO>), grid,
+                       dim3(kSmallBlock), 0, stream,
+                       static_cast<const T*>(input), static_cast<T*>(output),
+                       mode, count_include_pad, s, io);
   return hipGetLastError();
 }
 
-// Returns true and sets *err when a small-window kernel handled the pool.
-template <typename T>
+// Returns true and sets *err when a small-window kernel handled the pool. IO
+// is the element I/O of the kernel: PoolIo<T>, or PoolCodeIo<T> for a max pool
+// of codes.
+template <typename T, typename IO = PoolIo<T>>
 static bool trySmallPool(hipStream_t stream, const void* input, void* output,
                          void* indices, int mode, int count_include_pad,
                          int64_t N, int64_t C, int64_t in0, int64_t in1,
                          int64_t in2, int64_t out0, int64_t out1, int64_t out2,
                          int64_t k0, int64_t k1, int64_t k2, int64_t s0,
                          int64_t s1, int64_t p0, int64_t p1, int64_t p2,
-                         int64_t d0, int64_t d1, hipError_t* err) {
+                         int64_t d0, int64_t d1, hipError_t* err,
+                         typename IO::Params io = {}) {
   if constexpr (sizeof(T) > 4) {
     return false;
   } else {
     if (indices || (mode != kPoolAverage && mode != kPoolMax)) return false;
     if (in2 != 1 || out2 != 1 || k2 != 1 || p2 != 0 || d0 != 1 || d1 != 1)
       return false;
-    if (k0 != k1 || (k0 != 2 && k0 != 3) || s0 != s1 || s0 < 1) return false;
+    if (k0 != k1 || k0 < 2 || k0 * k0 >= kWideMinWindow || s0 != s1 || s0 < 1)
+      return false;
     if (p0 < 0 || p1 < 0 || p0 >= k0 || p1 >= k1) return false;
     // A zero extent has no element 0 for the masked load below. pool_kernel
     // skips those taps before loading.
@@ -433,25 +462,32 @@ static bool trySmallPool(hipStream_t stream, const void* input, void* output,
     s.p1 = static_cast<int>(p1);
     s.groups = static_cast<int>(planes * out0);
     constexpr int kVecOut = 8 / sizeof(T);
-    const bool vec = k0 == 2 && s0 == 2 && p0 == 0 && p1 == 0 &&
-                     2 * out1 == in1 && 2 * out0 <= in0 &&
+    const bool vec = (k0 == 2 || k0 == 4) && s0 == k0 && p0 == 0 && p1 == 0 &&
+                     k0 * out1 == in1 && k0 * out0 <= in0 &&
                      out1 % kVecOut == 0 &&
                      (in1 * sizeof(T)) % 16 == 0 &&
                      (out1 * sizeof(T)) % 8 == 0 &&
                      reinterpret_cast<uintptr_t>(input) % 16 == 0 &&
                      reinterpret_cast<uintptr_t>(output) % 8 == 0;
-    if (vec)
-      *err = launchSmall<T, 2, kVecOut>(stream, input, output, mode,
-                                        count_include_pad, s, true);
+    const int cip = count_include_pad;
+    if (vec && k0 == 2)
+      *err = launchSmall<T, IO, 2, kVecOut, true>(stream, input, output, mode, cip, s, io);
+    else if (vec)
+      *err = launchSmall<T, IO, 4, kVecOut, true>(stream, input, output, mode, cip, s, io);
     else if (k0 == 2)
-      *err = launchSmall<T, 2, 2>(stream, input, output, mode,
-                                  count_include_pad, s, false);
-    else if (s0 == 1)
-      *err = launchSmall<T, 3, 4>(stream, input, output, mode,
-                                  count_include_pad, s, false);
+      *err = launchSmall<T, IO, 2, 2>(stream, input, output, mode, cip, s, io);
+    else if (k0 == 3 && s0 == 1)
+      *err = launchSmall<T, IO, 3, 4>(stream, input, output, mode, cip, s, io);
+    else if (k0 == 3)
+      *err = launchSmall<T, IO, 3, 2>(stream, input, output, mode, cip, s, io);
+    else if (k0 == 4)
+      *err = launchSmall<T, IO, 4, 2>(stream, input, output, mode, cip, s, io);
+    else if (k0 == 5)
+      *err = launchSmall<T, IO, 5, 2>(stream, input, output, mode, cip, s, io);
+    else if (k0 == 6)
+      *err = launchSmall<T, IO, 6, 2>(stream, input, output, mode, cip, s, io);
     else
-      *err = launchSmall<T, 3, 2>(stream, input, output, mode,
-                                  count_include_pad, s, false);
+      *err = launchSmall<T, IO, 7, 2>(stream, input, output, mode, cip, s, io);
     return true;
   }
 }
@@ -466,15 +502,24 @@ static int launch(hipStream_t stream, const void* input, void* output,
                   int64_t k0, int64_t k1, int64_t k2,
                   int64_t s0, int64_t s1, int64_t s2,
                   int64_t p0, int64_t p1, int64_t p2,
-                  int64_t d0, int64_t d1, int64_t d2) {
+                  int64_t d0, int64_t d1, int64_t d2,
+                  PoolIoParams<T> io = {}) {
   int64_t total = N * C * out0 * out1 * out2;
   if (total <= 0) return 0;
   int block = 256;
 
+  // The small-window kernels exist once per element type; 16-bit codes with
+  // quantized I/O take the general kernels below instead of a set of their
+  // own.
+  constexpr bool kSmallWindows = !std::is_integral_v<T> || sizeof(T) == 1;
   hipError_t small_err = hipSuccess;
-  if (trySmallPool<T>(stream, input, output, indices, mode, count_include_pad,
-                      N, C, in0, in1, in2, out0, out1, out2, k0, k1, k2, s0,
-                      s1, p0, p1, p2, d0, d1, &small_err)) {
+  bool small = false;
+  if constexpr (kSmallWindows)
+    small = trySmallPool<T>(stream, input, output, indices, mode,
+                            count_include_pad, N, C, in0, in1, in2, out0, out1,
+                            out2, k0, k1, k2, s0, s1, p0, p1, p2, d0, d1,
+                            &small_err, io);
+  if (small) {
     if (small_err != hipSuccess)
       fprintf(stderr, "[custom_kernels] hip_pool small launch failed: %s\n",
               hipGetErrorString(small_err));
@@ -524,7 +569,7 @@ static int launch(hipStream_t stream, const void* input, void* output,
                        dim3(static_cast<unsigned>(wide_grid)), dim3(block),
                        0, stream,
                        static_cast<const T*>(input), static_cast<T*>(output),
-                       mode, count_include_pad, p, ws);
+                       mode, count_include_pad, p, ws, io);
     hipError_t err = hipGetLastError();
     if (err != hipSuccess)
       fprintf(stderr, "[custom_kernels] hip_pool wide launch failed: %s\n",
@@ -548,7 +593,7 @@ static int launch(hipStream_t stream, const void* input, void* output,
                      s0, s1, s2,
                      p0, p1, p2,
                      d0, d1, d2,
-                     total);
+                     total, io);
 
   hipError_t err = hipGetLastError();
   if (err != hipSuccess) {
@@ -644,6 +689,19 @@ static int launch_max_int(hipStream_t stream, const void* input, void* output,
   if (total <= 0) return 0;
   int block = 256;
   int64_t grid = (total + block - 1) / block;
+
+  // 2x2 and 3x3 windows without indices take the small-window kernels of the
+  // float types, which give the same codes: the comparison is exact in float.
+  hipError_t small_err = hipSuccess;
+  if (trySmallPool<T, PoolCodeIo<T>>(stream, input, output, indices, kPoolMax,
+                      /*count_include_pad=*/0, N, C, in0, in1, in2, out0, out1,
+                      out2, k0, k1, k2, s0, s1, p0, p1, p2, d0, d1,
+                      &small_err)) {
+    if (small_err != hipSuccess)
+      fprintf(stderr, "[custom_kernels] hip_pool small launch failed: %s\n",
+              hipGetErrorString(small_err));
+    return static_cast<int>(small_err);
+  }
 
   hipLaunchKernelGGL(pool_max_int_kernel<T>,
                      dim3(static_cast<unsigned>(grid)), dim3(block),
@@ -742,14 +800,30 @@ extern "C" int hip_pool(void* stream,
                             k0, k1, k2, s0, s1, s2,
                             p0, p1, p2, dil0, dil1, dil2);
     case HIP_DTYPE_INT8:
-    case HIP_DTYPE_UINT8: {
+    case HIP_DTYPE_UINT8:
+    case HIP_DTYPE_INT16:
+    case HIP_DTYPE_UINT16: {
       if (mode != kPoolMax) {
         fprintf(stderr,
-                "[custom_kernels] hip_pool: i8/ui8 only supported for "
-                "MaxPool (mode=%d)\n",
+                "[custom_kernels] hip_pool: i8/ui8/i16/ui16 only supported "
+                "for MaxPool (mode=%d)\n",
                 mode);
         return -1;
       }
+      if (hip_dtype == HIP_DTYPE_UINT16)
+        return launch_max_int<uint16_t>(
+            hip_stream, input, output, indices, spatial_rank,
+            N, C, in_d0, in_d1, in_d2,
+            out_d0, out_d1, out_d2,
+            k0, k1, k2, s0, s1, s2,
+            p0, p1, p2, dil0, dil1, dil2);
+      if (hip_dtype == HIP_DTYPE_INT16)
+        return launch_max_int<int16_t>(
+            hip_stream, input, output, indices, spatial_rank,
+            N, C, in_d0, in_d1, in_d2,
+            out_d0, out_d1, out_d2,
+            k0, k1, k2, s0, s1, s2,
+            p0, p1, p2, dil0, dil1, dil2);
       if (hip_dtype == HIP_DTYPE_UINT8)
         return launch_max_int<uint8_t>(
             hip_stream, input, output, indices, spatial_rank,
@@ -770,4 +844,41 @@ extern "C" int hip_pool(void* stream,
               hip_dtype);
       return -1;
   }
+}
+
+// The pool with quantized I/O: `input` and `output` hold codes of hip_dtype
+// (8- or 16-bit), which the float kernels above dequantize and quantize with
+// `io`. Every mode, no argmax indices.
+extern "C" int hip_pool_qdq(void* stream, const void* input, void* output,
+                            int hip_dtype, int mode, int spatial_rank,
+                            int64_t N, int64_t C,
+                            int64_t in_d0, int64_t in_d1, int64_t in_d2,
+                            int64_t out_d0, int64_t out_d1, int64_t out_d2,
+                            int64_t k0, int64_t k1, int64_t k2,
+                            int64_t s0, int64_t s1, int64_t s2,
+                            int64_t p0, int64_t p1, int64_t p2,
+                            int64_t dil0, int64_t dil1, int64_t dil2,
+                            int count_include_pad, int p,
+                            const hip_qdq_io_t* io) {
+  if (spatial_rank < 1 || spatial_rank > 3 ||
+      (mode != kPoolAverage && mode != kPoolMax && mode != kPoolLp) || !io ||
+      !(io->in_scale > 0.0f) || !(io->out_scale > 0.0f)) {
+    fprintf(stderr,
+            "[custom_kernels] hip_pool_qdq: unsupported spatial_rank=%d, "
+            "mode=%d or parameters\n",
+            spatial_rank, mode);
+    return -1;
+  }
+  hipStream_t hip_stream = static_cast<hipStream_t>(stream);
+  int rc = hip_qdq_dispatch(hip_dtype, [&](auto tag) {
+    using T = typename decltype(tag)::type;
+    return launch<T>(hip_stream, input, output, nullptr, mode,
+                     count_include_pad, p, spatial_rank, N, C, in_d0, in_d1,
+                     in_d2, out_d0, out_d1, out_d2, k0, k1, k2, s0, s1, s2, p0,
+                     p1, p2, dil0, dil1, dil2, *io);
+  });
+  if (rc == -1)
+    fprintf(stderr, "[custom_kernels] hip_pool_qdq: unsupported dtype=%d\n",
+            hip_dtype);
+  return rc;
 }

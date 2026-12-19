@@ -29,6 +29,8 @@
 #include "Graph.h"
 #include "hip/Frontend/Ggml/SplitGraph.h"
 
+#include "llvm/ADT/StringSet.h"
+
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -71,6 +73,10 @@ public:
   Engine(int device, const char *cacheDir);
   ~Engine();
   Engine(const Engine &) = delete;
+
+  /// hipep_backend::supports on this Engine's device (Ops.h): what the
+  /// compiler can lower depends on the device it compiles for.
+  bool supports(const hipep_backend_split_desc &desc) const;
   Engine &operator=(const Engine &) = delete;
 
   hipep_backend_code *find(const hipep_backend_split_desc &desc,
@@ -133,6 +139,11 @@ private:
   void stop();
 
   int device_;
+  /// The block encodings the compiler backends lower on device_, asked once.
+  llvm::StringSet<> packedEncodings_;
+  /// Which compiler and board cached results are of (Engine.cpp).
+  std::string compilerIdentity_;
+  /// The cache root's directory for device_'s board.
   std::string cacheDir_;
   mutable std::mutex mutex_;
   std::condition_variable wake_;
