@@ -197,6 +197,15 @@ class PoolLowering : public OpConversionPattern<TorchOp> {
     if (strides.empty())
       strides = kernel;
 
+    // Without padding nothing but the ceil-mode overhang could count as padded,
+    // and PyTorch's divisor stops at the declared padding, so it is the number
+    // of elements inside the input: the same as not counting padding at all.
+    // This is how a pool wider than its input, such as EfficientNet's
+    // AvgPool2d(1280, ceil_mode=True) over a 7x7 map, averages the map.
+    if (countIncludePad &&
+        llvm::all_of(padding, [](int64_t pad) { return pad == 0; }))
+      countIncludePad = false;
+
     // PyTorch omits a final ceil-mode window that starts in right padding.
     for (unsigned axis = 0; axis < Dimensions; ++axis) {
       int64_t extent = inputType.getDimSize(axis + 2);
