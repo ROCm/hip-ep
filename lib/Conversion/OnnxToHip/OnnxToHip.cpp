@@ -644,6 +644,7 @@ void ConvertOnnxToHipPass::runOnOperation() {
         populateHardSigmoidConversionPatterns(preLoweringPatterns, ctx);
         populateLogSoftmaxConversionPatterns(preLoweringPatterns, ctx);
         populateHardSwishConversionPatterns(preLoweringPatterns, ctx);
+        populateLstmDecompositionPatterns(preLoweringPatterns, ctx);
         ChangeFlagListener listener;
         mlir::GreedyRewriteConfig preLoweringConfig;
         preLoweringConfig.setStrictness(
