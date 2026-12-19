@@ -529,6 +529,43 @@ class IndexPutLowering : public OpConversionPattern<TorchOp> {
     return success();
   }
 };
+// The extent of the axis an index tensor was reduced over, when it holds the
+// indices of a max.dim or an argmax (possibly reshaped): every such value lies
+// in [0, extent). It is how a one-hot encoding built from an argmax proves its
+// scatter index in bounds without a literal index.
+std::optional<int64_t> argmaxExtent(Value index) {
+  while (Operation *op = index.getDefiningOp()) {
+    if (isa<Torch::AtenViewOp, Torch::AtenReshapeOp, Torch::AtenUnsqueezeOp>(
+            op)) {
+      index = op->getOperand(0);
+      continue;
+    }
+    Value input, dim;
+    if (auto max = dyn_cast<Torch::AtenMaxDimOp>(op);
+        max && index == max.getIndices()) {
+      input = max.getSelf();
+      dim = max.getDim();
+    } else if (auto argmax = dyn_cast<Torch::AtenArgmaxOp>(op)) {
+      input = argmax.getSelf();
+      dim = argmax.getDim();
+    } else {
+      return std::nullopt;
+    }
+    auto type = dyn_cast<Torch::ValueTensorType>(input.getType());
+    int64_t axis;
+    if (!type || !type.hasSizes() ||
+        !matchPattern(dim, Torch::m_TorchConstantInt(&axis)))
+      return std::nullopt;
+    ArrayRef<int64_t> sizes = type.getSizes();
+    axis = Torch::toPositiveDim(axis, sizes.size());
+    if (!Torch::isValidDim(axis, sizes.size()) ||
+        sizes[axis] == Torch::kUnknownSize)
+      return std::nullopt;
+    return sizes[axis];
+  }
+  return std::nullopt;
+}
+
 class ScatterSrcLowering : public OpConversionPattern<Torch::AtenScatterSrcOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -554,40 +591,56 @@ class ScatterSrcLowering : public OpConversionPattern<Torch::AtenScatterSrcOp> {
         srcType.getElementType() != dataType.getElementType() ||
         (!dataType.getElementType().isF16() &&
          !dataType.getElementType().isF32()) ||
-        !indexType.getElementType().isSignlessInteger(64) || !values ||
+        !indexType.getElementType().isSignlessInteger(64) ||
         !matchPattern(op.getDim(), Torch::m_TorchConstantInt(&axis)))
       return rewriter.notifyMatchFailure(
-          op, "requires static matching source and literal i64 indices");
+          op, "requires static matching source and i64 indices");
     axis = Torch::toPositiveDim(axis, dataType.getRank());
     if (!Torch::isValidDim(axis, dataType.getRank()))
       return rewriter.notifyMatchFailure(op, "axis out of range");
+    if (!values) {
+      // Without literal indices the scatter kernel's unchecked writes need
+      // another proof. Indices from an argmax over an axis no longer than the
+      // scattered one are in bounds, and with one index per scattered row no
+      // two writes can reach the same element.
+      std::optional<int64_t> bound = argmaxExtent(op.getIndex());
+      if (!bound || *bound > dataType.getDimSize(axis) ||
+          indexType.getDimSize(axis) != 1)
+        return rewriter.notifyMatchFailure(
+            op, "requires literal indices, or one argmax index per row "
+                "within the scattered axis");
+    }
     for (int64_t d = 0; d < dataType.getRank(); ++d)
       if (d != axis && indexType.getDimSize(d) > dataType.getDimSize(d))
         return rewriter.notifyMatchFailure(op, "index shape exceeds data");
-    constexpr int64_t maxCoordinates = 1048576;
-    int64_t budget = maxCoordinates / dataType.getRank();
-    for (int64_t extent : indexType.getShape()) {
-      if (extent > budget)
-        return rewriter.notifyMatchFailure(
-            op, "scatter coordinate table exceeds the supported size");
-      budget /= extent;
-    }
-    std::set<SmallVector<int64_t>> destinations;
-    int64_t linear = 0;
-    for (const APInt &value : values.getValues<APInt>()) {
-      if (value.isNegative() ||
-          value.getLimitedValue() >=
-              static_cast<uint64_t>(dataType.getDimSize(axis)))
-        return rewriter.notifyMatchFailure(op, "index out of bounds");
-      int64_t position = linear++;
-      SmallVector<int64_t> coordinate(dataType.getRank());
-      for (int64_t d = dataType.getRank(); d-- > 0;) {
-        coordinate[d] = position % indexType.getDimSize(d);
-        position /= indexType.getDimSize(d);
+    // Literal indices are checked element by element.
+    if (values) {
+      constexpr int64_t maxCoordinates = 1048576;
+      int64_t budget = maxCoordinates / dataType.getRank();
+      for (int64_t extent : indexType.getShape()) {
+        if (extent > budget)
+          return rewriter.notifyMatchFailure(
+              op, "scatter coordinate table exceeds the supported size");
+        budget /= extent;
       }
-      coordinate[axis] = value.getSExtValue();
-      if (!destinations.insert(coordinate).second)
-        return rewriter.notifyMatchFailure(op, "duplicate scatter destination");
+      std::set<SmallVector<int64_t>> destinations;
+      int64_t linear = 0;
+      for (const APInt &value : values.getValues<APInt>()) {
+        if (value.isNegative() ||
+            value.getLimitedValue() >=
+                static_cast<uint64_t>(dataType.getDimSize(axis)))
+          return rewriter.notifyMatchFailure(op, "index out of bounds");
+        int64_t position = linear++;
+        SmallVector<int64_t> coordinate(dataType.getRank());
+        for (int64_t d = dataType.getRank(); d-- > 0;) {
+          coordinate[d] = position % indexType.getDimSize(d);
+          position /= indexType.getDimSize(d);
+        }
+        coordinate[axis] = value.getSExtValue();
+        if (!destinations.insert(coordinate).second)
+          return rewriter.notifyMatchFailure(op,
+                                             "duplicate scatter destination");
+      }
     }
     FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
     if (failed(ctxOrFailure))
