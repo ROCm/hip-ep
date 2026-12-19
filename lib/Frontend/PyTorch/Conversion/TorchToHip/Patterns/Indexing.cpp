@@ -9,6 +9,7 @@
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/IR/DialectResourceBlobManager.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 #include "torch-mlir/Dialect/Torch/Utils/Utils.h"
@@ -38,10 +39,29 @@ bool isPositiveStatic(RankedTensorType type) {
 }
 
 // Returns the integer values of `value` when it is a Torch tensor literal.
+// The integers of a literal tensor. A model's constants, such as a channel
+// permutation, are embedded as resources rather than inline, so those are read
+// through their blob.
 DenseIntElementsAttr getLiteralIntegers(Value value) {
   auto literal = value.getDefiningOp<Torch::ValueTensorLiteralOp>();
-  return literal ? dyn_cast<DenseIntElementsAttr>(literal.getValue())
-                 : DenseIntElementsAttr{};
+  if (!literal)
+    return {};
+  if (auto inlineValues = dyn_cast<DenseIntElementsAttr>(literal.getValue()))
+    return inlineValues;
+  auto resource = dyn_cast<DenseResourceElementsAttr>(literal.getValue());
+  auto type = resource ? dyn_cast<RankedTensorType>(resource.getType())
+                       : RankedTensorType();
+  auto *blob = resource ? resource.getRawHandle().getBlob() : nullptr;
+  if (!blob || !type || !type.getElementType().isIntOrIndex())
+    return {};
+  // The Torch type is signed; the attribute's integers are signless.
+  auto signless = RankedTensorType::get(
+      type.getShape(),
+      IntegerType::get(type.getContext(), type.getElementTypeBitWidth()));
+  if (!DenseElementsAttr::isValidRawBuffer(signless, blob->getData()))
+    return {};
+  return dyn_cast<DenseIntElementsAttr>(
+      DenseElementsAttr::getFromRawBuffer(signless, blob->getData()));
 }
 
 class TensorListLowering
