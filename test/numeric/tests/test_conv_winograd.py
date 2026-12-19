@@ -1390,7 +1390,8 @@ def _make_d2s_chain_model(cin, c, k, hs, ws, leaky_after_view, n=1, seed=31):
 
 class TestConvWinogradViewReadNhwcSource:
     """HIPDNN_EP_WINOGRAD_VIEW=d2s with the channels-last layout: the Winograd conv behind a DepthToSpace reads the
-    source in place, stored [N, H, W, 4 C] by its producer (a Winograd conv here), one vector load per tile position.
+    source in place, stored [N, H, W, 4 C] by its producer (a Winograd conv or a conv kernel), one vector load per tile
+    position.
     The plain flow rounds differently (its conv behind the view is a rocMLIR conv, or its LeakyRelu runs on fp16
     values instead of in the first conv's epilogue), so the result is close to it, not equal."""
 
@@ -1428,7 +1429,10 @@ class TestConvWinogradViewReadNhwcSource:
         plain, nhwc = outputs["0"], outputs["d2s"]
         assert not any("input_view" in op for op in plain[1]), plain[1]
         assert sum('input_view = "d2s"' in op and "input_nhwc = true" in op for op in nhwc[1]) == 1, nhwc[1]
-        assert sum("output_nhwc = true" in op for op in nhwc[1]) == 1, nhwc[1]
+        # The producer is a Winograd conv with the channels-last store, or, where the gate of the layout sends it
+        # to a rocMLIR conv (few output tiles), a conv kernel that stores channels-last.
+        producers = [op for op in nhwc[1] if "input_view" not in op]
+        assert len(producers) <= 1 and all("output_nhwc = true" in op for op in producers), nhwc[1]
         ref = plain[0].astype(np.float64)
         rel = float(np.linalg.norm(nhwc[0].astype(np.float64) - ref) / max(np.linalg.norm(ref), 1e-30))
         print(f"d2s view read (channels-last source) against the plain flow: rel_l2 {rel:.3e}")
