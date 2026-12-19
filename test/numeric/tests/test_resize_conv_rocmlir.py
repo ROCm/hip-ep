@@ -121,8 +121,11 @@ def _assert_resize_absorbed(dump_dir: Path) -> None:
         )
     ir = "\n".join(path.read_text(encoding="utf-8", errors="replace") for path in dumps)
     # The tail dump starts after rocMLIR fusion. An absorbed upsample is a
-    # hip.rocmlir dispatch (later wrap_rocmlir) and no resize op.
-    if "hip.rocmlir" not in ir and "wrap_rocmlir" not in ir:
+    # hip.rocmlir dispatch (later wrap_rocmlir) and no resize op. With the
+    # channels-last layout a Winograd conv reads the upsample's source in
+    # place (hip.winograd_conv, later wrap_winograd_conv): no resize op either.
+    kernels = ("hip.rocmlir", "wrap_rocmlir", "hip.winograd_conv", "wrap_winograd_conv")
+    if not any(kernel in ir for kernel in kernels):
         pytest.fail(
             "compiled IR never dispatched rocMLIR, so the upsample absorb was not exercised"
         )
