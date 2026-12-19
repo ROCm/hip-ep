@@ -913,11 +913,14 @@ class CumsumLowering : public OpConversionPattern<Torch::AtenCumsumOp> {
                   ->getResult(0);
     }
     if (widenInt32)
-      input = hip::CastOp::create(
-                  rewriter, loc, context, input,
-                  hip::pytorch::emptyLike(rewriter, loc, input, target),
-                  rewriter.getI64IntegerAttr(hip::pytorch::kCastInt64))
-                  ->getResult(0);
+      input =
+          hip::CastOp::create(
+              rewriter, loc, context, input,
+              tensor::EmptyOp::create(
+                  rewriter, loc,
+                  cast<RankedTensorType>(input.getType()).getShape(), target),
+              rewriter.getI64IntegerAttr(hip::pytorch::kCastInt64))
+              ->getResult(0);
     auto axisType = RankedTensorType::get({}, rewriter.getI64Type());
     auto axisAttr = DenseIntElementsAttr::get(axisType, APInt(64, axis));
     Value axisValue =
