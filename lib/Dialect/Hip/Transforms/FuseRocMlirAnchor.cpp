@@ -562,12 +562,19 @@ void KernelRegion::absorbInputProducers(
 // smaller tensor. Pass that tensor in and rebuild the view inside the kernel;
 // leaving hip.resize outside would still write the expanded copy. This takes
 // the upsample in front of a convolution's input, and one that the epilogue
-// reads, such as the upsampled operand of the Add behind a convolution.
+// reads, such as the upsampled operand of the Add behind a convolution. Input
+// views and unary ops of the kernel (a crop of the upsampled tensor, say) are
+// already absorbed by now, so the upsample may sit behind them: the candidates
+// are every kernel operand a hip.resize produces, which the checks below
+// accept only when this kernel is the one reader.
 void KernelRegion::absorbNearestUpsamples() {
   SmallVector<Value> candidates;
   if (auto conv = dyn_cast<ConvOp>(anchor))
     candidates.push_back(conv.getInput());
   llvm::append_range(candidates, epilogueInputs);
+  for (Value operand : operands)
+    if (operand.getDefiningOp<ResizeOp>())
+      candidates.push_back(operand);
 
   for (Value input : candidates) {
     if (!operands.contains(input))

@@ -240,3 +240,93 @@ def test_nearest_upsample_in_epilogue_rocmlir(
         _assert_resize_absorbed(Path(dump_dir))
     assert np.isfinite(actual[0]).all()
     compare_outputs(actual, expected, atol=2e-2, rtol=2e-2)
+
+
+def _make_resize_slice_conv_model(in_shape: list[int], out_channels: int, seed: int):
+    """Resize(nearest, 2x) -> Slice(H=[1:-1]) -> Conv: odd-offset crop between
+    an integer nearest upsample and a convolution."""
+    rng = np.random.default_rng(seed)
+    n, c, h, w = in_shape
+    up_h, up_w = 2 * h, 2 * w
+    crop_h = up_h - 2
+    wt = rng.uniform(-0.5, 0.5, [out_channels, c, 3, 3])
+    b = rng.uniform(-0.5, 0.5, [out_channels])
+    w_init = helper.make_tensor(
+        "W", TensorProto.FLOAT16, wt.shape, wt.astype(np.float16).ravel()
+    )
+    b_init = helper.make_tensor(
+        "B", TensorProto.FLOAT16, b.shape, b.astype(np.float16).ravel()
+    )
+    scales_init = helper.make_tensor(
+        "scales", TensorProto.FLOAT, [4], [1.0, 1.0, 2.0, 2.0]
+    )
+    starts_init = helper.make_tensor("starts", TensorProto.INT64, [4], [0, 0, 1, 0])
+    ends_init = helper.make_tensor(
+        "ends", TensorProto.INT64, [4], [n, c, up_h - 1, up_w]
+    )
+    axes_init = helper.make_tensor("axes", TensorProto.INT64, [4], [0, 1, 2, 3])
+    steps_init = helper.make_tensor("steps", TensorProto.INT64, [4], [1, 1, 1, 1])
+
+    nodes = [
+        helper.make_node(
+            "Resize",
+            ["X", "", "scales"],
+            ["U"],
+            mode="nearest",
+            coordinate_transformation_mode="asymmetric",
+            nearest_mode="floor",
+        ),
+        helper.make_node("Slice", ["U", "starts", "ends", "axes", "steps"], ["S"]),
+        helper.make_node(
+            "Conv",
+            ["S", "W", "B"],
+            ["Y"],
+            kernel_shape=[3, 3],
+            pads=[0, 1, 0, 1],
+            strides=[1, 1],
+        ),
+    ]
+    out_shape = [n, out_channels, crop_h - 2, up_w]
+    x_info = helper.make_tensor_value_info("X", TensorProto.FLOAT16, in_shape)
+    y_info = helper.make_tensor_value_info("Y", TensorProto.FLOAT16, out_shape)
+    return make_model_from_nodes(
+        nodes,
+        [x_info],
+        [y_info],
+        initializers=[
+            scales_init,
+            starts_init,
+            ends_init,
+            axes_init,
+            steps_init,
+            w_init,
+            b_init,
+        ],
+        opset=13,
+    )
+
+
+@pytest.mark.parametrize(
+    "in_shape",
+    [
+        [1, 8, 12, 14],
+        [2, 4, 8, 10],
+    ],
+    ids=["1x8x12x14", "2x4x8x10"],
+)
+def test_nearest_upsample_slice_conv_rocmlir(
+    model_runner, monkeypatch, request, in_shape
+):
+    """An odd-offset row crop between a nearest upsample and a conv is absorbed
+    into the rocMLIR kernel together with the upsample."""
+    _require_rocmlir_build(request)
+    monkeypatch.setenv("HIPDNN_EP_ROCMLIR", "1")
+    with tempfile.TemporaryDirectory(prefix="resize-slice-conv-") as dump_dir:
+        monkeypatch.setenv("HIPDNN_EP_IR_DUMP_PATH", str(Path(dump_dir) / "ir.mlir"))
+        monkeypatch.setenv("HIPDNN_EP_IR_DUMP_AFTER_ONLY", "1")
+        model = _make_resize_slice_conv_model(in_shape, out_channels=8, seed=19)
+        x = np.random.default_rng(7).uniform(-1, 1, in_shape).astype(np.float16)
+        actual, expected = model_runner.run_sample(model, [x])
+        _assert_resize_absorbed(Path(dump_dir))
+    assert np.isfinite(actual[0]).all()
+    compare_outputs(actual, expected, atol=2e-2, rtol=2e-2)
