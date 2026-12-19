@@ -11,8 +11,8 @@ leave-one-shape-out on a measurement set (schedule_generate.py records):
 
   - M rule: a measured choice holds for every M whose log is closer to its M
     than to the neighbouring measured M's (boundary floor(sqrt(m_i * m_i+1))).
-    The largest measured M's choice holds above it. Where the built-in
-    schedule won, no entry is emitted.
+    Midpoint ranges are capped and clipped to the same legal rows as the
+    generated table. Where the built-in schedule won, no entry is emitted.
   - Shape rules, for an (N, K) the table does not list:
       nearest:   the measured shape nearest in (log N, log K);
       flops:     nearest in (log N*K, log N/K), weighting work per row twice
@@ -37,18 +37,16 @@ scoring the frozen rule on shapes it has never seen.
 Selection: the lowest score wins; rules within 0.1% of it are tied, and ties
 go to the higher agreement, then to the simpler rule (RULES order). The M rule
 is chosen the same way from each M rule's best score, and a tie goes to
-midpoint, whose ranges cover every M. Shape distances are compared after
+midpoint. Shape distances are compared after
 rounding to 1e-9, so an exact tie between two shapes goes to the smaller
 (N, K) regardless of floating-point rounding (ScheduleForwarding.cpp rounds
 the same way).
 
-With --forward-margin F it also scores what the packed compiler does for a
-table generated with schedule_generate.py --forward-margin F: forward to the
-nearest listed shape (every measured shape is listed), then use only that
-shape's ranges whose winner beat the built-in schedule by more than F. Each
-result also counts the points slower than the built-in schedule by more than
-epsilon (regressions_beyond_epsilon). With --predict, the margin applies to
-the predictions.
+--midpoint-margin and --forward-margin apply the generator's margins to
+every candidate rule in both scoring and prediction. An exact group uses its
+local ranges. Other shapes can use only forwardable ranges legal at their
+dimensions. --check-table checks the selected M rule against the shipped
+profile, including every range and forward mark.
 """
 
 import argparse
@@ -59,8 +57,8 @@ import json
 import math
 from pathlib import Path
 
-from schedule_generate import NoiseBands, read_lines, read_measurements, winners
-from schedule_table import DEFAULT, midpoint_ranges
+from schedule_generate import NoiseBands, generate, read_lines, read_measurements
+from schedule_table import DEFAULT, F32_POLICY, preference_fits
 
 
 def lookup(ranges, m):
@@ -90,93 +88,67 @@ def _ranked(shape, shapes, distance):
     return sorted(shapes, key=lambda other: (_rounded(distance(shape, other)), other))
 
 
-def predict(rule, shape, m, schedules):
+def predict(rule, shape, m, schedules, forwarded=None, policy=F32_POLICY):
     """The choice for |shape| at |m| from {(n, k): ranges} of other shapes."""
     if shape in schedules:
         return lookup(schedules[shape], m)
+    if not schedules or rule == "default":
+        return DEFAULT
     shapes = list(schedules)
+    available = schedules if forwarded is None else forwarded
+
+    def vote(source):
+        choice = lookup(available[source], m)
+        if choice is DEFAULT or not preference_fits(policy, choice, *shape, m, m):
+            return DEFAULT
+        return choice
+
     if rule == "nearest":
-        return lookup(schedules[_ranked(shape, shapes, _nearest_distance)[0]], m)
+        return vote(_ranked(shape, shapes, _nearest_distance)[0])
     if rule == "flops":
-        return lookup(schedules[_ranked(shape, shapes, _flops_distance)[0]], m)
+        return vote(_ranked(shape, shapes, _flops_distance)[0])
     if rule == "majority3":
         ranked = _ranked(shape, shapes, _nearest_distance)[:3]
-        votes = [lookup(schedules[s], m) for s in ranked]
+        votes = [vote(s) for s in ranked]
         counts = Counter(json.dumps(v, sort_keys=True) for v in votes)
         best = max(counts.values())
-        for vote in votes:  # nearest first
-            if counts[json.dumps(vote, sort_keys=True)] == best:
-                return vote
-    if rule == "default":
-        return DEFAULT
+        for choice in votes:  # nearest first
+            if counts[json.dumps(choice, sort_keys=True)] == best:
+                return choice
     raise ValueError(f"unknown rule {rule}")
-
-
-def predict_forwarded(shape, m, listed, forwarded):
-    """The packed compiler's choice for an unlisted |shape|: the nearest
-    shape of |listed| (every measured shape, including those whose built-in
-    schedule always won), restricted to its |forwarded| ranges."""
-    if shape in listed:
-        return lookup(listed[shape], m)
-    source = _ranked(shape, list(listed), _nearest_distance)[0]
-    return lookup(forwarded[source], m)
 
 
 RULES = ("nearest", "flops", "majority3", "default")
 TIE = 0.001
 
 
-def shape_schedules(measured, defaults, bands, policy, encoding, m_rule="midpoint"):
-    """{(n, k): ranges} from the ε-filtered winners at each measured M."""
-    schedules = {}
-    for (p, e, n, k), timings in measured.items():
-        if (p, e) != (policy, encoding):
-            continue
-        chosen = winners((p, e, n, k), timings, defaults, bands)
-        choices = {
-            m: json.loads(chosen[m]) if m in chosen else DEFAULT for m in timings
-        }
-        if m_rule == "exact":
-            schedules[(n, k)] = [
-                (m, m, c) for m, c in sorted(choices.items()) if c is not DEFAULT
-            ]
-        else:
-            schedules[(n, k)] = midpoint_ranges(choices)
-    return schedules
+def shape_schedules(profile):
+    """Keep every measured shape, including empty groups, in both lookups."""
+    listed, forwarded = {}, {}
+    for group in profile["groups"]:
+        shape = group["n"], group["k"]
+        listed[shape], forwarded[shape] = [], []
+        for lo, hi, index, *mark in group["ranges"]:
+            row = (lo, hi, profile["configs"][index])
+            listed[shape].append(row)
+            if not mark:
+                forwarded[shape].append(row)
+    return listed, forwarded
 
 
-def evaluate(
-    measured, defaults, bands, policy, encoding, rule, m_rule, forward_margin=None
-):
-    """Leave each (N, K) out; score every measured point of it. With
-    |forward_margin|, score predict_forwarded instead of |rule|."""
-    schedules = shape_schedules(measured, defaults, bands, policy, encoding, m_rule)
-    if forward_margin is not None:
-        forwarded = shape_schedules(
-            measured,
-            defaults,
-            NoiseBands([forward_margin], []),
-            policy,
-            encoding,
-            m_rule,
-        )
+def evaluate(measured, defaults, bands, rule, m_rule, schedules, forwarded):
+    """Hold out one full shape at a time from the generated table."""
     logs, scored, worst, losses, points = 0.0, 0.0, (1.0, None), 0, 0
     regressions = 0
     for (p, e, n, k), timings in sorted(measured.items()):
-        if (p, e) != (policy, encoding):
-            continue
         others = {s: r for s, r in schedules.items() if s != (n, k)}
         for m, candidates in sorted(timings.items()):
             default = defaults[(p, e, n, k, m)]
-            if forward_margin is None:
-                choice = predict(rule, (n, k), m, others)
-            else:
-                choice = predict_forwarded((n, k), m, others, forwarded)
+            choice = predict(rule, (n, k), m, others, forwarded, p)
             spelling = (
                 default if choice is DEFAULT else json.dumps(choice, sort_keys=True)
             )
-            # A layout not measured here is illegal at this shape; the command
-            # then falls back to the built-in schedule.
+            # The corpus omits legal layouts whose launch equalled the built-in.
             time = candidates.get(spelling, candidates[default])
             slowdown = time / min(candidates.values())
             logs += math.log(slowdown)
@@ -191,7 +163,6 @@ def evaluate(
     return {
         "rule": rule,
         "m_rule": m_rule,
-        "forward_margin": None if forward_margin is None else str(forward_margin),
         "regressions_beyond_epsilon": regressions,
         "points": points,
         "score": math.exp(scored / points),
@@ -206,16 +177,12 @@ def agreement(table, policy, rule):
     """Fraction of a table's entries that |rule| reproduces from the other
     shapes, holding each (N, K) out (exact M)."""
     profile = table["policies"][policy]
-    configs = profile["configs"]
-    schedules = {
-        (g["n"], g["k"]): [(lo, hi, configs[i]) for lo, hi, i, *_ in g["ranges"]]
-        for g in profile["groups"]
-    }
+    schedules, forwarded = shape_schedules(profile)
     hits = total = 0
     for shape, ranges in schedules.items():
         others = {s: r for s, r in schedules.items() if s != shape}
         for lo, _, config in ranges:
-            hits += predict(rule, shape, lo, others) == config
+            hits += predict(rule, shape, lo, others, forwarded, policy) == config
             total += 1
     if not total:
         raise SystemExit(f"--agreement: {policy} has no entries to agree with")
@@ -274,34 +241,54 @@ def main():
     parser.add_argument(
         "--forward-margin",
         type=Fraction,
-        help="also score forwarding only winners that beat the built-in "
-        "schedule by more than this (schedule_generate.py --forward-margin)",
+        help="forward only wins larger than this margin",
+    )
+    parser.add_argument(
+        "--midpoint-margin",
+        type=Fraction,
+        help="extend only wins larger than this margin between measured Ms",
+    )
+    parser.add_argument(
+        "--check-table",
+        type=Path,
+        help="fail if the selected rule generates a different policy",
     )
     args = parser.parse_args()
     measured, defaults = read_measurements(read_lines(args.measurements))
+    measured = {
+        g: times
+        for g, times in measured.items()
+        if g[:2] == (args.policy, args.encoding)
+    }
+    if not measured:
+        parser.error("no measurements for the requested policy and encoding")
     bands = NoiseBands(args.epsilon, args.band_edges)
-    if args.predict:
-        schedules = shape_schedules(
-            measured, defaults, bands, args.policy, args.encoding, args.m_rule
+
+    def profile(m_rule):
+        raw = generate(
+            "interpolation",
+            {},
+            measured,
+            defaults,
+            bands,
+            m_rule,
+            args.forward_margin,
+            args.midpoint_margin,
         )
-        if args.forward_margin is not None:
-            forwarded = shape_schedules(
-                measured,
-                defaults,
-                NoiseBands([args.forward_margin], []),
-                args.policy,
-                args.encoding,
-                args.m_rule,
-            )
+        return json.loads(raw)["policies"][args.policy]
+
+    if args.predict:
+        if args.check_table:
+            parser.error("--check-table requires rule selection")
+        schedules, forwarded = shape_schedules(profile(args.m_rule))
         for line in args.predict.read_text().splitlines():
             if not line.strip():
                 continue
             point = json.loads(line)
             shape = (point["n"], point["k"])
-            if args.forward_margin is None:
-                choice = predict(args.rule, shape, point["m"], schedules)
-            else:
-                choice = predict_forwarded(shape, point["m"], schedules, forwarded)
+            choice = predict(
+                args.rule, shape, point["m"], schedules, forwarded, args.policy
+            )
             print(
                 json.dumps(
                     {
@@ -317,11 +304,14 @@ def main():
         return
     table = json.loads(args.agreement.read_text()) if args.agreement else None
     results = {}
+    profiles = {}
     for m_rule in ("midpoint", "exact"):
+        profiles[m_rule] = profile(m_rule)
+        schedules, forwarded = shape_schedules(profiles[m_rule])
         results[m_rule] = []
         for rule in RULES:
             result = evaluate(
-                measured, defaults, bands, args.policy, args.encoding, rule, m_rule
+                measured, defaults, bands, rule, m_rule, schedules, forwarded
             )
             if table:
                 result["agreement"] = agreement(
@@ -329,26 +319,24 @@ def main():
                 )
             results[m_rule].append(result)
     best_m_rule = select_m_rule(results)
-    margin_results = []
-    if args.forward_margin is not None:
-        margin_results.append(
-            evaluate(
-                measured,
-                defaults,
-                bands,
-                args.policy,
-                args.encoding,
-                "nearest",
-                "midpoint",
-                args.forward_margin,
-            )
-        )
     report = {
         "rule_sha256": rule_identity(),
         "chosen": {"m_rule": best_m_rule, "rule": select(results[best_m_rule])},
-        "results": results["midpoint"] + results["exact"] + margin_results,
+        "results": results["midpoint"] + results["exact"],
+        "midpoint_margin": (
+            str(args.midpoint_margin) if args.midpoint_margin is not None else None
+        ),
+        "forward_margin": (
+            str(args.forward_margin) if args.forward_margin is not None else None
+        ),
     }
     print(json.dumps(report, indent=1))
+    if args.check_table:
+        shipped = json.loads(args.check_table.read_text())["policies"][args.policy]
+        if profiles[best_m_rule] != shipped:
+            raise SystemExit(
+                f"selected {best_m_rule} profile differs from {args.check_table}"
+            )
     if args.expect and list(args.expect) != [report["chosen"]["rule"], best_m_rule]:
         raise SystemExit(f"expected {args.expect}, chose {report['chosen']}")
 

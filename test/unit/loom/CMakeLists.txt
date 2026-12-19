@@ -47,6 +47,8 @@ add_test(NAME Loom.ScheduleInterpolationChoice
           "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1151-q4_K-f32-t40.jsonl.gz"
           --epsilon 0.0332 0.05 --band-edges 16
           --agreement "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/gfx1201.lut.json"
+          --midpoint-margin 0.15 --forward-margin 0.4
+          --check-table "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/gfx1151.lut.json"
           --expect nearest midpoint)
 
 # The gfx1201 FP32 table's rule is the one the same selection picks on its own
@@ -54,7 +56,9 @@ add_test(NAME Loom.ScheduleInterpolationChoice
 add_test(NAME Loom.ScheduleInterpolationChoiceGfx1201
   COMMAND "${Python3_EXECUTABLE}" -B "${_loom_schedules}/schedule_interpolate.py"
           "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1201-q4_K-f32-t41.jsonl.gz"
-          --epsilon 0.3568 0.0519 --band-edges 16 --expect nearest midpoint)
+          --epsilon 0.3568 0.0519 --band-edges 16 --midpoint-margin 0.15 --forward-margin 0.4
+          --check-table "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/gfx1201.lut.json"
+          --expect nearest midpoint)
 
 add_test(NAME Loom.ScheduleGenerator
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/schedule_generate_test.py"

@@ -20,7 +20,10 @@ processor.
 
 The shipped tables are generated; do not edit them by hand. Regenerate them
 with `python3 regenerate.py` after changing anything under `sources/`.
-`Loom.ScheduleTablesUpToDate` fails when they are out of date.
+`Loom.ScheduleTablesUpToDate` checks the regenerated files.
+`Loom.ScheduleInterpolationChoice` and `Loom.ScheduleInterpolationChoiceGfx1201`
+score each candidate rule with the deployed margins and compare the selected
+FP32 ranges and forward marks with the corresponding shipped table.
 
 | File | Contents |
 |---|---|
