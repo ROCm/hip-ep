@@ -1829,14 +1829,14 @@ class TestConvWinogradResidualNhwc:
         (
             12,
             16,
-            1000,
+            1008,
             128,
             264,
             12,
             12,
             8,
             (True, False),
-        ),  # 8 waves, load only: conv3 has C * K >= 2^18
+        ),  # 8 waves, load only: conv3 has C * K >= 2^18; C % 16 == 0, so conv1 keeps 8 waves when it stores channels-last
     ]
 
     @pytest.mark.parametrize("tail", ["add", "relu_add_relu", "leaky_scale_add_leaky"])
