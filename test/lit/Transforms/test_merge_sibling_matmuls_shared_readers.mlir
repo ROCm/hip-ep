@@ -4,31 +4,32 @@
 // ============================================================================
 // TEST PURPOSE:
 // Verify the shared-reader members of hip-merge-sibling-matmuls
-// (conv-fusion-params): a conv joins the merged group of the convs on its
-// input when a channel concat reads it, or several anchors, under the cost
-// rule of the parameter set. Without the option the pass is as before.
+// (shared-readers): a conv joins the merged group of the convs on its input
+// when a channel concat reads it, or several anchors. Nothing is priced; the
+// merged conv carries the derived mark (mark-derived). Without the options
+// the pass is as before.
 //
 // Test cases:
-// 1. two_concat_bound  - two convs that feed a concat: one conv, two copies;
-//                        the rule finds a gain
-// 2. concat_and_kernel - a concat-bound conv next to a kernel-read one: the
-//                        copy and the channels-first read cost as much as
-//                        the kernel saves: kept by the rule, merged with
-//                        :force
+// 1. two_concat_bound  - two convs that feed a concat: one conv
+// 2. concat_and_kernel - a concat-bound conv next to a kernel-read one: one
+//                        conv
 // 3. two_anchors       - a conv read by two convs next to a kernel-read one:
-//                        kept by the rule, merged with :force
+//                        one conv
 // 4. own_activation    - the concat-bound conv has an activation the other
-//                        has not: it would stay on the slice; never merged
+//                        has not: it would stay on the slice; kept
+// 5. graph_output      - a conv that the function returns: another kind of
+//                        reader; kept
+// 6. derived           - a conv with the derived mark is no sibling; kept
 // ============================================================================
 
-// RUN: hip-mlir-opt %s --split-input-file --hip-merge-sibling-matmuls="conv-fusion-params=gfx1151" | FileCheck %s --check-prefixes=CHECK,RULE
-// RUN: hip-mlir-opt %s --split-input-file --hip-merge-sibling-matmuls="conv-fusion-params=gfx1151:force" | FileCheck %s --check-prefixes=CHECK,FORCE
+// RUN: hip-mlir-opt %s --split-input-file --hip-merge-sibling-matmuls="shared-readers=true mark-derived=true" | FileCheck %s
 // RUN: hip-mlir-opt %s --split-input-file --hip-merge-sibling-matmuls | FileCheck %s --check-prefix=OFF
 
 // OFF-NOT: tensor.extract_slice
 
 // CHECK-LABEL: func.func @main_graph
 // CHECK: %[[M:.*]] = hip.conv(%arg0) ins(%arg1, %{{.*}} : tensor<1x4x2x2xf16>, tensor<6x4x1x1xf16>)
+// CHECK-SAME: hip.fusion_derived
 // CHECK-DAG: %[[P:.*]] = tensor.extract_slice %[[M]][0, 0, 0, 0] [1, 2, 2, 2] [1, 1, 1, 1]
 // CHECK-DAG: %[[Q:.*]] = tensor.extract_slice %[[M]][0, 2, 0, 0] [1, 4, 2, 2] [1, 1, 1, 1]
 // CHECK: tensor.insert_slice %[[P]] into
@@ -49,12 +50,11 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x4x2x2xf16>) -> tensor<1x6
 // -----
 
 // CHECK-LABEL: func.func @main_graph
-// RULE-NOT: tensor.extract_slice
-// FORCE: %[[M:.*]] = hip.conv(%arg0) ins(%arg1, %{{.*}} : tensor<1x4x2x2xf16>, tensor<6x4x1x1xf16>)
-// FORCE-DAG: %[[P:.*]] = tensor.extract_slice %[[M]][0, 0, 0, 0] [1, 2, 2, 2] [1, 1, 1, 1]
-// FORCE-DAG: %[[Q:.*]] = tensor.extract_slice %[[M]][0, 2, 0, 0] [1, 4, 2, 2] [1, 1, 1, 1]
-// FORCE: %[[R:.*]] = hip.conv(%arg0) ins(%[[Q]],
-// FORCE: tensor.insert_slice %[[P]] into
+// CHECK: %[[M:.*]] = hip.conv(%arg0) ins(%arg1, %{{.*}} : tensor<1x4x2x2xf16>, tensor<6x4x1x1xf16>)
+// CHECK-DAG: %[[P:.*]] = tensor.extract_slice %[[M]][0, 0, 0, 0] [1, 2, 2, 2] [1, 1, 1, 1]
+// CHECK-DAG: %[[Q:.*]] = tensor.extract_slice %[[M]][0, 2, 0, 0] [1, 4, 2, 2] [1, 1, 1, 1]
+// CHECK: %[[R:.*]] = hip.conv(%arg0) ins(%[[Q]],
+// CHECK: tensor.insert_slice %[[P]] into
 func.func @main_graph(%ctx: !hip.context, %x: tensor<1x4x2x2xf16>) -> tensor<1x6x2x2xf16> {
   %w0 = hip.constant {value = dense<0.5> : tensor<2x4x1x1xf16>} : tensor<2x4x1x1xf16>
   %w1 = hip.constant {value = dense<0.25> : tensor<4x4x1x1xf16>} : tensor<4x4x1x1xf16>
@@ -74,13 +74,12 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x4x2x2xf16>) -> tensor<1x6
 // -----
 
 // CHECK-LABEL: func.func @main_graph
-// RULE-NOT: tensor.extract_slice
-// FORCE: %[[M:.*]] = hip.conv(%arg0) ins(%arg1, %{{.*}} : tensor<1x4x2x2xf16>, tensor<6x4x1x1xf16>)
-// FORCE-DAG: %[[P:.*]] = tensor.extract_slice %[[M]][0, 0, 0, 0] [1, 2, 2, 2] [1, 1, 1, 1]
-// FORCE-DAG: %[[Q:.*]] = tensor.extract_slice %[[M]][0, 2, 0, 0] [1, 4, 2, 2] [1, 1, 1, 1]
-// FORCE: hip.conv(%arg0) ins(%[[P]],
-// FORCE: hip.conv(%arg0) ins(%[[P]],
-// FORCE: hip.conv(%arg0) ins(%[[Q]],
+// CHECK: %[[M:.*]] = hip.conv(%arg0) ins(%arg1, %{{.*}} : tensor<1x4x2x2xf16>, tensor<6x4x1x1xf16>)
+// CHECK-DAG: %[[P:.*]] = tensor.extract_slice %[[M]][0, 0, 0, 0] [1, 2, 2, 2] [1, 1, 1, 1]
+// CHECK-DAG: %[[Q:.*]] = tensor.extract_slice %[[M]][0, 2, 0, 0] [1, 4, 2, 2] [1, 1, 1, 1]
+// CHECK: hip.conv(%arg0) ins(%[[P]],
+// CHECK: hip.conv(%arg0) ins(%[[P]],
+// CHECK: hip.conv(%arg0) ins(%[[Q]],
 func.func @main_graph(%ctx: !hip.context, %x: tensor<1x4x2x2xf16>) -> (tensor<1x2x2x2xf16>, tensor<1x2x2x2xf16>, tensor<1x4x2x2xf16>) {
   %w0 = hip.constant {value = dense<0.5> : tensor<2x4x1x1xf16>} : tensor<2x4x1x1xf16>
   %w1 = hip.constant {value = dense<0.25> : tensor<4x4x1x1xf16>} : tensor<4x4x1x1xf16>
@@ -118,6 +117,43 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x4x2x2xf16>) -> tensor<1x6
   %r = hip.conv(%ctx) ins(%q, %wr : tensor<1x4x2x2xf16>, tensor<4x4x1x1xf16>) outs(%e2 : tensor<1x4x2x2xf16>) {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x4x2x2xf16>
   %e = tensor.empty() : tensor<1x6x2x2xf16>
   %s0 = tensor.insert_slice %pa into %e[0, 0, 0, 0] [1, 2, 2, 2] [1, 1, 1, 1] : tensor<1x2x2x2xf16> into tensor<1x6x2x2xf16>
+  %s1 = tensor.insert_slice %r into %s0[0, 2, 0, 0] [1, 4, 2, 2] [1, 1, 1, 1] : tensor<1x4x2x2xf16> into tensor<1x6x2x2xf16>
+  return %s1 : tensor<1x6x2x2xf16>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: tensor.extract_slice
+func.func @main_graph(%ctx: !hip.context, %x: tensor<1x4x2x2xf16>) -> (tensor<1x2x2x2xf16>, tensor<1x4x2x2xf16>) {
+  %w0 = hip.constant {value = dense<0.5> : tensor<2x4x1x1xf16>} : tensor<2x4x1x1xf16>
+  %w1 = hip.constant {value = dense<0.25> : tensor<4x4x1x1xf16>} : tensor<4x4x1x1xf16>
+  %wr = hip.constant {value = dense<2.0> : tensor<4x4x1x1xf16>} : tensor<4x4x1x1xf16>
+  %e0 = tensor.empty() : tensor<1x2x2x2xf16>
+  %e1 = tensor.empty() : tensor<1x4x2x2xf16>
+  %e2 = tensor.empty() : tensor<1x4x2x2xf16>
+  %p = hip.conv(%ctx) ins(%x, %w0 : tensor<1x4x2x2xf16>, tensor<2x4x1x1xf16>) outs(%e0 : tensor<1x2x2x2xf16>) {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x2x2x2xf16>
+  %q = hip.conv(%ctx) ins(%x, %w1 : tensor<1x4x2x2xf16>, tensor<4x4x1x1xf16>) outs(%e1 : tensor<1x4x2x2xf16>) {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x4x2x2xf16>
+  %r = hip.conv(%ctx) ins(%q, %wr : tensor<1x4x2x2xf16>, tensor<4x4x1x1xf16>) outs(%e2 : tensor<1x4x2x2xf16>) {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x4x2x2xf16>
+  return %p, %r : tensor<1x2x2x2xf16>, tensor<1x4x2x2xf16>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: tensor.extract_slice
+func.func @main_graph(%ctx: !hip.context, %x: tensor<1x4x2x2xf16>) -> tensor<1x6x2x2xf16> {
+  %w0 = hip.constant {value = dense<0.5> : tensor<2x4x1x1xf16>} : tensor<2x4x1x1xf16>
+  %w1 = hip.constant {value = dense<0.25> : tensor<4x4x1x1xf16>} : tensor<4x4x1x1xf16>
+  %wr = hip.constant {value = dense<2.0> : tensor<4x4x1x1xf16>} : tensor<4x4x1x1xf16>
+  %e0 = tensor.empty() : tensor<1x2x2x2xf16>
+  %e1 = tensor.empty() : tensor<1x4x2x2xf16>
+  %e2 = tensor.empty() : tensor<1x4x2x2xf16>
+  %p = hip.conv(%ctx) ins(%x, %w0 : tensor<1x4x2x2xf16>, tensor<2x4x1x1xf16>) outs(%e0 : tensor<1x2x2x2xf16>) {dilations = [1, 1], group = 1 : i64, hip.fusion_derived, kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x2x2x2xf16>
+  %q = hip.conv(%ctx) ins(%x, %w1 : tensor<1x4x2x2xf16>, tensor<4x4x1x1xf16>) outs(%e1 : tensor<1x4x2x2xf16>) {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x4x2x2xf16>
+  %r = hip.conv(%ctx) ins(%q, %wr : tensor<1x4x2x2xf16>, tensor<4x4x1x1xf16>) outs(%e2 : tensor<1x4x2x2xf16>) {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x4x2x2xf16>
+  %e = tensor.empty() : tensor<1x6x2x2xf16>
+  %s0 = tensor.insert_slice %p into %e[0, 0, 0, 0] [1, 2, 2, 2] [1, 1, 1, 1] : tensor<1x2x2x2xf16> into tensor<1x6x2x2xf16>
   %s1 = tensor.insert_slice %r into %s0[0, 2, 0, 0] [1, 4, 2, 2] [1, 1, 1, 1] : tensor<1x4x2x2xf16> into tensor<1x6x2x2xf16>
   return %s1 : tensor<1x6x2x2xf16>
 }

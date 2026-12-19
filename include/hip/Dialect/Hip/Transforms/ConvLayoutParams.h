@@ -35,32 +35,6 @@ struct GateTableEntry {
   bool winograd;
 };
 
-/// The cost terms of the conv rewrites around a channel concat and an add
-/// (ConvFusion.h), in microseconds. The work of the convs is the same in
-/// both forms of a site and is not part of the rule.
-struct ConvFusionParams {
-  /// What one more conv kernel costs beyond its work: launching it, and the
-  /// part of a small conv's time that does not shrink with its work.
-  double kernelUs = 0;
-  /// A copy kernel of one contiguous span (a slice into a concat): fixed
-  /// part, and per MiB copied.
-  double copyUs = 0;
-  double copyUsPerMiB = 0;
-  /// A copy kernel that samples its source at a step.
-  double sampledCopyUs = 0;
-  double sampledCopyUsPerMiB = 0;
-  /// What a conv kernel loses when it reads its input channels-first where
-  /// it could read it channels-last: a tensor that a concat or a copy reads
-  /// stays channels-first for every kernel that reads it.
-  double channelsFirstReadUs = 0;
-  /// A rewrite needs this much gain: the two directions of a site (one conv
-  /// over the concat, two convs and an add) then never both qualify.
-  double marginUs = 0;
-  /// For measurements: every site that qualifies by its form is rewritten,
-  /// whatever its cost.
-  bool force = false;
-};
-
 struct ConvLayoutParams {
   /// What an arch name is matched with: a full name ("gfx1151") or a family
   /// ("gfx115x", "gfx11").
@@ -90,11 +64,6 @@ struct ConvLayoutParams {
 
   /// N * C * K from which the 8-wave instance runs a Winograd conv.
   int64_t eightWaveWork = 0;
-
-  /// The cost terms of the conv rewrites around a concat and an add. Absent:
-  /// none of them runs (the sibling merge and the concat split keep the
-  /// rules they had).
-  std::optional<ConvFusionParams> fusion;
 };
 
 /// The parameter sets of the arches that have a fit.

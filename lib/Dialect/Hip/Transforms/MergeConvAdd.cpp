@@ -23,13 +23,29 @@
 // shortcut of a residual block): each then reads its input sampled at its
 // stride, a tensor.extract_slice with that step, and the conv has stride 1.
 //
-// The concat of a batch of 1 is a contiguous channel range per input, which
-// the producer of the input writes in place; an input that has no producer
-// to retarget (a sampled input, a view) is copied. The cost rule of
-// ConvFusion.h weighs those copies, and the channels-first reads of the
-// other kernels on the inputs, against the kernel the rewrite removes.
-// This pass is the inverse of hip-split-conv-over-concat; the derived mark
-// keeps a site from going back and forth.
+// The rewrite applies wherever the form matches; nothing is priced. Its
+// guards are structural:
+//
+//   - each conv result is read by the add alone, the filters and biases are
+//     constants, the convs are ungrouped and agree in kernel shape, pads and
+//     dilations (the form);
+//   - the concat copies no whole tensor: an input that is read at stride 1
+//     must be one that its producer writes into the concat in place
+//     (writtenInPlace: the channel range of a batch-1 concat is one
+//     contiguous span). A view, a function argument, a constant or a tensor
+//     that another concat already owns would be copied, and its site is left
+//     alone. An input read through a step view is the one exception: the
+//     conv reads only the sampled elements, and those are what is stored;
+//   - the channels of each input fill whole vector loads, the type condition
+//     of a channels-last tensor (and of a piece of the concat split, the
+//     inverse). A concat with another channel count could never be stored
+//     channels-last, and would take an input that can out of that layout
+//     for good;
+//   - the concat and the merged filter stay below 2^31 bytes
+//     (fitsKernelOffsets);
+//   - neither conv carries the derived mark, and the conv this pass writes
+//     gets it: the pass is the inverse of hip-split-conv-over-concat, and
+//     the mark keeps a site from going back and forth.
 //
 //===----------------------------------------------------------------------===//
 
@@ -44,7 +60,6 @@
 #include <mlir/IR/PatternMatch.h>
 
 #include <llvm/ADT/APFloat.h>
-#include <llvm/Support/Format.h>
 #include <llvm/Support/raw_ostream.h>
 
 #include <optional>
@@ -97,8 +112,6 @@ struct Term {
 struct Site {
   AddOp add;
   Term first, second;
-  SiteCost cost;
-  unsigned copies = 0;
 };
 
 std::optional<Term> asTerm(Value value, RankedTensorType resultType) {
@@ -134,7 +147,10 @@ std::optional<Term> asTerm(Value value, RankedTensorType resultType) {
 struct MergeConvAddPass : public impl::MergeConvAddPassBase<MergeConvAddPass> {
   using impl::MergeConvAddPassBase<MergeConvAddPass>::MergeConvAddPassBase;
 
-  std::optional<Site> match(AddOp add, const ConvFusionParams &params) {
+  /// The site of \p add, or the guard that keeps it (\p refusal) when the
+  /// form matches.
+  std::optional<Site> match(AddOp add, const char *&refusal) {
+    refusal = nullptr;
     auto resultType = dyn_cast<RankedTensorType>(add->getResult(0).getType());
     if (!resultType || !isStaticRank4(resultType) ||
         !isa<FloatType>(resultType.getElementType()) ||
@@ -171,27 +187,36 @@ struct MergeConvAddPass : public impl::MergeConvAddPassBase<MergeConvAddPass> {
                inputA.getDimSize(3) != inputB.getDimSize(3)) {
       return std::nullopt;
     }
-    Site site{add, *first, *second, {}, 0};
-    // The inputs of the concat are stored channels-first: the other kernels
-    // that read them pay for it.
-    SmallVector<InputCopy, 2> copies;
-    unsigned channelsFirstReads = 0;
+    Site site{add, *first, *second};
+    // No whole tensor is copied into the concat, and no tensor of the merged
+    // form outgrows the kernels' offsets.
+    int64_t concatBytes = 0;
     for (Term term : {site.first, site.second}) {
-      ConvOp conv = term.conv;
-      Value input = conv.getInput();
-      if (term.sampled) {
-        auto type = cast<RankedTensorType>(input.getType());
-        copies.push_back({type.getDimSize(1) * resultType.getDimSize(2) *
-                              resultType.getDimSize(3) *
-                              (type.getElementTypeBitWidth() / 8),
-                          true});
-      } else if (int64_t bytes = concatInputCopyBytes(input)) {
-        copies.push_back({bytes, false});
+      Value input = term.conv.getInput();
+      auto type = cast<RankedTensorType>(input.getType());
+      if (!term.sampled && !writtenInPlace(input)) {
+        refusal = "an input would be copied";
+        return std::nullopt;
       }
-      channelsFirstReads += kernelReaders(input, conv);
+      if (vectorBytes > 0 &&
+          (type.getDimSize(1) * (type.getElementTypeBitWidth() / 8)) %
+                  vectorBytes !=
+              0) {
+        refusal = "an input's channels do not fill whole vector loads";
+        return std::nullopt;
+      }
+      concatBytes +=
+          type.getDimSize(1) *
+          (term.sampled ? resultType.getDimSize(2) * resultType.getDimSize(3)
+                        : type.getDimSize(2) * type.getDimSize(3)) *
+          (type.getElementTypeBitWidth() / 8);
     }
-    site.copies = copies.size();
-    site.cost = siteCost(params, copies, channelsFirstReads);
+    if (!fitsKernelOffsets(concatBytes) ||
+        !fitsKernelOffsets(tensorBytes(a.getWeights().getType()) +
+                           tensorBytes(b.getWeights().getType()))) {
+      refusal = "above the kernel offset range";
+      return std::nullopt;
+    }
     return site;
   }
 
@@ -332,32 +357,32 @@ struct MergeConvAddPass : public impl::MergeConvAddPassBase<MergeConvAddPass> {
   }
 
   void runOnOperation() override {
-    const std::optional<ConvFusionParams> params = fusionParams(layoutParams);
-    if (!params)
-      return;
     SmallVector<Site> sites;
     getOperation().walk([&](AddOp add) {
-      std::optional<Site> site = match(add, *params);
-      if (!site)
-        return;
-      const bool merge =
-          params->force || site->cost.mergeGainUs() > params->marginUs;
-      if (verbose) {
-        auto in = [](Term term) {
-          return cast<RankedTensorType>(term.conv.getInput().getType())
-              .getDimSize(1);
+      const char *refusal = nullptr;
+      std::optional<Site> site = match(add, refusal);
+      if (verbose && (site || refusal)) {
+        auto channels = [](Value value) {
+          return cast<RankedTensorType>(value.getType()).getDimSize(1);
         };
         auto type = cast<RankedTensorType>(add->getResult(0).getType());
-        llvm::errs() << "[conv-add] site " << in(site->first) << "+"
-                     << in(site->second) << "->" << type.getDimSize(1) << " @"
-                     << type.getDimSize(2) << "x" << type.getDimSize(3) << ": "
-                     << site->copies << " copied inputs, one conv "
-                     << llvm::format("%.1f", site->cost.oneConvUs)
-                     << " us, two "
-                     << llvm::format("%.1f", site->cost.twoConvUs)
-                     << " us: " << (merge ? "merged" : "kept") << "\n";
+        llvm::errs()
+            << "[conv-add] site "
+            << channels(add->getOperand(1).getDefiningOp<ConvOp>().getInput())
+            << "+"
+            << channels(add->getOperand(2).getDefiningOp<ConvOp>().getInput())
+            << "->" << type.getDimSize(1) << " @" << type.getDimSize(2) << "x"
+            << type.getDimSize(3) << ": ";
+        if (site)
+          llvm::errs() << "merged"
+                       << (site->first.sampled || site->second.sampled
+                               ? " (one input through a step view)"
+                               : "")
+                       << "\n";
+        else
+          llvm::errs() << "kept (" << refusal << ")\n";
       }
-      if (merge)
+      if (site)
         sites.push_back(*site);
     });
     IRRewriter rewriter(&getContext());

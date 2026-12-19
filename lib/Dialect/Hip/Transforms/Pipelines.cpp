@@ -671,11 +671,8 @@ void mlir::hip::addRocMlirFusionAnchorPasses(
   // The conv rewrites around an add and a channel concat (ConvFusion.h), in
   // a fixed order, each once. The add merge first: it takes convs of the
   // model, not the slices of a merged sibling group.
-  const std::string fusionParams =
-      extra.layoutParams + (extra.convFusionForce ? ":force" : "");
-  if (extra.convFusionAdd) {
+  if (extra.convFusion) {
     MergeConvAddPassOptions addOptions;
-    addOptions.layoutParams = fusionParams;
     addOptions.verbose = extra.verbose;
     pm.addNestedPass<func::FuncOp>(createMergeConvAddPass(addOptions));
   }
@@ -683,21 +680,23 @@ void mlir::hip::addRocMlirFusionAnchorPasses(
   // chain the anchor fusion outlines: the merged op is split the same way.
   // Before Winograd too, so a merged sibling conv group stays one rocMLIR conv.
   MergeSiblingMatmulsPassOptions siblingOptions;
-  if (extra.convFusionSibling) {
-    siblingOptions.convFusionParams = fusionParams;
+  if (extra.convFusion) {
+    siblingOptions.sharedReaders = true;
     siblingOptions.verbose = extra.verbose;
   }
+  // The split pass below then leaves a merged conv alone and removes the
+  // mark.
+  siblingOptions.markDerived = extra.concatSplit || extra.convFusion;
   pm.addNestedPass<func::FuncOp>(createMergeSiblingMatmulsPass(siblingOptions));
   // After the sibling merge, so the two convs of a split are not merged with
   // other readers of their inputs into a sliced group; before Winograd, whose
   // gate then sees each half. It leaves the convs of the add merge alone
   // (the derived mark) and, as the last pass of the set, removes the marks.
-  if (!extra.concatSplit.empty() || extra.convFusionAdd) {
+  if (extra.concatSplit || extra.convFusion) {
     SplitConvOverConcatPassOptions splitOptions;
-    splitOptions.split = !extra.concatSplit.empty();
+    splitOptions.split = extra.concatSplit;
     splitOptions.stripDerived = true;
     splitOptions.winograd = winograd;
-    splitOptions.splitWinograd = extra.concatSplit == "all";
     splitOptions.layoutParams = extra.layoutParams;
     splitOptions.channelsLastGate = extra.winogradChannelsLastGate;
     splitOptions.verbose = extra.verbose;

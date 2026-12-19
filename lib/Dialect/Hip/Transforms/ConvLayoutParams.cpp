@@ -113,39 +113,17 @@ ClauseList winogradLoadGfx1151() {
 // waves win on nearly every shape, eight when N * C * K is about 1.5M and up.
 constexpr int64_t kEightWaveWorkGfx1151 = 1500000;
 
-// The conv rewrites around a concat and an add, gfx1151: kernel-trace
-// medians of a projection block of a residual network at four sizes and of
-// two branch modules, each in both forms, random weights.
-//  - One kernel less saves 0.9 to 6.3 us (two 1x1 convs against the one
-//    that replaces them; mean 3.6).
-//  - Copy of a contiguous span: 1.0 us at 0.05 MiB, 1.3 at 0.21 MiB.
-//  - Copy sampled at step 2: 2.3 us at 0.10 MiB, 2.8 at 0.19, 4.5 at 0.38.
-//  - A conv that reads a slice channels-first instead of channels-last:
-//    +0.4 to +3.9 us (mean 1.5 over 8 convs).
-ConvFusionParams fusionGfx1151() {
-  ConvFusionParams fusion;
-  fusion.kernelUs = 3.5;
-  fusion.copyUs = 1.0;
-  fusion.copyUsPerMiB = 1.5;
-  fusion.sampledCopyUs = 1.5;
-  fusion.sampledCopyUsPerMiB = 8.0;
-  fusion.channelsFirstReadUs = 1.5;
-  fusion.marginUs = 1.0;
-  return fusion;
-}
-
 std::vector<ConvLayoutParams> buildTable() {
   std::vector<ConvLayoutParams> table;
   ConvLayoutParams gfx1151;
   gfx1151.key = "gfx1151";
-  gfx1151.fit = "20261219b";
+  gfx1151.fit = "20261219";
   gfx1151.winogradDefaultOn = true;
   gfx1151.gateCF = gateChannelsFirst();
   gfx1151.gateCL = gateChannelsLastGfx1151();
   gfx1151.wLoad = winogradLoadGfx1151();
   gfx1151.loadBehindWinograd = true;
   gfx1151.eightWaveWork = kEightWaveWorkGfx1151;
-  gfx1151.fusion = fusionGfx1151();
   table.push_back(std::move(gfx1151));
   return table;
 }

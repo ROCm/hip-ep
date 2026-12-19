@@ -182,23 +182,20 @@ struct RocMlirFusionExtraOptions {
   /// hip-winograd-conv's view-min-spatial: the channels-last layout's
   /// smallest height x width, for a d2s source.
   int64_t winogradViewMinSpatial = 0;
-  /// hip-split-conv-over-concat: "" (the pass does not run), "direct" (it
-  /// leaves the convs the Winograd gate admits alone) or "all".
-  std::string concatSplit;
+  /// hip-split-conv-over-concat splits (the pass's own conditions decide
+  /// where).
+  bool concatSplit = false;
   /// hip-winograd-conv's and hip-split-conv-over-concat's layout-params: the
   /// parameter set of the Winograd gate (ConvLayoutParams.h).
   std::string layoutParams = "none";
   /// Their channels-last-gate: the channels-last layout is on, so the gate
   /// reads the set's lists for that layout.
   bool winogradChannelsLastGate = false;
-  /// The conv rewrites of ConvFusion.h under the cost rule of the parameter
-  /// set (`layoutParams`): hip-merge-conv-add, and the shared-reader members
-  /// of hip-merge-sibling-matmuls. hip-split-conv-over-concat then runs last
-  /// in every mode, to remove the derived marks.
-  bool convFusionAdd = false;
-  bool convFusionSibling = false;
-  /// For measurements: they rewrite every site that qualifies by its form.
-  bool convFusionForce = false;
+  /// The structural conv merges of ConvFusion.h: hip-merge-conv-add, and
+  /// the shared-reader members of hip-merge-sibling-matmuls.
+  /// hip-split-conv-over-concat then runs last whatever `concatSplit` says,
+  /// to remove the derived marks.
+  bool convFusion = false;
   /// The passes that can report what they did print it.
   bool verbose = false;
 };

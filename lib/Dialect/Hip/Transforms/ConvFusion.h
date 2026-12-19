@@ -9,34 +9,28 @@
 //
 //   sibling merge   conv(x, Wa), conv(x, Wb)     -> conv(x, [Wa ; Wb]), sliced
 //                   (hip-merge-sibling-matmuls)     along the output channels
-//   add merge       conv(a, Wa) + conv(b, Wb)    -> conv(concat(a, b), [Wa |
-//   Wb])
-//                   (hip-merge-conv-add)
+//   add merge       conv(a, Wa) + conv(b, Wb)    -> conv(concat(a, b),
+//                   (hip-merge-conv-add)            [Wa | Wb])
 //   concat split    conv(concat(a, b), [Wa | Wb]) -> conv(a, Wa) + conv(b, Wb)
 //                   (hip-split-conv-over-concat)
 //
-// The add merge and the concat split are inverses. One cost rule decides the
-// form of a site (ConvFusionParams, per arch). The work of the convs is the
-// same in both forms, so the rule compares what differs:
+// The add merge and the concat split are inverses. None of the three is
+// priced: each applies wherever its form matches and its structural guards
+// hold, which are stated with the pass. The guards they share are here:
 //
-//   one conv over the concat:  the copies of the concat inputs that no
-//                              producer writes in place (concatInputCopyBytes),
-//                              and the channels-first reads: the inputs of a
-//                              concat are stored channels-first, so the other
-//                              kernels that read them lose a channels-last
-//                              read
-//   two convs and an add:      one more kernel
+//   in place     a concat the add merge builds takes an input only when the
+//                input's producer can write it into the concat (writtenInPlace)
+//                or when the conv reads it through a step view; no whole
+//                tensor is copied for a merge
+//   limits       no tensor of the rewritten form reaches 2^31 bytes, the
+//                range of the 32-bit offsets the kernels address with
+//                (fitsKernelOffsets)
+//   derived      a conv that one of the rewrites wrote carries the derived
+//                mark and none of them takes it again
 //
-// The sibling merge has the same terms: a member saves a kernel; a slice that
-// a concat reads, or several kernels, is copied and keeps the merged result
-// channels-first for the kernels that read the other slices.
-//
-// A rewrite needs a gain above the margin, so the two directions never both
-// qualify. The passes run in a fixed order (add merge, sibling merge, concat
-// split), each once, and a conv that the add merge or the concat split wrote
-// carries the derived mark: neither takes a marked conv, so no site goes
-// back and forth whatever the order. The last pass of the set removes the
-// marks.
+// The passes run in a fixed order (add merge, sibling merge, concat split),
+// each once. With the mark no site goes back and forth whatever the order.
+// The last pass of the set removes the marks.
 //
 //===----------------------------------------------------------------------===//
 
@@ -44,7 +38,6 @@
 #define HIP_DIALECT_HIP_TRANSFORMS_CONVFUSION_H
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
-#include "hip/Dialect/Hip/Transforms/ConvLayoutParams.h"
 
 #include <mlir/Dialect/Func/IR/FuncOps.h>
 #include <mlir/Dialect/Tensor/IR/Tensor.h>
@@ -74,103 +67,46 @@ inline void stripDerivedMarks(func::FuncOp func) {
 }
 
 //===----------------------------------------------------------------------===//
-// The cost rule
+// The structural guards
 //===----------------------------------------------------------------------===//
-
-inline double mebibytes(int64_t bytes) {
-  return static_cast<double>(bytes) / (1024.0 * 1024.0);
-}
 
 inline int64_t tensorBytes(Type type) {
   auto tensor = cast<RankedTensorType>(type);
   return tensor.getNumElements() * ((tensor.getElementTypeBitWidth() + 7) / 8);
 }
 
-/// One copy kernel over \p bytes; \p sampled: of a source read at a step.
-inline double copyUs(const ConvFusionParams &params, int64_t bytes,
-                     bool sampled = false) {
-  return sampled ? params.sampledCopyUs +
-                       params.sampledCopyUsPerMiB * mebibytes(bytes)
-                 : params.copyUs + params.copyUsPerMiB * mebibytes(bytes);
+/// The kernels address a tensor with 32-bit byte offsets.
+inline bool fitsKernelOffsets(int64_t bytes) {
+  return bytes < (int64_t{1} << 31);
 }
 
-/// A concat input that is copied.
-struct InputCopy {
-  int64_t bytes;
-  bool sampled;
-};
-
-/// The cost of each form of a site beyond the work of its convs.
-struct SiteCost {
-  double oneConvUs = 0;
-  double twoConvUs = 0;
-  /// The gain of going to one conv; its negative is the gain of the split.
-  double mergeGainUs() const { return twoConvUs - oneConvUs; }
-};
-
-/// \p copies: the concat inputs that are copied (one kernel each).
-/// \p channelsFirstReads: the kernels other than the conv itself that read
-/// an input of the concat.
-inline SiteCost siteCost(const ConvFusionParams &params,
-                         ArrayRef<InputCopy> copies,
-                         unsigned channelsFirstReads) {
-  SiteCost cost;
-  for (const InputCopy &copy : copies)
-    cost.oneConvUs += copyUs(params, copy.bytes, copy.sampled);
-  cost.oneConvUs += params.channelsFirstReadUs * channelsFirstReads;
-  cost.twoConvUs = params.kernelUs;
-  return cost;
-}
-
-/// The parameter set's fusion terms; with ":force" after the key, for
-/// measurements, the terms with `force` set.
-inline std::optional<ConvFusionParams> fusionParams(StringRef key) {
-  auto [name, mode] = key.split(':');
-  std::optional<ConvFusionParams> params = findConvLayoutParams(name).fusion;
-  if (params && mode == "force")
-    params->force = true;
-  return params;
-}
-
-/// The readers of \p value other than \p except that are not a concat
-/// (insert_slice, hip.concat) or a slice: the kernels that read it.
-inline unsigned kernelReaders(Value value, Operation *except = nullptr) {
-  unsigned readers = 0;
-  for (Operation *user : value.getUsers())
-    if (user != except &&
-        !isa<tensor::InsertSliceOp, tensor::ExtractSliceOp, ConcatOp>(user))
-      ++readers;
-  return readers;
-}
-
-/// The bytes a channel concat copies for \p input, 0 when its producer
-/// writes it in place: the channel range of a batch-1 concat is one
-/// contiguous span, and hip-forward-concat-slots retargets the producer of a
-/// tensor at its slot. A view (a slice, a reshape) has no producer of its
-/// own and a function argument or a constant is not ours to place: those are
-/// copied. So is a tensor that already goes into another concat, which owns
-/// its buffer. \p reader is the concat op that reads \p input, or null for a
-/// concat that does not exist yet.
-inline int64_t concatInputCopyBytes(Value input, Operation *reader = nullptr) {
-  const int64_t bytes = tensorBytes(input.getType());
+/// Whether the producer of \p input can write it into a channel concat, so
+/// that the concat copies nothing: the channel range of a batch-1 concat is
+/// one contiguous span, and hip-forward-concat-slots retargets the producer
+/// of a tensor at its slot. A view (a slice, a reshape) has no producer of
+/// its own and a function argument or a constant is not ours to place: those
+/// would be copied. So would a tensor that already goes into another concat,
+/// which owns its buffer. \p reader is the concat op that reads \p input, or
+/// null for a concat that does not exist yet.
+inline bool writtenInPlace(Value input, Operation *reader = nullptr) {
   Operation *producer = input.getDefiningOp();
   if (!producer || isa<ConstantOp>(producer) ||
       isa<ViewLikeOpInterface>(producer) ||
       isa<tensor::ExtractSliceOp, tensor::ExpandShapeOp,
           tensor::CollapseShapeOp, tensor::CastOp, tensor::InsertSliceOp>(
           producer))
-    return bytes;
+    return false;
   if (cast<RankedTensorType>(input.getType()).getDimSize(0) != 1)
-    return bytes;
+    return false;
   for (OpOperand &use : input.getUses()) {
     Operation *user = use.getOwner();
     if (user == reader)
       continue;
     auto insert = dyn_cast<tensor::InsertSliceOp>(user);
     if ((insert && insert.getSource() == input) || isa<ConcatOp>(user))
-      return bytes;
+      return false;
   }
-  return 0;
+  return true;
 }
 
 //===----------------------------------------------------------------------===//

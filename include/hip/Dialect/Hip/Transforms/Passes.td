@@ -732,15 +732,17 @@ def MergeConvAddPass
     The sum is accumulated once, and the bias `ba + bb` is rounded once, so
     the result is not bit-identical to the two convs.
 
-    The gate is the cost rule of the parameter set (`layout-params`,
-    ConvFusionParams): the two-conv form costs one more kernel; the one-conv
-    form costs a copy for every concat input that no producer writes in place
-    (a sampled input, a view, a function argument, a tensor that already goes
-    into a concat) and a channels-first read for every other kernel that
-    reads an input, since the inputs of a concat are stored channels-first.
-    The pass rewrites when the gain is above the margin. A parameter set
-    without fusion terms rewrites nothing; `<key>:force`, for measurements,
-    rewrites every site.
+    The pass rewrites every site of that form; nothing is priced. Its guards
+    are structural. The concat copies no whole tensor: an input read at
+    stride 1 must be one that its producer writes into the concat in place
+    (a kernel result of a batch of 1 that no other concat owns). A view, a
+    function argument or a constant would be copied, and such a site is left
+    alone. An input read through a step view is stored as sampled. The
+    channels of each input fill whole `vector-bytes` loads, the type condition
+    of a channels-last tensor and of a piece of the concat split: a concat of
+    another width could never be stored channels-last and would take an input
+    that can out of that layout. The concat and the merged filter stay below
+    2^31 bytes, the range of the kernels' 32-bit offsets.
 
     The pass is the inverse of `hip-split-conv-over-concat`. The conv it
     writes carries the derived mark (`hip.fusion_derived`), which keeps that
@@ -751,11 +753,11 @@ def MergeConvAddPass
     not the slices of a merged group.
   }];
   let options = [
-    Option<"layoutParams", "layout-params", "std::string",
-           /*default=*/"\"none\"",
-           "The parameter set whose fusion terms price both forms">,
+    Option<"vectorBytes", "vector-bytes", "int64_t", /*default=*/"16",
+           "Each input's channels must fill whole loads of this many bytes; "
+           "0: any channel count">,
     Option<"verbose", "verbose", "bool", /*default=*/"false",
-           "Print each site with the cost of both forms">
+           "Print each site: merged, or the guard that keeps it">
   ];
   let dependentDialects = ["mlir::hip::HipDialect",
                            "mlir::tensor::TensorDialect"];
@@ -781,15 +783,19 @@ def SplitConvOverConcatPass
     The partial result is rounded to the element type once more than in the
     single conv, so the result is not bit-identical.
 
-    The gate: every piece's channels fill whole `vector-bytes` loads (so the
-    piece can be stored channels-last on its own), and
-    `kernel area * min(Ca, Cb) >= min-window-channels` (each half does enough
-    work per output element to pay for storing and reading the partial
-    result). With `winograd` (the pipeline runs `hip-winograd-conv` after this
-    pass), a 3x3 stride-1 pad-1 conv that the Winograd gate admits, as a
-    whole or for one of its pieces, reads the concat in place as before; it
-    is split only with `split-winograd`, and its partial conv then gets a
-    zero bias so that both halves stay in the Winograd shape class.
+    The split is not priced; its condition is structural. A concat is one
+    buffer, which exists channels-first only, so the conv and every other
+    reader of the pieces read channels-first. The pass takes a two-piece
+    concat of the model when each half can read its producer directly, in
+    the layout that producer stores: every piece's channels fill whole
+    `vector-bytes` loads, the type condition of a channels-last tensor. Two
+    more forms follow from the same split: a half whose piece is an upsample
+    reads the source through a view, so the upsampled tensor is never
+    written, and a 3x3 half can run as a Winograd conv. With `winograd` (the
+    pipeline runs `hip-winograd-conv` after this pass), the partial conv of a
+    3x3, stride-1, pad-1 conv that the Winograd gate admits, as a whole or
+    for a half, gets a zero bias, so that both halves stay in the Winograd
+    shape class.
 
     The pass is the inverse of `hip-merge-conv-add`. A conv that carries the
     derived mark (`hip.fusion_derived`: written by that pass, or a half of an
@@ -805,14 +811,9 @@ def SplitConvOverConcatPass
     Option<"vectorBytes", "vector-bytes", "int64_t", /*default=*/"16",
            "Each piece's channels must fill whole loads of this many bytes; "
            "0: any channel count">,
-    Option<"minWindowChannels", "min-window-channels", "int64_t",
-           /*default=*/"72",
-           "The least kernel area times channels of the smaller piece">,
     Option<"winograd", "winograd", "bool", /*default=*/"false",
-           "hip-winograd-conv runs after this pass: leave the convs its gate "
-           "admits alone">,
-    Option<"splitWinograd", "split-winograd", "bool", /*default=*/"false",
-           "With winograd, split the convs the Winograd gate admits too">,
+           "hip-winograd-conv runs after this pass: the partial conv of a "
+           "conv its gate admits gets a zero bias">,
     Option<"layoutParams", "layout-params", "std::string",
            /*default=*/"\"none\"",
            "The parameter set of the Winograd gate (hip-winograd-conv's "
@@ -828,8 +829,7 @@ def SplitConvOverConcatPass
            "Remove the derived marks of the function at the end: this is the "
            "last pass of the conv rewrites around a concat and an add">,
     Option<"verbose", "verbose", "bool", /*default=*/"false",
-           "Print the number of convs split per function, and per split the "
-           "cost of both forms under the parameter set's fusion terms">
+           "Print each split, and the number of convs split per function">
   ];
   let dependentDialects = ["mlir::hip::HipDialect",
                            "mlir::tensor::TensorDialect"];
@@ -1921,19 +1921,20 @@ def MergeSiblingMatmulsPass
     fusion then reads the slice in place. Any other reader, a graph output
     included, would copy it.
 
-    With `conv-fusion-params` (a parameter set that has fusion terms,
-    ConvFusionParams) a conv also joins when the value its slice replaces is
-    read only by anchors, each directly and as data (the anchor fusion reads
-    the slice in place in every one of them), and by channel concats
-    (`tensor.insert_slice` of the whole tensor as a channel block, or
+    With `shared-readers` a conv also joins when the value its slice
+    replaces is read only by anchors, each directly and as data (the anchor
+    fusion reads the slice in place in every one of them), and by channel
+    concats (`tensor.insert_slice` of the whole tensor as a channel block, or
     `hip.concat` on axis 1) of a batch of 1, which copy the slice: one
     contiguous span. The pointwise ops between such a conv and those readers
-    must all move onto the merged result; otherwise the conv stays out. A
-    slice that a concat reads, or several anchors, is copied once per reader,
-    and the merged result then stays channels-first for every anchor that
-    reads a slice. Those convs join when the kernels they save cost more than
-    that, by the margin of the set; `<key>:force`, for measurements, joins
-    them at any cost.
+    must all move onto the merged result; otherwise the conv stays out, and
+    so does a conv with any other kind of reader. Nothing is priced. The
+    merged result and filter stay below 2^31 bytes.
+
+    A conv with the derived mark (`hip.fusion_derived`) of the conv rewrites
+    around a concat and an add is no sibling. With `mark-derived` a merged
+    conv gets the mark, so that `hip-split-conv-over-concat`, which runs
+    after this pass and removes the marks, does not split it.
 
     Ops with a transposed A, dynamic K or N, non-constant weights, or siblings
     in another block are left unchanged.
@@ -1944,11 +1945,11 @@ def MergeSiblingMatmulsPass
     Option<"requireKernelReaders", "require-kernel-readers", "bool", "true",
            "Merge only siblings whose one reader is an anchor, through "
            "fusable views and pointwise ops">,
-    Option<"convFusionParams", "conv-fusion-params", "std::string",
-           /*default=*/"\"\"",
-           "With require-kernel-readers, a parameter set whose fusion terms "
-           "let a conv join that several anchors read or that a channel "
-           "concat copies; empty: no such member">,
+    Option<"markDerived", "mark-derived", "bool", /*default=*/"false",
+           "Put the derived mark on a merged conv">,
+    Option<"sharedReaders", "shared-readers", "bool", /*default=*/"false",
+           "With require-kernel-readers, a conv also joins that several "
+           "anchors read or that a channel concat copies">,
     Option<"verbose", "verbose", "bool", /*default=*/"false",
            "Print each merged conv group that has such a member">
   ];

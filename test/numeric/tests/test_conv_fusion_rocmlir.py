@@ -3,7 +3,7 @@
 # Licensed under the MIT License.
 #
 
-"""The conv rewrites around an add and a channel concat (HIPDNN_EP_ROCMLIR_CONV_FUSION).
+"""The conv merges around an add and a channel concat.
 
 A conv is linear in its input channels and has one filter row per output channel:
 
@@ -12,10 +12,13 @@ A conv is linear in its input channels and has one filter row per output channel
 * sibling: convs on one input run as one conv with the filters stacked, also when a concat or several kernels read
   one of them (the slice is then copied).
 
-Each rewrite must match the CPU EP and the unfused module. The rewrites are part of the channels-last layout
-switch and follow a cost rule; the tests add `force` so that every site is rewritten whatever its cost. The add
-merge is the inverse of the concat split (HIPDNN_EP_ROCMLIR_CONCAT_SPLIT): with both on, a merged conv must stay
-merged.
+Each rewrite must match the CPU EP and the unfused module. The merges are structural (every site of the form is
+rewritten) and part of the channels-last layout switch of the rocMLIR path; HIPDNN_EP_ROCMLIR_CONV_FUSION=0, a
+debug override, gives the unfused module. The add merge is the inverse of the concat split: with both on, a merged
+conv must stay merged.
+
+On the default path the passes do not run: there the tests check that the switch and the override leave the
+outputs equal to the CPU EP and to each other.
 """
 
 import json
@@ -28,10 +31,7 @@ from onnx import TensorProto, helper, numpy_helper
 from framework.comparator import compare_outputs
 from framework.onnx_utils import make_model_from_nodes
 
-pytestmark = pytest.mark.skipif(
-    os.environ.get("HIPDNN_EP_ROCMLIR") != "1",
-    reason="the conv fusions are rocMLIR fusion passes (HIPDNN_EP_ROCMLIR=1)",
-)
+ROCMLIR = os.environ.get("HIPDNN_EP_ROCMLIR") == "1"
 
 
 def _rel_l2(a, b):
@@ -143,11 +143,15 @@ def _branch_module(cin, hw, concat_bound, two_readers):
 
 
 def _run(model_runner, monkeypatch, tmp_path, model, feeds, name, fusion, split=None):
+    """`fusion`: True = as the switch sets it, False = the debug override that turns the merges off."""
     monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "1")
-    monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CONV_FUSION", fusion)
+    if fusion:
+        monkeypatch.delenv("HIPDNN_EP_ROCMLIR_CONV_FUSION", raising=False)
+    else:
+        monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CONV_FUSION", "0")
     if split is not None:
         monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CONCAT_SPLIT", split)
-    tag = fusion.replace(",", "_")
+    tag = "fused" if fusion else "unfused"
     report = tmp_path / f"{name}_{tag}.jsonl"
     monkeypatch.setenv("HIPDNN_EP_ROCMLIR_FUSION_REPORT", str(report))
     actual, expected = model_runner.run_sample(model, feeds, name=f"{name}_{tag}")
@@ -165,7 +169,7 @@ class TestConvFusion:
             (256, 128, 15, 2),  # odd side: the sampled input is 8x8
         ],
     )
-    @pytest.mark.parametrize("split", ["0", "all"])
+    @pytest.mark.parametrize("split", ["0", "1"])
     def test_add_of_convs_as_one_conv(
         self, model_runner, monkeypatch, tmp_path, cin, mid, hw, stride, split
     ):
@@ -173,12 +177,12 @@ class TestConvFusion:
         model, feeds = _projection_block(cin, mid, hw, stride)
         name = f"cfuse_add_{cin}_{mid}_{hw}_s{stride}_split{split}"
         off, off_report = _run(
-            model_runner, monkeypatch, tmp_path, model, feeds, name, "0", split
+            model_runner, monkeypatch, tmp_path, model, feeds, name, False, split
         )
         on, on_report = _run(
-            model_runner, monkeypatch, tmp_path, model, feeds, name, "add,force", split
+            model_runner, monkeypatch, tmp_path, model, feeds, name, True, split
         )
-        if off_report and on_report:
+        if ROCMLIR and off_report and on_report:
             before, after = _conv_kernels(off_report), _conv_kernels(on_report)
             print(f"conv kernels: fusion off {before}, on {after}")
             assert after == before - 1, (
@@ -220,12 +224,12 @@ class TestConvFusion:
         model, feeds = _branch_module(cin, hw, concat_bound, two_readers)
         name = f"cfuse_sib_{cin}_{hw}_{concat_bound}_{int(two_readers)}"
         off, off_report = _run(
-            model_runner, monkeypatch, tmp_path, model, feeds, name, "0"
+            model_runner, monkeypatch, tmp_path, model, feeds, name, False
         )
         on, on_report = _run(
-            model_runner, monkeypatch, tmp_path, model, feeds, name, "sibling,force"
+            model_runner, monkeypatch, tmp_path, model, feeds, name, True
         )
-        if off_report and on_report:
+        if ROCMLIR and off_report and on_report:
             before, after = _conv_kernels(off_report), _conv_kernels(on_report)
             print(f"conv kernels: fusion off {before}, on {after}")
             assert after == before - saved, (
@@ -237,16 +241,16 @@ class TestConvFusion:
         assert rel <= 3e-3, f"the merge moved the output: rel_l2 {rel:.3e}"
 
     def test_default_follows_the_switch(self, model_runner, monkeypatch, tmp_path):
-        """Without the layout switch the variable changes nothing."""
+        """Without the layout switch nothing is merged, whatever the override says."""
         model, feeds = _projection_block(64, 64, 56, 1)
         monkeypatch.delenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", raising=False)
         counts = []
-        for fusion in ("0", "all,force"):
-            report = tmp_path / f"cfuse_off_{fusion[0]}.jsonl"
+        for fusion in ("0", "1"):
+            report = tmp_path / f"cfuse_off_{fusion}.jsonl"
             monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CONV_FUSION", fusion)
             monkeypatch.setenv("HIPDNN_EP_ROCMLIR_FUSION_REPORT", str(report))
             actual, expected = model_runner.run_sample(
-                model, feeds, name=f"cfuse_switch_off_{fusion[0]}"
+                model, feeds, name=f"cfuse_switch_off_{fusion}"
             )
             compare_outputs(actual, expected, atol=2e-2, rtol=2e-2)
             if report.exists():
@@ -255,3 +259,48 @@ class TestConvFusion:
             assert counts[0] == counts[1], (
                 "the conv fusion ran without the layout switch"
             )
+
+    def test_copied_input_is_not_merged(self, model_runner, monkeypatch, tmp_path):
+        """A sum of two convs of which one reads the graph input: no producer writes that input into a concat, so
+        it would be copied whole, and the site is kept."""
+        g = _Graph(79)
+        h = g.conv("x", 32, 32)
+        main = g.conv(h, 32, 64, relu=False)
+        shortcut = g.conv("x", 32, 64, relu=False)
+        out = g.op("Relu", [g.op("Add", [main, shortcut])])
+        model, feeds = g.model(out, 32, 24, 64, 24)
+        off, off_report = _run(
+            model_runner, monkeypatch, tmp_path, model, feeds, "cfuse_arg", False
+        )
+        on, on_report = _run(
+            model_runner, monkeypatch, tmp_path, model, feeds, "cfuse_arg", True
+        )
+        if ROCMLIR and off_report and on_report:
+            assert _conv_kernels(on_report) == _conv_kernels(off_report), (
+                "a site that needs a whole copy was merged"
+            )
+            assert _host_ops(on_report).get("tensor.insert_slice", 0) == 0
+        assert _rel_l2(on, off) <= 3e-3
+
+    def test_odd_channel_input_is_not_merged(self, model_runner, monkeypatch, tmp_path):
+        """A sum of two convs of which one reads 9 channels: the concat could not be stored channels-last and would
+        take the 48-channel input out of that layout, so the site is kept."""
+        g = _Graph(83)
+        wide = g.conv("x", 8, 48, 3, 3)
+        narrow = g.conv("x", 8, 9, 3, 3)
+        main = g.conv(wide, 48, 16, 3, 3, relu=False)
+        shortcut = g.conv(narrow, 9, 16, 3, 3, relu=False)
+        out = g.op("Relu", [g.op("Add", [main, shortcut])])
+        model, feeds = g.model(out, 8, 32, 16, 32)
+        off, off_report = _run(
+            model_runner, monkeypatch, tmp_path, model, feeds, "cfuse_odd", False
+        )
+        on, on_report = _run(
+            model_runner, monkeypatch, tmp_path, model, feeds, "cfuse_odd", True
+        )
+        if ROCMLIR and off_report and on_report:
+            assert _conv_kernels(on_report) == _conv_kernels(off_report), (
+                "a site with an odd channel count was merged"
+            )
+            assert _host_ops(on_report).get("tensor.insert_slice", 0) == 0
+        assert _rel_l2(on, off) <= 3e-3

@@ -5,28 +5,39 @@
 // TEST PURPOSE:
 // Verify hip-merge-conv-add: the sum of two convs becomes one conv over the
 // channel concat of their inputs, with the filters side by side and the
-// biases summed, when the cost rule of the parameter set finds a gain. The
-// merged conv carries the derived mark.
+// biases summed, wherever the form matches and the structural guards hold.
+// Nothing is priced. The merged conv carries the derived mark.
 //
 // Test cases:
 // 1. in_place        - both inputs come from kernels: no copy, merged
 // 2. sampled         - 1x1 convs of stride 1 and 2: the second input is read
-//                      through a step-2 slice (one small copy), the merged
-//                      conv has stride 1
-// 3. other_readers   - two more kernels read an input, which would stay
-//                      channels-first for them: kept by the rule, merged
-//                      with :force
-// 4. second_reader   - a conv result with a second reader: never merged
-// 5. kernel_mismatch - different kernel shapes: never merged
-// 6. derived         - a conv with the derived mark: never merged
-// 7. no_params       - a parameter set without fusion terms rewrites nothing
+//                      through a step-2 slice, the merged conv has stride 1
+// 3. other_readers   - other kernels read an input: merged all the same
+// 4. second_reader   - a conv result with a second reader: kept
+// 5. kernel_mismatch - different kernel shapes: kept
+// 6. derived         - a conv with the derived mark: kept
+// 7. argument_input  - an input no producer writes (a function argument)
+//                      would be copied whole: kept
+// 8. concat_input    - an input that another concat owns would be copied
+//                      whole: kept
+// 9. equal_stride    - two stride-2 convs: merged, stride kept, no step view
+// 10. offset_range   - a concat of 2^32 bytes: kept
+// 11. odd_channels   - an input of 9 channels does not fill whole vector
+//                      loads: kept (merged with vector-bytes=0)
 // ============================================================================
 
-// RUN: hip-mlir-opt %s --split-input-file --hip-merge-conv-add="layout-params=gfx1151" | FileCheck %s --check-prefixes=CHECK,RULE
-// RUN: hip-mlir-opt %s --split-input-file --hip-merge-conv-add="layout-params=gfx1151:force" | FileCheck %s --check-prefixes=CHECK,FORCE
-// RUN: hip-mlir-opt %s --split-input-file --hip-merge-conv-add | FileCheck %s --check-prefix=NONE
+// RUN: hip-mlir-opt %s --split-input-file --hip-merge-conv-add | FileCheck %s
+// RUN: hip-mlir-opt %s --split-input-file --hip-merge-conv-add="verbose=true" 2>&1 >/dev/null | FileCheck %s --check-prefix=LOG
+// RUN: hip-mlir-opt %s --split-input-file --hip-merge-conv-add="vector-bytes=0" | FileCheck %s --check-prefix=ANY
 
-// NONE-NOT: tensor.insert_slice
+// LOG: [conv-add] site 8+16->16 @4x4: merged
+// LOG: [conv-add] site 8+16->16 @4x4: merged (one input through a step view)
+// LOG: [conv-add] site 8+8->16 @4x4: merged
+// LOG: [conv-add] site 8+8->16 @4x4: kept (an input would be copied)
+// LOG: [conv-add] site 8+8->16 @4x4: kept (an input would be copied)
+// LOG: [conv-add] site 8+8->16 @4x4: merged
+// LOG: [conv-add] site 32768+32768->16 @256x256: kept (above the kernel offset range)
+// LOG: [conv-add] site 48+9->16 @4x4: kept (an input's channels do not fill whole vector loads)
 
 // CHECK-LABEL: func.func @in_place
 // CHECK: %[[A:.*]] = hip.leaky_relu(%{{.*}}) ins(%arg1 :
@@ -89,8 +100,9 @@ func.func @sampled(%ctx: !hip.context, %x: tensor<1x8x4x4xf16>,
 // -----
 
 // CHECK-LABEL: func.func @other_readers
-// RULE: hip.add
-// FORCE-NOT: hip.add
+// CHECK: hip.conv
+// CHECK-SAME: hip.fusion_derived
+// CHECK-NOT: hip.add
 func.func @other_readers(%ctx: !hip.context, %x: tensor<1x8x4x4xf16>,
                          %z: tensor<1x8x4x4xf16>) -> (tensor<1x16x4x4xf16>, tensor<1x8x4x4xf16>, tensor<1x8x4x4xf16>) {
   %ea = tensor.empty() : tensor<1x8x4x4xf16>
@@ -174,6 +186,122 @@ func.func @derived(%ctx: !hip.context, %x: tensor<1x8x4x4xf16>,
   %m = hip.conv(%ctx) ins(%a, %wa : tensor<1x8x4x4xf16>, tensor<16x8x1x1xf16>) outs(%e0 : tensor<1x16x4x4xf16>) {dilations = [1, 1], group = 1 : i64, hip.fusion_derived, kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x16x4x4xf16>
   %e1 = tensor.empty() : tensor<1x16x4x4xf16>
   %s = hip.conv(%ctx) ins(%b, %wb : tensor<1x8x4x4xf16>, tensor<16x8x1x1xf16>) outs(%e1 : tensor<1x16x4x4xf16>) {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x16x4x4xf16>
+  %e2 = tensor.empty() : tensor<1x16x4x4xf16>
+  %y = hip.add(%ctx) ins(%m, %s : tensor<1x16x4x4xf16>, tensor<1x16x4x4xf16>) outs(%e2 : tensor<1x16x4x4xf16>) -> tensor<1x16x4x4xf16>
+  return %y : tensor<1x16x4x4xf16>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @argument_input
+// CHECK: hip.add
+// CHECK-NOT: hip.fusion_derived
+func.func @argument_input(%ctx: !hip.context, %x: tensor<1x8x4x4xf16>,
+                          %b: tensor<1x8x4x4xf16>) -> tensor<1x16x4x4xf16> {
+  %ea = tensor.empty() : tensor<1x8x4x4xf16>
+  %a = hip.leaky_relu(%ctx) ins(%x : tensor<1x8x4x4xf16>) outs(%ea : tensor<1x8x4x4xf16>) {alpha = 0.1 : f64} : tensor<1x8x4x4xf16>
+  %wa = hip.constant {value = dense<0.5> : tensor<16x8x1x1xf16>} : tensor<16x8x1x1xf16>
+  %wb = hip.constant {value = dense<0.25> : tensor<16x8x1x1xf16>} : tensor<16x8x1x1xf16>
+  %e0 = tensor.empty() : tensor<1x16x4x4xf16>
+  %m = hip.conv(%ctx) ins(%a, %wa : tensor<1x8x4x4xf16>, tensor<16x8x1x1xf16>) outs(%e0 : tensor<1x16x4x4xf16>) {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x16x4x4xf16>
+  %e1 = tensor.empty() : tensor<1x16x4x4xf16>
+  %s = hip.conv(%ctx) ins(%b, %wb : tensor<1x8x4x4xf16>, tensor<16x8x1x1xf16>) outs(%e1 : tensor<1x16x4x4xf16>) {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x16x4x4xf16>
+  %e2 = tensor.empty() : tensor<1x16x4x4xf16>
+  %y = hip.add(%ctx) ins(%m, %s : tensor<1x16x4x4xf16>, tensor<1x16x4x4xf16>) outs(%e2 : tensor<1x16x4x4xf16>) -> tensor<1x16x4x4xf16>
+  return %y : tensor<1x16x4x4xf16>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @concat_input
+// CHECK: hip.add
+// CHECK-NOT: hip.fusion_derived
+func.func @concat_input(%ctx: !hip.context, %x: tensor<1x8x4x4xf16>,
+                        %z: tensor<1x8x4x4xf16>) -> (tensor<1x16x4x4xf16>, tensor<1x16x4x4xf16>) {
+  %ea = tensor.empty() : tensor<1x8x4x4xf16>
+  %a = hip.leaky_relu(%ctx) ins(%x : tensor<1x8x4x4xf16>) outs(%ea : tensor<1x8x4x4xf16>) {alpha = 0.1 : f64} : tensor<1x8x4x4xf16>
+  %eb = tensor.empty() : tensor<1x8x4x4xf16>
+  %b = hip.leaky_relu(%ctx) ins(%z : tensor<1x8x4x4xf16>) outs(%eb : tensor<1x8x4x4xf16>) {alpha = 0.1 : f64} : tensor<1x8x4x4xf16>
+  %ec = tensor.empty() : tensor<1x16x4x4xf16>
+  %c0 = tensor.insert_slice %b into %ec[0, 0, 0, 0] [1, 8, 4, 4] [1, 1, 1, 1] : tensor<1x8x4x4xf16> into tensor<1x16x4x4xf16>
+  %c1 = tensor.insert_slice %x into %c0[0, 8, 0, 0] [1, 8, 4, 4] [1, 1, 1, 1] : tensor<1x8x4x4xf16> into tensor<1x16x4x4xf16>
+  %wa = hip.constant {value = dense<0.5> : tensor<16x8x1x1xf16>} : tensor<16x8x1x1xf16>
+  %wb = hip.constant {value = dense<0.25> : tensor<16x8x1x1xf16>} : tensor<16x8x1x1xf16>
+  %e0 = tensor.empty() : tensor<1x16x4x4xf16>
+  %m = hip.conv(%ctx) ins(%a, %wa : tensor<1x8x4x4xf16>, tensor<16x8x1x1xf16>) outs(%e0 : tensor<1x16x4x4xf16>) {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x16x4x4xf16>
+  %e1 = tensor.empty() : tensor<1x16x4x4xf16>
+  %s = hip.conv(%ctx) ins(%b, %wb : tensor<1x8x4x4xf16>, tensor<16x8x1x1xf16>) outs(%e1 : tensor<1x16x4x4xf16>) {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x16x4x4xf16>
+  %e2 = tensor.empty() : tensor<1x16x4x4xf16>
+  %y = hip.add(%ctx) ins(%m, %s : tensor<1x16x4x4xf16>, tensor<1x16x4x4xf16>) outs(%e2 : tensor<1x16x4x4xf16>) -> tensor<1x16x4x4xf16>
+  return %y, %c1 : tensor<1x16x4x4xf16>, tensor<1x16x4x4xf16>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @equal_stride
+// CHECK-NOT: tensor.extract_slice
+// CHECK: hip.conv(%{{.*}}) ins(%{{.*}} : tensor<1x16x8x8xf16>, tensor<16x16x1x1xf16>)
+// CHECK-SAME: strides = [2, 2]
+// CHECK-NOT: hip.add
+func.func @equal_stride(%ctx: !hip.context, %x: tensor<1x8x8x8xf16>,
+                        %z: tensor<1x8x8x8xf16>) -> tensor<1x16x4x4xf16> {
+  %ea = tensor.empty() : tensor<1x8x8x8xf16>
+  %a = hip.leaky_relu(%ctx) ins(%x : tensor<1x8x8x8xf16>) outs(%ea : tensor<1x8x8x8xf16>) {alpha = 0.1 : f64} : tensor<1x8x8x8xf16>
+  %eb = tensor.empty() : tensor<1x8x8x8xf16>
+  %b = hip.leaky_relu(%ctx) ins(%z : tensor<1x8x8x8xf16>) outs(%eb : tensor<1x8x8x8xf16>) {alpha = 0.1 : f64} : tensor<1x8x8x8xf16>
+  %wa = hip.constant {value = dense<0.5> : tensor<16x8x1x1xf16>} : tensor<16x8x1x1xf16>
+  %wb = hip.constant {value = dense<0.25> : tensor<16x8x1x1xf16>} : tensor<16x8x1x1xf16>
+  %e0 = tensor.empty() : tensor<1x16x4x4xf16>
+  %m = hip.conv(%ctx) ins(%a, %wa : tensor<1x8x8x8xf16>, tensor<16x8x1x1xf16>) outs(%e0 : tensor<1x16x4x4xf16>) {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [2, 2]} : tensor<1x16x4x4xf16>
+  %e1 = tensor.empty() : tensor<1x16x4x4xf16>
+  %s = hip.conv(%ctx) ins(%b, %wb : tensor<1x8x8x8xf16>, tensor<16x8x1x1xf16>) outs(%e1 : tensor<1x16x4x4xf16>) {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [2, 2]} : tensor<1x16x4x4xf16>
+  %e2 = tensor.empty() : tensor<1x16x4x4xf16>
+  %y = hip.add(%ctx) ins(%m, %s : tensor<1x16x4x4xf16>, tensor<1x16x4x4xf16>) outs(%e2 : tensor<1x16x4x4xf16>) -> tensor<1x16x4x4xf16>
+  return %y : tensor<1x16x4x4xf16>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @offset_range
+// CHECK: hip.add
+// CHECK-NOT: hip.fusion_derived
+func.func @offset_range(%ctx: !hip.context, %x: tensor<1x32768x256x256xf16>,
+                        %z: tensor<1x32768x256x256xf16>) -> tensor<1x16x256x256xf16> {
+  %ea = tensor.empty() : tensor<1x32768x256x256xf16>
+  %a = hip.leaky_relu(%ctx) ins(%x : tensor<1x32768x256x256xf16>) outs(%ea : tensor<1x32768x256x256xf16>) {alpha = 0.1 : f64} : tensor<1x32768x256x256xf16>
+  %eb = tensor.empty() : tensor<1x32768x256x256xf16>
+  %b = hip.leaky_relu(%ctx) ins(%z : tensor<1x32768x256x256xf16>) outs(%eb : tensor<1x32768x256x256xf16>) {alpha = 0.1 : f64} : tensor<1x32768x256x256xf16>
+  %wa = hip.constant {value = dense<0.5> : tensor<16x32768x1x1xf16>} : tensor<16x32768x1x1xf16>
+  %wb = hip.constant {value = dense<0.25> : tensor<16x32768x1x1xf16>} : tensor<16x32768x1x1xf16>
+  %e0 = tensor.empty() : tensor<1x16x256x256xf16>
+  %m = hip.conv(%ctx) ins(%a, %wa : tensor<1x32768x256x256xf16>, tensor<16x32768x1x1xf16>) outs(%e0 : tensor<1x16x256x256xf16>) {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x16x256x256xf16>
+  %e1 = tensor.empty() : tensor<1x16x256x256xf16>
+  %s = hip.conv(%ctx) ins(%b, %wb : tensor<1x32768x256x256xf16>, tensor<16x32768x1x1xf16>) outs(%e1 : tensor<1x16x256x256xf16>) {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x16x256x256xf16>
+  %e2 = tensor.empty() : tensor<1x16x256x256xf16>
+  %y = hip.add(%ctx) ins(%m, %s : tensor<1x16x256x256xf16>, tensor<1x16x256x256xf16>) outs(%e2 : tensor<1x16x256x256xf16>) -> tensor<1x16x256x256xf16>
+  return %y : tensor<1x16x256x256xf16>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @odd_channels
+// CHECK: hip.add
+// CHECK-NOT: hip.fusion_derived
+// ANY-LABEL: func.func @odd_channels
+// ANY: hip.conv(%{{.*}}) ins(%{{.*}} : tensor<1x57x4x4xf16>, tensor<16x57x1x1xf16>)
+// ANY-NOT: hip.add
+func.func @odd_channels(%ctx: !hip.context, %x: tensor<1x48x4x4xf16>,
+                        %z: tensor<1x9x4x4xf16>) -> tensor<1x16x4x4xf16> {
+  %ea = tensor.empty() : tensor<1x48x4x4xf16>
+  %a = hip.leaky_relu(%ctx) ins(%x : tensor<1x48x4x4xf16>) outs(%ea : tensor<1x48x4x4xf16>) {alpha = 0.1 : f64} : tensor<1x48x4x4xf16>
+  %eb = tensor.empty() : tensor<1x9x4x4xf16>
+  %b = hip.leaky_relu(%ctx) ins(%z : tensor<1x9x4x4xf16>) outs(%eb : tensor<1x9x4x4xf16>) {alpha = 0.1 : f64} : tensor<1x9x4x4xf16>
+  %wa = hip.constant {value = dense<0.5> : tensor<16x48x1x1xf16>} : tensor<16x48x1x1xf16>
+  %wb = hip.constant {value = dense<0.25> : tensor<16x9x1x1xf16>} : tensor<16x9x1x1xf16>
+  %e0 = tensor.empty() : tensor<1x16x4x4xf16>
+  %m = hip.conv(%ctx) ins(%a, %wa : tensor<1x48x4x4xf16>, tensor<16x48x1x1xf16>) outs(%e0 : tensor<1x16x4x4xf16>) {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x16x4x4xf16>
+  %e1 = tensor.empty() : tensor<1x16x4x4xf16>
+  %s = hip.conv(%ctx) ins(%b, %wb : tensor<1x9x4x4xf16>, tensor<16x9x1x1xf16>) outs(%e1 : tensor<1x16x4x4xf16>) {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x16x4x4xf16>
   %e2 = tensor.empty() : tensor<1x16x4x4xf16>
   %y = hip.add(%ctx) ins(%m, %s : tensor<1x16x4x4xf16>, tensor<1x16x4x4xf16>) outs(%e2 : tensor<1x16x4x4xf16>) -> tensor<1x16x4x4xf16>
   return %y : tensor<1x16x4x4xf16>

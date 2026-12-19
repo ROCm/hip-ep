@@ -24,6 +24,20 @@
 // kernel as a residual. The partial result %t is rounded to the element type
 // once more than in the single conv.
 //
+// The split is not priced; its condition is structural. A concat is one
+// buffer, which exists channels-first only, so a conv that reads a concat
+// reads channels-first, and so does every other reader of its pieces. The
+// split takes a concat of the model (a conv that one of the conv rewrites
+// wrote carries the derived mark and is left alone) with two pieces that the
+// conv alone reads through it, when each half can read its producer
+// directly, in the layout that producer stores: the channels of each piece
+// fill whole vector loads, the type condition of a channels-last tensor.
+// Two more forms follow from the same split and need no condition of their
+// own: a half whose piece is an upsample reads the small source through a
+// view, so the upsampled tensor is never written, and a 3x3 half can run as
+// a Winograd conv (the kernel choice of the arch decides that, after this
+// pass).
+//
 //===----------------------------------------------------------------------===//
 
 #include "hip/Dialect/Hip/IR/HipConstantData.h"
@@ -38,7 +52,6 @@
 #include <mlir/Dialect/Utils/StaticValueUtils.h>
 #include <mlir/IR/PatternMatch.h>
 
-#include <llvm/Support/Format.h>
 #include <llvm/Support/raw_ostream.h>
 
 #include <algorithm>
@@ -170,29 +183,21 @@ struct SplitConvOverConcatPass
     if (vectorBytes > 0 && ((c0 * elementBytes) % vectorBytes != 0 ||
                             (c1 * elementBytes) % vectorBytes != 0))
       return std::nullopt;
-    // The partial result is stored and read once more: each half must do
-    // enough work per output element to pay for that.
-    const int64_t window = weights.getDimSize(2) * weights.getDimSize(3);
-    if (window * std::min(c0, c1) < minWindowChannels)
-      return std::nullopt;
-    // A conv the Winograd gate admits reads the concat buffer in place, and
-    // a piece it admits would become a Winograd conv: such a conv is split
-    // only on request.
+    // In front of hip-winograd-conv, whether the conv or a half is one its
+    // gate admits: the partial conv then needs a bias.
     ArrayRef<int64_t> x = input.getShape();
     const int64_t k = weights.getDimSize(0);
-    const StringRef gateParams = StringRef(layoutParams).split(':').first;
     winogradForm =
         winograd &&
         i64Values(conv.getKernelShape()) == SmallVector<int64_t, 4>{3, 3} &&
         i64Values(conv.getStrides()) == SmallVector<int64_t, 4>{1, 1} &&
         i64Values(conv.getDilations()) == SmallVector<int64_t, 4>{1, 1} &&
         i64Values(conv.getPads()) == SmallVector<int64_t, 4>{1, 1, 1, 1} &&
-        (winogradGateAdmits(gateParams, x[1], k, x[2], x[3],
+        (winogradGateAdmits(layoutParams, x[1], k, x[2], x[3],
                             channelsLastGate) ||
-         winogradGateAdmits(gateParams, c0, k, x[2], x[3], channelsLastGate) ||
-         winogradGateAdmits(gateParams, c1, k, x[2], x[3], channelsLastGate));
-    if (winogradForm && !splitWinograd)
-      return std::nullopt;
+         winogradGateAdmits(layoutParams, c0, k, x[2], x[3],
+                            channelsLastGate) ||
+         winogradGateAdmits(layoutParams, c1, k, x[2], x[3], channelsLastGate));
     return concat;
   }
 
@@ -209,7 +214,6 @@ struct SplitConvOverConcatPass
         if (std::optional<ChannelConcat> concat = match(conv, winogradForm))
           candidates.push_back({conv, *concat, winogradForm});
       });
-    const std::optional<ConvFusionParams> fusion = fusionParams(layoutParams);
     IRRewriter rewriter(&getContext());
     unsigned split = 0, splitWinogradForm = 0;
     for (Candidate &candidate : candidates) {
@@ -236,34 +240,13 @@ struct SplitConvOverConcatPass
           cast<RankedTensorType>(candidate.concat.first.getType())
               .getDimSize(1);
       const int64_t c1 = w[1] - c0;
-      if (verbose && fusion) {
-        // Both forms under the cost rule the add merge decides by. The
-        // split's own gate also counts what the rule has no term for: each
-        // piece stays in its producer's layout and a Winograd conv reads an
-        // upsampled piece as a view.
-        SmallVector<InputCopy, 2> copies;
-        unsigned channelsFirstReads = 0;
-        for (Value piece : {candidate.concat.first, candidate.concat.second}) {
-          // The op of this concat that reads the piece.
-          Operation *reader = nullptr;
-          for (Operation *user : piece.getUsers())
-            if (llvm::is_contained(candidate.concat.ops, user))
-              reader = user;
-          if (int64_t bytes = concatInputCopyBytes(piece, reader))
-            copies.push_back({bytes, false});
-          channelsFirstReads += kernelReaders(piece);
-        }
-        SiteCost cost = siteCost(*fusion, copies, channelsFirstReads);
+      if (verbose)
         llvm::errs() << "[concat-split] site " << c0 << "+" << c1 << "->"
                      << w[0] << " " << w[2] << "x" << w[3] << " @"
                      << resultType.getDimSize(2) << "x"
-                     << resultType.getDimSize(3) << ": " << copies.size()
-                     << " copied inputs, one conv "
-                     << llvm::format("%.1f", cost.oneConvUs) << " us, two "
-                     << llvm::format("%.1f", cost.twoConvUs) << " us"
+                     << resultType.getDimSize(3)
                      << (candidate.winogradForm ? ", Winograd form" : "")
                      << "\n";
-      }
       Location loc = conv.getLoc();
       rewriter.setInsertionPoint(conv);
       auto filter = [&](int64_t begin, int64_t count) -> Value {

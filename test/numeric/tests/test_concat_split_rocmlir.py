@@ -40,7 +40,9 @@ def _rel_l2(a, b):
 
 
 def _report_entries(report):
-    return [json.loads(line) for line in report.read_text(encoding="utf-8").splitlines()]
+    return [
+        json.loads(line) for line in report.read_text(encoding="utf-8").splitlines()
+    ]
 
 
 def _host_ops(report):
@@ -70,7 +72,9 @@ def _concat_conv_model(cin, ca, cb, cout, h, w, kernel, upsample):
     rng = np.random.default_rng(53)
 
     def weights(co, ci, k=3):
-        return (rng.standard_normal((co, ci, k, k)) / np.sqrt(ci * k * k)).astype(np.float16)
+        return (rng.standard_normal((co, ci, k, k)) / np.sqrt(ci * k * k)).astype(
+            np.float16
+        )
 
     pad = kernel // 2
     inits = [
@@ -79,17 +83,29 @@ def _concat_conv_model(cin, ca, cb, cout, h, w, kernel, upsample):
         numpy_helper.from_array(weights(cb, cin), "wb"),
         numpy_helper.from_array(rng.uniform(-0.1, 0.1, (cb,)).astype(np.float16), "bb"),
         numpy_helper.from_array(weights(cout, ca + cb, kernel), "w"),
-        numpy_helper.from_array(rng.uniform(-0.1, 0.1, (cout,)).astype(np.float16), "b"),
+        numpy_helper.from_array(
+            rng.uniform(-0.1, 0.1, (cout,)).astype(np.float16), "b"
+        ),
         numpy_helper.from_array(np.array([1, 1, 2, 2], dtype=np.float32), "scales"),
     ]
     nodes = [
-        helper.make_node("Conv", ["x", "wa", "ba"], ["ca"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]),
+        helper.make_node(
+            "Conv", ["x", "wa", "ba"], ["ca"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]
+        ),
         helper.make_node("LeakyRelu", ["ca"], ["a"], alpha=0.1),
     ]
     if upsample:
         nodes += [
-            helper.make_node("AveragePool", ["x"], ["xp"], kernel_shape=[2, 2], strides=[2, 2]),
-            helper.make_node("Conv", ["xp", "wb", "bb"], ["cb"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]),
+            helper.make_node(
+                "AveragePool", ["x"], ["xp"], kernel_shape=[2, 2], strides=[2, 2]
+            ),
+            helper.make_node(
+                "Conv",
+                ["xp", "wb", "bb"],
+                ["cb"],
+                kernel_shape=[3, 3],
+                pads=[1, 1, 1, 1],
+            ),
             helper.make_node("LeakyRelu", ["cb"], ["d"], alpha=0.1),
             helper.make_node(
                 "Resize",
@@ -102,12 +118,24 @@ def _concat_conv_model(cin, ca, cb, cout, h, w, kernel, upsample):
         ]
     else:
         nodes += [
-            helper.make_node("Conv", ["x", "wb", "bb"], ["cb"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]),
+            helper.make_node(
+                "Conv",
+                ["x", "wb", "bb"],
+                ["cb"],
+                kernel_shape=[3, 3],
+                pads=[1, 1, 1, 1],
+            ),
             helper.make_node("LeakyRelu", ["cb"], ["bu"], alpha=0.1),
         ]
     nodes += [
         helper.make_node("Concat", ["bu", "a"], ["cat"], axis=1),
-        helper.make_node("Conv", ["cat", "w", "b"], ["c"], kernel_shape=[kernel, kernel], pads=[pad] * 4),
+        helper.make_node(
+            "Conv",
+            ["cat", "w", "b"],
+            ["c"],
+            kernel_shape=[kernel, kernel],
+            pads=[pad] * 4,
+        ),
         helper.make_node("LeakyRelu", ["c"], ["y"], alpha=0.1),
     ]
     model = make_model_from_nodes(
@@ -121,32 +149,61 @@ def _concat_conv_model(cin, ca, cb, cout, h, w, kernel, upsample):
 
 
 class TestConcatSplit:
-    """HIPDNN_EP_ROCMLIR_CONCAT_SPLIT: conv(concat(a, b)) runs as conv(a) + conv(b), the second conv taking the first
-    as a residual. The partial sum is rounded to fp16 once more, so the result is close to, not equal to, the single
-    conv's."""
+    """The concat split: conv(concat(a, b)) runs as conv(a) + conv(b), the second conv taking the first as a
+    residual. The partial sum is rounded to fp16 once more, so the result is close to, not equal to, the single
+    conv's. The split is structural: every two-piece concat whose pieces fill whole vector loads, in front of a
+    direct or a Winograd-form conv. HIPDNN_EP_ROCMLIR_CONCAT_SPLIT=0 is the debug override that turns it off."""
 
-    @pytest.mark.parametrize(
-        "mode,winograd",
-        [("direct", "0"), ("all", None)],  # all: Winograd on (the default), Winograd-form convs are split too
-    )
+    @pytest.mark.parametrize("winograd", ["0", None])  # None: Winograd on (the default)
     @pytest.mark.parametrize(
         "cin,ca,cb,cout,h,w,kernel,upsample",
         [
             (8, 32, 48, 32, 32, 48, 3, False),
-            (8, 16, 16, 16, 16, 16, 3, False),  # 1x16x16x16 pieces: NHWC type == NCHW type
+            (
+                8,
+                16,
+                16,
+                16,
+                16,
+                16,
+                3,
+                False,
+            ),  # 1x16x16x16 pieces: NHWC type == NCHW type
             (8, 24, 40, 24, 24, 40, 3, True),  # decoder: upsampled piece + skip
-            (8, 80, 48, 48, 64, 64, 3, True),  # a Winograd-form conv (split only in mode all)
+            (8, 80, 48, 48, 64, 64, 3, True),  # a Winograd-form conv
             (8, 96, 96, 64, 24, 40, 1, False),  # 1x1 conv over the concat
+            (
+                8,
+                16,
+                16,
+                16,
+                24,
+                40,
+                1,
+                False,
+            ),  # 1x1 conv over few channels: split too, no size decides
         ],
     )
     def test_split_matches_single_conv(
-        self, model_runner, monkeypatch, tmp_path, mode, winograd, cin, ca, cb, cout, h, w, kernel, upsample
+        self,
+        model_runner,
+        monkeypatch,
+        tmp_path,
+        winograd,
+        cin,
+        ca,
+        cb,
+        cout,
+        h,
+        w,
+        kernel,
+        upsample,
     ):
         model, feeds = _concat_conv_model(cin, ca, cb, cout, h, w, kernel, upsample)
         if winograd is not None:
             monkeypatch.setenv("HIPDNN_EP_WINOGRAD", winograd)
         outputs = {}
-        for split in ("0", mode):
+        for split in ("0", "1"):
             report = tmp_path / f"fusion_split_{split}.jsonl"
             monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CONCAT_SPLIT", split)
             monkeypatch.setenv("HIPDNN_EP_ROCMLIR_FUSION_REPORT", str(report))
@@ -154,12 +211,14 @@ class TestConcatSplit:
             actual, expected = model_runner.run_sample(model, feeds, name=name)
             compare_outputs(actual, expected, atol=2e-2, rtol=2e-2)
             outputs[split] = (actual[0], _host_ops(report) if report.exists() else None)
-        off, on = outputs["0"], outputs[mode]
+        off, on = outputs["0"], outputs["1"]
         if on[1] and off[1]:
-            print(f"concat ops in main_graph: split off {_concat_ops(off[1])}, on {_concat_ops(on[1])}")
+            print(
+                f"concat ops in main_graph: split off {_concat_ops(off[1])}, on {_concat_ops(on[1])}"
+            )
             assert _concat_ops(on[1]) == 0, "the conv was not split over its concat"
         rel = _rel_l2(on[0], off[0])
-        print(f"concat split ({mode}) vs single conv: rel_l2 {rel:.3e}")
+        print(f"concat split vs single conv: rel_l2 {rel:.3e}")
         assert rel <= 3e-3, f"the split moved the output: rel_l2 {rel:.3e}"
 
     def test_split_with_channels_last_chain(self, model_runner, monkeypatch, tmp_path):
@@ -170,14 +229,19 @@ class TestConcatSplit:
         monkeypatch.setenv("HIPDNN_EP_ROCMLIR_KYXC", "1")
         monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CL_CARRIERS", "pad,view,resize,pool")
         outputs = {}
-        for split in ("0", "direct"):
+        for split in ("0", "1"):
             report = tmp_path / f"fusion_split_cl_{split}.jsonl"
             monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CONCAT_SPLIT", split)
             monkeypatch.setenv("HIPDNN_EP_ROCMLIR_FUSION_REPORT", str(report))
-            actual, expected = model_runner.run_sample(model, feeds, name=f"csplit_cl_{split}")
+            actual, expected = model_runner.run_sample(
+                model, feeds, name=f"csplit_cl_{split}"
+            )
             compare_outputs(actual, expected, atol=2e-2, rtol=2e-2)
-            outputs[split] = (actual[0], _kernel_transposes(report) if report.exists() else None)
-        off, on = outputs["0"], outputs["direct"]
+            outputs[split] = (
+                actual[0],
+                _kernel_transposes(report) if report.exists() else None,
+            )
+        off, on = outputs["0"], outputs["1"]
         if on[1] is not None and off[1] is not None:
             print(f"kernel transposes: split off {off[1]}, on {on[1]}")
             assert on[1] > off[1], "the split added no channels-last edge"

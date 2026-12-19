@@ -5,8 +5,8 @@
 // TEST PURPOSE:
 // Verify hip-split-conv-over-concat: a conv that alone reads the channel
 // concat of two tensors becomes one conv per tensor, each with its slice of
-// the filter, and a hip.add; the concat goes away. The gate leaves every
-// other conv alone.
+// the filter, and a hip.add; the concat goes away. The condition is
+// structural: a two-piece concat whose pieces fill whole vector loads.
 //
 // Test cases:
 // 1. insert_slice   - the importer's concat (insert_slice chain): split; the
@@ -16,14 +16,16 @@
 // 4. three_pieces   - a three-input concat is left alone
 // 5. two_readers    - a concat with a second reader is left alone
 // 6. odd_channels   - a piece that does not fill whole vector loads: no split
-// 7. winograd_form  - a conv the Winograd gate admits is split only with
-//                     split-winograd, and its partial conv gets a zero bias
-// 8. pointwise_small - a 1x1 conv over few channels: too little work, no split
+// 7. winograd_form  - a conv the Winograd gate admits is split like any
+//                     other; in front of hip-winograd-conv its partial conv
+//                     gets a zero bias
+// 8. pointwise_small - a 1x1 conv over few channels is split too: no size
+//                     decides
+// 9. derived        - a conv with the derived mark is left alone
 // ============================================================================
 
-// RUN: hip-mlir-opt %s --split-input-file --hip-split-conv-over-concat | FileCheck %s --check-prefixes=CHECK,DIRECT
-// RUN: hip-mlir-opt %s --split-input-file --hip-split-conv-over-concat="winograd=true" | FileCheck %s --check-prefixes=CHECK,NOWINO
-// RUN: hip-mlir-opt %s --split-input-file --hip-split-conv-over-concat="winograd=true split-winograd=true" | FileCheck %s --check-prefixes=CHECK,WINO
+// RUN: hip-mlir-opt %s --split-input-file --hip-split-conv-over-concat | FileCheck %s --check-prefixes=CHECK,PLAIN
+// RUN: hip-mlir-opt %s --split-input-file --hip-split-conv-over-concat="winograd=true" | FileCheck %s --check-prefixes=CHECK,WINO
 
 // CHECK-LABEL: func.func @insert_slice
 // CHECK-SAME: %[[A:[a-z0-9]+]]: tensor<1x448x72x84xf16>, %[[B:[a-z0-9]+]]: tensor<1x256x72x84xf16>
@@ -170,9 +172,9 @@ func.func @odd_channels(%ctx: !hip.context, %a: tensor<1x444x72x84xf16>,
 
 // 128 -> 48 channels at 64x64 is a shape the Winograd gate admits.
 // CHECK-LABEL: func.func @winograd_form
-// DIRECT: hip.add
-// NOWINO-NOT: hip.add
-// NOWINO: hip.concat
+// PLAIN-NOT: hip.concat
+// PLAIN: %[[T:.*]] = hip.conv(%{{.*}}) ins(%{{.*}}, %{{.*}} : tensor<1x80x64x64xf16>, tensor<48x80x3x3xf16>)
+// PLAIN: hip.add
 // WINO-NOT: hip.concat
 // WINO-DAG: %[[Z:.*]] = hip.constant {value = dense<0.000000e+00> : tensor<48xf16>} : tensor<48xf16>
 // WINO: %[[T:.*]] = hip.conv(%{{.*}}) ins(%{{.*}}, %{{.*}}, %[[Z]] : tensor<1x80x64x64xf16>, tensor<48x80x3x3xf16>, tensor<48xf16>)
@@ -196,8 +198,10 @@ func.func @winograd_form(%ctx: !hip.context, %a: tensor<1x80x64x64xf16>,
 // -----
 
 // CHECK-LABEL: func.func @pointwise_small
-// CHECK-NOT: hip.add
-// CHECK: hip.conv
+// CHECK-NOT: hip.concat
+// CHECK: hip.conv(%{{.*}}) ins(%{{.*}} : tensor<1x16x72x84xf16>, tensor<16x16x1x1xf16>)
+// CHECK: hip.conv(%{{.*}}) ins(%{{.*}} : tensor<1x16x72x84xf16>, tensor<16x16x1x1xf16>)
+// CHECK: hip.add
 func.func @pointwise_small(%ctx: !hip.context, %a: tensor<1x16x72x84xf16>,
                            %b: tensor<1x16x72x84xf16>) -> tensor<1x16x72x84xf16> {
   %w = hip.constant {value = dense<0.5> : tensor<16x32x1x1xf16>} : tensor<16x32x1x1xf16>
@@ -209,5 +213,25 @@ func.func @pointwise_small(%ctx: !hip.context, %a: tensor<1x16x72x84xf16>,
       tensor<16x32x1x1xf16>) outs(%i0 : tensor<1x16x72x84xf16>)
       {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0],
        dilations = [1, 1], group = 1 : i64} : tensor<1x16x72x84xf16>
+  return %c : tensor<1x16x72x84xf16>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @derived
+// CHECK: hip.concat
+// CHECK-NOT: hip.add
+// CHECK: return
+func.func @derived(%ctx: !hip.context, %a: tensor<1x16x72x84xf16>,
+                           %b: tensor<1x16x72x84xf16>) -> tensor<1x16x72x84xf16> {
+  %w = hip.constant {value = dense<0.5> : tensor<16x32x1x1xf16>} : tensor<16x32x1x1xf16>
+  %e = tensor.empty() : tensor<1x32x72x84xf16>
+  %s = hip.concat(%ctx) ins(%a, %b : tensor<1x16x72x84xf16>, tensor<1x16x72x84xf16>)
+      outs(%e : tensor<1x32x72x84xf16>) {axis = 1 : i64} : tensor<1x32x72x84xf16>
+  %i0 = tensor.empty() : tensor<1x16x72x84xf16>
+  %c = hip.conv(%ctx) ins(%s, %w : tensor<1x32x72x84xf16>,
+      tensor<16x32x1x1xf16>) outs(%i0 : tensor<1x16x72x84xf16>)
+      {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0],
+       dilations = [1, 1], group = 1 : i64, hip.fusion_derived} : tensor<1x16x72x84xf16>
   return %c : tensor<1x16x72x84xf16>
 }
