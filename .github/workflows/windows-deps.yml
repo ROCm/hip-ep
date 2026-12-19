@@ -659,7 +659,11 @@ jobs:
         if: steps.cache-oga.outputs.cache-hit != 'true'
         shell: bash
         working-directory: ${{ github.workspace }}/source-oga
-        run: git apply --index ../source-muse-backport/.github/patches/oga-muse-glimmer.patch
+        run: |
+          set -euo pipefail
+          # Apply to the LF index, then materialize the staged files using the runner's EOL settings.
+          git -C ../source-muse-backport show HEAD:.github/patches/oga-muse-glimmer.patch | git apply --cached
+          git diff --cached --name-only -z | git checkout-index --force -z --stdin
 
       - name: Prepare ORT_HOME for OGA
         if: steps.cache-oga.outputs.cache-hit != 'true'
