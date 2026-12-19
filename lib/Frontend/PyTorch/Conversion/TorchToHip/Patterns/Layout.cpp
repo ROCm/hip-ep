@@ -543,7 +543,7 @@ class BroadcastLowering : public OpConversionPattern<TorchOp> {
                                            "incompatible broadcast dimensions");
       sizes.push_back(size);
     }
-    if (source == result) {
+    if (source == result && hip::pytorch::proveAllEqual(sizes, inputSizes)) {
       rewriter.replaceOp(op, input);
       return success();
     }

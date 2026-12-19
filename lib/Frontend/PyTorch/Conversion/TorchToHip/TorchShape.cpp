@@ -513,6 +513,15 @@ FailureOr<bool> proveDimsEqual(Value lhs, int64_t lhsDim, Value rhs,
                       /*lessOrEqual=*/false);
 }
 
+bool proveAllEqual(ArrayRef<OpFoldResult> lhs, ArrayRef<OpFoldResult> rhs) {
+  if (lhs.size() != rhs.size())
+    return false;
+  return llvm::all_of(llvm::zip_equal(lhs, rhs), [](auto pair) {
+    FailureOr<bool> equal = proveEqual(std::get<0>(pair), std::get<1>(pair));
+    return succeeded(equal) && *equal;
+  });
+}
+
 bool proveLE(OpFoldResult lhs, OpFoldResult rhs) {
   std::optional<SizeRoot> lhsRoot = rootOf(lhs);
   std::optional<SizeRoot> rhsRoot = rootOf(rhs);

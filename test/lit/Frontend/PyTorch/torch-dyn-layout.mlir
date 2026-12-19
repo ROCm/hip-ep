@@ -112,3 +112,57 @@ module {
     return %3 : !torch.vtensor<[?,10],f32>
   }
 }
+
+// -----
+
+// Equal dynamic types do not make a view or an expand a no-op: [s0, s1] viewed
+// as [s1, s0] keeps its reshape, and a dynamic extent that may be 1 is still
+// expanded to 3. Only a view to the identical sizes is dropped.
+
+// CHECK-LABEL: func.func @view_swap(
+// CHECK: tensor.reshape
+// CHECK-NOT: torch.
+module {
+  func.func @view_swap(%arg0: !torch.vtensor<[?,?],f32>) -> !torch.vtensor<[?,?],f32> {
+    %int0 = torch.constant.int 0
+    %int1 = torch.constant.int 1
+    %0 = torch.aten.size.int %arg0, %int0 : !torch.vtensor<[?,?],f32>, !torch.int -> !torch.int
+    %1 = torch.aten.size.int %arg0, %int1 : !torch.vtensor<[?,?],f32>, !torch.int -> !torch.int
+    %2 = torch.prim.ListConstruct %1, %0 : (!torch.int, !torch.int) -> !torch.list<int>
+    %3 = torch.aten.view %arg0, %2 : !torch.vtensor<[?,?],f32>, !torch.list<int> -> !torch.vtensor<[?,?],f32>
+    return %3 : !torch.vtensor<[?,?],f32>
+  }
+}
+
+// -----
+
+// CHECK-LABEL: func.func @view_same(
+// CHECK-NOT: tensor.reshape
+// CHECK-NOT: torch.
+module {
+  func.func @view_same(%arg0: !torch.vtensor<[?,?],f32>) -> !torch.vtensor<[?,?],f32> {
+    %int0 = torch.constant.int 0
+    %int1 = torch.constant.int 1
+    %0 = torch.aten.size.int %arg0, %int0 : !torch.vtensor<[?,?],f32>, !torch.int -> !torch.int
+    %1 = torch.aten.size.int %arg0, %int1 : !torch.vtensor<[?,?],f32>, !torch.int -> !torch.int
+    %2 = torch.prim.ListConstruct %0, %1 : (!torch.int, !torch.int) -> !torch.list<int>
+    %3 = torch.aten.view %arg0, %2 : !torch.vtensor<[?,?],f32>, !torch.list<int> -> !torch.vtensor<[?,?],f32>
+    return %3 : !torch.vtensor<[?,?],f32>
+  }
+}
+
+// -----
+
+// CHECK-LABEL: func.func @expand_dynamic_one(
+// CHECK: hip.expand
+// CHECK-NOT: torch.
+module {
+  func.func @expand_dynamic_one(%arg0: !torch.vtensor<[?,4],f32>) -> !torch.vtensor<[?,4],f32> {
+    %int3 = torch.constant.int 3
+    %int4 = torch.constant.int 4
+    %0 = torch.prim.ListConstruct %int3, %int4 : (!torch.int, !torch.int) -> !torch.list<int>
+    %false = torch.constant.bool false
+    %1 = torch.aten.expand %arg0, %0, %false : !torch.vtensor<[?,4],f32>, !torch.list<int>, !torch.bool -> !torch.vtensor<[?,4],f32>
+    return %1 : !torch.vtensor<[?,4],f32>
+  }
+}

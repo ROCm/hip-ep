@@ -132,6 +132,11 @@ FailureOr<bool> proveDimEqual(Value shaped, int64_t dim, OpFoldResult size);
 FailureOr<bool> proveDimsEqual(Value lhs, int64_t lhsDim, Value rhs,
                                int64_t rhsDim);
 
+/// Whether the two size lists have the same rank and every pair is provably
+/// equal. Matching tensor types are not enough: `?x?` is both [s0, s1] and
+/// [s1, s0], so a reshape or expand may only be dropped on this proof.
+bool proveAllEqual(ArrayRef<OpFoldResult> lhs, ArrayRef<OpFoldResult> rhs);
+
 /// Whether `lhs <= rhs` can be shown, as proveEqual.
 bool proveLE(OpFoldResult lhs, OpFoldResult rhs);
 

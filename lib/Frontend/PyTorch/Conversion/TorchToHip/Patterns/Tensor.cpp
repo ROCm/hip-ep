@@ -420,7 +420,10 @@ class ViewLowering : public OpConversionPattern<TorchOp> {
         viewSizes(rewriter, loc, input, resultType, *list);
     if (failed(sizes))
       return rewriter.notifyMatchFailure(op, "cannot resolve the view sizes");
-    if (inputType == resultType) {
+    // Equal dynamic types do not mean equal extents ([s0, s1] vs [s1, s0]).
+    if (inputType == resultType &&
+        hip::pytorch::proveAllEqual(
+            *sizes, tensor::getMixedSizes(rewriter, loc, input))) {
       rewriter.replaceOp(op, input);
       return success();
     }
