@@ -79,18 +79,30 @@ callees, unmodeled function references and nested pool isolation are rejected.
 `hip-resolve-pool-domain-conflicts` preserves safe IDs and the entry's pool
 summary. For a conflict it chooses an ID legal at every call site and verifies
 the complete assignment before rewriting. Sizes and view offsets do not change.
-For equally good choices, the pass favors IDs that all arms can share. A
-completed unconditional call can leave capacity available for a later call.
-Ordinary and isolated arrays are costed separately, even for shared bodies.
+The first placement prefers capacity common to incoming paths, including
+fixed requests from earlier unconditional calls. To break ties, a second
+pass over the conflicts estimates retained capacity if all reachable bodies
+run. It sums the largest static request per ID separately for each entry
+point and runtime array. This lets alternating arms and sequential loops
+reuse an ID without assuming that an untaken arm or zero-trip loop paid
+for it. This is a greedy estimate, not a bound on dynamic sizes or peak
+GPU memory.
 Even one live view protects a whole domain, which can increase retained memory.
 Splitting a partially live caller domain is not implemented: it could also
 prevent reuse within the caller.
 
 Conflict resolution runs by default in the EP and compiler pipelines.
-For comparison only, `resolve-pool-domain-conflicts=false` on
-`--onnx-to-hip-pipeline` or `--hipdnn-pipeline` restores independent local
-planning and may produce unsafe aliasing. `hip-verify-pool-domains` checks
-a plan without changing it.
+For diagnosis only, set the EP provider option `resolve_pool_domain_conflicts=0`
+or pass `resolve-pool-domain-conflicts=false` to `--onnx-to-hip-pipeline` or
+`--hipdnn-pipeline`. This restores independent local planning and can produce
+incorrect results. Recompile cached artifacts and EPContext models, including
+those built before this setting was recorded. New artifacts record the opt-out
+and reject a mismatched session. A custom `HIPDNN_EP_PIPELINE` still controls
+its own pass list.
+
+`hip-verify-pool-domains` checks a plan without changing it. Base addresses
+used only in equality or inequality checks by allocation lowering remain live
+through those comparisons. Other pointer uses are treated as potential escapes.
 
 ```sh
 hip-mlir-opt test/lit/Pipeline/if-pool-lifetime.mlir \
@@ -98,7 +110,8 @@ hip-mlir-opt test/lit/Pipeline/if-pool-lifetime.mlir \
 ```
 
 On Linux, lit runs the CPU probe when `mlir-translate` and `clang` are
-available. To run it directly, put those tools and `hip-mlir-opt` on `PATH`
+available. Linux CI requires them via `--param=require_pool_domain_probe=1`.
+To run it directly, put those tools and `hip-mlir-opt` on `PATH`
 and run `python3 test/lit/Inputs/run_pool_domains.py`. The driver checks both the
 original overwrite and the corrected results using host-backed pools.
 

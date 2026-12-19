@@ -166,3 +166,61 @@ func.func private @second(%ctx: !hip.context) {
   %p = hip.get_pool(%ctx, %size) : memref<?xi8>
   return
 }
+
+// Mirror @arms: the two-domain arm already uses D1 for the large request.
+// The other arm should share it, not grow the small D2 from 64 to 1024.
+func.func @mirror(%ctx: !hip.context, %cond: i1, %out: memref<1xi8>) {
+  %size = arith.constant 256 : index
+  %zero = arith.constant 0 : index
+  %p = hip.get_pool(%ctx, %size) : memref<?xi8>
+  %v = memref.view %p[%zero][] : memref<?xi8> to memref<1xi8>
+  hip.if(%ctx, %cond) outs(%out : memref<1xi8>) captures(%v : memref<1xi8>)
+      then @small_first else @large_only {num_outputs = 1 : i32}
+  return
+}
+// CHECK-LABEL: func.func private @small_first(
+// CHECK: hip.get_pool({{.*}}) {domain_id = 2 : i64}
+// CHECK: hip.get_pool({{.*}}) {domain_id = 1 : i64}
+func.func private @small_first(%ctx: !hip.context, %a: memref<1xi8>, %out: memref<1xi8>) {
+  %small = arith.constant 64 : index
+  %size = arith.constant 1024 : index
+  %p = hip.get_pool(%ctx, %small) : memref<?xi8>
+  %q = hip.get_pool(%ctx, %size) {domain_id = 1 : i64} : memref<?xi8>
+  return
+}
+// CHECK-LABEL: func.func private @large_only(
+// CHECK: hip.get_pool({{.*}}) {domain_id = 1 : i64}
+func.func private @large_only(%ctx: !hip.context, %a: memref<1xi8>, %out: memref<1xi8>) {
+  %size = arith.constant 1024 : index
+  %p = hip.get_pool(%ctx, %size) : memref<?xi8>
+  return
+}
+
+// Either loop may be skipped. D3 costs no more than a fresh domain on
+// the second-only path and saves 4096 bytes when both bodies execute.
+func.func @loops(%ctx: !hip.context, %n: index, %m: index, %state: memref<4xi8>) {
+  %size = arith.constant 256 : index
+  %zero = arith.constant 0 : index
+  %true = arith.constant true
+  %p = hip.get_pool(%ctx, %size) : memref<?xi8>
+  hip.loop(%ctx, %n, %true) iter_args(%state : memref<4xi8>)
+      body @fixed {cond_is_passthrough, num_loop_carried = 1 : i32}
+  hip.loop(%ctx, %m, %true) iter_args(%state : memref<4xi8>)
+      body @reuse {cond_is_passthrough, num_loop_carried = 1 : i32}
+  %x = memref.load %p[%zero] : memref<?xi8>
+  return
+}
+func.func private @fixed(%ctx: !hip.context, %i: memref<i64>, %c: memref<i1>,
+                         %in: memref<4xi8>, %out: memref<4xi8>) {
+  %size = arith.constant 4096 : index
+  %p = hip.get_pool(%ctx, %size) {domain_id = 3 : i64} : memref<?xi8>
+  return
+}
+// CHECK-LABEL: func.func private @reuse(
+// CHECK: hip.get_pool({{.*}}) {domain_id = 3 : i64}
+func.func private @reuse(%ctx: !hip.context, %i: memref<i64>, %c: memref<i1>,
+                         %in: memref<4xi8>, %out: memref<4xi8>) {
+  %size = arith.constant 4096 : index
+  %p = hip.get_pool(%ctx, %size) : memref<?xi8>
+  return
+}

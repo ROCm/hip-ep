@@ -10,11 +10,13 @@
 #include "mlir/IR/Matchers.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <map>
+#include <set>
 #include <tuple>
 
 #define DEBUG_TYPE "hip-resolve-pool-domain-conflicts"
@@ -73,8 +75,6 @@ struct Context {
   DenseSet<unsigned> held;
   Profile ordinary;
   Profile isolated;
-  // Prefer an equally cheap ID that all arms of a driver can share.
-  DenseSet<unsigned> armDomains;
 
   void include(unsigned id, GetPoolOp pool) {
     for (Profile *profile : {&ordinary, &isolated})
@@ -83,13 +83,10 @@ struct Context {
   }
 };
 
-// Dynamic sizes cannot guarantee savings. Prefer an existing dynamic
-// domain for such a request, then least static growth, then lowest ID.
-static unsigned chooseDomain(GetPoolOp pool, const Context &ctx,
-                             const DenseSet<unsigned> &local) {
-  Demand need;
-  need.include(pool);
-  auto growth = [&](unsigned id, const Profile &profile) {
+// Guaranteed demand outranks possible reuse. A branch may never run and a
+// loop may have zero trips. Dynamic requests have no known byte bound.
+static auto growthCost(Demand need, unsigned id, const Context &ctx) {
+  auto growth = [&](const Profile &profile) {
     if (!profile.initialized)
       return std::make_pair(false, uint64_t{0});
     auto it = profile.demand.find(id);
@@ -98,24 +95,130 @@ static unsigned chooseDomain(GetPoolOp pool, const Context &ctx,
     return std::make_pair(need.dynamic && !have.dynamic,
                           limit - std::min(limit, have.bytes));
   };
+  auto a = growth(ctx.ordinary);
+  auto b = growth(ctx.isolated);
+  return std::make_pair(std::max(a, b), std::min(a, b));
+}
+
+static unsigned chooseDomain(GetPoolOp pool, const Context &ctx,
+                             const DenseSet<unsigned> &local) {
+  Demand need;
+  need.include(pool);
   auto cost = [&](unsigned id) {
-    auto a = growth(id, ctx.ordinary);
-    auto b = growth(id, ctx.isolated);
-    // Minimize the worse growth first, then the other array. Never charge
-    // an isolated request against ordinary capacity or vice versa.
-    return std::make_tuple(std::max(a, b), std::min(a, b),
-                           ctx.armDomains.contains(id), id);
+    return std::make_pair(growthCost(need, id, ctx), id);
   };
   unsigned fresh = 0;
-  while (ctx.held.contains(fresh) || local.contains(fresh) ||
-         ctx.armDomains.contains(fresh))
+  while (ctx.held.contains(fresh) || local.contains(fresh))
     ++fresh;
   auto best = cost(fresh);
   for (const Profile *profile : {&ctx.ordinary, &ctx.isolated})
     for (auto &entry : profile->demand)
       if (!ctx.held.contains(entry.first) && !local.contains(entry.first))
         best = std::min(best, cost(entry.first));
-  return std::get<3>(best);
+  return best.second;
+}
+
+// After the first legal placement, rank ties by the retained capacity when
+// all reachable bodies have run: sum(max(request bytes)) over domain IDs.
+// Each entry point and each runtime array has its own ledger. A shared
+// function contributes once per ledger, not once per incoming edge.
+using Ledger = std::map<unsigned, std::multiset<uint64_t>>;
+
+static void refineDomains(const PoolLifetimeAnalysis &analysis,
+                          ArrayRef<Context> contexts, Mapping &mapping) {
+  auto functions = analysis.getFunctions();
+  auto order = analysis.getCallerFirstOrder();
+  using Scope = std::pair<unsigned, bool>; // root, isolated array
+  SmallVector<std::set<Scope>, 0> scopes(functions.size());
+  std::map<Scope, Ledger> ledgers;
+  for (unsigned index : order) {
+    const auto &fn = functions[index];
+    if (!fn.incoming)
+      scopes[index].emplace(index, false);
+    for (auto scope : scopes[index]) {
+      for (const auto &call : fn.calls)
+        scopes[call.target].emplace(scope.first, scope.second || call.isolated);
+      for (GetPoolOp pool : fn.pools) {
+        Demand need;
+        need.include(pool);
+        if (!need.dynamic)
+          ledgers[scope][PoolLifetimeAnalysis::domain(pool, mapping)].insert(
+              need.bytes);
+      }
+    }
+  }
+
+  // Children settle first. Ancestors still have their original planned IDs,
+  // so their live sets remain valid. Don't move an ancestor onto a domain
+  // used by a descendant while that ancestor is live.
+  SmallVector<DenseSet<unsigned>> acquired(functions.size());
+  for (unsigned index : llvm::reverse(order)) {
+    const auto &fn = functions[index];
+    const auto &ctx = contexts[index];
+    DenseSet<unsigned> local;
+    for (GetPoolOp pool : fn.pools)
+      local.insert(PoolLifetimeAnalysis::domain(pool, mapping));
+    for (GetPoolOp pool : fn.pools) {
+      auto move = mapping.find(pool);
+      if (move == mapping.end())
+        continue;
+      Demand need;
+      need.include(pool);
+      if (need.dynamic)
+        continue;
+      unsigned current = move->second;
+      DenseSet<unsigned> blocked = ctx.held;
+      for (const auto &call : fn.calls)
+        if (!call.isolated && llvm::is_contained(call.live, pool))
+          blocked.insert(acquired[call.target].begin(),
+                         acquired[call.target].end());
+
+      // Remove just this request. All other maxima are common to every
+      // candidate, so only the increase at the chosen ID needs summing.
+      std::set<unsigned> candidates{current};
+      for (auto scope : scopes[index]) {
+        Ledger &ledger = ledgers.at(scope);
+        auto &requests = ledger.at(current);
+        requests.erase(requests.find(need.bytes));
+        for (auto &[id, sizes] : ledger)
+          if (!sizes.empty() && !local.contains(id) && !blocked.contains(id))
+            candidates.insert(id);
+      }
+      auto score = [&](unsigned id) {
+        uint64_t extra = 0;
+        for (auto scope : scopes[index]) {
+          const auto &ledger = ledgers.at(scope);
+          auto it = ledger.find(id);
+          uint64_t have = it == ledger.end() || it->second.empty()
+                              ? 0
+                              : *it->second.rbegin();
+          extra = llvm::SaturatingAdd(extra,
+                                      need.bytes - std::min(need.bytes, have));
+        }
+        return std::make_tuple(growthCost(need, id, ctx), extra, id != current);
+      };
+      unsigned best = current;
+      auto bestScore = score(current);
+      for (unsigned id : candidates) {
+        auto candidate = score(id);
+        if (candidate < bestScore) {
+          best = id;
+          bestScore = candidate;
+        }
+      }
+      local.erase(current);
+      local.insert(best);
+      move->second = best;
+      for (auto scope : scopes[index])
+        ledgers.at(scope)[best].insert(need.bytes);
+    }
+    auto &subtree = acquired[index];
+    subtree.insert(local.begin(), local.end());
+    for (const auto &call : fn.calls)
+      if (!call.isolated)
+        subtree.insert(acquired[call.target].begin(),
+                       acquired[call.target].end());
+  }
 }
 
 static Mapping planDomains(const PoolLifetimeAnalysis &analysis) {
@@ -124,7 +227,9 @@ static Mapping planDomains(const PoolLifetimeAnalysis &analysis) {
   SmallVector<Context, 0> contexts(functions.size());
   for (unsigned index : analysis.getCallerFirstOrder()) {
     const auto &fn = functions[index];
-    Context &ctx = contexts[index];
+    // Preserve incoming demand for refinement; local requests must not
+    // count as their own reusable capacity.
+    Context ctx = contexts[index];
     if (!fn.incoming)
       ctx.ordinary.merge({});
     // Reserve all non-conflicting IDs before moving any conflicts. Roots
@@ -137,9 +242,6 @@ static Mapping planDomains(const PoolLifetimeAnalysis &analysis) {
       if (!ctx.held.contains(pool.getDomainId()))
         continue;
       unsigned id = chooseDomain(pool, ctx, local);
-      LLVM_DEBUG(llvm::dbgs()
-                 << "Reassign pool domain " << pool.getDomainId() << " to "
-                 << id << " at " << pool.getLoc() << "\n");
       local.insert(id);
       mapping[pool] = id;
     }
@@ -147,24 +249,6 @@ static Mapping planDomains(const PoolLifetimeAnalysis &analysis) {
     for (GetPoolOp pool : fn.pools)
       ctx.include(PoolLifetimeAnalysis::domain(pool, mapping), pool);
 
-    // All possible bodies of the same site are contiguous in the analysis.
-    // Their local IDs are a tie-breaker, never credit for an untaken arm.
-    ArrayRef<PoolLifetimeAnalysis::Call> remaining = fn.calls;
-    while (!remaining.empty()) {
-      auto group = remaining.take_while([&](const auto &call) {
-        return call.site == remaining.front().site;
-      });
-      remaining = remaining.drop_front(group.size());
-      if (group.size() < 2)
-        continue;
-      DenseSet<unsigned> reserved;
-      for (const auto &arm : group)
-        for (GetPoolOp pool : functions[arm.target].pools)
-          reserved.insert(pool.getDomainId());
-      for (const auto &arm : group)
-        contexts[arm.target].armDomains.insert(reserved.begin(),
-                                               reserved.end());
-    }
     for (const auto &call : fn.calls) {
       Context &child = contexts[call.target];
       if (call.isolated) {
@@ -188,6 +272,8 @@ static Mapping planDomains(const PoolLifetimeAnalysis &analysis) {
             ctx.include(pool.getDomainId(), pool);
     }
   }
+  if (!mapping.empty())
+    refineDomains(analysis, contexts, mapping);
   return mapping;
 }
 
@@ -216,6 +302,9 @@ struct ResolvePoolDomainConflictsPass
         auto it = mapping.find(pool);
         if (it == mapping.end())
           continue;
+        LLVM_DEBUG(llvm::dbgs()
+                   << "Reassign pool domain " << pool.getDomainId() << " to "
+                   << it->second << " at " << pool.getLoc() << "\n");
         pool.setDomainIdAttr(builder.getI64IntegerAttr(it->second));
         changed = true;
       }

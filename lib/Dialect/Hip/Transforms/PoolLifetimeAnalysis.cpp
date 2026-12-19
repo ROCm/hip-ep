@@ -5,12 +5,39 @@
 
 #include "PoolLifetimeAnalysis.h"
 #include "hip/Dialect/Hip/Transforms/BufferUtils.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/Interfaces/CallInterfaces.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 
 namespace mlir::hip {
+
+// LowerAllocs checks whether two allocations have the same base before
+// freeing a loop accumulator. The comparison observes the address, but
+// cannot recover a descriptor. Keep the base live through that observation.
+static bool isBaseComparison(Operation *op) {
+  auto cmp = dyn_cast<arith::CmpIOp>(op);
+  return cmp &&
+         (cmp.getPredicate() == arith::CmpIPredicate::eq ||
+          cmp.getPredicate() == arith::CmpIPredicate::ne) &&
+         cmp.getLhs().getDefiningOp<memref::ExtractAlignedPointerAsIndexOp>() &&
+         cmp.getRhs().getDefiningOp<memref::ExtractAlignedPointerAsIndexOp>();
+}
+
+static Operation *lastUseInBlock(Block &block, Operation *use) {
+  Operation *last = block.findAncestorOpInBlock(*use);
+  if (auto ptr = dyn_cast<memref::ExtractAlignedPointerAsIndexOp>(use)) {
+    for (Operation *user : ptr->getUsers()) {
+      if (!isBaseComparison(user))
+        return nullptr;
+      auto *at = block.findAncestorOpInBlock(*user);
+      if (last->isBeforeInBlock(at))
+        last = at;
+    }
+  }
+  return last;
+}
 
 PoolLifetimeAnalysis::PoolLifetimeAnalysis(ModuleOp module) {
   valid = succeeded(build(module));
@@ -142,7 +169,15 @@ LogicalResult PoolLifetimeAnalysis::build(ModuleOp module) {
     Block &block = fn.op.front();
     BufferViewFlowAnalysis aliases(fn.op);
     for (GetPoolOp pool : fn.pools) {
-      Operation *last = findLastAliasedUser(pool.getPool(), aliases, block);
+      Operation *last = pool;
+      for (Value value : aliases.resolve(pool.getPool()))
+        for (Operation *use : value.getUsers()) {
+          Operation *at = lastUseInBlock(block, use);
+          if (!at)
+            return use->emitError("pool descriptor may escape its owner");
+          if (last->isBeforeInBlock(at))
+            last = at;
+        }
       for (Call &call : fn.calls) {
         Operation *site = block.findAncestorOpInBlock(*call.site);
         if (pool->isBeforeInBlock(site) && !last->isBeforeInBlock(site))
@@ -179,14 +214,12 @@ LogicalResult PoolLifetimeAnalysis::verify(const Mapping &mapping) const {
         for (Operation *use : value.getUsers()) {
           // Only roots may return views; the next invocation can invalidate
           // them.
-          if ((fn.incoming && use == block.getTerminator()) ||
-              isa<memref::ExtractAlignedPointerAsIndexOp>(use))
+          Operation *at = lastUseInBlock(block, use);
+          if (!at || (fn.incoming && use == block.getTerminator()))
             return use->emitError("pool descriptor may escape its owner");
           if (llvm::any_of(use->getResultTypes(), llvm::IsaPred<TensorType>))
             return use->emitError("cannot track tensor alias of pool domain ")
                    << id;
-          Operation *at = block.findAncestorOpInBlock(*use);
-          assert(at && "an owner has a single block");
           for (const Call &call : fn.calls) {
             if (call.isolated || !acquired[call.target].contains(id))
               continue;

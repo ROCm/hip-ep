@@ -48,6 +48,8 @@ def test_if_preserves_live_capture(model_runner, tmp_path):
     path = tmp_path / "if_pool.onnx"
     path.write_bytes(model.SerializeToString())
     session = model_runner.backend.create_session(str(path))
+    options = session.get_session_options()
+    assert options.get_session_config_entry("session.disable_cpu_ep_fallback") == "1"
     for i, take_then in enumerate((True, False, True, False)):
         x = np.arange(64, dtype=np.float32) - (32 + i)
         a = np.maximum(x, 0)

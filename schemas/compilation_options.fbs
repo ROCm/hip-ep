@@ -35,6 +35,8 @@ table CompilationOptions {
   // through the runtime expert cache. The EP sets it from the provider option
   // qmoe_expert_offload.
   qmoe_expert_offload: bool = true;
+  // Diagnostic opt-out only. Independent function-local pool IDs can alias.
+  resolve_pool_domain_conflicts: bool = true;
 }
 
 root_type CompilationOptions;

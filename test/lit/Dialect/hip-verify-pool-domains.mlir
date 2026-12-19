@@ -259,6 +259,35 @@ func.func @ptr(%ctx: !hip.context, %n: index) -> index {
 
 // -----
 
+// Comparing pointers is not an escape, but a comparison after a call
+// still needs the old allocation to be alive.
+func.func @late_compare(%ctx: !hip.context, %n: index, %other: memref<?xi8>) -> i1 {
+  %p = hip.get_pool(%ctx, %n) : memref<?xi8>
+  %lhs = memref.extract_aligned_pointer_as_index %p : memref<?xi8> -> index
+  // expected-error @+1 {{live caller pool domain 0 may be acquired by @grow}}
+  call @grow(%ctx, %n) : (!hip.context, index) -> ()
+  %rhs = memref.extract_aligned_pointer_as_index %other : memref<?xi8> -> index
+  %same = arith.cmpi eq, %lhs, %rhs : index
+  return %same : i1
+}
+func.func private @grow(%ctx: !hip.context, %n: index) {
+  %q = hip.get_pool(%ctx, %n) : memref<?xi8>
+  return
+}
+
+// -----
+
+// One comparison does not excuse a second use that exports the address.
+func.func @mixed(%ctx: !hip.context, %n: index) -> (i1, index) {
+  %p = hip.get_pool(%ctx, %n) : memref<?xi8>
+  // expected-error @+1 {{pool descriptor may escape its owner}}
+  %ptr = memref.extract_aligned_pointer_as_index %p : memref<?xi8> -> index
+  %same = arith.cmpi eq, %ptr, %ptr : index
+  return %same, %ptr : i1, index
+}
+
+// -----
+
 func.func @outer(%ctx: !hip.context, %in: memref<2xi32>, %out: memref<2xi32>) {
   hip.scan(%ctx) scan_inputs(%in : memref<2xi32>) outs(%out : memref<2xi32>)
       body @middle {num_scan_inputs = 1 : i32, num_scan_outputs = 1 : i32, num_state_variables = 0 : i32}

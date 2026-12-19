@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 //
 // RUN: hip-mlir-opt %s --hip-resolve-pool-domain-conflicts --hip-verify-pool-domains | FileCheck %s
-// RUN: %if pool-domain-probe %{ %python %S/../Inputs/run_pool_domains.py %}
+// RUN: %if pool-domain-probe %{ env PATH="%{pool_probe_path}" %python %S/../Inputs/run_pool_domains.py %}
 //
 // Inputs/run_pool_domains.py executes this with the CPU driver. It calls
 // reserve before or after timeline (or skips it). The parent keeps only
