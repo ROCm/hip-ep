@@ -57,7 +57,30 @@ each in three kinds:
   dropped too; `4,1,0` also has a variant for any other C, `8,1,0` only the
   `C16` one (another C runs its general instance);
 - residual: the shape-class kernel with the residual epilogue (below), `C16`
-  for both configurations and any C for `4,1,0`.
+  for both configurations and any C for `4,1,0`;
+- odd class: the shape class without the even H and W (a bias, K a multiple
+  of 8, an odd H or W; the kernel's `ODD` parameter), in the same C variants.
+  The tiles of the last row or column are partial: their loads outside the
+  input return 0 as in the general kernel, and their stores outside the output
+  go to the buffer descriptor's out-of-range offset, which drops them, so the
+  writeback has no branch per lane. It exists for the channels-last layout
+  (below); a conv with a channels-first input and output runs it only with
+  `HIPDNN_EP_WINOGRAD_ODD_CLASS=1` (a measurement override, `odd_class` on the
+  op), else the general instance.
+
+The shape-class, residual and odd-class kinds each have four layouts: the
+input channels-first or channels-last (`input_nhwc`, C a multiple of 8, one
+128-bit load per tile position and 8 channels) and the output channels-first
+or channels-last (`output_nhwc`, one 128-bit store per pixel and 8 K rows).
+A residual is always stored like the output: with `output_nhwc` the kernel
+regroups the fp32 accumulator to contiguous K rows first and reads the
+residual's 8 values of the pixel with one load at the store's offset. Every
+layout computes each output value from the operands of the channels-first
+instance (bit-identical). The odd-class instances form the scaled input
+transform as the general kernel does (the inputs scaled first), in every
+layout, so each is bit-identical to the general instance it replaces also
+where a scaled input is subnormal; the shape-class and residual instances keep
+the form of the shape class.
 
 That is 8 kernels. The template also supports the raw filter store
 (`full_transform`, `G g` applied while loading); it is not instantiated

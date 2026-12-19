@@ -1504,8 +1504,11 @@ HIP_KERNEL_API int hip_winograd_f23_weight_transform_f16(void* stream, const voi
  * x is the packed source of a 2x view of the input, read in place; 8: a DepthToSpace (blocksize 2, DCR), x [N, 4 C, H / 2, W / 2];
  * 16: a nearest 2x upsample, x [N, C, H / 2, W / 2]. N, C, H, W stay the conv input's. Bit 2 with bit 3 (C % 8 == 0): the
  * DepthToSpace source is stored [N, H / 2, W / 2, 4 C].
+ * Bits 1 and 2 also hold with a residual (bit 1: the residual is stored [N, H, W, K] like y) and, without one, for an
+ * odd H or W (the odd class: bias, K % 8 == 0). Bit 5 allows the odd-class instance for an odd H or W when neither
+ * bit 1 nor bit 2 is set (otherwise such a conv runs the general instance).
  *
- * With a residual [N, K, H, W] (4-byte aligned, not y):
+ * With a residual [N, K, H, W] (4-byte aligned, not y; [N, H, W, K] with bit 1):
  * y = act2(act1(conv + bias) * scale + residual), in fp32 and rounded to half
  * once, where act1 is max(t, t * alpha) when act and act2 max(t, t * alpha2)
  * (alpha2 1: none). It needs the shape class (-1 otherwise) and runs the

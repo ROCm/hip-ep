@@ -179,6 +179,8 @@ class TestWinogradNhwcStore:
             (64, 64, 32, 72, 84),  # C a multiple of 16, a whole K block
             (40, 72, 32, 72, 84),  # any-C instance, a half K block (K % 16 == 8)
             (64, 64, 32, 64, 64),  # 1x64x64x64: the NHWC type equals the NCHW type
+            (64, 64, 32, 71, 83),  # odd H and W: the odd-class instance, partial tiles in the last row and column
+            (40, 72, 32, 45, 84),  # odd H only, any C, a half K block
         ],
     )
     def test_winograd_nhwc_store_matches_nchw(self, model_runner, monkeypatch, tmp_path, cin, mid, cout, h, w):
@@ -467,6 +469,9 @@ class TestWinogradNhwcLoad:
             ("wino", 64, 64, 64, 72, 84),  # Winograd -> Winograd: NHWC store and NHWC load
             ("wino", 40, 40, 72, 72, 84),
             ("wino", 32, 1024, 1536, 16, 16),  # N * C * K >= 1.5M: the 8-wave instances
+            ("direct", 8, 64, 64, 71, 83),  # odd H and W: the odd-class load instance behind a conv kernel
+            ("direct", 8, 40, 72, 84, 45),  # odd W only, C % 16 == 8
+            ("wino", 64, 64, 64, 45, 83),  # odd sides, Winograd -> Winograd
         ],
     )
     def test_winograd_nhwc_load_matches_nchw(self, model_runner, monkeypatch, tmp_path, kind, cin, mid, cout, h, w):

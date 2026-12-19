@@ -56,9 +56,12 @@ merge) chooses the largest set of tensors of `main_graph` in which
   cores, with channels that fill whole vector loads (C a multiple of 8 for
   fp16) and at least the smallest height x width;
 - each tensor is produced by a **producer**: a convolution kernel that
-  computes it, a Winograd conv in the shape class of the channels-last store
-  (a bias, even H and W, K a multiple of 8, no residual, no view read), or a
-  carrier;
+  computes it, a Winograd conv in the class of the channels-last store
+  (a bias, K a multiple of 8, no view read; an odd H or W runs the odd-class
+  instances), or a carrier;
+- a Winograd conv with a fused residual reads the residual in the layout it
+  stores: its result is in the set only when the residual is, and the
+  residual only when the result is;
 - each tensor is read only by **readers that take it channels-last**: inputs
   of convolution kernels, Winograd convs under the load rule, and carriers
   whose result is in the set;

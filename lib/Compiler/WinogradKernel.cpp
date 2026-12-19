@@ -71,7 +71,7 @@ WinogradConfig residualConfig(const WinogradConfig &c, int64_t channels) {
 } // namespace
 
 void assignWinogradConfigs(ModuleOp module, const ConvLayoutParams &params,
-                           llvm::raw_ostream *log) {
+                           bool oddClass, llvm::raw_ostream *log) {
   MLIRContext *ctx = module.getContext();
   Type i64 = IntegerType::get(ctx, 64);
   llvm::StringSet<> logged;
@@ -95,10 +95,16 @@ void assignWinogradConfigs(ModuleOp module, const ConvLayoutParams &params,
       config = pickWinogradInstance(params, x[0], x[1], k, x[2], x[3]);
     }
     // A residual conv runs a residual instance. The channels-last store and
-    // load have instances for the same configurations.
+    // load and the odd class have instances for the same configurations.
+    const bool odd = x[2] % 2 != 0 || x[3] % 2 != 0;
+    const bool oddInstance =
+        oddClass && odd && !op.getResidual() &&
+        WinogradConvOp::isLayoutClass(static_cast<bool>(op.getBias()), k);
     if (op.getResidual() || op.getOutputNhwc() || op.getInputNhwc() ||
-        op.getInputView() != "none")
+        op.getInputView() != "none" || oddInstance)
       config = residualConfig(config, x[1]);
+    if (oddInstance)
+      op.setOddClassAttr(BoolAttr::get(ctx, true));
     op.setShapeClassAttr(BoolAttr::get(ctx, true));
     op.setWavesAttr(IntegerAttr::get(i64, config.waves));
     op.setFoldAtEndAttr(BoolAttr::get(ctx, config.foldAtEnd));

@@ -374,6 +374,24 @@ __device__ inline vec<T, 8> regroup_wmma_k_rows_gfx1151(vec<T, 8> h, bool low) {
   return __builtin_bit_cast(vec<T, 8>, r);
 }
 
+// The same regrouping of the fp32 accumulator (one value per word, so the
+// exchange alone, no v_perm): the lane sends the peer the 4 values of its own
+// rows that fall in the peer's contiguous range. For a store whose epilogue
+// reads an input stored like the output (the residual): the epilogue then
+// runs on the contiguous rows, on the same values per (k, pixel).
+__device__ inline vec<float, 8> regroup_wmma_k_rows_f32_gfx1151(vec<float, 8> v,
+                                                                bool low) {
+  const auto w = __builtin_bit_cast(vec<uint32_t, 8>, v);
+  vec<uint32_t, 8> r;
+  repeat_c<4>([&](auto i_val) {
+    constexpr index_int i = i_val;
+    const uint32_t p = permlanex16_word_gfx1151(low ? w[4 + i] : w[i]);
+    r[2 * i] = low ? w[i] : p;
+    r[2 * i + 1] = low ? p : w[4 + i];
+  });
+  return __builtin_bit_cast(vec<float, 8>, r);
+}
+
 // A operand already in the native vec16 layout (read pre-arranged from LDS);
 // only the B operand needs the cross-lane pack.
 __device__ inline vec<float, 8> wmma_gfx1151(vec<half, 16> a, vec<half, 8> b,
@@ -545,6 +563,30 @@ __device__ auto winograd_input_pair(winograd_pair_any, const In &in, Idx idx0,
                                                              in[idx1]};
 }
 
+// The same for the channels-last store of a lane's 8 contiguous K rows
+// (k0 .. k0 + 7 of one output pixel): an input with a
+// load_vec8(voffset, soffset) member (stored [N, H, W, K] like the output,
+// such as the residual) reads them as one vector at the store's offsets;
+// another input (the bias) is read per K row.
+template <class In>
+__device__ auto winograd_input_vec8(winograd_pair_member, const In &in,
+                                    index_int, uint32_t voff, uint32_t soff)
+    -> decltype(in.load_vec8(voff, soff)) {
+  return in.load_vec8(voff, soff);
+}
+
+template <class In>
+__device__ auto winograd_input_vec8(winograd_pair_any, const In &in,
+                                    index_int k0, uint32_t, uint32_t) {
+  static_assert(In::per_k_row, "an input of the channels-last store is read "
+                               "per K row or as a vector of 8 K rows");
+  vec<std::remove_reference_t<decltype(in[array<index_int, 4>{}])>, 8> iv;
+  repeat_c<8>([&](auto ki) {
+    iv[index_int{ki}] = in[array<index_int, 4>{0, k0 + index_int{ki}, 0, 0}];
+  });
+  return iv;
+}
+
 // FULL_TILES writeback: whether row ki of a lane's D fragment (K row k) is
 // in K. The K block is whole (k_whole) or, with K a multiple of 8, its first
 // 8 rows. On gfx11 a lane holds rows 2 * ki + lane / 16 of the block, so the
@@ -599,7 +641,11 @@ __device__ inline bool winograd_full_tiles_k_in(bool k_whole, Ki ki,
 // [N, C, H / 2, W / 2]. x's lens stay [N, C, H, W]; its strides are the
 // source's (image, plane, row, 1). IN_VIEW 1 with IN_NHWC: the DepthToSpace
 // source is stored [N, H / 2, W / 2, 4 C] (strides image, 1, row, pixel) and
-// C is a multiple of 8.
+// C is a multiple of 8. ODD (with FULL_TILES, no view): the shape class
+// without the even H and W: the tiles of the last row or column of an odd H
+// or W are partial. Their loads outside the input return 0 as in the general
+// kernel, and their stores outside the output go to the descriptor's
+// out-of-range offset, which drops them: no branch per lane.
 //
 // f is the epilogue, called on the fp32 accumulator (PostInput: a float or a
 // vec<float, 2> pair) and the extra inputs at the position; it returns the
@@ -620,8 +666,8 @@ __device__ inline bool winograd_full_tiles_k_in(bool k_whole, Ki ki,
 // allocation depends on.
 template <index_int NW, bool FE, bool FT, bool FULL_TILES = false,
           bool C16 = false, bool OUT_NHWC = false, bool IN_NHWC = false,
-          index_int IN_VIEW = 0, class F, class Output, class Input,
-          class Weights, class... Inputs>
+          index_int IN_VIEW = 0, bool ODD = false, class F, class Output,
+          class Input, class Weights, class... Inputs>
 __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
                                        Inputs... inputs) {
   constexpr index_int CB = 16;
@@ -629,6 +675,8 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
   constexpr index_int SK = 1;
   using PostInput = float;
   static_assert(CB % 16 == 0, "CB must be a multiple of WMMA K (16)");
+  static_assert(not ODD or (FULL_TILES and IN_VIEW == 0),
+                "ODD is a shape-class flag, without a view read");
   static_assert(KW >= 1, "KW must be >= 1");
   constexpr int32_t x_guard = HIP_WINOGRAD_X_GUARD_BYTES;
   static_assert(x_guard == 0 or (x_guard >= 4 and x_guard % 2 == 0),
@@ -853,7 +901,7 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
   // selectors, as many VGPRs as the two masks they replace.
   const array<uint32_t, 4> w_pair_sel = {
       v_wok0 ? 0x05040100u : 0x0c0c0c0cu, 0x07060302u,
-      (FULL_TILES or v_wok2) ? 0x05040100u : 0x0c0c0c0cu,
+      ((FULL_TILES and not ODD) or v_wok2) ? 0x05040100u : 0x0c0c0c0cu,
       v_wok3 ? 0x07060302u : 0x0c0c0c0cu};
 
   for (index_int cb = cb_start; cb < cb_end; ++cb) {
@@ -876,6 +924,12 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
     // columns; the per-element fallback handles other strides. Inactive
     // lanes have `off == x_byte_count`, so every load returns 0.
     {
+      // The form of the scaled input transform (the value range note): the
+      // odd class takes the general kernel's (its channels-first load has a
+      // third W selector live in the loop, like the general kernel, and no
+      // room for the other form), in every layout, so that each odd-class
+      // instance is bit-identical to the general instance it replaces.
+      constexpr bool pre_scale = not FULL_TILES or ODD;
       auto channel_off = [&](index_int vc, index_int ci) {
         const index_int c_in_block = vc * 16 + c_off + ci;
         const index_int c = c_base + c_in_block;
@@ -1084,9 +1138,11 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
             repeat_c<16>([&](auto e) {
               const vec<half, 8> h = raw[vc][e];
               d[e] = __builtin_shufflevector(h, h, 2 * pr, 2 * pr + 1);
+              if constexpr (pre_scale)
+                d[e] = d[e] * half(winograd_input_scale);
             });
             array<vec<half, 2>, 16> v;
-            winograd_input_transform_f23_vec<false>(d, v);
+            winograd_input_transform_f23_vec<pre_scale>(d, v);
             repeat_c<16>([&](auto wp) { v_pair[vc][pr][wp] = v[wp]; });
           });
         });
@@ -1125,12 +1181,12 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
                                       raw[vc][2 * pr][i][word], w_pair_sel[j]));
                 // The general instances scale the words here, in place (the
                 // value range note at the input transform).
-                if constexpr (not FULL_TILES)
+                if constexpr (pre_scale)
                   d[i * 4 + j] = d[i * 4 + j] * half(winograd_input_scale);
               });
             });
             array<vec<half, 2>, 16> v;
-            winograd_input_transform_f23_vec<not FULL_TILES>(d, v);
+            winograd_input_transform_f23_vec<pre_scale>(d, v);
             repeat_c<16>([&](auto wp) { v_pair[vc][pr][wp] = v[wp]; });
           });
         });
@@ -1490,13 +1546,52 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
     const index_int k_cont = k_own;
 #endif
     const bool k_ok = k_cont < out_c;
-    // The extra inputs of this store are read per K row only (the bias), so
-    // no tile value but out_tile_off is needed here.
-    static_assert((std::remove_reference_t<Inputs>::per_k_row and ...),
-                  "the channels-last store reads its extra inputs per K row");
+    // The extra inputs of this store are read per K row (the bias) or at
+    // the store's own offsets (the residual), so no tile value but
+    // out_tile_off is needed here.
     // The lane's 8 K values of the tile's first pixel; pixel (i, j) is a
     // step that is the same on every lane, the store's scalar offset.
     const uint32_t voff = out_tile_off + k_cont * sk * sizeof(out_type);
+    // ODD: pixel (i, j) of a partial tile is outside the output for i = 1
+    // past an odd H or j = 1 past an odd W (the input rows and columns
+    // 2 of the tile: hi[2], wj[2]); such a store takes the out-of-range
+    // offset. The same for a lane whose K rows are past K.
+    auto pixel_voff = [&](index_int i, index_int j) {
+      const bool in = k_ok and (i == 0 or hi[2]) and (j == 0 or wj[2]);
+      return in ? voff : out_bytes;
+    };
+    constexpr bool own_rows =
+        (std::remove_reference_t<Inputs>::per_k_row and ...);
+    if constexpr (not own_rows) {
+      // An extra input is stored like the output (the residual): regroup the
+      // accumulator first and run the epilogue on the lane's contiguous K
+      // rows, with that input's 8 values of the pixel as one load. The
+      // epilogue is per value, so each (k, pixel) is computed from the same
+      // operands as in the channels-first store.
+      static_assert(not ODD, "no partial-tile store with a residual");
+      // A lane past K reads valid bias rows; never stored.
+      const index_int k_in = k_ok ? k_cont : index_int{0};
+      repeat_c<2>([&](auto i) {
+        repeat_c<2>([&](auto j) {
+          const uint32_t soff =
+              (index_int{i} * sh + index_int{j} * sw) * sizeof(out_type);
+#if HIP_WINOGRAD_GFX11
+          const vec<PostInput, 8> yv = regroup_wmma_k_rows_f32_gfx1151(
+              y[0][index_int{i} * 2 + index_int{j}], lane < 16);
+#else
+          const vec<PostInput, 8> yv = y[0][index_int{i} * 2 + index_int{j}];
+#endif
+          const vec<out_type, 8> rows =
+              f(yv, winograd_input_vec8(winograd_pair_member{}, inputs, k_in,
+                                        voff, soff)...);
+          if (k_ok)
+            __builtin_amdgcn_raw_buffer_store_b128(
+                __builtin_bit_cast(vec<uint32_t, 4>, rows), out_rsrc, voff,
+                soff, 0);
+        });
+      });
+      return;
+    }
     repeat_c<2>([&](auto i) {
       repeat_c<2>([&](auto j) {
         auto in_vec8 = [&](const auto &inp) {
@@ -1519,9 +1614,13 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
 #else
         const vec<out_type, 8> rows = packed;
 #endif
-        if (k_ok) {
-          const uint32_t soff =
-              (index_int{i} * sh + index_int{j} * sw) * sizeof(out_type);
+        const uint32_t soff =
+            (index_int{i} * sh + index_int{j} * sw) * sizeof(out_type);
+        if constexpr (ODD) {
+          __builtin_amdgcn_raw_buffer_store_b128(
+              __builtin_bit_cast(vec<uint32_t, 4>, rows), out_rsrc,
+              pixel_voff(i, j), soff, 0);
+        } else if (k_ok) {
           __builtin_amdgcn_raw_buffer_store_b128(
               __builtin_bit_cast(vec<uint32_t, 4>, rows), out_rsrc, voff, soff,
               0);
@@ -1544,6 +1643,14 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
           (n_idx * sn + k_row * sk + (2 * th_idx) * sh + (2 * tw_idx) * sw) *
           sizeof(out_type);
       const bool k_whole = k_base + k_idx * bk + bk <= out_c;
+      // ODD: the pair (j = 0, 1) of output row i is whole when the row is in
+      // H (i = 0, or hi[2]) and column 1 in W (wj[2]); past an odd W only
+      // j = 0 is stored, as a 16-bit store. Each lane issues both stores,
+      // the one that does not apply at the out-of-range offset.
+      const array<uint32_t, 2> voff_pair = {
+          wj[2] ? voff : out_bytes, (hi[2] and wj[2]) ? voff : out_bytes};
+      const array<uint32_t, 2> voff_single = {
+          wj[2] ? out_bytes : voff, (hi[2] and not wj[2]) ? voff : out_bytes};
       auto store_row = [&](auto ki) {
         const index_int k = k_row + index_int{ki} * k_row_stride;
         repeat_c<2>([&](auto i) {
@@ -1559,6 +1666,15 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
           const vec<out_type, 2> r =
               f(y_pair, winograd_input_pair(winograd_pair_member{}, inputs,
                                             idx0, idx1, voff, soff)...);
+          if constexpr (ODD) {
+            __builtin_amdgcn_raw_buffer_store_b32(
+                __builtin_bit_cast(uint32_t, r), out_rsrc, voff_pair[i], soff,
+                0);
+            __builtin_amdgcn_raw_buffer_store_b16(
+                __builtin_bit_cast(uint16_t, r[0]), out_rsrc, voff_single[i],
+                soff, 0);
+            return;
+          }
           __builtin_amdgcn_raw_buffer_store_b32(__builtin_bit_cast(uint32_t, r),
                                                 out_rsrc, voff, soff, 0);
         });

@@ -901,11 +901,12 @@ LogicalResult WinogradConvOp::verify() {
                          "with 4 C channels, and for up2 a channels-first "
                          "input");
   }
+  // A residual or a view read needs the even H and W of isResidualClass
+  // (checked there); another conv may have an odd H or W.
   if (getInputNhwc()) {
-    if (!getBias() || getResidual() ||
-        !isResidualClass(true, x[2], x[3], w[0]) || x[1] % 8 != 0)
-      return emitOpError("input_nhwc requires a bias, no residual, even H "
-                         "and W, K % 8 == 0 and C % 8 == 0");
+    if (!isLayoutClass(static_cast<bool>(getBias()), w[0]) || x[1] % 8 != 0)
+      return emitOpError("input_nhwc requires a bias, K % 8 == 0 and "
+                         "C % 8 == 0");
   }
   if (w[2] != 3 || w[3] != 3)
     return emitOpError("requires a 3x3 filter");
@@ -915,9 +916,8 @@ LogicalResult WinogradConvOp::verify() {
       return emitOpError("requires output [N, H, W, K] for input "
                          "[N, C, H, W] and weights [K, C, 3, 3] with "
                          "output_nhwc");
-    if (!getBias() || getResidual() || !isResidualClass(true, x[2], x[3], w[0]))
-      return emitOpError("output_nhwc requires a bias, no residual, even H "
-                         "and W and K % 8 == 0");
+    if (!isLayoutClass(static_cast<bool>(getBias()), w[0]))
+      return emitOpError("output_nhwc requires a bias and K % 8 == 0");
   } else if (w[1] != x[1] || y[0] != x[0] || y[1] != w[0] || y[2] != x[2] ||
              y[3] != x[3]) {
     return emitOpError("requires output [N, K, H, W] for input [N, C, H, W] "

@@ -51,10 +51,12 @@ WinogradConfig pickWinogradInstance(const ConvLayoutParams &params, int64_t n,
 /// `module`: the configuration already on the op (waves != 0), else
 /// pickWinogradInstance with \p params; a residual conv takes a residual
 /// instance. Every op
-/// may run its shape-class instance (`shape_class`). With `log`, one
-/// "[winograd] config" line per distinct conv (shape and epilogue).
+/// may run its shape-class instance (`shape_class`); with \p oddClass a
+/// channels-first conv with an odd H or W in the odd class may run the
+/// odd-class instance (`odd_class`). With `log`, one "[winograd] config" line
+/// per distinct conv (shape and epilogue).
 void assignWinogradConfigs(ModuleOp module, const ConvLayoutParams &params,
-                           llvm::raw_ostream *log);
+                           bool oddClass, llvm::raw_ostream *log);
 
 } // namespace mlir::hip
 

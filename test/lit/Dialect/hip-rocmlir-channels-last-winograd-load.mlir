@@ -17,7 +17,8 @@
 // 2. wino_wino   - Winograd conv -> Winograd conv (with winograd-store):
 //                  channels-first by default; with :all output_nhwc
 //                  on the first and input_nhwc on the second
-// 3. odd_height  - the reader is not in the shape class: unchanged
+// 3. odd_height  - the reader runs an odd-class instance: input_nhwc, as
+//                  case 1
 // ============================================================================
 
 // RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv \
@@ -91,9 +92,8 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x64x72x84xf16>)
 // -----
 
 // CHECK-LABEL: func.func @main_graph
-// CHECK-NOT: input_nhwc
-// CHECK-NOT: hip.transpose
-// CHECK: return
+// CHECK: %[[A:.*]] = hip.rocmlir(%{{.*}}) @mlir_conv_0 ins({{.*}}) outs(%{{.*}} : tensor<1x71x84x64xf16>) : tensor<1x71x84x64xf16>
+// CHECK: hip.winograd_conv(%{{.*}}) ins(%[[A]], %{{.*}}, %{{.*}} : tensor<1x71x84x64xf16>, tensor<64x64x3x3xf16>, tensor<64xf16>) outs(%{{.*}} : tensor<1x64x71x84xf16>) {input_nhwc = true}
 func.func @main_graph(%ctx: !hip.context, %x: tensor<1x8x71x84xf16>)
     -> tensor<1x64x71x84xf16> {
   %w0 = hip.constant {value = dense<0.5> : tensor<64x8x1x1xf16>} : tensor<64x8x1x1xf16>

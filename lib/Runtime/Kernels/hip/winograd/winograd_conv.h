@@ -36,14 +36,16 @@ struct HipWinogradArgs {
   uint32_t n, c, h, w, k;
   float alpha; // the activation slope (0 for ReLU)
   int act;     // 1: apply max(s, s * alpha)
-  // Residual instances only: the residual [N, K, H, W], then t * scale + r
-  // and max(t, t * alpha2) (alpha2 1 for no activation after the add).
+  // Residual instances only: the residual [N, K, H, W] (stored as the
+  // output: [N, H, W, K] with outNhwc), then t * scale + r and
+  // max(t, t * alpha2) (alpha2 1 for no activation after the add).
   const void *res = nullptr;
   float scale = 1.0f;
   float alpha2 = 1.0f;
-  // The output is stored [N, H, W, K] (shape-class instances only).
+  // The output is stored [N, H, W, K] (shape-class, residual and odd-class
+  // instances only).
   bool outNhwc = false;
-  // The input is stored [N, H, W, C] (shape-class instances only, C % 8 == 0).
+  // The input is stored [N, H, W, C] (the same instances, C % 8 == 0).
   bool inNhwc = false;
   // x is the packed source of a 2x view of the input (shape-class instances
   // only): 0 none, 1 DepthToSpace (blocksize 2, DCR) of [N, 4 C, H / 2, W / 2]
@@ -67,6 +69,14 @@ inline bool hip_winograd_output_under_4g(const HipWinogradArgs &a) {
 inline bool hip_winograd_shape_class(const HipWinogradArgs &a) {
   return a.bias && a.h % 2 == 0 && a.w % 2 == 0 && a.k % 8 == 0 &&
          hip_winograd_output_under_4g(a);
+}
+
+// The odd class (the Odd instances): the shape class without the even H and
+// W. The tiles of the last row or column of an odd H or W are partial; the
+// kernel drops their stores outside the output. An even H and W run the
+// shape-class instances.
+inline bool hip_winograd_odd_class(const HipWinogradArgs &a) {
+  return a.bias && a.k % 8 == 0 && hip_winograd_output_under_4g(a);
 }
 
 // The instances of one winograd_conv_nw<waves>.hip, as a table. The values of
@@ -96,7 +106,40 @@ enum class HipWinogradKind {
   // 8):
   ClassD2sIn,
   ClassC16D2sIn,
+  // The residual instances with a channels-last output and residual
+  // ([N, H, W, K]), input ([N, H, W, C], C a multiple of 8) or both:
+  ResNhwc,
+  ResC16Nhwc,
+  ResIn,
+  ResC16In,
+  ResInNhwc,
+  ResC16InNhwc,
+  // The odd class (hip_winograd_odd_class, an odd H or W), in the layouts of
+  // the shape class:
+  Odd,
+  OddC16,
+  OddNhwc,
+  OddC16Nhwc,
+  OddIn,
+  OddC16In,
+  OddInNhwc,
+  OddC16InNhwc,
 };
+
+// The kind of a layout: `plain` is the family's first kind (Class, Res or
+// Odd: input and output channels-first, any C), `nhwc` its first kind with a
+// channels-last output (ClassNhwc, ResNhwc, OddNhwc); the kinds after `nhwc`
+// are in the order output-only, input-only, both, each any C then C16.
+inline HipWinogradKind hip_winograd_layout_kind(HipWinogradKind plain,
+                                                HipWinogradKind nhwc, bool c16,
+                                                bool outNhwc, bool inNhwc) {
+  if (!outNhwc && !inNhwc)
+    return static_cast<HipWinogradKind>(static_cast<int>(plain) +
+                                        (c16 ? 1 : 0));
+  const int layout = inNhwc ? (outNhwc ? 2 : 1) : 0;
+  return static_cast<HipWinogradKind>(static_cast<int>(nhwc) + 2 * layout +
+                                      (c16 ? 1 : 0));
+}
 using HipWinogradLaunch = int (*)(const HipWinogradArgs &);
 struct HipWinogradInstance {
   bool foldAtEnd;

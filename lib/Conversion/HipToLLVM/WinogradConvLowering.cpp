@@ -111,10 +111,11 @@ struct WinogradConvOpLowering : public ConvertOpToLLVMPattern<WinogradConvOp> {
         // Flags: bit 0 allows the shape-class instance, bit 1 stores the
         // output [N, H, W, K], bit 2 reads the input [N, H, W, C], bits 3
         // and 4 read it in place from the source of a 2x view (DepthToSpace,
-        // nearest upsample).
+        // nearest upsample), bit 5 allows the odd-class instance for a
+        // channels-first conv with an odd H or W.
         i64Const((op.getShapeClass() ? 1 : 0) | (op.getOutputNhwc() ? 2 : 0) |
                  (op.getInputNhwc() ? 4 : 0) | (view == "d2s" ? 8 : 0) |
-                 (view == "up2" ? 16 : 0))};
+                 (view == "up2" ? 16 : 0) | (op.getOddClass() ? 32 : 0))};
     LLVM::CallOp::create(rewriter, loc, *fn, args);
     rewriter.eraseOp(op);
     return success();

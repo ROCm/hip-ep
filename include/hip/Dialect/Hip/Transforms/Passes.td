@@ -571,8 +571,10 @@ def RocMlirChannelsLastPass
     Option<"vectorBytes", "vector-bytes", "int64_t", /*default=*/"16",
            "Bytes of one vector load; channels must fill whole loads">,
     Option<"winogradStore", "winograd-store", "bool", /*default=*/"false",
-           "A shape-class hip.winograd_conv read only by convolution kernels "
-           "stores its result channels-last (output_nhwc)">,
+           "A hip.winograd_conv with a bias and K % 8 == 0, read only by "
+           "convolution kernels, stores its result channels-last "
+           "(output_nhwc); with a residual, when the residual is "
+           "channels-last too">,
     Option<"layoutParams", "layout-params", "std::string",
            /*default=*/"\"none\"",
            "The parameter set winograd-load=params reads: an arch name or a "

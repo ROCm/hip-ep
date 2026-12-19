@@ -260,6 +260,11 @@ struct LayoutFeatures {
   // The layout and Winograd are both on: the parts above follow the
   // parameter set unless their variable is set.
   bool winogradLayout = false;
+  // HIPDNN_EP_WINOGRAD_ODD_CLASS (0 / 1, default 0; a measurement override,
+  // not part of the switch): a Winograd conv with an odd H or W whose input
+  // and output stay channels-first runs the odd-class instance instead of
+  // the general one (WinogradConvOp's odd_class).
+  bool winogradOddClass = false;
   // HIPDNN_EP_ROCMLIR_CL_CARRIERS (a list of pad, resize, pool, view; "all";
   // 0): the ops that carry a channels-last tensor instead of ending the
   // chain; "view" is the absorbed nearest-upsample view of a reader.
@@ -296,6 +301,8 @@ struct LayoutFeatures {
     std::string text;
     if (winogradStore)
       text += "+wnhwc";
+    if (winogradOddClass)
+      text += "+wodd";
     // The parameter set decides the gate and the load: its key and fit
     // name them. An override adds its own text.
     if (winogradLayout) {
@@ -355,6 +362,10 @@ LayoutFeatures layoutFeatures(bool layout, bool winograd,
   features.winogradStore = layout && winograd;
   if (hip_env_lookup("HIPDNN_EP_WINOGRAD_NHWC", value))
     features.winogradStore = layout && winograd && !isOffValue(value);
+
+  features.winogradOddClass =
+      winograd && hip_env_lookup("HIPDNN_EP_WINOGRAD_ODD_CLASS", value) &&
+      !isOffValue(value);
 
   features.layoutParams = params.key;
   features.layoutParamsFit = params.fit;
@@ -1013,7 +1024,7 @@ bool CompilerDriver::runMLIRPasses(
       // artifact (its key carries +winograd).
       if (winograd)
         mlir::hip::assignWinogradConfigs(
-            module, layoutParams,
+            module, layoutParams, features.winogradOddClass,
             hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE") ? &llvm::errs()
                                                        : nullptr);
       // HIPDNN_EP_ROCMLIR_DUMP_IR=hip: the hip MLIR after the ONNX->HIP head
