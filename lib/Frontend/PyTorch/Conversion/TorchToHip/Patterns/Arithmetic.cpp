@@ -273,14 +273,30 @@ class ScalarLowering : public OpConversionPattern<TorchOp> {
                             std::is_same_v<TorchOp, Torch::AtenMulScalarOp>);
     const bool promoteInt = source.isSignlessInteger(64) && element.isF32() &&
                             std::is_same_v<TorchOp, Torch::AtenMulScalarOp>;
-    if ((!promoteInt && source != element) || (!widenHalf && !element.isF32()))
+    // INT64 has a subtraction kernel but no addition one, and x + c is exactly
+    // x - (-c) in two's complement, so an integer add runs as that subtraction.
+    const bool integerAdd = std::is_same_v<TorchOp, Torch::AtenAddScalarOp> &&
+                            source.isSignlessInteger(64) &&
+                            element.isSignlessInteger(64);
+    if ((!promoteInt && source != element) ||
+        (!widenHalf && !integerAdd && !element.isF32()))
       return rewriter.notifyMatchFailure(op,
                                          "unsupported scalar arithmetic dtype");
 
     Type arithmeticType = widenHalf ? Type(rewriter.getF32Type()) : element;
-    FloatAttr scalar;
-    if (auto integer =
-            op.getOther().template getDefiningOp<Torch::ConstantIntOp>()) {
+    TypedAttr scalar;
+    if (integerAdd) {
+      auto integer =
+          op.getOther().template getDefiningOp<Torch::ConstantIntOp>();
+      // The minimum has no negation; it is refused rather than wrapped.
+      if (!integer || integer.getValueAttr().getValue().isMinSignedValue())
+        return rewriter.notifyMatchFailure(
+            op, "requires a constant integer scalar above the minimum");
+      scalar = rewriter.getIntegerAttr(arithmeticType,
+                                       -integer.getValueAttr().getValue());
+    } else if (auto integer =
+                   op.getOther()
+                       .template getDefiningOp<Torch::ConstantIntOp>()) {
       // Convert straight to the arithmetic type: rounding through double first
       // would round twice and can differ from PyTorch's single rounding.
       APFloat value(cast<FloatType>(arithmeticType).getFloatSemantics());
@@ -321,7 +337,11 @@ class ScalarLowering : public OpConversionPattern<TorchOp> {
     if constexpr (std::is_same_v<TorchOp, Torch::AtenRsubScalarOp>)
       std::swap(input, rhs);
     Value result =
-        HipOp::create(rewriter, loc, context, input, rhs, init)->getResult(0);
+        integerAdd
+            ? hip::SubOp::create(rewriter, loc, context, input, rhs, init)
+                  ->getResult(0)
+            : HipOp::create(rewriter, loc, context, input, rhs, init)
+                  ->getResult(0);
     if (widenHalf) {
       Value halfResult = tensor::EmptyOp::create(rewriter, loc, shape, element);
       result = hip::CastOp::create(
