@@ -3078,19 +3078,19 @@ def Hip_MaxOp : Hip_DpsOp_Broadcast<"max",
 }
 
 def Hip_MiopenSoftmaxOp : Hip_DpsOp_AutoReifyInfer<"miopen.softmax"> {
-  let summary = "Softmax via miopenSoftmaxForward_V2 (row-wise, last dim)";
+  let summary = "Softmax over one axis of the input";
   let description = [{
-    Softmax over the last dim of a float tensor. `log_output` makes it a log
-    softmax, x - max - log(sum(exp(x - max))), computed by the same kernels
-    without forming the probabilities. With the `qdq_*` attributes (see
-    Hip_QdqIoAttrs) `input` and `output` hold quantized codes of one 8- or
-    16-bit type and the kernel dequantizes and quantizes them itself; there
-    is no log softmax with quantized I/O.
+    Normalizes `input` over `axis`, which is a non-negative dimension index
+    or -1 for the last dimension (the default). Non-last axes use the strided
+    runtime entry point. `log_output` selects log softmax. With the `qdq_*`
+    attributes (see Hip_QdqIoAttrs), `input` and `output` hold quantized codes
+    of one 8- or 16-bit type; log softmax does not support quantized I/O.
   }];
   let arguments = !con((ins
     Hip_ContextType:$ctx,
     Hip_TensorOrMemRef:$input,
     Hip_TensorOrMemRef:$output,
+    DefaultValuedAttr<I64Attr, "-1">:$axis,
     DefaultValuedAttr<BoolAttr, "false">:$log_output
   ), Hip_QdqIoAttrs);
   // result_tensors inherited from Hip_DpsOp
@@ -3098,8 +3098,10 @@ def Hip_MiopenSoftmaxOp : Hip_DpsOp_AutoReifyInfer<"miopen.softmax"> {
   let builders = [
     OpBuilder<(ins "::mlir::Value":$ctx, "::mlir::Value":$input,
                    "::mlir::Value":$output,
-                   CArg<"bool", "false">:$log_output), [{
+                   CArg<"bool", "false">:$log_output,
+                   CArg<"int64_t", "-1">:$axis), [{
       build($_builder, $_state, ctx, input, output,
+            $_builder.getI64IntegerAttr(axis),
             $_builder.getBoolAttr(log_output), ::mlir::FloatAttr(),
             ::mlir::IntegerAttr(), ::mlir::FloatAttr(), ::mlir::IntegerAttr());
     }]>

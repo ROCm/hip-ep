@@ -2824,11 +2824,33 @@ void MiopenSoftmaxOp::getEffects(
 }
 
 LogicalResult MiopenSoftmaxOp::verify() {
-  if (failed(
-          verifyDpsComputeOp(*this, {getInput(), getOutput()}, /*numInits=*/1)))
+  if (failed(verifyDpsComputeOp(*this, {getInput(), getOutput()},
+                                /*numInits=*/1)))
     return failure();
+
+  // -1 names the last axis and needs no rank; any other value must be a
+  // dimension of the input.
+  const int64_t axis = getAxis();
+  bool isLastAxis = axis == -1;
+  if (axis != -1) {
+    if (axis < 0)
+      return emitOpError("axis must be -1 (last) or a non-negative dimension, "
+                         "got ")
+             << axis;
+    if (auto shaped = dyn_cast<ShapedType>(getInput().getType());
+        shaped && shaped.hasRank()) {
+      if (axis >= shaped.getRank())
+        return emitOpError("axis ")
+               << axis << " is out of range for rank " << shaped.getRank();
+      isLastAxis = axis == shaped.getRank() - 1;
+    }
+  }
   if (getLogOutput() && getQdqIo(getOperation()))
     return emitOpError("has no log softmax with qdq_* attributes");
+  if (!isLastAxis && getLogOutput())
+    return emitOpError("log softmax requires the last axis");
+  if (!isLastAxis && getQdqIo(getOperation()))
+    return emitOpError("quantized softmax requires the last axis");
   return verifyQdqIo(getOperation(), getInput(), getOutput());
 }
 

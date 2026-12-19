@@ -23,8 +23,8 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | Add | Custom HIP kernel |
 | ImageScaler | Decomposed to `hip.mul`, or `hip.add` then `hip.mul` when the per-channel bias is non-zero. NCHW only; bias broadcasts as `1xCx1x1`. |
 | Sum | Decomposed to Add. Variadic elementwise sum with NumPy broadcast; same rank and dtype limits as Add |
-| Softmax | Custom HIP kernel. Last axis only; a missing `axis` is accepted for rank 2. f16/f32; the kernel also takes bf16, but the MorphiZen importer maps ONNX BFLOAT16 to f32 today. Between a per-tensor DequantizeLinear (to f32) and a per-tensor saturating QuantizeLinear of one 8- or 16-bit storage type, the three run as one kernel that reads and writes the codes (`hip-fusion-transform`, see "Quantized I/O of a float kernel" below) |
-| LogSoftmax | Custom HIP kernel (the softmax kernel with `log_output`): `x - max - log(sum(exp(x - max)))` in fp32 in one pass, which stays finite where `Log(Softmax(x))` would underflow. f16/bf16/f32; another float type is decomposed to ReduceMax / Sub / Exp / ReduceSum / Log / Sub. `Log(Softmax(x))` over the last axis runs as the same kernel. Last axis only; a missing `axis` is accepted for rank 2 |
+| Softmax | Custom HIP kernel. Opset 13+ supports any axis; before opset 13 only the last axis, since `axis` starts a flattened suffix. A missing `axis` is the last axis. f16/f32; the kernel also takes bf16, but the MorphiZen importer maps ONNX BFLOAT16 to f32 today. A per-tensor DequantizeLinear / Softmax / saturating QuantizeLinear sequence of one 8- or 16-bit storage type can run as one last-axis kernel that reads and writes the codes (`hip-fusion-transform`, see "Quantized I/O of a float kernel" below) |
+| LogSoftmax | The last-axis HIP kernel computes `x - max - log(sum(exp(x - max)))` in fp32, which stays finite where `Log(Softmax(x))` would underflow. f16/bf16/f32; another float type is decomposed to ReduceMax / Sub / Exp / ReduceSum / Log / Sub. A missing `axis` is accepted for rank 2 |
 | Sigmoid | Custom HIP kernel |
 | Tanh | Custom HIP kernel |
 | Softplus | Custom HIP kernel (f32/f16) |
