@@ -160,13 +160,17 @@ class BinaryLowering : public OpConversionPattern<TorchOp> {
                               element.isSignlessInteger(64);
     const bool isIntegerSub = std::is_same_v<TorchOp, Torch::AtenSubTensorOp> &&
                               element.isSignlessInteger(64);
+    // INT64 has multiplication and subtraction kernels but no addition one, so
+    // x + y runs as x - (y * -1), which is exact in two's complement.
+    const bool isIntegerAdd = std::is_same_v<TorchOp, Torch::AtenAddTensorOp> &&
+                              element.isSignlessInteger(64);
     const bool isHalfDivInteger =
         std::is_same_v<TorchOp, Torch::AtenDivTensorOp> && element.isF16() &&
         lhsType.getElementType().isF16() &&
         rhsType.getElementType().isSignlessInteger(64);
     const bool isBFloatBinary = element.isBF16();
     if ((!element.isF32() && !element.isF16() && !isIntegerMul &&
-         !isIntegerSub && !isBFloatBinary) ||
+         !isIntegerSub && !isIntegerAdd && !isBFloatBinary) ||
         !canPromote(lhsType.getElementType()) ||
         (!canPromote(rhsType.getElementType()) && !isHalfDivInteger))
       return rewriter.notifyMatchFailure(
@@ -229,9 +233,25 @@ class BinaryLowering : public OpConversionPattern<TorchOp> {
     rhs = packing->pack(rewriter, loc, rhs);
     Value init =
         tensor::EmptyOp::create(rewriter, loc, packing->shape, element);
-    auto result = HipOp::create(rewriter, loc, context, lhs, rhs, init);
-    rewriter.replaceOp(
-        op, packing->restore(rewriter, loc, result->getResult(0), resultType));
+    Value result;
+    if (isIntegerAdd) {
+      auto scalarType = RankedTensorType::get({}, element);
+      Value minusOne = hip::ConstantOp::create(
+                           rewriter, loc, scalarType,
+                           DenseElementsAttr::get(
+                               scalarType, APInt(64, -1, /*isSigned=*/true)))
+                           .getResult();
+      Value negated = hip::MulOp::create(
+                          rewriter, loc, context, rhs, minusOne,
+                          hip::pytorch::emptyLike(rewriter, loc, rhs, element))
+                          ->getResult(0);
+      result = hip::SubOp::create(rewriter, loc, context, lhs, negated, init)
+                   ->getResult(0);
+    } else {
+      result =
+          HipOp::create(rewriter, loc, context, lhs, rhs, init)->getResult(0);
+    }
+    rewriter.replaceOp(op, packing->restore(rewriter, loc, result, resultType));
     return success();
   }
 };
