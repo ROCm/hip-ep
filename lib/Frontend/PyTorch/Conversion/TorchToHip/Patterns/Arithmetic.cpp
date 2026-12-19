@@ -455,6 +455,29 @@ class UnaryLowering : public OpConversionPattern<TorchOp> {
     // The absolute-value kernel also has an INT64 variant.
     const bool integerSupported = element.isSignlessInteger(64) &&
                                   std::is_same_v<TorchOp, Torch::AtenAbsOp>;
+    // INT64 has no negation kernel, but it has multiplication: -x is x * -1,
+    // exact in two's complement.
+    if constexpr (std::is_same_v<TorchOp, Torch::AtenNegOp>) {
+      if (element.isSignlessInteger(64)) {
+        FailureOr<Value> context = hip::getContextArg(op, rewriter);
+        if (failed(context))
+          return failure();
+        Location loc = op.getLoc();
+        auto scalarType = RankedTensorType::get({}, element);
+        Value minusOne = hip::ConstantOp::create(
+                             rewriter, loc, scalarType,
+                             DenseElementsAttr::get(
+                                 scalarType,
+                                 APInt(64, -1, /*isSigned=*/true)))
+                             .getResult();
+        rewriter.replaceOp(
+            op, hip::MulOp::create(
+                    rewriter, loc, *context, input, minusOne,
+                    hip::pytorch::emptyLike(rewriter, loc, input, element))
+                    ->getResult(0));
+        return success();
+      }
+    }
     if (!element.isF32() && !halfSupported && !bfloatSupported &&
         !integerSupported)
       return rewriter.notifyMatchFailure(op, "unsupported unary dtype");
