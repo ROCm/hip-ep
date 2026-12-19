@@ -449,22 +449,26 @@ class IndexSelectLowering
     int64_t axis;
     if (!isPositiveStatic(dataType) || dataType.getRank() == 0 ||
         !isPositiveStatic(indexType) || indexType.getRank() != 1 ||
-        !resultType || !values ||
+        !resultType ||
         (!indexType.getElementType().isSignlessInteger(32) &&
          !indexType.getElementType().isSignlessInteger(64)) ||
         (!dataType.getElementType().isF16() &&
          !dataType.getElementType().isF32()) ||
         !matchPattern(op.getDim(), Torch::m_TorchConstantInt(&axis)))
       return rewriter.notifyMatchFailure(
-          op, "requires static data and literal rank-one indices");
+          op, "requires static data and rank-one indices");
     axis = Torch::toPositiveDim(axis, dataType.getRank());
     if (!Torch::isValidDim(axis, dataType.getRank()))
       return rewriter.notifyMatchFailure(op, "axis out of range");
-    for (const APInt &value : values.getValues<APInt>())
-      if (value.isNegative() ||
-          value.getLimitedValue() >=
-              static_cast<uint64_t>(dataType.getDimSize(axis)))
-        return rewriter.notifyMatchFailure(op, "index out of bounds");
+    // Literal indices are checked here. Runtime ones, such as position ids
+    // computed from a token mask, keep the gather kernel's behavior, the same
+    // as an embedding lookup.
+    if (values)
+      for (const APInt &value : values.getValues<APInt>())
+        if (value.isNegative() ||
+            value.getLimitedValue() >=
+                static_cast<uint64_t>(dataType.getDimSize(axis)))
+          return rewriter.notifyMatchFailure(op, "index out of bounds");
     SmallVector<int64_t> shape(dataType.getShape());
     shape[axis] = indexType.getDimSize(0);
     if (resultType.getShape() != ArrayRef<int64_t>(shape) ||
