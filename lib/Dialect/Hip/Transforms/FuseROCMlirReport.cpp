@@ -72,8 +72,10 @@ llvm::json::Object describeKernel(func::FuncOp kernel) {
     if (op == kernel.getOperation() || isa<func::ReturnOp>(op))
       return;
     ++counts[op->getName().getStringRef().str()];
-    if (anchor.empty() && isa<ConvOp, MatmulOp, GemmOp, QuantConvOp,
-                              QuantMatmulOp, MultiHeadAttentionOp>(op))
+    // The products inside an attention region are parts of that anchor.
+    if (isa<RocMlirAttentionOp>(op) ||
+        (anchor.empty() && isa<ConvOp, MatmulOp, GemmOp, QuantConvOp,
+                               QuantMatmulOp, MultiHeadAttentionOp>(op)))
       anchor = op->getName().getStringRef().str();
   });
   FunctionType type = kernel.getFunctionType();

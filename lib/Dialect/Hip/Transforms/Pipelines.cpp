@@ -730,7 +730,17 @@ void mlir::hip::buildRocMlirPipeline(
 
 void mlir::hip::addRocMlirFusionPasses(
     OpPassManager &pm, const FuseRocMlirAnchorPassOptions &fuseOptions,
-    llvm::StringRef reportPath, bool winograd) {
+    llvm::StringRef reportPath, bool winograd,
+    const FuseRocMlirAttentionPassOptions &attentionOptions) {
+  // First, on the ops as the importer left them: an attention that arrives
+  // as separate ops becomes one region before any pass regroups its ops. The
+  // pass chooses the attention anchors, which every pass below reads from
+  // the IR.
+  if (fuseOptions.attention) {
+    FuseRocMlirAttentionPassOptions options = attentionOptions;
+    options.report = reportPath.str();
+    pm.addNestedPass<func::FuncOp>(createFuseRocMlirAttentionPass(options));
+  }
   // Before the quantize preparation, which splits hip.matmul_nbits into the
   // chain the anchor fusion outlines: the merged op is split the same way.
   // Before Winograd too, so a merged sibling conv group stays one rocMLIR conv.
@@ -759,7 +769,12 @@ void mlir::hip::buildRocMlirFusionPipeline(
   fuseOptions.standaloneElementwise = options.standaloneElementwise;
   fuseOptions.int4Weights = options.int4Weights;
   fuseOptions.attention = options.attention;
-  addRocMlirFusionPasses(pm, fuseOptions, options.report);
+  FuseRocMlirAttentionPassOptions attentionOptions;
+  attentionOptions.force = options.forceAttention;
+  attentionOptions.numCU = options.numCU;
+  attentionOptions.cacheBytes = options.cacheBytes;
+  addRocMlirFusionPasses(pm, fuseOptions, options.report, /*winograd=*/false,
+                         attentionOptions);
 }
 
 std::unique_ptr<Pass> mlir::hip::createConvertHipToLLVMWithBackendsPass() {

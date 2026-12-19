@@ -3,9 +3,10 @@
  * Licensed under the MIT License.
  */
 
-// hip.multi_head_attention inside a rocMLIR kernel becomes TOSA views and
-// pointwise ops around one tosa.custom attention op (TosaAttention.h). The
-// operation is read into an AttentionDesc and converted from it.
+// hip.multi_head_attention and hip.rocmlir_attention inside a rocMLIR kernel
+// become TOSA views and pointwise ops around one tosa.custom attention op
+// (TosaAttention.h). Both are read into an AttentionDesc and converted from
+// it.
 //
 // The custom op holds what one attention kernel computes on groups of
 // G = B * N: the two products, the score arithmetic and the softmax.
@@ -16,8 +17,9 @@
 //   %k = views of key (+ projection bias)               -> [G, T, H]
 //   %v = views of value (+ projection bias)             -> [G, T, Hv]
 //   %m = select(keep, 0, mask_filter_value)             the mask as a term
+//   %f = the byte flags of a hip.where                  a term with a fill
 //   %l = max(lengths, 1) - 1, once per head             -> [G] i32
-//   %r = tosa.custom %q, %k, %v, %bias, %m, %l
+//   %r = tosa.custom %q, %k, %v, %bias, %f, %m, %l
 //          operator_name("attention") domain_name("hip")
 //          implementation_attrs("v1;scale=...;...")     -> [G, S, Hv]
 //   %o = views of %r                                    -> [B, S, N * Hv]
@@ -91,6 +93,8 @@ FailureOr<AttentionDesc> describeRockAttention(Operation *op,
   FailureOr<AttentionDesc> desc = failure();
   if (auto attention = dyn_cast<MultiHeadAttentionOp>(op)) {
     desc = describeAttention(attention, reason);
+  } else if (auto region = dyn_cast<RocMlirAttentionOp>(op)) {
+    desc = describeAttention(region, reason);
   } else if (reason) {
     *reason = "not an attention operation";
   }
@@ -128,12 +132,17 @@ using ScoreShape = TosaAttentionAttrs::ScoreShape;
 /// with both.
 constexpr float kMaskLimit = 0x1p127f;
 
+/// A mask value as the kernel reads it: `value`, or the limit with its sign
+/// for a finite value beyond the limit.
+float kernelMaskValue(float value) {
+  if (std::isfinite(value) && std::fabs(value) > kMaskLimit)
+    return std::copysign(kMaskLimit, value);
+  return value;
+}
+
 /// `maskFilterValue` as the kernel adds it.
 float kernelFilterValue(const AttentionDesc &desc) {
-  float filter = desc.maskFilterValue;
-  if (std::isfinite(filter) && std::fabs(filter) > kMaskLimit)
-    return std::copysign(kMaskLimit, filter);
-  return filter;
+  return kernelMaskValue(desc.maskFilterValue);
 }
 
 // Masks and rows without a key.
@@ -192,7 +201,7 @@ public:
         groups(desc.batch * desc.numHeads), seqQ(desc.seqQ),
         seqKV(desc.seqKV()), headQK(desc.headDimQK), headV(desc.headDimV) {}
 
-  /// The output: [B, S, N * Hv].
+  /// The output: [B, S, N * Hv], or the heads-major result of the operation.
   Value emit();
 
 private:
@@ -278,9 +287,12 @@ Value AttentionEmitter::groupedHeads(Part part) {
 
   // An operand of Layout::BNSH arrives projected and split into heads: no
   // bias applies and the heads already sit next to the batch.
-  if (desc.packing == Packing::Separate && !isQuery &&
-      desc.kvLayout == Layout::BNSH)
+  if (desc.packing == Packing::Separate &&
+      (isQuery ? desc.queryLayout : desc.kvLayout) == Layout::BNSH) {
+    if (part == Part::Key && desc.keyColumns)
+      return reshape(source, {groups, head, seq});
     return reshape(source, {groups, seq, head});
+  }
 
   if (packedAt)
     source =
@@ -385,14 +397,27 @@ Value AttentionEmitter::emit() {
 
   TosaAttentionAttrs attrs;
   attrs.scale = desc.scale;
+  attrs.keyColumns = desc.keyColumns;
   // The causal mask of the op drops key t > query s (see "Masks and rows
   // without a key"). The operation leaves its last query unmasked, which is the
   // same mask only for S == T; the supported set holds that.
   attrs.causal = desc.masksFuture();
-  // Each term is an input of its own, also when two of them view one
-  // tensor.
-  for (const ScoreInput &term : desc.scoreTerms)
-    attrs.terms.push_back(addScoreInput(term));
+  // Each factor and term is an input of its own, also when two of them view
+  // one tensor.
+  if (desc.scoreScale.value)
+    attrs.factor = addScoreInput(desc.scoreScale);
+  attrs.factorScale = desc.scoreScaleAfter;
+  for (const ScoreInput &term : desc.scoreTerms) {
+    // Flags with a fill value stay a selection (TosaAttention.h). A finite
+    // fill value beyond the mask limit, such as the lowest float, is given
+    // as the limit, as a mask filter value is: the selected scores of a row
+    // stay finite and equal in the kernel.
+    TosaAttentionAttrs::Term &added =
+        attrs.terms.emplace_back(addScoreInput(term));
+    if (term.fill)
+      added.fill = kernelMaskValue(*term.fill);
+    added.fillWhereSet = term.fillWhereSet;
+  }
   if (maskIsTerm(desc))
     attrs.terms.push_back(addScoreInput(additiveMask()));
   if (lengthsAreNative(desc)) {
@@ -407,6 +432,8 @@ Value AttentionEmitter::emit() {
                              kTosaAttentionDomain, attrs.encode(), inputs)
           .getOutputList()[0];
 
+  if (desc.queryLayout == Layout::BNSH)
+    return reshape(result, typeOf(desc.source->getResult(0)).getShape());
   Value perHead = reshape(result, {batch, heads, seqQ, headV});
   return reshape(swapSequenceAndHeads(perHead), {batch, seqQ, heads * headV});
 }
@@ -447,6 +474,7 @@ struct AttentionConverter final : public OpConversionPattern<OpTy> {
     convertedValue(desc.key);
     convertedValue(desc.value);
     convertedValue(desc.projectionBias);
+    convertedValue(desc.scoreScale.value);
     for (ScoreInput &term : desc.scoreTerms)
       convertedValue(term.value);
     convertedValue(desc.keyPaddingMask);
@@ -460,7 +488,8 @@ struct AttentionConverter final : public OpConversionPattern<OpTy> {
 } // namespace
 
 void populateAttentionToTosaPatterns(RewritePatternSet &patterns) {
-  patterns.add<AttentionConverter<MultiHeadAttentionOp>>(patterns.getContext());
+  patterns.add<AttentionConverter<MultiHeadAttentionOp>,
+               AttentionConverter<RocMlirAttentionOp>>(patterns.getContext());
 }
 
 } // namespace mlir::hip

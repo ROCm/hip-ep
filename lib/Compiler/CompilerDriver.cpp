@@ -101,8 +101,10 @@ rocMlirSettingsFor(const mlir::hip::CompilationOptionsT &options) {
 // fusion reads, one file per compiled graph. The first line records the
 // fusion options in --hip-rocmlir-fusion syntax, so that hip-mlir-opt can
 // replay the same fusion without a GPU.
-void dumpPreFusionIR(mlir::ModuleOp module,
-                     const mlir::hip::FuseRocMlirAnchorPassOptions &fuseOpts) {
+void dumpPreFusionIR(
+    mlir::ModuleOp module,
+    const mlir::hip::FuseRocMlirAnchorPassOptions &fuseOpts,
+    const mlir::hip::FuseRocMlirAttentionPassOptions &attentionOpts) {
   std::string dir = hip_get_env("HIPDNN_EP_ROCMLIR_PRE_FUSION_DUMP");
   if (dir.empty())
     return;
@@ -128,7 +130,10 @@ void dumpPreFusionIR(mlir::ModuleOp module,
      << " standalone-elementwise="
      << (fuseOpts.standaloneElementwise ? "true" : "false")
      << " int4-weights=" << (fuseOpts.int4Weights ? "true" : "false")
-     << " attention=" << (fuseOpts.attention ? "true" : "false") << "\n";
+     << " attention=" << (fuseOpts.attention ? "true" : "false")
+     << " force-attention=" << (attentionOpts.force ? "true" : "false")
+     << " num-cu=" << attentionOpts.numCU
+     << " cache-bytes=" << attentionOpts.cacheBytes << "\n";
   module->print(os);
 }
 
@@ -264,8 +269,15 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
       target += "+no-standalone-ew";
     // And without attention kernels every hip.multi_head_attention runs on
     // the HIP runtime.
+    // With them, HIPDNN_EP_ROCMLIR_FORCE_ATTENTION takes the kernels of the
+    // attentions in pieces that the fusion would decline as unprofitable.
+    // What it declines otherwise follows from the arch and the CU count
+    // above.
     if (!target.empty() && hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_ATTENTION"))
       target += "+no-attention";
+    else if (!target.empty() &&
+             hip_env_is_on("HIPDNN_EP_ROCMLIR_FORCE_ATTENTION"))
+      target += "+force-attention";
     // Winograd changes which convs run as rocMLIR kernels, so it is a
     // different artifact.
     if (!target.empty() && winogradRequested(mlir::hip::resolveRocMlirArch()))
@@ -592,6 +604,16 @@ bool CompilerDriver::runMLIRPasses(
       // HIPDNN_EP_ROCMLIR_NO_ATTENTION=1 keeps every hip.multi_head_attention
       // on the HIP runtime, to compare the two paths.
       fuseOpts.attention = !hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_ATTENTION");
+      // Every hip.multi_head_attention a kernel supports becomes one. Which
+      // attentions in pieces become kernels is a choice by the target: the
+      // compute units of the device and the last-level cache of the arch.
+      // HIPDNN_EP_ROCMLIR_FORCE_ATTENTION=1 takes every attention in pieces
+      // a kernel can take, to measure the choice.
+      mlir::hip::FuseRocMlirAttentionPassOptions attentionOpts;
+      attentionOpts.force = hip_env_is_on("HIPDNN_EP_ROCMLIR_FORCE_ATTENTION");
+      attentionOpts.numCU = mlir::hip::resolveRocMlirNumCU();
+      attentionOpts.cacheBytes =
+          mlir::hip::getRocMlirLastLevelCacheBytes(fuseOpts.arch);
       // Autotuning skips the perfConfigs under which rocMLIR cannot pack an
       // i4 filter; the default perfConfig is one of them for f32.
       mlir::hip::AutotuneSpace int4Space;
@@ -601,7 +623,7 @@ bool CompilerDriver::runMLIRPasses(
         error_message = "ONNX->HIP passes before the rocMLIR fusion failed";
         return false;
       }
-      dumpPreFusionIR(module, fuseOpts);
+      dumpPreFusionIR(module, fuseOpts, attentionOpts);
       mlir::PassManager fusePm(module.getContext());
       // HIPDNN_EP_ROCMLIR_FUSION_REPORT=<file> appends one JSON line per
       // kernel, to compare the kernels of two fusion pipelines.
@@ -612,7 +634,7 @@ bool CompilerDriver::runMLIRPasses(
       const bool winograd = winogradRequested(fuseOpts.arch);
       mlir::hip::addRocMlirFusionPasses(
           fusePm, fuseOpts, hip_get_env("HIPDNN_EP_ROCMLIR_FUSION_REPORT"),
-          winograd);
+          winograd, attentionOpts);
       if (mlir::failed(fusePm.run(module))) {
         error_message = "rocMLIR fusion passes failed";
         return false;
