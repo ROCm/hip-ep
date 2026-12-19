@@ -30,7 +30,7 @@ if(Python3_Interpreter_FOUND AND _pytorch_python_rc EQUAL 0)
   add_test(NAME PyTorchPythonUnit
     COMMAND "${Python3_EXECUTABLE}" -m pytest -q -p no:cacheprovider
             test_backend.py test_export.py test_native.py
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/python")
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/test/pytorch/python")
   set_tests_properties(PyTorchPythonUnit PROPERTIES ENVIRONMENT
     "PYTHONPATH=${PROJECT_SOURCE_DIR}/python;PYTHONDONTWRITEBYTECODE=1")
 else()
