@@ -118,6 +118,24 @@ def _route_state_in_lists_through_nodes(program):
     graph.lint()
 
 
+def _expose_non_persistent_buffers(program):
+    """Make non-persistent buffers visible to torch-mlir's state lookup.
+
+    A buffer registered with ``persistent=False`` is not part of the program's
+    ``state_dict``; export keeps it in ``constants``. torch-mlir reads every
+    buffer from ``state_dict`` and asserts "Could not find state mapping for
+    buffer" for these, as for the position tables a model builds in its
+    constructor.
+    """
+    for spec in program.graph_signature.input_specs:
+        if (
+            spec.kind == InputKind.BUFFER
+            and spec.target not in program.state_dict
+            and spec.target in program.constants
+        ):
+            program.state_dict[spec.target] = program.constants[spec.target]
+
+
 def import_mlir(module, example_inputs):
     """Export ``module`` at ``example_inputs`` and import it as Torch MLIR."""
     try:
@@ -144,6 +162,7 @@ def import_mlir(module, example_inputs):
         module, tuple(example_inputs), strict=False
     ).run_decompositions(get_decomposition_table(legal_ops))
     _route_state_in_lists_through_nodes(program)
+    _expose_non_persistent_buffers(program)
     if any(
         spec.kind != OutputKind.USER_OUTPUT or not isinstance(spec.arg, TensorArgument)
         for spec in program.graph_signature.output_specs

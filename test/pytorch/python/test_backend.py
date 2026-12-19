@@ -143,6 +143,23 @@ def test_import_accepts_a_list_of_weights():
     assert "torch.aten.cat" in assembly.decode()
 
 
+@pytest.mark.skipif(
+    importlib.util.find_spec("torch_mlir") is None, reason="requires torch-mlir"
+)
+def test_import_accepts_a_non_persistent_buffer():
+    class Positions(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("table", torch.arange(4.0), persistent=False)
+
+        def forward(self, x):
+            return x + self.table
+
+    # torch-mlir looks buffers up in the state dict, which omits this one.
+    assembly, _ = import_mlir(Positions().eval(), (torch.ones(4),))
+    assert "torch.aten.add.Tensor" in assembly.decode()
+
+
 def _exported(module):
     return torch.export.export(
         module, (torch.ones(2, 3),), strict=False
