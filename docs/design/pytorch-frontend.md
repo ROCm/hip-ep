@@ -67,6 +67,9 @@ module.
   embedding, indexing, layer norm, layout, matmul, pooling, reductions,
   resampling, sort, stable math, static scalars and tensor ops. A pattern must
   reject an unsupported case with `notifyMatchFailure` before it emits any op.
+  A 1D convolution (and transposed convolution) lowers as the 2D one over a
+  unit height: the input and weight gain that axis, the window attributes gain
+  a neutral leading entry, and the result collapses back to NCL.
   Broadcast and reduction shapes are validated through the HIP dialect's
   `inferBroadcastShape` and `inferReductionShape` in `HipShapeUtils`; see
   [hip-shape-inference.md](hip-shape-inference.md).
