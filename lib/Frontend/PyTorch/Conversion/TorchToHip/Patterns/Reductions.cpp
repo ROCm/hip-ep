@@ -859,7 +859,10 @@ class CumsumLowering : public OpConversionPattern<Torch::AtenCumsumOp> {
       return rewriter.notifyMatchFailure(op, "scan axis is out of range");
     auto source = inputType.getElementType();
     auto target = resultType.getElementType();
-    const bool promoteBool = source.isSignlessInteger(1) && target.isF32();
+    // A Boolean scan counts its true elements: PyTorch gives it an INT64
+    // result unless a dtype asks for another.
+    const bool promoteBool = source.isSignlessInteger(1) &&
+                             (target.isF32() || target.isSignlessInteger(64));
     if (!(source == target &&
           (target.isF32() || target.isSignlessInteger(64))) &&
         !promoteBool)
@@ -870,7 +873,7 @@ class CumsumLowering : public OpConversionPattern<Torch::AtenCumsumOp> {
                                                    op.getResult()))
         return rewriter.notifyMatchFailure(
             op, "scan dtype must match the result type");
-    } else if (promoteBool) {
+    } else if (promoteBool && target.isF32()) {
       return rewriter.notifyMatchFailure(
           op, "Boolean-to-FP32 scan requires an explicit dtype");
     }
@@ -884,16 +887,20 @@ class CumsumLowering : public OpConversionPattern<Torch::AtenCumsumOp> {
     auto shape = resultType.getShape();
     if (promoteBool) {
       auto scalarType = RankedTensorType::get({}, target);
-      auto constant = [&](float number) -> Value {
-        return hip::ConstantOp::create(
-                   rewriter, loc, scalarType,
-                   DenseElementsAttr::get(scalarType,
-                                          rewriter.getF32FloatAttr(number)))
+      auto constant = [&](int64_t number) -> Value {
+        DenseElementsAttr literal =
+            target.isF32()
+                ? DenseElementsAttr::get(
+                      scalarType,
+                      rewriter.getF32FloatAttr(static_cast<float>(number)))
+                : DenseElementsAttr::get(scalarType,
+                                         APInt(64, number, /*isSigned=*/true));
+        return hip::ConstantOp::create(rewriter, loc, scalarType, literal)
             ->getResult(0);
       };
       Value converted = tensor::EmptyOp::create(rewriter, loc, shape, target);
-      input = hip::WhereOp::create(rewriter, loc, context, input,
-                                   constant(1.0f), constant(0.0f), converted)
+      input = hip::WhereOp::create(rewriter, loc, context, input, constant(1),
+                                   constant(0), converted)
                   ->getResult(0);
     }
     auto axisType = RankedTensorType::get({}, rewriter.getI64Type());
