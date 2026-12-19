@@ -31,7 +31,8 @@ set_tests_properties(HipepBackend.PackedMatmulRouting PROPERTIES
 
 # One ggml graph through libhipep_backend on the GPU: a chain of products by
 # Q4_K, Q4_0 and Q8_0 weights compiled once, its dynamic-shape code reused at
-# another row count and loaded from the cache by a new context. It needs the
+# another row count and loaded from the cache by a new context, then compiled
+# by two contexts on one empty cache at the same time. It needs the
 # Loom compiler backend for Q4_0 and Q8_0, so it is built only with Loom. It
 # skips without a GPU or on a GPU Loom does not target, and fails when a GPU
 # Loom targets rejects one of the encodings.

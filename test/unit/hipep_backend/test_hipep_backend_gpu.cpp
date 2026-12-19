@@ -10,7 +10,10 @@
 // packed model weights of different encodings (Q4_K, Q4_0, Q8_0). The split
 // is compiled once at M = 3; its dynamic-shape code must then serve M = 7
 // without compiling again, and a new context on the same cache must load it
-// and run M = 5. Each product is compared with a float64 reference computed
+// and run M = 5. Two contexts on one empty cache then compile the split at
+// the same time on two threads: each must run it at M = 4, and a third
+// context must load what they left. Each product is compared with a float64
+// reference computed
 // from the GPU's own input to it, with operands rounded to F16 as the
 // arithmetic GGML grants permits. Exits 77 without a GPU. When the device's
 // processor is in the comma-separated list of processors the compiler backend
@@ -34,6 +37,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace hipep_backend_test;
@@ -437,9 +441,63 @@ int main(int argc, char **argv) {
     check(runAndCheck(ctx, code5, layers, 5, random), "M = 5 runs correctly");
   if (ctx)
     hipep_backend_close(ctx);
+
+  std::printf("two contexts compile the split into one empty cache at once\n");
+  const std::filesystem::path shared = cache / "shared";
+  std::filesystem::create_directories(shared, created);
+  const std::string sharedDirectory = shared.string();
+  Graph graph4;
+  SplitDescBuilder *builder4 = nullptr;
+  const hipep_backend_split_desc d4 = descFor(layers, 4, graph4, builder4);
+  hipep_backend_ctx *contexts[2] = {
+      hipep_backend_open(0, sharedDirectory.c_str()),
+      hipep_backend_open(0, sharedDirectory.c_str())};
+  check(contexts[0] != nullptr && contexts[1] != nullptr,
+        "two contexts open on one cache");
+  if (contexts[0] && contexts[1]) {
+    hipep_backend_code *codes[2] = {nullptr, nullptr};
+    int statuses[2] = {-1, -1};
+    std::string errors[2];
+    // The backend's last error is per thread, so each compiling thread keeps
+    // its own.
+    std::vector<std::thread> compilers;
+    for (int i = 0; i < 2; ++i)
+      compilers.emplace_back([&, i] {
+        codes[i] = hipep_backend_compile(contexts[i], &d4, 1, &statuses[i]);
+        errors[i] = hipep_backend_last_error(contexts[i]);
+      });
+    for (std::thread &compiler : compilers)
+      compiler.join();
+    for (int i = 0; i < 2; ++i) {
+      if (codes[i] == nullptr || statuses[i] != HIPEP_BACKEND_STATUS_READY)
+        std::printf("  context %d: status %d: %s\n", i, statuses[i],
+                    errors[i].c_str());
+      check(codes[i] != nullptr && statuses[i] == HIPEP_BACKEND_STATUS_READY,
+            "each context compiles the split");
+      if (codes[i])
+        check(runAndCheck(contexts[i], codes[i], layers, 4, random),
+              "M = 4 runs correctly in each context");
+    }
+  }
+  for (hipep_backend_ctx *context : contexts)
+    if (context)
+      hipep_backend_close(context);
+
+  std::printf("load what both left from the cache in a third context\n");
+  ctx = hipep_backend_open(0, sharedDirectory.c_str());
+  hipep_backend_code *code4 =
+      ctx ? hipep_backend_find(ctx, &d4, &status) : nullptr;
+  reportStatus(ctx, code4, status);
+  check(code4 != nullptr && status == HIPEP_BACKEND_STATUS_READY,
+        "a third context finds the code the two compiled");
+  if (code4)
+    check(runAndCheck(ctx, code4, layers, 4, random), "M = 4 runs correctly");
+  if (ctx)
+    hipep_backend_close(ctx);
   delete builder3;
   delete builder7;
   delete builder5;
+  delete builder4;
   std::filesystem::remove_all(cache);
   std::printf("%s\n", failures ? "hipep_backend gpu graph: FAILED"
                                : "hipep_backend gpu graph: ok");
