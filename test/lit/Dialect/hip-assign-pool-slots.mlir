@@ -1,7 +1,6 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 //
-// REQUIRES: hip_pool_slots
 // RUN: hip-mlir-opt %s --hip-assign-pool-slots --hip-verify-pool-slots -o %t
 // RUN: FileCheck %s < %t
 // RUN: hip-mlir-opt %t --hip-assign-pool-slots --hip-verify-pool-slots -o %t.again

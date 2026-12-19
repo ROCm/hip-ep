@@ -42,7 +42,7 @@ namespace hip {
 /// scalar lives in device or host-accessible memory).
 constexpr int64_t kDefaultExternalizeMinNumElements = 1;
 
-/// Pipeline options forwarded to ExternalizeConstantsPass. ConvertOnnxToHipPass
+/// ONNX-to-HIP pipeline options. ConvertOnnxToHipPass
 /// only emits hip.constant carriers. These mirror the externalizer options
 /// so the pipeline flag surface is:
 ///   --onnx-to-hip-pipeline='externalize-min-num-elements=256
@@ -69,6 +69,10 @@ struct OnnxToHipPipelineOptions
       llvm::cl::desc("With skip-constant-data, serve eligible hip.qmoe expert "
                      "tables from disk through the runtime expert cache"),
       llvm::cl::init(true)};
+  Option<bool> assignPoolSlots{
+      *this, "assign-pool-slots",
+      llvm::cl::desc("Plan device pool slots across outlined calls"),
+      llvm::cl::init(false)};
 };
 
 /// Pipeline options for the HIP-to-LLVM lowering pipeline.
@@ -161,6 +165,10 @@ struct HipdnnPipelineOptions
       llvm::cl::desc(
           "Minimum number of tensor elements to externalize (0 = disabled)"),
       llvm::cl::init(0)};
+  Option<bool> assignPoolSlots{
+      *this, "assign-pool-slots",
+      llvm::cl::desc("Plan device pool slots across outlined calls"),
+      llvm::cl::init(false)};
 };
 
 /// Build the complete HIPDNN pipeline: ONNX→HIP→LLVM→Interface.

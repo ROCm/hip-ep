@@ -41,9 +41,6 @@ config.hip_rocmlir = @HIPDNN_ROCMLIR_LIT_FEATURE@
 config.hip_loom = @HIP_EP_LOOM_LIT_FEATURE@
 config.hip_loom_processor = "@HIP_EP_LOOM_LIT_PROCESSOR@"
 
-if "pool_slots" in "@HIPDNN_EP_COMPILER_PLUGINS@".split(";"):
-    config.available_features.add("hip_pool_slots")
-
 if "@HIP_EP_RING_ENABLED@" == "1":
     config.available_features.add("ring-gqa")
 

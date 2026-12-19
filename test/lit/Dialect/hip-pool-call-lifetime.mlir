@@ -1,11 +1,21 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
-// The CPU driver in test/plugin/pool_slots supplies host-backed pools to
+// The CPU driver in Inputs/hip-pool-slots-probe.c supplies host-backed pools to
 // the real If trampolines. The corrupt paths have no alternate dead slot:
 // their unsafe capacities (256/512 B) cannot hold both live allocations.
 // The safe reuse control below must retain exactly the baseline capacity.
 // RUN: hip-mlir-opt --hip-pool-allocs %s | FileCheck %s --check-prefix=LOCAL
+// RUN: hip-mlir-opt --hip-pool-allocs --hip-assign-pool-slots --hip-verify-pool-slots %s | FileCheck %s --check-prefix=ASSIGNED
+
+// ASSIGNED-LABEL: func.func @probe
+// ASSIGNED: hip.get_pool({{.*}}) : memref<?xi8>
+// ASSIGNED-LABEL: func.func private @same_size
+// ASSIGNED: hip.get_pool({{.*}}) {domain_id = 1 : i64}
+// ASSIGNED-LABEL: func.func private @larger
+// ASSIGNED: hip.get_pool({{.*}}) {domain_id = 1 : i64}
+// ASSIGNED-LABEL: func.func private @reuse_body
+// ASSIGNED: hip.get_pool({{.*}}) : memref<?xi8>
 
 // LOCAL-LABEL: func.func @probe
 // LOCAL-SAME: hipdnn.pool_size = 256

@@ -1,11 +1,11 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 //
-// REQUIRES: hip_pool_slots
 // RUN: hip-mlir-opt %s --hip-assign-pool-slots --hip-verify-pool-slots | FileCheck %s
 //
-// Executed with probe.c. The driver calls reserve before or after timeline
-// (or skips it). The parent touches only the first 256 B across the call.
+// Inputs/run_pool_slots.py executes this with the CPU driver. It calls
+// reserve before or after timeline (or skips it). The parent keeps only
+// the first 256 B live across the call.
 // For a 1280 B parent the last 1024 B are dead, but cannot be borrowed by
 // whole-slot planning. Both branches should share D1, never D0.
 // CHECK-LABEL: func.func @reserve

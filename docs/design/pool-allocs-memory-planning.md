@@ -55,10 +55,37 @@ The default domain ID is zero and is omitted from textual IR. Additional domains
 → CSE → canonicalize
 → hip-hoist-alloc-size-arith
 → hip-pool-allocs
+→ hip-assign-pool-slots (optional)
+→ hip-collect-pool-metadata
 → convert-bufferization-to-memref
 → CSE → canonicalize
 → hip-lower-allocs
 ```
+
+### Pool slots across outlined calls
+
+`hip-pool-allocs` numbers domains independently in each function. An outlined
+If or Loop body uses the caller's runtime pool array. Acquiring the same ID
+can overwrite a live capture or invalidate an earlier view if the pool grows.
+Scan switches to a separate array for its body and descendants.
+
+The built-in module pass `hip-assign-pool-slots` checks the caller's base and
+aliases at each call. It preserves safe IDs and the entry's pool summary.
+For a conflict it chooses an ID legal at every call site, then verifies the
+complete assignment before rewriting. This changes no sizes or view offsets.
+Even one live view protects a whole slot, which can increase retained memory.
+The pass is opt-in via `assign-pool-slots=true` on `--onnx-to-hip-pipeline`
+or `--hipdnn-pipeline`. `hip-verify-pool-slots` checks a plan without changing it.
+
+```sh
+hip-mlir-opt test/lit/Pipeline/if-pool-lifetime.mlir \
+  --onnx-to-hip-pipeline='assign-pool-slots=true' --hip-verify-pool-slots
+```
+
+To compare the lowered If branches with and without assignment on the CPU,
+put `hip-mlir-opt`, `mlir-translate` and `clang` on `PATH` and run
+`python3 test/lit/Inputs/run_pool_slots.py`. The driver checks both the
+original overwrite and the corrected results using host-backed pools.
 
 ### Correctness and ABI preparation
 
@@ -233,7 +260,7 @@ A domain with no dynamic groups and a zero-byte static prefix emits no `hip.get_
 ## Compiler/runtime contract
 
 PoolAllocs records these attributes on each function it plans. It is a per-function pass, which MLIR runs in parallel, so it must
-not write the module that sibling threads share. `hip-collect-pool-metadata` runs right after it, copies `@main_graph`'s attributes
+not write the module that sibling threads share. After optional slot assignment, `hip-collect-pool-metadata` copies `@main_graph`'s attributes
 onto the module (dropping any that `@main_graph` lacks), and removes the per-function copies, so only the module copy reaches
 `generate-interface`:
 

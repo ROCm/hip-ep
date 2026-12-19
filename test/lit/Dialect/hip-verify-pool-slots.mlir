@@ -1,7 +1,6 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 //
-// REQUIRES: hip_pool_slots
 // RUN: hip-mlir-opt %s --split-input-file --hip-verify-pool-slots --verify-diagnostics
 
 // A subview used for the last time as a capture is still live in the body.

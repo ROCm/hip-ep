@@ -3,15 +3,15 @@
  * Licensed under the MIT License.
  */
 
-// Experimental module-wide planning and checks for the single-block IR
+// Module-wide pool planning and checks for the single-block IR
 // emitted by hip-pool-allocs. A domain is a runtime allocation, not an SSA
 // value: acquiring it can invalidate every descriptor derived from its old
 // base.
 
-#include "hip/Compiler/PluginAPI.h"
-#include "hip/Compiler/PluginRegistry.h"
+#include "PoolMetadata.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/BufferUtils.h"
+#include "hip/Dialect/Hip/Transforms/Passes.h"
 
 #include "mlir/Dialect/Arith/Transforms/BufferViewFlowOpInterfaceImpl.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -19,16 +19,26 @@
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/Pass/Pass.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/Debug.h"
+#include "llvm/Support/raw_ostream.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <map>
 #include <tuple>
 
-using namespace mlir;
+#define DEBUG_TYPE "hip-assign-pool-slots"
+
+namespace mlir::hip {
+
+#define GEN_PASS_DEF_ASSIGNPOOLSLOTSPASS
+#define GEN_PASS_DEF_VERIFYPOOLSLOTSPASS
+#include "hip/Dialect/Hip/Transforms/Passes.h.inc"
 
 namespace {
-using mlir::hip::GetPoolOp;
 
 // hipdnn_ep_run_scan switches arrays for the entire dynamic extent of
 // its body. If, Loop and direct calls inherit the current array.
@@ -68,8 +78,7 @@ struct Program {
       auto result = fn.op.walk([&](Operation *op) -> WalkResult {
         auto edge = [&](StringRef name, bool scan = false) -> WalkResult {
           auto target = symbols.lookup<func::FuncOp>(name);
-          // An external callee receives the context and could acquire any
-          // slot. Rejected until a target IR needs such calls.
+          // Without a body we cannot bound the callee's pool requests.
           if (!target || target.isExternal()) {
             op->emitError("cannot analyze pool use of external or unresolved "
                           "callee @")
@@ -85,14 +94,14 @@ struct Program {
           ++functions[index].incoming;
           return WalkResult::advance();
         };
-        if (auto branch = dyn_cast<mlir::hip::IfOp>(op)) {
+        if (auto branch = dyn_cast<IfOp>(op)) {
           if (edge(branch.getThenFunc()).wasInterrupted())
             return WalkResult::interrupt();
           return edge(branch.getElseFunc());
         }
-        if (auto loop = dyn_cast<mlir::hip::LoopOp>(op))
+        if (auto loop = dyn_cast<LoopOp>(op))
           return edge(loop.getBodyFunc());
-        if (auto scan = dyn_cast<mlir::hip::ScanOp>(op))
+        if (auto scan = dyn_cast<ScanOp>(op))
           return edge(scan.getBodyFunc(), true);
         if (auto call = dyn_cast<func::CallOp>(op))
           return edge(call.getCallee());
@@ -295,11 +304,15 @@ static Mapping planSlots(Program &program) {
         best = std::min(best, cost(id, have));
       }
       unsigned id = std::get<2>(best);
-      auto alt = demand.find(id);
-      pool.emitRemark() << "pool slot " << owner->first << " reassigned to "
-                        << id << ": request " << need.str() << ", protected "
-                        << owner->second.str() << ", ancestor demand "
-                        << (alt == demand.end() ? Demand() : alt->second).str();
+      LLVM_DEBUG({
+        auto alt = demand.find(id);
+        llvm::dbgs() << fn.op.getSymName() << ": pool slot " << owner->first
+                     << " reassigned to " << id << ": request " << need.str()
+                     << ", protected " << owner->second.str()
+                     << ", ancestor demand "
+                     << (alt == demand.end() ? Demand() : alt->second).str()
+                     << "\n";
+      });
       local.insert(id);
       mapping[pool] = id;
     }
@@ -308,8 +321,7 @@ static Mapping planSlots(Program &program) {
     for (GetPoolOp pool : fn.pools) {
       unsigned id = slot(pool, mapping);
       demand[id].include(request(pool));
-      Operation *last =
-          mlir::hip::findLastAliasedUser(pool.getPool(), aliases, block);
+      Operation *last = findLastAliasedUser(pool.getPool(), aliases, block);
       for (Call call : fn.calls) {
         Operation *site = block.findAncestorOpInBlock(*call.site);
         if (!call.entersScan && pool->isBeforeInBlock(site) &&
@@ -345,24 +357,19 @@ static void applySlots(Program &program, const Mapping &mapping) {
       changed = true;
     }
     if (changed)
-      for (StringRef name : {"hipdnn.pool_size", "hipdnn.buffer_count",
-                             "hipdnn.buffer_offsets", "hipdnn.domain_count",
-                             "hipdnn.pool_sizes", "hipdnn.buffer_domains"})
+      for (StringRef name : kPoolMetadataAttrs)
         fn.op->removeAttr(name);
   }
 }
 
-struct VerifyPoolSlots : PassWrapper<VerifyPoolSlots, OperationPass<ModuleOp>> {
-  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(VerifyPoolSlots)
-  VerifyPoolSlots() = default;
-  VerifyPoolSlots(const VerifyPoolSlots &other) : PassWrapper(other) {}
-  StringRef getArgument() const final { return "hip-verify-pool-slots"; }
-  StringRef getDescription() const final {
-    return "Check device pool ownership across outlined control flow";
-  }
+struct VerifyPoolSlotsPass
+    : impl::VerifyPoolSlotsPassBase<VerifyPoolSlotsPass> {
+  using VerifyPoolSlotsPassBase::VerifyPoolSlotsPassBase;
+
   void getDependentDialects(DialectRegistry &registry) const override {
     arith::registerBufferViewFlowOpInterfaceExternalModels(registry);
   }
+
   void runOnOperation() override {
     Program program;
     if (failed(program.analyze(getOperation())))
@@ -387,23 +394,17 @@ struct VerifyPoolSlots : PassWrapper<VerifyPoolSlots, OperationPass<ModuleOp>> {
       mapping[match] = to;
     }
     if (failed(verifySlots(program, mapping)))
-      signalPassFailure();
+      return signalPassFailure();
+    markAllAnalysesPreserved();
   }
-  ListOption<std::string> propose{
-      *this, "propose",
-      llvm::cl::desc("Check function:slot:replacement instead of the IDs in "
-                     "the IR, without changing it")};
 };
 
-struct AssignPoolSlots : PassWrapper<AssignPoolSlots, OperationPass<ModuleOp>> {
-  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(AssignPoolSlots)
-  StringRef getArgument() const final { return "hip-assign-pool-slots"; }
-  StringRef getDescription() const final {
-    return "Move outlined bodies off device pool slots their callers hold";
-  }
+struct AssignPoolSlotsPass
+    : impl::AssignPoolSlotsPassBase<AssignPoolSlotsPass> {
   void getDependentDialects(DialectRegistry &registry) const override {
     arith::registerBufferViewFlowOpInterfaceExternalModels(registry);
   }
+
   void runOnOperation() override {
     Program program;
     if (failed(program.analyze(getOperation())))
@@ -411,19 +412,10 @@ struct AssignPoolSlots : PassWrapper<AssignPoolSlots, OperationPass<ModuleOp>> {
     Mapping mapping = planSlots(program);
     if (failed(verifySlots(program, mapping)))
       return signalPassFailure();
+    if (mapping.empty())
+      return markAllAnalysesPreserved();
     applySlots(program, mapping);
   }
 };
 } // namespace
-
-HIP_EP_DEFINE_PLUGIN(pool_slots) {
-  R.registerPass<VerifyPoolSlots>();
-  R.registerPass<AssignPoolSlots>();
-  // Test builds only. The plugin hook follows metadata collection, which
-  // copies only the unchanged root's summary. No production pipeline edits.
-#ifdef HIP_EP_TEST_POOL_SLOTS_PIPELINE
-  auto slot = ::hip::compiler::PipelineSlot::AfterPoolAllocs;
-  R.requestPipelineSlot(slot, "hip-assign-pool-slots");
-  R.requestPipelineSlot(slot, "hip-verify-pool-slots");
-#endif
-}
+} // namespace mlir::hip
