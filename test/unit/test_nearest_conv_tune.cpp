@@ -2147,9 +2147,9 @@ int main() {
     expect(nhwc && nhwc->exact && nhwc->solution == tileNhwc,
            "channels-last head takes the -outputOrder row");
     std::vector<ProblemCacheConvEntry> nchwOnly = {{head, tileNchw}};
-    expect(!mlir::hip::findNearestConvTune(smallNhwc, nchwOnly, {}, 1, 1, 1,
-                                           true),
-           "nearest lookup does not borrow across output orders");
+    expect(
+        !mlir::hip::findNearestConvTune(smallNhwc, nchwOnly, {}, 1, 1, 1, true),
+        "nearest lookup does not borrow across output orders");
     std::vector<ProblemCacheConvEntry> nhwcOnly = {{headNhwc, tileNhwc}};
     auto borrowed =
         mlir::hip::findNearestConvTune(smallNhwc, nhwcOnly, {}, 1, 1, 1, true);

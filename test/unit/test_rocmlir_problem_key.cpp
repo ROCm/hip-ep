@@ -205,8 +205,8 @@ int main() {
 
   std::string thmHead = orderOf(context, kThmHead, parsed);
   check(parsed, "thm-v2 head module parses");
-  check(thmHead.empty(), "the same epilogue stored NCHW adds nothing (got '" +
-                             thmHead + "')");
+  check(thmHead.empty(),
+        "the same epilogue stored NCHW adds nothing (got '" + thmHead + "')");
 
   if (g_failures) {
     llvm::errs() << g_failures << " check(s) failed\n";
