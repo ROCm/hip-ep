@@ -1215,8 +1215,10 @@ func.def public inline @hip_scaled_codebook4(%grid: vector<4xi8>, %db: f32, %sig
 config.decl @gguf.table.iq3s_grid : index
 func.decl @hip_u16(%size: index, %b: view<[%size]xi8>, %offset: index) -> (index)
 func.decl @hip_bits(%value: index, %shift: index, %mask: index) -> (index)
-func.def public inline @hip_decode8_codebook_group(%format: index, %bs: index,
-    %packed: view<[%bs]xi8>, %group: index, %pair: index, %ts: index, %tables: view<[%ts]xi8>) -> (vector<4xf32>, vector<4xf32>) {
+// The group fields of one lane's octet: the table offsets of its two
+// four-byte grid entries, the group scale and the octet's eight signs.
+func.def inline @hip_codebook_group_fields(%format: index, %bs: index,
+    %packed: view<[%bs]xi8>, %group: index, %pair: index, %ts: index, %tables: view<[%ts]xi8>) -> (index, index, f32, index) {
   %zero = index.constant 0 : index
   %four = index.constant 4 : index
   %separate = func.call pure @hip_decoder_three_bit_separate_signs(%format) : (index) -> (i1)
@@ -1257,8 +1259,36 @@ func.def public inline @hip_decode8_codebook_group(%format: index, %bs: index,
     %at1, %d1, %mask1, %l1 = func.call @hip_iq_xxs_group_fields(%bs, %packed, %group, %pair, %four, %ts, %tables, %three, %no, %unused, %compute_signs) : (index, view<[%bs]xi8>, index, index, index, index, view<[%ts]xi8>, i1, i1, f32, i1) -> (index, f32, index, index)
     scf.yield %at0, %at1, %d0, %mask : index, index, f32, index
   }
+  func.return %off0, %off1, %db, %signs : index, index, f32, index
+}
+
+func.def public inline @hip_decode8_codebook_group(%format: index, %bs: index,
+    %packed: view<[%bs]xi8>, %group: index, %pair: index, %ts: index, %tables: view<[%ts]xi8>) -> (vector<4xf32>, vector<4xf32>) {
+  %zero = index.constant 0 : index
+  %four = index.constant 4 : index
+  %off0, %off1, %db, %signs = func.call @hip_codebook_group_fields(%format, %bs, %packed, %group, %pair, %ts, %tables) : (index, index, view<[%bs]xi8>, index, index, index, view<[%ts]xi8>) -> (index, index, f32, index)
   %lo = vector.load %tables[%off0] : view<[%ts]xi8> -> vector<4xi8>
   %hi = vector.load %tables[%off1] : view<[%ts]xi8> -> vector<4xi8>
+  %w0 = func.call @hip_scaled_codebook4(%lo, %db, %signs, %zero) : (vector<4xi8>, f32, index, index) -> (vector<4xf32>)
+  %w1 = func.call @hip_scaled_codebook4(%hi, %db, %signs, %four) : (vector<4xi8>, f32, index, index) -> (vector<4xf32>)
+  func.return %w0, %w1 : vector<4xf32>, vector<4xf32>
+}
+
+// hip_decode8_codebook_group with its two grid entries read from the
+// workgroup's staged copy of the decoder's group grid (workgroup table layout
+// 1, staged at offset zero by hip_stage_codebook_grid). The group fields keep
+// their loads from the block; the entry bytes and the arithmetic are the same.
+func.def public inline @hip_decode8_codebook_group_staged(%format: index, %bs: index,
+    %packed: view<[%bs]xi8>, %group: index, %pair: index, %ts: index, %tables: view<[%ts]xi8>,
+    %grid: view<2048xi8>) -> (vector<4xf32>, vector<4xf32>) {
+  %zero = index.constant 0 : index
+  %four = index.constant 4 : index
+  %off0, %off1, %db, %signs = func.call @hip_codebook_group_fields(%format, %bs, %packed, %group, %pair, %ts, %tables) : (index, index, view<[%bs]xi8>, index, index, index, view<[%ts]xi8>) -> (index, index, f32, index)
+  %grid_start, %grid_bytes, %grid_layout = func.call pure @hip_decoder_workgroup_table(%format) : (index) -> (index, index, index)
+  %at0 = index.sub %off0, %grid_start : index
+  %at1 = index.sub %off1, %grid_start : index
+  %lo = vector.load %grid[%at0] : view<2048xi8> -> vector<4xi8>
+  %hi = vector.load %grid[%at1] : view<2048xi8> -> vector<4xi8>
   %w0 = func.call @hip_scaled_codebook4(%lo, %db, %signs, %zero) : (vector<4xi8>, f32, index, index) -> (vector<4xf32>)
   %w1 = func.call @hip_scaled_codebook4(%hi, %db, %signs, %four) : (vector<4xi8>, f32, index, index) -> (vector<4xf32>)
   func.return %w0, %w1 : vector<4xf32>, vector<4xf32>

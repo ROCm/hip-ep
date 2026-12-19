@@ -60,6 +60,14 @@ func.def public pure inline @hip_matmul_f32_row_packet_decode() -> (i1) {
   func.return %yes : i1
 }
 
+// The FP32 codebook batch kernel reads its grid entries from the global
+// codebook table. A target can read them from a staged copy of the decoder's
+// group grid in launches of at most four rows instead.
+func.def public pure inline @hip_matmul_f32_staged_codebook_lookups() -> (i1) {
+  %no = scalar.constant false : i1
+  func.return %no : i1
+}
+
 // Grouped-scale rows keep their lane count unless a target measured four
 // lanes per group faster. On the RX 9070 XT the split helped one grouped-scale
 // decoder on long rows but slowed the other by up to 1.19x on rows of 49 to
