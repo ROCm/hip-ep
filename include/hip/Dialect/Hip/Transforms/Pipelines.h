@@ -42,9 +42,8 @@ namespace hip {
 /// scalar lives in device or host-accessible memory).
 constexpr int64_t kDefaultExternalizeMinNumElements = 1;
 
-/// ONNX-to-HIP pipeline options. ConvertOnnxToHipPass
-/// only emits hip.constant carriers. These mirror the externalizer options
-/// so the pipeline flag surface is:
+/// Shared ONNX-to-HIP pipeline options. Compiler and EP callers use these
+/// defaults unless they override an option. Example for hip-mlir-opt:
 ///   --onnx-to-hip-pipeline='externalize-min-num-elements=256
 ///                                externalize-output-dir=/tmp'
 struct OnnxToHipPipelineOptions
@@ -72,7 +71,7 @@ struct OnnxToHipPipelineOptions
   Option<bool> resolvePoolDomainConflicts{
       *this, "resolve-pool-domain-conflicts",
       llvm::cl::desc("Resolve device pool domain conflicts across calls"),
-      llvm::cl::init(false)};
+      llvm::cl::init(true)};
 };
 
 /// Pipeline options for the HIP-to-LLVM lowering pipeline.
@@ -168,7 +167,7 @@ struct HipdnnPipelineOptions
   Option<bool> resolvePoolDomainConflicts{
       *this, "resolve-pool-domain-conflicts",
       llvm::cl::desc("Resolve device pool domain conflicts across calls"),
-      llvm::cl::init(false)};
+      llvm::cl::init(true)};
 };
 
 /// Build the complete HIPDNN pipeline: ONNX→HIP→LLVM→Interface.

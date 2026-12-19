@@ -43,14 +43,11 @@ struct Demand {
 };
 using Demands = std::map<unsigned, Demand>;
 
-struct Context {
-  // A shared function must avoid every domain held on any incoming path.
-  DenseSet<unsigned> held;
+struct Profile {
   Demands demand;
   bool initialized = false;
 
-  // Rank by demand common to all incoming paths. A sibling may never run;
-  // a switch to an isolated array cannot carry over any caller capacity.
+  // Only credit demand common to incoming paths in this runtime array.
   void merge(const Demands &incoming) {
     if (!initialized) {
       demand = incoming;
@@ -70,25 +67,55 @@ struct Context {
   }
 };
 
+struct Context {
+  // Safety is the union over all callers, but capacities belong to separate
+  // arrays. An ID must work in both even if it saves space in just one.
+  DenseSet<unsigned> held;
+  Profile ordinary;
+  Profile isolated;
+  // Prefer an equally cheap ID that all arms of a driver can share.
+  DenseSet<unsigned> armDomains;
+
+  void include(unsigned id, GetPoolOp pool) {
+    for (Profile *profile : {&ordinary, &isolated})
+      if (profile->initialized)
+        profile->demand[id].include(pool);
+  }
+};
+
 // Dynamic sizes cannot guarantee savings. Prefer an existing dynamic
 // domain for such a request, then least static growth, then lowest ID.
 static unsigned chooseDomain(GetPoolOp pool, const Context &ctx,
                              const DenseSet<unsigned> &local) {
   Demand need;
   need.include(pool);
-  auto cost = [&](unsigned id, Demand have) {
+  auto growth = [&](unsigned id, const Profile &profile) {
+    if (!profile.initialized)
+      return std::make_pair(false, uint64_t{0});
+    auto it = profile.demand.find(id);
+    Demand have = it == profile.demand.end() ? Demand{} : it->second;
     uint64_t limit = need.dynamic ? UINT64_MAX : need.bytes;
-    return std::make_tuple(need.dynamic && !have.dynamic,
-                           limit - std::min(limit, have.bytes), id);
+    return std::make_pair(need.dynamic && !have.dynamic,
+                          limit - std::min(limit, have.bytes));
+  };
+  auto cost = [&](unsigned id) {
+    auto a = growth(id, ctx.ordinary);
+    auto b = growth(id, ctx.isolated);
+    // Minimize the worse growth first, then the other array. Never charge
+    // an isolated request against ordinary capacity or vice versa.
+    return std::make_tuple(std::max(a, b), std::min(a, b),
+                           ctx.armDomains.contains(id), id);
   };
   unsigned fresh = 0;
-  while (ctx.held.contains(fresh) || local.contains(fresh))
+  while (ctx.held.contains(fresh) || local.contains(fresh) ||
+         ctx.armDomains.contains(fresh))
     ++fresh;
-  auto best = cost(fresh, {});
-  for (auto &[id, have] : ctx.demand)
-    if (!ctx.held.contains(id) && !local.contains(id))
-      best = std::min(best, cost(id, have));
-  return std::get<2>(best);
+  auto best = cost(fresh);
+  for (const Profile *profile : {&ctx.ordinary, &ctx.isolated})
+    for (auto &entry : profile->demand)
+      if (!ctx.held.contains(entry.first) && !local.contains(entry.first))
+        best = std::min(best, cost(entry.first));
+  return std::get<3>(best);
 }
 
 static Mapping planDomains(const PoolLifetimeAnalysis &analysis) {
@@ -98,6 +125,8 @@ static Mapping planDomains(const PoolLifetimeAnalysis &analysis) {
   for (unsigned index : analysis.getCallerFirstOrder()) {
     const auto &fn = functions[index];
     Context &ctx = contexts[index];
+    if (!fn.incoming)
+      ctx.ordinary.merge({});
     // Reserve all non-conflicting IDs before moving any conflicts. Roots
     // have no inherited conflicts, so entry metadata remains unchanged.
     DenseSet<unsigned> local;
@@ -116,17 +145,47 @@ static Mapping planDomains(const PoolLifetimeAnalysis &analysis) {
     }
     // Later acquisitions inform ranking, not immediate or measured capacity.
     for (GetPoolOp pool : fn.pools)
-      ctx.demand[PoolLifetimeAnalysis::domain(pool, mapping)].include(pool);
+      ctx.include(PoolLifetimeAnalysis::domain(pool, mapping), pool);
+
+    // All possible bodies of the same site are contiguous in the analysis.
+    // Their local IDs are a tie-breaker, never credit for an untaken arm.
+    ArrayRef<PoolLifetimeAnalysis::Call> remaining = fn.calls;
+    while (!remaining.empty()) {
+      auto group = remaining.take_while([&](const auto &call) {
+        return call.site == remaining.front().site;
+      });
+      remaining = remaining.drop_front(group.size());
+      if (group.size() < 2)
+        continue;
+      DenseSet<unsigned> reserved;
+      for (const auto &arm : group)
+        for (GetPoolOp pool : functions[arm.target].pools)
+          reserved.insert(pool.getDomainId());
+      for (const auto &arm : group)
+        contexts[arm.target].armDomains.insert(reserved.begin(),
+                                               reserved.end());
+    }
     for (const auto &call : fn.calls) {
       Context &child = contexts[call.target];
       if (call.isolated) {
-        child.merge({});
+        child.isolated.merge({});
         continue;
       }
-      child.merge(ctx.demand);
+      if (ctx.ordinary.initialized)
+        child.ordinary.merge(ctx.ordinary.demand);
+      if (ctx.isolated.initialized)
+        child.isolated.merge(ctx.isolated.demand);
       child.held.insert(ctx.held.begin(), ctx.held.end());
       for (GetPoolOp pool : call.live)
         child.held.insert(PoolLifetimeAnalysis::domain(pool, mapping));
+
+      // A returned direct callee leaves its high-water marks behind. Only
+      // count IDs known to remain fixed: no other caller can force a move.
+      const auto &callee = functions[call.target];
+      if (call.unconditional && callee.incoming == 1)
+        for (GetPoolOp pool : callee.pools)
+          if (!child.held.contains(pool.getDomainId()))
+            ctx.include(pool.getDomainId(), pool);
     }
   }
   return mapping;

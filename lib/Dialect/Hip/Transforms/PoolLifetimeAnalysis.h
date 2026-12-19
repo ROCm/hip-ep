@@ -22,6 +22,9 @@ public:
     Operation *site;
     unsigned target;
     bool isolated;
+    // A direct call in the entry block runs before subsequent calls.
+    // An outlined driver may choose another arm or execute zero times.
+    bool unconditional;
     // Local acquisitions live at this call, including last-use captures.
     SmallVector<GetPoolOp, 2> live;
   };

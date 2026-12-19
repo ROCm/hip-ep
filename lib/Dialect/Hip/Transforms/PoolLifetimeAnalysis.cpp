@@ -12,14 +12,16 @@
 
 namespace mlir::hip {
 
-PoolLifetimeAnalysis::PoolLifetimeAnalysis(ModuleOp module)
-    : valid(succeeded(build(module))) {}
+PoolLifetimeAnalysis::PoolLifetimeAnalysis(ModuleOp module) {
+  valid = succeeded(build(module));
+}
 
 LogicalResult PoolLifetimeAnalysis::build(ModuleOp module) {
   SymbolTableCollection symbols;
   DenseMap<Operation *, unsigned> indices;
   for (auto fn : module.getOps<func::FuncOp>()) {
-    if (fn.isExternal())
+    // Device kernels are symbols for dispatch, not host pool owners.
+    if (fn.isExternal() || fn->hasAttr("rock.kernel"))
       continue;
     indices[fn] = functions.size();
     functions.emplace_back().op = fn;
@@ -28,7 +30,8 @@ LogicalResult PoolLifetimeAnalysis::build(ModuleOp module) {
   for (Function &fn : functions) {
     DenseSet<unsigned> local;
     auto result = fn.op.walk([&](Operation *op) -> WalkResult {
-      auto edge = [&](Operation *target, SymbolRefAttr name, bool isolated) {
+      auto edge = [&](Operation *target, SymbolRefAttr name, bool isolated,
+                      bool unconditional) {
         auto index = indices.find(target);
         if (index == indices.end()) {
           op->emitError(
@@ -41,7 +44,7 @@ LogicalResult PoolLifetimeAnalysis::build(ModuleOp module) {
           op->emitError("main_graph must be a pool planning root");
           return WalkResult::interrupt();
         }
-        fn.calls.push_back({op, index->second, isolated, {}});
+        fn.calls.push_back({op, index->second, isolated, unconditional, {}});
         ++callee.incoming;
         return WalkResult::advance();
       };
@@ -54,7 +57,7 @@ LogicalResult PoolLifetimeAnalysis::build(ModuleOp module) {
         }
         for (FlatSymbolRefAttr ref : callees)
           if (edge(symbols.lookupNearestSymbolFrom(op, ref), ref,
-                   outlined.usesIsolatedPool())
+                   outlined.usesIsolatedPool(), /*unconditional=*/false)
                   .wasInterrupted())
             return WalkResult::interrupt();
         return WalkResult::advance();
@@ -66,7 +69,7 @@ LogicalResult PoolLifetimeAnalysis::build(ModuleOp module) {
           return WalkResult::interrupt();
         }
         return edge(call.resolveCallableInTable(&symbols), ref,
-                    /*isolated=*/false);
+                    /*isolated=*/false, op->getBlock() == &fn.op.front());
       }
       if (auto pool = dyn_cast<GetPoolOp>(op)) {
         if (pool->getBlock() != &fn.op.front() ||
@@ -96,8 +99,10 @@ LogicalResult PoolLifetimeAnalysis::build(ModuleOp module) {
       Operation *user = use.getUser();
       if (isa<HipOutlinedCallOpInterface, CallOpInterface>(user))
         continue;
-      if (isa_and_nonnull<CallableOpInterface>(
-              symbols.lookupNearestSymbolFrom(user, use.getSymbolRef())))
+      Operation *target =
+          symbols.lookupNearestSymbolFrom(user, use.getSymbolRef());
+      if (isa_and_nonnull<CallableOpInterface>(target) &&
+          !target->hasAttr("rock.kernel"))
         return user->emitError("unmodeled function reference ")
                << use.getSymbolRef()
                << "; expected HipOutlinedCallOpInterface or CallOpInterface";

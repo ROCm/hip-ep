@@ -9,7 +9,7 @@
 
 namespace mlir::hip {
 
-// The per-function summary written by PoolAllocs. Slot assignment drops
+// The per-function summary written by PoolAllocs. Conflict resolution drops
 // stale copies; metadata collection publishes only the entry's summary.
 inline constexpr llvm::StringLiteral kPoolMetadataAttrs[] = {
     "hipdnn.pool_size",    "hipdnn.buffer_count", "hipdnn.buffer_offsets",

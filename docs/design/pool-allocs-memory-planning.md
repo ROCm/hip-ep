@@ -55,7 +55,7 @@ The default domain ID is zero and is omitted from textual IR. Additional domains
 → CSE → canonicalize
 → hip-hoist-alloc-size-arith
 → hip-pool-allocs
-→ hip-resolve-pool-domain-conflicts (optional)
+→ hip-resolve-pool-domain-conflicts
 → hip-collect-pool-metadata
 → convert-bufferization-to-memref
 → CSE → canonicalize
@@ -79,18 +79,27 @@ callees, unmodeled function references and nested pool isolation are rejected.
 `hip-resolve-pool-domain-conflicts` preserves safe IDs and the entry's pool
 summary. For a conflict it chooses an ID legal at every call site and verifies
 the complete assignment before rewriting. Sizes and view offsets do not change.
+For equally good choices, the pass favors IDs that all arms can share. A
+completed unconditional call can leave capacity available for a later call.
+Ordinary and isolated arrays are costed separately, even for shared bodies.
 Even one live view protects a whole domain, which can increase retained memory.
-Enable `resolve-pool-domain-conflicts=true` on `--onnx-to-hip-pipeline` or
-`--hipdnn-pipeline`. `hip-verify-pool-domains` checks a plan without changing it.
+Splitting a partially live caller domain is not implemented: it could also
+prevent reuse within the caller.
+
+Conflict resolution runs by default in the EP and compiler pipelines.
+For comparison only, `resolve-pool-domain-conflicts=false` on
+`--onnx-to-hip-pipeline` or `--hipdnn-pipeline` restores independent local
+planning and may produce unsafe aliasing. `hip-verify-pool-domains` checks
+a plan without changing it.
 
 ```sh
 hip-mlir-opt test/lit/Pipeline/if-pool-lifetime.mlir \
-  --onnx-to-hip-pipeline='resolve-pool-domain-conflicts=true' --hip-verify-pool-domains
+  --onnx-to-hip-pipeline --hip-verify-pool-domains
 ```
 
-To compare the lowered If branches with and without assignment on the CPU,
-put `hip-mlir-opt`, `mlir-translate` and `clang` on `PATH` and run
-`python3 test/lit/Inputs/run_pool_slots.py`. The driver checks both the
+On Linux, lit runs the CPU probe when `mlir-translate` and `clang` are
+available. To run it directly, put those tools and `hip-mlir-opt` on `PATH`
+and run `python3 test/lit/Inputs/run_pool_domains.py`. The driver checks both the
 original overwrite and the corrected results using host-backed pools.
 
 ### Correctness and ABI preparation
@@ -266,7 +275,7 @@ A domain with no dynamic groups and a zero-byte static prefix emits no `hip.get_
 ## Compiler/runtime contract
 
 PoolAllocs records these attributes on each function it plans. It is a per-function pass, which MLIR runs in parallel, so it must
-not write the module that sibling threads share. After optional conflict resolution, `hip-collect-pool-metadata` copies `@main_graph`'s attributes
+not write the module that sibling threads share. After conflict resolution, `hip-collect-pool-metadata` copies `@main_graph`'s attributes
 onto the module (dropping any that `@main_graph` lacks), and removes the per-function copies, so only the module copy reaches
 `generate-interface`:
 

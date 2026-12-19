@@ -6,7 +6,7 @@
 """Run the pool lifetime and capacity fixtures on the host, without a GPU.
 
 Put hip-mlir-opt, mlir-translate and clang on PATH. The baseline deliberately
-checks for the original aliasing; the second run checks the assigned slots.
+checks for the original aliasing; the second run checks the assigned domains.
 """
 
 import subprocess
@@ -25,7 +25,7 @@ def run(directory: Path, assign: bool) -> None:
     sources = []
     for name, passes in (
         ("hip-pool-call-lifetime", ["--hip-pool-allocs"]),
-        ("hip-pool-slot-capacity", []),  # Already pooled.
+        ("hip-pool-domain-capacity", []),  # Already pooled.
     ):
         lowered = subprocess.check_output(
             [
@@ -48,7 +48,7 @@ def run(directory: Path, assign: bool) -> None:
     mode = "candidate" if assign else "baseline"
     probe = directory / mode
     subprocess.run(
-        ["clang", "-O1", *sources, inputs / "hip-pool-slots-probe.c", "-o", probe],
+        ["clang", "-O1", *sources, inputs / "hip-pool-domains-probe.c", "-o", probe],
         check=True,
     )
     print(mode, flush=True)

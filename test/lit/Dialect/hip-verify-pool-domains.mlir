@@ -2,6 +2,10 @@
 // Licensed under the MIT License.
 //
 // RUN: hip-mlir-opt %s --split-input-file --hip-verify-pool-domains --verify-diagnostics
+// Fused kernel references are device dispatches, not unmodeled host calls.
+// RUN: hip-mlir-opt %S/hip-fuse-rocmlir-anchor.mlir --split-input-file \
+// RUN:   --hip-rocmlir-prepare-quant --hip-fuse-rocmlir-elementwise \
+// RUN:   --hip-fuse-rocmlir-anchor --hip-verify-pool-domains -o /dev/null
 
 // A last-use capture is live even when only the second callee conflicts.
 func.func @capture(%ctx: !hip.context, %cond: i1, %out: memref<1xi8>) {

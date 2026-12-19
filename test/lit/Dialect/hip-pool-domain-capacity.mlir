@@ -2,8 +2,9 @@
 // Licensed under the MIT License.
 //
 // RUN: hip-mlir-opt %s --hip-resolve-pool-domain-conflicts --hip-verify-pool-domains | FileCheck %s
+// RUN: %if pool-domain-probe %{ %python %S/../Inputs/run_pool_domains.py %}
 //
-// Inputs/run_pool_slots.py executes this with the CPU driver. It calls
+// Inputs/run_pool_domains.py executes this with the CPU driver. It calls
 // reserve before or after timeline (or skips it). The parent keeps only
 // the first 256 B live across the call.
 // For a 1280 B parent the last 1024 B are dead, but cannot be borrowed by

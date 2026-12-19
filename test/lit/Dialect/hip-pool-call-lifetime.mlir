@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
-// The CPU driver in Inputs/hip-pool-slots-probe.c supplies host-backed pools to
+// The CPU driver in Inputs/hip-pool-domains-probe.c supplies host-backed pools to
 // the real If trampolines. The corrupt paths have no alternate dead slot:
 // their unsafe capacities (256/512 B) cannot hold both live allocations.
 // The safe reuse control below must retain exactly the baseline capacity.
