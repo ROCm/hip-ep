@@ -1,0 +1,102 @@
+diff --git a/src/models/model_type.h b/src/models/model_type.h
+index d1d69b37..6d56c0e3 100644
+--- a/src/models/model_type.h
++++ b/src/models/model_type.h
+@@ -25,7 +25,7 @@ struct ModelType {
+ 
+   inline static bool IsVLM(const std::string& model_type) {
+     // Vision-language model (VLM)
+-    static constexpr std::array<std::string_view, 13> VLM = {"bailing_moe_v3_vl", "fara", "gemma3", "lfm2_vl", "mistral3", "nemotron_parse", "phi3v", "qwen2_5_vl", "qwen3_vl", "qwen3_5", "qwen3_5_moe", "qwen4_exp", "videochat_flash_qwen"};
++    static constexpr std::array<std::string_view, 14> VLM = {"bailing_moe_v3_vl", "fara", "gemma3", "lfm2_vl", "mistral3", "muse_glimmer", "nemotron_parse", "phi3v", "qwen2_5_vl", "qwen3_vl", "qwen3_5", "qwen3_5_moe", "qwen4_exp", "videochat_flash_qwen"};
+     return std::find(VLM.begin(), VLM.end(), model_type) != VLM.end();
+   }
+ 
+diff --git a/src/models/preprocessing/multi_modal_processor.cpp b/src/models/preprocessing/multi_modal_processor.cpp
+index dddc512b..9202ccbe 100644
+--- a/src/models/preprocessing/multi_modal_processor.cpp
++++ b/src/models/preprocessing/multi_modal_processor.cpp
+@@ -69,6 +69,7 @@ MultiModalProcessor::MultiModalProcessor(Config& config, const SessionInfo& sess
+           {"gemma4", Processor::Create<Gemma4MultiModalProcessor>},
+           {"gemma4_unified", Processor::Create<Gemma4MultiModalProcessor>},
+           {"mistral3", Processor::Create<Mistral3ImageProcessor>},
++          {"muse_glimmer", Processor::Create<QwenImageProcessor>},
+           {"fara", Processor::Create<QwenImageProcessor>},
+           {"qwen2_5_vl", Processor::Create<QwenImageProcessor>},
+           {"qwen3_vl", Processor::Create<QwenImageProcessor>},
+diff --git a/src/models/preprocessing/qwen2_5_vl_image_processor.cpp b/src/models/preprocessing/qwen2_5_vl_image_processor.cpp
+index 6b57a90e..e1dad250 100644
+--- a/src/models/preprocessing/qwen2_5_vl_image_processor.cpp
++++ b/src/models/preprocessing/qwen2_5_vl_image_processor.cpp
+@@ -215,6 +215,36 @@ std::vector<int32_t> QwenImageProcessor::ExpandImagePrompt(const Tokenizer& toke
+   const size_t num_images = grids.size() / 3;
+   const int64_t* image_grid_thw_data = grids.data();
+   const auto spatial_merge_size = spatial_merge_size_;
++  if (is_muse_glimmer_) {
++    constexpr std::string_view patch = "<|patch|>";
++    std::string expanded;
++    size_t cursor = 0;
++    for (size_t i = 0; i < grids.size(); i += 3) {
++      if (!prompt.empty()) {
++        const auto marker = prompt.find(patch, cursor);
++        if (marker == std::string::npos) {
++          throw std::invalid_argument("Muse Glimmer requires one <|patch|> marker per image.");
++        }
++        expanded.append(prompt, cursor, marker - cursor);
++        cursor = marker + patch.size();
++      }
++      const auto tokens = GetQwenGridTokenCount(grids[i], grids[i + 1], grids[i + 2], spatial_merge_size);
++      expanded += "<|image_start|>";
++      if (static_cast<uint64_t>(tokens) > (expanded.max_size() - expanded.size()) / patch.size()) {
++        throw std::overflow_error("Muse Glimmer image prompt expansion exceeds string capacity.");
++      }
++      for (int64_t token = 0; token < tokens; ++token) {
++        expanded.append(patch);
++      }
++      expanded += "<|image_end|>";
++    }
++    if (prompt.find(patch, cursor) != std::string::npos) {
++      throw std::invalid_argument("Muse Glimmer requires one <|patch|> marker per image.");
++    }
++    expanded.append(prompt, cursor, std::string::npos);
++    return tokenizer.Encode(expanded.c_str());
++  }
++
+   std::string text = prompt;
+   // If prompt is empty, add vision markers for each image
+   if (text.empty()) {
+@@ -284,7 +314,8 @@ std::vector<int32_t> QwenImageProcessor::ExpandImagePrompt(const Tokenizer& toke
+ QwenImageProcessor::QwenImageProcessor(Config& config, const SessionInfo& session_info)
+     : spatial_merge_size_{config.model.vision.spatial_merge_size},
+       pixel_values_type_{ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT},  // Default to float, will be determined at runtime if vision session exists
+-      patch_size_{config.model.vision.patch_size} {
++      patch_size_{config.model.vision.patch_size},
++      is_muse_glimmer_{config.model.type == "muse_glimmer"} {
+   const auto processor_config = (config.config_path / fs::path(config.model.vision.config_filename)).string();
+   CheckResult(OrtxCreateProcessor(processor_.ToBeAssigned(), processor_config.c_str()));
+ 
+@@ -396,10 +427,10 @@ std::unique_ptr<NamedTensors> QwenImageProcessor::Process(const Tokenizer& token
+                                  std::to_string(patch_dim));
+       }
+ 
+-      // Create patched pixel_values: [1, total_patches, patch_dim] for NPU pipeline compatibility
+-      // NPU pipeline expects rank 3, CUDA/CPU models will squeeze if needed
++      // Muse vision consumes rank-2 raster patches. Qwen's NPU pipeline keeps its batch axis.
+       patched_pixel_values = OrtValue::CreateTensor<float>(
+-          allocator, std::vector<int64_t>{1, total_patches, patch_dim});
++          allocator, is_muse_glimmer_ ? std::vector<int64_t>{total_patches, patch_dim}
++                                     : std::vector<int64_t>{1, total_patches, patch_dim});
+       auto* patched_data = patched_pixel_values->GetTensorMutableData<float>();
+ 
+       ExtractQwenImagePatches(thread_pool_, pixel_values_data, patched_data, height, width,
+diff --git a/src/models/preprocessing/qwen2_5_vl_image_processor.h b/src/models/preprocessing/qwen2_5_vl_image_processor.h
+index f2d5f3aa..c4d1a37e 100644
+--- a/src/models/preprocessing/qwen2_5_vl_image_processor.h
++++ b/src/models/preprocessing/qwen2_5_vl_image_processor.h
+@@ -29,6 +29,7 @@ struct QwenImageProcessor : Processor {
+ 
+   ONNXTensorElementDataType pixel_values_type_;
+   int64_t patch_size_{14};  // Qwen2.5-VL uses 14, Qwen3-VL uses 16
++  bool is_muse_glimmer_;
+ };
+ 
+ struct LingImageProcessor : QwenImageProcessor {
