@@ -722,8 +722,9 @@ struct MiopenSoftmaxOpLowering
   LogicalResult
   matchAndRewrite(MiopenSoftmaxOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    const int64_t rank = cast<MemRefType>(op.getInput().getType()).getRank();
-    if (op.getAxis() != -1 && op.getAxis() != rank - 1) {
+    if (op.getAxis() != -1 &&
+        op.getAxis() !=
+            cast<MemRefType>(op.getInput().getType()).getRank() - 1) {
       if (op.getLogOutput() || getQdqIo(op.getOperation()))
         return op.emitOpError(
             "strided softmax does not support log_output or qdq_* attributes");

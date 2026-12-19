@@ -549,8 +549,7 @@ bool RegionDescriber::readScoreOps() {
   if (!softmaxType || softmaxType.getRank() == 0 ||
       softmaxType.getShape().back() != desc.seqNew)
     return refuse("the softmax does not run over the keys");
-  if (softmax.getAxis() != -1 &&
-      softmax.getAxis() != softmaxType.getRank() - 1)
+  if (softmax.getAxis() != -1 && softmax.getAxis() != softmaxType.getRank() - 1)
     return refuse("the softmax does not run over the last axis");
   if (softmax->getResult(0).getType() != softmaxType)
     return refuse("the softmax changes the type of the scores");
