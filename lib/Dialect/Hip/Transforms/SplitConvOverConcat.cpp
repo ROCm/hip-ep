@@ -30,6 +30,7 @@
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 
+#include "ConvFusion.h"
 #include "RocMlirFusionPredicates.h"
 
 #include <mlir/Dialect/Func/IR/FuncOps.h>
@@ -37,6 +38,7 @@
 #include <mlir/Dialect/Utils/StaticValueUtils.h>
 #include <mlir/IR/PatternMatch.h>
 
+#include <llvm/Support/Format.h>
 #include <llvm/Support/raw_ostream.h>
 
 #include <algorithm>
@@ -47,6 +49,8 @@ namespace mlir::hip {
 #define GEN_PASS_DEF_SPLITCONVOVERCONCATPASS
 #include "hip/Dialect/Hip/Transforms/Passes.h.inc"
 
+using namespace convfusion;
+
 namespace {
 
 // A channel concat of two static rank-4 tensors, read by one op.
@@ -55,11 +59,6 @@ struct ChannelConcat {
   // The ops that build the concat, reader first.
   SmallVector<Operation *, 3> ops;
 };
-
-bool isStaticRank4(Type type) {
-  auto tensor = dyn_cast<RankedTensorType>(type);
-  return tensor && tensor.getRank() == 4 && tensor.hasStaticShape();
-}
 
 // Whether `piece` covers channels [offset, offset + C) of `whole` and all of
 // its other axes.
@@ -94,27 +93,8 @@ std::optional<ChannelConcat> matchChannelConcat(Value value) {
     auto init = firstInsert.getDest().getDefiningOp<tensor::EmptyOp>();
     if (!init)
       return std::nullopt;
-    // The channel offset of an insertion that writes a whole block.
-    auto channelOffset =
-        [&](tensor::InsertSliceOp insert) -> std::optional<int64_t> {
-      auto source = dyn_cast<RankedTensorType>(insert.getSource().getType());
-      if (!source || !isStaticRank4(source))
-        return std::nullopt;
-      std::optional<int64_t> channel;
-      for (int64_t dim : llvm::seq<int64_t>(4)) {
-        auto offset = getConstantIntValue(insert.getMixedOffsets()[dim]);
-        auto size = getConstantIntValue(insert.getMixedSizes()[dim]);
-        auto stride = getConstantIntValue(insert.getMixedStrides()[dim]);
-        if (!offset || !size || !stride || *stride != 1 ||
-            *size != source.getDimSize(dim) || (dim != 1 && *offset != 0))
-          return std::nullopt;
-        if (dim == 1)
-          channel = *offset;
-      }
-      return channel;
-    };
-    std::optional<int64_t> a = channelOffset(firstInsert),
-                           b = channelOffset(last);
+    std::optional<int64_t> a = channelBlockOffset(firstInsert),
+                           b = channelBlockOffset(last);
     if (!a || !b)
       return std::nullopt;
     Value pieceA = firstInsert.getSource(), pieceB = last.getSource();
@@ -150,21 +130,6 @@ SmallVector<int64_t, 4> i64Values(ArrayAttr attr) {
   return values;
 }
 
-// The bytes of filter channels [begin, begin + count) of a row-major
-// [K, C, kh, kw] filter.
-SmallVector<char> sliceFilterChannels(ArrayRef<char> bytes, int64_t k,
-                                      int64_t c, int64_t window, int64_t begin,
-                                      int64_t count, size_t elementBytes) {
-  const size_t rowBytes = static_cast<size_t>(c * window) * elementBytes;
-  const size_t skip = static_cast<size_t>(begin * window) * elementBytes;
-  const size_t take = static_cast<size_t>(count * window) * elementBytes;
-  SmallVector<char> out(static_cast<size_t>(k) * take);
-  for (int64_t row : llvm::seq<int64_t>(k))
-    std::memcpy(out.data() + row * take, bytes.data() + row * rowBytes + skip,
-                take);
-  return out;
-}
-
 struct SplitConvOverConcatPass
     : public impl::SplitConvOverConcatPassBase<SplitConvOverConcatPass> {
   using impl::SplitConvOverConcatPassBase<
@@ -178,6 +143,10 @@ struct SplitConvOverConcatPass
     if (!input || !weights || !output || !isStaticRank4(input) ||
         !isStaticRank4(weights) || !isStaticRank4(output) ||
         conv.getGroup() != 1 || conv->getNumResults() != 1)
+      return std::nullopt;
+    // A conv the add merge wrote over a concat it built, or a half of an
+    // earlier split: its form is decided.
+    if (isDerived(conv))
       return std::nullopt;
     // The extra rounding is that of the element type the kernels compute
     // in; the layout the split is for exists for 16-bit floats.
@@ -211,17 +180,17 @@ struct SplitConvOverConcatPass
     // only on request.
     ArrayRef<int64_t> x = input.getShape();
     const int64_t k = weights.getDimSize(0);
+    const StringRef gateParams = StringRef(layoutParams).split(':').first;
     winogradForm =
         winograd &&
         i64Values(conv.getKernelShape()) == SmallVector<int64_t, 4>{3, 3} &&
         i64Values(conv.getStrides()) == SmallVector<int64_t, 4>{1, 1} &&
         i64Values(conv.getDilations()) == SmallVector<int64_t, 4>{1, 1} &&
         i64Values(conv.getPads()) == SmallVector<int64_t, 4>{1, 1, 1, 1} &&
-        (winogradGateAdmits(layoutParams, x[1], k, x[2], x[3],
+        (winogradGateAdmits(gateParams, x[1], k, x[2], x[3],
                             channelsLastGate) ||
-         winogradGateAdmits(layoutParams, c0, k, x[2], x[3],
-                            channelsLastGate) ||
-         winogradGateAdmits(layoutParams, c1, k, x[2], x[3], channelsLastGate));
+         winogradGateAdmits(gateParams, c0, k, x[2], x[3], channelsLastGate) ||
+         winogradGateAdmits(gateParams, c1, k, x[2], x[3], channelsLastGate));
     if (winogradForm && !splitWinograd)
       return std::nullopt;
     return concat;
@@ -234,11 +203,13 @@ struct SplitConvOverConcatPass
       bool winogradForm;
     };
     SmallVector<Candidate> candidates;
-    getOperation().walk([&](ConvOp conv) {
-      bool winogradForm = false;
-      if (std::optional<ChannelConcat> concat = match(conv, winogradForm))
-        candidates.push_back({conv, *concat, winogradForm});
-    });
+    if (split)
+      getOperation().walk([&](ConvOp conv) {
+        bool winogradForm = false;
+        if (std::optional<ChannelConcat> concat = match(conv, winogradForm))
+          candidates.push_back({conv, *concat, winogradForm});
+      });
+    const std::optional<ConvFusionParams> fusion = fusionParams(layoutParams);
     IRRewriter rewriter(&getContext());
     unsigned split = 0, splitWinogradForm = 0;
     for (Candidate &candidate : candidates) {
@@ -265,6 +236,34 @@ struct SplitConvOverConcatPass
           cast<RankedTensorType>(candidate.concat.first.getType())
               .getDimSize(1);
       const int64_t c1 = w[1] - c0;
+      if (verbose && fusion) {
+        // Both forms under the cost rule the add merge decides by. The
+        // split's own gate also counts what the rule has no term for: each
+        // piece stays in its producer's layout and a Winograd conv reads an
+        // upsampled piece as a view.
+        SmallVector<InputCopy, 2> copies;
+        unsigned channelsFirstReads = 0;
+        for (Value piece : {candidate.concat.first, candidate.concat.second}) {
+          // The op of this concat that reads the piece.
+          Operation *reader = nullptr;
+          for (Operation *user : piece.getUsers())
+            if (llvm::is_contained(candidate.concat.ops, user))
+              reader = user;
+          if (int64_t bytes = concatInputCopyBytes(piece, reader))
+            copies.push_back({bytes, false});
+          channelsFirstReads += kernelReaders(piece);
+        }
+        SiteCost cost = siteCost(*fusion, copies, channelsFirstReads);
+        llvm::errs() << "[concat-split] site " << c0 << "+" << c1 << "->"
+                     << w[0] << " " << w[2] << "x" << w[3] << " @"
+                     << resultType.getDimSize(2) << "x"
+                     << resultType.getDimSize(3) << ": " << copies.size()
+                     << " copied inputs, one conv "
+                     << llvm::format("%.1f", cost.oneConvUs) << " us, two "
+                     << llvm::format("%.1f", cost.twoConvUs) << " us"
+                     << (candidate.winogradForm ? ", Winograd form" : "")
+                     << "\n";
+      }
       Location loc = conv.getLoc();
       rewriter.setInsertionPoint(conv);
       auto filter = [&](int64_t begin, int64_t count) -> Value {
@@ -296,9 +295,10 @@ struct SplitConvOverConcatPass
         if (bias)
           operands.push_back(bias);
         operands.push_back(init);
-        return ConvOp::create(rewriter, loc, TypeRange{resultType}, operands,
-                              conv->getAttrs())
-            ->getResult(0);
+        ConvOp half = ConvOp::create(rewriter, loc, TypeRange{resultType},
+                                     operands, conv->getAttrs());
+        markDerived(half);
+        return half->getResult(0);
       };
       auto empty = [&]() -> Value {
         return tensor::EmptyOp::create(rewriter, loc, resultType.getShape(),
@@ -333,6 +333,8 @@ struct SplitConvOverConcatPass
       ++split;
       splitWinogradForm += candidate.winogradForm ? 1 : 0;
     }
+    if (stripDerived)
+      stripDerivedMarks(getOperation());
     if (verbose && split)
       llvm::errs() << "[concat-split] " << getOperation().getSymName() << ": "
                    << split << " convs split over a two-input concat ("

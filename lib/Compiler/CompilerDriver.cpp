@@ -285,6 +285,16 @@ struct LayoutFeatures {
   // a two-input channel concat runs as one conv per input; "direct" leaves
   // the convs the Winograd gate admits alone.
   std::string concatSplit;
+  // HIPDNN_EP_ROCMLIR_CONV_FUSION (a list of add, sibling; "all"; 0): the
+  // conv rewrites under the cost rule of the parameter set, which needs
+  // fusion terms. add: the sum of two convs runs as one conv over the concat
+  // of their inputs. sibling: a conv that several kernels read, or that a
+  // concat copies, joins the merged group of the convs on its input.
+  // With "force" in the list (a measurement override, not part of the
+  // switch) they rewrite every site that qualifies by its form.
+  bool convFusionAdd = false;
+  bool convFusionSibling = false;
+  bool convFusionForce = false;
 
   // hip-winograd-conv's view-read option.
   std::string viewReadKinds() const {
@@ -330,6 +340,9 @@ struct LayoutFeatures {
     }
     if (!concatSplit.empty())
       text += "+csplit=" + concatSplit;
+    if (convFusionAdd || convFusionSibling)
+      text += std::string("+cfuse=") + (convFusionAdd ? "a" : "") +
+              (convFusionSibling ? "s" : "") + (convFusionForce ? "f" : "");
     return text;
   }
 };
@@ -419,6 +432,22 @@ LayoutFeatures layoutFeatures(bool layout, bool winograd,
         : mode.equals_insensitive("all") || mode.equals_insensitive("winograd")
             ? "all"
             : "direct";
+  }
+
+  features.convFusionAdd = features.convFusionSibling =
+      layout && params.fusion.has_value();
+  if (hip_env_lookup("HIPDNN_EP_ROCMLIR_CONV_FUSION", value)) {
+    features.convFusionAdd = layout && params.fusion && listNames(value, "add");
+    features.convFusionSibling =
+        layout && params.fusion && listNames(value, "sibling");
+    // "force" is not one of the kinds "all" names.
+    llvm::SmallVector<llvm::StringRef, 4> items;
+    llvm::StringRef(value).split(items, ',', -1, /*KeepEmpty=*/false);
+    features.convFusionForce =
+        (features.convFusionAdd || features.convFusionSibling) &&
+        llvm::any_of(items, [](llvm::StringRef item) {
+          return item.trim().equals_insensitive("force");
+        });
   }
   return features;
 }
@@ -898,6 +927,9 @@ bool CompilerDriver::runMLIRPasses(
       extraOpts.winogradViewRead = features.viewReadKinds();
       extraOpts.winogradViewMinSpatial = channelsLast.minSpatial;
       extraOpts.concatSplit = features.concatSplit;
+      extraOpts.convFusionAdd = features.convFusionAdd;
+      extraOpts.convFusionSibling = features.convFusionSibling;
+      extraOpts.convFusionForce = features.convFusionForce;
       extraOpts.layoutParams = features.layoutParams;
       extraOpts.winogradChannelsLastGate = features.winogradLayoutGate;
       extraOpts.verbose = hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE");

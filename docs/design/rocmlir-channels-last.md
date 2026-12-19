@@ -40,12 +40,63 @@ switch; set, it takes that value (`0` turns the part off).
 | carriers | `HIPDNN_EP_ROCMLIR_CL_CARRIERS=pad,resize,pool,view` | ops that keep a chain going |
 | view reads | `HIPDNN_EP_WINOGRAD_VIEW=d2s,up2[,linear]` | a Winograd conv reads the source of a view in place |
 | concat split | `HIPDNN_EP_ROCMLIR_CONCAT_SPLIT=direct|all` | a conv of a two-input concat runs as one conv per input |
+| conv fusion | `HIPDNN_EP_ROCMLIR_CONV_FUSION=add,sibling` (`all`, `0`; with `force`, for measurements, every site whatever its cost) | `add`: the sum of two convs runs as one conv over the concat of their inputs. `sibling`: a conv that a concat or several kernels read joins the merged group of the convs on its input. Both follow the cost rule below and need a parameter set with fusion terms |
 
 The artifact target records the setting and every part that is on
-(`+cl=...+kyxc+wnhwc+lp=<key>.<fit>+clc=pad.resize.pool.view+wview=d2s.up2+csplit=all`).
+(`+cl=...+kyxc+wnhwc+lp=<key>.<fit>+clc=pad.resize.pool.view+wview=d2s.up2+csplit=all+cfuse=as`).
 `+lp=` names the parameter set and its fit, so a changed value is a new
 artifact; an override of the gate or the load adds `+wgate=0` or
 `+wload=<value>`.
+
+## Convs around a concat and an add
+
+A convolution is linear in its input channels and has one filter row per
+output channel. Three rewrites use that (`ConvFusion.h`):
+
+| Rewrite | Pass | Form |
+|---|---|---|
+| sibling merge | `hip-merge-sibling-matmuls` | `conv(x, Wa)`, `conv(x, Wb)` -> `conv(x, [Wa ; Wb])`, sliced along the output channels |
+| add merge | `hip-merge-conv-add` | `conv(a, Wa) + conv(b, Wb)` -> `conv(concat(a, b), [Wa | Wb])` |
+| concat split | `hip-split-conv-over-concat` | `conv(concat(a, b), [Wa | Wb])` -> `conv(a, Wa) + conv(b, Wb)` |
+
+The add merge and the concat split are inverses. They run in a fixed order,
+each once: add merge, sibling merge, concat split. The add merge is first so
+that it takes convs of the model and not slices of a merged group; the split
+is after the sibling merge so that its halves are not merged with other
+readers of their inputs. A conv that the add merge or the split wrote
+carries the derived mark (`hip.fusion_derived`), and neither pass takes a
+marked conv, so a site never goes back and forth, in either order. The split
+pass is the last of the set and removes the marks.
+
+One cost rule (`ConvFusionParams` of the parameter set, microseconds) prices
+the two forms of a site. The work of the convs is the same in both, so only
+what differs counts:
+
+- two convs and an add: one more kernel (`kernelUs`);
+- one conv over the concat: a copy for every concat input that no producer
+  writes in place, and a channels-first read for every other kernel that
+  reads an input (`channelsFirstReadUs`), because the inputs of a concat are
+  stored channels-first. The channel range of a batch-1 concat is one
+  contiguous span that the producer of the input writes directly
+  (`hip-forward-concat-slots`); a sampled input (the stride-2 shortcut), a
+  view, a function argument and a tensor that already goes into a concat are
+  copied.
+
+A rewrite needs a gain above `marginUs`, so the two directions never both
+qualify. The sibling merge uses the same terms for a conv whose slice is not
+read in place by one kernel: the member saves a kernel; its slice is copied
+once per concat and per kernel that reads it; and the merged result then
+stays channels-first for every kernel that reads a slice. The concat split
+keeps its own gate (it also counts what the rule has no term for: each piece
+stays in its producer's layout, and a Winograd conv reads an upsampled piece
+as a view) and prints the rule's cost of both forms with
+`HIPDNN_EP_ROCMLIR_VERBOSE`.
+
+The rewrites are parts of the layout switch and run in the rocMLIR fusion
+stage only: what they cost depends on that stage (a residual add is taken
+into the conv's kernel, a slice is read in place by one kernel, a producer
+writes its concat slot), and the layout term needs the layout. The passes
+read HIP IR only, so another pipeline can run them with its own cost terms.
 
 ## Which tensors are stored channels-last
 

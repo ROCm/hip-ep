@@ -191,6 +191,14 @@ struct RocMlirFusionExtraOptions {
   /// Their channels-last-gate: the channels-last layout is on, so the gate
   /// reads the set's lists for that layout.
   bool winogradChannelsLastGate = false;
+  /// The conv rewrites of ConvFusion.h under the cost rule of the parameter
+  /// set (`layoutParams`): hip-merge-conv-add, and the shared-reader members
+  /// of hip-merge-sibling-matmuls. hip-split-conv-over-concat then runs last
+  /// in every mode, to remove the derived marks.
+  bool convFusionAdd = false;
+  bool convFusionSibling = false;
+  /// For measurements: they rewrite every site that qualifies by its form.
+  bool convFusionForce = false;
   /// The passes that can report what they did print it.
   bool verbose = false;
 };

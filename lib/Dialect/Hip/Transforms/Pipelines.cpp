@@ -668,15 +668,34 @@ void mlir::hip::addRocMlirFusionAnchorPasses(
     options.report = reportPath.str();
     pm.addNestedPass<func::FuncOp>(createFuseRocMlirAttentionPass(options));
   }
+  // The conv rewrites around an add and a channel concat (ConvFusion.h), in
+  // a fixed order, each once. The add merge first: it takes convs of the
+  // model, not the slices of a merged sibling group.
+  const std::string fusionParams =
+      extra.layoutParams + (extra.convFusionForce ? ":force" : "");
+  if (extra.convFusionAdd) {
+    MergeConvAddPassOptions addOptions;
+    addOptions.layoutParams = fusionParams;
+    addOptions.verbose = extra.verbose;
+    pm.addNestedPass<func::FuncOp>(createMergeConvAddPass(addOptions));
+  }
   // Before the quantize preparation, which splits hip.matmul_nbits into the
   // chain the anchor fusion outlines: the merged op is split the same way.
   // Before Winograd too, so a merged sibling conv group stays one rocMLIR conv.
-  pm.addNestedPass<func::FuncOp>(createMergeSiblingMatmulsPass());
+  MergeSiblingMatmulsPassOptions siblingOptions;
+  if (extra.convFusionSibling) {
+    siblingOptions.convFusionParams = fusionParams;
+    siblingOptions.verbose = extra.verbose;
+  }
+  pm.addNestedPass<func::FuncOp>(createMergeSiblingMatmulsPass(siblingOptions));
   // After the sibling merge, so the two convs of a split are not merged with
   // other readers of their inputs into a sliced group; before Winograd, whose
-  // gate then sees each half.
-  if (!extra.concatSplit.empty()) {
+  // gate then sees each half. It leaves the convs of the add merge alone
+  // (the derived mark) and, as the last pass of the set, removes the marks.
+  if (!extra.concatSplit.empty() || extra.convFusionAdd) {
     SplitConvOverConcatPassOptions splitOptions;
+    splitOptions.split = !extra.concatSplit.empty();
+    splitOptions.stripDerived = true;
     splitOptions.winograd = winograd;
     splitOptions.splitWinograd = extra.concatSplit == "all";
     splitOptions.layoutParams = extra.layoutParams;

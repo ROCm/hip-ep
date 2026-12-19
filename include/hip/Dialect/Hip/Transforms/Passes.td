@@ -714,6 +714,53 @@ def DecomposeConvTransposePass
   ];
 }
 
+def MergeConvAddPass
+    : Pass<"hip-merge-conv-add", "mlir::func::FuncOp"> {
+  let summary = "Run the sum of two convs as one conv of the channel concat of their inputs";
+  let description = [{
+    A convolution is linear in its input channels:
+    `conv(a, Wa, ba) + conv(b, Wb, bb) = conv(concat(a, b), [Wa | Wb], ba + bb)`.
+    The pass rewrites a `hip.add` of two ungrouped `hip.conv` results, each
+    read by the add alone, with constant filters and biases, a batch of 1 and
+    equal kernel shape, pads, dilations and result type, into one conv over
+    the channel concat of the two inputs (the `tensor.insert_slice` chain the
+    importer writes). Equal strides are kept. Two 1x1 convs without padding
+    whose strides differ (the projection shortcut of a residual block) run
+    with stride 1 over the inputs sampled at their strides
+    (`tensor.extract_slice` with that step).
+
+    The sum is accumulated once, and the bias `ba + bb` is rounded once, so
+    the result is not bit-identical to the two convs.
+
+    The gate is the cost rule of the parameter set (`layout-params`,
+    ConvFusionParams): the two-conv form costs one more kernel; the one-conv
+    form costs a copy for every concat input that no producer writes in place
+    (a sampled input, a view, a function argument, a tensor that already goes
+    into a concat) and a channels-first read for every other kernel that
+    reads an input, since the inputs of a concat are stored channels-first.
+    The pass rewrites when the gain is above the margin. A parameter set
+    without fusion terms rewrites nothing; `<key>:force`, for measurements,
+    rewrites every site.
+
+    The pass is the inverse of `hip-split-conv-over-concat`. The conv it
+    writes carries the derived mark (`hip.fusion_derived`), which keeps that
+    pass from splitting it again, and a conv with the mark is not merged.
+
+    The pass runs first in the rocMLIR fusion passes, before
+    `hip-merge-sibling-matmuls`, so that it sees the convs of the model and
+    not the slices of a merged group.
+  }];
+  let options = [
+    Option<"layoutParams", "layout-params", "std::string",
+           /*default=*/"\"none\"",
+           "The parameter set whose fusion terms price both forms">,
+    Option<"verbose", "verbose", "bool", /*default=*/"false",
+           "Print each site with the cost of both forms">
+  ];
+  let dependentDialects = ["mlir::hip::HipDialect",
+                           "mlir::tensor::TensorDialect"];
+}
+
 def SplitConvOverConcatPass
     : Pass<"hip-split-conv-over-concat", "mlir::func::FuncOp"> {
   let summary = "Run a conv of a two-input channel concat as one conv per input";
@@ -744,8 +791,15 @@ def SplitConvOverConcatPass
     is split only with `split-winograd`, and its partial conv then gets a
     zero bias so that both halves stay in the Winograd shape class.
 
-    The pass runs after `hip-merge-sibling-matmuls` and before
-    `hip-winograd-conv` in the rocMLIR fusion passes, only on request.
+    The pass is the inverse of `hip-merge-conv-add`. A conv that carries the
+    derived mark (`hip.fusion_derived`: written by that pass, or a half of an
+    earlier split) is left alone, and both halves of a split get the mark, so
+    a site never goes back and forth. With `strip-derived` the pass removes
+    every mark of the function when it is done.
+
+    The pass runs after `hip-merge-conv-add` and `hip-merge-sibling-matmuls`
+    and before `hip-winograd-conv` in the rocMLIR fusion passes, only on
+    request.
   }];
   let options = [
     Option<"vectorBytes", "vector-bytes", "int64_t", /*default=*/"16",
@@ -767,8 +821,15 @@ def SplitConvOverConcatPass
            /*default=*/"false",
            "The channels-last layout is on (hip-winograd-conv's "
            "channels-last-gate)">,
+    Option<"split", "split", "bool", /*default=*/"true",
+           "Split; false: the pass only removes the derived marks "
+           "(strip-derived)">,
+    Option<"stripDerived", "strip-derived", "bool", /*default=*/"false",
+           "Remove the derived marks of the function at the end: this is the "
+           "last pass of the conv rewrites around a concat and an add">,
     Option<"verbose", "verbose", "bool", /*default=*/"false",
-           "Print the number of convs split per function">
+           "Print the number of convs split per function, and per split the "
+           "cost of both forms under the parameter set's fusion terms">
   ];
   let dependentDialects = ["mlir::hip::HipDialect",
                            "mlir::tensor::TensorDialect"];
@@ -1860,6 +1921,20 @@ def MergeSiblingMatmulsPass
     fusion then reads the slice in place. Any other reader, a graph output
     included, would copy it.
 
+    With `conv-fusion-params` (a parameter set that has fusion terms,
+    ConvFusionParams) a conv also joins when the value its slice replaces is
+    read only by anchors, each directly and as data (the anchor fusion reads
+    the slice in place in every one of them), and by channel concats
+    (`tensor.insert_slice` of the whole tensor as a channel block, or
+    `hip.concat` on axis 1) of a batch of 1, which copy the slice: one
+    contiguous span. The pointwise ops between such a conv and those readers
+    must all move onto the merged result; otherwise the conv stays out. A
+    slice that a concat reads, or several anchors, is copied once per reader,
+    and the merged result then stays channels-first for every anchor that
+    reads a slice. Those convs join when the kernels they save cost more than
+    that, by the margin of the set; `<key>:force`, for measurements, joins
+    them at any cost.
+
     Ops with a transposed A, dynamic K or N, non-constant weights, or siblings
     in another block are left unchanged.
   }];
@@ -1868,7 +1943,14 @@ def MergeSiblingMatmulsPass
            "Smallest number of sibling matmuls to merge">,
     Option<"requireKernelReaders", "require-kernel-readers", "bool", "true",
            "Merge only siblings whose one reader is an anchor, through "
-           "fusable views and pointwise ops">
+           "fusable views and pointwise ops">,
+    Option<"convFusionParams", "conv-fusion-params", "std::string",
+           /*default=*/"\"\"",
+           "With require-kernel-readers, a parameter set whose fusion terms "
+           "let a conv join that several anchors read or that a channel "
+           "concat copies; empty: no such member">,
+    Option<"verbose", "verbose", "bool", /*default=*/"false",
+           "Print each merged conv group that has such a member">
   ];
   let dependentDialects = ["mlir::tensor::TensorDialect"];
 }
