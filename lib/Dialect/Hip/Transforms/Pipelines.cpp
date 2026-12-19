@@ -35,10 +35,43 @@ using namespace mlir;
 
 //===----------------------------------------------------------------------===//
 // Compiler backends. The only place the HIP pipeline reaches a backend built
-// into hip-ep (docs/design/packed-matmul-loom-backend.md). No backend is built
-// in yet, so every hook is empty.
+// into hip-ep: Loom with HIP_EP_ENABLE_LOOM (docs/design/
+// packed-matmul-loom-backend.md). Without one, every hook is empty.
 //===----------------------------------------------------------------------===//
 
+#ifdef HIP_EP_ENABLE_LOOM
+#include "hip/Loom/Loom.h"
+
+namespace compiler_backends {
+namespace {
+namespace loom = mlir::hip::loom;
+
+/// Block encodings whose hip.matmul_packed Loom compiles.
+std::vector<std::string> packedMatmulEncodings() {
+  return loom::getAcceptedEncodings();
+}
+
+/// Identity of everything that can change Loom's output.
+std::string identity() { return "loom:" + loom::getPackageIdentity(); }
+
+/// convert-hip-to-llvm lowers Loom's compiled hip.matmul_packed.
+SmallVector<mlir::hip::HipToLLVMPatternPopulator> loweringPatterns() {
+  return {loom::populatePackedMatmulLoweringPatterns};
+}
+
+/// Compiles each hip.matmul_packed ahead of time, after bufferization and
+/// before op-state slots are assigned.
+void addCompilePasses(OpPassManager &pm) {
+  pm.addPass(loom::createCompilePackedMatmulPass());
+}
+
+void registerPasses() {
+  registerPass([] { return loom::createCompilePackedMatmulPass(); });
+}
+
+} // namespace
+} // namespace compiler_backends
+#else
 namespace compiler_backends {
 namespace {
 std::vector<std::string> packedMatmulEncodings() { return {}; }
@@ -50,6 +83,7 @@ void addCompilePasses(OpPassManager &) {}
 void registerPasses() {}
 } // namespace
 } // namespace compiler_backends
+#endif
 
 namespace {
 

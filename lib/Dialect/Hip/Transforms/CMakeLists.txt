@@ -152,3 +152,8 @@ target_link_libraries(HipDialectTransforms PUBLIC
 if(HIPDNN_EP_BUILD_GGML)
   target_link_libraries(HipDialectTransforms PUBLIC GgmlToHip)
 endif()
+# The one place the pipeline reaches the Loom backend (Pipelines.cpp).
+if(HIP_EP_ENABLE_LOOM)
+  target_compile_definitions(HipDialectTransforms PRIVATE HIP_EP_ENABLE_LOOM)
+  target_link_libraries(HipDialectTransforms PUBLIC HipLoom)
+endif()

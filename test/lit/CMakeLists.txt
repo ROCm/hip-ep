@@ -77,8 +77,12 @@ endif()
 # The Loom compiler backend (HIP_EP_ENABLE_LOOM): the `hip_loom` lit feature.
 if(HIP_EP_ENABLE_LOOM)
     set(HIP_EP_LOOM_LIT_FEATURE "True")
+    # The Loom tests compile for the first target the package was built for.
+    get_property(_lit_loom_processors GLOBAL PROPERTY HIP_LOOM_PROCESSORS)
+    list(GET _lit_loom_processors 0 HIP_EP_LOOM_LIT_PROCESSOR)
 else()
     set(HIP_EP_LOOM_LIT_FEATURE "False")
+    set(HIP_EP_LOOM_LIT_PROCESSOR "")
 endif()
 if(CMAKE_CONFIGURATION_TYPES)
     # Multi-config (MSVC): mark the mode as a Python format placeholder so
