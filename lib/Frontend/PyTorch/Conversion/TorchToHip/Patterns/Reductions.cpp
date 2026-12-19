@@ -345,11 +345,17 @@ class MaxDimLowering : public OpConversionPattern<TorchOp> {
     if (axis < 0)
       axis += rank;
     Type element = inputType.getElementType();
-    if (axis < 0 || axis >= rank || (!element.isF16() && !element.isF32()) ||
+    // The minimum negates its input, which has no integer kernel, so only the
+    // maximum takes integers: the position of a token id in a sequence.
+    const bool integerMaximum = !Minimum && (element.isSignlessInteger(32) ||
+                                             element.isSignlessInteger(64));
+    if (axis < 0 || axis >= rank ||
+        (!element.isF16() && !element.isF32() && !integerMaximum) ||
         valuesType.getElementType() != element ||
         !indicesType.getElementType().isSignlessInteger(64))
       return rewriter.notifyMatchFailure(
-          op, "requires a valid axis and floating values with i64 indices");
+          op, "requires a valid axis and floating values (integer values for "
+              "the maximum) with i64 indices");
 
     SmallVector<int64_t> keptShape(inputType.getShape());
     keptShape[axis] = 1;
