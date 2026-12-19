@@ -195,18 +195,21 @@ producer instead of a view, since it stores its result anyway; it is not part
 of the layout switch. The gate below still decides on the conv's own shape.
 
 The gate (`isProfitable` in `lib/Dialect/Hip/Transforms/WinogradConv.cpp`)
-decides whether Winograd beats the tuned rocMLIR conv: a channel/spatial-size
-heuristic for NCHW fp16, minus the band of both channel counts at least 511
-with a spatial side of at most 32. With the channels-last layout on, the
-pass option `channels-last-gate` selects the rule fitted for that layout
-(`WinogradGate.h`, [rocmlir-channels-last.md](rocmlir-channels-last.md));
-`WinogradGateUnit` checks both rules. There is no accuracy gate: on real inputs
+decides whether Winograd beats the tuned rocMLIR conv. It evaluates the
+clause lists of the arch's parameter set (`ConvLayoutParams.cpp`, named by
+the pass option `layout-params`): without the channels-last layout a
+channel/spatial-size heuristic for NCHW fp16, minus the band of both channel
+counts at least 511 with a spatial side of at most 32; with the layout on
+(pass option `channels-last-gate`) the set's lists for that layout
+([rocmlir-channels-last.md](rocmlir-channels-last.md)).
+`WinogradGateUnit` checks the lists. There is no accuracy gate: on real inputs
 Winograd moves model outputs by about as much as any other exact fp16 conv
 path.
 
 The rule (`pickWinogradInstance` in `lib/Compiler/WinogradKernel.cpp`) then
 picks the instance of each admitted conv by shape alone: `4,1,0` by default,
-`8,1,0` when N * C * K is 1.5M or more. `WinogradRuleUnit`
+`8,1,0` when N * C * K reaches the parameter set's `eightWaveWork` (1.5M).
+`WinogradRuleUnit`
 (`test/unit/test_winograd_rule.cpp`) pins its picks.
 
 ## Value range
@@ -249,7 +252,7 @@ of `+inf` is `+inf` and ReLU of `-inf` is 0.
 
 | Variable | Effect |
 |---|---|
-| `HIPDNN_EP_WINOGRAD` | unset: on for gfx1151; `0`: off; otherwise on wherever the kernels exist (gfx12 opt-in) |
+| `HIPDNN_EP_WINOGRAD` | unset: on where the arch's parameter set says so (gfx1151); `0`: off; otherwise on wherever the kernels exist (gfx12 opt-in) |
 | `HIPDNN_EP_WINOGRAD_VIEW` | debug / test override of the view reads: a list of `d2s`, `up2`, `linear` (or `all`), `0` for none. Unset: `d2s,up2` with the channels-last layout, else none (see "Reading a view in place"). Artifact target suffix `+wview=<kinds>` |
 
 Winograd changes which convolutions run as rocMLIR kernels, so the artifact

@@ -217,9 +217,11 @@ struct SplitConvOverConcatPass
         i64Values(conv.getStrides()) == SmallVector<int64_t, 4>{1, 1} &&
         i64Values(conv.getDilations()) == SmallVector<int64_t, 4>{1, 1} &&
         i64Values(conv.getPads()) == SmallVector<int64_t, 4>{1, 1, 1, 1} &&
-        (winogradGateAdmits(x[1], k, x[2], x[3], channelsLastGate) ||
-         winogradGateAdmits(c0, k, x[2], x[3], channelsLastGate) ||
-         winogradGateAdmits(c1, k, x[2], x[3], channelsLastGate));
+        (winogradGateAdmits(layoutParams, x[1], k, x[2], x[3],
+                            channelsLastGate) ||
+         winogradGateAdmits(layoutParams, c0, k, x[2], x[3],
+                            channelsLastGate) ||
+         winogradGateAdmits(layoutParams, c1, k, x[2], x[3], channelsLastGate));
     if (winogradForm && !splitWinograd)
       return std::nullopt;
     return concat;

@@ -7,9 +7,9 @@
 #include "hip/Compiler/PluginRegistry.h"
 #include "hip/Compiler/RocMlir/RocMlirArtifactTarget.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/Transforms/ConvLayoutParams.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "hip/Dialect/Hip/Transforms/Pipelines.h"
-#include "hip/Dialect/Hip/Transforms/WinogradGate.h"
 #include "hip/InitAllPasses.h"
 #include "hip/Support/DiskFileSystem.h"
 
@@ -208,7 +208,8 @@ void dumpModuleText(mlir::ModuleOp module, llvm::StringRef label,
 
 #ifdef ENABLE_ROCMLIRTRITON
 // The Winograd kernels exist for gfx1151 and the gfx12 family only.
-// HIPDNN_EP_WINOGRAD unset: on for gfx1151; 0 / off: off; anything else: on
+// HIPDNN_EP_WINOGRAD unset: on where the arch's parameter set says so
+// (winogradDefaultOn, ConvLayoutParams.h); 0 / off: off; anything else: on
 // wherever the kernels exist.
 // HIPDNN_EP_ROCMLIR_CHANNELS_LAST for this compile. The gated layout reads
 // the tables the autotuner reads, so it is off when there are none: no
@@ -241,20 +242,24 @@ struct LayoutFeatures {
   // HIPDNN_EP_WINOGRAD_NHWC (0 / 1): a Winograd conv that only convolution
   // kernels read stores channels-last, so it starts a chain.
   bool winogradStore = false;
-  // HIPDNN_EP_WINOGRAD_NHWC_LOAD ("default": the fitted rule; 0: off;
-  // <channels>[:all], for measurements: a channel limit alone, behind a
-  // producer that is not a Winograd conv, or with ":all" behind any): the
-  // Winograd convs that load a channels-last input. The fitted rule
-  // (WinogradNhwcLoadRule) is a channel limit plus a size part, behind any
-  // producer.
-  int64_t winogradLoadMaxChannels = 0;
-  int64_t winogradLoadMaxPixels = 0;
-  int64_t winogradLoadMaxFilter = 0;
-  bool winogradLoadAnyProducer = false;
-  // HIPDNN_EP_WINOGRAD_LAYOUT_GATE (0 / 1): the Winograd-or-direct gate is
-  // the one fitted for the channels-last layout (WinogradGate.h) instead of
-  // the channels-first one.
+  // The parameter set of the arch (ConvLayoutParams.h): its key and its fit.
+  // The Winograd gate, the Winograd load and the instance choice read it.
+  std::string layoutParams = "none";
+  std::string layoutParamsFit;
+  // HIPDNN_EP_WINOGRAD_NHWC_LOAD ("default": the load list of the parameter
+  // set; 0: off; <channels>[:all], for measurements: a channel limit alone,
+  // behind a producer that is not a Winograd conv, or with ":all" behind
+  // any): the Winograd convs that load a channels-last input, as
+  // hip-rocmlir-channels-last's winograd-load option ("off", "params",
+  // "<channels>[:all]").
+  std::string winogradLoad = "off";
+  // HIPDNN_EP_WINOGRAD_LAYOUT_GATE (0 / 1): the Winograd-or-direct gate
+  // reads the lists of the parameter set for the channels-last layout
+  // instead of its channels-first list alone.
   bool winogradLayoutGate = false;
+  // The layout and Winograd are both on: the parts above follow the
+  // parameter set unless their variable is set.
+  bool winogradLayout = false;
   // HIPDNN_EP_ROCMLIR_CL_CARRIERS (a list of pad, resize, pool, view; "all";
   // 0): the ops that carry a channels-last tensor instead of ending the
   // chain; "view" is the absorbed nearest-upsample view of a reader.
@@ -291,15 +296,18 @@ struct LayoutFeatures {
     std::string text;
     if (winogradStore)
       text += "+wnhwc";
-    if (winogradLayoutGate)
-      text += "+wgate";
-    if (winogradLoadMaxChannels > 0)
-      text += "+wload=" + std::to_string(winogradLoadMaxChannels) +
-              (winogradLoadMaxPixels > 0
-                   ? "." + std::to_string(winogradLoadMaxPixels) + "." +
-                         std::to_string(winogradLoadMaxFilter)
-                   : std::string()) +
-              (winogradLoadAnyProducer ? ".any" : "");
+    // The parameter set decides the gate and the load: its key and fit
+    // name them. An override adds its own text.
+    if (winogradLayout) {
+      text += "+lp=" + layoutParams + "." + layoutParamsFit;
+      if (!winogradLayoutGate)
+        text += "+wgate=0";
+      if (winogradLoad != "params") {
+        std::string load = winogradLoad == "off" ? "0" : winogradLoad;
+        std::replace(load.begin(), load.end(), ':', '.');
+        text += "+wload=" + load;
+      }
+    }
     std::string carriers;
     for (auto [on, name] : {std::pair<bool, const char *>{padCarrier, "pad"},
                             {resizeCarrier, "resize"},
@@ -318,11 +326,6 @@ struct LayoutFeatures {
     return text;
   }
 };
-
-// The arch the Winograd rules of the channels-last layout were fitted on
-// (WinogradGate.h: the gate and the load rule). Another arch keeps the
-// channels-first gate and the channel limit alone until it is measured.
-constexpr const char *kWinogradLayoutRulesArch = "gfx1151";
 
 // The value of a list variable: whether `name` is in it ("1" and "all" name
 // every kind).
@@ -343,7 +346,9 @@ bool isOffValue(llvm::StringRef value) {
 }
 
 // \p layout: the channels-last layout is on. \p winograd: Winograd is on.
-LayoutFeatures layoutFeatures(bool layout, bool winograd) {
+// \p params: the parameter set of the arch.
+LayoutFeatures layoutFeatures(bool layout, bool winograd,
+                              const mlir::hip::ConvLayoutParams &params) {
   LayoutFeatures features;
   std::string value;
 
@@ -351,41 +356,30 @@ LayoutFeatures layoutFeatures(bool layout, bool winograd) {
   if (hip_env_lookup("HIPDNN_EP_WINOGRAD_NHWC", value))
     features.winogradStore = layout && winograd && !isOffValue(value);
 
-  // Compare the processor only: ROCK_ARCH may carry target features.
-  const bool fitted =
-      llvm::StringRef(mlir::hip::resolveRocMlirArch()).split(':').first ==
-      kWinogradLayoutRulesArch;
-  const mlir::hip::WinogradNhwcLoadRule loadRule =
-      mlir::hip::kWinogradNhwcLoadGfx1151;
-  auto setFittedLoad = [&] {
-    features.winogradLoadMaxChannels = loadRule.maxChannels;
-    features.winogradLoadMaxPixels = fitted ? loadRule.maxPixels : 0;
-    features.winogradLoadMaxFilter = fitted ? loadRule.maxFilter : 0;
-    features.winogradLoadAnyProducer = fitted;
-  };
-  if (layout && winograd)
-    setFittedLoad();
+  features.layoutParams = params.key;
+  features.layoutParamsFit = params.fit;
+  features.winogradLayout = layout && winograd;
+
+  features.winogradLoad = features.winogradLayout ? "params" : "off";
   if (hip_env_lookup("HIPDNN_EP_WINOGRAD_NHWC_LOAD", value)) {
     auto [limit, producers] = llvm::StringRef(value).trim().split(':');
     limit = limit.trim();
-    features.winogradLoadMaxChannels = features.winogradLoadMaxPixels =
-        features.winogradLoadMaxFilter = 0;
-    features.winogradLoadAnyProducer = false;
+    features.winogradLoad = "off";
     int64_t channels = 0;
     if (limit.equals_insensitive("default") || limit.equals_insensitive("on")) {
-      if (layout && winograd)
-        setFittedLoad();
-    } else if (!limit.getAsInteger(10, channels) && channels > 0 && layout &&
-               winograd) {
-      features.winogradLoadMaxChannels = channels;
-      features.winogradLoadAnyProducer =
-          producers.trim().equals_insensitive("all");
+      if (features.winogradLayout)
+        features.winogradLoad = "params";
+    } else if (!limit.getAsInteger(10, channels) && channels > 0 &&
+               features.winogradLayout) {
+      features.winogradLoad = std::to_string(channels);
+      if (producers.trim().equals_insensitive("all"))
+        features.winogradLoad += ":all";
     }
   }
 
-  features.winogradLayoutGate = layout && winograd && fitted;
+  features.winogradLayoutGate = features.winogradLayout;
   if (hip_env_lookup("HIPDNN_EP_WINOGRAD_LAYOUT_GATE", value))
-    features.winogradLayoutGate = layout && winograd && !isOffValue(value);
+    features.winogradLayoutGate = features.winogradLayout && !isOffValue(value);
 
   features.padCarrier = features.resizeCarrier = features.poolCarrier =
       features.commuteViews = layout;
@@ -425,7 +419,7 @@ bool winogradRequested(llvm::StringRef arch) {
   if (!mlir::hip::winogradKernelSupportsArch(arch))
     return false;
   if (hip_get_env("HIPDNN_EP_WINOGRAD").empty())
-    return arch == "gfx1151";
+    return mlir::hip::findConvLayoutParams(arch).winogradDefaultOn;
   return hip_env_is_on("HIPDNN_EP_WINOGRAD");
 }
 
@@ -515,9 +509,10 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
           target += "+kyxc";
       }
       // Its parts, and the ones that work without it.
+      const std::string arch = mlir::hip::resolveRocMlirArch();
       target +=
-          layoutFeatures(channelsLast.minSpatial > 0,
-                         winogradRequested(mlir::hip::resolveRocMlirArch()))
+          layoutFeatures(channelsLast.minSpatial > 0, winogradRequested(arch),
+                         mlir::hip::findConvLayoutParams(arch))
               .tag();
     }
     return target;
@@ -867,9 +862,12 @@ bool CompilerDriver::runMLIRPasses(
       // kernel, to compare the kernels of two fusion pipelines.
       // The gated fp16 3x3 convs run with the ahead-of-time Winograd
       // F(2x2, 3x3) kernels where the shape rule says they win
-      // (HIPDNN_EP_WINOGRAD: unset = on for gfx1151, 0 = off); see
-      // docs/design/winograd-conv.md.
+      // (HIPDNN_EP_WINOGRAD: unset = the arch's default, 0 = off); see
+      // docs/design/winograd-conv.md. The shape rules are the clause lists
+      // of the arch's parameter set.
       const bool winograd = winogradRequested(fuseOpts.arch);
+      const mlir::hip::ConvLayoutParams &layoutParams =
+          mlir::hip::findConvLayoutParams(fuseOpts.arch);
       const std::string fusionReportPath =
           hip_get_env("HIPDNN_EP_ROCMLIR_FUSION_REPORT");
       // HIPDNN_EP_ROCMLIR_CHANNELS_LAST (off unless set; see
@@ -884,11 +882,12 @@ bool CompilerDriver::runMLIRPasses(
       mlir::hip::RocMlirChannelsLastSetting channelsLast =
           channelsLastSetting(rocMlir);
       const LayoutFeatures features =
-          layoutFeatures(channelsLast.minSpatial > 0, winograd);
+          layoutFeatures(channelsLast.minSpatial > 0, winograd, layoutParams);
       mlir::hip::RocMlirFusionExtraOptions extraOpts;
       extraOpts.winogradViewRead = features.viewReadKinds();
       extraOpts.winogradViewMinSpatial = channelsLast.minSpatial;
       extraOpts.concatSplit = features.concatSplit;
+      extraOpts.layoutParams = features.layoutParams;
       extraOpts.winogradChannelsLastGate = features.winogradLayoutGate;
       extraOpts.verbose = hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE");
       // KYXC filters: the constant filter of each conv that reads an NHWC
@@ -902,10 +901,8 @@ bool CompilerDriver::runMLIRPasses(
       layoutOptions.memorySources = true;
       layoutOptions.accelTypes.assign(accelTypes.begin(), accelTypes.end());
       layoutOptions.winogradStore = features.winogradStore;
-      layoutOptions.winogradLoadMaxChannels = features.winogradLoadMaxChannels;
-      layoutOptions.winogradLoadAnyProducer = features.winogradLoadAnyProducer;
-      layoutOptions.winogradLoadMaxPixels = features.winogradLoadMaxPixels;
-      layoutOptions.winogradLoadMaxFilter = features.winogradLoadMaxFilter;
+      layoutOptions.winogradLoad =
+          mlir::hip::winogradLoadRule(layoutParams, features.winogradLoad);
       layoutOptions.winogradViewLoad = features.viewD2s;
       layoutOptions.padCarrier = features.padCarrier;
       layoutOptions.resizeCarrier = features.resizeCarrier;
@@ -997,14 +994,8 @@ bool CompilerDriver::runMLIRPasses(
                                            accelTypes.end());
         channelsLastPass.winogradStore = layoutOptions.winogradStore;
         channelsLastPass.padCarrier = layoutOptions.padCarrier;
-        channelsLastPass.winogradLoadMaxChannels =
-            layoutOptions.winogradLoadMaxChannels;
-        channelsLastPass.winogradLoadAnyProducer =
-            layoutOptions.winogradLoadAnyProducer;
-        channelsLastPass.winogradLoadMaxPixels =
-            layoutOptions.winogradLoadMaxPixels;
-        channelsLastPass.winogradLoadMaxFilter =
-            layoutOptions.winogradLoadMaxFilter;
+        channelsLastPass.layoutParams = features.layoutParams;
+        channelsLastPass.winogradLoad = features.winogradLoad;
         channelsLastPass.winogradViewLoad = layoutOptions.winogradViewLoad;
         channelsLastPass.resizeCarrier = layoutOptions.resizeCarrier;
         channelsLastPass.poolCarrier = layoutOptions.poolCarrier;
@@ -1022,8 +1013,9 @@ bool CompilerDriver::runMLIRPasses(
       // artifact (its key carries +winograd).
       if (winograd)
         mlir::hip::assignWinogradConfigs(
-            module, hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE") ? &llvm::errs()
-                                                               : nullptr);
+            module, layoutParams,
+            hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE") ? &llvm::errs()
+                                                       : nullptr);
       // HIPDNN_EP_ROCMLIR_DUMP_IR=hip: the hip MLIR after the ONNX->HIP head
       // and the rocMLIR fusion, as --dump-hip writes it.
       if (dump.kind == RocMlirDump::Kind::Hip)

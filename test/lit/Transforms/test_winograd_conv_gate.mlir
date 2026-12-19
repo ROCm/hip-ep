@@ -3,9 +3,10 @@
 
 // ============================================================================
 // TEST PURPOSE:
-// The gate of hip-winograd-conv for the two layouts: by default the rule for
-// channels-first rocMLIR convs (FIRST), with channels-last-gate the rule
-// fitted for the channels-last layout (LAST, WinogradGate.h).
+// The gate of hip-winograd-conv for the two layouts: by default the list for
+// channels-first rocMLIR convs (FIRST), with channels-last-gate the list of
+// the parameter set for the channels-last layout (LAST, layout-params=gfx1151,
+// ConvLayoutParams.cpp). A set without that list (none) keeps FIRST.
 //
 // Test cases:
 // 1. small      - both gates admit a small conv
@@ -17,7 +18,9 @@
 // ============================================================================
 
 // RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv | FileCheck %s --check-prefix=FIRST
-// RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv="channels-last-gate=true" | FileCheck %s --check-prefix=LAST
+// RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv="layout-params=gfx1151 channels-last-gate=true" | FileCheck %s --check-prefix=LAST
+// RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv="layout-params=gfx1151" | FileCheck %s --check-prefix=FIRST
+// RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv="layout-params=none channels-last-gate=true" | FileCheck %s --check-prefix=FIRST
 
 // FIRST-LABEL: func.func @small
 // FIRST-NOT: hip.conv

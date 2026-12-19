@@ -12,6 +12,8 @@
 #ifndef HIP_DIALECT_TRANSFORMS_ROCMLIRCHANNELSLAST_H
 #define HIP_DIALECT_TRANSFORMS_ROCMLIRCHANNELSLAST_H
 
+#include "hip/Dialect/Hip/Transforms/ConvLayoutParams.h"
+
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Support/LLVM.h"
 
@@ -54,25 +56,17 @@ struct RocMlirChannelsLastOptions {
   bool winogradStore = false;
   // Winograd convs continue chains: a hip.winograd_conv in the same shape
   // class that reads a channels-last candidate as its input, with C a
-  // multiple of 8 and at most this many channels, loads it [N, H, W, C]
-  // (input_nhwc) instead of ending the chain. Above the limit the reader
-  // refuses the tensor and it stays channels-first, as with 0 (off). The
-  // limit is per arch: the 8-channel vector load wins for few channels and
-  // loses for many. A Winograd reader has no problem key, so the row gate
-  // decides such an edge by its other kernels only.
-  int64_t winogradLoadMaxChannels = 0;
-  // The size part of the limit (WinogradNhwcLoadRule): a conv with more
-  // channels than winogradLoadMaxChannels still loads channels-last when
-  // its image has at most winogradLoadMaxPixels (H * W) and its filter
-  // fewer than winogradLoadMaxFilter (C * K) elements; on a small image the
-  // vector load wins for many channels too. 0: the channel limit alone.
-  int64_t winogradLoadMaxPixels = 0;
-  int64_t winogradLoadMaxFilter = 0;
-  // Off: the load is offered only behind a producer that is not a Winograd
-  // conv (a convolution kernel, directly or through carriers). On: behind
-  // any producer; the fitted rule is the same behind both, so the layout
-  // turns this on.
-  bool winogradLoadAnyProducer = false;
+  // multiple of 8 and a shape the rule's clause list admits, loads it
+  // [N, H, W, C] (input_nhwc) instead of ending the chain. A conv the rule
+  // does not admit refuses the tensor and it stays channels-first, as
+  // without a list (off). The list is per arch (ConvLayoutParams.h): the
+  // 8-channel vector load wins for few channels and on small images and
+  // loses for many channels on large ones. Unless the rule says
+  // behindWinograd, the load is offered only behind a producer that is not
+  // a Winograd conv (a convolution kernel, directly or through carriers). A
+  // Winograd reader has no problem key, so the row gate decides such an
+  // edge by its other kernels only.
+  WinogradLoadRule winogradLoad;
   // A hip.winograd_conv that reads a DepthToSpace source in place
   // (input_view "d2s", C % 8 == 0) takes the source channels-last: the conv
   // input's channels of one position are then contiguous in the source, one

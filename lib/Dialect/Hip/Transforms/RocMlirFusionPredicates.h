@@ -172,11 +172,12 @@ inline bool isSplitKEpilogueOp(Operation &op,
 }
 
 // Whether hip-winograd-conv's gate admits an fp16 3x3 stride-1 pad-1 conv of
-// this [N, inC, height, width] input and outC filters (WinogradConv.cpp),
-// with the gate of the channels-last layout when \p channelsLast. The other
-// eligibility checks of that pass are not part of the answer.
-bool winogradGateAdmits(int64_t inC, int64_t outC, int64_t height,
-                        int64_t width, bool channelsLast);
+// this [N, inC, height, width] input and outC filters (WinogradConv.cpp), by
+// the parameter set \p layoutParams names (ConvLayoutParams.h), with the
+// channels-last layout on when \p layoutOn. The other eligibility checks of
+// that pass are not part of the answer.
+bool winogradGateAdmits(StringRef layoutParams, int64_t inC, int64_t outC,
+                        int64_t height, int64_t width, bool layoutOn);
 
 // A static integer nearest upsample is a repeated read of the input: with
 // asymmetric coordinates and floor rounding, output o copies input o / scale.

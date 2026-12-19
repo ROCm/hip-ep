@@ -573,22 +573,17 @@ def RocMlirChannelsLastPass
     Option<"winogradStore", "winograd-store", "bool", /*default=*/"false",
            "A shape-class hip.winograd_conv read only by convolution kernels "
            "stores its result channels-last (output_nhwc)">,
-    Option<"winogradLoadMaxChannels", "winograd-load-max-channels", "int64_t",
-           /*default=*/"0",
-           "A shape-class hip.winograd_conv reads a channels-last tensor of "
-           "at most this many channels channels-last (input_nhwc); 0: never">,
-    Option<"winogradLoadAnyProducer", "winograd-load-any-producer", "bool",
-           /*default=*/"false",
-           "Offer the channels-last Winograd load behind a Winograd conv "
-           "too, not only behind other producers">,
-    Option<"winogradLoadMaxPixels", "winograd-load-max-pixels", "int64_t",
-           /*default=*/"0",
-           "Above winograd-load-max-channels the load is still taken when "
-           "H * W is at most this and C * K below "
-           "winograd-load-max-filter; 0: never">,
-    Option<"winogradLoadMaxFilter", "winograd-load-max-filter", "int64_t",
-           /*default=*/"0",
-           "The C * K bound of winograd-load-max-pixels">,
+    Option<"layoutParams", "layout-params", "std::string",
+           /*default=*/"\"none\"",
+           "The parameter set winograd-load=params reads: an arch name or a "
+           "key of the table in ConvLayoutParams.cpp">,
+    Option<"winogradLoad", "winograd-load", "std::string",
+           /*default=*/"\"off\"",
+           "The shape-class hip.winograd_conv ops that read a channels-last "
+           "tensor channels-last (input_nhwc): off; params, the load list "
+           "of layout-params; <channels>[:all], at most that many channels "
+           "behind a producer that is not a Winograd conv, with :all behind "
+           "any">,
     Option<"verbose", "verbose", "bool", /*default=*/"false",
            "Print the conv inputs that stay channels-first, by reason">,
     Option<"winogradViewLoad", "winograd-view-load", "bool",
@@ -762,10 +757,14 @@ def SplitConvOverConcatPass
            "admits alone">,
     Option<"splitWinograd", "split-winograd", "bool", /*default=*/"false",
            "With winograd, split the convs the Winograd gate admits too">,
+    Option<"layoutParams", "layout-params", "std::string",
+           /*default=*/"\"none\"",
+           "The parameter set of the Winograd gate (hip-winograd-conv's "
+           "layout-params)">,
     Option<"channelsLastGate", "channels-last-gate", "bool",
            /*default=*/"false",
-           "The Winograd gate is the one of the channels-last layout "
-           "(hip-winograd-conv's channels-last-gate)">,
+           "The channels-last layout is on (hip-winograd-conv's "
+           "channels-last-gate)">,
     Option<"verbose", "verbose", "bool", /*default=*/"false",
            "Print the number of convs split per function">
   ];
@@ -781,10 +780,12 @@ def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
     1, dilation 1, padding 1 on every side and group 1, and when the gate
     (isProfitable) says the Winograd kernel is faster: a channel/spatial-size
     heuristic without the band of large channel counts at small spatial
-    sizes, where the tuned rocMLIR conv wins. With `channels-last-gate` the
-    gate is the one fitted for the channels-last layout, where the rocMLIR
-    conv reads channels-last and the Winograd kernel has channels-last forms
-    (`WinogradGate.h`). A conv that reads an upsample,
+    sizes, where the tuned rocMLIR conv wins. The gate is data: the clause
+    lists of the parameter set that `layout-params` names
+    (`ConvLayoutParams.h`). With `channels-last-gate` the set's lists for
+    the channels-last layout are read, where the rocMLIR conv reads
+    channels-last and the Winograd kernel has channels-last forms; a set
+    without them keeps its channels-first gate. A conv that reads an upsample,
     transpose, reshape or slice is left alone: a rocMLIR conv reads those as
     views.
 
@@ -833,11 +834,15 @@ def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
     Option<"viewMinSpatial", "view-min-spatial", "int64_t", /*default=*/"0",
            "The smallest height x width of a d2s source (the channels-last "
            "layout's min-spatial)">,
+    Option<"layoutParams", "layout-params", "std::string",
+           /*default=*/"\"none\"",
+           "The parameter set of the gate: an arch name or a key of the "
+           "table in ConvLayoutParams.cpp; none: the set of an arch without "
+           "a fit">,
     Option<"channelsLastGate", "channels-last-gate", "bool",
            /*default=*/"false",
-           "The channels-last layout is on: the gate compares the Winograd "
-           "kernel with a channels-last rocMLIR conv "
-           "(winogradGateChannelsLast)">
+           "The channels-last layout is on: the gate reads the set's lists "
+           "for that layout">
   ];
   let dependentDialects = ["mlir::hip::HipDialect"];
 }

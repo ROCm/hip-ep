@@ -185,8 +185,11 @@ struct RocMlirFusionExtraOptions {
   /// hip-split-conv-over-concat: "" (the pass does not run), "direct" (it
   /// leaves the convs the Winograd gate admits alone) or "all".
   std::string concatSplit;
-  /// hip-winograd-conv's and hip-split-conv-over-concat's channels-last-gate:
-  /// the Winograd gate is the one fitted for the channels-last layout.
+  /// hip-winograd-conv's and hip-split-conv-over-concat's layout-params: the
+  /// parameter set of the Winograd gate (ConvLayoutParams.h).
+  std::string layoutParams = "none";
+  /// Their channels-last-gate: the channels-last layout is on, so the gate
+  /// reads the set's lists for that layout.
   bool winogradChannelsLastGate = false;
   /// The passes that can report what they did print it.
   bool verbose = false;
@@ -298,26 +301,18 @@ struct RocMlirFusionPipelineOptions
       llvm::cl::desc("With channels-last, shape-class Winograd convs store "
                      "channels-last"),
       llvm::cl::init(false)};
-  Option<int64_t> channelsLastWinogradLoadMaxChannels{
-      *this, "channels-last-winograd-load-max-channels",
-      llvm::cl::desc("With channels-last, shape-class Winograd convs load "
-                     "channels-last inputs of at most this many channels"),
-      llvm::cl::init(0)};
-  Option<bool> channelsLastWinogradLoadAnyProducer{
-      *this, "channels-last-winograd-load-any-producer",
-      llvm::cl::desc("With channels-last, Winograd convs load channels-last "
-                     "behind a Winograd conv too"),
-      llvm::cl::init(false)};
-  Option<int64_t> channelsLastWinogradLoadMaxPixels{
-      *this, "channels-last-winograd-load-max-pixels",
-      llvm::cl::desc("With channels-last, Winograd convs above the channel "
-                     "limit load channels-last when H * W is at most this"),
-      llvm::cl::init(0)};
-  Option<int64_t> channelsLastWinogradLoadMaxFilter{
-      *this, "channels-last-winograd-load-max-filter",
-      llvm::cl::desc("The C * K bound of "
-                     "channels-last-winograd-load-max-pixels"),
-      llvm::cl::init(0)};
+  Option<std::string> channelsLastLayoutParams{
+      *this, "channels-last-layout-params",
+      llvm::cl::desc("The parameter set channels-last-winograd-load=params "
+                     "reads (an arch name or a key of ConvLayoutParams.cpp)"),
+      llvm::cl::init("none")};
+  Option<std::string> channelsLastWinogradLoad{
+      *this, "channels-last-winograd-load",
+      llvm::cl::desc("With channels-last, the shape-class Winograd convs "
+                     "that load channels-last inputs: off, params, or "
+                     "<channels>[:all] (hip-rocmlir-channels-last's "
+                     "winograd-load)"),
+      llvm::cl::init("off")};
   Option<bool> channelsLastWinogradViewLoad{
       *this, "channels-last-winograd-view-load",
       llvm::cl::desc("With channels-last, a Winograd conv that reads a "

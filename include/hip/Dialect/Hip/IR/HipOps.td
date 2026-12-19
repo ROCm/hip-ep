@@ -907,8 +907,7 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
     channels-last, [N, H, W, C]: the kernel loads the 8 channels of a tile
     position with one vector load. The values are those of the
     channels-first load. `hip-rocmlir-channels-last` sets it on a reader of
-    a channels-last tensor (the load rule, winograd-load-max-channels and
-    winograd-load-max-pixels).
+    a channels-last tensor (the load rule, winograd-load).
 
     `input_view` (same conditions as `output_nhwc`, a channels-first input
     and output) says `input` is the source of a 2x view and the conv reads

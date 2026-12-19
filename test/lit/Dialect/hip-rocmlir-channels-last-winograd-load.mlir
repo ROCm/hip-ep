@@ -3,31 +3,31 @@
 
 // ============================================================================
 // TEST PURPOSE:
-// hip-rocmlir-channels-last with winograd-load-max-channels: a
+// hip-rocmlir-channels-last with winograd-load=<channels>: a
 // hip.winograd_conv in the shape class of the channels-last load instances
 // that reads a channels-last tensor of at most that many channels loads it
 // [N, H, W, C] (input_nhwc), so it continues a chain. Above the limit, or
 // with the option off, the tensor stays channels-first. The load is offered
 // behind a producer that is not a Winograd conv; behind a Winograd conv only
-// with winograd-load-any-producer.
+// with winograd-load=<channels>:all.
 //
 // Test cases:
 // 1. direct_wino - 1x1 conv kernel -> Winograd conv: the kernel stores NHWC,
 //                  the Winograd conv has input_nhwc
 // 2. wino_wino   - Winograd conv -> Winograd conv (with winograd-store):
-//                  channels-first by default; with any-producer output_nhwc
+//                  channels-first by default; with :all output_nhwc
 //                  on the first and input_nhwc on the second
 // 3. odd_height  - the reader is not in the shape class: unchanged
 // ============================================================================
 
 // RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv \
-// RUN:   --hip-rocmlir-fusion="channels-last-min-spatial=16 channels-last-accel-types=f16 channels-last-winograd-store=true channels-last-winograd-load-max-channels=64" \
+// RUN:   --hip-rocmlir-fusion="channels-last-min-spatial=16 channels-last-accel-types=f16 channels-last-winograd-store=true channels-last-winograd-load=64" \
 // RUN:   | hip-mlir-opt --split-input-file | FileCheck %s --check-prefixes=CHECK,DIRECT
 // RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv \
-// RUN:   --hip-rocmlir-fusion="channels-last-min-spatial=16 channels-last-accel-types=f16 channels-last-winograd-store=true channels-last-winograd-load-max-channels=64 channels-last-winograd-load-any-producer=true" \
+// RUN:   --hip-rocmlir-fusion="channels-last-min-spatial=16 channels-last-accel-types=f16 channels-last-winograd-store=true channels-last-winograd-load=64:all" \
 // RUN:   | hip-mlir-opt --split-input-file | FileCheck %s --check-prefixes=CHECK,ANY
 // RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv \
-// RUN:   --hip-rocmlir-fusion="channels-last-min-spatial=16 channels-last-accel-types=f16 channels-last-winograd-store=true channels-last-winograd-load-max-channels=56" \
+// RUN:   --hip-rocmlir-fusion="channels-last-min-spatial=16 channels-last-accel-types=f16 channels-last-winograd-store=true channels-last-winograd-load=56" \
 // RUN:   | FileCheck %s --check-prefix=OFF
 // RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv \
 // RUN:   --hip-rocmlir-fusion="channels-last-min-spatial=16 channels-last-accel-types=f16 channels-last-winograd-store=true" \

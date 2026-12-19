@@ -28,7 +28,7 @@
 #include "hip/debug_log.h"
 
 #include "RocMlirFusionPredicates.h"
-#include "hip/Dialect/Hip/Transforms/WinogradGate.h"
+#include "hip/Dialect/Hip/Transforms/ConvLayoutParams.h"
 
 #include <mlir/Dialect/Func/IR/FuncOps.h>
 #include <mlir/Dialect/Tensor/IR/Tensor.h>
@@ -59,13 +59,18 @@ bool isI64Array(ArrayAttr attr, ArrayRef<int64_t> want) {
 }
 
 // The gate: whether the Winograd kernel beats the rocMLIR conv for this fp16
-// shape (WinogradGate.h). \p channelsLast: the channels-last layout is on,
-// so the rocMLIR conv it compares with reads channels-last and the Winograd
-// kernel has its channels-last forms. Which instance runs an admitted conv is
-// the rule's choice (pickWinogradInstance, lib/Compiler).
-bool isProfitable(int64_t inC, int64_t outC, int64_t height, int64_t width,
-                  bool channelsLast) {
-  return winogradGate(inC, outC, height, width, channelsLast);
+// shape, by the clause lists of the arch's parameter set
+// (ConvLayoutParams.h). \p layoutOn: the channels-last layout is on. The
+// rocMLIR conv the Winograd kernel competes with is then taken to read
+// channels-last when both channel counts fill the 8-channel loads; a conv
+// without a channels-last form of either kernel is judged channels-first.
+// Which instance runs an admitted conv is the rule's choice
+// (pickWinogradInstance, lib/Compiler).
+bool isProfitable(const ConvLayoutParams &params, int64_t inC, int64_t outC,
+                  int64_t height, int64_t width, bool layoutOn) {
+  const bool channelsLast = layoutOn && inC % 8 == 0 && outC % 8 == 0;
+  return winogradGate(params, {inC, outC, height, width}, channelsLast,
+                      layoutOn);
 }
 
 // TEST ONLY (layout / Winograd measurements, not for merge): a per-shape
@@ -132,9 +137,10 @@ struct ViewReadKinds {
   bool linear = false; // a resize that is not a repeat view is a producer
   // The smallest height x width of a channels-last tensor (the layout's).
   int64_t minSpatial = 0;
-  // The pass's channels-last-gate option: the gate of the channels-last
-  // layout decides (carried here because the view analysis asks the gate
-  // about a view's producer).
+  // The pass's layout-params and channels-last-gate options: the parameter
+  // set of the gate, and whether the channels-last layout is on (carried
+  // here because the view analysis asks the gate about a view's producer).
+  const ConvLayoutParams *params = &convLayoutParamsNone();
   bool channelsLastGate = false;
 };
 
@@ -524,16 +530,18 @@ bool isEligible(ConvOp conv, const ViewReadKinds &kinds, ViewRead &view) {
   ArrayRef<int64_t> x = input.getShape(), w = weights.getShape();
   if (std::optional<bool> forced = forcedVerdict(x[1], w[0], x[2], x[3]))
     return *forced;
-  return isProfitable(x[1], w[0], x[2], x[3], kinds.channelsLastGate);
+  return isProfitable(*kinds.params, x[1], w[0], x[2], x[3],
+                      kinds.channelsLastGate);
 }
 
 } // namespace
 
-bool winogradGateAdmits(int64_t inC, int64_t outC, int64_t height,
-                        int64_t width, bool channelsLast) {
+bool winogradGateAdmits(StringRef layoutParams, int64_t inC, int64_t outC,
+                        int64_t height, int64_t width, bool layoutOn) {
   if (std::optional<bool> forced = forcedVerdict(inC, outC, height, width))
     return *forced;
-  return isProfitable(inC, outC, height, width, channelsLast);
+  return isProfitable(findConvLayoutParams(layoutParams), inC, outC, height,
+                      width, layoutOn);
 }
 
 namespace {
@@ -544,6 +552,7 @@ struct WinogradConvPass : public impl::WinogradConvPassBase<WinogradConvPass> {
   void runOnOperation() override {
     ViewReadKinds kinds = parseViewReadKinds(viewRead);
     kinds.minSpatial = viewMinSpatial;
+    kinds.params = &findConvLayoutParams(layoutParams);
     kinds.channelsLastGate = channelsLastGate;
     // Whether a conv reads a view is decided here; what it reads is matched
     // again when the conv is rewritten, because the rewrite of another conv

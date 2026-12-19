@@ -28,7 +28,8 @@ std::string text(const mlir::hip::WinogradConfig &c) {
 
 void expectPick(int64_t n, int64_t c, int64_t h, int64_t w, int64_t k,
                 const std::string &want) {
-  const std::string got = text(mlir::hip::pickWinogradInstance(n, c, k, h, w));
+  const std::string got = text(mlir::hip::pickWinogradInstance(
+      mlir::hip::findConvLayoutParams("gfx1151"), n, c, k, h, w));
   const std::string what =
       llvm::formatv("{0}x{1}x{2}x{3}->{4}: {5}", n, c, h, w, k, want).str();
   if (got == want) {

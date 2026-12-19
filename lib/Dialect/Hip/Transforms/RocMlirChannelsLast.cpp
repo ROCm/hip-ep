@@ -31,7 +31,6 @@
 #include "hip/Dialect/Hip/IR/HipConstantData.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
-#include "hip/Dialect/Hip/Transforms/WinogradGate.h"
 
 #include <mlir/Dialect/Arith/IR/Arith.h>
 #include <mlir/Dialect/Func/IR/FuncOps.h>
@@ -280,15 +279,14 @@ bool isProducer(Operation *op, unsigned index, const KernelIndex &kernels,
 // set, channels-last: `use` is its input, the conv is in the shape class of
 // the channels-last load instances (a bias, an even H and W, K a multiple of
 // 8, no residual), and C is a multiple of 8 (the load is 8 channels wide)
-// and inside the load rule (winogradNhwcLoadAdmits: at most
-// winogradLoadMaxChannels, or a small image, winogradLoadMaxPixels and
-// winogradLoadMaxFilter). The rule is the Winograd layout choice: the vector
-// load wins for few channels and on small images and loses for many
-// channels on large ones (the per-arch values are fitted from timings; 0 is
-// off). Unless winogradLoadAnyProducer, the tensor must also not come from a
-// Winograd conv, directly or through carriers. A conv that reads a view's
-// source in place has its own rule (winogradViewLoad). Returns why the conv
-// refuses the tensor, null when it takes it.
+// and the load rule admits the shape (options.winogradLoad, the clause list
+// of the arch's parameter set). The rule is the Winograd layout choice: the
+// vector load wins for few channels and on small images and loses for many
+// channels on large ones (the lists are fitted from timings; no list is
+// off). Unless the rule says behindWinograd, the tensor must also not come
+// from a Winograd conv, directly or through carriers. A conv that reads a
+// view's source in place has its own rule (winogradViewLoad). Returns why the
+// conv refuses the tensor, null when it takes it.
 const char *winogradLoadRefusal(WinogradConvOp conv, OpOperand &use,
                                 const RocMlirChannelsLastOptions &options) {
   if (&use != &conv.getInputMutable())
@@ -307,9 +305,9 @@ const char *winogradLoadRefusal(WinogradConvOp conv, OpOperand &use,
       return "view source channels not a multiple of 32";
     return nullptr;
   }
-  if (options.winogradLoadMaxChannels <= 0)
+  if (!options.winogradLoad.list)
     return "channels-last load off";
-  if (!options.winogradLoadAnyProducer) {
+  if (!options.winogradLoad.behindWinograd) {
     Value root = use.get();
     while (Operation *def = root.getDefiningOp()) {
       Value carried = carrierInput(def);
@@ -331,10 +329,8 @@ const char *winogradLoadRefusal(WinogradConvOp conv, OpOperand &use,
   const int64_t channels = in.getDimSize(1);
   if (channels % 8 != 0)
     return "channels not a multiple of 8";
-  if (!winogradNhwcLoadAdmits(
-          {options.winogradLoadMaxChannels, options.winogradLoadMaxPixels,
-           options.winogradLoadMaxFilter},
-          channels, weights.getDimSize(0), in.getDimSize(2), in.getDimSize(3)))
+  if (!options.winogradLoad.admits({channels, weights.getDimSize(0),
+                                    in.getDimSize(2), in.getDimSize(3)}))
     return "channels above the load limit";
   if (!WinogradConvOp::isResidualClass(true, in.getDimSize(2), in.getDimSize(3),
                                        weights.getDimSize(0)))
@@ -831,10 +827,8 @@ public:
     options.padCarrier = padCarrier;
     options.resizeCarrier = resizeCarrier;
     options.poolCarrier = poolCarrier;
-    options.winogradLoadMaxChannels = winogradLoadMaxChannels;
-    options.winogradLoadAnyProducer = winogradLoadAnyProducer;
-    options.winogradLoadMaxPixels = winogradLoadMaxPixels;
-    options.winogradLoadMaxFilter = winogradLoadMaxFilter;
+    options.winogradLoad =
+        winogradLoadRule(findConvLayoutParams(layoutParams), winogradLoad);
     options.winogradViewLoad = winogradViewLoad;
     options.verbose = verbose;
     options.commuteViews = commuteViews;
