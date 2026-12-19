@@ -27,6 +27,16 @@ the head and on `main`.
 - Which branch Copilot reads the instructions from (the pull request's head or its
   base) is not confirmed yet. Until the first review shows it, do not assume that a
   PR editing the instructions is reviewed under the edited version.
+- Copilot reviews a pull request once: when it is opened as ready for review or
+  marked ready. Drafts are not reviewed. New pushes do not trigger another review
+  (the ruleset's "review new pushes" option is off), because a rebase or a `main`
+  merge would otherwise re-review the full diff of every PR in a stack, repeat
+  comments that were already addressed, and spend tokens on unchanged code.
+- To review an updated diff, the author or a reviewer re-requests a review from
+  Copilot in the pull request's **Reviewers** list. Do this after a substantive
+  change, not after a rebase or a `main` merge that leaves the PR's own diff
+  unchanged. In a stack, keep the PRs above the one under review as drafts until
+  they are next.
 - Copilot is a reviewer for the repository's Copilot settings, not a required
   check. Copilot comments cannot block a merge.
 - AI review may comment but must not approve. Only a human reviewer approves a
