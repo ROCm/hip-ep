@@ -105,6 +105,25 @@ def test_import_rejects_input_mutation():
         import_mlir(Mutate(), (torch.ones(3),))
 
 
+@pytest.mark.skipif(
+    importlib.util.find_spec("torch_mlir") is None, reason="requires torch-mlir"
+)
+@pytest.mark.parametrize(
+    "module, example, op",
+    [
+        (torch.nn.LayerNorm(8), torch.ones(2, 4, 8), "torch.aten.native_layer_norm"),
+        (torch.nn.GroupNorm(4, 8), torch.ones(2, 8, 5), "torch.aten.native_group_norm"),
+    ],
+)
+def test_import_keeps_norms_whole(module, example, op):
+    # A decomposed norm needs FP64 sums that hip-ep cannot run, so the importer
+    # leaves the op for hip-ep to lower.
+    assembly, _ = import_mlir(module.eval(), (example,))
+    text = assembly.decode()
+    assert op in text
+    assert "var_mean" not in text and "f64" not in text
+
+
 def _exported(module):
     return torch.export.export(
         module, (torch.ones(2, 3),), strict=False

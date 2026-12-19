@@ -88,7 +88,14 @@ def import_mlir(module, example_inputs):
     # Export supplies the calling convention. torch-mlir owns graph conversion.
     # Decomposing here, not inside torch-mlir, exposes the in-place state
     # updates that functionalization turns into extra graph results.
-    legal_ops = ["aten.scaled_dot_product_attention"]
+    # Ops hip-ep lowers whole. Left undecomposed they reach its lowerings as one
+    # op; decomposed, a norm turns into FP64 sums and divisions that hip-ep has
+    # no kernel for.
+    legal_ops = [
+        "aten.scaled_dot_product_attention",
+        "aten.native_layer_norm",
+        "aten.native_group_norm",
+    ]
     program = torch.export.export(
         module, tuple(example_inputs), strict=False
     ).run_decompositions(get_decomposition_table(legal_ops))
