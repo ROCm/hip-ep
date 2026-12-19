@@ -131,6 +131,7 @@ func.decl pure @hip_decoder_qualified_f32_wide_qkv(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f32_wide_ffn(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f32_block_pair_columns(%format: index) -> (i1)
 func.decl pure @hip_decoder_wide_tile(%format: index) -> (i1)
+func.decl pure @hip_decoder_cached_block_scale(%format: index) -> (i1)
 
 // One F16 row column per wave for every decoder: the paired-row preference
 // was slower on Strix Halo (T47 W2: 168 points, rule on / off 1.08).
@@ -457,6 +458,13 @@ func.def public pure inline @hip_matmul_f32_iq_pair(%format: index, %n: index, %
 func.def public pure inline @hip_matmul_f32_wide_decoder(%format: index) -> (i1) {
   %wide = func.call pure @hip_decoder_wide_tile(%format) : (index) -> (i1)
   func.return %wide : i1
+}
+
+// The 128x64 F32 tile reuses one decoded block scale across a block's eight
+// K32 groups for the decoders that declare it (cached_block_scale).
+func.def public pure inline @hip_matmul_f32_cached_block_scale(%format: index) -> (i1) {
+  %cached = func.call pure @hip_decoder_cached_block_scale(%format) : (index) -> (i1)
+  func.return %cached : i1
 }
 
 func.def public pure inline @hip_prefer_wide_iq(%format: index, %n: index, %k: index) -> (i1) {

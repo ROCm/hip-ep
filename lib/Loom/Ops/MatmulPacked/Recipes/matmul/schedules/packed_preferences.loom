@@ -5,6 +5,7 @@
 // still apply. All results specialize away before host launch export.
 
 func.decl pure @hip_has_paired_row_decoder(%format: index) -> (i1)
+func.decl pure @hip_decoder_cached_block_scale(%format: index) -> (i1)
 
 // Two columns per wave share activation loads for large projections of
 // decoders with a paired-row decoder. Smaller projections keep more waves.
@@ -79,6 +80,13 @@ func.def public pure inline @hip_matmul_grouped_scale_long_row(%n: index, %block
 func.def public pure inline @hip_matmul_f32_wide_decoder(%format: index) -> (i1) {
   %yes = scalar.constant true : i1
   func.return %yes : i1
+}
+
+// The 128x64 F32 tile reuses one decoded block scale across a block's eight
+// K32 groups for the decoders that declare it (cached_block_scale).
+func.def public pure inline @hip_matmul_f32_cached_block_scale(%format: index) -> (i1) {
+  %cached = func.call pure @hip_decoder_cached_block_scale(%format) : (index) -> (i1)
+  func.return %cached : i1
 }
 
 // No square32 table choice yields to the built-in schedule on this target.
