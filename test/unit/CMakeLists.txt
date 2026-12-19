@@ -240,6 +240,7 @@ if(ENABLE_ROCMLIRTRITON)
       "test-rocmlir-target;test_rocmlir_target.cpp;RocMlirTargetUnit"
       "test-rocmlir-settings;test_rocmlir_settings.cpp;RocMlirSettingsUnit"
       "test-winograd-rule;test_winograd_rule.cpp;WinogradRuleUnit"
+      "test-winograd-gate;test_winograd_gate.cpp;WinogradGateUnit"
       "test-rocmlir-problem-key;test_rocmlir_problem_key.cpp;RocMlirProblemKeyUnit"
       "test-rocmlir-channels-last-gate;test_rocmlir_channels_last_gate.cpp;RocMlirChannelsLastGateUnit"
       "test-rocmlir-channels-last;test_rocmlir_channels_last.cpp;RocMlirChannelsLastUnit")

@@ -197,7 +197,10 @@ of the layout switch. The gate below still decides on the conv's own shape.
 The gate (`isProfitable` in `lib/Dialect/Hip/Transforms/WinogradConv.cpp`)
 decides whether Winograd beats the tuned rocMLIR conv: a channel/spatial-size
 heuristic for NCHW fp16, minus the band of both channel counts at least 511
-with a spatial side of at most 32. There is no accuracy gate: on real inputs
+with a spatial side of at most 32. With the channels-last layout on, the
+pass option `channels-last-gate` selects the rule fitted for that layout
+(`WinogradGate.h`, [rocmlir-channels-last.md](rocmlir-channels-last.md));
+`WinogradGateUnit` checks both rules. There is no accuracy gate: on real inputs
 Winograd moves model outputs by about as much as any other exact fp16 conv
 path.
 

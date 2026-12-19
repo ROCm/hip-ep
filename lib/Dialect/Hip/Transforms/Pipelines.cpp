@@ -679,6 +679,7 @@ void mlir::hip::addRocMlirFusionAnchorPasses(
     SplitConvOverConcatPassOptions splitOptions;
     splitOptions.winograd = winograd;
     splitOptions.splitWinograd = extra.concatSplit == "all";
+    splitOptions.channelsLastGate = extra.winogradChannelsLastGate;
     splitOptions.verbose = extra.verbose;
     pm.addNestedPass<func::FuncOp>(createSplitConvOverConcatPass(splitOptions));
   }
@@ -686,6 +687,7 @@ void mlir::hip::addRocMlirFusionAnchorPasses(
     WinogradConvPassOptions winogradOptions;
     winogradOptions.viewRead = extra.winogradViewRead;
     winogradOptions.viewMinSpatial = extra.winogradViewMinSpatial;
+    winogradOptions.channelsLastGate = extra.winogradChannelsLastGate;
     pm.addNestedPass<func::FuncOp>(createWinogradConvPass(winogradOptions));
   }
   pm.addNestedPass<func::FuncOp>(createRocMlirMaxPoolAsViewsPass());
@@ -777,6 +779,10 @@ void mlir::hip::buildRocMlirFusionPipeline(
       options.channelsLastWinogradLoadMaxChannels;
   channelsLast.winogradLoadAnyProducer =
       options.channelsLastWinogradLoadAnyProducer;
+  channelsLast.winogradLoadMaxPixels =
+      options.channelsLastWinogradLoadMaxPixels;
+  channelsLast.winogradLoadMaxFilter =
+      options.channelsLastWinogradLoadMaxFilter;
   channelsLast.winogradViewLoad = options.channelsLastWinogradViewLoad;
   channelsLast.resizeCarrier = options.channelsLastResizeCarrier;
   channelsLast.poolCarrier = options.channelsLastPoolCarrier;

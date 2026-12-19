@@ -35,13 +35,14 @@ switch; set, it takes that value (`0` turns the part off).
 |---|---|---|
 | KYXC filters | `HIPDNN_EP_ROCMLIR_KYXC` | a reader of a channels-last tensor takes its constant filter OHWI |
 | Winograd store | `HIPDNN_EP_WINOGRAD_NHWC` | a Winograd conv that only convolutions read stores channels-last |
-| Winograd load | `HIPDNN_EP_WINOGRAD_NHWC_LOAD=<channels>[:all]` | a Winograd conv loads a channels-last input |
+| Winograd gate | `HIPDNN_EP_WINOGRAD_LAYOUT_GATE` | Winograd or rocMLIR conv is decided by the rule fitted for this layout |
+| Winograd load | `HIPDNN_EP_WINOGRAD_NHWC_LOAD` (`default`, `0`, or `<channels>[:all]`: a channel limit alone, with `:all` behind Winograd producers too) | a Winograd conv loads a channels-last input |
 | carriers | `HIPDNN_EP_ROCMLIR_CL_CARRIERS=pad,resize,pool,view` | ops that keep a chain going |
 | view reads | `HIPDNN_EP_WINOGRAD_VIEW=d2s,up2[,linear]` | a Winograd conv reads the source of a view in place |
 | concat split | `HIPDNN_EP_ROCMLIR_CONCAT_SPLIT=direct|all` | a conv of a two-input concat runs as one conv per input |
 
 The artifact target records the setting and every part that is on
-(`+cl=...+kyxc+wnhwc+wload=48+clc=pad.resize.pool.view+wview=d2s.up2+csplit=all`).
+(`+cl=...+kyxc+wnhwc+wgate+wload=48.2704.262144.any+clc=pad.resize.pool.view+wview=d2s.up2+csplit=all`).
 
 ## Which tensors are stored channels-last
 
@@ -78,12 +79,24 @@ the same bytes as before and adds no copy.
 
 - **Store**: a Winograd conv in the class above stores `[N, H, W, K]` with one
   vector store per pixel (`output_nhwc`).
+- **Gate**: with the layout on, `hip-winograd-conv` decides between the
+  Winograd kernel and the rocMLIR conv with the rule fitted for this layout
+  (`winogradGateChannelsLast` in `WinogradGate.h`), because both sides
+  change: the rocMLIR conv reads channels-last with a KYXC filter, and the
+  Winograd kernel has channels-last forms only for an even H and W. Against
+  the rule without the layout: channel counts of 128 to 510 are Winograd at
+  every even size; 511 channels and above are direct at every size; a conv
+  with at most 32 output tiles, and an odd-sided conv with a side of at most
+  36, are direct. The rule is fitted per arch (gfx1151); another arch keeps
+  the rule without the layout.
 - **Load**: a Winograd conv in the class loads `[N, H, W, C]` with one vector
-  load per tile position (`input_nhwc`) when C is a multiple of 8 and at most
-  the limit (48, fitted: the vector load is faster up to there and slower
-  above), **and the tensor's producer, through carriers, is not a Winograd
-  conv**: a Winograd conv feeding a Winograd conv is faster channels-first on
-  both sides.
+  load per tile position (`input_nhwc`) when C is a multiple of 8 and inside
+  the load rule (`WinogradNhwcLoadRule`, fitted per arch): at most 48
+  channels at every size, and above that when the image has at most 52 x 52
+  pixels and C x K is below 2^18. The vector load does fewer loads, but on a
+  large image with many channels the loads of neighbouring tiles fall on
+  different cache lines and it is slower than the channels-first row loads.
+  The rule is the same behind a rocMLIR conv and behind a Winograd conv.
 - **View reads** (`hip-winograd-conv`, see [winograd-conv.md](winograd-conv.md)):
   a conv behind a nearest 2x upsample reads the upsample's source in place; a
   conv behind a DepthToSpace (blocksize 2, DCR) reads the DepthToSpace source

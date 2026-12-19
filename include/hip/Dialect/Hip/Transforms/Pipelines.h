@@ -185,6 +185,9 @@ struct RocMlirFusionExtraOptions {
   /// hip-split-conv-over-concat: "" (the pass does not run), "direct" (it
   /// leaves the convs the Winograd gate admits alone) or "all".
   std::string concatSplit;
+  /// hip-winograd-conv's and hip-split-conv-over-concat's channels-last-gate:
+  /// the Winograd gate is the one fitted for the channels-last layout.
+  bool winogradChannelsLastGate = false;
   /// The passes that can report what they did print it.
   bool verbose = false;
 };
@@ -305,6 +308,16 @@ struct RocMlirFusionPipelineOptions
       llvm::cl::desc("With channels-last, Winograd convs load channels-last "
                      "behind a Winograd conv too"),
       llvm::cl::init(false)};
+  Option<int64_t> channelsLastWinogradLoadMaxPixels{
+      *this, "channels-last-winograd-load-max-pixels",
+      llvm::cl::desc("With channels-last, Winograd convs above the channel "
+                     "limit load channels-last when H * W is at most this"),
+      llvm::cl::init(0)};
+  Option<int64_t> channelsLastWinogradLoadMaxFilter{
+      *this, "channels-last-winograd-load-max-filter",
+      llvm::cl::desc("The C * K bound of "
+                     "channels-last-winograd-load-max-pixels"),
+      llvm::cl::init(0)};
   Option<bool> channelsLastWinogradViewLoad{
       *this, "channels-last-winograd-view-load",
       llvm::cl::desc("With channels-last, a Winograd conv that reads a "

@@ -61,11 +61,17 @@ struct RocMlirChannelsLastOptions {
   // loses for many. A Winograd reader has no problem key, so the row gate
   // decides such an edge by its other kernels only.
   int64_t winogradLoadMaxChannels = 0;
-  // The load is offered only behind a producer that is not a Winograd conv
-  // (a convolution kernel, directly or through carriers): there the vector
-  // load is faster than the channels-first row loads, while a Winograd conv
-  // feeding a Winograd conv is faster channels-first on both sides. On: any
-  // producer (for measurements).
+  // The size part of the limit (WinogradNhwcLoadRule): a conv with more
+  // channels than winogradLoadMaxChannels still loads channels-last when
+  // its image has at most winogradLoadMaxPixels (H * W) and its filter
+  // fewer than winogradLoadMaxFilter (C * K) elements; on a small image the
+  // vector load wins for many channels too. 0: the channel limit alone.
+  int64_t winogradLoadMaxPixels = 0;
+  int64_t winogradLoadMaxFilter = 0;
+  // Off: the load is offered only behind a producer that is not a Winograd
+  // conv (a convolution kernel, directly or through carriers). On: behind
+  // any producer; the fitted rule is the same behind both, so the layout
+  // turns this on.
   bool winogradLoadAnyProducer = false;
   // A hip.winograd_conv that reads a DepthToSpace source in place
   // (input_view "d2s", C % 8 == 0) takes the source channels-last: the conv
