@@ -322,26 +322,41 @@ class ScalarLowering : public OpConversionPattern<TorchOp> {
     const bool widenHalf =
         element.isF16() && (std::is_same_v<TorchOp, Torch::AtenDivScalarOp> ||
                             std::is_same_v<TorchOp, Torch::AtenMulScalarOp>);
-    const bool promoteInt = source.isSignlessInteger(64) && element.isF32() &&
-                            std::is_same_v<TorchOp, Torch::AtenMulScalarOp>;
+    // An INT32 add, subtract or multiply by a constant runs widened to INT64
+    // and narrows again: there are no INT32 kernels, and the INT64 result
+    // wraps to the same low 32 bits.
+    const bool narrow32 =
+        source.isSignlessInteger(32) && element == source &&
+        (std::is_same_v<TorchOp, Torch::AtenAddScalarOp> ||
+         std::is_same_v<TorchOp, Torch::AtenSubScalarOp> ||
+         std::is_same_v<TorchOp, Torch::AtenMulScalarOp>);
+    const bool promoteInt =
+        source.isSignlessInteger(64) && element.isF32() &&
+        (std::is_same_v<TorchOp, Torch::AtenMulScalarOp> ||
+         std::is_same_v<TorchOp, Torch::AtenDivScalarOp>);
     // INT64 has a subtraction kernel but no addition one, and x + c is exactly
     // x - (-c) in two's complement, so an integer add runs as that subtraction.
-    const bool integerAdd = std::is_same_v<TorchOp, Torch::AtenAddScalarOp> &&
-                            source.isSignlessInteger(64) &&
-                            element.isSignlessInteger(64);
-    const bool integerSub = std::is_same_v<TorchOp, Torch::AtenSubScalarOp> &&
-                            source.isSignlessInteger(64) &&
-                            element.isSignlessInteger(64);
-    const bool integerMul = std::is_same_v<TorchOp, Torch::AtenMulScalarOp> &&
-                            source.isSignlessInteger(64) &&
-                            element.isSignlessInteger(64);
+    const bool integerAdd =
+        std::is_same_v<TorchOp, Torch::AtenAddScalarOp> &&
+        ((source.isSignlessInteger(64) && element.isSignlessInteger(64)) ||
+         narrow32);
+    const bool integerSub =
+        std::is_same_v<TorchOp, Torch::AtenSubScalarOp> &&
+        ((source.isSignlessInteger(64) && element.isSignlessInteger(64)) ||
+         narrow32);
+    const bool integerMul =
+        std::is_same_v<TorchOp, Torch::AtenMulScalarOp> &&
+        ((source.isSignlessInteger(64) && element.isSignlessInteger(64)) ||
+         narrow32);
     if ((!promoteInt && source != element) ||
         (!widenHalf && !integerAdd && !integerSub && !integerMul &&
          !element.isF32()))
       return rewriter.notifyMatchFailure(op,
                                          "unsupported scalar arithmetic dtype");
 
-    Type arithmeticType = widenHalf ? Type(rewriter.getF32Type()) : element;
+    Type arithmeticType = widenHalf ? Type(rewriter.getF32Type())
+                          : narrow32 ? Type(rewriter.getI64Type())
+                                     : element;
     TypedAttr scalar;
     if (integerAdd) {
       auto integer =
@@ -386,6 +401,12 @@ class ScalarLowering : public OpConversionPattern<TorchOp> {
     Value context = *ctxOrFailure;
     input = packing->pack(rewriter, loc, input);
     const auto &shape = packing->shape;
+    if (narrow32)
+      input = hip::CastOp::create(
+                  rewriter, loc, context, input,
+                  hip::pytorch::emptyLike(rewriter, loc, input, arithmeticType),
+                  rewriter.getI64IntegerAttr(hip::pytorch::kCastInt64))
+                  ->getResult(0);
     if (widenHalf || promoteInt) {
       // Preserve the scalar's FP32 value until the FP16 result is rounded.
       Value floatInput =
@@ -415,6 +436,12 @@ class ScalarLowering : public OpConversionPattern<TorchOp> {
                    rewriter.getI64IntegerAttr(hip::pytorch::kCastFloat16))
                    ->getResult(0);
     }
+    if (narrow32)
+      result = hip::CastOp::create(
+                   rewriter, loc, context, result,
+                   hip::pytorch::emptyLike(rewriter, loc, result, element),
+                   rewriter.getI64IntegerAttr(hip::pytorch::kCastInt32))
+                   ->getResult(0);
     rewriter.replaceOp(op, packing->restore(rewriter, loc, result, resultType));
     return success();
   }
