@@ -1439,6 +1439,48 @@ class TestConvWinogradViewReadNhwcSource:
         print(f"d2s view read (channels-last source) against the plain flow: rel_l2 {rel:.3e}")
         assert rel <= 3e-3, f"rel_l2 {rel:.3e}"
 
+    @pytest.mark.parametrize(
+        "cin,c,k,hs,ws,n",
+        [
+            (16, 64, 64, 36, 42, 1),  # C a multiple of 16
+            (16, 80, 80, 36, 42, 1),  # C % 16 == 8: the any-C instance
+            (16, 40, 72, 10, 14, 1),  # a small image, half channel and K blocks
+            (16, 128, 1000, 12, 12, 12),  # N * C * K >= 1.5M: the 8-wave instance
+        ],
+    )
+    def test_packed_source_matches_nhwc_source(self, model_runner, monkeypatch, tmp_path, cin, c, k, hs, ws, n):
+        """The view read from a packed source: with HIPDNN_EP_WINOGRAD_NHWC=0 the Winograd producer stores
+        channels-first, and the conv behind the DepthToSpace reads that source in place (input_view d2s, no
+        input_nhwc). It forms the same operands as from the channels-last source, so the two are bitwise equal."""
+        model, x = _make_d2s_chain_model(cin, c, k, hs, ws, False, n=n)
+        monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "force:4")
+        monkeypatch.setenv("HIPDNN_EP_WINOGRAD_VIEW", "d2s")
+        outputs = {}
+        for store in ("0", "1"):
+            dump_dir = tmp_path / f"ir_{store}"
+            dump_dir.mkdir(exist_ok=True)
+            monkeypatch.setenv("HIPDNN_EP_WINOGRAD_NHWC", store)
+            monkeypatch.setenv("HIPDNN_EP_IR_DUMP_PATH", str(dump_dir / "ir.mlir"))
+            monkeypatch.setenv("HIPDNN_EP_IR_DUMP_AFTER_ONLY", "1")
+            name = f"d2s_packed_{store}_{c}_{k}_{hs}x{ws}"
+            actual, expected = model_runner.run_sample(model, [x], name=name)
+            compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
+            ir = "".join(p.read_text(encoding="utf-8", errors="replace") for p in sorted(dump_dir.glob("*.mlir")))
+            sections = [s for s in ir.split("// IR Dump After") if "hip.winograd_conv(" in s]
+            ops = _WINOGRAD_OP.findall(sections[-1]) if sections else []
+            outputs[store] = (actual[0], ops)
+        packed, nhwc = outputs["0"], outputs["1"]
+        if len(packed[1]) < 2 and not _winograd_required():
+            pytest.skip("the producer is not a Winograd conv in the compiled IR")
+        readers = [op for op in packed[1] if 'input_view = "d2s"' in op]
+        assert len(readers) == 1 and "input_nhwc" not in readers[0], packed[1]
+        assert not any("output_nhwc = true" in op for op in packed[1]), packed[1]
+        assert sum('input_view = "d2s"' in op and "input_nhwc = true" in op for op in nhwc[1]) == 1, nhwc[1]
+        assert np.array_equal(packed[0], nhwc[0]), (
+            f"packed-source view read differs from the channels-last source: max abs "
+            f"{np.abs(packed[0].astype(np.float64) - nhwc[0].astype(np.float64)).max():.3e}"
+        )
+
     def test_graph_input_source_is_not_read_in_place(self, model_runner, monkeypatch, tmp_path):
         """A DepthToSpace of a tensor no conv produced cannot be stored channels-last: the conv behind it stays as
         it is (from a packed source the view read costs twice the loads)."""

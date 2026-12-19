@@ -117,6 +117,9 @@ struct winograd_rt_post {
 // bias takes the general instance (a zero bias would turn -0 into +0).
 template <class T> struct winograd_cls_bias {
   using type = T;
+  // The value depends on the K row alone (the channels-last store relies on
+  // it).
+  static constexpr bool per_k_row = true;
   const T *p;
   __device__ T operator[](array<index_int, 4> i) const { return p[i[1]]; }
 };

@@ -817,6 +817,17 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
   const bool v_wok2 = (2 >= v_j0 and 2 < v_j1);
   const bool v_wok3 = (3 >= v_j0 and 3 < v_j1);
 
+  // OUT_NHWC: the byte offset of the lane's tile in the output, the one
+  // per-lane value the store after the channel loop needs. Formed here, it
+  // is the only tile value that stays live across the loop for the store
+  // (formed at the store, n_idx, th_idx and tw_idx would all stay live).
+  uint32_t out_tile_off = 0;
+  if constexpr (OUT_NHWC)
+    out_tile_off =
+        (n_idx * out_shape.strides[0] + 2 * th_idx * out_shape.strides[2] +
+         2 * tw_idx * out_shape.strides[3]) *
+        sizeof(typename Output::type);
+
   // c-block range for this wave (= [0, cblocks) when SK=1; partitioned
   // round-robin across the SK waves of an NT-group when SK>1).
   const index_int cb_per_part = (cblocks + SK - 1) / SK;
@@ -947,25 +958,44 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
           // phase, its columns 1 and 3 (x phase 0) S's columns tw and
           // tw + 1 of plane 0: one b32 per plane, row and channel, 32 loads
           // per chunk as in the packed path.
+          //
+          // The offset of a load is the lane's part (its tile, its first
+          // channel of the chunk and the tile row: 4 values) plus a part
+          // that is the same on every lane (the phase's plane block, the
+          // channel within the chunk, the column), passed as the load's
+          // scalar offset: the 64 loads need no per-lane offset of their
+          // own. A lane offset that is loaded is never negative (the guard
+          // covers column tw - 1 = -1; row th - 1 = -1 is outside H), as
+          // the range check of the descriptor needs.
           array<array<array<array<uint32_t, 2>, 4>, 8>, v_chunks> raw;
           repeat_c<v_chunks>([&](auto vc_val) {
             constexpr index_int vc = vc_val;
+            const index_int c0 = c_base + vc * 16 + c_off;
+            const int32_t lane_off =
+                src_off + static_cast<int32_t>(c0 * x_sh[1]) * sizeof(half);
+            // The channels of the chunk below C: ci < c_left.
+            const int32_t c_left =
+                static_cast<int32_t>(in_c) - static_cast<int32_t>(c0);
+            array<int32_t, 4> row_off;
+            repeat_c<4>([&](auto i) {
+              row_off[i] = (nt_active and hi[i])
+                               ? lane_off + static_cast<int>(src_row[i]) * sh_b
+                               : oob_byte;
+            });
             repeat_c<8>([&](auto ci_val) {
-              const index_int c = c_base + vc * 16 + c_off + ci_val;
-              const bool active = nt_active and (C16 or c < in_c);
+              constexpr int32_t ci = ci_val;
+              const bool active = C16 or ci < c_left;
               repeat_c<4>([&](auto i) {
                 constexpr index_int y_phase = (index_int{i} + 1) & 1;
                 repeat_c<2>([&](auto x_phase) {
                   const index_int plane =
-                      (y_phase * 2 + index_int{x_phase}) * in_c + c;
-                  const int32_t off =
-                      src_off +
+                      (y_phase * 2 + index_int{x_phase}) * in_c + ci;
+                  const int32_t plane_off =
                       static_cast<int32_t>(plane * x_sh[1]) * sizeof(half) +
-                      static_cast<int>(src_row[i]) * sh_b +
                       (index_int{x_phase} == 0 ? 2 : 0);
                   raw[vc][ci_val][i][x_phase] =
                       __builtin_amdgcn_raw_buffer_load_b32(
-                          x_rsrc, (active and hi[i]) ? off : oob_byte, 0, 0);
+                          x_rsrc, active ? row_off[i] : oob_byte, plane_off, 0);
                 });
               });
             });
@@ -1460,10 +1490,15 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
     const index_int k_cont = k_own;
 #endif
     const bool k_ok = k_cont < out_c;
+    // The extra inputs of this store are read per K row only (the bias), so
+    // no tile value but out_tile_off is needed here.
+    static_assert((std::remove_reference_t<Inputs>::per_k_row and ...),
+                  "the channels-last store reads its extra inputs per K row");
+    // The lane's 8 K values of the tile's first pixel; pixel (i, j) is a
+    // step that is the same on every lane, the store's scalar offset.
+    const uint32_t voff = out_tile_off + k_cont * sk * sizeof(out_type);
     repeat_c<2>([&](auto i) {
       repeat_c<2>([&](auto j) {
-        const index_int h_out = 2 * th_idx + index_int{i};
-        const index_int w_out = 2 * tw_idx + index_int{j};
         auto in_vec8 = [&](const auto &inp) {
           vec<std::remove_reference_t<decltype(inp[array<index_int, 4>{}])>, 8>
               iv;
@@ -1472,8 +1507,7 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
             // Rows past K (a half block) read a valid row; never stored.
             if (k >= out_c)
               k = out_c - 1;
-            iv[index_int{ki}] =
-                inp[array<index_int, 4>{n_idx, k, h_out, w_out}];
+            iv[index_int{ki}] = inp[array<index_int, 4>{0, k, 0, 0}];
           });
           return iv;
         };
@@ -1486,11 +1520,11 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
         const vec<out_type, 8> rows = packed;
 #endif
         if (k_ok) {
-          const uint32_t voff =
-              (n_idx * sn + k_cont * sk + h_out * sh + w_out * sw) *
-              sizeof(out_type);
+          const uint32_t soff =
+              (index_int{i} * sh + index_int{j} * sw) * sizeof(out_type);
           __builtin_amdgcn_raw_buffer_store_b128(
-              __builtin_bit_cast(vec<uint32_t, 4>, rows), out_rsrc, voff, 0, 0);
+              __builtin_bit_cast(vec<uint32_t, 4>, rows), out_rsrc, voff, soff,
+              0);
         }
       });
     });
