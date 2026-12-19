@@ -6,8 +6,11 @@
 """Check the packed schedule interpolation rules (schedule_interpolate.py)."""
 
 import argparse
+import json
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 
 A, B, C = {"layout": "square32"}, {"layout": "square64"}, {"layout": "row"}
 
@@ -101,6 +104,39 @@ def main():
         pass
     else:
         raise AssertionError("agreement with no entries passed")
+
+    # Every requested encoding must be measured.
+    record = {
+        "policy": "packed_matmul.f32_io.f16_operands.accum_f32.tree",
+        "encoding": "q4_K",
+        "m": 1,
+        "n": 4096,
+        "k": 4096,
+        "config": C,
+        "median_us": 10.0,
+        "default": True,
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        measurements = Path(tmp) / "m.jsonl"
+        measurements.write_text(json.dumps(record) + "\n")
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(args.schedules / "schedule_interpolate.py"),
+                str(measurements),
+                "--encoding",
+                "q4_K",
+                "q6_K",
+                "--epsilon",
+                "0.03",
+            ],
+            capture_output=True,
+            text=True,
+        )
+    assert result.returncode and "no measurements for encoding q6_K" in result.stderr, (
+        result.stderr
+    )
     print("schedule interpolate: ok")
 
 

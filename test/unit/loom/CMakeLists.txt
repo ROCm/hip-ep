@@ -55,8 +55,15 @@ add_test(NAME Loom.ScheduleInterpolationChoice
 # timings (regenerate.py).
 add_test(NAME Loom.ScheduleInterpolationChoiceGfx1201
   COMMAND "${Python3_EXECUTABLE}" -B "${_loom_schedules}/schedule_interpolate.py"
-          "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1201-q4_K-f32-t41.jsonl.gz"
-          --epsilon 0.3568 0.0519 --band-edges 16 --midpoint-margin 0.15 --forward-margin 0.4
+          "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1201-q4_K-f32-t48.jsonl.gz"
+          "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1201-iq2_xxs-f32-t48.jsonl.gz"
+          "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1201-q1_0-f32-t48.jsonl.gz"
+          "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1201-iq1_s-f32-t48.jsonl.gz"
+          "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1201-q6_K-f32-t48.jsonl.gz"
+          --encoding q4_K iq2_xxs q1_0 iq1_s q6_K
+          --previous "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1201-f32-t41.lut.json"
+          --keep "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1201-f32-t48-keep.jsonl"
+          --epsilon 0.0440 0.0377 --band-edges 16 --midpoint-margin 0.15 --forward-margin 0.4
           --check-table "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/gfx1201.lut.json"
           --expect nearest midpoint)
 

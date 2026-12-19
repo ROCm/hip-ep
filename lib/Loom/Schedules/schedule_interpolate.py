@@ -20,7 +20,7 @@ leave-one-shape-out on a measurement set (schedule_generate.py records):
       majority3: per M, the most common choice of the three nearest shapes
                  (by nearest's distance); ties go to the nearest shape.
 
-  schedule_interpolate.py MEASUREMENTS --epsilon E0 E1 --band-edges 16
+  schedule_interpolate.py MEASUREMENTS... --epsilon E0 E1 --band-edges 16
 
 prints, for each rule, the slowdown of the predicted layout against the best
 measured layout with every (N, K) held out in turn: the geomean counting a
@@ -47,6 +47,15 @@ every candidate rule in both scoring and prediction. An exact group uses its
 local ranges. Other shapes can use only forwardable ranges legal at their
 dimensions. --check-table checks the selected M rule against the shipped
 profile, including every range and forward mark.
+
+--encoding names the measured weights to use; with several, the generator
+emits an entry only where it beats every encoding's built-in schedule, and
+each encoding's points are scored against its own best layout. --previous
+passes the shipped table the generator changes only where every encoding
+allows it (schedule_generate.py --previous), and --keep the points that keep
+its choice (schedule_generate.py --keep). A kept point keeps the previous
+forward mark, and a range split around it forwards only its other rows, so
+kept points can change the scores. Every --encoding must be measured.
 """
 
 import argparse
@@ -57,7 +66,13 @@ import json
 import math
 from pathlib import Path
 
-from schedule_generate import NoiseBands, generate, read_lines, read_measurements
+from schedule_generate import (
+    NoiseBands,
+    generate,
+    read_keep,
+    read_lines,
+    read_measurements,
+)
 from schedule_table import DEFAULT, F32_POLICY, preference_fits
 
 
@@ -216,14 +231,25 @@ def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("measurements", type=Path)
+    parser.add_argument("measurements", type=Path, nargs="+")
     parser.add_argument(
         "--policy", default="packed_matmul.f32_io.f16_operands.accum_f32.tree"
     )
     parser.add_argument(
         "--encoding",
-        default="q4_K",
-        help="the measured weights to score (provenance; the rule is format-blind)",
+        nargs="+",
+        default=["q4_K"],
+        help="the measured weights to score (the rule is format-blind)",
+    )
+    parser.add_argument(
+        "--previous",
+        type=Path,
+        help="shipped table the generator changes only where every encoding allows it",
+    )
+    parser.add_argument(
+        "--keep",
+        type=Path,
+        help="FP32 (n, k, m) points that keep the --previous table's choice",
     )
     parser.add_argument("--epsilon", nargs="+", type=Fraction, required=True)
     parser.add_argument("--band-edges", nargs="*", type=int, default=[])
@@ -254,15 +280,21 @@ def main():
         help="fail if the selected rule generates a different policy",
     )
     args = parser.parse_args()
-    measured, defaults = read_measurements(read_lines(args.measurements))
+    lines = [line for path in args.measurements for line in read_lines(path)]
+    measured, defaults = read_measurements(lines)
     measured = {
         g: times
         for g, times in measured.items()
-        if g[:2] == (args.policy, args.encoding)
+        if g[0] == args.policy and g[1] in args.encoding
     }
     if not measured:
         parser.error("no measurements for the requested policy and encoding")
+    missing = sorted(set(args.encoding) - {g[1] for g in measured})
+    if missing:
+        parser.error(f"no measurements for encoding {', '.join(missing)}")
     bands = NoiseBands(args.epsilon, args.band_edges)
+    previous = json.loads(args.previous.read_text()) if args.previous else None
+    keep = read_keep(args.keep) if args.keep else None
 
     def profile(m_rule):
         raw = generate(
@@ -274,6 +306,8 @@ def main():
             m_rule,
             args.forward_margin,
             args.midpoint_margin,
+            previous,
+            keep,
         )
         return json.loads(raw)["policies"][args.policy]
 
