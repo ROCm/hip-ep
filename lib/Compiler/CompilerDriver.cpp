@@ -11,6 +11,7 @@
 #include "hip/Dialect/Hip/Transforms/Pipelines.h"
 #include "hip/InitAllPasses.h"
 #include "hip/Support/DiskFileSystem.h"
+#include "llvm/ADT/StringExtras.h"
 
 #ifdef ENABLE_ROCMLIRTRITON
 #include "hip/Compiler/RocMlir/RocMlirAutotune.h"
@@ -1082,6 +1083,15 @@ void CompilerDriver::discoverInTreeLibraries(
   else
     COMPILER_DEBUG_LOG("  WARNING: hipblaslt import library not found\n");
 #endif // HIPDNN_EP_DISABLE_VENDOR_BLAS
+
+  // Libraries the compiler backends' runtime components call
+  // (HIP_EP_RUNTIME_LIBRARIES in lib/CMakeLists.txt), such as ROCr for the
+  // Loom packed-matmul launcher. Empty in builds without a backend.
+  for (llvm::StringRef library :
+       llvm::split(llvm::StringRef(HIP_EP_RUNTIME_LIBRARIES), ','))
+    if (!library.empty() &&
+        llvm::sys::fs::exists(lib_dir + "/lib" + library.str() + ".so"))
+      libraries.push_back(library.str());
 
   // Custom kernels: per-arch shared library (custom_kernels_<arch>.{dll,so}).
   // The native model DLL imports the hip_* launcher symbols from it; the EP
