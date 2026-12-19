@@ -940,6 +940,24 @@ def PoolAllocsPass : Pass<"hip-pool-allocs", "mlir::func::FuncOp"> {
   ];
 }
 
+def CollectPoolMetadataPass
+    : Pass<"hip-collect-pool-metadata", "mlir::ModuleOp"> {
+  let summary = "Copy @main_graph's pool summary from the function onto the "
+                "module";
+  let description = [{
+    hip-pool-allocs is a function pass: it records each function's pool
+    summary (hipdnn.pool_size, hipdnn.buffer_count, hipdnn.buffer_offsets,
+    and for several domains hipdnn.domain_count, hipdnn.pool_sizes,
+    hipdnn.buffer_domains) on that function, because a function pass may not
+    write its parent module while other threads run it on sibling functions.
+
+    This module pass runs right after it and copies @main_graph's summary onto
+    the module, where hip-generate-interface reads it to size pool 0 at
+    session start. Attributes @main_graph does not have are removed from the
+    module. The per-function copies are removed afterwards.
+  }];
+}
+
 def HoistAllocSizeArithPass
     : Pass<"hip-hoist-alloc-size-arith", "mlir::func::FuncOp"> {
   let summary = "Hoist pure allocation-size producers to dependency-safe "
