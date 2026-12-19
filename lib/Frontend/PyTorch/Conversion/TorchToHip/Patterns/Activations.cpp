@@ -258,6 +258,44 @@ class ClampLowering : public OpConversionPattern<Torch::AtenClampOp> {
   }
 };
 
+// torch.maximum / torch.minimum of a tensor and a rank-0 constant, which is how
+// a ReLU6 is written after export, is the lower / upper bound of a clamp. The
+// bound rule keeps NaN, as torch.maximum does.
+template <typename TorchOp, bool Maximum>
+class ConstantExtremumLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
+
+  LogicalResult
+  matchAndRewrite(TorchOp op, typename Base::OneToNOpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (adaptor.getSelf().size() != 1)
+      return failure();
+    Value input = adaptor.getSelf().front();
+    auto type =
+        this->getTypeConverter()->template convertType<RankedTensorType>(
+            op.getResult());
+    auto literal =
+        op.getOther().template getDefiningOp<Torch::ValueTensorLiteralOp>();
+    auto values = literal ? dyn_cast<DenseFPElementsAttr>(literal.getValue())
+                          : DenseFPElementsAttr();
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure) || !type || type != input.getType() ||
+        (!type.getElementType().isF16() && !type.getElementType().isF32()) ||
+        type.getRank() > 4 || !values || values.getType().getRank() != 0 ||
+        values.getElementType() != type.getElementType())
+      return rewriter.notifyMatchFailure(
+          op, "requires an FP16 or FP32 tensor and a rank-0 constant");
+    double bound = values.template getSplatValue<APFloat>().convertToDouble();
+    if (!std::isfinite(bound))
+      return rewriter.notifyMatchFailure(op, "requires a finite bound");
+    rewriter.replaceOp(op, enforceBound(rewriter, op.getLoc(), *ctxOrFailure,
+                                        input, type, Bound{bound, std::nullopt},
+                                        /*lower=*/Maximum));
+    return success();
+  }
+};
+
 class HardtanhLowering : public OpConversionPattern<Torch::AtenHardtanhOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -321,6 +359,8 @@ void hip::pytorch::populateActivationPatterns(RewritePatternSet &patterns,
                ActivationLowering<Torch::AtenCeilOp, hip::CeilOp>,
                ActivationLowering<Torch::AtenReciprocalOp, hip::ReciprocalOp>,
                ActivationLowering<Torch::AtenLogOp, hip::LogOp>, ClampLowering,
-               HardtanhLowering, LeakyReluLowering>(converter,
-                                                    patterns.getContext());
+               HardtanhLowering, LeakyReluLowering,
+               ConstantExtremumLowering<Torch::AtenMaximumOp, true>,
+               ConstantExtremumLowering<Torch::AtenMinimumOp, false>>(
+      converter, patterns.getContext());
 }
