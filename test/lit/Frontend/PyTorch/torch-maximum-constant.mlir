@@ -34,3 +34,19 @@ module {
     return %r : !torch.vtensor<[1,4,4,4],f32>
   }
 }
+
+// -----
+
+// The constant may come first: maximum and minimum are symmetric.
+
+// CHECK-LABEL: func.func @constant_first(
+// CHECK: hip.constant {value = dense<6.000000e+00> : tensor<f32>} : tensor<f32>
+// CHECK: hip.less({{.*}}) ins({{.*}}, {{.*}} : tensor<f32>, tensor<1x4x4x4xf32>) outs({{.*}} : tensor<1x4x4x4xi1>)
+// CHECK-NOT: torch.
+module {
+  func.func @constant_first(%x: !torch.vtensor<[1,4,4,4],f32>) -> !torch.vtensor<[1,4,4,4],f32> {
+    %six = torch.vtensor.literal(dense<6.000000e+00> : tensor<f32>) : !torch.vtensor<[],f32>
+    %r = torch.aten.minimum %six, %x : !torch.vtensor<[],f32>, !torch.vtensor<[1,4,4,4],f32> -> !torch.vtensor<[1,4,4,4],f32>
+    return %r : !torch.vtensor<[1,4,4,4],f32>
+  }
+}

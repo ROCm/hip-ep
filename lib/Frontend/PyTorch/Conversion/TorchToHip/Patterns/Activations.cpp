@@ -271,12 +271,21 @@ class ConstantExtremumLowering : public OpConversionPattern<TorchOp> {
                   ConversionPatternRewriter &rewriter) const override {
     if (adaptor.getSelf().size() != 1)
       return failure();
+    // Either operand may be the constant: maximum and minimum are symmetric.
     Value input = adaptor.getSelf().front();
+    Value constant = op.getOther();
+    if (op.getSelf().template getDefiningOp<Torch::ValueTensorLiteralOp>() &&
+        !op.getOther().template getDefiningOp<Torch::ValueTensorLiteralOp>()) {
+      if (adaptor.getOther().size() != 1)
+        return failure();
+      input = adaptor.getOther().front();
+      constant = op.getSelf();
+    }
     auto type =
         this->getTypeConverter()->template convertType<RankedTensorType>(
             op.getResult());
     auto literal =
-        op.getOther().template getDefiningOp<Torch::ValueTensorLiteralOp>();
+        constant.template getDefiningOp<Torch::ValueTensorLiteralOp>();
     auto values = literal ? dyn_cast<DenseFPElementsAttr>(literal.getValue())
                           : DenseFPElementsAttr();
     FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
