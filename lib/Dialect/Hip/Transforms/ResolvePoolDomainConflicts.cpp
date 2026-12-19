@@ -2,22 +2,36 @@
  * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
  * Licensed under the MIT License.
  */
+//===- ResolvePoolDomainConflicts.cpp - Protect live caller pools ---------===//
+//
+// Before: %p = hip.get_pool(%ctx, %size) : memref<?xi8>
+// After:  %p = hip.get_pool(%ctx, %size) {domain_id = 1 : i64} : memref<?xi8>
+//
+// Only the acquisition in the outlined body changes when the caller still
+// holds domain 0. Plan against all callers, then verify before rewriting.
+//
+//===----------------------------------------------------------------------===//
 
 #include "PoolLifetimeAnalysis.h"
 #include "PoolMetadata.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
+
 #include "mlir/Dialect/Arith/Transforms/BufferViewFlowOpInterfaceImpl.h"
 #include "mlir/IR/Matchers.h"
+
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cstdint>
-#include <map>
-#include <set>
 #include <tuple>
+#include <utility>
 
 #define DEBUG_TYPE "hip-resolve-pool-domain-conflicts"
 
@@ -29,6 +43,8 @@ namespace mlir::hip {
 
 namespace {
 using Mapping = PoolLifetimeAnalysis::Mapping;
+using Function = PoolLifetimeAnalysis::Function;
+using DomainSet = llvm::SmallDenseSet<unsigned, 4>;
 
 // The largest constant request and whether a dynamic request may exceed it.
 struct Demand {
@@ -43,7 +59,7 @@ struct Demand {
       dynamic = true;
   }
 };
-using Demands = std::map<unsigned, Demand>;
+using Demands = DenseMap<unsigned, Demand>;
 
 struct Profile {
   Demands demand;
@@ -56,23 +72,21 @@ struct Profile {
       initialized = true;
       return;
     }
-    for (auto it = demand.begin(); it != demand.end();) {
-      auto other = incoming.find(it->first);
-      if (other == incoming.end()) {
-        it = demand.erase(it);
-        continue;
-      }
-      it->second.bytes = std::min(it->second.bytes, other->second.bytes);
-      it->second.dynamic &= other->second.dynamic;
-      ++it;
-    }
+    demand.remove_if([&](auto &entry) {
+      auto other = incoming.find(entry.first);
+      if (other == incoming.end())
+        return true;
+      entry.second.bytes = std::min(entry.second.bytes, other->second.bytes);
+      entry.second.dynamic &= other->second.dynamic;
+      return false;
+    });
   }
 };
 
 struct Context {
   // Safety is the union over all callers, but capacities belong to separate
   // arrays. An ID must work in both even if it saves space in just one.
-  DenseSet<unsigned> held;
+  DomainSet held;
   Profile ordinary;
   Profile isolated;
 
@@ -89,19 +103,19 @@ static auto growthCost(Demand need, unsigned id, const Context &ctx) {
   auto growth = [&](const Profile &profile) {
     if (!profile.initialized)
       return std::make_pair(false, uint64_t{0});
-    auto it = profile.demand.find(id);
-    Demand have = it == profile.demand.end() ? Demand{} : it->second;
+    Demand have = profile.demand.lookup(id);
     uint64_t limit = need.dynamic ? UINT64_MAX : need.bytes;
     return std::make_pair(need.dynamic && !have.dynamic,
                           limit - std::min(limit, have.bytes));
   };
-  auto a = growth(ctx.ordinary);
-  auto b = growth(ctx.isolated);
-  return std::make_pair(std::max(a, b), std::min(a, b));
+  auto ordinary = growth(ctx.ordinary);
+  auto isolated = growth(ctx.isolated);
+  return std::make_pair(std::max(ordinary, isolated),
+                        std::min(ordinary, isolated));
 }
 
 static unsigned chooseDomain(GetPoolOp pool, const Context &ctx,
-                             const DenseSet<unsigned> &local) {
+                             const DomainSet &local) {
   Demand need;
   need.include(pool);
   auto cost = [&](unsigned id) {
@@ -112,50 +126,117 @@ static unsigned chooseDomain(GetPoolOp pool, const Context &ctx,
     ++fresh;
   auto best = cost(fresh);
   for (const Profile *profile : {&ctx.ordinary, &ctx.isolated})
-    for (auto &entry : profile->demand)
-      if (!ctx.held.contains(entry.first) && !local.contains(entry.first))
-        best = std::min(best, cost(entry.first));
+    for (unsigned id : llvm::make_first_range(profile->demand))
+      if (!ctx.held.contains(id) && !local.contains(id))
+        best = std::min(best, cost(id));
   return best.second;
 }
 
-// After the first legal placement, rank ties by the retained capacity when
-// all reachable bodies have run: sum(max(request bytes)) over domain IDs.
-// Each entry point and each runtime array has its own ledger. A shared
-// function contributes once per ledger, not once per incoming edge.
-using Ledger = std::map<unsigned, std::multiset<uint64_t>>;
+// Each function acquires a given domain at most once. Record movable requests
+// in caller-first order and settle them in reverse order. A stack of prefix
+// maxima lets us remove one request in O(1), even for repeated equal sizes.
+struct DomainCapacity {
+  uint64_t settled = 0;
+  SmallVector<uint64_t, 2> pending;
 
-static void refineDomains(const PoolLifetimeAnalysis &analysis,
-                          ArrayRef<Context> contexts, Mapping &mapping) {
-  auto functions = analysis.getFunctions();
-  auto order = analysis.getCallerFirstOrder();
-  using Scope = std::pair<unsigned, bool>; // root, isolated array
-  SmallVector<std::set<Scope>, 0> scopes(functions.size());
-  std::map<Scope, Ledger> ledgers;
-  for (unsigned index : order) {
-    const auto &fn = functions[index];
-    if (!fn.incoming)
-      scopes[index].emplace(index, false);
-    for (auto scope : scopes[index]) {
-      for (const auto &call : fn.calls)
-        scopes[call.target].emplace(scope.first, scope.second || call.isolated);
-      for (GetPoolOp pool : fn.pools) {
-        Demand need;
-        need.include(pool);
-        if (!need.dynamic)
-          ledgers[scope][PoolLifetimeAnalysis::domain(pool, mapping)].insert(
-              need.bytes);
+  uint64_t maximum() const {
+    return pending.empty() ? settled : std::max(settled, pending.back());
+  }
+
+  void record(uint64_t bytes, bool movable) {
+    if (movable)
+      pending.push_back(std::max(bytes, maximum()));
+    else
+      settled = std::max(settled, bytes);
+  }
+};
+
+// Estimate sum(max(request bytes)) over domain IDs if all reachable bodies
+// execute. Count a shared function once per entry point and runtime array.
+class RetainedCapacity {
+  enum class PoolArray { Ordinary, Isolated };
+  using Scope = std::pair<unsigned, PoolArray>;
+  using Ledger = DenseMap<unsigned, DomainCapacity>;
+  SmallVector<llvm::SmallDenseSet<Scope, 2>, 0> scopes;
+  DenseMap<Scope, Ledger> ledgers;
+
+public:
+  RetainedCapacity(const PoolLifetimeAnalysis &analysis, const Mapping &mapping)
+      : scopes(analysis.getFunctions().size()) {
+    for (unsigned index : analysis.getCallerFirstOrder()) {
+      const Function &fn = analysis.getFunctions()[index];
+      if (!fn.incoming)
+        scopes[index].insert({index, PoolArray::Ordinary});
+      for (Scope scope : scopes[index]) {
+        for (const auto &call : fn.calls) {
+          PoolArray array = call.isolated ? PoolArray::Isolated : scope.second;
+          scopes[call.target].insert({scope.first, array});
+        }
+        Ledger &ledger = ledgers[scope];
+        for (GetPoolOp pool : fn.pools) {
+          Demand need;
+          need.include(pool);
+          if (need.dynamic)
+            continue;
+          unsigned id = PoolLifetimeAnalysis::domain(pool, mapping);
+          ledger[id].record(need.bytes, mapping.contains(pool));
+        }
       }
     }
   }
 
+  // After excluding the current request, the other maxima are common to
+  // every candidate. Only the increase at the chosen ID needs summing.
+  unsigned settle(unsigned index, unsigned current, Demand need,
+                  const Context &ctx, const DomainSet &blocked) {
+    DomainSet candidates;
+    for (Scope scope : scopes[index]) {
+      Ledger &ledger = ledgers.at(scope);
+      auto &pending = ledger.at(current).pending;
+      assert(!pending.empty() && pending.back() >= need.bytes &&
+             "missing pending pool demand");
+      pending.pop_back();
+      for (const auto &[id, capacity] : ledger)
+        if (capacity.maximum() && !blocked.contains(id))
+          candidates.insert(id);
+    }
+
+    auto score = [&](unsigned id) {
+      uint64_t extra = 0;
+      for (Scope scope : scopes[index]) {
+        const Ledger &ledger = ledgers.at(scope);
+        auto it = ledger.find(id);
+        uint64_t have = it == ledger.end() ? 0 : it->second.maximum();
+        extra =
+            llvm::SaturatingAdd(extra, need.bytes - std::min(need.bytes, have));
+      }
+      // Keep the current ID on a tie, then prefer the lowest ID. Never
+      // let hash table traversal order decide the generated IR.
+      return std::make_tuple(growthCost(need, id, ctx), extra, id != current,
+                             id);
+    };
+    auto best = score(current);
+    for (unsigned id : candidates)
+      best = std::min(best, score(id));
+    unsigned chosen = std::get<3>(best);
+    for (Scope scope : scopes[index])
+      ledgers.at(scope)[chosen].record(need.bytes, /*movable=*/false);
+    return chosen;
+  }
+};
+
+static void refineDomains(const PoolLifetimeAnalysis &analysis,
+                          ArrayRef<Context> contexts, Mapping &mapping) {
+  RetainedCapacity capacity(analysis, mapping);
+
   // Children settle first. Ancestors still have their original planned IDs,
   // so their live sets remain valid. Don't move an ancestor onto a domain
   // used by a descendant while that ancestor is live.
-  SmallVector<DenseSet<unsigned>> acquired(functions.size());
-  for (unsigned index : llvm::reverse(order)) {
-    const auto &fn = functions[index];
-    const auto &ctx = contexts[index];
-    DenseSet<unsigned> local;
+  SmallVector<DomainSet, 0> acquired(analysis.getFunctions().size());
+  for (unsigned index : llvm::reverse(analysis.getCallerFirstOrder())) {
+    const Function &fn = analysis.getFunctions()[index];
+    const Context &ctx = contexts[index];
+    DomainSet &local = acquired[index];
     for (GetPoolOp pool : fn.pools)
       local.insert(PoolLifetimeAnalysis::domain(pool, mapping));
     for (GetPoolOp pool : fn.pools) {
@@ -167,85 +248,56 @@ static void refineDomains(const PoolLifetimeAnalysis &analysis,
       if (need.dynamic)
         continue;
       unsigned current = move->second;
-      DenseSet<unsigned> blocked = ctx.held;
+      DomainSet blocked = ctx.held;
+      blocked.insert_range(local);
       for (const auto &call : fn.calls)
         if (!call.isolated && llvm::is_contained(call.live, pool))
-          blocked.insert(acquired[call.target].begin(),
-                         acquired[call.target].end());
-
-      // Remove just this request. All other maxima are common to every
-      // candidate, so only the increase at the chosen ID needs summing.
-      std::set<unsigned> candidates{current};
-      for (auto scope : scopes[index]) {
-        Ledger &ledger = ledgers.at(scope);
-        auto &requests = ledger.at(current);
-        requests.erase(requests.find(need.bytes));
-        for (auto &[id, sizes] : ledger)
-          if (!sizes.empty() && !local.contains(id) && !blocked.contains(id))
-            candidates.insert(id);
-      }
-      auto score = [&](unsigned id) {
-        uint64_t extra = 0;
-        for (auto scope : scopes[index]) {
-          const auto &ledger = ledgers.at(scope);
-          auto it = ledger.find(id);
-          uint64_t have = it == ledger.end() || it->second.empty()
-                              ? 0
-                              : *it->second.rbegin();
-          extra = llvm::SaturatingAdd(extra,
-                                      need.bytes - std::min(need.bytes, have));
-        }
-        return std::make_tuple(growthCost(need, id, ctx), extra, id != current);
-      };
-      unsigned best = current;
-      auto bestScore = score(current);
-      for (unsigned id : candidates) {
-        auto candidate = score(id);
-        if (candidate < bestScore) {
-          best = id;
-          bestScore = candidate;
-        }
-      }
+          blocked.insert_range(acquired[call.target]);
+      unsigned best = capacity.settle(index, current, need, ctx, blocked);
       local.erase(current);
       local.insert(best);
       move->second = best;
-      for (auto scope : scopes[index])
-        ledgers.at(scope)[best].insert(need.bytes);
     }
-    auto &subtree = acquired[index];
-    subtree.insert(local.begin(), local.end());
     for (const auto &call : fn.calls)
       if (!call.isolated)
-        subtree.insert(acquired[call.target].begin(),
-                       acquired[call.target].end());
+        local.insert_range(acquired[call.target]);
+  }
+}
+
+// Reserve non-conflicting IDs before moving any conflicts. Roots have no
+// inherited conflicts, so entry metadata remains unchanged.
+static void assignLocalDomains(const Function &fn, const Context &ctx,
+                               Mapping &mapping) {
+  if (ctx.held.empty())
+    return;
+  DomainSet local;
+  for (GetPoolOp pool : fn.pools)
+    if (!ctx.held.contains(pool.getDomainId()))
+      local.insert(pool.getDomainId());
+  for (GetPoolOp pool : fn.pools) {
+    if (!ctx.held.contains(pool.getDomainId()))
+      continue;
+    unsigned id = chooseDomain(pool, ctx, local);
+    local.insert(id);
+    mapping.try_emplace(pool, id);
   }
 }
 
 static Mapping planDomains(const PoolLifetimeAnalysis &analysis) {
   Mapping mapping;
-  auto functions = analysis.getFunctions();
+  ArrayRef<Function> functions = analysis.getFunctions();
   SmallVector<Context, 0> contexts(functions.size());
   for (unsigned index : analysis.getCallerFirstOrder()) {
-    const auto &fn = functions[index];
+    const Function &fn = functions[index];
+    assignLocalDomains(fn, contexts[index], mapping);
+    if (fn.calls.empty())
+      continue;
+
     // Preserve incoming demand for refinement; local requests must not
     // count as their own reusable capacity.
     Context ctx = contexts[index];
     if (!fn.incoming)
       ctx.ordinary.merge({});
-    // Reserve all non-conflicting IDs before moving any conflicts. Roots
-    // have no inherited conflicts, so entry metadata remains unchanged.
-    DenseSet<unsigned> local;
-    for (GetPoolOp pool : fn.pools)
-      if (!ctx.held.contains(pool.getDomainId()))
-        local.insert(pool.getDomainId());
-    for (GetPoolOp pool : fn.pools) {
-      if (!ctx.held.contains(pool.getDomainId()))
-        continue;
-      unsigned id = chooseDomain(pool, ctx, local);
-      local.insert(id);
-      mapping[pool] = id;
-    }
-    // Later acquisitions inform ranking, not immediate or measured capacity.
     for (GetPoolOp pool : fn.pools)
       ctx.include(PoolLifetimeAnalysis::domain(pool, mapping), pool);
 
@@ -259,17 +311,18 @@ static Mapping planDomains(const PoolLifetimeAnalysis &analysis) {
         child.ordinary.merge(ctx.ordinary.demand);
       if (ctx.isolated.initialized)
         child.isolated.merge(ctx.isolated.demand);
-      child.held.insert(ctx.held.begin(), ctx.held.end());
+      child.held.insert_range(ctx.held);
       for (GetPoolOp pool : call.live)
         child.held.insert(PoolLifetimeAnalysis::domain(pool, mapping));
 
       // A returned direct callee leaves its high-water marks behind. Only
       // count IDs known to remain fixed: no other caller can force a move.
-      const auto &callee = functions[call.target];
-      if (call.unconditional && callee.incoming == 1)
-        for (GetPoolOp pool : callee.pools)
-          if (!child.held.contains(pool.getDomainId()))
-            ctx.include(pool.getDomainId(), pool);
+      const Function &callee = functions[call.target];
+      if (!call.unconditional || callee.incoming != 1)
+        continue;
+      for (GetPoolOp pool : callee.pools)
+        if (!child.held.contains(pool.getDomainId()))
+          ctx.include(pool.getDomainId(), pool);
     }
   }
   if (!mapping.empty())
@@ -315,6 +368,32 @@ struct ResolvePoolDomainConflictsPass
   }
 };
 
+// Parse a verifier-only function:domain:replacement without mutating IR.
+static LogicalResult addProposal(StringRef entry,
+                                 const PoolLifetimeAnalysis &analysis,
+                                 Mapping &mapping) {
+  SmallVector<StringRef, 3> parts;
+  entry.split(parts, ':');
+  unsigned from, to;
+  if (parts.size() != 3 || parts[1].getAsInteger(10, from) ||
+      parts[2].getAsInteger(10, to))
+    return failure();
+
+  ArrayRef<Function> functions = analysis.getFunctions();
+  auto fn = llvm::find_if(functions, [&](const Function &candidate) {
+    func::FuncOp op = candidate.op;
+    return op.getSymName() == parts.front();
+  });
+  if (fn == functions.end())
+    return failure();
+  auto pool = llvm::find_if(
+      fn->pools, [&](GetPoolOp op) { return op.getDomainId() == from; });
+  if (pool == fn->pools.end())
+    return failure();
+  mapping[*pool] = to;
+  return success();
+}
+
 struct VerifyPoolDomainsPass
     : impl::VerifyPoolDomainsPassBase<VerifyPoolDomainsPass> {
   using VerifyPoolDomainsPassBase::VerifyPoolDomainsPassBase;
@@ -328,29 +407,11 @@ struct VerifyPoolDomainsPass
     if (!analysis.isValid())
       return signalPassFailure();
     Mapping mapping;
-    for (StringRef entry : propose) {
-      SmallVector<StringRef, 3> parts;
-      entry.split(parts, ':');
-      unsigned from = 0, to = 0;
-      GetPoolOp match;
-      if (parts.size() == 3 && !parts[1].getAsInteger(10, from) &&
-          !parts[2].getAsInteger(10, to)) {
-        Operation *target = getOperation().lookupSymbol(parts[0]);
-        for (const auto &fn : analysis.getFunctions()) {
-          if (fn.op != target)
-            continue;
-          for (GetPoolOp pool : fn.pools)
-            if (pool.getDomainId() == from)
-              match = pool;
-          break;
-        }
-      }
-      if (!match) {
+    for (StringRef entry : propose)
+      if (failed(addProposal(entry, analysis, mapping))) {
         getOperation().emitError("no pool domain matches proposal ") << entry;
         return signalPassFailure();
       }
-      mapping[match] = to;
-    }
     if (failed(analysis.verify(mapping)))
       return signalPassFailure();
     markAllAnalysesPreserved();

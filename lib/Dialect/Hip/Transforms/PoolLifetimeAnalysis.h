@@ -8,6 +8,7 @@
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 
@@ -22,12 +23,13 @@ public:
     Operation *site;
     unsigned target;
     bool isolated;
-    // A direct call in the entry block runs before subsequent calls.
-    // An outlined driver may choose another arm or execute zero times.
+    /// A direct call in the entry block runs before subsequent calls.
+    /// An outlined driver may choose another arm or execute zero times.
     bool unconditional;
-    // Local acquisitions live at this call, including last-use captures.
+    /// Local acquisitions live at this call, including last-use captures.
     SmallVector<GetPoolOp, 2> live;
   };
+
   struct Function {
     func::FuncOp op;
     SmallVector<GetPoolOp> pools;
@@ -36,6 +38,7 @@ public:
   };
 
   explicit PoolLifetimeAnalysis(ModuleOp module);
+  /// A failed analysis diagnoses the unsupported IR before returning.
   bool isValid() const { return valid; }
   ArrayRef<Function> getFunctions() const { return functions; }
   ArrayRef<unsigned> getCallerFirstOrder() const { return order; }
@@ -48,7 +51,10 @@ public:
   LogicalResult verify(const Mapping &mapping) const;
 
 private:
-  LogicalResult build(ModuleOp module);
+  LogicalResult collectFunctions(ModuleOp module);
+  LogicalResult computeCallerFirstOrder(ModuleOp module);
+  LogicalResult collectLivePools();
+
   SmallVector<Function, 0> functions;
   SmallVector<unsigned> order;
   bool valid;

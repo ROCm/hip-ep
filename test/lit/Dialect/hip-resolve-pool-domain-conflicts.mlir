@@ -7,9 +7,11 @@
 // RUN: diff %t %t.again
 // RUN: not hip-mlir-opt %t --hip-verify-pool-domains='propose=choose:2:0' 2>&1 | FileCheck %s --check-prefix=UNSAFE
 // RUN: not hip-mlir-opt %t --hip-verify-pool-domains='propose=choose:2:2147483647' 2>&1 | FileCheck %s --check-prefix=INVALID
+// RUN: not hip-mlir-opt %t --hip-verify-pool-domains='propose=choose:5:0' 2>&1 | FileCheck %s --check-prefix=MISSING
 // RUN: hip-mlir-opt %s --hip-resolve-pool-domain-conflicts --hip-collect-pool-metadata | FileCheck %s --check-prefix=ENTRY
 // UNSAFE: live caller pool domain 0 may be acquired by @choose
 // INVALID: invalid proposed pool domain 2147483647
+// MISSING: no pool domain matches proposal choose:5:0
 // ENTRY: module attributes {{.*}}hipdnn.pool_size = 256 : i64
 
 // D1 is dead (128 B); D2 will be reacquired after the call (1024 B).
@@ -221,6 +223,33 @@ func.func private @fixed(%ctx: !hip.context, %i: memref<i64>, %c: memref<i1>,
 func.func private @reuse(%ctx: !hip.context, %i: memref<i64>, %c: memref<i1>,
                          %in: memref<4xi8>, %out: memref<4xi8>) {
   %size = arith.constant 4096 : index
+  %p = hip.get_pool(%ctx, %size) : memref<?xi8>
+  return
+}
+
+// The optional call contributes two equally good alternatives to D1.
+// Pick the lower ID, D3, regardless of insertion or hash table order.
+func.func @tie_break(%ctx: !hip.context, %cond: i1) {
+  %size = arith.constant 256 : index
+  %zero = arith.constant 0 : index
+  %p = hip.get_pool(%ctx, %size) : memref<?xi8>
+  scf.if %cond {
+    func.call @alternatives(%ctx) : (!hip.context) -> ()
+  }
+  call @conflict(%ctx) : (!hip.context) -> ()
+  %x = memref.load %p[%zero] : memref<?xi8>
+  return
+}
+func.func private @alternatives(%ctx: !hip.context) {
+  %size = arith.constant 512 : index
+  %a = hip.get_pool(%ctx, %size) {domain_id = 8 : i64} : memref<?xi8>
+  %b = hip.get_pool(%ctx, %size) {domain_id = 3 : i64} : memref<?xi8>
+  return
+}
+// CHECK-LABEL: func.func private @conflict(
+// CHECK: hip.get_pool({{.*}}) {domain_id = 3 : i64}
+func.func private @conflict(%ctx: !hip.context) {
+  %size = arith.constant 512 : index
   %p = hip.get_pool(%ctx, %size) : memref<?xi8>
   return
 }
