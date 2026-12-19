@@ -89,12 +89,10 @@ bool inspectUses(Value value, llvm::DenseSet<Value> &visited, bool &hasIndex) {
     return true;
   for (Operation *user : value.getUsers()) {
     if (auto list = dyn_cast<Torch::PrimListConstructOp>(user)) {
-      for (Operation *consumer : list.getResult().getUsers()) {
-        if (!isa<Torch::AtenIndexTensorOp, Torch::AtenIndexTensorHackedTwinOp>(
+      for (Operation *consumer : list.getResult().getUsers())
+        if (isa<Torch::AtenIndexTensorOp, Torch::AtenIndexTensorHackedTwinOp>(
                 consumer))
-          return false;
-        hasIndex = true;
-      }
+          hasIndex = true;
     } else if (isCoordinateOp(user)) {
       if (!inspectUses(user->getResult(0), visited, hasIndex))
         return false;
