@@ -123,3 +123,10 @@ func.def public pure inline @hip_matmul_f32_block_pair(%format: index, %n: index
   %unroll = index.constant 1 : index
   func.return %no, %lanes, %unroll : i1, index, index
 }
+
+// Unchecked weight staging for complete 128x128 tiles (packed_rdna.loom).
+template.decl @hip.packed.wide.complete_weight_tiles() -> (i1)
+template.def<@hip.packed.wide.complete_weight_tiles> priority(2) @hip_neutral_wide_complete_weight_tiles() -> (i1) {
+  %yes = scalar.constant true : i1
+  template.return %yes : i1
+}
