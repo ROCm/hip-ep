@@ -38,7 +38,7 @@ to confirm what that means for this repository.
    run of the facts in the job summary. Its `facts-selftest` job runs the PR's own
    facts workflow end to end and posts a comment marked
    `hip-ep-merge-facts-selftest`. Check that comment against `git` and the Checks
-   tab. Delete it before merge. The privileged `pull_request_target` run cannot start
+   tab. Delete it before merge. The privileged `workflow_run` stage cannot start
    until the workflow is on the default branch.
 1. **Optional: dry run first.** Before merging, set variable `PR_MERGE_FACTS_POST=false`.
    The facts then appear only in the job summary of the *PR merge-state facts*
