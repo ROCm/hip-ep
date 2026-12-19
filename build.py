@@ -386,6 +386,7 @@ def run_tests(args, build_dir):
             "-R",
             "MlirGraphInputs|"
             "StaticPlugins|OutputAllocator|LdsBarrierArchGate|AdaptiveBenchmark"
+            "|VendorBlasStub"
             "|RuntimeLoweringContractsUnit|MatMulNBitsAutotune|HipLegacyTableGen"
             "|HipDeviceSelectionUnit"
             # The Loom backend's and the packed-matmul path's tests; those
