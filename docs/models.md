@@ -4,7 +4,116 @@ Licensed under the MIT License.
 -->
 # Models
 
-[`models.json`](models.json) lists the models for which AMD publishes a GPU EP export on Hugging Face, with the files needed to run each export. Every entry has the same fields, so that tools can read the file as well as people.
+## Public ONNX downloads
+
+These models have completed HIP EP benchmark runs. Each link opens an AMD ONNX export on Hugging Face that you can download without signing in.
+
+<table>
+  <thead>
+    <tr><th scope="col">Family</th><th scope="col">Model</th><th scope="col">Input</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th scope="rowgroup" rowspan="10">Qwen</th>
+      <td><a href="https://huggingface.co/amd/Qwen4-35B-A3B-fp16-ve-fp16-int4-rtn-gs32">Qwen4-35B-A3B</a></td>
+      <td>Text and images</td>
+    </tr>
+    <tr>
+      <td><a href="https://huggingface.co/amd/Qwen3.8-Flash-Next_gpuep_1.0_gpu_128">Qwen3.8-Flash-Next</a></td>
+      <td>Text and images</td>
+    </tr>
+    <tr>
+      <td><a href="https://huggingface.co/amd/Qwen3.8-27B_gpuep_1.0_gpu_128">Qwen3.8-27B</a></td>
+      <td>Text and images</td>
+    </tr>
+    <tr>
+      <td><a href="https://huggingface.co/amd/Qwen3.6-27B_gpuep_1.0_gpu_128">Qwen3.6-27B</a></td>
+      <td>Text and images</td>
+    </tr>
+    <tr>
+      <td><a href="https://huggingface.co/amd/Qwen3.6-35B-A3B_gpuep_1.0_gpu_128">Qwen3.6-35B-A3B</a></td>
+      <td>Text and images</td>
+    </tr>
+    <tr>
+      <td><a href="https://huggingface.co/amd/Qwen3.5-9B_gpuep_1.0_gpu_128">Qwen3.5-9B</a></td>
+      <td>Text and images</td>
+    </tr>
+    <tr>
+      <td><a href="https://huggingface.co/amd/Qwen3.5-122B-A10B_gpuep_1.0_gpu_128">Qwen3.5-122B-A10B</a></td>
+      <td>Text and images</td>
+    </tr>
+    <tr>
+      <td><a href="https://huggingface.co/amd/Qwen3.5-35B-A3B_gpuep_1.0_gpu_128">Qwen3.5-35B-A3B</a></td>
+      <td>Text and images</td>
+    </tr>
+    <tr>
+      <td><a href="https://huggingface.co/amd/Qwen2.5-Coder-14B-Instruct_gpuep_1.0_gpu_128">Qwen2.5-Coder-14B-Instruct</a></td>
+      <td>Text</td>
+    </tr>
+    <tr>
+      <td><a href="https://huggingface.co/amd/Qwen2.5-14B-Instruct_gpuep_1.0_gpu_128">Qwen2.5-14B-Instruct</a></td>
+      <td>Text</td>
+    </tr>
+  </tbody>
+  <tbody>
+    <tr>
+      <th scope="rowgroup" rowspan="3">Gemma</th>
+      <td><a href="https://huggingface.co/amd/Gemma-4-12B-it_gpuep_1.0_gpu_128">Gemma-4-12B-it</a></td>
+      <td>Text and images</td>
+    </tr>
+    <tr>
+      <td><a href="https://huggingface.co/amd/Gemma-4-26B-A4B-it_gpuep_1.0_gpu_128">Gemma-4-26B-A4B-it</a></td>
+      <td>Text and images</td>
+    </tr>
+    <tr>
+      <td><a href="https://huggingface.co/amd/Gemma3-4B-it_gpuep_1.0_gpu_128">Gemma 3 4B IT</a></td>
+      <td>Text and images</td>
+    </tr>
+  </tbody>
+  <tbody>
+    <tr>
+      <th scope="rowgroup" rowspan="2">Laguna</th>
+      <td><a href="https://huggingface.co/amd/Laguna-S-2.1_gpuep_1.0_gpu_128">Laguna S 2.1</a></td>
+      <td>Text</td>
+    </tr>
+    <tr>
+      <td><a href="https://huggingface.co/amd/Laguna-XS-2.1_gpuep_1.0_gpu_128">Laguna XS 2.1</a></td>
+      <td>Text</td>
+    </tr>
+  </tbody>
+  <tbody>
+    <tr>
+      <th scope="rowgroup">GPT-OSS</th>
+      <td><a href="https://huggingface.co/amd/GPT-OSS-120B_gpuep_1.0_gpu_128">GPT-OSS-120B</a></td>
+      <td>Text</td>
+    </tr>
+  </tbody>
+  <tbody>
+    <tr>
+      <th scope="rowgroup">MiniCPM</th>
+      <td><a href="https://huggingface.co/amd/MiniCPM-V-4.7-1B-fp16">MiniCPM-V-4.7-1B</a></td>
+      <td>Text and images</td>
+    </tr>
+  </tbody>
+  <tbody>
+    <tr>
+      <th scope="rowgroup">Nemotron</th>
+      <td><a href="https://huggingface.co/amd/Nemotron-3.5-Lightning-30B-A3B-BF16_gpuep_1.0_gpu_128">Nemotron 3.5 Lightning 30B-A3B</a></td>
+      <td>Text</td>
+    </tr>
+  </tbody>
+  <tbody>
+    <tr>
+      <th scope="rowgroup">Step</th>
+      <td><a href="https://huggingface.co/amd/Step-3.5-Flash_gpuep_1.0_gpu_128">Step-3.5-Flash</a></td>
+      <td>Text</td>
+    </tr>
+  </tbody>
+</table>
+
+## Export metadata
+
+[`models.json`](models.json) contains structured metadata for AMD GPU EP exports on Hugging Face, including the files needed to run each export. Every entry uses the same fields.
 
 An export is listed once its Hugging Face repo is public, that is, once anyone can download it without logging in. The entries follow the order of the hip-ep model matrix, `site/_data/models.yml`: text models first, then vision-language models, each grouped by family. Within a family, older versions come first; within a version, smaller models come first, and a base model comes before a specialization of it.
 
