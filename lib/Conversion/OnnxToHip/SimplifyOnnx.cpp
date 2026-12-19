@@ -173,10 +173,10 @@ static bool canDemoteF64(mlir::func::FuncOp funcOp) {
     if (!op->getName().getStringRef().starts_with("onnx.") ||
         op->getNumRegions() != 0)
       blocked = true;
-    // An f32 range rounds its bounds, which changes both the produced values
-    // (integers above 2^24) and the element count of a dynamic output, so the
-    // function keeps f64.
-    if (op->getName().getStringRef() == "onnx.Range")
+    // Rounding can change the number of Range or NonZero output elements,
+    // so preserve f64 for these data-dependent shape operations.
+    if (op->getName().getStringRef() == "onnx.Range" ||
+        op->getName().getStringRef() == "onnx.NonZero")
       blocked = true;
     // f32 rounding can move a value across an integer boundary (1.99999999
     // becomes 2.0), round large integers, or underflow nonzero values to 0
