@@ -38,9 +38,10 @@
 // extent tracing; the weights must be hip.constant values, which the
 // rewritten op's state reads on the device. The fused op runs on the
 // attention's context, so the projections, transposes and rope expand must
-// use that context too. Every check runs before the
-// first IR change, so a declined match leaves the IR untouched; the
-// expansion ops become dead and are removed by the driver.
+// use that context too. The expansion must feed this attention alone: prefill
+// recomputes the projections, so a shared expansion would run twice. Every
+// check runs before the first IR change, so a declined match leaves the IR
+// untouched; the expansion ops become dead and are removed by the driver.
 //
 //===----------------------------------------------------------------------===//
 
@@ -174,6 +175,28 @@ std::optional<llvm::SmallVector<int64_t>> intConstant(Value v) {
 
 bool isConstant(Value v) {
   return v && v.getDefiningOp<mlir::hip::ConstantOp>();
+}
+
+// True when `v` flows into `attn` alone, through ops with one result and one
+// reader each, so replacing `attn` leaves the producer of `v` dead. A
+// tensor.dim reads only the shape, which hip-resolve-tensor-dims folds away.
+bool feedsOnly(Value v, mlir::Operation *attn) {
+  for (int depth = 0; depth < 8; ++depth) {
+    mlir::Operation *next = nullptr;
+    for (mlir::Operation *user : v.getUsers()) {
+      if (mlir::isa<mlir::tensor::DimOp>(user))
+        continue;
+      if (next && next != user)
+        return false;
+      next = user;
+    }
+    if (next == attn)
+      return true;
+    if (!next || next->getNumResults() != 1)
+      return false;
+    v = next->getResult(0);
+  }
+  return false;
 }
 
 struct Projection {
@@ -342,6 +365,11 @@ struct MlaAttentionFusion
         }))
       return rewriter.notifyMatchFailure(attn, "expansion runs on another "
                                                "HIP context");
+    // Prefill recomputes both projections from the cache, so an expansion
+    // that something else still reads would run twice.
+    if (!feedsOnly(kn, attn) || !feedsOnly(v, attn) ||
+        !feedsOnly(expand->getResult(0), attn))
+      return rewriter.notifyMatchFailure(attn, "expansion has other readers");
 
     auto i64 = [&](int64_t x) { return rewriter.getI64IntegerAttr(x); };
     rewriter.setInsertionPoint(attn);
