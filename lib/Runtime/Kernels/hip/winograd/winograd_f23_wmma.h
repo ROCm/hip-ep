@@ -904,6 +904,23 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
       ((FULL_TILES and not ODD) or v_wok2) ? 0x05040100u : 0x0c0c0c0cu,
       v_wok3 ? 0x07060302u : 0x0c0c0c0cu};
 
+  // The lane's part of the offsets of the channels-first row loads (the
+  // packed path in the loop): its image, tile and tile row i, and the first
+  // channel of its half-wave in a block; the OOB offset for a row outside H
+  // or an inactive lane. It is never negative for a row that is loaded (the
+  // guard covers column -1; row -1 is outside H), as the descriptor's range
+  // check needs.
+  array<int32_t, 4> x_row_off{};
+  if constexpr (IN_VIEW == 0 and not IN_NHWC)
+    repeat_c<4>([&](auto i) {
+      x_row_off[i] =
+          (nt_active and hi[i])
+              ? n_off + hw_off +
+                    static_cast<int32_t>(c_off * x_sh[1]) * sizeof(half) +
+                    static_cast<int>(i) * sh_b
+              : oob_byte;
+    });
+
   for (index_int cb = cb_start; cb < cb_end; ++cb) {
     const index_int c_base = cb * CB;
 
@@ -1154,16 +1171,31 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
         // transform runs on those words: each half sees the same
         // operands as the single-channel transform (bit-identical),
         // and its outputs are the B operand words.
+        //
+        // The offset of a load is the lane's part (its tile, the tile row
+        // and its half-wave's first channel of the block: x_row_off, the
+        // same in every block) plus the channel's plane, which is the same
+        // on every lane and goes in the load's scalar offset: the 32 loads
+        // need no per-lane offset of their own. A row outside H or an
+        // inactive lane has the OOB offset as its lane part; without C16 a
+        // channel past C takes it per load.
+        (void)channel_off;
         array<array<array<vec<uint32_t, 2>, 4>, 8>, v_chunks> raw;
         repeat_c<v_chunks>([&](auto vc_val) {
           constexpr index_int vc = vc_val;
+          const index_int c0 = c_base + vc * 16;
+          // The channels of the lane's chunk below C: ci < c_left.
+          const int32_t c_left =
+              static_cast<int32_t>(in_c) - static_cast<int32_t>(c0 + c_off);
           repeat_c<8>([&](auto ci_val) {
-            const int32_t off = channel_off(vc, ci_val);
+            constexpr int32_t ci = ci_val;
+            const bool active = C16 or ci < c_left;
+            const int32_t plane_off =
+                static_cast<int32_t>((c0 + index_int{ci_val}) * x_sh[1]) *
+                sizeof(half);
             repeat_c<4>([&](auto i) {
-              const int32_t row_off =
-                  hi[i] ? off + static_cast<int>(i) * sh_b : oob_byte;
-              raw[vc][ci_val][i] =
-                  __builtin_amdgcn_raw_buffer_load_b64(x_rsrc, row_off, 0, 0);
+              raw[vc][ci_val][i] = __builtin_amdgcn_raw_buffer_load_b64(
+                  x_rsrc, active ? x_row_off[i] : oob_byte, plane_off, 0);
             });
           });
         });
