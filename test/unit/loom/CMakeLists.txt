@@ -31,6 +31,11 @@ add_test(NAME Loom.ScheduleInputs
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/schedule_inputs.py"
           "${_loom_schedules}/schedule_library.py")
 
+# The shipped tables are what Ops/MatmulPacked/Tuning/regenerate.py builds from its sources.
+add_test(NAME Loom.ScheduleTablesUpToDate
+  COMMAND "${Python3_EXECUTABLE}" -B
+          "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/regenerate.py" --check)
+
 add_test(NAME Loom.ScheduleInterpolate
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/schedule_interpolate_test.py"
           "${_loom_schedules}")
