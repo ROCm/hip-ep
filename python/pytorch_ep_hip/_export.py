@@ -153,7 +153,12 @@ class CompiledProgram:
 
     def _dynamic_entry(self, leaves, spec, tensor_slots, tensors, constants):
         """The compilation that serves this call's dynamic sizes, if any."""
-        plan = self._dynamic_plan(leaves, spec, tensor_slots, tensors)
+        try:
+            plan = self._dynamic_plan(leaves, spec, tensor_slots, tensors)
+        except HipepUnsupportedError:
+            # Sizes the planner cannot express (a derived size such as 2 * batch)
+            # compile for the concrete shapes instead.
+            return None
         if plan is None:
             return None
         dynamic_shapes, axes = plan

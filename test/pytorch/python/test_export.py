@@ -110,6 +110,25 @@ def test_falls_back_to_a_static_compile(fake_native, monkeypatch):
     assert fake_native == [((2, 4), (3,)), ((5, 4), (3,))]
 
 
+def test_derived_size_compiles_for_the_concrete_shape(fake_native):
+    # 2 * batch is not one plain shape symbol, so the dynamic plan is refused
+    # and the call compiles statically instead of raising.
+    batch = torch.export.Dim("batch", min=1, max=16)
+    args, kwargs = _inputs(batch=4)
+    program = torch.export.export(
+        _Scaled().eval(),
+        args,
+        kwargs,
+        dynamic_shapes={"x": {0: 2 * batch}, "scale": None, "bias": None},
+    )
+    compiled = _export.CompiledProgram(program, torch.device("cpu"))
+    (x, scale), kwargs = _inputs(batch=4)
+    compiled(x, scale, **kwargs)
+    (wide, _), _ = _inputs(batch=8)
+    compiled(wide, scale, **kwargs)
+    assert fake_native == [((4, 4), (3,)), ((8, 4), (3,))]
+
+
 def test_rejects_unsupported_inputs(fake_native):
     compiled = _export.CompiledProgram(_program(), torch.device("cpu"))
     (x, _), kwargs = _inputs()
