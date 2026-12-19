@@ -35,6 +35,7 @@ if(ENABLE_ROCMLIRTRITON)
     RocMlir/AdaptiveBenchmark.cpp
     RocMlir/RocMlirKernelCompiler.cpp
     RocMlir/RocMlirAutotune.cpp
+    RocMlirChannelsLastGate.cpp
     RocMlir/TosaAttentionToRock.cpp
     ${CMAKE_SOURCE_DIR}/tools/problem-cache/nearest_conv_tune.cpp
   )
