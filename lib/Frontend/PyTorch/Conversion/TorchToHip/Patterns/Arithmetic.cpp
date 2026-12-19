@@ -281,8 +281,12 @@ class ScalarLowering : public OpConversionPattern<TorchOp> {
     const bool integerSub = std::is_same_v<TorchOp, Torch::AtenSubScalarOp> &&
                             source.isSignlessInteger(64) &&
                             element.isSignlessInteger(64);
+    const bool integerMul = std::is_same_v<TorchOp, Torch::AtenMulScalarOp> &&
+                            source.isSignlessInteger(64) &&
+                            element.isSignlessInteger(64);
     if ((!promoteInt && source != element) ||
-        (!widenHalf && !integerAdd && !integerSub && !element.isF32()))
+        (!widenHalf && !integerAdd && !integerSub && !integerMul &&
+         !element.isF32()))
       return rewriter.notifyMatchFailure(op,
                                          "unsupported scalar arithmetic dtype");
 
@@ -297,7 +301,7 @@ class ScalarLowering : public OpConversionPattern<TorchOp> {
             op, "requires a constant integer scalar above the minimum");
       scalar = rewriter.getIntegerAttr(arithmeticType,
                                        -integer.getValueAttr().getValue());
-    } else if (integerSub) {
+    } else if (integerSub || integerMul) {
       auto integer =
           op.getOther().template getDefiningOp<Torch::ConstantIntOp>();
       if (!integer)
