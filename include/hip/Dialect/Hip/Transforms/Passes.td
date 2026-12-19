@@ -1044,28 +1044,29 @@ def PoolAllocsPass : Pass<"hip-pool-allocs", "mlir::func::FuncOp"> {
   ];
 }
 
-def AssignPoolSlotsPass : Pass<"hip-assign-pool-slots", "mlir::ModuleOp"> {
-  let summary = "Keep outlined bodies off pool slots still live in callers";
+def ResolvePoolDomainConflictsPass
+    : Pass<"hip-resolve-pool-domain-conflicts", "mlir::ModuleOp"> {
+  let summary = "Resolve pool domain conflicts across outlined calls";
   let description = [{
     Run after hip-pool-allocs and before hip-collect-pool-metadata. Follow
     aliases through each call and choose one domain ID per hip.get_pool
-    that is safe at every call site. If and Loop inherit the active pool
-    array; Scan switches to a separate array. Verify the proposed IDs
+    that is safe at every call site. Outlined operations declare their
+    callees and pool isolation policy. Verify the proposed IDs
     before rewriting. Entry IDs, sizes, acquisition points and view offsets
-    are unchanged. A partially live slot cannot be shared.
+    are unchanged. A partially live domain cannot be shared.
   }];
 }
 
-def VerifyPoolSlotsPass : Pass<"hip-verify-pool-slots", "mlir::ModuleOp"> {
+def VerifyPoolDomainsPass : Pass<"hip-verify-pool-domains", "mlir::ModuleOp"> {
   let summary = "Check device pool ownership across outlined control flow";
   let description = [{
     Check the current IDs or a proposed assignment without rewriting IR.
-    Reject a call if it or a descendant may acquire a slot that the caller
+    Reject a call if it or a descendant may acquire a domain that the caller
     still references in the same runtime pool array.
   }];
   let options = [
     ListOption<"propose", "propose", "std::string",
-               "Check function:slot:replacement instead of the ID in the IR">
+               "Check function:domain:replacement instead of the ID in the IR">
   ];
 }
 
@@ -1080,7 +1081,7 @@ def CollectPoolMetadataPass
     hipdnn.buffer_domains) on that function, because a function pass may not
     write its parent module while other threads run it on sibling functions.
 
-    After optional slot assignment, copy @main_graph's summary onto
+    After optional pool domain conflict resolution, copy @main_graph's summary onto
     the module, where hip-generate-interface reads it to size pool 0 at
     session start. Attributes @main_graph does not have are removed from the
     module. The per-function copies are removed afterwards.

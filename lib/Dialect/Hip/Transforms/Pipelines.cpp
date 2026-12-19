@@ -449,8 +449,8 @@ void mlir::hip::buildOnnxToHipPipelineTail(
 
   // All local plans must be complete before checking caller lifetimes.
   // Assignment verifies the proposed IDs before applying them.
-  if (options.assignPoolSlots)
-    pm.addPass(mlir::hip::createAssignPoolSlotsPass());
+  if (options.resolvePoolDomainConflicts)
+    pm.addPass(mlir::hip::createResolvePoolDomainConflictsPass());
 
   // hip-pool-allocs records each function's pool summary on that function (a
   // function pass may not write the module that sibling threads share). Copy
@@ -712,7 +712,7 @@ void mlir::hip::buildHipdnnPipeline(OpPassManager &pm,
   OnnxToHipPipelineOptions onnxOpts;
   onnxOpts.externalizeOutputDir = options.constantsDir;
   onnxOpts.externalizeMinNumElements = options.externalizeMinNumElements;
-  onnxOpts.assignPoolSlots = options.assignPoolSlots;
+  onnxOpts.resolvePoolDomainConflicts = options.resolvePoolDomainConflicts;
   buildOnnxToHipPipeline(pm, onnxOpts);
 
   HipToLLVMPipelineOptions llvmOpts;

@@ -1,18 +1,18 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 //
-// RUN: hip-mlir-opt %s --split-input-file --hip-verify-pool-slots --verify-diagnostics
+// RUN: hip-mlir-opt %s --split-input-file --hip-verify-pool-domains --verify-diagnostics
 
-// A subview used for the last time as a capture is still live in the body.
+// A last-use capture is live even when only the second callee conflicts.
 func.func @capture(%ctx: !hip.context, %cond: i1, %out: memref<1xi8>) {
   %size = arith.constant 256 : index
   %zero = arith.constant 0 : index
   %p = hip.get_pool(%ctx, %size) : memref<?xi8>
   %v = memref.view %p[%zero][] : memref<?xi8> to memref<4xi8>
   %s = memref.subview %v[0] [1] [1] : memref<4xi8> to memref<1xi8, strided<[1]>>
-  // expected-error @+1 {{live caller pool slot 0 may be acquired by @take}}
+  // expected-error @+1 {{live caller pool domain 0 may be acquired by @take}}
   hip.if(%ctx, %cond) outs(%out : memref<1xi8>) captures(%s : memref<1xi8, strided<[1]>>)
-      then @take else @skip {num_outputs = 1 : i32}
+      then @skip else @take {num_outputs = 1 : i32}
   return
 }
 func.func private @take(%ctx: !hip.context, %s: memref<1xi8, strided<[1]>>, %out: memref<1xi8>) {
@@ -36,7 +36,7 @@ func.func @late(%ctx: !hip.context) {
   %size = arith.constant 256 : index
   %zero = arith.constant 0 : index
   %p = hip.get_pool(%ctx, %size) : memref<?xi8>
-  // expected-error @+1 {{live caller pool slot 0 may be acquired by @middle or a descendant}}
+  // expected-error @+1 {{live caller pool domain 0 may be acquired by @middle or a descendant}}
   call @middle(%ctx) : (!hip.context) -> ()
   %v = memref.view %p[%zero][] : memref<?xi8> to memref<4xi8>
   return
@@ -60,7 +60,7 @@ func.func @backedge(%ctx: !hip.context, %n: index) {
   %p = hip.get_pool(%ctx, %n) : memref<?xi8>
   scf.for %i = %c0 to %n step %c1 {
     %v = memref.load %p[%i] : memref<?xi8>
-    // expected-error @+1 {{live caller pool slot 0 may be acquired by @inner}}
+    // expected-error @+1 {{live caller pool domain 0 may be acquired by @inner}}
     func.call @inner(%ctx, %n) : (!hip.context, index) -> ()
   }
   return
@@ -81,7 +81,7 @@ func.func @carried(%ctx: !hip.context, %n: index, %cond: i1, %other: memref<4xi8
   %v = memref.view %p[%zero][] : memref<?xi8> to memref<8xi8>
   %packed = hip.packed_view %v[%zero] : memref<8xi8> to memref<4xi8>
   %selected = arith.select %cond, %other, %packed : memref<4xi8>
-  // expected-error @+1 {{live caller pool slot 0 may be acquired by @body}}
+  // expected-error @+1 {{live caller pool domain 0 may be acquired by @body}}
   hip.loop(%ctx, %n, %cond) iter_args(%selected : memref<4xi8>)
       body @body {cond_is_passthrough, num_loop_carried = 1 : i32}
   return
@@ -109,7 +109,7 @@ func.func @scanning(%ctx: !hip.context, %in: memref<2xi32>, %out: memref<2xi32>)
 func.func private @scan_body(%ctx: !hip.context, %in: memref<i32>, %out: memref<i32>) {
   %c8 = arith.constant 8 : index
   %p = hip.get_pool(%ctx, %c8) : memref<?xi8>
-  // expected-error @+1 {{live caller pool slot 0 may be acquired by @helper}}
+  // expected-error @+1 {{live caller pool domain 0 may be acquired by @helper}}
   call @helper(%ctx, %p) : (!hip.context, memref<?xi8>) -> ()
   return
 }
@@ -135,7 +135,7 @@ func.func @tensor_alias(%ctx: !hip.context, %n: index) -> i8 {
   %zero = arith.constant 0 : index
   %p = hip.get_pool(%ctx, %n) : memref<?xi8>
   %v = memref.view %p[%zero][] : memref<?xi8> to memref<4xi8>
-  // expected-error @+1 {{cannot track tensor alias of pool slot 0}}
+  // expected-error @+1 {{cannot track tensor alias of pool domain 0}}
   %t = bufferization.to_tensor %v : memref<4xi8> to tensor<4xi8>
   call @take(%ctx, %n) : (!hip.context, index) -> ()
   %x = tensor.extract %t[%zero] : tensor<4xi8>
@@ -160,6 +160,38 @@ func.func @caller(%ctx: !hip.context) {
 func.func @indirect(%f: () -> ()) {
   // expected-error @+1 {{cannot prove pool ownership for indirect call}}
   func.call_indirect %f() : () -> ()
+  return
+}
+
+// -----
+
+// A direct call from a different dialect is still a CallOpInterface.
+llvm.func @external()
+func.func @other_dialect() {
+  // expected-error @+1 {{external or unresolved callee @external}}
+  llvm.call @external() : () -> ()
+  return
+}
+
+// -----
+
+// The analysis cannot assume a function reference outside the two call
+// interfaces is harmless, even if the operation is otherwise well formed.
+func.func @address_taken() -> (() -> ()) {
+  // expected-error @+1 {{unmodeled function reference @body; expected HipOutlinedCallOpInterface or CallOpInterface}}
+  %f = func.constant @body : () -> ()
+  return %f : () -> ()
+}
+func.func private @body() {
+  return
+}
+
+// -----
+
+// A data symbol is not a callee.
+memref.global "private" @data : memref<1xi32>
+func.func @global() {
+  %g = memref.get_global @data : memref<1xi32>
   return
 }
 
@@ -195,7 +227,7 @@ func.func @cfg(%ctx: !hip.context, %n: index) {
 
 func.func @duplicate(%ctx: !hip.context, %n: index) {
   %p = hip.get_pool(%ctx, %n) : memref<?xi8>
-  // expected-error @+1 {{duplicate local pool slot 0}}
+  // expected-error @+1 {{duplicate local pool domain 0}}
   %q = hip.get_pool(%ctx, %n) : memref<?xi8>
   return
 }
@@ -231,7 +263,7 @@ func.func @outer(%ctx: !hip.context, %in: memref<2xi32>, %out: memref<2xi32>) {
 func.func private @middle(%ctx: !hip.context, %a: memref<i32>, %b: memref<i32>) {
   %in = memref.alloca() : memref<2xi32>
   %out = memref.alloca() : memref<2xi32>
-  // expected-error @+1 {{nested Scan has no separate pool array}}
+  // expected-error @+1 {{nested isolated calls have no separate pool array}}
   hip.scan(%ctx) scan_inputs(%in : memref<2xi32>) outs(%out : memref<2xi32>)
       body @leaf {num_scan_inputs = 1 : i32, num_scan_outputs = 1 : i32, num_state_variables = 0 : i32}
   return

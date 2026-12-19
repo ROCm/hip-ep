@@ -69,9 +69,9 @@ struct OnnxToHipPipelineOptions
       llvm::cl::desc("With skip-constant-data, serve eligible hip.qmoe expert "
                      "tables from disk through the runtime expert cache"),
       llvm::cl::init(true)};
-  Option<bool> assignPoolSlots{
-      *this, "assign-pool-slots",
-      llvm::cl::desc("Plan device pool slots across outlined calls"),
+  Option<bool> resolvePoolDomainConflicts{
+      *this, "resolve-pool-domain-conflicts",
+      llvm::cl::desc("Resolve device pool domain conflicts across calls"),
       llvm::cl::init(false)};
 };
 
@@ -165,9 +165,9 @@ struct HipdnnPipelineOptions
       llvm::cl::desc(
           "Minimum number of tensor elements to externalize (0 = disabled)"),
       llvm::cl::init(0)};
-  Option<bool> assignPoolSlots{
-      *this, "assign-pool-slots",
-      llvm::cl::desc("Plan device pool slots across outlined calls"),
+  Option<bool> resolvePoolDomainConflicts{
+      *this, "resolve-pool-domain-conflicts",
+      llvm::cl::desc("Resolve device pool domain conflicts across calls"),
       llvm::cl::init(false)};
 };
 

@@ -1,13 +1,13 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
-// RUN: not hip-mlir-opt %s --onnx-to-hip-pipeline='assign-pool-slots=false' --hip-verify-pool-slots 2>&1 | FileCheck %s --check-prefix=LOCAL
-// RUN: hip-mlir-opt %s --onnx-to-hip-pipeline='assign-pool-slots=true' --hip-verify-pool-slots | FileCheck %s
-// RUN: hip-mlir-opt %s --hipdnn-pipeline='assign-pool-slots=true' --dump-pass-pipeline -o /dev/null 2>&1 | FileCheck %s --check-prefix=ORDER
+// RUN: not hip-mlir-opt %s --onnx-to-hip-pipeline='resolve-pool-domain-conflicts=false' --hip-verify-pool-domains 2>&1 | FileCheck %s --check-prefix=LOCAL
+// RUN: hip-mlir-opt %s --onnx-to-hip-pipeline='resolve-pool-domain-conflicts=true' --hip-verify-pool-domains | FileCheck %s
+// RUN: hip-mlir-opt %s --hipdnn-pipeline='resolve-pool-domain-conflicts=true' --dump-pass-pipeline -o /dev/null 2>&1 | FileCheck %s --check-prefix=ORDER
 
-// LOCAL: live caller pool slot 0 may be acquired by @main_graph_if_then
+// LOCAL: live caller pool domain 0 may be acquired by @main_graph_if_then
 // ORDER: hip-pool-allocs
-// ORDER: hip-assign-pool-slots
+// ORDER: hip-resolve-pool-domain-conflicts
 // ORDER: hip-collect-pool-metadata
 
 // The Relu result is captured and read again after the If. Its 256 bytes

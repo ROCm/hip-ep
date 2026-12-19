@@ -17,7 +17,11 @@ from pathlib import Path
 def run(directory: Path, assign: bool) -> None:
     inputs = Path(__file__).resolve().parent
     fixtures = inputs.parent / "Dialect"
-    flags = ["--hip-assign-pool-slots", "--hip-verify-pool-slots"] if assign else []
+    flags = (
+        ["--hip-resolve-pool-domain-conflicts", "--hip-verify-pool-domains"]
+        if assign
+        else []
+    )
     sources = []
     for name, passes in (
         ("hip-pool-call-lifetime", ["--hip-pool-allocs"]),

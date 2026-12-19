@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 //
-// RUN: hip-mlir-opt %s --hip-assign-pool-slots --hip-verify-pool-slots | FileCheck %s
+// RUN: hip-mlir-opt %s --hip-resolve-pool-domain-conflicts --hip-verify-pool-domains | FileCheck %s
 //
 // Inputs/run_pool_slots.py executes this with the CPU driver. It calls
 // reserve before or after timeline (or skips it). The parent keeps only

@@ -232,8 +232,8 @@ the selected perfConfig string are printed only with `--verbose`.
 | `hip-resolve-memref-dims` | func.func | Fold post-bufferization `memref.dim` through view/reshape chains before pool planning. |
 | `hip-hoist-alloc-size-arith` | func.func | Hoist pure size producers before the earliest allocation their dependencies permit (PoolAllocs precondition). |
 | `hip-pool-allocs` | func.func | Pack allocations into one or more grow-on-demand GPU pools; record the pool summary on each function. |
-| `hip-assign-pool-slots` | module | Optionally reassign outlined bodies' pool IDs to protect caller lifetimes. Enable with `assign-pool-slots=true` on `--onnx-to-hip-pipeline` or `--hipdnn-pipeline`. |
-| `hip-verify-pool-slots` | module | Check pool IDs against live caller slots without rewriting the module. |
+| `hip-resolve-pool-domain-conflicts` | module | Reassign conflicting pool IDs across calls. Enable with `resolve-pool-domain-conflicts=true` on `--onnx-to-hip-pipeline` or `--hipdnn-pipeline`. |
+| `hip-verify-pool-domains` | module | Check pool IDs against live caller domains without rewriting the module. |
 | `hip-collect-pool-metadata` | module | Copy `@main_graph`'s pool summary onto the module for `generate-interface`; remove the per-function copies. |
 | `hip-lower-allocs` | func.func | Replace `memref.alloc`/`dealloc` with `hip.alloc`/`hip.free`. |
 | `hip-relax-multi-dyn-expand-shape` | func.func | Rewrite multi-dynamic-per-group `memref.expand_shape` → `reinterpret_cast`, and fold constant `output_shape` operands of dynamic dims into a refined result type (with `memref.cast`s), before strided-metadata expansion. |
@@ -427,7 +427,7 @@ ONNX → HIP  (buildOnnxToHipPipeline)
   func.func(canonicalize)
   func.func(hip-hoist-alloc-size-arith)
   func.func(hip-pool-allocs)
-  hip-assign-pool-slots  (if assign-pool-slots=true)
+  hip-resolve-pool-domain-conflicts  (if resolve-pool-domain-conflicts=true)
   hip-collect-pool-metadata
   «slot: AfterPoolAllocs»
   convert-bufferization-to-memref

@@ -1,15 +1,15 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 //
-// RUN: hip-mlir-opt %s --hip-assign-pool-slots --hip-verify-pool-slots -o %t
+// RUN: hip-mlir-opt %s --hip-resolve-pool-domain-conflicts --hip-verify-pool-domains -o %t
 // RUN: FileCheck %s < %t
-// RUN: hip-mlir-opt %t --hip-assign-pool-slots --hip-verify-pool-slots -o %t.again
+// RUN: hip-mlir-opt %t --hip-resolve-pool-domain-conflicts --hip-verify-pool-domains -o %t.again
 // RUN: diff %t %t.again
-// RUN: not hip-mlir-opt %t --hip-verify-pool-slots='propose=choose:2:0' 2>&1 | FileCheck %s --check-prefix=UNSAFE
-// RUN: not hip-mlir-opt %t --hip-verify-pool-slots='propose=choose:2:2147483647' 2>&1 | FileCheck %s --check-prefix=INVALID
-// RUN: hip-mlir-opt %s --hip-assign-pool-slots --hip-collect-pool-metadata | FileCheck %s --check-prefix=ENTRY
-// UNSAFE: live caller pool slot 0 may be acquired by @choose
-// INVALID: invalid proposed pool slot 2147483647
+// RUN: not hip-mlir-opt %t --hip-verify-pool-domains='propose=choose:2:0' 2>&1 | FileCheck %s --check-prefix=UNSAFE
+// RUN: not hip-mlir-opt %t --hip-verify-pool-domains='propose=choose:2:2147483647' 2>&1 | FileCheck %s --check-prefix=INVALID
+// RUN: hip-mlir-opt %s --hip-resolve-pool-domain-conflicts --hip-collect-pool-metadata | FileCheck %s --check-prefix=ENTRY
+// UNSAFE: live caller pool domain 0 may be acquired by @choose
+// INVALID: invalid proposed pool domain 2147483647
 // ENTRY: module attributes {{.*}}hipdnn.pool_size = 256 : i64
 
 // D1 is dead (128 B); D2 will be reacquired after the call (1024 B).

@@ -6,7 +6,7 @@
 // their unsafe capacities (256/512 B) cannot hold both live allocations.
 // The safe reuse control below must retain exactly the baseline capacity.
 // RUN: hip-mlir-opt --hip-pool-allocs %s | FileCheck %s --check-prefix=LOCAL
-// RUN: hip-mlir-opt --hip-pool-allocs --hip-assign-pool-slots --hip-verify-pool-slots %s | FileCheck %s --check-prefix=ASSIGNED
+// RUN: hip-mlir-opt --hip-pool-allocs --hip-resolve-pool-domain-conflicts --hip-verify-pool-domains %s | FileCheck %s --check-prefix=ASSIGNED
 
 // ASSIGNED-LABEL: func.func @probe
 // ASSIGNED: hip.get_pool({{.*}}) : memref<?xi8>

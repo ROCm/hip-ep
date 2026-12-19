@@ -55,31 +55,37 @@ The default domain ID is zero and is omitted from textual IR. Additional domains
 → CSE → canonicalize
 → hip-hoist-alloc-size-arith
 → hip-pool-allocs
-→ hip-assign-pool-slots (optional)
+→ hip-resolve-pool-domain-conflicts (optional)
 → hip-collect-pool-metadata
 → convert-bufferization-to-memref
 → CSE → canonicalize
 → hip-lower-allocs
 ```
 
-### Pool slots across outlined calls
+### Pool domains across outlined calls
 
 `hip-pool-allocs` numbers domains independently in each function. An outlined
 If or Loop body uses the caller's runtime pool array. Acquiring the same ID
 can overwrite a live capture or invalidate an earlier view if the pool grows.
 Scan switches to a separate array for its body and descendants.
 
-The built-in module pass `hip-assign-pool-slots` checks the caller's base and
-aliases at each call. It preserves safe IDs and the entry's pool summary.
-For a conflict it chooses an ID legal at every call site, then verifies the
-complete assignment before rewriting. This changes no sizes or view offsets.
-Even one live view protects a whole slot, which can increase retained memory.
-The pass is opt-in via `assign-pool-slots=true` on `--onnx-to-hip-pipeline`
-or `--hipdnn-pipeline`. `hip-verify-pool-slots` checks a plan without changing it.
+`PoolLifetimeAnalysis` tracks the caller's base and aliases at each call.
+New outlined operations implement `HipOutlinedCallOpInterface`: return every
+possible body from `getOutlinedCallees()` and report whether the driver switches
+pool arrays in `usesIsolatedPool()`. Ordinary direct calls use MLIR's
+`CallOpInterface` and inherit the active array. Indirect calls, unresolved
+callees, unmodeled function references and nested pool isolation are rejected.
+
+`hip-resolve-pool-domain-conflicts` preserves safe IDs and the entry's pool
+summary. For a conflict it chooses an ID legal at every call site and verifies
+the complete assignment before rewriting. Sizes and view offsets do not change.
+Even one live view protects a whole domain, which can increase retained memory.
+Enable `resolve-pool-domain-conflicts=true` on `--onnx-to-hip-pipeline` or
+`--hipdnn-pipeline`. `hip-verify-pool-domains` checks a plan without changing it.
 
 ```sh
 hip-mlir-opt test/lit/Pipeline/if-pool-lifetime.mlir \
-  --onnx-to-hip-pipeline='assign-pool-slots=true' --hip-verify-pool-slots
+  --onnx-to-hip-pipeline='resolve-pool-domain-conflicts=true' --hip-verify-pool-domains
 ```
 
 To compare the lowered If branches with and without assignment on the CPU,
@@ -260,7 +266,7 @@ A domain with no dynamic groups and a zero-byte static prefix emits no `hip.get_
 ## Compiler/runtime contract
 
 PoolAllocs records these attributes on each function it plans. It is a per-function pass, which MLIR runs in parallel, so it must
-not write the module that sibling threads share. After optional slot assignment, `hip-collect-pool-metadata` copies `@main_graph`'s attributes
+not write the module that sibling threads share. After optional conflict resolution, `hip-collect-pool-metadata` copies `@main_graph`'s attributes
 onto the module (dropping any that `@main_graph` lacks), and removes the per-function copies, so only the module copy reaches
 `generate-interface`:
 
