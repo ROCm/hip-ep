@@ -401,7 +401,11 @@ class UnaryLowering : public OpConversionPattern<TorchOp> {
                              std::is_same_v<TorchOp, Torch::AtenSqrtOp> ||
                              std::is_same_v<TorchOp, Torch::AtenTanhOp> ||
                              std::is_same_v<TorchOp, Torch::AtenErfOp>);
-    if (!element.isF32() && !halfSupported && !bfloatSupported)
+    // The absolute-value kernel also has an INT64 variant.
+    const bool integerSupported = element.isSignlessInteger(64) &&
+                                  std::is_same_v<TorchOp, Torch::AtenAbsOp>;
+    if (!element.isF32() && !halfSupported && !bfloatSupported &&
+        !integerSupported)
       return rewriter.notifyMatchFailure(op, "unsupported unary dtype");
 
     FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
