@@ -303,8 +303,13 @@ viewSizes(ConversionPatternRewriter &rewriter, Location loc, Value input,
     known = known ? Value(arith::MulIOp::create(rewriter, loc, known, value))
                   : value;
   }
-  if (!count || !known)
+  if (!count)
     return failure();
+  // A lone -1 (view(-1)) has an empty product of other sizes: flatten.
+  if (!known) {
+    sizes[*inferred] = count;
+    return sizes;
+  }
   sizes[*inferred] =
       arith::DivUIOp::create(rewriter, loc, count, known).getResult();
   return sizes;

@@ -166,3 +166,19 @@ module {
     return %1 : !torch.vtensor<[?,4],f32>
   }
 }
+
+// -----
+
+// view(-1) flattens a dynamic tensor: the only size is the element count.
+
+// CHECK-LABEL: func.func @view_flatten(
+// CHECK: tensor.collapse_shape {{.*}} : tensor<?x?xf32> into tensor<?xf32>
+// CHECK-NOT: torch.
+module {
+  func.func @view_flatten(%arg0: !torch.vtensor<[?,?],f32>) -> !torch.vtensor<[?],f32> {
+    %int-1 = torch.constant.int -1
+    %0 = torch.prim.ListConstruct %int-1 : (!torch.int) -> !torch.list<int>
+    %1 = torch.aten.view %arg0, %0 : !torch.vtensor<[?,?],f32>, !torch.list<int> -> !torch.vtensor<[?],f32>
+    return %1 : !torch.vtensor<[?],f32>
+  }
+}
