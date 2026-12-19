@@ -30,15 +30,20 @@ class EmbeddingLowering : public OpConversionPattern<Torch::AtenEmbeddingOp> {
     auto indicesType = dyn_cast<RankedTensorType>(indices.getType());
     auto resultType =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    // The gather kernel moves rows as bytes, so any floating-point width works.
     if (!weightType || !weightType.hasStaticShape() ||
-        weightType.getRank() != 2 || !weightType.getElementType().isF32() ||
+        weightType.getRank() != 2 ||
+        !(weightType.getElementType().isF32() ||
+          weightType.getElementType().isF16() ||
+          weightType.getElementType().isBF16()) ||
         weightType.getDimSize(0) == 0 || weightType.getDimSize(1) == 0 ||
         !indicesType || !indicesType.hasStaticShape() ||
         !indicesType.getElementType().isSignlessInteger(64) ||
         llvm::is_contained(indicesType.getShape(), 0) || !resultType ||
         resultType.getElementType() != weightType.getElementType())
       return rewriter.notifyMatchFailure(
-          op, "requires a static FP32 weight matrix and static i64 indices");
+          op, "requires a static FP32, FP16 or BF16 weight matrix and i64 "
+              "indices");
 
     SmallVector<int64_t> shape(indicesType.getShape());
     shape.push_back(weightType.getDimSize(1));
