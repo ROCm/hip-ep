@@ -195,12 +195,36 @@ func.func @skip_rms_norm_mixed(%ctx: !hip.context) {
   // Element sizes in/skip/gamma/out/sum = 4/2/2/2/4 go to the _mixed entry.
   // CHECK-DAG: llvm.mlir.constant(4 : i64) : i64
   // CHECK-DAG: llvm.mlir.constant(2 : i64) : i64
-  // CHECK: llvm.call @wrap_skip_simplified_layer_norm_mixed({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, f32) -> i32
+  // CHECK: %[[NO_ROUND:.*]] = llvm.mlir.constant(0 : i32) : i32
+  // CHECK: llvm.call @wrap_skip_simplified_layer_norm_mixed({{.*}}, %[[NO_ROUND]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, f32, i32) -> i32
   // CHECK-NOT: llvm.call @wrap_skip_simplified_layer_norm(
   hip.skip_rms_norm(%ctx)
       ins(%input, %skip, %gamma : memref<1x2880xf32, 1>, memref<1x2880xf16, 1>, memref<2880xf16, 1>)
       outs(%output, %skip_output : memref<1x2880xf16, 1>, memref<1x2880xf32, 1>)
       {epsilon = 9.99999974e-06 : f32}
+
+  return
+}
+
+// ===== round_sum =====
+
+// Only the _mixed entry carries round_sum, so a uniform-type norm that rounds
+// its sum goes there too.
+// CHECK-LABEL: @skip_rms_norm_round_sum
+func.func @skip_rms_norm_round_sum(%ctx: !hip.context) {
+  %input = memref.alloc() : memref<1x1024xf16, 1>
+  %skip = memref.alloc() : memref<1x1024xf16, 1>
+  %gamma = memref.alloc() : memref<1024xf16, 1>
+  %output = memref.alloc() : memref<1x1024xf16, 1>
+  %sum = memref.alloc() : memref<1x1024xf16, 1>
+
+  // CHECK: %[[ROUND:.*]] = llvm.mlir.constant(1 : i32) : i32
+  // CHECK: llvm.call @wrap_skip_simplified_layer_norm_mixed({{.*}}, %[[ROUND]]) :
+  // CHECK-NOT: llvm.call @wrap_skip_simplified_layer_norm(
+  hip.skip_rms_norm(%ctx)
+      ins(%input, %skip, %gamma : memref<1x1024xf16, 1>, memref<1x1024xf16, 1>, memref<1024xf16, 1>)
+      outs(%output, %sum : memref<1x1024xf16, 1>, memref<1x1024xf16, 1>)
+      {epsilon = 9.99999997e-07 : f32, round_sum}
 
   return
 }

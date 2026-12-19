@@ -12,8 +12,8 @@
 // A rule reads its operands' extents, builds the result's, and says so. It
 // never asks what the capture observed, because the point of the derivation is
 // to reach an expression the observation cannot supply -- except where GGML
-// only gives the boundaries and not the way they were drawn, which is the one
-// thing `relayout` is for.
+// only gives the boundaries and not the way they were drawn (`relayout`), or
+// where an extent was chosen and only recorded (`chosenExtent`).
 //
 //===----------------------------------------------------------------------===//
 
@@ -60,6 +60,10 @@ public:
   /// the operand at `otherSlot` has at `otherDimension`.
   virtual void equate(int64_t slot, unsigned dimension, int64_t otherSlot,
                       unsigned otherDimension) = 0;
+
+  /// GGML requires the operands at `slot` and `otherSlot` to hold as many
+  /// elements (a copy's source and destination).
+  virtual void equateElements(int64_t slot, int64_t otherSlot) {}
 };
 
 /// What a shape rule may read and what it produces.
@@ -104,6 +108,13 @@ public:
                                           const Shape &sourceStrides,
                                           ArrayRef<int64_t> extents,
                                           ArrayRef<int64_t> strides) = 0;
+
+  /// An extent of the result whoever built the graph chose (a repetition's
+  /// count, how many of the largest a selection keeps), which GGML records
+  /// only as the number the result has. What other operations require of it
+  /// decides whether it varies with the request; nothing requiring anything,
+  /// it is that number.
+  virtual shape_expr::Expr chosenExtent(unsigned dimension) = 0;
 
   virtual shape_expr::Arithmetic &arithmetic() = 0;
 

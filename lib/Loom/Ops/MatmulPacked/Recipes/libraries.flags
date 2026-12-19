@@ -1,0 +1,25 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# Licensed under the MIT License.
+
+# Shared decoders, matrix cores and RDNA schedule defaults. Paths are relative to this recipe directory.
+--library=matmul/cores/wmma_rows.loom
+--library=matmul/cores/wmma_128x64.loom
+--library=matmul/cores/wmma_wide.loom
+--library=matmul/kernels/wmma.loom
+--library=matmul/cores/wmma_core.loom
+--library=matmul/cores/iq2_codebook.loom
+--library=matmul/cores/wmma_quantized.loom
+--library=matmul/cores/block_dot.loom
+--library=quantization/ggml/packet.loom
+--library=quantization/ggml/decode.loom
+--library=quantization/ggml/basic.loom
+--library=quantization/ggml/k_blocks.loom
+--library=quantization/ggml/iq.loom
+--library=quantization/ggml/compact.loom
+--library=quantization/ggml/bytes.loom
+--config-file=data/codebook-config.json
+--library=matmul/schedules/f16_launch_grid.loom
+--library=quantization/ggml/capabilities.loom
+--library=targets/rdna_hardware.loom
+--library=targets/amdgpu_grid_limits.loom
+--library=matmul/schedules/packed_rdna.loom

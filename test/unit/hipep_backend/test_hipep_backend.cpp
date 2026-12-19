@@ -16,10 +16,14 @@
 #include "Graph.h"
 #include "Ops.h"
 
+#include "hip/Conversion/GgmlToHip/PackedMatmulAdmission.h"
+#include "hip/Dialect/Hip/IR/HipKQuant.h"
+#include "hip/Dialect/Hip/Transforms/Pipelines.h"
 #include "hip/Frontend/Ggml/GgmlEmitter.h"
 #include "hip/Frontend/Ggml/GgmlTensor.h"
 #include "hip/Frontend/Ggml/SplitCompiler.h"
 #include "hip/kquant_abi.h"
+#include "llvm/ADT/STLExtras.h"
 
 #include "llvm/ADT/StringRef.h"
 
@@ -28,6 +32,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <iterator>
 #include <memory>
@@ -55,8 +60,8 @@ void check(bool passed, const std::string &what) {
 //===----------------------------------------------------------------------===//
 
 /// ggml's type numbers the tests use.
-constexpr int32_t kF32 = 0, kF16 = 1, kQ4K = 12, kI32 = 26, kI64 = 27,
-                  kBF16 = 30;
+constexpr int32_t kF32 = 0, kF16 = 1, kQ40 = 2, kQ4K = 12, kI32 = 26, kI64 = 27,
+                  kBF16 = 30, kTQ20 = 35;
 
 size_t typeSize(int32_t type) {
   return static_cast<size_t>(hip::ggml::typeLayout(type)->typeSize);
@@ -232,6 +237,28 @@ struct Context {
     Tensor *r = like(a);
     r->op = "DIV";
     r->src[0] = a, r->src[1] = b;
+    return r;
+  }
+  /// ggml_repeat_4d: `a` tiled to `ne`.
+  Tensor *repeat(const Tensor *a, std::initializer_list<int64_t> ne) {
+    Tensor *r = tensor(a->type, ne);
+    r->op = "REPEAT";
+    r->src[0] = a;
+    return r;
+  }
+  /// ggml_fill_inplace: `value` into `a`'s own bytes.
+  Tensor *fillInPlace(const Tensor *a, float value) {
+    Tensor *r = viewOf(a);
+    std::memcpy(r->opParams, &value, sizeof(value));
+    r->op = "FILL";
+    r->src[0] = a;
+    return r;
+  }
+  /// ggml_cast: `a`'s elements as `type`, the copy its own destination.
+  Tensor *cast(const Tensor *a, int32_t type) {
+    Tensor *r = tensor(type, {a->ne[0], a->ne[1], a->ne[2], a->ne[3]});
+    r->op = "CPY";
+    r->src[0] = a, r->src[1] = r;
     return r;
   }
   /// ggml_pad: `rows` rows of zeros after the last.
@@ -440,11 +467,10 @@ void testAttentionLayerSymbols() {
         "a row per token is written");
   check(symbolAt(spec, layer.leafIndex("ROCm0#node_1#0"), 1) == tokens,
         "the copy's rows are the positions RoPE turns");
-  check(symbolAt(spec, layer.cacheWindowIndex(), 2) == slots,
-        "the window is as wide as the mask");
-  check(symbolAt(spec, layer.leafIndex("ROCm0#node_1#0"), 0) == nullptr &&
-            symbolAt(spec, layer.cacheWindowIndex(), 0) == nullptr,
-        "a product's shared extent and a head are the weight's");
+  check(symbolAt(spec, layer.leafIndex("ROCm0#node_1#0"), 0) == nullptr,
+        "a product's shared extent is the weight's");
+  check(symbolAt(spec, layer.cacheWindowIndex(), 2) == nullptr,
+        "the window's width is derived, not read");
   for (int d = 0; d < 4; ++d) {
     check(symbolAt(spec, layer.leafIndex("blk.0.attn_q.weight"), d) == nullptr,
           "the weight is fixed");
@@ -452,7 +478,8 @@ void testAttentionLayerSymbols() {
           "the cache is fixed");
   }
   check(slots->maximum == 1024,
-        "the window is bounded by the cache it is a window of");
+        "the mask is as wide as the window, bounded by the cache it is a "
+        "window of");
 }
 
 void testEqualExtentsAreSeparateSymbols() {
@@ -462,8 +489,6 @@ void testEqualExtentsAreSeparateSymbols() {
   const auto *slots = symbolAt(spec, layer.leafIndex("kq_mask"), 0);
   check(tokens && slots && tokens != slots,
         "256 tokens and 256 slots are two symbols");
-  check(symbolAt(spec, layer.cacheWindowIndex(), 2) == slots,
-        "the window is the slots");
   check(symbolAt(spec, layer.leafIndex("ROCm0#node_1#0"), 1) == tokens,
         "the copy's rows are the tokens");
 }
@@ -474,9 +499,7 @@ void testSingleTokenIsStatic() {
   check(symbolAt(spec, layer.leafIndex("inp_pos"), 0) == nullptr,
         "one token is no symbol");
   const auto *slots = symbolAt(spec, layer.leafIndex("kq_mask"), 0);
-  check(slots != nullptr &&
-            symbolAt(spec, layer.cacheWindowIndex(), 2) == slots,
-        "the slots still are");
+  check(slots != nullptr, "the slots still are");
 }
 
 /// A split reading a copy the scheduler made of a tensor computed elsewhere:
@@ -614,6 +637,240 @@ void testPartialRowWrites() {
   check(count("ggml.set_rows") == 1, "and written once");
 }
 
+/// The emitted module of a split, and how often `what` appears in it.
+struct Emitted {
+  std::string module;
+  size_t count(const char *what) const {
+    size_t n = 0;
+    for (size_t at = module.find(what); at != std::string::npos;
+         at = module.find(what, at + 1))
+      ++n;
+    return n;
+  }
+};
+
+Emitted emit(const SplitDescBuilder &split) {
+  hipep_backend::Graph graph(split.desc());
+  std::unique_ptr<capture::SplitCapture> captured =
+      capture::captureSplit(graph.split, graph.tensors, nullptr);
+  return {hip::ggml::emit::serializeModule(captured->graph, {})};
+}
+
+/// Whether `graph` exports the node of `t`'s name.
+bool isExported(const hipep_backend::Graph &graph, const Tensor *t) {
+  for (size_t i = 0; i < graph.split.nodes.size(); ++i)
+    if (graph.split.nodes[i]->name == t->name)
+      return graph.split.exported[i];
+  return false;
+}
+
+/// A split's last node that its caller reads without marking it an output
+/// (an encoder's embeddings, read as the graph's last node): nothing in the
+/// split reads it, so it is a result all the same, and a view of it makes
+/// the node it views one. Without that, the code would compute nothing.
+void testUnmarkedResults() {
+  Context c;
+  Tensor *x = c.named(c.tensor(kF32, {8, 3}), "ROCm0#x#0");
+  Tensor *sum = c.named(c.add(x, x), "sum");
+  Tensor *last = c.named(c.add(sum, x), "last");
+  Tensor *viewed = c.named(c.add(x, sum), "viewed");
+  Tensor *view = c.named(c.reshape2d(viewed, 4, 6), "view");
+  SplitDescBuilder split(Context::forward({last, view}), {});
+  for (const Tensor *t : {sum, last, viewed, view})
+    split.tensors[static_cast<size_t>(split.indexOf(t))].exported = false;
+  hipep_backend::Graph graph(split.desc());
+  auto exported = [&](const Tensor *t) { return isExported(graph, t); };
+  check(exported(last), "an unread last node is a result");
+  check(exported(viewed), "the node an unread view views is a result");
+  check(!exported(sum), "a node the split reads stays internal");
+  // And the code computes them: the module keeps every ADD, and both results
+  // leave it.
+  Emitted module;
+  bool emitted = true;
+  try {
+    module = emit(split);
+  } catch (const std::exception &e) {
+    std::printf("    %s\n", e.what());
+    emitted = false;
+  }
+  check(emitted, "a split of unmarked results is emitted");
+  check(module.count("ggml.add ") == 3, "its three additions are computed");
+  check(module.count("ggml.io_kind = \"model\"") == 2,
+        "the unread last node and the viewed node are its results");
+
+  // Through a chain of views (a reshape, then a permute) to the node they
+  // view; a write into memory outside the split (a copy into another tensor)
+  // is not made one; a node its caller marks stays marked.
+  Context d;
+  Tensor *y = d.named(d.tensor(kF32, {8, 3}), "ROCm0#y#0");
+  Tensor *outside = d.named(d.tensor(kF32, {8, 3}), "ROCm0#outside#0");
+  Tensor *chained = d.named(d.add(y, y), "chained");
+  Tensor *permuted =
+      d.named(d.permute(d.reshape3d(chained, 4, 2, 3), 1, 0, 2, 3), "permuted");
+  Tensor *copied = d.named(d.cpy(d.add(y, y), outside), "copied");
+  Tensor *marked = d.named(d.add(y, y), "marked");
+  SplitDescBuilder more(Context::forward({permuted, copied, marked}), {});
+  for (const Tensor *t : {chained, permuted, copied})
+    more.tensors[static_cast<size_t>(more.indexOf(t))].exported = false;
+  hipep_backend::Graph moreGraph(more.desc());
+  auto moreExported = [&](const Tensor *t) { return isExported(moreGraph, t); };
+  check(moreExported(chained), "the node a chain of views views is a result");
+  check(!moreExported(permuted) && !moreExported(copied),
+        "neither the view itself nor a copy into another tensor");
+  check(moreExported(marked), "a marked result stays one");
+
+  // An operation that names itself as an operand (ggml_cast's destination)
+  // is still unread.
+  Context e;
+  Tensor *z = e.named(e.tensor(kF32, {8, 3}), "ROCm0#z#0");
+  Tensor *self = e.named(e.add(z, z), "self");
+  self->src[1] = self;
+  SplitDescBuilder selfSplit(Context::forward({self}), {});
+  selfSplit.tensors[static_cast<size_t>(selfSplit.indexOf(self))].exported =
+      false;
+  hipep_backend::Graph selfGraph(selfSplit.desc());
+  check(isExported(selfGraph, self),
+        "an unread node that is its own operand is a result");
+}
+
+/// A recurrent state's step (llama.cpp's build_rs): a cell zeroed, the kept
+/// states copied into rows of it, and a copy of no states last. Each write
+/// of whole rows is the state with them replaced (ggml.store); the write of
+/// nothing leaves it as it was, the state the step hands on.
+void testRecurrentStateWrites() {
+  constexpr int64_t width = 8, cells = 4;
+  const size_t row = width * typeSize(kF32);
+  Context c;
+  Tensor *state = c.named(c.tensor(kF32, {width, cells}), "cache_s_l0");
+  Tensor *zeroed = c.fillInPlace(c.view2d(state, width, 1, row, 0), 0.0f);
+  Tensor *kept = c.named(c.tensor(kF32, {width, 2}), "ROCm0#kept#0");
+  Tensor *slots = c.cpy(kept, c.view2d(state, width, 2, row, 2 * row));
+  Tensor *nothing = c.named(c.tensor(kF32, {width, 0}), "ROCm0#none#0");
+  Tensor *none = c.cpy(nothing, c.view2d(state, width, 0, row, 0));
+  SplitDescBuilder split(Context::forward({zeroed, slots, none}), {},
+                         {"cache_s_l0"});
+  for (const Tensor *t : {zeroed, slots})
+    split.tensors[static_cast<size_t>(split.indexOf(t))].exported = false;
+  bool emitted = true;
+  Emitted module;
+  try {
+    module = emit(split);
+  } catch (const std::exception &e) {
+    std::printf("    %s\n", e.what());
+    emitted = false;
+  }
+  check(emitted, "a state written last by a copy of nothing is emitted");
+  check(module.count("ggml.store") == 2, "both rows' writes are stores");
+}
+
+/// Views of nothing: one inside a state of elements (a window of no states
+/// a step copies nothing into) is nothing, the split computable as it is;
+/// one of rows of nothing (a step's rows past its last layer when it
+/// outputs none) is made one row, as those rows are.
+void testEmptyViews() {
+  constexpr int64_t width = 8, cells = 4;
+  const size_t row = width * typeSize(kF32);
+  const auto padded = [](const SplitDescBuilder &split, const Tensor *t) {
+    hipep_backend::Graph graph(split.desc());
+    return std::count(graph.padded.begin(), graph.padded.end(),
+                      split.indexOf(t)) != 0;
+  };
+  {
+    Context c;
+    Tensor *state = c.named(c.tensor(kF32, {width, cells}), "cache_s_l0");
+    Tensor *nothing = c.named(c.tensor(kF32, {width, 0}), "ROCm0#none#0");
+    Tensor *window = c.view2d(state, width, 0, row, 2 * row);
+    Tensor *none = c.cpy(nothing, window);
+    SplitDescBuilder split(Context::forward({none}), {}, {"cache_s_l0"});
+    check(!padded(split, window),
+          "a view of no rows inside a state is nothing");
+  }
+  {
+    Context c;
+    Tensor *table = c.named(c.tensor(kF32, {width, 6}), "ROCm0#rows#0");
+    Tensor *ids = c.named(c.tensor(kI32, {0}), "ROCm0#ids#0");
+    Tensor *kept = c.getRows(table, ids);
+    Tensor *flat = c.reshape2d(kept, width, 0);
+    SplitDescBuilder split(Context::forward({flat}));
+    check(padded(split, kept) && padded(split, flat),
+          "a view of rows of nothing is one row, as they are");
+  }
+}
+
+/// Rows written through a view of a state that arranges each row otherwise
+/// (llama.cpp's convolution states: [columns, slot, channel] over rows of
+/// [channel, column]): the updates arranged as the state's rows are, then
+/// written into the state itself.
+void testRearrangedStateRows() {
+  constexpr int64_t columns = 3, channels = 2, slots = 4, written = 2;
+  Context c;
+  const size_t element = typeSize(kF32);
+  Tensor *state =
+      c.named(c.tensor(kF32, {columns * channels, slots}), "cache_r_l0");
+  Tensor *view = c.view3d(state, columns, slots, channels,
+                          columns * channels * element, columns * element, 0);
+  Tensor *updates =
+      c.named(c.tensor(kF32, {columns, written, channels}), "ROCm0#rows#0");
+  Tensor *ids = c.named(c.tensor(kI32, {written}), "ROCm0#ids#0");
+  Tensor *rows = c.setRows(view, updates, ids);
+  SplitDescBuilder split(Context::forward({rows}), {}, {"cache_r_l0"});
+  const Emitted module = emit(split);
+  check(module.count("ggml.permute") == 1 && module.count("ggml.cont") == 1,
+        "the updates arranged as the state's rows");
+  check(module.count("ggml.set_rows") == 1 &&
+            module.count("-> tensor<1x1x4x6xf32") >= 1,
+        "and written into the state itself");
+}
+
+/// Rows written into some of a state's columns (an indexer's pooled keys
+/// beside its raw ones in one cache row): each written row's other columns
+/// read back and joined with the new ones, the rows written whole. A view of
+/// the state's other columns built before the write and read after it reads
+/// what the state holds then.
+void testColumnRowWrites() {
+  constexpr int64_t tokens = 3, width = 4, cells = 16;
+  const size_t element = typeSize(kF32);
+  Context c;
+  Tensor *state = c.named(c.tensor(kF32, {2 * width, cells}), "cache_k_l0");
+  Tensor *window = c.view2d(state, width, cells, state->nb[1], 0);
+  Tensor *rows = c.named(c.tensor(kI64, {tokens}), "ROCm0#rows#0");
+  Tensor *keys = c.named(c.tensor(kF32, {width, tokens}), "ROCm0#keys#0");
+  Tensor *written = c.setRows(
+      c.view2d(state, width, cells, state->nb[1], width * element), keys, rows);
+  Tensor *read = c.add(window, window);
+  SplitDescBuilder split(Context::forward({window, written, read}), {},
+                         {"cache_k_l0"});
+  for (const Tensor *t : {window, written})
+    split.tensors[static_cast<size_t>(split.indexOf(t))].exported = false;
+  bool emitted = true;
+  Emitted module;
+  try {
+    module = emit(split);
+  } catch (const std::exception &e) {
+    std::printf("    %s\n", e.what());
+    emitted = false;
+  }
+  check(emitted, "a write of some of a state's columns is emitted");
+  check(module.count("ggml.cpy") == 1 && module.count("ggml.get_rows") == 1 &&
+            module.count("ggml.concat") == 1,
+        "the rows' first columns read back and joined before the new ones");
+  check(module.count("ggml.set_rows") == 1 &&
+            module.count("-> tensor<1x1x16x8xf32") >= 1,
+        "and the rows written whole");
+  check(module.count("rebuilt.") >= 1,
+        "the earlier view of the state rebuilt from it");
+}
+
+/// ggml_cast points its destination at itself: no operand.
+void testCastIsItsOwnDestination() {
+  Context c;
+  Tensor *ids = c.named(c.tensor(kI32, {4}), "ROCm0#ids#0");
+  SplitDescBuilder split(Context::forward({c.cast(ids, kF32)}));
+  const Emitted module = emit(split);
+  check(module.count("implicit_destination = true") == 1,
+        "a cast makes its own destination");
+}
+
 void testDescriptionOrder() {
   const AttentionLayer layer(6, 256);
   SplitDescBuilder split = layer.splitDesc();
@@ -714,6 +971,23 @@ void testDynamicSignature() {
   large.tensors[9].opParams[4] = 2051;
   check(capture::dynamicSignature(small) == capture::dynamicSignature(large),
         "a sparse attention's cell bound is no other dynamic signature");
+  // A top-k of a whole row and one of a part of a row are other code.
+  const auto topK = [](int64_t row, int64_t k) {
+    capture::SplitDescription d;
+    d.tensors.push_back(leafTensor({row, 3}));
+    d.tensors.push_back(nodeTensor("TOP_K", {0}, {k, 3}));
+    d.tensors.back().type = 26;
+    return d;
+  };
+  check(capture::dynamicSignature(topK(64, 64)) ==
+            capture::dynamicSignature(topK(100, 100)),
+        "top-k of whole rows of any length is one dynamic signature");
+  check(capture::dynamicSignature(topK(600, 512)) ==
+            capture::dynamicSignature(topK(800, 512)),
+        "so is top-k of a part of rows of any length");
+  check(capture::dynamicSignature(topK(64, 64)) !=
+            capture::dynamicSignature(topK(600, 512)),
+        "a whole row's top-k and a part's are two");
 }
 
 void testCompiledShapesFit() {
@@ -759,7 +1033,104 @@ void testSupportedOps() {
     return hipep_backend::supports(d.desc());
   };
   check(supported(c.mulMat(a, b)), "a product by a packed weight");
+  const auto supportedWith = [](const Tensor *op, const Tensor *weight) {
+    SplitDescBuilder d({}, {weight->name});
+    d.addTensor(op, {op}, true);
+    return hipep_backend::supports(d.desc());
+  };
+  // A block format the native kernels read is admitted whether or not a
+  // compiler backend also lowers it.
+  Tensor *q40 = Context::named(c.tensor(kQ40, {256, 8}), "blk.0.q40.weight");
+  check(supported(c.mulMat(q40, b)), "a q4_0 product by the native kernels");
+  // A block encoding only a compiler backend reads (tq2_0) exactly when the
+  // compiler lowers it here, and only where the lowering takes it
+  // (PackedMatmulAdmission.h), so an admitted node never fails its split.
+  Tensor *tq20 = Context::named(c.tensor(kTQ20, {256, 8}), "blk.0.tq20.weight");
+  const bool lowered =
+      llvm::is_contained(mlir::hip::getPackedMatmulEncodings(), "tq2_0");
+  std::printf("  the compiler %s tq2_0 on this device\n",
+              lowered ? "lowers" : "does not lower");
+  check(supportedWith(c.mulMat(tq20, b), tq20) == lowered,
+        "a product by a tq2_0 weight when the compiler lowers tq2_0");
+  check(!supported(c.mulMat(tq20, b)),
+        "no tq2_0 product by a tensor that is not a model weight");
+  Tensor *batched =
+      Context::named(c.tensor(kTQ20, {256, 8, 2}), "blk.0.batched.weight");
+  check(!supportedWith(c.mulMat(batched, c.tensor(kF32, {256, 4, 2})), batched),
+        "no tq2_0 product by a batched weight");
   check(!supported(c.mulMat(b, a)), "no product of a packed activation");
+  // A product in a native format the compiler also lowers is bounded like
+  // the others: its dynamic code would serve any later graph the backend
+  // admits.
+  const bool q4kLowered =
+      llvm::is_contained(mlir::hip::getPackedMatmulEncodings(), "q4_K");
+  Tensor *many = c.tensor(kF32, {256, mlir::hip::kMaxPackedMatmulRows + 1});
+  check(supported(c.mulMat(a, many)) == !q4kLowered,
+        "a q4_K product of more than 2^20 rows only without a backend for it");
+  Tensor *bound = c.tensor(kF32, {256, mlir::hip::kMaxPackedMatmulRows});
+  check(supported(c.mulMat(a, bound)), "a q4_K product of 2^20 rows");
+  // MulMatToHip refuses another precision or a hint whatever the weight, so
+  // the backend never admits them (GLM4 and JAIS2 ask for F32 precision).
+  Tensor *precise = c.mulMat(a, b);
+  precise->opParams[0] = 10; // GGML_PREC_F32
+  check(!supported(precise), "no product with F32 precision");
+  Tensor *preciseQ40 = c.mulMat(q40, b);
+  preciseQ40->opParams[0] = 10;
+  check(!supportedWith(preciseQ40, q40), "no q4_0 product with F32 precision");
+  Tensor *hinted = c.mulMat(q40, b);
+  hinted->opParams[1] = 1;
+  check(!supportedWith(hinted, q40), "no q4_0 product with a hint");
+  {
+    mlir::hip::PackedMatmulOperands operands;
+    operands.encoding = "q4_0";
+    operands.weight = {256, 8, 1, 1};
+    operands.activations = {256, 4, 1, 1};
+    operands.weightIsModelConstant = true;
+    operands.weightRowsDense = true;
+    operands.activationsDenseF32 = true;
+    const auto accepts = [](llvm::StringRef) { return true; };
+    check(!mlir::hip::packedMatmulRefusal(operands, accepts),
+          "the shared admission takes a default q4_0 product");
+    operands.defaultPrecision = false;
+    check(mlir::hip::packedMatmulRefusal(operands, accepts) ==
+              llvm::StringRef("a precision other than the default"),
+          "the shared admission refuses another precision");
+    operands.defaultPrecision = true;
+    operands.hint = 1;
+    check(mlir::hip::packedMatmulRefusal(operands, accepts) ==
+              llvm::StringRef("a nonzero hint"),
+          "the shared admission refuses a hint");
+    operands.hint = 0;
+    operands.activations[1] = mlir::hip::kMaxPackedMatmulRows;
+    check(!mlir::hip::packedMatmulRefusal(operands, accepts),
+          "the shared admission takes 2^20 rows");
+    operands.activations[1] = mlir::hip::kMaxPackedMatmulRows + 1;
+    check(mlir::hip::packedMatmulRefusal(operands, accepts).has_value(),
+          "the shared admission refuses more rows than launches fit");
+    operands.activations[1] = 4;
+    // q4_0: 2^20 rows of 64 blocks of 18 bytes is 1.2 GB; of 128, 2.4 GB.
+    operands.weight = {2048, 1 << 20, 1, 1};
+    operands.activations[0] = 2048;
+    check(!mlir::hip::packedMatmulRefusal(operands, accepts),
+          "the shared admission takes a 1.2 GB weight");
+    operands.weight[0] = operands.activations[0] = 4096;
+    check(mlir::hip::packedMatmulRefusal(operands, accepts) ==
+              llvm::StringRef("weight larger than 2^31-1 bytes"),
+          "the shared admission refuses a weight over 2^31-1 bytes");
+    operands.weight = {32, mlir::hip::kMaxPackedMatmulColumns + 1, 1, 1};
+    operands.activations[0] = 32;
+    check(mlir::hip::packedMatmulRefusal(operands, accepts) ==
+              llvm::StringRef("output columns outside 1..2^22"),
+          "the shared admission refuses more columns than launches fit");
+    operands.weight = {32, 1 << 18, 1, 1};
+    operands.activations = {32, int64_t{1} << 17, 1, 1};
+    check(!mlir::hip::packedMatmulRefusal(operands, accepts),
+          "the shared admission takes 2^35 outputs");
+    operands.activations[1] += 1;
+    check(mlir::hip::packedMatmulRefusal(operands, accepts) ==
+              llvm::StringRef("rows times columns above 2^35"),
+          "the shared admission refuses more outputs than launches fit");
+  }
   Tensor *experts = c.tensor(kQ4K, {256, 8, 4});
   Tensor *routed = c.tensor(kF32, {256, 1, 3});
   Tensor *ids = c.tensor(kI32, {2, 3});
@@ -773,7 +1144,9 @@ void testSupportedOps() {
   Tensor *h = c.tensor(kBF16, {256, 4});
   check(!supported(c.add(h, h)), "no bf16 sum (the runtime has none)");
   Tensor *dst = c.tensor(kF32, {256, 4});
-  check(!supported(c.cpy(b, dst)), "no copy into another tensor");
+  check(supported(c.cpy(b, dst)), "a copy into another tensor (a state)");
+  Tensor *packed = c.tensor(kQ4K, {256, 4});
+  check(!supported(c.cpy(b, packed)), "no copy into a packed tensor");
   check(supported(c.padRows(b, 1)), "zeros after the rows");
   Tensor *circular = c.padRows(b, 1);
   circular->opParams[8] = 1;
@@ -783,13 +1156,24 @@ void testSupportedOps() {
         "a router's softmax, sort, sum and division");
   Tensor *indices = c.tensor(kI32, {3});
   check(supported(c.getRows(b, indices)), "f32 rows");
-  check(!supported(c.getRows(c.tensor(kF16, {256, 8}), indices)),
-        "no f16 rows (the lowering has none)");
+  check(supported(c.getRows(c.tensor(kF16, {256, 8}), indices)),
+        "f16 rows (a cache's), as f32");
   check(supported(c.getRows(c.tensor(kI32, {1, 8}), indices)),
         "i32 rows (positions of the rows a step keeps)");
   check(
       !supported(c.getRows(c.tensor(kI32, {1, 8, 2}), c.tensor(kI32, {3, 2}))),
       "no i32 rows per batch row");
+  check(supported(c.repeat(c.tensor(kF32, {1, 4}), {16, 4})), "a repeat");
+  check(supported(c.getRows(a, indices)), "a packed table's rows");
+  check(!supported(
+            c.getRows(c.tensor(kQ4K, {256, 8, 2}), c.tensor(kI32, {3, 2}))),
+        "no rows of a packed table per batch row");
+  check(supported(c.cast(indices, kF32)), "i32 ids as f32 (ggml_cast)");
+  check(supported(c.fillInPlace(c.viewOf(b), 0.0f)), "a state's cell zeroed");
+  check(supported(c.fillInPlace(c.viewOf(c.tensor(kF16, {256, 4})), 0.0f)),
+        "an f16 fill (an attention mask)");
+  check(!supported(c.fillInPlace(c.viewOf(c.tensor(kI32, {256, 4})), 0.0f)),
+        "no i32 fill (the lowering has none)");
 }
 
 /// ggml's type numbers (GgmlTensor.h) name types the dialect has a block
@@ -832,9 +1216,53 @@ void testTypeTable() {
         "Q8_1's blocks are the kernels'");
 }
 
+/// Compiles one packed projection per GGML block encoding, at M = 1 and
+/// 128, through the split capture and compiler the backend uses, into
+/// <root>/<encoding>/<m>/ for every encoding supports() admits; prints the
+/// encodings the compiler lowers through hip.matmul_packed on this device
+/// ("lowered") and the formats the native kernels read ("native", the
+/// predicate supports() uses). packed_routing.py checks which runtime
+/// wrapper each compiled model calls.
+void compilePackedRouting(const std::filesystem::path &root) {
+  for (const std::string &encoding : mlir::hip::getPackedMatmulEncodings())
+    std::printf("lowered %s\n", encoding.c_str());
+  for (int32_t format = 0; format < 64; ++format) {
+    const std::optional<std::string> name = hip::ggml::typeName(format);
+    if (name && mlir::hip::kquant::parseGgmlTypeName(*name))
+      std::printf("native %s\n", name->c_str());
+  }
+  for (int32_t format = 0; format < 64; ++format) {
+    const std::optional<std::string> name = hip::ggml::typeName(format);
+    const auto layout = hip::ggml::typeLayout(format);
+    if (!name || !layout || layout->blockElements == 1)
+      continue;
+    for (int m : {1, 128}) {
+      Context c;
+      Tensor *w =
+          Context::named(c.tensor(format, {layout->blockElements * 8, 65}),
+                         "projection.weight");
+      Tensor *a = c.tensor(kF32, {layout->blockElements * 8, m});
+      SplitDescBuilder desc({c.mulMat(w, a)}, {w->name});
+      if (!hipep_backend::supports(desc.desc()))
+        continue;
+      hipep_backend::Graph graph(desc.desc());
+      auto captured =
+          capture::captureSplit(graph.split, graph.tensors, nullptr);
+      const std::filesystem::path directory = root / *name / std::to_string(m);
+      std::filesystem::create_directories(directory);
+      capture::compileSplit(*captured, directory.string());
+      std::printf("compiled %s %d\n", name->c_str(), m);
+    }
+  }
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
+  if (argc == 3 && std::string(argv[1]) == "--compile-packed-routing") {
+    compilePackedRouting(argv[2]);
+    return failures == 0 ? 0 : 1;
+  }
   std::printf("hipep_backend:\n");
   testAttentionLayerSymbols();
   testEqualExtentsAreSeparateSymbols();
@@ -844,6 +1272,12 @@ int main() {
   testMergedViewFixesHeads();
   testRoutingSymbols();
   testViewsBoundSymbol();
+  testUnmarkedResults();
+  testRecurrentStateWrites();
+  testEmptyViews();
+  testRearrangedStateRows();
+  testColumnRowWrites();
+  testCastIsItsOwnDestination();
   testPartialRowWrites();
   testDescriptionOrder();
   testDynamicSignature();

@@ -1,0 +1,73 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// Two output columns share activation loads and the staged IQ codebook.
+// The target schedule selects measured shapes. The provider and command establish arithmetic permission.
+// A 256-thread workgroup contains four wave64 subgroups and owns one row by eight columns.
+// Grid X is ceil(N/8); grid Y is M. A zero extent disables the launch.
+// iq_dot.loom owns the per-weight or deferred-scale dot selected by defer_scale.
+// The per-weight path rounds operands to F16; the deferred path uses the supplied activations directly.
+// half_storage selects activation storage independently. Output storage is F32.
+// The caller supplies complete K256 blocks and valid byte extents.
+// MatmulProvider.cpp requires output storage disjoint from activations and weights.
+// HIP owns those buffers; the codebook view is local to the workgroup.
+func.decl pure @hip_iq_row_groups(%n: index, %paired: i1) -> (index)
+func.decl pure @hip_iq_row_first_column(%group: index, %wave: index, %paired: i1) -> (index)
+func.decl pure @hip_iq_row_threads() -> (index)
+target.decl @hip_wave64
+func.decl @hip_stage_codebook_grid(%format: index, %wave: index, %lane: index, %width: index, %ts: index, %t: view<[%ts]xi8>, %grid: view<2048xi8>)
+func.decl @hip_dot_staged_codebook(%half_storage: i1, %format: index, %k: index, %row: index, %col: index, %lane: index, %width: index, %as: index, %ps: index, %bs: index, %ts: index, %half: i1, %defer_scale: i1, %a: buffer, %b: view<[%ps]xi8>, %t: view<[%ts]xi8>, %grid: view<2048xi8>) -> (f32)
+func.decl @hip_dot_staged_codebook_pair(%half_storage: i1, %format: index, %k: index, %row: index, %col0: index, %col1: index, %lane: index, %width: index, %as: index, %ps: index, %bs: index, %ts: index, %half: i1, %defer_scale: i1, %a: buffer, %b: view<[%ps]xi8>, %t: view<[%ts]xi8>, %grid: view<2048xi8>) -> (f32, f32)
+kernel.def target(@hip_wave64) @packed_matmul_rows_f32_iq_pair(%m: index, %n: index) {
+  %one = index.constant 1 : index
+  %wg = func.call pure @hip_iq_row_threads() : () -> (index)
+  %paired = scalar.constant true : i1
+  %columns = func.call pure @hip_iq_row_groups(%n, %paired) : (index, i1) -> (index)
+  kernel.launch.config workgroups(%columns, %m, %one) workgroup_size(%wg, %one, %one) : index
+} launch(%half_storage: i1, %defer_scale: i1, %format: index, %n: index, %k: index, %be: index, %bs: index, %ps: index, %ts: index,
+    %a: buffer, %b: view<[%ps]xi8>, %t: view<[%ts]xi8>, %y: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %paired = scalar.constant true : i1
+  %bytes = index.constant 4 : offset
+  %origin = index.constant 0 : offset
+  %storage = index.constant 2048 : offset
+  %half = scalar.constant true : i1
+  %row = kernel.workgroup.id<y> : index
+  %group = kernel.workgroup.id<x> : index
+  %wave = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %width = kernel.subgroup.size : index
+  %grid_buffer = buffer.alloca<workgroup> align(16) %storage : buffer
+  %grid = buffer.view %grid_buffer[%origin] : buffer -> view<2048xi8>
+  // All threads stage the codebook and reach its barrier before any column guard.
+  func.call @hip_stage_codebook_grid(%format, %wave, %lane, %width, %ts, %t, %grid) : (index, index, index, index, index, view<[%ts]xi8>, view<2048xi8>)
+  %col0 = func.call pure @hip_iq_row_first_column(%group, %wave, %paired) : (index, index, i1) -> (index)
+  %col1 = index.add %col0, %one : index
+  %valid0 = index.cmp ult, %col0, %n : index
+  scf.if %valid0 {
+    %valid1 = index.cmp ult, %col1, %n : index
+    // A complete pair shares activation loads. An odd final column uses the single-column core.
+    // Both paths retain the same lane mapping and arithmetic for the first output.
+    %partial0, %partial1 = scf.if %valid1 -> (f32, f32) {
+      %p0, %p1 = func.call @hip_dot_staged_codebook_pair(%half_storage, %format, %k, %row, %col0, %col1, %lane, %width, %k, %ps, %bs, %ts, %half, %defer_scale, %a, %b, %t, %grid) : (i1, index, index, index, index, index, index, index, index, index, index, index, i1, i1, buffer, view<[%ps]xi8>, view<[%ts]xi8>, view<2048xi8>) -> (f32, f32)
+      scf.yield %p0, %p1 : f32, f32
+    } else {
+      %p0 = func.call @hip_dot_staged_codebook(%half_storage, %format, %k, %row, %col0, %lane, %width, %k, %ps, %bs, %ts, %half, %defer_scale, %a, %b, %t, %grid) : (i1, index, index, index, index, index, index, index, index, index, index, i1, i1, buffer, view<[%ps]xi8>, view<[%ts]xi8>, view<2048xi8>) -> (f32)
+      %p1 = scalar.constant 0.0 : f32
+      scf.yield %p0, %p1 : f32, f32
+    }
+    // Reduce both lane partials, then let lane 0 store only live columns.
+    %sum0 = kernel.subgroup.reduce<addf> %partial0 : f32
+    %sum1 = kernel.subgroup.reduce<addf> %partial1 : f32
+    %leader = index.cmp eq, %lane, %zero : index
+    scf.if %leader {
+      %out_element = index.mul %row, %n : index
+      %out_offset = index.scale %out_element, %bytes : index, offset -> offset
+      %yr = buffer.view %y[%out_offset] : buffer -> view<[%n]xf32>
+      view.store %sum0, %yr[%col0] : f32, view<[%n]xf32>
+      scf.if %valid1 { view.store %sum1, %yr[%col1] : f32, view<[%n]xf32> }
+    }
+  }
+  kernel.return
+}
