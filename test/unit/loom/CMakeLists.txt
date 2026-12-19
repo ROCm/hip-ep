@@ -71,6 +71,13 @@ add_test(NAME Loom.ScheduleGenerator
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/schedule_generate_test.py"
           "${_loom_schedules}/schedule_generate.py")
 
+# The tuning sweep's CPU stages (Ops/MatmulPacked/Tuning/sweep): the plan of a
+# small spec, the sampled indices, and the resample, repeats, noise and sources
+# stages on synthetic records. No build or GPU.
+add_test(NAME Loom.TuningSweep
+  COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tuning_sweep_test.py"
+          "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sweep")
+
 # The decoder block layouts in the C++ registry; built only with
 # HIP_EP_ENABLE_LOOM, so builds without the backend compile no Loom code.
 if(HIP_EP_ENABLE_LOOM)
