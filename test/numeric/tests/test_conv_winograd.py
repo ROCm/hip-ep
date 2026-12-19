@@ -1424,7 +1424,8 @@ class TestConvWinogradViewReadNhwcSource:
             sections = [s for s in ir.split("// IR Dump After") if "hip.winograd_conv(" in s]
             ops = _WINOGRAD_OP.findall(sections[-1]) if sections else []
             outputs[view] = (actual[0], ops)
-        if not outputs["0"][1] and not _winograd_required():
+        # The plain flow can be without a Winograd conv (a rocMLIR producer, and a reader behind a view).
+        if not outputs["0"][1] and not outputs["d2s"][1] and not _winograd_required():
             pytest.skip("no Winograd conv in the compiled IR")
         plain, nhwc = outputs["0"], outputs["d2s"]
         assert not any("input_view" in op for op in plain[1]), plain[1]
