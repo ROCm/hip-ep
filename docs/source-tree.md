@@ -25,6 +25,7 @@ torch-mlir.
 | llama.cpp ggml backend library (`libhipep_backend`) | [HipepBackend](../lib/HipepBackend) |
 | Loom compiler backend for `hip.matmul_packed` (built with `HIP_EP_ENABLE_LOOM`): pinned toolchain, `hip-loom-prepare`, core, runtime launcher, formats, targets, schedules and the packed-matmul operator | [Loom](../lib/Loom) |
 | MorphiZen and ONNX Runtime adapter | [EP integration](../backend-mlir-compiler) |
+| Loom compiler source (hrx-system), a git submodule that only `HIP_EP_ENABLE_LOOM` builds initialize; its gitlink pins the Loom toolchain | [third_party/hrx-system](../third_party/hrx-system) |
 
 Use `hip/Dialect/Hip/{IR,Transforms}` and `hip-c/compiler_api.h` for new code.
 Kernel compilers live under `Compiler/<Name>`, such as `Compiler/RocMlir`.

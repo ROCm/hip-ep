@@ -412,11 +412,11 @@ jobs:
           export LD_LIBRARY_PATH="${THEROCK}/lib:${LD_LIBRARY_PATH:-}"
           ctest --test-dir "$BUILD" -C Release -R '^HipGpuElfContract$' --output-on-failure
 
-      # Loom compiler backend (lib/Loom): build its pinned toolchain from the
-      # public hrx-system tag in lib/Loom/Toolchain/pin.json, then a separate
-      # tree with HIP_EP_ENABLE_LOOM and the GGML frontend, and run build.py's
-      # CPU tests there (they include Loom.*; the GPU ones exit 77, skipped).
-      # The default build and its package above are unaffected.
+      # Loom compiler backend (lib/Loom): initialize only the
+      # third_party/hrx-system submodule, build the toolchain from it, then a
+      # separate tree with HIP_EP_ENABLE_LOOM and the GGML frontend, and run
+      # build.py's CPU tests there (they include Loom.*; the GPU ones exit 77,
+      # skipped). The default build and its package above are unaffected.
       - name: Build and test with the Loom backend
         run: |
           set -euo pipefail
@@ -424,6 +424,7 @@ jobs:
           trap 'sccache --show-stats' EXIT
           THEROCK="${{ runner.workspace }}/build/$(basename "$PWD")/_therock"
           TOOLS="${{ runner.workspace }}/loom-tools"
+          git submodule update --init --depth 1 -- third_party/hrx-system
           python3 lib/Loom/Toolchain/build_toolchain.py \
             --work "${{ runner.workspace }}/loom-toolchain" --prefix "$TOOLS" \
             --jobs "$(nproc)" -- \

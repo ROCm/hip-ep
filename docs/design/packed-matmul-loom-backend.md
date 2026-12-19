@@ -32,9 +32,10 @@ operation:
   the boundary that later fused and other operators reuse.
 
 Loom stays an optional, separate compiler backend: with it off, hip-ep is
-unchanged. The backend builds against a pinned ROCm/hrx-system revision;
-until ROCm/hrx-system#3770 merges, the pin is main plus that PR, published as
-a tag of a public fork.
+unchanged. The backend builds its Loom tools from the `third_party/hrx-system`
+submodule, which only Loom builds initialize, and the submodule's gitlink pins
+the revision. Until ROCm/hrx-system#3770 merges, the pin is ROCm/hrx-system
+main plus that PR, published as a tag of a public fork.
 
 ## Design summary
 
