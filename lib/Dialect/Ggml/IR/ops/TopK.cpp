@@ -27,7 +27,7 @@ LogicalResult TopKOp::deriveResultShape(ShapeDerivation &derivation) {
   const int64_t row = getInput().getType().getDimSize(innermost);
   const int64_t k = derivation.observedResultExtents()[0];
   const bool whole = !ShapedType::isDynamic(row) && row > 1 && k == row;
-  derivation.setResultShape({whole ? input[0] : derivation.constant(k),
+  derivation.setResultShape({whole ? input[0] : derivation.chosenExtent(0),
                              input[1], input[2], input[3]});
   return success();
 }
