@@ -546,9 +546,15 @@ class L2NormLowering : public OpConversionPattern<TorchOp> {
       if (!matchPattern(op.getKeepdim(), Torch::m_TorchConstantBool(&keep)))
         return rewriter.notifyMatchFailure(op, "requires constant keepdim");
       if constexpr (!scalarDim) {
-        if (!isa<Torch::NoneType>(op.getDtype().getType()))
-          return rewriter.notifyMatchFailure(op,
-                                             "explicit dtype is unsupported");
+        // A dtype equal to the input's, which weight normalization spells out,
+        // changes nothing.
+        int64_t dtype;
+        if (!isa<Torch::NoneType>(op.getDtype().getType()) &&
+            (!matchPattern(op.getDtype(), Torch::m_TorchConstantInt(&dtype)) ||
+             dtype != static_cast<int64_t>(
+                          Torch::getScalarTypeForType(type.getElementType()))))
+          return rewriter.notifyMatchFailure(
+              op, "a dtype other than the input's is unsupported");
       }
       if (!isa<Torch::NoneType>(op.getDim().getType()) &&
           !matchPattern(op.getDim(), Torch::m_TorchListOfConstantInts(axes)))
