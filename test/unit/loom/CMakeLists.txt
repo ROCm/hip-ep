@@ -40,6 +40,22 @@ add_test(NAME Loom.ScheduleInterpolate
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/schedule_interpolate_test.py"
           "${_loom_schedules}")
 
+# The shipped interpolation rule is the one leave-one-shape-out on the T40
+# measurements selects.
+add_test(NAME Loom.ScheduleInterpolationChoice
+  COMMAND "${Python3_EXECUTABLE}" -B "${_loom_schedules}/schedule_interpolate.py"
+          "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1151-q4_K-f32-t40.jsonl.gz"
+          --epsilon 0.0332 0.05 --band-edges 16
+          --agreement "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/gfx1201.lut.json"
+          --expect nearest midpoint)
+
+# The gfx1201 FP32 table's rule is the one the same selection picks on its own
+# timings (regenerate.py).
+add_test(NAME Loom.ScheduleInterpolationChoiceGfx1201
+  COMMAND "${Python3_EXECUTABLE}" -B "${_loom_schedules}/schedule_interpolate.py"
+          "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1201-q4_K-f32-t41.jsonl.gz"
+          --epsilon 0.3568 0.0519 --band-edges 16 --expect nearest midpoint)
+
 add_test(NAME Loom.ScheduleGenerator
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/schedule_generate_test.py"
           "${_loom_schedules}/schedule_generate.py")
@@ -88,6 +104,22 @@ if(HIP_EP_ENABLE_LOOM)
     MLIRLLVMDialect flatbuffers::flatbuffers)
   add_test(NAME Loom.CompilerPackage
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/loom_compiler_package.py"
+            --driver $<TARGET_FILE:test-loom-packed-compiler>
+            --package "${PROJECT_BINARY_DIR}/share/hip-ep/loom")
+
+  # Unlisted shapes use the nearest listed shape's schedules (frozen rule).
+  add_executable(test-loom-schedule-forwarding test_loom_schedule_forwarding.cpp)
+  target_include_directories(test-loom-schedule-forwarding PRIVATE
+    "${PROJECT_SOURCE_DIR}/lib/Loom/Core"
+    "${PROJECT_SOURCE_DIR}/lib/Loom/Formats"
+    "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Compiler")
+  target_link_libraries(test-loom-schedule-forwarding PRIVATE HipLoom)
+  add_test(NAME Loom.ScheduleForwarding
+    COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/loom_schedule_forwarding.py"
+            --tool $<TARGET_FILE:test-loom-schedule-forwarding>
+            --schedules "${_loom_schedules}"
+            --tuning "${HIP_EP_LOOM_SCHEDULE_DIR}"
             --driver $<TARGET_FILE:test-loom-packed-compiler>
             --package "${PROJECT_BINARY_DIR}/share/hip-ep/loom")
 
