@@ -38,12 +38,17 @@ Value enforceBound(ConversionPatternRewriter &rewriter, Location loc,
                    const Bound &value, bool lower) {
   Type element = type.getElementType();
   auto scalarType = RankedTensorType::get({}, element);
-  FloatAttr boundAttr = rewriter.getFloatAttr(element, value.asDouble);
-  if (value.integer) {
+  TypedAttr boundAttr;
+  if (element.isSignlessInteger(64)) {
+    // An integer tensor takes integer bounds only; the callers check that.
+    boundAttr = rewriter.getIntegerAttr(element, *value.integer);
+  } else if (value.integer) {
     APFloat exact(cast<FloatType>(element).getFloatSemantics());
     exact.convertFromAPInt(*value.integer, /*IsSigned=*/true,
                            APFloat::rmNearestTiesToEven);
     boundAttr = rewriter.getFloatAttr(element, exact);
+  } else {
+    boundAttr = rewriter.getFloatAttr(element, value.asDouble);
   }
   auto payload = DenseElementsAttr::get(scalarType, boundAttr);
   Value bound =
@@ -227,12 +232,19 @@ class ClampLowering : public OpConversionPattern<Torch::AtenClampOp> {
     auto lower = readBound(op.getMin());
     auto upper = readBound(op.getMax());
     FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    // INT64 position arithmetic clamps with integer bounds: the comparison and
+    // the select both have INT64 kernels.
+    const bool integerTensor =
+        type && type.getElementType().isSignlessInteger(64) &&
+        succeeded(lower) && succeeded(upper) &&
+        (!*lower || (*lower)->integer) && (!*upper || (*upper)->integer);
     if (failed(ctxOrFailure) || !type || type != input.getType() ||
-        (!type.getElementType().isF16() && !type.getElementType().isF32()) ||
+        (!type.getElementType().isF16() && !type.getElementType().isF32() &&
+         !integerTensor) ||
         type.getRank() > 4 || failed(lower) || failed(upper) ||
         (!*lower && !*upper))
       return rewriter.notifyMatchFailure(
-          op, "requires FP16 or FP32 tensors and scalar bounds");
+          op, "requires FP16, FP32 or INT64 tensors and scalar bounds");
 
     Value context = *ctxOrFailure;
     if (*lower)
