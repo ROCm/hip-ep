@@ -6,8 +6,9 @@
 // onnx.Custom. They
 // decompose into
 // DequantizeLinear + the float op + QuantizeLinear, and --hip-fusion-transform
-// then fuses per-tensor Add and Mul to hip.qadd / hip.qmul. Absent zero
-// points are onnx.NoValue and fuse as zp 0.
+// then fuses per-tensor Add and Mul to hip.qadd / hip.qmul and a global
+// average pool to hip.reduce_mean with quantized I/O. Absent zero points are
+// onnx.NoValue and fuse as zp 0.
 
 // RUN: hip-mlir-opt --hip-add-context-arg --convert-onnx-to-hip --hip-fusion-transform %s | FileCheck %s
 
@@ -129,11 +130,13 @@ module {
       channels_last = 0 : si64, domain_name = "com.microsoft", function_name = "QLinearGlobalAveragePool"
     } : (tensor<1x8x4x4xi8>, tensor<f32>, tensor<i8>, tensor<f32>, tensor<i8>) -> tensor<1x8x1x1xi8>
 
+    // The three become hip.reduce_mean over the spatial dims with quantized
+    // I/O.
     // CHECK-NOT: onnx.Custom
-    // CHECK: hip.dequantize_linear
-    // CHECK: hip.global_pool
-    // CHECK-SAME: mode = 0
-    // CHECK: hip.quantize_linear
+    // CHECK-NOT: hip.dequantize_linear
+    // CHECK: hip.reduce_mean
+    // CHECK-SAME: qdq_input_scale = 1.000000e-01 : f32, qdq_input_zp = -2 : i64, qdq_output_scale = 5.000000e-02 : f32, qdq_output_zp = 1 : i64, reduced_axes = array<i64: 2, 3>
+    // CHECK-NOT: hip.quantize_linear
     return %y : tensor<1x8x1x1xi8>
   }
 
@@ -189,13 +192,16 @@ module {
       domain_name = "com.microsoft", function_name = "QLinearAveragePool"
     } : (tensor<1x4x5x5xui8>, tensor<f32>, tensor<ui8>, tensor<f32>, tensor<ui8>) -> tensor<1x4x3x3xui8>
 
+    // The dequantize and the quantize of the decomposition move into the
+    // pool kernel (hip-fusion-transform, QdqKernelIo.pdll).
     // CHECK-NOT: onnx.Custom
-    // CHECK: hip.dequantize_linear
-    // CHECK: hip.pool
+    // CHECK-NOT: hip.dequantize_linear
+    // CHECK: hip.pool(%{{.*}}) ins(%{{.*}} : tensor<1x4x5x5xui8>) outs(%{{.*}} : tensor<1x4x3x3xui8>)
     // CHECK-SAME: count_include_pad = 1
     // CHECK-SAME: kernel_shape = [3, 3]
     // CHECK-SAME: pool_mode = 0
-    // CHECK: hip.quantize_linear
+    // CHECK-SAME: qdq_input_scale = 1.000000e-01 : f32, qdq_input_zp = 2 : i64, qdq_output_scale = 5.000000e-02 : f32, qdq_output_zp = 1 : i64
+    // CHECK-NOT: hip.quantize_linear
     return %y : tensor<1x4x3x3xui8>
   }
 
@@ -253,7 +259,8 @@ module {
 
     // CHECK-NOT: onnx.Custom
     // CHECK: hip.pool
-    // CHECK: hip.quantize_linear
+    // CHECK-SAME: qdq_output_scale = 5.000000e-02 : f32, qdq_output_zp = 0 : i64
+    // CHECK-NOT: hip.quantize_linear
     return %y : tensor<1x4x3x3xui8>
   }
 
@@ -290,5 +297,44 @@ module {
     // CHECK: hip.leaky_relu
     // CHECK: hip.quantize_linear
     return %y : tensor<1x8xi8>
+  }
+
+  // com.microsoft QLinearSigmoid, 5 operands: X, x_scale, x_zp, y_scale, y_zp.
+  // Decomposed to DequantizeLinear, Sigmoid, QuantizeLinear, as LeakyRelu is.
+  func.func @qlinear_sigmoid(%x: tensor<1x768xui8>) -> tensor<1x768xui8> {
+    // CHECK-LABEL: func.func @qlinear_sigmoid
+    %x_scale = "onnx.Constant"() {value = dense<0.5> : tensor<f32>} : () -> tensor<f32>
+    %x_zp = "onnx.Constant"() {value = dense<128> : tensor<ui8>} : () -> tensor<ui8>
+    %y_scale = "onnx.Constant"() {value = dense<0.00390625> : tensor<f32>} : () -> tensor<f32>
+    %y_zp = "onnx.Constant"() {value = dense<0> : tensor<ui8>} : () -> tensor<ui8>
+    %y = "onnx.Custom"(%x, %x_scale, %x_zp, %y_scale, %y_zp) {
+      domain_name = "com.microsoft", function_name = "QLinearSigmoid"
+    } : (tensor<1x768xui8>, tensor<f32>, tensor<ui8>, tensor<f32>, tensor<ui8>) -> tensor<1x768xui8>
+
+    // CHECK-NOT: onnx.Custom
+    // CHECK: hip.dequantize_linear
+    // CHECK: hip.sigmoid
+    // CHECK: hip.quantize_linear
+    return %y : tensor<1x768xui8>
+  }
+
+  // Dynamic input with an unranked result, as MaskRCNN-12-int8 produces.
+  // Sigmoid keeps the input shape, so the decomposition must not depend on
+  // the result being ranked.
+  func.func @qlinear_sigmoid_dynamic_unranked(%x: tensor<?x?xui8>) -> tensor<*xui8> {
+    // CHECK-LABEL: func.func @qlinear_sigmoid_dynamic_unranked
+    %x_scale = "onnx.Constant"() {value = dense<0.5> : tensor<f32>} : () -> tensor<f32>
+    %x_zp = "onnx.Constant"() {value = dense<128> : tensor<ui8>} : () -> tensor<ui8>
+    %y_scale = "onnx.Constant"() {value = dense<0.00390625> : tensor<f32>} : () -> tensor<f32>
+    %y_zp = "onnx.Constant"() {value = dense<0> : tensor<ui8>} : () -> tensor<ui8>
+    %y = "onnx.Custom"(%x, %x_scale, %x_zp, %y_scale, %y_zp) {
+      domain_name = "com.microsoft", function_name = "QLinearSigmoid"
+    } : (tensor<?x?xui8>, tensor<f32>, tensor<ui8>, tensor<f32>, tensor<ui8>) -> tensor<*xui8>
+
+    // CHECK-NOT: onnx.Custom
+    // CHECK: hip.dequantize_linear
+    // CHECK: hip.sigmoid
+    // CHECK: hip.quantize_linear
+    return %y : tensor<*xui8>
   }
 }

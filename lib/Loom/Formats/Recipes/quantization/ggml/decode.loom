@@ -1,0 +1,156 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// Select a GGML weight decoder from the format fixed at compilation.
+// Return one F32 weight from packed bytes. The caller owns the matrix loop and accumulation policy.
+// The caller supplies one complete block and an element index inside that block.
+// The table view supplies immutable codebooks; configuration bindings locate each table.
+// This dispatch adds no storage, synchronization, or F16 operand rounding.
+// The selected format helper owns scale decoding and weight reconstruction in F32.
+// The contraction applies any later operand rounding or permitted reassociation.
+// Specialization removes unused format cases.
+// The HIP adapter validates version 1 and the exact identifier. Native command
+// preparation specializes it and removes all unselected cases before codegen.
+func.decl @hip_decode_q1_0(%s: index, %b: view<[%s]xi8>, %e: index) -> (f32)
+func.decl @hip_decode_q2_0(%s: index, %b: view<[%s]xi8>, %e: index) -> (f32)
+func.decl @hip_decode_q45(%s: index, %b: view<[%s]xi8>, %e: index, i1, i1) -> (f32)
+func.decl @hip_decode_q8(%s: index, %b: view<[%s]xi8>, %e: index, index, i1) -> (f32)
+func.decl @hip_decode_q2_k(%s: index, %b: view<[%s]xi8>, %e: index) -> (f32)
+func.decl @hip_decode_q3_k(%s: index, %b: view<[%s]xi8>, %e: index) -> (f32)
+func.decl @hip_decode_q45_k(%s: index, %b: view<[%s]xi8>, %e: index, i1) -> (f32)
+func.decl @hip_decode_q6_k(%s: index, %b: view<[%s]xi8>, %e: index) -> (f32)
+func.decl @hip_decode_iq_xxs(%s: index, %b: view<[%s]xi8>, %e: index, %ts: index, %t: view<[%ts]xi8>, i1) -> (f32)
+func.decl @hip_decode_iq2_xs_s(%s: index, %b: view<[%s]xi8>, %e: index, %ts: index, %t: view<[%ts]xi8>, i1) -> (f32)
+func.decl @hip_decode_iq3_s(%s: index, %b: view<[%s]xi8>, %e: index, %ts: index, %t: view<[%ts]xi8>) -> (f32)
+func.decl @hip_decode_iq1(%s: index, %b: view<[%s]xi8>, %e: index, %ts: index, %t: view<[%ts]xi8>, i1) -> (f32)
+func.decl @hip_decode_iq4(%s: index, %b: view<[%s]xi8>, %e: index, %ts: index, %t: view<[%ts]xi8>, i1) -> (f32)
+func.decl @hip_decode_tq1_0(%s: index, %b: view<[%s]xi8>, %e: index) -> (f32)
+func.decl @hip_decode_tq2_0(%s: index, %b: view<[%s]xi8>, %e: index) -> (f32)
+func.decl @hip_decode_fp4(%s: index, %b: view<[%s]xi8>, %e: index, %ts: index, %t: view<[%ts]xi8>, i1) -> (f32)
+
+func.def public inline @hip_decode(%format: index, %s: index, %b: view<[%s]xi8>,
+    %e: index, %ts: index, %t: view<[%ts]xi8>) -> (f32) {
+  %false = scalar.constant false : i1
+  %true = scalar.constant true : i1
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %result = scf.switch %format -> (f32) {
+    case 2 {
+      %v = func.call @hip_decode_q45(%s, %b, %e, %false, %false) : (index, view<[%s]xi8>, index, i1, i1) -> (f32)
+      scf.yield %v : f32
+    }
+    case 3 {
+      %v = func.call @hip_decode_q45(%s, %b, %e, %false, %true) : (index, view<[%s]xi8>, index, i1, i1) -> (f32)
+      scf.yield %v : f32
+    }
+    case 6 {
+      %v = func.call @hip_decode_q45(%s, %b, %e, %true, %false) : (index, view<[%s]xi8>, index, i1, i1) -> (f32)
+      scf.yield %v : f32
+    }
+    case 7 {
+      %v = func.call @hip_decode_q45(%s, %b, %e, %true, %true) : (index, view<[%s]xi8>, index, i1, i1) -> (f32)
+      scf.yield %v : f32
+    }
+    case 8 {
+      %v = func.call @hip_decode_q8(%s, %b, %e, %c2, %false) : (index, view<[%s]xi8>, index, index, i1) -> (f32)
+      scf.yield %v : f32
+    }
+    case 9 {
+      %v = func.call @hip_decode_q8(%s, %b, %e, %c4, %false) : (index, view<[%s]xi8>, index, index, i1) -> (f32)
+      scf.yield %v : f32
+    }
+    case 10 {
+      %v = func.call @hip_decode_q2_k(%s, %b, %e) : (index, view<[%s]xi8>, index) -> (f32)
+      scf.yield %v : f32
+    }
+    case 11 {
+      %v = func.call @hip_decode_q3_k(%s, %b, %e) : (index, view<[%s]xi8>, index) -> (f32)
+      scf.yield %v : f32
+    }
+    case 12 {
+      %v = func.call @hip_decode_q45_k(%s, %b, %e, %false) : (index, view<[%s]xi8>, index, i1) -> (f32)
+      scf.yield %v : f32
+    }
+    case 13 {
+      %v = func.call @hip_decode_q45_k(%s, %b, %e, %true) : (index, view<[%s]xi8>, index, i1) -> (f32)
+      scf.yield %v : f32
+    }
+    case 14 {
+      %v = func.call @hip_decode_q6_k(%s, %b, %e) : (index, view<[%s]xi8>, index) -> (f32)
+      scf.yield %v : f32
+    }
+    case 15 {
+      %v = func.call @hip_decode_q8(%s, %b, %e, %c4, %true) : (index, view<[%s]xi8>, index, index, i1) -> (f32)
+      scf.yield %v : f32
+    }
+    case 16 {
+      %v = func.call @hip_decode_iq_xxs(%s, %b, %e, %ts, %t, %false) : (index, view<[%s]xi8>, index, index, view<[%ts]xi8>, i1) -> (f32)
+      scf.yield %v : f32
+    }
+    case 17 {
+      %v = func.call @hip_decode_iq2_xs_s(%s, %b, %e, %ts, %t, %false) : (index, view<[%s]xi8>, index, index, view<[%ts]xi8>, i1) -> (f32)
+      scf.yield %v : f32
+    }
+    case 18 {
+      %v = func.call @hip_decode_iq_xxs(%s, %b, %e, %ts, %t, %true) : (index, view<[%s]xi8>, index, index, view<[%ts]xi8>, i1) -> (f32)
+      scf.yield %v : f32
+    }
+    case 19 {
+      %v = func.call @hip_decode_iq1(%s, %b, %e, %ts, %t, %false) : (index, view<[%s]xi8>, index, index, view<[%ts]xi8>, i1) -> (f32)
+      scf.yield %v : f32
+    }
+    case 20 {
+      %v = func.call @hip_decode_iq4(%s, %b, %e, %ts, %t, %false) : (index, view<[%s]xi8>, index, index, view<[%ts]xi8>, i1) -> (f32)
+      scf.yield %v : f32
+    }
+    case 21 {
+      %v = func.call @hip_decode_iq3_s(%s, %b, %e, %ts, %t) : (index, view<[%s]xi8>, index, index, view<[%ts]xi8>) -> (f32)
+      scf.yield %v : f32
+    }
+    case 22 {
+      %v = func.call @hip_decode_iq2_xs_s(%s, %b, %e, %ts, %t, %true) : (index, view<[%s]xi8>, index, index, view<[%ts]xi8>, i1) -> (f32)
+      scf.yield %v : f32
+    }
+    case 23 {
+      %v = func.call @hip_decode_iq4(%s, %b, %e, %ts, %t, %true) : (index, view<[%s]xi8>, index, index, view<[%ts]xi8>, i1) -> (f32)
+      scf.yield %v : f32
+    }
+    case 29 {
+      %v = func.call @hip_decode_iq1(%s, %b, %e, %ts, %t, %true) : (index, view<[%s]xi8>, index, index, view<[%ts]xi8>, i1) -> (f32)
+      scf.yield %v : f32
+    }
+    case 34 {
+      %v = func.call @hip_decode_tq1_0(%s, %b, %e) : (index, view<[%s]xi8>, index) -> (f32)
+      scf.yield %v : f32
+    }
+    case 35 {
+      %v = func.call @hip_decode_tq2_0(%s, %b, %e) : (index, view<[%s]xi8>, index) -> (f32)
+      scf.yield %v : f32
+    }
+    case 39 {
+      %v = func.call @hip_decode_fp4(%s, %b, %e, %ts, %t, %false) : (index, view<[%s]xi8>, index, index, view<[%ts]xi8>, i1) -> (f32)
+      scf.yield %v : f32
+    }
+    case 40 {
+      %v = func.call @hip_decode_fp4(%s, %b, %e, %ts, %t, %true) : (index, view<[%s]xi8>, index, index, view<[%ts]xi8>, i1) -> (f32)
+      scf.yield %v : f32
+    }
+    case 41 {
+      %v = func.call @hip_decode_q1_0(%s, %b, %e) : (index, view<[%s]xi8>, index) -> (f32)
+      scf.yield %v : f32
+    }
+    case 42 {
+      %v = func.call @hip_decode_q2_0(%s, %b, %e) : (index, view<[%s]xi8>, index) -> (f32)
+      scf.yield %v : f32
+    }
+    default {
+      // Unreachable from the packed compiler, which refuses a GGUF type id
+      // without a Formats.def decoder before linking (Loom.CompilerPackage).
+      // A direct recipe caller gets NaN rather than a reinterpreted layout.
+      %bits = scalar.constant 2143289344 : i32
+      %invalid = scalar.bitcast %bits : i32 to f32
+      scf.yield %invalid : f32
+    }
+  }
+  func.return %result : f32
+}

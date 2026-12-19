@@ -1,0 +1,47 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+func.decl pure @hip_square_grid(%m: index, %n: index, %tile: index) -> (index, index, index)
+func.decl @hip_wmma_rows_tile(%half_storage: i1, %half_output: i1, %tile: index, %format: index,
+    %m: index, %n: index, %k: index, %block_elements: index, %block_bytes: index,
+    %packed_size: index, %table_size: index, %a: buffer,
+    %b: view<[%packed_size]xi8>, %tables: view<[%table_size]xi8>, %y: buffer)
+
+// Runtime-M WMMA: HIP owns M*K activations and M*N F32 results.
+// The half_storage specialization selects F16 or F32 activation storage.
+// M changes row guards and grid Y; each entry fixes its tile, threads and LDS.
+// Arithmetic requires F16 operands and reassociation, independently of storage.
+// wmma_rows owns accumulation and publication, including collective tail handling.
+target.decl @hip_packed_f16_matrix
+
+kernel.def target(@hip_packed_f16_matrix) @packed_matmul_wmma_rows_f32(%m: index, %n: index) {
+  %one = index.constant 1 : index
+  %tile = index.constant 32 : index
+  %gx, %gy, %threads = func.call pure @hip_square_grid(%m, %n, %tile) : (index, index, index) -> (index, index, index)
+  kernel.launch.config workgroups(%gx, %gy, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%half_storage: i1, %format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index,
+    %packed_size: index, %table_size: index, %m: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer) {
+  %tile = index.constant 32 : index
+  %half_output = scalar.constant false : i1
+  func.call @hip_wmma_rows_tile(%half_storage, %half_output, %tile, %format, %m, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : (i1, i1, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+  kernel.return
+}
+
+kernel.def target(@hip_packed_f16_matrix) @packed_matmul_wmma_rows_f32_large(%m: index, %n: index) {
+  %one = index.constant 1 : index
+  %tile = index.constant 64 : index
+  %gx, %gy, %threads = func.call pure @hip_square_grid(%m, %n, %tile) : (index, index, index) -> (index, index, index)
+  kernel.launch.config workgroups(%gx, %gy, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%half_storage: i1, %format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index,
+    %packed_size: index, %table_size: index, %m: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer) {
+  %tile = index.constant 64 : index
+  %half_output = scalar.constant false : i1
+  func.call @hip_wmma_rows_tile(%half_storage, %half_output, %tile, %format, %m, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : (i1, i1, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+  kernel.return
+}

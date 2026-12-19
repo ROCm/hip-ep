@@ -268,25 +268,46 @@ std::string dynamicSignature(const SplitDescription &description) {
     t.flags &= ~kFlagOutput;
     if (t.weight || t.cache || written[i])
       continue;
+    // A write of nothing is no operation (GgmlEmitter.h): code with it and
+    // code without it differ.
+    const bool empty = std::any_of(std::begin(t.ne), std::end(t.ne),
+                                   [](int64_t extent) { return extent == 0; });
     std::fill(std::begin(t.ne), std::end(t.ne), 0);
+    if (empty)
+      t.ne[0] = -1;
     std::fill(std::begin(t.nb), std::end(t.nb), 0);
     t.viewOffs = 0;
     // A view's offset is its parameters too.
     if (t.op == "VIEW")
       std::fill(std::begin(t.opParams), std::end(t.opParams), 0);
+    // So is the most cells a sparse attention's row keeps (its picks times
+    // their cells, which the step's context sets): a bound ggml-hip sizes
+    // its buffers by, which the code does not read.
+    if (t.op == "FLASH_ATTN_EXT")
+      t.opParams[4] = 0;
+    // A top-k of a whole row (llama.cpp's min(blocks, budget) while the
+    // blocks are fewer) is other code than one of a part of it: what the
+    // sizes keep is which.
+    if (t.op == "TOP_K" && t.src[0] >= 0)
+      t.opParams[0] =
+          description.tensors[static_cast<size_t>(t.src[0])].ne[0] ==
+          description.tensors[i].ne[0];
   }
   return signature(withoutSizes);
 }
 
-/// The caches the split writes: the leaves its SET_ROWS write views of.
+/// The caches the split writes: the leaves its SET_ROWS write views of, and
+/// the states it copies into or zeroes (a recurrent layer's).
 std::vector<bool> caches(const SplitDescription &description) {
   std::vector<bool> isCache(description.tensors.size(), false);
   for (const SplitDescription::Tensor &t : description.tensors)
-    if (t.op == "SET_ROWS" && t.viewSrc >= 0) {
+    if ((t.op == "SET_ROWS" || t.op == "CPY" || t.op == "FILL") &&
+        t.viewSrc >= 0) {
       int32_t root = t.viewSrc;
       while (description.tensors[static_cast<size_t>(root)].viewSrc >= 0)
         root = description.tensors[static_cast<size_t>(root)].viewSrc;
-      isCache[static_cast<size_t>(root)] = true;
+      if (description.tensors[static_cast<size_t>(root)].op == "NONE")
+        isCache[static_cast<size_t>(root)] = true;
     }
   return isCache;
 }

@@ -1,0 +1,6 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+func.def public pure inline @hip_prefer_grouped_scale_pair(%n: index, %k: index, %medium: i1, %half_storage: i1, %derived: i1) -> (i1) {
+  func.return %derived : i1
+}

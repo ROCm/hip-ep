@@ -11,10 +11,12 @@
 #include "hip/Dialect/Hip/Transforms/Pipelines.h"
 #include "hip/InitAllPasses.h"
 #include "hip/Support/DiskFileSystem.h"
+#include "llvm/ADT/StringExtras.h"
 
 #ifdef ENABLE_ROCMLIRTRITON
 #include "hip/Compiler/RocMlir/RocMlirAutotune.h"
 #include "hip/Compiler/RocMlir/RocMlirKernelCompiler.h"
+#include "hip/Compiler/WinogradKernel.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Func/Transforms/Passes.h"
 #include <optional>
@@ -125,7 +127,8 @@ void dumpPreFusionIR(mlir::ModuleOp module,
      << llvm::join(fuseOpts.gemmGemmAccelTypes, ",")
      << " standalone-elementwise="
      << (fuseOpts.standaloneElementwise ? "true" : "false")
-     << " int4-weights=" << (fuseOpts.int4Weights ? "true" : "false") << "\n";
+     << " int4-weights=" << (fuseOpts.int4Weights ? "true" : "false")
+     << " attention=" << (fuseOpts.attention ? "true" : "false") << "\n";
   module->print(os);
 }
 
@@ -194,6 +197,23 @@ void dumpModuleText(mlir::ModuleOp module, llvm::StringRef label,
                << "\n";
 }
 #endif
+
+#ifdef ENABLE_ROCMLIRTRITON
+// The Winograd kernels exist for gfx1151 and the gfx12 family only.
+// HIPDNN_EP_WINOGRAD unset: on for gfx1151; 0 / off: off; anything else: on
+// wherever the kernels exist.
+bool winogradRequested(llvm::StringRef arch) {
+  // Compare the processor only: ROCK_ARCH may carry target features
+  // (gfx1151:xnack-).
+  arch = arch.split(':').first;
+  if (!mlir::hip::winogradKernelSupportsArch(arch))
+    return false;
+  if (hip_get_env("HIPDNN_EP_WINOGRAD").empty())
+    return arch == "gfx1151";
+  return hip_env_is_on("HIPDNN_EP_WINOGRAD");
+}
+
+#endif
 } // namespace
 
 RocMlirSettings
@@ -242,6 +262,14 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
     if (!target.empty() &&
         hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE"))
       target += "+no-standalone-ew";
+    // And without attention kernels every hip.multi_head_attention runs on
+    // the HIP runtime.
+    if (!target.empty() && hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_ATTENTION"))
+      target += "+no-attention";
+    // Winograd changes which convs run as rocMLIR kernels, so it is a
+    // different artifact.
+    if (!target.empty() && winogradRequested(mlir::hip::resolveRocMlirArch()))
+      target += "+winograd";
     return target;
   }
 #else
@@ -561,6 +589,9 @@ bool CompilerDriver::runMLIRPasses(
       // module that no anchor takes as HIP ops, to compare the two paths.
       fuseOpts.standaloneElementwise =
           !hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE");
+      // HIPDNN_EP_ROCMLIR_NO_ATTENTION=1 keeps every hip.multi_head_attention
+      // on the HIP runtime, to compare the two paths.
+      fuseOpts.attention = !hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_ATTENTION");
       // Autotuning skips the perfConfigs under which rocMLIR cannot pack an
       // i4 filter; the default perfConfig is one of them for f32.
       mlir::hip::AutotuneSpace int4Space;
@@ -574,12 +605,24 @@ bool CompilerDriver::runMLIRPasses(
       mlir::PassManager fusePm(module.getContext());
       // HIPDNN_EP_ROCMLIR_FUSION_REPORT=<file> appends one JSON line per
       // kernel, to compare the kernels of two fusion pipelines.
+      // The gated fp16 3x3 convs run with the ahead-of-time Winograd
+      // F(2x2, 3x3) kernels where the shape rule says they win
+      // (HIPDNN_EP_WINOGRAD: unset = on for gfx1151, 0 = off); see
+      // docs/design/winograd-conv.md.
+      const bool winograd = winogradRequested(fuseOpts.arch);
       mlir::hip::addRocMlirFusionPasses(
-          fusePm, fuseOpts, hip_get_env("HIPDNN_EP_ROCMLIR_FUSION_REPORT"));
+          fusePm, fuseOpts, hip_get_env("HIPDNN_EP_ROCMLIR_FUSION_REPORT"),
+          winograd);
       if (mlir::failed(fusePm.run(module))) {
         error_message = "rocMLIR fusion passes failed";
         return false;
       }
+      // The rule picks each conv's instance; the pick is part of the
+      // artifact (its key carries +winograd).
+      if (winograd)
+        mlir::hip::assignWinogradConfigs(
+            module, hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE") ? &llvm::errs()
+                                                               : nullptr);
       // HIPDNN_EP_ROCMLIR_DUMP_IR=hip: the hip MLIR after the ONNX->HIP head
       // and the rocMLIR fusion, as --dump-hip writes it.
       if (dump.kind == RocMlirDump::Kind::Hip)
@@ -606,7 +649,7 @@ bool CompilerDriver::runMLIRPasses(
       embedOpts.log = &llvm::errs();
       embedOpts.logPrefix = "[CompilerDriver/rocmlir]";
     }
-    embedOpts.strictElementwise = !hip_get_env("HIPDNN_EP_STRICT").empty();
+    embedOpts.strict = !hip_get_env("HIPDNN_EP_STRICT").empty();
     std::string fusionReport = hip_get_env("HIPDNN_EP_ROCMLIR_FUSION_REPORT");
     auto reportHipPath = [&](llvm::StringRef kernel, llvm::StringRef reason) {
       std::error_code error;
@@ -725,6 +768,7 @@ bool CompilerDriver::runMLIRPasses(
     tailOpts.externalizeMinNumElements =
         mlir::hip::kDefaultExternalizeMinNumElements;
     tailOpts.skipConstantData = options.skip_constant_data;
+    tailOpts.qmoeExpertOffload = options.qmoe_expert_offload;
     mlir::hip::buildOnnxToHipPipelineTail(pm, tailOpts, fileSystem_);
 
     mlir::hip::HipToLLVMPipelineOptions rocMlirLlvmOpts;
@@ -748,6 +792,7 @@ bool CompilerDriver::runMLIRPasses(
     ggmlOpts.externalizeMinNumElements =
         mlir::hip::kDefaultExternalizeMinNumElements;
     ggmlOpts.skipConstantData = options.skip_constant_data;
+    ggmlOpts.qmoeExpertOffload = options.qmoe_expert_offload;
     mlir::hip::buildGgmlToHipPipeline(pm, ggmlOpts, fileSystem_);
 
     mlir::hip::HipToLLVMPipelineOptions hipToLlvmOpts;
@@ -759,6 +804,7 @@ bool CompilerDriver::runMLIRPasses(
     onnxToHipOpts.externalizeMinNumElements =
         mlir::hip::kDefaultExternalizeMinNumElements;
     onnxToHipOpts.skipConstantData = options.skip_constant_data;
+    onnxToHipOpts.qmoeExpertOffload = options.qmoe_expert_offload;
 
     mlir::hip::buildOnnxToHipPipeline(pm, onnxToHipOpts, fileSystem_);
 
@@ -1015,6 +1061,15 @@ void CompilerDriver::discoverInTreeLibraries(
   else
     COMPILER_DEBUG_LOG("  WARNING: hipblaslt import library not found\n");
 #endif // HIPDNN_EP_DISABLE_VENDOR_BLAS
+
+  // Libraries the compiler backends' runtime components call
+  // (HIP_EP_RUNTIME_LIBRARIES in lib/CMakeLists.txt), such as ROCr for the
+  // Loom packed-matmul launcher. Empty in builds without a backend.
+  for (llvm::StringRef library :
+       llvm::split(llvm::StringRef(HIP_EP_RUNTIME_LIBRARIES), ','))
+    if (!library.empty() &&
+        llvm::sys::fs::exists(lib_dir + "/lib" + library.str() + ".so"))
+      libraries.push_back(library.str());
 
   // Custom kernels: per-arch shared library (custom_kernels_<arch>.{dll,so}).
   // The native model DLL imports the hip_* launcher symbols from it; the EP

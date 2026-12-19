@@ -348,6 +348,11 @@ class TestMyOp:
   `np.ndarray | Path | str` for `inputs`.
 - `reference` defaults to `"cache"`. Pass `reference="cpu"` for cheap
   ops where caching is not worth the disk traffic.
+- `rocmlir_fusion` is the fixture for a test that must show where an operation
+  ran. `rocmlir_fusion.active` says whether the session uses the rocMLIR path;
+  call `start()` before a run and `compiles()` after it to read which rocMLIR
+  kernels the fusion formed and which operations stayed on the host
+  (`framework/rocmlir.py`; `tests/test_mha_rocmlir.py` is an example).
 
 ## Bring Your Own ONNX
 
@@ -400,6 +405,7 @@ test/numeric/
 │   ├── comparator.py       allclose + cosine
 │   ├── onnx_utils.py       model construction helpers
 │   ├── reference_cache.py  cache I/O + drift tripwire
+│   ├── rocmlir.py          reads back the rocMLIR fusion report
 │   └── model_runner.py     run_sample(...) orchestrator
 ├── tests/
 │   ├── test_sigmoid.py     unary fp16, small + Llama MLP gate shape

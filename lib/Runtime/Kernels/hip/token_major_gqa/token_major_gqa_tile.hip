@@ -15,9 +15,9 @@
 // The port keeps llama.cpp's arithmetic so results match its HIP backend: the
 // scaled query and the running weighted-V sum are F16, scores and softmax
 // statistics F32, with the same tile configurations for RDNA and other AMD
-// GPUs. It covers what hip.token_major_gqa uses - an additive mask - and leaves
-// out llama.cpp's NVIDIA and FP32 paths, attention sinks, logit softcapping,
-// ALiBi and asymmetric K/V widths.
+// GPUs. It covers what hip.token_major_gqa uses - an additive mask and
+// attention sinks - and leaves out llama.cpp's NVIDIA and FP32 paths, logit
+// softcapping, ALiBi and asymmetric K/V widths.
 //
 // llama.cpp sizes each launch from the KV length it knows on the host. A
 // compiled decoder's cache is a fixed capacity and its live length is only
@@ -800,11 +800,15 @@ __global__ void __launch_bounds__(kExtentThreads)
 // llama.cpp's flash_attn_combine_results, except that it reads only the
 // parallel blocks that had keys to process (block y covers key tiles y,
 // y + parallelBlocks, ...), a row with no visible key (every partial sum
-// zero) is written as zeros instead of 0/0.
+// zero) is written as zeros instead of 0/0, and a head's attention sink
+// (null: none) joins the softmax here, a block of one score and no value:
+// llama.cpp adds it to the first parallel block's, at a cost in the attention
+// kernel's registers.
 template <int D>
 __global__ void __launch_bounds__(D)
     tileCombineKernel(const float *__restrict__ parts,
-                      const float2 *__restrict__ meta, float *__restrict__ dst,
+                      const float2 *__restrict__ meta,
+                      const float *__restrict__ sinks, float *__restrict__ dst,
                       const KeyExtent keyExtent, int parallelBlocks, int ncols1,
                       int nbatchFa) {
   // Grid (H, T, B); rows are [B][T][H] like the output.
@@ -825,11 +829,12 @@ __global__ void __launch_bounds__(D)
     sharedMeta[l] = meta[l];
   __syncthreads();
 
-  float maximum = -FLT_MAX;
+  const float sink = sinks ? sinks[blockIdx.x] : -FLT_MAX;
+  float maximum = sink;
   for (int l = 0; l < active; ++l)
     maximum = fmaxf(maximum, sharedMeta[l].x);
   float numerator = 0.0f;
-  float denominator = 0.0f;
+  float denominator = sinks ? expf(sink - maximum) : 0.0f;
   for (int l = 0; l < active; ++l) {
     const float weight = expf(sharedMeta[l].x - maximum);
     numerator += weight * parts[l * D + threadIdx.x];
@@ -1061,7 +1066,8 @@ int launchTile(const TileAttentionArgs &a, const DeviceInfo &device) {
       reinterpret_cast<const char *>(a.query),
       reinterpret_cast<const char *>(a.keyCache),
       reinterpret_cast<const char *>(a.valueCache),
-      reinterpret_cast<const char *>(a.mask), keyExtent, parts, meta, a.scale,
+      reinterpret_cast<const char *>(a.mask), keyExtent, parts, meta,
+      a.scale,
       fastdivValues(static_cast<uint32_t>(a.queryTokens)),
       static_cast<int32_t>(a.queryHeads),
       static_cast<int32_t>(queryTokenStride),
@@ -1077,7 +1083,7 @@ int launchTile(const TileAttentionArgs &a, const DeviceInfo &device) {
                      dim3(static_cast<unsigned>(a.queryHeads),
                           static_cast<unsigned>(a.queryTokens),
                           static_cast<unsigned>(a.batchCount)),
-                     dim3(DV), 0, a.stream, parts, meta, a.output,
+                     dim3(DV), 0, a.stream, parts, meta, a.sinks, a.output,
                      keyExtent, parallelBlocks, ncols1, plan.nbatchFa);
   return static_cast<int>(hipGetLastError());
 }

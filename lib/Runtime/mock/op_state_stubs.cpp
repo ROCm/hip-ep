@@ -50,6 +50,12 @@ extern "C" int8_t hipdnn_ep_op_state_construct_conv(RuntimeState *state,
   return 0;
 }
 
+extern "C" int8_t
+hipdnn_ep_op_state_construct_winograd_conv(RuntimeState *state, int32_t slot) {
+  hipdnn_ep_op_state_set(state, slot, MockOpState::create().release());
+  return 0;
+}
+
 // CausalConvWithState: neither runtime holds anything here any more -- the
 // real side's per-shape MIOpen descriptor/algo cache went away with the MIOpen
 // fallback -- but the op still emits a construct call for its slot, so the
@@ -65,6 +71,14 @@ hipdnn_ep_op_state_construct_causal_conv_with_state(RuntimeState *state,
 // (GqaState in real/gqa.cpp); the mock owns no device/hipBLASLt resources.
 extern "C" int8_t hipdnn_ep_op_state_construct_gqa(RuntimeState *state,
                                                    int32_t slot) {
+  hipdnn_ep_op_state_set(state, slot, MockOpState::create().release());
+  return 0;
+}
+
+// MlaAttention: real runtime owns the rearranged weights and GEMM descriptors
+// (MlaState in real/mla.cpp); the mock owns no device resources.
+extern "C" int8_t
+hipdnn_ep_op_state_construct_mla_attention(RuntimeState *state, int32_t slot) {
   hipdnn_ep_op_state_set(state, slot, MockOpState::create().release());
   return 0;
 }
