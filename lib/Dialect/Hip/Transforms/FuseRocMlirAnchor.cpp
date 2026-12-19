@@ -553,18 +553,30 @@ void KernelRegion::absorbInputProducers(
 // leaving hip.resize outside would still write the expanded copy. This takes
 // the upsample in front of a convolution's input, and one that the epilogue
 // reads, such as the upsampled operand of the Add behind a convolution. Input
-// views and unary ops of the kernel (a crop of the upsampled tensor, say) are
-// already absorbed by now, so the upsample may sit behind them: the candidates
-// are every kernel operand a hip.resize produces, which the checks below
-// accept only when this kernel is the one reader.
+// views the kernel has absorbed (a crop of the upsampled tensor, say) sit
+// between the upsample and the anchor, so the candidate is the value those
+// views read. Only views are walked: a resize behind a pointwise prologue or a
+// module keeps its hip.resize, since the repeat view is only checked for the
+// anchor's own operands.
 void KernelRegion::absorbNearestUpsamples() {
+  auto throughAbsorbedViews = [&](Value value) {
+    while (Operation *def = value.getDefiningOp()) {
+      if (!ops.contains(def) || !allowsInputView(def))
+        break;
+      std::optional<SmallVector<Value>> dataInputs =
+          getDataInputs(def, context);
+      if (!dataInputs || dataInputs->size() != 1)
+        break;
+      value = dataInputs->front();
+    }
+    return value;
+  };
   SmallVector<Value> candidates;
-  if (auto conv = dyn_cast<ConvOp>(anchor))
-    candidates.push_back(conv.getInput());
-  llvm::append_range(candidates, epilogueInputs);
-  for (Value operand : operands)
-    if (operand.getDefiningOp<ResizeOp>())
-      candidates.push_back(operand);
+  for (auto [root, isActivation] : getInputRoots(anchor))
+    if (isActivation)
+      candidates.push_back(throughAbsorbedViews(root));
+  for (Value input : epilogueInputs)
+    candidates.push_back(throughAbsorbedViews(input));
 
   for (Value input : candidates) {
     if (!operands.contains(input))

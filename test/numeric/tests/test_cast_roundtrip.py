@@ -112,28 +112,68 @@ class TestCastRoundTrip:
         compare_outputs(actual, expected, atol=2e-2, rtol=2e-2)
 
 
-def _linear_resize_round_trip(
-    in_shape: list[int], out_shape: list[int], keep_casts: bool
+def _linear_resize_model(
+    in_shape: list[int],
+    out_shape: list[int],
+    *,
+    coord_mode: str,
+    scales: list[float] | None,
+    keep_casts: bool,
+    conv: bool,
 ):
-    """Cast(f16->f32) -> Resize(linear) -> Cast(f32->f16).
+    """Cast(f16->f32) -> Resize(linear) -> Cast(f32->f16), optionally into a Conv.
 
-    When keep_casts is True, the f32 resize output is also exposed as a graph
-    output so the resize result has two uses and the cast round-trip fold does
-    not fire.
+    sizes gives the output shape; scales (per-axis floats) feeds a fractional
+    scales input instead. keep_casts also exposes the f32 resize output, so the
+    resize has two readers and the cast round trip does not fold: that model is
+    the unfused baseline.
     """
-    sizes = numpy_helper.from_array(np.array(out_shape, dtype=np.int64), "sizes")
-    nodes = [
-        helper.make_node("Cast", ["x"], ["x_f32"], to=TensorProto.FLOAT),
+    nodes = [helper.make_node("Cast", ["x"], ["x_f32"], to=TensorProto.FLOAT)]
+    initializers = []
+    if scales is None:
+        initializers.append(
+            numpy_helper.from_array(np.array(out_shape, dtype=np.int64), "sizes")
+        )
+        resize_inputs = ["x_f32", "", "", "sizes"]
+    else:
+        initializers.append(
+            numpy_helper.from_array(np.array(scales, dtype=np.float32), "scales")
+        )
+        resize_inputs = ["x_f32", "", "scales"]
+    nodes.append(
         helper.make_node(
             "Resize",
-            ["x_f32", "", "", "sizes"],
+            resize_inputs,
             ["r_f32"],
             mode="linear",
-            coordinate_transformation_mode="half_pixel",
-        ),
-        helper.make_node("Cast", ["r_f32"], ["y"], to=TensorProto.FLOAT16),
-    ]
-    outputs = [_f16_info("y", out_shape)]
+            coordinate_transformation_mode=coord_mode,
+        )
+    )
+    nodes.append(helper.make_node("Cast", ["r_f32"], ["y"], to=TensorProto.FLOAT16))
+
+    outputs = []
+    if conv:
+        # Fixed seed: the folded and baseline models must share their weights.
+        weights_rng = np.random.default_rng(53)
+        channels = in_shape[1]
+        w = weights_rng.uniform(-0.2, 0.2, size=(8, channels, 3, 3)).astype(np.float16)
+        b = weights_rng.uniform(-0.2, 0.2, size=(8,)).astype(np.float16)
+        initializers += [
+            numpy_helper.from_array(w, "W"),
+            numpy_helper.from_array(b, "B"),
+        ]
+        nodes.append(
+            helper.make_node(
+                "Conv",
+                ["y", "W", "B"],
+                ["z"],
+                kernel_shape=[3, 3],
+                pads=[1, 1, 1, 1],
+            )
+        )
+        outputs.append(_f16_info("z", [in_shape[0], 8, out_shape[2], out_shape[3]]))
+    else:
+        outputs.append(_f16_info("y", out_shape))
     if keep_casts:
         outputs.append(
             helper.make_tensor_value_info("r_f32", TensorProto.FLOAT, out_shape)
@@ -142,7 +182,7 @@ def _linear_resize_round_trip(
         nodes,
         [_f16_info("x", in_shape)],
         outputs,
-        initializers=[sizes],
+        initializers=initializers,
         opset=13,
     )
 
@@ -152,7 +192,7 @@ def _rounding_boundary_input(shape: list[int]) -> np.ndarray:
     rng = np.random.default_rng(41)
     arr = rng.uniform(-2.0, 2.0, size=shape).astype(np.float16)
     flat = arr.ravel()
-    # Adjacent f16 values around 1.0 (ulp = 2^-10) and 2.0 (ulp = 2^-9) so
+    # Adjacent f16 values around 1.0 (ulp = 2^-10) and 2.0 (ulp = 2^-9), so
     # linear blends hit half-ulp tie-to-even boundaries.
     boundary = np.array(
         [
@@ -181,44 +221,121 @@ def _read_dumped_ir(dump_dir: Path) -> str:
     return "\n".join(p.read_text(encoding="utf-8", errors="replace") for p in dumps)
 
 
-@pytest.mark.parametrize(
-    "in_shape,out_shape",
-    [
-        # Fractional upsampling on both spatial axes (resized width).
-        ([1, 4, 5, 7], [1, 4, 8, 11]),
-        # Downsampling on both spatial axes (resized width).
-        ([1, 4, 12, 16], [1, 4, 5, 7]),
-        # Height resized, width unchanged (unchanged-width path).
-        ([1, 4, 5, 16], [1, 4, 9, 16]),
-    ],
-    ids=["fractional_upsample", "downsample", "unchanged_width"],
-)
-def test_linear_resize_cast_roundtrip_gpu_equivalence(
-    model_runner, monkeypatch, in_shape, out_shape
+def _run_folded_and_baseline(
+    model_runner,
+    monkeypatch,
+    tag: str,
+    in_shape,
+    out_shape,
+    *,
+    coord_mode: str,
+    scales,
+    conv: bool,
 ):
-    """Folded f16 linear resize matches the unfused f16->f32->f16 GPU baseline."""
     x = _rounding_boundary_input(in_shape)
-
-    with tempfile.TemporaryDirectory(prefix="cast-rt-folded-") as folded_dir:
+    with tempfile.TemporaryDirectory(prefix=f"cast-rt-{tag}-folded-") as folded_dir:
         monkeypatch.setenv("HIPDNN_EP_IR_DUMP_PATH", str(Path(folded_dir) / "ir.mlir"))
         monkeypatch.setenv("HIPDNN_EP_IR_DUMP_AFTER_ONLY", "1")
         folded_actual, cpu_expected = model_runner.run_sample(
-            _linear_resize_round_trip(in_shape, out_shape, keep_casts=False), [x]
+            _linear_resize_model(
+                in_shape,
+                out_shape,
+                coord_mode=coord_mode,
+                scales=scales,
+                keep_casts=False,
+                conv=conv,
+            ),
+            [x],
         )
         folded_ir = _read_dumped_ir(Path(folded_dir))
 
-    with tempfile.TemporaryDirectory(prefix="cast-rt-base-") as base_dir:
+    with tempfile.TemporaryDirectory(prefix=f"cast-rt-{tag}-base-") as base_dir:
         monkeypatch.setenv("HIPDNN_EP_IR_DUMP_PATH", str(Path(base_dir) / "ir.mlir"))
         monkeypatch.setenv("HIPDNN_EP_IR_DUMP_AFTER_ONLY", "1")
         base_actual, _ = model_runner.run_sample(
-            _linear_resize_round_trip(in_shape, out_shape, keep_casts=True), [x]
+            _linear_resize_model(
+                in_shape,
+                out_shape,
+                coord_mode=coord_mode,
+                scales=scales,
+                keep_casts=True,
+                conv=conv,
+            ),
+            [x],
         )
         base_ir = _read_dumped_ir(Path(base_dir))
+    return folded_actual, cpu_expected, folded_ir, base_actual, base_ir
 
+
+@pytest.mark.parametrize(
+    "in_shape,out_shape,coord_mode,scales",
+    [
+        # Fractional upsampling on both spatial axes (resized width).
+        ([1, 4, 5, 7], [1, 4, 8, 11], "half_pixel", None),
+        # Downsampling on both spatial axes (resized width).
+        ([1, 4, 12, 16], [1, 4, 5, 7], "half_pixel", None),
+        # Height resized, width unchanged (unchanged-width path).
+        ([1, 4, 5, 16], [1, 4, 9, 16], "half_pixel", None),
+        # The other coordinate transforms the linear kernel implements.
+        ([1, 4, 5, 7], [1, 4, 8, 11], "align_corners", None),
+        ([1, 4, 5, 7], [1, 4, 8, 11], "asymmetric", None),
+        ([1, 4, 5, 7], [1, 4, 8, 11], "pytorch_half_pixel", None),
+        # A non-integer scales input (the scaled runtime path), 1.5x on H and W.
+        ([1, 4, 5, 7], [1, 4, 7, 10], "half_pixel", [1.0, 1.0, 1.5, 1.5]),
+    ],
+    ids=[
+        "fractional_upsample",
+        "downsample",
+        "unchanged_width",
+        "align_corners",
+        "asymmetric",
+        "pytorch_half_pixel",
+        "scales_input_1p5",
+    ],
+)
+def test_linear_resize_cast_roundtrip_gpu_equivalence(
+    model_runner, monkeypatch, in_shape, out_shape, coord_mode, scales
+):
+    """Folded f16 linear resize matches the unfused f16->f32->f16 GPU baseline."""
+    folded, cpu_expected, folded_ir, base, base_ir = _run_folded_and_baseline(
+        model_runner,
+        monkeypatch,
+        "linear",
+        in_shape,
+        out_shape,
+        coord_mode=coord_mode,
+        scales=scales,
+        conv=False,
+    )
     assert "wrap_resize" in folded_ir
     assert "wrap_cast" not in folded_ir
     assert "wrap_resize" in base_ir
     assert "wrap_cast" in base_ir
 
-    compare_outputs([folded_actual[0]], [base_actual[0]], atol=0, rtol=0)
-    compare_outputs(folded_actual, cpu_expected, atol=1e-3, rtol=1e-3)
+    compare_outputs([folded[0]], [base[0]], atol=0, rtol=0)
+    compare_outputs(folded, cpu_expected, atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.parametrize("coord_mode", ["half_pixel", "align_corners"])
+def test_linear_resize_cast_roundtrip_into_conv_rocmlir(
+    model_runner, monkeypatch, coord_mode
+):
+    """The folded resize feeds a convolution on the rocMLIR path
+    (HIPDNN_EP_ROCMLIR=1; the EP build must include rocMLIR for that to be
+    exercised). Both the folded and the unfused model are checked against the
+    CPU reference with the convolution tolerance. They are not required to match
+    each other bit-for-bit: on this path rocMLIR may fuse the baseline's cast
+    into the convolution, and the two outputs differ by up to one f16 ulp."""
+    monkeypatch.setenv("HIPDNN_EP_ROCMLIR", "1")
+    folded, cpu_expected, _, base, _ = _run_folded_and_baseline(
+        model_runner,
+        monkeypatch,
+        "conv",
+        [1, 4, 5, 7],
+        [1, 4, 8, 11],
+        coord_mode=coord_mode,
+        scales=None,
+        conv=True,
+    )
+    compare_outputs(folded, cpu_expected, atol=2e-2, rtol=2e-2)
+    compare_outputs([base[0]], [cpu_expected[0]], atol=2e-2, rtol=2e-2)

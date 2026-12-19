@@ -350,9 +350,10 @@ take its argument slot, so the kernel signature keeps the operand order of the
 anchor. View absorption uses the legality of HIP-to-TOSA
 (`HipToTosaLegality.h`), so an absorbed view always lowers.
 
-A static integer nearest upsample whose only user is a `hip.conv` input (or a
-view the kernel absorbed in front of it, such as a crop of the upsampled
-rows), or an op of the kernel's epilogue (the upsampled operand of the Add that joins a
+A static integer nearest upsample whose only user is an activation input of the
+anchor (a `hip.conv` input, say, or a view the kernel absorbed in front of it,
+such as a crop of the upsampled rows; only absorbed views are walked, so an
+upsample behind a pointwise op keeps its `hip.resize`), or an op of the kernel's epilogue (the upsampled operand of the Add that joins a
 lateral convolution and the coarser level in a feature pyramid, say), is
 absorbed the same way when it is a repeated read: nearest mode, asymmetric
 coordinates, floor rounding (or `round_prefer_floor` with every ratio at most
