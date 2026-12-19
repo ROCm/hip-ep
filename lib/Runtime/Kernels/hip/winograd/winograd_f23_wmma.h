@@ -338,7 +338,10 @@ __device__ inline vec<half, 8> permlanex16_swap_gfx1151(vec<half, 8> x) {
 // Build the gfx11 vec16 operand fragment from two 8-c halves, own-half chunk
 // first. The resulting pair-interleaved order is a per-half-wave permutation
 // of the contraction axis; applied identically to the A and B operands it
-// leaves the WMMA result unchanged. Register-naming only -- no VALU.
+// leaves the WMMA result unchanged up to the order of the sum (the WMMA's
+// fp32 sum depends on it, so the order is part of the kernel's result: the
+// filter rows in LDS are stored in it, see store_u). Register-naming only
+// -- no VALU.
 __device__ inline vec<half, 16>
 interleave_wmma_fragment_gfx1151(vec<half, 8> own, vec<half, 8> peer) {
   return __builtin_shufflevector(own, peer, 0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12,
@@ -753,6 +756,28 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
   auto u_cache_idx = [&](index_int slot, index_int wp, index_int k,
                          index_int c) {
     return slot * u_slot_len + wp * bk * CB + k * CB + c;
+  };
+  // Store the 8-c chunk at channel c (0 or 8) of a U row. gfx11: the row is
+  // stored as the A operand fragment of the lane that needs it, so that the
+  // lane reads it as one contiguous vector. A half-wave computes the D rows
+  // its lanes hold, K rows 2 * i + lane / 16, from the A rows on its own
+  // lanes: an even K row is needed by its lane of the lower half only, an odd
+  // one by its lane of the upper half only. The fragment is the lane's own
+  // chunk and the peer half's, word-interleaved (interleave_wmma_fragment):
+  // chunk h of row k goes to the words 2 * i + (h ^ (k & 1)).
+  auto store_u = [&](index_int slot, index_int wp, index_int k, index_int c,
+                     vec<half, 8> v) {
+#if HIP_WINOGRAD_GFX11
+    static_assert(CB == 16, "the fragment layout is one 16-channel block");
+    const index_int first = (c / 8) ^ (k & 1);
+    auto *row = as_vec<2>(&u_smem[u_cache_idx(slot, wp, k, 0)]);
+    repeat_c<4>([&](auto i) {
+      row[2 * index_int{i} + first] =
+          __builtin_shufflevector(v, v, 2 * i, 2 * i + 1);
+    });
+#else
+    *as_vec<8>(&u_smem[u_cache_idx(slot, wp, k, c)]) = v;
+#endif
   };
 
   // alpha[wp,r,c] = A^T[r, wp/4] * A[wp%4, c]
@@ -1355,14 +1380,10 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
           repeat_c<4>([&](auto i_t_val) {
             const index_int i_t = i_t_val;
             auto ur = apply_gt(trows[i_t].t0, trows[i_t].t1, trows[i_t].t2);
-            *as_vec<8>(&u_smem[u_cache_idx(k_idx, i_t * 4 + 0, k_in_block,
-                                           c_in_block)]) = ur.u0;
-            *as_vec<8>(&u_smem[u_cache_idx(k_idx, i_t * 4 + 1, k_in_block,
-                                           c_in_block)]) = ur.u1;
-            *as_vec<8>(&u_smem[u_cache_idx(k_idx, i_t * 4 + 2, k_in_block,
-                                           c_in_block)]) = ur.u2;
-            *as_vec<8>(&u_smem[u_cache_idx(k_idx, i_t * 4 + 3, k_in_block,
-                                           c_in_block)]) = ur.u3;
+            store_u(k_idx, i_t * 4 + 0, k_in_block, c_in_block, ur.u0);
+            store_u(k_idx, i_t * 4 + 1, k_in_block, c_in_block, ur.u1);
+            store_u(k_idx, i_t * 4 + 2, k_in_block, c_in_block, ur.u2);
+            store_u(k_idx, i_t * 4 + 3, k_in_block, c_in_block, ur.u3);
           });
         });
       } else {
@@ -1392,14 +1413,10 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
             t2 = vec<half, 8>{0};
           }
           auto ur = apply_gt(t0, t1, t2);
-          *as_vec<8>(&u_smem[u_cache_idx(k_idx, i_t * 4 + 0, k_in_block,
-                                         c_in_block)]) = ur.u0;
-          *as_vec<8>(&u_smem[u_cache_idx(k_idx, i_t * 4 + 1, k_in_block,
-                                         c_in_block)]) = ur.u1;
-          *as_vec<8>(&u_smem[u_cache_idx(k_idx, i_t * 4 + 2, k_in_block,
-                                         c_in_block)]) = ur.u2;
-          *as_vec<8>(&u_smem[u_cache_idx(k_idx, i_t * 4 + 3, k_in_block,
-                                         c_in_block)]) = ur.u3;
+          store_u(k_idx, i_t * 4 + 0, k_in_block, c_in_block, ur.u0);
+          store_u(k_idx, i_t * 4 + 1, k_in_block, c_in_block, ur.u1);
+          store_u(k_idx, i_t * 4 + 2, k_in_block, c_in_block, ur.u2);
+          store_u(k_idx, i_t * 4 + 3, k_in_block, c_in_block, ur.u3);
         });
       }
       // Workgroup barrier so every wave sees the cooperative writes
@@ -1428,29 +1445,17 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
     auto load_u_row = [&](index_int k_idx, index_int wp_i, index_int c_offset) {
       {
 #if HIP_WINOGRAD_GFX11
-        // gfx11 A operand in the native layout: read the lane's
-        // own-half 8-c chunk and the peer half's chunk straight from
-        // LDS (lanes l and l^16 read the same k row, so the peer chunk
-        // is just the other 8-c read -- no cross-lane exchange). The
-        // own-first interleave reproduces pack_wmma_fragment's
-        // per-half k order bit-for-bit, so it stays consistent with
-        // the B operand pack.
+        // gfx11 A operand in the native layout: the row is stored as the
+        // fragment of the lane that needs it (store_u), so the lane reads
+        // its 16 values as one vector. The lane of the other half-wave
+        // reads the same row in an order that is not its own; the WMMA
+        // does not use its A operand (it holds other K rows).
         {
-          const index_int peer_off = 8 - c_off;
-          auto rd = [&](index_int r_i, index_int co) {
-            return *as_vec<8>(&u_smem[u_cache_idx(k_idx, wp_i * 4 + r_i,
-                                                  m_in_wave, c_offset + co)]);
+          auto rd = [&](index_int r_i) {
+            return *as_vec<16>(&u_smem[u_cache_idx(k_idx, wp_i * 4 + r_i,
+                                                   m_in_wave, c_offset)]);
           };
-          u_row16 r;
-          r.u0 =
-              interleave_wmma_fragment_gfx1151(rd(0, c_off), rd(0, peer_off));
-          r.u1 =
-              interleave_wmma_fragment_gfx1151(rd(1, c_off), rd(1, peer_off));
-          r.u2 =
-              interleave_wmma_fragment_gfx1151(rd(2, c_off), rd(2, peer_off));
-          r.u3 =
-              interleave_wmma_fragment_gfx1151(rd(3, c_off), rd(3, peer_off));
-          return r;
+          return u_row16{rd(0), rd(1), rd(2), rd(3)};
         }
 #else
         u_row r;
