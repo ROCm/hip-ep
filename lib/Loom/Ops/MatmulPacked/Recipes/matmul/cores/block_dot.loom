@@ -16,7 +16,6 @@ func.decl pure @hip_decoder_scale_min_header(%format: index) -> (i1)
 func.decl pure @hip_decoder_split_halves(%format: index) -> (i1)
 func.decl pure @hip_decoder_one_bit_codes(%format: index) -> (i1)
 func.decl pure @hip_decoder_cached_two_bit_scales(%format: index) -> (i1)
-func.decl pure @hip_decoder_preloads_activation(%format: index) -> (i1)
 func.decl pure @hip_decoder_f16_rounded_weights(%format: index) -> (i1)
 func.decl pure @hip_decoder_adjacent_row_packets(%format: index, %half_storage: i1, %use_row_packets: i1) -> (i1)
 func.decl pure @hip_matmul_f32_row_packet_decode() -> (i1)
@@ -500,10 +499,10 @@ func.def public inline @hip_dot_block(%format: index, %as: index, %bs: index, %t
         }
         scf.yield %block_sum : vector<4xf32>
       } else {
-        // Read the first activation pair before the weight decode. F32 Q2_K
-        // and Q3_K use the same issue order as the F16 operand path. Keep
-        // products and accumulator updates in their existing order.
-        // This fence orders compiler scheduling; it does not wait on the GPU.
+        // With F16 operands, read the first activation pair before the weight
+        // decode. Keep products and accumulator updates in their existing
+        // order. This fence orders compiler scheduling; it does not wait on
+        // the GPU.
         %is_q2_k = func.call pure @hip_decoder_cached_two_bit_scales(%format) : (index) -> (i1)
         // Adjacent packets apply only to rows traversing several tiles on a
         // large column grid. Narrow grids also run independent rows for M > 1,
@@ -519,9 +518,7 @@ func.def public inline @hip_dot_block(%format: index, %as: index, %bs: index, %t
         // single-output packet decode. Adjacent packets are decided above.
         %packet_decode = func.call pure @hip_matmul_f32_row_packet_decode() : () -> (i1)
         %row_packet_decode = scalar.andi %use_row_packets, %packet_decode : i1
-        %preload_k = func.call pure @hip_decoder_preloads_activation(%format) : (index) -> (i1)
-        %preload_activation = scalar.ori %half_operands, %preload_k : i1
-        %first_a0, %first_a1 = scf.if %preload_activation -> (vector<4xf32>, vector<4xf32>) {
+        %first_a0, %first_a1 = scf.if %half_operands -> (vector<4xf32>, vector<4xf32>) {
           %first_at = index.madd %packet, %be, %packet_within : index
           %first_high = index.add %first_at, %packet_stride : index
           %a0 = func.call @hip_load_activation_row4(%half_storage, %as, %row_origin, %first_at, %a) : (i1, index, index, index, buffer) -> (vector<4xf32>)
@@ -565,7 +562,7 @@ func.def public inline @hip_dot_block(%format: index, %as: index, %bs: index, %t
           %i = index.madd %packet, %be, %e : index
           %i1 = index.add %i, %packet_stride : index
           %first_stage = index.cmp eq, %stage, %c0 : index
-          %reuse_first = scalar.andi %preload_activation, %first_stage : i1
+          %reuse_first = scalar.andi %half_operands, %first_stage : i1
           %a_values, %a_values1 = scf.if %reuse_first -> (vector<4xf32>, vector<4xf32>) {
             scf.yield %first_a0, %first_a1 : vector<4xf32>, vector<4xf32>
           } else {

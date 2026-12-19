@@ -31,15 +31,9 @@ kernel.decl @packed_matmul_wmma_rows_f32_wide(%m: index, %n: index) launch(
     %stage_k: index, %tile_m: index, %m: index,
     %a: buffer, %b: view<[%packed_size]xi8>,
     %tables: view<[%table_size]xi8>, %y: buffer)
-kernel.decl @packed_matmul_wmma_rows_f32_wide_m256(%m: index, %n: index) launch(
-    %half_storage: i1, %format: index, %n: index, %k: index, %block_elements: index,
-    %block_bytes: index, %packed_size: index, %table_size: index,
-    %stage_k: index, %tile_m: index, %m: index,
-    %a: buffer, %b: view<[%packed_size]xi8>,
-    %tables: view<[%table_size]xi8>, %y: buffer)
 func.decl pure @hip_wmma_wide_supported(%k: index, %stage_k: index, %tile_m: index) -> (i1)
-func.decl pure @hip_matmul_f32_wide_schedule(%format: index, %n: index, %k: index, %half_storage: i1) -> (i1, index)
-func.decl pure @hip_matmul_f32_rectangle(%format: index, %n: index, %k: index) -> (i1)
+func.decl pure @hip_matmul_f32_wide_schedule(%format: index, %n: index, %k: index) -> (i1, index)
+func.decl pure @hip_matmul_f32_rectangle(%format: index, %n: index, %k: index, %block_elements: index, %block_bytes: index) -> (i1)
 func.decl pure @hip_matmul_use_large_square(%m: index, %n: index) -> (i1)
 
 command.def public @packed_matmul_f32_prefill(%format: index, %n: index, %k: index,
@@ -54,7 +48,7 @@ command.def public @packed_matmul_f32_prefill(%format: index, %n: index, %k: ind
   %zero = index.constant 0 : index
   // Consume measured wide-prefill rows before considering rectangle or square
   // tiles. Pass live M to device guards even when a launch grid is inactive.
-  %wide_requested, %wide_tile_m = func.call pure @hip_matmul_f32_wide_schedule(%format, %n, %k, %half_storage) : (index, index, index, i1) -> (i1, index)
+  %wide_requested, %wide_tile_m = func.call pure @hip_matmul_f32_wide_schedule(%format, %n, %k) : (index, index, index) -> (i1, index)
   %wide_stage = index.constant 64 : index
   %wide_supported = func.call pure @hip_wmma_wide_supported(%k, %wide_stage, %wide_tile_m) : (index, index, index) -> (i1)
   %wide_shape = scalar.andi %wide_requested, %wide_supported : i1
@@ -64,16 +58,9 @@ command.def public @packed_matmul_f32_prefill(%format: index, %n: index, %k: ind
   %wide_m = scf.select %use_wide, %prefill_m, %zero : index
   %remaining_prefill_m = scf.select %use_wide, %zero, %prefill_m : index
   scf.if %wide_shape {
-    // The tile M is a link-time constant; only the matching entry remains.
-    %tile_m256 = index.constant 256 : index
-    %use_m256 = index.cmp eq, %wide_tile_m, %tile_m256 : index
-    scf.if %use_m256 {
-      kernel.launch @packed_matmul_wmma_rows_f32_wide_m256[%wide_m, %n](%half_storage, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %wide_stage, %wide_tile_m, %m, %a, %b, %tables, %y) : [index, index](i1, index, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
-    } else {
-      kernel.launch @packed_matmul_wmma_rows_f32_wide[%wide_m, %n](%half_storage, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %wide_stage, %wide_tile_m, %m, %a, %b, %tables, %y) : [index, index](i1, index, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
-    }
+    kernel.launch @packed_matmul_wmma_rows_f32_wide[%wide_m, %n](%half_storage, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %wide_stage, %wide_tile_m, %m, %a, %b, %tables, %y) : [index, index](i1, index, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
   }
-  %rectangle_shape = func.call pure @hip_matmul_f32_rectangle(%format, %n, %k) : (index, index, index) -> (i1)
+  %rectangle_shape = func.call pure @hip_matmul_f32_rectangle(%format, %n, %k, %block_elements, %block_bytes) : (index, index, index, index, index) -> (i1)
   %rectangle_cutoff = index.constant 128 : index
   %rectangle_rows = index.cmp uge, %remaining_prefill_m, %rectangle_cutoff : index
   %use_rectangle = scalar.andi %rectangle_shape, %rectangle_rows : i1

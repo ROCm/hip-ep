@@ -97,20 +97,13 @@ func.def pure inline @hip_gfx1151_gate_in(%n: index, %k: index) -> (i1) {
   func.return %matches : i1
 }
 
-func.decl pure @hip_decoder_qualified_f16_prefill_tiles(%format: index) -> (i1)
-func.decl pure @hip_decoder_qualified_f16_deep_geometry(%format: index) -> (i1)
-func.decl pure @hip_decoder_qualified_f32_rectangle_ffn(%format: index) -> (i1)
-func.decl pure @hip_decoder_qualified_f32_rectangle_up(%format: index) -> (i1)
-func.decl pure @hip_decoder_qualified_f32_iq_pair(%format: index) -> (i1)
-func.decl pure @hip_decoder_qualified_f32_iq_pair_qkv(%format: index) -> (i1)
-func.decl pure @hip_decoder_qualified_f32_wide_qkv(%format: index) -> (i1)
-func.decl pure @hip_decoder_qualified_f32_wide_ffn(%format: index) -> (i1)
-func.decl pure @hip_decoder_qualified_f32_block_pair(%format: index) -> (i1)
-func.decl pure @hip_decoder_qualified_f32_block_pair_columns(%format: index) -> (i1)
 func.decl pure @hip_decoder_staged_codebook(%format: index) -> (i1)
 func.decl pure @hip_decoder_sign_codebook_columns(%format: index) -> (i1)
 func.decl pure @hip_decoder_grouped_scale_codebook(%format: index) -> (i1)
 func.decl pure @hip_decoder_block_caches(%format: index) -> (i1, i1)
+func.decl pure @hip_decoder_qualified_f32_wide_qkv(%format: index) -> (i1)
+func.decl pure @hip_decoder_qualified_f32_wide_ffn(%format: index) -> (i1)
+func.decl pure @hip_decoder_qualified_f32_block_pair_columns(%format: index) -> (i1)
 func.decl pure @hip_decoder_cached_two_bit_scales(%format: index) -> (i1)
 
 // One F16 row column per wave for every decoder: the paired-row preference
@@ -243,20 +236,45 @@ func.def public pure inline @hip_matmul_f32_row_tiles_over_square32(%format: ind
   func.return %limit : index
 }
 
-func.def pure inline @hip_gfx1151_prefill_measured_format(%format: index) -> (i1) {
-  %supported = func.call pure @hip_decoder_qualified_f16_prefill_tiles(%format) : (index) -> (i1)
-  func.return %supported : i1
+// Decoders that read native blocks: no codebook (staged, sign or grouped
+// scale) and no block header the WMMA cores cache. The FP16 prefill tiles
+// below measured faster for all of them; codebook and cached-header
+// decoders lost at the gate and FFN-down projections.
+func.def pure inline @hip_gfx1151_native_block_decoder(%format: index) -> (i1) {
+  %staged = func.call pure @hip_decoder_staged_codebook(%format) : (index) -> (i1)
+  %signs = func.call pure @hip_decoder_sign_codebook_columns(%format) : (index) -> (i1)
+  %grouped = func.call pure @hip_decoder_grouped_scale_codebook(%format) : (index) -> (i1)
+  %header, %halves = func.call pure @hip_decoder_block_caches(%format) : (index) -> (i1, i1)
+  %codebook_a = scalar.ori %staged, %signs : i1
+  %codebook = scalar.ori %codebook_a, %grouped : i1
+  %cached = scalar.ori %header, %halves : i1
+  %other = scalar.ori %codebook, %cached : i1
+  %yes = scalar.constant true : i1
+  %native = scalar.xori %other, %yes : i1
+  func.return %native : i1
 }
 
 // Preferred width for exactly one 128-row tile. Only one entry owns that M.
-func.def public pure inline @hip_f16_exact_tile_columns(%format: index, %n: index, %k: index) -> (index) {
+// The FP16 prefill tiles measured faster for native decoders with blocks of
+// at most 128 elements. With 256-element native blocks (Q2_K, Q3_K, Q8_K,
+// IQ4_XS, TQ1_0) they lost at the gate projection and, for Q8_K, at the
+// attention output.
+func.def pure inline @hip_gfx1151_prefill_decoder(%format: index, %block_elements: index) -> (i1) {
+  %native = func.call pure @hip_gfx1151_native_block_decoder(%format) : (index) -> (i1)
+  %c128 = index.constant 128 : index
+  %small_blocks = index.cmp ule, %block_elements, %c128 : index
+  %selected = scalar.andi %native, %small_blocks : i1
+  func.return %selected : i1
+}
+
+func.def public pure inline @hip_f16_exact_tile_columns(%format: index, %n: index, %k: index, %block_elements: index) -> (index) {
   %ffn_up = func.call pure @hip_gfx1151_ffn_up(%n, %k) : (index, index) -> (i1)
   %recurrent_in = func.call pure @hip_gfx1151_recurrent_in(%n, %k) : (index, index) -> (i1)
   %attention_out = func.call pure @hip_gfx1151_attention_out(%n, %k) : (index, index) -> (i1)
   %qkv_in = func.call pure @hip_gfx1151_qkv_in(%n, %k) : (index, index) -> (i1)
   %ffn_down = func.call pure @hip_gfx1151_ffn_down(%n, %k) : (index, index) -> (i1)
   %attention_in = func.call pure @hip_gfx1151_attention_in(%n, %k) : (index, index) -> (i1)
-  %qualified = func.call pure @hip_gfx1151_prefill_measured_format(%format) : (index) -> (i1)
+  %qualified = func.call pure @hip_gfx1151_prefill_decoder(%format, %block_elements) : (index, index) -> (i1)
   %short_input = scalar.ori %ffn_up, %recurrent_in : i1
   %use256 = scalar.ori %short_input, %attention_out : i1
   %use128 = scalar.ori %qkv_in, %ffn_down : i1
@@ -276,12 +294,12 @@ func.def public pure inline @hip_f16_rectangle_min_rows(%format: index, %n: inde
   func.return %zero : index
 }
 
-func.def public pure inline @hip_f16_wide_min_rows(%format: index, %n: index, %k: index) -> (index) {
+func.def public pure inline @hip_f16_wide_min_rows(%format: index, %n: index, %k: index, %block_elements: index) -> (index) {
   %gate_in = func.call pure @hip_gfx1151_gate_in(%n, %k) : (index, index) -> (i1)
-  %exact = func.call pure @hip_f16_exact_tile_columns(%format, %n, %k) : (index, index, index) -> (index)
+  %exact = func.call pure @hip_f16_exact_tile_columns(%format, %n, %k, %block_elements) : (index, index, index, index) -> (index)
   %zero = index.constant 0 : index
   %matched = index.cmp ne, %exact, %zero : index
-  %qualified = func.call pure @hip_gfx1151_prefill_measured_format(%format) : (index) -> (i1)
+  %qualified = func.call pure @hip_gfx1151_prefill_decoder(%format, %block_elements) : (index, index) -> (i1)
   %gate = scalar.andi %qualified, %gate_in : i1
   %use = scalar.ori %matched, %gate : i1
   %min = index.constant 512 : index
@@ -291,11 +309,9 @@ func.def public pure inline @hip_f16_wide_min_rows(%format: index, %n: index, %k
 
 func.def public pure inline @hip_f16_wide_geometry(%format: index, %n: index, %k: index) -> (index, index) {
   %ffn_up = func.call pure @hip_gfx1151_ffn_up(%n, %k) : (index, index) -> (i1)
-  %deep_decoder = func.call pure @hip_decoder_qualified_f16_deep_geometry(%format) : (index) -> (i1)
-  %deep = scalar.andi %deep_decoder, %ffn_up : i1
   %k32 = index.constant 32 : index
   %k64 = index.constant 64 : index
-  %stage = scf.select %deep, %k64, %k32 : index
+  %stage = scf.select %ffn_up, %k64, %k32 : index
   %m128 = index.constant 128 : index
   %m256 = index.constant 256 : index
   %rows = scf.select %ffn_up, %m256, %m128 : index
@@ -344,10 +360,15 @@ func.def public pure inline @hip_matmul_grouped_scale_long_row(%n: index, %block
 // F32 storage uses the same explicit F16 operand policy. The M128 x N64
 // schedule reduces decoded-weight staging on these measured projections.
 // The command program handles wide and square selections separately.
-func.def public pure inline @hip_matmul_f32_rectangle(%format: index, %n: index, %k: index) -> (i1) {
+func.def public pure inline @hip_matmul_f32_rectangle(%format: index, %n: index, %k: index, %block_elements: index, %block_bytes: index) -> (i1) {
   %hidden = index.constant 5120 : index
   %intermediate = index.constant 17408 : index
-  %is_iq2_xxs = func.call pure @hip_decoder_qualified_f32_rectangle_ffn(%format) : (index) -> (i1)
+  // Below four bits per weight (2 * block bytes < block elements) the tile
+  // also measured faster on the FFN down projection; from 4.5 bits it lost
+  // there at M = 128.
+  %two = index.constant 2 : index
+  %twice_bytes = index.mul %block_bytes, %two : index
+  %low_bit = index.cmp ult, %twice_bytes, %block_elements : index
   %n_hidden = index.cmp eq, %n, %hidden : index
   %k_hidden = index.cmp eq, %k, %hidden : index
   %n_intermediate = index.cmp eq, %n, %intermediate : index
@@ -355,12 +376,16 @@ func.def public pure inline @hip_matmul_f32_rectangle(%format: index, %n: index,
   %up = scalar.andi %n_intermediate, %k_hidden : i1
   %down = scalar.andi %n_hidden, %k_intermediate : i1
   %projection = scalar.ori %up, %down : i1
-  %iq2_xxs_projection = scalar.andi %is_iq2_xxs, %projection : i1
-  // The up projection also benefits for the decoders that declare it. Keep
+  %low_bit_projection = scalar.andi %low_bit, %projection : i1
+  // The up projection benefits for every decoder whose block headers the
+  // WMMA cores do not cache (Q4_K and Q5_K gained 3%, Q6_K lost 2%). Keep
   // other geometries on the existing square schedule.
-  %up_format = func.call pure @hip_decoder_qualified_f32_rectangle_up(%format) : (index) -> (i1)
-  %up_projection = scalar.andi %up_format, %up : i1
-  %selected = scalar.ori %iq2_xxs_projection, %up_projection : i1
+  %header, %halves = func.call pure @hip_decoder_block_caches(%format) : (index) -> (i1, i1)
+  %cached = scalar.ori %header, %halves : i1
+  %yes = scalar.constant true : i1
+  %uncached = scalar.xori %cached, %yes : i1
+  %up_projection = scalar.andi %uncached, %up : i1
+  %selected = scalar.ori %low_bit_projection, %up_projection : i1
   func.return %selected : i1
 }
 
@@ -381,15 +406,15 @@ func.def public pure inline @hip_matmul_f32_short_square(%format: index, %n: ind
   func.return %eligible : i1
 }
 
-// Pair output columns only on shapes whose resident row measurements improve.
-// The command pairs them for a single row; from two rows the codebook batch
-// runs. The command program retains the M16 WMMA cutoff and the plain F32 route.
+// Pair output columns on the FFN and QKV-input projections, where paired
+// resident rows measured faster for every decoder whose codebook the row
+// kernel stages (the command launches the pair only for those, and only for a
+// single row; from two rows the codebook batch runs). The command program
+// retains the M16 WMMA cutoff and the plain F32 route.
 func.def public pure inline @hip_matmul_f32_iq_pair(%format: index, %n: index, %k: index) -> (i1) {
   %hidden = index.constant 5120 : index
   %intermediate = index.constant 17408 : index
   %qkv = index.constant 10240 : index
-  %is_iq2 = func.call pure @hip_decoder_qualified_f32_iq_pair(%format) : (index) -> (i1)
-  %is_iq3 = func.call pure @hip_decoder_qualified_f32_iq_pair_qkv(%format) : (index) -> (i1)
   %n_hidden = index.cmp eq, %n, %hidden : index
   %k_hidden = index.cmp eq, %k, %hidden : index
   %n_intermediate = index.cmp eq, %n, %intermediate : index
@@ -397,11 +422,9 @@ func.def public pure inline @hip_matmul_f32_iq_pair(%format: index, %n: index, %
   %up = scalar.andi %n_intermediate, %k_hidden : i1
   %down = scalar.andi %n_hidden, %k_intermediate : i1
   %ffn = scalar.ori %up, %down : i1
-  %iq2_pair = scalar.andi %is_iq2, %ffn : i1
   %n_qkv = index.cmp eq, %n, %qkv : index
   %qkv_input = scalar.andi %n_qkv, %k_hidden : i1
-  %iq3_pair = scalar.andi %is_iq3, %qkv_input : i1
-  %paired = scalar.ori %iq2_pair, %iq3_pair : i1
+  %paired = scalar.ori %ffn, %qkv_input : i1
   func.return %paired : i1
 }
 
@@ -424,16 +447,27 @@ func.def public pure inline @hip_prefer_wide_iq(%format: index, %n: index, %k: i
   func.return %iq_selected : i1
 }
 
-// These projections passed paired-output measurements on gfx1151 for the
-// decoders that declare block pairing. Input storage and runtime M remain command-program decisions.
-func.def public pure inline @hip_matmul_f32_block_pair(%format: index, %n: index, %k: index) -> (i1, index, index) {
+// These projections passed paired-output measurements on gfx1151 for
+// native-block decoders with large blocks. Input storage and runtime M remain command-program decisions.
+func.def public pure inline @hip_matmul_f32_block_pair(%format: index, %n: index, %k: index, %block_elements: index, %block_bytes: index) -> (i1, index, index) {
   %hidden = index.constant 5120 : index
   %attention = index.constant 6144 : index
   %gate = index.constant 1024 : index
   %recurrent = index.constant 10240 : index
   %qkv = index.constant 12288 : index
   %ffn = index.constant 17408 : index
-  %is_q2 = func.call pure @hip_decoder_qualified_f32_block_pair(%format) : (index) -> (i1)
+  // Native-block decoders with blocks of at least 128 elements: the paired
+  // core maps 8 or 16 lanes to each large block and loads four elements per
+  // lane at a time. Decoders with 32-element blocks lost at M = 1, and
+  // codebook decoders everywhere; 64-element blocks cannot take 16 lanes.
+  %native = func.call pure @hip_gfx1151_native_block_decoder(%format) : (index) -> (i1)
+  %c128 = index.constant 128 : index
+  %large_blocks = index.cmp uge, %block_elements, %c128 : index
+  // Below eight bits per weight (block bytes < block elements); Q8_K gained
+  // least and lost at the gate projection.
+  %below_eight_bits = index.cmp ult, %block_bytes, %block_elements : index
+  %large_blocks_low_bit = scalar.andi %large_blocks, %below_eight_bits : i1
+  %large_native = scalar.andi %native, %large_blocks_low_bit : i1
   %k_hidden = index.cmp eq, %k, %hidden : index
   %n_gate = index.cmp eq, %n, %gate : index
   %n_attention = index.cmp eq, %n, %attention : index
@@ -463,14 +497,19 @@ func.def public pure inline @hip_matmul_f32_block_pair(%format: index, %n: index
   %mai_output = scalar.andi %k_mai_latent, %n_mai_hidden : i1
   %mai_shape = scalar.ori %mai_input, %mai_output : i1
   %all_shapes = scalar.ori %shape, %mai_shape : i1
-  %selected = scalar.andi %is_q2, %all_shapes : i1
+  %selected = scalar.andi %large_native, %all_shapes : i1
   // Reuse the measured wide projections with fewer values per lane. Unroll
   // two block groups to overlap their loads; other pairs retain the baseline.
   %wide_attention_columns = scalar.ori %n_recurrent, %n_qkv : i1
   %attention_columns = scalar.ori %n_attention, %wide_attention_columns : i1
   %wide_columns = scalar.ori %attention_columns, %n_ffn : i1
   %wide_input = scalar.andi %wide_columns, %k_hidden : i1
-  %wide_q2 = scalar.andi %wide_input, %is_q2 : i1
+  // Sixteen lanes per block when each lane still loads at least a dword
+  // (64 or more block bytes); TQ1_0 (54 bytes) lost with sixteen.
+  %c64 = index.constant 64 : index
+  %dword_lanes = index.cmp uge, %block_bytes, %c64 : index
+  %wide_blocks = scalar.andi %large_native, %dword_lanes : i1
+  %wide_q2 = scalar.andi %wide_input, %wide_blocks : i1
   %eight = index.constant 8 : index
   %sixteen = index.constant 16 : index
   %one = index.constant 1 : index

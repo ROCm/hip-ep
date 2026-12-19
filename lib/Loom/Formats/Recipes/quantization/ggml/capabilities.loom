@@ -46,16 +46,6 @@ func.def public pure inline @hip_decoder_one_bit_codes(%format: index) -> (i1) {
   func.return %match0 : i1
 }
 
-// Low-bit K-quant decoding overlaps an activation preload.
-func.def public pure inline @hip_decoder_preloads_activation(%format: index) -> (i1) {
-  %id0 = index.constant 10 : index
-  %match0 = index.cmp eq, %format, %id0 : index
-  %id1 = index.constant 11 : index
-  %match1 = index.cmp eq, %format, %id1 : index
-  %any1 = scalar.ori %match0, %match1 : i1
-  func.return %any1 : i1
-}
-
 // Two-bit K-quant scales and minima cached across the block's groups.
 func.def public pure inline @hip_decoder_cached_two_bit_scales(%format: index) -> (i1) {
   %id0 = index.constant 10 : index
@@ -163,13 +153,6 @@ func.def public pure inline @hip_decoder_wide_tile(%format: index) -> (i1) {
   func.return %any5 : i1
 }
 
-// Large F16-input projections reuse weights across a 256-row wide tile.
-func.def public pure inline @hip_decoder_tall_wide_tile(%format: index) -> (i1) {
-  %id0 = index.constant 2 : index
-  %match0 = index.cmp eq, %format, %id0 : index
-  func.return %match0 : i1
-}
-
 // Codebook grid with 1024 entries instead of 2048.
 func.def public pure inline @hip_decoder_small_codebook_grid(%format: index) -> (i1) {
   %id0 = index.constant 18 : index
@@ -177,47 +160,9 @@ func.def public pure inline @hip_decoder_small_codebook_grid(%format: index) -> 
   func.return %match0 : i1
 }
 
-// FP16 prefill tile preferences measured for this decoder (gfx1151).
-func.def public pure inline @hip_decoder_qualified_f16_prefill_tiles(%format: index) -> (i1) {
-  %id0 = index.constant 41 : index
-  %match0 = index.cmp eq, %format, %id0 : index
-  %id1 = index.constant 2 : index
-  %match1 = index.cmp eq, %format, %id1 : index
-  %any1 = scalar.ori %match0, %match1 : i1
-  func.return %any1 : i1
-}
-
-// FP16 K64 wide geometry measured for this decoder (gfx1151).
-func.def public pure inline @hip_decoder_qualified_f16_deep_geometry(%format: index) -> (i1) {
-  %id0 = index.constant 2 : index
-  %match0 = index.cmp eq, %format, %id0 : index
-  func.return %match0 : i1
-}
-
-// F32 block-pair rows measured for this decoder on FFN shapes (gfx1151).
-func.def public pure inline @hip_decoder_qualified_f32_block_pair(%format: index) -> (i1) {
-  %id0 = index.constant 10 : index
-  %match0 = index.cmp eq, %format, %id0 : index
-  func.return %match0 : i1
-}
-
 // F32 block-pair rows measured for this decoder by column count (gfx1151).
 func.def public pure inline @hip_decoder_qualified_f32_block_pair_columns(%format: index) -> (i1) {
   %id0 = index.constant 11 : index
-  %match0 = index.cmp eq, %format, %id0 : index
-  func.return %match0 : i1
-}
-
-// F32 paired IQ columns measured for this decoder on FFN shapes (gfx1151).
-func.def public pure inline @hip_decoder_qualified_f32_iq_pair(%format: index) -> (i1) {
-  %id0 = index.constant 16 : index
-  %match0 = index.cmp eq, %format, %id0 : index
-  func.return %match0 : i1
-}
-
-// F32 paired IQ columns measured for this decoder on QKV shapes (gfx1151).
-func.def public pure inline @hip_decoder_qualified_f32_iq_pair_qkv(%format: index) -> (i1) {
-  %id0 = index.constant 21 : index
   %match0 = index.cmp eq, %format, %id0 : index
   func.return %match0 : i1
 }
@@ -243,32 +188,6 @@ func.def public pure inline @hip_decoder_qualified_f32_wide_ffn(%format: index) 
   %match3 = index.cmp eq, %format, %id3 : index
   %any3 = scalar.ori %any2, %match3 : i1
   func.return %any3 : i1
-}
-
-// F32 128x64 tile measured for this decoder on FFN up and down shapes (gfx1151).
-func.def public pure inline @hip_decoder_qualified_f32_rectangle_ffn(%format: index) -> (i1) {
-  %id0 = index.constant 16 : index
-  %match0 = index.cmp eq, %format, %id0 : index
-  func.return %match0 : i1
-}
-
-// F32 128x64 tile measured for this decoder on FFN up shapes (gfx1151).
-func.def public pure inline @hip_decoder_qualified_f32_rectangle_up(%format: index) -> (i1) {
-  %id0 = index.constant 10 : index
-  %match0 = index.cmp eq, %format, %id0 : index
-  %id1 = index.constant 17 : index
-  %match1 = index.cmp eq, %format, %id1 : index
-  %any1 = scalar.ori %match0, %match1 : i1
-  %id2 = index.constant 22 : index
-  %match2 = index.cmp eq, %format, %id2 : index
-  %any2 = scalar.ori %any1, %match2 : i1
-  %id3 = index.constant 18 : index
-  %match3 = index.cmp eq, %format, %id3 : index
-  %any3 = scalar.ori %any2, %match3 : i1
-  %id4 = index.constant 21 : index
-  %match4 = index.cmp eq, %format, %id4 : index
-  %any4 = scalar.ori %any3, %match4 : i1
-  func.return %any4 : i1
 }
 
 // The block caches of the WMMA cores: the K4/K5 header and the split halves.
