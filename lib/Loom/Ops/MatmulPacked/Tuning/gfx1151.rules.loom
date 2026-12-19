@@ -130,6 +130,7 @@ func.def pure inline @hip_gfx1151_block_state(%format: index) -> (i1, i1, i1) {
 func.decl pure @hip_decoder_qualified_f32_wide_qkv(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f32_wide_ffn(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f32_block_pair_columns(%format: index) -> (i1)
+func.decl pure @hip_decoder_wide_tile(%format: index) -> (i1)
 
 // One F16 row column per wave for every decoder: the paired-row preference
 // was slower on Strix Halo (T47 W2: 168 points, rule on / off 1.08).
@@ -353,9 +354,10 @@ func.def public pure inline @hip_matmul_one_bit_prefetch(%n: index, %k: index) -
   func.return %prefetch : i1
 }
 
-// On Strix the general packet decode is faster for independent FP32 rows than
-// the single-output packet decode some decoders specialize. Measured slower at
-// M = 1 on long rows, up to 1.275x on a 248320x2048 projection.
+// Independent FP32 rows keep the general packet decode on Strix. The
+// single-output packet decode some decoders specialize was slower on rows of
+// K <= 2816 (up to 1.275x at 248320x2048, M = 1) and on narrow long rows, and
+// faster only on rows of 16 or more blocks with K a multiple of 1024.
 func.def public pure inline @hip_matmul_f32_row_packet_decode() -> (i1) {
   %no = scalar.constant false : i1
   func.return %no : i1
@@ -450,6 +452,12 @@ func.def public pure inline @hip_matmul_f32_iq_pair(%format: index, %n: index, %
   func.return %paired : i1
 }
 
+
+// The N128 x M128 F32 wide tile for the decoders that declare it.
+func.def public pure inline @hip_matmul_f32_wide_decoder(%format: index) -> (i1) {
+  %wide = func.call pure @hip_decoder_wide_tile(%format) : (index) -> (i1)
+  func.return %wide : i1
+}
 
 func.def public pure inline @hip_prefer_wide_iq(%format: index, %n: index, %k: index) -> (i1) {
   %hidden = index.constant 5120 : index

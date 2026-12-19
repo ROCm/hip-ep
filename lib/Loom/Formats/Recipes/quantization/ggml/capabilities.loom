@@ -196,10 +196,3 @@ func.def public pure inline @hip_decoder_block_caches(%format: index) -> (i1, i1
   %halves = func.call pure @hip_decoder_split_halves(%format) : (index) -> (i1)
   func.return %k45, %halves : i1, i1
 }
-
-// F32 WMMA from eight rows measured for this decoder (default preferences).
-func.def public pure inline @hip_decoder_qualified_f32_short_wmma(%format: index) -> (i1) {
-  %id0 = index.constant 2 : index
-  %match0 = index.cmp eq, %format, %id0 : index
-  func.return %match0 : i1
-}

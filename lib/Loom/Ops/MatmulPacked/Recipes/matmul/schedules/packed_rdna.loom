@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
-func.decl pure @hip_decoder_wide_tile(%format: index) -> (i1)
+func.decl pure @hip_matmul_f32_wide_decoder(%format: index) -> (i1)
 
 // Shared RDNA schedule. With no measured preference, row and matrix kernels
 // remain selectable from the shape and optional chip information.
@@ -117,14 +117,14 @@ func.def public pure inline @hip_matmul_use_large_square(%m: index, %n: index) -
 
 func.decl pure @hip_prefer_wide_iq(%format: index, %n: index, %k: index) -> (i1)
 // F32 output keeps the explicit F16 operand policy. Projections of the
-// decoders that declare the wide tile reuse operands across N128 x M128 tiles
-// with K64 staging. The command program requires at least 512 live rows
-// before this selection.
+// decoders the target selects reuse operands across N128 x M128 tiles with K64
+// staging. The command program requires at least 512 live rows before this
+// selection.
 func.def public pure inline @hip_matmul_f32_wide_schedule(%format: index, %n: index, %k: index) -> (i1, index) {
   %iq_selected = func.call pure @hip_prefer_wide_iq(%format, %n, %k) : (index, index, index) -> (i1)
   %min_columns = index.constant 1024 : index
   %min_reduction = index.constant 512 : index
-  %wide_decoder = func.call pure @hip_decoder_wide_tile(%format) : (index) -> (i1)
+  %wide_decoder = func.call pure @hip_matmul_f32_wide_decoder(%format) : (index) -> (i1)
   %wide_columns = index.cmp uge, %n, %min_columns : index
   %wide_reduction = index.cmp uge, %k, %min_reduction : index
   %wide_shape = scalar.andi %wide_columns, %wide_reduction : i1
