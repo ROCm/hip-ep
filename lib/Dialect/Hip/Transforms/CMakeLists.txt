@@ -52,6 +52,7 @@ add_library(HipDialectTransforms STATIC
   FixLoopAccumulatorOffset.cpp
   FoldBatchNorm.cpp
   FoldSliceStackTranspose.cpp
+  FoldTransposeIntoMatmul.cpp
   FoldLayerNorm.cpp
   FuseReduceOfProduct.cpp
   FoldSliceIntoConv.cpp
