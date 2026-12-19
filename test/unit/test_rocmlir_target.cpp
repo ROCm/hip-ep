@@ -209,11 +209,69 @@ void testArtifactTargetFromOptions() {
 
 } // namespace
 
+// The parameter set of the conv rules is part of the target when the
+// channels-last layout and Winograd are on; an override adds its own text.
+void testLayoutParamsTarget() {
+  auto has = [](const std::string &target, llvm::StringRef text) {
+    return llvm::StringRef(target).contains(text);
+  };
+  for (const char *name :
+       {"HIPDNN_EP_WINOGRAD", "HIPDNN_EP_WINOGRAD_FORCE",
+        "HIPDNN_EP_WINOGRAD_LAYOUT_GATE", "HIPDNN_EP_WINOGRAD_NHWC_LOAD",
+        "HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "HIPDNN_EP_ROCMLIR_AUTOTUNE",
+        "HIPDNN_EP_ROCMLIR_SPLITK"})
+    setEnv(name, nullptr);
+  setEnv("HIPDNN_EP_ROCMLIR", "1");
+  setEnv("ROCK_ARCH", "gfx1151");
+  std::string target = rocMlirArtifactTargetFor(&noCU);
+  check(has(target, "+winograd") && !has(target, "+lp=") &&
+            !has(target, "+wgate") && !has(target, "+wload"),
+        "layout off: no parameter-set suffix");
+
+  setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "1");
+  target = rocMlirArtifactTargetFor(&noCU);
+  check(has(target, "+lp=gfx1151.") && !has(target, "+wgate") &&
+            !has(target, "+wload"),
+        "layout on: +lp=<key>.<fit>");
+  setEnv("HIPDNN_EP_WINOGRAD_LAYOUT_GATE", "0");
+  check(has(rocMlirArtifactTargetFor(&noCU), "+wgate=0"),
+        "gate override in the target");
+  setEnv("HIPDNN_EP_WINOGRAD_LAYOUT_GATE", nullptr);
+  setEnv("HIPDNN_EP_WINOGRAD_NHWC_LOAD", "48:all");
+  check(has(rocMlirArtifactTargetFor(&noCU), "+wload=48.all"),
+        "load override in the target");
+  setEnv("HIPDNN_EP_WINOGRAD_NHWC_LOAD", "0");
+  check(has(rocMlirArtifactTargetFor(&noCU), "+wload=0"),
+        "load off in the target");
+  setEnv("HIPDNN_EP_WINOGRAD_NHWC_LOAD", "default");
+  check(!has(rocMlirArtifactTargetFor(&noCU), "+wload"),
+        "the set's load has no suffix of its own");
+  setEnv("HIPDNN_EP_WINOGRAD_NHWC_LOAD", nullptr);
+
+  // An arch without a set: Winograd is opt-in, and the set is "none".
+  setEnv("ROCK_ARCH", "gfx1201");
+  target = rocMlirArtifactTargetFor(&noCU);
+  check(!has(target, "+winograd") && !has(target, "+lp="),
+        "no set: Winograd off by default");
+  setEnv("HIPDNN_EP_WINOGRAD", "1");
+  check(has(rocMlirArtifactTargetFor(&noCU), "+lp=none."),
+        "no set: +lp=none.<fit>");
+  // Winograd off: the set is not read.
+  setEnv("ROCK_ARCH", "gfx1151");
+  setEnv("HIPDNN_EP_WINOGRAD", "0");
+  target = rocMlirArtifactTargetFor(&noCU);
+  check(!has(target, "+winograd") && !has(target, "+lp="),
+        "Winograd off: no parameter-set suffix");
+  setEnv("HIPDNN_EP_WINOGRAD", nullptr);
+  setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", nullptr);
+}
+
 int main() {
   testSelectNumCU();
   testResolveNumCU();
   testArtifactTarget();
   testArtifactTargetFromOptions();
+  testLayoutParamsTarget();
   if (g_failures) {
     llvm::errs() << g_failures << " check(s) failed\n";
     return 1;
