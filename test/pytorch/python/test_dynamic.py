@@ -4,6 +4,8 @@
 #
 """GPU checks that one compilation serves every size of a dynamic dimension."""
 
+import importlib.util
+
 import pytest
 import torch
 
@@ -19,8 +21,11 @@ except HipepUnsupportedError:
     _HAVE_LIBRARY = False
 
 pytestmark = pytest.mark.skipif(
-    torch.version.hip is None or not torch.cuda.is_available() or not _HAVE_LIBRARY,
-    reason="requires ROCm PyTorch, a GPU and the hip-ep native library",
+    torch.version.hip is None
+    or not torch.cuda.is_available()
+    or not _HAVE_LIBRARY
+    or importlib.util.find_spec("torch_mlir") is None,
+    reason="requires ROCm PyTorch, a GPU, torch-mlir and the hip-ep native library",
 )
 
 
