@@ -86,6 +86,20 @@ module {
 }
 )";
 
+// The batch symbol has no practical upper bound.
+static const char *kUnboundedBatch = R"(
+module {
+  func.func @main(%arg0: !torch.vtensor<[?,3],f32>) -> !torch.vtensor<[?,3],f32> {
+    %int1 = torch.constant.int 1
+    %0 = torch.symbolic_int "s0" {min_val = 2, max_val = 9223372036854775806} : !torch.int
+    torch.bind_symbolic_shape %arg0, [%0], affine_map<()[s0] -> (s0, 3)> : !torch.vtensor<[?,3],f32>
+    %1 = torch.aten.add.Tensor %arg0, %arg0, %int1 : !torch.vtensor<[?,3],f32>, !torch.vtensor<[?,3],f32>, !torch.int -> !torch.vtensor<[?,3],f32>
+    torch.bind_symbolic_shape %1, [%0], affine_map<()[s0] -> (s0, 3)> : !torch.vtensor<[?,3],f32>
+    return %1 : !torch.vtensor<[?,3],f32>
+  }
+}
+)";
+
 static hipep_pytorch_executable *compile(const char *text, int32_t expected) {
   hipep_pytorch_executable *executable = nullptr;
   const int32_t status =
@@ -381,6 +395,23 @@ static void testUndeterminedSymbols() {
   hipep_pytorch_release_graph(executable);
 }
 
+// Sizes whose tensor would not fit in int64 bytes are refused before any
+// allocation or overlap check can wrap.
+static void testOversizedOutput() {
+  hipep_pytorch_executable *executable =
+      compile(kUnboundedBatch, HIPEP_PYTORCH_OK);
+  if (!executable)
+    return;
+  const int64_t huge[2] = {int64_t(1) << 62, 3};
+  int64_t outSizes[2] = {0, 0};
+  EXPECT(hipep_pytorch_output_shapes(executable, huge, 2, outSizes, 2) ==
+         HIPEP_PYTORCH_INVALID_ARGUMENT);
+  const int64_t small[2] = {4, 3};
+  EXPECT(hipep_pytorch_output_shapes(executable, small, 2, outSizes, 2) ==
+         HIPEP_PYTORCH_OK);
+  hipep_pytorch_release_graph(executable);
+}
+
 // The shaped calls also work for a static executable.
 static void testShapedOnStaticGraph() {
   hipep_pytorch_executable *executable = compile(kIdentity, HIPEP_PYTORCH_OK);
@@ -420,6 +451,7 @@ int main() {
   testInvalidArguments();
   testDynamicShapes();
   testUndeterminedSymbols();
+  testOversizedOutput();
   testShapedOnStaticGraph();
   if (failures)
     std::fprintf(stderr, "%d expectation(s) failed\n", failures);

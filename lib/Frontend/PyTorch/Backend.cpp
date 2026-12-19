@@ -239,6 +239,20 @@ void collectTensorMetadata(mlir::ModuleOp module, mlir::TypeRange types,
   module->setAttr(typesName, builder.getArrayAttr(elementTypes));
 }
 
+// Whether the tensor's byte size fits in int64, so that sizes computed from
+// shape symbols cannot wrap an allocation or overlap check.
+bool fitsInBytes(const TensorDesc &desc) {
+  uint64_t bytes = desc.elementSize;
+  for (const int64_t extent : desc.sizes) {
+    if (extent <= 0 ||
+        bytes > static_cast<uint64_t>((std::numeric_limits<int64_t>::max)()) /
+                    static_cast<uint64_t>(extent))
+      return false;
+    bytes *= static_cast<uint64_t>(extent);
+  }
+  return true;
+}
+
 // Callers pass a descriptor with concrete sizes.
 size_t tensorBytes(const TensorDesc &desc) {
   size_t bytes = desc.elementSize;
@@ -677,6 +691,9 @@ void concreteDescriptors(const hipep_pytorch_executable &executable,
                                     " is not positive for these input sizes");
       desc.sizes[dim] = *size;
     }
+    if (!fitsInBytes(desc))
+      throw std::invalid_argument("output " + std::to_string(index) +
+                                  " is too large for these input sizes");
     setContiguousStrides(desc);
   }
 }
