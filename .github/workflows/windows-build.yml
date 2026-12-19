@@ -78,6 +78,33 @@ jobs:
       llvm_cache_key: ${{ needs.prebuild.outputs.llvm_cache_key }}
       ort_cache_key: ${{ needs.prebuild.outputs.ort_cache_key }}
 
+  # Board jobs use the board queue only when it is enabled and its
+  # dispatcher is healthy at the moment they are created, so a dispatcher
+  # that stopped cannot hold them. Any error here leaves the queue unused.
+  # See docs/ci-board-queue.md.
+  board_route:
+    needs: build_real
+    if: vars.BOARD_QUEUE_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      attempt: ${{ steps.route.outputs.attempt }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          sparse-checkout: .github/board_queue
+
+      - name: Check the board queue dispatcher
+        id: route
+        continue-on-error: true
+        env:
+          BOARD_QUEUE_ENABLED: ${{ vars.BOARD_QUEUE_ENABLED }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 .github/board_queue/fallback.py route >> "$GITHUB_OUTPUT"
+
   # A push of a commit that the merge queue already tested skips the GPU
   # suites: the queue fast-forwards main to the exact commit its merge_group
   # run tested, and that run's artifacts serve as the main baselines (see
@@ -109,7 +136,7 @@ jobs:
   # A documentation-only diff still runs the callee, which records success
   # without the GPU suites.
   gpu_test:
-    needs: [build_required, build_real, queue_tested]
+    needs: [build_required, build_real, queue_tested, board_route]
     if: >-
       !cancelled() &&
       needs.queue_tested.outputs.tested != 'true' &&
@@ -120,6 +147,7 @@ jobs:
     with:
       docs_only: ${{ needs.build_required.outputs.run == 'false' }}
       priority: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci-priority') }}
+      board_queue_attempt: ${{ needs.board_route.outputs.attempt }}
     # A callee's GITHUB_TOKEN is capped by the caller job, and the GPU job
     # posts perf / GenAI accuracy results as PR comments.
     permissions:
@@ -128,7 +156,7 @@ jobs:
       actions: read
 
   kernel_ut:
-    needs: [build_real, queue_tested]
+    needs: [build_real, queue_tested, board_route]
     if: >-
       !cancelled() &&
       needs.build_real.result == 'success' &&
@@ -136,6 +164,7 @@ jobs:
     uses: ./.github/workflows/windows-kernel-ut.yml
     with:
       priority: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci-priority') }}
+      board_queue_attempt: ${{ needs.board_route.outputs.attempt }}
     permissions:
       contents: read
       pull-requests: write

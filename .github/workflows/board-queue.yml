@@ -1,0 +1,62 @@
+##
+## Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+## Licensed under the MIT License.
+##
+name: Board Queue
+
+# Routes board jobs to the self-hosted board runners in queue order:
+# merge-queue runs first, by merge queue position, then every other run by the
+# time it reached board testing. See docs/ci-board-queue.md.
+#
+# One dispatcher runs for most of the six-hour job limit. The schedule starts
+# the next one, which waits in the concurrency group, so a single dispatcher
+# is active and a stopped one is replaced within one schedule period.
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Report the queue without changing runner labels
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: board-queue-dispatcher
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    # actions and pull-requests: the recovery step below re-runs board jobs
+    # and comments on a PR it removes from the merge queue.
+    permissions:
+      contents: read
+      actions: write
+      pull-requests: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          sparse-checkout: .github/board_queue
+
+      - name: Dispatch board jobs
+        env:
+          BOARD_QUEUE_TOKEN: ${{ secrets.BOARD_QUEUE_TOKEN }}
+          # A dry run reports one cycle and ends, so it does not hold the
+          # concurrency group that the real dispatcher needs.
+          DISPATCH_ARGS: ${{ inputs.dry_run && '--dry-run --duration-minutes 0' || '--duration-minutes 340' }}
+        run: python3 .github/board_queue/dispatcher.py $DISPATCH_ARGS
+
+      # The dispatcher stops when its credentials are rejected. Board jobs
+      # created from then on bypass the queue (see board_route in
+      # windows-build.yml); this re-runs the ones already waiting on it.
+      - name: Re-run waiting board jobs without the queue
+        if: failure() && !inputs.dry_run
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 .github/board_queue/fallback.py recover
