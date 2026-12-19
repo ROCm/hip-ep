@@ -52,13 +52,23 @@ the head and on `main`.
 non-draft PR when it opens, is reopened, is marked ready, or receives a new commit.
 It posts or updates one comment marked `<!-- hip-ep-merge-facts -->`.
 
+It is triggered in two stages. [`pr-event.yml`](../.github/workflows/pr-event.yml)
+runs on the plain `pull_request` event with no token scope and does nothing; its
+completion fires `workflow_run` in `pr-merge-facts.yml` (and in
+[`pr-policy-reminder.yml`](../.github/workflows/pr-policy-reminder.yml)), which
+runs from the default branch with a write-scoped token. See
+[Two-stage trigger](#two-stage-trigger).
+
 1. Check out the **default branch**. The script comes from here.
-2. Read the PR's check runs on its head and on `main`.
-3. Fetch the PR head into a ref and read it with `git diff` and `git merge-tree`.
+2. Find the PR through the API: the open PR whose head repository and branch match
+   the `PR event` run and whose head SHA equals that run's head SHA. If the head
+   moved or the PR is a draft, the run does nothing; the next event reports it.
+3. Read the PR's check runs on its head and on `main`.
+4. Fetch the PR head into a ref and read it with `git diff` and `git merge-tree`.
    The PR head is never checked out, built, or executed.
-4. [`preflight.py`](../tools/pr-review/preflight.py) computes the facts and writes
+5. [`preflight.py`](../tools/pr-review/preflight.py) computes the facts and writes
    markdown.
-5. The comment is posted or updated unless `PR_MERGE_FACTS_POST` is `false`, in
+6. The comment is posted or updated unless `PR_MERGE_FACTS_POST` is `false`, in
    which case it is written to the job summary (dry run).
 
 ### Testing a change to the tooling
@@ -81,7 +91,7 @@ files, and only when those paths change. It has two jobs:
 `facts-selftest` runs the pull request's own scripts with a write-scoped token
 (`pull-requests: write`, `issues: write`), so it only runs for pull requests from
 this repository. A fork pull request gets the `test` job only. The privileged
-triggers (`pull_request_target`, `workflow_dispatch`) never pass `scripts_ref`, so
+triggers (`workflow_run`, `workflow_dispatch`) never pass `scripts_ref`, so
 they still check out the default branch.
 
 The same-repository check is not a defense against a collaborator. The called
@@ -93,6 +103,31 @@ that branch. The token belongs to one run, expires when the job ends, and the jo
 holds no secrets. If the repository stops treating write access as trusted for
 pull request workflows, remove the `facts-selftest` job and keep the read-only
 `test` job.
+
+## Two-stage trigger
+
+The comment workflows used to run on `pull_request_target`. They now use the
+pattern GitHub recommends for commenting on pull requests, including those from
+forks, without running pull request code with a write token:
+
+| Stage | Workflow | Event | Runs | Token |
+|---|---|---|---|---|
+| 1 | `pr-event.yml` (`name: PR event`) | `pull_request`: opened, reopened, ready_for_review, synchronize | The pull request's own copy | No scope |
+| 2 | `pr-merge-facts.yml`, `pr-policy-reminder.yml` | `workflow_run` of `PR event`, completed | The default branch's copy | Write-scoped, per job |
+
+A pull request can edit its own `pr-event.yml`, so stage 2 trusts nothing from
+it: no artifact, output, or log is read. Stage 2 runs only when the stage 1 run
+succeeded for a `pull_request` event, and it finds the pull request through the
+API from the run's head repository, branch, and SHA (the payload's
+`pull_requests` list is empty for forks and is not used). The head branch name is
+author-controlled, so it is used only as an API filter, never in shell text.
+
+Stage 2 runs from the default branch, so a change to it takes effect only after
+merge. Renaming `PR event` disconnects the stages; the guardrail tests check the
+name. The policy reminder fires on every push now, so it posts once per pull
+request (found by the hidden marker `<!-- hip-ep-policy-reminder -->`, or the
+opening line of a reminder from before the marker) and re-evaluates the
+`large-pr` label on each event.
 
 ## Security model
 
