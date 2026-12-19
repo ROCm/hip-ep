@@ -203,6 +203,19 @@ if(HIP_EP_ENABLE_LOOM)
               --gguf-reference ${_loom_gguf_py})
     set_tests_properties(Loom.DeviceNumericsAllEncodings PROPERTIES
       LABELS "gpu" SKIP_RETURN_CODE 77)
+    # Projection-sized shapes across the schedule switches, so every kernel
+    # family the schedules reach runs at production sizes (series item 12).
+    add_test(NAME Loom.DeviceNumericsProduction
+      COMMAND "${Python3_EXECUTABLE}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/loom_device_numerics.py"
+              --driver $<TARGET_FILE:test-loom-packed-compiler>
+              --runner $<TARGET_FILE:test-loom-packed-device>
+              --package "${PROJECT_BINARY_DIR}/share/hip-ep/loom"
+              --translate "${HIP_LOOM_TEST_MLIR_TRANSLATE}"
+              --clang "${CLANG_EXECUTABLE}"
+              --gguf-reference --production ${_loom_gguf_py})
+    set_tests_properties(Loom.DeviceNumericsProduction PROPERTIES
+      LABELS "gpu" SKIP_RETURN_CODE 77 TIMEOUT 3600)
     # Every encoding against GGML decodes committed as data
     # (data/golden-decode, make_golden_decode.py); needs only numpy.
     add_test(NAME Loom.DeviceNumericsGolden
