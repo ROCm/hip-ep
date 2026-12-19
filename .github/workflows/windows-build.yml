@@ -48,6 +48,46 @@ concurrency:
     && (github.event.action != 'labeled' || github.event.label.name == 'ci-priority') }}
 
 jobs:
+  # Temporary staging probe. Keep the real GPU jobs independent so a missing
+  # asset in one suite does not prevent testing the other role.
+  runner_38_preflight:
+    if: github.event_name == 'pull_request' && github.event.action != 'labeled'
+    runs-on: [self-hosted, Windows, X64, StrixHalo-Staging]
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Check runner, GPU driver and staged inputs for both roles
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_NAME -ne 'XCONUCSTRHL104') { throw 'Expected runner 38' }
+          $errors = @()
+          $gpu = @(Get-CimInstance Win32_VideoController |
+            Where-Object { $_.PNPDeviceID -like 'PCI\VEN_1002&*' })
+          $gpu | Format-Table Name, DriverVersion, Status
+          if (-not ($gpu | Where-Object { $_.Status -eq 'OK' -and $_.DriverVersion })) {
+            $errors += 'No healthy AMD display adapter with a driver'
+          }
+          foreach ($tool in 'git', 'gh') {
+            if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { $errors += "Missing $tool" }
+          }
+          $root = "${{ runner.workspace }}"
+          foreach ($path in 'model\full_model_seq128.onnx', 'rmt-models\*.onnx') {
+            $files = @(Get-ChildItem -LiteralPath (Join-Path $root (Split-Path $path)) `
+              -Filter (Split-Path $path -Leaf) -Recurse -File -ErrorAction SilentlyContinue)
+            Write-Host "${path}: $($files.Count)"
+            if (!$files.Count) { $errors += "Missing $path" }
+          }
+          foreach ($dir in 'amdgpu-oga-models', 'amdgpu-vlm-models') {
+            $configs = @(Get-ChildItem "$root\$dir\*\genai_config.json" -File -ErrorAction SilentlyContinue)
+            Write-Host "${dir}: $($configs.Count) model configs"
+            if (!$configs.Count) { $errors += "No model configs under $dir" }
+          }
+          if (!(Test-Path "$root\amdgpu-vlm-images\dog.jpg" -PathType Leaf)) {
+            $errors += 'Missing VLM input image dog.jpg'
+          }
+          foreach ($issue in $errors) { Write-Host "::error::$issue" }
+          if ($errors.Count) { exit 1 }
+
   build_required:
     # A destroyed merge group has nothing to build or test. Its run only
     # exists to cancel the run of the group it replaces (see concurrency).

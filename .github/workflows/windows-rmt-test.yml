@@ -34,7 +34,7 @@ permissions:
 jobs:
   performance:
     if: ${{ !inputs.docs_only && github.event_name != 'merge_group' }}
-    runs-on: Strix
+    runs-on: [self-hosted, Windows, X64, StrixHalo-Staging]
     timeout-minutes: 120
     outputs:
       complete: ${{ steps.perf.outputs.complete == 'true' && !contains(steps.*.outcome, 'failure') }}
@@ -259,7 +259,6 @@ jobs:
       - name: Publish RMT perf results
         id: publish
         if: ${{ !cancelled() }}
-        continue-on-error: true
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -362,6 +361,8 @@ jobs:
               Write-Host "::warning title=RMT report::gh api unreachable, skipping PR comment"
             }
           }
+          # Require a real RMT run; relative QPS on different hardware is advisory.
+          if (!$complete) { throw 'Missing or failed RMT measurements on runner 38' }
           exit 0
 
       - name: Upload RMT perf results
@@ -401,7 +402,11 @@ jobs:
             echo "Merge queue: RMT performance is not re-measured here."
             exit 0
           fi
-          if [ "$PERF" != "success" ] || [ "$REPORT" != "success" ] || [ "$COMPLETE" != "true" ] || [ "$WARNINGS" != "false" ]; then
+          if [ "$PERF" != "success" ] || [ "$REPORT" != "success" ] || [ "$COMPLETE" != "true" ]; then
+            echo "::error::Incomplete RMT test on runner 38. Check build_rmt / build and the performance logs."
+            exit 1
+          fi
+          if [ "$WARNINGS" != "false" ]; then
             echo "::warning title=RMT performance gate::RMT results are incomplete or have warnings. See the report summary and performance logs. This check is advisory."
           else
             echo "RMT performance completed (warning only)."
