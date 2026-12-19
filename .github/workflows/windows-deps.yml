@@ -39,7 +39,7 @@ env:
   # Space-separated microsoft/onnxruntime-genai PR numbers fetched from
   # pull/<n>.diff and applied on top of v<OGA_VERSION>. Part of the OGA cache
   # key. Remove a PR once it lands in the pinned OGA release.
-  OGA_PR_PATCHES: "3031 3032 3098 3107"
+  OGA_PR_PATCHES: "3109 3032 3098 3107"
   ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: "true"
   AMDGPU_EP_REF: "81e33904c7d652a54b07009d2d0eeeab741ebe2b"
   # Space-separated onnxruntime/onnxruntime-ep-amdgpu PR numbers applied on top

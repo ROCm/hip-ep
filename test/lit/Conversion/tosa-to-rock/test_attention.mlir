@@ -119,6 +119,66 @@ func.func @factor_window_last(%q: tensor<4x8x16xf32>, %k: tensor<4x8x16xf32>, %v
   return %r : tensor<4x8x16xf32>
 }
 
+// A scalar behind the factor is multiplied in after it, as the graph does:
+// scale, factor, factor scale. Each scalar is a constant in front of the op.
+
+// CHECK-LABEL: func.func @factor_then_scalar(
+// CHECK-SAME: %[[Q:[a-z0-9]+]]: tensor<4x8x16xf32>, %[[K:[a-z0-9]+]]: tensor<4x8x16xf32>, %[[V:[a-z0-9]+]]: tensor<4x8x16xf32>, %[[FACTOR:[a-z0-9]+]]: tensor<4x8x8xf32>)
+// CHECK-NEXT: %[[SCALE:.*]] = tosa.const values(dense<5.000000e-01> : tensor<4x8x8xf32>)
+// CHECK-NEXT: %[[AFTER:.*]] = tosa.const values(dense<2.000000e+00> : tensor<4x8x8xf32>)
+// CHECK-NEXT: %[[R:.*]] = rock.attention{
+// CHECK-NEXT: qk = %[[Q]] * tr %[[K]] : tensor<4x8x16xf32>, tensor<4x8x16xf32>
+// CHECK-NEXT: qk = elementwise otherIns(%[[FACTOR]] : tensor<4x8x8xf32>) {
+// CHECK-NEXT: ^bb0(%[[QK:.*]]: tensor<4x8x8xf32>, %[[FB:.*]]: tensor<4x8x8xf32>):
+// CHECK-NEXT: %[[S1:.*]] = arith.mulf %[[QK]], %[[SCALE]] : tensor<4x8x8xf32>
+// CHECK-NEXT: %[[S2:.*]] = arith.mulf %[[S1]], %[[FB]] : tensor<4x8x8xf32>
+// CHECK-NEXT: %[[S3:.*]] = arith.mulf %[[S2]], %[[AFTER]] : tensor<4x8x8xf32>
+// CHECK-NEXT: rock.yield %[[S3]] : tensor<4x8x8xf32>
+// CHECK-NEXT: }
+// CHECK-NEXT: softmax(qk) * %[[V]] : tensor<4x8x16xf32>
+// CHECK-NEXT: } {numHeadsKV = 1 : i32, numHeadsQ = 1 : i32, softmaxType = f32, splitKV = 1 : i32} -> tensor<4x8x16xf32>
+// CHECK-NEXT: return %[[R]]
+func.func @factor_then_scalar(%q: tensor<4x8x16xf32>, %k: tensor<4x8x16xf32>, %v: tensor<4x8x16xf32>, %factor: tensor<4x8x8xf32>) -> tensor<4x8x16xf32> attributes {rock.kernel} {
+  %r = tosa.custom %q, %k, %v, %factor operator_name("attention") domain_name("hip") implementation_attrs("v1;scale=0.5;keys=rows;causal=0;factor=4x8x8*2;terms=none;last_valid_key=0") : (tensor<4x8x16xf32>, tensor<4x8x16xf32>, tensor<4x8x16xf32>, tensor<4x8x8xf32>) -> tensor<4x8x16xf32>
+  return %r : tensor<4x8x16xf32>
+}
+
+// A term with a fill value is byte flags, not an addend: the body compares
+// them with 0 and selects between the scores and the fill value, at the place
+// of the term among the others. keep takes the fill value where the flag is
+// clear, drop where it is set. The zero and the fill value are constants in
+// front of the op, as the scale is. The selection replaces a score that is
+// infinite or NaN too, which an addition of the fill value would not.
+
+// CHECK-LABEL: func.func @fills(
+// CHECK-SAME: %[[Q:[a-z0-9]+]]: tensor<4x8x16xf16>, %[[K:[a-z0-9]+]]: tensor<4x8x16xf16>, %[[V:[a-z0-9]+]]: tensor<4x8x16xf16>, %[[PAD:[a-z0-9]+]]: tensor<2x1x1x8xi8>, %[[BIAS:[a-z0-9]+]]: tensor<4x8x8xf32>, %[[KEEP:[a-z0-9]+]]: tensor<4x8x8xi8>)
+// CHECK-NEXT: %[[P4:.*]] = rock.transform %[[PAD]] by {{.*}} : tensor<2x1x1x8xi8> to tensor<2x2x8x8xi8>
+// CHECK-NEXT: tosa.const_shape
+// CHECK-NEXT: %[[P:.*]] = tosa.reshape %[[P4]], %{{.*}} -> tensor<4x8x8xi8>
+// CHECK-NEXT: %[[ZERO0:.*]] = tosa.const values(dense<0> : tensor<4x8x8xi8>)
+// CHECK-NEXT: %[[FILL0:.*]] = tosa.const values(dense<0xFF800000> : tensor<4x8x8xf32>)
+// CHECK-NEXT: %[[ZERO1:.*]] = tosa.const values(dense<0> : tensor<4x8x8xi8>)
+// CHECK-NEXT: %[[FILL1:.*]] = tosa.const values(dense<-1.000000e+04> : tensor<4x8x8xf32>)
+// CHECK-NEXT: %[[R:.*]] = rock.attention{
+// CHECK-NEXT: qk = %[[Q]] * tr %[[K]] : tensor<4x8x16xf16>, tensor<4x8x16xf16>
+// CHECK-NEXT: qk = elementwise otherIns(%[[P]], %[[BIAS]], %[[KEEP]] : tensor<4x8x8xi8>, tensor<4x8x8xf32>, tensor<4x8x8xi8>) {
+// CHECK-NEXT: ^bb0(%[[QK:.*]]: tensor<4x8x8xf16>, %[[PB:.*]]: tensor<4x8x8xi8>, %[[BB:.*]]: tensor<4x8x8xf32>, %[[KB:.*]]: tensor<4x8x8xi8>):
+// CHECK-NEXT: %[[WIDE:.*]] = arith.extf %[[QK]] : tensor<4x8x8xf16> to tensor<4x8x8xf32>
+// CHECK-NEXT: %[[SET0:.*]] = arith.cmpi ne, %[[PB]], %[[ZERO0]] : tensor<4x8x8xi8>
+// CHECK-NEXT: %[[S1:.*]] = arith.select %[[SET0]], %[[FILL0]], %[[WIDE]] : tensor<4x8x8xi1>, tensor<4x8x8xf32>
+// CHECK-NEXT: %[[S2:.*]] = arith.addf %[[S1]], %[[BB]] : tensor<4x8x8xf32>
+// CHECK-NEXT: %[[SET1:.*]] = arith.cmpi ne, %[[KB]], %[[ZERO1]] : tensor<4x8x8xi8>
+// CHECK-NEXT: %[[S3:.*]] = arith.select %[[SET1]], %[[S2]], %[[FILL1]] : tensor<4x8x8xi1>, tensor<4x8x8xf32>
+// CHECK-NEXT: rock.yield %[[S3]] : tensor<4x8x8xf32>
+// CHECK-NEXT: }
+// CHECK-NEXT: softmax(qk) * %[[V]] : tensor<4x8x16xf16>
+// CHECK-NEXT: } {numHeadsKV = 1 : i32, numHeadsQ = 1 : i32, softmaxType = f32, splitKV = 1 : i32} -> tensor<4x8x16xf16>
+// CHECK-NEXT: return %[[R]]
+func.func @fills(%q: tensor<4x8x16xf16>, %k: tensor<4x8x16xf16>, %v: tensor<4x8x16xf16>, %pad: tensor<2x1x1x8xi8>, %bias: tensor<4x8x8xf32>, %keep: tensor<4x8x8xi8>) -> tensor<4x8x16xf16> attributes {rock.kernel} {
+  %r = tosa.custom %q, %k, %v, %pad, %bias, %keep operator_name("attention") domain_name("hip") implementation_attrs("v1;scale=1;keys=rows;causal=0;factor=none;terms=drop:-inf:2x2x8x8,4x8x8,keep:-1e+04:4x8x8;last_valid_key=0") : (tensor<4x8x16xf16>, tensor<4x8x16xf16>, tensor<4x8x16xf16>, tensor<2x1x1x8xi8>, tensor<4x8x8xf32>, tensor<4x8x8xi8>) -> tensor<4x8x16xf16>
+  return %r : tensor<4x8x16xf16>
+}
+
 // Two attention ops in a chain: the second reads the first one's result as
 // its queries. The second op is read after the first is lowered, so it reads
 // the first rock.attention, not the erased custom op.
@@ -250,5 +310,23 @@ func.func @f64_attention(%q: tensor<4x8x16xf64>, %k: tensor<4x6x16xf64>, %v: ten
 func.func @last_valid_key_per_batch(%q: tensor<4x8x16xf32>, %k: tensor<4x6x16xf32>, %v: tensor<4x6x32xf32>, %last: tensor<2xi32>) -> tensor<4x8x32xf32> attributes {rock.kernel} {
   // expected-error@+1 {{malformed attention op: the last valid key is not an i32 for each group}}
   %r = tosa.custom %q, %k, %v, %last operator_name("attention") domain_name("hip") implementation_attrs("v1;scale=1;keys=rows;causal=0;factor=none;terms=none;last_valid_key=1") : (tensor<4x8x16xf32>, tensor<4x6x16xf32>, tensor<4x6x32xf32>, tensor<2xi32>) -> tensor<4x8x32xf32>
+  return %r : tensor<4x8x32xf32>
+}
+
+// -----
+
+// The flags of a term with a fill value are bytes.
+func.func @flags_that_are_floats(%q: tensor<4x8x16xf32>, %k: tensor<4x6x16xf32>, %v: tensor<4x6x32xf32>, %t: tensor<4x8x6xf32>) -> tensor<4x8x32xf32> attributes {rock.kernel} {
+  // expected-error@+1 {{malformed attention op: input 3, the flags of a term with a fill value, is not an i8 tensor that broadcasts to its shape, a view of the scores}}
+  %r = tosa.custom %q, %k, %v, %t operator_name("attention") domain_name("hip") implementation_attrs("v1;scale=1;keys=rows;causal=0;factor=none;terms=keep:-inf:4x8x6;last_valid_key=0") : (tensor<4x8x16xf32>, tensor<4x6x16xf32>, tensor<4x6x32xf32>, tensor<4x8x6xf32>) -> tensor<4x8x32xf32>
+  return %r : tensor<4x8x32xf32>
+}
+
+// -----
+
+// A fill value is finite or -inf.
+func.func @fill_that_is_positive_infinity(%q: tensor<4x8x16xf32>, %k: tensor<4x6x16xf32>, %v: tensor<4x6x32xf32>, %t: tensor<4x8x6xi8>) -> tensor<4x8x32xf32> attributes {rock.kernel} {
+  // expected-error@+1 {{malformed attention op: implementation_attrs: field 6 is not terms=none or terms=<term>,...}}
+  %r = tosa.custom %q, %k, %v, %t operator_name("attention") domain_name("hip") implementation_attrs("v1;scale=1;keys=rows;causal=0;factor=none;terms=keep:inf:4x8x6;last_valid_key=0") : (tensor<4x8x16xf32>, tensor<4x6x16xf32>, tensor<4x6x32xf32>, tensor<4x8x6xi8>) -> tensor<4x8x32xf32>
   return %r : tensor<4x8x32xf32>
 }

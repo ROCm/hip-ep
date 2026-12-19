@@ -38,6 +38,7 @@ add_library(HipDialectTransforms STATIC
   fusion_pattern/runtime_shape.cpp
   fusion_pattern/swiglu_fusion.cpp
   fusion_pattern/scaled_masked_softmax_fusion.cpp
+  fusion_pattern/decomposed_attention_fusion.cpp
   fusion_pattern/transpose_removal/transpose_removal.cpp
   fusion_pattern/vision_attention_fusion.cpp
   fusion_pattern/hc_pre_mix_gemm_fusion.cpp
@@ -61,6 +62,8 @@ add_library(HipDialectTransforms STATIC
   FoldExtractSlices.cpp
   ForwardConcatSlots.cpp
   FuseRocMlirAnchor.cpp
+  FuseRocMlirAttention.cpp
+  RocMlirAttentionProfit.cpp
   FuseROCMlirReport.cpp
   FuseRocMlirElementwise.cpp
   GemmGemm.cpp

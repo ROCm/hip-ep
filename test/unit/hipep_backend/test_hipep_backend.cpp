@@ -467,11 +467,10 @@ void testAttentionLayerSymbols() {
         "a row per token is written");
   check(symbolAt(spec, layer.leafIndex("ROCm0#node_1#0"), 1) == tokens,
         "the copy's rows are the positions RoPE turns");
-  check(symbolAt(spec, layer.cacheWindowIndex(), 2) == slots,
-        "the window is as wide as the mask");
-  check(symbolAt(spec, layer.leafIndex("ROCm0#node_1#0"), 0) == nullptr &&
-            symbolAt(spec, layer.cacheWindowIndex(), 0) == nullptr,
-        "a product's shared extent and a head are the weight's");
+  check(symbolAt(spec, layer.leafIndex("ROCm0#node_1#0"), 0) == nullptr,
+        "a product's shared extent is the weight's");
+  check(symbolAt(spec, layer.cacheWindowIndex(), 2) == nullptr,
+        "the window's width is derived, not read");
   for (int d = 0; d < 4; ++d) {
     check(symbolAt(spec, layer.leafIndex("blk.0.attn_q.weight"), d) == nullptr,
           "the weight is fixed");
@@ -479,7 +478,8 @@ void testAttentionLayerSymbols() {
           "the cache is fixed");
   }
   check(slots->maximum == 1024,
-        "the window is bounded by the cache it is a window of");
+        "the mask is as wide as the window, bounded by the cache it is a "
+        "window of");
 }
 
 void testEqualExtentsAreSeparateSymbols() {
@@ -489,8 +489,6 @@ void testEqualExtentsAreSeparateSymbols() {
   const auto *slots = symbolAt(spec, layer.leafIndex("kq_mask"), 0);
   check(tokens && slots && tokens != slots,
         "256 tokens and 256 slots are two symbols");
-  check(symbolAt(spec, layer.cacheWindowIndex(), 2) == slots,
-        "the window is the slots");
   check(symbolAt(spec, layer.leafIndex("ROCm0#node_1#0"), 1) == tokens,
         "the copy's rows are the tokens");
 }
@@ -501,9 +499,7 @@ void testSingleTokenIsStatic() {
   check(symbolAt(spec, layer.leafIndex("inp_pos"), 0) == nullptr,
         "one token is no symbol");
   const auto *slots = symbolAt(spec, layer.leafIndex("kq_mask"), 0);
-  check(slots != nullptr &&
-            symbolAt(spec, layer.cacheWindowIndex(), 2) == slots,
-        "the slots still are");
+  check(slots != nullptr, "the slots still are");
 }
 
 /// A split reading a copy the scheduler made of a tensor computed elsewhere:
@@ -767,6 +763,40 @@ void testRecurrentStateWrites() {
   check(module.count("ggml.store") == 2, "both rows' writes are stores");
 }
 
+/// Views of nothing: one inside a state of elements (a window of no states
+/// a step copies nothing into) is nothing, the split computable as it is;
+/// one of rows of nothing (a step's rows past its last layer when it
+/// outputs none) is made one row, as those rows are.
+void testEmptyViews() {
+  constexpr int64_t width = 8, cells = 4;
+  const size_t row = width * typeSize(kF32);
+  const auto padded = [](const SplitDescBuilder &split, const Tensor *t) {
+    hipep_backend::Graph graph(split.desc());
+    return std::count(graph.padded.begin(), graph.padded.end(),
+                      split.indexOf(t)) != 0;
+  };
+  {
+    Context c;
+    Tensor *state = c.named(c.tensor(kF32, {width, cells}), "cache_s_l0");
+    Tensor *nothing = c.named(c.tensor(kF32, {width, 0}), "ROCm0#none#0");
+    Tensor *window = c.view2d(state, width, 0, row, 2 * row);
+    Tensor *none = c.cpy(nothing, window);
+    SplitDescBuilder split(Context::forward({none}), {}, {"cache_s_l0"});
+    check(!padded(split, window),
+          "a view of no rows inside a state is nothing");
+  }
+  {
+    Context c;
+    Tensor *table = c.named(c.tensor(kF32, {width, 6}), "ROCm0#rows#0");
+    Tensor *ids = c.named(c.tensor(kI32, {0}), "ROCm0#ids#0");
+    Tensor *kept = c.getRows(table, ids);
+    Tensor *flat = c.reshape2d(kept, width, 0);
+    SplitDescBuilder split(Context::forward({flat}));
+    check(padded(split, kept) && padded(split, flat),
+          "a view of rows of nothing is one row, as they are");
+  }
+}
+
 /// Rows written through a view of a state that arranges each row otherwise
 /// (llama.cpp's convolution states: [columns, slot, channel] over rows of
 /// [channel, column]): the updates arranged as the state's rows are, then
@@ -790,6 +820,45 @@ void testRearrangedStateRows() {
   check(module.count("ggml.set_rows") == 1 &&
             module.count("-> tensor<1x1x4x6xf32") >= 1,
         "and written into the state itself");
+}
+
+/// Rows written into some of a state's columns (an indexer's pooled keys
+/// beside its raw ones in one cache row): each written row's other columns
+/// read back and joined with the new ones, the rows written whole. A view of
+/// the state's other columns built before the write and read after it reads
+/// what the state holds then.
+void testColumnRowWrites() {
+  constexpr int64_t tokens = 3, width = 4, cells = 16;
+  const size_t element = typeSize(kF32);
+  Context c;
+  Tensor *state = c.named(c.tensor(kF32, {2 * width, cells}), "cache_k_l0");
+  Tensor *window = c.view2d(state, width, cells, state->nb[1], 0);
+  Tensor *rows = c.named(c.tensor(kI64, {tokens}), "ROCm0#rows#0");
+  Tensor *keys = c.named(c.tensor(kF32, {width, tokens}), "ROCm0#keys#0");
+  Tensor *written = c.setRows(
+      c.view2d(state, width, cells, state->nb[1], width * element), keys, rows);
+  Tensor *read = c.add(window, window);
+  SplitDescBuilder split(Context::forward({window, written, read}), {},
+                         {"cache_k_l0"});
+  for (const Tensor *t : {window, written})
+    split.tensors[static_cast<size_t>(split.indexOf(t))].exported = false;
+  bool emitted = true;
+  Emitted module;
+  try {
+    module = emit(split);
+  } catch (const std::exception &e) {
+    std::printf("    %s\n", e.what());
+    emitted = false;
+  }
+  check(emitted, "a write of some of a state's columns is emitted");
+  check(module.count("ggml.cpy") == 1 && module.count("ggml.get_rows") == 1 &&
+            module.count("ggml.concat") == 1,
+        "the rows' first columns read back and joined before the new ones");
+  check(module.count("ggml.set_rows") == 1 &&
+            module.count("-> tensor<1x1x16x8xf32") >= 1,
+        "and the rows written whole");
+  check(module.count("rebuilt.") >= 1,
+        "the earlier view of the state rebuilt from it");
 }
 
 /// ggml_cast points its destination at itself: no operand.
@@ -1101,8 +1170,10 @@ void testSupportedOps() {
         "no rows of a packed table per batch row");
   check(supported(c.cast(indices, kF32)), "i32 ids as f32 (ggml_cast)");
   check(supported(c.fillInPlace(c.viewOf(b), 0.0f)), "a state's cell zeroed");
-  check(!supported(c.fillInPlace(c.viewOf(c.tensor(kF16, {256, 4})), 0.0f)),
-        "no f16 fill (the lowering has none)");
+  check(supported(c.fillInPlace(c.viewOf(c.tensor(kF16, {256, 4})), 0.0f)),
+        "an f16 fill (an attention mask)");
+  check(!supported(c.fillInPlace(c.viewOf(c.tensor(kI32, {256, 4})), 0.0f)),
+        "no i32 fill (the lowering has none)");
 }
 
 /// ggml's type numbers (GgmlTensor.h) name types the dialect has a block
@@ -1203,7 +1274,9 @@ int main(int argc, char **argv) {
   testViewsBoundSymbol();
   testUnmarkedResults();
   testRecurrentStateWrites();
+  testEmptyViews();
   testRearrangedStateRows();
+  testColumnRowWrites();
   testCastIsItsOwnDestination();
   testPartialRowWrites();
   testDescriptionOrder();

@@ -125,7 +125,10 @@ the zero fill of its output, as at inference.
 after that, because it changes which ops run as rocMLIR kernels
 (`gfx1151+autotune=quick+cu=20+no-standalone-ew`).
 `HIPDNN_EP_ROCMLIR_NO_ATTENTION` adds a `+no-attention` suffix after that, for
-the same reason.
+the same reason, and `HIPDNN_EP_ROCMLIR_FORCE_ATTENTION` (without the former)
+a `+force-attention` suffix. Which attentions in pieces the fusion declines
+otherwise follows from the arch and the `+cu=<n>` count, which the value
+already holds.
 
 The model cache / EPContext identity is derived from the graph alone, so the EP
 refuses to load an artifact whose recorded value differs from the current one;

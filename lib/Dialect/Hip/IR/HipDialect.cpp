@@ -261,6 +261,41 @@ LogicalResult RocMlirElementwiseOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
+// RocMlirAttentionOp
+//===----------------------------------------------------------------------===//
+
+// The verifier checks the frame only. Whether the body is one attention is
+// the answer of describeAttention (AttentionDesc.h), which the passes ask.
+LogicalResult RocMlirAttentionOp::verify() {
+  Block &body = getBody().front();
+  if (body.getNumArguments() != getInputs().size() + 1 ||
+      !isa<ContextType>(body.getArgument(0).getType()))
+    return emitOpError("expects a !hip.context block argument followed by "
+                       "one block argument per input");
+  for (auto [input, arg] :
+       llvm::zip(getInputs(), body.getArguments().drop_front()))
+    if (input.getType() != arg.getType())
+      return emitOpError("block argument type ")
+             << arg.getType() << " does not match input type "
+             << input.getType();
+  auto yield = cast<YieldOp>(body.getTerminator());
+  if (yield.getValues().size() != 1 ||
+      yield.getValues()[0].getType() != getResult().getType())
+    return emitOpError("yields a value that does not match the result");
+  for (Operation &op : body.without_terminator()) {
+    StringRef dialect = op.getDialect() ? op.getDialect()->getNamespace() : "";
+    bool allowed =
+        op.getNumRegions() == 0 &&
+        (dialect == HipDialect::getDialectNamespace() ||
+         isa<tensor::EmptyOp, tensor::ExpandShapeOp, tensor::CollapseShapeOp>(
+             op));
+    if (!allowed)
+      return op.emitOpError("is not allowed in a hip.rocmlir_attention body");
+  }
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // ConstantOp: policy-neutral externalizable constant carrier
 //===----------------------------------------------------------------------===//
 

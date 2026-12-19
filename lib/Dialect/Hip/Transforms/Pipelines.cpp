@@ -636,9 +636,11 @@ void mlir::hip::buildHipToLLVMPipeline(
   // expand-strided-metadata asserts at most one dynamic size per
   // reassociation group, but our IR legitimately produces 2-dyn groups
   // (e.g. ONNX `Range -> Reshape([bs, ss])` for 2-D position_ids).  This
-  // local pass handles only that case; everything else passes through
-  // untouched and is handled by upstream.  See RelaxMultiDynExpandShape.cpp
-  // header for the IR snippet and the retirement path.
+  // local pass also folds constant output_shape operands of dynamic dims
+  // into the result type, which upstream would otherwise turn into a
+  // stride/type mismatch.  Everything else passes through untouched.  See
+  // RelaxMultiDynExpandShape.cpp header for the IR snippets and the
+  // retirement path.
   pm.addNestedPass<func::FuncOp>(
       mlir::hip::createRelaxMultiDynExpandShapePass());
 
@@ -728,7 +730,17 @@ void mlir::hip::buildRocMlirPipeline(
 
 void mlir::hip::addRocMlirFusionPasses(
     OpPassManager &pm, const FuseRocMlirAnchorPassOptions &fuseOptions,
-    llvm::StringRef reportPath, bool winograd) {
+    llvm::StringRef reportPath, bool winograd,
+    const FuseRocMlirAttentionPassOptions &attentionOptions) {
+  // First, on the ops as the importer left them: an attention that arrives
+  // as separate ops becomes one region before any pass regroups its ops. The
+  // pass chooses the attention anchors, which every pass below reads from
+  // the IR.
+  if (fuseOptions.attention) {
+    FuseRocMlirAttentionPassOptions options = attentionOptions;
+    options.report = reportPath.str();
+    pm.addNestedPass<func::FuncOp>(createFuseRocMlirAttentionPass(options));
+  }
   // Before the quantize preparation, which splits hip.matmul_nbits into the
   // chain the anchor fusion outlines: the merged op is split the same way.
   // Before Winograd too, so a merged sibling conv group stays one rocMLIR conv.
@@ -757,7 +769,12 @@ void mlir::hip::buildRocMlirFusionPipeline(
   fuseOptions.standaloneElementwise = options.standaloneElementwise;
   fuseOptions.int4Weights = options.int4Weights;
   fuseOptions.attention = options.attention;
-  addRocMlirFusionPasses(pm, fuseOptions, options.report);
+  FuseRocMlirAttentionPassOptions attentionOptions;
+  attentionOptions.force = options.forceAttention;
+  attentionOptions.numCU = options.numCU;
+  attentionOptions.cacheBytes = options.cacheBytes;
+  addRocMlirFusionPasses(pm, fuseOptions, options.report, /*winograd=*/false,
+                         attentionOptions);
 }
 
 std::unique_ptr<Pass> mlir::hip::createConvertHipToLLVMWithBackendsPass() {

@@ -14,7 +14,8 @@ Tooling around the automated first-round pull request review. The rubric lives i
 | `score.py` | Scores collected reviews against human labels in `calibration/labels/` (recall, precision). |
 | `tests/` | GPU-free, network-free pytest tests, including guardrails for the workflow's security properties and a check that the Copilot instructions hold the checklist. |
 
-The workflow that runs the facts is `.github/workflows/pr-merge-facts.yml`. The
+The workflow that runs the facts is `.github/workflows/pr-merge-facts.yml`,
+triggered through `workflow_run` by `.github/workflows/pr-event.yml`. The
 code review comes from GitHub Copilot code review, configured by
 `.github/copilot-instructions.md`. See
 [docs/pr_ai_review.md](../../docs/pr_ai_review.md) for triggers, the security

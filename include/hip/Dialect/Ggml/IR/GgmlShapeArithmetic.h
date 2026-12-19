@@ -27,6 +27,7 @@
 #include "llvm/ADT/Twine.h"
 #include "llvm/Support/MathExtras.h"
 
+#include <functional>
 #include <limits>
 #include <optional>
 #include <string>
@@ -117,10 +118,15 @@ public:
   }
   bool hasProducts() const { return !products.empty(); }
 
+  /// What a product no affine expression holds is instead, where whoever
+  /// derives has a name for it: an unknown of its own, equal to the product,
+  /// which is affine once the factors are numbers.
+  std::function<std::optional<Expr>(const Expr &, const Expr &)> unknownProduct;
+
   /// Multiplies two extents. A product of two request-dependent extents is not
   /// affine, and saying so is the point: approximating it would put a wrong
   /// shape in the artifact - unless it is a declared product of one scaled
-  /// symbol by another.
+  /// symbol by another, or `unknownProduct` names it.
   Expr multiply(const Expr &left, const Expr &right) {
     if (isConstant(left))
       return scale(right, left.offset);
@@ -150,13 +156,12 @@ public:
           else
             term = symbolProduct(l, r);
           if (!term)
-            return nonAffine(
-                "product of two request-dependent extents is not affine");
+            return notAffine(left, right);
           result = add(result, *term);
         }
       return result;
     }
-    return nonAffine("product of two request-dependent extents is not affine");
+    return notAffine(left, right);
   }
 
   /// Two scaled symbols whose product is declared: that product, scaled.
@@ -353,6 +358,13 @@ public:
   }
 
 private:
+  Expr notAffine(const Expr &left, const Expr &right) {
+    if (unknownProduct)
+      if (std::optional<Expr> named = unknownProduct(left, right))
+        return *named;
+    return nonAffine("product of two request-dependent extents is not affine");
+  }
+
   struct Product {
     llvm::StringRef product, a, b;
   };
