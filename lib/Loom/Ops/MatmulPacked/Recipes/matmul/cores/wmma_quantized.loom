@@ -12,7 +12,7 @@
 // The caller supplies complete quantization blocks and K32 stages. M and N
 // can have partial tiles. Zero-fill missing operand rows, but keep every lane
 // in the collective staging and contraction sequence.
-func.decl pure @hip_decoder_block_caches(%format: index) -> (i1, i1)
+func.decl pure @hip_block_cache_kind(%format: index) -> (index)
 template.decl device @hip.matmul.wmma.accumulate(%tile_rows: index,
     %format: index, %m: index, %n: index, %k: index,
     %block_elements: index, %block_bytes: index, %a_size: index,
@@ -90,7 +90,12 @@ template.def<@hip.matmul.wmma.accumulate> device requires [#target.subgroup.size
   // Initialize each lane's F32 running sums. Keep them across every K32 slice.
   %initial0 = vector.fragment<init> %zeros shape [%c16, %c16] : vector<8xf32>
   %initial1 = vector.fragment<init> %zeros shape [%c16, %c16] : vector<8xf32>
-  %cache_headers, %is_q6k = func.call pure @hip_decoder_block_caches(%format) : (index) -> (i1, i1)
+  // The decoder's block state chooses the traversal: a block header (kind 1)
+  // or per-half codes and scales (kind 2) span several K32 stages; other
+  // layouts decode each K32 stage independently.
+  %kind = func.call pure @hip_block_cache_kind(%format) : (index) -> (index)
+  %cache_headers = index.cmp eq, %kind, %c1 : index
+  %is_q6k = index.cmp eq, %kind, %c2 : index
   // Example loading assignment: eight lanes each supply four adjacent K values
   // to complete a row. Each lane repeats for a second row 16 rows later.
   // 128 lanes * 2 rows * 4 values = 1024 values per operand tile.

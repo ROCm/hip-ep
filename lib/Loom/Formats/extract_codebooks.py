@@ -97,6 +97,35 @@ def build(header_path):
         pack_iq1s(tables["iq1s_grid"][1]),
         {"derived_from": "iq1s_grid", "encoding": PACKED_IQ1S},
     )
+    # All three signed grid components have a zero low byte in binary16.
+    high_bytes = []
+    for word in tables["iq1s_grid"][1]:
+        for component in struct.unpack("<8b", struct.pack("<Q", word)):
+            high_bytes.append(struct.pack("<e", component)[1])
+    layout["iq1s_grid_half_high"] = (
+        "uint8_t",
+        high_bytes,
+        {
+            "derived_from": "iq1s_grid",
+            "encoding": "binary16 high byte per signed component",
+        },
+    )
+    # Preserve the sign of a zero product for each signed scale and code.
+    # Each register lookup reads one byte of eight consecutive binary16 values.
+    coefficients = []
+    for group_scale in range(-32, 32):
+        values = [
+            struct.pack("<e", float(group_scale) * float(q)) for q in range(-4, 4)
+        ]
+        for byte in (0, 1):
+            coefficients.extend(value[byte] for value in values)
+    layout["q3k_half_coefficients"] = (
+        "uint8_t",
+        coefficients,
+        {
+            "encoding": "binary16 byte planes of six-bit group scale times signed three-bit code"
+        },
+    )
     end = max(offsets[n] + SIZES[t] * len(v) for n, (t, v, _) in layout.items())
     blob = bytearray(end)
     record = {}

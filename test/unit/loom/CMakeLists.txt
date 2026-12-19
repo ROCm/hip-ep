@@ -47,14 +47,25 @@ add_test(NAME Loom.ScheduleInterpolationChoice
           "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1151-q4_K-f32-t40.jsonl.gz"
           --epsilon 0.0332 0.05 --band-edges 16
           --agreement "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/gfx1201.lut.json"
+          --midpoint-margin 0.15 --forward-margin 0.4
+          --check-table "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/gfx1151.lut.json"
           --expect nearest midpoint)
 
 # The gfx1201 FP32 table's rule is the one the same selection picks on its own
 # timings (regenerate.py).
 add_test(NAME Loom.ScheduleInterpolationChoiceGfx1201
   COMMAND "${Python3_EXECUTABLE}" -B "${_loom_schedules}/schedule_interpolate.py"
-          "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1201-q4_K-f32-t41.jsonl.gz"
-          --epsilon 0.3568 0.0519 --band-edges 16 --expect nearest midpoint)
+          "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1201-q4_K-f32-t48.jsonl.gz"
+          "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1201-iq2_xxs-f32-t48.jsonl.gz"
+          "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1201-q1_0-f32-t48.jsonl.gz"
+          "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1201-iq1_s-f32-t48.jsonl.gz"
+          "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1201-q6_K-f32-t48.jsonl.gz"
+          --encoding q4_K iq2_xxs q1_0 iq1_s q6_K
+          --previous "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1201-f32-t41.lut.json"
+          --keep "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1201-f32-t48-keep.jsonl"
+          --epsilon 0.0440 0.0377 --band-edges 16 --midpoint-margin 0.15 --forward-margin 0.4
+          --check-table "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/gfx1201.lut.json"
+          --expect nearest midpoint)
 
 add_test(NAME Loom.ScheduleGenerator
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/schedule_generate_test.py"
@@ -199,6 +210,19 @@ if(HIP_EP_ENABLE_LOOM)
               --gguf-reference ${_loom_gguf_py})
     set_tests_properties(Loom.DeviceNumericsAllEncodings PROPERTIES
       LABELS "gpu" SKIP_RETURN_CODE 77)
+    # Projection-sized shapes across the schedule switches, so every kernel
+    # family the schedules reach runs at production sizes (series item 12).
+    add_test(NAME Loom.DeviceNumericsProduction
+      COMMAND "${Python3_EXECUTABLE}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/loom_device_numerics.py"
+              --driver $<TARGET_FILE:test-loom-packed-compiler>
+              --runner $<TARGET_FILE:test-loom-packed-device>
+              --package "${PROJECT_BINARY_DIR}/share/hip-ep/loom"
+              --translate "${HIP_LOOM_TEST_MLIR_TRANSLATE}"
+              --clang "${CLANG_EXECUTABLE}"
+              --gguf-reference --production ${_loom_gguf_py})
+    set_tests_properties(Loom.DeviceNumericsProduction PROPERTIES
+      LABELS "gpu" SKIP_RETURN_CODE 77 TIMEOUT 3600)
     # Every encoding against GGML decodes committed as data
     # (data/golden-decode, make_golden_decode.py); needs only numpy.
     add_test(NAME Loom.DeviceNumericsGolden

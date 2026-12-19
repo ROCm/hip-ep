@@ -68,6 +68,35 @@ GGML_SHAPES = [
 ]
 
 
+# --production: projection-sized cases whose row counts sit on both sides of
+# the schedule switches (rows, row tiles, WMMA from 8 or 16 rows, wide and
+# 128x64 tiles from 512 rows), so every reachable kernel family runs at the
+# shapes models use: FFN up and down, QKV, attention in, the gate (N < 1536),
+# an N tail and long K. Q4_0, Q8_0 and Q4_K use the runner's decoders; the
+# others gguf-py's (--gguf-reference), which reaches the paired-column,
+# staged-codebook and block-pair kernels.
+PRODUCTION_CASES = [
+    ("q4_K", "f32", (17408, 5120, [1, 2, 7, 8, 15, 16, 48, 511, 512]), "builtin"),
+    ("q4_K", "f16", (17408, 5120, [1, 15, 16, 128, 512]), "builtin"),
+    ("q4_0", "f32", (5120, 17408, [1, 8, 16, 512]), "builtin"),
+    ("q8_0", "f32", (6144, 5120, [1, 4, 16, 64]), "builtin"),
+    ("q4_0", "f16", (5121, 4096, [1, 16, 129]), "builtin"),
+    # The wide tiles: F32 from 512 rows, FP16 on gfx1151's FFN-up projection.
+    ("q4_K", "f32", (6144, 4096, [512]), "builtin"),
+    ("q4_0", "f16", (17408, 5120, [128, 512]), "builtin"),
+    ("iq2_xxs", "f32", (17408, 5120, [1, 3, 8, 16, 64]), "gguf"),
+    ("iq3_xxs", "f32", (10240, 5120, [1, 4, 16]), "gguf"),
+    ("iq3_s", "f32", (10240, 5120, [1, 4, 16, 512]), "gguf"),
+    ("q2_K", "f32", (6144, 5120, [1, 3, 7, 16]), "gguf"),
+    ("q6_K", "f32", (1024, 5120, [1, 8, 15, 16]), "gguf"),
+    # gfx1151's short-square tile at 8-16 rows of a narrow F32 projection:
+    # through the table's square32 entries at M = 8 and 12, the built-in
+    # schedule at M = 16.
+    ("q4_0", "f32", (2560, 2560, [8, 12, 16]), "builtin"),
+    ("q4_K", "f32", (2816, 8192, [8, 12, 16]), "builtin"),
+]
+
+
 def decoders():
     """{name: (GGUF type id, block bytes, block elements)}."""
     pattern = r'HIP_LOOM_PACKED_DECODER\("(\w+)", (\d+), (\d+), (\d+), \w+\)'
@@ -82,10 +111,18 @@ def decoders():
 GOLDEN_ROWS = [1, 7, 15, 16, 17]
 
 
-def cases(gguf, ggml, golden=None):
+def cases(gguf, ggml, golden=None, production=False):
     table = decoders()
     result = []
-    if golden is not None:
+    if production:
+        if gguf is None:
+            raise SystemExit("--production needs --gguf-reference")
+        result = [
+            (encoding, storage, n, k, rows, oracle)
+            for encoding, storage, (n, k, rows), oracle in PRODUCTION_CASES
+        ]
+        gguf = ggml = None
+    elif golden is not None:
         for encoding in table:
             if not golden.serves(encoding):
                 raise SystemExit(f"no golden decode for {encoding}")
@@ -105,6 +142,17 @@ def cases(gguf, ggml, golden=None):
                 result.append((encoding, storage, n, k, rows, "gguf"))
         elif gguf is not None and ggml is not None:
             raise SystemExit(f"no reference covers {encoding}")
+    if gguf is not None:
+        # Check an ordinary row and a large grid with one live column in its
+        # final group. Both projections span three weight blocks.
+        codebook_encodings = ("iq2_xxs", "iq3_xxs", "iq3_s")
+        for encoding in codebook_encodings:
+            for n in (4097, 32769):
+                result.append((encoding, "f32", n, 768, [1], "gguf"))
+        # Leave one output column in the last workgroup. Check every small M
+        # so the narrow row kernel sees both full and partial final row tiles.
+        for encoding in codebook_encodings:
+            result.append((encoding, "f32", 513, 768, list(range(2, 16)), "gguf"))
     return [
         {
             "encoding": e,
@@ -188,7 +236,12 @@ def prepare(args, work, references, processor, units):
     (prefix / "bin").mkdir(parents=True)
     driver = shutil.copy2(args.driver, prefix / "bin" / args.driver.name)
     shutil.copytree(args.package, prefix / "share/hip-ep/loom")
-    selected = cases(references["gguf"], references["ggml"], references["golden"])
+    selected = cases(
+        references["gguf"],
+        references["ggml"],
+        references["golden"],
+        production=args.production,
+    )
     for number, case in enumerate(selected):
         directory = work / case["directory"]
         directory.mkdir()
@@ -227,7 +280,50 @@ def prepare(args, work, references, processor, units):
     (work / "cases.json").write_text(json.dumps(selected, indent=1))
 
 
-def check(args, work):
+# --production: the kernels the cases reach with the shipped schedules on
+# each device ("<processor> <compute units>"), from the runner's grid mode.
+# The test fails when a schedule change stops reaching one or reaches another,
+# so update the list with that change. Other devices only print what they
+# reached.
+PRODUCTION_KERNELS = {
+    "gfx1151 40": [
+        "packed_matmul_rows2_f32_f16",
+        "packed_matmul_rows4_f32_f16",
+        "packed_matmul_rows8_f32_f16",
+        "packed_matmul_rows_f16",
+        "packed_matmul_rows_f32_block_pair",
+        "packed_matmul_rows_f32_codebook_batch",
+        "packed_matmul_rows_f32_f16",
+        "packed_matmul_rows_f32_iq_pair",
+        "packed_matmul_wmma_f16",
+        "packed_matmul_wmma_f16_128x256",
+        "packed_matmul_wmma_f16_large",
+        "packed_matmul_wmma_f16_wide_m256",
+        "packed_matmul_wmma_rows_f32",
+        "packed_matmul_wmma_rows_f32_128x64",
+        "packed_matmul_wmma_rows_f32_large",
+        "packed_matmul_wmma_rows_f32_short",
+        "packed_matmul_wmma_rows_f32_wide",
+    ],
+    "gfx1201 64": [
+        "packed_matmul_rows2_f32_f16",
+        "packed_matmul_rows4_f32_f16",
+        "packed_matmul_rows8_f32_f16",
+        "packed_matmul_rows_f16",
+        "packed_matmul_rows_f16_pair",
+        "packed_matmul_rows_f32_codebook_batch",
+        "packed_matmul_rows_f32_f16",
+        "packed_matmul_wmma_f16",
+        "packed_matmul_wmma_f16_large",
+        "packed_matmul_wmma_rows_f32",
+        "packed_matmul_wmma_rows_f32_large",
+        "packed_matmul_wmma_rows_f32_wide",
+    ],
+}
+
+
+def check(args, work, device):
+    reached = set()
     for case in json.loads((work / "cases.json").read_text()):
         directory = work / case["directory"]
         image, grid = directory / "image.bin", directory / "grid.so"
@@ -237,6 +333,28 @@ def check(args, work):
         else:
             mode = ["run-files", image, grid, case["storage"], *shape, directory]
         print(run([args.runner, *mode, *case["rows"]]), end="")
+        if args.production:
+            # Which kernel each row count launched (the runner's grid mode).
+            lines = run([args.runner, "grid", image, grid, *case["rows"]]).split("\n")
+            entries = {}
+            for line in filter(None, lines):
+                fields = line.split()
+                entries[fields[0]] = fields[4] if len(fields) == 5 else fields[1]
+            reached.update(entries.values())
+            label = f"{case['encoding']} {case['storage']} {case['n']}x{case['k']}"
+            print(label, "kernels:", json.dumps(entries))
+    if args.production:
+        print("production kernels reached:", ", ".join(sorted(reached)))
+        expected = PRODUCTION_KERNELS.get(device)
+        if expected is None:
+            print(f"no expected production kernels for {device}")
+        elif reached != set(expected):
+            missing = ", ".join(sorted(set(expected) - reached)) or "none"
+            unlisted = ", ".join(sorted(reached - set(expected))) or "none"
+            raise SystemExit(
+                f"production kernels on {device} differ from PRODUCTION_KERNELS: "
+                f"not reached {missing}; not listed {unlisted}"
+            )
 
 
 def main():
@@ -247,6 +365,13 @@ def main():
     parser.add_argument("--translate", type=Path, required=True)
     parser.add_argument("--clang", type=Path, required=True)
     parser.add_argument("--gguf-reference", action="store_true")
+    parser.add_argument(
+        "--production",
+        action="store_true",
+        help="projection-sized cases across the schedule switches (needs "
+        "--gguf-reference); fails when the kernels reached differ from "
+        "PRODUCTION_KERNELS",
+    )
     parser.add_argument(
         "--golden",
         action="store_true",
@@ -279,9 +404,9 @@ def main():
             prepare(args, work, references, processor, units)
         if args.stage == "run":
             # The GPU machine may lack the compiler; only a GPU is needed.
-            query_device(args, check_package=False)
+            processor, units = query_device(args, check_package=False)
         if args.stage in ("all", "run"):
-            check(args, work)
+            check(args, work, f"{processor} {units}")
     print("loom device numerics: ok")
 
 

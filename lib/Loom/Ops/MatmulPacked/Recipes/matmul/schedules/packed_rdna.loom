@@ -1,8 +1,7 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
-func.decl pure @hip_decoder_wide_tile(%format: index) -> (i1)
-func.decl pure @hip_decoder_tall_wide_tile(%format: index) -> (i1)
+func.decl pure @hip_matmul_f32_wide_decoder(%format: index) -> (i1)
 
 // Shared RDNA schedule. With no measured preference, row and matrix kernels
 // remain selectable from the shape and optional chip information.
@@ -14,6 +13,53 @@ func.def public pure inline @hip_matmul_f16_prefill_min_rows() -> (index) {
 
 func.decl pure @hip_target_active_cus_or(%fallback: index) -> (index)
 func.decl pure @hip_grid_workitem_limits() -> (index, index, index, index)
+
+func.decl pure @hip_iq_row_groups(%n: index, %paired: i1) -> (index)
+
+// An ordinary row has enough column work when it exceeds four groups per CU.
+func.def public pure inline @hip_native_row_has_large_grid(%n: index) -> (i1) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %no = scalar.constant false : i1
+  %groups = func.call pure @hip_iq_row_groups(%n, %no) : (index, i1) -> (index)
+  %cus = func.call pure @hip_target_active_cus_or(%zero) : (index) -> (index)
+  %last_group = index.sub %groups, %one : index
+  %last_cu = index.div %last_group, %four : index
+  %large_grid = index.cmp uge, %last_cu, %cus : index
+  func.return %large_grid : i1
+}
+
+// Each native row tile reuses a decoded block for two, four or eight rows.
+// On a narrow projection a single partially filled tile exposes few groups.
+// Schedule those rows independently when the column grid has at most four
+// workgroups per active CU. Full tiles still share weights.
+func.def public pure inline @hip_native_row_tile_counts(%rows: index, %n: index,
+    %eligible: i1) -> (index, index, index, index) {
+  %zero = index.constant 0 : index
+  %two = index.constant 2 : index
+  %four = index.constant 4 : index
+  %eight = index.constant 8 : index
+  %pair = index.cmp ule, %rows, %two : index
+  %above_four = index.cmp ugt, %rows, %four : index
+  %fits_eight = index.cmp ule, %rows, %eight : index
+  %use_eight = scalar.andi %above_four, %fits_eight : i1
+  %large_tile = scf.select %use_eight, %eight, %four : index
+  %tile = scf.select %pair, %two, %large_tile : index
+  %complete_batch = index.cmp uge, %rows, %tile : index
+  %large_grid = func.call pure @hip_native_row_has_large_grid(%n) : (index) -> (i1)
+  %tile_has_work = scalar.ori %complete_batch, %large_grid : i1
+  %several_rows = index.cmp uge, %rows, %two : index
+  %supported = scalar.andi %several_rows, %eligible : i1
+  %tiled = scalar.andi %supported, %tile_has_work : i1
+  %single = scf.select %tiled, %zero, %rows : index
+  %active = scf.select %tiled, %rows, %zero : index
+  %rows2 = scf.select %pair, %active, %zero : index
+  %remaining = scf.select %pair, %zero, %active : index
+  %rows4 = scf.select %use_eight, %zero, %remaining : index
+  %rows8 = scf.select %use_eight, %active, %zero : index
+  func.return %single, %rows2, %rows4, %rows8 : index, index, index, index
+}
 
 func.decl pure @hip_square_grid(%m: index, %n: index, %tile: index) -> (index, index, index)
 
@@ -71,37 +117,32 @@ func.def public pure inline @hip_matmul_use_large_square(%m: index, %n: index) -
 
 func.decl pure @hip_prefer_wide_iq(%format: index, %n: index, %k: index) -> (i1)
 // F32 output keeps the explicit F16 operand policy. Projections of the
-// decoders that declare the wide tile reuse operands across N128 tiles with
-// K64 staging; large F16 inputs of tall-tile decoders use M256.
-// The command program requires at least 512 live rows before this selection.
-func.def public pure inline @hip_matmul_f32_wide_schedule(%format: index, %n: index, %k: index, %half_storage: i1) -> (i1, index) {
+// decoders the target selects reuse operands across N128 x M128 tiles with K64
+// staging. The command program requires at least 512 live rows before this
+// selection.
+func.def public pure inline @hip_matmul_f32_wide_schedule(%format: index, %n: index, %k: index) -> (i1, index) {
   %iq_selected = func.call pure @hip_prefer_wide_iq(%format, %n, %k) : (index, index, index) -> (i1)
   %min_columns = index.constant 1024 : index
   %min_reduction = index.constant 512 : index
-  %wide_decoder = func.call pure @hip_decoder_wide_tile(%format) : (index) -> (i1)
+  %wide_decoder = func.call pure @hip_matmul_f32_wide_decoder(%format) : (index) -> (i1)
   %wide_columns = index.cmp uge, %n, %min_columns : index
   %wide_reduction = index.cmp uge, %k, %min_reduction : index
   %wide_shape = scalar.andi %wide_columns, %wide_reduction : i1
   %block_selected = scalar.andi %wide_decoder, %wide_shape : i1
   %selected = scalar.ori %iq_selected, %block_selected : i1
-  // Reuse weights across more rows in large F16-input projections of the
-  // decoders that declare the tall tile. Other shapes and F32 inputs retain
-  // M128; runtime row guards are unchanged.
-  %tall_decoder = func.call pure @hip_decoder_tall_wide_tile(%format) : (index) -> (i1)
-  %tall_shape = scalar.andi %tall_decoder, %wide_shape : i1
-  %minimum_axis = index.constant 4096 : index
-  %long_axis = index.constant 16384 : index
-  %n_large = index.cmp uge, %n, %minimum_axis : index
-  %k_large = index.cmp uge, %k, %minimum_axis : index
-  %both_large = scalar.andi %n_large, %k_large : i1
-  %n_long = index.cmp uge, %n, %long_axis : index
-  %k_long = index.cmp uge, %k, %long_axis : index
-  %has_long_axis = scalar.ori %n_long, %k_long : i1
-  %large_projection = scalar.andi %both_large, %has_long_axis : i1
-  %tall_large = scalar.andi %tall_shape, %large_projection : i1
-  %tall_projection = scalar.andi %tall_large, %half_storage : i1
-  %tile128 = index.constant 128 : index
-  %tile256 = index.constant 256 : index
-  %tile_m = scf.select %tall_projection, %tile256, %tile128 : index
+  %tile_m = index.constant 128 : index
   func.return %selected, %tile_m : i1, index
+}
+
+// Rows the short-square WMMA tile (16x16, four waves splitting K, operands
+// decoded straight into WMMA registers) serves when the target prefers it for
+// the projection (hip_matmul_f32_short_square): one 16-row tile, from 8 rows.
+func.def public pure inline @hip_use_short_square(%eligible: i1, %rows: index) -> (i1) {
+  %lower = index.constant 8 : index
+  %upper = index.constant 16 : index
+  %enough = index.cmp uge, %rows, %lower : index
+  %one_tile = index.cmp ule, %rows, %upper : index
+  %use_tile = scalar.andi %enough, %one_tile : i1
+  %use_short = scalar.andi %eligible, %use_tile : i1
+  func.return %use_short : i1
 }

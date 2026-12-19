@@ -16,6 +16,13 @@
 - No schedule table entry names a format: the policies hold configurations
   and (N, K) groups only. A table's provenance may record the weights its
   timings were measured with.
+- No recipe outside the decoder layer queries a decoder's block state or
+  codebook structure directly (the capabilities N17 retired): cores and
+  schedules use the block-scope entries hip_block_open, hip_block_advance,
+  hip_block_packets, hip_block_decode and hip_block_cache_kind, and the
+  workgroup-scope entries hip_decoder_traversal, hip_decoder_workgroup_table,
+  hip_grouped_scale_group, hip_grouped_scale_octet,
+  hip_staged_codebook_group_header and hip_staged_codebook_group_values8.
 Usage: format_blind_recipes.py SOURCE_DIR
 """
 
@@ -34,6 +41,13 @@ FORMAT_SYMBOL = re.compile(
     re.I,
 )
 CHECKED = ("lib/Loom/Ops", "lib/Loom/Targets")
+RETIRED = re.compile(
+    r"@hip_decoder_(?:scale_min_header|split_halves|one_bit_codes|"
+    r"cached_two_bit_scales|f16_rounded_weights|block_caches|"
+    r"staged_codebook|short_codebook_grid|small_codebook_grid|"
+    r"sign_codebook_columns|grouped_scale_codebook|grouped_scale_delta|"
+    r"three_bit_codebook|three_bit_separate_signs)\b"
+)
 
 
 def main():
@@ -48,6 +62,11 @@ def main():
                 where = path.relative_to(root)
                 if FORMAT_TEST.search(code):
                     errors.append(f"{where}:{number}: tests the format: {line.strip()}")
+                retired = RETIRED.search(code)
+                if retired:
+                    errors.append(
+                        f"{where}:{number}: queries a retired capability: {retired.group(0)}"
+                    )
                 symbol = FORMAT_SYMBOL.search(code)
                 if symbol:
                     errors.append(

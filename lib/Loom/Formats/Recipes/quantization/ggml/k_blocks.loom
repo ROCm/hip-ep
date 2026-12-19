@@ -62,9 +62,9 @@ func.def public inline @hip_decode_q2_k(%s: index, %b: view<[%s]xi8>, %e: index)
 
 // Shared field addresses and scale for one Q3_K element or four-value packet.
 // Q3_K has 110 bytes: 32 high-mask bytes, 64 low-code bytes, 12 scale bytes and F16 d.
-// Reconstruct a six-bit group scale from a nibble and two high bits, then subtract 32.
-// Return the low-code address, high-mask address, their shifts and d*scale.
-func.def public inline @hip_q3_fields(%s: index, %b: view<[%s]xi8>, %e: index) -> (index, index, index, index, f32) {
+// Combine a nibble and two high bits. The selector minus 32 is the signed group scale.
+// Return both field addresses and shifts, the block scale and the six-bit group selector.
+func.def public inline @hip_q3_scale_fields(%s: index, %b: view<[%s]xi8>, %e: index) -> (index, index, index, index, f32, index) {
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
   %c3 = index.constant 3 : index
@@ -92,7 +92,6 @@ func.def public inline @hip_q3_fields(%s: index, %b: view<[%s]xi8>, %e: index) -
   %shbits = func.call @hip_bits(%shraw, %shshift, %c3) : (index, index, index) -> (index)
   %shi4 = index.mul %shbits, %c16 : index
   %unsigned_scale = index.add %slo, %shi4 : index
-  %scale = index.sub %unsigned_scale, %c32 : index
   %part = index.div %e, %c128 : index
   %lane = index.rem %e, %c32 : index
   %q0 = index.madd %part, %c32, %lane : index
@@ -102,6 +101,13 @@ func.def public inline @hip_q3_fields(%s: index, %b: view<[%s]xi8>, %e: index) -
   %shift = index.mul %plane, %c2 : index
   %hshift = index.div %e, %c32 : index
   %d = func.call @hip_f16(%s, %b, %c108) : (index, view<[%s]xi8>, index) -> (f32)
+  func.return %qi, %lane, %shift, %hshift, %d, %unsigned_scale : index, index, index, index, f32, index
+}
+
+func.def public inline @hip_q3_fields(%s: index, %b: view<[%s]xi8>, %e: index) -> (index, index, index, index, f32) {
+  %qi, %lane, %shift, %hshift, %d, %selector = func.call @hip_q3_scale_fields(%s, %b, %e) : (index, view<[%s]xi8>, index) -> (index, index, index, index, f32, index)
+  %c32 = index.constant 32 : index
+  %scale = index.sub %selector, %c32 : index
   %sf = func.call @hip_float(%scale) : (index) -> (f32)
   %ds = scalar.mulf %d, %sf : f32
   func.return %qi, %lane, %shift, %hshift, %ds : index, index, index, index, f32
