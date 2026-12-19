@@ -79,11 +79,10 @@ bool isCoordinateOp(Operation *op) {
              Torch::AtenSubTensorOp>(op);
 }
 
-// Fold ranges only when their entire use graph stays inside coordinate
-// arithmetic, an index list, a tensor multiply consuming an interpolation
-// weight, or a comparison, which reads the same values from a literal as from
-// the range, as the causal mask built next to a mask lookup does. In
-// particular a CPU range that escapes as a graph result keeps its device
+// Fold ranges that feed an index list. Anything else that reads a range, or a
+// value computed from it, reads the same values from a literal, as the
+// interpolation weights and the causal mask built next to an index lookup do.
+// A range that escapes as a graph result is the exception: it keeps its device
 // semantics and is not folded.
 bool inspectUses(Value value, llvm::DenseSet<Value> &visited, bool &hasIndex) {
   if (!visited.insert(value).second)
@@ -99,10 +98,7 @@ bool inspectUses(Value value, llvm::DenseSet<Value> &visited, bool &hasIndex) {
     } else if (isCoordinateOp(user)) {
       if (!inspectUses(user->getResult(0), visited, hasIndex))
         return false;
-    } else if (!isa<Torch::AtenMulTensorOp, Torch::AtenLeTensorOp,
-                    Torch::AtenLtTensorOp, Torch::AtenGeTensorOp,
-                    Torch::AtenGtTensorOp, Torch::AtenEqTensorOp,
-                    Torch::AtenNeTensorOp>(user)) {
+    } else if (isa<func::ReturnOp>(user)) {
       return false;
     }
   }
