@@ -73,13 +73,14 @@ class LayerNormLowering : public OpConversionPattern<TorchOp> {
             op, "requires normalization over the trailing input shape");
     }
 
-    if (adaptor.getWeight().size() != 1)
-      return rewriter.notifyMatchFailure(op, "requires a layer norm weight");
-    Value weight = adaptor.getWeight().front();
+    // A layer norm without elementwise affine parameters has no weight; its
+    // scale is one.
+    Value weight =
+        adaptor.getWeight().empty() ? Value{} : adaptor.getWeight().front();
     auto affineType = RankedTensorType::get(trailingShape, elementType);
     Value bias =
         adaptor.getBias().empty() ? Value{} : adaptor.getBias().front();
-    if (weight.getType() != affineType ||
+    if ((weight && weight.getType() != affineType) ||
         (bias && bias.getType() != affineType))
       return rewriter.notifyMatchFailure(
           op, "requires weight and bias matching the normalized "
@@ -94,6 +95,12 @@ class LayerNormLowering : public OpConversionPattern<TorchOp> {
       return rewriter.notifyMatchFailure(
           op, "requires a finite, nonnegative FP32 epsilon");
 
+    if (!weight)
+      weight = hip::ConstantOp::create(
+                   rewriter, op.getLoc(), affineType,
+                   DenseElementsAttr::get(
+                       affineType, rewriter.getFloatAttr(elementType, 1.0)))
+                   .getResult();
     Value init = tensor::EmptyOp::create(rewriter, op.getLoc(),
                                          resultType.getShape(), elementType);
     int64_t axis = inputType.getRank() - trailingShape.size();
