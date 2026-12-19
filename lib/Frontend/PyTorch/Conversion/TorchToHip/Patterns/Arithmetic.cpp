@@ -151,14 +151,59 @@ class BinaryLowering : public OpConversionPattern<TorchOp> {
         !rhsType.hasStaticShape() || !resultType.hasStaticShape())
       return rewriter.notifyMatchFailure(op, "requires static tensors");
     Type element = resultType.getElementType();
+    // INT32 has no multiplication kernel. The product wraps modulo 2^32, which
+    // is what the low half of the INT64 product is, so it runs widened.
+    // Position ids are masked this way: positions * mask.
+    if constexpr (std::is_same_v<TorchOp, Torch::AtenMulTensorOp>) {
+      if (element.isSignlessInteger(32) && lhsType == rhsType &&
+          lhsType == resultType) {
+        Location loc = op.getLoc();
+        Value context = *ctxOrFailure;
+        Type wide = rewriter.getI64Type();
+        auto widen = [&](Value value) -> Value {
+          return hip::CastOp::create(
+                     rewriter, loc, context, value,
+                     tensor::EmptyOp::create(
+                         rewriter, loc,
+                         cast<RankedTensorType>(value.getType()).getShape(),
+                         wide),
+                     rewriter.getI64IntegerAttr(hip::pytorch::kCastInt64))
+              ->getResult(0);
+        };
+        Value lhsWide = widen(lhs);
+        Value rhsWide = widen(rhs);
+        Value product =
+            hip::MulOp::create(
+                rewriter, loc, context, lhsWide, rhsWide,
+                tensor::EmptyOp::create(
+                    rewriter, loc,
+                    cast<RankedTensorType>(lhsWide.getType()).getShape(), wide))
+                ->getResult(0);
+        rewriter.replaceOp(
+            op, hip::CastOp::create(
+                    rewriter, loc, context, product,
+                    tensor::EmptyOp::create(
+                        rewriter, loc,
+                        cast<RankedTensorType>(product.getType()).getShape(),
+                        element),
+                    rewriter.getI64IntegerAttr(hip::pytorch::kCastInt32))
+                    ->getResult(0));
+        return success();
+      }
+    }
     auto canPromote = [element](Type source) {
       return source == element ||
              (element.isF32() &&
-              (source.isF16() || source.isSignlessInteger(64)));
+              (source.isF16() || source.isSignlessInteger(64) ||
+               source.isSignlessInteger(1)));
     };
     const bool isIntegerMul = std::is_same_v<TorchOp, Torch::AtenMulTensorOp> &&
                               element.isSignlessInteger(64);
     const bool isIntegerSub = std::is_same_v<TorchOp, Torch::AtenSubTensorOp> &&
+                              element.isSignlessInteger(64);
+    // INT64 has multiplication and subtraction kernels but no addition one, so
+    // x + y runs as x - (y * -1), which is exact in two's complement.
+    const bool isIntegerAdd = std::is_same_v<TorchOp, Torch::AtenAddTensorOp> &&
                               element.isSignlessInteger(64);
     const bool isHalfDivInteger =
         std::is_same_v<TorchOp, Torch::AtenDivTensorOp> && element.isF16() &&
@@ -166,7 +211,7 @@ class BinaryLowering : public OpConversionPattern<TorchOp> {
         rhsType.getElementType().isSignlessInteger(64);
     const bool isBFloatBinary = element.isBF16();
     if ((!element.isF32() && !element.isF16() && !isIntegerMul &&
-         !isIntegerSub && !isBFloatBinary) ||
+         !isIntegerSub && !isIntegerAdd && !isBFloatBinary) ||
         !canPromote(lhsType.getElementType()) ||
         (!canPromote(rhsType.getElementType()) && !isHalfDivInteger))
       return rewriter.notifyMatchFailure(
@@ -229,9 +274,28 @@ class BinaryLowering : public OpConversionPattern<TorchOp> {
     rhs = packing->pack(rewriter, loc, rhs);
     Value init =
         tensor::EmptyOp::create(rewriter, loc, packing->shape, element);
-    auto result = HipOp::create(rewriter, loc, context, lhs, rhs, init);
-    rewriter.replaceOp(
-        op, packing->restore(rewriter, loc, result->getResult(0), resultType));
+    Value result;
+    if (isIntegerAdd) {
+      auto scalarType = RankedTensorType::get({}, element);
+      Value minusOne = hip::ConstantOp::create(
+                           rewriter, loc, scalarType,
+                           DenseElementsAttr::get(
+                               scalarType, APInt(64, -1, /*isSigned=*/true)))
+                           .getResult();
+      Value negated =
+          hip::MulOp::create(
+              rewriter, loc, context, rhs, minusOne,
+              tensor::EmptyOp::create(
+                  rewriter, loc,
+                  cast<RankedTensorType>(rhs.getType()).getShape(), element))
+              ->getResult(0);
+      result = hip::SubOp::create(rewriter, loc, context, lhs, negated, init)
+                   ->getResult(0);
+    } else {
+      result =
+          HipOp::create(rewriter, loc, context, lhs, rhs, init)->getResult(0);
+    }
+    rewriter.replaceOp(op, packing->restore(rewriter, loc, result, resultType));
     return success();
   }
 };
@@ -268,19 +332,67 @@ class ScalarLowering : public OpConversionPattern<TorchOp> {
 
     Type source = inputType.getElementType();
     Type element = resultType.getElementType();
+    // FP16 arithmetic with a constant runs in FP32 and rounds once at the end.
     const bool widenHalf =
         element.isF16() && (std::is_same_v<TorchOp, Torch::AtenDivScalarOp> ||
-                            std::is_same_v<TorchOp, Torch::AtenMulScalarOp>);
+                            std::is_same_v<TorchOp, Torch::AtenMulScalarOp> ||
+                            std::is_same_v<TorchOp, Torch::AtenAddScalarOp> ||
+                            std::is_same_v<TorchOp, Torch::AtenSubScalarOp> ||
+                            std::is_same_v<TorchOp, Torch::AtenRsubScalarOp>);
+    // An INT32 add, subtract or multiply by a constant runs widened to INT64
+    // and narrows again: there are no INT32 kernels, and the INT64 result
+    // wraps to the same low 32 bits.
+    const bool narrow32 = source.isSignlessInteger(32) && element == source &&
+                          (std::is_same_v<TorchOp, Torch::AtenAddScalarOp> ||
+                           std::is_same_v<TorchOp, Torch::AtenSubScalarOp> ||
+                           std::is_same_v<TorchOp, Torch::AtenMulScalarOp>);
     const bool promoteInt = source.isSignlessInteger(64) && element.isF32() &&
-                            std::is_same_v<TorchOp, Torch::AtenMulScalarOp>;
-    if ((!promoteInt && source != element) || (!widenHalf && !element.isF32()))
+                            (std::is_same_v<TorchOp, Torch::AtenMulScalarOp> ||
+                             std::is_same_v<TorchOp, Torch::AtenDivScalarOp>);
+    // INT64 has a subtraction kernel but no addition one, and x + c is exactly
+    // x - (-c) in two's complement, so an integer add runs as that subtraction.
+    const bool integerAdd =
+        std::is_same_v<TorchOp, Torch::AtenAddScalarOp> &&
+        ((source.isSignlessInteger(64) && element.isSignlessInteger(64)) ||
+         narrow32);
+    const bool integerSub =
+        std::is_same_v<TorchOp, Torch::AtenSubScalarOp> &&
+        ((source.isSignlessInteger(64) && element.isSignlessInteger(64)) ||
+         narrow32);
+    const bool integerMul =
+        std::is_same_v<TorchOp, Torch::AtenMulScalarOp> &&
+        ((source.isSignlessInteger(64) && element.isSignlessInteger(64)) ||
+         narrow32);
+    if ((!promoteInt && source != element) ||
+        (!widenHalf && !integerAdd && !integerSub && !integerMul &&
+         !element.isF32()))
       return rewriter.notifyMatchFailure(op,
                                          "unsupported scalar arithmetic dtype");
 
-    Type arithmeticType = widenHalf ? Type(rewriter.getF32Type()) : element;
-    FloatAttr scalar;
-    if (auto integer =
-            op.getOther().template getDefiningOp<Torch::ConstantIntOp>()) {
+    Type arithmeticType = widenHalf  ? Type(rewriter.getF32Type())
+                          : narrow32 ? Type(rewriter.getI64Type())
+                                     : element;
+    TypedAttr scalar;
+    if (integerAdd) {
+      auto integer =
+          op.getOther().template getDefiningOp<Torch::ConstantIntOp>();
+      // The minimum has no negation; it is refused rather than wrapped.
+      if (!integer || integer.getValueAttr().getValue().isMinSignedValue())
+        return rewriter.notifyMatchFailure(
+            op, "requires a constant integer scalar above the minimum");
+      scalar = rewriter.getIntegerAttr(arithmeticType,
+                                       -integer.getValueAttr().getValue());
+    } else if (integerSub || integerMul) {
+      auto integer =
+          op.getOther().template getDefiningOp<Torch::ConstantIntOp>();
+      if (!integer)
+        return rewriter.notifyMatchFailure(
+            op, "requires a constant integer scalar");
+      scalar = rewriter.getIntegerAttr(arithmeticType,
+                                       integer.getValueAttr().getValue());
+    } else if (auto integer =
+                   op.getOther()
+                       .template getDefiningOp<Torch::ConstantIntOp>()) {
       // Convert straight to the arithmetic type: rounding through double first
       // would round twice and can differ from PyTorch's single rounding.
       APFloat value(cast<FloatType>(arithmeticType).getFloatSemantics());
@@ -304,6 +416,15 @@ class ScalarLowering : public OpConversionPattern<TorchOp> {
     Value context = *ctxOrFailure;
     input = packing->pack(rewriter, loc, input);
     const auto &shape = packing->shape;
+    if (narrow32)
+      input = hip::CastOp::create(
+                  rewriter, loc, context, input,
+                  tensor::EmptyOp::create(
+                      rewriter, loc,
+                      cast<RankedTensorType>(input.getType()).getShape(),
+                      arithmeticType),
+                  rewriter.getI64IntegerAttr(hip::pytorch::kCastInt64))
+                  ->getResult(0);
     if (widenHalf || promoteInt) {
       // Preserve the scalar's FP32 value until the FP16 result is rounded.
       Value floatInput =
@@ -321,7 +442,11 @@ class ScalarLowering : public OpConversionPattern<TorchOp> {
     if constexpr (std::is_same_v<TorchOp, Torch::AtenRsubScalarOp>)
       std::swap(input, rhs);
     Value result =
-        HipOp::create(rewriter, loc, context, input, rhs, init)->getResult(0);
+        (integerAdd || integerSub)
+            ? hip::SubOp::create(rewriter, loc, context, input, rhs, init)
+                  ->getResult(0)
+            : HipOp::create(rewriter, loc, context, input, rhs, init)
+                  ->getResult(0);
     if (widenHalf) {
       Value halfResult = tensor::EmptyOp::create(rewriter, loc, shape, element);
       result = hip::CastOp::create(
@@ -329,6 +454,15 @@ class ScalarLowering : public OpConversionPattern<TorchOp> {
                    rewriter.getI64IntegerAttr(hip::pytorch::kCastFloat16))
                    ->getResult(0);
     }
+    if (narrow32)
+      result =
+          hip::CastOp::create(
+              rewriter, loc, context, result,
+              tensor::EmptyOp::create(
+                  rewriter, loc,
+                  cast<RankedTensorType>(result.getType()).getShape(), element),
+              rewriter.getI64IntegerAttr(hip::pytorch::kCastInt32))
+              ->getResult(0);
     rewriter.replaceOp(op, packing->restore(rewriter, loc, result, resultType));
     return success();
   }
@@ -366,7 +500,36 @@ class UnaryLowering : public OpConversionPattern<TorchOp> {
                              std::is_same_v<TorchOp, Torch::AtenSqrtOp> ||
                              std::is_same_v<TorchOp, Torch::AtenTanhOp> ||
                              std::is_same_v<TorchOp, Torch::AtenErfOp>);
-    if (!element.isF32() && !halfSupported && !bfloatSupported)
+    // The absolute-value kernel also has an INT64 variant.
+    const bool integerSupported = element.isSignlessInteger(64) &&
+                                  std::is_same_v<TorchOp, Torch::AtenAbsOp>;
+    // INT64 has no negation kernel, but it has multiplication: -x is x * -1,
+    // exact in two's complement.
+    if constexpr (std::is_same_v<TorchOp, Torch::AtenNegOp>) {
+      if (element.isSignlessInteger(64)) {
+        FailureOr<Value> context = hip::getContextArg(op, rewriter);
+        if (failed(context))
+          return failure();
+        Location loc = op.getLoc();
+        auto scalarType = RankedTensorType::get({}, element);
+        Value minusOne = hip::ConstantOp::create(
+                             rewriter, loc, scalarType,
+                             DenseElementsAttr::get(
+                                 scalarType, APInt(64, -1, /*isSigned=*/true)))
+                             .getResult();
+        rewriter.replaceOp(
+            op, hip::MulOp::create(
+                    rewriter, loc, *context, input, minusOne,
+                    tensor::EmptyOp::create(
+                        rewriter, loc,
+                        cast<RankedTensorType>(input.getType()).getShape(),
+                        element))
+                    ->getResult(0));
+        return success();
+      }
+    }
+    if (!element.isF32() && !halfSupported && !bfloatSupported &&
+        !integerSupported)
       return rewriter.notifyMatchFailure(op, "unsupported unary dtype");
 
     FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
@@ -638,44 +801,69 @@ class DivFloorLowering
   }
 };
 
-class ScalarBasePowLowering
-    : public OpConversionPattern<Torch::AtenPowScalarOp> {
-  using OpConversionPattern::OpConversionPattern;
+// A constant base raised to a tensor of exponents. The base is a Python scalar
+// (aten.pow.Scalar) or a rank-0 literal (aten.pow.Tensor_Tensor, as the
+// position slopes of an ALiBi attention are built). An integer exponent tensor
+// is converted to FP32 first, which is exact for the small values it holds.
+template <typename TorchOp>
+class ScalarBasePowLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
 
   LogicalResult
-  matchAndRewrite(Torch::AtenPowScalarOp op, OpAdaptor adaptor,
+  matchAndRewrite(TorchOp op, typename Base::OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    constexpr bool tensorBase =
+        std::is_same_v<TorchOp, Torch::AtenPowTensorTensorOp>;
     Value exponent = adaptor.getExponent();
     auto type = dyn_cast<RankedTensorType>(exponent.getType());
     auto resultType =
-        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+        this->getTypeConverter()->template convertType<RankedTensorType>(
+            op.getResult());
+    const bool integerExponent = tensorBase && type &&
+                                 (type.getElementType().isSignlessInteger(32) ||
+                                  type.getElementType().isSignlessInteger(64));
+    if (integerExponent)
+      type = RankedTensorType::get(type.getShape(), rewriter.getF32Type());
     if (!type || type != resultType || !type.hasStaticShape() ||
         type.getRank() > 4 || !type.getElementType().isF32())
       return rewriter.notifyMatchFailure(
           op, "requires a static FP32 exponent tensor");
 
-    int64_t integer;
     double base;
-    if (matchPattern(op.getSelf(), Torch::m_TorchConstantInt(&integer)))
-      base = static_cast<double>(integer);
-    else if (!matchPattern(op.getSelf(), Torch::m_TorchConstantFloat(&base)))
-      return rewriter.notifyMatchFailure(op, "requires a constant scalar base");
+    if constexpr (tensorBase) {
+      auto literal =
+          op.getSelf().template getDefiningOp<Torch::ValueTensorLiteralOp>();
+      auto values = literal ? dyn_cast<DenseFPElementsAttr>(literal.getValue())
+                            : DenseFPElementsAttr();
+      if (!values || !values.isSplat() || values.getType().getRank() != 0 ||
+          !values.getElementType().isF32())
+        return rewriter.notifyMatchFailure(
+            op, "requires a rank-0 FP32 literal base");
+      base = values.template getSplatValue<APFloat>().convertToDouble();
+    } else {
+      int64_t integer;
+      if (matchPattern(op.getSelf(), Torch::m_TorchConstantInt(&integer)))
+        base = static_cast<double>(integer);
+      else if (!matchPattern(op.getSelf(), Torch::m_TorchConstantFloat(&base)))
+        return rewriter.notifyMatchFailure(op,
+                                           "requires a constant scalar base");
+    }
     const float floatBase = static_cast<float>(base);
     if (!std::isfinite(floatBase) || floatBase <= 0.0f)
       return rewriter.notifyMatchFailure(op, "requires a positive finite base");
 
     // hip.pow only takes an attribute exponent, so a tensor exponent is
-    // lowered as exp(x * log(b)). That is exact only for power-of-two bases
-    // (log(b) is then a single multiple of ln 2 in the exponent's range). For
-    // other bases the rounded product can push a finite result past the FP32
-    // exp overflow threshold (10 ** 38.53 becomes inf), so they are declined
-    // until a scalar-base power exists. A base of one is folded to ones
-    // instead because pow(1, NaN) is 1 in PyTorch while exp(NaN * log(1)) is
-    // NaN; the fold is exact for every exponent.
+    // lowered as exp(x * log(b)). For a power-of-two base that is exact in the
+    // exponent's range. For other bases the rounded product can push a finite
+    // result past the FP32 exp overflow threshold (10 ** 38.53 becomes inf), so
+    // they take b ** x == (exp(x * log(b) / 2)) ** 2 instead: the root is
+    // finite whenever the result is, and only the final product can overflow,
+    // as the result itself does. A base of one is folded to ones instead
+    // because pow(1, NaN) is 1 in PyTorch while exp(NaN * log(1)) is NaN; the
+    // fold is exact for every exponent.
     int baseExponent;
-    if (std::frexp(floatBase, &baseExponent) != 0.5f)
-      return rewriter.notifyMatchFailure(op,
-                                         "requires a power-of-two scalar base");
+    const bool powerOfTwo = std::frexp(floatBase, &baseExponent) == 0.5f;
     if (floatBase == 1.0f) {
       rewriter.replaceOpWithNewOp<hip::ConstantOp>(
           op, type,
@@ -689,9 +877,21 @@ class ScalarBasePowLowering
     Value context = *ctxOrFailure;
     Location loc = op.getLoc();
     auto f32 = type.getElementType();
+    if (integerExponent)
+      exponent =
+          hip::CastOp::create(
+              rewriter, loc, context, exponent,
+              tensor::EmptyOp::create(
+                  rewriter, loc,
+                  cast<RankedTensorType>(exponent.getType()).getShape(), f32),
+              rewriter.getI64IntegerAttr(hip::pytorch::kCastFloat32))
+              ->getResult(0);
     auto scalarType = RankedTensorType::get({}, f32);
-    auto logarithm = DenseElementsAttr::get(
-        scalarType, rewriter.getF32FloatAttr(std::log(floatBase)));
+    const float logOfBase =
+        powerOfTwo ? std::log(floatBase)
+                   : static_cast<float>(std::log(double{floatBase}) / 2);
+    auto logarithm =
+        DenseElementsAttr::get(scalarType, rewriter.getF32FloatAttr(logOfBase));
     Value logged = hip::ConstantOp::create(rewriter, loc, scalarType, logarithm)
                        ->getResult(0);
     Value productInit =
@@ -701,7 +901,16 @@ class ScalarBasePowLowering
     Value output = tensor::EmptyOp::create(rewriter, loc, type.getShape(), f32);
     auto result = hip::ExpOp::create(rewriter, loc, type, context,
                                      product->getResult(0), output);
-    rewriter.replaceOp(op, result->getResult(0));
+    if (powerOfTwo) {
+      rewriter.replaceOp(op, result->getResult(0));
+      return success();
+    }
+    Value squareInit =
+        tensor::EmptyOp::create(rewriter, loc, type.getShape(), f32);
+    auto square =
+        hip::MulOp::create(rewriter, loc, context, result->getResult(0),
+                           result->getResult(0), squareInit);
+    rewriter.replaceOp(op, square->getResult(0));
     return success();
   }
 };
@@ -719,8 +928,11 @@ class TensorBasePowLowering : public OpConversionPattern<TorchOp> {
     auto result =
         this->getTypeConverter()->template convertType<RankedTensorType>(
             op.getResult());
+    constexpr bool scalarExponent =
+        std::is_same_v<TorchOp, Torch::AtenPowTensorScalarOp>;
     if (!type || type != result || !type.hasStaticShape() ||
-        !type.getElementType().isF32() ||
+        !(type.getElementType().isF32() ||
+          (scalarExponent && type.getElementType().isF16())) ||
         llvm::any_of(type.getShape(),
                      [](int64_t extent) { return extent <= 0; }))
       return rewriter.notifyMatchFailure(
@@ -758,12 +970,34 @@ class TensorBasePowLowering : public OpConversionPattern<TorchOp> {
       return failure();
     Value context = *ctxOrFailure;
     Location loc = op.getLoc();
+    // An FP16 base is raised in FP32 and rounded once, as the cube in the
+    // tanh approximation of GELU is.
+    const bool half = type.getElementType().isF16();
+    auto convert = [&](Value value, Type element, int64_t code) -> Value {
+      return hip::CastOp::create(
+                 rewriter, loc, context, value,
+                 tensor::EmptyOp::create(
+                     rewriter, loc,
+                     cast<RankedTensorType>(value.getType()).getShape(),
+                     element),
+                 rewriter.getI64IntegerAttr(code))
+          ->getResult(0);
+    };
+    if (half)
+      input = convert(input, rewriter.getF32Type(), hip::pytorch::kCastFloat32);
+    auto computeType =
+        half ? RankedTensorType::get(type.getShape(), rewriter.getF32Type())
+             : type;
     Value output = tensor::EmptyOp::create(rewriter, loc, type.getShape(),
-                                           type.getElementType());
+                                           computeType.getElementType());
     auto lowered =
-        hip::PowOp::create(rewriter, loc, TypeRange{type}, context, input,
-                           output, rewriter.getF64FloatAttr(exponent));
-    rewriter.replaceOp(op, lowered->getResults());
+        hip::PowOp::create(rewriter, loc, TypeRange{computeType}, context,
+                           input, output, rewriter.getF64FloatAttr(exponent));
+    Value powered = lowered->getResult(0);
+    if (half)
+      powered =
+          convert(powered, rewriter.getF16Type(), hip::pytorch::kCastFloat16);
+    rewriter.replaceOp(op, powered);
     return success();
   }
 };
@@ -886,5 +1120,7 @@ void hip::pytorch::populateArithmeticPatterns(RewritePatternSet &patterns,
                UnaryLowering<Torch::AtenErfOp, hip::ErfOp>,
                UnaryLowering<Torch::AtenNegOp, hip::NegOp>, GeluLowering,
                RsqrtLowering, WhereLowering, DivFloorLowering,
-               ScalarBasePowLowering>(converter, patterns.getContext());
+               ScalarBasePowLowering<Torch::AtenPowScalarOp>,
+               ScalarBasePowLowering<Torch::AtenPowTensorTensorOp>>(
+      converter, patterns.getContext());
 }
