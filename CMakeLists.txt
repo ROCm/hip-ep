@@ -30,6 +30,14 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# The Loom compiler backend for hip.matmul_packed
+# (docs/design/packed-matmul-loom-backend.md). Needs a toolchain built by
+# lib/Loom/Toolchain/build_toolchain.py.
+option(HIP_EP_ENABLE_LOOM "Compile packed matmuls with the Loom backend" OFF)
+if(HIP_EP_ENABLE_LOOM AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  message(FATAL_ERROR "HIP_EP_ENABLE_LOOM requires Linux (ROCr)")
+endif()
+
 # Compile the experimental implementation; runtime dispatch remains opt-in.
 option(HIP_EP_ENABLE_TURBOQUANT "Build TurboQuant KV kernels (runtime opt-in)" ON)
 if(HIP_EP_ENABLE_TURBOQUANT)
@@ -114,6 +122,12 @@ if(MSVC)
 endif()
 
 option(BUILD_MOCK_RUNTIME "Build mock runtime (no GPU required)" ON)
+# Loom's launcher reads the GPU through ROCr and runs only in the real runtime.
+if(HIP_EP_ENABLE_LOOM AND BUILD_MOCK_RUNTIME)
+  message(FATAL_ERROR
+    "HIP_EP_ENABLE_LOOM requires the real runtime: set BUILD_MOCK_RUNTIME=OFF "
+    "(build.py does so when it has a HIP architecture)")
+endif()
 # Build the REAL runtime without the vendor BLAS backend (hipBLASLt).
 # The hipBLASLt-backed op wrappers compile to error-returning stubs that
 # preserve their ABI, and the model link + package discovery drop that library.

@@ -288,6 +288,7 @@ populateLoweringPatterns(LLVMTypeConverter &typeConverter,
   populateCausalConvWithStateLoweringPatterns(typeConverter, patterns);
   populateNGramHashMappingLoweringPatterns(typeConverter, patterns);
   populateWhereLoweringPatterns(typeConverter, patterns);
+  populateBitwiseLoweringPatterns(typeConverter, patterns);
   populateEqualLoweringPatterns(typeConverter, patterns);
   populateOrLoweringPatterns(typeConverter, patterns);
   populateAndLoweringPatterns(typeConverter, patterns);
@@ -314,6 +315,7 @@ populateLoweringPatterns(LLVMTypeConverter &typeConverter,
   populateRoiAlignLoweringPatterns(typeConverter, patterns);
   populateGlobalPoolLoweringPatterns(typeConverter, patterns);
   populateQElementwiseLoweringPatterns(typeConverter, patterns);
+  populateReduceProductLoweringPatterns(typeConverter, patterns);
   populateQMatMulLoweringPatterns(typeConverter, patterns);
   populateQGemmLoweringPatterns(typeConverter, patterns);
   populateQConvLoweringPatterns(typeConverter, patterns);

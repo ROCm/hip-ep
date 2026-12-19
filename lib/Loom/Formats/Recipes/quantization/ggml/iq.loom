@@ -1,0 +1,492 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// IQ lookup tables are immutable bytes extracted from the pinned GGML tables.
+// Field extraction is authored here; table data never becomes instruction trees.
+// Each decoder reads one element e from a complete packed block supplied by its caller.
+// IQ1, IQ2 and IQ3 blocks contain 256 weights. IQ4_NL contains 32; IQ4_XS contains 256.
+// The caller supplies the correct block extent and the configured codebook bytes.
+// The semantic adapter rejects unsupported layouts before native preparation.
+//
+// Field helpers return table coordinates and scale/sign information without a final weight load.
+// Scalar decoders load that weight and reconstruct its value in F32.
+// Matmul cores own subsequent operand rounding, dot order and any deferred-scale permission.
+// These helpers have no launch geometry, workgroup storage, synchronization or output writes.
+config.decl @gguf.table.ksigns_iq2xs : index
+config.decl @gguf.table.iq2xxs_grid : index
+config.decl @gguf.table.iq2xs_grid : index
+config.decl @gguf.table.iq2s_grid : index
+config.decl @gguf.table.iq3xxs_grid : index
+config.decl @gguf.table.iq3s_grid : index
+config.decl @gguf.table.iq1s_grid : index
+config.decl @gguf.table.kvalues_iq4nl : index
+func.decl @hip_u8(%s: index, %b: view<[%s]xi8>, %i: index) -> (index)
+func.decl @hip_u16(%s: index, %b: view<[%s]xi8>, %i: index) -> (index)
+func.decl @hip_u32(%s: index, %b: view<[%s]xi8>, %i: index) -> (i32)
+func.decl @hip_bits32(i32, index, index) -> (index)
+func.decl @hip_f16(%s: index, %b: view<[%s]xi8>, %i: index) -> (f32)
+func.decl @hip_f16_bits(index) -> (f32)
+func.decl @hip_float(index) -> (f32)
+func.decl @hip_signed_byte(index) -> (index)
+func.decl @hip_bits(index, index, index) -> (index)
+func.decl @hip_nibble(%s: index, %b: view<[%s]xi8>, %offset: index, %e: index) -> (index)
+
+// Reconstruct the eighth sign so the eight-bit mask has even parity.
+// Callers supply the seven stored bits, in the range 0 through 127.
+func.def public inline @hip_iq_even_parity_signs(%code: index) -> (index) {
+  %one = index.constant 1 : index
+  %seven = index.constant 7 : index
+  %count = index.ctpopi %code : index
+  %parity = index.andi %count, %one : index
+  %high_sign = index.shli %parity, %seven : index
+  %signs = index.ori %code, %high_sign : index
+  func.return %signs : index
+}
+
+// Unscaled codebook magnitudes are unsigned bytes widened exactly to F32.
+// Their sign bit is zero; copying the selected sign also preserves signed zero.
+// Scaled values can be negative and must continue to use hip_iq_sign below.
+// The caller supplies lane 0..7. Its sign bit moves to bit 31 of sign_source.
+// copysign copies that bit into the nonnegative magnitude without changing its remaining bits.
+func.def public inline @hip_iq_sign_unscaled(%magnitude: f32, %signs: index,
+    %lane: index) -> (f32) {
+  %sign_word = index.cast %signs : index to i32
+  %sign_lane = index.cast %lane : index to i32
+  %last_bit = scalar.constant 31 : i32
+  %shift = scalar.subi %last_bit, %sign_lane : i32
+  %shifted = scalar.shli %sign_word, %shift : i32
+  %sign_source = scalar.bitcast %shifted : i32 to f32
+  %result = scalar.copysignf %magnitude, %sign_source : f32
+  func.return %result : f32
+}
+
+// Apply a sign to an already decoded IQ magnitude. For finite weights, flipping
+// the F32 sign bit replaces multiplication by +/-1 exactly, including signed zero.
+func.def public inline @hip_iq_sign(%value: f32, %signs: index, %lane: index) -> (f32) {
+  // Move the requested bit directly to bit 31. IQ callers select lanes 0..7
+  // from one sign byte; the mask discards the other bits of that byte.
+  %sign_word = index.cast %signs : index to i32
+  %sign_lane = index.cast %lane : index to i32
+  %last_bit = scalar.constant 31 : i32
+  %sign_mask = scalar.constant -2147483648 : i32
+  %shift = scalar.subi %last_bit, %sign_lane : i32
+  %shifted = scalar.shli %sign_word, %shift : i32
+  %mask = scalar.andi %shifted, %sign_mask : i32
+  %bits = scalar.bitcast %value : f32 to i32
+  %signed = scalar.xori %bits, %mask : i32
+  %result = scalar.bitcast %signed : i32 to f32
+  func.return %result : f32
+}
+
+// IQ2_XXS and IQ3_XXS share the packed scale/sign word. IQ3 uses two four-value
+// grid indices in place of each IQ2 eight-value index and a half-scale factor.
+// The caller can retain the block scale across several packets.
+// Sign and local scale fields still come from the K32 group that contains e.
+// IQ2_XXS has 66 bytes: F16 d and eight interleaved eight-byte group headers.
+// IQ3_XXS has 98 bytes: F16 d, 64 grid indices, then eight four-byte sign/scale words.
+// Each sign/scale word holds four seven-bit sign codes and one four-bit scale code s.
+// The sign table expands each code into eight signs with even parity.
+// The group scale is (d * (s + 0.5)) * fraction in the written F32 order.
+// fraction is 0.25 for IQ2_XXS and 0.5 for IQ3_XXS.
+// Return the selected magnitude byte's table offset, group scale, sign mask and octet lane.
+func.def public inline @hip_iq_xxs_fields_cached(%s: index, %b: view<[%s]xi8>, %e: index,
+    %ts: index, %tables: view<[%ts]xi8>, %three: i1, %use_cached_scale: i1, %cached_scale: f32) -> (index, f32, index, index) {
+  %c0 = index.constant 0 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c6 = index.constant 6 : index
+  %c7 = index.constant 7 : index
+  %c8 = index.constant 8 : index
+  %c15 = index.constant 15 : index
+  %c28 = index.constant 28 : index
+  %c32 = index.constant 32 : index
+  %c66 = index.constant 66 : index
+  %c127 = index.constant 127 : index
+  %group = index.div %e, %c32 : index
+  %within = index.rem %e, %c32 : index
+  %packet = index.div %within, %c8 : index
+  %lane = index.rem %e, %c8 : index
+  %ai = scf.if %three -> (index) {
+    %i = index.madd %group, %c4, %c66 : index
+    scf.yield %i : index
+  } else {
+    %i = index.madd %group, %c8, %c6 : index
+    scf.yield %i : index
+  }
+  %a = func.call @hip_u32(%s, %b, %ai) : (index, view<[%s]xi8>, index) -> (i32)
+  %sign_shift = index.mul %packet, %c7 : index
+  %sign_code = func.call @hip_bits32(%a, %sign_shift, %c127) : (i32, index, index) -> (index)
+  %sign_offset = config.get @gguf.table.ksigns_iq2xs : index
+  %sign_i = index.add %sign_offset, %sign_code : index
+  %signs = func.call @hip_u8(%ts, %tables, %sign_i) : (index, view<[%ts]xi8>, index) -> (index)
+  %index_offset = scf.if %three -> (index) {
+    %half = index.div %lane, %c4 : index
+    %v = index.madd %packet, %c2, %half : index
+    scf.yield %v : index
+  } else { scf.yield %packet : index }
+  %index0 = index.madd %group, %c8, %index_offset : index
+  %index_i = index.add %index0, %c2 : index
+  %grid_index = func.call @hip_u8(%s, %b, %index_i) : (index, view<[%s]xi8>, index) -> (index)
+  %grid_i = scf.if %three -> (index) {
+    %start = config.get @gguf.table.iq3xxs_grid : index
+    %j = index.rem %lane, %c4 : index
+    %offset = index.madd %grid_index, %c4, %j : index
+    %i = index.add %start, %offset : index
+    scf.yield %i : index
+  } else {
+    %start = config.get @gguf.table.iq2xxs_grid : index
+    %offset = index.madd %grid_index, %c8, %lane : index
+    %i = index.add %start, %offset : index
+    scf.yield %i : index
+  }
+  %scale = func.call @hip_bits32(%a, %c28, %c15) : (i32, index, index) -> (index)
+  %sf = func.call @hip_float(%scale) : (index) -> (f32)
+  %half = scalar.constant 0.5 : f32
+  %quarter = scalar.constant 0.25 : f32
+  %fraction = scf.if %three -> (f32) { scf.yield %half : f32 } else { scf.yield %quarter : f32 }
+  %biased = scalar.addf %half, %sf : f32
+  // The flag is fixed by each caller and disappears during specialization.
+  %d = scf.if %use_cached_scale -> (f32) {
+    scf.yield %cached_scale : f32
+  } else {
+    %value = func.call @hip_f16(%s, %b, %c0) : (index, view<[%s]xi8>, index) -> (f32)
+    scf.yield %value : f32
+  }
+  %scaled = scalar.mulf %d, %biased : f32
+  %db = scalar.mulf %scaled, %fraction : f32
+  func.return %grid_i, %db, %signs, %lane : index, f32, index, index
+}
+// Use the same field decoder when the caller has no cached block scale.
+func.def public inline @hip_iq_xxs_fields(%s: index, %b: view<[%s]xi8>, %e: index,
+    %ts: index, %tables: view<[%ts]xi8>, %three: i1) -> (index, f32, index, index) {
+  %use_cached_scale = scalar.constant false : i1
+  %unused_scale = scalar.constant 0.0 : f32
+  %grid_i, %db, %signs, %lane = func.call @hip_iq_xxs_fields_cached(%s, %b, %e, %ts, %tables, %three, %use_cached_scale, %unused_scale) : (index, view<[%s]xi8>, index, index, view<[%ts]xi8>, i1, i1, f32) -> (index, f32, index, index)
+  func.return %grid_i, %db, %signs, %lane : index, f32, index, index
+}
+
+// Load the unsigned magnitude byte, multiply by the group scale, then apply its sign.
+// Keep this multiplication in F32. This scalar decoder does not defer the scale.
+func.def public inline @hip_decode_iq_xxs(%s: index, %b: view<[%s]xi8>, %e: index,
+    %ts: index, %tables: view<[%ts]xi8>, %three: i1) -> (f32) {
+  %grid_i, %db, %signs, %lane = func.call @hip_iq_xxs_fields(%s, %b, %e, %ts, %tables, %three) : (index, view<[%s]xi8>, index, index, view<[%ts]xi8>, i1) -> (index, f32, index, index)
+  %grid = func.call @hip_u8(%ts, %tables, %grid_i) : (index, view<[%ts]xi8>, index) -> (index)
+  %gf = func.call @hip_float(%grid) : (index) -> (f32)
+  %value = scalar.mulf %db, %gf : f32
+  %result = func.call @hip_iq_sign(%value, %signs, %lane) : (f32, index, index) -> (f32)
+  func.return %result : f32
+}
+
+// Share field extraction between scalar and packet decoders.
+// False small selects IQ2_XS: 74 bytes with a nine-bit grid index and seven-bit sign code per octet.
+// True small selects IQ2_S: 82 bytes with an eight-bit low index and two high-index bits per octet.
+// IQ2_S stores all eight signs directly. IQ2_XS expands its sign code through the parity table.
+// Both formats have one scale byte per 32 weights, with one nibble per 16 weights.
+// Reconstruct the group scale as (d * (nibble + 0.5)) * 0.25 in F32.
+// Grid indices are 0..511 for IQ2_XS and 0..1023 for IQ2_S; each entry has eight bytes.
+// Return the selected magnitude byte's table offset, group scale, sign mask and octet lane.
+func.def public inline @hip_iq2_xs_s_fields(%s: index, %b: view<[%s]xi8>, %e: index,
+    %ts: index, %tables: view<[%ts]xi8>, %small: i1) -> (index, f32, index, index) {
+  %c0 = index.constant 0 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c9 = index.constant 9 : index
+  %c15 = index.constant 15 : index
+  %c32 = index.constant 32 : index
+  %c34 = index.constant 34 : index
+  %c66 = index.constant 66 : index
+  %c74 = index.constant 74 : index
+  %c256 = index.constant 256 : index
+  %c511 = index.constant 511 : index
+  %group = index.div %e, %c32 : index
+  %within = index.rem %e, %c32 : index
+  %packet = index.div %within, %c8 : index
+  %lane = index.rem %e, %c8 : index
+  %grid_index, %signs = scf.if %small -> (index, index) {
+    %q0 = index.madd %group, %c4, %packet : index
+    %qi = index.add %q0, %c2 : index
+    %lo = func.call @hip_u8(%s, %b, %qi) : (index, view<[%s]xi8>, index) -> (index)
+    %hi_index = index.add %group, %c66 : index
+    %hr = func.call @hip_u8(%s, %b, %hi_index) : (index, view<[%s]xi8>, index) -> (index)
+    %shift = index.mul %packet, %c2 : index
+    %hi = func.call @hip_bits(%hr, %shift, %c3) : (index, index, index) -> (index)
+    %upper = index.mul %hi, %c256 : index
+    %gi = index.add %lo, %upper : index
+    %sign_i = index.add %q0, %c34 : index
+    %sg = func.call @hip_u8(%s, %b, %sign_i) : (index, view<[%s]xi8>, index) -> (index)
+    scf.yield %gi, %sg : index, index
+  } else {
+    %p2 = index.mul %packet, %c2 : index
+    %q0 = index.madd %group, %c8, %p2 : index
+    %qi = index.add %q0, %c2 : index
+    %raw = func.call @hip_u16(%s, %b, %qi) : (index, view<[%s]xi8>, index) -> (index)
+    %gi = index.andi %raw, %c511 : index
+    %sg_code = index.shrui %raw, %c9 : index
+    %sign_offset = config.get @gguf.table.ksigns_iq2xs : index
+    %sign_i = index.add %sign_offset, %sg_code : index
+    %sg = func.call @hip_u8(%ts, %tables, %sign_i) : (index, view<[%ts]xi8>, index) -> (index)
+    scf.yield %gi, %sg : index, index
+  }
+  %soffset = scf.if %small -> (index) { scf.yield %c74 : index } else { scf.yield %c66 : index }
+  %si = index.add %soffset, %group : index
+  %sr = func.call @hip_u8(%s, %b, %si) : (index, view<[%s]xi8>, index) -> (index)
+  %sp = index.div %packet, %c2 : index
+  %shift = index.mul %sp, %c4 : index
+  %scale = func.call @hip_bits(%sr, %shift, %c15) : (index, index, index) -> (index)
+  %grid_base = scf.if %small -> (index) {
+    %v = config.get @gguf.table.iq2s_grid : index
+    scf.yield %v : index
+  } else {
+    %v = config.get @gguf.table.iq2xs_grid : index
+    scf.yield %v : index
+  }
+  %grid_offset = index.madd %grid_index, %c8, %lane : index
+  %grid_i = index.add %grid_base, %grid_offset : index
+  %sf = func.call @hip_float(%scale) : (index) -> (f32)
+  %half = scalar.constant 0.5 : f32
+  %quarter = scalar.constant 0.25 : f32
+  %biased = scalar.addf %half, %sf : f32
+  %d = func.call @hip_f16(%s, %b, %c0) : (index, view<[%s]xi8>, index) -> (f32)
+  %scaled = scalar.mulf %d, %biased : f32
+  %db = scalar.mulf %scaled, %quarter : f32
+  func.return %grid_i, %db, %signs, %lane : index, f32, index, index
+}
+
+// Reconstruct one F32 weight from the shared fields, then apply its stored sign.
+func.def public inline @hip_decode_iq2_xs_s(%s: index, %b: view<[%s]xi8>, %e: index,
+    %ts: index, %tables: view<[%ts]xi8>, %small: i1) -> (f32) {
+  %grid_i, %db, %signs, %lane = func.call @hip_iq2_xs_s_fields(%s, %b, %e, %ts, %tables, %small) : (index, view<[%s]xi8>, index, index, view<[%ts]xi8>, i1) -> (index, f32, index, index)
+  %grid = func.call @hip_u8(%ts, %tables, %grid_i) : (index, view<[%ts]xi8>, index) -> (index)
+  %gf = func.call @hip_float(%grid) : (index) -> (f32)
+  %value = scalar.mulf %db, %gf : f32
+  %result = func.call @hip_iq_sign(%value, %signs, %lane) : (f32, index, index) -> (f32)
+  func.return %result : f32
+}
+
+// IQ3_S uses 110 bytes: F16 d, 64 low-index bytes, eight high-index bytes,
+// 32 sign bytes, and four scale bytes.
+// Each four-weight entry uses a nine-bit grid index. The codebook contains 512 four-byte entries.
+// Each octet has eight explicit signs. Each 32-weight group has a four-bit scale s.
+// Reconstruct the group scale d * (2*s + 1) in F32.
+// Return the magnitude byte's table offset, scale, sign mask and octet lane.
+func.def public inline @hip_iq3_s_fields(%s: index, %b: view<[%s]xi8>, %e: index,
+    %ts: index, %tables: view<[%ts]xi8>) -> (index, f32, index, index) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c15 = index.constant 15 : index
+  %c32 = index.constant 32 : index
+  %c66 = index.constant 66 : index
+  %c74 = index.constant 74 : index
+  %c106 = index.constant 106 : index
+  %c256 = index.constant 256 : index
+  %group = index.div %e, %c32 : index
+  %within = index.rem %e, %c32 : index
+  %packet = index.div %within, %c4 : index
+  %lane = index.rem %e, %c8 : index
+  %q0 = index.madd %group, %c8, %packet : index
+  %qi = index.add %q0, %c2 : index
+  %lo = func.call @hip_u8(%s, %b, %qi) : (index, view<[%s]xi8>, index) -> (index)
+  %hi_index = index.add %group, %c66 : index
+  %hr = func.call @hip_u8(%s, %b, %hi_index) : (index, view<[%s]xi8>, index) -> (index)
+  %hi = func.call @hip_bits(%hr, %packet, %c1) : (index, index, index) -> (index)
+  %upper = index.mul %hi, %c256 : index
+  %grid_index = index.add %lo, %upper : index
+  %octet = index.div %within, %c8 : index
+  %sign0 = index.madd %group, %c4, %octet : index
+  %sign_i = index.add %sign0, %c74 : index
+  %signs = func.call @hip_u8(%s, %b, %sign_i) : (index, view<[%s]xi8>, index) -> (index)
+  %sbyte = index.div %group, %c2 : index
+  %si = index.add %sbyte, %c106 : index
+  %sr = func.call @hip_u8(%s, %b, %si) : (index, view<[%s]xi8>, index) -> (index)
+  %splane = index.rem %group, %c2 : index
+  %sshift = index.mul %splane, %c4 : index
+  %scale = func.call @hip_bits(%sr, %sshift, %c15) : (index, index, index) -> (index)
+  %odd_scale = index.madd %scale, %c2, %c1 : index
+  %grid_base = config.get @gguf.table.iq3s_grid : index
+  %j = index.rem %lane, %c4 : index
+  %grid_offset = index.madd %grid_index, %c4, %j : index
+  %grid_i = index.add %grid_base, %grid_offset : index
+  %sf = func.call @hip_float(%odd_scale) : (index) -> (f32)
+  %d = func.call @hip_f16(%s, %b, %c0) : (index, view<[%s]xi8>, index) -> (f32)
+  %db = scalar.mulf %d, %sf : f32
+  func.return %grid_i, %db, %signs, %lane : index, f32, index, index
+}
+
+// Multiply the unsigned magnitude by the group scale in F32, then apply the octet sign.
+func.def public inline @hip_decode_iq3_s(%s: index, %b: view<[%s]xi8>, %e: index,
+    %ts: index, %tables: view<[%ts]xi8>) -> (f32) {
+  %grid_i, %db, %signs, %lane = func.call @hip_iq3_s_fields(%s, %b, %e, %ts, %tables) : (index, view<[%s]xi8>, index, index, view<[%ts]xi8>) -> (index, f32, index, index)
+  %grid = func.call @hip_u8(%ts, %tables, %grid_i) : (index, view<[%ts]xi8>, index) -> (index)
+  %gf = func.call @hip_float(%grid) : (index) -> (f32)
+  %value = scalar.mulf %db, %gf : f32
+  %result = func.call @hip_iq_sign(%value, %signs, %lane) : (f32, index, index) -> (f32)
+  func.return %result : f32
+}
+
+// False medium selects IQ1_S: 50 bytes with F16 d, 32 low-index bytes and eight u16 headers.
+// Each IQ1_S header contains four three-bit high indices, a three-bit scale and one delta bit.
+// Its 32-weight group shares the scale and delta.
+// True medium selects IQ1_M: 56 bytes with 32 low-index bytes, sixteen header bytes and eight scale bytes.
+// IQ1_M uses one delta per octet and one three-bit scale per sixteen weights.
+// Recover its F16 d from the high nibble of four little-endian scale words.
+// Those nibbles occupy disjoint bit positions; their addition is exact.
+//
+// Combine eight low-index bits and three high-index bits to select one of 2048 eight-byte entries.
+// The group scale is d * (2*scale + 1) in F32. The delta is +0.125 or -0.125.
+// Return the entry's table offset, scale, delta and lane within that entry.
+func.def public inline @hip_iq1_fields(%s: index, %b: view<[%s]xi8>, %e: index,
+    %ts: index, %tables: view<[%ts]xi8>, %medium: i1) -> (index, f32, f32, index) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c6 = index.constant 6 : index
+  %c7 = index.constant 7 : index
+  %c8 = index.constant 8 : index
+  %c12 = index.constant 12 : index
+  %c15 = index.constant 15 : index
+  %c32 = index.constant 32 : index
+  %c34 = index.constant 34 : index
+  %c48 = index.constant 48 : index
+  %c50 = index.constant 50 : index
+  %c52 = index.constant 52 : index
+  %c54 = index.constant 54 : index
+  %c240 = index.constant 240 : index
+  %c256 = index.constant 256 : index
+  %c3840 = index.constant 3840 : index
+  %c61440 = index.constant 61440 : index
+  %group = index.div %e, %c32 : index
+  %within = index.rem %e, %c32 : index
+  %packet = index.div %within, %c8 : index
+  %lane = index.rem %e, %c8 : index
+  %d, %scale, %high, %delta_bit, %qi = scf.if %medium -> (f32, index, index, index, index) {
+    %s0 = func.call @hip_u16(%s, %b, %c48) : (index, view<[%s]xi8>, index) -> (index)
+    %s1 = func.call @hip_u16(%s, %b, %c50) : (index, view<[%s]xi8>, index) -> (index)
+    %s2 = func.call @hip_u16(%s, %b, %c52) : (index, view<[%s]xi8>, index) -> (index)
+    %s3 = func.call @hip_u16(%s, %b, %c54) : (index, view<[%s]xi8>, index) -> (index)
+    %d0 = index.shrui %s0, %c12 : index
+    %d1 = func.call @hip_bits(%s1, %c8, %c240) : (index, index, index) -> (index)
+    %d2 = func.call @hip_bits(%s2, %c4, %c3840) : (index, index, index) -> (index)
+    %d3 = index.andi %s3, %c61440 : index
+    %d01 = index.add %d0, %d1 : index
+    %d23 = index.add %d2, %d3 : index
+    %bits = index.add %d01, %d23 : index
+    %dv = func.call @hip_f16_bits(%bits) : (index) -> (f32)
+    %pair = index.div %packet, %c2 : index
+    %h0 = index.madd %group, %c2, %pair : index
+    %hi_index = index.add %h0, %c32 : index
+    %hr = func.call @hip_u8(%s, %b, %hi_index) : (index, view<[%s]xi8>, index) -> (index)
+    %hplane = index.rem %packet, %c2 : index
+    %shift = index.mul %hplane, %c4 : index
+    %hv = func.call @hip_bits(%hr, %shift, %c7) : (index, index, index) -> (index)
+    %dshift = index.add %shift, %c3 : index
+    %delta = func.call @hip_bits(%hr, %dshift, %c1) : (index, index, index) -> (index)
+    %sgroup = index.div %group, %c2 : index
+    %si = index.madd %sgroup, %c2, %c48 : index
+    %sr = func.call @hip_u16(%s, %b, %si) : (index, view<[%s]xi8>, index) -> (index)
+    %splane = index.rem %group, %c2 : index
+    %pairshift = index.mul %pair, %c3 : index
+    %sshift = index.madd %splane, %c6, %pairshift : index
+    %sv = func.call @hip_bits(%sr, %sshift, %c7) : (index, index, index) -> (index)
+    %qv = index.madd %group, %c4, %packet : index
+    scf.yield %dv, %sv, %hv, %delta, %qv : f32, index, index, index, index
+  } else {
+    %dv = func.call @hip_f16(%s, %b, %c0) : (index, view<[%s]xi8>, index) -> (f32)
+    %hi_index = index.madd %group, %c2, %c34 : index
+    %hr = func.call @hip_u16(%s, %b, %hi_index) : (index, view<[%s]xi8>, index) -> (index)
+    %shift = index.mul %packet, %c3 : index
+    %hv = func.call @hip_bits(%hr, %shift, %c7) : (index, index, index) -> (index)
+    %sv = func.call @hip_bits(%hr, %c12, %c7) : (index, index, index) -> (index)
+    %delta = func.call @hip_bits(%hr, %c15, %c1) : (index, index, index) -> (index)
+    %q0 = index.madd %group, %c4, %packet : index
+    %qv = index.add %q0, %c2 : index
+    scf.yield %dv, %sv, %hv, %delta, %qv : f32, index, index, index, index
+  }
+  %lo = func.call @hip_u8(%s, %b, %qi) : (index, view<[%s]xi8>, index) -> (index)
+  %upper = index.mul %high, %c256 : index
+  %grid_index = index.add %lo, %upper : index
+  %start = config.get @gguf.table.iq1s_grid : index
+  %grid_entry = index.madd %grid_index, %c8, %start : index
+  %odd_scale = index.madd %scale, %c2, %c1 : index
+  %sf = func.call @hip_float(%odd_scale) : (index) -> (f32)
+  %dl = scalar.mulf %d, %sf : f32
+  %minus = scalar.constant -0.125 : f32
+  %plus = scalar.constant 0.125 : f32
+  %negative = index.cmp eq, %delta_bit, %c1 : index
+  %delta = scf.if %negative -> (f32) { scf.yield %minus : f32 } else { scf.yield %plus : f32 }
+  func.return %grid_entry, %dl, %delta, %lane : index, f32, f32, index
+}
+
+// Treat the canonical grid byte as signed. Add delta before multiplying by the group scale.
+// The returned F32 value includes its scale; the caller applies any later operand rounding.
+func.def public inline @hip_decode_iq1(%s: index, %b: view<[%s]xi8>, %e: index,
+    %ts: index, %tables: view<[%ts]xi8>, %medium: i1) -> (f32) {
+  %grid_entry, %dl, %delta, %lane = func.call @hip_iq1_fields(%s, %b, %e, %ts, %tables, %medium) : (index, view<[%s]xi8>, index, index, view<[%ts]xi8>, i1) -> (index, f32, f32, index)
+  %grid_i = index.add %grid_entry, %lane : index
+  %raw_grid = func.call @hip_u8(%ts, %tables, %grid_i) : (index, view<[%ts]xi8>, index) -> (index)
+  %grid = func.call @hip_signed_byte(%raw_grid) : (index) -> (index)
+  %gf = func.call @hip_float(%grid) : (index) -> (f32)
+  %adjusted = scalar.addf %gf, %delta : f32
+  %result = scalar.mulf %dl, %adjusted : f32
+  func.return %result : f32
+}
+
+// False xs selects IQ4_NL: 18 bytes with F16 d and sixteen packed code bytes.
+// True xs selects IQ4_XS: 136 bytes with F16 d, six scale bytes and 128 code bytes.
+// IQ4_XS combines four low-scale bits and two high-scale bits for each 32-weight group.
+// Center that six-bit scale by subtracting 32, then multiply by d in F32.
+// Return the scale, start of the group's sixteen code bytes, and element index within the group.
+func.def public inline @hip_iq4_fields(%s: index, %b: view<[%s]xi8>, %e: index,
+    %xs: i1) -> (f32, index, index) {
+  %c0 = index.constant 0 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c15 = index.constant 15 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %d = func.call @hip_f16(%s, %b, %c0) : (index, view<[%s]xi8>, index) -> (f32)
+  %dl, %offset = scf.if %xs -> (f32, index) {
+    %group = index.div %e, %c32 : index
+    %si0 = index.div %group, %c2 : index
+    %si = index.add %si0, %c4 : index
+    %raw = func.call @hip_u8(%s, %b, %si) : (index, view<[%s]xi8>, index) -> (index)
+    %plane = index.rem %group, %c2 : index
+    %shift = index.mul %plane, %c4 : index
+    %lo = func.call @hip_bits(%raw, %shift, %c15) : (index, index, index) -> (index)
+    %hr = func.call @hip_u16(%s, %b, %c2) : (index, view<[%s]xi8>, index) -> (index)
+    %hshift = index.mul %group, %c2 : index
+    %hi = func.call @hip_bits(%hr, %hshift, %c3) : (index, index, index) -> (index)
+    %upper = index.mul %hi, %c16 : index
+    %unbiased = index.add %lo, %upper : index
+    %scale = index.sub %unbiased, %c32 : index
+    %sf = func.call @hip_float(%scale) : (index) -> (f32)
+    %ds = scalar.mulf %d, %sf : f32
+    %qi = index.madd %group, %c16, %c8 : index
+    scf.yield %ds, %qi : f32, index
+  } else { scf.yield %d, %c2 : f32, index }
+  %within = index.rem %e, %c32 : index
+  func.return %dl, %offset, %within : f32, index, index
+}
+
+// A four-bit code selects one of sixteen signed nonlinear values.
+// Interpret the table byte as signed and multiply it by the group scale in F32.
+func.def public inline @hip_decode_iq4(%s: index, %b: view<[%s]xi8>, %e: index,
+    %ts: index, %tables: view<[%ts]xi8>, %xs: i1) -> (f32) {
+  %dl, %offset, %within = func.call @hip_iq4_fields(%s, %b, %e, %xs) : (index, view<[%s]xi8>, index, i1) -> (f32, index, index)
+  %code = func.call @hip_nibble(%s, %b, %offset, %within) : (index, view<[%s]xi8>, index, index) -> (index)
+  %start = config.get @gguf.table.kvalues_iq4nl : index
+  %i = index.add %start, %code : index
+  %raw = func.call @hip_u8(%ts, %tables, %i) : (index, view<[%ts]xi8>, index) -> (index)
+  %q = func.call @hip_signed_byte(%raw) : (index) -> (index)
+  %qf = func.call @hip_float(%q) : (index) -> (f32)
+  %result = scalar.mulf %dl, %qf : f32
+  func.return %result : f32
+}

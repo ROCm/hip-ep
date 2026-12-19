@@ -75,29 +75,41 @@ weights in any of GGML's block formats but the ternary ones
 the I-quants IQ1_S to IQ4_XS, and Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL and
 MXFP4) or dense F32/F16 (experts: block formats only), F16 KV caches, and the
 operations `lib/HipepBackend/Ops.cpp` lists - `ADD`, `MUL`, `RMS_NORM`,
-`MUL_MAT`, `ROPE` (normal and NEOX, with YaRN), `GLU` (SwiGLU, SWIGLU_OAI,
-GEGLU and GEGLU_ERF, of two operands or the halves of one), `GET_ROWS` (F32 or
-I32, F16 by one vector of indices), `SET_ROWS` (F32 rows into an F16 cache, or an F32 state),
-`FLASH_ATTN_EXT` (masked, with or without attention sinks, head widths 40 to
-128 and 256, on llama.cpp's tile kernel), the views (`VIEW`, `RESHAPE`,
+`MUL_MAT` (by packed, F32, F16 or BF16 weights), `ROPE` (normal, NEOX and
+multi-section, with YaRN), `GLU` (SwiGLU, SWIGLU_OAI, GEGLU and GEGLU_ERF, of
+two operands or the halves of one), `GET_ROWS` (F32 or I32, F16 by one vector
+of indices, or the rows of one packed table, decoded), `SET_ROWS` (F32 rows
+into an F16 cache, or an F32 state), `FLASH_ATTN_EXT` (masked, with or without
+attention sinks, head widths 40 to 128 and 256, on llama.cpp's tile kernel),
+the views (`VIEW`, `RESHAPE`,
 `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`, `SUM_ROWS`,
-`SUB`, `DIV`, `SCALE`, `CLAMP` and `PAD` (zeros; llama.cpp's backend sampling
-pads the logits by a row), the experts' `MUL_MAT_ID` and their biases'
-`ADD_ID`, and sparse attention's `LIGHTNING_INDEXER` (the indexer's scores: two
-products around a ReLU, plus the mask) and `TOP_K_MASK` (a mask that keeps the
-picked blocks' cells, a scatter of the picks into each row), and
+`SUB`, `DIV`, `SCALE` and `CLAMP`, `PAD` (zeros; llama.cpp's backend sampling
+pads the logits by a row) and `REPEAT`, the experts' `MUL_MAT_ID` and their
+biases' `ADD_ID`, sparse attention's `LIGHTNING_INDEXER` (the indexer's scores:
+two products around a ReLU, plus the mask) and `TOP_K_MASK` (a mask that keeps
+the picked blocks' cells, a scatter of the picks into each row), and
 hyper-connections' `DSV4_HC_PRE` and `DSV4_HC_POST` (the streams mixed into a
 block's input and its output back into them, as `hip.hyper_connection_pre_mix`
-and `hip.hyper_connection_post_mix`). Several sequences are taken over one KV
-cache (`-kvu`); a cache of a stream per sequence is refused. Whatever it does
-not compile, ggml-hip runs (`HIPEP_BACKEND_OPS` narrows what it compiles, as a
+and `hip.hyper_connection_post_mix`); and hybrid models' recurrent layers
+(Qwen3.5/3.6): `SSM_CONV`, `GATED_DELTA_NET` (a gate per value head), `UNARY`
+(SiLU, sigmoid, softplus, exp, neg, tanh, abs), `CONT`, `CPY`, `FILL`,
+`CONCAT` and `ARANGE`, their states updated in place. Several sequences are
+taken over one KV cache (`-kvu`); a cache of a stream per sequence is refused.
+With them it takes DFlash speculative decoding (`--spec-type draft-dflash`):
+the target's verifying step, which writes the layers' inputs the draft reads
+into column ranges of one F32 state, and the draft's steps; multi-token
+prediction (`draft-mtp`, the target's own next-token layer); and DFlash2's
+(`draft-dflash2`), whose draft adds token-wise convolutions (`REPEAT`,
+left-padded views) and a selector over the top candidates (rows of packed
+selector embeddings, a batched product). Whatever it does not compile,
+ggml-hip runs (`HIPEP_BACKEND_OPS` narrows what it compiles, as a
 model it takes in part).
 ## The library
 
 | call | |
 |---|---|
 | `hipep_backend_abi_version()` | the header's `HIPEP_BACKEND_ABI_VERSION`, or the backend registers no device |
-| `hipep_backend_open(device, cache_dir)` | a context per HIP device; the cache: `cache_dir`, else `HIPEP_BACKEND_CACHE`, else `~/.cache/hipep` |
+| `hipep_backend_open(device, cache_dir)` | a context per HIP device; the cache: `cache_dir`, else `HIPEP_BACKEND_CACHE`, else `~/.cache/hipep`, with one `device-<hash>` directory per processor, compute-unit count and lowered encodings |
 | `hipep_backend_supports(ctx, node)` | whether it compiles an operation, its sources and what it views |
 | `hipep_backend_find(ctx, split, status)` | code compiled already, here or in the cache, for the split's sizes or with dynamic shapes that fit it; null otherwise, `status` saying why: being compiled (`HIPEP_BACKEND_STATUS_COMPILING`), not compiled (`_NOT_COMPILED`), never from this context (`_REFUSED`), or a description it does not read (`_INVALID`) |
 | `hipep_backend_compile(ctx, split, wait, status)` | the split compiled on this thread (`wait`) or in the background; a split the compiler refused is not tried again, here or in a later process; one whose code could not be made or loaded (the disk, the device's memory) not in this process; find and compile say so (`status`) |
@@ -181,9 +193,21 @@ what it views, depth first), then the node -, and the library checks it;
    written by parts - each a column range of the same rows of one state, the
    ranges side by side across it, nothing else reading the parts - are one
    write of the parts joined (`ggml.concat`), as the state's whole; the
-   state's last write hands it on. A packed
-   weight is a `u8` input of its blocks, which the K-quant kernels read
-   where llama.cpp loaded them.
+   state's last write hands it on. A state leaves as all of it also where
+   that write (`SET_ROWS`, `CPY`) wrote some of it: the code's output is the
+   whole state, at the state's memory. The gated delta rule's kept states,
+   copied into a recurrent state's slots (llama.cpp's speculative decoding
+   keeps one per token it may roll back), are written there by the rule
+   itself (`hip.gated_delta_net_ggml_cache`) rather than after its attention
+   and then copied. A packed
+   weight is a `u8` input of its blocks, which the kernels read where
+   llama.cpp loaded them: the native kernels for the `HIP_KQUANT_FORMATS`
+   formats, and for the block encodings the compiler lowers through
+   `hip.matmul_packed` on this device (`getPackedMatmulEncodings()`), the
+   kernels that compiler backend built. An encoding both read goes to the
+   compiler backend first. `hipep_backend_supports` admits exactly those
+   weight types, and the compiled-graph cache's compiler identity includes
+   the backends' identity and that list.
 
 Which of a split's sizes vary the split alone says (`SplitCompiler.h`). Each
 extent of what it reads, and each length of a view of what it reads that runs
@@ -262,6 +286,17 @@ weight's parts, as views or a one-operand GLU's halves - becomes a projection
 of each range's rows of the weight (`row_offset`), read in place, so no part is
 copied out of the product and the gate-up halves fuse with their GLU
 (`KQuantSwiGluFusion.cpp`).
+
+A view is a strided read of the nearest dense value of its chain, which GGML
+measures its offset from whatever views led to it (`LayoutConversion.cpp`).
+Where its dimensions step along the root's own - a plane of the routes'
+products, a cache's first rows, a row's last columns, a token's row - it is a
+slice of the root, split where a dimension of the view steps inside one of the
+root's (the heads of a row); where its strides nest otherwise (the states a
+scan packs after its rows, read as heads), a slice of the root's elements;
+otherwise (windows that overlap, a transposing read) `hip.strided_gather`
+copies its elements. A start or extent that varies with the request is read
+off the input that carries its symbol.
 
 ## Checking it
 

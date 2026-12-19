@@ -1,0 +1,102 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// Each workgroup handles four output columns of one activation row. M is a
+// launch workload only: changing prefill/decode length reuses the same kernel.
+// A and Y are borrowed ranges; HIP supplies exactly M*K and M*N F16 elements.
+// Per-row views have static K/N extents, so no device-side shape argument or
+// activation conversion buffer is needed. Operand rounding is an independent
+// compile-time policy; products and accumulation use F32.
+// Each wave64 owns one column. The column guard is wave-uniform, and only lane zero writes the F16 result.
+// The tree path uses cores/block_dot.loom and a wave reduction; the ordered path uses only lane zero.
+// Ordered execution visits ascending K with separate F32 product and sum rounding, not fused multiply-add.
+// The caller supplies complete packed blocks and chooses reassociation and operand rounding before compilation.
+// This entry has no shared-memory staging or workgroup barrier. A zero M launch performs no work.
+target.decl @hip_wave64
+func.decl @hip_decode(%format: index, %s: index, %b: view<[%s]xi8>,
+    %e: index, %ts: index, %t: view<[%ts]xi8>) -> (f32)
+func.decl @hip_dot_native_block(%format: index, %k: index, %row: index, %col: index,
+    %lane: index, %wave_width: index, %as: index, %ps: index, %bs: index, %ts: index, %be: index,
+    %outer_unroll: index, %half_storage: i1, %half_operands: i1,
+    %a: buffer, %b: view<[%ps]xi8>, %t: view<[%ts]xi8>) -> (f32)
+
+func.decl pure @hip_f16_rows_grid(%m: index, %n: index, %columns_per_wave: index) -> (index, index, index)
+
+kernel.def target(@hip_wave64) @packed_matmul_rows_f16(%m: index, %n: index) {
+  %one = index.constant 1 : index
+  %columns = index.constant 1 : index
+  %x, %y, %threads = func.call pure @hip_f16_rows_grid(%m, %n, %columns) : (index, index, index) -> (index, index, index)
+  kernel.launch.config workgroups(%x, %y, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index,
+    %packed_size: index, %table_size: index, %reassociate: index, %half_operands: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %half_bytes = index.constant 2 : offset
+  // The command launches one workgroup per row and four-column group. Buffer extents and launch
+  // limits are checked at the image boundary; addresses retain their full width.
+  %row = kernel.workgroup.id<y> : index
+  %column_group = kernel.workgroup.id<x> : index
+  %wave = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %width = kernel.subgroup.size : index
+  %col = index.madd %column_group, %four, %wave : index
+  %valid = index.cmp ult, %col, %n : index
+  scf.if %valid {
+    %a_element = index.mul %row, %k : index
+    %y_element = index.mul %row, %n : index
+    %a_offset = index.scale %a_element, %half_bytes : index, offset -> offset
+    %y_offset = index.scale %y_element, %half_bytes : index, offset -> offset
+    %ar = buffer.view %a[%a_offset] : buffer -> view<[%k]xf16>
+    %yr = buffer.view %y[%y_offset] : buffer -> view<[%n]xf16>
+    %row_blocks = index.div %k, %block_elements : index
+    %tree = index.cmp ne, %reassociate, %zero : index
+    %round_operands = index.cmp ne, %half_operands, %zero : index
+    %leader = index.cmp eq, %lane, %zero : index
+    %initial = scalar.constant 0.0 : f32
+    %sum = scf.if %tree -> (f32) {
+      // Reuse the native block traversal and four-weight decoder. Only the
+      // activation storage and explicit operand policy vary; sums stay F32.
+      // Keep that policy bit even when Q1 scales need no extra rounding.
+      %half_storage = scalar.constant true : i1
+      %partial = func.call @hip_dot_native_block(%format, %k, %row, %col, %lane, %width, %k, %packed_size, %block_bytes, %table_size, %block_elements, %one, %half_storage, %round_operands, %a, %b, %tables) : (index, index, index, index, index, index, index, index, index, index, index, index, i1, i1, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>) -> (f32)
+      %combined = kernel.subgroup.reduce<addf> %partial : f32
+      scf.yield %combined : f32
+    } else {
+      %ordered = scf.if %leader -> (f32) {
+        // Ordered arithmetic visits ascending K on lane zero and rounds every
+        // product and sum separately. Packet reassociation must not enter here.
+        %sum = scf.for %i = [%zero to %k step %one](%acc = %initial : f32) -> (f32) {
+          %within = index.rem %i, %block_elements : index
+          %packet = index.div %i, %block_elements : index
+          %packed_block = index.madd %col, %row_blocks, %packet : index
+          %offset = index.mul %packed_block, %block_bytes : index
+          %packed = view.subview %b[%offset] : view<[%packed_size]xi8> -> view<[%block_bytes]xi8>
+          %weight = func.call @hip_decode(%format, %block_bytes, %packed, %within, %table_size, %tables) : (index, index, view<[%block_bytes]xi8>, index, index, view<[%table_size]xi8>) -> (f32)
+          %operand = scf.if %round_operands -> (f32) {
+            %half = scalar.fptrunc %weight : f32 to f16
+            %rounded = scalar.extf %half : f16 to f32
+            scf.yield %rounded : f32
+          } else { scf.yield %weight : f32 }
+          %half = view.load %ar[%i] : view<[%k]xf16> -> f16
+          %activation = scalar.extf %half : f16 to f32
+          %product = scalar.mulf %activation, %operand : f32
+          %next = scalar.addf %acc, %product : f32
+          scf.yield %next : f32
+        }
+        scf.yield %sum : f32
+      } else {
+        scf.yield %initial : f32
+      }
+      scf.yield %ordered : f32
+    }
+    scf.if %leader {
+      %result = scalar.fptrunc %sum : f32 to f16
+      view.store %result, %yr[%col] : f16, view<[%n]xf16>
+    }
+  }
+  kernel.return
+}
