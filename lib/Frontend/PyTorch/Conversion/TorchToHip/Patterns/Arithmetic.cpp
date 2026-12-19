@@ -321,9 +321,9 @@ class ScalarLowering : public OpConversionPattern<TorchOp> {
 
     Type source = inputType.getElementType();
     Type element = resultType.getElementType();
+    // FP16 arithmetic with a constant runs in FP32 and rounds once at the end.
     const bool widenHalf =
         element.isF16() && (std::is_same_v<TorchOp, Torch::AtenDivScalarOp> ||
-    // FP16 arithmetic with a constant runs in FP32 and rounds once at the end.
                             std::is_same_v<TorchOp, Torch::AtenMulScalarOp> ||
                             std::is_same_v<TorchOp, Torch::AtenAddScalarOp> ||
                             std::is_same_v<TorchOp, Torch::AtenSubScalarOp> ||
@@ -793,11 +793,11 @@ class ScalarBasePowLowering : public OpConversionPattern<TorchOp> {
   LogicalResult
   matchAndRewrite(TorchOp op, typename Base::OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    constexpr bool tensorBase =
+        std::is_same_v<TorchOp, Torch::AtenPowTensorTensorOp>;
     Value exponent = adaptor.getExponent();
     auto type = dyn_cast<RankedTensorType>(exponent.getType());
     auto resultType =
-    constexpr bool tensorBase =
-        std::is_same_v<TorchOp, Torch::AtenPowTensorTensorOp>;
         this->getTypeConverter()->template convertType<RankedTensorType>(
             op.getResult());
     const bool integerExponent = tensorBase && type &&
@@ -857,15 +857,15 @@ class ScalarBasePowLowering : public OpConversionPattern<TorchOp> {
     Value context = *ctxOrFailure;
     Location loc = op.getLoc();
     auto f32 = type.getElementType();
-    auto scalarType = RankedTensorType::get({}, f32);
-    const float logOfBase =
-        powerOfTwo ? std::log(floatBase)
     if (integerExponent)
       exponent = hip::CastOp::create(
                      rewriter, loc, context, exponent,
                      hip::pytorch::emptyLike(rewriter, loc, exponent, f32),
                      rewriter.getI64IntegerAttr(hip::pytorch::kCastFloat32))
                      ->getResult(0);
+    auto scalarType = RankedTensorType::get({}, f32);
+    const float logOfBase =
+        powerOfTwo ? std::log(floatBase)
                    : static_cast<float>(std::log(double{floatBase}) / 2);
     auto logarithm =
         DenseElementsAttr::get(scalarType, rewriter.getF32FloatAttr(logOfBase));
