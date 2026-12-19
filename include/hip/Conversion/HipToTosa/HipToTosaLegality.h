@@ -9,13 +9,22 @@
 // keeps it from pulling in an op the lowering would then refuse.
 //
 // hip.transpose is not listed: HipToTosa converts every one.
+//
+// The attention rule is here for the same reason: the rocMLIR fusion asks it
+// before it outlines an attention, and the conversion asks it again before it
+// converts one, so both read the one rule. The rule needs nothing of rocMLIR:
+// it is a property of the described operation alone.
 
 #ifndef HIP_CONVERSION_HIPTOTOSA_HIPTOTOSALEGALITY_H
 #define HIP_CONVERSION_HIPTOTOSA_HIPTOTOSALEGALITY_H
 
+#include "hip/Dialect/Hip/IR/AttentionDesc.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 
 #include <mlir/Dialect/Tensor/IR/Tensor.h>
+
+#include <optional>
+#include <string>
 
 namespace mlir::hip {
 
@@ -54,6 +63,20 @@ bool isSignlessSafeUnderUnsigned(Operation *op);
 // same width, x - offset: 2^(width - 1). 0 for a signless or signed integer,
 // which the integer conv and matmul kernels take as is.
 int64_t getSignedRebiasOffset(Type elementType);
+
+// Why a rocMLIR kernel does not take the described attention, in one line;
+// std::nullopt when it does. This is the only statement of the supported
+// set.
+std::optional<std::string>
+rockAttentionUnsupportedReason(const AttentionDesc &desc);
+
+// The description of `op` when a rocMLIR kernel takes it: a
+// hip.multi_head_attention that is a well-formed attention (describeAttention)
+// and that rockAttentionUnsupportedReason accepts. convert-hip-to-tosa converts
+// exactly these. On failure `*reason`, when given, receives one line naming
+// the rule.
+FailureOr<AttentionDesc> describeRockAttention(Operation *op,
+                                               std::string *reason = nullptr);
 
 } // namespace mlir::hip
 

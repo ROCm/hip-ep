@@ -26,8 +26,8 @@
 // RUN: hip-mlir-opt --hip-resolve-memref-dims --hip-hoist-alloc-size-arith \
 // RUN:   --hip-pool-allocs %s | FileCheck %s --check-prefix=FIXED
 
-// BASE: hipdnn.domain_count = 2
 // BASE-LABEL: func.func @dim_of_view
+// BASE-SAME: hipdnn.domain_count = 2
 // BASE-COUNT-2: hip.get_pool
 
 // FOLD-LABEL: func.func @dim_of_view

@@ -1,0 +1,107 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+func.decl pure @hip_decoder_wide_tile(%format: index) -> (i1)
+func.decl pure @hip_decoder_tall_wide_tile(%format: index) -> (i1)
+
+// Shared RDNA schedule. With no measured preference, row and matrix kernels
+// remain selectable from the shape and optional chip information.
+
+func.def public pure inline @hip_matmul_f16_prefill_min_rows() -> (index) {
+  %rows = index.constant 16 : index
+  func.return %rows : index
+}
+
+func.decl pure @hip_target_active_cus_or(%fallback: index) -> (index)
+func.decl pure @hip_grid_workitem_limits() -> (index, index, index, index)
+
+func.decl pure @hip_square_grid(%m: index, %n: index, %tile: index) -> (index, index, index)
+
+func.def public pure inline @hip_packed_grid_fits(%x: index, %y: index, %threads: index) -> (i1) {
+  %max_x, %max_y, %max_z, %max_flat = func.call pure @hip_grid_workitem_limits() : () -> (index, index, index, index)
+  %max_groups_x = index.div %max_x, %threads : index
+  %x_fits = index.cmp ule, %x, %max_groups_x : index
+  %one = index.constant 1 : index
+  %divisor = index.max %x, %one : index
+  %max_groups = index.div %max_flat, %threads : index
+  %flat_y = index.div %max_groups, %divisor : index
+  %bound_y = index.min %flat_y, %max_y : index
+  %y_fits = index.cmp ule, %y, %bound_y : index
+  %fits = scalar.andi %x_fits, %y_fits : i1
+  func.return %fits : i1
+}
+
+func.def pure inline @hip_square_grid_fits(%m: index, %n: index, %tile: index) -> (i1) {
+  %x, %y, %threads = func.call pure @hip_square_grid(%m, %n, %tile) : (index, index, index) -> (index, index, index)
+  %fits = func.call pure @hip_packed_grid_fits(%x, %y, %threads) : (index, index, index) -> (i1)
+  func.return %fits : i1
+}
+
+// Compare complete 64x64 tiles against a threshold without multiplying
+// runtime row and column counts. Partial tiles still launch and guard stores.
+func.def pure inline @hip_enough_square_tiles(%m: index, %n: index, %minimum: index) -> (i1) {
+  %extent = index.constant 64 : index
+  %one = index.constant 1 : index
+  %zero = index.constant 0 : index
+  %rows = index.div %m, %extent : index
+  %cols = index.div %n, %extent : index
+  %divisor = index.max %cols, %one : index
+  %last = index.sub %minimum, %one : index
+  %last_row = index.div %last, %divisor : index
+  %enough_rows = index.cmp ugt, %rows, %last_row : index
+  %has_columns = index.cmp ugt, %cols, %zero : index
+  %enough = scalar.andi %has_columns, %enough_rows : i1
+  func.return %enough : i1
+}
+
+func.def public pure inline @hip_matmul_use_large_square(%m: index, %n: index) -> (i1) {
+  %small = index.constant 32 : index
+  %large = index.constant 64 : index
+  %minimum = func.call pure @hip_target_active_cus_or(%large) : (index) -> (index)
+  %stock = func.call pure @hip_enough_square_tiles(%m, %n, %large) : (index, index, index) -> (i1)
+  // Both this comparison and the profile are constants after AOT linking.
+  // Test the one alternative a profile can introduce, with a constant tile.
+  %earlier = index.cmp ult, %minimum, %large : index
+  %alternate = scf.select %earlier, %large, %small : index
+  %fits = func.call pure @hip_square_grid_fits(%m, %n, %alternate) : (index, index, index) -> (i1)
+  %preferred = func.call pure @hip_enough_square_tiles(%m, %n, %minimum) : (index, index, index) -> (i1)
+  %chosen = scf.select %fits, %preferred, %stock : i1
+  func.return %chosen : i1
+}
+
+func.decl pure @hip_prefer_wide_iq(%format: index, %n: index, %k: index) -> (i1)
+// F32 output keeps the explicit F16 operand policy. Projections of the
+// decoders that declare the wide tile reuse operands across N128 tiles with
+// K64 staging; large F16 inputs of tall-tile decoders use M256.
+// The command program requires at least 512 live rows before this selection.
+func.def public pure inline @hip_matmul_f32_wide_schedule(%format: index, %n: index, %k: index, %half_storage: i1) -> (i1, index) {
+  %iq_selected = func.call pure @hip_prefer_wide_iq(%format, %n, %k) : (index, index, index) -> (i1)
+  %min_columns = index.constant 1024 : index
+  %min_reduction = index.constant 512 : index
+  %wide_decoder = func.call pure @hip_decoder_wide_tile(%format) : (index) -> (i1)
+  %wide_columns = index.cmp uge, %n, %min_columns : index
+  %wide_reduction = index.cmp uge, %k, %min_reduction : index
+  %wide_shape = scalar.andi %wide_columns, %wide_reduction : i1
+  %block_selected = scalar.andi %wide_decoder, %wide_shape : i1
+  %selected = scalar.ori %iq_selected, %block_selected : i1
+  // Reuse weights across more rows in large F16-input projections of the
+  // decoders that declare the tall tile. Other shapes and F32 inputs retain
+  // M128; runtime row guards are unchanged.
+  %tall_decoder = func.call pure @hip_decoder_tall_wide_tile(%format) : (index) -> (i1)
+  %tall_shape = scalar.andi %tall_decoder, %wide_shape : i1
+  %minimum_axis = index.constant 4096 : index
+  %long_axis = index.constant 16384 : index
+  %n_large = index.cmp uge, %n, %minimum_axis : index
+  %k_large = index.cmp uge, %k, %minimum_axis : index
+  %both_large = scalar.andi %n_large, %k_large : i1
+  %n_long = index.cmp uge, %n, %long_axis : index
+  %k_long = index.cmp uge, %k, %long_axis : index
+  %has_long_axis = scalar.ori %n_long, %k_long : i1
+  %large_projection = scalar.andi %both_large, %has_long_axis : i1
+  %tall_large = scalar.andi %tall_shape, %large_projection : i1
+  %tall_projection = scalar.andi %tall_large, %half_storage : i1
+  %tile128 = index.constant 128 : index
+  %tile256 = index.constant 256 : index
+  %tile_m = scf.select %tall_projection, %tile256, %tile128 : index
+  func.return %selected, %tile_m : i1, index
+}
