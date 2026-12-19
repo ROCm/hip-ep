@@ -75,8 +75,8 @@ bool defaultOrType(Value value, Type element) {
 bool isCoordinateOp(Operation *op) {
   return isa<Torch::AtenToDtypeOp, Torch::AtenAddScalarOp,
              Torch::AtenSubScalarOp, Torch::AtenMulScalarOp, Torch::AtenClampOp,
-             Torch::AtenUnsqueezeOp, Torch::AtenViewOp, Torch::AtenSubTensorOp>(
-      op);
+             Torch::AtenFloorOp, Torch::AtenUnsqueezeOp, Torch::AtenViewOp,
+             Torch::AtenSubTensorOp>(op);
 }
 
 // Fold ranges only when their entire use graph stays inside coordinate
@@ -267,6 +267,16 @@ DenseElementsAttr foldCoordinates(Operation *op, RankedTensorType type) {
     return foldReshape(op, input, type);
   if (cast<RankedTensorType>(input.getType()).getShape() != type.getShape())
     return {};
+  if (isa<Torch::AtenFloorOp>(op)) {
+    // The source pixel of a resize is floor(scale * (i + 0.5) - 0.5).
+    if (!type.getElementType().isF32() ||
+        input.getElementType() != type.getElementType())
+      return {};
+    SmallVector<float> values;
+    for (float value : input.getValues<float>())
+      values.push_back(std::floor(value));
+    return DenseFPElementsAttr::get(type, ArrayRef<float>(values));
+  }
   if (auto cast = dyn_cast<Torch::AtenToDtypeOp>(op))
     return foldCast(cast, input, type);
   if (auto sub = dyn_cast<Torch::AtenSubTensorOp>(op))
