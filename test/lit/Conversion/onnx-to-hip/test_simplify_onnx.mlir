@@ -267,4 +267,23 @@ module {
   // CHECK-LABEL: func.func @keep_f64_bool_cast_i1_result
   // CHECK: "onnx.Constant"() {value = dense<1.000000e-300> : tensor<4xf64>} : () -> tensor<4xf64>
   // CHECK: "onnx.Cast"(%{{.*}}) : (tensor<4xf64>) -> tensor<4xi1>
+
+  // -------------------------------------------------------------------------
+  // Case 12: an f64 onnx.Range keeps its function at f64. Rounding the bounds
+  // to f32 maps 16777217 -> 16777216 and 16777219 -> 16777220, so the demoted
+  // range would produce different values (and a different length for dynamic
+  // outputs) than the f64 original.
+  // -------------------------------------------------------------------------
+  func.func @keep_f64_range(%x: tensor<2xf32>) -> tensor<2xf32> {
+    %s = "onnx.Constant"() {value = dense<1.6777217e+07> : tensor<f64>} : () -> tensor<f64>
+    %l = "onnx.Constant"() {value = dense<1.6777219e+07> : tensor<f64>} : () -> tensor<f64>
+    %d = "onnx.Constant"() {value = dense<1.000000e+00> : tensor<f64>} : () -> tensor<f64>
+    %r = "onnx.Range"(%s, %l, %d) : (tensor<f64>, tensor<f64>, tensor<f64>) -> tensor<2xf64>
+    %f = "onnx.Cast"(%r) {to = 1 : si64} : (tensor<2xf64>) -> tensor<2xf32>
+    return %f : tensor<2xf32>
+  }
+
+  // CHECK-LABEL: func.func @keep_f64_range
+  // CHECK: "onnx.Range"(%{{.*}}, %{{.*}}, %{{.*}}) : (tensor<f64>, tensor<f64>, tensor<f64>) -> tensor<2xf64>
+  // CHECK: "onnx.Cast"(%{{.*}}) {to = 1 : si64} : (tensor<2xf64>) -> tensor<2xf32>
 }

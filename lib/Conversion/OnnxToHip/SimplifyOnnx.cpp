@@ -173,6 +173,11 @@ static bool canDemoteF64(mlir::func::FuncOp funcOp) {
     if (!op->getName().getStringRef().starts_with("onnx.") ||
         op->getNumRegions() != 0)
       blocked = true;
+    // An f32 range rounds its bounds, which changes both the produced values
+    // (integers above 2^24) and the element count of a dynamic output, so the
+    // function keeps f64.
+    if (op->getName().getStringRef() == "onnx.Range")
+      blocked = true;
     // Preserve nonzero f64 values that would underflow before a BOOL cast.
     if (op->getName().getStringRef() == "onnx.Cast" &&
         llvm::any_of(op->getOperandTypes(), isF64Tensor)) {

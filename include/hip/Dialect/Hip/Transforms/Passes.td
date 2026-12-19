@@ -61,8 +61,10 @@ def SimplifyOnnxPass : Pass<"simplify-onnx", "mlir::ModuleOp"> {
           integer dtype attributes (`to`, `dtype`) that name f64. Casts that
           become same-type identities are forwarded. A function is left
           untouched when f64 crosses its boundary (arguments, results,
-          block arguments, calls, regions) or a constant cannot be rewritten inline, so no
-          caller/callee type mismatch can result.
+          block arguments, calls, regions), a constant cannot be rewritten
+          inline, or the function has an f64 onnx.Range (rounding its bounds
+          changes the produced sequence), so no caller/callee type mismatch
+          can result.
 
     Future-friendly: additional simplifiers (e.g. onnx.EyeLike /
     onnx.RandomNormalLike, which are similar shape/type-donor patterns)
