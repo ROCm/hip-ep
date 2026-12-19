@@ -349,4 +349,58 @@ module {
   // CHECK-LABEL: func.func @demote_shape_of_f64
   // CHECK: "onnx.Shape"(%{{.*}}) : (tensor<2x3xf32>) -> tensor<2xi64>
   // CHECK: "onnx.Neg"(%{{.*}}) : (tensor<2x3xf32>) -> tensor<2x3xf32>
+
+  // -------------------------------------------------------------------------
+  // Case 17: an f64 constant outside the f32 range keeps f64. The f64 lowest
+  // value would become -inf, and a 1e-300 epsilon would become 0 so that
+  // Log(x + eps) turns into -inf at x = 0.
+  // -------------------------------------------------------------------------
+  func.func @keep_f64_constant_overflow(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %lo = "onnx.Constant"() {value = dense<-1.7976931348623157e+308> : tensor<f64>} : () -> tensor<f64>
+    %d = "onnx.Cast"(%x) {to = 11 : si64} : (tensor<4xf32>) -> tensor<4xf64>
+    %m = "onnx.Max"(%d, %lo) : (tensor<4xf64>, tensor<f64>) -> tensor<4xf64>
+    %f = "onnx.Cast"(%m) {to = 1 : si64} : (tensor<4xf64>) -> tensor<4xf32>
+    return %f : tensor<4xf32>
+  }
+
+  // CHECK-LABEL: func.func @keep_f64_constant_overflow
+  // CHECK: "onnx.Max"(%{{.*}}, %{{.*}}) : (tensor<4xf64>, tensor<f64>) -> tensor<4xf64>
+
+  func.func @keep_f64_constant_underflow(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %eps = "onnx.Constant"() {value = dense<1.000000e-300> : tensor<f64>} : () -> tensor<f64>
+    %d = "onnx.Cast"(%x) {to = 11 : si64} : (tensor<4xf32>) -> tensor<4xf64>
+    %a = "onnx.Add"(%d, %eps) : (tensor<4xf64>, tensor<f64>) -> tensor<4xf64>
+    %l = "onnx.Log"(%a) : (tensor<4xf64>) -> tensor<4xf64>
+    %f = "onnx.Cast"(%l) {to = 1 : si64} : (tensor<4xf64>) -> tensor<4xf32>
+    return %f : tensor<4xf32>
+  }
+
+  // CHECK-LABEL: func.func @keep_f64_constant_underflow
+  // CHECK: "onnx.Log"(%{{.*}}) : (tensor<4xf64>) -> tensor<4xf64>
+
+  // -------------------------------------------------------------------------
+  // Case 18: a cast from an integer wider than 24 bits keeps f64, since f32
+  // cannot represent every such integer (16777217 would become 16777216).
+  // Narrower integers, including BOOL stored as ui8, are exact in f32.
+  // -------------------------------------------------------------------------
+  func.func @keep_f64_i64_cast(%x: tensor<4xi64>) -> tensor<4xf32> {
+    %d = "onnx.Cast"(%x) {to = 11 : si64} : (tensor<4xi64>) -> tensor<4xf64>
+    %n = "onnx.Neg"(%d) : (tensor<4xf64>) -> tensor<4xf64>
+    %f = "onnx.Cast"(%n) {to = 1 : si64} : (tensor<4xf64>) -> tensor<4xf32>
+    return %f : tensor<4xf32>
+  }
+
+  // CHECK-LABEL: func.func @keep_f64_i64_cast
+  // CHECK: "onnx.Cast"(%{{.*}}) {to = 11 : si64} : (tensor<4xi64>) -> tensor<4xf64>
+
+  func.func @demote_f64_ui8_cast(%x: tensor<4xui8>) -> tensor<4xf32> {
+    %d = "onnx.Cast"(%x) {to = 11 : si64} : (tensor<4xui8>) -> tensor<4xf64>
+    %n = "onnx.Neg"(%d) : (tensor<4xf64>) -> tensor<4xf64>
+    %f = "onnx.Cast"(%n) {to = 1 : si64} : (tensor<4xf64>) -> tensor<4xf32>
+    return %f : tensor<4xf32>
+  }
+
+  // CHECK-LABEL: func.func @demote_f64_ui8_cast
+  // CHECK: "onnx.Cast"(%{{.*}}) {to = 1 : si64} : (tensor<4xui8>) -> tensor<4xf32>
+  // CHECK: "onnx.Neg"(%{{.*}}) : (tensor<4xf32>) -> tensor<4xf32>
 }

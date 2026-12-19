@@ -149,11 +149,39 @@ static bool hasF64BlockArg(mlir::Operation *op) {
   return false;
 }
 
-static bool hasIntegerElement(mlir::TypeRange types) {
-  return llvm::any_of(types, [](mlir::Type type) {
+static bool hasIntegerElement(mlir::TypeRange types, unsigned minWidth = 1) {
+  return llvm::any_of(types, [&](mlir::Type type) {
     auto tensor = mlir::dyn_cast<mlir::TensorType>(type);
-    return tensor && mlir::isa<mlir::IntegerType>(tensor.getElementType());
+    auto intType =
+        tensor ? mlir::dyn_cast<mlir::IntegerType>(tensor.getElementType())
+               : nullptr;
+    return intType && intType.getWidth() >= minWidth;
   });
+}
+
+// A finite nonzero f64 that becomes infinite or zero in f32, e.g. the f64
+// lowest value used as a mask fill, or a 1e-300 epsilon.
+static bool leavesF32Range(const llvm::APFloat &value) {
+  if (!value.isFiniteNonZero())
+    return false;
+  llvm::APFloat narrowed = value;
+  bool losesInfo = false;
+  narrowed.convert(llvm::APFloat::IEEEsingle(),
+                   llvm::APFloat::rmNearestTiesToEven, &losesInfo);
+  return narrowed.isInfinity() || narrowed.isZero();
+}
+
+static bool hasF64AttrOutsideF32Range(mlir::Operation *op) {
+  for (mlir::NamedAttribute named : op->getAttrs()) {
+    auto dense = mlir::dyn_cast<mlir::DenseFPElementsAttr>(named.getValue());
+    if (!dense || !dense.getElementType().isF64())
+      continue;
+    if (dense.isSplat()
+            ? leavesF32Range(dense.getSplatValue<llvm::APFloat>())
+            : llvm::any_of(dense.getValues<llvm::APFloat>(), leavesF32Range))
+      return true;
+  }
+  return false;
 }
 
 // Shape and Size results depend only on tensor dimensions, which demotion does
@@ -212,6 +240,13 @@ static bool canDemoteF64(mlir::func::FuncOp funcOp) {
       if (hasIntTarget)
         blocked = true;
     }
+    // f32 holds every integer only up to 2^24, so a cast from a wider integer
+    // type to f64 would lose exactness once demoted.
+    if (op->getName().getStringRef() == "onnx.Cast" &&
+        hasIntegerElement(op->getOperandTypes(), /*minWidth=*/25))
+      blocked = true;
+    if (hasF64AttrOutsideF32Range(op))
+      blocked = true;
     if (op->getName().getStringRef() == "onnx.Constant" &&
         !mlir::isa_and_nonnull<mlir::DenseFPElementsAttr>(op->getAttr("value")))
       blocked = true;

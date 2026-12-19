@@ -65,8 +65,10 @@ def SimplifyOnnxPass : Pass<"simplify-onnx", "mlir::ModuleOp"> {
           inline, the function has an f64 onnx.Range (rounding its bounds
           changes the produced sequence), or an op that touches f64 produces
           an integer or BOOL result (rounding can change a cast, comparison,
-          or index; onnx.Shape and onnx.Size are exempt), so no
-          caller/callee type mismatch can result.
+          or index; onnx.Shape and onnx.Size are exempt), an f64 constant
+          would overflow to infinity or underflow to 0 in f32, or it casts an
+          integer wider than 24 bits to f64 (f32 cannot represent all such
+          integers), so no caller/callee type mismatch can result.
 
     Future-friendly: additional simplifiers (e.g. onnx.EyeLike /
     onnx.RandomNormalLike, which are similar shape/type-donor patterns)
