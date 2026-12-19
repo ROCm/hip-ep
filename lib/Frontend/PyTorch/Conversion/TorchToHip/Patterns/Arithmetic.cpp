@@ -778,28 +778,54 @@ class DivFloorLowering
   }
 };
 
-class ScalarBasePowLowering
-    : public OpConversionPattern<Torch::AtenPowScalarOp> {
-  using OpConversionPattern::OpConversionPattern;
+// A constant base raised to a tensor of exponents. The base is a Python scalar
+// (aten.pow.Scalar) or a rank-0 literal (aten.pow.Tensor_Tensor, as the
+// position slopes of an ALiBi attention are built). An integer exponent tensor
+// is converted to FP32 first, which is exact for the small values it holds.
+template <typename TorchOp>
+class ScalarBasePowLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
 
   LogicalResult
-  matchAndRewrite(Torch::AtenPowScalarOp op, OpAdaptor adaptor,
+  matchAndRewrite(TorchOp op, typename Base::OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     Value exponent = adaptor.getExponent();
     auto type = dyn_cast<RankedTensorType>(exponent.getType());
     auto resultType =
-        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    constexpr bool tensorBase =
+        std::is_same_v<TorchOp, Torch::AtenPowTensorTensorOp>;
+        this->getTypeConverter()->template convertType<RankedTensorType>(
+            op.getResult());
+    const bool integerExponent = tensorBase && type &&
+                                 (type.getElementType().isSignlessInteger(32) ||
+                                  type.getElementType().isSignlessInteger(64));
+    if (integerExponent)
+      type = RankedTensorType::get(type.getShape(), rewriter.getF32Type());
     if (!type || type != resultType || !type.hasStaticShape() ||
         type.getRank() > 4 || !type.getElementType().isF32())
       return rewriter.notifyMatchFailure(
           op, "requires a static FP32 exponent tensor");
 
-    int64_t integer;
     double base;
-    if (matchPattern(op.getSelf(), Torch::m_TorchConstantInt(&integer)))
-      base = static_cast<double>(integer);
-    else if (!matchPattern(op.getSelf(), Torch::m_TorchConstantFloat(&base)))
-      return rewriter.notifyMatchFailure(op, "requires a constant scalar base");
+    if constexpr (tensorBase) {
+      auto literal =
+          op.getSelf().template getDefiningOp<Torch::ValueTensorLiteralOp>();
+      auto values = literal ? dyn_cast<DenseFPElementsAttr>(literal.getValue())
+                            : DenseFPElementsAttr();
+      if (!values || !values.isSplat() || values.getType().getRank() != 0 ||
+          !values.getElementType().isF32())
+        return rewriter.notifyMatchFailure(
+            op, "requires a rank-0 FP32 literal base");
+      base = values.template getSplatValue<APFloat>().convertToDouble();
+    } else {
+      int64_t integer;
+      if (matchPattern(op.getSelf(), Torch::m_TorchConstantInt(&integer)))
+        base = static_cast<double>(integer);
+      else if (!matchPattern(op.getSelf(), Torch::m_TorchConstantFloat(&base)))
+        return rewriter.notifyMatchFailure(op,
+                                           "requires a constant scalar base");
+    }
     const float floatBase = static_cast<float>(base);
     if (!std::isfinite(floatBase) || floatBase <= 0.0f)
       return rewriter.notifyMatchFailure(op, "requires a positive finite base");
@@ -831,6 +857,12 @@ class ScalarBasePowLowering
     auto scalarType = RankedTensorType::get({}, f32);
     const float logOfBase =
         powerOfTwo ? std::log(floatBase)
+    if (integerExponent)
+      exponent = hip::CastOp::create(
+                     rewriter, loc, context, exponent,
+                     hip::pytorch::emptyLike(rewriter, loc, exponent, f32),
+                     rewriter.getI64IntegerAttr(hip::pytorch::kCastFloat32))
+                     ->getResult(0);
                    : static_cast<float>(std::log(double{floatBase}) / 2);
     auto logarithm =
         DenseElementsAttr::get(scalarType, rewriter.getF32FloatAttr(logOfBase));
@@ -1037,5 +1069,7 @@ void hip::pytorch::populateArithmeticPatterns(RewritePatternSet &patterns,
                UnaryLowering<Torch::AtenErfOp, hip::ErfOp>,
                UnaryLowering<Torch::AtenNegOp, hip::NegOp>, GeluLowering,
                RsqrtLowering, WhereLowering, DivFloorLowering,
-               ScalarBasePowLowering>(converter, patterns.getContext());
+               ScalarBasePowLowering<Torch::AtenPowScalarOp>,
+               ScalarBasePowLowering<Torch::AtenPowTensorTensorOp>>(
+      converter, patterns.getContext());
 }
