@@ -124,6 +124,25 @@ def test_import_keeps_norms_whole(module, example, op):
     assert "var_mean" not in text and "f64" not in text
 
 
+@pytest.mark.skipif(
+    importlib.util.find_spec("torch_mlir") is None, reason="requires torch-mlir"
+)
+def test_import_accepts_a_list_of_weights():
+    class FusedBias(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q = torch.nn.Parameter(torch.ones(3))
+            self.k = torch.nn.Parameter(torch.zeros(3))
+
+        def forward(self, x):
+            # Concatenated weights, as in a fused attention projection bias.
+            return x + torch.cat((self.q, self.k))
+
+    # torch-mlir asserts on a list that holds only imported weights.
+    assembly, _ = import_mlir(FusedBias().eval(), (torch.ones(6),))
+    assert "torch.aten.cat" in assembly.decode()
+
+
 def _exported(module):
     return torch.export.export(
         module, (torch.ones(2, 3),), strict=False

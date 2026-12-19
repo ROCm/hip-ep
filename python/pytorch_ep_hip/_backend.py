@@ -7,7 +7,7 @@
 import operator
 
 import torch
-from torch.export.graph_signature import OutputKind, TensorArgument
+from torch.export.graph_signature import InputKind, OutputKind, TensorArgument
 from torch.utils._pytree import tree_unflatten
 
 from . import HipepUnsupportedError
@@ -74,6 +74,50 @@ def reject_aliased_outputs(program):
         )
 
 
+def _route_state_in_lists_through_nodes(program):
+    """Give every weight inside a list argument a node of its own.
+
+    torch-mlir imports weights as constants, and it cannot import a list that
+    holds one, such as ``torch.cat((q_bias, k_bias, v_bias))`` over three
+    biases: the importer asserts that the list is not heterogeneous. An
+    ``alias`` of each weight makes the list hold values. The lowering treats
+    ``alias`` as the identity, so it costs nothing at run time.
+    """
+    graph = program.graph
+    weights = {
+        spec.arg.name
+        for spec in program.graph_signature.input_specs
+        if spec.kind != InputKind.USER_INPUT
+    }
+
+    def is_weight(value):
+        return isinstance(value, torch.fx.Node) and (
+            value.op == "get_attr" or value.name in weights
+        )
+
+    def aliased(node, value):
+        with graph.inserting_before(node):
+            alias = graph.call_function(torch.ops.aten.alias.default, (value,))
+        alias.meta.update(value.meta)
+        return alias
+
+    for node in list(graph.nodes):
+        if node.op != "call_function":
+            continue
+        for position, argument in enumerate(node.args):
+            if isinstance(argument, (list, tuple)) and any(
+                is_weight(element) for element in argument
+            ):
+                node.update_arg(
+                    position,
+                    type(argument)(
+                        aliased(node, element) if is_weight(element) else element
+                        for element in argument
+                    ),
+                )
+    graph.lint()
+
+
 def import_mlir(module, example_inputs):
     """Export ``module`` at ``example_inputs`` and import it as Torch MLIR."""
     try:
@@ -99,6 +143,7 @@ def import_mlir(module, example_inputs):
     program = torch.export.export(
         module, tuple(example_inputs), strict=False
     ).run_decompositions(get_decomposition_table(legal_ops))
+    _route_state_in_lists_through_nodes(program)
     if any(
         spec.kind != OutputKind.USER_OUTPUT or not isinstance(spec.arg, TensorArgument)
         for spec in program.graph_signature.output_specs
