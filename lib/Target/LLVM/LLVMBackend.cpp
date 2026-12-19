@@ -85,7 +85,8 @@ LLVMBackend::translateMLIRtoLLVMIR(mlir::ModuleOp mlirModule,
   return llvmModule;
 }
 
-void LLVMBackend::optimizeLLVMIR(llvm::Module *module, int optLevel) {
+void LLVMBackend::optimizeLLVMIR(llvm::Module *module, int optLevel,
+                                 bool skipCalledValuePropagation) {
   if (!module || optLevel < 0 || optLevel > 3) {
     llvm::errs() << "Invalid arguments to optimizeLLVMIR\n";
     return;
@@ -120,6 +121,33 @@ void LLVMBackend::optimizeLLVMIR(llvm::Module *module, int optLevel) {
     MPM = PB.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O2);
   } else if (optLevel == 3) {
     MPM = PB.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O3);
+  }
+
+  // The same pipeline without CalledValuePropagation: PassBuilder has no
+  // switch for it, so the pipeline is printed by pass name (a PassBuilder
+  // constructed with instrumentation callbacks registers the names), the
+  // pass dropped, and the text parsed back.
+  if (skipCalledValuePropagation) {
+    llvm::PassInstrumentationCallbacks callbacks;
+    llvm::PassBuilder named(nullptr, llvm::PipelineTuningOptions(),
+                            std::nullopt, &callbacks);
+    std::string text;
+    llvm::raw_string_ostream os(text);
+    MPM.printPipeline(os, [&](llvm::StringRef name) -> llvm::StringRef {
+      return callbacks.getPassNameForClassName(name);
+    });
+    os.flush();
+    for (llvm::StringRef pass :
+         {"called-value-propagation,", ",called-value-propagation"})
+      if (size_t at = text.find(pass.str()); at != std::string::npos)
+        text.erase(at, pass.size());
+    llvm::ModulePassManager reduced;
+    if (llvm::Error error = PB.parsePassPipeline(reduced, text)) {
+      // The default pipeline, then: slower, the same code.
+      llvm::consumeError(std::move(error));
+    } else {
+      MPM = std::move(reduced);
+    }
   }
 
   // Run optimization passes
