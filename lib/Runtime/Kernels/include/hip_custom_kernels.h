@@ -1739,6 +1739,41 @@ HIP_KERNEL_API int hip_mha_id_mask_f32(void* stream, void* S, int heads, int sq,
                                        const void* col_ids, int row_ids_len,
                                        int col_ids_len);
 
+/* hip_mha_flash_prefill_bsnd: the same non-causal attention with Q, K, V and
+ * O all in the projections' [B, S, N, d] layout, so neither K nor V is
+ * transposed first and no workspace is used. Transposed-score FA-2 (S^T = K
+ * Q^T) with fp32 O accumulation; K and V^T staged in LDS per block. No id
+ * mask. fp16, skv > 0, d <= 160 and a multiple of 8 (past 160 the tile does
+ * not fit a wave's 256 VGPRs), scale > 0, all four pointers 16-byte aligned.
+ * Returns 0 on success or an empty output (B, N, sq or d <= 0), -1 on a null
+ * pointer or a launch failure, and 1 without launching when the limits above
+ * do not hold. */
+static inline int hip_mha_flash_prefill_bsnd_supports_head_dim(int d) {
+  return d > 0 && d % 8 == 0 && d <= 160;
+}
+
+/* Everything hip_mha_flash_prefill_bsnd(_kv) checks before launching except
+ * the pointer alignment, for callers that decide before preparing a launch.
+ * scale > 0 also turns away a NaN scale. */
+static inline int hip_mha_flash_prefill_bsnd_supports(int skv, int d,
+                                                      float scale) {
+  return skv > 0 && hip_mha_flash_prefill_bsnd_supports_head_dim(d) &&
+         scale > 0.f;
+}
+
+HIP_KERNEL_API int hip_mha_flash_prefill_bsnd(
+    void* stream, const void* Q, const void* K, const void* V, void* O,
+    int B, int N, int sq, int skv, int d, float scale);
+
+/* hip_mha_flash_prefill_bsnd_kv: hip_mha_flash_prefill_bsnd on K and V
+ * transposed to [B, N, skv, d] (what hip_mha_flash_prefill takes); Q and O
+ * stay [B, sq, N, d]. For long key ranges: every block of a head reads all of
+ * that head's keys, which in place sit a whole position (N * d) apart. Same
+ * limits and return values. */
+HIP_KERNEL_API int hip_mha_flash_prefill_bsnd_kv(
+    void* stream, const void* Q, const void* K, const void* V, void* O,
+    int B, int N, int sq, int skv, int d, float scale);
+
 /* hip_mha_add_bias: dst[r, c] = src[r, c] + bias[c] for a row-major fp16
  * [rows, hidden] tensor (the MultiHeadAttention input-projection bias, one
  * q / k / v slice per call). Returns 0 on success, -1 on launch failure. */
