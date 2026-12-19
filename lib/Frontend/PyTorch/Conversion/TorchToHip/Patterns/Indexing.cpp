@@ -131,6 +131,109 @@ LogicalResult lowerSeparableIndices(Operation *op, Value data,
   return success();
 }
 
+// One literal index tensor per input axis, each broadcastable to the result
+// shape, selects single elements: result[c] = data[index_0[c], ...,
+// index_n[c]]. With every index known the flat source positions are known too,
+// so the lookup is one gather from the flattened data. Every position is
+// checked here, since the gather writes zero for an out-of-range index where
+// PyTorch raises. Without an index on every axis, PyTorch places the broadcast
+// dims by rules this path does not model, so it declines.
+LogicalResult
+lowerBroadcastLiteralIndices(Operation *op, Value data,
+                             Torch::PrimListConstructOp list,
+                             RankedTensorType resultType, Value context,
+                             ConversionPatternRewriter &rewriter) {
+  auto inputType = cast<RankedTensorType>(data.getType());
+  int64_t rank = inputType.getRank();
+  if (!inputType.hasStaticShape() || !resultType.hasStaticShape() ||
+      resultType.getRank() == 0 ||
+      list.getElements().size() != static_cast<size_t>(rank))
+    return failure();
+
+  SmallVector<DenseIntElementsAttr> literals;
+  for (Value index : list.getElements()) {
+    DenseIntElementsAttr literal = getLiteralIntegers(index);
+    if (!literal)
+      return failure();
+    literals.push_back(literal);
+  }
+
+  // The index tensors broadcast, right-aligned, to the result shape.
+  ArrayRef<int64_t> shape = resultType.getShape();
+  int64_t count = 1;
+  constexpr int64_t maxConstantElements = 1048576;
+  for (int64_t extent : shape) {
+    if (extent > maxConstantElements / count)
+      return failure();
+    count *= extent;
+  }
+  for (DenseIntElementsAttr literal : literals) {
+    ArrayRef<int64_t> indexShape = literal.getType().getShape();
+    if (indexShape.size() > shape.size())
+      return failure();
+    for (auto [extent, resultExtent] :
+         llvm::zip(llvm::reverse(indexShape), llvm::reverse(shape)))
+      if (extent != resultExtent && extent != 1)
+        return failure();
+  }
+
+  SmallVector<int64_t> strides(rank, 1);
+  for (int64_t axis = rank - 1; axis-- > 0;)
+    strides[axis] = strides[axis + 1] * inputType.getDimSize(axis + 1);
+
+  SmallVector<int64_t> positions;
+  positions.reserve(count);
+  SmallVector<int64_t> coordinate(shape.size(), 0);
+  for (int64_t element = 0; element < count; ++element) {
+    int64_t position = 0;
+    for (auto [axis, literal] : llvm::enumerate(literals)) {
+      ArrayRef<int64_t> indexShape = literal.getType().getShape();
+      int64_t offset = 0, stride = 1;
+      for (int64_t dim = static_cast<int64_t>(indexShape.size()); dim-- > 0;) {
+        int64_t at = coordinate[shape.size() - indexShape.size() + dim];
+        offset += (indexShape[dim] == 1 ? 0 : at) * stride;
+        stride *= indexShape[dim];
+      }
+      int64_t extent = inputType.getDimSize(axis);
+      int64_t value = literal.getValues<APInt>()[offset].getSExtValue();
+      if (value < -extent || value >= extent)
+        return failure();
+      position += (value < 0 ? value + extent : value) * strides[axis];
+    }
+    positions.push_back(position);
+    for (int64_t dim = static_cast<int64_t>(shape.size()); dim-- > 0;) {
+      if (++coordinate[dim] < shape[dim])
+        break;
+      coordinate[dim] = 0;
+    }
+  }
+
+  Location loc = op->getLoc();
+  Type element = inputType.getElementType();
+  Value flat = data;
+  if (rank > 1) {
+    SmallVector<ReassociationIndices> groups(1);
+    for (int64_t axis = 0; axis < rank; ++axis)
+      groups.front().push_back(axis);
+    auto flatType =
+        RankedTensorType::get({inputType.getNumElements()}, element);
+    flat =
+        tensor::CollapseShapeOp::create(rewriter, loc, flatType, data, groups);
+  }
+  auto positionType = RankedTensorType::get(shape, rewriter.getI64Type());
+  Value index =
+      hip::ConstantOp::create(
+          rewriter, loc, positionType,
+          DenseIntElementsAttr::get(positionType, ArrayRef<int64_t>(positions)))
+          .getResult();
+  Value init = tensor::EmptyOp::create(rewriter, loc, shape, element);
+  rewriter.replaceOp(op,
+                     hip::GatherOp::create(rewriter, loc, context, flat, index,
+                                           init, rewriter.getI64IntegerAttr(0))
+                         ->getResults());
+  return success();
+}
+
 template <typename TorchOp>
 class IndexLowering : public OpConversionPattern<TorchOp> {
   using Base = OpConversionPattern<TorchOp>;
@@ -156,9 +259,11 @@ class IndexLowering : public OpConversionPattern<TorchOp> {
         !resultType ||
         dataType.getElementType() != resultType.getElementType() ||
         (!dataType.getElementType().isF16() &&
-         !dataType.getElementType().isF32()))
-      return rewriter.notifyMatchFailure(op,
-                                         "requires static FP16 or FP32 data");
+         !dataType.getElementType().isF32() &&
+         !dataType.getElementType().isSignlessInteger(32) &&
+         !dataType.getElementType().isSignlessInteger(64)))
+      return rewriter.notifyMatchFailure(
+          op, "requires static FP16, FP32, INT32 or INT64 data");
 
     SmallVector<int64_t> axes;
     for (auto [position, element] : llvm::enumerate(list.getElements())) {
@@ -187,10 +292,12 @@ class IndexLowering : public OpConversionPattern<TorchOp> {
     Value context = *ctxOrFailure;
     if (indices.size() > 1) {
       if (succeeded(lowerSeparableIndices(op, data, list, resultType, context,
-                                          rewriter)))
+                                          rewriter)) ||
+          succeeded(lowerBroadcastLiteralIndices(op, data, list, resultType,
+                                                 context, rewriter)))
         return success();
       return rewriter.notifyMatchFailure(
-          op, "multiple advanced indices require constant in-bounds Cartesian "
+          op, "multiple advanced indices require constant in-bounds "
               "coordinates for the existing HIP gather");
     }
 
