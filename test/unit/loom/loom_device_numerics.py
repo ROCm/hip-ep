@@ -89,6 +89,11 @@ PRODUCTION_CASES = [
     ("iq3_s", "f32", (10240, 5120, [1, 4, 16, 512]), "gguf"),
     ("q2_K", "f32", (6144, 5120, [1, 3, 7, 16]), "gguf"),
     ("q6_K", "f32", (1024, 5120, [1, 8, 15, 16]), "gguf"),
+    # gfx1151's short-square tile at 8-16 rows of a narrow F32 projection:
+    # through the table's square32 entries at M = 8 and 12, the built-in
+    # schedule at M = 16.
+    ("q4_0", "f32", (2560, 2560, [8, 12, 16]), "builtin"),
+    ("q4_K", "f32", (2816, 8192, [8, 12, 16]), "builtin"),
 ]
 
 
@@ -287,6 +292,7 @@ PRODUCTION_KERNELS = {
         "packed_matmul_rows8_f32_f16",
         "packed_matmul_rows_f16",
         "packed_matmul_rows_f32_block_pair",
+        "packed_matmul_rows_f32_codebook_batch",
         "packed_matmul_rows_f32_f16",
         "packed_matmul_rows_f32_iq_pair",
         "packed_matmul_wmma_f16",
@@ -296,6 +302,7 @@ PRODUCTION_KERNELS = {
         "packed_matmul_wmma_rows_f32",
         "packed_matmul_wmma_rows_f32_128x64",
         "packed_matmul_wmma_rows_f32_large",
+        "packed_matmul_wmma_rows_f32_short",
         "packed_matmul_wmma_rows_f32_wide",
     ],
     "gfx1201 64": [

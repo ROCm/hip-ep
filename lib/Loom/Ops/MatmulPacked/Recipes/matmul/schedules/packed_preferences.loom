@@ -69,7 +69,20 @@ func.def public pure inline @hip_matmul_grouped_scale_long_row(%n: index, %block
   func.return %no : i1
 }
 
+// No square32 table choice yields to the built-in schedule on this target.
+func.def public pure inline @hip_matmul_f32_row_tiles_over_square32(%format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index) -> (index) {
+  %zero = index.constant 0 : index
+  func.return %zero : index
+}
+
 func.def public pure inline @hip_matmul_f32_rectangle(%format: index, %n: index, %k: index) -> (i1) {
+  %no = scalar.constant false : i1
+  func.return %no : i1
+}
+
+// No projection uses the short-square F32 WMMA tile on this target.
+func.def public pure inline @hip_matmul_f32_short_square(%format: index, %n: index) -> (i1) {
   %no = scalar.constant false : i1
   func.return %no : i1
 }

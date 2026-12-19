@@ -107,6 +107,11 @@ func.decl pure @hip_decoder_qualified_f32_wide_qkv(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f32_wide_ffn(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f32_block_pair(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f32_block_pair_columns(%format: index) -> (i1)
+func.decl pure @hip_decoder_staged_codebook(%format: index) -> (i1)
+func.decl pure @hip_decoder_sign_codebook_columns(%format: index) -> (i1)
+func.decl pure @hip_decoder_grouped_scale_codebook(%format: index) -> (i1)
+func.decl pure @hip_decoder_block_caches(%format: index) -> (i1, i1)
+func.decl pure @hip_decoder_cached_two_bit_scales(%format: index) -> (i1)
 
 // One F16 row column per wave for every decoder: the paired-row preference
 // was slower on Strix Halo (T47 W2: 168 points, rule on / off 1.08).
@@ -115,19 +120,127 @@ func.def public pure inline @hip_matmul_f16_paired_rows(%format: index, %n: inde
   func.return %no : i1
 }
 
+// Projections of 1536 to 4096 columns whose rows hold at least 5 blocks and
+// 512 values keep the row tiles through 7 rows, for decoders with row tiles
+// except those that cache split halves: there the row tiles took 0.52-0.71 of
+// square32's time at M = 5-7 (Q4_0, Q5_1, Q8_0, Q1_0, IQ4_XS, MXFP4, Q4_K,
+// Q5_K). Rows of 256 values leave half of each row tile's lanes idle and lost
+// there; split halves (Q6_K) lost at 8 rows in the source measurement; the
+// row tiles of decoders with cached two-bit scales (Q2_K) took up to 1.27x
+// square32's time on 4096-column projections with rows of 12288 values and
+// more; and from 7168 columns square32 is faster for the decoders with cached
+// block headers. No projection between 4096 and 7168 columns was measured.
+func.def pure inline @hip_gfx1151_mid_row_tiles(%format: index, %n: index, %k: index,
+    %block_elements: index) -> (i1) {
+  %staged = func.call pure @hip_decoder_staged_codebook(%format) : (index) -> (i1)
+  %signs = func.call pure @hip_decoder_sign_codebook_columns(%format) : (index) -> (i1)
+  %grouped = func.call pure @hip_decoder_grouped_scale_codebook(%format) : (index) -> (i1)
+  %staged_or_signs = scalar.ori %staged, %signs : i1
+  %codebook = scalar.ori %staged_or_signs, %grouped : i1
+  %header, %halves = func.call pure @hip_decoder_block_caches(%format) : (index) -> (i1, i1)
+  %two_bit_scales = func.call pure @hip_decoder_cached_two_bit_scales(%format) : (index) -> (i1)
+  %cached_tiles = scalar.ori %halves, %two_bit_scales : i1
+  %excluded = scalar.ori %codebook, %cached_tiles : i1
+  %enabled = scalar.constant true : i1
+  %row_tiles = scalar.xori %excluded, %enabled : i1
+  %min_columns = index.constant 1536 : index
+  %max_columns = index.constant 4096 : index
+  %wide_enough = index.cmp uge, %n, %min_columns : index
+  %narrow_enough = index.cmp ule, %n, %max_columns : index
+  %mid = scalar.andi %wide_enough, %narrow_enough : i1
+  %blocks = index.div %k, %block_elements : index
+  %min_blocks = index.constant 5 : index
+  %enough_blocks = index.cmp uge, %blocks, %min_blocks : index
+  %min_values = index.constant 512 : index
+  %long_rows = index.cmp uge, %k, %min_values : index
+  %row_shape = scalar.andi %enough_blocks, %long_rows : i1
+  %mid_rows = scalar.andi %mid, %row_shape : i1
+  %use = scalar.andi %mid_rows, %row_tiles : i1
+  func.return %use : i1
+}
+
 // Rows from which F32 output uses the WMMA kernel instead of row reductions.
 // From eight rows WMMA reuses each decoded weight enough to win once the
 // projection has enough columns to fill the chip; narrower projections keep
 // row reductions until sixteen rows. The same for every decoder (T47 W2:
 // 13 formats at M = 8 and 12, WMMA 0.28-0.89x of the row time from N = 1536,
 // 2.9-4.9x at N = 256 and 512).
+// Narrower projections keep the row tiles past sixteen rows while
+// M * N <= 8192. The WMMA grid has one workgroup per 32 columns, so there it
+// leaves most of the 40 compute units idle, while the row kernels launch one
+// workgroup per four columns and per four rows (per row for codebook
+// decoders). Measured for 9 decoders at the 23
+// corpus shapes below N = 1024 and M = 16, 24, 32, 48, 63: the row tiles
+// took 0.04-0.78x of the WMMA time (geomean 0.17 over 540 points) where
+// M * N <= 8192, and up to 3.8x above.
+// They stop at 63 rows, the largest row count measured.
 func.def public pure inline @hip_matmul_f32_wmma_min_rows(%format: index, %n: index) -> (index) {
   %min_columns = index.constant 1536 : index
   %short_rows = index.constant 8 : index
   %default_rows = index.constant 16 : index
   %wide = index.cmp uge, %n, %min_columns : index
-  %min_rows = scf.select %wide, %short_rows, %default_rows : index
+  %one = index.constant 1 : index
+  %row_work = index.constant 8192 : index
+  %row_limit = index.constant 64 : index
+  %columns = index.max %n, %one : index
+  %fitting_rows = index.div %row_work, %columns : index
+  %first_wmma_rows = index.add %fitting_rows, %one : index
+  %capped_rows = index.min %first_wmma_rows, %row_limit : index
+  %narrow_rows = index.max %capped_rows, %default_rows : index
+  %min_rows = scf.select %wide, %short_rows, %narrow_rows : index
   func.return %min_rows : index
+}
+
+// Rows up to which a square32 table choice yields to the built-in schedule
+// (0: never). The table was measured with Q4_K before the native-block row
+// tiles and the codebook row batches existed, so at small M its square32
+// entries lose to the built-in row path, up to 4 rows for decoders with row
+// tiles when each row has at least 5 blocks (with fewer, most of each row
+// tile's lanes idle). Decoders whose block headers the cores cache stop at 2
+// rows from 65536 columns, and projections that hip_gfx1151_mid_row_tiles keeps
+// on the row tiles extend to 7 rows. Below 1536 columns nothing was measured.
+// Diff-timed on Strix Halo at all 757 changed points of Q4_0, Q1_0, Q2_K,
+// IQ4_XS, Q8_0, Q4_K, Q5_K and Q6_K (alternating processes, two each):
+// 0.61 of the square32 time (geomean), worst 0.99, none slower beyond noise.
+//
+// Codebook decoders: from 1536 columns a staged codebook batches its rows
+// (rows_f32_codebook_batch needs two four-column groups per CU, N >= 320 on
+// 40 CUs, and codebook_batch.min_rows above starts at 2 rows there), reading
+// each weight once for all of them, which beats square32 up to 7 rows. Paired
+// output columns (hip_matmul_f32_iq_pair) serve only single rows, so they do not
+// change this limit. Sign-column and grouped-scale
+// codebooks run the single-row kernel, which reads each weight once per row,
+// and keep every square32 entry: it lost to square32 on 8192 x 28672 from 2
+// rows and on several FFN projections from 3 or 4 rows.
+func.def public pure inline @hip_matmul_f32_row_tiles_over_square32(%format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index) -> (index) {
+  %zero = index.constant 0 : index
+  %staged = func.call pure @hip_decoder_staged_codebook(%format) : (index) -> (i1)
+  %signs = func.call pure @hip_decoder_sign_codebook_columns(%format) : (index) -> (i1)
+  %grouped = func.call pure @hip_decoder_grouped_scale_codebook(%format) : (index) -> (i1)
+  %staged_or_signs = scalar.ori %staged, %signs : i1
+  %codebook = scalar.ori %staged_or_signs, %grouped : i1
+  %header, %halves = func.call pure @hip_decoder_block_caches(%format) : (index) -> (i1, i1)
+  %cached = scalar.ori %header, %halves : i1
+  %very_wide_columns = index.constant 65536 : index
+  %very_wide = index.cmp uge, %n, %very_wide_columns : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c7 = index.constant 7 : index
+  %cached_rows = scf.select %very_wide, %c2, %c4 : index
+  %tiled_rows = scf.select %cached, %cached_rows, %c4 : index
+  %codebook_rows = scf.select %staged, %c7, %zero : index
+  %mid_row_tiles = func.call pure @hip_gfx1151_mid_row_tiles(%format, %n, %k, %block_elements) : (index, index, index, index) -> (i1)
+  %tile_limit = scf.select %mid_row_tiles, %c7, %tiled_rows : index
+  %rows = scf.select %codebook, %codebook_rows, %tile_limit : index
+  %min_columns = index.constant 1536 : index
+  %wide = index.cmp uge, %n, %min_columns : index
+  %blocks = index.div %k, %block_elements : index
+  %min_blocks = index.constant 5 : index
+  %enough_blocks = index.cmp uge, %blocks, %min_blocks : index
+  %measured = scalar.andi %wide, %enough_blocks : i1
+  %limit = scf.select %measured, %rows, %zero : index
+  func.return %limit : index
 }
 
 func.def pure inline @hip_gfx1151_prefill_measured_format(%format: index) -> (i1) {
@@ -251,8 +364,26 @@ func.def public pure inline @hip_matmul_f32_rectangle(%format: index, %n: index,
   func.return %selected : i1
 }
 
+// Projections whose 8-16 rows use the short-square F32 WMMA tile. Its
+// 16-column tiles fill the 40 CUs where the WMMA row tile launches too few
+// workgroups: up to 3328 columns, the midpoint of the widest projection
+// where every measured decoder gained (2816) and the first where some lost
+// (3840: Q3_K, TQ1_0, IQ3_S). Decoders whose blocks split into halves keep
+// the row tile (slower from 2112 columns). Timed on Strix Halo at M 8/12/16
+// on 26 corpus shapes and 18 decoders (T48 step 3b).
+func.def public pure inline @hip_matmul_f32_short_square(%format: index, %n: index) -> (i1) {
+  %header, %halves = func.call pure @hip_decoder_block_caches(%format) : (index) -> (i1, i1)
+  %limit = index.constant 3328 : index
+  %narrow = index.cmp ule, %n, %limit : index
+  %yes = scalar.constant true : i1
+  %whole_blocks = scalar.xori %halves, %yes : i1
+  %eligible = scalar.andi %narrow, %whole_blocks : i1
+  func.return %eligible : i1
+}
+
 // Pair output columns only on shapes whose resident row measurements improve.
-// The command program retains the M16 WMMA cutoff and the plain F32 route.
+// The command pairs them for a single row; from two rows the codebook batch
+// runs. The command program retains the M16 WMMA cutoff and the plain F32 route.
 func.def public pure inline @hip_matmul_f32_iq_pair(%format: index, %n: index, %k: index) -> (i1) {
   %hidden = index.constant 5120 : index
   %intermediate = index.constant 17408 : index

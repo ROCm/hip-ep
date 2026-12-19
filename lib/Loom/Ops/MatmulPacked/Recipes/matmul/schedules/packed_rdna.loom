@@ -152,3 +152,16 @@ func.def public pure inline @hip_matmul_f32_wide_schedule(%format: index, %n: in
   %tile_m = scf.select %tall_projection, %tile256, %tile128 : index
   func.return %selected, %tile_m : i1, index
 }
+
+// Rows the short-square WMMA tile (16x16, four waves splitting K, operands
+// decoded straight into WMMA registers) serves when the target prefers it for
+// the projection (hip_matmul_f32_short_square): one 16-row tile, from 8 rows.
+func.def public pure inline @hip_use_short_square(%eligible: i1, %rows: index) -> (i1) {
+  %lower = index.constant 8 : index
+  %upper = index.constant 16 : index
+  %enough = index.cmp uge, %rows, %lower : index
+  %one_tile = index.cmp ule, %rows, %upper : index
+  %use_tile = scalar.andi %enough, %one_tile : i1
+  %use_short = scalar.andi %eligible, %use_tile : i1
+  func.return %use_short : i1
+}
