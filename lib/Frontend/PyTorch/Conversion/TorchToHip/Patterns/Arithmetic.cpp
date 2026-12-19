@@ -724,17 +724,16 @@ class ScalarBasePowLowering
       return rewriter.notifyMatchFailure(op, "requires a positive finite base");
 
     // hip.pow only takes an attribute exponent, so a tensor exponent is
-    // lowered as exp(x * log(b)). That is exact only for power-of-two bases
-    // (log(b) is then a single multiple of ln 2 in the exponent's range). For
-    // other bases the rounded product can push a finite result past the FP32
-    // exp overflow threshold (10 ** 38.53 becomes inf), so they are declined
-    // until a scalar-base power exists. A base of one is folded to ones
-    // instead because pow(1, NaN) is 1 in PyTorch while exp(NaN * log(1)) is
-    // NaN; the fold is exact for every exponent.
+    // lowered as exp(x * log(b)). For a power-of-two base that is exact in the
+    // exponent's range. For other bases the rounded product can push a finite
+    // result past the FP32 exp overflow threshold (10 ** 38.53 becomes inf), so
+    // they take b ** x == (exp(x * log(b) / 2)) ** 2 instead: the root is
+    // finite whenever the result is, and only the final product can overflow,
+    // as the result itself does. A base of one is folded to ones instead
+    // because pow(1, NaN) is 1 in PyTorch while exp(NaN * log(1)) is NaN; the
+    // fold is exact for every exponent.
     int baseExponent;
-    if (std::frexp(floatBase, &baseExponent) != 0.5f)
-      return rewriter.notifyMatchFailure(op,
-                                         "requires a power-of-two scalar base");
+    const bool powerOfTwo = std::frexp(floatBase, &baseExponent) == 0.5f;
     if (floatBase == 1.0f) {
       rewriter.replaceOpWithNewOp<hip::ConstantOp>(
           op, type,
@@ -749,8 +748,11 @@ class ScalarBasePowLowering
     Location loc = op.getLoc();
     auto f32 = type.getElementType();
     auto scalarType = RankedTensorType::get({}, f32);
-    auto logarithm = DenseElementsAttr::get(
-        scalarType, rewriter.getF32FloatAttr(std::log(floatBase)));
+    const float logOfBase =
+        powerOfTwo ? std::log(floatBase)
+                   : static_cast<float>(std::log(double{floatBase}) / 2);
+    auto logarithm =
+        DenseElementsAttr::get(scalarType, rewriter.getF32FloatAttr(logOfBase));
     Value logged = hip::ConstantOp::create(rewriter, loc, scalarType, logarithm)
                        ->getResult(0);
     Value productInit =
@@ -760,7 +762,16 @@ class ScalarBasePowLowering
     Value output = tensor::EmptyOp::create(rewriter, loc, type.getShape(), f32);
     auto result = hip::ExpOp::create(rewriter, loc, type, context,
                                      product->getResult(0), output);
-    rewriter.replaceOp(op, result->getResult(0));
+    if (powerOfTwo) {
+      rewriter.replaceOp(op, result->getResult(0));
+      return success();
+    }
+    Value squareInit =
+        tensor::EmptyOp::create(rewriter, loc, type.getShape(), f32);
+    auto square =
+        hip::MulOp::create(rewriter, loc, context, result->getResult(0),
+                           result->getResult(0), squareInit);
+    rewriter.replaceOp(op, square->getResult(0));
     return success();
   }
 };
