@@ -64,10 +64,12 @@ void foldStaticIndexCoordinates(ModuleOp module);
 void refineStaticSliceShapes(ModuleOp module);
 
 /// Turns torch.export's shape-symbol ops (torch.symbolic_int,
-/// torch.bind_symbolic_shape, torch.runtime.assert) into the facts the
-/// conversion proofs read (TorchShape.h) and erases them. Call before
-/// convert-torch-to-hip runs its patterns, inside a SymbolicShapeScope.
-void attachSymbolicShapes(ModuleOp module);
+/// torch.bind_symbolic_shape) into the facts the conversion proofs read
+/// (TorchShape.h) and erases them. Runtime asserts that hold for every size
+/// the export admits are erased too; any other one is an error and the result
+/// is failure. Call before convert-torch-to-hip runs its patterns, inside a
+/// SymbolicShapeScope.
+LogicalResult attachSymbolicShapes(ModuleOp module);
 
 /// The shape symbols of an exported program as the runtime needs them,
 /// collected before attachSymbolicShapes erases them. Expressions are in

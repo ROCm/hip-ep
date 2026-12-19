@@ -143,7 +143,8 @@ public:
   }
 
   void runOnOperation() override {
-    hip::pytorch::attachSymbolicShapes(getOperation());
+    if (failed(hip::pytorch::attachSymbolicShapes(getOperation())))
+      return signalPassFailure();
     hip::pytorch::refineStaticSliceShapes(getOperation());
     hip::pytorch::foldStaticIndexCoordinates(getOperation());
     auto &context = getContext();

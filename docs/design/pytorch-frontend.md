@@ -95,10 +95,13 @@ those symbols (`torch.bind_symbolic_shape`). The conversion uses them as
 follows (`Conversion/TorchToHip/TorchShape.{h,cpp}`, `Symbols.cpp`):
 
 - **Facts.** `attachSymbolicShapes` turns the bindings of function arguments
-  into an argument attribute and erases the symbol ops and the
-  `torch.runtime.assert`s. The runtime checks the constraints they restate
-  before every run. A binding that cannot be trusted is dropped: fewer facts,
-  never a wrong one.
+  into an argument attribute and erases the symbol ops. A
+  `torch.runtime.assert` or scalar assertion is erased only when interval
+  arithmetic over the symbols' `min_val`/`max_val` shows it holds for every
+  admitted size (it then restates a constraint the runtime checks before every
+  run); any other assertion, such as a divisibility guard, fails the
+  conversion because nothing would enforce it. A binding that cannot be
+  trusted is dropped: fewer facts, never a wrong one.
 - **Destinations.** Every destination comes from `createEmpty`, which emits the
   plain static `tensor.empty` for a static type and otherwise needs a size for
   each `?` dim. A pattern therefore cannot leave a dynamic dim unsized.

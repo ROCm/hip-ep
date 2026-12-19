@@ -197,23 +197,11 @@ class AssertScalar : public OpConversionPattern<Torch::Aten_AssertScalarOp> {
     bool condition;
     int64_t integer;
     if (!matchPattern(op.getSelf(), Torch::m_TorchConstantBool(&condition))) {
-      if (!matchPattern(op.getSelf(), Torch::m_TorchConstantInt(&integer))) {
-        // With dynamic inputs torch.export restates their constraints (for
-        // example s0 >= 2) as scalar assertions. The runtime checks those
-        // constraints before every run, so the assertion is redundant.
-        auto func = op->getParentOfType<func::FuncOp>();
-        bool symbolic =
-            func && llvm::any_of(
-                        llvm::seq(func.getNumArguments()), [&](unsigned index) {
-                          return func.getArgAttr(
-                              index, hip::pytorch::kSymbolicShapeArgAttr);
-                        });
-        if (!symbolic)
-          return rewriter.notifyMatchFailure(
-              op, "cannot prove the scalar assertion");
-        rewriter.eraseOp(op);
-        return success();
-      }
+      // Assertions on shape symbols that hold for every admitted size were
+      // erased by attachSymbolicShapes; any other one is unproven.
+      if (!matchPattern(op.getSelf(), Torch::m_TorchConstantInt(&integer)))
+        return rewriter.notifyMatchFailure(op,
+                                           "cannot prove the scalar assertion");
       condition = integer != 0;
     }
     if (!condition) {
