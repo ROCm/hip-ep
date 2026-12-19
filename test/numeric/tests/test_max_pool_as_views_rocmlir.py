@@ -52,9 +52,7 @@ def _make_model(x_shape, kernel, sliced, consumer, dtype, seed):
         src = "S"
     nodes += [
         helper.make_node("Transpose", [src], ["T"], perm=[0, 3, 1, 2]),
-        helper.make_node(
-            "MaxPool", ["T"], ["P"], kernel_shape=kernel, strides=kernel
-        ),
+        helper.make_node("MaxPool", ["T"], ["P"], kernel_shape=kernel, strides=kernel),
         helper.make_node("Transpose", ["P"], ["Q"], perm=[0, 2, 3, 1]),
     ]
     y_shape = [n, h // kernel[0], w // kernel[1], c]
@@ -67,7 +65,9 @@ def _make_model(x_shape, kernel, sliced, consumer, dtype, seed):
         nodes[-1].output[0] = "Y"
     x_info = helper.make_tensor_value_info("X", onnx_type, in_shape)
     y_info = helper.make_tensor_value_info("Y", onnx_type, y_shape)
-    return make_model_from_nodes(nodes, [x_info], [y_info], initializers=inits), in_shape
+    return make_model_from_nodes(
+        nodes, [x_info], [y_info], initializers=inits
+    ), in_shape
 
 
 def _dll_contains(path: Path, needle: bytes) -> bool:
