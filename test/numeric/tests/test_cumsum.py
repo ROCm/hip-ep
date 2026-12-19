@@ -9,7 +9,7 @@ ONNX-14 CumSum signature:
     y = CumSum(x, axis) {exclusive, reverse}
 
 `axis` is a 0-D scalar (i32 or i64) tensor; both flags default to 0.
-The runtime supports f16, f32, i32, i64 inputs.
+The runtime supports f16, f32, f64, i32, i64 inputs.
 
 Real-model footprint: attention-mask position-id computation in
 Llama / Qwen graphs uses a single CumSum on int64 [1, S] along axis=1
@@ -121,6 +121,22 @@ class TestCumSum:
             atol = 2e-2 if dtype == np.float16 else 1e-4
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=atol, rtol=1e-3)
+
+    @pytest.mark.parametrize("length", [17, 2051])
+    @pytest.mark.parametrize("exclusive", [0, 1])
+    @pytest.mark.parametrize("reverse", [0, 1])
+    def test_double_precision(self, model_runner, length, exclusive, reverse):
+        # Exercise a strided serial scan and a block scan with a partial
+        # second tile. All sums are exact in f64. Narrowing either the input
+        # or accumulator to f32 loses the low bits.
+        shape = [2, length, 3]
+        model = _make_cumsum_model(
+            np.float64, shape, axis=-2, exclusive=exclusive, reverse=reverse
+        )
+        x = np.ones(shape, dtype=np.float64)
+        x[:, -1 if reverse else 0, :] = 2**30 + np.arange(6).reshape(2, 3)
+        actual, expected = model_runner.run_sample(model, [x])
+        np.testing.assert_array_equal(actual[0], expected[0], strict=True)
 
     @pytest.mark.parametrize("seq_len", SEQ_LENS)
     def test_cumsum_position_ids_shape(self, model_runner, seq_len):
