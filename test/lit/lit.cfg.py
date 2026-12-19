@@ -101,6 +101,17 @@ config.substitutions.append(("%python", sys.executable))
 if getattr(config, "hip_static_plugins", False):
     config.available_features.add("hip_static_plugins")
 
+# The passes that need rocMLIR (ENABLE_ROCMLIRTRITON), such as
+# tosa-attention-to-rock.
+if getattr(config, "hip_rocmlir", False):
+    config.available_features.add("hip_rocmlir")
+
+# The Loom compiler backend (HIP_EP_ENABLE_LOOM) and its toolchain package.
+if getattr(config, "hip_loom", False):
+    config.available_features.add("hip_loom")
+    # A processor the package compiles for (its first target).
+    config.substitutions.append(("%loom_processor", config.hip_loom_processor))
+
 # What llama.cpp's ggml path builds (HIPDNN_EP_BUILD_GGML): its tests, and the
 # tools they read the compiled code and the ggml analyses with.
 if getattr(config, "hip_ggml", False):

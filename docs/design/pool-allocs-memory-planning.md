@@ -226,13 +226,16 @@ A domain with no dynamic groups and a zero-byte static prefix emits no `hip.get_
 
 ## Empty and single-allocation functions
 
-- A function with no body blocks (`funcOp.empty()`) is left unchanged and emits no pool module attributes.
-- If the entry block has no used `memref.alloc` candidates—because it has no allocations or every allocation is unused—PoolAllocs emits zeroed legacy pool attributes and makes no IR replacement.
+- A function with no body blocks (`funcOp.empty()`) is left unchanged and records no pool attributes.
+- If the entry block has no used `memref.alloc` candidates—because it has no allocations or every allocation is unused—PoolAllocs records zeroed legacy pool attributes on the function and makes no IR replacement.
 - A single used allocation is still pooled. Leaving it to lower as an unsupported per-inference device allocation is not a valid fallback.
 
 ## Compiler/runtime contract
 
-PoolAllocs writes MLIR module attributes:
+PoolAllocs records these attributes on each function it plans. It is a per-function pass, which MLIR runs in parallel, so it must
+not write the module that sibling threads share. `hip-collect-pool-metadata` runs right after it, copies `@main_graph`'s attributes
+onto the module (dropping any that `@main_graph` lacks), and removes the per-function copies, so only the module copy reaches
+`generate-interface`:
 
 | Attribute | Meaning |
 |---|---|
@@ -243,7 +246,7 @@ PoolAllocs writes MLIR module attributes:
 | `hipdnn.pool_sizes` | Per-domain static prefixes |
 | `hipdnn.buffer_domains` | Domain ID for each pooled allocation |
 
-The pool attributes are MLIR code-generation inputs, not fields in `schemas/model_metadata.fbs`. `generate-interface` emits `hipdnn_ep_pool_init` only when all three legacy attributes are present and `hipdnn.pool_size > 0`. Dynamic contributions are handled by the size operands on `hip.get_pool` during `inference_compute`.
+The pool attributes are MLIR code-generation inputs, not fields in `schemas/model_metadata.fbs`. `generate-interface` emits `hipdnn_ep_pool_init` only when all three legacy attributes are present and `hipdnn.pool_size > 0`, and rejects a summary whose `hipdnn.buffer_count` differs from the number of `hipdnn.buffer_offsets` entries. At run time only `hipdnn.pool_size` is used (it sizes pool 0 eagerly); the count and offsets are stored, and their only reader, `hipdnn_ep_get_buffer_from_pool`, is never called. Dynamic contributions are handled by the size operands on `hip.get_pool` during `inference_compute`.
 
 Pool behavior is therefore carried by generated LLVM IR plus `RuntimeState`, not by the FlatBuffers metadata blob. The optional multi-domain attributes are diagnostic/code-generation metadata; runtime domain selection comes from each lowered `hip.get_pool` call's `domain_id`.
 

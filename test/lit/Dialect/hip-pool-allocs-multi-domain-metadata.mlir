@@ -2,10 +2,11 @@
 // Licensed under the MIT License.
 //
 //===----------------------------------------------------------------------===//
-// Lock the multi-domain module-attribute layout emitted by
-// --hip-pool-allocs. This case lives in its own file because module
-// attributes are PER-MODULE: when multiple functions share a file, only
-// the last function's run leaves attributes on the module.
+// Lock the multi-domain pool-summary layout that --hip-pool-allocs records
+// on each function. (It is recorded on the function, not the module: the
+// pass runs per function, in parallel, and may not write the module that
+// sibling threads share. hip-collect-pool-metadata copies @main_graph's
+// summary to the module.)
 //
 // Contract checked here:
 //   * `hipdnn.pool_size` / `hipdnn.buffer_count` / `hipdnn.buffer_offsets`
@@ -19,7 +20,8 @@
 
 // RUN: hip-mlir-opt --hip-pool-allocs %s | FileCheck %s
 
-// CHECK: hipdnn.buffer_count = 2
+// CHECK-LABEL: func.func @multi_domain_metadata
+// CHECK-SAME: hipdnn.buffer_count = 2
 // CHECK-SAME: hipdnn.buffer_domains = [0, 1]
 // CHECK-SAME: hipdnn.buffer_offsets = [0, 0]
 // CHECK-SAME: hipdnn.domain_count = 2

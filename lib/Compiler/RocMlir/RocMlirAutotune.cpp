@@ -29,8 +29,10 @@
 
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/APInt.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopeExit.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
@@ -153,6 +155,40 @@ bool parseAutotuneBenchmark(StringRef name, AutotuneBenchmark &out) {
   else
     return false;
   return true;
+}
+
+llvm::DenseMap<unsigned, int64_t> autotuneKeyCountArguments(func::FuncOp func) {
+  llvm::DenseMap<unsigned, int64_t> counts;
+  if (func.isExternal())
+    return counts;
+  Block *entry = &func.getBody().front();
+  func.walk([&](rock::AttentionOp attention) {
+    Value last = attention.getLastValidKVIndex();
+    auto values = dyn_cast<ShapedType>(attention.getValues().getType());
+    if (!last || !values || values.getRank() != 3)
+      return;
+    // The values are [G, T, Hv], or [G, Hv, T] when transposed.
+    const int64_t keys = values.getDimSize(attention.getVTransposed() ? 2 : 1);
+    if (ShapedType::isDynamic(keys))
+      return;
+    // The integer arguments the index is computed from.
+    llvm::SmallVector<Value, 4> worklist = {last};
+    llvm::SmallPtrSet<Operation *, 8> visited;
+    while (!worklist.empty()) {
+      Value value = worklist.pop_back_val();
+      if (auto argument = dyn_cast<BlockArgument>(value)) {
+        auto type = dyn_cast<ShapedType>(argument.getType());
+        if (argument.getOwner() == entry && type &&
+            isa<IntegerType>(type.getElementType()))
+          counts[argument.getArgNumber()] = keys;
+        continue;
+      }
+      Operation *producer = value.getDefiningOp();
+      if (visited.insert(producer).second)
+        llvm::append_range(worklist, producer->getOperands());
+    }
+  });
+  return counts;
 }
 
 void rocMlirAutotuneBenchmarkFromEnv(AutotuneBenchmark &out) {
@@ -389,6 +425,19 @@ bool fillBenchmarkPattern(Type elementType, uint64_t seed,
   return true;
 }
 
+// The pattern of an integer argument that holds `value` in every element.
+void fillConstantPattern(Type elementType, int64_t value,
+                         std::vector<uint8_t> &pattern) {
+  const unsigned bits = elementType.getIntOrFloatBitWidth();
+  const unsigned elementBytes = bits / 8;
+  llvm::APInt element(bits, static_cast<uint64_t>(value), /*isSigned=*/true,
+                      /*implicitTrunc=*/true);
+  pattern.resize(kPatternElements * elementBytes);
+  for (size_t at = 0; at < pattern.size(); ++at)
+    pattern[at] = static_cast<uint8_t>(
+        element.extractBitsAsZExtValue(8, (at % elementBytes) * 8));
+}
+
 // Dialects the backend pipeline needs, built once. DialectRegistry is
 // move-only; each worker context reads this registry while loading its own
 // copy of the dialects. A throwaway context loads them on the calling thread
@@ -602,8 +651,8 @@ struct RocMlirAutotuner::Impl {
                   std::string &bestConfig, CompiledKernel &winner);
   bool autotuneKernel(ModuleOp module, StringRef kernelName,
                       CompiledKernel &out, bool deferCacheHits);
-  bool compileAndBenchmarkSearches(llvm::StringMap<CompiledKernel> &byKernel);
-  bool compileDeferredCacheHits(llvm::StringMap<CompiledKernel> &byKernel);
+  void compileAndBenchmarkSearches(llvm::StringMap<CompiledKernel> &byKernel);
+  void compileDeferredCacheHits(llvm::StringMap<CompiledKernel> &byKernel);
   const ProblemCacheLut &loadedProblemCache();
   bool checkProblemCacheFile(std::string &error);
   bool problemCacheActive() const;
@@ -611,9 +660,12 @@ struct RocMlirAutotuner::Impl {
   lookupProblemCache(StringRef problem,
                      const std::vector<std::string> &rejected);
   bool updateProblemCacheFile() const;
-  bool finish(llvm::StringMap<CompiledKernel> &byKernel) {
-    return compileAndBenchmarkSearches(byKernel) &&
-           compileDeferredCacheHits(byKernel);
+  // A kernel whose search or compile fails is reported and left without a
+  // binary in `byKernel`. The other kernels still compile: the embed decides
+  // whether the kernel runs as its hip ops or fails the module.
+  void finish(llvm::StringMap<CompiledKernel> &byKernel) {
+    compileAndBenchmarkSearches(byKernel);
+    compileDeferredCacheHits(byKernel);
   }
 };
 
@@ -640,6 +692,8 @@ bool AutotuneBuffers::initialize(ModuleOp module,
     return false;
   }
 
+  const llvm::DenseMap<unsigned, int64_t> keyCounts =
+      autotuneKeyCountArguments(func);
   std::vector<uint8_t> pattern;
   for (auto [argIndex, type] : llvm::enumerate(kernelArgTypes)) {
     size_t bytes = 0;
@@ -659,7 +713,12 @@ bool AutotuneBuffers::initialize(ModuleOp module,
     deviceBuffers.push_back(buffer);
     bufferBytes.push_back(bytes);
     Type elementType = cast<ShapedType>(type).getElementType();
-    if (!fillBenchmarkPattern(elementType, argIndex, pattern)) {
+    auto keyCount = keyCounts.find(static_cast<unsigned>(argIndex));
+    const bool wholeBytes = elementType.isIntOrFloat() &&
+                            elementType.getIntOrFloatBitWidth() % 8 == 0;
+    if (keyCount != keyCounts.end() && wholeBytes) {
+      fillConstantPattern(elementType, keyCount->second, pattern);
+    } else if (!fillBenchmarkPattern(elementType, argIndex, pattern)) {
       if (hipError_t status = fns.hipMemsetAsync(buffer, 0, bytes, stream);
           status != hipSuccess) {
         llvm::errs() << "error: hipMemsetAsync failed: "
@@ -1176,7 +1235,7 @@ bool RocMlirAutotuner::Impl::autotuneKernel(ModuleOp module,
   return true;
 }
 
-bool RocMlirAutotuner::Impl::compileAndBenchmarkSearches(
+void RocMlirAutotuner::Impl::compileAndBenchmarkSearches(
     llvm::StringMap<CompiledKernel> &byKernel) {
   std::vector<DeferredSearch> queued = std::move(searches);
   searches.clear();
@@ -1222,13 +1281,13 @@ bool RocMlirAutotuner::Impl::compileAndBenchmarkSearches(
       if (!parsed) {
         llvm::errs() << "error: failed to reparse rock module for '"
                      << search.kernelName << "'\n";
-        return false;
+        continue;
       }
       CompiledKernel winner;
       std::string bestConfig;
       if (!pickWinner(search.candidates, search.kernelName, *parsed, bestConfig,
                       winner))
-        return false;
+        continue;
       if (!search.cacheKey.empty()) {
         winnerCache[search.cacheKey] = bestConfig;
         measuredWinners[search.cacheKey] = bestConfig;
@@ -1245,7 +1304,7 @@ bool RocMlirAutotuner::Impl::compileAndBenchmarkSearches(
     if (cached == winnerCache.end()) {
       llvm::errs() << "error: no autotune winner for repeated problem on '"
                    << item.kernelName << "'\n";
-      return false;
+      continue;
     }
     DeferredCacheHit hit;
     hit.kernelName = std::move(item.kernelName);
@@ -1254,7 +1313,6 @@ bool RocMlirAutotuner::Impl::compileAndBenchmarkSearches(
     hit.cacheKey = std::move(item.cacheKey);
     cacheHits.push_back(std::move(hit));
   }
-  return true;
 }
 
 // One pool for every kernel that reused a winner. Each task compiles that
@@ -1263,12 +1321,12 @@ bool RocMlirAutotuner::Impl::compileAndBenchmarkSearches(
 // one that failed. Several kernels can share one bad LUT tile; the first
 // failure searches and stores a replacement, and a later failure must keep
 // that replacement instead of searching again.
-bool RocMlirAutotuner::Impl::compileDeferredCacheHits(
+void RocMlirAutotuner::Impl::compileDeferredCacheHits(
     llvm::StringMap<CompiledKernel> &byKernel) {
   std::vector<DeferredCacheHit> hits = std::move(cacheHits);
   cacheHits.clear();
   if (hits.empty())
-    return true;
+    return;
 
   const unsigned jobs = compileJobs(static_cast<unsigned>(hits.size()));
   if (log())
@@ -1323,10 +1381,9 @@ bool RocMlirAutotuner::Impl::compileDeferredCacheHits(
     CompiledKernel winner;
     if (!parsed || !autotuneKernel(*parsed, hit.kernelName, winner,
                                    /*deferCacheHits=*/false))
-      return false;
+      continue;
     byKernel[hit.kernelName] = std::move(winner);
   }
-  return true;
 }
 
 bool RocMlirAutotuner::Impl::checkProblemCacheFile(std::string &error) {
@@ -1456,7 +1513,8 @@ void RocMlirAutotuner::installInto(RocMlirEmbedOptions &opts) {
     return state->autotuneKernel(single, name, out, /*deferCacheHits=*/true);
   };
   state->finishFn = [state](llvm::StringMap<CompiledKernel> &byKernel) {
-    return state->finish(byKernel);
+    state->finish(byKernel);
+    return true;
   };
   opts.compileOne = state->compileOneFn;
   opts.finishCompiles = state->finishFn;

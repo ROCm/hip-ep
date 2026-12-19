@@ -615,11 +615,11 @@ struct RuntimeState {
 extern "C" void *hipdnn_ep_state_get_stream(RuntimeState *state) {
   return state->stream;
 }
-extern "C" void *hipdnn_ep_state_get_qmoe_scratch(RuntimeState *state) {
+extern "C" void *hipdnn_ep_state_get_workspace(RuntimeState *state) {
   return state->scratch;
 }
-extern "C" int hipdnn_ep_state_ensure_qmoe_scratch(RuntimeState *state,
-                                                   size_t bytes) {
+extern "C" int hipdnn_ep_state_ensure_workspace(RuntimeState *state,
+                                              size_t bytes) {
   // A conservative arena is allocated before all complete calls. No timed
   // allocation or replacement is allowed through this narrow state service.
   state->scratch_requested = bytes;
@@ -687,6 +687,7 @@ struct Case {
   std::string routing = "balanced";
   bool geglu = false;
   std::optional<bool> expect_geglu_fused;
+  bool check_fc_reuse = false;
   float alpha = 1.0f, beta = 0.0f,
         limit = std::numeric_limits<float>::infinity();
 };
@@ -1206,6 +1207,23 @@ static bool runCase(const Case &c, int iters, unsigned seed) {
     std::fprintf(stderr, "unexpected GeGLU dispatch for %s\n", shape.c_str());
     correct = false;
   }
+  if (c.check_fc_reuse) {
+    // Simulate an intervening workspace user outside the timed section.
+    // Enqueue the overwrite and QMoE back-to-back, with no host fence.
+    HIP_CHECK(hipMemsetAsync(state.scratch, 0xff, state.bytes, state.stream));
+    launch(nullptr, 0);
+    HIP_CHECK(hipStreamSynchronize(state.stream));
+    verify(ref);
+
+    // For these shapes the entire request, including routing and decode
+    // scratch, fits below the old three FP16 outputs alone.
+    const size_t separate = rows * (3 * c.inter + c.h) * sizeof(uint16_t);
+    if (state.scratch_requested >= separate) {
+      std::fprintf(stderr, "%s: expected scratch below %zu bytes, got %zu\n",
+                   shape.c_str(), separate, state.scratch_requested);
+      correct = false;
+    }
+  }
   const bool pass = passedTime(status, correct, ms);
   report("qmoe", shape,
          c.geglu ? (fusedCalls ? "fixed:wrap_qmoe:geglu_fused"
@@ -1362,6 +1380,17 @@ int main(int argc, char **argv) {
         geglu.fc2_bias = 1;
         geglu.expect_geglu_fused = false;
         cases.push_back(geglu);
+      }
+      // Force grouped prefill even at the largest fused burst cutoff. Test
+      // both FC1 (2 * inter) and FC2 (hidden) as the larger output.
+      for (int64_t inter : {128, 384}) {
+        Case c;
+        c.m = 65;
+        c.h = 512;
+        c.inter = inter;
+        c.topk = 4;
+        c.check_fc_reuse = true;
+        cases.push_back(c);
       }
     }
     for (const Case &c : cases)

@@ -8,8 +8,10 @@
 
 #include "hip/Compiler/RocMlir/RocMlirKernelCompiler.h"
 
+#include "hip/Compiler/RocMlir/TosaAttentionToRock.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
+#include "hip/Dialect/Hip/Transforms/RocMlirAttentionRegion.h"
 #include "hip/debug_log.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -349,12 +351,32 @@ void inlineRocMlirKernel(ModuleOp module, func::FuncOp hipKernel) {
         }
       }
       Operation *cloned = builder.clone(op, mapping);
-      if (auto constant = dyn_cast<ConstantOp>(cloned)) {
-        if (IntegerAttr order = constant.getSerializationOrderAttr()) {
+      // A constant keeps its order only when no other constant claims it.
+      auto claimOrder = [&](ConstantOp constant) {
+        if (IntegerAttr order = constant.getSerializationOrderAttr())
           if (!constantByOrder.try_emplace(order.getInt(), constant.getResult())
                    .second)
             constant.removeSerializationOrderAttr();
+      };
+      if (auto constant = dyn_cast<ConstantOp>(cloned)) {
+        claimOrder(constant);
+        continue;
+      }
+      // The same for a constant in the body of an attention region, which
+      // holds copies of the constants it reads (a scale that two attentions
+      // share is in both regions). The region goes back as its ops below,
+      // and those look for a carrier only above themselves: when the later
+      // of two kernels falls back first, the earlier one would put a second
+      // constant of that order in front of it.
+      SmallVector<ConstantOp> nested;
+      cloned->walk([&](ConstantOp constant) { nested.push_back(constant); });
+      for (ConstantOp constant : nested) {
+        if (Value carrier = reusableCarrier(constant)) {
+          constant.getResult().replaceAllUsesWith(carrier);
+          constant->erase();
+          continue;
         }
+        claimOrder(constant);
       }
     }
     auto ret = cast<func::ReturnOp>(body.getTerminator());
@@ -362,6 +384,18 @@ void inlineRocMlirKernel(ModuleOp module, func::FuncOp hipKernel) {
         ret.getOperands(), [&](Value v) { return mapping.lookup(v); });
     dispatch->replaceAllUsesWith(results);
     dispatch->erase();
+  }
+  // An attention region has no lowering of its own: outside a kernel it runs
+  // as the ops it holds.
+  SmallVector<RocMlirAttentionOp> regions;
+  module.walk([&](RocMlirAttentionOp region) {
+    if (!region->getParentOfType<func::FuncOp>()->hasAttr("rock.kernel"))
+      regions.push_back(region);
+  });
+  IRRewriter rewriter(module.getContext());
+  for (RocMlirAttentionOp region : regions) {
+    rewriter.setInsertionPoint(region);
+    inlineRocMlirAttention(region, rewriter);
   }
 }
 
@@ -436,6 +470,10 @@ bool rocMlirSplitKTuningEnabled() {
   return hip_env_is_on("HIPDNN_EP_ROCMLIR_SPLITK");
 }
 
+int64_t getRocMlirLastLevelCacheBytes(StringRef arch) {
+  return rock::getLastLevelCacheSize(arch);
+}
+
 std::vector<std::string> getRocMlirGemmAccelTypes(MLIRContext &context,
                                                   StringRef arch) {
   Builder b(&context);
@@ -467,12 +505,17 @@ void registerRocMlirDialects(MLIRContext &context) {
   context.loadAllAvailableDialects();
 }
 
-OwningOpRef<ModuleOp> buildRocMlirTosaClone(ModuleOp module) {
-  OwningOpRef<ModuleOp> tosaModule = module.clone();
-  PassManager pm(tosaModule->getContext());
+// hip -> tosa on every `rock.kernel` func of `module`.
+static bool lowerKernelsToTosa(ModuleOp module) {
+  PassManager pm(module.getContext());
   pm.addNestedPass<func::FuncOp>(createConvertHipToTosaPass());
   pm.addPass(createCanonicalizerPass());
-  if (failed(pm.run(*tosaModule)))
+  return succeeded(pm.run(module));
+}
+
+OwningOpRef<ModuleOp> buildRocMlirTosaClone(ModuleOp module) {
+  OwningOpRef<ModuleOp> tosaModule = module.clone();
+  if (!lowerKernelsToTosa(*tosaModule))
     return nullptr;
   return tosaModule;
 }
@@ -519,10 +562,7 @@ takeRocMlirKernelsAsTosaModule(ModuleOp module, StringRef arch, int64_t numCU) {
   // from every loaded dialect each time it is constructed, and with the rock
   // and triton dialects registered that fixed cost dominates the actual work
   // on a single outlined kernel.
-  PassManager pm(kernels->getContext());
-  pm.addNestedPass<func::FuncOp>(createConvertHipToTosaPass());
-  pm.addPass(createCanonicalizerPass());
-  if (failed(pm.run(*kernels)))
+  if (!lowerKernelsToTosa(*kernels))
     return nullptr;
   return kernels;
 }
@@ -560,6 +600,9 @@ bool compileRocMlirBackend(ModuleOp kernelModule, StringRef arch,
 bool runRocMlirHighLevelPipeline(ModuleOp kernelModule) {
   PassManager pm(kernelModule.getContext());
   pm.setNesting(PassManager::Nesting::Implicit);
+  // rocMLIR's own conversion has no entry for the attention op of
+  // convert-hip-to-tosa, so that op becomes rock.attention first.
+  pm.addNestedPass<func::FuncOp>(createTosaAttentionToRockPass());
   rock::buildHighlevelPipeline(pm);
   return succeeded(pm.run(kernelModule));
 }
@@ -567,21 +610,22 @@ bool runRocMlirHighLevelPipeline(ModuleOp kernelModule) {
 bool compileRocMlirDefaultPerfConfig(ModuleOp kernelModule, StringRef arch,
                                      CompiledKernel &out) {
   // Only an elementwise kernel can fold away to nothing rocMLIR can compile.
-  // A conv or gemm keeps the tuning-space path below.
+  // A conv, gemm or attention keeps the tuning-space path below.
   if (isRocMlirElementwiseKernelModule(kernelModule)) {
     if (!hasRocMlirComputation(kernelModule))
       return false;
     return compileRocMlirBackend(kernelModule, arch, /*perfConfig=*/"", out);
   }
 
-  // Affix a perfConfig to the gemm op (the `perf_config` string attr), taking
-  // entries of the tuning search space in order; autotuning callers substitute
-  // their own compileOne instead, which is why this is not folded into the
-  // backend call. Entry 0 is conservatively applicable for most problems but
-  // not all: a very large GEMM can give it a launch over the dispatch packet's
-  // work-item limit. rocMLIR marks such a config `rock.not_applicable`, so try
-  // the next one; any other failure is a real lowering error and stops here.
-  // Every failed config gets a warning on stderr.
+  // Affix a perfConfig to the gemm or attention op (the `perf_config` string
+  // attr), taking entries of the tuning search space in order; autotuning
+  // callers substitute their own compileOne instead, which is why this is not
+  // folded into the backend call. Entry 0 is conservatively applicable for most
+  // problems but not all: a very large GEMM can give it a launch over the
+  // dispatch packet's work-item limit. rocMLIR marks such a config
+  // `rock.not_applicable`, so try the next one; any other failure is a real
+  // lowering error and stops here. Every failed config gets a warning on
+  // stderr.
   std::unique_ptr<rock::TuningParamSet> space(rock::createTunableParamSpace(
       kernelModule, rock::TuningParamSetKind::Full));
   if (!space || space->tuningRange.empty())
@@ -682,11 +726,17 @@ compileAndEmbedRocMlirKernels(ModuleOp module,
   if (kernelNames.empty())
     return success();
 
-  // Pristine HIP bodies of elementwise kernels. A conv or gemm that rocMLIR
-  // cannot compile still fails the module. An elementwise kernel can fold
-  // away (hip.max(%x, %x)) or fail in the backend (an i64 chain:
-  // rock.blockwise_load/store stop at 32-bit integers); that kernel runs as
-  // its hip ops. With `strictElementwise`, only a kernel that folds away does.
+  // Pristine HIP bodies of the kernels. A conv or gemm that rocMLIR cannot
+  // compile fails the module: its integer and fused forms have no HIP
+  // kernels. Two kinds of kernel can run as their hip ops instead:
+  //  - an elementwise kernel, which can fold away (hip.max(%x, %x)) or fail
+  //    in the backend (an i64 chain: rock.blockwise_load/store stop at 32-bit
+  //    integers);
+  //  - an attention kernel, whose hip.multi_head_attention goes back to
+  //    main_graph and runs on the HIP runtime, or whose
+  //    hip.rocmlir_attention goes back as the ops it holds, together with
+  //    the views and pointwise ops the kernel took around it.
+  // With `strict`, only a kernel that folds away does.
   OwningOpRef<ModuleOp> hipKernels = ModuleOp::create(module.getLoc());
   for (auto func : module.getOps<func::FuncOp>())
     if (func->hasAttr("rock.kernel"))
@@ -695,8 +745,15 @@ compileAndEmbedRocMlirKernels(ModuleOp module,
     auto func = hipKernels->lookupSymbol<func::FuncOp>(name);
     return func && func->hasAttr("rock.nongemm");
   };
+  auto attentionKernel = [&](StringRef name) {
+    auto func = hipKernels->lookupSymbol<func::FuncOp>(name);
+    return func && llvm::any_of(func.getBody().front(), [](Operation &op) {
+             return isa<MultiHeadAttentionOp, RocMlirAttentionOp>(op);
+           });
+  };
   auto canFallBack = [&](StringRef name) {
-    return !options.strictElementwise && elementwiseKernel(name);
+    return !options.strict &&
+           (elementwiseKernel(name) || attentionKernel(name));
   };
   llvm::StringSet<> onHipPath;
   auto runOnHipPath = [&](StringRef name, StringRef reason) {
@@ -785,7 +842,8 @@ compileAndEmbedRocMlirKernels(ModuleOp module,
     auto it = compiledByKernel.find(name);
     if (it == compiledByKernel.end() || it->second.binary.empty()) {
       if (!canFallBack(name))
-        return module.emitError() << "rocMLIR deferred kernel compiles failed";
+        return module.emitError()
+               << "rocMLIR deferred compile failed for kernel '" << name << "'";
       compiledByKernel.erase(name);
       fallBack(name, "deferred compile");
     }

@@ -1,0 +1,32 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// F32-output entry for the shared M128 x N64/K32 schedule.
+// The half_storage specialization selects F16 or F32 activations.
+// Grid X covers N in groups of 64; grid Y covers live M in groups of 128.
+// The shared wmma_128x64 core owns operand staging, tail guards and publication.
+target.decl @hip_packed_f16_matrix
+
+func.decl @hip_wmma_128x64(%half_storage: i1, %half_output: i1, %format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index, %packed_size: index,
+    %table_size: index, %m: index, %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer)
+
+// Eight waves cover N64 x M128. Each wave shares its weight fragment across
+// four consecutive M16 fragments. K ordering and F16 operands are unchanged.
+func.decl pure @hip_f16_prefill_tile_grid(%m: index, %n: index, %tile_m: index, %tile_n: index) -> (index, index, index)
+
+kernel.def target(@hip_packed_f16_matrix) @packed_matmul_wmma_rows_f32_128x64(%m: index, %n: index) {
+  %one = index.constant 1 : index
+  %tile_n = index.constant 64 : index
+  %tile_m = index.constant 128 : index
+  %gx, %gy, %threads = func.call pure @hip_f16_prefill_tile_grid(%m, %n, %tile_m, %tile_n) : (index, index, index, index) -> (index, index, index)
+  kernel.launch.config workgroups(%gx, %gy, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%half_storage: i1, %format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index, %packed_size: index,
+    %table_size: index, %m: index, %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer) {
+  %half_output = scalar.constant false : i1
+  func.call @hip_wmma_128x64(%half_storage, %half_output, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %m, %a, %b, %tables, %y) : (i1, i1, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+  kernel.return
+}

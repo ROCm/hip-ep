@@ -1,0 +1,22 @@
+{
+ "corpus": "packed-projection-shapes.csv, K % 256 == 0 (123 shapes)",
+ "epsilon": "35.68% for M < 16, 5.19% for M >= 16 (T41 default repeat, nearest-rank p95; the row kernel is bimodal across rotated weight copies below M = 16)",
+ "excluded": "1,536 forced records whose kernel and grid equal the built-in schedule's at the same point (the default record represents that launch) (T41); none in the M = 2..14 sweep",
+ "ggml": "ggml-org/llama.cpp f749e1390ba0ed2aeb049432a82aaf1cc6658797 (Vulkan baseline and gguf-py oracle)",
+ "harness": "HIP-EP's test-loom-packed-device time-files runner and a llama.cpp Vulkan timing harness; neither is in this repository, and the raw records are kept out of tree",
+ "loom_pin": "hrx-system tag hip-ep-pin-4 of https://github.com/fhanuman/hrx-system (ce50953ed31295669a02364174aee93df19ffeea): ROCm/hrx-system main 4736594d plus ROCm/hrx-system#3770",
+ "median_us": "5-sample median",
+ "protocol": "cold weights (>= 128 MiB rotated), 200 warm-ups, rocprofv3 kernel time; every launch matched its CPU-predicted kernel, grid and workgroup; sampled float64 gguf-py oracle (worst ratio 0.108)",
+ "sweeps": {
+  "t41": {
+   "raw_data": "9,555 Loom and 1,645 Vulkan timing records at the corpus row counts",
+   "sweep": "T41 Q4_K FP32 (gfx1201 RX 9070 XT, 64 CUs): the built-in schedule and every legal FP32 layout at the 1,645 corpus (N, K, M) points over 123 shapes",
+   "toolchain_json_sha256": "6655c70195869967180a0ceb53835ca33f1846b7c79bc1059af56269a0d311c7"
+  },
+  "t41_m2to14": {
+   "raw_data_sha256": "a73ca9e759bad097f9df23085ead99eb56f0f5ce43524b34350de12800ff5f59",
+   "sweep": "RX 9070 XT (gfx1201, 64 CUs): the built-in schedule and every FP32 layout legal for every decoded encoding at M = 2, 3, 4, 6, 9, 12, 14 over the same 123 shapes (4,270 records)",
+   "toolchain_json_sha256": "181e34ffc29ebf2d0bd4c10e03a65f7eb057d299f09bd8b7544753fdd686329f"
+  }
+ }
+}

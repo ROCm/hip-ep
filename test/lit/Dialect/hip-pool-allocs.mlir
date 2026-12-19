@@ -251,14 +251,14 @@ func.func @dynamic_disjoint_share(
   return %alloc1 : memref<?x4xf32>
 }
 
-// ===== Metadata: attributes are no longer emitted =====
+// ===== Metadata: the pool summary is recorded on the function =====
 //
-// Pool metadata (hipdnn.pool_size, hipdnn.buffer_offsets) is removed;
-// pool sizing is handled at runtime via hip.get_pool.
+// hip-pool-allocs runs per function, so it records the summary on the
+// function it planned, never on the module that sibling threads share.
+// hip-collect-pool-metadata copies @main_graph's summary to the module.
 //
 // CHECK-LABEL: func.func @metadata_attributes
-// CHECK-NOT:     hipdnn.pool_size
-// CHECK-NOT:     hipdnn.buffer_offsets
+// CHECK-SAME:    attributes {hipdnn.buffer_count = 2 : i64, hipdnn.buffer_offsets = [0, 256], hipdnn.pool_size = 512 : i64}
 // CHECK:         hip.get_pool({{.*}}) : memref<?xi8>
 func.func @metadata_attributes(
     %ctx: !hip.context,
@@ -296,10 +296,10 @@ func.func @preexisting_deallocs(
   return
 }
 
-// ===== Dynamic metadata: attributes no longer emitted =====
+// ===== Dynamic metadata: a dynamic offset is recorded as -1 =====
 //
 // CHECK-LABEL: func.func @dynamic_metadata
-// CHECK-NOT:     hipdnn.buffer_offsets
+// CHECK-SAME:    attributes {hipdnn.buffer_count = 2 : i64, hipdnn.buffer_offsets = [0, -1], hipdnn.pool_size = 0 : i64}
 // CHECK:         hip.get_pool({{.*}}) : memref<?xi8>
 func.func @dynamic_metadata(
     %ctx: !hip.context,

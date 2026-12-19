@@ -106,6 +106,44 @@ class Hip_DpsOp_AutoReifyInfer<string mnemonic,
   let extraClassDefinition = reifyClassDefinition # inferClassDefinition;
 }
 
+// Quantized I/O of a float kernel.
+//
+// An op that lists these attributes can take the place of a
+// `hip.dequantize_linear -> op -> hip.quantize_linear` chain (per-tensor
+// parameters, one 8- or 16-bit storage type on both ends). When they are
+// present the op's data input and output hold quantized codes; its kernel
+// dequantizes each element it reads and quantizes each element it writes, in
+// registers, and computes in float as before:
+//
+//   x   = (code_in - qdq_input_zp) * qdq_input_scale
+//   y   = op(x)
+//   out = saturate(round(y / qdq_output_scale) + qdq_output_zp)
+//
+// which is the arithmetic of the two ops it replaces, so the codes are the
+// same. All four attributes are present or none is; without them the op is
+// the float op. `hip-fusion-transform` creates the quantized form
+// (fusion_pattern/QdqKernelIo.pdll); `mlir::hip::getQdqIo` reads it and
+// `verifyQdqIo` checks it (HipQdqIo.h).
+//
+// Usage: `let arguments = !con((ins ...), Hip_QdqIoAttrs);`. The generated
+// builders then take the four attributes; an op that is built from values
+// alone also declares a builder for the float form.
+defvar Hip_QdqIoAttrs = (ins
+  OptionalAttr<F32Attr>:$qdq_input_scale,
+  OptionalAttr<I64Attr>:$qdq_input_zp,
+  OptionalAttr<F32Attr>:$qdq_output_scale,
+  OptionalAttr<I64Attr>:$qdq_output_zp
+);
+
+// A second quantized data input of an op with Hip_QdqIoAttrs (the skip of a
+// residual layer norm): it is dequantized like the first, with a scale and a
+// zero point of its own, and has the same storage type. Present exactly when
+// the four attributes are.
+defvar Hip_QdqSecondInputAttrs = (ins
+  OptionalAttr<F32Attr>:$qdq_input2_scale,
+  OptionalAttr<I64Attr>:$qdq_input2_zp
+);
+
 // Parameterized sub-base for ONNX-style reduction ops (reduce_sum,
 // reduce_max, reduce_prod). Auto-emits a `reifyResultShapes` body
 // that calls `mlir::hip::reifyReductionShape` — which tries
@@ -1895,7 +1933,7 @@ def Hip_LayerNormOp : Hip_DpsOp_AutoReify<"layer_norm", [AttrSizedOperandSegment
     ```
   }];
 
-  let arguments = (ins
+  let arguments = !con((ins
     Hip_ContextType:$ctx,
 
     // ONNX spec inputs 1-2 (required)
@@ -1912,7 +1950,7 @@ def Hip_LayerNormOp : Hip_DpsOp_AutoReify<"layer_norm", [AttrSizedOperandSegment
     DefaultValuedAttr<I64Attr, "-1">:$axis,
     DefaultValuedAttr<F32Attr, "9.99999974E-6">:$epsilon,
     DefaultValuedAttr<I64Attr, "1">:$stash_type
-  );
+  ), Hip_QdqIoAttrs);
 
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(`
@@ -1949,14 +1987,25 @@ def Hip_InstanceNormOp : Hip_DpsOp_AutoReifyInfer<"instance_norm"> {
     ```
   }];
 
-  let arguments = (ins
+  let arguments = !con((ins
     Hip_ContextType:$ctx,
     Hip_TensorOrMemRef:$input,
     Hip_TensorOrMemRef:$scale,
     Hip_TensorOrMemRef:$bias,
     Hip_TensorOrMemRef:$output,
     DefaultValuedAttr<F32Attr, "1.000000e-05">:$epsilon
-  );
+  ), Hip_QdqIoAttrs);
+
+  // The float form, without the qdq_* attributes.
+  let builders = [
+    OpBuilder<(ins "::mlir::Value":$ctx, "::mlir::Value":$input,
+                   "::mlir::Value":$scale, "::mlir::Value":$bias,
+                   "::mlir::Value":$output, "::mlir::FloatAttr":$epsilon), [{
+      build($_builder, $_state, ctx, input, scale, bias, output, epsilon,
+            ::mlir::FloatAttr(), ::mlir::IntegerAttr(), ::mlir::FloatAttr(),
+            ::mlir::IntegerAttr());
+    }]>
+  ];
 
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(`
@@ -1993,7 +2042,7 @@ def Hip_BatchNormOp : Hip_DpsOp_AutoReifyInfer<"batch_norm"> {
     ```
   }];
 
-  let arguments = (ins
+  let arguments = !con((ins
     Hip_ContextType:$ctx,
     Hip_TensorOrMemRef:$input,
     Hip_TensorOrMemRef:$scale,
@@ -2002,7 +2051,29 @@ def Hip_BatchNormOp : Hip_DpsOp_AutoReifyInfer<"batch_norm"> {
     Hip_TensorOrMemRef:$variance,
     Hip_TensorOrMemRef:$output,
     DefaultValuedAttr<F32Attr, "1.000000e-05">:$epsilon
-  );
+  ), Hip_QdqIoAttrs);
+
+  // The float form, without the qdq_* attributes, with the result type
+  // inferred or given.
+  let builders = [
+    OpBuilder<(ins "::mlir::Value":$ctx, "::mlir::Value":$input,
+                   "::mlir::Value":$scale, "::mlir::Value":$bias,
+                   "::mlir::Value":$mean, "::mlir::Value":$variance,
+                   "::mlir::Value":$output, "::mlir::FloatAttr":$epsilon), [{
+      build($_builder, $_state, ctx, input, scale, bias, mean, variance,
+            output, epsilon, ::mlir::FloatAttr(), ::mlir::IntegerAttr(),
+            ::mlir::FloatAttr(), ::mlir::IntegerAttr());
+    }]>,
+    OpBuilder<(ins "::mlir::TypeRange":$resultTypes, "::mlir::Value":$ctx,
+                   "::mlir::Value":$input, "::mlir::Value":$scale,
+                   "::mlir::Value":$bias, "::mlir::Value":$mean,
+                   "::mlir::Value":$variance, "::mlir::Value":$output,
+                   "::mlir::FloatAttr":$epsilon), [{
+      build($_builder, $_state, resultTypes, ctx, input, scale, bias, mean,
+            variance, output, epsilon, ::mlir::FloatAttr(),
+            ::mlir::IntegerAttr(), ::mlir::FloatAttr(), ::mlir::IntegerAttr());
+    }]>
+  ];
 
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(`
@@ -2041,6 +2112,9 @@ def Hip_GroupNormOp : Hip_DpsOp_AutoReifyInfer<"group_norm"> {
     tensor: the norm before the residual is added, and the sum before the
     LeakyReLU slope.
 
+    With the `qdq_*` attributes (quantized I/O) the op has no residual and
+    its activation is none or SiLU.
+
     ReLU is `hip.max(y, +0)` with the operands in that order: a NaN or -0 `y`
     gives +0. `alpha` is an f32 for every element type, where
     `hip.leaky_relu` multiplies f64 elements by an f64 slope; `leakyReluAlpha`
@@ -2058,7 +2132,7 @@ def Hip_GroupNormOp : Hip_DpsOp_AutoReifyInfer<"group_norm"> {
     ```
   }];
 
-  let arguments = (ins
+  let arguments = !con((ins
     Hip_ContextType:$ctx,
     Hip_TensorOrMemRef:$input,
     Hip_TensorOrMemRef:$scale,
@@ -2070,7 +2144,24 @@ def Hip_GroupNormOp : Hip_DpsOp_AutoReifyInfer<"group_norm"> {
     DefaultValuedAttr<I64Attr, "1">:$channels_last,
     DefaultValuedAttr<F32Attr, "1.000000e-05">:$epsilon,
     DefaultValuedAttr<F32Attr, "0.01">:$alpha
-  );
+  ), Hip_QdqIoAttrs);
+
+  // The float form, without the qdq_* attributes.
+  let builders = [
+    OpBuilder<(ins "::mlir::Value":$ctx, "::mlir::Value":$input,
+                   "::mlir::Value":$scale, "::mlir::Value":$bias,
+                   "::mlir::Value":$residual, "::mlir::Value":$output,
+                   "::mlir::IntegerAttr":$groups,
+                   "::mlir::IntegerAttr":$activation,
+                   "::mlir::IntegerAttr":$channels_last,
+                   "::mlir::FloatAttr":$epsilon,
+                   "::mlir::FloatAttr":$alpha), [{
+      build($_builder, $_state, ctx, input, scale, bias, residual, output,
+            groups, activation, channels_last, epsilon, alpha,
+            ::mlir::FloatAttr(), ::mlir::IntegerAttr(), ::mlir::FloatAttr(),
+            ::mlir::IntegerAttr());
+    }]>
+  ];
 
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(`
@@ -2633,7 +2724,7 @@ def Hip_SkipLayerNormOp :
     ```
   }];
 
-  let arguments = (ins
+  let arguments = !con((ins
     Hip_ContextType:$ctx,
     Hip_TensorOrMemRef:$input,
     Hip_TensorOrMemRef:$skip,
@@ -2646,7 +2737,7 @@ def Hip_SkipLayerNormOp :
 
     F32Attr:$epsilon,
     UnitAttr:$round_sum
-  );
+  ), Hip_QdqIoAttrs, Hip_QdqSecondInputAttrs);
 
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(`
@@ -2724,6 +2815,8 @@ def Hip_RopeOp : Hip_DpsOp_WithInfer<"rope"> {
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+
+  let hasCanonicalizer = 1;
 }
 
 def Hip_MRotaryEmbeddingOp : Hip_DpsOp_AutoReifyInfer<"mrotary_embedding"> {
@@ -2986,12 +3079,31 @@ def Hip_MaxOp : Hip_DpsOp_Broadcast<"max",
 
 def Hip_MiopenSoftmaxOp : Hip_DpsOp_AutoReifyInfer<"miopen.softmax"> {
   let summary = "Softmax via miopenSoftmaxForward_V2 (row-wise, last dim)";
-  let arguments = (ins
+  let description = [{
+    Softmax over the last dim of a float tensor. `log_output` makes it a log
+    softmax, x - max - log(sum(exp(x - max))), computed by the same kernels
+    without forming the probabilities. With the `qdq_*` attributes (see
+    Hip_QdqIoAttrs) `input` and `output` hold quantized codes of one 8- or
+    16-bit type and the kernel dequantizes and quantizes them itself; there
+    is no log softmax with quantized I/O.
+  }];
+  let arguments = !con((ins
     Hip_ContextType:$ctx,
     Hip_TensorOrMemRef:$input,
-    Hip_TensorOrMemRef:$output
-  );
+    Hip_TensorOrMemRef:$output,
+    DefaultValuedAttr<BoolAttr, "false">:$log_output
+  ), Hip_QdqIoAttrs);
   // result_tensors inherited from Hip_DpsOp
+  // The float form, without the qdq_* attributes.
+  let builders = [
+    OpBuilder<(ins "::mlir::Value":$ctx, "::mlir::Value":$input,
+                   "::mlir::Value":$output,
+                   CArg<"bool", "false">:$log_output), [{
+      build($_builder, $_state, ctx, input, output,
+            $_builder.getBoolAttr(log_output), ::mlir::FloatAttr(),
+            ::mlir::IntegerAttr(), ::mlir::FloatAttr(), ::mlir::IntegerAttr());
+    }]>
+  ];
   let hasCustomAssemblyFormat = 1;
   let hasVerifier = 1;
 }
@@ -4180,6 +4292,38 @@ def Hip_OrOp : Hip_DpsOp_Broadcast<"or", /*operandGetters=*/["Lhs", "Rhs"]> {
   }];
 }
 
+class Hip_BinaryBitwiseOp<string mnemonic, string formula> :
+    Hip_DpsOp_Broadcast<mnemonic, ["A", "B"], "C"> {
+  let summary = formula;
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$A,
+    Hip_TensorOrMemRef:$B,
+    Hip_TensorOrMemRef:$C
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $A `,` $B `:` type($A) `,` type($B) `)`
+    `outs` `(` $C `:` type($C) `)` attr-dict (`:` type($result_tensors)^)?
+  }];
+}
+
+def Hip_BitwiseAndOp : Hip_BinaryBitwiseOp<"bitwise_and", "C = A & B">;
+def Hip_BitwiseOrOp : Hip_BinaryBitwiseOp<"bitwise_or", "C = A | B">;
+def Hip_BitwiseXorOp : Hip_BinaryBitwiseOp<"bitwise_xor", "C = A ^ B">;
+
+def Hip_BitwiseNotOp : Hip_DpsOp_AutoReifyInfer<"bitwise_not", "Y"> {
+  let summary = "Y = ~X";
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$X,
+    Hip_TensorOrMemRef:$Y
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $X `:` type($X) `)`
+    `outs` `(` $Y `:` type($Y) `)` attr-dict (`:` type($result_tensors)^)?
+  }];
+}
+
 def Hip_IsNaNOp : Hip_DpsOp_AutoReifyInfer<"isnan", "Y"> {
   let summary = "Element-wise NaN test: y = isnan(x)";
   let description = [{
@@ -4716,6 +4860,12 @@ def Hip_ReduceSumOp : Hip_DpsOp_Reduction<"reduce_sum"> {
     normalized, sorted reduced axes. The LLVM lowering derives the inner
     stride from it; without it the stride is inferred from the shapes.
 
+    With the `qdq_*` attributes (see Hip_QdqIoAttrs) `data` and `output` hold
+    quantized codes of one 8- or 16-bit storage type. The kernel adds the codes
+    of a slice as integers, so the sum is exact, and converts once:
+    `saturate(round(M * (SUM - n * qdq_input_zp)) + qdq_output_zp)` with
+    `M = qdq_input_scale / qdq_output_scale` and n the elements of a slice.
+
     Example:
     ```mlir
     hip.reduce_sum(%ctx) ins(%data, %axes : memref<1x128xi64, 1>, memref<i64, 1>)
@@ -4723,7 +4873,7 @@ def Hip_ReduceSumOp : Hip_DpsOp_Reduction<"reduce_sum"> {
     ```
   }];
 
-  let arguments = (ins
+  let arguments = !con((ins
     Hip_ContextType:$ctx,
     Hip_TensorOrMemRef:$data,
     Hip_TensorOrMemRef:$axes,
@@ -4731,7 +4881,30 @@ def Hip_ReduceSumOp : Hip_DpsOp_Reduction<"reduce_sum"> {
     DefaultValuedAttr<I64Attr, "1">:$keepdims,
     DefaultValuedAttr<I64Attr, "0">:$noop_with_empty_axes,
     OptionalAttr<DenseI64ArrayAttr>:$reduced_axes
-  );
+  ), Hip_QdqIoAttrs);
+
+  // The float forms, without the qdq_* attributes: with the result type
+  // inferred, and with it given.
+  let builders = [
+    OpBuilder<(ins "::mlir::Value":$ctx, "::mlir::Value":$data,
+                   "::mlir::Value":$axes, "::mlir::Value":$output,
+                   "::mlir::IntegerAttr":$keepdims,
+                   "::mlir::IntegerAttr":$noop_with_empty_axes,
+                   "::mlir::DenseI64ArrayAttr":$reduced_axes), [{
+      build($_builder, $_state, ctx, data, axes, output, keepdims,
+            noop_with_empty_axes, reduced_axes, ::mlir::FloatAttr(),
+            ::mlir::IntegerAttr(), ::mlir::FloatAttr(), ::mlir::IntegerAttr());
+    }]>,
+    OpBuilder<(ins "::mlir::TypeRange":$resultTypes, "::mlir::Value":$ctx,
+                   "::mlir::Value":$data, "::mlir::Value":$axes,
+                   "::mlir::Value":$output, "::mlir::IntegerAttr":$keepdims,
+                   "::mlir::IntegerAttr":$noop_with_empty_axes,
+                   "::mlir::DenseI64ArrayAttr":$reduced_axes), [{
+      build($_builder, $_state, resultTypes, ctx, data, axes, output, keepdims,
+            noop_with_empty_axes, reduced_axes, ::mlir::FloatAttr(),
+            ::mlir::IntegerAttr(), ::mlir::FloatAttr(), ::mlir::IntegerAttr());
+    }]>
+  ];
 
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $data `,` $axes `:` type($data) `,` type($axes) `)`
@@ -4742,6 +4915,7 @@ def Hip_ReduceSumOp : Hip_DpsOp_Reduction<"reduce_sum"> {
   // Forwards the input when every reduced axis has extent 1. See
   // lib/Dialect/Hip/IR/HipReduceCanonicalize.cpp.
   let hasCanonicalizer = 1;
+  let hasVerifier = 1;
 }
 
 def Hip_ReduceMeanOp : Hip_DpsOp_Reduction<"reduce_mean"> {
@@ -4768,6 +4942,12 @@ def Hip_ReduceMeanOp : Hip_DpsOp_Reduction<"reduce_mean"> {
     normalized, sorted reduced axes. The LLVM lowering derives the inner
     stride from it; without it the stride is inferred from the shapes.
 
+    With the `qdq_*` attributes (see Hip_QdqIoAttrs) `data` and `output` hold
+    quantized codes of one 8- or 16-bit storage type. The kernel adds the codes
+    of a slice as integers, so the sum is exact, and converts once:
+    `saturate(round(M * (SUM / n - qdq_input_zp)) + qdq_output_zp)` with
+    `M = qdq_input_scale / qdq_output_scale` and n the elements of a slice.
+
     Example:
     ```mlir
     hip.reduce_mean(%ctx) ins(%data, %axes : memref<1x128xf16, 1>, memref<i64, 1>)
@@ -4775,7 +4955,7 @@ def Hip_ReduceMeanOp : Hip_DpsOp_Reduction<"reduce_mean"> {
     ```
   }];
 
-  let arguments = (ins
+  let arguments = !con((ins
     Hip_ContextType:$ctx,
     Hip_TensorOrMemRef:$data,
     Hip_TensorOrMemRef:$axes,
@@ -4783,7 +4963,30 @@ def Hip_ReduceMeanOp : Hip_DpsOp_Reduction<"reduce_mean"> {
     DefaultValuedAttr<I64Attr, "1">:$keepdims,
     DefaultValuedAttr<I64Attr, "0">:$noop_with_empty_axes,
     OptionalAttr<DenseI64ArrayAttr>:$reduced_axes
-  );
+  ), Hip_QdqIoAttrs);
+
+  // The float forms, without the qdq_* attributes: with the result type
+  // inferred, and with it given.
+  let builders = [
+    OpBuilder<(ins "::mlir::Value":$ctx, "::mlir::Value":$data,
+                   "::mlir::Value":$axes, "::mlir::Value":$output,
+                   "::mlir::IntegerAttr":$keepdims,
+                   "::mlir::IntegerAttr":$noop_with_empty_axes,
+                   "::mlir::DenseI64ArrayAttr":$reduced_axes), [{
+      build($_builder, $_state, ctx, data, axes, output, keepdims,
+            noop_with_empty_axes, reduced_axes, ::mlir::FloatAttr(),
+            ::mlir::IntegerAttr(), ::mlir::FloatAttr(), ::mlir::IntegerAttr());
+    }]>,
+    OpBuilder<(ins "::mlir::TypeRange":$resultTypes, "::mlir::Value":$ctx,
+                   "::mlir::Value":$data, "::mlir::Value":$axes,
+                   "::mlir::Value":$output, "::mlir::IntegerAttr":$keepdims,
+                   "::mlir::IntegerAttr":$noop_with_empty_axes,
+                   "::mlir::DenseI64ArrayAttr":$reduced_axes), [{
+      build($_builder, $_state, resultTypes, ctx, data, axes, output, keepdims,
+            noop_with_empty_axes, reduced_axes, ::mlir::FloatAttr(),
+            ::mlir::IntegerAttr(), ::mlir::FloatAttr(), ::mlir::IntegerAttr());
+    }]>
+  ];
 
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $data `,` $axes `:` type($data) `,` type($axes) `)`
@@ -4794,6 +4997,7 @@ def Hip_ReduceMeanOp : Hip_DpsOp_Reduction<"reduce_mean"> {
   // Forwards the input when every reduced axis has extent 1. See
   // lib/Dialect/Hip/IR/HipReduceCanonicalize.cpp.
   let hasCanonicalizer = 1;
+  let hasVerifier = 1;
 }
 
 def Hip_ReduceL2Op : Hip_DpsOp_Reduction<"reduce_l2"> {
@@ -5702,11 +5906,12 @@ def Hip_GqaCachedOp : Hip_DpsOp_AutoReifyInfer<"gqa_cached", "Output",
 // ===== rocMLIR Elementwise Groups ============================================
 
 def Hip_YieldOp : Hip_Op<"yield", [Pure, Terminator,
-    HasParent<"RocMlirElementwiseOp">]> {
+    ParentOneOf<["RocMlirElementwiseOp", "RocMlirAttentionOp"]>]> {
   let summary = "Yield results from an outline region";
   let description = [{
-    Terminates the body of a `hip.rocmlir_elementwise` operation, forwarding
-    the computed results back to the parent op.
+    Terminates the body of a `hip.rocmlir_elementwise` or a
+    `hip.rocmlir_attention` operation, forwarding the computed results back to
+    the parent op.
 
     Example:
     ```mlir
@@ -5765,6 +5970,62 @@ def Hip_RocMlirElementwiseOp : Hip_Op<"rocmlir_elementwise", [
   let assemblyFormat = [{
     `(` $ctx `)` (`ins` `(` $inputs^ `:` type($inputs) `)`)? `->`
     type($results) $body attr-dict
+  }];
+  let hasVerifier = 1;
+}
+
+// ===== rocMLIR Attention Regions =============================================
+
+def Hip_RocMlirAttentionOp : Hip_Op<"rocmlir_attention", [
+    SingleBlockImplicitTerminator<"YieldOp">,
+    IsolatedFromAbove,
+    RecursiveMemoryEffects
+]> {
+  let summary = "The ops of one attention, kept for one rocMLIR kernel";
+  let description = [{
+    Holds an attention that reached the compiler as separate ops: the product
+    of the queries and the keys, the ops on the scores, the softmax over the
+    keys and the product with the values. hip-fuse-rocmlir-attention wraps
+    the ops, unchanged and in their order, when `describeAttention` reads them
+    as one attention that a rocMLIR kernel takes. hip-fuse-rocmlir-anchor then
+    outlines the op as an attention anchor, or puts its body back
+    (hip-inline-rocmlir-attention does the same). No op of this kind survives
+    the rocMLIR fusion, and none has a lowering of its own.
+
+    The block arguments are the context, then the inputs: Q, K, V and the
+    tensors the scores read. The one result is the result of the second
+    product. Constants the description reads (a scale, a mask fill value, a
+    causal mask) are in the body.
+
+    Example:
+    ```mlir
+    %y = hip.rocmlir_attention(%ctx)
+        ins(%q, %k, %v : tensor<2x4x16x8xf16>, tensor<2x4x8x16xf16>,
+                         tensor<2x4x16x8xf16>) -> tensor<2x4x16x8xf16> {
+    ^bb0(%c: !hip.context, %a0: tensor<2x4x16x8xf16>,
+         %a1: tensor<2x4x8x16xf16>, %a2: tensor<2x4x16x8xf16>):
+      %e0 = tensor.empty() : tensor<2x4x16x16xf16>
+      %s = hip.matmul(%c) ins(%a0, %a1 : tensor<2x4x16x8xf16>,
+                                         tensor<2x4x8x16xf16>)
+          outs(%e0 : tensor<2x4x16x16xf16>) : tensor<2x4x16x16xf16>
+      %e1 = tensor.empty() : tensor<2x4x16x16xf16>
+      %p = hip.miopen.softmax(%c) ins(%s : tensor<2x4x16x16xf16>)
+          outs(%e1 : tensor<2x4x16x16xf16>) -> tensor<2x4x16x16xf16>
+      %e2 = tensor.empty() : tensor<2x4x16x8xf16>
+      %r = hip.matmul(%c) ins(%p, %a2 : tensor<2x4x16x16xf16>,
+                                         tensor<2x4x16x8xf16>)
+          outs(%e2 : tensor<2x4x16x8xf16>) : tensor<2x4x16x8xf16>
+      hip.yield %r : tensor<2x4x16x8xf16>
+    }
+    ```
+  }];
+
+  let arguments = (ins Hip_ContextType:$ctx, Variadic<AnyRankedTensor>:$inputs);
+  let results = (outs AnyRankedTensor:$result);
+  let regions = (region SizedRegion<1>:$body);
+  let assemblyFormat = [{
+    `(` $ctx `)` (`ins` `(` $inputs^ `:` type($inputs) `)`)? `->`
+    type($result) $body attr-dict
   }];
   let hasVerifier = 1;
 }
@@ -7293,7 +7554,8 @@ def Hip_PoolOp : Hip_DpsOp_AutoReify<"pool"> {
 
       * pool_mode=0 (AVERAGE): Y = mean over the window
       * pool_mode=1 (MAX)    : Y = max over the window. Element type may be
-                             f16/bf16/f32/f64 or i8/ui8 (integer compare).
+                             f16/bf16/f32/f64 or i8/ui8/i16/ui16 (integer
+                             compare).
       * pool_mode=2 (LP)     : Y = pow(sum(pow(|x|, p)), 1/p)
 
     Pad positions are never read (they fall outside the input bounds). For
@@ -7336,6 +7598,12 @@ def Hip_PoolOp : Hip_DpsOp_AutoReify<"pool"> {
     Uses destination-passing style: the output buffer (and optional indices
     buffer) are provided as Variadic `outputs`.
 
+    With the `qdq_*` attributes (see Hip_QdqIoAttrs) `input` and the one
+    output hold quantized codes of one 8- or 16-bit type, for every mode: the
+    kernel dequantizes the elements of a window, reduces them in float and
+    quantizes the result. (A MAX pool on i8 / ui8 without the attributes
+    compares the codes themselves.)
+
     Example (2D MaxPool, with indices):
     ```mlir
     hip.pool(%ctx) ins(%x : memref<1x3x32x32xf16, 1>)
@@ -7348,7 +7616,7 @@ def Hip_PoolOp : Hip_DpsOp_AutoReify<"pool"> {
     ```
   }];
 
-  let arguments = (ins
+  let arguments = !con((ins
     Hip_ContextType:$ctx,
     Hip_TensorOrMemRef:$input,
     Variadic<Hip_TensorOrMemRef>:$outputs,
@@ -7361,7 +7629,7 @@ def Hip_PoolOp : Hip_DpsOp_AutoReify<"pool"> {
     I64Attr:$storage_order,
     DefaultValuedAttr<I64Attr, "0">:$count_include_pad,
     DefaultValuedAttr<I64Attr, "2">:$p
-  );
+  ), Hip_QdqIoAttrs);
 
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $input `:` type($input) `)`
@@ -7372,6 +7640,7 @@ def Hip_PoolOp : Hip_DpsOp_AutoReify<"pool"> {
   // Whole-input average pool -> hip.reduce_mean.
   // See lib/Dialect/Hip/IR/HipPoolCanonicalize.cpp.
   let hasCanonicalizer = 1;
+  let hasVerifier = 1;
 }
 
 def Hip_ResizeOp : Hip_DpsOp_AutoReify<"resize",
@@ -8262,6 +8531,55 @@ def Hip_QLpNormalizationOp : Hip_DpsOp_AutoReifyInfer<"qlpnormalization"> {
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+}
+
+def Hip_ReduceProductOp : Hip_DpsOp_AutoReifyInfer<"reduce_product"> {
+  let summary = "Sum or mean of an elementwise product along axes";
+  let description = [{
+    The reduction of `lhs * rhs` along `reduced_axes`:
+
+      output = sum (mean = 0) or mean (mean = 1) over reduced_axes of
+               broadcast(lhs) * broadcast(rhs)
+
+    It stands for a `hip.mul` read only by a `hip.reduce_sum` or
+    `hip.reduce_mean` (`hip-fuse-reduce-of-product`): one kernel reads the two
+    operands and writes the reduced tensor, and the product tensor is never
+    written. `lhs` and `rhs` may be one value (a sum of squares).
+
+    The operands have static shapes, broadcast against each other under the
+    NumPy rules, and have one element type, f16 or f32; the products are
+    accumulated in fp32. `reduced_axes` are axes of the broadcast shape,
+    ascending and adjacent (one run). Along that run each operand has either
+    the extents of the broadcast shape or extent 1 throughout. With
+    `keepdims = 1` the output keeps the reduced axes with extent 1, otherwise
+    it drops them.
+
+    Example (a blend of two planes with per-pixel weights):
+    ```mlir
+    hip.reduce_product(%ctx) ins(%planes, %weights : tensor<1x2x32x32x32xf32>,
+                                 tensor<1x2x1x32x32xf32>)
+                             outs(%init : tensor<1x32x32x32xf32>)
+                             {reduced_axes = array<i64: 1>, keepdims = 0 : i64,
+                              mean = 0 : i64}
+    ```
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$lhs,
+    Hip_TensorOrMemRef:$rhs,
+    Hip_TensorOrMemRef:$output,
+    DenseI64ArrayAttr:$reduced_axes,
+    DefaultValuedAttr<I64Attr, "1">:$keepdims,
+    DefaultValuedAttr<I64Attr, "0">:$mean
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $lhs `,` $rhs `:` type($lhs) `,` type($rhs) `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
 }
 
 def Hip_QSigmoidOp : Hip_DpsOp_AutoReifyInfer<"qsigmoid"> {

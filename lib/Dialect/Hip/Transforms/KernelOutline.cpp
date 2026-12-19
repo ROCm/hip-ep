@@ -8,6 +8,7 @@
 #include "RocMlirFusionPredicates.h"
 
 #include "hip/Conversion/HipToTosa/HipToTosaLegality.h"
+#include "hip/Dialect/Hip/Transforms/RocMlirAttentionRegion.h"
 
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/Support/MathExtras.h>
@@ -95,7 +96,10 @@ bool allowsForwardView(Operation *op) {
 // A conv's filter takes no pointwise prologue: an elementwise op on it would
 // rerun in every workgroup that loads it. Both matmul operands may, since in
 // attention both are activations. A gemm's C is added once per output
-// element, so it takes views only.
+// element, so it takes views only. An attention reads Q, K and V as
+// activations, so each takes a pointwise prologue (a packed operand carries
+// two or three of them). Its projection bias, key padding mask and score
+// tensors are side inputs that the kernel reads through views only.
 SmallVector<std::pair<Value, bool>> getInputRoots(Operation *anchor) {
   SmallVector<std::pair<Value, bool>> roots;
   if (auto conv = dyn_cast<ConvOp>(anchor)) {
@@ -123,12 +127,34 @@ SmallVector<std::pair<Value, bool>> getInputRoots(Operation *anchor) {
   } else if (auto matmul = dyn_cast<QLinearMatMulOp>(anchor)) {
     roots.push_back({matmul.getA(), true});
     roots.push_back({matmul.getB(), false});
+  } else if (FailureOr<AttentionDesc> desc = describeRockAttention(anchor);
+             succeeded(desc)) {
+    for (Value activation : {desc->query, desc->key, desc->value})
+      if (activation)
+        roots.push_back({activation, true});
+    for (Value side :
+         {desc->projectionBias, desc->keyPaddingMask, desc->scoreScale.value})
+      if (side)
+        roots.push_back({side, false});
+    for (const AttentionDesc::ScoreInput &term : desc->scoreTerms)
+      roots.push_back({term.value, false});
   }
   return roots;
 }
 
 int64_t estimateActivationReloads(Operation *anchor) {
   constexpr int64_t kColumnTile = 128;
+  // An attention kernel runs one workgroup for each tile of queries, and each
+  // workgroup walks every key and value: K and V load once per query tile.
+  if (isa<MultiHeadAttentionOp, RocMlirAttentionOp>(anchor)) {
+    // The queries are the rows of the result: [B,S,D] or [.., S, Hv].
+    ArrayRef<int64_t> result =
+        cast<ShapedType>(anchor->getResult(0).getType()).getShape();
+    int64_t queries = isa<MultiHeadAttentionOp>(anchor)
+                          ? result[1]
+                          : result[result.size() - 2];
+    return std::max<int64_t>(llvm::divideCeil(queries, kColumnTile), 1);
+  }
   auto getI64s = [](ArrayAttr attr) {
     return llvm::map_to_vector(
         attr, [](Attribute a) { return cast<IntegerAttr>(a).getInt(); });
@@ -165,7 +191,25 @@ bool fitsPrologueLoadBudget(int64_t fullLoads, int64_t moduleLoads,
 }
 
 bool isAnchorOp(Operation *op) {
-  return isa<MatmulOp, ConvOp, GemmOp, QuantConvOp, QuantMatmulOp>(op);
+  return isa<MatmulOp, ConvOp, GemmOp, QuantConvOp, QuantMatmulOp>(op) ||
+         isAttentionAnchor(op);
+}
+
+bool canAnchorAttention(MultiHeadAttentionOp op, AttentionDesc *desc) {
+  FailureOr<AttentionDesc> described = describeRockAttention(op);
+  if (failed(described) || !op.getOutput().getDefiningOp<tensor::EmptyOp>())
+    return false;
+  if (desc)
+    *desc = std::move(*described);
+  return true;
+}
+
+bool isAttentionAnchor(Operation *op) {
+  if (isa<RocMlirAttentionOp>(op))
+    return succeeded(describeRockAttention(op));
+  auto attention = dyn_cast<MultiHeadAttentionOp>(op);
+  return attention && op->hasAttr(kRocMlirAnchorAttr) &&
+         canAnchorAttention(attention);
 }
 
 bool isQuantizedAnchor(Operation *op) {
@@ -227,27 +271,30 @@ static bool isRocMlirKernelNameOp(Operation *op) {
 }
 
 static void collectRocMlirKernelNameOps(Operation *op,
-                                        SmallVectorImpl<Operation *> &named) {
+                                        SmallVectorImpl<StringRef> &named) {
   if (auto elementwise = dyn_cast<RocMlirElementwiseOp>(op)) {
     for (Operation &inner : elementwise.getBody().front().without_terminator())
       collectRocMlirKernelNameOps(&inner, named);
     return;
   }
-  if (isRocMlirKernelNameOp(op))
-    named.push_back(op);
+  // The kernel computes the region as one attention, whatever ops it holds.
+  if (isa<RocMlirAttentionOp>(op))
+    named.push_back("attention");
+  else if (isRocMlirKernelNameOp(op))
+    named.push_back(op->getName().stripDialect());
 }
 
 std::string rocMlirKernelName(ModuleOp module, ArrayRef<Operation *> ops,
                               int &counter) {
-  SmallVector<Operation *> named;
+  SmallVector<StringRef> named;
   for (Operation *op : ops)
     collectRocMlirKernelNameOps(op, named);
   std::string name;
   do {
     name = "mlir";
-    for (Operation *op : named) {
+    for (StringRef op : named) {
       name.push_back('_');
-      name += op->getName().stripDialect().str();
+      name += op.str();
     }
     name.push_back('_');
     name += std::to_string(counter++);

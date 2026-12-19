@@ -23,10 +23,14 @@ torch-mlir.
 | Runtime wrappers and current device kernels | [Runtime](../lib/Runtime) |
 | ggml split capture and emission as the ggml dialect | [Public headers](../include/hip/Frontend/Ggml) and [implementation](../lib/Frontend/Ggml) |
 | llama.cpp ggml backend library (`libhipep_backend`) | [HipepBackend](../lib/HipepBackend) |
+| Loom compiler backend for `hip.matmul_packed` (built with `HIP_EP_ENABLE_LOOM`): pinned toolchain, `hip-loom-prepare`, core, runtime launcher, formats, targets, schedules and the packed-matmul operator | [Loom](../lib/Loom) |
 | MorphiZen and ONNX Runtime adapter | [EP integration](../backend-mlir-compiler) |
 
 Use `hip/Dialect/Hip/{IR,Transforms}` and `hip-c/compiler_api.h` for new code.
 Kernel compilers live under `Compiler/<Name>`, such as `Compiler/RocMlir`.
+Compiler backends live under `lib/<Name>`, such as `lib/Loom`, and own
+everything specific to them. The HIP pipeline reaches a backend only through
+the compiler-backend hooks in `lib/Dialect/Hip/Transforms/Pipelines.cpp`.
 The compiler C API target remains `HipCInterface`; its symbols, types and
 installed library name are unchanged.
 
