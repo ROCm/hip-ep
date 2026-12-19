@@ -156,7 +156,7 @@ class BinaryLowering : public OpConversionPattern<TorchOp> {
     // Position ids are masked this way: positions * mask.
     if constexpr (std::is_same_v<TorchOp, Torch::AtenMulTensorOp>) {
       if (element.isSignlessInteger(32) && lhsType == rhsType &&
-          lhsType == resultType && isStatic) {
+          lhsType == resultType) {
         Location loc = op.getLoc();
         Value context = *ctxOrFailure;
         Type wide = rewriter.getI64Type();
