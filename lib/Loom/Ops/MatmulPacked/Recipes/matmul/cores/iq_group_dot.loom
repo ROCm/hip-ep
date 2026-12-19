@@ -194,7 +194,6 @@ func.def public inline @hip_dot_sign_codebook_grid(%half_storage: i1, %small: i1
 }
 
 config.decl @gguf.table.iq1s_grid : index
-func.decl @hip_u16(%s: index, %b: view<[%s]xi8>, %i: index) -> (index)
 func.decl @hip_bits(%value: index, %shift: index, %mask: index) -> (index)
 func.decl @hip_bits32(%word: i32, %shift: index, %mask: index) -> (index)
 
@@ -211,99 +210,33 @@ func.def inline @hip_grouped_scale_word_values(%word: i32, %dl: f32, %delta: f32
   func.return %result : vector<4xf32>
 }
 
-// One or two lanes cover the same 32-weight group. IQ1_M has two
-// independently rounded scales and four independent deltas; IQ1_S shares
-// one scale/delta. Weight products retain GGML's F32 order. The grid remains
-// immutable global data.
-func.decl @hip_f16_bits(%bits: index) -> (f32)
-// Return the scales for the lower and upper sixteen weights of group 0..7.
-// IQ1_S returns the same d * (2*scale + 1) for both halves.
-// IQ1_M extracts two three-bit scale codes and reconstructs d from four separate high nibbles.
-// Its eight scale bytes start at byte 48 of the complete 56-byte block.
-// Keep each final scale multiplication in F32 before the caller decodes its weights.
-func.def public inline @hip_grouped_scale_group_scales(%medium: i1, %bs: index,
-    %packed: view<[%bs]xi8>, %group: index, %qh: index) -> (f32, f32, f32) {
-  %c0 = index.constant 0 : index
-  %c1 = index.constant 1 : index
-  %c2 = index.constant 2 : index
-  %c3 = index.constant 3 : index
-  %c4 = index.constant 4 : index
-  %c6 = index.constant 6 : index
-  %c7 = index.constant 7 : index
-  %c12 = index.constant 12 : index
-  %c15 = index.constant 15 : index
-  %c16 = index.constant 16 : index
-  %c24 = index.constant 24 : index
-  %c48 = index.constant 48 : index
-  %c63 = index.constant 63 : index
-  %c240 = index.constant 240 : index
-  %c3840 = index.constant 3840 : index
-  %c61440 = index.constant 61440 : index
-  %d, %scale0, %scale1 = scf.if %medium -> (f32, index, index) {
-    %raw = vector.load %packed[%c48] : view<[%bs]xi8> -> vector<8xi8>
-    %words = vector.bitcast %raw : vector<8xi8> to vector<2xi32>
-    %lo = vector.extract %words[0] : vector<2xi32> -> i32
-    %hi = vector.extract %words[1] : vector<2xi32> -> i32
-    %b0 = func.call @hip_bits32(%lo, %c12, %c15) : (i32, index, index) -> (index)
-    %b1 = func.call @hip_bits32(%lo, %c24, %c240) : (i32, index, index) -> (index)
-    %b2 = func.call @hip_bits32(%hi, %c4, %c3840) : (i32, index, index) -> (index)
-    %b3 = func.call @hip_bits32(%hi, %c16, %c61440) : (i32, index, index) -> (index)
-    // The four masked nibbles occupy disjoint bit positions; addition is exact.
-    %b01 = index.add %b0, %b1 : index
-    %b23 = index.add %b2, %b3 : index
-    %bits = index.add %b01, %b23 : index
-    %d = func.call @hip_f16_bits(%bits) : (index) -> (f32)
-    %upper = index.cmp uge, %group, %c4 : index
-    %word = scf.select %upper, %hi, %lo : i32
-    %half = index.div %group, %c2 : index
-    %part = index.rem %half, %c2 : index
-    %word_shift = index.mul %part, %c16 : index
-    %within = index.rem %group, %c2 : index
-    %shift = index.madd %within, %c6, %word_shift : index
-    %six = func.call @hip_bits32(%word, %shift, %c63) : (i32, index, index) -> (index)
-    %s0 = index.andi %six, %c7 : index
-    %s1 = index.shrui %six, %c3 : index
-    scf.yield %d, %s0, %s1 : f32, index, index
-  } else {
-    %d = func.call @hip_f16(%bs, %packed, %c0) : (index, view<[%bs]xi8>, index) -> (f32)
-    %scale = func.call @hip_bits(%qh, %c12, %c7) : (index, index, index) -> (index)
-    scf.yield %d, %scale, %scale : f32, index, index
-  }
-  %odd0 = index.madd %scale0, %c2, %c1 : index
-  %odd1 = index.madd %scale1, %c2, %c1 : index
-  %i0 = index.cast %odd0 : index to i32
-  %i1 = index.cast %odd1 : index to i32
-  %f0 = scalar.sitofp %i0 : i32 to f32
-  %f1 = scalar.sitofp %i1 : i32 to f32
-  func.return %d, %f0, %f1 : f32, f32, f32
-}
-
-// Compute an IQ1_S/M lane partial from F16 or F32 activations and canonical global codebooks.
+func.decl @hip_grouped_scale_group(%format: index, %bs: index,
+    %packed: view<[%bs]xi8>, %group: index) -> (index, i32, f32, f32, f32)
+func.decl @hip_grouped_scale_octet(%format: index, %qh: index,
+    %qs: i32, %pair: index, %dl0: f32, %dl1: f32) -> (index, i1, f32, f32)
+// One or two lanes cover the same 32-weight group. The decoder reads the
+// group's header (hip_grouped_scale_group) and each octet's grid index and
+// delta and scale (hip_grouped_scale_octet); the lower and upper sixteen
+// weights may have separate scales. Weight products retain GGML's F32 order. The
+// grid remains immutable global data.
+// Compute a grouped-scale lane partial from F16 or F32 activations and canonical global codebooks.
 // The caller selects optional F16 operand rounding through half_operands.
 // Each lane caches the headers for one 32-weight group and visits its four octets in order.
-// IQ1_M changes scale after sixteen weights and delta after each octet.
-// IQ1_S retains one scale and delta throughout the group.
 // Each octet selects an eight-byte entry with an eleven-bit index in 0..2047.
 // Reconstruct signed components, add delta, and apply scale before optional operand rounding.
 // Four independent F32 chains accumulate positions j, j+4, ..., j+28 in each group.
 // Return their ordered pairwise tree; the caller completes the subgroup reduction.
 // Tail blocks contribute no loads or arithmetic. Complete K256 blocks remain a caller requirement.
-func.def public inline @hip_dot_grouped_scale(%partners: index, %transposed: i1, %half_storage: i1, %medium: i1, %k: index, %row: index, %col: index,
+func.def public inline @hip_dot_grouped_scale(%partners: index, %transposed: i1, %half_storage: i1, %format: index, %k: index, %row: index, %col: index,
     %lane: index, %wave_width: index, %ps: index, %bs: index, %ts: index,
     %half_operands: i1, %a: buffer, %b: view<[%ps]xi8>,
     %t: view<[%ts]xi8>) -> (f32) {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
-  %c3 = index.constant 3 : index
   %c4 = index.constant 4 : index
-  %c7 = index.constant 7 : index
   %c8 = index.constant 8 : index
-  %c12 = index.constant 12 : index
-  %c15 = index.constant 15 : index
   %c32 = index.constant 32 : index
-  %c34 = index.constant 34 : index
-  %c255 = index.constant 255 : index
   %c256 = index.constant 256 : index
   %lanes_per_block = index.mul %c8, %partners : index
   %pairs_per_lane = index.div %c4, %partners : index
@@ -333,32 +266,13 @@ func.def public inline @hip_dot_grouped_scale(%partners: index, %transposed: i1,
       %packed = view.subview %b[%offset] : view<[%ps]xi8> -> view<[%bs]xi8>
       %block_origin = index.mul %packet, %c256 : index
       %activation_origin = index.add %row_origin, %block_origin : index
-      %hi_base = scf.select %medium, %c32, %c34 : index
-      %lo_base = scf.select %medium, %c0, %c2 : index
-      %hi_offset = index.madd %group, %c2, %hi_base : index
-      %qh = func.call @hip_u16(%bs, %packed, %hi_offset) : (index, view<[%bs]xi8>, index) -> (index)
-      %lo_offset = index.madd %group, %c4, %lo_base : index
-      %qs = func.call @hip_u32(%bs, %packed, %lo_offset) : (index, view<[%bs]xi8>, index) -> (i32)
-      %block_scale, %odd0, %odd1 = func.call @hip_grouped_scale_group_scales(%medium, %bs, %packed, %group, %qh) : (i1, index, view<[%bs]xi8>, index, index) -> (f32, f32, f32)
+      %qh, %qs, %block_scale, %odd0, %odd1 = func.call @hip_grouped_scale_group(%format, %bs, %packed, %group) : (index, index, view<[%bs]xi8>, index) -> (index, i32, f32, f32, f32)
       %dl0 = scalar.mulf %block_scale, %odd0 : f32
       %dl1 = scalar.mulf %block_scale, %odd1 : f32
-      %minus = scalar.constant -0.125 : f32
-      %plus = scalar.constant 0.125 : f32
       %group_sum = scf.for %piece = [%c0 to %pairs_per_lane step %c1](%part = %acc : vector<4xf32>) -> (vector<4xf32>) unroll {
         %pair = index.add %piece, %pair_base : index
-        %lo_shift = index.mul %pair, %c8 : index
-        %hi_stride = scf.select %medium, %c4, %c3 : index
-        %hi_shift = index.mul %pair, %hi_stride : index
-        %medium_delta_shift = index.add %hi_shift, %c3 : index
-        %delta_shift = scf.select %medium, %medium_delta_shift, %c15 : index
-        %delta_bit = func.call @hip_bits(%qh, %delta_shift, %c1) : (index, index, index) -> (index)
-        %negative = index.cmp eq, %delta_bit, %c1 : index
-        %delta = scf.select %negative, %minus, %plus : f32
+        %gi, %negative, %delta, %dl = func.call @hip_grouped_scale_octet(%format, %qh, %qs, %pair, %dl0, %dl1) : (index, index, i32, index, f32, f32) -> (index, i1, f32, f32)
         %upper = index.cmp uge, %pair, %c2 : index
-        %dl = scf.select %upper, %dl1, %dl0 : f32
-        %lo = func.call @hip_bits32(%qs, %lo_shift, %c255) : (i32, index, index) -> (index)
-        %hi = func.call @hip_bits(%qh, %hi_shift, %c7) : (index, index, index) -> (index)
-        %gi = index.madd %hi, %c256, %lo : index
         %grid_offset = index.madd %gi, %c8, %grid_start : index
         %grid_bytes = vector.load %t[%grid_offset] : view<[%ts]xi8> -> vector<8xi8>
         %grid_words = vector.bitcast %grid_bytes : vector<8xi8> to vector<2xi32>
