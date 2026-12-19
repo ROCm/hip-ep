@@ -15,7 +15,8 @@ func.decl pure @hip_iq_row_groups(%n: index, %paired: i1) -> (index)
 func.decl pure @hip_iq_row_first_column(%group: index, %wave: index, %paired: i1) -> (index)
 func.decl pure @hip_iq_row_threads() -> (index)
 target.decl @hip_wave64
-func.decl @hip_stage_codebook_grid(%format: index, %wave: index, %lane: index, %width: index, %ts: index, %t: view<[%ts]xi8>, %grid: view<2048xi8>)
+func.decl pure @hip_decoder_workgroup_table(%format: index) -> (index, index, index)
+func.decl @hip_stage_codebook_grid(%start: index, %size: index, %wave: index, %lane: index, %width: index, %ts: index, %t: view<[%ts]xi8>, %grid: view<2048xi8>)
 func.decl @hip_dot_staged_codebook(%half_storage: i1, %format: index, %k: index, %row: index, %col: index, %lane: index, %width: index, %as: index, %ps: index, %bs: index, %ts: index, %half: i1, %defer_scale: i1, %a: buffer, %b: view<[%ps]xi8>, %t: view<[%ts]xi8>, %grid: view<2048xi8>) -> (f32)
 func.decl @hip_dot_staged_codebook_pair(%half_storage: i1, %format: index, %k: index, %row: index, %col0: index, %col1: index, %lane: index, %width: index, %as: index, %ps: index, %bs: index, %ts: index, %half: i1, %defer_scale: i1, %a: buffer, %b: view<[%ps]xi8>, %t: view<[%ts]xi8>, %grid: view<2048xi8>) -> (f32, f32)
 kernel.def target(@hip_wave64) @packed_matmul_rows_f32_iq_pair(%m: index, %n: index) {
@@ -40,8 +41,9 @@ kernel.def target(@hip_wave64) @packed_matmul_rows_f32_iq_pair(%m: index, %n: in
   %width = kernel.subgroup.size : index
   %grid_buffer = buffer.alloca<workgroup> align(16) %storage : buffer
   %grid = buffer.view %grid_buffer[%origin] : buffer -> view<2048xi8>
-  // All threads stage the codebook and reach its barrier before any column guard.
-  func.call @hip_stage_codebook_grid(%format, %wave, %lane, %width, %ts, %t, %grid) : (index, index, index, index, index, view<[%ts]xi8>, view<2048xi8>)
+  // All threads stage the decoder's group grid and reach its barrier before any column guard.
+  %table_start, %table_bytes, %table_layout = func.call pure @hip_decoder_workgroup_table(%format) : (index) -> (index, index, index)
+  func.call @hip_stage_codebook_grid(%table_start, %table_bytes, %wave, %lane, %width, %ts, %t, %grid) : (index, index, index, index, index, index, view<[%ts]xi8>, view<2048xi8>)
   %col0 = func.call pure @hip_iq_row_first_column(%group, %wave, %paired) : (index, index, i1) -> (index)
   %col1 = index.add %col0, %one : index
   %valid0 = index.cmp ult, %col0, %n : index

@@ -2,24 +2,24 @@
 // Licensed under the MIT License.
 
 func.decl pure @hip_target_subgroup_size() -> (index)
-func.decl pure @hip_prefer_grouped_scale_pair(%n: index, %k: index, %medium: i1, %half_storage: i1, %derived: i1) -> (i1)
+func.decl pure @hip_prefer_grouped_scale_pair(%n: index, %k: index, %half_storage: i1, %derived: i1) -> (i1)
 func.decl pure @hip_native_row_has_large_grid(%n: index) -> (i1)
 func.decl pure @hip_matmul_grouped_scale_long_row(%n: index, %blocks: index) -> (i1)
 
-// Eight groups of 32 values per IQ1 block. Split each group between
+// Eight groups of 32 values per grouped-scale block. Split each group between
 // two lanes if all blocks still fit in one wave. The caller guards reassociation.
 // A long FP32-storage row on a large column grid gives each group four
 // lanes, one per eight-value piece. Adjacent lanes then read adjacent
 // activations, which halves the 64-byte lines per wave load but lengthens
 // the traversal. The target preference decides which rows are long enough;
 // other rows keep their existing lane count.
-func.def public pure inline @hip_grouped_scale_row_partners(%n: index, %k: index, %blocks: index, %width: index, %medium: i1, %half_storage: i1) -> (index) {
+func.def public pure inline @hip_grouped_scale_row_partners(%n: index, %k: index, %blocks: index, %width: index, %half_storage: i1) -> (index) {
   %one = index.constant 1 : index
   %two = index.constant 2 : index
   %lanes_per_paired_block = index.constant 16 : index
   %capacity = index.div %width, %lanes_per_paired_block : index
   %fits = index.cmp ule, %blocks, %capacity : index
-  %paired = func.call pure @hip_prefer_grouped_scale_pair(%n, %k, %medium, %half_storage, %fits) : (index, index, i1, i1, i1) -> (i1)
+  %paired = func.call pure @hip_prefer_grouped_scale_pair(%n, %k, %half_storage, %fits) : (index, index, i1, i1) -> (i1)
   %short_partners = scf.select %paired, %two, %one : index
   %long_row = func.call pure @hip_matmul_grouped_scale_long_row(%n, %blocks) : (index, index) -> (i1)
   %large_grid = func.call pure @hip_native_row_has_large_grid(%n) : (index) -> (i1)
@@ -104,8 +104,8 @@ template.def<@hip.packed.codebook_columns.min_groups_per_cu> priority(1) @hip_de
   template.return %groups : index
 }
 
-func.decl pure @hip_decoder_staged_codebook(%format: index) -> (i1)
-func.decl pure @hip_decoder_grouped_scale_codebook(%format: index) -> (i1)
+func.decl pure @hip_decoder_traversal(%format: index) -> (index)
+func.decl pure @hip_decoder_workgroup_table(%format: index) -> (index, index, index)
 
 func.def public pure inline @hip_use_codebook_columns(%format: index, %n: index, %k: index, %groups_per_cu: index) -> (i1) {
   %one = index.constant 1 : index
@@ -117,8 +117,14 @@ func.def public pure inline @hip_use_codebook_columns(%format: index, %n: index,
   // Underfilled grids favor the ordinary row kernel.
   %minimum_groups = index.mul %cus, %groups_per_cu : index
   %enough = index.cmp uge, %groups, %minimum_groups : index
-  %staged = func.call pure @hip_decoder_staged_codebook(%format) : (index) -> (i1)
-  %grouped_scale = func.call pure @hip_decoder_grouped_scale_codebook(%format) : (index) -> (i1)
+  // Group-grid codebooks (workgroup table layout 1) and grouped-scale
+  // codebooks (traversal 1) have column decoders.
+  %group_grid_layout = index.constant 1 : index
+  %grouped_traversal = index.constant 1 : index
+  %table_start, %table_bytes, %table_layout = func.call pure @hip_decoder_workgroup_table(%format) : (index) -> (index, index, index)
+  %traversal = func.call pure @hip_decoder_traversal(%format) : (index) -> (index)
+  %staged = index.cmp eq, %table_layout, %group_grid_layout : index
+  %grouped_scale = index.cmp eq, %traversal, %grouped_traversal : index
   %can_decode = scalar.ori %staged, %grouped_scale : i1
   %fits_device = scalar.andi %enough, %fits : i1
   %use = scalar.andi %fits_device, %can_decode : i1

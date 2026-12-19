@@ -97,14 +97,39 @@ func.def pure inline @hip_gfx1151_gate_in(%n: index, %k: index) -> (i1) {
   func.return %matches : i1
 }
 
-func.decl pure @hip_decoder_staged_codebook(%format: index) -> (i1)
-func.decl pure @hip_decoder_sign_codebook_columns(%format: index) -> (i1)
-func.decl pure @hip_decoder_grouped_scale_codebook(%format: index) -> (i1)
-func.decl pure @hip_decoder_block_caches(%format: index) -> (i1, i1)
+func.decl pure @hip_decoder_traversal(%format: index) -> (index)
+func.decl pure @hip_decoder_workgroup_table(%format: index) -> (index, index, index)
+// The decoder's codebook (hip_decoder_traversal, hip_decoder_workgroup_table):
+// staged is a group grid that the row kernels stage (table layout 1);
+// codebook is any staged table or codebook-group traversal (staged, sign
+// columns or grouped scales).
+func.def pure inline @hip_gfx1151_codebook(%format: index) -> (i1, i1) {
+  %none = index.constant 0 : index
+  %group_grid = index.constant 1 : index
+  %traversal = func.call pure @hip_decoder_traversal(%format) : (index) -> (index)
+  %start, %bytes, %layout = func.call pure @hip_decoder_workgroup_table(%format) : (index) -> (index, index, index)
+  %staged = index.cmp eq, %layout, %group_grid : index
+  %groups = index.cmp ne, %traversal, %none : index
+  %table = index.cmp ne, %bytes, %none : index
+  %codebook = scalar.ori %groups, %table : i1
+  func.return %staged, %codebook : i1, i1
+}
+// The decoder's block state (hip_block_cache_kind): 1 a block header (Q4_K,
+// Q5_K), 2 per-half codes and scales (Q6_K), 3 block scales and factors (Q2_K).
+func.decl pure @hip_block_cache_kind(%format: index) -> (index)
+func.def pure inline @hip_gfx1151_block_state(%format: index) -> (i1, i1, i1) {
+  %header_kind = index.constant 1 : index
+  %halves_kind = index.constant 2 : index
+  %scales_kind = index.constant 3 : index
+  %kind = func.call pure @hip_block_cache_kind(%format) : (index) -> (index)
+  %header = index.cmp eq, %kind, %header_kind : index
+  %halves = index.cmp eq, %kind, %halves_kind : index
+  %two_bit_scales = index.cmp eq, %kind, %scales_kind : index
+  func.return %header, %halves, %two_bit_scales : i1, i1, i1
+}
 func.decl pure @hip_decoder_qualified_f32_wide_qkv(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f32_wide_ffn(%format: index) -> (i1)
 func.decl pure @hip_decoder_qualified_f32_block_pair_columns(%format: index) -> (i1)
-func.decl pure @hip_decoder_cached_two_bit_scales(%format: index) -> (i1)
 
 // One F16 row column per wave for every decoder: the paired-row preference
 // was slower on Strix Halo (T47 W2: 168 points, rule on / off 1.08).
@@ -125,13 +150,9 @@ func.def public pure inline @hip_matmul_f16_paired_rows(%format: index, %n: inde
 // block headers. No projection between 4096 and 7168 columns was measured.
 func.def pure inline @hip_gfx1151_mid_row_tiles(%format: index, %n: index, %k: index,
     %block_elements: index) -> (i1) {
-  %staged = func.call pure @hip_decoder_staged_codebook(%format) : (index) -> (i1)
-  %signs = func.call pure @hip_decoder_sign_codebook_columns(%format) : (index) -> (i1)
-  %grouped = func.call pure @hip_decoder_grouped_scale_codebook(%format) : (index) -> (i1)
-  %staged_or_signs = scalar.ori %staged, %signs : i1
-  %codebook = scalar.ori %staged_or_signs, %grouped : i1
-  %header, %halves = func.call pure @hip_decoder_block_caches(%format) : (index) -> (i1, i1)
-  %two_bit_scales = func.call pure @hip_decoder_cached_two_bit_scales(%format) : (index) -> (i1)
+  %unused_staged, %codebook = func.call pure @hip_gfx1151_codebook(%format) : (index) -> (i1, i1)
+  %header, %halves, %unused_scales = func.call pure @hip_gfx1151_block_state(%format) : (index) -> (i1, i1, i1)
+  %unused_header, %unused_halves, %two_bit_scales = func.call pure @hip_gfx1151_block_state(%format) : (index) -> (i1, i1, i1)
   %cached_tiles = scalar.ori %halves, %two_bit_scales : i1
   %excluded = scalar.ori %codebook, %cached_tiles : i1
   %enabled = scalar.constant true : i1
@@ -208,12 +229,8 @@ func.def public pure inline @hip_matmul_f32_wmma_min_rows(%format: index, %n: in
 func.def public pure inline @hip_matmul_f32_row_tiles_over_square32(%format: index, %n: index, %k: index,
     %block_elements: index, %block_bytes: index) -> (index) {
   %zero = index.constant 0 : index
-  %staged = func.call pure @hip_decoder_staged_codebook(%format) : (index) -> (i1)
-  %signs = func.call pure @hip_decoder_sign_codebook_columns(%format) : (index) -> (i1)
-  %grouped = func.call pure @hip_decoder_grouped_scale_codebook(%format) : (index) -> (i1)
-  %staged_or_signs = scalar.ori %staged, %signs : i1
-  %codebook = scalar.ori %staged_or_signs, %grouped : i1
-  %header, %halves = func.call pure @hip_decoder_block_caches(%format) : (index) -> (i1, i1)
+  %staged, %codebook = func.call pure @hip_gfx1151_codebook(%format) : (index) -> (i1, i1)
+  %header, %halves, %unused_scales = func.call pure @hip_gfx1151_block_state(%format) : (index) -> (i1, i1, i1)
   %cached = scalar.ori %header, %halves : i1
   %very_wide_columns = index.constant 65536 : index
   %very_wide = index.cmp uge, %n, %very_wide_columns : index
@@ -241,12 +258,8 @@ func.def public pure inline @hip_matmul_f32_row_tiles_over_square32(%format: ind
 // below measured faster for all of them; codebook and cached-header
 // decoders lost at the gate and FFN-down projections.
 func.def pure inline @hip_gfx1151_native_block_decoder(%format: index) -> (i1) {
-  %staged = func.call pure @hip_decoder_staged_codebook(%format) : (index) -> (i1)
-  %signs = func.call pure @hip_decoder_sign_codebook_columns(%format) : (index) -> (i1)
-  %grouped = func.call pure @hip_decoder_grouped_scale_codebook(%format) : (index) -> (i1)
-  %header, %halves = func.call pure @hip_decoder_block_caches(%format) : (index) -> (i1, i1)
-  %codebook_a = scalar.ori %staged, %signs : i1
-  %codebook = scalar.ori %codebook_a, %grouped : i1
+  %unused_staged, %codebook = func.call pure @hip_gfx1151_codebook(%format) : (index) -> (i1, i1)
+  %header, %halves, %unused_scales = func.call pure @hip_gfx1151_block_state(%format) : (index) -> (i1, i1, i1)
   %cached = scalar.ori %header, %halves : i1
   %other = scalar.ori %codebook, %cached : i1
   %yes = scalar.constant true : i1
@@ -380,7 +393,7 @@ func.def public pure inline @hip_matmul_f32_rectangle(%format: index, %n: index,
   // The up projection benefits for every decoder whose block headers the
   // WMMA cores do not cache (Q4_K and Q5_K gained 3%, Q6_K lost 2%). Keep
   // other geometries on the existing square schedule.
-  %header, %halves = func.call pure @hip_decoder_block_caches(%format) : (index) -> (i1, i1)
+  %header, %halves, %unused_scales = func.call pure @hip_gfx1151_block_state(%format) : (index) -> (i1, i1, i1)
   %cached = scalar.ori %header, %halves : i1
   %yes = scalar.constant true : i1
   %uncached = scalar.xori %cached, %yes : i1
@@ -397,7 +410,7 @@ func.def public pure inline @hip_matmul_f32_rectangle(%format: index, %n: index,
 // the row tile (slower from 2112 columns). Timed on Strix Halo at M 8/12/16
 // on 26 corpus shapes and 18 decoders (T48 step 3b).
 func.def public pure inline @hip_matmul_f32_short_square(%format: index, %n: index) -> (i1) {
-  %header, %halves = func.call pure @hip_decoder_block_caches(%format) : (index) -> (i1, i1)
+  %header, %halves, %unused_scales = func.call pure @hip_gfx1151_block_state(%format) : (index) -> (i1, i1, i1)
   %limit = index.constant 3328 : index
   %narrow = index.cmp ule, %n, %limit : index
   %yes = scalar.constant true : i1

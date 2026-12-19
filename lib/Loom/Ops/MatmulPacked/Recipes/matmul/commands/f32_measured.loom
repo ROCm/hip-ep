@@ -77,7 +77,6 @@ kernel.decl @packed_matmul_rows_f32_f16(%m: index, %n: index) launch(%half_stora
     %packed_size: index, %table_size: index,
     %a: buffer, %b: view<[%packed_size]xi8>,
     %tables: view<[%table_size]xi8>, %y: buffer)
-func.decl pure @hip_decoder_staged_codebook(%format: index) -> (i1)
 kernel.decl @packed_matmul_rows_f32_block_pair(%m: index, %n: index) launch(%half_storage: i1, %format: index, %n: index, %k: index, %block_elements: index, %block_bytes: index, %packed_size: index, %table_size: index, %large_block_lanes: index, %outer_unroll: index, %a: buffer, %b: view<[%packed_size]xi8>, %tables: view<[%table_size]xi8>, %y: buffer)
 func.decl pure @hip_matmul_f32_short_square(%format: index, %n: index) -> (i1)
 func.decl pure @hip_use_short_square(%eligible: i1, %rows: index) -> (i1)

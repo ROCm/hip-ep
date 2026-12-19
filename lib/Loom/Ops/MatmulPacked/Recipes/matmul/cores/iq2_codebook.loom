@@ -1,27 +1,10 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
-config.decl @gguf.table.iq2xs_grid : index
-config.decl @gguf.table.iq2s_grid : index
-
-// The two IQ2 layouts share group32 ownership and magnitude/sign arithmetic.
-// Headers are cached in raw words; only the current eight-value pair is decoded.
-// IQ2_XS has 512 eight-byte grid entries; IQ2_S has 1024.
-// The small flag means IQ2_S. It selects the larger 8192-byte table.
-// Return its byte offset in the parameter resource and its byte extent.
-func.def public inline @hip_sign_codebook_grid_layout(%small: i1) -> (index, index) {
-  %start, %size = scf.if %small -> (index, index) {
-    %start = config.get @gguf.table.iq2s_grid : index
-    %size = index.constant 8192 : index
-    scf.yield %start, %size : index, index
-  } else {
-    %start = config.get @gguf.table.iq2xs_grid : index
-    %size = index.constant 4096 : index
-    scf.yield %start, %size : index, index
-  }
-  func.return %start, %size : index, index
-}
-
+// Stage a decoder's sign-column grid (hip_decoder_workgroup_table layouts 2
+// and 3: eight-byte entries addressed by nine- or ten-bit indices) into
+// workgroup memory. start and size are the table's byte offset in the
+// codebook parameter and its byte count.
 // The caller supplies all workgroup threads and calls before output guards.
 // Grid sizes and thread offsets are multiples of 16 bytes.
 // Thread t copies bytes starting at 16*t, then advances by 16*threads.
