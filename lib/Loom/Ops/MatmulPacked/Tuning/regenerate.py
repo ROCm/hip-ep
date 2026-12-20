@@ -19,8 +19,11 @@ Each table holds one format-blind schedule per output policy: groups keyed by
       built-in schedule, and the previous table (generated from the T41 Q4_K
       timings) changes only where every encoding allows it. At the row counts
       in sources/gfx1201-f32-t48-keep.jsonl, where a diff-timing of ten formats
-      found the new choice slower, the previous choice stays. FP16 keeps the
-      built-in schedule until it is regenerated with ranges and scored.
+      found the new choice slower, the previous choice stays. A shape measured
+      only below the sweep's largest M ends its ranges at 1.15 times its
+      largest measured M (--measured-reach); larger M keep the built-in
+      schedule. FP16 keeps the built-in schedule until it is regenerated with
+      ranges and scored.
 
 --check compares instead of writing and fails when a shipped table is out of
 date.
@@ -70,6 +73,12 @@ MEASURED_WITH = "q4_K"
 # row tiles (IQ2_XXS), ordinary rows (IQ1_S) and split-half row tiles (Q6_K).
 GFX1201_ENCODINGS = ["q4_K", "iq2_xxs", "q1_0", "iq1_s", "q6_K"]
 GFX1201_PREVIOUS = "gfx1201-f32-t41.lut.json"
+# How far above its largest measured M a gfx1201 shape's choices reach: the
+# vocabulary-sized shapes were measured only up to M = 14, and their M = 14
+# choice must not serve prefill row counts nobody timed. Shapes measured up to
+# the sweep's largest M (16,384) keep their ranges to M_CAP. gfx1151 keeps the
+# unlimited reach until its own tables are timed with it.
+GFX1201_MEASURED_REACH = MIDPOINT_MARGIN
 GFX1201_KEEP = "gfx1201-f32-t48-keep.jsonl"
 
 
@@ -149,6 +158,7 @@ def gfx1201():
             midpoint_margin=MIDPOINT_MARGIN,
             previous=_read(GFX1201_PREVIOUS),
             keep=read_keep(SOURCES / GFX1201_KEEP),
+            measured_reach=GFX1201_MEASURED_REACH,
         )
     )["policies"][F32_POLICY]
     provenance["f32"] = {
@@ -161,8 +171,8 @@ def gfx1201():
         "keep_sha256": _sha256(GFX1201_KEEP),
         "generated": "schedule_generate.py --epsilon {:.4f} {:.4f} --band-edges 16 "
         "--m-rule midpoint --midpoint-margin 0.15 --forward-margin 0.4 "
-        "--previous sources/{} --keep sources/{}".format(
-            *T48_EPSILONS, GFX1201_PREVIOUS, GFX1201_KEEP
+        "--previous sources/{} --keep sources/{} --measured-reach {}".format(
+            *T48_EPSILONS, GFX1201_PREVIOUS, GFX1201_KEEP, GFX1201_MEASURED_REACH
         ),
     }
     return _finish("gfx1201", provenance, {POLICY: EMPTY, F32_POLICY: f32})
