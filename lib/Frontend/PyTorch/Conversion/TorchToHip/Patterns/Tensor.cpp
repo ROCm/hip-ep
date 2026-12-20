@@ -64,8 +64,12 @@ Value emitCast(ConversionPatternRewriter &rewriter, Location loc, Value context,
 
 // The IR carries signless element types, so an unsigned Torch integer would be
 // read as signed. Which dtype pairs the runtime can execute is the runtime's
-// concern; this only guards what the IR cannot express.
+// concern; this only guards what the IR cannot express. A cast to or from bool
+// is independent of signedness (it tests for zero or produces 0/1), so it
+// stays expressible.
 bool hasExpressibleSignedness(Type fromTorchDtype, Type toTorchDtype) {
+  if (fromTorchDtype.isSignlessInteger(1) || toTorchDtype.isSignlessInteger(1))
+    return true;
   return !fromTorchDtype.isUnsignedInteger() &&
          !toTorchDtype.isUnsignedInteger();
 }

@@ -3,12 +3,14 @@
  * Licensed under the MIT License.
  */
 
+#include "Conversion/TorchToHip/CastCodes.h"
 #include "Conversion/TorchToHip/Patterns.h"
 
 #include "hip/Conversion/HipConversionUtils.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/IR/DialectResourceBlobManager.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 #include "torch-mlir/Dialect/Torch/Utils/Utils.h"
@@ -38,10 +40,29 @@ bool isPositiveStatic(RankedTensorType type) {
 }
 
 // Returns the integer values of `value` when it is a Torch tensor literal.
+// The integers of a literal tensor. A model's constants, such as a channel
+// permutation, are embedded as resources rather than inline, so those are read
+// through their blob.
 DenseIntElementsAttr getLiteralIntegers(Value value) {
   auto literal = value.getDefiningOp<Torch::ValueTensorLiteralOp>();
-  return literal ? dyn_cast<DenseIntElementsAttr>(literal.getValue())
-                 : DenseIntElementsAttr{};
+  if (!literal)
+    return {};
+  if (auto inlineValues = dyn_cast<DenseIntElementsAttr>(literal.getValue()))
+    return inlineValues;
+  auto resource = dyn_cast<DenseResourceElementsAttr>(literal.getValue());
+  auto type = resource ? dyn_cast<RankedTensorType>(resource.getType())
+                       : RankedTensorType();
+  auto *blob = resource ? resource.getRawHandle().getBlob() : nullptr;
+  if (!blob || !type || !type.getElementType().isIntOrIndex())
+    return {};
+  // The Torch type is signed; the attribute's integers are signless.
+  auto signless = RankedTensorType::get(
+      type.getShape(),
+      IntegerType::get(type.getContext(), type.getElementTypeBitWidth()));
+  if (!DenseElementsAttr::isValidRawBuffer(signless, blob->getData()))
+    return {};
+  return dyn_cast<DenseIntElementsAttr>(
+      DenseElementsAttr::getFromRawBuffer(signless, blob->getData()));
 }
 
 class TensorListLowering
@@ -131,6 +152,182 @@ LogicalResult lowerSeparableIndices(Operation *op, Value data,
   return success();
 }
 
+// One literal index tensor per input axis, each broadcastable to the result
+// shape, selects single elements: result[c] = data[index_0[c], ...,
+// index_n[c]]. With every index known the flat source positions are known too,
+// so the lookup is one gather from the flattened data. Every position is
+// checked here, since the gather writes zero for an out-of-range index where
+// PyTorch raises. Without an index on every axis, PyTorch places the broadcast
+// dims by rules this path does not model, so it declines.
+LogicalResult
+lowerBroadcastLiteralIndices(Operation *op, Value data,
+                             Torch::PrimListConstructOp list,
+                             RankedTensorType resultType, Value context,
+                             ConversionPatternRewriter &rewriter) {
+  auto inputType = cast<RankedTensorType>(data.getType());
+  int64_t rank = inputType.getRank();
+  if (!inputType.hasStaticShape() || !resultType.hasStaticShape() ||
+      resultType.getRank() == 0 ||
+      list.getElements().size() != static_cast<size_t>(rank))
+    return failure();
+
+  SmallVector<DenseIntElementsAttr> literals;
+  for (Value index : list.getElements()) {
+    DenseIntElementsAttr literal = getLiteralIntegers(index);
+    if (!literal)
+      return failure();
+    literals.push_back(literal);
+  }
+
+  // The index tensors broadcast, right-aligned, to the result shape.
+  ArrayRef<int64_t> shape = resultType.getShape();
+  int64_t count = 1;
+  constexpr int64_t maxConstantElements = 1048576;
+  for (int64_t extent : shape) {
+    if (extent > maxConstantElements / count)
+      return failure();
+    count *= extent;
+  }
+  for (DenseIntElementsAttr literal : literals) {
+    ArrayRef<int64_t> indexShape = literal.getType().getShape();
+    if (indexShape.size() > shape.size())
+      return failure();
+    for (auto [extent, resultExtent] :
+         llvm::zip(llvm::reverse(indexShape), llvm::reverse(shape)))
+      if (extent != resultExtent && extent != 1)
+        return failure();
+  }
+
+  SmallVector<int64_t> strides(rank, 1);
+  for (int64_t axis = rank - 1; axis-- > 0;)
+    strides[axis] = strides[axis + 1] * inputType.getDimSize(axis + 1);
+
+  SmallVector<int64_t> positions;
+  positions.reserve(count);
+  SmallVector<int64_t> coordinate(shape.size(), 0);
+  for (int64_t element = 0; element < count; ++element) {
+    int64_t position = 0;
+    for (auto [axis, literal] : llvm::enumerate(literals)) {
+      ArrayRef<int64_t> indexShape = literal.getType().getShape();
+      int64_t offset = 0, stride = 1;
+      for (int64_t dim = static_cast<int64_t>(indexShape.size()); dim-- > 0;) {
+        int64_t at = coordinate[shape.size() - indexShape.size() + dim];
+        offset += (indexShape[dim] == 1 ? 0 : at) * stride;
+        stride *= indexShape[dim];
+      }
+      int64_t extent = inputType.getDimSize(axis);
+      int64_t value = literal.getValues<APInt>()[offset].getSExtValue();
+      if (value < -extent || value >= extent)
+        return failure();
+      position += (value < 0 ? value + extent : value) * strides[axis];
+    }
+    positions.push_back(position);
+    for (int64_t dim = static_cast<int64_t>(shape.size()); dim-- > 0;) {
+      if (++coordinate[dim] < shape[dim])
+        break;
+      coordinate[dim] = 0;
+    }
+  }
+
+  Location loc = op->getLoc();
+  Type element = inputType.getElementType();
+  Value flat = data;
+  if (rank > 1) {
+    SmallVector<ReassociationIndices> groups(1);
+    for (int64_t axis = 0; axis < rank; ++axis)
+      groups.front().push_back(axis);
+    auto flatType =
+        RankedTensorType::get({inputType.getNumElements()}, element);
+    flat =
+        tensor::CollapseShapeOp::create(rewriter, loc, flatType, data, groups);
+  }
+  auto positionType = RankedTensorType::get(shape, rewriter.getI64Type());
+  Value index =
+      hip::ConstantOp::create(
+          rewriter, loc, positionType,
+          DenseIntElementsAttr::get(positionType, ArrayRef<int64_t>(positions)))
+          .getResult();
+  Value init = tensor::EmptyOp::create(rewriter, loc, shape, element);
+  rewriter.replaceOp(op,
+                     hip::GatherOp::create(rewriter, loc, context, flat, index,
+                                           init, rewriter.getI64IntegerAttr(0))
+                         ->getResults());
+  return success();
+}
+
+std::optional<int64_t> argmaxExtent(Value index);
+
+// data[rows, columns, ...] with literal `rows` and `columns` from an argmax:
+// the lookup of a pooled position, such as the end-of-text token of a text
+// encoder. The gather writes zero for an out-of-range index where PyTorch
+// raises, so both indices must be in range. `rows` is checked here; `columns`
+// is below the extent of the axis its argmax reduced, which must not exceed the
+// axis it indexes. The pair then selects one flat position of the data with its
+// two leading axes merged: columns + rows * extent. INT64 has a subtraction
+// kernel and no addition one, so that sum is computed as columns - (-offset).
+LogicalResult lowerLiteralRowsArgmaxColumns(
+    Operation *op, Value data, Torch::PrimListConstructOp list,
+    ValueRange indices, RankedTensorType resultType, Value context,
+    ConversionPatternRewriter &rewriter) {
+  auto dataType = cast<RankedTensorType>(data.getType());
+  int64_t rank = dataType.getRank();
+  if (!dataType.hasStaticShape() || rank < 2 ||
+      list.getElements().size() != 2 || indices.size() != 2)
+    return failure();
+  DenseIntElementsAttr rows = getLiteralIntegers(list.getElements()[0]);
+  auto columnType = dyn_cast<RankedTensorType>(indices[1].getType());
+  std::optional<int64_t> bound = argmaxExtent(list.getElements()[1]);
+  if (!rows || !columnType || !columnType.hasStaticShape() ||
+      !columnType.getElementType().isSignlessInteger(64) || !bound ||
+      *bound > dataType.getDimSize(1) ||
+      rows.getType().getShape() != columnType.getShape())
+    return failure();
+
+  SmallVector<int64_t> expected(columnType.getShape());
+  llvm::append_range(expected, dataType.getShape().drop_front(2));
+  if (resultType.getShape() != ArrayRef<int64_t>(expected))
+    return failure();
+
+  int64_t extent = dataType.getDimSize(0), width = dataType.getDimSize(1);
+  SmallVector<int64_t> negatedOffsets;
+  for (const APInt &value : rows.getValues<APInt>()) {
+    int64_t row = value.getSExtValue();
+    if (row < -extent || row >= extent)
+      return failure();
+    negatedOffsets.push_back(-(row < 0 ? row + extent : row) * width);
+  }
+
+  Location loc = op->getLoc();
+  auto i64 = rewriter.getI64Type();
+  Value offsets = hip::ConstantOp::create(
+                      rewriter, loc, columnType,
+                      DenseIntElementsAttr::get(
+                          columnType, ArrayRef<int64_t>(negatedOffsets)))
+                      .getResult();
+  Value positions =
+      hip::SubOp::create(
+          rewriter, loc, context, indices[1], offsets,
+          tensor::EmptyOp::create(rewriter, loc, columnType.getShape(), i64))
+          ->getResult(0);
+
+  SmallVector<int64_t> flatShape{extent * width};
+  llvm::append_range(flatShape, dataType.getShape().drop_front(2));
+  SmallVector<ReassociationIndices> groups{{0, 1}};
+  for (int64_t axis = 2; axis < rank; ++axis)
+    groups.push_back({axis});
+  Value flat = tensor::CollapseShapeOp::create(
+      rewriter, loc,
+      RankedTensorType::get(flatShape, dataType.getElementType()), data,
+      groups);
+  Value init = tensor::EmptyOp::create(rewriter, loc, resultType.getShape(),
+                                       resultType.getElementType());
+  rewriter.replaceOp(op, hip::GatherOp::create(rewriter, loc, context, flat,
+                                               positions, init,
+                                               rewriter.getI64IntegerAttr(0))
+                             ->getResults());
+  return success();
+}
+
 template <typename TorchOp>
 class IndexLowering : public OpConversionPattern<TorchOp> {
   using Base = OpConversionPattern<TorchOp>;
@@ -156,9 +353,12 @@ class IndexLowering : public OpConversionPattern<TorchOp> {
         !resultType ||
         dataType.getElementType() != resultType.getElementType() ||
         (!dataType.getElementType().isF16() &&
-         !dataType.getElementType().isF32()))
-      return rewriter.notifyMatchFailure(op,
-                                         "requires static FP16 or FP32 data");
+         !dataType.getElementType().isF32() &&
+         !dataType.getElementType().isSignlessInteger(1) &&
+         !dataType.getElementType().isSignlessInteger(32) &&
+         !dataType.getElementType().isSignlessInteger(64)))
+      return rewriter.notifyMatchFailure(
+          op, "requires static FP16, FP32, Boolean, INT32 or INT64 data");
 
     SmallVector<int64_t> axes;
     for (auto [position, element] : llvm::enumerate(list.getElements())) {
@@ -187,10 +387,14 @@ class IndexLowering : public OpConversionPattern<TorchOp> {
     Value context = *ctxOrFailure;
     if (indices.size() > 1) {
       if (succeeded(lowerSeparableIndices(op, data, list, resultType, context,
-                                          rewriter)))
+                                          rewriter)) ||
+          succeeded(lowerBroadcastLiteralIndices(op, data, list, resultType,
+                                                 context, rewriter)) ||
+          succeeded(lowerLiteralRowsArgmaxColumns(
+              op, data, list, indices, resultType, context, rewriter)))
         return success();
       return rewriter.notifyMatchFailure(
-          op, "multiple advanced indices require constant in-bounds Cartesian "
+          op, "multiple advanced indices require constant in-bounds "
               "coordinates for the existing HIP gather");
     }
 
@@ -245,22 +449,26 @@ class IndexSelectLowering
     int64_t axis;
     if (!isPositiveStatic(dataType) || dataType.getRank() == 0 ||
         !isPositiveStatic(indexType) || indexType.getRank() != 1 ||
-        !resultType || !values ||
+        !resultType ||
         (!indexType.getElementType().isSignlessInteger(32) &&
          !indexType.getElementType().isSignlessInteger(64)) ||
         (!dataType.getElementType().isF16() &&
          !dataType.getElementType().isF32()) ||
         !matchPattern(op.getDim(), Torch::m_TorchConstantInt(&axis)))
       return rewriter.notifyMatchFailure(
-          op, "requires static data and literal rank-one indices");
+          op, "requires static data and rank-one indices");
     axis = Torch::toPositiveDim(axis, dataType.getRank());
     if (!Torch::isValidDim(axis, dataType.getRank()))
       return rewriter.notifyMatchFailure(op, "axis out of range");
-    for (const APInt &value : values.getValues<APInt>())
-      if (value.isNegative() ||
-          value.getLimitedValue() >=
-              static_cast<uint64_t>(dataType.getDimSize(axis)))
-        return rewriter.notifyMatchFailure(op, "index out of bounds");
+    // Literal indices are checked here. Runtime ones, such as position ids
+    // computed from a token mask, keep the gather kernel's behavior, the same
+    // as an embedding lookup.
+    if (values)
+      for (const APInt &value : values.getValues<APInt>())
+        if (value.isNegative() ||
+            value.getLimitedValue() >=
+                static_cast<uint64_t>(dataType.getDimSize(axis)))
+          return rewriter.notifyMatchFailure(op, "index out of bounds");
     SmallVector<int64_t> shape(dataType.getShape());
     shape[axis] = indexType.getDimSize(0);
     if (resultType.getShape() != ArrayRef<int64_t>(shape) ||
@@ -422,6 +630,43 @@ class IndexPutLowering : public OpConversionPattern<TorchOp> {
     return success();
   }
 };
+// The extent of the axis an index tensor was reduced over, when it holds the
+// indices of a max.dim or an argmax (possibly reshaped): every such value lies
+// in [0, extent). It is how a one-hot encoding built from an argmax proves its
+// scatter index in bounds without a literal index.
+std::optional<int64_t> argmaxExtent(Value index) {
+  while (Operation *op = index.getDefiningOp()) {
+    if (isa<Torch::AtenViewOp, Torch::AtenReshapeOp, Torch::AtenUnsqueezeOp>(
+            op)) {
+      index = op->getOperand(0);
+      continue;
+    }
+    Value input, dim;
+    if (auto max = dyn_cast<Torch::AtenMaxDimOp>(op);
+        max && index == max.getIndices()) {
+      input = max.getSelf();
+      dim = max.getDim();
+    } else if (auto argmax = dyn_cast<Torch::AtenArgmaxOp>(op)) {
+      input = argmax.getSelf();
+      dim = argmax.getDim();
+    } else {
+      return std::nullopt;
+    }
+    auto type = dyn_cast<Torch::ValueTensorType>(input.getType());
+    int64_t axis;
+    if (!type || !type.hasSizes() ||
+        !matchPattern(dim, Torch::m_TorchConstantInt(&axis)))
+      return std::nullopt;
+    ArrayRef<int64_t> sizes = type.getSizes();
+    axis = Torch::toPositiveDim(axis, sizes.size());
+    if (!Torch::isValidDim(axis, sizes.size()) ||
+        sizes[axis] == Torch::kUnknownSize)
+      return std::nullopt;
+    return sizes[axis];
+  }
+  return std::nullopt;
+}
+
 class ScatterSrcLowering : public OpConversionPattern<Torch::AtenScatterSrcOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -447,40 +692,56 @@ class ScatterSrcLowering : public OpConversionPattern<Torch::AtenScatterSrcOp> {
         srcType.getElementType() != dataType.getElementType() ||
         (!dataType.getElementType().isF16() &&
          !dataType.getElementType().isF32()) ||
-        !indexType.getElementType().isSignlessInteger(64) || !values ||
+        !indexType.getElementType().isSignlessInteger(64) ||
         !matchPattern(op.getDim(), Torch::m_TorchConstantInt(&axis)))
       return rewriter.notifyMatchFailure(
-          op, "requires static matching source and literal i64 indices");
+          op, "requires static matching source and i64 indices");
     axis = Torch::toPositiveDim(axis, dataType.getRank());
     if (!Torch::isValidDim(axis, dataType.getRank()))
       return rewriter.notifyMatchFailure(op, "axis out of range");
+    if (!values) {
+      // Without literal indices the scatter kernel's unchecked writes need
+      // another proof. Indices from an argmax over an axis no longer than the
+      // scattered one are in bounds, and with one index per scattered row no
+      // two writes can reach the same element.
+      std::optional<int64_t> bound = argmaxExtent(op.getIndex());
+      if (!bound || *bound > dataType.getDimSize(axis) ||
+          indexType.getDimSize(axis) != 1)
+        return rewriter.notifyMatchFailure(
+            op, "requires literal indices, or one argmax index per row "
+                "within the scattered axis");
+    }
     for (int64_t d = 0; d < dataType.getRank(); ++d)
       if (d != axis && indexType.getDimSize(d) > dataType.getDimSize(d))
         return rewriter.notifyMatchFailure(op, "index shape exceeds data");
-    constexpr int64_t maxCoordinates = 1048576;
-    int64_t budget = maxCoordinates / dataType.getRank();
-    for (int64_t extent : indexType.getShape()) {
-      if (extent > budget)
-        return rewriter.notifyMatchFailure(
-            op, "scatter coordinate table exceeds the supported size");
-      budget /= extent;
-    }
-    std::set<SmallVector<int64_t>> destinations;
-    int64_t linear = 0;
-    for (const APInt &value : values.getValues<APInt>()) {
-      if (value.isNegative() ||
-          value.getLimitedValue() >=
-              static_cast<uint64_t>(dataType.getDimSize(axis)))
-        return rewriter.notifyMatchFailure(op, "index out of bounds");
-      int64_t position = linear++;
-      SmallVector<int64_t> coordinate(dataType.getRank());
-      for (int64_t d = dataType.getRank(); d-- > 0;) {
-        coordinate[d] = position % indexType.getDimSize(d);
-        position /= indexType.getDimSize(d);
+    // Literal indices are checked element by element.
+    if (values) {
+      constexpr int64_t maxCoordinates = 1048576;
+      int64_t budget = maxCoordinates / dataType.getRank();
+      for (int64_t extent : indexType.getShape()) {
+        if (extent > budget)
+          return rewriter.notifyMatchFailure(
+              op, "scatter coordinate table exceeds the supported size");
+        budget /= extent;
       }
-      coordinate[axis] = value.getSExtValue();
-      if (!destinations.insert(coordinate).second)
-        return rewriter.notifyMatchFailure(op, "duplicate scatter destination");
+      std::set<SmallVector<int64_t>> destinations;
+      int64_t linear = 0;
+      for (const APInt &value : values.getValues<APInt>()) {
+        if (value.isNegative() ||
+            value.getLimitedValue() >=
+                static_cast<uint64_t>(dataType.getDimSize(axis)))
+          return rewriter.notifyMatchFailure(op, "index out of bounds");
+        int64_t position = linear++;
+        SmallVector<int64_t> coordinate(dataType.getRank());
+        for (int64_t d = dataType.getRank(); d-- > 0;) {
+          coordinate[d] = position % indexType.getDimSize(d);
+          position /= indexType.getDimSize(d);
+        }
+        coordinate[axis] = value.getSExtValue();
+        if (!destinations.insert(coordinate).second)
+          return rewriter.notifyMatchFailure(op,
+                                             "duplicate scatter destination");
+      }
     }
     FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
     if (failed(ctxOrFailure))
@@ -509,6 +770,23 @@ class GatherElementsLowering : public OpConversionPattern<Torch::AtenGatherOp> {
     auto resultType =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     constexpr int64_t maxGatherElementsRank = 8;
+    // The kernel gathers FP16 and FP32 data. A literal integer table, such as
+    // a position-id buffer, gathers as FP32 when every entry is exact there.
+    DenseIntElementsAttr table;
+    if (dataType && dataType.hasStaticShape() &&
+        dataType.getElementType().isSignlessInteger() &&
+        dataType.getElementType() ==
+            (resultType ? resultType.getElementType() : Type())) {
+      table = getLiteralIntegers(op.getSelf());
+      constexpr int64_t exactLimit = int64_t(1) << 24;
+      if (table &&
+          !llvm::all_of(table.getValues<APInt>(), [&](const APInt &value) {
+            return value.getSignificantBits() <= 64 &&
+                   value.getSExtValue() >= -exactLimit &&
+                   value.getSExtValue() <= exactLimit;
+          }))
+        table = {};
+    }
     if (!isPositiveStatic(dataType) || !isPositiveStatic(indexType) ||
         dataType.getRank() != indexType.getRank() || dataType.getRank() == 0 ||
         dataType.getRank() > maxGatherElementsRank || !resultType ||
@@ -517,7 +795,7 @@ class GatherElementsLowering : public OpConversionPattern<Torch::AtenGatherOp> {
          !indexType.getElementType().isSignlessInteger(64)) ||
         dataType.getElementType() != resultType.getElementType() ||
         (!dataType.getElementType().isF16() &&
-         !dataType.getElementType().isF32()))
+         !dataType.getElementType().isF32() && !table))
       return rewriter.notifyMatchFailure(
           op,
           "requires matching static FP16 or FP32 data and i32 or i64 indices");
@@ -552,12 +830,33 @@ class GatherElementsLowering : public OpConversionPattern<Torch::AtenGatherOp> {
       return failure();
     Value context = *ctxOrFailure;
     Location loc = op.getLoc();
-    Value init = tensor::EmptyOp::create(rewriter, loc, resultType.getShape(),
-                                         resultType.getElementType());
-    rewriter.replaceOp(op, hip::GatherElementsOp::create(
-                               rewriter, loc, context, data, index, init,
-                               rewriter.getI64IntegerAttr(axis))
-                               ->getResults());
+    Type gathered =
+        table ? Type(rewriter.getF32Type()) : Type(resultType.getElementType());
+    if (table) {
+      SmallVector<float> values;
+      for (const APInt &value : table.getValues<APInt>())
+        values.push_back(static_cast<float>(value.getSExtValue()));
+      auto floatType = RankedTensorType::get(dataType.getShape(), gathered);
+      data = hip::ConstantOp::create(
+                 rewriter, loc, floatType,
+                 DenseFPElementsAttr::get(floatType, ArrayRef<float>(values)))
+                 .getResult();
+    }
+    Value init =
+        tensor::EmptyOp::create(rewriter, loc, resultType.getShape(), gathered);
+    Value result =
+        hip::GatherElementsOp::create(rewriter, loc, context, data, index, init,
+                                      rewriter.getI64IntegerAttr(axis))
+            ->getResult(0);
+    if (table)
+      result = hip::CastOp::create(
+                   rewriter, loc, context, result,
+                   tensor::EmptyOp::create(rewriter, loc, resultType.getShape(),
+                                           resultType.getElementType()),
+                   rewriter.getI64IntegerAttr(
+                       *hip::pytorch::getCastCode(resultType.getElementType())))
+                   ->getResult(0);
+    rewriter.replaceOp(op, result);
     return success();
   }
 };
