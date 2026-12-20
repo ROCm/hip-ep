@@ -89,6 +89,9 @@ struct ViewReadKinds {
   // here because the view analysis asks the gate about a view's producer).
   const ConvLayoutParams *params = &convLayoutParamsNone();
   bool channelsLastGate = false;
+  // Ops a caller is about to erase (hip-split-conv-over-concat asks about a
+  // conv as it will be once they are gone): not counted as readers.
+  ArrayRef<Operation *> leaving;
 };
 
 ViewReadKinds parseViewReadKinds(StringRef text) {
@@ -225,9 +228,10 @@ bool inputStaysChannelsFirst(ConvOp conv, const ViewReadKinds &kinds) {
         view.kind == "none")
       return true;
   }
-  auto copiedOrReturned = [](Value value) {
-    return llvm::any_of(value.getUsers(), [](Operation *user) {
-      return isa<ConcatOp, tensor::InsertSliceOp, func::ReturnOp>(user);
+  auto copiedOrReturned = [&](Value value) {
+    return llvm::any_of(value.getUsers(), [&](Operation *user) {
+      return isa<ConcatOp, tensor::InsertSliceOp, func::ReturnOp>(user) &&
+             !llvm::is_contained(kinds.leaving, user);
     });
   };
   for (Value value = input;;) {
@@ -564,6 +568,18 @@ bool winogradGateAdmits(StringRef layoutParams, int64_t inC, int64_t outC,
                         int64_t height, int64_t width, bool layoutOn) {
   return isProfitable(findConvLayoutParams(layoutParams), inC, outC, height,
                       width, layoutOn);
+}
+
+bool winogradConvEligible(ConvOp conv, StringRef viewRead,
+                          int64_t viewMinSpatial, StringRef layoutParams,
+                          bool layoutOn, ArrayRef<Operation *> leaving) {
+  ViewReadKinds kinds = parseViewReadKinds(viewRead);
+  kinds.minSpatial = viewMinSpatial;
+  kinds.params = &findConvLayoutParams(layoutParams);
+  kinds.channelsLastGate = layoutOn;
+  kinds.leaving = leaving;
+  ViewRead view;
+  return isEligible(conv, kinds, view);
 }
 
 namespace {

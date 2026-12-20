@@ -788,6 +788,8 @@ void mlir::hip::addRocMlirFusionAnchorPasses(
     splitOptions.winograd = winograd;
     splitOptions.layoutParams = extra.layoutParams;
     splitOptions.channelsLastGate = extra.winogradChannelsLastGate;
+    splitOptions.viewRead = extra.winogradViewRead;
+    splitOptions.viewMinSpatial = extra.winogradViewMinSpatial;
     splitOptions.verbose = extra.verbose;
     pm.addNestedPass<func::FuncOp>(createSplitConvOverConcatPass(splitOptions));
   }

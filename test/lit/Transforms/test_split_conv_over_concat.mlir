@@ -22,10 +22,16 @@
 // 8. pointwise_small - a 1x1 conv over few channels is split too: no size
 //                     decides
 // 9. derived        - a conv with the derived mark is left alone
+// 10. linear_upsample - in front of hip-winograd-conv, a conv it takes whole
+//                     is not split when the half that reads a linear resize
+//                     would lose Winograd (a resize is a view it does not
+//                     read); with view-read=linear the resize is a producer,
+//                     both halves keep Winograd, and the conv is split
 // ============================================================================
 
 // RUN: hip-mlir-opt %s --split-input-file --hip-split-conv-over-concat | FileCheck %s --check-prefixes=CHECK,PLAIN
 // RUN: hip-mlir-opt %s --split-input-file --hip-split-conv-over-concat="winograd=true" | FileCheck %s --check-prefixes=CHECK,WINO
+// RUN: hip-mlir-opt %s --split-input-file --hip-split-conv-over-concat="winograd=true view-read=linear" | FileCheck %s --check-prefixes=CHECK,LINEAR
 
 // CHECK-LABEL: func.func @insert_slice
 // CHECK-SAME: %[[A:[a-z0-9]+]]: tensor<1x448x72x84xf16>, %[[B:[a-z0-9]+]]: tensor<1x256x72x84xf16>
@@ -234,4 +240,39 @@ func.func @derived(%ctx: !hip.context, %a: tensor<1x16x72x84xf16>,
       {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0],
        dilations = [1, 1], group = 1 : i64, hip.fusion_derived} : tensor<1x16x72x84xf16>
   return %c : tensor<1x16x72x84xf16>
+}
+
+// -----
+
+// 160 -> 96 channels at 96x96, a shape the Winograd gate admits whole and
+// for each half; the second piece is a linear 2x resize.
+// CHECK-LABEL: func.func @linear_upsample
+// PLAIN-NOT: hip.concat
+// PLAIN: hip.add
+// WINO-NOT: hip.add
+// WINO: hip.concat
+// WINO: hip.conv(%{{.*}}) ins(%{{.*}}, %{{.*}}, %{{.*}} : tensor<1x160x96x96xf16>
+// WINO-NOT: hip.add
+// LINEAR-NOT: hip.concat
+// LINEAR: hip.conv(%{{.*}}) ins(%{{.*}}, %{{.*}}, %{{.*}} : tensor<1x96x96x96xf16>, tensor<96x96x3x3xf16>, tensor<96xf16>)
+// LINEAR: hip.conv(%{{.*}}) ins(%{{.*}}, %{{.*}}, %{{.*}} : tensor<1x64x96x96xf16>, tensor<96x64x3x3xf16>, tensor<96xf16>)
+// LINEAR: hip.add
+func.func @linear_upsample(%ctx: !hip.context, %a: tensor<1x64x96x96xf16>,
+                           %d: tensor<1x96x48x48xf16>) -> tensor<1x96x96x96xf16> {
+  %w = hip.constant {value = dense<0.5> : tensor<96x160x3x3xf16>} : tensor<96x160x3x3xf16>
+  %bias = hip.constant {value = dense<1.0> : tensor<96xf16>} : tensor<96xf16>
+  %iu = tensor.empty() : tensor<1x96x96x96xf16>
+  %u = hip.resize(%ctx) ins(%d : tensor<1x96x48x48xf16>)
+      outs(%iu : tensor<1x96x96x96xf16>)
+      {coord_transform = 0 : i64, mode = 1 : i64, nearest_mode = 0 : i64,
+       scales = [1.0, 1.0, 2.0, 2.0]} : tensor<1x96x96x96xf16>
+  %e = tensor.empty() : tensor<1x160x96x96xf16>
+  %s = hip.concat(%ctx) ins(%a, %u : tensor<1x64x96x96xf16>, tensor<1x96x96x96xf16>)
+      outs(%e : tensor<1x160x96x96xf16>) {axis = 1 : i64} : tensor<1x160x96x96xf16>
+  %i0 = tensor.empty() : tensor<1x96x96x96xf16>
+  %c = hip.conv(%ctx) ins(%s, %w, %bias : tensor<1x160x96x96xf16>,
+      tensor<96x160x3x3xf16>, tensor<96xf16>) outs(%i0 : tensor<1x96x96x96xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x96x96x96xf16>
+  return %c : tensor<1x96x96x96xf16>
 }

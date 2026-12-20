@@ -36,7 +36,10 @@
 // own: a half whose piece is an upsample reads the small source through a
 // view, so the upsampled tensor is never written, and a 3x3 half can run as
 // a Winograd conv (the kernel choice of the arch decides that, after this
-// pass).
+// pass). In front of that pass the split must not cost a Winograd conv: a
+// conv it would take whole is split only when it takes both halves, asked
+// through its own eligibility (a half that reads a piece it refuses, such as
+// a linear resize, would otherwise run direct).
 //
 //===----------------------------------------------------------------------===//
 
@@ -57,6 +60,7 @@
 #include <algorithm>
 #include <cstring>
 #include <optional>
+#include <string>
 
 namespace mlir::hip {
 #define GEN_PASS_DEF_SPLITCONVOVERCONCATPASS
@@ -215,9 +219,17 @@ struct SplitConvOverConcatPass
           candidates.push_back({conv, *concat, winogradForm});
       });
     IRRewriter rewriter(&getContext());
-    unsigned split = 0, splitWinogradForm = 0;
+    unsigned split = 0, splitWinogradForm = 0, kept = 0;
+    auto takesWinograd = [&](ConvOp op, ArrayRef<Operation *> leaving) {
+      return winogradConvEligible(op, viewRead, viewMinSpatial, layoutParams,
+                                  channelsLastGate, leaving);
+    };
     for (Candidate &candidate : candidates) {
       ConvOp conv = candidate.conv;
+      // Whether the conv as it is runs as a Winograd conv; then the halves
+      // must too.
+      const bool wholeWinograd = winograd && takesWinograd(conv, {});
+      Operation *before = conv->getPrevNode();
       auto weightsType = cast<RankedTensorType>(conv.getWeights().getType());
       auto resultType = cast<RankedTensorType>(conv->getResult(0).getType());
       const size_t elementBytes =
@@ -306,6 +318,30 @@ struct SplitConvOverConcatPass
       Value sum = AddOp::create(rewriter, loc, resultType, conv.getCtx(), last,
                                 partial, empty())
                       ->getResult(0);
+      // The halves as they are after the split: the conv and the concat
+      // are about to go.
+      SmallVector<Operation *, 4> leaving(candidate.concat.ops.begin(),
+                                          candidate.concat.ops.end());
+      leaving.push_back(conv);
+      if (wholeWinograd &&
+          (!takesWinograd(partial.getDefiningOp<ConvOp>(), leaving) ||
+           !takesWinograd(last.getDefiningOp<ConvOp>(), leaving))) {
+        // Undo: the ops built above sit between `before` and the conv.
+        SmallVector<Operation *, 16> built;
+        for (Operation *op = before ? before->getNextNode()
+                                    : &conv->getBlock()->front();
+             op != conv.getOperation(); op = op->getNextNode())
+          built.push_back(op);
+        for (Operation *op : llvm::reverse(built))
+          rewriter.eraseOp(op);
+        if (verbose)
+          llvm::errs() << "[concat-split] keep " << c0 << "+" << c1 << "->"
+                       << w[0] << " @" << resultType.getDimSize(2) << "x"
+                       << resultType.getDimSize(3)
+                       << ": a half would lose Winograd\n";
+        ++kept;
+        continue;
+      }
       rewriter.replaceOp(conv, sum);
       // The concat, which the conv alone read.
       for (Operation *op : candidate.concat.ops) {
@@ -318,10 +354,14 @@ struct SplitConvOverConcatPass
     }
     if (stripDerived)
       stripDerivedMarks(getOperation());
-    if (verbose && split)
+    if (verbose && (split || kept))
       llvm::errs() << "[concat-split] " << getOperation().getSymName() << ": "
                    << split << " convs split over a two-input concat ("
-                   << splitWinogradForm << " in the Winograd form)\n";
+                   << splitWinogradForm << " in the Winograd form)"
+                   << (kept ? ", " + std::to_string(kept) +
+                                  " kept whole to keep Winograd"
+                            : std::string())
+                   << "\n";
   }
 };
 

@@ -781,6 +781,15 @@ def SplitConvOverConcatPass
     for a half, gets a zero bias, so that both halves stay in the Winograd
     shape class.
 
+    With `winograd`, a conv that `hip-winograd-conv` (with the same
+    `layout-params`, `channels-last-gate`, `view-read` and
+    `view-min-spatial`) would run as a Winograd conv is split only when both
+    halves would run as Winograd convs too: a half that the pass refuses (its
+    gate, or a piece it does not read, such as a linear resize) would run as
+    a direct conv in place of the Winograd conv of the whole. The pass asks
+    that pass's own eligibility (winogradConvEligible) about the halves as
+    they are after the split.
+
     The pass is the inverse of `hip-merge-conv-add`. A conv that carries the
     derived mark (`hip.fusion_derived`: written by that pass, or a half of an
     earlier split) is left alone, and both halves of a split get the mark, so
@@ -806,6 +815,11 @@ def SplitConvOverConcatPass
            /*default=*/"false",
            "The channels-last layout is on (hip-winograd-conv's "
            "channels-last-gate)">,
+    Option<"viewRead", "view-read", "std::string", /*default=*/"\"\"",
+           "hip-winograd-conv's view-read: which views a Winograd half can "
+           "read in place">,
+    Option<"viewMinSpatial", "view-min-spatial", "int64_t", /*default=*/"0",
+           "hip-winograd-conv's view-min-spatial">,
     Option<"split", "split", "bool", /*default=*/"true",
            "Split; false: the pass only removes the derived marks "
            "(strip-derived)">,

@@ -179,6 +179,14 @@ inline bool isSplitKEpilogueOp(Operation &op,
 bool winogradGateAdmits(StringRef layoutParams, int64_t inC, int64_t outC,
                         int64_t height, int64_t width, bool layoutOn);
 
+// Whether hip-winograd-conv, with these options, rewrites \p conv: the whole
+// eligibility of that pass (layout checks, view reads, gate), not the gate
+// alone. \p leaving: ops the caller is about to erase, which are then not
+// counted as readers of the conv input.
+bool winogradConvEligible(ConvOp conv, StringRef viewRead,
+                          int64_t viewMinSpatial, StringRef layoutParams,
+                          bool layoutOn, ArrayRef<Operation *> leaving = {});
+
 // A static integer nearest upsample is a repeated read of the input: with
 // asymmetric coordinates and floor rounding, output o copies input o / scale.
 // round_prefer_floor matches that repeat only for scales 1 and 2, because a
