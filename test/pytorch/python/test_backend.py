@@ -107,6 +107,61 @@ def test_import_rejects_input_mutation():
         import_mlir(Mutate(), (torch.ones(3),))
 
 
+@pytest.mark.skipif(
+    importlib.util.find_spec("torch_mlir") is None, reason="requires torch-mlir"
+)
+@pytest.mark.parametrize(
+    "module, example, op",
+    [
+        (torch.nn.LayerNorm(8), torch.ones(2, 4, 8), "torch.aten.native_layer_norm"),
+        (torch.nn.GroupNorm(4, 8), torch.ones(2, 8, 5), "torch.aten.native_group_norm"),
+    ],
+)
+def test_import_keeps_norms_whole(module, example, op):
+    # A decomposed norm needs FP64 sums that hip-ep cannot run, so the importer
+    # leaves the op for hip-ep to lower.
+    assembly, _ = import_mlir(module.eval(), (example,))
+    text = assembly.decode()
+    assert op in text
+    assert "var_mean" not in text and "f64" not in text
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("torch_mlir") is None, reason="requires torch-mlir"
+)
+def test_import_accepts_a_list_of_weights():
+    class FusedBias(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q = torch.nn.Parameter(torch.ones(3))
+            self.k = torch.nn.Parameter(torch.zeros(3))
+
+        def forward(self, x):
+            # Concatenated weights, as in a fused attention projection bias.
+            return x + torch.cat((self.q, self.k))
+
+    # torch-mlir asserts on a list that holds only imported weights.
+    assembly, _ = import_mlir(FusedBias().eval(), (torch.ones(6),))
+    assert "torch.aten.cat" in assembly.decode()
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("torch_mlir") is None, reason="requires torch-mlir"
+)
+def test_import_accepts_a_non_persistent_buffer():
+    class Positions(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("table", torch.arange(4.0), persistent=False)
+
+        def forward(self, x):
+            return x + self.table
+
+    # torch-mlir looks buffers up in the state dict, which omits this one.
+    assembly, _ = import_mlir(Positions().eval(), (torch.ones(4),))
+    assert "torch.aten.add.Tensor" in assembly.decode()
+
+
 def _exported(module):
     return torch.export.export(
         module, (torch.ones(2, 3),), strict=False

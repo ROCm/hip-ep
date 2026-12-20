@@ -407,11 +407,17 @@ class MaxDimLowering : public OpConversionPattern<TorchOp> {
     if (axis < 0)
       axis += rank;
     Type element = inputType.getElementType();
-    if (axis < 0 || axis >= rank || (!element.isF16() && !element.isF32()) ||
+    // The minimum negates its input, which has no integer kernel, so only the
+    // maximum takes integers: the position of a token id in a sequence.
+    const bool integerMaximum = !Minimum && (element.isSignlessInteger(32) ||
+                                             element.isSignlessInteger(64));
+    if (axis < 0 || axis >= rank ||
+        (!element.isF16() && !element.isF32() && !integerMaximum) ||
         valuesType.getElementType() != element ||
         !indicesType.getElementType().isSignlessInteger(64))
       return rewriter.notifyMatchFailure(
-          op, "requires a valid axis and floating values with i64 indices");
+          op, "requires a valid axis and floating values (integer values for "
+              "the maximum) with i64 indices");
 
     SmallVector<int64_t> keptShape(inputType.getShape());
     keptShape[axis] = 1;
@@ -615,9 +621,15 @@ class L2NormLowering : public OpConversionPattern<TorchOp> {
       if (!matchPattern(op.getKeepdim(), Torch::m_TorchConstantBool(&keep)))
         return rewriter.notifyMatchFailure(op, "requires constant keepdim");
       if constexpr (!scalarDim) {
-        if (!isa<Torch::NoneType>(op.getDtype().getType()))
-          return rewriter.notifyMatchFailure(op,
-                                             "explicit dtype is unsupported");
+        // A dtype equal to the input's, which weight normalization spells out,
+        // changes nothing.
+        int64_t dtype;
+        if (!isa<Torch::NoneType>(op.getDtype().getType()) &&
+            (!matchPattern(op.getDtype(), Torch::m_TorchConstantInt(&dtype)) ||
+             dtype != static_cast<int64_t>(
+                          Torch::getScalarTypeForType(type.getElementType()))))
+          return rewriter.notifyMatchFailure(
+              op, "a dtype other than the input's is unsupported");
       }
       if (!isa<Torch::NoneType>(op.getDim().getType()) &&
           !matchPattern(op.getDim(), Torch::m_TorchListOfConstantInts(axes)))
@@ -931,10 +943,16 @@ class CumsumLowering : public OpConversionPattern<Torch::AtenCumsumOp> {
       return rewriter.notifyMatchFailure(op, "scan axis is out of range");
     auto source = inputType.getElementType();
     auto target = resultType.getElementType();
-    const bool promoteBool = source.isSignlessInteger(1) && target.isF32();
+    // A Boolean scan counts its true elements: PyTorch gives it an INT64
+    // result unless a dtype asks for another.
+    const bool promoteBool = source.isSignlessInteger(1) &&
+                             (target.isF32() || target.isSignlessInteger(64));
+    // So does an INT32 scan, as in position ids counted from a token mask.
+    const bool widenInt32 =
+        source.isSignlessInteger(32) && target.isSignlessInteger(64);
     if (!(source == target &&
           (target.isF32() || target.isSignlessInteger(64))) &&
-        !promoteBool)
+        !promoteBool && !widenInt32)
       return rewriter.notifyMatchFailure(
           op, "unsupported scan input and output types");
     if (!adaptor.getDtype().empty()) {
@@ -942,7 +960,7 @@ class CumsumLowering : public OpConversionPattern<Torch::AtenCumsumOp> {
                                                    op.getResult()))
         return rewriter.notifyMatchFailure(
             op, "scan dtype must match the result type");
-    } else if (promoteBool) {
+    } else if (promoteBool && target.isF32()) {
       return rewriter.notifyMatchFailure(
           op, "Boolean-to-FP32 scan requires an explicit dtype");
     }
@@ -955,18 +973,28 @@ class CumsumLowering : public OpConversionPattern<Torch::AtenCumsumOp> {
     Location loc = op.getLoc();
     if (promoteBool) {
       auto scalarType = RankedTensorType::get({}, target);
-      auto constant = [&](float number) -> Value {
-        return hip::ConstantOp::create(
-                   rewriter, loc, scalarType,
-                   DenseElementsAttr::get(scalarType,
-                                          rewriter.getF32FloatAttr(number)))
+      auto constant = [&](int64_t number) -> Value {
+        DenseElementsAttr literal =
+            target.isF32()
+                ? DenseElementsAttr::get(
+                      scalarType,
+                      rewriter.getF32FloatAttr(static_cast<float>(number)))
+                : DenseElementsAttr::get(scalarType,
+                                         APInt(64, number, /*isSigned=*/true));
+        return hip::ConstantOp::create(rewriter, loc, scalarType, literal)
             ->getResult(0);
       };
       Value converted = hip::pytorch::emptyLike(rewriter, loc, input, target);
-      input = hip::WhereOp::create(rewriter, loc, context, input,
-                                   constant(1.0f), constant(0.0f), converted)
+      input = hip::WhereOp::create(rewriter, loc, context, input, constant(1),
+                                   constant(0), converted)
                   ->getResult(0);
     }
+    if (widenInt32)
+      input = hip::CastOp::create(
+                  rewriter, loc, context, input,
+                  hip::pytorch::emptyLike(rewriter, loc, input, target),
+                  rewriter.getI64IntegerAttr(hip::pytorch::kCastInt64))
+                  ->getResult(0);
     auto axisType = RankedTensorType::get({}, rewriter.getI64Type());
     auto axisAttr = DenseIntElementsAttr::get(axisType, APInt(64, axis));
     Value axisValue =

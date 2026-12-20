@@ -28,15 +28,18 @@
 #include "mlir/Parser/Parser.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Support/thread.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -841,6 +844,65 @@ const char *hipep_pytorch_capabilities_json(void) {
 
 uint32_t hipep_pytorch_abi_version(void) { return HIPEP_PYTORCH_ABI_VERSION; }
 
+namespace {
+
+// The compiler passes and the JIT code generation recurse once per link of a
+// chain of dependent operations. A recurrent graph unrolled over its sequence
+// length has thousands of links, which overflows the default stack of the
+// calling thread (1 MiB on Windows), so compiling and loading run on a thread
+// with room for them.
+constexpr unsigned kCompileStackBytes = 64u << 20;
+
+void compileToBitcode(llvm::StringRef text,
+                      hipep_pytorch_executable &executable,
+                      llvm::SmallVectorImpl<char> &bitcode) {
+  hip::compiler::dispatchPluginRegistrationsOnce();
+  mlir::MLIRContext context;
+  hip::compiler::loadAllDialects(context);
+  mlir::DialectRegistry torchRegistry;
+  mlir::hip::pytorch::registerSourceDialects(torchRegistry);
+  context.appendDialectRegistry(torchRegistry);
+  mlir::registerLLVMDialectTranslation(context);
+
+  std::string diagnostics;
+  mlir::ScopedDiagnosticHandler handler(&context, [&](mlir::Diagnostic &diag) {
+    llvm::raw_string_ostream stream(diagnostics);
+    stream << diag << '\n';
+    return mlir::success();
+  });
+
+  auto source = mlir::parseSourceString<mlir::ModuleOp>(text, &context);
+  if (!source)
+    throw std::invalid_argument(
+        diagnostics.empty() ? "could not parse the MLIR module" : diagnostics);
+
+  prepareEntryPoint(*source, executable, diagnostics);
+  llvm::raw_svector_ostream bitcodeOutput(bitcode);
+  hip::compiler::CompilerDriver compiler;
+  compiler.setFileSystem(&executable.files);
+  mlir::hip::CompilationOptionsT options;
+  std::string error;
+  if (!compiler.compileHipModuleToBitcode(*source, bitcodeOutput, options,
+                                          error))
+    throw UnsupportedGraph(error + "\n" + diagnostics);
+}
+
+void runOnLargeStack(llvm::function_ref<void()> function) {
+  std::exception_ptr failure;
+  llvm::thread worker(std::optional<unsigned>(kCompileStackBytes), [&] {
+    try {
+      function();
+    } catch (...) {
+      failure = std::current_exception();
+    }
+  });
+  worker.join();
+  if (failure)
+    std::rethrow_exception(failure);
+}
+
+} // namespace
+
 int32_t hipep_pytorch_compile_mlir(const char *data, size_t size,
                                    int32_t device,
                                    hipep_pytorch_executable **out) {
@@ -879,41 +941,13 @@ int32_t hipep_pytorch_compile_mlir(const char *data, size_t size,
     }
     const DeviceGuard guard(device);
     auto executable = std::make_unique<hipep_pytorch_executable>(device);
-    hip::compiler::dispatchPluginRegistrationsOnce();
-    mlir::MLIRContext context;
-    hip::compiler::loadAllDialects(context);
-    mlir::DialectRegistry torchRegistry;
-    mlir::hip::pytorch::registerSourceDialects(torchRegistry);
-    context.appendDialectRegistry(torchRegistry);
-    mlir::registerLLVMDialectTranslation(context);
-
-    std::string diagnostics;
-    mlir::ScopedDiagnosticHandler handler(
-        &context, [&](mlir::Diagnostic &diag) {
-          llvm::raw_string_ostream stream(diagnostics);
-          stream << diag << '\n';
-          return mlir::success();
-        });
-
-    auto source = mlir::parseSourceString<mlir::ModuleOp>(
-        llvm::StringRef(data, size), &context);
-    if (!source)
-      throw std::invalid_argument(diagnostics.empty()
-                                      ? "could not parse the MLIR module"
-                                      : diagnostics);
-
-    prepareEntryPoint(*source, *executable, diagnostics);
-    llvm::SmallVector<char, 0> bitcode;
-    llvm::raw_svector_ostream bitcodeOutput(bitcode);
-    hip::compiler::CompilerDriver compiler;
-    compiler.setFileSystem(&executable->files);
-    mlir::hip::CompilationOptionsT options;
-    std::string error;
-    if (!compiler.compileHipModuleToBitcode(*source, bitcodeOutput, options,
-                                            error))
-      throw UnsupportedGraph(error + "\n" + diagnostics);
-
-    loadExecutable(*executable, bitcodeOutput.str());
+    runOnLargeStack([&] {
+      const DeviceGuard threadGuard(device);
+      llvm::SmallVector<char, 0> bitcode;
+      compileToBitcode(llvm::StringRef(data, size), *executable, bitcode);
+      loadExecutable(*executable,
+                     llvm::StringRef(bitcode.data(), bitcode.size()));
+    });
     *out = executable.release();
     return HIPEP_PYTORCH_OK;
   } catch (const UnsupportedGraph &error) {

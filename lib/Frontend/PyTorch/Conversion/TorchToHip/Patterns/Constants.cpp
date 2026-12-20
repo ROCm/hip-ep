@@ -199,6 +199,57 @@ class ArangeLowering
     if (dynamicLength)
       return lowerDynamic(op, adaptor, type, rewriter);
 
+    // A range over float constants, such as the pixel centers of a position
+    // grid: arange(0.5, 32). hip.range takes float bounds, so it lowers like
+    // the integer one, as long as the bounds and the step are exactly FP32.
+    auto floating = [](Value value) {
+      return isa_and_nonnull<Torch::ConstantFloatOp>(value.getDefiningOp());
+    };
+    if (element.isF32() && (floating(op.getStart()) || floating(op.getEnd()) ||
+                            floating(op.getStep()))) {
+      auto number = [](Value value, double &out) {
+        int64_t integer;
+        if (matchPattern(value, Torch::m_TorchConstantInt(&integer))) {
+          out = static_cast<double>(integer);
+          return true;
+        }
+        return matchPattern(value, Torch::m_TorchConstantFloat(&out));
+      };
+      double first, limit, delta;
+      auto exact = [](double value) {
+        return std::isfinite(value) &&
+               static_cast<double>(static_cast<float>(value)) == value;
+      };
+      if (!number(op.getStart(), first) || !number(op.getEnd(), limit) ||
+          !number(op.getStep(), delta) || delta == 0 || !exact(first) ||
+          !exact(limit) || !exact(delta))
+        return rewriter.notifyMatchFailure(
+            op, "requires exactly representable FP32 range bounds");
+      double count = std::ceil((limit - first) / delta);
+      if (count < 1 || count != static_cast<double>(type.getDimSize(0)))
+        return op.emitOpError("range length disagrees with the result shape");
+      FailureOr<Value> context = hip::getContextArg(op, rewriter);
+      if (failed(context))
+        return failure();
+      Location loc = op.getLoc();
+      auto scalarType = RankedTensorType::get({}, element);
+      auto constant = [&](double value) -> Value {
+        return hip::ConstantOp::create(
+                   rewriter, loc, scalarType,
+                   DenseElementsAttr::get(
+                       scalarType,
+                       rewriter.getF32FloatAttr(static_cast<float>(value))))
+            .getResult();
+      };
+      Value init =
+          tensor::EmptyOp::create(rewriter, loc, type.getShape(), element);
+      auto range =
+          hip::RangeOp::create(rewriter, loc, *context, constant(first),
+                               constant(limit), constant(delta), init);
+      rewriter.replaceOp(op, range->getResults());
+      return success();
+    }
+
     int64_t start, end, step;
     if (!matchPattern(op.getStart(), Torch::m_TorchConstantInt(&start)) ||
         !matchPattern(op.getEnd(), Torch::m_TorchConstantInt(&end)) ||
