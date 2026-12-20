@@ -13,7 +13,9 @@ For each selected (encoding, shape), strictly in sequence:
      rocprofv3 kernel trace. Each M idles 250 ms, launches once for the
      output check, then WARMUPS + samples times on weights rotating through
      copies of at least COLD_BYTES;
-  2. check: per M, split the trace into its 1 + WARMUPS + samples launches,
+  2. check: per M, split the trace into its 1 + warm-up + samples launches
+     (the runner runs at least WARMUPS warm-up launches lasting at least
+     WARMUP_SECONDS, and reports each M's count),
      compare every launch with the CPU prediction (entry, grid, workgroup)
      and apply the sampled float64 oracle to the first launch's output.
 The median of the sampled kernel times is the point's time.
@@ -43,7 +45,7 @@ from pathlib import Path
 
 import numpy as np
 
-from config import COLD_BYTES, WARMUPS, source_commit
+from config import COLD_BYTES, WARMUP_SECONDS, WARMUPS, source_commit
 from inputs import oracle_ratio
 
 GAP_NS = 200_000_000
@@ -62,8 +64,9 @@ def trace_rows(trace_dir):
     return rows
 
 
-def split_by_m(rows, count, samples):
-    """Per-M groups of 1 checked + WARMUPS + samples launches, by count.
+def split_by_m(rows, warmups, samples):
+    """Per-M groups of 1 checked + warm-up + samples launches, by count;
+    |warmups| holds each M's warm-up count, in order.
 
     The runner idles 250 ms before each M, so the first launch of every group
     after the first must follow a gap of more than 200 ms. The warm-up and
@@ -71,20 +74,23 @@ def split_by_m(rows, count, samples):
     2..end of a group must be shorter. The gap between the checked launch and
     the first warm-up is unconstrained: it includes copying back and scanning
     the whole output. Returns (groups, None) or (None, problem)."""
-    per = 1 + WARMUPS + samples
-    if len(rows) != per * count:
-        return None, f"trace has {len(rows)} launches for {count} M x {per}"
+    sizes = [1 + w + samples for w in warmups]
+    if len(rows) != sum(sizes):
+        return None, f"trace has {len(rows)} launches for groups of {sizes}"
 
     def gap(i):
         return int(rows[i]["Start_Timestamp"]) - int(rows[i - 1]["End_Timestamp"])
 
-    for j in range(count):
-        start = j * per
+    groups = []
+    start = 0
+    for j, per in enumerate(sizes):
         if j and gap(start) <= GAP_NS:
             return None, f"no idle gap before M index {j}"
         if any(gap(i) >= GAP_NS for i in range(start + 2, start + per)):
             return None, f"M index {j}: idle gap among warm-up and timed launches"
-    return [rows[j * per : (j + 1) * per] for j in range(count)], None
+        groups.append(rows[start : start + per])
+        start += per
+    return groups, None
 
 
 def launch_identity(row):
@@ -258,7 +264,7 @@ def _time_shape(
             k,
             work,
             tag,
-            WARMUPS,
+            f"{WARMUPS}:{WARMUP_SECONDS}",
             samples,
             COLD_BYTES,
             *ms,
@@ -286,7 +292,11 @@ def _time_shape(
                 json.loads(x) for x in result.stdout.splitlines() if x.startswith("{")
             )
         }
-        segments, split_problem = split_by_m(trace_rows(trace), len(ms), samples)
+        if sorted(events) == sorted(ms):
+            warmups = [int(events[m]["warmups"]) for m in ms]
+            segments, split_problem = split_by_m(trace_rows(trace), warmups, samples)
+        else:
+            segments, split_problem = None, "the runner reported other M values"
         base = {"format": encoding, "storage": storage, "build": build, "n": n, "k": k}
         stops = []
         unwritten = {m: e for m, e in events.items() if e.get("nonfinite", 1) != 0}
@@ -381,7 +391,8 @@ def _record(
     p = predictions[(encoding, storage, build, n, k, m)]
     issued = {json.dumps(launch_identity(x)) for x in segment}
     expected = json.dumps([p["entry"], p["grid"], p["workgroup"]])
-    if len(segment) != 1 + WARMUPS + samples or issued != {expected}:
+    warmups = int(event["warmups"])
+    if len(segment) != 1 + warmups + samples or issued != {expected}:
         stops.append(
             {
                 **base,
@@ -436,14 +447,15 @@ def _record(
         "nonfinite": 0,
         "weight_bytes": weight_bytes,
         "weight_copies": copies,
-        "weight_bytes_read": weight_bytes * (1 + WARMUPS + samples),
+        "weight_bytes_read": weight_bytes * (1 + warmups + samples),
         "rotated_weight_bytes": copies * weight_bytes,
         # Cold only when the rotation spans the cold size (tiny weights hit
         # the runner's copy cap).
         "cold": copies * weight_bytes >= COLD_BYTES,
         "traffic_bytes_per_launch": weight_bytes + m * k * element + m * n * element,
         "cold_bytes": COLD_BYTES,
-        "warmups": WARMUPS,
+        "warmups": warmups,
+        "warmup_floor": {"launches": WARMUPS, "seconds": WARMUP_SECONDS},
         "samples": samples,
         "timing": "rocprofv3-kernel",
         "launch_event_median_us": event.get("median_us"),

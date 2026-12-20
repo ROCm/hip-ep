@@ -24,8 +24,14 @@ LOOM_TESTS = SOURCE / "test" / "unit" / "loom"
 # The protocol of the shipped sources (T40/T47): every launch reads its
 # weights from memory (the weights rotate through copies of at least
 # COLD_BYTES), WARMUPS launches bring the clocks up, then each of the samples
-# is one kernel time from a rocprofv3 trace.
+# is one kernel time from a rocprofv3 trace. The warm-up also lasts at least
+# WARMUP_SECONDS: 200 launches of a 50-130 us kernel take 10-26 ms, too short
+# for the card's clocks to settle, so whole processes sampled in different
+# clock states, 6-18% apart on gfx1201; with the floor the same points vary by
+# 1-3% between processes. The runner times its first launches to size the
+# warm-up and reports the count it ran for each M.
 WARMUPS = 200
+WARMUP_SECONDS = 0.3
 SAMPLES = 5
 RESAMPLES = 25
 COLD_BYTES = 128 << 20

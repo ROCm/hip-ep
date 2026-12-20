@@ -32,7 +32,11 @@
 //                           <m>...
 //     Checks each M as run-files does, then times it: the weights rotate
 //     through device copies totalling at least <cold bytes> (so each launch
-//     reads them from memory), <warmups> launches bring the clocks up, and
+//     reads them from memory), <warmups> launches bring the clocks up
+//     (<count>:<seconds> runs at least <seconds> of launches: the first 20
+//     are timed with HIP events to estimate one, and the warm-up runs
+//     max(<count>, <seconds> / that time) launches; each M prints the count
+//     it ran), and
 //     each of <samples> launches is timed with HIP events on the stream.
 //     The rotation continues across the M values, so no M starts on a copy
 //     the previous M left in the cache. Prints one JSON line per M, with
@@ -40,7 +44,8 @@
 //     The event time includes the host work of each launch (the grid function,
 //     kernel argument packing and launch latency); for kernel time, trace the
 //     run with rocprofv3: each M idles 250 ms before its launches so its
-//     dispatches form one segment of 1 + <warmups> + <samples> launches.
+//     dispatches form one segment of 1 + <warmups> + <samples> launches,
+//     with the warm-up count printed for that M.
 //   test-loom-packed-device predict <image.bin> <grid.so> <m>...
 //     Without a GPU, as grid: one JSON line per M with the selected entry,
 //     its dispatch index, grid (workgroups), workgroup size and a hash of
@@ -67,6 +72,7 @@
 #include <dlfcn.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -74,6 +80,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <random>
 #include <string>
@@ -327,6 +334,69 @@ bool compare(const std::vector<uint8_t> &y,
   return wrong == 0;
 }
 
+/// <warmups> of the time modes: a launch count, optionally followed by
+/// ":<seconds>", the least time the warm-up keeps the GPU busy. A fixed count
+/// of a short kernel lasts a few milliseconds, too short for the card's clocks
+/// to settle, so one process can sample another clock state than the next.
+struct WarmUp {
+  int launches = 0;
+  double seconds = 0;
+};
+
+bool parseWarmUp(const std::string &text, WarmUp &warmUp) {
+  // Each field must be a complete number: "200:x", "abc" or "200:" are
+  // rejected rather than read as 200:0 or 0 launches.
+  const size_t colon = text.find(':');
+  const std::string count = text.substr(0, colon);
+  char *end = nullptr;
+  errno = 0;
+  const long launches = std::strtol(count.c_str(), &end, 10);
+  if (count.empty() || *end != '\0' || errno == ERANGE || launches < 0 ||
+      launches > std::numeric_limits<int>::max())
+    return false;
+  double seconds = 0;
+  if (colon != std::string::npos) {
+    const std::string floor = text.substr(colon + 1);
+    errno = 0;
+    seconds = std::strtod(floor.c_str(), &end);
+    if (floor.empty() || *end != '\0' || errno == ERANGE ||
+        !std::isfinite(seconds) || seconds < 0)
+      return false;
+  }
+  warmUp.launches = static_cast<int>(launches);
+  warmUp.seconds = seconds;
+  return true;
+}
+
+/// Runs the warm-up launches (|launch| takes the launch index) and returns
+/// their count. With a time floor, the first launches are timed with |start|
+/// and |stop| to estimate one launch, and the warm-up runs
+/// max(launches, seconds / that time) launches.
+template <typename Launch>
+int warmUpLaunches(const WarmUp &warmUp, Launch &&launch, int32_t &status,
+                   hipEvent_t start, hipEvent_t stop) {
+  constexpr int probeLaunches = 20;
+  constexpr int maximumLaunches = 1000000;
+  int launches = warmUp.launches;
+  int done = 0;
+  if (warmUp.seconds > 0) {
+    HIP_OK(hipEventRecord(start, packed_test::stream));
+    for (; done < probeLaunches; ++done)
+      status |= launch(done);
+    HIP_OK(hipEventRecord(stop, packed_test::stream));
+    HIP_OK(hipEventSynchronize(stop));
+    float ms = 0;
+    HIP_OK(hipEventElapsedTime(&ms, start, stop));
+    const double perLaunch = std::max(ms / 1000.0 / probeLaunches, 1e-9);
+    const double needed = std::ceil(warmUp.seconds / perLaunch);
+    launches = std::max(
+        launches, static_cast<int>(std::min<double>(needed, maximumLaunches)));
+  }
+  for (; done < launches; ++done)
+    status |= launch(done);
+  return done;
+}
+
 template <typename T> std::vector<T> readValues(const std::string &path) {
   std::ifstream in(path, std::ios::binary);
   std::vector<char> raw((std::istreambuf_iterator<char>(in)),
@@ -449,11 +519,13 @@ int timeFiles(char **argv, int argc) {
   const size_t element = f16 ? 2 : 4;
   const int64_t n = std::atoll(argv[5]), k = std::atoll(argv[6]);
   const std::string directory = argv[7];
-  const int warmups = std::atoi(argv[8]), samples = std::atoi(argv[9]);
+  WarmUp warmUp;
+  const bool warmUpParsed = parseWarmUp(argv[8], warmUp);
+  const int samples = std::atoi(argv[9]);
   const int64_t coldBytes = std::atoll(argv[10]);
   const std::string label = directory.substr(directory.rfind('/') + 1);
   auto weights = readValues<uint8_t>(directory + "/weights.bin");
-  if (weights.empty() || samples <= 0 || warmups < 0) {
+  if (weights.empty() || samples <= 0 || !warmUpParsed) {
     std::fprintf(stderr, "missing weights or bad counts\n");
     return 2;
   }
@@ -509,8 +581,7 @@ int timeFiles(char **argv, int argc) {
           deviceWeights[(nextCopy + i) % copies], dy, m, m);
     };
     int32_t status = 0;
-    for (int i = 0; i < warmups; ++i)
-      status |= run(i);
+    const int warmups = warmUpLaunches(warmUp, run, status, start, stop);
     std::vector<double> times;
     for (int i = 0; i < samples; ++i) {
       HIP_OK(hipEventRecord(start, packed_test::stream));
@@ -586,10 +657,12 @@ int timeSampled(char **argv, int argc) {
   const size_t element = f16 ? 2 : 4;
   const int64_t n = std::atoll(argv[5]), k = std::atoll(argv[6]);
   const std::string directory = argv[7], tag = argv[8];
-  const int warmups = std::atoi(argv[9]), samples = std::atoi(argv[10]);
+  WarmUp warmUp;
+  const bool warmUpParsed = parseWarmUp(argv[9], warmUp);
+  const int samples = std::atoi(argv[10]);
   const int64_t coldBytes = std::atoll(argv[11]);
   auto weights = readValues<uint8_t>(directory + "/weights.bin");
-  if (weights.empty() || samples <= 0 || warmups < 0) {
+  if (weights.empty() || samples <= 0 || !warmUpParsed) {
     std::fprintf(stderr, "missing weights or bad counts\n");
     return 2;
   }
@@ -673,8 +746,8 @@ int timeSampled(char **argv, int argc) {
                                 deviceWeights[next++ % copies], dy, m, m);
     };
     int32_t status = 0;
-    for (int i = 0; i < warmups; ++i)
-      status |= run();
+    const int warmups = warmUpLaunches(
+        warmUp, [&](int) { return run(); }, status, start, stop);
     std::vector<double> times;
     for (int i = 0; i < samples; ++i) {
       HIP_OK(hipEventRecord(start, packed_test::stream));
