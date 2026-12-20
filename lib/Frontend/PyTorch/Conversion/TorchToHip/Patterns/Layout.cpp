@@ -518,9 +518,9 @@ class BroadcastLowering : public OpConversionPattern<TorchOp> {
     if (!source || failed(list) ||
         source.getElementType() != result.getElementType() ||
         static_cast<int64_t>(list->elements.size()) != result.getRank() ||
-        source.getRank() > result.getRank() || result.getRank() > 4)
+        source.getRank() > result.getRank() || result.getRank() > 8)
       return rewriter.notifyMatchFailure(
-          op, "requires a size list of ints and a result of rank 4 or less");
+          op, "requires a size list of ints and a result of rank 8 or less");
     SmallVector<OpFoldResult> inputSizes =
         tensor::getMixedSizes(rewriter, loc, input);
     int64_t leading = result.getRank() - source.getRank();
