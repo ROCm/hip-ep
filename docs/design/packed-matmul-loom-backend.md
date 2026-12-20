@@ -165,9 +165,12 @@ argument). The backend checks each graph's actual row count, including for
 the K-quants a compiler backend lowers, so code compiled for a dynamic row
 count never runs outside the bounds. They contain no Loom code.
 
-Linux CI runs the Loom CPU tests in every build and builds a tree with
-`HIP_EP_ENABLE_LOOM`, the pinned toolchain and the GGML frontend; the GPU
-tests skip there and run on gfx1151 and gfx1201 machines.
+Builds without `HIP_EP_ENABLE_LOOM` register no Loom tests. Linux CI builds
+a tree with it, the pinned toolchain and the GGML frontend in its own job,
+`build-linux-loom`, beside the default build. That job runs on every push to
+main or a release branch, and on a pull request or merge group that changes a
+Loom input listed in `.github/workflows/build-required.yml`. Its GPU tests
+skip there and run on gfx1151 and gfx1201 machines.
 
 ### Decoder capabilities
 
