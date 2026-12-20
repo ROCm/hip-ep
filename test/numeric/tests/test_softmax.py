@@ -368,5 +368,7 @@ class TestSoftmax:
     ):
         monkeypatch.delenv("HIPDNN_EP_STRICT", raising=False)
         model = _make_softmax_model([2, 3, 4], np.float32, axis, opset=opset)
-        with pytest.raises(Exception):
+        with pytest.raises(
+            Exception, match="fallback to CPU EP has been explicitly disabled"
+        ):
             model_runner.backend.create_session(_persist(model_runner, model))
