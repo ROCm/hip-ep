@@ -83,8 +83,14 @@ Value shapeTensor(OpBuilder &builder, Location loc,
 /// tensor.expand_shape, which keep result dims provably tied to the input;
 /// otherwise tensor.reshape with shapeTensor(sizes), whose dynamic result dims
 /// proveEqual knows only as `sizes`, not in terms of the input.
+///
+/// The reassociation comes from the tensor types alone, so it is used only when
+/// `sizes` are shown to be the products it implies. `inferredAxis` is the axis
+/// of a -1 in the size list: its size is the element count divided by the other
+/// sizes, so it follows once the others are shown.
 Value reshapeTo(OpBuilder &builder, Location loc, Value input,
-                RankedTensorType type, ArrayRef<OpFoldResult> sizes);
+                RankedTensorType type, ArrayRef<OpFoldResult> sizes,
+                std::optional<unsigned> inferredAxis = std::nullopt);
 
 /// `size` as an index-typed OpFoldResult: constants become index attributes,
 /// index values stay, integer values become their index source or an

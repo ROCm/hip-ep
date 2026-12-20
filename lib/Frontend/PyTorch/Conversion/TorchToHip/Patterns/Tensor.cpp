@@ -436,8 +436,14 @@ class ViewLowering : public OpConversionPattern<TorchOp> {
       rewriter.replaceOp(op, input);
       return success();
     }
-    rewriter.replaceOp(
-        op, hip::pytorch::reshapeTo(rewriter, loc, input, resultType, *sizes));
+    std::optional<unsigned> inferredAxis;
+    for (auto [axis, size] : llvm::enumerate(list->elements))
+      if (std::optional<int64_t> constant = getConstantIntValue(size);
+          constant && *constant == -1)
+        inferredAxis = axis;
+    rewriter.replaceOp(op,
+                       hip::pytorch::reshapeTo(rewriter, loc, input, resultType,
+                                               *sizes, inferredAxis));
     return success();
   }
 };

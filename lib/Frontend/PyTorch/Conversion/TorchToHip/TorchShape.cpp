@@ -22,6 +22,7 @@
 #include "mlir/Interfaces/ValueBoundsOpInterface.h"
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/Support/CheckedArithmetic.h"
 
 using namespace mlir;
 
@@ -246,10 +247,12 @@ constexpr int64_t kProofBudget = 64;
 /// chase is one) instead of being expanded, so arithmetic on sizes that come
 /// from deep in the graph stays within the budget.
 FailureOr<int64_t> boundDelta(const SizeRoot &lhs, const SizeRoot &rhs,
-                              presburger::BoundType type, RootCache &cache) {
+                              presburger::BoundType type, RootCache &cache,
+                              int64_t rhsScale = 1) {
   MLIRContext *context = lhs.size.getContext();
-  AffineMap delta = AffineMap::get(
-      2, 0, getAffineDimExpr(0, context) - getAffineDimExpr(1, context));
+  AffineMap delta = AffineMap::get(2, 0,
+                                   getAffineDimExpr(0, context) -
+                                       getAffineDimExpr(1, context) * rhsScale);
   ValueBoundsConstraintSet::Variable variable(
       delta, {lhs.getVariable(), rhs.getVariable()});
   int64_t expanded = 0;
@@ -423,8 +426,164 @@ Value shapeTensor(OpBuilder &builder, Location loc,
   return tensor::FromElementsOp::create(builder, loc, type, elements);
 }
 
+/// Splits a size that is a product into its constant scale and the remaining
+/// factors. Only arith.muli nodes are looked through (and the index casts a
+/// size passes through on its way from an aten.size.int).
+static void collectFactors(OpFoldResult size, int64_t &scale,
+                           SmallVectorImpl<OpFoldResult> &factors,
+                           bool &overflow) {
+  if (std::optional<int64_t> constant = getConstantIntValue(size)) {
+    std::optional<int64_t> product = llvm::checkedMul(scale, *constant);
+    overflow |= !product;
+    scale = product.value_or(scale);
+    return;
+  }
+  Value value = cast<Value>(size);
+  // An index cast either way keeps the size: the product is formed in i64 and
+  // read back as an index.
+  while (true) {
+    if (auto cast = value.getDefiningOp<arith::IndexCastOp>())
+      value = cast.getIn();
+    else if (auto cast = value.getDefiningOp<arith::IndexCastUIOp>())
+      value = cast.getIn();
+    else
+      break;
+  }
+  if (auto product = value.getDefiningOp<arith::MulIOp>()) {
+    collectFactors(product.getLhs(), scale, factors, overflow);
+    collectFactors(product.getRhs(), scale, factors, overflow);
+    return;
+  }
+  factors.push_back(value);
+}
+
+/// Whether `size` is shown to be the product of the extents of `dims` of
+/// `input`: the static extents multiply into its constant factor, and each
+/// dynamic extent is matched by one factor that proveDimEqual shows equal to
+/// it. Nothing is created, so a size that cannot be shown stays a plain
+/// tensor.reshape.
+static bool isProductOfDims(Value input, ArrayRef<int64_t> dims,
+                            OpFoldResult size) {
+  auto type = cast<RankedTensorType>(input.getType());
+  int64_t staticProduct = 1;
+  SmallVector<int64_t> dynamicDims;
+  for (int64_t dim : dims) {
+    if (type.isDynamicDim(dim)) {
+      dynamicDims.push_back(dim);
+      continue;
+    }
+    std::optional<int64_t> product =
+        llvm::checkedMul(staticProduct, type.getDimSize(dim));
+    if (!product)
+      return false;
+    staticProduct = *product;
+  }
+  int64_t scale = 1;
+  bool overflow = false;
+  SmallVector<OpFoldResult> factors;
+  collectFactors(size, scale, factors, overflow);
+  if (overflow || scale != staticProduct ||
+      factors.size() != dynamicDims.size())
+    return false;
+  SmallVector<bool> matched(dynamicDims.size(), false);
+  for (OpFoldResult factor : factors) {
+    bool found = false;
+    for (auto [index, dim] : llvm::enumerate(dynamicDims)) {
+      if (matched[index])
+        continue;
+      FailureOr<bool> equal = proveDimEqual(input, dim, factor);
+      if (succeeded(equal) && *equal) {
+        matched[index] = found = true;
+        break;
+      }
+    }
+    if (!found)
+      return false;
+  }
+  return true;
+}
+
+/// Whether the collapse `groups` of `input` (one group of input dims per
+/// result dim) produce exactly the requested `sizes`. The groups come from the
+/// tensor types alone, which cannot tell [s0, s1, 4] -> [s1, s0 * 4] from
+/// [s0, s1 * 4].
+static bool collapseMatchesSizes(Value input,
+                                 ArrayRef<ReassociationIndices> groups,
+                                 ArrayRef<OpFoldResult> sizes,
+                                 std::optional<unsigned> inferredAxis) {
+  if (groups.size() != sizes.size())
+    return false;
+  for (auto [axis, pair] : llvm::enumerate(llvm::zip_equal(groups, sizes))) {
+    // The inferred size is what keeps the element count, so it matches once
+    // every other size does.
+    if (inferredAxis && axis == *inferredAxis)
+      continue;
+    if (!isProductOfDims(input, std::get<0>(pair), std::get<1>(pair)))
+      return false;
+  }
+  return true;
+}
+
+/// Whether the expansion `groups` (the result dims of each input dim) split
+/// each input extent into exactly the requested `sizes`. A split into several
+/// sizes is shown when at most one of them is dynamic.
+static bool expandMatchesSizes(Value input,
+                               ArrayRef<ReassociationIndices> groups,
+                               ArrayRef<OpFoldResult> sizes,
+                               std::optional<unsigned> inferredAxis) {
+  auto type = cast<RankedTensorType>(input.getType());
+  if (static_cast<int64_t>(groups.size()) != type.getRank())
+    return false;
+  for (auto [dim, group] : llvm::enumerate(groups)) {
+    // A group holding the inferred size takes whatever keeps the count.
+    if (inferredAxis &&
+        llvm::is_contained(group, static_cast<int64_t>(*inferredAxis)))
+      continue;
+    if (group.size() == 1) {
+      FailureOr<bool> equal =
+          proveDimEqual(input, static_cast<int64_t>(dim), sizes[group[0]]);
+      if (failed(equal) || !*equal)
+        return false;
+      continue;
+    }
+    // The group's sizes multiply to the input extent. With one dynamic size
+    // that is a constant multiple of it, which a bound can show.
+    int64_t product = 1;
+    std::optional<OpFoldResult> dynamic;
+    for (int64_t axis : group) {
+      std::optional<int64_t> constant = getConstantIntValue(sizes[axis]);
+      if (!constant) {
+        if (dynamic)
+          return false;
+        dynamic = sizes[axis];
+        continue;
+      }
+      std::optional<int64_t> next = llvm::checkedMul(product, *constant);
+      if (!next)
+        return false;
+      product = *next;
+    }
+    if (!dynamic) {
+      if (type.isDynamicDim(dim) || type.getDimSize(dim) != product)
+        return false;
+      continue;
+    }
+    std::optional<SizeRoot> factor = rootOf(*dynamic);
+    if (!factor)
+      return false;
+    RootCache cache;
+    FailureOr<int64_t> delta =
+        boundDelta(chaseRoot({input, static_cast<int64_t>(dim)}), *factor,
+                   presburger::BoundType::EQ, cache, product);
+    if (failed(delta) || *delta != 0)
+      return false;
+  }
+  return true;
+}
+
 Value reshapeTo(OpBuilder &builder, Location loc, Value input,
-                RankedTensorType type, ArrayRef<OpFoldResult> sizes) {
+                RankedTensorType type, ArrayRef<OpFoldResult> sizes,
+                std::optional<unsigned> inferredAxis) {
   auto inputType = cast<RankedTensorType>(input.getType());
   // Static shapes keep the constant-shape tensor.reshape they always had.
   if (inputType.hasStaticShape() && type.hasStaticShape())
@@ -436,13 +595,17 @@ Value reshapeTo(OpBuilder &builder, Location loc, Value input,
   if (inputType.getRank() > type.getRank()) {
     if (std::optional<SmallVector<ReassociationIndices>> reassociation =
             getReassociationIndicesForCollapse(inputType.getShape(),
-                                               type.getShape()))
+                                               type.getShape());
+        reassociation &&
+        collapseMatchesSizes(input, *reassociation, sizes, inferredAxis))
       return tensor::CollapseShapeOp::create(builder, loc, type, input,
                                              *reassociation);
   } else if (inputType.getRank() < type.getRank()) {
     if (std::optional<SmallVector<ReassociationIndices>> reassociation =
             getReassociationIndicesForCollapse(type.getShape(),
-                                               inputType.getShape())) {
+                                               inputType.getShape());
+        reassociation &&
+        expandMatchesSizes(input, *reassociation, sizes, inferredAxis)) {
       SmallVector<OpFoldResult> outputShape;
       for (OpFoldResult size : sizes)
         outputShape.push_back(toIndexSize(builder, loc, size));
