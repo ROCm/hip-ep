@@ -1829,3 +1829,48 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<2x4x16x8xf16>, %k: tensor<2
       outs(%e11 : tensor<2x4x16x8xf16>) : tensor<2x4x16x8xf16>
   return %mm12 : tensor<2x4x16x8xf16>
 }
+
+// -----
+
+// softmax_non_last_axis: A direct non-last-axis softmax normalizes queries,
+// not keys, even though the last dimension is seqNew: must stay unfused.
+
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.rocmlir_attention
+// CHECK: hip.miopen.softmax
+// CHECK-SAME: axis = 2 : i64
+// CHECK: return
+func.func @main_graph(%ctx: !hip.context, %q: tensor<2x4x16x8xf16>,
+    %k: tensor<2x4x8x16xf16>, %v: tensor<2x4x16x8xf16>) -> tensor<2x4x16x8xf16> {
+  %e0 = tensor.empty() : tensor<2x4x16x16xf16>
+  %s = hip.matmul(%ctx) ins(%q, %k : tensor<2x4x16x8xf16>, tensor<2x4x8x16xf16>)
+      outs(%e0 : tensor<2x4x16x16xf16>) : tensor<2x4x16x16xf16>
+  %e1 = tensor.empty() : tensor<2x4x16x16xf16>
+  %p = hip.miopen.softmax(%ctx) ins(%s : tensor<2x4x16x16xf16>)
+      outs(%e1 : tensor<2x4x16x16xf16>) {axis = 2 : i64} -> tensor<2x4x16x16xf16>
+  %e2 = tensor.empty() : tensor<2x4x16x8xf16>
+  %y = hip.matmul(%ctx) ins(%p, %v : tensor<2x4x16x16xf16>, tensor<2x4x16x8xf16>)
+      outs(%e2 : tensor<2x4x16x8xf16>) : tensor<2x4x16x8xf16>
+  return %y : tensor<2x4x16x8xf16>
+}
+
+// -----
+
+// softmax_explicit_last_axis: Explicit last-axis index still fuses.
+
+// CHECK-LABEL: func.func @main_graph
+// CHECK: hip.rocmlir_attention
+// CHECK: return
+func.func @main_graph(%ctx: !hip.context, %q: tensor<2x4x16x8xf16>,
+    %k: tensor<2x4x8x16xf16>, %v: tensor<2x4x16x8xf16>) -> tensor<2x4x16x8xf16> {
+  %e0 = tensor.empty() : tensor<2x4x16x16xf16>
+  %s = hip.matmul(%ctx) ins(%q, %k : tensor<2x4x16x8xf16>, tensor<2x4x8x16xf16>)
+      outs(%e0 : tensor<2x4x16x16xf16>) : tensor<2x4x16x16xf16>
+  %e1 = tensor.empty() : tensor<2x4x16x16xf16>
+  %p = hip.miopen.softmax(%ctx) ins(%s : tensor<2x4x16x16xf16>)
+      outs(%e1 : tensor<2x4x16x16xf16>) {axis = 3 : i64} -> tensor<2x4x16x16xf16>
+  %e2 = tensor.empty() : tensor<2x4x16x8xf16>
+  %y = hip.matmul(%ctx) ins(%p, %v : tensor<2x4x16x16xf16>, tensor<2x4x16x8xf16>)
+      outs(%e2 : tensor<2x4x16x8xf16>) : tensor<2x4x16x8xf16>
+  return %y : tensor<2x4x16x8xf16>
+}

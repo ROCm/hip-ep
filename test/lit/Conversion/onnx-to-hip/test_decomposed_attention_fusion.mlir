@@ -88,11 +88,12 @@ module {
     return %o : tensor<1x4x32x16xf16>
   }
 
-  // A softmax over another axis is not attention. It is not fused, and it
-  // stays onnx.Softmax: hip.miopen.softmax only normalizes over the last axis.
+  // A softmax over another axis is not attention. It lowers to
+  // hip.miopen.softmax with axis = 2 and is not fused into
+  // hip.multi_head_attention.
   // CHECK-LABEL: func.func @softmax_not_last_axis
   // CHECK-NOT: hip.multi_head_attention
-  // CHECK: "onnx.Softmax"
+  // CHECK: hip.miopen.softmax({{.*}}) {{.*}} {axis = 2 : i64}
   // CHECK-NOT: hip.multi_head_attention
   func.func @softmax_not_last_axis(%q: tensor<1x8x2x16xf16>,
                                    %k: tensor<1x8x2x16xf16>,
@@ -107,12 +108,12 @@ module {
     return %o : tensor<1x2x8x16xf16>
   }
 
-  // A Softmax without `axis` normalizes over axis 1 before opset 13 and over
-  // the last axis from it, and the op carries no opset, so the conversion
-  // leaves it as onnx.Softmax and the chain is not fused.
+  // A pre-opset-13 Softmax without `axis` (marked `legacy_axis_flatten` by the
+  // importer) defaults to flattening from axis 1, so the conversion leaves it
+  // as onnx.Softmax and the chain is not fused.
   // CHECK-LABEL: func.func @softmax_default_axis
   // CHECK-NOT: hip.multi_head_attention
-  // CHECK: "onnx.Softmax"(%{{.*}}) : (tensor<1x2x8x8xf16>) -> tensor<1x2x8x8xf16>
+  // CHECK: "onnx.Softmax"(%{{.*}}) {legacy_axis_flatten} : (tensor<1x2x8x8xf16>) -> tensor<1x2x8x8xf16>
   // CHECK-NOT: hip.multi_head_attention
   func.func @softmax_default_axis(%q: tensor<1x8x2x16xf16>,
                                   %k: tensor<1x8x2x16xf16>,
@@ -122,7 +123,7 @@ module {
     %kt = "onnx.Transpose"(%k) {perm = [0, 2, 3, 1]} : (tensor<1x8x2x16xf16>) -> tensor<1x2x16x8xf16>
     %vt = "onnx.Transpose"(%v) {perm = [0, 2, 1, 3]} : (tensor<1x8x2x16xf16>) -> tensor<1x2x8x16xf16>
     %s = "onnx.MatMul"(%qt, %kt) : (tensor<1x2x8x16xf16>, tensor<1x2x16x8xf16>) -> tensor<1x2x8x8xf16>
-    %p = "onnx.Softmax"(%s) : (tensor<1x2x8x8xf16>) -> tensor<1x2x8x8xf16>
+    %p = "onnx.Softmax"(%s) {legacy_axis_flatten} : (tensor<1x2x8x8xf16>) -> tensor<1x2x8x8xf16>
     %o = "onnx.MatMul"(%p, %vt) : (tensor<1x2x8x8xf16>, tensor<1x2x8x16xf16>) -> tensor<1x2x8x16xf16>
     %ot = "onnx.Transpose"(%o) {perm = [0, 2, 1, 3]} : (tensor<1x2x8x16xf16>) -> tensor<1x8x2x16xf16>
     return %ot : tensor<1x8x2x16xf16>

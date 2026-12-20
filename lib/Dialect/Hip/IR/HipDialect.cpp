@@ -2864,7 +2864,29 @@ LogicalResult MiopenSoftmaxOp::verify() {
     return failure();
   if (getLogOutput() && getQdqIo(getOperation()))
     return emitOpError("has no log softmax with qdq_* attributes");
-  return verifyQdqIo(getOperation(), getInput(), getOutput());
+  if (failed(verifyQdqIo(getOperation(), getInput(), getOutput())))
+    return failure();
+
+  // -1 names the last axis and needs no rank; any other value must be a
+  // dimension of the input.
+  const int64_t axis = getAxis();
+  bool isLastAxis = axis == -1;
+  if (axis != -1) {
+    if (axis < 0)
+      return emitOpError("axis must be -1 (last) or a non-negative dimension, "
+                         "got ")
+             << axis;
+    if (auto shaped = dyn_cast<ShapedType>(getInput().getType());
+        shaped && shaped.hasRank()) {
+      if (axis >= shaped.getRank())
+        return emitOpError("axis ")
+               << axis << " is out of range for rank " << shaped.getRank();
+      isLastAxis = axis == shaped.getRank() - 1;
+    }
+  }
+  if (!isLastAxis && (getLogOutput() || getQdqIo(getOperation())))
+    return emitOpError("log_output and qdq_* require the last axis");
+  return success();
 }
 
 ParseResult MiopenSoftmaxOp::parse(OpAsmParser &parser,
@@ -2873,7 +2895,9 @@ ParseResult MiopenSoftmaxOp::parse(OpAsmParser &parser,
 }
 
 void MiopenSoftmaxOp::print(OpAsmPrinter &p) {
-  SmallVector<StringRef, 1> elided;
+  SmallVector<StringRef, 2> elided;
+  if (getAxis() == -1)
+    elided.push_back(getAxisAttrName());
   if (!getLogOutput())
     elided.push_back(getLogOutputAttrName());
   printSingleInitDpsOp(p, *this, getCtx(), /*scalarArgs=*/{}, {getInput()},

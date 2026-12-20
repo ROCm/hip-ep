@@ -1300,8 +1300,14 @@ createDequantizeWithScalar(mlir::PatternRewriter &rewriter,
 inline bool hasQdqIoKernel(mlir::Operation *op) {
   // Softmax over the last dim: every form the float op takes, except the
   // log softmax, which has no kernel with quantized I/O.
-  if (auto softmax = mlir::dyn_cast<mlir::hip::MiopenSoftmaxOp>(op))
-    return !softmax.getLogOutput();
+  if (auto softmax = mlir::dyn_cast<mlir::hip::MiopenSoftmaxOp>(op)) {
+    if (softmax.getLogOutput())
+      return false;
+    auto type =
+        mlir::dyn_cast<mlir::RankedTensorType>(softmax.getInput().getType());
+    return softmax.getAxis() == -1 ||
+           (type && softmax.getAxis() == type.getRank() - 1);
+  }
   // A window pool of any mode with the pooled values as its one output: the
   // float kernels reduce each window, so average, max and Lp all apply. (A
   // max pool between matching parameters could also compare the codes; this

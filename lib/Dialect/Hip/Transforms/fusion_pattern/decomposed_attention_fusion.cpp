@@ -216,6 +216,10 @@ struct DecomposedAttentionFusion
     if (!scoresType || softmax.getInput().getType() != scoresType)
       return rewriter.notifyMatchFailure(softmax,
                                          "scores are not static rank-4 f16");
+    if (softmax.getAxis() != -1 &&
+        softmax.getAxis() != scoresType.getRank() - 1)
+      return rewriter.notifyMatchFailure(softmax,
+                                         "softmax axis is not the last axis");
 
     // Up from the softmax: scalar scales, then the score matmul.
     double scale = 1.0;
