@@ -318,16 +318,15 @@ def test_linear_resize_cast_roundtrip_gpu_equivalence(
 
 @pytest.mark.parametrize("coord_mode", ["half_pixel", "align_corners"])
 def test_linear_resize_cast_roundtrip_into_conv_rocmlir(
-    model_runner, monkeypatch, coord_mode
+    model_runner, monkeypatch, rocmlir_flow, coord_mode
 ):
-    """The folded resize feeds a convolution on the rocMLIR path
-    (HIPDNN_EP_ROCMLIR=1; the EP build must include rocMLIR for that to be
-    exercised). Both the folded and the unfused model are checked against the
-    CPU reference with the convolution tolerance. They are not required to match
-    each other bit-for-bit: on this path rocMLIR may fuse the baseline's cast
-    into the convolution, and the two outputs differ by up to one f16 ulp."""
-    monkeypatch.setenv("HIPDNN_EP_ROCMLIR", "1")
-    folded, cpu_expected, _, base, _ = _run_folded_and_baseline(
+    """The folded resize feeds a convolution on the rocMLIR path.
+
+    Both the folded and the unfused model are checked against the CPU reference
+    with the convolution tolerance. They are not required to match each other
+    bit-for-bit: on this path rocMLIR may fuse the baseline's outer cast into
+    the convolution, and the two outputs differ by up to one f16 ulp."""
+    folded, cpu_expected, folded_ir, base, base_ir = _run_folded_and_baseline(
         model_runner,
         monkeypatch,
         "conv",
@@ -337,5 +336,11 @@ def test_linear_resize_cast_roundtrip_into_conv_rocmlir(
         scales=None,
         conv=True,
     )
+    assert "hip.rocmlir" in folded_ir or "wrap_rocmlir" in folded_ir
+    assert "wrap_resize" in folded_ir
+    assert "wrap_cast" not in folded_ir
+    assert "wrap_resize" in base_ir
+    assert "wrap_cast" in base_ir
+
     compare_outputs(folded, cpu_expected, atol=2e-2, rtol=2e-2)
     compare_outputs([base[0]], [cpu_expected[0]], atol=2e-2, rtol=2e-2)

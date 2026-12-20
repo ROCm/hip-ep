@@ -334,6 +334,11 @@ def _assert_resize_kept(dump_dir: Path) -> None:
     if not dumps:
         pytest.fail("HIPDNN_EP_IR_DUMP_PATH produced no IR")
     ir = "\n".join(path.read_text(encoding="utf-8", errors="replace") for path in dumps)
+    if "hip.rocmlir" not in ir and "wrap_rocmlir" not in ir:
+        pytest.fail(
+            "compiled IR never dispatched rocMLIR, so the negative check did not "
+            "exercise the rocMLIR anchor pass"
+        )
     if "hip.resize" not in ir and "wrap_resize" not in ir:
         pytest.fail(
             "the upsample was absorbed although its repeat view is not one the "

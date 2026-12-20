@@ -582,9 +582,12 @@ void KernelRegion::absorbNearestUpsamples() {
     return value;
   };
   SmallVector<Value> candidates;
-  for (auto [root, isActivation] : getInputRoots(anchor))
-    if (isActivation)
-      candidates.push_back(throughAbsorbedViews(root));
+  if (auto conv = dyn_cast<ConvOp>(anchor))
+    candidates.push_back(throughAbsorbedViews(conv.getInput()));
+  else if (auto conv = dyn_cast<QuantConvOp>(anchor))
+    candidates.push_back(throughAbsorbedViews(conv.getInput()));
+  else if (auto conv = dyn_cast<QLinearConvOp>(anchor))
+    candidates.push_back(throughAbsorbedViews(conv.getInput()));
   for (Value input : epilogueInputs)
     candidates.push_back(throughAbsorbedViews(input));
 
