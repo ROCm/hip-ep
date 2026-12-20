@@ -15,6 +15,7 @@
 #include "llvm/Support/CheckedArithmetic.h"
 
 #include <cmath>
+#include <limits>
 #include <optional>
 #include <type_traits>
 
@@ -75,29 +76,28 @@ bool defaultOrType(Value value, Type element) {
 bool isCoordinateOp(Operation *op) {
   return isa<Torch::AtenToDtypeOp, Torch::AtenAddScalarOp,
              Torch::AtenSubScalarOp, Torch::AtenMulScalarOp, Torch::AtenClampOp,
-             Torch::AtenUnsqueezeOp, Torch::AtenViewOp, Torch::AtenSubTensorOp>(
-      op);
+             Torch::AtenFloorOp, Torch::AtenAbsOp, Torch::AtenUnsqueezeOp,
+             Torch::AtenViewOp, Torch::AtenSubTensorOp>(op);
 }
 
-// Fold ranges only when their entire use graph stays inside coordinate
-// arithmetic, an index list, or a tensor multiply consuming an interpolation
-// weight. In particular a CPU range that escapes as a graph result keeps its
-// device semantics and is not folded.
+// Fold ranges that feed an index list. Anything else that reads a range, or a
+// value computed from it, reads the same values from a literal, as the
+// interpolation weights and the causal mask built next to an index lookup do.
+// A range that escapes as a graph result is the exception: it keeps its device
+// semantics and is not folded.
 bool inspectUses(Value value, llvm::DenseSet<Value> &visited, bool &hasIndex) {
   if (!visited.insert(value).second)
     return true;
   for (Operation *user : value.getUsers()) {
     if (auto list = dyn_cast<Torch::PrimListConstructOp>(user)) {
-      for (Operation *consumer : list.getResult().getUsers()) {
-        if (!isa<Torch::AtenIndexTensorOp, Torch::AtenIndexTensorHackedTwinOp>(
+      for (Operation *consumer : list.getResult().getUsers())
+        if (isa<Torch::AtenIndexTensorOp, Torch::AtenIndexTensorHackedTwinOp>(
                 consumer))
-          return false;
-        hasIndex = true;
-      }
+          hasIndex = true;
     } else if (isCoordinateOp(user)) {
       if (!inspectUses(user->getResult(0), visited, hasIndex))
         return false;
-    } else if (!isa<Torch::AtenMulTensorOp>(user)) {
+    } else if (isa<func::ReturnOp>(user)) {
       return false;
     }
   }
@@ -254,7 +254,51 @@ DenseElementsAttr subtractCoordinates(Torch::AtenSubTensorOp op,
   return DenseFPElementsAttr::get(type, ArrayRef<float>(values));
 }
 
+// scalar - vector over INT64, as in a reflection index: `extent - |i|`.
+DenseElementsAttr subtractFromScalar(Torch::AtenSubTensorOp op,
+                                     RankedTensorType type) {
+  auto lhs = getLiteral(op.getSelf());
+  auto rhs = getLiteral(op.getOther());
+  if (!lhs || !rhs || lhs.getNumElements() != 1 ||
+      !type.getElementType().isSignedInteger(64) ||
+      lhs.getElementType() != type.getElementType() ||
+      rhs.getElementType() != type.getElementType() ||
+      cast<RankedTensorType>(rhs.getType()).getShape() != type.getShape() ||
+      scalar<int64_t>(op.getAlpha()) != 1)
+    return {};
+  int64_t minuend = *lhs.getValues<int64_t>().begin();
+  SmallVector<int64_t> values;
+  for (int64_t value : rhs.getValues<int64_t>()) {
+    std::optional<int64_t> difference = llvm::checkedSub(minuend, value);
+    if (!difference)
+      return {};
+    values.push_back(*difference);
+  }
+  return DenseIntElementsAttr::get(type, ArrayRef<int64_t>(values));
+}
+
+DenseElementsAttr foldAbs(DenseElementsAttr input, RankedTensorType type) {
+  if (input.getElementType() != type.getElementType())
+    return {};
+  if (type.getElementType().isF32()) {
+    SmallVector<float> values;
+    for (float value : input.getValues<float>())
+      values.push_back(std::fabs(value));
+    return DenseFPElementsAttr::get(type, ArrayRef<float>(values));
+  }
+  SmallVector<int64_t> values;
+  for (int64_t value : input.getValues<int64_t>()) {
+    if (value == std::numeric_limits<int64_t>::min())
+      return {};
+    values.push_back(value < 0 ? -value : value);
+  }
+  return DenseIntElementsAttr::get(type, ArrayRef<int64_t>(values));
+}
+
 DenseElementsAttr foldCoordinates(Operation *op, RankedTensorType type) {
+  if (auto sub = dyn_cast<Torch::AtenSubTensorOp>(op))
+    if (DenseElementsAttr folded = subtractFromScalar(sub, type))
+      return folded;
   auto input = getLiteral(op->getOperand(0));
   if (!input)
     return {};
@@ -262,6 +306,18 @@ DenseElementsAttr foldCoordinates(Operation *op, RankedTensorType type) {
     return foldReshape(op, input, type);
   if (cast<RankedTensorType>(input.getType()).getShape() != type.getShape())
     return {};
+  if (isa<Torch::AtenAbsOp>(op))
+    return foldAbs(input, type);
+  if (isa<Torch::AtenFloorOp>(op)) {
+    // The source pixel of a resize is floor(scale * (i + 0.5) - 0.5).
+    if (!type.getElementType().isF32() ||
+        input.getElementType() != type.getElementType())
+      return {};
+    SmallVector<float> values;
+    for (float value : input.getValues<float>())
+      values.push_back(std::floor(value));
+    return DenseFPElementsAttr::get(type, ArrayRef<float>(values));
+  }
   if (auto cast = dyn_cast<Torch::AtenToDtypeOp>(op))
     return foldCast(cast, input, type);
   if (auto sub = dyn_cast<Torch::AtenSubTensorOp>(op))
@@ -279,8 +335,14 @@ void hip::pytorch::foldStaticIndexCoordinates(ModuleOp module) {
     for (Block &block : function.getBody()) {
       for (Operation &op : llvm::make_early_inc_range(block)) {
         auto range = dyn_cast<Torch::AtenArangeStartStepOp>(op);
-        if (!range && (!isCoordinateOp(&op) ||
-                       !foldedCoordinates.contains(op.getOperand(0))))
+        // A reflection computes `extent - |i|`, whose folded operand is the
+        // second one of the subtraction.
+        const bool fromOperand =
+            isCoordinateOp(&op) &&
+            (foldedCoordinates.contains(op.getOperand(0)) ||
+             (isa<Torch::AtenSubTensorOp>(op) &&
+              foldedCoordinates.contains(op.getOperand(1))));
+        if (!range && !fromOperand)
           continue;
         Value result = op.getResult(0);
         auto type = getCoordinateType(result);

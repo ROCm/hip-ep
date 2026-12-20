@@ -13,6 +13,7 @@
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 
 #include <cmath>
+#include <optional>
 #include <type_traits>
 
 using namespace mlir;
@@ -72,13 +73,14 @@ class LayerNormLowering : public OpConversionPattern<TorchOp> {
             op, "requires normalization over the trailing input shape");
     }
 
-    if (adaptor.getWeight().size() != 1)
-      return rewriter.notifyMatchFailure(op, "requires a layer norm weight");
-    Value weight = adaptor.getWeight().front();
+    // A layer norm without elementwise affine parameters has no weight; its
+    // scale is one.
+    Value weight =
+        adaptor.getWeight().empty() ? Value{} : adaptor.getWeight().front();
     auto affineType = RankedTensorType::get(trailingShape, elementType);
     Value bias =
         adaptor.getBias().empty() ? Value{} : adaptor.getBias().front();
-    if (weight.getType() != affineType ||
+    if ((weight && weight.getType() != affineType) ||
         (bias && bias.getType() != affineType))
       return rewriter.notifyMatchFailure(
           op, "requires weight and bias matching the normalized "
@@ -93,6 +95,12 @@ class LayerNormLowering : public OpConversionPattern<TorchOp> {
       return rewriter.notifyMatchFailure(
           op, "requires a finite, nonnegative FP32 epsilon");
 
+    if (!weight)
+      weight = hip::ConstantOp::create(
+                   rewriter, op.getLoc(), affineType,
+                   DenseElementsAttr::get(
+                       affineType, rewriter.getFloatAttr(elementType, 1.0)))
+                   .getResult();
     Value init = tensor::EmptyOp::create(rewriter, op.getLoc(),
                                          resultType.getShape(), elementType);
     int64_t axis = inputType.getRank() - trailingShape.size();
@@ -219,11 +227,23 @@ class RmsNormLowering : public OpConversionPattern<Torch::AtenRmsNormOp> {
     return success();
   }
 };
-class GroupNormLowering : public OpConversionPattern<Torch::AtenGroupNormOp> {
-  using OpConversionPattern::OpConversionPattern;
+// aten.group_norm, and aten.native_group_norm whose saved mean and inverse std
+// are unused. The native form is what an exported program carries when it keeps
+// the op undecomposed.
+template <typename TorchOp>
+class GroupNormLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
   LogicalResult
-  matchAndRewrite(Torch::AtenGroupNormOp op, OneToNOpAdaptor adaptor,
+  matchAndRewrite(TorchOp op, typename Base::OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    constexpr bool isNative =
+        std::is_same_v<TorchOp, Torch::AtenNativeGroupNormOp>;
+    if constexpr (isNative) {
+      if (!op.getResult1().use_empty() || !op.getResult2().use_empty())
+        return rewriter.notifyMatchFailure(
+            op, "requires unused mean and inverse std results");
+    }
     if (adaptor.getInput().size() != 1 || adaptor.getWeight().size() != 1 ||
         adaptor.getBias().size() != 1)
       return rewriter.notifyMatchFailure(op, "requires affine weight and bias");
@@ -232,7 +252,8 @@ class GroupNormLowering : public OpConversionPattern<Torch::AtenGroupNormOp> {
     Value bias = adaptor.getBias().front();
     auto type = dyn_cast<RankedTensorType>(input.getType());
     auto output =
-        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+        this->getTypeConverter()->template convertType<RankedTensorType>(
+            op->getResult(0));
     if (!type || !type.hasStaticShape() || type != output ||
         type.getRank() < 3 ||
         llvm::any_of(type.getShape(), [](int64_t dim) { return dim <= 0; }) ||
@@ -244,12 +265,36 @@ class GroupNormLowering : public OpConversionPattern<Torch::AtenGroupNormOp> {
     if (weight.getType() != affine || bias.getType() != affine)
       return rewriter.notifyMatchFailure(
           op, "affine tensors must match channels and dtype");
-    auto groups = op.getNumGroups().getDefiningOp<Torch::ConstantIntOp>();
-    auto eps = op.getEps().getDefiningOp<Torch::ConstantFloatOp>();
+    Value groupCount;
+    if constexpr (isNative)
+      groupCount = op.getGroup();
+    else
+      groupCount = op.getNumGroups();
+    auto groups = groupCount.template getDefiningOp<Torch::ConstantIntOp>();
+    auto eps = op.getEps().template getDefiningOp<Torch::ConstantFloatOp>();
     if (!groups || groups.getValue() <= 0 ||
         type.getDimSize(1) % groups.getValue() || !eps)
       return rewriter.notifyMatchFailure(
           op, "requires valid groups and constant epsilon");
+    if constexpr (isNative) {
+      // The op restates the batch, channel and spatial extents it normalizes
+      // over; a disagreement with the input means the graph is not the one the
+      // group_norm kernel computes.
+      int64_t spatial = 1;
+      for (int64_t dim : type.getShape().drop_front(2))
+        spatial *= dim;
+      auto extent = [](Value value) -> std::optional<int64_t> {
+        auto constant = value.getDefiningOp<Torch::ConstantIntOp>();
+        if (!constant)
+          return std::nullopt;
+        return constant.getValue();
+      };
+      if (extent(op.getN()) != type.getDimSize(0) ||
+          extent(op.getC()) != type.getDimSize(1) ||
+          extent(op.getHxW()) != spatial)
+        return rewriter.notifyMatchFailure(
+            op, "requires constant extents matching the input");
+    }
     float epsilon = static_cast<float>(eps.getValueAttr().getValueAsDouble());
     if (!std::isfinite(epsilon) || epsilon < 0)
       return rewriter.notifyMatchFailure(op,
@@ -264,7 +309,10 @@ class GroupNormLowering : public OpConversionPattern<Torch::AtenGroupNormOp> {
         init, rewriter.getI64IntegerAttr(groups.getValue()),
         rewriter.getI64IntegerAttr(0), rewriter.getI64IntegerAttr(0),
         rewriter.getF32FloatAttr(epsilon), rewriter.getF32FloatAttr(0.01f));
-    rewriter.replaceOp(op, result.getResultTensors());
+    if constexpr (isNative)
+      rewriter.replaceOpWithMultiple(op, {result.getResultTensors(), {}, {}});
+    else
+      rewriter.replaceOp(op, result.getResultTensors());
     return success();
   }
 };
@@ -274,7 +322,9 @@ namespace mlir::hip::pytorch {
 
 void populateLayerNormPatterns(RewritePatternSet &patterns,
                                const TypeConverter &converter) {
-  patterns.add<BatchNormLowering, RmsNormLowering, GroupNormLowering,
+  patterns.add<BatchNormLowering, RmsNormLowering,
+               GroupNormLowering<Torch::AtenGroupNormOp>,
+               GroupNormLowering<Torch::AtenNativeGroupNormOp>,
                LayerNormLowering<Torch::AtenLayerNormOp>,
                LayerNormLowering<Torch::AtenNativeLayerNormOp>>(
       converter, patterns.getContext());

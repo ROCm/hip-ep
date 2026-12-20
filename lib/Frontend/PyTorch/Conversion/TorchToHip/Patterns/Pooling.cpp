@@ -128,6 +128,15 @@ class AdaptiveMaxPoolLowering
     return success();
   }
 };
+Value elementScalar(OpBuilder &builder, Location loc, Type element,
+                    double value) {
+  auto type = RankedTensorType::get({}, element);
+  return hip::ConstantOp::create(
+             builder, loc, type,
+             DenseElementsAttr::get(type, builder.getFloatAttr(element, value)))
+      .getResult();
+}
+
 template <typename TorchOp, unsigned Dimensions, bool Max>
 class PoolLowering : public OpConversionPattern<TorchOp> {
   using Base = OpConversionPattern<TorchOp>;
@@ -156,7 +165,7 @@ class PoolLowering : public OpConversionPattern<TorchOp> {
       return rewriter.notifyMatchFailure(
           op, "requires static pooling with matching N/C and dtype");
     Type element = inputType.getElementType();
-    if (!element.isF16() && (Max || !element.isF32()))
+    if (!element.isF16() && !element.isF32())
       return rewriter.notifyMatchFailure(op,
                                          "unsupported pooling element type");
 
@@ -187,6 +196,15 @@ class PoolLowering : public OpConversionPattern<TorchOp> {
     }
     if (strides.empty())
       strides = kernel;
+
+    // Without padding nothing but the ceil-mode overhang could count as padded,
+    // and PyTorch's divisor stops at the declared padding, so it is the number
+    // of elements inside the input: the same as not counting padding at all.
+    // This is how a pool wider than its input, such as EfficientNet's
+    // AvgPool2d(1280, ceil_mode=True) over a 7x7 map, averages the map.
+    if (countIncludePad &&
+        llvm::all_of(padding, [](int64_t pad) { return pad == 0; }))
+      countIncludePad = false;
 
     // PyTorch omits a final ceil-mode window that starts in right padding.
     for (unsigned axis = 0; axis < Dimensions; ++axis) {
@@ -231,13 +249,13 @@ class PoolLowering : public OpConversionPattern<TorchOp> {
         rewriter.getNamedAttr("storage_order", rewriter.getI64IntegerAttr(0)),
         rewriter.getNamedAttr("count_include_pad",
                               rewriter.getI64IntegerAttr(countIncludePad))};
-    auto pool = [&](Value data) {
-      Value init = makeEmpty(rewriter, loc, resultType);
-      return hip::PoolOp::create(rewriter, loc, TypeRange{resultType},
+    auto pool = [&](Value data, RankedTensorType type) {
+      Value init = makeEmpty(rewriter, loc, type);
+      return hip::PoolOp::create(rewriter, loc, TypeRange{type},
                                  ValueRange{context, data, init}, attrs)
           .getResult(0);
     };
-    Value pooled = pool(input);
+    Value pooled = pool(input, resultType);
     if constexpr (!Max) {
       rewriter.replaceOp(op, pooled);
       return success();
@@ -248,6 +266,12 @@ class PoolLowering : public OpConversionPattern<TorchOp> {
 
     // The shared pool skips NaNs. Pool a 0/1 validity marker through the
     // same windows so aten.max_pool2d propagates NaN without a runtime change.
+    // The marker is FP16 whatever the input type, as the comparison below has
+    // a kernel for FP16 only.
+    auto markerType =
+        RankedTensorType::get(inputType.getShape(), rewriter.getF16Type());
+    auto pooledMarkerType =
+        RankedTensorType::get(resultType.getShape(), rewriter.getF16Type());
     Value isNaN =
         hip::IsNaNOp::create(rewriter, loc, context, input,
                              makeEmpty(rewriter, loc, boolTensor(inputType)))
@@ -256,19 +280,19 @@ class PoolLowering : public OpConversionPattern<TorchOp> {
     Value one = halfScalar(rewriter, loc, 1);
     Value marked =
         hip::WhereOp::create(rewriter, loc, context, isNaN, one, zero,
-                             makeEmpty(rewriter, loc, inputType))
+                             makeEmpty(rewriter, loc, markerType))
             .getResult(0);
-    Value pooledMarker = pool(marked);
+    Value pooledMarker = pool(marked, pooledMarkerType);
     Value anyNaN =
         hip::LessOp::create(rewriter, loc, context, zero, pooledMarker,
                             makeEmpty(rewriter, loc, boolTensor(resultType)))
             .getResult(0);
-    Value output =
-        hip::WhereOp::create(
-            rewriter, loc, context, anyNaN,
-            halfScalar(rewriter, loc, std::numeric_limits<double>::quiet_NaN()),
-            pooled, makeEmpty(rewriter, loc, resultType))
-            ->getResult(0);
+    Value output = hip::WhereOp::create(
+                       rewriter, loc, context, anyNaN,
+                       elementScalar(rewriter, loc, element,
+                                     std::numeric_limits<double>::quiet_NaN()),
+                       pooled, makeEmpty(rewriter, loc, resultType))
+                       ->getResult(0);
     if constexpr (hasIndices)
       rewriter.replaceOpWithMultiple(op, {ValueRange{output}, {}});
     else
