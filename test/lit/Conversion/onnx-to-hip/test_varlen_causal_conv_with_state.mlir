@@ -89,6 +89,7 @@ module {
   }
 
   // CHECK-LABEL: func.func @varlen_conv_state_capture
+  // CHECK-NOT: tensor.empty
   // CHECK: onnx.Custom
   // CHECK-NOT: hip.varlen_causal_conv_with_state
 }

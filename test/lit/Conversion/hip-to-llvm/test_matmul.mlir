@@ -3,6 +3,21 @@
 
 // RUN: hip-mlir-opt --convert-hip-to-llvm %s | FileCheck %s
 
+module {
+  // CHECK-LABEL: llvm.func @test_matmul_bf16
+  // CHECK: %[[DTYPE:.*]] = llvm.mlir.constant(2 : i64)
+  // CHECK: llvm.call @wrap_hipblasLtMatmul_typed({{[^)]*}}, %[[DTYPE]], {{[^)]*}})
+  func.func @test_matmul_bf16(%ctx: !hip.context,
+                            %lhs: memref<2x32xbf16, 1>,
+                            %rhs: memref<32x16xbf16, 1>,
+                            %output: memref<2x16xbf16, 1>) {
+    hip.matmul(%ctx)
+        ins(%lhs, %rhs : memref<2x32xbf16, 1>, memref<32x16xbf16, 1>)
+        outs(%output : memref<2x16xbf16, 1>)
+    return
+  }
+}
+
 // ----- Rank-2 broadcast B [K, N] ---------------------------------------------
 // b_batch_stride MUST be a constant 0 (no leading dims to multiply).
 // `CHECK-NOT` between the label and the call asserts the compile-time

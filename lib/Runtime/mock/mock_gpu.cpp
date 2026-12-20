@@ -465,11 +465,81 @@ int wrap_hipblasLtGemm(void *handle, void *stream, int64_t m, int64_t n,
   return 0;
 }
 
+int wrap_matmul_nbits_bf16(RuntimeState *state, const void *, const void *,
+                           const void *, const void *, const void *,
+                           const void *, void *, int64_t rows, int64_t n,
+                           int64_t k, int64_t, int64_t) {
+  MOCK_PRINT("[MOCK] wrap_matmul_nbits_bf16(%lld, %lld, %lld)\n",
+             (long long)rows, (long long)n, (long long)k);
+  return state ? 0 : -1;
+}
+
+int wrap_paged_attention_bf16(RuntimeState *state, const void *, void *, void *,
+                              const int32_t *, const int32_t *, const int32_t *,
+                              const void *, const void *, const void *,
+                              const void *, void *, void *, void *,
+                              int64_t tokens, int64_t, int64_t, int64_t,
+                              int64_t, int64_t, int64_t, int64_t, int64_t,
+                              int64_t, int64_t, int64_t, int64_t, int64_t,
+                              int64_t, int64_t, int64_t, int64_t, int64_t,
+                              float, float) {
+  MOCK_PRINT("[MOCK] wrap_paged_attention_bf16(tokens=%lld)\n",
+             (long long)tokens);
+  return state ? 0 : -1;
+}
+
+int wrap_varlen_causal_conv_updates(RuntimeState *state, const void *,
+                                    const void *, const int32_t *, const void *,
+                                    const void *, const int32_t *, void *,
+                                    void *, void *, int64_t tokens, int64_t,
+                                    int64_t, int64_t, int64_t, int64_t, int64_t,
+                                    int64_t, int64_t capacity) {
+  MOCK_PRINT(
+      "[MOCK] wrap_varlen_causal_conv_updates(tokens=%lld, capacity=%lld)\n",
+      (long long)tokens, (long long)capacity);
+  return state ? 0 : -1;
+}
+
+int wrap_varlen_gated_delta_net_updates(
+    RuntimeState *state, const void *, const int32_t *, const float *,
+    const float *, const float *, const float *, const float *, const int32_t *,
+    const int32_t *, void *, float *, float *, int64_t tokens, int64_t, int64_t,
+    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+    int64_t, int64_t capacity, float) {
+  MOCK_PRINT("[MOCK] wrap_varlen_gated_delta_net_updates(tokens=%lld, "
+             "capacity=%lld)\n",
+             (long long)tokens, (long long)capacity);
+  return state ? 0 : -1;
+}
+
+int wrap_gated_delta_net_state_replay(RuntimeState *state, const float *,
+                                      const float *, const float *,
+                                      const int64_t *, float *, int64_t,
+                                      int64_t, int64_t, int64_t output_count) {
+  MOCK_PRINT("[MOCK] wrap_gated_delta_net_state_replay(output_count=%lld)\n",
+             (long long)output_count);
+  return state ? 0 : -1;
+}
+
 int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
                          const void *B, void *output, int64_t M, int64_t N,
                          int64_t K, int64_t batch_count, int64_t elem_size,
                          int64_t b_batch_stride, int64_t transA,
                          int64_t transB) {
+  if (elem_size != 2 && elem_size != 4)
+    return -1;
+  return wrap_hipblasLtMatmul_typed(
+      state, op_state_slot, A, B, output, M, N, K, batch_count,
+      elem_size == 2 ? HIPDNN_EP_DATATYPE_HALF : HIPDNN_EP_DATATYPE_FLOAT,
+      b_batch_stride, transA, transB);
+}
+
+int wrap_hipblasLtMatmul_typed(RuntimeState *state, int op_state_slot,
+                               const void *A, const void *B, void *output,
+                               int64_t M, int64_t N, int64_t K,
+                               int64_t batch_count, int64_t data_type,
+                               int64_t b_batch_stride, int64_t transA,
+                               int64_t transB) {
   (void)b_batch_stride;
   (void)transA;
   (void)transB;
@@ -480,9 +550,9 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
   }
 
   MOCK_PRINT("[MOCK] wrap_hipblasLtMatmul(M=%lld, N=%lld, K=%lld, "
-             "batch=%lld, elem_size=%lld, transA=%lld, transB=%lld)\n",
+             "batch=%lld, data_type=%lld, transA=%lld, transB=%lld)\n",
              (long long)M, (long long)N, (long long)K, (long long)batch_count,
-             (long long)elem_size, (long long)transA, (long long)transB);
+             (long long)data_type, (long long)transA, (long long)transB);
 
   return 0;
 }
@@ -2556,6 +2626,21 @@ int wrap_skip_simplified_layer_norm(
     void *output, void *input_skip_bias_sum, int64_t input_num_elements,
     int64_t gamma_num_elements, int64_t element_size_bytes, float epsilon,
     void *a_quant, void *a_scale, int64_t quant_block_size) {
+  if (element_size_bytes != 2 && element_size_bytes != 4)
+    return -1;
+  return wrap_skip_simplified_layer_norm_typed(
+      state, input, skip, gamma, bias, output, input_skip_bias_sum,
+      input_num_elements, gamma_num_elements,
+      element_size_bytes == 2 ? HIPDNN_EP_DATATYPE_HALF
+                              : HIPDNN_EP_DATATYPE_FLOAT,
+      epsilon, a_quant, a_scale, quant_block_size);
+}
+
+int wrap_skip_simplified_layer_norm_typed(
+    RuntimeState *state, void *input, void *skip, void *gamma, void *bias,
+    void *output, void *input_skip_bias_sum, int64_t input_num_elements,
+    int64_t gamma_num_elements, int64_t data_type, float epsilon, void *a_quant,
+    void *a_scale, int64_t quant_block_size) {
   (void)a_scale;
   if (!state) {
     fprintf(stderr, "Invalid state in wrap_skip_simplified_layer_norm\n");
@@ -2563,13 +2648,13 @@ int wrap_skip_simplified_layer_norm(
   }
 
   MOCK_PRINT("[MOCK] wrap_skip_simplified_layer_norm(input_num_elements=%lld, "
-             "gamma_num_elements=%lld, element_size=%lld, epsilon=%f, "
+             "gamma_num_elements=%lld, data_type=%lld, epsilon=%f, "
              "bias=%s, input_skip_bias_sum=%s, quant=%s, "
              "quant_block_size=%lld)\n",
              (long long)input_num_elements, (long long)gamma_num_elements,
-             (long long)element_size_bytes, (double)epsilon,
-             bias ? "yes" : "no", input_skip_bias_sum ? "yes" : "no",
-             a_quant ? "yes" : "no", (long long)quant_block_size);
+             (long long)data_type, (double)epsilon, bias ? "yes" : "no",
+             input_skip_bias_sum ? "yes" : "no", a_quant ? "yes" : "no",
+             (long long)quant_block_size);
 
   return 0;
 }

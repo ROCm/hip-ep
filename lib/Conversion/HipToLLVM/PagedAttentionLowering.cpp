@@ -11,6 +11,55 @@ namespace mlir {
 namespace hip {
 namespace {
 
+struct PagedAttentionBf16Lowering
+    : ConvertOpToLLVMPattern<PagedAttentionBf16Op> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(PagedAttentionBf16Op op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto loc = op.getLoc();
+    SmallVector<Type> types(14, getPtrType());
+    SmallVector<Value> args{adaptor.getCtx()};
+    for (Value operand : adaptor.getOperands().drop_front())
+      args.push_back(extractContiguousMemRefPtr(operand, rewriter, loc));
+    const auto dim = [&](unsigned operand, unsigned axis) {
+      types.push_back(rewriter.getI64Type());
+      args.push_back(getMemRefDimSize(
+          cast<MemRefType>(op->getOperand(operand).getType()), axis,
+          adaptor.getOperands()[operand], rewriter, loc));
+    };
+    for (unsigned operand : {1u, 11u, 5u, 4u})
+      dim(operand, 0);
+    for (unsigned operand : {6u, 2u, 3u, 12u, 13u}) {
+      dim(operand, 0);
+      dim(operand, 1);
+    }
+    dim(7, 0);
+    dim(8, 0);
+    for (int64_t value :
+         {op.getNumHeads(), op.getKvNumHeads(), op.getLocalWindowSize()}) {
+      types.push_back(rewriter.getI64Type());
+      args.push_back(
+          LLVM::ConstantOp::create(rewriter, loc, rewriter.getI64Type(),
+                                   rewriter.getI64IntegerAttr(value)));
+    }
+    for (auto value : {op.getScaleAttr(), op.getQkNormEpsilonAttr()}) {
+      types.push_back(rewriter.getF32Type());
+      args.push_back(LLVM::ConstantOp::create(rewriter, loc,
+                                              rewriter.getF32Type(), value));
+    }
+    auto function = LLVM::lookupOrCreateFn(
+        rewriter, op->getParentOfType<ModuleOp>(), "wrap_paged_attention_bf16",
+        types, rewriter.getI32Type());
+    if (failed(function))
+      return failure();
+    LLVM::CallOp::create(rewriter, loc, *function, args);
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 struct PagedAttentionOpLowering
     : public ConvertOpToLLVMPattern<PagedAttentionOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
@@ -150,7 +199,7 @@ struct PagedAttentionOpLowering
 
 void populatePagedAttentionLoweringPatterns(const LLVMTypeConverter &converter,
                                             RewritePatternSet &patterns) {
-  patterns.add<PagedAttentionOpLowering>(converter);
+  patterns.add<PagedAttentionOpLowering, PagedAttentionBf16Lowering>(converter);
 }
 
 } // namespace hip

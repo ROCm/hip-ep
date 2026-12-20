@@ -21,6 +21,17 @@
 
 // RUN: hip-mlir-opt %s --convert-hip-to-llvm | FileCheck %s
 
+// CHECK-LABEL: llvm.func @rms_norm_bf16
+// CHECK: llvm.call @wrap_rms_norm({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, f32, i64) -> i32
+func.func @rms_norm_bf16(%ctx: !hip.context, %input: memref<3x128xbf16, 1>,
+                        %scale: memref<128xbf16, 1>, %output: memref<3x128xbf16, 1>) {
+  hip.rms_norm(%ctx)
+      ins(%input, %scale : memref<3x128xbf16, 1>, memref<128xbf16, 1>)
+      outs(%output : memref<3x128xbf16, 1>)
+      {axis = -1 : i64, epsilon = 1.0e-05 : f32, stash_type = 1 : i64}
+  return
+}
+
 // ===== Static shape tests =====
 
 // CHECK-LABEL: @rms_norm_static_f32

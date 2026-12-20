@@ -75,9 +75,10 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
       }
     }
 
-    // Compute element size in bytes
-    Value elemSize =
-        createI64Const(getElementSizeBytes(AType.getElementType()));
+    Type elementType = AType.getElementType();
+    const bool bf16 = elementType.isBF16();
+    Value format = createI64Const(bf16 ? HIPDNN_EP_DATATYPE_BFLOAT16
+                                       : getElementSizeBytes(elementType));
 
     // b_batch_stride: the per-batch stride (in elements) for hipBLASLt's
     // STRIDED_BATCH_OFFSET on layA when batch_count > 1. Two distinct B
@@ -165,7 +166,7 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
     // int wrap_hipblasLtMatmul(RuntimeState* state,
     //                          const void* A, const void* B, void* output,
     //                          int64_t M, int64_t N, int64_t K,
-    //                          int64_t batch_count, int64_t elem_size,
+    //                          int64_t batch_count, int64_t data_type,
     //                          int64_t b_batch_stride, int64_t transA,
     //                          int64_t transB, int op_state_slot)
     SmallVector<Type, 13> paramTypes = {
@@ -178,14 +179,16 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
         i64Type, // N
         i64Type, // K
         i64Type, // batch_count
-        i64Type, // elem_size
+        i64Type, // element size (legacy) or dtype (typed)
         i64Type, // b_batch_stride
         i64Type, // transA
         i64Type  // transB
     };
 
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
-        rewriter, module, kWrapHipblasltMatmul, paramTypes, i32Type);
+        rewriter, module,
+        bf16 ? "wrap_hipblasLtMatmul_typed" : kWrapHipblasltMatmul, paramTypes,
+        i32Type);
     if (failed(funcOp))
       return failure();
 
@@ -198,7 +201,7 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
                                    N,
                                    K,
                                    batchCount,
-                                   elemSize,
+                                   format,
                                    bBatchStride,
                                    createI64Const(transA),
                                    createI64Const(transB)};

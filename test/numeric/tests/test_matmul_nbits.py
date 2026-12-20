@@ -42,6 +42,74 @@ from onnx import TensorProto, helper, numpy_helper
 from framework.comparator import compare_outputs
 from framework.onnx_utils import make_model_from_nodes
 
+
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_matmul_nbits_bf16(model_runner, tmp_path, with_bias):
+    import onnxruntime as ort
+    from ml_dtypes import bfloat16
+
+    rows, channels, blocks, block_size = 3, 9, 2, 32
+    width = blocks * block_size
+    rng = np.random.default_rng(42)
+    values = rng.uniform(-2, 2, (rows, width)).astype(bfloat16)
+    nibbles = rng.integers(0, 16, (channels, blocks, block_size), dtype=np.uint8)
+    packed = nibbles[..., ::2] | (nibbles[..., 1::2] << 4)
+    scales = rng.uniform(0.015, 0.125, (channels, blocks)).astype(bfloat16)
+    bias = rng.uniform(-0.2, 0.2, channels).astype(bfloat16)
+    inputs = ["X", "weights", "scales"]
+    initializers = [
+        numpy_helper.from_array(packed, "weights"),
+        numpy_helper.from_array(scales, "scales"),
+    ]
+    if with_bias:
+        inputs += ["", "", "bias"]
+        initializers.append(numpy_helper.from_array(bias, "bias"))
+    dtype = TensorProto.BFLOAT16
+    node = helper.make_node(
+        "MatMulNBits",
+        inputs,
+        ["Y"],
+        domain="com.microsoft",
+        K=width,
+        N=channels,
+        bits=4,
+        block_size=block_size,
+    )
+    model = make_model_from_nodes(
+        [node],
+        [helper.make_tensor_value_info("X", dtype, [rows, width])],
+        [helper.make_tensor_value_info("Y", dtype, [rows, channels])],
+        initializers=initializers,
+        extra_opsets=[helper.make_opsetid("com.microsoft", 1)],
+    )
+    model.ir_version = 9
+    path = tmp_path / "matmul_nbits_bf16.onnx"
+    path.write_bytes(model.SerializeToString())
+    session = model_runner.backend.create_session(str(path))
+    binding = session.io_binding()
+    output_bits = np.zeros((rows, channels), dtype=np.uint16)
+    binding.bind_ortvalue_input(
+        "X",
+        ort.OrtValue.ortvalue_from_numpy_with_onnx_type(values.view(np.uint16), dtype),
+    )
+    binding.bind_ortvalue_output(
+        "Y", ort.OrtValue.ortvalue_from_numpy_with_onnx_type(output_bits, dtype)
+    )
+    session.run_with_iobinding(binding)
+
+    dequantized = (nibbles.astype(np.float32) - 8) * scales[..., None].astype(
+        np.float32
+    )
+    weights = dequantized.astype(bfloat16).astype(np.float32).reshape(channels, width)
+    expected = values.astype(np.float32) @ weights.T
+    if with_bias:
+        expected += bias.astype(np.float32)
+    np.testing.assert_array_equal(
+        output_bits.view(bfloat16).astype(np.float32),
+        expected.astype(bfloat16).astype(np.float32),
+    )
+
+
 # 1 is the row-major GEMV, 128 the WMMA path. 2/7/15 cover the tier between
 # them, where M is below the 16-row WMMA fragment so every tile is a partial
 # one -- the case that depends on the bounds-checked kernel variant.

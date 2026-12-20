@@ -21,6 +21,216 @@ namespace {
 constexpr int kLanes = 32;
 constexpr int kBlockSize = 256;
 
+__global__ void validateCaptureLengths(const int32_t *cu, int tokens,
+                                       int batch, int *error) {
+  const int index = blockIdx.x * blockDim.x + threadIdx.x;
+  if (index < batch &&
+      (cu[0] != 0 || cu[batch] != tokens || cu[index] < 0 ||
+       cu[index + 1] < cu[index] || cu[index + 1] > tokens))
+    atomicExch(error, -1);
+}
+
+__device__ int captureLimit(int count, int capacity, int length) {
+  return max(0, min(count, min(capacity, length)));
+}
+
+__global__ void captureCausalConv(
+    const __half *input, const __half *weight, const int32_t *cu,
+    const __half *bias, const __half *past, const int32_t *counts,
+    __half *output, __half *present, __half *updates, int channels,
+    int capacity, const int *error) {
+  const int channel = blockIdx.x * blockDim.x + threadIdx.x;
+  if (*error || channel >= channels)
+    return;
+  const int batch = blockIdx.y;
+  const int start = cu[batch], end = cu[batch + 1];
+  const int captured = captureLimit(counts[batch], capacity, end - start);
+  const int64_t updateBase = static_cast<int64_t>(batch) * capacity * channels;
+  for (int step = 0; step < capacity; ++step)
+    updates[updateBase + static_cast<int64_t>(step) * channels + channel] =
+        step < captured ? input[static_cast<int64_t>(start + step) * channels + channel]
+                        : __float2half(0.0f);
+  const int64_t state = (static_cast<int64_t>(batch) * channels + channel) * 3;
+  __half history[3] = {past[state], past[state + 1], past[state + 2]};
+  for (int token = start; token < end; ++token) {
+    const int64_t offset = static_cast<int64_t>(token) * channels + channel;
+    const __half current = input[offset];
+    float sum = __half2float(bias[channel]);
+    for (int index = 0; index < 3; ++index)
+      sum += __half2float(history[index]) * __half2float(weight[channel * 4 + index]);
+    sum += __half2float(current) * __half2float(weight[channel * 4 + 3]);
+    output[offset] = __float2half(sum / (1.0f + expf(-sum)));
+    history[0] = history[1];
+    history[1] = history[2];
+    history[2] = current;
+  }
+  for (int index = 0; index < 3; ++index)
+    present[state + index] = history[index];
+}
+
+__device__ float captureWaveSum(float value) {
+  for (int offset = warpSize / 2; offset > 0; offset /= 2)
+    value += __shfl_down(value, offset);
+  return __shfl(value, 0);
+}
+
+__global__ void captureGatedDelta(
+    const __half *qkv, const int32_t *cu, const float *decay, const float *beta,
+    const float *past, const float *aLog, const float *dtBias,
+    const int32_t *counts, const int32_t *activity, __half *output,
+    float *present, float *updates, int keyHeads, int valueHeads, int capacity,
+    float scale, const int *error) {
+  if (*error)
+    return;
+  const int lane = threadIdx.x % warpSize;
+  const int row = blockIdx.x * (kBlockSize / warpSize) + threadIdx.x / warpSize;
+  const int head = blockIdx.y, batch = blockIdx.z;
+  const int keyGroup = valueHeads / keyHeads, keyHead = head / keyGroup;
+  const int captured = *activity ? captureLimit(counts[batch], capacity,
+                                                  cu[batch + 1] - cu[batch]) : 0;
+  const int64_t updateWidth = static_cast<int64_t>(capacity) *
+      (valueHeads + keyHeads * 128 + valueHeads * 128);
+  auto *factors = updates + batch * updateWidth;
+  auto *keys = factors + capacity * valueHeads;
+  auto *deltas = keys + capacity * keyHeads * 128;
+  const bool saveKey = row == 0 && head % keyGroup == 0;
+  for (int step = captured; step < capacity; ++step) {
+    if (row == 0 && lane == 0)
+      factors[step * valueHeads + head] = 0;
+    if (saveKey)
+      for (int col = lane; col < 128; col += warpSize)
+        keys[(step * keyHeads + keyHead) * 128 + col] = 0;
+    if (lane == 0)
+      deltas[(step * valueHeads + head) * 128 + row] = 0;
+  }
+  const int64_t stateBase = ((static_cast<int64_t>(batch) * valueHeads + head)
+                             * 128 + row) * 128;
+  float state[4];
+  for (int col = lane, part = 0; col < 128; col += warpSize, ++part)
+    state[part] = past[stateBase + col];
+  for (int token = cu[batch]; token < cu[batch + 1]; ++token) {
+    const int64_t tokenBase = static_cast<int64_t>(token) * (2 * keyHeads + valueHeads);
+    const int64_t queryBase = (tokenBase + keyHead) * 128;
+    const int64_t keyBase = queryBase + keyHeads * 128;
+    const int64_t valueBase = (tokenBase + 2 * keyHeads + head) * 128;
+    float query[4], key[4], qnorm = 0, knorm = 0;
+    for (int col = lane, part = 0; col < 128; col += warpSize, ++part) {
+      query[part] = __half2float(qkv[queryBase + col]);
+      key[part] = __half2float(qkv[keyBase + col]);
+      qnorm += query[part] * query[part];
+      knorm += key[part] * key[part];
+    }
+    qnorm = rsqrtf(captureWaveSum(qnorm) + 1e-12f);
+    knorm = rsqrtf(captureWaveSum(knorm) + 1e-12f);
+    const int64_t gate = static_cast<int64_t>(token) * valueHeads + head;
+    const float z = decay[gate] + dtBias[head];
+    const float factor = expf(-expf(aLog[head]) *
+                              (fmaxf(z, 0.0f) + log1pf(expf(-fabsf(z)))));
+    float retrieved = 0;
+    for (int col = lane, part = 0; col < 128; col += warpSize, ++part) {
+      query[part] *= qnorm;
+      key[part] *= knorm;
+      state[part] *= factor;
+      retrieved += state[part] * key[part];
+    }
+    const float delta = (__half2float(qkv[valueBase + row]) -
+                         captureWaveSum(retrieved)) / (1.0f + expf(-beta[gate]));
+    const int step = token - cu[batch];
+    if (step < captured) {
+      if (row == 0 && lane == 0)
+        factors[step * valueHeads + head] = factor;
+      if (saveKey)
+        for (int col = lane, part = 0; col < 128; col += warpSize, ++part)
+          keys[(step * keyHeads + keyHead) * 128 + col] = key[part];
+      if (lane == 0)
+        deltas[(step * valueHeads + head) * 128 + row] = delta;
+    }
+    float result = 0;
+    for (int col = lane, part = 0; col < 128; col += warpSize, ++part) {
+      state[part] = fmaf(key[part], delta, state[part]);
+      result += state[part] * query[part];
+    }
+    result = captureWaveSum(result);
+    if (lane == 0)
+      output[gate * 128 + row] = __float2half(result * scale);
+  }
+  for (int col = lane, part = 0; col < 128; col += warpSize, ++part)
+    present[stateBase + col] = state[part];
+}
+
+__device__ bool replayOverlaps(const float *a, int64_t aCount, const float *b,
+                               int64_t bCount) {
+  auto aStart = reinterpret_cast<uintptr_t>(a);
+  auto bStart = reinterpret_cast<uintptr_t>(b);
+  return aStart < bStart + bCount * sizeof(float) &&
+         bStart < aStart + aCount * sizeof(float);
+}
+
+__global__ void validateReplay(const int64_t *metadata, int64_t sourceCount,
+                               int64_t capsuleCount, int64_t outputCount,
+                               const float *source, const float *capsule,
+                               const float *destination, const float *output,
+                               int *error) {
+  if (*error)
+    return;
+  const int64_t heads = metadata[5], width = metadata[6];
+  const int64_t keyWidth = metadata[7], keyHeads = metadata[8];
+  const int64_t capacity = metadata[9], kept = metadata[10];
+  if (heads <= 0 || heads > 65535 || keyHeads <= 0 || keyHeads > heads ||
+      heads % keyHeads != 0 || width != 128 || keyWidth != 128 ||
+      capacity <= 0 || capacity > 7 || kept <= 0 || kept > capacity) {
+    *error = -1;
+    return;
+  }
+  const int64_t stateSize = heads * width * keyWidth;
+  const int64_t extents[] = {stateSize, stateSize, capacity * heads,
+                             capacity * keyHeads * keyWidth,
+                             capacity * heads * width};
+  const int64_t sizes[] = {sourceCount, outputCount, capsuleCount,
+                           capsuleCount, capsuleCount};
+  for (int index = 0; index < 5; ++index) {
+    const int64_t offset = metadata[index];
+    if (offset < 0 || offset > sizes[index] ||
+        extents[index] > sizes[index] - offset) {
+      *error = -1;
+      return;
+    }
+  }
+  if ((source + metadata[0] != output + metadata[1] &&
+       replayOverlaps(source + metadata[0], stateSize, output, outputCount)) ||
+      (destination != output &&
+       replayOverlaps(destination, outputCount, output, outputCount)) ||
+      replayOverlaps(capsule, capsuleCount, output, outputCount))
+    *error = -1;
+}
+
+__global__ void replayGatedDelta(const float *source, const float *capsule,
+                                 const float *destination, float *output,
+                                 int64_t outputCount, const int64_t *metadata,
+                                 const int *error) {
+  const int64_t out = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (*error || out >= outputCount)
+    return;
+  const int64_t heads = metadata[5], width = metadata[6];
+  const int64_t keyWidth = metadata[7], keyHeads = metadata[8];
+  const int64_t index = out - metadata[1];
+  if (index < 0 || index >= heads * width * keyWidth) {
+    if (destination != output)
+      output[out] = destination[out];
+    return;
+  }
+  const int64_t head = index / (width * keyWidth);
+  const int64_t row = index / keyWidth % width, column = index % keyWidth;
+  const int64_t keyHead = head * keyHeads / heads;
+  float state = source[metadata[0] + index];
+  for (int64_t step = 0; step < metadata[10]; ++step) {
+    state *= capsule[metadata[2] + step * heads + head];
+    state = fmaf(capsule[metadata[3] + (step * keyHeads + keyHead) * keyWidth + column],
+                 capsule[metadata[4] + (step * heads + head) * width + row], state);
+  }
+  output[out] = state;
+}
+
 template <typename T> __device__ __forceinline__ float toF32(T x);
 template <> __device__ __forceinline__ float toF32(float x) { return x; }
 template <> __device__ __forceinline__ float toF32(__half x) {
@@ -839,6 +1049,81 @@ hipError_t dispatchRecurrentF16Gates(
 }
 
 } // namespace
+
+extern "C" HIP_KERNEL_API int hip_varlen_causal_conv_updates(
+    void *stream, const void *input, const void *weight, const int32_t *cu,
+    const void *bias, const void *past, const int32_t *counts, void *output,
+    void *present, void *updates, int tokens, int batch, int channels,
+    int capacity, void *errorFlag) {
+  auto hipStream = static_cast<hipStream_t>(stream);
+  auto *error = static_cast<int *>(errorFlag);
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(validateCaptureLengths, dim3((batch + 255) / 256),
+                     dim3(256), 0, hipStream, cu, tokens, batch, error);
+  auto status = hipGetLastError();
+  if (status != hipSuccess)
+    return status;
+  hipLaunchKernelGGL(captureCausalConv,
+                     dim3((channels + 255) / 256, batch), dim3(256), 0, hipStream,
+                     static_cast<const __half *>(input),
+                     static_cast<const __half *>(weight), cu,
+                     static_cast<const __half *>(bias),
+                     static_cast<const __half *>(past), counts,
+                     static_cast<__half *>(output), static_cast<__half *>(present),
+                     static_cast<__half *>(updates), channels, capacity, error);
+  return hipGetLastError();
+}
+
+extern "C" HIP_KERNEL_API int hip_varlen_gated_delta_net_updates(
+    void *stream, const void *qkv, const int32_t *cu, const float *decay,
+    const float *beta, const float *past, const float *aLog,
+    const float *dtBias, const int32_t *counts, const int32_t *activity,
+    void *output, float *present, float *updates, int tokens, int batch,
+    int keyHeads, int valueHeads, int capacity, float scale, void *errorFlag) {
+  auto hipStream = static_cast<hipStream_t>(stream);
+  auto *error = static_cast<int *>(errorFlag);
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(validateCaptureLengths, dim3((batch + 255) / 256),
+                     dim3(256), 0, hipStream, cu, tokens, batch, error);
+  auto status = hipGetLastError();
+  if (status != hipSuccess)
+    return status;
+  int device, wave;
+  if ((status = hipGetDevice(&device)) != hipSuccess ||
+      (status = hipDeviceGetAttribute(&wave, hipDeviceAttributeWarpSize, device)) != hipSuccess)
+    return status;
+  hipLaunchKernelGGL(captureGatedDelta,
+                     dim3(128 * wave / kBlockSize, valueHeads, batch),
+                     dim3(kBlockSize), 0, hipStream,
+                     static_cast<const __half *>(qkv), cu, decay, beta, past,
+                     aLog, dtBias, counts, activity, static_cast<__half *>(output),
+                     present, updates, keyHeads, valueHeads, capacity, scale, error);
+  return hipGetLastError();
+}
+
+extern "C" HIP_KERNEL_API int hip_gated_delta_net_state_replay(
+    void *stream, const float *source, const float *capsule,
+    const float *destination, float *output, const int64_t *metadata,
+    int64_t sourceCount, int64_t capsuleCount, int64_t outputCount,
+    void *errorFlag) {
+  if (!stream || !source || !capsule || !destination || !output || !metadata ||
+      !errorFlag || sourceCount <= 0 || capsuleCount <= 0 || outputCount <= 0 ||
+      outputCount > INT32_MAX)
+    return hipErrorInvalidValue;
+  auto hipStream = static_cast<hipStream_t>(stream);
+  auto *error = static_cast<int *>(errorFlag);
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(validateReplay, dim3(1), dim3(1), 0, hipStream, metadata,
+                     sourceCount, capsuleCount, outputCount, source, capsule,
+                     destination, output, error);
+  auto status = hipGetLastError();
+  if (status != hipSuccess)
+    return status;
+  hipLaunchKernelGGL(replayGatedDelta, dim3((outputCount + 255) / 256),
+                     dim3(256), 0, hipStream, source, capsule, destination,
+                     output, outputCount, metadata, error);
+  return hipGetLastError();
+}
 
 extern "C" int hip_gated_delta_net(
     void *stream, const void *qkv, const void *decay_v, const void *beta_v,

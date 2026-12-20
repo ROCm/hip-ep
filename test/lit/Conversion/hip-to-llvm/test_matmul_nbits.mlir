@@ -18,6 +18,22 @@
 // RUN: hip-mlir-opt --assign-op-state-slots --convert-hip-to-llvm %s | FileCheck %s
 
 module {
+  // CHECK-LABEL: llvm.func @test_matmul_nbits_bf16
+  // CHECK: llvm.call @wrap_matmul_nbits_bf16({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64) -> i32
+  func.func @test_matmul_nbits_bf16(%ctx: !hip.context,
+                                  %input: memref<3x64xbf16, 1>,
+                                  %weights: memref<9x2x16xui8, 1>,
+                                  %scales: memref<9x2xbf16, 1>,
+                                  %output: memref<3x9xbf16, 1>) {
+    hip.matmul_nbits(%ctx)
+        ins(%input, %weights, %scales : memref<3x64xbf16, 1>,
+            memref<9x2x16xui8, 1>, memref<9x2xbf16, 1>)
+        outs(%output : memref<3x9xbf16, 1>)
+        {K = 64 : i64, N = 9 : i64, bits = 4 : i64, block_size = 32 : i64,
+         accuracy_level = 4 : i64, zp_elem_size = 0 : i64}
+    return
+  }
+
   // ===== Test 1: Basic MatMulNBits (no optional operands) =====
 
   func.func @test_matmul_nbits_basic(%ctx: !hip.context,

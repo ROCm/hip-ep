@@ -244,6 +244,14 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
         HipDstBufferizableModel<LinearAttentionOp>>(*ctx);
     GatedDeltaNetOp::attachInterface<HipDstBufferizableModel<GatedDeltaNetOp>>(
         *ctx);
+    GatedDeltaNetStateReplayOp::attachInterface<
+        HipDstBufferizableModel<GatedDeltaNetStateReplayOp>>(*ctx);
+    VarlenCausalConvUpdatesOp::attachInterface<
+        HipDstBufferizableModel<VarlenCausalConvUpdatesOp>>(*ctx);
+    VarlenGatedDeltaNetUpdatesOp::attachInterface<
+        HipDstBufferizableModel<VarlenGatedDeltaNetUpdatesOp>>(*ctx);
+    PagedAttentionBf16Op::attachInterface<
+        HipDstBufferizableModel<PagedAttentionBf16Op>>(*ctx);
     DynamicSparseAttentionOp::attachInterface<
         HipDstBufferizableModel<DynamicSparseAttentionOp>>(*ctx);
     SparseAttentionIndexerOp::attachInterface<
