@@ -402,7 +402,14 @@ struct OutputBinding {
            (shape && std::equal(desc.sizes.begin(), desc.sizes.end(), shape))))
         return binding.data[index];
     }
-    return binding.fallback(index, shape, rank, elementSize);
+    // The generated code calls this through C frames, which an exception
+    // cannot unwind: the fallback builds a message and grows `scratch`, and
+    // either can run out of host memory.
+    try {
+      return binding.fallback(index, shape, rank, elementSize);
+    } catch (...) {
+      fatal("out of host memory while answering a mismatched output request");
+    }
   }
 
 private:
@@ -419,6 +426,8 @@ private:
         fatal("the requested output size overflows");
       bytes *= extent;
     }
+    // Room first, so that recording the buffer cannot fail and leak it.
+    scratch.reserve(scratch.size() + 1);
     void *buffer = nullptr;
     if (hipMalloc(&buffer, static_cast<size_t>(bytes)) != hipSuccess)
       fatal("cannot allocate a scratch buffer for the requested output");
