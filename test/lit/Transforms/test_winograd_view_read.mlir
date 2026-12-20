@@ -23,6 +23,10 @@
 // 9. conv_d2s_leaky - conv -> DepthToSpace -> LeakyRelu -> conv: the
 //                     LeakyRelu moves onto the source and becomes the
 //                     activation of the source's Winograd conv
+// 10. up2_eight_wave - a view read must not change the conv's instance: with
+//                     N * C * K >= 1.5M (8 waves) and C % 16 != 0 there is
+//                     no view instance for the conv's configuration, so the
+//                     conv is left alone; with C % 16 == 0 it reads S
 // ============================================================================
 
 // RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv="view-read=d2s,up2" | FileCheck %s --check-prefixes=CHECK,VIEW
@@ -275,4 +279,48 @@ func.func @conv_d2s_leaky(%ctx: !hip.context, %x: tensor<1x64x36x42xf16>)
       {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
        dilations = [1, 1], group = 1 : i64} : tensor<1x64x72x84xf16>
   return %c : tensor<1x64x72x84xf16>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @up2_eight_wave_any_c
+// CHECK-NOT: hip.winograd_conv
+// CHECK: hip.resize
+// CHECK: hip.conv
+func.func @up2_eight_wave_any_c(%ctx: !hip.context, %s: tensor<12x1000x6x6xf16>)
+    -> tensor<12x128x12x12xf16> {
+  %w = hip.constant {value = dense<0.5> : tensor<128x1000x3x3xf16>} : tensor<128x1000x3x3xf16>
+  %b = hip.constant {value = dense<1.0> : tensor<128xf16>} : tensor<128xf16>
+  %i1 = tensor.empty() : tensor<12x1000x12x12xf16>
+  %u = hip.resize(%ctx) ins(%s : tensor<12x1000x6x6xf16>)
+      outs(%i1 : tensor<12x1000x12x12xf16>)
+      {coord_transform = 1 : i64, mode = 0 : i64, nearest_mode = 2 : i64} : tensor<12x1000x12x12xf16>
+  %i0 = tensor.empty() : tensor<12x128x12x12xf16>
+  %c = hip.conv(%ctx) ins(%u, %w, %b : tensor<12x1000x12x12xf16>,
+      tensor<128x1000x3x3xf16>, tensor<128xf16>) outs(%i0 : tensor<12x128x12x12xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<12x128x12x12xf16>
+  return %c : tensor<12x128x12x12xf16>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @up2_eight_wave_c16
+// CHECK-SAME: %[[S:[a-z0-9]+]]: tensor<12x1008x6x6xf16>
+// VIEW-NOT: hip.resize
+// VIEW: hip.winograd_conv(%{{.*}}) ins(%[[S]], %{{.*}}, %{{.*}} : tensor<12x1008x6x6xf16>, tensor<128x1008x3x3xf16>, tensor<128xf16>) outs(%{{.*}} : tensor<12x128x12x12xf16>) {input_view = "up2"}
+func.func @up2_eight_wave_c16(%ctx: !hip.context, %s: tensor<12x1008x6x6xf16>)
+    -> tensor<12x128x12x12xf16> {
+  %w = hip.constant {value = dense<0.5> : tensor<128x1008x3x3xf16>} : tensor<128x1008x3x3xf16>
+  %b = hip.constant {value = dense<1.0> : tensor<128xf16>} : tensor<128xf16>
+  %i1 = tensor.empty() : tensor<12x1008x12x12xf16>
+  %u = hip.resize(%ctx) ins(%s : tensor<12x1008x6x6xf16>)
+      outs(%i1 : tensor<12x1008x12x12xf16>)
+      {coord_transform = 1 : i64, mode = 0 : i64, nearest_mode = 2 : i64} : tensor<12x1008x12x12xf16>
+  %i0 = tensor.empty() : tensor<12x128x12x12xf16>
+  %c = hip.conv(%ctx) ins(%u, %w, %b : tensor<12x1008x12x12xf16>,
+      tensor<128x1008x3x3xf16>, tensor<128xf16>) outs(%i0 : tensor<12x128x12x12xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<12x128x12x12xf16>
+  return %c : tensor<12x128x12x12xf16>
 }

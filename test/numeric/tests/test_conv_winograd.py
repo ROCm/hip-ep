@@ -1667,10 +1667,11 @@ class TestConvWinogradViewReadChain:
         assert rel <= 3e-3, f"rel_l2 {rel:.3e}"
 
 
-def _layout_chain_model(n, cin, ca, cb, cout, h, w, tail=None, seed=43):
+def _layout_chain_model(n, cin, ca, cb, cout, h, w, tail=None, seed=43, scale=1.0):
     """Four 3x3 convs that all run as Winograd convs: conv0 (cin -> ca, LeakyRelu) = a; conv1 (ca -> cb, Relu) = b;
     conv2 (cb -> ca) with the residual tail `tail` adding a (None: a LeakyRelu, no residual) = r; conv3 (ca -> cout,
-    LeakyRelu) = y, the graph output. a, b and r are the tensors between Winograd convs."""
+    LeakyRelu) = y, the graph output. a, b and r are the tensors between Winograd convs. `scale` multiplies the
+    input and the biases, so every tensor of the chain."""
     rng = np.random.default_rng(seed)
 
     def weights(co, ci):
@@ -1679,7 +1680,7 @@ def _layout_chain_model(n, cin, ca, cb, cout, h, w, tail=None, seed=43):
         )
 
     def bias(co):
-        return rng.uniform(-0.5, 0.5, (co,)).astype(np.float16)
+        return (rng.uniform(-0.5, 0.5, (co,)) * scale).astype(np.float16)
 
     inits = []
     for i, (co, ci) in enumerate([(ca, cin), (cb, ca), (ca, cb), (cout, ca)]):
@@ -1707,13 +1708,15 @@ def _layout_chain_model(n, cin, ca, cb, cout, h, w, tail=None, seed=43):
     if tail is None:
         nodes.append(helper.make_node("LeakyRelu", ["c2"], ["r"], alpha=0.1))
     else:
-        pre, scale, post = _RESIDUAL_TAILS[tail]
+        pre, tail_scale, post = _RESIDUAL_TAILS[tail]
         v = "c2"
         if pre:
             nodes.append(_act_node(pre, v, "p"))
             v = "p"
-        if scale is not None:
-            inits.append(numpy_helper.from_array(np.array([scale], np.float16), "s"))
+        if tail_scale is not None:
+            inits.append(
+                numpy_helper.from_array(np.array([tail_scale], np.float16), "s")
+            )
             nodes.append(helper.make_node("Mul", [v, "s"], ["m"]))
             v = "m"
         nodes.append(helper.make_node("Add", [v, "a"], ["r" if not post else "q"]))
@@ -1729,7 +1732,7 @@ def _layout_chain_model(n, cin, ca, cb, cout, h, w, tail=None, seed=43):
         [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [n, cout, h, w])],
         initializers=inits,
     )
-    return model, rng.uniform(-1, 1, (n, cin, h, w)).astype(np.float16)
+    return model, (rng.uniform(-1, 1, (n, cin, h, w)) * scale).astype(np.float16)
 
 
 def _run_layout_arm(model_runner, monkeypatch, tmp_path, model, x, name, switch):
@@ -1759,6 +1762,14 @@ def _loads_nhwc(c, k, h, w):
     """The Winograd load rule of gfx1151 (the wLoad list of its parameter set): up to 48 input channels, or a small
     image with a small filter."""
     return c <= 48 or (h * w <= 52 * 52 and c * k < (1 << 18))
+
+
+def _keeps_instance(n, c, k):
+    """Whether a layout form leaves an [N, C, H, W] -> K conv on the instance of its channels-first form (the
+    compiler's winogradFormKeepsInstance): the 8-wave instance (N * C * K from 1.5M up, the eightWaveWork of every
+    parameter set) has a channels-last twin only for C a multiple of 16. A conv for which this is false stays
+    channels-first, and so do the tensors it reads and writes."""
+    return n * c * k < 1500000 or c % 16 == 0
 
 
 def _assert_bitwise(got, ref, what):
@@ -1824,8 +1835,9 @@ class TestConvWinogradResidualNhwc:
             12,
             12,
             8,
-            (True, True),
-        ),  # N * C * K >= 1.5M: the 8-wave instances
+            (False, False),
+        ),  # N * C * K >= 1.5M: 8 waves. conv1 (C = 1000, not a multiple of 16) has no channels-last twin of its
+        # instance and stays channels-first, so a, b and r (which needs the residual a) do too
         (
             12,
             16,
@@ -1861,9 +1873,11 @@ class TestConvWinogradResidualNhwc:
             pytest.skip("the 8-wave shapes run one tail")
         # The cases are written against the load rule: check them here, not only on the GPU.
         r_nhwc = _loads_nhwc(ca, cout, h, w)
-        assert form == (_loads_nhwc(cb, ca, h, w), r_nhwc), (
-            "case and load rule disagree"
-        )
+        expect = (_loads_nhwc(cb, ca, h, w), r_nhwc)
+        if not _keeps_instance(n, ca, cb):
+            # conv1 stays channels-first: it refuses a (so the residual conv cannot store r) and does not store b.
+            expect = (False, False)
+        assert form == expect, "case and load rule disagree"
         model, x = _layout_chain_model(n, cin, ca, cb, cout, h, w, tail)
         tag = f"{tail}_{n}_{ca}_{cb}_{cout}_{h}x{w}"
         ref, ref_forms = _run_layout_arm(
@@ -1873,7 +1887,7 @@ class TestConvWinogradResidualNhwc:
             model_runner, monkeypatch, tmp_path, model, x, f"resnhwc_{tag}", "force:4"
         )
         if (
-            len(forms) != 4 or not any(f[1] or f[2] for f in forms)
+            len(forms) != 4 or (any(form) and not any(f[1] or f[2] for f in forms))
         ) and not _winograd_required():
             pytest.skip(
                 "the convs are not Winograd convs with channels-last forms in the compiled IR"
@@ -1883,10 +1897,64 @@ class TestConvWinogradResidualNhwc:
         residual = [f for f in forms if f[0]]
         assert len(residual) == 1, forms
         assert residual[0][1:3] == form and residual[0][4] == waves, forms
+        # The layout never changes the instance of a conv.
+        assert [f[4] for f in forms] == [f[4] for f in ref_forms], (forms, ref_forms)
         if form[1]:
             # The residual a is channels-last: its producer conv0 stores it so.
             assert forms[0][2], forms
         _assert_bitwise(got, ref, f"residual conv {form}")
+
+    @pytest.mark.parametrize(
+        "n,cin,ca,cb,cout,h,w,waves",
+        [
+            (1, 16, 40, 72, 32, 20, 24, 4),  # 4 waves, any C (72 and 40)
+            (12, 16, 1008, 128, 264, 12, 12, 8),  # 8 waves, C % 16 == 0
+            (
+                12,
+                16,
+                1000,
+                128,
+                16,
+                12,
+                12,
+                8,
+            ),  # 8 waves, C % 16 != 0: conv1 stays channels-first
+        ],
+    )
+    def test_subnormal_inputs_nhwc_matches_nchw(
+        self, model_runner, monkeypatch, tmp_path, n, cin, ca, cb, cout, h, w, waves
+    ):
+        """The same chains with every tensor scaled below 2^-12: the input transform's scaled values are then
+        subnormal and inexact, where an instance that scales the inputs first rounds differently from one that
+        fuses the scale. The two layouts are bitwise equal only when every conv runs the same instance in both, so
+        this fails on any arch, whatever the data, if a layout form moves a conv to another instance."""
+        scale = 2.0**-13
+        model, x = _layout_chain_model(
+            n, cin, ca, cb, cout, h, w, "leaky_scale_add_leaky", scale=scale
+        )
+        assert np.abs(x.astype(np.float64)).max() <= scale
+        assert np.count_nonzero(x) > x.size // 2
+        tag = f"{n}_{ca}_{cb}_{cout}_{h}x{w}"
+        ref, ref_forms = _run_layout_arm(
+            model_runner, monkeypatch, tmp_path, model, x, f"subnchw_{tag}", "0"
+        )
+        got, forms = _run_layout_arm(
+            model_runner, monkeypatch, tmp_path, model, x, f"subnhwc_{tag}", "force:4"
+        )
+        if len(forms) != 4 and not _winograd_required():
+            pytest.skip("the convs are not Winograd convs in the compiled IR")
+        assert len(forms) == 4 and len(ref_forms) == 4, (forms, ref_forms)
+        assert not any(f[1] or f[2] for f in ref_forms), ref_forms
+        # A conv takes a channels-last form only when that keeps its instance, and no conv changes its instance.
+        convs = [(cin, ca), (ca, cb), (cb, ca), (ca, cout)]
+        for f, (c, k) in zip(forms, convs):
+            assert not (f[1] or f[2]) or f[0] or _keeps_instance(n, c, k), forms
+        assert [f[4] for f in forms] == [f[4] for f in ref_forms], (forms, ref_forms)
+        assert max(f[4] for f in forms) == waves, forms
+        if _keeps_instance(n, ca, cb) and _winograd_required():
+            assert any(f[1] or f[2] for f in forms), forms
+        assert np.count_nonzero(ref) > ref.size // 2, "the chain's output is zero"
+        _assert_bitwise(got, ref, "chain with subnormal scaled inputs")
 
 
 class TestConvWinogradOddNhwc:
@@ -1923,7 +1991,7 @@ class TestConvWinogradOddNhwc:
             13,
             13,
             8,
-        ),  # N * C * K >= 1.5M: the 8-wave instances, load and store (conv2)
+        ),  # N * C * K >= 1.5M: 8 waves. conv1 (C = 1000) stays channels-first, conv2 stores for conv3
         (
             12,
             16,
@@ -1934,7 +2002,16 @@ class TestConvWinogradOddNhwc:
             13,
             8,
         ),  # 8 waves: channels-first odd class (conv1), store only (conv2)
-        (12, 16, 1000, 128, 264, 13, 13, 8),  # 8 waves: load only (conv2)
+        (
+            12,
+            16,
+            1000,
+            128,
+            264,
+            13,
+            13,
+            8,
+        ),  # 8 waves: conv1 (C = 1000) stays channels-first and conv3 loads so: every tensor channels-first
     ]
 
     @pytest.mark.parametrize("n,cin,ca,cb,cout,h,w,waves", _CASES)
@@ -1957,10 +2034,15 @@ class TestConvWinogradOddNhwc:
             )
         assert len(forms) == 4 and len(ref_forms) == 4, (forms, ref_forms)
         assert not any(f[1] or f[2] or f[3] for f in ref_forms), ref_forms
-        # conv1 .. conv3 load channels-last where the load rule admits them (conv0 reads the graph input); a conv
-        # stores channels-last when its reader loads so (conv3 stores the graph output).
+        # conv1 .. conv3 load channels-last where the load rule admits them (conv0 reads the graph input) and the
+        # form keeps the instance of the conv and of its producer; a conv stores channels-last when its reader
+        # loads so (conv3 stores the graph output).
+        convs = [(cin, ca), (ca, cb), (cb, ca), (ca, cout)]
         expect_load = [False] + [
-            _loads_nhwc(c, k, h, w) for c, k in ((ca, cb), (cb, ca), (ca, cout))
+            _loads_nhwc(c, k, h, w)
+            and _keeps_instance(n, c, k)
+            and _keeps_instance(n, *convs[i])
+            for i, (c, k) in enumerate(convs[1:])
         ]
         expect_store = expect_load[1:] + [False]
         assert [f[1] for f in forms] == expect_load and [

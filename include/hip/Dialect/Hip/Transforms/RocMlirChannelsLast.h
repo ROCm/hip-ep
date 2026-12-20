@@ -54,6 +54,10 @@ struct RocMlirChannelsLastOptions {
   // edge's producer is named "hip.winograd_conv@<n>". Off: a Winograd conv
   // ends every chain.
   bool winogradStore = false;
+  // The parameter set that picks the instance of a Winograd conv. A conv
+  // takes the store or the load form only when that leaves it on the
+  // instance of its channels-first form (winogradFormKeepsInstance).
+  const ConvLayoutParams *instanceParams = &convLayoutParamsNone();
   // Winograd convs continue chains: a hip.winograd_conv in the same shape
   // class that reads a channels-last candidate as its input, with C a
   // multiple of 8 and a shape the rule's clause list admits, loads it

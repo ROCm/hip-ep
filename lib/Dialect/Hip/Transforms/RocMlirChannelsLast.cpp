@@ -239,6 +239,22 @@ Value carrierInput(Operation *op) {
   return nullptr;
 }
 
+// Whether a layout form leaves `conv` on the instance its channels-first
+// form runs (winogradFormKeepsInstance), by the configuration already on the
+// op (waves != 0), else the rule's. A residual conv runs a residual instance
+// in either layout. The shapes are static.
+bool formKeepsInstance(WinogradConvOp conv,
+                       const RocMlirChannelsLastOptions &options) {
+  if (conv.getResidual())
+    return true;
+  SmallVector<int64_t, 4> x = conv.getConvInputShape();
+  const int64_t k = cast<ShapedType>(conv.getWeights().getType()).getDimSize(0);
+  if (conv.getWaves() != 0)
+    return hasResidualClassInstance(conv.getWaves(), conv.getFoldAtEnd(),
+                                    conv.getFullTransform(), x[1]);
+  return winogradFormKeepsInstance(*options.instanceParams, x[0], x[1], k);
+}
+
 // Whether `op` may produce a channels-last tensor as its result `index`: a
 // convolution kernel that computes that result, a Winograd conv in the class
 // of the channels-last store instances (a bias, K a multiple of 8, no view
@@ -261,9 +277,12 @@ bool isProducer(Operation *op, unsigned index, const KernelIndex &kernels,
         conv.getOutputNhwc() || conv.getInputView() != "none")
       return false;
     auto type = dyn_cast<RankedTensorType>(conv->getResult(0).getType());
-    return type && type.getRank() == 4 && type.hasStaticShape() &&
+    auto in = dyn_cast<RankedTensorType>(conv.getInput().getType());
+    return type && type.getRank() == 4 && type.hasStaticShape() && in &&
+           in.getRank() == 4 && in.hasStaticShape() &&
            WinogradConvOp::isLayoutClass(static_cast<bool>(conv.getBias()),
-                                         type.getDimSize(1));
+                                         type.getDimSize(1)) &&
+           formKeepsInstance(conv, options);
   }
   if (auto pad = dyn_cast<PadOp>(op))
     return options.padCarrier && carrierPads(pad);
@@ -333,6 +352,8 @@ const char *winogradLoadRefusal(WinogradConvOp conv, OpOperand &use,
     return "channels above the load limit";
   if (!WinogradConvOp::isLayoutClass(true, weights.getDimSize(0)))
     return "not in the shape class";
+  if (!formKeepsInstance(conv, options))
+    return "no residual-class instance for its configuration";
   return nullptr;
 }
 
@@ -838,8 +859,9 @@ public:
     options.padCarrier = padCarrier;
     options.resizeCarrier = resizeCarrier;
     options.poolCarrier = poolCarrier;
-    options.winogradLoad =
-        winogradLoadRule(findConvLayoutParams(layoutParams), winogradLoad);
+    const ConvLayoutParams &params = findConvLayoutParams(layoutParams);
+    options.instanceParams = &params;
+    options.winogradLoad = winogradLoadRule(params, winogradLoad);
     options.winogradViewLoad = winogradViewLoad;
     options.verbose = verbose;
     options.commuteViews = commuteViews;

@@ -6,7 +6,8 @@
 // GPU-free check of the Winograd shape rule (pickWinogradInstance): the
 // instance a conv takes, for one shape per branch and both sides of the
 // eight-wave threshold. Every pick must be a compiled configuration
-// (waves,fold_at_end,full_transform 4,1,0 or 8,1,0).
+// (waves,fold_at_end,full_transform 4,1,0 or 8,1,0). And the rule that keeps
+// a conv on that instance in every layout (winogradFormKeepsInstance).
 
 #include "hip/Compiler/WinogradKernel.h"
 
@@ -40,6 +41,32 @@ void expectPick(int64_t n, int64_t c, int64_t h, int64_t w, int64_t k,
   ++g_failures;
 }
 
+// Whether a layout or view form leaves the conv on its instance
+// (winogradFormKeepsInstance).
+void expectKeeps(int64_t n, int64_t c, int64_t k, bool want) {
+  const bool got = mlir::hip::winogradFormKeepsInstance(
+      mlir::hip::findConvLayoutParams("gfx1151"), n, c, k);
+  const std::string what =
+      llvm::formatv("form keeps the instance of {0}x{1}->{2}: {3}", n, c, k,
+                    want)
+          .str();
+  if (got == want) {
+    llvm::outs() << "[ OK ] " << what << "\n";
+    return;
+  }
+  llvm::errs() << "[FAIL] " << what << "\n";
+  ++g_failures;
+}
+
+void expect(bool ok, const std::string &what) {
+  if (ok) {
+    llvm::outs() << "[ OK ] " << what << "\n";
+    return;
+  }
+  llvm::errs() << "[FAIL] " << what << "\n";
+  ++g_failures;
+}
+
 } // namespace
 
 int main() {
@@ -57,6 +84,22 @@ int main() {
   expectPick(16, 640, 90, 160, 320, "8,1,0");
   expectPick(1, 1280, 8, 8, 1280, "8,1,0");
   expectPick(4, 640, 16, 16, 640, "8,1,0");
+  // A layout or view form never changes the instance: the residual-class
+  // instances are 4 waves for any C and 8 waves for C a multiple of 16, so
+  // an 8-wave conv with another C keeps its channels-first form.
+  expectKeeps(12, 1000, 128, false); // 8 waves, C % 16 == 8
+  expectKeeps(12, 1008, 128, true);  // 8 waves, C % 16 == 0
+  expectKeeps(1, 1000, 128, true);   // 4 waves, any C
+  expectKeeps(1, 1000, 1499, true);  // below the eight-wave threshold
+  expectKeeps(1, 1000, 1500, false); // at it
+  expectKeeps(1, 1001, 8, true);     // 4 waves, an odd C
+  using mlir::hip::hasResidualClassInstance;
+  expect(hasResidualClassInstance(4, true, false, 1000), "4,1,0 any C");
+  expect(hasResidualClassInstance(8, true, false, 1008), "8,1,0 C16");
+  expect(!hasResidualClassInstance(8, true, false, 1000), "8,1,0 any C");
+  expect(!hasResidualClassInstance(8, false, false, 1008), "no fold-at-end");
+  expect(!hasResidualClassInstance(8, true, true, 1008), "raw filter store");
+  expect(!hasResidualClassInstance(16, true, false, 1008), "16 waves");
   if (g_failures) {
     llvm::errs() << g_failures << " check(s) failed\n";
     return 1;

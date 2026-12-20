@@ -236,6 +236,21 @@ picks the instance of each admitted conv by shape alone: `4,1,0` by default,
 `WinogradRuleUnit`
 (`test/unit/test_winograd_rule.cpp`) pins its picks.
 
+A layout or view form never changes that pick. The channels-last store and
+load and the view reads exist only as shape-class instances (`4,1,0` for any
+C, `8,1,0` for C a multiple of 16), and the general `8,1,0` instance scales
+the inputs first while the shape class fuses the scale, so the two round
+differently where a scaled input is subnormal. A conv therefore takes
+`output_nhwc`, `input_nhwc` or `input_view` only when a shape-class instance
+exists for its own configuration (`winogradFormKeepsInstance` in
+`ConvLayoutParams.h`, asked where the form is decided: `hip-winograd-conv` for
+a view read, `hip-rocmlir-channels-last` for the store and the load). Today
+the one conv it refuses has 8-wave work and C not a multiple of 16: it stays
+channels-first on the general instance, and so do the tensors it reads and
+writes. So the two layouts of a model run every conv on the same instance and
+give the same bits. A residual conv runs a residual instance in either layout
+(the `4,1,0` fallback above), so it is not refused.
+
 ## Value range
 
 The products run on fp16 WMMA operands, so both transforms are computed in

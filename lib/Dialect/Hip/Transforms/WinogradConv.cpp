@@ -275,10 +275,14 @@ bool sourceStoresChannelsLast(Value source, const ViewReadKinds &kinds) {
   ViewRead producerView;
   if (!isEligible(conv, kinds, producerView))
     return true; // a rocMLIR conv kernel
+  auto in = dyn_cast<RankedTensorType>(conv.getInput().getType());
   return producerView.kind == "none" &&
          WinogradConvOp::isResidualClass(static_cast<bool>(conv.getBias()),
                                          type.getDimSize(2), type.getDimSize(3),
-                                         type.getDimSize(1));
+                                         type.getDimSize(1)) &&
+         in && in.getRank() == 4 && in.hasStaticShape() &&
+         winogradFormKeepsInstance(*kinds.params, in.getDimSize(0),
+                                   in.getDimSize(1), type.getDimSize(1));
 }
 
 ViewRead matchViewRead(ConvOp conv, const ViewReadKinds &kinds) {
@@ -505,11 +509,14 @@ bool isEligible(ConvOp conv, const ViewReadKinds &kinds, ViewRead &view) {
       return false;
   }
   view = matchViewRead(conv, kinds);
-  // The view instances are shape-class kernels.
+  // The view instances are shape-class kernels, and the view read must
+  // leave the conv on the instance it runs on a stored input.
   if (view.kind != "none" &&
-      !WinogradConvOp::isResidualClass(static_cast<bool>(conv.getBias()),
-                                       input.getDimSize(2), input.getDimSize(3),
-                                       weights.getDimSize(0)))
+      (!WinogradConvOp::isResidualClass(
+           static_cast<bool>(conv.getBias()), input.getDimSize(2),
+           input.getDimSize(3), weights.getDimSize(0)) ||
+       !winogradFormKeepsInstance(*kinds.params, input.getDimSize(0),
+                                  input.getDimSize(1), weights.getDimSize(0))))
     view = {};
   if (view.kind == "none" && isAbsorbedView(conv.getInput(), kinds.linear))
     return false;

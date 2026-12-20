@@ -46,8 +46,7 @@ WinogradConfig pickWinogradInstance(const ConvLayoutParams &params, int64_t n,
   (void)h;
   (void)w;
   WinogradConfig config;
-  if (n * c * k >= params.eightWaveWork)
-    config.waves = 8;
+  config.waves = winogradWaves(params, n, c, k);
   return config;
 }
 
@@ -57,13 +56,15 @@ namespace {
 // 4,1,0 for any C, 8,1,0 for C a multiple of 16 (the residual shape class is
 // WinogradConvOp::isResidualClass).
 bool hasResidualInstance(const WinogradConfig &c, int64_t channels) {
-  if (!c.foldAtEnd || c.fullTransform)
-    return false;
-  return c.waves == 4 || (c.waves == 8 && channels % 16 == 0);
+  return hasResidualClassInstance(c.waves, c.foldAtEnd, c.fullTransform,
+                                  channels);
 }
 
 // A residual conv's configuration: `c` when it has a residual instance, else
-// 4,1,0, the one the runtime falls back to for the T store.
+// 4,1,0, the one the runtime falls back to for the T store. Only a residual
+// conv and the odd class reach the fallback: a conv takes a layout or view
+// form only with a residual instance for its own configuration
+// (winogradFormKeepsInstance, where the form is decided).
 WinogradConfig residualConfig(const WinogradConfig &c, int64_t channels) {
   return hasResidualInstance(c, channels) ? c : WinogradConfig{};
 }

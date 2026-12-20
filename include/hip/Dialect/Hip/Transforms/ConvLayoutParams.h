@@ -114,6 +114,29 @@ const ConvLayoutParams &findConvLayoutParams(llvm::StringRef arch);
 bool winogradGate(const ConvLayoutParams &params, const ConvShape &shape,
                   bool channelsLast, bool layoutOn);
 
+/// The waves of the instance that runs an [N, C, H, W] -> [N, K, H, W]
+/// Winograd conv: 8 when N * C * K is at least the set's eightWaveWork, else
+/// 4.
+int64_t winogradWaves(const ConvLayoutParams &params, int64_t n, int64_t c,
+                      int64_t k);
+
+/// Whether a residual-class instance (the instances of the residual, of the
+/// channels-last store and load and of the view reads) is compiled for this
+/// configuration and \p channels input channels: fold-at-end with the T
+/// store, 4 waves for any C, 8 waves for C a multiple of 16.
+bool hasResidualClassInstance(int64_t waves, bool foldAtEnd, bool fullTransform,
+                              int64_t channels);
+
+/// Whether a layout or view form (output_nhwc, input_nhwc, input_view)
+/// leaves the conv on the configuration its channels-first form runs: a
+/// residual-class instance exists for that configuration. A conv for which
+/// this is false keeps the channels-first form, so the layout never changes
+/// the instance of a conv (the instance families round differently where
+/// the scaled input transform is subnormal, and the outputs of the two
+/// layouts must be the same bits).
+bool winogradFormKeepsInstance(const ConvLayoutParams &params, int64_t n,
+                               int64_t c, int64_t k);
+
 /// The Winograd convs that load a channels-last input [N, H, W, C].
 struct WinogradLoadRule {
   /// Absent: none.

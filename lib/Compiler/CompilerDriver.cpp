@@ -785,6 +785,7 @@ bool CompilerDriver::runMLIRPasses(
       layoutOptions.memorySources = true;
       layoutOptions.accelTypes.assign(accelTypes.begin(), accelTypes.end());
       layoutOptions.winogradStore = features.winogradStore;
+      layoutOptions.instanceParams = &layoutParams;
       layoutOptions.winogradLoad =
           mlir::hip::winogradLoadRule(layoutParams, features.winogradLoad);
       layoutOptions.winogradViewLoad = features.viewD2s;
