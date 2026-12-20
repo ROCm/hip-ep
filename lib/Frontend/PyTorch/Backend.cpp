@@ -31,6 +31,7 @@
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Support/CheckedArithmetic.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Support/thread.h"
 
@@ -285,9 +286,15 @@ struct DimExpr {
       auto rhs = fromAffine(binary.getRHS());
       if (!lhs || !rhs)
         return std::nullopt;
-      lhs->constant += rhs->constant;
+      // An expression whose coefficients overflow is not representable, so
+      // it is refused like any other non-linear expression.
+      const auto constant = llvm::checkedAdd(lhs->constant, rhs->constant);
+      if (!constant)
+        return std::nullopt;
+      lhs->constant = *constant;
       for (const auto &term : rhs->terms)
-        lhs->add(term.first, term.second);
+        if (!lhs->add(term.first, term.second))
+          return std::nullopt;
       return lhs;
     }
     case mlir::AffineExprKind::Mul: {
@@ -301,9 +308,16 @@ struct DimExpr {
       if (!lhs->terms.empty())
         return std::nullopt;
       const int64_t factor = lhs->constant;
-      rhs->constant *= factor;
-      for (auto &term : rhs->terms)
-        term.second *= factor;
+      const auto constant = llvm::checkedMul(rhs->constant, factor);
+      if (!constant)
+        return std::nullopt;
+      rhs->constant = *constant;
+      for (auto &term : rhs->terms) {
+        const auto scaled = llvm::checkedMul(term.second, factor);
+        if (!scaled)
+          return std::nullopt;
+        term.second = *scaled;
+      }
       return rhs;
     }
     default:
@@ -311,23 +325,36 @@ struct DimExpr {
     }
   }
 
-  void add(unsigned symbol, int64_t coefficient) {
+  // False if the summed coefficient overflows.
+  bool add(unsigned symbol, int64_t coefficient) {
     for (auto &term : terms)
       if (term.first == symbol) {
-        term.second += coefficient;
-        return;
+        const auto sum = llvm::checkedAdd(term.second, coefficient);
+        if (!sum)
+          return false;
+        term.second = *sum;
+        return true;
       }
     terms.emplace_back(symbol, coefficient);
+    return true;
   }
 
-  // The value given the symbols' values; nullopt if one is not known yet.
+  // The value given the symbols' values; nullopt if one is not known yet. A
+  // value that does not fit in int64 is refused, since a wrapped size would
+  // pass the checks that follow it.
   std::optional<int64_t>
   evaluate(const std::vector<std::optional<int64_t>> &values) const {
     int64_t result = constant;
     for (const auto &[symbol, coefficient] : terms) {
       if (!values[symbol])
         return std::nullopt;
-      result += coefficient * *values[symbol];
+      const auto product = llvm::checkedMul(coefficient, *values[symbol]);
+      const auto sum =
+          product ? llvm::checkedAdd(result, *product) : std::nullopt;
+      if (!sum)
+        throw std::invalid_argument(
+            "a shape expression overflows for these input sizes");
+      result = *sum;
     }
     return result;
   }
@@ -630,7 +657,14 @@ resolveSymbols(const hipep_pytorch_executable &executable,
         continue;
       }
       const auto [symbol, coefficient] = expr.terms[0];
-      const int64_t rest = size - expr.constant;
+      const auto difference = llvm::checkedSub(size, expr.constant);
+      // INT64_MIN / -1 does not fit either.
+      if (!difference || (coefficient == -1 &&
+                          *difference == (std::numeric_limits<int64_t>::min)()))
+        throw std::invalid_argument(
+            describeDim(input, dim) +
+            " is outside what its shape expression can represent");
+      const int64_t rest = *difference;
       if (rest % coefficient != 0)
         throw std::invalid_argument(
             describeDim(input, dim) + " is " + std::to_string(size) +

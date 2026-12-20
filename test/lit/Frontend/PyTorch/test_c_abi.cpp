@@ -100,6 +100,21 @@ module {
 }
 )";
 
+// The output size 8 * s0 + 4 wraps modulo 2^64 for s0 = 2^61, and a wrapped
+// size would pass for a small, valid one.
+static const char *kOverflowingOutput = R"(
+module {
+  func.func @main(%arg0: !torch.vtensor<[?,3],f32>) -> !torch.vtensor<[?,3],f32> {
+    %int1 = torch.constant.int 1
+    %0 = torch.symbolic_int "s0" {min_val = 1, max_val = 4611686018427387904} : !torch.int
+    torch.bind_symbolic_shape %arg0, [%0], affine_map<()[s0] -> (s0, 3)> : !torch.vtensor<[?,3],f32>
+    %1 = torch.aten.add.Tensor %arg0, %arg0, %int1 : !torch.vtensor<[?,3],f32>, !torch.vtensor<[?,3],f32>, !torch.int -> !torch.vtensor<[?,3],f32>
+    torch.bind_symbolic_shape %1, [%0], affine_map<()[s0] -> (s0 * 8 + 4, 3)> : !torch.vtensor<[?,3],f32>
+    return %1 : !torch.vtensor<[?,3],f32>
+  }
+}
+)";
+
 static hipep_pytorch_executable *compile(const char *text, int32_t expected) {
   hipep_pytorch_executable *executable = nullptr;
   const int32_t status =
@@ -412,6 +427,24 @@ static void testOversizedOutput() {
   hipep_pytorch_release_graph(executable);
 }
 
+// A shape expression that overflows int64 is refused instead of wrapping to a
+// small size that passes the checks after it.
+static void testShapeExpressionOverflow() {
+  hipep_pytorch_executable *executable =
+      compile(kOverflowingOutput, HIPEP_PYTORCH_OK);
+  if (!executable)
+    return;
+  int64_t outSizes[2] = {0, 0};
+  const int64_t wraps[2] = {int64_t(1) << 61, 3};
+  EXPECT(hipep_pytorch_output_shapes(executable, wraps, 2, outSizes, 2) ==
+         HIPEP_PYTORCH_INVALID_ARGUMENT);
+  const int64_t small[2] = {4, 3};
+  EXPECT(hipep_pytorch_output_shapes(executable, small, 2, outSizes, 2) ==
+         HIPEP_PYTORCH_OK);
+  EXPECT(outSizes[0] == 36 && outSizes[1] == 3);
+  hipep_pytorch_release_graph(executable);
+}
+
 // The shaped calls also work for a static executable.
 static void testShapedOnStaticGraph() {
   hipep_pytorch_executable *executable = compile(kIdentity, HIPEP_PYTORCH_OK);
@@ -452,6 +485,7 @@ int main() {
   testDynamicShapes();
   testUndeterminedSymbols();
   testOversizedOutput();
+  testShapeExpressionOverflow();
   testShapedOnStaticGraph();
   if (failures)
     std::fprintf(stderr, "%d expectation(s) failed\n", failures);
