@@ -115,8 +115,15 @@ with one reader. The pattern applies only if:
 
 The rewrite rebuilds each op of the chain on the narrow type through
 `cloneWithElementType`, and erases the two casts. A narrowing inner cast, an
-integer source, a linear resize or a value with a second reader stops the
-fold, because the result can change in those cases.
+integer source, a linear resize in the chain or a value with a second reader
+stops the fold, because the result can change in those cases.
+
+A linear `hip.resize` computes new values, so it is not in the chain. A second
+pattern, `FoldCastRoundTripThroughLinearResize`, folds an f16 widening, a
+single-use linear resize and the narrowing back to f16 into one f16 resize. The
+runtime kernels widen every tap to f32, blend, and round once to the output
+type, so the f16 resize gives the same bits as the f32 resize followed by the
+narrowing cast. Other narrow types are left alone.
 
 The pattern runs in every canonicalizer run, on the default path and on the
 rocMLIR path. On the rocMLIR path, the canonicalizer after
