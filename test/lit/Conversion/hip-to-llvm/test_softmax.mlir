@@ -62,8 +62,6 @@ module {
     return
   }
 
-  // A rank-1 input is a single row: rows must be the constant 1, not the
-  // length of the only dimension.
   // A non-last axis is the strided entry point: outer = product of the dims
   // before the axis, axis_len = the axis, inner = product of the dims after it.
   // CHECK-LABEL: llvm.func @softmax_axis1_strided
@@ -88,6 +86,8 @@ module {
     return
   }
 
+  // A rank-1 input is a single row: rows must be the constant 1, not the
+  // length of the only dimension.
   // CHECK-LABEL: llvm.func @softmax_rank1
   // CHECK: %[[COLS:.*]] = llvm.extractvalue %{{.*}}[3, 0]
   // CHECK: %[[ROWS:.*]] = llvm.mlir.constant(1 : i64) : i64
