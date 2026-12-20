@@ -510,11 +510,25 @@ void recordDynamicShapes(const mlir::hip::pytorch::SymbolicSignature &signature,
     return;
   for (const auto &symbol : signature.symbols)
     executable.symbols.push_back({symbol.name, symbol.min, symbol.max});
-  for (size_t index = 0; index < executable.inputs.size(); ++index)
-    executable.inputDims.push_back(
-        dimExprs(executable.inputs[index], index < signature.inputs.size()
-                                               ? signature.inputs[index]
-                                               : mlir::AffineMap()));
+  for (size_t index = 0; index < executable.inputs.size(); ++index) {
+    const mlir::AffineMap binding = index < signature.inputs.size()
+                                        ? signature.inputs[index]
+                                        : mlir::AffineMap();
+    executable.inputDims.push_back(dimExprs(executable.inputs[index], binding));
+    // The conversion relies on every binding the export gave an input, but the
+    // runtime can only check the linear ones. Accepting the rest would admit
+    // sizes the conversion assumed away, so the graph is refused instead.
+    const auto &desc = executable.inputs[index];
+    if (!binding || binding.getNumResults() != desc.sizes.size())
+      continue;
+    for (size_t dim = 0; dim < desc.sizes.size(); ++dim)
+      if (desc.sizes[dim] < 0 && !executable.inputDims.back()[dim])
+        throw UnsupportedGraph(
+            "input " + std::to_string(index) + " dimension " +
+            std::to_string(dim) +
+            " is bound to a size that is not a linear function of the shape "
+            "symbols");
+  }
   for (size_t index = 0; index < executable.outputs.size(); ++index)
     executable.outputDims.push_back(
         dimExprs(executable.outputs[index], index < signature.outputs.size()

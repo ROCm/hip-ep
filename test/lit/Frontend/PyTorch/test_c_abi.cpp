@@ -115,6 +115,24 @@ module {
 }
 )";
 
+// The input size s0 * s1 is not linear in the symbols. The runtime cannot
+// check it, so the conversion must not rely on it: the graph is refused.
+static const char *kProductBinding = R"(
+module {
+  func.func @main(%arg0: !torch.vtensor<[?,3],f32>) -> !torch.vtensor<[3],f32> {
+    %int0 = torch.constant.int 0
+    %false = torch.constant.bool false
+    %none = torch.constant.none
+    %0 = torch.symbolic_int "s0" {min_val = 1, max_val = 2} : !torch.int
+    %1 = torch.symbolic_int "s1" {min_val = 1, max_val = 2} : !torch.int
+    torch.bind_symbolic_shape %arg0, [%0, %1], affine_map<()[s0, s1] -> (s0 * s1, 3)> : !torch.vtensor<[?,3],f32>
+    %2 = torch.prim.ListConstruct %int0 : (!torch.int) -> !torch.list<int>
+    %3 = torch.aten.sum.dim_IntList %arg0, %2, %false, %none : !torch.vtensor<[?,3],f32>, !torch.list<int>, !torch.bool, !torch.none -> !torch.vtensor<[3],f32>
+    return %3 : !torch.vtensor<[3],f32>
+  }
+}
+)";
+
 static hipep_pytorch_executable *compile(const char *text, int32_t expected) {
   hipep_pytorch_executable *executable = nullptr;
   const int32_t status =
@@ -445,6 +463,14 @@ static void testShapeExpressionOverflow() {
   hipep_pytorch_release_graph(executable);
 }
 
+// A binding the runtime cannot check is refused at compile time, not skipped
+// when the input sizes are validated.
+static void testNonLinearInputBinding() {
+  hipep_pytorch_executable *executable =
+      compile(kProductBinding, HIPEP_PYTORCH_UNSUPPORTED);
+  EXPECT(executable == nullptr);
+}
+
 // The shaped calls also work for a static executable.
 static void testShapedOnStaticGraph() {
   hipep_pytorch_executable *executable = compile(kIdentity, HIPEP_PYTORCH_OK);
@@ -486,6 +512,7 @@ int main() {
   testUndeterminedSymbols();
   testOversizedOutput();
   testShapeExpressionOverflow();
+  testNonLinearInputBinding();
   testShapedOnStaticGraph();
   if (failures)
     std::fprintf(stderr, "%d expectation(s) failed\n", failures);
