@@ -50,6 +50,7 @@ add_library(HipToLLVM STATIC
   NGramHashMappingLowering.cpp
   GemmLowering.cpp
   WhereLowering.cpp
+  BitwiseLowering.cpp
   EqualLowering.cpp
   OrLowering.cpp
   AndLowering.cpp
@@ -85,6 +86,7 @@ add_library(HipToLLVM STATIC
   RoiAlignLowering.cpp
   GlobalPoolLowering.cpp
   QElementwiseLowering.cpp
+  ReduceProductLowering.cpp
   QMatMulLowering.cpp
   QGemmLowering.cpp
   QConvLowering.cpp

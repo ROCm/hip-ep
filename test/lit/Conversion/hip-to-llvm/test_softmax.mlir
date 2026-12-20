@@ -15,7 +15,9 @@
 
 // RUN: hip-mlir-opt %s --convert-hip-to-llvm | FileCheck %s
 
-// CHECK: llvm.func @hip_softmax_typed(!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64)
+// CHECK-DAG: llvm.func @hip_softmax_typed(!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64)
+// CHECK-DAG: llvm.func @hip_log_softmax_typed(!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64)
+// CHECK-DAG: llvm.func @hip_softmax_typed_qdq(!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, f32, i64, f32, i64)
 
 module {
   // CHECK-LABEL: llvm.func @softmax_f16
@@ -71,6 +73,36 @@ module {
                            %output: memref<?xf32, 1>) {
     hip.miopen.softmax(%ctx) ins(%input : memref<?xf32, 1>)
                              outs(%output : memref<?xf32, 1>)
+    return
+  }
+
+  // log_output selects hip_log_softmax_typed, with the same arguments.
+  // CHECK-LABEL: llvm.func @log_softmax_f32
+  // CHECK: %[[DT:.*]] = llvm.mlir.constant(0 : i64) : i64
+  // CHECK: llvm.call @hip_log_softmax_typed(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %[[DT]])
+  func.func @log_softmax_f32(%ctx: !hip.context,
+                             %x: memref<4x10xf32, 1>, %y: memref<4x10xf32, 1>) {
+    hip.miopen.softmax(%ctx) ins(%x : memref<4x10xf32, 1>)
+                             outs(%y : memref<4x10xf32, 1>) {log_output = true}
+    return
+  }
+
+  // Quantized I/O: the entry with the four parameters behind the float
+  // entry's arguments, and the type code of the codes (UINT16 = 9).
+  // CHECK-LABEL: llvm.func @softmax_qdq_ui16
+  // CHECK: %[[DT:.*]] = llvm.mlir.constant(9 : i64) : i64
+  // CHECK: %[[IS:.*]] = llvm.mlir.constant(5.000000e-04 : f32) : f32
+  // CHECK: %[[IZ:.*]] = llvm.mlir.constant(32768 : i64) : i64
+  // CHECK: %[[OS:.*]] = llvm.mlir.constant(1.52587891E-5 : f32) : f32
+  // CHECK: %[[OZ:.*]] = llvm.mlir.constant(0 : i64) : i64
+  // CHECK: llvm.call @hip_softmax_typed_qdq(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %[[DT]], %[[IS]], %[[IZ]], %[[OS]], %[[OZ]])
+  func.func @softmax_qdq_ui16(%ctx: !hip.context,
+                              %input: memref<2x8x64xui16, 1>,
+                              %output: memref<2x8x64xui16, 1>) {
+    hip.miopen.softmax(%ctx) ins(%input : memref<2x8x64xui16, 1>)
+                             outs(%output : memref<2x8x64xui16, 1>)
+        {qdq_input_scale = 5.000000e-04 : f32, qdq_input_zp = 32768 : i64,
+         qdq_output_scale = 1.52587891E-5 : f32, qdq_output_zp = 0 : i64}
     return
   }
 }
