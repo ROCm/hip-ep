@@ -127,6 +127,76 @@ ClauseList winogradLoadGfx1151() {
 // waves win on nearly every shape, eight when N * C * K is about 1.5M and up.
 constexpr int64_t kEightWaveWorkGfx1151 = 1500000;
 
+// gfx1201, 66 shapes x 5 forms (two sweeps of the same grid family; the
+// second one added the points that place the bounds below). The gate of a
+// conv that stays channels-first when the layout is on, and, through the
+// default of gateChannelsLastGfx1201(), of a channels-last conv as well.
+ClauseList gateChannelsFirstGfx1201() {
+  return {{
+              // Not measured: as gateChannelsFirst().
+              {{below(F::InC, 8)}, V::Direct},
+              {{below(F::InC, 16), above(F::MaxC, 16)}, V::Direct},
+              // Up to one work group of output tiles (64) the direct conv
+              // wins while the filter is small: wn/dn 1.47 at 256x256@16x16,
+              // 1.19 at 384x384@16x16, 1.17 and 1.86 at 512x512@7x7 and
+              // @8x8, 1.36 at 512x512@16x16; above the tile bound Winograd
+              // wins (0.91 at 456x456@12x21, 66 tiles; 0.87 at
+              // 360x360@18x18, 81 tiles). With C * K above 2^18 Winograd
+              // wins at these sizes too: 0.84 and 0.82 at 512x1024@13x13
+              // and @14x14, 0.79 at 504x1392@16x16.
+              {{atMost(F::Tiles, 64), atMost(F::Filter, 1 << 18)}, V::Direct},
+          },
+          // No band at 511 channels and above on this arch (Winograd wins
+          // at 512x1024 and 504x1392, and at 512x512 from 32x32 up: 0.77),
+          // and no filter-size bound: the point at that edge
+          // (504x1392@16x16) is a Winograd win.
+          V::Winograd};
+}
+
+// gfx1201, same sweeps: the gate with the channels-last layout on.
+ClauseList gateChannelsLastGfx1201() {
+  return {
+      {
+          // Not measured for this layout: as without it.
+          {{below(F::InC, 8)}, V::Direct},
+          {{below(F::InC, 16), above(F::MaxC, 16)}, V::Direct},
+          // A large image with 64 channels and above: the direct
+          // channels-last conv wins from 576x672 up (best Winograd form
+          // / dl 1.18 at 64x64@576x672, 1.09 at 80x80@576x672, 1.37 at
+          // 64x64@1152x1344; 1.05-1.40 on all six shapes with 64 to 128
+          // channels). Below the pixel bound Winograd wins (0.91-0.96
+          // at 64x64@288x336, 0.85-0.91 at 80x80@288x336), and below
+          // the channel bound it wins at every size (0.91 at
+          // 48x48@1152x1344, 0.87 at 32x32@576x672). No point lies
+          // between 288x336 and 576x672.
+          {{atLeast(F::Pixels, 576 * 672), atLeast(F::MinC, 64)}, V::Direct},
+      },
+      // Everything else as the channels-first list of the arch: the
+      // tile and filter clause is written once and holds for both
+      // layouts (best Winograd form / dl 1.48-1.61 at 256x256@16x16,
+      // 1.11-1.25 at 384x384@16x16; 0.92-0.99 at 360x360@18x18).
+      V::AsChannelsFirst};
+}
+
+// gfx1201, 82 shapes with both loads; "wl/ws" as for gfx1151. Behind a
+// Winograd conv the ratio differs from the one behind a rocMLIR conv on 14
+// of 65 shapes, so the load is taken behind a rocMLIR conv only
+// (loadBehindWinograd false).
+ClauseList winogradLoadGfx1201() {
+  return {{
+              // Up to 48 channels the vector load wins or is neutral at
+              // every size: 0.87 and 0.89 at 32 channels, 0.97-1.04 at 48
+              // (0.72 at 48x48@1152x1344); at 64 channels it loses
+              // (1.09-1.30) except on small images.
+              {{atMost(F::InC, 48)}, V::ChannelsLast},
+              // Above 48 channels it wins up to 28x28 (0.91 at
+              // 128x128@28x28, 0.93 at 256x256@28x28), is mixed from 32x32
+              // to 40x40 (0.91-1.32) and loses from 48x48 up.
+              {{atMost(F::Pixels, 28 * 28)}, V::ChannelsLast},
+          },
+          V::ChannelsFirst};
+}
+
 std::vector<ConvLayoutParams> buildTable() {
   std::vector<ConvLayoutParams> table;
   ConvLayoutParams gfx1151;
@@ -147,6 +217,31 @@ std::vector<ConvLayoutParams> buildTable() {
   gfx1151.loadBehindWinograd = true;
   gfx1151.eightWaveWork = kEightWaveWorkGfx1151;
   table.push_back(std::move(gfx1151));
+
+  // gfx1201 only: no family key, another gfx12 part takes the set "none"
+  // until it is measured.
+  ConvLayoutParams gfx1201;
+  gfx1201.key = "gfx1201";
+  gfx1201.fit = "20261220";
+  gfx1201.winogradDefaultOn = true;
+  gfx1201.layoutDefaultOn = true;
+  // The numeric suites pass with every form on gfx1201. The channels-last
+  // store costs 4 to 11% of a large conv against the channels-first store
+  // (ws/wn), and is still listed: it keeps a chain of convs channels-last,
+  // and whole models are faster with it than with the odd class alone
+  // (geomean 0.95 over 22 models, none slower by more than 2%). The two
+  // view forms were not measured on the arch. The odd class against the
+  // general instance, both channels-first: 0.91 on 5 shapes.
+  gfx1201.winogradForms =
+      kWinogradFormStore | kWinogradFormLoad | kWinogradFormOddClass;
+  gfx1201.gateCF = gateChannelsFirst();
+  gfx1201.gateCFFit = gateChannelsFirstGfx1201();
+  gfx1201.gateCL = gateChannelsLastGfx1201();
+  gfx1201.wLoad = winogradLoadGfx1201();
+  gfx1201.loadBehindWinograd = false;
+  // Not fitted on the arch: the gfx1151 value.
+  gfx1201.eightWaveWork = kEightWaveWorkGfx1151;
+  table.push_back(std::move(gfx1201));
   return table;
 }
 

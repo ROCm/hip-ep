@@ -29,6 +29,7 @@ import pytest
 from onnx import TensorProto, helper, numpy_helper
 
 from framework.comparator import compare_outputs
+from framework.conv_layout_params import has_view_reads, layout_set, loads_nhwc
 from framework.onnx_utils import make_model_from_nodes
 
 
@@ -667,6 +668,7 @@ class TestWinogradNhwcLoad:
     def test_winograd_nhwc_load_matches_nchw(
         self, model_runner, monkeypatch, tmp_path, kind, cin, mid, cout, h, w, n
     ):
+        params = layout_set(model_runner, monkeypatch, tmp_path)
         model, feeds = _winograd_load_model(kind, cin, mid, cout, h, w, n)
         name = f"wload_{kind}_{mid}_{cout}_{h}x{w}"
         off, on = _run_off_on(
@@ -679,10 +681,12 @@ class TestWinogradNhwcLoad:
             assert _kernel_transposes(off[1]) == 0, (
                 "the layout is not off with the switch at 0"
             )
-            # The 1x1 kernel stores NHWC for the 3x3 conv behind it.
-            assert _kernel_transposes(on[1]) >= 1, (
-                "the 1x1 conv does not store channels-last"
-            )
+            # The 1x1 kernel stores NHWC for the 3x3 conv behind it, where the load rule of the arch's parameter
+            # set admits that conv.
+            if loads_nhwc(mid, cout, h, w, params):
+                assert _kernel_transposes(on[1]) >= 1, (
+                    "the 1x1 conv does not store channels-last"
+                )
         rel = _rel_l2(on[0], off[0])
         bitwise = np.array_equal(on[0], off[0])
         print(
@@ -780,6 +784,7 @@ class TestChannelsLastSwitch:
     def test_one_switch(
         self, model_runner, monkeypatch, tmp_path, winograd, cin, ca, cb, cout, h, w
     ):
+        params = layout_set(model_runner, monkeypatch, tmp_path)
         model, feeds = _unet_step_model(cin, ca, cb, cout, h, w)
         if winograd is not None:
             monkeypatch.setenv("HIPDNN_EP_WINOGRAD", winograd)
@@ -822,8 +827,9 @@ class TestChannelsLastSwitch:
             assert "channels_last = 1" in on[3], "the pool did not carry the chain"
             if on[2] is not None:
                 assert on[2] > off[2], "no channels-last edge"
-        elif "hip.winograd_conv(" in on[3]:
-            # The upsampled half of the split is a Winograd conv that reads the upsample's source in place.
+        elif "hip.winograd_conv(" in on[3] and has_view_reads(params):
+            # The upsampled half of the split is a Winograd conv that reads the upsample's source in place, on an
+            # arch whose parameter set lists the view reads.
             assert 'input_view = "up2"' in on[3], (
                 "the upsampled half does not read its source in place"
             )

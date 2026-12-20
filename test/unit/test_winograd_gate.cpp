@@ -75,6 +75,28 @@ bool referenceChannelsLast(int64_t inC, int64_t outC, int64_t height,
   return ((height + 1) / 2) * ((width + 1) / 2) > 32;
 }
 
+// The gfx1201 gate of a conv that stays channels-first with the layout on,
+// as code: direct up to one work group of tiles while C * K <= 2^18.
+bool referenceChannelsFirstFitGfx1201(int64_t inC, int64_t outC, int64_t height,
+                                      int64_t width) {
+  const int64_t maxC = std::max(inC, outC);
+  if (inC < 16 && (maxC > 16 || inC < 8))
+    return false;
+  const int64_t tiles = ((height + 1) / 2) * ((width + 1) / 2);
+  return !(tiles <= 64 && inC * outC <= (1 << 18));
+}
+
+// The gfx1201 gate with the channels-last layout on, as code: a conv that
+// can read channels-last is also direct on a large image from 64 channels.
+bool referenceChannelsLastGfx1201(int64_t inC, int64_t outC, int64_t height,
+                                  int64_t width) {
+  if (!referenceChannelsFirstFitGfx1201(inC, outC, height, width))
+    return false;
+  if (inC % 8 != 0 || outC % 8 != 0)
+    return true;
+  return !(height * width >= 576 * 672 && std::min(inC, outC) >= 64);
+}
+
 // A channel limit, plus a small image with a small filter.
 bool referenceLoad(int64_t maxChannels, int64_t maxPixels, int64_t maxFilter,
                    int64_t inC, int64_t outC, int64_t height, int64_t width) {
@@ -109,10 +131,10 @@ const std::vector<int64_t> kChannels = {
     224, 232, 256, 287, 288, 320, 384,  385,  400,  456, 480, 504, 510,
     511, 512, 520, 640, 832, 840, 1024, 1384, 1392, 2048};
 const std::vector<int64_t> kSides = {
-    1,   2,   3,   4,   5,   6,   7,   8,   9,   10,  11,   12,  13,
-    14,  16,  20,  21,  22,  26,  31,  32,  33,  35,  36,   37,  38,
-    40,  42,  47,  48,  49,  52,  53,  56,  64,  71,  72,   84,  104,
-    106, 127, 128, 129, 136, 144, 168, 288, 576, 672, 1152, 1344};
+    1,   2,   3,   4,   5,   6,   7,   8,   9,   10,  11,  12,   13,
+    14,  16,  20,  21,  22,  26,  28,  31,  32,  33,  35,  36,   37,
+    38,  40,  42,  47,  48,  49,  52,  53,  56,  64,  71,  72,   84,
+    104, 106, 127, 128, 129, 136, 144, 168, 288, 576, 672, 1152, 1344};
 
 void checkGrid() {
   const ConvLayoutParams &gfx1151 = findConvLayoutParams("gfx1151");
@@ -120,6 +142,8 @@ void checkGrid() {
   const WinogradLoadRule fitted = winogradLoadRule(gfx1151, "params");
   const WinogradLoadRule unfitted = winogradLoadRule(none, "params");
   const WinogradLoadRule limit = winogradLoadRule(gfx1151, "64");
+  const ConvLayoutParams &gfx1201 = findConvLayoutParams("gfx1201");
+  const WinogradLoadRule fitted1201 = winogradLoadRule(gfx1201, "params");
   long points = 0, differ = 0;
   for (int64_t c : kChannels)
     for (int64_t k : kChannels)
@@ -141,7 +165,14 @@ void checkGrid() {
                     fitted.admits(s) ==
                         referenceLoad(48, 52 * 52, 1 << 18, c, k, h, w) &&
                     !unfitted.admits(s) &&
-                    limit.admits(s) == referenceLoad(64, 0, 0, c, k, h, w);
+                    limit.admits(s) == referenceLoad(64, 0, 0, c, k, h, w) &&
+                    // gfx1201: the layout-off list is the shared one.
+                    gateOf(gfx1201, s, false) == first &&
+                    gateOf(gfx1201, s, true) ==
+                        referenceChannelsLastGfx1201(c, k, h, w) &&
+                    winogradGate(gfx1201, s, false, true) ==
+                        referenceChannelsFirstFitGfx1201(c, k, h, w) &&
+                    fitted1201.admits(s) == (c <= 48 || h * w <= 28 * 28);
           ++points;
           if (!ok && ++differ <= 10)
             expect(false, "grid " + text(s));
@@ -206,6 +237,50 @@ void checkPoints() {
   expectLoad(load, {64, 64, 26, 106}, false);
   expectLoad(load, {504, 504, 32, 32}, true); // C * K below 2^18
   expectLoad(load, {512, 512, 32, 32}, false);
+}
+
+void checkPointsGfx1201() {
+  const ConvLayoutParams &p = findConvLayoutParams("gfx1201");
+  // Without the layout: the shared list.
+  expectGate(p, {64, 64, 72, 84}, false, true);
+  expectGate(p, {512, 512, 16, 16}, false, false);
+  expectGate(p, {256, 256, 64, 64}, false, false);
+  // With the layout. One work group of tiles or less with C * K <= 2^18:
+  // direct, in both layouts.
+  expectGate(p, {256, 256, 16, 16}, true, false); // 64 tiles
+  expectGate(p, {256, 256, 16, 18}, true, true);  // 72 tiles
+  expectGate(p, {456, 456, 12, 21}, true, true);  // 66 tiles, odd side
+  expectGate(p, {512, 512, 16, 16}, true, false); // C * K = 2^18
+  expectGate(p, {512, 520, 16, 16}, true, true);  // C * K above 2^18
+  expectGate(p, {512, 1024, 13, 13}, true, true); // 49 tiles, large filter
+  expectGate(p, {504, 1392, 16, 16}, true, true); // no filter-size bound
+  expectGate(p, {512, 512, 36, 42}, true, true);  // no 511-channel band
+  expectGate(p, {224, 224, 40, 40}, true, true);  // no mid band
+  expectGate(p, {8, 32, 64, 64}, true, false);    // few input channels
+  expect(!winogradGate(p, {132, 132, 16, 16}, false, true),
+         "stays channels-first: 64 tiles is direct");
+  expect(winogradGate(p, {132, 132, 144, 168}, false, true),
+         "stays channels-first: Winograd above the tile bound");
+  // A large image from 64 channels: direct when the conv reads
+  // channels-last; pixels and the smaller channel count decide.
+  expectGate(p, {64, 64, 576, 672}, true, false);
+  expectGate(p, {80, 80, 1152, 1344}, true, false);
+  expectGate(p, {64, 64, 576, 671}, true, true);
+  expectGate(p, {64, 64, 288, 336}, true, true);
+  expectGate(p, {48, 48, 1152, 1344}, true, true);
+  expectGate(p, {56, 128, 576, 672}, true, true);
+  expectGate(p, {51, 80, 576, 672}, true, true); // not channels-last
+  expect(winogradGate(p, {64, 64, 576, 672}, false, true),
+         "stays channels-first: no large-image clause");
+
+  const WinogradLoadRule load = winogradLoadRule(p, "params");
+  expect(load.list && !load.behindWinograd,
+         "gfx1201 does not load behind a Winograd conv");
+  expectLoad(load, {48, 48, 1152, 1344}, true);
+  expectLoad(load, {56, 56, 144, 168}, false);
+  expectLoad(load, {256, 256, 28, 28}, true); // 784 pixels
+  expectLoad(load, {256, 256, 28, 30}, false);
+  expectLoad(load, {512, 512, 24, 24}, true); // no filter bound
 }
 
 void checkEvaluator() {
@@ -273,15 +348,21 @@ void checkGateComposition() {
 }
 
 void checkLookup() {
-  // The product table: only gfx1151 has a set, under its full name.
-  expect(convLayoutParamsTable().size() == 1 &&
-             convLayoutParamsTable()[0].key == "gfx1151",
-         "the table has exactly gfx1151");
+  // The product table: gfx1151 and gfx1201 have a set, each under its full
+  // name only (no family key).
+  expect(convLayoutParamsTable().size() == 2 &&
+             convLayoutParamsTable()[0].key == "gfx1151" &&
+             convLayoutParamsTable()[1].key == "gfx1201",
+         "the table has exactly gfx1151 and gfx1201");
   expect(findConvLayoutParams("gfx1151").key == "gfx1151", "gfx1151");
   expect(findConvLayoutParams("gfx1151:xnack-").key == "gfx1151",
          "target features are ignored");
-  for (const char *arch : {"gfx1150", "gfx1152", "gfx1100", "gfx1200",
-                           "gfx1201", "gfx11", "gfx115x", "none", "", "x"})
+  expect(findConvLayoutParams("gfx1201").key == "gfx1201", "gfx1201");
+  expect(findConvLayoutParams("gfx1201:xnack-").key == "gfx1201",
+         "target features are ignored (gfx1201)");
+  for (const char *arch :
+       {"gfx1150", "gfx1152", "gfx1100", "gfx1200", "gfx1202", "gfx1250",
+        "gfx12", "gfx120x", "gfx11", "gfx115x", "none", "", "x"})
     expect(&findConvLayoutParams(arch) == &convLayoutParamsNone(),
            std::string("no set for '") + arch + "'");
   const ConvLayoutParams &none = convLayoutParamsNone();
@@ -300,6 +381,14 @@ void checkLookup() {
              gfx1151.wLoad && gfx1151.loadBehindWinograd &&
              gfx1151.eightWaveWork == 1500000 && !gfx1151.fit.empty(),
          "the gfx1151 set");
+  const ConvLayoutParams &gfx1201 = findConvLayoutParams("gfx1201");
+  expect(gfx1201.winogradDefaultOn && gfx1201.layoutDefaultOn &&
+             gfx1201.winogradForms == (kWinogradFormStore | kWinogradFormLoad |
+                                       kWinogradFormOddClass) &&
+             gfx1201.gateCL && gfx1201.gateCFFit && gfx1201.gateTable.empty() &&
+             gfx1201.wLoad && !gfx1201.loadBehindWinograd &&
+             gfx1201.eightWaveWork == 1500000 && !gfx1201.fit.empty(),
+         "the gfx1201 set");
 
   // The chain on a made-up table: full name, then the families from the
   // longest prefix, then nothing.
@@ -390,6 +479,7 @@ int main() {
   checkLists();
   checkLoadText();
   checkPoints();
+  checkPointsGfx1201();
   checkGrid();
   if (g_failures) {
     std::fprintf(stderr, "%d check(s) failed\n", g_failures);

@@ -5,8 +5,8 @@
 
 """Numeric checks for fp16 3x3 convs run as fused Winograd F(2x2, 3x3) kernels.
 
-With HIPDNN_EP_ROCMLIR=1, on gfx1151 by default and on gfx12 with
-HIPDNN_EP_WINOGRAD=1 (HIPDNN_EP_WINOGRAD=0 turns it off), an fp16
+With HIPDNN_EP_ROCMLIR=1, on gfx1151 and gfx1201 by default and on the other
+gfx12 parts with HIPDNN_EP_WINOGRAD=1 (HIPDNN_EP_WINOGRAD=0 turns it off), an fp16
 3x3 stride-1 pad-1 conv that the shape gate admits, with the LeakyRelu or ReLU
 that alone consumes it, runs as one hip.winograd_conv kernel compiled ahead of
 time. These cases cover each epilogue (bias + LeakyRelu, ReLU without a bias,
@@ -29,11 +29,13 @@ so the tolerance is that of an fp16 conv.
 The module runs unless Winograd is switched off. The compiler decides from
 the GPU whether a conv becomes a Winograd conv, so a case that requires one
 skips when the compiled IR has none and nothing says it must: that is a GPU
-without the kernels, or gfx12 without the opt-in. With HIPDNN_EP_WINOGRAD
-set on, or ROCK_ARCH naming gfx1151, a missing Winograd conv is a failure.
+without the kernels, or a gfx12 part without a parameter set and without the
+opt-in. With HIPDNN_EP_WINOGRAD set on, or ROCK_ARCH naming gfx1151 or gfx1201,
+a missing Winograd conv is a failure.
 
 The channels-last layout (HIPDNN_EP_ROCMLIR_CHANNELS_LAST, on by default on
-gfx1151) changes which convs the gate admits and which instance runs them.
+gfx1151 and gfx1201) changes which convs the gate admits and which instance
+runs them.
 The cases that test the kernel as such run with the layout off (the fixture
 below sets the switch to 0); the classes at the end turn it on and compare
 with the layout off.
@@ -47,10 +49,16 @@ import pytest
 from onnx import TensorProto, helper, numpy_helper
 
 from framework.comparator import compare_outputs
+from framework.conv_layout_params import (
+    has_view_reads,
+    layout_set,
+    loads_behind_winograd,
+    loads_nhwc,
+)
 from framework.onnx_utils import make_model_from_nodes
 
 # HIPDNN_EP_WINOGRAD as the compiler reads it (winogradRequested in
-# lib/Compiler/CompilerDriver.cpp): unset is on for gfx1151, the usual
+# lib/Compiler/CompilerDriver.cpp): unset is on for gfx1151 and gfx1201, the usual
 # negatives are off, anything else is on wherever the kernels exist.
 _WINOGRAD_ENV = os.environ.get("HIPDNN_EP_WINOGRAD", "").lower()
 _WINOGRAD_OFF = _WINOGRAD_ENV in ("0", "false", "off", "no")
@@ -71,9 +79,10 @@ def _layout_off(monkeypatch):
 
 def _winograd_required():
     """Whether a missing Winograd conv is a failure, not a GPU without the
-    kernels: the variable is set on, or ROCK_ARCH names gfx1151."""
+    kernels: the variable is set on, or ROCK_ARCH names an arch with a
+    parameter set that has Winograd on by default."""
     arch = os.environ.get("ROCK_ARCH", "").split(":")[0]
-    return bool(_WINOGRAD_ENV) or arch == "gfx1151"
+    return bool(_WINOGRAD_ENV) or arch in ("gfx1151", "gfx1201")
 
 
 def _make_model(n, in_c, out_c, h, w, bias, activation, seed=7):
@@ -241,7 +250,7 @@ def _run_expecting_one_winograd(
     if not configured and not _winograd_required():
         pytest.skip(
             "no Winograd conv in the compiled IR: Winograd is on by default "
-            "on gfx1151 only (HIPDNN_EP_WINOGRAD=1 requires it)"
+            "on gfx1151 and gfx1201 only (HIPDNN_EP_WINOGRAD=1 requires it)"
         )
     assert len(configured) == 1, (
         f"expected one Winograd conv, the compiled IR has {len(configured)}"
@@ -1525,6 +1534,8 @@ class TestConvWinogradViewReadNhwcSource:
     def test_nhwc_source_matches_plain(
         self, model_runner, monkeypatch, tmp_path, leaky_after_view, cin, c, k, hs, ws
     ):
+        if not has_view_reads(layout_set(model_runner, monkeypatch, tmp_path)):
+            pytest.skip("the parameter set of the arch lists no view read")
         # Every shape here passes the Winograd gate; the batch of the last one reaches the 8-wave instance.
         model, x = _make_d2s_chain_model(
             cin, c, k, hs, ws, leaky_after_view, n=12 if k == 1000 else 1
@@ -1639,6 +1650,8 @@ class TestConvWinogradViewReadChain:
     def test_up2_behind_conv(
         self, model_runner, monkeypatch, tmp_path, cin, c, k, hs, ws
     ):
+        if not has_view_reads(layout_set(model_runner, monkeypatch, tmp_path)):
+            pytest.skip("the parameter set of the arch lists no view read")
         model, x = _make_up2_chain_model(cin, c, k, hs, ws)
         tag = f"{c}_{k}_{hs}x{ws}"
         off = _run_dumped(
@@ -1758,12 +1771,6 @@ def _run_layout_arm(model_runner, monkeypatch, tmp_path, model, x, name, switch)
     return out, forms
 
 
-def _loads_nhwc(c, k, h, w):
-    """The Winograd load rule of gfx1151 (the wLoad list of its parameter set): up to 48 input channels, or a small
-    image with a small filter."""
-    return c <= 48 or (h * w <= 52 * 52 and c * k < (1 << 18))
-
-
 def _keeps_instance(n, c, k):
     """Whether a layout form leaves an [N, C, H, W] -> K conv on the instance of its channels-first form (the
     compiler's winogradFormKeepsInstance): the 8-wave instance (N * C * K from 1.5M up, the eightWaveWork of every
@@ -1872,8 +1879,8 @@ class TestConvWinogradResidualNhwc:
         if waves == 8 and tail != "leaky_scale_add_leaky":
             pytest.skip("the 8-wave shapes run one tail")
         # The cases are written against the load rule: check them here, not only on the GPU.
-        r_nhwc = _loads_nhwc(ca, cout, h, w)
-        expect = (_loads_nhwc(cb, ca, h, w), r_nhwc)
+        r_nhwc = loads_nhwc(ca, cout, h, w)
+        expect = (loads_nhwc(cb, ca, h, w), r_nhwc)
         if not _keeps_instance(n, ca, cb):
             # conv1 stays channels-first: it refuses a (so the residual conv cannot store r) and does not store b.
             expect = (False, False)
@@ -1964,7 +1971,8 @@ class TestConvWinogradOddNhwc:
     channels-first runs the odd class too, with the same values."""
 
     # (n, cin, ca, cb, cout, h, w, waves). Every conv behind a conv has more than 32 output tiles (the gate of the
-    # layout); which convs load channels-last follows from the load rule (_loads_nhwc).
+    # layout); which convs load channels-last follows from the load rule (loads_nhwc; the case comments are those
+    # of the gfx1151 set).
     _CASES = [
         (1, 16, 64, 64, 32, 35, 41, 4),  # both odd, C16; every edge channels-last
         (1, 16, 40, 72, 32, 21, 12, 4),  # odd H only, any C, half K block
@@ -2018,6 +2026,7 @@ class TestConvWinogradOddNhwc:
     def test_odd_nhwc_matches_nchw(
         self, model_runner, monkeypatch, tmp_path, n, cin, ca, cb, cout, h, w, waves
     ):
+        params = layout_set(model_runner, monkeypatch, tmp_path)
         model, x = _layout_chain_model(n, cin, ca, cb, cout, h, w)
         tag = f"{n}_{ca}_{cb}_{cout}_{h}x{w}"
         ref, ref_forms = _run_layout_arm(
@@ -2034,12 +2043,13 @@ class TestConvWinogradOddNhwc:
             )
         assert len(forms) == 4 and len(ref_forms) == 4, (forms, ref_forms)
         assert not any(f[1] or f[2] or f[3] for f in ref_forms), ref_forms
-        # conv1 .. conv3 load channels-last where the load rule admits them (conv0 reads the graph input) and the
-        # form keeps the instance of the conv and of its producer; a conv stores channels-last when its reader
-        # loads so (conv3 stores the graph output).
+        # conv1 .. conv3 load channels-last where the load rule of the arch's parameter set admits them behind a
+        # Winograd conv (conv0 reads the graph input) and the form keeps the instance of the conv and of its
+        # producer; a conv stores channels-last when its reader loads so (conv3 stores the graph output).
         convs = [(cin, ca), (ca, cb), (cb, ca), (ca, cout)]
         expect_load = [False] + [
-            _loads_nhwc(c, k, h, w)
+            loads_behind_winograd(params)
+            and loads_nhwc(c, k, h, w, params)
             and _keeps_instance(n, c, k)
             and _keeps_instance(n, *convs[i])
             for i, (c, k) in enumerate(convs[1:])

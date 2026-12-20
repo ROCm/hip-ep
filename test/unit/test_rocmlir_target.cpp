@@ -240,6 +240,12 @@ void testLayoutParamsTarget() {
   setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", nullptr);
   setEnv("ROCK_ARCH", "gfx1201");
   target = rocMlirArtifactTargetFor(&noCU);
+  check(has(target, "+winograd") && has(target, "+cl=force:") &&
+            has(target, "+lp=gfx1201."),
+        "gfx1201, unset: layout and Winograd on, +lp=<key>.<fit>");
+  // gfx1200 has the kernels and no set (no gfx12 family key).
+  setEnv("ROCK_ARCH", "gfx1200");
+  target = rocMlirArtifactTargetFor(&noCU);
   check(!has(target, "+winograd") && !has(target, "+lp=") &&
             !has(target, "+cl="),
         "no set: layout and Winograd off by default");

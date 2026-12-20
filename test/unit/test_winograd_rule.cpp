@@ -78,6 +78,17 @@ int main() {
   // Both sides of the eight-wave threshold (N * C * K = 1.5M).
   expectPick(1, 1000, 32, 32, 1499, "4,1,0");
   expectPick(1, 1000, 32, 32, 1500, "8,1,0");
+  // gfx1201 has its own set with the same threshold.
+  const mlir::hip::ConvLayoutParams &gfx1201 =
+      mlir::hip::findConvLayoutParams("gfx1201");
+  expect(gfx1201.key == "gfx1201" &&
+             text(mlir::hip::pickWinogradInstance(gfx1201, 1, 1000, 1499, 32,
+                                                  32)) == "4,1,0" &&
+             text(mlir::hip::pickWinogradInstance(gfx1201, 1, 1000, 1500, 32,
+                                                  32)) == "8,1,0" &&
+             !mlir::hip::winogradFormKeepsInstance(gfx1201, 12, 1000, 128) &&
+             mlir::hip::winogradFormKeepsInstance(gfx1201, 12, 1008, 128),
+         "gfx1201: eight waves from N * C * K = 1.5M, forms keep the instance");
   // Eight waves with fold-at-end, never the raw filter (not instantiated):
   // large N * C * K at a large image, and large C * K at a small one.
   expectPick(16, 320, 90, 160, 320, "8,1,0");

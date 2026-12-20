@@ -8,9 +8,11 @@ With `HIPDNN_EP_ROCMLIR=1`, eligible fp16 3x3 convolutions can run as one fused
 Winograd F(2x2, 3x3) kernel instead of a rocMLIR conv kernel. The kernel,
 `winograd_conv_f23_wmma` in `lib/Runtime/Kernels/hip/winograd/winograd_f23_wmma.h`
 (derived from AMD MIGraphX's Winograd kernel, MIT), is compiled ahead of time.
-It needs WMMA, so it exists for gfx1151 and the gfx12 family only. gfx1151 runs
-Winograd by default; the gfx12 family only with `HIPDNN_EP_WINOGRAD=1`, and that
-path is untested (no CI slice ships gfx12). `HIPDNN_EP_WINOGRAD=0` turns it off.
+It needs WMMA, so it exists for gfx1151 and the gfx12 family only. gfx1151 and
+gfx1201 run Winograd by default, each with its own parameter set; the rest of
+the gfx12 family (gfx1200) only with `HIPDNN_EP_WINOGRAD=1`, and that path is
+untested. No CI slice ships gfx12: the gfx1201 set was validated by hand on
+the part. `HIPDNN_EP_WINOGRAD=0` turns it off.
 
 ## Pipeline
 
@@ -291,10 +293,10 @@ of `+inf` is `+inf` and ReLU of `-inf` is 0.
 
 | Variable | Effect |
 |---|---|
-| `HIPDNN_EP_WINOGRAD` | unset: on where the arch's parameter set says so (gfx1151); `0`: off; otherwise on wherever the kernels exist (gfx12 opt-in) |
+| `HIPDNN_EP_WINOGRAD` | unset: on where the arch's parameter set says so (gfx1151, gfx1201); `0`: off; otherwise on wherever the kernels exist (the other gfx12 parts: opt-in) |
 | `HIPDNN_EP_ROCMLIR_CHANNELS_LAST` | the channels-last layout, which adds the channels-last forms, the view reads and the odd class of the Winograd kernel and its gate lists ([rocmlir-channels-last.md](rocmlir-channels-last.md)); `0` keeps the channels-first gate and the general instances |
 
-On an arch without a parameter set (the gfx12 family today) Winograd is
+On an arch without a parameter set (gfx1200 today) Winograd is
 opt-in and runs the general channels-first instances with the channels-first
 gate, also when the layout is turned on by hand: no other form is used on an
 arch before its numeric suites passed there. No variable overrides the gate

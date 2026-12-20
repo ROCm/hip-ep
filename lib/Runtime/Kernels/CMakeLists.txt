@@ -351,7 +351,8 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
     # alone (custom_kernels_winograd_gfx1151 below): what was measured, with no
     # gfx11-generic spills. The other kernels of the slice keep its arch; the
     # HIP runtime picks the code object per translation unit. gfx12 slices
-    # build the instances for their own arch (opt-in). Every other slice builds
+    # build the instances for their own arch (default on gfx1201, which has a
+    # parameter set; opt-in on the other gfx12 parts). Every other slice builds
     # the entry point without instances (it returns -2), and the compiler
     # never emits Winograd for it.
     set(_winograd_link_gfx1151 OFF)
