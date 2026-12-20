@@ -348,21 +348,24 @@ void checkGateComposition() {
 }
 
 void checkLookup() {
-  // The product table: gfx1151 and gfx1201 have a set, each under its full
-  // name only (no family key).
+  // The product table: gfx1151 under its full name, and the gfx120x family
+  // (gfx1200 and gfx1201, fitted on gfx1201 and validated on both).
   expect(convLayoutParamsTable().size() == 2 &&
              convLayoutParamsTable()[0].key == "gfx1151" &&
-             convLayoutParamsTable()[1].key == "gfx1201",
-         "the table has exactly gfx1151 and gfx1201");
+             convLayoutParamsTable()[1].key == "gfx120x",
+         "the table has exactly gfx1151 and gfx120x");
   expect(findConvLayoutParams("gfx1151").key == "gfx1151", "gfx1151");
   expect(findConvLayoutParams("gfx1151:xnack-").key == "gfx1151",
          "target features are ignored");
-  expect(findConvLayoutParams("gfx1201").key == "gfx1201", "gfx1201");
-  expect(findConvLayoutParams("gfx1201:xnack-").key == "gfx1201",
-         "target features are ignored (gfx1201)");
+  for (const char *arch : {"gfx1201", "gfx1200", "gfx1201:xnack-"})
+    expect(findConvLayoutParams(arch).key == "gfx120x",
+           std::string("'") + arch + "' takes the gfx120x set");
+  expect(&findConvLayoutParams("gfx1200") == &findConvLayoutParams("gfx1201"),
+         "gfx1200 and gfx1201 share one set");
+  // Other gfx12 parts are not in the family.
   for (const char *arch :
-       {"gfx1150", "gfx1152", "gfx1100", "gfx1200", "gfx1202", "gfx1250",
-        "gfx12", "gfx120x", "gfx11", "gfx115x", "none", "", "x"})
+       {"gfx1150", "gfx1152", "gfx1100", "gfx1250", "gfx1251", "gfx125x",
+        "gfx12", "gfx11", "gfx115x", "none", "", "x"})
     expect(&findConvLayoutParams(arch) == &convLayoutParamsNone(),
            std::string("no set for '") + arch + "'");
   const ConvLayoutParams &none = convLayoutParamsNone();
@@ -382,13 +385,14 @@ void checkLookup() {
              gfx1151.eightWaveWork == 1500000 && !gfx1151.fit.empty(),
          "the gfx1151 set");
   const ConvLayoutParams &gfx1201 = findConvLayoutParams("gfx1201");
-  expect(gfx1201.winogradDefaultOn && gfx1201.layoutDefaultOn &&
+  expect(gfx1201.key == "gfx120x" && gfx1201.winogradDefaultOn &&
+             gfx1201.layoutDefaultOn &&
              gfx1201.winogradForms == (kWinogradFormStore | kWinogradFormLoad |
                                        kWinogradFormOddClass) &&
              gfx1201.gateCL && gfx1201.gateCFFit && gfx1201.gateTable.empty() &&
              gfx1201.wLoad && !gfx1201.loadBehindWinograd &&
              gfx1201.eightWaveWork == 1500000 && !gfx1201.fit.empty(),
-         "the gfx1201 set");
+         "the gfx120x set");
 
   // The chain on a made-up table: full name, then the families from the
   // longest prefix, then nothing.

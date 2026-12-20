@@ -22,7 +22,7 @@ only variable it has.
 
 | Value | Meaning |
 |---|---|
-| unset | on (as `1`) on an arch whose parameter set has `layoutDefaultOn` (gfx1151, gfx1201); off on every other arch |
+| unset | on (as `1`) on an arch whose parameter set has `layoutDefaultOn` (gfx1151, gfx1200, gfx1201); off on every other arch |
 | `0`, `off` | off: the module is the one built without the feature |
 | `1`, `on` | on: every tensor the rules below qualify is stored channels-last; a kernel without a tuned row is searched at session creation like any other kernel |
 | `auto`, `auto:<n>` | on with the row gate, per edge: a tensor is stored channels-last only when its producer and readers then have tuned problem-cache rows |
@@ -204,16 +204,17 @@ the same bytes as before and adds no copy.
   the set `none` when no key matches (layout and Winograd opt-in, no
   Winograd form, the channels-first gate); a family key is added only after a
   second arch of the family is validated with the first one's values. Two
-  archs have a set today, both with the layout and Winograd on by default:
+  sets exist today, both with the layout and Winograd on by default:
   `gfx1151` (every Winograd form; Winograd refused from 511 channels and
   for large filters, and channels-last up to half a work group of tiles; the
   channels-last load up to 48 channels or up to 52x52 with a small filter,
-  behind any producer) and `gfx1201` (the store, the load and the odd class,
-  no view read; Winograd refused up to one work group of tiles with a filter
+  behind any producer) and `gfx120x` (gfx1200 and gfx1201: fitted on
+  gfx1201, validated with the same values on gfx1200; the store, the load
+  and the odd class, no view read; Winograd refused up to one work group of tiles with a filter
   up to 2^18 elements in both layouts, and channels-last on images from
   576x672 with 64 channels and more; the channels-last load up to 48
-  channels or up to 28x28, behind a rocMLIR conv only). gfx1200 has no set
-  and no `gfx120x` key exists: it takes `none`. The
+  channels or up to 28x28, behind a rocMLIR conv only). The other gfx12
+  parts (gfx125x) are not in the family and take `none`. The
   passes take the set by name (`layout-params=<key>`). `WinogradGateUnit`
   checks the lists, the lookup and the evaluator.
 - **View reads** (`hip-winograd-conv`, see [winograd-conv.md](winograd-conv.md)):

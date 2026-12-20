@@ -78,10 +78,10 @@ int main() {
   // Both sides of the eight-wave threshold (N * C * K = 1.5M).
   expectPick(1, 1000, 32, 32, 1499, "4,1,0");
   expectPick(1, 1000, 32, 32, 1500, "8,1,0");
-  // gfx1201 has its own set with the same threshold.
+  // The gfx120x set (gfx1200 and gfx1201) has the same threshold.
   const mlir::hip::ConvLayoutParams &gfx1201 =
       mlir::hip::findConvLayoutParams("gfx1201");
-  expect(gfx1201.key == "gfx1201" &&
+  expect(gfx1201.key == "gfx120x" &&
              text(mlir::hip::pickWinogradInstance(gfx1201, 1, 1000, 1499, 32,
                                                   32)) == "4,1,0" &&
              text(mlir::hip::pickWinogradInstance(gfx1201, 1, 1000, 1500, 32,

@@ -218,30 +218,32 @@ std::vector<ConvLayoutParams> buildTable() {
   gfx1151.eightWaveWork = kEightWaveWorkGfx1151;
   table.push_back(std::move(gfx1151));
 
-  // gfx1201 only: no family key, another gfx12 part takes the set "none"
-  // until it is measured.
-  ConvLayoutParams gfx1201;
-  gfx1201.key = "gfx1201";
-  gfx1201.fit = "20261220";
-  gfx1201.winogradDefaultOn = true;
-  gfx1201.layoutDefaultOn = true;
-  // The numeric suites pass with every form on gfx1201. The channels-last
-  // store costs 4 to 11% of a large conv against the channels-first store
-  // (ws/wn), and is still listed: it keeps a chain of convs channels-last,
-  // and whole models are faster with it than with the odd class alone
-  // (geomean 0.95 over 22 models, none slower by more than 2%). The two
-  // view forms were not measured on the arch. The odd class against the
+  // The gfx120x family (gfx1200 and gfx1201). Fitted on gfx1201; gfx1200
+  // took the same values and validated them (numeric suites and whole
+  // models, none slower by more than 2%). Other gfx12 parts (gfx125x) are
+  // not in the family and take the set "none" until they are measured.
+  ConvLayoutParams gfx120x;
+  gfx120x.key = "gfx120x";
+  gfx120x.fit = "20261220";
+  gfx120x.winogradDefaultOn = true;
+  gfx120x.layoutDefaultOn = true;
+  // The numeric suites pass with every form on gfx1200 and gfx1201. On
+  // gfx1201, the channels-last store costs 4 to 11% of a large conv against the
+  // channels-first store (ws/wn), and is still listed: it keeps a chain of
+  // convs channels-last, and whole models are faster with it than with the odd
+  // class alone (geomean 0.95 over 22 models, none slower by more than 2%). The
+  // two view forms were not measured on the family. The odd class against the
   // general instance, both channels-first: 0.91 on 5 shapes.
-  gfx1201.winogradForms =
+  gfx120x.winogradForms =
       kWinogradFormStore | kWinogradFormLoad | kWinogradFormOddClass;
-  gfx1201.gateCF = gateChannelsFirst();
-  gfx1201.gateCFFit = gateChannelsFirstGfx1201();
-  gfx1201.gateCL = gateChannelsLastGfx1201();
-  gfx1201.wLoad = winogradLoadGfx1201();
-  gfx1201.loadBehindWinograd = false;
-  // Not fitted on the arch: the gfx1151 value.
-  gfx1201.eightWaveWork = kEightWaveWorkGfx1151;
-  table.push_back(std::move(gfx1201));
+  gfx120x.gateCF = gateChannelsFirst();
+  gfx120x.gateCFFit = gateChannelsFirstGfx1201();
+  gfx120x.gateCL = gateChannelsLastGfx1201();
+  gfx120x.wLoad = winogradLoadGfx1201();
+  gfx120x.loadBehindWinograd = false;
+  // Not fitted on the family: the gfx1151 value.
+  gfx120x.eightWaveWork = kEightWaveWorkGfx1151;
+  table.push_back(std::move(gfx120x));
   return table;
 }
 

@@ -235,16 +235,19 @@ void testLayoutParamsTarget() {
   setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "1");
   check(rocMlirArtifactTargetFor(&noCU) == target, "unset = 1 on gfx1151");
 
-  // An arch without a set: the layout and Winograd are opt-in, and the set
-  // is "none".
+  // The gfx120x family set: gfx1201 and gfx1200 alike.
   setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", nullptr);
-  setEnv("ROCK_ARCH", "gfx1201");
-  target = rocMlirArtifactTargetFor(&noCU);
-  check(has(target, "+winograd") && has(target, "+cl=force:") &&
-            has(target, "+lp=gfx1201."),
-        "gfx1201, unset: layout and Winograd on, +lp=<key>.<fit>");
-  // gfx1200 has the kernels and no set (no gfx12 family key).
-  setEnv("ROCK_ARCH", "gfx1200");
+  for (const char *arch : {"gfx1201", "gfx1200"}) {
+    setEnv("ROCK_ARCH", arch);
+    target = rocMlirArtifactTargetFor(&noCU);
+    check(has(target, "+winograd") && has(target, "+cl=force:") &&
+              has(target, "+lp=gfx120x."),
+          std::string(arch) +
+              ", unset: layout and Winograd on, +lp=gfx120x.<fit>");
+  }
+  // An arch without a set: the layout and Winograd are opt-in, and the set
+  // is "none". gfx1250 has the gfx12 kernels and is not in the family.
+  setEnv("ROCK_ARCH", "gfx1250");
   target = rocMlirArtifactTargetFor(&noCU);
   check(!has(target, "+winograd") && !has(target, "+lp=") &&
             !has(target, "+cl="),
