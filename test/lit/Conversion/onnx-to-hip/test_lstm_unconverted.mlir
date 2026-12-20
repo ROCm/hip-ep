@@ -2,9 +2,10 @@
 // Licensed under the MIT License.
 
 // The onnx.LSTM forms the unrolled lowering does not implement. Each is left
-// as it is, so the node goes to another execution provider rather than being
-// lowered to something that computes a different function. The converted
-// forms are in test_lstm.mlir.
+// as it is rather than lowered to something that computes a different
+// function. The node is not handed to another execution provider: the
+// leftover onnx.LSTM fails bufferization, and the whole hip-ep partition falls
+// back to the CPU EP. The converted forms are in test_lstm.mlir.
 
 // RUN: hip-mlir-opt --hip-add-context-arg --convert-onnx-to-hip %s | FileCheck %s --implicit-check-not=hip.gemm
 
@@ -87,33 +88,6 @@ module {
         : (tensor<?x3x2xf32>, tensor<1x4x2xf32>, tensor<1x4x1xf32>)
         -> (tensor<?x1x3x1xf32>, none, none)
     return %y : tensor<?x1x3x1xf32>
-  }
-
-  // An omitted initial_h over an R that may hold a NaN or an infinity, here
-  // one known only at run time, needs a zero state for 0 * R to be NaN where
-  // ONNX says so. That state has no static shape over a dynamic batch.
-  func.func @test_lstm_zero_state_runtime_r_dynamic_batch_unconverted(
-      %x: tensor<2x?x2xf32>, %w: tensor<1x4x2xf32>, %r: tensor<1x4x1xf32>)
-      -> tensor<2x1x?x1xf32> {
-    // CHECK-LABEL: func.func @test_lstm_zero_state_runtime_r_dynamic_batch_unconverted
-    // CHECK: onnx.LSTM
-    %y, %yh, %yc = "onnx.LSTM"(%x, %w, %r) {hidden_size = 1 : si64}
-        : (tensor<2x?x2xf32>, tensor<1x4x2xf32>, tensor<1x4x1xf32>)
-        -> (tensor<2x1x?x1xf32>, none, none)
-    return %y : tensor<2x1x?x1xf32>
-  }
-
-  // The same with a constant R that holds a NaN.
-  func.func @test_lstm_zero_state_nonfinite_r_dynamic_batch_unconverted(
-      %x: tensor<2x?x2xf32>) -> tensor<2x1x?x1xf32> {
-    // CHECK-LABEL: func.func @test_lstm_zero_state_nonfinite_r_dynamic_batch_unconverted
-    // CHECK: onnx.LSTM
-    %w = "onnx.Constant"() {value = dense<1.0> : tensor<1x4x2xf32>} : () -> tensor<1x4x2xf32>
-    %r = "onnx.Constant"() {value = dense<[[[0.1], [0x7FC00000], [0.3], [0.4]]]> : tensor<1x4x1xf32>} : () -> tensor<1x4x1xf32>
-    %y, %yh, %yc = "onnx.LSTM"(%x, %w, %r) {hidden_size = 1 : si64}
-        : (tensor<2x?x2xf32>, tensor<1x4x2xf32>, tensor<1x4x1xf32>)
-        -> (tensor<2x1x?x1xf32>, none, none)
-    return %y : tensor<2x1x?x1xf32>
   }
 
   // The emitted elementwise primitives have no f64 runtime path.

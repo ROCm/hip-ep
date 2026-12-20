@@ -28,8 +28,11 @@
 //
 //   - The first step drops the recurrent Gemm of a zero initial_h only when R
 //     is a constant with finite elements, so that 0 * R is exactly 0. Any
-//     other R gets a zero constant for the state and the Gemm, which needs a
-//     static batch; with a dynamic batch the node is left unconverted.
+//     other R, which includes every initializer the EP passes as an external
+//     constant, keeps the product. Over a static batch the state is a zero
+//     constant and the Gemm runs as in every other step. Over a dynamic batch
+//     every row of 0 * R^T is the same, so it is one [1, 4H] Gemm of a zero
+//     row, added to the first step's projection by broadcast.
 //   - The forget product of a zero initial_c is kept, as f - f, which equals
 //     f * 0 for a sigmoid output: f depends on X and is NaN where an infinite
 //     input meets a zero weight, which no compile-time check can rule out.
@@ -79,11 +82,16 @@
 // A bidirectional LSTM repeats this per direction, the second one walking the
 // steps from last to first, and concatenates the two along the direction axis.
 //
-// Left unconverted, so the node can still go to another EP: sequence_lens,
-// peepholes, clip, input_forget, non-default activations, layout = 1, a
-// dynamic sequence length, a zero initial_h over a dynamic batch with an R
-// that is not a finite constant, and element types other than f16 and f32
-// (the emitted elementwise primitives have no runtime path for the rest).
+// Left unconverted: sequence_lens, peepholes, clip, input_forget, non-default
+// activations, layout = 1, a dynamic sequence length, and element types other
+// than f16 and f32 (the emitted elementwise primitives have no runtime path
+// for the rest). The node is not handed to another EP: the onnx.LSTM
+// survives conversion, bufferization rejects it, and the whole partition
+// falls back to the CPU EP.
+//
+// Every step is several kernel launches, so a long sequence is launch bound;
+// above kLongSequenceSteps the node is still unrolled, since leaving it would
+// move the partition to the CPU, but a warning names the cost.
 //
 //===----------------------------------------------------------------------===//
 
@@ -117,6 +125,10 @@ constexpr unsigned kInitialC = 6;
 constexpr unsigned kPeepholes = 7;
 constexpr unsigned kMaxOperands = 8;
 constexpr unsigned kMaxResults = 3;
+
+// Sequence length above which the unrolling warns. A step is about eleven ops
+// per direction, most of them launches.
+constexpr int64_t kLongSequenceSteps = 256;
 
 // An optional input the exporter left out: either past the operand list or the
 // `none` placeholder the importer uses for an empty input name.
@@ -248,11 +260,12 @@ public:
               {intAttr("transB", 1)});
   }
 
-  // Splits `input` along `axis` into pieces of the given extents; `lengths`
-  // is the Split operand, omitted for equal pieces.
+  // Splits `input` along `axis` into pieces of the given extents. `lengths`
+  // is the Split operand holding `extents`, null for equal pieces; it is built
+  // by the caller so that the steps of an unrolled loop share one constant.
   llvm::SmallVector<mlir::Value> split(mlir::Value input, int64_t axis,
                                        llvm::ArrayRef<int64_t> extents,
-                                       bool equal) const {
+                                       mlir::Value lengths = {}) const {
     auto inputType = mlir::cast<mlir::RankedTensorType>(input.getType());
     llvm::SmallVector<mlir::Type> resultTypes;
     for (int64_t extent : extents) {
@@ -261,21 +274,27 @@ public:
       resultTypes.push_back(type(shape));
     }
     llvm::SmallVector<mlir::Value, 2> operands{input};
-    if (!equal)
-      operands.push_back(indices(extents));
+    if (lengths)
+      operands.push_back(lengths);
     mlir::Operation *splitOp =
         create("onnx.Split", operands, resultTypes, {intAttr("axis", axis)});
     return llvm::SmallVector<mlir::Value>(splitOp->getResults());
   }
 
-  // `value` with unit dimensions inserted at the leading `count` positions.
-  mlir::Value unsqueezeFront(mlir::Value value, int64_t count) const {
+  // The Unsqueeze axes operand [0, count).
+  mlir::Value leadingAxes(int64_t count) const {
+    return indices(llvm::to_vector(llvm::seq<int64_t>(0, count)));
+  }
+
+  // `value` with unit dimensions inserted at the leading `count` positions;
+  // `axes` is leadingAxes(count), built once when many values share it.
+  mlir::Value unsqueezeFront(mlir::Value value, int64_t count,
+                             mlir::Value axes = {}) const {
     auto valueType = mlir::cast<mlir::RankedTensorType>(value.getType());
     llvm::SmallVector<int64_t> shape(count, 1);
     llvm::append_range(shape, valueType.getShape());
-    llvm::SmallVector<int64_t> axes =
-        llvm::to_vector(llvm::seq<int64_t>(0, count));
-    return op("onnx.Unsqueeze", {value, indices(axes)}, type(shape));
+    return op("onnx.Unsqueeze", {value, axes ? axes : leadingAxes(count)},
+              type(shape));
   }
 
   mlir::Value concat(llvm::ArrayRef<mlir::Value> pieces, int64_t axis) const {
@@ -489,10 +508,8 @@ struct LstmDecompose : public mlir::RewritePattern {
     };
     const bool zeroH = isZeroState(kInitialH);
     const bool dropZeroRecurrence = isFiniteConstant(op->getOperand(kR));
-    if (zeroH && !dropZeroRecurrence && mlir::ShapedType::isDynamic(batch))
-      return rewriter.notifyMatchFailure(
-          op,
-          "a zero initial_h over a dynamic batch needs a finite constant R");
+    const bool broadcastZeroRecurrence =
+        zeroH && !dropZeroRecurrence && mlir::ShapedType::isDynamic(batch);
 
     // An exporter names an output it does not use with the empty string, and
     // the importer types that result `none`.
@@ -526,6 +543,11 @@ struct LstmDecompose : public mlir::RewritePattern {
     const bool needsYc = static_cast<bool>(resultType(2));
 
     mlir::Location loc = op->getLoc();
+    if (sequence > kLongSequenceSteps)
+      op->emitWarning() << "convert-onnx-to-hip: unrolling an LSTM of "
+                        << sequence << " steps and " << numDirections
+                        << " direction(s); each step is several kernel "
+                           "launches, so it is launch bound";
     OnnxBuilder builder(rewriter, loc, elementType);
 
     // [S, batch, I] -> [S * batch, I]: Gemm is rank-2, and the rows of one
@@ -536,18 +558,22 @@ struct LstmDecompose : public mlir::RewritePattern {
         "onnx.Reshape", {op->getOperand(kX), builder.indices({-1, inputSize})},
         builder.type({flatRows, inputSize}));
 
+    auto zeroRows = [&](int64_t rows) {
+      return builder.constant(mlir::DenseElementsAttr::get(
+          builder.type({rows, hiddenSize}),
+          llvm::APFloat::getZero(
+              mlir::cast<mlir::FloatType>(elementType).getFloatSemantics())));
+    };
+
     // The initial state of one direction as [batch, H], or null for a zero
     // state the first step need not read (see the file header): an initial_h
-    // whose recurrent term is exactly 0, and any zero initial_c, whose forget
-    // product the step forms without it.
+    // whose recurrent term is exactly 0 or is added as one broadcast row, and
+    // any zero initial_c, whose forget product the step forms without it.
     auto initialState = [&](unsigned index, int64_t dir) -> mlir::Value {
       if (isZeroState(index)) {
-        if (index == kInitialC || dropZeroRecurrence)
+        if (index == kInitialC || dropZeroRecurrence || broadcastZeroRecurrence)
           return {};
-        return builder.constant(mlir::DenseElementsAttr::get(
-            builder.type({batch, hiddenSize}),
-            llvm::APFloat::getZero(
-                mlir::cast<mlir::FloatType>(elementType).getFloatSemantics())));
+        return zeroRows(batch);
       }
       mlir::Value state = op->getOperand(index);
       int64_t rows = mergeDim(
@@ -556,6 +582,10 @@ struct LstmDecompose : public mlir::RewritePattern {
       return builder.selectLeading(state, dir, numDirections,
                                    {rows, hiddenSize});
     };
+
+    // Operands every step reads, built once for the whole unrolling.
+    mlir::Value gateLengths = builder.indices({3 * hiddenSize, hiddenSize});
+    mlir::Value stepAxes = needsY ? builder.leadingAxes(2) : mlir::Value();
 
     llvm::SmallVector<mlir::Value, 2> ys, finalHs, finalCs;
     for (int64_t dir : llvm::seq<int64_t>(numDirections)) {
@@ -569,12 +599,18 @@ struct LstmDecompose : public mlir::RewritePattern {
           builder.gemmTransB(flatX, w, bias, flatRows, gateColumns);
       llvm::SmallVector<mlir::Value> stepProjections{projection};
       if (sequence > 1)
-        stepProjections = builder.split(
-            projection, /*axis=*/0, llvm::SmallVector<int64_t>(sequence, batch),
-            /*equal=*/true);
+        stepProjections =
+            builder.split(projection, /*axis=*/0,
+                          llvm::SmallVector<int64_t>(sequence, batch));
 
       mlir::Value h = initialState(kInitialH, dir);
       mlir::Value c = initialState(kInitialC, dir);
+      // 0 * R^T of a zero initial_h over a dynamic batch: 0, or NaN in a
+      // column whose row of R is not finite, the same for every batch row.
+      mlir::Value firstRecurrence =
+          broadcastZeroRecurrence
+              ? builder.gemmTransB(zeroRows(1), r, {}, 1, gateColumns)
+              : mlir::Value();
       const bool reverse = direction == "reverse" || dir == 1;
       llvm::SmallVector<mlir::Value> hidden(sequence);
       for (int64_t step : llvm::seq<int64_t>(sequence)) {
@@ -583,18 +619,19 @@ struct LstmDecompose : public mlir::RewritePattern {
         if (h)
           gates = builder.gemmTransB(
               h, r, gates, mergeDim(rowsOf(h), rowsOf(gates)), gateColumns);
+        else if (firstRecurrence)
+          gates =
+              builder.op("onnx.Add", {gates, firstRecurrence}, gates.getType());
         // i, o and f share one Sigmoid over their three adjacent blocks: one
         // launch instead of three.
-        auto blocks =
-            builder.split(gates, /*axis=*/1, {3 * hiddenSize, hiddenSize},
-                          /*equal=*/false);
+        auto blocks = builder.split(gates, /*axis=*/1,
+                                    {3 * hiddenSize, hiddenSize}, gateLengths);
         mlir::Value sigmoid =
             builder.op("onnx.Sigmoid", {blocks[0]}, blocks[0].getType());
         mlir::Value candidate =
             builder.op("onnx.Tanh", {blocks[1]}, blocks[1].getType());
-        auto iof =
-            builder.split(sigmoid, /*axis=*/1,
-                          {hiddenSize, hiddenSize, hiddenSize}, /*equal=*/true);
+        auto iof = builder.split(sigmoid, /*axis=*/1,
+                                 {hiddenSize, hiddenSize, hiddenSize});
         mlir::Type stateType = candidate.getType();
         mlir::Value update =
             builder.op("onnx.Mul", {iof[0], candidate}, stateType);
@@ -619,7 +656,7 @@ struct LstmDecompose : public mlir::RewritePattern {
         // [batch, H] -> [1, 1, batch, H], then stacked along the sequence.
         llvm::SmallVector<mlir::Value> slots;
         for (mlir::Value value : hidden)
-          slots.push_back(builder.unsqueezeFront(value, 2));
+          slots.push_back(builder.unsqueezeFront(value, 2, stepAxes));
         ys.push_back(builder.concat(slots, /*axis=*/0));
       }
       if (needsYh)

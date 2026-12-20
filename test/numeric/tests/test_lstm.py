@@ -84,6 +84,7 @@ def _lstm_model(
     trained_scale=False,
     weight_scale=1.0,
     symbolic_state=False,
+    dynamic_batch=False,
     edit=None,
     seed=0,
 ):
@@ -91,7 +92,8 @@ def _lstm_model(
 
     ``initial_state`` feeds initial_h and initial_c as graph inputs, or with
     "zero" passes them as zero initializers; ``symbolic_state`` declares every
-    extent of the inputs symbolic. ``runtime_parameters`` feeds W, R and B as
+    extent of the inputs symbolic. ``dynamic_batch`` declares the batch of X
+    and of the outputs symbolic. ``runtime_parameters`` feeds W, R and B as
     graph inputs instead of initializers. ``outputs`` are the graph outputs. A
     trailing output missing from it is left unnamed, the way an exporter marks
     one it does not use; a leading one keeps its name and is simply not read.
@@ -108,7 +110,10 @@ def _lstm_model(
     feeds = [rng.uniform(-1, 1, [seq, batch, input_size]).astype(dtype)]
     if edit:
         edit(feeds[0], w, r, b)
-    graph_inputs = [helper.make_tensor_value_info("X", elem, list(feeds[0].shape))]
+    declared_batch = "batch" if dynamic_batch else batch
+    graph_inputs = [
+        helper.make_tensor_value_info("X", elem, [seq, declared_batch, input_size])
+    ]
     initializers = []
     lstm_inputs = ["X"]
     for name, value in (("W", w), ("R", r), ("B", b)):
@@ -143,9 +148,9 @@ def _lstm_model(
             lstm_inputs.append(name)
 
     shapes = {
-        "Y": [seq, directions, batch, hidden],
-        "Y_h": [directions, batch, hidden],
-        "Y_c": [directions, batch, hidden],
+        "Y": [seq, directions, declared_batch, hidden],
+        "Y_h": [directions, declared_batch, hidden],
+        "Y_c": [directions, declared_batch, hidden],
     }
     last = max(list(shapes).index(name) for name in outputs)
     node = helper.make_node(
@@ -440,6 +445,21 @@ class TestLstm:
         """Initial states whose declared extents are all symbolic."""
         model, feeds = _lstm_model(
             4, 3, 5, 6, direction=direction, initial_state=True, symbolic_state=True
+        )
+        actual, expected = model_runner.run_sample(model, feeds, reference="cpu")
+        compare_outputs(actual, expected, atol=1e-4)
+
+    @pytest.mark.parametrize("batch", [1, 3])
+    @pytest.mark.parametrize("direction", ["forward", "reverse", "bidirectional"])
+    def test_lstm_dynamic_batch_omitted_state(self, model_runner, direction, batch):
+        """A batch known only at run time, with initial_h and initial_c omitted.
+
+        The EP passes R as an external constant whose values the conversion
+        cannot read, so 0 * R^T of the zero initial_h is kept, as one [1, 4H]
+        row added to the first step; the zero initial_c is never materialized.
+        Nothing needs the batch at compile time."""
+        model, feeds = _lstm_model(
+            6, batch, 5, 8, direction=direction, dynamic_batch=True
         )
         actual, expected = model_runner.run_sample(model, feeds, reference="cpu")
         compare_outputs(actual, expected, atol=1e-4)

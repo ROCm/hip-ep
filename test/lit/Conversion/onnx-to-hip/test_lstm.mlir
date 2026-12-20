@@ -248,6 +248,46 @@ module {
     return %y : tensor<2x1x?x1xf32>
   }
 
+  // An omitted initial_h over a dynamic batch, with an R that may hold a NaN
+  // or an infinity: here one known only at run time, the way the EP passes an
+  // initializer. Every row of 0 * R^T is the same, so the first step adds one
+  // [1, 4H] Gemm of a zero row to its projection instead of reading a zero
+  // state, which would need the batch.
+  func.func @test_lstm_zero_state_runtime_r_dynamic_batch(
+      %x: tensor<2x?x2xf32>, %w: tensor<1x4x2xf32>, %r: tensor<1x4x1xf32>)
+      -> tensor<2x1x?x1xf32> {
+    // CHECK-LABEL: func.func @test_lstm_zero_state_runtime_r_dynamic_batch
+    // CHECK-SAME: (%[[CTX:.*]]: !hip.context,
+    %y, %yh, %yc = "onnx.LSTM"(%x, %w, %r) {hidden_size = 1 : si64}
+        : (tensor<2x?x2xf32>, tensor<1x4x2xf32>, tensor<1x4x1xf32>)
+        -> (tensor<2x1x?x1xf32>, none, none)
+
+    // CHECK: %[[P:.*]] = hip.gemm(%[[CTX]])
+    // CHECK: %[[P0:.*]] = tensor.extract_slice %[[P]][0, 0]
+    // CHECK: %[[Z:.*]] = hip.constant {{.*}}value = dense<0.000000e+00> : tensor<1x1xf32>
+    // CHECK: %[[V:.*]] = hip.gemm(%[[CTX]]) ins(%[[Z]], %{{.*}} : tensor<1x1xf32>, tensor<4x1xf32>) outs(%{{.*}} : tensor<1x4xf32>)
+    // CHECK: hip.add(%[[CTX]]) ins(%[[P0]], %[[V]] : tensor<?x4xf32>, tensor<1x4xf32>)
+    return %y : tensor<2x1x?x1xf32>
+  }
+
+  // The same with a constant R that holds a NaN.
+  func.func @test_lstm_zero_state_nonfinite_r_dynamic_batch(
+      %x: tensor<2x?x2xf32>) -> tensor<2x1x?x1xf32> {
+    // CHECK-LABEL: func.func @test_lstm_zero_state_nonfinite_r_dynamic_batch
+    // CHECK-SAME: (%[[CTX:.*]]: !hip.context,
+    %w = "onnx.Constant"() {value = dense<1.0> : tensor<1x4x2xf32>} : () -> tensor<1x4x2xf32>
+    %r = "onnx.Constant"() {value = dense<[[[0.1], [0x7FC00000], [0.3], [0.4]]]> : tensor<1x4x1xf32>} : () -> tensor<1x4x1xf32>
+    %y, %yh, %yc = "onnx.LSTM"(%x, %w, %r) {hidden_size = 1 : si64}
+        : (tensor<2x?x2xf32>, tensor<1x4x2xf32>, tensor<1x4x1xf32>)
+        -> (tensor<2x1x?x1xf32>, none, none)
+
+    // CHECK: %[[R:.*]] = hip.constant {{.*}}value = dense<{{\[\[}}1.000000e-01], [0x7FC00000], {{.*}} : tensor<4x1xf32>
+    // CHECK: %[[Z:.*]] = hip.constant {{.*}}value = dense<0.000000e+00> : tensor<1x1xf32>
+    // CHECK: %[[V:.*]] = hip.gemm(%[[CTX]]) ins(%[[Z]], %[[R]] : tensor<1x1xf32>, tensor<4x1xf32>) outs(%{{.*}} : tensor<1x4xf32>)
+    // CHECK: hip.add(%[[CTX]]) ins(%{{.*}}, %[[V]] : tensor<?x4xf32>, tensor<1x4xf32>)
+    return %y : tensor<2x1x?x1xf32>
+  }
+
   // The same initial states for two directions. Their leading extent is the
   // direction count, so each direction is a view of them even though the type
   // does not say so.
