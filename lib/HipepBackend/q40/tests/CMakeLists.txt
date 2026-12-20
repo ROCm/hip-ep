@@ -21,6 +21,35 @@ if(HIPEP_Q40_HOST_TESTS_ONLY)
     target_compile_options(test-q40-cache PRIVATE -UNDEBUG)
   endif()
   add_test(NAME Q40CacheState COMMAND test-q40-cache)
+
+  # Q8_0 / Q4_K block code (matmul_nbits_ggml_formats.h) under an emulation of
+  # the converters' and the affine consumer's indexing, against the GGML
+  # equations. Point HIPEP_GGML_REFERENCE_DIR at a llama.cpp checkout to also
+  # link its ggml-quants.c dequantizers; otherwise a transcription is used.
+  set(HIPEP_GGML_REFERENCE_DIR "" CACHE PATH "llama.cpp source root (optional)")
+  add_executable(test-prepared-format-reference
+    prepared_format_reference_test.cpp)
+  target_compile_features(test-prepared-format-reference PRIVATE cxx_std_17)
+  target_include_directories(test-prepared-format-reference PRIVATE
+    "${_root}/lib/Runtime/Kernels/hip")
+  target_link_libraries(test-prepared-format-reference PRIVATE Threads::Threads)
+  if(HIPEP_GGML_REFERENCE_DIR)
+    enable_language(C)
+    add_library(hipep_ggml_reference STATIC
+      "${HIPEP_GGML_REFERENCE_DIR}/ggml/src/ggml-quants.c")
+    target_include_directories(hipep_ggml_reference PRIVATE
+      "${HIPEP_GGML_REFERENCE_DIR}/ggml/include"
+      "${HIPEP_GGML_REFERENCE_DIR}/ggml/src")
+    target_link_libraries(test-prepared-format-reference PRIVATE
+      hipep_ggml_reference)
+    target_compile_definitions(test-prepared-format-reference PRIVATE
+      HIPEP_HAVE_GGML_REFERENCE)
+    if(NOT MSVC)
+      target_link_libraries(test-prepared-format-reference PRIVATE m)
+    endif()
+  endif()
+  add_test(NAME PreparedFormatReference
+    COMMAND test-prepared-format-reference)
 else()
   find_package(hip CONFIG REQUIRED)
   find_package(hipep_backend CONFIG REQUIRED)
@@ -29,5 +58,11 @@ else()
   target_include_directories(test-hipep-q40 PRIVATE
     "${_root}/lib/Runtime/Kernels/unit_test/common")
   target_link_libraries(test-hipep-q40 PRIVATE
+    hipep_backend::hipep_backend hip::host)
+  add_executable(test-hipep-prepared-formats backend_prepared_formats_test.cpp)
+  target_compile_features(test-hipep-prepared-formats PRIVATE cxx_std_17)
+  target_include_directories(test-hipep-prepared-formats PRIVATE
+    "${_root}/lib/Runtime/Kernels/unit_test/common")
+  target_link_libraries(test-hipep-prepared-formats PRIVATE
     hipep_backend::hipep_backend hip::host)
 endif()

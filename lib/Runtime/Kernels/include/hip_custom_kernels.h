@@ -3407,17 +3407,41 @@ HIP_KERNEL_API void hip_matmul_nbits_dequant_b_fp16(
  *     hip_matmul_nbits on the result computes with exactly the weights the
  *     source defines; its FP32 entry narrows A and Y through FP16 as for any
  *     other MatMulNBits weight.
+ *   HIP_MATMUL_NBITS_SRC_GGML_Q8_0
+ *     GGML Q8_0: 32 weights per 34-byte block {uint16 d (raw FP16); int8
+ *     qs[32]}, w = d * qs. K must be a multiple of 32. Result: bits = 8,
+ *     block_size = 32, no zero_points (default 128):
+ *       B      [N, K] uint8, qs + 128 (the sign bit flipped; all 256 codes);
+ *       scales [N, K/32] FP16, the raw bits of d, unchanged.
+ *     d * ((qs + 128) - 128) is the source weight exactly.
+ *   HIP_MATMUL_NBITS_SRC_GGML_Q4_K
+ *     GGML Q4_K: 256 weights per 144-byte superblock {uint16 d, dmin (raw
+ *     FP16); uint8 scales[12] (eight 6-bit scale and eight 6-bit min codes,
+ *     get_scale_min_k4); uint8 qs[128]}; 32-weight subgroup g uses
+ *     w = (d * sc_g) * q - dmin * mn_g, its 4-bit codes the low (g even) or
+ *     high (g odd) nibbles of qs[32 (g/2) .. 32 (g/2) + 31]. K must be a
+ *     multiple of 256 and the source 4-byte aligned. Result: bits = 4,
+ *     block_size = 32, no zero_points (default 8), plus affine records:
+ *       B      [N, K/32, 16] uint8, the codes in the bits=4 layout, unchanged;
+ *       scales [N, K/32] FP16, S16_g = RN(fp32(d) * sc_g);
+ *       affine [N, K/256, 16] uint8, each superblock's 16 header bytes
+ *              {d, dmin, scales[12]} unchanged (see
+ *              hip_matmul_nbits_prepack_affine_bytes).
+ *     B and scales alone are NOT the weight: hip_matmul_nbits on them gives
+ *     sum A * S16 * (q - 8); the offsets O_g = -dmin * mn_g and the 8 * S16_g
+ *     term depend on A and are added per call by
+ *     hip_matmul_nbits_affine_epilogue. The only weight-side rounding is
+ *     S16 = RN(d * sc) (|S - S16| <= 2^-11 |S|, or 2^-25 when subnormal);
+ *     columns where some S16 is not finite are recomputed by the epilogue
+ *     from the source equation.
  *
- * Other values, including the K-quants, are rejected with
- * HIP_MATMUL_NBITS_PREPACK_UNSUPPORTED. A K-quant's hierarchical scales (and
- * minimums) map onto MatMulNBits scales and zero points exactly only under
- * value-dependent conditions -- for example, each effective sub-block scale
- * must be exact in FP16 and any minimum an in-range integer multiple of it --
- * not unconditionally, so they are not offered here and keep their native
- * kquant path.
+ * Other values, including the other K-quants, are rejected with
+ * HIP_MATMUL_NBITS_PREPACK_UNSUPPORTED and keep their native kquant path. A
+ * K-quant's offsets cannot in general become MatMulNBits zero points (the
+ * zero point -O/S is undefined for S = 0 and need not be finite or exact in
+ * FP16), which is why Q4_K carries them as affine records instead.
  * A new format adds an enumerator, its geometry in
- * hip_matmul_nbits_prepack_query and its kernel; the entry points and the
- * layout record stay as they are.
+ * hip_matmul_nbits_prepack_query and its kernel.
  *
  * hip_matmul_nbits_prepack_query (host only, no HIP call) validates the format
  * and shape and fills *layout with the hip_matmul_nbits parameters and the
@@ -3431,9 +3455,14 @@ HIP_KERNEL_API void hip_matmul_nbits_dequant_b_fp16(
  * query's counts; only those counts are read or written. Requirements:
  *   - src, B and scales non-NULL (unless the shape is empty, when nothing is
  *     launched and the pointers are not inspected);
- *   - src and scales 2-byte aligned, B 4-byte aligned (device allocations,
- *     which hip_matmul_nbits expects anyway, satisfy all of these);
+ *   - src and scales 2-byte aligned (Q4_K: 4-byte), B and affine 4-byte
+ *     aligned (device allocations, which hip_matmul_nbits expects anyway,
+ *     satisfy all of these);
  *   - zero_points NULL and zero_points_bytes 0 when layout.zp_elem_size is 0;
+ *   - affine non-NULL with at least hip_matmul_nbits_prepack_affine_bytes
+ *     bytes for a format that has affine records (hip_matmul_nbits_prepack_ex
+ *     only; hip_matmul_nbits_prepack passes none, so it rejects Q4_K), NULL
+ *     and 0 bytes otherwise;
  *   - the source range and every output range mutually disjoint;
  *   - the kernel's grid fits HIP's limit (well beyond any real weight).
  * The checks are host side; nothing is launched when one fails.
@@ -3448,6 +3477,8 @@ HIP_KERNEL_API void hip_matmul_nbits_dequant_b_fp16(
 
 typedef enum hip_matmul_nbits_src_format_t {
     HIP_MATMUL_NBITS_SRC_GGML_Q4_0 = 1,
+    HIP_MATMUL_NBITS_SRC_GGML_Q8_0 = 2,
+    HIP_MATMUL_NBITS_SRC_GGML_Q4_K = 3,
 } hip_matmul_nbits_src_format_t;
 
 typedef enum hip_matmul_nbits_prepack_status_t {
@@ -3482,6 +3513,50 @@ HIP_MATMUL_NBITS_PREPACK_API int hip_matmul_nbits_prepack(
     void* B, size_t b_bytes,
     void* scales, size_t scales_bytes,
     void* zero_points, size_t zero_points_bytes);
+
+/* Byte count of the affine records of `format` for an N x K weight (0 for a
+ * format without them); same validation as hip_matmul_nbits_prepack_query. */
+HIP_MATMUL_NBITS_PREPACK_API int hip_matmul_nbits_prepack_affine_bytes(
+    int format, int64_t N, int64_t K, size_t* affine_bytes);
+
+/* hip_matmul_nbits_prepack plus the affine output (required for Q4_K). */
+HIP_MATMUL_NBITS_PREPACK_API int hip_matmul_nbits_prepack_ex(
+    void* stream, int format, int64_t N, int64_t K,
+    const void* src, size_t src_bytes,
+    void* B, size_t b_bytes,
+    void* scales, size_t scales_bytes,
+    void* zero_points, size_t zero_points_bytes,
+    void* affine, size_t affine_bytes);
+
+/* -------------------------------------------------------------------------
+ * The per-call affine term of a prepared GGML Q4_K weight, around the
+ * unchanged hip_matmul_nbits(A16, B, S16, zero_points = NULL, bits 4,
+ * block 32, fp16) product. Both replace the FP32<->FP16 casts the FP32 adapter
+ * performs anyway, so the affine term adds no launch.
+ *
+ * hip_matmul_nbits_affine_prologue: A fp32 [M, K] (4-byte aligned, K a
+ *   multiple of 32) -> A16 fp16 [M, K] (round to nearest, as hip_cast) and
+ *   asum fp32 [M, K/32], asum[m, g] = sum of A[m, 32g .. 32g + 31] in a fixed
+ *   order. A16 and asum 4-byte aligned.
+ *
+ * hip_matmul_nbits_affine_epilogue: out fp32 [M, N] =
+ *   fp32(y16[m, n]) + sum_g C[n, g] * asum[m, g], C = O + 8 * S16 decoded from
+ *   `affine` with the converter's S16 rule. A column with a non-finite S16 is
+ *   recomputed as sum_k A[m, k] * (d * sc * q - dmin * mn) from `B`, `affine`
+ *   and the fp32 A, ignoring y16. Sums run in a fixed order (deterministic).
+ *   format must be HIP_MATMUL_NBITS_SRC_GGML_Q4_K; K a multiple of 256.
+ *
+ * Both enqueue on `stream`, allocate nothing and return 0, or
+ * HIP_MATMUL_NBITS_PREPACK_INVALID_ARGUMENT / _HIP_ERROR.
+ * ------------------------------------------------------------------------- */
+HIP_MATMUL_NBITS_PREPACK_API int hip_matmul_nbits_affine_prologue(
+    void* stream, const float* A, void* A16, float* asum, int64_t M,
+    int64_t K);
+
+HIP_MATMUL_NBITS_PREPACK_API int hip_matmul_nbits_affine_epilogue(
+    void* stream, int format, const void* y16, const void* B,
+    const void* affine, const float* A, const float* asum, float* out,
+    int64_t M, int64_t N, int64_t K);
 
 /* -------------------------------------------------------------------------
  * int4 row-stride padding and stride-aware WMMA dispatch.

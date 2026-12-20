@@ -13,7 +13,8 @@
 namespace hipep_backend {
 
 // Fixed model weights are shared across a backend's compiled graph states.
-// Original GGML storage is never modified or freed by this cache.
+// Original GGML storage is never modified or freed by this cache. Q4_0 (the
+// original route), Q8_0 and Q4_K weights are prepared once for MatMulNBits.
 class Q40Cache {
 public:
   struct Stats {
@@ -21,6 +22,7 @@ public:
     uint64_t reuses = 0;
     size_t weights = 0;
     size_t replacement_bytes = 0;
+    uint64_t declines = 0; // Q8_0 / Q4_K calls left to the native path
   };
   explicit Q40Cache(int device);
   ~Q40Cache();
@@ -34,6 +36,8 @@ private:
   std::unique_ptr<Impl> impl_;
   static int invoke(void *, void *, const float *, const void *, float *,
                     int64_t, int64_t, int64_t);
+  static int invokeFormat(void *, void *, int64_t, const float *, const void *,
+                          float *, int64_t, int64_t, int64_t);
 };
 
 } // namespace hipep_backend

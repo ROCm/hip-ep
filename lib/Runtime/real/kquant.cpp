@@ -1007,6 +1007,19 @@ int wrap_kquant_matmul(RuntimeState *state, const float *activation,
                                         activation, packedWeights, output, rows,
                                         N, K);
     }
+    if ((mappedFormat == HIP_KQUANT_FORMAT_Q8_0 ||
+         mappedFormat == HIP_KQUANT_FORMAT_Q4_K) &&
+        state->ggml_q40_runner.run_format) {
+      int64_t rows = 0;
+      if (!hipdnn_ep::kquant::checkedMultiply(M, batchCount, rows))
+        return -1;
+      const int status = state->ggml_q40_runner.run_format(
+          state->ggml_q40_runner.owner, stream, mappedFormat, activation,
+          packedWeights, output, rows, N, K);
+      // Declined: nothing was enqueued; the native product below runs.
+      if (status != HIP_GGML_PREPARED_DECLINED)
+        return status;
+    }
     void *q8Scratch = nullptr;
     size_t q8DataBytes = 0;
     size_t packedWeightBytes = 0;

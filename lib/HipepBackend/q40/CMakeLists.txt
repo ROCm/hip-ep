@@ -26,9 +26,12 @@ endif()
 if(NOT TARGET custom_kernels_gfx11-generic)
   message(FATAL_ERROR "Q4_0 preparation requires the gfx11-generic kernel target")
 endif()
+# GGML Q4_0/Q8_0/Q4_K converters and the Q4_K per-call affine term.
 hip_add_library(hipep_q40_prepack STATIC
   "${_q40_root}/lib/Runtime/Kernels/hip/matmul_nbits_prepack_kernel.hip"
+  "${_q40_root}/lib/Runtime/Kernels/hip/matmul_nbits_affine_kernel.hip"
   INCLUDE_DIRECTORIES "${_q40_root}/lib/Runtime/Kernels/include"
+    "${_q40_root}/lib/Runtime/Kernels/hip"
   COMPILE_OPTIONS -DHIP_KERNEL_API=
   OFFLOAD_ARCHS gfx11-generic)
 set_target_properties(hipep_q40_prepack PROPERTIES POSITION_INDEPENDENT_CODE ON)

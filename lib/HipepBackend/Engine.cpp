@@ -413,7 +413,9 @@ Engine::Engine(int device, const char *cacheDir) : device_(device) {
   if (known && std::strncmp(properties.gcnArchName, "gfx1151", 7) == 0 &&
       (properties.gcnArchName[7] == '\0' || properties.gcnArchName[7] == ':')) {
     q40Cache_ = std::make_shared<Q40Cache>(device);
-    cacheDir_ = (fs::path(cacheDir_) / "q40-matmul-nbits-v1").string();
+    // v2: Q8_0 and Q4_K products also compile for the prepared cache.
+    cacheDir_ =
+        (fs::path(cacheDir_) / "ggml-prepared-matmul-nbits-v2").string();
   }
 #endif
   std::error_code ec;
@@ -1112,13 +1114,13 @@ std::shared_ptr<Compiled> Engine::load(const std::string &directory,
         code->jit->get_method<int, void *, const hipdnn_ggml_q40_runner *>(
             abi::kSetGgmlQ40Runner);
     if (!attach) {
-      error = "the runtime lacks the GGML Q4_0 preparation hook";
+      error = "the runtime lacks the GGML prepared-weight hook";
       return nullptr;
     }
     code->q40Cache = q40Cache_;
     const auto runner = q40Cache_->runner();
     if (attach(code->state, &runner) != 0) {
-      error = "cannot attach the GGML Q4_0 weight cache";
+      error = "cannot attach the GGML prepared-weight cache";
       return nullptr;
     }
   }

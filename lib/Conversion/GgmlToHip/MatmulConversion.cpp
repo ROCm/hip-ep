@@ -146,6 +146,15 @@ static FailureOr<Value> createQ8Activation(PatternRewriter &rewriter,
   return quantize.getResultTensors().front();
 }
 
+/// Formats the GGML backend's prepared-weight cache converts once and
+/// multiplies with MatMulNBits (Q4_0 bits=4, Q8_0 bits=8, Q4_K bits=4 plus a
+/// per-call affine term). Every other format, Q5_1 included, keeps the
+/// native kquant products.
+static bool isPreparedMatmulNbitsFormat(kquant::Format format) {
+  return format == kquant::Format::Q4_0 || format == kquant::Format::Q8_0 ||
+         format == kquant::Format::Q4_K;
+}
+
 /// `op` as the native kernels multiply by a packed weight: its bytes
 /// `packed` of `format`, K by N.
 static LogicalResult packedMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
@@ -154,7 +163,10 @@ static LogicalResult packedMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
                                   int64_t n) {
   auto resultType = cast<RankedTensorType>(op.getResult().getType());
   auto module = op->getParentOfType<ModuleOp>();
-  if (format.format == kquant::Format::Q4_0 && module &&
+  // A product the prepared cache takes keeps its F32 activation: no Q8_1
+  // quantization, and (by the marker) none of the Q8_1 fusions. The runtime
+  // computes it natively from the same F32 operands if the cache declines.
+  if (isPreparedMatmulNbitsFormat(format.format) && module &&
       module->hasAttr(HIP_GGML_Q40_MATMUL_NBITS_ATTR) &&
       op.getPrecision() == ggml::ComputePrecision::Default &&
       op.getHint() == 0) {
@@ -165,7 +177,7 @@ static LogicalResult packedMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
     auto matmul = KQuantMatmulOp::create(
         rewriter, op.getLoc(), context, input, packed, init,
         rewriter.getI64IntegerAttr(k), rewriter.getI64IntegerAttr(n),
-        rewriter.getStringAttr("q4_0"));
+        rewriter.getStringAttr(kquant::getFormatName(format.format)));
     matmul->setAttr(HIP_GGML_Q40_MATMUL_NBITS_ATTR, rewriter.getUnitAttr());
     rewriter.replaceOp(op, matmul.getResultTensors());
     return success();
