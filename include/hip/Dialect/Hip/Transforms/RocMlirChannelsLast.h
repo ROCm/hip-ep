@@ -129,7 +129,7 @@ struct RocMlirChannelsLastOptions {
 // The edges hip-rocmlir-channels-last would rewrite in \p module at
 // \p minSpatial, in the order it rewrites them. Each is decided on the module
 // as it is, so any subset of them can be rewritten.
-llvm::SmallVector<RocMlirChannelsLastEdge>
+llvm::SmallVector<RocMlirChannelsLastEdge, 0>
 findRocMlirChannelsLastEdges(ModuleOp module, int64_t minSpatial,
                              const RocMlirChannelsLastOptions &options);
 

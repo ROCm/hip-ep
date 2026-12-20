@@ -90,7 +90,7 @@ LogicalResult runRocMlirFusionWithChannelsLastGate(
   }
 
   auto start = std::chrono::steady_clock::now();
-  SmallVector<RocMlirChannelsLastEdge> edges =
+  SmallVector<RocMlirChannelsLastEdge, 0> edges =
       findRocMlirChannelsLastEdges(module, minSpatial, layoutOptions);
   result.edges = edges.size();
   if (edges.empty()) {

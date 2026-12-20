@@ -207,7 +207,7 @@ struct SplitConvOverConcatPass
       ChannelConcat concat;
       bool winogradForm;
     };
-    SmallVector<Candidate> candidates;
+    SmallVector<Candidate, 0> candidates;
     if (split)
       getOperation().walk([&](ConvOp conv) {
         bool winogradForm = false;

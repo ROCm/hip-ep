@@ -372,12 +372,12 @@ using Producer = std::pair<Operation *, unsigned>;
 // carriers whose result is in the set, and every carrier in the set reads a
 // tensor of the set. Found by removing tensors that break the rule until none
 // does.
-SmallVector<Producer>
+SmallVector<Producer, 0>
 qualifyingResults(ModuleOp module, int64_t minSpatial,
                   const RocMlirChannelsLastOptions &options,
                   llvm::function_ref<bool(Operation *, unsigned)> allowed,
                   llvm::raw_ostream *log = nullptr) {
-  SmallVector<Producer> chosen;
+  SmallVector<Producer, 0> chosen;
   if (minSpatial <= 0)
     return chosen;
   auto mainGraph = module.lookupSymbol<func::FuncOp>("main_graph");
@@ -873,10 +873,10 @@ public:
 
 } // namespace
 
-SmallVector<RocMlirChannelsLastEdge>
+SmallVector<RocMlirChannelsLastEdge, 0>
 findRocMlirChannelsLastEdges(ModuleOp module, int64_t minSpatial,
                              const RocMlirChannelsLastOptions &options) {
-  SmallVector<RocMlirChannelsLastEdge> edges;
+  SmallVector<RocMlirChannelsLastEdge, 0> edges;
   for (auto [producer, index] :
        qualifyingResults(module, minSpatial, options, nullptr))
     edges.push_back(describe(producer, index));
@@ -893,10 +893,10 @@ SmallVector<std::string> applyRocMlirChannelsLast(
   auto allowed = [&](Operation *producer, unsigned index) {
     return keep(describe(producer, index));
   };
-  SmallVector<Producer> chosen =
+  SmallVector<Producer, 0> chosen =
       qualifyingResults(module, minSpatial, options, allowed,
                         options.verbose ? &llvm::errs() : nullptr);
-  SmallVector<NhwcArgument> nhwcArguments;
+  SmallVector<NhwcArgument, 0> nhwcArguments;
   llvm::DenseMap<Operation *, ConstantOp> padCopies;
   for (auto [producer, index] : chosen)
     rewrite(producer, index, options.commuteViews, nhwcArguments, padCopies);

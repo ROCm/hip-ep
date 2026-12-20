@@ -357,7 +357,7 @@ struct MergeConvAddPass : public impl::MergeConvAddPassBase<MergeConvAddPass> {
   }
 
   void runOnOperation() override {
-    SmallVector<Site> sites;
+    SmallVector<Site, 0> sites;
     getOperation().walk([&](AddOp add) {
       const char *refusal = nullptr;
       std::optional<Site> site = match(add, refusal);
