@@ -67,8 +67,8 @@ def SimplifyOnnxPass : Pass<"simplify-onnx", "mlir::ModuleOp"> {
           changes the produced sequence), an f64 Floor/Ceil/Round/Sign/Mod
           (rounding can flip integer or zero boundaries), an op that touches
           f64 produces an integer or BOOL result (rounding can change a cast,
-          comparison, or index; onnx.Shape, onnx.Size, and exact-in-f32
-          ArgMax/ArgMin inputs are exempt), an f64 constant would overflow to
+          comparison, or index; onnx.Shape, onnx.Size, and consumers whose f64
+          operands are proven exact in f32 are exempt), an f64 constant would overflow to
           infinity or underflow to 0 in f32, or it casts an integer wider than
           24 bits to f64 (f32 cannot represent all such integers), so no
           caller/callee type mismatch can result.

@@ -37,6 +37,7 @@
 
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallVector.h"
@@ -196,8 +197,7 @@ static bool isShapeOnly(llvm::StringRef opName) {
 // rounding before the op can flip the result even though the output is float.
 static bool isBoundarySensitiveOp(llvm::StringRef opName) {
   return opName == "onnx.Floor" || opName == "onnx.Ceil" ||
-         opName == "onnx.Round" || opName == "onnx.Sign" ||
-         opName == "onnx.Mod";
+         opName == "onnx.Round" || opName == "onnx.Sign";
 }
 
 static bool isExactF32Value(const llvm::APFloat &value) {
@@ -223,43 +223,81 @@ static bool isExactF32Constant(mlir::Value v) {
              : llvm::all_of(dense.getValues<llvm::APFloat>(), isExactF32Value);
 }
 
-static bool isExactF32CastFromNarrow(mlir::Value v) {
+static bool isCastFromF16(mlir::Value v) {
   mlir::Operation *def = v.getDefiningOp();
   if (!def || def->getName().getStringRef() != "onnx.Cast" ||
       def->getNumOperands() < 1)
     return false;
   auto inTy = mlir::dyn_cast<mlir::TensorType>(def->getOperand(0).getType());
-  if (!inTy)
-    return false;
-  mlir::Type elem = inTy.getElementType();
-  if (elem.isF16() || elem.isBF16())
-    return true;
-  if (auto intTy = mlir::dyn_cast<mlir::IntegerType>(elem))
-    return intTy.getWidth() <= 24;
-  return false;
+  return inTy && inTy.getElementType().isF16();
 }
 
-// Allow ArgMax/ArgMin on f64 when the input comes directly from a narrower
-// exact-in-f32 cast, optionally shifted by an exact-in-f32 constant (e.g. a
-// mask offset like [-500, 0, 0, 0] added to fp16 logits).
-static bool isExactF32ArgMax(mlir::Operation *op) {
-  llvm::StringRef name = op->getName().getStringRef();
-  if ((name != "onnx.ArgMax" && name != "onnx.ArgMin") ||
-      op->getNumOperands() < 1)
-    return false;
-  mlir::Value input = op->getOperand(0);
-  if (isExactF32CastFromNarrow(input))
+static bool isValuePreservingOp(llvm::StringRef opName) {
+  return opName == "onnx.Identity" || opName == "onnx.Reshape" ||
+         opName == "onnx.Transpose" || opName == "onnx.Squeeze" ||
+         opName == "onnx.Unsqueeze" || opName == "onnx.Flatten" ||
+         opName == "onnx.Slice" || opName == "onnx.Gather" ||
+         opName == "onnx.GatherND" || opName == "onnx.GatherElements" ||
+         opName == "onnx.Concat" || opName == "onnx.Split" ||
+         opName == "onnx.Expand" || opName == "onnx.Tile" ||
+         opName == "onnx.Pad" || opName == "onnx.Clip" ||
+         opName == "onnx.Min" || opName == "onnx.Max" ||
+         opName == "onnx.Where" || opName == "onnx.Neg" || opName == "onnx.Abs";
+}
+
+// True when an f64 SSA value is guaranteed to hold values that are exact in
+// f32, so demoting it does not change any bit of its value. Used to allow
+// non-arithmetic consumers (ArgMax, TopK, NonZero, comparisons, casts, etc.)
+// whose output would otherwise be sensitive to f32 rounding.
+static bool isExactInF32(mlir::Value v,
+                         llvm::DenseMap<mlir::Value, bool> &memo) {
+  if (!isF64Tensor(v.getType()))
     return true;
-  mlir::Operation *def = input.getDefiningOp();
-  if (!def ||
-      (def->getName().getStringRef() != "onnx.Add" &&
-       def->getName().getStringRef() != "onnx.Sub") ||
-      def->getNumOperands() != 2)
+  if (auto it = memo.find(v); it != memo.end())
+    return it->second;
+  // Insert false first to break any hypothetical cycle.
+  memo[v] = false;
+
+  mlir::Operation *def = v.getDefiningOp();
+  if (!def)
     return false;
-  mlir::Value lhs = def->getOperand(0);
-  mlir::Value rhs = def->getOperand(1);
-  return (isExactF32CastFromNarrow(lhs) && isExactF32Constant(rhs)) ||
-         (isExactF32CastFromNarrow(rhs) && isExactF32Constant(lhs));
+  llvm::StringRef name = def->getName().getStringRef();
+
+  bool exact = false;
+  if (name == "onnx.Cast" && def->getNumOperands() >= 1) {
+    if (auto inTy =
+            mlir::dyn_cast<mlir::TensorType>(def->getOperand(0).getType())) {
+      mlir::Type elem = inTy.getElementType();
+      if (elem.isF16() || elem.isBF16() || elem.isF32())
+        exact = true;
+      else if (auto intTy = mlir::dyn_cast<mlir::IntegerType>(elem))
+        exact = intTy.getWidth() <= 24;
+    }
+  } else if (name == "onnx.Constant") {
+    exact = isExactF32Constant(v);
+  } else if (isValuePreservingOp(name)) {
+    exact = llvm::all_of(def->getOperands(), [&](mlir::Value operand) {
+      return isExactInF32(operand, memo);
+    });
+  } else if ((name == "onnx.Add" || name == "onnx.Sub") &&
+             def->getNumOperands() == 2) {
+    // An f16 value shifted by an exact-in-f32 constant (e.g. mask offset
+    // [-500, 0, 0, 0] added to fp16 logits) is exact in f32.
+    mlir::Value lhs = def->getOperand(0);
+    mlir::Value rhs = def->getOperand(1);
+    exact = (isCastFromF16(lhs) && isExactF32Constant(rhs)) ||
+            (isCastFromF16(rhs) && isExactF32Constant(lhs));
+  }
+
+  memo[v] = exact;
+  return exact;
+}
+
+static bool allF64OperandsExactInF32(mlir::Operation *op,
+                                     llvm::DenseMap<mlir::Value, bool> &memo) {
+  return llvm::all_of(op->getOperands(), [&](mlir::Value operand) {
+    return isExactInF32(operand, memo);
+  });
 }
 
 static bool canDemoteF64(mlir::func::FuncOp funcOp) {
@@ -275,6 +313,7 @@ static bool canDemoteF64(mlir::func::FuncOp funcOp) {
 
   bool sawF64 = false;
   bool blocked = false;
+  llvm::DenseMap<mlir::Value, bool> exactF32Memo;
   funcOp.walk([&](mlir::Operation *op) {
     if (op == funcOp.getOperation())
       return;
@@ -283,27 +322,30 @@ static bool canDemoteF64(mlir::func::FuncOp funcOp) {
     if (!touchesF64(op))
       return;
     sawF64 = true;
-    if (!op->getName().getStringRef().starts_with("onnx.") ||
-        op->getNumRegions() != 0)
+    llvm::StringRef opName = op->getName().getStringRef();
+    if (!opName.starts_with("onnx.") || op->getNumRegions() != 0)
       blocked = true;
-    // Rounding can change the number of Range or NonZero output elements,
-    // so preserve f64 for these data-dependent shape operations.
-    if (op->getName().getStringRef() == "onnx.Range" ||
-        op->getName().getStringRef() == "onnx.NonZero")
+    // Range and Mod perform arithmetic that can diverge in f32 even on exact
+    // f32 inputs (e.g. Range(16777216, 16777220, 1)).
+    if (opName == "onnx.Range" || opName == "onnx.Mod")
       blocked = true;
-    if (isBoundarySensitiveOp(op->getName().getStringRef()))
+    if (isBoundarySensitiveOp(opName) &&
+        !allF64OperandsExactInF32(op, exactF32Memo))
       blocked = true;
     // Rounding to f32 can change an integer or BOOL result even when the f64
     // values are distinct: a cast can cross an integer boundary (1.99999999
     // becomes 2.0), a comparison of 16777216 and 16777217 becomes equal, and a
     // tiny nonzero constant underflows to 0 before NonZero, ArgMax or a BOOL
-    // mask. Keep such functions at f64.
-    if (hasIntegerElement(op->getResultTypes()) &&
-        !isShapeOnly(op->getName().getStringRef()) && !isExactF32ArgMax(op))
+    // mask. Keep such functions at f64 unless all f64 operands are proven
+    // exact in f32.
+    if (hasIntegerElement(op->getResultTypes()) && !isShapeOnly(opName) &&
+        !allF64OperandsExactInF32(op, exactF32Memo))
       blocked = true;
-    // Only casts to a float type may be demoted.
-    if (op->getName().getStringRef() == "onnx.Cast" &&
-        llvm::any_of(op->getOperandTypes(), isF64Tensor)) {
+    // Only casts to a float type may be demoted, unless the f64 input is
+    // already exact in f32.
+    if (opName == "onnx.Cast" &&
+        llvm::any_of(op->getOperandTypes(), isF64Tensor) &&
+        !allF64OperandsExactInF32(op, exactF32Memo)) {
       auto to = op->getAttrOfType<mlir::IntegerAttr>("to");
       auto toType = op->getAttrOfType<mlir::TypeAttr>("to");
       // ONNX TensorProto::FLOAT, FLOAT16, DOUBLE and BFLOAT16.

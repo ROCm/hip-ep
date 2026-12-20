@@ -408,9 +408,11 @@ module {
   // Case 19: Floor, Ceil, Round, Sign, and Mod jump at integer or zero
   // boundaries, so f32 rounding before them can flip the result. Keep f64.
   // -------------------------------------------------------------------------
-  func.func @keep_f64_floor(%x: tensor<4xf32>) -> tensor<4xf32> {
-    %d = "onnx.Cast"(%x) {to = 11 : si64} : (tensor<4xf32>) -> tensor<4xf64>
-    %fl = "onnx.Floor"(%d) : (tensor<4xf64>) -> tensor<4xf64>
+  func.func @keep_f64_floor(%x: tensor<4xf32>, %y: tensor<4xf32>) -> tensor<4xf32> {
+    %dx = "onnx.Cast"(%x) {to = 11 : si64} : (tensor<4xf32>) -> tensor<4xf64>
+    %dy = "onnx.Cast"(%y) {to = 11 : si64} : (tensor<4xf32>) -> tensor<4xf64>
+    %q = "onnx.Div"(%dx, %dy) : (tensor<4xf64>, tensor<4xf64>) -> tensor<4xf64>
+    %fl = "onnx.Floor"(%q) : (tensor<4xf64>) -> tensor<4xf64>
     %f = "onnx.Cast"(%fl) {to = 1 : si64} : (tensor<4xf64>) -> tensor<4xf32>
     return %f : tensor<4xf32>
   }
@@ -418,9 +420,11 @@ module {
   // CHECK-LABEL: func.func @keep_f64_floor
   // CHECK: "onnx.Floor"(%{{.*}}) : (tensor<4xf64>) -> tensor<4xf64>
 
-  func.func @keep_f64_sign(%x: tensor<4xf32>) -> tensor<4xf32> {
-    %d = "onnx.Cast"(%x) {to = 11 : si64} : (tensor<4xf32>) -> tensor<4xf64>
-    %s = "onnx.Sign"(%d) : (tensor<4xf64>) -> tensor<4xf64>
+  func.func @keep_f64_sign(%x: tensor<4xf32>, %y: tensor<4xf32>) -> tensor<4xf32> {
+    %dx = "onnx.Cast"(%x) {to = 11 : si64} : (tensor<4xf32>) -> tensor<4xf64>
+    %dy = "onnx.Cast"(%y) {to = 11 : si64} : (tensor<4xf32>) -> tensor<4xf64>
+    %s0 = "onnx.Sub"(%dx, %dy) : (tensor<4xf64>, tensor<4xf64>) -> tensor<4xf64>
+    %s = "onnx.Sign"(%s0) : (tensor<4xf64>) -> tensor<4xf64>
     %f = "onnx.Cast"(%s) {to = 1 : si64} : (tensor<4xf64>) -> tensor<4xf32>
     return %f : tensor<4xf32>
   }
