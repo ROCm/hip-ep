@@ -84,4 +84,62 @@ def Ggml_SortOrder : Ggml_GgmlEnum<
   let genSpecializedAttr = 0;
 }
 
+def Ggml_UnaryKindAbs :
+    Ggml_EnumCase<"Abs", 0, "abs", "GGML_UNARY_OP_ABS", 0>;
+def Ggml_UnaryKindSign :
+    Ggml_EnumCase<"Sign", 1, "sign", "GGML_UNARY_OP_SGN", 1>;
+def Ggml_UnaryKindNegate :
+    Ggml_EnumCase<"Negate", 2, "negate", "GGML_UNARY_OP_NEG", 2>;
+def Ggml_UnaryKindStep :
+    Ggml_EnumCase<"Step", 3, "step", "GGML_UNARY_OP_STEP", 3>;
+def Ggml_UnaryKindTanh :
+    Ggml_EnumCase<"Tanh", 4, "tanh", "GGML_UNARY_OP_TANH", 4>;
+def Ggml_UnaryKindElu :
+    Ggml_EnumCase<"Elu", 5, "elu", "GGML_UNARY_OP_ELU", 5>;
+def Ggml_UnaryKindRelu :
+    Ggml_EnumCase<"Relu", 6, "relu", "GGML_UNARY_OP_RELU", 6>;
+def Ggml_UnaryKindSigmoid :
+    Ggml_EnumCase<"Sigmoid", 7, "sigmoid", "GGML_UNARY_OP_SIGMOID", 7>;
+def Ggml_UnaryKindGelu :
+    Ggml_EnumCase<"Gelu", 8, "gelu", "GGML_UNARY_OP_GELU", 8>;
+def Ggml_UnaryKindGeluQuick :
+    Ggml_EnumCase<"GeluQuick", 9, "gelu_quick", "GGML_UNARY_OP_GELU_QUICK", 9>;
+def Ggml_UnaryKindSilu :
+    Ggml_EnumCase<"Silu", 10, "silu", "GGML_UNARY_OP_SILU", 10>;
+def Ggml_UnaryKindHardSwish :
+    Ggml_EnumCase<"HardSwish", 11, "hard_swish", "GGML_UNARY_OP_HARDSWISH", 11>;
+def Ggml_UnaryKindHardSigmoid :
+    Ggml_EnumCase<"HardSigmoid", 12, "hard_sigmoid", "GGML_UNARY_OP_HARDSIGMOID", 12>;
+def Ggml_UnaryKindExp :
+    Ggml_EnumCase<"Exp", 13, "exp", "GGML_UNARY_OP_EXP", 13>;
+def Ggml_UnaryKindExpm1 :
+    Ggml_EnumCase<"Expm1", 14, "expm1", "GGML_UNARY_OP_EXPM1", 14>;
+def Ggml_UnaryKindSoftplus :
+    Ggml_EnumCase<"Softplus", 15, "softplus", "GGML_UNARY_OP_SOFTPLUS", 15>;
+def Ggml_UnaryKindGeluErf :
+    Ggml_EnumCase<"GeluErf", 16, "gelu_erf", "GGML_UNARY_OP_GELU_ERF", 16>;
+def Ggml_UnaryKindFloor :
+    Ggml_EnumCase<"Floor", 18, "floor", "GGML_UNARY_OP_FLOOR", 18>;
+def Ggml_UnaryKindCeil :
+    Ggml_EnumCase<"Ceil", 19, "ceil", "GGML_UNARY_OP_CEIL", 19>;
+def Ggml_UnaryKindRound :
+    Ggml_EnumCase<"Round", 20, "round", "GGML_UNARY_OP_ROUND", 20>;
+def Ggml_UnaryKindTrunc :
+    Ggml_EnumCase<"Trunc", 21, "trunc", "GGML_UNARY_OP_TRUNC", 21>;
+
+// XIELU is left out: its coefficients are op_params the operation does not
+// hold, so a graph that uses it is refused.
+def Ggml_UnaryKind : Ggml_GgmlEnum<
+    "UnaryKind", "elementwise unary function",
+    [Ggml_UnaryKindAbs, Ggml_UnaryKindSign, Ggml_UnaryKindNegate,
+     Ggml_UnaryKindStep, Ggml_UnaryKindTanh, Ggml_UnaryKindElu,
+     Ggml_UnaryKindRelu, Ggml_UnaryKindSigmoid, Ggml_UnaryKindGelu,
+     Ggml_UnaryKindGeluQuick, Ggml_UnaryKindSilu, Ggml_UnaryKindHardSwish,
+     Ggml_UnaryKindHardSigmoid, Ggml_UnaryKindExp, Ggml_UnaryKindExpm1,
+     Ggml_UnaryKindSoftplus, Ggml_UnaryKindGeluErf, Ggml_UnaryKindFloor,
+     Ggml_UnaryKindCeil, Ggml_UnaryKindRound, Ggml_UnaryKindTrunc], "unary_kind_name"> {
+  let cppNamespace = "::mlir::ggml";
+  let genSpecializedAttr = 0;
+}
+
 #endif // HIP_DIALECT_GGML_IR_GGMLENUMS_TD

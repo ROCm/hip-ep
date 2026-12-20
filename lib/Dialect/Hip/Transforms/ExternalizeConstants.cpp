@@ -36,6 +36,7 @@
 
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/EquivalenceClasses.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringSet.h"
@@ -429,46 +430,68 @@ private:
            kMinDiskResidentGatherElements;
   }
 
-  // A QMoE offloads all of its expert operands or none of them, and the
-  // offloaded QMoEs share one expert layout because the runtime serves them
-  // from one slot cache.
+  // A QMoE offloads all of its expert operands or none of them. QMoEs that
+  // share an expert carrier offload together or not at all, and the offloaded
+  // QMoEs share one expert layout because the runtime serves them from one
+  // slot cache.
   void collectOffloadedQMoEExperts() {
     if (!skipData || !qmoeExpertOffload || minElements <= 0) {
       return;
     }
-    SmallVector<Type, 6> layout;
-    SmallVector<Operation *> carriers;
-    bool uniform = true;
+    SmallVector<hip::QMoEOp> qmoes;
+    llvm::EquivalenceClasses<Operation *> groups;
+    llvm::DenseSet<Operation *> rejected;
     module.walk([&](hip::QMoEOp qmoe) {
+      Operation *op = qmoe.getOperation();
+      qmoes.push_back(qmoe);
+      groups.insert(op);
       if (qmoe.getFc1ZeroPoints() || qmoe.getFc2ZeroPoints()) {
-        return;
+        rejected.insert(op);
       }
-      SmallVector<Type, 6> types;
-      SmallVector<Operation *, 6> own;
       for (OpOperand &operand : qmoe->getOpOperands()) {
         if (!qmoe.isExpertOperand(operand)) {
           continue;
         }
         auto carrier = operand.get().getDefiningOp<hip::ConstantOp>();
         if (!carrier || carrier.getSourceKind() != SourceKind::File) {
-          return;
+          rejected.insert(op);
+          continue;
         }
         for (OpOperand &use : carrier.getResult().getUses()) {
-          if (use.getOwner() != qmoe.getOperation() ||
-              !qmoe.isExpertOperand(use)) {
-            return;
+          auto user = dyn_cast<hip::QMoEOp>(use.getOwner());
+          if (!user || !user.isExpertOperand(use)) {
+            rejected.insert(op);
+          } else {
+            groups.unionSets(op, user.getOperation());
           }
         }
-        types.push_back(carrier.getType());
-        own.push_back(carrier);
+      }
+    });
+
+    llvm::DenseSet<Operation *> rejectedGroups;
+    for (Operation *op : rejected) {
+      rejectedGroups.insert(groups.getLeaderValue(op));
+    }
+    SmallVector<Type, 6> layout;
+    SmallVector<Operation *> carriers;
+    bool uniform = true;
+    for (hip::QMoEOp qmoe : qmoes) {
+      if (rejectedGroups.contains(groups.getLeaderValue(qmoe.getOperation()))) {
+        continue;
+      }
+      SmallVector<Type, 6> types;
+      for (OpOperand &operand : qmoe->getOpOperands()) {
+        if (qmoe.isExpertOperand(operand)) {
+          types.push_back(operand.get().getType());
+          carriers.push_back(operand.get().getDefiningOp());
+        }
       }
       if (layout.empty()) {
         layout = types;
       } else if (layout != types) {
         uniform = false;
       }
-      carriers.append(own.begin(), own.end());
-    });
+    }
     if (uniform) {
       offloadedQMoEExperts.insert(carriers.begin(), carriers.end());
     } else {

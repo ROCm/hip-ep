@@ -1848,7 +1848,9 @@ struct GroupNormToHip : public mlir::RewritePattern {
 ///
 /// Schema 18 took scale and bias per group, not per channel. A scale whose
 /// length is num_groups (or cannot be told apart from it) is that form and
-/// stays unconverted unless num_groups equals C, where both readings agree.
+/// is not converted here unless num_groups equals C, where both readings
+/// agree; NativeGroupNormTailFusion (GroupNormDecompositionFusion.cpp)
+/// takes it when the scale and bias are constants.
 /// hip.group_norm reduces in fp32 for fp16/bf16 and fp64 for f64, which
 /// meets or exceeds every stash_type.
 mlir::LogicalResult matchGroupNormalization(mlir::Operation *op,

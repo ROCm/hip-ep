@@ -1736,11 +1736,16 @@ static bool gemvTuneColdEnabled() {
 }
 
 // Scratch for the eviction stream. Null means probe warm -- a tuning pass that
-// cannot get 64 MB should still produce a config rather than fail.
+// cannot get 64 MB should still produce a config rather than fail. The failed
+// allocation's error is cleared: the tuners read hipGetLastError() to reject
+// failed launches.
 static void* gemvEvictAlloc() {
     if (!gemvTuneColdEnabled()) return nullptr;
     void* p = nullptr;
-    if (hipMalloc(&p, kGemvEvictBytes) != hipSuccess) return nullptr;
+    if (hipMalloc(&p, kGemvEvictBytes) != hipSuccess) {
+        (void)hipGetLastError();
+        return nullptr;
+    }
     return p;
 }
 
@@ -2730,6 +2735,7 @@ public:
             return;
         int want = (int)((kGemvRotationBytes + slot_ - 1) / slot_);
         while (want > 1 && hipMalloc(&buf_, want * slot_) != hipSuccess) {
+            (void)hipGetLastError();
             buf_ = nullptr;
             want /= 2;
         }
@@ -5911,7 +5917,6 @@ MATMUL_NBITS_WMMAX_KERNEL(MatMulNBitsWMMAX_NoZP_CU, false, MATMUL_NBITS_CU_MODE)
 MATMUL_NBITS_WMMAX_KERNEL(MatMulNBitsWMMAX_ZP_CU, true, MATMUL_NBITS_CU_MODE)
 #undef MATMUL_NBITS_CU_MODE
 #undef MATMUL_NBITS_WMMAX_KERNEL
-#undef WMMAX_VARIANT_ARGS
 
 // Specialized ragged-batch WMMA entry for QMoE prefill. Each z slice is one
 // expert whose A/C rows begin at expert_row_offsets[e], while expert_counts
@@ -6504,6 +6509,9 @@ extern "C" int hip_matmul_nbits_wmma_smallm_grouped(
 static constexpr int kTiledGroupedBm = HIP_MATMUL_NBITS_TILED_GROUPED_ROWS;
 static constexpr int kTiledGroupedBn = 128;
 
+// VARIANT packs the GemmFp16U4ImplX pipeline options as in WmmaConfig::variant
+// (bits 0-6; the CU-mode bit is not supported here).
+template <int VARIANT>
 __global__
 __attribute__((amdgpu_flat_work_group_size(
     GEMM_WG_SZ(kTiledGroupedBm, kTiledGroupedBn, 4, 4),
@@ -6522,6 +6530,7 @@ void MatMulNBitsWMMA_Tiled_Grouped(
     int group_size, int num_groups_k,
     _Float16* __restrict__ C)
 {
+    static_assert((VARIANT & kWmmaVariantCuMode) == 0, "no CU-mode build");
     const int slot = static_cast<int>(blockIdx.y);
     if (slot >= *num_row_tiles) return;
     const int expert = row_tiles[3 * slot];
@@ -6530,13 +6539,36 @@ void MatMulNBitsWMMA_Tiled_Grouped(
                         static_cast<size_t>(row_tiles[3 * slot + 1]);
     const size_t e_cols = static_cast<size_t>(expert) * N;
     GemmFp16U4ImplX<kTiledGroupedBm, kTiledGroupedBn, 4, 4, /*USE_ZEROS=*/false,
-                    /*BOUNDS_CHECK=*/true, /*BK_IN=*/32, /*PGR_P=*/2,
-                    /*ADDR_P=*/0, /*PIPE_P=*/0, /*SCHED_P=*/0, /*EPI_P=*/0,
-                    /*XOR_P=*/0, /*GROUPED_P=*/true>(
+                    /*BOUNDS_CHECK=*/true, /*BK_IN=*/32,
+                    WMMAX_VARIANT_ARGS(VARIANT), /*GROUPED_P=*/true>(
         rows, N, K, a_row_ids ? A : A + row0 * K, K, B + e_cols * b_row_bytes,
         scales + e_cols * num_groups_k, nullptr, group_size, num_groups_k,
         C + row0 * N, N, /*swizzle_n=*/1, b_row_bytes, /*fixed_row_tile=*/0,
         bias ? bias + e_cols : nullptr, a_row_ids ? a_row_ids + row0 : nullptr);
+}
+#undef WMMAX_VARIANT_ARGS
+
+// Two-deep prefetch on every device. gfx12 adds the XOR LDS swizzle (variant
+// 65): 12% faster on both Qwen MoE expert GEMMs on gfx1201, where the other
+// pipeline options measured slower. Uniform-base addressing (ADDR_P) would gain
+// another 1-2% but cannot serve the a_row_ids gather that fc1 uses.
+static constexpr int kTiledGroupedVariant = 1;
+static constexpr int kTiledGroupedVariantGfx12 = 65;
+
+// Cached per device ordinal like hipdnn_device_wave_size().
+static bool tiledGroupedGfx12() {
+    constexpr int kMaxCachedDevices = 16;
+    static std::atomic<int> cached[kMaxCachedDevices] = {};
+    auto probe = [](int d) {
+        hipDeviceProp_t p;
+        return hipGetDeviceProperties(&p, d) == hipSuccess &&
+               std::strncmp(p.gcnArchName, "gfx12", 5) == 0;
+    };
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0) return false;
+    if (dev >= kMaxCachedDevices) return probe(dev);
+    if (cached[dev] == 0) cached[dev] = probe(dev) ? 2 : 1;
+    return cached[dev] == 2;
 }
 
 extern "C" int hip_matmul_nbits_wmma_tiled_grouped_supported(
@@ -6564,10 +6596,12 @@ extern "C" int hip_matmul_nbits_wmma_tiled_grouped(
   const int b_row_bytes = static_cast<int>((K + 1) / 2);
   const dim3 grid(static_cast<unsigned>((N + kTiledGroupedBn - 1) / kTiledGroupedBn),
                   static_cast<unsigned>(max_row_tiles));
+  auto kernel = tiledGroupedGfx12()
+                    ? MatMulNBitsWMMA_Tiled_Grouped<kTiledGroupedVariantGfx12>
+                    : MatMulNBitsWMMA_Tiled_Grouped<kTiledGroupedVariant>;
   (void)hipGetLastError();
   hipLaunchKernelGGL(
-      MatMulNBitsWMMA_Tiled_Grouped, grid,
-      dim3(GEMM_WG_SZ(kTiledGroupedBm, kTiledGroupedBn, 4, 4)), 0,
+      kernel, grid, dim3(GEMM_WG_SZ(kTiledGroupedBm, kTiledGroupedBn, 4, 4)), 0,
       static_cast<hipStream_t>(stream), static_cast<int>(N),
       static_cast<int>(K), static_cast<const _Float16*>(A),
       static_cast<const int32_t*>(a_row_ids),
@@ -6640,8 +6674,8 @@ struct WmmaConfig {
 
 static constexpr bool wmmaConfigIsExt(const WmmaConfig& c) { return c.ext; }
 
-// The extended entries were measured and verified on gfx1151 only, so only a
-// gfx1151 device runs them; every other device keeps the original entries.
+// The extended entries were measured and verified on gfx1151 and gfx1201, so
+// only those devices run them; every other device keeps the original entries.
 // gcnArchName may carry feature suffixes ("gfx1151:xnack-"). Cached per device
 // ordinal like hipdnn_device_wave_size().
 static bool wmmaExtDevice() {
@@ -6652,7 +6686,9 @@ static bool wmmaExtDevice() {
     auto probe = [](int d) {
         hipDeviceProp_t p;
         if (hipGetDeviceProperties(&p, d) != hipSuccess) return false;
-        return std::strncmp(p.gcnArchName, "gfx1151", 7) == 0 &&
+        const bool known = std::strncmp(p.gcnArchName, "gfx1151", 7) == 0 ||
+                           std::strncmp(p.gcnArchName, "gfx1201", 7) == 0;
+        return known &&
                (p.gcnArchName[7] == '\0' || p.gcnArchName[7] == ':');
     };
 
@@ -7266,17 +7302,35 @@ static void launchWmmaConfig(
 #undef WMMA_LAUNCH
 }
 
+// Clears the error of a failed allocation; callers check the return value.
+template <typename T>
+static hipError_t scratchMalloc(T** ptr, size_t bytes) {
+    hipError_t err = hipMalloc(reinterpret_cast<void**>(ptr), bytes);
+    if (err != hipSuccess) {
+        (void)hipGetLastError();
+        *ptr = nullptr;
+    }
+    return err;
+}
+
+// Grows a cached scratch buffer to `need` elements. Null when the device is
+// full; the buffer is then empty, so the next call tries again.
+template <typename T>
+static T* ensureScratch(T*& buf, size_t& elems, size_t need) {
+    if (buf && elems >= need) return buf;
+    if (buf) hipFree(buf);
+    elems = 0;
+    if (scratchMalloc(&buf, need * sizeof(T)) != hipSuccess) return nullptr;
+    elems = need;
+    return buf;
+}
+
 // Cached temp buffer for dequant+GEMM path
 static _Float16* g_dq_buf = nullptr;
 static size_t    g_dq_buf_elems = 0;
 
 static _Float16* ensureDqBuffer(int N, int K) {
-    size_t need = static_cast<size_t>(N) * K;
-    if (g_dq_buf && g_dq_buf_elems >= need) return g_dq_buf;
-    if (g_dq_buf) hipFree(g_dq_buf);
-    hipMalloc(&g_dq_buf, need * sizeof(_Float16));
-    g_dq_buf_elems = need;
-    return g_dq_buf;
+    return ensureScratch(g_dq_buf, g_dq_buf_elems, static_cast<size_t>(N) * K);
 }
 
 /* -----------------------------------------------------------------------
@@ -7335,12 +7389,8 @@ static _Float16* g_a_col_buf = nullptr;
 static size_t    g_a_col_buf_elems = 0;
 
 static _Float16* ensureAColBuffer(int M, int K) {
-    size_t need = static_cast<size_t>(M) * K;
-    if (g_a_col_buf && g_a_col_buf_elems >= need) return g_a_col_buf;
-    if (g_a_col_buf) hipFree(g_a_col_buf);
-    hipMalloc(&g_a_col_buf, need * sizeof(_Float16));
-    g_a_col_buf_elems = need;
-    return g_a_col_buf;
+    return ensureScratch(g_a_col_buf, g_a_col_buf_elems,
+                         static_cast<size_t>(M) * K);
 }
 
 // Zero-padded activation copy for the K%32!=0 int4 WMMA path (see the dispatch
@@ -7351,29 +7401,32 @@ static _Float16* g_a_pad_buf = nullptr;
 static size_t    g_a_pad_buf_elems = 0;
 
 static _Float16* ensureAPadBuffer(int M, int K_pad) {
-    size_t need = static_cast<size_t>(M) * K_pad;
-    if (g_a_pad_buf && g_a_pad_buf_elems >= need) return g_a_pad_buf;
-    if (g_a_pad_buf) hipFree(g_a_pad_buf);
-    hipMalloc(&g_a_pad_buf, need * sizeof(_Float16));
-    g_a_pad_buf_elems = need;
-    return g_a_pad_buf;
+    return ensureScratch(g_a_pad_buf, g_a_pad_buf_elems,
+                         static_cast<size_t>(M) * K_pad);
 }
 
 static _Float16* g_out_col_buf = nullptr;
 static size_t    g_out_col_buf_elems = 0;
 
 static _Float16* ensureOutColBuffer(int M, int N) {
-    size_t need = static_cast<size_t>(M) * N;
-    if (g_out_col_buf && g_out_col_buf_elems >= need) return g_out_col_buf;
-    if (g_out_col_buf) hipFree(g_out_col_buf);
-    hipMalloc(&g_out_col_buf, need * sizeof(_Float16));
-    g_out_col_buf_elems = need;
-    return g_out_col_buf;
+    return ensureScratch(g_out_col_buf, g_out_col_buf_elems,
+                         static_cast<size_t>(M) * N);
 }
 
 // Set by the offline sweep driver (hip_matmul_nbits_u4_wmma_sweep_extended)
 // to measure the extended entries on a device whose table does not name them.
 static std::atomic<bool> g_wmma_sweep_extended{false};
+
+// HIPDNN_MATMUL_SWEEP_EXTENDED=1 does the same from the runtime sweep (online
+// mode or a LUT miss), so a device can be measured in the product binary.
+// Latched on first read, off the dispatch path.
+static bool wmmaSweepExtendedEnv() {
+    static const bool on = [] {
+        const char* env = getenv("HIPDNN_MATMUL_SWEEP_EXTENDED");
+        return env && env[0] && std::strcmp(env, "0") != 0;
+    }();
+    return on;
+}
 
 /* b_row_bytes = 0 means the arrival stride, num_groups_k * (group_size/2).
  *
@@ -7410,11 +7463,12 @@ static int tuneWmmaConfig(
     // on, or when the sweep driver measures them; elsewhere the runtime sweep
     // keeps the original table.
     const bool ext_ok = matmul_lut::extendedConfigsMeasured() ||
-                        g_wmma_sweep_extended.load(std::memory_order_relaxed);
+                        g_wmma_sweep_extended.load(std::memory_order_relaxed) ||
+                        wmmaSweepExtendedEnv();
     auto candidate = [&](int cid) {
         const WmmaConfig& cfg = kWmmaConfigs[cid];
         return wmmaConfigLaunchable(cfg, M, N, K, gs, b_row_bytes) &&
-               !(cfg.ext && !ext_ok);
+               !(cfg.ext && !ext_ok) && (cfg.fused || dq_buf);
     };
 
     /* The offline LUT sweep ranks configs by the timings logged here, so this
@@ -7665,11 +7719,15 @@ static constexpr int kTierRounds = 4;
 // afterwards. That is a whole extra launch plus an [M,N] read-modify-write on
 // one side only, so a biased call and a bias-free call of the same shape can
 // have different winners and must not share a cache entry.
+//
+// The calls return a hipError_t. A family that fails any of them (its scratch
+// did not fit) times as the empty interval it left, so it is excluded rather
+// than ranked. When both fail, nothing is cached and `fallback_wmma` decides.
 static bool preferWmmaTier(hipStream_t stream,
                            int M, int N, int K, int gs, bool has_zp,
-                           bool has_bias,
-                           const std::function<void()>& wmma_launch,
-                           const std::function<void()>& gemv_launch) {
+                           bool has_bias, bool fallback_wmma,
+                           const std::function<int()>& wmma_call,
+                           const std::function<int()>& gemv_call) {
     std::string key =
         wmmaCacheKey(M, N, K, gs, has_zp) + (has_bias ? "_b1" : "_b0");
 
@@ -7678,6 +7736,14 @@ static bool preferWmmaTier(hipStream_t stream,
     auto it = tier_cache.find(key);
     if (it != tier_cache.end())
         return it->second != 0;
+
+    bool wmma_ok = true, gemv_ok = true;
+    const std::function<void()> wmma_launch = [&] {
+        wmma_ok = wmma_call() == 0 && wmma_ok;
+    };
+    const std::function<void()> gemv_launch = [&] {
+        gemv_ok = gemv_call() == 0 && gemv_ok;
+    };
 
     hipEvent_t ev0, ev1;
     hipEventCreate(&ev0);
@@ -7730,9 +7796,22 @@ static bool preferWmmaTier(hipStream_t stream,
     const float wmma_ms = median(wmma_s);
     const float gemv_ms = median(gemv_s);
 
+    if (!wmma_ok && !gemv_ok) {
+        fprintf(stderr,
+                "[custom_kernels] tier autotune: M=%d N=%d K=%d: both families "
+                "failed; not caching a choice\n",
+                M, N, K);
+        return fallback_wmma;
+    }
+
     // Ties go to WMMA: it is the path whose cost stays flat as M grows, so it
     // is the safer side of a coin flip if M rises later in the same shape.
-    bool wmma = wmma_ms <= gemv_ms;
+    bool wmma = wmma_ok && (!gemv_ok || wmma_ms <= gemv_ms);
+    if (!wmma_ok || !gemv_ok)
+        fprintf(stderr,
+                "[custom_kernels] tier autotune: M=%d N=%d K=%d: %s failed "
+                "(out of device memory?); caching %s for this shape\n",
+                M, N, K, wmma_ok ? "GEMV" : "WMMA", wmma ? "WMMA" : "GEMV");
     tier_cache[key] = wmma ? 1 : 0;
 
     CUSTOM_KERNELS_DEBUG_LOG(
@@ -7882,8 +7961,8 @@ extern "C" int hip_matmul_nbits_u4_wmma_run_config(
 {
     if (cfg < 0 || cfg >= kNumWmmaConfigs || group_size <= 0) return -2;
     // Forced launches serve the extended-entry test and offline measurement,
-    // both gfx1151 only. Elsewhere, including devices whose WMMA kernels
-    // compile to a trap (CDNA, gfx10), it launches nothing.
+    // both gfx1151 and gfx1201 only. Elsewhere, including devices whose WMMA
+    // kernels compile to a trap (CDNA, gfx10), it launches nothing.
     if (!wmmaExtDevice()) return -2;
     const WmmaConfig& c = kWmmaConfigs[cfg];
     if (!c.fused || !wmmaConfigSupported(c, N, K, group_size)) return -2;
@@ -7964,15 +8043,7 @@ static unsigned char* g_bpad_buf   = nullptr;
 static size_t         g_bpad_bytes = 0;
 
 static unsigned char* ensureBPadBuffer(size_t bytes) {
-    if (g_bpad_buf && g_bpad_bytes >= bytes) return g_bpad_buf;
-    if (g_bpad_buf) hipFree(g_bpad_buf);
-    if (hipMalloc(&g_bpad_buf, bytes) != hipSuccess) {
-        g_bpad_buf = nullptr;
-        g_bpad_bytes = 0;
-        return nullptr;
-    }
-    g_bpad_bytes = bytes;
-    return g_bpad_buf;
+    return ensureScratch(g_bpad_buf, g_bpad_bytes, bytes);
 }
 
 /* Fused int4 WMMA prefill against a row-padded B, repacking into the shared
@@ -9216,7 +9287,7 @@ static int tuneWmmaConfigU3(
 
     for (int cid = 0; cid < kNumWmmaU3Configs; cid++) {
         auto& cfg = kWmmaU3Configs[cid];
-        if (cfg.bn > N * 2) continue;
+        if (cfg.bn > N * 2 || (!cfg.fused && !dq_buf)) continue;
 
         for (int w = 0; w < WARMUP; w++)
             launchWmmaConfigU3(cid, stream, M, N, K, A, lda, B,
@@ -9926,7 +9997,7 @@ static int tuneWmmaConfigU2(
 
     for (int cid = 0; cid < kNumWmmaU2Configs; cid++) {
         auto& cfg = kWmmaU2Configs[cid];
-        if (cfg.bn > N * 2) continue;
+        if (cfg.bn > N * 2 || (!cfg.fused && !dq_buf)) continue;
 
         for (int w = 0; w < WARMUP; w++)
             launchWmmaConfigU2(cid, stream, M, N, K, A, lda, B,
@@ -10315,29 +10386,13 @@ extern "C" void hip_matmul_nbits_convert_scale_fp32_to_fp16(
 static _Float16* g_fp32cast_a_buf = nullptr;
 static size_t    g_fp32cast_a_elems = 0;
 static _Float16* ensureFp32CastABuffer(size_t elems) {
-    if (g_fp32cast_a_buf && g_fp32cast_a_elems >= elems) return g_fp32cast_a_buf;
-    if (g_fp32cast_a_buf) hipFree(g_fp32cast_a_buf);
-    g_fp32cast_a_buf = nullptr;
-    if (hipMalloc(&g_fp32cast_a_buf, elems * sizeof(_Float16)) != hipSuccess) {
-        g_fp32cast_a_elems = 0;
-        return nullptr;
-    }
-    g_fp32cast_a_elems = elems;
-    return g_fp32cast_a_buf;
+    return ensureScratch(g_fp32cast_a_buf, g_fp32cast_a_elems, elems);
 }
 
 static _Float16* g_fp32cast_c_buf = nullptr;
 static size_t    g_fp32cast_c_elems = 0;
 static _Float16* ensureFp32CastCBuffer(size_t elems) {
-    if (g_fp32cast_c_buf && g_fp32cast_c_elems >= elems) return g_fp32cast_c_buf;
-    if (g_fp32cast_c_buf) hipFree(g_fp32cast_c_buf);
-    g_fp32cast_c_buf = nullptr;
-    if (hipMalloc(&g_fp32cast_c_buf, elems * sizeof(_Float16)) != hipSuccess) {
-        g_fp32cast_c_elems = 0;
-        return nullptr;
-    }
-    g_fp32cast_c_elems = elems;
-    return g_fp32cast_c_buf;
+    return ensureScratch(g_fp32cast_c_buf, g_fp32cast_c_elems, elems);
 }
 
 extern "C" int hip_matmul_nbits(
@@ -10647,6 +10702,8 @@ extern "C" int hip_matmul_nbits(
             s_ptr, z_ptr, gs, ngk, o_ptr, ldc, has_zp);
         _Float16* dq_buf = kWmmaU2Configs[cfg_id].fused
                                ? nullptr : ensureDqBuffer(iN, iK);
+        if (!kWmmaU2Configs[cfg_id].fused && !dq_buf)
+          return static_cast<int>(hipErrorOutOfMemory);
         launchWmmaConfigU2<_Float16>(cfg_id, hip_stream, iM, iN, iK, a_ptr, lda,
                                      b_ptr, s_ptr, z_ptr, gs, ngk, o_ptr, ldc,
                                      has_zp, dq_buf);
@@ -10657,6 +10714,8 @@ extern "C" int hip_matmul_nbits(
             s_ptr, z_ptr, gs, ngk, o_ptr, ldc, has_zp);
         _Float16* dq_buf = kWmmaU2Configs[cfg_id].fused
                                ? nullptr : ensureDqBuffer(iN, iK);
+        if (!kWmmaU2Configs[cfg_id].fused && !dq_buf)
+          return static_cast<int>(hipErrorOutOfMemory);
         launchWmmaConfigU2(cfg_id, hip_stream, iM, iN, iK, a_ptr, lda, b_ptr,
                            s_ptr, z_ptr, gs, ngk, o_ptr, ldc, has_zp, dq_buf);
       }
@@ -10822,6 +10881,8 @@ extern "C" int hip_matmul_nbits(
 
       _Float16* dq_buf = kWmmaU3Configs[cfg_id].fused
                              ? nullptr : ensureDqBuffer(iN, iK);
+      if (!kWmmaU3Configs[cfg_id].fused && !dq_buf)
+        return static_cast<int>(hipErrorOutOfMemory);
       launchWmmaConfigU3(cfg_id, hip_stream, iM, iN, iK, a_ptr, lda, b_ptr,
                          s_ptr, z_ptr, gs, ngk, o_ptr, ldc, has_zp, dq_buf);
 
@@ -11024,6 +11085,7 @@ extern "C" int hip_matmul_nbits(
     // The tail is re-zeroed every call so the buffer can be reused across
     // shapes with a different K_pad.
     _Float16* a_pad = ensureAPadBuffer(iM, K_pad);
+    if (!a_pad) return static_cast<int>(hipErrorOutOfMemory);
     hipMemcpy2DAsync(a_pad, static_cast<size_t>(K_pad) * sizeof(_Float16), A,
                      static_cast<size_t>(iK) * sizeof(_Float16),
                      static_cast<size_t>(iK) * sizeof(_Float16), iM,
@@ -11038,6 +11100,8 @@ extern "C" int hip_matmul_nbits(
                                        ldc, has_zp);
     _Float16* dq_buf =
         kWmmaConfigs[wmma_cfg].fused ? nullptr : ensureDqBuffer(iN, K_pad);
+    if (!kWmmaConfigs[wmma_cfg].fused && !dq_buf)
+      return static_cast<int>(hipErrorOutOfMemory);
     launchWmmaConfig(wmma_cfg, hip_stream, iM, iN, K_pad, a_pad, K_pad, b_ptr,
                      s_ptr, z_ptr, gs, ngk, out_ptr, ldc, has_zp, dq_buf);
 
@@ -11094,6 +11158,8 @@ extern "C" int hip_matmul_nbits(
 
     _Float16* dq_buf = kWmmaConfigs[wmma_cfg].fused
                            ? nullptr : ensureDqBuffer(iN, iK);
+    if (!kWmmaConfigs[wmma_cfg].fused && !dq_buf)
+      return static_cast<int>(hipErrorOutOfMemory);
     launchWmmaConfig(wmma_cfg, hip_stream,
                      iM, iN, iK, a_ptr, lda, b_ptr,
                      s_ptr, z_ptr, gs, ngk, out_ptr, ldc, has_zp, dq_buf);
@@ -11160,9 +11226,10 @@ extern "C" int hip_matmul_nbits(
     int iK = static_cast<int>(K);
 
     _Float16* a_buf = ensureAColBuffer(iM, iK);
+    auto* o_col = reinterpret_cast<__half*>(ensureOutColBuffer(iM, iN));
+    if (!a_buf || !o_col) return static_cast<int>(hipErrorOutOfMemory);
     launchTranspose2DFp16(hip_stream, A, a_buf, iM, iK);
     const auto* a_col = reinterpret_cast<const __half*>(a_buf);
-    auto* o_col = reinterpret_cast<__half*>(ensureOutColBuffer(iM, iN));
 
     const auto* b_u = static_cast<const uint8_t*>(B);
     const auto* s_h = static_cast<const __half*>(scales);
@@ -11203,6 +11270,7 @@ extern "C" int hip_matmul_nbits(
     const __half* a_col;
     if (M > 1) {
       _Float16* a_buf = ensureAColBuffer(iM, iK);
+      if (!a_buf) return static_cast<int>(hipErrorOutOfMemory);
       launchTranspose2DFp16(hip_stream, A, a_buf, iM, iK);
       a_col = reinterpret_cast<const __half*>(a_buf);
     } else {
@@ -11213,6 +11281,7 @@ extern "C" int hip_matmul_nbits(
     __half* o_col;
     if (M > 1) {
       o_col = reinterpret_cast<__half*>(ensureOutColBuffer(iM, iN));
+      if (!o_col) return static_cast<int>(hipErrorOutOfMemory);
     } else {
       o_col = static_cast<__half*>(output);
     }
@@ -11285,8 +11354,8 @@ extern "C" int hip_matmul_nbits(
       use_wmma = preferWmmaTier(
           hip_stream, static_cast<int>(M), static_cast<int>(N),
           static_cast<int>(K), static_cast<int>(block_size),
-          zp_for_fp16_paths != nullptr, bias != nullptr,
-          [&]() { run_wmma_int4(); }, [&]() { run_gemv(); });
+          zp_for_fp16_paths != nullptr, bias != nullptr, M >= kWmmaMinM,
+          run_wmma_int4, run_gemv);
     } else {
       use_wmma = (M >= kWmmaMinM);
     }

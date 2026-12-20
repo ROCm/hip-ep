@@ -206,6 +206,56 @@ static Value reshapeGetRowsIndices(ggml::GetRowsOp op,
 struct GetRowsToHip final : OpRewritePattern<ggml::GetRowsOp> {
   using OpRewritePattern::OpRewritePattern;
 
+  /// The rows of one packed [N, K] table, one per index of a vector, as
+  /// hip.kquant_get_rows.
+  static LogicalResult lowerPackedRows(ggml::GetRowsOp op,
+                                       PatternRewriter &rewriter, Value context,
+                                       UnrealizedConversionCastOp cast,
+                                       StringAttr encoding) {
+    RankedTensorType dataType = op.getData().getType();
+    RankedTensorType indicesType = op.getIndices().getType();
+    RankedTensorType resultType = op.getResult().getType();
+    std::optional<GgmlKQuantFormatInfo> format =
+        getGgmlKQuantFormatInfo(encoding.getValue());
+    Value bytes = cast.getInputs().front();
+    auto bytesType = dyn_cast<RankedTensorType>(bytes.getType());
+    const int64_t rows = dataType.getDimSize(2);
+    const int64_t width = dataType.getDimSize(3);
+    if (!format || !bytesType || !bytesType.hasStaticShape() ||
+        !dataType.hasStaticShape() || dataType.getDimSize(0) != 1 ||
+        dataType.getDimSize(1) != 1 || width % format->blockElements != 0 ||
+        indicesType.getDimSize(0) != 1 || indicesType.getDimSize(1) != 1 ||
+        indicesType.getDimSize(2) != 1 || !resultType.getElementType().isF32())
+      return op.emitOpError("HIP lowering takes the rows of one packed table "
+                            "of whole blocks, one per index of a vector");
+    const Location loc = op.getLoc();
+    Value table = tensor::CollapseShapeOp::create(
+        rewriter, loc,
+        RankedTensorType::get({bytesType.getNumElements()},
+                              bytesType.getElementType()),
+        bytes, SmallVector<ReassociationIndices>{{0, 1, 2, 3}});
+    // The result's rows are the indices' innermost extent.
+    if (resultType.getDimSize(0) != 1 || resultType.getDimSize(1) != 1 ||
+        resultType.getDimSize(3) != width)
+      return op.emitOpError("HIP lowering takes [1, 1, indices, K] rows");
+    SmallVector<Value> dynamicSizes;
+    if (resultType.isDynamicDim(2))
+      dynamicSizes.push_back(
+          tensor::DimOp::create(rewriter, loc, op.getIndices(), 3));
+    Value init =
+        tensor::EmptyOp::create(rewriter, loc, resultType.getShape(),
+                                resultType.getElementType(), dynamicSizes);
+    auto decoded = hip::KQuantGetRowsOp::create(
+        rewriter, loc, TypeRange{resultType}, context, table, op.getIndices(),
+        init, rewriter.getI64IntegerAttr(width),
+        rewriter.getI64IntegerAttr(rows),
+        rewriter.getStringAttr(kquant::getFormatName(format->format)));
+    rewriter.replaceOp(op, decoded.getResultTensors());
+    if (cast->use_empty())
+      rewriter.eraseOp(cast);
+    return success();
+  }
+
   LogicalResult matchAndRewrite(ggml::GetRowsOp op,
                                 PatternRewriter &rewriter) const override {
     FailureOr<Value> context = getHipContext(op, rewriter);
@@ -220,12 +270,22 @@ struct GetRowsToHip final : OpRewritePattern<ggml::GetRowsOp> {
       return op.emitOpError(
           "requires i32 row indices, matching GGML semantics");
     }
+    // A packed table's rows (lowerPackedRuntimeWeights), decoded.
+    if (auto cast = op.getData().getDefiningOp<UnrealizedConversionCastOp>())
+      if (auto encoding =
+              cast->getAttrOfType<StringAttr>("ggml.source_encoding"))
+        return lowerPackedRows(op, rewriter, *context, cast, encoding);
     // F32 rows, or I32 ones (positions kept with the rows a step keeps):
-    // hip.gather moves elements of any width.
+    // hip.gather moves elements of any width. F16 rows (a cache's) GGML
+    // hands back as F32: gathered, then cast.
     const bool integerRows = dataType.getElementType().isInteger(32);
-    if ((!dataType.getElementType().isF32() && !integerRows) ||
-        resultType.getElementType() != dataType.getElementType()) {
-      return rewriter.notifyMatchFailure(op, "supports only f32 or i32 rows");
+    const bool halfRows = dataType.getElementType().isF16() &&
+                          resultType.getElementType().isF32();
+    if (!halfRows &&
+        ((!dataType.getElementType().isF32() && !integerRows) ||
+         resultType.getElementType() != dataType.getElementType())) {
+      return rewriter.notifyMatchFailure(op,
+                                         "supports only f32, f16 or i32 rows");
     }
 
     FailureOr<SmallVector<Value>> dynamicSizes =
@@ -234,9 +294,9 @@ struct GetRowsToHip final : OpRewritePattern<ggml::GetRowsOp> {
       return failure();
     }
     if (!hasSharedGetRowsIndexVector(dataType, indicesType, resultType)) {
-      if (integerRows)
+      if (integerRows || halfRows)
         return rewriter.notifyMatchFailure(
-            op, "takes i32 rows only by one vector of indices");
+            op, "takes i32 and f16 rows only by one vector of indices");
       // GGML indexes a different row table for each [B1, B0] coordinate (a
       // token's routing weights among its experts'). Convert its
       // [1, B1, B0, selected_rows] carrier to [B1, B0, selected_rows, width],
@@ -286,11 +346,17 @@ struct GetRowsToHip final : OpRewritePattern<ggml::GetRowsOp> {
         SmallVector<ReassociationIndices>{{0, 1, 2, 3}});
     Value gatherInit =
         tensor::EmptyOp::create(rewriter, op.getLoc(), resultType.getShape(),
-                                resultType.getElementType(), *dynamicSizes);
-    auto gathered = hip::GatherOp::create(
-        rewriter, op.getLoc(), *context, op.getData(), flattenedIndices,
-        gatherInit, rewriter.getI64IntegerAttr(/*axis=*/2));
-    rewriter.replaceOp(op, gathered.getResultTensors());
+                                dataType.getElementType(), *dynamicSizes);
+    Value gathered =
+        hip::GatherOp::create(rewriter, op.getLoc(), *context, op.getData(),
+                              flattenedIndices, gatherInit,
+                              rewriter.getI64IntegerAttr(/*axis=*/2))
+            .getResultTensors()
+            .front();
+    if (halfRows)
+      gathered = castTensor(rewriter, op.getLoc(), *context, gathered,
+                            resultType.getElementType());
+    rewriter.replaceOp(op, gathered);
     return success();
   }
 };

@@ -1,0 +1,12 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# Licensed under the MIT License.
+
+--library=matmul/commands/f16.loom
+--library=matmul/kernels/rows_f16.loom
+--library=matmul/kernels/rows_f16_pair.loom
+--library=matmul/kernels/wmma_f16.loom
+--library=matmul/kernels/wmma_f16_128x64.loom
+--library=matmul/kernels/wmma_f16_wide.loom
+--library=matmul/commands/f16_rows.loom
+--library=matmul/schedules/f16_preference_contract.loom
+--library=matmul/commands/f16_rdna_prefill.loom
