@@ -1,6 +1,10 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
+// The gate reads the rocMLIR tuning tables, which exist only in a build with
+// rocMLIR.
+// REQUIRES: hip_rocmlir
+
 // The per-edge channels-last gate (HIPDNN_EP_ROCMLIR_CHANNELS_LAST unset or
 // "auto"). conv0 -> conv1 -> conv2: at min-spatial 8 the pass stores both
 // tensors between them NHWC (edge E0 = 1x16x4x8, edge E1 = 1x16x2x4), at 32

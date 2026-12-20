@@ -1,6 +1,10 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
+// The gate reads the rocMLIR tuning tables, which exist only in a build with
+// rocMLIR.
+// REQUIRES: hip_rocmlir
+
 // The no-row gate of hip-rocmlir-channels-last (HIPDNN_EP_ROCMLIR_CHANNELS_LAST
 // unset or "auto"). The pass changes two kernels here: the producer stores the
 // tensor between the convs NHWC and the reader loads it. The test table has a
